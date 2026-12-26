@@ -51,7 +51,28 @@ It writes the archive and `SHA256SUMS` to `dist/release-<TAG>/`.
 Do not point concurrent git worktrees at one shared `CARGO_TARGET_DIR`.
 Cargo holds an exclusive file lock on `.cargo-lock` across each build, test, or clippy run, which blocks sibling workers and causes build-script path thrash in `crucible-ffi`.
 
-For concurrent worktrees, keep a separate `rust/target` per worktree and share compilation artifacts with `sccache`:
+For the local edit loop, run these two commands from the same worktree:
+
+```sh
+python3 tools/cpu_build.py -j4 && make run-fast TEST_JOBS=4
+```
+
+The first command builds the C++ tests and the release CLI in sequence.
+The second command runs the same checks as `make test-fast`. Some Python tests compile their own fixtures.
+The parallel pytest steps use the xdist `worksteal` scheduler and one OpenBLAS thread per worker unless you set `OPENBLAS_NUM_THREADS`.
+Keep the worktree unchanged between the two commands. Use `make test-cpu` for the full offline suite.
+
+- Pass `--lock FILE` to the build command if a scheduler requires a common file lock.
+  The script checks the tool paths before it waits. It releases the lock before the test command.
+- Use `cpp` or `cli` to build only that part. Use `rust` to compile the default Rust test binaries without running them.
+- The script sets both Cargo output directories to this worktree's `rust/target`, even with a global `CARGO_TARGET_DIR`.
+  It also checks the Cargo home directory for tools after it checks `PATH`.
+- For the default Make compiler, the script selects `ccache` first, then `sccache`.
+  With a cache, it uses `-O2 -g1` unless you set `CXXFLAGS`. An explicit `CXX` keeps your compiler command.
+- For Rust, the script selects `sccache` for rustc and the FFI compiles, or `ccache` for the FFI compiles alone.
+  Pass `--no-cache` to disable automatic selection. The script keeps explicit wrappers.
+
+To run Cargo directly with a separate `rust/target` per worktree:
 
 ```sh
 RUSTC_WRAPPER=sccache CRUCIBLE_CXX_LAUNCHER=sccache \

@@ -234,6 +234,113 @@ inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const A
   }
 }
 
+inline void Network::AttendWideTree16(int layer, int pos, int m) {
+  auto& kv = slot_->kv[layer];
+  auto* att = &a_->gpu.attention;
+  auto row = kv.Row(pos);
+  HIP_OK(kernels::launch_dsa_pack_kv(a_->k, a_->v, static_cast<kernels::DsaKvRow*>(row.kv), m, nullptr,
+                                     row.page_ids, pos, row.kv_segs));
+  const int context = pos + m;
+  const int count = std::min(context, kernels::kDsaTopK);
+  auto run_mqa = [&](const float* q, float* out, kernels::DsaBatch batch) {
+    if (!exact_) {
+      HIP_OK(kernels::dsa_decode_fast::LaunchFastMqaDecode(
+          q, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, out, batch, batch.queries, count,
+          att->partials, sizeof(att->partials), nullptr));
+    } else {
+      HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
+          q, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, out, nullptr, batch, count,
+          gpu::AttentionScratch::kSplits, att->partials, sizeof(att->partials), nullptr)));
+    }
+  };
+  if (context <= kernels::kDsaTopK) {
+    kernels::dsa_detail::pack_index<><<<m, 160>>>(nullptr, a_->ik, nullptr, nullptr, row.pages, pos,
+                                                  row.page_ids, 0, row.idx_segs);
+    dflash2_gpu::LaunchTreeIds16(att->ids, count, pos, m, dflash_wide_fork_, nullptr);
+    kernels::DsaBatch batch{m, context, pos, row.page_ids, row.kv_segs, row.idx_segs};
+    run_mqa(a_->q, a_->heads, batch);
+  } else {
+    HIP_OK(kernels::launch_dsa_pack_index(a_->iq, a_->ik, a_->iw, att->queries, row.pages, m, pos, nullptr,
+                                          row.page_ids, 0, row.idx_segs));
+    const int limit = std::min(gpu::AttentionScratch::kScoreCount / context, 8);
+    for (int r = 0; r < m; r += limit) {
+      const int q_batch = std::min(limit, m - r);
+      kernels::DsaBatch batch{q_batch, context, pos + r, row.page_ids, row.kv_segs, row.idx_segs};
+      if (!exact_) {
+        HIP_OK(kernels::dsa_decode_fast::LaunchFastIndexScoresF16<false>(
+            att->queries + r, row.pages, att->scores, batch, nullptr));
+      } else {
+        HIP_OK((kernels::launch_dsa_index_scores<6, false>(
+            att->queries + r, row.pages, att->scores, batch, nullptr)));
+      }
+      dflash2_gpu::LaunchMaskSiblings16(att->scores, context, pos, r, q_batch, dflash_wide_fork_, nullptr);
+      HIP_OK(kernels::launch_dsa_select_fast(att->scores, att->ids, batch, q_batch, count,
+                                             att->retained, sizeof(att->retained), nullptr));
+      run_mqa(a_->q + r * 4096, a_->heads + r * 4096, batch);
+    }
+  }
+}
+
+inline void Network::VerifyWideTree(int pos, std::span<const int> tokens, DFlashTreeFork fork,
+                                    float* wide_gdp_saved, const AcceptWideRows& accept) {
+  const int M = int(tokens.size());
+  Require(M >= 1 && M <= dflash::kBlockRows && pos > 0 && pos <= cap_ - M, "invalid wide tree window");
+  for (int token : tokens) Require(token >= 0 && token < kVocab, "invalid wide tree input");
+  const bool use_wide = (M > kLookupRows) || (exact_ && fork.Branched());
+  if (use_wide) Require(wide_gdp_saved || dflash_gpu_, "missing wide GDP scratch");
+  Save();
+  struct WideGuard {
+    Network& net;
+    float* prev_saved;
+    ~WideGuard() {
+      net.dflash_wide_verify_ = false;
+      net.dflash_wide_fork_ = {};
+      net.fork_ = {};
+      net.verifying_ = false;
+      net.gdp_mapped_verify_ = false;
+      net.wide_gdp_saved_override_ = prev_saved;
+    }
+  } guard{*this, wide_gdp_saved_override_};
+  wide_gdp_saved_override_ = wide_gdp_saved;
+  verifying_ = (M > 1);
+  if (use_wide) {
+    dflash_wide_verify_ = true;
+    dflash_wide_fork_ = fork;
+  } else if (fork.Branched()) {
+    fork_ = NarrowDFlashFork(fork);
+  }
+  Target(tokens, pos, M);
+  const int end = accept(0, 0, tokens, fork);
+  Require(end >= 1 && end <= M, "invalid wide tree commit");
+  const int last = end - 1;
+  int8_t path_buf[dflash::kBlockRows];
+  const int depth = fork.Path(last, path_buf);
+  const int kept = depth + 1;
+  float* logit_base = dflash_wide_logits_ ? Scores() : a_->logits;
+  for (int d = 1; d <= depth; ++d) {
+    const int src = int(path_buf[d]);
+    if (src == d) continue;
+    for (int j = 0; j < kDsa; ++j) slot_->kv[j].Promote(pos + d, pos + src);
+    Buffer::Copy(a_->hidden + d * kWidth, a_->hidden + src * kWidth, kWidth * sizeof(float));
+    if (screened_) Buffer::Copy(Screen()->hidden + d * kWidth, Screen()->hidden + src * kWidth, kWidth * sizeof(float));
+    Buffer::Copy(logit_base + d * kVocab, logit_base + src * kVocab, kVocab * sizeof(float));
+    if (slot_->race.temperature > 0) packets_[d] = packets_[src];
+    else selected_[d] = selected_[src];
+    host_.clear();
+  }
+  logit_rows_ = kept;
+  if (M > 1) {
+    if (use_wide) {
+      dflash2_gpu::LaunchWideGdpAccept(reinterpret_cast<float*>(slot_->live.Data()), WideGdpSaved(), last, fork, nullptr);
+    } else if (gdp_mapped_verify_) {
+      slot_->gdp_map.Commit(kept, last, fork_);
+    } else {
+      gpu::Accept(slot_->live.Data(), slot_->saved.Data(), kept, last, fork_);
+    }
+  }
+  Buffer::Copy(slot_->Anchor(), a_->hidden + depth * kWidth, kWidth * sizeof(float));
+}
+
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
   if (!exact_ && metadata_.Data() && rows.size()==1 && rows[0].depth>=3 &&
       rows[0].mtp && rows[0].lookup.empty()) {
@@ -476,7 +583,7 @@ inline void Network::DecodeBatchWide(std::span<const DecodeRow> rows, const Acce
     logit_rows_ = kept;
     if (M > 1) {
       if (use_wide) {
-        dflash2_gpu::LaunchWideGdpAccept(reinterpret_cast<float*>(slot_->live.Data()), dflash_gpu_->WideGdpSaved(),
+        dflash2_gpu::LaunchWideGdpAccept(reinterpret_cast<float*>(slot_->live.Data()), WideGdpSaved(),
                                          last, fork, nullptr);
       } else if (gdp_mapped_verify_) {
         slot_->gdp_map.Commit(kept, last, fork_);

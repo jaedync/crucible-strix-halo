@@ -346,7 +346,30 @@ static __global__ void __launch_bounds__(256)
   }
 }
 
+static __global__ void __launch_bounds__(256)
+    ZeroAttendPanelTailKernel(uint16_t* __restrict__ panel_out, int total_rows) {
+  const int tail_start = total_rows & 127;
+  if (!tail_start) return;
+  const int h_local = blockIdx.x;
+  const size_t panel_base = size_t(total_rows >> 7) * 512u;
+  const int span = 128 - tail_start;
+  const int count = span * 32;
+  for (int i = int(threadIdx.x); i < count; i += 256) {
+    const int col_local = i / span;
+    const int r_in = tail_start + i % span;
+    const size_t dst_idx = (panel_base + size_t(h_local * 32 + col_local)) * 128u + size_t(r_in);
+    reinterpret_cast<U32x4*>(panel_out)[dst_idx] = U32x4{};
+  }
+}
+
 }  // namespace detail
+
+inline hipError_t LaunchZeroAttendPanelTail(uint16_t* panel_out, int total_rows, hipStream_t stream) {
+  if (!panel_out || total_rows < 0) return hipErrorInvalidValue;
+  if ((total_rows & 127) == 0) return hipSuccess;
+  detail::ZeroAttendPanelTailKernel<<<16, 256, 0, stream>>>(panel_out, total_rows);
+  return hipGetLastError();
+}
 
 inline hipError_t LaunchMergeCompactFp32(const CompactPartial* partials, float* out, int queries, hipStream_t stream) {
   if (!partials || !out || queries < 0) return hipErrorInvalidValue;

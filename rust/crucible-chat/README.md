@@ -12,7 +12,7 @@ The docs keep the Python names, so you can find the original.
 | `inkling2` | Inkling 2 Mini (`inkling2_loop`) effort mapping, tool-call canonicalizer, and streaming output parser |
 | `glm5next` | GLM-5.3-Flash (`glm5_next`) model-type detection and multimodal special token IDs |
 | `deepseekv41` | DeepSeek-V4.1-Flash (`deepseek-recipe`) prompt renderer, numeric effort mapping, and spaced DSML tool-call parser |
-| `template` | the Jinja chat template of a Flash-Next, Qwen4, Hy4-flash, or Inkling 2 checkpoint (minijinja with pycompat, Python `tojson` and `dictsort`) |
+| `template` | the Jinja chat template of a Flash-Next, Qwen4, Hy4-flash, Hy4.1-flash, or Inkling 2 checkpoint (minijinja with pycompat, Python `tojson` and `dictsort`) |
 | `content` | `ContentEncoder` (special-token escape and the generated strings) |
 | `tools` | `ToolOutput`, `ToolCallStream`, `Qwen4ToolOutput`, `Qwen4ToolParser` (the XML tool-call parsers) |
 | `thinking` | `ThinkSplitter`, `think_cap`, `answer_room` |
@@ -29,6 +29,19 @@ CARGO_TARGET_DIR=~/.cache/pillar2/target cargo test -p crucible-chat
 - `tests/parity.rs`: replays recorded Python calls and compares the results. It needs a corpus
   (`PARITY_CORPUS`), so a plain `cargo test` shows it as ignored. No corpus is in the repository: its files are
   data files, and the leak guard accepts a data file only after a person reviews it.
+
+### Hy4.1-flash
+
+Hy4.1 uses the Hy4 tool parser. Its template accepts `high` and `no_think`.
+The server accepts `no_think` as an alias for `off` on Hy4 checkpoints.
+For `xhigh` and `max`, the renderer sends `high` to the two-level template and `max` to the original Hy4 template.
+
+To compare five prompts with Python Jinja2, set `CRUCIBLE_TEST_HY41_CHECKPOINT` to a directory with `config.json` and `chat_template.jinja`.
+Run this test from `rust/` with Jinja2 on the `python3` path. The test needs no model weights.
+
+```sh
+cargo test -p crucible-chat --test hy41 -- --include-ignored
+```
 
 ## The full parity gate
 

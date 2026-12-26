@@ -38,7 +38,7 @@
 #include "runtime/dump_io.h"
 #include "gfx1151/pinned_buffer.h"
 #include "gfx1151/uma_ring.h"
-#include "gfx1151/sleep_wait.h"
+#include "runtime/pass_wait.h"
 #include "gfx1151/pinned_allocator.h"
 #include "gfx1151/stride_pad.h"
 #include "layers/qsa_long.h"
@@ -46,6 +46,7 @@
 #include "layers/kernels/hc_multirow.h"
 #include "exl3/plans.h"
 #include "runtime/draft_ops.h"
+#include "runtime/deepconf_readout.h"
 #include "runtime/draft_dense.h"
 #include "runtime/draft_adapt.h"
 #include "runtime/draft_quant.h"
@@ -139,8 +140,8 @@ class Engine {
   // mtp_rows: positions of each slot's MTP cache (batch serve MtpSlotRows); 0 keeps the context.
   // paged_kv: skip static per-slot trunk QSA KV buffers and defer warmup until ConfigurePagedKvPool binds dynamic segments.
   Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0, bool phase_routing = false,
-         bool paged_kv = false)
-      : ctx_(max_ctx), mtp_rows_(mtp_rows), paged_kv_(paged_kv) {
+         bool paged_kv = false, DeepConfReadout* confidence = nullptr)
+      : paged_kv_(paged_kv), ctx_(max_ctx), mtp_rows_(mtp_rows), confidence_(confidence) {
     // The start switch checks (runtime/engine_start_switches.h, shared with the C ABI's CPU fake): a bad value is
     // fatal (exit 2 in the CLI, CRUCIBLE_E_CONFIG in a C ABI load).
     const EngineStartSwitches start = ReadEngineStartSwitches(hc_wmma_, ctx_);
@@ -238,7 +239,6 @@ class Engine {
       uma_ple_ring_ = std::make_unique<uma::UmaCoherentRing<uint16_t, 2>>(
           (size_t)kPackedRows * kPleHeads * m_.ple.RowWords());
     }
-    HIP_OK(hipEventCreateWithFlags(&host_wait_, hipEventDisableTiming));
     choice_ = Zeros<DraftChoice>(kMaxStreams);
     if (draft_chain_.lead) {
       HIP_OK(hipHostMalloc(reinterpret_cast<void**>(&choice_lead_), sizeof(DraftChoice)));
@@ -912,6 +912,7 @@ class Engine {
   std::vector<int> Forward(const int* tokens, int R, int replay, int commit,
                            const std::string& dump = "", int mtp_pos = -1) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     SettlePleSide();
     ClearPendingSideLists();
     SideListGuard side_guard{side_gdn_sli_, side_qsa_sli_};
@@ -960,7 +961,7 @@ class Engine {
     if (dflash2_ && commit == R) DFlashCommit(pos0, R);
 #endif
     if (mtp_pos >= 0) {
-      if (!overlap_) overlap_ = std::make_unique<AsyncHead>();
+      if (!overlap_) overlap_ = std::make_unique<AsyncHead>(confidence_);
       HcRead(m_.final_hc, R, false);
       Mark("hc_mix");
       lookahead_.Stop();
@@ -1012,6 +1013,7 @@ class Engine {
                        bool score = true, bool full_head = false, float* lead_keep = nullptr,
                        bool sync_choice = true) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (!ContextRowsFit(mpos, R, sequence_->mtp_capacity, kMaxRows)) {
       std::fprintf(stderr, "MTP context full or invalid row count\n");
       std::exit(1);
@@ -1080,6 +1082,7 @@ class Engine {
   std::vector<DraftChoice> MtpChainGpu(const float* stacks, const int* tokens, int rc, int mpos, int steps,
                                        bool full_head = false) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (steps < 1 || steps > kMaxRows || rc < 1 || rc > kMaxRows) {
       std::fprintf(stderr, "invalid MTP chain parameters\n");
       std::exit(2);
@@ -1294,6 +1297,13 @@ class Engine {
     return prev;
   }
   bool HasHeadScreen() const { return head_screen_ != nullptr; }
+  bool HasDeepConf() const { return confidence_ != nullptr; }
+  bool ServeConfidenceReady() const { return configured_confidence_ != nullptr; }
+  void SetServeConfidence(bool on) { confidence_ = on ? configured_confidence_ : nullptr; }
+  double TokenConfidence(int row) {
+    if (!confidence_ || size_t(row) >= confidence_->Rows().size()) throw std::logic_error("missing target head row");
+    return ConfidenceTracker::DeviceConfidence(confidence_->Rows()[row]);
+  }
   SequenceState& ActiveSequence() { return *sequence_; }
 
   // ---- image input (serve --vision 1) ----
@@ -1430,18 +1440,13 @@ class Engine {
   }
   int Vocabulary() const { return kVocab; }
   const crucible::LookupTokenClasses& TokenClasses() const { return token_classes_; }
-  void Synchronize() const { HIP_OK(hipStreamSynchronize(0)); }
-  // The host sleeps (100 us steps) until the work queued so far on stream 0 is done (sleep_wait.h, host lever H1);
-  // a sync call after it returns at once, so the calling thread does not spin for a whole prefill launch.
-  void SleepForDevice() {
-    HIP_OK(hipEventRecord(host_wait_, 0));
-    SleepUntil([&] {
-      const hipError_t e = hipEventQuery(host_wait_);
-      if (e == hipErrorNotReady) return false;
-      HIP_OK(e);
-      return true;
-    }, [] { std::this_thread::sleep_for(std::chrono::microseconds(100)); });
+  void Synchronize() const {
+    pass_wait_.Sleep();
+    HIP_OK(hipStreamSynchronize(0));
   }
+  // Sleep in 200 us steps while a long prompt pass runs on stream 0 (runtime/pass_wait.h).
+  // Short decode and verify passes reset pass_wait_ to false and return immediately.
+  void SleepForDevice() { pass_wait_.Sleep(); }
 
   void EnsureFullTargetLogits(bool from_overlap = false) const {
     if (from_overlap) {
@@ -1473,23 +1478,12 @@ class Engine {
     } else if (head_screen_ws_.active) {
       sws = &head_screen_ws_;
     }
-    if (sws && first + rows <= sws->active_rows) {
-      bool eligible = true;
-      for (int r = 0; r < rows; ++r) {
-        if (specs.k[r] > crucible::kHeadScreenMaxShortlistK ||
-            specs.margin[r] > crucible::kHeadScreenMaxShortlistMargin) {
-          eligible = false;
-          break;
-        }
-      }
-      if (eligible) {
-        auto packets = shortlist_.SelectRescoredPackets(
-            sws->rescored + static_cast<size_t>(first) * static_cast<size_t>(sws->active_top_b) * 128u,
-            sws->chosen + static_cast<size_t>(first) * static_cast<size_t>(sws->active_top_b),
-            sws->active_top_b, rows, kVocab, specs);
-        CheckLogitRead();
-        return packets;
-      }
+    if (sws && first + rows <= sws->active_rows && HeadScreenCanSelect(specs, rows)) {
+      const size_t offset = size_t(first) * sws->active_top_b;
+      auto packets = shortlist_.SelectRescoredPackets(sws->rescored + offset * 128, sws->chosen + offset,
+                                                      sws->active_top_b, rows, kVocab, specs);
+      CheckLogitRead();
+      return packets;
     }
     auto packets = shortlist_.SelectPackets(TargetLogits(rows, first), rows, kVocab, kVocab, specs);
     CheckLogitRead();
@@ -2662,12 +2656,12 @@ class Engine {
     {
       const Group& aout = abl_attn && abl_request_ ? G.a_out_abl : G.a_out;
       if (!NumericsExact() && R > ring_rows::kRingChunkRows && R <= kPackedRows && ReadsFront(aout) &&
-          aout.jobs.size() == 1 && aout.jobs[0].K == 6 && aout.jobs[0].O % 128 == 0 && aout.jobs[0].S >= 1 &&
-          (aout.jobs[0].I / 16) % (aout.jobs[0].S * kFrontTiles) == 0 && aout.jobs[0].epi != kEpiResidualFp16) {
+          aout.jobs.size() == 1 && VerifyWmmaOutSplitWidthSupported(aout.jobs[0].K) && aout.jobs[0].O % 128 == 0 &&
+          aout.jobs[0].S >= 1 && (aout.jobs[0].I / 16) % (aout.jobs[0].S * kFrontTiles) == 0 && aout.jobs[0].epi != kEpiResidualFp16) {
 #ifdef MODULAR_BUILD
-        LaunchVerifyWmmaOutSplitK6Modular(aout.d_front, R, aout.jobs[0].O / 128, aout.jobs[0].S);
+        LaunchVerifyWmmaOutSplitModular(aout.jobs[0].K, aout.d_front, R, aout.jobs[0].O / 128, aout.jobs[0].S);
 #else
-        VerifyWmmaOutSplitK6Kernel<<<dim3(aout.jobs[0].O / 128, aout.jobs[0].S), 256>>>(aout.d_front, R);
+        LaunchVerifyWmmaOutSplit(aout.jobs[0].K, aout.d_front, R, aout.jobs[0].O / 128, aout.jobs[0].S);
 #endif
       } else {
         RunGroup(aout, false, true);
@@ -3116,10 +3110,10 @@ class Engine {
   }
 
   void InitHeadScreen() {
-    if (!crucible::HeadScreenFromEnv()) return;
+    if (!crucible::HeadScreenFromEnv() || (confidence_ && m_.head.I != kHeadScreenDimQwen4)) return;
     if (m_.head.IsBf16() || !m_.head.tiles || !m_.head.suh || !m_.head.svh) return;
     if (!crucible::HeadScreenSupportsLinear(m_.head.I, m_.head.O, m_.head.K, m_.head.front_s)) return;
-    const size_t need = crucible::HeadScreenTotalBytes(m_.head.I, m_.head.O);
+    const size_t need = crucible::HeadScreenTotalBytes(m_.head.I, m_.head.O, confidence_ != nullptr);
     size_t dev_free = 0, dev_total = 0;
     HIP_OK(hipMemGetInfo(&dev_free, &dev_total));
     const auto host_avail = crucible::AvailableHostMemoryForStart();
@@ -3132,7 +3126,7 @@ class Engine {
     const auto t0 = std::chrono::steady_clock::now();
     try {
       head_screen_ = std::make_unique<crucible::HeadScreenWeights>(
-          m_.head.tiles, m_.head.suh, m_.head.svh, m_.head.I, m_.head.O, m_.head.K, m_.head.front_s);
+          m_.head.tiles, m_.head.suh, m_.head.svh, m_.head.I, m_.head.O, m_.head.K, m_.head.front_s, confidence_ != nullptr);
       head_screen_ws_.Init(m_.head.I, m_.head.O);
     } catch (const std::exception& e) {
       head_screen_.reset();
@@ -3165,6 +3159,7 @@ class Engine {
     head_screen_plan_ = nullptr;
     HcRead(mixer, R, false);
     Mark("hc_mix");
+    auto* scores = confidence_ && !draft ? confidence_->Begin(R) : nullptr;
     const bool use_screen = !draft && head_screen_ != nullptr && !m_.head.IsBf16() &&
                             !lm_head_lora_.dev.Valid() && R >= 1 && R <= crucible::kHeadScreenMaxRows &&
                             head_screen_hint_ != crucible::HeadScreenHint::kExact;
@@ -3172,7 +3167,7 @@ class Engine {
       // Stop the static-weight lookahead before streaming the 2-bit screen table so it does not prefetch full lm_head.
       lookahead_.Stop();
       const int top_b = crucible::HeadScreenTopBForHint(head_screen_hint_);
-      head_screen_->Score(x_, xh_, R, top_b, ids_, head_screen_ws_, nullptr);
+      head_screen_->Score(x_, xh_, R, top_b, ids_, head_screen_ws_, nullptr, scores, logits_);
       head_screen_plan_ = &P;
     } else {
 #ifdef QWEN4_MODEL_TARGET
@@ -3187,7 +3182,7 @@ class Engine {
       RunGroup(P.head, true, true);
       if (lm_head_lora_.dev.Valid())
         crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
-      ArgmaxKernel<<<R, 1024>>>(logits_, kVocab, ids_);
+      LaunchHeadArgmax(logits_, R, ids_, partial_, scores);
     }
     Mark("head");
     if (!use_screen) lookahead_.Stop();
@@ -3200,6 +3195,10 @@ class Engine {
     RequireNoNonfiniteSites();
 #endif
     std::vector<int> ids(host_ids_.data(), host_ids_.data() + R);
+    if (use_screen && scores) confidence_->Resolve(ids, logits_, partial_, nullptr, [&] {
+      MaterializeFullTargetLogits();
+      head_screen_ws_.active = true;  // Sampling still uses the original rescored blocks.
+    });
     if (draft) sampling::ReplaceNonfiniteDraftIds(ids);
     else sampling::RequireFiniteHeadIds(ids);
     return ids;
@@ -3788,7 +3787,7 @@ class Engine {
         const bool pub_mix = (R == 1);
         // HcQ8WmmaHiLo wins from R >= 7 on gfx1151 silicon (R=8: 1.12x, R=12: 1.73x, R=16: 2.01x);
         // R = 1..6 stays on LaunchHcQ8Rows (scalar VALU avoids WMMA tile waste and atomic Mid overhead).
-        if (!NumericsExact() && R >= 7 && R <= kHcWRowsMax) {
+        if (UseHcQ8WmmaHiLo(true, NumericsExact(), R)) {
           HcQ8WmmaHiLoLaunch(hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, hc.q8, pub_dots, pub_mix);
         } else {
           qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, nullptr, pub_dots,
@@ -4238,7 +4237,7 @@ class Engine {
   DraftChoice* choice_ = nullptr;
   DraftChoice* choice_lead_ = nullptr;  // CRUCIBLE_DRAFT_CHAIN lead only (pinned)
   hipEvent_t lead_ready_{};
-  hipEvent_t host_wait_{};  // SleepForDevice
+  mutable crucible::runtime::PassWait<crucible::runtime::StreamEvent> pass_wait_;
   uint64_t lead_epoch_ = 0;
   float draft_margin_ = INFINITY;
   std::string profile_scope_;
@@ -4442,6 +4441,8 @@ class Engine {
   uint32_t pdecode_gen_ = 0;
   bool overlap_active_ = false;
   crucible::OverlapLogitsState overlap_logits_;
+  DeepConfReadout* confidence_ = nullptr;
+  DeepConfReadout* const configured_confidence_ = confidence_;
   std::unique_ptr<crucible::HeadScreenWeights> head_screen_;
   mutable crucible::HeadScreenWorkspace head_screen_ws_;
   mutable const Plans* head_screen_plan_ = nullptr;

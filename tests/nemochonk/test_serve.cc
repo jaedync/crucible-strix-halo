@@ -128,7 +128,7 @@ class Session final : public SessionBackend {
     for (const auto& [other_id, other] : mock.active) {
       if (other_id != id && other.generated > 0) contended = true;
     }
-    const int chunk = info.PrefillChunkRows(contended, !decoders.empty(), TakeInterleaveRows());
+    const int chunk = info.PrefillChunkRows(contended, !decoders.empty(), InterleaveRows());
     ++mock.prefills;
     if (!decoders.empty()) {
       const int passes = std::max(1, mock.multi_part);
@@ -1130,10 +1130,14 @@ int main() {
     mock.multi_part = 2;
     send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":8})");
     CHECK(lines.back().at("cursor") == "2560");
-    // The scheduler's row count shrinks an interleaved chunk (2560 + 1024 = 3584).
+    // The scheduler's row count shrinks an interleaved chunk (2560 + 512 = 3072).
     mock.multi_part = 2;
-    send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":8,"rows":1024})");
-    CHECK(lines.back().at("cursor") == "3584");
+    send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":8,"rows":512})");
+    CHECK(lines.back().at("cursor") == "3072");
+    // The row count does not survive its command: the last 1024 rows finish in one chunk, not 512.
+    mock.multi_part = 2;
+    send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":8})");
+    CHECK(lines.back().at("cursor") == "4096");
     CHECK(serve->Finish() == 0);
   }
   // H1/H2: router_bias and route_dump ready advertisement + think_moe_start/end replay without think_moe_top_k

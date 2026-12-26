@@ -657,7 +657,7 @@ class NemoServe final : public ServeBackend {
           return it == slots_.end() || it->second.held;
         });
       };
-      session_->SetInterleaveRows(cmd.rows);
+      const SessionBackend::InterleaveRowsScope rows_scope(*session_, cmd.rows);
       const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
       CheckSession();
       // Re-lookup slot after Prefill: an interleaved decode pass may have LIFO-paused and erased cmd.id (C1).

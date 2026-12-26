@@ -516,6 +516,7 @@ impl Service {
                 }
             }
             off.rebase_phase_sampling();
+            off.apply_phase_penalties(self.opt.defaults.for_mode(false));
             let (off_ids, off_offsets) = self.prompt_ids(&off)?;
             let off_fitted = self.fit(&off, off_ids.len() as i64)?;
             if self.fits(&off_ids, &off_fitted) {
@@ -559,7 +560,7 @@ impl Service {
     }
 
     pub fn skips_thinking(&self, request: &Request) -> bool {
-        // GLM and NemoChonk map off to low effort and can still open a think block.
+        // GLM maps off to low effort and still opens a think block.
         if request.kind != "chat"
             || !request.enable_thinking
             || self.policy().always_thinks

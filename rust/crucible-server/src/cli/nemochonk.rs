@@ -36,9 +36,11 @@ const POINTERS: u64 = 475_136;
 const WORKSPACE: u64 = 4352 * MIB;
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 const PAGES_PER_SEGMENT: u64 = 1024;
+// CapturePagedCheckpoint builds the next GDP payload before StoreGrid evicts an old one.
+const GDP_CHECKPOINT: u64 = 31_666_176;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
-const DFLASH_WORKSPACE: u64 = 672 * MIB;
+mod draft_fit;
 const DFLASH_DEFAULT_GLOBAL_WINDOW: u64 = 4096;
 const DFLASH_MAX_CONFIG_BYTES: u64 = MIB;
 
@@ -48,6 +50,7 @@ pub struct DFlashBudget {
     pub weights_bytes: u64,
     pub kv_bytes_per_slot: u64,
     pub workspace_bytes: u64,
+    pub load_bytes: u64,
 }
 
 fn expand_dflash_path(raw: &str) -> Result<std::path::PathBuf, String> {
@@ -72,7 +75,7 @@ fn expand_dflash_path(raw: &str) -> Result<std::path::PathBuf, String> {
     Ok(std::path::PathBuf::from(expanded))
 }
 
-/// Fail-closed validation and exact UMA sizing of a NemoChonk DFlash 2 directory.
+/// Bound the load peak separately from the live, multi-slot allocation.
 pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
     if !dir.is_dir() {
         return Err(format!("NemoChonk --dflash must be an existing directory: {}", dir.display()));
@@ -103,7 +106,7 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
     }
     let int_in = |obj: &crucible_chat::Dict, key: &str| -> Result<u64, String> {
         match obj.get(key) {
-            Some(Value::Int(v)) if *v > 0 => Ok(*v as u64),
+            Some(Value::Int(v)) if (1..=i32::MAX as i64).contains(v) => Ok(*v as u64),
             _ => Err(format!("NemoChonk --dflash config.json missing positive integer {key}")),
         }
     };
@@ -141,18 +144,14 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
     if !(2..=16).contains(&block_size) || sliding_window < block_size {
         return Err("NemoChonk --dflash block_size or sliding_window is out of range".into());
     }
-    if let Some(sr) = dc.get("selector_rank") {
-        match sr {
-            Value::Int(r) if (1..=256).contains(r) => {}
-            _ => return Err("NemoChonk --dflash selector_rank must be in 1..=256".into()),
-        }
-    }
-    let taps_ok = dc
-        .get("target_layer_ids")
-        .and_then(Value::as_list)
-        .is_some_and(|arr| !arr.is_empty() && arr.len() <= 8);
-    if !taps_ok {
-        return Err("NemoChonk --dflash target_layer_ids must have 1..=8 entries".into());
+    let rank = int_in(dc, "selector_rank")?;
+    let group = int_in(dc, "conv_group_size")?;
+    let kernel = int_in(dc, "conv_kernel_size")?;
+    let taps = dc.get("target_layer_ids").and_then(Value::as_list).map_or(0, |v| v.len() as u64);
+    if rank > 256 || hidden % group != 0 || kernel > block_size || !(1..=8).contains(&taps)
+        || !(block_size..=MAX_CONTEXT as u64).contains(&max_pos)
+    {
+        return Err("NemoChonk --dflash projection or tap geometry is unsupported".into());
     }
     let global_window = sliding_window.max(DFLASH_DEFAULT_GLOBAL_WINDOW).min(max_pos.max(block_size));
     let mut kv_rows: u64 = 0;
@@ -176,11 +175,12 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
         .and_then(|v| v.checked_mul(head_dim))
         .and_then(|v| v.checked_mul(2))
         .ok_or("NemoChonk --dflash KV sizing overflow")?;
-    Ok(DFlashBudget {
-        weights_bytes: st_meta.len(),
-        kv_bytes_per_slot,
-        workspace_bytes: DFLASH_WORKSPACE,
-    })
+    let geometry = draft_fit::Geometry {
+        layers, q: q_heads * head_dim, kv: kv_heads * head_dim, head_dim,
+        inter: int_in(&root, "intermediate_size")?, block: block_size, rank, kernel,
+        conv: 2 * kernel * (hidden / group), feature: taps * hidden,
+    };
+    Ok(geometry.budget(kv_bytes_per_slot, st_meta.len(), exact_mode()?))
 }
 
 // Header size without length, payload size, and digest of the length and header.
@@ -472,11 +472,20 @@ impl Admission<'_> {
         let need = UmaBudget {
             weights, state_and_scratch: state, kv: context.max(floor),
             kv_label: if floor > context { "shared KV pool (segment floor)" } else { "shared KV pool (1x ctx)" },
-            cache: self.cache_mib as u64 * MIB, reserve,
+            cache: super::memory_fit::checkpoint_peak(self.cache_mib as u64 * MIB, GDP_CHECKPOINT)
+                + self.dflash.map_or(0, |df| df.snapshot_bytes()), reserve,
         };
         let available = self.host.mem_available_kb
             .and_then(|_| budget_for_family(self.host, FamilyId::NemoChonk))
             .ok_or("NemoChonk: cannot determine available UMA memory")?;
+        // LoadDFlash releases the FP32 host weights before CreateSession allocates the remaining slots.
+        if let Some(df) = self.dflash {
+            let load = base.saturating_add(df.load_bytes).saturating_add(reserve);
+            if load > available {
+                return Err(format!("NemoChonk --dflash load needs {} MiB including reserve, exceeding {} MiB available",
+                    load.div_ceil(MIB), available / MIB));
+            }
+        }
         if need.total() > available {
             let layout = format!("NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}");
             return Err(need.refusal(&layout, available));
@@ -782,7 +791,7 @@ mod tests {
                 if resume && n > 1 { bytes += n as u64 * 32 * MIB; }
                 bytes
             };
-            let extra = (cache_mib + reserve_mib) as u64 * MIB;
+            let extra = (cache_mib as u64 * MIB).max(4 * 31_666_176) + 31_666_176 + reserve_mib as u64 * MIB;
             let min_slots = explicit.unwrap_or(1);
             match fit.select(explicit, VisionMode::Auto) {
                 Ok((n, bytes, vision, degraded)) => {
@@ -829,7 +838,7 @@ mod tests {
             admit_layout_for(&host, MAX_CONTEXT, 4, true, 8192, 2048, mode).unwrap_err(),
         ];
         for err in errors {
-            for part in ["weights", "shared KV pool (1x ctx) 6.3 GiB", "cache 2048 MiB", "reserve 8192 MiB"] {
+            for part in ["weights", "shared KV pool (1x ctx) 6.3 GiB", "cache 2078 MiB", "reserve 8192 MiB"] {
                 assert!(err.contains(part), "{err}");
             }
         }
@@ -981,7 +990,7 @@ mod tests {
         let need_1 = admit_layout_for(&probe, 32768, 1, false, 1024, 0, AdmissionMode { exact: false, vision: false }).unwrap();
         // The raw layout prices 512 pages. Startup reserves two whole segments by default.
         let extra_pages = 2 * PAGES_PER_SEGMENT - 512;
-        let avail_kb_for_1 = (need_1 + extra_pages * PAGE_BUDGET_BYTES + 1024 * MIB + 64 * MIB).div_ceil(1024);
+        let avail_kb_for_1 = (need_1 + extra_pages * PAGE_BUDGET_BYTES + 1024 * MIB + 5 * GDP_CHECKPOINT + 64 * MIB).div_ceil(1024);
         let mut ultra_tight = host_gib(96, 88);
         ultra_tight.mem_available_kb = Some(avail_kb_for_1);
         let (su, _, vu, du) =
@@ -997,6 +1006,15 @@ mod tests {
     }
 
     #[test]
+    fn small_cache_still_allocates_the_incoming_gdp_checkpoint() {
+        let host = host_gib(128, 120);
+        let admission = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 4096,
+            cache_mib: 1, min_segments: 2, dflash: None, native_overlay: None };
+        let (need, _) = admission.check(1, AdmissionMode { exact: false, vision: false }).unwrap();
+        assert!(need.cache >= 5 * 31_666_176);
+    }
+
+    #[test]
     fn dflash2_validation_and_uma_accounting_cover_readout_and_block_readout_packs() {
         let base = std::env::temp_dir().join(format!("crucible-nemo-df2-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1008,26 +1026,30 @@ mod tests {
         }
         std::fs::write(
             tlwu_dir.join("config.json"),
-            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"is_causal":true,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"is_causal":true,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"dflash_config":{"block_size":16,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
         )
         .unwrap();
         std::fs::write(tlwu_dir.join("model.safetensors"), vec![0u8; 1024]).unwrap();
 
         std::fs::write(
             sh0wie_dir.join("config.json"),
-            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"intermediate_size":12288,"vocab_size":262144,"sliding_window":4096,"max_position_embeddings":1048576,"is_causal":false,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],"dflash_config":{"block_size":16,"tap_mode":"block_readout","target_layer_ids":[0,10,19,29,39]}}"#,
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"intermediate_size":12288,"vocab_size":262144,"sliding_window":4096,"max_position_embeddings":1048576,"is_causal":false,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],"dflash_config":{"block_size":16,"conv_kernel_size":4,"conv_group_size":16,"selector_rank":256,"tap_mode":"block_readout","target_layer_ids":[0,10,19,29,39]}}"#,
         )
         .unwrap();
-        std::fs::write(sh0wie_dir.join("model.safetensors"), vec![0u8; 2048]).unwrap();
+        // The dense preset contains 921,720,064 BF16 values. A sparse file models the payload only.
+        std::fs::File::create(sh0wie_dir.join("model.safetensors")).unwrap().set_len(1_843_440_128).unwrap();
 
         let b_tlwu = inspect_dflash(&tlwu_dir).unwrap();
-        assert_eq!(b_tlwu.weights_bytes, 1024);
+        assert!(b_tlwu.weights_bytes >= 1024);
         assert_eq!(b_tlwu.kv_bytes_per_slot, 10 * MIB);
-        assert_eq!(b_tlwu.workspace_bytes, 672 * MIB);
+        assert_eq!(b_tlwu.snapshot_bytes(), 170 * MIB);
+        assert!(b_tlwu.workspace_bytes >= 421 * MIB + (16_384 + 32) * 5 * 3072 * 2);
 
         let b_sh0wie = inspect_dflash(&sh0wie_dir).unwrap();
-        assert_eq!(b_sh0wie.weights_bytes, 2048);
+        assert_eq!(b_sh0wie.weights_bytes, 1_843_440_128);
+        assert!(b_sh0wie.load_bytes >= 5_229_220_036);
         assert_eq!(b_sh0wie.kv_bytes_per_slot, 80 * MIB);
+        assert!(b_sh0wie.workspace_bytes > b_tlwu.workspace_bytes);
 
         // M1 + M3 regressions: non-multiple-of-32 head_dim and overflowing kv_heads fail closed without panic.
         for bad_cfg in [
@@ -1052,8 +1074,13 @@ mod tests {
         let df_adm = Admission { dflash: Some(b_sh0wie), ..base_adm };
         let (need_base, _) = base_adm.check(4, mode).unwrap();
         let (need_df, _) = df_adm.check(4, mode).unwrap();
-        assert_eq!(need_df.weights - need_base.weights, 2048);
-        assert_eq!(need_df.state_and_scratch - need_base.state_and_scratch, DFLASH_WORKSPACE + 4 * 80 * MIB);
+        assert_eq!(need_df.weights - need_base.weights, b_sh0wie.weights_bytes);
+        assert_eq!(need_df.cache - need_base.cache, (192 + 80) * MIB);
+        assert!(need_df.state_and_scratch - need_base.state_and_scratch >= b_sh0wie.workspace_bytes + 4 * 80 * MIB);
+        // GPU initialization still owns the expanded host matrices, even for a single stream.
+        let (target_only, _) = base_adm.check(1, mode).unwrap();
+        let tight = HostMemory { hard_cap_kb: Some((target_only.total() + 2 * 1024 * MIB) / 1024), ..host.clone() };
+        assert!(Admission { host: &tight, ..df_adm }.check(1, mode).is_err());
 
         // Preflight rejects --dflash + --draft-overlay, --dflash + --mtp-window 0, and --dflash-tree without --dflash.
         let parser = super::super::options::parser("crucible", "", 80);

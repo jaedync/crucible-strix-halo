@@ -65,7 +65,7 @@ const SCHED: &[(&str, &str)] = &[
     ("NemoChonk", "f2a1b3baac791bed"),
     ("DeepseekV41", "d9da58da5b9eb59d"),
     ("Glm", "5b9e1cee92e12f19"),
-    ("Inkling", "14fac899c0d28c79"),
+    ("Inkling", "922c27e01e20b162"),
     ("MuseGlimmer", "274ae773c7cff5b3"),
     ("Hy4", "ebf094cf79c9884a"),
     ("Qwen4Dense", "7686453c2f041fea"),
@@ -180,16 +180,16 @@ fn preflight_lines(family: FamilyId) -> String {
 }
 
 const PREFLIGHT: &[(&str, &str)] = &[
-    ("NemoChonk", "0ec795bd4af2c44a"),
+    ("NemoChonk", "ddc542136d7c5980"),
     ("DeepseekV41", "4a0ee09f0b9c0bb3"),
-    ("Glm", "bc7bbdd645f4e1d8"),
+    ("Glm", "816006e24c064e3e"),
     ("Inkling", "18ff7036e07eca16"),
-    ("MuseGlimmer", "684d2402cb83c4fc"),
+    ("MuseGlimmer", "002f584f73051336"),
     ("Hy4", "27833f6531502543"),
-    ("Qwen4Dense", "2c339d170e90f00d"),
-    ("Qwen4Moe", "71fe2fa26d925be0"),
-    ("FlashNext", "7dc26f8ed4087097"),
-    ("Unknown", "5446a567585ffbd7"),
+    ("Qwen4Dense", "abce76c8687c1fc2"),
+    ("Qwen4Moe", "3b74234f71b9fd4d"),
+    ("FlashNext", "c918c5649543d803"),
+    ("Unknown", "ee6f7b72b39e38c4"),
 ];
 
 #[test]

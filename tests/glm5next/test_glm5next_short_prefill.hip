@@ -92,6 +92,49 @@ Input MakeInput(int words, int rows, std::mt19937& rng) {
   return {Buffer<uint32_t>(tiles), Buffer<__half>(x), Buffer<__half>(svh), Buffer<float>(bias)};
 }
 
+// Independent scalar conversion checks the packed store, including NaN propagation and row padding.
+__global__ void ClampReference(const float* src, __half* dst, int cols, int stride) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= cols) return;
+  const size_t i = size_t(blockIdx.y) * stride + col;
+  const float x = src[i];
+  dst[i] = __float2half_rn(x > 65504.f ? 65504.f : (x < -65504.f ? -65504.f : x));
+}
+
+void HalfOutput(int rows, int cols, int inner, std::mt19937& rng) {
+  // A WMMA item spans 128 columns. The last tile of an odd logical width includes zero scale padding.
+  const int width = (cols + 127) / 128 * 128, stride = width + 12;
+  std::vector<__half> x(size_t(rows) * inner), w(size_t(width) * inner), scales(width);
+  auto random_half = [&]() { return __float2half(float(int(rng() % 1025) - 512) / 128.f); };
+  for (auto& v : x) v = random_half();
+  for (auto& v : w) v = random_half();
+  for (int c = 0; c < cols; ++c) scales[c] = random_half();
+  // A single nonzero WMMA output gives a constant WHT. The first row checks saturation,
+  // subnormals and signed zero without relying on the random input distribution.
+  for (int k = 0; k < inner; ++k) x[size_t(k / 16) * rows * 16 + k % 16] = __float2half(k ? 0.f : 16.f);
+  for (int c = 0; c < width; ++c) w[c * 16] = __float2half(c ? 0.f : 1.f);
+  const float edge[] = {65504.f, -65504.f, 0x1p-24f, -0x1p-24f, 0.f, -0.f, INFINITY, -INFINITY, NAN};
+  for (int c = 0; c < 9; ++c) scales[c] = __float2half(edge[c]);
+  Buffer<__half> dx(x), dw(w), svh(scales), got(size_t(rows) * stride), want(size_t(rows) * stride);
+  Buffer<float> fp32(size_t(rows) * stride);
+  const crucible::HalfGemmJob job{dx.ptr, dw.ptr, inner, width, rows, rows};
+  Buffer<crucible::HalfGemmJob> jobs(std::vector{job});
+  Buffer<crucible::Exl3GemmItem> items(crucible::HalfItems({job}, crucible::HalfGroupFor(width)));
+  const int n = int(items.count);
+  crucible::LinJob lin{};
+  lin.svh = svh.ptr;
+  lin.ldd = stride;
+  lin.dst = fp32.ptr;
+  Buffer<crucible::LinJob> single(std::vector{lin});
+  crucible::HalfGemmOutKernel<1><<<n, 128>>>(single.ptr, jobs.ptr, items.ptr, n);
+  ClampReference<<<dim3(width / 128, rows), 128>>>(fp32.ptr, want.ptr, width, stride);
+  lin.dst = reinterpret_cast<float*>(got.ptr);
+  Buffer<crucible::LinJob> half(std::vector{lin});
+  crucible::HalfGemmOutF16Kernel<1><<<n, 128>>>(half.ptr, jobs.ptr, items.ptr, n);
+  CHECK_HIP(hipGetLastError());
+  Compare("clamped half GEMM", inner, rows, want.Bytes(), got.Bytes());
+}
+
 template <int K, int RM>
 void Experts(std::mt19937& rng) {
   for (int rows = 16 * RM - 15; rows <= 16 * RM; rows += RM == 1 ? 3 : 5) {
@@ -139,6 +182,11 @@ int main() {
       Projection<128, false>(rows, biased, rng);
       Projection<128, true>(rows, biased, rng);
     }
+  }
+  for (int rows : {1, 17, 127, 128, 129, 513}) {
+    HalfOutput(rows, 128, 16, rng);
+    HalfOutput(rows, 257, 144, rng);
+    HalfOutput(rows, 512, 512, rng);
   }
   std::printf("%s: %d cases, %d failures\n", failures ? "FAIL" : "PASS", cases, failures);
   return failures ? 1 : 0;

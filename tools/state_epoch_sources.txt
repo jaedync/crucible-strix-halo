@@ -11,6 +11,9 @@ engine/runtime/conversation_resume.h
 engine/runtime/retained_prefix.h
 engine/runtime/sequence_state.h
 engine/runtime/state_disk.h
+engine/runtime/state_disk_types.h
+engine/runtime/state_disk_index.h
+engine/runtime/state_disk_io.h
 engine/runtime/spec_span.h
 engine/layers/gdn_pend.h
 engine/layers/cache_storage.h

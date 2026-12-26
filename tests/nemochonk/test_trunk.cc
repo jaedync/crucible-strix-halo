@@ -147,6 +147,12 @@ int main() {
     weights+=m.in*m.out;
   }
   assert(wk==32 && weights==3183476736ULL);
+  constexpr size_t kSplitXhBytes = Aligned(4ULL * 32 * kWidth * 2);
+  constexpr size_t kWorkspace = 512ULL * kDenseWidth * 2;
+  assert(32ULL * kDenseWidth * 2 <= kSplitXhBytes);
+  assert(kSplitXhBytes + 32ULL * trunk::kGdpSplits * trunk::kGdpStride * sizeof(float) <= kWorkspace);
+  for (const auto& m : pack.matrices)
+    assert(kSplitXhBytes + 32ULL * size_t(m.splits) * size_t(m.out) * sizeof(float) <= kWorkspace);
   for (const auto& field : pack.tensors) if (field.dtype!="I32") assert(field.offset%256==0);
   const std::string digest(64,'a');
   const auto index=pack.IndexJson(digest);

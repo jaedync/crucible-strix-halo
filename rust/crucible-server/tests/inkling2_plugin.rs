@@ -147,9 +147,10 @@ fn memory_fit_exact_inkling2_1m_kv_and_conv_math() {
     let cfg_no_mtp = Inkling2Config::mini(false);
     let cfg_mtp = Inkling2Config::mini(true);
 
-    // FP32 short-conv: 48 * (2*1024 + 2*2304) * 4 * 4 = 5,111,808 B.
-    let fixed_conv: u64 = 48 * (2 * 1024 + 2 * 2304) * 4 * 4;
-    assert_eq!(fixed_conv, 5_111_808);
+    // The history retains the previous three rows. The MTP RNN stays FP32 for either KV format.
+    let fixed_conv: u64 = 48 * (2 * 1024 + 2 * 2304) * 3 * 4;
+    let rnn = 2304 * 4;
+    assert_eq!(fixed_conv, 3_833_856);
 
     // The GPU allocator (gpu_state.h) stores target KV as BF16 (2 B/elem = 160 MiB SWA + 32 GiB full at 1M).
     // MTP KV (gpu_mtp_state.h) stays FP32 (4 B/elem = 16 MiB + 8 GiB at 1M).
@@ -161,7 +162,7 @@ fn memory_fit_exact_inkling2_1m_kv_and_conv_math() {
     assert_eq!(memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 1_048_576, false), fixed_swa + 32 * GIB + fixed_conv);
     assert_eq!(
         memory_fit::inkling2_stream_bytes(&cfg_mtp, 1_048_576, true),
-        fixed_swa + 32 * GIB + fixed_conv + 16 * MIB + 8 * GIB
+        fixed_swa + 32 * GIB + fixed_conv + 16 * MIB + 8 * GIB + rnn
     );
 
     // Uniform widths: FP32 doubles the target KV, and BF16 for both matches state.h.
@@ -171,7 +172,7 @@ fn memory_fit_exact_inkling2_1m_kv_and_conv_math() {
     );
     assert_eq!(
         memory_fit::inkling2_stream_bytes_with_kv_bytes(&cfg_mtp, 1_048_576, true, 2, 2),
-        fixed_swa + 32 * GIB + fixed_conv + 8 * MIB + 4 * GIB
+        fixed_swa + 32 * GIB + fixed_conv + 8 * MIB + 4 * GIB + rnn
     );
 }
 
@@ -196,8 +197,10 @@ fn runtime_moe_fit_matches_inkling_workspace_and_grouped_slot_limit() {
         (256, 32, 298_910_208),
         (2048, 16, 747_716_096),
         (2048, 24, 632_009_472),
-        (0, 16, 41_627_648),
+        (0, 16, 747_716_096),
     ] {
+        let rows = if prefill == 0 { 2048 } else { prefill }.min(16384 / k);
+        let workspace = workspace + if cfg.has_mtp { 112_032_224 + 26_800_896 + rows * 54_272 } else { 0 };
         let argv = [
             "crucible-server",
             dir.to_str().unwrap(),

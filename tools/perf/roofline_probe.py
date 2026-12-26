@@ -2,6 +2,7 @@
 """Hardware-counter roofline of one GPU workload on gfx1151: live clock and power, per-kernel time, counters, ISA.
 
   roofline_probe.py sample OUT.csv [--period-ms 10] [--device DIR] -- CMD...
+  roofline_probe.py rails TELEMETRY.csv [--windows LOG] [--json OUT]
   roofline_probe.py isa OBJECT --kernel REGEX [--kernel REGEX ...] [--llvm DIR] [--json OUT]
   roofline_probe.py report --windows LOG --telemetry CSV --trace DIR [--counters DIR ...] [--isa JSON] [--rows N] [--json OUT]
 
@@ -41,10 +42,15 @@ DRAM_GBS = 245.5  # docs/CALIBRATION.md, best cold read
 DEVICE = "/sys/class/drm/card1/device"
 
 # Sensor values of one instant: time (ns), clock now (MHz), package power (W), edge temperature (C), then gpu_metrics:
-# mean GPU clock (MHz), GPU and CPU core power (W), fabric clock (MHz), DRAM reads and writes (MB/s, 16 bits), and the
-# milliseconds that each power limiter was active (sustained, fast, slow) or the GPU thermal limiter.
-Sample = collections.namedtuple("Sample", "t sclk ppt temp gfxclk gfx_w cores_w fclk dram_r dram_w spl fppt sppt thm_gfx",
-                                defaults=(None,) * 10)
+# mean GPU clock (MHz), GPU and CPU core power (W), fabric clock (MHz), DRAM reads and writes (MB/s, 16 bits), the
+# milliseconds that each power limiter was active (sustained, fast, slow) or the GPU thermal limiter, and the extended
+# gpu_metrics_v3_0 power rails (socket, APU, IPU, dGPU, derived APU SoC/uncore residual) plus SoC and memory clocks.
+Sample = collections.namedtuple(
+    "Sample",
+    "t sclk ppt temp gfxclk gfx_w cores_w fclk dram_r dram_w spl fppt sppt thm_gfx "
+    "socket_w apu_w ipu_w dgpu_w soc_w socclk uclk",
+    defaults=(None,) * 17,
+)
 METRICS_SIZE = 264  # struct gpu_metrics_v3_0 in the kernel header kgd_pp_interface.h, natural alignment
 Window = collections.namedtuple("Window", "rep len ms mono boot")
 Dispatch = collections.namedtuple("Dispatch", "name grid wg start end id", defaults=(None,))
@@ -67,16 +73,42 @@ def parse_dpm(text):
 
 
 def parse_metrics(raw):
-    """The gpu_metrics part of a Sample, or no values for another layout."""
+    """Parse struct gpu_metrics_v3_0 (Linux kgd_pp_interface.h, 264 bytes, natural alignment).
+
+    Verified offsets on gfx1151 (SMU v14.0.0):
+      94: average_dram_reads (u16), 96: average_dram_writes (u16)
+      112: average_socket_power (u32, mW), 116: average_ipu_power (u16, mW), 118: pad (u16)
+      120: average_apu_power (u32, mW), 124: average_gfx_power (u32, mW),
+      128: average_dgpu_power (u32, mW), 132: average_all_core_power (u32, mW)
+      174: average_gfxclk_frequency (u16), 176: average_socclk_frequency (u16),
+      182: average_fclk_frequency (u16), 186: average_uclk_frequency (u16)
+      232: throttle_residency_spl, fppt, sppt, thm_core, thm_gfx (5 x u32)
+    gpu_metrics_v3_0 has no dedicated average_soc_power register (unlike v2_x); soc_w derives the APU SoC/uncore
+    residual (VDDCR_SOC: MALL, Infinity Fabric, LPDDR5X PHY, and I/O) as apu_w - (gfx_w + cores_w + ipu_w) when
+    average_apu_power > 0.
+    """
     if len(raw) < METRICS_SIZE or struct.unpack_from("<HB", raw, 0) != (METRICS_SIZE, 3):
         return {}
-    gfx_mw, _, cores_mw = struct.unpack_from("<3I", raw, 124)
     dram_r, dram_w = struct.unpack_from("<2H", raw, 94)
-    gfxclk, = struct.unpack_from("<H", raw, 174)
+    socket_mw, ipu_mw = struct.unpack_from("<IH", raw, 112)
+    apu_mw, gfx_mw, dgpu_mw, cores_mw = struct.unpack_from("<4I", raw, 120)
+    gfxclk, socclk = struct.unpack_from("<2H", raw, 174)
     fclk, = struct.unpack_from("<H", raw, 182)
+    uclk, = struct.unpack_from("<H", raw, 186)
     spl, fppt, sppt, _, thm_gfx = struct.unpack_from("<5I", raw, 232)
-    return dict(gfxclk=gfxclk, gfx_w=gfx_mw / 1e3, cores_w=cores_mw / 1e3, fclk=fclk, dram_r=dram_r, dram_w=dram_w,
-                spl=spl, fppt=fppt, sppt=sppt, thm_gfx=thm_gfx)
+    socket_w = socket_mw / 1e3
+    ipu_w = ipu_mw / 1e3
+    apu_w = apu_mw / 1e3
+    gfx_w = gfx_mw / 1e3
+    dgpu_w = dgpu_mw / 1e3
+    cores_w = cores_mw / 1e3
+    soc_w = apu_w - (gfx_w + cores_w + ipu_w) if apu_mw > 0 else None
+    return dict(
+        gfxclk=gfxclk, gfx_w=gfx_w, cores_w=cores_w, fclk=fclk, dram_r=dram_r, dram_w=dram_w,
+        spl=spl, fppt=fppt, sppt=sppt, thm_gfx=thm_gfx,
+        socket_w=socket_w, apu_w=apu_w, ipu_w=ipu_w, dgpu_w=dgpu_w, soc_w=soc_w,
+        socclk=socclk, uclk=uclk,
+    )
 
 
 def read_int(path):
@@ -127,6 +159,22 @@ def load_samples(path):
         return [Sample(int(r.pop("t")), **{k: num(v) for k, v in r.items()}) for r in csv.DictReader(f)]
 
 
+def unaccounted_power_w(sample):
+    """Package power not explained by the individual rails of one Sample.
+
+    When derived soc_w is present, this measures sensor skew between total package power (PPT or socket_w) and the
+    summed rails (gfx_w + soc_w + cores_w + ipu_w + dgpu_w). When soc_w is absent (legacy telemetry CSVs), it measures
+    total non-GFX, non-core package power.
+    """
+    pkg = sample.ppt if sample.ppt is not None else sample.socket_w
+    if pkg is None or sample.gfx_w is None or sample.cores_w is None:
+        return None
+    known = sample.gfx_w + sample.cores_w + (sample.ipu_w or 0.0) + (sample.dgpu_w or 0.0)
+    if sample.soc_w is not None:
+        known += sample.soc_w
+    return pkg - known
+
+
 def summarize(samples, start, end):
     inside = [s for s in samples if start <= s.t <= end]
     out = {"n": len(inside)}
@@ -134,11 +182,16 @@ def summarize(samples, start, end):
         v = [getattr(s, key) for s in inside if getattr(s, key) is not None]
         if v:
             out[key] = v[-1] - v[0]
-    for key in ("sclk", "ppt", "temp", "gfxclk", "gfx_w", "cores_w", "fclk", "dram_r", "dram_w"):
+    for key in ("sclk", "ppt", "temp", "gfxclk", "gfx_w", "cores_w", "fclk", "dram_r", "dram_w",
+                "socket_w", "apu_w", "ipu_w", "dgpu_w", "soc_w", "socclk", "uclk"):
         v = [getattr(s, key) for s in inside if getattr(s, key) is not None]
         if v:
             out |= {f"{key}_min": min(v), f"{key}_median": statistics.median(v), f"{key}_max": max(v),
                     f"{key}_mean": statistics.fmean(v)}
+    unacc = [u for s in inside if (u := unaccounted_power_w(s)) is not None]
+    if unacc:
+        out |= {"unaccounted_w_min": min(unacc), "unaccounted_w_median": statistics.median(unacc),
+                "unaccounted_w_max": max(unacc), "unaccounted_w_mean": statistics.fmean(unacc)}
     return out
 
 
@@ -441,6 +494,62 @@ def merge_counters(folders, window_rows):
     return {k: dict(v) for k, v in total.items()}
 
 
+def format_rails_table(window_summaries):
+    """Render a Markdown table of gpu_metrics_v3_0 power rails and fabric/memory clocks for summarized windows."""
+    def show(s, k, p=1):
+        val = s.get(k)
+        if val is None:
+            return "-"
+        if abs(val) < 0.5 * 10 ** -p:
+            val = 0.0
+        return f"{val:.{p}f}"
+    rows = []
+    for s in window_summaries:
+        clocks = " / ".join(show(s, k + "_mean", 0) for k in ("fclk", "uclk", "socclk"))
+        rows.append([
+            s.get("rep", "-"),
+            s.get("len", "-"),
+            show(s, "ppt_mean"),
+            show(s, "socket_w_mean"),
+            show(s, "apu_w_mean"),
+            show(s, "gfx_w_mean"),
+            show(s, "soc_w_mean"),
+            show(s, "cores_w_mean", 2),
+            show(s, "ipu_w_mean", 2),
+            show(s, "unaccounted_w_mean", 2),
+            clocks,
+        ])
+    return table(
+        ["repeat", "tokens", "PPT mean (W)", "socket mean (W)", "APU mean (W)", "GFX mean (W)",
+         "SoC/uncore derived (W)", "cores mean (W)", "IPU mean (W)", "unaccounted (W)",
+         "fclk / uclk / socclk (MHz)"],
+        rows,
+    )
+
+
+def report_rails(args):
+    """Summarize gpu_metrics_v3_0 power rails from a sampled CSV, over WINDOW spans or the full capture."""
+    samples = load_samples(args.telemetry)
+    if args.windows:
+        windows = parse_windows(Path(args.windows).read_text())
+        entries = []
+        for w in windows:
+            s = summarize(samples, *w.mono)
+            s |= {"rep": w.rep, "len": w.len, "ms": w.ms}
+            entries.append(s)
+    else:
+        start = samples[0].t if samples else 0
+        end = samples[-1].t if samples else 0
+        s = summarize(samples, start, end)
+        s |= {"rep": 0, "len": "-"}
+        entries = [s]
+    lines = ["## Power rails (gpu_metrics_v3_0)", "", format_rails_table(entries)]
+    print("\n".join(lines))
+    if args.json:
+        Path(args.json).write_text(json.dumps({"windows": entries}, indent=1))
+    return 0
+
+
 def report(args):
     windows = parse_windows(Path(args.windows).read_text())
     samples = load_samples(args.telemetry)
@@ -458,6 +567,9 @@ def report(args):
                          " / ".join(show(s, "sclk_" + k) for k in ("min", "median", "mean", "max")),
                          " / ".join(show(s, "ppt_" + k) for k in ("min", "median", "max")), show(s, "temp_max"),
                          show(s, "loss_ms", 1)] for s in data["windows"]]))
+    if any(any(s.get(k) is not None for k in ("socket_w_mean", "gfx_w_mean", "soc_w_mean", "cores_w_mean"))
+           for s in data["windows"]):
+        lines += ["", "## Power rails (gpu_metrics_v3_0)", "", format_rails_table(data["windows"])]
     trace_windows = [w for w in parse_windows(Path(args.trace, "run.log").read_text()) if w.len == last]
     trace = cut(load_trace(args.trace), trace_windows[-1])
     stages = classify(trace, args.rows)
@@ -527,6 +639,10 @@ def main(argv):
     s.add_argument("--rows", type=int, default=8192)
     s.add_argument("--reference", type=int, default=2900)
     s.add_argument("--json")
+    s = sub.add_parser("rails")
+    s.add_argument("telemetry")
+    s.add_argument("--windows")
+    s.add_argument("--json")
     args = p.parse_args(argv)
     if args.mode == "sample":
         if not command:
@@ -536,6 +652,8 @@ def main(argv):
         text = json.dumps(audit_binary(args.binary, args.kernel, args.llvm), indent=1)
         Path(args.json).write_text(text) if args.json else print(text)
         return 0
+    if args.mode == "rails":
+        return report_rails(args)
     return report(args)
 
 

@@ -6,6 +6,7 @@
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
 #include "../../layers/numerics.h"
+#include "../../runtime/pass_wait.h"
 #include "arena_plan.h"
 #include "config.h"
 #include "kv_pool_layout.h"
@@ -1054,6 +1055,7 @@ struct Glm5NextDeviceWorkspace {
   DecodeGraphEntry decode_graphs[kMaxDecodeGraphs]{};
   int decode_graph_next = 0;
   hipStream_t graph_stream = nullptr;
+  crucible::runtime::PassWait<crucible::runtime::StreamEvent> pass_wait;
 
   hipStream_t EnsureGraphStream() {
     if (!graph_stream) HIP_OK(hipStreamCreate(&graph_stream));

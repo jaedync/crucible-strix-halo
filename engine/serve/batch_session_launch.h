@@ -170,7 +170,9 @@ void BatchSession<E>::LimitPhaseRows(const Request& state, LaunchPlan& launch) c
   const int width = state.Route(state.PromptPhase(state.cursor)).first;
   const int end = state.options.think_moe_end;
   int limit = width && width != kTopK ? PhaseRows(width) : launch.rows;
-  if (width != kTopK && end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
+  const auto start = state.options.think_moe_start;
+  if (start > int64_t(state.cursor)) limit = std::min(limit, int(start) - int(state.cursor));
+  if ((width != kTopK || start >= 0) && end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
   launch.Limit(limit);
 }
 

@@ -16,6 +16,7 @@ use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
 mod choices;
+mod pro;
 mod retry;
 #[cfg(test)]
 mod tests;
@@ -291,6 +292,8 @@ pub struct Handler<'s> {
     choice_tokens: usize,
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
+    pro_ready: Option<crate::pro::recipe::Ready>,
+    pro_worker: bool,
     /// The thoughts that the server closed.
     closed_thoughts: usize,
     /// The tokens that the server wrote for its closes.
@@ -308,7 +311,7 @@ enum Outcome {
 
 impl<'s> Handler<'s> {
     pub fn new(service: &'s Service, wire: Wire, req: Incoming) -> Handler<'s> {
-        Handler {
+        let handler = Handler {
             service,
             wire,
             req,
@@ -321,8 +324,14 @@ impl<'s> Handler<'s> {
             client_checked: monotonic(),
             choice_tokens: 0,
             group: None,
+            pro_ready: None,
+            pro_worker: false,
             closed_thoughts: 0,
             forced_tokens: 0,
+        };
+        match service.backend.experimental_pro() {
+            Some((event, high, exact)) => handler.with_pro_ready(event, high, exact),
+            None => handler,
         }
     }
 
@@ -476,7 +485,10 @@ impl<'s> Handler<'s> {
                 headers.push(("Retry-After".into(), "1".into()));
             }
             let r = self.wire.send_json(error.status, &body, &headers);
-            if r.is_ok() {
+            // GET already released its read deadline. A refused Expect client will not send a body.
+            if r.is_ok() && self.req.command == "POST" && !self.req.headers.as_ref().and_then(|h| h.get("Expect"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+            {
                 self.discard_body();
             }
             r
@@ -954,7 +966,11 @@ impl<'s> Handler<'s> {
         if let Some(adapter) = self.adapter.clone() {
             request = adapter.prompt_request(request, &self.api_body)?;
         }
+        let pro = self.pro_recipe(&request, &body, &options)?;
         *admitted = service.admit_client(address)?;
+        if let Some(recipe) = pro {
+            return self.serve_pro(&request, recipe, adapted);
+        }
         let (request, prompt_ids, offsets) = service.plan(&request)?;
         let mut options = Dict::new();
         if let Some(crid) = self.client_request_id() {
@@ -1053,11 +1069,10 @@ impl<'s> Handler<'s> {
     ) -> Res<()> {
         self.with_output(|o, w, _| o.start(w))?;
         let mut job = self.wire.jobs.last().unwrap().clone();
-        let mut prompt_count = prompt_ids.len();
-        let mut first_id = 0usize;
+        let mut first_id = if self.wire.jobs.len() > 1 { self.out().ids.len() } else { 0 };
+        let mut prompt_count = prompt_ids.len() + first_id;
         let mut event = first;
-        let loop_guard_armed =
-            self.service.thinking_loop_guard_active(request) && self.service.tokenizer.has("think_close_ids");
+        let loop_guard_armed = self.guard_active(request);
         let mut loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
         loop {
             let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
@@ -1074,7 +1089,7 @@ impl<'s> Handler<'s> {
                     }
                 }
             };
-            let is_stop = self.service.tokenizer.is_stop(token)?;
+            let is_stop = !request.ignore_eos && self.service.tokenizer.is_stop(token)?;
             let outcome = if is_stop {
                 self.keep_end_of_turn(
                     request,
@@ -1430,7 +1445,9 @@ impl<'s> Handler<'s> {
             return Ok(None);
         }
         let mut continuation = concat(prompt_ids, &self.out().ids);
-        if self.out().closed.is_some() && service.tokenizer.has("closed_think_ids") {
+        // A pro worker keeps the private cue in the held prefix but not in the visible thought.
+        // Re-encoding that text would drop the cue and force a cold open instead of an append.
+        if !self.pro_worker && self.out().closed.is_some() && service.tokenizer.has("closed_think_ids") {
             let out = self.out();
             if let Some(canonical) = service.tokenizer.closed_think_ids(&out.think.reasoning, &out.ids)? {
                 let rendered = concat(prompt_ids, &canonical);

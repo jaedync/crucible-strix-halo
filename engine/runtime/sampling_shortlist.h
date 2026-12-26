@@ -18,6 +18,13 @@ struct Shortlist {
 };
 struct RowPeaks { int ids[kPackedRows]; };
 
+inline std::optional<float> ChosenLogit(const Shortlist& list, int chosen) {
+  if (list.count > kShortlistLimit) return std::nullopt;
+  for (unsigned i = 0; i < list.count; ++i)
+    if (list.ids[i] == chosen) return list.values[i];
+  return std::nullopt;
+}
+
 // If the hash starts with b ones, 1-U >= 2^(-b-1), including b=52.
 // A logit gap above (5+b)*T implies exp(-gap/T)/(1-U) < 1/37.
 // The maximum logit always beats that rate. No device transcendental is needed.
@@ -26,10 +33,11 @@ __device__ inline bool RaceContender(double gap, double temperature, uint64_t ke
   return gap <= (5 + b) * temperature;
 }
 
-template <bool Race>
+template <bool Race, bool MinP = false>
 __global__ void __launch_bounds__(256) SamplingShortlistKernel(const float* logits, int vocab, RowPeaks peaks,
-                                                              double temperature, uint64_t seed, uint64_t pos,
+                                                              double temperature_or_gap, uint64_t seed, uint64_t pos,
                                                               Shortlist* out) {
+  const double temperature = temperature_or_gap;
   __shared__ unsigned counts[kTailBins];
   const int r = blockIdx.y;
   Shortlist& list = out[r];
@@ -47,7 +55,12 @@ __global__ void __launch_bounds__(256) SamplingShortlistKernel(const float* logi
       continue;
     }
     const double gap = peak - x;
-    if constexpr (Race) {
+    if constexpr (MinP) {
+      // Gather the whole min-p support, including boundary ties. The host
+      // repeats the double-precision weight comparison before the keyed draw.
+      const double max_gap = temperature_or_gap;
+      if (gap > max_gap) continue;
+    } else if constexpr (Race) {
       if (!RaceContender(gap, temperature, key, i)) continue;
     } else if (gap >= kTailStart * temperature) {
       const double bin = gap * kBinsPerUnit / temperature - kTailStart * kBinsPerUnit;
@@ -66,6 +79,7 @@ __global__ void __launch_bounds__(256) SamplingShortlistKernel(const float* logi
   }
 }
 
+template <bool GatherMinP = false>
 inline std::vector<Shortlist> CollectShortlists(const float* logits, int vocab, std::span<const int> peaks,
                                                 const Options& o, uint64_t pos, Shortlist* device) {
   if (peaks.empty() || peaks.size() > kPackedRows || vocab < 1 || vocab > kVocab ||
@@ -78,7 +92,10 @@ inline std::vector<Shortlist> CollectShortlists(const float* logits, int vocab, 
   const size_t bytes = host.size() * sizeof(Shortlist);
   HIP_OK(hipMemsetAsync(device, 0, bytes, 0));
   const dim3 grid(128, unsigned(peaks.size()));
-  if (o.top_p == 1)
+  if (GatherMinP && o.top_p == 1 && o.min_p > 0 && o.min_p <= 1) {
+    const double gap = (-std::log(o.min_p) + 1e-12) * o.temperature;
+    SamplingShortlistKernel<true, true><<<grid, 256>>>(logits, vocab, p, gap, o.seed, pos, device);
+  } else if (o.top_p == 1)
     SamplingShortlistKernel<true><<<grid, 256>>>(logits, vocab, p, o.temperature, o.seed, pos, device);
   else
     SamplingShortlistKernel<false><<<grid, 256>>>(logits, vocab, p, o.temperature, o.seed, pos, device);

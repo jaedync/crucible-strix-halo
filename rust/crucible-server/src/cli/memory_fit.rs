@@ -120,7 +120,7 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
     let conv_channels = 2u64.saturating_mul(kv_dim).saturating_add(2u64.saturating_mul(cfg.hidden_size.max(0) as u64));
     let conv_bytes = (cfg.logical_apps.max(0) as u64)
         .saturating_mul(conv_channels)
-        .saturating_mul(cfg.sconv_kernel.max(0) as u64)
+        .saturating_mul(cfg.sconv_kernel.saturating_sub(1).max(0) as u64)
         .saturating_mul(CONV_ELEM_BYTES);
     let mut total = swa_bytes.saturating_add(full_bytes).saturating_add(conv_bytes);
     if include_mtp && cfg.has_mtp {
@@ -130,7 +130,8 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
             .saturating_mul(ctx_u.min(cfg.mtp_sliding_window.max(0) as u64))
             .saturating_mul(mtp_tok);
         let mtp_full = (cfg.mtp_full_layers.max(0) as u64).saturating_mul(ctx_u).saturating_mul(mtp_tok);
-        total = total.saturating_add(mtp_swa).saturating_add(mtp_full);
+        let rnn = (cfg.hidden_size.max(0) as u64).saturating_mul(4);
+        total = total.saturating_add(mtp_swa).saturating_add(mtp_full).saturating_add(rnn);
     }
     total
 }
@@ -220,114 +221,7 @@ pub fn muse_glimmer_workspace_bytes(
     prefill_rows: i64,
     dflash: bool,
 ) -> u64 {
-    let align256 = |n: u64| n.saturating_add(255) & !255u64;
-    let max_b = if dflash { streams.clamp(1, 8) as u64 } else { 1 };
-    // Conservatively size for 31-node tree verify (32 rows) when DFlash is enabled.
-    let verify_cap: u64 = if dflash { 32 } else { 16 };
-    let r = (prefill_rows.max(1) as u64).max(verify_cap.saturating_mul(max_b));
-    let r_panel = (r.saturating_add(127) / 128).saturating_mul(128);
-    let max_log_rows = verify_cap.saturating_mul(max_b);
-
-    let d = cfg.hidden_size.max(0) as u64;
-    let i = cfg.intermediate_size.max(0) as u64;
-    let q = (cfg.q_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
-    let kv = (cfg.kv_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
-    let head_stride = (((cfg.vocab_size.max(0) as u64).saturating_add(127)) / 128).saturating_mul(128);
-
-    // Target MuseDeviceWorkspace activations, logits, exl3_xh panels, Split-K partials, and sampler scratch.
-    let act_floats = r.saturating_mul(
-        3u64.saturating_mul(d)
-            .saturating_add(3u64.saturating_mul(q))
-            .saturating_add(2u64.saturating_mul(kv))
-            .saturating_add(2u64.saturating_mul(i)),
-    );
-    let exl3_xh_halves = 4u64.saturating_mul(r_panel).saturating_mul(d).max(r_panel.saturating_mul(i));
-    let max_o = 2u64
-        .saturating_mul(q)
-        .saturating_add(2u64.saturating_mul(kv))
-        .max(2u64.saturating_mul(i))
-        .max(head_stride);
-    let exl3_partial_floats = 8u64
-        .saturating_mul(max_o)
-        .max(32u64.saturating_mul(4).saturating_mul(i))
-        .max(32u64.saturating_mul(6).saturating_mul(d))
-        .max(32u64.saturating_mul(4).saturating_mul(2u64.saturating_mul(q).saturating_add(2u64.saturating_mul(kv))));
-    let split_kv_and_sample: u64 = (cfg.q_heads.max(0) as u64)
-        .saturating_mul(16)
-        .saturating_mul((cfg.head_dim.max(0) as u64).saturating_add(2))
-        .saturating_mul(4)
-        .saturating_add(2u64 << 20);
-    let target_ws = align256(act_floats.saturating_mul(4))
-        .saturating_add(align256(r.saturating_mul(4)))
-        .saturating_add(align256(max_log_rows.saturating_mul(head_stride).saturating_mul(4)))
-        .saturating_add(align256(exl3_xh_halves.saturating_mul(2)))
-        .saturating_add(align256(exl3_partial_floats.saturating_mul(4)))
-        .saturating_add(split_kv_and_sample);
-
-    // Lazy FP16 expansion buffer (pre-sized to max layer matrix, capped at 256M halves = 512 MiB) for R >= 192.
-    let max_layer_halves = d
-        .saturating_mul(i)
-        .max(d.saturating_mul(q))
-        .max(d.saturating_mul(kv))
-        .min(256 * 1024 * 1024);
-    let fp16_tile = if r >= 192 { align256(max_layer_halves.saturating_mul(2)) } else { 0 };
-
-    let mut total = target_ws.saturating_add(fp16_tile);
-    if dflash {
-        // DFlash2 drafter weights (~2.35 GiB for 6.0bpw assistant) + draft_taps_ + draft_ws_ + verify_stagings_.
-        const DFLASH_WEIGHTS_BYTES: u64 = 2_406 * (1u64 << 20);
-        const DFLASH_TAPS: u64 = 5;
-        let feat_w = DFLASH_TAPS.saturating_mul(d);
-        let draft_taps = align256(r.saturating_mul(feat_w).saturating_mul(4));
-
-        // MuseDFlashDeviceWorkspace(g, commit_rows=256, max_b): assistant uses kv_dim=1024 (8x128), top_k=16, rank=256.
-        let commit_rows: u64 = 256;
-        let bk = 16u64.saturating_mul(max_b);
-        let p_rows = 15u64.saturating_mul(max_b);
-        let df_kv = kv.max(1024);
-        let conv_out = d / 4;
-        let df_xh_halves = commit_rows
-            .saturating_mul(feat_w)
-            .max(3u64.saturating_mul(bk).saturating_mul(d))
-            .max(bk.saturating_mul(i));
-        let df_partial_floats = 32u64
-            .saturating_mul(10)
-            .saturating_mul(d)
-            .max(32u64.saturating_mul(4).saturating_mul(i))
-            .max(32u64.saturating_mul(4).saturating_mul(q.saturating_add(2u64.saturating_mul(df_kv))));
-        let df_f32 = 128u64
-            .saturating_mul(feat_w)
-            .saturating_add(commit_rows.saturating_mul(2u64.saturating_mul(d).saturating_add(2u64.saturating_mul(df_kv))))
-            .saturating_add(bk.saturating_mul(
-                4u64.saturating_mul(d)
-                    .saturating_add(2u64.saturating_mul(conv_out))
-                    .saturating_add(2u64.saturating_mul(q))
-                    .saturating_add(2u64.saturating_mul(df_kv))
-                    .saturating_add(2u64.saturating_mul(i)),
-            ))
-            .saturating_add(p_rows.saturating_mul(d.saturating_add(head_stride).saturating_add(256 * 16 + 512)));
-        let draft_ws = align256(df_xh_halves.saturating_mul(2))
-            .saturating_add(align256(df_partial_floats.saturating_mul(4)))
-            .saturating_add(align256(df_f32.saturating_mul(4)))
-            .saturating_add(align256(p_rows.saturating_mul(256 * 16 + 64).saturating_mul(4)));
-
-        // verify_stagings_ (max_b) + single staging_ (1): SWA layers * 2 (K+V) * verify_cap * kv * BF16.
-        let one_staging = align256(
-            (cfg.total_sliding_layers.max(0) as u64)
-                .saturating_mul(2)
-                .saturating_mul(verify_cap)
-                .saturating_mul(kv)
-                .saturating_mul(MUSE_GLIMMER_GPU_KV_ELEM_BYTES),
-        );
-        let stagings = one_staging.saturating_mul(max_b.saturating_add(1));
-
-        total = total
-            .saturating_add(DFLASH_WEIGHTS_BYTES)
-            .saturating_add(draft_taps)
-            .saturating_add(draft_ws)
-            .saturating_add(stagings);
-    }
-    total
+    super::muse_fit::workspace(cfg, streams, prefill_rows, dflash.then_some(super::muse_fit::DENSE), false)
 }
 
 /// Check whether a Muse-Glimmer serving layout fits within `budget_bytes` for an explicit or default `prefill_rows`.
@@ -346,26 +240,10 @@ pub fn muse_glimmer_layout_fits_uma_with_prefill(
     prefill_rows: i64,
     dflash: bool,
 ) -> Result<u64, u64> {
-    let total_streams = full_streams.max(0).saturating_add(short_streams.max(0)).max(1);
-    let eff_prefill = if prefill_rows > 0 { prefill_rows } else { full_ctx.clamp(1, 2048) };
-    let fixed_workspace = muse_glimmer_workspace_bytes(cfg, total_streams, eff_prefill, dflash);
-    let dflash_per_stream: u64 = if dflash { 44 * (1u64 << 20) } else { 0 };
-    let full_bytes = (full_streams.max(0) as u64)
-        .saturating_mul(muse_glimmer_stream_bytes(cfg, full_ctx).saturating_add(dflash_per_stream));
-    let short_bytes = (short_streams.max(0) as u64)
-        .saturating_mul(muse_glimmer_stream_bytes(cfg, short_ctx).saturating_add(dflash_per_stream));
-    let cache_bytes = (cache_mib.max(0) as u64).saturating_mul(1u64 << 20);
-    let need = weights_bytes
-        .saturating_add(fixed_workspace)
-        .saturating_add(reserve_bytes)
-        .saturating_add(full_bytes)
-        .saturating_add(short_bytes)
-        .saturating_add(cache_bytes);
-    if need < u64::MAX && need <= budget_bytes {
-        Ok(need)
-    } else {
-        Err(need)
-    }
+    super::muse_fit::Layout {
+        full: (full_streams, full_ctx), short: (short_streams, short_ctx), cache_mib,
+        prefill_rows, draft: dflash.then_some(super::muse_fit::DENSE), exact: false,
+    }.fits(budget_bytes, weights_bytes, reserve_bytes, cfg)
 }
 
 /// Check whether a Muse-Glimmer serving layout fits within `budget_bytes` using the default fast prefill grid.
@@ -432,6 +310,11 @@ pub fn glm5next_stream_bytes(cfg: &super::formats::Glm5NextConfig, ctx: i64, _in
     super::glm5next_fit::slot(cfg, ctx)
 }
 
+/// Capture allocates a payload before StoreGrid evicts old entries from its four-entry minimum.
+pub(super) fn checkpoint_peak(budget: u64, payload: u64) -> u64 {
+    budget.max(payload.saturating_mul(4)).saturating_add(payload)
+}
+
 /// Check whether a GLM-5.3-Flash serving layout with optional split full/short slots fits within `budget_bytes`.
 #[allow(clippy::too_many_arguments)]
 pub fn glm5next_layout_fits_uma(
@@ -461,7 +344,9 @@ pub fn glm5next_layout_fits_uma(
     }
     let pooled_slots = super::glm5next_fit::pooled_kv_and_slots_bytes(cfg, streams, full_ctx);
     let scratch = super::glm5next_fit::scratch(cfg, full_ctx, streams, run);
-    let cache_bytes = (cache_mib as u64).saturating_mul(1u64 << 20);
+    // The shared checkpoint store retains at least four entries, even under a small explicit cap.
+    let mib = if cache_mib == 0 { 512 } else { cache_mib as u64 };
+    let cache_bytes = checkpoint_peak(mib.saturating_mul(1 << 20), super::glm5next_fit::fixed_slot_bytes(cfg));
     let need = weights_bytes
         .saturating_add(reserve_bytes)
         .saturating_add(scratch)
@@ -1110,7 +995,10 @@ pub fn deepseekv41_layout_fits_uma_with_vision(
         .saturating_mul(cfg.engram_concat_dim().saturating_mul(4));
     // Reserve Dsv41HeadScreen::Bytes() even if the optional screen falls back at load.
     let screen = if (cfg.hidden_size, cfg.vocab_size) == (5120, 129_280) { 186_250_496 } else { 0 };
-    let cache_bytes = (cache_mib as u64).saturating_mul(1u64 << 20);
+    // Dsv41PagedKvManager stores the recurrent state, Engram suffix and four flag bytes.
+    let suffix = if cfg.engram_layer_ids.is_empty() { 0 } else { cfg.engram_max_ngram_size.saturating_sub(1).max(0) as u64 };
+    let entry = deepseekv41_fixed_slot_bytes(cfg, include_mtp).saturating_add(suffix.saturating_mul(4)).saturating_add(4);
+    let cache_bytes = checkpoint_peak((cache_mib as u64).saturating_mul(1 << 20), entry);
     let need = weights_bytes
         .saturating_add(reserve_bytes)
         .saturating_add(workspace)
@@ -1292,7 +1180,7 @@ mod tests {
             let slot = |rows: u64| {
                 let swa = rows.min(1024);
                 let mtp = if draft { 2 * swa + rows } else { 0 };
-                48 * 6656 * 4 * 4 + (40 * swa + 8 * rows) * 4096 + mtp * 8192
+                48 * 6656 * 3 * 4 + (40 * swa + 8 * rows) * 4096 + mtp * 8192 + if draft { 9216 } else { 0 }
             };
             let need = (14 << 30) + ((reserve + cache as u64) << 20)
                 + (streams - short) as u64 * slot(ctx as u64) + short as u64 * slot(ctx as u64 / 2);
@@ -1492,7 +1380,8 @@ mod tests {
             + 186_250_496
             + (256u64 << 20)
             + 2 * 4096 * cfg.engram_concat_dim() * 4
-            + pooled_1m;
+            + pooled_1m
+            + 5 * 2_930_704;
         for vision in [false, true] {
             let weights = text + if vision { deepseekv41_vision_weight_bytes(&cfg, false) } else { 0 };
             let expected = weights + base_overhead + if vision { deepseekv41_vision_workspace_bytes(&cfg) } else { 0 };
@@ -1507,7 +1396,7 @@ mod tests {
                 deepseekv41_layout_fits_uma_with_vision(
                     122 << 30, weights, 6 << 30, &cfg, 1, 1_048_576, 0, 0, 2048, 4096, true, vision,
                 ),
-                Ok(expected + (2 << 30)),
+                Ok(expected - 4 * 2_930_704 + (2 << 30)),
             );
             assert_eq!(fit(expected), Ok(expected));
             assert_eq!(fit(expected - 1), Err(expected));

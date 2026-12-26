@@ -6,6 +6,7 @@
 #include "../../exl3/head_screen.h"
 #include "head_policy.h"
 #include "../../gfx1151/common.h"
+#include "../../runtime/pass_wait.h"
 #include "arena_plan.h"
 #include "geometry.h"
 #include "gpu_arena.h"
@@ -306,6 +307,7 @@ struct Inkling2DeviceWorkspace {
   uint64_t* sample_seeds = nullptr;
   uint64_t* sample_positions = nullptr;
   float* sample_temps = nullptr;
+  crucible::runtime::PassWait<crucible::runtime::StreamEvent> pass_wait;
 
   Inkling2DeviceWorkspace(const Inkling2Geometry& g, int max_r, int max_logit_r = 0)
       : geom(g), max_tokens(max_r) {

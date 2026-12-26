@@ -16,6 +16,7 @@ namespace crucible {
 inline constexpr int kHeadScreenGroupSize = 64;
 inline constexpr int kHeadScreenDimQwen4 = 32 * kHeadScreenGroupSize;
 inline constexpr int kHeadScreenDimFlashNext = 40 * kHeadScreenGroupSize;
+inline constexpr int kHeadScreenDimHy4Flash = 48 * kHeadScreenGroupSize;
 inline constexpr int kHeadScreenMaxRows = 16;
 inline constexpr int kHeadScreenMaxBlocks = 2048;  // 2048 * 128 = 262,144 >= 248,320
 inline constexpr int kHeadScreenTopBGreedy = 32;   // 4,096 exact tokens (0/560 misses, 5.3x block-rank margin)
@@ -26,6 +27,14 @@ inline constexpr int kHeadScreenMaxShortlistK = 64;
 inline constexpr float kHeadScreenMaxShortlistMargin = 8.0f;
 // Keep >= 1 GiB free UMA headroom above the screen allocation so tight memory configs auto-disable cleanly.
 inline constexpr size_t kHeadScreenMinHeadroomBytes = 1024ull << 20;
+
+template <class Specs>
+constexpr bool HeadScreenCanSelect(const Specs& specs, int rows) {
+  for (int r = 0; r < rows; ++r) {
+    if (specs.k[r] > kHeadScreenMaxShortlistK || !(specs.margin[r] <= kHeadScreenMaxShortlistMargin)) return false;
+  }
+  return true;
+}
 
 enum class HeadScreenHint : uint8_t {
   kTopK = 0,    // Default: rescore top-64 128-token blocks (8,192 exact tokens)
@@ -47,8 +56,9 @@ inline bool ResolveHeadScreenMode(const char* raw, bool exact) {
   throw std::invalid_argument("CRUCIBLE_HEAD_SCREEN must be 0, 1, or auto");
 }
 
-// Supported EXL3 lm_head shapes for 2-bit front-ordered screening (Qwen4 and Flash-Next).
+// Only the K6 Hy4.1 head has a 3072-wide rescore specialization.
 constexpr bool HeadScreenSupportsLinear(int I, int O, int K, int front_s) {
+  if (I == kHeadScreenDimHy4Flash) return O == 120832 && K == 6 && front_s == 1;
   return (I == kHeadScreenDimQwen4 || I == kHeadScreenDimFlashNext) && O >= 128 && (O % 128) == 0 &&
          (O / 128) <= kHeadScreenMaxBlocks && front_s == 1 && (K == 5 || K == 6 || K == 7 || K == 8);
 }
@@ -104,8 +114,12 @@ constexpr size_t HeadScreenScratchBytes(int I, int O) {
   return maxima + chosen + rescored + partial + done + x_saved;
 }
 
-constexpr size_t HeadScreenTotalBytes(int I, int O) {
-  return HeadScreenWeightBytes(I, O) + HeadScreenScratchBytes(I, O);
+constexpr size_t HeadScreenErrorBytes(int I, int O, bool confidence) {
+  return confidence && I == kHeadScreenDimQwen4 ? size_t(O / 128) * sizeof(float) : 0;
+}
+
+constexpr size_t HeadScreenTotalBytes(int I, int O, bool confidence = false) {
+  return HeadScreenWeightBytes(I, O) + HeadScreenScratchBytes(I, O) + HeadScreenErrorBytes(I, O, confidence);
 }
 
 constexpr bool HeadScreenFitsMemory(size_t device_free, size_t host_free, size_t needed_bytes) {

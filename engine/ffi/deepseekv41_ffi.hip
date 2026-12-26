@@ -578,7 +578,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       }
     }
     try {
-      if (matched > 0) storage_->FinishRestore(slot_idx, matched, mtp_valid);
+      if (matched > 0) storage_->FinishRestore(slot_idx, matched, mtp_valid, res.matched_decoder_valid);
     } catch (...) {
       poisoned_ = true;
       throw;
@@ -588,7 +588,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     SlotStart start;
     start.restored_tokens = matched;
     start.restore_s = matched > 0 ? std::max(0.0, SteadyNowSeconds() - t0) : 0.0;
-    start.dec_rows = matched > 0 ? std::min<int>(static_cast<int>(matched), W) : 0;
+    start.dec_rows = res.matched_decoder_valid ? std::min<int>(static_cast<int>(matched), W) : 0;
     start.mtp_rows = mtp_valid ? std::min<int>(static_cast<int>(matched), W) : 0;
     start.history.assign(request.ids.begin(), request.ids.begin() + static_cast<ptrdiff_t>(matched));
     start.cache_key.assign(req_cache_key.begin(), req_cache_key.begin() + static_cast<ptrdiff_t>(matched));
@@ -636,7 +636,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       points = Dsv41ChunkCapturePoints(sl.prefill_cursor, chunk_end, total, sl.req.shared_prefix_tokens,
                                        sl.req.cache_prefix_tokens, sl.req.cache_breakpoints,
                                        paged_ ? prefill_checkpoint_interval_ : 0, img_spans, exact_mode,
-                                       sl.req.cache_control, /*allow_legacy_exact_splits=*/can_cache);
+                                       sl.req.cache_control);
     }
     bool device_mutated = false;
     try {
@@ -718,8 +718,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         sub_off = sub_end;
         sl.prefill_cursor = sub_end;
         if (paged_) {
-          CommitPagedPrefill(sl, has_capture && paged_capture && (is_last_sub || !exact_mode), cont.dec_valid,
-                             cont.mtp_valid);
+          CommitPagedPrefill(sl, has_capture && paged_capture, cont.dec_valid, cont.mtp_valid);
         }
         if (has_capture && can_cache) {
           crucible::deepseekv41::Dsv41GpuStateView view(sl.dev_state, stream_->handle);
@@ -1586,11 +1585,9 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     if (keep && !sl.pool_limited) {
       const int pos = sl.dev_state.pos;
       const int W = std::max(1, cfg_.geom.sliding_window);
-      // Only capture a checkpoint when GPU state and KvPagePool are synchronized (never mid-overflow-commit)
-      // and at least one token was computed beyond the restored prefix.
-      if (pos > 0 && sl.dev_state.pending_decoder_begin == 0 && sl.history.size() == static_cast<size_t>(pos) &&
-          sl.cache_key.size() == static_cast<size_t>(pos) &&
-          kv_mgr_->SequencePoolTokenCount(sl.pool_seq_id) == static_cast<size_t>(pos)) {
+      // Open reserves the whole prompt. Only written rows are safe, including during an overflow commit.
+      if (pos > 0 && sl.history.size() == static_cast<size_t>(pos) && sl.cache_key.size() == sl.history.size() &&
+          kv_mgr_->WrittenTokens(sl.pool_seq_id) >= static_cast<size_t>(pos)) {
         const bool dec_ok = sl.dev_state.decoder_window_valid && sl.decoder_contiguous_rows >= std::min(pos, W);
         const bool mtp_ok = dec_ok && dspark_enabled_ && sl.req.spec > 0 &&
                             sl.mtp_contiguous_rows >= std::min(pos, W) && sl.dev_state.mtp_pos == pos;

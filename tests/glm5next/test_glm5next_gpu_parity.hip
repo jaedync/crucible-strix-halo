@@ -3265,7 +3265,7 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     }
     hipLaunchKernelGGL(Glm5NextExl3PrefillK6Out128W4Kernel<false>, dim3((M_s + 127) / 128, O_s / 128), dim3(128), 0, nullptr,
                        d_tiles.ptr, d_xhp.ptr, d_svh.ptr, nullptr, d_y_ref.ptr, I_s, O_s, O_s, M_s);
-    // 2-strip MALL HalfGemmOutKernel<1> (FP32 out), Glm5NextHalfGemmOutF16Kernel (FP16 out), and FP16 in.
+    // 2-strip MALL HalfGemmOutKernel<1> (FP32 out), HalfGemmOutF16Kernel<1> (FP16 out), and FP16 in.
     LaunchGlm5NextLinearEx(lin, d_x32.ptr, M_s, O_s, d_y_strip32.ptr, sc, nullptr, false, false, false);
     LaunchGlm5NextLinearEx(lin, d_x32.ptr, M_s, O_s, d_y_strip16.ptr, sc, nullptr, false, false, true);
     LaunchGlm5NextLinearEx(lin, d_x16.ptr, M_s, O_s, d_y_f16in.ptr, sc, nullptr, false, true, false);

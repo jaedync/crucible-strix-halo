@@ -15,6 +15,7 @@
 #ifndef MODULAR_SKIP_SHARED_GLOBALS
 #include "../gfx1151/huffman_bf16_gemv.cuh"
 #include "ple_row_codec.h"
+#include "head_argmax.h"
 #endif
 
 namespace crucible {
@@ -1692,56 +1693,6 @@ __global__ void MtpFuseKernel(const float* __restrict__ hp, const float* __restr
   H[(size_t)r * kWide + c] = hp[(size_t)r * kWide + c] + ep[(size_t)r * kHidden + c % kHidden];
 }
 
-// ---- sampling --------------------------------------------------------------------
-
-// The greedy head's ID for a row with a NaN or +Inf logit. sampling::RequireFiniteHeadIds turns it into an error.
-inline constexpr int kNonfiniteId = -1;
-
-// Writes kNonfiniteId for a row with a NaN or +Inf logit: `>` skips a NaN, so without the flag such
-// a row gave its best finite token, or token 0, with no error. -Inf stays a masked logit, as in sampling.h.
-// The flag does not change b or i0, so a finite row gives the same ID as before.
-__global__ void __launch_bounds__(1024) ArgmaxKernel(const float* __restrict__ logits, int V,
-                                                     int* __restrict__ out) {
-  __shared__ float bv[32];
-  __shared__ int bi[32];
-  const int r = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  const float* lg = logits + (size_t)r * V;
-  float b = -INFINITY;
-  int i0 = 0;
-  bool bad = false;
-  for (int i = threadIdx.x; i < V; i += 1024) {
-    const float x = lg[i];
-    bad |= !(x < INFINITY);  // NaN or +Inf
-    if (x > b) {
-      b = x;
-      i0 = i;
-    }
-  }
-#pragma unroll
-  for (int m = 1; m < 32; m <<= 1) {
-    const float ov = __shfl_xor(b, m);
-    const int oi = __shfl_xor(i0, m);
-    if (ov > b || (ov == b && oi < i0)) {
-      b = ov;
-      i0 = oi;
-    }
-  }
-  if (lane == 0) {
-    bv[w] = b;
-    bi[w] = i0;
-  }
-  const bool row_bad = __syncthreads_or(bad);
-  if (threadIdx.x == 0) {
-    b = bv[0];
-    i0 = bi[0];
-    for (int i = 1; i < 32; ++i)
-      if (bv[i] > b || (bv[i] == b && bi[i] < i0)) {
-        b = bv[i];
-        i0 = bi[i];
-      }
-    out[r] = row_bad ? kNonfiniteId : i0;
-  }
-}
 #endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 }  // namespace crucible

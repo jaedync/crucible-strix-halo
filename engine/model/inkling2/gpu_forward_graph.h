@@ -59,6 +59,7 @@ class Inkling2ForwardGraphs {
     }
     ValidateForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, logits_mode, tap_ws, verify, capture);
     if (n_tokens == 0) return {};
+    ws.pass_wait.Begin(false);
     const int pos0 = st.pos;
     const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture, abl);
 
@@ -92,6 +93,7 @@ class Inkling2ForwardGraphs {
       throw std::invalid_argument("inkling2: ForwardOnDevice requires n_tokens <= kMaxGraphForwardTokens");
     }
     ValidateForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, logits_mode, tap_ws, verify, capture);
+    ws.pass_wait.Begin(false);
     const int pos0 = st.pos;
     const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture, abl);
     Cache::CachedGraph* entry = cache_.Find(key);
@@ -143,7 +145,7 @@ class Inkling2ForwardGraphs {
     k.kv_elem_bytes = int(KvElemBytes(st.kv_format));
     k.route = st.route;
     k.numerics_exact = crucible::NumericsExact();
-    k.kv_splits = k.numerics_exact ? 0 : SplitCount(ws, n_tokens, st.pos);
+    k.kv_splits = k.numerics_exact ? 0 : SplitCount(ws, n_tokens, st.pos, verify != nullptr);
     k.weights = addr(dw_);
     k.kv_base = addr(st.kv_arena.base);
     k.conv_base = addr(st.conv_arena.base);

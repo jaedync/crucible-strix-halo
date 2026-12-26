@@ -374,7 +374,7 @@ inline void EnqueueForwardBody(
 
       // 5. Q + Rel clip + log-scale + rel_proj + sink_proj.
       const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
-      const int splits = !tree && !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
+      const int splits = !tree && !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0, verify != nullptr) : 0;
       // Zero-materialization GQA-shared flash attention skips the [R, q_heads, rel_ext]
       // bias table and shares each KV tile across all 3 query heads. Require >=64 tokens
       // on SWA / within-rel chunks so the 8-KV-head grid saturates all 40 CUs.
@@ -621,6 +621,7 @@ inline void EnqueueForwardBody(
     std::swap(ws.h_cur, ws.h_next);
     if (on_app && (step.app >= 64 || ((on_app_mask >> step.app) & 1ULL))) {
       std::vector<float> h_host(size_t(n_tokens) * size_t(d));
+      const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(ws.pass_wait, stream);
       HIP_OK(hipMemcpyAsync(h_host.data(), ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
       on_app(step.app, h_host);
@@ -653,6 +654,8 @@ inline std::vector<float> FinishForwardTokensGpu(
     Inkling2DeviceWorkspace& ws, hipStream_t stream, ForwardLogitsMode logits_mode,
     Inkling2VerifyStaging* verify) {
   const auto& g = dw.geom;
+  // Sleep before sync or pageable D2H copy on long prompt passes so the CPU yields package power to the GPU.
+  ws.pass_wait.Sleep(stream);
   if (logits_mode == ForwardLogitsMode::kSkipLogits) {
     // Synchronize before returning so the caller's `tokens` host buffer is safe after async H2D copy.
     HIP_OK(hipStreamSynchronize(stream));
@@ -701,6 +704,7 @@ inline std::vector<float> ForwardTokensGpu(
   ValidateForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, logits_mode, tap_ws, verify, capture);
   const int n_tokens = int(tokens.size());
   if (n_tokens == 0) return {};
+  ws.pass_wait.Begin(n_tokens >= crucible::runtime::kLongPassMinRows);
   const int pos0 = st.pos;
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
   EnqueueForwardBody(dw, n_tokens, pos0, nullptr, st, ws, bf16_act_rounding, on_app, stream, logits_mode,

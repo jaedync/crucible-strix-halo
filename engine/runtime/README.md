@@ -1,6 +1,10 @@
 # engine/runtime: charter
 
-Rank 4 (runtime).
+Rank 4 (runtime). The shared device interface in `deepconf_device.h` has rank 1 (runtime/device).
+It depends only on HIP and the C++ standard library.
+The target head writes one 16-byte row per prediction. Record only accepted rows in `ConfidenceTracker`.
+Use the raw logit from the sampling packet for a sampled token.
+For greedy batches, use `gen CKPT --streams 1 --ids 1,2,3 --deepconf 1` to print a summary per stream.
 
 ## Interface
 
@@ -10,7 +14,7 @@ Rank 4 (runtime).
   `slot_checkpoint_io.h`.
 - The one trunk layer loop: `layer_loop.h` (`RunTrunk`). The four
   forward passes call it; `tests/test_layer_loops.py` allows no other.
-- The standard-library headers `dflash_tree.h` and `dflash_accept.h` also serve model code.
+- The standard-library headers `dflash_tree.h`, `dflash_accept.h`, and `pass_wait.h` also serve model code.
   Row zero holds the anchor. Parents precede their children. The layout maps each logical position to a physical row.
   Use the same map for attention, short convolutions and the commit path.
   Use `Walk` with the target draw for greedy or keyed sampling. Key by depth, not by row.

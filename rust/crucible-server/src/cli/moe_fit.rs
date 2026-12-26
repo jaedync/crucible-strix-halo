@@ -11,8 +11,16 @@ pub(super) struct MoeFit {
     pub prefill: Option<i64>,
     pub dflash: bool,
     pub dflash_tree: bool,
+    pub serial: bool,
     pub pack: MoePack,
+    pub muse: Option<super::muse_fit::Draft>,
 }
+
+const INKLING_DRAFT_WEIGHTS: u64 = 989_966_848;
+
+// The sidecar is in the target weight count. The dense BF16 payload expands its Markov
+// head and norms to FP32. Use the same upper bound for mixed-precision packs.
+pub(super) const INKLING_MTP_EXPANSION: u64 = 747_827_968 - 635_795_744;
 
 impl MoeFit {
     pub fn resolve(cli: Option<i64>, prefill: Option<i64>, dflash: bool) -> Self {
@@ -24,6 +32,10 @@ impl MoeFit {
         Self { dflash_tree: self.dflash && enabled, ..self }
     }
 
+    pub fn muse_draft(self) -> Option<super::muse_fit::Draft> {
+        self.dflash.then(|| self.muse.unwrap_or(super::muse_fit::DENSE))
+    }
+
     fn solo_rows(self) -> u64 {
         if self.dflash_tree { 32 } else { 17 }
     }
@@ -33,12 +45,25 @@ impl MoeFit {
         super::stage_fit::batch_extra_bytes(qwen4, self.prefill, self.top_k, self.pack)
     }
 
+    // UploadDFlashWeights retains the 81 BF16 tensors until the device arena has a copy.
+    pub fn inkling_upload_bytes(self, mtp: bool) -> u64 {
+        if self.dflash {
+            return 2 * INKLING_DRAFT_WEIGHTS;
+        }
+        if !mtp {
+            return 0;
+        }
+        // UploadMtpFloatWeights retains FP32 host vectors. The checkpoint measurement already
+        // includes the on-disk sidecar. Only the non-matrix tensors expand on the device.
+        const HOST_FLOATS: u64 = 1_271_591_488;
+        HOST_FLOATS + INKLING_MTP_EXPANSION
+    }
+
     // The Mini loader requires the pinned 81-tensor BF16 manifest (test_inkling2_dflash.cc).
     pub fn inkling_draft_bytes(self, slots: i64, exact: bool) -> u64 {
         if !self.dflash {
             return 0;
         }
-        const WEIGHTS: u64 = 989_966_848;
         const FEATURE_BYTES: u64 = 4 * 2304 * 4;
         // FP32 convolution rows and BF16 sliding K and V rows (Inkling2VerifyStaging).
         const VERIFY_ROW: u64 = (48 * (1024 + 2304) * 4 + 40 * 1024 * 2) * 2;
@@ -46,12 +71,20 @@ impl MoeFit {
         // The session also keeps a solo verification buffer. Each open slot owns its
         // draft ring and 256 pending tap rows, including slots outside the current batch.
         let taps = self.inkling_rows(exact).max(self.solo_rows()).max(17 * batch) * FEATURE_BYTES;
-        let shared = WEIGHTS + inkling_draft_workspace(batch) + (self.solo_rows() + 17 * batch) * VERIFY_ROW + taps;
+        let shared = INKLING_DRAFT_WEIGHTS + inkling_draft_workspace(batch) + (self.solo_rows() + 17 * batch) * VERIFY_ROW + taps;
         (slots.max(0) as u64).saturating_mul((40 << 20) + 256 * FEATURE_BYTES).saturating_add(shared)
     }
 
+    // Inkling2MtpDeviceWorkspace: warm taps, hidden rows, K/V, then fixed block and sampler spans.
+    pub fn inkling_mtp_bytes(self, exact: bool) -> u64 {
+        const WARM_ROW: u64 = (5 * 2304 + 2 * 1024) * 4;
+        const FIXED: u64 = 2_290_432;
+        const VERIFY: u64 = 17 * (48 * (1024 + 2304) * 4 + 40 * 1024 * 2) * 2;
+        self.inkling_rows(exact).max(17) * WARM_ROW + FIXED + VERIFY
+    }
+
     fn inkling_rows(self, exact: bool) -> u64 {
-        let requested = self.prefill.unwrap_or(if exact { 256 } else { 2048 }).clamp(0, 4096);
+        let requested = self.prefill.filter(|n| *n > 0).unwrap_or(if exact { 256 } else { 2048 }).min(4096);
         inkling_prefill(requested, self.top_k) as u64
     }
 
@@ -119,8 +152,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_prefill_prices_the_same_inkling_grid_as_an_omitted_flag() {
+        for exact in [true, false] {
+            for k in 1..=32 {
+                let run = MoeFit { top_k: Some(k), ..Default::default() };
+                let zero = MoeFit { prefill: Some(0), ..run };
+                assert_eq!(zero.inkling_workspace(8, exact), run.inkling_workspace(8, exact));
+                assert_eq!(zero.inkling_rows(exact), if exact { 256 } else { 2048.min(16_384 / k as u64) });
+            }
+        }
+    }
+
+    #[test]
     fn tree_reserves_one_wider_solo_stage_and_full_target_rows() {
-        let linear = MoeFit { dflash: true, prefill: Some(0), ..MoeFit::default() };
+        let linear = MoeFit { dflash: true, prefill: Some(1), ..MoeFit::default() };
         let tree = linear.with_tree(true);
         let stage_row = 2 * (48 * (1024 + 2304) * 4 + 40 * 1024 * 2);
         let tap_row = 4 * 2304 * 4;

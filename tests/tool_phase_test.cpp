@@ -27,7 +27,7 @@ void TestProtocol() {
       "in_tool_call":1,"tool_sampling":{},"top_k":4,"think_moe_top_k":1,"think_moe_end":1})", 64);
   assert(resumed.Initial() == Phase::ToolCall && resumed.tool_sampling->top_k == 4);
   for (auto field : {R"("tool_sampling":{})", R"("think_moe_top_k":0)", R"("think_moe_top_k":33)",
-                     R"("think_moe_top_k":2,"think_moe_start":1)",
+                     R"("think_moe_top_k":2,"think_moe_start":2)", R"("crucible_confidence":0)",
                      R"("think_moe_alpha_norm":1)", R"("think_moe_top_k":2,"think_moe_alpha_norm":2)",
                      R"("think_moe_top_k":4,"in_thinking":1)", R"("think_moe_top_k":2,"think_moe_end":2)",
                      R"("tool_sampling":{},"tool_start_id":2,"tool_end_id":2)", R"("in_tool_call":1)",
@@ -35,6 +35,21 @@ void TestProtocol() {
                      R"("tool_start_id":1,"tool_end_id":2,"tool_sampling":{"seed":3})",
                      R"("tool_start_id":1,"tool_end_id":2,"tool_sampling":{"min_p":-0.1})",
                      R"("tool_start_id":1,"tool_end_id":2,"tool_sampling":{"top_p":1,"top_p":1})"}) Reject(field);
+#ifdef QWEN4_MODEL_TARGET
+  const auto routed = [](int k, int start) {
+    return ParseServeRequest(R"({"ids":[1,2,3],"in_thinking":1,"think_end_id":4,"crucible_confidence":1,)"
+                            R"("think_moe_top_k":)" + std::to_string(k) + R"(,"think_moe_start":)" +
+                            std::to_string(start) + "}", 64);
+  };
+  assert(routed(10, 3).crucible_confidence && routed(10, 3).NativePrompt());
+  assert(routed(10, 3).tenant == routed(16, 3).tenant);
+  assert(routed(10, 3).tenant != routed(10, 2).tenant);
+  assert(routed(10, 2).tenant != routed(16, 2).tenant);
+  assert(routed(10, 1).tenant != routed(10, 2).tenant);
+#else
+  Reject(R"("think_moe_top_k":2,"think_moe_start":1)");
+  Reject(R"("crucible_confidence":1)");
+#endif
   auto p = static_cast<Phases>(r);
   assert(!p.Error(16, 31).empty());
   assert(PhaseTenant(kLocalTenant, {}) == kLocalTenant);

@@ -101,6 +101,8 @@ struct BatchEvent {
   bool paused = false;
   bool pool_limit = false;
   std::string pause_reason;
+  bool forked = false;
+  std::optional<double> tok_conf;
   bool held = false;  // the request reached its pause_at: the slot waits for an append or a close
 };
 

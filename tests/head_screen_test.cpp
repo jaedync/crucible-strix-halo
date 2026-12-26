@@ -64,12 +64,20 @@ static void TestGeometryAndMemoryBudget() {
   assert(HeadScreenWeightBytes(2048, 248320) == 143032320ull);
   assert(HeadScreenWeightBytes(2560, 248320) == 178790400ull);
   const size_t total_q4 = HeadScreenTotalBytes(2048, 248320);
+  assert(HeadScreenTotalBytes(2048, 248320, true) == total_q4 + 1940 * sizeof(float));
+  assert(HeadScreenTotalBytes(2304, 201088, true) == HeadScreenTotalBytes(2304, 201088));
   assert(total_q4 > 145000000ull && total_q4 < 150000000ull);
 
   // Tight UMA memory guard enforces >= 1 GiB headroom on min(device_free, host_free).
   assert(HeadScreenFitsMemory(total_q4 + kHeadScreenMinHeadroomBytes, total_q4 + kHeadScreenMinHeadroomBytes, total_q4));
   assert(!HeadScreenFitsMemory(total_q4 + kHeadScreenMinHeadroomBytes - 1, total_q4 + 4ull * kHeadScreenMinHeadroomBytes, total_q4));
   assert(!HeadScreenFitsMemory(total_q4 + 4ull * kHeadScreenMinHeadroomBytes, total_q4 + kHeadScreenMinHeadroomBytes - 1, total_q4));
+
+  struct Specs { int k[2]; float margin[2]; };
+  assert(HeadScreenCanSelect(Specs{{0, 64}, {0, 8}}, 2));
+  assert(!HeadScreenCanSelect(Specs{{1, 65}, {0, 8}}, 2));
+  assert(!HeadScreenCanSelect(Specs{{1, 20}, {0, 8.01f}}, 2));
+  assert(!HeadScreenCanSelect(Specs{{1, 20}, {0, NAN}}, 2));
 
   // Hint mapping.
   assert(HeadScreenTopBForHint(HeadScreenHint::kGreedy) == kHeadScreenTopBGreedy);

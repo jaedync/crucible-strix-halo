@@ -301,6 +301,8 @@ class BatchSession {
     const uint64_t generation;
     const ServeRequest options;
     int last = -1;
+    bool forked = false;
+    double tok_conf = 0;
     size_t count = 0, cursor = 0, cached = 0;
     bool cache_shared = false, from_tail = false, append_bulk = false, slot_resume = false, tail_guarded = false,
          from_checkpoint = false;
@@ -352,8 +354,12 @@ class BatchSession {
       return {options.RouteK(p, 0, kTopK), options.RouteAlpha(p, false)};
     }
     sampling::Phase PromptPhase(size_t at) const {
+      if (int64_t(at) < options.think_moe_start) return sampling::Phase::Output;
       return options.think_moe_end > int64_t(at) ? sampling::Phase::Thinking : options.Initial();
     }
+    // A native prompt's tenant deliberately omits the decode width. Its partial page must
+    // never enter the prefix tree after even one routed row has been written to the tail.
+    bool PrivateDecode() const { return options.NativePrompt() || Route(phase) != Route(options.Initial()); }
     Request(uint64_t id, int slot, uint64_t generation, const ServeRequest& options,
             std::shared_ptr<Constraint> grammar = nullptr)
         : id(id), slot(slot), generation(generation), options(WithGrammar(options, std::move(grammar))),
@@ -367,12 +373,24 @@ class BatchSession {
     }
   };
   void BindRoute(const Request& state, sampling::Phase phase) {
+    if constexpr (requires { engine_.SetServeConfidence(false); })
+      engine_.SetServeConfidence(state.options.crucible_confidence);
     if constexpr (requires { engine_.SetPhaseRouting(0, false); }) {
       const auto [k, alpha] = state.Route(phase);
       engine_.SetPhaseRouting(k, alpha);
     }
   }
   void BindRoute(const Request& state) { BindRoute(state, state.phase); }
+  // One pass can include unrelated jobs. Keep the head readout on if any target row needs it.
+  template <class Entries, class Id>
+  void BindScores(const Entries& entries, Id id) {
+    if constexpr (requires { engine_.ServeConfidenceReady(); }) {
+      if (engine_.ServeConfidenceReady())
+        engine_.SetServeConfidence(std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+          return active_.at(id(entry))->options.crucible_confidence;
+        }));
+    }
+  }
   // A published first token whose prompt end waits for SettlePrompt; `start`: the final chunk's first row.
   // `batch_offset` >= 0 marks a span from PrefillBatch whose trunk stacks stay in PrefillH(R) at `batch_offset`.
   struct PromptEnd { uint64_t id; size_t start; int rows; bool bulk; int token; int batch_offset = -1; };

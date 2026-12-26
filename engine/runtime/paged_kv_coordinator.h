@@ -272,8 +272,9 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
     if (!keep_in_cache) this->PruneOrphans();
   }
   void ReleaseSequence(int slot, uint64_t seq_id, bool keep_in_cache) {
-    if (ReleasePages(seq_id, keep_in_cache)) this->SpillAfterRelease(/*stop_when_refused=*/true);
-    ForgetSequence(slot, seq_id);
+    const bool released = ReleasePages(seq_id, keep_in_cache);
+    ForgetSequence(slot, seq_id);  // Before the disk writes: a failed page read must not keep the slot busy.
+    if (released) this->SpillAfterRelease(/*stop_when_refused=*/true);
     this->MaybeContractSegments();
     this->PruneOrphans();
   }

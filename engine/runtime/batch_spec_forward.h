@@ -6,6 +6,7 @@
  public:
   std::vector<int> ForwardVerifySpans(const std::vector<VerifySpan>& spans,const std::string& dump="") {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (!batch_streams_.empty() || VerificationSpansActive()) throw std::invalid_argument("nested verification pass");
     if (loop_request_ && spans.size() > 1) {
       bool valid_streams = true;
@@ -28,6 +29,7 @@
             throw std::invalid_argument(error);
           EnsureLoopMixStaging();
           std::vector<int> out(total_rows, -1);
+          std::vector<DeepConfReadout::SavedRow> scores(confidence_ ? total_rows : 0);
           std::map<int, std::vector<size_t>> groups;
           for (size_t i = 0; i < spans.size(); ++i) groups[StreamLoop(spans[i].stream)].push_back(i);
           for (const auto& [mode, idxs] : groups) {
@@ -40,6 +42,7 @@
             for (size_t idx : idxs) {
               const size_t n = spans[idx].tokens.size();
               const size_t dst = span_off[idx];
+              if (confidence_) confidence_->Save(scores, pos, dst, n);
               std::copy(sub_out.begin() + pos, sub_out.begin() + pos + n, out.begin() + dst);
               HIP_OK(hipMemcpyAsync(loop_mix_h_ + dst * kWide, H_ + pos * kWide,
                                     sizeof(float) * n * kWide, hipMemcpyDeviceToDevice, 0));
@@ -51,6 +54,7 @@
           HIP_OK(hipMemcpyAsync(H_, loop_mix_h_, sizeof(float) * total_rows * kWide, hipMemcpyDeviceToDevice, 0));
           HIP_OK(hipMemcpyAsync(logits_, loop_mix_logits_, sizeof(float) * total_rows * kVocab, hipMemcpyDeviceToDevice, 0));
           HIP_OK(hipStreamSynchronize(0));
+          if (confidence_) confidence_->Restore(scores);
           return out;
         }
       }
@@ -111,6 +115,7 @@
   float DraftPrior() const { return draft_chain_.Prior(kDraftNextPrior); }
   std::vector<DraftChoice> MtpSpans(const std::vector<MtpSpan>& spans) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (!batch_streams_.empty() || VerificationSpansActive()) throw std::invalid_argument("nested MTP pass");
     if (spans.empty() || spans.size() > size_t(kMaxStreams))
       throw std::invalid_argument("an MTP pass holds one to sixteen spans");
@@ -198,7 +203,9 @@
     }
     if (hc_wmma_) {
 #ifdef QWEN4_MODEL_TARGET
-      if (hc.q8.fn)
+      if (UseHcQ8WmmaHiLo(hc.q8.fn != nullptr, NumericsExact(), n))
+        HcQ8WmmaHiLoLaunch(hc.M, hc.w1, hc_src, n, x_, nullptr, hcw_, hc.q8, true, false);
+      else if (hc.q8.fn)
         qwen4::LaunchHcQ8Rows(hc.q8,hc.M,hc.w1,hc_src,n,x_,nullptr,hcw_);
       else
 #else

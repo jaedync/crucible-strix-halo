@@ -463,6 +463,24 @@ fn prepared_glm_open_sends_the_inferred_mark_without_expanding_ids() {
 }
 
 #[test]
+fn simultaneous_pro_waves_keep_the_same_cuts_as_their_siblings() {
+    use super::backend::build_job;
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "qwen4_moe".into();
+    s.batch.kv_pool_op = true;
+    s.batch.prefix_grid = Some(64);
+    s.batch.prefix_min_cut = 256;
+    let opts = SubmitOptions { crucible_confidence: true, ..SubmitOptions::new() };
+    let mut ids = vec![9; 350];
+    let first = build_job(&s.batch.shared, &ids, &request(64), &opts).unwrap();
+    ids[300] = 10;
+    let second = build_job(&s.batch.shared, &ids, &request(64), &opts).unwrap();
+    s.batch.waiting.push_back(second);
+    // Otherwise only the producer sends shared_prefix_tokens=256. Every child must re-prefill.
+    assert_eq!(s.batch.plan_prefix(&first), (0, None));
+}
+
+#[test]
 fn qwen4_paged_prefix_admission_shares_long_prefixes_and_skips_short_headers() {
     use super::backend::build_job;
     let mut s = scripted();

@@ -1,5 +1,5 @@
-//! server/hy4_format.py, the output side: the Hy4-flash (model_type hy_v4_flash) tags, token IDs and the tool-call
-//! parser (Hy4ToolOutput, a [Flavor::Hy4] ToolOutput). The template, start and backend parts stay in Python.
+//! Hy4-flash and Hy4.1-flash share the `hy_v4_flash` tags and tool-call parser
+//! (Hy4ToolOutput, a [Flavor::Hy4] ToolOutput). The checkpoint template selects the effort levels.
 //!
 //! Each structural tag is one added token with the checkpoint suffix ":opensource". A tool block is <tool_calls>,
 //! then for each call <tool_call>NAME, then pairs <arg_key>K</arg_key><arg_value>V</arg_value>, then </tool_call>,
@@ -51,6 +51,7 @@ pub const STOP_IDS: [u32; 1] = [120025];
 pub const MARKER_IDS: [u32; 3] = [120030, 120035, 120036];
 pub const TAGS: [&str; 8] = [CALLS, CALLS_END, CALL, CALL_END, ARG_KEY, ARG_KEY_END, ARG_VALUE, ARG_VALUE_END];
 pub const MODEL_TYPE: &str = "hy_v4_flash";
+pub const FAMILY: &str = "hy4";
 
 /// hy4_format.special_id: SPECIAL_IDS[tag].
 pub fn special_id(tag: &str) -> Option<u32> {

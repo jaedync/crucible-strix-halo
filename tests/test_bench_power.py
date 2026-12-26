@@ -101,8 +101,11 @@ def test_fail_closed_on_missing_or_ambiguous_sensor(sensors):
 def test_reject_transition_and_wrong_regime_even_on_last_sample(sensors, tmp_path):
     _, ppt, _ = sensors
     meter = power.Meter()
+    # The sampler must see one complete reading, even during the transition.
+    burst_reading = ppt.with_suffix(".next")
+    burst_reading.write_text("140000000")
     with pytest.raises(power.PowerError, match="mixed_power_invalid") as error:
-        meter.measure(lambda: ppt.write_text("140000000"))
+        meter.measure(lambda: burst_reading.replace(ppt))
     assert error.value.record["ppt_max_w"] == 140
     with pytest.raises(power.PowerError, match="140w_burst"):
         meter.measure(lambda: None)
@@ -130,7 +133,11 @@ def test_preheat_requires_consecutive_target_samples_and_excludes_burst(sensors,
         calls.append(next(steps))
         ppt.write_text(str(calls[-1] * 1000000))
 
-    meter.preheat(warm)
+    # Each step needs exactly one end sample. Keep the periodic read outside
+    # the preheat window so it cannot sample a partial write or count a step twice.
+    with monkeypatch.context() as patch:
+        patch.setattr(power, "INTERVAL", 120)
+        meter.preheat(warm)
     assert calls == [120, 140, 120, 120, 120]
     assert meter.measure(lambda: None)[1]["ppt_max_w"] == 120
     with pytest.raises(power.PowerError, match="preheat"):

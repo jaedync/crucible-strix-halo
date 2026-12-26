@@ -3,9 +3,11 @@
 #include "weights.h"
 #include "ops.h"
 #include "kernels/dsa.h"
+#include "kernels/dsa_decode_fast.h"
 #include "kernels/native_attend.h"
 #include "kernels/native_gather.h"
 #include "kernels/native_select.h"
+#include "kernels/native_select_stream.h"
 #include "kernels/batch_decode.h"
 #include "kernels/sparse_decode.h"
 #include "kernels/sparse_prompt.h"
@@ -269,7 +271,6 @@ inline void PanelExperts(Scratch* a,k::ExpertTable table,const int* ids,float* d
   // The first panel rounds the activation and packs it for W2. Its
   // destination can reuse the larger FP32 decode/verification buffer.
   auto* packed=reinterpret_cast<uint16_t*>(mid);
-  const int bound=k::TileBound<128>(slots);
   // W2 first writes out after W1 has finished reading the grouped rows.
   auto* grouped_x=reinterpret_cast<uint16_t*>(out);
   const int blocks=(slots*(kLatent/8)+255)/256;
@@ -315,8 +316,10 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
     auto project=exact ? k::ExpertDecodeGrouped<true> : k::ExpertDecodeGrouped<true,2,true>;
     HIP_OK(project(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
     HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-    if (!exact) HIP_OK(k::sparse::DecodeGrouped(table,a->tiles,a->perm,slots,mid,out,nullptr));
-    else HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
+    if (!exact) {
+      HIP_OK((k::sparse::DecodeGrouped<4>(table,a->tiles,a->perm,slots,mid,out,nullptr)));
+      HIP_OK(k::sparse::DecodeGroupedWide(table,a->tiles,a->perm,slots,mid,out,nullptr));
+    } else HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
     return;
   }
   if (grouped) return PanelExperts(a,table,ids,down,mid,out,slots,kTop);
@@ -813,9 +816,9 @@ class Cache {
     if (context <= k::kDsaTopK)
       k::dsa_detail::pack_index<><<<m, 160>>>(nullptr, ik, nullptr, nullptr, pages_, pos, dev_page_ids_, shift, dev_idx_segs_);
     else HIP_OK(k::launch_dsa_pack_index(iq, ik, iw, a->queries, pages_, m, pos, nullptr, dev_page_ids_, shift, dev_idx_segs_));
-    // Keep the reduction identical across verify widths.
+    // Keep the reduction identical across verify widths (including M = 9..32 wide linear verify).
     using namespace k::dsa_detail;
-    const bool panel = !exact && (prefill || m > kLookupRows);
+    const bool panel = !exact && (prefill || m > kBatchRows);
     const int splits = panel ? 2 : AttentionScratch::kSplits;
     // Beyond the 32K single-panel boundary, streaming windowed FP16 selection keeps a 32 MiB
     // window score tile + running top-k inside scratch (48 MiB <= 108 MiB) across 512 queries
@@ -869,7 +872,9 @@ class Cache {
         Require(!panel && batch.queries == m, "invalid tree attention pass");
         if (context <= k::kDsaTopK) TreeIds<<<dim3((count + 255) / 256, m), 256>>>(a->ids, count, pos, fork);
         else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, pages_, a->scores, batch, nullptr)));
+          if (!exact && !draft)
+            HIP_OK(k::dsa_decode_fast::LaunchFastIndexScoresF16<false>(a->queries, pages_, a->scores, batch, nullptr));
+          else if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, pages_, a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries, pages_, a->scores, batch, nullptr)));
           MaskSiblings<<<m, 32>>>(a->scores, context, pos, fork);
           HIP_OK(k::launch_dsa_select_fast(a->scores, a->ids, batch, batch.queries, count,
@@ -894,7 +899,9 @@ class Cache {
           packed_keys = true;
           HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
         } else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
+          if (!exact && !draft && !panel)
+            HIP_OK(k::dsa_decode_fast::LaunchFastIndexScoresF16<false>(a->queries + r, pages_, a->scores, batch, nullptr));
+          else if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, a->scores, batch, nullptr)));
           const bool scratch_free = (wide || (!packed_keys && scratch != nullptr));
           void* mwg_scratch = !panel ? static_cast<void*>(a->retained) : (scratch_free ? scratch : nullptr);
@@ -908,7 +915,11 @@ class Cache {
                                                 a->partials, sizeof(a->partials), nullptr)));
       };
       if (draft) attend.template operator()<false, k::DsaDraftRow>();
-      else if (!panel) attend.template operator()<false, k::DsaKvRow>();
+      else if (!panel && !exact) {
+        HIP_OK(k::dsa_decode_fast::LaunchFastMqaDecode(
+            q + r * 4096, static_cast<const k::DsaKvRow*>(kv_), a->ids, out + r * 4096,
+            batch, batch.queries, count, a->partials, sizeof(a->partials), nullptr));
+      } else if (!panel) attend.template operator()<false, k::DsaKvRow>();
       else if (tiled) {
         HIP_OK(k::launch_dsa_gather_fp8(q + r * 4096, static_cast<const k::DsaKvRow*>(kv_), a->ids, out + r * 4096,
                                         batch, count, reinterpret_cast<Partial*>(a->partials), nullptr));
@@ -933,15 +944,18 @@ class Cache {
     namespace na = k::native_attend;
     namespace ng = k::native_gather;
     constexpr size_t kScratchBytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t);
-    constexpr int kStreamBatch = kStreamMaxQueries, kStreamWin = kStreamWindowF16;
+    constexpr int kStreamBatch = k::native_select_stream::kFilteredMaxQueries;
+    constexpr int kStreamWin = k::native_select_stream::kFilteredWindowF16;
     constexpr int kExtMaxQ = 1024;
     constexpr size_t kExtIdsBytes = size_t(kExtMaxQ) * k::kDsaTopK * sizeof(int);
     constexpr size_t kExtScoreFloats = (sizeof(a->retained) - kExtIdsBytes) / sizeof(float);
     static_assert(kExtIdsBytes % 32 == 0 && kExtScoreFloats >= size_t(kExtMaxQ) * 16384u);
     static_assert(na::CompactWorkspaceBytes(kExtMaxQ, 2) <= sizeof(a->partials));
     static_assert(k::native_select::kSelectContext == kPanelLimit);
+    static_assert(k::native_select_stream::FilteredStreamScratchBytes(kStreamBatch, k::kDsaTopK, kStreamWin) <=
+                  kScratchBytes);
 
-    const bool wide = scratch != nullptr && pos >= kPanelLimit && context > kPanelLimit;
+    const bool wide = scratch != nullptr && pos >= kStreamWindowF16 && context > kStreamWindowF16;
     const int first = std::max(0, kPanelStart - pos);
     auto* retained_f16 = reinterpret_cast<IndexPanelF16*>(a->retained);
     auto* compact_ws = reinterpret_cast<na::CompactPartial*>(a->partials);
@@ -953,9 +967,9 @@ class Cache {
         const int q_batch = std::min(kStreamBatch, m - r);
         k::DsaBatch sb{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
         int* selected_ids = nullptr;
-        HIP_OK(k::launch_dsa_panel_select_f16(a->queries + r, pages_, sb, count,
-                                              reinterpret_cast<IndexPanelF16*>(a->scores), !packed_keys,
-                                              scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin, retained_f16));
+        HIP_OK(k::native_select_stream::LaunchPanelSelectFilteredF16(
+            a->queries + r, pages_, sb, count, reinterpret_cast<IndexPanelF16*>(a->scores), !packed_keys,
+            scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin, retained_f16));
         packed_keys = true;
         const int g_step = std::min(q_batch, std::min(kExtMaxQ, std::max(256, max_queries)));
         for (int sub = 0; sub < q_batch; sub += g_step) {
@@ -995,8 +1009,9 @@ class Cache {
         if (seen.context <= k::kDsaTopK) {
           ConsecutiveIds<<<dim3((count + 255) / 256, batch.queries), 256>>>(ids_buf, count);
         } else {
-          HIP_OK(ns::LaunchCausalScores(a->queries + r, pages_, scores_buf, batch,
-                                        reinterpret_cast<IndexPanelF16*>(scratch), !packed_keys, nullptr));
+          HIP_OK(k::native_select_stream::LaunchCausalScoresTiled(
+              a->queries + r, pages_, scores_buf, batch, reinterpret_cast<IndexPanelF16*>(scratch),
+              !packed_keys, nullptr));
           packed_keys = true;
           HIP_OK(ns::LaunchSelect(scores_buf, ids_buf, seen, count, nullptr));
         }
@@ -1032,6 +1047,9 @@ class Cache {
                                                      nullptr)));
       }
       r += batch.queries;
+    }
+    if (panel_out && (m & 127) != 0) {
+      HIP_OK(na::LaunchZeroAttendPanelTail(panel_out, m, nullptr));
     }
   }
  private:

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure-host dlopen ABI and batch-v1 serve test for libcrucible_muse_glimmer_host.so (crucible_plugin_v1).
 #include "../../engine/ffi/crucible_plugin_v1.h"
+#include "../../engine/ffi/muse_glimmer_backend.h"
 #include "../../engine/model/muse_glimmer/cpu_forward.h"
 #include "../../engine/model/muse_glimmer/geometry.h"
 
@@ -211,6 +212,11 @@ static std::string FormatIntArray(const std::vector<int>& ids) {
 }
 
 int main(int argc, char** argv) {
+  using crucible::ffi::muse_glimmer::FitsHostReserve;
+  CHECK(FitsHostReserve(4096, 3072, 1024));
+  CHECK(!FitsHostReserve(4095, 3072, 1024));
+  CHECK(!FitsHostReserve(0, UINT64_MAX, 1));
+  CHECK(!FitsHostReserve(1023, 0, 1024));
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <path/to/libcrucible_muse_glimmer_host.so>\n", argv[0]);
     return 2;

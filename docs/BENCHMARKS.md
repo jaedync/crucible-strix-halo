@@ -6,26 +6,76 @@ These results come from one test machine, a Framework Desktop with a Ryzen AI Ma
 The GPU is a Radeon 8060S, gfx1151, with 40 compute units.
 [Calibration](CALIBRATION.md) records the measured limits and host setup.
 
-The [README](../README.md) shows the `v0.53.0` five-family sweep (`NemoChonk Nano`, `Qwen 4 35B`, `Qwen 3.8 Flash Next`, `GLM 5.3 Flash`, and `DeepSeek V4.1 Flash`) and the `v0.53.0` verbatim copy sweep.
+The [README](../README.md) shows the `v0.58.2` five-family sweep and the `v0.58.2` verbatim copy sweep.
+The five families are `NemoChonk Nano`, `Qwen 4 35B`, `Qwen 3.8 Flash Next`, `GLM 5.3 Flash`, and `DeepSeek V4.1 Flash`.
 Compare rates only for the same prompts, pack, settings, and stream count. Some earlier tables cite commits from private development branches.
 
-## Unified v0.53.0 sweep (five families)
+## Unified v0.58.2 sweep (five families)
+
+As of `v0.58.2` (Dec 25, 2026, commit `4450205`), we ran a unified five-family sweep on Radeon 8060S (`gfx1151`, 128 GB LPDDR5X UMA, ROCm 10.2).
+The host ran Linux `7.2.11-arch1-1` in the `performance` profile (`120 W` sustained, `140 W` boost).
+All six release binaries (`crucible` and the five model plugins) matched the `v0.58.2` `manifest.json` SHA-256 hashes.
+Every decode, source-code prefill, and verbatim copy rate is the median of 3 runs (`--conversation-cache-mib 0` unless stated otherwise).
+Cold `16K` and `32K` prefill prompts use real non-repeating Crucible source code from commit `4450205` with unique nonces and `cache_control: "bypass"` (`cached=0`).
+All five families ran with shipped `v0.58.2` defaults (`--lookup 0`).
+NemoChonk Nano used the unified default `full-k54` EXL3 trunk with lossless `native_prefill` and `16,384`-row passes.
+See [results.json](results.json) for full artifact hashes, corpus hashes, sampling presets, and telemetry.
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-c1-dark.svg"><img src="img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 91.6 greedy / 84.9 sampled; Qwen4-35B (C=1) 126.2 greedy / 117.9 sampled; Flash-Next (C=1) 81.2 greedy / 77.7 sampled; GLM-5.3 (C=1) 30.7 greedy / 29.9 sampled; DeepSeek-V4.1 (C=1) 36.3 greedy / 27.7 sampled. v0.58.2, Dec 25, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-batch-dark.svg"><img src="img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 205.9 greedy / 191.1 sampled; Qwen4-35B (C=16) 513.4 greedy / 467.7 sampled; Flash-Next (C=8) 177.3 greedy / 170.7 sampled; GLM-5.3 (C=4) 48.7 greedy / 47.4 sampled; DeepSeek-V4.1 (C=8) 84.0 greedy / 72.7 sampled. v0.58.2, Dec 25, 2026."></picture>
+</p>
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-prefill-16k-dark.svg"><img src="img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk full-k54 3,472; Qwen4-35B 4.08 4,673; Flash-Next 4.05 2,367; GLM-5.3 91 GB 762; DeepSeek-V4.1 1.60 1,136. v0.58.2, Dec 25, 2026."></picture>
+</p>
+
+### Five-family decode rates (`v0.58.2`, 3-run medians, shipped `--lookup 0` defaults)
+
+| Model | Pack | Streams | Mode | Greedy (tok/s) | Sampled (tok/s) | Mean power (W) | Median clock (MHz) |
+|---|---|---:|---|---:|---:|---:|---:|
+| NemoChonk Nano (Mistral 5 Nano) | `full-k54` + native prefill | 1 | MTP-5/3 | 91.58 | 84.91 | 113.5 / 111.6 | 2,897 / 2,890 |
+| NemoChonk Nano (Mistral 5 Nano) | `full-k54` + native prefill | 8 | MTP-5/3 | 205.89 | 191.14 | 119.5 / 119.9 | 2,830 / 2,765 |
+| Qwen 4 35B | `4.08 HQ` | 1 | MTP-7 | 126.22 | 117.88 | 115.7 / 112.4 | 2,900 / 2,899 |
+| Qwen 4 35B | `4.08 HQ` | 16 | MTP-7 | 513.42 | 467.67 | 122.4 / 125.6 | 2,898 / 2,899 |
+| Qwen 3.8 Flash Next | `4.05bpw_h6_ng6` | 1 | MTP-7 | 81.15 | 77.74 | 123.2 / 121.9 | 2,899 / 2,899 |
+| Qwen 3.8 Flash Next | `4.05bpw_h6_ng6` | 8 | MTP-7 | 177.30 | 170.71 | 124.4 / 127.1 | 2,899 / 2,899 |
+| GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 1 | MTP-3 | 30.65 | 29.91 | 113.1 / 113.3 | 2,898 / 2,867 |
+| GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 4 | MTP-3 | 48.74 | 47.35 | 133.3 / 129.8 | 2,891 / 2,809 |
+| DeepSeek V4.1 Flash | `1214 EXL3 1.60 bpw` | 1 | DSpark 5 | 36.25 | 27.65 | 118.2 / 119.7 | 2,799 / 2,726 |
+| DeepSeek V4.1 Flash | `1214 EXL3 1.60 bpw` | 8 | DSpark 5 | 83.96 | 72.70 | 140.5 / 135.6 | 2,694 / 2,608 |
+
+### Five-family cold source prefill (`v0.58.2`, 3-run medians, `cached=0`)
+
+| Model | 16K source (tok/s) | 16K TTFT (s) | 32K source (tok/s) | 32K TTFT (s) | Mean power 16K/32K (W) |
+|---|---:|---:|---:|---:|---:|
+| NemoChonk Nano (Mistral 5 Nano) | 3,471.94 | 4.719 | 3,337.87 | 9.817 | 142.3 / 139.8 |
+| Qwen 4 35B | 4,673.21 | 3.506 | 4,547.70 | 7.205 | 141.1 / 140.3 |
+| Qwen 3.8 Flash Next | 2,366.73 | 6.923 | 2,310.86 | 14.180 | 141.8 / 139.7 |
+| GLM 5.3 Flash (`91 GB`) | 762.49 | 21.488 | 744.14 | 44.034 | 140.0 / 128.7 |
+| DeepSeek V4.1 Flash (`1.60 bpw`) | 1,135.71 | 14.426 | 1,132.30 | 28.939 | 139.0 / 134.3 |
+
+### Five-family verbatim copy (`v0.58.2`, `T=0`, `--lookup 7`, `256` output tokens)
+
+All five families reproduced the same deterministic 85-line `engine/runtime/conversation_cache.h` C++ block (`prompt_sha256` `7f4918e1058b`, 3-run medians).
+NemoChonk closed `[THINK][/THINK]` via `/v1/completions` token IDs (`0` reasoning tokens).
+`GLM 5.3 Flash` emitted `28` reasoning tokens before the copy; the other four families emitted `0`.
+
+| Model | Measured pack | Speculative mode | Copy `T=0` median (tok/s) | Trials (tok/s) |
+|---|---|---|---:|---|
+| **NemoChonk Nano (Mistral 5 Nano)** | `full-k54` + native prefill | `--lookup 7` (`[THINK][/THINK]` closed) | **135.8** | `135.76 / 135.19 / 135.85` |
+| **Qwen 4 35B** | EXL3 `4.08 HQ` | `--lookup 7` | **365.4** | `374.85 / 365.40 / 364.94` |
+| **Qwen 3.8 Flash Next** | EXL3 `4.05` | `--lookup 7` | **196.6** | `195.53 / 196.63 / 196.72` |
+| **GLM 5.3 Flash** | EXL3 `91 GB` (`2.32 bpw`) | `--lookup 7` | **63.6** | `62.47 / 63.65 / 63.58` |
+| **DeepSeek V4.1 Flash** | EXL3 `1.60` | `--lookup 7` | **59.3** | `58.84 / 59.43 / 59.30` |
+
+## Unified v0.53.0 sweep (five families, historical)
 
 As of `v0.53.0` (Dec 22, 2026, commit `10260e8`), we ran a unified five-family sweep on Radeon 8060S (`gfx1151`, 128 GB LPDDR5X UMA, ROCm 10.2, Linux `7.2.11-arch1-1`, performance profile: 120 W sustained, 140 W boost).
 All six release binaries (`crucible` and the five model plugins) matched the `v0.53.0` `manifest.json` SHA-256 hashes.
 Every decode, source-code prefill, and verbatim copy rate is the median of 3 runs (`--conversation-cache-mib 0` unless stated otherwise).
 Cold `16K` and `32K` prefill prompts use real non-repeating Crucible source code from commit `10260e8` with unique nonces and `cache_control: "bypass"` (`cached=0`).
 NemoChonk Nano ran with explicit `--lookup 7` and default MTP on 512-token prose, Python code, and math prompts (`C=1` and `C=4`) and 256-token 8-prompt bursts (`C=8`). NemoChonk ships with default `--lookup 0`.
-See [results.json](results.json) for full artifact hashes, corpus hashes, sampling presets, and telemetry.
-
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-c1-dark.svg"><img src="img/sweep-decode-c1-light.svg" width="412" alt="Grouped bar chart: Single-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=1) 97.5 greedy / 93.4 sampled; Qwen4-35B (C=1) 126.0 greedy / 117.5 sampled; Flash-Next (C=1) 81.1 greedy / 77.5 sampled; GLM-5.3 (C=1) 30.4 greedy / 28.4 sampled; DeepSeek-V4.1 (C=1) 33.7 greedy / 27.0 sampled. v0.53.0, Dec 22, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-decode-batch-dark.svg"><img src="img/sweep-decode-batch-light.svg" width="412" alt="Grouped bar chart: Multi-stream decode throughput (greedy vs vendor-sampled), in tokens per second: NemoChonk (C=8) 221.0 greedy / 218.5 sampled; Qwen4-35B (C=16) 509.5 greedy / 464.7 sampled; Flash-Next (C=8) 173.2 greedy / 164.6 sampled; GLM-5.3 (C=4) 47.9 greedy / 46.7 sampled; DeepSeek-V4.1 (C=8) 83.4 greedy / 73.5 sampled. v0.53.0, Dec 22, 2026."></picture>
-</p>
-
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/sweep-prefill-16k-dark.svg"><img src="img/sweep-prefill-16k-light.svg" width="412" alt="Bar chart: Cold 16K prefill throughput across five model families, in tokens per second: NemoChonk 4.41 2,529; Qwen4-35B 4.08 4,629; Flash-Next 4.05 2,352; GLM-5.3 91 GB 689; DeepSeek-V4.1 1.60 1,102. v0.53.0, Dec 22, 2026."></picture>
-</p>
 
 ### Five-family decode rates (`v0.53.0`, 3-run medians)
 

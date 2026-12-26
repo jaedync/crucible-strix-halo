@@ -8,13 +8,18 @@
 #include <list>
 
 namespace crucible::nemochonk::trunk {
-// Decode partials and packed WMMA inputs have disjoint lifetimes. Counters
-// stay separate and return to zero after the last block of each group.
+// Decode partials and packed WMMA inputs have disjoint lifetimes for prefill,
+// and sit at disjoint offsets inside kWorkspace for single-pass R=9..32 split WMMA.
+// Counters stay separate and return to zero after the last block of each group.
 inline constexpr int kPanelRows = 512;
+inline constexpr int kDecodeSplitRows = 32;
 inline constexpr size_t kCounters = Aligned(sizeof(unsigned) * (kGdpStride / 128));
 inline constexpr size_t kWorkspace = kPanelRows * kDenseWidth * sizeof(__half);
+inline constexpr size_t kSplitXhBytes = Aligned(4ULL * kDecodeSplitRows * kWidth * sizeof(__half));
 inline constexpr size_t kScratch = kCounters + kWorkspace;
-static_assert(kGdpStride >= kDenseWidth && 8 * kGdpSplits * kGdpStride * sizeof(float) <= kWorkspace);
+static_assert(size_t(kDecodeSplitRows) * kDenseWidth * sizeof(__half) <= kSplitXhBytes);
+static_assert(kGdpStride >= kDenseWidth &&
+              kSplitXhBytes + size_t(kDecodeSplitRows) * kGdpSplits * kGdpStride * sizeof(float) <= kWorkspace);
 
 inline uint64_t Reservation(uint64_t stock, const Pack& pack) {
   Require(stock >= pack.Displaced(), "invalid trunk reservation");
@@ -38,7 +43,7 @@ inline void Project(LinJob j, const float* input, float* out, int rows, int stri
                     float* key = nullptr, float* value = nullptr, bool decode = false,
                     hipStream_t stream = nullptr) {
   if (!stride) stride = j.O;
-  const int max_panel = decode ? 8 : kPanelRows;
+  const int max_panel = decode ? kDecodeSplitRows : kPanelRows;
   for (int first = 0; first < rows; first += j.R) {
     j.src = input + size_t(first) * size_t(j.I);
     j.R = std::min(max_panel, rows - first);
@@ -165,10 +170,10 @@ struct StoreActivated {
 
 inline void ProjectActivated(LinJob j, const float* input, float* out, int rows, hipStream_t stream) {
   Require(j.K == 5 && j.I == kWidth && j.O == kDenseWidth && j.S == 3, "invalid dense sidecar");
-  for (int first = 0; first < rows; first += 8) {
+  for (int first = 0; first < rows; first += kDecodeSplitRows) {
     j.src = input + size_t(first) * kWidth;
-    j.R = std::min(8, rows - first);
-    lin_fused::Launch<5>(j, StoreActivated{out + size_t(first) * kDenseWidth}, stream);
+    j.R = std::min(kDecodeSplitRows, rows - first);
+    lin_fused::Apply(j, StoreActivated{out + size_t(first) * kDenseWidth}, stream, false);
   }
 }
 
@@ -199,6 +204,52 @@ __global__ void __launch_bounds__(32 * lin_fused::kWaves<R>) FrontDecodeGdp(
   Store store{dst + start, nullptr, nullptr, kGdpStride};
   if (key) lin_fused::DecodeBlock<4, R>(j, store, local, weight, xs);
   else lin_fused::DecodeBlock<5, R>(j, store, local, weight, xs);
+}
+
+// Read shared GDP input once across all four scale vectors for batched split-K WMMA (R in [9..32]).
+static __global__ void __launch_bounds__(256) PackGdpSplit(
+    GdpMatrix q, GdpMatrix k, GdpMatrix v, GdpMatrix gate,
+    const float* __restrict__ input, __half* __restrict__ packed, int rows) {
+  const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row = int(blockIdx.y) * 8 + wave;
+  if (row >= rows) return;
+  const int c = int(blockIdx.x) * 128 + lane * 4;
+  const float4 v4 = *reinterpret_cast<const float4*>(input + size_t(row) * kWidth + c);
+  const float s[4] = {v4.x, v4.y, v4.z, v4.w};
+  const GdpMatrix mats[4] = {q, k, v, gate};
+  const size_t mat_elems = size_t(rows) * kWidth;
+  const size_t dst_off = PackedIndex(row, c, rows);
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    __half s_in[4];
+    LinScaleLane(mats[m].suh, c, s_in);
+    float out[4];
+    LinInLane<false, true>(s, s_in, out);
+    __half* dst = packed + size_t(m) * mat_elems + dst_off;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[i] = __float2half(out[i] * kHadNorm);
+  }
+}
+
+template<int RM>
+__global__ void __launch_bounds__(256) FrontWmmaSplitGdp(
+    GdpMatrix q, GdpMatrix k, GdpMatrix v, GdpMatrix gate, const __half* packed,
+    float* dst, float* partial, unsigned* done, int rows) {
+  __shared__ __attribute__((aligned(16))) uint32_t w_chunk[8 * std::max(lin_fused::kWords<5>, lin_fused::kVectorWords)];
+  __shared__ __attribute__((aligned(16))) uint32_t b_stage[8 * kGemmWaveWords];
+  __shared__ uint32_t last;
+  const auto [start, width, local] = GdpSlice(blockIdx.x);
+  const bool key = start == kGdpKey;
+  const int index = start == 0 ? 0 : key ? 1 : start == kGdpValue ? 2 : 3;
+  const auto w = index == 0 ? q : index == 1 ? k : index == 2 ? v : gate;
+  const LinJob j{w.tiles, w.suh, w.svh, nullptr,
+                 const_cast<__half*>(packed) + size_t(index) * size_t(rows) * kWidth,
+                 partial + size_t(start) * size_t(kGdpSplits) * size_t(rows),
+                 nullptr, nullptr, done + start / 128, 0, kWidth, width, key ? 4 : 5,
+                 kGdpSplits, rows, kWidth, kGdpStride, kEpiStore};
+  const Store store{dst + start, nullptr, nullptr, kGdpStride};
+  if (key) lin_fused::FrontWmmaSplitBlock<4, RM>(j, store, local, w_chunk, b_stage, &last);
+  else lin_fused::FrontWmmaSplitBlock<5, RM>(j, store, local, w_chunk, b_stage, &last);
 }
 
 // The four prompt projections have independent inputs and outputs. One grid
@@ -277,13 +328,32 @@ struct GdpInput {
 
   void ProjectInto(const float* input, float* dst, int rows, bool decode = false,
                    hipStream_t stream = nullptr) const {
+    auto matrix = [](const LinJob* j) { return GdpMatrix{j->tiles, j->suh, j->svh}; };
     if (decode) {
-      for (int first = 0; first < rows; first += 8)
-        Decode(input + size_t(first) * kWidth, dst + size_t(first) * kGdpStride, std::min(8, rows - first), stream);
+      for (int first = 0; first < rows; first += kDecodeSplitRows) {
+        const int count = std::min(kDecodeSplitRows, rows - first);
+        const float* src = input + size_t(first) * kWidth;
+        float* out = dst + size_t(first) * kGdpStride;
+        if (count <= 8) {
+          Decode(src, out, count, stream);
+        } else {
+          Require(q->xh && q->partial && q->done, "invalid GDP split scratch");
+          PackGdpSplit<<<dim3(kWidth / 128, (count + 7) / 8), 256, 0, stream>>>(
+              matrix(q), matrix(k), matrix(v), matrix(gate), src, q->xh, count);
+          HIP_OK(hipGetLastError());
+          constexpr int blocks = kGdpSplits * (kGdpStride / 128);
+          if (count <= 16)
+            FrontWmmaSplitGdp<1><<<blocks, 256, 0, stream>>>(
+                matrix(q), matrix(k), matrix(v), matrix(gate), q->xh, out, q->partial, q->done, count);
+          else
+            FrontWmmaSplitGdp<2><<<blocks, 256, 0, stream>>>(
+                matrix(q), matrix(k), matrix(v), matrix(gate), q->xh, out, q->partial, q->done, count);
+          HIP_OK(hipGetLastError());
+        }
+      }
       return;
     }
     static_assert(4 * kWidth <= kDenseWidth);
-    auto matrix = [](const LinJob* j) { return GdpMatrix{j->tiles, j->suh, j->svh}; };
     for (int first = 0; first < rows; first += kPanelRows) {
       const int count = std::min(kPanelRows, rows - first);
       const float* src = input + size_t(first) * kWidth;
@@ -332,11 +402,13 @@ template<class Storage> class Sidecar {
       const auto& m = pack.matrices[i];
       const auto* fields = &pack.tensors[3 * i];
       Require(m.in <= kDenseWidth && m.out <= kDenseWidth &&
-              8 * m.splits * m.out * sizeof(float) <= kWorkspace, "invalid trunk scratch size");
+              kSplitXhBytes + size_t(kDecodeSplitRows) * m.splits * m.out * sizeof(float) <= kWorkspace,
+              "invalid trunk scratch size");
       LinJob job{reinterpret_cast<const uint32_t*>(dst + fields[0].offset),
                  reinterpret_cast<const __half*>(dst + fields[1].offset),
                  reinterpret_cast<const __half*>(dst + fields[2].offset),
-                 nullptr, reinterpret_cast<__half*>(work), reinterpret_cast<float*>(work), nullptr, nullptr,
+                 nullptr, reinterpret_cast<__half*>(work),
+                 reinterpret_cast<float*>(work + kSplitXhBytes), nullptr, nullptr,
                  reinterpret_cast<unsigned*>(scratch_.Data()), 0, m.in, m.out, fields[0].code, m.splits,
                  1, m.in, m.out, kEpiStore};
       Require(jobs_.emplace(m.prefix, job).second, "duplicate trunk projection");

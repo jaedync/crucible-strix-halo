@@ -29,10 +29,32 @@ pub(super) fn nemochonk_has(name: &str) -> bool {
     )
 }
 
+/// Split on EOS so incomplete UTF-8 sequences flush identically to step() when ignore_eos keeps decoding.
+pub(super) fn decode_nemochonk(tokenizer: &nemochonk::Tekken, ids: &[i64]) -> Res<String> {
+    let mut out = String::new();
+    let mut chunk = Vec::new();
+    for &raw in ids {
+        let Ok(id) = u32::try_from(raw) else { continue };
+        if id == nemochonk::EOS {
+            if !chunk.is_empty() {
+                out.push_str(&tokenizer.decode(&chunk).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?);
+                chunk.clear();
+            }
+        } else {
+            chunk.push(id);
+        }
+    }
+    if !chunk.is_empty() {
+        out.push_str(&tokenizer.decode(&chunk).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?);
+    }
+    Ok(out)
+}
+
 impl NativeTokenizer {
     pub(super) fn nemochonk_segments(
         replies: &ReplyMemory<u32>,
         request: &Request,
+        add_generation_prompt: bool,
         messages: Option<&[Value]>,
     ) -> Res<Vec<nemochonk::Segment>> {
         let replies = (request.cache_control != "bypass").then_some(replies);
@@ -47,8 +69,25 @@ impl NativeTokenizer {
             }
         });
         let messages = messages.unwrap_or(&request.messages);
-        nemochonk::prompt_with_replies(messages, tools, effort, request.preserve_thinking.unwrap_or(true), replies)
-            .map_err(|e| map_chat_err(e, request))
+        let mut segments = nemochonk::prompt_with_replies(
+            messages,
+            tools,
+            effort,
+            request.preserve_thinking.unwrap_or(true),
+            replies,
+        )
+        .map_err(|e| map_chat_err(e, request))?;
+        // Prefill an empty [THINK][/THINK] close pair when thinking is disabled so the model answers directly.
+        if add_generation_prompt
+            && !request.enable_thinking
+            && matches!(segments.last(), Some(nemochonk::Segment::Control(4 | 8)))
+        {
+            segments.extend([
+                nemochonk::Segment::Control(nemochonk::THINK),
+                nemochonk::Segment::Control(nemochonk::END_THINK),
+            ]);
+        }
+        Ok(segments)
     }
 
     /// The history as the model wrote it. Only Muse-Glimmer writes a reply as more than one message.

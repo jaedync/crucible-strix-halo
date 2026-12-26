@@ -615,7 +615,17 @@ fn defaults_of(v: &Value) -> Result<crate::api::ServerDefaults, String> {
         presence_penalty: f("presence_penalty", 0.0),
         frequency_penalty: f("frequency_penalty", 0.0),
         repetition_penalty: f("repetition_penalty", 1.0),
-        greedy_penalties: None,
+        greedy_penalties: match d.get("greedy_penalties") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let Some([p, f, r]) = value.as_list() else {
+                    return Err("greedy_penalties requires three numbers".into());
+                };
+                let read = |v: &Value, min| crate::api::number(Some(v), "greedy_penalties", min, "2")
+                    .map_err(|e| e.message);
+                Some([read(p, "-2")?, read(f, "-2")?, read(r, "0.01")?])
+            }
+        },
         non_thinking: match d.get("non_thinking") {
             None | Some(Value::Null) => None,
             Some(nt) => Some(Box::new(defaults_of(nt)?)),
@@ -917,6 +927,18 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::io::Read;
+
+    #[test]
+    fn rpc_preserves_greedy_penalties_in_both_profiles() {
+        let v = pyjson::loads(r#"{"presence_penalty":1.5,"greedy_penalties":[0,0.2,1],
+            "non_thinking":{"greedy_penalties":[0.5,0,1.1]}}"#).unwrap();
+        let defaults = defaults_of(&v).unwrap();
+        assert_eq!(defaults.penalties(0.05), [0.0, 0.2, 1.0]);
+        assert_eq!(defaults.for_mode(false).penalties(0.0), [0.5, 0.0, 1.1]);
+        for invalid in ["1", "[]", "[0,0,0]", "[1,true,1]", "[0,0,1,2]"] {
+            assert!(defaults_of(&Value::Dict(dict! {"greedy_penalties" => pyjson::loads(invalid).unwrap()})).is_err());
+        }
+    }
 
     proptest! {
         #[test]

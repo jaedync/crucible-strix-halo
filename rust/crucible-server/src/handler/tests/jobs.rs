@@ -46,6 +46,7 @@ pub(super) struct Jobs {
     pub bounds: bool,
     /// --streams
     pub streams: i64,
+    pub pro: Option<Dict>,
     pub think_end: Option<i64>,
     seen: Submissions,
 }
@@ -90,6 +91,7 @@ impl Jobs {
             close,
             constrained,
             bounds: false,
+            pro: None,
             streams: 1,
             think_end: None,
             seen,
@@ -178,6 +180,9 @@ impl Tokenizer for Jobs {
 }
 
 impl Backend for Jobs {
+    fn experimental_pro(&self) -> Option<(&Dict, f64, bool)> {
+        self.pro.as_ref().map(|ready| (ready, 4.0, false))
+    }
     fn choice_slots(&self) -> i64 {
         self.streams
     }

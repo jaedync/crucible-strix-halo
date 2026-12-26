@@ -19,8 +19,8 @@ pub const PACK_EXIT: usize = 1;
 /// server/batch_scheduler.py: MODEL_LAYERS (the engine's layer count)
 pub const MODEL_LAYERS: i64 = 48;
 /// Default per-pass event budget (SPEC_SPAN_MAX tokens plus done = 17).
-/// Active batch workers compute `Batch::pass_event_budget()` (`spec_span + 1`).
-pub const PASS_EVENTS: usize = 17;
+/// Active batch workers also know the engine draft depth.
+pub const PASS_EVENTS: usize = super::batch::SPEC_SPAN_MAX + 1;
 /// server/batch_scheduler.py: INTERLEAVE_MIN_ROWS
 pub const INTERLEAVE_MIN_ROWS: i64 = 300;
 /// server/batch_scheduler.py: ENCODER_SLICE_SECONDS

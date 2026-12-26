@@ -1,0 +1,33 @@
+{
+  "id": "flat-example",
+  "models": [
+    "nano"
+  ],
+  "block_size": 8,
+  "hash_id_scope": "local",
+  "requests": [
+    {
+      "type": "n",
+      "model": "nano",
+      "t": 0,
+      "in": 16,
+      "out": 8,
+      "hash_ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "type": "s",
+      "model": "nano",
+      "t": 0.1,
+      "in": 24,
+      "out": 12,
+      "hash_ids": [
+        1,
+        2,
+        3
+      ]
+    }
+  ]
+}

@@ -119,7 +119,7 @@ fn add_image(req: &mut Request, family: VisionFamily, h: i64, w: i64) {
 // reserved single-byte ranks (1000..1255) to check control boundaries independently of merges.
 fn nano_ids(req: &Request) -> Vec<i64> {
     let mut ids = vec![];
-    for segment in NativeTokenizer::nemochonk_segments(&ReplyMemory::new(""), req, None).unwrap() {
+    for segment in NativeTokenizer::nemochonk_segments(&ReplyMemory::new(""), req, true, None).unwrap() {
         match segment {
             nemochonk::Segment::Control(id) => ids.push(i64::from(id)),
             nemochonk::Segment::Text(s) => ids.extend(s.bytes().map(|b| 1000 + i64::from(b))),
@@ -222,12 +222,16 @@ proptest! {
         thinking: bool, tool: bool, picture: bool, h in 1i64..16, w in 1i64..16) {
         let mut req = chat(&system, &user, thinking);
         if picture { add_image(&mut req, NEMOCHONK_VISION, h, w); }
-        let mut ids = nano_ids(&req);
+        let ids = nano_ids(&req);
         let shared = nemochonk_shared_prefix_tokens(&ids);
         prop_assert!(shared > 0 && ids[shared as usize] == 3);
-        prop_assert_eq!(ids.last(), Some(&4));
-        let length = ids.len();
-        if !thinking { ids.extend([34, 35]); }
+        let length = if thinking {
+            prop_assert_eq!(ids.last(), Some(&4));
+            ids.len()
+        } else {
+            prop_assert_eq!(&ids[ids.len() - 3..], &[4, 34, 35]);
+            ids.len() - 2
+        };
         prop_assert_eq!(nemochonk_cache_prefix_tokens(&ids), length as i64);
         follow(&mut req, "because", &reply, tool);
         let next = nano_ids(&req);

@@ -48,7 +48,7 @@ fn batch_moe_fit_reserves_phase_scratch_at_every_launch_width() {
         uma_fit::measure_checkpoint_for_window(&dir, 4096, None, crate::cli::moe_fit::MoeFit::default());
     // Native K fits the phase arena in the remaining 512 MiB. A wider launch also needs its full grid.
     let budget =
-        fp.weights_bytes + fp.head_screen_bytes + 12 * fp.slot_256k_bytes + ((11264 + 4096 + 512) << 20);
+        fp.weights_bytes + fp.head_screen_bytes + 12 * fp.slot_256k_bytes + ((11264 + 4096 + 2048 + 512) << 20);
     let host = HostMemory {
         mem_total_kb: Some(budget / 1024),
         mem_available_kb: None,
@@ -71,11 +71,11 @@ fn mtp_window_changes_auto_fit_before_engine_start() {
     let dir = std::env::temp_dir().join(format!("crucible-zc-window-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
-    // 113 GiB minus 11 GiB reserve, 4 GiB cushion, phase scratch and 30 GiB weights:
+    // 115 GiB minus 11 GiB reserve, 4 GiB cushion, 2 GiB checkpoints, phase scratch and 30 GiB weights:
     // 12 bounded slots fit, but 12 full slots do not (both BF16 and FP32 pools).
     std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
     let host = HostMemory {
-        mem_total_kb: Some(113 * 1024 * 1024),
+        mem_total_kb: Some(115 * 1024 * 1024),
         mem_available_kb: None,
         hard_cap_kb: None,
         kfd_gfx: vec![],
@@ -230,12 +230,15 @@ fn colocated_qwen_keeps_vision_cache_and_ple_reserve() {
     raised.extend(["--host-reserve-mib=8192".into(), "--prompt-cache-ram-margin-gib=16".into()]);
     let notes = prepare(&raised).unwrap().notes;
     assert!(notes.iter().any(|n| n.contains("--host-reserve-mib 16384")), "{notes:?}");
-    let tight = HostMemory { mem_available_kb: Some(53 << 20), ..host.clone() };
+    let tight = HostMemory { mem_available_kb: Some(54 << 20), ..host.clone() };
+    let below = HostMemory { mem_available_kb: Some(53 << 20), ..host.clone() };
     let prepare_reserved = |args: &[String]| {
         prepare_serve_with(args, Some("1"), &tight, &HfOptions::default(), &MtpFetchOptions::default())
     };
     let mut reserved = argv.to_vec();
     reserved.extend(["--admission-reserve-mib".into(), "20480".into()]);
+    let refusal = prepare_serve_with(&reserved, Some("1"), &below, &Default::default(), &Default::default()).unwrap_err();
+    assert!(refusal.contains("cache 2048 MiB"), "{refusal}");
     let admitted = prepare_reserved(&reserved).unwrap();
     let cache = |prep: &PreparedServe| {
         let pos = prep.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
@@ -249,7 +252,7 @@ fn colocated_qwen_keeps_vision_cache_and_ple_reserve() {
     let mut large = argv.to_vec();
     large.extend(["--kv-min-segments".into(), "128".into()]);
     let err = prepare(&large).unwrap_err();
-    assert!(err.contains("shared KV pool (segment floor)") && err.contains("cache 0 MiB"), "{err}");
+    assert!(err.contains("shared KV pool (segment floor)") && err.contains("cache 2048 MiB"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -451,17 +454,18 @@ fn ple_margin_charges_the_slots_that_serve_will_start() {
         prep.argv[pos + 1].parse::<i64>().unwrap()
     };
     // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
-    // Charge 428,371,200 more bytes for phase routes. Spans above eight double the pending GDN rows.
+    // Charge 433,741,824 more bytes for phase routes (16384+3584 join room; +5,370,624 bytes = +5.12 MiB vs 16384+128).
+    // Spans above eight double the pending GDN rows.
     let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
-        Ok("8") => [0, 290, 1750],
-        _ => [0, 260, 1720],
+        Ok("8") => [0, 285, 1745],
+        _ => [0, 255, 1715],
     };
     assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);
 
     // A larger segment floor does not allocate separate host snapshots.
     let clamped = |floor: &str| {
         let argv = ["crucible", "--no-auto-mtp", dir.to_str().unwrap(), "--streams", "1", "--ctx", "262144",
-            "--mtp-window", "0", "--host-reserve-mib", "26624", "--no-vision", "--kv-min-segments", floor]
+            "--mtp-window", "0", "--host-reserve-mib", "24576", "--no-vision", "--kv-min-segments", floor]
             .map(String::from);
         let prep = prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
         let pos = prep.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
@@ -1251,6 +1255,9 @@ fn muse_glimmer_prepare_serve_refuses_oversized_layout_on_64g() {
     let err = prepare_serve_with(&argv, None, &host_64, &Default::default(), &Default::default())
         .expect_err("oversized 8x1M Muse-Glimmer on 64 GB host must be refused");
     assert!(err.contains("Muse-Glimmer"), "err={err}");
+    let bad = ["crucible", "--offline", "--no-auto-mtp", dir.to_str().unwrap(), "--prefill=8192"].map(String::from);
+    let err = prepare_serve_with(&bad, None, &host_64, &Default::default(), &Default::default()).unwrap_err();
+    assert!(err.contains("--prefill") && err.contains("2048"), "err={err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

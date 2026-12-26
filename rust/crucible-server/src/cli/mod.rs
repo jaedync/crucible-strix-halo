@@ -16,6 +16,7 @@ pub mod http_fetch;
 pub mod ip;
 pub mod memory_fit;
 mod moe_fit;
+mod muse_fit;
 pub mod mtp_fetch;
 pub mod native;
 pub mod native_backend;

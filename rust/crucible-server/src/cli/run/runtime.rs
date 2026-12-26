@@ -45,6 +45,7 @@ fn check_non_nano_uma_fit<S: Startup>(
     m: &mut Main<S>,
     args: &Args,
     checkpoint: &str,
+    family: &Family,
     vision_mode: options::VisionMode,
     vision_on: &mut bool,
     mode: &ModeSettings,
@@ -55,12 +56,20 @@ fn check_non_nano_uma_fit<S: Startup>(
     let Some(host) = m.s.host_memory() else { return Ok(()) };
     let ckpt_path = m.fs(checkpoint);
     let kv_dtype = args.str("kv_cache_dtype");
-    let moe_base = crate::cli::moe_fit::MoeFit::resolve(
+    let mut moe_base = crate::cli::moe_fit::MoeFit::resolve(
         args.int("moe_top_k"),
         mem.prefill,
         args.str("dflash").is_some(),
     )
     .with_tree(args.flag("dflash_tree"));
+    moe_base.serial = mode.serial;
+    if family.model.uma_policy().sizing == crate::cli::family::UmaSizing::MuseGlimmer {
+        crate::cli::muse_fit::validate_prefill(moe_base.prefill).map_err(|msg| m.error(&msg))?;
+        if let Some(path) = args.str("dflash") {
+            moe_base.muse = Some(crate::cli::muse_fit::Draft::inspect(&m.fs(&path), moe_base.dflash_tree)
+                .map_err(|msg| m.error(&msg))?);
+        }
+    }
     let ple_host_active = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1");
     let check = uma_fit::ServeVisionCheck {
         checkpoint: &ckpt_path,
@@ -175,6 +184,7 @@ pub(super) fn resolve_vision_and_uma_fit<S: Startup>(
             m,
             args,
             &checkpoint,
+            family,
             vision_mode,
             &mut vision_on,
             mode,

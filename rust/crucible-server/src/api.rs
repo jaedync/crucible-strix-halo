@@ -33,7 +33,7 @@ pub const PENALTY_FIELDS: [(&str, f64); 3] =
 pub const EFFORT_WORDS: [&str; 8] = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// REQUEST_FIELDS: the top-level fields of a chat or completion body.
-pub const REQUEST_FIELDS: [&str; 51] = [
+pub const REQUEST_FIELDS: [&str; 52] = [
     "model",
     "messages",
     "prompt",
@@ -68,6 +68,7 @@ pub const REQUEST_FIELDS: [&str; 51] = [
     "tool_choice",
     "parallel_tool_calls",
     "stop",
+    "ignore_eos",
     "crucible_metrics",
     "response_format",
     "output_sampling",
@@ -462,14 +463,16 @@ pub(crate) fn validate_phase_sampling(
     }))
 }
 
-fn resolve_phase_sampling(r: &mut Request, controls: &Dict, vocab: i64, preset: &str) -> Result<(), ApiError> {
+fn resolve_phase_sampling(r: &mut Request, controls: &Dict, options: &ValidateOptions) -> Result<(), ApiError> {
+    let vocab = options.vocab;
+    let preset = &options.defaults.output_sampling_preset;
     let base = r.base_sampling();
     r.output_sampling = validate_phase_sampling(controls, "output_sampling", &base, vocab)?;
     r.supplied_output_sampling = r.output_sampling.is_some();
     let client_set_sampling = OUTPUT_SAMPLING_FIELDS.iter().any(|name| controls.contains_key(*name));
     if !r.supplied_output_sampling
         && !client_set_sampling
-        && r.temperature > 0.0
+        && r.temperature > NEAR_GREEDY_TEMP_CEILING
         && r.is_chat()
         && r.enable_thinking
         && preset == "vendor-non-thinking"
@@ -492,6 +495,7 @@ fn resolve_phase_sampling(r: &mut Request, controls: &Dict, vocab: i64, preset: 
                 .extend(patch.iter().filter(|(_, v)| !v.is_null()).map(|(key, _)| format!("{phase}.{key}")));
         }
     }
+    r.apply_phase_penalties(options.defaults.for_mode(r.enable_thinking));
     Ok(())
 }
 
@@ -794,6 +798,35 @@ mod tests {
         assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0}), 5);
         assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 0.01}), 3);
         assert_eq!(check(crate::dict! {"prompt" => "a", "temperature" => 1, "spec" => 5}), 5);
+    }
+
+    #[test]
+    fn hy4_no_think_is_an_alias_for_off_only_on_hy4() {
+        let mut options = ValidateOptions::new("m");
+        options.default_thinking = true;
+        options.call_form = Some("hy4".into());
+        let chat = |mut fields: Dict, o: &ValidateOptions| {
+            let user = crate::dict! {"role" => "user", "content" => "Hi"};
+            fields.insert("messages".into(), Value::List(vec![Value::Dict(user)]));
+            validate_request(&Value::Dict(fields), "chat", o)
+        };
+        let direct = crate::dict! {"reasoning_effort" => "no_think"};
+        let nested = crate::dict! {"chat_template_kwargs" => Value::Dict(direct.clone())};
+        let off = chat(crate::dict! {"reasoning_effort" => "off"}, &options).unwrap();
+        for fields in [direct, nested.clone()] {
+            let request = chat(fields.clone(), &options).unwrap();
+            assert!(!request.enable_thinking && !request.thinking_requested);
+            assert_eq!(request.effort_word, off.effort_word);
+            assert_eq!(request.reasoning_effort, off.reasoning_effort);
+            let error = chat(fields, &ValidateOptions::new("m")).unwrap_err();
+            assert_eq!(error.param.as_deref(), Some("reasoning_effort"));
+        }
+        let mut both = nested;
+        both.insert("reasoning_effort".into(), Value::str("none"));
+        assert!(!chat(both.clone(), &options).unwrap().enable_thinking);
+        both.insert("reasoning_effort".into(), Value::str("high"));
+        let conflict = chat(both, &options).unwrap_err();
+        assert_eq!(conflict.message, "reasoning_effort and chat_template_kwargs.reasoning_effort disagree.");
     }
 
     #[test]

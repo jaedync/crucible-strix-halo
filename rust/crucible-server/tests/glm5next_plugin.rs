@@ -237,7 +237,8 @@ fn runtime_moe_fit_matches_the_device_chunk_cap() {
     let run = memory_fit::GlmRun::default();
     let table = if run.exact || !run.head_screen { 0 } else { 178_421_760 };
     // 4 fixed O(1) slots + 5 overflow/stage pages + 8 pooled segments (256K floor).
-    let fixed = 4 * 81_391_616_u64 + 5 * 441_344_u64 + 8 * 225_968_128_u64 + table;
+    let checkpoint_peak = (512 << 20) + 81_391_616_u64;
+    let fixed = 4 * 81_391_616_u64 + 5 * 441_344_u64 + 8 * 225_968_128_u64 + table + checkpoint_peak;
     let host = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: None,
@@ -364,7 +365,9 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     // A 16-segment floor costs as much as a 524K pool. A smaller layout still fits with vision.
     let fixed = prepare(&["--kv-min-segments=16", "--streams=8", "--vision"]).unwrap();
     assert!(fixed.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "1024"]), "{:?}", fixed.argv);
-    let uncached = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", "--vision"]).unwrap();
+    // Even at zero, the plugin keeps 512 MiB of checkpoints. Only 19 segments fit with vision.
+    assert!(prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", "--vision"]).is_err());
+    let uncached = prepare(&["--kv-min-segments=19", "--streams=8", "--memory-reserve-gib=11", "--vision"]).unwrap();
     assert!(uncached.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]));
     // GLM batch mode uses the paged KV pool, so replay/state-dir/reserve flags step to 0 MiB cache
     // and keep vision active instead of degrading to --no-vision.
@@ -372,12 +375,12 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
         "--session-replay=1", "--extend-tool-tails=1", "--cache-idle-minutes=10", "--cache-probation=1",
         "--state-dir=states", "--host-reserve-mib=11264",
     ] {
-        let paged = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", paged_flag]).unwrap();
+        let paged = prepare(&["--kv-min-segments=19", "--streams=8", "--memory-reserve-gib=11", paged_flag]).unwrap();
         assert!(!paged.argv.iter().any(|a| a == "--no-vision"), "{paged_flag}: {:?}", paged.argv);
         assert!(paged.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]), "{paged_flag}: {:?}", paged.argv);
     }
     // An explicit --conversation-cache-mib=2048 cannot step down, so auto-fit degrades vision instead.
-    let pinned_cache = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", "--conversation-cache-mib=2048"]).unwrap();
+    let pinned_cache = prepare(&["--kv-min-segments=19", "--streams=8", "--memory-reserve-gib=11", "--conversation-cache-mib=2048"]).unwrap();
     assert!(pinned_cache.argv.iter().any(|a| a == "--no-vision"), "{:?}", pinned_cache.argv);
     let floored = prepare(&["--kv-min-segments=16"]).unwrap();
     assert!(!floored.argv.iter().any(|a| a == "--no-vision"), "{:?}", floored.argv);

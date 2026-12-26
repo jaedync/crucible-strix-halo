@@ -1,0 +1,838 @@
+{
+  "spec": "qsaKvSlab.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "d0c65b3",
+  "invariants": [
+    "noOverwrittenRingSlot",
+    "checkpointMatchesCommittedTokens",
+    "noUnwrittenCanonicalPage",
+    "pageConservation",
+    "refcountExact",
+    "noUseAfterFree",
+    "noLeakedPagesOrCheckpoints",
+    "treeAndEvictionSound",
+    "privatePartialTail",
+    "lifoPauseOrderValid",
+    "bindingMatchesPageTable",
+    "noRetiringAlloc",
+    "retiredSegmentCanEnd",
+    "prefillTailCutSafe",
+    "activeSlotTenantAndTreeSound",
+    "matchedCheckpointStays",
+    "stopEndsSharing",
+    "refusedForkChangesNothing"
+  ],
+  "covers": [
+    {
+      "path": "engine/runtime/qwen4_kv_pool.h",
+      "what": "QsaUnifiedKvController: open, fork, prefill, grow and pause, release, checkpoint store, sharing policy, spill, shrink"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool.h",
+      "what": "KvPagePool: leases, reference counts, prefix tree, probation and protected eviction, relocation"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_admission.h",
+      "what": "PagedKvAdmission: the open, the fork and the completions go through it"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_invariants.h",
+      "what": "CheckInvariants, which the replay calls after each step"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_segments.h",
+      "what": "free lists, growth, shrink and the end of a retired segment"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_types.h",
+      "what": "page states, block hash, page table view"
+    },
+    {
+      "path": "engine/runtime/qsa_kv_slab.h",
+      "what": "QsaUnifiedKvSlab: segments, device page tables, overflow page. The replay runs it on the CPU"
+    },
+    {
+      "path": "engine/runtime/kv_spill_policy.h",
+      "what": "KvSpillWriter::Evicted and EvictedAll, WaitForAdmissionSpills"
+    },
+    {
+      "path": "engine/model/flashnext/fixed_state.h",
+      "what": "PendingGdnFoldRowsForCheckpoint, FoldFixedSlabPendingGdn"
+    },
+    {
+      "path": "engine/runtime/retained_prefix.h",
+      "what": "RetainedPrefix Forward, Truncate and FromFields"
+    },
+    {
+      "path": "engine/runtime/spec_span.h",
+      "what": "PleSideKeep and GdnSideKeep"
+    },
+    {
+      "path": "engine/runtime/sampling.h",
+      "what": "LimitDrafts and CloseChangesRoute"
+    },
+    {
+      "path": "engine/serve/prefill_batch_plan.h",
+      "what": "PagedPrefillCut"
+    },
+    {
+      "path": "engine/serve/batch_session_launch.h",
+      "what": "LimitPhaseRows"
+    },
+    {
+      "path": "engine/serve/batch_session_publish.h",
+      "what": "CommitRows, MaybeSaveDecodeRecurrentCheckpoint, FinishTailPageBeforeRelease"
+    },
+    {
+      "path": "engine/runtime/batch_spec_forward.h",
+      "what": "PleSide, ClearPendingSideLists, SettlePleSide"
+    },
+    {
+      "path": "engine/runtime/conversation_snapshot.h",
+      "what": "RestorePaged"
+    },
+    {
+      "path": "engine/engine.hip",
+      "what": "the recurrent hook of ConfigurePagedKvPool, Reset, MaterializeGdn, EnsureGdnFp32"
+    }
+  ],
+  "checks": [
+    {
+      "name": "ring",
+      "why": "Exact 16-slot ple_ring (dilation-3, 9 prior) and ghist (dilation-1, 3 prior) windows across wide 16-row speculative spans, host pending GDN folds, and checkpoint restores.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"ring\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "prefill-finish",
+      "why": "PagedPrefillCut tail_cut (including <= 8 step-back, exact_mode, refresh/bypass) and FinishTailPageBeforeRelease checkpoint before ReleaseSlot.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"prefill-finish\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "lifo-three",
+      "why": "Three slots on three pages: the newest slot pauses first, a slot can pause itself, and the only slot ends at the pool limit.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"lifo-three\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "pool",
+      "why": "Dynamic 1..2 segment expand/shrink, active relocation, cold spilling, open-failure rollback, CoW fork, and multi-tenant isolation.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"pool\""
+        },
+        {
+          "from": "pure val MAX_OPENS_OVR = 0",
+          "to": "pure val MAX_OPENS_OVR = 2"
+        },
+        {
+          "from": "pure val MAX_DECODE_OVR = 0",
+          "to": "pure val MAX_DECODE_OVR = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "joint",
+      "why": "The ring, pending folds, wide spans, segments, spill, shrink, fork, and the exact and bypass modes together, with two prompts and one tenant.",
+      "replace": [
+        {
+          "from": "pure val MAX_OPENS_OVR = 0",
+          "to": "pure val MAX_OPENS_OVR = 2"
+        },
+        {
+          "from": "pure val MAX_DECODE_OVR = 0",
+          "to": "pure val MAX_DECODE_OVR = 1"
+        },
+        {
+          "from": "if (CONFIG == \"pool\" or CONFIG == \"joint\") Set(0, 1)",
+          "to": "if (CONFIG == \"pool\") Set(0, 1)"
+        },
+        {
+          "from": "else Set(62, 64, 70, 74, 128)",
+          "to": "else Set(62, 128)"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "faults",
+      "why": "Two slots, two segments and an SSD tier. A page read can fail in a spill and in a shrink (F1), and one free of a retired segment can fail (ISM-03).",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"faults\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "ckpt-pin",
+      "why": "Two slots and room for one checkpoint: another slot saves its checkpoint while a matched one waits for its first row (ISM-03).",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"ckpt-pin\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "sharing",
+      "why": "StopSharing and a PD promotion at each moment of a slot, for each cache mode (ISM-03).",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"sharing\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "fork",
+      "why": "Two slots on two pages: a fork of an open tail page works, or the pool has no page for it and refuses it (F7e).",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"fork\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "grow-ceiling",
+      "why": "Two slots on one shared prefix, and a pool whose expansion can fail at each step: no slot pauses for one that the full pool cannot hold, and the newest slot pauses while the pool can still grow (F3).",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"f3-grow-preempt\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "think-route",
+      "why": "A thinking route that differs from the native route only in its gate normalization: a pass can cross the end of the thought, because the router ignores the normalization at the native width.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"f6-think-alpha\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "gdn-bf16",
+      "why": "A snapshot with BF16 or FP32 state on an engine of each kind (F4).",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"f4-gdn-bf16\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "reset-side-scoped",
+      "why": "F2 with a reset that clears the rows of the active stream only: no precondition is left.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"f2-reset-side\""
+        },
+        {
+          "from": "pure val FIX_RESET_SIDE_SCOPE = false",
+          "to": "pure val FIX_RESET_SIDE_SCOPE = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "defect-spill-throw",
+      "why": "F1. A failed page read left its page and the pages after it in the Spilling state.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"faults\""
+        },
+        {
+          "from": "pure val FIX_SPILL_THROW_ROLLBACK = true",
+          "to": "pure val FIX_SPILL_THROW_ROLLBACK = false"
+        }
+      ],
+      "expect": {
+        "violates": "noLeakedPagesOrCheckpoints"
+      }
+    },
+    {
+      "name": "defect-spill-throw-moved-pages",
+      "why": "F1. The same failure in a shrink skipped the copy and the binding of the moved active pages.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"faults\""
+        },
+        {
+          "from": "pure val FIX_SPILL_THROW_ROLLBACK = true",
+          "to": "pure val FIX_SPILL_THROW_ROLLBACK = false"
+        }
+      ],
+      "expect": {
+        "violates": "bindingMatchesPageTable"
+      }
+    },
+    {
+      "name": "defect-spill-throw-stuck-segment",
+      "why": "F1. A lost page of a retired segment kept the segment for ever.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"faults\""
+        },
+        {
+          "from": "pure val FIX_SPILL_THROW_ROLLBACK = true",
+          "to": "pure val FIX_SPILL_THROW_ROLLBACK = false"
+        }
+      ],
+      "expect": {
+        "violates": "retiredSegmentCanEnd"
+      }
+    },
+    {
+      "name": "defect-grow-pauses-peer",
+      "why": "F3. Grow paused a newer slot for a slot that the pool cannot hold at its full size.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"f3-grow-preempt\""
+        },
+        {
+          "from": "pure val FIX_GROW_PREEMPT_CHECK = true",
+          "to": "pure val FIX_GROW_PREEMPT_CHECK = false"
+        }
+      ],
+      "expect": {
+        "violates": "lifoPauseOrderValid"
+      }
+    },
+    {
+      "name": "defect-refused-fork",
+      "why": "F7e. A refused fork marked the prefix as proven, so the SSD tier wrote it early.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"fork\""
+        },
+        {
+          "from": "pure val FIX_FORK_CHECK_FIRST = true",
+          "to": "pure val FIX_FORK_CHECK_FIRST = false"
+        }
+      ],
+      "expect": {
+        "violates": "refusedForkChangesNothing"
+      }
+    },
+    {
+      "name": "defect-stop-then-promote",
+      "why": "ISM-03. StopSharing wrote the mode of a waiting PD open, and a promotion made the slot shared again.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"sharing\""
+        },
+        {
+          "from": "pure val FIX_STOP_IS_FINAL = true",
+          "to": "pure val FIX_STOP_IS_FINAL = false"
+        }
+      ],
+      "expect": {
+        "violates": "stopEndsSharing"
+      }
+    },
+    {
+      "name": "defect-ckpt-evicted-before-load",
+      "why": "ISM-03. The store dropped a checkpoint that a slot had matched and not loaded yet.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"ckpt-pin\""
+        },
+        {
+          "from": "pure val FIX_CKPT_PIN = true",
+          "to": "pure val FIX_CKPT_PIN = false"
+        }
+      ],
+      "expect": {
+        "violates": "matchedCheckpointStays"
+      }
+    },
+    {
+      "name": "defect-free-after-finalize",
+      "why": "ISM-03. The pool dropped a retired segment before the slab freed it, so a failed free left the two sides different.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"faults\""
+        },
+        {
+          "from": "pure val FIX_FREE_BEFORE_FINALIZE = true",
+          "to": "pure val FIX_FREE_BEFORE_FINALIZE = false"
+        }
+      ],
+      "expect": {
+        "violates": "pageConservation"
+      }
+    },
+    {
+      "name": "precondition-reset-side",
+      "why": "F2. A reset between a wide span and its Truncate drops the side rows of another stream. As of d0c65b3 each caller truncates in the step of the span.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"f2-reset-side\""
+        }
+      ],
+      "expect": {
+        "violates": "noOverwrittenRingSlot"
+      }
+    },
+    {
+      "name": "defect-gdn-bf16",
+      "why": "F4, fixed in #417. An FP32 engine read a BF16 state of a snapshot without the unpack.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"f4-gdn-bf16\""
+        },
+        {
+          "from": "pure val FIX_GDN_BF16_RESTORE_ORDER = true",
+          "to": "pure val FIX_GDN_BF16_RESTORE_ORDER = false"
+        }
+      ],
+      "expect": {
+        "violates": "checkpointMatchesCommittedTokens"
+      }
+    },
+    {
+      "name": "mutant-ple-off-by-one",
+      "base": "ring",
+      "mirrors": "fixed_state.h:218 allows ple_written_end - token_pos == 8",
+      "replace": [
+        {
+          "from": "val pleUnsafe = pleWrittenEnd > tokenPos and (pleWrittenEnd - tokenPos) > PLE_SAFE_TAIL",
+          "to": "val pleUnsafe = pleWrittenEnd > tokenPos and (pleWrittenEnd - tokenPos) > PLE_SAFE_TAIL + 1"
+        }
+      ],
+      "expect": {
+        "violates": "noOverwrittenRingSlot"
+      }
+    },
+    {
+      "name": "mutant-gdn-no-side-buffer",
+      "base": "ring",
+      "mirrors": "batch_forward.h:446 writes rows 13 to 15 of a span to ghist without the side buffer",
+      "replace": [
+        {
+          "from": "val gdnDirectCount = minInt(rows, GDN_SAFE_TAIL)",
+          "to": "val gdnDirectCount = rows"
+        }
+      ],
+      "expect": {
+        "violates": "noOverwrittenRingSlot"
+      }
+    },
+    {
+      "name": "mutant-exact-save-on-committed",
+      "base": "ring",
+      "mirrors": "batch_session_publish.h:72-75 saves the live state at a boundary and does not fold the pending rows",
+      "replace": [
+        {
+          "from": "val foldedGstateLen = sl.gstateLen + foldRows",
+          "to": "val foldedGstateLen = sl.gstateLen"
+        }
+      ],
+      "expect": {
+        "violates": "checkpointMatchesCommittedTokens"
+      }
+    },
+    {
+      "name": "mutant-overflow-rows-lost",
+      "base": "ring",
+      "mirrors": "qwen4_kv_pool.h:673 Grow does not copy the overflow rows to the new page, so the next pass reads rows that nobody wrote",
+      "replace": [
+        {
+          "from": "if (overflowRows > 0 and allocRes.pids.length() > 0) {",
+          "to": "if (false and overflowRows > 0 and allocRes.pids.length() > 0) {"
+        }
+      ],
+      "expect": {
+        "violates": "noUnwrittenCanonicalPage"
+      }
+    },
+    {
+      "name": "mutant-unwritten-prefill-canon",
+      "base": "prefill-finish",
+      "mirrors": "qwen4_kv_pool.h:700-713 shares the blocks of all prompt tokens, not only of the written ones, at a cancel",
+      "replace": [
+        {
+          "from": "canonicalizeCompletedBlocks(sUpd, slot, effWritten / PAGE_TOKENS)",
+          "to": "canonicalizeCompletedBlocks(sUpd, slot, sl0.tokenCount / PAGE_TOKENS)"
+        }
+      ],
+      "expect": {
+        "violates": "noUnwrittenCanonicalPage"
+      }
+    },
+    {
+      "name": "mutant-drop-alloc-seg-sync",
+      "base": "pool",
+      "mirrors": "qwen4_kv_pool.h:1127 grows the pool without a new slab segment",
+      "replace": [
+        {
+          "from": "slabSegs: s.slabSegs.union(Set(segId)),",
+          "to": "slabSegs: s.slabSegs,"
+        }
+      ],
+      "expect": {
+        "violates": "pageConservation"
+      }
+    },
+    {
+      "name": "mutant-fork-drop-ref-inc",
+      "base": "pool",
+      "mirrors": "kv_page_pool.h:360 ForkSequence does not count the new lease of a page",
+      "replace": [
+        {
+          "from": "val c1 = { ...cur, pages: cur.pages.set(pid, { ...p, ref: p.ref + 1 }) }",
+          "to": "val c1 = cur"
+        }
+      ],
+      "expect": {
+        "violates": "refcountExact"
+      }
+    },
+    {
+      "name": "mutant-free-seg-before-unbind",
+      "base": "pool",
+      "mirrors": "qwen4_kv_pool.h:1172-1179 a shrink moves a page and does not bind it again before the segment ends",
+      "replace": [
+        {
+          "from": "if (skipGpuCopyAndRebind) updated else bindSlotIfChanged(updated, slIdx)",
+          "to": "updated"
+        }
+      ],
+      "expect": {
+        "violates": "noUseAfterFree"
+      }
+    },
+    {
+      "name": "mutant-drop-ckpt-lru-evict",
+      "base": "ckpt-pin",
+      "mirrors": "qwen4_kv_pool.h:960-966 StoreCheckpointPayload evicts nothing at the cap",
+      "replace": [
+        {
+          "from": "val evict = cur.ckptStore.keys().size() >= CKPT_CAP and not(FIX_CKPT_PIN and ckptInUse(cur, old))",
+          "to": "val evict = false"
+        }
+      ],
+      "expect": {
+        "violates": "noLeakedPagesOrCheckpoints"
+      }
+    },
+    {
+      "name": "mutant-ckpt-orphan-cid",
+      "base": "ring",
+      "mirrors": "qwen4_kv_pool.h:551 a second save of a block takes a new id and leaves the old payload",
+      "replace": [
+        {
+          "from": "val cid = if (node.ckptId > 0) node.ckptId else s1.nextCkptId + 1",
+          "to": "val cid = s1.nextCkptId + 1"
+        }
+      ],
+      "expect": {
+        "violates": "noLeakedPagesOrCheckpoints"
+      }
+    },
+    {
+      "name": "mutant-drop-open-rollback",
+      "base": "pool",
+      "mirrors": "qwen4_kv_pool.h:358-366 OpenRequest does not release the lease after a failed binding",
+      "replace": [
+        {
+          "from": "nondet sRolled = Set(releasePagesReverse(sTailSet, allPages, true)).oneOf()",
+          "to": "nondet sRolled = Set(sTailSet).oneOf()"
+        }
+      ],
+      "expect": {
+        "violates": "noLeakedPagesOrCheckpoints"
+      }
+    },
+    {
+      "name": "mutant-drop-child-detach",
+      "base": "faults",
+      "mirrors": "kv_page_pool.h:1195-1203 an evicted leaf stays in the child list of its parent",
+      "replace": [
+        {
+          "from": "children: p.children.exclude(Set(nid))",
+          "to": "children: p.children"
+        }
+      ],
+      "expect": {
+        "violates": "treeAndEvictionSound"
+      }
+    },
+    {
+      "name": "mutant-fork-skip-make-tail-private",
+      "base": "pool",
+      "mirrors": "qwen4_kv_pool.h:400 a fork shares the open tail page",
+      "replace": [
+        {
+          "from": "val openTail = src.partialTokens > 0",
+          "to": "val openTail = false"
+        }
+      ],
+      "expect": {
+        "violates": "privatePartialTail"
+      }
+    },
+    {
+      "name": "mutant-lifo-pick-oldest",
+      "base": "lifo-three",
+      "mirrors": "qwen4_kv_pool.h:620 Grow pauses the oldest slot",
+      "replace": [
+        {
+          "from": "else if (best < 0 or s.slots.get(i).admitOrder >= s.slots.get(best).admitOrder) i",
+          "to": "else if (best < 0 or s.slots.get(i).admitOrder < s.slots.get(best).admitOrder) i"
+        }
+      ],
+      "expect": {
+        "violates": "lifoPauseOrderValid"
+      }
+    },
+    {
+      "name": "mutant-skip-rebind-after-grow",
+      "base": "ring",
+      "mirrors": "qwen4_kv_pool.h:685 Grow does not bind the new or shared page",
+      "replace": [
+        {
+          "from": "nondet sBound = Set(bindSlotIfChanged(sCanon, slot)).oneOf()",
+          "to": "nondet sBound = Set(sCanon).oneOf()"
+        }
+      ],
+      "expect": {
+        "violates": "bindingMatchesPageTable"
+      }
+    },
+    {
+      "name": "mutant-alloc-from-retiring",
+      "base": "faults",
+      "mirrors": "kv_page_pool.h:88 and kv_page_pool_segments.h:209 the pool counts and gives the free pages of a retiring segment",
+      "replace": [
+        {
+          "from": "else if (segId != s.retiringSeg and s.segFree.get(segId).length() > 0) segId",
+          "to": "else if (s.segFree.get(segId).length() > 0) segId"
+        },
+        {
+          "from": "if (s.retiringSeg < 0) totalFree",
+          "to": "if (true) totalFree"
+        }
+      ],
+      "expect": {
+        "violates": "noRetiringAlloc"
+      }
+    },
+    {
+      "name": "mutant-tail-cut-exact",
+      "base": "prefill-finish",
+      "mirrors": "prefill_batch_plan.h:39 PagedPrefillCut cuts in exact mode",
+      "replace": [
+        {
+          "from": "if (rows <= 0 or cursor >= promptLen or exactMode or cacheCtrl != \"auto\") rows",
+          "to": "if (rows <= 0 or cursor >= promptLen or cacheCtrl != \"auto\") rows"
+        }
+      ],
+      "expect": {
+        "violates": "prefillTailCutSafe"
+      }
+    },
+    {
+      "name": "mutant-tail-cut-off-by-one",
+      "base": "prefill-finish",
+      "mirrors": "prefill_batch_plan.h:75 the step back needs fewer than kMaxRows rows, not kMaxRows",
+      "replace": [
+        {
+          "from": "if (promptLen - rawCut <= MAX_ROWS)",
+          "to": "if (promptLen - rawCut < MAX_ROWS)"
+        },
+        {
+          "from": "and (promptLen - tailCut) > MAX_ROWS",
+          "to": "and (promptLen - tailCut) >= MAX_ROWS"
+        }
+      ],
+      "expect": {
+        "violates": "prefillTailCutSafe"
+      }
+    },
+    {
+      "name": "mutant-drop-tenant-check",
+      "base": "pool",
+      "mirrors": "kv_page_pool.h:670 the page key has no tenant",
+      "replace": [
+        {
+          "from": "if (n.alive and n.tenant == tenant and n.parent == parent and n.tag == tag) nid else -1",
+          "to": "if (n.alive and n.parent == parent and n.tag == tag) nid else -1"
+        }
+      ],
+      "expect": {
+        "violates": "activeSlotTenantAndTreeSound"
+      }
+    },
+    {
+      "name": "mutant-native-width-uses-alpha",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"f6-think-alpha\""
+        },
+        {
+          "from": "pure val NATIVE_WIDTH_IGNORES_ALPHA = true",
+          "to": "pure val NATIVE_WIDTH_IGNORES_ALPHA = false"
+        }
+      ],
+      "expect": {
+        "violates": "noUnwrittenCanonicalPage"
+      },
+      "mirrors": "engine.hip:1211 SetPhaseRouting keeps the gate normalization at the native width"
+    },
+    {
+      "name": "mutant-grow-ends-at-current-size",
+      "base": "grow-ceiling",
+      "replace": [
+        {
+          "from": "(FIX_GROW_PREEMPT_CHECK and exceedsFullPool)",
+          "to": "(FIX_GROW_PREEMPT_CHECK and pagesForTokens(prevTokens + commitCount) > totalPagesOf(sExp))"
+        }
+      ],
+      "expect": {
+        "violates": "lifoPauseOrderValid"
+      },
+      "mirrors": "qwen4_kv_pool.h:625 Grow ends a slot that outgrew the pool of now, also when the pool can still grow"
+    },
+    {
+      "name": "survivor-no-ghist-check",
+      "base": "ring",
+      "mirrors": "fixed_state.h:228 no ghist check. The PLE check is stricter for each reachable span, so this one is a second defence",
+      "replace": [
+        {
+          "from": "else if (ghistUnsafe) -1",
+          "to": "else if (false and ghistUnsafe) -1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "survivor-no-fold-bound-check",
+      "base": "ring",
+      "mirrors": "fixed_state.h:201 does not refuse a token_pos behind the last row. Each caller saves at or before the committed length, so this check is a second defence",
+      "replace": [
+        {
+          "from": "else if (tokenPos < committed or tokenPos > retLen) -1",
+          "to": "else if (tokenPos < committed) -1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "survivor-parent-stays-in-eviction-list",
+      "base": "faults",
+      "mirrors": "kv_page_pool.h:1115 a parent with a new child stays in the eviction list. A slot holds the parent of each page that it shares, so the parent is in no list. Only a reload from the SSD attaches a page below a cold one, and a code mutant covers that path",
+      "replace": [
+        {
+          "from": "letSt(removeFromEvictList(s1, parentId), sRm => {",
+          "to": "letSt(s1, sRm => {"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "survivor-pop-has-no-state-check",
+      "base": "faults",
+      "mirrors": "kv_page_pool_segments.h:209 PopLowestFreePage does not look at the state of a segment. AllocatableFreePages leaves out the retiring segment, and the lower segments come first, so this check is a second defence",
+      "replace": [
+        {
+          "from": "else if (segId != s.retiringSeg and s.segFree.get(segId).length() > 0) segId",
+          "to": "else if (s.segFree.get(segId).length() > 0) segId"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "traces-base",
+      "why": "Joint configuration with witness tracking enabled for generating 120 random + 21 witness conformance traces.",
+      "replace": [
+        {
+          "from": "pure val MAX_OPENS_OVR = 0",
+          "to": "pure val MAX_OPENS_OVR = 5"
+        },
+        {
+          "from": "pure val MAX_DECODE_OVR = 0",
+          "to": "pure val MAX_DECODE_OVR = 6"
+        },
+        {
+          "from": "pure val TRACK_WITNESSES = false",
+          "to": "pure val TRACK_WITNESSES = true"
+        }
+      ],
+      "expect": {
+        "violates": "wFoldSave"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "traces.itf.jsonl.gz",
+    "n": 120,
+    "steps": 35,
+    "seed": "0x5eed",
+    "witnesses": [
+      "wFoldSave",
+      "wFoldRefusePle",
+      "wCkptHitAfterFold",
+      "wFinishCkpt",
+      "wTailCut",
+      "wTailCutStepBack",
+      "wLifoPause",
+      "wSelfPause",
+      "wCeiling",
+      "wForkCow",
+      "wOpenFailRollback",
+      "wShrinkReloc",
+      "wShrinkSpillRetire",
+      "wDedup",
+      "wOverflowPromote",
+      "wMidPrefillPause",
+      "wWideSpanSettle",
+      "wForkRefused",
+      "wStopSharing",
+      "wPromotePd",
+      "wPromoteAfterStop"
+    ]
+  }
+}

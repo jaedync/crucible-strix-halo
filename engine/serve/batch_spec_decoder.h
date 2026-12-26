@@ -4,9 +4,7 @@
 #include "../runtime/draft_policy.h"
 #include "../runtime/draft_stop.h"
 #include "../runtime/draft_value.h"
-#ifndef QWEN4_MODEL_TARGET
 #include "../runtime/sampling_shortlist.h"
-#endif
 #include "../runtime/constraint.h"
 #include "../runtime/prefill_rows.h"
 #include "../switches.h"
@@ -476,7 +474,6 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     crucible::CutDrafts(*s.grammar, drafts);
     if (s.buckets.size() > drafts.size()) s.buckets.resize(drafts.size());
   }
-#ifndef QWEN4_MODEL_TARGET
   // Only independent rows have one immutable sampling law for the entire span.
   // A rejected draft ends the span, so never copy a fallback row after it.
   std::vector<int> ShortlistVerify(const Proposal& p, int first, std::span<const int> greedy,
@@ -484,8 +481,13 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     if (first < 0 || p.input.empty() || size_t(first) + p.input.size() > kPackedRows)
       throw std::runtime_error("invalid sampling logit rows");
     if (!shortlists_) shortlists_.reset(Scratch<sampling::Shortlist>(kPackedRows));
+#ifdef QWEN4_MODEL_TARGET
+    const auto rows = sampling::CollectShortlists<true>(engine_.TargetLogits(int(p.input.size()), first), kVocab,
+                                                        greedy.first(p.input.size()), o, p.next, shortlists_.get());
+#else
     const auto rows = sampling::CollectShortlists(engine_.logits() + size_t(first) * kVocab, kVocab,
                                                  greedy.first(p.input.size()), o, p.next, shortlists_.get());
+#endif
     engine_.CheckLogitRead();
     return sampling::MatchAccept(std::span<const int>(p.input).subspan(1), nullptr, [&](size_t r) {
       if (auto token = sampling::ShortlistDraw(rows[r], o, p.next + r)) return *token;
@@ -496,7 +498,6 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     void operator()(sampling::Shortlist* p) const noexcept { HIP_OK_CLEANUP(hipFree(p)); }
   };
   std::unique_ptr<sampling::Shortlist, FreeShortlists> shortlists_;
-#endif
 
   // batch_spec_warmup.h: the draft state of a request from its open to the end of its prompt
   void Extend(uint64_t id, int slot, const crucible::ServeRequest& r, size_t live);

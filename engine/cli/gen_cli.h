@@ -406,7 +406,7 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
         o.mtp_prefix, resume, o.conversation);
   }();
   const bool have_carry = spec && (resume.length < ids.size() || resume.have_carry);
-  HIP_OK(hipStreamSynchronize(0));
+  eng.Synchronize();
   res.prefill_s = Now() - t0;
   if (prof && prefill_rows) {
     std::fprintf(stderr, "prefill profile:\n");

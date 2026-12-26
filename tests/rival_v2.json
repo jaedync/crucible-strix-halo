@@ -1,0 +1,173 @@
+{
+  "summary": {
+    "prefill_kld_1024": {
+      "crucible_v0582_unified_k54": {
+        "overall": {
+          "kl_mean": 0.005056,
+          "kl_p95": 0.022678,
+          "kl_p99": 0.047201,
+          "fork_bot05_kl_mean": 0.017717,
+          "top1_agreement_pct": 97.95,
+          "positions": 1024,
+          "kl_positions": 1024,
+          "fork_bot05_n": 51
+        },
+        "by_domain": {
+          "prose": {
+            "positions": 256,
+            "kl_positions": 256,
+            "kl_mean": 0.007409
+          },
+          "code": {
+            "positions": 256,
+            "kl_positions": 256,
+            "kl_mean": 0.00494
+          },
+          "math": {
+            "positions": 256,
+            "kl_positions": 256,
+            "kl_mean": 0.002802
+          },
+          "tool": {
+            "positions": 256,
+            "kl_positions": 256,
+            "kl_mean": 0.005071
+          }
+        },
+        "bos_mode": "bos"
+      }
+    },
+    "decode_kld_all_1024": {
+      "crucible_v0582_unified_k54": {
+        "overall": {
+          "kl_mean": 0.005141,
+          "kl_p95": 0.021926,
+          "kl_p99": 0.048611,
+          "fork_bot05_kl_mean": 0.021418,
+          "top1_agreement_pct": 98.14,
+          "positions": 1024,
+          "kl_positions": 1024,
+          "fork_bot05_n": 51
+        },
+        "by_domain": {
+          "prose": {
+            "positions": 256,
+            "kl_positions": 256,
+            "kl_mean": 0.007522
+          },
+          "code": {
+            "positions": 256,
+            "kl_positions": 256,
+            "kl_mean": 0.005098
+          },
+          "math": {
+            "positions": 256,
+            "kl_positions": 256,
+            "kl_mean": 0.002307
+          },
+          "tool": {
+            "positions": 256,
+            "kl_positions": 256,
+            "kl_mean": 0.005637
+          }
+        },
+        "bos_mode": "bos",
+        "agreed_y0_positions": 1003,
+        "divergent_y0_scored": 21,
+        "divergent_y0_missing": 0
+      }
+    }
+  },
+  "speed": {
+    "engine": "crucible",
+    "complete": true,
+    "servers": {
+      "s1_unified_novis_l7": {
+        "gtt_loaded_mib": 59911.7
+      }
+    },
+    "cells": {
+      "cold_prefill": {
+        "4k": {
+          "tok_s": 2665.93,
+          "ttft_s": 1.5413,
+          "cached_tokens_max": 0
+        },
+        "16k": {
+          "tok_s": 3251.31,
+          "ttft_s": 5.0432,
+          "cached_tokens_max": 0
+        },
+        "32k": {
+          "tok_s": 3218.34,
+          "ttft_s": 10.1857,
+          "cached_tokens_max": 0
+        },
+        "128k": {
+          "tok_s": 2895.43,
+          "ttft_s": 45.2732,
+          "cached_tokens_max": 0
+        }
+      },
+      "c1_512_l7_greedy": {
+        "tok_s": 95.8
+      },
+      "c1_512_l7_sampled": {
+        "tok_s": 90.23
+      },
+      "c1_4096_l7_greedy": {
+        "tok_s": 98.92
+      },
+      "c1_4096_l7_sampled": {
+        "tok_s": 89.47
+      },
+      "copy_t0_l7": {
+        "tok_s": 115.96,
+        "think_tokens_median": 214,
+        "verbatim_hits": 3,
+        "runs": 3
+      },
+      "copy_t0_nothink_l7": {
+        "tok_s": 135.91,
+        "think_tokens_median": 111,
+        "verbatim_hits": 3,
+        "runs": 3
+      },
+      "c4_diverse_greedy": {
+        "e2e_tok_s": 150.93
+      },
+      "c4_diverse_sampled": {
+        "e2e_tok_s": 155.05
+      },
+      "c4_identical_greedy": {
+        "e2e_tok_s": 212.32
+      },
+      "warm_multiturn_32k": {
+        "turns": [
+          {
+            "turn": 1,
+            "warm_ttft_ms": 568.6,
+            "decode_tok_s": 122.78
+          },
+          {
+            "turn": 2,
+            "warm_ttft_ms": 615.6,
+            "decode_tok_s": 81.06
+          }
+        ]
+      },
+      "c8_diverse_greedy": {
+        "e2e_tok_s": 171.53
+      },
+      "c8_diverse_sampled": {
+        "e2e_tok_s": 181.08
+      },
+      "c8_identical_greedy": {
+        "e2e_tok_s": 253.03
+      },
+      "c8_identical_sampled": {
+        "e2e_tok_s": 189.44
+      }
+    }
+  }
+}

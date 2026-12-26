@@ -15,7 +15,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "../runtime/constraint.h"
@@ -184,9 +183,19 @@ class SessionBackend {
   // as cached.
   virtual Events OpenFork(uint64_t id, const OpenRequest& request, uint64_t /*donor*/) { return Open(id, request); }
   virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
-  // Row count of the next interleaved Prefill (0: the engine grid). An engine that ignores it must reject `rows`.
-  void SetInterleaveRows(int rows) { interleave_rows_ = rows; }
-  int TakeInterleaveRows() { return std::exchange(interleave_rows_, 0); }
+  // Row count of an interleaved Prefill (0: the engine grid), set only while an InterleaveRowsScope lives.
+  // An engine that ignores it must reject `rows`.
+  class InterleaveRowsScope {
+   public:
+    InterleaveRowsScope(SessionBackend& session, int rows) : session_(session) { session_.interleave_rows_ = rows; }
+    ~InterleaveRowsScope() { session_.interleave_rows_ = 0; }
+    InterleaveRowsScope(const InterleaveRowsScope&) = delete;
+    InterleaveRowsScope& operator=(const InterleaveRowsScope&) = delete;
+
+   private:
+    SessionBackend& session_;
+  };
+  int InterleaveRows() const { return interleave_rows_; }
   // Multi-slot short-prefill batch; default falls back to sequential single-slot Prefill calls.
   virtual Events PrefillBatch(const std::vector<uint64_t>& ids) {
     Events all;

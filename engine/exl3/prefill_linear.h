@@ -677,12 +677,13 @@ __global__ void __launch_bounds__(256) VerifyWmmaK6FrontKernel(
   }
 }
 
-// Split-K front-order K6 WMMA output projection for row-major j.xh (G.a_out at R = 17..32):
+// Split-K front-order K5..K8 WMMA output projection for row-major j.xh (G.a_out at R = 17..32):
 // launches dim3(O / 128, S) blocks of 8 waves (NB=1), streams weights with CACHE=4 and 4-tile
 // prefetch, writes j.partial, and fuses the deterministic Wht128 + residual epilogue on the last split.
-__global__ void __launch_bounds__(256) VerifyWmmaOutSplitK6Kernel(const LinJob* __restrict__ jobs, int actual_R) {
-  constexpr int K = 6;
-  constexpr int T = TileDwords(K);  // 48
+template <int K>
+__global__ void __launch_bounds__(256) VerifyWmmaOutSplitKernel(const LinJob* __restrict__ jobs, int actual_R) {
+  static_assert(K >= 5 && K <= 8, "VerifyWmmaOutSplitKernel supports K in 5..8");
+  constexpr int T = TileDwords(K);
   constexpr int kTileBytes = T * 4;
   constexpr int kCacheNT = kCacheSlcDlc;
   constexpr int RM = 2;
@@ -774,6 +775,20 @@ __global__ void __launch_bounds__(256) VerifyWmmaOutSplitK6Kernel(const LinJob* 
     for (int r = wave; r < actual_R; r += 8) LinWriteBlock(j, r, col_blk);
   }
 }
+
+inline void LaunchVerifyWmmaOutSplit(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
+                                     hipStream_t stream = nullptr) {
+  const dim3 grid(col_blocks, splits);
+  switch (K) {
+    case 5: VerifyWmmaOutSplitKernel<5><<<grid, 256, 0, stream>>>(jobs, actual_R); return;
+    case 6: VerifyWmmaOutSplitKernel<6><<<grid, 256, 0, stream>>>(jobs, actual_R); return;
+    case 7: VerifyWmmaOutSplitKernel<7><<<grid, 256, 0, stream>>>(jobs, actual_R); return;
+    case 8: VerifyWmmaOutSplitKernel<8><<<grid, 256, 0, stream>>>(jobs, actual_R); return;
+    default:
+      std::fprintf(stderr, "internal error: VerifyWmmaOutSplit unsupported K=%d\n", K);
+      std::abort();
+  }
+}
 #endif
 
 // front: every job of the group has front-order tiles (default body only).
@@ -862,8 +877,8 @@ void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* j
 void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count);
 #ifdef QWEN4_MODEL_TARGET
-void LaunchVerifyWmmaOutSplitK6Modular(const LinJob* jobs, int actual_R, int col_blocks, int splits,
-                                       hipStream_t stream = nullptr);
+void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
+                                     hipStream_t stream = nullptr);
 #endif
 template <class Epi>
 inline void LaunchPrefillGemmOutWithEpi(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
@@ -891,9 +906,9 @@ void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* l
   LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count);
 }
 #ifdef QWEN4_MODEL_TARGET
-void LaunchVerifyWmmaOutSplitK6Modular(const LinJob* jobs, int actual_R, int col_blocks, int splits,
-                                       hipStream_t stream) {
-  VerifyWmmaOutSplitK6Kernel<<<dim3(col_blocks, splits), 256, 0, stream>>>(jobs, actual_R);
+void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
+                                     hipStream_t stream) {
+  LaunchVerifyWmmaOutSplit(K, jobs, actual_R, col_blocks, splits, stream);
 }
 #endif
 #endif

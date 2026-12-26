@@ -152,6 +152,10 @@ foreach(phase_target IN ITEMS tool_phase_test qwen4_tool_phase_test)
 endforeach()
 target_compile_definitions(qwen4_tool_phase_test PRIVATE QWEN4_MODEL_TARGET=1)
 
+add_executable(confidence_test tests/confidence_test.cpp)
+target_compile_options(confidence_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME confidence_test COMMAND confidence_test)
+
 add_executable(head_screen_test tests/head_screen_test.cpp)
 target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
@@ -496,6 +500,35 @@ function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
   set(${OUT_OBJ_VAR} "${_hip_obj}" PARENT_SCOPE)
 endfunction()
 
+# Hy4.1 Flash Phase 1: opt-in CPU inspector and synthetic parity, independent of the server ABI.
+add_executable(hy4flash_inspect EXCLUDE_FROM_ALL engine/cli/hy4flash_inspect.cc)
+target_compile_options(hy4flash_inspect PRIVATE -O2)
+target_link_libraries(hy4flash_inspect PRIVATE Threads::Threads)
+foreach(case schema weights forward)
+  add_executable(hy4flash_${case}_test tests/hy4flash/${case}_test.cc)
+  target_compile_options(hy4flash_${case}_test PRIVATE -O2 -UNDEBUG)
+  target_link_libraries(hy4flash_${case}_test PRIVATE Threads::Threads)
+endforeach()
+add_test(NAME hy4flash_schema COMMAND hy4flash_schema_test
+  "${CMAKE_SOURCE_DIR}/tests/hy4flash/config.json" "${CMAKE_BINARY_DIR}/hy4flash_schema_tmp")
+add_executable(pr0_contracts_test tests/hy4flash/pr0_contracts_test.cc)
+target_link_libraries(pr0_contracts_test PRIVATE Threads::Threads)
+target_compile_options(pr0_contracts_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME hy4flash_pr0_contracts_test COMMAND pr0_contracts_test "${CMAKE_SOURCE_DIR}/tests/hy4flash/config.json")
+add_test(NAME hy4flash_weights COMMAND hy4flash_weights_test)
+add_test(NAME hy4flash_forward COMMAND hy4flash_forward_test)
+set_tests_properties(hy4flash_forward PROPERTIES ENVIRONMENT "CRUCIBLE_EXACT=1")
+add_hip_tu_in(hy4flash_parity_obj tests/hy4flash/parity.hip HY4FLASH_PARITY_OBJ
+              "hip_objs/hy4flash" "" -UNDEBUG -ffp-contract=off)
+set(HY4FLASH_PARITY_BIN "${CMAKE_BINARY_DIR}/bin/hy4flash_parity")
+add_custom_command(OUTPUT "${HY4FLASH_PARITY_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+    "${HY4FLASH_PARITY_OBJ}" ${CRUCIBLE_LINK_RPATH} -o "${HY4FLASH_PARITY_BIN}"
+  DEPENDS hy4flash_parity_obj "${HY4FLASH_PARITY_OBJ}"
+  COMMAND_EXPAND_LISTS)
+add_custom_target(hy4flash_parity DEPENDS "${HY4FLASH_PARITY_BIN}")
+
 # Extracted real kernel families (38 standalone .hip TUs, zero -fgpu-rdc, zero devsplit.py).
 # Ordered heaviest-first so Ninja schedules long HIP compiles at t=0 in parallel with host/xgrammar TUs.
 set(CRUCIBLE_CORE_KERNEL_TU_SPECS
@@ -571,6 +604,20 @@ add_dependencies(crucible_engine crucible_engine_ffi)
 
 add_library(crucible_cli_main OBJECT engine/cli/main.cc)
 target_compile_options(crucible_cli_main PRIVATE -O2)
+
+# This GPU test uses the public screen entry points and needs no model files.
+if(QWEN4_MODEL_TARGET)
+  add_hip_tu(deepconf_gpu_test_obj tests/runtime/deepconf_gpu_test.hip DEEPCONF_GPU_OBJ)
+  set(DEEPCONF_GPU_BIN "${CMAKE_BINARY_DIR}/bin/deepconf_gpu_test")
+  add_custom_command(OUTPUT "${DEEPCONF_GPU_BIN}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${DEEPCONF_GPU_OBJ}" -Wl,--start-group "${HEAD_SCREEN_TU_OBJ}" -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -o "${DEEPCONF_GPU_BIN}"
+    DEPENDS "${DEEPCONF_GPU_OBJ}" "${HEAD_SCREEN_TU_OBJ}"
+    COMMAND_EXPAND_LISTS)
+  add_custom_target(deepconf_gpu_test DEPENDS "${DEEPCONF_GPU_BIN}")
+endif()
 
 # Fast modular link verification executable (links extracted HIP TUs + pure host libs).
 set(SMOKE_HOST_OBJ "${CMAKE_BINARY_DIR}/modular_link_smoke.o")
@@ -1221,16 +1268,20 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" LINK_DEPENDS "${NEMO_MAP}")
 
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
+add_hip_tu(nemochonk_dflash2 engine/model/nemochonk/dflash2_kernels.hip NEMO_DFLASH2)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
 foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts native_select native_gather native_tile)
   set(obj "")
   if(op STREQUAL "parity")
-    set(obj ${NEMO_OBJECTS})
+    set(obj ${NEMO_OBJECTS} "${NEMO_DFLASH2}")
     add_hip_tu(nemochonk_parity_check tests/nemochonk/parity.cc test_obj -x hip)
   elseif(op STREQUAL "g64" OR op STREQUAL "batch_decode" OR op STREQUAL "routed_grouped_moe" OR op STREQUAL "sparse_w2")
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/kernel_${op}.hip test_obj)
   else()
+    if(op STREQUAL "tree" OR op STREQUAL "kld")
+      set(obj "${NEMO_DFLASH2}")
+    endif()
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
   endif()
   if(op MATCHES "^(linear|gdp|dsa)$")
@@ -1252,8 +1303,8 @@ set(NEMO_KLD_LONG "${CMAKE_BINARY_DIR}/bin/nemochonk_kld_long_gpu")
 add_custom_command(OUTPUT "${NEMO_KLD_LONG}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
   COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-          "${NEMO_KLD_LONG_OBJ}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
-  DEPENDS "${NEMO_KLD_LONG_OBJ}" VERBATIM)
+          "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
+  DEPENDS "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" VERBATIM)
 add_custom_target(nemochonk_kld_long_gpu DEPENDS "${NEMO_KLD_LONG}")
 add_executable(nemochonk_kld_long_test tests/nemochonk/test_kld_long.cc)
 target_compile_options(nemochonk_kld_long_test PRIVATE -UNDEBUG)
@@ -1286,7 +1337,6 @@ foreach(tool IN ITEMS capture encode)
   add_custom_target(${name} DEPENDS "${bin}")
 endforeach()
 # The scalar HIP operators above are parity controls. Only the fused TU and DFlash2 TU run in the plugin.
-add_hip_tu(nemochonk_dflash2 engine/model/nemochonk/dflash2_kernels.hip NEMO_DFLASH2)
 set(NEMO_OBJECTS "${NEMO_FORWARD}" "${NEMO_DFLASH2}")
 add_hip_tu(nemochonk_dflash2_check tests/nemochonk/test_dflash2_gpu.hip NEMO_DFLASH2_TEST_OBJ)
 set(NEMO_DFLASH2_GPU "${CMAKE_BINARY_DIR}/bin/nemochonk_dflash2_gpu")
@@ -1370,6 +1420,12 @@ target_compile_options(kv_transition_test PRIVATE -UNDEBUG)
 target_include_directories(kv_transition_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME kv_transition_test COMMAND kv_transition_test)
 
+add_executable(pass_wait_test tests/runtime/pass_wait_test.cc)
+target_compile_options(pass_wait_test PRIVATE -UNDEBUG)
+target_include_directories(pass_wait_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(pass_wait_test PRIVATE Threads::Threads)
+add_test(NAME pass_wait_test COMMAND pass_wait_test)
+
 add_executable(paged_kv_coordinator_test tests/paged_kv_coordinator_test.cpp)
 target_compile_options(paged_kv_coordinator_test PRIVATE -UNDEBUG)
 target_include_directories(paged_kv_coordinator_test PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -1403,6 +1459,13 @@ target_include_directories(qwen4_unified_kv_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(qwen4_unified_kv_test PRIVATE crucible_host Threads::Threads)
 target_compile_definitions(qwen4_unified_kv_test PRIVATE QWEN4_MODEL_TARGET=1)
 add_test(NAME qwen4_unified_kv_test COMMAND qwen4_unified_kv_test)
+
+add_executable(qwen4_kv_lifecycle_test tests/qwen4_kv_lifecycle_test.cpp)
+target_compile_options(qwen4_kv_lifecycle_test PRIVATE -O2 -UNDEBUG)
+target_include_directories(qwen4_kv_lifecycle_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(qwen4_kv_lifecycle_test PRIVATE Threads::Threads)
+target_compile_definitions(qwen4_kv_lifecycle_test PRIVATE QWEN4_MODEL_TARGET=1)
+add_test(NAME qwen4_kv_lifecycle_test COMMAND qwen4_kv_lifecycle_test)
 
 # ---------------------------------------------------------------------------
 # 9. Crucible v0.45.2 Wave32 BF16 Huffman-in-LDS & gfx1151 Silicon Suite
@@ -1532,3 +1595,6 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_wide_decode_gpu DEPENDS "${TEST_DEEPSEEKV41_WIDE_DECODE_GPU_BIN}")
+
+include(tools/cmake/hy4flash_w1.cmake)
+include(tools/cmake/hy4flash_w2.cmake)

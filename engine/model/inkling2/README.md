@@ -111,11 +111,15 @@ The acceptance columns count matched proposals per round, excluding the bonus to
 The GPU records a HIP graph for each decode or verification shape of one to eight tokens.
 Each replay reads the current sequence position from device memory.
 
-The batch path groups up to eight autoregressive requests. Each request retains its own position and cache.
-Requests with draft state use the single-request path.
+A batch can contain up to eight requests. Each request keeps its own position and cache.
+In fast mode, three query heads share each KV load for Mini decode and DFlash verification.
+Verification computes the relative bias in shared memory from 16 values per query head.
 
-In fast mode, long full-attention layers can split the KV cache across workgroups.
-Each query has a private final tile. Future values cannot change the rounding of earlier results.
+For a single request, fast verification with two to eight rows splits full attention at 4,096 visible keys.
+Batched verification splits full attention when the longest slot reaches position 4,096.
+The gate and up projection buffer limits the number of partial sums. Single-row decode switches at 65,536 visible keys.
+In split full attention, each query has a private final tile. Future values cannot change the rounding of earlier results there.
+In fast mode, the verification width and the other slot lengths can change the reduction order.
 The graph key includes the split count for each request. Exact mode retains the original attention path.
 
 ## KV storage

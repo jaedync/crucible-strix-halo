@@ -277,13 +277,21 @@ impl CompletionResponse {
         };
         let inkling = (chat && service.tokenizer.flag("inkling2"))
             .then(|| Box::new(crucible_chat::inkling2::Inkling2StreamParser::new().with_forms(call_forms(request))));
-        let muse_glimmer = (chat && service.tokenizer.flag("muse_glimmer"))
-            .then(|| Box::new(crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new()));
+        let muse_glimmer = (chat && service.tokenizer.flag("muse_glimmer")).then(|| {
+            let parser = crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new();
+            Box::new(match &tools {
+                Some(output) => parser.with_definitions(output.definitions.clone()),
+                None => parser,
+            })
+        });
         let parse_nemochonk_tools = tools.is_some() && request.tool_choice.as_str() != Some("none");
         let nemochonk = (chat && service.tokenizer.flag("nemochonk"))
             .then(|| crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools))
-            .map(|parser| Box::new(parser.with_forms(call_forms(request))));
+            .map(|parser| Box::new(parser.with_ignore_eos(request.ignore_eos).with_forms(call_forms(request))));
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
+        if flavor == Flavor::DeepseekV41 {
+            think.keep_reasoning_prefix();
+        }
         if inkling.is_some() || muse_glimmer.is_some() || nemochonk.is_some() {
             // The model generates its own opening marker. Do not start in the Qwen reasoning channel.
             think.thinking = false;
@@ -729,7 +737,7 @@ impl CompletionResponse {
         }
         let rest = decoded[self.raw_text.len()..].to_string();
         let mut upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
-        let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.nemochonk {
+        let (reasoning_tail, answer, mut native) = if let Some(parser) = &mut self.nemochonk {
             let delta = parser.text(&rest);
             self.think.enabled |= !delta.reasoning.is_empty();
             self.think.reasoning.push_str(&delta.reasoning);
@@ -806,6 +814,9 @@ impl CompletionResponse {
             (reasoning + &held, answer, None)
         };
         let mut tail = self.stop_filter.feed(&answer);
+        if let Some(n) = native.as_mut().filter(|_| self.request.ignore_eos) {
+            n.eos_seen = false;
+        }
         let eos_seen = native.as_ref().is_some_and(|n| n.eos_seen);
         let native_cut = upstream == "length" && native.is_some() && !eos_seen;
         let native_held = native.as_ref().map_or(0, |n| n.held.len());
@@ -1011,7 +1022,7 @@ impl CompletionResponse {
 
     /// Families whose chat templates replay `reasoning_content` verbatim must keep leading/trailing whitespace.
     fn preserves_reasoning_whitespace(&self) -> bool {
-        self.deepseek_dsml_id.is_some()
+        self.flavor == Flavor::DeepseekV41
             || self.nemochonk.is_some()
             || self.inkling.is_some()
             || self.muse_glimmer.is_some()
@@ -1379,9 +1390,32 @@ mod tests {
     }
 
     #[test]
-    fn inkling_and_muse_glimmer_preserve_reasoning_leading_and_trailing_whitespace() {
+    fn atem_respects_string_schemas_before_strict_validation() {
+        for strict in [true, false] {
+            let mut r = Request::new("chat", "m", 128, 0);
+            let mut function = pyjson::loads(r##"{"name":"lookup","parameters":{"type":"object",
+                "$defs":{"id":{"type":"string"}},"properties":{"id":{"$ref":"#/$defs/id"},"n":{"type":"integer"}}}}"##)
+                .unwrap().as_dict().unwrap().clone();
+            function.insert("strict".into(), Value::Bool(strict));
+            r.tools = vec![Value::Dict(dict! {"type" => "function", "function" => function})];
+            for raw in ["12345", "true", "null", "[1,2]", r#"{"k":1}"#, r#""literal""#, " 42 "] {
+                let text = format!(r#" to=lookup<|message|><atem:function_calls><atem:invoke name="lookup"><atem:parameter name="id">{raw}</atem:parameter><atem:parameter name="n">7</atem:parameter></atem:invoke></atem:function_calls><|eot|>"#);
+                let out = frames(&r, "muse_glimmer", &text, [text.len() / 2, text.len()], 1);
+                let msg = choice(&out[0]).get("message").unwrap();
+                let calls = msg.get("tool_calls").and_then(Value::as_list).expect("valid ATEM calls");
+                let args = calls[0].get("function").unwrap().get("arguments").unwrap().as_str().unwrap();
+                let parsed = pyjson::loads(args).unwrap();
+                assert_eq!(parsed.get("id").and_then(Value::as_str), Some(raw));
+                assert!(matches!(parsed.get("n"), Some(Value::Int(7))));
+            }
+        }
+    }
+
+    #[test]
+    fn native_replies_preserve_reasoning_leading_and_trailing_whitespace() {
         let reasoning = "\n  plan step 1\n  ";
         let cases = [
+            ("deepseekv41", format!("{reasoning}</think>answer")),
             (
                 "inkling2",
                 format!(

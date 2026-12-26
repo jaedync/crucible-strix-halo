@@ -510,8 +510,8 @@ fn thinking_dry_wire_forwarding_is_strictly_thinking_phase_and_engine_gated() {
     let skipped = build_job(&dry_shared, &[1, 2], &think_req, &no_end).unwrap();
     assert!(!skipped.payload.contains_key("thinking_dry"));
 
-    // H3 regression: NemoChonk maps enable_thinking=false to effort=low, which can still open [THINK].
-    // Stage 1 thinking_dry must remain wired on NemoChonk low-effort chat requests.
+    // NemoChonk with enable_thinking=false prefills empty [THINK][/THINK], so thinking is already closed
+    // (in_thinking=0, no thinking_dry). Explicit reasoning_effort=low keeps thinking on and wires thinking_dry.
     let nemo_ready = pyjson::loads(
         r#"{"event":"ready","context":128,"output_sampling":1,"tool_sampling":1,"thinking_dry":1,"model":{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}"#,
     )
@@ -524,11 +524,15 @@ fn thinking_dry_wire_forwarding_is_strictly_thinking_phase_and_engine_gated() {
     let mut nemo_opts = SubmitOptions::new();
     nemo_opts.think_end_id = Some(Some(35));
     nemo_opts.thinking_dry = Some(dry_spec.clone());
-    let nemo_low = validate_request(&chat_body(r#", "enable_thinking": false"#), "chat", &o).unwrap();
-    let nemo_job = build_job(&nemo_shared, &[1, 3, 4], &nemo_low, &nemo_opts).unwrap();
-    e1_common::assert_py_eq(nemo_job.payload.get("thinking_dry").unwrap(), &dry_spec);
-    e1_common::assert_py_eq(nemo_job.payload.get("in_thinking").unwrap(), &Value::Int(1));
-    e1_common::assert_py_eq(nemo_job.payload.get("think_end_id").unwrap(), &Value::Int(35));
+    let nemo_off = validate_request(&chat_body(r#", "enable_thinking": false"#), "chat", &o).unwrap();
+    let nemo_off_job = build_job(&nemo_shared, &[1, 3, 4, 34, 35], &nemo_off, &nemo_opts).unwrap();
+    assert!(!nemo_off_job.payload.contains_key("thinking_dry"));
+    assert!(!nemo_off_job.payload.contains_key("in_thinking"));
+    let nemo_low = validate_request(&chat_body(r#", "reasoning_effort": "low""#), "chat", &o).unwrap();
+    let nemo_low_job = build_job(&nemo_shared, &[1, 3, 4], &nemo_low, &nemo_opts).unwrap();
+    e1_common::assert_py_eq(nemo_low_job.payload.get("thinking_dry").unwrap(), &dry_spec);
+    e1_common::assert_py_eq(nemo_low_job.payload.get("in_thinking").unwrap(), &Value::Int(1));
+    e1_common::assert_py_eq(nemo_low_job.payload.get("think_end_id").unwrap(), &Value::Int(35));
 
     // H2 regression: Inkling2 ready does not advertise thinking_dry, so direct text and tool-call requests
     // never receive thinking_dry.

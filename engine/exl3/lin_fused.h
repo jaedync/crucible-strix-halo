@@ -177,6 +177,114 @@ __global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store st
   DecodeBlock<K, R>(j, store, blockIdx.x / parts, weight, xs);
 }
 
+// Single-pass Split-K FrontTile WMMA for batched decode/verify (R in [9..32]).
+// Eight waves own 128 output columns with coalesced FrontTile b128/b32 loads,
+// zero K-loop group barriers, and deterministic split-order reduction.
+template<int K, int RM, class Store>
+__device__ __forceinline__ void FrontWmmaSplitBlock(const LinJob& j, Store store, int idx,
+                                                    uint32_t* w_chunk, uint32_t* b_stage, uint32_t* last) {
+  static_assert(RM == 1 || RM == 2);
+  constexpr int T = TileDwords(K);
+  constexpr int depth = kPrefetchChunks;
+  constexpr uint32_t bytes = kWords<K> * sizeof(uint32_t);
+  constexpr int staged = std::max(kWords<K>, kVectorWords);
+  const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int groups = j.O / 128;
+  const int split = idx / groups, group = idx % groups;
+  const int steps = j.I / j.S / (16 * kFrontTiles);
+  const int span = steps * kFrontTiles;
+  const uint32_t stride = uint32_t(j.S) * uint32_t(groups) * kFrontCols * bytes;
+  const auto* base = j.tiles + (size_t(idx) * kFrontCols + wave) * kWords<K>;
+  const auto rs = StreamRsrc(base, (steps - 1) * stride + bytes);
+  Chunk<K> ring[depth];
+#pragma unroll
+  for (int d = 0; d < depth; ++d) ring[d].Load(rs, d * stride, lane);
+
+  const uint32_t xbytes = uint32_t(size_t(j.R) * size_t(j.I) * sizeof(__half));
+  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(j.xh), xbytes);
+  const int astep = j.R * 32;
+  uint32_t xo[RM];
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+    const int row = r * 16 + (lane & 15);
+    xo[r] = row < j.R ? uint32_t(row) * 32u : xbytes;
+  }
+
+  uint32_t* tile = w_chunk + wave * staged;
+  uint32_t* b_wave = b_stage + wave * kGemmWaveWords;
+  const LaneWindow<K> lw(lane);
+  GemmF8 acc[RM] = {};
+  const int a_start = split * span;
+
+#pragma unroll 1
+  for (int q = 0; q < steps; q += depth) {
+#pragma unroll
+    for (int d = 0; d < depth; ++d) {
+      ring[d].Stage(tile, lane);
+      ring[d].Load(rs, (q + d + depth) * stride, lane);
+#pragma unroll
+      for (int f = 0; f < kFrontTiles; ++f) {
+        const int a = a_start + (q + d) * kFrontTiles + f;
+        GemmH16 afr[RM];
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+          afr[r] = GemmAFragment<false>(xrs, xo[r], a, nullptr, 0, astep);
+        const uint32_t* t = tile + f * T;
+        __half2 p2[4];
+        DecodeLane<K, kMulTrue16, kCbMul1>(t[lw.d0], t[(lw.d0 + 1) % T], t[(lw.d0 + 2) % T], lw.shift, p2);
+        const GemmH16 bf = GemmBFragment<true>(p2, b_wave, lane);
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+          acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afr[r], bf, acc[r]);
+      }
+    }
+  }
+
+  const size_t col_base = size_t(group) * 128u + size_t(wave) * 16u + size_t(lane & 15);
+  float* p_split = j.partial + size_t(split) * size_t(j.R) * size_t(j.O) + col_base;
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int row = r * 16 + 2 * z + (lane >> 4);
+      if (row < j.R) p_split[size_t(row) * size_t(j.O)] = acc[r][z];
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned* counter = j.done + group;
+    *last = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+            unsigned(j.S - 1);
+    if (*last) __hip_atomic_store(counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
+  __syncthreads();
+  if (!*last) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  const int col = 128 * group + 4 * lane;
+  for (int row = wave; row < j.R; row += 8) {
+    float sum[4] = {};
+    for (int s = 0; s < j.S; ++s) {
+      const float* p = j.partial + (size_t(s) * size_t(j.R) + size_t(row)) * size_t(j.O) + col;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) sum[c] += p[c];
+    }
+    float v[4];
+    int out_lane = lane;
+    asm volatile("" : "+v"(out_lane));
+    LinOutLaneAt(sum, j.svh + col, v, out_lane);
+    StoreLane(store, row, col, v);
+  }
+}
+
+template<int K, int RM, class Store>
+__global__ void __launch_bounds__(256) FrontWmmaSplit(LinJob j, Store store) {
+  __shared__ __attribute__((aligned(16))) uint32_t w_chunk[8 * std::max(kWords<K>, kVectorWords)];
+  __shared__ __attribute__((aligned(16))) uint32_t b_stage[8 * kGemmWaveWords];
+  __shared__ uint32_t last;
+  FrontWmmaSplitBlock<K, RM>(j, store, blockIdx.x, w_chunk, b_stage, &last);
+}
+
 // Packed [I/16,R,16] input, without device job lists or allocations during capture.
 __device__ __forceinline__ void PackRow(const LinJob& j) {
   const int row = blockIdx.y, c = 128 * blockIdx.x + 4 * (threadIdx.x & 31);
@@ -186,6 +294,16 @@ __device__ __forceinline__ void PackRow(const LinJob& j) {
   for (int i = 0; i < 4; ++i) j.xh[PackedIndex(row, c + i, j.R)] = __float2half(v[i] * kHadNorm);
 }
 static __global__ void PackInput(LinJob j) { PackRow(j); }
+
+static __global__ void __launch_bounds__(256) PackInputBatch(LinJob j) {
+  const int row = int(blockIdx.y) * 8 + (threadIdx.x >> 5);
+  if (row >= j.R) return;
+  const int c = 128 * int(blockIdx.x) + 4 * (threadIdx.x & 31);
+  float v[4];
+  LinInLane<false, true>(j.src + size_t(row) * size_t(j.lds) + c, j.suh + c, v);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) j.xh[PackedIndex(row, c + i, j.R)] = __float2half(v[i] * kHadNorm);
+}
 
 // Larger panels reuse each decoded tile across more WMMA fragments. Keep
 // two for short prompts so there are enough workgroups to fill the GPU.
@@ -285,7 +403,7 @@ __global__ void __launch_bounds__(256) FrontPrefill(LinJob j, Store store) {
 
 template<int K, int R = 1, class Store>
 inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefill = false) {
-  if (prefill || j.R > 8) {
+  if (prefill || j.R > 32) {
     // Check both 32-bit raw-buffer extents used by PrefillWideBody<..., FRONT=true>.
     // Divide first so very large I, O or R cannot overflow the check.
     constexpr size_t tile_bytes = size_t(TileDwords(K)) * sizeof(uint32_t);
@@ -300,6 +418,18 @@ inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefil
     if (rows == 128) FrontPrefill<K, 8><<<grid, 256, 0, stream>>>(j, store);
     else if (rows == 64) FrontPrefill<K, 4><<<grid, 256, 0, stream>>>(j, store);
     else FrontPrefill<K, 2><<<grid, 256, 0, stream>>>(j, store);
+  } else if (j.R > 8) {
+    constexpr size_t bytes = kWords<K> * sizeof(uint32_t);
+    const int steps = j.I / j.S / (16 * kFrontTiles);
+    if (size_t(j.S) * (j.O / 128) > (UINT32_MAX - bytes) / ((steps - 1 + kPrefetchChunks) * kFrontCols * bytes))
+      throw std::invalid_argument("fused mul1 weight offset exceeds 32 bits");
+    if (size_t(j.R) > UINT32_MAX / (size_t(j.I) * sizeof(__half)))
+      throw std::invalid_argument("fused mul1 activation extent exceeds 32 bits");
+    PackInputBatch<<<dim3(j.I / 128, (j.R + 7) / 8), 256, 0, stream>>>(j);
+    HIP_OK(hipGetLastError());
+    const int blocks = j.S * (j.O / 128);
+    if (j.R <= 16) FrontWmmaSplit<K, 1><<<blocks, 256, 0, stream>>>(j, store);
+    else FrontWmmaSplit<K, 2><<<blocks, 256, 0, stream>>>(j, store);
   } else if (j.R == R) {
     // Check the largest vector offset, including the speculative drain.
     // Divide first so even very large I, O and S cannot overflow the check.
@@ -316,16 +446,21 @@ inline void Launch(const LinJob& j, Store store, hipStream_t stream, bool prefil
   HIP_OK(hipGetLastError());
 }
 
-// Decode needs partial[S,R,O] and zero-initialized done[O/128]. Prefill
-// needs xh[R,I]. Scratch can overlap between calls on the same stream.
+// Decode (R <= 8) needs partial[S,R,O] and zero-initialized done[O/128].
+// Batched split-K WMMA (R in [9..32], !prefill) needs xh[R,I], partial[S,R,O], and done[O/128].
+// Prefill needs xh[R,I]. Scratch can overlap between calls on the same stream.
 template<size_t N = 0, class Store>
 inline void Apply(const LinJob& j, Store store, hipStream_t stream = nullptr, bool prefill = false) {
   constexpr int k = kFusedMul1K[N];
   if (j.K == k) {
-    const bool use_prefill = prefill || j.R > 8;
+    const bool use_split_wmma = !prefill && j.R > 8 && j.R <= 32;
+    const bool use_prefill = prefill || j.R > 32;
+    const bool bad_scratch = use_split_wmma ? (!j.xh || !j.partial || !j.done)
+                           : use_prefill ? !j.xh
+                                         : (!j.partial || !j.done);
     if (j.R < 1 || j.R > 65535 || j.I <= 0 || j.O <= 0 || j.O % 128 || j.S <= 0 || j.I % j.S ||
         (j.I / j.S) % 128 || j.I / j.S > 1024 || j.lds < j.I || !j.tiles || !j.suh || !j.svh ||
-        !j.src || (use_prefill ? !j.xh : (!j.partial || !j.done)))
+        !j.src || bad_scratch)
       throw std::invalid_argument("invalid fused mul1 shape");
     Launch<k>(j, store, stream, use_prefill);
   } else if constexpr (N + 1 < kFusedMul1K.size()) {

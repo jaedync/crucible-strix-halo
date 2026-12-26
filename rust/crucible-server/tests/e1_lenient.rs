@@ -415,7 +415,7 @@ fn lenient_a_sampling_field_that_crucible_cannot_apply_is_refused_by_name() {
     check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "dry_multiplier": 0.8}"#, "chat", true, Expect::Err("dry_multiplier must be 0 or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("dry_multiplier"), 400));
     check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "top_n_sigma": 1.0}"#, "chat", true, Expect::Err("top_n_sigma must be -1 or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("top_n_sigma"), 400));
     check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "logit_bias": {"42": -100}}"#, "chat", true, Expect::Err("logit_bias must be {} or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("logit_bias"), 400));
-    check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "ignore_eos": true}"#, "chat", true, Expect::Err("ignore_eos must be false or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("ignore_eos"), 400));
+    assert!(served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "ignore_eos": true}"#, "chat", true).unwrap().ignore_eos);
     check_served(
         r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "n_probs": 5}"#,
         "chat",
@@ -1386,7 +1386,6 @@ fn lenient_the_allow_list_is_the_three_tables() {
         ("n_probs", r#"0"#),
         ("best_of", r#"1"#),
         ("logit_bias", r#"{}"#),
-        ("ignore_eos", r#"false"#),
         ("echo", r#"false"#),
         ("store", r#"false"#),
         ("suffix", r#""""#),

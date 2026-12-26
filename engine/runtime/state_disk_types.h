@@ -1,0 +1,422 @@
+// Identity, options, NVMe thermal probe, and aligned direct I/O helpers for the NVMe state tier.
+#pragma once
+
+#include "conversation_resume.h"
+#include "nvme_controller.h"
+#include "retained_prefix.h"
+#include "sha256.h"
+#include "snapshot_bytes.h"
+#include "state_epoch.h"
+#include "state_private_dir.h"
+#include "state_format.h"
+#include "state_root.h"
+#include "state_siblings.h"
+#include "state_switches.h"
+#include "state_disk_limits.h"
+#include "../switches.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <ctime>
+#include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+namespace crucible {
+// The process identity that a state belongs to ("Key"). Any change of the state epoch
+// (state_epoch.h: the code that writes state bytes; an unstamped binary uses its own sha256), the checkpoint metadata or
+// a state-changing engine setting (state_switches.h) gives a new directory, so a state is never read by code that
+// would write other bytes.
+struct StateDiskIdentity { std::string sha, directory; };
+inline std::string StateSha(const std::string& text) {
+  return StateSha256(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+}
+inline StateDiskIdentity StateDiskIdentityFor(const std::string& epoch, const std::string& checkpoint_sha,
+                                              std::vector<std::string> settings) {
+  std::sort(settings.begin(), settings.end());
+  std::string joined;
+  for (const auto& item : settings) joined += item + "\n";
+  const std::string settings_sha = StateSha(joined);
+  const std::string text = "binary=" + epoch + "\ncheckpoint=" + checkpoint_sha + "\nsettings=" + settings_sha + "\n";
+  return {StateSha(text), epoch.substr(0, 16) + "-" + checkpoint_sha.substr(0, 16) + "-" + settings_sha.substr(0, 16)};
+}
+// "" when the file cannot be read.
+inline std::string FileSha256(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::vector<char> data((std::istreambuf_iterator<char>(in)), {});
+  return StateSha256(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+}
+// The checkpoint identity of the gate records (tools/gates.py checkpoint_identity).
+inline std::string CheckpointSha256(const std::filesystem::path& checkpoint) {
+  std::string text;
+  for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"}) {
+    const std::string sha = FileSha256(checkpoint / name);
+    text += std::string(name) + ":" + (sha.empty() ? "-" : sha) + "\n";
+  }
+  // The weight files themselves, cheaply: name, size and modification time (a changed file gives a new identity).
+  std::vector<std::string> weights;
+  std::error_code error;
+  for (const auto& item : std::filesystem::directory_iterator(checkpoint, error)) {
+    const std::string name = item.path().filename();
+    struct stat info{};
+    if (!name.ends_with(".safetensors") || ::stat(item.path().c_str(), &info) != 0) continue;
+    weights.push_back(name + ":" + std::to_string(info.st_size) + ":" + std::to_string(info.st_mtim.tv_sec) + "." +
+                      std::to_string(info.st_mtim.tv_nsec));
+  }
+  std::sort(weights.begin(), weights.end());
+  for (const auto& item : weights) text += item + "\n";
+  return StateSha(text);
+}
+// Every CRUCIBLE_* switch of this process that can change state bytes (numerics A/Bs, layouts, profiles, unknown names,
+// and the exact-speed and diagnostic switches that state_switches.h keeps), the content of an ablation file and of the
+// MTP sidecar, and the serve options that change state. A switch that cannot change state bytes is not listed.
+inline std::vector<std::string> StateDiskSettings(char** environ_list, int prefill_rows, bool vision) {
+  std::vector<std::string> settings;
+  for (char** item = environ_list; item && *item; ++item) {
+    const std::string entry = *item;
+    if (entry.rfind("CRUCIBLE_", 0) != 0) continue;
+    if (!StateSwitchInIdentity(std::string_view(entry).substr(0, entry.find('=')))) continue;
+    settings.push_back(entry);
+    if (entry.rfind("CRUCIBLE_ABLATE=", 0) == 0)
+      settings.push_back("ablate_sha256=" + FileSha256(entry.substr(16)));
+    if (entry.rfind("CRUCIBLE_LOOP_ADAPTER=", 0) == 0) {
+      const std::string val = entry.substr(22);
+      const size_t comma = val.find(',');
+      settings.push_back("loop_adapter_sha256=" + FileSha256(comma == std::string::npos ? val : val.substr(0, comma)));
+    }
+    // The sidecar's content, not only its path: a file that changes in place gives other MTP rows and drafts.
+    if (entry.rfind("CRUCIBLE_MTP_SIDECAR=", 0) == 0)
+      settings.push_back("mtp_sidecar_sha256=" + FileSha256(entry.substr(21)));
+    if (entry.rfind("CRUCIBLE_ROUTER_BIAS=", 0) == 0)
+      settings.push_back("router_bias_sha256=" + FileSha256(entry.substr(21)));
+    // The BF16 n-gram table (102 GB) is too large to hash at each start: size and modification time, as the
+    // checkpoint identity names its weight files, plus inode and ctime. touch -r can set the mtime of a
+    // same-size replacement back; a rename then gives a new inode and an in-place rewrite a new ctime.
+    if (struct stat info{}; entry.rfind("CRUCIBLE_PLE_BF16=", 0) == 0)
+      settings.push_back("ple_bf16_file=" + (::stat(entry.substr(18).c_str(), &info) != 0 ? std::string("-") :
+                         std::to_string(info.st_size) + ":" + std::to_string(info.st_mtim.tv_sec) + "." +
+                         std::to_string(info.st_mtim.tv_nsec) + ":" + std::to_string(info.st_ino) + ":" +
+                         std::to_string(info.st_ctim.tv_sec) + "." + std::to_string(info.st_ctim.tv_nsec)));
+  }
+  settings.push_back("prefill_rows=" + std::to_string(prefill_rows));
+  settings.push_back(std::string("vision=") + (vision ? "1" : "0"));
+  std::sort(settings.begin(), settings.end());
+  return settings;
+}
+
+struct StateDiskOptions {
+  std::filesystem::path root;  // parent of the identity directories; must be inside $HOME
+  std::string identity;        // StateDiskIdentity::sha
+  std::string directory;       // StateDiskIdentity::directory
+  uint64_t budget = uint64_t(64) << 30;        // bytes of state files on disk, the unheld other folders too
+  size_t min_tokens = 16384;                   // smaller states are cheaper to prefill than to write and read
+  uint64_t queue_bytes = uint64_t(8) << 30;    // evicted bytes that wait for the writer (held in host memory)
+  uint64_t free_reserve = uint64_t(16) << 30;  // filesystem space that a spill always leaves free
+  // Folders of other identities (an older epoch, another pack or setting): a rollback finds its states there, so they
+  // stay at start while the cap has room. The `budget` covers them: own states plus the other folders stay at or below
+  // it, and the other folders leave first, oldest last use first, at start and before a write (TrimOthers). Under the
+  // budget, the folder of the previous identity (the other one used last before this start) stays. The other folders
+  // leave when their last use is older than keep_other_days, or when together they hold more than keep_other_bytes of
+  // state files, oldest first. A folder that a live engine holds is never touched and does not count.
+  uint64_t keep_other_bytes = uint64_t(64) << 30;
+  double keep_other_days = 7;
+  double other_scan_seconds = 60;              // the age of the other folders' byte count while the cap has room
+  int io_threads = 8;                          // parallel requests of one read or write (the test machine: 8 reach 6.9 GB/s)
+  double stage_seconds = 60;                   // a read state that no request uses within this time leaves memory
+  std::function<uint64_t()> free_space;        // tests; default statvfs of the directory
+  std::function<void(const std::string&)> log; // default stderr
+  std::function<void()> before_write;          // tests: runs on the writer thread before each write
+  // The proof of the same-second case (serve --state-disk-write-delay-ms): each write waits this long
+  // first, so a returning turn finds its state in the writer queue. 0: no wait (the default).
+  unsigned write_delay_ms = 0;
+  std::function<void()> before_chunk;          // tests: runs on an I/O thread before each payload chunk
+  std::function<void()> before_read;           // tests: runs on the reader thread before each read
+  // tests: an errno for the payload pwrite or pread on `buffer` (0: none), as the kernel gives EFAULT for direct I/O
+  // on pages that it cannot pin (hipHostMalloc memory on the test machine).
+  std::function<int(const void* buffer)> io_fault;
+  // SSD wear guard: bytes that the tier may write in one local calendar day, across restarts (the ledger file
+  // `write-ledger` in `root`). Above it every spill is refused, stop flushes too. 0: the tier only reads.
+  uint64_t write_per_day = uint64_t(300) << 30;
+  std::function<std::string()> today;          // tests; default StateToday
+  // Block storage. The rows of one block (0: every state is one file), and the
+  // snapshot geometry that the plan needs: the fixed-size state before the QSA layers and the stacks after them
+  // (BatchDiskTier sets the engine's sizes; another size gives `plan=whole`).
+  size_t block_rows = kStateBlockRows;
+  uint64_t block_head_bytes = 0, block_tail_bytes = 0;
+  bool qsa_pool_bf16 = kQsaPoolBf16;
+  int kv_layout = kQsaKvLayoutFp16;
+  size_t max_states = 1024;    // state files on disk (each holds a key and logits in the index and on disk)
+  size_t keep_superseded = 2;  // older states of one branch that a new state keeps (a rewind restores them)
+  // The branch ladder: Prune also keeps, as rungs, the longest older state of each
+  // aligned bucket of positions [k w, (k + 1) w). The width w comes from the state's distance d below the new state:
+  // ladder_near_band when d < ladder_near, ladder_mid_band when d < ladder_mid, else ladder_far_band. The widths must
+  // nest (each divides the next), so the set is stable as the branch grows. A rung is an old state that trunk prunes:
+  // it costs no new write. false (the default): the earlier rule (only keep_superseded older
+  // states stay) and the earlier evict line.
+  bool ladder = false;
+  size_t ladder_near = 32768, ladder_near_band = 4096;
+  size_t ladder_mid = 131072, ladder_mid_band = 16384;
+  size_t ladder_far_band = 65536;
+  bool verify_digest = false;  // tests: the reader also checks each block's SHA-256
+  // tests: changes the snapshot ranges of each new block's write after the hash (a wrong gather).
+  std::function<void(std::vector<StreamRange>&)> write_ranges;
+  std::function<void()> after_blocks;  // tests: runs on the writer thread after the new blocks, before the state file
+  std::function<void()> after_ledger;  // tests: runs on an I/O thread after a file's ledger line, before the day count
+  std::function<void()> after_root_check;  // tests: runs at start after the first root check, before the folders are made
+  // NVMe thermal guard: skip background disk spills when the NVMe max sensor reaches thermal_pause_celsius.
+  // Reads stay active so serving never stalls; <= 0 disables the guard.
+  int thermal_pause_celsius = 0;
+  double thermal_poll_seconds = 5.0;
+  double thermal_log_seconds = 60.0;
+  std::function<std::optional<int>()> nvme_temp_celsius;  // tests; default read-only sysfs hwmon probe
+};
+// Counts and bytes since the start of this process (refused_daily: spills that the daily write budget refused,
+// present: spills of a state whose file is on disk already, so nothing was written).
+struct StateDiskStats {
+  uint64_t written = 0, refused = 0, reads = 0, failed = 0, evicted = 0;
+  uint64_t written_bytes = 0, read_bytes = 0, present = 0, refused_daily = 0, refused_thermal = 0;
+  uint64_t lazy_written = 0, lazy_read = 0;  // files written from device rows, and reads of such files
+  uint64_t blocks_written = 0, blocks_shared = 0, pruned = 0;
+  uint64_t branch_checks = 0;  // branch (prefix) checks under the lock: the eviction work that tests count
+};
+// Read the highest valid NVMe hwmon temperature (Celsius) under sysfs_root/class/nvme for `controllers` (or all nvme*
+// controllers when `controllers` is empty). Strictly read-only, non-privileged, never throws.
+inline std::optional<int> ReadNvmeTempFromSysfs(const std::filesystem::path& sysfs_root,
+                                                const std::vector<std::string>& controllers = {}) noexcept {
+  try {
+    std::error_code ec;
+    const auto nvme_root = sysfs_root / "class/nvme";
+    if (!std::filesystem::is_directory(nvme_root, ec)) return std::nullopt;
+    std::vector<std::filesystem::path> dirs;
+    if (!controllers.empty()) {
+      for (const auto& ctrl : controllers) {
+        const auto p = nvme_root / ctrl;
+        if (std::filesystem::is_directory(p, ec)) dirs.push_back(p);
+      }
+    } else {
+      for (auto it = std::filesystem::directory_iterator(nvme_root, ec);
+           !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.starts_with("nvme") && it->is_directory(ec)) dirs.push_back(it->path());
+      }
+    }
+    std::optional<int> max_c;
+    const auto scan_hwmon = [&](const std::filesystem::path& hdir) {
+      std::error_code hec;
+      for (auto it = std::filesystem::directory_iterator(hdir, hec);
+           !hec && it != std::filesystem::directory_iterator(); it.increment(hec)) {
+        const std::string name = it->path().filename().string();
+        if (!name.starts_with("temp") || !name.ends_with("_input")) continue;
+        std::ifstream in(it->path());
+        long long millic = 0;
+        if (!(in >> millic) || millic <= 0 || millic >= 200000) continue;
+        const int c = int(millic / 1000);
+        if (!max_c || c > *max_c) max_c = c;
+      }
+    };
+    for (const auto& cdir : dirs) {
+      std::error_code cec;
+      for (auto it = std::filesystem::directory_iterator(cdir, cec);
+           !cec && it != std::filesystem::directory_iterator(); it.increment(cec)) {
+        const std::string name = it->path().filename().string();
+        if (name == "hwmon" && it->is_directory(cec)) {
+          std::error_code sec;
+          for (auto sit = std::filesystem::directory_iterator(it->path(), sec);
+               !sec && sit != std::filesystem::directory_iterator(); sit.increment(sec))
+            if (sit->path().filename().string().starts_with("hwmon") && sit->is_directory(sec)) scan_hwmon(sit->path());
+        } else if (name.starts_with("hwmon") && it->is_directory(cec)) {
+          scan_hwmon(it->path());
+        }
+      }
+    }
+    return max_c;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+// Resolve backing NVMe controller(s) for `dir` via /sys/dev/block/<maj>:<min>.
+// Sets `confirmed_non_nvme = true` when the backing block device resolves cleanly and has no NVMe
+// controller (e.g. SATA/USB), so callers avoid false-positiving on an unrelated hot NVMe drive.
+inline std::optional<int> ReadNvmeTempCelsiusImpl(const std::filesystem::path& dir,
+                                                  const std::filesystem::path& sysfs_root,
+                                                  bool& confirmed_non_nvme) noexcept {
+  confirmed_non_nvme = false;
+  try {
+    std::vector<std::string> controllers;
+    bool resolved_block_dev = false;
+    struct stat info{};
+    if (::stat(dir.c_str(), &info) == 0 && major(info.st_dev) != 0) {
+      std::error_code ec;
+      const auto link = sysfs_root / "dev/block" /
+                        (std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev)));
+      const auto real = std::filesystem::canonical(link, ec);
+      if (!ec) {
+        resolved_block_dev = true;
+        std::set<std::string> seen;
+        std::deque<std::pair<std::string, int>> queue;
+        const auto enqueue_slaves = [&](const std::filesystem::path& slaves_dir, int next_depth) {
+          std::error_code sec;
+          if (!std::filesystem::is_directory(slaves_dir, sec)) return;
+          for (auto it = std::filesystem::directory_iterator(slaves_dir, sec);
+               !sec && it != std::filesystem::directory_iterator(); it.increment(sec))
+            queue.emplace_back(it->path().filename().string(), next_depth);
+        };
+        queue.emplace_back(real.filename().string(), 0);
+        // For partitions on MD/DM (e.g. md0p1, dm-0p1), slaves live under the parent whole-disk sysfs node.
+        const auto parent_name = real.parent_path().filename().string();
+        if (!parent_name.empty() && parent_name != "block") queue.emplace_back(parent_name, 0);
+        while (!queue.empty()) {
+          auto [blk, depth] = std::move(queue.front());
+          queue.pop_front();
+          if (blk.empty() || depth > 8 || !seen.insert(blk).second) continue;
+          if (const std::string ctrl = NvmeControllerName(blk); !ctrl.empty()) {
+            if (std::find(controllers.begin(), controllers.end(), ctrl) == controllers.end())
+              controllers.push_back(ctrl);
+            continue;
+          }
+          enqueue_slaves(sysfs_root / "class/block" / blk / "slaves", depth + 1);
+        }
+      }
+    }
+    if (resolved_block_dev && controllers.empty()) {
+      confirmed_non_nvme = true;
+      return std::nullopt;
+    }
+    return ReadNvmeTempFromSysfs(sysfs_root, controllers);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+inline std::optional<int> ReadNvmeTempCelsius(const std::filesystem::path& dir,
+                                              const std::filesystem::path& sysfs_root = "/sys") noexcept {
+  bool confirmed_non_nvme = false;
+  return ReadNvmeTempCelsiusImpl(dir, sysfs_root, confirmed_non_nvme);
+}
+// Gate variant: confirmed non-NVMe storage returns 0 C (never trips a positive threshold);
+// NVMe or unresolved storage with an unreadable sensor returns nullopt so the opt-in gate fails closed.
+inline std::optional<int> ReadNvmeTempCelsiusForGate(const std::filesystem::path& dir,
+                                                     const std::filesystem::path& sysfs_root = "/sys") noexcept {
+  bool confirmed_non_nvme = false;
+  const auto temp = ReadNvmeTempCelsiusImpl(dir, sysfs_root, confirmed_non_nvme);
+  if (confirmed_non_nvme) return 0;
+  return temp;
+}
+// The local calendar day, as YYYY-MM-DD.
+inline std::string StateToday() {
+  const std::time_t now = std::time(nullptr);
+  std::tm local{};
+  localtime_r(&now, &local);
+  char text[16];
+  std::strftime(text, sizeof text, "%F", &local);
+  return text;
+}
+inline double StateNow() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// An aligned 8 MiB buffer for each payload chunk of a direct write or read (allocated on first use).
+class StateBounce {
+ public:
+  uint8_t* Get() {
+    if (!data_) data_.reset(static_cast<uint8_t*>(std::aligned_alloc(kStateAlign, SnapshotChunkPool::kChunkBytes)));
+    if (!data_) throw std::bad_alloc();
+    return data_.get();
+  }
+ private:
+  struct Free { void operator()(uint8_t* p) const { std::free(p); } };
+  std::unique_ptr<uint8_t, Free> data_;
+};
+inline int StateWriteAll(int fd, const uint8_t* p, size_t n, uint64_t offset) {
+  while (n) {
+    const ssize_t done = ::pwrite(fd, p, n, off_t(offset));
+    if (done < 0 && errno == EINTR) continue;
+    if (done <= 0) return done < 0 ? errno : EIO;
+    p += done, n -= size_t(done), offset += uint64_t(done);
+  }
+  return 0;
+}
+inline int StateReadAll(int fd, uint8_t* p, size_t n, uint64_t offset) {
+  while (n) {
+    const ssize_t done = ::pread(fd, p, n, off_t(offset));
+    if (done < 0 && errno == EINTR) continue;
+    if (done <= 0) return done < 0 ? errno : EIO;
+    p += done, n -= size_t(done), offset += uint64_t(done);
+  }
+  return 0;
+}
+// O_DIRECT where the filesystem supports it: page cache copies would double the memory traffic. Payload I/O uses only
+// StateBounce buffers (malloc pages), never the pinned chunks.
+inline int StateOpen(const std::filesystem::path& path, int flags, mode_t mode = 0600) {
+  const int fd = ::open(path.c_str(), flags | O_DIRECT | O_CLOEXEC, mode);
+  if (fd >= 0 || errno != EINVAL) return fd;
+  return ::open(path.c_str(), flags | O_CLOEXEC, mode);
+}
+// The reason of a failed write step: "full", or "io errno=N" (the number only, for diagnosis).
+inline std::string StateIoReason(int error) {
+  return error == ENOSPC || error == EDQUOT ? "full" : "io errno=" + std::to_string(error);
+}
+// Runs io(index, bounce) for every index on up to `threads` threads; returns the first error ("" when all pass).
+inline std::string StateParallel(size_t count, int threads, const std::function<std::string(size_t, StateBounce&)>& io) {
+  std::atomic<size_t> next = 0;
+  std::mutex mutex;
+  std::string error;
+  const auto run = [&] {
+    StateBounce bounce;
+    for (size_t index; (index = next++) < count;) {
+      {
+        std::lock_guard lock(mutex);
+        if (!error.empty()) return;
+      }
+      std::string failed;
+      try { failed = io(index, bounce); }
+      catch (const std::bad_alloc&) { failed = "memory"; }
+      catch (const SnapshotLost&) { failed = "lost"; }  // an exception must not leave a thread
+      if (failed.empty()) continue;
+      std::lock_guard lock(mutex);
+      if (error.empty()) error = failed;
+      return;
+    }
+  };
+  std::vector<std::thread> pool;
+  for (int t = 1; t < std::min<int>(threads, int(count)); ++t) pool.emplace_back(run);
+  run();
+  for (auto& thread : pool) thread.join();
+  return error;
+}
+
+// The KV layout of a snapshot's K and V rows (0 when the type has no layout field).
+template<class T> int SnapshotKvLayout(const T& t) {
+  if constexpr (requires { t.kv_layout; }) return int(t.kv_layout);
+  else return 0;
+}
+// The KV code and layout of this process, as the state identity holds them ("code.layout"):
+// "0.0" for FP16 (512/512 B/head), "1.1" for Q8_0-g32 (272/272 B/head), "1.5" for hybrid Q8_0-g32 K / Q4_1-g32 V (272/160 B/head).
+inline std::string StateKvCode(int kv_layout = kQsaKvLayoutFp16) {
+  if (kv_layout == kQsaKvLayoutFp16) return "0.0";
+  if (kv_layout == kQsaKvLayoutQ8) return "1.1";
+  if (kv_layout == kQsaKvLayoutQ8Q4_1) return "1.5";
+  throw std::invalid_argument("unknown KV layout for StateKvCode");
+}
+
+}  // namespace crucible

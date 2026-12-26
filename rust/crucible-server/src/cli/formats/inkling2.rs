@@ -234,7 +234,8 @@ impl MtpLayout {
             );
         }
         let sliding_layers = match mc.get("local_layer_ids") {
-            None | Some(Value::Null) => (layers - 1).max(0),
+            // ParseMtpConfigJson starts with zero local layers. Only the explicit IDs use rings.
+            None | Some(Value::Null) => 0,
             Some(Value::List(ids)) => count_mtp_layers(ids, layers)?,
             Some(_) => return Err("inkling2 mtp_config local_layer_ids must be a list".into()),
         };

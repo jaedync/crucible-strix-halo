@@ -299,7 +299,11 @@ int main(int argc, char** argv) {
     crucible::ffi::LoadConfig lc;
     lc.checkpoint = tiny_s;
     lc.context = 32;
+    lc.prefill_rows = 0;
     crucible::ffi::inkling2::Inkling2HostEngine eng(lc);
+    CHECK(eng.Info().prefill_rows == 256);
+    CHECK(crucible::ffi::inkling2::PrefillRows(0, false) == 2048);
+    CHECK(crucible::ffi::inkling2::PrefillRows(128, false) == 128);
     crucible::ffi::SessionConfig sc;
     sc.slots = 2;
     auto sess = eng.CreateSession(sc);

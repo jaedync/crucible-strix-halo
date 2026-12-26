@@ -32,7 +32,7 @@ inline void DispatchAsyncHeadGemvModular(int R, const GroupLike& g, Launch&& lau
 
 class AsyncHead {
  public:
-  AsyncHead() {
+  explicit AsyncHead(crucible::DeepConfReadout* confidence = nullptr) : confidence_(confidence) {
     x_ = Scratch<float>(kMaxRows * kHidden);
     stacks_ = Scratch<float>(kMaxRows * kWide);
     logits_ = Scratch<float>((size_t)kMaxRows * kVocab);
@@ -80,7 +80,7 @@ class AsyncHead {
     if (use_screen) {
       if (!screen_ws_.maxima) screen_ws_.Init(screen->I(), screen->O());
       const int top_b = crucible::HeadScreenTopBForHint(hint);
-      screen->Score(x_, xh_, R, top_b, ids_, screen_ws_, stream_);
+      screen->Score(x_, xh_, R, top_b, ids_, screen_ws_, stream_, Scores(R), logits_);
       return;
     }
     RunExact(groups_.at(R), R, lora, true);
@@ -102,7 +102,7 @@ class AsyncHead {
       EnsureLoraMid(lora->rank);
       crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
     }
-    ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
+    LaunchHeadArgmax(logits_, R, ids_, partial_, Scores(R), stream_);
   }
 #endif
 
@@ -127,6 +127,9 @@ class AsyncHead {
     RequireNoNonfiniteSites();
 #endif
     // These are the target rows of a verification pass, not drafts.
+    if (screen_ws_.active && confidence_) confidence_->Resolve(ids, logits_, partial_, stream_, [&] {
+      RunExact(groups_.at(R), R, nullptr, false);
+    });
     sampling::RequireFiniteHeadIds(ids);
     return ids;
   }
@@ -170,7 +173,7 @@ class AsyncHead {
       EnsureLoraMid(lora->rank);
       crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
     }
-    if (run_argmax) ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
+    if (run_argmax) LaunchHeadArgmax(logits_, R, ids_, partial_, Scores(R), stream_);
   }
 
   template <int R> void Gemv(const Group& g) {
@@ -217,6 +220,8 @@ class AsyncHead {
     lora_mid_rank_ = rank;
   }
 
+  crucible::DeepConfRow* Scores(int rows) { return confidence_ ? confidence_->Begin(rows) : nullptr; }
+  crucible::DeepConfReadout* confidence_;
   std::map<int, Group> groups_;
   float *x_, *stacks_, *logits_, *partial_;
   float* lora_mid_ = nullptr;

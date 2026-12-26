@@ -35,6 +35,11 @@ impl ThinkSplitter {
         }
     }
 
+    /// DeepSeek replays leading reasoning newlines as content, not as a template separator.
+    pub fn keep_reasoning_prefix(&mut self) {
+        self.started = true;
+    }
+
     /// (reasoning_delta, content_delta) for one piece of decoded text, the text of token if one is given.
     pub fn feed(&mut self, text: &str, token: Option<u32>) -> (String, String) {
         if !self.thinking {

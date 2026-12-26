@@ -43,7 +43,7 @@ bool BatchSession<E>::CommitRows(uint64_t id, std::span<const int> tokens, std::
   const bool spec = state.spec;
   // The tenant of a request that opened in its thought names the thought's experts. After the thought the rows run with
   // the native ones, so their blocks must not serve a prompt of that tenant.
-  if (state.Route(state.phase) != state.Route(state.options.Initial())) kv_pool_->StopSharing(slot);
+  if (state.PrivateDecode()) kv_pool_->StopSharing(slot);
   const size_t prev_tokens = kv_pool_->SlotTokenCount(slot);
   std::vector<int32_t> rows{state.last};
   rows.insert(rows.end(), tokens.begin(), tokens.end() - 1);
@@ -101,7 +101,7 @@ void BatchSession<E>::FinishTailPageBeforeRelease(uint64_t id, std::span<const i
     if (Stops(state, token) || ++count >= size_t(state.options.max_tokens)) break;
   }
   if (emit_count < need_rows) return;
-  if (state.Route(state.phase) != state.Route(state.options.Initial())) kv_pool_->StopSharing(slot);
+  if (state.PrivateDecode()) kv_pool_->StopSharing(slot);
   if (kv_pool_->PagesNeededForSlotAppend(slot, need_rows) != 0) return;
   std::vector<int32_t> rows;
   rows.reserve(need_rows);
@@ -143,6 +143,7 @@ std::vector<BatchEvent> BatchSession<E>::Publish(uint64_t id, int token) {
   std::vector<BatchEvent> events{event};
   events.back().cache_tail = state.from_tail;
   events.back().logprobs = std::move(state.top);
+  if (state.options.crucible_confidence) events.back().tok_conf = state.tok_conf;
   events.back().tail_replay = state.tail_replay;
   events.back().slot_resume = state.slot_resume;
   events.back().checkpoint_resume = state.from_checkpoint;

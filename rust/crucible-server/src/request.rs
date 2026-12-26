@@ -153,6 +153,7 @@ pub struct Request {
     pub tool_choice: Value,
     pub parallel_tool_calls: bool,
     pub stop: Vec<String>,
+    pub ignore_eos: bool,
     pub crucible_metrics: bool,
     pub preserve_thinking: Option<bool>,
     pub thinking_budget: Option<i64>,
@@ -221,6 +222,7 @@ impl Request {
             tool_choice: Value::str("auto"),
             parallel_tool_calls: true,
             stop: vec![],
+            ignore_eos: false,
             crucible_metrics: false,
             preserve_thinking: None,
             thinking_budget: None,
@@ -284,6 +286,26 @@ impl Request {
             presence_penalty: self.presence_penalty,
             frequency_penalty: self.frequency_penalty,
             repetition_penalty: self.repetition_penalty,
+        }
+    }
+
+    /// Preserve explicit penalties from any preceding phase, even if they match a vendor default.
+    pub(crate) fn apply_phase_penalties(&mut self, defaults: &crate::api::ServerDefaults) {
+        if !self.phased() { return; }
+        let implicit_preset = self.output_sampling.is_some() && !self.supplied_output_sampling;
+        if defaults.greedy_penalties.is_none() && !implicit_preset { return; }
+        let greedy = defaults.penalties(0.0);
+        let supplied = |key: &str| self.supplied_sampling.iter().any(|s| s == key);
+        let mut explicit = crate::api::PENALTY_FIELDS.map(|(name, _)| supplied(name));
+        for (prefix, phase) in [("output_sampling", &mut self.output_sampling), ("tool_sampling", &mut self.tool_sampling)] {
+            let Some(phase) = phase else { continue };
+            let fields = [&mut phase.presence_penalty, &mut phase.frequency_penalty, &mut phase.repetition_penalty];
+            for (i, field) in fields.into_iter().enumerate() {
+                explicit[i] |= supplied(&format!("{prefix}.{}", crate::api::PENALTY_FIELDS[i].0));
+                if !explicit[i] && phase.temperature <= crate::api::NEAR_GREEDY_TEMP_CEILING {
+                    *field = greedy[i];
+                }
+            }
         }
     }
 
@@ -387,6 +409,9 @@ impl Request {
             let bps = self.cache_breakpoints.iter().map(CacheBreakpoint::to_value).collect();
             d.insert("cache_breakpoints".into(), Value::List(bps));
         }
+        if self.ignore_eos {
+            d.insert("ignore_eos".into(), Value::Bool(true));
+        }
         Value::Dict(d)
     }
 
@@ -442,6 +467,7 @@ impl Request {
                     r.stop = crate::stop::validate_stop(Some(v)).map_err(|e| e.message)?;
                 }
                 "stop" => return Err(bad()),
+                "ignore_eos" => r.ignore_eos = boolean()?,
                 "crucible_metrics" => r.crucible_metrics = boolean()?,
                 "preserve_thinking" => r.preserve_thinking = if v.is_null() { None } else { Some(boolean()?) },
                 "thinking_budget" => r.thinking_budget = opt_int()?,

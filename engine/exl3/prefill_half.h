@@ -117,10 +117,10 @@ constexpr int kHalfEpi = 1, kHalfPut = 1;
 // stage, two stages, one barrier per stage. Every output keeps its WMMA chain: k blocks in
 // ascending order, one WMMA per 16 k values, an fp32 accumulator from +0; DG and EP change only
 // when the loads run and how the lanes move data. EPI (at most one): as PrefillGemmOutKernel's.
-template <int DG, int EP, int PP, class... EPI>
+template <int DG, int EP, int PP, bool F16_OUT = false, class... EPI>
 __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
-  static_assert(sizeof...(EPI) <= 1);
+  static_assert(sizeof...(EPI) <= 1 && (!F16_OUT || sizeof...(EPI) == 0));
   static_assert((DG == 1 || DG == 2) && (EP == 0 || EP == 1) && (PP == 0 || PP == 1));
   using U4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr int kStage = kHalfKBlock;
@@ -358,7 +358,10 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
       else Wht128(v);
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] *= kHadNorm * svh[i];
-      if (L.epi == kEpiStore) {
+      if constexpr (F16_OUT) {
+        auto* d = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * L.ldd + c;
+        *reinterpret_cast<uint2*>(d) = make_uint2(Fp16Pack2(v[0], v[1]), Fp16Pack2(v[2], v[3]));
+      } else if (L.epi == kEpiStore) {
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
@@ -394,6 +397,15 @@ __global__ void __launch_bounds__(128) HalfGemmOutKernel(const LinJob* __restric
     const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
   static_assert(KC == 1);
   HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut>(lin, jobs, items, n, epi...);
+}
+
+// A separate entry point keeps the existing FP32 and streaming kernel signatures unchanged.
+// The uint2 stores require an 8-byte aligned dst and an ldd divisible by four FP16 elements.
+template <int KC>
+__global__ void __launch_bounds__(128) HalfGemmOutF16Kernel(const LinJob* __restrict__ lin,
+    const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n) {
+  static_assert(KC == 1);
+  HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut, true>(lin, jobs, items, n);
 }
 
 #ifdef MODULAR_BUILD

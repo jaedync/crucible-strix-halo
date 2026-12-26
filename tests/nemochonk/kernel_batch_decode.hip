@@ -324,6 +324,73 @@ static void Experts(bool down) {
       Check(y,ref,slots*n);
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }
+    // Verify hybrid W1 (<=4 scalar + >4 wide scalar LaunchGroupedW1Wide) matches AR bitwise.
+    if (!down && rows>4) {
+      using namespace linear;
+      const dim3 grid(4096/(kWaves*2),(slots+3)/4);
+      GroupedDecodeKernel<768,4096,false,4,2,true><<<grid,kNemoThreads>>>(
+          packed.ptr,tiles.ptr,perm.ptr,x.ptr,y.ptr,true,slots);
+      NK_CHECK(hipGetLastError());
+      NK_CHECK(LaunchGroupedW1Wide(packed.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,nullptr));
+      const auto got=y.Get();
+      for (int i=0;i<slots*n;++i) {
+        if (!std::isfinite(got[i]) || got[i]!=ref[i]) {
+          std::fprintf(stderr,"LaunchGroupedW1Wide rows=%d idx=%d: %g vs %g\n",rows,i,got[i],ref[i]);
+          std::exit(1);
+        }
+      }
+      for (size_t i=size_t(slots)*n;i<got.size();++i) if (!std::isnan(got[i])) {
+        std::fprintf(stderr,"LaunchGroupedW1Wide rows=%d wrote past end\n",rows);
+        std::exit(1);
+      }
+      NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    }
+  }
+  // H3/M1 replay-span regression: repeated expert IDs at exact spans 33, 64, 65, 155, and 320
+  // with distinct per-slice input values, zero routes, and invalid expert padding.
+  if (!down) {
+    for (int span : {33,64,65,155,320}) {
+      const int rows=std::max(1,(span+9)/10), slots=rows*10;
+      std::vector<int> routes(slots,512);
+      for (int i=0;i<span;++i) routes[i]=2;
+      if (span<slots) routes[span]=0;
+      std::vector<float> hx(size_t(rows)*k);
+      for (int r=0;r<rows;++r) {
+        // Vary magnitude and sign distinctly across every slice boundary (32 routes = 3..4 rows).
+        const float bias=(r%2 ? 0.25f : -0.25f)*float(1+(r%7));
+        for (int j=0;j<k;++j) hx[size_t(r)*k+j]=(r%5==0) ? 0.f : (bias+0.01f*float((r*17+j)%29-14));
+      }
+      Buffer<float> dx(hx), dy((slots+1)*n), done(slots*n);
+      NK_CHECK(PrepareInput(dx.ptr,dx.ptr,dx.n,true,nullptr));
+      Buffer<int> dids(routes);
+      NK_CHECK(GroupRoutes<true>(dids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+      {
+        const auto plan=tiles.Get();
+        bool saw_span=false;
+        for (int i=0;i<slots;++i) if (plan[i].expert==2 && plan[i].span==span) saw_span=true;
+        assert(saw_span);
+      }
+      for (int r=0;r<rows;++r)
+        NK_CHECK(ExpertDecode<true>(table.ptr,dids.ptr+10*r,1,dx.ptr+size_t(r)*k,done.ptr+size_t(r)*10*n,false,true,nullptr));
+      const auto ref=done.Get();
+      NK_CHECK(hipMemset(dy.ptr,0xff,dy.n*sizeof(float)));
+      using namespace linear;
+      GroupedDecodeKernel<768,4096,false,4,2,true><<<dim3(4096/(kWaves*2),(slots+3)/4),kNemoThreads>>>(
+          packed.ptr,tiles.ptr,perm.ptr,dx.ptr,dy.ptr,true,slots);
+      NK_CHECK(hipGetLastError());
+      NK_CHECK(LaunchGroupedW1Wide(packed.ptr,tiles.ptr,perm.ptr,slots,dx.ptr,dy.ptr,nullptr));
+      const auto got=dy.Get();
+      for (int i=0;i<slots*n;++i) {
+        if (!std::isfinite(got[i]) || got[i]!=ref[i]) {
+          std::fprintf(stderr,"W1 replay span=%d idx=%d: %g vs %g\n",span,i,got[i],ref[i]);
+          std::exit(1);
+        }
+      }
+      for (size_t i=size_t(slots)*n;i<got.size();++i) if (!std::isnan(got[i])) {
+        std::fprintf(stderr,"W1 replay span=%d wrote past end\n",span);
+        std::exit(1);
+      }
+    }
   }
 }
 

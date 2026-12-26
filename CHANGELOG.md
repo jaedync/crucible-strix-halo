@@ -18,6 +18,9 @@ The same text is in the notes of each release on GitHub.
   - Aligned Rust UMA preflight (`WORKSPACE = 4,352 MiB`, `VISION_WORKSPACE = 704,692,224` bytes) with C++ `kWorkspaceBudget` and `kVisionWorkspaceBytes`, guarded by a header cross-check test.
   - Changed `./crucible setup --model nemochonk` to default `--nemo-trunk` to `full-k54` (`1.88 GB` EXL3 `K5`/`K4` trunk sidecar), with `--nemo-trunk stock` as the opt-out.
   - Preserved `stock` trunk on legacy `v0.52.0` to `v0.54.0` `.crucible/config.json` files that lack a `nemo_trunk` key so existing installs keep starting cleanly.
+- **Native GDP scan fix (`#432`):**
+  - Routed `Network::RunNativeGdpScan` through `SelectNativeGdpScan` so 8-token separate-buffer FP32 follow-up prefills (`m == 8`) stay on `LaunchGdpPrefill`, and kept compact BF16 inputs fail-closed on compact scan kernels.
+  - Added exhaustive `SelectNativeGdpScan` dispatch regression tests to `tests/nemochonk/test_prompt_pass.cc` and wired `prompt_pass` into CI (`NEMO_PLAIN_CPU_TESTS`).
 
 ## v0.58.1 (2026-12-25)
 
