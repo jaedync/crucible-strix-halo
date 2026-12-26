@@ -120,8 +120,11 @@ The result is subtracted from the logit of `t` before temperature and the filter
   The penalty reaches 7.5 or more after `3p + 36` tokens.
   For each period up to 256, this is before the loop guard acts.
 
-A step without a penalty has the same logits as a server with the feature off.
-Speculative decoding applies the same penalty in each verify row, so drafts do not change the output.
+At temperature zero, the guard keeps the usual greedy path when no token has a penalty.
+Qwen 4 and Flash-Next can compute the full logits for a row when a match occurs.
+GLM-5.3 and DeepSeek V4.1 check the proposed tokens before each verification pass.
+If any possible prefix triggers a penalty, they compute the full logits for that pass, even if they later reject the draft.
+Only accepted tokens count toward the penalty on the next row.
 
 ## Loop guard (stage 2)
 

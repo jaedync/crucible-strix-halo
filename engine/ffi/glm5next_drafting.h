@@ -157,10 +157,11 @@ struct TargetPlan {
   bool can_compact = true;
   int max_top_k = 0;
 
-  void Include(const SamplingState& sampler) {
+  void Include(const SamplingState& sampler, const sampling::PenaltyHistory& history = {},
+               std::span<const int> drafts = {}) {
     sampler.Reachable([&](const sampling::Options& active) {
+      if (history.GreedySpan(active, drafts)) return;
       hint = CombineHeadScreenHint(hint, TargetHeadHint(active));
-      if (!active.HostDraw()) return;
       all_greedy = false;
       can_compact &= sampling::UseShortlist(active);
       max_top_k = std::max(max_top_k, active.top_k);
@@ -307,7 +308,8 @@ struct TargetRows {
       if (j) sampler.Record(drafts[j - 1]);  // VerifyDraft only enters this row after a match.
       const auto& options = sampler.Active();
       const size_t index = offset + j;
-      if (!options.HostDraw() && !greedy.empty()) return greedy[index];
+      // TargetPlan proved that a compact pass has no DRY match on any reachable prefix.
+      if (!greedy.empty() && options.GreedyProposal()) return greedy[index];
       if (!candidates.empty()) {
         return sampling::FromShortlist(std::move(candidates[index]), options).KeyedSample(options.seed, position + j);
       }

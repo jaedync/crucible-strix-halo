@@ -968,7 +968,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       return FailRequestRecoverable(r, "glm5next GPU session: checkpoint has no loaded vision tower");
     }
 
-    const bool greedy = !r.sampling_opts.Active().HostDraw();
+    const bool greedy = r.penalties.GreedySpan(r.sampling_opts.Active());
     const bool warm_req_mtp = r.warm_mtp;
     std::vector<float> logits;
     int greedy_tok = -1;
@@ -1113,7 +1113,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           states.push_back(&r.State());
           toks.push_back(r.last_token);
           row_ablate.push_back(r.req.ablate);
-          if (r.sampling_opts.Active().HostDraw()) all_greedy = false;
+          if (!r.penalties.GreedySpan(r.sampling_opts.Active())) all_greedy = false;
           if (r.warm_mtp) any_warm_mtp = true;
         }
         const crucible::FamilyAblationPass abl_pass = crucible::MakeBatchAblationPass(abl_, row_ablate);
@@ -1184,7 +1184,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         const uint64_t req_id = live_ids[0];
         Glm5NextGpuRequest& r = requests_.at(req_id);
         const int prev_tok = r.last_token;
-        if (!r.sampling_opts.Active().HostDraw()) {
+        if (r.penalties.GreedySpan(r.sampling_opts.Active())) {
           const double t0 = glm5next::SteadyNowSeconds();
           mutated = true;
           const std::vector<int> am = crucible::glm5next::RunGlm5NextForwardArgmaxTu(
@@ -1287,8 +1287,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       return pre_events;
     }
     ws_.moe_route = route->moe;
-    const auto plan = BatchTarget(live_ids);
-    ScopedHeadScreenHint head(ws_, plan.hint);
     const int B = static_cast<int>(live_ids.size());
     const int vocab = dw_.cfg.geom.vocab_size;
     const int H = dw_.cfg.geom.hidden_size;
@@ -1520,6 +1518,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         const bool is_abl = requests_.at(live_ids[static_cast<size_t>(b)]).req.ablate;
         verify_row_ablate.insert(verify_row_ablate.end(), tokens_per_slot[static_cast<size_t>(b)].size(), is_abl);
       }
+      const auto plan = BatchTarget(live_ids, drafts_per_slot);
+      ScopedHeadScreenHint head(ws_, plan.hint);
       const crucible::FamilyAblationPass abl_pass = crucible::MakeBatchAblationPass(abl_, verify_row_ablate);
       std::vector<float> vlogits;
       std::vector<int> vargmax;
@@ -1743,7 +1743,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       verify_toks.push_back(prev_last_tok);
       verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
 
-      const auto plan = BatchTarget({&id, 1});
+      const auto plan = BatchTarget({&id, 1}, {&drafts, 1});
       ScopedHeadScreenHint head(ws_, plan.hint);
       sampling::CandidateRows candidates;
       std::vector<float> vlogits;
@@ -2107,9 +2107,13 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     return {ev};
   }
 
-  glm5next::TargetPlan BatchTarget(std::span<const uint64_t> ids) const {
+  glm5next::TargetPlan BatchTarget(std::span<const uint64_t> ids,
+                                  std::span<const std::vector<int>> drafts = {}) const {
     glm5next::TargetPlan plan;
-    for (const auto id : ids) plan.Include(requests_.at(id).sampling_opts);
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const auto& r = requests_.at(ids[i]);
+      plan.Include(r.sampling_opts, r.penalties, drafts.empty() ? std::span<const int>{} : drafts[i]);
+    }
     if (!dw_.FrontQ2() || abl_ || NumericsExact()) plan.hint = HeadScreenHint::kExact;
     return plan;
   }
