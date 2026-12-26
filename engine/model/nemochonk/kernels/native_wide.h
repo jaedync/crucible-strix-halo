@@ -78,7 +78,7 @@ inline hipError_t ProjectMx8DensePairBf16(Mx8Matrix w1, Mx8Matrix w2, const floa
     status = native_prefill::ExpandMx8(w1, tile_w1);
     if (status != hipSuccess) return status;
   }
-  status = g64::MultiplyTiles<128, true>(packed, tile_w1, mid, w1.n, w1.k, rows, activation);
+  status = native_tile::MultiplyActivatedPanel(packed, tile_w1, mid, w1.n, w1.k, rows, activation);
   if (status != hipSuccess) return status;
   if (!w2_preexpanded) {
     status = native_prefill::ExpandMx8(w2, tile_w2);
@@ -104,13 +104,15 @@ inline hipError_t ProjectMx8DensePairPrepared(Mx8Matrix w1, Mx8Matrix w2, const 
     status = native_prefill::ExpandMx8(w1, tile_w1);
     if (status != hipSuccess) return status;
   }
-  status = g64::MultiplyTiles<128, true>(x_panel, tile_w1, mid, w1.n, w1.k, rows, activation);
+  status = native_tile::MultiplyActivatedPanel(x_panel, tile_w1, mid, w1.n, w1.k, rows, activation);
   if (status != hipSuccess) return status;
   if (!w2_preexpanded) {
     status = native_prefill::ExpandMx8(w2, tile_w2);
     if (status != hipSuccess) return status;
   }
   if (out_bf16) return native_tile::MultiplyBf16(mid, tile_w2, reinterpret_cast<uint16_t*>(y), w2.n, w2.k, rows);
+  if (rows >= 256)
+    return native_tile::Launch<native_tile::Out::kRounded>(mid, tile_w2, reinterpret_cast<float*>(y), w2.n, w2.k, rows);
   return g64::MultiplyPanel<true>(mid, tile_w2, reinterpret_cast<float*>(y), w2.n, w2.k, rows);
 }
 
