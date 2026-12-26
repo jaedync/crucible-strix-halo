@@ -104,6 +104,6 @@ This is research software for one GPU architecture.
 ## Licenses
 
 The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
-NemoChonk uses the Mistral 5 Open-Weight License. Qwen 4 and Inkling use Apache-2.0.
-Flash Next uses Qwen Community 1.0. GLM 5.3 and DeepSeek use MIT.
+NemoChonk uses Mistral 5 Open-Weight. Qwen 4, Inkling, and Muse-Glimmer use Apache-2.0.
+Flash Next uses Qwen Community 1.0. GLM 5.3 and DeepSeek use MIT. Hy4.1-flash uses Tencent HY.
 See [model licenses](docs/THIRD_PARTY.md#model-weights). No weights are included.

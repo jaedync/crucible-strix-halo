@@ -35,7 +35,7 @@ The ISA is the same as with plain `hipcc`. Run `make SPLIT=0` for plain `hipcc`.
 
 Every `hipcc` recipe runs through `tools/hipcc_checked.sh`. `hipcc` exits 0 when the system kills its compiler (for example out of memory). The helper removes the old output first and fails when the compiler leaves no output. The engine recipe also writes `build/engine/crucible.build-info` (commit, clean tree, hash). This record applies to the standalone engine.
 
-On a clean release tag, `make release-engine` builds the Rust server and the seven portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, and `libcrucible_muse_glimmer.so`).
+On a clean release tag, `make release-engine` builds the Rust server and the eight portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, `libcrucible_muse_glimmer.so`, and `libcrucible_hy4flash.so`).
 The server build needs static JPEG, zlib and WebP libraries.
 It puts the commit of `HEAD` in the server (`CRUCIBLE_GIT_SHA`), so `GET /v1/identity` names the commit of an installed release. The packager refuses a server without it.
 `tools/build_release_server.sh` builds the same server in a Debian 12 container for hosts with a newer glibc.
@@ -43,7 +43,7 @@ It puts the commit of `HEAD` in the server (`CRUCIBLE_GIT_SHA`), so `GET /v1/ide
 The plugin build uses `tools/build_release_plugins.sh` and a container runtime.
 Pass `--cache-dir DIR` to `tools/build_release_plugins.sh` to keep the verified CMake archive and host C++ `ccache` across runs (`hipcc` remains uncached and direct).
 Pass `--families LIST` to rebuild a subset of plugins during local checks.
-The packager checks the FlashNext plugin against its build stamp and reads the dependencies of all eight files.
+The packager verifies the build stamps and dependencies of all nine files.
 It writes the archive and `SHA256SUMS` to `dist/release-<TAG>/`.
 
 ## Parallel worktrees and Rust cache

@@ -11,7 +11,7 @@ This guide gets Crucible running on AMD Strix Halo (`gfx1151`) in two paths:
 |---|---|---|
 | 64 GB (56 GiB+) | `qwen4`, `inkling2`, `muse-glimmer` | `qwen4-4.5`, `qwen4-5.05`, `inkling2-5.10` |
 | 96 GB (88 GiB+) | `nemochonk`, `qwen4`, `inkling2`, `muse-glimmer` | 64 GB list and `flash-next-96g` |
-| 128 GB (120 GiB+) | `nemochonk`, `qwen4`, `glm5`, `deepseek`, `flash-next`, `inkling2`, `muse-glimmer` | `qwen4-4.5`, `qwen4-5.05`, `inkling2-5.10`, `flash-next-96g`, `flash-next-4.18`, `glm5-91g`, `deepseek-1017` |
+| 128 GB (120 GiB+) | `nemochonk`, `qwen4`, `glm5`, `deepseek`, `flash-next`, `inkling2`, `muse-glimmer`, `hy4flash` | `qwen4-4.5`, `qwen4-5.05`, `inkling2-5.10`, `flash-next-96g`, `flash-next-4.18`, `glm5-91g`, `deepseek-1017`, `hy4flash-xylo` |
 
 Set the UMA frame buffer in BIOS/UEFI to `512 MB` so Linux exposes the full memory class.
 Run `./crucible models` to check disk sizes and fit on your machine (add `--json` for licenses).
@@ -24,6 +24,7 @@ Per-model setup and client guides:
 - **[Inkling-2-Mini](models/inkling2.md):** `inkling2` (~16 GB), `inkling2-5.10` (64 to 128 GB RAM).
 - **[GLM 5.3 Flash](models/glm5.md):** `glm5` (~109 GB), `glm5-91g` (~98 GB, 128 GB RAM).
 - **[DeepSeek V4.1 Flash](models/deepseek.md):** `deepseek` (~328 GB), `deepseek-1017` (~333 GB, 128 GB RAM + 189 GiB NVMe).
+- **[Hy4.1-flash](HY4_FLASH_DESIGN.md):** `hy4flash` (~116 GB), `hy4flash-xylo` (~115 GB, 128 GB RAM + 31 GiB NVMe).
 - **[Qwen 3.8 Flash Next](models/flash-next.md):** `flash-next`, `flash-next-96g`, `flash-next-4.18` (`turboderp/Qwen3.8-Flash-Next-exl3` revisions `4.05bpw_h6_ng6`, `3.05bpw_h5_ng5`, and `4.18bpw_h6_ng8`, also accepted via `--pack 4.05`, `3.05`, and `4.18`).
 
 ## Path A: install and serve in one command
@@ -32,7 +33,7 @@ Per-model setup and client guides:
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-The installer checks SHA-256 digests against `SHA256SUMS` and `manifest.json`, and installs the server and all seven plugins in `~/crucible`.
+The installer checks SHA-256 digests against `SHA256SUMS` and `manifest.json`, and installs the server and all eight plugins in `~/crucible`.
 It runs `./crucible doctor` and downloads no model weights.
 Choose a model and serve it:
 
@@ -110,8 +111,8 @@ Common setup options:
 - `--service yes|no`: install or skip the systemd user service (`--yes` alone does not install it).
 - `--abliterated yes|no`: opt-in [abliterated mode](ABLITERATED.md) for `nemochonk`, `qwen4`, `qwen4-5.05`, `flash-next`, or `flash-next-96g`.
 - `--nemo-trunk full-k54|stock`: choose the trunk for `nemochonk`. `full-k54` (`1.88 GB`, higher precision) is the default; pass `--nemo-trunk stock` to opt out ([details](models/nemochonk.md#4-trunk-native-prefill-and-optional-sidecars)).
-- `--state-dir DIR`, `--no-state-dir`: disk KV cache (defaults to `~/.cache/crucible/states` on a local SSD for paged-KV models: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`).
-- `--port N`, `--models-dir DIR`, `--download-anyway`, `--dry-run` (all seven families download to the Hugging Face cache; existing legacy `models/` Flash-Next packs stay usable).
+- `--state-dir DIR`, `--no-state-dir`: disk KV cache (defaults to `~/.cache/crucible/states` on a local SSD for paged-KV models: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`, `hy4flash`).
+- `--port N`, `--models-dir DIR`, `--download-anyway`, `--dry-run` (all eight families download to the Hugging Face cache; existing legacy `models/` Flash-Next packs stay usable).
 - Python environment: `./crucible` uses only the system Python standard library; setup creates `.venv` only for `--ngram16` or Qwen `--abliterated`.
 
 ### LAN access and API keys

@@ -3,9 +3,9 @@
 Crucible is a local inference engine and server for AMD Strix Halo (`gfx1151`).
 Every contributor and review checks changes against seven engineering rules.
 
-## 1. Engine-Wide Policy Across All Seven Families
+## 1. Engine-Wide Policy Across All Eight Families
 
-All seven bundled families share one user-facing policy (`flashnext`, `qwen4`, `nemochonk`, `glm5next`, `deepseekv41`, `inkling2`, and `muse_glimmer`).
+All eight bundled families share one user-facing policy (`flashnext`, `qwen4`, `nemochonk`, `glm5next`, `deepseekv41`, `inkling2`, `muse_glimmer`, and `hy4flash`).
 Do not add per-family CLI flags, setup prompts, HTTP routes, or server defaults unless model architecture or hardware requires one.
 When one family lacks a capability (such as vision input, live slot append, or `n > 1` slot forking), report it in the engine `ready` line.
 Shared server code then handles fallback or explicit refusal in one place.
