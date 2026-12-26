@@ -13,6 +13,7 @@ The gate runner, the build records, the layout rules and the measurement tools.
   Copy it to `$WORK_DIR/bin/gpu-run`, or put a real queue program there with the same command line.
 - `tok.py`: tokenize a prompt with the checkpoint tokenizer.
 - `h2h_decode.py`: the request harness for a comparison of HTTP servers.
+- [rival](rival/README.md): grade NemoChonk speed and quality or replay Weka traces.
 
 ## Invariants
 
