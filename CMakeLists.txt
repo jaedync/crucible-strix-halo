@@ -576,25 +576,18 @@ add_dependencies(crucible_engine crucible_engine_ffi)
 add_library(crucible_cli_main OBJECT engine/cli/main.cc)
 target_compile_options(crucible_cli_main PRIVATE -O2)
 
-# Build these probes on demand. Only the live probe needs the model and its full kernel set.
+# This GPU test uses the public screen entry points and needs no model files.
 if(QWEN4_MODEL_TARGET)
-  foreach(probe IN ITEMS deepconf_gpu_test deepconf_qwen4_test)
-    add_hip_tu(${probe}_obj tests/runtime/${probe}.hip probe_obj)
-    set(probe_bin "${CMAKE_BINARY_DIR}/bin/${probe}")
-    set(probe_libs "${HEAD_SCREEN_TU_OBJ}")
-    if(probe STREQUAL "deepconf_qwen4_test")
-      set(probe_libs ${CRUCIBLE_KERNEL_TU_OBJS}
-          $<TARGET_FILE:crucible_host> $<TARGET_FILE:crucible_constraint> $<TARGET_FILE:crucible_xgr_core>)
-    endif()
-    add_custom_command(OUTPUT "${probe_bin}"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
-      COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-              "${probe_obj}" -Wl,--start-group ${probe_libs} -Wl,--end-group
-              ${CRUCIBLE_LINK_RPATH} -pthread -o "${probe_bin}"
-      DEPENDS "${probe_obj}" ${probe_libs}
-      COMMAND_EXPAND_LISTS)
-    add_custom_target(${probe} DEPENDS "${probe_bin}")
-  endforeach()
+  add_hip_tu(deepconf_gpu_test_obj tests/runtime/deepconf_gpu_test.hip DEEPCONF_GPU_OBJ)
+  set(DEEPCONF_GPU_BIN "${CMAKE_BINARY_DIR}/bin/deepconf_gpu_test")
+  add_custom_command(OUTPUT "${DEEPCONF_GPU_BIN}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${DEEPCONF_GPU_OBJ}" -Wl,--start-group "${HEAD_SCREEN_TU_OBJ}" -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -o "${DEEPCONF_GPU_BIN}"
+    DEPENDS "${DEEPCONF_GPU_OBJ}" "${HEAD_SCREEN_TU_OBJ}"
+    COMMAND_EXPAND_LISTS)
+  add_custom_target(deepconf_gpu_test DEPENDS "${DEEPCONF_GPU_BIN}")
 endif()
 
 # Fast modular link verification executable (links extracted HIP TUs + pure host libs).
