@@ -72,6 +72,7 @@ SUBPROCESS_OR_SHARED_PY_PATTERNS = (
 RUST_PARITY_TESTS = frozenset({
     "tests/test_api_key_command.py",
     "tests/test_cli_policy_unification.py",
+    "tests/test_crucible_cli.py",
 })
 RUST_PARITY_EXTRA_PATHS = frozenset({"crucible"}) | RUST_PARITY_TESTS
 LIVE_CRUCIBLE_BIN_PATHS = frozenset({

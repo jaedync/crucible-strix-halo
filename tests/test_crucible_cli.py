@@ -828,6 +828,8 @@ class RealServerFlagsTest(Base):
     def test_the_real_server_accepts_every_flag_that_setup_writes(self):
         """The server parses its options and checks the state folder before it loads a model.
         A missing checkpoint then stops it. A bad flag would stop it earlier, with exit code 2."""
+        if not (ROOT / "build/crucible").is_file():
+            self.skipTest("build/crucible not built")
         home = self.t / "home"
         home.mkdir(exist_ok=True)
         for pack in ("4.05", "3.05"):
