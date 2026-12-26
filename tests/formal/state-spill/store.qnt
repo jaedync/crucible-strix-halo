@@ -1,23 +1,23 @@
 // The paged KV spill store inside one engine: the controller thread, the worker thread, a kill and a restart.
-// Code: engine/runtime/kv_spill_io.h (IO) and engine/runtime/kv_spill_policy.h (PO).
+// Code at cdc765a: engine/runtime/kv_spill_io.h (IO) and engine/runtime/kv_spill_policy.h (PO).
 // One action is one critical section (mu_ or disk_mu_) or one system call on a page file. The tags [P..] name the platform
 // rules that platform_probe.py checks. siblings.qnt has the folders of other engines, so siblings_->Bytes() is 0 here.
 module store {
   // --- Bounds ---------------------------------------------------------------------------------------------------------
   pure val KEYS = Set("A", "B")
-  pure val PROTECTED = Set("B")   // the keys whose job has is_protected (IO:773)
+  pure val PROTECTED = Set("B")   // the keys whose job has is_protected (IO:752-754)
   pure val CAP = 1                // cfg_.max_disk_bytes, in files of one size
   pure val MAX_JOBS = 3           // jobs in one run
   pure val MAX_ROT = 1            // files that go bad on the disk
   pure val CAN_CRASH = true
   // The fixes of the findings: true is the code now, false is the code of commit c257703.
-  // F3: renameat and RecordDiskEntry are one critical section, and a failed read removes an entry only when it is the one
+  // F3: renameat and RecordDiskEntryLocked are one critical section, and a failed read removes an entry only when it is the one
   // that the read began with (DiskEntry::generation).
   pure val FIX_REMOVE = true
   pure val READ_CAN_FAIL = false    // openat or read can fail on a good file (EMFILE, ENFILE, EIO)
   // F6: a read that failed for another reason than ENOENT or a wrong content removes nothing.
   pure val FIX_READ_ERROR = true
-  pure val PENDING_FIRST = true   // HasPendingPage before HasPage (PO:45, PO:116)
+  pure val PENDING_FIRST = true   // HasPendingPage before HasPage (PO:47, PO:143)
   pure val STOP_AFTER_LOSS = false  // true: a run ends at the first wrong removal (the conformance traces)
 
   type Job = { id: int, key: str }
@@ -37,11 +37,11 @@ module store {
   // The controller
   var c: Reader
   var nextId: int                   // the id of the next job; the job keeps its RAM page until the completion is drained
-  var freed: Set[int]             // jobs whose page went back to the pool (CompleteSpill, kv_page_pool.h:1468)
+  var freed: Set[int]             // jobs whose page went back to the pool (CompleteSpill, kv_page_pool.h:999-1020)
   var ckpt: str                   // an off-grid checkpoint on key A: "none", "check" (the next prune looks), "clean"
   // Ghosts
   var live: Set[str]              // written, recorded, and since then not evicted by the cap and not bad on the disk
-  var recorded: Set[int]          // jobs that RecordDiskEntry took
+  var recorded: Set[int]          // jobs that RecordDiskEntryLocked recorded
   var rots: int
   var servedBad: bool             // a reload returned bytes that are not the page
   var wrongPrune: bool            // a prune dropped a checkpoint whose page was on disk or on its way
@@ -54,23 +54,23 @@ module store {
   pure def inMap(q: Lru, k: str): bool = has(q.prob, k) or has(q.prot, k)
   pure def count(q: Lru): int = q.prob.length() + q.prot.length()
   pure def drop(q: Lru, k: str): Lru = { ...q, prob: q.prob.select(x => x != k), prot: q.prot.select(x => x != k) }
-  // DemoteProtectedToCapLocked (IO:1076-1085): the protected part holds at most half of the cap.
+  // DemoteProtectedToCapLocked (IO:1052-1063): the protected part holds at most half of the cap.
   pure def demote(q: Lru): Lru = 1.to(3).fold(q, (a, _) =>
     if (2 * a.prot.length() > CAP) { ...a, prot: a.prot.tail(), prob: a.prob.append(a.prot.head()) } else a)
-  // EnforceDiskCapLocked (IO:1087-1107): probation first, the oldest first. The unlink is inside disk_mu_.
+  // EnforceDiskCapLocked (IO:1065-1085): probation first, the oldest first. The unlink is inside disk_mu_.
   pure def enforce(q: Lru, incoming: int): Lru = 1.to(3).fold(q, (a, _) =>
     if (count(a) + incoming <= CAP or count(a) == 0) a
     else if (a.prob.length() > 0) { ...a, prob: a.prob.tail(), gone: a.gone.union(Set(a.prob.head())) }
     else { ...a, prot: a.prot.tail(), gone: a.gone.union(Set(a.prot.head())) })
   pure def push(q: Lru, k: str): Lru =
     if (PROTECTED.contains(k)) demote({ ...q, prot: q.prot.append(k) }) else { ...q, prob: q.prob.append(k) }
-  // TouchDiskEntry (IO:1143-1157): protected moves to the end, probation is promoted.
+  // TouchDiskEntry (IO:1126-1140): protected moves to the end, probation is promoted.
   pure def touch(q: Lru, k: str): Lru =
     if (inMap(q, k)) demote({ ...drop(q, k), prot: drop(q, k).prot.append(k) }) else q
   // The truth for the property: the page of k is queued or the worker writes it. pending() is the code's answer.
   pure def onItsWay(q: List[Job], x: Worker, k: str): bool =
     Set("make", "write", "rename", "record").contains(x.pc) and x.key == k or q.indices().exists(i => q[i].key == k)
-  // HasPending (IO:835-842)
+  // HasPendingPage calls HasPending with no GDP window filters (IO:814, IO:829-838).
   pure def pending(q: List[Job], x: Worker, k: str): bool =
     (x.pc != "wait" and x.pc != "exit" and x.key == k) or q.indices().exists(i => q[i].key == k)
 
@@ -86,37 +86,37 @@ module store {
   }
 
   // --- The controller thread ----------------------------------------------------------------------------------------------
-  // KvSpillWriter::Evicted (PO:102-107): the page bytes are copied, then Enqueue under mu_ (IO:955-965). The page of the job
-  // is Spilling until its completion is drained. The pool counts an eviction, so the next prune looks (PO:36-37).
+  // Only accepted page jobs enter the queue (PO:110-122, IO:940-950). A failed extraction returns the page directly.
+  // The page stays Spilling until the controller drains its completion. The eviction triggers a prune (PO:38-41).
   action enqueue(k: str): bool = all {
     up, c.pc == "idle", nextId <= MAX_JOBS,
     queue' = queue.append({ id: nextId, key: k }), nextId' = nextId + 1,
     ckpt' = if (k == "A") "check" else ckpt,
     up' = up, w' = w, lru' = lru, done' = done, c' = c, freed' = freed, keepDisk, keepGhosts,
   }
-  // DrainCompleted under mu_ (IO:783-788); the controller then frees each page (qwen4_kv_pool.h:1212-1222).
+  // DrainCompleted swaps the completed jobs under mu_ (IO:774-779). CompleteSpills returns only these pages (PO:217-224).
   action drain = all {
     up, c.pc == "idle", done.length() > 0,
     done' = [], freed' = freed.union(done.indices().map(i => done[i].id)),
     up' = up, queue' = queue, w' = w, lru' = lru, c' = c, nextId' = nextId, ckpt' = ckpt, keepDisk, keepGhosts,
   }
-  // TryReloadPage, step 1 (IO:855-858): disk_map_ has the name. Without it the call is a miss and changes nothing.
+  // TryReloadPage calls ReloadFile (IO:849-856). Step 1 saves the generation under disk_mu_ or returns a miss (IO:1155-1161).
   action readStart(k: str): bool = all {
     up, c.pc == "idle", inMap(lru, k),
     c' = { pc: "open", key: k, got: "", changed: false },
     up' = up, queue' = queue, w' = w, lru' = lru, done' = done, nextId' = nextId, freed' = freed, ckpt' = ckpt, keepDisk, keepGhosts,
   }
-  // Step 2, ReadVerifiedFile with no lock (IO:861, IO:1221-1244). The openat decides: the fd keeps this inode through a later
+  // Step 2, ReadVerifiedFile with no lock (IO:1163, IO:1220-1246). The openat decides: the fd keeps this inode through a later
   // rename or unlink [P4, P8]. A missing or bad file fails; SHA-256 finds each changed byte (IO:1240-1243).
-  // An openat or a read that fails gives the same result as a bad file (IO:1224, IO:1231).
+  // With F6, transient errors give Unread rather than GoneOrWrong (IO:1224-1231).
   action readFile(error: bool): bool = all {
     up, c.pc == "open",
     error implies (READ_CAN_FAIL and file.get(c.key) == "good"),
     c' = { ...c, pc: "end", got: if (error) "error" else file.get(c.key) },
     up' = up, queue' = queue, w' = w, lru' = lru, done' = done, nextId' = nextId, freed' = freed, ckpt' = ckpt, keepDisk, keepGhosts,
   }
-  // Step 3 under disk_mu_: TouchDiskEntry (IO:866), or RemoveDiskEntry (IO:862, IO:1159-1177), which removes the entry and the
-  // file that have the name now.
+  // Step 3: touch a good entry or remove a missing or invalid file (IO:1164-1166). With F3, RemoveDiskEntry compares
+  // the saved generation under disk_mu_ and leaves a replacement intact (IO:1144-1150).
   action readEnd = {
     val verified = c.got == "good"
     val removes = not(verified) and not(FIX_REMOVE and c.changed) and not(FIX_READ_ERROR and c.got == "error")
@@ -131,8 +131,8 @@ module store {
       live' = live, recorded' = recorded, rots' = rots, wrongPrune' = wrongPrune,
     }
   }
-  // PruneOrphanedOffGridCheckpoints (PO:30-55) for a checkpoint whose page left RAM. It returns at once when no eviction came
-  // and prune_recheck is false (PO:37). First HasPendingPage under mu_ (PO:45, IO:835-842).
+  // PruneOrphanedOffGridCheckpoints (PO:32-57) for a checkpoint whose page left RAM. It returns at once when no eviction came
+  // and prune_recheck is false (PO:39). First HasPendingPage under mu_ (PO:47, IO:829-838).
   action pruneStart = {
     val seen = if (PENDING_FIRST) pending(queue, w, "A") else inMap(lru, "A")
     all {
@@ -142,7 +142,7 @@ module store {
       up' = up, queue' = queue, w' = w, lru' = lru, done' = done, nextId' = nextId, freed' = freed, keepDisk, keepGhosts,
     }
   }
-  // Then HasPage under disk_mu_ (PO:45, IO:844-848). On disk: keep it and set prune_recheck (PO:46). Else drop it (PO:49-50).
+  // Then HasPage under disk_mu_ (PO:47, IO:840-844). On disk: keep it and set prune_recheck (PO:48). Else drop it (PO:51-52).
   action pruneEnd = {
     val seen = if (PENDING_FIRST) inMap(lru, "A") else pending(queue, w, "A")
     all {
@@ -154,7 +154,7 @@ module store {
       live' = live, recorded' = recorded, rots' = rots, servedBad' = servedBad,
     }
   }
-  // ~KvPageSpillStore: stop_ under mu_ (IO:689-695), then join (IO:696).
+  // ~KvPageSpillStore: stop_ under mu_ (IO:696-702), then join (IO:703).
   action stop = all {
     up, c.pc == "idle",
     c' = { ...IDLE, pc: "join" },
@@ -162,37 +162,37 @@ module store {
   }
   action join = all { up, c.pc == "join", w.pc == "exit", keepDisk, gone }
 
-  // --- The worker thread (IO:1246-1285) -------------------------------------------------------------------------------------
-  // The first critical section (IO:1249-1258). WriteVerifiedFile then makes the staging file with O_EXCL (IO:1201-1205).
+  // --- The worker thread (IO:1248-1291) -------------------------------------------------------------------------------------
+  // The first critical section (IO:1251-1262). WriteVerifiedFile then makes the staging file with O_EXCL (IO:1196-1200).
   action pop = all {
     up, w.pc == "wait", queue.length() > 0,
     w' = { pc: "make", id: queue.head().id, key: queue.head().key, ok: false }, queue' = queue.tail(),
     up' = up, lru' = lru, done' = done, keepDisk, keepController, keepGhosts,
   }
-  // At a stop the worker returns only with an empty queue (IO:1252).
+  // At a stop the worker returns only with an empty queue (IO:1254).
   action exit = all {
     up, w.pc == "wait", c.pc == "join",
     queue.length() == 0,
     w' = { ...WAIT, pc: "exit" },
     queue' = queue, up' = up, lru' = lru, done' = done, keepDisk, keepController, keepGhosts,
   }
-  // openat(O_CREAT | O_EXCL) (IO:1203). ENOSPC gives no file, and the job fails [P9].
+  // openat(O_CREAT | O_EXCL) (IO:1198-1200). ENOSPC gives no file, and the job fails [P9].
   action makeStaging(room: bool): bool = all {
     up, w.pc == "make",
     staged' = if (room) staged.union(Set(w.key)) else staged,
     w' = { ...w, pc: if (room) "write" else "finish" },
     file' = file, up' = up, queue' = queue, lru' = lru, done' = done, keepController, keepGhosts,
   }
-  // The writes and the close (IO:1206-1208). ENOSPC there: the staging file leaves at once (IO:1209-1212) [P9].
+  // The writes and the close (IO:1201-1203). ENOSPC there: the staging file leaves at once (IO:1204-1207) [P9].
   action writeStaging(room: bool): bool = all {
     up, w.pc == "write",
     staged' = if (room) staged else staged.exclude(Set(w.key)),
     w' = { ...w, pc: if (room) "rename" else "finish" },
     file' = file, up' = up, queue' = queue, lru' = lru, done' = done, keepController, keepGhosts,
   }
-  // RecordDiskEntry (IO:1109-1141): the old entry of the name goes, the cap evicts, the new entry comes last.
+  // RecordDiskEntryLocked replaces the old entry and enforces the cap before it adds the new entry (IO:1106-1124).
   pure def recordLru(q: Lru, k: str): Lru = push(enforce(drop(q, k), 1), k)
-  // renameat (IO:1213): the name gives the old file or the new one at each moment [P8].
+  // With F3, disk_mu_ covers both renameat and RecordDiskEntryLocked (IO:1208-1213). Each open sees one file [P8].
   action rename = {
     val q = recordLru(lru, w.key)
     val renamed = file.set(w.key, "good")
@@ -212,7 +212,7 @@ module store {
       rots' = rots, servedBad' = servedBad, wrongPrune' = wrongPrune,
     }
   }
-  // RecordDiskEntry takes disk_mu_ after the rename returned (IO:1217).
+  // Only the pre-F3 code has a separate record step (c257703, IO:1217).
   action record = {
     val q = recordLru(lru, w.key)
     all {
@@ -225,7 +225,7 @@ module store {
       rots' = rots, servedBad' = servedBad, wrongPrune' = wrongPrune,
     }
   }
-  // The second critical section (IO:1277-1282): the completion and !writing_ come together, after the disk entry.
+  // The second critical section (IO:1282-1288): the completion and !writing_ come together, after the disk entry.
   action finish = all {
     up, w.pc == "finish",
     done' = done.append({ id: w.id, ok: w.ok }),
@@ -240,8 +240,8 @@ module store {
     nextId' = nextId, freed' = 1.to(nextId - 1), keepGhosts,
   }
   action crash = all { CAN_CRASH, up, keepDisk, gone }
-  // The constructor (IO:675-679): ScanExistingFiles removes each .tmp. file (IO:1036-1039) and takes each page file, protected
-  // by the flag in its header (IO:1047-1065), in directory order. Then the two caps.
+  // The constructor (IO:682-686): ScanExistingFiles removes each .tmp. file (IO:1013-1016) and takes each page file, protected
+  // by the flag in its header (IO:1024-1044), in directory order. Then the two caps.
   action start(order: List[str]): bool = {
     val found = order.select(k => file.get(k) != "none")
     val q = enforce(demote({ prob: found.select(k => not(PROTECTED.contains(k))),
@@ -256,7 +256,7 @@ module store {
       recorded' = recorded, rots' = rots, servedBad' = servedBad, wrongPrune' = wrongPrune,
     }
   }
-  // A page file goes bad: a media error, or a power loss after the rename, because no fsync comes before it (IO:1206-1213).
+  // A page file goes bad: a media error, or a power loss after the rename, because no fsync comes before it (IO:1201-1209).
   action rot(k: str): bool = all {
     rots < MAX_ROT, file.get(k) == "good",
     file' = file.set(k, "bad"), rots' = rots + 1, live' = live.exclude(Set(k)),

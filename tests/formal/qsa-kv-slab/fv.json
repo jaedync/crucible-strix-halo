@@ -1,7 +1,7 @@
 {
   "spec": "qsaKvSlab.qnt",
   "quint": "0.33.1",
-  "syncCommit": "e031e31",
+  "syncCommit": "cdc765a",
   "invariants": [
     "noOverwrittenRingSlot",
     "checkpointMatchesCommittedTokens",
@@ -56,7 +56,7 @@
     },
     {
       "path": "engine/runtime/kv_spill_policy.h",
-      "what": "KvSpillWriter::Evicted and EvictedAll, WaitForAdmissionSpills"
+      "what": "KvSpillWriter::Evicted and EvictedAll. The lifecycle tests cover WaitForAdmissionSpills."
     },
     {
       "path": "engine/model/flashnext/fixed_state.h",

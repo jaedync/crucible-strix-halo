@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "c036c61",
+  "syncCommit": "cdc765a",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -73,7 +73,7 @@
     },
     {
       "name": "lifo-cap",
-      "why": "3 slots on a 2-page pool with shared/forked prefixes and OOM expand ceiling: verifies Finding H2 fix prevents useless peer pauses when a sequence exceeds MaxTotalPages.",
+      "why": "Two slots share a pool of two pages. The H2 fix prevents a peer pause when a sequence exceeds MaxTotalPages.",
       "replace": [
         { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"lifo-cap\"" }
       ],
