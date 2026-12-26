@@ -250,12 +250,14 @@ struct FakePagedStorage final : public Dsv41PagedStorage {
     std::memcpy(PageBuf(pid), src, geom.page_payload_bytes);
     ++op_seq;
   }
-  void ExtractTurnCheckpoint(int slot_idx, uint8_t* dst) override {
-    std::memcpy(dst, slot_ckpt[size_t(slot_idx)].data(), geom.checkpoint_bytes);
+  void ExtractTurnCheckpoint(int slot_idx, uint8_t* dst, bool decoder) override {
+    const size_t bytes = decoder ? geom.checkpoint_bytes : geom.encoder_checkpoint_bytes;
+    std::memcpy(dst, slot_ckpt[size_t(slot_idx)].data(), bytes);
   }
-  void RestoreTurnCheckpoint(int slot_idx, const uint8_t* src) override {
+  void RestoreTurnCheckpoint(int slot_idx, const uint8_t* src, bool decoder) override {
     if (throw_on_restore_ckpt) throw std::runtime_error("injected RestoreTurnCheckpoint failure");
-    std::memcpy(slot_ckpt[size_t(slot_idx)].data(), src, geom.checkpoint_bytes);
+    const size_t bytes = decoder ? geom.checkpoint_bytes : geom.encoder_checkpoint_bytes;
+    std::memcpy(slot_ckpt[size_t(slot_idx)].data(), src, bytes);
   }
   void TransferPartialTail(int slot_idx, int page_idx, int rem, uint8_t* buf, bool restore) override {
     const auto& pages = bound_pages[size_t(slot_idx)];
@@ -2712,6 +2714,7 @@ static void TestRefusedDiskCheckpointKeepsResident() {
     const size_t stored = mgr.StoredCheckpointBytes();
     CHECK(mgr.HostCheckpointBytesForTest() + stored > 4 * stored);
     std::vector<uint8_t> disk(stored, 0x33);
+    std::fill_n(disk.end() - 4, 4, 0);  // Legacy full checkpoint.
     disk.back() = 1;  // the DSpark window is valid
     mgr.SpillStore()->EnqueueGdpSpill(spill_test::BlockKey(ids, 2), disk, {});
     mgr.FlushSpills();
@@ -2765,6 +2768,7 @@ static void TestDiskPlanSkipsCheckpointWithoutMtpWindow() {
           const int window = b == 0 ? c.first : c.second;
           if (window < 0) continue;
           std::vector<uint8_t> ckpt(mgr.StoredCheckpointBytes(), 0x44);
+          std::fill_n(ckpt.end() - 4, 4, 0);
           ckpt.back() = uint8_t(window);
           store.EnqueueGdpSpill(key, std::move(ckpt), {});
         }
@@ -2855,7 +2859,7 @@ static void TestSpillIdentityFollowsTokenizer() {
 
 static void TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease() {
   // 1. Dsv41ChunkCapturePoints merges cache_breakpoints + periodic_interval on 64-token grid,
-  //    clamps out of image spans, and suppresses mid-prefill cuts under exact_mode / bypass.
+  //    clamps out of image spans, and suppresses mid-prefill cuts under bypass.
   const std::vector<int> bps{150, 390};
   const auto pts = Dsv41ChunkCapturePoints(0, 500, 500, 0, 0, bps, 256, {}, false, "auto");
   CHECK(pts.size() == 4u && pts[0].pos == 128u && pts[1].pos == 256u && pts[2].pos == 384u && pts[3].pos == 500u);
@@ -2865,9 +2869,10 @@ static void TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease() {
   const auto img_pts = Dsv41ChunkCapturePoints(0, 320, 320, 0, 0, img_bp, 0, imgs, false, "auto");
   CHECK(img_pts.size() == 2u && img_pts[0].pos == 192u && img_pts[1].pos == 320u);
 
-  // H2: exact_mode must suppress shared_prefix, cache_prefix, cache_breakpoints, and periodic cuts.
-  const auto exact_pts = Dsv41ChunkCapturePoints(0, 500, 500, 128, 256, bps, 128, {}, true, "auto");
-  CHECK(exact_pts.size() == 1u && exact_pts[0].pos == 500u);
+  // Exact prefill honors explicit cuts but skips automatic periodic cuts.
+  const auto exact_pts = Dsv41ChunkCapturePoints(0, 500, 500, 97, 256, bps, 64, {}, true, "auto");
+  CHECK(exact_pts.size() == 5u && exact_pts[0].pos == 97u && exact_pts[1].pos == 128u &&
+        exact_pts[2].pos == 256u && exact_pts[3].pos == 384u && exact_pts[4].pos == 500u);
 
   const auto bypass_pts = Dsv41ChunkCapturePoints(0, 500, 500, 256, 256, bps, 128, {}, false, "bypass");
   CHECK(bypass_pts.empty());
@@ -2985,7 +2990,164 @@ static void TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease() {
   fs::remove_all(cfg_dir);
 }
 
+static Dsv41CheckpointState EncoderAt(size_t n, int begin) {
+  auto state = Coherent(n);
+  state.pending_decoder_begin = begin;
+  state.decoder_window_valid = false;
+  state.mtp_pos = 0;
+  return state;
+}
+
+// Each restart discards the host store. The next eligible request must read the grid state from disk.
+static void TestFlashCheckpointWalk() {
+  const auto cfg = MakeFlashConfig();
+  const auto dir = fs::current_path() / ("dsv41-flash-walk-" + std::to_string(::getpid()));
+  auto opts = Opts(16, 1, 1, 1, true);
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+  FakePagedStorage storage(cfg, true, 16, 1, 1, 1);
+  std::mt19937 rng(0x41c0);
+  constexpr int tail = Dsv41PrefillPlan::kTail;
+  int restores = 0, misses = 0;
+  for (int cycle = 0; cycle < 6; ++cycle) {
+    const int n = 64 * (1 + int(rng() % 3));
+    const int salt = cycle + 5;
+    const auto seed = Seq(n + tail + 30, salt);
+    const uint8_t tag = uint8_t(salt);
+    {
+      Dsv41PagedKvManager mgr(cfg, storage, opts);
+      mgr.SetNvmeTempOverrideForTest(40);
+      const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "fast", seed, {}, false, "auto", false);
+      CHECK(r.admitted);
+      const auto prefix = std::span(seed).first(n);
+      const auto state = EncoderAt(n, n + 30);
+      std::ranges::fill(storage.slot_ckpt[0], tag);
+      mgr.MarkWrittenTokens(1, n - 1);
+      CHECK(!mgr.CaptureCheckpoint(0, 1, r.effective_tenant, prefix, {}, state, false));
+      mgr.MarkWrittenTokens(1, n);
+      mgr.CanonicalizeCompletedBlocks(0, 1, n / 64);
+      CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, prefix, {}, state, false));
+      if (rng() % 2) mgr.PauseSequence(0, 1, true);
+      else mgr.ReleaseSequence(0, 1, true);
+      mgr.SpillColdPages(16);
+      mgr.FlushSpills();
+    }
+    Dsv41PagedKvManager mgr(cfg, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40);
+    for (int step = 1; step <= 32; ++step) {
+      const bool exact = rng() % 5 == 0, other = rng() % 5 == 0;
+      const int suffix = tail + int(rng() % 5) - 2;
+      auto ids = Seq(n + suffix, salt);
+      ++ids[n];
+      const bool eligible = !exact && !other && suffix >= tail;
+      std::ranges::fill(storage.slot_ckpt[0], 0);
+      const auto tenant = other ? AblatedTenant(kLocalTenant) : kLocalTenant;
+      const auto hit = mgr.OpenSequence(0, step, step, tenant, exact ? "exact" : "fast", ids, {},
+                                        rng() % 2, "auto", true);
+      CHECK(hit.admitted && hit.matched_tokens == (eligible ? size_t(n) : 0u) && !hit.matched_mtp_valid);
+      CHECK(!hit.matched_decoder_valid);
+      CHECK(storage.slot_ckpt[0].front() == (eligible ? tag : 0));
+      CHECK(storage.slot_ckpt[0][storage.geom.encoder_checkpoint_bytes - 1] == (eligible ? tag : 0));
+      CHECK(storage.slot_ckpt[0][storage.geom.encoder_checkpoint_bytes] == 0);
+      if (eligible) ++restores;
+      else ++misses;
+      if (rng() % 2) mgr.PauseSequence(0, step, true);
+      else mgr.ReleaseSequence(0, step, true);
+      if (rng() % 4 == 0) {
+        mgr.SpillColdPages(16);
+        mgr.FlushSpills();
+      }
+      mgr.Pool().CheckInvariants();
+    }
+  }
+  CHECK(restores > 40 && misses > 60);
+  fs::remove_all(dir);
+}
+
+// A valid file checksum alone cannot establish decoder continuity. Inject a payload under the
+// requested tenant, so even exact requests exercise the decoder check rather than a tenant miss.
+static void TestFlashDiskTrailer() {
+  const auto cfg = MakeFlashConfig();
+  auto opts = Opts(16, 1, 1, 1, true);
+  const auto dir = fs::current_path() / ("dsv41-flash-flags-" + std::to_string(::getpid()));
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+  FakePagedStorage storage(cfg, true, 16, 1, 1, 1);
+  {
+    Dsv41PagedKvManager mgr(cfg, storage, opts);
+    auto& store = *mgr.SpillStore();
+    int seq = 0;
+    const auto attempt = [&](std::string_view mode, std::array<uint8_t, 4> trailer, size_t expected,
+                             bool dirty_padding = false) {
+      const auto ids = Seq(204, ++seq);
+      const auto key = spill_test::BlockKey(ids, 1, Dsv41PolicyTenant(kLocalTenant, mode));
+      std::vector<uint8_t> payload(mgr.StoredCheckpointBytes());
+      std::ranges::copy(trailer, payload.end() - 4);
+      if (dirty_padding) payload[storage.geom.encoder_checkpoint_bytes] = 1;
+      store.EnqueueSpill(0, key, std::vector<uint8_t>(storage.geom.page_payload_bytes));
+      store.EnqueueGdpSpill(key, std::move(payload), {});
+      store.Flush();
+      (void)store.DrainCompleted();
+      const auto hit = mgr.OpenSequence(0, seq, seq, kLocalTenant, mode, ids, {}, false, "auto", true);
+      CHECK(hit.admitted && hit.matched_tokens == expected);
+      mgr.ReleaseSequence(0, seq, false);
+    };
+    attempt("exact", {0, 0, 0, 0}, 64);  // Legacy full state.
+    attempt("exact", {'D', 'V', 1, 2}, 64);
+    attempt("exact", {'D', 'V', 1, 0}, 0);
+    attempt("fast", {'D', 'V', 1, 0}, 64);
+    attempt("fast", {'D', 'V', 1, 0}, 0, true);
+    attempt("fast", {'D', 'V', 1, 1}, 0);  // MTP without decoder.
+    attempt("fast", {'D', 'V', 1, 4}, 0);
+    attempt("fast", {'D', 'V', 2, 2}, 0);
+    attempt("fast", {0, 0, 0, 2}, 0);
+  }
+  fs::remove_all(dir);
+}
+
+static void TestFlashPausedPrefill() {
+  const auto cfg = MakeFlashConfig();
+  const auto ids = Seq(300, 3);
+  const auto plan = PlanDsv41Prefill(cfg, int(ids.size()), false, false);
+  CHECK(plan.begin == 160);
+  FakePagedStorage storage(cfg, false, 16, 1, 1, 1);
+  auto opts = Opts(16, 1, 1, 1);
+  opts.cache_budget_bytes = 16ULL << 20;  // Two grid records and two partial tails.
+  Dsv41PagedKvManager mgr(cfg, storage, opts);
+  const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "fast", ids, {}, false, "auto", false);
+  CHECK(r.admitted);
+  for (const size_t n : {64, 97, 128, 160}) {
+    auto st = EncoderAt(n, plan.begin);
+    CHECK(!plan.HasWindow(int(n)));
+    mgr.MarkWrittenTokens(1, n);
+    CHECK(mgr.SequencePoolTokenCount(1) == ids.size() && mgr.WrittenTokens(1) == n);
+    mgr.CanonicalizeCompletedBlocks(0, 1, n / 64);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, std::span(ids).first(n), {}, st, false));
+    st.mtp_window_valid = true;
+    st.mtp_pos = st.pos;
+    CHECK(!Dsv41CheckpointCoherent(st));
+    st.mtp_window_valid = false;
+    st.pending_decoder_begin = int(n) - 1;
+    CHECK(!Dsv41CheckpointCoherent(st));
+    st.decoder_window_valid = true;
+    CHECK(!Dsv41CheckpointCoherent(st));
+  }
+  mgr.PauseSequence(0, 1, true);
+  for (const size_t n : {64, 97, 128, 160}) {
+    auto branch = Seq(int(n) + Dsv41PrefillPlan::kTail, 3);
+    ++branch[n];
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, "fast", branch, {}, false) == n);
+    const auto hit = mgr.OpenSequence(0, n, n, kLocalTenant, "fast", branch, {}, false, "auto", true);
+    std::printf("Flash pause prefix=%zu matched_tokens=%zu\n", n, hit.matched_tokens);
+    CHECK(hit.admitted && hit.matched_tokens == n && !hit.matched_mtp_valid);
+    mgr.ReleaseSequence(0, n, true);
+  }
+}
+
 int main() {
+  TestFlashPausedPrefill();
+  TestFlashCheckpointWalk();
+  TestFlashDiskTrailer();
   TestRefusedDiskCheckpointKeepsResident();
   TestDiskPlanSkipsCheckpointWithoutMtpWindow();
   TestDiskMtpFlagFollowsTheFile();

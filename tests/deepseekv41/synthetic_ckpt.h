@@ -37,6 +37,7 @@ struct SyntheticCkptOptions {
   int n_shared_experts = 1;
   int expert_k = 15;   // 15 (1.5 bpw) or 2 (2.0 bpw) for routed experts
   bool flash_1214 = false;
+  bool flash_depth = false;  // Production prefill split with small matrices.
   bool rexl3 = false;
   bool external_engram = false;  // Local embedding shards with an EXL3 wkv and four expert widths.
   bool split_fp8_wo_a = false;
@@ -190,7 +191,18 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
   std::filesystem::create_directories(dir);
   std::mt19937 rng(opt.seed);
 
-  constexpr int kLayers = 6;
+  const int kLayers = opt.flash_depth ? kDeepseekV41Flash.num_hidden_layers : 6;
+  DeepseekV41Config layout;
+  if (!opt.flash_depth) {
+    layout.kv_source_layer_ids = {2, 4};
+    layout.index_source_layer_ids = {2, 4, 5};
+    layout.compress_ratios = {0, 0, 2, 2, 1, 1};
+  }
+  const auto array = [](const std::vector<int>& ids) {
+    std::string out = "[";
+    for (int id : ids) out += (out.size() == 1 ? "" : ", ") + std::to_string(id);
+    return out + "]";
+  };
   constexpr int kVocab = 256;
   constexpr int kHidden = 128;
   constexpr int kHc = 4;
@@ -200,7 +212,7 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
   constexpr int kQLora = 128;
   constexpr int kOGroups = 2;
   constexpr int kOLora = 128;
-  constexpr int kWindow = 8;
+  const int kWindow = opt.flash_depth ? Dsv41PrefillPlan::kWindow : 8;
   constexpr int kIdxHeads = 4;
   constexpr int kIdxHeadDim = 64;
   constexpr int kIdxTopk = 3;
@@ -255,12 +267,12 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
         << "    \"rope_theta\": 10000.0,\n"
         << "    \"compress_rope_theta\": 100000.0,\n"
         << "    \"rope_scaling\": {\"type\": \"yarn\", \"factor\": 2.0, \"beta_fast\": 32.0, \"beta_slow\": 1.0},\n"
-        << "    \"kv_source_layer_ids\": [2, 4],\n"
-        << "    \"index_source_layer_ids\": [2, 4, 5],\n"
-        << "    \"candidate_source_layer_id\": 4,\n"
+        << "    \"kv_source_layer_ids\": " << array(layout.kv_source_layer_ids) << ",\n"
+        << "    \"index_source_layer_ids\": " << array(layout.index_source_layer_ids) << ",\n"
+        << "    \"candidate_source_layer_id\": " << layout.kv_source_layer_ids.back() << ",\n"
         << "    \"candidate_block_size\": " << kCandBlk << ",\n"
         << "    \"candidate_topk_blocks\": " << kCandTopk << ",\n"
-        << "    \"compress_ratios\": [0, 0, 2, 2, 1, 1],\n"
+        << "    \"compress_ratios\": " << array(layout.compress_ratios) << ",\n"
         << "    \"index_n_heads\": " << kIdxHeads << ",\n"
         << "    \"index_head_dim\": " << kIdxHeadDim << ",\n"
         << "    \"index_topk\": " << kIdxTopk << ",\n"
@@ -284,7 +296,7 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
         << "    \"engram_pad_token_id\": 2,\n"
         << "    \"num_nextn_predict_layers\": " << (opt.include_dspark ? kMtpLayers : 0) << ",\n"
         << "    \"dspark_block_size\": " << kDsparkBlock << ",\n"
-        << "    \"dspark_target_layer_ids\": [3, 4, 5],\n"
+        << "    \"dspark_target_layer_ids\": " << (opt.flash_depth ? array(layout.dspark_target_layer_ids) : "[3, 4, 5]") << ",\n"
         << "    \"dspark_n_routed_experts\": " << kDsparkRouted << ",\n"
         << "    \"dspark_num_experts_per_tok\": " << kDsparkTopk << ",\n"
         << "    \"dspark_markov_rank\": " << kMarkovRank << ",\n"
@@ -374,11 +386,10 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
     emit_shard("model-00001-of-00005.safetensors", s1);
   }
 
-  // Shards 2..4: backbone layers 0..5 (2 layers per shard)
-  const std::vector<int> ratios = {0, 0, 2, 2, 1, 1};
+  // Keep the same three backbone shards for both depths.
   for (int shard_idx = 0; shard_idx < 3; ++shard_idx) {
     std::vector<RawTensor> sl;
-    for (int layer_idx = shard_idx * 2; layer_idx < shard_idx * 2 + 2; ++layer_idx) {
+    for (int layer_idx = shard_idx * kLayers / 3; layer_idx < (shard_idx + 1) * kLayers / 3; ++layer_idx) {
       const std::string lp = "layers." + std::to_string(layer_idx);
       AppendNorm(sl, rng, lp + ".attn_norm.weight", kHidden);
       AppendNorm(sl, rng, lp + ".ffn_norm.weight", kHidden);
@@ -413,11 +424,10 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       }
       AppendLinear(sl, rng, ap + ".wo_b", kHidden, kOGroups * kOLora, opt.use_exl3, opt.attn_k);
 
-      // KV source compressor (L2 ratio=2, L4 ratio=1)
-      if (layer_idx == 2 || layer_idx == 4) {
+      if (layout.IsKvSource(layer_idx)) {
         const std::string cp = ap + ".compressor";
         AppendLinear(sl, rng, cp + ".wkv", kHeadDim, kHidden, opt.use_exl3, opt.attn_k);
-        if (ratios[static_cast<size_t>(layer_idx)] > 1) {
+        if (layout.CompressRatio(layer_idx) > 1) {
           AppendLinear(sl, rng, cp + ".wgate", kHeadDim, kHidden, opt.use_exl3, opt.attn_k);
         }
         AppendNorm(sl, rng, cp + ".norm.weight", kHeadDim);
@@ -425,13 +435,12 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
           sl.push_back({cp + ".ape", "F32", {2, kHeadDim}, PackF32(RandNormal(rng, 2u * kHeadDim, 0.01f))});
         }
       }
-      // Indexer source (L2 owns_k, L4 owns_k + candidate_source, L5 consumes Level-1 candidates & L4's index_k)
-      if (layer_idx == 2 || layer_idx == 4 || layer_idx == 5) {
+      if (layout.IsIndexSource(layer_idx)) {
         const std::string ip = ap + ".indexer";
         if (opt.rexl3) AppendBlockFp8(sl, ip + ".wq_b", kIdxHeads * kIdxHeadDim, kQLora);
         else AppendLinear(sl, rng, ip + ".wq_b", kIdxHeads * kIdxHeadDim, kQLora, opt.use_exl3, opt.attn_k);
         AppendLinear(sl, rng, ip + ".weights_proj", kIdxHeads, kHidden, false, 0, 0.05f);
-        if (layer_idx == 2 || layer_idx == 4) {
+        if (layout.IsKvSource(layer_idx)) {
           AppendLinear(sl, rng, ip + ".wk", kIdxHeadDim, kHeadDim, false, 0, 0.05f);
           AppendNorm(sl, rng, ip + ".k_norm.weight", kIdxHeadDim);
         }
@@ -463,8 +472,8 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
       sl.push_back({fp + ".gate.bias_vl", "F32", {kRouted}, PackF32(gbias_vl)});
       constexpr int gate_up[] = {2, 15, 15, 1, 15, 1};
       constexpr int down[] = {2, 25, 2, 2, 25, 2};
-      const int gu = opt.flash_1214 ? gate_up[layer_idx] : opt.expert_k;
-      const int dn = opt.flash_1214 ? down[layer_idx] : opt.expert_k;
+      const int gu = opt.flash_1214 ? gate_up[layer_idx % 6] : opt.expert_k;
+      const int dn = opt.flash_1214 ? down[layer_idx % 6] : opt.expert_k;
       for (int e = 0; e < kRouted; ++e) {
         const std::string ex = fp + ".experts." + std::to_string(e);
         const bool ex_exl3 = opt.use_exl3 && !(opt.mix_dense_exl3_experts && e == 0);

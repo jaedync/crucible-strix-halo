@@ -41,8 +41,8 @@ struct Dsv41PagedStorage {
   virtual void CopyOverflowToPage(int slot_idx, int32_t dst_pool_pid, int tokens) = 0;
   virtual void ExtractKvPage(int32_t pool_pid, uint8_t* dst_host) = 0;
   virtual void RestoreKvPage(int32_t pool_pid, const uint8_t* src_host) = 0;
-  virtual void ExtractTurnCheckpoint(int slot_idx, uint8_t* dst_host) = 0;
-  virtual void RestoreTurnCheckpoint(int slot_idx, const uint8_t* src_host) = 0;
+  virtual void ExtractTurnCheckpoint(int slot_idx, uint8_t* dst_host, bool decoder) = 0;
+  virtual void RestoreTurnCheckpoint(int slot_idx, const uint8_t* src_host, bool decoder) = 0;
   virtual void TransferPartialTail(int slot_idx, int page_idx, int rem, uint8_t* host_buf, bool restore) = 0;
 };
 
@@ -73,18 +73,18 @@ struct Dsv41PagedOpenResult {
   bool admitted = false;
   size_t matched_tokens = 0;
   bool matched_mtp_valid = false;
+  bool matched_decoder_valid = false;
   StateTenant effective_tenant{};
   std::vector<ImageSpanDesc> image_spans;
   std::string error;
 };
 
-// Device state at a candidate checkpoint boundary. A checkpoint is coherent only when every layer, the
-// DSpark window and the host bookkeeping agree on the same position (invariant 3).
+// Before the fast decoder starts, only the encoder and global keys exist.
 struct Dsv41CheckpointState {
   size_t tokens = 0;              // prompt or history length at the boundary
   size_t written_tokens = 0;      // tokens whose KV rows the device holds
   int pos = 0;                    // Dsv41DeviceState::pos
-  int pending_decoder_begin = 0;  // fast prefill decoder gap (must be 0)
+  int pending_decoder_begin = 0;  // first decoder token, or zero for a complete pass
   int mtp_pos = 0;                // DSpark window position
   bool decoder_window_valid = false;
   bool mtp_window_valid = false;
@@ -92,10 +92,9 @@ struct Dsv41CheckpointState {
 };
 
 inline bool Dsv41CheckpointCoherent(const Dsv41CheckpointState& s) noexcept {
-  if (s.tokens == 0 || s.pending_decoder_begin != 0 || !s.decoder_window_valid || s.think_moe_top_k != 0) return false;
-  if (s.written_tokens != s.tokens || s.pos < 0 || size_t(s.pos) != s.tokens) return false;
-  if (s.mtp_window_valid && s.mtp_pos != s.pos) return false;
-  return true;
+  if (s.pos <= 0 || size_t(s.pos) != s.tokens || s.written_tokens != s.tokens || s.think_moe_top_k != 0) return false;
+  if (!s.decoder_window_valid) return s.pending_decoder_begin >= s.pos && !s.mtp_window_valid;
+  return s.pending_decoder_begin == 0 && (!s.mtp_window_valid || s.mtp_pos == s.pos);
 }
 
 // Largest cached boundary that does not split an image span.
@@ -220,7 +219,8 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
   using Coordinator = PagedKvCoordinator<Dsv41PagedKvPolicy>;
   using Images = std::span<const dsv::Dsv41ImageInput>;
   using OffGridIterator = CheckpointStore::OffGridIterator;
-  // Stored checkpoint = turn checkpoint payload + 4-byte flag trailer (bit 0: DSpark window valid).
+  // The trailer encodes bit 1 (decoder) and bit 0 (DSpark). A DSpark window requires a decoder.
+  enum class Windows : uint8_t { Encoder = 0, Decoder = 2, Dspark = 3 };
   static constexpr size_t kCkptTrailerBytes = 4;
 
   // The longest checkpoint that a prompt can resume from: an off-grid entry, or else the grid payload grid_id.
@@ -238,6 +238,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     std::span<const ImageSpanDesc> spans;
     bool need_mtp;
     size_t sliding_window;
+    size_t decoder_begin;
 
     // Same rule as Dsv41SnapshotEligible: a checkpoint without a valid DSpark window serves a DSpark request only when
     // the suffix prefill (>= 1 sliding window) rebuilds that window.
@@ -259,7 +260,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     if (ids.size() <= 1 || !MayHit(cache_control)) return 0;
     const StateTenant tenant = Dsv41PolicyTenant(base_tenant, policy_key);
     const auto spans = ToDsv41ImageSpanDescs(imgs, cfg_.vision);
-    return FindPagedMatch(MakeLookup(tenant, ids, imgs, spans, need_mtp), /*allow_reload=*/false).tokens;
+    return FindPagedMatch(MakeLookup(tenant, ids, imgs, spans, need_mtp, policy_key), /*allow_reload=*/false).tokens;
   }
 
   Dsv41PagedOpenResult OpenSequence(int slot_idx, uint64_t req_id, uint64_t seq_id, const StateTenant& base_tenant,
@@ -271,7 +272,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     out.image_spans = ToDsv41ImageSpanDescs(imgs, cfg_.vision);
     Match match;
     if (allow_hit && MayHit(cache_control) && prompt_ids.size() > 1) {
-      const Lookup lookup = MakeLookup(out.effective_tenant, prompt_ids, imgs, out.image_spans, need_mtp);
+      const Lookup lookup = MakeLookup(out.effective_tenant, prompt_ids, imgs, out.image_spans, need_mtp, policy_key);
       const auto matches_tail = [&](const PageKey& key, size_t blocks) {
         return std::ranges::any_of(checkpoints_.OffGrid(), [&](const OffGridEntry& c) {
           return c.tokens / kKvPageTokens == blocks && (!c.last_full_key || c.last_full_key == key) &&
@@ -287,12 +288,13 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
       match = FindPagedMatch(lookup, /*allow_reload=*/true);
     }
     out.matched_tokens = match.tokens;
-    bool mtp_valid = false;
+    Windows windows = Windows::Encoder;
     out.admitted = AdmitAndBind(slot_idx, req_id, seq_id, out.effective_tenant, prompt_ids, out.image_spans,
                                 out.matched_tokens, out.error,
-                                [&] { return RestoreCheckpoint(slot_idx, match, mtp_valid); });
+                                [&] { return RestoreCheckpoint(slot_idx, match, windows); });
     if (!out.admitted) out.matched_tokens = 0;
-    out.matched_mtp_valid = out.matched_tokens > 0 && mtp_valid;
+    out.matched_mtp_valid = out.matched_tokens > 0 && windows == Windows::Dspark;
+    out.matched_decoder_valid = out.matched_tokens > 0 && windows != Windows::Encoder;
     return out;
   }
 
@@ -304,12 +306,13 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     Dsv41CheckpointState st = state;
     st.written_tokens = std::min(state.written_tokens, WrittenTokens(seq_id));
     if (!Dsv41CheckpointCoherent(st) || !IsImageSafe(ids.size(), imgs)) return false;
-    const bool mtp_valid = mtp_enabled_ && state.mtp_window_valid;
+    const bool mtp = mtp_enabled_ && st.mtp_window_valid;
+    const Windows windows = !st.decoder_window_valid ? Windows::Encoder : (mtp ? Windows::Dspark : Windows::Decoder);
     PruneOrphans();
     if (ids.size() % kKvPageTokens == 0) {
-      return CaptureGridCheckpoint(slot_idx, seq_id, ids.size() / kKvPageTokens - 1, mtp_valid, refresh);
+      return CaptureGridCheckpoint(slot_idx, seq_id, ids.size() / kKvPageTokens - 1, windows, refresh);
     }
-    CaptureOffGridCheckpoint(slot_idx, seq_id, eff_tenant, ids, imgs, mtp_valid, refresh);
+    CaptureOffGridCheckpoint(slot_idx, seq_id, eff_tenant, ids, imgs, windows, refresh);
     return true;
   }
 
@@ -328,72 +331,106 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
                                            .max_pages_per_segment = dsv::kDsv41KvMaxPagesPerSeg,
                                            .max_segments = dsv::kDsv41KvMaxSegments};
     auto config = MakePagedKvConfig(opts, geom, kLimits, "deepseekv41-v1");
+    // Older binaries ignore the decoder bit. Keep these spills out of their namespace.
+    config.spill_identity += "|window-trailer=1";
     config.checkpoint_mtp_valid = CheckpointMtpValid;
     return config;
   }
 
   static bool MayHit(std::string_view cache_control) { return cache_control != "bypass" && cache_control != "refresh"; }
   Lookup MakeLookup(const StateTenant& tenant, std::span<const int> prompt_ids, Images imgs,
-                    std::span<const ImageSpanDesc> spans, bool need_mtp) const {
+                    std::span<const ImageSpanDesc> spans, bool need_mtp, std::string_view policy_key) const {
+    // An encoder-only hit requires the actual fast plan, not just a sufficiently long suffix.
+    const auto plan = dsv::PlanDsv41Prefill(cfg_, int(prompt_ids.size()), policy_key != "fast", false);
     return {tenant, prompt_ids.first(prompt_ids.size() - 1), imgs, spans, need_mtp,
-            size_t(std::max(1, cfg_.geom.sliding_window))};
+            size_t(std::max(1, cfg_.geom.sliding_window)), size_t(plan.begin)};
   }
   // No image spans the boundary at n tokens.
   bool IsImageSafe(size_t n, Images imgs) const { return ClampDsv41CachedTokens(n, imgs, cfg_.vision) == n; }
 
-  static bool CheckpointMtpValid(const std::vector<uint8_t>& bytes) noexcept {
-    return !bytes.empty() && (bytes.back() & 1u) != 0;
+  static std::optional<Windows> ReadWindows(std::span<const uint8_t> bytes) noexcept {
+    if (bytes.size() < kCkptTrailerBytes) return {};
+    const auto t = bytes.last(kCkptTrailerBytes);
+    // Legacy writers stored only complete decoder windows, with three zero padding bytes.
+    if (!t[0] && !t[1] && !t[2] && t[3] <= 1) return t[3] ? Windows::Dspark : Windows::Decoder;
+    if (t[0] != 'D' || t[1] != 'V' || t[2] != 1) return {};
+    if (t[3] != 0 && t[3] != 2 && t[3] != 3) return {};
+    return Windows(t[3]);
   }
 
-  static void SetCheckpointFlags(std::vector<uint8_t>& bytes, bool mtp_valid) noexcept {
-    if (bytes.size() < kCkptTrailerBytes) return;
-    std::fill(bytes.end() - kCkptTrailerBytes, bytes.end(), uint8_t{0});
-    bytes.back() = mtp_valid ? 1u : 0u;
+  static bool CheckpointMtpValid(const std::vector<uint8_t>& bytes) noexcept {
+    return ReadWindows(bytes) == Windows::Dspark;
+  }
+
+  size_t PayloadBytes(Windows windows) const noexcept {
+    return windows == Windows::Encoder ? geom_.encoder_checkpoint_bytes : geom_.checkpoint_bytes;
+  }
+
+  bool Eligible(const Lookup& lookup, std::span<const uint8_t> bytes, size_t n) const {
+    const auto windows = ReadWindows(bytes);
+    if (!windows || (*windows == Windows::Dspark && !mtp_enabled_)) return false;
+    if (*windows == Windows::Encoder && n > lookup.decoder_begin) return false;
+    return !lookup.WindowRequired(n) || *windows == Windows::Dspark;
+  }
+
+  static bool Replace(std::span<const uint8_t> bytes, Windows windows, bool refresh) {
+    const auto prior = ReadWindows(bytes);
+    if (!prior || *prior < windows) return true;
+    return refresh && (windows != Windows::Encoder || *prior == windows);
   }
 
   // The caller checks the pages below the suffix of c.
   bool CanResume(const OffGridEntry& c, const Lookup& lookup) const {
     if (c.tokens > lookup.ids.size() || c.tenant != lookup.tenant) return false;
-    if (lookup.WindowRequired(c.tokens) && !CheckpointMtpValid(c.ckpt_bytes)) return false;
+    if (!Eligible(lookup, c.ckpt_bytes, c.tokens)) return false;
     return std::ranges::equal(c.suffix, lookup.ids.first(c.tokens).last(c.suffix.size())) &&
            dsv::Dsv41ImagesPrefixMatch(c.images, lookup.images, cfg_.vision, c.tokens) &&
            IsImageSafe(c.tokens, lookup.images);
   }
 
-  std::vector<uint8_t> ExtractCheckpoint(int slot_idx, bool mtp_valid) {
-    std::vector<uint8_t> bytes(StoredCheckpointBytes(), 0);
-    device_.ExtractTurnCheckpoint(slot_idx, bytes.data());
-    SetCheckpointFlags(bytes, mtp_valid);
+  std::vector<uint8_t> ExtractCheckpoint(int slot_idx, Windows windows, bool grid) {
+    // The shared grid store and disk reader require a fixed stride. Only the encoder payload crosses
+    // the device boundary. Private off-grid entries need no padding.
+    const size_t size = grid ? StoredCheckpointBytes() : PayloadBytes(windows) + kCkptTrailerBytes;
+    std::vector<uint8_t> bytes(size, 0);
+    device_.ExtractTurnCheckpoint(slot_idx, bytes.data(), windows != Windows::Encoder);
+    const std::array<uint8_t, 4> trailer{'D', 'V', 1, uint8_t(windows)};
+    std::ranges::copy(trailer, bytes.end() - kCkptTrailerBytes);
     return bytes;
   }
 
-  bool CaptureGridCheckpoint(int slot_idx, uint64_t seq_id, size_t block, bool mtp_valid, bool refresh) {
+  bool CaptureGridCheckpoint(int slot_idx, uint64_t seq_id, size_t block, Windows windows, bool refresh) {
     const auto existing = pool_.GetGdpCheckpoint(seq_id, block);
-    if (existing && !refresh) {
+    if (existing) {
       const auto* stored = checkpoints_.FindGrid(existing->checkpoint_id);
-      // Keep an existing checkpoint unless the new one adds a valid DSpark window.
-      if (stored && (CheckpointMtpValid(*stored) || !mtp_valid)) return true;
+      if (stored && !Replace(*stored, windows, refresh)) return true;
     }
-    auto bytes = ExtractCheckpoint(slot_idx, mtp_valid);
+    auto bytes = ExtractCheckpoint(slot_idx, windows, true);
     const uint64_t id = checkpoints_.NextGridId();
     if (!pool_.AttachGdpCheckpoint(seq_id, block, id, StoredCheckpointBytes())) return false;
     if (existing) checkpoints_.EraseGrid(existing->checkpoint_id);
     checkpoints_.StoreGrid(id, std::move(bytes));
-    // The same page key can also name an older state without a DSpark window.
-    if (mtp_valid && SpillStore()) checkpoints_.Upgraded().insert(id);
+    // A complete decoder can supersede an encoder-only file under the same key.
+    if (SpillStore() && windows != Windows::Encoder) {
+      const auto key = pool_.SequenceBlockKey(seq_id, block);
+      if (windows == Windows::Dspark || (key && !SpillStore()->HasGdpCheckpoint(*key, /*require_mtp=*/true))) {
+        checkpoints_.Upgraded().insert(id);
+      }
+    }
     return true;
   }
 
   void CaptureOffGridCheckpoint(int slot_idx, uint64_t seq_id, const StateTenant& tenant, std::span<const int> ids,
-                                Images imgs, bool mtp_valid, bool refresh) {
+                                Images imgs, Windows windows, bool refresh) {
     const size_t n = ids.size();
     const int page = int(n / kKvPageTokens), rem = int(n % kKvPageTokens);
     const size_t tail_bytes = geom_.PartialTailBytes(rem);
     const auto key = page > 0 ? pool_.SequenceBlockKey(seq_id, size_t(page) - 1) : std::nullopt;
     const auto suffix = key ? ids.last(size_t(rem)) : ids;
-    const size_t charge = StoredCheckpointBytes() + tail_bytes + suffix.size_bytes() + sizeof(OffGridEntry);
+    const size_t overhead = tail_bytes + suffix.size_bytes() + sizeof(OffGridEntry);
+    const size_t charge = overhead + PayloadBytes(windows) + kCkptTrailerBytes;
     const auto extract = [&](OffGridEntry& c) {
-      c.ckpt_bytes = ExtractCheckpoint(slot_idx, mtp_valid);
+      c.ckpt_bytes = ExtractCheckpoint(slot_idx, windows, false);
       c.tail_bytes.resize(tail_bytes);
       device_.TransferPartialTail(slot_idx, page, rem, c.tail_bytes.data(), /*restore=*/false);
     };
@@ -412,9 +449,14 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
       if (key && !it->last_full_key) {
         std::vector<int>(suffix.begin(), suffix.end()).swap(it->suffix);
         it->last_full_key = key;
-        checkpoints_.RechargeOffGrid(it, charge);
       }
-      if (refresh || (mtp_valid && !CheckpointMtpValid(it->ckpt_bytes))) extract(*it);
+      if (Replace(it->ckpt_bytes, windows, refresh)) extract(*it);
+      const size_t actual = it->ckpt_bytes.size() + tail_bytes + it->suffix.size() * sizeof(int) + sizeof(OffGridEntry);
+      const size_t growth = actual - std::min(actual, it->charge);
+      if (growth) {
+        checkpoints_.EvictFor(growth, std::max(checkpoints_.CacheBudgetBytes(), 2 * actual), false, {}, &*it);
+      }
+      checkpoints_.RechargeOffGrid(it, actual);
       return;
     }
     checkpoints_.EvictFor(charge, std::max<size_t>(checkpoints_.CacheBudgetBytes(), 2 * charge),
@@ -431,11 +473,17 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     checkpoints_.InsertOffGrid(std::move(entry));
   }
 
-  bool RestoreCheckpoint(int slot_idx, const Match& match, bool& mtp_valid) {
+  bool RestoreCheckpoint(int slot_idx, const Match& match, Windows& windows) {
+    const auto* bytes = match.off_grid ? &(**match.off_grid).ckpt_bytes : checkpoints_.FindGrid(match.grid_id);
+    if (!bytes) return false;
+    const auto flags = ReadWindows(*bytes);
+    if (!flags) return false;
+    const size_t size = match.off_grid ? PayloadBytes(*flags) + kCkptTrailerBytes : StoredCheckpointBytes();
+    if (bytes->size() != size) return false;
+    windows = *flags;
+    device_.RestoreTurnCheckpoint(slot_idx, bytes->data(), windows != Windows::Encoder);
     if (match.off_grid) {
       auto& entry = **match.off_grid;
-      device_.RestoreTurnCheckpoint(slot_idx, entry.ckpt_bytes.data());
-      mtp_valid = CheckpointMtpValid(entry.ckpt_bytes);
       if (const int rem = int(match.tokens % kKvPageTokens); rem > 0) {
         device_.TransferPartialTail(slot_idx, int(match.tokens / kKvPageTokens), rem, entry.tail_bytes.data(),
                                     /*restore=*/true);
@@ -443,10 +491,6 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
       checkpoints_.TouchOffGrid(*match.off_grid);
       return true;
     }
-    const auto* bytes = checkpoints_.FindGrid(match.grid_id);
-    if (!bytes) return false;
-    device_.RestoreTurnCheckpoint(slot_idx, bytes->data());
-    mtp_valid = CheckpointMtpValid(*bytes);
     checkpoints_.TouchGrid(match.grid_id);
     return true;
   }
@@ -454,15 +498,12 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
   Match FindPagedMatch(const Lookup& lookup, bool allow_reload) {
     const PrefixPlan plan = pool_.PlanPrefix(lookup.tenant, lookup.ids, lookup.spans);
     const size_t full_pages = plan.matched_nodes.size();
-    const auto window_ok = [&](const std::vector<uint8_t>& ckpt, size_t n) {
-      return !lookup.WindowRequired(n) || CheckpointMtpValid(ckpt);
-    };
     Match best;
     for (size_t b = full_pages; b-- > 0;) {
       const size_t n = (b + 1) * kKvPageTokens;
       const auto meta = pool_.GetNodeGdpCheckpoint(plan.matched_nodes[b]);
       const auto* stored = meta ? checkpoints_.FindGrid(meta->checkpoint_id) : nullptr;
-      if (!stored || !window_ok(*stored, n) || !IsImageSafe(n, lookup.images)) continue;
+      if (!stored || !Eligible(lookup, *stored, n) || !IsImageSafe(n, lookup.images)) continue;
       best = {.tokens = n, .off_grid = {}, .grid_id = meta->checkpoint_id};
       break;
     }
@@ -487,7 +528,10 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
                         ComputeBlockImageDigest(lookup.spans, b * kKvPageTokens, kKvPageTokens)};
       if (!SpillStore()->HasGdpCheckpoint(key, lookup.WindowRequired(n))) continue;
       std::vector<uint8_t> bytes;
-      if (!SpillStore()->TryReloadGdpCheckpoint(key, bytes, StoredCheckpointBytes()) || !window_ok(bytes, n)) continue;
+      if (!SpillStore()->TryReloadGdpCheckpoint(key, bytes, StoredCheckpointBytes()) || !Eligible(lookup, bytes, n)) continue;
+      if (ReadWindows(bytes) == Windows::Encoder &&
+          !std::all_of(bytes.begin() + geom_.encoder_checkpoint_bytes, bytes.end() - kCkptTrailerBytes,
+                       [](uint8_t byte) { return byte == 0; })) continue;
       // A new ID, not the resident one: the store can refuse the payload (budget) and the attach can fail, and the
       // node must then still name a resident checkpoint that is in the store.
       const auto resident = pool_.GetNodeGdpCheckpoint(plan.matched_nodes[b]);

@@ -450,7 +450,7 @@ static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41Device
   p2.insert(p2.end(), fresh.begin(), fresh.end());
   const auto o2 = mgr.OpenSequence(1, 2, 2, crucible::kLocalTenant, "", p2, no_images, false, "auto", true);
   CHECK(o2.admitted && o2.matched_tokens == 192u);
-  storage.FinishRestore(1, o2.matched_tokens, o2.matched_mtp_valid);
+  storage.FinishRestore(1, o2.matched_tokens, o2.matched_mtp_valid, o2.matched_decoder_valid);
   {
     const auto pages = mgr.PageSpan(2);
     const std::vector<int32_t> pids(pages.begin(), pages.end());
@@ -480,7 +480,7 @@ static void TestManagerTurnCheckpoints(DeepseekV41GpuModel& m, const Dsv41Device
   Prefill(m, prompt, ref3, exact, stream, l3);
   const auto o3 = mgr.OpenSequence(0, 3, 3, crucible::kLocalTenant, "", p3, no_images, false, "auto", true);
   CHECK(o3.admitted && o3.matched_tokens == 151u);
-  storage.FinishRestore(0, o3.matched_tokens, o3.matched_mtp_valid);
+  storage.FinishRestore(0, o3.matched_tokens, o3.matched_mtp_valid, o3.matched_decoder_valid);
   {
     const auto pages = mgr.PageSpan(3);
     const std::vector<int32_t> pids(pages.begin(), pages.end());
@@ -885,7 +885,89 @@ static void TestSlabHostOps(Dsv41UnifiedKvSlab& slab, hipStream_t stream) {
   CHECK(!slab.HasSegment(20));
 }
 
-int main() {
+static void TestFlashPause(crucible::ffi::EngineBackend& engine) {
+  // Three pages for the older request and five for its victim leave no decode page.
+  crucible::ffi::SessionConfig cfg;
+  cfg.slots = 2;
+  cfg.slot_contexts = {kCtx, kCtx};
+  cfg.kv_pool_pages = 8;
+  auto session = engine.CreateSession(cfg);
+  SessionLogs logs;
+  SessionDriver d(*session, engine.Info().vocab, logs);
+  const auto older = MakePrompt(192, d.V, 9001);
+  const auto victim = MakePrompt(300, d.V, 9002);
+  d.Open(1, older, 3, 0, "auto", false);
+  d.Open(2, victim, 3, 0, "auto", false);
+  d.Prefill(1, older.size());
+  size_t cursor = 0;
+  DrainEvents(logs, d.dsv.PrefillChunk(2, cursor));
+  CHECK(cursor == 128);
+  d.Run({1}, false);
+  CHECK(logs[2].paused && logs[1].done);
+  for (int rid : {3, 4}) {
+    d.Open(rid, victim, 3, 0, rid == 3 ? "auto" : "bypass", false);
+    d.Prefill(rid, victim.size());
+    d.Run({uint64_t(rid)}, false);
+  }
+  std::printf("  Flash paused=%zu matched_tokens=%zu\n", cursor, size_t(logs[3].cached));
+  CHECK(logs[3].cached == cursor && !logs[4].cached);
+  CHECK(logs[3].tokens.size() == 3 && logs[3].tokens == logs[4].tokens);
+  CheckBits(logs[3].logits, logs[4].logits, "Flash resume vs cold");
+}
+
+static void TestFlashMidPrompt(const fs::path& path, test_util::SyntheticCkptOptions opt, bool exact) {
+  namespace ff = crucible::ffi;
+  opt.flash_depth = true;
+  test_util::BuildSyntheticCheckpoint(path, opt);
+  ff::LoadConfig lc;
+  lc.checkpoint = path.string();
+  lc.context = kCtx;
+  lc.prefill_rows = 128;
+  auto engine = ff::LoadEngineBackend(lc);
+  CHECK(engine->Info().layers == 40);
+  TestFlashPause(*engine);
+  ff::SessionConfig cfg;
+  cfg.slot_contexts = {kCtx};
+  cfg.cache_mib = 64;
+  cfg.kv_pages_per_segment = 16;
+  auto session = engine->CreateSession(cfg);
+  SessionLogs logs;
+  SessionDriver d(*session, engine->Info().vocab, logs);
+  CHECK(d.dsv.UsesUnifiedKv());
+  ff::OpenRequest seed;
+  seed.ids = MakePrompt(300, d.V, 721);
+  seed.cache_breakpoints = {64, 128};
+  seed.shared_prefix_tokens = 97;
+  seed.temperature = 0;
+  seed.max_tokens = 2;
+  DrainEvents(logs, session->Open(1, seed));
+  d.Prefill(1, seed.ids.size());
+  d.Run({1}, false);
+  CHECK(logs[1].done && !logs[1].cached);
+  const auto branch = [&](int id, int prefix, int tail) {
+    auto ids = seed.ids;
+    ids.resize(prefix + tail);
+    ids[prefix] = (ids[prefix] + id) % d.V;
+    for (int rid : {id, id + 1}) {
+      d.Open(rid, ids, 3, 0, rid == id ? "auto" : "bypass", false);
+      d.Prefill(rid, ids.size());
+      d.Run({uint64_t(rid)}, false);
+    }
+    const auto& warm = logs[id];
+    const auto& cold = logs[id + 1];
+    std::printf("  Flash exact=%d prefix=%d tail=%d matched_tokens=%zu logits=%zu\n",
+                int(exact), prefix, tail, size_t(warm.cached), warm.logits.size());
+    CHECK(warm.cached == (exact || tail >= Dsv41PrefillPlan::kTail ? size_t(prefix) : 0u));
+    CHECK(!cold.cached && warm.tokens.size() == 3 && warm.tokens == cold.tokens);
+    CHECK(!warm.logits.empty());
+    CheckBits(warm.logits, cold.logits, "Flash branch vs cold");
+  };
+  branch(2, 128, 140);
+  branch(4, 97, 149);
+  branch(6, 64, 139);
+}
+
+int main(int argc, char** argv) {
   crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const bool exact = crucible::NumericsExact();
   std::printf("test_deepseekv41_unified_kv_gpu: exact_mode=%d\n", exact ? 1 : 0);
@@ -902,6 +984,11 @@ int main() {
   opt.include_dspark = true;
   opt.include_engram = true;
   opt.seed = 20261219u;
+  TestFlashMidPrompt(base, opt, exact);
+  if (argc == 2 && std::string_view(argv[1]) == "--flash-only") {
+    fs::remove_all(base);
+    return g_failures ? 1 : 0;
+  }
   test_util::BuildSyntheticCheckpoint(base, opt);
   Dsv41DeviceWeights w = LoadDeepseekV41GpuWeights(base.string(), true);
   hipStream_t stream = nullptr;
