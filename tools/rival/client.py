@@ -37,6 +37,8 @@ def check_server(identity, *, exact, stage=None, trunk=None):
     shape = tuple(flags.get(k) for k in ("streams", "ctx", "conversation_cache_mib", "lookup"))
     if stage and (shape != SHAPES[stage] or flags.get("vision_enabled") is not False):
         raise ValueError(f"Use the documented text-only server shape for {stage}")
+    if stage not in (None, "kld") and flags.get("default_thinking") is not (stage != "copy-off"):
+        raise ValueError(f"Check --default-thinking for {stage}")
     if flags.get("crucible_nemo_trunk_enabled"):
         if not trunk or not re.fullmatch("[0-9a-f]{64}", trunk):
             raise ValueError("Supply --trunk-sha256 for the active trunk")
@@ -122,12 +124,15 @@ def stream(response, start, *, ttft_only=False):
     if type(n) is not int or n < 1 or type(usage["prompt_tokens"]) is not int or usage["prompt_tokens"] <= 0:
         raise ValueError("Expected positive token counts")
     count = usage.get("completion_tokens_details", {}).get("reasoning_tokens")
-    if not count and any(reasoning):
+    if count is not None and (type(count) is not int or count < 0):
+        raise ValueError("Expected a non-negative reasoning token count")
+    reply = "".join(content)
+    if not count and (any(reasoning) or "[THINK]" in reply):
         count = None  # A missing count must not turn observed reasoning into a no-think win.
     elif count is None:
         count = 0
     return {"prompt_tokens": usage["prompt_tokens"], "tokens": n, "cached": cached(usage),
-            "think_tokens": count, "content": "".join(content), "ttft_s": first - start,
+            "think_tokens": count, "content": reply, "ttft_s": first - start,
             "decode_s": last - first, "finish_reason": finish,
             "tok_s": None if ttft_only else (n - 1) / (last - first)}
 

@@ -29,9 +29,16 @@ def read(path):
 
 def write(path, data):
     payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as temp:
-        temp.write(payload)
-    Path(temp.name).replace(path)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as temp:
+            pending = Path(temp.name)
+            temp.write(payload)
+        pending.replace(path)
+    except BaseException:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+        raise
 
 
 def locked(filename, digest):
@@ -44,6 +51,12 @@ def locked(filename, digest):
 def number(value, key, *, positive=False):
     if type(value) not in (float, int) or not math.isfinite(value) or value < 0 or (positive and not value):
         raise ValueError(f"Invalid value for {key}")
+    return value
+
+
+def count(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("Expected a non-negative integer count")
     return value
 
 
@@ -68,12 +81,11 @@ def quality(summary, label=None):
             raise ValueError(f"Expected a BOS-matched {phase} result")
         aggregate = row["overall"]
         require_count(aggregate, 1024)
-        if aggregate.get("fork_bot05_n") != 51:
+        if count(aggregate.get("fork_bot05_n")) != 51:
             raise ValueError("Expected 51 low-confidence positions")
         if phase == "decode":
-            counts = [row.get(k) for k in ("divergent_y0_scored", "agreed_y0_positions")]
-            if (row.get("divergent_y0_missing") != 0 or any(type(n) is not int or n < 0 for n in counts)
-                    or sum(counts) != 1024):
+            counts = [count(row.get(k)) for k in ("divergent_y0_scored", "agreed_y0_positions")]
+            if count(row.get("divergent_y0_missing")) != 0 or sum(counts) != 1024:
                 raise ValueError("Score all 1,024 decode positions, including divergent tokens")
         for metric in QUALITY:
             out[f"{phase}_{metric}"] = number(aggregate.get(metric), metric)
@@ -87,22 +99,24 @@ def quality(summary, label=None):
     return out
 
 
-def require_count(row, count):
-    if row.get("positions") != count or row.get("kl_positions") != count:
-        raise ValueError(f"Expected {count} complete KLD positions")
+def require_count(row, expected):
+    if count(row.get("positions")) != expected or count(row.get("kl_positions")) != expected:
+        raise ValueError(f"Expected {expected} complete KLD positions")
 
 
 def speed(data):
-    if data.get("synthetic") or data.get("complete") is False or data.get("engine", "crucible") != "crucible":
+    if data.get("synthetic") or data.get("complete") is not True or data.get("engine", "crucible") != "crucible":
         raise ValueError("Supply a complete, measured Crucible run")
     cells = data["cells"]
     kld = cells.get("kld_prefill_decode_1024", {})
-    if kld.get("dataset_sha256", DATASET) != DATASET or not kld.get("log_audit", {}).get("pass_1024_cold_and_1024_m1", True):
+    audit = kld.get("log_audit", {})
+    if (kld.get("dataset_sha256", DATASET) != DATASET or not isinstance(audit, dict)
+            or audit.get("pass_1024_cold_and_1024_m1", True) is not True):
         raise ValueError("Check the KLD dataset and cache audit")
     server = data.get("servers", {}).get("s1_unified_novis_l7", {})
     out = {"idle_gtt": data.get("idle_gtt_mib", server.get("gtt_loaded_mib"))}
     for size, result in cells.get("cold_prefill", {}).items():
-        if result.get("cached_tokens_max", 0) != 0:
+        if count(result.get("cached_tokens_max")) != 0:
             raise ValueError("Cold prefill used cached tokens")
         out["cold_" + size] = result["tok_s"]
         if size == "4k":
@@ -128,13 +142,14 @@ def speed(data):
     for name, key in (("copy_default", "copy_t0"), ("copy_nothink", "copy_t0_nothink")):
         arm = cells.get(key + "_l7", cells.get(key))
         if arm:
-            if arm.get("runs") != 3:
+            if count(arm.get("runs")) != 3:
                 raise ValueError("Expected three copy trials")
             out[name] = arm["tok_s"]
             out[name + "_hits"] = arm["verbatim_hits"]
             if name == "copy_nothink":
-                counts = [trial["think_tokens"] for trial in arm.get("raw_runs", [])]
-                out[name + "_think"] = max([arm["think_tokens_median"], arm.get("think_tokens_max", 0), *counts])
+                counts = [arm["think_tokens_median"], arm.get("think_tokens_max", 0)]
+                counts.extend(trial["think_tokens"] for trial in arm.get("raw_runs", []))
+                out[name + "_think"] = max(map(count, counts))
     return out
 
 

@@ -55,6 +55,7 @@ def replay(api, trace):
     rows = trace["requests"]
     if not rows or any(row["type"] not in ("n", "s") for row in rows):
         raise ValueError("Use --runner finite for a nested Weka trace")
+    first_offset = receipts.number(rows[0]["t"], "timestamp")
     started = time.monotonic()
     total, previous, busy = 0, 0, 0.0
     for row in rows:
@@ -65,7 +66,7 @@ def replay(api, trace):
         count = length(row["out"])
         tokens = prompt(row, block_size)
         if not api.synthetic:
-            time.sleep(max(0, started + offset - time.monotonic()))
+            time.sleep(max(0, started + (offset - first_offset) - time.monotonic()))
         sent = time.monotonic()
         response = api.post("completions", {"prompt": tokens, "temperature": 0, "max_tokens": count,
                                             "ignore_eos": True, "stream": False})
@@ -79,6 +80,10 @@ def replay(api, trace):
 
 
 def external(args):
+    if args.out:
+        raise ValueError("Use --out only for direct replay")
+    if not args.dry_run:
+        client.HTTP(args.url, args.model)  # Apply the same origin rules before handing off to AIPerf.
     if args.concurrency <= 0:
         raise ValueError("Choose a positive concurrency")
     cmd = ["aiperf", "profile", "--url", args.url or "http://localhost:8000", "--model", args.model,

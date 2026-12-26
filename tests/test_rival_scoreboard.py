@@ -200,7 +200,7 @@ def endpoint():
             assert self.path == "/v1/identity"
             self.send_response(200)
             self.end_headers()
-            data = identity(self.server.shape)
+            data = identity(self.server.shape, default_thinking=self.server.shape != client.SHAPES["copy-off"])
             self.wfile.write(json.dumps(data).encode())
 
         def log_message(self, *args):
@@ -370,6 +370,81 @@ def identity(shape=(1, 140000, 0, 7), **overrides):
     flags.update(crucible_exact=False, vision_enabled=False, crucible_nemo_trunk_enabled=False)
     return {"version": "test", "commit": "dev", "model": {"id": "nano"},
             "weights": {"manifest_sha256": "b" * 64}, "effective_runtime_flags": {**flags, **overrides}}
+
+
+@pytest.mark.parametrize("stage", ["single", "copy-off", "c4", "c8"])
+def test_speed_stage_checks_default_thinking(stage):
+    shape = client.SHAPES[stage]
+    expected = stage != "copy-off"
+    client.check_server(identity(shape, default_thinking=expected), exact=False, stage=stage)
+    for invalid in (not expected, None, int(expected)):
+        with pytest.raises(ValueError, match="thinking"):
+            client.check_server(identity(shape, default_thinking=invalid), exact=False, stage=stage)
+
+
+@pytest.mark.parametrize("bad", ["negative", "fraction", "boolean", "cached", "complete", "audit", "missing"])
+def test_invalid_receipt_counts(bad):
+    data = receipts.read(FIXTURE)
+    speed = data["speed"]
+    cells = speed["cells"]
+    arm = cells["copy_t0_nothink_l7"]
+    if bad == "cached":
+        cells["cold_prefill"]["4k"]["cached_tokens_max"] = False
+    elif bad == "complete":
+        speed["complete"] = None
+    elif bad == "audit":
+        cells["kld_prefill_decode_1024"] = {"log_audit": None}
+    elif bad == "missing":
+        report = data["summary"]
+        next(iter(report["decode_kld_all_1024"].values()))["divergent_y0_missing"] = False
+        with pytest.raises(ValueError):
+            receipts.quality(report)
+        return
+    else:
+        arm.update(think_tokens_median=0, raw_runs=[{"think_tokens": {"negative": -1, "fraction": 0.0, "boolean": False}[bad]}])
+    with pytest.raises(ValueError):
+        receipts.speed(speed)
+
+
+def test_inline_think_even_if_split_between_events():
+    events = [b'data: {"choices":[{"delta":{"content":"[TH"}}]}',
+              b'data: {"choices":[{"delta":{"content":"INK]x"}}],"usage":{"prompt_tokens":10,"completion_tokens":8}}',
+              b'data: [DONE]']
+    assert client.stream(events, 0)["think_tokens"] is None
+
+
+def test_atomic_write_failure_preserves_original(tmp_path, monkeypatch):
+    path = tmp_path / "result.json"
+    path.write_text("original")
+
+    def fail(*args):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    with pytest.raises(OSError):
+        receipts.write(path, {"new": True})
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_text() == "original"
+
+
+def test_replay_relative_timing(monkeypatch):
+    delays = []
+    monkeypatch.setattr(agentx.time, "monotonic", lambda: 12.0)
+    monkeypatch.setattr(agentx.time, "sleep", delays.append)
+    api = client.Mock()
+    api.synthetic = False
+    rows = [{"type": "n", "t": t, "in": 8, "out": 2, "hash_ids": [1]} for t in (100, 101.5)]
+    agentx.replay(api, {"block_size": 8, "requests": rows})
+    assert delays == [0, 1.5]
+
+
+@pytest.mark.parametrize("runner", ["agentx", "finite"])
+def test_external_rejects_paths_and_output(monkeypatch, runner):
+    monkeypatch.setattr(agentx.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected external call"))
+    for args in (["--url", "http://localhost:8080/v1"], ["--dry-run", "--out", "result.json"]):
+        with pytest.raises(SystemExit) as exc:
+            agentx.main(["--runner", runner, *args])
+        assert exc.value.code == 2
 
 
 def test_configuration_guards():
