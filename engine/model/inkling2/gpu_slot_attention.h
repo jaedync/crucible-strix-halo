@@ -78,17 +78,45 @@ struct Gqa3Stripe {
   float peak, sum;
 };
 
-template <int Keys>
+// Keep the prefetched key in BF16 while the current pair updates three softmax states.
+struct Gqa3Key {
+  uint16_t k[4];
+  uint2 v;
+};
+
+__device__ __forceinline__ Gqa3Key LoadGqa3Key(const uint16_t* k, const uint16_t* v) {
+  const int lane = threadIdx.x & 31;
+  // Slot addresses point into the device KV arena. Global loads do not share the LDS wait counter.
+  const auto* x = (const __attribute__((address_space(1))) uint16_t*)k + lane;
+  using Pair = uint32_t __attribute__((ext_vector_type(2)));
+  const Pair y = *((const __attribute__((address_space(1))) Pair*)v + lane);
+  return {{x[0], x[32], x[64], x[96]}, make_uint2(y[0], y[1])};
+}
+
 __device__ __forceinline__ void AttendGqa3(AttentionWave (&a)[3], const float4 (&query)[3],
-                                          const uint16_t* k, const uint16_t* v, size_t stride,
-                                          const float* bias, int distance, int extent) {
-  float4 keys[Keys], values[Keys];
-  LoadAttentionKeys(keys, values, k, v, stride);
+                                          const Gqa3Key& input, const float* bias, int distance, int extent) {
+  const float4 key = make_float4(LoadKv(input.k), LoadKv(input.k + 1), LoadKv(input.k + 2), LoadKv(input.k + 3));
+  const float4 value = UnpackKv4(input.v);
+  float scores[3];
 #pragma unroll
   for (int h = 0; h < 3; ++h) {
-    AttendLoadedKeys(a[h], query[h], keys, values, bias + h * extent, distance, extent, rsqrtf(128.0f));
-    __builtin_amdgcn_sched_barrier(0);
+    const float4 q = query[h];
+    float dot = 0;
+    dot += q.x * key.x;
+    dot += q.y * key.y;
+    dot += q.z * key.z;
+    dot += q.w * key.w;
+    // All lanes process the same key. Match WaveSum's XOR order without five LDS permutations.
+    dot += crucible::XorLaneMov<1>(dot);
+    dot += crucible::XorLaneMov<2>(dot);
+    dot += crucible::XorLaneMov<4>(dot);
+    dot += crucible::XorLaneMov<8>(dot);
+    dot += crucible::XorLaneMov<16>(dot);
+    scores[h] = dot * rsqrtf(128.0f);
+    if (distance < extent) scores[h] += bias[h * extent + distance];
   }
+#pragma unroll
+  for (int h = 0; h < 3; ++h) AccumulateKey(a[h], scores[h], value);
 }
 
 __device__ __forceinline__ void FinishGqa3(const Gqa3Stripe* stripes, float sink, const float* gate, float* out) {
@@ -143,14 +171,20 @@ __global__ void __launch_bounds__(96) InklingAttnGatedSlotsGqa3Kernel(
       const auto run = AttentionSpan(pk, pos, pos + 1, cap, Full, false);
       const uint16_t* kr = k + size_t(run.offset) * dim;
       const uint16_t* vr = v + size_t(run.offset) * dim;
+      const float* bt = bias + first * extent;
+      Gqa3Key current = LoadGqa3Key(kr, vr);
       int i = 0;
-      for (; i + 4 <= run.keys; i += 4) {
-        AttendGqa3<4>(a, query, kr + i * stride, vr + i * stride, stride,
-                      bias + first * extent, pos - pk - 8 * i, extent);
+      for (; i + 2 < run.keys; i += 2) {
+        const auto second = LoadGqa3Key(kr + (i + 1) * stride, vr + (i + 1) * stride);
+        const auto next = LoadGqa3Key(kr + (i + 2) * stride, vr + (i + 2) * stride);
+        __builtin_amdgcn_sched_barrier(0);
+        AttendGqa3(a, query, current, bt, pos - pk - 8 * i, extent);
+        AttendGqa3(a, query, second, bt, pos - pk - 8 * (i + 1), extent);
+        current = next;
       }
-      for (; i < run.keys; ++i) {
-        AttendGqa3<1>(a, query, kr + i * stride, vr + i * stride, stride,
-                      bias + first * extent, pos - pk - 8 * i, extent);
+      AttendGqa3(a, query, current, bt, pos - pk - 8 * i, extent);
+      if (++i < run.keys) {
+        AttendGqa3(a, query, LoadGqa3Key(kr + i * stride, vr + i * stride), bt, pos - pk - 8 * i, extent);
       }
       pk += run.keys * 8;
     }
