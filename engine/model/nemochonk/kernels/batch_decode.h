@@ -58,7 +58,7 @@ inline hipError_t ExpertDecodeGrouped(ExpertTable table, const Tile* tiles, cons
   if (!table || !tiles || !perm || slots<kTop || slots>32*kTop || slots%kTop || !x || !y || (down && (activate || Packed)))
     return hipErrorInvalidValue;
   auto launch=[&]<int Max>() {
-    const int groups=Max==4 ? (slots+3)/4 : (slots+31)/32;
+    const int groups=Max==4 ? (slots+3)/4 : std::max(1,slots/5);
     const dim3 grid((down ? 768 : 4096)/(kWaves*Cols),groups);
     if (down) {
       // sparse_decode.h owns the packed layout.
@@ -75,5 +75,22 @@ inline hipError_t ExpertDecodeGrouped(ExpertTable table, const Tile* tiles, cons
     if (slots>16*kTop) return launch.template operator()<32>();
   }
   return launch.template operator()<16>();
+}
+
+// Launch only the bit-exact back-queue (span > 4) W1 kernel when a fused front kernel
+// already handled span <= 4 tiles with its smaller four-route register budget.
+inline hipError_t LaunchGroupedW1Wide(ExpertTable table, const Tile* tiles, const int* perm, int slots,
+                                      const float* x, float* y, hipStream_t stream) {
+  using namespace linear;
+  if (!table || !tiles || !perm || slots<kTop || slots>32*kTop || slots%kTop || !x || !y)
+    return hipErrorInvalidValue;
+  const int wide=slots/5;
+  if (!wide) return hipSuccess;
+  const dim3 grid(4096/(kWaves*2),wide);
+  if (slots<=8*kTop)
+    GroupedDecodeKernel<768,4096,false,8,2,true><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,true,slots);
+  else
+    GroupedDecodeKernel<768,4096,false,16,2,true><<<grid,kNemoThreads,0,stream>>>(table,tiles,perm,x,y,true,slots);
+  return hipGetLastError();
 }
 }  // namespace crucible::nemochonk::kernels

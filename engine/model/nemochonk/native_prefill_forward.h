@@ -78,6 +78,7 @@ inline bool Network::SupportsMidPassCheckpoint() const {
 
 inline void Network::SetMidPassCheckpointRow(int row) {
   mid_ckpt_.row = row > 0 ? row : 0;
+  mid_ckpt_.copied_layers = 0;
   mid_ckpt_.valid = false;
 }
 
@@ -93,7 +94,7 @@ inline void Network::ExtractMidPassCheckpoint(int slot, uint8_t* dst_host) {
 
 inline void Network::SaveMidPassAnchor(int m) {
   if (!prefill_ || exact_ || pass_ || verifying_ || fork_.Branched() || dflash_wide_verify_) return;
-  if (mid_ckpt_.row <= 0 || mid_ckpt_.row >= m) return;
+  if (mid_ckpt_.row <= 0 || mid_ckpt_.row >= m || mid_ckpt_.copied_layers != kGdp) return;
   Buffer::Copy(slot_->saved.Data() + kBank, a_->hidden + size_t(mid_ckpt_.row - 1) * kWidth, kWidth * sizeof(float));
   mid_ckpt_.valid = true;
 }
@@ -235,6 +236,7 @@ inline void Network::RunNativeGdpScan(const RecurrentWeights& w, kernels::GdpRow
     run_seg(io, cut, 0, false);
     Buffer::Copy(slot_->saved.Data() + size_t(layer) * gdp_state_bytes(),
                  slot_->live.Data() + size_t(layer) * gdp_state_bytes(), gdp_state_bytes());
+    ++mid_ckpt_.copied_layers;
     const auto tail_io = compact ? kernels::native_scan::detail::AdvanceGdpIo<true>(io, cut)
                                  : kernels::native_scan::detail::AdvanceGdpIo<false>(io, cut);
     run_seg(tail_io, m - cut, cut, true);

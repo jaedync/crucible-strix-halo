@@ -1268,16 +1268,20 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" LINK_DEPENDS "${NEMO_MAP}")
 
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
+add_hip_tu(nemochonk_dflash2 engine/model/nemochonk/dflash2_kernels.hip NEMO_DFLASH2)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
 foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode routed_grouped_moe sparse_w2 tree vision huffman native_prefill native_wide native_scan native_attend native_experts native_select native_gather native_tile)
   set(obj "")
   if(op STREQUAL "parity")
-    set(obj ${NEMO_OBJECTS})
+    set(obj ${NEMO_OBJECTS} "${NEMO_DFLASH2}")
     add_hip_tu(nemochonk_parity_check tests/nemochonk/parity.cc test_obj -x hip)
   elseif(op STREQUAL "g64" OR op STREQUAL "batch_decode" OR op STREQUAL "routed_grouped_moe" OR op STREQUAL "sparse_w2")
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/kernel_${op}.hip test_obj)
   else()
+    if(op STREQUAL "tree" OR op STREQUAL "kld")
+      set(obj "${NEMO_DFLASH2}")
+    endif()
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
   endif()
   if(op MATCHES "^(linear|gdp|dsa)$")
@@ -1299,8 +1303,8 @@ set(NEMO_KLD_LONG "${CMAKE_BINARY_DIR}/bin/nemochonk_kld_long_gpu")
 add_custom_command(OUTPUT "${NEMO_KLD_LONG}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
   COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-          "${NEMO_KLD_LONG_OBJ}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
-  DEPENDS "${NEMO_KLD_LONG_OBJ}" VERBATIM)
+          "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
+  DEPENDS "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" VERBATIM)
 add_custom_target(nemochonk_kld_long_gpu DEPENDS "${NEMO_KLD_LONG}")
 add_executable(nemochonk_kld_long_test tests/nemochonk/test_kld_long.cc)
 target_compile_options(nemochonk_kld_long_test PRIVATE -UNDEBUG)
@@ -1333,7 +1337,6 @@ foreach(tool IN ITEMS capture encode)
   add_custom_target(${name} DEPENDS "${bin}")
 endforeach()
 # The scalar HIP operators above are parity controls. Only the fused TU and DFlash2 TU run in the plugin.
-add_hip_tu(nemochonk_dflash2 engine/model/nemochonk/dflash2_kernels.hip NEMO_DFLASH2)
 set(NEMO_OBJECTS "${NEMO_FORWARD}" "${NEMO_DFLASH2}")
 add_hip_tu(nemochonk_dflash2_check tests/nemochonk/test_dflash2_gpu.hip NEMO_DFLASH2_TEST_OBJ)
 set(NEMO_DFLASH2_GPU "${CMAKE_BINARY_DIR}/bin/nemochonk_dflash2_gpu")

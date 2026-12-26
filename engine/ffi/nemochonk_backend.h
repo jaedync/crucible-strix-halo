@@ -1,5 +1,6 @@
 #pragma once
 #include "nemochonk_cache.h"
+#include "nemochonk_screen.h"
 #include "../switches.h"
 #include <cstdio>
 #include "../layers/numerics.h"
@@ -1026,15 +1027,7 @@ class NemoSession final : public ffi::SessionBackend {
     return false;
   }
   static Race RaceFor(const Slot& s) {
-    const auto& o=s.request.phases.Active(s.options,s.phase.phase);
-    Race race{};
-    if (!s.grammar && o.temperature>0 && o.top_k==0 && o.top_p==1 && o.min_p>0 && !o.Penalized()) {
-      // Round outward. The host repeats the exact min-p comparison.
-      race={o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
-    }
-    // Greedy grammar rejection can still request a full projection from the saved hidden row.
-    race.screen=!s.request.top_logprobs && (!o.HostDraw() || race.temperature>0);
-    return race;
+    return screen_cert::BuildRace(s.request.phases.Active(s.options,s.phase.phase),s.request.top_logprobs);
   }
   static MoeRoute RouteFor(const sampling::Phases& phases, sampling::Phase phase, bool router_bias_active = false) {
     const int k = phases.RouteK(phase, kTop, kTop);
@@ -1375,36 +1368,40 @@ class NemoSession final : public ffi::SessionBackend {
   }
   int Draw(Slot& s, int row, const sampling::Options& active) {
     const auto position = s.request.ids.size()+s.progress.completion_tokens;
-    const Packet* p = model_.Candidates(row);
-    if (p && p->count>0 && p->count<=Packet::capacity) {
-      std::vector<sampling::Candidate> candidates;
-      candidates.reserve(p->count);
-      for (int i=0;i<p->count;++i) candidates.push_back({p->items[i].id,p->items[i].value});
-      return sampling::FromCandidates(std::move(candidates),active).KeyedSample(active.seed,position);
-    }
+    if (auto token = screen_cert::TryPacketDraw(model_.Candidates(row),active,s.history,nullptr,position)) return *token;
     return sampling::Draw(model_.Logits(row),active,s.history,position);
   }
   void Emit(Slot& s, Events& out, int row) {
     const auto& active = s.request.phases.Active(s.options,s.phase.phase);
     const auto greedy = model_.Greedy();
+    const bool have_greedy = !greedy.empty() && greedy[row]!=-2;
+    const bool greedy_certified = screen_cert::GreedyCertified(active,s.history,have_greedy ? greedy[row] : -2,have_greedy);
     if (s.grammar) {
       const auto position = s.request.ids.size() + s.progress.completion_tokens;
-      if (active.Penalized() && s.history.Active()) {
-        s.last = ChoosePenalized(*s.grammar,model_.Logits(row),active,s.history,position);
+      const bool penalized = active.Penalized() && s.history.Active();
+      if (greedy_certified) {
+        sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
+        s.last = ChooseGreedy(*s.grammar,greedy[row],[&] {
+          auto lg = model_.Logits(row);
+          std::vector<float> v(lg.begin(),lg.end());
+          if (penalized) s.history.Apply(v,active);
+          return v;
+        });
       } else if (active.temperature > 0) {
-        s.last = ChooseKeyed(*s.grammar,model_.Logits(row),active,active.seed,position);
+        if (auto token = screen_cert::TryPacketDraw(model_.Candidates(row),active,s.history,s.grammar.get(),position)) s.last = *token;
+        else s.last = penalized ? ChoosePenalized(*s.grammar,model_.Logits(row),active,s.history,position)
+                                : ChooseKeyed(*s.grammar,model_.Logits(row),active,active.seed,position);
+      } else if (penalized) {
+        s.last = ChoosePenalized(*s.grammar,model_.Logits(row),active,s.history,position);
       } else {
         int g = -2;
-        if (!greedy.empty() && greedy[row] != -2) {
+        if (have_greedy) {
           sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
           g = greedy[row];
         } else {
           g = sampling::FromLogits(model_.Logits(row),active).KeyedSample(active.seed,position);
         }
-        s.last = ChooseGreedy(*s.grammar,g,[&] {
-          auto lg = model_.Logits(row);
-          return std::vector<float>(lg.begin(),lg.end());
-        });
+        s.last = ChooseGreedy(*s.grammar,g,[&] { auto lg = model_.Logits(row); return std::vector<float>(lg.begin(),lg.end()); });
       }
       if (s.grammar->DeadEnd()) {
         s.dead_end = true;
@@ -1414,7 +1411,7 @@ class NemoSession final : public ffi::SessionBackend {
         out.push_back(std::move(event));
         return;
       }
-    } else if (!active.HostDraw() && !greedy.empty() && greedy[row]!=-2) {
+    } else if (greedy_certified) {
       // Rejected rows never reach this point. Only a committed row can fail the request.
       sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
       s.last = greedy[row];
