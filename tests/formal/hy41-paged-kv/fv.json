@@ -1,0 +1,313 @@
+{
+  "spec": "hy41PagedKv.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "c036c61",
+  "invariants": [
+    "tenantIsolation",
+    "pageConservation",
+    "refcountExact",
+    "noUseAfterFree",
+    "bindingMatchesPageTable",
+    "privatePartialTail",
+    "noUnwrittenCanonicalPage",
+    "checkpointSoundness",
+    "spillAndRetiringSound",
+    "treeAndEvictionSound",
+    "lifoPauseOrderValid"
+  ],
+  "covers": [
+    {
+      "path": "engine/ffi/hy4flash_paged_kv.h",
+      "what": "Hy4FlashPagedStorage (AttachSlot, BindSlotPages, SetSegment, TransferPartialTail, ExtractTurnCheckpoint, RestoreTurnCheckpoint), Hy4FlashPagedKvPolicy, Hy4FlashPagedKvManager (OpenSequence, MakeTailPrivate, CaptureCheckpoint, CaptureTail, MaybeCaptureDecodeCheckpoint, Reload, Find, Restore)"
+    },
+    {
+      "path": "engine/model/hy4flash/kv_pool_layout.h",
+      "what": "EncodeHy4FlashGpuPageId, Hy4FlashOverflowGpuPageId, Hy4FlashPagedKvGeometry"
+    },
+    {
+      "path": "engine/runtime/paged_kv_coordinator.h",
+      "what": "SlotMappedStorage, PagedKvCoordinator (EnsureCapacityForStep, CommitDecodeTokens, AtCeiling, AdmitAndBind, OpenRollback, PauseSequence, ReleaseSequence)"
+    },
+    {
+      "path": "engine/runtime/kv_segment_controller.h",
+      "what": "HostCheckpointStore (StoreGrid, EvictFor, PruneOrphans), KvSegmentController (ExpandIfLow, ShrinkTailSegmentNow, TryFinalizeRetiringSegment, RestoreSpilledPages)"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool.h",
+      "what": "KvPagePool (PlanPrefix, OpenSequence, ForkSequence, MakeTailPrivate, AppendTokens, CanonicalizeCompletedBlocks, AttachGdpCheckpoint, RestoreColdPageAfter, ReleaseSequence, EvictOneColdLeaf, CompleteSpill)"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_segments.h",
+      "what": "BeginShrinkTailSegment, FinalizeShrinkTailSegment, RelocateActivePage, PopLowestFreePage"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_admission.h",
+      "what": "FifoAdmissionController (Submit, TryAdmitFront, CompleteSpill)"
+    },
+    {
+      "path": "engine/runtime/kv_spill_policy.h",
+      "what": "PruneOrphanedOffGridCheckpoints, KvSpillWriter, WaitForAdmissionSpills, PlanSpilledPrefix, CompleteSpills"
+    }
+  ],
+  "checks": [
+    {
+      "name": "core",
+      "why": "Joint Hy4.1 paged KV lifecycle: 2 slots, 1..2 segments, 2 tenants, 2 policies, bypass/refresh/auto, images straddling block 0/1, exact mode, grid and tail checkpoints, fork, decode, spill, shrink, and restore-failure rollback.",
+      "expect": "pass"
+    },
+    {
+      "name": "admit-wait",
+      "why": "WaitForAdmissionSpills with a queued FIFO request and pending SSD spills: verifies Finding H1 fix prevents restoring grid or off-grid checkpoints over evicted/uninitialized pages.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"admit-wait\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "admit-partial",
+      "why": "2-block prefix B0 -> B1 where slot 0 pins B0 active while B1 is evicted during WaitForAdmissionSpills: verifies R1 H1b fix truncates partial plans to 0 and keeps unmatched admits private.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"admit-partial\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "lifo-cap",
+      "why": "3 slots on a 2-page pool with shared/forked prefixes and OOM expand ceiling: verifies Finding H2 fix prevents useless peer pauses when a sequence exceeds MaxTotalPages.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"lifo-cap\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "faults",
+      "why": "Spill read failures, shrink bind upload failures + retries, segment free failures, and segment table upload failures: verifies Finding H3 and H3b fixes keep host/device tables coherent.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"faults\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "spill-reload",
+      "why": "SSD spill, .kvp and .gdp corruption bitflips, fail-closed deletion, reload of grid and off-grid-tail prefixes across image-straddling blocks, and refresh checkpoint upgrades.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"spill-reload\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "ckpt-cap",
+      "why": "Tight HostCheckpointStore budget with mixed grid and off-grid captures, refresh, protected_off reload, and orphan pruning.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"ckpt-cap\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "defect-h1-admit-stale-match",
+      "base": "admit-wait",
+      "why": "Finding H1 on e031e31: AdmitAndBind uses stale plan and ignores AdmitResult::matched_prefix_pages after WaitForAdmissionSpills, restoring a tail checkpoint over another tenant's uninitialized page.",
+      "replace": [
+        { "from": "pure val FIX_ADMIT_MATCH_CHECK = true", "to": "pure val FIX_ADMIT_MATCH_CHECK = false" },
+        { "from": "pure val FIX_ADMIT_PRIVATE_UNMATCHED = true", "to": "pure val FIX_ADMIT_PRIVATE_UNMATCHED = false" }
+      ],
+      "expect": { "violates": "tenantIsolation" }
+    },
+    {
+      "name": "defect-h1b-partial-prefix-shared",
+      "base": "admit-partial",
+      "why": "R1 Finding H1: after partial eviction of B1 while slot 0 pins B0 active, resetting matched = 0 after OpenSequence leaves shared canonical B0 bound with writtenTokens = 0.",
+      "replace": [
+        { "from": "pure val FIX_ADMIT_PRIVATE_UNMATCHED = true", "to": "pure val FIX_ADMIT_PRIVATE_UNMATCHED = false" }
+      ],
+      "expect": { "violates": "noUnwrittenCanonicalPage" }
+    },
+    {
+      "name": "defect-h2-lifo-useless-pause",
+      "base": "lifo-cap",
+      "why": "Finding H2 on e031e31: EnsureCapacityForStep and CommitDecodeTokens call AtCeiling without checking final_pages > MaxTotalPages(), pausing peers uselessly.",
+      "replace": [
+        { "from": "pure val FIX_LIFO_MAX_POOL_CAP = true", "to": "pure val FIX_LIFO_MAX_POOL_CAP = false" }
+      ],
+      "expect": { "violates": "lifoPauseOrderValid" }
+    },
+    {
+      "name": "defect-h3-bind-diff-poison",
+      "base": "faults",
+      "why": "Finding H3 on e031e31: BindSlotPages mutates b.gpu_ids before Upload, poisoning the diff cache on failure so retry skips upload and leaves device page table stale.",
+      "replace": [
+        { "from": "pure val FIX_BIND_ATOMIC_DIFF = true", "to": "pure val FIX_BIND_ATOMIC_DIFF = false" }
+      ],
+      "expect": { "violates": "bindingMatchesPageTable" }
+    },
+    {
+      "name": "defect-h3b-set-segment-poison",
+      "base": "faults",
+      "why": "Finding H3b on e031e31: SetSegment mutates host_ table pointers before Upload(tables_, ...), causing HasSegment(id) to disagree with storage on failure.",
+      "replace": [
+        { "from": "pure val FIX_SET_SEGMENT_ATOMIC = true", "to": "pure val FIX_SET_SEGMENT_ATOMIC = false" }
+      ],
+      "expect": { "violates": "pageConservation" }
+    },
+    {
+      "name": "mutant-drop-tenant-check",
+      "base": "core",
+      "mirrors": "kv_page_pool.h:222 and hy4flash_paged_kv.h:442 omit tenant from block lookup key",
+      "replace": [
+        { "from": "if (n.alive and n.key == key and n.parent == parentId) nid else -1", "to": "if (n.alive and n.key.depth == key.depth and n.key.tag == key.tag and n.key.imgTag == key.imgTag and n.parent == parentId) nid else -1" }
+      ],
+      "expect": { "violates": "tenantIsolation" }
+    },
+    {
+      "name": "mutant-drop-policy-in-tenant",
+      "base": "core",
+      "mirrors": "hy4flash_paged_kv.h:443 omits policy string from PolicyTenant hash",
+      "replace": [
+        { "from": "baseTenant * 4 + policy * 2 + (if (exactMode) 1 else 0)", "to": "baseTenant * 4 + (if (exactMode) 1 else 0)" }
+      ],
+      "expect": { "violates": "tenantIsolation" }
+    },
+    {
+      "name": "mutant-drop-alloc-seg-sync",
+      "base": "faults",
+      "mirrors": "kv_segment_controller.h:395 expands pool without allocating storage segment",
+      "replace": [
+        { "from": "storageSegs: s.storageSegs.union(Set(newSeg)),", "to": "storageSegs: s.storageSegs," }
+      ],
+      "expect": { "violates": "pageConservation" }
+    },
+    {
+      "name": "mutant-fork-drop-ref-inc",
+      "base": "lifo-cap",
+      "mirrors": "kv_page_pool.h:436 ForkSequence omits active_ref increment",
+      "replace": [
+        { "from": "val c1 = { ...cur, pages: cur.pages.set(pid, { ...p, ref: p.ref + 1 }) }", "to": "val c1 = cur" }
+      ],
+      "expect": { "violates": "refcountExact" }
+    },
+    {
+      "name": "mutant-shrink-skip-rebind",
+      "base": "faults",
+      "mirrors": "kv_segment_controller.h:460 omits RebindSequences after active page relocation",
+      "replace": [
+        { "from": "val br = bindSlotPages(ba.st, slIdx, ba.st.slots.get(slIdx).pageIds, injectBindFail)", "to": "val br = { st: ba.st, threw: false }" }
+      ],
+      "expect": { "violates": "noUseAfterFree" }
+    },
+    {
+      "name": "mutant-decode-skip-rebind",
+      "base": "lifo-cap",
+      "mirrors": "paged_kv_coordinator.h:271 omits BindSlotPages when decode allocates a new page",
+      "replace": [
+        { "from": "if (finalPages != prevPages) bindSlotPages(sCanon, slot, sCanon.slots.get(slot).pageIds, false).st", "to": "if (false and finalPages != prevPages) bindSlotPages(sCanon, slot, sCanon.slots.get(slot).pageIds, false).st" }
+      ],
+      "expect": { "violates": "bindingMatchesPageTable" }
+    },
+    {
+      "name": "mutant-decode-skip-make-tail-private",
+      "base": "core",
+      "mirrors": "hy4flash_paged_kv.h:378 skips MakeTailPrivate before decode writes a forked partial tail",
+      "replace": [
+        { "from": "if (tailShared) {\n            val allocCow = allocateUrgentPages(capRes.st, 1)", "to": "if (false and tailShared) {\n            val allocCow = allocateUrgentPages(capRes.st, 1)" }
+      ],
+      "expect": { "violates": "privatePartialTail" }
+    },
+    {
+      "name": "mutant-canon-unwritten-blocks",
+      "base": "core",
+      "mirrors": "paged_kv_coordinator.h:163 canonicalizes tokenCount / 64 instead of WrittenTokens / 64",
+      "replace": [
+        { "from": "val limit = minInt(minInt(sl0.tokenCount / PAGE_TOKENS, sl0.writtenTokens / PAGE_TOKENS), maxBlocks)", "to": "val limit = minInt(sl0.tokenCount / PAGE_TOKENS, maxBlocks)" }
+      ],
+      "expect": { "violates": "noUnwrittenCanonicalPage" }
+    },
+    {
+      "name": "mutant-drop-image-safe-guard",
+      "base": "spill-reload",
+      "mirrors": "hy4flash_paged_kv.h:398 omits !prefix.Safe(n) in CaptureCheckpoint",
+      "replace": [
+        { "from": "if (exactBlocked or not(safePos) or not(histOk) or not(parentCanonical))", "to": "if (exactBlocked or not(histOk) or not(parentCanonical))" }
+      ],
+      "expect": { "violates": "checkpointSoundness" }
+    },
+    {
+      "name": "mutant-drop-ckpt-budget-evict",
+      "base": "ckpt-cap",
+      "mirrors": "kv_segment_controller.h:179 omits EvictFor in HostCheckpointStore::StoreGrid",
+      "replace": [
+        { "from": "val s1 = evictFor(s0, GRID_BYTES, budget, true, protectedTailId)", "to": "val s1 = s0" }
+      ],
+      "expect": { "violates": "checkpointSoundness" }
+    },
+    {
+      "name": "mutant-spill-read-fail-leaks-page",
+      "base": "faults",
+      "mirrors": "kv_spill_policy.h:119 omits pool.CompleteSpill(page_id, false) when ExtractKvPage throws",
+      "replace": [
+        { "from": "val sBack = transitionToFree(sCount, ev.pid)", "to": "val sBack = sCount" }
+      ],
+      "expect": { "violates": "spillAndRetiringSound" }
+    },
+    {
+      "name": "mutant-drop-child-detach",
+      "base": "spill-reload",
+      "mirrors": "kv_page_pool.h:1285 omits parent.children removal in DetachColdLeafNode",
+      "replace": [
+        { "from": "children: pn.children.exclude(Set(nid))", "to": "children: pn.children" }
+      ],
+      "expect": { "violates": "treeAndEvictionSound" }
+    },
+    {
+      "name": "mutant-lifo-pick-oldest",
+      "base": "lifo-cap",
+      "mirrors": "kv_page_pool.h:846 NewestActiveSequence picks oldest admit_order instead of newest",
+      "replace": [
+        { "from": "else if (best < 0 or s.slots.get(i).admitOrder > s.slots.get(best).admitOrder) i", "to": "else if (best < 0 or s.slots.get(i).admitOrder < s.slots.get(best).admitOrder) i" }
+      ],
+      "expect": { "violates": "lifoPauseOrderValid" }
+    },
+    {
+      "name": "mutant-corrupt-kvp-accepted",
+      "base": "spill-reload",
+      "mirrors": "kv_spill_io.h:849 TryReloadPage skips SHA-256 integrity check and restores corrupt page",
+      "replace": [
+        { "from": "if (dp.corrupt) {\n              // TryReloadPage SHA-256 mismatch:", "to": "if (false and dp.corrupt) {\n              // TryReloadPage SHA-256 mismatch:" }
+      ],
+      "expect": { "violates": "noUnwrittenCanonicalPage" }
+    },
+    {
+      "name": "traces-base",
+      "why": "Joint configuration with witness tracking enabled for generating 150 random + 15 witness conformance traces.",
+      "replace": [
+        { "from": "pure val MAX_OPENS_OVR = 0", "to": "pure val MAX_OPENS_OVR = 5" },
+        { "from": "pure val MAX_DECODE_OVR = 0", "to": "pure val MAX_DECODE_OVR = 4" },
+        { "from": "pure val TRACK_WITNESSES = false", "to": "pure val TRACK_WITNESSES = true" }
+      ],
+      "expect": { "violates": "witnessRestoredGrid" }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "traces.itf.jsonl.gz",
+    "n": 150,
+    "steps": 35,
+    "seed": "0x4148",
+    "witnesses": [
+      "witnessRestoredGrid",
+      "witnessRestoredTail",
+      "witnessCapturedTail",
+      "witnessCapturedRefresh",
+      "witnessCkptRefusedUnsafe",
+      "witnessDedupCanon",
+      "witnessDecodeCrossedPage",
+      "witnessForked",
+      "witnessOpenRollback",
+      "witnessSpillAndReload",
+      "witnessReloadedGridCkpt",
+      "witnessCorruptKvp",
+      "witnessCorruptGdp",
+      "witnessShrinkReloc",
+      "witnessLifoPaused"
+    ]
+  }
+}

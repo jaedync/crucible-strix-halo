@@ -135,6 +135,7 @@ struct Kv : PagedKvCoordinator<TestPolicy<BindOnGrowthOnly>> {
   using Base::CheapClock;
   using Base::Checkpoints;
   using Base::NowClock;
+  using Base::SetAdmissionWaitBudgetForTest;
   // Opens a cold sequence and marks its prompt as written, as a finished prefill does.
   bool Open(int slot, uint64_t seq, const std::vector<int>& prompt) {
     std::string error;
@@ -688,9 +689,10 @@ void TestAdmitRollsBack() {
   } catch (const std::runtime_error&) {
   }
   assert(storage.bound[1].empty() && kv.Pool().ActiveSequenceCount() == 1 && kv.SequenceAdmitOrder(2) == 0);
-  // The slot is free again. A lost checkpoint admits the sequence with no matched tokens.
+  // The slot is free again. A lost checkpoint admits the sequence with no matched tokens and private pages.
   assert(kv.AdmitAndBind(1, 2, 2, kLocalTenant, prompt, {}, matched, error, [] { return false; }));
   assert(matched == 0 && kv.WrittenTokens(2) == 0);
+  assert(kv.PageSpan(2)[0] != kv.PageSpan(1)[0] && !kv.Pool().SequenceBlockKey(2, 0).has_value());
 
   // Refusals name the reason and leave no state.
   matched = 0;
@@ -768,6 +770,170 @@ void FuzzCoordinator(uint32_t seed) {
   assert(pauses > 50 && expands > 10 && shared > 50);
 }
 
+void TestMaxPoolCeilingSkipsPeerPause() {
+  // A sequence that exceeds MaxTotalPages() returns SingleSessionCeiling without pausing peers.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(4, 1, 1, 2));
+  assert(kv.Open(0, 1, Tokens(192, 1)));
+  assert(kv.Open(1, 2, Tokens(64, 2)));
+  std::vector<uint64_t> paused;
+  const auto record = [&](uint64_t v) { paused.push_back(v); };
+  assert(kv.EnsureCapacityForStep(1, 65, true, record) == PagedCommitOutcome::SingleSessionCeiling);
+  assert(paused.empty() && kv.IsSequenceActive(2));
+  kv.ReleaseSequence(1, 2, false);
+  kv.ReleaseSequence(0, 1, false);
+
+  // While the pool can still grow later, OOM pauses the newest slot instead of ending it.
+  Storage storage2 = WithSegments(1);
+  Kv<> kv2(storage2, Config(2, 1, 2, 2));
+  storage2.oom = true;
+  assert(kv2.Open(0, 1, Tokens(64, 1)));
+  assert(kv2.Open(1, 2, Tokens(64, 2)));
+  assert(kv2.Pool().AllocatedSegments() == 1);
+  assert(kv2.EnsureCapacityForStep(2, 1, true, record) == PagedCommitOutcome::SelfPaused);
+  assert((paused == std::vector<uint64_t>{2}) && kv2.IsSequenceActive(1));
+  kv2.ReleaseSequence(0, 1, false);
+  kv2.Pool().CheckInvariants();
+}
+
+void TestRestoreFalseTightPoolRefusesCleanly() {
+  // Pool has 3 pages: slot 0 holds 2 pages (B0 canonical + private B1). Slot 1 opens 2 pages matching B0
+  // (needs 1 new page, fits). restore_checkpoint() returns false, and reopening unmatched needs 2 private pages
+  // (2 + 2 = 4 > 3), so AdmitAndBind must release seq 2, detach slot 1, and return kv_pool_busy.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(3, 1, 1, 2));
+  const auto prompt = Tokens(128, 11);
+  assert(kv.Open(0, 1, prompt));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  size_t matched = 64;
+  std::string error;
+  assert(!kv.AdmitAndBind(1, 2, 2, kLocalTenant, prompt, {}, matched, error, [] { return false; }));
+  assert(error.find("kv_pool_busy") != std::string::npos);
+  assert(!kv.IsSequenceActive(2) && storage.bound[1].empty());
+  assert(kv.IsSequenceActive(1) && kv.Pool().SequenceBlockKey(1, 0).has_value());
+  kv.ReleaseSequence(0, 1, false);
+  kv.Pool().CheckInvariants();
+}
+
+void TestPartialPrefixEvictionOpensPrivate() {
+  // 2-block prefix B0 -> B1: slot 0 pins B0 active; B1 is cold protected; 4 Tenant-2 pages spill while
+  // a 2-page Tenant-2 request waits in FIFO. When spill 1 completes, TryAdmitFront evicts B1 while B0 stays
+  // active on slot 0. AdmitAndBind must drop matched to 0 and allocate private pages (not share B0).
+  const auto dir = std::filesystem::temp_directory_path() / "crucible_coord_partial_evict_test";
+  std::filesystem::remove_all(dir);
+  Storage storage = WithSegments(1);
+  auto cfg = Config(6, 1, 1, 4);
+  cfg.state_dir = dir.string();
+  cfg.spill_identity = "coord-partial-evict-v1";
+  cfg.state_disk_write_delay_ms = 30;
+  Kv<> kv(storage, cfg);
+
+  const auto b0_toks = Tokens(64, 1);
+  auto b01_toks = b0_toks;
+  const auto b1_part = Tokens(64, 2);
+  b01_toks.insert(b01_toks.end(), b1_part.begin(), b1_part.end());
+  auto p_toks = b01_toks;
+  p_toks.push_back(999);
+  p_toks.push_back(1000);  // 130 tokens = 3 pages
+
+  // Slot 0 pins B0 active throughout.
+  assert(kv.Open(0, 1, b0_toks));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  const int32_t slot0_b0_page = kv.PageSpan(1)[0];
+
+  // Slot 1 creates B1 under B0, promotes B1 to Protected, then pauses.
+  assert(kv.Open(1, 2, b01_toks));
+  kv.CanonicalizeCompletedBlocks(1, 2, 2);
+  kv.PauseSequence(1, 2, true);
+  size_t m_prom = 128;
+  std::string err;
+  assert(kv.AdmitAndBind(1, 3, 3, kLocalTenant, b01_toks, {}, m_prom, err, [] { return true; }));
+  kv.PauseSequence(1, 3, true);
+
+  // Tenant 2 fills the remaining 4 pages and spills them.
+  auto t2 = kLocalTenant;
+  t2[0] ^= 0x55;
+  size_t m_t2 = 0;
+  assert(kv.AdmitAndBind(1, 4, 4, t2, Tokens(256, 7), {}, m_t2, err, [] { return false; }));
+  kv.MarkWrittenTokens(4, 256);
+  kv.CanonicalizeCompletedBlocks(1, 4, 4);
+  kv.PauseSequence(1, 4, true);
+  assert(kv.SpillColdPages(4) == 4);
+  assert(kv.Pool().Counts().spilling_pages == 4 && kv.Pool().Counts().cold_cached_pages == 1);
+
+  SequenceRequest queued;
+  queued.request_id = 50;
+  queued.tenant = t2;
+  queued.prompt_tokens = Tokens(128, 8);
+  assert(kv.Admission().Submit(queued, kv.NowClock()).status == AdmitStatus::Queued);
+
+  size_t matched = 128;
+  assert(kv.AdmitAndBind(1, 10, 10, kLocalTenant, p_toks, {}, matched, err, [] { return true; }));
+  assert(matched == 0 && kv.WrittenTokens(10) == 0);
+  assert(kv.PageSpan(10)[0] != slot0_b0_page);
+  assert(!kv.Pool().SequenceBlockKey(10, 0).has_value());
+
+  kv.ReleaseSequence(1, 10, false);
+  if (kv.Pool().HasSequence(50)) kv.Pool().ReleaseSequence(50, false);
+  kv.ReleaseSequence(0, 1, false);
+  kv.FlushSpills();
+  kv.Pool().CheckInvariants();
+  std::filesystem::remove_all(dir);
+}
+
+void TestAdmissionWaitTotalDeadline() {
+  // Verifies M1: the while loop around WaitForAdmissionSpills shares one steady_clock deadline across
+  // drained completions instead of resetting the wait budget on every iteration.
+  // Setup: 4-page pool, 1 protected cold page (B0), 3 spilling pages (50 ms delay each = 150 ms total),
+  // 2-page queued FIFO request, and 115 ms total admission budget.
+  // Spill 1 (~50 ms) admits FIFO req (evicting B0); spill 2 (~100 ms) satisfies stale plan (new_pages_needed=1)
+  // so iteration 1 returns true; iteration 2 recomputes plan (new_pages_needed=2) and needs spill 3 (~150 ms).
+  // With one shared 115 ms deadline, iteration 2 times out cleanly; a reset deadline would wait to 150 ms and succeed.
+  const auto dir = std::filesystem::temp_directory_path() / "crucible_coord_deadline_test";
+  std::filesystem::remove_all(dir);
+  Storage storage = WithSegments(1);
+  auto cfg = Config(4, 1, 1, 3);
+  cfg.state_dir = dir.string();
+  cfg.spill_identity = "coord-deadline-v1";
+  cfg.state_disk_write_delay_ms = 100;
+  Kv<> kv(storage, cfg);
+  kv.SetAdmissionWaitBudgetForTest(std::chrono::milliseconds(250));
+
+  const auto p = Tokens(67, 1);
+  assert(kv.Open(0, 1, p));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  kv.PauseSequence(0, 1, true);
+  size_t mp = 64;
+  std::string err;
+  assert(kv.AdmitAndBind(0, 2, 2, kLocalTenant, p, {}, mp, err, [] { return true; }));
+  kv.PauseSequence(0, 2, true);
+
+  auto t2 = kLocalTenant;
+  t2[0] ^= 0x55;
+  size_t m2 = 0;
+  assert(kv.AdmitAndBind(0, 3, 3, t2, Tokens(192, 9), {}, m2, err, [] { return false; }));
+  kv.MarkWrittenTokens(3, 192);
+  kv.CanonicalizeCompletedBlocks(0, 3, 3);
+  kv.PauseSequence(0, 3, true);
+  assert(kv.SpillColdPages(3) == 3);
+
+  SequenceRequest queued;
+  queued.request_id = 50;
+  queued.tenant = t2;
+  queued.prompt_tokens = Tokens(128, 7);
+  assert(kv.Admission().Submit(queued, kv.NowClock()).status == AdmitStatus::Queued);
+
+  size_t matched = 64;
+  const bool ok = kv.AdmitAndBind(1, 10, 10, kLocalTenant, p, {}, matched, err, [] { return true; });
+  assert(!ok && err.find("kv_pool_busy") != std::string::npos);
+  assert(!kv.IsSequenceActive(10) && storage.bound[1].empty());
+
+  if (kv.Pool().HasSequence(50)) kv.Pool().ReleaseSequence(50, false);
+  kv.FlushSpills();
+  kv.Pool().CheckInvariants();
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -794,6 +960,10 @@ int main() {
   TestLateCloseKeepsNextOwner();
   TestDiscardDropsOrphanedCheckpoint();
   TestAdmitRollsBack();
+  TestMaxPoolCeilingSkipsPeerPause();
+  TestRestoreFalseTightPoolRefusesCleanly();
+  TestPartialPrefixEvictionOpensPrivate();
+  TestAdmissionWaitTotalDeadline();
   for (uint32_t seed = 1; seed <= 4; ++seed) {
     FuzzCoordinator<false>(seed);
     FuzzCoordinator<true>(seed);

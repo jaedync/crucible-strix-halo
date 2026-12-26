@@ -178,16 +178,16 @@ struct KvSpillWriter {
   }
 };
 
+inline constexpr auto kAdmissionSpillWait = std::chrono::seconds(1);
+
 // A busy open can defer the FIFO head until another session finishes. If spills alone
 // can supply the missing pages, drain those completions instead of waiting for unrelated
 // writes or preempting an active decoder. The controller must recheck the prefix after I/O.
 template<class Drain>
 bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store,
-                            const PrefixPlan& plan, Drain drain) {
+                            const PrefixPlan& plan, Drain drain,
+                            std::chrono::steady_clock::time_point deadline) {
   if (pool.CanAdmitPlan(plan) || !pool.Counts().spilling_pages) return false;
-  // Bound the whole admission, not each write. A stalled SSD must not stop active decoders.
-  constexpr auto kAdmissionWait = std::chrono::seconds(1);
-  const auto deadline = std::chrono::steady_clock::now() + kAdmissionWait;
   bool drained = false;
   while (!pool.CanAdmitPlan(plan)) {
     const auto counts = pool.Counts();
@@ -196,11 +196,19 @@ bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store
     const uint64_t capacity = pool.HasRetiringSegment() ? pool.MaxTotalPages() : counts.total_pages;
     const uint64_t required = uint64_t(plan.new_pages_needed) + plan.cold_matched_pages;
     if (!counts.spilling_pages || capacity - counts.active_unique_pages < required ||
-        !store.WaitForCompletion(deadline)) break;
+        std::chrono::steady_clock::now() >= deadline || !store.WaitForCompletion(deadline)) break;
     drain();
     drained = true;
   }
   return drained;
+}
+
+template<class Drain>
+bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store,
+                            const PrefixPlan& plan, Drain drain) {
+  // Bound the whole admission, not each write. A stalled SSD must not stop active decoders.
+  return WaitForAdmissionSpills(pool, store, plan, std::move(drain),
+                                std::chrono::steady_clock::now() + kAdmissionSpillWait);
 }
 
 // Gives each finished write back to the pool. The ledger then raises the daily count to the count of all engines on the
