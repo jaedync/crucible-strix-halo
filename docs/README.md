@@ -17,6 +17,7 @@ These documents are part of the public source tree.
 | [DEEPSEEK_V41_DESIGN.md](DEEPSEEK_V41_DESIGN.md) | DeepSeek-V4.1-Flash standalone plugin architecture, EXL3 K-bit coverage, UMA budget, and release bundling |
 | [DEEPSEEK_V41_VISION.md](DEEPSEEK_V41_VISION.md) | DeepSeek-V4.1-Flash 32-layer vision tower, 3x3 aligner, and image-aware prefix caching |
 | [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) | NemoChonk-Nano-95B-A7B-Preview tensor layout, text and vision inference contract, structured output, and `Q8_G64` / `CRUCIBLE_EXACT=1` execution modes |
+| [HY4_FLASH_DESIGN.md](HY4_FLASH_DESIGN.md) | Hy4.1-flash EXL3 plugin architecture, NVMe Engram streaming, DFly2-LC speculative decoding, and UMA budget |
 | [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md) | Unified dynamic 64-token paged KV pool, dynamic GPU segments, LIFO pause/resume, SSD spill budget, and `GET /v1/crucible/kv-pool` telemetry |
 | [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
 | [DESIGN.md](DESIGN.md) | Seven engine-wide design principles: uniform policy, fail-closed boundaries, exactness, and execution-mode cache isolation |

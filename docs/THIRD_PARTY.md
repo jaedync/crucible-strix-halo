@@ -85,6 +85,7 @@ Do not redistribute checkpoint shards under the engine's license.
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | **Apache-2.0** |
 | NemoChonk-Nano-95B-A7B-Preview | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | **Mistral 5 Ecosystem Open-Weight License** |
 | Muse-Glimmer-1.5-30B | `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw`, `Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` (upstream `meta-models/Muse-Glimmer-1.5-30B-assistant`) | **Apache-2.0** |
+| Hy4.1-flash | `Honkware/Hy4.1-flash-exl3-4.0bpw`, `Xylolabs/Hy4.1-flash-EXL3-4.0bpw` (upstream `tencent/Hy4.1-flash`) | **Tencent HY License** |
 
 ### Qwen4-35B-A3B
 
@@ -171,3 +172,9 @@ that upstream revision for parity testing.
 
 NemoChonk-Nano-95B-A7B-Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, checked revision `9cd610c3f4de49ebdaed5ca745acee74757713d6` on 2026-12-17) is released under the **Mistral 5 Ecosystem Open-Weight License**.
 Download the upstream repository and read its `LICENSE` terms before commercial use or redistribution.
+
+### Hy4.1-flash
+
+Hy4.1-flash (`tencent/Hy4.1-flash`, checked revision `e08355106a4203e212bc512c809912a28d2509ff`) uses the **Tencent HY License**.
+The EXL3 packs (`Honkware/Hy4.1-flash-exl3-4.0bpw` revision `6525742a91e7f4dbb92d7736f004e955168ff588` and `Xylolabs/Hy4.1-flash-EXL3-4.0bpw` revision `2f9d4a70184917b98347e1ec5758c58960aad60b`, checked on 2026-12-26) inherit the same license.
+Download the upstream repository and read its license terms before commercial use or redistribution.
