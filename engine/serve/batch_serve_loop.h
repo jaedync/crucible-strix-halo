@@ -83,6 +83,7 @@ inline std::string BatchEventLine(const BatchEvent& event) {
       scores += (i ? "," : ",\"logprobs\":[") + ("[" + std::to_string(event.logprobs[i].id) + "," + value + "]");
     }
     if (!scores.empty()) scores += "]";
+    if (event.tok_conf) scores += ServeText(",\"tok_conf\":%.17g", *event.tok_conf);
     return ServeText("{\"event\":\"token\",\"request_id\":%llu,\"slot_generation\":%llu,\"id\":%d%s%s}",
                      id, generation, *event.token, BatchStepDraftFields(event).c_str(), scores.c_str());
   } else if (event.done) {
@@ -105,7 +106,8 @@ inline std::string BatchEventLine(const BatchEvent& event) {
   } else {
     // Only image requests add the slice count, so text opened lines stay byte-identical.
     return ServeText("{\"event\":\"opened\",\"request_id\":%llu,\"slot_generation\":%llu,\"slot_context\":%d,"
-                     "\"cached_tokens\":%zu%s}", id, generation, event.slot_context, event.cached_tokens,
+                     "\"cached_tokens\":%zu%s%s}", id, generation, event.slot_context, event.cached_tokens,
+                     event.forked ? ",\"forked\":true" : "",
                      event.vision_slices ? (",\"vision_slices\":" + std::to_string(*event.vision_slices)).c_str() : "");
   }
 }
@@ -118,6 +120,7 @@ struct BatchReadyFields {
   std::string model;          // ReadyModelJson()
   bool state_disk = false, ablate_request = false, prefill_batch = false, kv_pool = false;
   bool append = false;  // a request may pause (pause_at), and its slot takes the append op
+  bool fork_route_jitter = false, confidence = false;
   bool fork = false;    // an open may name a donor (fork_from) whose prompt state it shares
   int prefill_batch_rows = 0;
   std::string loop;           // the loop request fields, or empty
@@ -139,7 +142,9 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
                    prefill_batch_fields.c_str(),
                    f.kv_pool ? ",\"kv_pool\":true,\"kv_pool_release\":true,\"cache_breakpoints\":true" : "",
-                   f.loop.c_str(), f.constraint.c_str(), f.output_sampling.c_str(),
+                   f.loop.c_str(), f.constraint.c_str(),
+                   (f.output_sampling + (f.fork && f.fork_route_jitter ? R"(,"fork_route_jitter":true)" : "") +
+                    (f.confidence ? R"(,"confidence":1)" : "")).c_str(),
                    f.fit.empty() ? "" : (",\"fit\":" + f.fit).c_str());
 }
 

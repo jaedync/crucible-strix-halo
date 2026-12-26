@@ -16,6 +16,7 @@
 #include "serve_line.h"
 #include "state_stop.h"
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 
@@ -205,8 +206,18 @@ class BatchedServeLoop {
 
   void LoadEngine(const std::string& checkpoint, const crucible::BatchedServeSettings& settings, const Layout& layout,
                   const crucible::LmHeadLoraHost* lora_host) {
+#ifdef QWEN4_MODEL_TARGET
+    const char* setting = crucible::SwitchText("CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF");
+    if (setting && *setting && layout.paged && settings.pd.role.empty() && !crucible::NumericsExact()) {
+      double high = 0;
+      const char* end = setting + std::strlen(setting);
+      const auto parsed = std::from_chars(setting, end, high);
+      if (parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(high) && high > 0)
+        scores_ = std::make_unique<crucible::DeepConfReadout>();
+    }
+#endif
     engine_ = std::make_unique<Engine>(checkpoint, layout.context, settings.prefill_rows, layout.mtp_rows,
-                                       /*phase_routing=*/true, /*paged_kv=*/layout.paged);
+                                       /*phase_routing=*/true, /*paged_kv=*/layout.paged, scores_.get());
     if (lora_host) engine_->LoadLmHeadLora(*lora_host);
     if (settings.vision) engine_->EnableVision(checkpoint);
     if (settings.dflash.empty()) return;
@@ -381,6 +392,10 @@ class BatchedServeLoop {
     ready.append = settings.pd.role.empty() && !crucible::NumericsExact();
     // The fork shares the pages of the pool. It copies the state that a cold prefill leaves, so exact mode takes it too.
     ready.fork = session_->UnifiedKvPoolOn() && settings.pd.role.empty();
+#ifdef QWEN4_MODEL_TARGET
+    ready.fork_route_jitter = ready.fork;
+    ready.confidence = ready.fork && engine.ServeConfidenceReady();
+#endif
     if (engine.LoopRequests()) {
       ready.loop = ",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses());
       if (engine.LoopPassBanks() > 0) ready.loop += ",\"loop_pass_banks\":" + std::to_string(engine.LoopPassBanks());
@@ -393,6 +408,7 @@ class BatchedServeLoop {
   }
 
   crucible::BatchServeOutput& out_;
+  std::unique_ptr<crucible::DeepConfReadout> scores_;
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<crucible::BatchSession<Engine>> session_;
   std::unique_ptr<BatchPrefixCache> cache_;

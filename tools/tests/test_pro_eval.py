@@ -100,6 +100,32 @@ class ProEvalTest(unittest.TestCase):
             self.assertEqual(report["overall"]["sample_counts"], {12: 2})
             self.assertEqual(report["domains"]["mcq"]["over_oracle_pp"], 100)
 
+    def test_locked_rounds_and_fork_receipts(self):
+        tasks = [dict(kind=kind, id=str(i)) for i in range(20) for kind in pro.DOMAINS]
+        self.assertEqual(pro.locked_prefix(tasks, 2), tasks[:6])
+        for size in (0, 21, True):
+            with self.assertRaises(ValueError):
+                pro.locked_prefix(tasks, size)
+        with self.assertRaises(ValueError):
+            pro.locked_prefix(tasks[1:], 2)
+        branch = dict(content="B", finish_reason="stop", min_win_conf=4.5, forked=True,
+                      think_moe_top_k=14, prompt_tokens=200, completion_tokens=120)
+        self.assertEqual(pro.candidate(branch), branch)
+        for key, bad in (("forked", 1), ("think_moe_top_k", 11), ("prompt_tokens", -1), ("completion_tokens", None)):
+            with self.assertRaises(ValueError):
+                pro.candidate({**branch, key: bad})
+
+    def test_paired_budget_is_locked_for_both_arms(self):
+        task = dict(id="test", kind="closed", prompt="Synthetic")
+        config = dict(model="base", width=4, hard60=pro.HARD60, seed=42, max_tokens=512)
+        trial = dict(content="B", finish_reason="stop", min_win_conf=3.0)
+        usage = dict(prompt_tokens=1, completion_tokens=2, total_tokens=3, crucible_metrics=dict(pro_branches=[trial] * 4))
+        raw = [dict(usage=usage, choices=[dict(message=dict(content="A"), finish_reason="stop")])]
+        for arm in ("pro", "solo"):
+            with patch.object(pro.client, "exchange", return_value=(raw, None, 1.0)) as call:
+                pro.collect("unused", task, config, arm, 5)
+                self.assertEqual(call.call_args.args[1]["max_tokens"], 512)
+
     def test_invalid_measurements_cannot_enter_the_oracle(self):
         for invalid in (None, True, -1, 0, float("nan"), float("inf")):
             with self.assertRaises(ValueError):

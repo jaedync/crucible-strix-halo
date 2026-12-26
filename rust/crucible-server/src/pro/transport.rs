@@ -24,6 +24,10 @@ impl Usage {
                 "content" => sample.answer.as_str(),
                 "finish_reason" => if sample.capped { "length" } else { "stop" },
                 "min_win_conf" => sample.confidence,
+                "forked" => sample.forked,
+                "think_moe_top_k" => sample.route,
+                "prompt_tokens" => sample.prompt_tokens as i64,
+                "completion_tokens" => sample.ids.len() as i64,
             }));
         }
     }

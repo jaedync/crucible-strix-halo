@@ -1171,7 +1171,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   last_prefill_h_fp16_ = h_fp16;
   // Run final head from last span down to 0 so logits_[0..kVocab) stays intact when copied to slot i > 0.
   bool any_predict = false;
-  auto* scores = confidence_ ? confidence_->Begin(int(spans.size())) : nullptr;
+  auto* scores = confidence_ ? confidence_->BeginPrefill(int(spans.size())) : nullptr;
   for (int i = int(spans.size()) - 1; i >= 0; --i) {
     if (!spans[i].predict) continue;
     any_predict = true;

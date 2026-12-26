@@ -235,6 +235,19 @@ fn a_stop_string_does_not_match_the_close_text() {
     }
 }
 
+#[test]
+fn ordinary_choices_keep_the_configured_guard_on_a_pro_host() {
+    let seen = Submissions::default();
+    let turns = [thought("qwen4", 900, true), turn(&["Brief.", "</think>", "Other.", EOS], "stop"), answer("qwen4")];
+    let mut jobs = engine("qwen4", &turns, &seen);
+    jobs.streams = 2;
+    jobs.pro = Some(dict! {"fork" => true, "fork_route_jitter" => true, "confidence" => 1i64});
+    let opt = ServiceOptions { thinking_loop_guard: false, thinking_answer_room: Some(0), ..defaults() };
+    let trace = serve(CHAT, &request(CHAT, 900, false, r#","n":2"#), opt, jobs);
+    assert!(trace.logs.iter().all(|line| !line.starts_with("crucible_thinking_loop_guard ")));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
 /// One choice loops and the other does not. Each has its own guard, and the counts add up.
 #[test]
 fn a_loop_in_one_choice_leaves_the_other_choice_alone() {

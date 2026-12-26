@@ -13,6 +13,14 @@ void BatchSession<E>::ValidateOpen(uint64_t id, const ServeRequest& request) con
 
 template <class E>
 void BatchSession<E>::ValidateRequest(const ServeRequest& request) const {
+  if (request.think_moe_start > int64_t(request.ids.size()))
+    throw RecoverableOpenError("think_moe_start exceeds prompt length");
+  if (request.crucible_confidence) {
+    bool supported = false;
+    if constexpr (requires { engine_.ServeConfidenceReady(); }) supported = engine_.ServeConfidenceReady();
+    if (!supported || request.spec || !ForksOn())
+      throw RecoverableOpenError("confidence needs a non-speculative paged Qwen4 worker");
+  }
   if (request.pause_at < 0 || (request.pause_at && request.pause_at >= request.max_tokens))
     throw RecoverableOpenError("pause_at must be positive and below max_tokens");
   // An append goes on from decode-written rows, and exact mode promises the bits of a cold prefill (ready.append).
@@ -109,7 +117,8 @@ void BatchSession<E>::CheckAppend(const Request& old, const ServeRequest& reques
   const bool same_routes = old.phase == sampling::Phase::Thinking
                                ? request.in_thinking || request.think_moe_end >= int64_t(live)
                                : same_tenant && !request.in_thinking;
-  if (request.think_moe_top_k != old.options.think_moe_top_k ||
+  if (request.think_moe_start != old.options.think_moe_start ||
+      request.think_moe_top_k != old.options.think_moe_top_k ||
       request.think_moe_alpha_norm != old.options.think_moe_alpha_norm || (routed && !same_routes))
     throw RecoverableOpenError("append cannot change the experts of the held request's rows");
 }

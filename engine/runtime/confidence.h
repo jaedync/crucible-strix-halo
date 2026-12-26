@@ -146,6 +146,11 @@ class ConfidenceTracker {
     }
   }
 
+  static double DeviceConfidence(const DeepConfRow& row) {
+    if (!std::isfinite(row.log_z) || !std::isfinite(row.max_logit) || !std::isfinite(row.top20_logp_sum)) return 0;
+    return -double(row.top20_logp_sum) / kConfidenceTopK;
+  }
+
   void RecordDeviceRow(const DeepConfRow& row, float chosen_logit, bool allow_early_stop = true) {
     if (!enabled_) return;
     if (!std::isfinite(row.log_z) || !std::isfinite(row.max_logit)) {
@@ -157,7 +162,7 @@ class ConfidenceTracker {
     const double lp = std::isfinite(chosen_logit)
                           ? (double(chosen_logit) - double(row.max_logit)) - double(row.log_z)
                           : 0.0;
-    Record({-double(row.top20_logp_sum) / kConfidenceTopK, lp, row.entropy}, allow_early_stop);
+    Record({DeviceConfidence(row), lp, row.entropy}, allow_early_stop);
   }
 
   void ObserveLogits(std::span<const float> logits, int chosen, bool allow_early_stop = true) {

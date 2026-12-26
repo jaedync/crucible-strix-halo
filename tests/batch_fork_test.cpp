@@ -124,7 +124,16 @@ struct ForkEngine : MockEngine {
     const int best = Best(hash);
     return screen && hint == HeadScreenHint::kGreedy ? (best + 1) % 14 : best;
   }
-  void SetPhaseRouting(int experts, bool) { route = experts; }
+  std::map<int, std::vector<std::pair<int, bool>>> routes;
+  bool normalized = false;
+  void SetPhaseRouting(int experts, bool alpha) { route = experts; normalized = alpha; }
+  bool scores_on = false;
+  bool ServeConfidenceReady() const { return true; }
+  void SetServeConfidence(bool on) { scores_on = on; }
+  double TokenConfidence(int row) const {
+    CHECK(scores_on);
+    return 1.0 + double(out.at(size_t(row)) % 1000) / 100;
+  }
   void EnableProfile(bool) {}
   void Report(int) {}
   bool HasVision() const { return true; }
@@ -134,6 +143,7 @@ struct ForkEngine : MockEngine {
     MockEngine::Reset();
     slab->state.at(size_t(selected)) = {};
     trace[selected].clear();
+    routes[selected].clear();
     ++resets;
   }
   void RestorePagedPrefixState(int slot, std::span<const int> prefix) { histories[slot].assign(prefix.begin(), prefix.end()); }
@@ -148,6 +158,7 @@ struct ForkEngine : MockEngine {
     for (size_t at = 0; at < hist.size(); ++at) kv = Mix(kv, uint32_t(slab->Row(slot, at)));
     out.push_back(RowHash(Mix(kv, uint32_t(route)), state));
     trace[slot].push_back(out.back());
+    routes[slot].emplace_back(route, normalized);
     ++rows_run;
     return Greedy(out.back());
   }
@@ -268,6 +279,7 @@ struct Drafts {
 
 struct Stream {
   std::vector<int> tokens;
+  std::vector<double> scores;
   std::vector<TokenLogprob> first;
   size_t cached = 0;
   bool done = false, paused = false;
@@ -311,6 +323,7 @@ struct Rig {
       if (event.token) {
         if (s.tokens.empty()) s.first = event.logprobs;
         s.tokens.push_back(*event.token);
+        if (event.tok_conf) s.scores.push_back(*event.tok_conf);
       }
       s.done |= event.done;
       s.paused |= event.paused;
@@ -370,6 +383,7 @@ ColdRun Cold(const ServeRequest& request, bool verify = false) {
 void SameAsCold(const Stream& got, const ServeRequest& request, bool verify = false) {
   const ColdRun cold = Cold(request, verify);
   CHECK(got.done && got.tokens == cold.stream.tokens && got.first.size() == cold.stream.first.size());
+  CHECK(got.scores == cold.stream.scores);
   for (size_t i = 0; i < got.first.size(); ++i)
     CHECK(got.first[i].id == cold.stream.first[i].id && got.first[i].logprob == cold.stream.first[i].logprob);
 }
@@ -409,6 +423,79 @@ void TestSiblingsEqualColdRuns() {
         }
         CHECK(rig.pool->Pool().Counts().active_unique_pages == 0 && rig.session.Active() == 0);
       }
+}
+
+void TestRouteBoundaries() {
+  for (bool batch : {false, true}) {
+    Rig rig;
+    auto request = Job(129, 1);
+    request.think_moe_top_k = 16;
+    request.think_moe_alpha_norm = true;
+    request.think_moe_start = 63;
+    request.think_moe_end = 65;
+    request.base_tenant = request.plain_tenant = request.tenant = detail::PromptRouteTenant(request);
+    request.cache_breakpoints = {64};
+    rig.Open(1, request);
+    if (batch) {
+      rig.Open(2, request);
+      rig.Note(rig.session.PrefillBatch({1, 2}));
+    } else {
+      rig.Prefill(1);
+    }
+    for (int slot = 0; slot < (batch ? 2 : 1); ++slot) {
+      const auto& routes = rig.engine.routes.at(slot);
+      CHECK(routes.size() == request.ids.size());
+      for (size_t i = 0; i < routes.size(); ++i) {
+        const bool routed = i >= 63 && i < 65;
+        CHECK(routes[i] == std::make_pair(routed ? 16 : kTopK, routed));
+      }
+    }
+  }
+}
+
+void TestMixedRouteForks() {
+  for (size_t n : {63, 64, 65, 128, 129}) {
+    auto routed = [n](int k, size_t start) {
+      auto r = Job(n, 73, k);
+      r.in_thinking = r.think_moe_alpha_norm = true;
+      r.think_end_id = 99;
+      r.think_moe_top_k = k;
+      r.think_moe_start = int64_t(start);
+      r.crucible_confidence = true;
+      r.base_tenant = r.plain_tenant = detail::PromptRouteTenant(r);
+      r.tenant = RopeTenant(r.plain_tenant, r.rope);
+      return r;
+    };
+    for (int leader : {10, 12, 14, 16}) {
+      Rig rig;
+      std::vector<ServeRequest> jobs{routed(leader, n)};
+      rig.Donor(1, jobs.front(), 3);
+      CHECK(rig.engine.route == kTopK);
+      for (int k : {10, 12, 14, 16}) {
+        if (k == leader) continue;
+        jobs.push_back(routed(k, n));
+        rig.engine.out.clear();  // A fork must use the donor's score, not a stale pass buffer.
+        CHECK(rig.Open(jobs.size(), jobs.back(), {.from = 1}) == n);
+        rig.Prefill(jobs.size());
+      }
+      CHECK(rig.engine.rows_run == int(n) && rig.slab.state_copies == 3);
+      CHECK(rig.pool->Pool().ActiveSharedPageCount() == n / kKvPageTokens);
+      CHECK(rig.slab.copies == (n % kKvPageTokens ? 3 : 0));
+      rig.Run({4, 1, 3, 2});
+      for (size_t i = 0; i < jobs.size(); ++i) {
+        CHECK(rig.streams.at(i + 1).scores.size() == 73);
+        SameAsCold(rig.streams.at(i + 1), jobs[i]);
+      }
+      CHECK(rig.pool->Pool().Counts().active_unique_pages == 0);
+      CHECK(rig.pool->Pool().Counts().cold_cached_pages == n / kKvPageTokens);
+    }
+    for (const auto& [a, b] : {std::pair{n - 1, n}, {n, n - 1}, {n - 1, n - 1}, {size_t(0), n}}) {
+      Rig rig;
+      rig.Donor(1, routed(10, a));
+      CHECK(rig.Open(2, routed(16, b), {.from = 1}) == 0);
+      CHECK(rig.slab.state_copies == 0);
+    }
+  }
 }
 
 void TestFirstTokenScoresAndExactMode() {
@@ -601,6 +688,7 @@ void TestEveryMismatchOpensCold() {
   refused("longer", base, with([](auto& r) { r.ids.push_back(3); }));
   refused("tenant", base, with([](auto& r) { r.tenant = r.wire_tenant = r.base_tenant = *ParseTenantHex(std::string(64, 'a')); }));
   refused("shared prefix", base, with([](auto& r) { r.shared_prefix_tokens = 64; }));
+  refused("breakpoints", base, with([](auto& r) { r.cache_breakpoints = {64}; }));
   for (const char* control : {"bypass", "refresh"}) {
     const auto other = with([&](auto& r) { r.cache_control = control; });
     refused(control, base, other);
@@ -838,6 +926,12 @@ void TestWire() {
   CHECK(line.find(field) != std::string::npos);
   line.erase(line.find(field), field.size());
   CHECK(line == plain);
+  ready.fork_route_jitter = ready.confidence = true;
+  line = BatchReadyLine(ready);
+  CHECK(line.find(R"("confidence":1)") != std::string::npos);
+  CHECK(line.find(R"("fork_route_jitter":true)") != std::string::npos);
+  ready.fork = false;
+  CHECK(BatchReadyLine(ready).find("fork") == std::string::npos);
 }
 
 }  // namespace
@@ -845,6 +939,8 @@ void TestWire() {
 #ifndef BATCH_FORK_TEST_LIBRARY  // tests/formal/sched-fork-pd/engine_rules_probe.cpp uses the fake engine only
 int main() {
   TestSiblingsEqualColdRuns();
+  TestRouteBoundaries();
+  TestMixedRouteForks();
   TestFirstTokenScoresAndExactMode();
   TestTheScreenedHead();
   TestDonorsOfAPrefillBatch();

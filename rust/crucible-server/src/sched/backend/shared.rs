@@ -481,6 +481,7 @@ impl Shared {
                         lines::count_token(&mut turn, id, job.markers);
                     }
                 }
+                job.note_confidence(&mut turn, &event);
                 lines::note_token(&mut turn, &event);
                 if enabled {
                     event.insert("crucible_t".into(), Value::Float(t));

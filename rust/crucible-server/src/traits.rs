@@ -209,6 +209,10 @@ pub trait Backend: Send + Sync {
     fn kv_pool_release(&self, _target_segments: u32) -> Res<Option<Dict>> {
         Ok(None)
     }
+    /// Trusted startup data. HTTP parameters cannot opt the server into synthesis.
+    fn experimental_pro(&self) -> Option<(&Dict, f64, bool)> {
+        None
+    }
     /// Static engine identity metadata for `GET /v1/identity`.
     fn engine_identity(&self) -> Option<EngineIdentity> {
         None

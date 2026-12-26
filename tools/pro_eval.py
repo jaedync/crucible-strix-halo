@@ -34,6 +34,16 @@ def frozen(cache, ids):
     return [bucket[i] for i in range(max(map(len, buckets))) for bucket in buckets if i < len(bucket)]
 
 
+def locked_prefix(tasks, per_domain):
+    """A subset always starts at the first frozen round, independent of either model's answers."""
+    if type(per_domain) is not int or not 1 <= per_domain <= 20:
+        raise ValueError("Use 1 to 20 frozen rounds.")
+    selected = tasks[:len(DOMAINS) * per_domain]
+    if tuple(t["kind"] for t in selected) != DOMAINS * per_domain:
+        raise ValueError("Incomplete or reordered frozen rounds.")
+    return selected
+
+
 def answer(reply):
     if (not isinstance(reply, dict) or reply.get("finish_reason") not in ("stop", "length")
             or not isinstance(reply.get("content"), str) or reply.get("tool_calls")):
@@ -54,6 +64,12 @@ def candidate(trial):
     confidence = trial.get("min_win_conf")
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or confidence < 0:
         raise ValueError("Expected finite nonnegative branch confidence.")
+    if "forked" in trial:
+        if (type(trial["forked"]) is not bool or type(trial.get("think_moe_top_k")) is not int
+                or trial["think_moe_top_k"] not in (10, 12, 14, 16)
+                or any(type(trial.get(k)) is not int or trial[k] <= 0 for k in ("prompt_tokens", "completion_tokens"))):
+            raise ValueError("Invalid branch route, fork or token count.")
+        reply.update({k: trial[k] for k in ("forked", "think_moe_top_k", "prompt_tokens", "completion_tokens")})
     return dict(reply, min_win_conf=confidence)
 
 
@@ -69,7 +85,7 @@ def collect(endpoint, task, config, arm, timeout):
         "model": config["model"] + "-prime" + suffix,
         "messages": [{"role": "user", "content": task["prompt"]}],
         "enable_thinking": True,
-        "max_tokens": 16384,
+        "max_tokens": config.get("max_tokens", 16384),
         "stream": True,
         "stream_options": {"include_usage": True},
         "seed": seed,
@@ -97,7 +113,11 @@ def live(args, tasks):
         raise ValueError("Use the base model ID.")
     if not 0 <= args.seed < 2**64 or not positive(args.timeout):
         raise ValueError("Use an unsigned 64-bit seed and a positive timeout.")
-    config = dict(model=args.model, width=args.width, seed=args.seed, hard60=HARD60)
+    budget = getattr(args, "max_tokens", 16384)
+    if type(budget) is not int or not 64 <= budget <= 16384:
+        raise ValueError("Use a per-pass limit of 64 to 16384 tokens.")
+    config = dict(model=args.model, width=args.width, seed=args.seed, hard60=HARD60,
+                  tasks=len(tasks), max_tokens=budget)
     # Never overwrite a run. Store final answers, not prompts, hidden reasoning or the endpoint.
     fd = os.open(args.receipts, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "wb") as stream:
@@ -146,6 +166,8 @@ def summary(rows):
         "solo_pass": sum(r["solo"] for r in rows),
         "pro_pass": sum(r["pro"] for r in rows),
         "oracle_pass": sum(r["oracle"] for r in rows),
+        "solo_rescued": wins,
+        "solo_lost": losses,
         "rescued": rescued,
         "lost": lost,
         "over_oracle_pp": 100 * (rescued - lost) / len(rows),
@@ -164,7 +186,8 @@ def score(path, tasks):
     if [p["id"] for p in packets] != [t["id"] for t in tasks]:
         raise ValueError("Use exactly one receipt per frozen task in collection order.")
     config = packets[0]["config"]
-    if config["hard60"] != HARD60 or any(p["config"] != config for p in packets):
+    if (config["hard60"] != HARD60 or config.get("tasks", len(tasks)) != len(tasks)
+            or any(p["config"] != config for p in packets)):
         raise ValueError("Do not mix panels or configurations.")
     if any(t["kind"] == "code" for t in tasks) and not grade.sandbox_available():
         raise ValueError("Use the prime grader with its Linux sandbox for code tasks.")
@@ -178,19 +201,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=data.CACHE)
     parser.add_argument("--ids", type=Path, required=True)
+    parser.add_argument("--per-domain", type=int, default=20, help="First N complete frozen rounds (default: 20)")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("live")
     run.add_argument("--endpoint", required=True)
     run.add_argument("--model", required=True)
     run.add_argument("--width", choices=WIDTHS, type=int, default=16)
     run.add_argument("--seed", type=int, default=client.SEED)
+    run.add_argument("--max-tokens", type=int, default=16384)
     run.add_argument("--timeout", type=float, default=3600)
     run.add_argument("receipts", type=Path)
     commands.add_parser("score").add_argument("receipts", type=Path)
     commands.add_parser("check")
     args = parser.parse_args(argv)
     try:
-        tasks = frozen(args.cache, args.ids)
+        tasks = locked_prefix(frozen(args.cache, args.ids), args.per_domain)
         if args.command == "live":
             live(args, tasks)
         elif args.command == "score":

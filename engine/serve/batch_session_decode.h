@@ -138,6 +138,7 @@ void BatchSession<E>::RunStepBucket(const AddonBucket& bucket, const std::map<in
   const double start = Clock();
   crucible::ScopedHeadScreenHint step_hs(engine_, PassHeadHint(ids, HeadScreenHint::kGreedy));
   BindRoute(*active_.at(ids.front()));
+  BindScores(ids, std::identity{});
   const auto greedy = engine_.ForwardBatch(tokens, slots);
   if (greedy.size() != ids.size()) throw std::runtime_error("engine returned the wrong batch width");
   std::vector<int> sampled;
@@ -233,6 +234,7 @@ std::vector<typename BatchSession<E>::StepOutput> BatchSession<E>::RunVerifyBuck
   }
   crucible::ScopedHeadScreenHint verify_hs(
       engine_, PassHeadHint(ids, check_ ? HeadScreenHint::kExact : HeadScreenHint::kGreedy));
+  BindScores(ids, std::identity{});
   const auto greedy = engine_.ForwardVerifySpans(spans);
   if (greedy.size() != size_t(rows)) throw std::runtime_error("engine returned the wrong verify width");
   // Check mode: copy every row now; draft proposals for the next step reuse the logits buffer.
@@ -436,6 +438,11 @@ sampling::ShortlistPackets BatchSession<E>::CollectVerifyShortlistPackets(const 
 template <class E>
 int BatchSession<E>::Sample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved,
                             sampling::ShortlistPackets packets) {
+  if constexpr (requires { engine_.TokenConfidence(row); }) {
+    // A fork uses the donor's retained score. The mapped buffer may already contain a later pass.
+    if (state.options.crucible_confidence && !(state.forked && !state.count))
+      state.tok_conf = engine_.TokenConfidence(row);
+  }
   if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
   const sampling::Options& active = state.ActiveSampling();
   if (!active.HostDraw()) {

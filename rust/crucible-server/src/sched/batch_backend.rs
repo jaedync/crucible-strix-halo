@@ -469,8 +469,18 @@ impl Closer {
     }
 }
 
+fn calibrated_host(env: &Environ, ready: &Value) -> Option<(Dict, f64, bool)> {
+    let high = env.get("CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF")?.parse::<f64>().ok()?;
+    if !high.is_finite() || high <= 0.0 {
+        return None;
+    }
+    let exact = env.get("CRUCIBLE_EXACT").is_some_and(|v| v.trim() == "1");
+    Some((ready.as_dict()?.clone(), high, exact))
+}
+
 /// server/batch_backend.py: BatchedEngineBackend
 pub struct BatchedEngineBackend {
+    pro: Option<(Dict, f64, bool)>,
     pub shared: Arc<Shared>,
     pub link: Arc<dyn EngineLink>,
     /// backend.process (Some when backed by SubprocessLink, None for an in-process ServeLine link)
@@ -579,21 +589,21 @@ impl BatchedEngineBackend {
             requested_state_dir: options.state_dir.clone(),
             ..ReadyCheck::default()
         };
-        let mut dsv41_wants_engram_map = false;
-        let ready = shared.next_event(link.as_ref()).and_then(|ready| {
-            dsv41_wants_engram_map = matches!(ready.get("engram_token_map"), Some(Value::Bool(true)));
-            let mut config = shared.config_mut();
-            check.validate(&mut config, &ready)?;
-            if shared.pd.is_some() {
-                super::pd::validate_model(&config)?;
-            }
-            Ok(())
-        });
-        if let Err(error) = ready {
-            // A failed start stops the engine without masking the original startup/admission error.
-            let _ = closer.close();
-            return Err(error);
-        }
+        let ready = shared
+            .next_event(link.as_ref())
+            .and_then(|ready| {
+                let mut config = shared.config_mut();
+                check.validate(&mut config, &ready)?;
+                if shared.pd.is_some() {
+                    super::pd::validate_model(&config)?;
+                }
+                Ok(ready)
+            })
+            .inspect_err(|_| {
+                // Preserve the original startup error even if cleanup fails.
+                let _ = closer.close();
+            })?;
+        let dsv41_wants_engram_map = matches!(ready.get("engram_token_map"), Some(Value::Bool(true)));
         if dsv41_wants_engram_map && shared.config().policy().requires_engram_map {
             if let Err(error) = Self::install_dsv41_engram_token_map(checkpoint, link.as_ref(), &shared) {
                 let _ = closer.close();
@@ -646,6 +656,7 @@ impl BatchedEngineBackend {
         let worker_done = Arc::new(Event::new());
         let load_seconds = Some(load_start.elapsed().as_secs_f64());
         let backend = Arc::new(BatchedEngineBackend {
+            pro: calibrated_host(&environ, &ready),
             shared: shared.clone(),
             link,
             process,
@@ -918,6 +929,10 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
 }
 
 impl Backend for BatchedEngineBackend {
+    fn experimental_pro(&self) -> Option<(&Dict, f64, bool)> {
+        self.pro.as_ref().map(|(event, high, exact)| (event, *high, *exact))
+    }
+
     fn submit_checked(
         &self,
         ids: &[i64],

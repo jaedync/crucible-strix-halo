@@ -33,7 +33,10 @@ impl Ids<'_> {
 
 fn text(job: &SchedJob) -> Option<Ids<'_>> {
     let p = &job.payload.fields;
+    // A pro wave shares a complete prompt through fork_from. A cut inferred from a
+    // different wave would change the leader's launch boundaries but not its siblings'.
     if job.after.is_some()
+        || p.contains_key("crucible_confidence")
         || job.is_cancelled()
         || p.get("images").is_some_and(Value::truthy)
         || p.get("cache_control").is_some_and(|v| v.as_str() != Some("auto"))

@@ -60,6 +60,11 @@ void CheckQ2() {
   tiles.Put(packed);
   Buffer<__half> su(h), sv(n), xh(rows * h);
   su.Put(std::vector<__half>(h, __float2half(1)));
+  sv.Put(std::vector<__half>(n, __float2half(0x1p-24f)));
+  bool rejected = false;
+  try { HeadScreenWeights bad(tiles.p, su.p, sv.p, h, n, k, 1, true); }
+  catch (const std::domain_error&) { rejected = true; }
+  Check(rejected, "subnormal FP16 screen scale");
   sv.Put(std::vector<__half>(n, __float2half(0.5)));
   HeadScreenWeights weights(tiles.p, su.p, sv.p, h, n, k, 1, true);
   std::vector<float> error(groups);
@@ -130,6 +135,9 @@ void CheckMappedRetry() {
   scores.Begin(rows);
   scores.Resolve(ids, x.p, reinterpret_cast<float*>(tiles.p), nullptr, [&] { ++calls; });
   Check(calls == 1 && scores.RetryMask() == 0, "retry persisted across passes");
+  scores.BeginPrefill(rows);
+  for (const auto& row : scores.Rows())
+    Check(row.top20_logp_sum == 0 && row.max_logit == 0 && row.log_z == 0 && row.entropy == 0, "stale prefill row");
 }
 
 void CheckSampling() {
@@ -281,6 +289,12 @@ void CheckScreened() {
 }  // namespace
 
 int main() {
+  for (auto [n, r] : {std::pair{0, 1}, {dc::kMaxVocab + 1, 1}, {1, -1}, {1, 33}}) {
+    bool refused = false;
+    try { dc::Launch(nullptr, n, r, nullptr, nullptr, nullptr); }
+    catch (const std::invalid_argument&) { refused = true; }
+    Check(refused, "invalid DeepConf dimensions");
+  }
   CheckMappedRetry();
   CheckQ2();
   CheckSampling();

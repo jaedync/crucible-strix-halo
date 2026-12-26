@@ -18,8 +18,43 @@ pub trait PixelFiles: Send + Sync {
     }
 }
 
+/// Match ConfidenceTracker::Summary, including its partial first window. A job survives a pool
+/// pause and replay, so its window must not live on a replaceable GPU slot.
+const CONFIDENCE_WINDOW: usize = 128;
+
+#[derive(Default)]
+struct ConfidenceWindow {
+    rows: std::collections::VecDeque<f64>,
+    sum: f64,
+    minimum: Option<f64>,
+    incomplete: bool,
+}
+
+impl ConfidenceWindow {
+    fn record(&mut self, score: Option<f64>) -> f64 {
+        let Some(value) = score.filter(|v| v.is_finite() && *v > 0.0 && *v <= f32::MAX as f64) else {
+            self.incomplete = true;
+            return 0.0;
+        };
+        if self.incomplete {
+            return 0.0;
+        }
+        if self.rows.len() == CONFIDENCE_WINDOW {
+            self.sum -= self.rows.pop_front().expect("full confidence window");
+        }
+        self.rows.push_back(value);
+        self.sum += value;
+        let mean = self.sum / self.rows.len() as f64;
+        if self.rows.len() == CONFIDENCE_WINDOW {
+            self.minimum = Some(mean.min(self.minimum.unwrap_or(mean)));
+        }
+        self.minimum.unwrap_or(mean)
+    }
+}
+
 /// server/backend.py: Job
 pub struct SchedJob {
+    confidence: Option<Box<Mutex<ConfidenceWindow>>>,
     pub payload: Payload,
     pub events: BoundedQueue<Value>,
     pub cancelled: Event,
@@ -93,7 +128,9 @@ impl SchedJob {
 
     pub(super) fn with_prompt(parts: JobParts, prompt: Option<Prompt>) -> Arc<SchedJob> {
         let tool_match = lines::int_of(parts.payload.get("tool_match_len")).unwrap_or(0) as usize;
+        let confidence = (lines::int_of(parts.payload.get("crucible_confidence")) == Some(1)).then(Box::default);
         let job = Arc::new(SchedJob {
+            confidence,
             payload: Payload { fields: parts.payload, prompt },
             events: BoundedQueue::new(parts.capacity),
             cancelled: Event::new(),
@@ -190,6 +227,13 @@ impl SchedJob {
 
     pub fn cancel_job(&self) {
         self.cancelled.set();
+    }
+
+    pub(super) fn note_confidence(&self, turn: &mut Dict, event: &Dict) {
+        if let Some(window) = &self.confidence {
+            let value = lock(window).record(crate::pyval::as_f64(event.get("tok_conf")));
+            turn.insert("min_win_conf".into(), Value::Float(value));
+        }
     }
 
     /// job.turn.get(key) (a copy)
@@ -323,4 +367,28 @@ impl crate::traits::Job for SchedJob {
 /// A test payload: dict(ids=..., max_tokens=..., stop_ids=..., spec=...).
 pub fn payload(ids: &[i64], max_tokens: i64) -> Dict {
     crate::dict! {"ids" => crate::pyval::ints(ids), "max_tokens" => max_tokens}
+}
+
+#[cfg(test)]
+mod confidence_tests {
+    use super::*;
+    use crate::dict;
+
+    proptest::proptest! {
+        #[test]
+        fn only_complete_windows_control_the_minimum(scores in proptest::collection::vec(1u16..=1000, 1..520)) {
+            let job = crate::sched::job::SchedJob::new(dict! {"crucible_confidence" => 1i64});
+            let mut turn = Dict::new();
+            let values: Vec<f64> = scores.into_iter().map(|s| f64::from(s) / 64.0).collect();
+            for value in &values {
+                job.note_confidence(&mut turn, &dict! {"tok_conf" => *value});
+            }
+            let n = values.len().min(128);
+            let expected = values.windows(n).map(|w| w.iter().sum::<f64>() / n as f64).reduce(f64::min);
+            proptest::prop_assert_eq!(crate::pyval::as_f64(turn.get("min_win_conf")), expected);
+            job.note_confidence(&mut turn, &Dict::new());
+            job.note_confidence(&mut turn, &dict! {"tok_conf" => 7.0});
+            proptest::prop_assert_eq!(crate::pyval::as_f64(turn.get("min_win_conf")), Some(0.0));
+        }
+    }
 }
