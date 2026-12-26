@@ -248,7 +248,7 @@ fn preflight_lines(family: FamilyId) -> String {
 }
 
 const PREFLIGHT: &[(&str, &str)] = &[
-    ("NemoChonk", "ddc542136d7c5980"),
+    ("NemoChonk", "350e040fd41ea67c"),
     ("DeepseekV41", "4a0ee09f0b9c0bb3"),
     ("Glm", "816006e24c064e3e"),
     ("Inkling", "18ff7036e07eca16"),

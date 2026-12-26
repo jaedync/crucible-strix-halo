@@ -63,6 +63,9 @@ struct Experts {
   uint16_t* y;                 // BF16 outputs of each route, in the stored order of W2.
   const uint16_t* activation;
   int slots;
+  int tile_begin = 0;          // First tile index in this batch (0 for single-batch launches).
+  int total_tiles = 0;         // Total tile count across all batches (0 => gridDim.y).
+  int mid_slots = 0;           // Slot stride/capacity of `mid` (0 => slots).
 };
 
 // The local memory of a workgroup: 20,528 bytes for one tile, so a WGP holds six workgroups, or 28,768 bytes for two
@@ -193,14 +196,18 @@ __device__ __forceinline__ void PairFirst(const Experts& a, int index, int part,
     }
   }
   const native_activation::Table activation(a.activation);
-  const auto mid = native_activation::Bytes::At(a.mid, a.slots);
+  const int mid_cap = a.mid_slots ? a.mid_slots : a.slots;
+  // Index mid by tile ordinal within this batch (each tile <= 128 rows); GroupKernel's atomicAdd
+  // assigns tile.first per expert independently of task order, so tile.first is not monotonic across experts.
+  const int local_first = a.mid_slots ? (index - a.tile_begin) * 128 : tile.first;
+  const auto mid = native_activation::Bytes::At(a.mid, mid_cap);
 #pragma unroll
   for (int m = 0; m < groups; ++m) {
     const int r = 16 * m + t / 16 % 2, c = first + c0;
     if (r >= span) break;
     auto at = mid;
-    at.values += (size_t(c / 64) * a.slots + tile.first + r) * 64 + c % 64;
-    at.scales += size_t(tile.first + r) * native_activation::Bytes::kGroups + c / 32;
+    at.values += (size_t(c / 64) * mid_cap + local_first + r) * 64 + c % 64;
+    at.scales += size_t(local_first + r) * native_activation::Bytes::kGroups + c / 32;
     native_activation::StoreGroup(at, acc[m], r, span, t & 15, activation);
   }
 }
@@ -210,15 +217,17 @@ __device__ __forceinline__ void PairFirst(const Experts& a, int index, int part,
 template <int Tiles>
 __attribute__((amdgpu_waves_per_eu(6))) static __global__ void __launch_bounds__(128 * Tiles)
     ExpertFirstKernel(Experts a) {
-  const Tile tile = a.tiles[blockIdx.y];
+  const int idx = a.tile_begin + int(blockIdx.y);
+  const int total = a.total_tiles ? a.total_tiles : int(gridDim.y);
+  const Tile tile = a.tiles[idx];
   if (!tile.span || tile.expert == linear::kExperts) return;
-  const int rows = PairRows(a.tiles, blockIdx.y, gridDim.y);
+  const int rows = PairRows(a.tiles, idx, total);
   if (!rows || (rows > 128) != (Tiles == 2)) return;
   __shared__ PairStage<Tiles> stage;
   stage.pairs.template Fill<128 * Tiles>();
   linear::PanelSync();
   const int part = Tiles == 2 ? __builtin_amdgcn_readfirstlane(threadIdx.x / 128) : 0, span = rows - part * 128;
-  auto run = [&]<int M>() { PairFirst<M>(a, blockIdx.y + part, part, stage); };
+  auto run = [&]<int M>() { PairFirst<M>(a, idx + part, part, stage); };
   if (span <= 16) run.template operator()<16>();
   else if (span <= 32) run.template operator()<32>();
   else if (span <= 48) run.template operator()<48>();
@@ -229,10 +238,12 @@ __attribute__((amdgpu_waves_per_eu(6))) static __global__ void __launch_bounds__
   else run.template operator()<128>();
 }
 
-inline hipError_t ExpertFirstLaunch(const Experts& a, hipStream_t stream = nullptr) {
-  const int bound = TileBound<128>(a.slots);
-  if (!a.table || !a.tiles || !a.perm || !a.rows || !a.mid || !a.activation || !bound) return hipErrorInvalidValue;
-  const dim3 grid(w2::kIn / 128, bound);
+inline hipError_t ExpertFirstLaunch(const Experts& a, hipStream_t stream = nullptr, int batch_tiles = 0) {
+  const int bound = a.total_tiles ? a.total_tiles : TileBound<128>(a.slots);
+  const int y_blocks = batch_tiles > 0 ? batch_tiles : (bound - a.tile_begin);
+  if (!a.table || !a.tiles || !a.perm || !a.rows || !a.mid || !a.activation || !bound || y_blocks <= 0)
+    return hipErrorInvalidValue;
+  const dim3 grid(w2::kIn / 128, y_blocks);
   ExpertFirstKernel<2><<<grid, 256, 0, stream>>>(a);
   const auto status = hipGetLastError();
   if (status != hipSuccess) return status;

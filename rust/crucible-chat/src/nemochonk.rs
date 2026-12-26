@@ -26,6 +26,10 @@ pub const ARGS: u32 = 32;
 pub const THINK: u32 = 34;
 pub const END_THINK: u32 = 35;
 
+pub fn is_control(id: u32) -> bool {
+    control(id).is_some()
+}
+
 pub(crate) fn control(id: u32) -> Option<&'static str> {
     Some(match id {
         1 => "<s>",

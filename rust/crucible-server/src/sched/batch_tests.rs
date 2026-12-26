@@ -1526,6 +1526,76 @@ fn backend_with(lives: &[(u64, i64, i64)]) -> Scripted {
     s
 }
 
+fn pending_prefill_with_decoders(decoders: u64) -> Scripted {
+    let mut s = backend_with(&[(1, 937, 100)]);
+    s.batch.prefill_interleave = 0;
+    s.clock.set(0.0);
+    open_scripted(&mut s, 1, 0);
+    for id in 2..=decoders + 1 {
+        let mut entry = live(job(r#"{"ids":[1], "max_tokens":100, "spec":0}"#));
+        entry.generation = id;
+        entry.ready = true;
+        entry.count = 2;
+        entry.stepped = true;
+        entry.last_step = Some(0.0);
+        s.batch.active.insert(id, entry);
+    }
+    s
+}
+
+#[test]
+fn slow_decode_round_yields_to_pending_prefill() {
+    for decoders in [1, 2] {
+        let mut s = pending_prefill_with_decoders(decoders);
+        let clock = s.clock.clone();
+        s.link.respond(move |cmd| {
+            let op = cmd.get("op").and_then(Value::as_str).unwrap();
+            if op == "prefill" {
+                return vec![token(1, 1, 5), batch_end(op)];
+            }
+            clock.advance(0.370);
+            (2..=decoders + 1).map(|id| token(id, id, 6)).chain([batch_end(op)]).collect()
+        });
+        s.clock.advance(0.3);
+        assert!(s.batch.schedule().unwrap());
+        assert_eq!(s.batch.active[&2].count, 3);
+        assert!(s.batch.schedule().unwrap());
+        assert!(s.batch.active[&1].ready, "slow decode must yield, ops: {:?}", s.link.ops());
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 64, failure_persistence: None, ..Default::default() })]
+    #[test]
+    fn decode_and_prefill_both_make_bounded_progress(ticks in proptest::collection::vec(1u8..=8, 24)) {
+        for decoders in [1, 2] {
+            let mut s = pending_prefill_with_decoders(decoders);
+            s.batch.prefill_rows = Some(32); // Even 24 chunks cannot finish the 937-token prompt.
+            let clock = s.clock.clone();
+            let mut durations = ticks.clone().into_iter();
+            s.link.respond(move |cmd| {
+                let op = cmd.get("op").and_then(Value::as_str).unwrap();
+                // Binary fractions hit the 250 ms deadline exactly at four ticks.
+                clock.advance(f64::from(durations.next().unwrap()) / 16.0);
+                if op == "prefill" {
+                    return vec![batch_end(op)];
+                }
+                (2..=decoders + 1).map(|id| token(id, id, 6)).chain([batch_end(op)]).collect()
+            });
+            for _ in &ticks {
+                assert!(s.batch.schedule().unwrap());
+            }
+
+            let ops = s.link.ops();
+            let commands = &ops[1..]; // Skip open.
+            let decode = if decoders == 1 { "step" } else { "verify_step" };
+            // Each round yields to prefill. At most four chunks can run before decode is due.
+            proptest::prop_assert!(commands.windows(2).all(|w| w.iter().any(|op| op == "prefill")), "{:?}", ops);
+            proptest::prop_assert!(commands.windows(5).all(|w| w.iter().any(|op| op == decode)), "{:?}", ops);
+        }
+    }
+}
+
 #[test]
 fn test_excluded_decoder_keeps_its_own_step_clock() {
     let mut s = backend_with(&[(1, 100_000, 100), (2, 10, 100), (3, 10, 100)]);

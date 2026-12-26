@@ -7,6 +7,7 @@ use crate::error::{ApiError, Res};
 use crucible_chat::thinking::ThinkCap;
 
 pub(crate) const SCOUTS: usize = 4;
+pub(super) const NO_ROOM: &str = "pro_evidence_too_long";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -26,13 +27,15 @@ impl Phase {
             Self::Scout => 8192,
             Self::Deep => 16384,
             Self::Probe => adversarial::BUDGET,
-            Self::Synthesis => 1536,
+            Self::Synthesis => 2048,
         })
     }
 
     pub fn cap(self, budget: i64) -> ThinkCap {
         let answer_room = match self {
-            Self::Probe | Self::Synthesis => 512,
+            Self::Probe => 512,
+            // Preserve the 1024-token reasoning ceiling. Longer replies need room to finish the artifact.
+            Self::Synthesis => 512.max(budget - 1024),
             _ if budget <= 4096 => 1024,
             _ if budget <= 8192 => 1228,
             _ => 1536,
@@ -47,7 +50,8 @@ fn agreed(scouts: &[Sample], groups: &Clusters, high: f64) -> Option<usize> {
     let high_votes = group.members.iter().filter(|&&i| scouts[i].confidence >= high).count();
     let total: f64 = scouts.iter().map(|s| s.confidence).sum();
     let certified = scouts.len() == SCOUTS && scouts.iter().all(|s| s.confidence.is_finite() && s.confidence > 0.0);
-    (certified && high_votes >= 3 && total.is_finite() && group.weight >= 0.60 * total).then_some(group.best)
+    let supported = high_votes >= 3 && total.is_finite() && group.weight >= 0.60 * total;
+    (certified && supported && scouts[group.best].confidence >= high).then_some(group.best)
 }
 
 /// The executor returns only after every job and continuation has completed or been cancelled.
@@ -57,13 +61,32 @@ pub(crate) fn run(recipe: Recipe, domain: Domain, mut execute: impl FnMut(Wave) 
     if let Some(winner) = agreed(&rows, &groups, recipe.high) {
         return Ok(rows.swap_remove(winner));
     }
+    let answer = reconcile(recipe, domain, &mut rows, &mut groups, execute);
+    let needs_fallback = match &answer {
+        Ok(sample) => !sample.complete(),
+        Err(crate::error::Fail::Api(e)) => e.code.as_deref() == Some(NO_ROOM),
+        Err(_) => false,
+    };
+    if let Some(group) = groups.first().filter(|_| needs_fallback) {
+        return Ok(rows.swap_remove(group.best));
+    }
+    answer
+}
+
+fn reconcile(
+    recipe: Recipe,
+    domain: Domain,
+    rows: &mut Vec<Sample>,
+    groups: &mut Clusters,
+    mut execute: impl FnMut(Wave) -> Res<Vec<Sample>>,
+) -> Res<Sample> {
     if recipe.width > SCOUTS {
-        let summary = synthesize::summary(&rows, &groups, domain);
+        let summary = synthesize::summary(rows, groups, domain);
         let deep = execute(Wave::new(Phase::Deep, recipe.width.min(12), summary))?;
         rows.extend(deep);
-        groups = synthesize::clusters(&rows, domain);
+        *groups = synthesize::clusters(rows, domain);
     }
-    let candidates = synthesize::evidence(&rows, &groups, domain);
+    let candidates = synthesize::evidence(rows, groups, domain);
     let critique = if domain == Domain::Code && !groups.is_empty() {
         let wave = adversarial::probe(&candidates, groups.len());
         let probe = one(execute(wave)?)?;
@@ -72,11 +95,7 @@ pub(crate) fn run(recipe: Recipe, domain: Domain, mut execute: impl FnMut(Wave) 
         String::new()
     };
     let reconciliation = synthesize::prompt(domain, &candidates, &critique);
-    let answer = one(execute(Wave::new(Phase::Synthesis, 1, reconciliation))?)?;
-    if !answer.complete() && !groups.is_empty() {
-        return Ok(rows.swap_remove(groups[0].best));
-    }
-    Ok(answer)
+    one(execute(Wave::new(Phase::Synthesis, 1, reconciliation))?)
 }
 
 fn one(mut replies: Vec<Sample>) -> Res<Sample> {
@@ -112,6 +131,46 @@ mod tests {
             assert_eq!(jobs, 4);
             assert_eq!(answer.answer, "A");
         }
+    }
+
+    #[test]
+    fn early_exit_prefers_an_unambiguous_result_despite_repeated_delimiters() {
+        let proof = "\\[\n6×7\n\\]\n\\[\n\\boxed{42}\n\\]";
+        let mut rows = vec![scout(proof, 6.0); 4];
+        rows[3] = scout(r"\boxed{0} or \boxed{42}", 4.1);
+        let groups = synthesize::clusters(&rows, Domain::Math);
+        assert_eq!(groups[0].members, [0, 1, 2]);
+        assert_eq!(agreed(&rows, &groups, 4.0), Some(0));
+        let proof = proof.replace("\\[", "\\begin{equation}").replace("\\]", "\\end{equation}");
+        let mut rows = vec![scout(&proof, 6.0); 4];
+        rows[3] = scout(r"\boxed {0} or \boxed{42}", 4.1);
+        let groups = synthesize::clusters(&rows, Domain::Math);
+        assert_eq!(groups[0].members, [0, 1, 2]);
+        assert_eq!(agreed(&rows, &groups, 4.0), Some(0));
+    }
+
+    #[test]
+    fn early_exit_prefers_a_single_final_over_a_repeated_title() {
+        let clean = "Derivation follows.\n\\boxed{42}";
+        let answer = run(recipe(), Domain::Math, |wave| {
+            assert_eq!(wave.phase, Phase::Scout);
+            Ok(vec![
+                scout("**\\boxed{42}**\nProof\n\\boxed{42}", 6.0),
+                scout(clean, 5.0),
+                scout("\\boxed{42}\nProof\n\\boxed{42}", 7.0),
+                scout("other", 2.0),
+            ])
+        })
+        .unwrap();
+        assert_eq!(answer.answer, clean);
+    }
+
+    #[test]
+    fn early_exit_prefers_verification_if_only_the_weak_sample_avoids_repetition() {
+        let mut rows = vec![scout("Result\nA\nA", 6.0); 4];
+        rows[3] = scout("A", 1.0);
+        let groups = synthesize::clusters(&rows, Domain::Science);
+        assert!(agreed(&rows, &groups, 4.0).is_none());
     }
 
     #[test]
@@ -189,7 +248,9 @@ mod tests {
         for (budget, cap) in [(4096, 3072), (8192, 6964), (12288, 10752)] {
             assert_eq!(Phase::Deep.cap(budget).tokens, cap);
         }
-        assert_eq!(Phase::Synthesis.cap(1536).tokens, 1024);
+        let synthesis = Phase::Synthesis.budget(4096);
+        assert_eq!(synthesis, 2048);
+        assert_eq!(Phase::Synthesis.cap(synthesis).tokens, 1024);
         for budget in 4..=16384 {
             for pass in [Phase::Scout, Phase::Deep, Phase::Probe, Phase::Synthesis] {
                 let limit = pass.budget(budget);
