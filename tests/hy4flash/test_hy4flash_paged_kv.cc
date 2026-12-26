@@ -1,0 +1,746 @@
+// The host transport exercises the same plane, slot and checkpoint transfers as HIP.
+#include "../../engine/ffi/hy4flash_paged_kv.h"
+#include "../../engine/ffi/hy4flash_backend.h"
+#include "../../engine/model/hy4flash/arena_plan.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+namespace hy = crucible::hy4flash;
+namespace f = crucible::ffi::hy4flash;
+namespace fs = std::filesystem;
+using crucible::ImageSpanDesc;
+using crucible::kLocalTenant;
+using f::Hy4FlashPagedKvManager;
+using f::Hy4FlashPagedKvOptions;
+using Bytes = std::vector<uint8_t>;
+using Ids = std::vector<int>;
+
+#define CHECK(expr) do { if (!(expr)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #expr); } while (0)
+
+struct HostStorage final : f::Hy4FlashPagedStorage {
+  explicit HostStorage(const Hy4FlashPagedKvOptions& opts)
+      : Hy4FlashPagedStorage(opts), stage(Geom().page_payload_bytes) {
+    InitTables(&tables, stage.data());
+    Allocate(hy::kHy4FlashKvOverflowSeg, opts.max_slots);
+    for (uint32_t i = 0; i < opts.initial_segments; ++i) CHECK(TryAllocateSegment(i));
+  }
+  bool TryAllocateSegment(uint32_t id) override {
+    if (id >= hy::kHy4FlashKvMaxSegments || HasSegment(id)) return false;
+    Allocate(id, PagesPerSegment());
+    return true;
+  }
+  void FreeSegment(uint32_t id) override {
+    CHECK(id < hy::kHy4FlashKvMaxSegments && HasSegment(id));
+    SetSegment(id, nullptr);
+    Bytes{}.swap(memory.at(id));
+  }
+  void Synchronize() override {}
+  hy::Hy4FlashKvSegTables tables{};
+  bool fail_restore = false;
+
+ private:
+  void Allocate(uint32_t id, uint32_t pages) {
+    memory.at(id).resize(Geom().SegmentAllocBytes(pages));
+    SetSegment(id, memory.at(id).data());
+  }
+  void CopyPlane(void* dst, size_t dp, const void* src, size_t sp, size_t width) override {
+    for (int s = 0; s < hy::kSparseLayers; ++s) {
+      std::memcpy(static_cast<uint8_t*>(dst) + s * dp, static_cast<const uint8_t*>(src) + s * sp, width);
+    }
+  }
+  void Download(void* dst, const void* src, size_t n) override { std::memcpy(dst, src, n); }
+  void Upload(void* dst, const void* src, size_t n) override {
+    if (fail_restore && n == hy::kSwaRingBytes) throw std::runtime_error("injected restore failure");
+    std::memcpy(dst, src, n);
+  }
+  Bytes stage;
+  std::array<Bytes, hy::kHy4FlashKvTableSlots> memory;
+};
+
+struct Slot {
+  Slot(HostStorage& storage, int id, bool draft = true) : bytes(hy::PlanHy4Slot(draft).bytes) {
+    const auto plan = hy::PlanHy4Slot(draft);
+    device.swa = reinterpret_cast<hy::Hy4KvRow*>(bytes.data() + plan.swa);
+    device.tails = reinterpret_cast<hy::Hy4GroupTail*>(bytes.data() + plan.tails);
+    device.page_ids = reinterpret_cast<int32_t*>(bytes.data() + plan.page_ids);
+    device.rotary = &device_rotary;
+    device.pos_dev = &position;
+    if (draft) {
+      device.draft_indices = reinterpret_cast<int32_t*>(bytes.data() + plan.indices);
+      device.accepted_hidden = hidden.data();
+    }
+    storage.AttachSlot(id, device, history, rotary);
+  }
+  void Commit(std::span<const int> ids, hy::Hy4RotaryState state, int seed) {
+    history = {};
+    for (int token : ids) history.Advance(token);
+    rotary = state;
+    std::memset(device.swa, seed, hy::kSwaRingBytes);
+    std::memset(device.tails, seed + 1, hy::kGroupTailBytes);
+    if (device.draft_indices) {
+      std::iota(device.draft_indices, device.draft_indices + hy::kDraftIndexBytes / sizeof(int32_t), seed);
+      std::iota(hidden.begin(), hidden.end(), float(seed + 3));
+    }
+  }
+  void CheckRestore(std::span<const int> ids, hy::Hy4RotaryState expected, int seed) const {
+    CHECK(position == int(ids.size()));
+    CHECK(history.previous == ids.back());
+    CHECK(history.older == (ids.size() == 1 ? hy::kPad : ids[ids.size() - 2]));
+    for (const auto& st : {rotary, device_rotary}) {
+      CHECK(st.next_time == expected.next_time && st.group_start == expected.group_start);
+    }
+    const auto* start = bytes.data();
+    CHECK(std::all_of(start, start + hy::kSwaRingBytes, [=](auto b) { return b == seed; }));
+    start += hy::kSwaRingBytes;
+    CHECK(std::all_of(start, start + hy::kGroupTailBytes, [=](auto b) { return b == seed + 1; }));
+    if (!device.draft_indices) return;
+    for (int i = 0; i < hy::kDflyLayers * hy::kIdxTokens; ++i) CHECK(device.draft_indices[i] == seed + i);
+    for (int i = 0; i < hy::kHidden; ++i) CHECK(hidden[i] == float(seed + 3 + i));
+  }
+  Bytes bytes;
+  std::array<float, hy::kHidden> hidden{};
+  int32_t position = -1;
+  hy::Hy4DeviceSlot device;
+  hy::Hy4EngramHistory history;
+  hy::Hy4RotaryState rotary{}, device_rotary{};
+};
+
+Hy4FlashPagedKvOptions Options() {
+  Hy4FlashPagedKvOptions o;
+  o.max_slots = 2;
+  o.pages_per_segment = 4;
+  o.reserve_bytes = 0;
+  o.idle_shrink_seconds = 0;
+  o.spill_identity = "fixture|engram=k4|map=7|draft=embedded";
+  return o;
+}
+
+Bytes Pattern(size_t bytes, int seed) {
+  Bytes data(bytes);
+  for (size_t i = 0; i < bytes; ++i) data[i] = uint8_t(i * 71 + i / 251 + seed);
+  return data;
+}
+
+// Independent reference: partial pages contain all KV rows, only complete groups,
+// and (for compact index pages) a separate, shortened array of group scales.
+Bytes Prefix(const hy::Hy4FlashPagedKvGeometry& g, const Bytes& page, int rem) {
+  Bytes out;
+  const size_t groups = rem / 4;
+  auto append = [&](size_t offset, size_t bytes) {
+    out.insert(out.end(), page.data() + offset, page.data() + offset + bytes);
+  };
+  for (int s = 0; s < 12; ++s) {
+    append(g.flat_kv_off[s], rem * g.kv_row_bytes);
+    append(g.flat_index_off[s], groups * (g.compact_index ? 128 : 512));
+    if (g.compact_index) append(g.flat_index_off[s] + 16 * 128, groups * 4);
+  }
+  return out;
+}
+
+void TestPlanes() {
+  auto o = Options();
+  o.initial_segments = o.max_segments = 2;
+  o.draft_enabled = false;
+  for (auto tier : {hy::Hy4KvTier::kBf16, hy::Hy4KvTier::kQ8Latent, hy::Hy4KvTier::kFp8Latent}) {
+    for (bool compact : {false, true}) {
+      o.tier = tier;
+      o.compact_index = compact;
+      HostStorage store(o);
+      Slot slot(store, 1, false);
+      const auto& g = store.Geom();
+      const Bytes page = Pattern(g.page_payload_bytes, 31);
+      store.RestoreKvPage(6, page.data());
+      store.CopyPageRows(3, 6, 64);
+      Bytes output(page.size());
+      store.ExtractKvPage(3, output.data());
+      CHECK(output == page);
+      store.BindSlotPages(1, std::array<int32_t, 2>{6, 3});
+      CHECK(slot.device.page_ids[0] == (1 << 10) + 2 && slot.device.page_ids[1] == 3);
+      CHECK(slot.device.page_ids[2] == (256 << 10) + 1);
+      for (int rem = 1; rem < 64; ++rem) {
+        Bytes tail(g.PartialTailBytes(rem));
+        store.TransferPartialTail(1, 0, rem, tail.data(), false);
+        CHECK(tail == Prefix(g, page, rem));
+        std::fill(output.begin(), output.end(), 0);
+        store.RestoreKvPage(3, output.data());
+        store.TransferPartialTail(1, 1, rem, tail.data(), true);
+        store.ExtractKvPage(3, output.data());
+        CHECK(Prefix(g, output, rem) == tail);
+        CHECK(std::ranges::count(output, 0) == std::ranges::count(tail, 0) + std::ptrdiff_t(page.size() - tail.size()));
+      }
+      store.BindSlotPages(1, std::array<int32_t, 1>{3});
+      CHECK(slot.device.page_ids[0] == 3 && slot.device.page_ids[1] == hy::Hy4FlashOverflowGpuPageId(1));
+    }
+  }
+}
+
+void TestCheckpoints() {
+  auto o = Options();
+  o.pages_per_segment = 8;
+  HostStorage store(o);
+  Slot first(store, 0), second(store, 1);
+  Hy4FlashPagedKvManager m(store, o);
+  CHECK(m.Geom().page_payload_bytes == 983040 && m.SegmentBytes() == 8 * 983040);
+  CHECK(m.StoredCheckpointBytes() >= 17713160 + sizeof(hy::Hy4RotaryState) + hy::kDraftIndexBytes + 3072 * 4);
+  Ids ids(208, 8);
+  std::array<ImageSpanDesc, 1> images{{{60, 66, 64, 64, {5}}}};
+  std::fill(ids.begin() + 60, ids.begin() + 66, hy::kImage);
+  ids[126] = hy::kPad;
+  const std::array<int, 3> bp{74, 129, 194};
+  crucible::PrefillCheckpointPlan plan{.range_end = ids.size(), .prompt_len = ids.size(),
+      .shared_prefix_tokens = 128, .cache_breakpoints = bp, .periodic_interval = 64, .images = images};
+  CHECK(m.PrefillCheckpoints(plan) == std::vector<size_t>({128, 192}));
+  plan.cache_control = "bypass";
+  CHECK(m.PrefillCheckpoints(plan).empty());
+  const auto opened = m.OpenSequence(0, 11, 1, kLocalTenant, "fast", ids, images);
+  CHECK(opened.admitted && !opened.matched_tokens);
+  const auto& tenant = opened.effective_tenant;
+  auto capture = [&](size_t n) {
+    return m.CaptureCheckpoint(0, 1, tenant, std::span(ids).first(n), images);
+  };
+  const auto key = std::span(ids);
+  CHECK(!capture(64));
+  m.MarkWrittenTokens(1, 64);
+  m.CanonicalizeCompletedBlocks(0, 1, 3);
+  first.Commit(key.first(64), {{60, 61, 61}, 60}, 90);
+  CHECK(!capture(64));  // Splits the image.
+  CHECK(!m.Pool().SequenceBlockKey(1, 1));  // Unwritten pages cannot be shared.
+  auto page = Pattern(m.Geom().page_payload_bytes, 29);
+  store.RestoreKvPage(m.PageSpan(1)[1], page.data());
+  m.MarkWrittenTokens(1, 66);
+  first.history.older = hy::kPad;
+  CHECK(!capture(66));  // The host still carries history for the wrong prefix.
+  const hy::Hy4RotaryState partial{{60, 61, 61}, 63};
+  first.Commit(key.first(66), partial, 35);
+  CHECK(capture(66) && capture(66));
+  CHECK(m.Checkpoints().OffGridCount() == 1);
+  auto changed = images;
+  changed[0].digest[0]++;
+  CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, changed) == 0);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, images) == 66);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "fast", key.first(66), images) == 0);  // Rerun the last input.
+  const hy::Hy4RotaryState grid{{125, 125, 125}, 125};
+  m.MarkWrittenTokens(1, 128);
+  m.CanonicalizeCompletedBlocks(0, 1, 2);
+  first.Commit(key.first(128), grid, 61);
+  CHECK(!capture(66) && capture(128));
+  CHECK(!m.CaptureCheckpoint(1, 1, tenant, key.first(128), images));
+  CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, images) == 128);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, images, "bypass") == 0);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, images, "refresh") == 0);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "other-map", ids, images) == 0);
+  auto foreign = kLocalTenant;
+  foreign[0] ^= 12;
+  CHECK(m.PeekMatchTokens(foreign, "fast", ids, images) == 0);
+  auto branch = Ids(key.begin(), key.begin() + 130);
+  branch[66]++;
+  auto tail = m.OpenSequence(1, 12, 2, kLocalTenant, "fast", branch, images);
+  CHECK(tail.admitted && tail.matched_tokens == 66);
+  CHECK(m.Pool().ActiveSharedPageCount() == 1);
+  CHECK(m.PageSpan(2)[1] != m.PageSpan(1)[1]);
+  second.CheckRestore(key.first(66), partial, 35);
+  Bytes restored(page.size());
+  store.ExtractKvPage(m.PageSpan(2)[1], restored.data());
+  CHECK(Prefix(m.Geom(), restored, 2) == Prefix(m.Geom(), page, 2));
+  m.ReleaseSequence(1, 2, true);
+  m.ReleaseSequence(0, 1, true);
+  auto hit = m.OpenSequence(1, 13, 3, kLocalTenant, "fast", ids, images);
+  CHECK(hit.admitted && hit.matched_tokens == 128 && m.WrittenTokens(3) == 128);
+  second.CheckRestore(key.first(128), grid, 61);
+  m.ReleaseSequence(1, 3, true);
+  store.fail_restore = true;
+  bool threw = false;
+  try {
+    (void)m.OpenSequence(1, 14, 4, kLocalTenant, "fast", ids, images);
+  } catch (const std::runtime_error& e) {
+    threw = std::string_view(e.what()) == "injected restore failure";
+  }
+  CHECK(threw && !m.IsSequenceActive(4));
+  CHECK(second.device.page_ids[0] == hy::Hy4FlashOverflowGpuPageId(1));
+  store.fail_restore = false;
+  CHECK(m.OpenSequence(1, 15, 5, kLocalTenant, "fast", ids, images, "bypass").admitted);
+  m.ReleaseSequence(1, 5, false);
+  m.Pool().CheckInvariants();
+}
+
+void TestExactAndPeriodic() {
+  auto o = Options();
+  o.pages_per_segment = 16;
+  o.exact_mode = true;
+  o.tier = hy::Hy4KvTier::kFp8Latent;
+  o.compact_index = true;
+  o.draft_enabled = false;
+  HostStorage store(o);
+  Slot slot(store, 0, false);
+  Hy4FlashPagedKvManager m(store, o);
+  CHECK(m.Geom().tier == hy::Hy4KvTier::kBf16 && !m.Geom().compact_index);
+  crucible::PrefillCheckpointPlan plan{};
+  plan.prompt_len = plan.range_end = 510;
+  plan.periodic_interval = 64;
+  CHECK(m.PrefillCheckpoints(plan).empty());
+  Ids ids(510, 9);
+  const auto first = m.OpenSequence(0, 1, 1, kLocalTenant, "test", ids);
+  CHECK(first.admitted);
+  const auto& tenant = first.effective_tenant;
+  slot.Commit(std::span(ids).first(64), {{64, 64, 64}, 64}, 2);
+  m.MarkWrittenTokens(1, 64);
+  m.CanonicalizeCompletedBlocks(0, 1, 1);
+  CHECK(!m.CaptureCheckpoint(0, 1, tenant, std::span(ids).first(64)));
+  m.MarkWrittenTokens(1, ids.size());
+  m.CanonicalizeCompletedBlocks(0, 1, 7);
+  const std::array<int, 4> extra{1, 5, hy::kPad, hy::kImage};
+  CHECK(m.CommitDecodeTokens(0, 1, extra, true, false, [](uint64_t) {}) == crucible::PagedCommitOutcome::Ok);
+  ids.insert(ids.end(), extra.begin(), extra.end());
+  slot.Commit(ids, {{512, 512, 512}, 514}, 47);
+  CHECK(!m.MaybeCaptureDecodeCheckpoint(0, 1, tenant, ids, 2));
+  CHECK(m.MaybeCaptureDecodeCheckpoint(0, 1, tenant, ids, extra.size()));
+  m.ReleaseSequence(0, 1, true);
+  ids.push_back(12);
+  CHECK(m.OpenSequence(0, 2, 2, kLocalTenant, "test", ids).matched_tokens == 514);
+  slot.CheckRestore(std::span(ids).first(514), {{512, 512, 512}, 514}, 47);
+  m.ReleaseSequence(0, 2, false);
+  m.Pool().CheckInvariants();
+}
+
+void TestLifoAndForks() {
+  auto o = Options();
+  o.pages_per_segment = 2;
+  HostStorage store(o);
+  Slot a(store, 0), b(store, 1);
+  Hy4FlashPagedKvManager m(store, o);
+  CHECK(m.OpenSequence(0, 1, 1, kLocalTenant, "", Ids(64, 1)).admitted);
+  CHECK(m.OpenSequence(1, 2, 2, kLocalTenant, "", Ids(64, 2)).admitted);
+  std::vector<uint64_t> paused;
+  const auto pause = [&](uint64_t seq) { paused.push_back(seq); };
+  CHECK(m.EnsureCapacityForStep(1, 1, true, pause) == crucible::PagedCommitOutcome::Ok);
+  CHECK(paused == std::vector<uint64_t>{2} && !m.IsSequenceActive(2));
+  CHECK(m.Pool().Stats().preemptions == 1);
+  CHECK(m.CommitDecodeTokens(0, 1, Ids(64, 8), true, false, pause) == crucible::PagedCommitOutcome::Ok);
+  CHECK(m.EnsureCapacityForStep(1, 1, true, pause) == crucible::PagedCommitOutcome::SingleSessionCeiling);
+  m.ReleaseSequence(0, 1, false);
+  std::mt19937 rng(891);
+  for (uint64_t i = 10; i < 90; ++i) {
+    const int rem = int(rng() % 63) + 1;
+    CHECK(m.OpenSequence(0, i, i, kLocalTenant, "", Ids(rem, int(i))).admitted);
+    const auto page = Pattern(m.Geom().page_payload_bytes, int(i));
+    store.RestoreKvPage(m.PageSpan(i).front(), page.data());
+    m.MarkWrittenTokens(i, rem);
+    CHECK(m.Pool().ForkSequence(i, i + 100, i + 100));
+    CHECK(m.MakeTailPrivate(0, i));
+    const auto pid = m.PageSpan(i).front();
+    CHECK(pid != m.PageSpan(i + 100).front());
+    Bytes actual(page.size());
+    store.ExtractKvPage(pid, actual.data());
+    CHECK(Prefix(m.Geom(), actual, rem) == Prefix(m.Geom(), page, rem));
+    CHECK(m.Pool().ReleaseSequence(i + 100, false));
+    CHECK(m.CommitDecodeTokens(0, i, Ids(rng() % 8 + 1, 44), true, false, pause) == crucible::PagedCommitOutcome::Ok);
+    m.Pool().CheckInvariants();
+    m.ReleaseSequence(0, i, rng() & 1);
+  }
+  bool threw = false;
+  try {
+    f::Hy4FlashPagedKvPolicy(store).OnDecodeCowCopy({});
+  } catch (const std::logic_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+  m.Pool().CheckInvariants();
+}
+
+void TestResize() {
+  auto o = Options();
+  o.pages_per_segment = 2;
+  o.max_segments = 3;
+  HostStorage store(o);
+  Slot a(store, 0), b(store, 1);
+  Hy4FlashPagedKvManager m(store, o);
+  m.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{95ULL << 30, 0.0, true, {}});
+  CHECK(m.OpenSequence(0, 1, 1, kLocalTenant, "", Ids(128, 1)).admitted);
+  CHECK(m.OpenSequence(1, 2, 2, kLocalTenant, "", Ids(80, 2)).admitted);
+  CHECK(m.Pool().AllocatedSegments() == 3 && b.device.page_ids[0] == 1024);
+  auto page = Pattern(m.Geom().page_payload_bytes, 97);
+  store.RestoreKvPage(m.PageSpan(2)[1], page.data());
+  m.ReleaseSequence(0, 1, false);
+  (void)m.ReleaseSegmentsJson(1);
+  CHECK(m.Pool().AllocatedSegments() == 1 && !store.HasSegment(1));
+  CHECK(m.Pool().Stats().page_relocations == 2 && b.device.page_ids[0] < 2);
+  Bytes after(page.size());
+  store.ExtractKvPage(m.PageSpan(2)[1], after.data());
+  CHECK(after == page);
+  m.Pool().CheckInvariants();
+  m.ReleaseSequence(1, 2, false);
+}
+
+struct Scratch {
+  Scratch() {
+    auto path = (fs::temp_directory_path() / "hy4flash-test-XXXXXX").string();
+    if (!::mkdtemp(path.data())) throw std::runtime_error("mkdtemp failed");
+    root = path;
+  }
+  ~Scratch() {
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    if (ec) std::fprintf(stderr, "cannot remove spill fixture: %s\n", ec.message().c_str());
+  }
+  fs::path root;
+};
+
+void ToggleByte(const fs::path& path) {
+  std::fstream io(path, std::ios::in | std::ios::out | std::ios::binary);
+  io.seekg(4096);
+  char byte = 0;
+  CHECK(io.get(byte));
+  io.seekp(4096);
+  CHECK(io.put(char(byte ^ 0x45)));
+}
+
+void TestSpill() {
+  Scratch scratch;
+  auto o = Options();
+  o.state_dir = scratch.root.string();
+  const auto page = Pattern(983040, 73);
+  const hy::Hy4RotaryState rotary{{61, 61, 61}, 61};
+  Ids prompt(64, 21);
+  std::array<ImageSpanDesc, 1> images{{{40, 46, 64, 64, {14}}}};
+  std::fill(prompt.begin() + 40, prompt.begin() + 46, hy::kImage);
+  fs::path file;
+  {
+    HostStorage store(o);
+    Slot slot(store, 0);
+    Hy4FlashPagedKvManager m(store, o);
+    const auto opened = m.OpenSequence(0, 1, 1, kLocalTenant, "steady", prompt, images);
+    CHECK(opened.admitted);
+    slot.Commit(prompt, rotary, 41);
+    store.RestoreKvPage(m.PageSpan(1).front(), page.data());
+    m.MarkWrittenTokens(1, 64);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    CHECK(m.CaptureCheckpoint(0, 1, opened.effective_tenant, prompt, images));
+    const auto key = m.Pool().SequenceBlockKey(1, 0);
+    CHECK(key && m.SpillStore());
+    file = m.SpillStore()->PageDirectory() / m.SpillStore()->PageFileStem(*key);
+    m.ReleaseSequence(0, 1, true);
+    CHECK(m.SpillColdPages(1) == 1);
+    m.FlushSpills();
+    CHECK(m.SpillStore()->HasPage(*key) && m.SpillStore()->HasGdpCheckpoint(*key));
+    m.Pool().CheckInvariants();
+  }
+  prompt.push_back(9);
+  auto reload = [&](const Hy4FlashPagedKvOptions& opts, bool hit) {
+    HostStorage store(opts);
+    Slot slot(store, 1);
+    Hy4FlashPagedKvManager m(store, opts);
+    CHECK(m.PeekMatchTokens(kLocalTenant, "steady", prompt, images) == 0);
+    const auto result = m.OpenSequence(1, 2, 2, kLocalTenant, "steady", prompt, images);
+    CHECK(result.admitted && result.matched_tokens == (hit ? 64 : 0));
+    if (hit) {
+      CHECK(m.SpillStore()->PagesReloadedTotal() == 1);
+      Bytes actual(page.size());
+      store.ExtractKvPage(m.PageSpan(2).front(), actual.data());
+      CHECK(page == actual);
+      slot.CheckRestore(std::span(prompt).first(64), rotary, 41);
+    }
+    m.ReleaseSequence(1, 2, false);
+    m.Pool().CheckInvariants();
+  };
+  reload(o, true);
+  auto changed = o;
+  changed.exact_mode = true;
+  reload(changed, false);
+  changed = o;
+  changed.spill_identity = "fixture|engram=bf16|map=7|draft=embedded";
+  reload(changed, false);
+  for (auto ext : {".kvp", ".gdp"}) {
+    const auto path = file.string() + ext;
+    const auto copy = scratch.root / "clean";
+    fs::copy_file(path, copy);
+    ToggleByte(path);
+    reload(o, false);  // Same size and header. Only the SHA-256 check detects this change.
+    CHECK(!fs::exists(path));
+    fs::rename(copy, path);
+  }
+}
+
+// Exercise the production loop in reversed packed order with a target whose
+// next token and first draft mismatch are known independently.
+struct SequenceTarget {
+  struct Input {
+    int physical;
+    std::span<const int> tokens;
+    std::span<const hy::Hy4Axes> axes;
+    bool image;
+  };
+  struct State : Slot {
+    using Slot::Slot;
+    int pos = 0;
+    void Reset(int) { pos = 0; history = {}; rotary = {}; }
+  };
+  State a, b;
+  Ids commits, image_offsets;
+  bool sampled = false;
+  int expected_screen = 0;
+  explicit SequenceTarget(HostStorage& device) : a(device, 0), b(device, 1) {}
+  State& Slot(int index) { return index ? b : a; }
+  int Stream() const { return 0; }
+  Ids Propose(int physical, int anchor, int limit) {
+    Ids ids(limit);
+    std::iota(ids.begin(), ids.end(), anchor + 1);
+    if (physical && limit > 2) ids[2] += 1;
+    return ids;
+  }
+  std::vector<float> Forward(std::span<const Input> batch, crucible::engram::PassKind kind, bool score, int top) {
+    CHECK(top == (score && kind != crucible::engram::PassKind::kVerify ? expected_screen : 0));
+    std::vector<float> values;
+    for (const auto& in : batch) {
+      const auto& slot = Slot(in.physical);
+      CHECK(!in.tokens.empty());
+      CHECK(slot.rotary.next_time == (in.axes.empty() ? slot.pos : in.axes.front().time));
+      if (in.image) {
+        CHECK(std::ranges::all_of(in.tokens, [](int token) { return token == hy::kImage; }));
+        CHECK(in.axes.size() == 3 && in.axes[2].width == 3);
+      }
+      if (!score) continue;
+      const auto rows = kind == crucible::engram::PassKind::kVerify ? in.tokens : in.tokens.last(1);
+      for (int id : rows) {
+        const auto start = values.size();
+        values.resize(start + hy::kVocab, -100.f);
+        values[start + id + 1] = 1.f;
+        if (sampled) values[start + id + 2] = .75f;
+      }
+    }
+    return values;
+  }
+  void CommitVerify(std::span<const int> accepted) { commits.assign(accepted.begin(), accepted.end()); }
+  std::vector<float> Encode(std::span<const uint8_t> rgb, int height, int width, bool split) {
+    CHECK(split && height == 64 && width == 64 && rgb.size() == 3 * 64 * 64);
+    CHECK(rgb[0] == 60 && rgb.back() == 60);
+    return {6.f};
+  }
+  void StageImage(std::span<const float> saved, int first, int rows) {
+    CHECK(saved.size() == 1 && saved.front() == 6.f && rows == 3);
+    image_offsets.push_back(first);
+  }
+};
+
+struct ScreenGrammar : crucible::GrammarState {
+  bool Accept(int) override { return true; }
+  void Rollback(int) override {}
+  void FillMask(std::span<uint32_t> mask) override { std::ranges::fill(mask, UINT32_MAX); }
+  bool Terminated() const override { return false; }
+};
+
+void TestScreenPolicy() {
+  f::Options options;
+  options.numerics.head_screen = true;
+  crucible::ffi::OpenRequest req;
+  req.ids = {4};
+  const auto blocks = [&] {
+    return f::Turn(1, 1, 0, 128, req, false, {}).Screen(options, 6, 1);
+  };
+  CHECK(blocks() == 32);  // Default greedy has no top-k filter.
+  req.top_k = 40;
+  CHECK(blocks() == 32);
+  req.spec = 7;
+  CHECK(blocks() == 32);  // Ordinary target pass with a drafter available.
+  req.temperature = .7;
+  req.top_k = 20;
+  CHECK(blocks() == 64);
+  req.top_k = 0;
+  CHECK(blocks() == 0);
+  req.top_k = 20;
+  req.top_logprobs = 1;
+  CHECK(blocks() == 0);
+  req.top_logprobs = 0;
+  req.presence_penalty = .1;
+  CHECK(blocks() == 0);
+  req.presence_penalty = 0;
+  f::Turn turn(1, 1, 0, 128, req, false, {});
+  turn.grammar = std::make_shared<crucible::Constraint>(std::make_unique<ScreenGrammar>(), hy::kVocab, f::kEos, false);
+  CHECK(turn.Screen(options, 6, 1) == 0);
+  options.numerics.exact_mode = true;
+  CHECK(blocks() == 0);
+  options.numerics = {};
+  CHECK(blocks() == 0);
+}
+
+// Each anchor fits in the last row of its page. The drafts need two
+// additional pages, but the initial segment has only one free page.
+void TestDraftGrowth(bool allow_growth) {
+  auto config = f::ParseFlags({"test", {"--streams", "2", "--ctx", "192", "--prefill", "128"}});
+  config.numerics.head_screen = false;
+  auto options = Options();
+  options.max_segments = allow_growth ? 2 : 1;
+  auto storage = std::make_unique<HostStorage>(options);
+  auto& pages = *storage;
+  auto compute = std::make_unique<SequenceTarget>(pages);
+  auto& target = *compute;
+  std::vector<float> last;
+  f::RuntimeSession<SequenceTarget> session(config, f::ModelInfo(config, false, true), config.session,
+      std::move(compute), std::move(storage), options, {}, last, 6);
+  for (int id : {1, 2}) {
+    crucible::ffi::OpenRequest r;
+    r.ids.assign(64 * id - 1, id);
+    r.max_tokens = 10;
+    r.spec = 7;
+    r.cache_control = "bypass";
+    size_t cursor = 0;
+    CHECK(session.Open(id, r).size() == 1);
+    CHECK(session.Chunk(id, cursor).at(0).token == id + 1);
+  }
+  CHECK(!pages.HasSegment(1));
+  const auto events = session.VerifyStep({1, 2});
+  CHECK(pages.HasSegment(1) == allow_growth);
+  CHECK(target.commits == Ids({8, allow_growth ? 3 : 1}));
+  CHECK(std::ranges::all_of(events, [](const auto& e) { return e.kind == CRUCIBLE_EVENT_TOKEN; }));
+  session.Close(1);
+  session.Close(2);
+  session.Settle();
+}
+
+void TestSession() {
+  auto config = f::ParseFlags({"test", {"--streams", "2", "--ctx", "128", "--prefill", "3"}});
+  config.numerics = {.exact_mode = false, .head_screen = true, .draft_confidence = true, .mid_prompt_checkpoints = true};
+  auto options = Options();
+  auto storage = std::make_unique<HostStorage>(options);
+  auto compute = std::make_unique<SequenceTarget>(*storage);
+  auto& target = *compute;
+  std::vector<float> last;
+  f::RuntimeSession<SequenceTarget> session(config, f::ModelInfo(config, true, true), config.session,
+      std::move(compute), std::move(storage), options, {}, last, 6);
+  auto req = f::ParseOpenFields(R"({"ids":[2,120002,120120,5,6],"max_tokens":11,"spec":7,"top_logprobs":2})");
+  size_t cursor = 0;
+  for (uint64_t id : {4, 9}) {
+    CHECK(session.Open(id, req).at(0).kind == CRUCIBLE_EVENT_OPENED);
+    CHECK(session.Chunk(id, cursor).empty() && cursor == 3);
+    const auto events = session.Chunk(id, cursor);
+    CHECK(cursor == 5 && events.size() == 1 && events.front().token == 7);
+    CHECK(events.front().logprobs.size() == 2);
+  }
+  const auto verified = session.VerifyStep({9, 4});
+  CHECK(verified.size() == 11);
+  CHECK(target.commits == Ids({3, 8}));
+  CHECK(target.b.pos == 8 && target.b.history.older == 8 && target.b.history.previous == 9);
+  CHECK(target.a.pos == 13 && target.a.history.older == 13 && target.a.history.previous == 14);
+  const auto final = session.SpecStep(4);
+  CHECK(final.size() == 3 && final.front().token == 16 && final.back().kind == CRUCIBLE_EVENT_DONE);
+  CHECK(final.back().completion_tokens == 11 && final.back().draft_accepted == 8);
+  CHECK(session.Step({9}).at(0).token == 11);
+  session.Close(9);
+  req.ids = {2, 3};
+  req.max_tokens = 9;
+  req.stop_ids = {6};
+  CHECK(session.Open(11, req).size() == 1);
+  CHECK(session.Chunk(11, cursor).at(0).token == 4);
+  const auto stop = session.SpecStep(11);
+  CHECK(stop.size() == 3 && stop.back().stopped && target.a.pos == 4);
+  CHECK(target.a.history.previous == 5 && target.a.history.older == 4);
+
+  Scratch scratch;
+  const auto path = scratch.root / "image.rgb";
+  Bytes rgb(64 * 64 * 3, 60);
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(rgb.data()), rgb.size());
+  crucible::Sha256 sha;
+  const uint8_t shape[] = {64, 0, 0, 0, 64, 0, 0, 0};
+  sha.Update(shape, sizeof(shape));
+  sha.Update(rgb.data(), rgb.size());
+  req.images = {{1, 64, 64, std::string(64, '0'), path.string()}};
+  req.ids = {120118, hy::kImage, hy::kImage, hy::kImage, hy::kImage, hy::kImage, hy::kImage, 120119, 30};
+  req.max_tokens = 1;
+  try {
+    (void)session.Open(12, req);
+    CHECK(false);
+  } catch (const crucible::ffi::Failure& e) {
+    CHECK(e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && !session.Poisoned());
+  }
+  req.images[0].digest = sha.HexDigest();
+  CHECK(session.Open(12, req).at(0).cached_tokens == 0);
+  for (int n : {1, 4, 7}) CHECK(session.Chunk(12, cursor).empty() && int(cursor) == n);
+  CHECK(session.Chunk(12, cursor).at(0).token == 31 && cursor == 9);
+  CHECK(target.a.rotary.next_time == 6 && target.image_offsets == Ids({0, 3}));
+  req.ids.push_back(31);
+  CHECK(session.Open(13, req).at(0).cached_tokens == 9);
+  CHECK(session.Chunk(13, cursor).at(0).token == 32 && cursor == 10);
+  CHECK(target.a.rotary.next_time == 7 && target.image_offsets.size() == 2);
+  req.tenant[2] ^= 1;
+  CHECK(session.Open(14, req).at(0).cached_tokens == 0);
+  session.Close(14);
+
+  // The prefill uses the shortlist. The very next call verifies all eight rows
+  // against the full vocabulary, despite an identical sampling configuration.
+  target.expected_screen = 32;
+  crucible::ffi::OpenRequest greedy;
+  greedy.ids = {5, 6};
+  greedy.max_tokens = 9;
+  greedy.spec = 7;
+  CHECK(session.Open(16, greedy).size() == 1);
+  CHECK(session.Chunk(16, cursor).at(0).token == 7);
+  CHECK(session.SpecStep(16).back().draft_accepted == 7);
+  target.expected_screen = 0;
+
+  // A mismatch consumes one target draw, not the whole speculative block.
+  // Vary the request length so that verification also ends on a clipped chain.
+  target.sampled = true;
+  const auto generate = [&](int depth, int seed) {
+    crucible::ffi::OpenRequest r;
+    r.ids = {1, 2, 3};
+    r.max_tokens = 8 + seed;
+    r.cache_control = "bypass";
+    r.spec = depth;
+    r.seed = seed;
+    r.temperature = .8;
+    r.top_k = 2;
+    r.repetition_penalty = 1.2;
+    CHECK(session.Open(15, r).at(0).cached_tokens == 0);
+    Ids tokens;
+    auto events = session.Chunk(15, cursor);
+    for (;;) {
+      CHECK(!events.empty());
+      for (const auto& event : events) {
+        if (event.kind == CRUCIBLE_EVENT_TOKEN) tokens.push_back(event.token);
+        else CHECK(event.kind == CRUCIBLE_EVENT_DONE);
+      }
+      CHECK(int(tokens.size()) <= r.max_tokens);
+      if (events.back().kind == CRUCIBLE_EVENT_DONE) break;
+      events = depth ? session.SpecStep(15) : session.Step({15});
+    }
+    CHECK(int(tokens.size()) == r.max_tokens);
+    CHECK(target.a.pos == int(r.ids.size()) + r.max_tokens - 1);
+    CHECK(target.a.history.previous == tokens[tokens.size() - 2]);
+    return tokens;
+  };
+  for (int seed = 0; seed < 5; ++seed) {
+    const auto single = generate(0, seed);
+    CHECK(generate(7, seed) == single);
+  }
+  session.Settle();
+  CHECK(!session.Poisoned());
+}
+}  // namespace
+
+int main() try {
+  TestScreenPolicy();
+  TestDraftGrowth(false);
+  TestDraftGrowth(true);
+  TestSession();
+  TestPlanes();
+  TestCheckpoints();
+  TestExactAndPeriodic();
+  TestLifoAndForks();
+  TestResize();
+  TestSpill();
+  std::puts("hy4flash paged KV: all host tests passed");
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "hy4flash paged KV: %s\n", e.what());
+  return 1;
+}

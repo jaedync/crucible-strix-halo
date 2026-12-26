@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Host-only ABI inspection. The production library links hy4flash_ffi.hip instead.
+#include "hy4flash_backend.h"
+
+namespace crucible::ffi::hy4flash {
+
+class InspectionSession final : public Hy4Session {
+ public:
+  explicit InspectionSession(SessionInfo info) : info_(info) {}
+  SessionInfo Info() const override { return info_; }
+  bool Poisoned() const override { return false; }
+  Events Open(uint64_t, const OpenRequest&) override { Refuse(); }
+  Events Chunk(uint64_t, size_t&) override { Refuse(); }
+  Events Step(const std::vector<uint64_t>&) override { Refuse(); }
+  Events VerifyStep(const std::vector<uint64_t>&) override { Refuse(); }
+  Events SpecStep(uint64_t) override { Refuse(); }
+  void Settle() override {}
+  void Close(uint64_t) override { Refuse(); }
+  [[noreturn]] static void Refuse() {
+    throw Failure(CRUCIBLE_E_REFUSED, "hy4flash: inference requires the GPU plugin");
+  }
+ private:
+  SessionInfo info_;
+};
+
+class Inspector final : public EngineBackend {
+ public:
+  explicit Inspector(const Options& opts) : opts_(opts) {
+    const std::filesystem::path root(opts.load.checkpoint);
+    const auto config = h::ParseConfig(h::ReadConfig((root / "config.json").string()));
+    if (!config.exl3) throw Failure(CRUCIBLE_E_CONFIG, "hy4flash: the target must use EXL3");
+    const auto draft = opts.mtp.empty() ? root / "mtp.safetensors" : std::filesystem::path(opts.mtp);
+    info_ = ModelInfo(opts, opts.vision, opts.load.mtp_window != 0 && std::filesystem::is_regular_file(draft));
+  }
+  EngineInfo Info() const override { return info_; }
+  std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& sc) override {
+    const auto draft = opts_.mtp.empty() ? h::kExl3DraftBytes : h::kBf16DraftBytes;
+    const auto plan = Arena(opts_, sc, h::kHonkwareTextBytes, info_.has_vision ? h::kPackedVisionBytes : 0,
+                            info_.max_spec ? draft : 0, 6);
+    if (!plan.fits()) throw Failure(CRUCIBLE_E_REFUSED, std::string(plan.refusal));
+    return std::make_unique<InspectionSession>(SessionInfo{sc.slots, info_.context, info_.prefill_rows});
+  }
+  int LogitRows() const override { return 0; }
+  void CopyLogits(int, int, float*) override { InspectionSession::Refuse(); }
+ private:
+  Options opts_;
+  EngineInfo info_;
+};
+
+std::unique_ptr<EngineBackend> Inspect(const Options& o) { return std::make_unique<Inspector>(o); }
+}  // namespace crucible::ffi::hy4flash
+
+namespace crucible::ffi {
+std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
+  return hy4flash::Inspect(hy4flash::Defaults(cfg));
+}
+std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& cfg, LineSink sink) {
+  return std::make_unique<hy4flash::Serve>(cfg, std::move(sink), hy4flash::Inspect);
+}
+}  // namespace crucible::ffi
