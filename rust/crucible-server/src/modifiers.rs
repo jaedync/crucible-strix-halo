@@ -80,11 +80,11 @@ fn strip_modifier_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn starts_with_modifier(s: &str) -> bool {
-    ["-prime", "-canon", "-loop", "-ablit"].iter().any(|k| strip_modifier_prefix(s, k).is_some())
+    ["-prime", "-canon", "-loop", "-ablit", "-pro"].iter().any(|k| strip_modifier_prefix(s, k).is_some())
 }
 
 fn is_modifier_token(token: &str) -> bool {
-    matches!(token, "prime" | "canon" | "loop" | "ablit" | "looped" | "abliterated")
+    matches!(token, "prime" | "canon" | "loop" | "ablit" | "looped" | "abliterated" | "pro" | "n4" | "n8" | "n16")
 }
 
 fn classify_loop_tail(tail: &str) -> Result<i64, SuffixError> {
@@ -104,6 +104,9 @@ fn classify_loop_tail(tail: &str) -> Result<i64, SuffixError> {
 fn parse_suffix(s: &str) -> Result<Modifiers, SuffixError> {
     if s.starts_with('-') && s.split('-').any(|part| part == "pro") {
         let (head, tail) = s.rsplit_once("-pro").ok_or(SuffixError::BadOrder)?;
+        if !starts_with_modifier(s) && !head.split('-').skip(1).all(is_modifier_token) {
+            return Err(SuffixError::NotModifier);
+        }
         let n = match tail {
             "" => 0,
             "-n4" => 4,
@@ -111,13 +114,12 @@ fn parse_suffix(s: &str) -> Result<Modifiers, SuffixError> {
             "-n16" => 16,
             _ => return Err(SuffixError::BadOrder),
         };
-        let (canon, ablate) = match head {
-            "" => (false, false),
-            "-prime" => (true, false),
-            "-ablit" => (false, true),
-            "-prime-ablit" => (true, true),
-            _ => return Err(SuffixError::BadOrder),
-        };
+        let prime = strip_modifier_prefix(head, "-prime");
+        let canon = prime.is_some();
+        let ablate = prime.unwrap_or(head) == "-ablit";
+        if !ablate && !prime.unwrap_or(head).is_empty() {
+            return Err(SuffixError::BadOrder);
+        }
         return Ok(Modifiers { canon, passes: 0, ablate, pro: Some(n) });
     }
     // Long IDs predate prime. Their combined form puts ablation first.
@@ -128,7 +130,6 @@ fn parse_suffix(s: &str) -> Result<Modifiers, SuffixError> {
     if legacy == Some("") {
         return Ok(Modifiers { ablate: true, ..Modifiers::default() });
     }
-    // Accept -canon as a silent compatibility alias for -prime.
     let prime = strip_modifier_prefix(s, "-prime").or_else(|| strip_modifier_prefix(s, "-canon"));
     let rest = prime.unwrap_or(s);
     let ablate = rest.strip_suffix("-ablit").filter(|head| head.is_empty() || head.starts_with('-'));

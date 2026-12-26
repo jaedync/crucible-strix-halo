@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
+mod requests;
 mod scheduler;
 
 const CHAT: &str = "/v1/chat/completions";
@@ -28,6 +29,13 @@ struct State {
     disconnect: usize,
     agree: bool,
     missing_confidence: bool,
+    constraint_starts: Mutex<Vec<Option<i64>>>,
+    fail_submit: bool,
+    fail_grammar: bool,
+    stop_at: usize,
+    context: Option<i64>,
+    calls: AtomicUsize,
+    prompts: Mutex<Vec<String>>,
 }
 
 struct Fake(Arc<State>);
@@ -43,6 +51,10 @@ impl Job for Trial {
     fn next_event(&self, _: f64) -> Res<Option<Value>> {
         if self.state.disconnect > 0 && self.state.waves.lock().unwrap().len() == self.state.disconnect {
             return Ok(None);
+        }
+        self.state.calls.fetch_add(1, SeqCst);
+        if self.state.fail_grammar {
+            return Ok(Some(Value::Dict(dict! {"event" => "error", "status" => 400i64, "error" => "invalid grammar"})));
         }
         Ok(self.events.lock().unwrap().pop_front())
     }
@@ -76,6 +88,9 @@ impl Fake {
 }
 
 impl Backend for Fake {
+    fn context(&self) -> Value {
+        self.0.context.map(Value::Int).unwrap_or(Value::Null)
+    }
     fn engine_identity(&self) -> Option<EngineIdentity> {
         Some(EngineIdentity { arch: "qwen4_moe".into(), append_op: true, constraint_ready: true, ..Default::default() })
     }
@@ -112,8 +127,15 @@ impl Backend for Fake {
         assert_eq!(self.0.active.load(SeqCst), 0, "all earlier leases must be cancelled first");
         assert!(!opts.contains_key("thinking_dry"));
         assert!(matches!(opts.get("crucible_confidence"), Some(Value::Bool(true))));
+        if self.0.fail_submit {
+            return Err(ApiError::status("full queue", 429).into());
+        }
         self.0.waves.lock().unwrap().push(rows.len());
         let words = self.render_chat(&rows[0])?;
+        self.0.prompts.lock().unwrap().push(words.clone());
+        if self.0.stop_at != 0 && rows.len() > 1 {
+            return Ok(rows.iter().map(|_| self.job(ids.len(), &[2, 3, 4])).collect());
+        }
         let tokens: &[i64] = if rows.len() > 1 {
             assert_eq!(crate::pyval::as_int(opts.get("think_cap")), Some(2));
             assert!(rows.iter().all(|r| self.render_chat(r).unwrap() == words));
@@ -133,6 +155,7 @@ impl Backend for Fake {
         Ok(rows.iter().map(|_| self.job(ids.len(), tokens)).collect())
     }
     fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, opts: &Dict) -> Res<JobRef> {
+        self.0.constraint_starts.lock().unwrap().push(crate::pyval::as_int(opts.get("constraint_from")));
         assert!(ids.ends_with(&[9; 18]));
         assert!(opts.contains_key("think_cap"));
         assert_eq!(request.in_thinking, Some(true));
@@ -184,7 +207,18 @@ impl Tokenizer for Fake {
         self.decode(&[id])
     }
     fn decode(&self, ids: &[i64]) -> Res<String> {
-        let pieces = ["", "note", "</think>", "alpha", "beta", "gamma", "delta", "C1: input zero", "integrated", "cue"];
+        let pieces = [
+            "",
+            "note",
+            if self.0.stop_at == 1 { "</think>alpha" } else { "</think>" },
+            "alpha",
+            "beta",
+            "gamma",
+            "delta",
+            "C1: input zero",
+            "integrated",
+            "invariant-cue",
+        ];
         Ok(ids.iter().map(|&id| pieces[id as usize]).collect())
     }
 }
@@ -278,122 +312,17 @@ fn chat(extra: &str) -> String {
 }
 
 #[test]
-fn pro_suffix_is_terminal_and_does_not_shadow_opaque_ids() {
-    use crate::modifiers::resolve;
-    let mut opts = crate::api::ValidateOptions::new("m");
-    opts.model_aliases = vec!["served-pro".into()];
-    let req = |model: &str| dict! {"model" => model};
-    for id in ["m-pro", "m-prime-pro-n8", "m-ablit-pro-n4", "served-pro-prime-ablit-pro-n16"] {
-        let (_, mode) = resolve(&req(id), &opts).unwrap();
-        let root = if id.starts_with("served-pro") { "served-pro" } else { "m" };
-        assert_eq!(mode.id(root), id);
-        assert!(mode.names().any(|name| name == "pro"), "{id}");
-    }
-    assert_eq!(resolve(&req("served-pro"), &opts).unwrap().1.names().count(), 0);
-    for id in ["m-pro-n1", "m-pro-n04", "m-pro-n16-prime", "m-n8-pro", "m-pro-pro", "m-loop-pro", "m-pro-ablit"] {
-        assert_eq!(resolve(&req(id), &opts).unwrap_err().status, 400, "{id}");
-    }
-    assert_eq!(resolve(&req("m-prototype"), &opts).unwrap_err().status, 404);
-    let old = resolve(&req("m-ablit-loop"), &opts).unwrap_err();
-    assert_eq!(old.message, "Use model suffixes in this order: -prime, -loop, -ablit.");
-    assert!(resolve(&req("m-loop-pro"), &opts).unwrap_err().message.contains("-pro"));
-}
-
-#[test]
-fn reject_before_admission() {
-    for (path, body, ready) in [
-        (CHAT, chat(""), false),
-        (CHAT, chat(r#", "n": 2"#), true),
-        (CHAT, chat(r#", "enable_thinking":false"#), true),
-        (CHAT, chat(r#", "top_logprobs":1"#), true),
-        (CHAT, chat(r#", "top_logprobs": 1, "logprobs": true"#), true),
-        (CHAT, chat("").replace("-pro", "-loop-pro"), true),
-        (CHAT, chat("").replace("-pro-n16", "-pro-prime"), true),
-        ("/v1/completions", r#"{"model":"crucible-pro","prompt":"hello"}"#.into(), true),
+fn strategy_continuations_replay_constraints_from_the_original_prompt_only() {
+    for (extra, expected) in [
+        ("", None),
+        (r#", "response_format":{"type":"json_object"}"#, Some(1024)),
+        (
+            r#", "response_format":{"type":"json_schema","json_schema":{"name":"a","schema":{"type":"object"}}}"#,
+            Some(1024),
+        ),
     ] {
-        let state = http(State::default(), path, body, ready);
-        assert_eq!(*state.status.lock().unwrap(), [400]);
-        assert_eq!(state.issued.load(SeqCst), 0);
-    }
-}
-
-#[test]
-fn synthesis_and_scout_exit_bill_all_completions_and_hide_private_cues() {
-    for agree in [false, true] {
-        let state = http(State { agree, ..Default::default() }, CHAT, chat(""), true);
-        let raw = state.replies.lock().unwrap();
-        assert_eq!(*state.status.lock().unwrap(), [200], "{raw}");
-        let packet = pyjson::loads(&raw).unwrap();
-        let count = packet.get("usage").unwrap().get("completion_tokens").unwrap();
-        assert_eq!(crate::pyval::as_int(Some(count)), Some(if agree { 16 } else { 68 }));
-        let waves = if agree { vec![4] } else { vec![4, 12, 1, 1] };
-        assert_eq!(*state.waves.lock().unwrap(), waves);
-        assert!(raw.contains(if agree { "alpha" } else { "integrated" }));
-        assert!(!raw.contains("cue") && !raw.contains("input zero"));
-        let heat = state.heat.lock().unwrap();
-        assert_eq!(heat.last().unwrap().1, "tool_calls");
-        assert!(heat.iter().any(|(_, reason)| reason == "stop"));
-        assert!(!heat.iter().any(|(_, reason)| reason == "cancelled"));
-        let details = packet.get("usage").unwrap().get("prompt_tokens_details").unwrap();
-        assert_eq!(crate::pyval::as_int(details.get("cached_tokens")), Some(37));
-    }
-}
-
-#[test]
-fn an_opening_score_without_a_decode_window_cannot_certify_a_win() {
-    let state = State { agree: true, missing_confidence: true, ..Default::default() };
-    let result = http(state, CHAT, chat(""), true);
-    assert_eq!(*result.waves.lock().unwrap(), [4, 12, 1, 1]);
-}
-
-#[test]
-fn disconnect_at_every_barrier_cancels_the_current_wave() {
-    for disconnect in 1..=4 {
-        let state = http(State { disconnect, ..Default::default() }, CHAT, chat(r#", "stream":true"#), true);
-        assert_eq!(state.waves.lock().unwrap().len(), disconnect);
-        assert_eq!(*state.replies.lock().unwrap(), ": keepalive\n\n");
-    }
-}
-
-#[test]
-fn eval_receipt_contains_the_exact_branches_and_excludes_probe_and_judge() {
-    let body = chat(r#", "stream":true, "stream_options":{"include_usage":true}, "crucible_metrics":true"#);
-    let state = http(State::default(), CHAT, body, true);
-    let bytes = state.replies.lock().unwrap();
-    let usage = bytes
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter(|line| *line != "[DONE]")
-        .map(|line| pyjson::loads(line).unwrap())
-        .find_map(|packet| packet.get("usage").filter(|u| !u.is_null()).cloned())
-        .unwrap();
-    let branches = usage.get("crucible_metrics").unwrap().get("pro_branches").unwrap().as_list().unwrap();
-    assert_eq!(branches.len(), 16);
-    for (index, row) in branches.iter().enumerate() {
-        let expected = ["delta", "alpha", "beta", "gamma"][index % 4];
-        assert_eq!(row.get("content").and_then(Value::as_str), Some(expected));
-        assert_eq!(crate::pyval::as_f64(row.get("min_win_conf")), Some(6.0));
-    }
-    assert_eq!(crate::pyval::as_int(usage.get("completion_tokens")), Some(68));
-    assert_eq!(crate::pyval::as_int(usage.get("total_tokens")), Some(1092));
-    assert!(bytes.ends_with("data: [DONE]\n\n"));
-}
-
-#[test]
-fn adapters_stream_only_the_final_response() {
-    for (path, fields) in
-        [(CHAT, QUESTION), ("/v1/messages", QUESTION), ("/v1/responses", r#""input":"Write code in Python""#)]
-    {
-        let budget = if path == "/v1/responses" { "max_output_tokens" } else { "max_tokens" };
-        let body = format!(r#"{{"model":"crucible-pro-n8",{fields},"{budget}":8192,"stream":true}}"#);
-        let state = http(State::default(), path, body, true);
-        let raw = state.replies.lock().unwrap();
-        assert!(raw.starts_with(": keepalive\n\n"), "{path}: {raw}");
-        assert!(raw.contains("integrated"), "{path}: {raw}");
-        assert!(!raw.contains("alpha") && !raw.contains("cue"));
-        if path != CHAT {
-            let field = if path == "/v1/messages" { "cache_read_input_tokens" } else { "cached_tokens" };
-            assert!(raw.contains(&format!("\"{field}\": 37")), "{path}: {raw}");
-        }
+        let state = http(State { agree: true, ..Default::default() }, CHAT, chat(extra), true);
+        assert_eq!(*state.status.lock().unwrap(), [200]);
+        assert_eq!(*state.constraint_starts.lock().unwrap(), vec![expected; 4]);
     }
 }

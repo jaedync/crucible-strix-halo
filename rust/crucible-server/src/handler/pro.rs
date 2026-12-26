@@ -23,6 +23,11 @@ impl Drop for Jobs {
     }
 }
 
+enum Progress {
+    GrammarReady,
+    Finished(usize, Box<Res<Sample>>),
+}
+
 struct Worker<'s> {
     service: &'s Service,
     wire: Wire,
@@ -37,7 +42,7 @@ struct Worker<'s> {
 }
 
 impl Worker<'_> {
-    fn run(self) -> Res<Sample> {
+    fn run(self, tx: &std::sync::mpsc::Sender<Progress>) -> Res<Sample> {
         let _scope = surrogates::Scope::request();
         surrogates::set(self.surrogates);
         let captured = Capture::default();
@@ -50,7 +55,14 @@ impl Worker<'_> {
         let mut cap = self.cap;
         h.output = Some(CompletionResponse::new(h.service, &request, self.prompt, sink)?);
         let (first, injected) = h.open_pro(&mut request, &mut cap, self.prompt, self.options, &self.cue)?;
-        h.complete(&request, self.prompt, first, self.options, Some(cap))?;
+        if request.constraint.is_some() {
+            tx.send(Progress::GrammarReady).map_err(|_| Fail::Gone("BrokenPipeError"))?;
+        }
+        if let Some(event) = first {
+            h.complete(&request, self.prompt, event, self.options, Some(cap))?;
+        } else {
+            h.end_stopped(Some(&cap), true, self.prompt)?;
+        }
         // A stop string can finish the HTTP reply while the engine is still decoding. Release it before waiting
         // for any siblings which might need this slot to reopen after an append refusal.
         h.wire.jobs.iter().for_each(|job| job.cancel());
@@ -77,6 +89,18 @@ impl Worker<'_> {
 }
 
 impl Handler<'_> {
+    fn append_strategy(&mut self, cue: &[i64]) -> Res<()> {
+        self.with_output(|out, wire, service| {
+            let before = out.think.reasoning.len();
+            for &id in cue {
+                out.token(wire, service, id, Value::Null)?;
+            }
+            // Retain the cue IDs for the engine, but never extract a decision from the framing itself.
+            out.think.reasoning.truncate(before);
+            Ok(())
+        })
+    }
+
     fn open_pro(
         &mut self,
         request: &mut Request,
@@ -84,40 +108,43 @@ impl Handler<'_> {
         prompt: &[i64],
         base: &Dict,
         cue: &[i64],
-    ) -> Res<(Dict, usize)> {
+    ) -> Res<(Option<Dict>, usize)> {
         let h = self;
         let job = h.wire.jobs[0].clone();
         if cue.is_empty() {
-            return Ok((h.wait_event(&job, true)?, 0));
+            return Ok((Some(h.wait_event(&job, true)?), 0));
         }
         for index in 0..OPENING {
             let event = h.wait_event(&job, index == 0)?;
             let token = h.service.validate_event(&event, index, prompt.len(), request, 0)?;
-            let Some(token) = token else { return Ok((event, 0)) };
+            let Some(token) = token else { return Ok((Some(event), 0)) };
             if h.service.tokenizer.is_stop(token)? {
                 job.clear_think_cap();
-                return Ok((event, 0));
+                return Ok((Some(event), 0));
             }
             h.with_output(|o, w, s| o.token(w, s, token, Value::Null))?;
+            if h.out().stopped() {
+                job.cancel();
+                return Ok((None, 0));
+            }
         }
         // Never insert a strategy into answer content. A short direct response can close its thought immediately.
         if !h.out().thinking() {
             job.clear_think_cap();
-            return Ok((h.wait_event(&job, false)?, 0));
+            return Ok((Some(h.wait_event(&job, false)?), 0));
         }
-        for &id in cue {
-            h.with_output(|o, w, s| o.token(w, s, id, Value::Null))?;
-        }
+        h.append_strategy(cue)?;
         let extended = concat(prompt, &h.out().ids);
         let room = request.max_tokens - OPENING as i64;
         let follow = continuation_request(request, room, prompt, Some(true));
         let mut options = base.clone();
+        constraint_start(request, prompt, &mut options);
         options.insert("think_cap".into(), Value::Int(cap.tokens - OPENING as i64));
         let next = h.service.backend.continue_job(&job, &extended, &follow, &options)?;
         h.push_job(next.clone());
         request.max_tokens += cue.len() as i64;
         cap.tokens += cue.len() as i64;
-        Ok((h.wait_event(&next, true)?, cue.len()))
+        Ok((Some(h.wait_event(&next, true)?), cue.len()))
     }
 }
 
@@ -168,11 +195,7 @@ impl Handler<'_> {
             if self.output.is_none() {
                 let mut output = CompletionResponse::new(service, request, &batch.ids, None)?;
                 output.adapted = adapted.clone();
-                output.headers(&mut self.wire)?;
                 self.output = Some(output);
-                if request.stream {
-                    self.wire.write_sse(b": keepalive\n\n")?;
-                }
             }
             let rows = self.pro_wave(&wave, batch)?;
             for row in &rows {
@@ -211,6 +234,14 @@ impl Handler<'_> {
         Ok(())
     }
 
+    fn start_pro_stream(&mut self) -> Res<()> {
+        if self.out().request.stream && !self.out().headers_sent {
+            self.with_output(|out, wire, _| out.headers(wire))?;
+            self.wire.write_sse(b": keepalive\n\n")?;
+        }
+        Ok(())
+    }
+
     fn pro_wave(&mut self, wave: &Wave, batch: Batch) -> Res<Vec<Sample>> {
         self.idle()?;
         let mut options = batch.options.clone();
@@ -229,6 +260,9 @@ impl Handler<'_> {
         }
         if self.wire.jobs.is_empty() {
             self.wire.jobs.push(jobs[0].clone());
+            if self.out().request.constraint.is_none() {
+                self.start_pro_stream()?;
+            }
         }
         let (send, receive) = channel();
         std::thread::scope(|scope| {
@@ -238,10 +272,10 @@ impl Handler<'_> {
                 let worker = self.pro_worker(&batch, &wave_jobs, i, job);
                 let tx = send.clone();
                 let spawn = std::thread::Builder::new().name(format!("pro-{i}")).spawn_scoped(scope, move || {
-                    let result = catch_unwind(AssertUnwindSafe(|| worker.run()))
+                    let result = catch_unwind(AssertUnwindSafe(|| worker.run(&tx)))
                         .unwrap_or_else(|_| Err(Fail::unexpected("Panic", "a pro branch")));
                     // A closed receiver means another branch failed or the client disconnected.
-                    drop(tx.send((i, result)));
+                    drop(tx.send(Progress::Finished(i, Box::new(result))));
                 });
                 spawn.map_err(|_| ApiError::status("Cannot start a pro worker. Try again later.", 503))?;
             }
@@ -278,14 +312,21 @@ impl Handler<'_> {
         }
     }
 
-    fn collect_pro(&mut self, receive: Receiver<(usize, Res<Sample>)>, count: usize) -> Res<Vec<Sample>> {
+    fn collect_pro(&mut self, receive: Receiver<Progress>, count: usize) -> Res<Vec<Sample>> {
         let poll = Duration::from_secs_f64(crate::tunables::get().poll_seconds);
         let mut rows = vec![Sample::default(); count];
         let mut pending = count;
+        let mut ready = 0;
         while pending > 0 {
             match receive.recv_timeout(poll) {
-                Ok((index, result)) => {
-                    rows[index] = result?;
+                Ok(Progress::GrammarReady) => {
+                    ready += 1;
+                    if ready == count {
+                        self.start_pro_stream()?;
+                    }
+                }
+                Ok(Progress::Finished(index, result)) => {
+                    rows[index] = (*result)?;
                     pending -= 1;
                 }
                 Err(RecvTimeoutError::Timeout) => {}

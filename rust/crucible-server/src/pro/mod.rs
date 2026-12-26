@@ -63,7 +63,6 @@ impl Wave {
     fn request(&self, base: &Request, sampling: Sampling) -> Result<Request, ApiError> {
         let mut request = base.clone();
         request.max_tokens = self.phase.budget(base.max_tokens);
-        request.max_tokens_all = false;
         request.stream = false;
         request.return_token_ids = false;
         let (k, normalize) = sampling.prime();
@@ -88,17 +87,22 @@ impl Wave {
             );
         }
         let mut cues = vec![Vec::new(); self.count];
+        let mut extra = 0;
         if self.phase.sampling() {
             for (i, cue) in cues.iter_mut().enumerate() {
                 *cue = domain.framing(service.tokenizer.as_ref(), i)?;
             }
             // The private framing occupies context positions but does not consume the client's output budget.
-            let extra = cues.iter().map(Vec::len).max().unwrap_or_default();
+            extra = cues.iter().map(Vec::len).max().unwrap_or_default();
+            // plan resolves the original all-remaining request. Refit that policy with the strategy included.
+            request.max_tokens_all = base.max_tokens_all;
             request = service.fit(&request, (ids.len() + extra) as i64)?;
-            let reserve = Request { max_tokens: request.max_tokens + extra as i64, ..request.clone() };
-            if request.max_tokens < MIN_BUDGET || !service.fits(&ids, &reserve) {
-                return Err(ApiError::param("Leave room for the pro strategy in the context.", "max_tokens").into());
-            }
+        }
+        request.max_tokens = request.max_tokens.min(self.phase.budget(base.max_tokens));
+        request.max_tokens_all = false;
+        let reserve = Request { max_tokens: request.max_tokens + extra as i64, ..request.clone() };
+        if request.max_tokens < MIN_BUDGET || !service.fits(&ids, &reserve) {
+            return Err(ApiError::param("Leave room for the pro strategy in the context.", "max_tokens").into());
         }
         let mut cap = self.phase.cap(request.max_tokens);
         if let Some(budget) = request.thinking_budget.or(service.opt.max_thinking_tokens) {
