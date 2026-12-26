@@ -255,6 +255,13 @@ class QsaUnifiedKvController {
            });
   }
 
+  // Each stored checkpoint, and the one that it links to or 0.
+  std::unordered_map<uint64_t, uint64_t> CheckpointLinksForTest() const {
+    std::unordered_map<uint64_t, uint64_t> links;
+    for (const auto& [cid, entry] : ckpt_store_) links.emplace(cid, entry.before);
+    return links;
+  }
+
   bool ShrinkTailSegmentNow(bool allow_spill_cold) { return ExecuteShrinkTailSegment(allow_spill_cold); }
 
   void TickMaintenance() {
@@ -563,9 +570,7 @@ class QsaUnifiedKvController {
     const auto existing = kv_pool_->GetGdpCheckpoint(entry.pool_seq_id, block_idx);
     const uint64_t cid = existing ? existing->checkpoint_id : ++next_ckpt_id_;
     if (kv_pool_->AttachGdpCheckpoint(entry.pool_seq_id, block_idx, cid, opts_.recurrent_checkpoint_bytes)) {
-      const uint64_t before = CheckpointBefore(
-          block_idx, [&](size_t block) { return kv_pool_->GetGdpCheckpoint(entry.pool_seq_id, block); });
-      StoreCheckpointPayload(cid, std::move(payload), token_pos, before);
+      StoreCheckpointPayload(cid, std::move(payload), token_pos, kv_pool_->SequenceBlockNode(entry.pool_seq_id, block_idx));
     }
   }
 
@@ -970,14 +975,28 @@ class QsaUnifiedKvController {
     });
   }
 
-  // The stored checkpoint before `block` in the same text, or 0. `at` gives the checkpoint of an earlier block.
-  template <class At>
-  uint64_t CheckpointBefore(size_t block, At at) const {
-    while (block-- > 0) {
-      const std::optional<GdpCheckpointMeta> meta = at(block);
-      if (meta && ckpt_store_.contains(meta->checkpoint_id)) return meta->checkpoint_id;
+  // The stored checkpoint of a block, or 0. A block keeps the id of a checkpoint that left the store.
+  uint64_t StoredCheckpointAt(uint32_t node) const {
+    const auto meta = kv_pool_->GetNodeGdpCheckpoint(node);
+    return meta && ckpt_store_.contains(meta->checkpoint_id) ? meta->checkpoint_id : 0;
+  }
+
+  // Puts a new checkpoint in its place in the prefix tree: it links to the nearest stored one before its block, and the
+  // nearest stored ones after its block link to it. A tree path stays in one text and one tenant.
+  void LinkCheckpoint(uint64_t cid, uint32_t node) {
+    uint64_t before = 0;
+    for (uint32_t at = kv_pool_->NodeParent(node); at != kInvalidTreeNode && !before; at = kv_pool_->NodeParent(at))
+      before = StoredCheckpointAt(at);
+    ckpt_store_.at(cid).before = before;
+    std::vector<uint32_t> after{node};
+    while (!after.empty()) {
+      const auto children = kv_pool_->NodeChildren(after.back());
+      after.pop_back();
+      for (const uint32_t child : children) {
+        if (const uint64_t later = StoredCheckpointAt(child)) ckpt_store_.at(later).before = cid;
+        else after.push_back(child);
+      }
     }
-    return 0;
   }
 
   void TouchCheckpoint(uint64_t cid) {
@@ -1035,7 +1054,7 @@ class QsaUnifiedKvController {
   }
 
   // The store passes its cap only while each older checkpoint is in use. The next save brings it back.
-  void StoreCheckpointPayload(uint64_t cid, std::vector<uint8_t> payload, size_t token_pos, uint64_t before) {
+  void StoreCheckpointPayload(uint64_t cid, std::vector<uint8_t> payload, size_t token_pos, uint32_t node) {
     const size_t ckpt_bytes = std::max<size_t>(1, static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
     const size_t cap = std::max<size_t>(4, static_cast<size_t>(opts_.cache_budget_bytes) / ckpt_bytes);
     ++ckpt_saves_;
@@ -1048,7 +1067,7 @@ class QsaUnifiedKvController {
     }
     entry.data = std::move(payload);
     entry.token_pos = token_pos;
-    entry.before = before;
+    if (added) LinkCheckpoint(cid, node);
     TouchCheckpoint(cid);
     while (ckpt_store_.size() > cap) {
       const uint64_t victim = CheckpointToDrop(cid);
@@ -1105,9 +1124,7 @@ class QsaUnifiedKvController {
         if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, opts_.recurrent_checkpoint_bytes)) continue;
         const auto cid = ++next_ckpt_id_;
         if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(pos), cid, bytes.size())) continue;
-        const uint64_t before = CheckpointBefore(
-            b, [&](size_t block) { return kv_pool_->GetNodeGdpCheckpoint(plan.matched_nodes[block]); });
-        StoreCheckpointPayload(cid, std::move(bytes), pos, before);
+        StoreCheckpointPayload(cid, std::move(bytes), pos, plan.matched_nodes[b]);
         out_ckpt_id = cid;
       }
       return pos;

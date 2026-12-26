@@ -7,6 +7,7 @@
 
 #include <array>
 #include <filesystem>
+#include <map>
 #include <random>
 #include <unistd.h>
 
@@ -140,6 +141,34 @@ void TestMatchedCheckpointStaysUntilTheFirstRow() {
   rig.ctrl.Pool().CheckInvariants();
 }
 
+// The stored checkpoints of a text by position, and the position that each one links to. The position is 0 for no link. A
+// link to a checkpoint of another text or tenant throws.
+using Links = std::map<size_t, size_t>;
+Links LinksOf(const QsaUnifiedKvController& ctrl, const std::vector<int32_t>& ids, const StateTenant& tenant = kLocalTenant) {
+  const auto stored = ctrl.CheckpointLinksForTest();
+  const auto plan = ctrl.Pool().PlanPrefix(tenant, ids);
+  std::map<uint64_t, size_t> positions{{0, 0}};
+  Links links;
+  for (size_t block = 0; block < plan.matched_nodes.size(); ++block) {
+    const auto meta = ctrl.Pool().GetNodeGdpCheckpoint(plan.matched_nodes[block]);
+    if (!meta || !stored.contains(meta->checkpoint_id)) continue;
+    const size_t position = (block + 1) * kKvPageTokens;
+    links[position] = positions.at(stored.at(meta->checkpoint_id));
+    positions[meta->checkpoint_id] = position;
+  }
+  return links;
+}
+
+// Each checkpoint links to the nearest stored one before it in its text.
+bool NearestLinks(const Links& links) {
+  size_t last = 0;
+  for (const auto& [position, before] : links) {
+    if (before != last) return false;
+    last = position;
+  }
+  return true;
+}
+
 // Conversations of clients that share one slot. The state after a token depends on that token, so each restored
 // checkpoint also proves its content. A client sends its whole text again, with or without the last answer.
 struct Chats {
@@ -237,6 +266,30 @@ void TestSharedStartKeepsItsCheckpoint() {
   CHECK(chats.Ask(fresh, 10) <= 100 + kKvPageTokens);
 }
 
+// The same, but a long conversation saves its checkpoints before a request ends at the shared start. The checkpoint of the
+// start then comes between stored ones, and the later ones must link to it. Without that, the store takes the start for
+// an early part of one conversation and drops it.
+void TestSharedStartSavedLateKeepsItsCheckpoint() {
+  Chats chats(12);
+  const auto start = chats.New(10240);
+  auto first = start;
+  chats.Add(first, 30000);
+  chats.Ask(first, 130);
+  auto second = start;
+  chats.Add(second, 1);
+  chats.Ask(second, 10);
+  CHECK(LinksOf(chats.rig.ctrl, first).at(16384) == 10240);
+  second.resize(start.size());
+  for (int message = 0; message < 60; ++message) {
+    chats.Add(second, 300);
+    CHECK(chats.Ask(second, 130) <= 300 + kKvPageTokens);
+    CHECK(LinksOf(chats.rig.ctrl, start).contains(10240));
+  }
+  auto fresh = start;
+  chats.Add(fresh, 100);
+  CHECK(chats.Ask(fresh, 10) <= 100 + kKvPageTokens);
+}
+
 // Short requests that no client continues fill the store. A long conversation saves more tokens than any of them.
 void TestShortRequestsKeepALongConversation() {
   Chats chats(8);
@@ -291,6 +344,93 @@ void TestTheNextCheckpointTakesOverTheTokens() {
   CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && rig.ctrl.CheckpointOrderSoundForTest());
   CHECK(matched(MakeTokens(1, 320)) == 0 && matched(text) == 640);
   CHECK(matched(MakeTokens(1000, 384)) == 0 && matched(MakeTokens(2000, 384)) == 384);
+}
+
+// A checkpoint can come back between two stored ones: a client computes its block again, or an open loads it from the SSD.
+// The later one then links to it, and saves only the tokens after it.
+void TestACheckpointThatComesBackGetsItsPlace() {
+  for (const bool from_disk : {false, true}) {
+    DiskRig disk(SmallPool(1, 64, 1), "qwen4-relink");
+    Rig& rig = disk.rig;
+    const auto text = MakeTokens(1, 192);
+    const auto matched = [&](size_t tokens) {
+      std::vector<int32_t> ids(text.begin(), text.begin() + long(tokens));
+      ids.push_back(7);
+      const size_t found = rig.Open(100, 0, ids).matched_tokens;
+      rig.ctrl.ReleaseSlot(0, found, /*keep_in_cache=*/true);
+      return found;
+    };
+    CHECK(rig.Open(1, 0, text).ok);
+    for (const size_t rows : {64, 128, 192}) rig.Write(0, rows, uint8_t(rows));
+    rig.ctrl.ReleaseSlot(0, 192, /*keep_in_cache=*/true);
+    CHECK((LinksOf(rig.ctrl, text) == Links{{64, 0}, {128, 64}, {192, 128}}));
+    if (from_disk) rig.ctrl.FlushSpills();
+    CHECK(matched(64) == 64 && matched(192) == 192);
+    rig.Seed(2, MakeTokens(1000, 64), 2);
+    rig.Seed(3, MakeTokens(2000, 640), 3);
+    CHECK((LinksOf(rig.ctrl, text) == Links{{64, 0}, {192, 64}}));
+
+    CHECK(matched(64) == 64 && matched(192) == 192);
+    if (from_disk) CHECK(matched(128) == 128);
+    else rig.Seed(4, {text.begin(), text.begin() + 128}, 128);
+    CHECK((LinksOf(rig.ctrl, text) == Links{{64, 0}, {128, 64}, {192, 128}}));
+    CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+    rig.ctrl.Pool().CheckInvariants();
+  }
+}
+
+// Saves, matches, evictions and SSD reloads in random order. Two tenants use the same texts, and the texts share their
+// starts. After each step, each checkpoint links to the nearest stored one before it in its text and tenant.
+void TestLinksFollowTheTreeInEachOrder() {
+  constexpr size_t kBlocks = 5;
+  std::array<StateTenant, 2> tenants{kLocalTenant, kLocalTenant};
+  tenants[1][0] = 1;
+  std::vector<std::vector<int32_t>> texts;  // the first and the third block have two versions
+  for (int version = 0; version < 4; ++version) {
+    auto& text = texts.emplace_back();
+    for (size_t block = 0; block < kBlocks; ++block) {
+      const int kind = block < 1 ? version / 2 : block < 2 ? 0 : version % 2;
+      const auto ids = MakeTokens(1000 * int(block + 1) + 100 * kind, kKvPageTokens);
+      text.insert(text.end(), ids.begin(), ids.end());
+    }
+  }
+  size_t between = 0, reloads = 0;
+  for (uint32_t seed = 0; seed < 24; ++seed) {
+    std::mt19937 rng(seed);
+    const auto pick = [&](size_t n) { return size_t(rng()) % n; };
+    const bool with_disk = seed % 4 == 0;
+    auto opts = SmallPool(2, 24, 1);
+    opts.cache_budget_bytes = (4 + seed % 3) * kStateBytes;
+    DiskRig::Folder folder("qwen4-links");
+    Rig rig(with_disk ? DiskRig::WithDisk(opts, folder.path) : opts);
+    for (uint64_t step = 1; step <= 150; ++step) {
+      const int slot = int(pick(2));
+      if (pick(8) == 0) rig.ctrl.SpillColdPages(1 + pick(3));
+      if (with_disk && pick(4) == 0) rig.ctrl.FlushSpills();
+      if (rig.ctrl.SlotActive(slot)) {
+        rig.ctrl.ReleaseSlot(slot, 0, /*keep_in_cache=*/pick(8) != 0);
+      } else {
+        const StateTenant& tenant = tenants[pick(2)];
+        const auto& text = texts[pick(texts.size())];
+        std::vector<int32_t> ids(text.begin(), text.begin() + long((1 + pick(kBlocks)) * kKvPageTokens));
+        const auto stored = rig.ctrl.CheckpointLinksForTest().size();
+        const size_t limit = pick(3) ? ids.size() - 1 : pick(ids.size());
+        const auto open = rig.ctrl.OpenRequest(step, slot, step, tenant, ids, {}, "auto", limit);
+        reloads += rig.ctrl.CheckpointLinksForTest().size() > stored;
+        if (!open.ok) continue;
+        for (size_t rows = open.matched_tokens + kKvPageTokens; pick(4) && rows <= ids.size(); rows += kKvPageTokens) {
+          if (pick(2)) rig.Write(slot, rows, uint8_t(step));
+          const auto links = LinksOf(rig.ctrl, text, tenant);
+          between += links.contains(rows) && links.rbegin()->first > rows;
+        }
+      }
+      CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+      for (const auto& tenant : tenants)
+        for (const auto& text : texts) CHECK(NearestLinks(LinksOf(rig.ctrl, text, tenant)));
+    }
+    rig.ctrl.Pool().CheckInvariants();
+  }
+  CHECK(between > 100 && reloads > 10);
 }
 
 // Equal checkpoints leave in the order of their last use. A match counts as a use.
@@ -546,9 +686,12 @@ int main() {
       {"MatchedCheckpointStaysUntilTheFirstRow", TestMatchedCheckpointStaysUntilTheFirstRow},
       {"IdleConversationKeepsItsCheckpoint", TestIdleConversationKeepsItsCheckpoint},
       {"SharedStartKeepsItsCheckpoint", TestSharedStartKeepsItsCheckpoint},
+      {"SharedStartSavedLateKeepsItsCheckpoint", TestSharedStartSavedLateKeepsItsCheckpoint},
       {"ShortRequestsKeepALongConversation", TestShortRequestsKeepALongConversation},
       {"OldConversationsLeaveTheStore", TestOldConversationsLeaveTheStore},
       {"TheNextCheckpointTakesOverTheTokens", TestTheNextCheckpointTakesOverTheTokens},
+      {"ACheckpointThatComesBackGetsItsPlace", TestACheckpointThatComesBackGetsItsPlace},
+      {"LinksFollowTheTreeInEachOrder", TestLinksFollowTheTreeInEachOrder},
       {"EqualCheckpointsLeaveInOrderOfUse", TestEqualCheckpointsLeaveInOrderOfUse},
       {"CheckpointInUseStaysWhateverItSaves", TestCheckpointInUseStaysWhateverItSaves},
       {"ReleaseUploadsNoPageTable", TestReleaseUploadsNoPageTable},
