@@ -324,6 +324,37 @@ static void Experts(bool down) {
       Check(y,ref,slots*n);
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }
+    // Verify hybrid W1 (<=4 scalar + >4 WMMA DecodeW1Wide) matches reference within FP32-WMMA rounding.
+    if (!down && rows>4) {
+      using namespace linear;
+      const dim3 grid(4096/(kWaves*2),(slots+3)/4);
+      GroupedDecodeKernel<768,4096,false,4,2,true><<<grid,kNemoThreads>>>(
+          packed.ptr,tiles.ptr,perm.ptr,x.ptr,y.ptr,true,slots);
+      NK_CHECK(hipGetLastError());
+      NK_CHECK(LaunchDecodeW1Wide(packed.ptr,tiles.ptr,perm.ptr,x.ptr,y.ptr,slots,nullptr));
+      const auto got=y.Get();
+      double err_sq=0.0, ref_sq=0.0;
+      float max_pre=0.0f;
+      for (int i=0;i<slots*n;++i) {
+        const float gp=std::sqrt(std::max(0.f,got[i]));
+        const float rp=std::sqrt(std::max(0.f,ref[i]));
+        const float dp=std::fabs(gp-rp);
+        if (dp>max_pre) max_pre=dp;
+        const double d=double(got[i])-double(ref[i]);
+        err_sq+=d*d;
+        ref_sq+=double(ref[i])*double(ref[i]);
+      }
+      const double rel_l2=ref_sq>0.0 ? std::sqrt(err_sq/ref_sq) : std::sqrt(err_sq);
+      if (rel_l2>7e-3 || max_pre>0.05f) {
+        std::fprintf(stderr,"DecodeW1Wide rows=%d: rel_l2=%g max_pre=%g\n",rows,rel_l2,max_pre);
+        std::exit(1);
+      }
+      for (size_t i=size_t(slots)*n;i<got.size();++i) if (!std::isnan(got[i])) {
+        std::fprintf(stderr,"DecodeW1Wide rows=%d wrote past end\n",rows);
+        std::exit(1);
+      }
+      NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    }
   }
 }
 

@@ -221,8 +221,9 @@ __global__ void __launch_bounds__(Waves*32) SlotKernel(ExpertTable table,const i
 }
 
 // GroupRoutes<true> packs groups of at most four routes from the front of the
-// queue and larger groups from the back.
-template<int Waves,int Depth,int Cache>
+// queue and larger groups from the back. When MaxSpan > 0, back-queue tiles
+// wider than MaxSpan are left for the WMMA DecodeW2Wide kernel.
+template<int Waves,int Depth,int Cache,int MaxSpan=0>
 __device__ __forceinline__ void Queue(ExpertTable table,const Tile* tiles,const int* perm,int slots,int groups,
                                       const float* x,float* y,float* folds) {
   // One call site for both ends. A second copy would double the code.
@@ -232,17 +233,18 @@ __device__ __forceinline__ void Queue(ExpertTable table,const Tile* tiles,const 
     for (int i=blockIdx.y;i<slots;i+=groups) {
       const Tile tile=tiles[back ? slots-1-i : i];
       if (!tile.span || (tile.span>4)!=back) break;
+      if constexpr (MaxSpan>0) if (back && tile.span>MaxSpan) continue;
 #pragma nounroll
       for (int j=0;j<tile.span;j+=kRoutes)
         Routes<kRoutes,Waves,Depth,Cache>(table,tile.expert,perm+tile.first+j,min(kRoutes,tile.span-j),x,y,folds);
     }
 }
 
-template<int Waves,int Depth,int Cache>
+template<int Waves,int Depth,int Cache,int MaxSpan=0>
 __global__ void __launch_bounds__(Waves*32) QueueKernel(ExpertTable table,const Tile* tiles,const int* perm,int slots,
                                                         const float* x,float* y) {
   __shared__ __attribute__((aligned(16))) float folds[kFolds<kRoutes,Waves>];
-  Queue<Waves,Depth,Cache>(table,tiles,perm,slots,gridDim.y,x,y,folds);
+  Queue<Waves,Depth,Cache,MaxSpan>(table,tiles,perm,slots,gridDim.y,x,y,folds);
 }
 
 // x and y keep the route order. Prepare x with mx=true.
@@ -252,10 +254,11 @@ inline hipError_t Decode(ExpertTable table,const int* ids,int slots,const float*
   return hipGetLastError();
 }
 inline int Groups(int slots) { return slots<=4*linear::kTop ? slots : (slots+3)/4; }
+template<int MaxSpan=0>
 inline hipError_t DecodeGrouped(ExpertTable table,const Tile* tiles,const int* perm,int slots,
                                 const float* x,float* y,hipStream_t stream) {
   if (!table || !tiles || !perm || slots<1 || slots>32*linear::kTop || !x || !y) return hipErrorInvalidValue;
-  QueueKernel<kSparseWaves,kSparseDepth,kSparseCache><<<dim3(w2::kLines,Groups(slots)),kSparseThreads,0,stream>>>(table,tiles,perm,slots,x,y);
+  QueueKernel<kSparseWaves,kSparseDepth,kSparseCache,MaxSpan><<<dim3(w2::kLines,Groups(slots)),kSparseThreads,0,stream>>>(table,tiles,perm,slots,x,y);
   return hipGetLastError();
 }
 

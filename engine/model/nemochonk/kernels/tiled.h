@@ -307,6 +307,98 @@ static __global__ void __launch_bounds__(128) PackedW2(
   else call.template operator()<128>();
 }
 
+// Single-pass BF16 WMMA W2 for decode back-queue hot experts (span > skip, up to 32).
+// Reads FP32 MX-prepared intermediates directly in slot order and skips all-zero 64-col strips.
+template<int M>
+__device__ __forceinline__ void DecodeW2WideBody(ExpertTable table,Tile tile,const int* perm,
+                                                 const float* x,float* y,W2Stage& stage) {
+  constexpr int aLoads=M/16;
+  constexpr int groups=M/16;
+  const int t=threadIdx.x, lane=t&31, first=blockIdx.x*64;
+  const int c0=(t/32)*16+lane%16;
+  const int index=2*kExperts+tile.expert;
+  W2Block block{StreamRsrc(reinterpret_cast<const uint32_t*>(table[index]),w2::kBytes),
+                reinterpret_cast<const uint32_t*>(table[index+kExperts]),first/w2::kLineRows,first,{},0};
+  int slot_idx[aLoads];
+#pragma unroll
+  for (int l=0;l<aLoads;++l) {
+    const int r=16*l+t/8;
+    slot_idx[l]=perm[tile.first+min(r,tile.span-1)];
+  }
+  Float8 acc[groups]={};
+  U32x4 input[aLoads];
+#pragma unroll 1
+  for (int j=0;j<4096;j+=64) {
+    uint32_t nz=0;
+#pragma unroll
+    for (int l=0;l<aLoads;++l) {
+      const float* row_x=x+size_t(slot_idx[l])*4096+j+(t&7)*8;
+      U32x4 v;
+#pragma unroll
+      for (int i=0;i<4;++i) {
+        const uint32_t w=__builtin_amdgcn_perm(__float_as_uint(row_x[2*i+1]),__float_as_uint(row_x[2*i]),0x07060302u);
+        v[i]=w;
+        nz|=w&0x7fff7fffu;
+      }
+      input[l]=v;
+    }
+    // Synchronize before touching LDS and skip W2 DRAM loads when all routes are zero on this strip.
+    if (!__syncthreads_or(nz!=0)) continue;
+    block.Read(j);
+#pragma unroll
+    for (int l=0;l<aLoads;++l) stage.a[t&7][(16*l+t/8)^(t&7)]=input[l];
+    block.Expand(j,[&](int plane,int row,U32x4 v) { stage.b[plane][W2Stage::Slot(row)]=v; });
+    PackedSync();
+#pragma unroll
+    for (int p=0;p<8;p+=2) {
+      const int col=W2Stage::Slot(c0);
+      const U32x4 b[2]={stage.b[p][col],stage.b[p+1][col]};
+      const Short16 rhs=__builtin_bit_cast(Short16,b);
+#pragma unroll
+      for (int m=0;m<groups;++m) {
+        const int row=m*16+(lane&15);
+        const U32x4 a[2]={stage.a[p][row^p],stage.a[p+1][row^(p+1)]};
+        acc[m]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(Short16,a),rhs,acc[m]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i=0;i<8*groups;++i) {
+    const int row=2*i+(lane>>4);
+    if (row>=tile.span) continue;
+    const int out=perm[tile.first+row];
+    y[size_t(out)*768+w2::Row(first+c0)]=acc[i/8][i%8];
+  }
+}
+
+static __global__ void __launch_bounds__(128) DecodeW2Wide(
+    ExpertTable table,const Tile* tiles,const int* perm,const float* x,float* y,int slots,int skip) {
+  const Tile tile=tiles[slots-1-blockIdx.y];
+  if (tile.span<=skip) return;
+  if (tile.expert==kExperts) {
+    for (int i=threadIdx.x;i<tile.span*64;i+=128)
+      y[size_t(perm[tile.first+i/64])*768+blockIdx.x*64+i%64]=0;
+    return;
+  }
+  __shared__ W2Stage stage;
+  for (int off=0;off<tile.span;off+=32) {
+    const int rem=min(32,tile.span-off);
+    const Tile sub{tile.expert,tile.first+off,rem,rem};
+    if (rem<=16) DecodeW2WideBody<16>(table,sub,perm,x,y,stage);
+    else DecodeW2WideBody<32>(table,sub,perm,x,y,stage);
+  }
+}
+
+inline hipError_t LaunchDecodeW2Wide(ExpertTable table,const Tile* tiles,const int* perm,
+                                     const float* x,float* y,int slots,int skip,hipStream_t stream) {
+  // GroupRoutes<true> packs every expert with size > 4 into the back queue in atomic order,
+  // so a tile with span > skip can sit anywhere in the last slots/5 descriptors.
+  const int wide=slots/5;
+  if (!wide) return hipSuccess;
+  DecodeW2Wide<<<dim3(w2::kOut/64,wide),128,0,stream>>>(table,tiles,perm,x,y,slots,skip);
+  return hipGetLastError();
+}
+
 struct DenseBf {
   const uint16_t* w;
   __device__ __forceinline__ Short16 operator()(size_t offset) const {

@@ -110,6 +110,24 @@ void Decode(const Weights& w,int rows,Pattern pattern) {
   NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
   NK_CHECK(sparse::DecodeGrouped(w.sparse.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,nullptr));
   Same(name+" grouped",y,ref,ref.n);
+  if (rows>8) {
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK((sparse::DecodeGrouped<8>(w.sparse.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,nullptr)));
+    NK_CHECK(linear::LaunchDecodeW2Wide(w.sparse.ptr,tiles.ptr,perm.ptr,x.ptr,y.ptr,slots,8,nullptr));
+    const auto got=y.Get(), exp=ref.Get();
+    for (size_t i=0;i<ref.n;++i) {
+      const float diff=std::fabs(got[i]-exp[i]);
+      const float lim=1e-4f*std::max(1.f,std::fabs(exp[i]));
+      if (!(diff<=lim)) {
+        std::fprintf(stderr,"%s wide row %zu col %zu: %g vs %g\n",name.c_str(),i/kOut,i%kOut,got[i],exp[i]);
+        std::exit(1);
+      }
+    }
+    for (size_t i=ref.n;i<got.size();++i) if (!std::isnan(got[i])) {
+      std::fprintf(stderr,"%s wide wrote past the last row\n",name.c_str());
+      std::exit(1);
+    }
+  }
 }
 
 // The prompt panel reads the same columns. Compare each tile width with the
@@ -157,8 +175,36 @@ void Prefill(const Weights& w,Pattern pattern,bool brief) {
 int main() {
   const Weights w;
   for (int p=0;p<kPatterns;++p) {
-    for (int rows:{1,2,3,4,5,8,16,128}) Decode(w,rows,Pattern(p));
+    for (int rows:{1,2,3,4,5,8,16,24,32,128}) Decode(w,rows,Pattern(p));
     for (bool brief:{false,true}) Prefill(w,Pattern(p),brief);
+  }
+  // Regression test: back queue with > slots/9 wide tiles (18 experts of span 5..8 + hot span-16 expert).
+  {
+    constexpr int rows=16, slots=rows*10;
+    std::vector<int> ids;
+    for (int e=0;e<22;++e) ids.insert(ids.end(),6,e);
+    ids.insert(ids.end(),16,100);
+    ids.insert(ids.end(),slots-int(ids.size()),101);
+    std::shuffle(ids.begin(),ids.end(),rng);
+    std::vector<float> input(size_t(slots)*kIn);
+    for (int i=0;i<slots;++i) Fill(input.data()+size_t(i)*kIn,kReal,i);
+    Buffer<int> route(ids),perm(slots),ordinal(slots);
+    Buffer<Tile> tiles(slots);
+    Buffer<float> x(input),ref(slots*kOut),y((slots+1)*kOut);
+    NK_CHECK(PrepareInput(x.ptr,x.ptr,x.n,true,nullptr));
+    for (int r=0;r<rows;++r)
+      NK_CHECK(ExpertDecode<true>(w.dense.ptr,route.ptr+r*10,1,x.ptr+size_t(r)*10*kIn,ref.ptr+r*10*kOut,true,false,nullptr));
+    NK_CHECK(GroupRoutes<true>(route.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+    NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
+    NK_CHECK((sparse::DecodeGrouped<8>(w.sparse.ptr,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr,nullptr)));
+    NK_CHECK(linear::LaunchDecodeW2Wide(w.sparse.ptr,tiles.ptr,perm.ptr,x.ptr,y.ptr,slots,8,nullptr));
+    const auto got=y.Get(), exp=ref.Get();
+    for (size_t i=0;i<ref.n;++i) {
+      if (!(std::fabs(got[i]-exp[i])<=1e-4f*std::max(1.f,std::fabs(exp[i])))) {
+        std::fprintf(stderr,"wide back-queue tail regression at %zu: %g vs %g\n",i,got[i],exp[i]);
+        std::exit(1);
+      }
+    }
   }
   std::puts("PASS sparse W2 matches the dense decode and the prefill tile bitwise");
 }

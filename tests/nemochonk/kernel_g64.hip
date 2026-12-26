@@ -486,16 +486,18 @@ static void CheckScreen() {
   put(0,20,1); put(high-1,20,1); put(1,15,1);
   put(high,-19,-1); put(n-1,15,1); put(2,1,0x1p-31f);
   NK_CHECK(screen::Build(a,b,table.ptr));
-  std::vector<float> data(8*k);
-  for (int i=0;i<8;++i) data[i*k]=1;
+  std::vector<float> data(32*k);
+  for (int i=0;i<32;++i) data[i*k]=1;
   data[5*k]=0; // No candidate cap, even for an all-zero row.
   data[6*k]=0x1p31f; // Out-of-range activation: rescore the entire row.
-  Buffer<float> x(data), full(8*n), sparse(8*n), rough(8*n);
-  Buffer<uint32_t> work(8*k/2);
-  NK_CHECK(g64::Readout(a,b,x.ptr,full.ptr,8,work.ptr));
+  data[19*k]=0; // Exercise zero row past R=16.
+  data[29*k]=0x1p31f; // Exercise out-of-range activation in R=17..32.
+  Buffer<float> x(data), full(32*n), sparse(32*n), rough(32*n);
+  Buffer<uint32_t> work(32*k/2);
+  NK_CHECK(g64::Readout(a,b,x.ptr,full.ptr,32,work.ptr));
   const auto ref=full.Get();
   assert(ref[0]==20 && ref[high-1]==20 && ref[high]==19 && ref[1]==15 && ref[n-1]==15);
-  for (int rows:{1,4,8}) for (double margin:{0.,-5.}) {
+  for (int rows:{1,4,8,16,24,32}) for (double margin:{0.,-5.}) {
     NK_CHECK(screen::Project(a,b,table.ptr,x.ptr,rough.ptr,sparse.ptr,rows,margin));
     const auto got=sparse.Get();
     for (int r=0;r<rows;++r) {
@@ -505,7 +507,7 @@ static void CheckScreen() {
         else assert(std::memcmp(&got[i],&ref[i],sizeof(float))==0);
       }
       assert(got[start+2]==ref[start+2]);
-      assert(got[start+3]==(r==5 || r==6 ? 0 : -INFINITY));
+      assert(got[start+3]==(r==5 || r==6 || r==19 || r==29 ? 0 : -INFINITY));
     }
   }
   std::puts("PASS bounded target: ties, both formats, exceptional scales and activations");

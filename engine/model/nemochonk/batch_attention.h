@@ -61,7 +61,7 @@ __global__ void PackRows(const CacheRow* rows, const float* key, const float* va
 
 inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const float* q,
                         const float* key, const float* value, const float* iq, const float* ik,
-                        const float* iw, float* out, bool draft, const CacheRow* rows=nullptr) {
+                        const float* iw, float* out, bool draft, const CacheRow* rows=nullptr, bool exact=false) {
   using namespace k::dsa_detail;
   if (!rows) {
     Buffer::Upload(a->batch,map.rows,map.count*sizeof(CacheRow));
@@ -85,6 +85,13 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
       if (sparse) {
         index_scores<6, AttentionView, kDraft><<<dim3((map.context+63)/64,n),128>>>(a->queries+i,nullptr,a->scores,view);
         HIP_OK(k::launch_dsa_select_fast(a->scores,a->ids,view,n,count,a->retained,sizeof(a->retained),nullptr));
+      }
+      if constexpr (!kDraft) {
+        if (!exact) {
+          HIP_OK(k::dsa_decode_fast::LaunchFastMqaDecode<AttentionView>(
+              q+i*4096,nullptr,sparse ? a->ids : nullptr,out+i*4096,view,n,count,a->partials,sizeof(a->partials),nullptr));
+          continue;
+        }
       }
       mqa<Row,false><<<dim3(splits,n),512>>>(q+i*4096,nullptr,sparse ? a->ids : nullptr,
           out+i*4096,nullptr,view,count,splits,partials);

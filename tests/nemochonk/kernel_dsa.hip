@@ -1,5 +1,6 @@
 // hipcc -std=c++20 -O3 --offload-arch=gfx1151 -I. tests/nemochonk/kernel_dsa.hip -o kernel_dsa
 #include "../../engine/model/nemochonk/kernels/dsa.h"
+#include "../../engine/model/nemochonk/kernels/dsa_decode_fast.h"
 #include "kernel_dsa_ref.h"
 #include "../../bench/nemochonk_kernels/dsa.h"
 
@@ -1165,6 +1166,76 @@ void benchmark(hipStream_t stream) {
   }
 }
 
+void fast_decode_test(hipStream_t stream) {
+  std::mt19937 rng(918273);
+  auto fp8 = [&] { return uint8_t((rng() % 126) + ((rng() & 1) << 7)); };
+  for (int context : {2071, 4129}) {
+    const int pages = (context + 63) / 64;
+    std::vector<nk::DsaIndexPage> host_pages(pages);
+    for (auto& pg : host_pages) {
+      for (int s = 0; s < 64; ++s) {
+        for (int j = 0; j < 128; ++j) pg.k[s][j] = fp8();
+        pg.scale[s] = 0.05f + 0.01f * float(rng() % 20);
+      }
+    }
+    std::vector<nk::DsaKvRow> host_kv(size_t(pages) * 64);
+    for (auto& row : host_kv) {
+      for (uint8_t& c : row.k) c = fp8();
+      for (uint8_t& c : row.v) c = fp8();
+      for (float& sc : row.scale) sc = 1.0f / 128.0f;
+    }
+    std::vector<int32_t> host_pt(pages);
+    std::iota(host_pt.begin(), host_pt.end(), 0);
+    std::shuffle(host_pt.begin(), host_pt.end(), rng);
+    Buffer<nk::DsaIndexPage> dev_pages(host_pages);
+    Buffer<nk::DsaKvRow> dev_kv(host_kv);
+    Buffer<int32_t> dev_pt(host_pt);
+    for (int queries : {1, 2, 3, 4, 8}) {
+      std::vector<nk::DsaIndexQuery> host_iq(queries);
+      for (auto& q : host_iq) {
+        for (int h = 0; h < 4; ++h) {
+          for (int j = 0; j < 128; ++j) q.q[h][j] = fp8();
+          q.weight[h] = (int(rng() % 201) - 100) / 50.0f;
+        }
+      }
+      Buffer<nk::DsaIndexQuery> dev_iq(host_iq);
+      nk::DsaBatch batch{queries, context, context - queries, dev_pt.data, nullptr, nullptr};
+      Buffer<float> ref_scores(size_t(queries) * context), fast_scores(size_t(queries) * context);
+      HIP_DSA((nk::launch_dsa_index_scores<6, false>(dev_iq.data, dev_pages.data, ref_scores.data, batch, stream)));
+      HIP_DSA((nk::dsa_decode_fast::LaunchFastIndexScoresF16<false>(
+          dev_iq.data, dev_pages.data, fast_scores.data, batch, stream)));
+      const auto got_scores = fast_scores.read(stream);
+      const auto ref_scores_h = ref_scores.read(stream);
+      float peak = 1.0f, worst_abs = 0.0f;
+      for (float v : ref_scores_h) if (std::isfinite(v)) peak = std::max(peak, std::fabs(v));
+      for (size_t i = 0; i < got_scores.size(); ++i) {
+        if (!std::isfinite(ref_scores_h[i])) {
+          check(got_scores[i] == ref_scores_h[i], "fast_decode index_scores masked -inf");
+          continue;
+        }
+        worst_abs = std::max(worst_abs, std::fabs(got_scores[i] - ref_scores_h[i]));
+      }
+      const float rel_peak = worst_abs / peak;
+      std::printf("fast_decode index_scores ctx=%d q=%d max_abs=%.3e peak=%.2f max_rel_peak=%.3e\n",
+                  context, queries, worst_abs, peak, rel_peak);
+      check(rel_peak <= 2e-6f, "fast_decode index_scores max_rel_peak tolerance");
+
+      const int k = std::min(context, nk::kDsaTopK);
+      Buffer<int> ids(size_t(queries) * k);
+      HIP_DSA(nk::launch_dsa_select(ref_scores.data, ids.data, batch, k, stream));
+      std::vector<float> host_q(size_t(queries) * 4096);
+      fill(host_q, rng);
+      Buffer<float> dev_q(host_q), ref_out(size_t(queries) * 4096), fast_out(size_t(queries) * 4096);
+      Buffer<uint8_t> ws(nk::dsa_workspace_bytes(queries, 64));
+      HIP_DSA((nk::launch_dsa_mqa<false, nk::DsaKvRow>(
+          dev_q.data, dev_kv.data, ids.data, ref_out.data, nullptr, batch, k, 64, ws.data, ws.bytes(), stream)));
+      HIP_DSA(nk::dsa_decode_fast::LaunchFastMqaDecode(
+          dev_q.data, dev_kv.data, ids.data, fast_out.data, batch, queries, k, ws.data, ws.bytes(), stream));
+      compare("fast_decode MQA", fast_out.read(stream), ref_out.read(stream), 2e-4f);
+    }
+  }
+}
+
 }  // namespace
 
 // Preserve the descending XOR tree, including cancellation across lane 16.
@@ -1216,6 +1287,7 @@ int main(int argc, char** argv) {
   attention_test({4, 2307, 2303}, 2048, {2}, stream);
   // A final partial tile must not contribute any padded values.
   attention_test({3, 2048, 2045}, 191, {2}, stream);
+  fast_decode_test(stream);
   std::puts("DSA parity passed");
   if (bench) benchmark(stream);
   HIP_DSA(hipStreamDestroy(stream));

@@ -3,6 +3,7 @@
 #include "weights.h"
 #include "ops.h"
 #include "kernels/dsa.h"
+#include "kernels/dsa_decode_fast.h"
 #include "kernels/native_attend.h"
 #include "kernels/native_gather.h"
 #include "kernels/native_select.h"
@@ -269,7 +270,6 @@ inline void PanelExperts(Scratch* a,k::ExpertTable table,const int* ids,float* d
   // The first panel rounds the activation and packs it for W2. Its
   // destination can reuse the larger FP32 decode/verification buffer.
   auto* packed=reinterpret_cast<uint16_t*>(mid);
-  const int bound=k::TileBound<128>(slots);
   // W2 first writes out after W1 has finished reading the grouped rows.
   auto* grouped_x=reinterpret_cast<uint16_t*>(out);
   const int blocks=(slots*(kLatent/8)+255)/256;
@@ -312,11 +312,26 @@ inline void Experts(Scratch* a, k::ExpertTable table, const int* ids, float* dow
   if (exact) HIP_OK(k::PrepareInput(down,down,m*kLatent,true,nullptr));
   if (batched && m>kMaxVerify && m<=kBatchRows) {
     HIP_OK(k::GroupRoutes<true>(ids,slots,a->tiles,a->perm,a->ordinal,nullptr));
-    auto project=exact ? k::ExpertDecodeGrouped<true> : k::ExpertDecodeGrouped<true,2,true>;
+    if (!exact) {
+      using namespace k::linear;
+      const dim3 grid(kInner/(kWaves*2),(slots+3)/4);
+      GroupedDecodeKernel<kLatent,kInner,false,4,2,true><<<grid,kNemoThreads>>>(
+          table,a->tiles,a->perm,down,mid,true,slots);
+      HIP_OK(hipGetLastError());
+      HIP_OK(LaunchDecodeW1Wide(table,a->tiles,a->perm,down,mid,slots,nullptr));
+      HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
+      if (m>8) {
+        HIP_OK((k::sparse::DecodeGrouped<8>(table,a->tiles,a->perm,slots,mid,out,nullptr)));
+        HIP_OK(LaunchDecodeW2Wide(table,a->tiles,a->perm,mid,out,slots,8,nullptr));
+      } else {
+        HIP_OK(k::sparse::DecodeGrouped(table,a->tiles,a->perm,slots,mid,out,nullptr));
+      }
+      return;
+    }
+    auto project=k::ExpertDecodeGrouped<true>;
     HIP_OK(project(table,a->tiles,a->perm,slots,down,mid,false,true,nullptr));
     HIP_OK(k::PrepareInput(mid,mid,slots*kInner,true,nullptr));
-    if (!exact) HIP_OK(k::sparse::DecodeGrouped(table,a->tiles,a->perm,slots,mid,out,nullptr));
-    else HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
+    HIP_OK(project(table,a->tiles,a->perm,slots,mid,out,true,false,nullptr));
     return;
   }
   if (grouped) return PanelExperts(a,table,ids,down,mid,out,slots,kTop);
@@ -869,7 +884,9 @@ class Cache {
         Require(!panel && batch.queries == m, "invalid tree attention pass");
         if (context <= k::kDsaTopK) TreeIds<<<dim3((count + 255) / 256, m), 256>>>(a->ids, count, pos, fork);
         else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, pages_, a->scores, batch, nullptr)));
+          if (!exact && !draft && batch.queries <= k::dsa_decode_fast::kMaxMultiQuery)
+            HIP_OK(k::dsa_decode_fast::LaunchFastIndexScoresF16<false>(a->queries, pages_, a->scores, batch, nullptr));
+          else if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, pages_, a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries, pages_, a->scores, batch, nullptr)));
           MaskSiblings<<<m, 32>>>(a->scores, context, pos, fork);
           HIP_OK(k::launch_dsa_select_fast(a->scores, a->ids, batch, batch.queries, count,
@@ -894,7 +911,9 @@ class Cache {
           packed_keys = true;
           HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
         } else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
+          if (!exact && !draft && !panel && batch.queries <= k::dsa_decode_fast::kMaxMultiQuery)
+            HIP_OK(k::dsa_decode_fast::LaunchFastIndexScoresF16<false>(a->queries + r, pages_, a->scores, batch, nullptr));
+          else if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, a->scores, batch, nullptr)));
           const bool scratch_free = (wide || (!packed_keys && scratch != nullptr));
           void* mwg_scratch = !panel ? static_cast<void*>(a->retained) : (scratch_free ? scratch : nullptr);
@@ -908,7 +927,11 @@ class Cache {
                                                 a->partials, sizeof(a->partials), nullptr)));
       };
       if (draft) attend.template operator()<false, k::DsaDraftRow>();
-      else if (!panel) attend.template operator()<false, k::DsaKvRow>();
+      else if (!panel && !exact) {
+        HIP_OK(k::dsa_decode_fast::LaunchFastMqaDecode(
+            q + r * 4096, static_cast<const k::DsaKvRow*>(kv_), a->ids, out + r * 4096,
+            batch, batch.queries, count, a->partials, sizeof(a->partials), nullptr));
+      } else if (!panel) attend.template operator()<false, k::DsaKvRow>();
       else if (tiled) {
         HIP_OK(k::launch_dsa_gather_fp8(q + r * 4096, static_cast<const k::DsaKvRow*>(kv_), a->ids, out + r * 4096,
                                         batch, count, reinterpret_cast<Partial*>(a->partials), nullptr));

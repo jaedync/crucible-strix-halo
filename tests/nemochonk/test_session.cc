@@ -5286,10 +5286,10 @@ int main(int argc,char** argv) {
       req.top_k = temp > 0 ? 16 : 0;
       req.seed = 42;
       req.constraint = crucible::ConstraintSpec{"json_schema", json_spec.spec, false};
-      // Even a compact min-p policy needs all logits when the grammar masks the maximum.
+      // Compact min-p screens on GPU and certifies against grammar/DRY; masked maxima fall back lazily.
       req.phases.output_sampling=crucible::sampling::Options{temp,0,1,.005,42};
       cs.Open(1, req);
-      assert(cf.race.screen==(temp==0) && cf.race.temperature==0);
+      assert(cf.race.screen && cf.race.temperature==temp);
       std::string got;
       bool done = false;
       auto ev = cs.Prefill(1, {}, 16, {});
@@ -7007,5 +7007,140 @@ int main(int argc,char** argv) {
     assert(s_native.PagePool()->PlanPrefix(t_all, r.ids).matched_nodes.size() == 1);
     assert(s_native.PagePool()->PlanPrefix(base, r.ids).matched_nodes.empty());
     std::puts("NemoChonk native prefill StateTenant and SpillIdentityKey isolation test passed");
+  }
+  {
+    // DRY-only thinking loop guard and grammar screening certification + lazy Readout fallback.
+    struct CertModel final : Fake {
+      Race race{};
+      Packet packet{};
+      std::array<float, 16> logits{};
+      int logit_calls = 0;
+      void SetRace(Race r) override { race = r; }
+      const Packet* Candidates(int) const override { return &packet; }
+      void Target(std::span<const int>, int, int) override {}
+      void Rollback(std::span<const int>, int) override {}
+      std::span<const float> Logits(int) override {
+        ++logit_calls;
+        return logits;
+      }
+    };
+    struct ForbidOne final : crucible::GrammarState {
+      int banned = -1;
+      explicit ForbidOne(int b) : banned(b) {}
+      bool Accept(int token) override { return token != banned; }
+      void Rollback(int) override {}
+      void FillMask(std::span<uint32_t> words) override {
+        std::fill(words.begin(), words.end(), ~0u);
+        if (banned >= 0 && size_t(banned / 32) < words.size()) words[banned / 32] &= ~(1u << (banned % 32));
+      }
+      bool Terminated() const override { return false; }
+    };
+
+    // 1. Greedy + DRY: certified unpenalized winner skips Logits(), penalized winner falls back.
+    {
+      CertModel cm;
+      cm.logits.fill(-20.f);
+      cm.logits[5] = 0.f;
+      cm.logits[6] = -1.f;
+      cm.greedy.fill(5);
+      NemoSession sess(cm, 64, false);
+      OpenRequest r;
+      r.ids = {1, 2, 3, 4};
+      r.default_stop = false;
+      r.temperature = 0;
+      crucible::sampling::Options dry_opt;
+      dry_opt.temperature = 0;
+      dry_opt.dry_multiplier = 2.0;
+      dry_opt.dry_allowed_length = 2;
+      dry_opt.dry_range = 64;
+      r.phases.output_sampling = dry_opt;
+      r.max_tokens = 10;
+      sess.Open(1, r);
+      assert(cm.race.screen && cm.race.temperature == 0);
+      auto ev = sess.PrefillBatch({1});
+      assert(ev.back().token == 5 && cm.logit_calls == 0);
+      // Emit 10, 11, 5, 9, 10, 11 so no intermediate token has a length-2 repeat, then [10, 11] -> 5 triggers DRY.
+      for (int tok : {10, 11, 5, 9, 10, 11}) {
+        cm.logits.fill(-20.f);
+        cm.logits[tok] = 0.f;
+        cm.greedy.fill(tok);
+        ev = sess.Step({1});
+        assert(ev.back().token == tok && cm.logit_calls == 0);
+      }
+      cm.logits.fill(-20.f);
+      cm.logits[5] = 0.f;
+      cm.logits[6] = -0.5f;
+      cm.greedy.fill(5);
+      ev = sess.Step({1});
+      // DRY penalizes token 5 by 2.0 -> -2.0 < -0.5, so token 6 wins via lazy Logits() fallback.
+      assert(ev.back().token == 6 && cm.logit_calls == 1);
+      sess.Close(1);
+    }
+
+    // 2. Sampled min-p + DRY + grammar: certified packet skips Logits(), masked/penalized max falls back.
+    {
+      auto make_vocab = [](int banned) {
+        return [banned](const crucible::ConstraintSpec&) {
+          return std::make_shared<crucible::Constraint>(std::make_unique<ForbidOne>(banned), 16, 2, false);
+        };
+      };
+      // 2a. Legal unpenalized argmax -> certified, 0 Logits() calls, bit-exact with ChoosePenalized.
+      CertModel cm;
+      cm.logits.fill(-20.f);
+      cm.logits[5] = 0.f;
+      cm.logits[6] = -1.f;
+      cm.logits[7] = -2.f;
+      cm.logits[8] = -9.f;
+      cm.packet.count = 3;
+      cm.packet.items[0] = {7, -2.f};
+      cm.packet.items[1] = {5, 0.f};
+      cm.packet.items[2] = {6, -1.f};
+      NemoSession sess(cm, 64, false, 0, false, 1, make_vocab(7));
+      OpenRequest r;
+      r.ids = {1, 2};
+      r.default_stop = true;
+      r.temperature = 1.0;
+      r.min_p = 0.005;
+      r.max_tokens = 2;
+      r.constraint = crucible::ConstraintSpec{"json_schema", "{}", false};
+      for (uint64_t seed = 0; seed < 64; ++seed) {
+        r.seed = seed;
+        crucible::sampling::Options opt{1.0, 0, 1.0, 0.005, seed};
+        opt.dry_multiplier = 2.0;
+        opt.dry_allowed_length = 2;
+        opt.dry_range = 64;
+        r.phases.output_sampling = opt;
+        cm.logit_calls = 0;
+        sess.Open(1, r);
+        assert(cm.race.screen && cm.race.temperature == 1.0);
+        auto ev = sess.PrefillBatch({1});
+        assert(cm.logit_calls == 0);
+        crucible::Constraint ref_c(std::make_unique<ForbidOne>(7), 16, 2, false);
+        auto hist = crucible::sampling::RequestPenalties(r.ids, opt, 16);
+        const int expected = crucible::ChoosePenalized(ref_c, cm.logits, opt, hist, r.ids.size());
+        assert(ev.back().token == expected);
+        sess.Close(1);
+      }
+
+      // 2b. Forbidden argmax (banned == 5) -> eff_peak != raw_peak -> lazy Logits() fallback.
+      CertModel cm2;
+      cm2.logits = cm.logits;
+      cm2.packet = cm.packet;
+      NemoSession sess2(cm2, 64, false, 0, false, 1, make_vocab(5));
+      crucible::sampling::Options opt2{1.0, 0, 1.0, 0.005, 99};
+      opt2.dry_multiplier = 2.0;
+      opt2.dry_allowed_length = 2;
+      opt2.dry_range = 64;
+      r.seed = 99;
+      r.phases.output_sampling = opt2;
+      sess2.Open(1, r);
+      auto ev2 = sess2.PrefillBatch({1});
+      assert(cm2.logit_calls == 1);
+      crucible::Constraint ref_c2(std::make_unique<ForbidOne>(5), 16, 2, false);
+      auto hist2 = crucible::sampling::RequestPenalties(r.ids, opt2, 16);
+      assert(ev2.back().token == crucible::ChoosePenalized(ref_c2, cm2.logits, opt2, hist2, r.ids.size()));
+      sess2.Close(1);
+    }
+    std::puts("NemoChonk DRY and grammar screen certification test passed");
   }
 }

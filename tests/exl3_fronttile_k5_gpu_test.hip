@@ -103,7 +103,7 @@ static bool CheckBatchInvariance(int inputs, int splits) {
   auto su = Half(Random(inputs, 0.5f, 32)), sv = Half(Random(outputs, 0.5f, 33));
   Buffer<uint32_t> w(front);
   Buffer<__half> du(su), dv(sv), xh(max_rows * inputs);
-  Buffer<float> x(src), partial(8 * splits * outputs), y(max_rows * outputs);
+  Buffer<float> x(src), partial(32 * splits * outputs), y(max_rows * outputs);
   Buffer<unsigned> done(outputs / 128);
   // Decode and WMMA have separate reference values. Compare every row with
   // its own one-row launch, including rows assigned to a wave a second time.
@@ -130,6 +130,33 @@ static bool CheckBatchInvariance(int inputs, int splits) {
       for (int r = 0; r < rows; ++r) {
         if (std::memcmp(got.data() + r * outputs, ref.data() + r * outputs, outputs * sizeof(float))) {
           std::printf("batch mismatch K=%d R=%d I=%d S=%d row=%d prefill=%d\n", K, rows, inputs, splits, r, prefill);
+          return false;
+        }
+      }
+      for (auto count : done.Get()) if (count) return false;
+    }
+  }
+  // Single-pass Split-K WMMA (R in [9..32], prefill=false): check row invariance across RM=1 and RM=2.
+  {
+    LinJob j{w.p, du.p, dv.p, x.p, xh.p, partial.p, nullptr, nullptr, done.p, 0,
+             inputs, outputs, K, splits, 32, inputs, outputs, kEpiStore};
+    partial.Nan();
+    xh.Nan();
+    y.Nan();
+    lin_fused::Apply(j, Store{y.p, outputs}, nullptr, false);
+    auto ref32 = y.Get();
+    for (int i = 0; i < 32 * outputs; ++i) if (!std::isfinite(ref32[i])) return false;
+    for (auto count : done.Get()) if (count) return false;
+    for (int rows : {9, 12, 16, 17, 24, 31}) {
+      partial.Nan();
+      xh.Nan();
+      y.Nan();
+      j.R = rows;
+      lin_fused::Apply(j, Store{y.p, outputs}, nullptr, false);
+      auto got = y.Get();
+      for (int r = 0; r < rows; ++r) {
+        if (std::memcmp(got.data() + r * outputs, ref32.data() + r * outputs, outputs * sizeof(float))) {
+          std::printf("split-wmma batch mismatch K=%d R=%d I=%d S=%d row=%d\n", K, rows, inputs, splits, r);
           return false;
         }
       }
@@ -189,18 +216,19 @@ template<int K> static bool Suite() {
 // Reuse the same workspace across sizes, including the second decode panel.
 static bool CheckTrunkFusion() {
   namespace trunk = nemochonk::trunk;
-  constexpr int I = 3072, O = 18432, D = nemochonk::kDenseWidth, S = 3, max_rows = 16;
+  constexpr int I = 3072, O = 18432, D = nemochonk::kDenseWidth, S = 3, max_rows = 32;
   static_assert(trunk::kCounters >= (O / 128) * sizeof(unsigned));
   std::mt19937 rng(991);
   std::vector<uint32_t> raw(I * (O * 5 - 9216) / 32);
   for (auto& word : raw) word = rng();
   Buffer<uint32_t> tiles(raw);
   Buffer<__half> su(Half(Random(4 * I, 0.5f, 101))), sv(Half(Random(O, 0.5f, 102)));
-  Buffer<float> x(Random(max_rows * I, 0.5f, 103)), partial(8 * S * O);
+  Buffer<__half> xh(size_t(4) * max_rows * I);
+  Buffer<float> x(Random(max_rows * I, 0.5f, 103)), partial(size_t(max_rows) * S * O);
   Buffer<unsigned> done(O / 128);
   Buffer<float> ref(max_rows * O), fused(max_rows * O), mid(max_rows * D);
   auto job = [&](int i, int col, int width, int bits, int offset) {
-    return LinJob{tiles.p + I * offset / 32, su.p + i * I, sv.p + col, nullptr, nullptr,
+    return LinJob{tiles.p + I * offset / 32, su.p + i * I, sv.p + col, nullptr, xh.p,
                   partial.p, nullptr, nullptr, done.p, 0, I, width, bits, S, 1, I, width, kEpiStore};
   };
   const auto q = job(0, 0, 3072, 5, 0), k = job(1, 3072, 9216, 4, 3072 * 5);
@@ -221,14 +249,19 @@ static bool CheckTrunkFusion() {
                 independent);
   }
   const auto gdp_rows = ref.Get(), dense_rows = mid.Get();
-  auto equal = [&](int count, const std::vector<float>& single) {
+  auto equal = [&](int rows, int count, const std::vector<float>& single, double tol) {
     auto a = ref.Get(), b = fused.Get();
     for (auto counter : done.Get()) if (counter) return false;
-    for (int i = 0; i < count; ++i) if (!std::isfinite(a[i])) return false;
-    return std::memcmp(a.data(), b.data(), count * sizeof(float)) == 0 &&
-           std::memcmp(single.data(), b.data(), count * sizeof(float)) == 0;
+    for (int i = 0; i < count; ++i) if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return false;
+    if (std::memcmp(a.data(), b.data(), count * sizeof(float)) != 0) return false;
+    if (rows <= 8) return std::memcmp(single.data(), b.data(), count * sizeof(float)) == 0;
+    std::vector<float> s(single.begin(), single.begin() + count);
+    std::vector<float> g(b.begin(), b.begin() + count);
+    const auto err = Compare(g, s);
+    return err.rel_l2 < tol;
   };
   for (int rows = 1; rows <= max_rows; ++rows) {
+    if (rows > 18 && rows != 24 && rows != 31 && rows != 32) continue;
     ref.Nan();
     fused.Nan();
     int col = 0;
@@ -237,9 +270,10 @@ static bool CheckTrunkFusion() {
       col += j->O;
     }
     partial.Nan();
+    xh.Nan();
     overlap.Run([&](hipStream_t stream) { input.ProjectInto(x.p, fused.p, rows, true, stream); },
                 [&] { HIP_OK(hipMemsetAsync(mid.p, 0xff, mid.n * sizeof(float), nullptr)); });
-    if (!equal(rows * O, gdp_rows)) {
+    if (!equal(rows, rows * O, gdp_rows, 5e-3)) {
       std::printf("GDP fusion mismatch R=%d\n", rows);
       return false;
     }
@@ -247,11 +281,12 @@ static bool CheckTrunkFusion() {
     fused.Nan();
     trunk::Project(dense, x.p, mid.p, rows, D, nullptr, nullptr, true);
     partial.Nan();
+    xh.Nan();
     overlap.Run([&](hipStream_t stream) { trunk::ProjectActivated(dense, x.p, fused.p, rows, stream); }, [&] {
       nemochonk::kernels::linear::InputKernel<true><<<rows * D / 256, 256>>>(mid.p, ref.p, rows * D, true);
       HIP_OK(hipGetLastError());
     });
-    if (!equal(rows * D, dense_rows)) {
+    if (!equal(rows, rows * D, dense_rows, 1e-2)) {
       std::printf("dense activation mismatch R=%d\n", rows);
       return false;
     }

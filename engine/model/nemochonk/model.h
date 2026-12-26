@@ -278,6 +278,7 @@ class Model {
   }
   virtual void Reset() = 0;
   virtual void SetRace(Race) {}
+  virtual void SetShortPrefill(bool) {}
   virtual const Packet* Candidates(int) const { return nullptr; }
   virtual size_t SnapshotBytes(int rows, bool mtp) const = 0;
   virtual void Transfer(int rows, uint8_t* host, bool restore, bool mtp) = 0;
