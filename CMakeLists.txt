@@ -500,6 +500,31 @@ function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
   set(${OUT_OBJ_VAR} "${_hip_obj}" PARENT_SCOPE)
 endfunction()
 
+# Hy4.1 Flash Phase 1: opt-in CPU inspector and synthetic parity, independent of the server ABI.
+add_executable(hy4flash_inspect EXCLUDE_FROM_ALL engine/cli/hy4flash_inspect.cc)
+target_compile_options(hy4flash_inspect PRIVATE -O2)
+target_link_libraries(hy4flash_inspect PRIVATE Threads::Threads)
+foreach(case schema weights forward)
+  add_executable(hy4flash_${case}_test tests/hy4flash/${case}_test.cc)
+  target_compile_options(hy4flash_${case}_test PRIVATE -O2 -UNDEBUG)
+  target_link_libraries(hy4flash_${case}_test PRIVATE Threads::Threads)
+endforeach()
+add_test(NAME hy4flash_schema COMMAND hy4flash_schema_test
+  "${CMAKE_SOURCE_DIR}/tests/hy4flash/config.json" "${CMAKE_BINARY_DIR}/hy4flash_schema_tmp")
+add_test(NAME hy4flash_weights COMMAND hy4flash_weights_test)
+add_test(NAME hy4flash_forward COMMAND hy4flash_forward_test)
+set_tests_properties(hy4flash_forward PROPERTIES ENVIRONMENT "CRUCIBLE_EXACT=1")
+add_hip_tu_in(hy4flash_parity_obj tests/hy4flash/parity.hip HY4FLASH_PARITY_OBJ
+              "hip_objs/hy4flash" "" -UNDEBUG -ffp-contract=off)
+set(HY4FLASH_PARITY_BIN "${CMAKE_BINARY_DIR}/bin/hy4flash_parity")
+add_custom_command(OUTPUT "${HY4FLASH_PARITY_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+    "${HY4FLASH_PARITY_OBJ}" ${CRUCIBLE_LINK_RPATH} -o "${HY4FLASH_PARITY_BIN}"
+  DEPENDS hy4flash_parity_obj "${HY4FLASH_PARITY_OBJ}"
+  COMMAND_EXPAND_LISTS)
+add_custom_target(hy4flash_parity DEPENDS "${HY4FLASH_PARITY_BIN}")
+
 # Extracted real kernel families (38 standalone .hip TUs, zero -fgpu-rdc, zero devsplit.py).
 # Ordered heaviest-first so Ninja schedules long HIP compiles at t=0 in parallel with host/xgrammar TUs.
 set(CRUCIBLE_CORE_KERNEL_TU_SPECS

@@ -655,3 +655,13 @@ engine/serve/plugin_batch_protocol.h	engine/serve/plugin_batch_protocol.h	serve	
 engine/layers/qwen4_moe_dyn.h	engine/layers/qwen4_moe_dyn.h	layers	Dynamic-top-k FP8 and BF16-Huffman MoE routing and shared-down combine launchers for Qwen4.	Qwen4-35B-A3B -prime decode fast path; tests/moe_alpha_norm_gpu_test.hip.
 engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runtime	DFlash2 draft window state, prompt-skip arithmetic, and LRU graph cache.	Qwen4-35B-A3B DFlash2 speculative decoding; tests/qwen4_dflash2_test.cpp.
 engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.
+engine/model/hy4flash/schema.h	engine/model/hy4flash/schema.h	model/hy4flash	Target, vision and DFly geometry plus the exact hash moduli.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	Tensor manifest and packed weight checks.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/engram.h	engine/model/hy4flash/engram.h	model/hy4flash	Streamed BF16 and K4 n-gram tables.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/latent_moe.h	engine/model/hy4flash/latent_moe.h	model/hy4flash	EXL3 projections, routing and latent experts.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/compressed_indexer.h	engine/model/hy4flash/compressed_indexer.h	model/hy4flash	Gated group selection and gated latent attention.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/ihc.h	engine/model/hy4flash/ihc.h	model/hy4flash	Identity hyper-connections and Engram mixing.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/forward_ref.h	engine/model/hy4flash/forward_ref.h	model/hy4flash	Text reference for exact row order.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/dfly2.h	engine/model/hy4flash/dfly2.h	model/hy4flash	Causal draft block, logit correction and target verification.	Hy4.1 Flash; tests/hy4flash/.
+engine/cli/hy4flash_inspect.cc	engine/cli/hy4flash_inspect.cc	cli	Hy4.1 pack and sidecar inspection.	Hy4.1 Flash; tests/hy4flash/.
+engine/layers/engram_hash.h	engine/layers/engram_hash.h	layers	Shared PCG64 and prime generation for Engram.	Hy4.1 Flash; tests/hy4flash/.
