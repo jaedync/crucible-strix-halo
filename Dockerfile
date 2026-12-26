@@ -1,6 +1,6 @@
 # Zero-Python container image of Crucible for gfx1151, built from a pinned release tag.
 # The image holds no model. Mount a supported checkpoint as a volume (docs/DOCKER.md).
-ARG CRUCIBLE_VERSION=v0.59.0
+ARG CRUCIBLE_VERSION=v0.59.1
 ARG CRUCIBLE_COMMIT=""
 ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full
 ARG RUNTIME_IMAGE=docker.io/library/ubuntu:24.04

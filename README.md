@@ -1,6 +1,6 @@
 # Crucible
 
-Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.59.0` adds [Hy4.1-flash](docs/HY4_FLASH_DESIGN.md) as the eighth model family.
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.59.1` accelerates [Hy4.1-flash](docs/HY4_FLASH_DESIGN.md) prefill and batched decode.
 
 | Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.59.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.59.1 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
