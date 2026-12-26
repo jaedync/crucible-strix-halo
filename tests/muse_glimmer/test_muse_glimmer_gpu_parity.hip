@@ -785,6 +785,8 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
 
   // 9. Fast-mode HIP Graph replay parity (single-slot AR, multi-slot C=4, and DFlash2 proposal).
   if (!force_exact) {
+    // CRUCIBLE_EXACT=1 turns the graph path off for the whole process, so each count must then be zero.
+    const uint64_t graphs_on = crucible::NumericsExact() ? 0 : 1;
     MuseForwardGraphs fgraphs;
     MuseDFlashGraphs dgraphs;
     MuseDeviceState st_eager(g, 64, kv_fmt), st_graph(g, 64, kv_fmt);
@@ -796,8 +798,8 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       const auto lg = ForwardTokensGpu(dw, tok, st_graph, ws, false, stream, ForwardLogitsMode::kAllRows, nullptr, {}, nullptr, false, &fgraphs);
       CHECK(MaxAbsDiff(le, lg) == 0.0f);
     }
-    CHECK(fgraphs.cache.stats().captures == 1);
-    CHECK(fgraphs.cache.stats().replays == 3);
+    CHECK(fgraphs.cache.stats().captures == graphs_on);
+    CHECK(fgraphs.cache.stats().replays == 3 * graphs_on);
     fgraphs.EvictKvArena(st_graph.kv_arena.base);
     CHECK(fgraphs.cache.size() == 0);
 
@@ -809,8 +811,8 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       const auto pg = ProposeDFlashBlockGpu(*gpu_dfw, dw, &ws, gpu_dfs, df_ws, g_anchor + step, int(prompt.size()), gopt, stream, false, &dgraphs);
       CHECK(pe == pg);
     }
-    CHECK(dgraphs.cache.stats().captures == 1);
-    CHECK(dgraphs.cache.stats().replays == 1);
+    CHECK(dgraphs.cache.stats().captures == graphs_on);
+    CHECK(dgraphs.cache.stats().replays == graphs_on);
     dgraphs.EvictRingArena(gpu_dfs.arena.base);
     CHECK(dgraphs.cache.size() == 0);
     std::printf("[%s] Check 9 HIP Graph replay parity (AR + DFlash2) OK\n", tag);
