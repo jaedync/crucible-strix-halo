@@ -4104,11 +4104,7 @@ inline constexpr int kGlm5NextWideRows = 32;  // gpu_wide_rows.h
 template <bool Stream>
 void LaunchGlm5NextPackedRowsK6(const Glm5NextLinearRef&, const __half* xh_packed, float* dst, int out_stride, int rows, hipStream_t);
 
-// ---------------------------------------------------------------------------
-// 4. Unified zero-sync EXL3 / dense host launcher (WMMA prefill + direct GEMV)
-// ---------------------------------------------------------------------------
-
-// Extended zero-sync EXL3 / dense launcher with optional FP16 activation IO for K=6 prefill (gated off under CRUCIBLE_EXACT=1!).
+// 4. Unified EXL3 / dense launcher with optional FP16 activation I/O for K=6 prefill.
 inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_src_v, int n_tokens, int out_stride,
                                    void* d_dst_v, Glm5NextExl3Scratch& sc, hipStream_t stream = nullptr,
                                    bool exact_decode = false, bool src_is_f16 = false, bool dst_is_f16 = false,
@@ -4118,6 +4114,9 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
   }
   if (!lin.IsValid() || !d_src_v || !d_dst_v || n_tokens <= 0 || out_stride < lin.out_dim) {
     throw std::invalid_argument("glm5_next: invalid LaunchGlm5NextLinear arguments");
+  }
+  if (dst_is_f16 && (out_stride & 3) != 0) {
+    throw std::invalid_argument("glm5_next: FP16 output stride must be a multiple of four elements");
   }
   if ((src_is_f16 || dst_is_f16) &&
       (exact_decode || !lin.IsExl3() || lin.k != 6 || sc.exl3_r < 16 || sc.xh_packed == nullptr)) {

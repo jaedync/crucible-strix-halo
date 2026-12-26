@@ -1242,6 +1242,10 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
                                  size_t layer_idx = 0, bool use_dev_pos = false, int slot_max_ctx = 0,
                                  Glm5NextStepProfiler* prof = nullptr, bool dev_pos_sparse = false,
                                  const Glm5NextDeviceState* owner_st = nullptr) {
+  // Batched scoring assumes the shared index covers every input row.
+  if (shared_idx_slot && T > 1 && indexed < int64_t(pos0) + T) {
+    throw std::invalid_argument("glm5_next: shared index does not cover the MLA batch");
+  }
   const int H = g.hidden_size;
   const int R = g.kv_lora_rank;
   const int Qr = g.q_lora_rank;

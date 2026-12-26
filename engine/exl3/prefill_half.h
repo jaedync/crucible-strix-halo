@@ -400,6 +400,7 @@ __global__ void __launch_bounds__(128) HalfGemmOutKernel(const LinJob* __restric
 }
 
 // A separate entry point keeps the existing FP32 and streaming kernel signatures unchanged.
+// The uint2 stores require an 8-byte aligned dst and an ldd divisible by four FP16 elements.
 template <int KC>
 __global__ void __launch_bounds__(128) HalfGemmOutF16Kernel(const LinJob* __restrict__ lin,
     const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n) {

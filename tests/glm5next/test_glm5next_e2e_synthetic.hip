@@ -550,6 +550,10 @@ void CheckSharedMtpIndex(const fs::path& dir, int rank) {
   const auto single = ObserveDraft(dw, ws, other, nullptr, 7, 0);
   const auto batch = ObserveDraft(dw, ws, other, &peer, 7, 1);
   CHECK(single.ids == batch.ids);
+  CHECK(single.tokens == batch.tokens);
+  // ObserveDraft puts the peer first and the slot under test second.
+  CHECK(std::memcmp(single.logits.data(), batch.logits.data() + cfg.geom.vocab_size,
+                    single.logits.size() * sizeof(float)) == 0);
 }
 
 // Pure-host EXL3 linear helper matching GPU LaunchGlm5NextLinear (for exact CPU reference parity).
@@ -1277,6 +1281,26 @@ int main(int argc, char** argv) {
   CheckCheckpointLogits(dw);
   Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/20, /*max_ctx=*/64, dw.max_kda_rank, /*max_logit_r=*/8);
   Glm5NextDeviceState gpu_st(cfg, /*max_ctx=*/64);
+  const auto rejects = [](auto launch) {
+    try {
+      launch();
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  // Reject an incomplete shared index before either row can update the draft KV.
+  CHECK(rejects([&] {
+    detail::RunMlaDsaSublayerGpu(cfg.geom, dw.mtp_layers[0].mla, gpu_st.mtp_mla[0],
+                                 &gpu_st.mla[gpu_st.last_mla_layer], 1, 0, ws.sub_norm, 2, ws.sub_out, ws, nullptr);
+  }));
+  CHECK(ws.exl3.exl3_r >= 16 && ws.exl3.xh_packed);
+  for (int pad : {1, 2, 3}) {
+    CHECK(rejects([&] {
+      LaunchGlm5NextLinearEx(dw.lm_head, ws.sub_norm, 2, cfg.geom.vocab_size + pad, ws.logits, ws.exl3,
+                             nullptr, false, false, /*dst_is_f16=*/true);
+    }));
+  }
   // Review P2A-C2: actual device state bytes must match ComputeGlm5NextDeviceStateAllocBytes <= PlanGlm5NextSlotBytes!
   CHECK(gpu_st.total_bytes == ComputeGlm5NextDeviceStateAllocBytes(cfg, 64));
   CHECK(gpu_st.total_bytes <= PlanGlm5NextSlotBytes(cfg, 64).TotalBytes());
