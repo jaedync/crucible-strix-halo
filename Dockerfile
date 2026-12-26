@@ -37,6 +37,11 @@ RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=O
       *) ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin_muse_glimmer \
          && cp build/flashnext/lib/libcrucible_muse_glimmer.so /opt/crucible/lib/crucible/ ;; \
     esac \
+ && case "$CRUCIBLE_VERSION" in \
+      v0.44.2[7-9]|v0.44.3[0-3]|v0.45.[01]|v0.46.[0-8]|v0.47.0|v0.48.[01]|v0.49.0|v0.50.0|v0.51.[0-6]|v0.52.0|v0.53.0|v0.54.0|v0.55.0|v0.56.0|v0.57.0|v0.58.[0-2]) ;; \
+      *) ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin_hy4flash \
+         && cp build/flashnext/lib/libcrucible_hy4flash.so /opt/crucible/lib/crucible/ ;; \
+    esac \
  && patchelf --remove-rpath /opt/crucible/lib/crucible/*.so \
  && git rev-parse HEAD > .source-commit \
  && rm -rf build/qwen4 build/flashnext .git

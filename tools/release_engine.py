@@ -2,7 +2,7 @@
 """Inspect ELF dependencies, record build provenance and package the unified Linux release.
 
 Run stamp begin and end around the server and plugin builds. Release checks the server
-and all seven plugin stamps, enforces ROCm 10.2 metadata and portable ELF ceilings with
+and all eight plugin stamps, enforces ROCm 10.2 metadata and portable ELF ceilings with
 readelf, and writes a reproducible USTAR archive and SHA256SUMS to a new folder. See
 release --help for the required files.
 """
@@ -27,7 +27,7 @@ ROCM_SERIES = "10.2"
 MAX_GLIBC = (2, 36)
 MAX_GLIBCXX = (3, 4, 30)
 MAX_CXXABI = (1, 3, 13)
-FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "hy4flash", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
 BASE = frozenset({"libc.so.6", "libm.so.6", "libstdc++.so.6", "libgcc_s.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1",
                   "libutil.so.1", "ld-linux-x86-64.so.2", "linux-vdso.so.1"})
 ROCM_NAME = re.compile(r"^lib(amdhip|amd_comgr|hsa-runtime|hsakmt|hip|roc|rccl|miopen|migraphx)")

@@ -300,11 +300,13 @@ impl Batch {
         op: &str,
         reported_rows: Option<&Value>,
     ) -> SchedResult<Vec<(u64, Arc<SchedJob>)>> {
-        let (nano_rows, nano_dflash, nano_dflash_max_spec) = {
+        let (reported, dfly, nano_dflash, nano_dflash_max_spec) = {
             let cfg = self.shared.config();
-            let nr = reported_rows.is_some() && cfg.policy().uses_reported_decode_rows;
+            let policy = cfg.policy();
+            let nr = reported_rows.is_some() && policy.uses_reported_decode_rows;
+            let dfly = policy.packed_row_cap == crate::sched::family_policy::PackedRowCapPolicy::Dfly;
             let max_spec = if cfg.max_spec > 0 { cfg.max_spec } else { SPEC_SPAN_MAX as i64 - 1 };
-            (nr, nr && cfg.has_dflash, max_spec)
+            (nr, dfly, nr && !dfly && cfg.has_dflash, max_spec)
         };
         // Mirror the native per-slot split of the 32-row target buffer.
         const NANO_ROWS: i64 = 32;
@@ -314,11 +316,14 @@ impl Batch {
             .map(|id| match self.active.get(id) {
                 Some(entry) if op != "step" && Self::speculative(entry) => {
                     let lookup =
-                        if nano_rows { int_of(entry.job.payload.fields.get("lookup")).unwrap_or(0) } else { 0 };
+                        if reported { int_of(entry.job.payload.fields.get("lookup")).unwrap_or(0) } else { 0 };
                     // A single active Nano decoder can verify two lateral leaves (TreeRows(3..=5) = 1 + depth + 2)
                     // regardless of configured stream count. Multi-decoder passes cap MTP depth at 3.
                     // With DFlash2 active, C=1 allows up to max_spec (15) proposals and C>1 shares the 32-row buffer.
                     let depth = entry.job.spec();
+                    if dfly {
+                        return 1 + depth.max(lookup).clamp(0, super::DFLY_MAX_DRAFT);
+                    }
                     let proposals = if nano_dflash {
                         if tokens.len() == 1 {
                             depth.min(nano_dflash_max_spec)
@@ -326,7 +331,7 @@ impl Batch {
                             depth.min(lookup_limit.min(nano_dflash_max_spec))
                         }
                     } else {
-                        match (nano_rows, tokens.len(), depth) {
+                        match (reported, tokens.len(), depth) {
                             (true, 1, 3..=5) => depth + 2,
                             (true, _, _) => depth.min(3),
                             _ => depth,
@@ -338,7 +343,7 @@ impl Batch {
             })
             .sum();
         // A lookup replaces the MTP chain. Rejected proposals use rows but emit no tokens.
-        let rows = if nano_rows {
+        let rows = if reported {
             let emitted = tokens.values().map(|seen| seen.len() as i64).sum::<i64>();
             match int_of(reported_rows) {
                 Some(rows) if (emitted..=asked).contains(&rows) => rows,

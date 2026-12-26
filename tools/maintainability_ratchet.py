@@ -118,7 +118,6 @@ RUST_FAMILY_REF_CEILINGS: dict[str, int] = {
     'rust/crucible-server/src/cli/nemochonk.rs': 2,
     'rust/crucible-server/src/cli/run/config.rs': 1,
     'rust/crucible-server/src/cli/run/runtime.rs': 1,
-    'rust/crucible-server/src/cli/self_update.rs': 2,
     'rust/crucible-server/src/cli/zero_config/argv.rs': 1,
     'rust/crucible-server/src/cli/zero_config/prepare.rs': 3,
     'rust/crucible-server/src/handler.rs': 1,
@@ -1125,7 +1124,7 @@ def parse_cpp_functions(code: str) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 _FAMILY_NAMES = (
-    "flashnext", "qwen4", "nemochonk", "glm5next", "deepseekv41", "inkling2", "muse_glimmer", "hy4",
+    "flashnext", "qwen4", "nemochonk", "glm5next", "deepseekv41", "inkling2", "muse_glimmer", "hy4", "hy4flash",
     "glm5_next", "deepseek_v41", "inkling2_loop", "qwen4_moe", "qwen4_exp", "qwen4_dense", "hy_v4_flash",
 )
 _FAM_LIT_ALT = "|".join(_FAMILY_NAMES)

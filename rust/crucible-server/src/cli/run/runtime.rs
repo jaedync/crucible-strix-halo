@@ -63,6 +63,7 @@ fn check_non_nano_uma_fit<S: Startup>(
     )
     .with_tree(args.flag("dflash_tree"));
     moe_base.serial = mode.serial;
+    moe_base.hy4flash = family.hy4flash;
     if family.model.uma_policy().sizing == crate::cli::family::UmaSizing::MuseGlimmer {
         crate::cli::muse_fit::validate_prefill(moe_base.prefill).map_err(|msg| m.error(&msg))?;
         if let Some(path) = args.str("dflash") {

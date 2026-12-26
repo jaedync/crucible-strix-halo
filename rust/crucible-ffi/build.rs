@@ -32,7 +32,9 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", manifest.join("tests/layout_probe.c").display());
     println!("cargo:rerun-if-changed={}", manifest.join("../../engine/serve/batch_conversation_cache.h").display());
-    // The fake, Inkling 2, GLM-5.3-Flash, and DeepSeek-V4.1 host plugins include runtime/exl3/model headers.
+    // Watch for the host backend when building from the contract-only checkout as well.
+    println!("cargo:rerun-if-changed={}", ffi.display());
+    // Host plugins include runtime/exl3/model headers.
     for dir in [
         "runtime",
         "serve/phase_protocol.h",
@@ -43,6 +45,7 @@ fn main() {
         "model/inkling2",
         "model/glm5next",
         "model/deepseekv41",
+        "model/hy4flash",
         "switches.h",
     ] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());
@@ -442,7 +445,7 @@ fn build_fake(ffi: &Path, manifest: &Path) {
     }
     let hidden = || vec!["-fvisibility=hidden".to_string()];
     let plugin_extra = |fam: &str| vec!["-fvisibility=hidden".to_string(), format!("-DCRUCIBLE_PLUGIN_FAMILY=\"{fam}\"")];
-    let units = vec![
+    let mut units = vec![
         Unit { is_c: false, src: "engine/ffi/deepseekv41_backend.cc", obj: dsv41_o.clone(), extra: hidden() },
         Unit { is_c: false, src: "engine/ffi/glm5next_backend.cc", obj: glm5_o.clone(), extra: hidden() },
         Unit { is_c: false, src: "rust/crucible-ffi/tests/glm5next_fixture.cc", obj: glm5_fixture_o.clone(), extra: hidden() },
@@ -461,6 +464,16 @@ fn build_fake(ffi: &Path, manifest: &Path) {
         Unit { is_c: false, src: "engine/ffi/plugin_v1.cc", obj: plugin_glm5_o.clone(), extra: plugin_extra("glm5next") },
         Unit { is_c: false, src: "engine/ffi/plugin_v1.cc", obj: plugin_dsv41_o.clone(), extra: plugin_extra("deepseekv41") },
     ];
+    const HY4FLASH: &str = "engine/ffi/hy4flash_backend.cc";
+    let hy4flash = root.join(HY4FLASH).is_file();
+    let hy4flash_o = out.join("hy4flash_backend.o");
+    let plugin_hy4flash_o = out.join("plugin_v1_hy4flash.o");
+    if hy4flash {
+        units.push(Unit { is_c: false, src: HY4FLASH, obj: hy4flash_o.clone(), extra: hidden() });
+        units.push(Unit {
+            is_c: false, src: "engine/ffi/plugin_v1.cc", obj: plugin_hy4flash_o.clone(), extra: plugin_extra("hy4flash"),
+        });
+    }
     let ctx = CompileCtx {
         root: &root,
         cxx: &cxx,
@@ -509,6 +522,19 @@ fn build_fake(ffi: &Path, manifest: &Path) {
         sanitize,
     );
     println!("cargo:rustc-env=CRUCIBLE_GLM5NEXT_HOST_SO={}", glm5_so.display());
+
+    if hy4flash {
+        let so = out.join("libcrucible_hy4flash_host.so");
+        link_host_plugin(
+            &cxx,
+            &version_script,
+            &[&c_api_o, &hy4flash_o, &plugin_hy4flash_o],
+            &[&constraint_a, &xgr_core_a],
+            &so,
+            sanitize,
+        );
+        println!("cargo:rustc-env=CRUCIBLE_HY4FLASH_HOST_SO={}", so.display());
+    }
 
     let dsv41_so = out.join("libcrucible_deepseekv41_host.so");
     link_host_plugin(

@@ -494,8 +494,11 @@ fn valid_external_engram_shard(file: &str) -> bool {
         && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn check_external_engram_manifest(dir: &Path, engram_layer_ids: &[i64]) -> Result<(), String> {
+pub(super) fn check_external_engram_manifest(dir: &Path, expected_keys: &HashSet<String>) -> Result<usize, String> {
     let manifest = dir.join("external_engram.json");
+    if !manifest.is_file() {
+        return Err("invalid external_engram.json size or type".into());
+    }
     let file = File::open(&manifest).map_err(|_| "unreadable external_engram.json")?;
     let meta = file.metadata().map_err(|_| "unreadable external_engram.json")?;
     if !meta.is_file() {
@@ -515,16 +518,11 @@ fn check_external_engram_manifest(dir: &Path, engram_layer_ids: &[i64]) -> Resul
         .and_then(Value::as_dict)
         .filter(|m| !m.is_empty())
         .ok_or("missing or empty weight_map in external_engram.json")?;
-    let mut expected_keys = HashSet::with_capacity(engram_layer_ids.len().saturating_mul(2));
-    for &lid in engram_layer_ids {
-        expected_keys.insert(format!("layers.{lid}.engram.embed.weight"));
-        expected_keys.insert(format!("layers.{lid}.engram.embed.scale"));
-    }
     if map.len() != expected_keys.len() {
         return Err("incomplete or unexpected entries in external_engram.json".into());
     }
     let mut shards = HashSet::new();
-    for key in &expected_keys {
+    for key in expected_keys {
         let file = map
             .get(key)
             .and_then(Value::as_str)
@@ -535,12 +533,12 @@ fn check_external_engram_manifest(dir: &Path, engram_layer_ids: &[i64]) -> Resul
         shards.insert(file);
     }
     let ext_dir = dir.join("external_engram");
-    for file in shards {
+    for file in &shards {
         if !nonempty(&dir.join(file)) && !nonempty(&ext_dir.join(file)) {
             return Err(format!("missing or empty external Engram shard {file:?}"));
         }
     }
-    Ok(())
+    Ok(shards.len())
 }
 
 fn check_deepseek_engram(dir: &Path, weight_map: Option<&crucible_chat::Dict>) -> Result<(), String> {
@@ -569,7 +567,12 @@ fn check_deepseek_engram(dir: &Path, weight_map: Option<&crucible_chat::Dict>) -
         return Ok(());
     }
     if dir.join("external_engram.json").symlink_metadata().is_ok() {
-        return check_external_engram_manifest(dir, &cfg.engram_layer_ids);
+        let mut keys = HashSet::new();
+        for &lid in &cfg.engram_layer_ids {
+            keys.insert(format!("layers.{lid}.engram.embed.weight"));
+            keys.insert(format!("layers.{lid}.engram.embed.scale"));
+        }
+        return check_external_engram_manifest(dir, &keys).map(|_| ());
     }
     if !nonempty(&dir.join("ngram_embedding.safetensors")) {
         return Err("missing or empty ngram_embedding.safetensors for deepseek_v41 Engram layers".into());
@@ -649,6 +652,11 @@ pub fn check_snapshot(dir: &Path) -> Result<(), String> {
         problems.push(problem);
     }
     let caps = super::family::detect_family(dir).caps();
+    if caps.id.startup_policy().setup == super::family::StartupSetup::Dfly {
+        if let Err(problem) = super::formats::hy4flash_engram(dir, None) {
+            problems.push(problem);
+        }
+    }
     let valid_rel_nonempty = |path: PathBuf| {
         path.strip_prefix(dir).is_ok_and(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
             && nonempty(&path)
