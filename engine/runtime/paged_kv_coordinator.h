@@ -214,6 +214,10 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
                                       PauseCallback&& on_pause_victim, uint32_t extra_reserved_pages = 0) {
     const uint32_t need = PagesNeededToAppend(seq_id, next_tokens);
     if (need == 0) return CommitOutcome::Ok;
+    if (KvPagePool::PagesForTokens(SequencePoolTokenCount(seq_id) + next_tokens) > pool_.MaxTotalPages()) {
+      MarkPressureCeiling();
+      return CommitOutcome::SingleSessionCeiling;
+    }
     DrainSpillCompletions();
     const uint32_t total = need + extra_reserved_pages;
     const auto fits = [&] { return AllocatableAndEvictablePages() >= total; };
@@ -240,6 +244,10 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
     // A completed page must not alias a shared page before its overflow rows are in place, so canonicalize below.
     GrowResult grown = this->AppendTokens(seq_id, committed, /*canonicalize_completed=*/false);
     if (grown.status != GrowStatus::Ok) {
+      if (KvPagePool::PagesForTokens(size_t(prev_tokens) + committed.size()) > pool_.MaxTotalPages()) {
+        MarkPressureCeiling();
+        return CommitOutcome::SingleSessionCeiling;
+      }
       const auto retry = [&] {
         grown = this->AppendTokensOnce(seq_id, committed, /*canonicalize_completed=*/false);
         return grown.status == GrowStatus::Ok;
@@ -346,26 +354,32 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
   bool AdmitAndBind(int slot, uint64_t req_id, uint64_t seq_id, const StateTenant& tenant,
                     std::span<const int> prompt_ids, std::span<const ImageSpanDesc> images, size_t& matched,
                     std::string& error, RestoreCheckpoint&& restore_checkpoint) {
-    const PrefixPlan plan = pool_.PlanPrefix(tenant, prompt_ids, images, matched);
+    PrefixPlan plan = pool_.PlanPrefix(tenant, prompt_ids, images, matched);
     if (!FitsPool(plan, error)) return false;
     this->NotePoolBytes();
     ExpandIfLow(plan.new_pages_needed, plan.cold_matched_pages);
+    AdmitResult admit{};
     const auto open = [&] {
       if (admission_.QueueSize() > 0 && pool_.ActiveSequenceCount() > 0) return false;  // strict FIFO
       if (RoomForPlan(plan) < plan.new_pages_needed) return false;
-      if (!pool_.OpenSequence(seq_id, tenant, prompt_ids, images, this->CheapClock(), last_admit_order_ + 1, nullptr,
+      admit = {};
+      if (!pool_.OpenSequence(seq_id, tenant, prompt_ids, images, this->CheapClock(), last_admit_order_ + 1, &admit,
                               matched, /*canonicalize_unmatched=*/false)) return false;
       admit_order_[seq_id] = ++last_admit_order_;
       checkpoints_.ReclaimEvicted(pool_);
       return true;
     };
     bool opened = open();
-    if (!opened && SpillStore() &&
-        WaitForAdmissionSpills(pool_, *SpillStore(), plan, [this] { DrainSpillCompletions(); })) {
+    while (!opened && SpillStore() &&
+           WaitForAdmissionSpills(pool_, *SpillStore(), plan, [this] { DrainSpillCompletions(); })) {
+      // Draining spills can admit a queued FIFO request and evict cold prefix pages; recompute the plan.
+      plan = pool_.PlanPrefix(tenant, prompt_ids, images, matched);
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
       opened = open();
     }
     if (!opened) return RefuseBusy(req_id, error);
+
+    if (admit.matched_prefix_pages < matched / kKvPageTokens) matched = 0;
 
     OpenRollback rollback{this, slot, seq_id};
     storage_.Attach(slot, seq_id, PageSpan(seq_id));

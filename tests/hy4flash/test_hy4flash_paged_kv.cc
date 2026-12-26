@@ -49,6 +49,8 @@ struct HostStorage final : f::Hy4FlashPagedStorage {
   void Synchronize() override {}
   hy::Hy4FlashKvSegTables tables{};
   bool fail_restore = false;
+  bool fail_page_upload = false;
+  bool fail_table_upload = false;
 
  private:
   void Allocate(uint32_t id, uint32_t pages) {
@@ -63,6 +65,10 @@ struct HostStorage final : f::Hy4FlashPagedStorage {
   void Download(void* dst, const void* src, size_t n) override { std::memcpy(dst, src, n); }
   void Upload(void* dst, const void* src, size_t n) override {
     if (fail_restore && n == hy::kSwaRingBytes) throw std::runtime_error("injected restore failure");
+    if (fail_table_upload && dst == &tables) throw std::runtime_error("injected table upload failure");
+    if (fail_page_upload && dst != &tables && dst != stage.data()) {
+      throw std::runtime_error("injected page table upload failure");
+    }
     std::memcpy(dst, src, n);
   }
   Bytes stage;
@@ -756,6 +762,159 @@ void TestSession() {
 }
 }  // namespace
 
+void TestBindAtomicityAndTableSafety() {
+  auto o = Options();
+  o.pages_per_segment = 2;
+  o.initial_segments = o.max_segments = 2;
+  HostStorage store(o);
+  Slot slot(store, 0);
+  // An invalid second page ID must not poison the host shadow cache for entry 0.
+  bool threw = false;
+  try {
+    store.BindSlotPages(0, std::array<int32_t, 2>{0, 999});
+  } catch (const std::out_of_range&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK(slot.device.page_ids[0] == hy::Hy4FlashOverflowGpuPageId(0));
+  store.BindSlotPages(0, std::array<int32_t, 1>{0});
+  CHECK(slot.device.page_ids[0] == 0);
+
+  // A failed page-table upload must not suppress a retry that moves the slot off a retiring segment.
+  store.BindSlotPages(0, std::array<int32_t, 1>{2});
+  CHECK(slot.device.page_ids[0] == (1 << 10));
+  store.fail_page_upload = true;
+  threw = false;
+  try {
+    store.BindSlotPages(0, std::array<int32_t, 1>{0});
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw && slot.device.page_ids[0] == (1 << 10));
+  store.fail_page_upload = false;
+  store.BindSlotPages(0, std::array<int32_t, 1>{0});
+  CHECK(slot.device.page_ids[0] == 0);
+
+  // A failed segment-table upload during FreeSegment must leave HasSegment(1) coherent.
+  store.fail_table_upload = true;
+  threw = false;
+  try {
+    store.FreeSegment(1);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw && store.HasSegment(1));
+  store.fail_table_upload = false;
+  store.FreeSegment(1);
+  CHECK(!store.HasSegment(1));
+}
+
+void TestAdmitWaitEvictsMatchedPrefix() {
+  for (const bool use_tail : {true, false}) {
+    Scratch scratch;
+    auto o = Options();
+    o.max_slots = 3;
+    o.pages_per_segment = 4;
+    o.initial_segments = o.max_segments = 1;
+    o.state_dir = scratch.root.string();
+    o.state_disk_write_delay_ms = 40;
+    HostStorage store(o);
+    Slot s0(store, 0), s1(store, 1);
+    Hy4FlashPagedKvManager m(store, o);
+
+    // Tenant 1 writes and caches block 0 (plus a tail checkpoint at 66 tokens when use_tail is true).
+    Ids t1_ids(67, 11);
+    const auto open1 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", t1_ids);
+    CHECK(open1.admitted);
+    const Bytes t1_page = Pattern(m.Geom().page_payload_bytes, 11);
+    const Bytes t1_tail = Pattern(m.Geom().page_payload_bytes, 22);
+    store.RestoreKvPage(m.PageSpan(1)[0], t1_page.data());
+    store.RestoreKvPage(m.PageSpan(1)[1], t1_tail.data());
+    const size_t ckpt_pos = use_tail ? 66 : 64;
+    s0.Commit(std::span(t1_ids).first(ckpt_pos), {{int(ckpt_pos), int(ckpt_pos), int(ckpt_pos)}, int(ckpt_pos)}, 51);
+    m.MarkWrittenTokens(1, ckpt_pos);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    CHECK(m.CaptureCheckpoint(0, 1, open1.effective_tenant, std::span(t1_ids).first(ckpt_pos)));
+    m.PauseSequence(0, 1, true);
+    // Re-hit block 0 once so it promotes to Protected; Tenant 2's Probation pages then spill first.
+    const auto promote1 = m.OpenSequence(0, 3, 3, kLocalTenant, "fast", t1_ids);
+    CHECK(promote1.admitted && promote1.matched_tokens == ckpt_pos);
+    m.PauseSequence(0, 3, true);
+
+    // Tenant 2 fills the other 3 pages with distinct bytes and spills them asynchronously.
+    auto t2 = kLocalTenant;
+    t2[0] ^= 0x55;
+    Ids t2_ids(192, 99);
+    const auto open2 = m.OpenSequence(0, 2, 2, t2, "fast", t2_ids);
+    CHECK(open2.admitted);
+    const Bytes t2_page = Pattern(m.Geom().page_payload_bytes, 99);
+    for (int32_t pid : m.PageSpan(2)) store.RestoreKvPage(pid, t2_page.data());
+    m.MarkWrittenTokens(2, 192);
+    m.CanonicalizeCompletedBlocks(0, 2, 3);
+    m.PauseSequence(0, 2, true);
+    CHECK(m.SpillColdPages(3) == 3);
+    CHECK(m.Pool().Counts().spilling_pages == 3 && m.Pool().Counts().cold_cached_pages == 1);
+
+    // Queue a 2-page Tenant 2 request in the FIFO admission queue. When the first spill completes,
+    // TryAdmitFront admits it and evicts Tenant 1's cold block 0 before OpenSequence retries.
+    crucible::SequenceRequest queued;
+    queued.request_id = 50;
+    queued.tenant = t2;
+    queued.prompt_tokens = Ids(128, 77);
+    CHECK(m.Admission().Submit(queued, m.NowClock()).status == crucible::AdmitStatus::Queued);
+
+    const auto reopen = m.OpenSequence(1, 10, 10, kLocalTenant, "fast", t1_ids);
+    CHECK(reopen.admitted);
+    if (reopen.matched_tokens > 0) {
+      CHECK(m.Pool().SequenceBlockKey(10, 0).has_value());
+      Bytes got(t1_page.size());
+      store.ExtractKvPage(m.PageSpan(10)[0], got.data());
+      CHECK(got == t1_page);
+    } else {
+      CHECK(m.WrittenTokens(10) == 0);
+    }
+    m.ReleaseSequence(1, 10, false);
+    if (m.Pool().HasSequence(50)) m.Pool().ReleaseSequence(50, false);
+    m.FlushSpills();
+    m.Pool().CheckInvariants();
+  }
+}
+
+void TestNoUselessPausePastMaxPool() {
+  auto o = Options();
+  o.max_slots = 2;
+  o.pages_per_segment = 4;
+  o.initial_segments = o.max_segments = 1;
+  HostStorage store(o);
+  Slot a(store, 0), b(store, 1);
+  Hy4FlashPagedKvManager m(store, o);
+  // Case 1: seq 1 holds 3 pages and seq 2 holds 1 page in a 4-page pool.
+  // Asking for 65 more tokens needs 5 pages > MaxTotalPages(4): seq 2 must not pause.
+  CHECK(m.OpenSequence(0, 1, 1, kLocalTenant, "", Ids(192, 7)).admitted);
+  CHECK(m.OpenSequence(1, 2, 2, kLocalTenant, "", Ids(64, 8)).admitted);
+  std::vector<uint64_t> paused;
+  const auto pause = [&](uint64_t seq) { paused.push_back(seq); };
+  CHECK(m.EnsureCapacityForStep(1, 65, true, pause) == crucible::PagedCommitOutcome::SingleSessionCeiling);
+  CHECK(paused.empty() && m.IsSequenceActive(2));
+  m.ReleaseSequence(1, 2, false);
+  m.ReleaseSequence(0, 1, false);
+
+  // Case 2: seq 1 fills all 4 pages and is forked to seq 2 (zero new pages).
+  // Growing seq 1 by 1 token needs 5 pages > MaxTotalPages(4): seq 2 must not pause.
+  CHECK(m.OpenSequence(0, 3, 3, kLocalTenant, "", Ids(256, 9)).admitted);
+  m.MarkWrittenTokens(3, 256);
+  m.CanonicalizeCompletedBlocks(0, 3, 4);
+  CHECK(m.Pool().ForkSequence(3, 4, 4));
+  CHECK(m.EnsureCapacityForStep(3, 1, true, pause) == crucible::PagedCommitOutcome::SingleSessionCeiling);
+  CHECK(paused.empty() && m.IsSequenceActive(4));
+  CHECK(m.CommitDecodeTokens(0, 3, std::array<int, 1>{10}, true, true, pause) ==
+        crucible::PagedCommitOutcome::SingleSessionCeiling);
+  CHECK(paused.empty() && m.IsSequenceActive(4));
+  CHECK(m.Pool().ReleaseSequence(4, false));
+  m.ReleaseSequence(0, 3, false);
+  m.Pool().CheckInvariants();
+}
+
 int main() try {
   TestDraftLimit();
   TestScreenPolicy();
@@ -768,6 +927,9 @@ int main() try {
   TestLifoAndForks();
   TestResize();
   TestSpill();
+  TestBindAtomicityAndTableSafety();
+  TestAdmitWaitEvictsMatchedPrefix();
+  TestNoUselessPausePastMaxPool();
   std::puts("hy4flash paged KV: all host tests passed");
 } catch (const std::exception& e) {
   std::fprintf(stderr, "hy4flash paged KV: %s\n", e.what());

@@ -768,6 +768,32 @@ void FuzzCoordinator(uint32_t seed) {
   assert(pauses > 50 && expands > 10 && shared > 50);
 }
 
+void TestMaxPoolCeilingSkipsPeerPause() {
+  // A sequence that exceeds MaxTotalPages() returns SingleSessionCeiling without pausing peers.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(4, 1, 1, 2));
+  assert(kv.Open(0, 1, Tokens(192, 1)));
+  assert(kv.Open(1, 2, Tokens(64, 2)));
+  std::vector<uint64_t> paused;
+  const auto record = [&](uint64_t v) { paused.push_back(v); };
+  assert(kv.EnsureCapacityForStep(1, 65, true, record) == PagedCommitOutcome::SingleSessionCeiling);
+  assert(paused.empty() && kv.IsSequenceActive(2));
+  kv.ReleaseSequence(1, 2, false);
+  kv.ReleaseSequence(0, 1, false);
+
+  // While the pool can still grow later, OOM pauses the newest slot instead of ending it.
+  Storage storage2 = WithSegments(1);
+  Kv<> kv2(storage2, Config(2, 1, 2, 2));
+  storage2.oom = true;
+  assert(kv2.Open(0, 1, Tokens(64, 1)));
+  assert(kv2.Open(1, 2, Tokens(64, 2)));
+  assert(kv2.Pool().AllocatedSegments() == 1);
+  assert(kv2.EnsureCapacityForStep(2, 1, true, record) == PagedCommitOutcome::SelfPaused);
+  assert((paused == std::vector<uint64_t>{2}) && kv2.IsSequenceActive(1));
+  kv2.ReleaseSequence(0, 1, false);
+  kv2.Pool().CheckInvariants();
+}
+
 }  // namespace
 
 int main() {
@@ -794,6 +820,7 @@ int main() {
   TestLateCloseKeepsNextOwner();
   TestDiscardDropsOrphanedCheckpoint();
   TestAdmitRollsBack();
+  TestMaxPoolCeilingSkipsPeerPause();
   for (uint32_t seed = 1; seed <= 4; ++seed) {
     FuzzCoordinator<false>(seed);
     FuzzCoordinator<true>(seed);
