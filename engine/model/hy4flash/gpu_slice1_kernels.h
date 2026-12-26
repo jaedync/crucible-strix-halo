@@ -22,7 +22,7 @@ inline int Hy4ScratchPitch(int width, int rows, int elem, uint64_t capacity) {
 
 struct Hy4LinearLayout {
   int x_pitch, y_pitch, splits;
-  bool packed;
+  bool packed, paired;
 };
 
 inline int Hy4LinearSplits(const Hy4DeviceLinear& w, int rows, uint64_t partial_bytes, bool exact) {
@@ -50,7 +50,10 @@ inline bool Hy4CanPairDecode(const Hy4DeviceLinear& w, uint64_t inputs, uint64_t
       w.out_dim <= 0 || w.out_dim > kVocab || w.in_dim % 128 || w.out_dim % 128) return false;
   // Preserve the split count of each eight-row launch even in a tight arena.
   const int splits = Hy4LinearSplits(w, kVerifyRows, partials, false);
-  return inputs >= uint64_t(kHy4WideGemv) * w.in_dim * sizeof(uint16_t) &&
+  // The smallest tail must also use the same partition. All intermediate
+  // scratch limits then select that same divisor.
+  return splits == Hy4LinearSplits(w, 1, partials, false) &&
+         inputs >= uint64_t(kHy4WideGemv) * w.in_dim * sizeof(uint16_t) &&
          partials >= uint64_t(kHy4WideGemv) * w.out_dim * splits * sizeof(float);
 }
 
@@ -227,7 +230,8 @@ __device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, 
   if (loader < R) activation = input[lane];
   // Eight waves each load a second row for a full pair of verification groups.
   constexpr bool paired = R == kHy4WideGemv;
-  const int second = kVerifyRows * w.in_dim / 4;
+  // Duplicate the last live activation for padded rows, as in the first group.
+  const int second = min(kVerifyRows, rows - 1 - loader) * w.in_dim / 4;
   HalfPair upper{};
   if constexpr (paired) upper = input[second + lane];
   // Short splits can stage both activations and both weight chunks up front.

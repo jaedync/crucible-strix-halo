@@ -55,6 +55,13 @@ void ProjectionPolicy() {
     assert(!Hy4CanPairDecode(w, input, output - 1));
     assert(!Hy4CanPairDecode(Hy4Exl3Shape(kHidden, kVocab, k), input, 1ull << 30));
   }
+  // In this tight arena a single tail row fits five splits but eight
+  // rows fit only two. A merged launch must not change the tail sum.
+  const auto uneven = Hy4Exl3Shape(1280, 128, 6);
+  constexpr uint64_t budget = 16 * 2 * 128 * sizeof(float);
+  assert(Hy4LinearSplits(uneven, 8, budget, false) == 2);
+  assert(Hy4LinearSplits(uneven, 1, budget, false) == 5);
+  assert(!Hy4CanPairDecode(uneven, 1 << 20, budget));
   assert(PlanPrefill(63, 512, false, false).ihc_splits == 4);
   assert(PlanPrefill(64, 2048, true, false).expanded_flash);
   assert(!PlanPrefill(64, 2049, true, false).expanded_flash);

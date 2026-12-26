@@ -55,7 +55,7 @@ void ProjectPacked(Hy4DeviceLinear w, int rows, Hy4LinearLayout layout, Hy4Linea
   } else {
     const int splits = layout.splits;
     if constexpr (K == 6 || K == 8) {
-      if (rows == kHy4WideGemv) {
+      if (layout.paired) {
         Hy4Exl3FastGemv<K, kHy4WideGemv><<<dim3(w.out_dim / 128, 1, splits), 256, 0, stream>>>(
             w, s.xh, rows, splits, s.partial);
         return;
@@ -83,7 +83,7 @@ void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride
                            : exact ? Hy4ScratchPitch(w.in_dim, rows, 2, s.xh_bytes) : w.in_dim;
   const int out = packed || exact ? Hy4ScratchPitch(w.out_dim, rows, 4, s.partial_bytes) : w.out_dim;
   const int splits = Hy4LinearSplits(w, paired ? kVerifyRows : rows, s.partial_bytes, exact);
-  const Hy4LinearLayout layout{pitch, out, splits, packed};
+  const Hy4LinearLayout layout{pitch, out, splits, packed, paired};
   Hy4LinearInputKernel<<<dim3((w.in_dim + 1023) / 1024, rows), 256, 0, stream>>>(
       x, stride, w.in_scale, w.in_dim, layout, s.xh);
   if (packed && w.exl3_k == 6 && !w.front_s && layout.splits == 1 && rows >= kHy4PairRows) {
@@ -134,10 +134,11 @@ void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, in
   if (!src || !dst || rows <= 0 || stride < w.in_dim || out_stride < w.logical_out)
     throw std::invalid_argument("Hy4.1: invalid target projection");
   const bool decode = !p.exact_mode && p.DecodeMath();
-  const bool wide = decode && rows >= kHy4WideGemv && Hy4CanPairDecode(w, scratch.xh_bytes, scratch.partial_bytes);
+  const bool wide = decode && rows > kVerifyRows && Hy4CanPairDecode(w, scratch.xh_bytes, scratch.partial_bytes);
+  const int tile = !decode ? rows : wide ? kHy4WideGemv : kVerifyRows;
   for (int first = 0; first < rows;) {
-    const bool pair = wide && rows - first >= kHy4WideGemv;
-    const int n = pair ? kHy4WideGemv : decode ? std::min(kVerifyRows, rows - first) : rows;
+    const int n = std::min(tile, rows - first);
+    const bool pair = wide && n > kVerifyRows;
     Linear(w, src + size_t(first) * stride, n, stride, dst + size_t(first) * out_stride, out_stride,
            scratch, p.exact_mode, pair, p.stream);
     first += n;

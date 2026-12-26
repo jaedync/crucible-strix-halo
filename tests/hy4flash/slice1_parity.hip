@@ -349,14 +349,13 @@ void TestPrefillTiles(const Device& gpu, const Hy4DeviceLinear& d, const Rows& i
 
 // A paired target launch must match two eight-row GEMVs, including the
 // padded half of KV-A and the tail after a full pair.
-void TestPairedDecode(const Device& gpu, const Hy4DeviceLinear& d, const Rows& inputs) {
+void TestPairedDecode(const Device& gpu, const Hy4DeviceLinear& d, const Rows& inputs, Batch b) {
   const auto src = gpu.w.streams, dst = gpu.w.branch;
-  constexpr Batch b{3 * kVerifyRows, 0, true};
   const int stride = Stride(dst);
   gpu.Stage(src, inputs, b);
   for (int r = 0; r < b.rows; r += kVerifyRows)
-    RunHy4DeviceLinearTu(d, gpu.Ptr(src) + r * Stride(src), kVerifyRows, Stride(src), gpu.Ptr(dst) + r * stride,
-                         stride, gpu.Scratch(), false, gpu.stream);
+    RunHy4DeviceLinearTu(d, gpu.Ptr(src) + r * Stride(src), std::min(kVerifyRows, b.rows - r), Stride(src),
+                         gpu.Ptr(dst) + r * stride, stride, gpu.Scratch(), false, gpu.stream);
   const auto expected = gpu.Get(gpu.Ptr(dst), b.rows * stride);
   gpu.Poison(dst, b);
   RunHy4TargetLinear(d, gpu.Ptr(src), b.rows, Stride(src), gpu.Ptr(dst), stride, gpu.Scratch(), gpu.Pass(b));
@@ -380,7 +379,9 @@ void TestLinear(const Device& gpu) {
       const auto d = Upload(mem, m, front);
       CheckLinear(gpu, d, x, ref, {64, 65, 1024});
       if (!gpu.exact && k == 6 && !front) TestPrefillTiles(gpu, d, x);
-      if (!gpu.exact && (k == 6 || k == 8)) TestPairedDecode(gpu, d, x);
+      if (!gpu.exact && (k == 6 || k == 8)) {
+        for (auto b : {Batch{9, 0}, Batch{15, 0}, Batch{3 * kVerifyRows, 0, true}}) TestPairedDecode(gpu, d, x, b);
+      }
     }
   }
   Buffers mem;
