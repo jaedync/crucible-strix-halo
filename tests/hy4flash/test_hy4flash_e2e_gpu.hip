@@ -173,13 +173,13 @@ class Server {
       std::erase_if(ids, [&](int id) { return Get(id).done; });
     }
   }
-  uint64_t Spilled() {
+  uint64_t SpillCount(const std::string& counter) {
     Command(R"({"op":"kv_pool_status"})");
     const Fields data(Fields(lines_.front()).Get("data"));
     Fields(data.Get("pages")).Number("page_bytes", 983040);
     const Fields spill(data.Get("spill"));
     spill.Flag("enabled", true);
-    return spill.Reader("pages_spilled_total").Uint();
+    return spill.Reader(counter).Uint();
   }
 };
 
@@ -256,13 +256,23 @@ void VisionAndWrap(Server& server, const fs::path& root) {
 }
 
 void Spill(Server& server) {
+  // Hold 15 of 16 pages active. Releasing the only cacheable page then
+  // crosses the low-water mark, not just the write-through threshold.
+  server.Start(1, Ids(15 * 64 - 1, 7), 0, 2);
+  server.Start(2, Ids(64, 9), 0, 1, -1, "");
+  server.Finish({1}, false);
+}
+
+void Reload(Server& server) {
+  Require(server.SpillCount("pages_spilled_total") > 0, "completed SSD spill");
+  Require(server.SpillCount("spilled_pages_on_disk") > 0, "page on disk");
+  const auto before = server.SpillCount("pages_reloaded_total");
   Ids prompt(64, 9);
-  server.Start(1, prompt, 0, 1, -1, "");
   prompt.push_back(7);
   Require(server.Start(2, prompt, 0, 1, -1, "").cached == 64, "reused page");
+  Require(server.SpillCount("pages_reloaded_total") == before + 1, "reloaded SSD page");
   Require(server.Start(3, prompt, 0, 1, -1, R"(,"tenant":")" + std::string(64, 'a') + "\"").cached == 0,
           "private prefix");
-  // A second use promotes the page. Its write can finish during later passes.
 }
 
 // The two colon encodings in this repeated-line continuation have close scores.
@@ -301,9 +311,9 @@ void Run(const crucible_plugin_v1_t& api, const fs::path& root, bool dense) {
   VisionAndWrap(server, root);
   Rollback(server);
   BatchAndPause(server);
-  Require(server.Spilled() > 0, "completed SSD spill");
+  Reload(server);
   server.Stop();
-  std::cout << (dense ? "BF16" : "K4") << ": 42 layers, vision, SWA, rollback 0..7, C=1..16, LIFO and spill passed\n";
+  std::cout << (dense ? "BF16" : "K4") << ": 42 layers, vision, SWA, rollback 0..7, C=1..16, LIFO, spill and reload passed\n";
 }
 }  // namespace
 
