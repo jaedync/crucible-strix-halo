@@ -40,7 +40,7 @@ from .doctor_setup import (  # noqa: F401
 )
 from .doctor_storage import (  # noqa: F401
     CONTENT_CODES, MEASURE_FILE, SLOW_READ_MBPS, SLOW_WRITE_MBPS, STATE_100K_GB, _disk_model_check,
-    _disk_ngram16_check, _disk_speed, _same_disk, _state_dir_check, _state_usage,
+    _disk_ngram16_check, _disk_speed, _engram_check, _same_disk, _state_dir_check, _state_usage,
 )
 from .doctor_traps import (  # noqa: F401
     DEV_SHM_MIN_BYTES, TMPFS_TMP_WARN_BYTES, UMA_WARN_BYTES, ZFS_ARC_WARN_BYTES, _gfx_pipe1_check, _is_container,
@@ -165,6 +165,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True, nvme_read_che
         _disk_model_check(host, s, add, state)
     _disk_ngram16_check(host, s, add, state)
     _state_dir_check(host, s, add, measure)
+    _engram_check(host, s, add, measure or nvme_read_check)
     _nvme_health_check(host, s, add, _proc_mounts(host))
     _nvme_read_rate_check(host, s, add, measure, nvme_read_check)
     _port_check(host, s, add, live)

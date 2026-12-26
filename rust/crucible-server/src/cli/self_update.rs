@@ -19,7 +19,10 @@ use std::time::Duration;
 pub const DEFAULT_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/jaedync/crucible-strix-halo/releases/download";
 pub const ARCH: &str = "gfx1151";
 pub const ROCM_SERIES: &str = "10.2";
-pub const CORE_FAMILIES: [&str; 7] = ["deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4"];
+// Append in release order. Each historical bundle requires the corresponding prefix.
+pub const CORE_FAMILIES: [&str; 8] = [
+    "deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4", "nemochonk", "muse_glimmer", "hy4flash",
+];
 const MAX_SUMS_BYTES: u64 = 1024;
 const MAX_ARCHIVE_BYTES: u64 = 3u64 << 30;
 const MAX_UNPACKED_BYTES: u64 = 4u64 << 30;
@@ -137,17 +140,16 @@ pub fn parse_and_validate_manifest(bytes: &[u8], expected_tag: &str) -> Result<V
     if !members.contains_key("crucible") {
         return Err("release manifest missing crucible binary".into());
     }
-    // Only the published five-plugin and six-plugin bundles predate newer plugins. Do not exempt new backports.
+    // Only the listed releases predate newer plugins. Do not exempt new backports.
     let historical_five = matches!(expected_tag,
         "v0.44.27" | "v0.44.28" | "v0.44.29" | "v0.44.30" | "v0.44.31" | "v0.44.32" | "v0.44.33" | "v0.45.0" | "v0.45.1");
     let historical_six = matches!(expected_tag,
         "v0.46.0" | "v0.46.1" | "v0.46.2" | "v0.46.3" | "v0.46.4" | "v0.46.5" | "v0.46.6" | "v0.46.7" | "v0.46.8"
         | "v0.47.0" | "v0.48.0" | "v0.48.1" | "v0.49.0" | "v0.50.0" | "v0.51.0" | "v0.51.1" | "v0.51.2" | "v0.51.3"
         | "v0.51.4" | "v0.51.5" | "v0.51.6" | "v0.52.0" | "v0.53.0" | "v0.54.0" | "v0.55.0");
-    for fam in CORE_FAMILIES {
-        if (fam == "nemochonk" && historical_five) || (fam == "muse_glimmer" && (historical_five || historical_six)) {
-            continue;
-        }
+    let historical_seven = matches!(expected_tag, "v0.56.0" | "v0.57.0" | "v0.58.0" | "v0.58.1" | "v0.58.2");
+    let required = if historical_five { 5 } else if historical_six { 6 } else if historical_seven { 7 } else { CORE_FAMILIES.len() };
+    for fam in &CORE_FAMILIES[..required] {
         let plugin = format!("libcrucible_{fam}.so");
         if !members.contains_key(&plugin) {
             return Err(format!("release manifest missing required plugin {plugin}"));
@@ -1187,7 +1189,13 @@ mod tests {
         assert!(parse_and_validate_manifest(&make_manifest("v0.54.0", &six), "v0.54.0").is_ok());
         assert!(parse_and_validate_manifest(&make_manifest("v0.55.0", &six), "v0.55.0").is_ok());
         assert!(parse_and_validate_manifest(&make_manifest("v0.56.0", &six), "v0.56.0").is_err());
-        assert!(parse_and_validate_manifest(&make_manifest("v0.56.0", &CORE_FAMILIES), "v0.56.0").is_ok());
+        let seven = ["deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4"];
+        for tag in ["v0.56.0", "v0.57.0", "v0.58.0", "v0.58.1", "v0.58.2"] {
+            assert!(parse_and_validate_manifest(&make_manifest(tag, &seven), tag).is_ok());
+        }
+        let tag = "v0.58.3";
+        assert!(parse_and_validate_manifest(&make_manifest(tag, &seven), tag).is_err());
+        assert!(parse_and_validate_manifest(&make_manifest(tag, &CORE_FAMILIES), tag).is_ok());
     }
 
     #[test]

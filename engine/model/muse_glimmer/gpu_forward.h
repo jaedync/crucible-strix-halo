@@ -30,16 +30,6 @@ struct MuseDFlashTapBuffer {
   int capacity = 0;
 };
 
-// Maximum expanded FP16 weight tile size (256M halves = 512 MiB; covers mlp_gate/up/down = 254 MiB
-// while keeping huge lm_head out of the expanded FP16 path if kAllRows is ever requested at R >= 192).
-inline constexpr size_t kMaxFp16ExpandHalves = 256u * 1024u * 1024u;
-
-inline size_t MaxLayerFp16Halves(const MuseGlimmerGeometry& g) noexcept {
-  return std::max({size_t(g.hidden) * size_t(g.intermediate),
-                   size_t(g.hidden) * size_t(g.QDim()),
-                   size_t(g.hidden) * size_t(g.KvDim())});
-}
-
 struct MuseForwardGraphs {
   MuseBoundedGraphCache<MuseForwardGraphKey, hipGraphExec_t> cache{
       kDefaultMaxForwardGraphs, [](hipGraphExec_t exec) {
@@ -128,15 +118,6 @@ inline uint16_t* MaybeEnsureFp16Tile(MuseDeviceWorkspace& ws, const MuseExl3Batc
   if (max_elems == 0 || max_elems > kMaxFp16ExpandHalves) return nullptr;
   // Pre-size once to the largest layer matrix so QKV -> MLP prefill never reallocates mid-stream.
   const size_t target = std::max(max_elems, std::min(kMaxFp16ExpandHalves, MaxLayerFp16Halves(ws.geom)));
-  return ws.EnsureExl3Fp16Tile(target, stream);
-}
-
-inline uint16_t* MaybeEnsureFp16TileSingle(MuseDeviceWorkspace& ws, const MuseLinearRef& lin, int rows, bool exact,
-                                           hipStream_t stream) {
-  if (exact || rows < 192 || !lin.IsExl3() || lin.front_s < 1 || !IsMuseFrontExl3K(lin.k)) return nullptr;
-  const size_t elems = size_t(lin.in_dim) * size_t(lin.out_dim);
-  if (elems == 0 || elems > kMaxFp16ExpandHalves) return nullptr;
-  const size_t target = std::max(elems, std::min(kMaxFp16ExpandHalves, MaxLayerFp16Halves(ws.geom)));
   return ws.EnsureExl3Fp16Tile(target, stream);
 }
 

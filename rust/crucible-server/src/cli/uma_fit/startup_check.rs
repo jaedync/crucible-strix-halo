@@ -49,6 +49,10 @@ pub(in crate::cli) fn kv_floor_delta(fp: &CheckpointFootprint, ctx: i64, segment
         let delta = required.max(segments) as i64 - required.max(default) as i64;
         delta.saturating_mul(i64::try_from(bytes).unwrap_or(i64::MAX))
     };
+    if fp.family.uma_policy().sizing == UmaSizing::Hy4Flash {
+        let pps = memory_fit::hy4flash::DEFAULT_PPS;
+        return pooled(64, pps, 0, 983_040 * pps);
+    }
     if let Some(cfg) = &fp.deepseekv41_config {
         let pages = memory_fit::DEEPSEEKV41_KV_PAGES_PER_SEGMENT;
         return pooled(
@@ -101,6 +105,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
     match policy.sizing {
         UmaSizing::Inkling => layout.check_inkling(budget),
         UmaSizing::MuseGlimmer => layout.check_muse_glimmer(budget),
+        UmaSizing::Hy4Flash => layout.check_hy4flash(budget),
         UmaSizing::DeepseekV41 => layout.check_deepseekv41(budget),
         UmaSizing::Glm => layout.check_glm(budget),
         UmaSizing::Qsa | UmaSizing::DenseQsa => layout.check_qsa(budget),
@@ -192,6 +197,32 @@ impl StartupLayout<'_> {
                 gib(budget),
                 req.host.class.label(),
             )),
+        }
+    }
+
+    fn check_hy4flash(&self, budget: u64) -> VisionUmaOutcome {
+        use memory_fit::hy4flash::{Arena, RESERVE_MIB};
+        let req = self.req;
+        if self.short != 0 {
+            return VisionUmaOutcome::Refuse("Hy4.1-flash requires equal slot contexts".into());
+        }
+        let mut arena = match self.moe.hy4flash {
+            Some(arena) => arena,
+            None => match crate::cli::formats::hy4flash_weights(req.checkpoint, req.mtp_window, None) {
+                Ok(a) => a,
+                Err(e) => return VisionUmaOutcome::Refuse(e),
+            },
+        };
+        if !self.vision { arena.vision = 0; }
+        arena.min_segments = req.kv_min_segments;
+        let reserve = req.reserve_override_mib.unwrap_or(RESERVE_MIB);
+        let layout = arena.layout(req.streams, req.ctx, reserve, req.cache_mib, budget);
+        let Err(reason) = layout.plan() else { return VisionUmaOutcome::Fit };
+        let msg = format!("Hy4.1-flash UMA memory fit refused: {reason}");
+        if self.vision && (Arena { vision: 0, ..layout }).plan().is_ok() {
+            VisionUmaOutcome::DegradeToText(msg)
+        } else {
+            VisionUmaOutcome::Refuse(msg)
         }
     }
 

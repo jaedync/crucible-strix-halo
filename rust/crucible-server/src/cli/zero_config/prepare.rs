@@ -2,7 +2,7 @@
 use super::argv::{precheck_trunk, resolve_cli_path, scan_serve_argv, should_auto_ple_host, PreFlightFlags, PreparedServe};
 use super::uma_policy::{apply_ple_margin, check_family_uma_fit, FitCheck};
 use crate::cli::catalog;
-use crate::cli::family::{detect_family, FamilyCapabilities, FamilyId, KvPoolKind};
+use crate::cli::family::{detect_family, FamilyCapabilities, FamilyId, KvPoolKind, StartupSetup};
 use crate::cli::formats;
 use crate::cli::hf_hub::{self, HfOptions};
 use crate::cli::memory_fit;
@@ -121,7 +121,11 @@ fn validate_parsed_preflight(
         None
     };
     let explicit_window = parsed.int("mtp_window");
-    let window = explicit_window.unwrap_or(caps.default_mtp_window);
+    let window = if family.startup_policy().setup == StartupSetup::Dfly {
+        formats::hy4flash_window(ckpt, parsed)
+    } else {
+        explicit_window.unwrap_or(caps.default_mtp_window)
+    };
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&window) {
         return Err(format!("--mtp-window must be in [0,{}]", crate::api::MAX_MTP_WINDOW));
     }
@@ -358,6 +362,9 @@ fn resolve_auto_fit_layout(
 ) -> Result<Option<ResolvedAutoFit>, String> {
     let mut moe_base = MoeFit::resolve(parsed.int("moe_top_k"), parsed.int("prefill"), flags.has_dflash)
         .with_tree(parsed.flag("dflash_tree"));
+    if caps.id.startup_policy().setup == StartupSetup::Dfly {
+        moe_base.hy4flash = Some(formats::hy4flash_arena(ckpt, parsed, pf.window)?);
+    }
     if caps.id.uma_policy().sizing == crate::cli::family::UmaSizing::MuseGlimmer {
         crate::cli::muse_fit::validate_prefill(moe_base.prefill)?;
         if let Some(path) = parsed.str("dflash") {
@@ -544,7 +551,17 @@ pub(super) fn prepare_for_backend(
     let Ok(parsed) = options::parser("crucible", "", 80).parse_args(&out[1..]) else {
         return Ok(PreparedServe { argv: out, set_ple_host, notes });
     };
-    let parsed = options::Args(parsed);
+    let mut parsed = options::Args(parsed);
+    if family.startup_policy().setup == StartupSetup::Dfly || ["mtp", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier"]
+        .iter().any(|key| !parsed.get(key).is_none())
+    {
+        crate::cli::run::validate_family_flags(family, &parsed)?;
+        for key in ["mtp", "engram_dir"] {
+            if let Some(raw) = parsed.str(key) {
+                parsed.set(key, crate::cli::argparse::Arg::Str(resolve_cli_path(&raw)?));
+            }
+        }
+    }
     let pf = validate_parsed_preflight(&parsed, &ckpt, family, caps)?;
     if pf.explicit_window.is_none() && caps.inject_mtp_window {
         out.splice(1..1, ["--mtp-window".into(), pf.window.to_string()]);

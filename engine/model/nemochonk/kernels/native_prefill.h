@@ -93,6 +93,92 @@ inline hipError_t ExpandMx8(Mx8Matrix matrix, uint16_t* tile, hipStream_t stream
   return hipGetLastError();
 }
 
+// Expand row-major Q8_G64 (bits==8, !panel, k!=4096, e.g. MoE up 3072x768) directly into
+// TileProduct's 128-row-striped BF16 layout using the same bank-conflict-free 8 KiB LDS transpose.
+__global__ void __launch_bounds__(256) ExpandQ8Tile(g64::Matrix matrix, uint16_t* __restrict__ dst) {
+  __shared__ U32x4 smem[16][32];
+  const unsigned t = threadIdx.x;
+  const unsigned r = t >> 3;
+  const unsigned c = t & 7u;
+  const unsigned kc = blockIdx.x;
+  const unsigned rb = blockIdx.y;
+  const unsigned k = unsigned(matrix.k);
+  const unsigned row = rb * 32u + r;
+  const unsigned off = row * k + kc * 128u + c * 16u;
+
+  const auto vr = StreamRsrc(reinterpret_cast<const uint32_t*>(matrix.values), unsigned(matrix.n) * k);
+  const U32x4 raw = LoadB128<linear::kCold>(vr, off, 0);
+  const float scale = format::Expand(matrix.scales[off >> 6]);
+
+  U32x4 v[2];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t w = raw[i];
+    unsigned pair[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const unsigned bits = __float_as_uint(g64::Signed<false>(w, j) * scale);
+      pair[j] = bits + 0x7fffu + ((bits >> 16) & 1u);
+    }
+    v[i >> 1][(i & 1) * 2 + 0] = __builtin_amdgcn_perm(pair[1], pair[0], 0x07060302u);
+    v[i >> 1][(i & 1) * 2 + 1] = __builtin_amdgcn_perm(pair[3], pair[2], 0x07060302u);
+  }
+
+  smem[c * 2 + 0][r ^ c] = v[0];
+  smem[c * 2 + 1][r ^ c] = v[1];
+  linear::PanelSync();
+
+  const unsigned sr = t & 31u;
+  const unsigned sw = t >> 5;
+  const unsigned tile = rb >> 2;
+  const unsigned sub = rb & 3u;
+  auto* d = reinterpret_cast<U32x4*>(dst) + (size_t(tile) * size_t(k >> 3) + size_t(kc * 16u)) * 128u +
+            size_t(sub * 32u);
+  d[size_t(sw) * 128u + sr] = smem[sw][sr ^ (sw >> 1)];
+  d[size_t(sw + 8u) * 128u + sr] = smem[sw + 8u][sr ^ ((sw + 8u) >> 1)];
+}
+
+inline hipError_t ExpandQ8(g64::Matrix matrix, uint16_t* tile, hipStream_t stream = nullptr) {
+  if (!matrix.values || !matrix.scales || !tile || matrix.bits != 8 || matrix.panel ||
+      matrix.k == 4096 || matrix.n <= 0 || matrix.k <= 0 || matrix.n % 128 != 0 ||
+      matrix.k % 128 != 0 || int64_t(matrix.n) * int64_t(matrix.k) > INT32_MAX) {
+    return hipErrorInvalidValue;
+  }
+  const dim3 grid(unsigned(matrix.k / 128), unsigned(matrix.n / 32));
+  ExpandQ8Tile<<<grid, 256, 0, stream>>>(matrix, tile);
+  return hipGetLastError();
+}
+
+// Expand a narrow row-major Q8_G64 matrix (e.g. DSA indexer weights_proj: 4 x 3072) to row-major BF16.
+__global__ void __launch_bounds__(256) ExpandQ8RowsKernel(g64::Matrix matrix, uint16_t* __restrict__ dst,
+                                                          unsigned count) {
+  const unsigned i = blockIdx.x * 256u + threadIdx.x;
+  if (i >= count) return;
+  const float v = float(static_cast<int8_t>(matrix.values[i])) * format::Expand(matrix.scales[i >> 6]);
+  dst[i] = format::Bfloat(v);
+}
+
+inline hipError_t ExpandQ8Rows(g64::Matrix matrix, uint16_t* dst, hipStream_t stream = nullptr) {
+  if (!matrix.values || !matrix.scales || !dst || matrix.bits != 8 || matrix.panel ||
+      matrix.k == 4096 || matrix.n <= 0 || matrix.k <= 0 || matrix.k % 64 != 0 ||
+      int64_t(matrix.n) * int64_t(matrix.k) > INT32_MAX) {
+    return hipErrorInvalidValue;
+  }
+  const unsigned count = unsigned(matrix.n) * unsigned(matrix.k);
+  ExpandQ8RowsKernel<<<(count + 255u) / 256u, 256, 0, stream>>>(matrix, dst, count);
+  return hipGetLastError();
+}
+
+inline hipError_t ProjectQ8Narrow(g64::Matrix matrix, const float* x, float* y, int rows, uint16_t* tile) {
+  if (rows <= 0 || matrix.k != 3072 || !x || !y || !tile) return hipErrorInvalidValue;
+  const auto status = ExpandQ8Rows(matrix, tile, nullptr);
+  if (status != hipSuccess) return status;
+  const dim3 grid((matrix.n + 127) / 128, (rows + 127) / 128);
+  linear::DensePanelKernel<linear::DenseBf, true><<<grid, 256>>>(
+      linear::DenseBf{tile}, x, y, rows, matrix.n, 3072, matrix.n);
+  return hipGetLastError();
+}
+
 inline hipError_t ProjectMx8Short(Mx8Matrix matrix, const float* x, float* y, int rows) {
   if (!matrix.values || !matrix.scales || !x || !y || !brief::DenseFits(rows, matrix.k) || matrix.n <= 0)
     return hipErrorInvalidValue;

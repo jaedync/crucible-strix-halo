@@ -407,15 +407,15 @@ inline hipError_t MultiplyGdp(Matrix a, const uint16_t* x, Output* y, int rows) 
 }
 
 // Expand a low-bit matrix once for all rows of a prompt pass.
-inline hipError_t Expand(Matrix a, uint16_t* tile) {
+inline hipError_t Expand(Matrix a, uint16_t* tile, hipStream_t stream = nullptr) {
   if (a.n <= 0 || a.n % 128 || a.bits < 4 || a.bits > 6) return hipErrorInvalidValue;
   const int grid = a.n * a.k / 4096;
   if (a.bits == 4)
-    ExpandTile<4><<<grid, 256>>>({a}, tile, a.k);
+    ExpandTile<4><<<grid, 256, 0, stream>>>({a}, tile, a.k);
   else if (a.bits == 5)
-    ExpandTile<5><<<grid, 256>>>({a}, tile, a.k);
+    ExpandTile<5><<<grid, 256, 0, stream>>>({a}, tile, a.k);
   else
-    ExpandTile<6><<<grid, 256>>>({a}, tile, a.k);
+    ExpandTile<6><<<grid, 256, 0, stream>>>({a}, tile, a.k);
   return hipGetLastError();
 }
 

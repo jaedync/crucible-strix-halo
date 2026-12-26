@@ -34,6 +34,7 @@ struct State {
     fail_grammar: bool,
     stop_at: usize,
     context: Option<i64>,
+    count_evidence: bool,
     calls: AtomicUsize,
     prompts: Mutex<Vec<String>>,
 }
@@ -189,7 +190,13 @@ impl Tokenizer for Fake {
     }
     fn encode(&self, r: &Request) -> Res<Vec<i64>> {
         if r.is_chat() {
-            Ok(vec![42; 1024])
+            let extra = if self.0.count_evidence {
+                let words = self.render_chat(r)?;
+                words.len().saturating_sub(self.0.prompts.lock().unwrap().first().map_or(words.len(), String::len))
+            } else {
+                0
+            };
+            Ok(vec![42; 1024 + extra])
         } else {
             Ok(vec![9; 18])
         }

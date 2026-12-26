@@ -238,10 +238,10 @@ std::vector<int> radix_ids(const std::vector<unsigned>& keys, unsigned k, int* p
 
 void test_panel_pages() {
   // A single oversized window also loses its keys when MQA overwrites panels.
-  CHECK(kd::pack_window(false, true, 163841));
-  CHECK(!kd::pack_window(false, true, 163840));
-  CHECK(!kd::pack_window(false, false, 163841));
-  CHECK(kd::pack_window(true, true, 163840));
+  CHECK(kd::pack_window(false, true, kd::kRetainedKeys + 1));
+  CHECK(!kd::pack_window(false, true, kd::kRetainedKeys));
+  CHECK(!kd::pack_window(false, false, kd::kRetainedKeys + 1));
+  CHECK(kd::pack_window(true, true, kd::kRetainedKeys));
   constexpr int n = 262144, pages = n / 64;
   std::vector<kernels::DsaIndexPage> data(pages);
   std::vector<int32_t> map(pages);
@@ -254,7 +254,7 @@ void test_panel_pages() {
   for (int count : {32767, 32768, 32769, 65551, 122880, n}) {
     for (int start = 0; start < count; start += kd::kPanelWindow) {
       const int end = std::min(start + kd::kPanelWindow, count);
-      CHECK(kd::retain_window(end) == (end <= 163840));
+      CHECK(kd::retain_window(end) == (end <= kd::kRetainedKeys));
       for (int tile = start; tile < end; tile += 16) {
         const auto* pg = kd::tile_page(nullptr, segments, map.data(), tile);
         CHECK(pg == kd::tile_page(data.data(), nullptr, map.data(), tile));

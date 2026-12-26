@@ -10,10 +10,12 @@ STEM = "crucible-{tag}-linux-x86_64-gfx1151.tar"
 FOUR_FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")
 FIVE_FAMILIES = ("deepseekv41", *FOUR_FAMILIES)
 SIX_FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4")
-FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
+SEVEN_FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "hy4flash", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
 FOUR_PLUGINS = tuple(f"libcrucible_{family}.so" for family in FOUR_FAMILIES)
 FIVE_PLUGINS = tuple(f"libcrucible_{family}.so" for family in FIVE_FAMILIES)
 SIX_PLUGINS = tuple(f"libcrucible_{family}.so" for family in SIX_FAMILIES)
+SEVEN_PLUGINS = tuple(f"libcrucible_{family}.so" for family in SEVEN_FAMILIES)
 PLUGINS = tuple(f"libcrucible_{family}.so" for family in FAMILIES)
 
 

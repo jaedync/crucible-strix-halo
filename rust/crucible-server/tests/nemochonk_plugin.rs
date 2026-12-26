@@ -63,6 +63,9 @@ fn only_historical_bundles_may_omit_the_nano_plugin() {
     assert!(manifest(&names, "v0.46.0").is_ok());
     assert!(manifest(&names, "v0.45.2").is_err());
     names.push("libcrucible_muse_glimmer.so".into());
+    assert!(manifest(&names, "v0.58.2").is_ok());
+    assert!(manifest(&names, "v0.45.2").is_err());
+    names.push("libcrucible_hy4flash.so".into());
     assert!(manifest(&names, "v0.45.2").is_ok());
 }
 
@@ -94,10 +97,10 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
     for bad in ["", "2", "true", " 1", "01"] {
         assert!(parse_exact_env(Some(OsStr::new(bad))).is_err(), "expected error for CRUCIBLE_EXACT={bad:?}");
     }
-    assert_eq!(resident_bytes_for(1 << 20, true, false).unwrap(), 71_261_664_512);
-    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 68_727_468_736);
-    assert_eq!(resident_bytes_for(1 << 20, true, true).unwrap(), 75_305_587_968);
-    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 72_771_392_192);
+    assert_eq!(resident_bytes_for(1 << 20, true, false).unwrap(), 68_845_745_408);
+    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 64_432_501_440);
+    assert_eq!(resident_bytes_for(1 << 20, true, true).unwrap(), 72_738_624_768);
+    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 68_325_380_800);
     assert_eq!(resident_bytes_for(2, false, false).unwrap() - resident_bytes_for(1, false, false).unwrap(), 6_440);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
@@ -114,19 +117,19 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
     let packed_text = AdmissionMode { exact: false, vision: false };
     let exact_text = AdmissionMode { exact: true, vision: false };
     let packed_vision = AdmissionMode { exact: false, vision: true };
-    // Exact mode still refuses 68 GiB free with 1 GiB reserve + 2 GiB cache; default mode fits.
-    assert!(admit_layout_for(&host(96, 68), 1 << 20, 1, false, 1024, 2048, exact_text).is_err());
-    assert!(admit_layout_for(&host(96, 68), 1 << 20, 1, false, 1024, 2048, packed_text).is_ok());
-    // Default mode with vision (+3.77 GiB) refuses 70 GiB free + 1 GiB reserve + 2 GiB cache and admits 72 GiB.
-    assert!(admit_layout_for(&host(96, 70), 1 << 20, 1, false, 1024, 2048, packed_vision).is_err());
-    assert!(admit_layout_for(&host(96, 72), 1 << 20, 1, false, 1024, 2048, packed_vision).is_ok());
+    // Exact mode refuses 66 GiB free with 1 GiB reserve + 2 GiB cache; default mode fits.
+    assert!(admit_layout_for(&host(96, 66), 1 << 20, 1, false, 1024, 2048, exact_text).is_err());
+    assert!(admit_layout_for(&host(96, 66), 1 << 20, 1, false, 1024, 2048, packed_text).is_ok());
+    // Default mode with vision (+3.63 GiB) refuses 65 GiB free + 1 GiB reserve + 2 GiB cache and admits 68 GiB.
+    assert!(admit_layout_for(&host(96, 65), 1 << 20, 1, false, 1024, 2048, packed_vision).is_err());
+    assert!(admit_layout_for(&host(96, 68), 1 << 20, 1, false, 1024, 2048, packed_vision).is_ok());
     // Issue #143 part 3 + Unified dynamic paged KV: 8 x 212,992 on a 128 GB host (~115 GiB MemAvailable)
     // shares one pooled KV slab across streams without static per-slot KV duplication. Packed mode
-    // (including 16K workspace + native_prefill=all) admits with a 50 GiB reserve while uncompressed
+    // (including 16K workspace + native_prefill=all) admits with a 55 GiB reserve while uncompressed
     // exact mode (CRUCIBLE_EXACT=1) refuses accurately.
-    let host_128_50g = host(128, 115);
-    assert!(admit_layout_for(&host_128_50g, 212_992, 8, true, 50 * 1024, 2048, packed_text).is_ok());
-    assert!(admit_layout_for(&host_128_50g, 212_992, 8, true, 50 * 1024, 2048, exact_text).is_err());
+    let host_128_55g = host(128, 115);
+    assert!(admit_layout_for(&host_128_55g, 212_992, 8, true, 55 * 1024, 2048, packed_text).is_ok());
+    assert!(admit_layout_for(&host_128_55g, 212_992, 8, true, 55 * 1024, 2048, exact_text).is_err());
 }
 
 #[test]

@@ -199,6 +199,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
                         crucible::muse_glimmer::DestroyMuseForwardGraphsTu),
         dflash_graphs_(dflash ? crucible::muse_glimmer::CreateMuseDFlashGraphsTu() : nullptr,
                        crucible::muse_glimmer::DestroyMuseDFlashGraphsTu) {
+    crucible::muse_glimmer::ReserveFp16Tile(ws_, dw_, crucible::NumericsExact());
     if (dflash_) {
       const auto& g = dflash_->geom;
       const int max_b = std::min(std::max(1, slots), crucible::muse_glimmer::kMaxSlotBatch);

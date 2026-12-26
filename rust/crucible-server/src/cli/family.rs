@@ -16,6 +16,7 @@ pub enum FamilyId {
     Glm,
     Inkling,
     MuseGlimmer,
+    Hy4Flash,
     Hy4,
     Qwen4Dense,
     Qwen4Moe,
@@ -110,6 +111,7 @@ pub enum UmaSizing {
     Qsa,
     /// QSA slots and pages with the geometry of a Qwen4 dense config. The KV cache is always FP16.
     DenseQsa,
+    Hy4Flash,
     DeepseekV41,
     Glm,
     Inkling,
@@ -182,6 +184,8 @@ pub enum PrefixAdmissionKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackedRowCapPolicy {
     Standard,
+    /// One anchor and up to seven DFly2-LC proposals per slot.
+    Dfly,
     /// Qwen4 MoE and Qwen4 dense scale packed pass rows linearly (`decoders * 4`, clamped to 16..=32).
     Qwen4Linear4x,
     /// Flash-Next at `AR_DECODERS` decoders reaches full `PACKED_ROWS`.
@@ -251,6 +255,8 @@ pub enum StartupSetup {
     CheckedLayout,
     /// The prefill rows depend on the routed experts of each token.
     RoutedPrefill,
+    /// Paged MLA slots with external Engram and optional DFly2-LC weights.
+    Dfly,
     /// One slot without a conversation cache. The engine takes the Engram options of a K4-MC pack.
     SingleSlot,
 }
@@ -272,6 +278,8 @@ pub enum MtpAssets {
     HeadFiles,
     /// [`MtpAssets::HeadFiles`], or the draft layer count of the config.
     HeadFilesOrConfig,
+    /// An indexed model.dfly_layers.* shard or a local mtp.safetensors.
+    Dfly,
     /// The one file with this name.
     ShardFile(&'static str),
 }
@@ -338,8 +346,8 @@ pub struct FamilyCapabilities {
     pub vision_template: VisionTemplate,
 }
 
-/// Complete ordered capability table covering all ten [`FamilyId`] variants.
-pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
+/// Complete ordered capability table covering all eleven [`FamilyId`] variants.
+pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
     FamilyCapabilities {
         id: FamilyId::NemoChonk,
         plugin_name: "nemochonk",
@@ -561,6 +569,50 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
         default_native_positions: formats::MUSE_GLIMMER_MAX_POSITION_EMBEDDINGS,
         default_ctx: 262_144,
         vision_template: VisionTemplate::None,
+    },
+    FamilyCapabilities {
+        id: FamilyId::Hy4Flash,
+        plugin_name: "hy4flash",
+        engine_arch: Some("hy4flash"),
+        engine_binary: "crucible-hy4flash",
+        default_model_name: Some("Hy4.1-flash"),
+        catalog_alias: Some("hy4flash"),
+        kv_pool: KvPoolKind::AlwaysPaged,
+        supports_conversation_cache: true,
+        has_cache_at_zero: true,
+        host_reserve_without_cache: true,
+        accepts_admission_reserve_mib: false,
+        budget_reclaim_gib: 0,
+        step_down: StepDownOrder::CacheFirst,
+        supports_dflash: false,
+        dflash_batch_only: false,
+        dflash_tree_max_streams: 0,
+        supports_lora: false,
+        supports_ablate: false,
+        supports_startup_moe_override: false,
+        supports_kv_cache_quant: false,
+        supports_serial: false,
+        serial_sends_mtp_prefix: false,
+        supports_state_dir: true,
+        has_ple_table: false,
+        auto_ple_host: false,
+        prefix_vision_fault_with_family: true,
+        always_inject_host_reserve_with_cache: true,
+        auto_mtp_patch: false,
+        inject_mtp_window: true,
+        default_mtp_window: 4096,
+        default_thinking: true,
+        default_extend_tool_tails: false,
+        accepts_tiktoken_vocab: false,
+        accepts_compat_tokenizer_json: false,
+        default_lookup: 0,
+        default_spec: 7,
+        max_spec: 7,
+        dflash_spec: None,
+        sampled_spec_cap: None,
+        default_native_positions: 1_048_576,
+        default_ctx: 1_048_576,
+        vision_template: VisionTemplate::Hy4,
     },
     FamilyCapabilities {
         id: FamilyId::Hy4,
@@ -790,13 +842,14 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 10] = [
 ];
 
 impl FamilyId {
-    /// All ten variants in canonical precedence order.
-    pub const ALL: [FamilyId; 10] = [
+    /// All variants in canonical precedence order.
+    pub const ALL: [FamilyId; 11] = [
         Self::NemoChonk,
         Self::DeepseekV41,
         Self::Glm,
         Self::Inkling,
         Self::MuseGlimmer,
+        Self::Hy4Flash,
         Self::Hy4,
         Self::Qwen4Dense,
         Self::Qwen4Moe,
@@ -812,11 +865,12 @@ impl FamilyId {
             Self::Glm => 2,
             Self::Inkling => 3,
             Self::MuseGlimmer => 4,
-            Self::Hy4 => 5,
-            Self::Qwen4Dense => 6,
-            Self::Qwen4Moe => 7,
-            Self::FlashNext => 8,
-            Self::Unknown => 9,
+            Self::Hy4Flash => 5,
+            Self::Hy4 => 6,
+            Self::Qwen4Dense => 7,
+            Self::Qwen4Moe => 8,
+            Self::FlashNext => 9,
+            Self::Unknown => 10,
         };
         &FAMILY_CAPABILITIES[idx]
     }
@@ -845,6 +899,7 @@ impl FamilyId {
     /// The max_position_embeddings of the checked config, or the family default when no parser reads it.
     pub fn read_max_positions(self, checkpoint: &Path) -> Result<i64, String> {
         Ok(match self {
+            Self::Hy4Flash => formats::hy4flash_config(checkpoint)?.max_positions,
             Self::DeepseekV41 => formats::deepseekv41_config(checkpoint)?.max_position_embeddings,
             Self::Glm => formats::glm5next_config(checkpoint)?.max_position_embeddings,
             Self::Inkling => formats::inkling2_config(checkpoint)?.max_position_embeddings,
@@ -866,6 +921,7 @@ impl FamilyId {
             }
             Self::Inkling => StartupPolicy { setup: StartupSetup::RoutedPrefill, ..base },
             Self::Hy4 => StartupPolicy { accepts_pack_options: true, setup: StartupSetup::SingleSlot, ..base },
+            Self::Hy4Flash => StartupPolicy { setup: StartupSetup::Dfly, ..base },
             Self::DeepseekV41
             | Self::Glm
             | Self::MuseGlimmer
@@ -889,6 +945,7 @@ impl FamilyId {
                 mtp_assets: MtpAssets::ShardFile("consolidated-00004-of-00004.safetensors"),
                 ..base
             },
+            Self::Hy4Flash => CatalogPolicy { mtp_assets: MtpAssets::Dfly, has_nvme_engram: true, ..base },
             Self::DeepseekV41 => {
                 CatalogPolicy { mtp_assets: MtpAssets::HeadFilesOrConfig, has_nvme_engram: true, ..base }
             }
@@ -968,6 +1025,13 @@ impl FamilyId {
                 default_prefill: DefaultPrefill::ReportedFastOrExact,
                 ..base
             },
+            Self::Hy4Flash => SchedFamilyPolicy {
+                uses_reported_decode_rows: true,
+                packed_row_cap: PackedRowCapPolicy::Dfly,
+                prefix_admission: PrefixAdmissionKind::PagedQsa,
+                default_prefill: DefaultPrefill::ContextCap(4096),
+                ..base
+            },
             Self::Hy4 => SchedFamilyPolicy {
                 forwards_mtp_window_flag: false,
                 ..base
@@ -1012,6 +1076,7 @@ impl FamilyId {
             Self::Glm => UmaPolicy { sizing: UmaSizing::Glm, ..base },
             Self::Inkling => UmaPolicy { sizing: UmaSizing::Inkling, has_kv_segment_floor: false, ..base },
             Self::MuseGlimmer => UmaPolicy { sizing: UmaSizing::MuseGlimmer, has_kv_segment_floor: false, ..base },
+            Self::Hy4Flash => UmaPolicy { sizing: UmaSizing::Hy4Flash, ..base },
             Self::Hy4 => UmaPolicy {
                 recommends_layout: false,
                 checks_startup_layout: false,
@@ -1055,6 +1120,12 @@ impl FamilyId {
                 closes_short_replies_in_prompt: true,
                 ..base
             },
+            Self::Hy4Flash => RequestPolicy {
+                call_form: Some("hy4"),
+                position_limit: PositionLimit::MaxPositions,
+                uses_rope_reserve: false,
+                ..base
+            },
             Self::Hy4 => RequestPolicy { call_form: Some("hy4"), ..base },
             Self::Qwen4Dense | Self::Qwen4Moe => {
                 RequestPolicy { position_limit: PositionLimit::MaxPositions, ..base }
@@ -1086,6 +1157,7 @@ impl FamilyId {
             Self::Glm => "GLM-5.3-Flash",
             Self::Inkling => "Inkling 2",
             Self::MuseGlimmer => "Muse-Glimmer",
+            Self::Hy4Flash => "Hy4.1-flash",
             Self::Hy4 => "Hy4-flash",
             Self::Qwen4Dense => "Qwen4 dense",
             Self::Qwen4Moe => "Qwen4-35B-A3B",
@@ -1102,6 +1174,7 @@ impl FamilyId {
             Self::Glm => "GLM-5.3-Flash",
             Self::Inkling => "Inkling 2 Mini",
             Self::MuseGlimmer => "Muse-Glimmer-1.5-30B",
+            Self::Hy4Flash => "Hy4.1-flash",
             Self::Hy4 => "HY4",
             Self::Qwen4Dense => "Qwen4-27B",
             Self::Qwen4Moe => "Qwen4-35B-A3B",
@@ -1124,11 +1197,12 @@ pub const GLM_BUDGET_RECLAIM_GIB: u64 = FamilyId::Glm.caps().budget_reclaim_gib;
 /// 3. `Glm`
 /// 4. `Inkling`
 /// 5. `MuseGlimmer`
-/// 6. `Hy4` (including K4-MC packs)
-/// 7. `Qwen4Dense`
-/// 8. `Qwen4Moe`
-/// 9. `FlashNext`
-/// 10. `Unknown`
+/// 6. `Hy4Flash` (Hy4.1 multimodal schema)
+/// 7. `Hy4` (including K4-MC packs)
+/// 8. `Qwen4Dense`
+/// 9. `Qwen4Moe`
+/// 10. `FlashNext`
+/// 11. `Unknown`
 pub fn detect_family(checkpoint: &Path) -> FamilyId {
     if super::nemochonk::is_nano(checkpoint) {
         return FamilyId::NemoChonk;
@@ -1159,6 +1233,9 @@ pub fn detect_family(checkpoint: &Path) -> FamilyId {
             .is_some_and(|mt| matches!(mt, formats::MUSE_GLIMMER_MODEL_TYPE | formats::MUSE_GLIMMER_TEXT_MODEL_TYPE));
     if is_muse {
         return FamilyId::MuseGlimmer;
+    }
+    if formats::hy4flash_schema(&config) && !formats::is_k4mc(checkpoint) {
+        return FamilyId::Hy4Flash;
     }
     if model_type == Some(formats::HY4_MODEL_TYPE) {
         return FamilyId::Hy4;
@@ -1255,7 +1332,8 @@ mod tests {
         use FamilyId::*;
         for id in FamilyId::ALL {
             let policy = id.uma_policy();
-            let own_sizing = matches!(id, DeepseekV41 | Glm | Inkling | MuseGlimmer);
+            let own_sizing = matches!(id, DeepseekV41 | Glm | Inkling | MuseGlimmer | Hy4Flash);
+            assert_eq!(policy.sizing == UmaSizing::Hy4Flash, id == Hy4Flash, "{id:?}");
             assert_eq!(matches!(policy.sizing, UmaSizing::Qsa | UmaSizing::DenseQsa), !own_sizing, "{id:?}");
             assert_eq!(policy.sizing == UmaSizing::DenseQsa, id == Qwen4Dense, "{id:?}");
             assert_eq!(policy.sizing == UmaSizing::DeepseekV41, id == DeepseekV41, "{id:?}");
@@ -1302,6 +1380,7 @@ mod tests {
             let setup = match id {
                 FamilyId::NemoChonk => StartupSetup::CheckedLayout,
                 FamilyId::Inkling => StartupSetup::RoutedPrefill,
+                FamilyId::Hy4Flash => StartupSetup::Dfly,
                 FamilyId::Hy4 => StartupSetup::SingleSlot,
                 _ => StartupSetup::Common,
             };
@@ -1309,13 +1388,14 @@ mod tests {
             assert_eq!(id.startup_policy(), startup, "{id:?}");
             let mtp_assets = match id {
                 FamilyId::NemoChonk => MtpAssets::ShardFile("consolidated-00004-of-00004.safetensors"),
+                FamilyId::Hy4Flash => MtpAssets::Dfly,
                 FamilyId::DeepseekV41 => MtpAssets::HeadFilesOrConfig,
                 _ => MtpAssets::HeadFiles,
             };
             let catalog = CatalogPolicy {
                 offers_prime: nano || id.caps().has_ple_table,
                 mtp_assets,
-                has_nvme_engram: id == FamilyId::DeepseekV41,
+                has_nvme_engram: matches!(id, FamilyId::DeepseekV41 | FamilyId::Hy4Flash),
             };
             assert_eq!(id.catalog_policy(), catalog, "{id:?}");
         }
@@ -1340,10 +1420,11 @@ mod tests {
             let flag = |wanted: &str| wanted == name;
             let policy = RequestPolicy::from_tokenizer_flag(flag);
             assert_eq!(policy, id.request_policy(), "{id:?}");
-            let call_form = ["hy4", "nemochonk", "deepseekv41"].into_iter().find(|form| flag(form));
+            let call_form = ["hy4", "nemochonk", "deepseekv41"].into_iter().find(|form| flag(form))
+                .or_else(|| flag("hy4flash").then_some("hy4"));
             assert_eq!(policy.call_form, call_form, "{id:?}");
             let native_slot = flag("glm5next") || flag("nemochonk");
-            let native_million = flag("deepseekv41") || flag("inkling2") || flag("muse_glimmer");
+            let native_million = flag("hy4flash") || flag("deepseekv41") || flag("inkling2") || flag("muse_glimmer");
             let limit = if native_slot {
                 PositionLimit::Context
             } else if flag("qwen4") || native_million {
@@ -1395,6 +1476,12 @@ mod tests {
                 FamilyId::MuseGlimmer,
                 Some("config.json"),
                 Some(r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
+            ),
+            (
+                "hy4flash",
+                FamilyId::Hy4Flash,
+                Some("config.json"),
+                Some(include_str!("../../../../tests/hy4flash/config.json")),
             ),
             (
                 "hy4",

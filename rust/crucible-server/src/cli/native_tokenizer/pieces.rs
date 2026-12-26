@@ -2,7 +2,7 @@
 //! its last BPE merge when a turn appends text. The tokenizer and its vocabulary are immutable
 //! for the lifetime of this cache.
 use crate::cli::startup::{Call, A};
-use crucible_chat::Value;
+use crucible_chat::{nemochonk, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -74,6 +74,41 @@ impl PieceCache {
         state.bytes += bytes;
         state.order.push_back((Arc::clone(&key), special));
         state.ids[usize::from(special)].insert(key, ids);
+    }
+
+    /// Encode Nano Preview chat segments while caching text pieces >= MIN_BYTES.
+    /// Rejects surrogate stand-ins before lookup so thread-local PUA markers cannot hit cached entries.
+    pub(crate) fn encode_nemochonk(
+        cache: Option<&Self>,
+        tokenizer: &nemochonk::Tekken,
+        segs: &[nemochonk::Segment],
+        has_surrogate: impl Fn(&str) -> bool,
+    ) -> crucible_chat::Result<Vec<i64>> {
+        let Some(cache) = cache else {
+            return tokenizer.encode_chat(segs).map(|ids| ids.into_iter().map(i64::from).collect());
+        };
+        let mut ids = Vec::new();
+        for seg in segs {
+            match seg {
+                nemochonk::Segment::Control(id) if nemochonk::is_control(*id) => ids.push(i64::from(*id)),
+                nemochonk::Segment::Control(_) => {
+                    return Err(crucible_chat::Error::Tokenizer("unknown prompt control".into()));
+                }
+                nemochonk::Segment::Text(text) => {
+                    if has_surrogate(text) {
+                        return Err(crucible_chat::Error::Value("Invalid Unicode in prompt.".into()));
+                    }
+                    if let Some(hit) = cache.get(text, false) {
+                        ids.extend(hit.iter().copied().map(i64::from));
+                    } else {
+                        let piece = tokenizer.encode(text)?;
+                        cache.insert(text, false, &piece);
+                        ids.extend(piece.into_iter().map(i64::from));
+                    }
+                }
+            }
+        }
+        Ok(ids)
     }
 }
 

@@ -208,6 +208,24 @@ void CheckMx8Bf16AndPreparedProducers() {
       CheckBitwiseWithCanary(out_n, ref_n.Get(), size_t(rows) * 4, "ProjectHuffmanNarrowPanel");
     }
     std::printf("PASS ProjectHuffmanNarrowPanel (4x3072) bitwise rows=65..540\n");
+
+    // Q8_G64 NarrowPanelBf16 (4 x 3072 DSA weights_proj from raw panel, aligned and unaligned rows).
+    std::vector<uint8_t> q8_vals(size_t(4) * 3072);
+    std::vector<uint16_t> q8_scales(size_t(4) * (3072 / 64));
+    for (size_t i = 0; i < q8_vals.size(); ++i) q8_vals[i] = uint8_t(int8_t(int((i * 19 + 7) % 251) - 125));
+    for (size_t i = 0; i < q8_scales.size(); ++i) q8_scales[i] = format::Bfloat(0.01f + 0.002f * float(i % 17));
+    Buffer<uint8_t> d_q8v(q8_vals);
+    Buffer<uint16_t> d_q8s(q8_scales);
+    const g64::Matrix q8_mat{d_q8v.ptr, d_q8s.ptr, 4, 3072, false, 8};
+    for (int rows : {65, 127, 128, 129, 256, 257, 512, 540}) {
+      Buffer<uint16_t> packed(size_t(g64::PanelRows(rows)) * 3072);
+      NK_CHECK(g64::PackInput<3072>(dx_n.ptr, packed.ptr, rows));
+      NK_CHECK(np::ProjectQ8Narrow(q8_mat, dx_n.ptr, ref_n.ptr, rows, tile_n.ptr));
+      Poison(out_n);
+      NK_CHECK(nw::ProjectQ8NarrowPanel(q8_mat, packed.ptr, out_n.ptr, rows, tile_n.ptr));
+      CheckBitwiseWithCanary(out_n, ref_n.Get(), size_t(rows) * 4, "ProjectQ8NarrowPanel");
+    }
+    std::printf("PASS ProjectQ8NarrowPanel (4x3072) bitwise rows=65..540\n");
   }
 }
 

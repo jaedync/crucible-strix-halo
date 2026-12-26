@@ -101,26 +101,46 @@ class ProEvalTest(unittest.TestCase):
             self.assertEqual(report["domains"]["mcq"]["over_oracle_pp"], 100)
 
     def test_locked_rounds_and_fork_receipts(self):
-        tasks = [dict(kind=kind, id=str(i)) for i in range(20) for kind in pro.DOMAINS]
+        tasks = [{"kind": kind, "id": str(i)} for i in range(20) for kind in pro.DOMAINS]
         self.assertEqual(pro.locked_prefix(tasks, 2), tasks[:6])
         for size in (0, 21, True):
             with self.assertRaises(ValueError):
                 pro.locked_prefix(tasks, size)
         with self.assertRaises(ValueError):
             pro.locked_prefix(tasks[1:], 2)
-        branch = dict(content="B", finish_reason="stop", min_win_conf=4.5, forked=True,
-                      think_moe_top_k=14, prompt_tokens=200, completion_tokens=120)
+        branch = {"content": "B", "finish_reason": "stop", "min_win_conf": 4.5, "forked": True,
+                  "think_moe_top_k": 14, "prompt_tokens": 200, "completion_tokens": 120}
         self.assertEqual(pro.candidate(branch), branch)
-        for key, bad in (("forked", 1), ("think_moe_top_k", 11), ("prompt_tokens", -1), ("completion_tokens", None)):
+        for key, bad in (("forked", 1), ("think_moe_top_k", 11), ("prompt_tokens", 0), ("prompt_tokens", -1),
+                         ("completion_tokens", None), ("completion_tokens", False), ("completion_tokens", -1)):
             with self.assertRaises(ValueError):
                 pro.candidate({**branch, key: bad})
 
+    def test_immediate_eos_stays_in_the_wave_as_an_empty_answer(self):
+        branch = {"content": "", "finish_reason": "stop", "min_win_conf": 0.0, "forked": False,
+                  "think_moe_top_k": 12, "prompt_tokens": 3, "completion_tokens": 0}
+        self.assertEqual(pro.candidate(branch), branch)
+        task = {"kind": "mcq", "id": "synthetic", "gold": "B"}
+        reply = {"content": "A", "finish_reason": "stop", "tokens": 8, "wall_s": 1.0}
+        packet = {"config": {"width": 4}, "solo": reply, "pro": {**reply, "branches": [branch] * 4}}
+        row = pro.grade_row(task, packet)
+        self.assertEqual(row["n"], 4)
+        self.assertFalse(row["oracle"])
+        for arm in ("solo", "pro"):
+            with self.assertRaises(ValueError):
+                pro.grade_row(task, {**packet, arm: {**packet[arm], "tokens": -1}})
+
+    def test_partial_metadata_cannot_hide_a_negative_count(self):
+        with self.assertRaises(ValueError):
+            pro.candidate({"content": "A", "finish_reason": "stop", "min_win_conf": 1.0, "completion_tokens": -1})
+
     def test_paired_budget_is_locked_for_both_arms(self):
-        task = dict(id="test", kind="closed", prompt="Synthetic")
-        config = dict(model="base", width=4, hard60=pro.HARD60, seed=42, max_tokens=512)
-        trial = dict(content="B", finish_reason="stop", min_win_conf=3.0)
-        usage = dict(prompt_tokens=1, completion_tokens=2, total_tokens=3, crucible_metrics=dict(pro_branches=[trial] * 4))
-        raw = [dict(usage=usage, choices=[dict(message=dict(content="A"), finish_reason="stop")])]
+        task = {"id": "test", "kind": "closed", "prompt": "Synthetic"}
+        config = {"model": "base", "width": 4, "hard60": pro.HARD60, "seed": 42, "max_tokens": 512}
+        trial = {"content": "B", "finish_reason": "stop", "min_win_conf": 3.0}
+        usage = {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3,
+                 "crucible_metrics": {"pro_branches": [trial] * 4}}
+        raw = [{"usage": usage, "choices": [{"message": {"content": "A"}, "finish_reason": "stop"}]}]
         for arm in ("pro", "solo"):
             with patch.object(pro.client, "exchange", return_value=(raw, None, 1.0)) as call:
                 pro.collect("unused", task, config, arm, 5)
@@ -164,8 +184,8 @@ class ProEvalTest(unittest.TestCase):
         trial = {"content": "B", "finish_reason": "stop"}
         for value in (None, True, -1, "3.0", float("inf"), float("nan")):
             with self.assertRaises(ValueError):
-                pro.candidate(dict(trial, min_win_conf=value))
-        self.assertEqual(pro.candidate(dict(trial, min_win_conf=0))["min_win_conf"], 0)
+                pro.candidate({**trial, "min_win_conf": value})
+        self.assertEqual(pro.candidate({**trial, "min_win_conf": 0})["min_win_conf"], 0)
 
     def test_incomplete_wave_is_not_a_loss(self):
         with self.assertRaises(ValueError):

@@ -44,6 +44,32 @@ def damage(case):
 
 
 class BundleTest(unittest.TestCase):
+    def test_hy4flash_and_historical_seven_plugin_releases(self):
+        self.assertEqual(len(FAMILIES), 8)
+        self.assertIn("libcrucible_hy4flash.so", PLUGINS)
+        from bundle_fakes import SEVEN_FAMILIES, SEVEN_PLUGINS
+        for tag in ("v0.56.0", "v0.57.0", "v0.58.0", "v0.58.1", "v0.58.2"):
+            self.assertEqual(bundle.published_families(tag), SEVEN_FAMILIES)
+            self.assertEqual(bundle.published_files(tag), ("crucible", *SEVEN_PLUGINS))
+        self.assertEqual(bundle.published_files("v0.58.3"), ("crucible", *PLUGINS))
+
+    def test_piped_install_accepts_seven_only_for_historical_tags(self):
+        from bundle_fakes import SEVEN_PLUGINS, write_bundle
+        env = ish.Env(self)
+        tag = "v0.58.2"
+        ish.run([ish.REAL_GIT, "-C", str(env.src), "tag", tag], check=True)
+        write_bundle(env.release, tag, env.commit, plugins=SEVEN_PLUGINS)
+        pin = ish.sha256(env.release / "SHA256SUMS")
+        result = env.install("--yes", "--tag", tag, via_pipe=True, CRUCIBLE_SUMS_SHA256=pin)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lib = env.dir / "build/lib"
+        self.assertEqual({p.name for p in lib.iterdir()}, set(SEVEN_PLUGINS))
+        env.make_release(plugins=SEVEN_PLUGINS)
+        pin = ish.sha256(env.release / "SHA256SUMS")
+        result = env.install("--yes", via_pipe=True, CRUCIBLE_SUMS_SHA256=pin)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual({p.name for p in lib.iterdir()}, set(SEVEN_PLUGINS))
+
     def test_standalone_installer_uses_the_same_verifier(self):
         self.assertEqual(bundle.FAMILIES, FAMILIES)
         self.assertIn(Path(bundle.__file__).read_text(), ish.INSTALL.read_text())

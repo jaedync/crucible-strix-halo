@@ -135,7 +135,7 @@ impl crucible_chat::content::EncodingCache for PieceCache {
 pub struct NativeTokenizer {
     kind: Kind,
     qwen4: bool,
-    hy4: bool,
+    hy4_plugin: Option<&'static str>,
     glm5next: bool,
     deepseekv41: bool,
     stop_ids: Vec<i64>,
@@ -219,7 +219,7 @@ impl NativeTokenizer {
             return Ok(NativeTokenizer {
                 kind: Kind::NemoChonk { tokenizer: Box::new(tokenizer), replies: replies::memory() },
                 qwen4: false,
-                hy4: false,
+                hy4_plugin: None,
                 glm5next: false,
                 deepseekv41: false,
                 stop_ids: vec![nemochonk::EOS.into()],
@@ -243,7 +243,7 @@ impl NativeTokenizer {
                 tool_ids,
                 tool_seqs: [None, None],
                 qwen4: true,
-                hy4: false,
+                hy4_plugin: None,
                 glm5next: false,
                 deepseekv41: false,
                 stop_ids: QWEN4_STOP_IDS.to_vec(),
@@ -305,7 +305,7 @@ impl NativeTokenizer {
                 tool_ids,
                 tool_seqs,
                 qwen4: false,
-                hy4: false,
+                hy4_plugin: None,
                 glm5next: false,
                 deepseekv41: true,
                 stop_ids,
@@ -399,7 +399,7 @@ impl NativeTokenizer {
                 muse_replies: replies::memory(),
             },
             qwen4: false,
-            hy4,
+            hy4_plugin: hy4.then(|| super::family::detect_family(checkpoint).caps().plugin_name),
             glm5next,
             deepseekv41: false,
             stop_ids,
@@ -438,7 +438,7 @@ impl NativeTokenizer {
             |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
         );
         // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.
-        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. });
+        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. } | Kind::NemoChonk { .. });
         self.pieces = (deterministic && (self.qwen4 || self.deepseekv41 || split)).then(PieceCache::default);
     }
 
@@ -642,7 +642,8 @@ impl NativeTokenizer {
     ) -> Res<Vec<i64>> {
         if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
             let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
-            return tokenizer.encode_chat(&segments).map(to_i64).map_err(|e| map_chat_err(e, request));
+            return PieceCache::encode_nemochonk(self.chat_cache(request), tokenizer, &segments, has_surrogate)
+                .map_err(|e| map_chat_err(e, request));
         }
         if self.qwen4 {
             let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
@@ -754,7 +755,7 @@ impl NativeTokenizer {
                         prefix_segs.push(nemochonk::Segment::Text(t[..pos].to_string()));
                     }
                 }
-                tokenizer.encode_chat(&prefix_segs).ok().map(to_i64)?
+                PieceCache::encode_nemochonk(self.chat_cache(req), tokenizer, &prefix_segs, has_surrogate).ok()?
             }
             Kind::Qwen4 { .. } => {
                 let segs = self.qwen4_segments(req, false, Some(probe_msgs)).ok()?;
@@ -1114,13 +1115,13 @@ impl Tokenizer for NativeTokenizer {
     fn flag(&self, name: &str) -> bool {
         match name {
             "qwen4" => self.qwen4,
-            "hy4" => self.hy4,
+            "hy4" => self.hy4_plugin.is_some(),
             "glm5next" => self.glm5next,
             "deepseekv41" => self.deepseekv41,
             "nemochonk" => matches!(self.kind, Kind::NemoChonk { .. }),
             "inkling2" => matches!(&self.kind, Kind::Hf { template, .. } if template.inkling2),
             "muse_glimmer" => matches!(&self.kind, Kind::Hf { template, .. } if template.muse_glimmer),
-            _ => false,
+            _ => self.hy4_plugin == Some(name),
         }
     }
 
@@ -1270,7 +1271,7 @@ impl Tokenizer for NativeTokenizer {
             .map_err(|e| e.to_string()),
             Kind::Hf { tokenizer, .. } => {
                 let (end_tag, before, after) =
-                    if self.hy4 { (HY4_THINK_END_TAG, "", "") } else { (THINK_END_TAG, "\n", "\n\n") };
+                    if self.hy4_plugin.is_some() { (HY4_THINK_END_TAG, "", "") } else { (THINK_END_TAG, "\n", "\n\n") };
                 let end_id = tokenizer.token_to_id(end_tag);
                 crucible_chat::thinking::close_ids(
                     |s| {
@@ -1315,7 +1316,7 @@ impl Tokenizer for NativeTokenizer {
                 Ok(Some(out))
             }
             Kind::Hf { tokenizer, content, .. } => {
-                let (end_tag, newline, after) = if self.hy4 {
+                let (end_tag, newline, after) = if self.hy4_plugin.is_some() {
                     (HY4_THINK_END_TAG, "", "")
                 } else if self.glm5next {
                     (THINK_END_TAG, "", "")
@@ -2064,6 +2065,20 @@ mod tests {
         let (escaped, _, _) = c.escape(&[msg, unremembered], &[]).unwrap();
         assert_eq!(escaped[0].get("content").and_then(Value::as_str), Some(content_str));
         assert_ne!(escaped[1].get("content").and_then(Value::as_str), Some("no <|im_start|>"));
+    }
+
+    #[test]
+    fn hy4flash_reuses_chat_markers_but_allows_one_million_positions() {
+        use super::super::family::{PositionLimit, RequestPolicy};
+        let dir = make_temp_ckpt("hy41", include_str!("../../../../tests/hy4flash/config.json"),
+            &synthetic_hf_tokenizer_json(&hy4_added()));
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let policy = RequestPolicy::from_tokenizer_flag(|name| tok.flag(name));
+        assert!(tok.flag("hy4") && tok.flag("hy4flash"));
+        assert_eq!(policy.call_form, Some("hy4"));
+        assert_eq!(policy.position_limit, PositionLimit::MaxPositions);
+        assert_eq!(tok.stop_ids().unwrap(), vec![120025]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Review R1 H4: NativeTokenizer::load must accept Hy4-flash checkpoints and use Hy4 tags/IDs.

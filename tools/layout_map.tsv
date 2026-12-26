@@ -556,6 +556,7 @@ engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochon
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
 engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
+engine/model/nemochonk/workspace_layout.h	engine/model/nemochonk/workspace_layout.h	model/nemochonk	Compile-time phase-aliased scratch layout and budget proofs for NemoChonk prefill.	Tests: tests/nemochonk/test_workspace_layout.cc.
 engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Default native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.
 engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
@@ -598,6 +599,7 @@ engine/model/nemochonk/vision_gpu.h	engine/model/nemochonk/vision_gpu.h	model/ne
 engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_screen.h	engine/ffi/nemochonk_screen.h	ffi	GPU head screen certification for DRY loop guards and grammar constraints.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_prompt_fifo.h	engine/ffi/nemochonk_prompt_fifo.h	ffi	Paged KV options, prompt FIFO admission and routed tenant history helpers for NemoChonk.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_serve.cc	engine/ffi/nemochonk_serve.cc	ffi	Single-stream batch-v1 protocol.	Tests: tests/nemochonk/.
 engine/model/nemochonk/kernels/README.md	engine/model/nemochonk/kernels/README.md	model/nemochonk/kernels	Module charter for NemoChonk Wave32 HIP kernels.	
@@ -658,22 +660,41 @@ engine/serve/plugin_batch_protocol.h	engine/serve/plugin_batch_protocol.h	serve	
 engine/layers/qwen4_moe_dyn.h	engine/layers/qwen4_moe_dyn.h	layers	Dynamic-top-k FP8 and BF16-Huffman MoE routing and shared-down combine launchers for Qwen4.	Qwen4-35B-A3B -prime decode fast path; tests/moe_alpha_norm_gpu_test.hip.
 engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runtime	DFlash2 draft window state, prompt-skip arithmetic, and LRU graph cache.	Qwen4-35B-A3B DFlash2 speculative decoding; tests/qwen4_dflash2_test.cpp.
 engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.
+engine/cli/hy4flash_inspect.cc	engine/cli/hy4flash_inspect.cc	cli	Hy4.1 pack and sidecar inspection.	Hy4.1 Flash; tests/hy4flash/.
 engine/exl3/head_screen_api.h	engine/exl3/head_screen_api.h	exl3	Host launch declarations for the shared Q2 head screen.	Tests: tests/hy4flash/pr0_contracts_test.cc.
-engine/layers/engram_row_cache.h	engine/layers/engram_row_cache.h	layers	Striped raw Engram row cache for multiple packed row sizes.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/exl3/transform.h	engine/exl3/transform.h	exl3	Wave32 input and output transforms for padded projections.	Tests: tests/hy4flash/slice1_parity.hip.
+engine/ffi/hy4flash_backend.cc	engine/ffi/hy4flash_backend.cc	ffi	Host factories for plugin inspection.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.
+engine/ffi/hy4flash_backend.h	engine/ffi/hy4flash_backend.h	ffi	Batch protocol, sampling and paged session management.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.
+engine/ffi/hy4flash_ffi.hip	engine/ffi/hy4flash_ffi.hip	ffi	GPU engine factories, pack identity and admission.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.
+engine/ffi/hy4flash_gpu_paged_storage.h	engine/ffi/hy4flash_gpu_paged_storage.h	ffi	HIP transfers for KV pages and checkpoints.	Tests: tests/hy4flash/test_hy4flash_unified_kv_gpu.hip.
+engine/ffi/hy4flash_paged_kv.h	engine/ffi/hy4flash_paged_kv.h	ffi	Twelve-source page storage and prefix checkpoints.	Tests: tests/hy4flash/test_hy4flash_paged_kv.cc.
+engine/layers/engram_hash.h	engine/layers/engram_hash.h	layers	Shared PCG64 and prime generation for Engram.	Hy4.1 Flash; tests/hy4flash/.
 engine/layers/engram_prefetch.h	engine/layers/engram_prefetch.h	layers	Asynchronous row staging and retirement for Engram reads.	Tests: tests/hy4flash/pr0_contracts_test.cc.
-engine/model/hy4flash/geometry.h	engine/model/hy4flash/geometry.h	model/hy4flash	Leaf constants and storage maps for the target, draft and vision layers.	Tests: tests/hy4flash/pr0_contracts_test.cc.
-engine/model/hy4flash/device_layout.h	engine/model/hy4flash/device_layout.h	model/hy4flash	Device descriptors, workspace ranges, batch plans and rollback snapshots.	Tests: tests/hy4flash/pr0_contracts_test.cc.
-engine/model/hy4flash/kv_pool_layout.h	engine/model/hy4flash/kv_pool_layout.h	model/hy4flash	Dual-shift KV and index pages with segmented device addressing.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/layers/engram_row_cache.h	engine/layers/engram_row_cache.h	layers	Striped raw Engram row cache for multiple packed row sizes.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/arena_plan.h	engine/model/hy4flash/arena_plan.h	model/hy4flash	Checked UMA sizing for weights, pooled KV, slots and phase scratch.	Tests: tests/hy4flash/pr0_contracts_test.cc.
-engine/model/hy4flash/prefill_policy.h	engine/model/hy4flash/prefill_policy.h	model/hy4flash	Prompt chunking, head selection and exact dispatch policy.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/compressed_indexer.h	engine/model/hy4flash/compressed_indexer.h	model/hy4flash	Gated group selection and gated latent attention.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/decode_graph.h	engine/model/hy4flash/decode_graph.h	model/hy4flash	Device-only graph capture with allocation and position keys.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/device_layout.h	engine/model/hy4flash/device_layout.h	model/hy4flash	Device descriptors, workspace ranges, batch plans and rollback snapshots.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/dfly2.h	engine/model/hy4flash/dfly2.h	model/hy4flash	Causal draft block, logit correction and target verification.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/engram.h	engine/model/hy4flash/engram.h	model/hy4flash	Streamed BF16 and K4 n-gram tables.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/engram_ssd.h	engine/model/hy4flash/engram_ssd.h	model/hy4flash	Concurrent K4 and BF16 Engram reads from NVMe.	Tests: tests/hy4flash/test_hy4flash_engram_prefetch.cc.
+engine/model/hy4flash/forward_ref.h	engine/model/hy4flash/forward_ref.h	model/hy4flash	Text reference for exact row order.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/geometry.h	engine/model/hy4flash/geometry.h	model/hy4flash	Leaf constants and storage maps for the target, draft and vision layers.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/gpu_model.h	engine/model/hy4flash/gpu_model.h	model/hy4flash	Target passes, speculative verification and image staging.	Tests: tests/hy4flash/test_hy4flash_dfly2_gpu.hip.
+engine/model/hy4flash/gpu_slice1_kernels.h	engine/model/hy4flash/gpu_slice1_kernels.h	model/hy4flash	EXL3 and dense projections, identity streams, experts and Engram.	Tests: tests/hy4flash/slice1_parity.hip.
+engine/model/hy4flash/gpu_state.h	engine/model/hy4flash/gpu_state.h	model/hy4flash	Physical slots, workspace, stream and head screen.	Tests: tests/hy4flash/test_hy4flash_unified_kv_gpu.hip.
+engine/model/hy4flash/gpu_weights.h	engine/model/hy4flash/gpu_weights.h	model/hy4flash	Validated EXL3, vision and draft weight loading.	Tests: tests/hy4flash/test_hy4flash_arena_plan.cc.
+engine/model/hy4flash/hy4flash_dfly2_kernels_tu.hip	engine/model/hy4flash/hy4flash_dfly2_kernels_tu.hip	model/hy4flash	Causal DFly2 draft, logit correction and rollback.	Tests: tests/hy4flash/test_hy4flash_dfly2_gpu.hip.
+engine/model/hy4flash/hy4flash_kernels_tu.hip	engine/model/hy4flash/hy4flash_kernels_tu.hip	model/hy4flash	Host launch functions for the shared projections and target layers.	Tests: tests/hy4flash/slice1_parity.hip.
 engine/model/hy4flash/hy4flash_tu_api.h	engine/model/hy4flash/hy4flash_tu_api.h	model/hy4flash	Host launch contracts for the compute, draft and vision kernel units.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/hy4flash_vision_kernels_tu.hip	engine/model/hy4flash/hy4flash_vision_kernels_tu.hip	model/hy4flash	Patch embedding, bidirectional vision blocks and image merger.	Tests: tests/hy4flash/test_hy4flash_vision_gpu.hip.
+engine/model/hy4flash/ihc.h	engine/model/hy4flash/ihc.h	model/hy4flash	Identity hyper-connections and Engram mixing.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/indexer.h	engine/model/hy4flash/indexer.h	model/hy4flash	Paged group compression, scoring and causal radix selection.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/kv_pool_layout.h	engine/model/hy4flash/kv_pool_layout.h	model/hy4flash	Dual-shift KV and index pages with segmented device addressing.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/latent_moe.h	engine/model/hy4flash/latent_moe.h	model/hy4flash	EXL3 projections, routing and latent experts.	Hy4.1 Flash; tests/hy4flash/.
+engine/model/hy4flash/mla_absorbed.h	engine/model/hy4flash/mla_absorbed.h	model/hy4flash	Shared latent attention with one sink per head.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/mla_flash.h	engine/model/hy4flash/mla_flash.h	model/hy4flash	Expanded prefill attention and deferred rolling window commits.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/mrope.h	engine/model/hy4flash/mrope.h	model/hy4flash	Interleaved rotary pairs and numeric formats for cached keys.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/prefill_policy.h	engine/model/hy4flash/prefill_policy.h	model/hy4flash	Prompt chunking, head selection and exact dispatch policy.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/schema.h	engine/model/hy4flash/schema.h	model/hy4flash	Target, vision and DFly geometry plus the exact hash moduli.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	Tensor manifest and packed weight checks.	Hy4.1 Flash; tests/hy4flash/.
-engine/model/hy4flash/engram.h	engine/model/hy4flash/engram.h	model/hy4flash	Streamed BF16 and K4 n-gram tables.	Hy4.1 Flash; tests/hy4flash/.
-engine/model/hy4flash/latent_moe.h	engine/model/hy4flash/latent_moe.h	model/hy4flash	EXL3 projections, routing and latent experts.	Hy4.1 Flash; tests/hy4flash/.
-engine/model/hy4flash/compressed_indexer.h	engine/model/hy4flash/compressed_indexer.h	model/hy4flash	Gated group selection and gated latent attention.	Hy4.1 Flash; tests/hy4flash/.
-engine/model/hy4flash/ihc.h	engine/model/hy4flash/ihc.h	model/hy4flash	Identity hyper-connections and Engram mixing.	Hy4.1 Flash; tests/hy4flash/.
-engine/model/hy4flash/forward_ref.h	engine/model/hy4flash/forward_ref.h	model/hy4flash	Text reference for exact row order.	Hy4.1 Flash; tests/hy4flash/.
-engine/model/hy4flash/dfly2.h	engine/model/hy4flash/dfly2.h	model/hy4flash	Causal draft block, logit correction and target verification.	Hy4.1 Flash; tests/hy4flash/.
-engine/cli/hy4flash_inspect.cc	engine/cli/hy4flash_inspect.cc	cli	Hy4.1 pack and sidecar inspection.	Hy4.1 Flash; tests/hy4flash/.
-engine/layers/engram_hash.h	engine/layers/engram_hash.h	layers	Shared PCG64 and prime generation for Engram.	Hy4.1 Flash; tests/hy4flash/.

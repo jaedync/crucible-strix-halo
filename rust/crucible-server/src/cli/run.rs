@@ -262,6 +262,7 @@ pub(super) fn home_of(user: Option<&str>) -> Option<String> {
 struct Family {
     model: FamilyId,
     hy4_engine_options: Vec<String>,
+    hy4flash: Option<super::memory_fit::hy4flash::Arena>,
     native_positions: i64,
 }
 

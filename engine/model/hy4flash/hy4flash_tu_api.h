@@ -31,12 +31,29 @@ struct Hy4Pass {
   int32_t index_limit = 0;  // group bucket, not a host copy of the live position
   bool exact_mode = false, verify = false;
   Hy4Stream stream = nullptr;
+
+  // A prompt occupies one slot. Neither other slots nor rejected draft rows
+  // may change the reduction order of a committed decode row.
+  bool DecodeMath() const { return verify || batch.slots > 1 || batch.rows == 1; }
 };
 
 // W1: hy4flash_kernels_tu.hip. Linear strides count float elements. The
 // epilogue writes logical_out columns; K is local to this descriptor only.
 void RunHy4DeviceLinearTu(const Hy4DeviceLinear& linear, const float* src, int rows, int src_stride,
                           float* dst, int dst_stride, Hy4LinearScratch scratch, bool exact_mode, Hy4Stream stream);
+
+// Keep target projections on the same GEMV path as one-row decode. A wider
+// verify batch would otherwise select WMMA at 16 rows, including for the head.
+inline void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, int stride, float* dst,
+                               int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p) {
+  if (!src || !dst || rows <= 0 || stride < w.in_dim || out_stride < w.logical_out)
+    throw std::invalid_argument("Hy4.1: invalid target projection");
+  const int tile = !p.exact_mode && p.DecodeMath() ? kVerifyRows : rows;
+  for (int first = 0; first < rows; first += tile) {
+    RunHy4DeviceLinearTu(w, src + size_t(first) * stride, std::min(tile, rows - first), stride,
+                         dst + size_t(first) * out_stride, out_stride, scratch, p.exact_mode, p.stream);
+  }
+}
 
 // Embed initializes all four streams. iHC pre writes normalized and post;
 // post applies the output norm to branch (+ shared) before the residual add.

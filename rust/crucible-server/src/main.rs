@@ -11,7 +11,8 @@ fn main() {
         // argv[0] stays the program; "serve" is part of prog ("crucible-server serve").
         let mut argv = vec![args[0].clone()];
         argv.extend(args[2..].iter().cloned());
-        std::process::exit(crucible_server::cli::native::serve(argv));
+        let code = crucible_server::cli::native::serve(argv);
+        std::process::exit(crucible_server::cli::plugin_link::exit_now_if_pass_runs(code));
     }
     eprintln!("usage: crucible-server serve CHECKPOINT [options]\n       crucible-server --test-rpc <rpc-socket> <control-socket>");
     std::process::exit(2);

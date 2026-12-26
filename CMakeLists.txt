@@ -1379,7 +1379,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv router_bias_live)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2 prompt_pass)
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation router_bias routed_grouped_moe trunk dflash2 prompt_pass workspace_layout)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)
@@ -1598,3 +1598,37 @@ add_custom_target(test_deepseekv41_wide_decode_gpu DEPENDS "${TEST_DEEPSEEKV41_W
 
 include(tools/cmake/hy4flash_w1.cmake)
 include(tools/cmake/hy4flash_w2.cmake)
+
+# The host inspector and the GPU backend define the same two factories. Link
+# the HIP implementation here and keep the host implementation in the CPU test.
+set(CRUCIBLE_PLUGIN_HY4FLASH_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_hy4flash.so")
+set(HY4FLASH_PLUGIN_OBJS
+    $<TARGET_OBJECTS:crucible_plugin_v1_hy4flash_obj> $<TARGET_OBJECTS:crucible_c_api>
+    "${HY4FLASH_KERNELS_TU_OBJ}" ${HY4FLASH_W2_OBJS} "${HEAD_SCREEN_TU_OBJ}")
+add_custom_command(
+  OUTPUT "${CRUCIBLE_PLUGIN_HY4FLASH_SO}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+  COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          ${HY4FLASH_PLUGIN_OBJS}
+          -Wl,--start-group "$<TARGET_FILE:crucible_host>" "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>" -Wl,--end-group
+          "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          -Wl,--no-undefined -fno-rtlib-add-rpath -pthread -o "${CRUCIBLE_PLUGIN_HY4FLASH_SO}"
+  DEPENDS crucible_plugin_v1_hy4flash_obj crucible_c_api hy4flash_kernels_tu_obj hy4flash_w2_objects
+          crucible_head_screen crucible_host crucible_constraint crucible_xgr_core
+          ${HY4FLASH_PLUGIN_OBJS} "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+  COMMENT "LINK ${CRUCIBLE_PLUGIN_HY4FLASH_SO} (crucible_plugin_v1 family=hy4flash)"
+  COMMAND_EXPAND_LISTS VERBATIM
+)
+add_custom_target(crucible_plugin_hy4flash DEPENDS "${CRUCIBLE_PLUGIN_HY4FLASH_SO}")
+
+# Keep the plugin out of the test's link line so that only the public ABI is visible.
+set(HY4FLASH_E2E_BIN "${CMAKE_BINARY_DIR}/bin/test_hy4flash_e2e_gpu")
+add_hip_tu_in(test_hy4flash_e2e_gpu_obj tests/hy4flash/test_hy4flash_e2e_gpu.hip
+              HY4FLASH_E2E_OBJ "${HY4FLASH_HIP_DIR}" "" -UNDEBUG -ffp-contract=off)
+add_custom_command(OUTPUT "${HY4FLASH_E2E_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${HY4FLASH_E2E_OBJ}" ${CRUCIBLE_LINK_RPATH} -ldl -pthread -o "${HY4FLASH_E2E_BIN}"
+  DEPENDS test_hy4flash_e2e_gpu_obj "${HY4FLASH_E2E_OBJ}" VERBATIM)
+add_custom_target(test_hy4flash_e2e_gpu DEPENDS "${HY4FLASH_E2E_BIN}" crucible_plugin_hy4flash)

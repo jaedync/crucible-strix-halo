@@ -1,4 +1,4 @@
-// Pinned host staging buffer for the DeepSeek-V4.1 Engram prefetch, with a pageable fallback.
+// Shared Engram prefetch uses pageable memory if the HIP pinning request fails.
 // It needs only the HIP host API, so the host unit test (tests/deepseekv41/test_deepseekv41_expert_store.cc) can run it.
 #pragma once
 
@@ -97,7 +97,7 @@ struct Dsv41PinnedHostBuf {
   static void LogFallbackOnce(size_t n, hipError_t err) {
     static std::atomic<bool> logged{false};
     if (logged.exchange(true, std::memory_order_relaxed)) return;
-    std::fprintf(stderr, "deepseekv41: hipHostMalloc(%zu bytes) failed (%s); staging buffers use pageable memory\n", n,
+    std::fprintf(stderr, "Engram: hipHostMalloc(%zu bytes) failed (%s); staging buffers use pageable memory\n", n,
                  err == hipSuccess ? "null pointer" : hipGetErrorString(err));
   }
 };

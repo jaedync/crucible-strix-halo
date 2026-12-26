@@ -240,6 +240,23 @@ class KvPagePool {
     return plan;
   }
 
+  // Recomputes counts when a caller already hashed the prefix and only narrows max_match_tokens
+  // (or updates total_pages for a longer token vector sharing the same matched blocks).
+  void TruncatePrefixPlan(PrefixPlan& plan, size_t max_match_tokens, size_t total_tokens) const noexcept {
+    const size_t total_pages = PagesForTokens(total_tokens);
+    const size_t keep = std::min(plan.matched_nodes.size(), std::min(total_tokens, max_match_tokens) / kKvPageTokens);
+    plan.matched_nodes.resize(keep);
+    plan.matched_page_ids.resize(keep);
+    plan.matched_hashes.resize(keep);
+    uint32_t cold = 0;
+    for (int32_t pid : plan.matched_page_ids) {
+      if (pages_[static_cast<size_t>(pid)].state == PageState::ColdCached) ++cold;
+    }
+    plan.cold_matched_pages = cold;
+    plan.total_pages_needed = static_cast<uint32_t>(total_pages);
+    plan.new_pages_needed = static_cast<uint32_t>(total_pages - keep);
+  }
+
   // Returns true if the planned request can open without preempting any active sequence.
   bool CanAdmitPlan(const PrefixPlan& plan) const noexcept {
     if (config_.max_active_sequences > 0 && sequences_.size() >= config_.max_active_sequences) {
@@ -248,6 +265,54 @@ class KvPagePool {
     const uint32_t evictable_cold =
         counts_.cold_cached_pages >= plan.cold_matched_pages ? counts_.cold_cached_pages - plan.cold_matched_pages : 0;
     return uint64_t(AllocatableFreePages()) + uint64_t(evictable_cold) >= uint64_t(plan.new_pages_needed);
+  }
+
+  // Opens an active sequence using a caller-supplied PrefixPlan computed against the current
+  // pool state without re-hashing prefix blocks. Falls back to PlanPrefix if any planned node
+  // changed residency or was evicted.
+  bool OpenSequenceWithPlan(uint64_t seq_id, const StateTenant& tenant, std::span<const int32_t> tokens,
+                            std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
+                            const PrefixPlan& plan, AdmitResult* out_result = nullptr,
+                            size_t max_prefix_match_tokens = std::numeric_limits<size_t>::max(),
+                            bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {}) {
+    if (seq_id == 0 || tokens.empty() ||
+        tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        sequences_.contains(seq_id)) {
+      return false;
+    }
+    const uint32_t total_pages = static_cast<uint32_t>(PagesForTokens(tokens.size()));
+    const size_t matched = plan.matched_nodes.size();
+    bool valid = (plan.total_pages_needed == total_pages) &&
+                 (matched == plan.matched_page_ids.size()) &&
+                 (matched == plan.matched_hashes.size()) &&
+                 (matched <= std::min(tokens.size(), max_prefix_match_tokens) / kKvPageTokens) &&
+                 (plan.new_pages_needed == total_pages - static_cast<uint32_t>(matched));
+    uint32_t cold = 0;
+    uint32_t expected_parent = kInvalidTreeNode;
+    for (size_t i = 0; valid && i < matched; ++i) {
+      const uint32_t nid = plan.matched_nodes[i];
+      if (nid >= nodes_.size()) {
+        valid = false;
+        break;
+      }
+      const TreeNode& node = nodes_[nid];
+      const int32_t pid = node.page_id;
+      if (!node.alive || pid < 0 || static_cast<uint32_t>(pid) >= counts_.total_pages ||
+          pid != plan.matched_page_ids[i] || node.parent != expected_parent ||
+          node.key.prefix_block_hash != plan.matched_hashes[i] ||
+          node.key.tenant != BlockTenant(tenant, chain, i)) {
+        valid = false;
+        break;
+      }
+      if (pages_[static_cast<size_t>(pid)].state == PageState::ColdCached) ++cold;
+      expected_parent = nid;
+    }
+    if (!valid || cold != plan.cold_matched_pages) {
+      return OpenSequence(seq_id, tenant, tokens, images, clock, admit_order, out_result,
+                          max_prefix_match_tokens, canonicalize_unmatched, chain);
+    }
+    return OpenSequenceFromPlan(seq_id, tenant, tokens, images, clock, admit_order, plan, out_result,
+                                canonicalize_unmatched, chain);
   }
 
   // Opens an active sequence, sharing matched prefix pages (up to max_prefix_match_tokens) zero-copy
@@ -265,6 +330,15 @@ class KvPagePool {
       return false;
     }
     const PrefixPlan plan = PlanPrefix(tenant, tokens, images, max_prefix_match_tokens, chain);
+    return OpenSequenceFromPlan(seq_id, tenant, tokens, images, clock, admit_order, plan, out_result,
+                                canonicalize_unmatched, chain);
+  }
+
+ private:
+  bool OpenSequenceFromPlan(uint64_t seq_id, const StateTenant& tenant, std::span<const int32_t> tokens,
+                            std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
+                            const PrefixPlan& plan, AdmitResult* out_result,
+                            bool canonicalize_unmatched, std::span<const TenantSpan> chain) {
     if (!CanAdmitPlan(plan)) return false;
 
     ActiveSequence seq;
@@ -340,6 +414,8 @@ class KvPagePool {
     }
     return true;
   }
+
+ public:
 
   // Zero-copy fork of an active sequence (shares all full and partial pages; CoW triggers on first write).
   bool ForkSequence(uint64_t src_seq_id, uint64_t dst_seq_id, uint64_t admit_order) {

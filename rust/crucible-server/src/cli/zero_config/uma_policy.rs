@@ -435,6 +435,18 @@ pub(super) fn check_family_uma_fit(
         return FitCheck::Ok;
     }
     match policy.sizing {
+        UmaSizing::Hy4Flash => {
+            let Some(arena) = moe.hy4flash else {
+                return FitCheck::HardError("Missing Hy4.1-flash layout".into());
+            };
+            let cache = flags.explicit_cache_mib.unwrap_or(0);
+            let budget = uma_fit::budget_for_family(host, fp.family).unwrap_or(u64::MAX);
+            *rec = uma_fit::hy4flash_defaults(host, budget, arena, rec.host_reserve_mib, flags.explicit_streams, flags.explicit_ctx, cache);
+            match arena.layout(rec.streams, rec.ctx, rec.host_reserve_mib, cache, budget).plan() {
+                Ok(_) => FitCheck::Ok,
+                Err(reason) => FitCheck::UmaRefused(format!("Hy4.1-flash UMA memory fit refused: {reason}")),
+            }
+        }
         UmaSizing::DeepseekV41 => check_deepseek_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
         UmaSizing::Glm => check_glm_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
         UmaSizing::Inkling => check_inkling_uma_fit(host, fp, moe, rec, flags, run, inject_ctx),

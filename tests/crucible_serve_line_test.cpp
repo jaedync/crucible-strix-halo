@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -370,6 +371,35 @@ void TestThrowingSinkKeepsTheLoop() {
   CHECK_RC(crucible_serve_stop(serve, nullptr), CRUCIBLE_OK);
 }
 
+// The sink holds the owner inside a live command. A timeout on another thread cannot free the handle.
+void TestTimeoutDuringPrefill() {
+  Env env({{"FAKE_PREFILL_ROWS", "2"}});
+  struct Gate {
+    std::latch in_pass{1}, resume{1};
+    crucible_serve_t* serve = nullptr;
+  } gate;
+  std::thread owner([&] {
+    Args args;
+    auto sink = [](const char* data, size_t size, void* context) {
+      const std::string line(data, size);
+      if (!Has(line, "\"batch_end\"") || !Has(line, "\"prefill\"")) return;
+      auto& sync = *static_cast<Gate*>(context);
+      sync.in_pass.count_down();
+      sync.resume.wait();
+    };
+    CHECK_RC(crucible_serve_start(&args.cfg, sink, &gate, &gate.serve, nullptr), CRUCIBLE_OK);
+    CHECK_RC(Command(gate.serve, kOpen), CRUCIBLE_OK);
+    CHECK_RC(Command(gate.serve, R"({"op":"prefill","request_id":1})"), CRUCIBLE_OK);
+    CHECK_RC(crucible_serve_stop(gate.serve, nullptr), CRUCIBLE_OK);
+  });
+  gate.in_pass.wait();
+  int32_t exit_status = -1;
+  CHECK_RC(crucible_serve_stop(gate.serve, &exit_status), CRUCIBLE_E_WRONG_THREAD);
+  CHECK(exit_status == -1);
+  gate.resume.count_down();
+  owner.join();
+}
+
 void TestStopDuringWork() {
   // Two requests mid-prefill and mid-decode: the stop ends the input, the engine flushes and exits 0.
   Env env({{"FAKE_PREFILL_ROWS", "2"}, {"FAKE_FLUSH_DELAY", "0.2"}});
@@ -399,6 +429,7 @@ int main() {
   TestEngineThatEndsAfterReady();
   TestRequestErrorEventKeepsTheLoop();
   TestThrowingSinkKeepsTheLoop();
+  TestTimeoutDuringPrefill();
   TestStopDuringWork();
   std::puts("crucible_serve_line_test: all tests pass");
   return 0;

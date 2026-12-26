@@ -105,7 +105,9 @@ template <int Waves>
 __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__(Waves * 32) SparseSecondKernel(Experts a) {
   constexpr bool kPair = Waves == 32;
   constexpr int kRows = 8, kWords = SparseStage::kOutputs / 32, kSteps = w2::kIn / SparseStage::kInputs;
-  const Tile tile = a.tiles[blockIdx.y];
+  const int idx = a.tile_begin + int(blockIdx.y);
+  const int total = a.total_tiles ? a.total_tiles : int(gridDim.y);
+  const Tile tile = a.tiles[idx];
   if (!tile.span) return;
   const int t = threadIdx.x, lane = t & 31, first = blockIdx.x * SparseStage::kOutputs;
   if (tile.expert == linear::kExperts) {
@@ -115,7 +117,7 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
       for (int i = 0; i < tile.span; ++i) a.y[size_t(a.perm[tile.first + i]) * w2::kOut + first + t] = 0;
     return;
   }
-  const int span = PairRows(a.tiles, blockIdx.y, gridDim.y);
+  const int span = PairRows(a.tiles, idx, total);
   if (!span || (span > 128) != kPair) return;
   __shared__ SparseStage lds;
   lds.pairs.Fill<Waves * 32>();
@@ -123,17 +125,19 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
 
   const int wave = __builtin_amdgcn_readfirstlane(t >> 5), index = 2 * linear::kExperts + tile.expert;
   const int row0 = tile.first + wave * kRows, live = span - wave * kRows;
+  const int mid_cap = a.mid_slots ? a.mid_slots : a.slots;
+  const int local_row0 = (a.mid_slots ? (idx - a.tile_begin) * 128 : tile.first) + wave * kRows;
   const auto* codes = reinterpret_cast<const uint32_t*>(a.table[index + linear::kExperts]);
   SparseWeights<Waves> weights{StreamRsrc(reinterpret_cast<const uint32_t*>(a.table[index]), w2::kBytes),
                         StreamRsrc(codes, w2::kScaleCodes / 4), codes, wave, first, t & 1, lane / 2, {}, 0};
   // Lanes 0 to 15 hold the 16 pairs of an even row, the others those of the next row.
   using native_activation::Bytes;
-  const Bytes mid = Bytes::At(a.mid, a.slots);
-  const uint32_t strip = uint32_t(a.slots) * Bytes::kStrip;  // 64 inputs of every route.
+  const Bytes mid = Bytes::At(a.mid, mid_cap);
+  const uint32_t strip = uint32_t(mid_cap) * Bytes::kStrip;  // 64 inputs of every route.
   const auto input = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.values), strip * (w2::kIn / Bytes::kStrip));
-  const auto scales = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.scales), uint32_t(a.slots) * Bytes::kGroups);
-  const uint32_t input_lane = uint32_t(row0 + lane / 16) * Bytes::kStrip + lane % 16 * 2;
-  const uint32_t scale_lane = uint32_t(row0 + lane / 16) * Bytes::kGroups;
+  const auto scales = StreamRsrc(reinterpret_cast<const uint32_t*>(mid.scales), uint32_t(mid_cap) * Bytes::kGroups);
+  const uint32_t input_lane = uint32_t(local_row0 + lane / 16) * Bytes::kStrip + lane % 16 * 2;
+  const uint32_t scale_lane = uint32_t(local_row0 + lane / 16) * Bytes::kGroups;
   uint32_t keep[kRows / 2], in[kRows / 2] = {}, scale[kRows / 2] = {};
 #pragma unroll
   for (int q = 0; q < kRows / 2; ++q) keep[q] = (live > 2 * q ? 0xffffu : 0) | (live > 2 * q + 1 ? 0xffff0000u : 0);
@@ -202,10 +206,11 @@ __attribute__((amdgpu_waves_per_eu(8))) static __global__ void __launch_bounds__
   }
 }
 
-inline hipError_t SparseSecondLaunch(const Experts& a, hipStream_t stream = nullptr) {
-  const int bound = TileBound<128>(a.slots);
-  if (!a.table || !a.tiles || !a.perm || !a.mid || !a.y || !bound) return hipErrorInvalidValue;
-  const dim3 grid(w2::kOut / SparseStage::kOutputs, bound);
+inline hipError_t SparseSecondLaunch(const Experts& a, hipStream_t stream = nullptr, int batch_tiles = 0) {
+  const int bound = a.total_tiles ? a.total_tiles : TileBound<128>(a.slots);
+  const int y_blocks = batch_tiles > 0 ? batch_tiles : (bound - a.tile_begin);
+  if (!a.table || !a.tiles || !a.perm || !a.mid || !a.y || !bound || y_blocks <= 0) return hipErrorInvalidValue;
+  const dim3 grid(w2::kOut / SparseStage::kOutputs, y_blocks);
   SparseSecondKernel<32><<<grid, 1024, 0, stream>>>(a);
   const auto status = hipGetLastError();
   if (status != hipSuccess) return status;
@@ -213,14 +218,18 @@ inline hipError_t SparseSecondLaunch(const Experts& a, hipStream_t stream = null
   return hipGetLastError();
 }
 
-// A long pass (rows > linear::kShortPass) reads its BF16 inputs in token order from the start of expert_out_bf16, then
-// W2 writes the outputs there. A short pass reads the FP32 inputs in down.
+// A long pass (rows > linear::kShortPass) reads its BF16 inputs in token order from `expert_rows_bf16`
+// (or the start of `expert_out_bf16` for legacy single-batch callers), then W2 writes outputs to `expert_out_bf16`.
+// When `mid_slot_cap > 0` and `slots > mid_slot_cap`, tiles run in batches of `tile_step` (256 tiles <= 32,896 slots)
+// without splitting any expert pair and with zero host synchronization.
 inline hipError_t PrefillExpertsAndMixPanel(ExpertTable table, const int* ids, const float* weights,
                                             const uint16_t* gain, const float* down,
                                             uint16_t* mid_bf16, uint16_t* expert_out_bf16,
                                             uint16_t* panel_out, const uint16_t* activation,
                                             Tile* tiles, int* perm, int* ordinal, int rows,
-                                            hipStream_t stream = nullptr) {
+                                            hipStream_t stream = nullptr,
+                                            const uint16_t* expert_rows_bf16 = nullptr,
+                                            int mid_slot_cap = 0, int tile_step = 256) {
   if (!table || !ids || !weights || !gain || !down || !mid_bf16 || !expert_out_bf16 ||
       !panel_out || !activation || !tiles || !perm || !ordinal || rows < 1) {
     return hipErrorInvalidValue;
@@ -229,10 +238,27 @@ inline hipError_t PrefillExpertsAndMixPanel(ExpertTable table, const int* ids, c
   auto status = GroupRoutes<false, 128>(ids, slots, tiles, perm, ordinal, stream);
   if (status != hipSuccess) return status;
   if (rows > linear::kShortPass) {
-    const Experts a{table, tiles, perm, expert_out_bf16, mid_bf16, expert_out_bf16, activation, slots};
-    status = ExpertFirstLaunch(a, stream);
-    if (status != hipSuccess) return status;
-    status = SparseSecondLaunch(a, stream);
+    const uint16_t* rows_in = expert_rows_bf16 ? expert_rows_bf16 : expert_out_bf16;
+    const int bound = TileBound<128>(slots);
+    const bool batch = mid_slot_cap > 0 && slots > mid_slot_cap;
+    if (batch) {
+      if (rows_in == expert_out_bf16 || tile_step < 1 || (tile_step + 1) * 128 > mid_slot_cap)
+        return hipErrorInvalidValue;
+      for (int tb = 0; tb < bound; tb += tile_step) {
+        const int count = std::min(tile_step, bound - tb);
+        const Experts a{table, tiles, perm, rows_in, mid_bf16, expert_out_bf16, activation, slots,
+                        tb, bound, mid_slot_cap};
+        status = ExpertFirstLaunch(a, stream, count);
+        if (status != hipSuccess) return status;
+        status = SparseSecondLaunch(a, stream, count);
+        if (status != hipSuccess) return status;
+      }
+    } else {
+      const Experts a{table, tiles, perm, rows_in, mid_bf16, expert_out_bf16, activation, slots};
+      status = ExpertFirstLaunch(a, stream);
+      if (status != hipSuccess) return status;
+      status = SparseSecondLaunch(a, stream);
+    }
   } else {
     const int gblocks = (slots * (w2::kOut / 8) + 255) / 256;
     linear::GroupInput<<<gblocks, 256, 0, stream>>>(down, expert_out_bf16, perm, slots);

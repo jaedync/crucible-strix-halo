@@ -294,15 +294,15 @@ int main(int argc, char** argv) {
   ScalePacking<true>();
 #if defined(NEMOCHONK_PREFILL_16K)
   static_assert(kPromptRows == 16384);
-  static_assert(kWorkspaceBudget == (4096ULL << 20));
-  static_assert(kVisionWorkspaceBytes == (528ULL << 20) + 12288ULL * 3073ULL * 4ULL);
+  static_assert(kWorkspaceBudget == (1792ULL << 20));
+  static_assert(kVisionWorkspaceBytes == (528ULL << 20));
 #endif
-  constexpr uint64_t kExtraWs = kWorkspaceBudget - (1024ULL << 20);
+  constexpr uint64_t kExtraWs = kWorkspaceBudget - (640ULL << 20);
   constexpr uint64_t kExtraVis = kVisionWorkspaceBytes - (528ULL << 20);
-  assert(Reservation(1048576, true, false) == 68040439040ULL + kExtraWs);
-  assert(Reservation(1048576, false, false) == 60808622784ULL + kExtraWs);
-  assert(Reservation(1048576, true, true) == 71933318400ULL + kExtraWs + kExtraVis);
-  assert(Reservation(1048576, false, true) == 64701502144ULL + kExtraWs + kExtraVis);
+  assert(Reservation(1048576, true, false) == 67637785856ULL + kExtraWs);
+  assert(Reservation(1048576, false, false) == 60405969600ULL + kExtraWs);
+  assert(Reservation(1048576, true, true) == 71530665216ULL + kExtraWs + kExtraVis);
+  assert(Reservation(1048576, false, true) == 64298848960ULL + kExtraWs + kExtraVis);
   constexpr uint64_t mib = 1ULL << 20;
   constexpr uint64_t saved=32ULL*(8*24*64*128 + 10*16896)*sizeof(float);
   constexpr uint64_t packed=32ULL*262144*sizeof(float);

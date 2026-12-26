@@ -25,6 +25,34 @@ fn plugin_load_validates_vtable_and_metadata() {
 }
 
 #[test]
+fn hy4flash_host_plugin_accepts_the_pooled_layout_and_refuses_four_million_independent_tokens() {
+    let Some(path) = option_env!("CRUCIBLE_HY4FLASH_HOST_SO") else {
+        assert!(!repo_root().join("engine/ffi/hy4flash_backend.cc").exists());
+        return;
+    };
+    let root = repo_root().join("tests/hy4flash");
+    let checkpoint = root.to_str().unwrap();
+    let start = |args: &[&str], lines: Arc<Mutex<Vec<String>>>| {
+        let plugin = EnginePlugin::load(path).unwrap();
+        assert_eq!(plugin.family_name(), "hy4flash");
+        let cfg = ServeConfig::new(checkpoint, args.iter().copied());
+        PluginServeLine::start(plugin, &cfg, move |bytes| {
+            lines.lock().unwrap().push(String::from_utf8_lossy(bytes).into_owned());
+        })
+    };
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let mut serve = start(&["--streams", "16", "--ctx", "1048576", "--kv-pool-tokens", "1048576",
+        "--kv-pages-per-segment", "256", "--vision", "1", "--fit", "off", "--mtp-window", "0"], lines.clone()).unwrap();
+    serve.command(r#"{"op":"ping"}"#).unwrap();
+    serve.stop().unwrap();
+    let events = lines.lock().unwrap().join("\n");
+    assert!(events.contains(r#""arch":"hy4flash""#) && events.contains(r#""pass_rows":128"#), "{events}");
+    assert!(events.contains(r#""event":"batch_end","op":"ping""#), "{events}");
+    let result = start(&["--streams", "16", "--ctx", "262144"], Default::default());
+    assert!(result.is_err());
+}
+
+#[test]
 fn plugin_exports_only_crucible_plugin_v1_symbol() {
     let out = Command::new("nm")
         .args(["-D", "--defined-only", "--format=just-symbols", FAKE_PLUGIN_SO])

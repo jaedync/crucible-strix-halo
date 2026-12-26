@@ -33,7 +33,7 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
 # same name, which the build/%: %.hip rule would pick.
 NEMO_CONSTRAINT_TESTS := $(addprefix build/tests/nemochonk/test_,session ablation router_bias dflash2)
-NEMO_PLAIN_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,loader routed_grouped_moe kld_long trunk prompt_pass)
+NEMO_PLAIN_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,loader routed_grouped_moe kld_long trunk prompt_pass workspace_layout)
 NEMO_CPU_TESTS := $(NEMO_CONSTRAINT_TESTS) $(NEMO_PLAIN_CPU_TESTS)
 MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv build/tests/muse_glimmer/test_muse_glimmer_cpu build/tests/runtime/pass_wait_test
 CPU_BINARIES += $(MODEL_CPU_TESTS)
@@ -58,8 +58,8 @@ build/crucible: FORCE
 	$(if $(CRUCIBLE_GIT_SHA),CRUCIBLE_GIT_SHA=$(CRUCIBLE_GIT_SHA) )CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin crucible
 	cp "$${CARGO_TARGET_DIR:-rust/target}/release/crucible" $@
 
-# Per-family dynamic engine plugins for local source builds (all seven catalog families).
-PLUGIN_FAMILIES := qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer
+# Per-family dynamic engine plugins for local source builds (all eight release plugins).
+PLUGIN_FAMILIES := qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer hy4flash
 CMAKE ?= cmake
 CMAKE_GENERATOR ?= $(if $(shell command -v ninja 2>/dev/null),Ninja,Unix Makefiles)
 PLUGIN_JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1)
@@ -335,7 +335,7 @@ release-engine:
 	GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh --out build/lib --crucible-bin build/crucible
 	for f in $(PLUGIN_FAMILIES); do $(ENGINE_STAMP) end --plugin "build/lib/libcrucible_$$f.so" || exit 1; done
 	$(PYTHON) tools/release_engine.py release --server-binary build/crucible \
-	  $(foreach f,flashnext qwen4 glm5next inkling2 deepseekv41 nemochonk muse_glimmer,--$(f)-plugin build/lib/libcrucible_$(f).so) \
+	  $(foreach f,$(PLUGIN_FAMILIES),--$(f)-plugin build/lib/libcrucible_$(f).so) \
 	  --rocm-path $(ROCM_PATH) $(foreach d,$(RELEASE_LIBDIRS),--libdir $(d)) --tag $(RELEASE_TAG) --commit "$$(git rev-parse HEAD)" --out dist/release-$(RELEASE_TAG)
 
 test: test-cpu
@@ -395,6 +395,6 @@ test-gpu: engine
 	$(PYTHON) tools/gates.py $(GATE_ARGS)
 
 help:
-	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make pd-prefill: build the experimental remote prefill producer at build/pd-prefill' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: package the server and seven plugins in dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
+	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make pd-prefill: build the experimental remote prefill producer at build/pd-prefill' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: package the server and eight plugins in dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
 
 -include $(DEPFILES) build/engine/crucible.mono.d build/engine/crucible-qwen4.d
