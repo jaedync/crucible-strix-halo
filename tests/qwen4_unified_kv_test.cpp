@@ -3033,31 +3033,32 @@ static void TestFullCheckpointStoreReusesEvictedBuffers() {
   opts.cache_budget_bytes = 4 * kGdnBytes;  // 4 resident checkpoints
   QsaUnifiedKvController ctrl(slab, opts);
 
-  constexpr int kPages = 12;
-  const auto tokens = MakeTokens(100, kPages * int(kKvPageTokens));
-  CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, tokens, {}, "auto").ok);
-  ctrl.CanonicalizeCompleted(0, tokens.size());
+  // Each text has one page, so each checkpoint saves the same tokens and the oldest one leaves first.
+  constexpr int kTexts = 12;
+  const auto text = [](int i) { return MakeTokens(1000 * i, int(kKvPageTokens)); };
   std::vector<std::vector<uint8_t>> saved;
-  for (int page = 1; page <= kPages; ++page) {
-    slab.StampGdn(0, uint8_t(page));
+  for (int i = 1; i <= kTexts; ++i) {
+    CHECK(ctrl.OpenRequest(uint64_t(i), 0, uint64_t(i), kLocalTenant, text(i), {}, "auto").ok);
+    ctrl.CanonicalizeCompleted(0, kKvPageTokens);
+    slab.StampGdn(0, uint8_t(i));
     saved.push_back(slab.ReadGdn(0));
-    ctrl.SaveRecurrentCheckpointAt(0, size_t(page) * kKvPageTokens);
+    ctrl.SaveRecurrentCheckpointAt(0, kKvPageTokens);
     // Saves 1 to 4 fill the store and save 5 makes the first eviction. From save 6 the buffer is the evicted one, which
     // still has the bytes of the checkpoint that was 5 saves older.
-    CHECK(slab.last_save_target_byte == (page >= 6 ? page - 5 : 0));
+    CHECK(slab.last_save_target_byte == (i >= 6 ? i - 5 : 0));
+    ctrl.ReleaseSlot(0, kKvPageTokens, /*keep_in_cache=*/true);
   }
   CHECK(ctrl.CheckpointStoreSizeForTest() == 4 && ctrl.CheckpointLruSizeForTest() == 4);
-  ctrl.ReleaseSlot(0, tokens.size(), /*keep_in_cache=*/true);
 
-  // The reused buffers hold the state of their own page.
-  for (int page = kPages - 3; page <= kPages; ++page) {
-    auto query = std::vector<int32_t>(tokens.begin(), tokens.begin() + page * int(kKvPageTokens));
+  // The reused buffers hold the state of their own text.
+  for (int i = kTexts - 3; i <= kTexts; ++i) {
+    auto query = text(i);
     query.push_back(99999);
-    const auto hit = ctrl.OpenRequest(uint64_t(10 + page), 0, uint64_t(10 + page), kLocalTenant, query, {}, "auto",
-                                      size_t(page) * kKvPageTokens);
-    CHECK(hit.ok && hit.matched_tokens == size_t(page) * kKvPageTokens);
+    const auto hit = ctrl.OpenRequest(uint64_t(20 + i), 0, uint64_t(20 + i), kLocalTenant, query, {}, "auto",
+                                      kKvPageTokens);
+    CHECK(hit.ok && hit.matched_tokens == kKvPageTokens);
     ctrl.RestoreSlotRecurrentCheckpoint(0);
-    CHECK(slab.ReadGdn(0) == saved[size_t(page) - 1]);
+    CHECK(slab.ReadGdn(0) == saved[size_t(i) - 1]);
     ctrl.ReleaseSlot(0, hit.matched_tokens, /*keep_in_cache=*/true);
   }
   std::printf("PASS TestFullCheckpointStoreReusesEvictedBuffers\n");

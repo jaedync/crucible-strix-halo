@@ -190,8 +190,8 @@ LIFECYCLE_MUTANTS = {
     ),
     'qwen4-checkpoint-not-pinned': (
         'runtime/qwen4_kv_pool.h',
-        'if (CheckpointInUse(*oldest)) {',
-        'if (false && CheckpointInUse(*oldest)) {',
+        'if (cid == newest || CheckpointInUse(cid)) continue;',
+        'if (cid == newest) continue;',
     ),
     'qwen4-lost-checkpoint-is-silent': (
         'runtime/qwen4_kv_pool.h',
@@ -200,7 +200,7 @@ LIFECYCLE_MUTANTS = {
     ),
     'qwen4-open-loads-the-checkpoint-too': (
         'runtime/qwen4_kv_pool.h',
-        'if (best_ckpt_id != 0) TouchCheckpointLru(ckpt_lru_, ckpt_store_, best_ckpt_id);',
+        'if (best_ckpt_id != 0) TouchCheckpoint(best_ckpt_id);',
         'if (best_ckpt_id != 0) RestoreSlotRecurrentCheckpoint(slot);',
     ),
     'qwen4-release-binds-shared-blocks': (

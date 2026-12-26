@@ -615,6 +615,8 @@ Exact mode (`CRUCIBLE_EXACT=1`) preserves bit-identical prefill output:
 
 Requests with `cache_control: "bypass"` skip mid-prefill splits and save zero checkpoints.
 Resident checkpoint hits promote their LRU entries on all four paged-KV families so shared prefixes survive mid-prefill checkpoint bursts.
+On Qwen4 and Flash-Next, a full host store drops the checkpoint that costs least to lose: few saved tokens, a long time without use, or a place far before the end of its conversation.
+Thus an idle long conversation keeps its last checkpoint while another conversation works.
 When `(ctx / interval) * checkpoint_bytes` exceeds the active host checkpoint budget, the engine writes a sizing warning to stderr at startup.
 Use `--conversation-cache-mib` to size the host checkpoint budget for your prompt length and interval:
 
