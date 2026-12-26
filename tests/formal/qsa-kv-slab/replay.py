@@ -20,6 +20,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
+# The second file has a pool with room for more checkpoints than the store holds, so its traces drop checkpoints by cost.
+TRACES = (HERE / 'traces.itf.jsonl.gz', HERE / 'checkpoints.itf.jsonl.gz')
 FLAGS = ['-std=c++20', '-O2', '-g1', '-Wall', '-Wextra', '-pthread']
 SHARING = ('auto', 'refresh', 'stopped', 'bypass')  # the order of SlotSharingPolicy
 SANITIZE = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
@@ -59,6 +61,12 @@ def format_list(xs):
     return ','.join(str(x) for x in xs) if xs else '-'
 
 
+def format_checkpoints(st):
+    """The checkpoint store in the order of last use, as FormatCheckpoints of conformance.cpp gives it."""
+    entries = ((cid, st['ckptStore'][cid]) for cid in st['ckptLru'])
+    return ','.join(f"{cid}:{c['tokenPos']}:{c['before']}:{c['age']}" for cid, c in entries) or '-'
+
+
 def encode_traces(traces_path):
     lines = []
     with gzip.open(traces_path, 'rt', encoding='utf-8') as f:
@@ -85,7 +93,6 @@ def encode_traces(traces_path):
                 picks = unwrap_picks(s_obj)
                 st = unwrap(s_obj['st'])
                 cnt = count_pages(st['pages'], st['allocSegs'], pages_per_seg)
-                ckpt_cnt = len(st['ckptStore'])
 
                 # Action-specific arguments (matching Quint nondet names in step).
                 args = []
@@ -122,7 +129,7 @@ def encode_traces(traces_path):
                 exp = [
                     st['allocSegs'], st['retiringSeg'],
                     cnt['Free'], cnt['Active'], cnt['ColdCached'], cnt['Spilling'],
-                    ckpt_cnt, int(bool(st['pressureCeiling'])),
+                    format_checkpoints(st), int(bool(st['pressureCeiling'])),
                 ]
                 for sl_id in range(num_slots):
                     sl = st['slots'][sl_id]
@@ -179,8 +186,8 @@ def build(source, program, engine, sanitize=True):
     subprocess.run(cmd, check=True)
 
 
-def run(program, traces_path, scratch_dir):
-    wire = encode_traces(traces_path)
+def run(program, traces, scratch_dir):
+    wire = ''.join(encode_traces(path) for path in traces)
     return subprocess.run(
         [str(program), str(scratch_dir)],
         input=wire,
@@ -194,7 +201,7 @@ def run(program, traces_path, scratch_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--engine', type=Path, default=REPO / 'engine')
-    parser.add_argument('--traces', type=Path, default=HERE / 'traces.itf.jsonl.gz')
+    parser.add_argument('--traces', type=Path, nargs='+', default=TRACES)
     parser.add_argument('--build', type=Path, help='keep the compiled binary in this folder')
     parser.add_argument('--no-sanitize', action='store_true')
     options = parser.parse_args()

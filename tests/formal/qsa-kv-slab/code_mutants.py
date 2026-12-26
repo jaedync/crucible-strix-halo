@@ -16,7 +16,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from replay import FLAGS, HERE, REPO, build, run
+from replay import FLAGS, REPO, TRACES, build, run
 
 LIFECYCLE = ('qwen4_kv_lifecycle_test.cpp', 'mock_qsa_kv_slab.h', 'spill_test_helpers.h')
 
@@ -102,6 +102,46 @@ MUTANTS = {
         'const uint64_t cid = existing ? existing->checkpoint_id : ++next_ckpt_id_;',
         'const uint64_t cid = ++next_ckpt_id_; (void)existing;',
     ),
+    'qwen4-ckpt-remove-keeps-links': (
+        'runtime/qwen4_kv_pool.h',
+        'if (other.before == cid) other.before = it->second.before;',
+        '(void)other;',
+    ),
+    'qwen4-ckpt-remove-clears-links': (
+        'runtime/qwen4_kv_pool.h',
+        'if (other.before == cid) other.before = it->second.before;',
+        'if (other.before == cid) other.before = 0;',
+    ),
+    'qwen4-ckpt-insert-keeps-later-links': (
+        'runtime/qwen4_kv_pool.h',
+        'if (const uint64_t later = StoredCheckpointAt(child)) ckpt_store_.at(later).before = cid;',
+        'if (StoredCheckpointAt(child)) continue;',
+    ),
+    'qwen4-ckpt-relink-passes-nearest': (
+        'runtime/qwen4_kv_pool.h',
+        '        else after.push_back(child);',
+        '        after.push_back(child);',
+    ),
+    'qwen4-ckpt-insert-has-no-link': (
+        'runtime/qwen4_kv_pool.h',
+        '      before = StoredCheckpointAt(at);',
+        '      if (StoredCheckpointAt(at)) break;',
+    ),
+    'qwen4-ckpt-drop-least-recent': (
+        'runtime/qwen4_kv_pool.h',
+        'if (victim && cost >= least) continue;',
+        'if (victim) continue;',
+    ),
+    'qwen4-ckpt-cost-ignores-age': (
+        'runtime/qwen4_kv_pool.h',
+        'double(ckpt_saves_ - entry.last_use + 1);',
+        '1.0;',
+    ),
+    'qwen4-ckpt-cost-ignores-ends': (
+        'runtime/qwen4_kv_pool.h',
+        'double(kHalfCostTokens + entry.to_end) /',
+        'double(kHalfCostTokens) /',
+    ),
     'qwen4-grow-bind-before-canon': (
         'runtime/qwen4_kv_pool.h',
         '    if (written && entry.sharing == SlotSharingPolicy::Auto && prev_tokens / kKvPageTokens',
@@ -183,6 +223,12 @@ MUTANTS = {
 
 # The replay has no failing device or disk call, so the lifecycle tests look for these.
 LIFECYCLE_MUTANTS = {
+    # The prompts of the traces are short, so this change moves a cost by 6% or less there. The tests have long prompts.
+    'qwen4-ckpt-ends-pass-branch': (
+        'runtime/qwen4_kv_pool.h',
+        'if (earlier.continued != 1) break;',
+        '',
+    ),
     'retained-old-field-rule': (
         'runtime/retained_prefix.h',
         'if (window_start > committed || committed > length || length - committed > pending) return false;',
@@ -296,10 +342,10 @@ def compile_program(program, root):
     subprocess.run(['g++', *FLAGS, '-UNDEBUG', '-DQWEN4_MODEL_TARGET=1', str(source), '-o', str(root / program)], check=True)
 
 
-def run_program(program, root, traces):
+def run_program(program, root):
     if program == 'conformance':
         (root / 'scratch').mkdir()
-        return run(root / program, traces, root / 'scratch')
+        return run(root / program, TRACES, root / 'scratch')
     return subprocess.run([str(root / program)], timeout=600, check=False, capture_output=True, text=True)
 
 
@@ -324,8 +370,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX)
             programs = {name: write_tree(name, root) for name, root in roots.items()}
             list(pool.map(lambda name: compile_program(programs[name], roots[name]), roots))
-        traces = HERE / 'traces.itf.jsonl.gz'
-        results = pool.map(lambda name: run_program(programs[name], roots[name], traces), roots)
+        results = pool.map(lambda name: run_program(programs[name], roots[name]), roots)
         for name, result in zip(roots, results):
             failed = result.returncode != 0
             if name in CONTROLS and failed:

@@ -1,0 +1,82 @@
+{
+  "spec": "qsaKvSlab.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "noOverwrittenRingSlot",
+    "checkpointMatchesCommittedTokens",
+    "noUnwrittenCanonicalPage",
+    "pageConservation",
+    "refcountExact",
+    "noUseAfterFree",
+    "noLeakedPagesOrCheckpoints",
+    "treeAndEvictionSound",
+    "privatePartialTail",
+    "lifoPauseOrderValid",
+    "bindingMatchesPageTable",
+    "noRetiringAlloc",
+    "retiredSegmentCanEnd",
+    "prefillTailCutSafe",
+    "activeSlotTenantAndTreeSound",
+    "matchedCheckpointStays",
+    "checkpointLinksFollowTree",
+    "checkpointEndsExact",
+    "cheapestCheckpointLeaves",
+    "stopEndsSharing",
+    "refusedForkChangesNothing"
+  ],
+  "syncCommit": "e031e31",
+  "covers": [
+    {
+      "path": "engine/runtime/qwen4_kv_pool.h",
+      "what": "QsaUnifiedKvController: open, fork, prefill, grow and pause, release, checkpoint store, sharing policy, spill, shrink"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool.h",
+      "what": "KvPagePool: leases, reference counts, prefix tree, probation and protected eviction, relocation"
+    }
+  ],
+  "traces": {
+    "check": "traces-ckpt",
+    "out": "checkpoints.itf.jsonl.gz",
+    "n": 40,
+    "steps": 60,
+    "seed": "0x5eed",
+    "witnesses": [
+      "wCkptRemoveRelinks",
+      "wCkptInsertRelinks",
+      "wCkptDropByCost",
+      "wCkptDropSkipsUsed"
+    ]
+  },
+  "checks": [
+    {
+      "name": "traces-ckpt",
+      "why": "The traces with more checkpoints than the store holds. The pool has eight pages, and the store has the cap of the code, four. The checks of the checkpoint store are in fv.json.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"ckpt-cost\""
+        },
+        {
+          "from": "pure val CKPT_CAP_OVR = 0",
+          "to": "pure val CKPT_CAP_OVR = 4"
+        },
+        {
+          "from": "pure val PAGES_OVR = 0",
+          "to": "pure val PAGES_OVR = 8"
+        },
+        {
+          "from": "pure val MAX_OPENS_OVR = 0",
+          "to": "pure val MAX_OPENS_OVR = 14"
+        },
+        {
+          "from": "pure val TRACK_WITNESSES = false",
+          "to": "pure val TRACK_WITNESSES = true"
+        }
+      ],
+      "expect": {
+        "violates": "wCkptDropByCost"
+      }
+    }
+  ]
+}

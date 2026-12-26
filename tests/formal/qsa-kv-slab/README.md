@@ -4,13 +4,14 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** the model follows commit `d0c65b3` plus the fixes that came with this record. Checked on 2026-12-25 with Quint 0.33.1
-and TLC.
+**State:** the model follows commit `e031e31` plus the fix CK1. Checked on 2026-12-26 with Quint 0.33.1 and TLC. The first
+version followed `d0c65b3`.
 
 | File | Content |
 | --- | --- |
 | `qsaKvSlab.qnt`, `fv.json` | The model, its checks, its mutants and its source files (`covers`) |
 | `traces.itf.jsonl.gz` | 141 traces of the model: 120 random ones and 21 witnesses |
+| `checkpoints.fv.json`, `checkpoints.itf.jsonl.gz` | 44 traces with more checkpoints than the store holds: 40 random ones and 4 witnesses |
 | `replay.py`, `conformance.cpp` | The replay of the traces on the real pool, controller and slab, with ASan and UBSan |
 | `hip_host.h` | A CPU stand-in for the HIP names, so the replay can use the real `qsa_kv_slab.h` |
 | `code_mutants.py` | Changes one guard at a time in a copy of `engine/`. The replay or the lifecycle tests must find each change |
@@ -44,6 +45,9 @@ for no reason.
 | `checkpointMatchesCommittedTokens` | A checkpoint holds the state after exactly the tokens of its block |
 | `noOverwrittenRingSlot` | A checkpoint and a pass read only ring rows that no later row replaced |
 | `matchedCheckpointStays` | A checkpoint that an open matched stays until the slot writes its first own row |
+| `checkpointLinksFollowTree` | A checkpoint links to the nearest stored one before it in its text and tenant, or to none |
+| `checkpointEndsExact` | The store measures the distance from a checkpoint to the end of its text as the prefix tree gives it |
+| `cheapestCheckpointLeaves` | The checkpoint that leaves a full store costs least of the ones that no slot needs |
 | `lifoPauseOrderValid` | The newest slot pauses first. No slot pauses for one that the full pool cannot hold, and no slot ends while a pause can help |
 | `prefillTailCutSafe` | A cut of a prompt leaves a pass that the bulk kernels can take |
 | `stopEndsSharing` | After `StopSharing` no block of the slot becomes shared |
@@ -55,7 +59,8 @@ These are all safety properties. The model has no fairness rule and no temporal 
 
 Each check with the name `defect-*` sets the `FIX_` constant of one finding to `false`, so the model is the code before the
 fix. TLC then finds the defect again. The check with the fix has the same bounds and passes. The tests are in
-`tests/qwen4_kv_lifecycle_test.cpp`, and the names leave out the word `Test`. Each of them failed on `d0c65b3`.
+`tests/qwen4_kv_lifecycle_test.cpp`, and the names leave out the word `Test`. Each of them failed on `d0c65b3`, and the ones
+of CK1 failed on `e031e31`.
 
 | Finding | Before the fix | Checks | Test |
 | --- | --- | --- | --- |
@@ -70,6 +75,7 @@ fix. TLC then finds the defect again. The check with the fix has the same bounds
 | L4: release | A release uploaded the page table that it was about to drop. When the upload failed, the lease stayed | Outside the model | `ReleaseUploadsNoPageTable` |
 | L5: status counters | An appended prompt contains the earlier output, and the status counted that output twice | Outside the model | `AppendedPromptCountsItsTokensOnce` |
 | L6: slab after a release | The slab kept its page tables and the addresses of freed memory | Outside the model | Guard group 9 of the replay |
+| CK1: checkpoint before stored ones | A checkpoint that came between two stored ones got no link from the later one. The store then counted tokens twice and dropped a checkpoint that costs more than another one, for example a shared start | `defect-ckpt-late-insert`, `defect-ckpt-late-insert-drop`, `ckpt-cost` | `SharedStartSavedLateKeepsItsCheckpoint`, `ACheckpointThatComesBackGetsItsPlace`, `LinksFollowTheTreeInEachOrder` |
 
 Two more tests pass on both versions. They protect rules that a change can break:
 
@@ -96,12 +102,12 @@ tier, and an open loads its checkpoint in the same step. The fixes keep the clas
 
 - **F2 is a precondition.** `Engine::Reset` drops the pending side rows of all streams. A reset between a wide span and its
   `Truncate` would break another stream (`precondition-reset-side`). Each caller truncates in the step that ran the span
-  (`batch_spec_accept.h:68`, `generation.h:112`, `dflash_lookup_greedy.h:83`), so no reset can meet these rows. The check
+  (`batch_spec_accept.h:73`, `generation.h:112`, `dflash_lookup_greedy.h:83`), so no reset can meet these rows. The check
   `reset-side-scoped` shows that a reset of only one stream needs no precondition.
 - **F4 came earlier.** An FP32 engine read the BF16 state of a snapshot without the unpack step. `#417` fixed it before `d0c65b3`.
   `defect-gdn-bf16` keeps the event order.
 - **F6 is a rule, not a defect.** A thinking route can differ from the native route only in `think_moe_alpha_norm`. A pass can then
-  cross the end of the thought, because the router ignores the normalization at the native width (`engine.hip:1211`).
+  cross the end of the thought, because the router ignores the normalization at the native width (`engine.hip:1214`).
   `think-route` has this rule, and `mutant-native-width-uses-alpha` shows why the code needs it.
 - **F7c is open.** `PagedPrefillCut` misses two possible checkpoints: a shared prefix that ends less than 8 rows after the cursor
   leaves the bulk kernels, and an image over the last page end removes the cut. The output stays correct. A later request reuses
@@ -109,7 +115,7 @@ tier, and an open loads its checkpoint in the same step. The fixes keep the clas
 
 ## Checks and bounds
 
-All 48 checks give the result that the record expects. `traces-base` is the configuration of the traces.
+All 60 checks give the result that the record expects. `traces-base` is the configuration of the traces.
 
 | Check that passes | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
@@ -117,7 +123,9 @@ All 48 checks give the result that the record expects. `traces-base` is the conf
 | `pool` | Segments, spill, shrink, fork, failed opens: 2 slots, 2 opens, 2 decode passes, 3 prompts, 2 tenants | 140,110 | 15 |
 | `lifo-three` | Pauses: 3 slots on 3 pages, 3 opens, 2 decode passes | 68,710 | 12 |
 | `prefill-finish` | Prompt cuts and the checkpoint at the end of a turn | 24,286 | 10 |
-| `ckpt-pin` | Room for one checkpoint, 2 slots, 3 opens | 22,787 | 11 |
+| `ckpt-cost` | Room for two checkpoints, 2 slots, 4 opens, 2 texts with an equal first block | 397,805 | 13 |
+| `ckpt-cost-long` | Room for three checkpoints, 1 slot, 6 opens, the same texts | 140,125 | 19 |
+| `ckpt-pin` | Room for one checkpoint, 2 slots, 3 opens | 22,795 | 11 |
 | `faults` | A failed page read in a spill and in a shrink, and a failed free | 22,609 | 13 |
 | `ring` | Spans of 1 to 16 rows on the rings with 16 rows | 11,783 | 9 |
 | `fork` | A fork on a pool of two pages | 5,323 | 9 |
@@ -127,14 +135,20 @@ All 48 checks give the result that the record expects. `traces-base` is the conf
 | `think-route` | F6 | 250 | 9 |
 | `gdn-bf16` | F4 | 73 | 6 |
 
-The other checks are 10 `defect-*` and `precondition-*` checks, 21 mutants that TLC must catch, and 4 survivors.
+The other checks are 12 `defect-*` and `precondition-*` checks, 28 mutants that TLC must catch, and 4 survivors.
 
-The ring sizes, the page of 64 rows and the span of 16 rows are the values of the code. The pool has 2 to 4 pages, and the prompts
-have 48 to 136 tokens. Slots with equal rules are interchangeable, so an open takes the lowest free slot.
+The ring sizes, the page of 64 rows, the span of 16 rows and the 2,048 tokens of the checkpoint cost are the values of the code.
+The pool has 2 to 4 pages, and the prompts have 48 to 136 tokens. The checks of the checkpoint cost have 6 pages and prompts of 64
+to 192 tokens. The code holds at least 4 checkpoints, and these checks have room for 2 or 3. The traces of `checkpoints.fv.json`
+have room for the 4 of the code. Slots with equal rules are interchangeable, so an open takes the lowest free slot.
 
 The model leaves out these parts:
 
 - **`WaitForAdmissionSpills` and `ExtendPrompt`.** Unit tests cover them.
+- **A checkpoint that an open loads from the SSD.** It takes its place in the store with the same function as a saved one.
+  `ACheckpointThatComesBackGetsItsPlace` and `LinksFollowTheTreeInEachOrder` cover it.
+- **Rounding of the checkpoint cost.** The model compares whole numbers, and the code compares doubles. In the bounds of the model
+  both give the same order.
 - **The SSD store.** Its files and its worker thread have a record of their own (`tests/formal/state-spill`). A write here can
   complete at any later step.
 - **Pressure policy.** An expand, a spill or a shrink can start at any step. The clock and the memory limits that start them are
@@ -145,18 +159,18 @@ The model leaves out these parts:
 
 ## The replay
 
-The 141 traces have 4,499 steps, and the code agrees with the model at each step.
+The 185 traces have 7,110 steps, and the code agrees with the model at each step.
 
 After each step the replay compares the pages, the reference counts, the tree, the eviction lists, the segments, the checkpoint
-store, the lease and the sharing state of each slot, the ring rows, and the bound page table. A witness is a trace that
-reaches a rare state, for example a shrink that moves an active page, a pause in a prompt, or a promotion after a stop. Nine groups
-of direct guard checks run before the traces.
+store with the links and ages of its entries, the lease and the sharing state of each slot, the ring rows, and the bound page
+table. A witness is a trace that reaches a rare state, for example a shrink that moves an active page, a pause in a prompt, or a
+promotion after a stop. Nine groups of direct guard checks run before the traces.
 
 ## The mutants
 
-- **Model:** 21 checks change one guard as a real code mistake can. TLC finds each one. Four `survivor-*` checks remove a
+- **Model:** 28 checks change one guard as a real code mistake can. TLC finds each one. Four `survivor-*` checks remove a
   second defence and pass. The "mirrors" line of each one names the rule that comes first.
-- **Code:** `code_mutants.py` makes 47 changes in the engine, one at a time. The replay or the lifecycle tests find each one.
+- **Code:** `code_mutants.py` makes 56 changes in the engine, one at a time. The replay or the lifecycle tests find each one.
   The state check in `PopLowestFreePage` is not in the list, because no event order needs it: both callers first make sure that a
   lower segment has a free page. `survivor-pop-has-no-state-check` shows the same in the model.
 
@@ -173,8 +187,8 @@ g++ -std=c++20 -I../../.. -I../../../engine engine_rules_probe.cpp -o /tmp/probe
 g++ -std=c++20 -I../../.. -I../../../engine repro.cpp -o /tmp/repro && /tmp/repro
 ```
 
-- The line numbers in the comments of the model and in the "mirrors" lines are the ones of `d0c65b3`. Use the function names to
-  find the code of now.
+- The line numbers in the comments of the model and in the "mirrors" lines are the ones of `e031e31` plus the fix CK1. Use the
+  function names to find the code of now.
 - Run one `fv.mjs` at a time on a machine: Quint uses one local port.
 - When a file under `covers` changes, compare the change with the model, then set `syncCommit`.
-- After a change of the model, make the traces again with `fv.mjs traces fv.json`.
+- After a change of the model, make the traces again with `fv.mjs traces fv.json` and `fv.mjs traces checkpoints.fv.json`.
