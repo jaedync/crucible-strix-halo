@@ -411,7 +411,6 @@ inline void EnqueueMuseForwardSingle(
   if (taps.rows && R > taps.capacity) {
     throw std::out_of_range("muse_glimmer: DFlash tap buffer capacity exceeded");
   }
-  ws.pass_wait.Begin(R >= crucible::runtime::kLongPassMinRows);
   const int pos0 = st.pos;
   int max_depth = R - 1;
   if (tree) {
@@ -421,6 +420,7 @@ inline void EnqueueMuseForwardSingle(
   if (pos0 + max_depth >= st.max_ctx || (stage && pos0 + R > st.max_ctx)) {
     throw std::out_of_range("muse_glimmer: sequence exceeds max_ctx");
   }
+  ws.pass_wait.Begin(R >= crucible::runtime::kLongPassMinRows);
 
   const bool exact = force_exact || crucible::NumericsExact();
 
@@ -652,7 +652,6 @@ inline void EnqueueMuseForwardSlots(
   if (taps.rows && R > taps.capacity) {
     throw std::out_of_range("muse_glimmer: DFlash tap buffer capacity exceeded");
   }
-  ws.pass_wait.Begin(R >= crucible::runtime::kLongPassMinRows);
   const KvFormat fmt = slots[0]->kv_format;
   SlotMeta8 meta{};
   for (int b = 0; b < B; ++b) {
@@ -672,6 +671,7 @@ inline void EnqueueMuseForwardSlots(
     meta.swa_cap[b] = slots[size_t(b)]->swa_cap;
     meta.max_ctx[b] = slots[size_t(b)]->max_ctx;
   }
+  ws.pass_wait.Begin(false);
 
   const bool exact = force_exact || crucible::NumericsExact();
 

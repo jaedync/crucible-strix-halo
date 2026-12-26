@@ -1143,11 +1143,9 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
 
   // Dense FP32 fallback (for non-EXL3 synthetic tests).
   std::vector<int> h_ids(static_cast<size_t>(T) * static_cast<size_t>(K));
-  {
-    const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(ws.pass_wait, stream);
+  { const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(ws.pass_wait, stream);
     HIP_OK(hipMemcpyAsync(h_ids.data(), ws.topk_ids, h_ids.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
-    HIP_OK(hipStreamSynchronize(stream));
-  }
+    HIP_OK(hipStreamSynchronize(stream)); }
   float* d_routed = nullptr;
   HIP_OK(hipMalloc(&d_routed, CheckedMul3(static_cast<size_t>(T), static_cast<size_t>(K), static_cast<size_t>(H)) *
                                   sizeof(float)));
@@ -2517,7 +2515,6 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
   const bool can_use_graph = (use_dev_pos && all_moe_exl3 && (!abl.Active() || abl.stock_mask == 0));
 #endif
   hipStream_t exec_stream = can_use_graph ? (stream ? stream : ws.EnsureGraphStream()) : stream;
-  ws.pass_wait.Begin(T >= crucible::runtime::kLongPassMinRows);
 
   if (warm_mtp && pos0 > 0 && !dw.mtp_layers.empty() && !st.mtp_mla.empty()) {
     HIP_OK(hipMemcpyAsync(ws.prev_last_hidden, st.last_hidden, static_cast<size_t>(H) * sizeof(float),
@@ -2555,6 +2552,7 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
   if (!use_fp16_streams && T > ws.streams_f32_rows) {
     throw std::runtime_error("glm5_next gpu: FP32 stream rows exceed workspace capacity (set CRUCIBLE_EXACT=1 before init)");
   }
+  ws.pass_wait.Begin(T >= crucible::runtime::kLongPassMinRows);
 
   auto emit_trunk = [&](hipStream_t s) {
     if (use_fp16_streams) {
@@ -2738,8 +2736,9 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
     hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(static_cast<unsigned>(logit_rows)), dim3(256), 0, exec_stream,
                        ws.logits, logit_rows, g.vocab_size, ws.d_argmax, nullptr);
   }
-  // Sleep before pageable D2H copies so ROCr does not spin-wait on the long pass inside hipMemcpyAsync.
-  if (out_argmax || out_logits) ws.pass_wait.Sleep(exec_stream);
+  // Sleep before pageable D2H copies or warm_mtp host syncs so ROCr does not spin-wait on the long pass.
+  if (out_argmax || out_logits || (warm_mtp && !dw.mtp_layers.empty() && !st.mtp_mla.empty()))
+    ws.pass_wait.Sleep(exec_stream);
   if (out_argmax) {
     HIP_OK(hipMemcpyAsync(out_argmax->data(), ws.d_argmax, out_argmax->size() * sizeof(int), hipMemcpyDeviceToHost,
                           exec_stream));

@@ -183,7 +183,7 @@ def test_gpu_metrics_v3_0_power_rail_summary_and_formatting(tmp_path):
     assert "SoC/uncore derived (W)" in md
     assert "| 0 | 16384 | 120.5 | 120.2 | 120.2 | 86.5 | 31.8 | 2.00 | 0.00 | 0.25 | 2000 / 4000 / 1200 |" in md
 
-    # CLI `rails` subcommand round-trip on CSV + JSON output.
+    # CLI `rails` subcommand round-trip on CSV + JSON output (whole file and --windows).
     csv_path = tmp_path / "rails.csv"
     with open(csv_path, "w", newline="") as f:
         w = rp.csv.writer(f)
@@ -194,6 +194,50 @@ def test_gpu_metrics_v3_0_power_rail_summary_and_formatting(tmp_path):
     parsed = rp.json.loads(json_out.read_text())
     assert parsed["windows"][0]["soc_w_mean"] == pytest.approx(31.75)
     assert parsed["windows"][0]["cores_w_mean"] == pytest.approx(2.0)
+
+    win_log = tmp_path / "run.log"
+    win_log.write_text("WINDOW rep=0 len=16384 ms=5000.0 mono=100:150 boot=100:150\n"
+                       "WINDOW rep=1 len=16384 ms=4900.0 mono=150:250 boot=150:250\n")
+    win_json = tmp_path / "rails_win.json"
+    assert rp.main(["rails", str(csv_path), "--windows", str(win_log), "--json", str(win_json)]) == 0
+    win_parsed = rp.json.loads(win_json.read_text())
+    assert len(win_parsed["windows"]) == 2
+    assert win_parsed["windows"][0]["cores_w_mean"] == pytest.approx(2.5)
+    assert win_parsed["windows"][1]["cores_w_mean"] == pytest.approx(1.5)
+
+    # Small negative rounding residuals format as 0.00 rather than -0.00.
+    neg_zero = {"rep": 0, "len": 16384, "unaccounted_w_mean": -0.001}
+    assert "| 0.00 |" in rp.format_rails_table([neg_zero])
+
+
+def test_report_renders_power_rails_section(tmp_path, capsys):
+    win_log = tmp_path / "run.log"
+    win_log.write_text("WINDOW rep=0 len=8192 ms=4000.0 mono=10:30 boot=100:200\n")
+    tel = tmp_path / "telemetry.csv"
+    with open(tel, "w", newline="") as f:
+        w = rp.csv.writer(f)
+        w.writerow(rp.Sample._fields)
+        w.writerow(rp.Sample(
+            t=20, sclk=2800, ppt=120.0, temp=65.0, gfxclk=2800, gfx_w=42.0, cores_w=0.5,
+            fclk=1700, dram_r=55000, dram_w=26000, spl=0, fppt=10, sppt=20, thm_gfx=0,
+            socket_w=120.0, apu_w=120.0, ipu_w=0.0, dgpu_w=0.0, soc_w=77.5, socclk=1240, uclk=1000,
+        ))
+    trace_dir = tmp_path / "trace"
+    trace_dir.mkdir()
+    (trace_dir / "run.log").write_text("WINDOW rep=0 len=8192 ms=4000.0 mono=10:30 boot=100:200\n")
+    (trace_dir / "kernel_trace.csv").write_text(
+        "Kernel_Name,Grid_Size_X,Grid_Size_Y,Grid_Size_Z,Workgroup_Size_X,Workgroup_Size_Y,Workgroup_Size_Z,"
+        "Start_Timestamp,End_Timestamp,Dispatch_Id\n"
+        "void foo::Bar(int),256,1,1,256,1,1,110,190,1\n"
+    )
+    out_json = tmp_path / "report.json"
+    assert rp.main(["report", "--windows", str(win_log), "--telemetry", str(tel),
+                    "--trace", str(trace_dir), "--json", str(out_json)]) == 0
+    stdout = capsys.readouterr().out
+    assert "## Power rails (gpu_metrics_v3_0)" in stdout
+    assert "| 0 | 8192 | 120.0 | 120.0 | 120.0 | 42.0 | 77.5 | 0.50 | 0.00 | 0.00 | 1700 / 1000 / 1240 |" in stdout
+    rep_data = rp.json.loads(out_json.read_text())
+    assert rep_data["windows"][0]["soc_w_mean"] == pytest.approx(77.5)
 
 
 def test_telemetry_file_round_trip(tmp_path):

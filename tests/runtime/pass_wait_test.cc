@@ -273,6 +273,38 @@ void TestStateMachineFuzz() {
   }
 }
 
+void TestNonThrowingCreateFailureDoesNotCascade() {
+  // Simulates FatalMode::kRecord where event creation records an error and returns without throwing.
+  struct NullHandleEvent {
+    int create_attempts = 0;
+    int record_calls = 0;
+    int ready_calls = 0;
+    bool handle_valid = false;
+
+    void Record() { RecordOn(0); }
+    void RecordOn(int) {
+      if (!handle_valid) {
+        ++create_attempts;
+        if (!handle_valid) return;
+      }
+      ++record_calls;
+    }
+    bool Ready() {
+      ++ready_calls;
+      if (!handle_valid) return true;
+      return true;
+    }
+  };
+
+  PassWait<NullHandleEvent> wait;
+  wait.Begin(true);
+  assert(wait.Sleep(1) == 0);
+  assert(!wait.Pending());
+  assert(wait.GetEvent().create_attempts == 1);
+  assert(wait.GetEvent().record_calls == 0);
+  assert(wait.GetEvent().ready_calls == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -284,6 +316,7 @@ int main() {
   TestErrorDuringRecordOrReadyClearsPending();
   TestMoveSemantics();
   TestStateMachineFuzz();
+  TestNonThrowingCreateFailureDoesNotCascade();
   std::puts("pass_wait_test: PASS");
   return 0;
 }

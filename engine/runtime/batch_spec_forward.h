@@ -112,6 +112,7 @@
   float DraftPrior() const { return draft_chain_.Prior(kDraftNextPrior); }
   std::vector<DraftChoice> MtpSpans(const std::vector<MtpSpan>& spans) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (!batch_streams_.empty() || VerificationSpansActive()) throw std::invalid_argument("nested MTP pass");
     if (spans.empty() || spans.size() > size_t(kMaxStreams))
       throw std::invalid_argument("an MTP pass holds one to sixteen spans");

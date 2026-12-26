@@ -104,7 +104,8 @@ class PassWait {
 
 #ifdef __HIPCC__
 // Default HIP error policy using crucible::HipFailed and crucible::HipCleanupFailed (engine/runtime/fatal.h,
-// matching the HIP_OK and HIP_OK_CLEANUP contract across all plugins).
+// matching the HIP_OK and HIP_OK_CLEANUP contract across all plugins). Under __HIPCC__, hipcc pre-includes
+// <hip/hip_runtime.h> automatically; omitting an explicit <hip/...> include keeps this header a valid layout leaf.
 struct HipErrorPolicy {
   static void Check(hipError_t status, const char* file, int line, const char* expr) {
     if (status != hipSuccess) crucible::HipFailed(hipGetErrorString(status), file, line, expr);
@@ -142,10 +143,13 @@ class BasicStreamEvent {
     if (!event_) {
       ErrorPolicy::Check(hipEventCreateWithFlags(&event_, hipEventDisableTiming), __FILE__, __LINE__,
                          "hipEventCreateWithFlags(&event_, hipEventDisableTiming)");
+      // Under FatalMode::kRecord, a create failure returns without throwing; do not pass a null event handle.
+      if (!event_) return;
     }
     ErrorPolicy::Check(hipEventRecord(event_, stream), __FILE__, __LINE__, "hipEventRecord(event_, stream)");
   }
   bool Ready() const {
+    if (!event_) return true;
     const hipError_t status = hipEventQuery(event_);
     if (status == hipErrorNotReady) return false;
     ErrorPolicy::Check(status, __FILE__, __LINE__, "hipEventQuery(event_)");

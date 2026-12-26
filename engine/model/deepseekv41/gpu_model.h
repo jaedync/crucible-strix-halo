@@ -1443,7 +1443,6 @@ class DeepseekV41GpuModel {
         (plan.begin && (end_pos > prompt_tokens || (compute_logits && end_pos != prompt_tokens)))) {
       throw std::invalid_argument("deepseek_v41 gpu_model: inconsistent prefill boundary");
     }
-    pass_wait_.Begin(seqlen >= crucible::runtime::kLongPassMinRows);
     if (end_pos > st.max_seq_len || end_pos > ws_.max_seq_len) {
       throw std::out_of_range("deepseek_v41 gpu_model: sequence exceeds max_seq_len");
     }
@@ -1476,6 +1475,7 @@ class DeepseekV41GpuModel {
         throw std::out_of_range("deepseek_v41 gpu_model: token id out of vocab range");
       }
     }
+    pass_wait_.Begin(seqlen >= crucible::runtime::kLongPassMinRows);
 
     // 0. Capture pre-verify rollback snapshots before mutating any state.
     if (rb != nullptr) {
@@ -1548,6 +1548,7 @@ class DeepseekV41GpuModel {
         drain_guard.pending = true;
         HIP_OK(hipMemcpyAsync(ws_.engram_emb, host_emb, bytes, hipMemcpyHostToDevice, stream));
       } else {
+        const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(pass_wait_, stream);
         HIP_OK(hipMemcpyWithStream(ws_.engram_emb, host_emb, bytes, hipMemcpyHostToDevice, stream));
       }
     };
@@ -1994,6 +1995,7 @@ class DeepseekV41GpuModel {
           drain_guard.pending = true;
           HIP_OK(hipMemcpyAsync(ws_.engram_emb, host_emb, bytes, hipMemcpyHostToDevice, stream));
         } else {
+          const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(pass_wait_, stream);
           HIP_OK(hipMemcpyWithStream(ws_.engram_emb, host_emb, bytes, hipMemcpyHostToDevice, stream));
         }
         gpu_detail::RunDeviceLinear(dl.engram.wkv, ws_.engram_emb, total_rows, /*round_bf16=*/true, exact_mode,
@@ -2141,6 +2143,7 @@ class DeepseekV41GpuModel {
       }
       return;
     }
+    pass_wait_.Begin(false);
     const DeepseekV41Geometry& g = w_->cfg.geom;
     const int H = g.hidden_size;
     const int HC = g.hc_mult;
@@ -3582,6 +3585,7 @@ class DeepseekV41GpuModel {
         gpu_detail::CheckLaunch("BatchedCompStep");
       }
       if (total_new_groups > 0) {
+        const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(pass_wait_, stream);
         HIP_OK(hipMemcpyWithStream(ws_.d_comp_positions, comp_positions.data(),
                                    static_cast<size_t>(total_new_groups) * sizeof(int), hipMemcpyHostToDevice, stream));
       }
@@ -3658,8 +3662,11 @@ class DeepseekV41GpuModel {
         comp_lens[static_cast<size_t>(row_off[b] + t)] = (start_pos[b] + t + 1) / ratio;
       }
     }
-    HIP_OK(hipMemcpyWithStream(ws_.d_comp_lens, comp_lens.data(), static_cast<size_t>(total_rows) * sizeof(int),
-                               hipMemcpyHostToDevice, stream));
+    {
+      const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(pass_wait_, stream);
+      HIP_OK(hipMemcpyWithStream(ws_.d_comp_lens, comp_lens.data(), static_cast<size_t>(total_rows) * sizeof(int),
+                                 hipMemcpyHostToDevice, stream));
+    }
 
     // 3. Per-slot zero-waste scoring & radix top-K (exact match to solo C=1 on every slot's own end_comp).
     const float w_scale = (1.0f / std::sqrt(static_cast<float>(IHD))) * (1.0f / std::sqrt(static_cast<float>(INH)));

@@ -82,7 +82,7 @@ def parse_metrics(raw):
       128: average_dgpu_power (u32, mW), 132: average_all_core_power (u32, mW)
       174: average_gfxclk_frequency (u16), 176: average_socclk_frequency (u16),
       182: average_fclk_frequency (u16), 186: average_uclk_frequency (u16)
-      232: time_l3/spl, fppt, sppt, thm_core, thm_gfx (5 x u32)
+      232: throttle_residency_spl, fppt, sppt, thm_core, thm_gfx (5 x u32)
     gpu_metrics_v3_0 has no dedicated average_soc_power register (unlike v2_x); soc_w derives the APU SoC/uncore
     residual (VDDCR_SOC: MALL, Infinity Fabric, LPDDR5X PHY, and I/O) as apu_w - (gfx_w + cores_w + ipu_w) when
     average_apu_power > 0.
@@ -500,7 +500,7 @@ def format_rails_table(window_summaries):
         val = s.get(k)
         if val is None:
             return "-"
-        if abs(val) < 1e-9:
+        if abs(val) < 0.5 * 10 ** -p:
             val = 0.0
         return f"{val:.{p}f}"
     rows = []

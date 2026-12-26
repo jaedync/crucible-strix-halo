@@ -1081,6 +1081,7 @@ class Engine {
   std::vector<DraftChoice> MtpChainGpu(const float* stacks, const int* tokens, int rc, int mpos, int steps,
                                        bool full_head = false) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (steps < 1 || steps > kMaxRows || rc < 1 || rc > kMaxRows) {
       std::fprintf(stderr, "invalid MTP chain parameters\n");
       std::exit(2);

@@ -862,7 +862,6 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   const bool pass_ablated = abl_y_ != nullptr && (!abl_request_ || StreamAblated(ActiveStream()));
   const bool h_fp16 = CanUseFp16PrefillH(R, pass_ablated);
   InPrefillScope prefill_scope(in_prefill_, true, pf_pass_h_fp16_, h_fp16);
-  pass_wait_.Begin(R >= crucible::runtime::kLongPassMinRows);
   SettlePleSide();
   EnsureGdnFp32(*sequence_);
   if (!ContextRowsFit((int)Length(),R,sequence_->EffectiveCapacity(ActivePassLoop()),pf_room_rows_)) std::abort();
@@ -879,6 +878,8 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   BeginPrefillJoin(R,pos0);
   sequence_->hist.insert(sequence_->hist.end(),tokens,tokens+R);
   const auto& plans=PrefillPlansFor(R,h_fp16);
+  // Arm PassWait after PrefillPlansFor so plan-cache eviction (FreePrefillPlans -> Sleep) cannot clear pending_.
+  pass_wait_.Begin(R >= crucible::runtime::kLongPassMinRows);
   if (!pf_host_tokens_) pf_host_tokens_=std::make_unique<PinnedInputBuffer<int,kMaxPrefillLaunchRows>>();
   if (!pf_host_rows_) pf_host_rows_=std::make_unique<PinnedInputBuffer<int64_t,kMaxPrefillLaunchRows*16>>();
   pf_host_tokens_->CopyTo(tok_,tokens,R);
@@ -1131,8 +1132,8 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   }
   const bool h_fp16 = CanUseFp16PrefillH(R, all_ablated);
   InPrefillScope prefill_scope(in_prefill_, true, pf_pass_h_fp16_, h_fp16);
-  pass_wait_.Begin(R >= crucible::runtime::kLongPassMinRows);
   const auto& plans = PrefillPlansFor(R, h_fp16);
+  pass_wait_.Begin(R >= crucible::runtime::kLongPassMinRows);
   if (!pf_host_tokens_) pf_host_tokens_ = std::make_unique<PinnedInputBuffer<int, kMaxPrefillLaunchRows>>();
   if (!pf_host_rows_) pf_host_rows_ = std::make_unique<PinnedInputBuffer<int64_t, kMaxPrefillLaunchRows * 16>>();
   std::vector<int> flat_tokens(static_cast<size_t>(R));
@@ -1282,7 +1283,6 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   // PrefillBlock clears abl_now_ at li >= kLayers, so MTP warm-up never writes ablation outputs.
   const bool h_fp16 = CanUseFp16PrefillH(count, false);
   InPrefillScope prefill_scope(in_prefill_, true, pf_pass_h_fp16_, h_fp16);
-  pass_wait_.Begin(count >= crucible::runtime::kLongPassMinRows);
   if (prefill_rows_<=0 || VerificationSpansActive() || !crucible::MtpBulkFits(count,pf_launch_rows_))
     return false;
   if (!ContextRowsFit(mpos,count,sequence_->mtp_capacity,pf_launch_rows_)) {
@@ -1298,6 +1298,7 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
     plan=MtpPrefillPlanFor(count);
     if (!plan) return false;
   }
+  pass_wait_.Begin(count >= crucible::runtime::kLongPassMinRows);
   if (!pf_host_tokens_) pf_host_tokens_=std::make_unique<PinnedInputBuffer<int,kMaxPrefillLaunchRows>>();
   pf_host_tokens_->CopyTo(tok_,tokens,count);
   const std::string saved_scope = profile_scope_;
