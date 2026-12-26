@@ -14,6 +14,7 @@ use super::job::SchedJob;
 use super::lines::{self, int_of, LineSink, StderrSink};
 use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::memory_fit::{self, MemoryFit};
+use super::prefill_adapt;
 use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS};
 use super::sync::{lock, Event};
 use crate::error::{ApiError, Res};
@@ -89,11 +90,14 @@ pub(super) fn interleave_event_capacity(base: usize, every: i64, layers: i64, pa
 
 fn apply_interleave_event_capacity(shared: &Shared, batch: &Batch) {
     if batch.prefill_interleave != 0 {
+        let every = match batch.adapt_floor() {
+            0 => batch.prefill_interleave,
+            _ => prefill_adapt::capacity_every(batch.prefill_interleave),
+        };
         let pass_events = batch.pass_event_budget();
         let mut cfg = shared.config_mut();
         let layers = cfg.model.layers;
-        cfg.event_capacity =
-            interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, layers, pass_events);
+        cfg.event_capacity = interleave_event_capacity(cfg.event_capacity, every, layers, pass_events);
     }
 }
 
@@ -146,10 +150,28 @@ pub struct Plan {
     pub expected_contexts: Vec<i64>,
     pub event_capacity: usize,
     pub pack_enter: usize,
+    pub prefill_adapt: i64,
 }
 
 fn binary(value: Option<i64>) -> bool {
     value.is_none_or(|v| v == 0 || v == 1)
+}
+
+fn env_setting(o: &BatchOptions, name: &str) -> String {
+    match &o.environ {
+        Some(env) => env.get(name).cloned().unwrap_or_default(),
+        None => std::env::var(name).unwrap_or_default(),
+    }
+}
+
+fn prefill_adapt_setting(o: &BatchOptions) -> SchedResult<i64> {
+    match prefill_adapt::parse_floor(&env_setting(o, prefill_adapt::ENV)) {
+        Some(rows) => Ok(rows),
+        None => {
+            let text = "CRUCIBLE_PREFILL_ADAPT is 0 or a multiple of 128 rows within 512..2048.";
+            Err(SchedError::value(text))
+        }
+    }
 }
 
 /// The checks and the option list of BatchedEngineBackend.__init__, in the Python order (ValueError texts).
@@ -206,6 +228,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !(0..=4096).contains(&o.interleave_min_rows) {
         return bad("Use interleave minimum rows within 0..4096.");
     }
+    let prefill_adapt = prefill_adapt_setting(o)?;
     // The engine reports its draft depth only after launch.
     let pass_events = super::scheduler::PASS_EVENTS;
     let event_capacity = interleave_event_capacity(32, o.prefill_interleave, MODEL_LAYERS, pass_events);
@@ -295,6 +318,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     check_lookup(o.lookup)?;
     Ok(Plan {
         engine_options: options,
+        prefill_adapt,
         expected_contexts: expected,
         event_capacity,
         pack_enter: if o.packed_op == "verify_step" { super::scheduler::PACK_ENTER } else { 3 },
@@ -637,6 +661,7 @@ impl BatchedEngineBackend {
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
         batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
+        batch.prefill_adapt = plan.prefill_adapt;
         batch.interleave_min_rows = options.interleave_min_rows;
         apply_interleave_event_capacity(&shared, &batch);
         batch.state_disk = check.state_disk;

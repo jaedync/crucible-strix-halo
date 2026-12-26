@@ -603,7 +603,7 @@ class NemoSession final : public ffi::SessionBackend {
     // Choose chunk size before part() so a decoder finishing inside VerifyStep
     // cannot desynchronize NemoSession and NemoServe on this chunk.
     const bool contended = !decoders.empty() || HasActiveDecoder(id);
-    const int chunk_rows = Info().PrefillChunkRows(contended, !decoders.empty());
+    const int chunk_rows = Info().PrefillChunkRows(contended, !decoders.empty(), InterleaveRows());
     if (!decoders.empty()) {
       Check(every>0 && part, "interleaved prefill needs a callback and interval");
       const int end = std::min(s.cursor + chunk_rows, int(s.request.ids.size()));

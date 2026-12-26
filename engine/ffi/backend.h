@@ -105,9 +105,11 @@ struct SessionInfo {
 
   // Both the session and its protocol cursor must use the contention state before verification.
   // Contended chunks without active layer-boundary interleave stay capped at 512 rows.
-  int PrefillChunkRows(bool contended, bool interleaved) const {
+  // `requested` is the scheduler's row count for an interleaved chunk (0: the engine grid).
+  int PrefillChunkRows(bool contended, bool interleaved, int requested = 0) const {
     if (!contended) return full_pass_rows ? full_pass_rows : pass_rows;
-    return interleaved ? pass_rows : std::min(pass_rows, 512);
+    if (!interleaved) return std::min(pass_rows, 512);
+    return requested > 0 ? std::min(pass_rows, requested) : pass_rows;
   }
   int PrefillChunkRows(bool contended) const { return PrefillChunkRows(contended, true); }
 };
@@ -181,6 +183,19 @@ class SessionBackend {
   // as cached.
   virtual Events OpenFork(uint64_t id, const OpenRequest& request, uint64_t /*donor*/) { return Open(id, request); }
   virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
+  // Row count of an interleaved Prefill (0: the engine grid), set only while an InterleaveRowsScope lives.
+  // An engine that ignores it must reject `rows`.
+  class InterleaveRowsScope {
+   public:
+    InterleaveRowsScope(SessionBackend& session, int rows) : session_(session) { session_.interleave_rows_ = rows; }
+    ~InterleaveRowsScope() { session_.interleave_rows_ = 0; }
+    InterleaveRowsScope(const InterleaveRowsScope&) = delete;
+    InterleaveRowsScope& operator=(const InterleaveRowsScope&) = delete;
+
+   private:
+    SessionBackend& session_;
+  };
+  int InterleaveRows() const { return interleave_rows_; }
   // Multi-slot short-prefill batch; default falls back to sequential single-slot Prefill calls.
   virtual Events PrefillBatch(const std::vector<uint64_t>& ids) {
     Events all;
@@ -214,6 +229,9 @@ class SessionBackend {
   virtual std::string KvPoolReleaseJson(uint32_t /*target_segments*/) { return {}; }
   // Optional periodic maintenance hook (idle segment contraction, async spill completion drain).
   virtual void TickMaintenance() {}
+
+ private:
+  int interleave_rows_ = 0;
 };
 
 class EngineBackend {

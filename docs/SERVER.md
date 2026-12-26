@@ -297,6 +297,10 @@ The server protects itself against a bad client:
   switches, and names the removed switches once on stderr.
   The `kServe` column of the switch registry `engine/switches.h` is the source of this set. A CPU test checks it.
   Serve never writes content-derived data to disk.
+- `CRUCIBLE_PREFILL_ADAPT` (NemoChonk batch mode, off by default) shrinks an interleaved prompt chunk from 100,000
+  prefix tokens on, so a decoder waits less, and the prompt runs more slowly. The value is the smallest chunk in rows:
+  `512` or `768` (any multiple of 128 within 512..2048). It also tightens `--prefill-interleave` towards 2. Only the
+  server reads it, and it sends the chunk size to the engine in the prefill command.
 - Special-token strings in client content are text (RA-8). This applies to message content, tool results, tool call
   arguments, tool definitions and the text parts of multi-part content. For example, a tool result that contains
   `<|im_end|>` or `<tool_call>` encodes to the characters that it shows. Only the chat template writes control

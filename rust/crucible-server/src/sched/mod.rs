@@ -23,6 +23,7 @@ pub mod link;
 pub mod memory_fit;
 pub mod payload;
 pub mod pd;
+mod prefill_adapt;
 mod prefix_admission;
 pub mod prefix_marks;
 pub mod scheduler;

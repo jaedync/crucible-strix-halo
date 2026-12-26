@@ -332,6 +332,8 @@ pub struct Batch {
     pub packed: bool,
     pub packed_op: String,
     pub prefill_interleave: i64,
+    /// Smallest adaptive contended chunk in rows (`CRUCIBLE_PREFILL_ADAPT`). 0 is off.
+    pub prefill_adapt: i64,
     pub interleave_min_rows: i64,
     pub encoder_slice_seconds: f64,
     pub spec_span: usize,
@@ -418,6 +420,7 @@ impl Batch {
             packed: false,
             packed_op: "verify_step".into(),
             prefill_interleave: 0,
+            prefill_adapt: 0,
             interleave_min_rows: INTERLEAVE_MIN_ROWS,
             encoder_slice_seconds: ENCODER_SLICE_SECONDS,
             spec_span: PASS_ROWS as usize,

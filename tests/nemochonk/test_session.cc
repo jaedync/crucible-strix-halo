@@ -989,6 +989,9 @@ void CheckUncontendedMultiSlotPrefill() {
   NemoSession session(model,8192,true,0,true,4);
   const auto info = session.Info();
   assert(info.PrefillChunkRows(false)==4096 && info.PrefillChunkRows(true)==512);
+  // The scheduler's row count applies only to an interleaved chunk, and never grows it.
+  assert(info.PrefillChunkRows(true,true,512)==512 && info.PrefillChunkRows(true,true,8192)==info.pass_rows);
+  assert(info.PrefillChunkRows(true,false,768)==512 && info.PrefillChunkRows(false,false,768)==4096);
   const SessionInfo exact{4,8192,256};
   assert(exact.PrefillChunkRows(false)==256 && exact.PrefillChunkRows(true)==256);
   // 1. No active decoders: a multi-slot session must advance by full PassRows() chunks.

@@ -4385,3 +4385,38 @@ fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(32))).is_ok());
     assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(33))).is_err());
 }
+
+#[test]
+fn nano_prefill_adapt_is_opt_in_and_sends_the_chunk_rows() {
+    for (setting, arch_is_nano, every, rows) in
+        [(0, true, 8, None), (512, true, 2, Some(512)), (768, true, 2, Some(768)), (512, false, 8, None)]
+    {
+        let mut s = scripted();
+        if arch_is_nano {
+            s.batch.shared.config_mut().model.arch = "nemochonk".into();
+        }
+        s.batch.model_layers = 72;
+        s.batch.prefill_rows = Some(2048);
+        s.batch.prefill_interleave = 8;
+        s.batch.interleave_min_rows = 256;
+        s.batch.prefill_adapt = setting;
+        let decoder = job_with(d(r#"{"ids":[1],"max_tokens":64}"#), 4096);
+        let prefiller = job_with(d(&format!(r#"{{"ids":{},"max_tokens":8}}"#, range_ids(4096))), 4096);
+        let mut ready = live(decoder);
+        ready.ready = true;
+        s.batch.active.insert(2, ready);
+        let mut long = live(prefiller);
+        // A prefix past the adaptive start, with prompt left to run.
+        long.prefilled = 400_000;
+        long.resumed_prompt_len = Some(500_000);
+        s.batch.active.insert(3, long);
+        assert_eq!(s.batch.adapt_floor(), if arch_is_nano { setting } else { 0 });
+        s.link.push([v(r#"{"event":"batch_end","op":"prefill","cursor":400512}"#)]);
+        s.batch.prefill(3).unwrap();
+        let sent = lock(&s.link.sent);
+        let command = v(sent.last().unwrap());
+        let command = command.as_dict().unwrap();
+        assert_eq!(int_of(command.get("every")), Some(every), "setting={setting} nano={arch_is_nano}");
+        assert_eq!(command.get("rows").and_then(|r| int_of(Some(r))), rows, "setting={setting} nano={arch_is_nano}");
+    }
+}

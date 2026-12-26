@@ -299,6 +299,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
 struct CommandLine : BatchEnvelope {
   CommandLine() { op = "invalid"; }
   uint64_t fork_from = 0;  // 0: an ordinary open
+  int rows = 0;            // 0: the engine grid (interleaved prefill only)
   std::optional<OpenRequest> request;
 };
 
@@ -324,6 +325,7 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
       if (!ProtocolName(op)) throw std::runtime_error("invalid operation name");
       cmd.op = std::move(op);
     } else if (k == "every") cmd.every = RequestInt(s);
+    else if (k == "rows") cmd.rows = RequestInt(s);
     else if (k == "fork_from") cmd.fork_from = s.Uint();
     else if (k == "fork_children") fork_children = s.Uint();
     else if (k == "target_segments") cmd.target_segments = ParseKvReleaseTarget(s.Uint());
@@ -353,8 +355,11 @@ void ParseCommand(std::string_view line, const EngineInfo& info, CommandLine& cm
       throw std::runtime_error("append requires a positive request_id and takes only a request");
     if (fields.contains("request")) cmd.request = ParseRequest(cmd.raw_request, info);
   } else if (cmd.op == "prefill" && !cmd.ids.empty()) {
+    auto required = fields;
+    if (required.erase("rows") && (cmd.rows < 512 || cmd.rows > 4096 || cmd.rows % 128))
+      throw std::runtime_error("interleaved prefill rows is a multiple of 128 in [512,4096]");
     if (!cmd.id || cmd.every < 1 || cmd.every > 47 || std::ranges::find(cmd.ids, cmd.id) != cmd.ids.end() ||
-        fields != std::set<std::string>{"op", "request_id", "request_ids", "every"})
+        required != std::set<std::string>{"op", "request_id", "request_ids", "every"})
       throw std::runtime_error("interleaved prefill requires its request ID, other unique decoders, and every in [1,47]");
   } else if (cmd.op == "prefill" || cmd.op == "close" || cmd.op == "spec_step") {
     if (!cmd.id || fields != std::set<std::string>{"op", "request_id"})
@@ -641,7 +646,7 @@ class NemoServe final : public ServeBackend {
     else {
       const auto& pre_slot = Active(cmd.id, true);
       const bool contended = !cmd.ids.empty() || HasActiveDecoder(cmd.id);
-      const size_t chunk_rows = layout_.PrefillChunkRows(contended, !cmd.ids.empty());
+      const size_t chunk_rows = layout_.PrefillChunkRows(contended, !cmd.ids.empty(), cmd.rows);
       const bool partial = pre_slot.prompt - pre_slot.cursor > chunk_rows;
       PartCallback part;
       std::vector<uint64_t> live_decoders = cmd.ids;
@@ -653,6 +658,7 @@ class NemoServe final : public ServeBackend {
           return it == slots_.end() || it->second.held;
         });
       };
+      const SessionBackend::InterleaveRowsScope rows_scope(*session_, cmd.rows);
       const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
       CheckSession();
       // Re-lookup slot after Prefill: an interleaved decode pass may have LIFO-paused and erased cmd.id (C1).
