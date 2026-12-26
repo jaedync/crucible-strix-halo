@@ -1,0 +1,887 @@
+// Conformance replay harness for Hy4.1-flash paged KV formal verification.
+// Replays ITF traces generated from hy41PagedKv.qnt step-by-step against the REAL C++ headers:
+//   - engine/ffi/hy4flash_paged_kv.h
+//   - engine/model/hy4flash/kv_pool_layout.h
+//   - engine/runtime/paged_kv_coordinator.h
+//   - engine/runtime/kv_segment_controller.h
+//   - engine/runtime/kv_page_pool*.h
+//   - engine/runtime/kv_spill_policy.h / kv_spill_io.h
+// Built and invoked by replay.py and code_mutants.py (CPU-only, ASan+UBSan).
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Include real headers via -I <engine> so code_mutants.py can substitute a mutated copy of engine/.
+#define private public
+#define protected public
+#include <ffi/hy4flash_paged_kv.h>
+#include <model/hy4flash/arena_plan.h>
+#include <model/hy4flash/kv_pool_layout.h>
+#include <runtime/prefill_checkpoints.h>
+#undef protected
+#undef private
+
+namespace {
+namespace hy = crucible::hy4flash;
+namespace hf = crucible::ffi::hy4flash;
+namespace fs = std::filesystem;
+using namespace crucible;
+using Bytes = std::vector<uint8_t>;
+using Ids = std::vector<int>;
+
+std::string g_where = "init";
+
+[[noreturn]] void Fail(const std::string& msg) {
+  std::cerr << "MISMATCH " << g_where << ": " << msg << "\n";
+  std::exit(1);
+}
+
+#define CONF_CHECK(cond, msg)                                                                      \
+  do {                                                                                             \
+    if (!(cond)) Fail(msg);                                                                        \
+  } while (0)
+
+template <class T>
+void ExpectEq(const char* what, const T& model, const T& code) {
+  if (model == code) return;
+  std::ostringstream os;
+  os << what << ": model=" << model << " code=" << code;
+  Fail(os.str());
+}
+
+int BlockTokenTag(int branch, int block_idx) {
+  return (branch == 1 && block_idx == 0) ? 0 : branch;
+}
+
+Ids MakeTokens(int branch, int img_mode, size_t count) {
+  Ids out(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (img_mode > 0 && i >= 60 && i < 65) {
+      out[i] = hy::kImage;
+    } else {
+      const int tag = BlockTokenTag(branch, int(i / kKvPageTokens));
+      out[i] = (tag + 1) * 1000 + int(i % kKvPageTokens);
+    }
+  }
+  return out;
+}
+
+std::vector<ImageSpanDesc> MakeImages(int img_mode, size_t prompt_len) {
+  if (img_mode == 0 || prompt_len < 65) return {};
+  BlockDigest d{};
+  d[0] = uint8_t(img_mode);
+  return {ImageSpanDesc{60, 65, 64, 64, d}};
+}
+
+StateTenant MakeBaseTenant(int base_tenant) {
+  StateTenant t = kLocalTenant;
+  if (base_tenant != 0) t[0] ^= uint8_t(base_tenant * 37);
+  return t;
+}
+
+std::string_view MakePolicy(int policy) {
+  return policy == 0 ? "fast" : "alt";
+}
+
+std::string FormatIntList(std::span<const int32_t> xs) {
+  if (xs.empty()) return "-";
+  std::ostringstream os;
+  for (size_t i = 0; i < xs.size(); ++i) {
+    if (i) os << ',';
+    os << xs[i];
+  }
+  return os.str();
+}
+
+// Host transport exercising the real Hy4FlashPagedStorage plane/slot/table logic on CPU.
+struct ConfStorage final : hf::Hy4FlashPagedStorage {
+  explicit ConfStorage(const hf::Hy4FlashPagedKvOptions& opts)
+      : Hy4FlashPagedStorage(opts), stage(Geom().page_payload_bytes) {
+    InitTables(&tables, stage.data());
+    Allocate(hy::kHy4FlashKvOverflowSeg, opts.max_slots);
+    for (uint32_t i = 0; i < opts.initial_segments; ++i) {
+      CONF_CHECK(TryAllocateSegment(i), "initial segment allocation failed");
+    }
+  }
+  bool TryAllocateSegment(uint32_t id) override {
+    if (oom_expand || id >= hy::kHy4FlashKvMaxSegments || HasSegment(id)) return false;
+    Allocate(id, PagesPerSegment());
+    return true;
+  }
+  void FreeSegment(uint32_t id) override {
+    CONF_CHECK(synced, "FreeSegment called before Synchronize");
+    synced = false;
+    if (fail_next_free) {
+      fail_next_free = false;
+      throw std::runtime_error("injected free failure");
+    }
+    CONF_CHECK(id < hy::kHy4FlashKvMaxSegments && HasSegment(id), "FreeSegment on absent segment");
+    SetSegment(id, nullptr);
+    Bytes{}.swap(memory.at(id));
+  }
+  void Synchronize() override { synced = true; }
+
+  // Write a deterministic 8-byte row signature into source 0 KV row of physical GPU page.
+  void StampRow(int32_t gpu_page_id, int row_in_page, uint64_t sig) {
+    const uint32_t seg = hy::Hy4FlashGpuSegment(uint32_t(gpu_page_id));
+    const uint32_t local = hy::Hy4FlashLocalPage(uint32_t(gpu_page_id));
+    uint8_t* ptr = tables.kv[0][seg] + Geom().KvOffset(local, uint32_t(row_in_page));
+    std::memcpy(ptr, &sig, sizeof(sig));
+  }
+  uint64_t ReadRowSig(int32_t gpu_page_id, int row_in_page) const {
+    const uint32_t seg = hy::Hy4FlashGpuSegment(uint32_t(gpu_page_id));
+    const uint32_t local = hy::Hy4FlashLocalPage(uint32_t(gpu_page_id));
+    const uint8_t* ptr = tables.kv[0][seg] + Geom().KvOffset(local, uint32_t(row_in_page));
+    uint64_t sig = 0;
+    std::memcpy(&sig, ptr, sizeof(sig));
+    return sig;
+  }
+
+  hy::Hy4FlashKvSegTables tables{};
+  bool oom_expand = false;
+  bool fail_restore = false;
+  bool fail_extract = false;
+  bool fail_page_upload = false;
+  bool fail_table_upload = false;
+  bool fail_next_free = false;
+  bool synced = false;
+
+ private:
+  void Allocate(uint32_t id, uint32_t pages) {
+    memory.at(id).resize(Geom().SegmentAllocBytes(pages));
+    SetSegment(id, memory.at(id).data());
+  }
+  void CopyPlane(void* dst, size_t dp, const void* src, size_t sp, size_t width) override {
+    for (int s = 0; s < hy::kSparseLayers; ++s) {
+      std::memcpy(static_cast<uint8_t*>(dst) + s * dp, static_cast<const uint8_t*>(src) + s * sp, width);
+    }
+  }
+  void Download(void* dst, const void* src, size_t n) override {
+    if (fail_extract && n == Geom().page_payload_bytes) {
+      fail_extract = false;
+      throw std::runtime_error("injected extract failure");
+    }
+    std::memcpy(dst, src, n);
+  }
+  void Upload(void* dst, const void* src, size_t n) override {
+    if (fail_restore && n == hy::kSwaRingBytes) {
+      fail_restore = false;
+      throw std::runtime_error("injected restore failure");
+    }
+    if (fail_table_upload && dst == &tables) {
+      fail_table_upload = false;
+      throw std::runtime_error("injected table upload failure");
+    }
+    if (fail_page_upload && dst != &tables && dst != stage.data()) {
+      fail_page_upload = false;
+      throw std::runtime_error("injected page upload failure");
+    }
+    std::memcpy(dst, src, n);
+  }
+  Bytes stage;
+  std::array<Bytes, hy::kHy4FlashKvTableSlots> memory;
+};
+
+struct ConfSlot {
+  ConfSlot(ConfStorage& storage, int id) : bytes(hy::PlanHy4Slot(false).bytes) {
+    const auto plan = hy::PlanHy4Slot(false);
+    device.swa = reinterpret_cast<hy::Hy4KvRow*>(bytes.data() + plan.swa);
+    device.tails = reinterpret_cast<hy::Hy4GroupTail*>(bytes.data() + plan.tails);
+    device.page_ids = reinterpret_cast<int32_t*>(bytes.data() + plan.page_ids);
+    device.rotary = &device_rotary;
+    device.pos_dev = &position;
+    storage.AttachSlot(id, device, history, rotary);
+  }
+  void CommitHost(std::span<const int> ids, uint64_t stamp) {
+    history = {};
+    for (int tok : ids) history.Advance(tok);
+    rotary = {{int(ids.size()), int(ids.size()), int(ids.size())}, int(ids.size())};
+    std::memcpy(device.swa, &stamp, sizeof(stamp));
+  }
+  uint64_t ReadStamp() const {
+    uint64_t v = 0;
+    std::memcpy(&v, device.swa, sizeof(v));
+    return v;
+  }
+  Bytes bytes;
+  int32_t position = -1;
+  hy::Hy4DeviceSlot device;
+  hy::Hy4EngramHistory history;
+  hy::Hy4RotaryState rotary{}, device_rotary{};
+};
+
+uint64_t RowSignature(const StateTenant& eff, int branch, int img_mode, size_t pos) {
+  uint64_t h = 0;
+  std::memcpy(&h, eff.data(), sizeof(h));
+  const int tag = BlockTokenTag(branch, int(pos / kKvPageTokens));
+  return h ^ (uint64_t(tag + 1) * 0x9e3779b97f4a7c15ULL) ^ (uint64_t(img_mode + 1) << 40) ^ uint64_t(pos);
+}
+
+void ToggleFileByte(const fs::path& path) {
+  std::fstream io(path, std::ios::in | std::ios::out | std::ios::binary);
+  io.seekg(4096);
+  char b = 0;
+  CONF_CHECK(bool(io.get(b)), "failed to read disk file for corruption");
+  io.seekp(4096);
+  CONF_CHECK(bool(io.put(char(b ^ 0x5a))), "failed to write disk file for corruption");
+}
+
+// Direct C++ guard probes (covering exact_mode cross-manager identity, H1/H2/H3/H3b, corrupt SSD,
+// and image-straddling boundaries) that run before the ITF traces.
+void RunDirectGuardChecks(const fs::path& scratch_root) {
+  g_where = "direct-guards";
+  const fs::path dir = scratch_root / "direct_guards";
+  fs::create_directories(dir);
+
+  // Guard 1: BindSlotPages atomicity (H3) and SetSegment atomicity (H3b).
+  {
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 2;
+    o.pages_per_segment = 2;
+    o.initial_segments = o.max_segments = 2;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    ConfStorage store(o);
+    ConfSlot s0(store, 0);
+    bool threw = false;
+    try {
+      store.BindSlotPages(0, std::array<int32_t, 2>{0, 999});
+    } catch (const std::out_of_range&) {
+      threw = true;
+    }
+    CONF_CHECK(threw, "guard1: invalid page ID did not throw");
+    store.BindSlotPages(0, std::array<int32_t, 1>{0});
+    ExpectEq("guard1.dev_page0_after_bad_id", int32_t(0), s0.device.page_ids[0]);
+
+    store.BindSlotPages(0, std::array<int32_t, 1>{2});
+    store.fail_page_upload = true;
+    threw = false;
+    try {
+      store.BindSlotPages(0, std::array<int32_t, 1>{0});
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CONF_CHECK(threw, "guard1: page upload fault did not throw");
+    ExpectEq("guard1.dev_page0_still_old", int32_t(1 << 10), s0.device.page_ids[0]);
+    store.BindSlotPages(0, std::array<int32_t, 1>{0});
+    ExpectEq("guard1.dev_page0_repaired", int32_t(0), s0.device.page_ids[0]);
+
+    store.Synchronize();
+    store.fail_table_upload = true;
+    threw = false;
+    try {
+      store.FreeSegment(1);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CONF_CHECK(threw && store.HasSegment(1), "guard1: failed SetSegment broke HasSegment");
+    store.Synchronize();
+    store.FreeSegment(1);
+    CONF_CHECK(!store.HasSegment(1), "guard1: FreeSegment retry failed");
+  }
+
+  // Guard 2: LIFO max-pool ceiling check (H2).
+  {
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 2;
+    o.pages_per_segment = 4;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    ConfStorage store(o);
+    ConfSlot s0(store, 0), s1(store, 1);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    CONF_CHECK(m.OpenSequence(0, 1, 1, kLocalTenant, "", MakeTokens(0, 0, 192)).admitted, "guard2 open 1");
+    CONF_CHECK(m.OpenSequence(1, 2, 2, kLocalTenant, "", MakeTokens(1, 0, 64)).admitted, "guard2 open 2");
+    std::vector<uint64_t> paused;
+    const auto cb = [&](uint64_t v) { paused.push_back(v); };
+    ExpectEq("guard2.ensure_ceiling", int(PagedCommitOutcome::SingleSessionCeiling),
+             int(m.EnsureCapacityForStep(1, 65, true, cb)));
+    CONF_CHECK(paused.empty() && m.IsSequenceActive(2), "guard2: peer paused for ungrowable slot");
+    m.ReleaseSequence(1, 2, false);
+    m.MarkWrittenTokens(1, 192);
+    m.CanonicalizeCompletedBlocks(0, 1, 3);
+    CONF_CHECK(m.Pool().ForkSequence(1, 3, ++m.last_admit_order_), "guard2 fork");
+    m.admit_order_[3] = m.last_admit_order_;
+    m.written_tokens_[3] = 192;
+    m.storage_.Attach(1, 3, m.PageSpan(3));
+    ExpectEq("guard2.grow1", int(PagedCommitOutcome::Ok),
+             int(m.CommitDecodeTokens(0, 1, Ids(1, 10), true, false, cb)));
+    ExpectEq("guard2.commit_ceiling", int(PagedCommitOutcome::SingleSessionCeiling),
+             int(m.CommitDecodeTokens(0, 1, Ids(64, 10), true, true, cb)));
+    CONF_CHECK(paused.empty() && m.IsSequenceActive(3), "guard2: commit paused peer for ungrowable slot");
+    m.ReleaseSequence(1, 3, false);
+    m.ReleaseSequence(0, 1, false);
+    m.Pool().CheckInvariants();
+  }
+
+  // Guard 3: AdmitAndBind stale-match guard after WaitForAdmissionSpills (H1) & exact_mode identity isolation.
+  {
+    const fs::path spill_dir = dir / "h1_spill";
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 3;
+    o.pages_per_segment = 4;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    o.state_dir = spill_dir.string();
+    o.state_disk_write_delay_ms = 10;
+    o.spill_identity = "hy41-conformance-v1";
+    ConfStorage store(o);
+    ConfSlot s0(store, 0), s1(store, 1);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    const Ids t1_ids = MakeTokens(0, 0, 67);
+    const auto o1 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", t1_ids);
+    CONF_CHECK(o1.admitted, "guard3 open1");
+    s0.CommitHost(std::span(t1_ids).first(66), 111);
+    m.MarkWrittenTokens(1, 66);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    CONF_CHECK(m.CaptureCheckpoint(0, 1, o1.effective_tenant, std::span(t1_ids).first(66)), "guard3 ckpt");
+    m.PauseSequence(0, 1, true);
+    const auto prom = m.OpenSequence(0, 3, 3, kLocalTenant, "fast", t1_ids);
+    CONF_CHECK(prom.admitted && prom.matched_tokens == 66, "guard3 promote");
+    m.PauseSequence(0, 3, true);
+    const StateTenant t2 = MakeBaseTenant(1);
+    const auto o2 = m.OpenSequence(0, 2, 2, t2, "fast", MakeTokens(1, 0, 192));
+    CONF_CHECK(o2.admitted, "guard3 open2");
+    m.MarkWrittenTokens(2, 192);
+    m.CanonicalizeCompletedBlocks(0, 2, 3);
+    m.PauseSequence(0, 2, true);
+    ExpectEq("guard3.spill_3", uint32_t(3), m.SpillColdPages(3));
+    SequenceRequest queued;
+    queued.request_id = 50;
+    queued.tenant = t2;
+    queued.prompt_tokens = MakeTokens(1, 0, 128);
+    ExpectEq("guard3.queued", int(AdmitStatus::Queued), int(m.Admission().Submit(queued, m.NowClock()).status));
+    const auto reopen = m.OpenSequence(1, 10, 10, kLocalTenant, "fast", t1_ids);
+    CONF_CHECK(reopen.admitted, "guard3 reopen: " + reopen.error);
+    ExpectEq("guard3.stale_match_cleared", size_t(0), reopen.matched_tokens);
+    ExpectEq("guard3.written_zero", size_t(0), m.WrittenTokens(10));
+    m.ReleaseSequence(1, 10, false);
+    if (m.Pool().HasSequence(50)) m.Pool().ReleaseSequence(50, false);
+    m.FlushSpills();
+    m.Pool().CheckInvariants();
+  }
+
+  // Guard 4: exact_mode mid-prompt/written-tokens/bypass/refresh guards and exact spill_identity isolation.
+  {
+    const fs::path exact_dir = dir / "exact_spill";
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 1;
+    o.pages_per_segment = 8;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    o.tier = hy::Hy4KvTier::kBf16;
+    o.compact_index = false;
+    o.exact_mode = true;
+    o.state_dir = exact_dir.string();
+    o.spill_identity = "hy41-exact-v1";
+    ConfStorage store(o);
+    ConfSlot s0(store, 0);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    const Ids ids = MakeTokens(0, 0, 128);
+    // Bypass opens must use distinct ephemeral tenants, never PolicyTenant.
+    const auto b1 = m.OpenSequence(0, 90, 90, kLocalTenant, "fast", ids, {}, "bypass");
+    CONF_CHECK(b1.admitted, "guard4 bypass1");
+    m.ReleaseSequence(0, 90, false);
+    const auto b2 = m.OpenSequence(0, 91, 91, kLocalTenant, "fast", ids, {}, "bypass");
+    CONF_CHECK(b2.admitted && b2.effective_tenant != b1.effective_tenant, "guard4: bypass reused tenant");
+    m.ReleaseSequence(0, 91, false);
+    const auto o1 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", ids);
+    CONF_CHECK(o1.admitted && o1.effective_tenant != b1.effective_tenant, "guard4: bypass matched policy tenant");
+    m.MarkWrittenTokens(1, 64);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    s0.CommitHost(std::span(ids).first(64), 222);
+    CONF_CHECK(!m.CaptureCheckpoint(0, 1, o1.effective_tenant, std::span(ids).first(64)),
+               "guard4: exact_mode allowed mid-prompt checkpoint");
+    m.MarkWrittenTokens(1, 128);
+    m.CanonicalizeCompletedBlocks(0, 1, 2);
+    s0.CommitHost(ids, 333);
+    CONF_CHECK(m.CaptureCheckpoint(0, 1, o1.effective_tenant, ids), "guard4: exact_mode full-prompt capture failed");
+    m.ReleaseSequence(0, 1, true);
+    // CaptureCheckpoint before MarkWrittenTokens on a 10-token prompt (blocks==0, n==token_count) must be refused.
+    const Ids short_ids = MakeTokens(0, 0, 10);
+    const auto o_short = m.OpenSequence(0, 93, 93, kLocalTenant, "fast", short_ids);
+    CONF_CHECK(o_short.admitted, "guard4 short open");
+    s0.CommitHost(short_ids, 223);
+    CONF_CHECK(!m.CaptureCheckpoint(0, 93, o_short.effective_tenant, short_ids),
+               "guard4: captured before MarkWrittenTokens");
+    m.ReleaseSequence(0, 93, false);
+    // cache_control="refresh" must not hit cached prefix.
+    const auto ref = m.OpenSequence(0, 92, 92, kLocalTenant, "fast", MakeTokens(0, 0, 129), {}, "refresh");
+    CONF_CHECK(ref.admitted && ref.matched_tokens == 0, "guard4: refresh hit cached prefix");
+    m.ReleaseSequence(0, 92, false);
+    m.SpillColdPages(2);
+    m.FlushSpills();
+    m.Pool().CheckInvariants();
+
+    // Non-exact manager with identical Bf16/non-compact geometry must not hit exact_mode spilled pages.
+    o.exact_mode = false;
+    ConfStorage store2(o);
+    ConfSlot s0b(store2, 0);
+    hf::Hy4FlashPagedKvManager m2(store2, o);
+    const auto o2 = m2.OpenSequence(0, 2, 2, kLocalTenant, "fast", MakeTokens(0, 0, 129));
+    CONF_CHECK(o2.admitted && o2.matched_tokens == 0 && o2.effective_tenant != o1.effective_tenant,
+               "guard4: non-exact manager matched exact_mode spill or identity");
+    m2.ReleaseSequence(0, 2, false);
+  }
+
+  // Guard 5: HostCheckpointStore budget cap (StoreGrid EvictFor floor = 4) and spill-extract failure recovery.
+  {
+    const fs::path g5_dir = dir / "guard5_spill";
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 1;
+    o.pages_per_segment = 8;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    o.cache_budget_bytes = 0;  // Uses StoreGrid floor = 4 * grid_entry_bytes_.
+    o.state_dir = g5_dir.string();
+    o.spill_identity = "hy41-guard5-v1";
+    ConfStorage store(o);
+    ConfSlot s0(store, 0);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    for (int t = 0; t < 5; ++t) {
+      const StateTenant ten = MakeBaseTenant(t + 1);
+      const Ids ids = MakeTokens(0, 0, 64);
+      const auto res = m.OpenSequence(0, uint64_t(t + 1), uint64_t(t + 1), ten, "fast", ids);
+      CONF_CHECK(res.admitted, "guard5 open");
+      s0.CommitHost(ids, uint64_t(t + 10));
+      m.MarkWrittenTokens(uint64_t(t + 1), 64);
+      m.CanonicalizeCompletedBlocks(0, uint64_t(t + 1), 1);
+      CONF_CHECK(m.CaptureCheckpoint(0, uint64_t(t + 1), res.effective_tenant, ids), "guard5 capture");
+      m.ReleaseSequence(0, uint64_t(t + 1), true);
+    }
+    CONF_CHECK(m.Checkpoints().GridCount() <= 4, "guard5: StoreGrid exceeded 4-entry floor budget");
+    store.fail_extract = true;
+    bool threw = false;
+    try {
+      (void)m.SpillColdPages(1);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CONF_CHECK(threw, "guard5: injected extract failure did not throw");
+    ExpectEq("guard5.spilling_zero_after_fail", uint32_t(0), m.Pool().Counts().spilling_pages);
+    m.Pool().CheckInvariants();
+  }
+}
+
+struct SlotShadow {
+  bool active = false;
+  uint64_t seq_id = 0;
+  StateTenant eff_tenant{};
+  int branch = 0;
+  int img_mode = 0;
+  std::string cache_ctrl = "auto";
+  Ids tokens;
+  std::vector<ImageSpanDesc> images;
+  size_t written = 0;
+};
+
+struct TraceRunner {
+  int num_slots;
+  uint32_t pages_per_seg;
+  uint32_t max_segs;
+  fs::path spill_dir;
+  hf::Hy4FlashPagedKvOptions opts;
+  std::unique_ptr<ConfStorage> storage;
+  std::vector<std::unique_ptr<ConfSlot>> slots;
+  std::unique_ptr<hf::Hy4FlashPagedKvManager> mgr;
+  std::vector<SlotShadow> sh;
+  std::map<std::array<int, 4>, PageKey> key_map;
+  uint64_t next_seq = 0;
+
+  TraceRunner(int ns, uint32_t pps, uint32_t init_s, uint32_t max_s, fs::path dir)
+      : num_slots(ns), pages_per_seg(pps), max_segs(max_s), spill_dir(std::move(dir)), sh(size_t(ns)) {
+    opts.max_slots = uint32_t(ns);
+    opts.pages_per_segment = pps;
+    opts.min_segments = 1;
+    opts.initial_segments = init_s;
+    opts.max_segments = max_s;
+    opts.reserve_bytes = 0;
+    opts.idle_shrink_seconds = 0;
+    opts.draft_enabled = false;
+    opts.cache_budget_bytes = 512ULL << 20;  // Matches model core config (unbounded for MAX_OPENS<=5; tight cap tested in Guard 5 and TLC ckpt-cap).
+    opts.state_dir = spill_dir.string();
+    opts.spill_identity = "hy41-replay-v1";
+    storage = std::make_unique<ConfStorage>(opts);
+    for (int i = 0; i < ns; ++i) slots.push_back(std::make_unique<ConfSlot>(*storage, i));
+    mgr = std::make_unique<hf::Hy4FlashPagedKvManager>(*storage, opts);
+    mgr->SetHostPressureOverrideForTest(nemochonk::HostPressureSample{95ULL << 30, 0.0, true, {}});
+  }
+
+  void RecordKeysForSlot(int slot) {
+    const auto& s = sh[size_t(slot)];
+    if (!s.active) return;
+    const size_t blocks = s.written / kKvPageTokens;
+    for (size_t b = 0; b < blocks; ++b) {
+      if (const auto key = mgr->Pool().SequenceBlockKey(s.seq_id, b)) {
+        const int model_tenant = -1;  // Mapped via exact PageKey lookup by (depth, tag, imgTag, eff_tenant)
+        (void)model_tenant;
+        const int tag = BlockTokenTag(s.branch, int(b));
+        const int img_tag = (s.img_mode > 0 && b == 0) ? s.img_mode : 0;
+        key_map[{0, int(b), tag, img_tag}] = *key;
+      }
+    }
+  }
+
+  // Record model-keyed PageKey using model's effective tenant integer so corruptDiskPage/Ckpt finds exact file.
+  std::map<std::array<int, 4>, PageKey> model_key_map;
+  void RecordModelKeys(int slot, int model_tenant) {
+    const auto& s = sh[size_t(slot)];
+    if (!s.active) return;
+    const size_t blocks = s.written / kKvPageTokens;
+    for (size_t b = 0; b < blocks; ++b) {
+      if (const auto key = mgr->Pool().SequenceBlockKey(s.seq_id, b)) {
+        const int tag = BlockTokenTag(s.branch, int(b));
+        const int img_tag = (s.img_mode > 0 && b == 0) ? s.img_mode : 0;
+        model_key_map[{model_tenant, int(b), tag, img_tag}] = *key;
+      }
+    }
+  }
+  std::vector<int> slot_model_tenant;
+
+  void CheckWrittenRows(int slot) {
+    const auto& s = sh[size_t(slot)];
+    if (!s.active) return;
+    const auto* dev_ids = slots[size_t(slot)]->device.page_ids;
+    const size_t full = s.written / kKvPageTokens;
+    for (size_t b = 0; b < full; ++b) {
+      const uint64_t expected = RowSignature(s.eff_tenant, s.branch, s.img_mode, b * kKvPageTokens);
+      const uint64_t got = storage->ReadRowSig(dev_ids[b], 0);
+      if (got != expected) {
+        Fail("KV row signature mismatch on slot " + std::to_string(slot) + " block " + std::to_string(b));
+      }
+    }
+    if (const size_t rem = s.written % kKvPageTokens; rem > 0) {
+      const uint64_t expected = RowSignature(s.eff_tenant, s.branch, s.img_mode, full * kKvPageTokens);
+      const uint64_t got = storage->ReadRowSig(dev_ids[full], 0);
+      if (got != expected) {
+        Fail("KV partial tail row signature mismatch on slot " + std::to_string(slot));
+      }
+    }
+  }
+
+  void WriteRowsRange(int slot, size_t from, size_t to) {
+    const auto& s = sh[size_t(slot)];
+    const auto* dev_ids = slots[size_t(slot)]->device.page_ids;
+    for (size_t pos = from; pos < to; ++pos) {
+      const size_t b = pos / kKvPageTokens;
+      const int r = int(pos % kKvPageTokens);
+      storage->StampRow(dev_ids[b], r, RowSignature(s.eff_tenant, s.branch, s.img_mode, pos));
+    }
+  }
+
+  void Step(const std::string& action, const std::vector<std::string>& args) {
+    if (slot_model_tenant.size() != size_t(num_slots)) slot_model_tenant.assign(size_t(num_slots), 0);
+
+    if (action == "openSeq") {
+      const int slot = std::stoi(args[0]);
+      const int branch = std::stoi(args[1]);
+      const size_t prompt_len = size_t(std::stoi(args[2]));
+      const int base_tenant = std::stoi(args[3]);
+      const int policy = std::stoi(args[4]);
+      const int img_mode = std::stoi(args[5]);
+      const int eff_img_mode = (prompt_len >= 65) ? img_mode : 0;
+      const std::string& ctrl = args[6];
+      const bool exact_mode = std::stoi(args[7]) != 0;
+      const bool allow_hit = std::stoi(args[8]) != 0;
+      const bool inject_restore_fail = std::stoi(args[9]) != 0;
+      (void)exact_mode;
+      const uint64_t seq = ++next_seq;
+      const Ids ids = MakeTokens(branch, eff_img_mode, prompt_len);
+      const auto images = MakeImages(eff_img_mode, prompt_len);
+      const StateTenant base = MakeBaseTenant(base_tenant);
+      const std::string_view pol = MakePolicy(policy);
+      const bool had_match = allow_hit && ctrl != "bypass" && ctrl != "refresh" &&
+                             (mgr->PeekMatchTokens(base, pol, ids, images, ctrl) > 0 ||
+                              (mgr->SpillStore() && !model_key_map.empty()));
+      if (inject_restore_fail && had_match) storage->fail_restore = true;
+      bool threw = false;
+      hf::Hy4FlashPagedOpenResult res;
+      try {
+        res = mgr->OpenSequence(slot, seq, seq, base, pol, ids, images, ctrl, allow_hit);
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      storage->fail_restore = false;
+      if (threw || !res.admitted) {
+        CONF_CHECK(!mgr->IsSequenceActive(seq), "failed open left sequence active");
+        sh[size_t(slot)] = {};
+      } else {
+        auto& s = sh[size_t(slot)];
+        s.active = true;
+        s.seq_id = seq;
+        s.eff_tenant = res.effective_tenant;
+        s.branch = branch;
+        s.img_mode = eff_img_mode;
+        s.cache_ctrl = ctrl;
+        s.tokens = ids;
+        s.images = images;
+        s.written = res.matched_tokens;
+        slot_model_tenant[size_t(slot)] = (ctrl == "bypass") ? -1 : (base_tenant * 4 + policy * 2);
+        if (res.matched_tokens > 0) {
+          CheckWrittenRows(slot);
+          CONF_CHECK(slots[size_t(slot)]->position == int(res.matched_tokens), "restored pos_dev mismatch");
+        }
+        RecordModelKeys(slot, slot_model_tenant[size_t(slot)]);
+      }
+    } else if (action == "prefillWrite") {
+      const int slot = std::stoi(args[0]);
+      const size_t target = size_t(std::stoi(args[1]));
+      const bool do_canon = std::stoi(args[2]) != 0;
+      auto& s = sh[size_t(slot)];
+      CONF_CHECK(s.active, "prefillWrite on inactive slot");
+      WriteRowsRange(slot, s.written, target);
+      s.written = target;
+      slots[size_t(slot)]->CommitHost(std::span(s.tokens).first(target), uint64_t(target));
+      mgr->MarkWrittenTokens(s.seq_id, target);
+      if (do_canon && s.cache_ctrl != "bypass") {
+        mgr->CanonicalizeCompletedBlocks(slot, s.seq_id, target / kKvPageTokens);
+        RecordModelKeys(slot, slot_model_tenant[size_t(slot)]);
+      }
+    } else if (action == "captureCheckpoint") {
+      const int slot = std::stoi(args[0]);
+      auto& s = sh[size_t(slot)];
+      CONF_CHECK(s.active, "captureCheckpoint on inactive slot");
+      const bool refresh = s.cache_ctrl == "refresh";
+      (void)mgr->CaptureCheckpoint(slot, s.seq_id, s.eff_tenant, std::span(s.tokens).first(s.written), s.images, refresh);
+    } else if (action == "decodeStep") {
+      const int slot = std::stoi(args[0]);
+      const size_t add = size_t(std::stoi(args[1]));
+      const bool allow_preempt = std::stoi(args[2]) != 0;
+      auto& s = sh[size_t(slot)];
+      CONF_CHECK(s.active, "decodeStep on inactive slot");
+      const auto pause_cb = [&](uint64_t victim_seq) {
+        for (int i = 0; i < num_slots; ++i) {
+          if (sh[size_t(i)].active && sh[size_t(i)].seq_id == victim_seq) {
+            mgr->PauseSequence(i, victim_seq, true);
+            sh[size_t(i)] = {};
+            break;
+          }
+        }
+      };
+      const auto cap = mgr->EnsureCapacityForStep(s.seq_id, add, allow_preempt, pause_cb);
+      if (cap == PagedCommitOutcome::Ok) {
+        CONF_CHECK(mgr->MakeTailPrivate(slot, s.seq_id), "MakeTailPrivate failed after EnsureCapacity");
+        const size_t old_n = s.tokens.size();
+        const Ids extra = MakeTokens(s.branch, 0, old_n + add);
+        const std::span<const int> added = std::span(extra).subspan(old_n, add);
+        // Write into tail + overflow through device page_ids before CommitDecodeTokens.
+        const auto* dev_ids = slots[size_t(slot)]->device.page_ids;
+        for (size_t i = 0; i < add; ++i) {
+          const size_t pos = old_n + i;
+          storage->StampRow(dev_ids[pos / kKvPageTokens], int(pos % kKvPageTokens),
+                            RowSignature(s.eff_tenant, s.branch, s.img_mode, pos));
+        }
+        const auto outcome = mgr->CommitDecodeTokens(slot, s.seq_id, added, s.cache_ctrl != "bypass", allow_preempt, pause_cb);
+        ExpectEq("decode.commit_ok", int(PagedCommitOutcome::Ok), int(outcome));
+        s.tokens.insert(s.tokens.end(), added.begin(), added.end());
+        s.written = s.tokens.size();
+        slots[size_t(slot)]->CommitHost(s.tokens, uint64_t(s.written));
+        RecordModelKeys(slot, slot_model_tenant[size_t(slot)]);
+        CheckWrittenRows(slot);
+      }
+    } else if (action == "forkSeq") {
+      const int src = std::stoi(args[0]);
+      const int dst = std::stoi(args[1]);
+      const uint64_t new_seq = ++next_seq;
+      const uint64_t new_order = ++mgr->last_admit_order_;
+      CONF_CHECK(mgr->Pool().ForkSequence(sh[size_t(src)].seq_id, new_seq, new_order), "ForkSequence failed");
+      mgr->admit_order_[new_seq] = new_order;
+      mgr->written_tokens_[new_seq] = mgr->WrittenTokens(sh[size_t(src)].seq_id);
+      mgr->storage_.Attach(dst, new_seq, mgr->PageSpan(new_seq));
+      sh[size_t(dst)] = sh[size_t(src)];
+      sh[size_t(dst)].seq_id = new_seq;
+      slot_model_tenant[size_t(dst)] = slot_model_tenant[size_t(src)];
+      slots[size_t(dst)]->CommitHost(std::span(sh[size_t(dst)].tokens).first(sh[size_t(dst)].written),
+                                     uint64_t(sh[size_t(dst)].written));
+    } else if (action == "releaseSeq") {
+      const int slot = std::stoi(args[0]);
+      const bool keep = std::stoi(args[1]) != 0;
+      auto& s = sh[size_t(slot)];
+      CONF_CHECK(s.active, "releaseSeq on inactive slot");
+      // ReleasePages + Forget + Prune (PauseSequence without SpillAfterRelease matches model releaseSeq exact cold count)
+      mgr->ReleasePages(s.seq_id, keep);
+      mgr->ForgetSequence(slot, s.seq_id);
+      mgr->PruneOrphans();
+      s = {};
+    } else if (action == "spillCold") {
+      const bool inject_fail = std::stoi(args[0]) != 0;
+      if (inject_fail) storage->fail_extract = true;
+      try {
+        (void)mgr->SpillColdPages(1);
+      } catch (const std::runtime_error&) {
+        CONF_CHECK(inject_fail, "unexpected SpillColdPages throw");
+      }
+      storage->fail_extract = false;
+    } else if (action == "completeSpill") {
+      if (mgr->SpillStore()) {
+        mgr->SpillStore()->Flush();
+        mgr->DrainSpillCompletions();
+      }
+    } else if (action == "corruptDiskPage" || action == "corruptDiskCkpt") {
+      const std::array<int, 4> mk{std::stoi(args[0]), std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3])};
+      const auto it = model_key_map.find(mk);
+      if (it != model_key_map.end() && mgr->SpillStore()) {
+        const fs::path stem = mgr->SpillStore()->PageDirectory() / mgr->SpillStore()->PageFileStem(it->second);
+        const fs::path target = stem.string() + (action == "corruptDiskPage" ? ".kvp" : ".gdp");
+        if (fs::exists(target)) ToggleFileByte(target);
+      }
+    } else if (action == "shrinkTail") {
+      const bool allow_spill = std::stoi(args[0]) != 0;
+      const bool inject_bind = std::stoi(args[1]) != 0;
+      const bool inject_free = std::stoi(args[2]) != 0;
+      const bool inject_table = std::stoi(args[3]) != 0;
+      storage->fail_page_upload = inject_bind;
+      storage->fail_next_free = inject_free;
+      storage->fail_table_upload = inject_table;
+      try {
+        (void)mgr->ShrinkTailSegmentNow(allow_spill);
+      } catch (const std::runtime_error&) {
+        CONF_CHECK(inject_bind || inject_free || inject_table, "unexpected ShrinkTailSegmentNow throw");
+      }
+      storage->fail_page_upload = storage->fail_next_free = storage->fail_table_upload = false;
+    } else if (action == "retryBind") {
+      const int slot = std::stoi(args[0]);
+      mgr->storage_.BindSlotPages(slot, mgr->PageSpan(sh[size_t(slot)].seq_id));
+    } else if (action == "toggleOom") {
+      storage->oom_expand = !storage->oom_expand;
+    } else if (action == "rest") {
+    } else {
+      Fail("unknown action " + action);
+    }
+  }
+
+  void Verify(const std::vector<std::string>& exp) {
+    mgr->Pool().CheckInvariants();
+    const auto counts = mgr->Pool().Counts();
+    const int exp_segs = std::stoi(exp[0]);
+    const int exp_ret = std::stoi(exp[1]);
+    const int exp_free = std::stoi(exp[2]);
+    const int exp_act = std::stoi(exp[3]);
+    const int exp_cold = std::stoi(exp[4]);
+    const int exp_spill = std::stoi(exp[5]);
+    const int exp_grid = std::stoi(exp[6]);
+    const int exp_tail = std::stoi(exp[7]);
+    ExpectEq("allocSegs", exp_segs, int(mgr->Pool().AllocatedSegments()));
+    ExpectEq("retiringSeg", exp_ret, mgr->Pool().RetiringSegmentId() ? int(*mgr->Pool().RetiringSegmentId()) : -1);
+    ExpectEq("freePages", exp_free, int(counts.free_pages));
+    ExpectEq("activePages", exp_act, int(counts.active_unique_pages));
+    ExpectEq("coldPages", exp_cold, int(counts.cold_cached_pages));
+    ExpectEq("spillingPages", exp_spill, int(counts.spilling_pages));
+    ExpectEq("gridCkpts", exp_grid, int(mgr->Checkpoints().GridCount()));
+    ExpectEq("tailCkpts", exp_tail, int(mgr->Checkpoints().OffGridCount()));
+
+    for (uint32_t seg = 0; seg < max_segs; ++seg) {
+      ExpectEq("hasSegment", seg < uint32_t(exp_segs), storage->HasSegment(seg));
+    }
+
+    size_t idx = 9;
+    const size_t table_len = size_t(max_segs * pages_per_seg + 1);
+    for (int i = 0; i < num_slots; ++i) {
+      const bool exp_active = std::stoi(exp[idx++]) != 0;
+      const int exp_toks = std::stoi(exp[idx++]);
+      const int exp_written = std::stoi(exp[idx++]);
+      const int exp_matched = std::stoi(exp[idx++]);
+      const int exp_canon = std::stoi(exp[idx++]);
+      const int exp_partial = std::stoi(exp[idx++]);
+      const std::string& exp_pids = exp[idx++];
+      const std::string& exp_dev = exp[idx++];
+      (void)exp_matched;
+      (void)exp_canon;
+
+      ExpectEq("slot.active", exp_active, sh[size_t(i)].active);
+      if (exp_active) {
+        const uint64_t seq = sh[size_t(i)].seq_id;
+        ExpectEq("slot.tokenCount", exp_toks, int(mgr->SequencePoolTokenCount(seq)));
+        ExpectEq("slot.writtenTokens", exp_written, int(mgr->WrittenTokens(seq)));
+        const auto view = mgr->Pool().GetSequenceView(seq);
+        CONF_CHECK(view.has_value(), "missing active sequence view");
+        ExpectEq("slot.partialTokens", exp_partial, int(view->partial_tokens));
+        ExpectEq("slot.pageIds", exp_pids, FormatIntList(mgr->PageSpan(seq)));
+      }
+      std::vector<int32_t> dev_prefix(slots[size_t(i)]->device.page_ids,
+                                      slots[size_t(i)]->device.page_ids + table_len);
+      ExpectEq("slot.devPageIds", exp_dev, FormatIntList(dev_prefix));
+    }
+  }
+};
+
+std::vector<std::string> Split(const std::string& line) {
+  std::istringstream iss(line);
+  std::vector<std::string> out;
+  for (std::string tok; iss >> tok;) out.push_back(std::move(tok));
+  return out;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 2) {
+    std::cerr << "usage: conformance <scratch_dir>\n";
+    return 2;
+  }
+  const fs::path scratch_root(argv[1]);
+  RunDirectGuardChecks(scratch_root);
+
+  std::unique_ptr<TraceRunner> runner;
+  size_t traces = 0, total_steps = 0;
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (line.empty()) continue;
+    const auto tok = Split(line);
+    if (tok[0] == "TRACE") {
+      const int tidx = std::stoi(tok[1]);
+      const std::string& label = tok[2];
+      const int num_slots = std::stoi(tok[3]);
+      const uint32_t pps = uint32_t(std::stoi(tok[4]));
+      const uint32_t init_s = uint32_t(std::stoi(tok[5]));
+      const uint32_t max_s = uint32_t(std::stoi(tok[6]));
+      g_where = "trace " + std::to_string(tidx) + " (" + label + ") init";
+      const fs::path dir = scratch_root / ("trace_" + std::to_string(tidx));
+      fs::remove_all(dir);
+      runner = std::make_unique<TraceRunner>(num_slots, pps, init_s, max_s, dir);
+      ++traces;
+    } else if (tok[0] == "STEP") {
+      const int step_i = std::stoi(tok[1]);
+      const std::string& action = tok[2];
+      const size_t nargs = size_t(std::stoi(tok[3]));
+      std::vector<std::string> args(tok.begin() + 4, tok.begin() + 4 + std::ptrdiff_t(nargs));
+      CONF_CHECK(tok[4 + nargs] == "|", "malformed STEP delimiter");
+      std::vector<std::string> exp(tok.begin() + 5 + std::ptrdiff_t(nargs), tok.end());
+      g_where = "trace " + std::to_string(traces - 1) + " step " + std::to_string(step_i) + " (" + action + ")";
+      runner->Step(action, args);
+      runner->Verify(exp);
+      ++total_steps;
+    } else if (tok[0] == "ENDTRACE") {
+      runner.reset();
+    }
+  }
+  std::cout << "hy41-paged-kv conformance: replayed " << traces << " traces (" << total_steps
+            << " steps) + 5 direct guard suites: ALL MATCHED\n";
+  return 0;
+}

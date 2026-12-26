@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Mutates one guard at a time in a copy of engine/. The conformance replay or host tests must catch every mutant.
+
+Usage: python3 tests/formal/hy41-paged-kv/code_mutants.py [--jobs N] [--build-lock FILE] [NAME ...]
+
+All programs compile first (under --build-lock if provided) and run in parallel. An unchanged control
+must pass. Any mutant that fails to compile is an error. Exit 0: 100% of mutants caught.
+"""
+import argparse
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from replay import FLAGS, HERE, REPO, build, run
+
+HOST_TEST = 'tests/hy4flash/test_hy4flash_paged_kv.cc'
+
+# name: (program, path under engine/, exact single-occurrence old text, replacement text)
+MUTANTS = {
+    'hy4-bind-mutate-before-upload': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        '    if (first < end) {\n'
+        '      Upload(const_cast<int32_t*>(b.device.page_ids) + first, next.data() + first,\n'
+        '             (end - first) * sizeof(int32_t));\n'
+        '      std::copy(next.begin() + std::ptrdiff_t(first), next.begin() + std::ptrdiff_t(end),\n'
+        '                b.gpu_ids.begin() + std::ptrdiff_t(first));\n'
+        '    }',
+        '    if (first < end) {\n'
+        '      std::copy(next.begin() + std::ptrdiff_t(first), next.begin() + std::ptrdiff_t(end),\n'
+        '                b.gpu_ids.begin() + std::ptrdiff_t(first));\n'
+        '      Upload(const_cast<int32_t*>(b.device.page_ids) + first, b.gpu_ids.data() + first,\n'
+        '             (end - first) * sizeof(int32_t));\n'
+        '    }',
+    ),
+    'hy4-set-segment-no-rollback': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        '    } catch (...) {\n'
+        '      for (int s = 0; s < geom_.num_sources; ++s) {\n'
+        '        host_.kv[s][id] = prev_kv[s];\n'
+        '        host_.index[s][id] = prev_index[s];\n'
+        '      }\n'
+        '      throw;\n'
+        '    }',
+        '    } catch (...) {\n'
+        '      throw;\n'
+        '    }',
+    ),
+    'hy4-drop-policy-in-tenant': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        'if (!policy.empty()) hash.Update(reinterpret_cast<const uint8_t*>(policy.data()), policy.size());',
+        '(void)policy;',
+    ),
+    'hy4-bypass-uses-policy-tenant': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        'out.effective_tenant = cache_control == "bypass" ? BypassTenant() : PolicyTenant(tenant, policy);',
+        'out.effective_tenant = PolicyTenant(tenant, policy);',
+    ),
+    'hy4-drop-image-safe-in-prefix': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        'return image.offset >= 0 && size_t(image.offset) < n && image.end > int(n);',
+        '(void)image; (void)n; return false;',
+    ),
+    'hy4-drop-exact-mid-prompt-guard': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        '(exact_ && n < view->token_count) || !prefix.Safe(n)',
+        '(false && exact_ && n < view->token_count) || !prefix.Safe(n)',
+    ),
+    'hy4-drop-written-tokens-guard': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        'storage_.FindSlot(seq) != slot || n != WrittenTokens(seq) ||',
+        'storage_.FindSlot(seq) != slot || (false && n != WrittenTokens(seq)) ||',
+    ),
+    'hy4-drop-history-match-guard': (
+        'host',
+        'ffi/hy4flash_paged_kv.h',
+        '!prefix.Safe(n) || !device_.HistoryMatches(slot, ids)) return false;',
+        '!prefix.Safe(n)) return false;',
+    ),
+    'hy4-drop-canhit-refresh-guard': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        'control != "bypass" && control != "refresh";',
+        'control != "bypass";',
+    ),
+    'hy4-drop-exact-in-spill-id': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        '+ "|exact=" +\n        std::to_string(o.exact_mode);',
+        '+ "|exact=0";',
+    ),
+    'hy4-make-tail-private-skip-copy': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        'device_.CopyPageRows(copy->dst_page_id, copy->src_page_id, int(copy->partial_len));',
+        '(void)copy;',
+    ),
+    'coord-admit-drop-match-check': (
+        'conformance',
+        'runtime/paged_kv_coordinator.h',
+        'if (admit.matched_prefix_pages < matched / kKvPageTokens) matched = 0;',
+        '(void)admit;',
+    ),
+    'coord-ensure-drop-max-pool-cap': (
+        'conformance',
+        'runtime/paged_kv_coordinator.h',
+        'if (KvPagePool::PagesForTokens(SequencePoolTokenCount(seq_id) + next_tokens) > pool_.MaxTotalPages()) {',
+        'if (false && KvPagePool::PagesForTokens(SequencePoolTokenCount(seq_id) + next_tokens) > pool_.MaxTotalPages()) {',
+    ),
+    'coord-commit-drop-max-pool-cap': (
+        'conformance',
+        'runtime/paged_kv_coordinator.h',
+        'if (KvPagePool::PagesForTokens(size_t(prev_tokens) + committed.size()) > pool_.MaxTotalPages()) {',
+        'if (false && KvPagePool::PagesForTokens(size_t(prev_tokens) + committed.size()) > pool_.MaxTotalPages()) {',
+    ),
+    'coord-canon-ignore-written': (
+        'host',
+        'runtime/paged_kv_coordinator.h',
+        'const size_t blocks = std::min(completed_blocks, WrittenTokens(seq_id) / kKvPageTokens);',
+        'const size_t blocks = completed_blocks;',
+    ),
+    'coord-commit-skip-overflow-copy': (
+        'conformance',
+        'runtime/paged_kv_coordinator.h',
+        'if (rows > 0) storage_.CopyOverflowToPage(slot, next.page_ids[prev_pages], rows);',
+        '(void)rows;',
+    ),
+    'pool-fork-drop-ref-inc': (
+        'conformance',
+        'runtime/kv_page_pool.h',
+        '      PageDesc& desc = pages_[static_cast<size_t>(page_id)];\n'
+        '      ++desc.active_ref;',
+        '      PageDesc& desc = pages_[static_cast<size_t>(page_id)];',
+    ),
+    'spill-failed-page-stays': (
+        'conformance',
+        'runtime/kv_spill_policy.h',
+        '      pool.CompleteSpill(item.page_id, false);\n      throw;',
+        '      throw;',
+    ),
+    'seg-storegrid-skip-evict': (
+        'conformance',
+        'runtime/kv_segment_controller.h',
+        '    EvictFor(grid_entry_bytes_, budget, /*prefer_evict_off_grid=*/true, pinned, protected_off);',
+        '    (void)pinned; (void)protected_off;',
+    ),
+}
+
+CONTROLS = ('control-conformance', 'control-host')
+
+
+def write_tree(name, root):
+    engine = root / 'engine'
+    shutil.copytree(REPO / 'engine', engine,
+                    ignore=shutil.ignore_patterns('*.cpp', '*.hip', '*.comp', '*.spv', '*.py', '*.o'))
+    tests_dir = root / 'tests/hy4flash'
+    tests_dir.mkdir(parents=True)
+    shutil.copy(REPO / HOST_TEST, tests_dir / Path(HOST_TEST).name)
+    if name in CONTROLS:
+        return name.removeprefix('control-')
+    program, rel, old, new = MUTANTS[name]
+    text = (engine / rel).read_text(encoding='utf-8')
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(f'{name}: target text occurs {count} times in {rel}')
+    (engine / rel).write_text(text.replace(old, new, 1), encoding='utf-8')
+    return program
+
+
+def compile_program(program, root):
+    if program == 'conformance':
+        build('conformance.cpp', root / program, root / 'engine', sanitize=False)
+        return
+    source = root / HOST_TEST
+    subprocess.run(
+        ['g++', *FLAGS, '-UNDEBUG', '-I', str(root), '-I', str(root / 'engine'),
+         '-I', str(root / 'engine' / 'runtime'), str(source), '-o', str(root / program)],
+        check=True,
+    )
+
+
+def run_program(program, root, traces):
+    if program == 'conformance':
+        (root / 'scratch').mkdir()
+        return run(root / program, traces, root / 'scratch')
+    return subprocess.run([str(root / program)], timeout=600, check=False, capture_output=True, text=True)
+
+
+def first_failure(result):
+    lines = (result.stderr + '\n' + result.stdout).splitlines()
+    found = [
+        line for line in lines
+        if 'MISMATCH' in line or 'FAIL' in line or 'hy4flash paged KV:' in line or 'what()' in line
+    ]
+    return found[0].strip() if found else f'exit {result.returncode}'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('names', nargs='*', metavar='NAME')
+    parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--build-lock', default='/tmp/crucible-op01-build.lock')
+    options = parser.parse_args()
+    names = options.names or list(MUTANTS)
+    missed = []
+    cache_parent = Path.home() / '.cache'
+    cache_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='fv-hy41-mutants.', dir=cache_parent) as folder, \
+         ThreadPoolExecutor(options.jobs) as pool:
+        roots = {name: Path(folder) / name for name in (*CONTROLS, *names)}
+        with open(options.build_lock, 'a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            programs = {name: write_tree(name, root) for name, root in roots.items()}
+            list(pool.map(lambda name: compile_program(programs[name], roots[name]), roots))
+        traces = HERE / 'traces.itf.jsonl.gz'
+        # Run binaries sequentially so async disk spill tests never contend on I/O under parallel load.
+        results = [run_program(programs[name], roots[name], traces) for name in roots]
+        for name, result in zip(roots, results):
+            failed = result.returncode != 0
+            if name in CONTROLS and failed:
+                print(f'{name} fails without a change: {first_failure(result)}', file=sys.stderr)
+                return 2
+            if name in CONTROLS:
+                continue
+            status = 'caught' if failed else 'MISSED'
+            detail = first_failure(result) if failed else 'all checks pass'
+            print(f'{status} {name}: {detail}', flush=True)
+            if not failed:
+                missed.append(name)
+    print(f'\n{len(names) - len(missed)} of {len(names)} code mutants caught', flush=True)
+    return 1 if missed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
