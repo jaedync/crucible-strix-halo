@@ -210,7 +210,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('names', nargs='*', metavar='NAME')
     parser.add_argument('--jobs', type=int, default=4)
-    parser.add_argument('--build-lock', default='/tmp/crucible-op01-build.lock')
+    parser.add_argument('--build-lock', default=None)
     options = parser.parse_args()
     names = options.names or list(MUTANTS)
     missed = []
@@ -219,8 +219,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix='fv-hy41-mutants.', dir=cache_parent) as folder, \
          ThreadPoolExecutor(options.jobs) as pool:
         roots = {name: Path(folder) / name for name in (*CONTROLS, *names)}
-        with open(options.build_lock, 'a+') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        if options.build_lock:
+            with open(options.build_lock, 'a+') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                programs = {name: write_tree(name, root) for name, root in roots.items()}
+                list(pool.map(lambda name: compile_program(programs[name], roots[name]), roots))
+        else:
             programs = {name: write_tree(name, root) for name, root in roots.items()}
             list(pool.map(lambda name: compile_program(programs[name], roots[name]), roots))
         traces = HERE / 'traces.itf.jsonl.gz'
