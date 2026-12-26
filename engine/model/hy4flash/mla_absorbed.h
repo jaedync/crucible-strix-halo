@@ -503,6 +503,55 @@ __global__ void __launch_bounds__(256) Hy4MlaAbsorbedMergeKernel(
   dst[d + 256] = b * norm;
 }
 
+// Eight waves share one FP32 latent tile. Each lane reuses its element for
+// four adjacent outputs, but each output keeps the original lane + 32*k order.
+inline constexpr int kValueCols = 4, kValueTile = 8 * kValueCols;
+static_assert(kVHead % kValueTile == 0);
+
+template <int R>
+__global__ void __launch_bounds__(256) Hy4MlaValueProjGateF16Kernel(
+    const uint16_t* w, MatrixRows absorbed, MatrixRows gate, MatrixRows out, int rows) {
+  const int h = blockIdx.y, r0 = blockIdx.z * R, lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int v0 = blockIdx.x * kValueTile + wave * kValueCols;
+  const auto* src = w + (h * kExpandWidth + kNope + v0) * kKvLora + lane;
+  alignas(16) __shared__ float latent[R][kKvLora];
+  const int pair = 2 * threadIdx.x;
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    // Pad only the last tile. No padded row reaches the gate or the output.
+    const int row = min(r0 + r, rows - 1);
+    __builtin_memcpy(&latent[r][pair], absorbed[row] + h * kKvLora + pair, 2 * sizeof(float));
+  }
+  GemmGroupSync();
+  float sums[R][kValueCols]{};
+#pragma clang loop unroll_count(4)
+  for (int k = 0; k < kKvLora; k += 32) {
+    float weight[kValueCols];
+#pragma unroll
+    for (int c = 0; c < kValueCols; ++c) weight[c] = Hy4Half(src[c * kKvLora + k]);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float x = latent[r][k + lane];
+#pragma unroll
+      for (int c = 0; c < kValueCols; ++c) sums[r][c] += x * weight[c];
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    if (r0 + r >= rows) continue;
+#pragma unroll
+    for (int c = 0; c < kValueCols; ++c) sums[r][c] = WaveSum(sums[r][c]);
+    if (!lane) {
+#pragma unroll
+      for (int c = 0; c < kValueCols; ++c) {
+        const int j = h * kVHead + v0 + c;
+        out[r0 + r][j] = Gate(sums[r][c], gate[r0 + r][j]);
+      }
+    }
+  }
+}
+
 template <bool Exact, int R>
 __global__ void __launch_bounds__(256) Hy4MlaValueProjGateKernel(
     Hy4DeviceVector w, MatrixRows absorbed, MatrixRows gate, MatrixRows out, int rows) {
@@ -587,8 +636,14 @@ inline void RunAbsorbed(const Hy4DeviceAttention& a, int layer, int heads, const
   } else {
     RunSplits<Hy4KvTier::kQ8Latent>(p, heads, history, a.sinks, absorbed);
   }
-  Hy4MlaValueProjGateKernel<Exact, R><<<dim3(Exact ? 1 : kVHead / 8, heads, tiles), 256, 0, p.stream>>>(
-      w, absorbed, RowsOf(p, l.gate), RowsOf(p, l.attention), p.batch.rows);
+  const auto gate = RowsOf(p, l.gate), out = RowsOf(p, l.attention);
+  if (!Exact && !w.f32 && w.f16) {
+    Hy4MlaValueProjGateF16Kernel<R><<<dim3(kVHead / kValueTile, heads, tiles), 256, 0, p.stream>>>(
+        w.f16, absorbed, gate, out, p.batch.rows);
+  } else {
+    Hy4MlaValueProjGateKernel<Exact, R><<<dim3(Exact ? 1 : kVHead / 8, heads, tiles), 256, 0, p.stream>>>(
+        w, absorbed, gate, out, p.batch.rows);
+  }
   HIP_OK(hipGetLastError());
 }
 

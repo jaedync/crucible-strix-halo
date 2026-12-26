@@ -75,6 +75,20 @@ void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride
   const Hy4LinearLayout layout{pitch, out, Hy4LinearSplits(w, rows, s.partial_bytes, exact), packed};
   Hy4LinearInputKernel<<<dim3((w.in_dim + 1023) / 1024, rows), 256, 0, stream>>>(
       x, stride, w.in_scale, w.in_dim, layout, s.xh);
+  if (packed && w.exl3_k == 6 && !w.front_s && layout.splits == 1 && rows >= kHy4PairRows) {
+    // A fused store must not overwrite packed rows that other blocks still read.
+    const uintptr_t in_begin = uintptr_t(s.xh), out_begin = uintptr_t(y);
+    const uint64_t in_extent = uint64_t(pitch) * w.in_dim * sizeof(uint16_t);
+    const uint64_t out_extent = (uint64_t(rows - 1) * out_stride + w.logical_out) * sizeof(float);
+    if (in_begin + in_extent <= out_begin || out_begin + out_extent <= in_begin) {
+      // Adjacent blocks share the same columns. Limit the active rows as in PrefillHalfItemsOf.
+      const int tiles = (rows + kHy4PairRows - 1) / kHy4PairRows;
+      const int group = std::min(tiles, w.out_dim > 4096 ? 16 : 8);
+      const dim3 grid(group, w.out_dim / 128, (tiles + group - 1) / group);
+      Hy4Exl3PrefillK6OutKernel<<<grid, 128, 0, stream>>>(w, s.xh, pitch, rows, y, out_stride);
+      return;
+    }
+  }
   switch (w.exl3_k) {
     case 3: ProjectPacked<3>(w, rows, layout, s, exact, stream); break;
     case 4: ProjectPacked<4>(w, rows, layout, s, exact, stream); break;

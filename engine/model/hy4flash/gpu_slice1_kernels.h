@@ -5,6 +5,7 @@
 #ifdef __HIPCC__
 #include "../../exl3/front_order.h"
 #include "../../exl3/kernels/exl3_gemm.h"
+#include "../../exl3/kernels/exl3_moe_window.h"
 #include "../../exl3/transform.h"
 #endif
 
@@ -41,6 +42,13 @@ inline int Hy4LinearSplits(const Hy4DeviceLinear& w, int rows, uint64_t partial_
   for (int s = std::min(target, int(std::min<uint64_t>(16, partial_bytes / one))); s > 1; --s)
     if (blocks % s == 0 && blocks / s >= 2) return s;
   return 1;
+}
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+constexpr int Hy4GemvRows(int rows) {
+  return rows == 1 ? 1 : rows <= 2 ? 2 : rows <= 4 ? 4 : kVerifyRows;
 }
 
 #ifdef __HIPCC__
@@ -158,11 +166,11 @@ struct Hy4MoeChunk {
   U32x4 full[K / 2];
   HalfPair tail;
 
-  __device__ __forceinline__ void Load(const uint32_t* ptr, int lane) {
-    const auto rs = StreamRsrc(ptr, kWords * 4);
+  __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int step) {
+    const unsigned offset = step * kWords * sizeof(uint32_t);
 #pragma unroll
-    for (int i = 0; i < K / 2; ++i) full[i] = LoadB128<kCacheSlcDlc>(rs, lane * 16, i * 512);
-    if constexpr (K % 2) tail = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, K / 2 * 512, kCacheSlcDlc);
+    for (int i = 0; i < K / 2; ++i) full[i] = LoadB128<kCacheSlcDlc>(rs, offset + lane * 16 + i * 512, 0);
+    if constexpr (K % 2) tail = __builtin_amdgcn_raw_buffer_load_b64(rs, offset + lane * 8 + K / 2 * 512, 0, kCacheSlcDlc);
   }
   __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {
 #pragma unroll
@@ -196,20 +204,34 @@ __device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, 
   const int span = w.in_dim / 128 / splits, first = split * span;
   const LaneWindow<K> win(lane);
   float acc[R][2]{};
-  Hy4MoeChunk<K> chunk;
-  const auto* tile = w.tiles + (size_t(b) * (w.in_dim / 128) + first) * chunk.kWords;
-  if constexpr (!Front) chunk.Load(tile, lane);
+  // A lone row fits in each wave's private LDS segment. This avoids two
+  // workgroup barriers per chunk when some waves have longer memory stalls.
+  constexpr bool local = R == 1 && !Front;
+  const int loader = local ? 0 : wave;
+  if constexpr (local) xs += wave * 64;
+  const auto* input = reinterpret_cast<const HalfPair*>(xh + min(loader, rows - 1) * w.in_dim + first * 128);
+  HalfPair activation{};
+  if (loader < R) activation = input[lane];
+  Hy4MoeChunk<K> chunk, next;
+  const int words = chunk.kWords;
+  const auto* tile = w.tiles + (size_t(b) * (w.in_dim / 128) + first) * words;
+  const auto rs = StreamRsrc(tile, span * words * sizeof(uint32_t));
+  // The resource ends at the split boundary. The final lookahead loads
+  // return zero and do not fetch another split or the next expert.
+  if constexpr (!Front) chunk.Load(rs, lane, 0);
+  if constexpr (local) next.Load(rs, lane, 1);
   for (int step = 0; step < span; ++step) {
     const int offset = first + step;
     if constexpr (Front) FrontChunk<K>(w, b, offset * 8, lane, wt);
     else chunk.Store(wt, lane);
-    // Eight waves share the transformed activation chunk, even at R=8.
-    if (wave < R) reinterpret_cast<HalfPair*>(xs)[wave * 32 + lane] =
-        reinterpret_cast<const HalfPair*>(xh + min(wave, rows - 1) * w.in_dim + offset * 128)[lane];
-    GemmGroupSync();
-    if constexpr (!Front) {
-      if (step + 1 < span) chunk.Load(tile + (step + 1) * chunk.kWords, lane);
-    }
+    if (loader < R) reinterpret_cast<HalfPair*>(xs)[loader * 32 + lane] = activation;
+    if constexpr (local) GemmWaveSync();
+    else GemmGroupSync();
+    if (step + 1 < span && loader < R) activation = input[(step + 1) * 32 + lane];
+    if constexpr (local) {
+      chunk = next;
+      next.Load(rs, lane, step + 2);
+    } else if constexpr (!Front) chunk.Load(rs, lane, step + 1);
 #pragma unroll 2
     for (int f = 0; f < 8; ++f) {
       __half2 p[4];
@@ -220,7 +242,8 @@ __device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, 
         DualDot2(p, x[0], x[4], acc[r][0], acc[r][1]);
       }
     }
-    GemmGroupSync();
+    if constexpr (local) GemmWaveSync();
+    else GemmGroupSync();
   }
 #pragma unroll
   for (int r = 0; r < R; ++r) {
@@ -234,17 +257,32 @@ __device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, 
   }
 }
 
+// The tile count is uniform across the workgroup. Expert tiles often have
+// only one live route even during an eight-row verification pass. Keep the
+// same tile order and lane reduction as the full group for each live row.
+template <int K, int MaxRows>
+__device__ __forceinline__ void LiveChunkDot(Hy4DeviceLinear w, const uint16_t* xh, int rows, int b,
+                                             int split, int splits, float* out, uint32_t* wt, uint32_t* xs) {
+  if constexpr (MaxRows == 1) return ChunkDot<K, 1, false>(w, xh, rows, b, split, splits, out, wt, xs);
+  switch (Hy4GemvRows(rows)) {
+    case 1: return ChunkDot<K, 1, false>(w, xh, rows, b, split, splits, out, wt, xs);
+    case 2: return ChunkDot<K, 2, false>(w, xh, rows, b, split, splits, out, wt, xs);
+    case 4: return ChunkDot<K, 4, false>(w, xh, rows, b, split, splits, out, wt, xs);
+    default: return ChunkDot<K, 8, false>(w, xh, rows, b, split, splits, out, wt, xs);
+  }
+}
+
 template <int K, int R>
 __global__ void __launch_bounds__(256) Hy4Exl3FastGemv(
     Hy4DeviceLinear w, const uint16_t* xh, int rows, int splits, float* partial) {
-  alignas(16) __shared__ uint32_t weights[8][Hy4MoeChunk<K>::kWords], xs[R * 64];
+  alignas(16) __shared__ uint32_t weights[8][Hy4MoeChunk<K>::kWords], xs[8 * 64];
   const int wave = threadIdx.x / 32, b = blockIdx.x * 8 + wave;
   const int row = blockIdx.y * R, s = blockIdx.z;
   xh += row * w.in_dim;
   partial += (s * rows + row) * w.out_dim;
   const int valid = min(R, rows - row);
   if (w.front_s) ChunkDot<K, R, true>(w, xh, valid, b, s, splits, partial, weights[wave], xs);
-  else ChunkDot<K, R, false>(w, xh, valid, b, s, splits, partial, weights[wave], xs);
+  else LiveChunkDot<K, R>(w, xh, valid, b, s, splits, partial, weights[wave], xs);
 }
 
 // The shared GEMM primitive reads engine order. For front order, walk four
@@ -289,6 +327,49 @@ __global__ void __launch_bounds__(128) Hy4Exl3PrefillGemm(Exl3GemmJob job, int w
   const Exl3GemmItem item{0, int(blockIdx.z), int(blockIdx.y) * kHy4GemmRows, int(blockIdx.x) * 4};
   if (job.front_s) Hy4FrontPrefill<K, rm>(job, item, width, ws);
   else Exl3GemmBody<K, rm, true, false, 4, false, true, true, false>(job, item, ws);
+}
+
+// One block owns a full 128-column transform. Each wave reuses a packed
+// activation fragment for two column tiles and a decoded weight for eight row
+// tiles. Keep the FP32 partial in registers until all four waves can exchange it.
+inline constexpr int kHy4PairRows = 128;
+__global__ void __launch_bounds__(128) Hy4Exl3PrefillK6OutKernel(
+    Hy4DeviceLinear w, const uint16_t* xh, int pitch, int rows, float* __restrict__ dst, int stride) {
+  constexpr int rm = kHy4PairRows / 16;
+  static_assert(kGemmPairWords <= 16 * 128);
+  alignas(16) __shared__ uint32_t stage[16 * 128];
+  const int m0 = (blockIdx.z * gridDim.x + blockIdx.x) * kHy4PairRows;
+  if (m0 >= rows) return;
+  const int b0 = blockIdx.y * 8;
+  const Exl3GemmJob job{w.tiles, reinterpret_cast<const __half*>(xh), nullptr, nullptr,
+                        w.in_dim, w.out_dim, rows, 1, 6, pitch, 0};
+  GemmF8 acc[2 * rm];
+  MoeWindowBody<6, rm, 2, false, false, true>(job, {0, 0, m0, b0}, stage, acc);
+
+  // Swap banks on odd rows so the two halves of a WMMA store do not collide.
+  auto index = [](int row, int col) { return row * 128 + (col ^ ((row & 1) << 4)); };
+  const int lane = threadIdx.x & 31, wave = threadIdx.x / 32;
+  const int col = b0 * 16 + lane * 4;
+#pragma unroll
+  for (int r = 0; r < rm; ++r) {
+    GemmGroupSync();  // Retire all weight exchanges or readers of the previous tile.
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+      for (int z = 0; z < 8; ++z)
+        stage[index(2 * z + lane / 16, (2 * wave + n) * 16 + (lane & 15))] = __float_as_uint(acc[n * rm + r][z]);
+    }
+    GemmGroupSync();
+#pragma unroll 1
+    for (int h = 0; h < 4; ++h) {
+      const int local = wave * 4 + h, row = m0 + 16 * r + local;
+      if (row >= rows) break;  // Wave-uniform. Padded columns still participate in the transform.
+      float v[4]{};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] += __uint_as_float(stage[index(local, lane * 4) + i]);
+      exl3::TransformOut(v, w.out_scale + col, w.logical_out - col, dst + size_t(row) * stride + min(col, w.logical_out));
+    }
+  }
 }
 
 // Dense sidecars are row-major [out,in]. The ordered path also handles
@@ -846,10 +927,10 @@ __global__ void __launch_bounds__(256) Hy4MoeFastGemvKernel(ExpertJob j) {
   if (tile.count == 0) return;
   const auto w = j.Linear(tile.id);
   if (w.exl3_k != K || w.front_s) return;
-  alignas(16) __shared__ uint32_t weights[8][Hy4MoeChunk<K>::kWords], xs[R * 64];
+  alignas(16) __shared__ uint32_t weights[8][Hy4MoeChunk<K>::kWords], xs[8 * 64];
   const int wave = threadIdx.x / 32, b = blockIdx.x * 8 + wave;
-  ChunkDot<K, R, false>(w, j.packed + tile.first * kLatentMoe, tile.count, b, 0, 1,
-                        j.partial + tile.first * kLatentMoe, weights[wave], xs);
+  LiveChunkDot<K, R>(w, j.packed + tile.first * kLatentMoe, tile.count, b, 0, 1,
+                     j.partial + tile.first * kLatentMoe, weights[wave], xs);
 }
 
 template <int K, int Height>
