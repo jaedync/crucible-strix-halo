@@ -54,10 +54,13 @@ void LaunchHeadScreenLinIn(const float* src, const __half* suh, __half* xh, int 
 #else
 
 // Exact EXL3 input transform for R rows: xh[r] = fp16(WHT128(fp16(fp16(src[r]) * suh)) * kHadNorm).
-template <bool Conf = false>
+// Empty argument packs keep the original kernel descriptors when confidence is off.
+template <bool Conf = false, class... Extra>
 __global__ void __launch_bounds__(Conf ? 512 : 256) HeadScreenLinInKernel(
     const float* __restrict__ src, const __half* __restrict__ suh, __half* __restrict__ xh, int I, int R,
-    float* x_norm_sq = nullptr) {
+    Extra... extra) {
+  static_assert(sizeof...(Extra) == int(Conf));
+  float* x_norm_sq{extra...};
   const int blocks = I >> 7;
   const int w = static_cast<int>(blockIdx.x) * (Conf ? 16 : 8) + (static_cast<int>(threadIdx.x) >> 5);
   if (w >= R * blocks) return;
@@ -91,11 +94,13 @@ __global__ void __launch_bounds__(Conf ? 512 : 256) HeadScreenLinInKernel(
 
 // GPU load-time 2-bit quantizer directly from front-ordered EXL3 tiles into front-ordered tile-paired layout
 // [gp][tile][half*16 + r16]. No host weight matrix, 32 KiB LDS, ~62 ms on V=248,320 H=2048.
-template <int K, bool Conf = false>
+template <int K, bool Conf = false, class... Extra>
 __global__ void __launch_bounds__(256) BuildHeadScreenQ2Kernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ svh,
     int I, int O, int front_s, uint4* __restrict__ out_words_t, __half* __restrict__ out_scales_t,
-    float* blk_mse = nullptr) {
+    Extra... extra) {
+  static_assert(sizeof...(Extra) == int(Conf));
+  float* blk_mse{extra...};
   constexpr int T = 8 * K;
   const int A = I >> 4;
   const int B = O >> 4;
@@ -214,10 +219,12 @@ __global__ void __launch_bounds__(256) BuildHeadScreenQ2Kernel(
 
 // Fast front-ordered 2-bit screen GEMV for R = 1..2 (contiguous group-64, 1025.5*sum_x VALU-halved unpack).
 // Achieves 221.8 GB/s cold on gfx1151 (0.645 ms on V=248,320 H=2048). SCRATCH=0.
-template <int H, int NR, bool Conf = false>
+template <int H, int NR, bool Conf = false, class... Extra>
 __global__ void __launch_bounds__(256) HeadScreenQ2TileVecKernel(
     const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
-    const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima, HeadScreenStats stats = {}) {
+    const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima, Extra... extra) {
+  static_assert(sizeof...(Extra) == int(Conf));
+  HeadScreenStats stats{extra...};
   static_assert(NR == 1 || NR == 2);
   constexpr int L = H / 64;
   constexpr int kLPairs = L / 2;
@@ -358,10 +365,12 @@ __device__ __forceinline__ prefill::H16 HeadScreenUnpackQ2_16(uint32_t w, _Float
 }
 
 // Single-pass R = 3..16 FP16 WMMA front-ordered 2-bit screen (16 KiB LDS -> 4 WGs/CU). SCRATCH=0.
-template <int H, bool Conf = false>
+template <int H, bool Conf = false, class... Extra>
 __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
-    const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima, HeadScreenStats stats = {}) {
+    const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima, Extra... extra) {
+  static_assert(sizeof...(Extra) == int(Conf));
+  HeadScreenStats stats{extra...};
   constexpr int L = H / 64;
   // The final Inkling chunk contains four groups. Never read past the last input row or weight pair.
   constexpr int kChunks = (L + 7) / 8;

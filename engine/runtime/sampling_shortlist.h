@@ -35,8 +35,9 @@ __device__ inline bool RaceContender(double gap, double temperature, uint64_t ke
 
 template <bool Race, bool MinP = false>
 __global__ void __launch_bounds__(256) SamplingShortlistKernel(const float* logits, int vocab, RowPeaks peaks,
-                                                              double temperature, uint64_t seed, uint64_t pos,
-                                                              Shortlist* out, double max_gap = 0) {
+                                                              double temperature_or_gap, uint64_t seed, uint64_t pos,
+                                                              Shortlist* out) {
+  const double temperature = temperature_or_gap;
   __shared__ unsigned counts[kTailBins];
   const int r = blockIdx.y;
   Shortlist& list = out[r];
@@ -57,6 +58,7 @@ __global__ void __launch_bounds__(256) SamplingShortlistKernel(const float* logi
     if constexpr (MinP) {
       // Gather the whole min-p support, including boundary ties. The host
       // repeats the double-precision weight comparison before the keyed draw.
+      const double max_gap = temperature_or_gap;
       if (gap > max_gap) continue;
     } else if constexpr (Race) {
       if (!RaceContender(gap, temperature, key, i)) continue;
@@ -92,7 +94,7 @@ inline std::vector<Shortlist> CollectShortlists(const float* logits, int vocab, 
   const dim3 grid(128, unsigned(peaks.size()));
   if (GatherMinP && o.top_p == 1 && o.min_p > 0 && o.min_p <= 1) {
     const double gap = (-std::log(o.min_p) + 1e-12) * o.temperature;
-    SamplingShortlistKernel<true, true><<<grid, 256>>>(logits, vocab, p, o.temperature, o.seed, pos, device, gap);
+    SamplingShortlistKernel<true, true><<<grid, 256>>>(logits, vocab, p, gap, o.seed, pos, device);
   } else if (o.top_p == 1)
     SamplingShortlistKernel<true><<<grid, 256>>>(logits, vocab, p, o.temperature, o.seed, pos, device);
   else
