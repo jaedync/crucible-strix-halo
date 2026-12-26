@@ -58,6 +58,10 @@ pub(crate) struct Batch {
     pub options: Dict,
 }
 
+fn no_room() -> ApiError {
+    ApiError::param("Leave room for the pro evidence.", "max_tokens").with_code(escalate::NO_ROOM)
+}
+
 impl Wave {
     fn new(phase: Phase, count: usize, context: String) -> Self {
         Self { phase, count, context }
@@ -78,7 +82,7 @@ impl Wave {
             request.stop.clear();
         }
         if !self.context.is_empty() {
-            add_context(&mut request, &self.context)?;
+            add_context(&mut request, &self.context, self.phase)?;
         }
         Ok(request)
     }
@@ -87,6 +91,9 @@ impl Wave {
         let request = self.request(base, recipe.sampling)?;
         let (mut request, ids, _) = service.plan(&request)?;
         if !request.enable_thinking || request.max_tokens < MIN_BUDGET {
+            if self.phase != Phase::Scout {
+                return Err(no_room().into());
+            }
             return Err(
                 ApiError::param("Reserve at least 64 tokens for pro thinking and the answer.", "max_tokens").into()
             );
@@ -105,8 +112,18 @@ impl Wave {
         }
         request.max_tokens = request.max_tokens.min(self.phase.budget(base.max_tokens));
         request.max_tokens_all = false;
-        let reserve = Request { max_tokens: request.max_tokens + extra as i64, ..request.clone() };
+        let mut reserve = Request { max_tokens: request.max_tokens + extra as i64, ..request.clone() };
+        if self.phase != Phase::Scout && !service.fits(&ids, &reserve) {
+            // Compress the internal budget, not the original request, when the evidence adds prompt rows.
+            request.max_tokens_all = true;
+            request = service.fit(&request, (ids.len() + extra) as i64)?;
+            request.max_tokens = request.max_tokens.min(self.phase.budget(base.max_tokens));
+            reserve.max_tokens = request.max_tokens + extra as i64;
+        }
         if request.max_tokens < MIN_BUDGET || !service.fits(&ids, &reserve) {
+            if self.phase != Phase::Scout {
+                return Err(no_room().into());
+            }
             return Err(ApiError::param("Leave room for the pro strategy in the context.", "max_tokens").into());
         }
         let mut cap = self.phase.cap(request.max_tokens);
@@ -141,7 +158,7 @@ impl Wave {
 }
 
 /// Keep the original chat template, system role and turn order. The extra material is untrusted user-level data.
-fn add_context(request: &mut Request, context: &str) -> Result<(), ApiError> {
+fn add_context(request: &mut Request, context: &str, phase: Phase) -> Result<(), ApiError> {
     let last = request.messages.iter_mut().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("user"));
     let Some(Value::Dict(message)) = last else {
         return Err(ApiError::param("Include a user question for pro.", "messages"));
@@ -149,8 +166,13 @@ fn add_context(request: &mut Request, context: &str) -> Result<(), ApiError> {
     let Some(Value::Str(question)) = message.get_mut("content") else {
         return Err(ApiError::param("Use a text question for pro.", "messages"));
     };
-    question.push_str("\n\n");
-    question.push_str(context);
+    if phase == Phase::Synthesis {
+        // Keep even multiline formats verbatim, without guessing the language or duplicating the prompt.
+        *question = format!("{context}\n\nOriginal request and output requirements (verbatim):\n{question}");
+    } else {
+        question.push_str("\n\n");
+        question.push_str(context);
+    }
     Ok(())
 }
 
@@ -179,12 +201,32 @@ mod planning_tests {
     }
 
     #[test]
+    fn synthesis_ends_with_the_verbatim_request_not_a_candidate_format() {
+        let mut original = base();
+        let question = "Use **bold** for names.
+Return only this record:
+  Δ: <name>
+  count: <n>
+";
+        original.messages[1] = Value::Dict(crate::dict! {"role" => "user", "content" => question});
+        let context = synthesize::prompt(Domain::General, "wrong format", "critique");
+        let wave = Wave::new(Phase::Synthesis, 1, context);
+        let r = wave.request(&original, Sampling::TopK).unwrap();
+        let text = r.messages[1].get("content").unwrap().as_str().unwrap();
+        assert!(text.ends_with(question));
+        assert_eq!(text.matches(question).count(), 1);
+        assert!(text.contains("wrong format") && text.contains("critique"));
+        assert!(text.contains("Markdown") && text.contains("exact"));
+        assert!(crucible_chat::value::py_eq(&r.messages[0], &original.messages[0]));
+    }
+
+    #[test]
     fn reject_a_missing_or_non_text_root() {
         let mut request = base();
         request.messages.pop();
-        assert!(add_context(&mut request, "untrusted").is_err());
+        assert!(add_context(&mut request, "untrusted", Phase::Synthesis).is_err());
         request.messages.push(Value::Dict(crate::dict! {"role" => "user", "content" => Value::Null}));
-        assert!(add_context(&mut request, "untrusted").is_err());
+        assert!(add_context(&mut request, "untrusted", Phase::Synthesis).is_err());
     }
 
     #[test]

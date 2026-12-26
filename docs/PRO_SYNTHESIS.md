@@ -64,7 +64,8 @@ The open event reports `forked: true` for an actual confidence fork. An ordinary
 
 Internal jobs disable speculation. The GPU reports one untempered top-20 confidence value per sampled target token.
 The scheduler updates the lowest mean over 128 consecutive tokens. It uses the current mean until the first full window.
-The window stays with the job across KV pauses. Missing scores disable the early exit.
+The window stays with the job across KV pauses. The scheduler recalculates the sum every 1,024 scores to limit rounding errors.
+Missing scores disable the early exit.
 The branch score is the lowest segment score after strategy insertion. The controller excludes the two opening tokens when it inserts a strategy.
 
 Run the GPU regression with a freshly built standalone Qwen4 engine:
@@ -88,7 +89,8 @@ The controller removes the strategy tokens before it sends the response.
 
 Three or four complete scouts must agree at or above the calibrated confidence threshold.
 Their cluster must have at least 60 percent of the total confidence weight.
-The controller returns the strongest complete answer in that cluster. This path skips further inference.
+For equivalent results, the controller prefers a single final statement to a repeated one. Confidence breaks ties.
+The representative must also meet the threshold. The controller returns its original tokens and skips further inference.
 Missing confidence prevents this early return.
 
 The width limits parallel work. The controller uses the smaller of the requested width and the available slot count.
@@ -102,16 +104,21 @@ The width limits parallel work. The controller uses the smaller of the requested
 The deep wave receives a short summary of the scout disagreements.
 Both the summary and the final prompt include text from the first difference between each answer and the leading answer.
 The controller groups complete answers before it shortens them. It uses up to four distinct results and two decision excerpts per result.
+A response with different boxed results does not count as a vote for the last box alone.
+The controller ranks clusters by the number of complete answers, then by total confidence. It shows the count and the total number of complete answers.
 For code, one critique pass proposes a failing input for each candidate. The server treats each proposal as a hypothesis.
-The final pass checks disputed decisions and combines valid steps into a new answer.
-If this pass returns empty or truncated text, the controller uses the strongest complete cluster when one exists.
+The final pass receives the evidence before the original user text. This keeps the full request and its format instructions together.
+The final pass checks the leading result independently. Its instructions specify one final result and only the requested formatting.
+The controller reduces internal limits to fit the evidence in the context. It preserves the original request.
+If fewer than 64 tokens remain, it returns the leading complete answer when one exists.
+It uses the same fallback for an empty or truncated synthesis.
 
 | Pass | Maximum completion tokens | Reserved answer tokens at that limit |
 | --- | ---: | ---: |
 | Scout | 8192 | 1228 |
 | Deep | 16384 | 1536 |
 | Code critique | 1024 | 512 |
-| Synthesis | 1536 | 512 |
+| Synthesis | 2048 | 1024 |
 
 The client limit also applies to each pass. An explicit thinking budget must exceed two tokens. The smaller cap applies. At 4096 tokens, a branch reserves 1024 answer tokens.
 Each pass uses the thinking loop guard and the four-close limit. The controller disables the DRY penalty on internal jobs.
@@ -152,6 +159,7 @@ Use `live --max-tokens N` to set a common client limit from 64 to 16384 tokens. 
 The live command alternates the order of the solo and pro requests. Each uses the same seed and a default limit of 16384 tokens.
 The driver requests `crucible_metrics` for pro. This option includes all sampled final answers in `usage.crucible_metrics.pro_branches`.
 Each live branch reports its route, fork status, prompt length, completion length and confidence.
+An immediate end token can give a branch zero completion tokens. The evaluator keeps this branch in the sample count.
 Use this option only for evaluation. Keep the receipts private. They contain generated answers, token counts and wall times.
 The score command uses the existing Prime graders. Only the external Linux sandbox runs generated code.
 
