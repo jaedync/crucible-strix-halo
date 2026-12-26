@@ -123,6 +123,8 @@ pub struct OutView {
     pub matched: Option<String>,
     /// Where each call of a whole reply stands in its text (byte offsets). A call without a site follows the text.
     pub call_sites: Vec<usize>,
+    /// For thoughts after prose, the byte lengths of content and reasoning that preceded each thought.
+    pub reasoning_sites: Vec<(usize, usize)>,
     /// Whether max_tokens actually ended generation (None lets unit tests infer from finish_reason).
     pub max_tokens_truncated: Option<bool>,
     /// True when constrained streamed tool calls fell back after at least one call delta went out.
@@ -132,9 +134,13 @@ pub struct OutView {
 impl OutView {
     /// The text and the calls of a whole reply in the order in which the model wrote them.
     pub fn parts<'a>(&self, message: &'a Value) -> Vec<Part<'a>> {
+        self.parts_from(message, 0)
+    }
+
+    pub(crate) fn parts_from<'a>(&self, message: &'a Value, mut from: usize) -> Vec<Part<'a>> {
         let text = message.get("content").and_then(Value::as_str).unwrap_or("");
         let calls = message.get("tool_calls").and_then(Value::as_list).unwrap_or_default();
-        let (mut parts, mut from) = (vec![], 0);
+        let mut parts = vec![];
         for (index, call) in calls.iter().enumerate() {
             let at = self.call_sites.get(index).map_or(text.len(), |&at| at.clamp(from, text.len()));
             if at > from {

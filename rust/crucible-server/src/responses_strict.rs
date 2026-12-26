@@ -98,7 +98,8 @@ fn strict_budget(
         };
         if !unset.contains(&i) && matches!(function.get("strict"), Some(Value::Bool(true))) && counted(function, choice)
         {
-            let parameters = function.get("parameters").cloned().unwrap_or_else(empty_parameters);
+            let parameters =
+                function.get("parameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(empty_parameters);
             nodes.inspect(&parameters).ok()?;
             grammar.check(&parameters, "tools").ok()?;
         }
@@ -270,6 +271,27 @@ mod tests {
         let mut body = chat(&[with_strict("true"), with_strict("false")]);
         strict_default(&mut body, true, None);
         assert_eq!(strict_flags(&body), ["true", "false"]);
+    }
+
+    #[test]
+    fn null_tool_parameters_reserve_the_same_grammar_budget_as_absent() {
+        // The second schema fits with a one-node null, but not with the normalized five-node default.
+        let count = crucible_chat::tools::schema::MAX_GRAMMAR_SCHEMA_NODES - 6;
+        let examples = vec!["{}"; count].join(",");
+        for extra in ["", r#","parameters":null"#] {
+            let api = json(&format!(
+                r#"{{"input":"Read","tools":[
+                {{"type":"function","name":"a","strict":true{extra}}},
+                {{"type":"function","name":"b","parameters":{{"type":"object","examples":[{examples}]}}}}
+            ]}}"#
+            ));
+            let mut body = crate::responses_api::chat_body(&api).unwrap();
+            let mut options = crate::api::ValidateOptions::new("test");
+            options.call_form = Some("nemochonk".into());
+            strict_default(&mut body, true, options.call_form.as_deref());
+            crate::api::validate_request(&body, "chat", &options).unwrap();
+            assert_eq!(strict_flags(&body), ["true", "false"]);
+        }
     }
 
     #[test]
