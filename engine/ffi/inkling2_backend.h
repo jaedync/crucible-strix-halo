@@ -44,6 +44,11 @@ namespace crucible::ffi::inkling2 {
 
 inline constexpr int kInkling2MaxServeStreams = 8;
 inline constexpr int kInkling2MaxPrefillRows = 4096;
+
+// The ABI uses -1 for omission. The CLI also accepts zero for the same grid.
+inline constexpr int PrefillRows(int requested, bool exact) noexcept {
+  return requested > 0 ? requested : (exact ? 256 : 2048);
+}
 inline constexpr std::string_view kInkling2SessionLabel = "inkling2 session: ";
 
 using crucible::SteadyNowSeconds;
@@ -762,7 +767,7 @@ class Inkling2HostEngine final : public EngineBackend {
     }
     info_.vocab = geom_.unpadded_vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : 256;
+    info_.prefill_rows = PrefillRows(config.prefill_rows, /*exact=*/true);
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;

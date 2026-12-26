@@ -13,7 +13,9 @@
 use crate::pyjson::{self, DumpOptions, Duplicates, LoadOptions};
 use crate::pystr;
 use crate::reply_marks::{reply_text, Marks, ReplyMemory};
+use crate::tools::frame::{raw_string, Definitions};
 use crate::tools::output::tool_calls_delta;
+use crate::tools::schema::{resolve, WorkBudget};
 use crate::tools::{held_suffix, new_call_id};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
@@ -139,14 +141,14 @@ pub fn map_reasoning_effort(enable_thinking: bool, effort_word: Option<&str>, re
     let normalized = match raw {
         "low" | "medium" | "high" | "xhigh" => raw,
         "max" => "xhigh",
-        "none" | "off" | "minimal" if !enable_thinking => "low",
+        "none" | "off" | "minimal" => "low",
         other => {
             return Err(Error::Value(format!(
                 "Unsupported reasoning_effort: {other}. Expected one of: low, medium, high, xhigh."
             )));
         }
     };
-    if !enable_thinking && effort_word.is_none() {
+    if !enable_thinking {
         return Ok(Value::str("low"));
     }
     Ok(Value::str(normalized))
@@ -290,6 +292,14 @@ fn decode_atem_value(raw: &str) -> Value {
 /// Parse one or more `<atem:invoke name="...">...</atem:invoke>` tool calls from an ATEM payload.
 /// Returns `(name, compact_json_arguments)` pairs, or an explicit error string on malformed XML.
 pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, String)>, String> {
+    parse_atem_with_schema(payload, None)
+}
+
+fn parse_atem_with_schema(
+    payload: &str,
+    definitions: Option<&Definitions>,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let mut budget = WorkBudget::new();
     let trimmed = payload.trim();
     if trimmed.is_empty() {
         return Err("empty ATEM tool call block".into());
@@ -317,6 +327,10 @@ pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, Str
         };
         let body = &trimmed[body_start..body_start + rel_close];
         // Guard against an unclosed <atem:parameter ...> tag inside this invoke block.
+        let root = definitions.and_then(|defs| defs.get(&name))
+            .and_then(|function| function.get("parameters"));
+        let properties = root.map(|schema| resolve(schema, schema, 0, &mut budget))
+            .transpose().map_err(|e| e.to_string())?.and_then(|schema| schema.get("properties"));
         let mut param_count = 0usize;
         let mut args = Dict::new();
         for pcaps in PARAM_RE.captures_iter(body) {
@@ -326,7 +340,12 @@ pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, Str
                 return Err("ATEM <atem:parameter> missing non-empty name attribute".into());
             }
             let raw_val = pcaps.get(3).map_or("", |c| c.as_str());
-            args.insert(key, decode_atem_value(raw_val));
+            // The template writes string values verbatim, including quotes and JSON-looking text.
+            let string = match (root, properties.and_then(|p| p.get(&key))) {
+                (Some(root), Some(schema)) => raw_string(schema, root, &mut budget).map_err(|e| e.to_string())?,
+                _ => false,
+            };
+            args.insert(key, if string { Value::str(raw_val) } else { decode_atem_value(raw_val) });
             param_count += 1;
         }
         let open_param_tags = body.matches("<atem:parameter").count();
@@ -432,6 +451,7 @@ enum ParserState {
 /// Incremental, chunk-split invariant streaming parser for Muse-Glimmer-1.5 assistant outputs.
 #[derive(Clone, Debug)]
 pub struct MuseGlimmerStreamParser {
+    definitions: Option<std::rc::Rc<Definitions>>,
     state: ParserState,
     eos_seen: bool,
     finish_reason: Option<String>,
@@ -458,6 +478,7 @@ impl Default for MuseGlimmerStreamParser {
 impl MuseGlimmerStreamParser {
     pub fn new() -> Self {
         MuseGlimmerStreamParser {
+            definitions: None,
             state: ParserState::Between,
             eos_seen: false,
             finish_reason: None,
@@ -474,6 +495,11 @@ impl MuseGlimmerStreamParser {
             messages: Marks::new(),
             late_thought: false,
         }
+    }
+
+    pub fn with_definitions(mut self, definitions: std::rc::Rc<Definitions>) -> Self {
+        self.definitions = Some(definitions);
+        self
     }
 
     pub fn stopped(&self) -> bool {
@@ -546,7 +572,7 @@ impl MuseGlimmerStreamParser {
                             self.malformed.push(UNTERMINATED_CALL.into());
                         } else {
                             let mut delta = MuseGlimmerDelta::default();
-                            match parse_atem_invokes(&remaining) {
+                            match parse_atem_with_schema(&remaining, self.definitions.as_deref()) {
                                 Ok(calls) => {
                                     for (name, args) in calls {
                                         self.record_tool_call(&mut delta, name, args);
@@ -758,7 +784,7 @@ impl MuseGlimmerStreamParser {
         self.buf.drain(..pos + tag.len());
         self.tool_scan_from = 0;
         self.keep_payload(&payload);
-        match parse_atem_invokes(&payload) {
+        match parse_atem_with_schema(&payload, self.definitions.as_deref()) {
             Ok(calls) => {
                 for (name, arguments) in calls {
                     self.record_tool_call(delta, name, arguments);

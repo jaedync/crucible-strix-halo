@@ -161,16 +161,16 @@ fn check_lines(dir: &Path) -> String {
 
 /// (family, measured sizes, default ladders, startup checks).
 const GOLDEN: [(FamilyId, [&str; 3]); 10] = [
-    (FamilyId::NemoChonk, ["337e9d4d695e4cdf", "ae53fe329169b481", "ccdb3f822834e838"]),
-    (FamilyId::DeepseekV41, ["1ced35c31cddd77d", "c59af824fbfbf7a5", "6f21ea415e839dad"]),
-    (FamilyId::Glm, ["a09ef0d118b6fb7c", "cc5d04f92b2343c2", "b8ceb78419a8abdb"]),
-    (FamilyId::Inkling, ["aa62d5e3665660f6", "dfa70583453b9751", "6f893de7c6fffaa0"]),
-    (FamilyId::MuseGlimmer, ["7cfc5f70ebe1a54e", "8cd06409d9b73b36", "7cc2e7531116a4b3"]),
-    (FamilyId::Hy4, ["f59085ebdc272aa4", "ae82cf96541da5b8", "ccdb3f822834e838"]),
-    (FamilyId::Qwen4Dense, ["98823e60bef2a302", "0a2115437cb30841", "5e939329e8828967"]),
-    (FamilyId::Qwen4Moe, ["edd71b79a8ebbcea", "7d42cbe38bb92901", "f354f003bf5a215b"]),
-    (FamilyId::FlashNext, ["d7acb63d3555b2c2", "fc32985dafcf6056", "2d0a95a6decfe64a"]),
-    (FamilyId::Unknown, ["9d5cb30010680fea", "fc32985dafcf6056", "6aeb0fd6cd9ada27"]),
+    (FamilyId::NemoChonk, ["78f810c0ed764c52", "c64dc107195a4035", "ccdb3f822834e838"]),
+    (FamilyId::DeepseekV41, ["f2cca0b7388d8022", "c59af824fbfbf7a5", "6f21ea415e839dad"]),
+    (FamilyId::Glm, ["4a7f6c7e0f5203e3", "cc5d04f92b2343c2", "1ed7f245755e8825"]),
+    (FamilyId::Inkling, ["ba17e5e8c71e3826", "dfa70583453b9751", "c797a942a127d188"]),
+    (FamilyId::MuseGlimmer, ["e49431fca05edf49", "8cd06409d9b73b36", "7cc2e7531116a4b3"]),
+    (FamilyId::Hy4, ["7fe59263a18f3e46", "ae82cf96541da5b8", "ccdb3f822834e838"]),
+    (FamilyId::Qwen4Dense, ["dfcd1dcccf936580", "976fdc55a227d2f8", "11c41aa61d0b5474"]),
+    (FamilyId::Qwen4Moe, ["894b47be8017c0c0", "46a6a1f56dcc43fa", "78c5e7e01bb24ae1"]),
+    (FamilyId::FlashNext, ["a49c1873646f319d", "2294db207a62296c", "eaeec8d96058bc1a"]),
+    (FamilyId::Unknown, ["993c33ca8fdb3aaa", "2294db207a62296c", "0a52a6f8efd3bfac"]),
 ];
 
 #[test]
@@ -248,16 +248,16 @@ fn damage_config(dir: &Path, family: FamilyId) {
 
 /// (family, storage modes with a good config, all sections with an unreadable config).
 const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 10] = [
-    (FamilyId::NemoChonk, ["256152105d57eb07", "6950fca7c94c3571"]),
-    (FamilyId::DeepseekV41, ["3876581e6472546f", "1ccdf4479d30ac00"]),
-    (FamilyId::Glm, ["0005942cabf8698e", "9e7d316ca06fc332"]),
-    (FamilyId::Inkling, ["33d221d109ba3642", "e3047670d4afb637"]),
-    (FamilyId::MuseGlimmer, ["54efc2ed4461ee08", "1f901e0efd22e9b6"]),
-    (FamilyId::Hy4, ["787292856641f55b", "292e44fbf2eee434"]),
-    (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "357e6876d5aa4ca9"]),
-    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "e769098333c9c740"]),
-    (FamilyId::FlashNext, ["0fcdd7488abc5726", "a684e3d653aba221"]),
-    (FamilyId::Unknown, ["be0bf26ab0d88811", "30bdae9afffc4771"]),
+    (FamilyId::NemoChonk, ["256152105d57eb07", "88131631cec27b67"]),
+    (FamilyId::DeepseekV41, ["3876581e6472546f", "4982a0f1918f9f49"]),
+    (FamilyId::Glm, ["0005942cabf8698e", "a19dbd138b905296"]),
+    (FamilyId::Inkling, ["33d221d109ba3642", "e907ccda9559d7b5"]),
+    (FamilyId::MuseGlimmer, ["54efc2ed4461ee08", "30593f1ccc94c7f2"]),
+    (FamilyId::Hy4, ["787292856641f55b", "6e201fed4b59c56f"]),
+    (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "b2a233abea451acc"]),
+    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "7aa046d949537e11"]),
+    (FamilyId::FlashNext, ["0fcdd7488abc5726", "05df8b0b954d3cc1"]),
+    (FamilyId::Unknown, ["be0bf26ab0d88811", "5ed8e447edfbbd1f"]),
 ];
 
 #[test]

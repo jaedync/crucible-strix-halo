@@ -144,7 +144,8 @@ fn all_slots_share_weights_and_unified_kv_pool_with_o1_peer_state() {
             let overflow = streams as u64 * 412_160;
             let expected = base + (64 + prompt) * mib + lookup + overflow;
             let mut h = host(96, 80);
-            let kb = (expected + (8192 + 2048) * mib).div_ceil(1024);
+            // The incoming GDP checkpoint coexists with the cache until StoreGrid evicts a payload.
+            let kb = (expected + (8192 + 2048) * mib + 31_666_176).div_ceil(1024);
             h.mem_available_kb = Some(kb);
             assert_eq!(admit_layout(&h, ctx, streams, resume, 8192, 2048).unwrap(), expected);
             h.mem_available_kb = Some(kb - 1);

@@ -1027,6 +1027,8 @@ mod tests {
         let resp = String::from_utf8_lossy(&buf[..n]);
         assert!(!resp.contains("100 Continue"), "must not emit 100 Continue before auth: {resp}");
         assert!(resp.starts_with("HTTP/1.1 401 "), "{resp}");
+        // A client waiting for permission never sends the refused body. Read through EOF before closing.
+        unauth.read_to_end(&mut Vec::new()).unwrap();
         drop(unauth);
 
         // 2. Disallowed Host must receive 403 with NO 100 Continue.
@@ -1054,6 +1056,13 @@ mod tests {
         assert!(!resp.contains("100 Continue"), "GET must not emit 100 Continue: {resp}");
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
         drop(get_expect);
+
+        let mut get_error = TcpStream::connect(addr).unwrap();
+        get_error.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        get_error.write_all(b"GET /missing HTTP/1.1\r\nHost: allowed.example\r\nAuthorization: Bearer secret\r\nContent-Length: 16\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        get_error.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
 
         // 4. Valid auth + allowed Host + POST framing must emit 100 Continue, then 200 OK once body arrives.
         let payload = br#"{"content":"hi"}"#;

@@ -108,8 +108,8 @@ const GOLDEN: [(&str, &str, &str, &str); 9] = [
     ("glm5next", ROOM_2, "None", THINKING_1),
     ("deepseekv41", ROOM_3, "Some(\"deepseekv41\")", THINKING_0),
     ("nemochonk", ROOM_2, "Some(\"nemochonk\")", THINKING_0),
-    ("inkling2", ROOM_0, "None", THINKING_0),
-    ("muse_glimmer", ROOM_0, "None", THINKING_0),
+    ("inkling2", ROOM_3, "None", THINKING_0),
+    ("muse_glimmer", ROOM_3, "None", THINKING_0),
 ];
 
 #[test]

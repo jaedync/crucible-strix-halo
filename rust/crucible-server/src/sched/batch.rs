@@ -453,7 +453,14 @@ impl Batch {
 
     /// Maximum events (tokens plus done) that one decode pass can publish for a request.
     pub fn pass_event_budget(&self) -> usize {
-        self.spec_span + 1
+        // DFlash limits proposals independently of the target's CRUCIBLE_SPEC_SPAN.
+        let cfg = self.shared.config();
+        // The event parser permits a full pass when an older DFlash engine omits its depth.
+        if cfg.has_dflash && cfg.max_spec == 0 {
+            return SPEC_SPAN_MAX + 1;
+        }
+        let proposals = cfg.max_spec.clamp(0, SPEC_SPAN_MAX as i64 - 1) as usize;
+        self.spec_span.max(proposals + 1) + 1
     }
 
     fn emit(&self, line: &str) {

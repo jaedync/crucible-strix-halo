@@ -1,0 +1,273 @@
+//! Muse-Glimmer device arenas. Keep layout selection and final startup on the same estimate.
+use super::formats::MuseGlimmerConfig;
+use super::mtp_fetch::read_safetensors_header;
+use crucible_chat::{pyjson, Value};
+use std::path::Path;
+
+pub(super) fn validate_prefill(rows: Option<i64>) -> Result<(), String> {
+    // Invalid engine options must not turn into an overflow-sized memory estimate.
+    if rows.is_some_and(|n| !(0..=2048).contains(&n)) {
+        return Err("Muse-Glimmer requires --prefill in 0..2048.".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Draft {
+    weights: u64,
+    upload: u64,
+    ring: u64,
+    feature: u64,
+    q: u64,
+    kv: u64,
+    inter: u64,
+    conv: u64,
+    rank: u64,
+    top_k: u64,
+    block: u64,
+    tree: bool,
+}
+
+// Without a directory, the public sizing functions bound the stock BF16 assistant and tree verify.
+pub(super) const DENSE: Draft = Draft {
+    weights: 5_544_319_488,
+    upload: 6656 * 33280 * 2,
+    ring: 5 * 2048 * 1024 * 4,
+    feature: 5 * 6656,
+    q: 4096,
+    kv: 1024,
+    inter: 19968,
+    conv: 1664,
+    rank: 256,
+    top_k: 16,
+    block: 16,
+    tree: true,
+};
+
+fn align(n: u64) -> u64 {
+    n.saturating_add(255) & !255
+}
+
+// LoadDFlashDeviceWeights converts floats to BF16 but keeps EXL3 tiles and both scale vectors.
+fn arenas(path: &Path) -> Option<(u64, u64)> {
+    let (header, doc) = read_safetensors_header(path)?;
+    let payload = path.metadata().ok()?.len().checked_sub(8 + header)?;
+    let mut weights = 0u64;
+    let mut upload = 0u64;
+    for (name, tensor) in doc.as_dict()? {
+        if name == "__metadata__" {
+            continue;
+        }
+        let [Value::Int(start), Value::Int(end)] = tensor.get("data_offsets")?.as_list()? else { return None };
+        if *start < 0 || end <= start || *end as u64 > payload {
+            return None;
+        }
+        let bytes = (end - start) as u64;
+        let (device, scratch) = match tensor.get("dtype")?.as_str()? {
+            "I32" if name.ends_with(".mul1") => continue,
+            "I16" if name.ends_with(".trellis") => (bytes, bytes.checked_mul(2)?),
+            "F16" if name.ends_with(".suh") || name.ends_with(".svh") => (bytes, bytes),
+            "BF16" => (bytes, bytes),
+            "F16" => (bytes, bytes.checked_mul(4)?),
+            "F32" if bytes.is_multiple_of(4) => (bytes / 2, bytes.checked_add(bytes / 2)?),
+            _ => return None,
+        };
+        weights = weights.checked_add(align(device))?;
+        upload = upload.max(scratch);
+    }
+    (weights > 0).then_some((weights, upload))
+}
+
+impl Draft {
+    pub fn inspect(dir: &Path, tree: bool) -> Result<Self, String> {
+        let path = dir.join("config.json");
+        if !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
+            return Err("Muse-Glimmer --dflash needs a config.json of at most 1 MiB".into());
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read --dflash config.json: {e}"))?;
+        let cfg = pyjson::loads(&text).map_err(|e| format!("Invalid --dflash config.json: {e}"))?;
+        let (weights, upload) = arenas(&dir.join("model.safetensors"))
+            .ok_or("Invalid Muse-Glimmer --dflash model.safetensors header or payload")?;
+        let mut draft = Self::geometry(&cfg).ok_or("Invalid Muse-Glimmer --dflash geometry")?;
+        draft.weights = weights;
+        draft.upload = upload;
+        draft.tree = tree;
+        Ok(draft)
+    }
+
+    fn geometry(cfg: &Value) -> Option<Self> {
+        let size = |obj: &Value, key, cap| match obj.get(key)? {
+            Value::Int(n) if *n > 0 && *n <= cap => Some(*n as u64),
+            _ => None,
+        };
+        let dc = cfg.get("dflash_config")?;
+        let d = size(cfg, "hidden_size", 6656)?;
+        let layers = size(cfg, "num_hidden_layers", i32::MAX as i64)?;
+        let window = size(cfg, "sliding_window", i32::MAX as i64)?;
+        let head = size(cfg, "head_dim", 128)?;
+        let kv = head * size(cfg, "num_key_value_heads", 256)?;
+        let taps = dc.get("target_layer_ids")?.as_list()?.len() as u64;
+        let group = size(dc, "conv_group_size", 6656)?;
+        let block = size(dc, "block_size", 16)?;
+        if d != 6656 || d % group != 0 || !(1..=8).contains(&taps) || block < 2 {
+            return None;
+        }
+        Some(Self {
+            feature: taps * d,
+            kv,
+            block,
+            ring: align(layers.checked_mul(window)?.checked_mul(kv * 2)?).checked_mul(2)?,
+            q: head * size(cfg, "num_attention_heads", 256)?,
+            inter: size(cfg, "intermediate_size", i32::MAX as i64)?,
+            conv: 2 * size(dc, "conv_kernel_size", block as i64)? * (d / group),
+            rank: size(dc, "selector_rank", 256)?,
+            top_k: size(dc, "selector_top_k", 32)?,
+            ..DENSE
+        })
+    }
+
+    pub fn slot(self) -> u64 {
+        self.ring.saturating_add(128 * self.feature * 4)
+    }
+
+    pub fn load(self) -> u64 {
+        self.weights.saturating_add(self.upload)
+    }
+
+    // MuseDFlashDeviceWorkspace adds 16 bytes before aligning every float and integer span.
+    fn workspace(self, batch: u64, d: u64, stride: u64) -> u64 {
+        let Self { feature: f, q, kv, inter: i, conv, top_k: k, rank, block, .. } = self;
+        let b = block * batch;
+        let p = (block - 1) * batch;
+        let panel = (256 * f).max(3 * b * d).max(b * i);
+        let partial = (32 * 10 * d).max(32 * 4 * i).max(32 * 4 * (q + 2 * kv));
+        let done = (q + 2 * kv).max(2 * i).max(d).div_ceil(128);
+        let spans = [
+            128 * f,
+            256 * d,
+            256 * d,
+            256 * kv,
+            256 * kv,
+            b * d,
+            b * d,
+            b * d,
+            b * d,
+            b * conv,
+            b * conv,
+            b * q,
+            b * kv,
+            b * kv,
+            b * q,
+            b * i,
+            b * i,
+            p * d,
+            p * stride,
+            p * 64 * k,
+            p * k,
+            p * rank,
+            p * k * k,
+            p * k,
+            b,
+            p * 64 * k,
+            p * k,
+            p,
+            p,
+        ];
+        let metadata = 256; // MuseDFlashBatchMeta8
+        align(panel * 2)
+            + align(partial * 4)
+            + align(done * 4)
+            + metadata
+            + spans.into_iter().map(|n| align(4 * n + 16)).sum::<u64>()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Layout {
+    pub full: (i64, i64),
+    pub short: (i64, i64),
+    pub cache_mib: i64,
+    pub prefill_rows: i64,
+    pub draft: Option<Draft>,
+    pub exact: bool,
+}
+
+impl Layout {
+    pub fn fits(self, budget: u64, weights: u64, reserve: u64, cfg: &MuseGlimmerConfig) -> Result<u64, u64> {
+        let Self { full, short, cache_mib, prefill_rows, draft, exact } = self;
+        let streams = full.0.max(0).saturating_add(short.0.max(0)).max(1);
+        let rows = if prefill_rows > 0 { prefill_rows } else { full.1.clamp(1, if exact { 256 } else { 2048 }) };
+        let slots = |(count, ctx): (i64, i64)| {
+            let target = super::memory_fit::muse_glimmer_stream_bytes(cfg, ctx);
+            (count.max(0) as u64).saturating_mul(target.saturating_add(draft.map_or(0, Draft::slot)))
+        };
+        // The loader releases the one-tensor upload buffer before the session allocates its slots.
+        let session = workspace(cfg, streams, rows, draft, exact)
+            .saturating_add(slots(full))
+            .saturating_add(slots(short))
+            .saturating_add((cache_mib.max(0) as u64).saturating_mul(1 << 20));
+        let need = weights.saturating_add(reserve).saturating_add(session.max(draft.map_or(0, Draft::load)));
+        if need < u64::MAX && need <= budget {
+            Ok(need)
+        } else {
+            Err(need)
+        }
+    }
+}
+
+pub(super) fn workspace(cfg: &MuseGlimmerConfig, streams: i64, prefill: i64, draft: Option<Draft>, exact: bool) -> u64 {
+    let batch = if draft.is_some() { streams.clamp(1, 8) as u64 } else { 1 };
+    let verify = if draft.is_some_and(|a| a.tree) { 32 } else { 16 };
+    let rows = (prefill.max(1) as u64).max(verify * batch);
+    // Config dimensions are checked by the launcher. Bound public calls before multiplying spans.
+    let dims = [cfg.hidden_size, cfg.intermediate_size, cfg.q_heads, cfg.kv_heads, cfg.head_dim, cfg.vocab_size];
+    if rows > 4096 || !dims.iter().all(|n| (1..=1_048_576).contains(n)) {
+        return u64::MAX;
+    }
+    let [d, i, heads, kv_heads, dim, vocab] = dims.map(|v| v as u64);
+    let stride = vocab.next_multiple_of(128);
+    let (q, kv) = (heads * dim, kv_heads * dim);
+    let max_o = (2 * q + 2 * kv).max(2 * i).max(stride);
+    let panel = rows.next_multiple_of(128) * (4 * d).max(i);
+    let partial = (8 * max_o).max(128 * i).max(192 * d).max(128 * (2 * q + 2 * kv));
+    let tile = if !exact && rows >= 192 { 2 * d.saturating_mul(i.max(q).max(kv)).min(256 << 20) } else { 0 };
+    // MuseDeviceWorkspace: row buffers, panel scratch, split KV, tree paths and sampler.
+    let spans = [
+        rows,
+        1,
+        24,
+        rows * d,
+        rows * d,
+        rows * q,
+        rows * kv,
+        rows * kv,
+        rows * q,
+        rows * q,
+        rows * d,
+        rows * i,
+        rows * i,
+        verify * batch * stride,
+        panel / 2,
+        partial,
+        max_o.div_ceil(128),
+        heads * 16 * dim,
+        heads * 16,
+        heads * 16,
+        8 * 1184 / 4,
+        8192,
+        8192,
+        16384,
+        256,
+        512,
+        512,
+        256,
+    ];
+    let target = spans.into_iter().map(|n| align(4 * n)).sum::<u64>() + align(tile);
+    let Some(a) = draft else { return target };
+    let staging = align((cfg.total_sliding_layers.max(0) as u64).saturating_mul(verify * kv * 2)).saturating_mul(2);
+    target
+        .saturating_add(a.weights)
+        .saturating_add(a.workspace(batch, d, stride))
+        .saturating_add(align(rows * a.feature * 4))
+        .saturating_add(staging.saturating_mul(batch + 1))
+}

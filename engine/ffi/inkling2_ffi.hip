@@ -1193,7 +1193,7 @@ class Inkling2GpuEngine final : public EngineBackend {
     }
     info_.vocab = geom_.unpadded_vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : (crucible::NumericsExact() ? 256 : 2048);
+    info_.prefill_rows = inkling2::PrefillRows(config.prefill_rows, crucible::NumericsExact());
     if (geom_.top_k != geom_.NativeTopK()) {
       info_.prefill_rows = crucible::inkling2::Inkling2MaxPrefillRowsForTopK(info_.prefill_rows, geom_.top_k);
     }

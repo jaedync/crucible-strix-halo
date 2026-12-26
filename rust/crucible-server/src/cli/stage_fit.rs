@@ -50,6 +50,13 @@ pub(super) fn batch_extra_bytes(qwen4: bool, prefill: Option<i64>, stock_k: Opti
     .extra(prefill, stock_k.unwrap_or(native_k(qwen4)))
 }
 
+/// Include the joined tail of a merged bulk launch, as in the routing workspace.
+pub(super) fn launch_room(prefill: Option<i64>) -> u64 {
+    let grid = prefill.unwrap_or(4096).clamp(0, 4096) as u64;
+    let setting = env::var("CRUCIBLE_PF_LAUNCH_ROWS").ok();
+    Stage { launch: setting.as_deref(), ..Default::default() }.room_rows(grid).max(grid)
+}
+
 impl Stage<'_> {
     // model/flashnext/prefill_launch.h: only the 4096-row grid merges by default.
     fn room_rows(&self, grid: u64) -> u64 {

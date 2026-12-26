@@ -65,7 +65,7 @@ pub(crate) fn validate_with_recipe(
         r.choice_seeds = choice_seeds(r.seed, choices, controls.contains_key("seed"));
     }
     r.render_tools = input.render_tools(&r.tools);
-    resolve_phase_sampling(&mut r, &controls, o.vocab, &o.defaults.output_sampling_preset)?;
+    resolve_phase_sampling(&mut r, &controls, o)?;
     Ok((r, rules))
 }
 
@@ -327,7 +327,13 @@ impl Input<'_> {
         mut penalties: [f64; 3],
     ) -> Result<(), ApiError> {
         let (controls, vocab) = (self.controls, self.o.vocab);
-        let supplied = SAMPLING_DEFAULT_FIELDS.iter().filter(|k| controls.contains_key(**k));
+        // Phase rebasing also needs the two penalty overrides that do not vary with thinking mode.
+        let fields: &[&str] = if controls.contains_key("output_sampling") || controls.contains_key("tool_sampling") {
+            &OUTPUT_SAMPLING_FIELDS
+        } else {
+            &SAMPLING_DEFAULT_FIELDS
+        };
+        let supplied = fields.iter().filter(|k| controls.contains_key(**k));
         r.supplied_sampling = supplied.map(|s| s.to_string()).collect();
         let scoring = asks_scores(self.body);
         let temp_default = if scoring { Value::Int(0) } else { Value::Float(defaults.temperature) };

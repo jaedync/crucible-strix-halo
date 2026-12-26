@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -249,7 +250,8 @@ inline size_t EstimateLinearBytes(st::Checkpoint& ck, const std::string& prefix,
   return Align256(CheckedMul3(size_t(out_dim), size_t(in_dim), elem_b));
 }
 
-inline MuseDeviceWeights UploadMuseCheckpoint(st::Checkpoint& ck, const MuseGlimmerGeometry& g) {
+inline MuseDeviceWeights UploadMuseCheckpoint(st::Checkpoint& ck, const MuseGlimmerGeometry& g,
+                                               const std::function<void(size_t)>& check = {}) {
   if (!g.IsValid() || g.head_dim > 128 || (g.head_dim % 32) != 0) {
     throw std::invalid_argument("muse_glimmer GPU: unsupported geometry (requires valid geometry with head_dim in {32,64,96,128})");
   }
@@ -266,7 +268,9 @@ inline MuseDeviceWeights UploadMuseCheckpoint(st::Checkpoint& ck, const MuseGlim
   const size_t embed_bytes = Align256(CheckedMul3(size_t(g.vocab), size_t(g.hidden), sizeof(uint16_t)));
   const size_t norm_bytes = Align256(size_t(g.hidden) * sizeof(float));
   const size_t head_bytes = EstimateLinearBytes(ck, "lm_head", g.hidden, g.vocab, exl3, /*allow_padded_out=*/true);
-  dw.global_arena = DeviceArena(CheckedAddBytes(CheckedAddBytes(embed_bytes, norm_bytes), head_bytes));
+  const size_t global_bytes = CheckedAddBytes(CheckedAddBytes(embed_bytes, norm_bytes), head_bytes);
+  if (check) check(global_bytes);
+  dw.global_arena = DeviceArena(global_bytes);
   dw.embed_tokens = dw.global_arena.UploadVector(ReadFloatTensorAsBf16(ck, kp + "embed_tokens.weight"));
   dw.final_norm = dw.global_arena.UploadVector(detail::ReadFloatTensorF32(ck, kp + "norm.weight"));
   dw.lm_head = UploadCheckpointLinear(ck, dw.global_arena, "lm_head", g.hidden, g.vocab, exl3, true);
@@ -297,6 +301,7 @@ inline MuseDeviceWeights UploadMuseCheckpoint(st::Checkpoint& ck, const MuseGlim
     const int l1 = ((grp + 1) * g.layers) / n_groups;
     size_t grp_bytes = 0;
     for (int l = l0; l < l1; ++l) grp_bytes = CheckedAddBytes(grp_bytes, layer_bytes(l));
+    if (check) check(grp_bytes);
     dw.layer_arenas[size_t(grp)] = DeviceArena(grp_bytes);
     dw.total_weight_bytes += dw.layer_arenas[size_t(grp)].capacity;
     DeviceArena& arena = dw.layer_arenas[size_t(grp)];
@@ -353,7 +358,8 @@ struct MuseDFlashDeviceWeights {
 };
 
 inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const std::string& dir,
-                                                                        const MuseGlimmerGeometry& target) {
+                                                                        const MuseGlimmerGeometry& target,
+                                                                        const std::function<void(size_t)>& check = {}) {
   const MuseGlimmerDFlashGeometry g = ParseDFlashConfigJson(dir + "/config.json", target);
   if (g.head_dim > 128 || (g.head_dim % 32) != 0 || g.selector_rank > 256 || (g.FeatureWidth() % 4) != 0) {
     throw std::invalid_argument(
@@ -399,6 +405,7 @@ inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const st
   auto w = std::make_unique<MuseDFlashDeviceWeights>();
   w->geom = g;
   w->format = sum.format;
+  if (check) check(total);
   w->arena = DeviceArena(total);
 
   auto up_bf16 = [&](const std::string& name) -> const uint16_t* {

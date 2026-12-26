@@ -19,6 +19,8 @@ use std::path::Path;
 
 mod dsv41_sidecar;
 mod ladders;
+mod qsa;
+pub(super) use qsa::cache_bytes as qsa_cache_bytes;
 mod startup_check;
 
 use dsv41_sidecar::dsv41_expert_sidecar_layout;
@@ -51,8 +53,8 @@ fn mtp_rows(context: i64, window: i64) -> i64 {
 }
 /// Runtime scratch and working set for wide layouts, including four dense streams.
 const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
-/// Vision encoder scratch allowance for Qwen4 and Flash-Next at default 2560x1440 pixels (matches VisionEncoder::ScratchBytesFor).
-pub const QWEN_VISION_SCRATCH_BYTES: u64 = 448 * BYTES_PER_MIB;
+/// VisionEncoder::ScratchBytesFor at the largest accepted image (16,384 patches).
+pub const QWEN_VISION_SCRATCH_BYTES: u64 = 456 * BYTES_PER_MIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
 /// Smaller default conversation caches for a layout that does not fit with the first choice.
@@ -196,12 +198,15 @@ impl SlotStorage {
     }
 
     fn private_slot_bytes(self, qwen4: bool, ctx: i64, full_ctx: i64) -> u64 {
-        let (qsa_layers, heads, wide) = if qwen4 { (10, 32, 8192) } else { (12, 48, 10240) };
         let rows = mtp_rows(full_ctx, self.window).min(ctx);
-        let mtp = self.qsa_layer_bytes(rows);
+        self.qsa_layer_bytes(rows) + self.recurrent_bytes(qwen4)
+    }
+
+    fn recurrent_bytes(self, qwen4: bool) -> u64 {
+        let (qsa_layers, heads, wide) = if qwen4 { (10, 32, 8192) } else { (12, 48, 10240) };
         let gdn = (heads * 128 * 128 + 64 + 16 * wide + heads * self.pending_rows * 258) * 4;
         let ple_ring = 16 * wide * 4;
-        mtp + 3 * qsa_layers * gdn + ple_ring
+        3 * qsa_layers * gdn + ple_ring
     }
 }
 
@@ -1181,10 +1186,13 @@ impl QsaLayout {
             }
             None => storage.private_slot_bytes(is_qwen4, rows, ctx),
         };
+        let hidden = dense.as_ref().map_or_else(|| qsa::hidden_size(fp), |cfg| cfg.hidden_size as u64);
+        let paged = !self.static_backend && self.short_streams == 0;
+        let cache = qsa_cache_bytes(self.cache_mib, paged);
         let mut state = fp.head_screen_bytes
             .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4) })
-            .saturating_add(if self.vision { QWEN_VISION_SCRATCH_BYTES } else { 0 });
-        let (kv, kv_label) = if self.static_backend || self.short_streams > 0 {
+            .saturating_add(self.auxiliary(fp, moe, hidden));
+        let (kv, kv_label) = if !paged {
             let short = self.short_streams.clamp(0, self.streams.max(1)) as u64;
             let full = streams - short;
             let sc = self.short_ctx.clamp(0, ctx) + crate::sched::batch::PASS_ROWS;
@@ -1199,13 +1207,19 @@ impl QsaLayout {
             let (slots, pool, label) = paged_qsa_bytes(
                 fp, dense.as_ref(), storage, streams, ctx as u64, self.kv_min_segments, private(ctx),
             );
-            state = state.saturating_add(slots);
+            // StoreCheckpointPayload keeps at least four recurrent states and reuses one spare.
+            let checkpoint = match &dense {
+                Some(cfg) => cfg.private_slot_bytes(storage.pool_bf16, storage.compact, 0),
+                None => storage.recurrent_bytes(is_qwen4),
+            };
+            let live = (cache / checkpoint.max(1)).max(4).saturating_add(1).saturating_mul(checkpoint);
+            state = state.saturating_add(slots).saturating_add(live.saturating_sub(cache));
             (pool, label)
         };
         let ple = if !fp.family.caps().has_ple_table || self.ple_host_active { 0 } else { fp.ple_bytes };
         UmaBudget {
             weights: fp.weights_bytes.saturating_add(ple), state_and_scratch: state, kv, kv_label,
-            cache: (self.cache_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB),
+            cache,
             reserve: (self.reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB),
         }
     }
@@ -1222,14 +1236,22 @@ impl UmaDefaults {
         moe: MoeFit,
         exact: bool,
     ) -> Result<u64, u64> {
-        let weights = fp.weights_bytes.saturating_add(moe.inkling_draft_bytes(self.streams, exact));
-        let fixed = (self.host_reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB)
-            .saturating_add(fp.head_screen_bytes)
-            .saturating_add(moe.inkling_workspace(self.streams, exact));
-        memory_fit::inkling2_layout_fits_uma(
-            budget, weights, fixed, cfg, self.streams - self.short_streams, self.ctx,
-            self.short_streams, self.short_ctx, self.conversation_cache_mib, cfg.has_mtp && !moe.dflash,
-        )
+        let mtp = cfg.has_mtp && !moe.dflash;
+        let draft = if mtp {
+            super::moe_fit::INKLING_MTP_EXPANSION + moe.inkling_mtp_bytes(exact)
+        } else {
+            moe.inkling_draft_bytes(self.streams, exact)
+        };
+        let weights = fp.weights_bytes.saturating_add(draft);
+        let reserve = (self.host_reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+        let load = fp.weights_bytes.saturating_add(reserve).saturating_add(moe.inkling_upload_bytes(mtp));
+        let fixed = reserve.saturating_add(fp.head_screen_bytes).saturating_add(moe.inkling_workspace(self.streams, exact));
+        let session = memory_fit::inkling2_layout_fits_uma(
+            u64::MAX, weights, fixed, cfg, self.streams - self.short_streams, self.ctx,
+            self.short_streams, self.short_ctx, self.conversation_cache_mib, mtp,
+        )?;
+        let need = session.max(load);
+        if need < u64::MAX && need <= budget { Ok(need) } else { Err(need) }
     }
 }
 
@@ -1249,6 +1271,8 @@ pub(super) fn glm5next_head_bytes(cfg: &formats::Glm5NextConfig, run: memory_fit
     cfg.vocab_size as u128 * (cfg.hidden_size as u128 / 64) * (16 + 2)
 }
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod family_golden_tests;
 
@@ -1288,6 +1312,7 @@ mod tests {
             let bytes = need.total();
             let weights = if family == 1 || ple_host_active { 24 } else { 34 };
             prop_assert_eq!(need.weights, weights << 30);
+            let cache_mib = if cache_mib == 0 && !static_backend { 2048 } else { cache_mib };
             let host_bytes = (cache_mib + reserve_mib) as u64 * BYTES_PER_MIB;
             prop_assert_eq!(bytes, need.weights + need.state_and_scratch + need.kv + host_bytes);
             prop_assert_eq!(need.cache, cache_mib as u64 * BYTES_PER_MIB);
@@ -1296,7 +1321,9 @@ mod tests {
             let fewer = budget(QsaLayout { streams: streams.max(2) - 1, ..layout });
             let text = budget(QsaLayout { vision: false, ..layout });
             prop_assert!(bytes >= smaller.total() && bytes >= fewer.total());
-            prop_assert_eq!(bytes - text.total(), if vision { 448 << 20 } else { 0 });
+            let width = if family == 2 { 2560 } else { 2048 };
+            let slot = (72 << 20) + (ctx as u64).min(19_968 + 8190) * width * 2 + ctx as u64 * 16;
+            prop_assert_eq!(bytes - text.total(), if vision { (456 << 20) + slot * streams as u64 } else { 0 });
             if !static_backend {
                 // QsaUnifiedKvSlab: one pool, independent of slot count. Zero selects the default, not one.
                 let (layers, dim) = [(10, 128), (10, 256), (12, 128)][family];
@@ -1891,7 +1918,7 @@ mod tests {
         // with ple_host=false (GPU-resident PLE), ple_bytes IS charged and reduces auto-fitted streams.
         let q4_fp8_ple20 = CheckpointFootprint {
             mtp_window: 0,
-            weights_bytes: 37 * BYTES_PER_GIB,
+            weights_bytes: 32 * BYTES_PER_GIB,
             ple_bytes: 20 * BYTES_PER_GIB,
             head_screen_bytes: 0,
             family: FamilyId::Qwen4Moe,
@@ -2331,7 +2358,8 @@ mod tests {
             - dense.budget(&dir, &fp_vis, st_vis, moe_vis).total(), 3 * mtp);
         let larger = QsaLayout { kv_min_segments: 33, ..dense };
         assert_eq!(larger.budget(&dir, &fp_vis, st_vis, moe_vis).kv, 33 * segment);
-        assert_eq!(need_short, fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES
+        let images = 2 * ((72 << 20) + (19_968 + 8190) * 4096 * 2) + (262_144 + 32_768 + 8) * 16;
+        assert_eq!(need_short, fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES + images
             + st_vis.dense_slot_bytes(&cfg, 262_144, 262_144)
             + st_vis.dense_slot_bytes(&cfg, 32_768 + crate::sched::batch::PASS_ROWS, 262_144));
 

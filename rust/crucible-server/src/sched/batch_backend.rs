@@ -89,10 +89,11 @@ pub(super) fn interleave_event_capacity(base: usize, every: i64, layers: i64, pa
 
 fn apply_interleave_event_capacity(shared: &Shared, batch: &Batch) {
     if batch.prefill_interleave != 0 {
+        let pass_events = batch.pass_event_budget();
         let mut cfg = shared.config_mut();
         let layers = cfg.model.layers;
         cfg.event_capacity =
-            interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, layers, batch.pass_event_budget());
+            interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, layers, pass_events);
     }
 }
 
@@ -205,11 +206,8 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !(0..=4096).contains(&o.interleave_min_rows) {
         return bad("Use interleave minimum rows within 0..4096.");
     }
-    let spec_span_setting = match &o.environ {
-        Some(env) => env.get("CRUCIBLE_SPEC_SPAN").cloned().unwrap_or_default(),
-        None => std::env::var("CRUCIBLE_SPEC_SPAN").unwrap_or_default(),
-    };
-    let pass_events = spec_span_rows(&spec_span_setting) + 1;
+    // The engine reports its draft depth only after launch.
+    let pass_events = super::scheduler::PASS_EVENTS;
     let event_capacity = interleave_event_capacity(32, o.prefill_interleave, MODEL_LAYERS, pass_events);
     if o.fit != "auto" && o.fit != "off" {
         return bad("Use the memory fit auto or off.");

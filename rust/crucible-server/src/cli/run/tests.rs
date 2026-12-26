@@ -1295,11 +1295,11 @@ fn dflash_and_no_ple_qsa_replay_match_both_phases_in_run_main() {
 fn qsa_replay_colocated_vision() {
     use super::super::uma_fit::{HostMemory, MemoryClass};
     let host = HostMemory {
-        mem_total_kb: Some(128 << 20), mem_available_kb: Some(53 << 20),
+        mem_total_kb: Some(128 << 20), mem_available_kb: Some(54 << 20),
         hard_cap_kb: None,
         kfd_gfx: vec![], class: MemoryClass::Full128G,
     };
-    let dir = qsa_checkpoint("colocated-53", "qwen4_moe", 20);
+    let dir = qsa_checkpoint("colocated-54", "qwen4_moe", 20);
     replay_qsa(&dir.0, &host, &["--streams=3", "--ctx=524288", "--vision", "--fit=off",
         "--admission-reserve-mib=20480"]).unwrap();
 }
@@ -1334,7 +1334,7 @@ fn qsa_pool_admits_colocated_vision_but_static_slots_exceed_budget() {
     use super::super::uma_fit::{HostMemory, MemoryClass};
     let dir = Scratch::new("qsa-colocated");
     std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
-    // Synthetic EXL3 index calibrated to the 73.9 GiB static estimate in #210, without loading weights.
+    // The synthetic EXL3 index from #210 lets this test compare both backends without loading weights.
     std::fs::write(
         dir.0.join("model.safetensors.index.json"),
         r#"{"metadata":{"total_size":16299065344},"weight_map":{"model.language_model.layers.0.linear_attn.in_proj_qkv.trellis":"model.safetensors"}}"#,
@@ -1353,10 +1353,11 @@ fn qsa_pool_admits_colocated_vision_but_static_slots_exceed_budget() {
         })
     };
     // Exact mode uses the FP32 indexer pool and omits the EXL3 head screen.
+    let narrow = std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() == Ok("8");
     let (paged_need, static_need) = if std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") {
-        ("needs 53.6 GiB", "needs 74.8 GiB")
+        (if narrow { "needs 54.1 GiB" } else { "needs 54.2 GiB" }, "needs 75.4 GiB")
     } else {
-        ("needs 53.3 GiB", "needs 73.9 GiB")
+        (if narrow { "needs 53.9 GiB" } else { "needs 54.0 GiB" }, "needs 74.5 GiB")
     };
     for fit in ["off", "auto"] {
         let mut spy = serve(fit, 64);

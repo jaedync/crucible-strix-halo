@@ -746,6 +746,37 @@ fn a_continuation_releases_its_over_limit_reservation_on_every_exit() {
     }
 }
 
+#[test]
+fn dflash_reserves_the_protocol_span_even_with_a_smaller_verify_grid() {
+    use crate::sched::batch_backend::{plan, BatchOptions};
+    use crate::sched::scheduler::{interleave_passes, MODEL_LAYERS};
+    for span in 8..=16 {
+        let mut s = scripted();
+        s.batch.spec_span = span;
+        s.batch.shared.config_mut().has_dflash = true;
+        for depth in [0, 3, 7, 8, 12, 15, 16] {
+            s.batch.shared.config_mut().max_spec = depth;
+            let tokens = if depth == 0 { 16 } else { (depth as usize + 1).clamp(span, 16) };
+            assert_eq!(s.batch.pass_event_budget(), tokens + 1);
+        }
+        s.batch.shared.config_mut().max_spec = 15;
+        let j = job_with(d(r#"{"ids":[1,2],"max_tokens":64,"spec":15}"#), 32);
+        let mut entry = live(j.clone());
+        entry.ready = true;
+        s.batch.active.insert(1, entry);
+        for size in 0..=23 {
+            assert_eq!(!s.batch.ready().unwrap().is_empty(), size + 16 < 32, "{span} {size}");
+            assert!(j.events.put_nowait(Value::Null).is_ok());
+        }
+        let planned = plan(&BatchOptions {
+            prefill_interleave: 16,
+            environ: Some(IndexMap::from([("CRUCIBLE_SPEC_SPAN".into(), span.to_string())])),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(planned.event_capacity, 32 + 17 * interleave_passes(16, MODEL_LAYERS));
+    }
+}
+
 /// ISM-02 Crash 1: a slow speculative consumer at qsize=31 that gets LIFO-paused and resumed must not
 /// run a replay prefill (which would overflow 31 + 2 > 32 with fatal SchedError::Protocol), must preserve
 /// paused_since across PausedJob, and must time out cleanly into its 1 reserved free slot.

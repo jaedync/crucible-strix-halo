@@ -124,6 +124,15 @@ fn model_family_detects_muse_glimmer_and_loads_template() {
 }
 
 #[test]
+fn minimal_effort_and_disabled_thinking_use_the_lowest_level() {
+    for (enabled, word) in [(true, "minimal"), (true, "none"), (true, "off"), (false, "high"), (false, "max")] {
+        let level = muse_glimmer::map_reasoning_effort(enabled, Some(word), "xhigh").unwrap();
+        assert_eq!(level.as_str(), Some("low"));
+    }
+    assert!(muse_glimmer::map_reasoning_effort(false, Some("invalid"), "low").is_err());
+}
+
+#[test]
 fn reasoning_effort_ladder_and_validation() {
     let t = muse_template();
     let msgs = json_list(r#"[{"role": "user", "content": "Hello"}]"#);
@@ -138,9 +147,15 @@ fn reasoning_effort_ladder_and_validation() {
         assert!(rendered.starts_with(BOS_TOKEN));
         assert!(rendered.ends_with("<|start|>assistant"));
     }
+    for (enable_thinking, effort) in [(true, "minimal"), (false, "high"), (false, "max")] {
+        let opts = RenderOptions {
+            enable_thinking, effort_word: Some(effort.into()), ..RenderOptions::default()
+        };
+        assert!(t.render(&msgs, &opts).unwrap().contains("Reasoning strength: 8."));
+    }
     let bad = RenderOptions {
         enable_thinking: true,
-        effort_word: Some("minimal".into()),
+        effort_word: Some("invalid".into()),
         ..RenderOptions::default()
     };
     assert!(matches!(t.render(&msgs, &bad), Err(Error::Value(_))));
