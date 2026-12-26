@@ -661,6 +661,13 @@ engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged 
 engine/exl3/head_screen_api.h	engine/exl3/head_screen_api.h	exl3	Host launch declarations for the shared Q2 head screen.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/layers/engram_row_cache.h	engine/layers/engram_row_cache.h	layers	Striped raw Engram row cache for multiple packed row sizes.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/layers/engram_prefetch.h	engine/layers/engram_prefetch.h	layers	Asynchronous row staging and retirement for Engram reads.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/decode_graph.h	engine/model/hy4flash/decode_graph.h	model/hy4flash	Device-only graph capture with allocation and position keys.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/gpu_slice1_kernels.h	engine/model/hy4flash/gpu_slice1_kernels.h	model/hy4flash	EXL3 and dense projections, identity streams, experts and Engram.	Tests: tests/hy4flash/slice1_parity.hip.
+engine/model/hy4flash/hy4flash_kernels_tu.hip	engine/model/hy4flash/hy4flash_kernels_tu.hip	model/hy4flash	Host launch functions for the shared projections and target layers.	Tests: tests/hy4flash/slice1_parity.hip.
+engine/model/hy4flash/indexer.h	engine/model/hy4flash/indexer.h	model/hy4flash	Paged group compression, scoring and causal radix selection.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/mla_absorbed.h	engine/model/hy4flash/mla_absorbed.h	model/hy4flash	Shared latent attention with one sink per head.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/mla_flash.h	engine/model/hy4flash/mla_flash.h	model/hy4flash	Expanded prefill attention and deferred rolling window commits.	Tests: tests/hy4flash/slice2_parity.hip.
+engine/model/hy4flash/mrope.h	engine/model/hy4flash/mrope.h	model/hy4flash	Interleaved rotary pairs and numeric formats for cached keys.	Tests: tests/hy4flash/slice2_parity.hip.
 engine/model/hy4flash/geometry.h	engine/model/hy4flash/geometry.h	model/hy4flash	Leaf constants and storage maps for the target, draft and vision layers.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/device_layout.h	engine/model/hy4flash/device_layout.h	model/hy4flash	Device descriptors, workspace ranges, batch plans and rollback snapshots.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/kv_pool_layout.h	engine/model/hy4flash/kv_pool_layout.h	model/hy4flash	Dual-shift KV and index pages with segmented device addressing.	Tests: tests/hy4flash/pr0_contracts_test.cc.
