@@ -21,7 +21,9 @@ def connect(args):
 
 
 def cached(usage):
-    return usage.get("prompt_tokens_details", {}).get("cached_tokens", usage.get("cached_tokens"))
+    details = usage.get("prompt_tokens_details")
+    count = details.get("cached_tokens") if isinstance(details, dict) else None
+    return usage.get("cached_tokens") if count is None else count
 
 
 SHAPES = {"single": (1, 140000, 0, 7), "copy-off": (1, 8192, 0, 7),

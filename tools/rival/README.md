@@ -149,7 +149,7 @@ The collector accepts IDs or unambiguous Tekken strings. It rejects shortened ta
 Use a separate Crucible exact pass for each candidate. It replays the actual first token.
 
 V3 uses numeric token IDs for the top-K plus tail estimate. Both passes must return exactly K distinct IDs per step.
-The range is 1 to 200. Crucible currently accepts at most 20. Test K=200 offline with `--dry-run` on both passes.
+The range is 1 to 200. The Crucible server validator accepts 1 to 20. Test K=200 offline with `--dry-run` on both passes.
 The summary and each row record `top_logprobs`. Compare only runs with the same dataset, width and reference.
 
 [kld_v3_ids.json](kld_v3_ids.json) contains four documents per domain.

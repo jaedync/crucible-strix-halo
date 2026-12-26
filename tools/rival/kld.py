@@ -79,10 +79,17 @@ def resume_rows(partial, meta):
         rows = [{**legacy, **row} for row in rows]
         if not all(meta.items() <= row.items() for row in rows):
             raise ValueError('Saved KLD rows do not match this collection')
-        with tempfile.NamedTemporaryFile('w', dir=partial.parent, delete=False, encoding='utf-8') as updated:
-            for row in rows:
-                updated.write(json.dumps(row, allow_nan=False) + '\n')
-        Path(updated.name).replace(partial)
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile('w', dir=partial.parent, delete=False, encoding='utf-8') as updated:
+                pending = Path(updated.name)
+                for row in rows:
+                    updated.write(json.dumps(row, allow_nan=False) + '\n')
+            pending.replace(partial)
+        except BaseException:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+            raise
     return rows
 
 
@@ -186,6 +193,9 @@ def load_pairs(path, mode, *, paired, reference=False):
         pid = row["pos_id"]
         if type(pid) is not int or not 0 <= pid < 1024 or pid in result:
             raise ValueError("Invalid or duplicate position ID")
+        counts = ('prompt_tokens', 'cached_tokens', 'decode_cached_tokens', 'decode_prompt_tokens', 'top_logprobs')
+        if any(type(row[field]) is not int for field in counts if field in row):
+            raise ValueError(f'Position {pid} requires integer token counts and width')
         length = 64 + (pid % 256) * 4 + int(mode == "bos")
         if (row["domain"] != receipts.DOMAINS[pid // 256] or row["alignment_ok"] is not True
                 or row["prompt_tokens"] != length or type(row["y0_token_id"]) is not int):

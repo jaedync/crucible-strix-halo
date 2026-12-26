@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from tools.rival import client, kld, receipts
+from tools.rival import client, kld, kld_wire, receipts
 
 
 @pytest.mark.parametrize('auto', [True, False])
@@ -135,6 +135,99 @@ def test_openai_candidate(auto, width):
     assert row['prompt_tokens'] == 65 and row['y0_token_id'] == 0
     assert len(row['decode_top_logprobs']) == row['top_logprobs'] == width
     assert 'decode_cached_tokens' not in row
+
+
+class OpenAIReply:
+    synthetic = False
+
+    def __init__(self, content=False):
+        self.usage = {'prompt_tokens_details': None, 'cached_tokens': 0, 'completion_tokens': 2}
+        self.timings = None
+        dist = {str(i): -1.0-i for i in range(20)}
+        if content:
+            step = {'id': 0, 'top_logprobs': [{'id': int(i), 'logprob': v} for i, v in dist.items()]}
+            self.lp = {'content': [step, step]}
+        else:
+            self.lp = {'tokens': ['0', '0'], 'top_logprobs': [dist, dist]}
+
+    def post(self, endpoint, body):
+        usage = {**self.usage, 'prompt_tokens': len(body['prompt'])}
+        return {'usage': usage, 'timings': self.timings, 'choices': [{'logprobs': self.lp}]}
+
+
+@pytest.mark.parametrize('content', [True, False])
+def test_rival_roundtrip(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(kld, 'token_map', lambda path: {i: str(i) for i in range(20)})
+    kld.collect(OpenAIReply(content), tmp_path, None, exact=False, corpus='v3', rival_build='fixture')
+    kld.collect(client.Mock(), tmp_path, None, exact=True, corpus='v3')
+    result = kld.score(tmp_path / kld.PAIRS, tmp_path)
+    assert result['build_id'] == 'fixture'
+    for name in receipts.PHASES.values():
+        stats = result[name]['rival']['overall']
+        assert stats['positions'] == 1024 and stats['kl_mean'] == 0
+
+
+def read_pair(api):
+    return kld_wire.rival_pair(api, [1, 1000], {str(i): i for i in range(20)}, auto=False, width=20)
+
+
+def test_cache_fallbacks():
+    api = OpenAIReply()
+    assert read_pair(api)[0] == 0
+    api.usage['prompt_tokens_details'] = {'cached_tokens': None}
+    assert read_pair(api)[0] == 0
+    api.usage['prompt_tokens_details'] = None
+    del api.usage['cached_tokens']
+    api.timings = {'cache_n': 0}
+    assert read_pair(api)[0] == 0
+    api.timings = None
+    with pytest.raises(ValueError, match='cold'):
+        read_pair(api)
+
+
+@pytest.mark.parametrize('lp', [None, {'tokens': ['0'], 'top_logprobs': [None, {}]},
+                                {'tokens': [None], 'top_logprobs': [{}, {}]}, {'content': [None, None]}])
+def test_null_logprobs(lp):
+    api = OpenAIReply()
+    api.usage.pop('prompt_tokens_details')
+    api.lp = lp
+    with pytest.raises(ValueError):
+        read_pair(api)
+
+
+@pytest.mark.parametrize('ids', [[], [1000, 1001]])
+def test_auto_requires_canonical_bos(ids):
+    with pytest.raises(ValueError, match='BOS'):
+        kld.request(None, ids, None, 0, auto=True)
+    with pytest.raises(ValueError, match='BOS'):
+        kld_wire.rival_pair(None, ids, {}, auto=True, width=20)
+
+
+def test_receipt_integer_counts(tmp_path):
+    kld.collect(client.Mock(), tmp_path, None, exact=False)
+    path = tmp_path / kld.PAIRS
+    first, rest = path.read_text().split('\n', 1)
+    for field, value in [('prompt_tokens', 65.0), ('cached_tokens', False), ('decode_cached_tokens', 65.0),
+                         ('decode_prompt_tokens', 66.0), ('top_logprobs', 20.0)]:
+        path.write_text(json.dumps({**json.loads(first), field: value}) + '\n' + rest)
+        with pytest.raises(ValueError, match='integer'):
+            kld.load_pairs(path, 'bos', paired=True)
+
+
+def test_failed_upgrade_preserves_partial(tmp_path, monkeypatch):
+    path = tmp_path / 'legacy.partial'
+    meta = {'dataset_sha256': receipts.DATASET}
+    path.write_text(json.dumps(meta) + '\n')
+    meta.update(bos='explicit', auto_bos=False, top_logprobs=20, protocol='paired')
+
+    def interrupt(source, target):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kld.Path, 'replace', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        kld.resume_rows(path, meta)
+    assert list(tmp_path.iterdir()) == [path]
+    assert json.loads(path.read_text()) == {'dataset_sha256': receipts.DATASET}
 
 
 def test_reject_short_reply_and_shift():
