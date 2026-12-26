@@ -1,4 +1,5 @@
 """Regression coverage for the locked NemoChonk comparison and its wire protocol."""
+import hashlib
 import json
 import os
 import subprocess
@@ -233,8 +234,12 @@ def endpoint():
             thread.join()
 
 
-def test_live_http_benchmark_and_replay(endpoint, tmp_path):
+def test_live_http_benchmark_and_replay(endpoint, tmp_path, monkeypatch):
     url, requests, server = endpoint
+    sample = "int main() { return 0; } // mock source line\n" * 12000
+    corpus_file = tmp_path / "corpus.txt"
+    corpus_file.write_bytes(sample.encode())
+    monkeypatch.setattr(benchmark.corpus, "SHA256", hashlib.sha256(sample.encode()).hexdigest())
     args = ["--url", url, "--model", "nano"]
     gtt = tmp_path / "gtt"
     gtt.write_text(str(52100 * 2**20))
@@ -242,7 +247,7 @@ def test_live_http_benchmark_and_replay(endpoint, tmp_path):
               "c4": (4, 40960, 2048, 7), "c8": (8, 8192, 2048, 7)}
     for stage, shape in stages.items():
         server.shape = shape
-        benchmark.main([str(tmp_path), *args, "--gtt", str(gtt), "--stage", stage])
+        benchmark.main([str(tmp_path), *args, "--corpus", str(corpus_file), "--gtt", str(gtt), "--stage", stage])
     result = receipts.read(tmp_path / "benchmark_results.json")
     values = receipts.speed(result)
     assert values["idle_gtt"] == 52100
@@ -349,11 +354,27 @@ def test_short_generation_and_timeout_guards():
 
 
 def test_portable_corpus_without_git(tmp_path, monkeypatch):
-    source = benchmark.corpus.load()
-    (tmp_path / "corpus.txt").write_bytes(source.encode())
+    sample = "portable corpus line\n" * 64
+    monkeypatch.setattr(benchmark.corpus, "SHA256", hashlib.sha256(sample.encode()).hexdigest())
     monkeypatch.setattr(benchmark.corpus, "__file__", str(tmp_path / "corpus.py"))
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert benchmark.corpus.load() == source
+    with pytest.raises(ValueError, match="full clone"):
+        benchmark.corpus.load()
+    (tmp_path / "corpus.txt").write_bytes(sample.encode())
+    assert benchmark.corpus.load() == sample
+
+
+def test_full_clone_corpus_matches_pinned_digest():
+    shallow = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=Path(benchmark.corpus.__file__).parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if shallow.returncode != 0 or shallow.stdout.strip() != "false":
+        pytest.skip("requires a full git clone for historical benchmark blobs")
+    assert len(benchmark.corpus.load()) > benchmark.corpus.SIZES["128k"]
 
 
 def test_pinned_corpus_and_duplicate_keys(tmp_path):
