@@ -14,6 +14,12 @@ namespace {
 using namespace crucible::hy4flash;
 
 void ProjectionPolicy() {
+  // A partial tile must cover every live row with the smallest register group.
+  for (int rows = 1; rows <= kVerifyRows; ++rows) {
+    const int width = Hy4GemvRows(rows);
+    assert(width == 1 || width == 2 || width == 4 || width == 8);
+    assert(width >= rows && width / 2 < rows);
+  }
   for (int k = 3; k <= 8; ++k) {
     for (int out : {1, 128, 576, 4304, kVocab}) {
       const auto w = Hy4Exl3Shape(kHidden, out, k);

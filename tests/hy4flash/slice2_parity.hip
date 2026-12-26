@@ -854,6 +854,41 @@ void Stage(Fixture& f, const Ids& starts, const Ids& counts, bool sparse, int ba
   Check(hipMemset(f.At(f.w.attention), 0xff, b.rows * f.w.attention.stride_bytes));
 }
 
+// The one-tap weights cannot detect a different reduction order. Use a dense
+// W_V on the last head and replay the wave's FP32 sums from the merged latent.
+void TestValueOrder(const Attention& model) {
+  constexpr int h = kHeadsSwa - 1, rows = 13;
+  Fixture f(rows, 1, 1);
+  auto w = model.swa;
+  auto* kvb = f.d.Alloc<uint16_t>(kHeadsSwa * kExpanded * kKvLora, true);
+  w.kvb.weight_f16 = kvb;
+  Vec weights(kVHead * kKvLora);
+  Words bits(weights.size());
+  for (int i = 0; i < int(weights.size()); ++i) {
+    weights[i] = ((53 * i + 17) % 1021 - 510) / 512.f;  // Exact in FP16.
+    bits[i] = codec::F32ToHalfBits(weights[i]);
+  }
+  f.d.Upload(kvb + (h * kExpanded + kNope) * kKvLora, bits);
+  for (int n : {1, rows}) {  // Single row, full tile and partial tile.
+    Stage(f, {0}, {n}, false);
+    Check(hipMemset(f.At(f.w.gate), 0, n * f.w.gate.stride_bytes));
+    RunHy4MlaAbsorbedTu(w, 2, f.p);
+    for (int r = 0; r < n; ++r) {
+      const auto x = f.d.Get(f.At(f.w.absorbed) + r * Stride(f.w.absorbed) + h * kKvLora, kKvLora);
+      Vec expected(kVHead);
+      for (int v = 0; v < kVHead; ++v) {
+        float lane[32]{};
+        for (int d = 0; d < kKvLora; ++d) lane[d % 32] += x[d] * weights[v * kKvLora + d];
+        for (int m = 1; m < 32; m *= 2)
+          for (int i = 0; i < 32; i += 2 * m) lane[i] += lane[i + m];
+        expected[v] = lane[0] * .5f;  // sigmoid(0)
+      }
+      const auto* out = f.At(f.w.attention) + r * Stride(f.w.attention) + h * kVHead;
+      Same("dense value projection row " + std::to_string(r), f.d.Get(out, kVHead), expected);
+    }
+  }
+}
+
 // A sparse representation of the same expanded CPU oracle as Mla::Attend.
 // Neither a split reduction nor a query-side projection participates here.
 Vec Reference(const Attention& model, const Rows& kv, int pos, bool sparse) {
@@ -1379,8 +1414,12 @@ int main() try {
   const Attention attention;
   TestProjection(attention, false, Hy4KvTier::kBf16);
   TestProjection(attention, true, Hy4KvTier::kBf16);
-  if (crucible::NumericsExact()) TestExactCanary(attention);
-  else for (auto tier : {Hy4KvTier::kFp8Latent, Hy4KvTier::kQ8Latent}) TestProjection(attention, true, tier);
+  if (crucible::NumericsExact()) {
+    TestExactCanary(attention);
+  } else {
+    TestValueOrder(attention);
+    for (auto tier : {Hy4KvTier::kFp8Latent, Hy4KvTier::kQ8Latent}) TestProjection(attention, true, tier);
+  }
   TestMlaGuards(attention);
   TestStaleBucket(attention, indexer);
   TestWindows(attention);

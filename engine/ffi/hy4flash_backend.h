@@ -332,6 +332,15 @@ struct Turn {
   bool Cache() const { return req.cache_control != "bypass"; }
   bool Refresh() const { return req.cache_control == "refresh"; }
   const sampling::Options& Active() const { return req.phases.Active(base, phase.phase); }
+  int DraftLimit(const Options& opts, size_t slots) const {
+    if (limited) return 0;
+    const int remaining = req.max_tokens - generated - 1;
+    // More than two full chains need a third eight-row target pass. Shorter
+    // greedy chains avoid paying for late proposals that rarely commit.
+    constexpr int kBatchedDrafts = 3;
+    const bool shorten = slots > 2 && !opts.numerics.exact_mode && Active().temperature == 0;
+    return std::min({req.spec, remaining, shorten ? kBatchedDrafts : h::kDflyMaxDraft});
+  }
   int Screen(const Options& opts, int k, int rows) const {
     const auto& o = Active();
     // Greedy selection needs one winner even when the sampler has no top-k
@@ -600,7 +609,7 @@ class RuntimeSession final : public Hy4Session {
       uint32_t desired = 0;
       for (auto id : ids) {
         const auto& t = Find(id);
-        if (!t.limited) desired += kv_.PagesNeededToAppend(t.slot_generation, 1 + DraftLimit(t));
+        if (!t.limited) desired += kv_.PagesNeededToAppend(t.slot_generation, 1 + t.DraftLimit(options_, ids.size()));
       }
       // Try growth without preempting for optional drafts. The clamp below
       // still protects the reserved anchors if the controller refuses growth.
@@ -616,12 +625,8 @@ class RuntimeSession final : public Hy4Session {
     std::vector<h::Hy4Axes> axes;
     size_t offset = 0;
   };
-  static int DraftLimit(const Turn& t) {
-    return t.limited ? 0 : std::min(t.req.spec, t.req.max_tokens - t.generated - 1);
-  }
-  Chain Propose(Turn& t, bool spec, uint64_t& extra) {
+  Chain Propose(Turn& t, int requested, uint64_t& extra) {
     Chain c;
-    const int requested = spec ? DraftLimit(t) : 0;
     const int limit = kv_.ClampSpeculativeDraftsToCapacity(t.slot_generation, requested, extra);
     if (limit > 0) {
       c.tokens = model_->Propose(t.physical, t.anchor, limit);
@@ -675,7 +680,8 @@ class RuntimeSession final : public Hy4Session {
       int screen = kHeadScreenTopBGreedy;
       for (auto id : ids) {
         auto& t = Find(id);
-        auto& c = chains.emplace_back(Propose(t, spec, extra));
+        const int requested = spec ? t.DraftLimit(options_, ids.size()) : 0;
+        auto& c = chains.emplace_back(Propose(t, requested, extra));
         c.offset = rows;
         rows += c.tokens.size();
         batch.push_back({t.physical, c.tokens, c.axes, false});

@@ -323,6 +323,30 @@ void TestLinearGuards(const Device& gpu) {
   reject(w, scratch, kHidden, 576);
 }
 
+// Compare a complete K6 tile and its last partial tile with the same input
+// split into smaller WMMA launches. Both paths must round every output alike.
+void TestK6Epilogue(const Device& gpu, const Hy4DeviceLinear& d, const Rows& inputs) {
+  const auto src = gpu.w.streams, dst = gpu.w.branch;
+  constexpr Batch b{145, 0};
+  gpu.Stage(src, inputs, b);
+  const int stride = Stride(dst);
+  auto run = [&](int first, int rows) {
+    RunHy4DeviceLinearTu(d, gpu.Ptr(src) + first * Stride(src), rows, Stride(src),
+                         gpu.Ptr(dst) + first * stride, stride, gpu.Scratch(), false, gpu.stream);
+  };
+  run(0, 80);
+  run(80, b.rows - 80);
+  const auto expected = gpu.Get(gpu.Ptr(dst), b.rows * stride);
+  gpu.Poison(dst, b);
+  run(0, b.rows);
+  const auto actual = gpu.Get(gpu.Ptr(dst), b.rows * stride);
+  for (int i = 0; i < b.rows; ++i) {
+    const auto row = View(actual).subspan(i * stride, stride);
+    Compare("K6 output", row.first(d.logical_out), View(expected).subspan(i * stride, d.logical_out), 0, b.rows, i);
+    CheckGuard(row.subspan(d.logical_out), "K6 logical tail");
+  }
+}
+
 void TestLinear(const Device& gpu) {
   std::mt19937 rng(1701);
   for (int k = 3; k <= 8; ++k) {
@@ -332,7 +356,9 @@ void TestLinear(const Device& gpu) {
     for (const auto& row : x) ref.expected.push_back(m(row));  // HostMul1MatVec, then logical trim
     for (int front : {0, 4}) {
       Buffers mem;
-      CheckLinear(gpu, Upload(mem, m, front), x, ref, {64, 65, 1024});
+      const auto d = Upload(mem, m, front);
+      CheckLinear(gpu, d, x, ref, {64, 65, 1024});
+      if (!gpu.exact && k == 6 && !front) TestK6Epilogue(gpu, d, x);
     }
   }
   Buffers mem;

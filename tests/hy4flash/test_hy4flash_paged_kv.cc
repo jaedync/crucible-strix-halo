@@ -540,6 +540,34 @@ struct ScreenGrammar : crucible::GrammarState {
   bool Terminated() const override { return false; }
 };
 
+void TestDraftLimit() {
+  f::Options options{};
+  crucible::ffi::OpenRequest req;
+  req.ids = {4};
+  req.max_tokens = 12;
+  for (int depth = 0; depth <= hy::kDflyMaxDraft; ++depth) {
+    req.spec = depth;
+    for (bool sampled : {false, true}) {
+      req.temperature = sampled ? .7 : 0.;
+      f::Turn t(1, 1, 0, 128, req, false, {});
+      for (bool exact : {false, true}) {
+        options.numerics.exact_mode = exact;
+        for (int generated = 1; generated < req.max_tokens; ++generated) {
+          t.generated = generated;
+          const int available = std::min(depth, req.max_tokens - generated - 1);
+          for (int slots = 1; slots <= hy::kMaxBatchSlots; ++slots) {
+            const int expected = exact || sampled || slots <= 2 ? available : std::min(3, available);
+            CHECK(t.DraftLimit(options, slots) == expected);
+          }
+        }
+      }
+      t.generated = 1;
+      t.limited = true;
+      CHECK(t.DraftLimit(options, 4) == 0);
+    }
+  }
+}
+
 void TestScreenPolicy() {
   f::Options options;
   options.numerics.head_screen = true;
@@ -729,6 +757,7 @@ void TestSession() {
 }  // namespace
 
 int main() try {
+  TestDraftLimit();
   TestScreenPolicy();
   TestDraftGrowth(false);
   TestDraftGrowth(true);
