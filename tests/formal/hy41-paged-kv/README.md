@@ -6,7 +6,7 @@ It covers the 12-source storage binding, page tables, reference counts, prefix s
 TLC checks every reachable order of events inside the bounds of each configuration.
 A C++ harness replays the model traces on the real C++ headers under ASan and UBSan.
 
-**State:** The model matches commit `c036c61` (rebased onto `c759a0e`, with fixes H1, H1b, M1, H2, and H3/H3b).
+**State:** The model matches commit `cdc765a` (#477), including fixes H1, H1b, M1, H2, and H3/H3b.
 Checked on 2026-12-26 with Quint 0.33.1 and TLC (CPU-only).
 
 | File | Content |
@@ -53,7 +53,7 @@ TLC explores every reachable interleaving within bounds and produces shortest co
 
 All 11 properties are safety invariants. The model checks safety only, without temporal fairness rules.
 
-## Findings discovered and fixed (commits `6e0af2d` and `c036c61`)
+## Findings and fixes in #477
 
 All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing, and each `defect-*` check fails TLC when its `FIX_*` switch is set to `false`.
 
@@ -91,7 +91,9 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
 ## Bounds and scope
 
 - Exact code constants: `PAGE_TOKENS = 64`, `SEG_SHIFT = 1024`, `OVERFLOW_SEG = 256`, multimodal image span `[60, 65)` straddling the 64-token block boundary.
-- Bounded pool sizes: 1 to 2 slots, 1 to 2 segments, 1 to 4 pages per segment (max 4 pages), prompt lengths 64 to 192 tokens, normalized checkpoint budgets.
+- The model uses 2 slots and normalized checkpoint budgets.
+- The base configurations use 1 to 2 segments with 1 to 4 pages per segment (4 pages maximum). Prompts contain 64 to 192 tokens.
+- `admit-partial` uses 1 segment with 6 pages and prompts of 130 or 256 tokens.
 - What the model leaves out:
   - GPU HIP stream ordering and async kernel execution (`Hy4FlashGpuPagedStorage::Synchronize` is modeled as a synchronous barrier; HIP kernels are outside CPU scope).
   - Real NVMe filesystem syscalls, sibling directory locks, and write-wear ledgers (covered by `tests/formal/state-spill/`).
@@ -100,7 +102,7 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
 
 ## Results
 
-All 27 TLC checks in `fv.json` match their expected outcomes (Quint 0.33.1, TLC with 4 workers, commit `c036c61`).
+All 27 TLC checks in `fv.json` gave the expected results for #477 (Quint 0.33.1, TLC with 4 workers).
 Every safety invariant is broken by at least one model mutant or defect check.
 
 | Check | Expected | Result | Distinct states | Depth | Time (s) |
@@ -136,7 +138,7 @@ Every safety invariant is broken by at least one model mutant or defect check.
 - **Conformance replay (`replay.py`, ASan+UBSan):** 165 ITF traces (150 random runs and 15 witness traces, 5527 steps total) plus 8 direct guard suites all matched the real C++ headers, including per-step canonical block checks (`SequenceBlockKey`).
 - **Code mutants (`code_mutants.py`):** 21 of 21 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `kv_segment_controller.h`, `kv_page_pool.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
-- **Model drift (`fv.mjs drift`):** In sync with commit `c036c61`.
+- **Model drift (`fv.mjs drift`):** In sync with commit `cdc765a`.
 
 ## How to run
 

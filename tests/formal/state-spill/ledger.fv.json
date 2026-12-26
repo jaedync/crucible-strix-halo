@@ -6,7 +6,7 @@
     "noOrphanLedgerStaging",
     "totalNeverAhead"
   ],
-  "syncCommit": "c3cc77a",
+  "syncCommit": "cdc765a",
   "covers": [
     {
       "path": "engine/runtime/kv_write_ledger.h",

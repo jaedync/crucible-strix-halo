@@ -72,7 +72,7 @@ void KillAtEachGate(const std::filesystem::path& root) {
   std::cout << "store: 4 kills of the worker, one at each gate; each start gives the state of the model" << std::endl;
 }
 
-// TouchCheckpointLru (kv_spill_policy.h:14-24) has one thread and no I/O, so random operations against a plain list check it.
+// TouchCheckpointLru (kv_spill_policy.h:16-26) has one thread and no I/O, so random operations against a plain list check it.
 // Both index forms: map<id, iterator> and map<id, entry with lru_it>.
 template <class Index, class Make>
 void TouchOrder(Make make, uint32_t seed) {

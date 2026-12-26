@@ -2,7 +2,7 @@
 // turn checkpoints (grid and off-grid partial tail), multimodal image boundaries, tenant/policy
 // isolation, SSD spill/reload with corruption handling, dynamic segments, and LIFO preemption.
 //
-// Covered headers (base commit e031e31 + fixes H1, H2, H3):
+// Covered headers at cdc765a (#477):
 //   engine/ffi/hy4flash_paged_kv.h          Hy4FlashPagedStorage, Hy4FlashPagedKvPolicy, Hy4FlashPagedKvManager
 //   engine/model/hy4flash/kv_pool_layout.h  EncodeHy4FlashGpuPageId, Hy4FlashOverflowGpuPageId
 //   engine/runtime/paged_kv_coordinator.h   SlotMappedStorage, PagedKvCoordinator (AdmitAndBind, EnsureCapacityForStep,
@@ -911,7 +911,7 @@ module hy41PagedKv {
     else {
       val plan0 = planPrefix(s, tenant, branch, imgMode, prefixLen)
       val maxBlocks = prefixLen / PAGE_TOKENS
-      // PlanSpilledPrefix (kv_spill_policy.h:259-286): find contiguous disk suffix up to last usable checkpoint/tail
+      // PlanSpilledPrefix (kv_spill_policy.h:259-281): find contiguous disk suffix up to last usable checkpoint/tail
       val scan = range(plan0.nodes.length(), maxBlocks).foldl({ keys: [], usable: 0, stopped: false }, (acc, b) =>
         if (acc.stopped) acc
         else {

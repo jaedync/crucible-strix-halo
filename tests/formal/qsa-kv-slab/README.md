@@ -4,8 +4,8 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** the model follows commit `e031e31` plus the fix CK1. Checked on 2026-12-26 with Quint 0.33.1 and TLC. The first
-version followed `d0c65b3`.
+**State:** The model matches commit `cdc765a`, including the CK1 fix in #474. The first version followed `d0c65b3`.
+The model checks used Quint 0.33.1 and TLC on 2026-12-26.
 
 | File | Content |
 | --- | --- |
@@ -144,7 +144,8 @@ have room for the 4 of the code. Slots with equal rules are interchangeable, so 
 
 The model leaves out these parts:
 
-- **`WaitForAdmissionSpills` and `ExtendPrompt`.** Unit tests cover them.
+- **`WaitForAdmissionSpills` and `ExtendPrompt`.** Unit tests cover them. Qwen4 uses the four-argument call
+  (`qwen4_kv_pool.h:345,521`). The wrapper sets a one-second deadline for the entire wait (`kv_spill_policy.h:181-212`).
 - **A checkpoint that an open loads from the SSD.** It takes its place in the store with the same function as a saved one.
   `ACheckpointThatComesBackGetsItsPlace` and `LinksFollowTheTreeInEachOrder` cover it.
 - **Rounding of the checkpoint cost.** The model compares whole numbers, and the code compares doubles. In the bounds of the model
@@ -187,8 +188,7 @@ g++ -std=c++20 -I../../.. -I../../../engine engine_rules_probe.cpp -o /tmp/probe
 g++ -std=c++20 -I../../.. -I../../../engine repro.cpp -o /tmp/repro && /tmp/repro
 ```
 
-- The line numbers in the comments of the model and in the "mirrors" lines are the ones of `e031e31` plus the fix CK1. Use the
-  function names to find the code of now.
+- The model comments and the `mirrors` fields cite line numbers at `cdc765a`.
 - Run one `fv.mjs` at a time on a machine: Quint uses one local port.
 - When a file under `covers` changes, compare the change with the model, then set `syncCommit`.
 - After a change of the model, make the traces again with `fv.mjs traces fv.json` and `fv.mjs traces checkpoints.fv.json`.

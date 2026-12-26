@@ -3,8 +3,8 @@
 Three Quint models of the code that keeps the state files on the SSD. TLC checks each order of events inside the bounds.
 A replay runs the same event orders against the real C++ code.
 
-- Base: commit `c3cc77a`. Checked on 2026-12-24 with Quint 0.33.1 and TLC, on Linux 7.3.5 and ext4.
-- Result: all 59 model checks give the result that the record expects.
+- Base: commit `cdc765a`. The checks ran on 2026-12-26 with Quint 0.33.1 and TLC on Linux 7.3.5 and ext4.
+- All 60 checks gave the expected results, including the violations for earlier defects and mutants.
 - The models found seven defects (F1 to F7) in commit `c257703`. This code has the fixes, and each property holds.
 
 | File | Content |
@@ -37,7 +37,7 @@ and the guard counts one state folder.
 | `removalLeavesNothing` | An undisturbed removal leaves no `.lock` and no folder |
 | `committedPagesStay` | A recorded page stays readable until the cap evicts it or the disk damages it |
 | `entriesHaveFiles`, `filesAreCounted`, `capHolds` | The map and the files agree, and the map is in the cap |
-| `oneCompletion`, `successMeansRecorded` | Each page goes back to the pool once. "Succeeded" comes after the record |
+| `oneCompletion`, `successMeansRecorded` | Each accepted page job has one place in the queue, worker, completions or drained set. Success requires a disk record |
 | `reloadIsVerified` | A reload never returns other bytes than the page |
 | `pruneKeepsLivePages`, `keptCheckpointIsChecked` | The prune drops only a checkpoint whose page is gone, and looks again at each one that it keeps |
 | `noOrphanStaging`, `stopFinishesJobs` | No staging file stays after an error or a start. A stop writes the whole queue |
@@ -46,8 +46,8 @@ and the guard counts one state folder.
 `capInBooks` and `capAfterTrim` have one exception. On a full disk the files of another folder can fail to leave. When these
 files alone are over the cap, a start keeps no own file. A refused write removes no own file. The next write scans again.
 
-The spill code has no cancel operation. A page stays `Spilling` until the controller drains the completion of its write. Thus
-`oneCompletion` is the property for "release before the write is complete".
+`oneCompletion` starts when the store accepts a page job. The page stays `Spilling` until the controller drains the completion.
+If extraction fails before enqueue, `KvSpillWriter` returns the page or ticket directly. The store receives no job for that page.
 
 ## The seven defects and their fixes
 
@@ -74,21 +74,27 @@ none on the ledger.
 
 | Model | Bounds |
 | --- | --- |
-| siblings | 2 engines and 2 or 3 identities (3 engines in `traces-base` and `mutant-remove-skips-lock-name`), cap of 2 files, 0 to 4 files in an old folder, 6 folder inodes, 8 lock inodes |
-| store | 2 keys and a cap of 1 file (3 and 2 in the wide check), 3 jobs, 1 damaged file, kills without limit |
-| ledger | 2 engines, 3 writes, 1 kill, one day |
+| siblings | 2 or 3 engines, 2 or 3 identity folders, a cap of 1 or 2 files, 0 to 4 old files per folder, 6 folder inodes and 8 lock inodes |
+| store | 2 keys and a cap of 1 file (3 and 2 in the wide check), 3 jobs, 1 damaged file, unlimited kills. The traces allow 6 jobs and no kills |
+| ledger | 2 engines, 3 writes, 1 kill, one day. The traces allow 8 writes and 3 kills |
+
+`same-identity-current` checks `oneHolder` with two engines that use the same identity. All fixes apply, and the disk can fill.
+TLC checked 14,254 distinct states to depth 38. `same-identity` retains the earlier lock rules for `mutant-two-holders`.
 
 The models leave out these parts:
 
 - **Folder choice:** each engine sees one other folder. "Oldest first", more than one removal in one trim, the wait of one hour
   after an error, and the log lines are outside the model.
-- **`state_disk.h`:** the model covers its calls of `Hold`, `Scan` and `Trim`. `PruneOtherIdentities` is outside.
+- **Slot states:** `StateDisk` uses the same `Hold` and `Trim` operations as the page store. The model excludes `PruneOtherIdentities`
+  and local slot eviction, including `MakeRoom` during `Rebuild`. The drift check tracks the split index and I/O headers.
 - **Time:** a wait can end at any step in the models. The number of tries is outside.
 - **Errors:** a failed `renameat`, a failed `unlinkat`, and I/O errors and midnight in the ledger. The unit tests have the last two.
 - **One step for two calls:** `commit` joins the rename and the eviction. A kill between them leaves one file more than the cap.
   `old-files-over-cap` starts from such a folder.
 - **Power loss:** the code makes no `fsync` before the rename. The model treats the result as a damaged file, and SHA-256 finds it.
-- **Data types:** `.gdp` files use the same functions as `.kvp` files, and the models have one type.
+- **File types:** The store model uses `.kvp` pages. The same code writes and verifies `.gdp` files.
+  The model excludes the MTP and decoder validity filters for checkpoints.
+- **Admission:** The model excludes device extraction, pressure readings and the deadline in `WaitForAdmissionSpills`.
 
 ## The replay
 
@@ -106,7 +112,8 @@ SIGKILL. ENOSPC and EMFILE come from the hook, after the rules of `platform_prob
 
 - **siblings:** the folders, the files, the `.lock` names, the owner of each `flock` (`/proc/<pid>/fdinfo`), the place of each engine, and
   its counts.
-- **store:** the files, the staging files, the queue, the completions, both LRU lists, all counters and the checkpoint list.
+- **store:** the files, staging files, queue, completions, both LRU lists, disk counts and checkpoint list.
+  The replay compares `DrainCompleted` with the model. It does not run the subsequent pool release.
 - **ledger:** the number in the file, the staging files, the place of each engine and its count.
 
 These parts have no comparison: the memory of a store after `stop` (only the disk counts then), and the order in which a start
@@ -131,8 +138,8 @@ python3 replay.py
 python3 code_mutants.py
 ```
 
-- The line numbers in the comments of the models and in the "mirrors" lines (SS, IO, `file.h:123`) are the ones of `c257703`. Use
-  the function names to find the code of now.
+- The model comments and `mirrors` fields cite `cdc765a`. The separate record step in `store.qnt` and the old ledger paths
+  in `ledger.qnt` cite `c257703`.
 - Run one `fv.mjs` at a time on a machine: Quint uses one local port.
 - When a file under "covers" in a record changes, compare the change with the model, then set `syncCommit`.
 - After a change of a model, make the traces again with `fv.mjs traces <record>`.
