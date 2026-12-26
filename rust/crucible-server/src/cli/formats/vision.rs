@@ -22,6 +22,9 @@ engine does not compare them";
 
 /// vision.tower_fault: TOWER_MISSING when --vision cannot run on this folder, else None.
 pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
+    if super::is_hy4flash(checkpoint) {
+        return (!super::hy4flash_vision(checkpoint)).then_some("Hy4.1 requires the packed vit. vision tensors");
+    }
     if is_hy4(checkpoint) {
         return Some(HY4_TOWER_MISSING);
     }
@@ -83,6 +86,9 @@ fn checkpoint_has_any_tensor(checkpoint: &Path, keys: &[&str]) -> Option<bool> {
 /// True when `checkpoint` has a probed runnable vision tower for its detected family.
 /// Used by automatic vision-by-default resolution when neither `--vision` nor `--no-vision` is passed.
 pub fn has_runnable_vision_tower(checkpoint: &Path) -> bool {
+    if super::is_hy4flash(checkpoint) {
+        return super::hy4flash_vision(checkpoint);
+    }
     if !checkpoint.is_dir() || is_hy4(checkpoint) || is_inkling2(checkpoint) {
         return false;
     }

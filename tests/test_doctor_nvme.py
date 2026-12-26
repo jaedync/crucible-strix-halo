@@ -62,6 +62,53 @@ class DoctorNvmeTest(unittest.TestCase):
         s = settings_mod.build(self.repo, host, **setting_kw)
         return {r.id: r for r in doctor.run_checks(host, s, measure=measure, nvme_read_check=nvme_read_check)}
 
+    def test_hy4flash_doctor_measures_engram_and_reports_uma(self):
+        host = wire(self.t)
+        s = settings_mod.build(self.repo, host)
+        pack = self.t / "hy41"
+        pack.mkdir()
+        s.model_path = str(pack)
+        config = Path(__file__).parent / "hy4flash/config.json"
+        (pack / "config.json").write_bytes(config.read_bytes())
+        table = pack / "ngram_embedding.safetensors"
+        table.write_bytes(b"A" * (4096 * 128))
+        with mock.patch("crucible_cli.doctor_storage.measure_engram_reads", return_value=200000) as probe:
+            skipped = {r.id: r for r in doctor.run_checks(host, s)}
+            self.assertEqual(skipped["engram-reads"].status, "skip")
+            probe.assert_not_called()
+            checks = {r.id: r for r in doctor.run_checks(host, s, measure=True)}
+            probe.assert_called_once_with([table])
+        self.assertIn("Q=16", checks["engram-reads"].detail)
+        self.assertIn("200,000 IOPS", checks["engram-reads"].detail)
+        self.assertIn("0 B", checks["memory"].detail)
+        self.assertIn("headroom", checks["memory"].detail)
+
+    def test_hy4flash_cli_direct_pack_and_external_engram(self):
+        host = wire(self.t)
+        pack = self.t / "pack"
+        folder = pack / "external_engram"
+        folder.mkdir(parents=True)
+        (pack / "config.json").write_bytes((Path(__file__).parent / "hy4flash/config.json").read_bytes())
+        weights = {f"model.layers.{i}.engram_layer.multi_head_embedding.embedding.weight": f"shard{i}.safetensors"
+                   for i in (1, 11, 21, 31)}
+        (pack / "external_engram.json").write_text(json.dumps({"weight_map": weights}))
+        with mock.patch("crucible_cli.doctor_storage.measure_engram_reads", return_value=170000) as probe:
+            cli.main(["doctor", "--json", "--no-disk-check", "--nvme-read-check", "--models-dir", str(pack)],
+                     host=host, repo=self.repo)
+            probe.assert_called_once_with([folder / name for name in weights.values()])
+        checks = {r["id"]: r for r in json.loads("\n".join(host.lines))["checks"]}
+        self.assertIn("BF16", checks["engram-reads"]["detail"])
+        self.assertIn("0 B GPU Engram", checks["memory"]["detail"])
+
+    def test_hy4flash_engram_random_reads_are_read_only(self):
+        from crucible_cli.doctor_storage import measure_engram_reads
+        table = self.t / "table.safetensors"
+        payload = bytes(range(256)) * 4096
+        table.write_bytes(payload)
+        self.assertGreater(measure_engram_reads([table], reads=128), 0)
+        self.assertEqual(table.read_bytes(), payload)
+        self.assertIsNone(measure_engram_reads([self.t / "missing"]))
+
     def test_nvme_health_skips_when_no_mounts_or_non_nvme_backing(self):
         host = wire(self.t)
         self.assertEqual(self._run(host)["nvme-health"].status, "skip")

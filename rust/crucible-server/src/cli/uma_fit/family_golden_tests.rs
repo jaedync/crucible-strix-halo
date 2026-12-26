@@ -9,6 +9,114 @@ use std::path::PathBuf;
 
 const GIB: u64 = BYTES_PER_GIB;
 
+// PlanArena (arena_plan.h): Honkware, vision, 4096 prefill rows, 1M resident tokens.
+const HY4FLASH_PLAN: &str = "slots,draft_bytes,weights_bytes,slab_bytes,table_bytes,slot_bytes,rollback_bytes,overflow_bytes,page_staging_bytes,resident_bytes,workspace_bytes,uma_bytes,headroom_bytes
+1,506159694,82838795462,16106127360,49344,17860352,442368,983040,983040,98965240966,2261991168,108146067334,29292886138
+1,1704230480,84036866248,16106127360,49344,17860352,442368,983040,983040,100163311752,2261991168,109344138120,28094815352
+4,506159694,82838795462,16106127360,49344,17860352,442368,3932160,983040,99023098246,2274154752,108216088198,29222865274
+4,1704230480,84036866248,16106127360,49344,17860352,442368,3932160,983040,100221169032,2274154752,109414158984,28024794488
+8,506159694,82838795462,16106127360,49344,17860352,442368,7864320,983040,99100241286,2290372864,108309449350,29129504122
+8,1704230480,84036866248,16106127360,49344,17860352,442368,7864320,983040,100298312072,2290372864,109507520136,27931433336
+16,506159694,82838795462,16106127360,49344,17860352,442368,15728640,983040,99254527366,2322809088,108496171654,28942781818
+16,1704230480,84036866248,16106127360,49344,17860352,442368,15728640,983040,100452598152,2322809088,109694242440,27744711032";
+
+#[test]
+fn hy4flash_matches_every_cpp_plan_column() {
+    use memory_fit::hy4flash::{Arena, EXL3_DRAFT, HONKWARE, VISION};
+    let rows: Vec<_> = HY4FLASH_PLAN.lines().skip(1).collect();
+    assert_eq!(rows.len(), 8);
+    for row in rows {
+        let expected: Vec<u64> = row.split(',').map(|n| n.parse().unwrap()).collect();
+        let (slots, draft) = (expected[0], expected[1]);
+        let req = Arena {
+            slots, context: (1 << 20) / slots, text: HONKWARE, vision: VISION, draft, ..Arena::default()
+        };
+        let plan = req.plan().unwrap();
+        let actual = [req.slots, req.draft, plan.weights, plan.slab, plan.table, plan.slot, plan.rollback,
+            plan.overflow, plan.page_staging, plan.resident, plan.workspace, plan.uma, req.budget - plan.uma];
+        assert_eq!(actual.as_slice(), expected, "{row}");
+        assert_eq!(plan.segments, 64);
+        assert_eq!(plan.segment, 251_658_240);
+        assert_eq!(plan.screen, 107_285_504);
+        assert_eq!(plan.staging, 96 << 20);
+        assert_eq!(plan.engram_gpu, 0);
+        let pooled = Arena { context: 1 << 20, pooled: 1 << 20, ..req };
+        assert_eq!(pooled.plan().unwrap(), plan);
+        assert!(Arena { budget: plan.uma, ..req }.plan().is_ok());
+        assert!(Arena { budget: plan.uma - 1, ..req }.plan().is_err());
+    }
+    let large = Arena { slots: 16, context: 262_144, draft: EXL3_DRAFT, ..Arena::default() };
+    assert!(large.plan().unwrap_err().contains("SSD spill"));
+    assert!(Arena { pooled: 1 << 20, ..large }.plan().is_ok());
+}
+
+#[test]
+fn hy4flash_pack_weights_count_each_selected_component_once() {
+    use crate::testkit::TestDir;
+    use memory_fit::hy4flash::{BF16_DRAFT, EXL3_DRAFT, HONKWARE, VISION, XYLOLABS};
+    use std::io::Write;
+    let dir = TestDir::checkpoint("hy41-weights", FamilyId::Hy4Flash);
+    let draft = dir.0.join("external.safetensors");
+    let header = format!(r#"{{"model.dfly_layers.mtp_fusion.eh_proj.weight":{{"dtype":"BF16","data_offsets":[0,{BF16_DRAFT}]}}}}"#);
+    let mut file = fs::File::create(&draft).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + BF16_DRAFT).unwrap();
+    for (text, embedded) in [(XYLOLABS, 0), (HONKWARE, EXL3_DRAFT)] {
+        let index = format!(r#"{{"metadata":{{"total_size":{}}},"weight_map":{{}}}}"#, text + VISION + embedded);
+        dir.write("model.safetensors.index.json", &index);
+        let measured = |window, path| formats::hy4flash_weights(&dir.0, window, path).unwrap();
+        let local = measured(4096, None);
+        assert_eq!((local.text, local.vision, local.draft), (text, VISION, embedded));
+        let external = measured(4096, draft.to_str());
+        assert_eq!(external.plan().unwrap().weights, text + VISION + BF16_DRAFT);
+        assert_eq!(measured(0, None).plan().unwrap().weights, text + VISION);
+    }
+    file.set_len(8 + header.len() as u64).unwrap();
+    assert!(formats::hy4flash_weights(&dir.0, 4096, draft.to_str()).is_err());
+}
+
+#[test]
+fn hy4flash_rejects_integer_overflow_and_invalid_pool_geometry() {
+    use memory_fit::hy4flash::Arena;
+    let req = Arena::default();
+    for bad in [Arena { slots: 0, ..req }, Arena { slots: 17, ..req }, Arena { context: 1_048_577, ..req },
+        Arena { pooled: 1_048_577, ..req }, Arena { min_segments: 65, ..req }, Arena { cache: (256 << 20) + 1, ..req },
+        Arena { reserve: u64::MAX, ..req }, Arena { text: u64::MAX, ..req }, Arena { vision: u64::MAX, ..req },
+        Arena { draft: u64::MAX, ..req }, Arena { pps: 257, ..req }, Arena { prefill: 0, ..req }] {
+        assert!(bad.plan().is_err(), "{bad:?}");
+    }
+    let compact = Arena { compact: true, compact_index: true, ..req }.plan().unwrap();
+    assert_eq!(compact.page_staging, 529_152);
+    assert_eq!(compact.overflow, 12 * (64 * 656 + 2304));
+}
+
+proptest::proptest! {
+    #[test]
+    fn hy4flash_rounds_pages_before_segments_and_forces_exact_storage(
+        slots in 1u64..=16, context in 1u64..=1_048_576, shift in 0u32..=10,
+        prefill in 1u64..=4096, draft in proptest::bool::ANY, shared in proptest::bool::ANY,
+    ) {
+        use memory_fit::hy4flash::{Arena, BF16_DRAFT};
+        let pps = 1 << shift;
+        let req = Arena { slots, context, prefill, pps, pooled: if shared { context } else { 0 },
+            draft: if draft { BF16_DRAFT } else { 0 }, budget: u64::MAX, exact: true, ..Arena::default() };
+        let pages = context.div_ceil(64) * if shared { 1 } else { slots };
+        let segments = pages.div_ceil(pps);
+        let plan = req.plan();
+        proptest::prop_assert_eq!(plan.is_ok(), segments <= 256);
+        if let Ok(plan) = plan {
+            proptest::prop_assert_eq!(plan.slab, segments * pps * 983_040);
+            proptest::prop_assert_eq!(plan.staging, prefill.max(slots * 8) * 24_576);
+            proptest::prop_assert_eq!(plan.screen, 0);
+            proptest::prop_assert_eq!(plan.rollback, if draft { 442_368 } else { 0 });
+            let compact = Arena { compact: true, compact_index: true, ..req };
+            proptest::prop_assert_eq!(compact.plan().unwrap(), plan);
+        }
+    }
+}
+
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -29,6 +137,7 @@ impl Fixture {
             FamilyId::Glm => Some(r#"{"model_type":"glm5_next"}"#),
             FamilyId::Inkling => Some(r#"{"model_type":"inkling2_loop"}"#),
             FamilyId::MuseGlimmer => Some(r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
+            FamilyId::Hy4Flash => Some(include_str!("../../../../../tests/hy4flash/config.json")),
             FamilyId::Hy4 => Some(r#"{"model_type":"hy_v4_flash"}"#),
             FamilyId::Qwen4Dense => Some(r#"{"model_type":"qwen4"}"#),
             FamilyId::Qwen4Moe => Some(r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
@@ -151,6 +260,7 @@ fn check_lines(dir: &Path) -> String {
                         VisionUmaOutcome::DegradeToText(msg) => format!("degrade {msg}"),
                         VisionUmaOutcome::Refuse(msg) => format!("refuse {msg}"),
                     };
+                    let line = line.replace(&*dir.to_string_lossy(), "DIR");
                     out += &format!("{kind} {streams} {ctx} {short_streams} {kv_min_segments}: {line}\n");
                 }
             }
@@ -160,12 +270,13 @@ fn check_lines(dir: &Path) -> String {
 }
 
 /// (family, measured sizes, default ladders, startup checks).
-const GOLDEN: [(FamilyId, [&str; 3]); 10] = [
+const GOLDEN: [(FamilyId, [&str; 3]); 11] = [
     (FamilyId::NemoChonk, ["78f810c0ed764c52", "c64dc107195a4035", "ccdb3f822834e838"]),
     (FamilyId::DeepseekV41, ["f2cca0b7388d8022", "c59af824fbfbf7a5", "6f21ea415e839dad"]),
     (FamilyId::Glm, ["4a7f6c7e0f5203e3", "cc5d04f92b2343c2", "1ed7f245755e8825"]),
     (FamilyId::Inkling, ["ba17e5e8c71e3826", "dfa70583453b9751", "c797a942a127d188"]),
     (FamilyId::MuseGlimmer, ["e49431fca05edf49", "8cd06409d9b73b36", "7cc2e7531116a4b3"]),
+    (FamilyId::Hy4Flash, ["4dc49825bcbde706", "fc24ca012392fcc4", "b143fda4e94047e5"]),
     (FamilyId::Hy4, ["7fe59263a18f3e46", "ae82cf96541da5b8", "ccdb3f822834e838"]),
     (FamilyId::Qwen4Dense, ["dfcd1dcccf936580", "976fdc55a227d2f8", "11c41aa61d0b5474"]),
     (FamilyId::Qwen4Moe, ["894b47be8017c0c0", "46a6a1f56dcc43fa", "78c5e7e01bb24ae1"]),
@@ -230,6 +341,7 @@ fn damage_config(dir: &Path, family: FamilyId) {
         bad += r#","hidden_size":"bad""#;
     }
     let config = match family {
+        FamilyId::Hy4Flash => config.replace("\"hidden_size\": 3072", "\"hidden_size\": 0"),
         FamilyId::MuseGlimmer => config.replace(r#""text_config":{"#, &format!(r#""text_config":{{{bad},"#)),
         FamilyId::FlashNext => config.replace(r#","hidden_size":2560"#, ""),
         _ => config,
@@ -239,6 +351,7 @@ fn damage_config(dir: &Path, family: FamilyId) {
         FamilyId::DeepseekV41 => formats::deepseekv41_config(dir).is_ok(),
         FamilyId::Glm => formats::glm5next_config(dir).is_ok(),
         FamilyId::Inkling => formats::inkling2_config(dir).is_ok(),
+        FamilyId::Hy4Flash => formats::hy4flash_config(dir).is_ok(),
         FamilyId::MuseGlimmer => formats::muse_glimmer_config(dir).is_ok(),
         FamilyId::Qwen4Dense => formats::qwen4_dense_config(dir).is_ok(),
         _ => false,
@@ -247,12 +360,13 @@ fn damage_config(dir: &Path, family: FamilyId) {
 }
 
 /// (family, storage modes with a good config, all sections with an unreadable config).
-const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 10] = [
+const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 11] = [
     (FamilyId::NemoChonk, ["256152105d57eb07", "88131631cec27b67"]),
     (FamilyId::DeepseekV41, ["3876581e6472546f", "4982a0f1918f9f49"]),
     (FamilyId::Glm, ["0005942cabf8698e", "a19dbd138b905296"]),
     (FamilyId::Inkling, ["33d221d109ba3642", "e907ccda9559d7b5"]),
     (FamilyId::MuseGlimmer, ["54efc2ed4461ee08", "30593f1ccc94c7f2"]),
+    (FamilyId::Hy4Flash, ["5a766195c16ba9ca", "6fd965c46334a820"]),
     (FamilyId::Hy4, ["787292856641f55b", "6e201fed4b59c56f"]),
     (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "b2a233abea451acc"]),
     (FamilyId::Qwen4Moe, ["6745ede80de197bd", "7aa046d949537e11"]),

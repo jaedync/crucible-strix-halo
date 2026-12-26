@@ -219,6 +219,34 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_pick: false,
     },
     CatalogEntry {
+        alias: "hy4flash",
+        family: "hy4flash",
+        display_name: "Hy4.1-flash",
+        repo: "Honkware/Hy4.1-flash-exl3-4.0bpw",
+        revision: "6525742a91e7f4dbb92d7736f004e955168ff588",
+        bpw: "4.10",
+        min_ram_gb: 128,
+        ram_tier: "128 GB + 31 GiB NVMe",
+        disk_gb: 116,
+        license: "Tencent HY License",
+        modifiers: &["DFly2-LC", "vision", "NVMe Engram"],
+        default_pick: true,
+    },
+    CatalogEntry {
+        alias: "hy4flash-xylo",
+        family: "hy4flash",
+        display_name: "Hy4.1-flash",
+        repo: "Xylolabs/Hy4.1-flash-EXL3-4.0bpw",
+        revision: "2f9d4a70184917b98347e1ec5758c58960aad60b",
+        bpw: "4.07",
+        min_ram_gb: 128,
+        ram_tier: "128 GB + 31 GiB NVMe",
+        disk_gb: 115,
+        license: "Tencent HY License",
+        modifiers: &["vision", "NVMe Engram"],
+        default_pick: false,
+    },
+    CatalogEntry {
         alias: "deepseek",
         family: "deepseekv41",
         display_name: "DeepSeek-V4.1-Flash",
@@ -326,7 +354,7 @@ pub const PICKS_96: &[&str] = &[
 /// The setup list of a 128 GB machine.
 pub const PICKS_128: &[&str] = &[
     "nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05",
-    "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017",
+    "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017", "hy4flash", "hy4flash-xylo",
 ];
 
 /// Return the catalog entries that guided setup offers on `host`, best choice first.
@@ -448,6 +476,7 @@ fn resolve_catalog_family(dir: &Path, family: &str) -> FamilyId {
 
 fn has_mtp_assets(dir: &Path, fam: FamilyId) -> bool {
     match fam.catalog_policy().mtp_assets {
+        MtpAssets::Dfly => formats::hy4flash_has_draft(dir),
         MtpAssets::ShardFile(name) => dir.join(name).is_file(),
         MtpAssets::HeadFiles => has_mtp_head(dir),
         MtpAssets::HeadFilesOrConfig => {
@@ -481,7 +510,8 @@ fn has_vision_assets(dir: &Path, fam: FamilyId) -> bool {
         return false;
     }
     match fam.caps().vision_template {
-        VisionTemplate::None | VisionTemplate::Hy4 => false,
+        VisionTemplate::None => false,
+        VisionTemplate::Hy4 => formats::hy4flash_vision(dir),
         VisionTemplate::NemoChonk => super::nemochonk::is_nano(dir),
         VisionTemplate::DeepseekV41 => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
         VisionTemplate::Qwen | VisionTemplate::FlashNext | VisionTemplate::Glm5Next => {
@@ -872,13 +902,41 @@ mod tests {
             assert_eq!(hf_hub::parse_repo_spec(&entry.repo_display()), Some(spec));
             assert!(entry.disk_gb > 0 && [64, 96, 128].contains(&entry.min_ram_gb));
         }
-        for fam in ["qwen4", "flashnext", "inkling2", "muse_glimmer", "glm5next", "deepseekv41", "nemochonk"] {
+        for fam in ["qwen4", "flashnext", "inkling2", "muse_glimmer", "glm5next", "deepseekv41", "nemochonk", "hy4flash"] {
             assert!(families.contains(fam), "missing family {fam}");
         }
         let mg_dir = temp_dir("detect_mg");
         fs::write(mg_dir.join("config.json"), r#"{"model_type":"muse_glimmer"}"#).unwrap();
         assert_eq!(detect_checkpoint_family(&mg_dir), Some("muse_glimmer"));
         let _ = fs::remove_dir_all(&mg_dir);
+    }
+
+    #[test]
+    fn hy4flash_discovers_vision_draft_and_external_engram() {
+        let dir = crate::testkit::TestDir::checkpoint("hy41-list", FamilyId::Hy4Flash);
+        dir.write("model.safetensors.index.json", r#"{"weight_map":{
+            "vit.embeddings.position_embedding.weight":"vision.safetensors",
+            "model.dfly_layers.mtp_fusion.eh_proj.trellis":"mtp.safetensors"}}"#);
+        dir.write("tokenizer.json", "{}");
+        dir.write("mtp.safetensors", "exl3");
+        dir.write("vision.safetensors", "vit");
+        dir.write("external_engram.json", r#"{"weight_map":{}}"#);
+        assert_eq!(detect_modifiers(&dir.0, "hy4flash"), ["MTP", "--vision", "NVMe Engram"]);
+        assert!(hf_hub::check_snapshot(&dir.0).unwrap_err().contains("external_engram.json"));
+        let ext = dir.0.join("external_engram");
+        fs::create_dir(&ext).unwrap();
+        let mut weights = Dict::new();
+        for layer in [1, 11, 21, 31] {
+            let name = format!("shard-{layer}.safetensors");
+            fs::write(ext.join(&name), "bf16").unwrap();
+            let key = format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight");
+            weights.insert(key, Value::str(&name));
+        }
+        let content = pyjson::dumps(&Value::Dict(crate::dict! {"weight_map" => Value::Dict(weights.clone())}));
+        dir.write("external_engram.json", &content);
+        assert!(hf_hub::check_snapshot(&dir.0).is_ok());
+        dir.write("external_engram.json", &content.replace("shard-1.", "../shard-1."));
+        assert!(hf_hub::check_snapshot(&dir.0).is_err());
     }
 
     #[test]

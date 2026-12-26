@@ -1,7 +1,12 @@
 """The doctor checks of the disk: the space for the models and states, the state folder and the disk speed."""
 import json
+import mmap
 import os
+import random
+import stat
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import options, settings as settings_mod, state_root
@@ -15,6 +20,104 @@ MEASURE_FILE = "disk-measure.json"
 SLOW_WRITE_MBPS = 500
 SLOW_READ_MBPS = 1000
 STATE_100K_GB = 2.8   # a state of 100K tokens (docs/CONVERSATION_CACHE.md: about 26.5 KB a token and 150 MB a state)
+
+
+ENGRAM_WORKERS = 16
+ENGRAM_PAGE = 4096
+
+
+def _small_object(path, limit):
+    try:
+        info = path.stat()
+        if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit:
+            value = json.loads(path.read_bytes())
+            if isinstance(value, dict):
+                return value
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return {}
+
+
+def hy4flash_pack(s):
+    """Recognize a saved snapshot or a pack passed directly as --models-dir, not legacy Hy4."""
+    for folder in (getattr(s, "model_path", None), s.ckpt, s.models_dir):
+        if not folder:
+            continue
+        root = Path(folder)
+        cfg = _small_object(root / "config.json", 1 << 20)
+        if (cfg.get("model_type") == "hy_v4_flash" and cfg.get("architectures") == ["HYV4FlashForConditionalGeneration"]
+                and isinstance(cfg.get("text_config"), dict) and isinstance(cfg.get("vision_config"), dict)
+                and any(key.startswith("dfly_") for key in cfg)
+                and not (root / "crucible_pack.json").is_file()):
+            return root, cfg
+    return None
+
+
+def _engram_files(root):
+    manifest = root / "external_engram.json"
+    if not manifest.exists():
+        return [root / "ngram_embedding.safetensors"]
+    weights = _small_object(manifest, 64 << 10).get("weight_map")
+    if not isinstance(weights, dict) or len(weights) != 4:
+        return []
+    paths = []
+    for layer in (1, 11, 21, 31):
+        name = weights.get(f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight")
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".safetensors") or "\x00" in name:
+            return []
+        paths.append(root / name if (root / name).is_file() else root / "external_engram" / name)
+    return paths if len(set(paths)) == 4 else []
+
+
+def measure_engram_reads(paths, reads=4096):
+    """Read 16 MiB in random 4 KiB pages. Never report a page-cache hit rate as SSD throughput."""
+    if not paths or not hasattr(os, "O_DIRECT") or not hasattr(os, "preadv"):
+        return None
+    with ExitStack() as stack:
+        shards = []
+        try:
+            for path in paths:
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_DIRECT)
+                stack.callback(os.close, fd)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size < ENGRAM_PAGE:
+                    return None
+                shards.append((fd, info.st_size // ENGRAM_PAGE))
+
+            def worker(index):
+                rng = random.Random(index)
+                fd, pages = shards[index % len(shards)]
+                with mmap.mmap(-1, ENGRAM_PAGE) as buf:
+                    for _ in range(index, reads, ENGRAM_WORKERS):
+                        if os.preadv(fd, [buf], rng.randrange(pages) * ENGRAM_PAGE) != ENGRAM_PAGE:
+                            return False
+                return True
+
+            with ThreadPoolExecutor(max_workers=ENGRAM_WORKERS) as pool:
+                start = time.monotonic()
+                if not all(pool.map(worker, range(ENGRAM_WORKERS))):
+                    return None
+                return round(reads / max(time.monotonic() - start, 1e-6))
+        except OSError:
+            return None
+
+
+def _engram_check(host, s, add, measure):
+    pack = hy4flash_pack(s)
+    if not pack:
+        return
+    title = "Hy4.1 NVMe Engram random reads"
+    if not measure or _server_alive(host, s):
+        add("engram-reads", title, "skip", "Run doctor with disk checks while the server is stopped.")
+        return
+    paths = _engram_files(pack[0])
+    iops = measure_engram_reads(paths)
+    if iops is None:
+        add("engram-reads", title, "skip", "Check the Engram shards and direct I/O support.")
+        return
+    kind = "BF16" if len(paths) == 4 else "K4"
+    detail = f"{kind}, Q={ENGRAM_WORKERS}, 4 KiB reads: {iops:,} IOPS ({iops * ENGRAM_PAGE / 1e6:.1f} MB/s)"
+    add("engram-reads", title, "pass", detail)
 
 
 def _state_usage(state_dir):

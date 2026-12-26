@@ -418,8 +418,9 @@ class UnifiedSourceBuildTest(Case):
             family = packs.CATALOG_BY_ALIAS[alias].family
             self.assertIn(family, mk)
         self.assertIn("build/lib/libcrucible_", mk)
-        self.assertIn("seven plugins", mk)
-        self.assertNotIn("six plugins", mk)
+        self.assertIn("hy4flash", mk)
+        self.assertIn("eight plugins", mk)
+        self.assertNotIn("seven plugins", mk)
 
     def test_damaged_release_json_fails_closed_for_all_models_and_recovers_after_source_build(self):
         # Corrupt release.json and broken symlink release.json both fail closed (even for --model none).

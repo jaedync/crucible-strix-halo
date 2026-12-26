@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bundle_fakes import FAMILIES, FIVE_FAMILIES, FOUR_FAMILIES, PLUGINS, SIX_FAMILIES, bundle_source
+from bundle_fakes import FAMILIES, FIVE_FAMILIES, FOUR_FAMILIES, PLUGINS, SEVEN_FAMILIES, SIX_FAMILIES, bundle_source
 from crucible_cli_fakes import TIMER_CGROUP  # noqa: E402
 from crucible_update_fakes import CANARY, EMAIL, GIT, GIT_ENV, NEW, OLD, STEM, World, git, sha256_bytes, sha256_file, snapshot  # noqa: E402
 
@@ -1476,10 +1476,15 @@ class CrossVersionBundleTest(Base):
         self._check_transition(FIVE_FAMILIES, SIX_FAMILIES, bad_health=True)
 
     def test_six_plugin_v0550_upgrades_to_seven_plugin_muse_glimmer_release(self):
-        self._check_transition(SIX_FAMILIES, FAMILIES)
+        self._check_transition(SIX_FAMILIES, SEVEN_FAMILIES)
 
     def test_six_plugin_v0550_to_seven_plugin_rolls_back_cleanly_on_health_failure(self):
-        self._check_transition(SIX_FAMILIES, FAMILIES, bad_health=True)
+        self._check_transition(SIX_FAMILIES, SEVEN_FAMILIES, bad_health=True)
+
+    def test_seven_plugins_upgrade_to_hy4flash_and_roll_back_on_health_failure(self):
+        for bad_health in (False, True):
+            with self.subTest(bad_health=bad_health):
+                self._check_transition(SEVEN_FAMILIES, FAMILIES, bad_health=bad_health)
 
     def test_five_plugin_updater_rejects_an_old_member_set_for_the_new_tag(self):
         w = self.world()
@@ -1490,7 +1495,7 @@ class CrossVersionBundleTest(Base):
         self.before = snapshot(w.dir)
         with mock.patch.object(update, "bundle", old), mock.patch.object(release, "bundle", old):
             self.assertEqual(self.update("--yes"), 1, self.out)
-            self.assertIn("all 7 plugins", self.out)
+            self.assertIn("all 8 plugins", self.out)
             self.assertUntouched()
 
     def test_current_updater_upgrades_to_future_plugin_release(self):

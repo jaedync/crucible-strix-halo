@@ -4,6 +4,7 @@ from pathlib import Path
 from . import hostcheck, machine, packs
 from .doctor_base import GTT_PARAMS, _cards, _gb, _int, _meminfo, _read, _server_alive, _vram_total
 from .doctor_fixes import cma_fix, kernel_fix, max_map_count_fix
+from .doctor_storage import hy4flash_pack
 from .measured import SERVER_FLAGS
 from .memfit import memory_advice
 
@@ -26,8 +27,36 @@ def _layout_text(s):
     return text
 
 
+def _hy4flash_memory(pack, total, add):
+    # PlanArena default: 1 x 1M, BF16 KV, 4096 prefill rows, vision, screen and 6 GiB reserve.
+    root, cfg = pack
+    quant = cfg.get("quantization_config")
+    bits = quant.get("bits") if isinstance(quant, dict) else None
+    text = 81_284_273_648 if bits == 4.07 else 81_909_880_304
+    embedded = (root / "mtp.safetensors").is_file()
+    draft = 506_159_694 if embedded else 1_704_230_480
+    kind = "EXL3" if embedded else "external BF16"
+    # The fixed bytes include the slot, rollback, overflow, page staging and segment tables.
+    fixed = 18_302_720 + 2 * 983_040 + 49_344
+    gib = 1 << 30
+    resident = text + draft + 422_755_464 + 15 * gib + fixed
+    uma = resident + 2_261_991_168 + 107_285_504 + ((256 + 96) << 20) + 6 * gib
+    detail = f"1 × 1M reference with vision and {kind} draft: 0 B GPU Engram, 256 MiB host cache; {uma/gib:.3f} GiB UMA."
+    if total is None:
+        add("memory", "Hy4.1 UMA", "warn", detail + " MemTotal is unavailable.")
+        return
+    room = total * 1024 - uma
+    detail += f" System headroom: {room/gib:.3f} GiB after the 6 GiB reserve."
+    if room < 0:
+        add("memory", "Hy4.1 UMA", "warn", detail, "Reduce --ctx or use a smaller KV pool.")
+    else:
+        add("memory", "Hy4.1 UMA", "pass", detail)
+
+
 def _memory_check(host, s, add, total, fit):
     """The memory class of this machine, and the model against it."""
+    if pack := hy4flash_pack(s):
+        return _hy4flash_memory(pack, total, add)
     flashnext = s.flashnext
     if total is None:
         # machine.fit(None) is the 128 GB class, so this test comes first (review M1). Stage 1 keeps the fail level
