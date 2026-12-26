@@ -37,13 +37,41 @@ The seven checks are:
 6. The engine reports `confidence: 1`.
 7. Exact mode is off in the host and in the environment.
 
-The native server keeps these recipes out of discovery. Its current backend interface omits the fork and confidence flags.
-A standard start returns HTTP 400 for pro. The CPU tests supply the ready event through the host interface.
-For GPU trials, connect the ready event and the calibrated threshold at handler construction.
-Forward `crucible_confidence` from the submission options and publish the measured `min_win_conf` in each job's turn record.
-Check the fork rate with mixed routing. Qwen4 checks `SamePromptRows`. NemoChonk checks `SameForkRows`.
-Both engines currently reject forks with different expert routes. Report mixed-route support only when all shared rows have identical routing.
-Keep the feature experimental until the GPU and held-out checks pass.
+A standard start returns HTTP 400 for pro. The server omits experimental IDs from `/v1/models` on every start.
+To run a local experiment, set `CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF` to a finite positive number before startup.
+Use the same value for the host and its engine. Keep exact mode off. Use the Qwen4 MoE plugin with a unified paged pool.
+
+```sh
+CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF="$HIGH" crucible serve "$CHECKPOINT" --streams 16 --ctx 8192 --prefill 4096
+```
+
+Use an isolated set of tasks to select `HIGH`. Start with a threshold above the observed range to collect complete waves.
+Inspect the distribution of `min_win_conf` by task type and completion length. Freeze the threshold before the paired run.
+The threshold controls the scout exit. It is not a probability of correctness.
+The Qwen4 worker allocates the GPU readout only for an opt-in paged start outside exact mode and native PD.
+The server keeps the original ready event and the threshold. A client cannot supply either one.
+
+### Prompt sharing and confidence
+
+A Qwen4 pro job sends `think_moe_start` at the original prompt length and `crucible_confidence: 1` through batch-v1.
+The engine uses native experts before that boundary. The thought uses the branch width until the close token.
+An ordinary prime request keeps its existing prompt route. A replay keeps the original boundary and includes the routed interval in its cache key.
+The engine cuts prefill launches at both route boundaries. An append must preserve the boundary of the held rows.
+
+The fork shares all complete pages. Each child gets its own copy of a partial tail page and the recurrent state.
+The first token uses the retained logits and score. Later rows cannot enter the shared native prompt cache under a private route.
+The open event reports `forked: true` for an actual confidence fork. An ordinary prefix hit does not count.
+
+Internal jobs disable speculation. The GPU reports one untempered top-20 confidence value per sampled target token.
+The scheduler updates the lowest mean over 128 consecutive tokens. It uses the current mean until the first full window.
+The window stays with the job across KV pauses. Missing scores disable the early exit.
+The branch score is the lowest segment score after strategy insertion. The controller excludes the two opening tokens when it inserts a strategy.
+
+Run the GPU regression with a freshly built standalone Qwen4 engine:
+
+```sh
+python3 tests/qwen4_pro_gpu.py "$ENGINE" "$CHECKPOINT"
+```
 
 ## Execution
 
@@ -117,9 +145,14 @@ python3 tools/pro_eval.py --ids hard60_ids.json live --endpoint "$ENDPOINT" --mo
 python3 tools/pro_eval.py --ids hard60_ids.json score pairs.jsonl
 ```
 
-The live command alternates the order of the solo and pro requests. Each uses the same seed and a 16384-token client limit.
+For a smaller locked run, pass `--per-domain N` before the command on both collection and scoring.
+This selects the first N complete rounds of math, science and code from the frozen order.
+Use `live --max-tokens N` to set a common client limit from 64 to 16384 tokens. Each row records the task count and limit.
+
+The live command alternates the order of the solo and pro requests. Each uses the same seed and a default limit of 16384 tokens.
 The driver requests `crucible_metrics` for pro. This option includes all sampled final answers in `usage.crucible_metrics.pro_branches`.
-Use it only for evaluation. Keep the receipts private. They contain generated answers, token counts and wall times.
+Each live branch reports its route, fork status, prompt length, completion length and confidence.
+Use this option only for evaluation. Keep the receipts private. They contain generated answers, token counts and wall times.
 The score command uses the existing Prime graders. Only the external Linux sandbox runs generated code.
 
 `Oracle@N` counts a task once if any sampled branch passes. It excludes the critique and the synthesis.

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <stdexcept>
 
 #if defined(__HIP__)
 #include <hip/hip_runtime.h>
@@ -25,6 +26,10 @@ inline constexpr int kTop = 20;
 inline constexpr int kTile = 1024;
 inline constexpr int kThreads = 256;
 inline constexpr int kMaxVocab = kTile * kThreads;
+// The final reduction assigns one tile per thread. The host retry mask has 32 bits.
+constexpr bool ValidShape(int vocab, int rows) {
+  return vocab > 0 && vocab <= kMaxVocab && rows > 0 && rows <= 32;
+}
 
 // z = sum exp(x-m), w = sum (m-x) exp(x-m). Zero mass is the identity.
 template <class T>
@@ -295,6 +300,9 @@ __global__ void __launch_bounds__(kThreads) DeepConfFinalizeKernel(
 
 inline void Launch(const float* logits, int vocab, int rows, TileSummary* tiles, DeepConfRow* out,
                    int* ids, hipStream_t stream = nullptr, const int* chosen = nullptr, Tail tail = {}) {
+  if (!ValidShape(vocab, rows) || !logits || !tiles || !out ||
+      (chosen && (!tail.blocks || vocab % 128 || tail.stride < vocab / 128 || tail.stride > kMaxVocab / 128)))
+    throw std::invalid_argument("invalid DeepConf launch");
   const dim3 grid(Tiles(vocab), rows);
   if (chosen) {
     DeepConfTileReduceKernel<true><<<grid, kThreads, 0, stream>>>(logits, vocab, tiles, chosen, tail);

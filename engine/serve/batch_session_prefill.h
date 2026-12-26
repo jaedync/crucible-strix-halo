@@ -348,6 +348,7 @@ void BatchSession<E>::RunPrefillBatchBucket(const PrefillBatchBucket& bucket, st
         off += entry.rows;
       }
       BindRoute(*active_.at(bucket.entries.front().id), bucket.entries.front().phase);
+      BindScores(bucket.entries, [](const auto& entry) { return entry.id; });
       const auto greedy = eng.PrefillBatch(spans);
       if (greedy.size() != bucket.entries.size())
         throw std::runtime_error("engine returned wrong prefill_batch width");

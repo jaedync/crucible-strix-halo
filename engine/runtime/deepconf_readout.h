@@ -19,6 +19,12 @@ class DeepConfReadout {
     retry_ = 0;
     return device_;
   }
+  DeepConfRow* BeginPrefill(int count) {
+    auto* out = Begin(count);
+    // A non-predicting span does not launch a head. Clear stale rows before the first mapped GPU write.
+    std::fill_n(rows_.data(), count, DeepConfRow{});
+    return out;
+  }
   std::span<const DeepConfRow> Rows() { return {rows_.data(), size_t(size_)}; }
   uint32_t RetryMask() const { return retry_; }
 

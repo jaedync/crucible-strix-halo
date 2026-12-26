@@ -12,28 +12,18 @@ struct Bridge {
     profile: Fake,
 }
 
-/// The scheduler fixture reports qwen4_exp and generates consecutive IDs. It implements fork and append, but not
-/// expert routing or phase sampling. Only the test bridge translates these fields, after the HTTP recipe check.
-fn translate(request: &Request) -> Request {
-    assert!(matches!(request.think_moe_top_k, Some(10 | 12 | 14 | 16)));
-    Request {
-        think_moe_top_k: None,
-        think_moe_alpha_norm: false,
-        output_sampling: None,
-        tool_sampling: None,
-        ..request.clone()
-    }
-}
-
 impl Backend for Bridge {
+    fn experimental_pro(&self) -> Option<(&Dict, f64, bool)> {
+        self.batch.experimental_pro()
+    }
     fn engine_identity(&self) -> Option<EngineIdentity> {
-        self.profile.engine_identity()
+        self.batch.engine_identity()
     }
     fn sampling_limits(&self) -> SamplingLimits {
-        self.profile.sampling_limits()
+        self.batch.sampling_limits()
     }
     fn output_sampling_ready(&self) -> bool {
-        true
+        self.batch.output_sampling_ready()
     }
     fn choice_slots(&self) -> i64 {
         self.batch.choice_slots()
@@ -48,7 +38,7 @@ impl Backend for Bridge {
         self.batch.context()
     }
     fn submit(&self, ids: &[i64], row: &Request, opts: &Dict) -> Res<JobRef> {
-        self.batch.submit(ids, &translate(row), opts)
+        self.batch.submit(ids, row, opts)
     }
     fn submit_choices(
         &self,
@@ -57,20 +47,24 @@ impl Backend for Bridge {
         opts: &Dict,
         gone: &mut dyn FnMut() -> bool,
     ) -> Res<Vec<JobRef>> {
-        let rows: Vec<_> = rows.iter().map(translate).collect();
-        self.batch.submit_choices(ids, &rows, opts, gone)
+        self.batch.submit_choices(ids, rows, opts, gone)
     }
     fn continue_job(&self, first: &JobRef, ids: &[i64], row: &Request, opts: &Dict) -> Res<JobRef> {
-        self.batch.continue_job(first, ids, &translate(row), opts)
+        self.batch.continue_job(first, ids, row, opts)
     }
 }
 
 impl Tokenizer for Bridge {
     fn has(&self, name: &str) -> bool {
-        self.profile.has(name)
+        name == "closed_think_ids" || self.profile.has(name)
     }
     fn flag(&self, name: &str) -> bool {
         self.profile.flag(name)
+    }
+    fn closed_think_ids(&self, reasoning: &str, _: &[i64]) -> Res<Option<Vec<i64>>> {
+        // The native tokenizer re-encodes the public thought. Its text excludes the private cue.
+        let ids = reasoning.split_whitespace().filter_map(|word| word.strip_prefix('w')?.parse::<i64>().ok());
+        Ok(Some(ids.chain([END]).collect()))
     }
     fn think_close_ids(&self) -> Res<Vec<i64>> {
         Ok(vec![END])
@@ -119,10 +113,24 @@ impl Tokenizer for Bridge {
 }
 
 fn run(append: &str) -> Vec<Value> {
+    trial(append, "4.0", "0", 200)
+}
+
+#[test]
+fn native_host_gate_needs_a_positive_threshold_and_default_numerics() {
+    for (high, exact) in [("", "0"), ("0", "0"), ("nan", "0"), ("inf", "0"), ("4", "1")] {
+        assert!(trial("1", high, exact, 400).is_empty());
+    }
+}
+
+fn trial(append: &str, high: &str, exact: &str, status: u16) -> Vec<Value> {
     let scratch = Scratch::new();
     let log = scratch.file("commands");
     let mut options = fake_options(&[
         ("FAKE_FORK", "1"),
+        ("FAKE_QWEN4_PRO", "1"),
+        ("CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF", high),
+        ("CRUCIBLE_EXACT", exact),
         ("FAKE_APPEND", append),
         ("FAKE_SLOT_CONTEXTS", "128,128,128,128"),
         ("FAKE_COMMAND_LOG", &log),
@@ -131,12 +139,24 @@ fn run(append: &str) -> Vec<Value> {
     options.output_timeout = 30.0;
     let state = Arc::new(State::default());
     let engine = Arc::new(Bridge { batch: start(options), profile: Fake(state.clone()) });
-    let body = format!(r#"{{"model":"crucible-pro-n4",{QUESTION},"max_tokens":{LIMIT},"seed":7}}"#);
-    exchange(state.clone(), engine.clone(), CHAT, body, true);
+    let body = format!(
+        r#"{{"model":"crucible-pro-n4",{QUESTION},"max_tokens":{LIMIT},"seed":7,"crucible_metrics":true}}"#
+    );
+    exchange(state.clone(), engine.clone(), CHAT, body, false);
     let raw = state.replies.lock().unwrap();
-    assert_eq!(*state.status.lock().unwrap(), [200], "{raw}");
+    assert_eq!(*state.status.lock().unwrap(), [status], "{raw}");
+    if status == 400 {
+        assert_eq!(engine.batch.pending_tokens(), 0);
+        return Vec::new();
+    }
     let output = v(&raw);
     let usage = output.get("usage").unwrap();
+    let branches = usage.get("crucible_metrics").unwrap().get("pro_branches").unwrap().as_list().unwrap();
+    assert_eq!(branches.len(), 4);
+    for (i, branch) in branches.iter().enumerate() {
+        assert_eq!(crate::pyval::as_f64(branch.get("min_win_conf")), Some(5.0 + i as f64));
+        assert!(matches!(branch.get("forked"), Some(Value::Bool(b)) if *b == (i != 0)));
+    }
     // The fixture always ends at its cap. Empty clusters cause independent synthesis without a critique.
     assert_eq!(crate::pyval::as_int(usage.get("completion_tokens")), Some(5 * LIMIT));
     assert_eq!(crate::pyval::as_int(usage.get("prompt_tokens")), Some(PROMPT.len() as i64));
@@ -204,6 +224,15 @@ fn real_worker_forks_the_common_prompt_then_appends_the_private_cues() {
     let lines = run("1");
     let opened = commands(&lines, "open");
     assert_eq!(opened.len(), 5);
+    for command in lines.iter().filter(|line| line.get("request").is_some()) {
+        let row = command.get("request").unwrap();
+        assert_eq!(crate::pyval::as_int(row.get("crucible_confidence")), Some(1));
+        assert_eq!(crate::pyval::as_int(row.get("think_moe_start")), Some(PROMPT.len() as i64));
+    }
+    for (i, row) in opened[..4].iter().enumerate() {
+        let k = row.get("request").unwrap().get("think_moe_top_k");
+        assert_eq!(crate::pyval::as_int(k), Some(10 + 2 * i as i64));
+    }
     assert_eq!(crate::pyval::as_int(opened[0].get("fork_children")), Some(3));
     for child in &opened[1..4] {
         assert_eq!(crate::pyval::as_int(child.get("fork_from")), crate::pyval::as_int(opened[0].get("request_id")));

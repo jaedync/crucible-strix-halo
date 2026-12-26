@@ -32,7 +32,6 @@ struct Worker<'s> {
     service: &'s Service,
     wire: Wire,
     group: Arc<choices::Group>,
-    ready: Option<Ready>,
     request: Request,
     prompt: &'s [i64],
     cap: ThinkCap,
@@ -49,7 +48,7 @@ impl Worker<'_> {
         let incoming = Incoming { command: "POST".into(), path: String::new(), headers: None };
         let mut h = Handler::new(self.service, self.wire, incoming);
         h.group = Some(self.group);
-        h.pro_ready = self.ready;
+        h.pro_worker = true;
         let sink = Some(Box::new(captured.clone()) as Box<dyn crate::wire::Sink>);
         let mut request = self.request;
         let mut cap = self.cap;
@@ -77,6 +76,9 @@ impl Worker<'_> {
             h.service.backend.record_finish_outcome(key, "stop");
         }
         Ok(Sample {
+            forked: matches!(h.wire.first_turn().get("forked"), Some(Value::Bool(true))),
+            route: request.think_moe_top_k.unwrap_or_default(),
+            prompt_tokens: self.prompt.len(),
             ids: output.ids,
             answer: answer.into(),
             capped: !captured.complete(),
@@ -162,8 +164,8 @@ fn confidence(jobs: &[JobRef]) -> f64 {
 
 impl Handler<'_> {
     pub(super) fn guard_active(&self, request: &Request) -> bool {
-        let internal = self.pro_ready.is_some() && self.group.is_some();
-        (internal || self.service.thinking_loop_guard_active(request)) && self.service.tokenizer.has("think_close_ids")
+        (self.pro_worker || self.service.thinking_loop_guard_active(request))
+            && self.service.tokenizer.has("think_close_ids")
     }
 
     /// The Stage 0 host supplies its trusted ready event and a length-calibrated threshold. Never use client fields.
@@ -302,7 +304,6 @@ impl Handler<'_> {
             service: self.service,
             wire,
             group: guard.group.clone(),
-            ready: self.pro_ready,
             request: batch.requests[index].clone(),
             prompt: &batch.ids,
             cap: batch.cap.clone(),

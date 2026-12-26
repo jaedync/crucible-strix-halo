@@ -293,6 +293,7 @@ pub struct Handler<'s> {
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
     pro_ready: Option<crate::pro::recipe::Ready>,
+    pro_worker: bool,
     /// The thoughts that the server closed.
     closed_thoughts: usize,
     /// The tokens that the server wrote for its closes.
@@ -310,7 +311,7 @@ enum Outcome {
 
 impl<'s> Handler<'s> {
     pub fn new(service: &'s Service, wire: Wire, req: Incoming) -> Handler<'s> {
-        Handler {
+        let handler = Handler {
             service,
             wire,
             req,
@@ -324,8 +325,13 @@ impl<'s> Handler<'s> {
             choice_tokens: 0,
             group: None,
             pro_ready: None,
+            pro_worker: false,
             closed_thoughts: 0,
             forced_tokens: 0,
+        };
+        match service.backend.experimental_pro() {
+            Some((event, high, exact)) => handler.with_pro_ready(event, high, exact),
+            None => handler,
         }
     }
 
@@ -1439,7 +1445,9 @@ impl<'s> Handler<'s> {
             return Ok(None);
         }
         let mut continuation = concat(prompt_ids, &self.out().ids);
-        if self.out().closed.is_some() && service.tokenizer.has("closed_think_ids") {
+        // A pro worker keeps the private cue in the held prefix but not in the visible thought.
+        // Re-encoding that text would drop the cue and force a cold open instead of an append.
+        if !self.pro_worker && self.out().closed.is_some() && service.tokenizer.has("closed_think_ids") {
             let out = self.out();
             if let Some(canonical) = service.tokenizer.closed_think_ids(&out.think.reasoning, &out.ids)? {
                 let rendered = concat(prompt_ids, &canonical);

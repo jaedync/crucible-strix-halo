@@ -29,6 +29,9 @@ pub(crate) struct Sample {
     pub answer: String,
     pub decisions: String,
     pub confidence: f64,
+    pub forked: bool,
+    pub route: i64,
+    pub prompt_tokens: usize,
     pub capped: bool,
     pub ids: Vec<i64>,
     pub reasoning_tokens: i64,
@@ -63,6 +66,8 @@ impl Wave {
     fn request(&self, base: &Request, sampling: Sampling) -> Result<Request, ApiError> {
         let mut request = base.clone();
         request.max_tokens = self.phase.budget(base.max_tokens);
+        // One target head row per published token. Draft and rejected rows must never enter a window.
+        request.spec = 0;
         request.stream = false;
         request.return_token_ids = false;
         let (k, normalize) = sampling.prime();

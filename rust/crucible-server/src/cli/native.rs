@@ -814,6 +814,9 @@ impl Backend for BackendRef {
     fn kv_pool_release(&self, target_segments: u32) -> crate::error::Res<Option<crucible_chat::Dict>> {
         self.0.kv_pool_release(target_segments)
     }
+    fn experimental_pro(&self) -> Option<(&crate::Dict, f64, bool)> {
+        self.0.experimental_pro()
+    }
     fn engine_identity(&self) -> Option<crate::traits::EngineIdentity> {
         self.0.engine_identity()
     }

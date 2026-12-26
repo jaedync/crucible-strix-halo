@@ -1298,6 +1298,12 @@ class Engine {
   }
   bool HasHeadScreen() const { return head_screen_ != nullptr; }
   bool HasDeepConf() const { return confidence_ != nullptr; }
+  bool ServeConfidenceReady() const { return configured_confidence_ != nullptr; }
+  void SetServeConfidence(bool on) { confidence_ = on ? configured_confidence_ : nullptr; }
+  double TokenConfidence(int row) {
+    if (!confidence_ || size_t(row) >= confidence_->Rows().size()) throw std::logic_error("missing target head row");
+    return ConfidenceTracker::DeviceConfidence(confidence_->Rows()[row]);
+  }
   SequenceState& ActiveSequence() { return *sequence_; }
 
   // ---- image input (serve --vision 1) ----
@@ -4436,6 +4442,7 @@ class Engine {
   bool overlap_active_ = false;
   crucible::OverlapLogitsState overlap_logits_;
   DeepConfReadout* confidence_ = nullptr;
+  DeepConfReadout* const configured_confidence_ = confidence_;
   std::unique_ptr<crucible::HeadScreenWeights> head_screen_;
   mutable crucible::HeadScreenWorkspace head_screen_ws_;
   mutable const Plans* head_screen_plan_ = nullptr;

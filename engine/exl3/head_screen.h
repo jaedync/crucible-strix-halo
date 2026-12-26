@@ -203,7 +203,14 @@ __global__ void __launch_bounds__(256) BuildHeadScreenQ2Kernel(
       const size_t dst = (static_cast<size_t>(gp) * n_tiles + static_cast<size_t>(tile)) * 32u + half * 16 + r16;
       out_words_t[dst] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
       out_scales_t[dst] = __float2half(best_s);
-      if constexpr (Conf) error_sum += amax == 0.0f ? 0.0f : best_err;
+      if constexpr (Conf) {
+        // All candidate scales can round to zero. The reconstruction is then zero, not infinite error.
+        if (best_s == 0.0f) {
+          best_err = 0.0f;
+          for (int c = 0; c < 64; ++c) best_err = fmaf(s_mat[tid][c], s_mat[tid][c], best_err);
+        }
+        error_sum += best_err;
+      }
     }
     __syncthreads();
   }
@@ -904,8 +911,8 @@ class HeadScreenWeights {
       throw std::invalid_argument("unsupported lm_head geometry for 2-bit head screen");
     }
     // Screening can hide nonfinite logits outside the shortlist. Check both FP16 arrays before quantization.
-    CheckScales(suh_, I_);
-    CheckScales(svh_, O_);
+    CheckScales(suh_, I_, confidence);
+    CheckScales(svh_, O_, confidence);
     const size_t groups = static_cast<size_t>(I_ / kHeadScreenGroupSize);
     const size_t words_bytes = static_cast<size_t>(O_) * groups * sizeof(uint4);
     const size_t scales_bytes = static_cast<size_t>(O_) * groups * sizeof(__half);
@@ -966,11 +973,14 @@ class HeadScreenWeights {
   const float* BlockErrors() const { return blk_mse_; }
 
  private:
-  static void CheckScales(const __half* values, size_t count) {
+  static void CheckScales(const __half* values, size_t count, bool confidence) {
     std::vector<uint16_t> bits(count);
     HIP_OK(hipMemcpy(bits.data(), values, count * sizeof(uint16_t), hipMemcpyDeviceToHost));
-    if (std::any_of(bits.begin(), bits.end(), [](uint16_t v) { return (v & 0x7c00u) == 0x7c00u; })) {
-      throw std::domain_error("nonfinite EXL3 lm_head scale");
+    for (const uint16_t v : bits) {
+      const auto magnitude = v & 0x7fffu;
+      if (magnitude >= 0x7c00u) throw std::domain_error("nonfinite EXL3 lm_head scale");
+      // A subnormal can flush to zero on the device and invalidate the screen error estimate.
+      if (confidence && magnitude && magnitude < 0x0400u) throw std::domain_error("subnormal EXL3 lm_head scale");
     }
   }
 

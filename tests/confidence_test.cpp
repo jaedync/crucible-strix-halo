@@ -250,6 +250,13 @@ void CheckMergeAndTrace() {
 }  // namespace
 
 int main() {
+  assert(ConfidenceTracker::DeviceConfidence({2, -90, 0, 1}) == 4.5);
+  assert(ConfidenceTracker::DeviceConfidence({NAN, -90, 0, 1}) == 0);
+  assert(ConfidenceTracker::DeviceConfidence({2, -INFINITY, 0, 1}) == 0);
+  assert(deepconf::ValidShape(deepconf::kMaxVocab, 32));
+  assert(!deepconf::ValidShape(deepconf::kMaxVocab + 1, 1));
+  assert(!deepconf::ValidShape(0, 1) && !deepconf::ValidShape(40, -1));
+  assert(!deepconf::ValidShape(40, 33));
   CheckDeviceRows();
   CheckMergeAndTrace();
   CheckExactSingleTokenMetrics();

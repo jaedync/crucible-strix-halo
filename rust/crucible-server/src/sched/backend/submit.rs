@@ -19,6 +19,7 @@ pub struct SubmitOptions {
     pub shared_prefix_tokens: Option<Value>,
     pub cache_breakpoints: Option<Value>,
     pub log_turn: bool,
+    pub crucible_confidence: bool,
     pub image_offsets: Vec<Value>,
     pub after: Option<Arc<SchedJob>>,
     /// The leader of the n > 1 request whose sibling this job is.
@@ -53,6 +54,7 @@ impl SubmitOptions {
             shared_prefix_tokens: some("shared_prefix_tokens"),
             cache_breakpoints: some("cache_breakpoints"),
             log_turn: options.get("log_turn").is_none_or(Value::truthy),
+            crucible_confidence: matches!(options.get("crucible_confidence"), Some(Value::Bool(true))),
             image_offsets: options
                 .get("image_offsets")
                 .and_then(Value::as_list)
@@ -611,6 +613,13 @@ pub fn build_job(
         };
         if let Some(cap) = options.think_cap.filter(|cap| config.append_op && !bounded && (1..request.max_tokens).contains(cap)) {
             payload.insert("pause_at".into(), Value::Int(cap));
+        }
+        if options.crucible_confidence {
+            payload.insert("crucible_confidence".into(), Value::Int(1));
+            if request.think_moe_top_k.is_some() && !config.think_moe_start_ready {
+                let boundary = request.phase_prompt.unwrap_or(ids.len() as i64);
+                payload.insert("think_moe_start".into(), Value::Int(boundary));
+            }
         }
         payload.extend(policy);
         payload.extend(scoring);
