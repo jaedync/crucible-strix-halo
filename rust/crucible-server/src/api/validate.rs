@@ -4,6 +4,7 @@ use super::*;
 use crate::modifiers::Modifiers;
 use crate::request::MAX_THINK_MOE_TOP_K;
 use crate::{ablation, looped};
+use crucible_chat::tools::hy4;
 
 pub(crate) fn validate_with_recipe(
     body: &Value,
@@ -23,7 +24,13 @@ pub(crate) fn validate_with_recipe(
         None
     };
     let mut rules = mode.rules(body);
-    let controls = sampling::generation_controls(body, recipe, &mut rules)?;
+    let mut controls = sampling::generation_controls(body, recipe, &mut rules)?;
+    if o.call_form.as_deref() == Some(hy4::FAMILY) {
+        hy4_effort_alias(&mut controls);
+        if let Some(Value::Dict(kwargs)) = controls.get_mut("chat_template_kwargs") {
+            hy4_effort_alias(kwargs);
+        }
+    }
     let input = Input { body, controls: &controls, o, nemochonk: o.call_form.as_deref() == Some("nemochonk") };
 
     let mut r = Request::new(kind, requested_name, 0, 0);
@@ -67,6 +74,15 @@ pub(crate) fn validate_with_recipe(
     r.render_tools = input.render_tools(&r.tools);
     resolve_phase_sampling(&mut r, &controls, o.vocab, &o.defaults.output_sampling_preset)?;
     Ok((r, rules))
+}
+
+/// Normalize the native word before the shared checks compare the two effort fields and select sampling defaults.
+fn hy4_effort_alias(fields: &mut Dict) {
+    if let Some(Value::Str(word)) = fields.get_mut("reasoning_effort") {
+        if word == "no_think" {
+            *word = "off".into();
+        }
+    }
 }
 
 fn check_field_names(body: &Dict, kind: &str) -> Result<(), ApiError> {

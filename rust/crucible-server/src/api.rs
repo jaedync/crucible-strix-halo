@@ -798,6 +798,35 @@ mod tests {
     }
 
     #[test]
+    fn hy4_no_think_is_an_alias_for_off_only_on_hy4() {
+        let mut options = ValidateOptions::new("m");
+        options.default_thinking = true;
+        options.call_form = Some("hy4".into());
+        let chat = |mut fields: Dict, o: &ValidateOptions| {
+            let user = crate::dict! {"role" => "user", "content" => "Hi"};
+            fields.insert("messages".into(), Value::List(vec![Value::Dict(user)]));
+            validate_request(&Value::Dict(fields), "chat", o)
+        };
+        let direct = crate::dict! {"reasoning_effort" => "no_think"};
+        let nested = crate::dict! {"chat_template_kwargs" => Value::Dict(direct.clone())};
+        let off = chat(crate::dict! {"reasoning_effort" => "off"}, &options).unwrap();
+        for fields in [direct, nested.clone()] {
+            let request = chat(fields.clone(), &options).unwrap();
+            assert!(!request.enable_thinking && !request.thinking_requested);
+            assert_eq!(request.effort_word, off.effort_word);
+            assert_eq!(request.reasoning_effort, off.reasoning_effort);
+            let error = chat(fields, &ValidateOptions::new("m")).unwrap_err();
+            assert_eq!(error.param.as_deref(), Some("reasoning_effort"));
+        }
+        let mut both = nested;
+        both.insert("reasoning_effort".into(), Value::str("none"));
+        assert!(!chat(both.clone(), &options).unwrap().enable_thinking);
+        both.insert("reasoning_effort".into(), Value::str("high"));
+        let conflict = chat(both, &options).unwrap_err();
+        assert_eq!(conflict.message, "reasoning_effort and chat_template_kwargs.reasoning_effort disagree.");
+    }
+
+    #[test]
     fn nemochonk_tool_choice_none_keeps_tool_mask_with_user_stop_strings() {
         let mut options = ValidateOptions::new("nemochonk");
         options.structured = true;

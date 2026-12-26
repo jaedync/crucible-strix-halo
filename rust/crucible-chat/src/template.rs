@@ -9,6 +9,7 @@ use crate::pyjson::{self, DumpOptions};
 use crate::pystr;
 use crate::qwen4::{prepare_chat_inputs, py_str, template_effort};
 use crate::surrogates;
+use crate::tools::hy4;
 use crate::value::{py_cmp_num, Dict, Value};
 use crate::{Error, Result};
 use minijinja::value::{Kwargs, Rest, Value as JValue, ValueKind};
@@ -77,7 +78,7 @@ pub fn model_family(root: &Path) -> &'static str {
         return "muse_glimmer";
     }
     if model_type == Some("hy_v4_flash") {
-        return "hy4";
+        return hy4::FAMILY;
     }
     if matches!(model_type, Some("qwen4" | "qwen4_text")) {
         return "qwen4";
@@ -563,11 +564,18 @@ impl Default for RenderOptions {
     }
 }
 
-/// template.ChatTemplate (Flash-Next, Qwen4, Hy4-flash, Inkling 2, and GLM-5.3-Flash).
+// Both Hy4 versions have the same model_type. Only the Hy4.1 template restricts effort to these two words.
+static HY4_TWO_EFFORTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\breasoning_effort\s+not\s+in\s*\[\s*['"]no_think['"]\s*,\s*['"]high['"]\s*\]"#)
+        .expect("Hy4.1 effort list")
+});
+
+/// template.ChatTemplate (Flash-Next, Qwen4, Hy4-flash, Hy4.1-flash, Inkling 2, and GLM-5.3-Flash).
 pub struct ChatTemplate {
     env: Environment<'static>,
     pub qwen4: bool,
     pub hy4: bool,
+    hy4_max_effort: &'static str,
     pub inkling2: bool,
     pub glm5next: bool,
     pub muse_glimmer: bool,
@@ -597,10 +605,12 @@ impl ChatTemplate {
     pub fn from_source_for_family(source: &str, family: &str, special_tokens: Dict) -> Result<ChatTemplate> {
         let mut env = environment();
         env.add_template_owned("chat", pass_generation(source)).map_err(|e| Error::Template(e.to_string()))?;
+        let hy4 = family == hy4::FAMILY;
         Ok(ChatTemplate {
             env,
             qwen4: family == "qwen4",
-            hy4: family == "hy4",
+            hy4,
+            hy4_max_effort: if hy4 && HY4_TWO_EFFORTS.is_match(source) { "high" } else { "max" },
             inkling2: family == "inkling2",
             glm5next: family == "glm5next",
             muse_glimmer: family == "muse_glimmer",
@@ -653,7 +663,7 @@ impl ChatTemplate {
             let word = if !options.enable_thinking {
                 "no_think"
             } else if matches!(options.effort_word.as_deref(), Some("xhigh" | "max")) {
-                "max"
+                self.hy4_max_effort
             } else {
                 "high"
             };

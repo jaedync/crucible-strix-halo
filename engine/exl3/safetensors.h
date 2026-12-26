@@ -217,6 +217,10 @@ inline size_t DtypeBytes(const std::string& dtype) {
 
 class Checkpoint {
  public:
+  // Standalone sidecars can live outside an indexed pack. AddFile validates each plain shard name.
+  struct Unindexed {};
+  Checkpoint(const std::string& dir, Unindexed) : dir_(dir) {}
+
   // index: the index file name in dir (a plain name; a K4-MC view names its own, model.k8.safetensors.index.json).
   explicit Checkpoint(const std::string& dir, const std::string& index = "model.safetensors.index.json")
       : dir_(dir), index_(index) {
@@ -386,16 +390,17 @@ class Checkpoint {
   }
   // Reads the first n bytes of a tensor with pread on a descriptor without readahead,
   // or from the values that Prefetch already read.
-  void ReadBytes(const std::string& name, void* dst, size_t n) {
+  void ReadBytes(const std::string& name, void* dst, size_t n) { ReadRange(name, 0, dst, n); }
+  void ReadRange(const std::string& name, uint64_t offset, void* dst, size_t n) {
     const auto& t = Info(name);
-    if (n > t.end - t.begin) Error(name, "read past the end of the tensor");
+    if (offset > t.end - t.begin || n > t.end - t.begin - offset) Error(name, "read past the end of the tensor");
     if (const auto held = small_.find(name); held != small_.end()) {
-      if (n) std::memcpy(dst, held->second.data(), n);  // a 0-byte value has no data pointer
+      if (n) std::memcpy(dst, held->second.data() + offset, n);  // a 0-byte value has no data pointer
       return;
     }
     const auto mit = maps_.find(t.file);
     if (mit == maps_.end()) Error(name, "shard mapping was released");
-    if (const int error = PreadAll(mit->second.read_fd, dst, n, t.begin)) Error(name, ReadFailure(error));
+    if (const int error = PreadAll(mit->second.read_fd, dst, n, t.begin + offset)) Error(name, ReadFailure(error));
   }
   std::vector<std::string> NamesEndingWith(std::string_view suffix) const {
     std::vector<std::string> names;
