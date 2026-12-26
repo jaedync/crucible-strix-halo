@@ -76,6 +76,7 @@ struct Matrix {
 
 inline Matrix LoadProjection(st::Checkpoint& ck, const std::string& p, int in, int out) {
   Require(in > 0 && in <= kVocab && out > 0 && out <= kVocab && in % 128 == 0, p);
+  Require(!ck.Has(p + ".out_scales"), p + ".out_scales");
   const int padded = (out + 127) / 128 * 128;
   const auto& ti = ck.Info(p + ".trellis");
   Require(ti.dtype == "I16" && ti.shape.size() == 3 && ti.shape[0] == in / 16 && ti.shape[1] == padded / 16, p);

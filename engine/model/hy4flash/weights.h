@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 #include "engram.h"
 
@@ -175,6 +176,8 @@ struct PackBytes {
 
 inline PackBytes ValidateWeights(st::Checkpoint& ck, const Hy4FlashConfig& cfg, st::Checkpoint* external = nullptr) {
   Require(cfg.exl3, "EXL3 backbone");
+  const st::NoMappedReads backbone_guard(ck);
+  ck.Prefetch(ck.NamesEndingWith(".mul1"));
   PackBytes bytes;
   size_t count = 0;
   auto check = [&](st::Checkpoint& file, const TensorSpec& spec, uint64_t& total) {
@@ -198,6 +201,9 @@ inline PackBytes ValidateWeights(st::Checkpoint& ck, const Hy4FlashConfig& cfg, 
   if (external || embedded) {
     count = 0;
     const bool dense = draft.Has("model.dfly_layers.mtp_fusion.eh_proj.weight");
+    if (external && !dense) draft.Prefetch(draft.NamesEndingWith(".mul1"));
+    const std::optional<st::NoMappedReads> draft_guard =
+        external ? std::optional<st::NoMappedReads>(std::in_place, draft) : std::nullopt;
     WeightSchema([&](const TensorSpec& s) { check(draft, s, bytes.draft); }, dense).Draft();
     Require(count == (external ? draft.IndexMap().size() : size_t(embedded)), "draft index");
   }

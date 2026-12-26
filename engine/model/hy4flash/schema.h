@@ -133,6 +133,7 @@ inline void CheckText(const Fields& t) {
 }
 
 inline void CheckAttention(const Fields& t) {
+  t.Flag("attention_bias", false);
   t.Flag("use_compressed_indexer", true);
   t.Flag("compressed_indexer_skip_fine_select", true);
   t.Text("compressed_indexer_key_pooling", "gated");
@@ -255,7 +256,7 @@ inline Hy4FlashConfig ParseConfig(std::string_view json) {
     cfg.bits = q.Reader("bits").Real();
     cfg.out_scales = q.Reader("out_scales").Str();
     Require(cfg.bits == 4.07 || cfg.bits == 4.1, "EXL3 bits");
-    Require(cfg.out_scales == "auto" || cfg.out_scales == "always", "out_scales");
+    Require(cfg.out_scales == "auto", "out_scales");
     cfg.exl3 = true;
   }
   return cfg;

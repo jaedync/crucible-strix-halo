@@ -502,12 +502,15 @@ endfunction()
 
 # Hy4.1 Flash Phase 1: opt-in CPU inspector and synthetic parity, independent of the server ABI.
 add_executable(hy4flash_inspect EXCLUDE_FROM_ALL engine/cli/hy4flash_inspect.cc)
+target_compile_options(hy4flash_inspect PRIVATE -O2)
+target_link_libraries(hy4flash_inspect PRIVATE Threads::Threads)
 foreach(case schema weights forward)
   add_executable(hy4flash_${case}_test tests/hy4flash/${case}_test.cc)
-  target_compile_options(hy4flash_${case}_test PRIVATE -UNDEBUG)
+  target_compile_options(hy4flash_${case}_test PRIVATE -O2 -UNDEBUG)
+  target_link_libraries(hy4flash_${case}_test PRIVATE Threads::Threads)
 endforeach()
 add_test(NAME hy4flash_schema COMMAND hy4flash_schema_test
-  "${CMAKE_SOURCE_DIR}/tests/hy4flash/config.json" "${CMAKE_BINARY_DIR}")
+  "${CMAKE_SOURCE_DIR}/tests/hy4flash/config.json" "${CMAKE_BINARY_DIR}/hy4flash_schema_tmp")
 add_test(NAME hy4flash_weights COMMAND hy4flash_weights_test)
 add_test(NAME hy4flash_forward COMMAND hy4flash_forward_test)
 set_tests_properties(hy4flash_forward PROPERTIES ENVIRONMENT "CRUCIBLE_EXACT=1")

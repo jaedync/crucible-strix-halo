@@ -566,8 +566,10 @@ impl Default for RenderOptions {
 
 // Both Hy4 versions have the same model_type. Only the Hy4.1 template restricts effort to these two words.
 static HY4_TWO_EFFORTS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\breasoning_effort\s+not\s+in\s*\[\s*['"]no_think['"]\s*,\s*['"]high['"]\s*\]"#)
-        .expect("Hy4.1 effort list")
+    Regex::new(
+        r#"\breasoning_effort\s+not\s+in\s*\[\s*(?:['"]no_think['"]\s*,\s*['"]high['"]|['"]high['"]\s*,\s*['"]no_think['"])\s*\]"#,
+    )
+    .expect("Hy4.1 effort list")
 });
 
 /// template.ChatTemplate (Flash-Next, Qwen4, Hy4-flash, Hy4.1-flash, Inkling 2, and GLM-5.3-Flash).

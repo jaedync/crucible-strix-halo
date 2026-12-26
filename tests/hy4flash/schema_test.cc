@@ -28,6 +28,20 @@ static void TestSchema(const std::string& data) {
     bad.at(bad.find(key)) = '9';
     Reject([&] { hy::ParseConfig(bad); });
   }
+  {
+    auto bad = data;
+    const auto pos = bad.find("\"auto\"");
+    assert(pos != std::string::npos);
+    bad.replace(pos, 6, "\"always\"");
+    Reject([&] { hy::ParseConfig(bad); });
+  }
+  {
+    auto bad = data;
+    const auto pos = bad.find("\"attention_bias\": false");
+    assert(pos != std::string::npos);
+    bad.replace(pos, 23, "\"attention_bias\": true");
+    Reject([&] { hy::ParseConfig(bad); });
+  }
   Reject([&] { hy::ParseConfig(data + "x"); });
   Reject([&] { hy::ParseConfig("{\"model_type\":0," + data.substr(1)); });
 }
@@ -91,14 +105,24 @@ static void TestReads(const std::filesystem::path& dir, bool packed) {
   Reject([&] { hy::ReadRow(ck, name, 33, packed, bias); });
 }
 
+struct ScopedDir {
+  std::filesystem::path path;
+  explicit ScopedDir(std::filesystem::path p) : path(std::move(p)) { std::filesystem::create_directories(path); }
+  ~ScopedDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
 int main(int argc, char** argv) {
   assert(argc == 3);
   const crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  const ScopedDir work(argv[2]);
   const auto data = hy::ReadConfig(argv[1]);
   TestSchema(data);
   TestHash(hy::ParseConfig(data));
-  TestReads(argv[2], true);
-  TestReads(argv[2], false);
-  hy::test::TestProjection(argv[2]);
-  hy::test::TestTables(argv[2]);
+  TestReads(work.path, true);
+  TestReads(work.path, false);
+  hy::test::TestProjection(work.path);
+  hy::test::TestTables(work.path);
 }
