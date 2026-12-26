@@ -21,11 +21,13 @@ pub trait PixelFiles: Send + Sync {
 /// Match ConfidenceTracker::Summary, including its partial first window. A job survives a pool
 /// pause and replay, so its window must not live on a replaceable GPU slot.
 const CONFIDENCE_WINDOW: usize = 128;
+const REFRESH_INTERVAL: usize = 1024;
 
 #[derive(Default)]
 struct ConfidenceWindow {
     rows: std::collections::VecDeque<f64>,
     sum: f64,
+    since_refresh: usize,
     minimum: Option<f64>,
     incomplete: bool,
 }
@@ -44,6 +46,12 @@ impl ConfidenceWindow {
         }
         self.rows.push_back(value);
         self.sum += value;
+        self.since_refresh += 1;
+        if self.since_refresh == REFRESH_INTERVAL {
+            // Bound cancellation drift without losing earlier minima across scheduler pauses.
+            self.sum = self.rows.iter().sum();
+            self.since_refresh = 0;
+        }
         let mean = self.sum / self.rows.len() as f64;
         if self.rows.len() == CONFIDENCE_WINDOW {
             self.minimum = Some(mean.min(self.minimum.unwrap_or(mean)));
@@ -373,6 +381,18 @@ pub fn payload(ids: &[i64], max_tokens: i64) -> Dict {
 mod confidence_tests {
     use super::*;
     use crate::dict;
+
+    #[test]
+    fn refresh_bounds_drift_without_resetting_the_minimum() {
+        let mut window = ConfidenceWindow::default();
+        for i in 1..=8192 {
+            let value = if i <= 128 { 0.125 } else { 1.0 + (i % 37) as f64 / 10.0 };
+            assert_eq!(window.record(Some(value)), 0.125);
+            if i % 1024 == 0 {
+                assert_eq!(window.sum, window.rows.iter().sum::<f64>());
+            }
+        }
+    }
 
     proptest::proptest! {
         #[test]

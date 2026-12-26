@@ -1877,7 +1877,57 @@ static void TestCheckpointHeadroom() {
   CHECK(budget.PendingBytes() == 0);
 }
 
+static void TestOpenSequenceWithPlanValidation() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  KvPagePool pool(cfg);
+  const PoolClock clk{1.0, 1, 45.0};
+  const auto tokens = MakeTokens(42, 192);  // 3 full 64-token pages
+  CHECK(pool.OpenSequence(1, kLocalTenant, tokens, {}, clk, 1));
+  CHECK(pool.ReleaseSequence(1, /*keep_in_cache=*/true));
+
+  const PrefixPlan good = pool.PlanPrefix(kLocalTenant, tokens);
+  CHECK(good.matched_nodes.size() == 3 && good.cold_matched_pages == 3 && good.new_pages_needed == 0);
+
+  // Valid plan opens directly and shares all 3 pages.
+  AdmitResult res{};
+  CHECK(pool.OpenSequenceWithPlan(2, kLocalTenant, tokens, {}, clk, 2, good, &res));
+  CHECK(res.matched_prefix_pages == 3 && res.allocated_new_pages == 0);
+  CHECK(pool.ReleaseSequence(2, true));
+
+  // Corrupted new_pages_needed falls back to PlanPrefix cleanly.
+  PrefixPlan bad_new = good;
+  bad_new.new_pages_needed = 1;
+  CHECK(pool.OpenSequenceWithPlan(3, kLocalTenant, tokens, {}, clk, 3, bad_new, &res));
+  CHECK(res.matched_prefix_pages == 3 && res.allocated_new_pages == 0);
+  CHECK(pool.ReleaseSequence(3, true));
+
+  // Corrupted block_hash falls back cleanly.
+  PrefixPlan bad_hash = good;
+  bad_hash.matched_hashes[1][0] ^= 0xffu;
+  CHECK(pool.OpenSequenceWithPlan(4, kLocalTenant, tokens, {}, clk, 4, bad_hash, &res));
+  CHECK(res.matched_prefix_pages == 3 && res.allocated_new_pages == 0);
+  CHECK(pool.ReleaseSequence(4, true));
+
+  // Swapped parent chain falls back cleanly without pinning wrong order.
+  PrefixPlan bad_chain = good;
+  std::swap(bad_chain.matched_nodes[0], bad_chain.matched_nodes[1]);
+  std::swap(bad_chain.matched_page_ids[0], bad_chain.matched_page_ids[1]);
+  std::swap(bad_chain.matched_hashes[0], bad_chain.matched_hashes[1]);
+  CHECK(pool.OpenSequenceWithPlan(5, kLocalTenant, tokens, {}, clk, 5, bad_chain, &res));
+  CHECK(res.matched_prefix_pages == 3 && res.allocated_new_pages == 0);
+  CHECK(pool.ReleaseSequence(5, true));
+
+  // Wrong tenant falls back cleanly and allocates fresh pages (no cross-tenant sharing).
+  const StateTenant other = MakeTenant(99);
+  CHECK(pool.OpenSequenceWithPlan(6, other, tokens, {}, clk, 6, good, &res));
+  CHECK(res.matched_prefix_pages == 0 && res.allocated_new_pages == 3);
+  CHECK(pool.ReleaseSequence(6, false));
+  pool.CheckInvariants();
+}
+
 int main() {
+  TestOpenSequenceWithPlanValidation();
   TestCheckpointHeadroom();
   TestInterleavedCheckpointAccounting();
   TestGeometryPageTableAndGdpCheckpoints();

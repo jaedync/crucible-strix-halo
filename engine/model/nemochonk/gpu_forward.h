@@ -1,6 +1,7 @@
 #pragma once
 #include "model.h"
 #include "weights.h"
+#include "workspace_layout.h"
 #include "ops.h"
 #include "kernels/dsa.h"
 #include "kernels/dsa_decode_fast.h"
@@ -51,17 +52,30 @@ struct AttentionScratch {
 };
 
 struct Scratch {
+  using P = workspace_layout::ActivePhasePlan;
   // Input preparation, exact weight expansion, attention and routed W2 run
-  // in disjoint phases. Each consumer finishes before the next write.
+  // in disjoint phases inside Workspace's phase arena. Each consumer finishes before the next write.
   union {
-    float prepared[kChunk*kDenseWidth];
-    uint16_t expanded[9216*kWidth];
-    AttentionScratch attention;
-    float expert_out[kChunk*kTop*kLatent];
-    float draft_logits[kVocab];
-    Packet packets[kBatchRows];
+    alignas(256) uint8_t phase_tail[P::kGpuUnionBytes];
+    float expert_out[P::kExpertOutBytes / sizeof(float)];
+    struct {
+      uint8_t _att_pad[P::kGpuAttOffset];
+      AttentionScratch attention;
+    };
+    struct {
+      uint8_t _prep_pad[P::kGpuPrepOffset];
+      union {
+        float prepared[P::kPreparedBytes / sizeof(float)];
+        uint16_t expanded[9216*kWidth];
+        float draft_logits[kVocab];
+        Packet packets[kBatchRows];
+      };
+    };
   };
-  static_assert(sizeof(AttentionScratch) <= sizeof(prepared));
+  static_assert(sizeof(AttentionScratch) <= workspace_layout::kAttentionScratchBudget);
+  static_assert(P::kGpuAttOffset + sizeof(AttentionScratch) <= P::kGpuUnionBytes);
+  static_assert(P::kGpuPrepOffset + P::kPreparedBytes <= P::kGpuUnionBytes);
+  static_assert(P::kGpuPrepOffset + sizeof(uint16_t) * 9216 * kWidth <= P::kGpuUnionBytes);
   int perm[kTop*kChunk], ordinal[kTop*kChunk];
   k::Tile tiles[kTop*kChunk];  // At most one descriptor per route.
   int tokens[kChunk];
@@ -70,6 +84,11 @@ struct Scratch {
   int winners[kBatchRows*kCandidates], winner, target[kBatchRows];
   unsigned output_done;
 };
+static_assert(offsetof(Scratch, expert_out) == 0);
+static_assert(offsetof(Scratch, attention) == Scratch::P::kGpuAttOffset);
+static_assert(offsetof(Scratch, prepared) == Scratch::P::kGpuPrepOffset);
+static_assert(offsetof(Scratch, expanded) == Scratch::P::kGpuPrepOffset);
+static_assert(offsetof(Scratch, perm) == Scratch::P::kGpuUnionBytes);
 
 // The same tree selects a block winner and the final token. Ties use the
 // first vocabulary position, independent of the order of blocks and waves.
@@ -946,7 +965,7 @@ class Cache {
     constexpr size_t kScratchBytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t);
     constexpr int kStreamBatch = k::native_select_stream::kFilteredMaxQueries;
     constexpr int kStreamWin = k::native_select_stream::kFilteredWindowF16;
-    constexpr int kExtMaxQ = 1024;
+    constexpr int kExtMaxQ = 512;
     constexpr size_t kExtIdsBytes = size_t(kExtMaxQ) * k::kDsaTopK * sizeof(int);
     constexpr size_t kExtScoreFloats = (sizeof(a->retained) - kExtIdsBytes) / sizeof(float);
     static_assert(kExtIdsBytes % 32 == 0 && kExtScoreFloats >= size_t(kExtMaxQ) * 16384u);

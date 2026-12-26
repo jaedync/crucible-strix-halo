@@ -5,6 +5,7 @@
 #include "model.h"
 #include "dflash2_cpu_forward.h"
 #include "weights.h"
+#include "workspace_layout.h"
 #include "ops.h"
 #include "dsa.h"
 #include "gdp.h"
@@ -102,32 +103,56 @@ inline RoutedPlan MakeRoutedPlan(int remaining,int capacity,RouteAt route_at,con
 
 struct Workspace {
 #ifdef __HIPCC__
-  // Each sidecar pair joins before the next use of an alias. Readout
-  // replaces the last shortcut. Teacher forcing keeps that hidden row live
-  // until it copies the next anchor, but does not use the target streams.
+  using P = workspace_layout::ActivePhasePlan;
+  // Persistent block (~873 MiB at 16K): streams, shortcut/hidden, x, update, anchor/feedback, routing outputs, logits.
+  // Exact mode (m<=256) and decode (m<=32) use FP32 streams; non-exact prefill uses BF16 packed_streams (288 MiB).
   union {
-    float streams[kChunk*3*kWidth];
+    float streams[kExactChunk*3*kWidth];
     uint16_t packed_streams[kChunk*3*kWidth];
     float residual[kChunk*kWidth];
   };
   union { float shortcut[kChunk*kWidth]; float hidden[kChunk*kWidth]; };
   float x[kChunk*kWidth], update[kChunk*kWidth], anchor[kWidth], feedback[kWidth];
-  union { float heads[kChunk*4096]; float routed[kChunk*kWidth]; float temp[kChunk*kWidth]; };
-  // W1 writes BF16 for prefill. Decode and the exact path fit their FP32
-  // intermediates in the same bytes. The fused GDP input also fits here.
-  union {
-    float expert_mid[kChunk*kTop*kInner/2];
-    float mid[kChunk*kDenseWidth];
-    float q[kChunk*4096];
-    float concat[kChunk*2*kWidth];
+  float weights[kChunk*kTop];
+  int indices[kChunk*kTop];
+  static constexpr int kLogitRows = kLookupRows;
+  float logits[kLogitRows*kVocab];
+
+  // Phase-aliased arena (576 MiB at 16K) + 4 MiB persistent gpu::Scratch tail (never aliased).
+  // Every offset matches workspace_layout::ActivePhasePlan byte-for-byte (verified by static_asserts below).
+  alignas(256) union {
+    uint8_t phase_bytes[P::kPhaseArenaBytes];
+    // [0..): mid, expert_mid, q, concat.
+    float mid[P::kMidBytes / sizeof(float)];
+    float expert_mid[P::kExpertMidBytes / sizeof(float)];
+    float q[P::kQBytes / sizeof(float)];
+    float concat[P::kConcatBytes / sizeof(float)];
+    // MoE token-order BF16 expert inputs (disjoint from expert_mid batch and gpu.expert_out).
+    struct { uint8_t _pad_expert_rows[P::kOffExpertRows]; uint16_t expert_rows[P::kExpertRowsBytes / sizeof(uint16_t)]; };
+    // gpu::Scratch sits at kOffGpuScratch; its union spans [kOffGpuScratch..kPhaseArenaBytes) and its 4 MiB tail follows.
+    struct { uint8_t _pad_gpu[P::kOffGpuScratch]; gpu::Scratch gpu; };
+    // Attention & exact-GDP intermediates.
+    struct { uint8_t _pad_k[P::kOffK]; float k[P::kKBytes / sizeof(float)]; };
+    struct { uint8_t _pad_v[P::kOffV]; float v[P::kVBytes / sizeof(float)]; };
+    struct { uint8_t _pad_iq[P::kOffIq]; float iq[P::kIqBytes / sizeof(float)]; };
+    struct { uint8_t _pad_ik[P::kOffIk]; float ik[P::kIkBytes / sizeof(float)]; };
+    struct { uint8_t _pad_iw[P::kOffIw]; float iw[P::kIwBytes / sizeof(float)]; };
+    struct { uint8_t _pad_gate[P::kOffGate]; float gate[P::kGateBytes / sizeof(float)]; };
+    struct { uint8_t _pad_decay[P::kOffDecay]; float decay[P::kDecayBytes / sizeof(float)]; };
+    struct { uint8_t _pad_beta[P::kOffBeta]; float beta[P::kBetaBytes / sizeof(float)]; };
+    struct {
+      uint8_t _pad_heads[P::kOffHeads];
+      union {
+        float heads[P::kHeadsBytes / sizeof(float)];
+        float temp[P::kTempBytes / sizeof(float)];
+      };
+    };
+    // MoE intermediates.
+    struct { uint8_t _pad_down[P::kOffDown]; float down[P::kDownBytes / sizeof(float)]; };
+    struct { uint8_t _pad_routing[P::kOffRouting]; float routing[P::kRoutingBytes / sizeof(float)]; };
+    struct { uint8_t _pad_routed[P::kOffRouted]; float routed[P::kRoutedBytes / sizeof(float)]; };
+    struct { uint8_t _pad_mixture[P::kOffMixture]; float mixture[P::kMixtureBytes / sizeof(float)]; };
   };
-  // Exact GDP and panel attention reuse K/V at different row widths.
-  float k[std::max(kExactChunk*9216,kChunk*256)], v[std::max(kExactChunk*4608,kChunk*256)];
-  static_assert(kExactChunk<=kChunk/2);
-  float gate[kExactChunk*1536], decay[kExactChunk*24], beta[kExactChunk*72];
-  float iq[kChunk*512], ik[kChunk*128], iw[kChunk*4];
-  float routing[kChunk*kExperts], down[kChunk*kLatent], mixture[kChunk*kLatent];
-  gpu::Scratch gpu;
 #else
   // The target hidden rows survive draft teacher forcing. Proposal rows never replace the anchor.
   float streams[kChunk*3*kWidth], hidden[kChunk*kWidth], anchor[kWidth], feedback[kWidth];
@@ -139,26 +164,40 @@ struct Workspace {
   float mid[kChunk*kDenseWidth], routing[kChunk*kExperts], down[kChunk*kLatent];
   float mixture[kChunk*kLatent], routed[kChunk*kWidth];
   float expert_mid[kMaxRouteK*kInner], expert_out[kMaxRouteK*kLatent];
-#endif
   float weights[kChunk*kTop];
   int indices[kChunk*kTop];
   static constexpr int kLogitRows=kLookupRows;
   float logits[kLogitRows*kVocab];
+#endif
 };
 inline constexpr size_t kBank = kGdp * gdp_state_bytes();
 static_assert(gdp_scratch_bytes() == 0 && kBank == 31653888);
 #ifdef __HIPCC__
-// The exact MXFP8 pack saves more than the workspace and snapshot bank.
+// Verify every Workspace phase offset matches ActivePhasePlan exactly.
+static_assert(offsetof(Workspace, mid) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffMid);
+static_assert(offsetof(Workspace, expert_mid) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffExpertMid);
+static_assert(offsetof(Workspace, expert_rows) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffExpertRows);
+static_assert(offsetof(Workspace, gpu) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffGpuScratch);
+static_assert(offsetof(Workspace, k) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffK);
+static_assert(offsetof(Workspace, v) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffV);
+static_assert(offsetof(Workspace, iq) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffIq);
+static_assert(offsetof(Workspace, ik) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffIk);
+static_assert(offsetof(Workspace, iw) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffIw);
+static_assert(offsetof(Workspace, gate) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffGate);
+static_assert(offsetof(Workspace, decay) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffDecay);
+static_assert(offsetof(Workspace, beta) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffBeta);
+static_assert(offsetof(Workspace, heads) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffHeads);
+static_assert(offsetof(Workspace, down) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffDown);
+static_assert(offsetof(Workspace, routing) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffRouting);
+static_assert(offsetof(Workspace, routed) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffRouted);
+static_assert(offsetof(Workspace, mixture) == offsetof(Workspace, phase_bytes) + Workspace::P::kOffMixture);
+// The phase-aliased workspace fits tightly inside kWorkspaceBudget.
 static_assert(sizeof(Workspace)<kWorkspaceBudget);
-// Padding is local to transposed BF16 scratch. Q/O share the tile
-// allocation with the expanded matrix, not with the live K/V input.
 static_assert(kernels::g64::PanelRows(kChunk)==kChunk);
-static_assert(sizeof(gpu::Scratch::prepared)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
-static_assert(sizeof(gpu::Scratch::prepared)>=4*size_t(kChunk)*kWidth*sizeof(uint16_t));
+static_assert(sizeof(gpu::Scratch::prepared)>=size_t(kChunk)*kWidth*sizeof(uint16_t));
 static_assert(sizeof(Workspace::mid)>=size_t(kChunk)*kDenseWidth*sizeof(uint16_t));
-// The stock Q and O projections put their packed input behind the expanded matrix.
-inline constexpr size_t kTileWords = std::max(size_t(kernels::kGdpInput)*kWidth,size_t(4096)*(kWidth+kChunk));
-static_assert(size_t(4608+kChunk)*kWidth<=kTileWords);
+// Largest tile expand is GDP input (18432 x 3072 BF16 = 108 MiB); stock fallback packs input in gpu.prepared.
+inline constexpr size_t kTileWords = size_t(kernels::kGdpInput)*kWidth;
 static_assert(offsetof(Workspace,mid)%16==0 && offsetof(Workspace,x)%16==0 &&
               offsetof(Workspace,shortcut)%16==0 && offsetof(Workspace,gpu)%16==0);
 static_assert(kBank + gpu::kSnapshots + sizeof(Workspace) < kWorkspaceBudget+(256ULL<<20));
@@ -344,9 +383,10 @@ class Network final : public Model {
           const std::string& draft_overlay = {}, const std::string& draft_overlay_sha256 = {},
           bool raw_bf16 = false,
           std::optional<trunk::NativePrefill> native_prefill = std::nullopt,
-          bool load_native_head = false)
+          bool load_native_head = false, bool load_native_lossless = false)
       : checkpoint_root_(root),
-        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256,raw_bf16,native_prefill,load_native_head),
+        w_(root,capacity,exact_,vision,draft_overlay,draft_overlay_sha256,raw_bf16,native_prefill,
+           load_native_head,load_native_lossless),
         plan_(w_), work_(sizeof(Workspace)),
         a_(reinterpret_cast<Workspace*>(work_.Data())), cap_(capacity) {
 #ifdef __HIPCC__
@@ -407,7 +447,8 @@ class Network final : public Model {
       if (slots>1 && !exact_ && !slots_[i]->prior.Data()) slots_[i]->prior.Allocate(kVocab*sizeof(float));
       if (slots>1 && resume && NeedsRebase() && !slots_[i]->prompt.Data()) slots_[i]->prompt.Allocate(kBank+kWidth*sizeof(float));
     }
-    if (!packed_logits_.Data()) packed_logits_.Allocate(gpu::kBatchRows*kVocab*sizeof(float));
+    if ((slots > 1 || dflash_active_) && !packed_logits_.Data())
+      packed_logits_.Allocate(gpu::kBatchRows*kVocab*sizeof(float));
     if (!metadata_.Data()) metadata_.Allocate(sizeof(gpu::Pass));
 #else
     (void)resume;
@@ -505,6 +546,20 @@ class Network final : public Model {
 #endif
     Buffer::Fetch(dst_host, s.live.Data(), kBank);
     Buffer::Fetch(dst_host + kBank, s.Anchor(), kWidth * sizeof(float));
+  }
+  bool ExtractPromptGdpCheckpoint(int slot, uint8_t* dst_host) override {
+    Require(slot >= 0 && slot < configured_slots_ && slots_[slot] && dst_host, "invalid prompt GDP extract");
+#ifdef __HIPCC__
+    if (exact_ || reuse_reply_) return false;
+    static_assert(kBank + kWidth * sizeof(float) == 31666176ULL);
+    pass_wait_.Sleep();
+    Buffer::Fetch(dst_host, PromptBankFor(*slots_[slot]), kBank + kWidth * sizeof(float));
+    return true;
+#else
+    (void)slot;
+    (void)dst_host;
+    return false;
+#endif
   }
   void RestoreGdpCheckpoint(int slot, const uint8_t* src_host) override {
     Require(slot >= 0 && slot < configured_slots_ && slots_[slot] && src_host, "invalid GDP restore");
@@ -1223,7 +1278,7 @@ class Network final : public Model {
   bool NativeScopeActive() const noexcept;
   bool UseNativeMx8(int m) const noexcept;
   bool UseNativeBf16(int m) const noexcept;
-  void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool, bool = true);
+  void RunNativeGdpScan(const RecurrentWeights&, kernels::GdpRows, int, int, bool, bool = true, int = 0, bool = true);
   void SaveMidPassAnchor(int m);
   kernels::native_wide::WideOutLayout NativeWide(float*, WideWeights, WideWeights, int, size_t, bool, kernels::native_wide::BufFormat, int, kernels::native_wide::HeldUpdate*);
   void NativeRecurrentBrief(const RecurrentWeights&, int, int, bool, kernels::native_wide::BufFormat*);
@@ -1231,6 +1286,8 @@ class Network final : public Model {
   void NativeAttention(const AttentionWeights&, int, int, int, kernels::native_wide::WideOutLayout = {}, kernels::native_wide::BufFormat* = nullptr);
   void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr, bool = false, kernels::native_wide::BufFormat* = nullptr);
   void NativeMixture(const ExpertWeights&, int, bool, bool = false, kernels::native_wide::BufFormat* = nullptr);
+  void FallbackRecurrentChunked(const RecurrentWeights&, int, int, bool);
+  void FallbackAttentionChunked(const AttentionWeights&, int, int, int);
   void NativeHead(const float*, int, bool);
   // A shorter pass cannot amortize expanding the weights. Both paths
   // use the same ordered FP16 WMMA chain and output transform.
@@ -1241,16 +1298,16 @@ class Network final : public Model {
     return gpu::MakeFusedRoutePlan(m,[&](int r){ return RouteAt(r); }, w ? ThinkingBias(*w) : nullptr);
   }
   kernels::routed::Scratch RoutedScratch() const {
-    constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
+    constexpr int slots=workspace_layout::kRoutedSlots;
     return {a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,a_->indices+slots};
   }
   // Keep the existing workspace. FP32 W1 fits half as many routes as the
   // BF16 panels. Split only expert work, never attention or recurrent state.
   void RoutedMixture(const ExpertWeights& w,int m,kernels::routed::Shared shared={}) {
     const bool panel=!exact_ && prefill_;
-    constexpr int slots=sizeof(Workspace::expert_mid)/sizeof(float)/kInner;
+    constexpr int slots=workspace_layout::kRoutedSlots;
     static_assert(kTreeMaxRows<=gpu::kBatchRows && gpu::kBatchRows*kMaxRouteK<=slots);
-    static_assert(2*slots==kChunk*kTop);
+    static_assert(2*slots<=kChunk*kTop);
     static_assert(sizeof(Workspace::indices)>=2*slots*sizeof(int) && sizeof(Workspace::weights)>=2*slots*sizeof(float));
     static_assert(sizeof(gpu::Scratch::expert_out)>=2*slots*kLatent*sizeof(float));
     const int capacity=panel ? 2*slots : slots;
@@ -1377,109 +1434,15 @@ class Network final : public Model {
     }
     return best-second;
   }
-  uint8_t* PromptBank() {
+  uint8_t* PromptBankFor(const SlotState& s) const {
     // Another slot can prefill before this one finishes decoding.
-    if (slot_->prompt.Data()) return slot_->prompt.Data();
-    // The packed decode rows use only the front of the prompt workspace.
-    constexpr size_t offset = sizeof(a_->expert_mid)-kBank-(kWidth*sizeof(float));
-    static_assert(offset >= gpu::kBatchRows*kMaxRouteK*kInner*sizeof(float));
-    return reinterpret_cast<uint8_t*>(a_->expert_mid)+offset;
+    if (s.prompt.Data()) return s.prompt.Data();
+    // Single-slot prompt bank lives at [104..134.2 MiB) inside the phase arena,
+    // strictly untouched by decode (<=16 MiB) and layer-pause stash ([16..104 MiB)).
+    return a_->phase_bytes + Workspace::P::kOffPromptBank;
   }
-  // Stash live prefill state in the untouched middle of a_->expert_mid while decoders step.
-  // Offset 64 MiB clears both DecodeBatch (<=16 MiB) and a 512-row FinishTail (<=40 MiB).
-  void RunLayerPause(int m, bool save_routed) {
-    constexpr size_t kStashOffset = size_t(64) << 20;
-    constexpr size_t kPromptTail = kBank + kWidth * sizeof(float);
-    constexpr size_t kMaxSaved =
-        size_t(kChunk) * (3 * size_t(kWidth) * sizeof(uint16_t) + 2 * size_t(kWidth) * sizeof(float));
-    static_assert(kStashOffset >= size_t(gpu::kBatchRows) * kMaxRouteK * kInner * sizeof(float));
-    static_assert(kStashOffset >= size_t(kMaxSlots) * kVocab * sizeof(float));
-    static_assert(kStashOffset >= size_t(512) * kTop * kInner / 2 * sizeof(float));
-    static_assert(kStashOffset >= size_t(512) * kernels::kGdpInput * sizeof(float));
-    static_assert(kStashOffset >= size_t(512) * kDenseWidth * sizeof(float));
-    static_assert(kStashOffset + kMaxSaved + kPromptTail <= sizeof(a_->expert_mid));
-
-    const size_t streams_bytes = size_t(m) * 3 * kWidth * sizeof(uint16_t);
-    const size_t update_bytes = size_t(m) * kWidth * sizeof(float);
-    const size_t routed_bytes = save_routed ? update_bytes : 0;
-    uint8_t* stash = reinterpret_cast<uint8_t*>(a_->expert_mid) + kStashOffset;
-    Buffer::Copy(stash, a_->packed_streams, streams_bytes);
-    Buffer::Copy(stash + streams_bytes, a_->update, update_bytes);
-    if (save_routed) Buffer::Copy(stash + streams_bytes + update_bytes, a_->routed, routed_bytes);
-
-    struct PauseGuard {
-      Network& net;
-      SlotState* slot;
-      int selected_slot;
-      bool prefill;
-      std::span<const MoeRoute> routes;
-      LayerPause pause;
-      std::span<const int> ov_rows;
-      std::span<const float> ov_embeds;
-      std::span<const int> dump_tokens;
-      uint64_t dump_thinking_mask;
-      std::vector<uint16_t> dump_batch_slots;
-      bool dump_buffering;
-      bool dump_suppressed;
-      std::vector<RouteDumpRecord> dump_buffer;
-      bool df_cap;
-      int df_tap_off;
-      bool df_wide;
-      DFlashTreeFork df_fork;
-      bool df_wide_logits;
-      MidCkptState mid_ckpt;
-      ~PauseGuard() {
-        net.slot_ = slot;
-        net.selected_slot_ = selected_slot;
-        net.prefill_ = prefill;
-        net.SetActiveRoutes(routes);
-        net.RestorePause(std::move(pause));
-        net.override_rows_ = ov_rows;
-        net.override_embeds_ = ov_embeds;
-        net.dump_tokens_ = dump_tokens;
-        net.dump_thinking_mask_ = dump_thinking_mask;
-        net.dump_batch_slots_ = std::move(dump_batch_slots);
-        net.dump_buffering_ = dump_buffering;
-        net.dump_suppressed_ = dump_suppressed;
-        net.dump_buffer_ = std::move(dump_buffer);
-        net.dflash_capture_taps_ = df_cap;
-        net.dflash_tap_row_offset_ = df_tap_off;
-        net.dflash_wide_verify_ = df_wide;
-        net.dflash_wide_fork_ = df_fork;
-        net.dflash_wide_logits_ = df_wide_logits;
-        net.mid_ckpt_ = mid_ckpt;
-      }
-    } guard{*this, slot_, selected_slot_, prefill_, ActiveRoutes(), Pause(), override_rows_, override_embeds_,
-            dump_tokens_, dump_thinking_mask_, std::move(dump_batch_slots_), dump_buffering_, dump_suppressed_,
-            std::move(dump_buffer_), dflash_capture_taps_, dflash_tap_row_offset_, dflash_wide_verify_,
-            dflash_wide_fork_, dflash_wide_logits_, mid_ckpt_};
-
-    prefill_ = false;
-    SetActiveRoutes({});
-    ClearPause();
-    override_rows_ = {};
-    override_embeds_ = {};
-    dump_tokens_ = {};
-    dump_thinking_mask_ = 0;
-    dump_batch_slots_.clear();
-    dump_buffering_ = false;
-    dump_suppressed_ = false;
-    dump_buffer_.clear();
-    dflash_capture_taps_ = false;
-    dflash_tap_row_offset_ = 0;
-    dflash_wide_verify_ = false;
-    dflash_wide_fork_ = {};
-    dflash_wide_logits_ = false;
-    mid_ckpt_ = {};
-    {
-      const PassWait<StreamEvent>::Pause rest(pass_wait_);
-      guard.pause.run();
-    }
-
-    Buffer::Copy(a_->packed_streams, stash, streams_bytes);
-    Buffer::Copy(a_->update, stash + streams_bytes, update_bytes);
-    if (save_routed) Buffer::Copy(a_->routed, stash + streams_bytes + update_bytes, routed_bytes);
-  }
+  uint8_t* PromptBank() { return PromptBankFor(*slot_); }
+  void RunLayerPause(int m, bool save_routed);
 #endif
   static void CheckLaunch() {
 #ifdef __HIPCC__
@@ -1567,6 +1530,8 @@ class Network final : public Model {
   }
   const float* Prepare(const float* x, int count) {
 #ifdef __HIPCC__
+    Require(count >= 0 && size_t(count) * sizeof(float) <= sizeof(a_->gpu.prepared),
+            "Prepare exceeds gpu.prepared");
     HIP_OK(kernels::PrepareInput(x,a_->gpu.prepared,count,!w_.RawBf16(),nullptr));
     return a_->gpu.prepared;
 #else
@@ -1585,10 +1550,17 @@ class Network final : public Model {
     });
     if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
     else if (UsePanels(m) && w.q8.bits==6 && w.n>=kWidth) {
-      // The Q and O projections fit alongside a second, transposed input.
-      // Keep the original input intact for K and V.
-      auto* packed=Tiles()+size_t(w.n)*w.q8.k;
-      HIP_OK(kernels::g64::ProjectPanel(w.q8,prepared,y,m,packed,Tiles()));
+      // Guard panel staging against tiles_ (108 MiB) and gpu.prepared (96 MiB) capacities.
+      const size_t tile_w = size_t(w.n) * size_t(w.q8.k);
+      const size_t pack_w = size_t(kernels::g64::PanelRows(m)) * size_t(w.q8.k);
+      if (prepared == a_->gpu.prepared && tile_w + pack_w <= kTileWords) {
+        HIP_OK(kernels::g64::ProjectPanel(w.q8, prepared, y, m, Tiles() + tile_w, Tiles()));
+      } else if (prepared != a_->gpu.prepared && tile_w <= kTileWords &&
+                 pack_w * sizeof(uint16_t) <= sizeof(a_->gpu.prepared)) {
+        HIP_OK(kernels::g64::ProjectPanel(w.q8, prepared, y, m, reinterpret_cast<uint16_t*>(a_->gpu.prepared), Tiles()));
+      } else {
+        HIP_OK(kernels::g64::Project<true>(w.q8, prepared, y, m, prefill_, DecodeProjection(m)));
+      }
     } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_,DecodeProjection(m)));
 #else
     Linear(y,prepared,w.weight,w.scales,m,w.n,w.k);
@@ -1617,6 +1589,10 @@ class Network final : public Model {
   ) {
 #ifdef __HIPCC__
     if (UseNativeBf16(m)) return NativeRecurrent(w, m, layer, input_panel, out_fmt, skipped);
+    if (!exact_ && !pass_ && !verifying_ && !dflash_wide_verify_ && !fork_.Branched() &&
+        m > Workspace::P::kRecFp32Chunk) {
+      return FallbackRecurrentChunked(w, m, layer, input_panel);
+    }
     kernels::GdpRows io{};
     const bool compact=(w.sidecar.q ? TrunkPanels(m) : UsePanels(m)) && layer && !pass_ && !verifying_ &&
                        !fork_.Branched() && m%kernels::gdp_detail::kScanTile==0;
@@ -1715,6 +1691,9 @@ class Network final : public Model {
   ) {
 #ifdef __HIPCC__
     if (!next && (UseNativeMx8(m) || UseNativeBf16(m))) return NativeAttention(w, m, pos, layer, wide_out, out_fmt);
+    if (!next && !exact_ && !pass_ && !dflash_wide_verify_ && m > Workspace::P::kAttnFallbackChunk) {
+      return FallbackAttentionChunked(w, m, pos, layer);
+    }
     if (next) {
       const bool draft=layer==kDsa;
       const bool routed=!draft && DynamicRouted(m);
@@ -1881,9 +1860,14 @@ class Network final : public Model {
       // activation into the input transforms. Neither pass needs an FP32 copy.
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       auto* mid=reinterpret_cast<uint16_t*>(a_->mid);
-      HIP_OK(kernels::g64::ProjectTrunk<true>(*w.w1.sidecar,a_->x,mid,m,packed,Tiles(),w.w1.n));
-      HIP_OK(kernels::g64::ProjectTrunk<true>(*w.w2.sidecar,mid,a_->update,m,packed,Tiles(),kWidth,
-                                                 nullptr,nullptr,a_->gpu.dense_activation));
+      const int step_max = Workspace::P::kTeachChunk;
+      for (int base = 0; base < m; base += step_max) {
+        const int step = std::min(step_max, m - base);
+        HIP_OK(kernels::g64::ProjectTrunk<true>(*w.w1.sidecar, a_->x + size_t(base) * kWidth, mid, step,
+                                                packed, Tiles(), w.w1.n));
+        HIP_OK(kernels::g64::ProjectTrunk<true>(*w.w2.sidecar, mid, a_->update + size_t(base) * kWidth, step,
+                                                packed, Tiles(), kWidth, nullptr, nullptr, a_->gpu.dense_activation));
+      }
       return;
     }
     if (!w.w1.sidecar && !w.w2.sidecar && UsePanels(m)) {
@@ -1894,8 +1878,12 @@ class Network final : public Model {
                                              a_->gpu.dense_activation));
         return;
       }
-      HIP_OK(kernels::g64::ProjectPanel<true>(w.w1.q8,a_->x,a_->mid,m,packed,Tiles()));
-      HIP_OK((kernels::g64::ProjectPanel<true,true>(w.w2.q8,a_->mid,a_->update,m,packed,Tiles())));
+      const int step_max = Workspace::P::kRecFp32Chunk;
+      for (int base = 0; base < m; base += step_max) {
+        const int step = std::min(step_max, m - base);
+        HIP_OK(kernels::g64::ProjectPanel<true>(w.w1.q8, a_->x + size_t(base) * kWidth, a_->mid, step, packed, Tiles()));
+        HIP_OK((kernels::g64::ProjectPanel<true,true>(w.w2.q8, a_->mid, a_->update + size_t(base) * kWidth, step, packed, Tiles())));
+      }
       return;
     }
 #endif
@@ -1936,7 +1924,7 @@ class Network final : public Model {
     }
     auto table = w.table;
 #ifdef __HIPCC__
-    if (!draft && DynamicRouted(m)) RoutedMixture(w,m);
+    if (!draft && (DynamicRouted(m) || (!exact_ && m * kTop > workspace_layout::kRoutedSlots))) RoutedMixture(w,m);
     else {
       const float* bptr=UniformBiasPtr(w,m,draft);
       if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,bptr,m);
@@ -2200,11 +2188,15 @@ class Network final : public Model {
   uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }
   Buffer tiles_;
   std::array<kernels::WideFactors,kPattern.size()> wide_{};
-  Buffer metadata_, packed_logits_, screen_;
+  mutable Buffer packed_logits_;
+  Buffer metadata_, screen_;
   bool screened_=false;
   const gpu::Pass* pass_=nullptr;
   gpu::Pass* DevicePass() const { return reinterpret_cast<gpu::Pass*>(metadata_.Data()); }
-  float* Scores() const { return reinterpret_cast<float*>(packed_logits_.Data()); }
+  float* Scores() const {
+    if (!packed_logits_.Data()) packed_logits_.Allocate(gpu::kBatchRows*kVocab*sizeof(float));
+    return reinterpret_cast<float*>(packed_logits_.Data());
+  }
   std::array<Packet,gpu::kBatchRows> packets_;
   std::array<int,gpu::kBatchRows> selected_, published_;
   TreeFork fork_{}, draft_fork_{};

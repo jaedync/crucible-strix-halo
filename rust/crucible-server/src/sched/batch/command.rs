@@ -193,14 +193,7 @@ impl Batch {
         self.decode_lines(&stepped, &acc.part_finished, &acc.part_dead);
         let end = self.now();
         self.trace(*part_start, end, "verify_step", sorted(decoders.iter().copied()), None, None);
-        self.last_step = self.mono();
-        for id in acc.part_tokens.keys() {
-            let last_step = self.last_step;
-            if let Some(entry) = self.active.get_mut(id) {
-                entry.last_step = Some(last_step);
-                entry.stepped = true;
-            }
-        }
+        self.finish_decode_round(acc.part_tokens.keys().copied());
         decoders.retain(|id| {
             ![&acc.part_finished, &acc.part_dead, &acc.part_paused, &acc.part_held]
                 .iter()

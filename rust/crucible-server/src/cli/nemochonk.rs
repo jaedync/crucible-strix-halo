@@ -21,19 +21,18 @@ const MIB: u64 = 1 << 20;
 // Default mode packs trunk projections to Q4/Q5/Q6/Q8 (2,986,884,480 B), keeps remaining arenas
 // (48,323,761,408 B), packs lossless 2-bit UE8M0 scales into 102 x 8 MiB slabs (855,638,016 B),
 // and adds filters (4,325,376 B), tiles (113,246,208 B), and the head screen (429,023,296 B).
-// Vision (--vision) adds 3,339,231,232 bytes of BF16 tower weights plus kVisionWorkspaceBytes
-// ((528 MiB) + (16384 - 4096) * (3072 + 1) * 4 = 704,692,224 B at NEMOCHONK_PREFILL_16K=ON).
+// Vision (--vision) adds 3,339,231,232 bytes of BF16 tower weights plus kVisionWorkspaceBytes (528 MiB).
 const TEXT_AND_MTP: u64 = 59_944_695_040;
 const PACKED_TEXT_AND_MTP: u64 = 52_712_878_784;
-// Mirrors trunk::NativePrefillReservation in engine/model/nemochonk/trunk_pack.h (1280 + 3200 = 4480 MiB).
+// Mirrors trunk::NativePrefillReservation in engine/model/nemochonk/trunk_pack.h (1280 + 1408 = 2688 MiB).
 pub const NATIVE_PREFILL_MX8_OVERLAY: u64 = 1280 * MIB;
-pub const NATIVE_PREFILL_BF16_OVERLAY: u64 = 3200 * MIB;
+pub const NATIVE_PREFILL_BF16_OVERLAY: u64 = 1408 * MIB;
 pub const NATIVE_PREFILL_ALL_OVERLAY: u64 = NATIVE_PREFILL_MX8_OVERLAY + NATIVE_PREFILL_BF16_OVERLAY;
 pub const VISION_WEIGHTS: u64 = 3_339_231_232;
-pub const VISION_WORKSPACE: u64 = 528 * MIB + (16_384 - 4_096) * (3_072 + 1) * 4;
+pub const VISION_WORKSPACE: u64 = 528 * MIB;
 const POINTERS: u64 = 475_136;
-// Matches kWorkspaceBudget + (256ULL<<20) = (1024 + 3072 + 256) MiB at kPromptRows = 16384 (schema.h, weights.h:108).
-const WORKSPACE: u64 = 4352 * MIB;
+// Matches kWorkspaceBudget + (256ULL<<20) = (640 + 1152 + 256) MiB at kPromptRows = 16384 (schema.h, weights.h:108).
+const WORKSPACE: u64 = 2048 * MIB;
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 const PAGES_PER_SEGMENT: u64 = 1024;
 // CapturePagedCheckpoint builds the next GDP payload before StoreGrid evicts an old one.
@@ -496,7 +495,7 @@ impl Admission<'_> {
     fn select(&self, explicit: Option<i64>, mode: VisionMode) -> Result<(i64, u64, bool, bool), String> {
         // The backend allocates whole segments even when the requested floor is smaller than one context.
         let context_segments = (self.ctx.max(0) as u64).div_ceil(PAGE_TOKENS * PAGES_PER_SEGMENT);
-        let floor = if self.min_segments == 0 { 2 } else { self.min_segments };
+        let floor = if self.min_segments == 0 { 1 } else { self.min_segments };
         let startup = Admission { min_segments: floor.max(context_segments), ..*self };
         let target = default_streams_for_class(self.host.class);
         let mut candidates = Vec::with_capacity(4);
@@ -782,7 +781,7 @@ mod tests {
             let host = host_gib(total, free);
             let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments, dflash: None, native_overlay: None };
             let exact = exact_mode().unwrap();
-            let floor = if min_segments == 0 { 2 } else { min_segments };
+            let floor = if min_segments == 0 { 1 } else { min_segments };
             let minimum = (ctx as u64).div_ceil(65_536).max(floor) * 1024 * 412_160;
             let available = total.min(free) << 30;
             let budget = |n: i64, vision| {
@@ -811,12 +810,15 @@ mod tests {
     }
 
     #[test]
-    fn default_floor_prices_two_segments_even_for_one_short_context() {
+    fn default_floor_prices_one_segment_for_one_short_context() {
         let host = host_gib(128, 120);
         let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, native_overlay: None };
+        let two = Admission { min_segments: 2, ..one };
         let default = Admission { min_segments: 0, ..one };
         let bytes = |plan: Admission<'_>| plan.select(Some(1), VisionMode::Off).unwrap().1;
-        assert_eq!(bytes(default) - bytes(one), 1024 * 412_160);
+        let def_bytes = bytes(default);
+        assert_eq!(def_bytes, bytes(one));
+        assert_eq!(bytes(two) - def_bytes, 1024 * 412_160);
     }
 
     #[test]
@@ -855,8 +857,8 @@ mod tests {
             assert_eq!(dev - text_dev, VISION_WEIGHTS + VISION_WORKSPACE);
         }
 
-        // Tight host: text-only fits 70 GiB free + 1 GiB reserve + 2 GiB cache, but vision (+3.77 GiB) does not.
-        let tight = host_gib(96, 70);
+        // Tight host: text-only fits 65 GiB free + 1 GiB reserve + 2 GiB cache (~63.1 GiB), but vision (+3.63 GiB) does not.
+        let tight = host_gib(96, 65);
         let (_, vision_auto, degraded_auto) =
             admit_for_vision_mode(&tight, MAX_CONTEXT, 1, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
         assert!(!vision_auto && degraded_auto, "Auto must degrade gracefully to text-only on tight UMA");
@@ -922,7 +924,7 @@ mod tests {
         assert!(err.contains("73.0 GiB budget"), "{err}");
 
         // M1: --vision-max-pixels or --max-body-mib > 64 on tight host fails UMA closed (does not degrade silently).
-        let tight_vis = host_gib(96, 70);
+        let tight_vis = host_gib(96, 65);
         for extra in [vec!["--vision-max-pixels", "1000000"], vec!["--max-body-mib", "128"]] {
             let mut raw = vec![
                 dir_s.clone(),
@@ -978,8 +980,8 @@ mod tests {
         assert_eq!(s96, 4);
         assert!(v96 && !d96);
 
-        // Tight 96 GB host (70 GiB free) -> drops vision cleanly and fits multi-stream text-only!
-        let tight = host_gib(96, 70);
+        // Tight 96 GB host (65 GiB free) -> drops vision cleanly and fits multi-stream text-only!
+        let tight = host_gib(96, 65);
         let (st, _, vt, dt) =
             auto_fit_streams(&tight, MAX_CONTEXT, false, 1024, DEFAULT_CACHE_MIB, VisionMode::Auto).unwrap();
         assert!((1..=4).contains(&st));
@@ -988,8 +990,8 @@ mod tests {
         // Ultra-tight 96 GB host (exact headroom for 1 stream text-only, < 2 streams) -> steps down cleanly to 1!
         let probe = host_gib(96, 88);
         let need_1 = admit_layout_for(&probe, 32768, 1, false, 1024, 0, AdmissionMode { exact: false, vision: false }).unwrap();
-        // The raw layout prices 512 pages. Startup reserves two whole segments by default.
-        let extra_pages = 2 * PAGES_PER_SEGMENT - 512;
+        // The raw layout prices 512 pages. Startup reserves one whole segment by default.
+        let extra_pages = PAGES_PER_SEGMENT - 512;
         let avail_kb_for_1 = (need_1 + extra_pages * PAGE_BUDGET_BYTES + 1024 * MIB + 5 * GDP_CHECKPOINT + 64 * MIB).div_ceil(1024);
         let mut ultra_tight = host_gib(96, 88);
         ultra_tight.mem_available_kb = Some(avail_kb_for_1);
@@ -1113,22 +1115,21 @@ mod tests {
         let schema = std::fs::read_to_string(root.join("engine/model/nemochonk/schema.h")).expect("read schema.h");
         assert!(schema.contains("inline constexpr int kPromptRows = 16384;"), "schema.h 16K kPromptRows drifted");
         assert!(
-            schema.contains("inline constexpr auto kWorkspaceBudget = (1024ULL << 20) + (kPromptRows-4096)*256ULL*1024;"),
+            schema.contains("inline constexpr auto kWorkspaceBudget = (5ULL * (128ULL << 20)) + (kPromptRows-4096)*96ULL*1024;"),
             "schema.h kWorkspaceBudget formula drifted"
         );
         let weights = std::fs::read_to_string(root.join("engine/model/nemochonk/weights.h")).expect("read weights.h");
         assert!(weights.contains("kWorkspaceBudget + (256ULL<<20)"), "weights.h workspace addend drifted");
-        let expected_workspace = (1024 * MIB) + (16_384 - 4_096) * 256 * 1024 + (256 * MIB);
-        assert_eq!(WORKSPACE, 4352 * MIB);
+        let expected_workspace = (640 * MIB) + (16_384 - 4_096) * 96 * 1024 + (256 * MIB);
+        assert_eq!(WORKSPACE, 2048 * MIB);
         assert_eq!(WORKSPACE, expected_workspace);
 
         let vis_hdr = std::fs::read_to_string(root.join("engine/model/nemochonk/vision_cache.h")).expect("read vision_cache.h");
         assert!(
-            vis_hdr.contains("inline constexpr uint64_t kVisionWorkspaceBytes = (528ULL << 20) + (kPromptRows-4096ULL)*(kWidth+1)*4;"),
+            vis_hdr.contains("inline constexpr uint64_t kVisionWorkspaceBytes = 528ULL << 20;"),
             "vision_cache.h kVisionWorkspaceBytes formula drifted"
         );
-        let expected_vision_ws = (528 * MIB) + (16_384 - 4_096) * (3_072 + 1) * 4;
-        assert_eq!(VISION_WORKSPACE, expected_vision_ws);
+        assert_eq!(VISION_WORKSPACE, 528 * MIB);
 
         let release_sh = std::fs::read_to_string(root.join("tools/build_release_plugins.sh")).expect("read build_release_plugins.sh");
         assert!(
@@ -1144,10 +1145,10 @@ mod tests {
         let hdr_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine/model/nemochonk/trunk_pack.h");
         let hdr = std::fs::read_to_string(&hdr_path).expect("read trunk_pack.h");
         assert!(hdr.contains("kMx8Bytes = 1280ULL << 20"), "trunk_pack.h MX8 constant drifted");
-        assert!(hdr.contains("kBf16Bytes = 3200ULL << 20"), "trunk_pack.h BF16 constant drifted");
+        assert!(hdr.contains("kBf16Bytes = 1408ULL << 20"), "trunk_pack.h BF16 constant drifted");
         assert_eq!(NATIVE_PREFILL_MX8_OVERLAY, 1280 * MIB);
-        assert_eq!(NATIVE_PREFILL_BF16_OVERLAY, 3200 * MIB);
-        assert_eq!(NATIVE_PREFILL_ALL_OVERLAY, 4480 * MIB);
+        assert_eq!(NATIVE_PREFILL_BF16_OVERLAY, 1408 * MIB);
+        assert_eq!(NATIVE_PREFILL_ALL_OVERLAY, 2688 * MIB);
 
         // Parser parity with trunk::ParseOption, including default kAll for non-exact and commas inside trunk directory paths.
         assert_eq!(parse_native_prefill_overlay(None, false).unwrap(), NATIVE_PREFILL_ALL_OVERLAY);
@@ -1203,9 +1204,9 @@ mod tests {
         assert_eq!(no.state_and_scratch, nb.state_and_scratch);
         assert_eq!(no.total() - nb.total(), NATIVE_PREFILL_ALL_OVERLAY);
 
-        // M1 repro band: 1M ctx, 4 streams, 8 GiB reserve, 0 cache, 73 GiB free (16K workspace = 4352 MiB).
-        // With native_prefill=off: 70.85 GiB (passes admission -> hits missing params.json).
-        // With default (native_prefill=all, +4480 MiB): 75.23 GiB (must refuse UMA fit).
+        // M1 repro band: 1M ctx, 4 streams, 8 GiB reserve, 0 cache, 68 GiB free (16K workspace = 2048 MiB).
+        // With native_prefill=off: ~66.50 GiB (passes admission -> hits missing params.json).
+        // With default (native_prefill=all, +2688 MiB): ~69.12 GiB (must refuse UMA fit).
         let parser = super::super::options::parser("crucible", "0.58.2", 80);
         let argv: Vec<String> = vec![
             "nano".into(),
@@ -1217,7 +1218,7 @@ mod tests {
             "--slot-resume=0".into(),
         ];
         let args = Args(parser.parse_args(&argv).unwrap());
-        let host = host_gib(128, 73);
+        let host = host_gib(128, 68);
         let err_off = preflight_with_trunk_env(
             Path::new("missing-nano"), &args, &host, Some(OsStr::new("/models/k54,native_prefill=off")),
         ).unwrap_err();

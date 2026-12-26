@@ -154,14 +154,14 @@ struct alignas(16) Partial {
 inline constexpr int kPanelStart = 128, kPanelLimit = 32768;
 // Keep a long prompt's packed keys to 12 MiB per window on a 32 MiB MALL.
 inline constexpr int kPanelWindow = 16384;
-// The unused tail of Scratch::prepared fits ten full windows during attention.
-inline constexpr int kRetainedKeys = 10 * kPanelWindow;
+// Four Karatsuba windows (48.25 MiB) cover 11 FP16 index windows (> 147,456 ctx) and AttendNative's 36 MiB tile.
+inline constexpr int kRetainedKeys = 4 * kPanelWindow;
 inline constexpr bool retain_window(int end) { return end <= kRetainedKeys; }
 // With separate storage, MQA can overwrite even a single oversized window.
 inline constexpr bool pack_window(bool pack_keys, bool retained, int end) {
   return pack_keys || (retained && !retain_window(end));
 }
-inline constexpr int kRetainedKeysF16 = 29 * kPanelWindow;  // 475,136 keys (123.5 MB <= retained Karatsuba storage)
+inline constexpr int kRetainedKeysF16 = 11 * kPanelWindow;  // 180,224 keys (46.86 MB <= retained Karatsuba storage)
 inline constexpr bool retain_window_f16(int end) { return end <= kRetainedKeysF16; }
 inline constexpr bool pack_window_f16(bool pack_keys, bool retained, int end) {
   return pack_keys || (retained && !retain_window_f16(end));

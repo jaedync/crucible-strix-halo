@@ -3,7 +3,6 @@
 use super::backend::{dumps_line, EngineConfig, SubmitOptions};
 use super::lines::{advance_seq_match, int_of};
 use crucible_chat::{Dict, Value};
-use std::fmt::Write;
 use std::sync::OnceLock;
 
 pub(super) struct Prompt {
@@ -191,11 +190,27 @@ impl Payload {
         // A vocabulary ID normally takes at most six digits plus its separator.
         let mut line = String::with_capacity(encoded.len() + 10 + ids.len() * 7);
         line.push_str(r#"{"ids":["#);
-        for (i, id) in ids.iter().enumerate() {
+        let mut digits = [0u8; 20];
+        for (i, &id) in ids.iter().enumerate() {
             if i != 0 {
                 line.push(',');
             }
-            write!(line, "{id}").expect("string write");
+            if id < 0 {
+                line.push('-');
+            }
+            let mut n = id.unsigned_abs();
+            let mut pos = digits.len();
+            loop {
+                pos -= 1;
+                digits[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            // All bytes in digits[pos..] are ASCII '0'..='9'.
+            let s = std::str::from_utf8(&digits[pos..]).expect("ascii decimal");
+            line.push_str(s);
         }
         line.push(']');
         if !fields.is_empty() {
@@ -431,6 +446,19 @@ mod tests {
         let (manual_payload, _) = Payload::prepare(manual_fields, &[1, 2, 3]);
         let manual_resumed = manual_payload.with_resumed_tokens(&[4, 5], 14, 3, None, &EngineConfig::default());
         assert_eq!(manual_resumed.fields.get("cache_control").and_then(Value::as_str), Some("refresh"));
+    }
+
+    #[test]
+    fn prepare_serializes_extreme_and_large_id_slices() {
+        let ids = [0i64, 1, -1, 9, 10, 262_143, i64::MIN, i64::MAX];
+        let fields = crate::dict! {"max_tokens" => 4i64};
+        let mut full = crate::dict! {"ids" => crate::pyval::ints(&ids)};
+        full.extend(fields.clone());
+        let expected = dumps_line(&Value::Dict(full), false).unwrap();
+        let (payload, size) = Payload::prepare(fields, &ids);
+        let prompt = payload.prompt.as_ref().unwrap();
+        assert_eq!(size, expected.len());
+        assert_eq!(prompt.line(), expected);
     }
 
     /// Phases::Next in engine/runtime/sampling.h for the NemoChonk marker IDs: (in_thinking, in_tool_call).

@@ -131,9 +131,37 @@ class HostCheckpointStore {
   // A resume is a use. Without this the LRU is insertion order, and a burst of new checkpoints evicts a shared prefix
   // that every request resumes from.
   void TouchGrid(uint64_t cid) { TouchCheckpointLru(grid_lru_, grid_lru_pos_, cid); }
+  struct RecycleScope {
+    HostCheckpointStore& store;
+    bool prev = false;
+    explicit RecycleScope(HostCheckpointStore& s) : store(s), prev(s.recycle_armed_) { store.recycle_armed_ = true; }
+    RecycleScope(const RecycleScope&) = delete;
+    RecycleScope& operator=(const RecycleScope&) = delete;
+    ~RecycleScope() {
+      store.recycle_armed_ = prev;
+      if (!prev) store.DropRecycledBuffer();
+    }
+  };
+  RecycleScope ArmBufferRecycle() noexcept { return RecycleScope(*this); }
+  // Reuses a superseded or evicted fixed-size checkpoint buffer to avoid mmap/page-fault churn
+  // on 30+ MiB recurrent states, releasing any spare buffer when RecycleScope exits.
+  std::vector<uint8_t> TakeCheckpointBuffer() {
+    if (recycled_buf_.size() == grid_entry_bytes_) return std::exchange(recycled_buf_, {});
+    return std::vector<uint8_t>(grid_entry_bytes_);
+  }
+  void DropRecycledBuffer() noexcept {
+    recycled_buf_.clear();
+    recycled_buf_.shrink_to_fit();
+  }
+
   void EraseGrid(uint64_t cid) {
     upgraded_.erase(cid);
-    grid_.erase(cid);
+    if (const auto it = grid_.find(cid); it != grid_.end()) {
+      if (recycle_armed_ && recycled_buf_.empty() && it->second.size() == grid_entry_bytes_) {
+        recycled_buf_ = std::move(it->second);
+      }
+      grid_.erase(it);
+    }
     if (const auto it = grid_lru_pos_.find(cid); it != grid_lru_pos_.end()) {
       grid_lru_.erase(it->second);
       grid_lru_pos_.erase(it);
@@ -171,6 +199,7 @@ class HostCheckpointStore {
     off_grid_bytes_ += off_grid_.front().charge;
   }
   OffGridIterator EraseOffGrid(OffGridIterator it) {
+    if (recycle_armed_ && recycled_buf_.empty()) TryRecycleOffGrid(*it);
     off_grid_bytes_ -= it->charge;
     return off_grid_.erase(it);
   }
@@ -205,6 +234,13 @@ class HostCheckpointStore {
   void MarkPruneRecheck() noexcept { prune_recheck_ = true; }
 
  private:
+  void TryRecycleOffGrid(OffGridEntry& entry) noexcept {
+    if constexpr (requires(OffGridEntry& e) { e.gdp_bytes; }) {
+      if (entry.gdp_bytes.size() == grid_entry_bytes_) recycled_buf_ = std::move(entry.gdp_bytes);
+    } else if constexpr (requires(OffGridEntry& e) { e.kda_bytes; }) {
+      if (entry.kda_bytes.size() == grid_entry_bytes_) recycled_buf_ = std::move(entry.kda_bytes);
+    }
+  }
   bool EvictOldestGrid(std::span<const uint64_t> pinned) {
     const auto victim = std::find_if(grid_lru_.begin(), grid_lru_.end(), [&](uint64_t id) {
       return std::find(pinned.begin(), pinned.end(), id) == pinned.end();
@@ -233,6 +269,8 @@ class HostCheckpointStore {
   size_t off_grid_bytes_ = 0;
   uint64_t pruned_at_evictions_ = 0;
   bool prune_recheck_ = false;
+  bool recycle_armed_ = false;
+  std::vector<uint8_t> recycled_buf_;
 };
 
 // The device work of one pool. RebindSequences uploads the new page tables of sequences whose pages moved.
