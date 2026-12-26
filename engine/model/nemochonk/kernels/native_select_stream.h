@@ -20,12 +20,15 @@ using dsa_detail::kStreamWindowF16;
 using dsa_detail::RadixCut;
 using dsa_detail::StreamSelectMeta;
 
-// Candidate buffer capacity per query in filtered windows (512 * 4096 * 8 B = 16 MiB).
-// Any query exceeding kCandCap in a window falls back cleanly to exact win_scores scoring on device.
-inline constexpr int kFilteredMaxQueries = kStreamMaxQueries;
+// Window score slice cap (512 * 16384 * 4 B = 32 MiB, reused across 512-query slices for Window 0
+// and rare overflow fallback). Filtered streaming batches process up to 1024 queries at once inside
+// 80.02 MiB <= 84 MiB (kDsaFrontBytes), halving retained-key DRAM passes across long contexts.
+inline constexpr int kWinScoreMaxQueries = kStreamMaxQueries;
+inline constexpr int kFilteredMaxQueries = 1024;
 inline constexpr int kFilteredWindowF16 = kStreamWindowF16;
 inline constexpr int kCandCap = 4096;
 inline constexpr int kFilterQueryTiles = dsa_detail::kQueryTilesF16;
+inline constexpr int kKStripTiles = 16;  // 16 K-tiles = 256 keys per WG (8 steps of 32 keys).
 
 struct alignas(8) FilteredCand {
   uint32_t key;
@@ -34,20 +37,24 @@ struct alignas(8) FilteredCand {
 static_assert(sizeof(FilteredCand) == 8);
 
 // Scratch layout inside Tiles() front (kDsaFrontBytes = 84 MiB):
-//   [win_scores: queries * window * 4 B]       (32 MiB at 512 x 16384)
-//   [kept_keys:  2 * queries * k * 4 B]        ( 8 MiB)
-//   [kept_ids:   2 * queries * k * 4 B]        ( 8 MiB)
-//   [meta:       queries * 16 B]               ( 8 KiB)
-//   [cand_buf:   queries * kCandCap * 8 B]     (16 MiB)
-//   [cand_counts:queries * 4 B]                ( 2 KiB)
-// Total = 64.01 MiB <= 84 MiB.
+//   [win_scores: min(queries, 512) * window * 4 B] (32 MiB at 512 x 16384)
+//   [kept_keys:  queries * k * 4 B]                ( 8 MiB at 1024 x 2048, single-buffer in-place)
+//   [kept_ids:   queries * k * 4 B]                ( 8 MiB at 1024 x 2048, single-buffer in-place)
+//   [meta:       queries * 16 B]                   (16 KiB)
+//   [cand_buf:   queries * kCandCap * 8 B]         (32 MiB at 1024 x 4096)
+//   [cand_counts:queries * 4 B]                    ( 4 KiB)
+// Total = 80.02 MiB <= 84 MiB.
 inline constexpr size_t FilteredStreamScratchBytes(int queries, int k = kDsaTopK,
                                                    int window = kStreamWindowF16) {
   if (queries <= 0 || k <= 0 || window <= 0) return 0;
-  const size_t base = dsa_detail::dsa_stream_select_bytes(queries, k, window);
+  const int win_q = queries < kWinScoreMaxQueries ? queries : kWinScoreMaxQueries;
+  const size_t scores_bytes = size_t(win_q) * size_t(window) * sizeof(float);
+  const size_t kept_keys_bytes = size_t(queries) * size_t(k) * sizeof(uint32_t);
+  const size_t kept_ids_bytes = size_t(queries) * size_t(k) * sizeof(int);
+  const size_t meta_bytes = size_t(queries) * sizeof(StreamSelectMeta);
   const size_t cand_bytes = size_t(queries) * size_t(kCandCap) * sizeof(FilteredCand);
   const size_t count_bytes = size_t(queries) * sizeof(uint32_t);
-  return base + cand_bytes + count_bytes;
+  return scores_bytes + kept_keys_bytes + kept_ids_bytes + meta_bytes + cand_bytes + count_bytes;
 }
 
 #if defined(__HIPCC__) || defined(__HIP__)
@@ -72,12 +79,12 @@ __device__ __forceinline__ unsigned BlockMinU32(unsigned x, unsigned* tails) {
 }
 
 // Register-resident single-pass initial window top-k initializer (works for any win_start >= 0).
-// Reads each score once into registers and initializes kept_keys0, kept_ids0, meta.
+// Reads each score once into registers and initializes kept_keys0, kept_ids0, meta, and cand_counts.
 template <int Blocks>
 __global__ void __launch_bounds__(256)
     SelectWindow0Init(const float* __restrict__ win_scores, int win_stride, int win_start, int win_end,
                       DsaBatch batch, int k, uint32_t* __restrict__ kept_keys0, int* __restrict__ kept_ids0,
-                      StreamSelectMeta* __restrict__ meta) {
+                      StreamSelectMeta* __restrict__ meta, uint32_t* __restrict__ cand_counts) {
   __shared__ unsigned bins[256], tails[8];
   __shared__ RadixCut cut;
   const int tid = threadIdx.x, r = blockIdx.x;
@@ -87,7 +94,10 @@ __global__ void __launch_bounds__(256)
   int* dst_ids = kept_ids0 + size_t(r) * size_t(k);
   if (n <= 0) {
     for (int i = tid; i < k; i += 256) dst_ids[i] = -1;
-    if (!tid) meta[r] = {0u, 0, 0, 0};
+    if (!tid) {
+      meta[r] = {0u, 0, 0, 0};
+      cand_counts[r] = 0u;
+    }
     return;
   }
 
@@ -162,44 +172,84 @@ __global__ void __launch_bounds__(256)
   const unsigned used = greater + (equal < need ? equal : need);
   for (unsigned i = used + unsigned(tid); i < unsigned(k); i += 256) dst_ids[i] = -1;
   const unsigned min_key = (used == unsigned(k)) ? BlockMinU32(local_min, tails) : 0u;
-  if (!tid) meta[r] = {min_key, int(used), 0, 0};
+  if (!tid) {
+    meta[r] = {min_key, int(used), 0, 0};
+    cand_counts[r] = 0u;
+  }
 }
 
-// Cooperative single-barrier LDS load of 2 K-tiles (32 keys x 128 dims = exactly 8 KiB).
-// Transposed layout s_k[kt][j][vec01][lane] makes 16-lane ds_read_b128 completely bank-conflict-free
-// with zero padding (4x fewer LDS ops than scalar dword reads) and 8x fewer X-blocks for 512..1024 Q.
-__device__ __forceinline__ void LoadTwoKeyTilesLds(const IndexPanelF16* __restrict__ keys, int k_base,
-                                                   int max_ktile, int key_start, int key_end,
-                                                   DsaU32x4 s_k[2][8][2][16], float s_scale[2][16]) {
+using DsaU32x12 = unsigned __attribute__((ext_vector_type(12)));
+using DsaU32x32 = unsigned __attribute__((ext_vector_type(32)));
+
+struct KeyTilePrefetch {
+  DsaU32x4 lo, hi;
+  float scale;
+};
+
+__device__ __forceinline__ KeyTilePrefetch PrefetchTwoKeyTiles(
+    const IndexPanelF16* __restrict__ keys, int k_cur, int max_ktile, int key_start, int key_end) {
   const int tid = int(threadIdx.x);
   const int kt = tid >> 7;
   const int jj = (tid >> 4) & 7;
   const int ll = tid & 15;
-  const F16x16 v = keys[min(k_base + kt, max_ktile)].data[jj][ll];
-  DsaU32x4 lo, hi;
-  __builtin_memcpy(&lo, &v, 16);
-  __builtin_memcpy(&hi, reinterpret_cast<const char*>(&v) + 16, 16);
-  s_k[kt][jj][0][ll] = lo;
-  s_k[kt][jj][1][ll] = hi;
+  const F16x16 v = keys[min(k_cur + kt, max_ktile)].data[jj][ll];
+  KeyTilePrefetch out{};
+  __builtin_memcpy(&out.lo, &v, 16);
+  __builtin_memcpy(&out.hi, reinterpret_cast<const char*>(&v) + 16, 16);
   if (tid < 32) {
     const int skt = tid >> 4;
     const int sll = tid & 15;
-    const int kp = key_start + (k_base + skt) * 16 + sll;
-    s_scale[skt][sll] = kp < key_end ? keys[min(k_base + skt, max_ktile)].scale[sll] : 0.0f;
+    const int kp = key_start + (k_cur + skt) * 16 + sll;
+    out.scale = kp < key_end ? keys[min(k_cur + skt, max_ktile)].scale[sll] : 0.0f;
   }
+  return out;
 }
 
-__device__ __forceinline__ F16x16 LoadKeyFragLds(const DsaU32x4 s_k[2][8][2][16], int kt, int j, int lane) {
-  const DsaU32x4 lo = s_k[kt][j][0][lane];
-  const DsaU32x4 hi = s_k[kt][j][1][lane];
-  F16x16 k_frag;
-  __builtin_memcpy(&k_frag, &lo, 16);
-  __builtin_memcpy(reinterpret_cast<char*>(&k_frag) + 16, &hi, 16);
-  return k_frag;
+__device__ __forceinline__ void StoreTwoKeyTilesLds(
+    const KeyTilePrefetch& p, DsaU32x4 s_k[2][8][2][16], float s_scale[2][16]) {
+  const int tid = int(threadIdx.x);
+  const int kt = tid >> 7;
+  const int jj = (tid >> 4) & 7;
+  const int ll = tid & 15;
+  s_k[kt][jj][0][ll] = p.lo;
+  s_k[kt][jj][1][ll] = p.hi;
+  if (tid < 32) s_scale[tid >> 4][tid & 15] = p.scale;
 }
 
-// 128 Q x 32 K single-barrier LDS FP16 WMMA scorer (32 Q-tiles x 2 K-tiles per 256-thread block).
-// Exact bit-for-bit accumulation order of PanelIndexScoresF16; 8 KiB LDS, 0 bank conflicts.
+// Pin zero accumulators at +1 mod 4 (VReg_384) and both K fragments together at +2 mod 4 (VReg_1024)
+// so Q (bank 0), dot (bank 1), and both K0/K1 (bank 2) hit three distinct VGPR banks on gfx1151.
+__device__ __forceinline__ F8 ZeroDotShift() {
+  DsaU32x12 z{};
+  asm volatile("" : "+v"(z));
+  return __builtin_bit_cast(F8, __builtin_shufflevector(z, z, 1, 2, 3, 4, 5, 6, 7, 8));
+}
+
+struct KeyPairOps {
+  DsaU32x32 r;
+
+  __device__ __forceinline__ void Load(const DsaU32x4 s_k[2][8][2][16], int j, int lane) {
+    const DsaU32x4 a0 = s_k[0][j][0][lane], a1 = s_k[0][j][1][lane];
+    const DsaU32x4 b0 = s_k[1][j][0][lane], b1 = s_k[1][j][1][lane];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      r[2 + i] = a0[i];
+      r[6 + i] = a1[i];
+      r[10 + i] = b0[i];
+      r[14 + i] = b1[i];
+    }
+    asm volatile("" : "+v"(r));
+  }
+  __device__ __forceinline__ F16x16 K0() const {
+    return __builtin_bit_cast(F16x16, __builtin_shufflevector(r, r, 2, 3, 4, 5, 6, 7, 8, 9));
+  }
+  __device__ __forceinline__ F16x16 K1() const {
+    return __builtin_bit_cast(F16x16, __builtin_shufflevector(r, r, 10, 11, 12, 13, 14, 15, 16, 17));
+  }
+};
+
+// Q-stationary 32 Q x 256 K double-buffered LDS FP16 WMMA scorer (8 Q-tiles x 16 K-tiles per block).
+// Keeps all 8 Q fragments and query weights in registers across 8 K-steps of 32 keys, skips causal-masked
+// key steps, and preserves exact bit-for-bit accumulation order of PanelIndexScoresF16.
 template <bool WindowLocal = false>
 __global__ void __launch_bounds__(256)
     PanelIndexScoresF16Tiled(const DsaIndexQuery* __restrict__ query,
@@ -207,70 +257,122 @@ __global__ void __launch_bounds__(256)
                              const IndexPanelF16* __restrict__ queries,
                              float* __restrict__ scores, DsaBatch batch,
                              int key_start, int key_end, int score_stride = 0) {
-  __shared__ DsaU32x4 s_k[2][8][2][16];
-  __shared__ float s_scale[2][16];
+  __shared__ DsaU32x4 s_k[2][2][8][2][16];
+  __shared__ float s_scale[2][2][16];
 
-  const int first_qt = int(blockIdx.x) * 32;
-  const int k_base = int(blockIdx.y) * 2;
-  const int max_ktile = (key_end - key_start - 1) / 16;
-  LoadTwoKeyTilesLds(keys, k_base, max_ktile, key_start, key_end, s_k, s_scale);
-  dsa_detail::panel_barrier();
+  const int first_qt = int(blockIdx.x) * 8;
+  const int k_strip_base = int(blockIdx.y) * kKStripTiles;
+  const int score_key_tiles = (key_end - key_start + 15) / 16;
+  const int rem_tiles = score_key_tiles - k_strip_base;
+  if (rem_tiles <= 0) return;
+  const int strip_steps = min(kKStripTiles / 2, (rem_tiles + 1) / 2);
+  const int max_ktile = score_key_tiles - 1;
+
+  const int last_q = min(batch.queries - 1, (first_qt + 8) * 4 - 1);
+  const int max_vis_wg = batch.visible(last_q);
+  const int vis_tiles = max(0, (min(max_vis_wg, key_end) - key_start + 15) / 16);
+  const int vis_steps = min(strip_steps, max(0, (vis_tiles - k_strip_base + 1) / 2));
 
   const int w = int(threadIdx.x) >> 5;
   const int lane = int(threadIdx.x) & 15;
   const int half = (int(threadIdx.x) >> 4) & 1;
-  const int q_wave = first_qt + w * 4;
-  if (q_wave * 4 >= batch.queries) return;
+  const int q_wave = first_qt + w;
   const int max_qtile = (batch.queries - 1) / 4;
+  const int stride = WindowLocal ? score_stride : batch.context;
 
-  F8 dot0[4] = {}, dot1[4] = {};
-#pragma unroll 2
-  for (int j = 0; j < 8; ++j) {
-    const F16x16 k0 = LoadKeyFragLds(s_k, 0, j, lane);
-    const F16x16 k1 = LoadKeyFragLds(s_k, 1, j, lane);
+  int r_id[2], r_vis[2];
+  float wv[2][4];
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-      const F16x16 q_frag = queries[min(q_wave + t, max_qtile)].data[j][lane];
-      dot0[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag, k0, dot0[t]);
-      dot1[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag, k1, dot1[t]);
+  for (int pair = 0; pair < 2; ++pair) {
+    const int r = q_wave * 4 + pair * 2 + half;
+    r_id[pair] = r;
+    if (r < batch.queries) {
+      r_vis[pair] = batch.visible(r);
+#pragma unroll
+      for (int h = 0; h < 4; ++h) wv[pair][h] = query[r].weight[h];
+    } else {
+      r_vis[pair] = 0;
+#pragma unroll
+      for (int h = 0; h < 4; ++h) wv[pair][h] = 0.0f;
     }
   }
 
-  const int p0 = key_start + k_base * 16 + lane;
-  const int p1 = key_start + (k_base + 1) * 16 + lane;
-  const float sc0 = s_scale[0][lane], sc1 = s_scale[1][lane];
-  const int stride = WindowLocal ? score_stride : batch.context;
-  const int col0 = WindowLocal ? (p0 - key_start) : p0;
-  const int col1 = WindowLocal ? (p1 - key_start) : p1;
+  if (vis_steps > 0) {
+    F16x16 q_reg[8];
+    const IndexPanelF16* q_panel = queries + min(q_wave, max_qtile);
 #pragma unroll
-  for (int t = 0; t < 4; ++t) {
+    for (int j = 0; j < 8; ++j) q_reg[j] = q_panel->data[j][lane];
+
+    StoreTwoKeyTilesLds(PrefetchTwoKeyTiles(keys, k_strip_base, max_ktile, key_start, key_end), s_k[0], s_scale[0]);
+    dsa_detail::panel_barrier();
+    KeyTilePrefetch pref{};
+    if (vis_steps > 1) pref = PrefetchTwoKeyTiles(keys, k_strip_base + 2, max_ktile, key_start, key_end);
+
+#pragma unroll 1
+    for (int step = 0, buf = 0; step < vis_steps; ++step, buf ^= 1) {
+      const int k_cur = k_strip_base + step * 2;
+      F8 dot0 = ZeroDotShift(), dot1 = ZeroDotShift();
+      KeyPairOps k_ops;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        k_ops.Load(s_k[buf], j, lane);
+        dot0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[j], k_ops.K0(), dot0);
+        dot1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[j], k_ops.K1(), dot1);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+
+      const int p0 = key_start + k_cur * 16 + lane;
+      const int p1 = key_start + (k_cur + 1) * 16 + lane;
+      const float sc0 = s_scale[buf][0][lane], sc1 = s_scale[buf][1][lane];
+      const int col0 = WindowLocal ? (p0 - key_start) : p0;
+      const int col1 = WindowLocal ? (p1 - key_start) : p1;
+#pragma unroll
+      for (int pair = 0; pair < 2; ++pair) {
+        const int r = r_id[pair];
+        if (r >= batch.queries) continue;
+        const int vis = r_vis[pair];
+        if (p0 < key_end) {
+          float s0 = 0.0f;
+#pragma unroll
+          for (int h = 0; h < 4; ++h) s0 += fmaxf(0.0f, dot0[pair * 4 + h]) * wv[pair][h];
+          scores[size_t(r) * size_t(stride) + size_t(col0)] = p0 < vis ? s0 * sc0 : -dsa_detail::inf;
+        }
+        if (p1 < key_end) {
+          float s1 = 0.0f;
+#pragma unroll
+          for (int h = 0; h < 4; ++h) s1 += fmaxf(0.0f, dot1[pair * 4 + h]) * wv[pair][h];
+          scores[size_t(r) * size_t(stride) + size_t(col1)] = p1 < vis ? s1 * sc1 : -dsa_detail::inf;
+        }
+      }
+
+      if (step + 1 < vis_steps) {
+        StoreTwoKeyTilesLds(pref, s_k[buf ^ 1], s_scale[buf ^ 1]);
+        dsa_detail::panel_barrier();
+        if (step + 2 < vis_steps)
+          pref = PrefetchTwoKeyTiles(keys, k_strip_base + (step + 2) * 2, max_ktile, key_start, key_end);
+      }
+    }
+  }
+
+  for (int step = vis_steps; step < strip_steps; ++step) {
+    const int k_cur = k_strip_base + step * 2;
+    const int p0 = key_start + k_cur * 16 + lane;
+    const int p1 = key_start + (k_cur + 1) * 16 + lane;
+    const int col0 = WindowLocal ? (p0 - key_start) : p0;
+    const int col1 = WindowLocal ? (p1 - key_start) : p1;
 #pragma unroll
     for (int pair = 0; pair < 2; ++pair) {
-      const int r = (q_wave + t) * 4 + pair * 2 + half;
+      const int r = r_id[pair];
       if (r >= batch.queries) continue;
-      const int vis = batch.visible(r);
-      float wv[4];
-#pragma unroll
-      for (int h = 0; h < 4; ++h) wv[h] = query[r].weight[h];
-      if (p0 < key_end) {
-        float s0 = 0.0f;
-#pragma unroll
-        for (int h = 0; h < 4; ++h) s0 += fmaxf(0.0f, dot0[t][pair * 4 + h]) * wv[h];
-        scores[size_t(r) * size_t(stride) + size_t(col0)] = p0 < vis ? s0 * sc0 : -dsa_detail::inf;
-      }
-      if (p1 < key_end) {
-        float s1 = 0.0f;
-#pragma unroll
-        for (int h = 0; h < 4; ++h) s1 += fmaxf(0.0f, dot1[t][pair * 4 + h]) * wv[h];
-        scores[size_t(r) * size_t(stride) + size_t(col1)] = p1 < vis ? s1 * sc1 : -dsa_detail::inf;
-      }
+      if (p0 < key_end) scores[size_t(r) * size_t(stride) + size_t(col0)] = -dsa_detail::inf;
+      if (p1 < key_end) scores[size_t(r) * size_t(stride) + size_t(col1)] = -dsa_detail::inf;
     }
   }
 }
 
-// Compute 128 Q x 32 K FP16 WMMA index scores for window [key_start, key_end) and emit ONLY
-// candidates beating meta[r].cutoff (strict '>' forward, '>=' in reverse order for lower-ID ties).
-// Zero win_scores writes in the normal path; single combined atomicAdd per query across 32 keys.
+// Q-stationary 32 Q x 256 K double-buffered LDS FP16 WMMA filtered scorer for window [key_start, key_end).
+// Emits ONLY candidates beating meta[r].cutoff (strict '>' forward, '>=' in reverse order for lower-ID ties).
+// Zero Q reloads and zero weight/meta reloads across all 256 keys of a strip.
 template <bool ReverseOrder = false>
 __global__ void __launch_bounds__(256)
     PanelIndexScoresF16Filtered(const DsaIndexQuery* __restrict__ query,
@@ -280,82 +382,98 @@ __global__ void __launch_bounds__(256)
                                 const StreamSelectMeta* __restrict__ meta,
                                 FilteredCand* __restrict__ cand_buf,
                                 uint32_t* __restrict__ cand_counts) {
-  const int first_qt = int(blockIdx.x) * 32;
-  const int k_base = int(blockIdx.y) * 2;
-  const int last_q = min(batch.queries - 1, (first_qt + 32) * 4 - 1);
-  if (key_start + k_base * 16 >= batch.visible(last_q)) return;
+  const int first_qt = int(blockIdx.x) * 8;
+  const int k_strip_base = int(blockIdx.y) * kKStripTiles;
+  const int last_q = min(batch.queries - 1, (first_qt + 8) * 4 - 1);
+  const int max_vis_wg = batch.visible(last_q);
+  const int score_key_tiles = (key_end - key_start + 15) / 16;
+  const int vis_tiles = (min(max_vis_wg, key_end) - key_start + 15) / 16;
+  const int rem_tiles = min(score_key_tiles, vis_tiles) - k_strip_base;
+  if (rem_tiles <= 0) return;
+  const int strip_steps = min(kKStripTiles / 2, (rem_tiles + 1) / 2);
+  const int max_ktile = score_key_tiles - 1;
 
-  __shared__ DsaU32x4 s_k[2][8][2][16];
-  __shared__ float s_scale[2][16];
-  __shared__ uint32_t q_cutoff[128];
-  __shared__ uint8_t q_full[128];
-
-  const int max_ktile = (key_end - key_start - 1) / 16;
-  LoadTwoKeyTilesLds(keys, k_base, max_ktile, key_start, key_end, s_k, s_scale);
-  if (int(threadIdx.x) < 128) {
-    const int r = first_qt * 4 + int(threadIdx.x);
-    if (r < batch.queries) {
-      const StreamSelectMeta m = meta[r];
-      q_cutoff[threadIdx.x] = m.cutoff;
-      q_full[threadIdx.x] = uint8_t(m.count == k);
-    } else {
-      q_cutoff[threadIdx.x] = 0xffffffffu;
-      q_full[threadIdx.x] = 1;
-    }
-  }
-  dsa_detail::panel_barrier();
+  __shared__ DsaU32x4 s_k[2][2][8][2][16];
+  __shared__ float s_scale[2][2][16];
 
   const int w = int(threadIdx.x) >> 5;
   const int lane = int(threadIdx.x) & 15;
   const int half = (int(threadIdx.x) >> 4) & 1;
-  const int q_wave = first_qt + w * 4;
-  if (q_wave * 4 >= batch.queries) return;
+  const int q_wave = first_qt + w;
   const int max_qtile = (batch.queries - 1) / 4;
 
-  F8 dot0[4] = {}, dot1[4] = {};
-#pragma unroll 2
-  for (int j = 0; j < 8; ++j) {
-    const F16x16 k0 = LoadKeyFragLds(s_k, 0, j, lane);
-    const F16x16 k1 = LoadKeyFragLds(s_k, 1, j, lane);
+  F16x16 q_reg[8];
+  const IndexPanelF16* q_panel = queries + min(q_wave, max_qtile);
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-      const F16x16 q_frag = queries[min(q_wave + t, max_qtile)].data[j][lane];
-      dot0[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag, k0, dot0[t]);
-      dot1[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_frag, k1, dot1[t]);
+  for (int j = 0; j < 8; ++j) q_reg[j] = q_panel->data[j][lane];
+
+  int r_id[2], r_vis[2];
+  uint32_t r_cut[2];
+  bool r_full[2];
+  float wv[2][4];
+#pragma unroll
+  for (int pair = 0; pair < 2; ++pair) {
+    const int r = q_wave * 4 + pair * 2 + half;
+    r_id[pair] = r;
+    if (r < batch.queries) {
+      r_vis[pair] = batch.visible(r);
+      const StreamSelectMeta m = meta[r];
+      r_cut[pair] = m.cutoff;
+      r_full[pair] = (m.count == k);
+#pragma unroll
+      for (int h = 0; h < 4; ++h) wv[pair][h] = query[r].weight[h];
+    } else {
+      r_vis[pair] = 0;
+      r_cut[pair] = 0xffffffffu;
+      r_full[pair] = true;
+#pragma unroll
+      for (int h = 0; h < 4; ++h) wv[pair][h] = 0.0f;
     }
   }
 
-  const int p0 = key_start + k_base * 16 + lane;
-  const int p1 = key_start + (k_base + 1) * 16 + lane;
-  const float sc0 = s_scale[0][lane], sc1 = s_scale[1][lane];
-  const uint32_t lid0 = uint32_t(p0 - key_start), lid1 = uint32_t(p1 - key_start);
+  StoreTwoKeyTilesLds(PrefetchTwoKeyTiles(keys, k_strip_base, max_ktile, key_start, key_end), s_k[0], s_scale[0]);
+  dsa_detail::panel_barrier();
+  KeyTilePrefetch pref{};
+  if (strip_steps > 1) pref = PrefetchTwoKeyTiles(keys, k_strip_base + 2, max_ktile, key_start, key_end);
+
+#pragma unroll 1
+  for (int step = 0, buf = 0; step < strip_steps; ++step, buf ^= 1) {
+    const int k_cur = k_strip_base + step * 2;
+    F8 dot0 = ZeroDotShift(), dot1 = ZeroDotShift();
+    KeyPairOps k_ops;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      k_ops.Load(s_k[buf], j, lane);
+      dot0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[j], k_ops.K0(), dot0);
+      dot1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[j], k_ops.K1(), dot1);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+
+    const int p0 = key_start + k_cur * 16 + lane;
+    const int p1 = key_start + (k_cur + 1) * 16 + lane;
+    const float sc0 = s_scale[buf][0][lane], sc1 = s_scale[buf][1][lane];
+    const uint32_t lid0 = uint32_t(p0 - key_start), lid1 = uint32_t(p1 - key_start);
 
 #pragma unroll
-  for (int t = 0; t < 4; ++t) {
-#pragma unroll
     for (int pair = 0; pair < 2; ++pair) {
-      const int q_local = w * 16 + t * 4 + pair * 2 + half;
-      const int r = first_qt * 4 + q_local;
+      const int r = r_id[pair];
       bool qual0 = false, qual1 = false;
       uint32_t key0 = 0u, key1 = 0u;
       if (r < batch.queries) {
-        const int vis = batch.visible(r);
-        const uint32_t cut = q_cutoff[q_local];
-        const bool full = q_full[q_local] != 0;
-        float wv[4];
-#pragma unroll
-        for (int h = 0; h < 4; ++h) wv[h] = query[r].weight[h];
+        const int vis = r_vis[pair];
+        const uint32_t cut = r_cut[pair];
+        const bool full = r_full[pair];
         if (p0 < key_end && p0 < vis) {
           float s0 = 0.0f;
 #pragma unroll
-          for (int h = 0; h < 4; ++h) s0 += fmaxf(0.0f, dot0[t][pair * 4 + h]) * wv[h];
+          for (int h = 0; h < 4; ++h) s0 += fmaxf(0.0f, dot0[pair * 4 + h]) * wv[pair][h];
           key0 = dsa_detail::score_key(s0 * sc0);
           qual0 = (key0 != 0u) && (!full || (ReverseOrder ? (key0 >= cut) : (key0 > cut)));
         }
         if (p1 < key_end && p1 < vis) {
           float s1 = 0.0f;
 #pragma unroll
-          for (int h = 0; h < 4; ++h) s1 += fmaxf(0.0f, dot1[t][pair * 4 + h]) * wv[h];
+          for (int h = 0; h < 4; ++h) s1 += fmaxf(0.0f, dot1[pair * 4 + h]) * wv[pair][h];
           key1 = dsa_detail::score_key(s1 * sc1);
           qual1 = (key1 != 0u) && (!full || (ReverseOrder ? (key1 >= cut) : (key1 > cut)));
         }
@@ -374,6 +492,13 @@ __global__ void __launch_bounds__(256)
         if (qual0 && base + r0 < unsigned(kCandCap)) dst[base + r0] = {key0, lid0};
         if (qual1 && base + r1 < unsigned(kCandCap)) dst[base + r1] = {key1, lid1};
       }
+    }
+
+    if (step + 1 < strip_steps) {
+      StoreTwoKeyTilesLds(pref, s_k[buf ^ 1], s_scale[buf ^ 1]);
+      dsa_detail::panel_barrier();
+      if (step + 2 < strip_steps)
+        pref = PrefetchTwoKeyTiles(keys, k_strip_base + (step + 2) * 2, max_ktile, key_start, key_end);
     }
   }
 }
@@ -490,7 +615,7 @@ struct MergeResult {
 template <bool ReverseOrder = false>
 __device__ __forceinline__ MergeResult MergeOverflowFromScores(
     const float* __restrict__ row_scores, int local_n, int win_start, int k, int old_count, uint32_t old_cutoff,
-    const uint32_t* __restrict__ src_keys, const int* __restrict__ src_ids, uint32_t* __restrict__ dst_keys,
+    const uint32_t (&old_keys)[8], const int (&old_ids)[8], uint32_t* __restrict__ dst_keys,
     int* __restrict__ dst_ids, unsigned* bins, unsigned* tails, RadixCut& cut) {
   const int tid = threadIdx.x;
   const bool full = (old_count == k);
@@ -498,8 +623,9 @@ __device__ __forceinline__ MergeResult MergeOverflowFromScores(
   for (int shift = 24; shift >= 0 && need; shift -= 8) {
     bins[tid] = 0;
     __syncthreads();
-    for (int i = tid; i < old_count; i += 256) {
-      const unsigned key = src_keys[i];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      const unsigned key = old_keys[b];
       if (key && (key & mask) == pivot) atomicAdd(&bins[255 - ((key >> shift) & 255)], 1u);
     }
     for (int i = tid; i < local_n; i += 256) {
@@ -521,9 +647,10 @@ __device__ __forceinline__ MergeResult MergeOverflowFromScores(
   }
   unsigned greater = 0, equal = 0, local_min = 0xffffffffu;
   auto emit_old = [&] {
-    for (int base = 0; base < old_count; base += 256) {
-      const int i = base + tid;
-      const unsigned key = i < old_count ? src_keys[i] : 0u;
+#pragma unroll 1
+    for (int b = 0; b < 8; ++b) {
+      if (b * 256 >= old_count) break;
+      const unsigned key = old_keys[b];
       const unsigned flags = unsigned(key > pivot) | (unsigned(key && key == pivot) << 16);
       unsigned total;
       const unsigned prior = dsa_detail::exclusive<true>(flags, tails, total);
@@ -531,7 +658,7 @@ __device__ __forceinline__ MergeResult MergeOverflowFromScores(
       if (key > pivot || (key && key == pivot && eq < need)) {
         const unsigned out_idx = greater + (prior & 65535u) + (eq < need ? eq : need);
         dst_keys[out_idx] = key;
-        dst_ids[out_idx] = src_ids[i];
+        dst_ids[out_idx] = old_ids[b];
         local_min = min(local_min, key);
       }
       greater += total & 65535u;
@@ -573,7 +700,7 @@ __device__ __forceinline__ MergeResult MergeOverflowFromScores(
 template <int Words, bool ReverseOrder = false>
 __device__ __forceinline__ MergeResult MergeSmallCandidates(
     const FilteredCand* __restrict__ row_cand, int cand_n, int win_start, int old_count,
-    const uint32_t* __restrict__ src_keys, const int* __restrict__ src_ids, uint32_t* __restrict__ dst_keys,
+    const uint32_t (&old_keys)[8], const int (&old_ids)[8], uint32_t* __restrict__ dst_keys,
     int* __restrict__ dst_ids, unsigned* lid_mask, unsigned* word_off, unsigned* tails) {
   const int tid = threadIdx.x;
   unsigned local_min = 0xffffffffu;
@@ -588,11 +715,14 @@ __device__ __forceinline__ MergeResult MergeSmallCandidates(
   const unsigned new_emitted = PrefixSumMask<Words>(lid_mask, word_off, tails);
   const int new_off = ReverseOrder ? 0 : old_count;
   const int old_off = ReverseOrder ? int(new_emitted) : 0;
-  for (int i = tid; i < old_count; i += 256) {
-    const uint32_t kv = src_keys[i];
-    dst_keys[old_off + i] = kv;
-    dst_ids[old_off + i] = src_ids[i];
-    local_min = min(local_min, kv);
+#pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    const int i = b * 256 + tid;
+    if (i < old_count) {
+      dst_keys[old_off + i] = old_keys[b];
+      dst_ids[old_off + i] = old_ids[b];
+      local_min = min(local_min, old_keys[b]);
+    }
   }
   for (int i = tid; i < cand_n; i += 256) {
     const FilteredCand c = row_cand[i];
@@ -606,11 +736,11 @@ __device__ __forceinline__ MergeResult MergeSmallCandidates(
   return {unsigned(old_count) + new_emitted, local_min};
 }
 
-// Exact radix selection over src_keys[0..old_count) ++ row_cand[0..cand_n), emitting strictly ascending IDs.
+// Exact radix selection over register-resident old_keys ++ row_cand[0..cand_n), emitting strictly ascending IDs.
 template <int Words, bool ReverseOrder = false>
 __device__ __forceinline__ MergeResult MergeRadixCandidates(
     const FilteredCand* __restrict__ row_cand, int cand_n, int win_start, int k, int old_count,
-    const uint32_t* __restrict__ src_keys, const int* __restrict__ src_ids, uint32_t* __restrict__ dst_keys,
+    const uint32_t (&old_keys)[8], const int (&old_ids)[8], uint32_t* __restrict__ dst_keys,
     int* __restrict__ dst_ids, unsigned* bins, unsigned* lid_mask, unsigned* word_off, unsigned* tails,
     RadixCut& cut) {
   const int tid = threadIdx.x;
@@ -618,8 +748,9 @@ __device__ __forceinline__ MergeResult MergeRadixCandidates(
   for (int shift = 24; shift >= 0 && need; shift -= 8) {
     bins[tid] = 0u;
     __syncthreads();
-    for (int i = tid; i < old_count; i += 256) {
-      const unsigned key = src_keys[i];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      const unsigned key = old_keys[b];
       if (key && (key & mask) == pivot) atomicAdd(&bins[255 - ((key >> shift) & 255)], 1u);
     }
     for (int i = tid; i < cand_n; i += 256) {
@@ -641,9 +772,10 @@ __device__ __forceinline__ MergeResult MergeRadixCandidates(
 
   if constexpr (!ReverseOrder) {
     unsigned greater = 0, equal = 0, local_min = 0xffffffffu;
-    for (int base = 0; base < old_count; base += 256) {
-      const int i = base + tid;
-      const unsigned key = i < old_count ? src_keys[i] : 0u;
+#pragma unroll 1
+    for (int b = 0; b < 8; ++b) {
+      if (b * 256 >= old_count) break;
+      const unsigned key = old_keys[b];
       const unsigned flags = unsigned(key > pivot) | (unsigned(key && key == pivot) << 16);
       unsigned total;
       const unsigned prior = dsa_detail::exclusive<true>(flags, tails, total);
@@ -651,7 +783,7 @@ __device__ __forceinline__ MergeResult MergeRadixCandidates(
       if (key > pivot || (key && key == pivot && eq < need)) {
         const unsigned out_idx = greater + (prior & 65535u) + (eq < need ? eq : need);
         dst_keys[out_idx] = key;
-        dst_ids[out_idx] = src_ids[i];
+        dst_ids[out_idx] = old_ids[b];
         local_min = min(local_min, key);
       }
       greater += total & 65535u;
@@ -739,9 +871,10 @@ __device__ __forceinline__ MergeResult MergeRadixCandidates(
     }
     unsigned greater = 0, equal = 0;
     if (new_emitted < unsigned(k)) {
-      for (int base = 0; base < old_count; base += 256) {
-        const int i = base + tid;
-        const unsigned key = i < old_count ? src_keys[i] : 0u;
+#pragma unroll 1
+      for (int b = 0; b < 8; ++b) {
+        if (b * 256 >= old_count) break;
+        const unsigned key = old_keys[b];
         const unsigned flags = unsigned(key > pivot) | (unsigned(key && key == pivot) << 16);
         unsigned total;
         const unsigned prior = dsa_detail::exclusive<true>(flags, tails, total);
@@ -749,7 +882,7 @@ __device__ __forceinline__ MergeResult MergeRadixCandidates(
         if (key > pivot || (key && key == pivot && eq < old_need)) {
           const unsigned out_idx = new_emitted + greater + (prior & 65535u) + (eq < old_need ? eq : old_need);
           dst_keys[out_idx] = key;
-          dst_ids[out_idx] = src_ids[i];
+          dst_ids[out_idx] = old_ids[b];
           local_min = min(local_min, key);
         }
         greater += total & 65535u;
@@ -761,98 +894,129 @@ __device__ __forceinline__ MergeResult MergeRadixCandidates(
   }
 }
 
-// Merge compact filtered candidates for window [win_start, win_end) into running exact top-k.
-// When InlineOverflow is true (16K windows), handles cand_counts[r] > kCandCap inline via win_scores;
-// when false (32K wide windows), skips overflowing rows so MergeOverflowOnly processes two 16K sub-halves.
+// Single-buffer in-place register-resident merge of filtered candidates into running exact top-k.
+// Resets cand_counts[r] = 0u before returning, eliminating per-window hipMemsetAsync launches.
 template <int Words, bool InlineOverflow = true, bool ReverseOrder = false>
 __global__ void __launch_bounds__(256)
     MergeFilteredWindow(const float* __restrict__ win_scores, int win_stride, int win_start, int win_end,
-                        bool last_window, DsaBatch batch, int k, uint32_t* __restrict__ kept_keys_base,
+                        DsaBatch batch, int k, uint32_t* __restrict__ kept_keys_base,
                         int* __restrict__ kept_ids_base, StreamSelectMeta* __restrict__ meta,
-                        const FilteredCand* __restrict__ cand_buf, const uint32_t* __restrict__ cand_counts) {
+                        const FilteredCand* __restrict__ cand_buf, uint32_t* __restrict__ cand_counts) {
   __shared__ unsigned bins[256], tails[8], lid_mask[Words], word_off[Words];
   __shared__ RadixCut cut;
 
   const int tid = threadIdx.x, r = blockIdx.x;
-  const size_t buf_stride = size_t(batch.queries) * size_t(k);
-  int* ids0 = kept_ids_base + size_t(r) * size_t(k);
-  int* ids1 = ids0 + buf_stride;
-  uint32_t* keys0 = kept_keys_base + size_t(r) * size_t(k);
-  uint32_t* keys1 = keys0 + buf_stride;
-
-  const StreamSelectMeta m = meta[r];
-  const int src_buf = m.buf;
   const uint32_t raw_cnt = cand_counts[r];
-  if (raw_cnt == 0u) {
-    if (last_window && src_buf == 1) {
-      for (int i = tid; i < k; i += 256) ids0[i] = ids1[i];
-    }
-    return;
-  }
+  if (raw_cnt == 0u) return;
   if constexpr (!InlineOverflow) {
     if (raw_cnt > unsigned(kCandCap)) return;
   }
 
-  const int dst_buf = src_buf ^ 1;
-  const uint32_t* src_keys = src_buf ? keys1 : keys0;
-  const int* src_ids = src_buf ? ids1 : ids0;
-  uint32_t* dst_keys = dst_buf ? keys1 : keys0;
-  int* dst_ids = dst_buf ? ids1 : ids0;
+  const StreamSelectMeta m = meta[r];
+  uint32_t* dst_keys = kept_keys_base + size_t(r) * size_t(k);
+  int* dst_ids = kept_ids_base + size_t(r) * size_t(k);
+
+  uint32_t old_keys[8];
+  int old_ids[8];
+#pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    const int idx = b * 256 + tid;
+    old_keys[b] = idx < m.count ? dst_keys[idx] : 0u;
+    old_ids[b] = idx < m.count ? dst_ids[idx] : -1;
+  }
 
   MergeResult res{};
   if (InlineOverflow && raw_cnt > unsigned(kCandCap)) {
     const int local_n = min(batch.visible(r), win_end) - win_start;
     const float* row_scores = win_scores + size_t(r) * size_t(win_stride);
-    res = MergeOverflowFromScores<ReverseOrder>(row_scores, local_n, win_start, k, m.count, m.cutoff, src_keys,
-                                                src_ids, dst_keys, dst_ids, bins, tails, cut);
+    res = MergeOverflowFromScores<ReverseOrder>(row_scores, local_n, win_start, k, m.count, m.cutoff, old_keys,
+                                                old_ids, dst_keys, dst_ids, bins, tails, cut);
   } else {
     const int cand_n = int(raw_cnt);
     const FilteredCand* row_cand = cand_buf + size_t(r) * size_t(kCandCap);
     if (m.count + cand_n <= k) {
-      res = MergeSmallCandidates<Words, ReverseOrder>(row_cand, cand_n, win_start, m.count, src_keys, src_ids,
+      res = MergeSmallCandidates<Words, ReverseOrder>(row_cand, cand_n, win_start, m.count, old_keys, old_ids,
                                                       dst_keys, dst_ids, lid_mask, word_off, tails);
     } else {
-      res = MergeRadixCandidates<Words, ReverseOrder>(row_cand, cand_n, win_start, k, m.count, src_keys, src_ids,
+      res = MergeRadixCandidates<Words, ReverseOrder>(row_cand, cand_n, win_start, k, m.count, old_keys, old_ids,
                                                       dst_keys, dst_ids, bins, lid_mask, word_off, tails, cut);
     }
   }
 
   for (int i = int(res.emitted) + tid; i < k; i += 256) dst_ids[i] = -1;
   const unsigned min_key = (res.emitted == unsigned(k)) ? BlockMinU32(res.local_min, tails) : 0u;
-  if (last_window && dst_buf == 1) {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-    __syncthreads();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
-    for (int i = tid; i < k; i += 256) ids0[i] = dst_ids[i];
+  if (!tid) {
+    meta[r] = {min_key, int(res.emitted), 0, 0};
+    cand_counts[r] = 0u;
   }
-  if (!tid) meta[r] = {min_key, int(res.emitted), dst_buf, 0};
+}
+
+inline hipError_t LaunchWindow0Init(const DsaIndexQuery* query, const IndexPanelF16* packed_keys,
+                                    const IndexPanelF16* packed_queries, float* win_scores, int width,
+                                    int win_start, int win_end, DsaBatch batch, int k,
+                                    uint32_t* kept_keys, int* kept_ids, StreamSelectMeta* meta,
+                                    uint32_t* cand_counts, hipStream_t stream) {
+  const int key_tiles = (win_end - win_start + 15) / 16;
+  for (int q_off = 0; q_off < batch.queries; q_off += kWinScoreMaxQueries) {
+    const int sub_q = std::min(kWinScoreMaxQueries, batch.queries - q_off);
+    DsaBatch sub = batch;
+    sub.queries = sub_q;
+    sub.first = batch.first + q_off;
+    const int sub_q_tiles = (sub_q + 3) / 4;
+    const dim3 init_grid((sub_q_tiles + 7) / 8, (key_tiles + kKStripTiles - 1) / kKStripTiles);
+    PanelIndexScoresF16Tiled<true><<<init_grid, 256, 0, stream>>>(
+        query + q_off, packed_keys, packed_queries + q_off / 4, win_scores, sub, win_start, win_end, width);
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    if (win_end - win_start <= 8192) {
+      SelectWindow0Init<8><<<sub_q, 256, 0, stream>>>(
+          win_scores, width, win_start, win_end, sub, k, kept_keys + size_t(q_off) * k,
+          kept_ids + size_t(q_off) * k, meta + q_off, cand_counts + q_off);
+    } else {
+      SelectWindow0Init<16><<<sub_q, 256, 0, stream>>>(
+          win_scores, width, win_start, win_end, sub, k, kept_keys + size_t(q_off) * k,
+          kept_ids + size_t(q_off) * k, meta + q_off, cand_counts + q_off);
+    }
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+  return hipSuccess;
 }
 
 template <bool ReverseOrder>
 inline hipError_t LaunchFilteredStep(const DsaIndexQuery* query, const IndexPanelF16* packed_keys,
                                      const IndexPanelF16* packed_queries, float* win_scores, int width,
-                                     int start, int score_end, bool last_window, DsaBatch batch, int k,
+                                     int start, int score_end, DsaBatch batch, int k,
                                      uint32_t* kept_keys, int* kept_ids, StreamSelectMeta* meta,
                                      FilteredCand* cand_buf, uint32_t* cand_counts, hipStream_t stream) {
   const int queries = (batch.queries + 3) / 4;
   constexpr int tiles = dsa_detail::kQueryTilesF16;
   const int score_keys_tiles = (score_end - start + 15) / 16;
-  const dim3 tiled_grid((queries + 31) / 32, (score_keys_tiles + 1) / 2);
-  const dim3 ov_grid((queries + tiles - 1) / tiles, (score_keys_tiles + 7) / 8);
-  auto status = hipMemsetAsync(cand_counts, 0, size_t(batch.queries) * sizeof(uint32_t), stream);
-  if (status != hipSuccess) return status;
+  const dim3 tiled_grid((queries + 7) / 8, (score_keys_tiles + kKStripTiles - 1) / kKStripTiles);
   PanelIndexScoresF16Filtered<ReverseOrder><<<tiled_grid, 256, 0, stream>>>(
       query, packed_keys, packed_queries, batch, k, start, score_end, meta, cand_buf, cand_counts);
-  status = hipGetLastError();
+  auto status = hipGetLastError();
   if (status != hipSuccess) return status;
-  PanelIndexScoresF16Overflow<<<ov_grid, 256, 0, stream>>>(
-      query, packed_keys, packed_queries, win_scores, batch, start, score_end, width, cand_counts);
-  status = hipGetLastError();
-  if (status != hipSuccess) return status;
-  MergeFilteredWindow<512, true, ReverseOrder><<<batch.queries, 256, 0, stream>>>(
-      win_scores, width, start, score_end, last_window, batch, k, kept_keys, kept_ids, meta,
-      cand_buf, cand_counts);
-  return hipGetLastError();
+  for (int q_off = 0; q_off < batch.queries; q_off += kWinScoreMaxQueries) {
+    const int sub_q = std::min(kWinScoreMaxQueries, batch.queries - q_off);
+    DsaBatch sub = batch;
+    sub.queries = sub_q;
+    sub.first = batch.first + q_off;
+    const int sub_q_tiles = (sub_q + 3) / 4;
+    const dim3 ov_grid((sub_q_tiles + tiles - 1) / tiles, (score_keys_tiles + 7) / 8);
+    PanelIndexScoresF16Overflow<<<ov_grid, 256, 0, stream>>>(
+        query + q_off, packed_keys, packed_queries + q_off / 4, win_scores, sub, start, score_end, width,
+        cand_counts + q_off);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    MergeFilteredWindow<512, true, ReverseOrder><<<sub_q, 256, 0, stream>>>(
+        win_scores, width, start, score_end, sub, k, kept_keys + size_t(q_off) * k,
+        kept_ids + size_t(q_off) * k, meta + q_off, cand_buf + size_t(q_off) * kCandCap,
+        cand_counts + q_off);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+  return hipSuccess;
 }
 
 }  // namespace detail
@@ -886,10 +1050,11 @@ inline hipError_t LaunchPanelSelectFilteredF16(const DsaIndexQuery* query, const
                                        select_scratch_bytes, out_ids, stream, key_window, retained);
   }
 
+  const int win_q = std::min(batch.queries, kWinScoreMaxQueries);
   auto* win_scores = static_cast<float*>(select_scratch);
-  const size_t scores_floats = size_t(batch.queries) * size_t(width);
+  const size_t scores_floats = size_t(win_q) * size_t(width);
   auto* kept_keys = reinterpret_cast<uint32_t*>(win_scores + scores_floats);
-  const size_t kept_count = 2 * size_t(batch.queries) * size_t(k);
+  const size_t kept_count = size_t(batch.queries) * size_t(k);
   auto* kept_ids = reinterpret_cast<int*>(kept_keys + kept_count);
   auto* meta = reinterpret_cast<StreamSelectMeta*>(kept_ids + kept_count);
   auto* cand_buf = reinterpret_cast<FilteredCand*>(meta + batch.queries);
@@ -905,8 +1070,8 @@ inline hipError_t LaunchPanelSelectFilteredF16(const DsaIndexQuery* query, const
   const int loop_end = std::max(scan_end, pack_limit);
 
   if (scan_end <= 0) {
-    dsa_detail::select_window_merge<<<batch.queries, 256, 0, stream>>>(
-        win_scores, width, 0, 0, true, batch, k, kept_keys, kept_ids, meta);
+    detail::SelectWindow0Init<8><<<batch.queries, 256, 0, stream>>>(
+        win_scores, width, 0, 0, batch, k, kept_keys, kept_ids, meta, cand_counts);
     const auto status = hipGetLastError();
     if (status != hipSuccess || pack_limit <= 0) return status;
   }
@@ -937,37 +1102,24 @@ inline hipError_t LaunchPanelSelectFilteredF16(const DsaIndexQuery* query, const
     int init_start = ((std::max(1, vis0) - 1) / width) * width;
     if (init_start > 0 && (vis0 - init_start) < k) init_start -= width;
     const int init_end = std::min(init_start + width, scan_end);
-    const int init_tiles = (init_end - init_start + 15) / 16;
-    const dim3 init_grid((queries + 31) / 32, (init_tiles + 1) / 2);
-    detail::PanelIndexScoresF16Tiled<true><<<init_grid, 256, 0, stream>>>(
-        query, retained + init_start / 16, packed_queries, win_scores, batch, init_start, init_end, width);
-    auto status = hipGetLastError();
-    if (status != hipSuccess) return status;
-    if (init_end - init_start <= 8192) {
-      detail::SelectWindow0Init<8><<<batch.queries, 256, 0, stream>>>(
-          win_scores, width, init_start, init_end, batch, k, kept_keys, kept_ids, meta);
-    } else {
-      detail::SelectWindow0Init<16><<<batch.queries, 256, 0, stream>>>(
-          win_scores, width, init_start, init_end, batch, k, kept_keys, kept_ids, meta);
-    }
-    status = hipGetLastError();
+    auto status = detail::LaunchWindow0Init(
+        query, retained + init_start / 16, packed_queries, win_scores, width, init_start, init_end,
+        batch, k, kept_keys, kept_ids, meta, cand_counts, stream);
     if (status != hipSuccess) return status;
 
     // 1. Any trailing windows strictly above init_end (forward order, IDs > init_end).
     for (int s = init_end; s < scan_end; s += width) {
       const int e = std::min(s + width, scan_end);
-      const bool last_win = (init_start == 0) && (e >= scan_end);
       status = detail::LaunchFilteredStep<false>(
-          query, retained + s / 16, packed_queries, win_scores, width, s, e, last_win,
+          query, retained + s / 16, packed_queries, win_scores, width, s, e,
           batch, k, kept_keys, kept_ids, meta, cand_buf, cand_counts, stream);
       if (status != hipSuccess) return status;
     }
     // 2. Older 16K windows strictly below init_start (reverse order; stays well below kCandCap=4096).
     for (int e = init_start; e > 0;) {
       const int s = std::max(0, e - width);
-      const bool last_win = (s == 0);
       status = detail::LaunchFilteredStep<true>(
-          query, retained + s / 16, packed_queries, win_scores, width, s, e, last_win,
+          query, retained + s / 16, packed_queries, win_scores, width, s, e,
           batch, k, kept_keys, kept_ids, meta, cand_buf, cand_counts, stream);
       if (status != hipSuccess) return status;
       e = s;
@@ -999,27 +1151,14 @@ inline hipError_t LaunchPanelSelectFilteredF16(const DsaIndexQuery* query, const
     }
     if (!score_win) continue;
 
-    const int score_keys_tiles = (score_end - start + 15) / 16;
-    const dim3 tiled_grid((queries + 31) / 32, (score_keys_tiles + 1) / 2);
-    const bool last_window = (score_end >= scan_end);
-
     if (start == 0) {
-      detail::PanelIndexScoresF16Tiled<true><<<tiled_grid, 256, 0, stream>>>(
-          query, packed_keys, packed_queries, win_scores, batch, start, score_end, width);
-      auto status = hipGetLastError();
-      if (status != hipSuccess) return status;
-      if (score_end <= 8192) {
-        detail::SelectWindow0Init<8><<<batch.queries, 256, 0, stream>>>(
-            win_scores, width, start, score_end, batch, k, kept_keys, kept_ids, meta);
-      } else {
-        detail::SelectWindow0Init<16><<<batch.queries, 256, 0, stream>>>(
-            win_scores, width, start, score_end, batch, k, kept_keys, kept_ids, meta);
-      }
-      status = hipGetLastError();
+      const auto status = detail::LaunchWindow0Init(
+          query, packed_keys, packed_queries, win_scores, width, start, score_end,
+          batch, k, kept_keys, kept_ids, meta, cand_counts, stream);
       if (status != hipSuccess) return status;
     } else {
       const auto status = detail::LaunchFilteredStep<false>(
-          query, packed_keys, packed_queries, win_scores, width, start, score_end, last_window,
+          query, packed_keys, packed_queries, win_scores, width, start, score_end,
           batch, k, kept_keys, kept_ids, meta, cand_buf, cand_counts, stream);
       if (status != hipSuccess) return status;
     }
@@ -1027,7 +1166,7 @@ inline hipError_t LaunchPanelSelectFilteredF16(const DsaIndexQuery* query, const
   return hipSuccess;
 }
 
-// Drop-in 128 Q x 32 K tiled replacement for native_select::LaunchCausalScores (context <= 16K).
+// Drop-in Q-stationary 32 Q x 256 K tiled replacement for native_select::LaunchCausalScores (context <= 16K).
 inline hipError_t LaunchCausalScoresTiled(const DsaIndexQuery* query, const DsaIndexPage* pages, float* scores,
                                           DsaBatch batch, IndexPanelF16* panels, bool pack_keys,
                                           hipStream_t stream) {
@@ -1042,7 +1181,7 @@ inline hipError_t LaunchCausalScoresTiled(const DsaIndexQuery* query, const DsaI
   if (status != hipSuccess) return status;
   const DsaBatch seen = native_select::CausalBatch(batch);
   const int seen_tiles = (seen.context + 15) / 16;
-  const dim3 grid((query_tiles + 31) / 32, (seen_tiles + 1) / 2);
+  const dim3 grid((query_tiles + 7) / 8, (seen_tiles + kKStripTiles - 1) / kKStripTiles);
   detail::PanelIndexScoresF16Tiled<false><<<grid, 256, 0, stream>>>(
       query, panels, packed_queries, scores, seen, 0, seen.context);
   return hipGetLastError();

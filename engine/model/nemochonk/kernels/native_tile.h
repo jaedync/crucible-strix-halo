@@ -12,10 +12,12 @@
 namespace crucible::nemochonk::kernels::native_tile {
 
 enum class Out {
-  kFloat,      // Row-major FP32.
-  kRounded,    // Row-major FP32 that holds BF16 values.
-  kBf16,       // Row-major BF16.
-  kAttention,  // Q, K and V rows of a stacked projection, as FP32 that holds BF16 values.
+  kFloat,           // Row-major FP32.
+  kRounded,         // Row-major FP32 that holds BF16 values.
+  kBf16,            // Row-major BF16.
+  kAttention,       // Q, K and V rows of a stacked projection, as FP32 that holds BF16 values.
+  kActivatedPanel,  // Transposed 128-row MX-prepared BF16 panel after dense activation (W1 -> W2).
+  kDownGate,        // Stacked MoE down (768) + gate (512) projections, as unrounded FP32.
 };
 
 // The order of the workgroups decides what they share in the L2 cache. About 60 run at a time, and they
@@ -55,7 +57,8 @@ __device__ __forceinline__ linear::Short16 JoinShift(const U32x4 (&plane)[4][128
 template <Out Kind, bool Partial, class Output>
 static __global__ void __launch_bounds__(256)
     TileProduct(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, Output* __restrict__ y, int n,
-                int k, int rows, float* key, float* value, Cluster order) {
+                int k, int rows, float* key, float* value, Cluster order,
+                const uint16_t* activation = nullptr) {
   using namespace linear;
   constexpr int Rows = 256, group = 2;
   __shared__ U32x4 a[2][4][128], b[4][128];
@@ -103,12 +106,36 @@ static __global__ void __launch_bounds__(256)
     }
   }
   const int first = ry * Rows + r0;  // The first of the 64 rows of this wave.
+  if constexpr (Kind == Out::kActivatedPanel) {
+    static_assert(std::is_same_v<Output, uint16_t>);
+    // W2 consumes complete 128-row transposed panels. Skip an unused upper 128-row panel on partial strips.
+    if (!Partial || (first & ~127) < g64::PanelRows(rows)) {
+      const size_t panel_base = size_t(first >> 7) * 128u * size_t(n);
+      const size_t r_base = size_t(first & 127);
+#pragma unroll
+      for (int h = 0; h < 4; h += 2) {
+        const size_t col = size_t(cx) * 128u + size_t(c0) + size_t(h) * 16u;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+          const size_t r = r_base + size_t(2 * i + (lane >> 4));
+          const size_t off = panel_base + ((col / 8u) * 128u + r) * 8u + (col % 8u);
+          StoreActivated<16 * 128>(y + off, acc[i / 8][h][i % 8], acc[i / 8][h + 1][i % 8], activation);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    }
+    return;
+  }
   Output* dst = y + cx * 128;
   int pitch = n;
   if constexpr (Kind == Out::kAttention) {
     constexpr int query = 4096 / 128, narrow = 256 / 128;
     pitch = cx < query ? 4096 : 256;
     if (cx >= query) dst = (cx < query + narrow ? key : value) + (cx - query) % narrow * 128;
+  } else if constexpr (Kind == Out::kDownGate) {
+    constexpr int down_tiles = 768 / 128;
+    pitch = cx < down_tiles ? 768 : 512;
+    if (cx >= down_tiles) dst = key + (cx - down_tiles) * 128;
   }
 #pragma unroll
   for (int i = 0; i < 32; ++i) {
@@ -119,7 +146,7 @@ static __global__ void __launch_bounds__(256)
       const float v = acc[i / 8][h][i % 8];
       auto& out = dst[size_t(r) * pitch + c0 + h * 16];
       if constexpr (Kind == Out::kBf16) out = format::Bfloat(v);
-      else out = Kind == Out::kFloat ? v : format::Expand(format::Bfloat(v));
+      else out = (Kind == Out::kFloat || Kind == Out::kDownGate) ? v : format::Expand(format::Bfloat(v));
     }
   }
 }
@@ -127,13 +154,13 @@ static __global__ void __launch_bounds__(256)
 template <Out Kind, class Output>
 inline hipError_t Launch(const uint16_t* x, const uint16_t* w, Output* y, int n, int k, int rows,
                          float* key = nullptr, float* value = nullptr,
-                         Cluster order = {}) {
+                         Cluster order = {}, const uint16_t* activation = nullptr) {
   if (rows <= 0 || n <= 0 || n % 128 || k <= 0 || k % 32 || !x || !w || !y) return hipErrorInvalidValue;
   const int blocks = (rows + 255) / 256 * (n / 128);
   if (rows % 512 == 0)
-    TileProduct<Kind, false><<<blocks, 256>>>(x, w, y, n, k, 0, key, value, order);
+    TileProduct<Kind, false><<<blocks, 256>>>(x, w, y, n, k, 0, key, value, order, activation);
   else
-    TileProduct<Kind, true><<<blocks, 256>>>(x, w, y, n, k, rows, key, value, order);
+    TileProduct<Kind, true><<<blocks, 256>>>(x, w, y, n, k, rows, key, value, order, activation);
   return hipGetLastError();
 }
 
@@ -148,11 +175,27 @@ inline hipError_t MultiplyBf16(const uint16_t* packed, const uint16_t* tile, uin
   return Launch<Out::kBf16>(packed, tile, y, n, k, rows);
 }
 
+// Dense and shared W1 -> packed MX-prepared BF16 intermediate for W2.
+inline hipError_t MultiplyActivatedPanel(const uint16_t* packed, const uint16_t* tile, uint16_t* mid,
+                                         int n, int k, int rows, const uint16_t* activation) {
+  if (rows <= 0 || n <= 0 || n % 128 || k <= 0 || k % 32 || !packed || !tile || !mid || !activation)
+    return hipErrorInvalidValue;
+  if (rows < 256) return g64::MultiplyTiles<128, true>(packed, tile, mid, n, k, rows, activation);
+  return Launch<Out::kActivatedPanel>(packed, tile, mid, n, k, rows, nullptr, nullptr, {}, activation);
+}
+
 // Q, K and V share the packed input: one grid of 36 column tiles.
 inline hipError_t MultiplyAttention(const uint16_t* packed, const uint16_t* tile, float* q, float* key,
                                     float* value, int rows) {
   if (!key || !value) return hipErrorInvalidValue;
   return Launch<Out::kAttention>(packed, tile, q, 4608, 3072, rows, key, value);
+}
+
+// MoE down (768) and gate (512) share the packed shortcut input: one grid of 10 column tiles.
+inline hipError_t MultiplyDownGate(const uint16_t* packed, const uint16_t* tile, float* down,
+                                   float* routing, int rows) {
+  if (!down || !routing) return hipErrorInvalidValue;
+  return Launch<Out::kDownGate>(packed, tile, down, 1280, 3072, rows, routing);
 }
 
 }  // namespace crucible::nemochonk::kernels::native_tile

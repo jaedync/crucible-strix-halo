@@ -376,8 +376,39 @@ void CheckNativeMixtureDownQ8() {
     Poison(out);
     NK_CHECK(g64::ProjectGate<false>(down, packed.ptr, out.ptr, rows));
     CheckBitwiseWithCanary(out, ref_host, size_t(rows) * n, "NativeMixtureDownQ8");
+    Poison(out);
+    NK_CHECK(np::ExpandQ8Panel(down, tile.ptr));
+    NK_CHECK(native_tile::Launch<native_tile::Out::kFloat>(packed.ptr, tile.ptr, out.ptr, n, k, rows));
+    CheckBitwiseWithCanary(out, ref_host, size_t(rows) * n, "ExpandQ8Panel+NativeTile");
   }
-  std::printf("PASS Q8_G64 panel Mixture down_proj (768x3072) ProjectGate bitwise rows=128..513\n");
+  std::printf("PASS Q8_G64 panel Mixture down_proj (768x3072) ProjectGate & ExpandQ8Panel bitwise rows=128..513\n");
+}
+
+void CheckExpandLowCoalesced() {
+  constexpr int n = 256, k = 1536;
+  std::mt19937 rng(4561536u);
+  std::vector<uint16_t> w_host(size_t(n) * k);
+  for (uint16_t& v : w_host) v = format::Bfloat((int(rng() % 2049) - 1024) * 0x1p-11f);
+  Buffer<uint16_t> dw(w_host), dscales(size_t(n) * k / 32);
+  Buffer<uint16_t> ref_tile(size_t(n) * k), got_tile(size_t(n) * k + 128);
+  for (int bits : {4, 5, 6}) {
+    const size_t val_bytes = size_t(n) * k / 2 + (bits == 4 ? 0 : size_t(n) * k * size_t(bits - 4) / 8);
+    Buffer<uint8_t> dvals(val_bytes);
+    Buffer<int> bad(std::vector<int>{0});
+    g64::Matrix m{dvals.ptr, dscales.ptr, n, k, false, bits};
+    uint8_t* extra = bits > 4 ? (dvals.ptr + size_t(n) * k / 2) : nullptr;
+    NK_CHECK(g64::PackLow(dw.ptr, m, bad.ptr, extra));
+    assert(bad.Get()[0] == 0);
+    const int grid = n * k / 4096;
+    if (bits == 4) g64::ExpandTile<4><<<grid, 256>>>({m}, ref_tile.ptr, k);
+    else if (bits == 5) g64::ExpandTile<5><<<grid, 256>>>({m}, ref_tile.ptr, k);
+    else g64::ExpandTile<6><<<grid, 256>>>({m}, ref_tile.ptr, k);
+    NK_CHECK(hipGetLastError());
+    Poison(got_tile);
+    NK_CHECK(g64::Expand(m, got_tile.ptr));
+    CheckBitwiseWithCanary(got_tile, ref_tile.Get(), size_t(n) * k, "ExpandTileCoalesced");
+  }
+  std::printf("PASS Q4/Q5/Q6 ExpandTileCoalesced bitwise parity with ExpandTile\n");
 }
 
 template <unsigned K>
@@ -481,6 +512,7 @@ int main() {
   CheckHuffmanSpecialBits();
   CheckHuffmanBrief();
   CheckNativeMixtureDownQ8();
+  CheckExpandLowCoalesced();
   // All NemoChonk MXFP8 shapes (unstriped & striped K=4096).
   for (auto [n, k, striped] : {std::tuple{256, 3072, false}, std::tuple{512, 3072, false},
                                std::tuple{4096, 3072, false}, std::tuple{12288, 3072, false},

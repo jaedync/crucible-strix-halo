@@ -692,6 +692,16 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
           native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
           HIP_OK((np::ProjectHuffmanTiles<3072, true>(w.ik.lossless, ik_in, a_->ik, m, 128, Tiles(), true)));
         }
+      } else if (m >= 4096 && w.ik.q8.bits == 8 && w.ik.q8.panel && w.ik.q8.k == kWidth) {
+        {
+          native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
+          HIP_OK(np::ExpandQ8Panel(w.ik.q8, Tiles()));
+        }
+        {
+          native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
+          HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kRounded>(
+              ik_in, Tiles(), a_->ik, 128, kWidth, m)));
+        }
       } else {
         native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
         HIP_OK(kernels::g64::ProjectGate<true>(w.ik.q8, ik_in, a_->ik, m));
@@ -779,11 +789,13 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
     }
   }
 
+  const bool native_attend = !exact_ && prefill_ && layer != kDsa && !fork_.Branched();
+  const bool dsa_panel =
+      native_attend && use_mx8 && final_rows::UseNativePanelPath(m, native_prefill_.mx8_tile_min);
   const bool overlap_wo = use_mx8 && m >= native_prefill_.mx8_tile_min &&
-                          m <= Workspace::P::kAttnFp32Chunk &&
                           ((native_prefill_.overlap_mask & 2u) != 0) && !prof;
   uint16_t* wo_tile = Tiles() + native_prefill_detail::kDsaWoTileOffset;
-  if (overlap_wo) {
+  if (!dsa_panel && overlap_wo && m <= Workspace::P::kAttnFp32Chunk) {
     sidecar_.Run(
         [&](hipStream_t s) { HIP_OK(np::ExpandMx8(w.out.mx, wo_tile, s)); },
         [&] {
@@ -802,27 +814,33 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
     return;
   }
 
-  const bool native_attend = !exact_ && prefill_ && layer != kDsa && !fork_.Branched();
-  const bool dsa_panel =
-      native_attend && use_mx8 && final_rows::UseNativePanelPath(m, native_prefill_.mx8_tile_min);
   const int att_step = dsa_panel ? m
                                  : (use_mx8 ? Workspace::P::kAttnFp32Chunk : Workspace::P::kAttnFallbackChunk);
+  const bool overlap_panel_wo = dsa_panel && overlap_wo;
+  uint16_t* const panel_wo_tile = overlap_panel_wo ? wo_tile : Tiles();
   for (int base = 0; base < m; base += att_step) {
     const int step = std::min(att_step, m - base);
     {
       native_prefill_detail::EventTimer tm(prof ? &prof->dsa_attend_ms : nullptr);
-      if (native_attend) {
-        slot_->kv[layer].AttendNative(&a_->gpu.attention, a_->q + size_t(base) * 4096, a_->k + size_t(base) * 256,
-                                      a_->v + size_t(base) * 256, a_->iq + size_t(base) * 512,
-                                      a_->ik + size_t(base) * 128, a_->iw + size_t(base) * 4,
-                                      a_->heads, dsa_panel ? reinterpret_cast<uint16_t*>(a_->heads) : nullptr,
-                                      pos + base, step, Tiles(), 512);
+      auto run_attend = [&] {
+        if (native_attend) {
+          slot_->kv[layer].AttendNative(&a_->gpu.attention, a_->q + size_t(base) * 4096, a_->k + size_t(base) * 256,
+                                        a_->v + size_t(base) * 256, a_->iq + size_t(base) * 512,
+                                        a_->ik + size_t(base) * 128, a_->iw + size_t(base) * 4,
+                                        a_->heads, dsa_panel ? reinterpret_cast<uint16_t*>(a_->heads) : nullptr,
+                                        pos + base, step, Tiles(), 512);
+        } else {
+          slot_->kv[layer].Attend(&a_->gpu.attention, a_->q + size_t(base) * 4096, a_->k + size_t(base) * 256,
+                                  a_->v + size_t(base) * 256, a_->iq + size_t(base) * 512,
+                                  a_->ik + size_t(base) * 128, a_->iw + size_t(base) * 4, a_->heads,
+                                  pos + base, step, layer == kDsa, exact_, prefill_, Tiles(),
+                                  layer == kDsa ? draft_fork_ : fork_);
+        }
+      };
+      if (overlap_panel_wo) {
+        sidecar_.Run([&](hipStream_t s) { HIP_OK(np::ExpandMx8(w.out.mx, panel_wo_tile, s)); }, run_attend);
       } else {
-        slot_->kv[layer].Attend(&a_->gpu.attention, a_->q + size_t(base) * 4096, a_->k + size_t(base) * 256,
-                                a_->v + size_t(base) * 256, a_->iq + size_t(base) * 512,
-                                a_->ik + size_t(base) * 128, a_->iw + size_t(base) * 4, a_->heads,
-                                pos + base, step, layer == kDsa, exact_, prefill_, Tiles(),
-                                layer == kDsa ? draft_fork_ : fork_);
+        run_attend();
       }
     }
     if (use_mx8) {
@@ -832,20 +850,21 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
           native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
           HIP_OK((kernels::g64::PackInput<4096, true>(a_->heads, packed, step)));
         }
-        {
+        if (!overlap_panel_wo) {
           native_prefill_detail::EventTimer tm(prof ? &prof->expand_mx8_ms : nullptr);
-          HIP_OK(np::ExpandMx8(w.out.mx, Tiles()));
+          HIP_OK(np::ExpandMx8(w.out.mx, panel_wo_tile));
         }
         {
           native_prefill_detail::EventTimer tm(prof ? &prof->tile_dsa_ms : nullptr);
           if (out_fmt) {
             HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kBf16>(
-                heads_packed, Tiles(), native_prefill_detail::MixerUpdate(a_->update, m) + size_t(base) * kWidth,
+                heads_packed, panel_wo_tile,
+                native_prefill_detail::MixerUpdate(a_->update, m) + size_t(base) * kWidth,
                 w.out.mx.n, w.out.mx.k, step)));
             *out_fmt = nw::BufFormat::kBf16;
           } else {
             HIP_OK((kernels::native_tile::Launch<kernels::native_tile::Out::kRounded>(
-                heads_packed, Tiles(), a_->update + size_t(base) * kWidth, w.out.mx.n, w.out.mx.k, step)));
+                heads_packed, panel_wo_tile, a_->update + size_t(base) * kWidth, w.out.mx.n, w.out.mx.k, step)));
           }
         }
       } else if (step > 8 && kernels::brief::DenseFits(step, 4096)) {
@@ -890,8 +909,8 @@ inline void Network::NativeDense(const DenseWeights& w, int m, bool w1_pre, uint
       }
       {
         native_prefill_detail::EventTimer tm(&prof->tile_dense_ms);
-        HIP_OK((kernels::g64::MultiplyTiles<128, true>(x_panel, tile1, mid, w.w1.mx.n, w.w1.mx.k, m,
-                                                       a_->gpu.dense_activation)));
+        HIP_OK(kernels::native_tile::MultiplyActivatedPanel(x_panel, tile1, mid, w.w1.mx.n, w.w1.mx.k, m,
+                                                            a_->gpu.dense_activation));
       }
       if (!w2_pre) {
         native_prefill_detail::EventTimer tm(&prof->expand_mx8_ms);
@@ -994,9 +1013,22 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
       native_prefill_detail::EventTimer tm(prof ? &prof->pack_input_ms : nullptr);
       HIP_OK(kernels::g64::PackInput<kWidth>(a_->shortcut, packed, m));
     }
-    native_prefill_detail::EventTimer tm(prof ? &prof->tile_moe_wrap_ms : nullptr);
-    HIP_OK(kernels::g64::ProjectGate<false>(w.down.q8, packed, a_->down, m));
-    HIP_OK(kernels::g64::ProjectGate<false>(w.gate.q8, packed, a_->routing, m));
+    if (m >= 512 && w.down.q8.bits == 8 && w.down.q8.panel && w.down.q8.k == kWidth &&
+        w.gate.q8.bits == 8 && w.gate.q8.panel && w.gate.q8.k == kWidth) {
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->expand_huff_ms : nullptr);
+        HIP_OK(np::ExpandQ8Panel(w.down.q8, Tiles()));
+        HIP_OK(np::ExpandQ8Panel(w.gate.q8, Tiles() + size_t(kLatent) * kWidth));
+      }
+      {
+        native_prefill_detail::EventTimer tm(prof ? &prof->tile_moe_wrap_ms : nullptr);
+        HIP_OK(kernels::native_tile::MultiplyDownGate(packed, Tiles(), a_->down, a_->routing, m));
+      }
+    } else {
+      native_prefill_detail::EventTimer tm(prof ? &prof->tile_moe_wrap_ms : nullptr);
+      HIP_OK(kernels::g64::ProjectGate<false>(w.down.q8, packed, a_->down, m));
+      HIP_OK(kernels::g64::ProjectGate<false>(w.gate.q8, packed, a_->routing, m));
+    }
   } else {
     Bf(a_->routing, a_->shortcut, w.gate, m, kExperts, kWidth, false);
     Bf(a_->down, a_->shortcut, w.down, m, kLatent, kWidth, false);

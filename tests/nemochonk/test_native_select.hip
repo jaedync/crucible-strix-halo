@@ -197,19 +197,21 @@ bool CheckFilteredStreamCase(int queries, int context, int first, StreamCase kin
   const size_t panel_count = k::dsa_panel_scratch_panels(context, queries, win);
   Buffer<k::dsa_detail::IndexPanelF16> d_panels(panel_count);
   Buffer<k::dsa_detail::IndexPanelF16> d_retained(size_t(k::dsa_detail::kRetainedKeysF16 / 16));
-  const size_t scratch_bytes = nss::FilteredStreamScratchBytes(queries, k::kDsaTopK, win);
-  Buffer<uint8_t> d_ref_scratch(scratch_bytes), d_cand_scratch(scratch_bytes);
-  NK_CHECK(hipMemset(d_ref_scratch.ptr, 0, scratch_bytes));
-  NK_CHECK(hipMemset(d_cand_scratch.ptr, 0, scratch_bytes));
+  const size_t cand_scratch_bytes = nss::FilteredStreamScratchBytes(queries, k::kDsaTopK, win);
+  const size_t ref_scratch_bytes =
+      std::max(cand_scratch_bytes, k::dsa_detail::dsa_stream_select_bytes(queries, k::kDsaTopK, win));
+  Buffer<uint8_t> d_ref_scratch(ref_scratch_bytes), d_cand_scratch(cand_scratch_bytes);
+  NK_CHECK(hipMemset(d_ref_scratch.ptr, 0, ref_scratch_bytes));
+  NK_CHECK(hipMemset(d_cand_scratch.ptr, 0, cand_scratch_bytes));
 
   const k::DsaBatch batch{queries, context, first};
   int* ref_ids_ptr = nullptr;
   int* cand_ids_ptr = nullptr;
   NK_CHECK(k::launch_dsa_panel_select_f16(d_queries.ptr, d_pages.ptr, batch, k::kDsaTopK, d_panels.ptr, true,
-                                          d_ref_scratch.ptr, scratch_bytes, &ref_ids_ptr, nullptr, win,
+                                          d_ref_scratch.ptr, ref_scratch_bytes, &ref_ids_ptr, nullptr, win,
                                           d_retained.ptr));
   NK_CHECK(nss::LaunchPanelSelectFilteredF16(d_queries.ptr, d_pages.ptr, batch, k::kDsaTopK, d_panels.ptr, true,
-                                             d_cand_scratch.ptr, scratch_bytes, &cand_ids_ptr, nullptr, win,
+                                             d_cand_scratch.ptr, cand_scratch_bytes, &cand_ids_ptr, nullptr, win,
                                              d_retained.ptr));
   NK_CHECK(hipDeviceSynchronize());
 
@@ -231,12 +233,12 @@ bool CheckFilteredStreamCase(int queries, int context, int first, StreamCase kin
   if (bench) {
     const double old_ms = MedianMs([&] {
       NK_CHECK(k::launch_dsa_panel_select_f16(d_queries.ptr, d_pages.ptr, batch, k::kDsaTopK, d_panels.ptr, false,
-                                              d_ref_scratch.ptr, scratch_bytes, &ref_ids_ptr, nullptr, win,
+                                              d_ref_scratch.ptr, ref_scratch_bytes, &ref_ids_ptr, nullptr, win,
                                               d_retained.ptr));
     });
     const double new_ms = MedianMs([&] {
       NK_CHECK(nss::LaunchPanelSelectFilteredF16(d_queries.ptr, d_pages.ptr, batch, k::kDsaTopK, d_panels.ptr, false,
-                                                 d_cand_scratch.ptr, scratch_bytes, &cand_ids_ptr, nullptr, win,
+                                                 d_cand_scratch.ptr, cand_scratch_bytes, &cand_ids_ptr, nullptr, win,
                                                  d_retained.ptr));
     });
     std::printf("  BENCH ctx=%d q=%d stock_stream=%.3f ms filtered_stream=%.3f ms (%+.1f%%)\n",
@@ -336,6 +338,11 @@ int main(int argc, char** argv) {
   ok &= CheckFilteredStreamCase(512, 32768, 32256, StreamCase::kRandom, bench);
   ok &= CheckFilteredStreamCase(512, 65536, 65024, StreamCase::kRandom, bench);
   ok &= CheckFilteredStreamCase(512, 131072, 130560, StreamCase::kRandom, bench);
+  ok &= CheckFilteredStreamCase(1024, 32768, 31744, StreamCase::kRandom, bench);
+  ok &= CheckFilteredStreamCase(1024, 131072, 130048, StreamCase::kRandom, bench);
+  ok &= CheckFilteredStreamCase(700, 65536, 64836, StreamCase::kHeavyTies);
+  ok &= CheckFilteredStreamCase(700, 49152, 48452, StreamCase::kForceOverflow);
+  ok &= CheckFilteredStreamCase(700, 49152, 48452, StreamCase::kForceOverflowReverse);
   ok &= CheckFilteredStreamCase(129, 98304, 98175, StreamCase::kForceOverflow);
   ok &= CheckFilteredStreamCase(129, 98304, 98175, StreamCase::kForceOverflowReverse);
   std::printf(ok ? "ALL SELECT CHECKS PASSED\n" : "SELECT CHECKS FAILED\n");
