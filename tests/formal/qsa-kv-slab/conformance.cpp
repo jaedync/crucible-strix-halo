@@ -114,6 +114,16 @@ std::string FormatIntList(const std::vector<int32_t>& xs) {
   return os.str();
 }
 
+// The checkpoint store in the order of last use: id, position, the id that it links to, and the saves since its last use.
+std::string FormatCheckpoints(const QsaUnifiedKvController& ctrl) {
+  std::ostringstream os;
+  for (const uint64_t cid : ctrl.ckpt_lru_) {
+    const auto& entry = ctrl.ckpt_store_.at(cid);
+    os << (os.tellp() ? "," : "") << cid << ':' << entry.token_pos << ':' << entry.before << ':' << ctrl.ckpt_saves_ - entry.last_use;
+  }
+  return os.tellp() ? os.str() : "-";
+}
+
 struct CkptBlob {
   size_t token_pos = 0;
   int branch = -1;
@@ -395,10 +405,10 @@ void CheckStateMatchesModel(QsaUnifiedKvController& ctrl, FoldingQsaKvSlab& slab
   uint32_t exp_alloc_segs = 0;
   int exp_retiring = -1;
   uint32_t exp_free = 0, exp_active = 0, exp_cold = 0, exp_spilling = 0;
-  size_t exp_ckpt = 0;
+  std::string exp_ckpts;
   int exp_ceiling = 0;
   exp_stream >> exp_alloc_segs >> exp_retiring >> exp_free >> exp_active >> exp_cold >> exp_spilling
-      >> exp_ckpt >> exp_ceiling;
+      >> exp_ckpts >> exp_ceiling;
 
   const auto counts = ctrl.Pool().Counts();
   ExpectEq("allocSegs", exp_alloc_segs, ctrl.Pool().AllocatedSegments());
@@ -407,7 +417,8 @@ void CheckStateMatchesModel(QsaUnifiedKvController& ctrl, FoldingQsaKvSlab& slab
   ExpectEq("activePages", exp_active, counts.active_unique_pages);
   ExpectEq("coldPages", exp_cold, counts.cold_cached_pages);
   ExpectEq("spillingPages", exp_spilling, counts.spilling_pages);
-  ExpectEq("ckptStoreSize", exp_ckpt, ctrl.ckpt_store_.size());
+  ExpectEq("checkpoints", exp_ckpts, FormatCheckpoints(ctrl));
+  ExpectEq("ckptStoreSize", ctrl.ckpt_lru_.size(), ctrl.ckpt_store_.size());
 
   for (int s = 0; s < num_slots; ++s) {
     int exp_act = 0;

@@ -1,8 +1,8 @@
 // Model of the Qwen4 paged KV pool: page tables, reference counts, prefix sharing, eviction, segments, recurrent
 // checkpoints, and the ring and fold rules of the recurrent state that a checkpoint saves.
 //
-// The model follows commit d0c65b3 with the fixes that came with this record (the FIX_ constants that are true). The line
-// numbers are the ones of d0c65b3. Use the function names to find the code of now.
+// The model follows commit e031e31 with the fix CK1 that came with this version (the FIX_ constants that are true). The line
+// numbers are the ones of that code. Use the function names to find the code of now.
 //
 //   engine/runtime/qwen4_kv_pool.h             QsaUnifiedKvController: each public step of a slot, the checkpoint store
 //   engine/runtime/kv_page_pool.h              KvPagePool: leases, prefix tree, eviction, relocation
@@ -18,10 +18,12 @@ module qsaKvSlab {
   // ---- Config selector and bounds (override via fv.json replacements) ----
   pure val CONFIG = "joint"         // "joint" | "ring" | "pool" | "prefill-finish" | "lifo-three"
                                     // | "faults" | "ckpt-pin" | "sharing" | "fork" | "f2-reset-side"
-                                    // | "f3-grow-preempt" | "f4-gdn-bf16" | "f6-think-alpha"
+                                    // | "f3-grow-preempt" | "f4-gdn-bf16" | "f6-think-alpha" | "ckpt-cost"
   pure val MAX_OPENS_OVR = 0        // 0 uses CONFIG default
   pure val MAX_DECODE_OVR = 0       // 0 uses CONFIG default
-  pure val CKPT_CAP_OVR = 0         // 0 uses CONFIG default (4, matching qwen4_kv_pool.h:954)
+  pure val CKPT_CAP_OVR = 0         // 0 uses CONFIG default (4, matching qwen4_kv_pool.h:1059)
+  pure val PAGES_OVR = 0            // 0 uses CONFIG default
+  pure val SLOTS_OVR = 0            // 0 uses CONFIG default
   pure val TRACK_WITNESSES = false  // true only during trace/witness generation so TLC merges states
 
   // ---- Fix switches: true is the code of now. Without another note, false is the code of d0c65b3. ----
@@ -35,7 +37,7 @@ module qsaKvSlab {
   pure val FIX_GROW_PREEMPT_CHECK = true
   // F4: an FP32 engine unpacks a state with an unknown tag before the materialize kernel (fixed in #417, before d0c65b3).
   pure val FIX_GDN_BF16_RESTORE_ORDER = true
-  // A rule of the router, not a fix: at the native width the gate normalization changes nothing (engine.hip:1211). So a
+  // A rule of the router, not a fix: at the native width the gate normalization changes nothing (engine.hip:1214). So a
   // pass can cross the end of a thought whose route differs only in think_moe_alpha_norm.
   pure val NATIVE_WIDTH_IGNORES_ALPHA = true
   // F7e: ForkSlot refuses before the fork marks the prefix as proven.
@@ -46,6 +48,8 @@ module qsaKvSlab {
   pure val FIX_CKPT_PIN = true
   // ISM-03: the slab frees a retired segment before the pool drops it.
   pure val FIX_FREE_BEFORE_FINALIZE = true
+  // CK1: a new checkpoint before stored ones takes its place in their links. The value false is the code of e031e31.
+  pure val FIX_CKPT_RELINK = true
 
   // ---- Exact code constants (never scaled down: exact ring and page geometry) ----
   pure val PAGE_TOKENS = 64         // kv_page_pool_types.h:31 kKvPageTokens
@@ -56,18 +60,22 @@ module qsaKvSlab {
   pure val GDN_PRIOR = 3            // fixed_state.h:222 kGdnPriorRows (dilation-1 4-tap conv)
   pure val GDN_SAFE_TAIL = 13       // fixed_state.h:223 kGdnSafeTailRows = 16 - 3 (kGdnRingSafeRows)
   pure val SPEC_SPAN_MAX = 16       // spec_span.h:27 kSpecSpanMax
-  pure val MAX_NODES = 6            // bounded node table slots (alive nodes <= total pages <= 4)
+  pure val HALF_COST_TOKENS = 2048  // qwen4_kv_pool.h kHalfCostTokens
+  pure val MAX_NODES: int = if (CONFIG == "ckpt-cost") MAX_PAGES else 6  // node table slots (alive nodes <= total pages)
 
   // ---- Derived bounds per CONFIG ----
   pure val NUM_SLOTS: int =
-    if (CONFIG == "ring" or CONFIG == "prefill-finish" or CONFIG == "sharing"
+    if (SLOTS_OVR > 0) SLOTS_OVR
+    else if (CONFIG == "ring" or CONFIG == "prefill-finish" or CONFIG == "sharing"
         or CONFIG == "f4-gdn-bf16" or CONFIG == "f6-think-alpha") 1
     else if (CONFIG == "lifo-three") 3
     else 2
   pure val SLOTS: Set[int] = 0.to(NUM_SLOTS - 1)
 
   pure val PAGES_PER_SEG: int =
-    if (CONFIG == "ring" or CONFIG == "lifo-three" or CONFIG == "prefill-finish"
+    if (PAGES_OVR > 0) PAGES_OVR
+    else if (CONFIG == "ckpt-cost") 6
+    else if (CONFIG == "ring" or CONFIG == "lifo-three" or CONFIG == "prefill-finish"
         or CONFIG == "ckpt-pin" or CONFIG == "sharing") 3
     else if (CONFIG == "f3-grow-preempt") 1
     else 2
@@ -75,7 +83,7 @@ module qsaKvSlab {
   pure val MAX_SEGS: int =
     if (CONFIG == "ring" or CONFIG == "lifo-three" or CONFIG == "prefill-finish"
         or CONFIG == "ckpt-pin" or CONFIG == "sharing" or CONFIG == "fork"
-        or CONFIG == "f4-gdn-bf16" or CONFIG == "f6-think-alpha") 1
+        or CONFIG == "f4-gdn-bf16" or CONFIG == "f6-think-alpha" or CONFIG == "ckpt-cost") 1
     else 2
   pure val MAX_PAGES: int = MAX_SEGS * PAGES_PER_SEG
   pure val PAGE_IDS: Set[int] = 0.to(MAX_PAGES - 1)
@@ -85,11 +93,18 @@ module qsaKvSlab {
   pure val PLE_SIDE_SLOTS: Set[int] = 0.to(SPEC_SPAN_MAX - MAX_ROWS - 1)
   pure val GDN_SIDE_SLOTS: Set[int] = 0.to(SPEC_SPAN_MAX - GDN_SAFE_TAIL - 1)
 
-  // qwen4_kv_pool.h:954: std::max<size_t>(4, cache_budget_bytes / ckpt_bytes)
-  pure val CKPT_CAP: int = if (CKPT_CAP_OVR > 0) CKPT_CAP_OVR else if (CONFIG == "ckpt-pin") 1 else 4
+  // qwen4_kv_pool.h:1059: std::max<size_t>(4, cache_budget_bytes / ckpt_bytes)
+  pure val CKPT_CAP: int =
+    if (CKPT_CAP_OVR > 0) CKPT_CAP_OVR
+    else if (CONFIG == "ckpt-pin") 1
+    else if (CONFIG == "ckpt-cost") 2
+    else 4
+  // Each stored checkpoint has a page of its own, so with fewer pages the store is never over its cap and reads no age.
+  pure val TRACK_AGES: bool = MAX_PAGES > CKPT_CAP or TRACK_WITNESSES
 
   pure val MAX_OPENS: int =
     if (MAX_OPENS_OVR > 0) MAX_OPENS_OVR
+    else if (CONFIG == "ckpt-cost") 4
     else if (CONFIG == "ring" or CONFIG == "prefill-finish"
              or CONFIG == "sharing" or CONFIG == "faults" or CONFIG == "fork" or CONFIG == "f2-reset-side"
              or CONFIG == "f3-grow-preempt" or CONFIG == "f4-gdn-bf16" or CONFIG == "f6-think-alpha") 2
@@ -97,11 +112,13 @@ module qsaKvSlab {
 
   pure val MAX_DECODE_STEPS: int =
     if (MAX_DECODE_OVR > 0) MAX_DECODE_OVR
+    else if (CONFIG == "ckpt-cost") 0
     else if (CONFIG == "ring" or CONFIG == "lifo-three" or CONFIG == "pool") 2
     else if (CONFIG == "faults" or CONFIG == "ckpt-pin" or CONFIG == "sharing" or CONFIG == "f4-gdn-bf16") 1
     else 2
 
   pure val MAX_TOKENS: int = 192
+  pure val MAX_DEPTH: int = MAX_TOKENS / PAGE_TOKENS  // blocks on one path of the prefix tree
 
   pure val ALLOW_SPILL: bool =
     CONFIG == "joint" or CONFIG == "pool" or CONFIG == "faults"
@@ -130,7 +147,7 @@ module qsaKvSlab {
 
   type PageDesc = {
     st: str,            // "Unallocated" | "Free" | "Active" | "ColdCached" | "Spilling"
-    ref: int,           // PageDesc::active_ref (kv_page_pool.h:952)
+    ref: int,           // PageDesc::active_ref (kv_page_pool.h:1037)
     node: int,          // PageDesc::tree_node (-1 = kInvalidTreeNode)
     partialLen: int,    // PageDesc::partial_len
     kv: KvContent,      // physical KV rows currently stored on this page
@@ -160,6 +177,8 @@ module qsaKvSlab {
     routeValid: bool,
     pleRing: int -> int,
     ghist: int -> int,
+    before: int,        // CkptEntry::before, 0 = none
+    age: int,           // ckpt_saves_ - CkptEntry::last_use. The code reads only this difference
   }
 
   type SlotEntry = {
@@ -212,12 +231,12 @@ module qsaKvSlab {
   }
 
   type SideBuf = {
-    stream: int,        // -1 = none (batch_spec_forward.h:441)
+    stream: int,        // -1 = none (batch_spec_forward.h:446)
     pos0: int,
     rows: int,
     ple: int -> int,
     gdn: int -> int,
-    gdnSliValid: bool,  // models side_gdn_sli_ (batch_spec_forward.h:445,460-463)
+    gdnSliValid: bool,  // models side_gdn_sli_ (batch_spec_forward.h:450,465-468)
   }
 
   type State = {
@@ -255,6 +274,7 @@ module qsaKvSlab {
     badPrefillCut: bool,
     badFreeSync: bool,
     badCkptCap: bool,
+    badCkptDrop: bool,
     badStop: bool,
     badForkUndo: bool,
     wit: Set[str],
@@ -303,7 +323,7 @@ module qsaKvSlab {
   pure val STALE_GEN = 2
   pure val BOUND_GEN = 1
 
-  // KvPagePool::PagesForTokens (kv_page_pool.h:943-945)
+  // KvPagePool::PagesForTokens (kv_page_pool.h:1028-1030)
   pure def pagesForTokens(n: int): int =
     if (n <= 0) 0 else (n - 1) / PAGE_TOKENS + 1
 
@@ -596,34 +616,162 @@ module qsaKvSlab {
       { ...s, nodes: s.nodes.set(nid, { ...n, proven: true }) }
   }
 
+  pure def ckptStored(s: State, cid: int): bool = s.ckptStore.keys().contains(cid)
+
+  // QsaUnifiedKvController::RemoveCheckpoint (qwen4_kv_pool.h:1007-1016): the checkpoints that link to this one then link to the one before it.
   pure def reclaimCkptId(s: State, cid: int): State =
-    if (cid <= 0 or not(s.ckptStore.keys().contains(cid))) s
-    else { ...s, ckptStore: mapRemoveCkpt(s.ckptStore, cid), ckptLru: listRemove(s.ckptLru, cid) }
+    if (cid <= 0 or not(ckptStored(s, cid))) s
+    else {
+      val removed = s.ckptStore.get(cid)
+      val rest = mapRemoveCkpt(s.ckptStore, cid)
+      val linked = rest.keys().filter(k => rest.get(k).before == cid)
+      { ...s,
+        ckptStore: rest.keys().mapBy(k =>
+          if (linked.contains(k)) { ...rest.get(k), before: removed.before } else rest.get(k)
+        ),
+        ckptLru: listRemove(s.ckptLru, cid),
+        wit: noteWit(s.wit, "ckptRemoveRelinks", linked != Set() and removed.before > 0) }
+    }
 
   pure def touchCkptLru(s: State, cid: int): State =
-    if (cid <= 0 or not(s.ckptStore.keys().contains(cid))) s
-    else { ...s, ckptLru: listRemove(s.ckptLru, cid).append(cid) }
+    if (cid <= 0 or not(ckptStored(s, cid))) s
+    else { ...s, ckptLru: listRemove(s.ckptLru, cid).append(cid),
+           ckptStore: s.ckptStore.set(cid, { ...s.ckptStore.get(cid), age: 0 }) }
 
-  // QsaUnifiedKvController::CheckpointInUse: until its first own row, a slot can still load the checkpoint of its match.
+  // QsaUnifiedKvController::StoredCheckpointAt (qwen4_kv_pool.h:979-982): the stored checkpoint of a block, or 0. A block
+  // keeps the id of a checkpoint that left the store.
+  pure def storedCkptAt(s: State, nid: int): int = {
+    val n = s.nodes.get(nid)
+    if (n.alive and ckptStored(s, n.ckptId)) n.ckptId else 0
+  }
+
+  // The nearest stored checkpoint before a block, or 0.
+  pure def storedCkptBefore(s: State, nid: int): int =
+    if (nid < 0) 0
+    else range(0, MAX_DEPTH).foldl({ at: s.nodes.get(nid).parent, cid: 0 }, (acc, _) =>
+      if (acc.at < 0 or acc.cid > 0) acc
+      else { at: s.nodes.get(acc.at).parent, cid: storedCkptAt(s, acc.at) }
+    ).cid
+
+  // QsaUnifiedKvController::LinkCheckpoint (qwen4_kv_pool.h:986-1000). The second part walks each path after the block to
+  // its first stored checkpoint.
+  pure def linkCkpt(s: State, cid: int, nid: int): State =
+    letSt(
+      { ...s, ckptStore: s.ckptStore.set(cid, { ...s.ckptStore.get(cid), before: storedCkptBefore(s, nid) }) },
+      s1 => if (not(FIX_CKPT_RELINK)) s1 else range(0, MAX_DEPTH).foldl({ cur: s1, open: Set(nid) }, (acc, _) => {
+        val children = acc.open.map(n => acc.cur.nodes.get(n).children).flatten()
+        val stored = children.filter(n => storedCkptAt(acc.cur, n) > 0)
+        {
+          cur: { ...acc.cur,
+            ckptStore: stored.fold(acc.cur.ckptStore, (m, n) => {
+              val later = acc.cur.nodes.get(n).ckptId
+              m.set(later, { ...m.get(later), before: cid })
+            }),
+            wit: noteWit(acc.cur.wit, "ckptInsertRelinks", stored != Set()) },
+          open: children.exclude(stored),
+        }
+      }).cur
+    )
+
+  // CkptEntry::continued: the stored checkpoints that link to this one.
+  pure def ckptContinued(s: State, cid: int): int =
+    s.ckptStore.keys().filter(k => s.ckptStore.get(k).before == cid).size()
+
+  // QsaUnifiedKvController::MeasureCheckpointEnds (qwen4_kv_pool.h:1020-1033): from each end, a walk over the links to the next end.
+  pure def measureCkptEnds(s: State): int -> int =
+    s.ckptStore.keys().fold(s.ckptStore.keys().mapBy(_ => 0), (ends, cid) =>
+      if (ckptContinued(s, cid) == 1) ends
+      else range(0, MAX_DEPTH).foldl({ at: s.ckptStore.get(cid).before, ends: ends }, (acc, _) =>
+        if (not(ckptStored(s, acc.at)) or ckptContinued(s, acc.at) != 1) { ...acc, at: 0 }
+        else {
+          at: s.ckptStore.get(acc.at).before,
+          ends: acc.ends.set(acc.at, s.ckptStore.get(cid).tokenPos - s.ckptStore.get(acc.at).tokenPos),
+        }
+      ).ends
+    )
+
+  type CkptCost = { tokens: int, toEnd: int, age: int }
+
+  // tokens * 2048 / (2048 + toEnd) / (age + 1), compared without a division. Up to an age of 15 and 192 tokens, the
+  // doubles of the code give the same order: each tie here is a tie there.
+  pure def costsLess(a: CkptCost, b: CkptCost): bool =
+    a.tokens * (HALF_COST_TOKENS + b.toEnd) * (b.age + 1) < b.tokens * (HALF_COST_TOKENS + a.toEnd) * (a.age + 1)
+
+  pure def ckptCost(s: State, ends: int -> int, cid: int): CkptCost = {
+    val c = s.ckptStore.get(cid)
+    val start = if (ckptStored(s, c.before)) s.ckptStore.get(c.before).tokenPos else 0
+    { tokens: c.tokenPos - start, toEnd: ends.get(cid), age: c.age }
+  }
+
+  // The same cost, read from the prefix tree and not from the links.
+  pure def nodeOfCkpt(s: State, cid: int): int =
+    NODE_IDS.fold(-1, (found, nid) => if (s.nodes.get(nid).alive and s.nodes.get(nid).ckptId == cid) nid else found)
+  pure def treeCkptEnd(s: State, cid: int): int = {
+    val last = range(0, MAX_DEPTH).foldl(cid, (at, _) => {
+      val after = s.ckptStore.keys().filter(k => storedCkptBefore(s, nodeOfCkpt(s, k)) == at)
+      if (after.size() == 1) after.fold(at, (_, k) => k) else at
+    })
+    s.ckptStore.get(last).tokenPos - s.ckptStore.get(cid).tokenPos
+  }
+  pure def treeCkptCost(s: State, cid: int): CkptCost = {
+    val c = s.ckptStore.get(cid)
+    val before = storedCkptBefore(s, nodeOfCkpt(s, cid))
+    { tokens: c.tokenPos - (if (before > 0) s.ckptStore.get(before).tokenPos else 0), toEnd: treeCkptEnd(s, cid), age: c.age }
+  }
+
+  // QsaUnifiedKvController::CheckpointInUse (qwen4_kv_pool.h:972-976): until its first own row, a slot can still load the checkpoint of its match.
   pure def slotNeedsCkpt(sl: SlotEntry, cid: int): bool =
     sl.active and sl.matchedCkptId == cid and sl.writtenTokens == sl.matchedTokens
   pure def ckptInUse(s: State, cid: int): bool = SLOTS.exists(i => slotNeedsCkpt(s.slots.get(i), cid))
 
-  pure def storeCkptPayload(s: State, cid: int, payload: CkptPayload): State =
-    letSt(reclaimCkptId(s, cid), s1 =>
-      letSt(
-        s1.ckptLru.foldl(s1, (cur, old) => {
-          val evict = cur.ckptStore.keys().size() >= CKPT_CAP and not(FIX_CKPT_PIN and ckptInUse(cur, old))
-          if (evict) letSt(reclaimCkptId(cur, old), sEv => { ...sEv, wit: noteWit(sEv.wit, "ckptLruEvict", true) })
-          else cur
-        }),
-        s2 => {
-          val overCap = s2.ckptStore.keys().size() >= CKPT_CAP and s2.ckptStore.keys().exists(k => not(ckptInUse(s2, k)))
-          { ...s2, ckptStore: s2.ckptStore.put(cid, payload), ckptLru: s2.ckptLru.append(cid),
-            badCkptCap: s2.badCkptCap or overCap }
-        }
+  // QsaUnifiedKvController::CheckpointToDrop (qwen4_kv_pool.h:1039-1054): the least cost, and on a tie the least recently
+  // used one. 0 when each checkpoint but the newest is in use.
+  pure def ckptToDrop(s: State, newest: int): int = {
+    val ends = measureCkptEnds(s)
+    s.ckptLru.foldl(0, (victim, cid) => {
+      val skipped = cid == newest or (FIX_CKPT_PIN and ckptInUse(s, cid))
+      if (skipped) victim
+      else if (victim > 0 and not(costsLess(ckptCost(s, ends, cid), ckptCost(s, ends, victim)))) victim
+      else cid
+    })
+  }
+
+  pure def dropCkpt(s: State, newest: int, victim: int): State = {
+    val others = s.ckptStore.keys().filter(k => k != newest and k != victim and not(ckptInUse(s, k)))
+    val first = s.ckptLru.nth(0)
+    letSt(
+      { ...s,
+        badCkptDrop: s.badCkptDrop or others.exists(k => costsLess(treeCkptCost(s, k), treeCkptCost(s, victim))),
+        wit: noteWit(noteWit(s.wit, "ckptDropByCost", victim != first and not(ckptInUse(s, first))),
+                     "ckptDropSkipsUsed", s.ckptStore.keys().exists(k =>
+                       ckptInUse(s, k) and costsLess(treeCkptCost(s, k), treeCkptCost(s, victim)))) },
+      s1 => reclaimCkptId(s1, victim)
+    )
+  }
+
+  // QsaUnifiedKvController::StoreCheckpointPayload (qwen4_kv_pool.h:1057-1077)
+  pure def storeCkptPayload(s: State, nid: int, cid: int, payload: CkptPayload): State = {
+    val added = not(ckptStored(s, cid))
+    val before = if (added) 0 else s.ckptStore.get(cid).before
+    val aged = s.ckptStore.keys().mapBy(k =>
+      { ...s.ckptStore.get(k), age: if (TRACK_AGES) s.ckptStore.get(k).age + 1 else 0 })
+    letSt({ ...s, ckptStore: aged.put(cid, { ...payload, before: before, age: 0 }),
+            ckptLru: listRemove(s.ckptLru, cid).append(cid) }, s1 =>
+      letSt(if (added or not(FIX_CKPT_RELINK)) linkCkpt(s1, cid, nid) else s1, s2 =>
+        letSt(
+          range(0, NUM_SLOTS + 1).foldl(s2, (cur, _) => {
+            val victim = if (cur.ckptStore.keys().size() > CKPT_CAP) ckptToDrop(cur, cid) else 0
+            if (victim > 0) dropCkpt(cur, cid, victim) else cur
+          }),
+          s3 => {
+            val overCap = s3.ckptStore.keys().size() > CKPT_CAP and
+                          s3.ckptStore.keys().exists(k => k != cid and not(ckptInUse(s3, k)))
+            { ...s3, badCkptCap: s3.badCkptCap or overCap }
+          }
+        )
       )
     )
+  }
 
   pure def detachColdLeafNode(s: State, nid: int): State = {
     val n = s.nodes.get(nid)
@@ -872,7 +1020,7 @@ module qsaKvSlab {
         badFreeSync: s.badFreeSync or stillBound }
     }
 
-  // TryFinalizeRetiringSegment when FreeKvSegment throws (qwen4_kv_pool.h:1087-1102). The pool drops the segment after
+  // TryFinalizeRetiringSegment when FreeKvSegment throws (qwen4_kv_pool.h:1202-1218). The pool drops the segment after
   // the slab, so both sides still have it. The old order left it in the slab only.
   pure def failedFinalize(s: State): State =
     if (FIX_FREE_BEFORE_FINALIZE) { ...s, freeFailsDone: s.freeFailsDone + 1 }
@@ -1064,7 +1212,7 @@ module qsaKvSlab {
                 tokenPos: tokenPos, tenant: sl.tenant, branch: sl.branch,
                 gstateLen: foldedGstateLen, gstateValid: foldInputsOk,
                 gdnFp32Valid: gdnFp32Ok, routeValid: not(sl.routeContaminated),
-                pleRing: sl.pleRing, ghist: sl.ghist,
+                pleRing: sl.pleRing, ghist: sl.ghist, before: 0, age: 0,
               }
               val ringsBad = not(pleWindowValidAt(payload.pleRing, tokenPos, sl.branch)) or
                              not(ghistWindowValidAt(payload.ghist, tokenPos, sl.branch))
@@ -1088,7 +1236,7 @@ module qsaKvSlab {
                   badCheckpoint: s1.badCheckpoint or stateBad,
                   wit: noteWit(s1.wit, "foldSave", foldRows > 0),
                 },
-                cid, payload
+                nid, cid, payload
               )
             }
           }
@@ -1185,13 +1333,13 @@ module qsaKvSlab {
       freeFailsDone: 0,
       badRingRead: false, badFoldRead: false, badCheckpoint: false, badKv: false,
       badLifo: false, badPreempt: false, badPrefillCut: false, badFreeSync: false,
-      badCkptCap: false, badStop: false, badForkUndo: false, wit: Set(),
+      badCkptCap: false, badCkptDrop: false, badStop: false, badForkUndo: false, wit: Set(),
     }
   }
 
   // ---- Actions (strict singleton nondet bindings for fast first-order TLC evaluation) ----
 
-  // 1. OpenRequest (qwen4_kv_pool.h:264-375, kv_page_pool.h:257-342, batch_session_open.h:233-250)
+  // 1. OpenRequest (qwen4_kv_pool.h:295-404, kv_page_pool.h:322-416, batch_session_open.h:233-250)
   action openReq(
     slot: int, branch: int, promptLen: int, baseTenant: int,
     cacheCtrl: str, exactMode: bool, specEnabled: bool,
@@ -1246,7 +1394,7 @@ module qsaKvSlab {
           val hasHit = matched > 0 and ckptId > 0
           val hitCkpt = if (hasHit) sTailSet.ckptStore.get(ckptId) else {
             tokenPos: 0, tenant: 0, branch: -1, gstateLen: 0, gstateValid: true,
-            gdnFp32Valid: true, routeValid: true, pleRing: EMPTY_RING, ghist: EMPTY_RING,
+            gdnFp32Valid: true, routeValid: true, pleRing: EMPTY_RING, ghist: EMPTY_RING, before: 0, age: 0,
           }
           val restoreRingBad =
             hasHit and (not(pleWindowValidAt(hitCkpt.pleRing, matched, branch)) or
@@ -1299,7 +1447,7 @@ module qsaKvSlab {
     }
   }
 
-  // 2. PrefillChunk (prefill_batch_plan.h:33-84, batch_session_prefill.h:225-229, CanonicalizeCompleted qwen4_kv_pool.h:522-532)
+  // 2. PrefillChunk (prefill_batch_plan.h:33-84, batch_session_prefill.h:225-229, CanonicalizeCompleted qwen4_kv_pool.h:549-552)
   action prefillChunk(slot: int): bool = all {
     st.slots.get(slot).active,
     st.slots.get(slot).phase == "prefill",
@@ -1359,7 +1507,7 @@ module qsaKvSlab {
     }
   }
 
-  // 3. SpecDecodeStep (Engine::Forward engine.hip, Grow qwen4_kv_pool.h:584-688, batch_session_publish.h:63-82,87-114)
+  // 3. SpecDecodeStep (Engine::Forward engine.hip, Grow qwen4_kv_pool.h:612-716, batch_session_publish.h:63-82,87-114)
   action specDecode(
     slot: int, rows: int, accepted: int, finishing: bool,
     leaveUnsettled: bool, crossesThinkEnd: bool, expandFail: bool
@@ -1635,7 +1783,7 @@ module qsaKvSlab {
     }
   }
 
-  // 4. ForkSlot (qwen4_kv_pool.h:381-430, kv_page_pool.h:345-367,372-397, engine.hip:445-471)
+  // 4. ForkSlot (qwen4_kv_pool.h:410-458, kv_page_pool.h:421-443,448-473, engine.hip:445-471)
   action forkSlot(srcSlot: int, dstSlot: int, expandFail: bool): bool = all {
     ALLOW_FORK,
     st.forksDone < 1,
@@ -1719,7 +1867,7 @@ module qsaKvSlab {
     }
   }
 
-  // 5. ReleaseSlot / Close / Cancel (qwen4_kv_pool.h:700-713)
+  // 5. ReleaseSlot / Close / Cancel (qwen4_kv_pool.h:728-740)
   action releaseSlot(slot: int, keepInCache: bool): bool = all {
     st.slots.get(slot).active,
     {
@@ -1730,7 +1878,7 @@ module qsaKvSlab {
     }
   }
 
-  // 6. SpillColdPages (qwen4_kv_pool.h:724-742, kv_spill_policy.h:102-107)
+  // 6. SpillColdPages (qwen4_kv_pool.h:751-763, kv_spill_policy.h:110-134)
   action spillCold(injectThrow: bool): bool = all {
     ALLOW_SPILL,
     st.spillsDone < 2,
@@ -1739,7 +1887,7 @@ module qsaKvSlab {
     st' = { ...evictOneColdLeaf(st, true, injectThrow), spillsDone: st.spillsDone + 1 },
   }
 
-  // 7. CompleteSpill (kv_page_pool.h:914-935, qwen4_kv_pool.h:1238-1244)
+  // 7. CompleteSpill (kv_page_pool.h:999-1020, qwen4_kv_pool.h:1351-1357)
   action completeSpill(pid: int, injectFreeFail: bool): bool = all {
     st.spillingPages.contains(pid),
     not(st.leakedSpilling.contains(pid)),
@@ -1756,7 +1904,7 @@ module qsaKvSlab {
     }
   }
 
-  // 8. ShrinkTailSegment (qwen4_kv_pool.h:1148-1186, kv_page_pool_segments.h:48-92, kv_spill_policy.h:102-107)
+  // 8. ShrinkTailSegment (qwen4_kv_pool.h:1264-1299, kv_page_pool_segments.h:48-92, kv_spill_policy.h:110-134)
   action shrinkTail(allowSpillCold: bool, injectThrow: bool, injectFreeFail: bool): bool = all {
     ALLOW_SHRINK,
     st.shrinksDone < 2,
@@ -1789,14 +1937,14 @@ module qsaKvSlab {
   }
 
   // 8b. The next maintenance tick, open or grow frees a retired segment that an exception left behind
-  // (qwen4_kv_pool.h:1087-1102,237-242).
+  // (qwen4_kv_pool.h:1202-1218,267-272).
   action finalizeRetiring(injectFreeFail: bool): bool = all {
     canFinalizeRetiring(st),
     st' = finalizeOrFail(st, injectFreeFail),
   }
 
-  // 8c. StopSharing (qwen4_kv_pool.h:516-519, batch_session_publish.h:46,104, batch_session_open.h:599) and
-  // PromotePdRestoredSlot (qwen4_kv_pool.h:508-513, conversation_snapshot.h:577).
+  // 8c. StopSharing (qwen4_kv_pool.h:543-546, batch_session_publish.h:46,104, batch_session_open.h:606) and
+  // PromotePdRestoredSlot (qwen4_kv_pool.h:537-540, conversation_snapshot.h:577).
   action stopSharing(slot: int): bool = all {
     ALLOW_SHARING_OPS,
     st.slots.get(slot).active,
@@ -1821,7 +1969,7 @@ module qsaKvSlab {
     }
   }
 
-  // 9. EngineReset (F2: engine.hip:641-650, batch_spec_forward.h:441,460-463)
+  // 9. EngineReset (F2: engine.hip:641-650, batch_spec_forward.h:446,465-468)
   action engineReset(slot: int): bool = all {
     ALLOW_ENGINE_RESET,
     st.resetsDone < 1,
@@ -1903,6 +2051,7 @@ module qsaKvSlab {
     else if (CONFIG == "f2-reset-side") Set(48)
     else if (CONFIG == "f3-grow-preempt") Set(64, 128)
     else if (CONFIG == "f6-think-alpha") Set(62)
+    else if (CONFIG == "ckpt-cost") Set(64, 128, 192)
     else Set(62, 64, 70, 74, 128)
 
   pure val BRANCHES: Set[int] =
@@ -1910,7 +2059,8 @@ module qsaKvSlab {
     else Set(0, 1)
 
   pure val TENANTS: Set[int] =
-    if (CONFIG == "pool" or CONFIG == "joint") Set(0, 1)
+    if (CONFIG == "ckpt-cost" and TRACK_WITNESSES) Set(0, 1)
+    else if (CONFIG == "pool" or CONFIG == "joint") Set(0, 1)
     else Set(0)
 
   pure val CACHE_CTRLS: Set[str] =
@@ -1956,7 +2106,7 @@ module qsaKvSlab {
         nondet exactMode = (if (ALLOW_EXACT) Set(false, true) else Set(false)).oneOf()
         nondet specEnabled = (if (CONFIG == "ring" or CONFIG == "f2-reset-side" or CONFIG == "f6-think-alpha") Set(true)
                               else if (CONFIG == "f3-grow-preempt" or CONFIG == "faults" or CONFIG == "ckpt-pin"
-                                       or CONFIG == "sharing" or CONFIG == "lifo-three" or CONFIG == "pool") Set(false)
+                                       or CONFIG == "ckpt-cost" or CONFIG == "sharing" or CONFIG == "lifo-three" or CONFIG == "pool") Set(false)
                               else Set(false, true)).oneOf()
         nondet injectBindFail = (if (ALLOW_OPEN_FAIL and st.openFailsDone < 1) Set(false, true) else Set(false)).oneOf()
         nondet alphaOnlyRoute = (if (ALLOW_THINK_ALPHA) Set(true) else Set(false)).oneOf()
@@ -2030,7 +2180,7 @@ module qsaKvSlab {
       all {
         actSlots != Set(),
         nondet slot = actSlots.oneOf()
-        nondet keepInCache = Set(false, true).oneOf()
+        nondet keepInCache = (if (CONFIG == "ckpt-cost") Set(true) else Set(false, true)).oneOf()
         releaseSlot(slot, keepInCache)
       }
     },
@@ -2307,6 +2457,25 @@ module qsaKvSlab {
         (st.ckptStore.keys().contains(sl.matchedCkptId) and st.ckptStore.get(sl.matchedCkptId).tokenPos == sl.matchedTokens)
     })
 
+  // Each stored checkpoint links to the nearest stored one before it in the prefix tree, so a link names a stored
+  // checkpoint of an earlier block in the same text and tenant.
+  val checkpointLinksFollowTree =
+    st.ckptStore.keys().forall(cid => {
+      val c = st.ckptStore.get(cid)
+      c.before == storedCkptBefore(st, nodeOfCkpt(st, cid)) and
+      (c.before == 0 or (ckptStored(st, c.before) and st.ckptStore.get(c.before).tokenPos < c.tokenPos and
+                         st.ckptStore.get(c.before).tenant == c.tenant))
+    })
+
+  // MeasureCheckpointEnds finds the nearest end of the text of each checkpoint, as the prefix tree gives it.
+  val checkpointEndsExact = {
+    val ends = measureCkptEnds(st)
+    st.ckptStore.keys().forall(cid => ends.get(cid) == treeCkptEnd(st, cid))
+  }
+
+  // The checkpoint that leaves a full store costs least, by the prefix tree.
+  val cheapestCheckpointLeaves = not(st.badCkptDrop)
+
   // The rows after StopSharing belong to another tenant or route, so no later block becomes shared.
   val stopEndsSharing = not(st.badStop)
 
@@ -2327,7 +2496,10 @@ module qsaKvSlab {
   val wOpenFailRollback = not(st.wit.contains("openFailRollback"))
   val wShrinkReloc = not(st.wit.contains("shrinkReloc"))
   val wShrinkSpillRetire = not(st.wit.contains("shrinkSpillRetire"))
-  val wCkptLruEvict = not(st.wit.contains("ckptLruEvict"))
+  val wCkptRemoveRelinks = not(st.wit.contains("ckptRemoveRelinks"))
+  val wCkptInsertRelinks = not(st.wit.contains("ckptInsertRelinks"))
+  val wCkptDropByCost = not(st.wit.contains("ckptDropByCost"))
+  val wCkptDropSkipsUsed = not(st.wit.contains("ckptDropSkipsUsed"))
   val wDedup = not(st.wit.contains("dedup"))
   val wOverflowPromote = not(st.wit.contains("overflowPromote"))
   val wMidPrefillPause = not(st.wit.contains("midPrefillPause"))
