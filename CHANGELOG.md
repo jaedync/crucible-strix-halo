@@ -3,6 +3,50 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.59.1 (2026-12-26)
+
+### Hy4.1-flash prefill and batched decode
+
+Hy4.1-flash throughput rose by **15.71%** across eight workloads (geometric mean, `#473`).
+We ran paired A/B/B/A tests against `v0.59.0` on a Radeon 8060S (`gfx1151`).
+The four-stream results show total throughput.
+
+| Workload | v0.59.0 (tok/s) | With #473 (tok/s) | Gain |
+|---|---:|---:|---:|
+| Four streams, speculative decode | 52.55 | 65.20 | 24.09% |
+| Four streams, plain decode | 46.78 | 50.34 | 7.61% |
+| One stream, official BF16 DFly2-LC | 47.00 | 52.08 | 10.81% |
+| One stream, EXL3 DFly2-LC | 42.06 | 45.39 | 7.92% |
+| One stream, plain decode | 14.91 | 16.50 | 10.66% |
+| Cold prefill, 4K | 572.89 | 705.57 | 23.2% |
+| Cold prefill, 16K | 551.14 | 672.87 | 22.1% |
+| Cold prefill, 32K | 534.52 | 646.77 | 21.0% |
+
+In a separate four-stream HTTP test, the speedup from speculative decoding rose from 1.0802x to 1.1732x.
+All greedy token IDs matched. The KV cache still used 15 GiB.
+All 195 plugin kernels used zero scratch space and had zero register spills.
+
+- The plugin pairs columns in wide expert projections and fuses the output transforms for routed experts.
+- Active verification groups share projection reads. Partial groups of 9 to 15 rows keep the same split count. Dense GEMV reads fell from 23.33 GB to 14.73 GB.
+- Hy4.1-flash prefill uses its own kernel geometry, independent of Flash-Next.
+
+### Checkpoints for idle conversations
+
+- Qwen 4 and Flash-Next now rank recurrent KV checkpoints by the cost of recomputation. This helps each idle conversation keep its latest checkpoint within the memory limit. Thanks to @Strix-Notes (`#471`).
+- When the engine saves or reloads an intermediate checkpoint, it links the immediate descendants in memory to that checkpoint. This keeps the eviction costs accurate (`#474`).
+- We extended the Quint model and TLC checks in `tests/formal/qsa-kv-slab`. All 60 checks gave the expected results. The C++ implementation matched the model at all 7,110 steps in 185 traces. The tests detected all 56 code mutants.
+
+### Muse-Glimmer and NemoChonk
+
+- **Muse-Glimmer:** Linear DFlash2 verification now batches streams that use `top_k` or `top_p` filters. In fast mode, batch size can change sampled tokens even with a fixed seed. Exact mode keeps verification serial. GPU parity tests passed in both modes. All 171 plugin kernels had zero register spills. Thanks to @zyf0717 (`#397`).
+- **NemoChonk:** Set `CRUCIBLE_PREFILL_ADAPT=512` to reduce prefill chunks and run active decoders more often past 100,000 prefix tokens. With a 120,000-token prompt, the 95th percentile of the gap between decode tokens fell from 120 ms to 97 ms. The default schedule stays the same when you leave the setting unset. Thanks to @RemMth (`#384`).
+
+### Installation, documentation and CI
+
+- The installer pinned the digest of `SHA256SUMS` for `v0.59.0` (`#469`).
+- The guides now list eight model families and identify the Tencent HY License for Hy4.1-flash (`#470`).
+- Python-only `affected` CI runs now skip the server flag test when `build/crucible` is absent. Changes to the CLI test file trigger the Rust build (`#472`).
+
 ## v0.59.0 (2026-12-26)
 
 ### Highlights
