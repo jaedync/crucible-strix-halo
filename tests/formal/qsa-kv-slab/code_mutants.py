@@ -258,6 +258,11 @@ LIFECYCLE_MUTANTS = {
         'for (const auto& rest : items.subspan(i + 1)) pool.CompleteSpill(rest.page_id, false);',
         '',
     ),
+    'spill-wait-ignores-retiring-segment': (
+        'runtime/kv_spill_policy.h',
+        'pool.HasRetiringSegment() ? pool.MaxTotalPages() : counts.total_pages;',
+        'counts.total_pages;',
+    ),
 }
 
 

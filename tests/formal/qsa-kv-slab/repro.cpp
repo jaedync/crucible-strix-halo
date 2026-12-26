@@ -1,7 +1,7 @@
 // Shows finding F7c, which stays open: PagedPrefillCut (prefill_batch_plan.h) misses two checkpoints. The output of a request
 // stays correct; a later request reuses fewer tokens. Findings F2 and F4 are in engine.hip, so they have only model checks.
 // The tests of the fixed findings are in tests/qwen4_kv_lifecycle_test.cpp and tests/tool_phase_test.cpp.
-#include "engine/serve/prefill_batch_plan.h"
+#include "../../../engine/serve/prefill_batch_plan.h"
 
 #include <cstdio>
 #include <vector>

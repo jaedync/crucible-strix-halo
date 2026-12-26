@@ -677,9 +677,6 @@ void ReplayTracesFromStdin() {
           const PoolClock clk{1.0, 1, 40.0};
           const auto sr = ctrl.Pool().BeginShrinkTailSegment(clk, /*allow_spill_cold=*/true, ShrinkReason::Manual);
           CONF_CHECK(sr.started, "BeginShrinkTailSegment failed");
-          for (const auto& item : ctrl.Pool().DrainEnqueuedSpills()) {
-            slab.ExtractKvPage(item.page_id, spill_buf.data());
-          }
           for (const auto& rel : sr.relocations) {
             slab.CopyPageRows(rel.dst_page_id, 0, rel.src_page_id, 0, static_cast<int>(rel.rows));
           }
@@ -690,6 +687,9 @@ void ReplayTracesFromStdin() {
                 break;
               }
             }
+          }
+          for (const auto& item : ctrl.Pool().DrainEnqueuedSpills()) {
+            slab.ExtractKvPage(item.page_id, spill_buf.data());
           }
           ctrl.ReclaimEvictedCheckpoints();
           if (sr.ready_to_finalize) (void)ctrl.TryFinalizeRetiringSegment();

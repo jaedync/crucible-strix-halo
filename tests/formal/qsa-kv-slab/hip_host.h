@@ -37,6 +37,7 @@ template <class T>
 hipError_t hipMalloc(T** out, size_t bytes) {
   if (bytes == host_hip::refuse_bytes) return hipErrorOutOfMemory;
   *out = static_cast<T*>(std::malloc(bytes));
+  if (!*out) return hipErrorOutOfMemory;
   std::memset(static_cast<void*>(*out), 0xCD, bytes);
   return hipSuccess;
 }

@@ -82,9 +82,12 @@ Two more tests pass on both versions. They protect rules that a change can break
 F1 and L3 were also in the shared controller of the other families (`kv_segment_controller.h`). It has the same fixes. The tests are
 in `tests/paged_kv_coordinator_test.cpp`.
 
-One more defect is in the spill writer of all families, outside the model. A free of a session counts a failed device read and goes
-on. The writer then put a page of zeros on the SSD with a correct hash, and a later start could use it. The writer now refuses the
-write (`TestCountedReadFailureWritesNoPage`).
+Two more defects are in code that the families share, outside the model. The tests are in the same file:
+
+- A free of a session counts a failed device read and goes on. The spill writer then put a page of zeros on the SSD with a correct
+  hash, and a later start could use it. The writer now refuses the write (`TestCountedReadFailureWritesNoPage`).
+- A release wrote pages to the SSD before it freed its slot. After a failed page read the slot stayed busy
+  (`TestFailedSpillInAReleaseFreesTheSlot`).
 
 As of this record, no caller of the engine reaches L1, L2, F1 or F7b on Qwen4: its controller evicts and shrinks without the SSD
 tier, and an open loads its checkpoint in the same step. The fixes keep the classes correct for later callers.
@@ -153,7 +156,7 @@ of direct guard checks run before the traces.
 
 - **Model:** 21 checks change one guard as a real code mistake can. TLC finds each one. Four `survivor-*` checks remove a
   second defence and pass. The "mirrors" line of each one names the rule that comes first.
-- **Code:** `code_mutants.py` makes 46 changes in the engine, one at a time. The replay or the lifecycle tests find each one.
+- **Code:** `code_mutants.py` makes 47 changes in the engine, one at a time. The replay or the lifecycle tests find each one.
   The state check in `PopLowestFreePage` is not in the list, because no event order needs it: both callers first make sure that a
   lower segment has a free page. `survivor-pop-has-no-state-check` shows the same in the model.
 

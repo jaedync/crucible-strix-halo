@@ -2,15 +2,15 @@
 // Checks every pure rule and layout invariant assumed by qsaKvSlab.qnt directly against the real
 // C++ headers (fixed_state.h, gdn_pend.h, spec_span.h, qwen4_kv_pool.h, kv_page_pool.h,
 // cache_storage.h, prefill_batch_plan.h, retained_prefix.h). CPU-only, ASan+UBSan clean.
-#include "engine/gfx1151/limits.h"
-#include "engine/layers/cache_storage.h"
-#include "engine/layers/gdn_pend.h"
-#include "engine/model/flashnext/fixed_state.h"
-#include "engine/runtime/kv_page_pool.h"
-#include "engine/runtime/qwen4_kv_pool.h"
-#include "engine/runtime/retained_prefix.h"
-#include "engine/runtime/spec_span.h"
-#include "engine/serve/prefill_batch_plan.h"
+#include "../../../engine/gfx1151/limits.h"
+#include "../../../engine/layers/cache_storage.h"
+#include "../../../engine/layers/gdn_pend.h"
+#include "../../../engine/model/flashnext/fixed_state.h"
+#include "../../../engine/runtime/kv_page_pool.h"
+#include "../../../engine/runtime/qwen4_kv_pool.h"
+#include "../../../engine/runtime/retained_prefix.h"
+#include "../../../engine/runtime/spec_span.h"
+#include "../../../engine/serve/prefill_batch_plan.h"
 
 #include <algorithm>
 #include <array>
