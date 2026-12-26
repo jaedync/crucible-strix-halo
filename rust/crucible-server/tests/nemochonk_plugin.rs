@@ -95,9 +95,9 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
         assert!(parse_exact_env(Some(OsStr::new(bad))).is_err(), "expected error for CRUCIBLE_EXACT={bad:?}");
     }
     assert_eq!(resident_bytes_for(1 << 20, true, false).unwrap(), 68_845_745_408);
-    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 64_432_505_088);
+    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 64_432_501_440);
     assert_eq!(resident_bytes_for(1 << 20, true, true).unwrap(), 72_738_624_768);
-    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 68_325_384_448);
+    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 68_325_380_800);
     assert_eq!(resident_bytes_for(2, false, false).unwrap() - resident_bytes_for(1, false, false).unwrap(), 6_440);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
@@ -144,7 +144,8 @@ fn all_slots_share_weights_and_unified_kv_pool_with_o1_peer_state() {
             let overflow = streams as u64 * 412_160;
             let expected = base + (64 + prompt) * mib + lookup + overflow;
             let mut h = host(96, 80);
-            let kb = (expected + (8192 + 2048) * mib).div_ceil(1024);
+            // The incoming GDP checkpoint coexists with the cache until StoreGrid evicts a payload.
+            let kb = (expected + (8192 + 2048) * mib + 31_666_176).div_ceil(1024);
             h.mem_available_kb = Some(kb);
             assert_eq!(admit_layout(&h, ctx, streams, resume, 8192, 2048).unwrap(), expected);
             h.mem_available_kb = Some(kb - 1);

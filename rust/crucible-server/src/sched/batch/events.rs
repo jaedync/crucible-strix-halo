@@ -459,6 +459,9 @@ impl Batch {
                     entry.resumed_cached = cached;
                 } else {
                     entry.job.turn_set("opened_cached", Value::Int(cached));
+                    if cached == entry.effective_prompt_len() && is_true(event.get("forked")) {
+                        entry.job.turn_set("forked", Value::Bool(true));
+                    }
                 }
                 entry.prefilled = cached;
                 entry.restored = cached > 0;

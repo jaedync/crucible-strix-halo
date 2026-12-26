@@ -12,7 +12,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "head_screen_policy.h"
+#include "head_screen_api.h"
+#include "head_screen_confidence.h"
 #include "../gfx1151/common.h"
 
 #if !defined(MODULAR_BUILD) || defined(MODULAR_HEAD_SCREEN_TU)
@@ -32,28 +33,18 @@ constexpr bool HeadScreenSupportsEngineOrder(int I, int O, int K) {
   return I == kHeadScreenDimInkling2 && O == kHeadScreenInkling2Stride && K == 6;
 }
 
-// Modular launch wrappers (implemented in engine/exl3/head_screen_tu.hip when MODULAR_BUILD=1).
-#if defined(MODULAR_BUILD) && !defined(MODULAR_HEAD_SCREEN_TU)
-void LaunchBuildHeadScreenQ2(int K, const uint32_t* tiles, const __half* svh, int I, int O, int front_s,
-                             uint4* words_t, __half* scales_t, hipStream_t stream = nullptr);
-void LaunchHeadScreenQ2Coarse(int I, const uint4* words_t, const __half* scales_t, const __half* xh,
-                              int R, int O, float* maxima, hipStream_t stream = nullptr);
-void LaunchHeadScreenSelectTopB(const float* maxima, int n_blocks, int top_b, int R, int* chosen,
-                                hipStream_t stream = nullptr);
-void LaunchHeadScreenSparseRescore(int K, int I, const uint32_t* tiles, const __half* svh, const __half* xh,
-                                   const int* chosen, int top_b, int R, int O,
-                                   float* partial, unsigned* done, float* rescored, hipStream_t stream = nullptr);
-void LaunchHeadScreenArgmax(const float* rescored, const int* chosen, int top_b, int R, int O, int* out_ids,
-                            hipStream_t stream = nullptr);
-void LaunchHeadScreenLinIn(const float* src, const __half* suh, __half* xh, int I, int R,
-                           hipStream_t stream = nullptr);
-#else
+#if !defined(MODULAR_BUILD) || defined(MODULAR_HEAD_SCREEN_TU)
 
 // Exact EXL3 input transform for R rows: xh[r] = fp16(WHT128(fp16(fp16(src[r]) * suh)) * kHadNorm).
-__global__ void __launch_bounds__(256) HeadScreenLinInKernel(
-    const float* __restrict__ src, const __half* __restrict__ suh, __half* __restrict__ xh, int I, int R) {
+// Empty argument packs keep the original kernel descriptors when confidence is off.
+template <bool Conf = false, class... Extra>
+__global__ void __launch_bounds__(Conf ? 512 : 256) HeadScreenLinInKernel(
+    const float* __restrict__ src, const __half* __restrict__ suh, __half* __restrict__ xh, int I, int R,
+    Extra... extra) {
+  static_assert(sizeof...(Extra) == int(Conf));
+  float* x_norm_sq{extra...};
   const int blocks = I >> 7;
-  const int w = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  const int w = static_cast<int>(blockIdx.x) * (Conf ? 16 : 8) + (static_cast<int>(threadIdx.x) >> 5);
   if (w >= R * blocks) return;
   const int r = w / blocks;
   const int blk = w - r * blocks;
@@ -67,14 +58,31 @@ __global__ void __launch_bounds__(256) HeadScreenLinInKernel(
   __half* d = xh + static_cast<size_t>(r) * I + c0;
 #pragma unroll
   for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
+  if constexpr (Conf) {
+    // One workgroup per Qwen4 row. Use the actual rounded input to the Q2 dot.
+    __shared__ float norms[16];
+    float sq = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) sq = fmaf(float(d[i]), float(d[i]), sq);
+    sq = deepconf::Sum32(sq);
+    if (!lane) norms[blk] = sq;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+      const float sum = deepconf::Sum32(lane < 16 ? norms[lane] : 0.0f);
+      if (!lane) x_norm_sq[r] = sum;
+    }
+  }
 }
 
 // GPU load-time 2-bit quantizer directly from front-ordered EXL3 tiles into front-ordered tile-paired layout
 // [gp][tile][half*16 + r16]. No host weight matrix, 32 KiB LDS, ~62 ms on V=248,320 H=2048.
-template <int K>
+template <int K, bool Conf = false, class... Extra>
 __global__ void __launch_bounds__(256) BuildHeadScreenQ2Kernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ svh,
-    int I, int O, int front_s, uint4* __restrict__ out_words_t, __half* __restrict__ out_scales_t) {
+    int I, int O, int front_s, uint4* __restrict__ out_words_t, __half* __restrict__ out_scales_t,
+    Extra... extra) {
+  static_assert(sizeof...(Extra) == int(Conf));
+  float* blk_mse{extra...};
   constexpr int T = 8 * K;
   const int A = I >> 4;
   const int B = O >> 4;
@@ -99,6 +107,7 @@ __global__ void __launch_bounds__(256) BuildHeadScreenQ2Kernel(
     svh_lane[i] = kHadNorm * __half2float(svh[g * 128 + lane * 4 + i]);
   }
 
+  float error_sum = 0;
   for (int grp = 0; grp < L; ++grp) {
     for (int da = 0; da < 4; ++da) {
       const int a = grp * 4 + da;
@@ -176,17 +185,35 @@ __global__ void __launch_bounds__(256) BuildHeadScreenQ2Kernel(
       const size_t dst = (static_cast<size_t>(gp) * n_tiles + static_cast<size_t>(tile)) * 32u + half * 16 + r16;
       out_words_t[dst] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
       out_scales_t[dst] = __float2half(best_s);
+      if constexpr (Conf) {
+        // All candidate scales can round to zero. The reconstruction is then zero, not infinite error.
+        if (best_s == 0.0f) {
+          best_err = 0.0f;
+          for (int c = 0; c < 64; ++c) best_err = fmaf(s_mat[tid][c], s_mat[tid][c], best_err);
+        }
+        error_sum += best_err;
+      }
     }
     __syncthreads();
+  }
+  if constexpr (Conf) {
+    // Keep the unnormalized sum over all 128 outputs. The input norm
+    // and the division by 128 * H enter once in HeadScreenBlockStats.
+    const float sum = deepconf::Sum32(error_sum);
+    if (!lane) s_mat[0][wave] = sum;
+    __syncthreads();
+    if (!tid) blk_mse[g] = (s_mat[0][0] + s_mat[0][1]) + (s_mat[0][2] + s_mat[0][3]);
   }
 }
 
 // Fast front-ordered 2-bit screen GEMV for R = 1..2 (contiguous group-64, 1025.5*sum_x VALU-halved unpack).
 // Achieves 221.8 GB/s cold on gfx1151 (0.645 ms on V=248,320 H=2048). SCRATCH=0.
-template <int H, int NR>
+template <int H, int NR, bool Conf = false, class... Extra>
 __global__ void __launch_bounds__(256) HeadScreenQ2TileVecKernel(
     const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
-    const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima) {
+    const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima, Extra... extra) {
+  static_assert(sizeof...(Extra) == int(Conf));
+  HeadScreenStats stats{extra...};
   static_assert(NR == 1 || NR == 2);
   constexpr int L = H / 64;
   constexpr int kLPairs = L / 2;
@@ -278,11 +305,16 @@ __global__ void __launch_bounds__(256) HeadScreenQ2TileVecKernel(
     s0 = ns0;
     s1 = ns1;
   }
+  if constexpr (Conf) __syncthreads();  // xs_raw is now the wave summary buffer.
 
 #pragma unroll
   for (int r = 0; r < NR; ++r) {
     if (r < n) {
       const float val = acc[r] + __shfl_xor(acc[r], 16);
+      if constexpr (Conf) {
+        if (!half) HeadScreenHalfStats(val, r, reinterpret_cast<deepconf::Moments<float>*>(xs_raw));
+        continue;
+      }
       float mx = val;
       if constexpr (H == kHeadScreenDimInkling2) {
         if (tile * 16 + (lane & 15) >= kHeadScreenInkling2Tokens) mx = -INFINITY;
@@ -291,6 +323,10 @@ __global__ void __launch_bounds__(256) HeadScreenQ2TileVecKernel(
       for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
       if (lane == 0) wave_max[wave][r] = mx;
     }
+  }
+  if constexpr (Conf) {
+    HeadScreenBlockStats(reinterpret_cast<deepconf::Moments<float>*>(xs_raw), n, V >> 7, maxima, stats);
+    return;
   }
   __syncthreads();
   if (t < n) {
@@ -318,10 +354,12 @@ __device__ __forceinline__ prefill::H16 HeadScreenUnpackQ2_16(uint32_t w, _Float
 }
 
 // Single-pass R = 3..16 FP16 WMMA front-ordered 2-bit screen (16 KiB LDS -> 4 WGs/CU). SCRATCH=0.
-template <int H>
+template <int H, bool Conf = false, class... Extra>
 __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
-    const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima) {
+    const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima, Extra... extra) {
+  static_assert(sizeof...(Extra) == int(Conf));
+  HeadScreenStats stats{extra...};
   constexpr int L = H / 64;
   // The final Inkling chunk contains four groups. Never read past the last input row or weight pair.
   constexpr int kChunks = (L + 7) / 8;
@@ -405,6 +443,16 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
   }
 
   __syncthreads();
+  if constexpr (Conf) {
+    auto* waves = reinterpret_cast<deepconf::Moments<float>*>(&xs[0][0]);
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int r = prefill::FragmentRow(z);
+      if (r < n) HeadScreenHalfStats(acc[z], r, waves);
+    }
+    HeadScreenBlockStats(waves, n, V >> 7, maxima, stats);
+    return;
+  }
   float* wave_max = reinterpret_cast<float*>(&xs[0][0]);
 #pragma unroll
   for (int z = 0; z < 8; ++z) {
@@ -667,15 +715,40 @@ inline
 #endif
 void LaunchHeadScreenLinIn(const float* src, const __half* suh, __half* xh, int I, int R, hipStream_t stream) {
   const int waves = R * (I >> 7);
-  HeadScreenLinInKernel<<<(waves + 7) / 8, 256, 0, stream>>>(src, suh, xh, I, R);
+  HeadScreenLinInKernel<false><<<(waves + 7) / 8, 256, 0, stream>>>(src, suh, xh, I, R);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchHeadScreenConfidence(const float* src, const __half* suh, __half* xh, const uint4* words,
+                                const __half* scales, int R, int O, float* maxima, HeadScreenStats stats,
+                                hipStream_t stream) {
+  constexpr int H = kHeadScreenDimQwen4;
+  HeadScreenLinInKernel<true><<<R, 512, 0, stream>>>(src, suh, xh, H, R, stats.x_norm_sq);
+  const int blocks = O >> 7;
+  if (R == 1) HeadScreenQ2TileVecKernel<H, 1, true><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, stats);
+  else if (R == 2) HeadScreenQ2TileVecKernel<H, 2, true><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, stats);
+  else HeadScreenQ2WmmaKernel<H, true><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, stats);
 }
 
 #ifndef MODULAR_BUILD
 inline
 #endif
 void LaunchBuildHeadScreenQ2(int K, const uint32_t* tiles, const __half* svh, int I, int O, int front_s,
-                             uint4* words_t, __half* scales_t, hipStream_t stream) {
+                             uint4* words_t, __half* scales_t, hipStream_t stream, float* blk_mse) {
   const int n_blocks = O >> 7;
+  if (blk_mse) {
+    auto launch = [&]<int Bits>() {
+      BuildHeadScreenQ2Kernel<Bits, true><<<n_blocks, 256, 0, stream>>>(tiles, svh, I, O, front_s, words_t, scales_t, blk_mse);
+    };
+    if (K == 8) launch.template operator()<8>();
+    else if (K == 7) launch.template operator()<7>();
+    else if (K == 6) launch.template operator()<6>();
+    else if (K == 5) launch.template operator()<5>();
+    else std::abort();
+    return;
+  }
   if (K == 8) BuildHeadScreenQ2Kernel<8><<<n_blocks, 256, 0, stream>>>(tiles, svh, I, O, front_s, words_t, scales_t);
   else if (K == 7) BuildHeadScreenQ2Kernel<7><<<n_blocks, 256, 0, stream>>>(tiles, svh, I, O, front_s, words_t, scales_t);
   else if (K == 6) BuildHeadScreenQ2Kernel<6><<<n_blocks, 256, 0, stream>>>(tiles, svh, I, O, front_s, words_t, scales_t);
@@ -693,6 +766,11 @@ void LaunchHeadScreenQ2Coarse(int I, const uint4* words_t, const __half* scales_
     if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimQwen4, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimQwen4, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else HeadScreenQ2WmmaKernel<kHeadScreenDimQwen4><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+  } else if (I == kHeadScreenDimHy4Flash) {
+    constexpr int H = kHeadScreenDimHy4Flash;
+    if (R == 1) HeadScreenQ2TileVecKernel<H, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+    else if (R == 2) HeadScreenQ2TileVecKernel<H, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+    else HeadScreenQ2WmmaKernel<H><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
   } else if (I == kHeadScreenDimInkling2) {
     if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimInkling2, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimInkling2, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
@@ -726,6 +804,9 @@ void LaunchHeadScreenSparseRescore(int K, int I, const uint32_t* tiles, const __
     else if (K == 6) HeadScreenSparseRescoreKernel<6, kHeadScreenDimQwen4><<<grid, 256, 0, stream>>>(tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
     else if (K == 5) HeadScreenSparseRescoreKernel<5, kHeadScreenDimQwen4><<<grid, 256, 0, stream>>>(tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
     else std::abort();
+  } else if (I == kHeadScreenDimHy4Flash && K == 6) {
+    HeadScreenSparseRescoreKernel<6, kHeadScreenDimHy4Flash><<<grid, 256, 0, stream>>>(
+        tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
   } else if (I == kHeadScreenDimInkling2 && K == 6) {
     HeadScreenEngineK6RescoreKernel<<<dim3(top_b, R), 256, 0, stream>>>(tiles, svh, xh, chosen, rescored);
   } else if (I == kHeadScreenDimFlashNext) {
@@ -812,23 +893,26 @@ struct HeadScreenWorkspace {
 // Shared read-only 2-bit front-ordered screen weights built on GPU at engine load (~62 ms, 143 MB on Qwen4).
 class HeadScreenWeights {
  public:
-  HeadScreenWeights(const uint32_t* tiles, const __half* suh, const __half* svh, int I, int O, int K, int front_s)
+  HeadScreenWeights(const uint32_t* tiles, const __half* suh, const __half* svh, int I, int O, int K, int front_s,
+                    bool confidence = false)
       : tiles_(tiles), suh_(suh), svh_(svh), I_(I), O_(O), K_(K), front_s_(front_s) {
     if (!HeadScreenSupportsLinear(I_, O_, K_, front_s_) &&
         !(front_s_ == 0 && HeadScreenSupportsEngineOrder(I_, O_, K_))) {
       throw std::invalid_argument("unsupported lm_head geometry for 2-bit head screen");
     }
     // Screening can hide nonfinite logits outside the shortlist. Check both FP16 arrays before quantization.
-    CheckScales(suh_, I_);
-    CheckScales(svh_, O_);
+    CheckScales(suh_, I_, confidence);
+    CheckScales(svh_, O_, confidence);
     const size_t groups = static_cast<size_t>(I_ / kHeadScreenGroupSize);
     const size_t words_bytes = static_cast<size_t>(O_) * groups * sizeof(uint4);
     const size_t scales_bytes = static_cast<size_t>(O_) * groups * sizeof(__half);
-    if (hipMalloc(&words_t_, words_bytes) != hipSuccess || hipMalloc(&scales_t_, scales_bytes) != hipSuccess) {
+    const size_t error_bytes = HeadScreenErrorBytes(I_, O_, confidence);
+    if (hipMalloc(&words_t_, words_bytes) != hipSuccess || hipMalloc(&scales_t_, scales_bytes) != hipSuccess ||
+        (error_bytes && hipMalloc(&blk_mse_, error_bytes) != hipSuccess)) {
       Release();
       throw std::bad_alloc();
     }
-    LaunchBuildHeadScreenQ2(K_, tiles_, svh_, I_, O_, front_s_, words_t_, scales_t_, nullptr);
+    LaunchBuildHeadScreenQ2(K_, tiles_, svh_, I_, O_, front_s_, words_t_, scales_t_, nullptr, blk_mse_);
     if (hipGetLastError() != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
       Release();
       throw std::runtime_error("GPU 2-bit head screen build failed");
@@ -840,19 +924,33 @@ class HeadScreenWeights {
   HeadScreenWeights& operator=(const HeadScreenWeights&) = delete;
 
   void Score(const float* x, __half* xh, int R, int top_b, int* out_ids,
-             HeadScreenWorkspace& ws, hipStream_t stream = nullptr) const {
+             HeadScreenWorkspace& ws, hipStream_t stream = nullptr, DeepConfRow* confidence = nullptr,
+             float* logits_scratch = nullptr) const {
     if (R < 1 || R > kHeadScreenMaxRows || top_b < 1 || top_b > kHeadScreenMaxTopB)
       throw std::invalid_argument("invalid head screen score dimensions");
     // Snapshot x before screening so lazy exact materialization stays valid even if Engine::x_ is overwritten.
     HIP_OK(hipMemcpyAsync(ws.x_saved, x, static_cast<size_t>(R) * static_cast<size_t>(I_) * sizeof(float),
                           hipMemcpyDeviceToDevice, stream));
-    LaunchHeadScreenLinIn(x, suh_, xh, I_, R, stream);
-    LaunchHeadScreenQ2Coarse(I_, words_t_, scales_t_, xh, R, O_, ws.maxima, stream);
+    HeadScreenStats stats{};
+    if (confidence) {
+      if (!blk_mse_ || !logits_scratch || !out_ids) throw std::invalid_argument("missing confidence buffers");
+      stats = {blk_mse_, logits_scratch, reinterpret_cast<deepconf::Moments<float>*>(logits_scratch + R)};
+      LaunchHeadScreenConfidence(x, suh_, xh, words_t_, scales_t_, R, O_, ws.maxima, stats, stream);
+    } else {
+      LaunchHeadScreenLinIn(x, suh_, xh, I_, R, stream);
+      LaunchHeadScreenQ2Coarse(I_, words_t_, scales_t_, xh, R, O_, ws.maxima, stream);
+    }
     LaunchHeadScreenSelectTopB(ws.maxima, O_ >> 7, top_b, R, ws.chosen, stream);
     LaunchHeadScreenSparseRescore(K_, I_, tiles_, svh_, xh, ws.chosen, top_b, R, O_,
                                   ws.partial, ws.done, ws.rescored, stream);
     const int vocab = I_ == kHeadScreenDimInkling2 ? kHeadScreenInkling2Tokens : O_;
-    if (out_ids) LaunchHeadScreenArgmax(ws.rescored, ws.chosen, top_b, R, vocab, out_ids, stream);
+    if (confidence) {
+      // The split partials are dead after rescore. Preserve the exact logits
+      // and block mapping for the subsequent sampled shortlist.
+      auto* tiles = reinterpret_cast<deepconf::TileSummary*>(ws.partial);
+      deepconf::Launch(ws.rescored, top_b * 128, R, tiles, confidence, out_ids, stream, ws.chosen,
+                       {stats.coarse, O_ >> 7, nullptr});
+    } else if (out_ids) LaunchHeadScreenArgmax(ws.rescored, ws.chosen, top_b, R, vocab, out_ids, stream);
     ws.active = true;
     ws.active_rows = R;
     ws.active_top_b = top_b;
@@ -861,20 +959,26 @@ class HeadScreenWeights {
   int I() const { return I_; }
   int O() const { return O_; }
   int K() const { return K_; }
-  size_t WeightBytes() const { return HeadScreenWeightBytes(I_, O_); }
+  size_t WeightBytes() const { return HeadScreenWeightBytes(I_, O_) + HeadScreenErrorBytes(I_, O_, blk_mse_); }
+  const float* BlockErrors() const { return blk_mse_; }
 
  private:
-  static void CheckScales(const __half* values, size_t count) {
+  static void CheckScales(const __half* values, size_t count, bool confidence) {
     std::vector<uint16_t> bits(count);
     HIP_OK(hipMemcpy(bits.data(), values, count * sizeof(uint16_t), hipMemcpyDeviceToHost));
-    if (std::any_of(bits.begin(), bits.end(), [](uint16_t v) { return (v & 0x7c00u) == 0x7c00u; })) {
-      throw std::domain_error("nonfinite EXL3 lm_head scale");
+    for (const uint16_t v : bits) {
+      const auto magnitude = v & 0x7fffu;
+      if (magnitude >= 0x7c00u) throw std::domain_error("nonfinite EXL3 lm_head scale");
+      // A subnormal can flush to zero on the device and invalidate the screen error estimate.
+      if (confidence && magnitude && magnitude < 0x0400u) throw std::domain_error("subnormal EXL3 lm_head scale");
     }
   }
 
   void Release() noexcept {
     if (words_t_) HIP_OK_CLEANUP(hipFree(words_t_));
     if (scales_t_) HIP_OK_CLEANUP(hipFree(scales_t_));
+    if (blk_mse_) HIP_OK_CLEANUP(hipFree(blk_mse_));
+    blk_mse_ = nullptr;
     words_t_ = nullptr;
     scales_t_ = nullptr;
   }
@@ -885,6 +989,7 @@ class HeadScreenWeights {
   int I_ = 0, O_ = 0, K_ = 0, front_s_ = 0;
   uint4* words_t_ = nullptr;
   __half* scales_t_ = nullptr;
+  float* blk_mse_ = nullptr;
 };
 
 }  // namespace crucible

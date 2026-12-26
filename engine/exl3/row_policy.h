@@ -1,19 +1,25 @@
 // With the R > 1 dense ring (ring_rows.h), 4 lookahead blocks and 24 MiB win
-// at every R on both packs, R=7 included (measured
-// 2026-10-06). The head-K6 h6_ng8 packs use the same table. CRUCIBLE_TUNE_ROWS=0 selects the untuned policy.
+// at every R on tuned packs across headK in {4, 5, 6, 8} and every loadable
+// expertK (including packed verify R = 1..kPackedRows). CRUCIBLE_TUNE_ROWS=0
+// selects the untuned policy.
 #pragma once
 #include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include "../gfx1151/limits.h"
 #include "../switches.h"
+#include "decode_support.h"
 
 namespace crucible {
 struct RowPolicy {
   int fuse=0, cache=0, state=0, blocks=0, mib=16;
   bool operator==(const RowPolicy&) const = default;
 };
+constexpr bool RowPolicyTunedWidths(int headK, int expertK) {
+  return (headK == 4 || headK == 5 || headK == 6 || headK == 8) && LoadableExpertK(expertK);
+}
 inline int RowPolicyInt(SwitchName name, int fallback, int low, int high) {
   const char* text=SwitchText(name);
   if (!text) return fallback;
@@ -27,15 +33,13 @@ inline int RowPolicyInt(SwitchName name, int fallback, int low, int high) {
 inline RowPolicy ResolveRowPolicy(int rows, int headK, int expertK) {
   constexpr RowPolicy tuned{3,4,4,4,24};
   constexpr std::array<RowPolicy,8> regular{tuned,tuned,tuned,tuned,tuned,tuned,tuned,tuned};
-  constexpr std::array<RowPolicy,8> quality=regular;
   RowPolicy policy;
-  // Packed verify passes (9..16 rows) take the 8-row entry.
-  if (RowPolicyInt("CRUCIBLE_TUNE_ROWS",1,0,1) && rows>=1 && rows<=16) {
+  // Packed verify passes (9..kPackedRows) take the 8-row entry.
+  if (RowPolicyInt("CRUCIBLE_TUNE_ROWS",1,0,1) && rows>=1 && rows<=kPackedRows) {
     const int row=rows<8 ? rows : 8;
-    if (headK==5 && expertK==3) policy=regular[row-1];
-    // Every head-K6 or head-K8 pack takes the quality table: the h6_ng8 packs (routed K2..K5) keep the
-    // same token IDs with it, and their layer-0 routed width is not 4.
-    else if (headK==6 || headK==8) policy=quality[row-1];
+    // Covers head-K4/K5/K6/K8 packs across all loadable routed expert widths
+    // (turboderp 3.17/3.65/4.17, 3.05/4.05/4.08/h6_ng8, ProCreations 4.5/5.05/6.05).
+    if (RowPolicyTunedWidths(headK, expertK)) policy=regular[row-1];
   }
   policy.fuse=RowPolicyInt("CRUCIBLE_FUSE",policy.fuse,0,3);
   policy.cache=RowPolicyInt("CRUCIBLE_STATIC_CACHE",policy.cache,0,4);

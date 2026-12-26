@@ -10,6 +10,8 @@ pub(crate) struct Modifiers {
     pub canon: bool,
     pub passes: i64,
     pub ablate: bool,
+    /// None is ordinary inference. Zero means infer the width from reasoning_effort.
+    pub pro: Option<usize>,
 }
 
 impl Modifiers {
@@ -20,12 +22,13 @@ impl Modifiers {
                 canon: bits & 4 != 0,
                 passes: if bits & 2 != 0 { DEFAULT_LOOP_PASSES } else { 0 },
                 ablate: bits & 1 != 0,
+                pro: None,
             })
             .filter(move |m| (!m.canon || canon) && (m.passes == 0 || looping) && (!m.ablate || ablate))
     }
 
     pub fn names(self) -> impl Iterator<Item = &'static str> {
-        [(self.canon, "prime"), (self.passes > 0, "loop"), (self.ablate, "ablit")]
+        [(self.canon, "prime"), (self.passes > 0, "loop"), (self.ablate, "ablit"), (self.pro.is_some(), "pro")]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
     }
@@ -35,6 +38,9 @@ impl Modifiers {
         for name in self.names() {
             id.push('-');
             id.push_str(name);
+        }
+        if let Some(n @ 1..) = self.pro {
+            id.push_str(&format!("-n{n}"));
         }
         id
     }
@@ -74,11 +80,11 @@ fn strip_modifier_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn starts_with_modifier(s: &str) -> bool {
-    ["-prime", "-canon", "-loop", "-ablit"].iter().any(|k| strip_modifier_prefix(s, k).is_some())
+    ["-prime", "-canon", "-loop", "-ablit", "-pro"].iter().any(|k| strip_modifier_prefix(s, k).is_some())
 }
 
 fn is_modifier_token(token: &str) -> bool {
-    matches!(token, "prime" | "canon" | "loop" | "ablit" | "looped" | "abliterated")
+    matches!(token, "prime" | "canon" | "loop" | "ablit" | "looped" | "abliterated" | "pro" | "n4" | "n8" | "n16")
 }
 
 fn classify_loop_tail(tail: &str) -> Result<i64, SuffixError> {
@@ -96,24 +102,44 @@ fn classify_loop_tail(tail: &str) -> Result<i64, SuffixError> {
 }
 
 fn parse_suffix(s: &str) -> Result<Modifiers, SuffixError> {
+    if s.starts_with('-') && s.split('-').any(|part| part == "pro") {
+        let (head, tail) = s.rsplit_once("-pro").ok_or(SuffixError::BadOrder)?;
+        if !starts_with_modifier(s) && !head.split('-').skip(1).all(is_modifier_token) {
+            return Err(SuffixError::NotModifier);
+        }
+        let n = match tail {
+            "" => 0,
+            "-n4" => 4,
+            "-n8" => 8,
+            "-n16" => 16,
+            _ => return Err(SuffixError::BadOrder),
+        };
+        let prime = strip_modifier_prefix(head, "-prime");
+        let canon = prime.is_some();
+        let ablate = prime.unwrap_or(head) == "-ablit";
+        if !ablate && !prime.unwrap_or(head).is_empty() {
+            return Err(SuffixError::BadOrder);
+        }
+        return Ok(Modifiers { canon, passes: 0, ablate, pro: Some(n) });
+    }
     // Long IDs predate prime. Their combined form puts ablation first.
     let legacy = s.strip_prefix(ablation::ABLATED_SUFFIX);
     if let Some(count) = legacy.unwrap_or(s).strip_prefix(looped::LOOPED_SUFFIX) {
-        return Ok(Modifiers { canon: false, passes: classify_loop_tail(count)?, ablate: legacy.is_some() });
+        return Ok(Modifiers { canon: false, passes: classify_loop_tail(count)?, ablate: legacy.is_some(), pro: None });
     }
     if legacy == Some("") {
         return Ok(Modifiers { ablate: true, ..Modifiers::default() });
     }
-    // Accept -canon as a silent compatibility alias for -prime.
     let prime = strip_modifier_prefix(s, "-prime").or_else(|| strip_modifier_prefix(s, "-canon"));
     let rest = prime.unwrap_or(s);
     let ablate = rest.strip_suffix("-ablit").filter(|head| head.is_empty() || head.starts_with('-'));
     let middle = ablate.unwrap_or(rest);
     if middle.is_empty() {
-        return Ok(Modifiers { canon: prime.is_some(), passes: 0, ablate: ablate.is_some() });
+        return Ok(Modifiers { canon: prime.is_some(), passes: 0, ablate: ablate.is_some(), pro: None });
     }
     if let Some(count) = strip_modifier_prefix(middle, "-loop") {
-        return Ok(Modifiers { canon: prime.is_some(), passes: classify_loop_tail(count)?, ablate: ablate.is_some() });
+        let passes = classify_loop_tail(count)?;
+        return Ok(Modifiers { canon: prime.is_some(), passes, ablate: ablate.is_some(), pro: None });
     }
     if starts_with_modifier(s) {
         return Err(SuffixError::BadOrder);
@@ -176,7 +202,12 @@ pub(crate) fn resolve<'a>(body: &'a Dict, o: &'a ValidateOptions) -> Result<(&'a
             "model",
         )),
         Some(SuffixError::BadOrder) => {
-            Err(ApiError::param("Use model suffixes in this order: -prime, -loop, -ablit.", "model"))
+            let text = if name.split('-').any(|part| part == "pro") {
+                "Use suffixes in this order: -prime, -ablit, -pro[-n4|-n8|-n16]. Omit -loop with -pro."
+            } else {
+                "Use model suffixes in this order: -prime, -loop, -ablit."
+            };
+            Err(ApiError::param(text, "model"))
         }
         None | Some(SuffixError::NotModifier) => Err(unknown()),
     }
@@ -286,7 +317,9 @@ mod tests {
             assert!(err.message.contains("in this order"), "{bad}: got {:?}", err.message);
         }
         // Unrelated unknown model names still return HTTP 404, including non-delimited prefixes.
-        for unknown in ["other-model", "crucible-v2", "my-alias-v2", "crucible-primer", "crucible-prime2", "crucible-canonical"] {
+        for unknown in
+            ["other-model", "crucible-v2", "my-alias-v2", "crucible-primer", "crucible-prime2", "crucible-canonical"]
+        {
             let err = resolve(&req(unknown), &o).unwrap_err();
             assert_eq!(err.status, 404, "{unknown}: {err:?}");
         }

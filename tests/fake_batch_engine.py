@@ -39,6 +39,9 @@ if append_mode: ready["append"] = True
 # FAKE_FORK=cold takes the field and opens an ordinary request.
 fork_mode = os.environ.get("FAKE_FORK", "")
 if fork_mode: ready["fork"] = True
+if os.environ.get("FAKE_QWEN4_PRO") == "1":
+    ready["model"].update(arch="qwen4_moe", layers=40, hidden=2048)
+    ready.update(fork_route_jitter=True, confidence=1, think_moe_top_k_max=32, output_sampling=1, tool_sampling=1, constraint=1)
 # FAKE_FIT=STEP (cache, streams or context): the engine's start-time memory fit changed the layout (memory stage 2,
 # engine/serve/batched_serve.h BatchFitJson). The requested values come from the arguments; FAKE_SLOT_CONTEXTS is the
 # fitted layout and FAKE_FIT_CACHE_MIB the fitted cache budget. FAKE_FIT_REQUESTED=JSON replaces the requested object.
@@ -262,7 +265,10 @@ def next_token(id, state):
     state["token"] += 1
     state["count"] += 1
     state["output"].append(state["token"])
-    return dict(event="token", request_id=id, slot_generation=state["generation"], id=state["token"])
+    event = dict(event="token", request_id=id, slot_generation=state["generation"], id=state["token"])
+    if state["request"].get("crucible_confidence"):
+        event["tok_conf"] = state["request"]["think_moe_top_k"] / 2
+    return event
 
 
 def done_event(id, state):
@@ -449,6 +455,7 @@ for line in sys.stdin:
                                              slices=SLICES_PER_IMAGE * len(images), slot_resume=resumed)
         opened = dict(event="opened", request_id=command["request_id"], slot_generation=generation,
                       slot_context=contexts[slot], cached_tokens=cached)
+        if "fork_from" in command and fork_mode == "1": opened["forked"] = True
         if images: opened["vision_slices"] = SLICES_PER_IMAGE * len(images)
         events.append(opened)
     elif op == "append":

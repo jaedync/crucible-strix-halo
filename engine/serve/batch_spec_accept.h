@@ -45,7 +45,12 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
       });
     }
   }
-#ifndef QWEN4_MODEL_TARGET
+#ifdef QWEN4_MODEL_TARGET
+  else if (!use_packets && independent && o.top_k == 0 && o.top_p == 1 && o.min_p > 0 && vocab == kVocab &&
+           engine_.HasDeepConf()) {
+    verified = ShortlistVerify(p, first, greedy, o);
+  }
+#else
   else if (!use_packets && independent && o.top_k == 0 && !mtp_overlapped && vocab == kVocab && !NumericsExact()) {
     verified = ShortlistVerify(p, first, greedy, o);
   }

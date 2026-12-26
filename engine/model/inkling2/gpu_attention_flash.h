@@ -139,21 +139,22 @@ struct FlashSmem {
   }
 };
 
-inline int SplitCount(const Inkling2DeviceWorkspace& ws, int n, int pos0) {
+inline int SplitCount(const Inkling2DeviceWorkspace& ws, int n, int pos0, bool verifying = false) {
+  // A small prefill remainder is not a speculative pass.
+  if (!verifying && pos0 < kSplitStart - 1) return 0;
   return AttentionSplits(ws.geom, ws.max_tokens, n, pos0);
 }
 // Grid: (kv_heads, ceil(n_tokens / 16)). Block: 32 * G (wave w owns query head kvh * G + w).
 // rel: [n_tokens, q_heads, DR] clipped and tau-scaled rel vectors. rel_proj: [DR, rel_ext].
 // Kv = uint16_t reads packed BF16 rows. Their bits are the high parts, and the low parts are +0.0.
-template <int G, int DR, int Prec, bool Bf16, bool Split = false, class Kv = float>
-__global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
+template <int G, int DR, int Prec, bool Bf16, bool Split, class Kv>
+__device__ __forceinline__ void FlashAttentionTile(
     const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
     const std::type_identity_t<Kv>* __restrict__ k_chunk, const std::type_identity_t<Kv>* __restrict__ v_chunk,
     const float* __restrict__ rel, const float* __restrict__ rel_proj,
     const float* __restrict__ sinks, const float* __restrict__ gate_lin,
-    int n_tokens, int pos_arg, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
-    bool bf16_act, float* __restrict__ attn_gated_out, const int* pos_dev = nullptr, int chunk_pitch = 0) {
-  const int pos0 = Split ? DevicePosition(pos_arg, pos_dev) : pos_arg;
+    int n_tokens, int pos0, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
+    bool bf16_act, float* __restrict__ attn_gated_out, int chunk_pitch, int tile, int parts, int slice) {
   constexpr int HD = kFlashHd, BQ = kFlashBq, BN = kFlashBn, NT = 32 * G;
   constexpr int SLOTS = BQ + BN;  // 47 used, one pad row.
   constexpr bool kScoreLo = Prec != kFlashPlain && Prec != kFlashRounded, kValueLo = Prec == kFlashFull;
@@ -168,9 +169,8 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
   // Late query tiles see the most keys. Start them first so the short tiles fill the tail.
   // The last tile is private to each query. In WMMA, a zero probability
   // does not remove the rounding effect of a future, nonzero V element.
-  const int parts = Split ? int(gridDim.z) - n_tokens + 1 : 1;
-  const bool tail = Split && int(blockIdx.z) >= parts - 1;
-  const int q_row0 = tail ? int(blockIdx.z) - (parts - 1) : int(gridDim.y - 1 - blockIdx.y) * BQ;
+  const bool tail = Split && slice >= parts - 1;
+  const int q_row0 = tail ? slice - (parts - 1) : tile * BQ;
   if (q_row0 >= n_tokens) return;
   const int tid = threadIdx.x;
   const int w = tid >> 5, lane = tid & 31, r = lane & 15, hi = lane >> 4;
@@ -241,7 +241,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
   // tile must not move earlier keys to a different partial sum.
   if constexpr (Split) {
     const int last = (pos_max / BN) * BN;
-    range.k_min = tail ? last : int(blockIdx.z) * BN;
+    range.k_min = tail ? last : slice * BN;
     if (!tail) range.k_max = last - 1;
   }
   const int key_stride = Split ? (parts - 1) * BN : BN;
@@ -474,7 +474,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
 
   if (!live) return;
   if constexpr (Split) {
-    const int part = tail ? parts - 1 : int(blockIdx.z);
+    const int part = tail ? parts - 1 : slice;
     float* p = attn_gated_out + (row_qh * parts + part) * kSplitPartStride;
     if (!hi) {
       p[0] = m_run;
@@ -500,6 +500,20 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
       attn_gated_out[oidx] = DevMaybeBf16(o_acc[dt][z] * norm * DevSigmoid(gate_lin[oidx]), bf16_act);
     }
   }
+}
+
+template <int G, int DR, int Prec, bool Bf16, bool Split = false, class Kv = float>
+__global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
+    const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    const std::type_identity_t<Kv>* __restrict__ k_chunk, const std::type_identity_t<Kv>* __restrict__ v_chunk,
+    const float* __restrict__ rel, const float* __restrict__ rel_proj,
+    const float* __restrict__ sinks, const float* __restrict__ gate_lin,
+    int n_tokens, int pos_arg, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
+    bool bf16_act, float* __restrict__ attn_gated_out, const int* pos_dev = nullptr, int chunk_pitch = 0) {
+  const int parts = Split ? int(gridDim.z) - n_tokens + 1 : 1;
+  FlashAttentionTile<G, DR, Prec, Bf16, Split>(q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks,
+      gate_lin, n_tokens, Split ? DevicePosition(pos_arg, pos_dev) : pos_arg, q_heads, rel_ext, sliding_window,
+      kv_cap, is_full, bf16_act, attn_gated_out, chunk_pitch, gridDim.y - 1 - blockIdx.y, parts, blockIdx.z);
 }
 
 // The fused path needs the Mini shape: head_dim 128, 3 query heads per KV head, d_rel 16.

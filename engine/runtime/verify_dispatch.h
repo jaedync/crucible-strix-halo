@@ -110,6 +110,17 @@ inline bool OverlappingMtpWindowFits(int mtp_pos, int R, int mtp_capacity) {
   return R <= kMaxRows && ContextRowsFit(mtp_pos, R - 1, mtp_capacity, kMaxRows);
 }
 
+// VerifyWmmaOutSplitKernel<K> covers front-order G.a_out projections for K in {5, 6, 7, 8} at R = 17..32.
+constexpr bool VerifyWmmaOutSplitWidthSupported(int K) {
+  return K >= 5 && K <= 8;
+}
+
+// Qwen4 int8 HC WMMA HiLo dispatch (HcRead and MtpSpans): wins from R = 7..kHcWRowsMax when !exact;
+// R = 1..6 keep scalar VALU LaunchHcQ8Rows and CRUCIBLE_EXACT=1 disables WMMA HiLo.
+constexpr bool UseHcQ8WmmaHiLo(bool has_q8, bool exact, int rows) {
+  return has_q8 && !exact && rows >= 7 && rows <= kHcWRowsMax;
+}
+
 // Upper-bound device bytes allocated by Engine::WarmPlans(max_rows) across r = 1..max_rows for EXL3 checkpoints.
 // Mirrors Build() descriptor tables (LinJob=96B, GemvItem=16B, XfItem=12B) for dense attention, LM head, and MoE.
 // Skipping unused XfItem tables on MoE fixedS expert groups (include_moe_xf = false) keeps r = 1..32 well within

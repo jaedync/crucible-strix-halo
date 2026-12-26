@@ -6,7 +6,7 @@ use super::super::{formats, memory_fit};
 use super::{
     budget_for_family, effective_budget_bytes, flashnext_slot_256k_bytes, qwen4_moe_slot_256k_bytes,
     reserve_mib_for_class, CheckpointFootprint, HostMemory, MemoryClass, UmaDefaults, BYTES_PER_MIB, CACHE_96G_MIB,
-    CACHE_TIGHT_MIB, QWEN_VISION_SCRATCH_BYTES, WIDE_STREAM_SCRATCH_CUSHION_BYTES,
+    CACHE_TIGHT_MIB, QsaLayout, WIDE_STREAM_SCRATCH_CUSHION_BYTES,
 };
 
 fn recommend_inkling2_defaults(
@@ -54,13 +54,12 @@ fn recommend_inkling2_defaults(
 }
 
 fn recommend_muse_glimmer_defaults_inner(
-    dflash: bool,
+    layout: crate::cli::muse_fit::Layout,
     host: &HostMemory,
     cfg: &formats::MuseGlimmerConfig,
     weights_bytes: u64,
     budget_bytes: u64,
     reserve_mib: i64,
-    prefill_rows: i64,
 ) -> UmaDefaults {
     let candidates: &[(i64, i64, i64)] = match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => &[
@@ -82,22 +81,8 @@ fn recommend_muse_glimmer_defaults_inner(
     };
     let reserve_bytes = (reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
     for &(streams, ctx, cache_mib) in candidates {
-        if weights_bytes == 0
-            || memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
-                budget_bytes,
-                weights_bytes,
-                reserve_bytes,
-                cfg,
-                streams,
-                ctx,
-                0,
-                0,
-                cache_mib,
-                prefill_rows,
-                dflash,
-            )
-            .is_ok()
-        {
+        let plan = crate::cli::muse_fit::Layout { full: (streams, ctx), cache_mib, ..layout };
+        if weights_bytes == 0 || plan.fits(budget_bytes, weights_bytes, reserve_bytes, cfg).is_ok() {
             return UmaDefaults {
                 class: host.class,
                 streams,
@@ -138,7 +123,12 @@ pub fn recommend_muse_glimmer_defaults_with_prefill(
         return defaults;
     };
     let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
-    recommend_muse_glimmer_defaults_inner(dflash, host, cfg, weights_bytes, budget_bytes, reserve_mib, prefill_rows)
+    recommend_muse_glimmer_defaults_inner(
+        crate::cli::muse_fit::Layout {
+            draft: dflash.then_some(crate::cli::muse_fit::DENSE), prefill_rows, ..Default::default()
+        },
+        host, cfg, weights_bytes, budget_bytes, reserve_mib,
+    )
 }
 
 /// Recommend UMA defaults for a Muse-Glimmer checkpoint using the default fast prefill grid.
@@ -358,19 +348,22 @@ pub(in crate::cli) fn recommend_with_run(
         UmaSizing::MuseGlimmer => {
             let cfg = ckpt.muse_glimmer_config.clone().unwrap_or_else(formats::MuseGlimmerConfig::model_15_30b);
             recommend_muse_glimmer_defaults_inner(
-                moe.dflash, host, &cfg, ckpt.weights_bytes, budget_bytes, reserve_mib, moe.prefill.unwrap_or(0),
+                crate::cli::muse_fit::Layout {
+                    draft: moe.muse_draft(), prefill_rows: moe.prefill.unwrap_or(0), exact: run.exact, ..Default::default()
+                },
+                host, &cfg, ckpt.weights_bytes, budget_bytes, reserve_mib,
             )
         }
         UmaSizing::Qsa | UmaSizing::DenseQsa => {
-            let fixed_bytes = qsa_fixed_bytes(ckpt, ple_host, run.vision, moe, reserve_mib);
+            let fixed_bytes = qsa_fixed_bytes(ckpt, ple_host, moe, reserve_mib);
             let headroom = budget_bytes.saturating_sub(fixed_bytes);
-            recommend_qsa_defaults(host.class, ckpt, headroom, reserve_mib, full_cache_mib)
+            recommend_qsa_defaults(host.class, ckpt, headroom, reserve_mib, full_cache_mib, run.vision, moe)
         }
     })
 }
 
 /// The bytes that a QSA layout needs before its first slot.
-fn qsa_fixed_bytes(ckpt: &CheckpointFootprint, ple_host: bool, vision: bool, moe: MoeFit, reserve_mib: i64) -> u64 {
+fn qsa_fixed_bytes(ckpt: &CheckpointFootprint, ple_host: bool, moe: MoeFit, reserve_mib: i64) -> u64 {
     let dense = ckpt.family.uma_policy().sizing == UmaSizing::DenseQsa;
     // Under CRUCIBLE_PLE_HOST=1, ngram_embedding.safetensors is demand-paged from disk in the OS page cache
     // (reclaimable, already reflected in MemAvailable), not pinned GPU VRAM. Only charge ple_bytes when the
@@ -379,7 +372,6 @@ fn qsa_fixed_bytes(ckpt: &CheckpointFootprint, ple_host: bool, vision: bool, moe
     ckpt.weights_bytes
         .saturating_add(ple_overhead)
         .saturating_add(ckpt.head_screen_bytes)
-        .saturating_add(if vision { QWEN_VISION_SCRATCH_BYTES } else { 0 })
         .saturating_add(if dense { 0 } else { moe.stage_bytes(ckpt.family.is_qwen4()) })
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB))
 }
@@ -391,6 +383,8 @@ fn recommend_qsa_defaults(
     headroom: u64,
     reserve_mib: i64,
     full_cache_mib: i64,
+    vision: bool,
+    moe: MoeFit,
 ) -> UmaDefaults {
     let is_qwen4 = ckpt.family.is_qwen4();
     let dense = ckpt.family.uma_policy().sizing == UmaSizing::DenseQsa;
@@ -406,12 +400,14 @@ fn recommend_qsa_defaults(
     };
 
     // Full slots use the shared pool unless a loop adapter or native PD requires host memory.
-    let full_headroom = headroom.saturating_sub((full_cache_mib as u64) * BYTES_PER_MIB);
+    let full_headroom = headroom.saturating_sub(super::qsa_cache_bytes(full_cache_mib, true));
+    let auxiliary = |streams| QsaLayout { streams, ctx: CTX_DEFAULT, vision, ..Default::default() }
+        .auxiliary(ckpt, moe, super::qsa::hidden_size(ckpt));
     // Four dense slots also need the scratch margin, independent of the snapshot budget.
     let four_need =
-        slot_bytes.saturating_mul(4).saturating_add(if dense { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 });
+        slot_bytes.saturating_mul(4).saturating_add(auxiliary(4)).saturating_add(if dense { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 });
     let short_need =
-        slot_bytes.saturating_mul(3).saturating_add((CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB);
+        slot_bytes.saturating_mul(3).saturating_add(auxiliary(4)).saturating_add((CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB);
     let full_slots = |streams, ctx| UmaDefaults {
         class,
         streams,
@@ -430,7 +426,7 @@ fn recommend_qsa_defaults(
     // More than four streams need a 4 GiB runtime scratch and working-set cushion.
     let fits = |streams: i64| {
         let cushion = if streams > 4 { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 };
-        full_headroom >= slot_bytes.saturating_mul(streams as u64).saturating_add(cushion)
+        full_headroom >= slot_bytes.saturating_mul(streams as u64).saturating_add(cushion).saturating_add(auxiliary(streams))
     };
     match class {
         MemoryClass::Full128G | MemoryClass::Unknown => {
@@ -458,7 +454,7 @@ fn recommend_qsa_defaults(
                 full_slots(4, CTX_DEFAULT)
             } else if is_qwen4 && has_weights && headroom >= short_need {
                 split_slots(3, CTX_DEFAULT, 1, 65536)
-            } else if full_headroom >= slot_bytes.saturating_mul(2) || !has_weights {
+            } else if fits(2) || !has_weights {
                 full_slots(2, CTX_DEFAULT)
             } else {
                 split_slots(2, 131072, 1, 32768)

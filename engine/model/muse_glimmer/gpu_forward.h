@@ -6,6 +6,7 @@
 #include "forward_graph_cache.h"
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
+#include "gpu_spec_attn_gqa4.h"
 
 #include <algorithm>
 #include <array>
@@ -420,6 +421,7 @@ inline void EnqueueMuseForwardSingle(
   if (pos0 + max_depth >= st.max_ctx || (stage && pos0 + R > st.max_ctx)) {
     throw std::out_of_range("muse_glimmer: sequence exceeds max_ctx");
   }
+  ws.pass_wait.Begin(R >= crucible::runtime::kLongPassMinRows);
 
   const bool exact = force_exact || crucible::NumericsExact();
 
@@ -513,6 +515,8 @@ inline std::vector<float> ForwardTokensGpu(
     const dflash::TreePaths* tree = nullptr, bool force_exact = false,
     MuseForwardGraphs* graphs = nullptr) {
   EnqueueMuseForwardSingle(dw, tokens, st, ws, bf16_act, stream, logits_mode, stage, taps, tree, force_exact, graphs);
+  // Sleep before sync or pageable D2H copy on long prompt passes so the CPU yields package power to the GPU.
+  ws.pass_wait.Sleep(stream);
   if (logits_mode == ForwardLogitsMode::kSkipLogits) {
     HIP_OK(hipStreamSynchronize(stream));
     return {};
@@ -573,7 +577,11 @@ inline void EnqueueMuseForwardSlotsBody(
           ws.q, ws.k, ws.v, ks, vs, sks, svs, meta, rows_per_slot,
           g.q_heads, g.kv_heads, g.head_dim, g.rms_norm_eps, dl.use_rope, g.rope_theta,
           dl.is_full, bf16_act, d_trees, meta_dev);
-      if (!exact && staged && rows_per_slot >= 2 && g.head_dim == 128) {
+      if (staged && UseMuseSpecGqa4(g, B, rows_per_slot, exact)) {
+        MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(g.q_heads / 4, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
+            ws.q, ws.gate, ks, vs, sks, svs, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
+            g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
+      } else if (!exact && staged && rows_per_slot >= 2 && g.head_dim == 128) {
         MuseAttnSpecSlotsWmmaKernel<Kv><<<dim3(g.q_heads, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
             ws.q, ws.gate, ks, vs, sks, svs, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
@@ -668,6 +676,7 @@ inline void EnqueueMuseForwardSlots(
     meta.swa_cap[b] = slots[size_t(b)]->swa_cap;
     meta.max_ctx[b] = slots[size_t(b)]->max_ctx;
   }
+  ws.pass_wait.Begin(false);
 
   const bool exact = force_exact || crucible::NumericsExact();
 

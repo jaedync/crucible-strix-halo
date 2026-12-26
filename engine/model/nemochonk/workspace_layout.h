@@ -68,10 +68,11 @@ struct PhasePlan {
 
   // Chunk limits for non-16K-panel paths so peak buffers stay bounded with zero 16K panel slowdown.
   static constexpr int kRecChunk = Rows < 8192 ? Rows : 8192;
-  static constexpr int kRecFp32Chunk = Rows < 4096 ? Rows : 4096;
+  static constexpr int kRecFp32Chunk = kRecChunk / 2;
   static constexpr int kTeachChunk = Rows < 4096 ? Rows : 4096;
   static constexpr int kAttnFp32Chunk = Rows < 8192 ? Rows : 8192;
   static constexpr int kAttnFallbackChunk = Rows < 4096 ? Rows : 4096;
+  static constexpr size_t kTileWords = size_t(kGdpInput) * size_t(kWidth);
 
   // Individual buffer byte capacities.
   static constexpr size_t kMidBytes =
@@ -106,6 +107,22 @@ struct PhasePlan {
       std::max(size_t(Rows) * size_t(kWidth) * sizeof(uint16_t),
                size_t(kTeachChunk) * 2u * size_t(kWidth) * sizeof(float));
   static constexpr size_t kExpandedBytes = size_t(9216) * size_t(kWidth) * sizeof(uint16_t);
+
+  // C1: FP32 GDP scan inputs fit strictly inside expert_mid across 4K, 8K, and 16K pass sizes.
+  static_assert(size_t(kRecFp32Chunk) * size_t(kGdpInput) * sizeof(float) <= kExpertMidBytes);
+  static_assert(size_t(Rows) * size_t(kGdpOutput) * sizeof(uint16_t) +
+                    size_t(kRecChunk) * size_t(kWidth) * sizeof(uint16_t) <=
+                kPreparedBytes);
+
+  // C2: Attention fallback chunks fit gpu.prepared, heads, and tiles_ (108 MiB) across all pass sizes.
+  static_assert(size_t(kAttnFallbackChunk) * size_t(kWidth) * sizeof(float) <= kPreparedBytes);
+  static_assert(size_t(kAttnFallbackChunk) * 4096u * sizeof(float) <= kPreparedBytes);
+  static_assert(size_t(kAttnFallbackChunk) * 4096u * sizeof(float) <= kHeadsBytes);
+  static_assert((size_t(4608) + size_t(kAttnFallbackChunk)) * size_t(kWidth) <= kTileWords);
+  static_assert((size_t(4096) + size_t(kAttnFallbackChunk)) * size_t(kWidth) <= kTileWords);
+  static_assert((size_t(kWidth) + size_t(kAttnFallbackChunk)) * 4096u <= kTileWords);
+  static_assert(size_t(kAttnFp32Chunk) * size_t(kWidth) * sizeof(float) <= kPreparedBytes);
+  static_assert(size_t(kAttnFp32Chunk) * 4096u * sizeof(uint16_t) <= kPreparedBytes);
 
   // Decode-only prompt save bank and layer-interleave stash live in [16 MiB, 136 MiB),
   // strictly past decode expert_mid (<= 16 MiB) and before MoE expert_rows (136 MiB).
@@ -263,8 +280,11 @@ struct PhasePlan {
       return false;
 
     // 7. Decode (m <= 32) with PromptBank (slots == 1) and LayerPause stash live simultaneously:
-    // DecodeGdp + DecodeAttention + DecodeMixture + DraftRows all live in small prefixes of their slots.
-    constexpr size_t kDecExpertMid = size_t(kMaxSlots) * size_t(kVocab) * sizeof(float);  // 16 MiB (DraftRows prior max)
+    // DecodeGdp + DecodeAttention + DecodeMixture + Batched Verify + DraftRows all live in small prefixes of their slots.
+    constexpr size_t kDecExpertMid = std::max(
+        size_t(kMaxSlots) * size_t(kVocab) * sizeof(float),                     // 16 MiB (DraftRows prior max)
+        size_t(kBatchRows) * size_t(kMaxRouteK) * size_t(kInner) * sizeof(float));  // 16 MiB (32x32 routed W1)
+    constexpr size_t kDecMid = size_t(kBatchRows) * size_t(kDenseWidth) * sizeof(float);  // 1.5 MiB (Dense batched)
     constexpr size_t kDecK = size_t(kFusedRows) * size_t(kInner) * sizeof(float);         // 256 KiB (DecodeMixture shared)
     constexpr size_t kDecV = size_t(kBatchRows) * 256u * sizeof(float);
     constexpr size_t kDecIq = size_t(kBatchRows) * 512u * sizeof(float);
@@ -275,7 +295,9 @@ struct PhasePlan {
     constexpr size_t kDecRouting = size_t(kBatchRows) * size_t(kExperts) * sizeof(float);
     constexpr size_t kDecMixture = size_t(kBatchRows) * size_t(kLatent) * sizeof(float);
     constexpr size_t kDecRouted = size_t(kBatchRows) * size_t(kWidth) * sizeof(float);
-    constexpr size_t kDecExpertOut = size_t(kFusedRows) * size_t(kMaxRouteK) * size_t(kLatent) * sizeof(float);
+    constexpr size_t kDecExpertOut = size_t(kBatchRows) * size_t(kMaxRouteK) * size_t(kLatent) * sizeof(float);
+    constexpr size_t kDecPrepared = size_t(kBatchRows) * size_t(kDenseWidth) * sizeof(float);
+    if (kDecMid > kOffPauseStash) return false;
     if (!AllDisjoint({{"dec_expert_mid", kOffExpertMid, kOffExpertMid + kDecExpertMid},
                       {"pause_stash", kOffPauseStash, kOffPauseStash + kPauseStashBytes},
                       {"prompt_bank", kOffPromptBank, kOffPromptBank + kPromptBankBytes},
@@ -293,14 +315,15 @@ struct PhasePlan {
                      kPhaseArenaBytes))
       return false;
 
-    // 7b. DecodeMixture (after Attention): dec_expert_mid + dec_k (shared) + dec_routed + dec_mixture + dec_prepared.
+    // 7b. DecodeMixture / Batched Mixture (after Attention): expert_mid + expert_out + shared k + routed + mixture + prepared.
     if (!AllDisjoint({{"dec_expert_mid", kOffExpertMid, kOffExpertMid + kDecExpertMid},
                       {"pause_stash", kOffPauseStash, kOffPauseStash + kPauseStashBytes},
                       {"prompt_bank", kOffPromptBank, kOffPromptBank + kPromptBankBytes},
+                      {"dec_expert_out", kOffExpertOut, kOffExpertOut + kDecExpertOut},
                       {"dec_k_shared", kOffK, kOffK + kDecK},
                       {"dec_routed", kOffRouted, kOffRouted + kDecRouted},
                       {"dec_mixture", kOffMixture, kOffMixture + kDecMixture},
-                      {"dec_prepared", kOffPrepared, kOffPrepared + size_t(kBatchRows) * 4096u * sizeof(float)}},
+                      {"dec_prepared", kOffPrepared, kOffPrepared + kDecPrepared}},
                      kPhaseArenaBytes))
       return false;
 

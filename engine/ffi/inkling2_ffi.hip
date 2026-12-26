@@ -519,31 +519,19 @@ class Inkling2GpuSession final : public SessionBackend {
     if (!crucible::NumericsExact() && dflash_ && ids.size() >= 2 && ids.size() <= size_t(kSlotBatchMax) &&
         ids.size() <= verify_stagings_.size()) {
       const int block = dflash_->geom.block_size;
-      bool all_batch_dflash = (int(ids.size()) * block <= ws_.max_tokens) &&
-                              (int(ids.size()) * block <= ws_.max_logit_rows) &&
-                              (int(ids.size()) * block <= crucible::inkling2::Inkling2DeviceWorkspace::kSampleMaxRows);
-      for (uint64_t id : ids) {
-        if (!all_batch_dflash) break;
-        const auto& r = requests_.at(id);
-        const int remaining = r.req.max_tokens - r.generated;
-        const int room_ctx = r.state.max_ctx - r.state.pos;
-        const int draft_room = dflash_->geom.max_context - r.state.pos;
-        if (!r.dflash_state || r.req.spec <= 0 || r.req.spec > crucible::inkling2::kInkling2MaxSpecDrafts ||
-            r.MaySwitchRoute() || r.state.route != requests_.at(ids.front()).state.route || !CanGpuSampleRequest(r) ||
-            remaining <= 1 || room_ctx < block || block > draft_room ||
-            r.state.pos + block >= crucible::inkling2::kSplitStart) {
-          all_batch_dflash = false;
-          break;
+      const int rows = int(ids.size()) * block;
+      if (rows <= ws_.max_tokens && rows <= ws_.max_logit_rows &&
+          rows <= crucible::inkling2::Inkling2DeviceWorkspace::kSampleMaxRows) {
+        std::vector<int> limits;
+        limits.reserve(ids.size());
+        for (uint64_t id : ids) {
+          const auto& r = requests_.at(id);
+          if (r.state.route != requests_.at(ids.front()).state.route) break;
+          const int limit = BatchDraftLimit(r, block);
+          if (limit <= 0) break;
+          limits.push_back(limit);
         }
-        const int requested = std::min({r.req.spec, crucible::inkling2::kInkling2MaxSpecDrafts, remaining - 1,
-                                        room_ctx - 1, block - 1});
-        if (crucible::inkling2::SplitVerifyRows(r.state.pos, requested + 1) - 1 <= 0) {
-          all_batch_dflash = false;
-          break;
-        }
-      }
-      if (all_batch_dflash) {
-        return BatchedDFlashStep(ids);
+        if (limits.size() == ids.size()) return BatchedDFlashStep(ids, limits);
       }
     }
     // Serial DFlash beats batched AR for two slots. Also use serial verification for
@@ -802,23 +790,21 @@ class Inkling2GpuSession final : public SessionBackend {
     }
   }
 
-  Events BatchedDFlashStep(const std::vector<uint64_t>& ids) {
+  int BatchDraftLimit(const Inkling2GpuRequest& r, int block) const {
+    // Verification pads every slot to the longest proposal, even when this slot stops early.
+    if (!r.dflash_state || r.req.spec <= 0 || r.req.spec > crucible::inkling2::kInkling2MaxSpecDrafts ||
+        r.MaySwitchRoute() || !CanGpuSampleRequest(r) || r.state.max_ctx - r.state.pos < block ||
+        dflash_->geom.max_context - r.state.pos < block) return 0;
+    return std::min({r.req.spec, r.req.max_tokens - r.generated - 1, block - 1});
+  }
+
+  Events BatchedDFlashStep(const std::vector<uint64_t>& ids, const std::vector<int>& max_drafts) {
     const int B = int(ids.size());
     const int vocab = dw_.geom.unpadded_vocab;
     const int unembed_stride = dw_.unembed.IsExl3() ? dw_.unembed.out_dim : vocab;
-    const int block = dflash_->geom.block_size;
     std::vector<Inkling2GpuRequest*> reqs;
     reqs.reserve(size_t(B));
-    std::vector<int> max_drafts(size_t(B), 0);
-    for (int b = 0; b < B; ++b) {
-      Inkling2GpuRequest& r = requests_.at(ids[size_t(b)]);
-      reqs.push_back(&r);
-      const int remaining = r.req.max_tokens - r.generated;
-      const int room_ctx = r.state.max_ctx - r.state.pos;
-      const int requested = std::min({r.req.spec, crucible::inkling2::kInkling2MaxSpecDrafts, remaining - 1,
-                                      room_ctx - 1, block - 1});
-      max_drafts[size_t(b)] = crucible::inkling2::SplitVerifyRows(r.state.pos, requested + 1) - 1;
-    }
+    for (uint64_t id : ids) reqs.push_back(&requests_.at(id));
 
     auto make_is_stop = [this](const Inkling2GpuRequest& r) {
       return [&r, eos = dw_.geom.eos](int tok) { return r.Stops(tok, eos); };
@@ -848,6 +834,9 @@ class Inkling2GpuSession final : public SessionBackend {
 
       const auto proposals = crucible::inkling2::ProposeDFlashBatchTu(
           *dflash_, crucible::inkling2::DFlashTargetHeadFrom(dw_), &ws_, dreqs, *draft_ws_, stream_.handle);
+      if (proposals.size() != reqs.size()) {
+        throw std::logic_error("inkling2: DFlash proposal count differs from the slot count");
+      }
       std::vector<std::vector<int>> drafts(static_cast<size_t>(B));
       int max_draft_len = 0;
       for (int b = 0; b < B; ++b) {
@@ -1193,7 +1182,7 @@ class Inkling2GpuEngine final : public EngineBackend {
     }
     info_.vocab = geom_.unpadded_vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : (crucible::NumericsExact() ? 256 : 2048);
+    info_.prefill_rows = inkling2::PrefillRows(config.prefill_rows, crucible::NumericsExact());
     if (geom_.top_k != geom_.NativeTopK()) {
       info_.prefill_rows = crucible::inkling2::Inkling2MaxPrefillRowsForTopK(info_.prefill_rows, geom_.top_k);
     }

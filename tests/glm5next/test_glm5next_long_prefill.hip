@@ -79,7 +79,7 @@ std::vector<float> Measure(const Glm5NextDeviceMlaWeights& weights, Glm5NextDevi
   const auto buf = SparseBuffers(g, ws, rows, keys, !crucible::NumericsExact());
   // Use a precomputed index so repeated measurements never change a partial pool.
   auto run = [&](Glm5NextStepProfiler* prof) {
-    RunMlaDsaSublayerGpu(g, weights, slot, &slot, keys - rows, ws.sub_in, rows, ws.sub_out, ws,
+    RunMlaDsaSublayerGpu(g, weights, slot, &slot, keys, keys - rows, ws.sub_in, rows, ws.sub_out, ws,
                         nullptr, nullptr, 0, false, context, prof);
     HIP_OK(hipDeviceSynchronize());
   };

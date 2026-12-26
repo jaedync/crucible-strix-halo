@@ -258,6 +258,7 @@ When multiple active sequences reach the hard pool ceiling and no segment expans
 - [batch.rs](../rust/crucible-server/src/sched/batch.rs) keeps the client HTTP/SSE connection open with `: keepalive` heartbeats while the request waits in `PausedLifo`.
 - Once an older sequence completes and frees pages, the scheduler re-opens the paused request with `prompt + generated_tokens` and `remaining_max_tokens`, reusing cached prefix pages and continuing the stream with zero lost or duplicated tokens.
 - If a single active sequence hits the hard pool ceiling with zero reclaimable pages, the engine ends it cleanly with `finish_reason: "length"` (`pool_limit: true`).
+- On Qwen 4 and Flash Next, a sequence that needs more pages than the pool has at its full size ends the same way, also while other sequences run. No other sequence pauses for it.
 - Client disconnects during `PausedLifo` or `QueuedFifo` release all bookkeeping immediately.
 
 ### Multi-stream auto-default

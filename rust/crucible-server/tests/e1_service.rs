@@ -10,6 +10,43 @@ use e1_common::fakes::*;
 #[allow(unused_imports)]
 use e1_common::*;
 
+#[test]
+fn native_million_position_families_fit_without_yarn() {
+    for family in ["inkling2", "muse_glimmer"] {
+        for rope_reserve in [None, Some(32768)] {
+            let mut tokenizer = FakeTokenizer::new(vec![1]);
+            tokenizer.flags = vec![family];
+            let options = ServiceOptions { rope_reserve, ..Default::default() };
+            let (s, _) = service(FakeBackend::new(Value::Int(524_288)), tokenizer, options);
+            let mut request = crucible_server::request::Request::new("chat", "m", 1, 0);
+            request.max_tokens_all = true;
+            let fitted = s.fit(&request, 262_144).unwrap();
+            assert_eq!(fitted.max_tokens, 262_145, "{family} {rope_reserve:?}");
+            assert!(fitted.rope_mode.is_none());
+        }
+    }
+}
+
+#[test]
+fn skipped_thinking_rebases_near_greedy_tools_without_vendor_penalties() {
+    let mut o = opts("crucible");
+    o.defaults.non_thinking = Some(Box::new(ServerDefaults {
+        temperature: 0.7, presence_penalty: 1.5, greedy_penalties: Some([0.25, 0.0, 1.0]), ..Default::default()
+    }));
+    let mut t = FakeTokenizer::new(vec![1]);
+    t.has = vec!["think_close_ids"];
+    let options = ServiceOptions {
+        defaults: o.defaults.clone(), min_thinking_tokens: 256, thinking_answer_room: Some(1024), ..Default::default()
+    };
+    let (s, _) = service(FakeBackend::new(Value::Int(512)), t, options);
+    let r = validate(r#"{"messages":[{"role":"user","content":"Hi"}],"enable_thinking":true,
+        "max_tokens":64,"tool_sampling":{"temperature":0.05}}"#, "chat", &o).unwrap();
+    let (planned, _, _) = s.plan(&r).unwrap();
+    assert!(!planned.enable_thinking);
+    assert_eq!(planned.presence_penalty, 1.5);
+    assert_eq!(planned.tool_sampling.unwrap().presence_penalty, 0.25);
+}
+
 /// server/tests/test_server_defaults.py::FitTest::test_max_takes_the_room_after_the_prompt
 #[test]
 fn server_defaults_max_takes_the_room_after_the_prompt() {

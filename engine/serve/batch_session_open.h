@@ -381,6 +381,7 @@ BatchEvent BatchSession<E>::DeferredOpenEvent(uint64_t id) const {
   BatchEvent opened{id, state.generation, {}, false, false, state.options.ids.size()};
   opened.slot_context = contexts_[size_t(state.slot)];
   opened.cached_tokens = state.cached;
+  opened.forked = state.forked && state.options.crucible_confidence;
   opened.cache_miss = state.diag.miss;
   opened.closest_tokens = state.diag.shared;
   opened.closest_age_s = state.diag.age_s;
@@ -492,13 +493,17 @@ std::vector<ImageSpanDesc> BatchSession<E>::ToImageSpanDescs(const std::vector<I
 // expert route, and the same settings that place the prefill cuts.
 template <class E>
 bool BatchSession<E>::SamePromptRows(const ServeRequest& donor, const ServeRequest& request) {
-  return request.ids == donor.ids && SameImages(request.images, donor.images) && request.tenant == donor.tenant &&
-         request.wire_tenant == donor.wire_tenant && request.rope == donor.rope &&
+  const bool same_experts = request.think_moe_top_k == donor.think_moe_top_k &&
+                            request.think_moe_alpha_norm == donor.think_moe_alpha_norm;
+  // With explicit native prefill, no row in either prompt used the private decode route.
+  const bool native = request.NativePrompt() && donor.NativePrompt() && !request.spec && !donor.spec;
+  return (same_experts || native) && request.ids == donor.ids && SameImages(request.images, donor.images) &&
+         request.tenant == donor.tenant && request.wire_tenant == donor.wire_tenant && request.rope == donor.rope &&
          RequestAddons(request) == RequestAddons(donor) && request.cache_control == donor.cache_control &&
          request.shared_prefix_tokens == donor.shared_prefix_tokens && request.mtp_prefix == donor.mtp_prefix &&
-         request.think_moe_top_k == donor.think_moe_top_k && request.think_moe_end == donor.think_moe_end &&
-         request.think_moe_start == donor.think_moe_start &&
-         request.think_moe_alpha_norm == donor.think_moe_alpha_norm && request.Initial() == donor.Initial();
+         request.cache_breakpoints == donor.cache_breakpoints &&
+         request.think_moe_end == donor.think_moe_end && request.think_moe_start == donor.think_moe_start &&
+         request.crucible_confidence == donor.crucible_confidence && request.Initial() == donor.Initial();
 }
 
 // The request that sibling `state` can fork, or nullptr: it has its first token and has run no decode row.
@@ -554,6 +559,8 @@ bool BatchSession<E>::OpenFork(uint64_t id, const ServeRequest& request, int slo
     owned.cached = owned.cursor = owned.options.ids.size();
     owned.cache_shared = owned.header_tried = true;
     owned.end_outputs = donor->fork_outputs;
+    owned.forked = true;
+    owned.tok_conf = donor->tok_conf;
     owned.diag.miss = "none";
     BindRequestImages(owned);
     if (owned.spec) {
@@ -596,7 +603,7 @@ std::vector<BatchEvent> BatchSession<E>::Append(uint64_t id, const ServeRequest&
   const bool grown = DeviceUpdate([&] {
     if (kv_pool_ && !kv_pool_->ExtendPrompt(slot, std::span<const int>(request.ids).subspan(live))) return false;
     // The pool files the pages of the slot under the tenant of its open. The answer of a routed thought has another.
-    if (kv_pool_ && request.tenant != old.options.tenant) kv_pool_->StopSharing(slot);
+    if (kv_pool_ && (old.options.NativePrompt() || request.tenant != old.options.tenant)) kv_pool_->StopSharing(slot);
     if (cache_.request) cache_.request(id);
     Request& owned = *state;
     active_.at(id) = std::move(state);

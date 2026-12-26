@@ -31,7 +31,7 @@ inline constexpr int kPromptRows = 8192;
 #else
 inline constexpr int kPromptRows = 4096;
 #endif
-inline constexpr auto kWorkspaceBudget = (640ULL << 20) + (kPromptRows-4096)*96ULL*1024;
+inline constexpr auto kWorkspaceBudget = (5ULL * (128ULL << 20)) + (kPromptRows-4096)*96ULL*1024;
 #ifdef __HIPCC__
 static constexpr int kChunk = kPromptRows;
 #else

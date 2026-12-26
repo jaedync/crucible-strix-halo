@@ -228,6 +228,7 @@ fn deepseekv41_full_shard_admission_uses_available_memory() {
     };
     let budget = uma_fit::glm5next_budget_bytes(&host).unwrap();
     let reserve = uma_fit::DEEPSEEKV41_RESERVE_MIB_128G as u64 * MIB;
+    let checkpoint_peak = 5 * 2_930_704;
     let base_4096 = memory_fit::deepseekv41_live_workspace_bytes(cfg, 4096, 1_048_576)
         + 186_250_496
         + (256 * MIB)
@@ -235,7 +236,8 @@ fn deepseekv41_full_shard_admission_uses_available_memory() {
     for (slots, ctx) in [(4, 262_144), (1, 1_048_576)] {
         let ws = memory_fit::deepseekv41_live_workspace_bytes(cfg, 4096, ctx);
         let pooled = memory_fit::deepseekv41_pooled_kv_and_slots_bytes(cfg, slots, ctx, true);
-        let need = fp.weights_bytes + reserve + ws + 186_250_496 + (256 * MIB) + 2 * 4096 * cfg.engram_concat_dim() * 4 + pooled;
+        let need = fp.weights_bytes + reserve + ws + 186_250_496 + (256 * MIB)
+            + 2 * 4096 * cfg.engram_concat_dim() * 4 + pooled + checkpoint_peak;
         let fit = |bytes| memory_fit::deepseekv41_fits_uma(bytes, fp.weights_bytes, reserve, cfg, slots, ctx, 0, true);
         assert_eq!(fit(budget), Err(need));
         assert_eq!(fit(125 * 1024 * MIB), Ok(need));
@@ -249,7 +251,7 @@ fn deepseekv41_full_shard_admission_uses_available_memory() {
         + 4096 * MIB
         + base_4096
         + memory_fit::deepseekv41_pooled_kv_and_slots_bytes(cfg, 1, 1_048_576, true)
-        + MIB;
+        + checkpoint_peak;
     assert_eq!(fit(4096), Err(need_1m_4096));
     assert!(fit(3072).is_ok());
     assert!(fit(2048).is_ok());
@@ -323,7 +325,8 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     let row_cache = 256 * MIB;
     let pins = 2 * 256 * 6144 * 4;
     let screen = 186_250_496;
-    let need = weights_text_dspark + reserve_6g + ws_256 + pooled_1m + pins + screen + row_cache;
+    let checkpoints = 5 * 2_930_704;
+    let need = weights_text_dspark + reserve_6g + ws_256 + pooled_1m + pins + screen + row_cache + checkpoints;
     assert_eq!(memory_fit::deepseekv41_layout_fits_uma(
         need, weights_text_dspark, reserve_6g, &cfg, 1, 1_048_576, 0, 0, 0, 256, true
     ), Ok(need));
@@ -335,7 +338,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     for (streams, ctx) in [(4, 262_144), (8, 262_144), (1, 1_048_575)] {
         let ws = memory_fit::deepseekv41_live_workspace_bytes(&cfg, 256, ctx);
         let pooled = memory_fit::deepseekv41_pooled_kv_and_slots_bytes(&cfg, streams, ctx, true);
-        let expected = weights_text_dspark + reserve_6g + ws + pooled + pins + screen + row_cache;
+        let expected = weights_text_dspark + reserve_6g + ws + pooled + pins + screen + row_cache + checkpoints;
         let fit = |budget| memory_fit::deepseekv41_layout_fits_uma(
             budget, weights_text_dspark, reserve_6g, &cfg, streams, ctx, 0, 0, 0, 256, true,
         );

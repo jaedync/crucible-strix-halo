@@ -178,19 +178,12 @@ impl StartupLayout<'_> {
             return VisionUmaOutcome::Refuse("Muse-Glimmer needs a valid config.json".into());
         };
         let reserve_bytes = (self.reserve_mib().max(0) as u64).saturating_mul(BYTES_PER_MIB);
-        match memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
-            budget,
-            self.fp.weights_bytes,
-            reserve_bytes,
-            cfg,
-            self.full,
-            req.ctx,
-            self.short,
-            req.short_ctx,
-            req.cache_mib,
-            self.moe.prefill.unwrap_or(0),
-            self.moe.dflash,
-        ) {
+        let plan = crate::cli::muse_fit::Layout {
+            full: (self.full, req.ctx), short: (self.short, req.short_ctx), cache_mib: req.cache_mib,
+            prefill_rows: self.moe.prefill.unwrap_or(0), draft: self.moe.muse_draft(),
+            exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1"),
+        };
+        match plan.fits(budget, self.fp.weights_bytes, reserve_bytes, cfg) {
             Ok(_) => VisionUmaOutcome::Fit,
             Err(need) => VisionUmaOutcome::Refuse(format!(
                 "Muse-Glimmer UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \

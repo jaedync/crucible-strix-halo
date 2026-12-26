@@ -4,6 +4,7 @@ use super::*;
 use crate::modifiers::Modifiers;
 use crate::request::MAX_THINK_MOE_TOP_K;
 use crate::{ablation, looped};
+use crucible_chat::tools::hy4;
 
 pub(crate) fn validate_with_recipe(
     body: &Value,
@@ -17,13 +18,19 @@ pub(crate) fn validate_with_recipe(
     check_field_names(body, kind)?;
     check_client_metadata(body)?;
     let (requested_name, mode) = crate::modifiers::resolve(body, o)?;
-    let recipe = if mode.canon {
+    let recipe = if mode.canon || mode.pro.is_some() {
         Some(available.ok_or_else(|| ApiError::param("This model has no verified prime recipe.", "model"))?)
     } else {
         None
     };
     let mut rules = mode.rules(body);
-    let controls = sampling::generation_controls(body, recipe, &mut rules)?;
+    let mut controls = sampling::generation_controls(body, recipe, &mut rules)?;
+    if o.call_form.as_deref() == Some(hy4::FAMILY) {
+        hy4_effort_alias(&mut controls);
+        if let Some(Value::Dict(kwargs)) = controls.get_mut("chat_template_kwargs") {
+            hy4_effort_alias(kwargs);
+        }
+    }
     let input = Input { body, controls: &controls, o, nemochonk: o.call_form.as_deref() == Some("nemochonk") };
 
     let mut r = Request::new(kind, requested_name, 0, 0);
@@ -32,7 +39,7 @@ pub(crate) fn validate_with_recipe(
     r.ignore_eos = boolean(controls.get("ignore_eos").or(Some(&Value::Bool(false))), "ignore_eos")?;
     r.ablate = ablation_mode(body, &mode, o)?;
     r.loop_passes = loop_passes(body, &mode, o)?;
-    input.read_thinking(&mut r)?;
+    input.read_thinking(&mut r, mode.pro.is_some())?;
     let defaults = o.defaults.for_mode(r.enable_thinking);
     input.read_sampling(&mut r, defaults, penalties)?;
     r.crucible_metrics = boolean(Some(get_or(body, "crucible_metrics", &Value::Bool(false))), "crucible_metrics")?;
@@ -61,12 +68,24 @@ pub(crate) fn validate_with_recipe(
     if r.constraint.is_some() && r.ignore_eos {
         return Err(ApiError::param("ignore_eos is not supported with structured output.", "ignore_eos"));
     }
+    if mode.pro.is_some() {
+        crate::pro::recipe::validate(&r, choices)?;
+    }
     if choices > 1 {
         r.choice_seeds = choice_seeds(r.seed, choices, controls.contains_key("seed"));
     }
     r.render_tools = input.render_tools(&r.tools);
-    resolve_phase_sampling(&mut r, &controls, o.vocab, &o.defaults.output_sampling_preset)?;
+    resolve_phase_sampling(&mut r, &controls, o)?;
     Ok((r, rules))
+}
+
+/// Normalize the native word before the shared checks compare the two effort fields and select sampling defaults.
+fn hy4_effort_alias(fields: &mut Dict) {
+    if let Some(Value::Str(word)) = fields.get_mut("reasoning_effort") {
+        if word == "no_think" {
+            *word = "off".into();
+        }
+    }
 }
 
 fn check_field_names(body: &Dict, kind: &str) -> Result<(), ApiError> {
@@ -286,12 +305,12 @@ impl Input<'_> {
         Ok(penalties)
     }
 
-    fn read_thinking(&self, r: &mut Request) -> Result<(), ApiError> {
+    fn read_thinking(&self, r: &mut Request, pro: bool) -> Result<(), ApiError> {
         (r.enable_thinking, r.reasoning_effort, r.preserve_thinking, r.effort_word) =
-            thinking_controls_with(self.controls, self.o.default_thinking, self.o.allow_numeric_reasoning_effort)?;
-        // With a server default of off, thinking is on only when a client field turned it on.
+            thinking_controls_with(self.controls, pro || self.o.default_thinking, self.o.allow_numeric_reasoning_effort)?;
+        // A pro suffix also requests thinking. An explicit client switch still takes precedence.
         r.thinking_requested =
-            r.enable_thinking && thinking_controls_with(self.controls, false, self.o.allow_numeric_reasoning_effort)?.0;
+            r.enable_thinking && thinking_controls_with(self.controls, pro, self.o.allow_numeric_reasoning_effort)?.0;
         if self.nemochonk && r.is_chat() {
             let effort = self.nemochonk_effort(r.enable_thinking)?;
             r.reasoning_effort = effort.into();
@@ -327,7 +346,13 @@ impl Input<'_> {
         mut penalties: [f64; 3],
     ) -> Result<(), ApiError> {
         let (controls, vocab) = (self.controls, self.o.vocab);
-        let supplied = SAMPLING_DEFAULT_FIELDS.iter().filter(|k| controls.contains_key(**k));
+        // Phase rebasing also needs the two penalty overrides that do not vary with thinking mode.
+        let fields: &[&str] = if controls.contains_key("output_sampling") || controls.contains_key("tool_sampling") {
+            &OUTPUT_SAMPLING_FIELDS
+        } else {
+            &SAMPLING_DEFAULT_FIELDS
+        };
+        let supplied = fields.iter().filter(|k| controls.contains_key(**k));
         r.supplied_sampling = supplied.map(|s| s.to_string()).collect();
         let scoring = asks_scores(self.body);
         let temp_default = if scoring { Value::Int(0) } else { Value::Float(defaults.temperature) };

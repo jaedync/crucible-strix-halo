@@ -336,6 +336,15 @@ class Model {
   // Extracts the prompt-end recurrent state saved by SavePrompt(). False when no saved prompt bank exists.
   virtual bool ExtractPromptGdpCheckpoint(int /*slot*/, uint8_t* /*dst_host*/) { return false; }
   virtual void RestoreGdpCheckpoint(int /*slot*/, const uint8_t* /*src_host*/) {}
+  // Optional mid-pass GDP + anchor checkpoint during a single Prefill() span.
+  virtual bool SupportsMidPassCheckpoint() const { return false; }
+  virtual void SetMidPassCheckpointRow(int /*row*/) {}
+  virtual void ExtractMidPassCheckpoint(int /*slot*/, uint8_t* /*dst_host*/) {}
+  template<class F> void WithMidPassCheckpoint(int row, F run) {
+    struct Reset { Model& m; ~Reset() { m.SetMidPassCheckpointRow(0); } } guard{*this};
+    SetMidPassCheckpointRow(row);
+    run();
+  }
   // Copies the committed recurrent state between slots on the device. False: use the two host transfers above.
   virtual bool CopyGdpState(int /*dst_slot*/, int /*src_slot*/) { return false; }
   virtual void ExtractKvPage(int32_t /*page_id*/, uint8_t* /*dst_host*/) {}

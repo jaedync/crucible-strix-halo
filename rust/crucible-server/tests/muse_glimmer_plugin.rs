@@ -136,7 +136,7 @@ fn memory_fit_and_uma_defaults_cover_strix_halo_classes() {
     assert!(memory_fit::muse_glimmer_layout_fits_uma(58 * GIB, weights_18g, reserve_8g, &cfg, 8, 1_048_576, 0, 0, 512, true).is_err());
 
     // H3 regression: default prefill_rows = 2048 allocates ~948 MiB workspace + FP16 expansion buffer
-    // without DFlash, and ~3,800+ MiB (weights + workspace + draft_taps + draft_ws + stagings) with DFlash.
+    // without DFlash. The path-free estimator reserves a dense BF16 assistant.
     let mib = 1u64 << 20;
     let stream_32k = memory_fit::muse_glimmer_stream_bytes(&cfg, 32_768);
     let need_no_df = memory_fit::muse_glimmer_layout_fits_uma(
@@ -156,8 +156,8 @@ fn memory_fit_and_uma_defaults_cover_strix_halo_classes() {
     .unwrap();
     let overhead_df_c4 = need_df_c4 - weights_18g - reserve_8g - 4 * stream_32k;
     assert!(
-        overhead_df_c4 >= 3_600 * mib && overhead_df_c4 <= 4_300 * mib,
-        "expected ~3,800-4,050 MiB DFlash+workspace overhead at C=4 prefill=2048, got {} MiB",
+        overhead_df_c4 >= 6_600 * mib && overhead_df_c4 <= 7_100 * mib,
+        "expected dense DFlash and workspace at C=4 prefill=2048, got {} MiB",
         overhead_df_c4 / mib
     );
     // Exact boundary rejection.
@@ -210,7 +210,15 @@ fn zero_config_allows_batched_dflash_tree_on_muse_glimmer() {
     let ckpt = scratch("zcfg_ckpt");
     let draft = scratch("zcfg_draft");
     write_muse_ckpt(&ckpt, 18 * GIB);
-    fs::write(draft.join("config.json"), r#"{"architectures":["DFlash2DraftModel"]}"#).unwrap();
+    fs::write(draft.join("config.json"), r#"{"architectures":["DFlash2DraftModel"],"hidden_size":6656,
+        "num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+        "sliding_window":2048,"intermediate_size":19968,"dflash_config":{"target_layer_ids":[1,13,25,37,49],
+        "block_size":16,"selector_rank":256,"selector_top_k":16,"conv_kernel_size":2,"conv_group_size":16}}"#).unwrap();
+    let header = br#"{"norm.weight":{"dtype":"BF16","data_offsets":[0,2]}}"#;
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(header);
+    file.extend_from_slice(&[0, 0]);
+    fs::write(draft.join("model.safetensors"), file).unwrap();
 
     let host_128 = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),

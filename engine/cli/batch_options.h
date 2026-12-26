@@ -18,6 +18,7 @@
 namespace crucible {
 struct BatchOptions {
   int streams = 1, n = 32, chunk = 8, ctx = 32768, prefill_rows = 0;
+  bool deepconf = false;
   std::string dump, lora;
   std::vector<std::vector<int>> prompts;
 #if CRUCIBLE_DEBUG_NONFINITE & 4
@@ -59,7 +60,7 @@ inline std::map<std::string, std::string> BatchPairs(int argc, char** argv) {
     const std::string key = argv[i];
     if (key != "--streams" && key != "--batch-list" && key != "--ids" && key != "--ids-file" &&
         key != "--n" && key != "--chunk" && key != "--ctx" && key != "--dump" && key != "--spec" &&
-        key != "--prefill" && key != "--lora"
+        key != "--prefill" && key != "--lora" && key != "--deepconf"
 #if CRUCIBLE_DEBUG_NONFINITE & 4
         && key != "--inject"
 #endif
@@ -110,6 +111,13 @@ inline std::string ParseBatchOptions(int argc, char** argv, BatchOptions& out) {
       else if (key == "--streams") next.streams = BatchInteger(value);
       else if (key == "--prefill") next.prefill_rows = BatchInteger(value);
       else if (key == "--dump") next.dump = value;
+      else if (key == "--deepconf") {
+        if (value != "0" && value != "1") throw std::invalid_argument("--deepconf must be 0 or 1");
+        next.deepconf = value == "1";
+#ifndef QWEN4_MODEL_TARGET
+        if (next.deepconf) throw std::invalid_argument("--deepconf requires a Qwen4 head");
+#endif
+      }
       else if (key == "--lora") {
         if (value.empty()) throw std::invalid_argument("lora requires a directory path");
         next.lora = value;

@@ -6,6 +6,16 @@
 #include "sampling_penalty.h"
 
 namespace crucible::sampling {
+
+// Confidence uses the raw logit, not the penalized value or normalized weight.
+// The same packet layout covers full and sparsely rescored target heads.
+inline std::optional<float> ChosenLogit(const ShortlistPacket& packet, int chosen) {
+  if (packet.invalid || packet.count > kShortlistCapacity) return std::nullopt;
+  for (int i = 0; i < packet.count; ++i)
+    if (packet.items[i].token == chosen) return packet.items[i].value;
+  return std::nullopt;
+}
+
 namespace shortlist {
 
 constexpr int kShards = 256, kThreads = 256, kBlocks = 64;

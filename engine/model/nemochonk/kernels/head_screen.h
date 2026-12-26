@@ -3,7 +3,7 @@
 #include "g64.h"
 
 namespace crucible::nemochonk::kernels::screen {
-constexpr int kScreenWidth=3072, vocab=262144, max_rows=8, seeds=256;
+constexpr int kScreenWidth=3072, vocab=262144, max_rows=32, seeds=256;
 
 // This table never replaces the target. It bounds the score of each
 // vocabulary row in the runtime's Q8_G64 and Q6_G32 matrices.
@@ -83,10 +83,12 @@ __global__ void Pack(g64::Matrix src,Table* dst,int first) {
   ee=ww=0;
   for (auto p:partial) { ee+=p.x; ww+=p.y; }
   // Let E=W-Q. Each decoded integer times a BF16 scale is exact in
-  // FP32. Both score trees have fewer than 32 roundings per leaf. The
-  // error of each dot is bounded by gamma(32)*||x||*||W|| (or ||Q||).
-  // Norm reductions have fewer than 128 roundings per leaf. gamma(128)
-  // is below 8e-6. Inflate both factors and use ||Q|| <= ||W||+||E||.
+  // FP32. The wide residual reader already rounded x to BF16, so both
+  // scalar LowDot (<32 roundings per leaf) and CoarseWmma (4 sequential
+  // 16-wide FP32 WMMAs per 64-element group plus 48 group FMAs, at most
+  // 67 roundings per leaf) satisfy error <= gamma(67)*||x||*||Q|| with
+  // gamma(67) <= 4.0e-6. Norm reductions have fewer than 128 roundings
+  // per leaf (gamma(128) < 8e-6). Inflate both factors and use ||Q|| <= ||W||+||E||.
   dst->radius[id]=1.0005f*sqrtf(ee)+0.0005f*sqrtf(ww);
 }
 inline hipError_t Build(g64::Matrix hi,g64::Matrix lo,Table* table) {
@@ -198,6 +200,78 @@ __global__ void Coarse(g64::Matrix a,const float* x,float* y,int rows) {
   const unsigned row=(blockIdx.x*4+threadIdx.x/32)*g64::kLowCols<4,Rows,packed>;
   g64::LowDot<4,Rows,packed,false,true>(a,x,y,row,rows,vocab,false);
 }
+
+// BF16 WMMA coarse screen for batched verify (rows in [9..32]). Signed 4-bit
+// codes [-8, 7] convert exactly to BF16; each 64-element group accumulates in
+// FP32 before multiplying by its BF16 scale, keeping error well inside Pack's
+// 0.0005*||W|| bound while running at full memory bandwidth and ~64 VGPRs.
+template<int RM>
+__global__ void __launch_bounds__(128) CoarseWmma(
+    const uint8_t* __restrict__ codes,const uint16_t* __restrict__ scales,
+    const float* __restrict__ x,float* __restrict__ y,int rows) {
+  using linear::Float8;
+  using linear::Short16;
+  constexpr int kTileM=RM*16;
+  __shared__ uint16_t xs[kTileM][64];
+  const int t=threadIdx.x, wave=t>>5, lane=t&31;
+  const int v=blockIdx.x*64+wave*16+(lane&15);
+  const uint8_t* w_base=codes+size_t(v)*(kScreenWidth/2);
+  const uint16_t* s_base=scales+size_t(v)*(kScreenWidth/64);
+  Float8 acc[RM]={};
+#pragma unroll 1
+  for (int j=0;j<kScreenWidth;j+=64) {
+#pragma unroll
+    for (int idx=t;idx<kTileM*16;idx+=128) {
+      const int r=idx>>4, c4=(idx&15)*4;
+      if (r<rows) {
+        const float* p=x+size_t(r)*kScreenWidth+j+c4;
+        xs[r][c4+0]=format::Bfloat(p[0]);
+        xs[r][c4+1]=format::Bfloat(p[1]);
+        xs[r][c4+2]=format::Bfloat(p[2]);
+        xs[r][c4+3]=format::Bfloat(p[3]);
+      } else {
+        xs[r][c4+0]=xs[r][c4+1]=xs[r][c4+2]=xs[r][c4+3]=0;
+      }
+    }
+    __syncthreads();
+    uint32_t raw[8];
+    __builtin_memcpy(raw,w_base+j/2,sizeof(raw));
+    const float sc=format::Expand(s_base[j/64]);
+    Float8 gacc[RM]={};
+#pragma unroll
+    for (int p=0;p<4;++p) {
+      Short16 b;
+      const uint32_t w0=raw[2*p], w1=raw[2*p+1];
+#pragma unroll
+      for (int i=0;i<8;++i) {
+        const int s0=int(w0<<(28-4*i))>>28;
+        const int s1=int(w1<<(28-4*i))>>28;
+        b[i]=short(__float_as_uint(float(s0))>>16);
+        b[8+i]=short(__float_as_uint(float(s1))>>16);
+      }
+#pragma unroll
+      for (int m=0;m<RM;++m) {
+        Short16 a;
+        __builtin_memcpy(&a,&xs[m*16+(lane&15)][p*16],sizeof(a));
+        gacc[m]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,gacc[m]);
+      }
+    }
+#pragma unroll
+    for (int m=0;m<RM;++m)
+#pragma unroll
+      for (int z=0;z<8;++z) acc[m][z]=fmaf(gacc[m][z],sc,acc[m][z]);
+    __syncthreads();
+  }
+#pragma unroll
+  for (int m=0;m<RM;++m) {
+#pragma unroll
+    for (int z=0;z<8;++z) {
+      const int r=m*16+2*z+(lane>>4);
+      if (r<rows) y[size_t(r)*vocab+v]=acc[m][z];
+    }
+  }
+}
+
 inline hipError_t Project(g64::Matrix hi,g64::Matrix lo,Table* table,const float* x,float* rough,
                           float* sparse,int rows,double margin) {
   if (!table || !g64::HeadShape(hi,lo) || hi.n+lo.n!=vocab || rows<1 || rows>max_rows)
@@ -212,14 +286,19 @@ inline hipError_t Project(g64::Matrix hi,g64::Matrix lo,Table* table,const float
     return hipGetLastError();
   };
   hipError_t status;
-  switch (rows) {
-    case 1: status=g64::Draft(a,x,rough); break;
-    case 2: status=launch.template operator()<2>(); break;
-    case 3: status=launch.template operator()<3>(); break;
-    case 4: status=launch.template operator()<4>(); break;
-    case 5: status=launch.template operator()<5>(); break;
-    case 6: status=launch.template operator()<6>(); break;
-    default: status=launch.template operator()<8>(); break;
+  if (rows==1) status=g64::Draft(a,x,rough);
+  else if (rows==2) status=launch.template operator()<2>();
+  else if (rows==3) status=launch.template operator()<3>();
+  else if (rows==4) status=launch.template operator()<4>();
+  else if (rows==5) status=launch.template operator()<5>();
+  else if (rows==6) status=launch.template operator()<6>();
+  else if (rows<=8) status=launch.template operator()<8>();
+  else if (rows<=16) {
+    CoarseWmma<1><<<vocab/64,128>>>(table->codes,table->scales,x,rough,rows);
+    status=hipGetLastError();
+  } else {
+    CoarseWmma<2><<<vocab/64,128>>>(table->codes,table->scales,x,rough,rows);
+    status=hipGetLastError();
   }
   if (status!=hipSuccess) return status;
   Seed<<<dim3(seeds/4,rows),128>>>(hi,lo,x,rough,table);

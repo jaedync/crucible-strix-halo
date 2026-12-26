@@ -1,19 +1,19 @@
 """CPU unit and property tests for tools/route_bias_fit.py."""
 from __future__ import annotations
 
-from collections import Counter
 import json
 import math
-from pathlib import Path
 import random
 import struct
 import sys
 import tempfile
 import unittest
+from collections import Counter
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-import route_bias_fit as rbf  # noqa: E402
+import route_bias_fit as rbf
 
 
 def make_synthetic_records(
@@ -57,9 +57,9 @@ def make_synthetic_records(
                         chosen.append(se)
                 # Overthinking experts fire heavily in overthinking segment, rarely in productive segment.
                 for ol, oe in sorted(over_experts):
-                    if ol == layer and oe not in chosen and len(chosen) < k:
-                        if (is_over and rng.random() < 0.85) or (not is_over and rng.random() < 0.05):
-                            chosen.append(oe)
+                    if (ol == layer and oe not in chosen and len(chosen) < k
+                            and rng.random() < (0.85 if is_over else 0.05)):
+                        chosen.append(oe)
                 while len(chosen) < k:
                     cand = rng.randrange(rbf.NUM_EXPERTS)
                     if cand not in chosen and (layer, cand) not in super_experts:
@@ -249,11 +249,11 @@ class RouteBiasFitTests(unittest.TestCase):
             return [rbf.RouteRecord(moe_layer=l, pass_flags=pflags, rows=meta, expert_ids=eids) for l in layers]
 
         recs: list[rbf.RouteRecord] = []
-        recs.extend(mk_pass(range(0, 11), prefill=True, token_id=10))
-        recs.extend(mk_pass(range(0, rbf.NUM_LAYERS), prefill=False, token_id=500))
+        recs.extend(mk_pass(range(11), prefill=True, token_id=10))
+        recs.extend(mk_pass(range(rbf.NUM_LAYERS), prefill=False, token_id=500))
         recs.extend(mk_pass(range(11, rbf.NUM_LAYERS), prefill=True, token_id=10))
         for i in range(1, 51):
-            recs.extend(mk_pass(range(0, rbf.NUM_LAYERS), prefill=False, token_id=500 + i))
+            recs.extend(mk_pass(range(rbf.NUM_LAYERS), prefill=False, token_id=500 + i))
 
         toks = rbf.reconstruct_tokens(recs, thinking_only=True, exclude_prefill=True)
         self.assertEqual([t.token_id for t in toks], list(range(500, 551)))
@@ -265,7 +265,7 @@ class RouteBiasFitTests(unittest.TestCase):
         # Truncated decode pass (layers 5..27) must clear at layer 27 and not poison subsequent passes.
         trunc_recs = mk_pass(range(5, rbf.NUM_LAYERS), prefill=False, token_id=999)
         for i in range(3):
-            trunc_recs.extend(mk_pass(range(0, rbf.NUM_LAYERS), prefill=False, token_id=700 + i))
+            trunc_recs.extend(mk_pass(range(rbf.NUM_LAYERS), prefill=False, token_id=700 + i))
         recovered = rbf.reconstruct_tokens(trunc_recs, thinking_only=True, exclude_prefill=True)
         self.assertEqual([t.token_id for t in recovered], [700, 701, 702])
 
@@ -354,9 +354,9 @@ class RouteBiasFitTests(unittest.TestCase):
             # 1. Oversized file rejected before read_bytes().
             big = tmp_dir / "big.safetensors"
             big.write_bytes(b"\x00" * (rbf.ROUTER_BIAS_MAX_BYTES + 1))
-            with patch.object(Path, "read_bytes", side_effect=AssertionError("read_bytes must not run for oversized file")):
-                with self.assertRaises(ValueError):
-                    rbf.validate_router_bias_sidecar(big)
+            failure = AssertionError("read_bytes must not run for oversized file")
+            with patch.object(Path, "read_bytes", side_effect=failure), self.assertRaises(ValueError):
+                rbf.validate_router_bias_sidecar(big)
 
             # 2. Non-dict tensor entry raises ValueError (not AttributeError).
             hdr = json.dumps({

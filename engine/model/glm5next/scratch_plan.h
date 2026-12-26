@@ -138,6 +138,19 @@ inline DsaPrefillPlan PlanDsaPrefill(const Glm5NextGeometry& g, int max_rows, in
 
 // The original 256-thread launch is also used by the short-context IU4 tests.
 inline constexpr int kDsaPrefillMaxKeys = 32768;
+struct DsaPools {
+  int complete, ranked, tail;
+  constexpr bool Fits() const { return ranked >= 0; }
+};
+
+// The trunk index stops at indexed. Draft KV can extend farther. Each complete
+// pool in that suffix takes one ranking slot. The final partial pool is extra.
+constexpr DsaPools PlanDsaPools(int visible, int indexed, int pool, int budget, bool partial) {
+  const int complete = std::min(visible, indexed) / pool;
+  const int forced = visible / pool - complete;
+  return {complete, budget / pool - forced, forced * pool + (partial ? visible % pool : 0)};
+}
+
 struct DsaPoolLaunch {
   int threads, items;
 };

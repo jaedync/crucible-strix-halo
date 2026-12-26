@@ -6,6 +6,8 @@ HIPCC ?= $(ROCM_PATH)/bin/hipcc
 GPU_ARCH ?= gfx1151
 PYTHON ?= python3
 CXXFLAGS ?= -O2 -g
+# Only cache C++ compilations. The assembler reads the grammar helper through .incbin.
+CPU_CXX = $(if $(CPU_CXX_LAUNCHER),$(CPU_CXX_LAUNCHER) )$(CXX)
 HIPFLAGS ?= -O3
 CPPFLAGS ?=
 LDFLAGS ?=
@@ -31,9 +33,9 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
 # same name, which the build/%: %.hip rule would pick.
 NEMO_CONSTRAINT_TESTS := $(addprefix build/tests/nemochonk/test_,session ablation router_bias dflash2)
-NEMO_PLAIN_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,loader routed_grouped_moe kld_long trunk prompt_pass)
+NEMO_PLAIN_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,loader routed_grouped_moe kld_long trunk prompt_pass workspace_layout)
 NEMO_CPU_TESTS := $(NEMO_CONSTRAINT_TESTS) $(NEMO_PLAIN_CPU_TESTS)
-MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv build/tests/muse_glimmer/test_muse_glimmer_cpu
+MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv build/tests/muse_glimmer/test_muse_glimmer_cpu build/tests/runtime/pass_wait_test
 CPU_BINARIES += $(MODEL_CPU_TESTS)
 CPU_TESTS += $(MODEL_CPU_TESTS)
 # Header dependencies come from the -MMD files (DEPFILES, included at the end), per program. Do not list all
@@ -137,22 +139,22 @@ XGR_PATCHED := $(XGR_DIR)/cpp/json_schema_converter.cc
 XGR_PATCH_json_schema_converter := third_party/patches/xgrammar/0001-bounded-string-control-characters.patch
 $(patsubst %.cc,build/%.o,$(filter-out $(XGR_PATCHED),$(XGR_SOURCES))): build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc: $(XGR_DIR)/cpp/json_schema_converter.cc $(XGR_PATCH_json_schema_converter) tools/vendor_patch.py
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_json_schema_converter) $@ --path $<
 build/$(XGR_DIR)/cpp/json_schema_converter.o: build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 # -isystem: the codec reads the mask cache of a compiled grammar (third_party/xgrammar/cpp/compiled_grammar_impl.h).
 build/engine/runtime/constraint_xgr.o: engine/runtime/constraint_xgr.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -g -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -isystem $(XGR_DIR)/cpp $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) -std=c++20 -O2 -g -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -isystem $(XGR_DIR)/cpp $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 $(CONSTRAINT_HELPER): engine/runtime/constraint_helper_main.cc $(CONSTRAINT_CORE) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -std=c++20 -O2 -s $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d $< $(CONSTRAINT_CORE) -pthread -o $@
 build/engine/runtime/constraint_helper_image.o: engine/runtime/constraint_helper_image.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -fPIC $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) -std=c++20 -O2 -fPIC $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d -c $< -o $@
 build/engine/runtime/constraint_helper_image_data.o: engine/runtime/constraint_helper_image.S $(CONSTRAINT_HELPER) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -c -DGRAMMAR_HELPER_PATH='"$(CONSTRAINT_HELPER)"' $< -o $@
@@ -173,7 +175,7 @@ ADDON_LIB := build/engine/runtime/libcrucible_addon.a
 ADDON_LDLIBS := -Wl,-L$(dir $(ADDON_LIB)),-lcrucible_addon
 build/engine/runtime/addon_pipeline.o: engine/runtime/addon_pipeline.cc engine/runtime/addon_pipeline.h Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) $(PREFIX_MAP_FLAGS) -std=c++20 -fPIC -UNDEBUG -MMD -MP -MF $@.d -c $< -o $@
+	$(CPU_CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) $(PREFIX_MAP_FLAGS) -std=c++20 -fPIC -UNDEBUG -MMD -MP -MF $@.d -c $< -o $@
 $(ADDON_LIB): build/engine/runtime/addon_pipeline.o
 	@mkdir -p $(@D)
 	rm -f $@ && ar rcs $@ $^
@@ -290,11 +292,11 @@ build/tests/nemochonk/test_kld_long: build/tests/nemochonk/test_kld_long.o
 .SECONDARY: $(addsuffix .o,$(CPU_BINARIES))
 build/%.o: %.cpp Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
+	$(CPU_CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
 
 build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
+	$(CPU_CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
 
 build/%: build/%.o
 	@mkdir -p $(@D)
@@ -341,14 +343,22 @@ test: test-cpu
 # The edit loop: the C++ unit tests (incremental build, run in parallel) and the tests/ Python suite on 8 workers.
 # Run `make test-rust` when rust/ changes; `make test-cpu` runs everything.
 TEST_JOBS ?= 8
+# xdist already runs tests in parallel. Avoid one full OpenBLAS pool per worker.
+OPENBLAS_NUM_THREADS ?= 1
 # The public CI's shellcheck (ubuntu-24.04 apt 0.9.0) flags notes that newer versions do not. When the pinned release binary
 # is installed (koalaman v0.9.0 linux.x86_64, tarball sha256 700324c6...), tests/test_install_sh.py must run it, not skip.
 SHELLCHECK_CI ?= $(wildcard $(HOME)/.local/share/shellcheck-0.9.0/shellcheck)
 test-fast: build/crucible
 	$(MAKE) -j$(TEST_JOBS) cpu-tests
+	$(MAKE) run-fast
+
+# A build scheduler can release its compile lock before this step.
+.PHONY: run-fast
+run-fast:
+	@test -x build/crucible || { echo 'Build the CLI before run-fast.' >&2; exit 1; }
 	tools/run_cpu_tests.sh $(TEST_JOBS) $(CPU_TESTS)
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	CRUCIBLE_SHELLCHECK_CI="$(SHELLCHECK_CI)" CXX="$(CXX)" $(PYTHON) -m pytest -q -rs -p no:cacheprovider -n $(TEST_JOBS) tests
+	OPENBLAS_NUM_THREADS="$(OPENBLAS_NUM_THREADS)" CRUCIBLE_SHELLCHECK_CI="$(SHELLCHECK_CI)" CXX="$(CXX)" $(PYTHON) -m pytest -q -rs -p no:cacheprovider -n $(TEST_JOBS) --dist=worksteal tests
 
 
 test-rust:
@@ -366,7 +376,7 @@ test-service:
 test-cpu: cpu-tests build/crucible
 	@set -eu; for test in $(CPU_TESTS); do echo "TEST $$test"; "$$test"; done
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests
+	OPENBLAS_NUM_THREADS="$(OPENBLAS_NUM_THREADS)" CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) --dist=worksteal tests
 	bash rust/test_sanitized.sh
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/bf16

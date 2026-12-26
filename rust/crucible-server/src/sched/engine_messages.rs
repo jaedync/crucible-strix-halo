@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 406] = [
+pub const KNOWN: [&str; 409] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -114,6 +114,7 @@ pub const KNOWN: [&str; 406] = [
     "cannot read available host memory; batch admission is disabled",
     "close and prefill require a positive request ID",
     "commit must retain at least one row and cannot exceed the forward row count",
+    "confidence needs a non-speculative paged Qwen4 worker",
     "constraint kind must be json_schema, json_object or structural_tag",
     "constraint reasoning must be 0 or 1",
     "constraint require_answer must be 0 or 1",
@@ -150,6 +151,7 @@ pub const KNOWN: [&str; 406] = [
     "constraint_vocab: the tokenizer file is not JSON",
     "conversation-cache-exact-retry must be 0 or 1",
     "core parts need more than 8 rows",
+    "crucible_confidence must be 1",
     "decode_checkpoint_interval must be 0 or a multiple of 64",
     "decode_checkpoint_interval requires unified paged KV",
     "dflash requires a directory path",
@@ -245,6 +247,7 @@ pub const KNOWN: [&str; 406] = [
     "max_rows_per_bucket must be >= 0",
     "min_p must be in [0, 1]",
     "missing paired MTP state for PD resume",
+    "missing target head row",
     "model logits have no finite value",
     "mtp-window must be in [0,262144]",
     "mtp_prefix must be in [0,262144]",
@@ -470,7 +473,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 406);
+        assert_eq!(KNOWN.len(), 409);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

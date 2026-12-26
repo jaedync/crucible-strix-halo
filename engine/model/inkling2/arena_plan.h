@@ -364,30 +364,45 @@ inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, 
 inline constexpr int kExl3Row8MaxK = 6;
 
 inline constexpr int kSplitPartStride = 132;  // Peak, denominator, 128 channels and two alignment floats.
-// On gfx1151 the shared tiles amortize the extra reduction near 64K keys
-// for a single query. Use the same crossover for every verification width.
+// Verification amortizes the reduction over multiple queries per KV load.
 inline constexpr int kSplitStart = 64 * 1024;
+inline constexpr int kSplitStartVerify = 4 * 1024;
 inline constexpr int kMaxSplits = 64;
 
 inline constexpr int kSplitVerifyMaxRows = 8;
 
-// AR switches kernels at the first row with kSplitStart visible keys. End a
-// verification pass before that row so it never mixes two reduction orders.
+// Finish a short verification pass before its first split row.
 inline constexpr int SplitVerifyRows(int pos, int requested) {
-  const int until_split = kSplitStart - 1 - pos;
+  const int until_split = kSplitStartVerify - 1 - pos;
   return until_split > 0 ? std::min(requested, until_split) : requested;
 }
 
+inline constexpr bool Gqa3FlashShape(const Inkling2Geometry& g) {
+  return g.head_dim == 128 && g.d_rel == 16 && g.kv_heads > 0 &&
+         g.q_heads == 3LL * g.kv_heads && g.rel_extent >= g.d_rel;
+}
+
+inline constexpr int SplitParts(size_t floats, int rows, int heads) {
+  const size_t per_split = size_t(rows) * heads * kSplitPartStride;
+  const size_t fit = floats / per_split;
+  return fit < 2 ? 0 : int(std::min(size_t(kMaxSplits), fit));
+}
+
+inline constexpr int VerifySlotSplits(const Inkling2Geometry& g, size_t gu_bytes, int slots, int rows, int max_pos) {
+  if (slots < 2 || slots > 8 || rows < 2 || rows > kSplitVerifyMaxRows ||
+      max_pos < kSplitStartVerify || !Gqa3FlashShape(g)) return 0;
+  // The private tail tiles share the last partial. Only live (slot, row, head) tuples need storage.
+  return SplitParts(gu_bytes / sizeof(float), slots * rows, g.q_heads);
+}
+
 inline constexpr int AttentionSplits(const Inkling2Geometry& g, int capacity, int n, int pos) {
+  const int start = n == 1 ? kSplitStart : kSplitStartVerify;
   if (capacity <= 0 || g.top_k <= 0 || g.moe_inter <= 0 || n < 1 || n > kSplitVerifyMaxRows ||
-      pos < kSplitStart - 1 || g.head_dim != 128 || g.d_rel != 16 || g.kv_heads <= 0 ||
-      g.q_heads != 3 * g.kv_heads || g.rel_extent < g.d_rel) return 0;
+      pos < start - 1 || !Gqa3FlashShape(g)) return 0;
   // Size every shape for the widest verification pass. Otherwise a small
   // workspace gives a single AR row more partial sums than a verified row.
   const size_t floats = size_t(capacity) * g.top_k * 2 * g.moe_inter;
-  const size_t per_split = size_t(kSplitVerifyMaxRows) * g.q_heads * kSplitPartStride;
-  if (floats / per_split < 2) return 0;
-  return int(std::min(size_t(kMaxSplits), floats / per_split));
+  return SplitParts(floats, kSplitVerifyMaxRows, g.q_heads);
 }
 // During attention the gate/up buffer is idle. Each half can hold one pitched SWA plane.
 // Widths and capacities count elements. The pad is 256 bytes for both KV formats.

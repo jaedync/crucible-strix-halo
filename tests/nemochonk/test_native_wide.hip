@@ -192,24 +192,40 @@ void CheckMx8Bf16AndPreparedProducers() {
                 inner, int(striped_w2));
   }
 
-  // NarrowPanelBf16 (4 x 3072 DSA weights_proj from raw panel).
+  // NarrowPanelBf16 (4 x 3072 DSA weights_proj from raw panel, aligned and unaligned rows).
   {
     const auto w = huffman_fixture::Weights(4, 3072, false);
     crucible::nemochonk::LosslessMatrix hm;
     hm.Load(w);
     Buffer<uint16_t> tile_n(size_t(4) * 3072);
-    Buffer<float> dx_n(MakeInputs(512, 3072, 811)), ref_n(size_t(512) * 4), out_n(size_t(512 + 16) * 4);
-    for (int rows : {128, 256, 512}) {
-      Buffer<uint16_t> packed(size_t(rows) * 3072);
+    Buffer<float> dx_n(MakeInputs(540, 3072, 811)), ref_n(size_t(540) * 4), out_n(size_t(540 + 16) * 4);
+    for (int rows : {65, 127, 128, 129, 256, 257, 512, 540}) {
+      Buffer<uint16_t> packed(size_t(g64::PanelRows(rows)) * 3072);
       NK_CHECK(g64::PackInput<3072>(dx_n.ptr, packed.ptr, rows));
       NK_CHECK(np::ProjectHuffmanNarrow(hm.view, dx_n.ptr, ref_n.ptr, rows, 4, tile_n.ptr));
       Poison(out_n);
-      assert(nw::ProjectHuffmanNarrowPanel(hm.view, packed.ptr, out_n.ptr, rows - 1, 4, tile_n.ptr) ==
-             hipErrorInvalidValue);
       NK_CHECK(nw::ProjectHuffmanNarrowPanel(hm.view, packed.ptr, out_n.ptr, rows, 4, tile_n.ptr));
       CheckBitwiseWithCanary(out_n, ref_n.Get(), size_t(rows) * 4, "ProjectHuffmanNarrowPanel");
     }
-    std::printf("PASS ProjectHuffmanNarrowPanel (4x3072) bitwise rows=128..512\n");
+    std::printf("PASS ProjectHuffmanNarrowPanel (4x3072) bitwise rows=65..540\n");
+
+    // Q8_G64 NarrowPanelBf16 (4 x 3072 DSA weights_proj from raw panel, aligned and unaligned rows).
+    std::vector<uint8_t> q8_vals(size_t(4) * 3072);
+    std::vector<uint16_t> q8_scales(size_t(4) * (3072 / 64));
+    for (size_t i = 0; i < q8_vals.size(); ++i) q8_vals[i] = uint8_t(int8_t(int((i * 19 + 7) % 251) - 125));
+    for (size_t i = 0; i < q8_scales.size(); ++i) q8_scales[i] = format::Bfloat(0.01f + 0.002f * float(i % 17));
+    Buffer<uint8_t> d_q8v(q8_vals);
+    Buffer<uint16_t> d_q8s(q8_scales);
+    const g64::Matrix q8_mat{d_q8v.ptr, d_q8s.ptr, 4, 3072, false, 8};
+    for (int rows : {65, 127, 128, 129, 256, 257, 512, 540}) {
+      Buffer<uint16_t> packed(size_t(g64::PanelRows(rows)) * 3072);
+      NK_CHECK(g64::PackInput<3072>(dx_n.ptr, packed.ptr, rows));
+      NK_CHECK(np::ProjectQ8Narrow(q8_mat, dx_n.ptr, ref_n.ptr, rows, tile_n.ptr));
+      Poison(out_n);
+      NK_CHECK(nw::ProjectQ8NarrowPanel(q8_mat, packed.ptr, out_n.ptr, rows, tile_n.ptr));
+      CheckBitwiseWithCanary(out_n, ref_n.Get(), size_t(rows) * 4, "ProjectQ8NarrowPanel");
+    }
+    std::printf("PASS ProjectQ8NarrowPanel (4x3072) bitwise rows=65..540\n");
   }
 }
 
@@ -261,19 +277,26 @@ void CheckAllWideFusions() {
 
     const size_t s_elems = size_t(rows) * 3 * kWidth;
     const size_t o_elems = size_t(rows) * kWidth;
+    const size_t p_elems = size_t(g64::PanelRows(rows)) * kWidth;
     Buffer<uint16_t> ref_streams(s_bf16);
     Buffer<float> ref_a(o_elems), ref_b(o_elems);
+    Buffer<uint16_t> ref_ap(p_elems), ref_bp(p_elems);
     WideRead ra_ref{d_read.ptr, d_norm.ptr, ref_a.ptr};
     WideRead rb_ref = two ? WideRead{d_read2.ptr, d_norm2.ptr, ref_b.ptr} : WideRead{};
     WideWrite ww_ref{d_u_fp32.ptr, extra ? d_e_fp32.ptr : nullptr, d_write.ptr, d_ret.ptr};
-    if (panel) NK_CHECK(ApplyWide<true>(nullptr, rows, ref_streams.ptr, ra_ref, rb_ref, ww_ref, factors));
-    else NK_CHECK(ApplyWide<false>(nullptr, rows, ref_streams.ptr, ra_ref, rb_ref, ww_ref, factors));
+    NK_CHECK(ApplyWide<false>(nullptr, rows, ref_streams.ptr, ra_ref, rb_ref, ww_ref, factors));
+    if (panel) {
+      NK_CHECK((g64::PackInput<kWidth, false>(ref_a.ptr, ref_ap.ptr, rows)));
+      if (two) NK_CHECK((g64::PackInput<kWidth, false>(ref_b.ptr, ref_bp.ptr, rows)));
+    }
     NK_CHECK(hipDeviceSynchronize());
     const auto ref_s_host = ref_streams.Get();
+    const auto ref_ap_host = panel ? ref_ap.Get() : std::vector<uint16_t>{};
+    const auto ref_bp_host = (panel && two) ? ref_bp.Get() : std::vector<uint16_t>{};
 
     Buffer<uint16_t> cand_streams(s_elems + size_t(kCanaryRows) * 3 * kWidth);
     Buffer<float> cand_a_f(o_elems + size_t(kCanaryRows) * kWidth), cand_b_f(o_elems + size_t(kCanaryRows) * kWidth);
-    Buffer<uint16_t> cand_a_b(o_elems + size_t(kCanaryRows) * kWidth), cand_b_b(o_elems + size_t(kCanaryRows) * kWidth);
+    Buffer<uint16_t> cand_a_b(p_elems + size_t(kCanaryRows) * kWidth), cand_b_b(p_elems + size_t(kCanaryRows) * kWidth);
 
     auto run_a = [&](auto fn, const char* tag) {
       Poison(cand_streams);
@@ -290,13 +313,8 @@ void CheckAllWideFusions() {
       NK_CHECK(hipDeviceSynchronize());
       CheckBitwiseWithCanary(cand_streams, ref_s_host, s_elems, tag);
       if (panel) {
-        std::vector<uint16_t> rab(o_elems), rbb(o_elems);
-        NK_CHECK(hipMemcpy(rab.data(), ref_a.ptr, o_elems * sizeof(uint16_t), hipMemcpyDeviceToHost));
-        CheckBitwiseWithCanary(cand_a_b, rab, o_elems, tag);
-        if (two) {
-          NK_CHECK(hipMemcpy(rbb.data(), ref_b.ptr, o_elems * sizeof(uint16_t), hipMemcpyDeviceToHost));
-          CheckBitwiseWithCanary(cand_b_b, rbb, o_elems, tag);
-        }
+        CheckBitwiseWithCanary(cand_a_b, ref_ap_host, p_elems, tag);
+        if (two) CheckBitwiseWithCanary(cand_b_b, ref_bp_host, p_elems, tag);
       } else {
         CheckBitwiseWithCanary(cand_a_f, ref_a.Get(), o_elems, tag);
         if (two) CheckBitwiseWithCanary(cand_b_f, ref_b.Get(), o_elems, tag);
@@ -317,17 +335,17 @@ void CheckAllWideFusions() {
     }
   };
 
-  for (int rows : {1, 16, 31, 127, 128, 129, 257}) {
+  for (int rows : {1, 16, 31, 65, 127, 128, 129, 257, 540}) {
     for (bool two : {false, true}) {
       for (bool extra : {false, true}) {
         check_design_a(rows, two, extra, false);
-        if (rows % 128 == 0) check_design_a(rows, two, extra, true);
+        check_design_a(rows, two, extra, true);
       }
     }
   }
   check_design_a(8192, true, true, false);
   check_design_a(8192, true, true, true);
-  std::printf("PASS Design A: ApplyWideBf16 (row & panel G2/G4, rows=1..8192)\n");
+  std::printf("PASS Design A: ApplyWideBf16 (row & panel G2/G4, aligned+unaligned rows=1..8192)\n");
 
   // 2. Designs B & C (prepared panel from Wide, GroupRows=2,4,8) + D1 (shortcut panel) + D2 (4-panel DSA + LayerNorm).
   auto check_bcd = [&](int rows, bool extra, bool q_norm) {
@@ -354,11 +372,12 @@ void CheckAllWideFusions() {
 
     const size_t s_elems = size_t(rows) * 3 * kWidth;
     const size_t o_elems = size_t(rows) * kWidth;
+    const size_t p_elems = size_t(g64::PanelRows(rows)) * kWidth;
 
     // Reference: stock ApplyWide<false> -> PackInput<3072, true/false> + Ops::Norm + PackInput<3072, true>.
     Buffer<uint16_t> ref_streams(s_bf16);
     Buffer<float> ref_x(o_elems), ref_sc(o_elems), ref_qn(o_elems);
-    Buffer<uint16_t> ref_x_prep(o_elems), ref_x_raw(o_elems), ref_sc_raw(o_elems), ref_qn_prep(o_elems);
+    Buffer<uint16_t> ref_x_prep(p_elems), ref_x_raw(p_elems), ref_sc_raw(p_elems), ref_qn_prep(p_elems);
     NK_CHECK(ApplyWide<false>(nullptr, rows, ref_streams.ptr, {d_read.ptr, d_norm.ptr, ref_x.ptr},
                               {d_read2.ptr, d_norm2.ptr, ref_sc.ptr},
                               {d_u_fp32.ptr, extra ? d_e_fp32.ptr : nullptr, d_write.ptr, d_ret.ptr}, factors));
@@ -378,10 +397,10 @@ void CheckAllWideFusions() {
 
     Buffer<uint16_t> cand_s(s_elems + size_t(kCanaryRows) * 3 * kWidth);
     Buffer<float> cand_xf(o_elems + size_t(kCanaryRows) * kWidth);
-    Buffer<uint16_t> cand_xp(o_elems + size_t(kCanaryRows) * kWidth);
-    Buffer<uint16_t> cand_xr(o_elems + size_t(kCanaryRows) * kWidth);
-    Buffer<uint16_t> cand_sc(o_elems + size_t(kCanaryRows) * kWidth);
-    Buffer<uint16_t> cand_qp(o_elems + size_t(kCanaryRows) * kWidth);
+    Buffer<uint16_t> cand_xp(p_elems + size_t(kCanaryRows) * kWidth);
+    Buffer<uint16_t> cand_xr(p_elems + size_t(kCanaryRows) * kWidth);
+    Buffer<uint16_t> cand_sc(p_elems + size_t(kCanaryRows) * kWidth);
+    Buffer<uint16_t> cand_qp(p_elems + size_t(kCanaryRows) * kWidth);
 
     auto reset_s = [&] {
       Poison(cand_s);
@@ -397,7 +416,7 @@ void CheckAllWideFusions() {
           nullptr, rows, cand_s.ptr, ra, d_u_bf16.ptr, extra ? d_e_bf16.ptr : nullptr, factors)));
       NK_CHECK(hipDeviceSynchronize());
       CheckBitwiseWithCanary(cand_s, h_ref_s, s_elems, tag);
-      CheckBitwiseWithCanary(cand_xp, h_ref_xp, o_elems, tag);
+      CheckBitwiseWithCanary(cand_xp, h_ref_xp, p_elems, tag);
     };
     check_bc.template operator()<2, 2>("DesignBC.G2B2");
     check_bc.template operator()<4, 2>("DesignBC.G4B2");
@@ -417,7 +436,7 @@ void CheckAllWideFusions() {
       NK_CHECK(hipDeviceSynchronize());
       CheckBitwiseWithCanary(cand_s, h_ref_s, s_elems, tag);
       CheckBitwiseWithCanary(cand_xf, h_ref_x, o_elems, tag);
-      CheckBitwiseWithCanary(cand_sc, h_ref_sc, o_elems, tag);
+      CheckBitwiseWithCanary(cand_sc, h_ref_sc, p_elems, tag);
     };
     check_d1.template operator()<2, 2>("DesignD1.G2B2");
     check_d1.template operator()<4, 2>("DesignD1.G4B2");
@@ -439,10 +458,10 @@ void CheckAllWideFusions() {
           d_u_bf16.ptr, extra ? d_e_bf16.ptr : nullptr, factors, out, q_norm)));
       NK_CHECK(hipDeviceSynchronize());
       CheckBitwiseWithCanary(cand_s, h_ref_s, s_elems, tag);
-      CheckBitwiseWithCanary(cand_xp, h_ref_xp, o_elems, tag);
-      CheckBitwiseWithCanary(cand_xr, h_ref_xr, o_elems, tag);
-      CheckBitwiseWithCanary(cand_sc, h_ref_sc, o_elems, tag);
-      if (q_norm) CheckBitwiseWithCanary(cand_qp, h_ref_qp, o_elems, tag);
+      CheckBitwiseWithCanary(cand_xp, h_ref_xp, p_elems, tag);
+      CheckBitwiseWithCanary(cand_xr, h_ref_xr, p_elems, tag);
+      CheckBitwiseWithCanary(cand_sc, h_ref_sc, p_elems, tag);
+      if (q_norm) CheckBitwiseWithCanary(cand_qp, h_ref_qp, p_elems, tag);
     };
     check_d2.template operator()<2>("DesignD2.G2");
     check_d2.template operator()<4>("DesignD2.G4");
@@ -461,12 +480,12 @@ void CheckAllWideFusions() {
                                     factors));
     NK_CHECK(hipDeviceSynchronize());
     CheckBitwiseWithCanary(cand_s, s_bf16, s_elems, "Hold: the streams stay");
-    if (!extra) CheckBitwiseWithCanary(cand_xp, h_ref_xp, o_elems, "Hold: panel");
+    if (!extra) CheckBitwiseWithCanary(cand_xp, h_ref_xp, p_elems, "Hold: panel");
     NK_CHECK(nw::ApplyHeld(nullptr, rows, cand_s.ptr, held));
     NK_CHECK(hipDeviceSynchronize());
     if (!extra) CheckBitwiseWithCanary(cand_s, h_ref_s, s_elems, "ApplyHeld");
     for (const bool pair : {false, true}) {
-      Buffer<uint16_t> want_s(s_bf16), want_x(o_elems), want_sc(o_elems);
+      Buffer<uint16_t> want_s(s_bf16), want_x(p_elems), want_sc(p_elems);
       const auto shortcut = [&](const Buffer<uint16_t>& b) {
         return pair ? WideRead{d_read2.ptr, d_norm2.ptr, as_panel(b)} : WideRead{};
       };
@@ -479,18 +498,18 @@ void CheckAllWideFusions() {
                                        shortcut(cand_sc), d_e_bf16.ptr, more, next, held));
       NK_CHECK(hipDeviceSynchronize());
       CheckBitwiseWithCanary(cand_s, want_s.Get(), s_elems, "Two updates: streams");
-      CheckBitwiseWithCanary(cand_xr, want_x.Get(), o_elems, "Two updates: x");
-      if (pair) CheckBitwiseWithCanary(cand_sc, want_sc.Get(), o_elems, "Two updates: shortcut");
+      CheckBitwiseWithCanary(cand_xr, want_x.Get(), p_elems, "Two updates: x");
+      if (pair) CheckBitwiseWithCanary(cand_sc, want_sc.Get(), p_elems, "Two updates: shortcut");
     }
   };
 
-  for (int rows : {128, 256, 512, 8192}) {
+  for (int rows : {65, 127, 128, 129, 256, 257, 512, 540, 8192}) {
     for (bool extra : {false, true}) {
       check_bcd(rows, extra, false);
       check_bcd(rows, extra, true);
     }
   }
-  std::printf("PASS Designs B+C, D1, D2 and the held updates (G2/G4/G8, extra, q_norm LayerNorm, rows=128..8192)\n");
+  std::printf("PASS Designs B+C, D1, D2 and the held updates (G2/G4/G8, extra, q_norm, aligned+unaligned rows=65..8192)\n");
 }
 
 void RunBench8192() {

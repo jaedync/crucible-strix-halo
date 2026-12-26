@@ -62,7 +62,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   const kernels::GdpState saved_base{reinterpret_cast<float*>(slot_->saved.Data()),nullptr};
   if (dflash_wide_verify_) {
     dflash2_gpu::LaunchWideGdpScan(m, w.params, io, reinterpret_cast<float*>(slot_->live.Data()),
-                                   dflash_gpu_->WideGdpSaved(), layer, dflash_wide_fork_, nullptr);
+                                   WideGdpSaved(), layer, dflash_wide_fork_, nullptr);
     if (!next) return Bf(a_->update, a_->heads, w.out, m, kWidth, 1536);
     if (DynamicRouted(m)) {
       const auto plan = MakeFusedPlan(m, next);

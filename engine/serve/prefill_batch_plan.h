@@ -134,10 +134,10 @@ inline PrefillBatchDecision PlanPrefillBatchSpan(uint64_t id, const ServeRequest
       paged_cut = true;
     }
   }
-  const bool crosses_think_end = opts.think_moe_top_k != 0 && opts.think_moe_end > int64_t(cursor) &&
-                                 opts.think_moe_end < int64_t(cursor) + int64_t(span_rows);
+  const auto crosses = [&](int64_t at) { return at > int64_t(cursor) && at < int64_t(cursor + span_rows); };
+  const bool crosses_route = opts.think_moe_top_k && (crosses(opts.think_moe_start) || crosses(opts.think_moe_end));
   const bool eligible = engine_can_batch && prefill_budget > 0 && route_budget > 0 && addons_ok && !from_tail &&
-                        !crosses_think_end && !replay && !core_point && !has_vision &&
+                        !crosses_route && !replay && !core_point && !has_vision &&
                         span_rows > kMaxRows && size_t(span_rows) <= kPrefillBatchShortPromptRows &&
                         spec_ok && next_capture >= cursor + size_t(span_rows) && (predict || paged_cut);
   return PrefillBatchDecision{eligible, PrefillBatchKey{addons.HasAblate() ? 1 : 0, route_k, route_alpha},

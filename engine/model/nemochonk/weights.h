@@ -160,7 +160,8 @@ class DeviceSlabArena {
  public:
   uint8_t* Alloc(size_t bytes) {
     const size_t n = Aligned(bytes);
-    if (n > free_) {
+    if (n == 0) return nullptr;
+    if (slabs_.empty() || n > free_) {
       const size_t cap = std::max(n, kSlabBytes);
       slabs_.emplace_back(cap);
       free_ = cap;

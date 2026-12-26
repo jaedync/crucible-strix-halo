@@ -33,6 +33,39 @@ fn ready(fields: &str) -> Shared {
     Shared::new(cfg, Arc::new(SystemClock), Arc::new(CaptureSink::default()))
 }
 
+#[test]
+fn near_greedy_phases_only_replace_implicit_penalties() {
+    let mut o = ValidateOptions::new("test");
+    o.defaults = ServerDefaults {
+        temperature: 0.7, presence_penalty: 1.5, frequency_penalty: 0.8, repetition_penalty: 1.2,
+        greedy_penalties: Some([0.25, 0.0, 1.0]), ..Default::default()
+    };
+    for temp in [0.0, 0.05, 0.051] {
+        let expected = if temp <= 0.05 { (0.25, 0.0, 1.0) } else { (1.5, 0.8, 1.2) };
+        for key in ["output_sampling", "tool_sampling"] {
+            let fields = format!(r#""{key}":{{"temperature":{temp}}}"#);
+            let r = validate_request(&body(&fields), "chat", &o).unwrap();
+            let phase = r.output_sampling.or(r.tool_sampling).unwrap();
+            assert_eq!((phase.presence_penalty, phase.frequency_penalty, phase.repetition_penalty), expected);
+        }
+    }
+    let r = validate_request(&body(r#""frequency_penalty":0.4,"output_sampling":{"presence_penalty":1.5},
+        "tool_sampling":{"temperature":0.01,"repetition_penalty":1.1}"#), "chat", &o).unwrap();
+    let tool = r.tool_sampling.unwrap();
+    assert_eq!((tool.presence_penalty, tool.frequency_penalty, tool.repetition_penalty), (1.5, 0.4, 1.1));
+}
+
+#[test]
+fn near_greedy_server_temperature_disables_vendor_output_preset() {
+    let mut o = ValidateOptions::new("test");
+    o.defaults.output_sampling_preset = "vendor-non-thinking".into();
+    for temp in [0.01, 0.05, 0.051] {
+        o.defaults.temperature = temp;
+        let r = validate_request(&body(r#""enable_thinking":true"#), "chat", &o).unwrap();
+        assert_eq!(r.output_sampling.is_some(), temp > 0.05);
+    }
+}
+
 fn engine() -> Shared {
     ready(r#""output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":32"#)
 }

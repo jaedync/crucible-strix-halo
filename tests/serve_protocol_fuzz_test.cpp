@@ -472,7 +472,7 @@ class Case {
       if (event.paused) Paused(id, event);
       if (event.done) {
         CHECK(job.ending != event.pool_limit && event.completion_tokens == job.output.size());
-        CHECK(!event.pool_limit || live_.size() == 1);  // only a request without peers meets the limit
+        CHECK(!event.pool_limit || live_.size() == 1 || OutgrewPool(job));
         totals_.limits += event.pool_limit;
         ServeRequest turn = job.request;
         turn.ids.insert(turn.ids.end(), job.output.begin(), job.output.end());
@@ -484,6 +484,11 @@ class Case {
       CHECK(!job.ending);
       CHECK(job.held || !job.request.pause_at || job.output.size() < size_t(job.request.pause_at));
     }
+  }
+  // The full pool cannot hold the rows of the request: each token but the newest one.
+  bool OutgrewPool(const Job& job) const {
+    const size_t rows = job.request.ids.size() + job.output.size() - 1;
+    return KvPagePool::PagesForTokens(rows) > pool_->Pool().MaxTotalPages();
   }
   // A full pool pauses the newest request. The requests that end in a pass leave first, so their pages serve the others.
   void Paused(uint64_t id, const BatchEvent& event) {

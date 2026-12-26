@@ -27,10 +27,12 @@ RANKS = {
     'layers': 2, 'layers/kernels': 2,
     'model/flashnext': 3,
     'model/inkling2': 3,
+    'model/hy4flash': 3,
     'model/muse_glimmer': 3,
     'model/glm5next': 3,
     'model/deepseekv41': 3,
     'model/nemochonk': 3, 'model/nemochonk/kernels': 3,
+    'runtime/device': 1,  # standalone HIP ABI shared by format and model heads
     'runtime': 4,
     'serve': 5,
     'cli': 6,
@@ -43,11 +45,11 @@ RANKS = {
 # it into the model config); every switch read goes through the registry;
 # image and state digests use SHA-256 (design decision, Oct 10).
 LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/model/inkling2/geometry.h',
-                    'engine/model/muse_glimmer/geometry.h',
+                    'engine/model/muse_glimmer/geometry.h', 'engine/model/hy4flash/geometry.h',
                     'engine/model/glm5next/geometry.h', 'engine/model/deepseekv41/geometry.h',
                     'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h',
                     'engine/runtime/meminfo.h', 'engine/runtime/dflash_tree.h',
-                    'engine/runtime/dflash_accept.h'})
+                    'engine/runtime/dflash_accept.h', 'engine/runtime/pass_wait.h'})
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 
 
@@ -60,7 +62,7 @@ class Row:
     decide: str
 
 
-MODULE_DIRS = {'engine': 'engine', 'bench': 'bench/kernels'}
+MODULE_DIRS = {'engine': 'engine', 'bench': 'bench/kernels', 'runtime/device': 'engine/runtime'}
 
 
 def module_dir(module: str) -> str:

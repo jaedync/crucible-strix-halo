@@ -124,7 +124,7 @@ inline constexpr bool NativePrefillNeedsBf16(NativePrefill mode) noexcept {
 }
 
 inline constexpr uint64_t NativePrefillReservation(NativePrefill mode) noexcept {
-  // Exact native MXFP8 overlay is 1,271,660,544 B; Q5/Q6 GDP overlay is 1,305 MiB (reuses Q8 MoE/indexer/logits).
+  // Exact native MXFP8 overlay is 1,271,660,544 B; Q5/Q4/Q6 GDP overlay is 1,197.0 MiB (reuses Q8 MoE/indexer/logits).
   constexpr uint64_t kMx8Bytes = 1280ULL << 20;
   constexpr uint64_t kBf16Bytes = 1408ULL << 20;
   return (NativePrefillNeedsMx8(mode) ? kMx8Bytes : 0ULL) +

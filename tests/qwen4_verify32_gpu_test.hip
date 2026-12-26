@@ -1,7 +1,7 @@
 // Standalone GPU parity and tile-boundary test for Qwen4 wide-verify (R = 17..32) kernels:
 //   1. HcQ8Wmma32Launch (KS=8 Dots + Mid + MT=1 Mix) vs LaunchHcQ8Rows + row invariance across R=17..32
 //   2. VerifyWmmaK6FrontKernel<2> vs PrefillGemmOutKernel<2, 2, true, true, true> (bitwise exact)
-//   3. VerifyWmmaOutSplitK6Kernel vs LinRingRowsDyn32Kernel<true> (store + residual, done-counter reuse, tail OOB)
+//   3. VerifyWmmaOutSplitKernel<K> (K=5..8) vs LinRingRowsDyn32Kernel/LinRingRowsWideKernel (store + residual, done-counter reuse, tail OOB)
 //   4. DenseRowsDyn32Kernel vs DenseRowsKernel<16, 1> (bitwise exact on O=257 and O=10240, zero tail OOB)
 // Build:
 //   hipcc -DQWEN4_MODEL_TARGET=1 --offload-arch=gfx1151 -O3 -std=c++20 -I. \
@@ -226,9 +226,11 @@ void TestVerifyWmmaK6AndSplitK() {
     HIP_OK(hipFree(d_got)); HIP_OK(hipFree(d_part));
   }
 
-  // 2) VerifyWmmaOutSplitK6Kernel (I=4096, O=2048, S=8, row-major xh, store + residual + counter reuse).
-  {
-    constexpr int I = 4096, O = 2048, K = 6, S = 8;
+  // 2) VerifyWmmaOutSplitKernel<K> for K in {5, 6, 7, 8} (I=4096, O=2048, S=8, row-major xh,
+  //    store + residual + counter reuse + zero tail OOB).
+  auto test_split_k = [&](auto k_tag) {
+    constexpr int K = decltype(k_tag)::value;
+    constexpr int I = 4096, O = 2048, S = 8;
     constexpr int A = I / 16, B = O / 16, T = TileDwords(K);
     std::vector<uint32_t> tiles((size_t)A * B * T);
     for (auto& w : tiles) w = rng();
@@ -271,9 +273,18 @@ void TestVerifyWmmaK6AndSplitK() {
         LinJob* d_jref = AllocCopy(std::vector<LinJob>{jref});
         LinJob* d_jgot = AllocCopy(std::vector<LinJob>{jgot});
 
-        LinRingRowsDyn32Kernel<true><<<std::min(80, (int)gitems.size()), 320>>>(
-            d_jref, d_gitems, (int)gitems.size(), true, R);
-        VerifyWmmaOutSplitK6Kernel<<<dim3(O / 128, S), 256>>>(d_jgot, R);
+        const int grid = std::min(80, (int)gitems.size());
+        if constexpr (K <= kMaxNarrowDecodeK) {
+          LinRingRowsDyn32Kernel<true><<<grid, 320>>>(d_jref, d_gitems, (int)gitems.size(), true, R);
+        } else {
+          LinRingRowsWideKernel<16, true><<<grid, 320>>>(d_jref, d_gitems, (int)gitems.size(), true, 0);
+          const int tail = R - 16;
+          if (tail == 1) LinRingRowsWideKernel<1, true><<<grid, 320>>>(d_jref, d_gitems, (int)gitems.size(), true, 16);
+          else if (tail == 8) LinRingRowsWideKernel<8, true><<<grid, 320>>>(d_jref, d_gitems, (int)gitems.size(), true, 16);
+          else if (tail == 15) LinRingRowsWideKernel<15, true><<<grid, 320>>>(d_jref, d_gitems, (int)gitems.size(), true, 16);
+          else LinRingRowsWideKernel<16, true><<<grid, 320>>>(d_jref, d_gitems, (int)gitems.size(), true, 16);
+        }
+        LaunchVerifyWmmaOutSplit(K, d_jgot, R, O / 128, S);
         const size_t n_check = (size_t)R * (epi == kEpiStore ? O : kWide);
         const auto vr = CopyBack(d_Href, H0.size());
         const auto vg = CopyBack(d_Hgot, H0.size());
@@ -286,17 +297,24 @@ void TestVerifyWmmaK6AndSplitK() {
         const auto done_v = CopyBack(d_done_got, O / 128);
         for (unsigned dv : done_v)
           if (dv != 0u) ok = false;
-        std::printf("  VerifyWmmaOutSplitK6 R=%2d epi=%d: rel=%.2e max_abs=%.2e\n", R, epi, e.rel_l2, e.max_abs);
+        std::printf("  VerifyWmmaOutSplit<K=%d> R=%2d epi=%d: rel=%.2e max_abs=%.2e\n", K, R, epi, e.rel_l2, e.max_abs);
         HIP_OK(hipFree(d_jref));
         HIP_OK(hipFree(d_jgot));
       }
     }
-    Check(ok, "VerifyWmmaOutSplitK6 matches LinRingRowsDyn32 (store+residual, 0 tail OOB, done reset)");
+    char msg[160];
+    std::snprintf(msg, sizeof(msg),
+                  "VerifyWmmaOutSplit<K=%d> matches LinRingRows ref (store+residual, 0 tail OOB, done reset)", K);
+    Check(ok, msg);
     HIP_OK(hipFree(d_tiles)); HIP_OK(hipFree(d_svh)); HIP_OK(hipFree(d_xh));
     HIP_OK(hipFree(d_aux)); HIP_OK(hipFree(d_part_ref)); HIP_OK(hipFree(d_part_got));
     HIP_OK(hipFree(d_done_ref)); HIP_OK(hipFree(d_done_got));
     HIP_OK(hipFree(d_Href)); HIP_OK(hipFree(d_Hgot)); HIP_OK(hipFree(d_gitems));
-  }
+  };
+  test_split_k(std::integral_constant<int, 5>{});
+  test_split_k(std::integral_constant<int, 6>{});
+  test_split_k(std::integral_constant<int, 7>{});
+  test_split_k(std::integral_constant<int, 8>{});
 }
 
 void TestDenseRowsDyn32() {

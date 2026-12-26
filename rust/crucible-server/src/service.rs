@@ -516,6 +516,7 @@ impl Service {
                 }
             }
             off.rebase_phase_sampling();
+            off.apply_phase_penalties(self.opt.defaults.for_mode(false));
             let (off_ids, off_offsets) = self.prompt_ids(&off)?;
             let off_fitted = self.fit(&off, off_ids.len() as i64)?;
             if self.fits(&off_ids, &off_fitted) {

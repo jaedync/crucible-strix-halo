@@ -68,7 +68,7 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'engine/layers/qwen4_kernels.h': 3771,
     'engine/model/deepseekv41/gpu_kernels.h': 4564,
     'engine/model/deepseekv41/gpu_model.h': 4014,
-    'engine/model/glm5next/gpu_exl3_kernels.h': 4693,
+    'engine/model/glm5next/gpu_exl3_kernels.h': 4554,
     'engine/model/glm5next/gpu_kda_kernels.h': 2998,
     'engine/model/glm5next/gpu_mhc_kernels.h': 1700,
     'engine/model/glm5next/gpu_mla_dsa_kernels.h': 4635,

@@ -44,6 +44,11 @@ inline constexpr int kMuseMaxPrefillRows = 2048;
 inline constexpr int kMuseDefaultEotTokenId = 200008;  // <|eot|> in Muse-Glimmer-1.5-30B
 inline constexpr std::string_view kMuseSessionLabel = "muse_glimmer session: ";
 
+// Subtract only after checking the floor. Allocation sizes can be larger than available memory.
+inline constexpr bool FitsHostReserve(uint64_t available, uint64_t bytes, uint64_t reserve) noexcept {
+  return available >= reserve && bytes <= available - reserve;
+}
+
 using crucible::SteadyNowSeconds;
 
 inline crucible::muse_glimmer::MuseGlimmerGeometry ResolveMuseGeometry(const std::string& dir) {

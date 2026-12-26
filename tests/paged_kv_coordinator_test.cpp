@@ -1,6 +1,7 @@
 // The shared paged KV layers with fake storage: the host checkpoint store, the segment controller and the slot-mapped
 // coordinator. Family tests cover the same code with real page layouts.
 #include "../engine/runtime/paged_kv_coordinator.h"
+#include "../engine/runtime/fatal.h"
 
 #include <cassert>
 #include <cstdio>
@@ -10,9 +11,11 @@
 #include <new>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 // Counts down to one failed allocation. Negative: never fail.
@@ -49,6 +52,9 @@ struct Storage {
   std::map<int, Rows> overflow;
   bool oom = false;
   bool throw_on_bind = false;
+  bool fail_next_extract = false;
+  bool fail_next_free = false;
+  bool device_lost = false;
   int binds = 0;
   int overflow_copies = 0;
   int cow_copies = 0;
@@ -59,6 +65,7 @@ struct Storage {
   void FreeSegment(uint32_t id) {
     assert(synced);  // The device must be idle before a segment is freed.
     synced = false;
+    if (std::exchange(fail_next_free, false)) throw std::runtime_error("free failed");
     assert(segments.erase(id) == 1);
   }
   void Synchronize() { synced = true; }
@@ -67,7 +74,11 @@ struct Storage {
     ++binds;
     bound[slot].assign(pages.begin(), pages.end());
   }
-  void ExtractKvPage(int32_t pid, uint8_t* dst) { std::fill_n(dst, kPageBytes, uint8_t(pid)); }
+  void ExtractKvPage(int32_t pid, uint8_t* dst) {
+    if (std::exchange(fail_next_extract, false)) throw std::runtime_error("read failed");
+    if (device_lost) return HipFailed("injected", __FILE__, __LINE__, "page read");
+    std::fill_n(dst, kPageBytes, uint8_t(pid));
+  }
   void RestoreKvPage(int32_t, const uint8_t*) {}
   // A forward pass writes through the bound table. Rows past the last bound page go to the overflow page of the slot.
   void Forward(int slot, size_t position, std::span<const int> tokens) {
@@ -307,6 +318,129 @@ void TestEvictColdPagesWithoutDisk() {
   assert(kv.EvictColdPages(8, /*stop_when_refused=*/true).evicted == 1);
   const auto all = kv.EvictColdPages(8, /*stop_when_refused=*/false);
   assert(all.evicted == 3 && all.enqueued == 0 && kv.Pool().Counts().cold_cached_pages == 0);
+}
+
+struct DiskFolder {
+  fs::path path;
+  explicit DiskFolder(const char* name)
+      : path(fs::temp_directory_path() / (std::string(name) + "-" + std::to_string(::getpid()))) {
+    fs::remove_all(path);
+  }
+  ~DiskFolder() { fs::remove_all(path); }
+  KvSegmentControllerConfig Use(KvSegmentControllerConfig cfg) const {
+    cfg.state_dir = path.string();
+    cfg.state_disk_gib = cfg.state_disk_write_gib_per_day = 1;
+    cfg.spill_identity = "paged-kv-coordinator-test";
+    return cfg;
+  }
+};
+
+template <class F>
+bool Throws(F f) {
+  try {
+    f();
+  } catch (const std::runtime_error&) {
+    return true;
+  }
+  return false;
+}
+
+// A page that could not be read for the disk goes back to the pool. No completion will name it.
+void TestFailedSpillReturnsItsPage() {
+  const DiskFolder disk("crucible-coordinator-spill");
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, disk.Use(Config(8, 1, 1, 2)));
+  assert(kv.Open(0, 1, Tokens(256, 1)));
+  kv.CanonicalizeCompletedBlocks(0, 1, 4);
+  kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+  storage.fail_next_extract = true;
+  assert(Throws([&] { kv.SpillColdPages(4); }));
+  const auto counts = kv.Pool().Counts();
+  assert(counts.spilling_pages == 0 && counts.cold_cached_pages == 3 && counts.free_pages == 5);
+  kv.Pool().CheckInvariants();
+}
+
+// A page read for the disk can fail in a release. The slot is free by then and can open again.
+void TestFailedSpillInAReleaseFreesTheSlot() {
+  const DiskFolder disk("crucible-coordinator-release");
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, disk.Use(Config(8, 1, 1, 2)));
+  for (const uint64_t seq : {1, 2}) {  // The second request proves both pages.
+    assert(kv.Open(0, seq, Tokens(129, 1)));
+    kv.CanonicalizeCompletedBlocks(0, seq, 2);
+    storage.fail_next_extract = seq == 2;
+    assert(Throws([&] { kv.ReleaseSequence(0, seq, /*keep_in_cache=*/true); }) == (seq == 2));
+    assert(storage.bound[0].empty());
+  }
+  assert(kv.Open(0, 3, Tokens(129, 1)) && kv.PageSpan(3).size() == 3);
+  kv.Pool().CheckInvariants();
+}
+
+// A free of a session counts a failed device read and goes on. The buffer then has no rows of the page, so no page may
+// reach the disk, where a later start would take it.
+void TestCountedReadFailureWritesNoPage() {
+  for (const bool lost : {false, true}) {
+    const DiskFolder disk("crucible-coordinator-counted");
+    Storage storage = WithSegments(1);
+    {
+      const FatalScope record(FatalMode::kRecord);
+      Kv<> kv(storage, disk.Use(Config(8, 1, 1, 2)));
+      for (const uint64_t seq : {1, 2}) {  // The second request proves both pages.
+        assert(kv.Open(0, seq, Tokens(129, 1)));
+        kv.CanonicalizeCompletedBlocks(0, seq, 2);
+        storage.device_lost = lost && seq == 2;
+        kv.ReleaseSequence(0, seq, /*keep_in_cache=*/true);
+      }
+      assert(kv.SpillColdPages(1) == 1);
+      assert(!lost || kv.Pool().Counts().spilling_pages == 0);
+      kv.Pool().CheckInvariants();
+    }  // The close tries the queued pages again.
+    const auto files = fs::recursive_directory_iterator(disk.path);
+    const auto pages = std::count_if(begin(files), end(files), [](const auto& f) { return f.path().extension() == ".kvp"; });
+    assert(pages == (lost ? 0 : 2));
+  }
+}
+
+// A page read or a page upload can fail in a shrink. The active page that moved keeps its rows, and the evicted pages come
+// back to the pool.
+void TestFailedShrinkKeepsMovedPages() {
+  for (const bool upload : {false, true}) {
+    const DiskFolder disk("crucible-coordinator-shrink");
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, disk.Use(Config(4, 1, 2, 3)));
+    const auto text = Tokens(64, 2);
+    assert(kv.Open(0, 1, Tokens(256, 1)) && kv.Open(1, 2, text) && kv.Open(2, 3, Tokens(128, 3)));
+    storage.Forward(1, 0, text);
+    kv.CanonicalizeCompletedBlocks(2, 3, 2);
+    assert(kv.Checkpoints().StoreGrid(9, std::vector<uint8_t>(kGridBytes)));
+    assert(kv.Pool().AttachGdpCheckpoint(3, 1, 9, kGridBytes));
+    kv.ReleaseSequence(2, 3, /*keep_in_cache=*/true);
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/false);
+    assert(kv.PageSpan(2).front() >= 4 && kv.Pool().Counts().cold_cached_pages == 2);
+    (upload ? storage.throw_on_bind : storage.fail_next_extract) = true;
+    assert(Throws([&] { kv.ShrinkTailSegmentNow(/*allow_spill_cold=*/true); }));
+    storage.throw_on_bind = false;
+    const auto pages = kv.PageSpan(2);
+    assert(pages.front() < 4 && storage.Holds(pages, text));
+    assert(upload || storage.bound[1].front() == pages.front());
+    assert(kv.Checkpoints().GridCount() == 0);
+    assert(kv.Pool().Counts().spilling_pages == 0);
+    kv.DrainSpillCompletions();
+    assert(storage.segments == std::set<uint32_t>{0} && kv.Pool().AllocatedSegments() == 1);
+    kv.Pool().CheckInvariants();
+  }
+}
+
+// The pool keeps a retired segment until the storage has freed it, so a failed free can run again.
+void TestFailedSegmentFreeCanRunAgain() {
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(4, 1, 2, 2));
+  assert(kv.Open(0, 1, Tokens(256, 1)) && storage.segments.size() == 2);
+  storage.fail_next_free = true;
+  assert(Throws([&] { kv.ShrinkTailSegmentNow(/*allow_spill_cold=*/false); }));
+  assert(storage.segments.size() == 2 && kv.Pool().AllocatedSegments() == 2);
+  assert(kv.ShrinkTailSegmentNow(/*allow_spill_cold=*/false) && storage.segments.size() == 1);
+  assert(kv.EnsurePagesOrExpand(4, 0) && storage.segments.size() == 2 && kv.Pool().AllocatedSegments() == 2);
 }
 
 std::string MaskTime(std::string json) {
@@ -644,6 +778,11 @@ int main() {
   TestBypassTenantBytes();
   TestExpandStopsAtCeiling();
   TestEvictColdPagesWithoutDisk();
+  TestFailedSpillReturnsItsPage();
+  TestFailedSpillInAReleaseFreesTheSlot();
+  TestCountedReadFailureWritesNoPage();
+  TestFailedShrinkKeepsMovedPages();
+  TestFailedSegmentFreeCanRunAgain();
   TestStatusJsonBytes();
   TestFixedPool();
   TestDecodeUsesCachedClock();

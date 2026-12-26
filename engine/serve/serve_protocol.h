@@ -29,6 +29,10 @@ struct ServeRequest : DecodePolicy, sampling::Phases {
   int max_tokens = 32;
   // The slot stops after this many output tokens and stays open for an append (0: no stop).
   int pause_at = 0;
+  bool crucible_confidence = false;
+  bool NativePrompt() const {
+    return think_moe_top_k > 0 && think_moe_start == int64_t(ids.size());
+  }
   int cache_prefix_tokens = 0;
   // End of the system-and-tools rendering that sessions share (G7).
   int shared_prefix_tokens = 0;
@@ -196,7 +200,15 @@ inline void ReadServeRequestField(const std::string& key, st::Scanner& scanner, 
   else if (key == "frequency_penalty") request.sampling.frequency_penalty = scanner.Real();
   else if (key == "repetition_penalty") request.sampling.repetition_penalty = scanner.Real();
   else if (key == "penalty_prompt") request.sampling.penalty_prompt = RequestInt(scanner);
+#ifdef QWEN4_MODEL_TARGET
+  else if (key == "crucible_confidence") {
+    if (RequestInt(scanner) != 1) throw std::runtime_error("crucible_confidence must be 1");
+    request.crucible_confidence = true;
+  }
+  else if (phases.Read(key, scanner, /*allow_moe_start=*/true)) {}
+#else
   else if (phases.Read(key, scanner)) {}
+#endif
   else if (key == "top_logprobs") request.top_logprobs = RequestInt(scanner);
   else if (key == "images") request.images = ParseImages(scanner);
   else if (key == "constraint") request.constraint = ParseConstraintSpec(scanner);
@@ -231,6 +243,19 @@ inline void ReadServeRequestField(const std::string& key, st::Scanner& scanner, 
   else if (key == "tenant") tenant = !tenant && scanner.Peek('"') ? scanner.Str() : (scanner.Skip(), std::string());
   else throw std::runtime_error("unknown request field; check the serve protocol documentation");
 }
+// Native prompts share a namespace across decode widths, never with the legacy widened prefill.
+// A replay with a routed suffix also needs its exact start, end, width and normalization in the key.
+inline StateTenant PromptRouteTenant(const ServeRequest& r) {
+  if (r.think_moe_start < 0) return PhaseTenant(r.wire_tenant, r);
+  const auto base = r.NativePrompt() ? r.wire_tenant : PhaseTenant(r.wire_tenant, r);
+  const std::string tag = (r.NativePrompt() ? "qwen4-native-v1:" : "qwen4-replay-v1:") +
+                          std::to_string(r.think_moe_start);
+  Sha256 sha;
+  sha.Update(reinterpret_cast<const uint8_t*>(tag.data()), tag.size());
+  sha.Update(base.data(), base.size());
+  return sha.Digest();
+}
+
 inline void FinalizeServeRequest(ServeRequest& request, const std::set<std::string>& fields, int ctx,
                                  PhaseParser& phases, AddonSet::Spec& addon_spec,
                                  const std::optional<std::string>& tenant,
@@ -284,7 +309,8 @@ inline void FinalizeServeRequest(ServeRequest& request, const std::set<std::stri
     request.tenant = *parsed;
   }
   request.wire_tenant = request.tenant;
-  request.tenant = PhaseTenant(request.tenant, request);
+  if (request.think_moe_start > int64_t(request.ids.size())) throw std::runtime_error("think_moe_start exceeds prompt length");
+  request.tenant = PromptRouteTenant(request);
   request.base_tenant = request.tenant;
   request.tenant = DeriveAddonTenant(request.tenant, request.addons);
   // Y2: the mode is fixed here, at the open, by the request's own length. A process without a YaRN word has only

@@ -32,7 +32,8 @@ inline int PrepareBatchDump(const BatchOptions& options) {
   return 0;
 }
 
-inline double PrefillBatch(Engine& eng, const BatchOptions& options, std::vector<int>& tokens) {
+inline double PrefillBatch(Engine& eng, const BatchOptions& options, std::vector<int>& tokens,
+                           DeepConfReadout* scores, std::vector<ConfidenceTracker>& traces) {
   const double prefill_start = Now();
   for (int s = 0; s < options.streams; ++s) {
     eng.SelectStream(s);
@@ -45,6 +46,7 @@ inline double PrefillBatch(Engine& eng, const BatchOptions& options, std::vector
       tokens[s] = options.prefill_rows ? eng.Prefill(prompt.data() + i, R, dump).back()
                                       : eng.Forward(prompt.data() + i, R, 0, R, dump).back();
     }
+    if (scores) scores->RecordGreedy(traces[s], int(scores->Rows().size()) - 1);
   }
   return Now() - prefill_start;
 }
@@ -82,13 +84,16 @@ inline int BatchCommand(int argc, char** argv) {
       return 2;
     }
   }
-  Engine eng(argv[2], options.ctx, options.prefill_rows);
+  auto scores = options.deepconf ? std::make_unique<DeepConfReadout>() : nullptr;
+  std::vector<ConfidenceTracker> traces(scores ? options.streams : 0);
+  for (auto& trace : traces) trace.Reset(true);
+  Engine eng(argv[2], options.ctx, options.prefill_rows, 0, false, false, scores.get());
   if (lora_host) eng.LoadLmHeadLora(*lora_host);
   eng.ConfigureStreams(options.streams);
   eng.WarmPlans();
   std::vector<int> streams(options.streams), tokens(options.streams);
   std::iota(streams.begin(), streams.end(), 0);
-  const double prefill_s = PrefillBatch(eng, options, tokens);
+  const double prefill_s = PrefillBatch(eng, options, tokens, scores.get(), traces);
   std::vector<std::vector<int>> generated(options.streams);
   for (int s = 0; s < options.streams; ++s) generated[s].push_back(tokens[s]);
   const double decode_start = Now();
@@ -100,6 +105,7 @@ inline int BatchCommand(int argc, char** argv) {
 #endif
   for (int step = 1; step < options.n; ++step) {
     tokens = eng.ForwardBatch(tokens, streams, options.dump);
+    if (scores) for (int s = 0; s < options.streams; ++s) scores->RecordGreedy(traces[s], s);
     for (int s = 0; s < options.streams; ++s) generated[s].push_back(tokens[s]);
   }
 #if CRUCIBLE_DEBUG_NONFINITE & 4
@@ -113,5 +119,7 @@ inline int BatchCommand(int argc, char** argv) {
 #endif
   const double decode_s = Now() - decode_start;
   PrintBatch(options, generated, prefill_s, decode_s);
+  for (size_t s = 0; s < traces.size(); ++s)
+    std::printf("stream %zu confidence: %s\n", s, ConfidenceSummaryJson(traces[s].Summary()).c_str());
   return 0;
 }

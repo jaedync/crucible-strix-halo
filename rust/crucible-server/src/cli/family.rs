@@ -199,6 +199,8 @@ pub enum DefaultPrefill {
     ContextCap(i64),
     /// The rows that the engine reports, if they are its fast or its exact default.
     ReportedFastOrExact,
+    /// The fast grid can shrink to fit the requested expert count.
+    RoutedFastOrExact,
 }
 
 /// Complete typed scheduler policy for one model family.
@@ -958,6 +960,7 @@ impl FamilyId {
             },
             Self::Inkling => SchedFamilyPolicy {
                 supports_think_moe_override: true,
+                default_prefill: DefaultPrefill::RoutedFastOrExact,
                 ..base
             },
             Self::MuseGlimmer => SchedFamilyPolicy {
@@ -1056,7 +1059,12 @@ impl FamilyId {
             Self::Qwen4Dense | Self::Qwen4Moe => {
                 RequestPolicy { position_limit: PositionLimit::MaxPositions, ..base }
             }
-            Self::Inkling | Self::MuseGlimmer | Self::FlashNext | Self::Unknown => base,
+            Self::Inkling | Self::MuseGlimmer => RequestPolicy {
+                position_limit: PositionLimit::MaxPositions,
+                uses_rope_reserve: false,
+                ..base
+            },
+            Self::FlashNext | Self::Unknown => base,
         }
     }
 
@@ -1335,15 +1343,16 @@ mod tests {
             let call_form = ["hy4", "nemochonk", "deepseekv41"].into_iter().find(|form| flag(form));
             assert_eq!(policy.call_form, call_form, "{id:?}");
             let native_slot = flag("glm5next") || flag("nemochonk");
+            let native_million = flag("deepseekv41") || flag("inkling2") || flag("muse_glimmer");
             let limit = if native_slot {
                 PositionLimit::Context
-            } else if flag("qwen4") || flag("deepseekv41") {
+            } else if flag("qwen4") || native_million {
                 PositionLimit::MaxPositions
             } else {
                 PositionLimit::RopeNative
             };
             assert_eq!(policy.position_limit, limit, "{id:?}");
-            assert_eq!(policy.uses_rope_reserve, !native_slot && !flag("deepseekv41"), "{id:?}");
+            assert_eq!(policy.uses_rope_reserve, !native_slot && !native_million, "{id:?}");
             assert_eq!(policy.always_thinks, flag("glm5next"), "{id:?}");
             assert_eq!(policy.closes_short_replies_in_prompt, flag("glm5next"), "{id:?}");
         }

@@ -33,6 +33,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -315,6 +316,153 @@ static float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b
   float m = 0.0f;
   for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
   return m;
+}
+
+// Compare the production shapes to the same packed WMMA with split scratch disabled.
+// The sentinel distinguishes the wide fallback from a launch that wrote partials anyway.
+static void TestVerifyFront(hipStream_t stream) {
+  constexpr auto g = kMuseGlimmer15_30B;
+  constexpr int rows = 64;
+  MuseDeviceWorkspace ws(g, rows, 1, ((g.vocab + 127) / 128) * 128);
+  CHECK(ws.exl3_partial_cap_floats * sizeof(float) == 10223616);
+  uint32_t seed = 57;
+  auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+  auto check = [&](int input, std::vector<int> widths, int k, bool expect_split) {
+    int output = 0;
+    size_t bytes = 0;
+    for (int width : widths) {
+      output += width;
+      bytes += Exl3MatrixBytes(input, width, k) + 4096;
+    }
+    const int front = SelectMuseFrontSplits(input, output, k);
+    const size_t n = size_t(rows) * output;
+    DeviceArena pool(bytes + 2 * n * sizeof(float) + size_t(rows) * input * sizeof(float));
+    std::vector<float> x(size_t(rows) * input);
+    for (auto& v : x) v = float(int(next() >> 16) - 32768) / 65536;
+    float* dx = pool.UploadVector(x);
+    auto* ref = reinterpret_cast<float*>(pool.AllocBytes(n * sizeof(float)));
+    auto* dst = reinterpret_cast<float*>(pool.AllocBytes(n * sizeof(float)));
+    MuseExl3Batch wide{}, candidate{};
+    int offset = 0;
+    for (int width : widths) {
+      std::vector<uint8_t> raw(size_t(input / 16) * (width / 16) * crucible::TileDwords(k) * 4);
+      for (auto& v : raw) v = uint8_t(next() >> 24);
+      std::vector<uint16_t> su(input, F32ToF16(0.1f)), sv(width, F32ToF16(0.125f));
+      auto lin = UploadExl3Linear(pool, raw.data(), su.data(), sv.data(), input, width, k, front);
+      wide.Add(lin, dx, ref + offset, output);
+      candidate.Add(lin, dx, dst + offset, output);
+      offset += width;
+    }
+    const size_t cap = ws.exl3_partial_cap_floats;
+    HIP_OK(hipMemsetAsync(ws.exl3_partial, 0xff, cap * sizeof(float), stream));
+    // Path 4 also leaves partials untouched, but its input is row-major.
+    // Check the first two packed rows to distinguish those two fallbacks.
+    uint16_t packed[32], actual[32];
+    MusePackWhtBatchKernel<<<dim3(input / 128, rows / 8), 256, 0, stream>>>(wide, rows, ws.exl3_xh, true);
+    HIP_OK(hipMemcpyAsync(packed, ws.exl3_xh, sizeof(packed), hipMemcpyDeviceToHost, stream));
+    LaunchMuseExl3Batch(wide, rows, ws.exl3_xh, ws.exl3_xh_cap_halves, nullptr, 0, stream);
+    HIP_OK(hipStreamSynchronize(stream));
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    HipCaptureGuard guard{stream, true};
+    LaunchMuseExl3Batch(candidate, rows, ws.exl3_xh, ws.exl3_xh_cap_halves, ws.exl3_partial, cap,
+                        stream, false, ws.exl3_done, ws.exl3_done_cap);
+    guard.active = false;
+    HIP_OK(hipStreamEndCapture(stream, &graph));
+    HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    HIP_OK(hipGraphDestroy(graph));
+    for (int replay = 0; replay < 2; ++replay) {
+      HIP_OK(hipMemsetAsync(dst, 0xff, n * sizeof(float), stream));
+      HIP_OK(hipGraphLaunch(exec, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<unsigned> counters(candidate.blocks);
+      HIP_OK(hipMemcpy(counters.data(), ws.exl3_done, counters.size() * sizeof(unsigned), hipMemcpyDeviceToHost));
+      CHECK(std::all_of(counters.begin(), counters.end(), [](unsigned c) { return c == 0; }));
+    }
+    HIP_OK(hipGraphExecDestroy(exec));
+    HIP_OK(hipMemcpy(actual, ws.exl3_xh, sizeof(actual), hipMemcpyDeviceToHost));
+    CHECK((std::memcmp(actual, packed, sizeof(packed)) == 0) == !crucible::NumericsExact());
+    std::vector<float> a(n), b(n), partial(cap);
+    HIP_OK(hipMemcpy(a.data(), ref, n * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(b.data(), dst, n * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(partial.data(), ws.exl3_partial, cap * sizeof(float), hipMemcpyDeviceToHost));
+    const size_t used = expect_split && !crucible::NumericsExact() ? 2 * n : 0;
+    CHECK(std::all_of(partial.begin(), partial.begin() + used, [](float v) { return std::isfinite(v); }));
+    CHECK(std::all_of(partial.begin() + used, partial.end(), [](float v) { return std::isnan(v); }));
+    CHECK(std::all_of(a.begin(), a.end(), [](float v) { return std::isfinite(v); }));
+    CHECK(std::all_of(b.begin(), b.end(), [](float v) { return std::isfinite(v); }));
+    CHECK(used ? MaxAbsDiff(a, b) < 5e-3f : a == b);
+  };
+  check(g.hidden, {g.QDim(), g.KvDim(), g.KvDim(), g.QDim()}, 4, true);
+  check(g.QDim(), {g.hidden}, 5, true);
+  check(g.intermediate, {g.hidden}, 4, true);
+  check(g.hidden, {g.intermediate, g.intermediate}, 35, false);
+  std::puts("FrontTile verify: QKVGate, output, down and gate/up");
+}
+
+template <class Kv>
+static void TestSpecGqa4(hipStream_t stream) {
+  constexpr int Q = 32, H = 2, D = 128, window = 9, max_pos = 97;
+  constexpr float scale = 0.342f;
+  uint32_t seed = 131;
+  auto next = [&] {
+    seed = seed * 1664525u + 1013904223u;
+    return float(int(seed >> 16) - 32768) / 65536;
+  };
+  for (const int rows : {16, 17, 31, 32}) {
+    const int slots = rows == 16 ? 5 : 4;
+    const size_t n = size_t(slots) * rows * Q * D;
+    DeviceArena pool(32u << 20);
+    SlotMeta8 meta{};
+    SlotKvPtrs8<Kv> ks{}, vs{}, sk{}, sv{};
+    std::vector<crucible::dflash::TreePaths> paths;
+    auto kv = [&](int count) {
+      std::vector<Kv> data(size_t(count) * H * D);
+      for (auto& v : data) {
+        if constexpr (std::is_same_v<Kv, float>) v = next();
+        else v = crucible::exl3_host::F32ToBf16Bits(next());
+      }
+      return pool.UploadVector(data);
+    };
+    for (int b = 0; b < slots; ++b) {
+      constexpr int prefix[] = {0, 31, 32, 65, max_pos};
+      meta.pos[b] = prefix[b];
+      meta.swa_cap[b] = window;
+      ks.ptr[b] = kv(max_pos + rows);
+      vs.ptr[b] = kv(max_pos + rows);
+      sk.ptr[b] = kv(rows);
+      sv.ptr[b] = kv(rows);
+      crucible::dflash::Tree tree;
+      for (int i = 1; i < rows - (b & 1); ++i) {
+        tree.Add(i < 12 ? i - 1 : int((i * 7 + b) % 11), i);
+      }
+      paths.push_back(crucible::dflash::Layout(tree));
+    }
+    const auto* device_meta = pool.UploadVector(std::vector<SlotMeta8>{meta});
+    const auto* trees = rows == 16 ? nullptr : pool.UploadVector(paths);
+    std::vector<float> a(n), b(n);
+    for (auto& v : a) v = next();
+    for (auto& v : b) v = next();
+    auto* q = pool.UploadVector(a);
+    auto* gate = pool.UploadVector(b);
+    auto* ref = reinterpret_cast<float*>(pool.AllocBytes(n * sizeof(float)));
+    auto* out = reinterpret_cast<float*>(pool.AllocBytes(n * sizeof(float)));
+    for (bool full : {false, true}) {
+      const bool bf16_act = rows == 17 || rows == 32;
+      const dim3 grid(Q, slots, (rows + 15) / 16);
+      HIP_OK(hipMemsetAsync(out, 0xff, n * sizeof(float), stream));
+      MuseAttnSpecSlotsWmmaKernel<Kv><<<grid, 128, 0, stream>>>(
+          q, gate, ks, vs, sk, sv, meta, rows, Q, H, scale, window, full, bf16_act, ref, trees);
+      MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(Q / 4, slots, grid.z), 128, 0, stream>>>(
+          q, gate, ks, vs, sk, sv, SlotMeta8{}, rows, Q, H, scale, window, full, bf16_act, out, trees, device_meta);
+      HIP_OK(hipStreamSynchronize(stream));
+      HIP_OK(hipMemcpy(a.data(), ref, n * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(b.data(), out, n * sizeof(float), hipMemcpyDeviceToHost));
+      CHECK(a == b);
+    }
+  }
+  std::puts("Speculative GQA-4: linear, tree, root padding, SWA wrap and full KV");
 }
 
 static int ArgMaxRow(const float* p, int n) {
@@ -673,7 +821,7 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
   //     across all K in {3, 35, 4, 5, 6} vs exact GEMV!
   if (exl3_target && !force_exact) {
     const int k_list[5] = {3, 35, 4, 5, 6};
-    const int r_list[10] = {1, 2, 3, 4, 16, 17, 32, 64, 193, 257};
+    const int r_list[] = {1, 2, 3, 4, 5, 16, 17, 32, 33, 64, 65, 124, 128, 129, 193, 257};
     const int in_d = 512, out_d = 256, front_s = 2;
     const int max_r = 257;
     const int max_panel_r = MusePanelRows(max_r);  // 384 (covers non-128-multiple tail rows)
@@ -715,8 +863,7 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       DeviceArena w_arena(Exl3MatrixBytes(in_d, out_d, K) + 4096u);
       const MuseLinearRef lin = UploadExl3Linear(w_arena, raw_t.data(), suh.data(), svh.data(), in_d, out_d, K, front_s);
 
-      for (int ri = 0; ri < 10; ++ri) {
-        const int R = r_list[ri];
+      for (int R : r_list) {
         LaunchMuseLinear<false>(lin, d_x, R, d_y_exact, out_d, d_xh, xh_cap, d_part, part_cap, stream,
                                 /*force_exact=*/true);
         LaunchMuseLinear<false>(lin, d_x, R, d_y_fast, out_d, d_xh, xh_cap, d_part, part_cap, stream,
@@ -730,6 +877,17 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
           std::fprintf(stderr, "Check 10 K=%d R=%d max_abs_diff=%.6f\n", K, R, d);
         }
         CHECK(d < 5e-3f);
+        if (R == 5 || R == 17 || R == 32 || R == 64) {
+          // A one-float shortfall must still use packed WMMA, even below 33 rows.
+          const size_t short_cap = size_t(front_s) * R * out_d - 1;
+          HIP_OK(hipMemsetAsync(d_y_fast, 0xff, yf.size() * sizeof(float), stream));
+          LaunchMuseLinear<false>(lin, d_x, R, d_y_fast, out_d, d_xh, xh_cap, d_part, short_cap, stream,
+                                  false, d_done, 64u);
+          HIP_OK(hipStreamSynchronize(stream));
+          HIP_OK(hipMemcpy(yf.data(), d_y_fast, yf.size() * sizeof(float), hipMemcpyDeviceToHost));
+          CHECK(std::all_of(yf.begin(), yf.end(), [](float v) { return std::isfinite(v); }));
+          CHECK(MaxAbsDiff(ye, yf) < 5e-3f);
+        }
       }
 
       // Fused MuseSiluMulPackPanelKernel + LaunchMuseExpandTileProduct vs exact SiluMul + GEMV at R=257 (non-multiple).
@@ -806,7 +964,7 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
         yf_ptrs[j] = reinterpret_cast<float*>(mj_arena.AllocBytes(size_t(max_r) * size_t(od) * sizeof(float)));
         ye_ptrs[j] = reinterpret_cast<float*>(mj_arena.AllocBytes(size_t(max_r) * size_t(od) * sizeof(float)));
       }
-      const int batch_r[6] = {1, 3, 17, 64, 193, 257};
+      const int batch_r[] = {1, 3, 17, 64, 124, 128, 193, 257};
       for (int count : {2, 4}) {
         for (int R : batch_r) {
           MuseExl3Batch bf{}, be{};
@@ -1485,6 +1643,13 @@ int main(int argc, char** argv) {
   RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/false);
   RunSuite(tmp, /*exl3_target=*/true, /*exl3_draft=*/true, /*force_exact=*/true);
   RunSuite(tmp, /*exl3_target=*/true, /*exl3_draft=*/true, /*force_exact=*/false);
+
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreate(&stream));
+  TestVerifyFront(stream);
+  TestSpecGqa4<uint16_t>(stream);
+  TestSpecGqa4<float>(stream);
+  HIP_OK(hipStreamDestroy(stream));
 
   std::string plugin_path;
   if (argc >= 2 && argv[1] && argv[1][0] != '\0') {

@@ -101,7 +101,7 @@ const GOLDEN: &[(&str, &str)] = &[
     ("DeepseekV41", "cf1026968bce80d7"),
     ("Glm", "9cc966cc09a2518f"),
     ("Inkling", "a78d04e55e93b8fd"),
-    ("MuseGlimmer", "6e1ff125d56f2f97"),
+    ("MuseGlimmer", "3c427b4a0d517032"),
     ("Hy4", "e0bd3e332d1a55a4"),
     ("Qwen4Dense", "7887f20feb75bc63"),
     ("Qwen4Moe", "61d8a0db6a0c67f9"),

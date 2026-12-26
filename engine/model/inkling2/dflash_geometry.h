@@ -364,7 +364,9 @@ inline Inkling2DFlashGeometry ParseDFlashConfigText(const std::string& text, con
   require(g.IsValid(), "geometry failed validation");
   require(ValidateDFlashAgainstTarget(g, target), "geometry does not match the target");
   // The published Mini selector and feature adapter require this exact checkpoint layout.
-  if (target == kInkling2Mini) require(g == kInkling2MiniDFlash, "unexpected Inkling 2 Mini draft layout");
+  // Route overrides change target equality but not the Mini draft manifest or its ring allocation.
+  if (target.hidden == kInkling2Mini.hidden && target.layers == kInkling2Mini.layers)
+    require(g == kInkling2MiniDFlash, "unexpected Inkling 2 Mini draft layout");
   return g;
 }
 

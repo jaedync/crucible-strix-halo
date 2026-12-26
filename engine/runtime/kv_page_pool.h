@@ -280,18 +280,32 @@ class KvPagePool {
         sequences_.contains(seq_id)) {
       return false;
     }
-    bool valid = (plan.total_pages_needed == static_cast<uint32_t>(PagesForTokens(tokens.size()))) &&
-                 (plan.matched_nodes.size() == plan.matched_page_ids.size()) &&
-                 (plan.matched_nodes.size() == plan.matched_hashes.size()) &&
-                 (plan.matched_nodes.size() <= std::min(tokens.size(), max_prefix_match_tokens) / kKvPageTokens);
+    const uint32_t total_pages = static_cast<uint32_t>(PagesForTokens(tokens.size()));
+    const size_t matched = plan.matched_nodes.size();
+    bool valid = (plan.total_pages_needed == total_pages) &&
+                 (matched == plan.matched_page_ids.size()) &&
+                 (matched == plan.matched_hashes.size()) &&
+                 (matched <= std::min(tokens.size(), max_prefix_match_tokens) / kKvPageTokens) &&
+                 (plan.new_pages_needed == total_pages - static_cast<uint32_t>(matched));
     uint32_t cold = 0;
-    for (size_t i = 0; valid && i < plan.matched_nodes.size(); ++i) {
+    uint32_t expected_parent = kInvalidTreeNode;
+    for (size_t i = 0; valid && i < matched; ++i) {
       const uint32_t nid = plan.matched_nodes[i];
-      if (nid >= nodes_.size() || !nodes_[nid].alive || nodes_[nid].page_id != plan.matched_page_ids[i]) {
+      if (nid >= nodes_.size()) {
         valid = false;
         break;
       }
-      if (pages_[static_cast<size_t>(nodes_[nid].page_id)].state == PageState::ColdCached) ++cold;
+      const TreeNode& node = nodes_[nid];
+      const int32_t pid = node.page_id;
+      if (!node.alive || pid < 0 || static_cast<uint32_t>(pid) >= counts_.total_pages ||
+          pid != plan.matched_page_ids[i] || node.parent != expected_parent ||
+          node.key.prefix_block_hash != plan.matched_hashes[i] ||
+          node.key.tenant != BlockTenant(tenant, chain, i)) {
+        valid = false;
+        break;
+      }
+      if (pages_[static_cast<size_t>(pid)].state == PageState::ColdCached) ++cold;
+      expected_parent = nid;
     }
     if (!valid || cold != plan.cold_matched_pages) {
       return OpenSequence(seq_id, tenant, tokens, images, clock, admit_order, out_result,

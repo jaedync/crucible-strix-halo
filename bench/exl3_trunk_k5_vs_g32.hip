@@ -79,10 +79,11 @@ Times Compare(Shape s, int rows, Buffer<uint4>& flush, bool probe) {
   HIP_OK(hipMemset(tiles.p, 0x55, trellis));
   Buffer<__half> su(prefill_bench::Half(prefill_bench::Random(in * (gdp ? 4 : 1), 0.5f, 1)));
   Buffer<__half> sv(prefill_bench::Half(prefill_bench::Random(out, 0.5f, 2)));
-  Buffer<float> partial(rows * splits * out);
+  Buffer<__half> xh(size_t(rows) * size_t(in) * (gdp ? 4 : 1));
+  Buffer<float> partial(size_t(rows) * size_t(splits) * size_t(out));
   Buffer<unsigned> done(out / 128);
   auto job = [&](int i, int width, int code, int col, int bit_offset) {
-    return LinJob{tiles.p + size_t(in) * bit_offset / 32, su.p + i * in, sv.p + col, x.p, nullptr,
+    return LinJob{tiles.p + size_t(in) * bit_offset / 32, su.p + i * in, sv.p + col, x.p, xh.p,
                   partial.p, nullptr, nullptr, done.p, 0, in, width, code, splits, rows, in, width, kEpiStore};
   };
   const auto main = job(0, gdp ? 3072 : out, k, 0, 0);
@@ -121,7 +122,7 @@ int main(int argc, char** argv) {
   const bool probe = argc == 2 && std::string_view(argv[1]) == "--probes";
   if (argc != 1 && !probe) return 2;
   Buffer<uint4> flush((64ULL << 20) / sizeof(uint4));
-  for (int rows : {1, 4, 6, 8}) {
+  for (int rows : {1, 4, 8, 12, 16, 24, 32}) {
     std::printf("R=%d %s, cold 64 MiB, median of 15; G32 us GB/s, FrontTile us GB/s, delta\n",
                 rows, probe ? "isolated probes" : "full-k54");
     Times sum{};
