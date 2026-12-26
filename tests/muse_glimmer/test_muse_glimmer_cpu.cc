@@ -17,6 +17,7 @@
 #include "../../engine/model/muse_glimmer/geometry.h"
 #include "../../engine/model/muse_glimmer/pack_reader.h"
 #include "../../engine/model/muse_glimmer/state.h"
+#include "../../engine/model/muse_glimmer/verify_plan.h"
 
 #include <algorithm>
 #include <cassert>
@@ -636,6 +637,43 @@ void TestReviewRegressionsH6M3() {
   assert(std::fabs(parsed.rope_theta - 250000.0f) < 1.0f);
 }
 
+void TestVerifyDispatch() {
+  constexpr auto g = kMuseGlimmer15_30B;
+  constexpr size_t cap = 32u * 2 * 2 * g.intermediate;
+  static_assert(cap * sizeof(float) == 10223616);
+  const auto check = [&](int in, int out, int front, bool split) {
+    const int blocks = out / 128;
+    assert(SelectMuseFrontSplits(in, out, 4) == front);
+    auto plan = [&](size_t floats, size_t counters) {
+      return MuseVerifySplitCount(64, blocks, front, floats, counters);
+    };
+    assert(plan(cap, blocks) == (split ? 2 : 0));
+    const size_t need = size_t(out) * 64 * front;
+    assert(plan(need - 1, blocks) == 0);
+    assert(plan(need, blocks - 1) == 0);
+    if (split) assert(plan(need, blocks) == 2);
+    assert(MuseVerifySplitCount(65, blocks, front, cap, blocks) == 0);
+  };
+  check(g.hidden, 2 * (g.QDim() + g.KvDim()), 4, true);
+  check(g.QDim(), g.hidden, 4, true);
+  check(g.intermediate, g.hidden, 6, true);
+  check(g.hidden, 2 * g.intermediate, 2, false);
+  check(kMuseGlimmer15DFlash.FeatureWidth(), g.hidden, 10, false);
+  assert(MuseVerifySplitCount(64, 1, 3, cap, 1) == 0);
+  assert(MuseVerifySplitCount(64, 69, 2, cap, 69) == 0);
+  for (int b = 1; b <= 8; ++b) {
+    for (int r = 2; r <= 32; ++r) {
+      assert(!UseMuseSpecGqa4(kMuseGlimmerTiny, b, r, false));
+      assert(!UseMuseSpecGqa4(g, b, r, true));
+      assert(UseMuseSpecGqa4(g, b, r, false) == (b >= 4 && (b >= 5 || r > 16)));
+    }
+  }
+  auto ratio_two = g;
+  ratio_two.kv_heads = 16;
+  assert(!UseMuseSpecGqa4(ratio_two, 8, 32, false));
+  assert(!UseMuseSpecGqa4(g, 8, 33, false));
+}
+
 void TestFrontSplitsAndGraphCache() {
   // Verify deterministic FrontTile split selection across 30B target, DFlash2 drafter, and Tiny.
   assert(SelectMuseFrontSplits(6656, 4096 + 256 + 256 + 4096, 4) == 4);   // Q+K+V+Gate
@@ -896,6 +934,7 @@ int main() {
   const fs::path root = fs::temp_directory_path() / "crucible_muse_glimmer_cpu_test";
   TestGeometryAndConfig();
   TestReviewRegressionsH6M3();
+  TestVerifyDispatch();
   TestFrontSplitsAndGraphCache();
   TestTargetMathAndPrefillVsDecode(root);
   TestDFlash2AndSpecVerify(root);

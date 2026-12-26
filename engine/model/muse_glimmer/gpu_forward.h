@@ -6,6 +6,7 @@
 #include "forward_graph_cache.h"
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
+#include "gpu_spec_attn_gqa4.h"
 
 #include <algorithm>
 #include <array>
@@ -576,7 +577,11 @@ inline void EnqueueMuseForwardSlotsBody(
           ws.q, ws.k, ws.v, ks, vs, sks, svs, meta, rows_per_slot,
           g.q_heads, g.kv_heads, g.head_dim, g.rms_norm_eps, dl.use_rope, g.rope_theta,
           dl.is_full, bf16_act, d_trees, meta_dev);
-      if (!exact && staged && rows_per_slot >= 2 && g.head_dim == 128) {
+      if (staged && UseMuseSpecGqa4(g, B, rows_per_slot, exact)) {
+        MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(g.q_heads / 4, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
+            ws.q, ws.gate, ks, vs, sks, svs, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
+            g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
+      } else if (!exact && staged && rows_per_slot >= 2 && g.head_dim == 128) {
         MuseAttnSpecSlotsWmmaKernel<Kv><<<dim3(g.q_heads, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
             ws.q, ws.gate, ks, vs, sks, svs, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
