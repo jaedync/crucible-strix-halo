@@ -1,9 +1,11 @@
 // Shared policy for the four paged controllers. Only the controller thread touches the pool.
 #pragma once
 
+#include "fatal.h"
 #include "kv_spill_io.h"
 
 #include <list>
+#include <optional>
 #include <unordered_set>
 
 namespace crucible {
@@ -108,9 +110,11 @@ struct KvSpillWriter {
   void Evicted(const EnqueuedSpillDesc& item) {
     try {
       Checkpoint(item);
-      std::vector<uint8_t> bytes(store.PagePayloadBytes());
-      backend.ExtractKvPage(item.page_id, bytes.data());
-      store.EnqueueSpill(item.page_id, item.key, std::move(bytes), clock.day_id, item.is_protected);
+      if (auto bytes = ReadPage(item.page_id)) {
+        store.EnqueueSpill(item.page_id, item.key, std::move(*bytes), clock.day_id, item.is_protected);
+      } else {
+        pool.CompleteSpill(item.page_id, false);
+      }
     } catch (...) {
       pool.CompleteSpill(item.page_id, false);
       throw;
@@ -140,9 +144,12 @@ struct KvSpillWriter {
       SpillTicket ticket;
       if (pool.TryReservePageWriteThrough(clock, ticket) != SpillDecision::Enqueue) return false;
       try {
-        std::vector<uint8_t> bytes(store.PagePayloadBytes());
-        backend.ExtractKvPage(item.page_id, bytes.data());
-        store.EnqueueWriteThrough(item.key, std::move(bytes), ticket, clock.day_id, item.is_protected);
+        auto bytes = ReadPage(item.page_id);
+        if (!bytes) {
+          pool.CompleteAuxiliarySpill(ticket, false);
+          return false;
+        }
+        store.EnqueueWriteThrough(item.key, std::move(*bytes), ticket, clock.day_id, item.is_protected);
       } catch (...) {
         pool.CompleteAuxiliarySpill(ticket, false);
         throw;
@@ -154,6 +161,16 @@ struct KvSpillWriter {
   }
 
  private:
+  // A free of a session counts a failed device read and goes on (FatalMode::kRecord). The bytes are then not the rows of
+  // the page, and a disk page with a correct hash would give them to a later request.
+  std::optional<std::vector<uint8_t>> ReadPage(int32_t page_id) {
+    const unsigned long failures = RecordedDeviceFailures();
+    std::vector<uint8_t> bytes(store.PagePayloadBytes());
+    backend.ExtractKvPage(page_id, bytes.data());
+    if (RecordedDeviceFailures() != failures) return std::nullopt;
+    return bytes;
+  }
+
   // Qwen stores the state with its LRU metadata. The other controllers store byte vectors.
   static const std::vector<uint8_t>& Payload(const typename Checkpoints::mapped_type& entry) {
     if constexpr (requires { entry.data; }) return entry.data;

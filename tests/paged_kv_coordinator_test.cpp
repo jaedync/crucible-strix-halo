@@ -1,6 +1,7 @@
 // The shared paged KV layers with fake storage: the host checkpoint store, the segment controller and the slot-mapped
 // coordinator. Family tests cover the same code with real page layouts.
 #include "../engine/runtime/paged_kv_coordinator.h"
+#include "../engine/runtime/fatal.h"
 
 #include <cassert>
 #include <cstdio>
@@ -53,6 +54,7 @@ struct Storage {
   bool throw_on_bind = false;
   bool fail_next_extract = false;
   bool fail_next_free = false;
+  bool device_lost = false;
   int binds = 0;
   int overflow_copies = 0;
   int cow_copies = 0;
@@ -74,6 +76,7 @@ struct Storage {
   }
   void ExtractKvPage(int32_t pid, uint8_t* dst) {
     if (std::exchange(fail_next_extract, false)) throw std::runtime_error("read failed");
+    if (device_lost) return HipFailed("injected", __FILE__, __LINE__, "page read");
     std::fill_n(dst, kPageBytes, uint8_t(pid));
   }
   void RestoreKvPage(int32_t, const uint8_t*) {}
@@ -355,6 +358,31 @@ void TestFailedSpillReturnsItsPage() {
   const auto counts = kv.Pool().Counts();
   assert(counts.spilling_pages == 0 && counts.cold_cached_pages == 3 && counts.free_pages == 5);
   kv.Pool().CheckInvariants();
+}
+
+// A free of a session counts a failed device read and goes on. The buffer then has no rows of the page, so no page may
+// reach the disk, where a later start would take it.
+void TestCountedReadFailureWritesNoPage() {
+  for (const bool lost : {false, true}) {
+    const DiskFolder disk("crucible-coordinator-counted");
+    Storage storage = WithSegments(1);
+    {
+      const FatalScope record(FatalMode::kRecord);
+      Kv<> kv(storage, disk.Use(Config(8, 1, 1, 2)));
+      for (const uint64_t seq : {1, 2}) {  // The second request proves both pages.
+        assert(kv.Open(0, seq, Tokens(129, 1)));
+        kv.CanonicalizeCompletedBlocks(0, seq, 2);
+        storage.device_lost = lost && seq == 2;
+        kv.ReleaseSequence(0, seq, /*keep_in_cache=*/true);
+      }
+      assert(kv.SpillColdPages(1) == 1);
+      assert(!lost || kv.Pool().Counts().spilling_pages == 0);
+      kv.Pool().CheckInvariants();
+    }  // The close tries the queued pages again.
+    const auto files = fs::recursive_directory_iterator(disk.path);
+    const auto pages = std::count_if(begin(files), end(files), [](const auto& f) { return f.path().extension() == ".kvp"; });
+    assert(pages == (lost ? 0 : 2));
+  }
 }
 
 // A page read or a page upload can fail in a shrink. The active page that moved keeps its rows, and the evicted pages come
@@ -732,6 +760,7 @@ int main() {
   TestExpandStopsAtCeiling();
   TestEvictColdPagesWithoutDisk();
   TestFailedSpillReturnsItsPage();
+  TestCountedReadFailureWritesNoPage();
   TestFailedShrinkKeepsMovedPages();
   TestFailedSegmentFreeCanRunAgain();
   TestStatusJsonBytes();
