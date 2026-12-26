@@ -204,6 +204,18 @@ struct MuseRequest {
     return std::find(req.stop_ids.begin(), req.stop_ids.end(), tok) != req.stop_ids.end();
   }
 
+  template <class StopFn>
+  SpecVerifyResult VerifyHostDraftRows(const std::vector<int>& drafts, const float* logits, int vocab,
+                                       int remaining, StopFn&& is_stop) {
+    const uint64_t base_pos = uint64_t(req.ids.size()) + uint64_t(generated);
+    auto draw = [&](size_t row, const float* values, int v) {
+      return SampleMuseToken(values, v, sampling_opts, penalties, base_pos + row);
+    };
+    auto add = [&](int tok) { if (penalties.Active()) penalties.Add(tok); };
+    auto remove = [&](int tok) { if (penalties.Active()) penalties.Remove(tok); };
+    return VerifyDraftRows(drafts, logits, vocab, remaining, draw, add, remove, is_stop);
+  }
+
   bool FillVerifyParams(int n_rows, uint64_t* seeds, uint64_t* positions, float* temps) const noexcept {
     const uint64_t base_pos = uint64_t(req.ids.size()) + uint64_t(generated);
     const float t = float(sampling_opts.temperature);

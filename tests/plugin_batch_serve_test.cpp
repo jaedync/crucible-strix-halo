@@ -195,6 +195,34 @@ void TestHostSampling() {
   }
 }
 
+void TestMuseFilteredVerification() {
+  // Check both the draft and the bonus draw against serial sampling at the request's absolute positions.
+  constexpr int vocab = 4;
+  const float rows[] = {0, 0.3f, 0.1f, 0.2f, 0.1f, 0.3f, 0.2f, 0};
+  for (int k : {0, 2}) {
+    ffi::OpenRequest req;
+    req.ids = {1, 2, 3};
+    req.temperature = 1;
+    req.top_k = k;
+    req.top_p = 0.8;
+    req.seed = 42;
+    ffi::muse_glimmer::MuseRequest<int> r(1, 1, req, vocab);
+    for (int i = 0; i < 16; ++i) {
+      r.Commit(1);
+      const auto draw = [&](int row) {
+        return crucible::sampling::Draw({rows + row * vocab, vocab}, r.sampling_opts, r.penalties,
+                                         req.ids.size() + r.generated + row);
+      };
+      const int first = draw(0);
+      const auto result = r.VerifyHostDraftRows({first}, rows, vocab, 2, [](int) { return false; });
+      CHECK(result.verified_tokens == std::vector<int>({first, draw(1)}));
+      CHECK(result.done && result.committed_rows == 2 && result.accepted_drafts == 1);
+      const auto miss = r.VerifyHostDraftRows({(first + 1) % vocab}, rows, vocab, 2, [](int) { return false; });
+      CHECK(!miss.done && miss.committed_rows == 1 && miss.verified_tokens == std::vector<int>{first});
+    }
+  }
+}
+
 void TestEnvelope() {
   const auto parse = [](std::string_view line, const crucible::EnvelopeTexts& texts) {
     crucible::BatchEnvelope cmd;
@@ -791,6 +819,7 @@ int main() {
   TestOpenFields();
   TestConstraintSpec();
   TestHostSampling();
+  TestMuseFilteredVerification();
   TestEnvelope();
   TestLineFormats();
   TestEventLines();

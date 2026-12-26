@@ -459,13 +459,17 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
       if (try_tree || try_lin) {
         bool all_tree = try_tree;
         bool all_lin = try_lin;
+        // A linear batch can use the same host sampler as a solo step. Keep mixed
+        // CPU/GPU sampling, penalties and host-sampled trees on the serial path.
+        const bool gpu_sample = CanGpuSample(requests_.at(ids.front()).sampling_opts);
         for (uint64_t id : ids) {
           const auto& r = requests_.at(id);
           const int remaining = r.req.max_tokens - r.generated;
           const int room_ctx = r.state.max_ctx - r.state.pos;
           const int draft_room = dflash_->geom.max_context - r.state.pos;
-          if (!r.dflash_state || r.req.spec <= 0 || !CanGpuSample(r.sampling_opts) ||
-              remaining <= 1 || block > draft_room) {
+          if (!r.dflash_state || r.req.spec <= 0 || remaining <= 1 || block > draft_room ||
+              CanGpuSample(r.sampling_opts) != gpu_sample ||
+              (!gpu_sample && (tree_enabled_ || r.sampling_opts.Penalized()))) {
             all_tree = false;
             all_lin = false;
             break;
@@ -474,11 +478,11 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
           if (room_ctx < block) all_lin = false;
         }
         if (all_tree) return BatchedDFlashTreeStep(ids);
-        if (all_lin) return BatchedDFlashLinearStep(ids);
+        if (all_lin) return BatchedDFlashLinearStep(ids, gpu_sample);
       }
     }
 
-    // Fallback: serial SpecStep per slot (e.g., CRUCIBLE_EXACT=1 or host top-p/top-k sampling).
+    // Fallback: serial SpecStep per slot.
     Events out;
     std::vector<float> agg_logits;
     const size_t vocab = size_t(dw_.geom.vocab);
@@ -555,8 +559,6 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
         verify_tokens.push_back(r.last_token);
         verify_tokens.insert(verify_tokens.end(), drafts.begin(), drafts.end());
         const int n_ver = int(verify_tokens.size());
-        auto add_prov = [&](int tok) { if (r.penalties.Active()) r.penalties.Add(tok); };
-        auto rem_prov = [&](int tok) { if (r.penalties.Active()) r.penalties.Remove(tok); };
 
         if (CanGpuSample(r.sampling_opts)) {
           crucible::muse_glimmer::RunMuseForwardOnDeviceTu(
@@ -569,7 +571,8 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
           const auto drawn = crucible::muse_glimmer::SampleMuseLogitsGpuTu(
               ws_, n_ver, vocab, stride, seeds.data(), positions.data(), temps.data(), sampled, stream_.handle);
           auto draw_row = [&](size_t row, const float*, int) { return CheckGpuSampledToken(drawn[row]); };
-          res = muse_glimmer::VerifyDraftRows(drafts, ws_.logits, vocab, remaining, draw_row, add_prov, rem_prov, is_stop);
+          auto noop = [](int) {};
+          res = muse_glimmer::VerifyDraftRows(drafts, ws_.logits, vocab, remaining, draw_row, noop, noop, is_stop);
           CommitLinearVerify(r, verify_tokens, res);
           r.decode_seconds += std::max(0.0, muse_glimmer::SteadyNowSeconds() - t0);
           logit_view_->SetDevice(ws_.logits, stride, {res.committed_rows - 1});
@@ -578,12 +581,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
               dw_, verify_tokens, r.state, ws_, /*bf16_act=*/false, stream_.handle,
               crucible::muse_glimmer::ForwardLogitsMode::kAllRows, staging_.get(), Capture(r), nullptr, false,
               forward_graphs_.get());
-          const uint64_t base_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
-          auto draw_row = [&](size_t row, const float* row_p, int v) {
-            return muse_glimmer::SampleMuseToken(row_p, v, r.sampling_opts, r.penalties, base_pos + uint64_t(row));
-          };
-          res = muse_glimmer::VerifyDraftRows(drafts, verify_logits.data(), vocab, remaining, draw_row,
-                                              add_prov, rem_prov, is_stop);
+          res = r.VerifyHostDraftRows(drafts, verify_logits.data(), vocab, remaining, is_stop);
           CommitLinearVerify(r, verify_tokens, res);
           r.decode_seconds += std::max(0.0, muse_glimmer::SteadyNowSeconds() - t0);
           const float* tail = verify_logits.data() + size_t(res.committed_rows - 1) * size_t(vocab);
@@ -769,7 +767,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
     return res;
   }
 
-  Events BatchedDFlashLinearStep(const std::vector<uint64_t>& ids) {
+  Events BatchedDFlashLinearStep(const std::vector<uint64_t>& ids, bool gpu_sample) {
     const int B = int(ids.size());
     const int vocab = dw_.geom.vocab;
     const int stride = dw_.lm_head.out_dim;
@@ -819,7 +817,9 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
         verify_tokens[size_t(base)] = r.last_token;
         for (int t = 0; t < int(drafts[size_t(b)].size()); ++t) verify_tokens[size_t(base + 1 + t)] = drafts[size_t(b)][size_t(t)];
         for (int t = 1 + int(drafts[size_t(b)].size()); t < kv_rows; ++t) verify_tokens[size_t(base + t)] = r.last_token;
-        any_sampled |= r.FillVerifyParams(kv_rows, seeds.data() + base, positions.data() + base, temps.data() + base);
+        if (gpu_sample) {
+          any_sampled |= r.FillVerifyParams(kv_rows, seeds.data() + base, positions.data() + base, temps.data() + base);
+        }
       }
 
       mutated = true;
@@ -828,8 +828,20 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
       crucible::muse_glimmer::RunMuseForwardSlotsOnDeviceTu(
           dw_, verify_tokens, states, stagings, kv_rows, ws_, /*bf16_act=*/false, stream_.handle,
           batch_cap, nullptr, false, forward_graphs_.get());
-      const auto drawn = crucible::muse_glimmer::SampleMuseLogitsGpuTu(
-          ws_, n_total, vocab, stride, seeds.data(), positions.data(), temps.data(), any_sampled, stream_.handle);
+      std::vector<int> drawn;
+      if (gpu_sample) {
+        drawn = crucible::muse_glimmer::SampleMuseLogitsGpuTu(
+            ws_, n_total, vocab, stride, seeds.data(), positions.data(), temps.data(), any_sampled, stream_.handle);
+      } else {
+        // Strip any LM head padding and synchronize once for the whole batch.
+        // Reserve once on first use so vector growth stays within the UMA estimate.
+        host_verify_logits_.reserve(verify_stagings_.size() * block * vocab);
+        host_verify_logits_.resize(size_t(n_total) * vocab);
+        const size_t width = size_t(vocab) * sizeof(float);
+        HIP_OK(hipMemcpy2DAsync(host_verify_logits_.data(), width, ws_.logits, size_t(stride) * sizeof(float),
+                                width, n_total, hipMemcpyDeviceToHost, stream_.handle));
+        HIP_OK(hipStreamSynchronize(stream_.handle));
+      }
 
       std::vector<muse_glimmer::SpecVerifyResult> results(static_cast<size_t>(B));
       std::vector<crucible::muse_glimmer::DFlashBatchCommitReq> commit_reqs;
@@ -838,12 +850,16 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
         auto& r = *reqs[size_t(b)];
         const int base = b * kv_rows;
         const int remaining = r.req.max_tokens - r.generated;
-        auto noop = [](int) {};
-        auto draw_row = [&](size_t row, const float*, int) { return CheckGpuSampledToken(drawn[size_t(base) + row]); };
         auto is_stop = [&](int tok) { return r.IsStop(dw_.geom, tok); };
-        results[size_t(b)] = muse_glimmer::VerifyDraftRows(
-            drafts[size_t(b)], ws_.logits, vocab, remaining, draw_row, noop, noop, is_stop);
         auto& res = results[size_t(b)];
+        if (gpu_sample) {
+          auto noop = [](int) {};
+          auto draw_row = [&](size_t row, const float*, int) { return CheckGpuSampledToken(drawn[size_t(base) + row]); };
+          res = muse_glimmer::VerifyDraftRows(drafts[b], ws_.logits, vocab, remaining, draw_row, noop, noop, is_stop);
+        } else {
+          const float* logits = host_verify_logits_.data() + size_t(base) * vocab;
+          res = r.VerifyHostDraftRows(drafts[b], logits, vocab, remaining, is_stop);
+        }
         tail_rows[size_t(b)] = base + res.committed_rows - 1;
         if (!res.done || ShouldCaptureTurnEnd(r)) {
           crucible::muse_glimmer::CommitMuseVerifyPrefixTu(r.state, *stagings[size_t(b)], res.committed_rows, stream_.handle);
@@ -1149,6 +1165,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
   const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash_ = nullptr;
   const bool tree_enabled_;
   crucible::muse_glimmer::MuseDeviceWorkspace ws_;
+  std::vector<float> host_verify_logits_;
   std::unique_ptr<crucible::muse_glimmer::MuseDFlashDeviceWorkspace> draft_ws_;
   crucible::muse_glimmer::DeviceArena draft_taps_;
   std::unique_ptr<crucible::muse_glimmer::MuseVerifyStaging> staging_;

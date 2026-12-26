@@ -265,7 +265,10 @@ pub(super) fn workspace(cfg: &MuseGlimmerConfig, streams: i64, prefill: i64, dra
     let target = spans.into_iter().map(|n| align(4 * n)).sum::<u64>() + align(tile);
     let Some(a) = draft else { return target };
     let staging = align((cfg.total_sliding_layers.max(0) as u64).saturating_mul(verify * kv * 2)).saturating_mul(2);
+    // Filtered linear batches retain host_verify_logits_ on UMA, with 16 unpadded FP32 rows per stream.
+    let host_verify_logits = if batch > 1 { 16 * batch * vocab * 4 } else { 0 };
     target
+        .saturating_add(host_verify_logits)
         .saturating_add(a.weights)
         .saturating_add(a.workspace(batch, d, stride))
         .saturating_add(align(rows * a.feature * 4))

@@ -1147,7 +1147,10 @@ Top-p retains the token that crosses its probability limit.
 Min-p compares each probability with the largest probability.
 Temperature zero ignores these filters and preserves greedy output.
 Sampling uses a keyed draw: each draw depends only on the seed, the absolute token position, and the token ID.
-Repeated identical requests with an explicit seed return identical token IDs.
+Identical logits and sampling settings give the same token IDs for the same seed and position.
+On Muse-Glimmer in fast mode, the active batch size can change the logits during linear DFlash2 verification.
+Requests with `top_k` or `top_p` filtering can therefore produce different tokens even with a fixed seed.
+Set `CRUCIBLE_EXACT=1` to keep verification serial.
 On Flash-Next, serial, speculative, and packed batch decoding give the same sampled token IDs for the same seed
 (`engine/runtime/sampling.h`, keyed sampling law). For Qwen4 batch and speculation limits, see
 [docs/QWEN4.md](QWEN4.md#batch-exactness).
