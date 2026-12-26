@@ -360,6 +360,22 @@ void TestFailedSpillReturnsItsPage() {
   kv.Pool().CheckInvariants();
 }
 
+// A page read for the disk can fail in a release. The slot is free by then and can open again.
+void TestFailedSpillInAReleaseFreesTheSlot() {
+  const DiskFolder disk("crucible-coordinator-release");
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, disk.Use(Config(8, 1, 1, 2)));
+  for (const uint64_t seq : {1, 2}) {  // The second request proves both pages.
+    assert(kv.Open(0, seq, Tokens(129, 1)));
+    kv.CanonicalizeCompletedBlocks(0, seq, 2);
+    storage.fail_next_extract = seq == 2;
+    assert(Throws([&] { kv.ReleaseSequence(0, seq, /*keep_in_cache=*/true); }) == (seq == 2));
+    assert(storage.bound[0].empty());
+  }
+  assert(kv.Open(0, 3, Tokens(129, 1)) && kv.PageSpan(3).size() == 3);
+  kv.Pool().CheckInvariants();
+}
+
 // A free of a session counts a failed device read and goes on. The buffer then has no rows of the page, so no page may
 // reach the disk, where a later start would take it.
 void TestCountedReadFailureWritesNoPage() {
@@ -396,6 +412,8 @@ void TestFailedShrinkKeepsMovedPages() {
     assert(kv.Open(0, 1, Tokens(256, 1)) && kv.Open(1, 2, text) && kv.Open(2, 3, Tokens(128, 3)));
     storage.Forward(1, 0, text);
     kv.CanonicalizeCompletedBlocks(2, 3, 2);
+    assert(kv.Checkpoints().StoreGrid(9, std::vector<uint8_t>(kGridBytes)));
+    assert(kv.Pool().AttachGdpCheckpoint(3, 1, 9, kGridBytes));
     kv.ReleaseSequence(2, 3, /*keep_in_cache=*/true);
     kv.ReleaseSequence(0, 1, /*keep_in_cache=*/false);
     assert(kv.PageSpan(2).front() >= 4 && kv.Pool().Counts().cold_cached_pages == 2);
@@ -405,6 +423,7 @@ void TestFailedShrinkKeepsMovedPages() {
     const auto pages = kv.PageSpan(2);
     assert(pages.front() < 4 && storage.Holds(pages, text));
     assert(upload || storage.bound[1].front() == pages.front());
+    assert(kv.Checkpoints().GridCount() == 0);
     assert(kv.Pool().Counts().spilling_pages == 0);
     kv.DrainSpillCompletions();
     assert(storage.segments == std::set<uint32_t>{0} && kv.Pool().AllocatedSegments() == 1);
@@ -760,6 +779,7 @@ int main() {
   TestExpandStopsAtCeiling();
   TestEvictColdPagesWithoutDisk();
   TestFailedSpillReturnsItsPage();
+  TestFailedSpillInAReleaseFreesTheSlot();
   TestCountedReadFailureWritesNoPage();
   TestFailedShrinkKeepsMovedPages();
   TestFailedSegmentFreeCanRunAgain();

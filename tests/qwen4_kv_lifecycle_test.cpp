@@ -60,14 +60,18 @@ struct Rig {
 
 // A pool with an SSD tier in a folder that ends with the test.
 struct DiskRig {
-  std::filesystem::path dir;
+  struct Folder {
+    std::filesystem::path path;
+    explicit Folder(const char* name)
+        : path(std::filesystem::temp_directory_path() / (std::string(name) + "-" + std::to_string(::getpid()))) {
+      std::filesystem::remove_all(path);
+    }
+    ~Folder() { std::filesystem::remove_all(path); }
+  };
+  Folder folder;  // Before the rig: the writer thread of the rig must end before the folder goes.
   Rig rig;
-  explicit DiskRig(QsaKvPoolOptions opts, const char* name)
-      : dir(std::filesystem::temp_directory_path() / (std::string(name) + "-" + std::to_string(::getpid()))),
-        rig(WithDisk(std::move(opts), dir)) {}
-  ~DiskRig() { std::filesystem::remove_all(dir); }
+  explicit DiskRig(QsaKvPoolOptions opts, const char* name) : folder(name), rig(WithDisk(std::move(opts), folder.path)) {}
   static QsaKvPoolOptions WithDisk(QsaKvPoolOptions opts, const std::filesystem::path& dir) {
-    std::filesystem::remove_all(dir);
     opts.state_dir = dir.string();
     opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
     opts.runtime_identity_key = "qwen4-lifecycle";
@@ -211,6 +215,7 @@ void TestFailedShrinkKeepsMovedPages() {
     rig.slab.StampPage(4, 0xAA);
     const auto rows = rig.slab.ReadPage(4);
     rig.Write(1, 64, 1);
+    rig.Write(1, 192, 2);
     rig.ctrl.ReleaseSlot(0, 256, /*keep_in_cache=*/false);
     rig.ctrl.ReleaseSlot(1, 192, /*keep_in_cache=*/true);
     // The tail segment now has one active page and two cold pages.
@@ -220,6 +225,7 @@ void TestFailedShrinkKeepsMovedPages() {
     CHECK(Throws<std::runtime_error>([&] { rig.ctrl.ShrinkTailSegmentNow(/*allow_spill_cold=*/true); }));
     const int32_t moved = rig.ctrl.SlotPages(0).front();
     CHECK(moved < 4 && rig.slab.ReadPage(moved) == rows);
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 1 && pool.GdpCheckpointCount() == 1);
     if (upload) rig.ctrl.PrepareSlotForDecode(0);
     CheckBinding(rig.ctrl, rig.slab, 0);
     CHECK(pool.Counts().spilling_pages == 0);
@@ -261,7 +267,7 @@ void TestABlockedPoolPausesTheNewestSlot() {
 
 // FV4 F7b: an open gave up while the last write of a retiring segment kept the pool from growing.
 void TestOpenWaitsForARetiringSegment() {
-  DiskRig disk(SmallPool(2, 2, 2), "qwen4-retire-wait");
+  DiskRig disk(SmallPool(2, 2, 3), "qwen4-retire-wait");
   Rig& rig = disk.rig;
   auto& pool = rig.ctrl.Pool();
   CHECK(rig.Open(1, 0, MakeTokens(10, 128)).ok && rig.Open(2, 1, MakeTokens(500, 64)).ok);
@@ -271,13 +277,13 @@ void TestOpenWaitsForARetiringSegment() {
   CHECK(rig.Open(3, 0, MakeTokens(900, 64)).ok);
   rig.ctrl.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
   CHECK(pool.HasRetiringSegment() && pool.Counts().spilling_pages == 1 && pool.Counts().active_unique_pages == 1);
-  const auto ids = MakeTokens(3000, 192);  // 3 pages: the free one and a new segment
+  const auto ids = MakeTokens(3000, 256);  // 4 pages: the free one and two new segments
   const auto plan = pool.PlanPrefix(kLocalTenant, ids);
-  // 4 pages do not fit beside the active one, so no write can help and the open does not wait.
-  const auto large = pool.PlanPrefix(kLocalTenant, MakeTokens(7000, 256));
+  // 6 pages do not fit beside the active one, so no write can help and the open does not wait.
+  const auto large = pool.PlanPrefix(kLocalTenant, MakeTokens(7000, 384));
   CHECK(!WaitForAdmissionSpills(pool, *rig.ctrl.SpillStore(), large, [] { CHECK(false); }));
   CHECK(WaitForAdmissionSpills(pool, *rig.ctrl.SpillStore(), plan, [&] { rig.ctrl.TickMaintenance(); }));
-  CHECK(rig.Open(4, 1, ids).ok && pool.AllocatedSegments() == 2);
+  CHECK(rig.Open(4, 1, ids).ok && pool.AllocatedSegments() == 3);
   pool.CheckInvariants();
 }
 

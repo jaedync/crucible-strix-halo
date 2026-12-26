@@ -1199,6 +1199,7 @@ class QsaUnifiedKvController {
       }
     } catch (...) {
       ReturnEnqueuedSpills(*kv_pool_);
+      ReclaimEvictedCheckpoints();
       throw;
     }
     SpillEvictedPages(clk);

@@ -421,10 +421,10 @@ class KvSegmentController {
       if (!shrink.relocations.empty()) storage_.RebindSequences(pool_, shrink.remapped_seq_ids);
     } catch (...) {
       ReturnEnqueuedSpills(pool_);
+      checkpoints_.ReclaimEvicted(pool_);
       throw;
     }
     WriteEvictedPages(clk);
-    checkpoints_.ReclaimEvicted(pool_);
     return shrink.ready_to_finalize && TryFinalizeRetiringSegment();
   }
   // #297: releases tail segments on demand, down to target_segments or the segments that active pages need.
@@ -503,7 +503,6 @@ class KvSegmentController {
       ++out.evicted;
       const size_t enqueued = WriteEvictedPages(clk);
       out.enqueued += enqueued;
-      checkpoints_.ReclaimEvicted(pool_);
       if (stop_when_refused && enqueued == 0 && ev.spill_decision != SpillDecision::Enqueue) break;
     }
     return out;
@@ -680,11 +679,17 @@ class KvSegmentController {
   auto SpillWriter(PoolClock clk) {
     return KvSpillWriter{pool_, *spill_store_, clk, storage_, checkpoints_.Grid(), &checkpoints_.Upgraded()};
   }
+  // Queues the evicted pages for the disk, then drops their checkpoints from the host, also when a write fails.
   size_t WriteEvictedPages(PoolClock clk) {
     const auto evicted = pool_.DrainEnqueuedSpills();
-    if (!spill_store_) return 0;
-    SpillWriter(clk).EvictedAll(evicted);
-    return evicted.size();
+    try {
+      if (spill_store_) SpillWriter(clk).EvictedAll(evicted);
+    } catch (...) {
+      checkpoints_.ReclaimEvicted(pool_);
+      throw;
+    }
+    checkpoints_.ReclaimEvicted(pool_);
+    return spill_store_ ? evicted.size() : 0;
   }
 
   void AppendPagesJson(std::ostream& out, const KvTelemetryFormatOptions& format) const {
