@@ -1637,7 +1637,31 @@ static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugi
   dlclose(handle);
 }
 
+// Issue #431: session start allocates the FP16 tile, so the first wide prefill of a warm process does not.
+static void TestStartupFp16Tile() {
+  const auto& g = kMuseGlimmerTiny;
+  const uint32_t tile_words = 0;
+  MuseDeviceWeights dw;
+  dw.layers.resize(1);
+  MuseLinearRef& gate = dw.layers[0].mlp_gate;
+  gate = {.in_dim = g.hidden, .out_dim = g.intermediate, .k = 4, .front_s = 1, .tiles = &tile_words};
+  MuseDeviceWorkspace narrow(g, 128, 1, 256), exact(g, 256, 1, 256), wide(g, 256, 1, 256);
+  ReserveFp16Tile(narrow, dw, false);
+  ReserveFp16Tile(exact, dw, true);
+  ReserveFp16Tile(wide, dw, false);
+  CHECK(narrow.exl3_fp16_arena.base == nullptr);
+  CHECK(exact.exl3_fp16_arena.base == nullptr);
+  const void* at_start = wide.exl3_fp16_arena.base;
+  const size_t capacity = wide.exl3_fp16_arena.capacity;
+  CHECK(at_start != nullptr);
+  for (int rows : {192, 256}) {
+    CHECK(MaybeEnsureFp16TileSingle(wide, gate, rows, false, nullptr) == at_start);
+    CHECK(wide.exl3_fp16_arena.capacity == capacity);
+  }
+}
+
 int main(int argc, char** argv) {
+  TestStartupFp16Tile();
   const fs::path tmp = fs::temp_directory_path() / ("muse_glimmer_gpu_parity_" + std::to_string(getpid()));
   RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/true);
   RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/false);
