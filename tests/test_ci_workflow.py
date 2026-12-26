@@ -315,6 +315,7 @@ class CiWorkflowTests(unittest.TestCase):
             "tests/crucible_cli_fakes.py",
             "tests/test_api_key_command.py",
             "tests/test_cli_policy_unification.py",
+            "tests/test_crucible_cli.py",
         ):
             p_par = self._run_plan_pr("pull_request", changed=(parity_path,))
             self.assertTrue(p_par["run_rust_build"], f"{parity_path} must enable run_rust_build for live binary tests")
