@@ -358,6 +358,10 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
         p = nullptr;
       }
     }
+    // The host copies name the freed memory. Without slots, FlatPrefix and BindSlotPages refuse each call.
+    host_layer_segs_.fill(QsaPagedLayerSegs{});
+    for (auto& pages : host_slot_pages_) pages.clear();
+    max_slots_ = 0;
     allocated_segs_ = 0;
     configured_ = false;
   }

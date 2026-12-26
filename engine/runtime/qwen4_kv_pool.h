@@ -126,6 +126,17 @@ inline int QsaOverflowRowsToPromote(size_t prev_tokens, size_t committed_count) 
 class QsaUnifiedKvController {
   using Clock = std::chrono::steady_clock;
 
+  // Which finished blocks of a slot other requests can use. Only a PD restore ends PdPendingPromote, and nothing ends
+  // SharingStopped: the rows after the stop belong to another tenant.
+  enum class SlotSharingPolicy : uint8_t { Auto, PdPendingPromote, SharingStopped, Bypass };
+
+  static SlotSharingPolicy ParseSharing(std::string_view cache_control) noexcept {
+    if (cache_control == "auto") return SlotSharingPolicy::Auto;
+    if (cache_control == "refresh") return SlotSharingPolicy::PdPendingPromote;
+    if (cache_control == "bypass") return SlotSharingPolicy::Bypass;
+    return SlotSharingPolicy::SharingStopped;
+  }
+
   struct SlotEntry {
     bool active = false;
     uint64_t request_id = 0;
@@ -134,11 +145,13 @@ class QsaUnifiedKvController {
     uint64_t bound_generation = 0;
     uint64_t admit_order = 0;
     StateTenant pool_tenant{};
-    std::string cache_control = "auto";
+    SlotSharingPolicy sharing = SlotSharingPolicy::Auto;
+    bool decoded = false;  // a decode pass wrote rows, so the slot cannot be the source of a fork
     size_t prompt_tokens = 0;
     size_t generated_tokens = 0;
     size_t token_count = 0;
     size_t written_tokens = 0;
+    size_t matched_tokens = 0;
     uint32_t spilled_pages = 0;
     uint64_t matched_ckpt_id = 0;
     Clock::time_point opened_at{};
@@ -260,7 +273,8 @@ class QsaUnifiedKvController {
   void Synchronize() { slab_.Synchronize(); }
 
   // Opens a request on `slot`, sharing any cached 64-token prefix pages that have a stored O(1)
-  // recurrent checkpoint, expanding GPU segments on demand, and binding the slot page table.
+  // recurrent checkpoint, expanding GPU segments on demand, and binding the slot page table. The caller then resets the
+  // slot and loads the matched checkpoint with RestoreSlotRecurrentCheckpoint.
   QsaOpenResult OpenRequest(uint64_t request_id, int slot, uint64_t slot_generation,
                             const StateTenant& effective_tenant, std::span<const int32_t> prompt_tokens,
                             std::span<const ImageSpanDesc> images, std::string_view cache_control,
@@ -276,8 +290,9 @@ class QsaUnifiedKvController {
     }
     DrainSpillCompletions();
 
+    const SlotSharingPolicy sharing = ParseSharing(cache_control);
     StateTenant pool_tenant = effective_tenant;
-    if (cache_control == "bypass") {
+    if (sharing == SlotSharingPolicy::Bypass) {
       pool_tenant = EphemeralBypassTenant(++bypass_nonce_);
     }
 
@@ -296,7 +311,7 @@ class QsaUnifiedKvController {
     size_t matched_tokens = 0;
     uint64_t best_ckpt_id = 0;
     const auto plan_open = [&] {
-      if (cache_control == "auto") {
+      if (sharing == SlotSharingPolicy::Auto) {
         const auto counts = kv_pool_->Counts();
         if (spill_store_ && (counts.free_pages || counts.cold_cached_pages || kv_pool_->CanExpandSegment()))
           ReloadSpilledPrefixPages(pool_tenant, prompt_tokens, images, max_safe_match_tokens);
@@ -342,19 +357,16 @@ class QsaUnifiedKvController {
     entry.pool_seq_id = next_seq_id;
     entry.admit_order = next_admit;
     entry.pool_tenant = pool_tenant;
-    entry.cache_control = std::string(cache_control);
+    entry.sharing = sharing;
     entry.prompt_tokens = prompt_tokens.size();
     entry.token_count = prompt_tokens.size();
-    entry.written_tokens = matched_tokens;
+    entry.written_tokens = entry.matched_tokens = matched_tokens;
     entry.opened_at = Clock::now();
     entry.matched_ckpt_id = best_ckpt_id;
 
     try {
       PrepareSlotForDecode(slot);
-      if (matched_tokens > 0 && best_ckpt_id != 0) {
-        slab_.RestoreRecurrentCheckpoint(slot, ckpt_store_.at(best_ckpt_id).data.data());
-        TouchCheckpointLru(ckpt_lru_, ckpt_store_, best_ckpt_id);
-      }
+      if (best_ckpt_id != 0) TouchCheckpointLru(ckpt_lru_, ckpt_store_, best_ckpt_id);
     } catch (...) {
       // The caller takes ownership only after OpenRequest returns. Keep the verified
       // prefix, but drop this lease and its uninitialized private pages and binding.
@@ -384,6 +396,9 @@ class QsaUnifiedKvController {
     DrainSpillCompletions();
     const bool open_tail = src.token_count % kKvPageTokens != 0;
     if (open_tail && (kv_pool_->AllocatableFreePages() == 0 || NeedsLowWaterExpand(1, 0))) EnsurePagesOrExpand(1, 0);
+    // Each refusal comes before the fork, because the fork marks the shared prefix as proven.
+    if (open_tail && kv_pool_->AllocatableFreePages() == 0 && kv_pool_->Counts().cold_cached_pages == 0) return false;
+    if (!slab_.CopyRecurrentState(dst_slot, src_slot)) return false;
 
     const uint64_t seq_id = ++seq_nonce_;
     const uint64_t admit = ++admit_seq_;
@@ -414,13 +429,9 @@ class QsaUnifiedKvController {
       entry.bound_generation = 0;
       entry.admit_order = admit;
       entry.spilled_pages = 0;
-      entry.matched_ckpt_id = 0;
+      entry.matched_ckpt_id = entry.matched_tokens = 0;
       entry.opened_at = Clock::now();
       PrepareSlotForDecode(dst_slot);
-      if (!slab_.CopyRecurrentState(dst_slot, src_slot)) {
-        undo();
-        return false;
-      }
     } catch (...) {
       undo();
       throw;
@@ -433,19 +444,20 @@ class QsaUnifiedKvController {
   bool CanForkSlot(int src_slot, int dst_slot) const {
     if (!SlotActive(src_slot) || dst_slot < 0 || size_t(dst_slot) >= slots_.size() || SlotActive(dst_slot)) return false;
     const SlotEntry& src = slots_[size_t(src_slot)];
-    return src.generated_tokens == 0 && src.written_tokens == src.token_count && src.cache_control == "auto" &&
+    return !src.decoded && src.written_tokens == src.token_count && src.sharing == SlotSharingPolicy::Auto &&
            admission_->QueueSize() == 0 && kv_pool_->ActiveSequenceCount() < kv_pool_->MaxActiveSequences();
   }
 
-  // Re-applies the matched recurrent checkpoint after a caller resets slot scratch/MTP buffers.
+  // Loads the recurrent checkpoint that the open matched, after the caller reset the slot. The matched pages give wrong
+  // output without it, so a checkpoint that the slot can no longer use is an error and not a miss.
   void RestoreSlotRecurrentCheckpoint(int slot) {
     const auto& entry = slots_.at(size_t(slot));
     if (!entry.active || entry.matched_ckpt_id == 0) return;
     const auto it = ckpt_store_.find(entry.matched_ckpt_id);
-    if (it != ckpt_store_.end()) {
-      slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
-      TouchCheckpointLru(ckpt_lru_, ckpt_store_, entry.matched_ckpt_id);
-    }
+    if (it == ckpt_store_.end() || entry.written_tokens != entry.matched_tokens)
+      throw std::logic_error("the slot has lost its matched recurrent checkpoint");
+    slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
+    TouchCheckpointLru(ckpt_lru_, ckpt_store_, entry.matched_ckpt_id);
   }
 
   size_t SlotTokenCount(int slot) const noexcept {
@@ -504,38 +516,29 @@ class QsaUnifiedKvController {
   }
 
   // Promotes a PD-restored slot (which was opened with cache_control="refresh" for the PD ticket)
-  // to "auto" so CanonicalizeCompleted and subsequent decode turns seed cross-turn decoder prefix reuse.
+  // to Auto so CanonicalizeCompleted and subsequent decode turns seed cross-turn decoder prefix reuse.
   void PromotePdRestoredSlot(int slot) {
     auto& entry = slots_.at(size_t(slot));
-    if (entry.active && entry.cache_control == "refresh") {
-      entry.cache_control = "auto";
-    }
+    if (entry.active && entry.sharing == SlotSharingPolicy::PdPendingPromote) entry.sharing = SlotSharingPolicy::Auto;
   }
 
   // The later rows of the slot do not belong to its tenant. Its finished blocks stay shared; no later block becomes so.
   void StopSharing(int slot) {
     auto& entry = slots_.at(size_t(slot));
-    if (entry.active && entry.cache_control == "auto") entry.cache_control = "refresh";
+    if (entry.active && entry.sharing != SlotSharingPolicy::Bypass) entry.sharing = SlotSharingPolicy::SharingStopped;
   }
 
   // Canonicalizes completed 64-token blocks after prefill writes finish into private pages (Phase 2B C3).
   void CanonicalizeCompleted(int slot, size_t written_tokens) {
     auto& entry = slots_.at(size_t(slot));
-    if (!entry.active) return;
-    entry.written_tokens = std::max(entry.written_tokens, std::min(written_tokens, entry.token_count));
-    if (entry.cache_control != "auto") return;
-    const size_t done_blocks = entry.written_tokens / kKvPageTokens;
-    if (done_blocks == 0) return;
-    if (kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, done_blocks) > 0) {
-      PrepareSlotForDecode(slot);
-    }
+    if (entry.active && ShareWrittenBlocks(entry, written_tokens)) PrepareSlotForDecode(slot);
   }
 
   // Saves the O(1) recurrent (GDN + PLE) checkpoint at a completed 64-token page boundary and attaches
   // it to that prefix-tree node so future turns or sibling streams can resume zero-copy.
   void SaveRecurrentCheckpointAt(int slot, size_t token_pos) {
     auto& entry = slots_.at(size_t(slot));
-    if (!entry.active || entry.cache_control != "auto" || opts_.recurrent_checkpoint_bytes == 0) return;
+    if (!entry.active || entry.sharing != SlotSharingPolicy::Auto || opts_.recurrent_checkpoint_bytes == 0) return;
     if (token_pos < kKvPageTokens || (token_pos % kKvPageTokens) != 0) return;
     const size_t block_idx = (token_pos / kKvPageTokens) - 1;
     // The save writes every byte, so it can use the buffer of an evicted checkpoint. A new buffer of 95 MB costs its
@@ -581,12 +584,21 @@ class QsaUnifiedKvController {
   }
 
  private:
+  // Returns true when the page table of the slot changed, so a slot that stays open needs a new binding.
+  bool ShareWrittenBlocks(SlotEntry& entry, size_t written_tokens) {
+    entry.written_tokens = std::max(entry.written_tokens, std::min(written_tokens, entry.token_count));
+    const size_t done_blocks = entry.written_tokens / kKvPageTokens;
+    return entry.sharing == SlotSharingPolicy::Auto && done_blocks > 0 &&
+           kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, done_blocks) > 0;
+  }
+
   QsaCommitResult Grow(int slot, std::span<const int32_t> committed_tokens, bool allow_preempt, bool written) {
     QsaCommitResult out;
     auto& entry = slots_.at(size_t(slot));
     if (!entry.active || committed_tokens.empty()) return out;
 
     const size_t prev_tokens = entry.token_count;
+    const size_t final_pages = KvPagePool::PagesForTokens(prev_tokens + committed_tokens.size());
     const uint32_t need = kv_pool_->PagesNeededToAppend(entry.pool_seq_id, committed_tokens.size()).value_or(0);
     if (need > 0) {
       DrainSpillCompletions();
@@ -622,24 +634,20 @@ class QsaUnifiedKvController {
             victim_slot = static_cast<int>(i);
           }
         }
-        if (victim_slot < 0) {
+        // A slot that outgrew the pool at its full size ends here with finish_reason="length" (pool_limit=true), and no
+        // peer pauses for it. While the pool can still grow later, a pause keeps the request.
+        const bool self = victim_slot == slot;
+        if (victim_slot < 0 || (self && active_cnt <= 1) || final_pages > kv_pool_->MaxTotalPages()) {
           pressure_ceiling_ = true;
           out.outcome = QsaCommitOutcome::SingleSessionCeiling;
           return out;
         }
-        if (victim_slot == slot) {
-          if (active_cnt <= 1) {
-            // Single active session reached the hard pool ceiling -> clean finish_reason="length" (pool_limit=true).
-            pressure_ceiling_ = true;
-            out.outcome = QsaCommitOutcome::SingleSessionCeiling;
-            return out;
-          }
+        out.paused_slots.push_back(PauseSlotLifoInternal(victim_slot));
+        if (self) {
           // Self-pause LIFO so older active sequence(s) can finish!
-          out.paused_slots.push_back(PauseSlotLifoInternal(slot));
           out.outcome = QsaCommitOutcome::SelfPaused;
           return out;
         }
-        out.paused_slots.push_back(PauseSlotLifoInternal(victim_slot));
       }
     }
 
@@ -677,10 +685,13 @@ class QsaUnifiedKvController {
     if (written) {
       entry.written_tokens = entry.token_count;
       entry.generated_tokens += committed_tokens.size();
+      entry.decoded = true;
     } else {
+      // The earlier output is a part of the longer prompt now.
       entry.prompt_tokens = entry.token_count;
+      entry.generated_tokens = 0;
     }
-    if (written && entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
+    if (written && entry.sharing == SlotSharingPolicy::Auto && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
       kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, entry.token_count / kKvPageTokens);
     BindIfChanged(slot, entry, kv_pool_->GetPageTableView(entry.pool_seq_id));
     TouchHighUsageIfNeeded();
@@ -700,10 +711,9 @@ class QsaUnifiedKvController {
   void ReleaseSlot(int slot, size_t written_tokens, bool keep_in_cache) {
     auto& entry = slots_.at(size_t(slot));
     if (!entry.active) return;
-    if (keep_in_cache && entry.cache_control == "auto") {
-      CanonicalizeCompleted(slot, written_tokens);
-    }
-    kv_pool_->ReleaseSequence(entry.pool_seq_id, keep_in_cache && entry.cache_control != "bypass");
+    // The slot gives up its pages, so it gets no binding for the shared blocks: a failed upload would keep its lease.
+    if (keep_in_cache) ShareWrittenBlocks(entry, written_tokens);
+    kv_pool_->ReleaseSequence(entry.pool_seq_id, keep_in_cache && entry.sharing != SlotSharingPolicy::Bypass);
     ReclaimEvictedCheckpoints();
     entry = SlotEntry{};
     slab_.BindSlotPages(slot, {}, /*attach_overflow=*/false);
@@ -730,13 +740,7 @@ class QsaUnifiedKvController {
       const auto ev = kv_pool_->EvictOneColdLeaf(clk, allow_spill);
       if (!ev.evicted) break;
       ++processed;
-      auto enqueued = kv_pool_->DrainEnqueuedSpills();
-      if (spill_store_) {
-        for (const auto& item : enqueued) {
-          KvSpillWriter{*kv_pool_, *spill_store_, clk, slab_, ckpt_store_}.Evicted(item);
-        }
-      }
-      ReclaimEvictedCheckpoints();
+      SpillEvictedPages(clk);
     }
     return processed;
   }
@@ -938,10 +942,8 @@ class QsaUnifiedKvController {
   QsaPausedSlot PauseSlotLifoInternal(int victim_slot) {
     auto& victim = slots_.at(size_t(victim_slot));
     QsaPausedSlot info{victim_slot, victim.request_id, victim.slot_generation, "kv_pool_lifo"};
-    if (victim.cache_control == "auto") {
-      kv_pool_->CanonicalizeCompletedBlocks(victim.pool_seq_id, victim.written_tokens / kKvPageTokens);
-    }
-    kv_pool_->ReleaseSequence(victim.pool_seq_id, /*keep_in_cache=*/victim.cache_control != "bypass");
+    ShareWrittenBlocks(victim, victim.written_tokens);
+    kv_pool_->ReleaseSequence(victim.pool_seq_id, /*keep_in_cache=*/victim.sharing != SlotSharingPolicy::Bypass);
     kv_pool_->RecordPreemption();
     ReclaimEvictedCheckpoints();
     victim = SlotEntry{};
@@ -949,6 +951,14 @@ class QsaUnifiedKvController {
     return info;
   }
 
+  // Until its first own row, a slot can still load the checkpoint that its open matched.
+  bool CheckpointInUse(uint64_t cid) const noexcept {
+    return std::any_of(slots_.begin(), slots_.end(), [cid](const SlotEntry& s) {
+      return s.active && s.matched_ckpt_id == cid && s.written_tokens == s.matched_tokens;
+    });
+  }
+
+  // The store passes its cap only while each older checkpoint is in use. The next save brings it back.
   void StoreCheckpointPayload(uint64_t cid, std::vector<uint8_t> payload) {
     const size_t ckpt_bytes = std::max<size_t>(1, static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
     const size_t cap = std::max<size_t>(4, static_cast<size_t>(opts_.cache_budget_bytes) / ckpt_bytes);
@@ -957,15 +967,31 @@ class QsaUnifiedKvController {
       spare_ckpt_ = std::move(existing->second.data);
       ckpt_store_.erase(existing);
     }
-    while (ckpt_store_.size() >= cap && !ckpt_lru_.empty()) {
-      const uint64_t oldest = ckpt_lru_.front();
-      ckpt_lru_.pop_front();
-      const auto evicted = ckpt_store_.find(oldest);
+    for (auto oldest = ckpt_lru_.begin(); ckpt_store_.size() >= cap && oldest != ckpt_lru_.end();) {
+      if (CheckpointInUse(*oldest)) {
+        ++oldest;
+        continue;
+      }
+      const auto evicted = ckpt_store_.find(*oldest);
       spare_ckpt_ = std::move(evicted->second.data);
       ckpt_store_.erase(evicted);
+      oldest = ckpt_lru_.erase(oldest);
     }
     ckpt_lru_.push_back(cid);
     ckpt_store_.emplace(cid, CkptEntry{std::move(payload), std::prev(ckpt_lru_.end())});
+  }
+
+  // Writes the pages that an eviction queued, then drops their checkpoints from the host. Both also happen when a write
+  // fails: the pool gets back the pages that no completion will name.
+  void SpillEvictedPages(PoolClock clock) {
+    const auto enqueued = kv_pool_->DrainEnqueuedSpills();
+    try {
+      if (spill_store_) KvSpillWriter{*kv_pool_, *spill_store_, clock, slab_, ckpt_store_}.EvictedAll(enqueued);
+    } catch (...) {
+      ReclaimEvictedCheckpoints();
+      throw;
+    }
+    ReclaimEvictedCheckpoints();
   }
 
   void ReclaimEvictedCheckpoints() {
@@ -1088,10 +1114,11 @@ class QsaUnifiedKvController {
     if (!kv_pool_->CanFinalizeRetiringSegment()) return false;
     const auto ret = kv_pool_->RetiringSegmentId();
     if (!ret.has_value()) return false;
-    // Phase 2C H3: synchronize GPU BEFORE unbinding/freeing retired segment.
+    // Phase 2C H3: synchronize GPU BEFORE unbinding/freeing retired segment. The pool drops the segment last: after a
+    // failed free both sides still have it, and the next call tries again.
     slab_.Synchronize();
-    if (!kv_pool_->FinalizeShrinkTailSegment(*ret)) return false;
     slab_.FreeKvSegment(*ret);
+    if (!kv_pool_->FinalizeShrinkTailSegment(*ret)) throw std::logic_error("retired QSA segment still has pages");
     pressure_.Invalidate();
     NotePoolBytes();
     pressure_ceiling_ = false;
@@ -1159,26 +1186,22 @@ class QsaUnifiedKvController {
     const bool can_spill = allow_spill_cold && spill_store_ != nullptr;
     const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill, reason);
     if (!sr.started) return false;
-    auto enqueued = kv_pool_->DrainEnqueuedSpills();
-    if (spill_store_) {
-      for (const auto& item : enqueued) {
-        KvSpillWriter{*kv_pool_, *spill_store_, clk, slab_, ckpt_store_}.Evicted(item);
-      }
-    }
-    if (!sr.relocations.empty()) {
+    // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
+    // are disjoint: a spill reads the retiring segment, and a move writes outside it.
+    try {
       for (const auto& rel : sr.relocations) {
         slab_.CopyPageRows(rel.dst_page_id, 0, rel.src_page_id, 0, static_cast<int>(rel.rows));
       }
-      for (uint64_t seq_id : sr.remapped_seq_ids) {
-        for (size_t i = 0; i < slots_.size(); ++i) {
-          if (slots_[i].active && slots_[i].pool_seq_id == seq_id) {
-            PrepareSlotForDecode(static_cast<int>(i));
-            break;
-          }
-        }
+      for (size_t i = 0; i < slots_.size(); ++i) {
+        const auto& moved = sr.remapped_seq_ids;
+        if (slots_[i].active && std::find(moved.begin(), moved.end(), slots_[i].pool_seq_id) != moved.end())
+          PrepareSlotForDecode(static_cast<int>(i));
       }
+    } catch (...) {
+      ReturnEnqueuedSpills(*kv_pool_);
+      throw;
     }
-    ReclaimEvictedCheckpoints();
+    SpillEvictedPages(clk);
     if (sr.ready_to_finalize) {
       return TryFinalizeRetiringSegment();
     }

@@ -1404,6 +1404,13 @@ target_link_libraries(qwen4_unified_kv_test PRIVATE crucible_host Threads::Threa
 target_compile_definitions(qwen4_unified_kv_test PRIVATE QWEN4_MODEL_TARGET=1)
 add_test(NAME qwen4_unified_kv_test COMMAND qwen4_unified_kv_test)
 
+add_executable(qwen4_kv_lifecycle_test tests/qwen4_kv_lifecycle_test.cpp)
+target_compile_options(qwen4_kv_lifecycle_test PRIVATE -O2 -UNDEBUG)
+target_include_directories(qwen4_kv_lifecycle_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(qwen4_kv_lifecycle_test PRIVATE Threads::Threads)
+target_compile_definitions(qwen4_kv_lifecycle_test PRIVATE QWEN4_MODEL_TARGET=1)
+add_test(NAME qwen4_kv_lifecycle_test COMMAND qwen4_kv_lifecycle_test)
+
 # ---------------------------------------------------------------------------
 # 9. Crucible v0.45.2 Wave32 BF16 Huffman-in-LDS & gfx1151 Silicon Suite
 # ---------------------------------------------------------------------------

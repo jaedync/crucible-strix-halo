@@ -68,6 +68,11 @@ inline void AppendSpillDrops(std::ostream& out, const SpillBudgetStats& stats) {
       << R"(,"dropped_rate_limited":)" << stats.drop_rate_limited;
 }
 
+// Gives the pages of an eviction back to the pool, when an earlier step failed and no write will name them.
+inline void ReturnEnqueuedSpills(KvPagePool& pool) {
+  for (const auto& item : pool.DrainEnqueuedSpills()) pool.CompleteSpill(item.page_id, false);
+}
+
 template<class Backend, class Checkpoints>
 struct KvSpillWriter {
   KvPagePool& pool;
@@ -99,11 +104,29 @@ struct KvSpillWriter {
     return Result::Queued;
   }
 
+  // After a failed write the pool gets the page back, because no completion will name it.
   void Evicted(const EnqueuedSpillDesc& item) {
-    Checkpoint(item);
-    std::vector<uint8_t> bytes(store.PagePayloadBytes());
-    backend.ExtractKvPage(item.page_id, bytes.data());
-    store.EnqueueSpill(item.page_id, item.key, std::move(bytes), clock.day_id, item.is_protected);
+    try {
+      Checkpoint(item);
+      std::vector<uint8_t> bytes(store.PagePayloadBytes());
+      backend.ExtractKvPage(item.page_id, bytes.data());
+      store.EnqueueSpill(item.page_id, item.key, std::move(bytes), clock.day_id, item.is_protected);
+    } catch (...) {
+      pool.CompleteSpill(item.page_id, false);
+      throw;
+    }
+  }
+
+  // The pages behind a failed write go back to the pool with it.
+  void EvictedAll(std::span<const EnqueuedSpillDesc> items) {
+    for (size_t i = 0; i < items.size(); ++i) {
+      try {
+        Evicted(items[i]);
+      } catch (...) {
+        for (const auto& rest : items.subspan(i + 1)) pool.CompleteSpill(rest.page_id, false);
+        throw;
+      }
+    }
   }
 
   size_t Proven(size_t max_pages) {
@@ -151,9 +174,11 @@ bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store
   bool drained = false;
   while (!pool.CanAdmitPlan(plan)) {
     const auto counts = pool.Counts();
-    const uint64_t available = uint64_t(pool.AllocatableFreePages()) + counts.cold_cached_pages;
+    // When the writes end, each page that is not active is free or cold. The end of a retiring segment also lets the
+    // pool grow again, and the controller expands it after this wait.
+    const uint64_t capacity = pool.HasRetiringSegment() ? pool.MaxTotalPages() : counts.total_pages;
     const uint64_t required = uint64_t(plan.new_pages_needed) + plan.cold_matched_pages;
-    if (!counts.spilling_pages || available + counts.spilling_pages < required ||
+    if (!counts.spilling_pages || capacity - counts.active_unique_pages < required ||
         !store.WaitForCompletion(deadline)) break;
     drain();
     drained = true;
