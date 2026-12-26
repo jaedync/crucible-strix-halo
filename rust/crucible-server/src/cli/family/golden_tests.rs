@@ -48,6 +48,17 @@ fn hy4flash_zero_config_keeps_explicit_slots_and_prices_the_selected_pool() {
         assert!(plan.argv.windows(2).any(|v| v == ["--ctx", ctx]), "{:?}", plan.argv);
         assert!(plan.argv.windows(2).any(|v| v == ["--mtp-window", "0"]));
     }
+    let pooled = prepare(&["--ctx", "262144", "--kv-pool-tokens", "1048576"]).unwrap();
+    assert!(pooled.argv.windows(2).any(|v| v == ["--streams", "4"]), "{:?}", pooled.argv);
+    for flags in [
+        &["--streams", "3", "--ctx", "262144", "--kv-pool-tokens", "1048576"][..],
+        &["--ctx", "65536", "--kv-pool-tokens", "1048577"],
+    ] {
+        assert!(prepare(flags).unwrap_err().contains("--kv-pool-tokens"));
+    }
+    // Fewer slots cannot hold this pool. Keep the memory refusal instead of reporting bad geometry.
+    let tight = prepare(&["--ctx", "262144", "--kv-pool-tokens", "1048576", "--host-reserve-mib", "131072"]);
+    assert!(tight.unwrap_err().contains("UMA budget exceeded"));
     let independent = ["--streams", "16", "--ctx", "262144"];
     assert!(prepare(&independent).unwrap_err().contains("SSD spill"));
     assert!(prepare(&["--streams", "16", "--ctx", "1048576", "--kv-pool-tokens", "1048576"]).is_ok());

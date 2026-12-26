@@ -51,6 +51,25 @@ fn hy4flash_matches_every_cpp_plan_column() {
 }
 
 #[test]
+fn hy4flash_defaults_count_vision_once_at_the_one_million_token_boundary() {
+    use memory_fit::hy4flash::Arena;
+    let arena = Arena::default();
+    let budget = 108_146_067_334_u64;
+    assert_eq!(arena.plan().unwrap().uma, budget);
+    let (fp, ..) = measure_hy4flash(FamilyId::Hy4Flash, arena, 4096);
+    // Host caps are in KiB. Test the two representable values around the exact byte cost.
+    let mut host = HostMemory {
+        mem_total_kb: Some(128 * KIB_PER_GIB), mem_available_kb: None, hard_cap_kb: None,
+        kfd_gfx: vec![], class: MemoryClass::Full128G,
+    };
+    for (cap, ctx) in [(budget.div_ceil(1024), 1_048_576), (budget / 1024, 524_288)] {
+        host.hard_cap_kb = Some(cap);
+        let rec = recommend_defaults(&host, &fp, false).unwrap();
+        assert_eq!((rec.streams, rec.ctx), (1, ctx));
+    }
+}
+
+#[test]
 fn hy4flash_pack_weights_count_each_selected_component_once() {
     use crate::testkit::TestDir;
     use memory_fit::hy4flash::{BF16_DRAFT, EXL3_DRAFT, HONKWARE, VISION, XYLOLABS};

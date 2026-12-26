@@ -239,7 +239,8 @@ pub(in crate::cli) fn hy4flash_arena(dir: &Path, args: &Args, window: i64) -> Re
     if window != 0 && arena.draft == 0 {
         return Err("Hy4.1-flash needs --mtp FILE or mtp.safetensors. Set --mtp-window 0 to disable DFly2-LC.".into());
     }
-    arena.slots = args.int("streams").unwrap_or(1) as u64;
+    let streams = args.int("streams");
+    arena.slots = streams.unwrap_or(1) as u64;
     arena.context = args.int("ctx").unwrap_or(MAX_CTX as i64) as u64;
     if !(1..=MAX_SLOTS).contains(&arena.slots) || !(1..=MAX_CTX).contains(&arena.context) {
         return Err("Hy4.1-flash requires --streams 1..16 and --ctx 1..1048576".into());
@@ -256,8 +257,10 @@ pub(in crate::cli) fn hy4flash_arena(dir: &Path, args: &Args, window: i64) -> Re
         return Err("--kv-pages-per-segment must be a power of two from 1 to 1024".into());
     }
     arena.min_segments = args.kv_pool_controls()?.2;
+    // Without --streams, the UMA planner derives the slot count and checks the final pool size.
+    let pool_slots = if streams.is_some() { arena.slots } else { MAX_SLOTS };
     arena.pooled = match args.int("kv_pool_tokens") {
-        Some(n) if n > 0 && n as u64 <= arena.slots * arena.context => n as u64,
+        Some(n) if n > 0 && n as u64 <= pool_slots * arena.context => n as u64,
         Some(_) => return Err("--kv-pool-tokens must be positive and at most streams × context".into()),
         None if args.str("state_dir").is_some()
             && args.int("state_disk_write_gib_per_day") != Some(0)

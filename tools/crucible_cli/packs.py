@@ -84,6 +84,12 @@ CATALOG = (
                  "2.60", 128, "128 GB", 109, "MIT", ("MTP-3", "vision"), True, paged_kv=True),
     CatalogModel("glm5-91g", "glm5next", "GLM-5.3-Flash", "tekosML/GLM-5.3-Flash-EXL3-91GB", "main",
                  "91 GB", 128, "128 GB", 98, "MIT", ("MTP-3", "vision"), False, paged_kv=True),
+    CatalogModel("hy4flash", "hy4flash", "Hy4.1-flash", "Honkware/Hy4.1-flash-exl3-4.0bpw",
+                 "6525742a91e7f4dbb92d7736f004e955168ff588", "4.10", 128, "128 GB + 31 GiB NVMe", 116,
+                 "Tencent HY License", ("DFly2-LC", "vision", "NVMe Engram"), True, paged_kv=True, nvme_engram=True),
+    CatalogModel("hy4flash-xylo", "hy4flash", "Hy4.1-flash", "Xylolabs/Hy4.1-flash-EXL3-4.0bpw",
+                 "2f9d4a70184917b98347e1ec5758c58960aad60b", "4.07", 128, "128 GB + 31 GiB NVMe", 115,
+                 "Tencent HY License", ("vision", "NVMe Engram"), False, paged_kv=True, nvme_engram=True),
     CatalogModel("deepseek", "deepseekv41", "DeepSeek-V4.1-Flash", "tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw", "main",
                  "1.60", 128, "128 GB + 189 GiB NVMe", 328, "MIT", ("DSpark", "vision", "NVMe Engram"), True,
                  paged_kv=True, nvme_engram=True),
@@ -104,7 +110,7 @@ PICKS = {
     "64 GB": ("qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10"),
     "96 GB": ("nemochonk", "qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10", "flash-next-96g"),
     "128 GB": ("nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05",
-               "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017"),
+               "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017", "hy4flash", "hy4flash-xylo"),
 }
 
 

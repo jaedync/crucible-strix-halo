@@ -91,11 +91,13 @@ inkling2-5.10 64 20 -
 muse-glimmer 64 18 -
 glm5 128 109 -
 glm5-91g 128 98 -
+hy4flash 128 116 -
+hy4flash-xylo 128 115 -
 deepseek 128 328 -
 deepseek-1017 128 333 -
 "
 # Paged-KV models have a default conversation cache state folder (synced with packs.CATALOG paged_kv in tests/test_install_sh.py).
-PAGED_KV_MODELS="qwen4 qwen4-4.5 qwen4-5.05 flash-next flash-next-96g flash-next-4.18 nemochonk glm5 glm5-91g deepseek deepseek-1017"
+PAGED_KV_MODELS="qwen4 qwen4-4.5 qwen4-5.05 flash-next flash-next-96g flash-next-4.18 nemochonk glm5 glm5-91g hy4flash hy4flash-xylo deepseek deepseek-1017"
 MEM_MIN_KB=125829120
 GTT_MIN_BYTES=130000000000
 # The 96 GB class from 88 GiB and the 64 GB class from 56 GiB (tools/crucible_cli/machine.py): the GTT limit within 3 GiB
@@ -680,6 +682,10 @@ plan_model() {
   if [ -n "$MODEL_ARG" ]; then
     a=$(printf '%s' "$MODEL_ARG" | tr '[:upper:]' '[:lower:]')
     [ "$a" = none ] || [ -n "$(model_field "$a" 1)" ] || die 2 "'$MODEL_ARG' is not a model name. Use one of: $(awk 'NF { printf "%s, ", $1 }' <<<"$MODEL_TABLE")none. Nothing was downloaded."
+    # The source catalog can add --model choices before the pinned setup supports them.
+    if [ "$own_source" = 0 ] && [ "$TAG" = "$PIN_TAG" ]; then
+      check_value --model "$(setup_opt_kind --model)" "$a"
+    fi
     if [ -n "$pack" ] && [ "$MODEL" != "$a" ]; then
       die 2 "--pack $pack is the model $MODEL, not $a. Use --model only. Nothing was downloaded."
     fi

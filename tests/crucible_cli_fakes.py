@@ -44,7 +44,9 @@ def make_snapshot(hub, alias, partial=False):
         return snap
     for name in ("config.json", "tokenizer.json"):
         (snap / name).write_text("{}")
-    if entry.family == "flashnext":
+    if entry.family == "hy4flash":
+        (snap / "config.json").write_bytes((ROOT / "tests/hy4flash/config.json").read_bytes())
+    if entry.family in ("flashnext", "hy4flash"):
         (snap / "ngram_embedding.safetensors").write_text("x")
     if not partial:
         (snap / "model-00001-of-00001.safetensors").write_text("x")

@@ -1,11 +1,11 @@
-"""RED -> GREEN tests for unifying all 5 legacy Flash-Next CLI policy exceptions across all 7 model families.
+"""RED -> GREEN tests for unifying all 5 legacy Flash-Next CLI policy exceptions across all model families.
 
 Covers:
-1. Unified server launch builder (launch.py) across all 7 families.
-2. Unified --state-dir disk KV cache policy across all 5 paged-KV families (packs.py, settings.py, cli.py).
+1. Unified server launch builder (launch.py) across all families.
+2. Unified --state-dir disk KV cache policy across all paged-KV families (packs.py, settings.py, cli.py).
 3. Unified HF cache storage for Flash-Next with read-only legacy models/<pack_folder> compatibility.
 4. Unified ./crucible doctor SSD speed check (any state_dir OR NVMe Engram) and unified "the model" wording.
-5. Unified --source-build plugin target selection across all 7 families (steps.py, Makefile).
+5. Unified --source-build plugin target selection across all families (steps.py, Makefile).
 """
 import json
 import os
@@ -26,9 +26,9 @@ GIB_KB = 1024 * 1024
 MEM_128 = 125 * GIB_KB
 GTT_128 = 133_000_000_000
 
-ALL_SEVEN = ("nemochonk", "qwen4", "flash-next", "glm5", "deepseek", "inkling2", "muse-glimmer")
-PAGED_FIVE = ("nemochonk", "qwen4", "flash-next", "glm5", "deepseek")
+PAGED_FAMILIES = ("nemochonk", "qwen4", "flash-next", "glm5", "deepseek", "hy4flash")
 STATIC_TWO = ("inkling2", "muse-glimmer")
+ALL_FAMILIES = PAGED_FAMILIES + STATIC_TWO
 AUTO_FIT_FLAGS = ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib")
 
 
@@ -52,9 +52,9 @@ class UnifiedLaunchBuilderTest(Case):
     def test_no_separate_family_command_builder_exists(self):
         self.assertFalse(hasattr(launch, "_family_command"), "launch.py must use one unified server_command")
 
-    def test_all_seven_families_delegate_uma_auto_fit_and_share_policy(self):
-        add_engine(self.repo, *(packs.CATALOG_BY_ALIAS[a].family for a in ALL_SEVEN))
-        for alias in ALL_SEVEN:
+    def test_all_families_delegate_uma_auto_fit_and_share_policy(self):
+        add_engine(self.repo, *(packs.CATALOG_BY_ALIAS[a].family for a in ALL_FAMILIES))
+        for alias in ALL_FAMILIES:
             with self.subTest(alias=alias):
                 s = self.build(model=alias, no_state_dir=True)
                 env, argv = launch.server_command(s)
@@ -108,13 +108,13 @@ class UnifiedLaunchBuilderTest(Case):
 class UnifiedStateDirPolicyTest(Case):
     def test_catalog_paged_kv_and_nvme_engram_flags(self):
         for m in packs.CATALOG:
-            expected_paged = m.family in ("nemochonk", "qwen4", "flashnext", "glm5next", "deepseekv41")
-            expected_engram = m.family == "deepseekv41"
+            expected_paged = m.family in ("nemochonk", "qwen4", "flashnext", "glm5next", "deepseekv41", "hy4flash")
+            expected_engram = m.family in ("deepseekv41", "hy4flash")
             self.assertIs(m.paged_kv, expected_paged, m.alias)
             self.assertIs(m.nvme_engram, expected_engram, m.alias)
 
-    def test_all_five_paged_families_default_to_ssd_state_dir_and_static_two_do_not(self):
-        for alias in PAGED_FIVE:
+    def test_all_paged_families_default_to_ssd_state_dir_and_static_two_do_not(self):
+        for alias in PAGED_FAMILIES:
             with self.subTest(alias=alias):
                 host = self.host()
                 s = self.build(host, model=alias)
@@ -146,17 +146,17 @@ class UnifiedStateDirPolicyTest(Case):
                 _, argv = launch.server_command(s)
                 self.assertNotIn("--state-dir", argv)
 
-    def test_interactive_setup_asks_state_dir_for_all_five_paged_families_only(self):
-        add_engine(self.repo, *(packs.CATALOG_BY_ALIAS[a].family for a in ALL_SEVEN))
+    def test_interactive_setup_asks_state_dir_for_all_paged_families_only(self):
+        add_engine(self.repo, *(packs.CATALOG_BY_ALIAS[a].family for a in ALL_FAMILIES))
         question = "Folder for the conversation cache on the disk (type none to keep it in memory)"
-        for alias in ALL_SEVEN:
+        for alias in ALL_FAMILIES:
             with self.subTest(alias=alias):
                 prompt = FakePrompt()
                 host = self.host(prompt=prompt)
                 host.is_tty = True
                 code = cli.main(["setup", "--dry-run", "--model", alias, "--service", "no"], host=host, repo=self.repo)
                 self.assertEqual(code, 0, "\n".join(host.lines))
-                if alias in PAGED_FIVE:
+                if alias in PAGED_FAMILIES:
                     self.assertIn(question, prompt.asked)
                 else:
                     self.assertNotIn(question, prompt.asked)
@@ -328,7 +328,7 @@ class UnifiedStorageAndLegacyCompatTest(Case):
 
 class UnifiedDoctorDiskSpeedAndWordingTest(Case):
     def test_disk_speed_runs_for_all_paged_families_and_deepseek_without_state_dir(self):
-        for alias in PAGED_FIVE:
+        for alias in PAGED_FAMILIES:
             with self.subTest(alias=alias):
                 (self.repo / ".crucible/disk-measure.json").unlink(missing_ok=True)
                 measured_paths = []
@@ -380,7 +380,7 @@ class UnifiedSourceBuildTest(Case):
     def test_no_separate_family_build_method_exists(self):
         self.assertFalse(hasattr(steps.Setup, "_family_build"), "steps.py must use one unified step_build")
 
-    def test_source_build_builds_server_and_family_plugin_for_all_seven_families(self):
+    def test_source_build_builds_server_and_family_plugin_for_all_families(self):
         import hashlib
         from dataclasses import replace
         from crucible_cli import sidecars
@@ -398,7 +398,7 @@ class UnifiedSourceBuildTest(Case):
                 return 200, len(data)
 
         with mock.patch.object(sidecars, "TRUNK", small_trunk):
-            for alias in ALL_SEVEN:
+            for alias in ALL_FAMILIES:
                 family = packs.CATALOG_BY_ALIAS[alias].family
                 with self.subTest(alias=alias), tempfile.TemporaryDirectory() as tmp:
                     repo = make_repo(Path(tmp).resolve())
@@ -412,9 +412,9 @@ class UnifiedSourceBuildTest(Case):
                     self.assertTrue((repo / "build/crucible").is_file())
                     self.assertTrue((repo / f"build/lib/libcrucible_{family}.so").is_file())
 
-    def test_makefile_defines_plugin_targets_for_all_seven_families(self):
+    def test_makefile_defines_plugin_targets_for_all_families(self):
         mk = (ROOT / "Makefile").read_text()
-        for alias in ALL_SEVEN:
+        for alias in ALL_FAMILIES:
             family = packs.CATALOG_BY_ALIAS[alias].family
             self.assertIn(family, mk)
         self.assertIn("build/lib/libcrucible_", mk)
@@ -501,7 +501,7 @@ class UnifiedSourceBuildTest(Case):
     def test_m4_install_sh_checks_conversation_cache_disk_for_all_paged_kv_families(self):
         import test_install_sh as ish
         env = ish.Env(self)
-        for alias in PAGED_FIVE:
+        for alias in PAGED_FAMILIES:
             with self.subTest(paged=alias):
                 r = env.install("--dry-run", "--model", alias, "--yes")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -609,6 +609,9 @@ class UnifiedSourceBuildTest(Case):
                     "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64},
                 },
             }))
+        elif alias == "hy4flash":
+            (ck / "config.json").write_bytes((ROOT / "tests/hy4flash/config.json").read_bytes())
+            (ck / "ngram_embedding.safetensors").write_bytes(b"x")
         elif alias == "muse-glimmer":
             (ck / "config.json").write_text(json.dumps({
                 "model_type": "muse_glimmer",
@@ -628,7 +631,7 @@ class UnifiedSourceBuildTest(Case):
             raise AssertionError(f"unknown alias {alias}")
         return ck
 
-    def test_real_crucible_binary_accepts_unified_flags_for_all_seven_families(self):
+    def test_real_crucible_binary_accepts_unified_flags_for_all_families(self):
         """Run real build/crucible serve on synthetic valid checkpoints so family detection and CLI validation run."""
         import subprocess
         crucible_bin = ROOT / "build/crucible"
@@ -636,7 +639,7 @@ class UnifiedSourceBuildTest(Case):
             self.skipTest("build/crucible not built")
         home = self.t / "home"
         home.mkdir(exist_ok=True)
-        for alias in ALL_SEVEN:
+        for alias in ALL_FAMILIES:
             with self.subTest(alias=alias):
                 ck = self._make_synthetic_checkpoint(self.t, alias)
                 s = self.build(model=alias)

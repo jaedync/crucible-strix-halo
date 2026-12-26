@@ -302,11 +302,12 @@ pub(in crate::cli) fn hy4flash_defaults(
         conversation_cache_mib: cache_mib, host_reserve_mib: reserve_mib,
     };
     // 1 × 1M, 4 × 256K, 8 × 128K and 16 × 64K all reserve the same independent token total.
-    // Only step down omitted settings. Never turn independent slots into a shared pool to make them fit.
+    // A fixed pool sets a floor on slots. Shrinking context cannot reduce its resident bytes.
+    let min_slots = arena.pooled.div_ceil(rec.ctx.max(1) as u64).max(1) as i64;
     while arena.layout(rec.streams, rec.ctx, reserve_mib, cache_mib, budget).plan().is_err() {
-        if streams.is_none() && rec.streams > 1 {
+        if streams.is_none() && rec.streams > min_slots {
             rec.streams -= 1;
-        } else if context.is_none() && rec.ctx > 16_384 {
+        } else if arena.pooled == 0 && context.is_none() && rec.ctx > 16_384 {
             rec.ctx /= 2;
         } else {
             break;
@@ -355,9 +356,11 @@ pub(in crate::cli) fn recommend_with_run(
         use memory_fit::hy4flash::{Arena, EXL3_DRAFT, RESERVE_MIB, VISION};
         let arena = moe.hy4flash.unwrap_or_else(|| {
             let draft = if ckpt.mtp_window > 0 { EXL3_DRAFT } else { 0 };
+            let vision = if run.vision { VISION } else { 0 };
+            // measure_hy4flash includes both selected payloads in weights_bytes.
             Arena {
-                text: ckpt.weights_bytes.saturating_sub(draft), draft,
-                vision: if run.vision { VISION } else { 0 }, head_screen: ckpt.head_screen_bytes != 0,
+                text: ckpt.weights_bytes.saturating_sub(draft + vision), draft, vision,
+                head_screen: ckpt.head_screen_bytes != 0,
                 ..Arena::default()
             }
         });

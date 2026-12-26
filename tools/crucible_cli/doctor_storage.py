@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import options, settings as settings_mod, state_root
+from . import options, settings as settings_mod, snapshots, state_root
 from .doctor_base import GB, _gb, _server_alive
 from .files import Sandbox
 
@@ -45,10 +45,7 @@ def hy4flash_pack(s):
             continue
         root = Path(folder)
         cfg = _small_object(root / "config.json", 1 << 20)
-        if (cfg.get("model_type") == "hy_v4_flash" and cfg.get("architectures") == ["HYV4FlashForConditionalGeneration"]
-                and isinstance(cfg.get("text_config"), dict) and isinstance(cfg.get("vision_config"), dict)
-                and any(key.startswith("dfly_") for key in cfg)
-                and not (root / "crucible_pack.json").is_file()):
+        if snapshots.hy4flash_schema(cfg) and not (root / "crucible_pack.json").is_file():
             return root, cfg
     return None
 
@@ -61,8 +58,8 @@ def _engram_files(root):
     if not isinstance(weights, dict) or len(weights) != 4:
         return []
     paths = []
-    for layer in (1, 11, 21, 31):
-        name = weights.get(f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight")
+    for key in snapshots.HY4FLASH_ENGRAM_KEYS:
+        name = weights.get(key)
         if not isinstance(name, str) or Path(name).name != name or not name.endswith(".safetensors") or "\x00" in name:
             return []
         paths.append(root / name if (root / name).is_file() else root / "external_engram" / name)

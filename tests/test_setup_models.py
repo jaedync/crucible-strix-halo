@@ -176,6 +176,37 @@ class SnapshotVerifyTest(Case):
         (snap / "config.json").write_text('{"model_type": "glm5_next"}')
         self.assertEqual(self.state(snap, "tokenizer.json"), "incomplete")
 
+    def test_hy4flash_requires_a_table_or_four_distinct_external_engram_shards(self):
+        snap = make_snapshot(self.t, "hy4flash")
+        self.assertEqual(self.state(snap), "ok")
+        table = snap / "ngram_embedding.safetensors"
+        table.write_bytes(b"")
+        self.assertEqual(self.state(snap, table.name), "incomplete")
+        weights = {f"model.layers.{n}.engram_layer.multi_head_embedding.embedding.weight": f"engram-{n}.safetensors"
+                   for n in (1, 11, 21, 31)}
+        manifest = snap / "external_engram.json"
+        manifest.write_text(json.dumps({"weight_map": weights}))
+        self.assertEqual(self.state(snap, "engram-1.safetensors"), "incomplete")
+        external = snap / "external_engram"
+        external.mkdir()
+        for shard in weights.values():
+            (external / shard).write_bytes(b"x")
+        self.assertEqual(self.state(snap), "ok")
+        # A broken manifest takes precedence even if a local table exists.
+        table.write_bytes(b"x")
+        weights[next(iter(weights))] = "engram-11.safetensors"
+        manifest.write_text(json.dumps({"weight_map": weights}))
+        self.assertEqual(self.state(snap, manifest.name), "incomplete")
+
+    def test_legacy_hy4_and_k4mc_do_not_need_hy4flash_engram(self):
+        snap = make_snapshot(self.t, "hy4flash-xylo")
+        (snap / "ngram_embedding.safetensors").write_bytes(b"")
+        (snap / "crucible_pack.json").write_text('{"format":"hy4-exl3-mc"}')
+        self.assertEqual(self.state(snap), "ok")
+        (snap / "crucible_pack.json").write_text("{}")
+        (snap / "config.json").write_text('{"model_type":"hy_v4_flash"}')
+        self.assertEqual(self.state(snap), "ok")
+
     def test_deepseek_needs_its_engram_table(self):
         snap = make_snapshot(self.t, "deepseek")
         for text in ('{"model_type": "deepseek_v41"}', '{"model_type": "deepseek_v41", "text_config": {"engram_layer_ids": [1]}}'):
