@@ -803,6 +803,8 @@ void TestMoe(const Device& gpu, int k) {
     // Expert 52 wins on only one input. Its last tile shares the launch
     // with paired tiles but must still use the front-order fallback.
     descriptors[52].down = Upload(mem, cpu.experts[52].down, 1);
+    // An active expert of the other width must use its own paired kernel.
+    descriptors[119].down = Upload(mem, Quant(rng, kMoeInter, kLatentMoe, k == 4 ? 5 : 4, 1.f / 1024, .125f));
     auto mixed = moe;
     mixed.experts = mem.Put(descriptors);
     mixed.uniform_k[2] = 0;

@@ -6,7 +6,6 @@
 #include "../../exl3/front_order.h"
 #include "../../exl3/kernels/exl3_gemm.h"
 #include "../../exl3/kernels/exl3_moe_window.h"
-#include "../../exl3/prefill_linear.h"
 #include "../../exl3/transform.h"
 #endif
 
@@ -358,27 +357,7 @@ __device__ __forceinline__ void Hy4FrontPrefill(Exl3GemmJob j, Exl3GemmItem it, 
   }
 }
 
-// A split owns a contiguous range of A tiles, but consecutive weight
-// columns still begin a full matrix row apart.
-struct Hy4SplitColumns {
-  int base, column_step;
-  __device__ int Extent(int tiles) const { return tiles; }
-  __device__ int Offset(int tile) const { return tile; }
-};
-
 inline constexpr int kHy4GemmRows = 64;
-template <int K>
-__global__ void __launch_bounds__(128) Hy4Exl3SplitPairKernel(Exl3GemmJob job) {
-  __shared__ uint32_t ws[kGemmWeightWords];
-  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
-  const int m0 = blockIdx.x * kHy4GemmRows, b0 = blockIdx.y * 8, split = blockIdx.z;
-  const int stride = job.I / 16;
-  job.I /= job.S;
-  job.x += size_t(split) * job.I * job.Xrows;
-  job.partial += size_t(split) * job.M * job.O;
-  const Hy4SplitColumns cols{(b0 + wave * 2) * stride + split * (job.I / 16), stride};
-  PrefillWideBody<K, kHy4GemmRows / 16, 2, true, false, false>(job, {0, 0, m0, b0}, ws, nullptr, cols);
-}
 template <int K>
 __global__ void __launch_bounds__(128) Hy4Exl3PrefillGemm(Exl3GemmJob job, int width) {
   __shared__ uint32_t ws[kGemmWeightWords];

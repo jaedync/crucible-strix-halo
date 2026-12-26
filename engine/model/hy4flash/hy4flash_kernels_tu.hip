@@ -51,12 +51,6 @@ void ProjectPacked(Hy4DeviceLinear w, int rows, Hy4LinearLayout layout, Hy4Linea
     const dim3 grid(w.out_dim / 64, (rows + kHy4GemmRows - 1) / kHy4GemmRows, layout.splits);
     Exl3GemmJob job{w.tiles, reinterpret_cast<const __half*>(s.xh), s.partial, nullptr,
                     w.in_dim, layout.y_pitch, rows, layout.splits, K, layout.x_pitch, w.front_s};
-    if constexpr (K == 6 || K == 8) {
-      if (!w.front_s && rows >= kHy4GemmRows) {
-        Hy4Exl3SplitPairKernel<K><<<dim3(grid.y, w.out_dim / 128, grid.z), 128, 0, stream>>>(job);
-        return;
-      }
-    }
     Hy4Exl3PrefillGemm<K><<<grid, 128, 0, stream>>>(job, w.out_dim);
   } else {
     const int splits = layout.splits;
