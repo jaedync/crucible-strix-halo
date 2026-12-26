@@ -37,7 +37,8 @@ class RetainedPrefix {
   std::array<size_t, 4> Fields() const { return {length_, committed_, window_start_, pending_}; }
   static bool FromFields(const std::array<size_t, 4>& fields, RetainedPrefix& out) {
     const auto [length, committed, window_start, pending] = fields;
-    if (committed > length || window_start > length || pending > length) return false;
+    // Truncate shortens the length and keeps pending, so pending can be larger than the rows that wait for replay.
+    if (window_start > committed || committed > length || length - committed > pending) return false;
     out.length_ = length, out.committed_ = committed, out.window_start_ = window_start, out.pending_ = pending;
     return true;
   }

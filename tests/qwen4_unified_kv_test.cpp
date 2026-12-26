@@ -13,6 +13,7 @@
 #include "../engine/serve/batch_serve_loop.h"
 #include "batch_mock_engine.h"
 
+#include "mock_qsa_kv_slab.h"
 #include "spill_test_helpers.h"
 
 #include <algorithm>
@@ -31,200 +32,6 @@
 using namespace crucible;
 
 namespace {
-
-#define CHECK(cond)                                                                              \
-  do {                                                                                           \
-    if (!(cond)) {                                                                               \
-      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                       \
-      std::abort();                                                                              \
-    }                                                                                            \
-  } while (0)
-
-std::vector<int32_t> MakeTokens(int32_t start, size_t count) {
-  std::vector<int32_t> out(count);
-  for (size_t i = 0; i < count; ++i) out[i] = start + static_cast<int32_t>(i);
-  return out;
-}
-
-// Deterministic in-memory mock GPU slab that validates GPU page encoding, ordering of
-// Synchronize() BEFORE FreeKvSegment(), OOM rollback, and byte-exact page copy/spill/reload.
-class MockQsaKvSlab final : public QsaKvSlabBackend {
- public:
-  MockQsaKvSlab(size_t page_bytes, size_t gdn_bytes, int slots)
-      : page_bytes_(page_bytes), gdn_bytes_(gdn_bytes), slot_gdn_(size_t(slots), std::vector<uint8_t>(gdn_bytes, 0)),
-        slot_bound_pages_(size_t(slots)) {}
-
-  void ConfigureDynamic(uint32_t pages_per_seg, uint32_t initial_segs, uint32_t max_segs, int max_slots) override {
-    pages_per_seg_ = pages_per_seg;
-    max_segs_ = max_segs;
-    max_slots_ = max_slots;
-    segments_.clear();
-    overflow_.assign(size_t(max_slots), std::vector<uint8_t>(page_bytes_, 0));
-    for (uint32_t s = 0; s < initial_segs; ++s) {
-      CHECK(TryAllocateKvSegment(s));
-    }
-  }
-
-  bool TryAllocateKvSegment(uint32_t seg_id) override {
-    if (fail_next_alloc_) {
-      fail_next_alloc_ = false;
-      return false;
-    }
-    if (seg_id >= max_segs_ || segments_.contains(seg_id)) return false;
-    segments_[seg_id] = std::vector<std::vector<uint8_t>>(pages_per_seg_, std::vector<uint8_t>(page_bytes_, 0));
-    ++alloc_calls;
-    return true;
-  }
-
-  void FreeKvSegment(uint32_t seg_id) override {
-    CHECK(synced_since_last_copy_);  // Phase 2C H3: MUST synchronize BEFORE hipFree!
-    CHECK(segments_.contains(seg_id));
-    segments_.erase(seg_id);
-    ++free_calls;
-  }
-
-  void BindSlotPages(int slot, std::span<const int32_t> pool_page_ids, bool attach_overflow) override {
-    slot_bound_pages_.at(size_t(slot)).assign(pool_page_ids.begin(), pool_page_ids.end());
-    if (attach_overflow) {
-      slot_bound_pages_.at(size_t(slot)).push_back(OverflowPageId(slot));
-    }
-    ++bind_calls;
-    bind_bytes += slot_bound_pages_.at(size_t(slot)).size() * sizeof(int32_t);
-    if (fail_next_bind_) {
-      fail_next_bind_ = false;
-      throw std::runtime_error("injected page upload failure");
-    }
-  }
-
-  void CopyPageRows(int32_t dst_pool_pid, int dst_slot, int32_t src_pool_pid, int src_slot, int count) override {
-    CHECK(count > 0 && dst_slot >= 0 && src_slot >= 0 && dst_slot + count <= int(kKvPageTokens) &&
-          src_slot + count <= int(kKvPageTokens));
-    auto& dst = PageBytesRef(dst_pool_pid);
-    const auto& src = PageBytesRef(src_pool_pid);
-    const size_t row_bytes = page_bytes_ / kKvPageTokens;
-    std::memcpy(dst.data() + size_t(dst_slot) * row_bytes, src.data() + size_t(src_slot) * row_bytes,
-                size_t(count) * row_bytes);
-    synced_since_last_copy_ = false;
-    ++copy_calls;
-  }
-
-  void CopyFromOverflow(int32_t dst_pool_pid, int slot, int count) override {
-    CHECK(count > 0 && count <= int(kKvPageTokens));
-    auto& dst = PageBytesRef(dst_pool_pid);
-    const auto& src = overflow_.at(size_t(slot));
-    const size_t row_bytes = page_bytes_ / kKvPageTokens;
-    std::memcpy(dst.data(), src.data(), size_t(count) * row_bytes);
-    synced_since_last_copy_ = false;
-    ++overflow_promote_calls;
-  }
-
-  void ExtractKvPage(int32_t pool_pid, uint8_t* dst_host) override {
-    const auto& src = PageBytesRef(pool_pid);
-    std::memcpy(dst_host, src.data(), page_bytes_);
-    ++extract_calls;
-  }
-
-  void RestoreKvPage(int32_t pool_pid, const uint8_t* src_host) override {
-    if (fail_second_restore && restore_calls == 1) throw std::runtime_error("page copy failed");
-    auto& dst = PageBytesRef(pool_pid);
-    std::memcpy(dst.data(), src_host, page_bytes_);
-    ++restore_calls;
-  }
-
-  bool SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) override {
-    if (refuse_next_save_gdn_) {
-      refuse_next_save_gdn_ = false;
-      return false;
-    }
-    const auto& g = slot_gdn_.at(size_t(slot));
-    last_save_target_byte = dst_host[0];
-    std::memcpy(dst_host, g.data(), gdn_bytes_);
-    ++save_gdn_calls;
-    return true;
-  }
-
-  void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) override {
-    if (fail_checkpoint_restore) throw std::runtime_error("checkpoint copy failed");
-    auto& g = slot_gdn_.at(size_t(slot));
-    std::memcpy(g.data(), src_host, gdn_bytes_);
-    ++restore_gdn_calls;
-  }
-
-  bool CopyRecurrentState(int dst_slot, int src_slot) override {
-    if (fail_state_copy) throw std::runtime_error("state copy failed");
-    if (refuse_state_copy) return false;
-    slot_gdn_.at(size_t(dst_slot)) = slot_gdn_.at(size_t(src_slot));
-    return true;
-  }
-
-  void Synchronize() override {
-    synced_since_last_copy_ = true;
-    ++sync_calls;
-  }
-
-  // Test helpers to stamp deterministic patterns into pages and recurrent state.
-  void WriteRow(int slot, size_t pos, uint8_t value) {
-    CHECK(page_bytes_ == kKvPageTokens);
-    const auto pid = BoundPages(slot).at(pos / kKvPageTokens);
-    auto& page = pid == OverflowPageId(slot) ? overflow_.at(size_t(slot)) : PageBytesRef(pid);
-    page[pos % kKvPageTokens] = value;
-  }
-  void StampPage(int32_t pool_pid, uint8_t tag) {
-    auto& p = PageBytesRef(pool_pid);
-    for (size_t i = 0; i < p.size(); ++i) p[i] = static_cast<uint8_t>((tag + i * 13) & 0xff);
-  }
-  void StampOverflow(int slot, uint8_t tag) {
-    auto& p = overflow_.at(size_t(slot));
-    for (size_t i = 0; i < p.size(); ++i) p[i] = static_cast<uint8_t>((tag + i * 7) & 0xff);
-  }
-  void StampGdn(int slot, uint8_t tag) {
-    auto& g = slot_gdn_.at(size_t(slot));
-    for (size_t i = 0; i < g.size(); ++i) g[i] = static_cast<uint8_t>((tag + i * 5) & 0xff);
-  }
-  const std::vector<uint8_t>& ReadPage(int32_t pool_pid) { return PageBytesRef(pool_pid); }
-  const std::vector<uint8_t>& ReadGdn(int slot) const { return slot_gdn_.at(size_t(slot)); }
-  const std::vector<int32_t>& BoundPages(int slot) const { return slot_bound_pages_.at(size_t(slot)); }
-
-  bool fail_next_alloc_ = false;
-  bool fail_second_restore = false, fail_checkpoint_restore = false;
-  bool fail_next_bind_ = false;
-  bool fail_state_copy = false, refuse_state_copy = false;
-  size_t bind_bytes = 0;
-  bool refuse_next_save_gdn_ = false;
-  int last_save_target_byte = -1;  // the first byte of the save target before the copy
-  bool synced_since_last_copy_ = true;
-  int alloc_calls = 0, free_calls = 0, bind_calls = 0, copy_calls = 0, overflow_promote_calls = 0;
-  int extract_calls = 0, restore_calls = 0, save_gdn_calls = 0, restore_gdn_calls = 0, sync_calls = 0;
-
- private:
-  int32_t OverflowPageId(int slot) const noexcept {
-    return int32_t((kQsaOverflowSegId << kQsaSegShift) | uint32_t(slot));
-  }
-
-  std::vector<uint8_t>& PageBytesRef(int32_t pool_pid) {
-    CHECK(pool_pid >= 0 && pages_per_seg_ > 0);
-    const uint32_t seg = uint32_t(pool_pid) / pages_per_seg_;
-    const uint32_t loc = uint32_t(pool_pid) % pages_per_seg_;
-    CHECK(segments_.contains(seg) && loc < pages_per_seg_);
-    return segments_.at(seg).at(loc);
-  }
-
-  size_t page_bytes_ = 0;
-  size_t gdn_bytes_ = 0;
-  uint32_t pages_per_seg_ = 0;
-  uint32_t max_segs_ = 0;
-  int max_slots_ = 0;
-  std::map<uint32_t, std::vector<std::vector<uint8_t>>> segments_;
-  std::vector<std::vector<uint8_t>> overflow_;
-  std::vector<std::vector<uint8_t>> slot_gdn_;
-  std::vector<std::vector<int32_t>> slot_bound_pages_;
-};
-
-void CheckBinding(const QsaUnifiedKvController& ctrl, const MockQsaKvSlab& slab, int slot) {
-  auto expected = ctrl.SlotPages(slot);
-  if (ctrl.SlotActive(slot)) expected.push_back(int32_t((kQsaOverflowSegId << kQsaSegShift) | uint32_t(slot)));
-  CHECK(slab.BoundPages(slot) == expected);
-}
 
 void TestUnchangedLongPageBindings() {
   MockQsaKvSlab slab(64, 0, 4);
@@ -503,6 +310,7 @@ void TestPrefixSharingAndTenantIsolation() {
   for (int i = 0; i < 20; ++i) prompt2.push_back(9000 + i);
   auto o2 = ctrl.OpenRequest(2, 1, 2, kLocalTenant, prompt2, {}, "auto");
   CHECK(o2.ok && o2.matched_tokens == 192);
+  ctrl.RestoreSlotRecurrentCheckpoint(1);
   CHECK(slab.ReadGdn(1) == expected_gdn);
   // First 3 physical pages MUST be shared zero-copy with slot 0!
   const auto p0 = ctrl.SlotPages(0);
@@ -599,6 +407,7 @@ void TestThermalSafeSsdSpillAndReload() {
     const auto reloaded = ctrl.SlotPages(0);
     CHECK(slab.ReadPage(reloaded[0]) == saved_p0);
     CHECK(slab.ReadPage(reloaded[1]) == saved_p1);
+    ctrl.RestoreSlotRecurrentCheckpoint(0);
     CHECK(slab.ReadGdn(0) == saved_gdn);
     ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
 
@@ -1467,6 +1276,7 @@ void TestH1H2CommitDrainsSpillingPagesAndIdleShrinkSpillsGdp() {
     const auto rel = ctrl.SlotPages(0);
     CHECK(slab.ReadPage(rel[0]) == saved_p0);
     CHECK(slab.ReadPage(rel[1]) == saved_p1);
+    ctrl.RestoreSlotRecurrentCheckpoint(0);
     CHECK(slab.ReadGdn(0) == saved_gdn);
     ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/false);
   }
@@ -2499,6 +2309,7 @@ static void TestRetryMissingCheckpointAtShutdown() {
     MockQsaKvSlab slab(8192, 256, 2);
     QsaUnifiedKvController ctrl(slab, opts);
     CHECK(ctrl.OpenRequest(3, 0, 3, kLocalTenant, ids, {}, "auto").matched_tokens == 128);
+    ctrl.RestoreSlotRecurrentCheckpoint(0);
     CHECK(slab.ReadGdn(0)[0] == 0x67);
     ctrl.ReleaseSlot(0, 128, false);
   }
@@ -2568,6 +2379,7 @@ static void TestRepeatedCheckpointCharge() {
     CHECK(ctrl.CheckpointStoreSizeForTest() == 1 && ctrl.CachedBytes() == 96);
   }
   CHECK(ctrl.OpenRequest(7, 0, 7, kLocalTenant, MakeTokens(10, 65), {}, "auto").matched_tokens == 64);
+  ctrl.RestoreSlotRecurrentCheckpoint(0);
   CHECK(slab.ReadGdn(0)[0] == 6);
   ctrl.ReleaseSlot(0, 64, false);
   CHECK(ctrl.CachedBytes() == 0);
@@ -2625,6 +2437,7 @@ static bool OpenTraceSlot(QsaUnifiedKvController& ctrl, MockQsaKvSlab& slab, Tra
   for (size_t pos = 0; pos < result.matched_tokens; ++pos) {
     CHECK(slab.ReadPage(slab.BoundPages(i)[pos / 64])[pos % 64] == uint8_t(s.ids[pos]));
   }
+  ctrl.RestoreSlotRecurrentCheckpoint(i);
   if (result.matched_tokens) CHECK(slab.ReadGdn(i)[0] == uint8_t(s.ids[result.matched_tokens - 1]));
   for (size_t pos = result.matched_tokens; pos < s.ids.size(); ++pos) {
     slab.WriteRow(i, pos, uint8_t(s.ids[pos]));
@@ -2828,8 +2641,11 @@ static void TestRestoreFailureRollsBack() {
     bool threw = false;
     try {
       ctrl.OpenRequest(1, 0, 1, kLocalTenant, ids, {}, "auto");
+      CHECK(!page);
+      ctrl.RestoreSlotRecurrentCheckpoint(0);
     } catch (const std::runtime_error&) {
       threw = true;
+      if (!page) ctrl.ReleaseSlot(0, 0, /*keep_in_cache=*/true);  // the caller gives up the slot after a failed load
     }
     CHECK(threw && !ctrl.SlotActive(0) && slab.BoundPages(0).empty());
     CHECK(ctrl.CheckpointStoreSizeForTest() == ctrl.Pool().GdpCheckpointCount());
@@ -3240,6 +3056,7 @@ static void TestFullCheckpointStoreReusesEvictedBuffers() {
     const auto hit = ctrl.OpenRequest(uint64_t(10 + page), 0, uint64_t(10 + page), kLocalTenant, query, {}, "auto",
                                       size_t(page) * kKvPageTokens);
     CHECK(hit.ok && hit.matched_tokens == size_t(page) * kKvPageTokens);
+    ctrl.RestoreSlotRecurrentCheckpoint(0);
     CHECK(slab.ReadGdn(0) == saved[size_t(page) - 1]);
     ctrl.ReleaseSlot(0, hit.matched_tokens, /*keep_in_cache=*/true);
   }

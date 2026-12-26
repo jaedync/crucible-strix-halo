@@ -150,6 +150,7 @@
     "build/tests/qwen4_dense_test": 10.56,
     "build/tests/qwen4_dflash2_test": 71.33,
     "build/tests/qwen4_front6_test": 8.81,
+    "build/tests/qwen4_kv_lifecycle_test": 29.4,
     "build/tests/qwen4_loader_test": 131.02,
     "build/tests/qwen4_math_test": 2.61,
     "build/tests/qwen4_moe_sg_stage_test": 4.49,

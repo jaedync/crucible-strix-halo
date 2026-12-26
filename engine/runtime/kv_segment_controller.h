@@ -25,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -393,8 +394,9 @@ class KvSegmentController {
     const auto id = pool_.RetiringSegmentId();
     if (!id.has_value()) return false;
     storage_.Synchronize();  // The device can still read the segment.
-    if (!pool_.FinalizeShrinkTailSegment(*id)) return false;
+    // The pool drops the segment last: after a failed free both sides still have it, and the next call tries again.
     storage_.FreeSegment(*id);
+    if (!pool_.FinalizeShrinkTailSegment(*id)) throw std::logic_error("retired KV segment still has pages");
     last_shrink_s_ = NoteResize();
     return true;
   }
@@ -410,13 +412,19 @@ class KvSegmentController {
     // Without a disk no write completes, so a cold page must never enter Spilling.
     const auto shrink = pool_.BeginShrinkTailSegment(clk, allow_spill_cold && spill_store_ != nullptr, reason);
     if (!shrink.started) return false;
-    // Read the evicted pages before a relocation can overwrite them.
-    WriteEvictedPages(clk);
-    for (const auto& move : shrink.relocations) {
-      storage_.CopyRelocatedPage(move.dst_page_id, move.src_page_id, int(move.rows));
+    // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
+    // are disjoint: a spill reads the retiring segment, and a move writes outside it.
+    try {
+      for (const auto& move : shrink.relocations) {
+        storage_.CopyRelocatedPage(move.dst_page_id, move.src_page_id, int(move.rows));
+      }
+      if (!shrink.relocations.empty()) storage_.RebindSequences(pool_, shrink.remapped_seq_ids);
+    } catch (...) {
+      ReturnEnqueuedSpills(pool_);
+      checkpoints_.ReclaimEvicted(pool_);
+      throw;
     }
-    if (!shrink.relocations.empty()) storage_.RebindSequences(pool_, shrink.remapped_seq_ids);
-    checkpoints_.ReclaimEvicted(pool_);
+    WriteEvictedPages(clk);
     return shrink.ready_to_finalize && TryFinalizeRetiringSegment();
   }
   // #297: releases tail segments on demand, down to target_segments or the segments that active pages need.
@@ -495,7 +503,6 @@ class KvSegmentController {
       ++out.evicted;
       const size_t enqueued = WriteEvictedPages(clk);
       out.enqueued += enqueued;
-      checkpoints_.ReclaimEvicted(pool_);
       if (stop_when_refused && enqueued == 0 && ev.spill_decision != SpillDecision::Enqueue) break;
     }
     return out;
@@ -672,11 +679,17 @@ class KvSegmentController {
   auto SpillWriter(PoolClock clk) {
     return KvSpillWriter{pool_, *spill_store_, clk, storage_, checkpoints_.Grid(), &checkpoints_.Upgraded()};
   }
+  // Queues the evicted pages for the disk, then drops their checkpoints from the host, also when a write fails.
   size_t WriteEvictedPages(PoolClock clk) {
     const auto evicted = pool_.DrainEnqueuedSpills();
-    if (!spill_store_) return 0;
-    for (const auto& item : evicted) SpillWriter(clk).Evicted(item);
-    return evicted.size();
+    try {
+      if (spill_store_) SpillWriter(clk).EvictedAll(evicted);
+    } catch (...) {
+      checkpoints_.ReclaimEvicted(pool_);
+      throw;
+    }
+    checkpoints_.ReclaimEvicted(pool_);
+    return spill_store_ ? evicted.size() : 0;
   }
 
   void AppendPagesJson(std::ostream& out, const KvTelemetryFormatOptions& format) const {
