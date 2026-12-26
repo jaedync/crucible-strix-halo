@@ -149,7 +149,7 @@ The first 16,384 IDs use a Q4 draft head. Each remaining band of 32 IDs contribu
 The draft ranks each band with the previous committed row. It can use coarse scores for this ranking only.
 It scores the selected ID with the target weights.
 
-For eligible greedy or min-p requests, a Q4 screen bounds all target scores at widths one through eight.
+For eligible greedy, DRY-guarded, constrained, or min-p requests, a Q4 screen bounds all target scores at widths one through 32.
 Each bound includes the residual norm times the hidden norm and a rounding allowance.
 A set of exact scores gives a lower bound on the maximum. The verifier keeps ties and nonfinite bounds.
 It skips an ID only if its upper bound falls below that lower bound plus the sampling margin.

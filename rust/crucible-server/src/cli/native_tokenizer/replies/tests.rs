@@ -108,3 +108,87 @@ fn each_family_with_reply_marks_has_remember_output() {
     assert!(nemochonk_has("remember_output"));
     assert!(muse("has").has("remember_output"));
 }
+
+#[test]
+fn nemochonk_thinking_off_appends_empty_think_pair_for_generation_only() {
+    use crate::api::{validate_request, ValidateOptions};
+    use crucible_chat::nemochonk::{self, Segment, END_THINK, THINK};
+
+    let mut off_opts = ValidateOptions::new("nano");
+    off_opts.call_form = Some("nemochonk".into());
+    off_opts.default_thinking = false;
+    off_opts.vocab = 262_144;
+
+    // 1. --default-thinking off: appends [THINK][/THINK] on generation prompt, omits on history probe.
+    let body = Value::Dict(crate::dict! {"messages" => vec![user("Copy this verbatim.")]});
+    let req_off = validate_request(&body, "chat", &off_opts).unwrap();
+    assert!(!req_off.enable_thinking);
+    assert_eq!(req_off.effort_word.as_deref(), Some("low"));
+    let replies = memory();
+    let gen_segs = NativeTokenizer::nemochonk_segments(&replies, &req_off, true, None).unwrap();
+    assert!(nemochonk::render(&gen_segs).ends_with("[/INST][THINK][/THINK]"), "{}", nemochonk::render(&gen_segs));
+    assert_eq!(&gen_segs[gen_segs.len() - 3..], &[Segment::Control(4), Segment::Control(THINK), Segment::Control(END_THINK)]);
+    let hist_segs = NativeTokenizer::nemochonk_segments(&replies, &req_off, false, None).unwrap();
+    assert_eq!(hist_segs.last(), Some(&Segment::Control(4)));
+
+    // 2. Explicit reasoning_effort: "low" keeps thinking enabled (no empty [THINK][/THINK]).
+    let low_body = Value::Dict(crate::dict! {
+        "messages" => vec![user("Solve carefully.")],
+        "reasoning_effort" => "low",
+    });
+    let req_low = validate_request(&low_body, "chat", &off_opts).unwrap();
+    assert!(req_low.enable_thinking);
+    assert_eq!(req_low.effort_word.as_deref(), Some("low"));
+    let low_segs = NativeTokenizer::nemochonk_segments(&replies, &req_low, true, None).unwrap();
+    assert_eq!(low_segs.last(), Some(&Segment::Control(4)));
+    assert!(nemochonk::render(&low_segs).contains(r#"{"reasoning_effort": "low"}"#));
+
+    // 3. Explicit enable_thinking: false overrides --default-thinking on.
+    let mut on_opts = off_opts.clone();
+    on_opts.default_thinking = true;
+    let explicit_off = Value::Dict(crate::dict! {
+        "messages" => vec![user("Answer directly.")],
+        "enable_thinking" => false,
+    });
+    let req_explicit_off = validate_request(&explicit_off, "chat", &on_opts).unwrap();
+    assert!(!req_explicit_off.enable_thinking);
+    let off_segs = NativeTokenizer::nemochonk_segments(&replies, &req_explicit_off, true, None).unwrap();
+    assert_eq!(&off_segs[off_segs.len() - 3..], &[Segment::Control(4), Segment::Control(THINK), Segment::Control(END_THINK)]);
+
+    // 4. After [/TOOL_RESULTS] (token 8) with thinking off: appends [THINK][/THINK].
+    let mut tool_req = req_off.clone();
+    let call = Value::Dict(crate::dict! {
+        "id" => "call00001",
+        "type" => "function",
+        "function" => crate::dict! {"name" => "ping", "arguments" => "{}"},
+    });
+    tool_req.messages = vec![
+        user("Run ping"),
+        Value::Dict(crate::dict! {"role" => "assistant", "content" => "", "tool_calls" => vec![call]}),
+        Value::Dict(crate::dict! {"role" => "tool", "tool_call_id" => "call00001", "content" => "ok"}),
+    ];
+    let tool_segs = NativeTokenizer::nemochonk_segments(&replies, &tool_req, true, None).unwrap();
+    assert_eq!(&tool_segs[tool_segs.len() - 3..], &[Segment::Control(8), Segment::Control(THINK), Segment::Control(END_THINK)]);
+
+    // 5. Two-turn prefix cache check: cache_prefix_tokens strips [THINK][/THINK] so Turn 2 matches Turn 1 prefix.
+    let encode_bytes = |segs: &[Segment]| -> Vec<i64> {
+        let mut ids = vec![];
+        for s in segs {
+            match s {
+                Segment::Control(id) => ids.push(i64::from(*id)),
+                Segment::Text(t) => ids.extend(t.bytes().map(|b| 1000 + i64::from(b))),
+            }
+        }
+        ids
+    };
+    let turn1_ids = encode_bytes(&gen_segs);
+    let cache_cut = nemochonk_cache_prefix_tokens(&turn1_ids) as usize;
+    assert_eq!(cache_cut, turn1_ids.len() - 2);
+    let mut turn2_req = req_off.clone();
+    turn2_req.messages.push(Value::Dict(crate::dict! {"role" => "assistant", "content" => "Verbatim text."}));
+    turn2_req.messages.push(user("Follow up."));
+    let turn2_segs = NativeTokenizer::nemochonk_segments(&replies, &turn2_req, true, None).unwrap();
+    let turn2_ids = encode_bytes(&turn2_segs);
+    assert_eq!(&turn2_ids[..cache_cut], &turn1_ids[..cache_cut]);
+    assert_eq!(&turn2_ids[turn2_ids.len() - 3..], &[4, i64::from(THINK), i64::from(END_THINK)]);
+}

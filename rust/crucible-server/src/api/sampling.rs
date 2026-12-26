@@ -8,7 +8,13 @@ fn is_control(key: &str) -> bool {
         || BUDGET_FIELDS.contains(&key)
         || matches!(
             key,
-            "seed" | "repeat_penalty" | "enable_thinking" | "think" | "reasoning_effort" | "chat_template_kwargs"
+            "seed"
+                | "repeat_penalty"
+                | "ignore_eos"
+                | "enable_thinking"
+                | "think"
+                | "reasoning_effort"
+                | "chat_template_kwargs"
         )
         || matches!(key, "output_sampling" | "tool_sampling" | "think_moe_top_k" | "think_moe_alpha_norm")
 }

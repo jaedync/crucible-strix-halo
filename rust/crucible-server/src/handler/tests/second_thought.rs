@@ -280,12 +280,12 @@ fn a_tool_marker_in_a_closed_thought_does_not_open_the_tool_phase() {
     config.model.arch = "nemochonk".into();
     let engine = Shared::new(config, Arc::new(SystemClock), Arc::new(CaptureSink::default()));
     let prompt = [1, 3, 4];
-    for thinking in [true, false] {
+    for effort in ["high", "low"] {
         let mut options = crate::api::ValidateOptions::new("nano");
         options.vocab = 262_144;
         options.call_form = Some("nemochonk".into());
         let body = json(&format!(
-            r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":32,"enable_thinking":{thinking},"output_sampling":{{"temperature":1}},"tool_sampling":{{"temperature":0}}}}"#
+            r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":32,"reasoning_effort":"{effort}","output_sampling":{{"temperature":1}},"tool_sampling":{{"temperature":0}}}}"#
         ));
         let request = crate::api::validate_request(&body, "chat", &options).map_err(|e| e.message).unwrap();
         let follow = crate::handler::continuation_request(&request, 8, &prompt, Some(false));
@@ -298,7 +298,7 @@ fn a_tool_marker_in_a_closed_thought_does_not_open_the_tool_phase() {
         ] {
             let ids = [&prompt[..], &output[..]].concat();
             let job = build_job(&engine, &ids, &follow, &SubmitOptions::new()).unwrap();
-            assert_eq!(job.payload.contains_key("in_tool_call"), in_tool, "thinking={thinking} {output:?}");
+            assert_eq!(job.payload.contains_key("in_tool_call"), in_tool, "effort={effort} {output:?}");
         }
     }
 }

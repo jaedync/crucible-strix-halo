@@ -83,7 +83,16 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
       const int n=std::min(limit,map.count-i);
       AttentionView view{rows+i,map.context};
       if (sparse) {
-        index_scores<6, AttentionView, kDraft><<<dim3((map.context+63)/64,n),128>>>(a->queries+i,nullptr,a->scores,view);
+        if constexpr (!kDraft) {
+          if (!exact) {
+            HIP_OK((k::dsa_decode_fast::LaunchFastIndexScoresF16Batch<AttentionView, false>(
+                a->queries+i,a->scores,view,n,nullptr)));
+          } else {
+            index_scores<6, AttentionView, kDraft><<<dim3((map.context+63)/64,n),128>>>(a->queries+i,nullptr,a->scores,view);
+          }
+        } else {
+          index_scores<6, AttentionView, kDraft><<<dim3((map.context+63)/64,n),128>>>(a->queries+i,nullptr,a->scores,view);
+        }
         HIP_OK(k::launch_dsa_select_fast(a->scores,a->ids,view,n,count,a->retained,sizeof(a->retained),nullptr));
       }
       if constexpr (!kDraft) {

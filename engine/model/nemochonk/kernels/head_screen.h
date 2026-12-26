@@ -83,10 +83,12 @@ __global__ void Pack(g64::Matrix src,Table* dst,int first) {
   ee=ww=0;
   for (auto p:partial) { ee+=p.x; ww+=p.y; }
   // Let E=W-Q. Each decoded integer times a BF16 scale is exact in
-  // FP32. Both score trees have fewer than 32 roundings per leaf. The
-  // error of each dot is bounded by gamma(32)*||x||*||W|| (or ||Q||).
-  // Norm reductions have fewer than 128 roundings per leaf. gamma(128)
-  // is below 8e-6. Inflate both factors and use ||Q|| <= ||W||+||E||.
+  // FP32. The wide residual reader already rounded x to BF16, so both
+  // scalar LowDot (<32 roundings per leaf) and CoarseWmma (4 sequential
+  // 16-wide FP32 WMMAs per 64-element group plus 48 group FMAs, at most
+  // 67 roundings per leaf) satisfy error <= gamma(67)*||x||*||Q|| with
+  // gamma(67) <= 4.0e-6. Norm reductions have fewer than 128 roundings
+  // per leaf (gamma(128) < 8e-6). Inflate both factors and use ||Q|| <= ||W||+||E||.
   dst->radius[id]=1.0005f*sqrtf(ee)+0.0005f*sqrtf(ww);
 }
 inline hipError_t Build(g64::Matrix hi,g64::Matrix lo,Table* table) {

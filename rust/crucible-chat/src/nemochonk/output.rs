@@ -21,6 +21,7 @@ enum State {
 pub struct Parser {
     state: State,
     parse_tools: bool,
+    ignore_eos: bool,
     /// The open call group as the model wrote it, with the control spellings. A group that fails goes back to the
     /// client from here.
     held: String,
@@ -160,6 +161,7 @@ impl Parser {
         Self {
             state: State::Answer,
             parse_tools,
+            ignore_eos: false,
             held: String::new(),
             held_tokens: 0,
             body: 0,
@@ -174,6 +176,10 @@ impl Parser {
 
     pub fn with_forms(self, forms: CallForms) -> Self {
         Self { forms, ..self }
+    }
+
+    pub fn with_ignore_eos(self, ignore_eos: bool) -> Self {
+        Self { ignore_eos, ..self }
     }
 
     pub fn stopped(&self) -> bool {
@@ -280,6 +286,9 @@ impl Parser {
         }
         let text = before_control(id, raw);
         let mut delta = self.text(text);
+        if id == EOS && self.ignore_eos {
+            return delta;
+        }
         match (self.state, id) {
             (State::Done, _) => {}
             (State::Call, _) => self.call_control(id, &raw[text.len()..], &mut delta),
@@ -353,6 +362,7 @@ impl Parser {
             // The text of an open thought stays in take_held.
             self.state = State::Done;
         } else if !self.stopped() {
+            self.ignore_eos = false;
             self.feed(EOS, "");
         }
         match self.error {

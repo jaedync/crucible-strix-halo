@@ -43,24 +43,47 @@ int main() {
     assert(ResolveRowPolicy(row,5,3)==regular[row-1]);
     assert(ResolveRowPolicy(row,6,4)==quality[row-1]);
   }
-  // The h6_ng8 packs (head K6; layer-0 routed K2, 2.5, 3, 3.5 or 4) take the quality table.
-  for (int expertK : {2, 25, 3, 35, 4, 5, 6}) {
-    for (int row=1;row<=16;++row) assert(ResolveRowPolicy(row,6,expertK)==tuned);
-    for (int row=1;row<=16;++row) assert(ResolveRowPolicy(row,8,expertK)==tuned);
+  // Every tuned head width (headK in {4, 5, 6, 8}) across every loadable expertK and rows 1..kPackedRows
+  // takes the tuned policy: covers turboderp 3.17 (h4/K3), 3.65 (h5/K3.5), 4.17 (h5/K4), 3.05 (h5/K3),
+  // 4.08/4.05/h6_ng8 (h6/K2..K6), ProCreations 4.5/5.05/6.05 (h8/K4..K6), and C=16 packed verify R=17..32.
+  for (int headK : {4, 5, 6, 8}) {
+    for (int expertK : {2, 25, 3, 35, 4, 5, 6, 7, 8}) {
+      for (int row = 1; row <= kPackedRows; ++row) {
+        assert(ResolveRowPolicy(row, headK, expertK) == tuned);
+      }
+    }
   }
-  assert(ResolveRowPolicy(8,4,3)==base);
-  assert(ResolveRowPolicy(0,5,3)==base);
-  // Packed verify passes (9..16 rows) run the same policy; no table above.
-  for (int row=9;row<=16;++row) {
-    assert(ResolveRowPolicy(row,5,3)==tuned);
-    assert(ResolveRowPolicy(row,6,4)==tuned);
+  // Unsupported headK, unsupported expertK, and out-of-range row counts fall back to base.
+  for (int badHeadK : {0, 1, 2, 3, 7, 9}) {
+    assert(ResolveRowPolicy(1, badHeadK, 3) == base);
+    assert(ResolveRowPolicy(8, badHeadK, 4) == base);
+    assert(ResolveRowPolicy(32, badHeadK, 4) == base);
   }
-  assert(ResolveRowPolicy(17,5,3)==base);
+  for (int badExpertK : {0, 1, 9, 15, 45}) {
+    for (int headK : {4, 5, 6, 8}) {
+      assert(ResolveRowPolicy(8, headK, badExpertK) == base);
+    }
+  }
+  for (int badRow : {-1, 0, kPackedRows + 1, 64}) {
+    for (int headK : {4, 5, 6, 8}) {
+      assert(ResolveRowPolicy(badRow, headK, 4) == base);
+    }
+  }
+  // CRUCIBLE_TUNE_ROWS=0 disables the table across all packed rows 1..kPackedRows.
+  setenv("CRUCIBLE_TUNE_ROWS", "0", 1);
+  for (int row = 1; row <= kPackedRows; ++row) {
+    assert(ResolveRowPolicy(row, 5, 4) == base);
+    assert(ResolveRowPolicy(row, 4, 3) == base);
+    assert(ResolveRowPolicy(row, 8, 5) == base);
+  }
+  Clear();
   setenv("CRUCIBLE_LOOKAHEAD","0",1); setenv("CRUCIBLE_LOOKAHEAD_MIB","12",1);
   setenv("CRUCIBLE_FUSE","1",1); setenv("CRUCIBLE_STATIC_CACHE","0",1);
   setenv("CRUCIBLE_STATE_CACHE","6",1);
   assert(ResolveRowPolicy(8,5,3)==(RowPolicy{1,0,6,0,12}));
   assert(ResolveRowPolicy(8,4,3)==(RowPolicy{1,0,6,0,12}));
+  assert(ResolveRowPolicy(32,8,4)==(RowPolicy{1,0,6,0,12}));
+  assert(ResolveRowPolicy(1,0,0)==(RowPolicy{1,0,6,0,12}));
   Clear(); setenv("CRUCIBLE_LOOKAHEAD","2",1);
   assert(ResolveRowPolicy(8,5,3)==(RowPolicy{3,4,4,2,24}));
   assert(ResolveRowPolicy(7,5,3)==(RowPolicy{3,4,4,2,24}));

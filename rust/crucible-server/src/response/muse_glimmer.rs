@@ -7,7 +7,10 @@ use crucible_chat::muse_glimmer::{MuseGlimmerStreamParser, EOM_TOKEN, UNTERMINAT
 
 impl CompletionResponse {
     pub(super) fn muse_glimmer_token(&mut self, wire: &mut Wire, token: i64, raw: &str) -> Res<()> {
-        let (reasoning, text) = self.muse_glimmer_feed(u32::try_from(token).ok(), raw);
+        let id = u32::try_from(token)
+            .ok()
+            .filter(|&id| !(self.request.ignore_eos && crucible_chat::muse_glimmer::STOP_TOKEN_IDS.contains(&id)));
+        let (reasoning, text) = self.muse_glimmer_feed(id, raw);
         let mut id = Some(token);
         if !reasoning.is_empty() {
             self.reasoning_tokens += 1;

@@ -220,15 +220,69 @@ __global__ void __launch_bounds__(Waves*32) SlotKernel(ExpertTable table,const i
   Routes<1,Waves,Depth,Cache>(table,ids[slot],&slot,1,x,y,folds);
 }
 
+// Bit-exact 6-route sparse W2 group for hot back-queue tiles (span > 4).
+// Splits the 256-row wave output into two 128-row LDS reductions (48 KiB LDS)
+// so 16 waves stay spill-free on gfx1151 and execute the exact 32-chain tree of m=1.
+constexpr int kWideRoutes=6;
+
+template<int Waves,int Depth,int Cache>
+__device__ __forceinline__ void GroupWide(ExpertTable table,int expert,const int* slots,int count,
+                                          const float* x,float* y,float* folds) {
+  static_assert(Waves==16);
+  const int wave=__builtin_amdgcn_readfirstlane(threadIdx.x/32);
+  const int lane=threadIdx.x&31, line=blockIdx.x;
+  const int first=w2::FirstPhase(line);
+  const Source source{StreamRsrc(reinterpret_cast<const uint32_t*>(table[kIndex+expert]),w2::kBytes),
+                      StreamRsrc(reinterpret_cast<const uint32_t*>(table[kIndex+kExperts+expert]),2*w2::kScaleCodes),line,first,
+                      (line*w2::kLineRows+lane*8)/w2::kPhaseRows-first};
+  const float* src[kWideRoutes];
+#pragma unroll
+  for (int r=0;r<kWideRoutes;++r) src[r]=x+size_t(slots[min(r,count-1)])*w2::kIn;
+  auto* own=reinterpret_cast<Float4*>(folds)+wave*kWideRoutes*32+lane;
+  Float4 hi_half[kWideRoutes];
+#pragma unroll
+  for (int h=0;h<2;++h) {
+    Sums<kWideRoutes> sum;
+    Chain<kWideRoutes,Depth,Cache>(source,src,wave+h*Waves,sum);
+#pragma unroll
+    for (int r=0;r<kWideRoutes;++r) {
+      const Float4 lo{sum[r][0],sum[r][1],sum[r][2],sum[r][3]};
+      const Float4 hi{sum[r][4],sum[r][5],sum[r][6],sum[r][7]};
+      own[r*32]=h ? own[r*32]+lo : lo;
+      hi_half[r]=h ? hi_half[r]+hi : hi;
+    }
+  }
+  auto reduce_half=[&](int half_off) {
+    __syncthreads();
+    for (int i=threadIdx.x;i<count*128;i+=Waves*32) {
+      float v[Waves];
+#pragma unroll
+      for (int w=0;w<Waves;++w) v[w]=folds[w*(kWideRoutes*128)+i];
+#pragma unroll
+      for (int d=Waves/2;d;d/=2)
+#pragma unroll
+        for (int w=0;w<d;++w) v[w]+=v[w+d];
+      const int r=i/128, elem=i%128;
+      const int row_in_line=(elem/4)*8+half_off+(elem%4);
+      y[size_t(slots[r])*w2::kOut+w2::Row(line*w2::kLineRows+row_in_line)]=v[0];
+    }
+    __syncthreads();
+  };
+  reduce_half(0);
+#pragma unroll
+  for (int r=0;r<kWideRoutes;++r) own[r*32]=hi_half[r];
+  reduce_half(4);
+}
+
 // GroupRoutes<true> packs groups of at most four routes from the front of the
 // queue and larger groups from the back. When MaxSpan > 0, back-queue tiles
-// wider than MaxSpan are left for the WMMA DecodeW2Wide kernel.
-template<int Waves,int Depth,int Cache,int MaxSpan=0>
+// wider than MaxSpan are left for the bit-exact WideQueueKernel.
+template<int Waves,int Depth,int Cache,int MaxSpan>
 __device__ __forceinline__ void Queue(ExpertTable table,const Tile* tiles,const int* perm,int slots,int groups,
                                       const float* x,float* y,float* folds) {
   // One call site for both ends. A second copy would double the code.
 #pragma nounroll
-  for (int back=0;back<2;++back)
+  for (int back=0;back<(MaxSpan==4 ? 1 : 2);++back)
 #pragma nounroll
     for (int i=blockIdx.y;i<slots;i+=groups) {
       const Tile tile=tiles[back ? slots-1-i : i];
@@ -240,11 +294,32 @@ __device__ __forceinline__ void Queue(ExpertTable table,const Tile* tiles,const 
     }
 }
 
-template<int Waves,int Depth,int Cache,int MaxSpan=0>
+template<int Waves,int Depth,int Cache,int MaxSpan>
 __global__ void __launch_bounds__(Waves*32) QueueKernel(ExpertTable table,const Tile* tiles,const int* perm,int slots,
                                                         const float* x,float* y) {
   __shared__ __attribute__((aligned(16))) float folds[kFolds<kRoutes,Waves>];
   Queue<Waves,Depth,Cache,MaxSpan>(table,tiles,perm,slots,gridDim.y,x,y,folds);
+}
+
+constexpr int kWideSparseDepth=2;
+
+template<int Waves,int Depth,int Cache>
+__global__ void __launch_bounds__(Waves*32) WideQueueKernel(ExpertTable table,const Tile* tiles,const int* perm,int slots,
+                                                            const float* x,float* y) {
+  __shared__ __attribute__((aligned(16))) float folds[kWideRoutes*Waves*128];
+  for (int i=blockIdx.y;i<slots;i+=gridDim.y) {
+    const Tile tile=tiles[slots-1-i];
+    if (tile.span<=4) break;
+    if (unsigned(tile.expert)>=kExperts) {
+      Clear(perm+tile.first,tile.span,y);
+      continue;
+    }
+#pragma nounroll
+    for (int j=0;j<tile.span;j+=kWideRoutes) {
+      const int count=min(kWideRoutes,tile.span-j);
+      GroupWide<Waves,Depth,Cache>(table,tile.expert,perm+tile.first+j,count,x,y,folds);
+    }
+  }
 }
 
 // x and y keep the route order. Prepare x with mx=true.
@@ -259,6 +334,14 @@ inline hipError_t DecodeGrouped(ExpertTable table,const Tile* tiles,const int* p
                                 const float* x,float* y,hipStream_t stream) {
   if (!table || !tiles || !perm || slots<1 || slots>32*linear::kTop || !x || !y) return hipErrorInvalidValue;
   QueueKernel<kSparseWaves,kSparseDepth,kSparseCache,MaxSpan><<<dim3(w2::kLines,Groups(slots)),kSparseThreads,0,stream>>>(table,tiles,perm,slots,x,y);
+  return hipGetLastError();
+}
+inline hipError_t DecodeGroupedWide(ExpertTable table,const Tile* tiles,const int* perm,int slots,
+                                    const float* x,float* y,hipStream_t stream) {
+  if (!table || !tiles || !perm || slots<1 || slots>32*linear::kTop || !x || !y) return hipErrorInvalidValue;
+  const int wide=slots/5;
+  if (!wide) return hipSuccess;
+  WideQueueKernel<kSparseWaves,kWideSparseDepth,kSparseCache><<<dim3(w2::kLines,wide),kSparseThreads,0,stream>>>(table,tiles,perm,slots,x,y);
   return hipGetLastError();
 }
 

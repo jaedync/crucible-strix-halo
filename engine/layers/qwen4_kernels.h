@@ -3626,94 +3626,105 @@ __global__ void __launch_bounds__(128) Bf16HuffmanSharedDownCombineKernel(
 // LaunchFp8MoeSharedDownCombineView is defined in qwen4_moe_dyn.h (included at end of file).
 
 // ---- Split-4 FP16 MoE Router GEMV ([257, 2048], 129 blocks vs 33 in DenseGemvKernel) -----------
+// For R > 4 (R_MAX == 8), one workgroup per two output rows loads W once via LoadNT and loops over
+// 8-row slices of x, avoiding redundant non-temporal weight reads (4x at R = 32) with bitwise identical
+// FP32 accumulation to R = 1..4.
 template <int R_MAX>
 __global__ void __launch_bounds__(256) F16RouterSplit4Kernel(const __half* __restrict__ W, int O,
                                                              const float* __restrict__ x, int ldx,
                                                              float* __restrict__ y, int ldy, int R) {
   static_assert(kHidden == 2048);
   constexpr bool kExact = (R_MAX <= 4);
-  // Consecutive blocks process the same weights for different eight-row slices.
-  if constexpr (!kExact) {
-    const int first = int(blockIdx.x) * R_MAX;
-    x += size_t(first) * ldx;
-    y += size_t(first) * ldy;
-    R = min(R_MAX, R - first);
-  }
   __shared__ union {
     uint4 xs[R_MAX][256];
     float partial[2][4][R_MAX];
   } smem;
 
-  if constexpr (kExact) {
-#pragma unroll
-    for (int r = 0; r < R_MAX; ++r) smem.xs[r][threadIdx.x] = Float8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
-  } else {
-    for (int r = 0; r < R; ++r) smem.xs[r][threadIdx.x] = Float8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
-  }
-  __syncthreads();
-
   const int wave = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row_in_blk = wave >> 2;  // 0..1
   const int q_id = wave & 3;         // 0..3 (512 elems each)
-  const int o = (kExact ? blockIdx.x : blockIdx.y) * 2 + row_in_blk;
+  const int o = int(blockIdx.x) * 2 + row_in_blk;
   const bool active = (o < O);
+  const int k_base = q_id * 512;
 
-  float acc[R_MAX];
-#pragma unroll
-  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
-
+  uint4 w0{}, w1{};
   if (active) {
-    const int k_base = q_id * 512;
     const __half* w_row = W + (size_t)o * kHidden + k_base + lane * 8;
-    const uint4 w0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
-    const uint4 w1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
-    auto accum_f16 = [&](const uint4 w4, int local_k) {
-      const __half* wh = reinterpret_cast<const __half*>(&w4);
-      float wf[8];
+    w0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+    w1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+  }
+
+  for (int first = 0; first < (kExact ? 1 : R); first += R_MAX) {
+    if constexpr (!kExact) {
+      if (first > 0) __syncthreads();
+    }
+    const int n_rows = kExact ? R_MAX : min(R_MAX, R - first);
+    const float* x_chunk = x + size_t(first) * ldx;
+    float* y_chunk = y + size_t(first) * ldy;
+
+    if constexpr (kExact) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) wf[i] = __half2float(wh[i]);
+      for (int r = 0; r < R_MAX; ++r)
+        smem.xs[r][threadIdx.x] = Float8ToHalfU4(x_chunk + (size_t)r * ldx + threadIdx.x * 8);
+    } else {
+      for (int r = 0; r < n_rows; ++r)
+        smem.xs[r][threadIdx.x] = Float8ToHalfU4(x_chunk + (size_t)r * ldx + threadIdx.x * 8);
+    }
+    __syncthreads();
+
+    float acc[R_MAX];
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+    if (active) {
+      auto accum_f16 = [&](const uint4 w4, int local_k) {
+        const __half* wh = reinterpret_cast<const __half*>(&w4);
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wf[i] = __half2float(wh[i]);
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          if constexpr (!kExact) {
+            if (r >= n_rows) break;
+          }
+          const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
+          const __half* xh = reinterpret_cast<const __half*>(&x4);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], __half2float(xh[i]), acc[r]);
+        }
+      };
+      accum_f16(w0, k_base);
+      accum_f16(w1, k_base + 256);
 #pragma unroll
       for (int r = 0; r < R_MAX; ++r) {
         if constexpr (!kExact) {
-          if (r >= R) break;
+          if (r >= n_rows) break;
         }
-        const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
-        const __half* xh = reinterpret_cast<const __half*>(&x4);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], __half2float(xh[i]), acc[r]);
+        acc[r] = WaveSum(acc[r]);
       }
-    };
-    accum_f16(w0, k_base);
-    accum_f16(w1, k_base + 256);
-#pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
-      }
-      acc[r] = WaveSum(acc[r]);
     }
-  }
-  __syncthreads();
-  if (active && lane == 0) {
+    __syncthreads();
+    if (active && lane == 0) {
 #pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= n_rows) break;
+        }
+        smem.partial[row_in_blk][q_id][r] = acc[r];
       }
-      smem.partial[row_in_blk][q_id][r] = acc[r];
     }
-  }
-  __syncthreads();
-  if (active && q_id == 0 && lane == 0) {
+    __syncthreads();
+    if (active && q_id == 0 && lane == 0) {
 #pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= n_rows) break;
+        }
+        const float v = (smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
+                        (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r]);
+        y_chunk[(size_t)r * ldy + o] = v;
       }
-      const float v = (smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
-                      (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r]);
-      y[(size_t)r * ldy + o] = v;
     }
   }
 }
@@ -3726,7 +3737,7 @@ inline void LaunchF16RouterSplit4(const __half* W, int O, const float* x, int ld
   else if (R == 2) F16RouterSplit4Kernel<2><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else if (R == 3) F16RouterSplit4Kernel<3><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else if (R == 4) F16RouterSplit4Kernel<4><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
-  else F16RouterSplit4Kernel<8><<<dim3((R + 7) / 8, blocks), 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else F16RouterSplit4Kernel<8><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
 }
 
 #endif  // !defined(MODULAR_SKIP_SHARED_GLOBALS)

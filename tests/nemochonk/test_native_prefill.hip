@@ -3,6 +3,7 @@
 #include "huffman_fixture.h"
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/kernels/native_prefill.h"
+#include "../../engine/model/nemochonk/kernels/native_huffman_brief.h"
 #include "../../engine/model/nemochonk/weights.h"
 
 #include <algorithm>
@@ -379,10 +380,106 @@ void CheckNativeMixtureDownQ8() {
   std::printf("PASS Q8_G64 panel Mixture down_proj (768x3072) ProjectGate bitwise rows=128..513\n");
 }
 
+template <unsigned K>
+void CheckHuffmanBriefShape(int n, bool force_raw) {
+  namespace nhb = crucible::nemochonk::kernels::native_huffman_brief;
+  constexpr int kMaxRows = 64;
+  const auto weights = huffman_fixture::Weights(n, int(K), force_raw);
+  crucible::nemochonk::LosslessMatrix hm;
+  hm.Load(weights);
+  const auto x_host = MakeInputs(kMaxRows, int(K), uint32_t(n * 29 + K));
+  Buffer<float> dx(x_host);
+  Buffer<uint16_t> dw(weights), dx_bf16(size_t(kMaxRows) * K);
+  NK_CHECK(nhb::PackRowMajorBf16(dx.ptr, dx_bf16.ptr, size_t(kMaxRows) * K));
+
+  // FP64 CPU reference for BF16 inputs and lossless BF16 weights.
+  std::vector<float> ref_f(size_t(kMaxRows) * n), ref_r(size_t(kMaxRows) * n);
+  std::vector<uint16_t> ref_b(size_t(kMaxRows) * n);
+  for (int r = 0; r < kMaxRows; ++r) {
+    for (int c = 0; c < n; ++c) {
+      double acc = 0.0;
+      for (unsigned j = 0; j < K; ++j) {
+        acc += double(x_host[size_t(r) * K + j]) * double(format::Expand(weights[size_t(c) * K + j]));
+      }
+      ref_f[size_t(r) * n + c] = float(acc);
+      ref_b[size_t(r) * n + c] = format::Bfloat(float(acc));
+      ref_r[size_t(r) * n + c] = format::Expand(ref_b[size_t(r) * n + c]);
+    }
+  }
+
+  Buffer<float> out_f(size_t(kMaxRows + 8) * n), out_r(size_t(kMaxRows + 8) * n);
+  Buffer<uint16_t> out_b(size_t(kMaxRows + 8) * n);
+  for (int rows : {1, 7, 8, 9, 13, 16, 17, 31, 32, 33, 44, 64}) {
+    Poison(out_f);
+    Poison(out_r);
+    Poison(out_b);
+    NK_CHECK((nhb::ProjectBf16Input<K, native_tile::Out::kFloat>(hm.view, dx_bf16.ptr, out_f.ptr, rows, n)));
+    NK_CHECK((nhb::ProjectBf16Input<K, native_tile::Out::kRounded>(hm.view, dx_bf16.ptr, out_r.ptr, rows, n)));
+    NK_CHECK((nhb::ProjectBf16Input<K, native_tile::Out::kBf16>(hm.view, dx_bf16.ptr, out_b.ptr, rows, n)));
+    NK_CHECK(hipDeviceSynchronize());
+    const auto gf = out_f.Get(), gr = out_r.Get();
+    const auto gb = out_b.Get();
+    for (size_t i = 0; i < size_t(rows) * n; ++i) {
+      const float tol = std::max(1e-4f, std::abs(ref_f[i]) * 2e-3f);
+      assert(std::abs(gf[i] - ref_f[i]) <= tol);
+      assert(gr[i] == format::Expand(gb[i]));
+      assert(std::abs(gr[i] - ref_r[i]) <= std::max(1e-3f, std::abs(ref_r[i]) * 2e-2f));
+    }
+    const auto* fb = reinterpret_cast<const uint8_t*>(gf.data());
+    for (size_t i = size_t(rows) * n * sizeof(float); i < gf.size() * sizeof(float); ++i) assert(fb[i] == 0xa5);
+  }
+  std::printf("PASS HuffmanBrief<K=%u> n=%d raw=%d (kFloat/kRounded/kBf16 rows=1..64)\n", K, n, int(force_raw));
+}
+
+void CheckHuffmanBrief() {
+  namespace nhb = crucible::nemochonk::kernels::native_huffman_brief;
+  CheckHuffmanBriefShape<3072>(4, false);
+  CheckHuffmanBriefShape<3072>(24, false);
+  CheckHuffmanBriefShape<3072>(72, false);
+  CheckHuffmanBriefShape<3072>(128, true);
+  CheckHuffmanBriefShape<3072>(768, true);
+  CheckHuffmanBriefShape<1536>(3072, true);
+  CheckHuffmanBriefShape<768>(3072, true);
+
+  // Verify UnpackPanelToRowMajorBf16<768> bitwise parity with PackRowMajorBf16.
+  constexpr int rows = 44, K = 768;
+  Buffer<float> dx(MakeInputs(rows, K, 44768u));
+  Buffer<uint16_t> panel(size_t(g64::PanelRows(rows)) * K), ref_rm(size_t(rows) * K);
+  Buffer<uint16_t> got_rm(size_t(rows + 8) * K);
+  NK_CHECK(g64::PackInput<K>(dx.ptr, panel.ptr, rows));
+  NK_CHECK(nhb::PackRowMajorBf16(dx.ptr, ref_rm.ptr, size_t(rows) * K));
+  Poison(got_rm);
+  NK_CHECK(nhb::UnpackPanelToRowMajorBf16<K>(panel.ptr, got_rm.ptr, rows));
+  CheckBitwiseWithCanary(got_rm, ref_rm.Get(), size_t(rows) * K, "UnpackPanelToRowMajorBf16");
+
+  // Verify non-zero y_stride and col_offset (stacked logits 24+72 -> stride 96).
+  const auto wd = huffman_fixture::Weights(24, 3072, false);
+  const auto wb = huffman_fixture::Weights(72, 3072, false);
+  crucible::nemochonk::LosslessMatrix hd, hb;
+  hd.Load(wd);
+  hb.Load(wb);
+  Buffer<float> dx3(MakeInputs(13, 3072, 9613u));
+  Buffer<uint16_t> dx3_b(size_t(13) * 3072);
+  NK_CHECK(nhb::PackRowMajorBf16(dx3.ptr, dx3_b.ptr, size_t(13) * 3072));
+  Buffer<float> stacked(size_t(13 + 4) * 96), part_d(size_t(13) * 24), part_b(size_t(13) * 72);
+  Poison(stacked);
+  NK_CHECK((nhb::ProjectBf16Input<3072, native_tile::Out::kRounded>(hd.view, dx3_b.ptr, part_d.ptr, 13, 24)));
+  NK_CHECK((nhb::ProjectBf16Input<3072, native_tile::Out::kRounded>(hb.view, dx3_b.ptr, part_b.ptr, 13, 72)));
+  NK_CHECK((nhb::ProjectBf16Input<3072, native_tile::Out::kRounded>(hd.view, dx3_b.ptr, stacked.ptr, 13, 24, 96, 0)));
+  NK_CHECK((nhb::ProjectBf16Input<3072, native_tile::Out::kRounded>(hb.view, dx3_b.ptr, stacked.ptr, 13, 72, 96, 24)));
+  const auto hs = stacked.Get(), hpd = part_d.Get(), hpb = part_b.Get();
+  for (int r = 0; r < 13; ++r) {
+    for (int c = 0; c < 24; ++c) assert(hs[size_t(r) * 96 + c] == hpd[size_t(r) * 24 + c]);
+    for (int c = 0; c < 72; ++c) assert(hs[size_t(r) * 96 + 24 + c] == hpb[size_t(r) * 72 + c]);
+  }
+  std::printf("PASS HuffmanBrief UnpackPanelToRowMajorBf16 & stacked y_stride/col_offset\n");
+}
+
 }  // namespace
 
 int main() {
   CheckHuffmanSpecialBits();
+  CheckHuffmanBrief();
   CheckNativeMixtureDownQ8();
   // All NemoChonk MXFP8 shapes (unstriped & striped K=4096).
   for (auto [n, k, striped] : {std::tuple{256, 3072, false}, std::tuple{512, 3072, false},

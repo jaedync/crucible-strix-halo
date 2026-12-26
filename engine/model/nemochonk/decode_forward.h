@@ -175,9 +175,7 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
     if (w.shared.w2.sidecar) {
       if (m==1) gpu::ProjectTrunkUp(*w.shared.w2.sidecar,shared,a_->update,a_->mixture,{w.up.q8,a_->routed});
       else sidecar_.WithProjection(w.shared.w2.sidecar,shared,a_->update,m,[&] {
-        if (m>=9 && w.up.q8.bits==8)
-          HIP_OK(kernels::g64::Project<true>(w.up.q8,a_->mixture,a_->routed,m,true,false));
-        else gpu::ProjectPair<Bits>(nullptr,{},a_->mixture,{w.up.q8,a_->routed},m);
+        gpu::ProjectPair<Bits>(nullptr,{},a_->mixture,{w.up.q8,a_->routed},m);
       });
       gpu::FinishWide<true>(a_->update,a_->routed,m,finish);
       HIP_OK(hipGetLastError());

@@ -20,7 +20,8 @@ The three mechanisms change what a model writes. For a comparison with another e
 | Family | Answer room | Repeat penalty | Loop guard |
 | --- | --- | --- | --- |
 | Qwen 4, Flash-Next, DeepSeek V4.1 | yes | yes | yes |
-| GLM-5.3, Mistral 5 Nano (they always think) | yes | yes, in the first thought of a reply | yes, in each thought |
+| Mistral 5 Nano (when thinking is on) | yes | yes, in the first thought of a reply | yes, in each thought |
+| GLM-5.3 (always opens `<think>`) | yes | yes | yes |
 | Inkling 2, Muse Glimmer | no | no | no |
 
 - The three mechanisms apply to `/v1/chat/completions`, `/v1/responses` and `/v1/messages`.
@@ -72,7 +73,7 @@ A request with `max_tokens` of `N + 1` or less then gets a thinking limit of 1 t
 `--min-thinking-tokens N` (default 256) serves a request with thinking off when `M - room(M)` is below `N`.
 With `auto`, that is a `max_tokens` of 340 or less. The rule applies only when all of these are true:
 
-- The family can turn its thinking off. GLM-5.3 and Mistral 5 Nano always think.
+- The family can turn its thinking off. GLM-5.3 always opens `<think>`. Mistral 5 Nano closes thinking with an empty `[THINK][/THINK]` pair when thinking is off.
 - The request has no thinking budget.
 - The request did not ask for thinking itself. A true `enable_thinking`, an effort, or an active `thinking` object is a request for thinking.
   With a fixed `--thinking-answer-room N`, this condition does not apply.

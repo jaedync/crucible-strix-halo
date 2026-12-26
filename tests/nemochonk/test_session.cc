@@ -7143,4 +7143,115 @@ int main(int argc,char** argv) {
     }
     std::puts("NemoChonk DRY and grammar screen certification test passed");
   }
+  {
+    // Mid-pass grid checkpoint fusion: warm multi-turn crossing a 64-token page grid runs ONE prefill span
+    // instead of splitting into [cursor..grid) + [grid..end), while capturing bit-exact grid GDP state.
+    struct MidPassSpyMock final : HotPathPagedMock {
+      std::vector<int> span_lengths;
+      std::vector<int> mid_rows;
+      int active_mid_row = 0;
+      uint32_t saved_mid_state = 0;
+      int saved_mid_end = 0;
+      bool saved_mid_valid = false;
+      int mid_extracts = 0;
+
+      bool SupportsMidPassCheckpoint() const override { return true; }
+      void SetMidPassCheckpointRow(int row) override { active_mid_row = row > 0 ? row : 0; }
+      void Prefill(std::span<const int> ids, int pos, int rows, bool mtp) override {
+        span_lengths.push_back(int(ids.size()));
+        mid_rows.push_back(active_mid_row);
+        auto& b = banks[selected];
+        assert(b.end == pos);
+        saved_mid_valid = false;
+        if (active_mid_row > 0 && active_mid_row < int(ids.size())) {
+          b.Prefill(ids.first(size_t(active_mid_row)), pos, 0, mtp);
+          saved_mid_state = b.state;
+          saved_mid_end = b.end;
+          saved_mid_valid = true;
+          b.Prefill(ids.subspan(size_t(active_mid_row)), pos + active_mid_row, rows, mtp);
+        } else {
+          b.Prefill(ids, pos, rows, mtp);
+        }
+      }
+      void ExtractMidPassCheckpoint(int slot, uint8_t* dst) override {
+        assert(slot == selected && saved_mid_valid && dst != nullptr);
+        std::memcpy(dst, &saved_mid_state, sizeof(saved_mid_state));
+        std::memcpy(dst + 4, &saved_mid_end, sizeof(saved_mid_end));
+        saved_mid_valid = false;
+        ++mid_extracts;
+      }
+    };
+
+    MidPassSpyMock m_fused;
+    HotPathPagedMock m_ref;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 64;
+    NemoSession s_fused(m_fused, 2048, true, 256, true, 2, {}, opts);
+    NemoSession s_ref(m_ref, 2048, true, 256, true, 2, {}, opts);
+
+    // Turn 1: prime off-grid prefix of 208 tokens (3*64 + 16).
+    OpenRequest t1;
+    t1.ids.resize(208);
+    std::iota(t1.ids.begin(), t1.ids.end(), 100);
+    t1.max_tokens = 1;
+    t1.default_stop = false;
+    const auto out1_f = RunTurn(s_fused, 1, t1);
+    const auto out1_r = RunTurn(s_ref, 1, t1);
+    assert(out1_f == out1_r);
+    // Turn 1 itself fused its trailing grid (192) into a single 208-token pass!
+    assert(m_fused.span_lengths.size() == 1 && m_fused.span_lengths[0] == 208);
+    assert(m_fused.mid_rows[0] == 192 && m_fused.mid_extracts == 1);
+
+    // Turn 2: warm append of 400 tokens (208 -> 608; grid = 576, cut = 368, tail = 32, within mock PassRows=512).
+    m_fused.span_lengths.clear();
+    m_fused.mid_rows.clear();
+    m_fused.mid_extracts = 0;
+    OpenRequest t2 = t1;
+    t2.ids.resize(608);
+    std::iota(t2.ids.begin() + 208, t2.ids.end(), 5000);
+    int cached_f = 0, cached_r = 0;
+    const auto out2_f = RunTurn(s_fused, 2, t2, &cached_f);
+    const auto out2_r = RunTurn(s_ref, 2, t2, &cached_r);
+    assert(cached_f == 208 && cached_r == 208);
+    assert(out2_f == out2_r);
+    assert(m_fused.span_lengths.size() == 1 && m_fused.span_lengths[0] == 400);
+    assert(m_fused.mid_rows[0] == 368 && m_fused.mid_extracts == 1);
+
+    // Turn 3: branch right after grid=576 -> must hit the fused grid checkpoint at 576 with identical state!
+    OpenRequest t3 = t2;
+    t3.ids[576] = 99999;
+    int cached3_f = 0, cached3_r = 0;
+    const auto out3_f = RunTurn(s_fused, 3, t3, &cached3_f);
+    const auto out3_r = RunTurn(s_ref, 3, t3, &cached3_r);
+    assert(cached3_f == 576 && cached3_r == 576);
+    assert(out3_f == out3_r);
+    assert(m_fused.banks[m_fused.selected].state == m_ref.banks[m_ref.selected].state);
+
+    // Turn 4 (H1 regression): restore 248 tokens, append 16 tokens to reach 264 across grid=256,
+    // then branch at 256 and confirm saved bank, anchor, and output match an explicit split.
+    OpenRequest s1;
+    s1.ids.resize(248);
+    std::iota(s1.ids.begin(), s1.ids.end(), 8000);
+    s1.max_tokens = 1;
+    s1.default_stop = false;
+    assert(RunTurn(s_fused, 4, s1) == RunTurn(s_ref, 4, s1));
+    m_fused.span_lengths.clear();
+    m_fused.mid_rows.clear();
+    m_fused.mid_extracts = 0;
+    OpenRequest s2 = s1;
+    s2.ids.resize(264);
+    std::iota(s2.ids.begin() + 248, s2.ids.end(), 9000);
+    int cs_f = 0, cs_r = 0;
+    assert(RunTurn(s_fused, 5, s2, &cs_f) == RunTurn(s_ref, 5, s2, &cs_r));
+    assert(cs_f == 248 && cs_r == 248);
+    assert(m_fused.span_lengths.size() == 1 && m_fused.span_lengths[0] == 16);
+    assert(m_fused.mid_rows[0] == 8 && m_fused.mid_extracts == 1);
+    OpenRequest s3 = s2;
+    s3.ids[256] = 77777;
+    int cb_f = 0, cb_r = 0;
+    assert(RunTurn(s_fused, 6, s3, &cb_f) == RunTurn(s_ref, 6, s3, &cb_r));
+    assert(cb_f == 256 && cb_r == 256);
+    assert(m_fused.banks[m_fused.selected].state == m_ref.banks[m_ref.selected].state);
+    std::puts("NemoChonk mid-pass grid checkpoint fusion test passed");
+  }
 }

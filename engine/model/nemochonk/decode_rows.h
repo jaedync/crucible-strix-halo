@@ -65,6 +65,27 @@ inline void DecodeAttention(AttentionScratch* a,CacheRows cache,const float* q,c
   HIP_OK(hipGetLastError());
   // A null ID array means [0,context). Keep the same causal mask,
   // nonempty splits and merge tree as the separate attention kernels.
+  if constexpr (!Draft) {
+    // Match Cache::Attend and AttendBatch (LaunchFastMqaDecode) across the 2048 -> 2049 boundary.
+    using k::dsa_decode_fast::FastMqaDecodeKernel;
+    using k::dsa_decode_fast::FastPartial;
+    auto* partials=reinterpret_cast<FastPartial*>(a->partials);
+    const int splits=std::max(1,std::min(k::dsa_decode_fast::kFixedSplits,(context+7)/8));
+    const dim3 grid(splits,rows);
+    if (cache.batch) {
+      AttentionView view{cache.batch,context};
+      FastMqaDecodeKernel<AttentionView><<<grid,512>>>(q,nullptr,nullptr,out,view,context,splits,partials);
+    } else {
+      k::DsaBatch batch{rows,context,cache.first.pos,cache.first.page_ids,cache.first.kv_segs,cache.first.idx_segs};
+      FastMqaDecodeKernel<k::DsaBatch><<<grid,512>>>(q,static_cast<const k::DsaKvRow*>(cache.first.kv),ids,out,
+                                                     batch,context,splits,partials);
+    }
+    HIP_OK(hipGetLastError());
+    if (splits>1) merge<PrepareMx><<<rows*16,256>>>(partials,out,nullptr,splits);
+    else HIP_OK(k::PrepareInput(out,out,rows*4096,true,nullptr));
+    HIP_OK(hipGetLastError());
+    return;
+  }
   using Row=std::conditional_t<Draft,k::DsaDraftRow,k::DsaKvRow>;
   auto* partials=reinterpret_cast<Partial*>(a->partials);
   const int splits=std::max(1,std::min(AttentionScratch::kSplits,(context+7)/8));

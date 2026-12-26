@@ -1166,31 +1166,179 @@ void benchmark(hipStream_t stream) {
   }
 }
 
+struct TestRowView {
+  void* kv;
+  nk::DsaIndexPage* pages;
+  void* const* kv_segs;
+  nk::DsaIndexPage* const* idx_segs;
+  const int32_t* page_ids;
+  int pos;
+};
+struct TestBatchView {
+  const TestRowView* rows;
+  int context;
+  __device__ int visible(int r) const { return rows[r].pos + 1; }
+};
+
 void fast_decode_test(hipStream_t stream) {
+  // M2: invalid launch argument checks matching dsa.h guards.
+  {
+    nk::DsaBatch b1{1, 64, 0, nullptr, nullptr, nullptr};
+    nk::DsaIndexQuery dummy_iq{};
+    nk::DsaIndexPage dummy_pg{};
+    nk::DsaKvRow dummy_kv{};
+    float dummy_f = 0.0f;
+    int dummy_id = 0;
+    alignas(16) uint8_t dummy_ws[32]{};
+    check(nk::dsa_decode_fast::LaunchFastIndexScoresF16<false>(nullptr, &dummy_pg, &dummy_f, b1, stream) ==
+              hipErrorInvalidValue,
+          "fast index null query");
+    check(nk::dsa_decode_fast::LaunchFastIndexScoresF16<false>(&dummy_iq, nullptr, &dummy_f, b1, stream) ==
+              hipErrorInvalidValue,
+          "fast index null pages");
+    check(nk::dsa_decode_fast::LaunchFastIndexScoresF16<false>(&dummy_iq, &dummy_pg, nullptr, b1, stream) ==
+              hipErrorInvalidValue,
+          "fast index null scores");
+    check(nk::dsa_decode_fast::LaunchFastIndexScoresF16<false>(nullptr, nullptr, nullptr, {0, 0, -1}, stream) ==
+              hipSuccess,
+          "fast index empty batch");
+    check(nk::dsa_decode_fast::LaunchFastMqaDecode(&dummy_f, &dummy_kv, &dummy_id, &dummy_f, b1, 2, 16, dummy_ws,
+                                                   1 << 20, stream) == hipErrorInvalidValue,
+          "fast mqa queries mismatch");
+    check(nk::dsa_decode_fast::LaunchFastMqaDecode(&dummy_f, &dummy_kv, &dummy_id, &dummy_f, b1, 1, 2049, dummy_ws,
+                                                   1 << 20, stream) == hipErrorInvalidValue,
+          "fast mqa oversize count");
+    check(nk::dsa_decode_fast::LaunchFastMqaDecode(&dummy_f, &dummy_kv, &dummy_id, &dummy_f, b1, 1, 16, nullptr,
+                                                   1 << 20, stream) == hipErrorInvalidValue,
+          "fast mqa null workspace with splits>1");
+    check(nk::dsa_decode_fast::LaunchFastMqaDecode(&dummy_f, &dummy_kv, &dummy_id, &dummy_f, b1, 1, 16, dummy_ws + 4,
+                                                   1 << 20, stream) == hipErrorInvalidValue,
+          "fast mqa unaligned workspace");
+    check(nk::dsa_decode_fast::LaunchFastMqaDecode(&dummy_f, &dummy_kv, &dummy_id, &dummy_f, b1, 1, 16, dummy_ws, 16,
+                                                   stream) == hipErrorInvalidValue,
+          "fast mqa undersized workspace");
+    check(nk::dsa_decode_fast::LaunchFastMqaDecode(&dummy_f, &dummy_kv, nullptr, &dummy_f, b1, 1, 8, nullptr, 0,
+                                                   stream) == hipErrorInvalidValue,
+          "fast mqa null ids for DsaBatch");
+    check(nk::dsa_decode_fast::LaunchFastIndexScoresF16Batch<TestBatchView, false>(&dummy_iq, &dummy_f, {nullptr, 64},
+                                                                                   1, stream) == hipErrorInvalidValue,
+          "fast batch index null rows");
+  }
+
+  // H4a width-invariance repro: pos=128 with V at {0, 8, 128} = {+2^24, -2^24, +1}.
+  // Queries=1, 2, and 8 must produce bit-identical row 0 output equal to 1/129.
+  {
+    constexpr int ctx = 136;
+    std::vector<nk::DsaKvRow> host_kv(ctx);
+    for (auto& r : host_kv) {
+      std::memset(r.k, 0, sizeof(r.k));
+      std::memset(r.v, 0, sizeof(r.v));
+      for (float& sc : r.scale) sc = 1.0f;
+    }
+    // E4M3FN 0x78 = +256, 0xf8 = -256.
+    host_kv[0].v[0] = 0x78;
+    host_kv[0].scale[2] = 65536.0f;   // +256 * 2^16 = +2^24
+    host_kv[8].v[0] = 0xf8;
+    host_kv[8].scale[2] = 65536.0f;   // -256 * 2^16 = -2^24
+    host_kv[128].v[0] = 0x78;
+    host_kv[128].scale[2] = 1.0f / 256.0f;  // +256 * 2^-8 = +1
+    Buffer<nk::DsaKvRow> dev_kv(host_kv);
+    std::vector<float> zero_q(8 * 4096, 0.0f);
+    Buffer<float> dev_q(zero_q);
+    Buffer<uint8_t> ws(nk::dsa_workspace_bytes(8, 64));
+    std::vector<float> row0_q1;
+    for (int queries : {1, 2, 8}) {
+      const int c = 128 + queries;
+      std::vector<int> hids(size_t(queries) * c);
+      for (int r = 0; r < queries; ++r) std::iota(hids.begin() + size_t(r) * c, hids.begin() + size_t(r + 1) * c, 0);
+      Buffer<int> dids(hids);
+      Buffer<float> out(size_t(queries) * 4096);
+      nk::DsaBatch b{queries, c, 128, nullptr, nullptr, nullptr};
+      HIP_DSA(nk::dsa_decode_fast::LaunchFastMqaDecode(
+          dev_q.data, dev_kv.data, dids.data, out.data, b, queries, c, ws.data, ws.bytes(), stream));
+      const auto h = out.read(stream);
+      check(std::isfinite(h[0]) && std::fabs(h[0] - (1.0f / 129.0f)) < 1e-6f, "H4a MQA cancellation value");
+      if (queries == 1) row0_q1.assign(h.begin(), h.begin() + 4096);
+      else check(std::memcmp(row0_q1.data(), h.data(), 4096 * sizeof(float)) == 0,
+                 "H4a MQA width-invariant row 0 bitwise match");
+    }
+  }
+
+  // M1 tie-breaking check: identical keys yield identical finite scores and exact [0..k-1] selection.
+  {
+    constexpr int ctx = 2100, qn = 3, k = nk::kDsaTopK;
+    std::vector<nk::DsaIndexPage> host_pg((ctx + 63) / 64);
+    for (auto& pg : host_pg) {
+      for (int s = 0; s < 64; ++s) {
+        std::memset(pg.k[s], 0x38, 128);  // E4M3FN +1.0
+        pg.scale[s] = 1.0f;
+      }
+    }
+    std::vector<nk::DsaIndexQuery> host_iq(qn);
+    for (auto& q : host_iq) {
+      for (int h = 0; h < 4; ++h) {
+        std::memset(q.q[h], 0x38, 128);
+        q.weight[h] = 0.25f;
+      }
+    }
+    Buffer<nk::DsaIndexPage> dev_pg(host_pg);
+    Buffer<nk::DsaIndexQuery> dev_iq(host_iq);
+    nk::DsaBatch batch{qn, ctx, ctx - qn, nullptr, nullptr, nullptr};
+    Buffer<float> ref_sc(size_t(qn) * ctx), fast_sc(size_t(qn) * ctx);
+    Buffer<int> ref_id(size_t(qn) * k), fast_id(size_t(qn) * k);
+    HIP_DSA((nk::launch_dsa_index_scores<6, false>(dev_iq.data, dev_pg.data, ref_sc.data, batch, stream)));
+    HIP_DSA((nk::dsa_decode_fast::LaunchFastIndexScoresF16<false>(dev_iq.data, dev_pg.data, fast_sc.data, batch, stream)));
+    HIP_DSA(nk::launch_dsa_select(ref_sc.data, ref_id.data, batch, k, stream));
+    HIP_DSA(nk::launch_dsa_select(fast_sc.data, fast_id.data, batch, k, stream));
+    check(ref_id.read(stream) == fast_id.read(stream), "M1 tied scores select identical ascending IDs");
+  }
+
   std::mt19937 rng(918273);
   auto fp8 = [&] { return uint8_t((rng() % 126) + ((rng() & 1) << 7)); };
   for (int context : {2071, 4129}) {
     const int pages = (context + 63) / 64;
+    // Split pages across two segments to verify segment boundary resolution in both fast kernels.
+    const int seg0_pages = pages / 2;
+    const int seg1_pages = pages - seg0_pages;
+    std::vector<nk::DsaIndexPage> host_pg0(seg0_pages), host_pg1(seg1_pages);
     std::vector<nk::DsaIndexPage> host_pages(pages);
-    for (auto& pg : host_pages) {
+    for (int p = 0; p < pages; ++p) {
+      auto& pg = host_pages[p];
       for (int s = 0; s < 64; ++s) {
         for (int j = 0; j < 128; ++j) pg.k[s][j] = fp8();
         pg.scale[s] = 0.05f + 0.01f * float(rng() % 20);
       }
+      if (p < seg0_pages) host_pg0[p] = pg;
+      else host_pg1[p - seg0_pages] = pg;
     }
+    std::vector<nk::DsaKvRow> host_kv0(size_t(seg0_pages) * 64), host_kv1(size_t(seg1_pages) * 64);
     std::vector<nk::DsaKvRow> host_kv(size_t(pages) * 64);
-    for (auto& row : host_kv) {
-      for (uint8_t& c : row.k) c = fp8();
-      for (uint8_t& c : row.v) c = fp8();
-      for (float& sc : row.scale) sc = 1.0f / 128.0f;
+    for (int p = 0; p < pages; ++p) {
+      for (int s = 0; s < 64; ++s) {
+        auto& row = host_kv[size_t(p) * 64 + s];
+        for (uint8_t& c : row.k) c = fp8();
+        for (uint8_t& c : row.v) c = fp8();
+        for (float& sc : row.scale) sc = 1.0f / 128.0f;
+        if (p < seg0_pages) host_kv0[size_t(p) * 64 + s] = row;
+        else host_kv1[size_t(p - seg0_pages) * 64 + s] = row;
+      }
     }
-    std::vector<int32_t> host_pt(pages);
+    std::vector<int32_t> host_pt(pages), host_seg_pt(pages);
     std::iota(host_pt.begin(), host_pt.end(), 0);
     std::shuffle(host_pt.begin(), host_pt.end(), rng);
-    Buffer<nk::DsaIndexPage> dev_pages(host_pages);
-    Buffer<nk::DsaKvRow> dev_kv(host_kv);
-    Buffer<int32_t> dev_pt(host_pt);
-    for (int queries : {1, 2, 3, 4, 8}) {
+    for (int i = 0; i < pages; ++i) {
+      const int p = host_pt[i];
+      host_seg_pt[i] = p < seg0_pages ? p : ((1 << 10) | (p - seg0_pages));
+    }
+    Buffer<nk::DsaIndexPage> dev_pages(host_pages), dev_pg0(host_pg0), dev_pg1(host_pg1);
+    Buffer<nk::DsaKvRow> dev_kv(host_kv), dev_kv0(host_kv0), dev_kv1(host_kv1);
+    Buffer<int32_t> dev_pt(host_pt), dev_seg_pt(host_seg_pt);
+    std::vector<nk::DsaIndexPage*> h_idx_segs{dev_pg0.data, dev_pg1.data};
+    std::vector<void*> h_kv_segs{dev_kv0.data, dev_kv1.data};
+    Buffer<nk::DsaIndexPage*> dev_idx_segs(h_idx_segs);
+    Buffer<void*> dev_kv_segs(h_kv_segs);
+
+    for (int queries : {1, 2, 3, 4, 5, 6, 7, 8, 10}) {
       std::vector<nk::DsaIndexQuery> host_iq(queries);
       for (auto& q : host_iq) {
         for (int h = 0; h < 4; ++h) {
@@ -1199,13 +1347,26 @@ void fast_decode_test(hipStream_t stream) {
         }
       }
       Buffer<nk::DsaIndexQuery> dev_iq(host_iq);
-      nk::DsaBatch batch{queries, context, context - queries, dev_pt.data, nullptr, nullptr};
-      Buffer<float> ref_scores(size_t(queries) * context), fast_scores(size_t(queries) * context);
-      HIP_DSA((nk::launch_dsa_index_scores<6, false>(dev_iq.data, dev_pages.data, ref_scores.data, batch, stream)));
+      nk::DsaBatch batch{queries, context, context - queries, dev_seg_pt.data, dev_kv_segs.data, dev_idx_segs.data};
+      Buffer<float> ref_scores(size_t(queries) * context), fast_scores(size_t(queries) * context),
+          batch_scores(size_t(queries) * context);
+      HIP_DSA((nk::launch_dsa_index_scores<6, false>(dev_iq.data, nullptr, ref_scores.data, batch, stream)));
       HIP_DSA((nk::dsa_decode_fast::LaunchFastIndexScoresF16<false>(
-          dev_iq.data, dev_pages.data, fast_scores.data, batch, stream)));
+          dev_iq.data, nullptr, fast_scores.data, batch, stream)));
+      // Verify per-row AttentionView scorer is bit-identical to multi-query DsaBatch scorer (H4b).
+      std::vector<TestRowView> h_views(queries);
+      for (int r = 0; r < queries; ++r) {
+        h_views[r] = {nullptr, nullptr, dev_kv_segs.data, dev_idx_segs.data, dev_seg_pt.data, context - queries + r};
+      }
+      Buffer<TestRowView> d_views(h_views);
+      TestBatchView tview{d_views.data, context};
+      HIP_DSA((nk::dsa_decode_fast::LaunchFastIndexScoresF16Batch<TestBatchView, false>(
+          dev_iq.data, batch_scores.data, tview, queries, stream)));
       const auto got_scores = fast_scores.read(stream);
+      const auto got_batch_scores = batch_scores.read(stream);
       const auto ref_scores_h = ref_scores.read(stream);
+      check(std::memcmp(got_scores.data(), got_batch_scores.data(), got_scores.size() * sizeof(float)) == 0,
+            "H4b serial vs packed fast index scores bitwise match");
       float peak = 1.0f, worst_abs = 0.0f;
       for (float v : ref_scores_h) if (std::isfinite(v)) peak = std::max(peak, std::fabs(v));
       for (size_t i = 0; i < got_scores.size(); ++i) {
@@ -1213,6 +1374,7 @@ void fast_decode_test(hipStream_t stream) {
           check(got_scores[i] == ref_scores_h[i], "fast_decode index_scores masked -inf");
           continue;
         }
+        check(std::isfinite(got_scores[i]), "fast_decode index_scores live finite");
         worst_abs = std::max(worst_abs, std::fabs(got_scores[i] - ref_scores_h[i]));
       }
       const float rel_peak = worst_abs / peak;
@@ -1220,18 +1382,41 @@ void fast_decode_test(hipStream_t stream) {
                   context, queries, worst_abs, peak, rel_peak);
       check(rel_peak <= 2e-6f, "fast_decode index_scores max_rel_peak tolerance");
 
+      // M1: select IDs from BOTH score buffers and compare selected IDs directly (and test hole handling).
       const int k = std::min(context, nk::kDsaTopK);
-      Buffer<int> ids(size_t(queries) * k);
-      HIP_DSA(nk::launch_dsa_select(ref_scores.data, ids.data, batch, k, stream));
+      Buffer<int> ref_ids(size_t(queries) * k), fast_ids(size_t(queries) * k);
+      HIP_DSA(nk::launch_dsa_select(ref_scores.data, ref_ids.data, batch, k, stream));
+      HIP_DSA(nk::launch_dsa_select(fast_scores.data, fast_ids.data, batch, k, stream));
+      auto h_ref_ids = ref_ids.read(stream), h_fast_ids = fast_ids.read(stream);
+      int id_diffs = 0;
+      for (size_t i = 0; i < h_ref_ids.size(); ++i) id_diffs += int(h_ref_ids[i] != h_fast_ids[i]);
+      check(id_diffs <= queries * 2, "M1 selected IDs match between ref and fast index scores");
+      // Inject explicit -1 holes into selected IDs to verify live[i] hole masking in FastMqaDecode.
+      for (int r = 0; r < queries; ++r) {
+        h_fast_ids[size_t(r) * k + 3] = -1;
+        h_fast_ids[size_t(r) * k + k - 1] = -1;
+      }
+      Buffer<int> holed_ids(h_fast_ids);
       std::vector<float> host_q(size_t(queries) * 4096);
       fill(host_q, rng);
-      Buffer<float> dev_q(host_q), ref_out(size_t(queries) * 4096), fast_out(size_t(queries) * 4096);
+      Buffer<float> dev_q(host_q), ref_out(size_t(queries) * 4096), fast_out(size_t(queries) * 4096),
+          batch_out(size_t(queries) * 4096);
       Buffer<uint8_t> ws(nk::dsa_workspace_bytes(queries, 64));
       HIP_DSA((nk::launch_dsa_mqa<false, nk::DsaKvRow>(
-          dev_q.data, dev_kv.data, ids.data, ref_out.data, nullptr, batch, k, 64, ws.data, ws.bytes(), stream)));
+          dev_q.data, nullptr, holed_ids.data, ref_out.data, nullptr, batch, k, 64, ws.data, ws.bytes(), stream)));
       HIP_DSA(nk::dsa_decode_fast::LaunchFastMqaDecode(
-          dev_q.data, dev_kv.data, ids.data, fast_out.data, batch, queries, k, ws.data, ws.bytes(), stream));
-      compare("fast_decode MQA", fast_out.read(stream), ref_out.read(stream), 2e-4f);
+          dev_q.data, nullptr, holed_ids.data, fast_out.data, batch, queries, k, ws.data, ws.bytes(), stream));
+      HIP_DSA((nk::dsa_decode_fast::LaunchFastMqaDecode<TestBatchView>(
+          dev_q.data, nullptr, holed_ids.data, batch_out.data, tview, queries, k, ws.data, ws.bytes(), stream)));
+      const auto h_fast_out = fast_out.read(stream);
+      const auto h_batch_out = batch_out.read(stream);
+      const auto h_ref_out = ref_out.read(stream);
+      for (size_t i = 0; i < h_fast_out.size(); ++i) {
+        check(std::isfinite(h_fast_out[i]) && std::isfinite(h_batch_out[i]), "fast_decode MQA finite");
+      }
+      check(std::memcmp(h_fast_out.data(), h_batch_out.data(), h_fast_out.size() * sizeof(float)) == 0,
+            "H4a serial vs packed FastMqaDecode bitwise match");
+      compare("fast_decode MQA", h_fast_out, h_ref_out, 2e-4f);
     }
   }
 }

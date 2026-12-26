@@ -168,7 +168,7 @@ const GOLDEN: [(FamilyId, [&str; 3]); 10] = [
     (FamilyId::MuseGlimmer, ["7cfc5f70ebe1a54e", "8cd06409d9b73b36", "7cc2e7531116a4b3"]),
     (FamilyId::Hy4, ["f59085ebdc272aa4", "ae82cf96541da5b8", "ccdb3f822834e838"]),
     (FamilyId::Qwen4Dense, ["98823e60bef2a302", "0a2115437cb30841", "5e939329e8828967"]),
-    (FamilyId::Qwen4Moe, ["9bc4901430db5fe6", "7d42cbe38bb92901", "62b1c3c9d68c13b8"]),
+    (FamilyId::Qwen4Moe, ["edd71b79a8ebbcea", "7d42cbe38bb92901", "f354f003bf5a215b"]),
     (FamilyId::FlashNext, ["d7acb63d3555b2c2", "fc32985dafcf6056", "2d0a95a6decfe64a"]),
     (FamilyId::Unknown, ["9d5cb30010680fea", "fc32985dafcf6056", "6aeb0fd6cd9ada27"]),
 ];
@@ -255,7 +255,7 @@ const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 10] = [
     (FamilyId::MuseGlimmer, ["54efc2ed4461ee08", "1f901e0efd22e9b6"]),
     (FamilyId::Hy4, ["787292856641f55b", "292e44fbf2eee434"]),
     (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "357e6876d5aa4ca9"]),
-    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "23536b45a0d3c402"]),
+    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "e769098333c9c740"]),
     (FamilyId::FlashNext, ["0fcdd7488abc5726", "a684e3d653aba221"]),
     (FamilyId::Unknown, ["be0bf26ab0d88811", "30bdae9afffc4771"]),
 ];

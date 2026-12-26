@@ -198,7 +198,9 @@
     }
     if (hc_wmma_) {
 #ifdef QWEN4_MODEL_TARGET
-      if (hc.q8.fn)
+      if (UseHcQ8WmmaHiLo(hc.q8.fn != nullptr, NumericsExact(), n))
+        HcQ8WmmaHiLoLaunch(hc.M, hc.w1, hc_src, n, x_, nullptr, hcw_, hc.q8, true, false);
+      else if (hc.q8.fn)
         qwen4::LaunchHcQ8Rows(hc.q8,hc.M,hc.w1,hc_src,n,x_,nullptr,hcw_);
       else
 #else

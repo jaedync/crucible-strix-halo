@@ -422,3 +422,29 @@ fn exact_tekken_v15_ids() {
     }
     assert_eq!(format!("{:x}", hash.finalize()), "609dd4fe3272b5b3215829fee027803ee3ab2139e45f36cf5a90387653337611");
 }
+
+#[test]
+fn parser_with_ignore_eos_keeps_emitting_tokens_after_eos() {
+    let mut parser = Parser::with_tools(false).with_ignore_eos(true);
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    for (id, raw) in [
+        (1001, "Hello"),
+        (2, ""),
+        (1002, " world"),
+        (34, "[THINK]"),
+        (1003, "plan"),
+        (2, ""),
+        (1004, " more"),
+        (35, "[/THINK]"),
+        (1005, "!"),
+    ] {
+        let delta = parser.feed(id, raw);
+        content.push_str(&delta.content);
+        reasoning.push_str(&delta.reasoning);
+    }
+    assert!(!parser.stopped());
+    assert_eq!(content, "Hello world!");
+    assert_eq!(reasoning, "plan more");
+    assert!(parser.finish().unwrap().is_empty());
+}

@@ -201,6 +201,27 @@ void TestWarmPlanDeviceBytesFitAdmissionReserve() {
   assert(EstimateWarmPlanDeviceBytes(kPackedRows + 1, false) == 0);
 }
 
+void TestStage1AndStage3aDispatchPolicies() {
+  // Stage 3A: VerifyWmmaOutSplitKernel supports K in {5, 6, 7, 8} (unblocking K=8 G.a_out on ProCreations 4.5/5.05
+  // and turboderp >= 4 bpw), while rejecting narrower or non-integer widths.
+  for (int k : {5, 6, 7, 8}) assert(VerifyWmmaOutSplitWidthSupported(k));
+  for (int k : {0, 2, 3, 4, 9, 25, 35}) assert(!VerifyWmmaOutSplitWidthSupported(k));
+
+  // Stage 1: HcQ8WmmaHiLoLaunch runs on Qwen4 int8 HC (HcRead and MtpSpans) for R = 7..16 when !exact;
+  // R = 1..6 keep VALU LaunchHcQ8Rows, and CRUCIBLE_EXACT=1 always disables WMMA HiLo.
+  for (int r = 1; r <= 6; ++r) {
+    assert(!UseHcQ8WmmaHiLo(/*has_q8=*/true, /*exact=*/false, r));
+    assert(!UseHcQ8WmmaHiLo(/*has_q8=*/true, /*exact=*/true, r));
+  }
+  for (int r = 7; r <= kHcWRowsMax; ++r) {
+    assert(UseHcQ8WmmaHiLo(/*has_q8=*/true, /*exact=*/false, r));
+    assert(!UseHcQ8WmmaHiLo(/*has_q8=*/true, /*exact=*/true, r));
+    assert(!UseHcQ8WmmaHiLo(/*has_q8=*/false, /*exact=*/false, r));
+  }
+  assert(!UseHcQ8WmmaHiLo(true, false, 0));
+  assert(!UseHcQ8WmmaHiLo(true, false, kHcWRowsMax + 1));
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +233,7 @@ int main() {
   TestPrefillVsDecodeKernelSelection();
   TestOverlappingMtpWindowRejectsAboveMaxRows();
   TestWarmPlanDeviceBytesFitAdmissionReserve();
+  TestStage1AndStage3aDispatchPolicies();
   std::cout << "verify16_dispatch_test: ok\n";
   return 0;
 }

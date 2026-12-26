@@ -559,7 +559,7 @@ impl Service {
     }
 
     pub fn skips_thinking(&self, request: &Request) -> bool {
-        // GLM and NemoChonk map off to low effort and can still open a think block.
+        // GLM maps off to low effort and still opens a think block.
         if request.kind != "chat"
             || !request.enable_thinking
             || self.policy().always_thinks

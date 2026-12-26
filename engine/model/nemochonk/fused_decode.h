@@ -239,7 +239,7 @@ struct ExpertGrid {
 
 // Both projections reuse one route permutation. Keep the four-route
 // register budget even for popular experts. When HandleWide is false,
-// back-queue tiles (span > 4) run in the single-pass WMMA DecodeW1Wide kernel.
+// back-queue tiles (span > 4) run in the bit-exact wide grouped W1 kernel.
 template<bool HandleWide=true>
 __device__ __forceinline__ void ExpertGroups(ExpertGrid e,int slots,int groups) {
   auto run=[&](k::Tile tile) {
@@ -284,7 +284,7 @@ __global__ void __launch_bounds__(k::sparse::kSparseThreads) SparseProjection(Ex
   if (blockIdx.y<unsigned(groups)) {
     __shared__ __attribute__((aligned(16))) float folds[kFolds<(Rows>1 ? kRoutes : 1),kSparseWaves>];
     if constexpr (Rows>1)
-      Queue<kSparseWaves,kSparseDepth,kSparseCache,(Rows>8 ? 8 : 0)>(
+      Queue<kSparseWaves,kSparseDepth,kSparseCache,(Rows>4 ? 4 : 0)>(
           e.table,e.scratch->tiles,e.scratch->perm,(Rows>6 ? rows : Rows)*kTop,groups,e.x,e.y,folds);
     else {
       const int slot=blockIdx.y;
@@ -308,15 +308,15 @@ inline void ProjectExperts(ExpertGrid e,Projection p,const float* x,int rows) {
     const dim3 grid(blocks,groups+(extra+blocks-1)/blocks);
     if constexpr (Down) {
       SparseProjection<R,Bits><<<grid,k::sparse::kSparseThreads>>>(e,p,x,rows,groups);
-      if constexpr (R>8) {
+      if constexpr (R>4) {
         HIP_OK(hipGetLastError());
-        HIP_OK(k::linear::LaunchDecodeW2Wide(e.table,e.scratch->tiles,e.scratch->perm,e.x,e.y,rows*kTop,8,nullptr));
+        HIP_OK(k::sparse::DecodeGroupedWide(e.table,e.scratch->tiles,e.scratch->perm,rows*kTop,e.x,e.y,nullptr));
       }
     } else {
       ExpertProjection<R,Bits><<<grid,k::linear::kNemoThreads>>>(e,p,x,rows,groups);
       if constexpr (R>4) {
         HIP_OK(hipGetLastError());
-        HIP_OK(k::linear::LaunchDecodeW1Wide(e.table,e.scratch->tiles,e.scratch->perm,e.x,e.y,rows*kTop,nullptr));
+        HIP_OK(k::LaunchGroupedW1Wide(e.table,e.scratch->tiles,e.scratch->perm,rows*kTop,e.x,e.y,nullptr));
       }
     }
   });

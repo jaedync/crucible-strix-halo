@@ -82,7 +82,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_PF_GDN_EAGER", K::kNumerics, "off", "layers", 0, 0, SR, "1: prefill GDN eager scan"},
   {"CRUCIBLE_PF_GDN_MICRO", K::kNumerics, "off", "layers", 0, 0, SR, "1: prefill GDN micro kernel"},
   {"CRUCIBLE_PF_HC_FUSED", K::kNumerics, "off", "layers", 0, 0, SR, "1: prefill HC dots kernel"},
-  {"CRUCIBLE_PF_LAUNCH_ROWS", K::kExactSpeed, "16384+128", "runtime", 24, 20, SR, "prefill rows per bulk launch, \"L+T\" joins a cold tail of up to T rows (16384: no join; 4096: one grid chunk, the off value; stage arena 4,656 MiB at 16384+128, 2,346 MiB at 8192+128, 9,240 MiB at 32768, and the join a cut buffer from the cache budget)"},
+  {"CRUCIBLE_PF_LAUNCH_ROWS", K::kExactSpeed, "16384+3584", "runtime", 24, 20, SR, "prefill rows per bulk launch, \"L+T\" joins a cold tail of up to T rows (default 16384+3584 for 19,968 room rows; 16384: no join; 4096: one grid chunk, the off value; 8192+128 and 32768 adjust stage arena size, and the join takes a cut buffer from the cache budget)"},
   {"CRUCIBLE_PF_OUT", K::kDiagnostic, "unset", "cli", 0, 0, R, "pfbench output path (writes a file)"},
   {"CRUCIBLE_PF_PAD_H", K::kLayout, "1", "runtime", 0, 20, SR, "0: tight prefill H storage"},
   {"CRUCIBLE_PF_PRUNE", K::kExactSpeed, "on", "runtime", 0, 20, SR, "0: no last-layer row pruning"},

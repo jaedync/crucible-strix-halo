@@ -451,10 +451,11 @@ fn ple_margin_charges_the_slots_that_serve_will_start() {
         prep.argv[pos + 1].parse::<i64>().unwrap()
     };
     // ServeBytes charges 20,741,830,656 bytes with one short slot, or 19,211,008,000 with bounded MTP.
-    // Charge 428,371,200 more bytes for phase routes. Spans above eight double the pending GDN rows.
+    // Charge 433,741,824 more bytes for phase routes (16384+3584 join room; +5,370,624 bytes = +5.12 MiB vs 16384+128).
+    // Spans above eight double the pending GDN rows.
     let expected = match std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() {
-        Ok("8") => [0, 290, 1750],
-        _ => [0, 260, 1720],
+        Ok("8") => [0, 285, 1745],
+        _ => [0, 255, 1715],
     };
     assert_eq!([cache(false, "0"), cache(true, "0"), cache(true, "4096")], expected);
 
