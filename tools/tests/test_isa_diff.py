@@ -1,9 +1,9 @@
 """CPU tests for tools/isa_diff.py on small disassembly fixtures."""
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import isa_diff  # noqa: E402
+import isa_diff
 
 SYMS = isa_diff.symbol_table("""
 Symbol table '.symtab' contains 3 entries:
@@ -49,13 +49,13 @@ def test_pcrel_to_a_different_symbol_differs():
 def test_changed_instruction_is_found_and_unchanged_is_not():
     a = isa_diff.parse_disassembly(listing(0x100, 0x100), SYMS)
     b = isa_diff.parse_disassembly(listing(0x100, 0x100, tail="s_nop 0"), SYMS)
-    assert isa_diff.compare_units(a, a) == dict(changed=[], added=[], removed=[])
+    assert isa_diff.compare_units(a, a) == {"changed": [], "added": [], "removed": []}
     assert isa_diff.compare_units(a, b)["changed"] == ["_ZN8crucible3FooILi4EEEvPf"]
 
 
 def test_added_and_removed():
     d = isa_diff.compare_units({"x": "a", "y": "b"}, {"y": "b", "z": "c"})
-    assert d == dict(changed=[], added=["z"], removed=["x"])
+    assert d == {"changed": [], "added": ["z"], "removed": ["x"]}
 
 
 def test_base_name_groups_instantiations():

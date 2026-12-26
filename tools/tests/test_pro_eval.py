@@ -4,11 +4,11 @@ import io
 import json
 import os
 import sys
+import tempfile
 import threading
+import unittest
 from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import tempfile
-import unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,17 +29,17 @@ class ProEvalTest(unittest.TestCase):
             pro.summary(rows + rows)
 
     def test_capture_and_score_the_same_sampled_branches(self):
-        task = dict(id="mcq", kind="mcq", prompt="Synthetic", gold="B")
-        config = dict(model="base", width=4, hard60=pro.HARD60, seed=42)
-        packet = dict(id="mcq", config=config)
-        trial = dict(content="A", finish_reason="stop", min_win_conf=3.0)
+        task = {"id": "mcq", "kind": "mcq", "prompt": "Synthetic", "gold": "B"}
+        config = {"model": "base", "width": 4, "hard60": pro.HARD60, "seed": 42}
+        packet = {"id": "mcq", "config": config}
+        trial = {"content": "A", "finish_reason": "stop", "min_win_conf": 3.0}
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "receipts.jsonl"
             for arm in ("solo", "pro"):
                 text = "A" if arm == "solo" else "B"
-                usage = dict(prompt_tokens=1, completion_tokens=2, total_tokens=3,
-                             crucible_metrics=dict(pro_branches=[trial] * 4))
-                raw = [dict(usage=usage, choices=[dict(message=dict(content=text), finish_reason="stop")])]
+                usage = {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3,
+                             "crucible_metrics": {"pro_branches": [trial] * 4}}
+                raw = [{"usage": usage, "choices": [{"message": {"content": text}, "finish_reason": "stop"}]}]
                 with patch.object(pro.client, "exchange", return_value=(raw, None, 1.0)) as call:
                     packet[arm] = pro.collect("unused", task, config, arm, 5)
                     self.assertEqual(call.call_args.args[1]["crucible_metrics"], arm == "pro")
@@ -54,7 +54,7 @@ class ProEvalTest(unittest.TestCase):
                 pro.score(path, [task])
 
     def test_paired_live_collection_and_offline_replay(self):
-        tasks = [dict(id=str(i), kind="mcq", prompt="Synthetic", gold="B") for i in range(2)]
+        tasks = [{"id": str(i), "kind": "mcq", "prompt": "Synthetic", "gold": "B"} for i in range(2)]
         issued = []
 
         class Endpoint(BaseHTTPRequestHandler):
@@ -64,17 +64,17 @@ class ProEvalTest(unittest.TestCase):
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 issued.append(req["model"])
-                usage = dict(prompt_tokens=10, completion_tokens=12, total_tokens=22)
+                usage = {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22}
                 if req["crucible_metrics"]:
-                    candidate = dict(finish_reason="stop", min_win_conf=4.0, content="A")
+                    candidate = {"finish_reason": "stop", "min_win_conf": 4.0, "content": "A"}
                     usage["crucible_metrics"] = {"pro_branches": [candidate] * 12}
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 self.wfile.write(b": keepalive\n\n")
                 content = "B" if req["crucible_metrics"] else "A"
-                choice = dict(index=0, delta=dict(content=content), finish_reason="stop")
-                for packet in (dict(choices=[choice]), dict(choices=[], usage=usage)):
+                choice = {"index": 0, "delta": {"content": content}, "finish_reason": "stop"}
+                for packet in ({"choices": [choice]}, {"choices": [], "usage": usage}):
                     self.wfile.write(b"data: " + json.dumps(packet).encode() + b"\n\n")
                 self.wfile.write(b"data: [DONE]\n\n")
 
@@ -104,7 +104,7 @@ class ProEvalTest(unittest.TestCase):
         for invalid in (None, True, -1, 0, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 pro.result("a", "closed", True, False, [True] * 4, 1.0, invalid)
-        for invalid in (dict(content="A", finish_reason="tool_calls"), {}, dict(content=None, finish_reason="stop")):
+        for invalid in ({"content": "A", "finish_reason": "tool_calls"}, {}, {"content": None, "finish_reason": "stop"}):
             with self.assertRaises(ValueError):
                 pro.answer(invalid)
         for width, count in ((4, 12), (8, 8), (16, 9)):
@@ -112,7 +112,7 @@ class ProEvalTest(unittest.TestCase):
                 pro.count_ok(width, [False] * count)
 
     def test_cli_checks_the_digest_and_interleaves_without_an_engine(self):
-        tasks = [dict(id=str(i), kind=pro.DOMAINS[i // 20]) for i in range(60)]
+        tasks = [{"id": str(i), "kind": pro.DOMAINS[i // 20]} for i in range(60)]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ids.json"
             raw = json.dumps([task["id"] for task in tasks])
@@ -129,13 +129,13 @@ class ProEvalTest(unittest.TestCase):
                     pro.frozen(Path(tmp), path)
 
     def test_invalid_live_options_fail_before_creating_a_file(self):
-        common = dict(endpoint="https://example.invalid/v1/chat/completions", model="base", seed=1, timeout=5)
+        common = {"endpoint": "https://example.invalid/v1/chat/completions", "model": "base", "seed": 1, "timeout": 5}
         for field, bad in [("endpoint", "local"), ("model", "model-pro"), ("timeout", -1), ("seed", 2**64)]:
             with self.assertRaises(ValueError):
                 pro.live(Namespace(**{**common, field: bad}), [])
 
     def test_missing_or_nonfinite_confidence_cannot_enter_a_receipt(self):
-        trial = dict(content="B", finish_reason="stop")
+        trial = {"content": "B", "finish_reason": "stop"}
         for value in (None, True, -1, "3.0", float("inf"), float("nan")):
             with self.assertRaises(ValueError):
                 pro.candidate(dict(trial, min_win_conf=value))

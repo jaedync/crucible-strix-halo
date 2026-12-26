@@ -455,7 +455,7 @@ def test_episode_runs_tools_and_offers_late_functions():
     assert len(row["raw"]) == 4
     assert "put" not in log[0][1] and "put" in log[2][1]
     final = log[3][0]
-    assert [m["role"] for m in final] == "user assistant tool assistant user assistant tool tool".split()
+    assert [m["role"] for m in final] == ["user", "assistant", "tool", "assistant", "user", "assistant", "tool", "tool"]
     assert final[1]["reasoning_content"] == "hm"
     assert final[1]["tool_calls"][0]["id"] == final[2]["tool_call_id"] == "call00000"
     assert [m["tool_call_id"] for m in final[-2:]] == ["call00001", "call00002"]

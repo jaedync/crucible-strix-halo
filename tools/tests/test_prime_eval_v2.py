@@ -9,6 +9,7 @@ import threading
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -84,28 +85,28 @@ def test_trials_rotate_arms_across_tasks_and_seeds():
 
 
 def options(tmp_path, **changes):
-    values = dict(
-        endpoint="http://localhost:9000/v1/chat/completions",
-        model="test-model",
-        split="dev",
-        confirm=None,
-        cache=tmp_path,
-        k=[12],
-        alpha_norm=None,
-        native_k=10,
-        temperature=1.0,
-        top_p=1.0,
-        top_k=0,
-        seed=1729,
-        max_tokens=16384,
-        concurrency=1,
-        timeout=60,
-        output_sampling=None,
-        tool_sampling=None,
-        spec=None,
-        reasoning_effort="high",
-        return_token_ids=None,
-    )
+    values = {
+        "endpoint": "http://localhost:9000/v1/chat/completions",
+        "model": "test-model",
+        "split": "dev",
+        "confirm": None,
+        "cache": tmp_path,
+        "k": [12],
+        "alpha_norm": None,
+        "native_k": 10,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": 1729,
+        "max_tokens": 16384,
+        "concurrency": 1,
+        "timeout": 60,
+        "output_sampling": None,
+        "tool_sampling": None,
+        "spec": None,
+        "reasoning_effort": "high",
+        "return_token_ids": None,
+    }
     return types.SimpleNamespace(**{**values, **changes})
 
 
@@ -143,7 +144,7 @@ def test_confirmation_rejects_an_unknown_dev_setting(tmp_path):
 
 def row(passed, tokens=10, outcome=None):
     outcome = outcome or ("passed" if passed else "wrong")
-    return dict(passed=passed, completion_tokens=tokens, total_tokens=tokens + 1, wall_s=1, outcome=outcome)
+    return {"passed": passed, "completion_tokens": tokens, "total_tokens": tokens + 1, "wall_s": 1, "outcome": outcome}
 
 
 def test_summary_counts_task_and_seed_pairs():
@@ -196,7 +197,7 @@ def test_a_group_that_nobody_passes_is_reported():
 class Mock(BaseHTTPRequestHandler):
     """Answer closed tasks, instruction tasks and tool episodes. A wider k gives better answers."""
 
-    requests = []
+    requests: ClassVar[list] = []
     active = peak = 0
     lock = threading.Lock()
     gate = None

@@ -303,7 +303,7 @@ def test_summary_sanitizes_private_paths_ips_and_tokens(tmp_path, monkeypatch):
     from tools.ci import hygiene_scan
 
     fake_home = "/" + "home" + "/alice"
-    fake_ip = ".".join(["10", "0", "1", "5"])
+    fake_ip = ".".join(map(str, (10, 0, 1, 5)))
     fake_host = "box" + ".local"
     fake_upper_host = "BOX" + ".LOCAL"
     fake_ts = "node.tail1234" + ".ts.net"
@@ -438,7 +438,7 @@ def test_eval_qwen4_kld_sigterm_kills_session_grandchild(tmp_path):
     fake_bin.chmod(0o755)
     ids = tmp_path / "prompt.ids"
     ids.write_text("1,2,3")
-    step = dict(name="kld:qwen4", argv=["eval_qwen4_kld"], verdict="SKIP")
+    step = {"name": "kld:qwen4", "argv": ["eval_qwen4_kld"], "verdict": "SKIP"}
     raw = [sys.executable, str(gate.TOOLS / "eval_qwen4_kld.py"),
            "--bin", str(fake_bin), "--ref", "ref", "--cand", "cand",
            "--ids-file", str(ids), "--steps", "2", "--timeout", "30"]
