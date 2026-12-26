@@ -347,9 +347,13 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
     return false;
   }
 
+  void SetAdmissionWaitBudgetForTest(std::chrono::milliseconds budget) noexcept {
+    admission_wait_budget_ = budget;
+  }
+
   // Reserves the pages of the whole prompt, binds the slot and, when matched > 0, calls restore_checkpoint(). That call
-  // returns false when the checkpoint is gone; the sequence then starts with no matched tokens. If a storage call
-  // throws, the pool, the slot and the sequence maps are as before the call.
+  // returns false when the checkpoint is gone; the sequence then reopens with private pages and no matched tokens (or
+  // refuses busy if private pages do not fit). If a storage call throws, the pool, slot and sequence maps stay intact.
   template <class RestoreCheckpoint>
   bool AdmitAndBind(int slot, uint64_t req_id, uint64_t seq_id, const StateTenant& tenant,
                     std::span<const int> prompt_ids, std::span<const ImageSpanDesc> images, size_t& matched,
@@ -357,6 +361,13 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
     PrefixPlan plan = pool_.PlanPrefix(tenant, prompt_ids, images, matched);
     if (!FitsPool(plan, error)) return false;
     this->NotePoolBytes();
+    const auto normalize_plan = [&] {
+      if (plan.matched_nodes.size() < matched / kKvPageTokens) {
+        matched = 0;
+        pool_.TruncatePrefixPlan(plan, 0, prompt_ids.size());
+      }
+    };
+    normalize_plan();
     ExpandIfLow(plan.new_pages_needed, plan.cold_matched_pages);
     AdmitResult admit{};
     const auto open = [&] {
@@ -370,20 +381,45 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
       return true;
     };
     bool opened = open();
+    // Share one steady_clock deadline across all spill-wait iterations so a slow SSD cannot multiply the cap.
+    const auto wait_deadline = std::chrono::steady_clock::now() + admission_wait_budget_;
     while (!opened && SpillStore() &&
-           WaitForAdmissionSpills(pool_, *SpillStore(), plan, [this] { DrainSpillCompletions(); })) {
-      // Draining spills can admit a queued FIFO request and evict cold prefix pages; recompute the plan.
+           WaitForAdmissionSpills(pool_, *SpillStore(), plan, [this] { DrainSpillCompletions(); }, wait_deadline)) {
+      // Draining spills can admit a queued FIFO request and evict cold prefix pages; recompute and normalize the plan.
       plan = pool_.PlanPrefix(tenant, prompt_ids, images, matched);
+      normalize_plan();
       EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
       opened = open();
     }
     if (!opened) return RefuseBusy(req_id, error);
 
-    if (admit.matched_prefix_pages < matched / kKvPageTokens) matched = 0;
+    // Never keep shared canonical pages bound with matched == 0: callers prefill from token 0 into bound pages.
+    if (admit.matched_prefix_pages < matched / kKvPageTokens) {
+      matched = 0;
+      if (admit.matched_prefix_pages > 0) {
+        ReleasePages(seq_id, /*keep_in_cache=*/true);
+        admit_order_.erase(seq_id);
+        plan = pool_.PlanPrefix(tenant, prompt_ids, images, 0);
+        EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
+        if (!open()) return RefuseBusy(req_id, error);
+      }
+    }
 
     OpenRollback rollback{this, slot, seq_id};
     storage_.Attach(slot, seq_id, PageSpan(seq_id));
-    if (matched > 0 && !restore_checkpoint()) matched = 0;
+    if (matched > 0 && !restore_checkpoint()) {
+      matched = 0;
+      if (admit.matched_prefix_pages > 0) {
+        rollback.owner = nullptr;
+        ReleasePages(seq_id, /*keep_in_cache=*/true);
+        ForgetSequence(slot, seq_id);
+        plan = pool_.PlanPrefix(tenant, prompt_ids, images, 0);
+        EnsurePagesOrExpand(plan.new_pages_needed, plan.cold_matched_pages);
+        if (!open()) return RefuseBusy(req_id, error);
+        rollback.owner = this;
+        storage_.Attach(slot, seq_id, PageSpan(seq_id));
+      }
+    }
     TouchHighUsageIfNeeded();
     written_tokens_[seq_id] = matched;
     rollback.owner = nullptr;
@@ -438,6 +474,7 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
 
   uint64_t bypass_nonce_ = 0;
   uint64_t last_admit_order_ = 0;
+  std::chrono::milliseconds admission_wait_budget_{kAdmissionSpillWait};
   std::unordered_map<uint64_t, uint64_t> admit_order_;
   std::unordered_map<uint64_t, size_t> written_tokens_;
 };
