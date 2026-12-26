@@ -37,7 +37,7 @@ for program in "${programs[@]}"; do
   # shared GetGlobalLowLevelAllocator() singleton, corrupting AsanThreadContext (fixed in GCC 15.1).
   extra=()
   case "$base" in
-    deepseekv41_plugin-*|e3_faults-*|glm5next_plugin-*|inkling2_plugin-*|m3_plugin_serve-*|nemochonk_plugin-*|plugin_v1-*) extra=(--test-threads=1) ;;
+    deepseekv41_plugin-*|e3_faults-*|glm5next_plugin-*|inkling2_plugin-*|m3_plugin_serve-*|muse_glimmer_warm-*|nemochonk_plugin-*|plugin_v1-*) extra=(--test-threads=1) ;;
   esac
   if ! LD_PRELOAD="$asan" ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       timeout -k 10 600 "$program" ${extra[@]+"${extra[@]}"} >"$log" 2>&1; then

@@ -31,7 +31,8 @@ fn main() {
             crucible_server::listener::configure_server_allocator();
             let mut argv = vec![args[0].clone()];
             argv.extend(args[2..].iter().cloned());
-            std::process::exit(crucible_server::cli::zero_config::run_serve(argv));
+            let code = crucible_server::cli::zero_config::run_serve(argv);
+            std::process::exit(crucible_server::cli::plugin_link::exit_now_if_pass_runs(code));
         }
         Some("models") => {
             std::process::exit(crucible_server::cli::zero_config::run_models(&args[2..]));
@@ -40,7 +41,9 @@ fn main() {
             std::process::exit(crucible_server::cli::zero_config::run_list(&args[2..]));
         }
         Some("setup") => {
-            std::process::exit(crucible_server::cli::zero_config::run_setup(&args[2..]));
+            // Setup starts the server in this process when it cannot find its own executable.
+            let code = crucible_server::cli::zero_config::run_setup(&args[2..]);
+            std::process::exit(crucible_server::cli::plugin_link::exit_now_if_pass_runs(code));
         }
         Some("pull") => {
             std::process::exit(crucible_server::cli::zero_config::run_pull(&args[2..]));
