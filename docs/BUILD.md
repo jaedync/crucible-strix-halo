@@ -59,7 +59,7 @@ python3 tools/cpu_build.py -j4 && make run-fast TEST_JOBS=4
 
 The first command builds the C++ tests and the release CLI in sequence.
 The second command runs the same checks as `make test-fast`. Some Python tests compile their own fixtures.
-The parallel pytest steps use one OpenBLAS thread per worker unless you set `OPENBLAS_NUM_THREADS`.
+The parallel pytest steps use the xdist `worksteal` scheduler and one OpenBLAS thread per worker unless you set `OPENBLAS_NUM_THREADS`.
 Keep the worktree unchanged between the two commands. Use `make test-cpu` for the full offline suite.
 
 - Pass `--lock FILE` to the build command if a scheduler requires a common file lock.

@@ -149,6 +149,7 @@ def test_pytest_limits_nested_blas_threads_unless_overridden(target):
                                 capture_output=True, text=True, check=True)
         line = next(s for s in result.stdout.splitlines() if "-m pytest" in s and "-n " in s)
         assert f'OPENBLAS_NUM_THREADS="{threads}"' in line
+        assert "--dist=worksteal" in line
         env["OPENBLAS_NUM_THREADS"] = "3"
 
 

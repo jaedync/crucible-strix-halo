@@ -358,7 +358,7 @@ run-fast:
 	@test -x build/crucible || { echo 'Build the CLI before run-fast.' >&2; exit 1; }
 	tools/run_cpu_tests.sh $(TEST_JOBS) $(CPU_TESTS)
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	OPENBLAS_NUM_THREADS="$(OPENBLAS_NUM_THREADS)" CRUCIBLE_SHELLCHECK_CI="$(SHELLCHECK_CI)" CXX="$(CXX)" $(PYTHON) -m pytest -q -rs -p no:cacheprovider -n $(TEST_JOBS) tests
+	OPENBLAS_NUM_THREADS="$(OPENBLAS_NUM_THREADS)" CRUCIBLE_SHELLCHECK_CI="$(SHELLCHECK_CI)" CXX="$(CXX)" $(PYTHON) -m pytest -q -rs -p no:cacheprovider -n $(TEST_JOBS) --dist=worksteal tests
 
 
 test-rust:
@@ -376,7 +376,7 @@ test-service:
 test-cpu: cpu-tests build/crucible
 	@set -eu; for test in $(CPU_TESTS); do echo "TEST $$test"; "$$test"; done
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	OPENBLAS_NUM_THREADS="$(OPENBLAS_NUM_THREADS)" CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests
+	OPENBLAS_NUM_THREADS="$(OPENBLAS_NUM_THREADS)" CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) --dist=worksteal tests
 	bash rust/test_sanitized.sh
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/bf16
