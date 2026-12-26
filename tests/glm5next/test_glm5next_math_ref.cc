@@ -328,6 +328,31 @@ static void TestLongDsaPrefill() {
   CHECK(PlanDsaPrefill(kGlm5NextTiny, 2048, 2048, 32769, false).batch == 64);
 }
 
+// Explore every draft step across the dense boundary and different pool alignments.
+static void TestSharedDsaPools() {
+  for (int pool : {1, 2, 4, 8, 16}) {
+    for (int budget : {pool, 2 * pool, 512 * pool}) {
+      for (int pos = 1; pos <= budget + 2 * pool; ++pos) {
+        for (int step = 0; step < 7; ++step) {
+          const int visible = pos + step;
+          for (bool partial : {false, true}) {
+            const auto plan = PlanDsaPools(visible, pos, pool, budget, partial);
+            const int start = pos - pos % pool;
+            const int end = partial ? visible : visible - visible % pool;
+            CHECK(plan.complete * pool == start);
+            CHECK(plan.tail == end - start);
+            CHECK(plan.Fits() == (visible - start < budget + pool));
+            if (!plan.Fits()) continue;
+            const int count = std::min(plan.complete, plan.ranked) * pool + plan.tail;
+            CHECK(count <= DsaSelectionStride(budget, pool));
+            CHECK(count == std::min(visible - visible % pool, budget) + (partial ? visible % pool : 0));
+          }
+        }
+      }
+    }
+  }
+}
+
 static void TestDsaHistoryAndTail() {
   constexpr int pool = 4, budget = 2048;
   static_assert(DsaSelectionStride(budget, pool) == 2052);
@@ -633,6 +658,7 @@ int main() {
   TestMhcSinkhornAndMixing();
   TestKdaStepEqualsChunkwise();
   TestFp8LatentKvRoundTrip();
+  TestSharedDsaPools();
   TestDsaHistoryAndTail();
   TestLongDsaPrefill();
   TestMlaAbsorbedEqualsDecompressedAndDsaIndexer();
