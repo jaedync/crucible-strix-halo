@@ -81,6 +81,9 @@ engine/draft_policy.h	engine/runtime/draft_policy.h	runtime	CPU proposal helpers
 engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft length.	
 engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
 engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2 and NemoChonk verification topology, ancestor paths and row compaction.	Tests: tests/dflash_tree_test.cpp.
+engine/runtime/confidence.h	engine/runtime/confidence.h	runtime	Per-trace confidence and early stopping.	Tests: tests/confidence_test.cpp.
+engine/runtime/deepconf_readout.h	engine/runtime/deepconf_readout.h	runtime	Mapped target scores and lazy exact retries.	Tests: tests/runtime/deepconf_gpu_test.hip.
+engine/runtime/deepconf_device.h	engine/runtime/deepconf_device.h	runtime/device	Shared HIP and CPU confidence reductions.	Tests: tests/runtime/deepconf_gpu_test.hip.
 engine/runtime/dflash_accept.h	engine/runtime/dflash_accept.h	runtime	Shared linear and tree target verification and sparse rejection sampling.	Tests: tests/dflash_tree_test.cpp.
 engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.
 engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
@@ -142,6 +145,7 @@ engine/numerics.h	engine/layers/numerics.h	layers	Numerics mode (NUMERICS.md) fo
 engine/layers/keyed_noise.h	engine/layers/keyed_noise.h	layers	Shared host and device sampling noise by seed, position and token ID.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
 engine/model/inkling2/dflash_device_state.h	engine/model/inkling2/dflash_device_state.h	model/inkling2	Target taps, draft weights and device workspace for Inkling 2 DFlash.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
 engine/model/inkling2/gpu_dflash_runtime.h	engine/model/inkling2/gpu_dflash_runtime.h	model/inkling2	DFlash context updates and proposal generation for Inkling 2.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/layers/head_argmax.h	engine/layers/head_argmax.h	layers	Target head argmax and optional confidence dispatch.	Tests: tests/argmax_nonfinite_test.hip.
 engine/ops.h	engine/layers/ops.h	layers	Non-EXL3 operators of the forward pass.	
 engine/packed_rows_option.h	engine/runtime/packed_rows_option.h	runtime	Rows of one packed verify pass (switch).	
 engine/packed_state.h	engine/layers/packed_state.h	layers	Kernel descriptor copies for ops.h.	
@@ -527,6 +531,7 @@ engine/serve/phase_protocol.h	engine/serve/phase_protocol.h	serve	Shared phase p
 engine/layers/moe_routing_config.h	engine/layers/moe_routing_config.h	layers	Runtime MoE top-k override (CRUCIBLE_MOE_TOP_K) and per-token alpha_norm (CRUCIBLE_MOE_ALPHA_NORM, arXiv:2612.13386 Eq. 4) parser and CPU math reference.	Tests: tests/moe_alpha_norm_test.cpp, tests/moe_alpha_norm_gpu_test.hip.
 engine/layers/hc_wmma_hilo.h	engine/layers/hc_wmma_hilo.h	layers	Fused 2-launch high+low FP16 WMMA INT8 hyper-connection read for Qwen4 R=1..16 (full FP32 precision, zero extra WMMA ops at R<=8).	Tests: tests/qwen4_2x_kernels_gpu_test.hip.
 engine/layers/gdn_verify_split.h	engine/layers/gdn_verify_split.h	layers	Parallel 128-block column+key-split GDN verify kernel for Qwen4 R=1..16 (4 blocks/head, 16 key rows/wave, 4 blocks/CU at R<=8).	Tests: tests/qwen4_2x_kernels_gpu_test.hip.
+engine/exl3/head_screen_confidence.h	engine/exl3/head_screen_confidence.h	exl3	Qwen4 screen variance and tail moments.	Tests: tests/runtime/deepconf_gpu_test.hip.
 engine/exl3/head_screen_policy.h	engine/exl3/head_screen_policy.h	exl3	Pure host/device policy, UMA headroom guard, layout math, and CPU reference for 2-bit EXL3 lm_head screening (CRUCIBLE_HEAD_SCREEN).	Tests: tests/head_screen_test.cpp, tests/head_screen_gpu_test.hip.
 engine/exl3/head_screen.h	engine/exl3/head_screen.h	exl3	Wave32 gfx1151 front-ordered 2-bit coarse lm_head screen, top-B 128-token block selector, and sparse exact EXL3 rescore kernels.	Tests: tests/head_screen_gpu_test.hip.
 engine/exl3/head_screen_tu.hip	engine/exl3/head_screen_tu.hip	exl3	Standalone gfx1151 translation unit for 2-bit lm_head screening kernels (zero -fgpu-rdc).	Tests: tests/head_screen_gpu_test.hip; kernel_regs.py zero-spill gate.

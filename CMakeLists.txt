@@ -152,6 +152,10 @@ foreach(phase_target IN ITEMS tool_phase_test qwen4_tool_phase_test)
 endforeach()
 target_compile_definitions(qwen4_tool_phase_test PRIVATE QWEN4_MODEL_TARGET=1)
 
+add_executable(confidence_test tests/confidence_test.cpp)
+target_compile_options(confidence_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME confidence_test COMMAND confidence_test)
+
 add_executable(head_screen_test tests/head_screen_test.cpp)
 target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
@@ -571,6 +575,27 @@ add_dependencies(crucible_engine crucible_engine_ffi)
 
 add_library(crucible_cli_main OBJECT engine/cli/main.cc)
 target_compile_options(crucible_cli_main PRIVATE -O2)
+
+# Build these probes on demand. Only the live probe needs the model and its full kernel set.
+if(QWEN4_MODEL_TARGET)
+  foreach(probe IN ITEMS deepconf_gpu_test deepconf_qwen4_test)
+    add_hip_tu(${probe}_obj tests/runtime/${probe}.hip probe_obj)
+    set(probe_bin "${CMAKE_BINARY_DIR}/bin/${probe}")
+    set(probe_libs "${HEAD_SCREEN_TU_OBJ}")
+    if(probe STREQUAL "deepconf_qwen4_test")
+      set(probe_libs ${CRUCIBLE_KERNEL_TU_OBJS}
+          $<TARGET_FILE:crucible_host> $<TARGET_FILE:crucible_constraint> $<TARGET_FILE:crucible_xgr_core>)
+    endif()
+    add_custom_command(OUTPUT "${probe_bin}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+      COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+              "${probe_obj}" -Wl,--start-group ${probe_libs} -Wl,--end-group
+              ${CRUCIBLE_LINK_RPATH} -pthread -o "${probe_bin}"
+      DEPENDS "${probe_obj}" ${probe_libs}
+      COMMAND_EXPAND_LISTS)
+    add_custom_target(${probe} DEPENDS "${probe_bin}")
+  endforeach()
+endif()
 
 # Fast modular link verification executable (links extracted HIP TUs + pure host libs).
 set(SMOKE_HOST_OBJ "${CMAKE_BINARY_DIR}/modular_link_smoke.o")

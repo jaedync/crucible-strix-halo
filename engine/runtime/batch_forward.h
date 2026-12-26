@@ -154,6 +154,7 @@
       if (mixed) {
         EnsureLoopMixStaging();
         std::vector<int> out(tokens.size(), -1);
+        std::vector<DeepConfReadout::SavedRow> scores(confidence_ ? tokens.size() : 0);
         std::map<int, std::vector<size_t>> groups;
         for (size_t i = 0; i < streams.size(); ++i) groups[StreamLoop(streams[i])].push_back(i);
         for (const auto& [mode, idxs] : groups) {
@@ -165,6 +166,7 @@
           for (size_t k = 0; k < idxs.size(); ++k) {
             const size_t dst = idxs[k];
             out[dst] = sub_out[k];
+            if (confidence_) confidence_->Save(scores, k, dst, 1);
             HIP_OK(hipMemcpyAsync(loop_mix_h_ + dst * kWide, H_ + k * kWide,
                                   sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
             HIP_OK(hipMemcpyAsync(loop_mix_logits_ + dst * kVocab, logits_ + k * kVocab,
@@ -174,6 +176,7 @@
         HIP_OK(hipMemcpyAsync(H_, loop_mix_h_, sizeof(float) * tokens.size() * kWide, hipMemcpyDeviceToDevice, 0));
         HIP_OK(hipMemcpyAsync(logits_, loop_mix_logits_, sizeof(float) * tokens.size() * kVocab, hipMemcpyDeviceToDevice, 0));
         HIP_OK(hipStreamSynchronize(0));
+        if (confidence_) confidence_->Restore(scores);
         return out;
       }
     }

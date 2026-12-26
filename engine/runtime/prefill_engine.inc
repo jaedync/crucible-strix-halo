@@ -953,7 +953,8 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   RunGroup(pf_head_,true,true);
   if (lm_head_lora_.dev.Valid())
     crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
-  ArgmaxKernel<<<1,1024>>>(logits_,kVocab,ids_); Mark("head"); SleepForDevice(); Collect();
+  LaunchHeadArgmax(logits_, 1, ids_, partial_, confidence_ ? confidence_->Begin(1) : nullptr);
+  Mark("head"); SleepForDevice(); Collect();
   CheckChunk(pos0,R,true);
   int result; HIP_OK(hipMemcpy(&result,ids_,sizeof(int),hipMemcpyDeviceToHost));
   FinishPleGather();
@@ -1164,6 +1165,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   last_prefill_h_fp16_ = h_fp16;
   // Run final head from last span down to 0 so logits_[0..kVocab) stays intact when copied to slot i > 0.
   bool any_predict = false;
+  auto* scores = confidence_ ? confidence_->Begin(int(spans.size())) : nullptr;
   for (int i = int(spans.size()) - 1; i >= 0; --i) {
     if (!spans[i].predict) continue;
     any_predict = true;
@@ -1184,7 +1186,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
     RunGroup(pf_head_, true, true);
     if (lm_head_lora_.dev.Valid())
       crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
-    ArgmaxKernel<<<1, 1024>>>(logits_, kVocab, ids_ + i);
+    LaunchHeadArgmax(logits_, 1, ids_ + i, partial_, scores ? scores + i : nullptr);
     if (i > 0)
       HIP_OK(hipMemcpyAsync(logits_ + (size_t)i * kVocab, logits_, kVocab * sizeof(float), hipMemcpyDeviceToDevice, 0));
   }

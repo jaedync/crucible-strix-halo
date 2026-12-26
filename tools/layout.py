@@ -31,6 +31,7 @@ RANKS = {
     'model/glm5next': 3,
     'model/deepseekv41': 3,
     'model/nemochonk': 3, 'model/nemochonk/kernels': 3,
+    'runtime/device': 1,  # standalone HIP ABI shared by format and model heads
     'runtime': 4,
     'serve': 5,
     'cli': 6,
@@ -60,7 +61,7 @@ class Row:
     decide: str
 
 
-MODULE_DIRS = {'engine': 'engine', 'bench': 'bench/kernels'}
+MODULE_DIRS = {'engine': 'engine', 'bench': 'bench/kernels', 'runtime/device': 'engine/runtime'}
 
 
 def module_dir(module: str) -> str:

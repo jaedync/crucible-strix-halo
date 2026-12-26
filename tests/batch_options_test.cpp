@@ -34,7 +34,13 @@ int main() {
   assert(file.prompts.size() == 1 && file.prompts[0] == std::vector<int>({1, 2, 3}));
   std::remove(path);
   const auto good = Parse({"--streams", "8", "--ids", "1,2,248044", "--n", "16"});
-  assert(good.streams == 8 && good.prompts.size() == 8 && good.n == 16);
+  assert(good.streams == 8 && good.prompts.size() == 8 && good.n == 16 && !good.deepconf);
+#ifdef QWEN4_MODEL_TARGET
+  assert(Parse({"--streams", "1", "--ids", "1", "--deepconf", "1"}).deepconf);
+#else
+  try { Parse({"--streams", "1", "--ids", "1", "--deepconf", "1"}); assert(false); }
+  catch (const std::invalid_argument& e) { assert(std::string(e.what()).find("Qwen4") != std::string::npos); }
+#endif
   assert(good.prompts[3] == std::vector<int>({1, 2, 248044}));
   assert(Parse({"--streams", "2", "--ids", "1", "--prefill", "4096"}).prefill_rows == 4096);
   assert(Parse({"--streams", "2", "--ids", "1", "--prefill", "0"}).prefill_rows == 0);
@@ -44,6 +50,7 @@ int main() {
            {"--streams", "2", "--ids", "-1"}, {"--streams", "2", "--ids", "248320"},
            {"--streams", "2", "--ids", "1,,2"}, {"--streams", "2", "--ids", "1x"},
            {"--streams", "2", "--ids", "1", "--spec", "2"},
+           {"--streams", "2", "--ids", "1", "--deepconf", "2"},
            {"--streams", "2", "--ids", "1", "--lookup", "1"},
            {"--streams", "2", "--ids", "1", "--n", "2x"},
            {"--streams", "2", "--ids", "1", "--n", "0"},

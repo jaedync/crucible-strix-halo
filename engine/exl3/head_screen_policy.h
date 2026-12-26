@@ -27,6 +27,14 @@ inline constexpr float kHeadScreenMaxShortlistMargin = 8.0f;
 // Keep >= 1 GiB free UMA headroom above the screen allocation so tight memory configs auto-disable cleanly.
 inline constexpr size_t kHeadScreenMinHeadroomBytes = 1024ull << 20;
 
+template <class Specs>
+constexpr bool HeadScreenCanSelect(const Specs& specs, int rows) {
+  for (int r = 0; r < rows; ++r) {
+    if (specs.k[r] > kHeadScreenMaxShortlistK || !(specs.margin[r] <= kHeadScreenMaxShortlistMargin)) return false;
+  }
+  return true;
+}
+
 enum class HeadScreenHint : uint8_t {
   kTopK = 0,    // Default: rescore top-64 128-token blocks (8,192 exact tokens)
   kGreedy = 1,  // Greedy decode: rescore top-32 128-token blocks (4,096 exact tokens)
@@ -104,8 +112,12 @@ constexpr size_t HeadScreenScratchBytes(int I, int O) {
   return maxima + chosen + rescored + partial + done + x_saved;
 }
 
-constexpr size_t HeadScreenTotalBytes(int I, int O) {
-  return HeadScreenWeightBytes(I, O) + HeadScreenScratchBytes(I, O);
+constexpr size_t HeadScreenErrorBytes(int I, int O, bool confidence) {
+  return confidence && I == kHeadScreenDimQwen4 ? size_t(O / 128) * sizeof(float) : 0;
+}
+
+constexpr size_t HeadScreenTotalBytes(int I, int O, bool confidence = false) {
+  return HeadScreenWeightBytes(I, O) + HeadScreenScratchBytes(I, O) + HeadScreenErrorBytes(I, O, confidence);
 }
 
 constexpr bool HeadScreenFitsMemory(size_t device_free, size_t host_free, size_t needed_bytes) {
