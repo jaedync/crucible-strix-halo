@@ -74,6 +74,8 @@ pub struct EngineConfig {
     pub tool_sampling_multi_ready: bool,
     pub tool_match_ready: bool,
     pub thinking_dry_ready: bool,
+    /// The engine takes `tool_start_closes_thinking` and `think_end_closes_tool`.
+    pub thinking_tool_markers_ready: bool,
     pub think_moe_start_ready: bool,
     /// The engine tells apart paused requests with equal tokens by the `slot_generation` of the pause.
     pub pause_id_ready: bool,
@@ -122,6 +124,7 @@ impl Default for EngineConfig {
             tool_sampling_multi_ready: false,
             tool_match_ready: false,
             thinking_dry_ready: false,
+            thinking_tool_markers_ready: false,
             think_moe_start_ready: false,
             pause_id_ready: false,
             router_bias_ready: false,
@@ -223,6 +226,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.tool_sampling_multi_ready = int_of(ready.get("tool_sampling_multi")) == Some(1);
     config.tool_match_ready = config.tool_sampling_multi_ready && int_of(ready.get("tool_match_len")) == Some(1);
     config.thinking_dry_ready = int_of(ready.get("thinking_dry")) == Some(1);
+    config.thinking_tool_markers_ready = int_of(ready.get("thinking_tool_markers")) == Some(1);
     config.think_moe_top_k_max = match ready.get("think_moe_top_k_max") {
         None => 0,
         Some(Value::Int(n)) if (0..=MAX_THINK_MOE_TOP_K).contains(n) => *n,

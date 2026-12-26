@@ -163,5 +163,8 @@ At `max_tokens` 16,384, the answer room of v0.57.0 and the current one are equal
 - The rates come from one model family and one task set. The replay shows how often a guard acts on recorded text.
   It does not show the text that the model writes after a penalty.
 - Text that is an exact repeat by request can meet both stages. For example, a thought that writes one 20-word sentence more than three times gets the penalty.
+- Mistral 5 Nano and DeepSeek V4.1 can call a tool from an open thought. The penalty and the loop guard end at the start of that call.
+  Qwen 4, Flash-Next and GLM-5.3 can quote a call in a thought, and only the end of the reply shows that it is a real call.
+  A real call in an open thought of these families can therefore get the penalty.
 - A loop with fewer than 8 different tokens runs for 2,048 tokens before the loop guard acts. The answer room closes it earlier if `max_tokens` is small.
 - The answer room can end a thought that would find the answer later. A larger `max_tokens` gives the thought more room.

@@ -604,7 +604,8 @@ impl Service {
                 options.insert("thinking_dry".into(), crate::thinking_loop::thinking_dry_spec());
             }
         }
-        if request.tool_sampling.is_some() {
+        // A call can end an open thought (SchedFamilyPolicy::tool_start_closes_thinking), also without tool_sampling.
+        if request.tool_sampling.is_some() || (options.contains_key("think_end_id") && request.offers_tools()) {
             if self.tokenizer.has("tool_start_id") {
                 options.insert("tool_start_id".into(), self.tokenizer.tool_start_id());
             }

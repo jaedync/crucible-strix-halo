@@ -406,6 +406,131 @@ fn resumed_jobs_split_prefill_before_the_first_generated_think_end_and_restore_a
     assert!(!fresh.payload.contains_key("in_tool_call"));
 }
 
+const PING: &str = r#""tools":[{"type":"function","function":{"name":"ping"}}]"#;
+
+/// An engine of this family that has every phase control. `extra` adds ready fields.
+fn family_engine(arch: &str, vocab: i64, extra: &str) -> Shared {
+    let event = json(&format!(
+        r#"{{"event":"ready","context":128,"output_sampling":1,"tool_sampling":1,"tool_sampling_multi":1,
+        "tool_match_len":1,"thinking_dry":1,"think_moe_top_k_max":32{extra},
+        "model":{{"arch":"{arch}","vocab":{vocab},"eos":2,"layers":4,"hidden":64}}}}"#
+    ));
+    let mut cfg = EngineConfig { context: 128, stop_ids: vec![2], markers: [35, 9, 2], ..Default::default() };
+    validate_ready_base(&mut cfg, &event).expect("valid ready");
+    Shared::new(cfg, Arc::new(SystemClock), Arc::new(CaptureSink::default()))
+}
+
+/// Without tool_sampling, the engine still learns that a call ends an open thought, so the loop penalty of the thought
+/// does not apply to the JSON of the call.
+#[test]
+fn the_engine_gets_the_rules_of_the_reply_parser_for_tool_markers_in_a_thought() {
+    let dry = crucible_server::thinking_loop::thinking_dry_spec();
+    let nemo = SubmitOptions::from_dict(&dict! {
+        "think_end_id" => 35, "tool_start_id" => 9, "tool_end_id" => 2, "thinking_dry" => dry.clone(),
+    });
+    let dsml = SubmitOptions::from_dict(&dict! {
+        "think_end_id" => 128_799, "tool_start_id" => Value::Null, "tool_end_id" => Value::Null,
+        "tool_start_ids" => vec![Value::Int(30), Value::Int(128_825), Value::Int(10_699)],
+        "tool_end_ids" => vec![Value::Int(1718), Value::Int(128_825), Value::Int(10_699)],
+        "thinking_dry" => dry,
+    });
+    let markers = r#","thinking_tool_markers":1"#;
+    let sampling = r#","tool_sampling":{}"#;
+    let none = format!(r#"{PING},"tool_choice":"none""#);
+    // (family, vocabulary, options, start field, ready field, request, tool_start_closes_thinking, think_end_closes_tool)
+    for (arch, vocab, options, field, extra, request, start_closes, end_closes) in [
+        ("nemochonk", 262_144, &nemo, "tool_start_id", markers, PING.to_string(), true, false),
+        ("nemochonk", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), true, true),
+        // Without tools the parser reads a call marker in a thought as text.
+        ("nemochonk", 262_144, &nemo, "tool_start_id", markers, none.clone(), false, false),
+        ("nemochonk", 262_144, &nemo, "tool_start_id", markers, r#""tools":null"#.into(), false, false),
+        ("nemochonk", 262_144, &nemo, "tool_start_id", markers, format!(r#""tools":null{sampling}"#), false, true),
+        // An older engine refuses the fields.
+        ("nemochonk", 262_144, &nemo, "tool_start_id", "", format!("{PING}{sampling}"), false, false),
+        ("deepseek_v41", 129_280, &dsml, "tool_start_ids", markers, PING.to_string(), true, false),
+        ("deepseek_v41", 129_280, &dsml, "tool_start_ids", markers, format!("{PING}{sampling}"), true, false),
+        ("deepseek_v41", 129_280, &dsml, "tool_start_ids", markers, none, false, false),
+        // These families end a thought only at the end tag.
+        ("qwen4_exp", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), false, false),
+        ("qwen4_moe", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), false, false),
+        ("qwen4_dense", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), false, false),
+        ("glm5_next", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), false, false),
+        ("inkling2_loop", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), false, false),
+        ("hy4flash", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), false, false),
+        ("hy_v4_flash", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), false, false),
+        ("muse_glimmer", 262_144, &nemo, "tool_start_id", markers, format!("{PING}{sampling}"), false, false),
+    ] {
+        let shared = family_engine(arch, vocab, extra);
+        assert!(shared.config().policy().family.is_known(), "{arch}");
+        let j = job(&shared, &chat(&format!(r#""enable_thinking":true,{request}"#)), options);
+        let note = format!("{arch} {extra} {request}");
+        let flag = |key: &str| j.payload.get(key).map(Value::truthy);
+        assert_eq!(flag("tool_start_closes_thinking"), start_closes.then_some(true), "{note}");
+        assert_eq!(flag("think_end_closes_tool"), end_closes.then_some(true), "{note}");
+        assert_eq!(j.payload.contains_key(field), start_closes || request.contains("tool_sampling"), "{note}");
+        assert_eq!(j.payload.contains_key("tool_end_id"), field == "tool_start_id" && request.contains("tool_sampling"));
+        check(&j.payload, "in_thinking", "1");
+    }
+}
+
+/// The engine never gets a tool start that it must refuse, and a request without phases keeps its wire bytes.
+#[test]
+fn a_tool_start_that_the_engine_refuses_is_not_sent() {
+    let shared = family_engine("nemochonk", 262_144, r#","thinking_tool_markers":1"#);
+    let request = chat(&format!(r#""enable_thinking":true,"output_sampling":{{}},{PING}"#));
+    for start in [Value::Int(35), Value::Null, Value::Int(262_144)] {
+        let options = SubmitOptions::from_dict(&dict! {"think_end_id" => 35, "tool_start_id" => start});
+        let j = job(&shared, &request, &options);
+        for key in ["tool_start_id", "tool_start_ids", "tool_start_closes_thinking"] {
+            assert!(!j.payload.contains_key(key), "{key}");
+        }
+    }
+    let plain = job(&shared, &chat(&format!(r#""enable_thinking":true,{PING}"#)), &SubmitOptions::new());
+    for key in ["in_thinking", "tool_start_id", "tool_start_closes_thinking", "think_end_closes_tool"] {
+        assert!(!plain.payload.contains_key(key), "{key}");
+    }
+}
+
+/// A new job for the rest of a reply starts in the phase that the parser has at that token.
+#[test]
+fn a_continuation_starts_after_a_call_that_ended_the_thought() {
+    let markers = r#","thinking_tool_markers":1"#;
+    let nemo = family_engine("nemochonk", 262_144, markers);
+    let options = SubmitOptions::from_dict(&dict! {"think_end_id" => 35, "tool_start_id" => 9, "tool_end_id" => 2});
+    let fields = format!(r#""enable_thinking":true,"tool_sampling":{{}},"think_moe_top_k":8,{PING}"#);
+    let request = chat(&fields);
+    let prompt = [1, 3, 4];
+    for (output, in_tool, end) in [
+        (&[34, 50, 9, 60, 32][..], true, "5"),
+        (&[34, 50, 9, 60, 35], false, "5"),
+        (&[34, 50, 35, 34, 9, 60, 35], false, "5"),
+        (&[34, 50, 35, 34, 9, 60], true, "5"),
+    ] {
+        let ids = [&prompt[..], output].concat();
+        let follow = continuation_request(&request, 4, &prompt, Some(false));
+        let j = build_job(&nemo, &ids, &follow, &options).unwrap();
+        assert_eq!(j.payload.contains_key("in_tool_call"), in_tool, "{output:?}");
+        check(&j.payload, "think_moe_end", end);
+        check(&j.payload, "in_thinking", "0");
+    }
+
+    // The job can also end in the middle of a DSML opener.
+    let dsv = family_engine("deepseek_v41", 129_280, markers);
+    let options = SubmitOptions::from_dict(&dict! {
+        "think_end_id" => 128_799,
+        "tool_start_ids" => vec![Value::Int(30), Value::Int(128_825), Value::Int(10_699)],
+        "tool_end_ids" => vec![Value::Int(1718), Value::Int(128_825), Value::Int(10_699)],
+    });
+    let open = continuation_request(&request, 4, &prompt, Some(true));
+    let j = build_job(&dsv, &[1, 3, 4, 50, 30, 128_825], &open, &options).unwrap();
+    check(&j.payload, "in_thinking", "1");
+    check(&j.payload, "tool_match_len", "2");
+    let call = continuation_request(&request, 4, &prompt, Some(false));
+    let j = build_job(&dsv, &[1, 3, 4, 50, 30, 128_825, 10_699, 32], &call, &options).unwrap();
+    check(&j.payload, "in_tool_call", "1");
+    check(&j.payload, "think_moe_end", "6");
+}
+
 proptest! {
     #[test]
     fn replay_the_committed_suffix_not_prior_turns_or_discarded_tokens(

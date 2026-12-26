@@ -553,6 +553,30 @@ static void RunMultiTokenToolCase(const std::string& ckpt_dir) {
     CHECK(ar_full.size() == 14u);
     CHECK(sp_full == ar_full);
   }
+
+  // A call in an open thought ends the thought and its expert route, with and without drafts. phase_sampling_test checks
+  // where the drafts stop.
+  crucible::ffi::OpenRequest thought = base;
+  thought.phases.in_thinking = true;
+  thought.phases.think_moe_top_k = cfg.geom.num_experts_per_tok == 1 ? 2 : 1;
+  thought.phases.think_end_id = cfg.geom.vocab_size - 1;
+  int calls = 0;
+  for (uint64_t seed : {11ULL, 29ULL, 71ULL, 137ULL}) {
+    thought.seed = seed;
+    thought.phases.tool_start_ids.clear();
+    thought.phases.tool_start_closes_thinking = false;
+    const auto open_thought = run_sess(thought, false);
+    for (const int at : {1, 3, 4, 6}) {
+      thought.phases.tool_start_ids = {open_thought.begin() + at, open_thought.begin() + at + 2};
+      if (std::find(open_thought.begin(), open_thought.end(), thought.phases.think_end_id) != open_thought.end()) continue;
+      thought.phases.tool_start_closes_thinking = true;
+      const auto ar_call = run_sess(thought, false);
+      CHECK(run_sess(thought, true) == ar_call);
+      CHECK(std::equal(ar_call.begin(), ar_call.begin() + 2, open_thought.begin()));
+      calls += ar_call != open_thought;
+    }
+  }
+  CHECK(calls > 0);
 }
 
 // Writes a valid 256-token ByteLevel tokenizer.json for synthetic DeepSeek-V4.1 checkpoints.

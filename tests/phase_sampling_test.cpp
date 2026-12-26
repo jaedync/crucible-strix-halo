@@ -6,6 +6,7 @@
 #include "../engine/runtime/constraint_vocab.h"
 #include <cassert>
 #include <map>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -633,6 +634,293 @@ void TestThinkingDryPhaseOnly() {
   }
 }
 
+// How the reply parser of a family reads its markers (rust/crucible-chat/src). The server sends the two rules.
+struct Markers {
+  const char* family;
+  std::vector<int> start, stop;
+  bool start_closes_thinking, end_closes_tool;
+  bool Single() const { return start.size() == 1 && stop.size() == 1; }
+};
+constexpr int kOpenThought = 0, kCloseThought = 1, kMarkerVocab = 10;
+const std::vector<Markers> kFamilies{
+    {"nemochonk", {2}, {4}, true, true},                 // [TOOL_CALLS] and </s>: nemochonk/output.rs
+    {"deepseekv41", {2, 3, 5}, {4, 3, 5}, true, false},  // a DSML calls block: deepseekv41/dsml/prose.rs
+    {"overlapping delimiters", {2, 2, 3}, {4, 2}, true, true},
+    {"qwen4, flashnext, glm5next, hy4", {2}, {4}, false, false},  // thinking.rs
+    {"inkling2", {2}, {kCloseThought}, false, false},             // <|end_message|> closes each body: inkling2.rs
+};
+
+std::string IdList(const std::vector<int>& ids) {
+  std::string out;
+  for (const int id : ids) out += (out.empty() ? "" : ",") + std::to_string(id);
+  return "[" + out + "]";
+}
+
+// A request as crucible-server sends it. Each phase has its own seed, so a draw shows the phase that made it.
+sampling::Phases WirePhases(const Markers& m, const sampling::Options& base, bool tool_sampling) {
+  std::string line = R"({"in_thinking":1,"think_end_id":1,"output_sampling":{"temperature":1.5},)"
+                     R"("thinking_dry":{"multiplier":2,"allowed_length":2,"range":64,"min_matches":1,"min_distinct":1})";
+  if (tool_sampling) line += R"(,"tool_sampling":{"temperature":1,"presence_penalty":0.5})";
+  line += m.start.size() == 1 ? R"(,"tool_start_id":)" + std::to_string(m.start[0]) : R"(,"tool_start_ids":)" + IdList(m.start);
+  line += m.stop.size() == 1 ? R"(,"tool_end_id":)" + std::to_string(m.stop[0]) : R"(,"tool_end_ids":)" + IdList(m.stop);
+  if (m.start_closes_thinking) line += R"(,"tool_start_closes_thinking":1)";
+  if (m.end_closes_tool) line += R"(,"think_end_closes_tool":1)";
+  line += "}";
+  st::Scanner s(line);
+  PhaseParser parser;
+  s.Expect('{');
+  while (!s.Peek('}')) {
+    const std::string key = s.Str();
+    s.Expect(':');
+    if (!parser.Read(key, s)) throw std::runtime_error("unknown field " + key);
+    s.Separator('}');
+  }
+  sampling::Phases p;
+  parser.Apply(p, base, kMarkerVocab, 32, /*allow_multi_tool=*/true);
+  p.output_sampling->seed = 2;
+  if (p.tool_sampling) p.tool_sampling->seed = 3;
+  return p;
+}
+
+// The phase after each prefix, from the whole text and with no match cursor. phases[i] is the phase of token i.
+std::vector<sampling::Phase> PhasesOf(const Markers& m, bool tool_sampling, const std::vector<int>& tokens) {
+  using enum sampling::Phase;
+  std::vector<sampling::Phase> phases{Thinking};
+  size_t from = 0;  // the first token after the last change of phase
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    const auto ends_with = [&](const std::vector<int>& marker) {
+      return i + 1 - from >= marker.size() && std::equal(marker.begin(), marker.end(), tokens.begin() + i + 1 - marker.size());
+    };
+    auto next = phases.back();
+    const bool close = tokens[i] == kCloseThought;
+    if (next == Thinking && close) next = Output;
+    else if (next == Thinking && m.start_closes_thinking && ends_with(m.start)) next = tool_sampling ? ToolCall : Output;
+    else if (next == Output && tool_sampling && ends_with(m.start)) next = ToolCall;
+    else if (next == ToolCall && ((close && m.end_closes_tool) || ends_with(m.stop))) next = Output;
+    if (next != phases.back()) from = i + 1;
+    phases.push_back(next);
+  }
+  return phases;
+}
+
+std::vector<int> MarkerText(const Markers& m, std::mt19937& rng, size_t length) {
+  std::vector<int> out{kOpenThought};
+  while (out.size() < length) {
+    switch (rng() % 8) {
+      case 0: out.push_back(kOpenThought); break;
+      case 1: out.push_back(kCloseThought); break;
+      case 2: case 3: out.insert(out.end(), m.start.begin(), m.start.end()); break;
+      case 4: out.insert(out.end(), m.stop.begin(), m.stop.end()); break;
+      case 5: out.push_back(m.start[rng() % m.start.size()]); break;
+      default: out.push_back(6 + int(rng() % 4));
+    }
+  }
+  out.resize(length);
+  return out;
+}
+
+// Any order of markers gives the phase of the reply parser, for each family, and a request that resumes there is valid.
+void TestMarkerOrders() {
+  using enum sampling::Phase;
+  std::mt19937 rng(20261226);
+  sampling::Options base;
+  base.temperature = 1;
+  for (const auto& m : kFamilies) {
+    int calls_in_thinking = 0, closed_calls = 0, markers_in_thinking = 0;
+    for (int round = 0; round < 4000; ++round) {
+      const bool tool_sampling = round % 4 != 0;
+      const auto p = WirePhases(m, base, tool_sampling);
+      const auto tokens = MarkerText(m, rng, 1 + rng() % 48);
+      const auto expected = PhasesOf(m, tool_sampling, tokens);
+      auto state = p.InitialState();
+      for (size_t i = 0; i < tokens.size(); ++i) {
+        const auto before = state;
+        state = p.Step(state, tokens[i]);
+        assert(state.phase == expected[i + 1]);
+        assert(p.Step(state, -1) == state);
+        assert(!m.Single() || (p.Next(before.phase, tokens[i]) == state.phase && state.match_len == 0));
+        // A thought never opens again, and only an open thought has the loop penalty.
+        assert(state.phase != Thinking || before.phase == Thinking);
+        assert(p.Active(base, state.phase).DryActive() == (state.phase == Thinking));
+        assert(state.phase != ToolCall || p.tool_sampling);
+        if (tokens[i] == kCloseThought) assert(state.phase == Output || (state.phase == ToolCall && !m.end_closes_tool));
+        calls_in_thinking += before.phase == Thinking && state.phase == ToolCall;
+        closed_calls += before.phase == ToolCall && tokens[i] == kCloseThought && state.phase == Output;
+        markers_in_thinking += state.phase == Thinking && tokens[i] == m.start.back();
+
+        auto resumed = p;
+        resumed.in_thinking = state.phase == Thinking;
+        resumed.in_tool_call = state.phase == ToolCall;
+        resumed.tool_match_len = state.match_len;
+        assert(resumed.Error(kMarkerVocab, 32, true).empty());
+        assert(resumed.InitialState() == state);
+      }
+    }
+    assert((calls_in_thinking > 100) == m.start_closes_thinking);
+    assert((closed_calls > 100) == (m.end_closes_tool || m.stop[0] == kCloseThought));
+    assert(markers_in_thinking > 100 || (m.Single() && m.start_closes_thinking));
+  }
+}
+
+// The channels of nemochonk/output.rs. A group that opens in a thought is a rehearsal if [/THINK] follows, else a call.
+void TestNemoChonkReplyChannels() {
+  enum class Channel { Answer, Reasoning, Call };
+  std::mt19937 rng(392);
+  const auto& m = kFamilies[0];
+  const auto p = WirePhases(m, {}, true);
+  int unclosed_calls = 0, rehearsals = 0;
+  for (int round = 0; round < 20000; ++round) {
+    auto channel = Channel::Answer;
+    bool in_thought = false, first_thought = true;
+    auto phase = p.InitialState();
+    for (const int token : MarkerText(m, rng, 2 + rng() % 40)) {
+      const auto before = channel;
+      if (token == m.stop[0]) {
+        unclosed_calls += channel == Channel::Call && in_thought;
+        break;
+      }
+      if (channel == Channel::Call) {
+        if (token == kCloseThought && in_thought) channel = Channel::Answer;
+        else if (token == kCloseThought || token == kOpenThought) break;  // invalid_control: the group fails
+      } else if (token == kOpenThought) channel = Channel::Reasoning;
+      else if (token == kCloseThought) channel = Channel::Answer;
+      else if (token == m.start[0]) {
+        in_thought = channel == Channel::Reasoning;
+        channel = Channel::Call;
+      }
+      rehearsals += before == Channel::Call && channel == Channel::Answer;
+      first_thought &= channel == Channel::Reasoning;
+      phase = p.Step(phase, token);
+      const auto want = channel == Channel::Call ? sampling::Phase::ToolCall
+                        : first_thought          ? sampling::Phase::Thinking
+                                                 : sampling::Phase::Output;
+      assert(phase.phase == want);
+    }
+  }
+  assert(unclosed_calls > 500 && rehearsals > 500);
+}
+
+// Drafts that are accepted, cut or refused around each marker give the tokens, the phase and the counts of serial output.
+void TestSpeculationAcrossMarkers() {
+  std::mt19937 rng(7);
+  sampling::Options base;
+  base.temperature = 1;
+  base.seed = 1;
+  for (const auto& m : kFamilies) {
+    for (int round = 0; round < 400; ++round) {
+      const bool tool_sampling = round % 4 != 0;
+      const auto p = WirePhases(m, base, tool_sampling);
+      const auto script = MarkerText(m, rng, 64);
+      std::vector<std::vector<float>> logits;
+      for (const int likely : script) {
+        std::vector<float> row(kMarkerVocab);
+        for (float& v : row) v = float(rng() % 100) / 50;
+        row[size_t(likely)] += 5;
+        logits.push_back(std::move(row));
+      }
+      std::vector<int> serial;
+      auto plain = sampling::RequestPenalties(std::vector{kOpenThought}, base, p, kMarkerVocab);
+      for (size_t n = 0; n < script.size(); ++n) {
+        serial.push_back(sampling::Draw(logits[n], p.Active(base, PhasesOf(m, tool_sampling, serial).back()), plain, n));
+        plain.Add(serial.back());
+      }
+
+      const auto expected = PhasesOf(m, tool_sampling, serial);
+      auto history = sampling::RequestPenalties(std::vector{kOpenThought}, base, p, kMarkerVocab);
+      auto state = p.InitialState();
+      for (size_t at = 0; at < serial.size();) {
+        const size_t rows = std::min<size_t>(serial.size() - at, 1 + rng() % 8);
+        std::vector<int> drafts(serial.begin() + at, serial.begin() + at + rows - 1);
+        for (int& draft : drafts) if (rng() % 8 == 0) draft = int(rng() % kMarkerVocab);
+        std::vector<int> made;
+        if (m.Single()) {
+          std::vector<float> flat;
+          for (size_t row = 0; row < rows; ++row) flat.insert(flat.end(), logits[at + row].begin(), logits[at + row].end());
+          made = sampling::MatchAcceptPhased(drafts, std::vector<int>(rows), base, p, state.phase, at, flat, kMarkerVocab,
+              [](int) -> std::vector<float> { throw std::logic_error("unexpected copy"); }, &history);
+        } else {
+          sampling::ProvisionalTokens prefix(history);
+          auto ahead = state;
+          for (size_t row = 0; row < rows; ++row) {
+            made.push_back(sampling::Draw(logits[at + row], p.Active(base, ahead.phase), history, at + row));
+            ahead = p.Step(ahead, made.back());
+            if (row >= drafts.size() || drafts[row] != made.back()) break;
+            prefix.Add(made.back());
+          }
+        }
+        for (const int token : made) {
+          assert(token == serial[at++]);
+          state = p.Step(state, token);
+          history.Add(token);
+          assert(state.phase == expected[at]);
+        }
+      }
+      for (int id = 0; id < kMarkerVocab; ++id) assert(history.Count(id) == plain.Count(id));
+    }
+  }
+}
+
+// One pass has one router. No kept draft can end a routed thought, and a draft before the marker stays.
+void TestRoutedDraftsStopAtTheThoughtEnd() {
+  std::mt19937 rng(14);
+  for (const auto& m : kFamilies) {
+    auto p = WirePhases(m, {}, true);
+    p.think_moe_top_k = 4;
+    int cut_at_tool = 0;
+    for (int round = 0; round < 4000; ++round) {
+      const auto tokens = MarkerText(m, rng, 24);
+      auto state = p.InitialState();
+      size_t at = 0;
+      for (const size_t stop = rng() % 16; at < stop; ++at) state = p.Step(state, tokens[at]);
+      std::vector<int> drafts(tokens.begin() + at, tokens.end()), buckets(drafts.size());
+      const auto all = drafts;
+      p.LimitDrafts(drafts, state.phase, 8, buckets);
+      assert(std::equal(drafts.begin(), drafts.end(), all.begin()) && buckets.size() == drafts.size());
+      if (state.phase != sampling::Phase::Thinking) {
+        assert(drafts.size() == all.size());
+        continue;
+      }
+      auto ahead = state;
+      for (const int draft : drafts) {
+        ahead = p.Step(ahead, draft);
+        assert(ahead.phase == sampling::Phase::Thinking);
+      }
+      if (drafts.size() == all.size()) continue;
+      const int next = all[drafts.size()];
+      assert(next == kCloseThought || (m.start_closes_thinking && next == m.start.back()));
+      assert(!m.Single() || p.Step(ahead, next).phase != sampling::Phase::Thinking);
+      cut_at_tool += next != kCloseThought;
+    }
+    assert((cut_at_tool > 100) == m.start_closes_thinking);
+  }
+}
+
+void TestThinkingToolMarkerProtocol() {
+  const std::string head = R"({"ids":[1],"thinking_dry":{},)", ids = R"("in_thinking":1,"think_end_id":35,"tool_start_id":9)";
+  const auto r = ParseServeRequest(head + ids + R"(,"tool_start_closes_thinking":1})", 64);
+  assert(r.tool_start_closes_thinking && !r.think_end_closes_tool && !r.tool_sampling);
+  // Without tool_sampling a call has the output settings.
+  assert(r.Next(r.Initial(), 9) == sampling::Phase::Output);
+  assert(!ParseServeRequest(head + ids + "}", 64).tool_start_closes_thinking);
+  Rejected(head + ids + R"(,"tool_start_closes_thinking":2})", "tool_start_closes_thinking must be 0 or 1");
+  Rejected(head + ids + R"(,"think_end_closes_tool":-1})", "think_end_closes_tool must be 0 or 1");
+  const char* needs = "thinking tool markers require";
+  for (const char* flag : {R"("tool_start_closes_thinking":1})", R"("think_end_closes_tool":1})"}) {
+    Rejected(R"({"ids":[1],"tool_start_id":9,)" + std::string(flag), needs);
+    Rejected(R"({"ids":[1],"think_end_id":35,)" + std::string(flag), needs);
+    Rejected(R"({"ids":[1],"think_end_id":35,"tool_start_id":35,)" + std::string(flag), needs);
+  }
+  // A resume can split a tool start in a thought only if that tool start can end the thought.
+  auto p = WirePhases(kFamilies[1], {}, false);
+  p.tool_match_len = 2;
+  assert(p.Error(kMarkerVocab, 32, true).empty() && p.Step(p.InitialState(), 5).phase == sampling::Phase::Output);
+  p.tool_match_len = 3;
+  assert(!p.Error(kMarkerVocab, 32, true).empty());
+  p.tool_match_len = 2;
+  p.tool_start_closes_thinking = false;
+  assert(!p.Error(kMarkerVocab, 32, true).empty());
+}
+
 void TestReadyField() {
   assert(BatchReadyOutputSamplingField() ==
          R"(,"output_sampling":1,"tool_sampling":1,"thinking_dry":1,"think_moe_top_k_max":32)");
@@ -652,6 +940,11 @@ int main() {
   TestGreedyThinkingDry();
   TestGuardedZeroId();
   TestToolSamplingInSpans();
+  TestMarkerOrders();
+  TestNemoChonkReplyChannels();
+  TestSpeculationAcrossMarkers();
+  TestRoutedDraftsStopAtTheThoughtEnd();
+  TestThinkingToolMarkerProtocol();
   TestReadyField();
   std::puts("PASS: phase_sampling_test");
   return 0;

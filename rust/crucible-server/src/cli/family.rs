@@ -227,6 +227,11 @@ pub struct SchedFamilyPolicy {
     pub penalty_prompt_when_thinking: bool,
     /// Model family opens thinking by default without relying on GLM marker IDs.
     pub think_open_from_model: bool,
+    /// The reply parser ends an open thought at a tool start, if the request offers tools.
+    pub tool_start_closes_thinking: bool,
+    /// The reply parser reads a call before a think end as a rehearsal, and the answer goes on. This is false for
+    /// DeepSeek V4.1: a think end in the arguments of its calls is text.
+    pub think_end_closes_tool: bool,
     /// Require the engine's `engram_token_map` handshake after `ready`.
     pub requires_engram_map: bool,
     /// Validate NemoChonk Nano fixed ready layout invariants.
@@ -973,6 +978,8 @@ impl FamilyId {
             supports_route_dump: false,
             penalty_prompt_when_thinking: false,
             think_open_from_model: false,
+            tool_start_closes_thinking: false,
+            think_end_closes_tool: false,
             requires_engram_map: false,
             validates_nano_ready_layout: false,
             uses_reported_decode_rows: false,
@@ -993,6 +1000,8 @@ impl FamilyId {
                 supports_route_dump: true,
                 penalty_prompt_when_thinking: true,
                 think_open_from_model: true,
+                tool_start_closes_thinking: true,
+                think_end_closes_tool: true,
                 validates_nano_ready_layout: true,
                 uses_reported_decode_rows: true,
                 single_pass_interleave_cap: Some(NANO_CONTENDED_ROWS),
@@ -1005,6 +1014,7 @@ impl FamilyId {
             },
             Self::DeepseekV41 => SchedFamilyPolicy {
                 supports_think_moe_override: true,
+                tool_start_closes_thinking: true,
                 requires_engram_map: true,
                 default_prefill: DefaultPrefill::ContextCap(4096),
                 ..base

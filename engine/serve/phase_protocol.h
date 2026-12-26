@@ -112,6 +112,8 @@ class PhaseParser {
     else if (key == "in_thinking") options_.in_thinking = Flag(key, s);
     else if (key == "in_tool_call") options_.in_tool_call = Flag(key, s);
     else if (key == "tool_match_len") options_.tool_match_len = RequestInt(s);
+    else if (key == "tool_start_closes_thinking") options_.tool_start_closes_thinking = Flag(key, s);
+    else if (key == "think_end_closes_tool") options_.think_end_closes_tool = Flag(key, s);
     else if (key == "think_moe_top_k") {
       options_.think_moe_top_k = RequestInt(s);
       if (options_.think_moe_top_k < 1) throw std::runtime_error("think_moe_top_k must be positive");
@@ -170,6 +172,8 @@ class PhaseParser {
     if (value != 0 && value != 1) {
       if (key == "think_moe_alpha_norm") throw std::runtime_error("think_moe_alpha_norm must be 0 or 1");
       if (key == "in_thinking") throw std::runtime_error("in_thinking must be 0 or 1");
+      if (key == "tool_start_closes_thinking") throw std::runtime_error("tool_start_closes_thinking must be 0 or 1");
+      if (key == "think_end_closes_tool") throw std::runtime_error("think_end_closes_tool must be 0 or 1");
       throw std::runtime_error("in_tool_call must be 0 or 1");
     }
     return value == 1;
