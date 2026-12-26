@@ -3,6 +3,67 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.59.0 (2026-12-26)
+
+### Highlights
+
+- Crucible now includes **Hy4.1-flash** as its eighth model plugin. It supports vision, speculative decoding and a 1M-token context (`#449`, `#455`, `#460`, `#467`).
+- **NemoChonk Nano 95B** used less than 55 GiB of idle GPU memory. Time to first token fell from 603.5 to 408.1 ms on a warm 32K prompt (`#457`, `#465`).
+- New prompts can start between slow decode rounds. The scheduler now starts the timer at the end of each round. Thanks to @zyf0717 (`#394`).
+
+### Hy4.1-flash
+
+- The EXL3 plugin supports a 27-layer vision encoder and DFly2-LC speculative decoding. Setup accepts `hy4flash` and `hy4flash-xylo` (`#449`, `#455`, `#460`).
+- The plugin reads the official BF16 or K4 Engram table from NVMe. The table uses 0 B of wired GPU memory. Median cold reads took 301.6 µs for BF16 and 304.6 µs for K4 with 16 workers (`#460`).
+- Tier 0 BF16 remains the default for paged KV. The KV cache used 15 GiB for one 1M-token stream or four 256K-token streams. Peak GTT usage was 95.7 GiB (`#460`, `#467`).
+- The plugin reuses projection tiles and limits long greedy drafts in batches. All 188 kernels in `libcrucible_hy4flash.so` used zero scratch space and had zero register spills (`#467`).
+
+The Radeon 8060S tests used ROCm 10.2 and real weights (`#467`). All 1,030 paired greedy token IDs matched.
+
+| Workload | Throughput (tok/s) |
+|---|---:|
+| One stream, plain autoregressive decode | 14.92 |
+| One stream, EXL3 DFly2-LC | 42.15 |
+| One stream, official BF16 DFly2-LC | 46.99 |
+| Four streams, speculative decode, total | 52.60 |
+| Cold prefill, 4K / 16K / 32K | 575.8 / 551.0 / 534.6 |
+
+### NemoChonk Nano 95B
+
+- Native prefill now handles unaligned panels and saves checkpoints during a pass. The `full-k54` kernels accelerate batch verification and decode across multiple streams (`#440`, `#456`).
+- The warm 32K test spent 6.0 ms outside prefill before the first token (`#457`).
+- The WMMA kernels avoid memory bank conflicts. The `down_gate` kernel reached 47.21 TFLOP/s. Cold prefill reached 3,388.7 tok/s at 16K and 3,048.2 tok/s at 128K (`#465`).
+- The Radeon 8060S test used `full-k54` with `--streams 1 --ctx 147456 --no-vision`. Idle GTT usage was 54,918.5 MiB (`#465`).
+- Tool retries preserve leading spaces. The Responses API keeps calls, text and thoughts in order across split UTF-8 characters. The server converts `null` tool parameters to `{}` to match v15. Replay ignores ambiguous marks and split replies. The loop guard resets when a thought starts again (`#464`).
+
+### Sampling and serving
+
+- Greedy `--thinking-loop-guard` uses a screened GPU argmax when the repetition penalty does not apply. This applies to Qwen 4, GLM-5.3, DeepSeek V4.1, Flash-Next and NemoChonk (`#456`, `#463`).
+- With the guard on versus off, the throughput difference changed from -8.03% to +0.23% on Qwen 4. It changed from -1.46% to -0.25% on GLM-5.3 and from -3.50% to +0.02% on DeepSeek V4.1 (`#463`).
+- Phase sampling follows the tool parser for all eight families. NemoChonk and DeepSeek V4.1 end thinking when the parser accepts a tool call. The server sends the new settings only to plugins that report `thinking_tool_markers: 1` (`#466`).
+- The native APIs accept `ignore_eos`. All plugins share `PassWait` for long prompts. Request limits and unified memory estimates now match engine allocations (`#439`, `#442`, `#444`).
+- The server skips library finalizers if a plugin pass is active at exit. This prevents a shutdown crash across all families (`#461`, `#431`).
+
+### Model changes
+
+- **Muse-Glimmer:** The engine pairs `FrontTile` operations. GQA-4 attention shares KV reads across four query heads (`#446`). In the default mode, the server reserves the FP16 tile at startup. This removed a 254 MiB allocation at first wide prefill (`#461`).
+- **Muse-Glimmer:** `crucible_turn` now counts tokens by frame recipient, including partial and interleaved frames. Thanks to @audit8mind for the fix (`#462`, `#458`).
+- **Qwen 4:** Stage 1 improves row selection, routing and prompt batching. The memory estimate uses the actual draft weights (`#438`). We verified the paged KV model with Quint and TLC and replayed 141 traces against C++. The pool recovers pages after failed transfers and prevents invalid writes to disk (`#450`).
+- **Inkling 2:** Autoregressive attention uses a 70-VGPR DPP kernel for GQA-3. Draft verification uses split-K WMMA flash attention (`#454`).
+- **DeepSeek V4.1:** Paged KV preserves checkpoints across prompt splits and pauses. The engine validates pages on reload and protects pending DSpark state (`#452`).
+- **GLM-5.3:** The engine checks shared draft indices and reuses the EXL3 half-precision matrix kernel (`#453`).
+
+### Experimental Qwen 4 synthesis
+
+- The optional `-pro` mode combines mixed forks with DeepConf scores from the GPU. The server rejects requests if the required capabilities or calibration are missing (`#443`, `#445`, `#451`).
+- Selection and synthesis preserve the requested output format. The server adjusts the synthesis budget to the available context (`#459`).
+
+### Development and evaluation
+
+- We split the C++ runtime and serving headers and the Rust scheduler backend into smaller modules (`#437`).
+- The NemoChonk scoreboard covers 12 tests and includes AgentX replay. The v3 KLD corpus aligns beginning-of-sequence tokens and checks top-K widths (`#441`, `#448`).
+- Local builds can reuse compiler output. Each worktree has a separate Cargo output directory (`#447`).
+
 ## v0.58.2 (2026-12-25)
 
 ### Highlights

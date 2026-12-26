@@ -1,6 +1,6 @@
 # Crucible
 
-A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), serving Mistral 5 Nano and four other MoE families.
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.59.0` adds [Hy4.1-flash](docs/HY4_FLASH_DESIGN.md) as the eighth model family.
 
 | Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
@@ -10,7 +10,7 @@ A native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`), servi
 | **[GLM 5.3 Flash](docs/models/glm5.md)**<br>MTP-3 · `v0.58.2` | EXL3 `2.60 bpw` (default `glm5`), **`91 GB` (`2.32 bpw`, `glm5-91g`)** (vision)<br>128 GB · 1M ctx | **762** | **30.7 / 29.9** | **63.6**<br>`--lookup 7` | **48.7 / 47.4**<br>4 streams |
 | **[DeepSeek V4.1 Flash](docs/models/deepseek.md)**<br>DSpark 5 · `v0.58.2` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,136** | **36.3 / 27.7** | **59.3**<br>`--lookup 7` | **84.0 / 72.7**<br>8 streams |
 
-*\* Copy on `v0.58.2`. See [Inkling-2-Mini](docs/models/inkling2.md), [Muse-Glimmer-1.5-30B](docs/models/muse-glimmer.md), and [Benchmarks](docs/BENCHMARKS.md) for full sweeps.*
+*\* Copy on `v0.58.2`. See [Inkling-2-Mini](docs/models/inkling2.md), [Muse-Glimmer-1.5-30B](docs/models/muse-glimmer.md) and [Benchmarks](docs/BENCHMARKS.md).*
 
 ## Install and serve
 
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.58.2 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.59.0 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
