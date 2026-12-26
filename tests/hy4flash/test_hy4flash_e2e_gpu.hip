@@ -258,9 +258,13 @@ void VisionAndWrap(Server& server, const fs::path& root) {
 void Spill(Server& server) {
   // Hold 15 of 16 pages active. Releasing the only cacheable page then
   // crosses the low-water mark, not just the write-through threshold.
-  server.Start(1, Ids(15 * 64 - 1, 7), 0, 2);
-  server.Start(2, Ids(64, 9), 0, 1, -1, "");
-  server.Finish({1}, false);
+  Ids active;
+  for (int id = 1; id < kMaxBatchSlots; ++id) {
+    active.push_back(id);
+    server.Start(id, {7}, 0, 2);
+  }
+  server.Start(kMaxBatchSlots, Ids(64, 9), 0, 1, -1, "");
+  server.Finish(active, false);
 }
 
 void Reload(Server& server) {
