@@ -1,6 +1,8 @@
 //! Golden prompts from mistral-common 2.0.0rc1, ChatCompletionRequest.from_openai,
 //! MistralTokenizer.encode_chat_completion, and the Nano Preview v15 tekken.json.
-use crucible_chat::nemochonk::{dropped_controls, prompt, prompt_with_replies, render, Parser, Segment, Tekken};
+use crucible_chat::nemochonk::{
+    dropped_controls, is_control, prompt, prompt_with_replies, render, Parser, Segment, Tekken,
+};
 use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
 use crucible_chat::tools::ToolError;
@@ -447,4 +449,14 @@ fn parser_with_ignore_eos_keeps_emitting_tokens_after_eos() {
     assert_eq!(content, "Hello world!");
     assert_eq!(reasoning, "plan more");
     assert!(parser.finish().unwrap().is_empty());
+}
+
+#[test]
+fn is_control_matches_exact_v15_control_table() {
+    for valid in [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 17, 18, 32, 34, 35, 36, 37] {
+        assert!(is_control(valid), "expected control id {valid}");
+    }
+    for invalid in [0u32, 11, 14, 15, 16, 19, 31, 33, 38, 999, 1000, 262_143] {
+        assert!(!is_control(invalid), "unexpected control id {invalid}");
+    }
 }

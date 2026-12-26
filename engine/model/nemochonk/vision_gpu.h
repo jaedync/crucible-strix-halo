@@ -405,14 +405,14 @@ __global__ void __launch_bounds__(256) ScatterEmbedOverridesKernel(
 }  // namespace vision_detail
 
 // Dedicated aliased GPU scratch arena allocated only when --vision 1 is active.
-// Exact size fits within kVisionWorkspaceBytes (528 MiB at 4K rows / 672 MiB at 16K rows).
+// Exact size fits within kVisionWorkspaceBytes (528 MiB across 4K..16K pass sizes).
 struct VisionGpuWorkspace {
   Buffer arena;
   float* x = nullptr;            // [12100, 2048] = 99.1 MB
   float* buf_h = nullptr;        // [12100, 2048] = 99.1 MB
-  float* out = nullptr;          // [3025, 3072]  = 37.2 MB (also override upload staging up to kChunk rows)
+  float* out = nullptr;          // [3025, 3072]  = 37.2 MB (also sliced override upload staging)
   uint8_t* rgb_u8 = nullptr;     // [1540 * 1540 * 3] = 7.1 MB
-  int* override_rows = nullptr;  // [kChunk] = 16 KB
+  int* override_rows = nullptr;  // [kVisionMaxMergedTokens] = 12.1 KB
 
   // Aliased phase buffers (max phase = 3 * [12100, 2048] = 297.4 MB):
   // Phase 1 (Attention):
@@ -442,11 +442,11 @@ struct VisionGpuWorkspace {
     const size_t nh = size_t(kVisionMaxPatches) * size_t(kVisionHidden);
     x = reinterpret_cast<float*>(take(nh * sizeof(float)));
     buf_h = reinterpret_cast<float*>(take(nh * sizeof(float)));
-    // out doubles as prefill override embed staging (up to kChunk rows x 3072 = 50.3 MB).
-    const size_t out_floats = std::max(size_t(kVisionMaxMergedTokens), size_t(kChunk)) * size_t(kWidth);
+    // out doubles as sliced prefill override embed staging (up to kVisionMaxMergedTokens per slice).
+    const size_t out_floats = size_t(kVisionMaxMergedTokens) * size_t(kWidth);
     out = reinterpret_cast<float*>(take(out_floats * sizeof(float)));
     rgb_u8 = take(size_t(kVisionMaxImageSize) * size_t(kVisionMaxImageSize) * 3u);
-    override_rows = reinterpret_cast<int*>(take(size_t(kChunk) * sizeof(int)));
+    override_rows = reinterpret_cast<int*>(take(size_t(kVisionMaxMergedTokens) * sizeof(int)));
 
     const size_t phase_base = off;
     auto phase_take = [&](size_t& cur, size_t bytes) -> uint8_t* {
@@ -613,11 +613,15 @@ inline void ScatterEmbedOverrides(Storage* dst, VisionGpuWorkspace& ws,
   const int count = int(local_rows.size());
   Require(count <= kChunk && flat_embeds.size() == size_t(count) * size_t(kWidth) && max_rows > 0,
           "invalid embed override span");
-  Buffer::Upload(ws.override_rows, local_rows.data(), local_rows.size_bytes());
-  Buffer::Upload(ws.out, flat_embeds.data(), flat_embeds.size_bytes());
-  vision_detail::ScatterEmbedOverridesKernel<<<dim3(kWidth / 256, count), 256>>>(
-      dst, ws.override_rows, ws.out, streams, row_shift, max_rows);
-  HIP_OK(hipGetLastError());
+  for (int off = 0; off < count; off += kVisionMaxMergedTokens) {
+    const int slice = std::min(kVisionMaxMergedTokens, count - off);
+    Buffer::Upload(ws.override_rows, local_rows.data() + off, size_t(slice) * sizeof(int));
+    Buffer::Upload(ws.out, flat_embeds.data() + size_t(off) * size_t(kWidth),
+                   size_t(slice) * size_t(kWidth) * sizeof(float));
+    vision_detail::ScatterEmbedOverridesKernel<<<dim3(kWidth / 256, slice), 256>>>(
+        dst, ws.override_rows, ws.out, streams, row_shift, max_rows);
+    HIP_OK(hipGetLastError());
+  }
 }
 
 }  // namespace crucible::nemochonk::gpu

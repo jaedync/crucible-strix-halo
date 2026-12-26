@@ -623,6 +623,7 @@ void CheckOwnership() {
 struct Packed : Fake {
   struct Bank : Fake {
     uint32_t prompt = 0;
+    int prompt_end = 0;
     Race race{};
     int kept = 0;
   };
@@ -650,6 +651,7 @@ struct Packed : Fake {
   void SavePrompt() override {
     assert(resume);
     banks[selected].prompt = banks[selected].state;
+    banks[selected].prompt_end = banks[selected].end;
   }
   void FinishTail(std::span<const int> tail, int pos, bool) override {
     auto& b = banks[selected];
@@ -1350,6 +1352,11 @@ struct HotPathPagedMock : Packed {
     // CapturePagedCheckpoint zero-initializes the 31.67 MiB buffer; avoid re-faulting all pages on every mock capture.
     std::memcpy(dst, &banks[slot].state, sizeof(uint32_t));
     std::memcpy(dst + 4, &banks[slot].end, sizeof(int));
+  }
+  bool ExtractPromptGdpCheckpoint(int slot, uint8_t* dst) override {
+    std::memcpy(dst, &banks[slot].prompt, sizeof(uint32_t));
+    std::memcpy(dst + 4, &banks[slot].prompt_end, sizeof(int));
+    return true;
   }
   void RestoreGdpCheckpoint(int slot, const uint8_t* src) override {
     std::memcpy(&banks[slot].state, src, sizeof(uint32_t));
@@ -5975,6 +5982,10 @@ int main(int argc,char** argv) {
         void ExtractGdpCheckpoint(int, uint8_t* dst) override {
           std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes);
         }
+        bool ExtractPromptGdpCheckpoint(int, uint8_t* dst) override {
+          std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes);
+          return true;
+        }
         void RestoreGdpCheckpoint(int, const uint8_t*) override {}
         void ExtractKvPage(int32_t, uint8_t* dst) override {
           std::memset(dst, 0, crucible::kNemoPagePayloadBytes);
@@ -7007,6 +7018,180 @@ int main(int argc,char** argv) {
     assert(s_native.PagePool()->PlanPrefix(t_all, r.ids).matched_nodes.size() == 1);
     assert(s_native.PagePool()->PlanPrefix(base, r.ids).matched_nodes.empty());
     std::puts("NemoChonk native prefill StateTenant and SpillIdentityKey isolation test passed");
+  }
+  {
+    // Part A warm-serve overhead tests:
+    // (1) Off-grid prompts with mid-pass checkpoint fusion run in one Prefill span (no grid split).
+    // (2) Deferred prompt capture skips ExtractGdpCheckpoint during PrefillOne and Decode Step 1, then flushes
+    //     from PromptBank on Step 2 or Release/Open so regenerates hit the exact prompt state.
+    // (3) Silent [THINK] Token 0 opener skips speculation on Step 1 (root-only Target(1)), restores spec on Step 2,
+    //     and preserves CRUCIBLE_EXACT=1 behavior.
+    // (4) HostCheckpointStore recycles superseded GDP buffers with zero leaked bytes, and M1: a failing refresh
+    //     extract preserves the previously stored grid checkpoint.
+    struct WarmSpyMock final : HotPathPagedMock {
+      std::vector<int> span_lengths;
+      std::vector<int> step_depths;
+      std::vector<size_t> step_lookups;
+      int extract_live_calls = 0;
+      int extract_prompt_calls = 0;
+      int extract_mid_calls = 0;
+      int save_prompt_calls = 0;
+      bool rebase = true;
+      bool emit_think_first = false;
+      bool fail_live_extract = false;
+      int active_mid_row = 0;
+      uint32_t saved_mid_state = 0;
+      int saved_mid_end = 0;
+      bool saved_mid_valid = false;
+      std::array<std::vector<uint8_t>, kMaxSlots> saved_prompt_bank;
+      int PassRows() const override { return 4096; }
+      bool NeedsRebase() const override { return rebase; }
+      bool SupportsMidPassCheckpoint() const override { return true; }
+      void SetMidPassCheckpointRow(int row) override { active_mid_row = row > 0 ? row : 0; }
+      void SavePrompt() override {
+        ++save_prompt_calls;
+        HotPathPagedMock::SavePrompt();
+        auto& bank = saved_prompt_bank[size_t(selected)];
+        bank.resize(crucible::kNemoGdpCheckpointBytes);
+        HotPathPagedMock::ExtractGdpCheckpoint(selected, bank.data());
+      }
+      void ExtractGdpCheckpoint(int slot, uint8_t* dst) override {
+        ++extract_live_calls;
+        if (fail_live_extract) throw std::runtime_error("injected extract failure");
+        HotPathPagedMock::ExtractGdpCheckpoint(slot, dst);
+      }
+      void ExtractMidPassCheckpoint(int slot, uint8_t* dst) override {
+        assert(slot == selected && saved_mid_valid && dst != nullptr);
+        std::memcpy(dst, &saved_mid_state, sizeof(saved_mid_state));
+        std::memcpy(dst + 4, &saved_mid_end, sizeof(saved_mid_end));
+        saved_mid_valid = false;
+        ++extract_mid_calls;
+      }
+      bool ExtractPromptGdpCheckpoint(int slot, uint8_t* dst) override {
+        ++extract_prompt_calls;
+        const auto& bank = saved_prompt_bank[size_t(slot)];
+        if (bank.size() != crucible::kNemoGdpCheckpointBytes) return false;
+        std::memcpy(dst, bank.data(), bank.size());
+        return true;
+      }
+      void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+        span_lengths.push_back(int(ids.size()));
+        saved_mid_valid = false;
+        if (active_mid_row > 0 && active_mid_row < int(ids.size())) {
+          HotPathPagedMock::Prefill(ids.first(size_t(active_mid_row)), pos, 0, mtp);
+          saved_mid_state = banks[selected].state;
+          saved_mid_end = banks[selected].end;
+          saved_mid_valid = true;
+          HotPathPagedMock::Prefill(ids.subspan(size_t(active_mid_row)), pos + active_mid_row, logits, mtp);
+        } else {
+          HotPathPagedMock::Prefill(ids, pos, logits, mtp);
+        }
+        if (emit_think_first && logits > 0) banks[selected].greedy[0] = kThinkStart;
+      }
+      void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) override {
+        for (const auto& r : rows) {
+          step_depths.push_back(r.depth);
+          step_lookups.push_back(r.lookup.size());
+        }
+        HotPathPagedMock::DecodeBatch(rows, accept);
+      }
+    };
+
+    // (1) + (2) + (3): 540-token thinking prompt runs in ONE Prefill span (fusing grid=512), defers off-grid
+    // prompt capture until Step 2, and uses root-only depth=0 / lookup=0 on the silent [THINK] opener step.
+    WarmSpyMock spy;
+    spy.emit_think_first = true;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 64;
+    NemoSession sess(spy, 4096, true, 512, true, 1, {}, opts);
+    OpenRequest r;
+    r.ids.resize(540);
+    std::iota(r.ids.begin(), r.ids.end(), 1000);
+    r.ids.back() = kEndInst;
+    r.max_tokens = 12;
+    r.spec = 3;
+    r.lookup = 7;
+    r.lookup_min = 3;
+    r.default_stop = false;
+    r.phases.in_thinking = true;
+    r.phases.think_end_id = kThinkEnd;
+    sess.Open(1, r);
+    const auto ev_pre = sess.PrefillBatch({1});
+    assert(ev_pre.size() == 1 && ev_pre[0].token == kThinkStart);
+    assert(spy.span_lengths == (std::vector<int>{540}));  // Single unsplit 540-token pass!
+    assert(spy.save_prompt_calls == 1);
+    assert(spy.extract_mid_calls == 1);
+    assert(spy.extract_live_calls == 0 && spy.extract_prompt_calls == 0);  // Off-grid prompt capture deferred!
+
+    // Step 1: silent [THINK] opener -> depth=0 and no lookup, still no prompt capture flush!
+    (void)sess.VerifyStep({1});
+    assert(spy.step_depths.size() == 1 && spy.step_depths[0] == 0 && spy.step_lookups[0] == 0);
+    assert(spy.extract_live_calls == 0 && spy.extract_prompt_calls == 0);
+
+    // Step 2: flushes deferred prompt capture from PromptBank and restores full spec depth=3!
+    (void)sess.VerifyStep({1});
+    assert(spy.extract_prompt_calls == 1 && spy.extract_live_calls == 0);
+    assert(spy.step_depths.size() == 2 && spy.step_depths[1] == 3);
+    sess.Close(1);
+
+    // Regenerate must hit all 540 tokens from the deferred prompt-bank capture!
+    const auto ev_regen = sess.Open(2, r);
+    assert(ev_regen.front().cached_tokens == 540);
+    sess.Close(2);
+
+    // M1 regression: a failing refresh extract on a grid-aligned prompt must leave the existing grid checkpoint intact.
+    {
+      WarmSpyMock m1_spy;
+      NemoSession m1_sess(m1_spy, 4096, true, 512, true, 1, {}, opts);
+      OpenRequest r_grid = r;
+      r_grid.ids.resize(512);
+      r_grid.max_tokens = 1;
+      (void)RunTurn(m1_sess, 1, r_grid);
+      assert(m1_sess.GdpCheckpointCountForTest() == 1);
+      const size_t before_bytes = m1_sess.HostCheckpointBytesForTest();
+      assert(before_bytes >= crucible::kNemoGdpCheckpointBytes);
+      r_grid.cache_control = "refresh";
+      m1_spy.fail_live_extract = true;
+      bool threw = false;
+      try {
+        m1_sess.Open(2, r_grid);
+        (void)m1_sess.PrefillBatch({2});
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      assert(threw);
+      assert(m1_sess.GdpCheckpointCountForTest() == 1);
+      assert(m1_sess.HostCheckpointBytesForTest() == before_bytes);
+    }
+
+    // Multi-turn supersede recycles checkpoint buffers cleanly while keeping bounded memory.
+    OpenRequest mt = r;
+    for (int t = 0; t < 4; ++t) {
+      for (int k = 0; k < 36; ++k) mt.ids.push_back(2000 + t * 37 + k);
+      mt.ids.push_back(kEndInst);
+      mt.max_tokens = 4;
+      const auto rep = RunTurn(sess, uint64_t(10 + t), mt);
+      mt.ids.insert(mt.ids.end(), rep.begin(), rep.end());
+    }
+    // Request 1's sibling reply branch (1) + latest turn prompt & reply on mt's lineage (2) = 3 total.
+    assert(sess.OffGridCheckpointCountForTest() == 3);
+    assert(sess.HostCheckpointBytesForTest() <= (256ULL << 20));
+
+    // CRUCIBLE_EXACT=1 keeps normal spec depth on Step 1.
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    {
+      WarmSpyMock ex_spy;
+      ex_spy.emit_think_first = true;
+      ex_spy.rebase = false;
+      NemoSession ex_sess(ex_spy, 4096, true, 512, true, 1, {}, opts);
+      ex_sess.Open(1, r);
+      (void)ex_sess.PrefillBatch({1});
+      (void)ex_sess.VerifyStep({1});
+      assert(ex_spy.step_depths.size() == 1 && ex_spy.step_depths[0] == 3);
+      ex_sess.Close(1);
+    }
+    unsetenv("CRUCIBLE_EXACT");
+    std::puts("NemoChonk Part A warm-serve overhead tests passed");
   }
   {
     // DRY-only thinking loop guard and grammar screening certification + lazy Readout fallback.

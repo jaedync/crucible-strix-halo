@@ -110,6 +110,7 @@
     "build/tests/nemochonk/test_loader": 50.29,
     "build/tests/nemochonk/test_routed_grouped_moe": 15.0,
     "build/tests/nemochonk/test_trunk": 11.47,
+    "build/tests/nemochonk/test_workspace_layout": 3.0,
     "build/tests/nonfinite_inject_test": 3.41,
     "build/tests/numerics_mode_test": 4.47,
     "build/tests/packed_state_test": 2.14,

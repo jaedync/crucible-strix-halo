@@ -333,6 +333,8 @@ class Model {
                             int /*count*/, bool /*include_draft*/) {}
   virtual void CopyOverflowToPage(int /*slot*/, int32_t /*dst_page*/, int /*count*/, bool /*include_draft*/) {}
   virtual void ExtractGdpCheckpoint(int /*slot*/, uint8_t* /*dst_host*/) {}
+  // Extracts the prompt-end recurrent state saved by SavePrompt(). False when no saved prompt bank exists.
+  virtual bool ExtractPromptGdpCheckpoint(int /*slot*/, uint8_t* /*dst_host*/) { return false; }
   virtual void RestoreGdpCheckpoint(int /*slot*/, const uint8_t* /*src_host*/) {}
   // Optional mid-pass GDP + anchor checkpoint during a single Prefill() span.
   virtual bool SupportsMidPassCheckpoint() const { return false; }
