@@ -246,7 +246,7 @@ inline hipError_t LaunchFastIndexScoresF16(const DsaIndexQuery* query, const Dsa
                                            float* scores, DsaBatch batch, hipStream_t stream) {
   if (!batch.valid()) return hipErrorInvalidValue;
   if (!batch.queries || !batch.context) return hipSuccess;
-  if (!query || (!pages && !batch.idx_segs) || !scores) return hipErrorInvalidValue;
+  if (!query || (!pages && (!batch.idx_segs || !batch.page_ids)) || !scores) return hipErrorInvalidValue;
   const int blocks = (batch.context + 63) / 64;
   for (int q0 = 0; q0 < batch.queries; q0 += kMaxMultiQuery) {
     const int qn = std::min(kMaxMultiQuery, batch.queries - q0);
@@ -276,7 +276,8 @@ inline hipError_t LaunchFastIndexScoresF16(const DsaIndexQuery* query, const Dsa
 template <class Batch, bool DraftShift = false>
 inline hipError_t LaunchFastIndexScoresF16Batch(const DsaIndexQuery* query, float* scores,
                                                 Batch batch, int queries, hipStream_t stream) {
-  if (queries < 0 || batch.context < 0) return hipErrorInvalidValue;
+  if (queries < 0 || queries > 65535 || batch.context < 0 || batch.context > kDsaContext)
+    return hipErrorInvalidValue;
   if (!queries || !batch.context) return hipSuccess;
   if (!query || !scores || !batch.rows) return hipErrorInvalidValue;
   const dim3 grid((batch.context + 63) / 64, queries);
@@ -436,13 +437,14 @@ inline hipError_t LaunchFastMqaDecode(const float* q, const DsaKvRow* cache, con
   if constexpr (std::is_same_v<Batch, DsaBatch>) {
     if (!batch.valid() || queries != batch.queries) return hipErrorInvalidValue;
   } else {
-    if (queries < 0 || batch.context < 0) return hipErrorInvalidValue;
+    if (queries < 0 || queries > 65535 || batch.context < 0 || batch.context > kDsaContext)
+      return hipErrorInvalidValue;
   }
   if (count < 0 || count > kDsaTopK) return hipErrorInvalidValue;
   if (!queries) return hipSuccess;
   if (!q || !out) return hipErrorInvalidValue;
   if constexpr (std::is_same_v<Batch, DsaBatch>) {
-    if (batch.context && !cache && !batch.kv_segs) return hipErrorInvalidValue;
+    if (batch.context && !cache && (!batch.kv_segs || !batch.page_ids)) return hipErrorInvalidValue;
     if (count && !ids) return hipErrorInvalidValue;
   } else {
     if (!batch.rows) return hipErrorInvalidValue;

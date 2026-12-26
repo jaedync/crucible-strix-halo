@@ -346,13 +346,14 @@ static void Experts(bool down) {
       NK_CHECK(hipMemset(y.ptr,0xff,y.n*sizeof(float)));
     }
   }
-  // H3/M1 replay-span regression: repeated expert IDs at spans 33, 64, 65, 155, and 320
+  // H3/M1 replay-span regression: repeated expert IDs at exact spans 33, 64, 65, 155, and 320
   // with distinct per-slice input values, zero routes, and invalid expert padding.
   if (!down) {
     for (int span : {33,64,65,155,320}) {
       const int rows=std::max(1,(span+9)/10), slots=rows*10;
       std::vector<int> routes(slots,512);
-      for (int i=0;i<span;++i) routes[i]=(i==span-1 && span>=64) ? 0 : 2;
+      for (int i=0;i<span;++i) routes[i]=2;
+      if (span<slots) routes[span]=0;
       std::vector<float> hx(size_t(rows)*k);
       for (int r=0;r<rows;++r) {
         // Vary magnitude and sign distinctly across every slice boundary (32 routes = 3..4 rows).
@@ -363,6 +364,12 @@ static void Experts(bool down) {
       NK_CHECK(PrepareInput(dx.ptr,dx.ptr,dx.n,true,nullptr));
       Buffer<int> dids(routes);
       NK_CHECK(GroupRoutes<true>(dids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+      {
+        const auto plan=tiles.Get();
+        bool saw_span=false;
+        for (int i=0;i<slots;++i) if (plan[i].expert==2 && plan[i].span==span) saw_span=true;
+        assert(saw_span);
+      }
       for (int r=0;r<rows;++r)
         NK_CHECK(ExpertDecode<true>(table.ptr,dids.ptr+10*r,1,dx.ptr+size_t(r)*k,done.ptr+size_t(r)*10*n,false,true,nullptr));
       const auto ref=done.Get();

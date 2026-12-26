@@ -222,6 +222,107 @@ void ExerciseMultiSlotSingleActive(const char* ckpt) {
     std::printf("multi-slot single-active parity PASS (sampled=%d, tokens=%zu)\n", int(sampled), multi.size());
   }
 }
+
+// R2-H2: verify non-exact M=8 (narrow) and M=9/16 (wide linear + wide branched tree)
+// match serial M=1 decode bitwise across logits and target state, including the 2048->2049 boundary.
+void ExerciseWideVerify(Network& net, int pos) {
+  std::vector<int> prefix(pos, 1460);
+  prefix.front() = 1;
+  net.Reset();
+  net.SetRace({1., std::log(.005) - 1e-6, 42, true});
+  net.Prefill(prefix, 0, 1, true);
+  std::vector<uint8_t> saved(net.SnapshotBytes(pos, false));
+  net.Transfer(pos, saved.data(), false, false);
+  auto restore = [&] {
+    net.Transfer(pos, saved.data(), true, false);
+    net.Readout();
+  };
+
+  float* wide_gdp_saved = nullptr;
+  Require(hipMalloc(&wide_gdp_saved, dflash2_gpu::kWideGdpSavedBytes) == hipSuccess, "hipMalloc wide_gdp_saved");
+  struct WideFree {
+    float* ptr;
+    ~WideFree() {
+      if (ptr) (void)hipFree(ptr);
+    }
+  } wide_guard{wide_gdp_saved};
+
+  const std::array<int, 16> pool = {
+      1032, 1050, 1043, 1418, 1034, 1055, 1077, 1110, 1122, 1150, 1201, 1217, 1230, 1255, 1280, 1301};
+  auto make_fork = [](int m, bool branched) {
+    DFlashTreeFork f{};
+    if (!branched) return f;
+    f.branched = true;
+    if (m == 8) {
+      // [0..5] + [0 -> 6 -> 7]
+      f.parent[6] = 0;
+      f.parent[7] = 6;
+    } else if (m == 9) {
+      // [0..6] + [0 -> 7 -> 8]
+      f.parent[7] = 0;
+      f.parent[8] = 7;
+    } else {
+      // [0..9] + [0 -> 10 -> 11 -> 12] + [2 -> 13 -> 14 -> 15]
+      f.parent[10] = 0;
+      f.parent[11] = 10;
+      f.parent[12] = 11;
+      f.parent[13] = 2;
+      f.parent[14] = 13;
+      f.parent[15] = 14;
+    }
+    return f;
+  };
+
+  int cases_ok = 0;
+  for (int m : {8, 9, 16}) {
+    for (bool branched : {false, true}) {
+      const DFlashTreeFork fork = make_fork(m, branched);
+      const std::span<const int> input(pool.data(), size_t(m));
+      const std::vector<int> leaves = branched ? std::vector<int>{m - 1, (m == 16 ? 9 : m - 3)}
+                                               : std::vector<int>{m - 1};
+      for (int last : leaves) {
+        restore();
+        std::vector<float> raw;
+        net.VerifyWideTree(pos, input, fork, wide_gdp_saved,
+                           [&](int, int, std::span<const int> toks, DFlashTreeFork plan) {
+                             Require(plan == fork && toks.size() == input.size(), "wide tree changed");
+                             for (int j = 0; j < m; ++j) {
+                               auto row = net.Logits(j);
+                               raw.insert(raw.end(), row.begin(), row.end());
+                             }
+                             return last + 1;
+                           });
+        int8_t path[crucible::dflash::kBlockRows];
+        const int kept = fork.Path(last, path) + 1;
+        Require(net.LogitRows() == kept, "wide tree rejected row visible");
+        std::vector<uint8_t> expected(net.SnapshotBytes(pos + kept, false)), actual(expected.size());
+        net.Transfer(pos + kept, actual.data(), false, false);
+        auto check = [&](int phys, int row) {
+          const auto logits = net.Logits(row);
+          if (std::memcmp(raw.data() + size_t(phys) * kVocab, logits.data(), kVocab * sizeof(float))) {
+            std::fprintf(stderr, "wide pos=%d m=%d branched=%d last=%d phys=%d row=%d\n", pos, m, int(branched), last,
+                         phys, row);
+            throw std::runtime_error("wide tree logit mismatch");
+          }
+        };
+        for (int j = 0; j < kept; ++j) check(path[j], j);
+        restore();
+        for (int j = 0; j < kept; ++j) {
+          const int idx = path[j];
+          auto tok = input.subspan(idx, 1);
+          net.Target(tok, pos + j, 1);
+          net.Commit(tok, pos + j, false);
+          check(idx, 0);
+        }
+        net.Transfer(pos + kept, expected.data(), false, false);
+        Require(actual == expected, "wide tree left a different GDP, anchor, KV or index prefix");
+        ++cases_ok;
+      }
+    }
+  }
+  std::printf("wide verify pos=%d M=8/9/16 linear+branched cases=%d full-logit and full-state parity PASS\n", pos,
+              cases_ok);
+}
 }  // namespace
 
 int main(int argc,char** argv) {
@@ -236,6 +337,7 @@ int main(int argc,char** argv) {
       for (int pos:{62,2046,2110}) Exercise(net,pos);
       Exercise(net,62,{12,false});
       Exercise(net,2046,{32,true});
+      for (int pos:{62,2046,2110}) ExerciseWideVerify(net,pos);
     }
     ExerciseMultiSlotSingleActive(argv[1]);
   } catch (const std::exception& e) {

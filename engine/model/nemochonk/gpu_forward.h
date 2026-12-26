@@ -816,9 +816,9 @@ class Cache {
     if (context <= k::kDsaTopK)
       k::dsa_detail::pack_index<><<<m, 160>>>(nullptr, ik, nullptr, nullptr, pages_, pos, dev_page_ids_, shift, dev_idx_segs_);
     else HIP_OK(k::launch_dsa_pack_index(iq, ik, iw, a->queries, pages_, m, pos, nullptr, dev_page_ids_, shift, dev_idx_segs_));
-    // Keep the reduction identical across verify widths.
+    // Keep the reduction identical across verify widths (including M = 9..32 wide linear verify).
     using namespace k::dsa_detail;
-    const bool panel = !exact && (prefill || m > kLookupRows);
+    const bool panel = !exact && (prefill || m > kBatchRows);
     const int splits = panel ? 2 : AttentionScratch::kSplits;
     // Beyond the 32K single-panel boundary, streaming windowed FP16 selection keeps a 32 MiB
     // window score tile + running top-k inside scratch (48 MiB <= 108 MiB) across 512 queries

@@ -835,7 +835,7 @@ class Network final : public Model {
     if (pass_) Require(m>0 && m<=gpu::kBatchRows && rows==m,"invalid packed target");
     else
     Require(m > 0 && m <= PassRows() && pos >= 0 && pos <= cap_-m && rows >= 0 &&
-            rows <= std::min(m, dflash_active_ ? dflash::kBlockRows : Workspace::kLogitRows),
+            rows <= std::min(m, (dflash_active_ || dflash_wide_verify_) ? dflash::kBlockRows : Workspace::kLogitRows),
             "invalid target span");
     pass_wait_.Begin(m > kernels::linear::kShortPass);
 #else
@@ -1115,6 +1115,7 @@ class Network final : public Model {
   void DecodeBatchWide(std::span<const DecodeRow>, const AcceptWideRows&) override;
   // The first draft has already stored its KV using the real anchor.
   void VerifyTree(int pos,TreeWindow window,MoeRoute route,const AcceptRows&);
+  void VerifyWideTree(int pos,std::span<const int> tokens,DFlashTreeFork fork,float* wide_gdp_saved,const AcceptWideRows&);
   void SetRace(Race race) override { slot_->race=race; }
   const Packet* Candidates(int row) const override {
     return !exact_ && (pass_ ? selected_[row]==-2 : slot_->race.temperature>0) ? &packets_[row] : nullptr;
@@ -1672,7 +1673,7 @@ class Network final : public Model {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (dflash_wide_verify_) {
       dflash2_gpu::LaunchWideGdpScan(m, w.params, io, reinterpret_cast<float*>(slot_->live.Data()),
-                                     dflash_gpu_->WideGdpSaved(), layer, dflash_wide_fork_, nullptr);
+                                     WideGdpSaved(), layer, dflash_wide_fork_, nullptr);
     } else if (fork_.Branched()) {
       const auto saved=gpu::State(slot_->saved.Data(),layer,true);
       kernels::gdp_detail::scan<512,true,false,true><<<kernels::kGdpHeads,512>>>(
@@ -1941,7 +1942,8 @@ class Network final : public Model {
       if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,bptr,m);
       else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,bptr,a_->down,m);
       if (!draft && RouteDumpActive()) DumpGpuIndices(w.moe_index,m,false);
-      gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
+      gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,
+                   pass_!=nullptr || verifying_);
       if (exact_) {
         Ops::Mix(a_->mixture,a_->gpu.expert_out,a_->weights,kLatent,m);
         Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
@@ -2222,38 +2224,9 @@ class Network final : public Model {
   int cap_, logit_rows_ = 0;
   std::vector<float> host_;
 #ifdef __HIPCC__
-  void AttendWideTree16(int layer, int pos, int m) {
-    auto& kv = slot_->kv[layer];
-    auto* att = &a_->gpu.attention;
-    auto row = kv.Row(pos);
-    HIP_OK(kernels::launch_dsa_pack_kv(a_->k, a_->v, static_cast<kernels::DsaKvRow*>(row.kv), m, nullptr,
-                                       row.page_ids, pos, row.kv_segs));
-    const int context = pos + m;
-    const int count = std::min(context, kernels::kDsaTopK);
-    if (context <= kernels::kDsaTopK) {
-      kernels::dsa_detail::pack_index<><<<m, 160>>>(nullptr, a_->ik, nullptr, nullptr, row.pages, pos,
-                                                    row.page_ids, 0, row.idx_segs);
-      dflash2_gpu::LaunchTreeIds16(att->ids, count, pos, m, dflash_wide_fork_, nullptr);
-      kernels::DsaBatch batch{m, context, pos, row.page_ids, row.kv_segs, row.idx_segs};
-      HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
-          a_->q, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, a_->heads, nullptr, batch, count,
-          gpu::AttentionScratch::kSplits, att->partials, sizeof(att->partials), nullptr)));
-    } else {
-      HIP_OK(kernels::launch_dsa_pack_index(a_->iq, a_->ik, a_->iw, att->queries, row.pages, m, pos, nullptr,
-                                            row.page_ids, 0, row.idx_segs));
-      const int limit = std::min(gpu::AttentionScratch::kScoreCount / context, 8);
-      for (int r = 0; r < m; r += limit) {
-        const int q_batch = std::min(limit, m - r);
-        kernels::DsaBatch batch{q_batch, context, pos + r, row.page_ids, row.kv_segs, row.idx_segs};
-        HIP_OK((kernels::launch_dsa_index_scores<6, false>(att->queries + r, row.pages, att->scores, batch, nullptr)));
-        dflash2_gpu::LaunchMaskSiblings16(att->scores, context, pos, r, q_batch, dflash_wide_fork_, nullptr);
-        HIP_OK(kernels::launch_dsa_select_fast(att->scores, att->ids, batch, q_batch, count,
-                                               att->retained, sizeof(att->retained), nullptr));
-        HIP_OK((kernels::launch_dsa_mqa<false, kernels::DsaKvRow>(
-            a_->q + r * 4096, static_cast<const kernels::DsaKvRow*>(row.kv), att->ids, a_->heads + r * 4096, nullptr,
-            batch, count, gpu::AttentionScratch::kSplits, att->partials, sizeof(att->partials), nullptr)));
-      }
-    }
+  void AttendWideTree16(int layer, int pos, int m);
+  float* WideGdpSaved() const noexcept {
+    return dflash_gpu_ ? dflash_gpu_->WideGdpSaved() : wide_gdp_saved_override_;
   }
   const float* DFlashSlotPrior(int slot_idx) const {
     if (exact_) return nullptr;
@@ -2407,6 +2380,7 @@ class Network final : public Model {
   DFlashTreeFork dflash_wide_fork_{};
   bool dflash_wide_logits_ = false;
   bool dflash_suppress_commit_ = false;
+  float* wide_gdp_saved_override_ = nullptr;
 #else
   std::optional<NemoDFlashHostWeights> dflash_host_;
   std::vector<float> dflash_cpu_taps_;
