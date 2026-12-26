@@ -13,6 +13,7 @@ inline void EnqueueTreeGpu(const Inkling2DeviceWeights& dw, const dflash::Tree& 
   constexpr auto mode = ForwardLogitsMode::kAllRows;
   const auto input = tree.Inputs();
   ValidateForwardTokensGpu(dw, input, st, ws, true, mode, nullptr, &stage, taps);
+  ws.pass_wait.Begin(false);
   static_assert(sizeof(paths) <= sizeof(int) * Inkling2DeviceWorkspace::kSampleMaxRows *
                                  Inkling2DeviceWorkspace::kSampleChunks);
   auto* map = reinterpret_cast<dflash::TreePaths*>(ws.sample_chunk_ids);

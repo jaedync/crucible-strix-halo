@@ -10,7 +10,7 @@ Rank 4 (runtime).
   `slot_checkpoint_io.h`.
 - The one trunk layer loop: `layer_loop.h` (`RunTrunk`). The four
   forward passes call it; `tests/test_layer_loops.py` allows no other.
-- The standard-library headers `dflash_tree.h` and `dflash_accept.h` also serve model code.
+- The standard-library headers `dflash_tree.h`, `dflash_accept.h`, and `pass_wait.h` also serve model code.
   Row zero holds the anchor. Parents precede their children. The layout maps each logical position to a physical row.
   Use the same map for attention, short convolutions and the commit path.
   Use `Walk` with the target draw for greedy or keyed sampling. Key by depth, not by row.

@@ -420,6 +420,7 @@ inline void EnqueueMuseForwardSingle(
   if (pos0 + max_depth >= st.max_ctx || (stage && pos0 + R > st.max_ctx)) {
     throw std::out_of_range("muse_glimmer: sequence exceeds max_ctx");
   }
+  ws.pass_wait.Begin(R >= crucible::runtime::kLongPassMinRows);
 
   const bool exact = force_exact || crucible::NumericsExact();
 
@@ -513,6 +514,8 @@ inline std::vector<float> ForwardTokensGpu(
     const dflash::TreePaths* tree = nullptr, bool force_exact = false,
     MuseForwardGraphs* graphs = nullptr) {
   EnqueueMuseForwardSingle(dw, tokens, st, ws, bf16_act, stream, logits_mode, stage, taps, tree, force_exact, graphs);
+  // Sleep before sync or pageable D2H copy on long prompt passes so the CPU yields package power to the GPU.
+  ws.pass_wait.Sleep(stream);
   if (logits_mode == ForwardLogitsMode::kSkipLogits) {
     HIP_OK(hipStreamSynchronize(stream));
     return {};
@@ -668,6 +671,7 @@ inline void EnqueueMuseForwardSlots(
     meta.swa_cap[b] = slots[size_t(b)]->swa_cap;
     meta.max_ctx[b] = slots[size_t(b)]->max_ctx;
   }
+  ws.pass_wait.Begin(false);
 
   const bool exact = force_exact || crucible::NumericsExact();
 

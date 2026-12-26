@@ -38,7 +38,7 @@
 #include "runtime/dump_io.h"
 #include "gfx1151/pinned_buffer.h"
 #include "gfx1151/uma_ring.h"
-#include "gfx1151/sleep_wait.h"
+#include "runtime/pass_wait.h"
 #include "gfx1151/pinned_allocator.h"
 #include "gfx1151/stride_pad.h"
 #include "layers/qsa_long.h"
@@ -238,7 +238,6 @@ class Engine {
       uma_ple_ring_ = std::make_unique<uma::UmaCoherentRing<uint16_t, 2>>(
           (size_t)kPackedRows * kPleHeads * m_.ple.RowWords());
     }
-    HIP_OK(hipEventCreateWithFlags(&host_wait_, hipEventDisableTiming));
     choice_ = Zeros<DraftChoice>(kMaxStreams);
     if (draft_chain_.lead) {
       HIP_OK(hipHostMalloc(reinterpret_cast<void**>(&choice_lead_), sizeof(DraftChoice)));
@@ -912,6 +911,7 @@ class Engine {
   std::vector<int> Forward(const int* tokens, int R, int replay, int commit,
                            const std::string& dump = "", int mtp_pos = -1) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     SettlePleSide();
     ClearPendingSideLists();
     SideListGuard side_guard{side_gdn_sli_, side_qsa_sli_};
@@ -1012,6 +1012,7 @@ class Engine {
                        bool score = true, bool full_head = false, float* lead_keep = nullptr,
                        bool sync_choice = true) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (!ContextRowsFit(mpos, R, sequence_->mtp_capacity, kMaxRows)) {
       std::fprintf(stderr, "MTP context full or invalid row count\n");
       std::exit(1);
@@ -1080,6 +1081,7 @@ class Engine {
   std::vector<DraftChoice> MtpChainGpu(const float* stacks, const int* tokens, int rc, int mpos, int steps,
                                        bool full_head = false) {
     InPrefillScope decode_scope(in_prefill_, false);
+    pass_wait_.Begin(false);
     if (steps < 1 || steps > kMaxRows || rc < 1 || rc > kMaxRows) {
       std::fprintf(stderr, "invalid MTP chain parameters\n");
       std::exit(2);
@@ -1430,18 +1432,13 @@ class Engine {
   }
   int Vocabulary() const { return kVocab; }
   const crucible::LookupTokenClasses& TokenClasses() const { return token_classes_; }
-  void Synchronize() const { HIP_OK(hipStreamSynchronize(0)); }
-  // The host sleeps (100 us steps) until the work queued so far on stream 0 is done (sleep_wait.h, host lever H1);
-  // a sync call after it returns at once, so the calling thread does not spin for a whole prefill launch.
-  void SleepForDevice() {
-    HIP_OK(hipEventRecord(host_wait_, 0));
-    SleepUntil([&] {
-      const hipError_t e = hipEventQuery(host_wait_);
-      if (e == hipErrorNotReady) return false;
-      HIP_OK(e);
-      return true;
-    }, [] { std::this_thread::sleep_for(std::chrono::microseconds(100)); });
+  void Synchronize() const {
+    pass_wait_.Sleep();
+    HIP_OK(hipStreamSynchronize(0));
   }
+  // Sleep in 200 us steps while a long prompt pass runs on stream 0 (runtime/pass_wait.h).
+  // Short decode and verify passes reset pass_wait_ to false and return immediately.
+  void SleepForDevice() { pass_wait_.Sleep(); }
 
   void EnsureFullTargetLogits(bool from_overlap = false) const {
     if (from_overlap) {
@@ -4238,7 +4235,7 @@ class Engine {
   DraftChoice* choice_ = nullptr;
   DraftChoice* choice_lead_ = nullptr;  // CRUCIBLE_DRAFT_CHAIN lead only (pinned)
   hipEvent_t lead_ready_{};
-  hipEvent_t host_wait_{};  // SleepForDevice
+  mutable crucible::runtime::PassWait<crucible::runtime::StreamEvent> pass_wait_;
   uint64_t lead_epoch_ = 0;
   float draft_margin_ = INFINITY;
   std::string profile_scope_;

@@ -287,6 +287,7 @@ const Engine::PrefillPlans& Engine::PrefillPlansFor(int R, bool h_fp16) {
 // arrays that queued kernels may still read, so the device drains first.
 void Engine::FreePrefillPlans(bool oldest_only) {
   if (prefill_plans_.empty()) return;
+  pass_wait_.Sleep();
   HIP_OK(hipDeviceSynchronize());
   auto old=prefill_plans_.begin();
   for (auto i=prefill_plans_.begin(); i!=prefill_plans_.end(); ++i)
@@ -877,6 +878,8 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   BeginPrefillJoin(R,pos0);
   sequence_->hist.insert(sequence_->hist.end(),tokens,tokens+R);
   const auto& plans=PrefillPlansFor(R,h_fp16);
+  // Arm PassWait after PrefillPlansFor so plan-cache eviction (FreePrefillPlans -> Sleep) cannot clear pending_.
+  pass_wait_.Begin(R >= crucible::runtime::kLongPassMinRows);
   if (!pf_host_tokens_) pf_host_tokens_=std::make_unique<PinnedInputBuffer<int,kMaxPrefillLaunchRows>>();
   if (!pf_host_rows_) pf_host_rows_=std::make_unique<PinnedInputBuffer<int64_t,kMaxPrefillLaunchRows*16>>();
   pf_host_tokens_->CopyTo(tok_,tokens,R);
@@ -910,6 +913,8 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
                    if (between && between->abort && *between->abort) return;
                    Dump(dump,l+1,R,bulk_H,ldh,h_fp16);
                    if (between && InterleaveAfterLayer(l,between->every,kLayers)) {
+                     // Sleep until the queued prefill layers finish, run decode without sleep, then restore.
+                     const crucible::runtime::PassWait<crucible::runtime::StreamEvent>::Pause wait_pause(pass_wait_);
                      // The decode pass selects its own streams and profile scope; the chunk continues on this sequence.
                      SequenceState* const prefilling=sequence_;
                      const std::string scope=profile_scope_;
@@ -1128,6 +1133,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   const bool h_fp16 = CanUseFp16PrefillH(R, all_ablated);
   InPrefillScope prefill_scope(in_prefill_, true, pf_pass_h_fp16_, h_fp16);
   const auto& plans = PrefillPlansFor(R, h_fp16);
+  pass_wait_.Begin(R >= crucible::runtime::kLongPassMinRows);
   if (!pf_host_tokens_) pf_host_tokens_ = std::make_unique<PinnedInputBuffer<int, kMaxPrefillLaunchRows>>();
   if (!pf_host_rows_) pf_host_rows_ = std::make_unique<PinnedInputBuffer<int64_t, kMaxPrefillLaunchRows * 16>>();
   std::vector<int> flat_tokens(static_cast<size_t>(R));
@@ -1216,6 +1222,7 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
   if (it!=mtp_prefill_plans_.end()) return it->second.get();
   // Keep the full chunk and one other row count; plans own device arrays that queued kernels may read.
   if (mtp_prefill_plans_.size()>=2) {
+    pass_wait_.Sleep();
     HIP_OK(hipDeviceSynchronize());
     for (auto i=mtp_prefill_plans_.begin(); i!=mtp_prefill_plans_.end();)
       if (i->first!=prefill_rows_) {
@@ -1291,6 +1298,7 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
     plan=MtpPrefillPlanFor(count);
     if (!plan) return false;
   }
+  pass_wait_.Begin(count >= crucible::runtime::kLongPassMinRows);
   if (!pf_host_tokens_) pf_host_tokens_=std::make_unique<PinnedInputBuffer<int,kMaxPrefillLaunchRows>>();
   pf_host_tokens_->CopyTo(tok_,tokens,count);
   const std::string saved_scope = profile_scope_;

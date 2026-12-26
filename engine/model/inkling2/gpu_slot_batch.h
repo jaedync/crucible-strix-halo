@@ -503,6 +503,7 @@ inline std::vector<float> ForwardSlotBatchGpu(
     ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows, DFlashTapBuffer capture = {},
     crucible::FamilyAblationPass abl = {}) {
   const int n_slots = ValidateSlotBatch(dw, tokens, slots, ws, bf16_act_rounding, logits_mode, capture);
+  ws.pass_wait.Begin(false);
   if (n_slots == 1) {
     // A one-slot batch is a plain decode step.
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, nullptr,
@@ -525,6 +526,7 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
   static_assert(kInkling2MaxDecodeSlots <= kMaxGraphForwardTokens);
   const int n = ValidateSlotBatch(dw, tokens, slots, ws, bf16, mode, capture);
   if (n == 1) return Forward(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture, abl);
+  ws.pass_wait.Begin(false);
   auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture, abl);
   std::array<int, kInkling2MaxDecodeSlots> positions{};
   for (int i = 0; i < n; ++i) {
@@ -562,6 +564,7 @@ inline void Inkling2ForwardGraphs::ForwardSlotsOnDevice(
     ForwardOnDevice(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture, abl);
     return;
   }
+  ws.pass_wait.Begin(false);
   auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture, abl);
   for (int i = 0; i < n; ++i) {
     key.slot_kv[i] = reinterpret_cast<uintptr_t>(slots[i]->kv_arena.base);
@@ -649,6 +652,7 @@ inline void ForwardVerifySlotBatchOnDevice(
     DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
   ValidateVerifySlotBatch(dw, tokens, slots, stagings, kv_rows, ws, capture);
   RequireKvFormat(*slots.front(), bf16_act_rounding);
+  ws.pass_wait.Begin(false);
   const auto g = dw.geom.WithRoute(slots.front()->route);
   const int n_slots = int(slots.size());
   const int n = n_slots * kv_rows;

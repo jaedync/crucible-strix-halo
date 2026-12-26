@@ -1370,6 +1370,12 @@ target_compile_options(kv_transition_test PRIVATE -UNDEBUG)
 target_include_directories(kv_transition_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME kv_transition_test COMMAND kv_transition_test)
 
+add_executable(pass_wait_test tests/runtime/pass_wait_test.cc)
+target_compile_options(pass_wait_test PRIVATE -UNDEBUG)
+target_include_directories(pass_wait_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(pass_wait_test PRIVATE Threads::Threads)
+add_test(NAME pass_wait_test COMMAND pass_wait_test)
+
 add_executable(paged_kv_coordinator_test tests/paged_kv_coordinator_test.cpp)
 target_compile_options(paged_kv_coordinator_test PRIVATE -UNDEBUG)
 target_include_directories(paged_kv_coordinator_test PRIVATE "${CMAKE_SOURCE_DIR}")
