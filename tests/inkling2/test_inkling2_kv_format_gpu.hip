@@ -212,6 +212,8 @@ static void TestReaders() {
   auto* v32 = arena.UploadVector(std::vector<float>(kElems));
   auto* k16 = arena.UploadVector(std::vector<uint16_t>(kElems));
   auto* v16 = arena.UploadVector(std::vector<uint16_t>(kElems));
+  const std::vector<int> at_slot = {0, 7, 31, 32, 511, 1019, 1024, 4095};
+  auto* positions = arena.UploadVector(at_slot);
   size_t compared = 0, nans = 0, negative_zeros = 0, subnormals = 0;
   for (const Case& cs : cases) {
     std::vector<float> fk(kElems), fv(kElems), fq = host(size_t(rows) * q_dim, 2.0f);
@@ -285,19 +287,28 @@ static void TestReaders() {
       }
     }
     for (bool full : {true, false}) {
-      check("slots", 8, [&]<class Kv>(const Kv* k, const Kv* v) {
-        SlotPointers<Kv> pk{}, pv{};
-        SlotBatchMeta8 meta{};
-        const int at[8] = {0, 7, 31, 32, 511, 1019, 1024, 4095};
-        for (int s = 0; s < 8; ++s) {
-          pk.ptr[s] = const_cast<Kv*>(k);
-          pv.ptr[s] = const_cast<Kv*>(v);
-          meta.pos[s] = at[s];
-          meta.kv_cap[s] = full ? keys : window;
-        }
-        InklingAttnGatedSlotsKernel<true, Kv><<<dim3(heads, 8), 256>>>(q, pk, pv, bias, sinks, gate, meta, nullptr, 8,
-            heads, 1, hd, window, window, full, true, out);
-      });
+      for (bool cooperative : {false, true}) {
+        check(cooperative ? "GQA-3 slots" : "slots", 8, [&]<class Kv>(const Kv* k, const Kv* v) {
+          SlotPointers<Kv> pk{}, pv{};
+          SlotBatchMeta8 meta{};
+          for (int s = 0; s < 8; ++s) {
+            const int offset = (7 - s) * 32 * hd;
+            pk.ptr[s] = const_cast<Kv*>(k) + offset;
+            pv.ptr[s] = const_cast<Kv*>(v) + offset;
+            meta.pos[s] = at_slot[s];
+            meta.kv_cap[s] = full ? keys - offset / hd : window;
+          }
+          if constexpr (std::is_same_v<Kv, uint16_t>) {
+            if (cooperative) {
+              for (int& pos : meta.pos) pos = 0;  // Graph replay must read the device positions.
+              LaunchGatedSlotsGqa3(q, pk, pv, bias, sinks, gate, meta, positions, 8, 1, window, window, full, out, nullptr);
+              return;
+            }
+          }
+          InklingAttnGatedSlotsKernel<true, Kv><<<dim3(heads, 8), 256>>>(q, pk, pv, bias, sinks, gate, meta, nullptr, 8,
+              heads, 1, hd, window, window, full, true, out);
+        });
+      }
       // Four slots with 8 rows each. The staged rows of the sliding layer come after the ring.
       for (bool wmma : {true, false}) {
         check(wmma ? "verify slots WMMA" : "verify slots scalar", 32, [&]<class Kv>(const Kv* k, const Kv* v) {
@@ -320,6 +331,55 @@ static void TestReaders() {
                 meta, 4, 8, heads, 1, hd, window, window, full, true, out);
           }
         });
+      }
+      // The FP32 arm runs each slot separately. The packed arm must also match on
+      // poisoned inputs, including the zero-operand WMMAs for an infinite key.
+      for (int splits : {0, 2, 7, 64}) {
+        if (!full && splits) continue;
+        for (int width : {2, 5, 8}) {
+          const int count = 4 * width;
+          const size_t end = size_t(count) * q_dim;
+          const size_t used = size_t(count) * heads * splits * kSplitPartStride;
+          check("GQA-3 slot flash", count, [&]<class Kv>(const Kv* k, const Kv* v) {
+            SlotPointers<Kv> pk{}, pv{}, sk{}, sv{};
+            SlotBatchMeta8 meta{};
+            const int at[4] = {0, 31, 1019, 4094};
+            for (int s = 0; s < 4; ++s) {
+              const size_t first = size_t(s) * width * heads;
+              const size_t offset = size_t(3 - s) * 32 * hd;
+              const size_t ring_end = offset + size_t(window + s * 700) * hd;
+              const int cap = full ? at[s] + width : window;
+              if constexpr (std::is_same_v<Kv, float>) {
+                if (splits) {
+                  LaunchSplitFlash(q + first * hd, k + offset, v + offset, rel + first * dr, proj,
+                                   sinks + first, gate + first * hd,
+                                   width, at[s], nullptr, heads, 1, window, cap, splits, true, parts,
+                                   out + first * hd, nullptr);
+                } else {
+                  LaunchInklingAttnFlashT<kFlashRounded>(q + first * hd, k + offset, v + offset,
+                      full ? nullptr : k + ring_end,
+                      full ? nullptr : v + ring_end, rel + first * dr, proj, sinks + first, gate + first * hd,
+                      width, at[s], heads, 1, window, window, cap, full, true, out + first * hd, nullptr);
+                }
+              } else {
+                pk.ptr[s] = const_cast<Kv*>(k) + offset;
+                pv.ptr[s] = const_cast<Kv*>(v) + offset;
+                if (!full) sk.ptr[s] = const_cast<Kv*>(k) + ring_end;
+                if (!full) sv.ptr[s] = const_cast<Kv*>(v) + ring_end;
+                meta.pos[s] = at[s];
+                meta.kv_cap[s] = cap;
+              }
+            }
+            if constexpr (std::is_same_v<Kv, uint16_t>) {
+              HIP_OK(hipMemset(parts, 0xff, (used + 1) * sizeof(float)));
+              HIP_OK(hipMemset(out + end, 0xff, sizeof(float)));
+              LaunchVerifySlotsFlash(q, pk, pv, sk, sv, rel, proj, sinks, gate, meta, 4, width, 1, window, window,
+                                     full, splits, parts, out, nullptr);
+              Require(Bits(Read(out + end, 1)[0]) == 0xffffffffu, "slot output overrun");
+              Require(Bits(Read(parts + used, 1)[0]) == 0xffffffffu, "slot partial overrun");
+            }
+          });
+        }
       }
     }
   }
@@ -393,6 +453,32 @@ static void TestPaddedChunk() {
       HIP_OK(hipGetLastError());
       add(Read(out, size_t(n) * heads * hd));
     }
+    // Mini's eight heads catch a wrong KV stride or a missing head offset in either launcher.
+    constexpr int slots = 2, rows = 4, parts = 7;
+    SlotPointers<Kv> ks{{k, v}}, vs{{v, k}};
+    SlotBatchMeta8 meta{{511, 991}, {window, window}};
+    auto* partial = up(size_t(slots * rows * heads * parts) * kSplitPartStride, 0.0f);
+    if constexpr (std::is_same_v<Kv, float>) {
+      InklingAttnGatedSlotsKernel<true, Kv><<<dim3(heads, slots), 256>>>(q, ks, vs, bias, sinks, gate, meta, nullptr,
+          slots, heads, kv_heads, hd, window, window, true, true, out);
+    } else {
+      LaunchGatedSlotsGqa3(q, ks, vs, bias, sinks, gate, meta, nullptr, slots, kv_heads, window, window, true, out, nullptr);
+    }
+    HIP_OK(hipGetLastError());
+    add(Read(out, size_t(slots) * heads * hd));
+    HIP_OK(hipMemset(out, 0xff, size_t(slots * rows * heads * hd) * sizeof(float)));
+    if constexpr (std::is_same_v<Kv, float>) {
+      for (int b = 0; b < slots; ++b) {
+        const size_t first = size_t(b * rows * heads);
+        LaunchSplitFlash(q + first * hd, ks.ptr[b], vs.ptr[b], rel + first * dr, proj, sinks + first, gate + first * hd,
+                         rows, meta.pos[b], nullptr, heads, kv_heads, window, window, parts, true, partial,
+                         out + first * hd, nullptr);
+      }
+    } else {
+      LaunchVerifySlotsFlash(q, ks, vs, {}, {}, rel, proj, sinks, gate, meta, slots, rows, kv_heads, window, window,
+                             true, parts, partial, out, nullptr);
+    }
+    add(Read(out, size_t(slots * rows * heads * hd)));
     InklingCommitSwaChunkKernel<Kv><<<dim3(width / 256, n), 256>>>(ck, cv, k, v, pos, nullptr, 0, n, width, window, pitch);
     HIP_OK(hipGetLastError());
     for (Kv x : Read(k, host.size())) {

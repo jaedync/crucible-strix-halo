@@ -23,19 +23,24 @@ struct AttentionWave {
 };
 
 template <int Keys, class Kv>
-__device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, const Kv* k, const Kv* v,
-                                          size_t stride, const float* bias, int distance, int extent, float scale) {
+__device__ __forceinline__ void LoadAttentionKeys(float4 (&keys)[Keys], float4 (&values)[Keys],
+                                                const Kv* k, const Kv* v, size_t stride) {
   const int lane = threadIdx.x & 31;
   // Issue independent reads before the dependent softmax updates. K keeps its original
   // lane layout for WaveSum. V channels are independent and can use a vector load.
-  float4 keys[Keys], values[Keys];
-  float scores[Keys];
 #pragma unroll
   for (int i = 0; i < Keys; ++i) {
     const Kv* x = k + i * stride + lane;
     keys[i] = make_float4(LoadKv(x), LoadKv(x + 32), LoadKv(x + 64), LoadKv(x + 96));
     values[i] = LoadKv4(v + i * stride + 4 * lane);
   }
+}
+
+template <int Keys>
+__device__ __forceinline__ void AttendLoadedKeys(AttentionWave& a, const float4& q, const float4 (&keys)[Keys],
+                                              const float4 (&values)[Keys], const float* bias, int distance,
+                                              int extent, float scale) {
+  float scores[Keys];
 #pragma unroll
   for (int i = 0; i < Keys; ++i) {
     float dot = 0;
@@ -62,6 +67,14 @@ __device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, co
     a.output.z = fmaf(a.output.z, alpha, beta * values[i].z);
     a.output.w = fmaf(a.output.w, alpha, beta * values[i].w);
   }
+}
+
+template <int Keys, class Kv>
+__device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, const Kv* k, const Kv* v,
+                                          size_t stride, const float* bias, int distance, int extent, float scale) {
+  float4 keys[Keys], values[Keys];
+  LoadAttentionKeys(keys, values, k, v, stride);
+  AttendLoadedKeys(a, q, keys, values, bias, distance, extent, scale);
 }
 
 }  // namespace crucible::inkling2

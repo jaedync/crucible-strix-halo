@@ -1236,7 +1236,7 @@ __global__ void __launch_bounds__(256) InklingQRelClipVerifySlotsKernel(
     SlotBatchMeta8 meta, int n_slots, int kv_rows,
     int q_heads, int head_dim, int d_rel, int rel_ext, int hidden, bool is_full,
     float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
-    float* __restrict__ bias_table, float* __restrict__ sinks) {
+    float* __restrict__ bias_table, float* __restrict__ sinks, bool compact_rel = false) {
   const int h = blockIdx.x;
   const int row = blockIdx.y;
   const int b = row / kv_rows;
@@ -1270,11 +1270,16 @@ __global__ void __launch_bounds__(256) InklingQRelClipVerifySlotsKernel(
   }
   __syncthreads();
 
-  float* bt = bias_table + (size_t(row) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
-  for (int dist = tid; dist < rel_ext && dist <= pos; dist += 256) {
-    float acc = 0.0f;
-    for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
-    bt[dist] = acc;
+  const size_t row_head = size_t(row) * q_heads + h;
+  if (compact_rel) {
+    if (tid < d_rel) bias_table[row_head * d_rel + tid] = s_rel[tid];
+  } else {
+    float* bt = bias_table + row_head * rel_ext;
+    for (int dist = tid; dist < rel_ext && dist <= pos; dist += 256) {
+      float acc = 0.0f;
+      for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
+      bt[dist] = acc;
+    }
   }
 
   const float* qin_t = q_in + size_t(row) * size_t(hidden);
