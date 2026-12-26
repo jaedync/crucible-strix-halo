@@ -13,7 +13,7 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
   if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
   std::vector<float> logits;
   const auto& o = s.ActiveSampling();
-  const bool sampled = o.HostDraw();
+  const bool sampled = !o.GreedyProposal();
   const bool independent = !s.grammar && !s.phases.HasSampling() && !o.Penalized() && o.temperature > 0;
   const size_t vocab = size_t(engine_.Vocabulary());
   const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
@@ -56,7 +56,7 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
   }
 #endif
   // A rejected draft invalidates the rest of its span. Copy only rows that can change the winner.
-  const bool lazy_penalties = p.packed_draw && !s.grammar && o.temperature == 0;
+  const bool lazy_penalties = !s.grammar && o.temperature == 0 && (p.packed_draw || (o.DryActive() && !sampled));
   if (sampled && !lazy_penalties && !use_packets && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
   if (s.grammar) {
     // Structured output: the masked targets (constraint.h), committed to the grammar.
