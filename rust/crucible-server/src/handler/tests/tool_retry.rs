@@ -4,6 +4,8 @@ use super::jobs::{turn, Jobs, Submissions, Turn, PROMPT};
 use super::*;
 use proptest::prelude::*;
 
+mod codex;
+
 const ARGUMENTS: &str = r#"{"path":"a.py"}"#;
 const PATHS: [&str; 3] = [CHAT, RESPONSES_PATH, MESSAGES_PATH];
 
@@ -271,8 +273,9 @@ fn a_reply_that_a_retry_cannot_replace_stays_the_same() {
                 );
             };
             check(&plain, false, &bad, "no structured output");
-            // The second text starts like a call, and the third one is blank.
-            for text in ["Let me look: ", "[1] <b>Look</b>: ", " \n"] {
+            // The native parser retains blanks across a retry. The tag readers can already have released them.
+            let blank = if family.name == "nemochonk" { " \nNote" } else { " \n" };
+            for text in ["Let me look: ", "[1] <b>Look</b>: ", blank] {
                 let prose = [&[text], family.bad].concat();
                 check(&plain, true, &thought(family, &prose), "answer text went out");
             }

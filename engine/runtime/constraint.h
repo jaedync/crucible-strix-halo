@@ -533,7 +533,8 @@ std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span
   std::vector<int> verified;
   for (int row = 0; row <= depth; ++row) {
     const sampling::Options& active = phases.Active(options, phase);
-    const bool row_penalized = active.Penalized();
+    const bool row_penalized = active.Penalized() &&
+        !(history_active && size_t(row) < greedy.size() && penalties->DryKeepsGreedy(active, greedy[size_t(row)]));
     const bool row_sampled = active.temperature > 0;
     std::vector<float> lazy_row;
     const auto row_logits = [&]() -> std::span<const float> {

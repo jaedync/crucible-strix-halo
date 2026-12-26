@@ -1,6 +1,6 @@
 //! Keep the prompt in compact form between submission and the engine. A Value per ID
 //! costs much more than the integer, especially when a stage poll copies a long request.
-use super::backend::{dumps_line, EngineConfig, SubmitOptions};
+use super::backend::{dumps_line, EngineConfig};
 use super::lines::{advance_seq_match, int_of};
 use crucible_chat::{Dict, Value};
 use std::sync::OnceLock;
@@ -32,14 +32,64 @@ impl Prompt {
     }
 }
 
-/// The input route changes at the close, but tool matching starts after it.
-/// If the optional opening is absent, the first token is already output.
-pub(super) fn thinking_boundary(generated: &[i64], start: Option<i64>, end: i64) -> Option<(usize, &[i64])> {
-    if start.zip(generated.first()).is_some_and(|(open, &first)| open != first) {
-        return Some((0, generated));
+/// The state of the first thought after the committed output.
+pub(super) enum Thought<'a> {
+    /// The thought is still open. It ends with the first `matched` tokens of a tool start.
+    Open { matched: usize },
+    /// The token at `index` ended the thought. It is the first row with the native route. `output` is the text after it.
+    Ended { index: usize, in_tool: bool, output: &'a [i64] },
+}
+
+fn flag(fields: &Dict, key: &str) -> bool {
+    int_of(fields.get(key)) == Some(1)
+}
+
+/// The tokens of a tool delimiter: `{name}_ids`, or the one token of `{name}_id`.
+pub(super) fn tool_delimiter(fields: &Dict, name: &str) -> Option<Vec<i64>> {
+    let many = fields.get(&format!("{name}_ids")).and_then(Value::as_list);
+    let ids = match many {
+        Some(ids) => ids.iter().map(|id| int_of(Some(id))).collect::<Option<Vec<_>>>()?,
+        None => vec![int_of(fields.get(&format!("{name}_id")))?],
+    };
+    (!ids.is_empty()).then_some(ids)
+}
+
+pub(super) fn set_tool_match(fields: &mut Dict, matched: usize, tool_match_ready: bool) {
+    if matched == 0 || !tool_match_ready {
+        fields.shift_remove("tool_match_len");
+    } else {
+        fields.insert("tool_match_len".into(), Value::Int(matched as i64));
     }
-    let index = generated.iter().position(|&token| token == end)?;
-    Some((index, &generated[index + 1..]))
+}
+
+/// Phases::Step in engine/runtime/sampling.h for a thought. If the optional opening is absent, the first token is
+/// already output.
+pub(super) fn replay_thought<'a>(fields: &Dict, generated: &'a [i64], start: Option<i64>, end: i64) -> Thought<'a> {
+    if start.zip(generated.first()).is_some_and(|(open, &first)| open != first) {
+        return Thought::Ended { index: 0, in_tool: false, output: generated };
+    }
+    let call = tool_delimiter(fields, "tool_start").filter(|_| flag(fields, "tool_start_closes_thinking"));
+    let mut matched = int_of(fields.get("tool_match_len")).unwrap_or(0) as usize;
+    for (index, &token) in generated.iter().enumerate() {
+        let in_tool = token != end
+            && call.as_ref().is_some_and(|call| {
+                matched = advance_seq_match(call, matched, token);
+                matched == call.len()
+            });
+        if token == end || in_tool {
+            return Thought::Ended { index, in_tool, output: &generated[index + 1..] };
+        }
+    }
+    Thought::Open { matched }
+}
+
+/// Continue after the end of a thought. Without tool_sampling, a call has the output settings.
+pub(super) fn resume_after_thought(fields: &mut Dict, in_tool: bool, output: &[i64], tool_match_ready: bool) {
+    fields.shift_remove("tool_match_len");
+    if in_tool && fields.contains_key("tool_sampling") {
+        fields.insert("in_tool_call".into(), Value::Int(1));
+    }
+    resume_tool_phase(fields, output, tool_match_ready);
 }
 
 /// Both a continuation and a LIFO resume replay committed output, never prompt or thinking tokens.
@@ -47,27 +97,19 @@ pub(super) fn resume_tool_phase(fields: &mut Dict, output: &[i64], tool_match_re
     if !fields.contains_key("tool_sampling") || output.is_empty() {
         return;
     }
-    let options = SubmitOptions::from_dict(fields);
-    let mut active = int_of(fields.get("in_tool_call")) == Some(1);
-    if let (Some(Some(start)), Some(Some(end))) = (options.tool_start_ids, options.tool_end_ids) {
+    let mut active = flag(fields, "in_tool_call");
+    let rehearsal_end = int_of(fields.get("think_end_id")).filter(|_| flag(fields, "think_end_closes_tool"));
+    if let Some((start, end)) = tool_delimiter(fields, "tool_start").zip(tool_delimiter(fields, "tool_end")) {
         let mut matched = int_of(fields.get("tool_match_len")).unwrap_or(0) as usize;
         for &token in output {
             let pattern = if active { &end } else { &start };
             matched = advance_seq_match(pattern, matched, token);
-            if matched == pattern.len() {
+            if matched == pattern.len() || (active && Some(token) == rehearsal_end) {
                 active = !active;
                 matched = 0;
             }
         }
-        if matched == 0 || !tool_match_ready {
-            fields.shift_remove("tool_match_len");
-        } else {
-            fields.insert("tool_match_len".into(), Value::Int(matched as i64));
-        }
-    } else if let (Some(Some(start)), Some(Some(end))) = (options.tool_start_id, options.tool_end_id) {
-        if let Some(&last) = output.iter().rev().find(|&&id| id == start || id == end) {
-            active = last == start;
-        }
+        set_tool_match(fields, matched, tool_match_ready);
     }
     if active {
         fields.insert("in_tool_call".into(), Value::Int(1));
@@ -149,15 +191,19 @@ impl Payload {
             fields.entry("think_moe_start".into()).or_insert(Value::Int(original_prompt_len));
         }
         if int_of(fields.get("in_thinking")) == Some(1) {
-            let boundary = int_of(fields.get("think_end_id"))
-                .and_then(|end| thinking_boundary(generated, optional_think_start, end));
-            if let Some((idx, output)) = boundary {
-                fields.insert("in_thinking".into(), Value::Int(0));
-                fields.shift_remove("thinking_dry");
-                if routed_thinking {
-                    fields.insert("think_moe_end".into(), Value::Int(original_prompt_len + idx as i64));
+            let thought = int_of(fields.get("think_end_id"))
+                .map(|end| replay_thought(&fields, generated, optional_think_start, end));
+            match thought {
+                Some(Thought::Ended { index, in_tool, output }) => {
+                    fields.insert("in_thinking".into(), Value::Int(0));
+                    fields.shift_remove("thinking_dry");
+                    if routed_thinking {
+                        fields.insert("think_moe_end".into(), Value::Int(original_prompt_len + index as i64));
+                    }
+                    resume_after_thought(&mut fields, in_tool, output, config.tool_match_ready);
                 }
-                resume_tool_phase(&mut fields, output, config.tool_match_ready);
+                Some(Thought::Open { matched }) => set_tool_match(&mut fields, matched, config.tool_match_ready),
+                None => {}
             }
         } else {
             resume_tool_phase(&mut fields, generated, config.tool_match_ready);
@@ -266,6 +312,29 @@ mod tests {
         let again = closed.with_resumed_tokens(&[17], 4, 8, None, &nano);
         assert_eq!(int_of(again.get("think_moe_start")), Some(3));
         assert_eq!(int_of(again.get("think_moe_end")), Some(6));
+    }
+
+    /// The NemoChonk rules: a call ends an open thought, and [/THINK] in a call shows that it was a rehearsal.
+    #[test]
+    fn a_resume_follows_the_tool_markers_in_a_thought() {
+        let fields = crate::dict! {
+            "in_thinking" => 1i64, "think_end_id" => 35i64, "think_moe_top_k" => 12i64,
+            "tool_sampling" => crate::dict! {"temperature" => 0.0}, "tool_start_id" => 9i64, "tool_end_id" => 2i64,
+            "tool_start_closes_thinking" => 1i64, "think_end_closes_tool" => 1i64
+        };
+        let (payload, _) = Payload::prepare(fields, &[1, 3, 4]);
+        // (output, in_thinking, in_tool_call, think_moe_end)
+        for (output, thinking, tool, end) in [
+            (&[34, 50][..], 1, None, None),
+            (&[34, 50, 9, 60, 32], 0, Some(1), Some(5)),
+            (&[34, 50, 9, 60, 35], 0, None, Some(5)),
+            (&[34, 35, 34, 9, 60, 35], 0, None, Some(4)),
+            (&[34, 35, 34, 9, 60, 35, 9, 61], 0, Some(1), Some(4)),
+        ] {
+            let resumed = payload.with_resumed_tokens(output, 8, 3, Some(34), &EngineConfig::default());
+            let get = |key: &str| int_of(resumed.fields.get(key));
+            assert_eq!((get("in_thinking"), get("in_tool_call"), get("think_moe_end")), (Some(thinking), tool, end));
+        }
     }
 
     #[test]
@@ -461,14 +530,100 @@ mod tests {
         assert_eq!(prompt.line(), expected);
     }
 
-    /// Phases::Next in engine/runtime/sampling.h for the NemoChonk marker IDs: (in_thinking, in_tool_call).
-    fn live_phase((thinking, tool): (bool, bool), token: i64) -> (bool, bool) {
-        match token {
-            35 if thinking => (false, false),
-            9 if !thinking => (false, true),
-            2 if !thinking => (false, false),
-            _ => (thinking, tool),
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Phase {
+        Thinking,
+        Output,
+        Tool,
+    }
+
+    /// Phases::Step in engine/runtime/sampling.h, from the tokens since the last change of phase.
+    #[derive(Clone, Debug)]
+    struct Live {
+        start: Vec<i64>,
+        stop: Vec<i64>,
+        start_closes_thinking: bool,
+        end_closes_tool: bool,
+        tool_sampling: bool,
+        phase: Phase,
+        since: Vec<i64>,
+    }
+
+    impl Live {
+        fn awaited(&self) -> &[i64] {
+            match self.phase {
+                Phase::Thinking if self.start_closes_thinking => &self.start,
+                Phase::Output if self.tool_sampling => &self.start,
+                Phase::Tool => &self.stop,
+                _ => &[],
+            }
         }
+
+        fn matched(&self) -> usize {
+            let marker = self.awaited();
+            (1..marker.len()).rev().find(|&n| self.since.ends_with(&marker[..n])).unwrap_or(0)
+        }
+
+        fn step(&mut self, token: i64) {
+            self.since.push(token);
+            let next = match self.phase {
+                Phase::Thinking if token == 35 => Phase::Output,
+                Phase::Tool if token == 35 && self.end_closes_tool => Phase::Output,
+                phase if self.awaited().is_empty() || !self.since.ends_with(self.awaited()) => phase,
+                Phase::Tool => Phase::Output,
+                _ if self.tool_sampling => Phase::Tool,
+                _ => Phase::Output,
+            };
+            if next != self.phase {
+                self.since.clear();
+                self.phase = next;
+            }
+        }
+    }
+
+    fn live_engine() -> impl Strategy<Value = Live> {
+        let markers = prop::sample::select(vec![
+            (vec![9i64], vec![2i64]),
+            (vec![9, 60, 8], vec![7, 60, 8]),
+            (vec![9, 9, 8], vec![7, 2]),
+        ]);
+        (markers, any::<[bool; 3]>()).prop_map(|((start, stop), [start_closes_thinking, end_closes_tool, tool_sampling])| {
+            Live {
+                start,
+                stop,
+                start_closes_thinking,
+                end_closes_tool,
+                tool_sampling,
+                phase: Phase::Thinking,
+                since: vec![],
+            }
+        })
+    }
+
+    fn phase_payload(engine: &Live) -> Payload {
+        let mut fields = crate::dict! {
+            "in_thinking" => 1i64, "think_end_id" => 35i64, "think_moe_top_k" => 12i64,
+            "output_sampling" => crate::dict! {"temperature" => 0.6}, "thinking_dry" => crate::dict! {}
+        };
+        if engine.tool_sampling {
+            fields.insert("tool_sampling".into(), Value::Dict(crate::dict! {"temperature" => 0.0}));
+        }
+        if engine.start.len() == 1 {
+            fields.insert("tool_start_id".into(), Value::Int(engine.start[0]));
+            fields.insert("tool_end_id".into(), Value::Int(engine.stop[0]));
+        } else {
+            fields.insert("tool_start_ids".into(), crate::pyval::ints(&engine.start));
+            fields.insert("tool_end_ids".into(), crate::pyval::ints(&engine.stop));
+        }
+        for (key, on) in [
+            ("tool_start_closes_thinking", engine.start_closes_thinking),
+            ("think_end_closes_tool", engine.end_closes_tool),
+        ] {
+            if on {
+                fields.insert(key.into(), Value::Int(1));
+            }
+        }
+        Payload::prepare(fields, &[1, 3, 4]).0
     }
 
     proptest! {
@@ -486,26 +641,52 @@ mod tests {
             prop_assert_eq!(dumps_line(&Value::Dict(payload.clone()),false).unwrap(),expected);
         }
 
-        /// A paused reply must equal an uninterrupted one. The live engine also enters the tool phase at a tool marker in
-        /// a later NemoChonk thought, so a resume must not correct that phase.
+        /// A paused reply must equal an uninterrupted one, for each rule of a family and after one or two pauses.
         #[test]
         fn a_resume_has_the_phase_of_the_live_engine(
-            tail in prop::collection::vec(prop::sample::select(vec![34i64, 35, 9, 2, 100]), 0..24),
+            engine in live_engine(),
+            parts in prop::collection::vec(0usize..9, 0..20),
+            pause in 1usize..60,
         ) {
-            let fields = crate::dict! {
-                "in_thinking" => 1i64, "think_end_id" => 35i64, "tool_start_id" => 9i64, "tool_end_id" => 2i64,
-                "output_sampling" => crate::dict! {"temperature" => 0.6},
-                "tool_sampling" => crate::dict! {"temperature" => 0.0}
-            };
-            let (payload, _) = Payload::prepare(fields, &[1, 3, 4]);
-            let config = EngineConfig::default();
-            let generated = [&[34][..], &tail[..]].concat();
-            let mut live = (true, false);
-            for (i, &token) in generated.iter().enumerate() {
-                live = live_phase(live, token);
-                let resumed = payload.with_resumed_tokens(&generated[..=i], 20, 3, Some(34), &config);
-                let flag = |key: &str| int_of(resumed.fields.get(key)) == Some(1);
-                prop_assert_eq!((flag("in_thinking"), flag("in_tool_call")), live, "{:?}", &generated[..=i]);
+            let mut generated = vec![34i64];
+            for part in parts {
+                match part {
+                    0 => generated.push(34),
+                    1 => generated.push(35),
+                    2 | 3 => generated.extend(&engine.start),
+                    4 => generated.extend(&engine.stop),
+                    5 => generated.push(engine.start[0]),
+                    6 => generated.extend(&engine.start[1..]),
+                    _ => generated.push(100 + part as i64),
+                }
+            }
+            let payload = phase_payload(&engine);
+            let config = EngineConfig { tool_match_ready: true, ..Default::default() };
+            let mut live = engine.clone();
+            let mut thought_end = None;
+            for i in 0..generated.len() {
+                live.step(generated[i]);
+                if live.phase != Phase::Thinking {
+                    thought_end.get_or_insert(3 + i as i64);
+                }
+                let once = payload.with_resumed_tokens(&generated[..=i], 20, 3, Some(34), &config);
+                let twice = (pause <= i).then(|| {
+                    let first = payload.with_resumed_tokens(&generated[..pause], 30, 3, Some(34), &config);
+                    first.with_resumed_tokens(&generated[pause..=i], 20, 3 + pause as i64, None, &config)
+                });
+                for resumed in std::iter::once(&once).chain(&twice) {
+                    let get = |key: &str| int_of(resumed.fields.get(key));
+                    let phase = match (get("in_thinking"), get("in_tool_call")) {
+                        (Some(1), None) => Phase::Thinking,
+                        (Some(0), None) => Phase::Output,
+                        (Some(0), Some(1)) => Phase::Tool,
+                        other => panic!("{other:?}"),
+                    };
+                    prop_assert_eq!(phase, live.phase, "{:?}", &generated[..=i]);
+                    prop_assert_eq!(get("tool_match_len").unwrap_or(0) as usize, live.matched(), "{:?}", &generated[..=i]);
+                    prop_assert_eq!(get("think_moe_end"), thought_end, "{:?}", &generated[..=i]);
+                    prop_assert_eq!(resumed.fields.contains_key("thinking_dry"), live.phase == Phase::Thinking);
+                }
             }
         }
     }

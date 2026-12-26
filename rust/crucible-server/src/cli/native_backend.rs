@@ -39,6 +39,9 @@ fn map_sched_error(err: SchedError) -> Raised {
 }
 
 impl ServeBackend for BatchedEngineBackend {
+    fn init_muse_accounting(&self, decode: &dyn Fn(i64) -> String) {
+        self.shared.init_muse_accounting(decode);
+    }
     fn last_event_at(&self) -> f64 {
         lock(&self.shared.watch).last_event_at
     }
@@ -75,6 +78,9 @@ impl ServeBackend for BatchedEngineBackend {
 }
 
 impl ServeBackend for EngineBackend {
+    fn init_muse_accounting(&self, decode: &dyn Fn(i64) -> String) {
+        self.shared.init_muse_accounting(decode);
+    }
     fn last_event_at(&self) -> f64 {
         lock(&self.shared.watch).last_event_at
     }

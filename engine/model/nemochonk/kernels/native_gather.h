@@ -131,6 +131,10 @@ struct KeyBytes {
   }
 };
 
+// Pin P@V WMMA operands into distinct VGPR banks using VReg_1024 (during AccumulateSubtile, live VGPRs are
+// ~116 << 192 so this adds zero peak VGPRs while eliminating all 16/16 3-way P@V bank conflicts).
+using GatherU32x32 = unsigned __attribute__((ext_vector_type(32)));
+
 // Same rounded operations as native_attend::detail::ScoreKeysBlock. query_scale has the factor 1/16.
 __device__ __forceinline__ void ScoreRows(GatherStage& lds, const KeyBytes& row, int key, int l16, int half) {
   F8 acc[2] = {};
@@ -211,7 +215,8 @@ __device__ __forceinline__ void AccumulateSubtile(const GatherStage& lds, const 
   // One value for the wave, in an SGPR, so that two of the sums below issue together.
   const float down = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(lds.down[group][subtile])));
   const F16x16 values = TransposeToHalves(raw, l16);
-  uint32_t own[8], first[8], second[8];
+  unsigned pw[8], own[8], first[8], second[8];
+  __builtin_memcpy(pw, &p, 32);
   __builtin_memcpy(own, &values, 32);
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -219,8 +224,19 @@ __device__ __forceinline__ void AccumulateSubtile(const GatherStage& lds, const 
     first[i] = half ? peer : own[i];
     second[i] = half ? own[i] : peer;
   }
-  const F8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, __builtin_bit_cast(F16x16, first), zero);
-  const F8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, __builtin_bit_cast(F16x16, second), zero);
+  GatherU32x32 ops;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    ops[2 + i] = pw[i];
+    ops[11 + i] = first[i];
+    ops[19 + i] = second[i];
+  }
+  asm volatile("" : "+v"(ops));
+  const F16x16 p_b = __builtin_bit_cast(F16x16, __builtin_shufflevector(ops, ops, 2, 3, 4, 5, 6, 7, 8, 9));
+  const F16x16 f_b = __builtin_bit_cast(F16x16, __builtin_shufflevector(ops, ops, 11, 12, 13, 14, 15, 16, 17, 18));
+  const F16x16 s_b = __builtin_bit_cast(F16x16, __builtin_shufflevector(ops, ops, 19, 20, 21, 22, 23, 24, 25, 26));
+  const F8 t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_b, f_b, zero);
+  const F8 t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_b, s_b, zero);
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const float top = lds.peak[group][subtile][2 * i + half];

@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 409] = [
+pub const KNOWN: [&str; 412] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -359,6 +359,7 @@ pub const KNOWN: [&str; 409] = [
     "the request is held; send append or close",
     "the request's RoPE mode does not match its state tenant",
     "the request's addons do not match its state tenant",
+    "think_end_closes_tool must be 0 or 1",
     "think_end_id must be in [0, vocabulary)",
     "think_moe_alpha_norm must be 0 or 1",
     "think_moe_alpha_norm requires think_moe_top_k",
@@ -372,6 +373,7 @@ pub const KNOWN: [&str; 409] = [
     "think_moe_top_k exceeds the model routing limit",
     "think_moe_top_k exceeds the scratch plan",
     "think_moe_top_k must be positive",
+    "thinking tool markers require think_end_id and a tool start without it",
     "this engine does not support the requested addons",
     "this engine runs packed verify passes of at most 8 rows",
     "this engine runs without the vision tower; start serve with --vision 1",
@@ -388,6 +390,7 @@ pub const KNOWN: [&str; 409] = [
     "tool token delimiter sequences must have 1 to 16 token IDs",
     "tool_sampling requires distinct tool delimiter sequences",
     "tool_sampling requires distinct tool_start_id and tool_end_id",
+    "tool_start_closes_thinking must be 0 or 1",
     "top_k must be in [0, vocabulary]",
     "top_logprobs is not supported with phase sampling",
     "top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0",
@@ -473,7 +476,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 409);
+        assert_eq!(KNOWN.len(), 412);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

@@ -77,6 +77,13 @@ void WireDefaults() {
   }
   assert(Options{}.dry_min_matches == 1 && Options{}.dry_min_distinct == 1);
   assert(o.dry_min_distinct == kVariety && Served(R"(,"min_distinct":2)").dry_min_distinct == 2);
+  assert(!PenaltyHistory{}.GreedySpan(o));
+  auto sampled = o;
+  sampled.temperature = 1;
+  assert(!Empty().GreedySpan(sampled));
+  auto base = o;
+  base.presence_penalty = -.5;
+  assert(!Empty().GreedySpan(base));
 }
 
 // A direct caller can skip Options::Error(). A match count outside the table then gives no penalty and no bad read.
@@ -230,8 +237,17 @@ void RollbackMatchesTheOracle() {
     std::vector<int> seq;
     for (int step = 0; step < 150; ++step) {
       {
+        std::vector<int> proposed;
+        for (int k = int(rng() % 8); k > 0; --k) proposed.push_back(100 + int(rng() % uint32_t(alphabet)));
+        auto prefix = seq;
+        bool greedy = true;
+        for (size_t row = 0; row <= proposed.size(); ++row) {
+          for (int t = 100; t < 100 + alphabet; ++t) greedy &= Oracle(prefix, t, o) == 0;
+          assert(h.GreedySpan(o, std::span(proposed).first(row)) == greedy);
+          if (row < proposed.size()) prefix.push_back(proposed[row]);
+        }
         ProvisionalTokens drafts(h);
-        for (int k = int(rng() % 8); k > 0; --k) drafts.Add(100 + int(rng() % uint32_t(alphabet)));
+        for (int t : proposed) drafts.Add(t);
         if (rng() % 2) h.DryMaxPenalty(o);  // the cache of a drafted history must not outlive the drafts
       }
       float worst = 0;
@@ -241,6 +257,7 @@ void RollbackMatchesTheOracle() {
         worst = std::max(worst, want);
       }
       assert(std::fabs(h.DryMaxPenalty(o) - worst) < 1e-5f);
+      assert(h.GreedySpan(o) == (worst == 0));
       for (int k = 1 + int(rng() % 3); k > 0; --k) {
         const int t = 100 + int(rng() % uint32_t(alphabet));
         h.Add(t);
@@ -265,6 +282,51 @@ void AnswerIsNeverPenalized() {
   assert(!p.Active(Options{}, phase).Penalized());
 }
 
+// NemoChonk can call a tool from an open thought: [THINK] 34, [TOOL_CALLS] 9, a name, [ARGS] 32, the JSON, </s> 2. The
+// arguments can repeat for a good reason, so they get the tool settings and no penalty, as they do after [/THINK] 35.
+void CallInAnOpenThoughtIsNeverPenalized() {
+  Phases p;
+  p.thinking_sampling = Served();
+  p.tool_sampling = Options{};
+  p.output_sampling = Options{.temperature = 1};
+  p.in_thinking = true;
+  p.think_end_id = 35;
+  p.tool_start_id = 9;
+  p.tool_end_id = 2;
+  // The family rules, as the engine reads them from the request.
+  p.tool_start_closes_thinking = p.think_end_closes_tool = true;
+  assert(p.Error(kVocab, 32).empty());
+
+  const auto row = Words{}.Fresh(40);
+  const auto worst = [&](const std::vector<int>& head) {
+    PenaltyHistory h = Empty();
+    Phase phase = p.Initial();
+    float penalty = 0;
+    auto stream = head;
+    for (int copy = 0; copy < 8; ++copy) Append(stream, row);
+    for (const int t : stream) {
+      penalty = std::max(penalty, h.DryMaxPenalty(p.Active(Options{}, phase)));
+      phase = p.Next(phase, t);
+      h.Add(t);
+    }
+    return std::pair(penalty, phase);
+  };
+  assert(worst({34, 50, 9, 60, 32}) == std::pair(0.f, Phase::ToolCall));
+  assert(worst({34, 50, 35, 9, 60, 32}) == std::pair(0.f, Phase::ToolCall));
+  assert(worst({34, 50}).first > 7.f);  // the same text as a thought is a loop
+
+  // A call that the model only rehearsed ends with the thought. The answer then has the output settings.
+  for (const std::vector<int>& text : {std::vector{34, 9, 60, 35}, {34, 35, 34, 9, 60, 35}, {34, 9, 60, 35, 34, 9, 61, 35}}) {
+    const auto [penalty, phase] = worst(text);
+    assert(penalty == 0 && phase == Phase::Output && p.Active(Options{}, phase).temperature == 1);
+  }
+
+  // In a family that closes a thought only with its end tag, a tool marker in the thought is text (docs/SERVER.md).
+  p.tool_start_closes_thinking = p.think_end_closes_tool = false;
+  assert(worst({34, 50, 9, 60, 32}).first > 7.f);
+  assert(worst({34, 50, 9, 60, 32}).second == Phase::Thinking);
+}
+
 }  // namespace
 
 int main() {
@@ -277,6 +339,7 @@ int main() {
   ALoopingModelEscapes();
   RollbackMatchesTheOracle();
   AnswerIsNeverPenalized();
+  CallInAnOpenThoughtIsNeverPenalized();
   std::printf("thinking_dry_torture_test: ok\n");
   return 0;
 }

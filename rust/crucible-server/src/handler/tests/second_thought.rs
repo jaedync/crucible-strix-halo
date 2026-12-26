@@ -55,6 +55,20 @@ fn a_second_thought_after_the_cap_closes_at_once() {
     }
 }
 
+#[test]
+fn released_call_text_does_not_join_the_next_thought_in_the_guard() {
+    let mut pieces = vec!["[THINK]"];
+    for _ in 0..64 {
+        pieces.extend(["[TOOL_CALLS]", "a", "b", "c", "d", "e", "f", "[THINK]"]);
+    }
+    pieces.extend(["[/THINK]", "Done.", ""]);
+    for stream in [false, true] {
+        let run = run_jobs(stream, 900, 0, "", &[turn(&pieces, "stop"), answer()]);
+        check(&run, 1, &format!("{}Done.", "abcdef".repeat(64)), "stop", "64 short thoughts");
+        assert!(detail(&run, "reasoning_closed_by").is_none());
+    }
+}
+
 /// The loop guard does not replace the cap of the request.
 #[test]
 fn the_cap_stays_after_the_loop_guard_closes_a_thought() {
@@ -144,11 +158,16 @@ enum Channel {
     Answer,
     Thought,
     Call { in_thought: bool },
+    PendingText,
 }
 
 fn channel_after(channel: Channel, piece: &str, tools: bool) -> Channel {
     use Channel::*;
     match (channel, piece) {
+        (PendingText, "[/THINK]") => Answer,
+        (PendingText, "[THINK]") => Thought,
+        (PendingText, _) => PendingText,
+        (Thought, "[TOOL_CALLS]") if !tools => PendingText,
         (Call { in_thought: true }, "[/THINK]") => Answer,
         (Call { .. }, _) => channel,
         (_, "[THINK]") => Thought,
@@ -190,13 +209,14 @@ fn permitted(jobs: &[Vec<String>], limits: &Limits) -> (Vec<String>, usize) {
             }
             let was = channel;
             channel = channel_after(was, piece, limits.tools);
-            if (was, channel) == (Channel::Thought, Channel::Thought) {
+            let thinking = |c| matches!(c, Channel::Thought | Channel::PendingText);
+            if thinking(was) && thinking(channel) && (was, channel) != (Channel::PendingText, Channel::Thought) {
                 thought.push(piece.as_str());
             } else {
                 thought.clear();
             }
             let capped = limits.cap.is_some_and(|cap| out.len() >= cap);
-            if channel == Channel::Thought && (capped || (limits.guard && loops(&thought))) {
+            if thinking(channel) && (capped || (limits.guard && loops(&thought))) {
                 closed = prompts.len() < MOST_JOBS;
                 break;
             }

@@ -517,6 +517,30 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     assert!(!t.encode(&request).unwrap().contains(&9));
 }
 
+#[test]
+#[ignore = "set NEMOCHONK_CHECKPOINT to a Nano Preview directory with params.json and tekken.json"]
+fn stopped_plain_reply_cancels_ambiguous_tool_controls() {
+    use crucible_chat::nemochonk::{Tekken, ARGS, EOS, TOOL_CALLS};
+    use crucible_server::cli::native_tokenizer::NativeTokenizer;
+    use crucible_server::traits::Tokenizer;
+    let root = PathBuf::from(std::env::var_os("NEMOCHONK_CHECKPOINT").unwrap());
+    let tok = NativeTokenizer::load(&root, "text").unwrap();
+    let tekken = Tekken::load(&root).unwrap();
+    let text = |s| tekken.encode(s).unwrap().into_iter().map(i64::from).collect::<Vec<_>>();
+    let first =
+        [vec![i64::from(TOOL_CALLS)], text("f"), vec![i64::from(ARGS)], text("{}"), vec![i64::from(EOS)]].concat();
+    let reply = crucible_chat::Value::Dict(crucible_server::dict! {"role" => "assistant", "content" => "f{}"});
+    let mut request = chat("").unwrap();
+    request.messages.push(reply.clone());
+    request.messages.push(crucible_chat::Value::Dict(crucible_server::dict! {"role" => "user", "content" => "Next"}));
+    let plain = tok.encode(&request).unwrap();
+    tok.remember_output(&first, &reply).unwrap();
+    assert_ne!(tok.encode(&request).unwrap(), plain);
+    // The client stop string removes the last character of an ordinary reply with the same visible bytes.
+    tok.remember_output(&text("f{}!"), &reply).unwrap();
+    assert_eq!(tok.encode(&request).unwrap(), plain);
+}
+
 /// Uses the production batch-v1 bridge linked to the synthetic C++ backend from test_serve.cc.
 #[test]
 #[ignore = "set NEMOCHONK_MOCK_PLUGIN to the CPU bridge fixture and NEMOCHONK_CHECKPOINT to a v15 checkpoint"]

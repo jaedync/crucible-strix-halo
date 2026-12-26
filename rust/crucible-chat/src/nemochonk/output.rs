@@ -196,6 +196,12 @@ impl Parser {
         }
     }
 
+    /// Without tools, a new thought releases the pending call as answer text. Both sides report reasoning,
+    /// but the repeat guard must not join them into a single thought.
+    pub fn restarts_thought(&self, id: u32) -> bool {
+        self.state == State::Call && !self.parse_tools && id == THINK
+    }
+
     /// The next ordinary token is answer text.
     pub fn answering(&self) -> bool {
         self.state == State::Answer
@@ -255,15 +261,18 @@ impl Parser {
         if self.error.is_some() {
             return;
         }
-        let calls = self.parse_call().or_else(|code| {
-            let (calls, prose) = self.parse_other_form().ok_or(code)?;
-            let prose = prose.to_string();
-            self.prose.push(prose);
-            Ok(calls)
-        });
-        match calls {
-            Ok(calls) if self.calls.len() + calls.len() > MAX_CALLS => self.error = Some("too_many_calls"),
-            Ok(calls) => self.calls.extend(calls),
+        let parsed = self.parse_call().map(|calls| (calls, "")).or_else(|code| self.parse_other_form().ok_or(code));
+        match parsed {
+            Ok((calls, _)) if self.calls.len() + calls.len() > MAX_CALLS => self.error = Some("too_many_calls"),
+            Ok((calls, tail)) => {
+                // An array can contribute several calls. Its prose belongs after the last one, not the first.
+                if !tail.is_empty() {
+                    let prose = tail.to_owned();
+                    self.prose.resize_with(self.calls.len() + calls.len() - 1, String::new);
+                    self.prose.push(prose);
+                }
+                self.calls.extend(calls);
+            }
             Err(code) => self.error = Some(code),
         }
     }
@@ -371,7 +380,7 @@ impl Parser {
         }
     }
 
-    /// The prose after each call of a group that did not fail. Calls separate these texts.
+    /// Prose indexed by the preceding call. Omit trailing empty runs.
     pub fn take_prose(&mut self) -> Vec<String> {
         std::mem::take(&mut self.prose)
     }

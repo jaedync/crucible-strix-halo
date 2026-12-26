@@ -106,6 +106,10 @@ pub struct CompletionResponse {
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
     /// The reason code of a native call group that went out as content.
     native_invalid: Option<&'static str>,
+    /// Native calls wait for validation. Retain their positions in the visible text for the two wire formats.
+    native_sites: Vec<usize>,
+    /// Byte offsets of a thought that starts after answer text, for the whole Responses reply.
+    reasoning_sites: Vec<(usize, usize)>,
     /// The runs of the Inkling prose after its first call (NativeCalls::plain), and the stop strings in the latest run.
     held_prose: Vec<String>,
     held_stop: StopSequences,
@@ -125,7 +129,7 @@ pub struct CompletionResponse {
     pub whole: bool,
     /// A reply that is one malformed call can still get a retry, so its text waits for the end of the output.
     retry: bool,
-    /// Answer text or a call delta left the parser. In a stream, the client has it.
+    /// Answer text or a call delta blocks a retry. A native retry retains leading whitespace.
     answered: bool,
     /// The IDs before the answer: the closed thought and the blank text after it.
     pub(crate) answer_from: usize,
@@ -284,9 +288,8 @@ impl CompletionResponse {
                 None => parser,
             })
         });
-        let parse_nemochonk_tools = tools.is_some() && request.tool_choice.as_str() != Some("none");
         let nemochonk = (chat && service.tokenizer.flag("nemochonk"))
-            .then(|| crucible_chat::nemochonk::Parser::with_tools(parse_nemochonk_tools))
+            .then(|| crucible_chat::nemochonk::Parser::with_tools(request.offers_tools()))
             .map(|parser| Box::new(parser.with_ignore_eos(request.ignore_eos).with_forms(call_forms(request))));
         let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
         if flavor == Flavor::DeepseekV41 {
@@ -318,6 +321,8 @@ impl CompletionResponse {
             muse_glimmer,
             nemochonk,
             native_invalid: None,
+            native_sites: vec![],
+            reasoning_sites: vec![],
             held_prose: vec![String::new()],
             held_stop: StopSequences::new(&stop),
             held_run: 0,
@@ -353,6 +358,7 @@ impl CompletionResponse {
             prompt_count: self.prompt_count,
             matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
             call_sites: vec![],
+            reasoning_sites: vec![],
             max_tokens_truncated: Some(self.upstream_truncated),
             streamed_tool_fallback: self.streamed_tool_fallback(),
         }
@@ -373,17 +379,22 @@ impl CompletionResponse {
         wire.sse(&body)
     }
 
+    fn call_sites(&self) -> &[usize] {
+        if self.native_sites.is_empty() {
+            self.tools.as_ref().map_or(&[], ToolOutput::call_sites)
+        } else {
+            &self.native_sites
+        }
+    }
+
     fn send_json(&mut self, wire: &mut Wire, body: Value) -> Res<()> {
-        let streamed_tool_fallback = self.streamed_tool_fallback();
-        let reply = if let Some(sink) = self.sink.as_mut() {
-            let view = OutView {
-                prompt_count: self.prompt_count,
-                matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
-                call_sites: self.tools.as_ref().map_or(vec![], |tools| tools.call_sites().to_vec()),
-                max_tokens_truncated: Some(self.upstream_truncated),
-                streamed_tool_fallback,
-            };
-            sink.reply(&body, &view)
+        let reply = if let Some(mut sink) = self.sink.take() {
+            let mut view = self.view();
+            view.call_sites = self.call_sites().to_vec();
+            view.reasoning_sites = std::mem::take(&mut self.reasoning_sites);
+            let reply = sink.reply(&body, &view);
+            self.sink = Some(sink);
+            reply
         } else {
             body
         };
@@ -512,7 +523,7 @@ impl CompletionResponse {
     }
 
     pub fn content(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
-        self.answered |= !text.is_empty();
+        self.answered |= !text.is_empty() && (self.nemochonk.is_none() || !text.trim().is_empty());
         if !self.muted
             && self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
             self.text_chunk(wire, text, token, false)?;
@@ -539,7 +550,7 @@ impl CompletionResponse {
                 Some(Value::Int(index)) => usize::try_from(*index).ok(),
                 _ => None,
             };
-            let site = index.and_then(|i| self.tools.as_ref()?.call_sites().get(i).copied());
+            let site = index.and_then(|i| self.call_sites().get(i).copied());
             let at = site.map_or(text.len(), |site| site.saturating_sub(base).clamp(from, text.len()));
             self.content(wire, &text[from..at], token.take())?;
             self.chunk(wire, delta, None, None, None, false)?;
@@ -582,6 +593,10 @@ impl CompletionResponse {
             // A multibyte code point can span several ordinary IDs, even when step returns no text.
             if delta.reasoning_tokens > 0 || !delta.reasoning.is_empty() {
                 self.think.enabled = true;
+                // Even an empty step can start the last item: decode flushes a cut UTF-8 scalar at the limit.
+                if !self.request.stream {
+                    self.mark_reasoning_site();
+                }
                 self.think.reasoning.push_str(&delta.reasoning);
                 self.reasoning_tokens += delta.reasoning_tokens;
                 return self.reasoning(wire, &delta.reasoning, Some(token));
@@ -681,6 +696,22 @@ impl CompletionResponse {
         }
     }
 
+    /// Two consecutive reasoning deltas form one item, just as in ResponsesSink::current.
+    fn mark_reasoning_site(&mut self) {
+        let at = self.text.len();
+        if at != 0 && self.reasoning_sites.last().is_none_or(|&(previous, _)| previous != at) {
+            self.reasoning_sites.push((at, self.think.reasoning.len()));
+        }
+    }
+
+    pub(crate) fn continues_thought(&self, token: i64) -> bool {
+        self.thinking()
+            && !self
+                .nemochonk
+                .as_ref()
+                .is_some_and(|parser| u32::try_from(token).is_ok_and(|id| parser.restarts_thought(id)))
+    }
+
     /// The output is inside an open thought that the server can close.
     pub(crate) fn thinking(&self) -> bool {
         self.think.thinking || self.nemochonk.as_ref().is_some_and(|parser| parser.reasoning())
@@ -727,6 +758,14 @@ impl CompletionResponse {
     pub fn finish(&mut self, wire: &mut Wire, service: &Service, event: &Dict) -> Res<()> {
         let end = self.conclude(service, event)?;
         self.deliver(wire, service, event, end)
+    }
+
+    fn separate_native_call(&mut self, tail: &mut String) {
+        // No stop can span a call. Count the released prefix before placing the call, even for multibyte text.
+        tail.push_str(&self.stop_filter.flush());
+        if self.nemochonk.is_some() {
+            self.native_sites.push(self.text.len() + tail.len());
+        }
     }
 
     /// Parse the complete output. Nothing goes to the client yet.
@@ -826,7 +865,7 @@ impl CompletionResponse {
                 // A stop string applies to this text too. The tag parsers get their text after the filter.
                 for (index, run) in runs.iter().enumerate() {
                     if index > 0 {
-                        tail.push_str(&self.stop_filter.flush());
+                        self.separate_native_call(&mut tail);
                     }
                     tail.push_str(&self.stop_filter.feed(run));
                 }

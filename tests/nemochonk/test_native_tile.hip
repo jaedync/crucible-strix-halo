@@ -81,6 +81,32 @@ void AttentionParity() {
   std::puts("PASS attention output");
 }
 
+void ActivatedAndDownGateParity() {
+  constexpr int max_rows = 1024, kk = 3072;
+  Buffer<uint16_t> x(Values(size_t(max_rows) * kk, 19u)), w_act(Values(size_t(4096) * kk, 23u));
+  Buffer<uint16_t> act(k::linear::kActivationCount), dense_act(k::linear::kActivationCount);
+  NK_CHECK(k::linear::InitActivationTable(act.ptr, dense_act.ptr));
+  for (int rows : {128, 129, 256, 257, 384, 385, 512, 513, max_rows}) {
+    const int padded = k::g64::PanelRows(rows);
+    const size_t count = size_t(padded) * 4096;
+    Check<uint16_t>("activated_panel rows=" + std::to_string(rows), count,
+        [&](uint16_t* y) { return k::g64::MultiplyTiles<128, true>(x.ptr, w_act.ptr, y, 4096, kk, rows, dense_act.ptr); },
+        [&](uint16_t* y) { return nt::MultiplyActivatedPanel(x.ptr, w_act.ptr, y, 4096, kk, rows, dense_act.ptr); });
+  }
+  Buffer<uint16_t> w_dg(Values(size_t(1280) * kk, 29u));
+  for (int rows : {65, 128, 256, 257, 512, 700, max_rows}) {
+    const size_t down_n = size_t(rows) * 768, gate_n = size_t(rows) * 512;
+    Check<float>("down_gate rows=" + std::to_string(rows), down_n + gate_n,
+        [&](float* y) {
+          const auto s = k::g64::MultiplyTiles<256, false>(x.ptr, w_dg.ptr, y, 768, kk, rows);
+          if (s != hipSuccess) return s;
+          return k::g64::MultiplyTiles<256, false>(x.ptr, w_dg.ptr + size_t(768) * kk, y + down_n, 512, kk, rows);
+        },
+        [&](float* y) { return nt::MultiplyDownGate(x.ptr, w_dg.ptr, y, y + down_n, rows); });
+  }
+  std::puts("PASS activated panel and down+gate output");
+}
+
 // The wait after a long pass sleeps, and it returns only when the device is done. Other waits return at once.
 void PassWaitCheck() {
   constexpr int n = 4096, kk = 3072, rows = 8192;
@@ -145,12 +171,25 @@ void Bench() {
   float *key = y.ptr + size_t(rows) * 4096, *value = key + size_t(rows) * 256;
   show("dsa_qkv", 4608, 3072, [&] { return k::g64::MultiplyAttention(x.ptr, w.ptr, y.ptr, key, value, rows); },
        [&] { return nt::MultiplyAttention(x.ptr, w.ptr, y.ptr, key, value, rows); });
+  Buffer<uint16_t> act(k::linear::kActivationCount), dense_act(k::linear::kActivationCount);
+  NK_CHECK(k::linear::InitActivationTable(act.ptr, dense_act.ptr));
+  for (Shape s : {Shape{"shared_w1", 4096, 3072}, {"dense_w1", 12288, 3072}})
+    show(s.name, s.n, s.k,
+        [&] { return k::g64::MultiplyTiles<128, true>(x.ptr, w.ptr, y16, s.n, s.k, rows, dense_act.ptr); },
+        [&] { return nt::MultiplyActivatedPanel(x.ptr, w.ptr, y16, s.n, s.k, rows, dense_act.ptr); });
+  show("down_gate", 1280, 3072,
+      [&] {
+        const auto st = k::g64::MultiplyTiles<128, false>(x.ptr, w.ptr, y.ptr, 768, 3072, rows);
+        return st != hipSuccess ? st : k::g64::MultiplyTiles<128, false>(x.ptr, w.ptr + size_t(768) * 3072, y.ptr + size_t(rows) * 768, 512, 3072, rows);
+      },
+      [&] { return nt::MultiplyDownGate(x.ptr, w.ptr, y.ptr, y.ptr + size_t(rows) * 768, rows); });
 }
 }  // namespace
 
 int main(int argc, char** argv) {
   Parity();
   AttentionParity();
+  ActivatedAndDownGateParity();
   PassWaitCheck();
   if (argc > 1 && std::string(argv[1]) == "--bench") Bench();
   std::puts("ALL NATIVE TILE CHECKS PASSED");

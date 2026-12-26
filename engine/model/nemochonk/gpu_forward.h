@@ -962,7 +962,8 @@ class Cache {
     using namespace k::dsa_detail;
     namespace na = k::native_attend;
     namespace ng = k::native_gather;
-    constexpr size_t kScratchBytes = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t);
+    constexpr size_t kDsaFrontBytes =
+        (size_t(k::kGdpInput) * kWidth - size_t(kWidth) * 4096u) * sizeof(uint16_t);
     constexpr int kStreamBatch = k::native_select_stream::kFilteredMaxQueries;
     constexpr int kStreamWin = k::native_select_stream::kFilteredWindowF16;
     constexpr int kExtMaxQ = 512;
@@ -972,7 +973,9 @@ class Cache {
     static_assert(na::CompactWorkspaceBytes(kExtMaxQ, 2) <= sizeof(a->partials));
     static_assert(k::native_select::kSelectContext == kPanelLimit);
     static_assert(k::native_select_stream::FilteredStreamScratchBytes(kStreamBatch, k::kDsaTopK, kStreamWin) <=
-                  kScratchBytes);
+                  kDsaFrontBytes);
+    static_assert(k::dsa_panel_scratch_panels(kNemoContext, kStreamBatch, kStreamWin) * sizeof(IndexPanelF16) <=
+                  sizeof(a->scores));
 
     const bool wide = scratch != nullptr && pos >= kStreamWindowF16 && context > kStreamWindowF16;
     const int first = std::max(0, kPanelStart - pos);
@@ -988,7 +991,7 @@ class Cache {
         int* selected_ids = nullptr;
         HIP_OK(k::native_select_stream::LaunchPanelSelectFilteredF16(
             a->queries + r, pages_, sb, count, reinterpret_cast<IndexPanelF16*>(a->scores), !packed_keys,
-            scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin, retained_f16));
+            scratch, kDsaFrontBytes, &selected_ids, nullptr, kStreamWin, retained_f16));
         packed_keys = true;
         const int g_step = std::min(q_batch, std::min(kExtMaxQ, std::max(256, max_queries)));
         for (int sub = 0; sub < q_batch; sub += g_step) {
@@ -1046,7 +1049,7 @@ class Cache {
         HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, scores_buf, batch, nullptr)));
         const bool scratch_free = (!packed_keys && scratch != nullptr);
         HIP_OK(k::launch_dsa_select_fast(scores_buf, ids_buf, batch, batch.queries, count,
-                                         scratch_free ? scratch : nullptr, scratch_free ? kScratchBytes : 0, nullptr));
+                                         scratch_free ? scratch : nullptr, scratch_free ? kDsaFrontBytes : 0, nullptr));
       }
 
       if (tiled) {

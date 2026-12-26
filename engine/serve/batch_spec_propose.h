@@ -20,8 +20,8 @@ std::vector<int> BatchSpecDecoderT<E>::Propose(State& s, int last, size_t remain
   if (s.dflash) ProposeDFlash(s, p, last, remaining, cap);
 #endif
   if (!s.mtp_off) {
-    // A penalized greedy request drafts as a sampled one: its target token comes from the host's row.
-    const bool sampled = s.ActiveSampling().HostDraw();
+    // DRY can change a verified target, but need not change how the device proposes a draft.
+    const bool sampled = !s.ActiveSampling().GreedyProposal();
     FitMtp(s, int(s.ctoks.size()), std::max(s.spec, s.lookup));
     const int bound = BoundedDraftDepth(std::max(s.spec, s.lookup), engine_.Context(), int(p.base), s.mpos,
                                         int(s.ctoks.size()), engine_.StreamMtpRows(s.slot));
@@ -80,7 +80,7 @@ std::vector<crucible::VerifySpan> BatchSpecDecoderT<E>::ProposeAll(
   for (size_t i = 0; i < ids.size(); ++i) {
     State& s = states_.at(ids[i]);
     engine_.SelectStream(s.slot);
-    if ((!group_draws && s.ActiveSampling().HostDraw()) || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
+    if ((!group_draws && !s.ActiveSampling().GreedyProposal()) || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
       out[i] = {s.slot, Propose(s, last[i], remaining[i], position[i], cap[i]), s.replay, 1};
       continue;
     }
@@ -269,7 +269,7 @@ template <class E>
 bool BatchSpecDecoderT<E>::KeepDraft(Chain& c, float margin, int k, bool wide_batch) {
   constexpr float kWideChainMinYield = 0.22f;
   State& s = *c.s;
-  const bool sampled = s.ActiveSampling().HostDraw();
+  const bool sampled = !s.ActiveSampling().GreedyProposal();
   const bool deeper = k + 1 < c.depth;
   c.open = false;
   if (s.value) {

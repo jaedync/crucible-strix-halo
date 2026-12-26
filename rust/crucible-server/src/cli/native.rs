@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 /// What the native start needs of an engine backend beyond the HTTP Backend trait (backend.py EngineBackend and
 /// batch_backend.BatchedEngineBackend attributes that main() and the watchdog read).
 pub trait ServeBackend: Backend {
+    /// Prepare read-only token pieces before any Muse chat jobs can start.
+    fn init_muse_accounting(&self, _decode: &dyn Fn(i64) -> String) {}
     /// backend.last_event_at (time.monotonic of the last engine line)
     fn last_event_at(&self) -> f64;
     /// bool(backend.ping_op)
@@ -555,6 +557,7 @@ impl Startup for NativeStartup {
             Some(NativeObj::Capture(c)) => Some(c.clone()),
             _ => None,
         };
+        backend.init_muse_accounting(&|id| tokenizer.decode(&[id]).unwrap_or_default());
         let backend: Arc<dyn Backend> = Arc::new(BackendRef(backend));
         Ok(NativeObj::Service(Arc::new(Service::new(backend, tokenizer, o, api_key, capture, Arc::new(StderrLog)))))
     }

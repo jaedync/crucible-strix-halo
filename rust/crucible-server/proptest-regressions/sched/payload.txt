@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc d3676fcd0d7ce2f4ddaeacd266541c821d870dc1e4d915a3a15264cbdf27b99b # shrinks to initial = true, tokens = [2]
+cc c1b8116a90487d28aeefecfcf10c858f94c28186fee57863b3ccc742a1653022 # shrinks to engine = Live { start: [9, 9, 8], stop: [7, 2], start_closes_thinking: true, end_closes_tool: false, tool_sampling: false, phase: Thinking, since: [] }, parts = [2], pause = 1

@@ -329,6 +329,7 @@ void Startup() {
   CHECK(!ready.contains("router_bias") && !ready.contains("route_dump"));
   CHECK(ready.at("output_sampling") == "1" && ready.at("tool_sampling") == "1");
   CHECK(ready.at("tool_sampling_multi") == "1" && ready.at("tool_match_len") == "1");
+  CHECK(ready.at("thinking_dry") == "1" && ready.at("thinking_tool_markers") == "1");
   CHECK(Fields(ready.at("model")) == Fields(R"({"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072})"));
   CHECK(mock.load.checkpoint == "model" && mock.load.context == 65536 && mock.load.prefill_rows == 16);
   CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
@@ -699,6 +700,18 @@ void RoutedThinking() {
   CHECK(mock.active.at(5).request.phases.think_moe_start == 2);
   CHECK(mock.active.at(5).request.pause_id == UINT64_MAX);
   t.Send(R"({"op":"close","request_id":5})", "close");
+  // The server names the call markers that the reply parser reads in a thought, also without tool_sampling.
+  t.Send(R"({"op":"open","request_id":6,"request":{"ids":[1,4],"in_thinking":1,"think_end_id":35,"thinking_dry":{},)"
+         R"("tool_start_id":9,"tool_start_closes_thinking":1}})", "open");
+  const auto& call = mock.active.at(6).request.phases;
+  CHECK(call.Next(call.Initial(), 9) == crucible::sampling::Phase::Output && !call.think_end_closes_tool);
+  t.Send(R"({"op":"close","request_id":6})", "close");
+  t.Send(R"({"op":"open","request_id":7,"request":{"ids":[1,4],"in_thinking":1,"think_end_id":35,"tool_sampling":{},)"
+         R"("tool_start_id":9,"tool_end_id":2,"tool_start_closes_thinking":1,"think_end_closes_tool":1}})", "open");
+  const auto& rehearsal = mock.active.at(7).request.phases;
+  CHECK(rehearsal.Next(rehearsal.Initial(), 9) == crucible::sampling::Phase::ToolCall);
+  CHECK(rehearsal.Next(crucible::sampling::Phase::ToolCall, 35) == crucible::sampling::Phase::Output);
+  t.Send(R"({"op":"close","request_id":7})", "close");
 }
 
 void Rejections() {
@@ -730,7 +743,10 @@ void Rejections() {
        R"("ids":[1],"tool_sampling":{"seed":0},"tool_start_id":9,"tool_end_id":2)",
        R"("ids":[1],"tool_sampling":{"top_p":2},"tool_start_id":9,"tool_end_id":2)",
        R"("ids":[1],"tool_sampling":{},"tool_start_ids":[9],"tool_end_ids":[9])",
-       R"("ids":[1],"tool_sampling":{},"tool_start_ids":[9,8],"tool_end_ids":[2],"tool_match_len":2)"}) {
+       R"("ids":[1],"tool_sampling":{},"tool_start_ids":[9,8],"tool_end_ids":[2],"tool_match_len":2)",
+       R"("ids":[1],"think_end_id":35,"tool_start_closes_thinking":1)",
+       R"("ids":[1],"tool_start_id":9,"tool_start_closes_thinking":1)",
+       R"("ids":[1],"think_end_id":35,"tool_start_id":9,"think_end_closes_tool":2)"}) {
     t.Bad(R"({"request":{)" + fields + R"(},"op":"open","request_id":1})", "open", true);
     CHECK(t.lines[0].at("error").find("not-hex") == std::string::npos);
   }

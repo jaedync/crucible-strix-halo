@@ -9,9 +9,51 @@ use crate::sched::sync::{lock, BoundedQueue, Event};
 use crucible_chat::Value;
 use crucible_ffi::{EnginePlugin, PluginServeLine, ServeConfig, Status};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Owner threads that started and that no caller has joined. Each one can still be inside a plugin call.
+static UNJOINED_OWNER_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// A plugin owner thread. Only `join` proves that the thread left the plugin, so a dropped handle stays counted.
+struct OwnerThread(JoinHandle<()>);
+
+impl OwnerThread {
+    fn spawn(body: impl FnOnce() + Send + 'static) -> std::io::Result<OwnerThread> {
+        UNJOINED_OWNER_THREADS.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new().name("plugin-serve-line".into()).spawn(body);
+        if spawned.is_err() {
+            UNJOINED_OWNER_THREADS.fetch_sub(1, Ordering::SeqCst);
+        }
+        spawned.map(OwnerThread)
+    }
+
+    /// Wait for the thread to end. `OwnerDropGuard` has already reported a panic in it.
+    fn join(self) {
+        let _ = self.0.join();
+        UNJOINED_OWNER_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The last step before the server executables call `std::process::exit`: returns `code` when each owner thread has
+/// ended, and otherwise ends the process here.
+///
+/// `std::process::exit` runs the C and C++ finalizers, which unregister the HIP kernels of each loaded plugin. An
+/// owner thread that is still inside a pass then launches kernels that no longer exist, and the process ends with a
+/// signal (#431). `_exit` skips the finalizers and keeps the exit status. The kernel driver releases the GPU memory.
+pub fn exit_now_if_pass_runs(code: i32) -> i32 {
+    if UNJOINED_OWNER_THREADS.load(Ordering::SeqCst) == 0 {
+        return code;
+    }
+    // eprintln! panics when stderr is a closed pipe, and the panic would run the finalizers.
+    crate::conn::stderr_write(&format!(
+        "crucible: an engine pass is still running; the server exits without library cleanup (status {code})\n"
+    ));
+    // SAFETY: `_exit` takes no pointers and does not return.
+    unsafe { libc::_exit(code) }
+}
 
 /// Map a checkpoint folder's detected model family to its canonical plugin family name.
 pub fn checkpoint_family(checkpoint: &Path) -> &'static str {
@@ -253,7 +295,7 @@ pub struct PluginServeLineLink {
     tx: Mutex<Option<mpsc::Sender<ServeMsg>>>,
     events: Arc<BoundedQueue<Value>>,
     exit_code: Arc<Mutex<Option<i64>>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: Mutex<Option<OwnerThread>>,
     thread_done: Arc<Event>,
     close_lock: Mutex<()>,
 }
@@ -297,89 +339,87 @@ impl PluginServeLineLink {
         let events_t = events.clone();
         let done_t = thread_done.clone();
 
-        let handle = std::thread::Builder::new()
-            .name("plugin-serve-line".into())
-            .spawn(move || {
-                // Guarantees exit_code, ENGINE_STOPPED, and thread_done are set even if the thread unwinds.
-                let _guard =
-                    OwnerDropGuard { exit_code: exit_t.clone(), observer: obs_t.clone(), thread_done: done_t.clone() };
-                let mut invalid = false;
-                let sink = move |bytes: &[u8]| {
-                    if invalid {
-                        return;
-                    }
-                    obs_cb.note_event();
-                    match parse_event_line(bytes) {
-                        Ok(mut val) => {
-                            while !obs_cb.is_closed() {
-                                match events_cb.put_timeout(val, 0.1) {
-                                    Ok(()) => break,
-                                    Err(back) => val = back,
-                                }
+        let handle = OwnerThread::spawn(move || {
+            // Guarantees exit_code, ENGINE_STOPPED, and thread_done are set even if the thread unwinds.
+            let _guard =
+                OwnerDropGuard { exit_code: exit_t.clone(), observer: obs_t.clone(), thread_done: done_t.clone() };
+            let mut invalid = false;
+            let sink = move |bytes: &[u8]| {
+                if invalid {
+                    return;
+                }
+                obs_cb.note_event();
+                match parse_event_line(bytes) {
+                    Ok(mut val) => {
+                        while !obs_cb.is_closed() {
+                            match events_cb.put_timeout(val, 0.1) {
+                                Ok(()) => break,
+                                Err(back) => val = back,
                             }
                         }
-                        Err(_) => {
-                            invalid = true;
-                            obs_cb.set_fatal(INVALID_EVENT);
-                        }
                     }
-                };
-                let mut serve = match PluginServeLine::start(plugin, &cfg, sink) {
-                    Ok(s) => {
+                    Err(_) => {
+                        invalid = true;
+                        obs_cb.set_fatal(INVALID_EVENT);
+                    }
+                }
+            };
+            let mut serve = match PluginServeLine::start(plugin, &cfg, sink) {
+                Ok(s) => {
+                    let _ = ready_tx.send(Ok(()));
+                    s
+                }
+                Err(e) => {
+                    *lock(&exit_t) = Some(i64::from(e.exit_status));
+                    if e.error.status == Status::Refused && !events_t.is_empty() {
                         let _ = ready_tx.send(Ok(()));
-                        s
-                    }
-                    Err(e) => {
-                        *lock(&exit_t) = Some(i64::from(e.exit_status));
-                        if e.error.status == Status::Refused && !events_t.is_empty() {
-                            let _ = ready_tx.send(Ok(()));
-                            return;
-                        }
-                        if !obs_t.is_closed() {
-                            obs_t.set_fatal_if_unset(ENGINE_STOPPED);
-                        }
-                        let _ = ready_tx.send(Err(SchedError::protocol(&e.to_string())));
                         return;
                     }
-                };
+                    if !obs_t.is_closed() {
+                        obs_t.set_fatal_if_unset(ENGINE_STOPPED);
+                    }
+                    let _ = ready_tx.send(Err(SchedError::protocol(&e.to_string())));
+                    return;
+                }
+            };
 
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        ServeMsg::Command(line) => {
-                            if serve.command(line.as_bytes()).is_err() {
-                                break;
-                            }
-                        }
-                        ServeMsg::Stop(reply) => {
-                            let code = match serve.stop() {
-                                Ok(()) => 0,
-                                Err(e) => i64::from(e.exit_status),
-                            };
-                            *lock(&exit_t) = Some(code);
-                            let _ = reply.send(Ok(()));
-                            return;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ServeMsg::Command(line) => {
+                        if serve.command(line.as_bytes()).is_err() {
+                            break;
                         }
                     }
+                    ServeMsg::Stop(reply) => {
+                        let code = match serve.stop() {
+                            Ok(()) => 0,
+                            Err(e) => i64::from(e.exit_status),
+                        };
+                        *lock(&exit_t) = Some(code);
+                        let _ = reply.send(Ok(()));
+                        return;
+                    }
                 }
-                let code = match serve.stop() {
-                    Ok(()) => 0,
-                    Err(e) => i64::from(e.exit_status),
-                };
-                *lock(&exit_t) = Some(code);
-                if !obs_t.is_closed() {
-                    obs_t.set_fatal_if_unset(ENGINE_STOPPED);
-                }
-            })
-            .map_err(SchedError::from)?;
+            }
+            let code = match serve.stop() {
+                Ok(()) => 0,
+                Err(e) => i64::from(e.exit_status),
+            };
+            *lock(&exit_t) = Some(code);
+            if !obs_t.is_closed() {
+                obs_t.set_fatal_if_unset(ENGINE_STOPPED);
+            }
+        })
+        .map_err(SchedError::from)?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = handle.join();
+                handle.join();
                 return Err(err);
             }
             Err(_) => {
-                let _ = handle.join();
+                handle.join();
                 return Err(SchedError::protocol("plugin serve-line thread ended during start"));
             }
         }
@@ -446,7 +486,7 @@ impl EngineLink for PluginServeLineLink {
         let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
         if self.thread_done.wait(remaining) {
             if let Some(h) = lock(&self.thread).take() {
-                let _ = h.join();
+                h.join();
             }
         }
         Ok(())
@@ -456,7 +496,7 @@ impl EngineLink for PluginServeLineLink {
         if self.thread_done.wait(timeout.max(0.0)) {
             let _closing = lock(&self.close_lock);
             if let Some(h) = lock(&self.thread).take() {
-                let _ = h.join();
+                h.join();
             }
             return true;
         }

@@ -553,6 +553,30 @@ static void RunMultiTokenToolCase(const std::string& ckpt_dir) {
     CHECK(ar_full.size() == 14u);
     CHECK(sp_full == ar_full);
   }
+
+  // A call in an open thought ends the thought and its expert route, with and without drafts. phase_sampling_test checks
+  // where the drafts stop.
+  crucible::ffi::OpenRequest thought = base;
+  thought.phases.in_thinking = true;
+  thought.phases.think_moe_top_k = cfg.geom.num_experts_per_tok == 1 ? 2 : 1;
+  thought.phases.think_end_id = cfg.geom.vocab_size - 1;
+  int calls = 0;
+  for (uint64_t seed : {11ULL, 29ULL, 71ULL, 137ULL}) {
+    thought.seed = seed;
+    thought.phases.tool_start_ids.clear();
+    thought.phases.tool_start_closes_thinking = false;
+    const auto open_thought = run_sess(thought, false);
+    for (const int at : {1, 3, 4, 6}) {
+      thought.phases.tool_start_ids = {open_thought.begin() + at, open_thought.begin() + at + 2};
+      if (std::find(open_thought.begin(), open_thought.end(), thought.phases.think_end_id) != open_thought.end()) continue;
+      thought.phases.tool_start_closes_thinking = true;
+      const auto ar_call = run_sess(thought, false);
+      CHECK(run_sess(thought, true) == ar_call);
+      CHECK(std::equal(ar_call.begin(), ar_call.begin() + 2, open_thought.begin()));
+      calls += ar_call != open_thought;
+    }
+  }
+  CHECK(calls > 0);
 }
 
 // Writes a valid 256-token ByteLevel tokenizer.json for synthetic DeepSeek-V4.1 checkpoints.
@@ -902,7 +926,34 @@ static void RunKvPoolReleaseOpCase(const std::string& ckpt_dir) {
   CHECK(serve.Finish() == 1);
 }
 
+static void RunGreedyDryCase() {
+  using namespace crucible;
+  ffi::OpenRequest req;
+  req.ids = {0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1};
+  req.phases.in_thinking = true;
+  req.phases.think_end_id = 4;
+  sampling::Options base{.penalty_prompt = 1};
+  auto dry = base;
+  dry.dry_multiplier = .8;
+  dry.dry_allowed_length = 2;
+  dry.dry_min_matches = 3;
+  req.phases.thinking_sampling = dry;
+  ffi::deepseekv41::Dsv41Sampler sampler(req, base, 5);
+  const std::vector<int> proposed{2, 3};
+  CHECK(sampler.history.GreedySpan(dry));
+  CHECK(!sampler.history.GreedySpan(dry, proposed));
+  CHECK(sampler.history.Count(2) == 3);
+  sampler.Commit(req.phases, 2);
+  std::vector<float> row{-10, .5f, -10, 1, -10};
+  const int rescue = sampling::Draw(row, dry, sampler.history, req.ids.size() + 1);
+  CHECK(rescue == 1 && sampler.Draw(req, row, 1) == rescue);
+  sampler.Commit(req.phases, 4);
+  row[3] = 1;
+  CHECK(sampler.Draw(req, row, 2) == 3);
+}
+
 int main() {
+  RunGreedyDryCase();
   crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
   fs::remove_all(base);

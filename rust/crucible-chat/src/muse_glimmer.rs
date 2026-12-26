@@ -104,8 +104,8 @@ pub const SPECIAL_IDS: [(&str, u32); 14] = [
 pub const EFFORT_MAP: [(&str, i64); 4] = [("low", 8), ("medium", 32), ("high", 256), ("xhigh", 512)];
 pub const DEFAULT_REASONING_EFFORT: &str = "xhigh";
 
-const START_ASSISTANT: &str = "<|start|>assistant";
-const MAX_HEADER_BYTES: usize = 256;
+pub const START_ASSISTANT: &str = "<|start|>assistant";
+pub const MAX_HEADER_BYTES: usize = 256;
 
 const BETWEEN_PREFIX_TAGS: [&str; 7] =
     [EOS_TOKEN, EOT_TOKEN, EOM_TOKEN, START_ASSISTANT, " to=", "to=", ATEM_CALLS_OPEN];
@@ -372,6 +372,24 @@ fn parse_atem_with_schema(
 pub enum Recipient {
     Commentary,
     User,
+}
+
+/// Semantics of a complete Muse header, shared with turn accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRecipient {
+    Thinking,
+    Content(Option<Recipient>),
+    Tool,
+}
+
+pub fn classify_recipient(name: &str) -> FrameRecipient {
+    match name.trim() {
+        "self" => FrameRecipient::Thinking,
+        "user" => FrameRecipient::Content(Some(Recipient::User)),
+        "commentary" => FrameRecipient::Content(Some(Recipient::Commentary)),
+        "" => FrameRecipient::Content(None),
+        _ => FrameRecipient::Tool,
+    }
 }
 
 /// The messages of the earlier replies in the history. A chat API returns the messages of one reply as one content
@@ -712,18 +730,20 @@ impl MuseGlimmerStreamParser {
         }
         let after = &rest[lt_idx..];
         if after.starts_with(MESSAGE_TOKEN) {
-            let recipient = rest[..lt_idx].trim().to_string();
+            let recipient = classify_recipient(&rest[..lt_idx]);
             self.buf.drain(..prefix_len + lt_idx + MESSAGE_TOKEN.len());
-            match recipient.as_str() {
-                "self" => self.late_thought |= !self.messages.is_empty(),
-                "user" => self.messages.push((self.content.len(), Recipient::User)),
-                "commentary" => self.messages.push((self.content.len(), Recipient::Commentary)),
-                _ => {}
-            }
-            let next_state = match recipient.as_str() {
-                "self" => ParserState::Reasoning,
-                "user" | "commentary" | "" => ParserState::Content,
-                _ => ParserState::ToolAtem,
+            let next_state = match recipient {
+                FrameRecipient::Thinking => {
+                    self.late_thought |= !self.messages.is_empty();
+                    ParserState::Reasoning
+                }
+                FrameRecipient::Content(mark) => {
+                    if let Some(mark) = mark {
+                        self.messages.push((self.content.len(), mark));
+                    }
+                    ParserState::Content
+                }
+                FrameRecipient::Tool => ParserState::ToolAtem,
             };
             self.enter_state(next_state);
             return true;

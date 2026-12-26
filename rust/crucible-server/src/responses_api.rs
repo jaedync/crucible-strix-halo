@@ -903,6 +903,24 @@ impl ResponsesSink {
         item
     }
 
+    /// Chat collects each channel in one string. Restore the same item boundaries as the stream before
+    /// assigning the final status, so a token limit marks the channel that was actually cut.
+    fn leading_items(message: &Value, out: &OutView) -> (Vec<Value>, usize) {
+        let mut items = Vec::new();
+        let Some(thought) = text_of(message, "reasoning_content") else { return (items, 0) };
+        let text = text_of(message, "content").unwrap_or("");
+        let (mut content_at, mut thought_at) = (0, 0);
+        for &(next_text, next_thought) in &out.reasoning_sites {
+            if thought_at < next_thought {
+                items.push(Value::Dict(reasoning_item(Some(&thought[thought_at..next_thought]), "completed", None)));
+            }
+            items.push(Value::Dict(message_item(Some(&text[content_at..next_text]), "completed", None)));
+            (content_at, thought_at) = (next_text, next_thought);
+        }
+        items.push(Value::Dict(reasoning_item(Some(&thought[thought_at..]), "completed", None)));
+        (items, content_at)
+    }
+
     /// ResponsesSink.response
     fn response(&self, status: &str, output: Vec<Value>, counts: Option<&Value>, max_tokens_truncated: bool) -> Value {
         let (request, body) = (&self.request, &self.body);
@@ -1159,11 +1177,8 @@ impl Sink for ResponsesSink {
     fn reply(&mut self, body: &Value, out: &OutView) -> Value {
         let choice = or_null(body.get("choices").and_then(Value::as_list).and_then(|c| c.first()));
         let message = or_null(choice.get("message"));
-        let mut output = vec![];
-        if let Some(text) = text_of(&message, "reasoning_content") {
-            output.push(Value::Dict(reasoning_item(Some(text), "completed", None)));
-        }
-        for part in out.parts(&message) {
+        let (mut output, from) = Self::leading_items(&message, out);
+        for part in out.parts_from(&message, from) {
             output.push(Value::Dict(match part {
                 Part::Text(text) => message_item(Some(text), "completed", None),
                 Part::Call(call) => {

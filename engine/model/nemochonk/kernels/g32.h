@@ -164,6 +164,52 @@ __global__ void ExpandTile(LowPrefill<Bits> source, uint16_t* dst, int k) {
   d[col * 256 + 128 + row] = v[1];
 }
 
+// Coalesced expansion for LowOffset-packed Q4/Q5/Q6 matrices into TileProduct's 128-row-striped
+// BF16 layout. Each 256-thread block reads one contiguous 32-row x 128-col LowOffset strip
+// (unit-stride across lanes), transposes through 8 KiB XOR-swizzled LDS, and emits 512B stores.
+template <int Bits>
+__global__ void __launch_bounds__(256) ExpandTileCoalesced(Matrix a, uint16_t* __restrict__ dst) {
+  __shared__ U32x4 smem[16][32];
+  const unsigned t = threadIdx.x;
+  const unsigned r = t >> 3;       // 0..31 within 32-row block
+  const unsigned c = t & 7u;       // 0..7 (16-element group within 128-col strip)
+  const unsigned kc = blockIdx.x;  // 0..k/128-1
+  const unsigned rb = blockIdx.y;  // 0..n/32-1
+  const unsigned k = unsigned(a.k);
+  const unsigned total = unsigned(a.n) * k;
+  const unsigned idx16 = ((rb * 32u * k + kc * 4096u) >> 4) + t;
+
+  const auto lo_rsrc = StreamRsrc(reinterpret_cast<const uint32_t*>(a.values), total / 2u);
+  const auto lo = __builtin_amdgcn_raw_buffer_load_b64(lo_rsrc, idx16 * 8u, 0, linear::kCold);
+  unsigned hi = 0u;
+  if constexpr (Bits == 5) {
+    const auto* extra = a.values + total / 2u;
+    hi = reinterpret_cast<const uint16_t*>(extra)[idx16];
+  } else if constexpr (Bits == 6) {
+    const auto* extra = a.values + total / 2u;
+    const auto hi_rsrc = StreamRsrc(reinterpret_cast<const uint32_t*>(extra), total / 4u);
+    hi = __builtin_amdgcn_raw_buffer_load_b32(hi_rsrc, idx16 * 4u, 0, linear::kCold);
+  }
+  const unsigned row = rb * 32u + r;
+  const uint16_t scale_u16 = a.scales[(row * k + kc * 128u + c * 16u) >> 5];
+  const auto frag = LowPrefill<Bits>::Round(Block<Bits>(lo, hi, scale_u16));
+
+  U32x4 v[2];
+  __builtin_memcpy(v, &frag, sizeof(frag));
+  smem[c * 2u + 0u][r ^ c] = v[0];
+  smem[c * 2u + 1u][r ^ c] = v[1];
+  linear::PanelSync();
+
+  const unsigned sr = t & 31u;
+  const unsigned sw = t >> 5;
+  const unsigned tile = rb >> 2;
+  const unsigned sub = rb & 3u;
+  auto* d = reinterpret_cast<U32x4*>(dst) +
+            (size_t(tile) * size_t(k >> 3) + size_t(kc * 16u)) * 128u + size_t(sub * 32u);
+  d[size_t(sw) * 128u + sr] = smem[sw][sr ^ (sw >> 1)];
+  d[size_t(sw + 8u) * 128u + sr] = smem[sw + 8u][sr ^ ((sw + 8u) >> 1)];
+}
+
 // A wave computes 64 x 64 outputs. Adjacent blocks share weights across
 // 512 rows. Issue the next global reads before WMMA on the current LDS
 // stage. The final, unused prefetch falls outside each buffer descriptor.
@@ -409,6 +455,16 @@ inline hipError_t MultiplyGdp(Matrix a, const uint16_t* x, Output* y, int rows) 
 // Expand a low-bit matrix once for all rows of a prompt pass.
 inline hipError_t Expand(Matrix a, uint16_t* tile, hipStream_t stream = nullptr) {
   if (a.n <= 0 || a.n % 128 || a.bits < 4 || a.bits > 6) return hipErrorInvalidValue;
+  if (!a.row_major && a.k > 0 && a.k % 128 == 0 && int64_t(a.n) * int64_t(a.k) <= INT32_MAX) {
+    const dim3 grid(unsigned(a.k / 128), unsigned(a.n / 32));
+    if (a.bits == 4)
+      ExpandTileCoalesced<4><<<grid, 256, 0, stream>>>(a, tile);
+    else if (a.bits == 5)
+      ExpandTileCoalesced<5><<<grid, 256, 0, stream>>>(a, tile);
+    else
+      ExpandTileCoalesced<6><<<grid, 256, 0, stream>>>(a, tile);
+    return hipGetLastError();
+  }
   const int grid = a.n * a.k / 4096;
   if (a.bits == 4)
     ExpandTile<4><<<grid, 256, 0, stream>>>({a}, tile, a.k);
