@@ -582,22 +582,22 @@ inline std::vector<Dsv41CapturePoint> Dsv41ChunkCapturePoints(
     size_t off, size_t end, size_t prompt_len, int shared_prefix, int cache_prefix,
     std::span<const int> cache_breakpoints = {}, int periodic_interval = 0,
     std::span<const ImageSpanDesc> images = {}, bool exact_mode = false,
-    std::string_view cache_control = "auto", bool allow_legacy_exact_splits = false) {
+    std::string_view cache_control = "auto") {
   std::vector<Dsv41CapturePoint> pts;
   if (cache_control == "bypass") return pts;
   const size_t shared_cut =
       (shared_prefix > 0 && static_cast<size_t>(shared_prefix) < prompt_len) ? static_cast<size_t>(shared_prefix) : 0u;
   const size_t prefix_cut =
       (cache_prefix > 0 && static_cast<size_t>(cache_prefix) < prompt_len) ? static_cast<size_t>(cache_prefix) : 0u;
-  if (!exact_mode || allow_legacy_exact_splits) {
-    if (shared_cut > off && shared_cut <= end) {
-      pts.push_back({shared_cut, crucible::CacheRetention::Shared, false});
-    }
-    if (prefix_cut > off && prefix_cut <= end && prefix_cut != shared_cut) {
-      pts.push_back({prefix_cut, crucible::CacheRetention::Session, false});
-    }
+  if (shared_cut > off && shared_cut <= end) {
+    pts.push_back({shared_cut, crucible::CacheRetention::Shared, false});
   }
-  if (!exact_mode && (!cache_breakpoints.empty() || periodic_interval > 0)) {
+  if (prefix_cut > off && prefix_cut <= end && prefix_cut != shared_cut) {
+    pts.push_back({prefix_cut, crucible::CacheRetention::Session, false});
+  }
+  // Exact prefill computes every decoder row. Only automatic periodic splits remain disabled.
+  if (exact_mode) periodic_interval = 0;
+  if (!cache_breakpoints.empty() || periodic_interval > 0) {
     PrefillCheckpointPlan plan;
     plan.range_start = off;
     plan.range_end = end;
@@ -607,7 +607,6 @@ inline std::vector<Dsv41CapturePoint> Dsv41ChunkCapturePoints(
     plan.periodic_interval = periodic_interval;
     plan.images = images;
     plan.min_tail_rows = 0;
-    plan.exact_mode = exact_mode;
     plan.cache_control = cache_control;
     plan.allow_range_end = true;
     for (const size_t cut : CollectPrefillCheckpoints(plan)) {
@@ -618,7 +617,7 @@ inline std::vector<Dsv41CapturePoint> Dsv41ChunkCapturePoints(
   }
   std::sort(pts.begin(), pts.end(), [](const Dsv41CapturePoint& a, const Dsv41CapturePoint& b) { return a.pos < b.pos; });
   if (end == prompt_len && prompt_len > off) {
-    pts.push_back({prompt_len, crucible::CacheRetention::Session, (!exact_mode || allow_legacy_exact_splits) && prefix_cut > 0});
+    pts.push_back({prompt_len, crucible::CacheRetention::Session, prefix_cut > 0});
   }
   return pts;
 }
@@ -1077,7 +1076,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     if (can_cache) {
       points = Dsv41ChunkCapturePoints(sl.prefill_cursor, chunk_end, total, sl.req.shared_prefix_tokens,
                                        sl.req.cache_prefix_tokens, sl.req.cache_breakpoints, 0, {},
-                                       sl.exact_mode, sl.req.cache_control, /*allow_legacy_exact_splits=*/true);
+                                       sl.exact_mode, sl.req.cache_control);
     }
 
     size_t sub_off = sl.prefill_cursor;

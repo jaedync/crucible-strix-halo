@@ -70,6 +70,7 @@ struct KvSegmentControllerConfig {
   int state_disk_write_delay_ms = 0;
   std::string spill_identity;
   bool (*checkpoint_mtp_valid)(const std::vector<uint8_t>& payload) = nullptr;  // see SpillStoreConfig
+  bool (*checkpoint_decoder_valid)(std::span<const uint8_t> trailer) = nullptr;
 };
 
 // Copies the memory and disk settings, which have the same names in the options of each family.
@@ -641,6 +642,7 @@ class KvSegmentController {
     store.page_payload_bytes = config_.page_payload_bytes;
     store.runtime_identity = nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(config_.spill_identity);
     store.checkpoint_mtp_valid = config_.checkpoint_mtp_valid;
+    store.checkpoint_decoder_valid = config_.checkpoint_decoder_valid;
     spill_store_ = nemochonk::KvPageSpillStore::Open(std::move(store));
     if (!spill_store_) return;
     if (pool_.GetSpillBudget().Config().thermal_gate_enabled) {

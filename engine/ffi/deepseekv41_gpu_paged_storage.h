@@ -37,7 +37,8 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
     if (st && (!st->paged || st->d_seg_tables != slab_.device)) {
       throw std::invalid_argument("deepseekv41 gpu paged storage: state is not paged on this slab");
     }
-    if (st && TurnCheckpointBytes(*st) != slab_.geom.checkpoint_bytes) {
+    if (st && (TurnCheckpointBytes(*st) != slab_.geom.checkpoint_bytes ||
+               TurnCheckpointBytes(*st, false) != slab_.geom.encoder_checkpoint_bytes)) {
       throw std::invalid_argument("deepseekv41 gpu paged storage: state does not match the pool checkpoint layout");
     }
     slots_[size_t(slot_idx)] = st;
@@ -45,7 +46,7 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
   }
 
   // After OpenSequence restored a checkpoint at matched tokens: set the device position and the Engram tail.
-  void FinishRestore(int slot_idx, size_t matched, bool mtp_valid) {
+  void FinishRestore(int slot_idx, size_t matched, bool mtp_valid, bool decoder) {
     auto& st = State(slot_idx);
     const auto& tail = pending_tail_[size_t(slot_idx)];
     dsv::EngramHashState::History h(matched, dsv::EngramHashState::kDead);
@@ -55,7 +56,7 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
     st.pos = int(matched);
     st.mtp_pos = mtp_valid ? int(matched) : 0;
     st.pending_decoder_begin = 0;
-    st.decoder_window_valid = true;
+    st.decoder_window_valid = decoder;
   }
 
   bool TryAllocateSegment(uint32_t seg_id) override { return slab_.TryAllocateSegment(seg_id); }
@@ -81,10 +82,10 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
     slab_.RestorePage(Gpu(pool_pid), src_host, stream_);
   }
 
-  void ExtractTurnCheckpoint(int slot_idx, uint8_t* dst_host) override {
+  void ExtractTurnCheckpoint(int slot_idx, uint8_t* dst_host, bool decoder) override {
     auto& st = State(slot_idx);
     size_t off = 0;
-    ForEachFixedBuffer(st, [&](void* dev, size_t n) {
+    ForEachFixedBuffer(st, decoder, [&](void* dev, size_t n) {
       HIP_OK(hipMemcpyWithStream(dst_host + off, dev, n, hipMemcpyDeviceToHost, stream_));
       off += n;
     });
@@ -99,10 +100,10 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
     }
   }
 
-  void RestoreTurnCheckpoint(int slot_idx, const uint8_t* src_host) override {
+  void RestoreTurnCheckpoint(int slot_idx, const uint8_t* src_host, bool decoder) override {
     auto& st = State(slot_idx);
     size_t off = 0;
-    ForEachFixedBuffer(st, [&](void* dev, size_t n) {
+    ForEachFixedBuffer(st, decoder, [&](void* dev, size_t n) {
       HIP_OK(hipMemcpyWithStream(dev, src_host + off, n, hipMemcpyHostToDevice, stream_));
       off += n;
     });
@@ -121,9 +122,9 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
   }
 
   // Exact checkpoint payload of a state: the same order as ForEachFixedBuffer plus the Engram tail.
-  size_t TurnCheckpointBytes(dsv::Dsv41DeviceState& st) const {
+  size_t TurnCheckpointBytes(dsv::Dsv41DeviceState& st, bool decoder = true) const {
     size_t total = 0;
-    ForEachFixedBuffer(st, [&](void*, size_t n) { total += n; });
+    ForEachFixedBuffer(st, decoder, [&](void*, size_t n) { total += n; });
     return total + size_t(slab_.geom.engram_tail_tokens) * sizeof(int32_t);
   }
 
@@ -149,12 +150,16 @@ class Dsv41GpuPagedStorage final : public Dsv41PagedStorage {
     return pid;
   }
 
-  // Window rings (decoder layers, then DSpark layers), then the compressor KV and score groups per source.
+  // Layer 20 produces global keys even before the decoder starts. Its local ring is still empty.
   template <class F>
-  static void ForEachFixedBuffer(dsv::Dsv41DeviceState& st, F&& f) {
+  static void ForEachFixedBuffer(dsv::Dsv41DeviceState& st, bool decoder, F&& f) {
     const size_t win = size_t(st.sliding_window) * size_t(st.row_bytes.window_pos_bytes);
-    for (auto* p : st.window_kv) f(p, win);
-    for (auto* p : st.mtp_window_kv) f(p, win);
+    const size_t encoder_layers = std::min(st.window_kv.size(), size_t(dsv::Dsv41PrefillPlan::kDecoder));
+    const size_t layers = decoder ? st.window_kv.size() : encoder_layers;
+    for (size_t i = 0; i < layers; ++i) f(st.window_kv[i], win);
+    if (decoder) {
+      for (auto* p : st.mtp_window_kv) f(p, win);
+    }
     for (int s = 0; s < st.n_kv_sources; ++s) {
       const int r = st.kv_src_ratios[size_t(s)];
       if (r <= 1) continue;
