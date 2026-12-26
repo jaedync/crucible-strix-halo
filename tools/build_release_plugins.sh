@@ -22,7 +22,7 @@ FAMILIES_ARG=""
 FAMILIES_SET=0
 GPU_ARCH="${GPU_ARCH:-gfx1151}"
 DRY_RUN=0
-ALL_FAMILIES=(qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer)
+ALL_FAMILIES=(qwen4 flashnext glm5next inkling2 deepseekv41 nemochonk muse_glimmer hy4flash)
 
 usage() {
   cat <<'EOF'
@@ -278,9 +278,13 @@ cmake -S /src -B "$bdir" -G Ninja \
 
 # Order single-TU heavy family plugins ahead of the multi-TU Flash-Next/Qwen4 sets so Ninja launches long poles at t=0.
 ordered_targets=()
-for family in nemochonk deepseekv41 glm5next muse_glimmer inkling2 qwen4 flashnext; do
+for family in nemochonk deepseekv41 glm5next muse_glimmer inkling2 hy4flash qwen4 flashnext; do
   for wanted in "$@"; do
     if [ "$wanted" = "$family" ]; then
+      if [ "$family" = hy4flash ] && ! ninja -C "$bdir" -t query crucible_plugin_hy4flash >/dev/null 2>&1; then
+        echo 'error: CMake lacks crucible_plugin_hy4flash. Use --families for a partial build.' >&2
+        exit 1
+      fi
       if [ "$family" = "flashnext" ]; then
         ordered_targets+=(crucible_plugin)
       else

@@ -21,6 +21,8 @@ EXTERNAL_ENGRAM = "external_engram.json"
 EXTERNAL_ENGRAM_SHARD = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.safetensors")
 MAX_EXTERNAL_ENGRAM_BYTES = 64 * 1024
 DEEPSEEK_NUM_LAYERS = 40
+HY4FLASH_ENGRAM_KEYS = tuple(f"model.layers.{n}.engram_layer.multi_head_embedding.embedding.weight"
+                           for n in (1, 11, 21, 31))
 
 
 def hub_dir(env, home):
@@ -73,7 +75,15 @@ def indexed(folder):
     return weight_map, [n for n in sorted(names) if not has(folder / n)]
 
 
-def _external_engram_problems(folder, wanted):
+def hy4flash_schema(config):
+    """Legacy Hy4 uses the same model type but lacks the multimodal DFly schema."""
+    return (config.get("model_type") == "hy_v4_flash"
+            and config.get("architectures") == ["HYV4FlashForConditionalGeneration"]
+            and isinstance(config.get("text_config"), dict) and isinstance(config.get("vision_config"), dict)
+            and any(key.startswith("dfly_") for key in config))
+
+
+def _external_engram_problems(folder, wanted, *, distinct=False):
     path = folder / EXTERNAL_ENGRAM
     try:
         info = os.stat(path)
@@ -92,11 +102,17 @@ def _external_engram_problems(folder, wanted):
         if not isinstance(val, str) or ".." in val or not EXTERNAL_ENGRAM_SHARD.fullmatch(val):
             return [f"{EXTERNAL_ENGRAM} (a shard name is not valid)"]
         names.add(val)
+    if distinct and len(names) != len(wanted):
+        return [f"{EXTERNAL_ENGRAM} (expected distinct shards)"]
     return [n for n in sorted(names) if not (has(folder / n) or has(folder / "external_engram" / n))]
 
 
 def _engram_problems(folder, config, weight_map):
-    """DeepSeek-V4.1 keeps the Engram table in the shards (then the index names it), external_engram.json, or its own file."""
+    """Only DeepSeek-V4.1 can store Engram in the indexed model shards."""
+    if hy4flash_schema(config) and (_json(folder / "crucible_pack.json") or {}).get("format") != "hy4-exl3-mc":
+        if os.path.lexists(folder / EXTERNAL_ENGRAM):
+            return _external_engram_problems(folder, HY4FLASH_ENGRAM_KEYS, distinct=True)
+        return [] if has(folder / ENGRAM_TABLE) else [ENGRAM_TABLE]
     if config.get("model_type") not in ("deepseek_v41", "deepseek_v41_text"):
         return []
     raw_text = config.get("text_config")

@@ -104,7 +104,7 @@ impl FamilyId {
             Self::NemoChonk => {
                 &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(1.0)), ("min_p", Num::Float(0.005))]
             }
-            Self::Hy4 => &[("temperature", Num::Float(0.9)), ("top_p", Num::Float(1.0))],
+            Self::Hy4 | Self::Hy4Flash => &[("temperature", Num::Float(0.9)), ("top_p", Num::Float(1.0))],
             Self::Unknown => &[],
         }
     }
@@ -129,7 +129,7 @@ impl FamilyId {
         if let Some(dflash_spec) = caps.dflash_spec.filter(|_| args.str("dflash").is_some()) {
             settings.set("spec", Field::Num(Num::Int(dflash_spec)));
             settings.set("max_spec", Field::Num(Num::Int(dflash_spec)));
-        } else if self == Self::NemoChonk {
+        } else if matches!(self, Self::NemoChonk | Self::Hy4Flash) {
             let (spec, max_spec) = match (args.int("mtp_window"), args.int("streams")) {
                 (Some(0), _) => (0, 0),
                 (_, Some(1)) => (caps.max_spec, caps.max_spec),
@@ -312,6 +312,7 @@ mod tests {
             (FamilyId::FlashNext, "flash-next", "flashnext"),
             (FamilyId::Glm, "glm5", "glm5next"),
             (FamilyId::DeepseekV41, "deepseek", "deepseekv41"),
+            (FamilyId::Hy4Flash, "hy4flash", "hy4flash"),
             (FamilyId::Inkling, "inkling2", "inkling2"),
             (FamilyId::MuseGlimmer, "muse-glimmer", "muse_glimmer"),
         ] {

@@ -4226,6 +4226,49 @@ fn fork_slot_allows_sibling_when_paused_job_cannot_use_slot() {
 }
 
 #[test]
+fn hy4flash_reserves_merged_image_rows_and_isolates_their_prefixes() {
+    use crate::vision::{expand_pads, VisionImage, HY4_VISION};
+    let image = VisionImage { height: 512, width: 1024, unit: 32, row_end: true, downsample_ratio: 0,
+        rgb: vec![].into(), digest: "a".repeat(64) };
+    let (ids, offsets) = expand_pads(&[120118, 120120, 120119], &[image], &HY4_VISION).unwrap();
+    assert_eq!(ids.len(), 16 * 33 + 2);
+    assert_eq!(offsets, [1]);
+    let prefix = |color: &str| {
+        let images = Value::List(vec![Value::Dict(crate::dict! {
+            "offset" => offsets[0], "height" => 512i64, "width" => 1024i64, "digest" => Value::str(color.repeat(64)),
+        })]);
+        let j = SchedJob::new(crate::dict! {"ids" => crate::pyval::ints(&ids), "images" => images, "max_tokens" => 4i64});
+        let mut s = scripted();
+        s.batch.free_contexts = vec![532, 533];
+        assert_eq!(s.batch.slot_for(&j), Some(533));
+        super::batch::Batch::job_prefix_tokens(&j)
+    };
+    assert_ne!(prefix("a"), prefix("b"));
+}
+
+#[test]
+fn hy4flash_reserves_eight_verify_rows_per_slot() {
+    let mut s = scripted();
+    {
+        let mut cfg = s.batch.shared.config_mut();
+        cfg.model.arch = "hy4flash".into();
+        cfg.max_spec = 7;
+    }
+    let mut tokens = IndexMap::new();
+    for id in 1..=16 {
+        let j = job(r#"{"ids":[1,2],"max_tokens":32,"spec":7}"#);
+        s.batch.stamp(&j);
+        let mut live = LiveRequest::new(j);
+        live.ready = true;
+        s.batch.active.insert(id, live);
+        tokens.insert(id, vec![10]);
+    }
+    assert_eq!(s.batch.pass_event_budget(), 9);
+    assert!(s.batch.count_rounds(&tokens, "verify_step", Some(&Value::Int(128))).is_ok());
+    assert!(s.batch.count_rounds(&tokens, "verify_step", Some(&Value::Int(129))).is_err());
+}
+
+#[test]
 fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
     let mut s = scripted();
     {

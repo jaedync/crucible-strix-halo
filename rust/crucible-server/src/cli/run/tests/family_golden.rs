@@ -3,6 +3,45 @@ use super::super::super::uma_fit::{HostMemory, MemoryClass};
 use super::*;
 use crate::testkit::{assert_digests, TestDir};
 
+#[test]
+fn hy4flash_routes_sidecars_and_checks_final_pool() {
+    let dir = TestDir::new("hy41-serve");
+    dir.write("config.json", include_str!("../../../../../../tests/hy4flash/config.json"));
+    dir.write("ngram_embedding.safetensors", "k4");
+    for shard in [1, 40, 72, 102] {
+        dir.write(&format!("model-{shard:05}-of-00132.safetensors"), "bf16");
+    }
+    let file = dir.0.join("draft.safetensors");
+    let header = r#"{"model.dfly_layers.mtp_fusion.eh_proj.weight":{"dtype":"BF16","data_offsets":[0,1704230480]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(header.as_bytes());
+    std::fs::write(&file, &bytes).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap()
+        .set_len(bytes.len() as u64 + memory_fit::hy4flash::BF16_DRAFT).unwrap();
+    let output = start(&dir, &["--streams", "16", "--ctx", "1048576", "--kv-pool-tokens", "1048576",
+        "--kv-pages-per-segment", "512", "--mtp", file.to_str().unwrap(), "--engram-dir", dir.0.to_str().unwrap(),
+        "--fit", "off", "--vision"]);
+    assert!(output.contains("Return(0)"), "{output}");
+    assert!(output.contains("Hy4Flash") && output.contains("crucible-hy4flash"), "{output}");
+    assert!(output.matches(r#""--mtp", "DIR/draft.safetensors""#).count() >= 2, "{output}");
+    assert!(output.contains(r#"Some("hy4")"#), "{output}");
+    let refused = start(&dir, &["--streams", "16", "--ctx", "262144"]);
+    assert!(refused.contains("SSD spill"), "{refused}");
+    let parser = super::super::super::options::parser("crucible", "test", 80);
+    for slots in ["0", "17"] {
+        let error = parser.parse_args(&["model".into(), "--streams".into(), slots.into()]).unwrap_err();
+        assert!(error.stderr.contains("invalid choice"));
+    }
+    for flags in [["--kv-pages-per-segment", "3"], ["--kv-pages-per-segment", "2048"],
+                  ["--mtp", "absent"], ["--engram-dir", "absent"], ["--hy4-engram", "absent"]] {
+        assert!(start(&dir, &flags).contains("no start"), "{flags:?}");
+    }
+    dir.write("config.json", r#"{"model_type":"hy_v4_flash"}"#);
+    for flag in ["--mtp", "--engram-dir", "--kv-pages-per-segment", "--kv-pool-tokens", "--kv-tier"] {
+        assert!(start(&dir, &[flag, if flag == "--kv-tier" { "bf16" } else { "256" }]).contains("no start"));
+    }
+}
+
 const FLAGS: [&[&str]; 24] = [
     &[],
     &["--vision"],
@@ -79,6 +118,9 @@ fn lines(family: FamilyId) -> String {
     for pack in [false, true] {
         let dir = TestDir::checkpoint(&format!("start-{pack}"), family);
         dir.write("model.safetensors.index.json", r#"{"metadata": {"total_size": 23622320128}, "weight_map": {}}"#);
+        if family == FamilyId::Hy4Flash {
+            dir.write("ngram_embedding.safetensors", "k4");
+        }
         dir.write("vision_k6.safetensors", "x");
         dir.write("generation_config.json", r#"{"temperature": 0.9, "top_p": 1}"#);
         if pack {
@@ -102,6 +144,7 @@ const GOLDEN: &[(&str, &str)] = &[
     ("Glm", "9cc966cc09a2518f"),
     ("Inkling", "a78d04e55e93b8fd"),
     ("MuseGlimmer", "3c427b4a0d517032"),
+    ("Hy4Flash", "50da686a24914546"),
     ("Hy4", "e0bd3e332d1a55a4"),
     ("Qwen4Dense", "7887f20feb75bc63"),
     ("Qwen4Moe", "61d8a0db6a0c67f9"),

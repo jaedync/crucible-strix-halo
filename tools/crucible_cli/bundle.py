@@ -9,7 +9,7 @@ import zlib
 
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
-FAMILIES = ("deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
+FAMILIES = ("deepseekv41", "flashnext", "glm5next", "hy4flash", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
 FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))
 MAX_UNPACKED = 4 << 30
 MAX_MANIFEST = 1 << 20
@@ -21,14 +21,17 @@ SIX_PLUGIN_TAGS = (
     "v0.47.0", "v0.48.0", "v0.48.1", "v0.49.0", "v0.50.0", "v0.51.0", "v0.51.1", "v0.51.2", "v0.51.3",
     "v0.51.4", "v0.51.5", "v0.51.6", "v0.52.0", "v0.53.0", "v0.54.0", "v0.55.0",
 )
+SEVEN_PLUGIN_TAGS = ("v0.56.0", "v0.57.0", "v0.58.0", "v0.58.1", "v0.58.2")
 
 
 def published_families(tag):
-    # Only these published tags shipped five or six plugins. Never infer the list from the download.
+    # Only these published tags shipped fewer plugins. Never infer the list from the download.
     if tag in FIVE_PLUGIN_TAGS:
         return ("deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4")
     if tag in SIX_PLUGIN_TAGS:
         return ("deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4")
+    if tag in SEVEN_PLUGIN_TAGS:
+        return ("deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4")
     return FAMILIES
 
 

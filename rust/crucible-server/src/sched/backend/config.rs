@@ -244,9 +244,14 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
         && policy.supports_route_dump
         && matches!(ready.get("route_dump"), Some(Value::Int(1)));
     config.has_dflash = matches!(ready.get("has_dflash"), Some(Value::Bool(true)));
+    let max_draft = if policy.packed_row_cap == crate::sched::family_policy::PackedRowCapPolicy::Dfly {
+        crate::sched::batch::DFLY_MAX_DRAFT
+    } else {
+        crate::sched::batch::SPEC_SPAN_MAX as i64
+    };
     config.max_spec = match ready.get("max_spec") {
         None => 0,
-        Some(Value::Int(n)) if (0..=crate::sched::batch::SPEC_SPAN_MAX as i64).contains(n) => *n,
+        Some(Value::Int(n)) if (0..=max_draft).contains(n) => *n,
         _ => return Err(SchedError::protocol("The engine did not return a valid max_spec value.")),
     };
     Ok(())

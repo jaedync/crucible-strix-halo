@@ -31,6 +31,8 @@ const NANO_TAIL_TOKENS: i64 = 512;
 const NANO_BURST_STEPS: u8 = 32;
 const NANO_BURST_SECONDS: f64 = 0.75;
 
+pub(super) const DFLY_MAX_DRAFT: i64 = 7;
+
 /// server/batch_backend.py: SPEC_SPAN_MAX (kSpecSpanMax of engine/runtime/spec_span.h)
 pub const SPEC_SPAN_MAX: usize = 16;
 /// server/batch_backend.py: PASS_ROWS, DEFAULT_PACKED_ROWS, PACKED_ROWS, WIDE_DECODERS, AR_DECODERS (engine/runtime/packed_rows_option.h)
@@ -455,6 +457,10 @@ impl Batch {
     pub fn pass_event_budget(&self) -> usize {
         // DFlash limits proposals independently of the target's CRUCIBLE_SPEC_SPAN.
         let cfg = self.shared.config();
+        if cfg.policy().packed_row_cap == super::family_policy::PackedRowCapPolicy::Dfly {
+            // DFly2-LC has its own verify width, independent of CRUCIBLE_SPEC_SPAN.
+            return DFLY_MAX_DRAFT as usize + 2;
+        }
         // The event parser permits a full pass when an older DFlash engine omits its depth.
         if cfg.has_dflash && cfg.max_spec == 0 {
             return SPEC_SPAN_MAX + 1;

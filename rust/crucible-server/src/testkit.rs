@@ -54,6 +54,7 @@ pub(crate) fn write_family_config(dir: &Path, family: FamilyId) {
         FamilyId::Glm => r#"{"model_type":"glm5_next"}"#,
         FamilyId::Inkling => r#"{"model_type":"inkling2_loop"}"#,
         FamilyId::MuseGlimmer => r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#,
+        FamilyId::Hy4Flash => include_str!("../../../tests/hy4flash/config.json"),
         FamilyId::Hy4 => r#"{"model_type":"hy_v4_flash"}"#,
         FamilyId::Qwen4Dense => r#"{"model_type":"qwen4"}"#,
         FamilyId::Qwen4Moe => r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,

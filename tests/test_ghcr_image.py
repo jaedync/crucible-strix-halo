@@ -17,7 +17,9 @@ import types
 import unittest
 from pathlib import Path
 
-from bundle_fakes import FAMILIES, FIVE_FAMILIES, FIVE_PLUGINS, PLUGINS, SIX_FAMILIES, SIX_PLUGINS
+from bundle_fakes import (
+    FAMILIES, FIVE_FAMILIES, FIVE_PLUGINS, PLUGINS, SEVEN_FAMILIES, SEVEN_PLUGINS, SIX_FAMILIES, SIX_PLUGINS,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE_GHCR = ROOT / "Dockerfile.ghcr"
@@ -254,7 +256,8 @@ class DockerfileGhcrVerifierTests(unittest.TestCase):
     def test_valid_release_archive_verifies_with_commit_and_empty_commit(self):
         cases = (("v0.44.32", FIVE_PLUGINS, ""), ("v0.45.1", FIVE_PLUGINS, "a" * 40),
                  ("v0.46.0", SIX_PLUGINS, ""), ("v0.54.0", SIX_PLUGINS, "a" * 40),
-                 ("v0.56.0", PLUGINS, ""), ("v0.56.0", PLUGINS, "a" * 40))
+                 *((tag, SEVEN_PLUGINS, "a" * 40) for tag in bundle.SEVEN_PLUGIN_TAGS),
+                 ("v0.56.0", SEVEN_PLUGINS, ""), ("v0.58.3", PLUGINS, ""), ("v0.58.3", PLUGINS, "a" * 40))
         for tag, plugins, commit in cases:
             with self.subTest(tag=tag, commit=commit), tempfile.TemporaryDirectory() as tmp:
                 rel = Path(tmp) / "rel"
@@ -285,7 +288,7 @@ class DockerfileGhcrVerifierTests(unittest.TestCase):
 
     def test_new_release_requires_an_intact_muse_glimmer_plugin(self):
         tag = "v0.56.0"
-        for plugins, tamper in ((SIX_PLUGINS, None), (PLUGINS, "libcrucible_muse_glimmer.so")):
+        for plugins, tamper in ((SIX_PLUGINS, None), (SEVEN_PLUGINS, "libcrucible_muse_glimmer.so")):
             with self.subTest(tamper=tamper), tempfile.TemporaryDirectory() as tmp:
                 rel = Path(tmp) / "rel"
                 rel.mkdir()
@@ -294,6 +297,18 @@ class DockerfileGhcrVerifierTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 if tamper:
                     self.assertIn("member hash/size mismatch for libcrucible_muse_glimmer.so", proc.stderr)
+
+    def test_hy4flash_is_required_only_after_the_last_seven_plugin_release(self):
+        for tag, plugins, tamper in (("v0.58.2", PLUGINS, None), ("v0.58.3", SEVEN_PLUGINS, None),
+                                     ("v0.58.3", PLUGINS, "libcrucible_hy4flash.so")):
+            with self.subTest(tag=tag, tamper=tamper), tempfile.TemporaryDirectory() as tmp:
+                rel = Path(tmp) / "rel"
+                rel.mkdir()
+                _make_release_bundle(rel, tag=tag, plugins=plugins, tamper_member=tamper)
+                proc = self._run_verifier(rel, Path(tmp) / "out", version=tag)
+                self.assertNotEqual(proc.returncode, 0)
+                if tamper:
+                    self.assertIn("member hash/size mismatch for libcrucible_hy4flash.so", proc.stderr)
 
     def test_rejects_invalid_and_tampered_inputs_with_specific_errors(self):
         dup_manifest = b'{"schema_version": 2, "schema_version": 2}'
@@ -396,8 +411,9 @@ class GhcrWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(block)
         script = textwrap.dedent(block.group(1))
         cases = (("v0.45.1", FIVE_PLUGINS, FIVE_FAMILIES), ("v0.46.0", SIX_PLUGINS, SIX_FAMILIES),
-                 ("v0.46.0", FIVE_PLUGINS, None), ("v0.56.0", PLUGINS, FAMILIES),
-                 ("v0.56.0", SIX_PLUGINS, None))
+                 ("v0.46.0", FIVE_PLUGINS, None), ("v0.56.0", SIX_PLUGINS, None),
+                 *((tag, SEVEN_PLUGINS, SEVEN_FAMILIES) for tag in bundle.SEVEN_PLUGIN_TAGS),
+                 ("v0.58.2", PLUGINS, None), ("v0.58.3", SEVEN_PLUGINS, None), ("v0.58.3", PLUGINS, FAMILIES))
         for tag, plugins, families in cases:
             with self.subTest(tag=tag, plugins=plugins), tempfile.TemporaryDirectory() as tmp:
                 rel = Path(tmp) / "rel"
