@@ -413,7 +413,8 @@ class Hy4EngramReader {
 template <class Buffer>
 class Hy4EngramStaging {
  public:
-  using Pool = engram::EngramPrefetchPool<Buffer, kEngramHeads>;
+  static constexpr char kErrorPrefix[] = "hy4flash: ";
+  using Pool = engram::EngramPrefetchPool<Buffer, kEngramHeads, kErrorPrefix>;
   explicit Hy4EngramStaging(const Hy4EngramReader& reader) : reader_(reader) {
     pool_.Start(&reader_, kEngramLayerCount, kEngramHeads, kEngramHeadDim);
   }

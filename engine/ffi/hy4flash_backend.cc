@@ -23,14 +23,22 @@ class InspectionSession final : public Hy4Session {
   SessionInfo info_;
 };
 
+// Match the GPU loader without mapping the indexed weight shards.
+static bool HasDraft(const Options& opts, const std::filesystem::path& root) {
+  if (!opts.load.mtp_window) return false;
+  if (!opts.mtp.empty()) return std::filesystem::is_regular_file(opts.mtp);
+  if (std::filesystem::is_regular_file(root / "model.safetensors.index.json") &&
+      st::Checkpoint(root.string()).Has("model.dfly_layers.final_norm.weight")) return true;
+  return std::filesystem::is_regular_file(root / "mtp.safetensors");
+}
+
 class Inspector final : public EngineBackend {
  public:
   explicit Inspector(const Options& opts) : opts_(opts) {
     const std::filesystem::path root(opts.load.checkpoint);
     const auto config = h::ParseConfig(h::ReadConfig((root / "config.json").string()));
     if (!config.exl3) throw Failure(CRUCIBLE_E_CONFIG, "hy4flash: the target must use EXL3");
-    const auto draft = opts.mtp.empty() ? root / "mtp.safetensors" : std::filesystem::path(opts.mtp);
-    info_ = ModelInfo(opts, opts.vision, opts.load.mtp_window != 0 && std::filesystem::is_regular_file(draft));
+    info_ = ModelInfo(opts, opts.vision, HasDraft(opts, root));
   }
   EngineInfo Info() const override { return info_; }
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& sc) override {

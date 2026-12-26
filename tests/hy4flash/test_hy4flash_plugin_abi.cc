@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fstream>
 #include <iostream>
 
 #include "../../engine/ffi/hy4flash_backend.h"
@@ -54,6 +55,27 @@ static void Collect(const char* p, size_t n, void* user) {
   static_cast<std::vector<std::string>*>(user)->emplace_back(p, n);
 }
 
+static void EmbeddedDraft(const crucible_plugin_v1_t& p, const char* model) {
+  namespace fs = std::filesystem;
+  std::string dir = "hy4flash-index-XXXXXX";
+  assert(mkdtemp(dir.data()));
+  const fs::path root(dir);
+  fs::copy_file(fs::path(model) / "config.json", root / "config.json");
+  std::ofstream(root / "model.safetensors.index.json")
+      << R"({"weight_map":{"model.dfly_layers.final_norm.weight":"model.safetensors"}})";
+  for (const char* window : {"4096", "0"}) {
+    const char* args[] = {"--streams", "1", "--mtp-window", window};
+    crucible_serve_cfg_t start{sizeof start, dir.c_str(), args, std::size(args)};
+    crucible_serve_t* serve = nullptr;
+    int32_t status = -1;
+    std::vector<std::string> lines;
+    assert(p.serve_start(&start, Collect, &lines, &serve, &status) == CRUCIBLE_OK && status == 0);
+    assert(lines.at(0).find(*window == '0' ? R"("max_spec":0)" : R"("max_spec":7)") != std::string::npos);
+    assert(p.serve_stop(serve, &status) == CRUCIBLE_OK && status == 0);
+  }
+  fs::remove_all(root);
+}
+
 static void Abi(const char* library, const char* model) {
   void* so = dlopen(library, RTLD_NOW | RTLD_LOCAL);
   if (!so) std::cerr << dlerror() << '\n';
@@ -85,6 +107,7 @@ static void Abi(const char* library, const char* model) {
   for (auto command : {R"({"op":"ping"})", R"({"op":"shutdown"})"})
     assert(p.serve_command(serve, command, std::strlen(command)) == CRUCIBLE_OK);
   assert(lines.size() == 3 && p.serve_stop(serve, &status) == 0 && status == 0);
+  EmbeddedDraft(p, model);
   setenv("CRUCIBLE_EXACT", "oops", 1);
   assert(p.serve_start(&start, Collect, &lines, &serve, &status) == CRUCIBLE_E_CONFIG && !serve);
   assert(dlclose(so) == 0);

@@ -1,6 +1,6 @@
 # The production kernels and both parity tools share one non-RDC object.
 add_hip_tu_in(hy4flash_kernels_tu_obj engine/model/hy4flash/hy4flash_kernels_tu.hip
-              HY4FLASH_KERNELS_TU_OBJ "hip_objs/hy4flash" "" -ffp-contract=off)
+              HY4FLASH_KERNELS_TU_OBJ "hip_objs/hy4flash" "" -ffp-contract=off -fvisibility=hidden)
 add_executable(slice1_policy_test tests/hy4flash/slice1_policy_test.cc)
 target_compile_options(slice1_policy_test PRIVATE -O2 -UNDEBUG -ffp-contract=off)
 target_link_libraries(slice1_policy_test PRIVATE Threads::Threads)
