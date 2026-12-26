@@ -152,6 +152,10 @@ foreach(phase_target IN ITEMS tool_phase_test qwen4_tool_phase_test)
 endforeach()
 target_compile_definitions(qwen4_tool_phase_test PRIVATE QWEN4_MODEL_TARGET=1)
 
+add_executable(confidence_test tests/confidence_test.cpp)
+target_compile_options(confidence_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME confidence_test COMMAND confidence_test)
+
 add_executable(head_screen_test tests/head_screen_test.cpp)
 target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
@@ -571,6 +575,20 @@ add_dependencies(crucible_engine crucible_engine_ffi)
 
 add_library(crucible_cli_main OBJECT engine/cli/main.cc)
 target_compile_options(crucible_cli_main PRIVATE -O2)
+
+# This GPU test uses the public screen entry points and needs no model files.
+if(QWEN4_MODEL_TARGET)
+  add_hip_tu(deepconf_gpu_test_obj tests/runtime/deepconf_gpu_test.hip DEEPCONF_GPU_OBJ)
+  set(DEEPCONF_GPU_BIN "${CMAKE_BINARY_DIR}/bin/deepconf_gpu_test")
+  add_custom_command(OUTPUT "${DEEPCONF_GPU_BIN}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${DEEPCONF_GPU_OBJ}" -Wl,--start-group "${HEAD_SCREEN_TU_OBJ}" -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -o "${DEEPCONF_GPU_BIN}"
+    DEPENDS "${DEEPCONF_GPU_OBJ}" "${HEAD_SCREEN_TU_OBJ}"
+    COMMAND_EXPAND_LISTS)
+  add_custom_target(deepconf_gpu_test DEPENDS "${DEEPCONF_GPU_BIN}")
+endif()
 
 # Fast modular link verification executable (links extracted HIP TUs + pure host libs).
 set(SMOKE_HOST_OBJ "${CMAKE_BINARY_DIR}/modular_link_smoke.o")

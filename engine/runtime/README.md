@@ -1,6 +1,10 @@
 # engine/runtime: charter
 
-Rank 4 (runtime).
+Rank 4 (runtime). The shared device interface in `deepconf_device.h` has rank 1 (runtime/device).
+It depends only on HIP and the C++ standard library.
+The target head writes one 16-byte row per prediction. Record only accepted rows in `ConfidenceTracker`.
+Use the raw logit from the sampling packet for a sampled token.
+For greedy batches, use `gen CKPT --streams 1 --ids 1,2,3 --deepconf 1` to print a summary per stream.
 
 ## Interface
 

@@ -36,6 +36,7 @@
     "build/tests/cli_version_test": 2.54,
     "build/tests/compact_snapshot_cache_test": 14.06,
     "build/tests/compact_transition_test": 3.49,
+    "build/tests/confidence_test": 3.5,
     "build/tests/constraint_trace_test": 6.54,
     "build/tests/conversation_cache_test": 8.09,
     "build/tests/crucible_c_api_test": 5.42,

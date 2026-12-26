@@ -171,6 +171,23 @@ projection `WaveSumScaled`, BF16 `o_proj` quarter-accumulator merge for `R = 5..
 Use `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`) to run the fail-closed Qwen4 batch exactness gate alongside
 `tools/gates.py` (which covers Flash-Next).
 
+### DeepConf scores for greedy batches
+
+Enable the optional readout with `--deepconf 1` in the standalone batch command:
+
+```sh
+build/engine/crucible-qwen4 gen "$CKPT" --streams 1 --ids 1,2,3 --n 32 --deepconf 1
+```
+
+The command prints a JSON summary for each stream. Scores use raw logits at temperature 1.
+`mean_conf` is the mean negative log probability of the 20 highest finite logits, in nats.
+With fewer finite logits, the score uses all of them. A larger score indicates a more concentrated distribution.
+The tracker also reports entropy, the chosen log probability, and statistics for 128-token windows.
+
+The GPU writes 16 bytes per target row. The screened EXL3 head estimates the mass and entropy of unselected blocks.
+If the estimated tail exceeds 15% of the total mass, the engine recomputes the score with full logits.
+This retry preserves the original token selection. Set `CRUCIBLE_EXACT=1` to use full logits for all rows.
+
 ## Default sampling and greedy vs sampled speed
 
 From `v0.42.5`, Qwen4 checkpoints run with thinking on by default (template effort `high`; use `--default-thinking off`
