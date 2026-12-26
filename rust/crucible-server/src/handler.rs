@@ -16,6 +16,7 @@ use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
 mod choices;
+mod pro;
 mod retry;
 #[cfg(test)]
 mod tests;
@@ -291,6 +292,7 @@ pub struct Handler<'s> {
     choice_tokens: usize,
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
+    pro_ready: Option<crate::pro::recipe::Ready>,
     /// The thoughts that the server closed.
     closed_thoughts: usize,
     /// The tokens that the server wrote for its closes.
@@ -321,6 +323,7 @@ impl<'s> Handler<'s> {
             client_checked: monotonic(),
             choice_tokens: 0,
             group: None,
+            pro_ready: None,
             closed_thoughts: 0,
             forced_tokens: 0,
         }
@@ -957,7 +960,11 @@ impl<'s> Handler<'s> {
         if let Some(adapter) = self.adapter.clone() {
             request = adapter.prompt_request(request, &self.api_body)?;
         }
+        let pro = self.pro_recipe(&request, &body, &options)?;
         *admitted = service.admit_client(address)?;
+        if let Some(recipe) = pro {
+            return self.serve_pro(&request, recipe, adapted);
+        }
         let (request, prompt_ids, offsets) = service.plan(&request)?;
         let mut options = Dict::new();
         if let Some(crid) = self.client_request_id() {
@@ -1056,11 +1063,10 @@ impl<'s> Handler<'s> {
     ) -> Res<()> {
         self.with_output(|o, w, _| o.start(w))?;
         let mut job = self.wire.jobs.last().unwrap().clone();
-        let mut prompt_count = prompt_ids.len();
-        let mut first_id = 0usize;
+        let mut first_id = if self.wire.jobs.len() > 1 { self.out().ids.len() } else { 0 };
+        let mut prompt_count = prompt_ids.len() + first_id;
         let mut event = first;
-        let loop_guard_armed =
-            self.service.thinking_loop_guard_active(request) && self.service.tokenizer.has("think_close_ids");
+        let loop_guard_armed = self.guard_active(request);
         let mut loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
         loop {
             let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
