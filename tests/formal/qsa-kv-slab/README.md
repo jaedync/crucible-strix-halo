@@ -1,0 +1,177 @@
+# Formal record: the Qwen4 paged KV pool and its slab
+
+This folder holds a checked model of the unified KV pool of Qwen4. The model is `qsaKvSlab.qnt` (Quint). It covers the page
+tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
+events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
+
+**State:** the model follows commit `d0c65b3` plus the fixes that came with this record. Checked on 2026-12-25 with Quint 0.33.1
+and TLC.
+
+| File | Content |
+| --- | --- |
+| `qsaKvSlab.qnt`, `fv.json` | The model, its checks, its mutants and its source files (`covers`) |
+| `traces.itf.jsonl.gz` | 141 traces of the model: 120 random ones and 21 witnesses |
+| `replay.py`, `conformance.cpp` | The replay of the traces on the real pool, controller and slab, with ASan and UBSan |
+| `hip_host.h` | A CPU stand-in for the HIP names, so the replay can use the real `qsa_kv_slab.h` |
+| `code_mutants.py` | Changes one guard at a time in a copy of `engine/`. The replay or the lifecycle tests must find each change |
+| `engine_rules_probe.cpp` | The layout rules that the model uses, checked on the real headers |
+| `repro.cpp` | The open finding F7c |
+
+## The promise
+
+A request reads only rows that belong to its own prompt and its own tenant. This stays true when requests share a prefix, fork,
+pause, end early, or open again from a checkpoint. It also stays true when the pool grows, shrinks or writes pages to the SSD,
+and when one of these steps fails. Each page and each checkpoint comes back after its last use.
+
+A broken promise shows itself as wrong output with no error, as a pool that gets smaller with time, or as a request that pauses
+for no reason.
+
+## The properties
+
+| Property | Meaning |
+| --- | --- |
+| `pageConservation` | Each page is in exactly one state, and the pool and the slab have the same segments |
+| `refcountExact` | The count of a page is the number of leases that hold it |
+| `noUseAfterFree` | No slot is bound to a free page or to a page of a freed segment |
+| `noLeakedPagesOrCheckpoints` | A page that waits for a write has a write. Each checkpoint has a block, and the store stays in its cap |
+| `noRetiringAlloc` | A segment that ends gives no new pages |
+| `retiredSegmentCanEnd` | A segment that ends has no pages, or a write that will complete holds them |
+| `treeAndEvictionSound` | The prefix tree and the eviction lists agree. Only a cold leaf can leave |
+| `privatePartialTail` | Only one slot has an open tail page |
+| `bindingMatchesPageTable` | The page table on the device is the page table of the pool |
+| `noUnwrittenCanonicalPage` | A shared block has 64 written rows of its own prompt and its own route. A pass reads only written rows of its open page |
+| `activeSlotTenantAndTreeSound` | A slot shares pages only in its tenant |
+| `checkpointMatchesCommittedTokens` | A checkpoint holds the state after exactly the tokens of its block |
+| `noOverwrittenRingSlot` | A checkpoint and a pass read only ring rows that no later row replaced |
+| `matchedCheckpointStays` | A checkpoint that an open matched stays until the slot writes its first own row |
+| `lifoPauseOrderValid` | The newest slot pauses first. No slot pauses for one that the full pool cannot hold, and no slot ends while a pause can help |
+| `prefillTailCutSafe` | A cut of a prompt leaves a pass that the bulk kernels can take |
+| `stopEndsSharing` | After `StopSharing` no block of the slot becomes shared |
+| `refusedForkChangesNothing` | A refused fork does not change the state of the prefix |
+
+These are all safety properties. The model has no fairness rule and no temporal property.
+
+## Findings
+
+Each check with the name `defect-*` sets the `FIX_` constant of one finding to `false`, so the model is the code before the
+fix. TLC then finds the defect again. The check with the fix has the same bounds and passes. The tests are in
+`tests/qwen4_kv_lifecycle_test.cpp`, and the names leave out the word `Test`. Each of them failed on `d0c65b3`.
+
+| Finding | Before the fix | Checks | Test |
+| --- | --- | --- | --- |
+| F1: failed page read | A page that could not go to the SSD stayed in the `Spilling` state for ever, with the pages after it. In a shrink, the moved active pages got no copy and no binding. A failed copy or upload in a shrink also left the pages of the queue in that state | `defect-spill-throw*`, `faults` | `FailedSpillReturnsItsPages`, `FailedShrinkKeepsMovedPages` |
+| F3: useless pauses | A slot that needs more pages than the full pool has paused its peers one by one, and then ended anyway | `defect-grow-pauses-peer`, `grow-ceiling` | `NoPeerPausesForASlotThatOutgrewThePool` |
+| F5: retained prefix | The loader refused a correct saved state after a rejected draft, and took counters that no pass can produce | The replay loads the counters at each step | `RetainedPrefixFieldsRoundTrip` |
+| F7b: early busy answer | An open gave up while the last write of a retiring segment kept the pool from growing | Outside the model | `OpenWaitsForARetiringSegment` |
+| F7e: refused fork | A refused fork marked the prefix as proven, so the SSD tier wrote it early | `defect-refused-fork`, `fork` | `RefusedForkLeavesThePrefixUnproven` |
+| L1: stop and promotion | `StopSharing` used the mode of a waiting PD open. A promotion then made the slot shared again | `defect-stop-then-promote`, `sharing` | `NoPromotionAfterAStop` |
+| L2: matched checkpoint | The store could drop a checkpoint before its slot loaded it. The slot then ran without its state and gave no error | `defect-ckpt-evicted-before-load`, `ckpt-pin` | `MatchedCheckpointStaysUntilTheFirstRow` |
+| L3: free of a segment | The pool dropped a retired segment before the slab freed it. After a failed free the pool could not grow again | `defect-free-after-finalize`, `faults` | `FailedSegmentFreeCanRunAgain` |
+| L4: release | A release uploaded the page table that it was about to drop. When the upload failed, the lease stayed | Outside the model | `ReleaseUploadsNoPageTable` |
+| L5: status counters | An appended prompt contains the earlier output, and the status counted that output twice | Outside the model | `AppendedPromptCountsItsTokensOnce` |
+| L6: slab after a release | The slab kept its page tables and the addresses of freed memory | Outside the model | Guard group 9 of the replay |
+
+Two more tests pass on both versions. They protect rules that a change can break:
+
+- `RepeatedPromptWritesItsCheckpointOnce`: a repeated prompt does not write its checkpoint again. One checkpoint has 83 MiB on Qwen4,
+  and the SSD has a daily write budget.
+- `ABlockedPoolPausesTheNewestSlot`: while the pool can still grow later, the newest slot pauses and does not end. The first
+  version of the F3 fix broke this rule. The review and `serve_protocol_fuzz_test` found it, and
+  `mutant-grow-ends-at-current-size` keeps it.
+
+F1 and L3 were also in the shared controller of the other families (`kv_segment_controller.h`). It has the same fixes. The tests are
+in `tests/paged_kv_coordinator_test.cpp`.
+
+One more defect is in the spill writer of all families, outside the model. A free of a session counts a failed device read and goes
+on. The writer then put a page of zeros on the SSD with a correct hash, and a later start could use it. The writer now refuses the
+write (`TestCountedReadFailureWritesNoPage`).
+
+As of this record, no caller of the engine reaches L1, L2, F1 or F7b on Qwen4: its controller evicts and shrinks without the SSD
+tier, and an open loads its checkpoint in the same step. The fixes keep the classes correct for later callers.
+
+### Findings with no change here
+
+- **F2 is a precondition.** `Engine::Reset` drops the pending side rows of all streams. A reset between a wide span and its
+  `Truncate` would break another stream (`precondition-reset-side`). Each caller truncates in the step that ran the span
+  (`batch_spec_accept.h:68`, `generation.h:112`, `dflash_lookup_greedy.h:83`), so no reset can meet these rows. The check
+  `reset-side-scoped` shows that a reset of only one stream needs no precondition.
+- **F4 came earlier.** An FP32 engine read the BF16 state of a snapshot without the unpack step. `#417` fixed it before `d0c65b3`.
+  `defect-gdn-bf16` keeps the event order.
+- **F6 is a rule, not a defect.** A thinking route can differ from the native route only in `think_moe_alpha_norm`. A pass can then
+  cross the end of the thought, because the router ignores the normalization at the native width (`engine.hip:1211`).
+  `think-route` has this rule, and `mutant-native-width-uses-alpha` shows why the code needs it.
+- **F7c is open.** `PagedPrefillCut` misses two possible checkpoints: a shared prefix that ends less than 8 rows after the cursor
+  leaves the bulk kernels, and an image over the last page end removes the cut. The output stays correct. A later request reuses
+  fewer tokens. `repro.cpp` shows both cases.
+
+## Checks and bounds
+
+All 48 checks give the result that the record expects. `traces-base` is the configuration of the traces.
+
+| Check that passes | Scope | Distinct states | Depth |
+| --- | --- | --- | --- |
+| `joint` | All parts together: 2 slots, 2 opens, 1 decode pass, 2 prompts, 1 tenant | 411,041 | 14 |
+| `pool` | Segments, spill, shrink, fork, failed opens: 2 slots, 2 opens, 2 decode passes, 3 prompts, 2 tenants | 140,110 | 15 |
+| `lifo-three` | Pauses: 3 slots on 3 pages, 3 opens, 2 decode passes | 68,710 | 12 |
+| `prefill-finish` | Prompt cuts and the checkpoint at the end of a turn | 24,286 | 10 |
+| `ckpt-pin` | Room for one checkpoint, 2 slots, 3 opens | 22,787 | 11 |
+| `faults` | A failed page read in a spill and in a shrink, and a failed free | 22,609 | 13 |
+| `ring` | Spans of 1 to 16 rows on the rings with 16 rows | 11,783 | 9 |
+| `fork` | A fork on a pool of two pages | 5,323 | 9 |
+| `sharing` | `StopSharing` and a PD promotion at each moment | 2,171 | 10 |
+| `grow-ceiling` | A pool whose expansion can fail at each step | 592 | 9 |
+| `reset-side-scoped` | F2 with a reset of one stream | 1,179 | 10 |
+| `think-route` | F6 | 250 | 9 |
+| `gdn-bf16` | F4 | 73 | 6 |
+
+The other checks are 10 `defect-*` and `precondition-*` checks, 21 mutants that TLC must catch, and 4 survivors.
+
+The ring sizes, the page of 64 rows and the span of 16 rows are the values of the code. The pool has 2 to 4 pages, and the prompts
+have 48 to 136 tokens. Slots with equal rules are interchangeable, so an open takes the lowest free slot.
+
+The model leaves out these parts:
+
+- **`WaitForAdmissionSpills` and `ExtendPrompt`.** Unit tests cover them.
+- **The SSD store.** Its files and its worker thread have a record of their own (`tests/formal/state-spill`). A write here can
+  complete at any later step.
+- **Pressure policy.** An expand, a spill or a shrink can start at any step. The clock and the memory limits that start them are
+  outside the model.
+- **Device order.** `Synchronize` is one step, and a kernel ends before the next step.
+- **Failures in the traces.** The traces have refused opens and failed uploads. The failed reads and frees are in `faults` and in the
+  lifecycle tests. A failed copy or upload in a shrink is in the lifecycle tests.
+
+## The replay
+
+The 141 traces have 4,499 steps, and the code agrees with the model at each step.
+
+After each step the replay compares the pages, the reference counts, the tree, the eviction lists, the segments, the checkpoint
+store, the lease and the sharing state of each slot, the ring rows, and the bound page table. A witness is a trace that
+reaches a rare state, for example a shrink that moves an active page, a pause in a prompt, or a promotion after a stop. Nine groups
+of direct guard checks run before the traces.
+
+## The mutants
+
+- **Model:** 21 checks change one guard as a real code mistake can. TLC finds each one. Four `survivor-*` checks remove a
+  second defence and pass. The "mirrors" line of each one names the rule that comes first.
+- **Code:** `code_mutants.py` makes 46 changes in the engine, one at a time. The replay or the lifecycle tests find each one.
+  The state check in `PopLowestFreePage` is not in the list, because no event order needs it: both callers first make sure that a
+  lower segment has a free page. `survivor-pop-has-no-state-check` shows the same in the model.
+
+## How to run it
+
+`fv.mjs` is the script of the `formal-verification` skill. It installs Quint and Java on the first run.
+
+```bash
+cd tests/formal/qsa-kv-slab
+node <skill>/scripts/fv.mjs check fv.json
+python3 replay.py
+python3 code_mutants.py
+g++ -std=c++20 -I../../.. -I../../../engine engine_rules_probe.cpp -o /tmp/probe && /tmp/probe
+g++ -std=c++20 -I../../.. -I../../../engine repro.cpp -o /tmp/repro && /tmp/repro
+```
+
+- The line numbers in the comments of the model and in the "mirrors" lines are the ones of `d0c65b3`. Use the function names to
+  find the code of now.
+- Run one `fv.mjs` at a time on a machine: Quint uses one local port.
+- When a file under `covers` changes, compare the change with the model, then set `syncCommit`.
+- After a change of the model, make the traces again with `fv.mjs traces fv.json`.
