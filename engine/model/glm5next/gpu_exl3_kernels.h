@@ -648,145 +648,6 @@ __global__ void __launch_bounds__(256) Glm5NextExl3InPackedF16Kernel(
   *reinterpret_cast<uint2*>(xh_packed + dst_off) = out2;
 }
 
-// Clamped FP16-output 128x128 2x2 FP16 WMMA prefill GEMM + fused WHT128Dpp + svh (consumes 16 MiB MALL-resident strip!).
-// Exact same DG=2, EP=1, PP=1 WMMA chain as crucible::HalfGemmOutKernel<1>, writing clamped FP16 via coalesced uint2 stores
-// (halves ws.kda_qkv and ws.mla_q DRAM traffic; gated off under CRUCIBLE_EXACT=1!). SCRATCH=0.
-__global__ void __launch_bounds__(128) Glm5NextHalfGemmOutF16Kernel(
-    const crucible::LinJob* __restrict__ lin, const crucible::HalfGemmJob* __restrict__ jobs,
-    const crucible::Exl3GemmItem* __restrict__ items, int n) {
-#if defined(__HIP_DEVICE_COMPILE__)
-  using U4 = uint32_t __attribute__((ext_vector_type(4)));
-  constexpr int kStage = crucible::kHalfKBlock;
-  static_assert(2 * kStage >= 2 * 16 * crucible::kHalfStagePad * 4);
-  __shared__ __attribute__((aligned(16))) char lds[2 * kStage];
-  if (static_cast<int>(blockIdx.x) >= n) return;
-  const crucible::Exl3GemmItem it = items[blockIdx.x];
-  const crucible::HalfGemmJob j = jobs[it.job];
-  const crucible::LinJob& L = lin[it.job];
-  const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
-  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-  const int wr = wave >> 1;
-  const int wc = wave & 1;
-  const int A = j.I / 16;
-  const int c0 = it.b0 * 16;
-  const uint32_t xbytes = static_cast<uint32_t>(static_cast<size_t>(j.Xrows) * static_cast<size_t>(j.I) * 2u);
-  const auto xrs = crucible::StreamRsrc(reinterpret_cast<const uint32_t*>(j.x), xbytes);
-  const auto wrs =
-      crucible::StreamRsrc(reinterpret_cast<const uint32_t*>(j.w), static_cast<uint32_t>(static_cast<size_t>(j.O) * j.I * 2u));
-  uint32_t xo[2], wo[2], lo[2];
-#pragma unroll
-  for (int q = 0; q < 2; ++q) {
-    const int chunk = tid + q * 128;
-    const int row = chunk >> 1;
-    const int half = chunk & 1;
-    xo[q] = (it.m0 + row < j.M) ? (static_cast<uint32_t>(it.m0 + row) * 32u + static_cast<uint32_t>(half * 16)) : xbytes;
-    wo[q] = static_cast<uint32_t>(c0 + row) * 32u + static_cast<uint32_t>(half * 16);
-    lo[q] = static_cast<uint32_t>(half * crucible::kHalfPlane + row * 16);
-  }
-  const uint32_t astep = static_cast<uint32_t>(j.Xrows) * 32u;
-  const uint32_t bstep = static_cast<uint32_t>(j.O) * 32u;
-  U4 g[2][4];
-  auto fetch = [&](int t, auto S) {
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-      g[S][q] = __builtin_amdgcn_raw_buffer_load_b128(xrs, xo[q] + static_cast<uint32_t>(t) * astep, 0, 0);
-      g[S][2 + q] = __builtin_amdgcn_raw_buffer_load_b128(wrs, wo[q] + static_cast<uint32_t>(t) * bstep, 0, 0);
-    }
-  };
-  auto put = [&](int t, auto S) {
-    char* base = lds + (t & 1) * kStage;
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-      *reinterpret_cast<U4*>(base + lo[q]) = g[S][q];
-      *reinterpret_cast<U4*>(base + 2 * crucible::kHalfPlane + lo[q]) = g[S][2 + q];
-    }
-  };
-  using S0 = std::integral_constant<int, 0>;
-  using S1 = std::integral_constant<int, 1>;
-  crucible::GemmF8 acc[4][4];
-#pragma unroll
-  for (int n4 = 0; n4 < 4; ++n4)
-#pragma unroll
-    for (int r = 0; r < 4; ++r) acc[n4][r] = crucible::GemmF8{};
-  const int ar = wr * 64 + (lane & 15);
-  const int bc = wc * 64 + (lane & 15);
-  fetch(0, S0{});
-  put(0, S0{});
-  fetch(1, S1{});
-  crucible::GemmGroupSync();
-  auto step = [&](int c, auto S) {
-    constexpr int o = 1 - decltype(S)::value;
-    fetch(c + 2, S);
-    const char* base = lds + (c & 1) * kStage;
-    crucible::GemmH16 af[4], bf[4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-      auto* p = reinterpret_cast<U4*>(&af[r]);
-      p[0] = *reinterpret_cast<const U4*>(base + (ar + r * 16) * 16);
-      p[1] = *reinterpret_cast<const U4*>(base + crucible::kHalfPlane + (ar + r * 16) * 16);
-    }
-#pragma unroll
-    for (int n4 = 0; n4 < 4; ++n4) {
-      auto* p = reinterpret_cast<U4*>(&bf[n4]);
-      p[0] = *reinterpret_cast<const U4*>(base + 2 * crucible::kHalfPlane + (bc + n4 * 16) * 16);
-      p[1] = *reinterpret_cast<const U4*>(base + 3 * crucible::kHalfPlane + (bc + n4 * 16) * 16);
-    }
-#pragma unroll
-    for (int n4 = 0; n4 < 4; ++n4) {
-      if (n4 == 2) {
-        __builtin_amdgcn_sched_barrier(0);
-        put(c + 1, std::integral_constant<int, o>{});
-        __builtin_amdgcn_sched_barrier(0);
-      }
-#pragma unroll
-      for (int r = 0; r < 4; ++r) {
-        acc[n4][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[r], bf[n4], acc[n4][r]);
-      }
-    }
-    asm volatile("" ::: "memory");
-    crucible::GemmGroupSync();
-  };
-  for (int c = 0; c < A; c += 2) {
-    step(c, S0{});
-    if (c + 1 < A) step(c + 1, S1{});
-  }
-  __syncthreads();
-  float* stage = reinterpret_cast<float*>(lds);
-  __half* dst_h = reinterpret_cast<__half*>(L.dst);
-  const int c = c0 + lane * 4;
-  __half sh[4];
-  crucible::LinScaleLane(L.svh, c, sh);
-#pragma unroll
-  for (int rt = 0; rt < 4; ++rt) {
-    if (rt > 0) __syncthreads();
-#pragma unroll
-    for (int n4 = 0; n4 < 4; ++n4)
-#pragma unroll
-      for (int z = 0; z < 8; ++z) {
-        stage[(wr * 16 + 2 * z + (lane >> 4)) * crucible::kHalfStagePad + wc * 64 + n4 * 16 + (lane & 15)] =
-            acc[n4][rt][z];
-      }
-    __syncthreads();
-#pragma unroll
-    for (int h = 0; h < 8; ++h) {
-      const int lr = wave * 8 + h;
-      const int row = it.m0 + (lr >> 4) * 64 + rt * 16 + (lr & 15);
-      if (row >= j.M) continue;
-      float v[4];
-      crucible::LinOutLane<true>(stage + lr * crucible::kHalfStagePad + lane * 4, sh, v);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) v[i] = crucible::ClampFp16Range(v[i]);
-      const __half2 h01 = __floats2half2_rn(v[0], v[1]);
-      const __half2 h23 = __floats2half2_rn(v[2], v[3]);
-      __half* d = dst_h + static_cast<size_t>(row) * static_cast<size_t>(L.ldd) + c;
-      *reinterpret_cast<uint2*>(d) =
-          make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
-    }
-  }
-#endif
-}
-
 // Scheduled EXL3 mul1 pair decode (ported from engine/layers/prefill_moe_tile.h::TileMulPairsSched, 100% bit-exact!).
 // Eliminates VALU RAW stalls across the 8 multiplies + 4 sad_u8/sad_hi_u8 + 4 pk_fma_f16 instructions per tile.
 __device__ __forceinline__ void Glm5NextTileMulPairsSched(const uint32_t s[8], __half2 P[4]) {
@@ -4243,11 +4104,7 @@ inline constexpr int kGlm5NextWideRows = 32;  // gpu_wide_rows.h
 template <bool Stream>
 void LaunchGlm5NextPackedRowsK6(const Glm5NextLinearRef&, const __half* xh_packed, float* dst, int out_stride, int rows, hipStream_t);
 
-// ---------------------------------------------------------------------------
-// 4. Unified zero-sync EXL3 / dense host launcher (WMMA prefill + direct GEMV)
-// ---------------------------------------------------------------------------
-
-// Extended zero-sync EXL3 / dense launcher with optional FP16 activation IO for K=6 prefill (gated off under CRUCIBLE_EXACT=1!).
+// 4. Unified EXL3 / dense launcher with optional FP16 activation I/O for K=6 prefill.
 inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_src_v, int n_tokens, int out_stride,
                                    void* d_dst_v, Glm5NextExl3Scratch& sc, hipStream_t stream = nullptr,
                                    bool exact_decode = false, bool src_is_f16 = false, bool dst_is_f16 = false,
@@ -4257,6 +4114,9 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
   }
   if (!lin.IsValid() || !d_src_v || !d_dst_v || n_tokens <= 0 || out_stride < lin.out_dim) {
     throw std::invalid_argument("glm5_next: invalid LaunchGlm5NextLinear arguments");
+  }
+  if (dst_is_f16 && (out_stride & 3) != 0) {
+    throw std::invalid_argument("glm5_next: FP16 output stride must be a multiple of four elements");
   }
   if ((src_is_f16 || dst_is_f16) &&
       (exact_decode || !lin.IsExl3() || lin.k != 6 || sc.exl3_r < 16 || sc.xh_packed == nullptr)) {
@@ -4342,7 +4202,7 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
 
     // MALL-resident 16 MiB strip FP16 WMMA prefill for ALL K=6 large prefill matrices (chunk >= 512, bias == nullptr):
     // Decodes each strip (<= 16 MiB FP16 < 32 MiB MALL!) ONCE via GemmDecodeCopyKernel<6, false> and immediately consumes
-    // from MALL via HalfGemmOutKernel<1> (or Glm5NextHalfGemmOutF16Kernel when dst_is_f16). Zero DRAM copy spill!
+    // from MALL via the same GEMM body for FP32 and clamped FP16 output.
     // Shorter chunks run Glm5NextExl3PrefillK6PipelineKernel. Glm5NextExl3PrefillK6Out128W4Kernel runs the longer
     // chunks of biased matrices.
     const bool f16_io = (src_is_f16 || dst_is_f16);
@@ -4410,8 +4270,8 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
                              sc.xh_packed, sc.half_copy, lin.svh + o0, dst_strip_p, lin.in_dim, cur_o, chunk,
                              out_stride, half_g, d_lin, d_job, d_items);
           if (dst_is_f16) {
-            hipLaunchKernelGGL(Glm5NextHalfGemmOutF16Kernel, dim3(static_cast<unsigned>(n_strip_items)), dim3(128), 0,
-                               stream, d_lin, d_job, d_items, n_strip_items);
+            hipLaunchKernelGGL((crucible::HalfGemmOutF16Kernel<1>), dim3(static_cast<unsigned>(n_strip_items)),
+                               dim3(128), 0, stream, d_lin, d_job, d_items, n_strip_items);
           } else {
             hipLaunchKernelGGL((crucible::HalfGemmOutKernel<1>), dim3(static_cast<unsigned>(n_strip_items)), dim3(128),
                                0, stream, d_lin, d_job, d_items, n_strip_items);

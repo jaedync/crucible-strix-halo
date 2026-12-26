@@ -184,7 +184,7 @@ struct SafetensorsWriter {
   }
 };
 
-std::string WriteSyntheticExl3Checkpoint(const fs::path& dir, bool dense_f16_wq_b = false) {
+std::string WriteSyntheticExl3Checkpoint(const fs::path& dir, bool dense_f16_wq_b = false, int kv_rank = 128) {
   fs::create_directories(dir);
   const std::string cfg_json = R"({
     "architectures": ["Glm5NextForConditionalGeneration"],
@@ -229,7 +229,7 @@ std::string WriteSyntheticExl3Checkpoint(const fs::path& dir, bool dense_f16_wq_
       "num_attention_heads": 2,
       "num_key_value_heads": 2,
       "q_lora_rank": 128,
-      "kv_lora_rank": 128,
+      "kv_lora_rank": )" + std::to_string(kv_rank) + R"(,
       "qk_head_dim": 64,
       "qk_nope_head_dim": 64,
       "qk_rope_head_dim": 0,
@@ -306,9 +306,9 @@ std::string WriteSyntheticExl3Checkpoint(const fs::path& dir, bool dense_f16_wq_
     w.AddExl3Linear(ap + "q_a_proj", 128, 128, 4, ++seed);
     w.AddF32(ap + "q_a_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
     w.AddExl3Linear(ap + "q_b_proj", 128, 128, 4, ++seed);
-    w.AddExl3Linear(ap + "kv_a_proj_with_mqa", 128, 128, 4, ++seed);
-    w.AddF32(ap + "kv_a_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
-    w.AddBf16(ap + "kv_b_proj.weight", {256, 128}, vec(256 * 128, 0.05f));
+    w.AddExl3Linear(ap + "kv_a_proj_with_mqa", 128, kv_rank, 4, ++seed);
+    w.AddF32(ap + "kv_a_layernorm.weight", {kv_rank}, vec(kv_rank, 0.05f, 1.0f));
+    w.AddBf16(ap + "kv_b_proj.weight", {256, kv_rank}, vec(256 * kv_rank, 0.05f));
     w.AddExl3Linear(ap + "o_proj", 128, 128, 4, ++seed);
     if (dense_f16_wq_b) {
       w.AddF16(ap + "indexer.wq_b.weight", {128, 128}, vec(128 * 128, 0.05f));
@@ -417,6 +417,143 @@ std::string WriteSyntheticExl3Checkpoint(const fs::path& dir, bool dense_f16_wq_
 
   w.WriteTo(dir);
   return cfg_json;
+}
+
+struct DraftObservation {
+  std::vector<int> ids;
+  std::vector<float> logits;
+  std::vector<int> tokens;
+  std::vector<float> probs;
+};
+
+// Keep history scores tied at zero. Only the unused rows of the trunk index change between runs.
+DraftObservation ObserveDraft(const Glm5NextDeviceWeights& dw, Glm5NextDeviceWorkspace& ws,
+                              Glm5NextDeviceState& state, Glm5NextDeviceState* peer, int depth, int seed) {
+  const auto& g = dw.cfg.geom;
+  const int pool = g.index_kpool, first = state.pos / pool;
+  std::vector<uint16_t> row(g.index_head_dim);
+  for (int block = first; block * pool < state.pos + depth; ++block) {
+    for (int d = 0; d < g.index_head_dim; ++d) {
+      row[d] = F32ToBf16((seed & 1 ? -1.f : 1.f) * (1.f + DeterministicVal(seed / 2 + block, d, 4.f)));
+    }
+    HIP_OK(hipMemcpy(state.ResolveMlaKpoolBlockPtr(state.last_mla_layer, block), row.data(),
+                     row.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+  }
+  // A score can change even if a negative projection keeps the row out of the winning set.
+  constexpr float guard = 12345.0f;
+  HIP_OK(hipMemcpy(ws.dsa_block_scores + first, &guard, sizeof(float), hipMemcpyHostToDevice));
+  state.mtp_warmed_pos = state.pos - 1;
+  DraftObservation out;
+  if (peer) {
+    peer->mtp_warmed_pos = peer->pos - 1;
+    auto draft = Glm5NextProposeMtpDraftBatchChainWithProbsGpu(dw, {peer, &state}, {13, 31}, depth, ws);
+    out.tokens = draft.tokens.back();
+    out.probs = draft.probs.back();
+  } else {
+    auto draft = Glm5NextProposeMtpDraftChainWithProbsGpu(dw, state, 31, depth, ws);
+    out.tokens = draft.tokens;
+    out.probs = draft.probs;
+  }
+  float score;
+  HIP_OK(hipMemcpy(&score, ws.dsa_block_scores + first, sizeof(float), hipMemcpyDeviceToHost));
+  CHECK(score == guard);
+  const int room = g.index_topk + g.index_kpool - state.pos % g.index_kpool;
+  CHECK(int(out.tokens.size()) == std::min(depth, room));
+  const bool batch_rows = peer && g.kv_lora_rank == 512;
+  int count;
+  HIP_OK(hipMemcpy(&count, batch_rows ? ws.dsa_n_sel_batch + 1 : ws.dsa_n_sel, sizeof(int), hipMemcpyDeviceToHost));
+  if (count < 0 || count > ws.dsa_sel_stride) throw std::runtime_error("invalid MTP selection count");
+  out.ids.resize(count);
+  const int* ids = batch_rows ? ws.dsa_sel_indices_batch + ws.dsa_sel_stride : ws.dsa_sel_indices;
+  HIP_OK(hipMemcpy(out.ids.data(), ids, count * sizeof(int), hipMemcpyDeviceToHost));
+  out.logits.resize(g.vocab_size * (peer ? 2 : 1));
+  HIP_OK(hipMemcpy(out.logits.data(), ws.logits, out.logits.size() * sizeof(float), hipMemcpyDeviceToHost));
+  return out;
+}
+
+void CheckDraftIsolation(const Glm5NextDeviceWeights& dw, Glm5NextDeviceWorkspace& ws,
+                         Glm5NextDeviceState& state, Glm5NextDeviceState* peer, int depth) {
+  const auto& g = dw.cfg.geom;
+  const int start = state.pos - state.pos % g.index_kpool;
+  const int end = std::min(state.pos + depth - 1, start + g.index_topk + g.index_kpool - 1);
+  // Partial pools are outside the history budget, including at 2049 keys.
+  const int history = g.index_topk - (end - start) / g.index_kpool * g.index_kpool;
+  std::vector<int> expected(history + end - start);
+  std::iota(expected.begin(), expected.begin() + history, 0);
+  std::iota(expected.begin() + history, expected.end(), start);
+  const auto ref = ObserveDraft(dw, ws, state, peer, depth, 0);
+  CHECK(ref.ids == expected);
+  CHECK(std::all_of(ref.logits.begin(), ref.logits.end(), [](float x) { return std::isfinite(x); }));
+  int changed_ids = 0, changed_logits = 0;
+  for (int seed : {1, 2, 3}) {
+    const auto got = ObserveDraft(dw, ws, state, peer, depth, seed);
+    changed_ids += got.ids != ref.ids;
+    changed_logits += std::memcmp(got.logits.data(), ref.logits.data(), ref.logits.size() * sizeof(float)) != 0;
+    CHECK(got.tokens == ref.tokens);
+    CHECK(got.probs.size() == ref.probs.size() &&
+          !std::memcmp(got.probs.data(), ref.probs.data(), ref.probs.size() * sizeof(float)));
+  }
+  std::printf("MTP rank=%d paged=%d batch=%d pos=%d depth=%d changed_ids=%d changed_logits=%d\n",
+              g.kv_lora_rank, int(state.IsPaged()), peer ? 2 : 1, state.pos, depth, changed_ids, changed_logits);
+  CHECK(changed_ids == 0 && changed_logits == 0);
+}
+
+void CheckSharedMtpIndex(const fs::path& dir, int rank) {
+  constexpr int ctx = 2112;
+  WriteSyntheticExl3Checkpoint(dir, false, rank);
+  auto cfg = LoadGlm5NextConfig(dir.string());
+  cfg.geom.max_position_embeddings = ctx;
+  {
+    const auto tiny = LoadGlm5NextGpuWeightsFromCheckpoint(dir.string(), cfg);
+    Glm5NextDeviceWorkspace ws(cfg, 16, ctx, tiny.max_kda_rank, 2);
+    Glm5NextDeviceState state(cfg, ctx), peer(cfg, ctx);
+    state.pos = 19;
+    peer.pos = 4;
+    for (int depth : {1, 7}) {
+      CheckDraftIsolation(tiny, ws, state, nullptr, depth);
+      CheckDraftIsolation(tiny, ws, state, &peer, depth);
+    }
+  }
+  cfg.geom.index_topk = 2048;
+  const auto dw = LoadGlm5NextGpuWeightsFromCheckpoint(dir.string(), cfg);
+  Glm5NextDeviceWorkspace ws(cfg, 16, ctx, dw.max_kda_rank, 2);
+  Glm5NextDeviceState peer(cfg, ctx);
+  peer.pos = 37;  // A dense first slot must not set the second slot's index boundary.
+  for (int pos : {2048, 2049, 2050, 2051, 2052}) {
+    Glm5NextUnifiedKvSlab slab(cfg, 33, 1, 1);
+    if (!slab.TryAllocateSegment(0)) throw std::runtime_error("KV segment allocation failed");
+    Glm5NextDeviceState flat(cfg, ctx), paged(cfg, ctx, &slab, 0);
+    // The next pool at 2048 is in the overflow page. At 2052 it is in a regular, permuted page.
+    std::vector<int32_t> pages((pos + 63) / 64);
+    std::iota(pages.rbegin(), pages.rend(), 0);
+    paged.BindPages(pages);
+    for (auto* state : {&flat, &paged}) {
+      state->pos = pos;
+      for (int depth : {2, 5, 7}) {
+        CheckDraftIsolation(dw, ws, *state, nullptr, depth);
+        CheckDraftIsolation(dw, ws, *state, &peer, depth);
+      }
+    }
+  }
+
+  // Two sparse slots must use their own query rows and trunk lengths. A dense peer cannot detect a row swap.
+  Glm5NextDeviceState other(cfg, ctx);
+  peer.pos = 2051;
+  other.pos = 2101;
+  for (auto* state : {&peer, &other}) {
+    const auto& g = cfg.geom;
+    std::vector<uint16_t> keys(size_t(state->pos / g.index_kpool) * g.index_head_dim);
+    for (size_t i = 0; i < keys.size(); ++i) keys[i] = F32ToBf16(DeterministicVal(state->pos, i, 1.f));
+    HIP_OK(hipMemcpy(state->ResolveMlaKpoolBlockPtr(state->last_mla_layer, 0), keys.data(),
+                     keys.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+  }
+  const auto single = ObserveDraft(dw, ws, other, nullptr, 7, 0);
+  const auto batch = ObserveDraft(dw, ws, other, &peer, 7, 1);
+  CHECK(single.ids == batch.ids);
+  CHECK(single.tokens == batch.tokens);
+  // ObserveDraft puts the peer first and the slot under test second.
+  CHECK(std::memcmp(single.logits.data(), batch.logits.data() + cfg.geom.vocab_size,
+                    single.logits.size() * sizeof(float)) == 0);
 }
 
 // Pure-host EXL3 linear helper matching GPU LaunchGlm5NextLinear (for exact CPU reference parity).
@@ -1140,9 +1277,30 @@ int main(int argc, char** argv) {
   CHECK(dw.lm_head.k == 6);
   CHECK(dw.vision.loaded && dw.vision.blocks[0].split_qkv);
 
+  for (int rank : {128, 512}) CheckSharedMtpIndex(tmp / ("index-" + std::to_string(rank)), rank);
   CheckCheckpointLogits(dw);
   Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/20, /*max_ctx=*/64, dw.max_kda_rank, /*max_logit_r=*/8);
   Glm5NextDeviceState gpu_st(cfg, /*max_ctx=*/64);
+  const auto rejects = [](auto launch) {
+    try {
+      launch();
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  // Reject an incomplete shared index before either row can update the draft KV.
+  CHECK(rejects([&] {
+    detail::RunMlaDsaSublayerGpu(cfg.geom, dw.mtp_layers[0].mla, gpu_st.mtp_mla[0],
+                                 &gpu_st.mla[gpu_st.last_mla_layer], 1, 0, ws.sub_norm, 2, ws.sub_out, ws, nullptr);
+  }));
+  CHECK(ws.exl3.exl3_r >= 16 && ws.exl3.xh_packed);
+  for (int pad : {1, 2, 3}) {
+    CHECK(rejects([&] {
+      LaunchGlm5NextLinearEx(dw.lm_head, ws.sub_norm, 2, cfg.geom.vocab_size + pad, ws.logits, ws.exl3,
+                             nullptr, false, false, /*dst_is_f16=*/true);
+    }));
+  }
   // Review P2A-C2: actual device state bytes must match ComputeGlm5NextDeviceStateAllocBytes <= PlanGlm5NextSlotBytes!
   CHECK(gpu_st.total_bytes == ComputeGlm5NextDeviceStateAllocBytes(cfg, 64));
   CHECK(gpu_st.total_bytes <= PlanGlm5NextSlotBytes(cfg, 64).TotalBytes());

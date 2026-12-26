@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 
 namespace crucible::glm5next {
 
@@ -1548,8 +1549,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaRadixGatherGtKernel(
 }
 
 // The single-query and batched selectors both rank complete pools only. Resolve
-// ties by pool ID, sort the winners by position and append the unfinished pool
-// directly to the output. It never occupies one of the 512 ranking slots.
+// ties by pool ID, sort the winners and append the mandatory suffix in position order.
 __device__ __forceinline__ void DsaExpandTopK(const float* scores, int n_blocks, int k_blocks, int kpool,
                                               int tail, uint32_t thresh, int gt_count, int* blocks,
                                               int* dst, int* count) {
@@ -1603,16 +1603,9 @@ __device__ __forceinline__ void DsaExpandTopK(const float* scores, int n_blocks,
 
 // Single-block pass D: expand the winners or emit a contiguous selection when all pools fit.
 __global__ void __launch_bounds__(256) Glm5NextDsaRadixFinalizeKernel(
-    const float* __restrict__ block_scores_b, int seq_len, int kpool, int index_topk, int always_select_tail,
+    const float* __restrict__ block_scores_b, int n_blocks, int kpool, int k_blocks, int tail,
     Glm5NextDsaRadixScratch* __restrict__ scratch, int* __restrict__ out_sel_indices, int* __restrict__ out_n_sel) {
   const int tid = static_cast<int>(threadIdx.x);
-  if (seq_len <= 0 || kpool <= 0 || index_topk <= 0) {
-    if (tid == 0 && out_n_sel) *out_n_sel = 0;
-    return;
-  }
-  const int n_blocks = seq_len / kpool;
-  const int tail = always_select_tail ? seq_len % kpool : 0;
-  const int k_blocks = min(index_topk / kpool, kDsaMaxSelectedBlocks);
   if (n_blocks <= k_blocks || k_blocks == 0) {
     const int start = k_blocks == 0 ? n_blocks * kpool : 0;
     const int count = n_blocks * kpool + tail - start;
@@ -1628,12 +1621,12 @@ __global__ void __launch_bounds__(256) Glm5NextDsaRadixFinalizeKernel(
 }
 
 // Host helper launching the O(N) multi-CU radix DSA top-K pipeline (zero host syncs!).
-inline void LaunchGlm5NextDsaTopKSelectImpl(const float* block_scores_b, int seq_len, int kpool, int index_topk,
-                                            bool always_select_tail, Glm5NextDsaRadixScratch* scratch,
-                                            int* out_sel_indices, int* out_n_sel, hipStream_t stream) {
-  if (seq_len <= 0 || kpool <= 0 || index_topk <= 0) return;
-  const int n_blocks = seq_len / kpool;
-  const int k_blocks = std::min(index_topk / kpool, kDsaMaxSelectedBlocks);
+inline void LaunchGlm5NextDsaTopKSelectImpl(const float* block_scores_b, DsaPools plan, int kpool,
+                                            Glm5NextDsaRadixScratch* scratch, int* out_sel_indices, int* out_n_sel,
+                                            hipStream_t stream) {
+  if (!plan.Fits()) throw std::invalid_argument("glm5next: mandatory draft pools exceed the selection budget");
+  const auto [n_blocks, ranked, tail] = plan;
+  const int k_blocks = std::min(ranked, kDsaMaxSelectedBlocks);
   if (n_blocks > k_blocks && k_blocks > 0) {
     const unsigned grid = static_cast<unsigned>(std::min(64, (n_blocks + 255) / 256));
     const uint32_t masks[4] = {0x00000000u, 0xFF000000u, 0xFFFF0000u, 0xFFFFFF00u};
@@ -1646,8 +1639,14 @@ inline void LaunchGlm5NextDsaTopKSelectImpl(const float* block_scores_b, int seq
     hipLaunchKernelGGL(Glm5NextDsaRadixGatherGtKernel, dim3(grid), dim3(256), 0, stream, block_scores_b, n_blocks,
                        k_blocks, scratch);
   }
-  hipLaunchKernelGGL(Glm5NextDsaRadixFinalizeKernel, dim3(1), dim3(256), 0, stream, block_scores_b, seq_len, kpool,
-                     index_topk, always_select_tail ? 1 : 0, scratch, out_sel_indices, out_n_sel);
+  hipLaunchKernelGGL(Glm5NextDsaRadixFinalizeKernel, dim3(1), dim3(256), 0, stream, block_scores_b, n_blocks, kpool,
+                     k_blocks, tail, scratch, out_sel_indices, out_n_sel);
+}
+
+inline void LaunchGlm5NextDsaTopKSelectImpl(const float* scores, int len, int pool, int topk, bool partial,
+                                            Glm5NextDsaRadixScratch* scratch, int* ids, int* count, hipStream_t stream) {
+  if (len <= 0 || pool <= 0 || topk <= 0) return;
+  LaunchGlm5NextDsaTopKSelectImpl(scores, PlanDsaPools(len, len, pool, topk, partial), pool, scratch, ids, count, stream);
 }
 
 // ---------------------------------------------------------------------------
