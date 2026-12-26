@@ -63,7 +63,7 @@ python3 agentx.py --trace example_weka.json --dry-run --out mock/replay.json
 ```
 
 The mock transport uses synthetic timings and distributions. The scoreboard rejects synthetic receipts.
-For a portable copy, export the corpus from a full Git clone. Copy this directory and the exported file to the benchmark machine.
+For a portable copy, export the corpus from a full Git clone. Keep the exported `corpus.txt` next to `corpus.py` when you copy the directory to the benchmark machine.
 
 ```sh
 python3 corpus.py > corpus.txt

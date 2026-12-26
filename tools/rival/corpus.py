@@ -49,7 +49,10 @@ def load(path=None):
             data = b"\n".join(subprocess.check_output(["git", "cat-file", "blob", oid],
                                cwd=Path(__file__).parent, stderr=subprocess.PIPE) for oid in BLOBS)
         except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-            raise ValueError("Use a full clone or supply the exported text with --corpus") from exc
+            bundled = Path(__file__).with_name("corpus.txt")
+            if not bundled.is_file():
+                raise ValueError("Use a full clone or supply the exported text with --corpus") from exc
+            data = bundled.read_bytes()
     if hashlib.sha256(data).hexdigest() != SHA256:
         raise ValueError("Wrong corpus digest")
     return data.decode("utf-8")

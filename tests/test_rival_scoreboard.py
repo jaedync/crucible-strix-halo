@@ -348,6 +348,14 @@ def test_short_generation_and_timeout_guards():
         client.HTTP("file:///sample", "test")
 
 
+def test_portable_corpus_without_git(tmp_path, monkeypatch):
+    source = benchmark.corpus.load()
+    (tmp_path / "corpus.txt").write_bytes(source.encode())
+    monkeypatch.setattr(benchmark.corpus, "__file__", str(tmp_path / "corpus.py"))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert benchmark.corpus.load() == source
+
+
 def test_pinned_corpus_and_duplicate_keys(tmp_path):
     bad = tmp_path / "bad.json"
     bad.write_text('{"cell": 1, "cell": 2}')
