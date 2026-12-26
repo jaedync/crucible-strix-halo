@@ -31,6 +31,7 @@ def test_the_docker_build_makes_unified_binary_and_plugins():
     assert "crucible_plugin_deepseekv41" in dockerfile
     assert "crucible_plugin_nemochonk" in dockerfile
     assert "crucible_plugin_muse_glimmer" in dockerfile
+    assert "crucible_plugin_hy4flash" in dockerfile
     assert "libcrucible_qwen4.so" in dockerfile
     assert "libcrucible_flashnext.so" in dockerfile
     assert "libcrucible_glm5next.so" in dockerfile
@@ -38,6 +39,7 @@ def test_the_docker_build_makes_unified_binary_and_plugins():
     assert "libcrucible_deepseekv41.so" in dockerfile
     assert "cp build/flashnext/lib/libcrucible_nemochonk.so /opt/crucible/lib/crucible/" in dockerfile
     assert "cp build/flashnext/lib/libcrucible_muse_glimmer.so /opt/crucible/lib/crucible/" in dockerfile
+    assert "cp build/flashnext/lib/libcrucible_hy4flash.so /opt/crucible/lib/crucible/" in dockerfile
     assert "CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --locked --release -p crucible-server --bin crucible" in dockerfile
     assert re.search(r"apt-get install [^\n]*\bpatchelf\b", dockerfile)
     assert "patchelf --remove-rpath" in dockerfile

@@ -43,8 +43,10 @@ struct Options {
   bool BasePenalized() const { return presence_penalty != 0 || frequency_penalty != 0 || repetition_penalty != 1; }
   bool DryActive() const { return dry_multiplier != 0; }
   bool Penalized() const { return BasePenalized() || DryActive(); }
-  // The token comes from the host's copy of the logits row, not from the device's greedy ID.
+  // A host draw is required unless the caller can certify the device result for this row.
   bool HostDraw() const { return temperature > 0 || Penalized(); }
+  // A draft never commits a token. Its target must still check DRY at every accepted prefix.
+  bool GreedyProposal() const { return temperature == 0 && !BasePenalized() && dry_multiplier >= 0; }
 
   std::string Error(int vocabulary) const {
     if (!std::isfinite(temperature) || temperature < 0) return "temperature must be finite and nonnegative";

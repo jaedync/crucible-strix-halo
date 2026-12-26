@@ -85,7 +85,7 @@ EPOCH_EDGES = frozenset({
 LOW_RANK_MODEL_BASELINE = frozenset({EXL3_EDGE})
 # The translation units of the standalone plugins, and the edges through which each one still reaches model/flashnext.
 # A unit that is not here reaches none.
-STANDALONE_FAMILIES = ('inkling2', 'muse_glimmer', 'glm5next', 'deepseekv41', 'nemochonk')
+STANDALONE_FAMILIES = ('inkling2', 'muse_glimmer', 'glm5next', 'deepseekv41', 'nemochonk', 'hy4flash')
 STANDALONE_BASELINE = {
     'engine/ffi/deepseekv41_backend.cc': EPOCH_EDGES,
     'engine/ffi/deepseekv41_ffi.hip': EPOCH_EDGES,

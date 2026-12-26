@@ -14,6 +14,7 @@ pub(super) struct MoeFit {
     pub serial: bool,
     pub pack: MoePack,
     pub muse: Option<super::muse_fit::Draft>,
+    pub hy4flash: Option<super::memory_fit::hy4flash::Arena>,
 }
 
 const INKLING_DRAFT_WEIGHTS: u64 = 989_966_848;

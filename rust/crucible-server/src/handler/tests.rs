@@ -303,9 +303,20 @@ fn serve_with<E: Tokenizer + Backend + 'static>(
     make: impl FnOnce(Arc<Recorder>) -> E,
 ) -> Trace {
     let record = Arc::new(Recorder::default());
+    let engine = Arc::new(make(record.clone()));
+    serve_pair(path, body, opt, record, engine.clone(), engine)
+}
+
+fn serve_pair(
+    path: &str,
+    body: &Value,
+    opt: ServiceOptions,
+    record: Arc<Recorder>,
+    backend: Arc<dyn Backend>,
+    tokenizer: Arc<dyn Tokenizer>,
+) -> Trace {
     {
-        let engine = Arc::new(make(record.clone()));
-        let service = Service::new(engine.clone(), engine, opt, None, None, record.clone());
+        let service = Service::new(backend, tokenizer, opt, None, None, record.clone());
         let raw = pyjson::dumps(body).into_bytes();
         let incoming = Incoming {
             command: if body.is_null() { "GET" } else { "POST" }.into(),

@@ -662,6 +662,7 @@ pub fn build_job(
             think_cap: options.think_cap,
             bounded_at: if bounded { options.think_cap } else { None },
             markers,
+            muse_chat: request.kind == "chat" && shared.muse_pieces.get().is_some(),
             tool_seqs,
             native_think_prefill: config.think_moe_start_ready,
             fork_of: options.fork_of.as_ref().map(Arc::downgrade),

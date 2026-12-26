@@ -6,6 +6,8 @@ use crucible_chat::{Dict, Value};
 use std::io::Read;
 use std::path::Path;
 
+pub(crate) mod muse;
+
 /// THINK_END_ID, TOOL_START_ID, TOOL_END_ID: token IDs of the checkpoint's markers (</think>, <tool_call>,
 /// </tool_call>). Another model family has its own (hy4_format.MARKER_IDS).
 pub const THINK_END_ID: i64 = 248069;

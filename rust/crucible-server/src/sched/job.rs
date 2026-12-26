@@ -21,11 +21,13 @@ pub trait PixelFiles: Send + Sync {
 /// Match ConfidenceTracker::Summary, including its partial first window. A job survives a pool
 /// pause and replay, so its window must not live on a replaceable GPU slot.
 const CONFIDENCE_WINDOW: usize = 128;
+const REFRESH_INTERVAL: usize = 1024;
 
 #[derive(Default)]
 struct ConfidenceWindow {
     rows: std::collections::VecDeque<f64>,
     sum: f64,
+    since_refresh: usize,
     minimum: Option<f64>,
     incomplete: bool,
 }
@@ -44,6 +46,12 @@ impl ConfidenceWindow {
         }
         self.rows.push_back(value);
         self.sum += value;
+        self.since_refresh += 1;
+        if self.since_refresh == REFRESH_INTERVAL {
+            // Bound cancellation drift without losing earlier minima across scheduler pauses.
+            self.sum = self.rows.iter().sum();
+            self.since_refresh = 0;
+        }
         let mean = self.sum / self.rows.len() as f64;
         if self.rows.len() == CONFIDENCE_WINDOW {
             self.minimum = Some(mean.min(self.minimum.unwrap_or(mean)));
@@ -59,6 +67,7 @@ pub struct SchedJob {
     pub events: BoundedQueue<Value>,
     pub cancelled: Event,
     pub turn: Mutex<Dict>,
+    pub(super) muse: Option<Box<Mutex<crate::metrics_load::muse::Counter>>>,
     /// A think-cap continuation names the job whose end state it resumes (job.after).
     pub after: Option<Arc<SchedJob>>,
     /// That job names it (job.successor). Weak: the continuation holds its first job, not the other way round. A
@@ -90,6 +99,7 @@ pub struct SchedJob {
 
 /// Options of a new job (the dataclass fields that a caller sets).
 pub struct JobParts {
+    pub(super) muse_chat: bool,
     pub payload: Dict,
     pub capacity: usize,
     pub turn: Dict,
@@ -106,6 +116,7 @@ pub struct JobParts {
 impl JobParts {
     pub fn new(payload: Dict, now: f64) -> JobParts {
         JobParts {
+            muse_chat: false,
             payload,
             capacity: 32,
             turn: lines::new_turn_at(Value::Null, now),
@@ -126,14 +137,19 @@ impl SchedJob {
         Self::with_prompt(parts, None)
     }
 
-    pub(super) fn with_prompt(parts: JobParts, prompt: Option<Prompt>) -> Arc<SchedJob> {
+    pub(super) fn with_prompt(mut parts: JobParts, prompt: Option<Prompt>) -> Arc<SchedJob> {
         let tool_match = lines::int_of(parts.payload.get("tool_match_len")).unwrap_or(0) as usize;
         let confidence = (lines::int_of(parts.payload.get("crucible_confidence")) == Some(1)).then(Box::default);
+        let muse = parts.muse_chat.then(|| {
+            let counter = crate::metrics_load::muse::Counter::new(&mut parts.turn);
+            Box::new(Mutex::new(counter))
+        });
         let job = Arc::new(SchedJob {
             confidence,
             payload: Payload { fields: parts.payload, prompt },
             events: BoundedQueue::new(parts.capacity),
             cancelled: Event::new(),
+            muse,
             turn: Mutex::new(parts.turn),
             after: parts.after,
             successor: Mutex::new(None),
@@ -373,6 +389,18 @@ pub fn payload(ids: &[i64], max_tokens: i64) -> Dict {
 mod confidence_tests {
     use super::*;
     use crate::dict;
+
+    #[test]
+    fn refresh_bounds_drift_without_resetting_the_minimum() {
+        let mut window = ConfidenceWindow::default();
+        for i in 1..=8192 {
+            let value = if i <= 128 { 0.125 } else { 1.0 + (i % 37) as f64 / 10.0 };
+            assert_eq!(window.record(Some(value)), 0.125);
+            if i % 1024 == 0 {
+                assert_eq!(window.sum, window.rows.iter().sum::<f64>());
+            }
+        }
+    }
 
     proptest::proptest! {
         #[test]

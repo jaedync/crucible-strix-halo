@@ -23,6 +23,17 @@ const CALLS: &str = r#"[
   {"role":"tool","tool_call_id":"111111111","content":"x1"}]"#;
 
 #[test]
+fn null_tool_parameters_have_the_same_v15_tokens_as_omitted_parameters() {
+    let messages = list(r#"[{"role":"user","content":"Go"}]"#);
+    let encode = |fields| {
+        let tools = list(&format!(r#"[{{"type":"function","function":{{"name":"run"{fields}}}}}]"#));
+        prompt(&messages, &tools, None, true).unwrap()
+    };
+    assert_eq!(encode(r#","parameters":null,"description":null"#), encode(""));
+    assert_eq!(encode(r#","parameters":{}"#), encode(""));
+}
+
+#[test]
 fn settings_before_first_user_and_no_implicit_think_open() {
     let messages = list(
         r#"[{"role":"system","content":"hi"},{"role":"system","content":"2"},
@@ -77,6 +88,20 @@ fn a_returned_reply_keeps_the_call_controls_that_the_model_wrote() {
     assert_eq!(next(&[text("a"), vec![10, 32], text("b")].concat(), "ab"), "ab");
     // A stop string cut the content.
     assert_eq!(dropped_controls(&args_only, decode, "ru"), None);
+}
+
+#[test]
+fn a_split_reply_cannot_inherit_the_controls_of_a_shorter_reply() {
+    let replies = ReplyMemory::new("");
+    replies.remember("f{}", vec![(0, 9), (1, 32)]);
+    let messages = list(
+        r#"[{"role":"user","content":"Begin"},
+        {"role":"assistant","content":"f{}"},
+        {"role":"assistant","reasoning_content":"Check","content":"OK"},
+        {"role":"user","content":"Next"}]"#,
+    );
+    let expected = prompt(&messages, &[], None, true).unwrap();
+    assert_eq!(prompt_with_replies(&messages, &[], None, true, Some(&replies)).unwrap(), expected);
 }
 
 #[test]

@@ -557,6 +557,25 @@ class NoModelByDefaultTest(InstallTestCase):
         self.assertFalse(self.w.dir.exists())
         self.assertEqual(self.w.calls("curl"), [])
 
+    def test_hy4flash_model_choices_follow_the_installed_release(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        import setup_options
+        # Preserve the old pin even when a future release updates the live option table.
+        old = self.w.t / "install-v0.58.2.sh"
+        record = (ROOT / "tests/data/setup_options/v0.58.2.txt").read_text()
+        text = setup_options.PIN_TAG_RE.sub('PIN_TAG="v0.58.2"', INSTALL.read_text())
+        old.write_text(setup_options.BLOCK_RE.sub(lambda m: f'SETUP_OPTIONS="\n{record}"\n', text, count=1))
+        for alias in ("hy4flash", "hy4flash-xylo"):
+            with self.subTest(alias=alias):
+                result = self.w.install("--tag", "v0.58.2", "--model", alias, "--yes", script=old)
+                self.assertEqual(result.returncode, 2, self.out(result))
+                self.assertIn("Nothing was downloaded.", self.out(result))
+                self.assertEqual(self.w.calls("curl"), [])
+                result = self.w.install("--tag", "v0.58.3", "--model", alias, "--dry-run")
+                self.assertEqual(result.returncode, 0, self.out(result))
+                self.assertIn(f"setup --model {alias}", result.stdout)
+                self.assertIn("disk for the conversation cache", result.stdout)
+
     def test_the_model_table_is_the_catalog(self):
         text = INSTALL.read_text()
         block = re.search(r'^MODEL_TABLE="\n(.*?)\n"$', text, re.S | re.M).group(1)

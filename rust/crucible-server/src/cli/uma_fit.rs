@@ -27,7 +27,7 @@ use dsv41_sidecar::dsv41_expert_sidecar_layout;
 pub(super) use dsv41_sidecar::{resolve_dsv41_expert_stream, validate_dsv41_expert_stream, Dsv41ExpertStream};
 #[cfg(test)]
 pub(super) use dsv41_sidecar::{dsv41_checkpoint_fingerprint, write_dsv41_test_sidecar, DSV41_HASH_CALLS};
-pub(super) use ladders::{qsa_cache_mib, recommend_with_run};
+pub(super) use ladders::{hy4flash_defaults, qsa_cache_mib, recommend_with_run};
 pub use ladders::{
     recommend_defaults, recommend_muse_glimmer_defaults, recommend_muse_glimmer_defaults_with_prefill,
     DEEPSEEKV41_RESERVE_MIB_128G,
@@ -518,6 +518,15 @@ pub(super) fn measure_checkpoint_for_run(
     let pool = std::env::var("CRUCIBLE_QSA_POOL_BF16").unwrap_or_default();
     let span = std::env::var("CRUCIBLE_SPEC_SPAN").unwrap_or_default();
     let head_screen = std::env::var("CRUCIBLE_HEAD_SCREEN").unwrap_or_default();
+    if let Some(mut arena) = moe.hy4flash {
+        arena.exact |= exact.as_deref() == Some("1");
+        arena.head_screen &= head_screen != "0";
+        if !vision {
+            arena.vision = 0;
+        }
+        let (fp, storage, pack) = measure_hy4flash(detect_family(checkpoint), arena, window);
+        return Ok((fp, storage, MoeFit { pack, hy4flash: Some(arena), ..moe }));
+    }
     let (mut fp, storage, pack) = measure_storage(
         checkpoint,
         compact,
@@ -722,7 +731,7 @@ impl FamilyConfigs {
             UmaSizing::MuseGlimmer => out.muse_glimmer = formats::muse_glimmer_config(checkpoint).ok(),
             UmaSizing::Glm => out.glm5next = formats::glm5next_config(checkpoint).ok(),
             UmaSizing::DeepseekV41 => out.deepseekv41 = formats::deepseekv41_config(checkpoint).ok(),
-            UmaSizing::Qsa | UmaSizing::DenseQsa => {}
+            UmaSizing::Qsa | UmaSizing::DenseQsa | UmaSizing::Hy4Flash => {}
         }
         out
     }
@@ -731,6 +740,7 @@ impl FamilyConfigs {
     fn slot_256k_bytes(&self, family: FamilyId, checkpoint: &Path, storage: SlotStorage) -> u64 {
         let mtp = storage.window != 0;
         match family.uma_policy().sizing {
+            UmaSizing::Hy4Flash => memory_fit::hy4flash::slot_bytes(mtp),
             UmaSizing::DeepseekV41 => match &self.deepseekv41 {
                 Some(cfg) => {
                     memory_fit::deepseekv41_stream_bytes(cfg, CTX_DEFAULT, mtp && cfg.num_nextn_predict_layers > 0)
@@ -982,6 +992,27 @@ impl WeightScan {
     }
 }
 
+fn measure_hy4flash(family: FamilyId, arena: memory_fit::hy4flash::Arena, window: i64) -> (CheckpointFootprint, SlotStorage, MoePack) {
+    let has_mtp = arena.draft != 0;
+    let window = if has_mtp { window } else { 0 };
+    let storage = SlotStorage {
+        pending_rows: 8, compact: false, pool_bf16: arena.exact || !arena.compact,
+        window, kv_layout: KvCacheLayout::Fp16, has_mtp,
+    };
+    let fp = CheckpointFootprint {
+        weights_bytes: arena.text.saturating_add(arena.vision).saturating_add(arena.draft),
+        ple_bytes: 0,
+        head_screen_bytes: if arena.head_screen && !arena.exact && arena.head_k == 6 {
+            head_screen_total_bytes(3072, 120_832)
+        } else { 0 },
+        family,
+        inkling2_config: None, muse_glimmer_config: None, glm5next_config: None, deepseekv41_config: None,
+        slot_256k_bytes: memory_fit::hy4flash::slot_bytes(has_mtp),
+        mtp_window: window,
+    };
+    (fp, storage, MoePack::default())
+}
+
 fn measure_storage(
     checkpoint: &Path,
     compact: bool,
@@ -995,6 +1026,15 @@ fn measure_storage(
     let caps = family.caps();
     let policy = family.uma_policy();
     let sizing = policy.sizing;
+    if sizing == UmaSizing::Hy4Flash {
+        // Inventory can include incomplete downloads. Admission uses the checked sidecars from the CLI.
+        let mut arena = formats::hy4flash_weights(checkpoint, window, None).unwrap_or_default();
+        arena.exact = exact;
+        arena.head_screen = head_screen != "0";
+        if !vision { arena.vision = 0; }
+        if window == 0 { arena.draft = 0; }
+        return Ok(measure_hy4flash(family, arena, window));
+    }
     let mut configs = FamilyConfigs::read(sizing, checkpoint);
     // Only families with a PLE n-gram table charge PLE sidecar bytes.
     let ple_bytes = if caps.has_ple_table { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };

@@ -1018,7 +1018,9 @@ It uses two stages and never modifies answer content or tool-call arguments:
 
 - Stage 1 is a repeat penalty (DRY) in the host sampler. It runs on Flash-Next, Qwen 4, Mistral 5 Nano, GLM-5.3 and DeepSeek V4.1.
   It lowers the logit of a token that followed the same 32 or more tokens at least three times in the last 1,024 generated tokens.
-  The first three copies of a text have no penalty, and number grids and padding (fewer than 8 different tokens) have none. All other steps keep their logits, and speculation stays bit-identical to serial decode.
+  The first three copies of a text have no penalty. The same applies to number grids and padding with fewer than eight different tokens.
+  Each verification row uses the same penalty rule as serial decoding. Only accepted tokens enter the history.
+  GLM-5.3 and DeepSeek V4.1 use full logits for a verification pass if any proposed prefix can trigger a penalty.
   Stage 1 turns off when thinking closes.
 - Stage 2 reads the thinking tokens on the server with a 512-token window. It triggers on one of two conditions.
   The first condition is an exact cycle of 4 or more copies over 512 or more tokens (2,048 with fewer than 8 different tokens).

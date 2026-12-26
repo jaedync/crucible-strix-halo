@@ -79,6 +79,9 @@ impl SchedFamilyPolicy {
 
     /// Architecture-aware mirror of C++ `PackedPassRowCap` for telemetry (`rows_per_pass`).
     pub fn pass_row_cap(self, setting: &str, decoders: i64, slots: i64) -> i64 {
+        if self.packed_row_cap == PackedRowCapPolicy::Dfly {
+            return decoders.clamp(1, 16) * (self.family.caps().max_spec + 1);
+        }
         if setting.is_empty() && slots >= WIDE_DECODERS && decoders >= WIDE_DECODERS {
             match self.packed_row_cap {
                 PackedRowCapPolicy::Qwen4Linear4x => {
@@ -117,6 +120,7 @@ mod tests {
             ("nemochonk", FamilyId::NemoChonk),
             ("inkling2_loop", FamilyId::Inkling),
             ("muse_glimmer", FamilyId::MuseGlimmer),
+            ("hy4flash", FamilyId::Hy4Flash),
             ("hy_v4_flash", FamilyId::Hy4),
             ("unknown", FamilyId::Unknown),
             ("", FamilyId::Unknown),
@@ -230,6 +234,11 @@ mod tests {
         assert_eq!(mg.resolve_requested_prefill(Some(0), Some(1024), 262_144), Some(-1));
 
         // Hy4
+        let flash = SchedFamilyPolicy::for_family(FamilyId::Hy4Flash);
+        assert!(flash.forwards_mtp_window_flag && flash.uses_reported_decode_rows);
+        assert_eq!(flash.prefix_admission_plan(0, true, 16, Some(4096), false), (Some(64), 256));
+        assert_eq!(flash.prefix_admission_plan(0, true, 16, Some(4096), true), (None, 0));
+
         let hy4 = SchedFamilyPolicy::for_family(FamilyId::Hy4);
         assert!(!hy4.forwards_zero_conversation_cache);
         assert!(!hy4.forwards_mtp_window_flag);

@@ -641,7 +641,40 @@ static void PhaseSerialParity() {
   std::printf("phased trials=%zu repeated_calls=%u rejects=%u mismatches=0\n", trials, repeated_calls, rejected);
 }
 
+static void GuardedGreedySpan() {
+  sampling::Phases phases;
+  phases.in_thinking = true;
+  phases.think_end_id = 0;
+  phases.thinking_sampling = sampling::Options{.dry_multiplier = .8, .dry_allowed_length = 2, .dry_min_matches = 3};
+  const glm::SamplingState target({}, phases);
+  const Tokens prefix{1, 2, 3, 1, 2, 3, 1, 2, 3, 1};
+  sampling::PenaltyHistory history(prefix, 0, 4);
+  glm::TargetPlan fast;
+  fast.Include(target, history, Tokens{1});
+  assert(fast.all_greedy && fast.can_compact && fast.hint == crucible::HeadScreenHint::kGreedy);
+  sampling::CandidateRows candidates;
+  const Tokens greedy{0, 1, 2};
+  const glm::TargetRows compact{1, 4, greedy, {}, candidates};
+  auto trial = history;
+  const auto stop = [](int) { return false; };
+  assert((compact.Verify(Tokens{1}, 2, trial, target, 10, stop).emitted == Tokens{1, 2}));
+
+  // A packed peer needs the native head: its accepted draft completes a match on the bonus row.
+  fast.Include(target, history, Tokens{2});
+  assert(!fast.all_greedy && !fast.can_compact && fast.hint == crucible::HeadScreenHint::kExact);
+  const std::vector<float> logits{0, 0, 1, 0, 0, .5f, 0, 1};
+  const glm::TargetRows full{0, 4, {}, logits, candidates};
+  auto serial = history;
+  serial.Add(2);
+  const int rescue = sampling::Draw(std::span(logits).last(4), target.Active(), serial, 11);
+  assert(rescue == 1);
+  const auto result = full.Verify(Tokens{2}, 2, history, target, 10, stop);
+  assert((result.emitted == Tokens{2, rescue} && result.accepted == 1));
+  assert(history.Count(2) == 4 && history.Count(1) == 5 && history.Count(3) == 3);
+}
+
 int main() {
+  GuardedGreedySpan();
   PhasePolicies();
   MixedRoutes();
   ContinuationRoutes();

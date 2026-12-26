@@ -445,7 +445,7 @@ int BatchSession<E>::Sample(Request& state, int greedy, int row, const std::shar
   }
   if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
   const sampling::Options& active = state.ActiveSampling();
-  if (!active.HostDraw()) {
+  if (!active.HostDraw() || state.penalties.DryKeepsGreedy(active, greedy)) {
     CheckToken(greedy);
     if (state.options.top_logprobs) {
       // The row the sampler would copy. The token stays the device's greedy ID; the event carries both.
@@ -462,8 +462,7 @@ int BatchSession<E>::Sample(Request& state, int greedy, int row, const std::shar
   if (state.options.top_logprobs) state.top = TopLogprobs(logits, state.options.top_logprobs);
   // Keyed law: the draw depends only on (seed, absolute position, token), as in serial generation. The penalties
   // see the prompt and the published tokens only, so the draw depends on the request alone.
-  return sampling::Draw(logits, active, state.penalties,
-                        state.options.ids.size() + state.count);
+  return sampling::DrawAfterScreen(logits, active, state.penalties, state.options.ids.size() + state.count, greedy);
 }
 
 // Structured output: the masked target (constraint.h), committed to the request's grammar.
@@ -474,7 +473,7 @@ int BatchSession<E>::ConstrainedSample(Request& state, int greedy, int row,
   const sampling::Options& active = state.ActiveSampling();
   const auto copy = [&] { return saved ? *saved : engine_.CopyLogits(1, row); };
   // Penalized: the penalties first, then the grammar's choice (ChoosePenalized); neutral phases skip this.
-  if (active.Penalized())
+  if (active.Penalized() && !state.penalties.DryKeepsGreedy(active, greedy))
     return ChoosePenalized(grammar, copy(), active, state.penalties,
                            state.options.ids.size() + state.count);
   if (active.temperature == 0) {

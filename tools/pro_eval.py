@@ -64,12 +64,15 @@ def candidate(trial):
     confidence = trial.get("min_win_conf")
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or confidence < 0:
         raise ValueError("Expected finite nonnegative branch confidence.")
-    if "forked" in trial:
-        if (type(trial["forked"]) is not bool or type(trial.get("think_moe_top_k")) is not int
+    metadata = ("forked", "think_moe_top_k", "prompt_tokens", "completion_tokens")
+    if any(k in trial for k in metadata):
+        # A branch can stop at EOS before it contributes any completion tokens.
+        if (type(trial.get("forked")) is not bool or type(trial.get("think_moe_top_k")) is not int
                 or trial["think_moe_top_k"] not in (10, 12, 14, 16)
-                or any(type(trial.get(k)) is not int or trial[k] <= 0 for k in ("prompt_tokens", "completion_tokens"))):
+                or type(trial.get("prompt_tokens")) is not int or trial["prompt_tokens"] <= 0
+                or type(trial.get("completion_tokens")) is not int or trial["completion_tokens"] < 0):
             raise ValueError("Invalid branch route, fork or token count.")
-        reply.update({k: trial[k] for k in ("forked", "think_moe_top_k", "prompt_tokens", "completion_tokens")})
+        reply.update({k: trial[k] for k in metadata})
     return dict(reply, min_win_conf=confidence)
 
 

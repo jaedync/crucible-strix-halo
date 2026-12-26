@@ -1,6 +1,8 @@
 //! server/memory_fit.py, the start side: the fit line, the sessions line, and the holder scan of
 //! tools/crucible_cli/memfit.py (memory_holders, which memory_holders_now calls).
 
+pub(in crate::cli) mod hy4flash;
+
 /// HOLDERS_SHOWN
 pub const HOLDERS_SHOWN: usize = 3;
 

@@ -122,14 +122,15 @@ inline bool PhaseAllowsDraftLead(const sampling::Options& base, const sampling::
                                  sampling::Phase verified, sampling::Phase next) {
   // The next pass binds the native router only after the current step returns.
   return phases.RouteK(verified, kTopK, kTopK) == phases.RouteK(next, kTopK, kTopK) &&
-         !phases.Active(base, next).HostDraw();
+         phases.Active(base, next).GreedyProposal();
 }
 
 inline HeadScreenHint PhaseHeadScreenHint(const sampling::Options& base, const sampling::Phases& phases,
                                           sampling::Phase phase) {
   auto hint = HeadScreenHint::kGreedy;
   phases.Reachable(base, phase, [&](const sampling::Options& o) {
-    if (o.HostDraw()) hint = CombineHeadScreenHint(hint, sampling::CanPenaltyShortlist(o)
+    // CopyLogits can rebuild the full head if DRY becomes active during verification.
+    if (!o.GreedyProposal()) hint = CombineHeadScreenHint(hint, sampling::CanPenaltyShortlist(o)
         ? HeadScreenHint::kTopK : HeadScreenHint::kExact);
   });
   return hint;

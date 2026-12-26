@@ -400,7 +400,7 @@ struct MuseDeviceWorkspace {
   size_t exl3_done_cap = 0;
 
   DeviceArena arena;
-  DeviceArena exl3_fp16_arena;    // lazy expanded FP16 tile buffer for large prefill (R >= 192)
+  DeviceArena exl3_fp16_arena;    // expanded FP16 tile buffer for large prefill (R >= 192); see ReserveFp16Tile
   int* tokens = nullptr;          // [max_tokens]
   int* pos_dev = nullptr;         // [1] device pos0 word for single-slot HIP graph replay
   SlotMeta8* meta_dev = nullptr;  // [1] device SlotMeta8 for multi-slot HIP graph replay
@@ -531,6 +531,35 @@ struct MuseDeviceWorkspace {
     sample_temps = alloc_f(size_t(kSampleMaxRows));
   }
 };
+
+// Maximum expanded FP16 weight tile size (256M halves = 512 MiB; covers mlp_gate/up/down = 254 MiB
+// while keeping huge lm_head out of the expanded FP16 path if kAllRows is ever requested at R >= 192).
+inline constexpr size_t kMaxFp16ExpandHalves = 256u * 1024u * 1024u;
+
+inline size_t MaxLayerFp16Halves(const MuseGlimmerGeometry& g) noexcept {
+  return std::max({size_t(g.hidden) * size_t(g.intermediate),
+                   size_t(g.hidden) * size_t(g.QDim()),
+                   size_t(g.hidden) * size_t(g.KvDim())});
+}
+
+inline uint16_t* MaybeEnsureFp16TileSingle(MuseDeviceWorkspace& ws, const MuseLinearRef& lin, int rows, bool exact,
+                                           hipStream_t stream) {
+  if (exact || rows < 192 || !lin.IsExl3() || lin.front_s < 1 || !IsMuseFrontExl3K(lin.k)) return nullptr;
+  const size_t elems = size_t(lin.in_dim) * size_t(lin.out_dim);
+  if (elems == 0 || elems > kMaxFp16ExpandHalves) return nullptr;
+  const size_t target = std::max(elems, std::min(kMaxFp16ExpandHalves, MaxLayerFp16Halves(ws.geom)));
+  return ws.EnsureExl3Fp16Tile(target, stream);
+}
+
+// Allocates the FP16 tile at session start, because the startup memory check (muse_fit.rs) counts it there. Without this
+// call the first pass of 192 rows or more allocates 254 MiB in a warm process, where free memory can be low (#431).
+inline void ReserveFp16Tile(MuseDeviceWorkspace& ws, const MuseDeviceWeights& dw, bool exact) {
+  for (const MuseDeviceLayer& dl : dw.layers) {
+    for (const MuseLinearRef* lin : {&dl.q_proj, &dl.o_proj, &dl.mlp_gate, &dl.mlp_down}) {
+      if (MaybeEnsureFp16TileSingle(ws, *lin, ws.max_tokens, exact, nullptr)) return;
+    }
+  }
+}
 
 // DFlash 2 drafter workspace (supports block_size <= 16 and slot batching C = 1..8).
 struct MuseDFlashDeviceWorkspace {

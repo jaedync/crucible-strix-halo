@@ -10,6 +10,13 @@ use std::path::{Path, PathBuf};
 /// Validate shared family-gated CLI flags against [`crate::cli::family::FAMILY_CAPABILITIES`].
 pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Result<(), String> {
     let caps = family.caps();
+    if family.startup_policy().setup != StartupSetup::Dfly {
+        for key in ["mtp", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier"] {
+            if !args.get(key).is_none() {
+                return Err(format!("--{} requires a Hy4.1-flash checkpoint", key.replace('_', "-")));
+            }
+        }
+    }
     if args.get("dflash").str().is_some() {
         if !caps.supports_dflash {
             let supported = format_family_list(|c| c.supports_dflash);
@@ -180,6 +187,47 @@ fn configure_hy4_startup<S: Startup>(
     Ok(hy4_engine_options)
 }
 
+fn configure_hy4flash<S: Startup>(
+    m: &mut Main<S>, args: &mut Args, ckpt: &Path, options: &mut Vec<String>,
+) -> Result<crate::cli::memory_fit::hy4flash::Arena, Early> {
+    use crate::cli::memory_fit::hy4flash::RESERVE_MIB;
+    for (key, flag) in [("mtp", "--mtp"), ("engram_dir", "--engram-dir")] {
+        if let Some(raw) = args.str(key) {
+            if raw.is_empty() || raw.starts_with("--") || raw.chars().any(char::is_control) {
+                return Err(m.error(&format!("{flag} requires a valid path")));
+            }
+            let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
+            let path = normalize_path(&m.fs(&expanded).to_string_lossy());
+            if path.len() > 4096 {
+                return Err(m.error(&format!("{flag} path exceeds 4096 bytes")));
+            }
+            args.set(key, Arg::Str(path.clone()));
+            options.extend([flag.into(), path]);
+        }
+    }
+    let window = formats::hy4flash_window(ckpt, args);
+    let mut arena = formats::hy4flash_arena(ckpt, args, window).map_err(|msg| m.error(&msg))?;
+    arena.exact = m.s.env("CRUCIBLE_EXACT").as_deref() == Some("1");
+    arena.head_screen = m.s.env("CRUCIBLE_HEAD_SCREEN").as_deref() != Some("0");
+    args.set("prefill", Arg::Int(arena.prefill as i64));
+    if args.int("conversation_cache_mib").is_none() {
+        args.set("conversation_cache_mib", Arg::Int(0));
+    }
+    if args.int("host_reserve_mib").is_none() && args.int("memory_reserve_gib").is_none() {
+        args.set("host_reserve_mib", Arg::Int(RESERVE_MIB));
+    }
+    if arena.pooled != 0 {
+        options.extend(["--kv-pool-tokens".into(), arena.pooled.to_string()]);
+    }
+    if args.int("kv_pages_per_segment").is_some() {
+        options.extend(["--kv-pages-per-segment".into(), arena.pps.to_string()]);
+    }
+    if let Some(tier) = args.str("kv_tier") {
+        options.extend(["--kv-tier".into(), if arena.exact { "bf16".into() } else { tier }]);
+    }
+    Ok(arena)
+}
+
 pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
     m.s.set_engine_explicit(!args.get("engine").is_none());
     let build = m.s.root().join("build/engine");
@@ -190,7 +238,8 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
     let policy = family_id.startup_policy();
     // Direct crucible-server starts bypass zero_config. Resolve omitted --mtp-window from the family table.
     if args.int("mtp_window").is_none() {
-        args.set("mtp_window", Arg::Int(caps.default_mtp_window));
+        let window = if policy.setup == StartupSetup::Dfly { formats::hy4flash_window(&ckpt, args) } else { caps.default_mtp_window };
+        args.set("mtp_window", Arg::Int(window));
     }
     let k4mc = formats::is_k4mc(&ckpt);
     let engram = args.str("hy4_engram");
@@ -214,7 +263,11 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
         }
     }
     let mut hy4_engine_options = vec![];
+    let mut hy4flash = None;
     match policy.setup {
+        StartupSetup::Dfly => {
+            hy4flash = Some(configure_hy4flash(m, args, &ckpt, &mut hy4_engine_options)?);
+        }
         StartupSetup::CheckedLayout => configure_nemochonk_startup(m, args, &ckpt)?,
         StartupSetup::RoutedPrefill => {
             if let Some(rows) = args.int("prefill") {
@@ -228,5 +281,5 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
         }
         StartupSetup::Common => {}
     }
-    Ok(Family { model: family_id, hy4_engine_options, native_positions })
+    Ok(Family { model: family_id, hy4_engine_options, native_positions, hy4flash })
 }

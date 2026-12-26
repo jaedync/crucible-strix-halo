@@ -174,6 +174,34 @@ fn omitted_maximum_fits_the_context_and_strategy_without_clamping() {
 }
 
 #[test]
+fn synthesis_ends_with_a_complete_scout_when_the_summary_cannot_fit() {
+    let state = State { context: Some(1105), count_evidence: true, ..Default::default() };
+    let body = chat("").replace("16384", "64");
+    let result = http(state, CHAT, body, true);
+    assert_eq!(*result.status.lock().unwrap(), [200]);
+    assert_eq!(*result.waves.lock().unwrap(), [4]);
+    let raw = result.replies.lock().unwrap();
+    assert!(raw.contains("delta"), "{raw}");
+}
+
+#[test]
+fn synthesis_ends_within_the_remaining_context() {
+    let state = Arc::new(State { context: Some(2700), ..Default::default() });
+    let engine = Arc::new(Fake(state.clone()));
+    let opts = ServiceOptions { default_thinking: true, ..Default::default() };
+    let service = Service::new(engine.clone(), engine, opts, None, None, state);
+    let mut base = Request::new("chat", "m-pro", 4096, 0);
+    base.enable_thinking = true;
+    base.thinking_requested = true;
+    base.messages.push(Value::Dict(dict! {"role" => "user", "content" => "question"}));
+    let recipe = recipe::Recipe { width: 4, sampling: recipe::Sampling::TopK, high: 4.0 };
+    let wave = Wave::new(escalate::Phase::Synthesis, 1, "evidence".into());
+    let batch = wave.prepare(&service, &base, recipe, Domain::General).unwrap();
+    assert_eq!(batch.requests[0].max_tokens, 2700 - 1024 + 1);
+    assert_eq!(batch.cap.tokens, 1024);
+}
+
+#[test]
 fn opening_stop_consumes_only_the_tokens_through_the_match() {
     for stop_at in [1, 2] {
         let state = State { stop_at, ..Default::default() };

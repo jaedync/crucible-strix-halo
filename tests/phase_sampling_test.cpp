@@ -194,7 +194,7 @@ struct PhasedSpec {
     SlotState& s = states.at(id);
     const auto& [rows, position] = pending.at(id);
     const auto& start_sampling = s.req.Active(s.req.sampling, s.phase);
-    const bool pre_copy = start_sampling.HostDraw();
+    const bool pre_copy = !start_sampling.GreedyProposal();
     std::vector<float> logits;
     if (pre_copy) {
       for (size_t row = 0; row < rows.size(); ++row) {
@@ -209,7 +209,8 @@ struct PhasedSpec {
                             copy_row, &s.penalties, s.req, s.phase);
     } else {
       verified = sampling::MatchAcceptPhased(
-          std::span<const int>(rows).subspan(1), greedy, s.req.sampling, s.req, s.phase, position, logits, kVocabMock, copy_row, &s.penalties);
+          std::span<const int>(rows).subspan(1), greedy, s.req.sampling, s.req, s.phase, position, logits,
+          kVocabMock, copy_row, &s.penalties, !pre_copy);
     }
     Emit(s, verified);
     return verified;
@@ -454,6 +455,14 @@ void TestConstrainedWithPhaseSampling() {
   req.think_end_id = kThinkEnd;
   req.in_thinking = true;
 
+  auto guarded = req;
+  guarded.thinking_sampling = DryPatch{}.Apply(req.sampling);
+  guarded.max_tokens = 2;
+  int copies = -1;
+  for (int spec : {0, 7}) {
+    const auto tokens = RunMode(guarded, spec, kMaxRows, &copies, factory);
+    assert((tokens == std::vector<int>{13, kThinkEnd}) && copies == 0);
+  }
   const auto spec0 = RunMode(req, 0, kMaxRows, nullptr, factory);
   const auto spec7 = RunMode(req, 7, kMaxRows, nullptr, factory);
   const auto packed16 = RunMode(req, 7, kPackedRows, nullptr, factory);
@@ -473,6 +482,73 @@ void TestDefaultUnsetZeroCopyOverhead() {
   assert(out0 == out7);
   assert(copies_spec0 == 0);
   assert(copies_spec7 == 0);
+}
+
+void TestGreedyThinkingDry() {
+  auto req = Request(1, 10);
+  req.in_thinking = true;
+  req.think_end_id = kThinkEnd;
+  const auto plain = RunMode(req, 0, kMaxRows);
+  req.thinking_sampling = DryPatch{}.Apply(req.sampling);
+  int copies = -1;
+  assert(RunMode(req, 0, kMaxRows, &copies) == plain);
+  assert(copies == 0);
+  for (int width : {kMaxRows, kPackedRows}) {
+    assert(RunMode(req, 7, width, &copies) == plain);
+    assert(copies == 0);
+  }
+  assert(PhaseHeadScreenHint(req.sampling, req, req.Initial()) == HeadScreenHint::kGreedy);
+  assert(PhaseAllowsDraftLead(req.sampling, req, req.Initial(), req.Initial()));
+
+  // Draft 8 completes the third prior match. Screened ID 3 misses the full winner, 1.
+  // Recompute from the full row: DRY lowers 1 below 2. Row 2 follows a rejection.
+  auto history = sampling::RequestPenalties(req.ids, req.sampling, req, kVocabMock);
+  for (int i = 0; i < 55; ++i) history.Add(1 + i % 8);
+  const auto& dry = *req.thinking_sampling;
+  assert(history.DryMaxPenalty(dry) == 0);
+  const std::vector<int> drafts{8, 1}, screened{8, 3, 4};
+  std::vector<float> full(kVocabMock, -10);
+  full[1] = 1;
+  full[2] = .5f;
+  int rescue;
+  {
+    sampling::ProvisionalTokens prefix(history);
+    prefix.Add(8);
+    rescue = sampling::Draw(full, dry, history, 57);
+    assert(rescue == 2);
+  }
+  copies = 0;
+  const auto verified = sampling::MatchAcceptPhased(drafts, screened, req.sampling, req, req.Initial(), 56,
+      {}, kVocabMock, [&](int row) { assert(row == 1); ++copies; return full; }, &history, true);
+  assert((verified == std::vector<int>{8, rescue}));
+  assert(copies == 1 && history.Count(8) == 6 && history.DryMaxPenalty(dry) == 0);
+
+  // A committed close switches the next row to the output sampler, even on a screened pass.
+  req.output_sampling = sampling::Options{.temperature = 1, .top_k = 1};
+  assert(PhaseHeadScreenHint(req.sampling, req, req.Initial()) == HeadScreenHint::kTopK);
+  const int closed[] = {kThinkEnd, 3};
+  const auto after = sampling::MatchAcceptPhased(std::span(closed).first(1), closed, req.sampling, req,
+      req.Initial(), 56, {}, kVocabMock, [&](int row) { assert(row == 1); return full; }, &history, true);
+  assert((after == std::vector<int>{kThinkEnd, 1}));
+}
+
+void TestGuardedZeroId() {
+  const auto dry = DryPatch{}.Apply({});
+  sampling::PenaltyHistory history({}, 0, 2);
+  const int greedy[] = {0};
+  const auto run = [&](std::vector<float> logits) {
+    return sampling::MatchAcceptPhased({}, greedy, dry, {}, sampling::Phase::Thinking, 0, {}, 2,
+        [&](int row) { assert(row == 0); return logits; }, &history, true);
+  };
+  // The screened head can select ID zero even when another block holds a higher logit.
+  assert(run({1, 2}) == std::vector<int>{0});
+  assert(run({-INFINITY, 2}) == std::vector<int>{1});
+  try {
+    run({-INFINITY, -INFINITY});
+    assert(false && "the native argmax uses zero for an all-masked row");
+  } catch (const std::invalid_argument& error) {
+    assert(std::string(error.what()) == "model logits have no finite value");
+  }
 }
 
 void TestToolSamplingInSpans() {
@@ -573,6 +649,8 @@ int main() {
   TestPenaltyContinuityExactness();
   TestConstrainedWithPhaseSampling();
   TestDefaultUnsetZeroCopyOverhead();
+  TestGreedyThinkingDry();
+  TestGuardedZeroId();
   TestToolSamplingInSpans();
   TestReadyField();
   std::puts("PASS: phase_sampling_test");

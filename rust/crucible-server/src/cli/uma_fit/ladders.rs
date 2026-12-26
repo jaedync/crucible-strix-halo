@@ -290,6 +290,32 @@ fn recommend_deepseekv41_defaults(
     }
 }
 
+pub(in crate::cli) fn hy4flash_defaults(
+    host: &HostMemory, budget: u64, arena: memory_fit::hy4flash::Arena, reserve_mib: i64,
+    streams: Option<i64>, context: Option<i64>, cache_mib: i64,
+) -> UmaDefaults {
+    use memory_fit::hy4flash::{MAX_CTX, MAX_SLOTS};
+    let slots = streams.unwrap_or_else(|| (MAX_CTX as i64 / context.unwrap_or(MAX_CTX as i64).max(1)).clamp(1, MAX_SLOTS as i64));
+    let target = if arena.pooled != 0 { MAX_CTX as i64 } else { MAX_CTX as i64 / slots.max(1) };
+    let mut rec = UmaDefaults {
+        class: host.class, streams: slots, ctx: context.unwrap_or(target), short_streams: 0, short_ctx: 0,
+        conversation_cache_mib: cache_mib, host_reserve_mib: reserve_mib,
+    };
+    // 1 × 1M, 4 × 256K, 8 × 128K and 16 × 64K all reserve the same independent token total.
+    // A fixed pool sets a floor on slots. Shrinking context cannot reduce its resident bytes.
+    let min_slots = arena.pooled.div_ceil(rec.ctx.max(1) as u64).max(1) as i64;
+    while arena.layout(rec.streams, rec.ctx, reserve_mib, cache_mib, budget).plan().is_err() {
+        if streams.is_none() && rec.streams > min_slots {
+            rec.streams -= 1;
+        } else if arena.pooled == 0 && context.is_none() && rec.ctx > 16_384 {
+            rec.ctx /= 2;
+        } else {
+            break;
+        }
+    }
+    rec
+}
+
 /// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
@@ -298,7 +324,7 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
         UmaSizing::DeepseekV41 => ckpt.deepseekv41_config.as_ref().is_some_and(|c| c.has_vision),
         UmaSizing::Glm => ckpt.glm5next_config.as_ref().is_some_and(|c| c.vision.is_some()),
         UmaSizing::Inkling | UmaSizing::MuseGlimmer => false,
-        UmaSizing::Qsa | UmaSizing::DenseQsa => true,
+        UmaSizing::Qsa | UmaSizing::DenseQsa | UmaSizing::Hy4Flash => true,
     };
     let run = memory_fit::GlmRun {
         mtp: ckpt.mtp_window != 0,
@@ -326,6 +352,21 @@ pub(in crate::cli) fn recommend_with_run(
     if !policy.recommends_layout {
         return None;
     }
+    if policy.sizing == UmaSizing::Hy4Flash {
+        use memory_fit::hy4flash::{Arena, EXL3_DRAFT, RESERVE_MIB, VISION};
+        let arena = moe.hy4flash.unwrap_or_else(|| {
+            let draft = if ckpt.mtp_window > 0 { EXL3_DRAFT } else { 0 };
+            let vision = if run.vision { VISION } else { 0 };
+            // measure_hy4flash includes both selected payloads in weights_bytes.
+            Arena {
+                text: ckpt.weights_bytes.saturating_sub(draft + vision), draft, vision,
+                head_screen: ckpt.head_screen_bytes != 0,
+                ..Arena::default()
+            }
+        });
+        let budget = budget_for_family(host, ckpt.family).unwrap_or(u64::MAX);
+        return Some(hy4flash_defaults(host, budget, arena, reserve_override_mib.unwrap_or(RESERVE_MIB), None, None, 0));
+    }
     let Some(budget_bytes) = budget_for_family(host, ckpt.family) else {
         let mut defaults = full_128g_defaults(host.class, full_cache_mib);
         if !ckpt.family.caps().supports_conversation_cache {
@@ -340,6 +381,7 @@ pub(in crate::cli) fn recommend_with_run(
     };
     let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
     Some(match policy.sizing {
+        UmaSizing::Hy4Flash => unreachable!("Hy4.1 handles unknown budgets above"),
         UmaSizing::DeepseekV41 => {
             recommend_deepseekv41_defaults(host, ckpt, budget_bytes, run.prefill, run.vision, reserve_override_mib)
         }
