@@ -42,18 +42,9 @@ struct Hy4Pass {
 void RunHy4DeviceLinearTu(const Hy4DeviceLinear& linear, const float* src, int rows, int src_stride,
                           float* dst, int dst_stride, Hy4LinearScratch scratch, bool exact_mode, Hy4Stream stream);
 
-// Keep target projections on the same GEMV path as one-row decode. A wider
-// verify batch would otherwise select WMMA at 16 rows, including for the head.
-inline void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, int stride, float* dst,
-                               int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p) {
-  if (!src || !dst || rows <= 0 || stride < w.in_dim || out_stride < w.logical_out)
-    throw std::invalid_argument("Hy4.1: invalid target projection");
-  const int tile = !p.exact_mode && p.DecodeMath() ? kVerifyRows : rows;
-  for (int first = 0; first < rows; first += tile) {
-    RunHy4DeviceLinearTu(w, src + size_t(first) * stride, std::min(tile, rows - first), stride,
-                         dst + size_t(first) * out_stride, out_stride, scratch, p.exact_mode, p.stream);
-  }
-}
+// Keep decode projections on GEMV even when two verification groups fit.
+void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, int stride, float* dst,
+                        int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p);
 
 // Embed initializes all four streams. iHC pre writes normalized and post;
 // post applies the output norm to branch (+ shared) before the residual add.

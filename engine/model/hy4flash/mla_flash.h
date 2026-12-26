@@ -39,8 +39,9 @@ struct SlabRange {
 
 // The checkpoint's F16 KV-B weights have more mantissa bits than BF16.
 // Split the weight, not the latent: the cache already holds BF16-exact values.
-__device__ __forceinline__ Acc ExpandProduct(Frag latent, Hy4DeviceVector w, int off, Acc acc) {
-  if (w.bf16) return Mma(latent, Load16(w.bf16 + off), acc);
+struct ExpandWeight { Frag hi, lo; };
+__device__ __forceinline__ ExpandWeight ExpandParts(Hy4DeviceVector w, int off) {
+  if (w.bf16) return {Load16(w.bf16 + off), {}};
   using Float16 = float __attribute__((ext_vector_type(16)));
   Float16 weight;
   if (w.f16) {
@@ -58,45 +59,51 @@ __device__ __forceinline__ Acc ExpandProduct(Frag latent, Hy4DeviceVector w, int
     hi[i] = short(bits);
     lo[i] = short(__float_as_uint(weight[i] - Hy4Bf16(bits)) >> 16);
   }
-  return Mma(latent, hi, Mma(latent, lo, acc));
+  return {hi, lo};
 }
 
-// Four waves share 16 latent rows and each produces 4 x 16 columns.
-// The final wave of the second block has no columns in the 448-wide slab.
+// Stage a quarter of each latent at a time. All four row tiles use the
+// same weight fragment before the next conversion from F16 to BF16.
+inline constexpr int kExpandRows = 64, kExpandCols = 64, kExpandDepth = 128;
+static_assert(kExpandWidth % kExpandCols == 0 && kKvLora % kExpandDepth == 0);
 template <Hy4KvTier Tier>
 __global__ void __launch_bounds__(128) Hy4MlaExpandWmmaKernel(Hy4DeviceVector w, Slab slab) {
   const SlabRange range(slab);
-  const int key0 = blockIdx.x * 16, head = blockIdx.z;
+  const int key0 = blockIdx.x * kExpandRows, head = blockIdx.z;
   const int pos0 = range.first_key + key0;
   if (!range.Fits(slab) || pos0 >= range.end) return;
-  const int tid = threadIdx.x, key = tid >> 3, lane = tid & 15, parity = (tid >> 4) & 1;
-  alignas(16) __shared__ uint16_t latent[16][kKvLora + 8];
+  const int tid = threadIdx.x, key = tid >> 1, lane = tid & 15, parity = (tid >> 4) & 1;
+  alignas(16) __shared__ uint16_t latent[kExpandRows][kExpandDepth + 8];
   const bool valid = pos0 + key < range.end;
   const auto ref = valid ? range.cache.Row<Tier>(pos0 + key) : KvRef{};
-#pragma clang loop unroll_count(1)
-  for (int d = (tid & 7) * 8; d < kKvLora; d += 64)
-    *reinterpret_cast<Pack8*>(&latent[key][d]) = valid ? ref.template Load<Tier>(d) : Pack8{};
-  GemmGroupSync();
-  const int col = blockIdx.y * 256 + (tid >> 5) * 64 + lane;
-  if (col >= kExpandWidth) return;
+  const int col = blockIdx.y * kExpandCols + (tid >> 5) * 16 + lane;
   const int base = ((slab.first_head + head) * kExpandWidth + col) * kKvLora;
-  Acc acc[4] = {};
+  Acc acc[kExpandRows / 16] = {};
 #pragma clang loop unroll_count(1)
-  for (int d = 0; d < kKvLora; d += 16) {
-    const Frag a = Load16(latent[lane] + d);
+  for (int d0 = 0; d0 < kKvLora; d0 += kExpandDepth) {
+#pragma unroll 2
+    for (int d = (tid & 1) * 8; d < kExpandDepth; d += 16)
+      *reinterpret_cast<Pack8*>(&latent[key][d]) = valid ? ref.template Load<Tier>(d0 + d) : Pack8{};
+    GemmGroupSync();
+#pragma unroll 2
+    for (int d = 0; d < kExpandDepth; d += 16) {
+      const auto weight = ExpandParts(w, base + d0 + d);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      acc[j] = ExpandProduct(a, w, base + j * 16 * kKvLora + d, acc[j]);
-      __builtin_amdgcn_sched_barrier(0);
+      for (int j = 0; j < kExpandRows / 16; ++j) {
+        const Frag a = Load16(latent[j * 16 + lane] + d);
+        if (!w.bf16) acc[j] = Mma(a, weight.lo, acc[j]);
+        acc[j] = Mma(a, weight.hi, acc[j]);
+      }
     }
+    GemmGroupSync();
   }
 #pragma unroll
-  for (int z = 0; z < 8; ++z) {
-    const int r = 2 * z + parity;
-    if (pos0 + r >= range.end) continue;
-    uint16_t* dst = slab.Row(head, key0 + r) + col;
+  for (int j = 0; j < kExpandRows / 16; ++j) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) dst[16 * j] = Hy4BfBits(acc[j][z]);
+    for (int z = 0; z < 8; ++z) {
+      const int r = j * 16 + 2 * z + parity;
+      if (pos0 + r < range.end) slab.Row(head, key0 + r)[col] = Hy4BfBits(acc[j][z]);
+    }
   }
 }
 
@@ -240,7 +247,7 @@ inline void RunFlash(const Hy4DeviceAttention& a, int layer, int heads, const Hy
     for (int chunk = 0; chunk < count; chunk += chunk_limit) {
       const int n = std::min(chunk_limit, count - chunk);
       const int keys = IsSparse ? std::min(kIdxTokens, p.index_limit * kIdxGroup) : n + kSwaWindow - 1;
-      const dim3 expand((keys + 15) / 16, 2, kHeadSlab);
+      const dim3 expand((keys + kExpandRows - 1) / kExpandRows, kExpandWidth / kExpandCols, kHeadSlab);
       const dim3 flash((n + kQueryTile - 1) / kQueryTile, kHeadSlab);
       for (int h = 0; h < heads; h += kHeadSlab) {
         const Slab slab{HistoryFor(p, layer), p.batch.slot[s], Hy4Ptr<uint16_t>(p, l.expanded),

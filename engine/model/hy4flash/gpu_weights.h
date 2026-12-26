@@ -241,6 +241,8 @@ class Binder {
     m.shared = Mlp(p + "shared_experts.");
     std::array<Hy4DeviceMlp, kExperts> experts;
     for (int i = 0; i < kExperts; ++i) experts[i] = Mlp(p + "experts." + std::to_string(i) + ".");
+    m.uniform_k = {Hy4UniformExpertK(experts, &Hy4DeviceMlp::gate), Hy4UniformExpertK(experts, &Hy4DeviceMlp::up),
+                   Hy4UniformExpertK(experts, &Hy4DeviceMlp::down)};
     m.experts = static_cast<const Hy4DeviceMlp*>(sink_.Put(sizeof(experts), experts.data()));
     return m;
   }

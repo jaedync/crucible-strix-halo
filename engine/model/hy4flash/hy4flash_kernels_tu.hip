@@ -33,7 +33,10 @@ void DenseLinear(Hy4DeviceLinear w, const float* x, int rows, int stride, float*
   } else if (tiled) {
     const int blocks = (w.logical_out + 7) / 8;
     if (rows == 1) Hy4RouterF16GemvKernel<1><<<blocks, 256, 0, stream>>>(w, x, rows, stride, y, out_stride);
-    else Hy4RouterF16GemvKernel<4><<<dim3(blocks, (rows + 3) / 4), 256, 0, stream>>>(w, x, rows, stride, y, out_stride);
+    else if (rows <= 4) Hy4RouterF16GemvKernel<4><<<blocks, 256, 0, stream>>>(w, x, rows, stride, y, out_stride);
+    // Read each dense draft weight once for up to seven proposals. The same
+    // wave reduction also covers the eight target rows during verification.
+    else Hy4RouterF16GemvKernel<8><<<dim3(blocks, (rows + 7) / 8), 256, 0, stream>>>(w, x, rows, stride, y, out_stride);
   } else {
     Hy4DenseOrderedKernel<<<dim3((w.logical_out + 127) / 128, rows), 128, 0, stream>>>(w, x, stride, y, out_stride);
   }
@@ -48,9 +51,22 @@ void ProjectPacked(Hy4DeviceLinear w, int rows, Hy4LinearLayout layout, Hy4Linea
     const dim3 grid(w.out_dim / 64, (rows + kHy4GemmRows - 1) / kHy4GemmRows, layout.splits);
     Exl3GemmJob job{w.tiles, reinterpret_cast<const __half*>(s.xh), s.partial, nullptr,
                     w.in_dim, layout.y_pitch, rows, layout.splits, K, layout.x_pitch, w.front_s};
+    if constexpr (K == 6 || K == 8) {
+      if (!w.front_s && rows >= kHy4GemmRows) {
+        Hy4Exl3SplitPairKernel<K><<<dim3(grid.y, w.out_dim / 128, grid.z), 128, 0, stream>>>(job);
+        return;
+      }
+    }
     Hy4Exl3PrefillGemm<K><<<grid, 128, 0, stream>>>(job, w.out_dim);
   } else {
     const int splits = layout.splits;
+    if constexpr (K == 6 || K == 8) {
+      if (rows == kHy4WideGemv) {
+        Hy4Exl3FastGemv<K, kHy4WideGemv><<<dim3(w.out_dim / 128, 1, splits), 256, 0, stream>>>(
+            w, s.xh, rows, splits, s.partial);
+        return;
+      }
+    }
     const dim3 grid(w.out_dim / 128, (rows + 7) / 8, splits);
     if (rows == 1) Hy4Exl3FastGemv<K, 1><<<grid, 256, 0, stream>>>(w, s.xh, rows, splits, s.partial);
     else Hy4Exl3FastGemv<K, 8><<<grid, 256, 0, stream>>>(w, s.xh, rows, splits, s.partial);
@@ -58,7 +74,7 @@ void ProjectPacked(Hy4DeviceLinear w, int rows, Hy4LinearLayout layout, Hy4Linea
 }
 
 void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
-                  Hy4LinearScratch s, bool exact, Hy4Stream stream) {
+                  Hy4LinearScratch s, bool exact, bool paired, Hy4Stream stream) {
   if (w.exl3_k < kMinExl3K || w.exl3_k > kMaxExl3K || !w.tiles || !w.in_scale || !w.out_scale ||
       w.in_dim % 128 || w.out_dim % 128 || (w.front_s && !FrontFitsShape(w.in_dim / 16, w.out_dim / 16, w.front_s)))
     throw std::invalid_argument("Hy4.1: invalid packed projection");
@@ -67,12 +83,13 @@ void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride
   if (!s.xh || !s.partial || s.xh_bytes < input_bytes || s.partial_bytes < output_bytes ||
       input_bytes >= (1ull << 31) || output_bytes >= (1ull << 31))
     throw std::invalid_argument("Hy4.1: invalid projection scratch extent");
-  const bool packed = !exact && rows >= 16;
+  const bool packed = !exact && !paired && rows >= 16;
   // WMMA reads [I/16][pitch][16]. Exact GEMV reads row-major halves.
   const int pitch = packed ? Hy4ScratchPitch(rows, w.in_dim / 16, 32, s.xh_bytes)
                            : exact ? Hy4ScratchPitch(w.in_dim, rows, 2, s.xh_bytes) : w.in_dim;
   const int out = packed || exact ? Hy4ScratchPitch(w.out_dim, rows, 4, s.partial_bytes) : w.out_dim;
-  const Hy4LinearLayout layout{pitch, out, Hy4LinearSplits(w, rows, s.partial_bytes, exact), packed};
+  const int splits = Hy4LinearSplits(w, paired ? kVerifyRows : rows, s.partial_bytes, exact);
+  const Hy4LinearLayout layout{pitch, out, splits, packed};
   Hy4LinearInputKernel<<<dim3((w.in_dim + 1023) / 1024, rows), 256, 0, stream>>>(
       x, stride, w.in_scale, w.in_dim, layout, s.xh);
   if (packed && w.exl3_k == 6 && !w.front_s && layout.splits == 1 && rows >= kHy4PairRows) {
@@ -100,17 +117,37 @@ void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride
   const dim3 grid((w.out_dim + 1023) / 1024, rows);
   Hy4LinearOutputKernel<<<grid, 256, 0, stream>>>(s.partial, rows, layout, w, y, out_stride);
 }
-}  // namespace
 
-void RunHy4DeviceLinearTu(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
-                          Hy4LinearScratch s, bool exact, Hy4Stream stream) {
+void Linear(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
+            Hy4LinearScratch s, bool exact, bool paired, Hy4Stream stream) {
   if (!x || !y || rows <= 0 || rows > kMaxPrefillLaunchRows || w.in_dim <= 0 || w.in_dim > kVocab ||
       w.out_dim <= 0 || w.out_dim > kVocab || w.logical_out <= 0 || w.logical_out > w.out_dim ||
       stride < w.in_dim || out_stride < w.logical_out)
     throw std::invalid_argument("Hy4.1: invalid input, output or projection stride");
-  if (w.exl3_k) PackedLinear(w, x, rows, stride, y, out_stride, s, exact, stream);
+  if (w.exl3_k) PackedLinear(w, x, rows, stride, y, out_stride, s, exact, paired, stream);
   else DenseLinear(w, x, rows, stride, y, out_stride, s, exact, stream);
   HIP_OK(hipGetLastError());
+}
+}  // namespace
+
+void RunHy4DeviceLinearTu(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
+                          Hy4LinearScratch s, bool exact, Hy4Stream stream) {
+  Linear(w, x, rows, stride, y, out_stride, s, exact, false, stream);
+}
+
+void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, int stride, float* dst,
+                        int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p) {
+  if (!src || !dst || rows <= 0 || stride < w.in_dim || out_stride < w.logical_out)
+    throw std::invalid_argument("Hy4.1: invalid target projection");
+  const bool decode = !p.exact_mode && p.DecodeMath();
+  const bool wide = decode && rows >= kHy4WideGemv && Hy4CanPairDecode(w, scratch.xh_bytes, scratch.partial_bytes);
+  for (int first = 0; first < rows;) {
+    const bool pair = wide && rows - first >= kHy4WideGemv;
+    const int n = pair ? kHy4WideGemv : decode ? std::min(kVerifyRows, rows - first) : rows;
+    Linear(w, src + size_t(first) * stride, n, stride, dst + size_t(first) * out_stride, out_stride,
+           scratch, p.exact_mode, pair, p.stream);
+    first += n;
+  }
 }
 
 void RunHy4MRopeTu(float* data, int rows, int heads, int dim, int stride, const double* freq,
@@ -225,27 +262,33 @@ void RunHy4EngramMixTu(const Hy4DeviceEngram& w, const float* input, const Hy4Pa
 
 namespace {
 template <int Height>
-void RoutedProject(ExpertJob j, int capacity, Hy4Stream stream) {
+void RoutedProject(ExpertJob j, int capacity, int width, bool fuse, Hy4Stream stream) {
   constexpr bool packed = Height >= 32;
   const int blocks = j.routes * kLatentMoe / 1024;
   auto pack = j.kind == Projection::Down ? Hy4PackRoutesKernel<true, packed> : Hy4PackRoutesKernel<false, packed>;
-  pack<<<blocks, 256, 0, stream>>>(j);
+  if (!fuse || j.kind != Projection::Down) pack<<<blocks, 256, 0, stream>>>(j);
   if constexpr (Height == 0) {
     Hy4MoeExactGemvKernel<true, false><<<j.routes * (kLatentMoe / 256), 128, 0, stream>>>(j);
   } else {
     if constexpr (packed) {
       constexpr int columns = Height == kHy4PairRows ? 128 : 64;
       const dim3 grid(kLatentMoe / columns, capacity);
-      Hy4RouteProjectKernel<4, Height><<<grid, 128, 0, stream>>>(j);
-      Hy4RouteProjectKernel<5, Height><<<grid, 128, 0, stream>>>(j);
+      if (fuse && j.kind == Projection::Up) {
+        Hy4RouteProjectKernel<4, kHy4PairRows, true><<<grid, 128, 0, stream>>>(j);
+      } else {
+        if (!width || width == 4) Hy4RouteProjectKernel<4, Height><<<grid, 128, 0, stream>>>(j);
+        if (!width || width == 5) Hy4RouteProjectKernel<5, Height><<<grid, 128, 0, stream>>>(j);
+      }
     } else {
       const dim3 grid(kLatentMoe / 128, capacity);
-      Hy4MoeFastGemvKernel<4, Height><<<grid, 256, 0, stream>>>(j);
-      Hy4MoeFastGemvKernel<5, Height><<<grid, 256, 0, stream>>>(j);
+      if (!width || width == 4) Hy4MoeFastGemvKernel<4, Height><<<grid, 256, 0, stream>>>(j);
+      if (!width || width == 5) Hy4MoeFastGemvKernel<5, Height><<<grid, 256, 0, stream>>>(j);
     }
-    Hy4MoeExactGemvKernel<false, packed><<<dim3(kLatentMoe / 256, capacity), 128, 0, stream>>>(j);
+    if (!width) Hy4MoeExactGemvKernel<false, packed><<<dim3(kLatentMoe / 256, capacity), 128, 0, stream>>>(j);
   }
-  Hy4UnpackRoutesKernel<<<blocks, 256, 0, stream>>>(j);
+  if constexpr (Height == kHy4PairRows) {
+    if (!width) Hy4UnpackFallbackRoutesKernel<<<capacity, 128, 0, stream>>>(j);
+  } else Hy4UnpackRoutesKernel<<<blocks, 256, 0, stream>>>(j);
   HIP_OK(hipGetLastError());
 }
 
@@ -256,8 +299,8 @@ void Experts(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
   auto* ids = Hy4Ptr<int>(p, l.route_ids);
   int* order = nullptr;
   RouteTile* tiles = nullptr;
-  int capacity = 0;
-  if constexpr (Height != 0) {
+  int capacity = routes;
+  if constexpr (Height > 1) {
     const int active = std::min(routes, kExperts);
     capacity = active + (routes - active) / Height;
     if (routes * sizeof(int) + capacity * sizeof(RouteTile) > l.route_groups.bytes)
@@ -275,13 +318,21 @@ void Experts(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
   for (auto kind : {Projection::Gate, Projection::Up, Projection::Down}) {
     float* result = kind == Projection::Gate ? gate : kind == Projection::Up ? up : down;
     float* partial = kind == Projection::Down ? up : down;
-    // The FP32 result is dead until unpack. It has room for a bank-padded
-    // FP16 tile pitch even when the packed region fits only tight rows.
-    const int pitch = Height >= 32 ? Hy4ScratchPitch(routes, kLatentMoe / 16, 32, l.moe_down.bytes) : routes;
-    auto* packed = pitch == routes ? Hy4Ptr<uint16_t>(p, l.moe_packed) : reinterpret_cast<uint16_t*>(result);
+    // Only a separate unpack can reuse the result for padded input. Paired
+    // blocks write results while others still read the pack. Linear scratch
+    // is idle between reduce and expand, and disjoint from all MoE buffers.
+    constexpr bool paired = Height == kHy4PairRows;
+    const auto bytes = paired ? l.linear_partial.bytes : l.moe_down.bytes;
+    const int pitch = Height >= 32 ? Hy4ScratchPitch(routes, kLatentMoe / 16, 32, bytes) : routes;
+    auto* packed = Hy4Ptr<uint16_t>(p, l.moe_packed);
+    if (pitch != routes) packed = paired ? Hy4Ptr<uint16_t>(p, l.linear_partial) : reinterpret_cast<uint16_t*>(result);
+    // A mixed bank still needs the FP32 up matrix for the fallback kernel.
+    const bool fuse = paired && moe.uniform_k[int(Projection::Up)] == 4 && moe.uniform_k[int(Projection::Down)] &&
+                      uint64_t(pitch) * kLatentMoe * sizeof(uint16_t) <= l.moe_up.bytes;
+    if (fuse && kind == Projection::Down) packed = reinterpret_cast<uint16_t*>(up);
     ExpertJob j{moe.experts, ids, order, tiles, routes, pitch, kind, packed, partial, result,
                 latent, Hy4Stride(l.latent), gate, up};
-    RoutedProject<Height>(j, capacity, p.stream);
+    RoutedProject<Height>(j, capacity, moe.uniform_k[int(kind)], fuse, p.stream);
   }
   Hy4MoeLatentCombineKernel<<<dim3(kLatentMoe / 256, p.batch.rows), 256, 0, p.stream>>>(
       down, Hy4Ptr(p, l.route_weights), latent, Hy4Stride(l.latent));
@@ -296,7 +347,7 @@ void RunHy4LatentMoeTu(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
       moe.reduce.logical_out != kLatentMoe || moe.expand.in_dim != kLatentMoe)
     throw std::invalid_argument("Hy4.1: invalid latent MoE geometry");
   Project(p, moe.router, l.normalized, l.router_scores);
-  Hy4MoeGateSigmoidTop16Kernel<<<rows, 256, 0, p.stream>>>(Hy4Ptr(p, l.router_scores), moe.correction_bias,
+  Hy4MoeGateSigmoidTop16Kernel<<<rows, 32, 0, p.stream>>>(Hy4Ptr(p, l.router_scores), moe.correction_bias,
       Hy4Ptr<int>(p, l.route_ids), Hy4Ptr(p, l.route_weights));
   HIP_OK(hipGetLastError());
   Project(p, moe.reduce, l.normalized, l.latent);
