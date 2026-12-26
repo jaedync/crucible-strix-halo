@@ -374,7 +374,7 @@ inline void EnqueueForwardBody(
 
       // 5. Q + Rel clip + log-scale + rel_proj + sink_proj.
       const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
-      const int splits = !tree && !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
+      const int splits = !tree && !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0, verify != nullptr) : 0;
       // Zero-materialization GQA-shared flash attention skips the [R, q_heads, rel_ext]
       // bias table and shares each KV tile across all 3 query heads. Require >=64 tokens
       // on SWA / within-rel chunks so the 8-KV-head grid saturates all 40 CUs.

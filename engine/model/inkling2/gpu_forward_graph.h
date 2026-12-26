@@ -145,7 +145,7 @@ class Inkling2ForwardGraphs {
     k.kv_elem_bytes = int(KvElemBytes(st.kv_format));
     k.route = st.route;
     k.numerics_exact = crucible::NumericsExact();
-    k.kv_splits = k.numerics_exact ? 0 : SplitCount(ws, n_tokens, st.pos);
+    k.kv_splits = k.numerics_exact ? 0 : SplitCount(ws, n_tokens, st.pos, verify != nullptr);
     k.weights = addr(dw_);
     k.kv_base = addr(st.kv_arena.base);
     k.conv_base = addr(st.conv_arena.base);

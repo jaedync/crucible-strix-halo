@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -1743,7 +1744,63 @@ static void TestInkling2GatedPostConvParity() {
   std::puts("PASS: TestInkling2GatedPostConvParity (0-ULP stock/never, CPU parity, mixed batch/graph/verify)");
 }
 
+// Two KV heads expose a wrong head stride that a one-head kernel test cannot detect.
+static void TestGqa3SlotDispatch(bool exact) {
+  auto g = kInkling2Tiny;
+  g.head_dim = 128;
+  g.q_heads = 6;
+  g.d_rel = 16;
+  g.rel_extent = g.sliding_window = 32;
+  g.max_context = 4112;
+  const auto dw = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 2091));
+  Inkling2DeviceWorkspace ws(g, 256, 8);
+  const size_t gu = ws.expert_slots * 2 * g.moe_inter;
+  const int parts = VerifySlotSplits(g, gu * sizeof(float), 2, 4, 4096);
+  assert(parts >= 2);
+  const size_t tail = size_t(8 * g.q_heads * parts - 1) * kSplitPartStride;
+  assert(tail > size_t(8 * g.top_k * 2 * g.moe_inter));
+  std::vector<float> reference;
+  for (auto format : {KvFormat::kF32, KvFormat::kBf16}) {
+    Inkling2DeviceState a(g, 64, format), b(g, g.max_context, format);
+    Inkling2VerifyStaging va(g, 4, format), vb(g, 4, format);
+    // Seed the recent history with real projections after a zero prefix. Cross a ring wrap and the split boundary.
+    a.pos = 29;
+    b.pos = 4093;
+    const std::vector<Inkling2DeviceState*> slots{&a, &b};
+    for (int step = 0; step < 3; ++step) {
+      const auto logits = ForwardSlotBatchGpu(dw, {5 + step, 11 - step}, slots, ws, true);
+      if (format == KvFormat::kF32) reference.insert(reference.end(), logits.begin(), logits.end());
+      else AssertSameBits({reference.begin() + step * logits.size(), reference.begin() + (step + 1) * logits.size()},
+                          logits, "GQA-3 slot AR", step);
+    }
+    HIP_OK(hipMemset(ws.expert_gu + tail, 0xff, sizeof(float)));
+    const size_t beyond_rel = 8 * g.q_heads * g.d_rel;
+    HIP_OK(hipMemset(ws.bias_table + beyond_rel, 0xff, sizeof(float)));
+    const std::vector<int> tokens{3, 4, 5, 6, 7, 8, 9, 10};
+    ForwardVerifySlotBatchOnDevice(dw, tokens, slots, {&va, &vb}, 4, ws, true, nullptr);
+    std::vector<float> logits(size_t(8 * g.unpadded_vocab));
+    HIP_OK(hipMemcpy(logits.data(), ws.logits, logits.size() * sizeof(float), hipMemcpyDeviceToHost));
+    assert(std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); }));
+    float peak, bias;
+    HIP_OK(hipMemcpy(&peak, ws.expert_gu + tail, sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(&bias, ws.bias_table + beyond_rel, sizeof(float), hipMemcpyDeviceToHost));
+    assert(exact ? std::isnan(peak) && std::isfinite(bias) : std::isfinite(peak) && std::isnan(bias));
+    if (format == KvFormat::kF32) reference.insert(reference.end(), logits.begin(), logits.end());
+    else AssertSameBits({reference.end() - logits.size(), reference.end()}, logits, "GQA-3 slot verify", 0);
+    CommitVerifyPrefix(a, va, 2, nullptr);
+    CommitVerifyPrefix(b, vb, 3, nullptr);
+    HIP_OK(hipDeviceSynchronize());
+    assert(a.pos == 34 && b.pos == 4099);
+  }
+  std::printf("PASS: two KV heads, AR and staged verify across position 4096 (exact=%d)\n", int(exact));
+}
+
 int main() {
+  const bool original = crucible::NumericsExact();
+  for (bool exact : {!original, original}) {
+    if (setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1) != 0) throw std::runtime_error("set CRUCIBLE_EXACT");
+    TestGqa3SlotDispatch(exact);
+  }
   TestPackedKvParity();
   TestInkling2Rank2AblationParity();
   TestInkling2GatedPostConvParity();

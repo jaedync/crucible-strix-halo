@@ -178,6 +178,8 @@ static void TestRelOut() {
   auto* q_a = up(size_t(n) * heads * hd);
   auto* q_b = arena.UploadVector(std::vector<float>(size_t(n) * heads * hd));
   HIP_OK(hipMemcpy(q_b, q_a, size_t(n) * heads * hd * sizeof(float), hipMemcpyDeviceToDevice));
+  auto* slot_q = up(size_t(n) * heads * hd);
+  HIP_OK(hipMemcpy(slot_q, q_a, size_t(n) * heads * hd * sizeof(float), hipMemcpyDeviceToDevice));
   auto* rel_lin = up(size_t(n) * heads * dr);
   auto* q_in = up(size_t(n) * hidden);
   auto* q_clip = up(size_t(heads) * hd);
@@ -204,6 +206,21 @@ static void TestRelOut() {
   HIP_OK(hipMemcpy(sa.data(), sinks_a, sa.size() * 4, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(sb.data(), sinks_b, sb.size() * 4, hipMemcpyDeviceToHost));
   Require(qa == qb && sa == sb, "rel_out mode keeps q and sinks");
+  SlotBatchMeta8 meta{};
+  meta.pos[0] = pos0;
+  HIP_OK(hipMemset(bias, 0xff, h_bias.size() * sizeof(float)));
+  InklingQRelClipVerifySlotsKernel<<<dim3(heads, n), 256>>>(slot_q, rel_lin, q_in, q_clip, rel_clip,
+      proj, sink_proj, meta, 1, n, heads, hd, dr, ext, hidden, true, 2.0f, 1.5f, 8192.0f, 0.1f, false,
+      bias, sinks_b, true);
+  HIP_OK(hipGetLastError());
+  std::vector<float> compact(h_bias.size());
+  HIP_OK(hipMemcpy(compact.data(), bias, compact.size() * sizeof(float), hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(qb.data(), slot_q, qb.size() * sizeof(float), hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(sb.data(), sinks_b, sb.size() * sizeof(float), hipMemcpyDeviceToHost));
+  Require(qa == qb && sa == sb, "slot clip keeps q and sinks");
+  Require(std::equal(h_rel.begin(), h_rel.end(), compact.begin()), "slot clip scales compact rel vectors");
+  Require(std::all_of(compact.begin() + h_rel.size(), compact.end(), [](float x) { return std::isnan(x); }),
+          "slot clip must not write the expanded bias table");
   float worst = 0;
   for (int i = 0; i < n * heads; ++i)
     for (int d = 0; d < ext; ++d) {

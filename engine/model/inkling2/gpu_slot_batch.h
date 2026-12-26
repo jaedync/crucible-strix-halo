@@ -9,11 +9,11 @@
 //   bulk == serial bytes). Grouped MoE reads each expert once for the batch.
 // - Per-slot launches: K/V short conv, Q/rel clip, attention and the two
 //   residual short convs read the slot's own conv rings, KV cache and
-//   position. They run as one-row launches on the slot's row, so they are
-//   the same launches as a B = 1 decode.
+//   position. GQA-3 shares each KV load across three sibling query heads.
 #pragma once
 
 #include "gpu_forward_graph.h"
+#include "gpu_slot_attention.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -278,6 +278,14 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
             slot_meta, positions, n, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
             lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
             ws.bias_table, ws.sinks);
+        if constexpr (std::is_same_v<Kv, uint16_t>) {
+          if (n > 1 && !crucible::NumericsExact() && Gqa3FlashShape(g)) {
+            LaunchGatedSlotsGqa3(ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
+                                 slot_meta, positions, n, g.kv_heads, rel_ext, g.sliding_window,
+                                 lw.is_full, ws.attn_gated, stream);
+            return;
+          }
+        }
         if (g.head_dim == 128) {
           InklingAttnGatedSlotsKernel<true, Kv><<<dim3(g.q_heads, n), 256, 0, stream>>>(
               ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
@@ -664,8 +672,11 @@ inline void ForwardVerifySlotBatchOnDevice(
   const bool exact = crucible::NumericsExact();
   const size_t tok_vec_bytes = CheckedMul3(size_t(n), size_t(d), sizeof(float));
   const size_t final_smem = CheckedMulBytes(size_t(d), sizeof(float));
-  const size_t gu_bytes = CheckedMul4(size_t(ws.max_tokens), size_t(ws.geom.top_k),
-                                      size_t(2 * g.moe_inter), sizeof(float));
+  const size_t gu_bytes = CheckedMul3(ws.expert_slots, size_t(2 * g.moe_inter), sizeof(float));
+  const bool slot_flash = !exact && bf16_act_rounding && Gqa3FlashShape(g) && kv_rows <= kSplitVerifyMaxRows;
+  int max_pos = 0;
+  for (const auto* slot : slots) max_pos = std::max(max_pos, slot->pos);
+  const int full_splits = slot_flash ? VerifySlotSplits(g, gu_bytes, n_slots, kv_rows, max_pos) : 0;
 
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n) * sizeof(int), hipMemcpyHostToDevice, stream));
   if (dw.quant_embed) {
@@ -815,13 +826,19 @@ inline void ForwardVerifySlotBatchOnDevice(
           conv_k_ptrs, conv_v_ptrs, kv_k_dsts, kv_v_dsts, stage_conv_k, stage_conv_v,
           slot_meta, n_slots, kv_rows, g.kv_heads, g.head_dim, d, g.sconv_kernel,
           lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
+      const bool flash = slot_flash && rel_ext >= g.d_rel;
       InklingQRelClipVerifySlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
           ws.q_lin, ws.rel_lin, ws.q_in,
           lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
           slot_meta, n_slots, kv_rows, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
           lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          ws.bias_table, ws.sinks);
-      if (!exact && g.head_dim == 128 && kv_rows <= 16) {
+          ws.bias_table, ws.sinks, flash);
+      if (flash) {
+        LaunchVerifySlotsFlash(ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
+                               ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, slot_meta, n_slots,
+                               kv_rows, g.kv_heads, rel_ext, g.sliding_window, lw.is_full,
+                               lw.is_full ? full_splits : 0, ws.expert_gu, ws.attn_gated, stream);
+      } else if (!exact && g.head_dim == 128 && kv_rows <= 16) {
         InklingAttnVerifySlotsWmmaKernel<Kv><<<dim3(g.q_heads, n_slots), 128, 0, stream>>>(
             ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
             ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,

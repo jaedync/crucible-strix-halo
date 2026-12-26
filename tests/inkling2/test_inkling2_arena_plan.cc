@@ -280,26 +280,51 @@ static void TestVerifyPrefix() {
 
 static void TestSplitVerifyShape() {
   const auto& g = kInkling2Mini;
+  static_assert(kSplitStartVerify == 4096 && kSplitStart == 65536);
   assert(AttentionSplits(g, 0, 1, 131071) == 0);
   assert(AttentionSplits(g, -1, 1, 131071) == 0);
+  assert(AttentionSplits(g, 2048, 9, 131071) == 0);
+  assert(AttentionSplits(kInkling2Tiny, 2048, 4, 131071) == 0);
   for (int capacity : {17, 32, 64, 128, 256, 512, 2048}) {
-    assert(AttentionSplits(g, capacity, 1, 32767) == 0);
-    assert(AttentionSplits(g, capacity, 1, 131071) > 0);
-    for (int pos = kSplitStart - 16; pos <= kSplitStart + 8; ++pos) {
-      for (int requested = 1; requested <= 8; ++requested) {
-        const int n = SplitVerifyRows(pos, requested);
-        assert(n > 0 && n <= requested);
-        const int splits = AttentionSplits(g, capacity, n, pos);
-        for (int row = 0; row < n; ++row) {
-          assert(splits == AttentionSplits(g, capacity, 1, pos + row));
-          assert((splits != 0) == (pos + row + 1 >= kSplitStart));
+    for (int n = 1; n <= kSplitVerifyMaxRows; ++n) {
+      const int start = n == 1 ? kSplitStart : kSplitStartVerify;
+      assert(AttentionSplits(g, capacity, n, start - 2) == 0);
+      const int splits = AttentionSplits(g, capacity, n, start - 1);
+      assert(splits >= 2 && splits <= kMaxSplits);
+      assert(AttentionSplits(g, capacity, n, 32767) == (n == 1 ? 0 : splits));
+      assert(splits == AttentionSplits(g, capacity, 1, 131071));
+      assert(size_t(n) * g.q_heads * splits * kSplitPartStride <=
+             size_t(capacity) * g.top_k * 2 * g.moe_inter);
+      assert(SplitVerifyRows(kSplitStartVerify - 2, n) == 1);
+      assert(SplitVerifyRows(kSplitStartVerify - 1, n) == n);
+      assert(SplitVerifyRows(kSplitStart - 2, n) == n);
+    }
+  }
+}
+
+static void TestVerifySlotSplits() {
+  const auto& g = kInkling2Mini;
+  constexpr size_t unlimited = std::numeric_limits<size_t>::max();
+  assert(VerifySlotSplits(g, unlimited, 4, 8, 4095) == 0);
+  assert(VerifySlotSplits(g, unlimited, 4, 8, 4096) == kMaxSplits);
+  assert(VerifySlotSplits(g, unlimited, 4, 9, 65536) == 0);
+  assert(VerifySlotSplits(g, unlimited, 0, 8, 65536) == 0);
+  assert(VerifySlotSplits(kInkling2Tiny, unlimited, 4, 8, 65536) == 0);
+  for (int b = 2; b <= 8; ++b) {
+    for (int rows = 2; rows <= 8; ++rows) {
+      const size_t stride = size_t(b * rows) * g.q_heads * 132 * sizeof(float);
+      for (int s = 1; s <= kMaxSplits + 1; ++s) {
+        for (size_t bytes : {s * stride - 1, s * stride}) {
+          const int actual = VerifySlotSplits(g, bytes, b, rows, 65536);
+          const int fit = std::min(kMaxSplits, int(bytes / stride));
+          assert(actual == (fit < 2 ? 0 : fit));
+          assert(stride * actual <= bytes);
         }
-        assert(size_t(n) * g.q_heads * splits * kSplitPartStride <=
-               size_t(capacity) * g.top_k * 2 * g.moe_inter);
       }
     }
   }
 }
+
 static void TestGateScratchAlignment() {
   for (auto g : {kInkling2Mini, kInkling2Tiny}) {
     for (int rank : {1, 2, 3, 4, 8, 63, 64, 65}) {
@@ -426,6 +451,7 @@ int main() {
   TestAttentionStorage();
   TestExpertGroupBounds();
   TestSplitVerifyShape();
+  TestVerifySlotSplits();
   TestGateScratchAlignment();
   TestPrepStorage();
   TestVerifyPrefix<float>();
