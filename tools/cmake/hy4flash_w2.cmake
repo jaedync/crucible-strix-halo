@@ -52,11 +52,11 @@ function(hy4flash_gpu_test unit dependency)
   add_custom_command(OUTPUT "${bin}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
     COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-      "${obj}" "${dependency}" "${HY4FLASH_TEST_LINEAR_OBJ}" ${CRUCIBLE_LINK_RPATH} -pthread -o "${bin}"
-    DEPENDS "${obj}" "${dependency}" "${HY4FLASH_TEST_LINEAR_OBJ}"
+      "${obj}" "${dependency}" "${HY4FLASH_TEST_LINEAR_OBJ}" ${ARGN} ${CRUCIBLE_LINK_RPATH} -pthread -o "${bin}"
+    DEPENDS "${obj}" "${dependency}" "${HY4FLASH_TEST_LINEAR_OBJ}" ${ARGN}
     VERBATIM)
   add_custom_target(${test} DEPENDS "${bin}")
 endfunction()
 hy4flash_gpu_test(dfly2 "${HY4FLASH_DFLY2_KERNELS_TU_OBJ}")
 hy4flash_gpu_test(vision "${HY4FLASH_VISION_KERNELS_TU_OBJ}")
-hy4flash_gpu_test(unified_kv "${HY4FLASH_DFLY2_KERNELS_TU_OBJ}")
+hy4flash_gpu_test(unified_kv "${HY4FLASH_DFLY2_KERNELS_TU_OBJ}" "${HEAD_SCREEN_TU_OBJ}")

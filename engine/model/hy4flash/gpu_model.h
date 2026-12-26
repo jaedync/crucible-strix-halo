@@ -19,14 +19,16 @@
 
 namespace crucible::hy4flash {
 
+namespace {
 // The server passes interleaved RGB bytes. Convert directly in the vision
 // arena before the first layer reuses the staging range for hidden rows.
-__global__ void Hy4NormalizeRgbKernel(const uint8_t* rgb, int pixels, uint16_t* planar) {
+static __global__ void Hy4NormalizeRgbKernel(const uint8_t* rgb, int pixels, uint16_t* planar) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= 3 * pixels) return;
   const float unit = float(rgb[i]) * (1.f / 255.f);
   planar[(i % 3) * pixels + i / 3] = __half_as_ushort(__float2half_rn((unit - 0.5f) * 2.f));
 }
+}  // namespace
 
 struct Hy4Input {
   int physical;

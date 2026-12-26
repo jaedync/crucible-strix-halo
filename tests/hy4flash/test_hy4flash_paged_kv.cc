@@ -489,6 +489,7 @@ struct SequenceTarget {
   State a, b;
   Ids commits, image_offsets;
   bool sampled = false;
+  int expected_screen = 0;
   explicit SequenceTarget(HostStorage& device) : a(device, 0), b(device, 1) {}
   State& Slot(int index) { return index ? b : a; }
   int Stream() const { return 0; }
@@ -499,7 +500,7 @@ struct SequenceTarget {
     return ids;
   }
   std::vector<float> Forward(std::span<const Input> batch, crucible::engram::PassKind kind, bool score, int top) {
-    CHECK(top == 0);
+    CHECK(top == (score && kind != crucible::engram::PassKind::kVerify ? expected_screen : 0));
     std::vector<float> values;
     for (const auto& in : batch) {
       const auto& slot = Slot(in.physical);
@@ -532,8 +533,84 @@ struct SequenceTarget {
   }
 };
 
+struct ScreenGrammar : crucible::GrammarState {
+  bool Accept(int) override { return true; }
+  void Rollback(int) override {}
+  void FillMask(std::span<uint32_t> mask) override { std::ranges::fill(mask, UINT32_MAX); }
+  bool Terminated() const override { return false; }
+};
+
+void TestScreenPolicy() {
+  f::Options options;
+  options.numerics.head_screen = true;
+  crucible::ffi::OpenRequest req;
+  req.ids = {4};
+  const auto blocks = [&] {
+    return f::Turn(1, 1, 0, 128, req, false, {}).Screen(options, 6, 1);
+  };
+  CHECK(blocks() == 32);  // Default greedy has no top-k filter.
+  req.top_k = 40;
+  CHECK(blocks() == 32);
+  req.spec = 7;
+  CHECK(blocks() == 32);  // Ordinary target pass with a drafter available.
+  req.temperature = .7;
+  req.top_k = 20;
+  CHECK(blocks() == 64);
+  req.top_k = 0;
+  CHECK(blocks() == 0);
+  req.top_k = 20;
+  req.top_logprobs = 1;
+  CHECK(blocks() == 0);
+  req.top_logprobs = 0;
+  req.presence_penalty = .1;
+  CHECK(blocks() == 0);
+  req.presence_penalty = 0;
+  f::Turn turn(1, 1, 0, 128, req, false, {});
+  turn.grammar = std::make_shared<crucible::Constraint>(std::make_unique<ScreenGrammar>(), hy::kVocab, f::kEos, false);
+  CHECK(turn.Screen(options, 6, 1) == 0);
+  options.numerics.exact_mode = true;
+  CHECK(blocks() == 0);
+  options.numerics = {};
+  CHECK(blocks() == 0);
+}
+
+// Each anchor fits in the last row of its page. The drafts need two
+// additional pages, but the initial segment has only one free page.
+void TestDraftGrowth(bool allow_growth) {
+  auto config = f::ParseFlags({"test", {"--streams", "2", "--ctx", "192", "--prefill", "128"}});
+  config.numerics.head_screen = false;
+  auto options = Options();
+  options.max_segments = allow_growth ? 2 : 1;
+  auto storage = std::make_unique<HostStorage>(options);
+  auto& pages = *storage;
+  auto compute = std::make_unique<SequenceTarget>(pages);
+  auto& target = *compute;
+  std::vector<float> last;
+  f::RuntimeSession<SequenceTarget> session(config, f::ModelInfo(config, false, true), config.session,
+      std::move(compute), std::move(storage), options, {}, last, 6);
+  for (int id : {1, 2}) {
+    crucible::ffi::OpenRequest r;
+    r.ids.assign(64 * id - 1, id);
+    r.max_tokens = 10;
+    r.spec = 7;
+    r.cache_control = "bypass";
+    size_t cursor = 0;
+    CHECK(session.Open(id, r).size() == 1);
+    CHECK(session.Chunk(id, cursor).at(0).token == id + 1);
+  }
+  CHECK(!pages.HasSegment(1));
+  const auto events = session.VerifyStep({1, 2});
+  CHECK(pages.HasSegment(1) == allow_growth);
+  CHECK(target.commits == Ids({8, allow_growth ? 3 : 1}));
+  CHECK(std::ranges::all_of(events, [](const auto& e) { return e.kind == CRUCIBLE_EVENT_TOKEN; }));
+  session.Close(1);
+  session.Close(2);
+  session.Settle();
+}
+
 void TestSession() {
   auto config = f::ParseFlags({"test", {"--streams", "2", "--ctx", "128", "--prefill", "3"}});
+  config.numerics = {.exact_mode = false, .head_screen = true, .draft_confidence = true, .mid_prompt_checkpoints = true};
   auto options = Options();
   auto storage = std::make_unique<HostStorage>(options);
   auto compute = std::make_unique<SequenceTarget>(*storage);
@@ -599,6 +676,18 @@ void TestSession() {
   CHECK(session.Open(14, req).at(0).cached_tokens == 0);
   session.Close(14);
 
+  // The prefill uses the shortlist. The very next call verifies all eight rows
+  // against the full vocabulary, despite an identical sampling configuration.
+  target.expected_screen = 32;
+  crucible::ffi::OpenRequest greedy;
+  greedy.ids = {5, 6};
+  greedy.max_tokens = 9;
+  greedy.spec = 7;
+  CHECK(session.Open(16, greedy).size() == 1);
+  CHECK(session.Chunk(16, cursor).at(0).token == 7);
+  CHECK(session.SpecStep(16).back().draft_accepted == 7);
+  target.expected_screen = 0;
+
   // A mismatch consumes one target draw, not the whole speculative block.
   // Vary the request length so that verification also ends on a clipped chain.
   target.sampled = true;
@@ -640,6 +729,9 @@ void TestSession() {
 }  // namespace
 
 int main() try {
+  TestScreenPolicy();
+  TestDraftGrowth(false);
+  TestDraftGrowth(true);
   TestSession();
   TestPlanes();
   TestCheckpoints();

@@ -334,9 +334,11 @@ struct Turn {
   const sampling::Options& Active() const { return req.phases.Active(base, phase.phase); }
   int Screen(const Options& opts, int k, int rows) const {
     const auto& o = Active();
-    return h::ScreenBlocks({.top_k = o.top_k, .rows = rows, .head_k = k,
+    // Greedy selection needs one winner even when the sampler has no top-k
+    // filter. Only the draft head applies LC. Decode bypasses screening on verify.
+    return h::ScreenBlocks({.top_k = o.temperature == 0 ? 1 : o.top_k, .rows = rows, .head_k = k,
         .enabled = opts.numerics.head_screen && !o.Penalized(), .exact_mode = opts.numerics.exact_mode,
-        .grammar = bool(grammar), .logprobs = req.top_logprobs > 0, .logit_correction = req.spec > 0});
+        .grammar = bool(grammar), .logprobs = req.top_logprobs > 0, .logit_correction = false});
   }
   int Draw(std::span<const float> logits) const {
     const auto& o = Active();
@@ -579,7 +581,7 @@ class RuntimeSession final : public Hy4Session {
 
   // Preempt only while every slot is still at its committed boundary. A draft
   // never takes the page needed by another slot's mandatory anchor.
-  uint64_t Reserve(std::vector<uint64_t>& ids, Events& events) {
+  uint64_t Reserve(std::vector<uint64_t>& ids, bool spec, Events& events) {
     auto order = ids;
     std::ranges::sort(order, {}, [&](uint64_t id) { return kv_.SequenceAdmitOrder(Find(id).slot_generation); });
     uint32_t reserved = 0;
@@ -594,6 +596,17 @@ class RuntimeSession final : public Hy4Session {
       if (!kv_.MakeTailPrivate(t.physical, seq)) throw std::logic_error("Hy4.1: cannot privatize the active tail");
     }
     std::erase_if(ids, [&](auto id) { return !turns_.contains(id); });
+    if (spec) {
+      uint32_t desired = 0;
+      for (auto id : ids) {
+        const auto& t = Find(id);
+        if (!t.limited) desired += kv_.PagesNeededToAppend(t.slot_generation, 1 + DraftLimit(t));
+      }
+      // Try growth without preempting for optional drafts. The clamp below
+      // still protects the reserved anchors if the controller refuses growth.
+      if (desired > reserved && desired > kv_.AllocatableAndEvictablePages())
+        kv_.TryExpandForSpeculativePages(desired);
+    }
     const uint64_t available = kv_.AllocatableAndEvictablePages();
     return available > reserved ? available - reserved : 0;
   }
@@ -603,10 +616,12 @@ class RuntimeSession final : public Hy4Session {
     std::vector<h::Hy4Axes> axes;
     size_t offset = 0;
   };
+  static int DraftLimit(const Turn& t) {
+    return t.limited ? 0 : std::min(t.req.spec, t.req.max_tokens - t.generated - 1);
+  }
   Chain Propose(Turn& t, bool spec, uint64_t& extra) {
     Chain c;
-    const int remaining = t.req.max_tokens - t.generated;
-    const int requested = spec && !t.limited ? std::min(t.req.spec, remaining - 1) : 0;
+    const int requested = spec ? DraftLimit(t) : 0;
     const int limit = kv_.ClampSpeculativeDraftsToCapacity(t.slot_generation, requested, extra);
     if (limit > 0) {
       c.tokens = model_->Propose(t.physical, t.anchor, limit);
@@ -650,7 +665,7 @@ class RuntimeSession final : public Hy4Session {
     for (auto id : ids) if (Find(id).anchor < 0) RefuseOpen(kCaps.request.label, "finish the prompt before decode");
     return Mutate([&] {
       Events events;
-      auto extra = Reserve(ids, events);
+      auto extra = Reserve(ids, spec, events);
       if (ids.empty()) return events;
       const auto begin = SteadyNowSeconds();
       std::vector<Chain> chains;

@@ -1,4 +1,5 @@
 // Exercise the production segment tables and rollback TU without a target model.
+#include "../../engine/exl3/host_exl3.h"
 #include "../../engine/ffi/hy4flash_gpu_paged_storage.h"
 #include "../../engine/model/hy4flash/gpu_state.h"
 
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -276,10 +278,64 @@ void TestRestore(Fixture& f) {
   m.ReleaseSequence(1, 2, false);
   m.Pool().CheckInvariants();
 }
+// Only the last vocabulary block has nonzero output scales. Its reference
+// logits plus 943 zero blocks give the exact full-head argmax without decoding
+// 16 copies of 279 MB on the CPU. Use the real 3072 x 120832 front layout.
+void TestHeadScreen() {
+  using namespace crucible::exl3_host;
+  constexpr int width = 128, first = hy::kVocab - width, k = 6;
+  constexpr int rows = hy::kMaxBatchSlots;
+  hy::Hy4StreamOwner owner;
+  const auto stream = owner.value;
+  auto head = hy::Hy4Exl3Shape(hy::kHidden, hy::kVocab, k);
+  std::mt19937 rng(120832);
+  const size_t bytes = size_t(hy::kHidden) * hy::kVocab * k / 8;
+  hy::Hy4Buffer tiles(bytes), scales((hy::kHidden + hy::kVocab) * sizeof(uint16_t));
+  HIP_OK(hipMemsetAsync(tiles.At(), 0, bytes, stream));
+  std::vector<uint16_t> gains(hy::kHidden + hy::kVocab, 0);
+  std::fill_n(gains.begin(), hy::kHidden, F32ToHalfBits(1.f));
+  std::fill_n(gains.end() - width, width, F32ToHalfBits(1.f / 64));
+  Upload(scales.At(), gains.data(), gains.size() * sizeof(uint16_t), stream);
+  head.in_scale = scales.At<uint16_t>();
+  head.out_scale = head.in_scale + hy::kHidden;
+  head.tiles = tiles.At<uint32_t>();
+  const size_t words = size_t(hy::kHidden) * width * k / 32;
+  std::vector<uint32_t> raw(words), engine(words), front(words);
+  for (auto& word : raw) word = rng();
+  const auto* src = reinterpret_cast<const uint8_t*>(raw.data());
+  RepackTrellisToCrucible(src, hy::kHidden, width, k, engine.data());
+  RepackTrellisToFront(src, hy::kHidden, width, k, 1, front.data());
+  const size_t strip = crucible::kFrontTiles * crucible::kFrontCols * crucible::TileDwords(k) * sizeof(uint32_t);
+  const size_t pitch = strip * (hy::kVocab / width);
+  HIP_OK(hipMemcpy2DAsync(tiles.At(pitch - strip), pitch, front.data(), strip, strip, words * 4 / strip,
+                           hipMemcpyHostToDevice, stream));
+  hy::Hy4Screen screen(crucible::HeadScreenTotalBytes(hy::kHidden, hy::kVocab), head, stream);
+  hy::Hy4Buffer xh(rows * hy::kHidden * sizeof(uint16_t));
+  std::vector<float> input(rows * hy::kHidden), reference(width);
+  for (auto& x : input) x = (int(rng() % 129) - 64) / 64.f;
+  Upload(screen.saved, input.data(), input.size() * sizeof(float), stream);
+  for (int count : {1, rows}) {
+    const int top = count == 1 ? crucible::kHeadScreenTopBGreedy : crucible::kHeadScreenTopBSampled;
+    screen.Score(head, xh.At<uint16_t>(), count, top, stream);
+    std::vector<float> logits(count * hy::kVocab);
+    screen.Read(logits, count, top, stream);
+    for (int r = 0; r < count; ++r) {
+      HostMul1MatVec(engine.data(), gains.data(), gains.data() + hy::kHidden + first, nullptr,
+                     input.data() + r * hy::kHidden, hy::kHidden, width, k, reference.data());
+      const auto winner = std::ranges::max_element(reference);
+      const auto row = std::span(logits).subspan(r * hy::kVocab, hy::kVocab);
+      CHECK(*winner > 0 && std::ranges::max_element(row) - row.begin() == first + (winner - reference.begin()));
+      CHECK(std::ranges::count_if(row, [](float x) { return std::isfinite(x); }) == top * width);
+    }
+  }
+  std::puts("Hy4Screen K6: 17/17 full-head argmax matches at 32 and 64 blocks");
+}
+
 }  // namespace
 
 int main() try {
   const bool exact = crucible::NumericsExact();
+  if (crucible::HeadScreenFromEnv()) TestHeadScreen();
   Scratch scratch;
   for (auto tier : {hy::Hy4KvTier::kBf16, hy::Hy4KvTier::kFp8Latent, hy::Hy4KvTier::kQ8Latent}) {
     if (exact && tier != hy::Hy4KvTier::kBf16) continue;
