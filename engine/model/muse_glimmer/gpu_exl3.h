@@ -9,6 +9,7 @@
 //     WHT-128 + coalesced b128/b64 kCacheSlcDlc FrontTile streaming + atomic last-split WHT-128 out.
 //   - Fast FrontWmmaSplit (!NumericsExact, K in {3,35,4,5,6}, R = 5..32): shared-input packed WHT-128
 //     + coalesced FrontTile 8-wave Split-K WMMA (0 K-loop barriers, saturates 40 CUs on R=16/32!).
+//   - FrontWmmaSplitPair: two K halves for 33..64 rows when the packed splits fit.
 //   - Fast FrontWmmaWide (!NumericsExact, K in {3,35,4,5,6}, R = 33..191): packed WHT-128 + 4-wave
 //     NB=2 PrefillWideBody with fused WHT-128 output epilogue (low VGPR, 2x A reuse).
 //   - Fast Expand + TileProduct (!NumericsExact, K in {3,35,4,5,6}, R >= 192): Expand-once to FP16 +
@@ -27,6 +28,7 @@
 #include "dflash_geometry.h"
 #include "gpu_arena.h"
 #include "gpu_exl3_panel.h"
+#include "verify_plan.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -392,6 +394,99 @@ __global__ void __launch_bounds__(256) MuseFrontDecodeKernel(
   }
 }
 
+// The last group reduces in split order, independent of which group finished first.
+template <int RM, bool RoundBf16Out>
+__device__ __forceinline__ void MuseFinishFrontSplit(
+    const MuseExl3Job& p, int blocks, int gblk, int oc0, const __half* sv_h,
+    int rows, int splits, int split_id, const crucible::GemmF8* acc, float* partial, unsigned* done) {
+  __shared__ int last;
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const size_t total_o = size_t(blocks) * 128u;
+  float* p_split = partial + size_t(split_id) * size_t(rows) * total_o +
+                   size_t(gblk) * 128u + size_t(wave) * 16u + size_t(lane & 15);
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int row = r * 16 + 2 * z + (lane >> 4);
+      if (row < rows) p_split[size_t(row) * total_o] = acc[r][z];
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned* dc = done + gblk;
+    last = (__hip_atomic_fetch_add(dc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == unsigned(splits - 1));
+    if (last) __hip_atomic_store(dc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
+  __syncthreads();
+  if (last) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    const size_t gcol = size_t(gblk) * 128u + size_t(lane * 4);
+    for (int r = wave; r < rows; r += 8) {
+      float sum[4] = {};
+      for (int si = 0; si < splits; ++si) {
+        const float* sp = partial + (size_t(si) * size_t(rows) + size_t(r)) * total_o + gcol;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[j] += sp[j];
+      }
+      float v[4];
+      crucible::LinOutLaneAt(sum, sv_h, v, lane);
+      float* out = p.output + size_t(r) * p.out_stride + oc0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) out[j] = RoundBf16Out ? DFlashRoundBf16(v[j]) : v[j];
+    }
+  }
+}
+
+// Start at the first physical split of a contiguous K half. The stride
+// between chunks still includes all physical splits of the packed matrix.
+struct MuseFrontHalfColumns {
+  int base;
+  static constexpr int column_step = crucible::kFrontTiles;
+  int extent;
+  crucible::PrefillTileWalk walk;
+
+  __device__ int Extent(int) const { return extent; }
+  __device__ int Offset(int) {
+    walk.Next();
+    return walk.base;
+  }
+};
+
+// Eight waves cover 128 columns. Each pair of groups reads a strip once
+// across all 64 rows without staging another copy of the packed weights.
+template <int K, bool RoundBf16Out>
+__global__ void __launch_bounds__(256) MuseFrontWmmaSplitPairKernel(
+    const MuseExl3Batch batch, int rows, const __half* __restrict__ xh,
+    float* __restrict__ partial, unsigned* __restrict__ done) {
+  __shared__ __align__(16) uint32_t stage[8 * crucible::kGemmWaveWords];
+  const int part = int(blockIdx.x) & 1;
+  const int gblk = int(blockIdx.x) >> 1;
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < kMaxBatchJobs; ++i) {
+    if (i < batch.count && gblk >= batch.jobs[i].first_blk) index = i;
+  }
+  const auto& p = batch.jobs[index];
+  const int blk = gblk - p.first_blk;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int col = blk * 8 + wave;
+  const int first = part * (p.front_s / 2);
+  const int base = (first * (p.out_dim / 16) + col) * crucible::kFrontTiles;
+  const size_t job_size = size_t(rows) * batch.in_dim;
+  const auto* x = xh + index * job_size + part * (job_size / 2);
+  crucible::Exl3GemmJob job{p.tiles, x, nullptr, nullptr, batch.in_dim, p.out_dim, rows, 1, K, rows, p.front_s};
+  const MuseFrontHalfColumns columns{base, (job.I / 16) * (job.O / 16) - base, crucible::PrefillTileWalk(job)};
+  job.I /= 2;
+  crucible::GemmF8 acc[4];
+  crucible::PrefillWideBody<K, 4, 1, true, false, false>(job, {0, 0, 0, blk * 8}, stage, acc, columns);
+  const int oc0 = blk * 128 + (threadIdx.x & 31) * 4;
+  __half sv_h[4];
+  crucible::LinScaleLane(p.svh, oc0, sv_h);
+  MuseFinishFrontSplit<4, RoundBf16Out>(p, batch.blocks, gblk, oc0, sv_h, rows, 2, part, acc, partial, done);
+}
+
 // ---- Fast Split-K FrontTile WMMA (K in {3,35,4,5,6}, RM = 1 for R=5..16, RM = 2 for R=17..32) --
 // 8 waves = 128 output cols, coalesced FrontTile b128/b64 kCacheSlcDlc loads, packed [I/16][R][16] x,
 // ZERO __syncthreads() in K-loop, direct LDS WHT-128 epilogue when S==1 or atomic Split-K reduce when S>1.
@@ -412,7 +507,6 @@ __global__ void __launch_bounds__(256) MuseFrontWmmaSplitKernel(
     float out_stage[16][kPad];
   };
   __shared__ __align__(16) Smem smem;
-  __shared__ int last;
 
   const int lane = threadIdx.x & 31;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
@@ -516,48 +610,12 @@ __global__ void __launch_bounds__(256) MuseFrontWmmaSplitKernel(
     return;
   }
 
-  // S > 1 Split-K path: store partials and reduce deterministically in split order on last split.
-  const size_t total_o = size_t(batch.blocks) * 128u;
-  float* p_split = partial + size_t(split_id) * size_t(rows) * total_o +
-                   size_t(gblk) * 128u + size_t(wave) * 16u + size_t(lane & 15);
-#pragma unroll
-  for (int r = 0; r < RM; ++r) {
-#pragma unroll
-    for (int z = 0; z < 8; ++z) {
-      const int row = r * 16 + 2 * z + (lane >> 4);
-      if (row < rows) p_split[size_t(row) * total_o] = acc[r][z];
-    }
-  }
-  __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    unsigned* dc = done + gblk;
-    last = (__hip_atomic_fetch_add(dc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == unsigned(splits - 1));
-    if (last) __hip_atomic_store(dc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  }
-  __syncthreads();
-  if (last) {
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    const size_t gcol = size_t(gblk) * 128u + size_t(lane * 4);
-    for (int r = wave; r < rows; r += 8) {
-      float sum[4] = {};
-      for (int si = 0; si < splits; ++si) {
-        const float* sp = partial + (size_t(si) * size_t(rows) + size_t(r)) * total_o + gcol;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) sum[j] += sp[j];
-      }
-      float v[4];
-      crucible::LinOutLaneAt(sum, sv_h, v, lane);
-      float* out = p.output + size_t(r) * p.out_stride + oc0;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) out[j] = RoundBf16Out ? DFlashRoundBf16(v[j]) : v[j];
-    }
-  }
+  MuseFinishFrontSplit<RM, RoundBf16Out>(p, batch.blocks, gblk, oc0, sv_h, rows, splits, split_id, acc, partial, done);
 }
 
 // ---- Fast Mid-Batch NB=2 FrontTile WMMA (K in {3,35,4,5,6}, RM = 2 or 4, R in [33..191]) ------
 // 4 waves = 128 threads, NB = 2 column tiles per wave (128 output cols), 8.4 KB LDS, fused WHT-128 out.
-// Grid: dim3(batch.blocks, ceil(rows / (RM * 16))), Block: 128.
+// Flatten two RM=4 tiles into x. Other shapes use a 2D grid.
 template <int K, int RM, bool RoundBf16Out = false>
 __global__ void __launch_bounds__(128) MuseFrontWmmaWideKernel(
     const MuseExl3Batch batch, int rows, const __half* __restrict__ xh_base) {
@@ -567,14 +625,19 @@ __global__ void __launch_bounds__(128) MuseFrontWmmaWideKernel(
   constexpr int kPad = 132;
   __shared__ __align__(16) float stage[16 * kPad];
 
+  // Adjacent groups share a weight strip for the two 64-row tree tiles.
+  // PrefillWideBody uses cacheable weight loads (aux=0), unlike FrontDecode.
+  const bool paired = RM == 4 && rows > 64 && rows <= 128;
+  const int gblk = paired ? int(blockIdx.x) >> 1 : int(blockIdx.x);
+  const int tile = paired ? int(blockIdx.x) & 1 : int(blockIdx.y);
   int index = 0;
 #pragma unroll
   for (int i = 1; i < kMaxBatchJobs; ++i) {
-    if (i < batch.count && int(blockIdx.x) >= batch.jobs[i].first_blk) index = i;
+    if (i < batch.count && gblk >= batch.jobs[i].first_blk) index = i;
   }
   const auto& p = batch.jobs[index];
-  const int blk = int(blockIdx.x) - p.first_blk;
-  const int m0 = int(blockIdx.y) * (RM * 16);
+  const int blk = gblk - p.first_blk;
+  const int m0 = tile * (RM * 16);
   if (m0 >= rows) return;
 
   const size_t job_elems = size_t(batch.in_dim >> 4) * size_t(rows) * 16u;
@@ -1090,7 +1153,9 @@ inline void LaunchMuseFrontWmmaWideForK(const MuseExl3Batch& batch, int rows, co
     MuseFrontWmmaWideKernel<K, 2, RoundBf16Out><<<dim3(batch.blocks, (rows + 31) / 32), 128, 0, stream>>>(
         batch, rows, xh_scratch);
   } else {
-    MuseFrontWmmaWideKernel<K, 4, RoundBf16Out><<<dim3(batch.blocks, (rows + 63) / 64), 128, 0, stream>>>(
+    const int tiles = (rows + 63) / 64;
+    const dim3 grid = tiles == 2 ? dim3(2 * batch.blocks) : dim3(batch.blocks, tiles);
+    MuseFrontWmmaWideKernel<K, 4, RoundBf16Out><<<grid, 128, 0, stream>>>(
         batch, rows, xh_scratch);
   }
 }
@@ -1169,39 +1234,37 @@ inline void LaunchMuseExl3Batch(const MuseExl3Batch& batch, int rows, __half* xh
     return;
   }
 
-  // Path 3: Fast FrontTile WMMA for R in [5..32] (Split-K) and R >= 33 (NB=2 PrefillWideBody).
+  // Path 3: Pack once. A capacity miss keeps the non-split FrontTile kernel,
+  // including for a drafter workspace with less scratch than the target.
   if (front_fast && rows >= 5) {
     const int k = batch.jobs[0].k;
-    const int splits = batch.jobs[0].front_s;
-    const bool shared_in = batch.AllSameInput();
-    if (rows <= 32) {
-      const bool can_split = (splits == 1) ||
-          (partial_scratch && done_counters && done_cap >= size_t(batch.blocks) &&
-           size_t(splits) * size_t(rows) * size_t(batch.blocks) * 128u <= partial_cap_floats);
+    const int front_s = batch.jobs[0].front_s;
+    const size_t cap = partial_scratch ? partial_cap_floats : 0;
+    const size_t counters = done_counters ? done_cap : 0;
+    const bool can_split = rows <= 32 && (front_s == 1 ||
+        (counters >= size_t(batch.blocks) && size_t(front_s) * rows * batch.blocks * 128u <= cap));
+    const int pair = MuseVerifySplitCount(rows, batch.blocks, front_s, cap, counters);
+    MusePackWhtBatchKernel<<<dim3(batch.in_dim / 128, (rows + 7) / 8), 256, 0, stream>>>(
+        batch, rows, xh_scratch, batch.AllSameInput());
+    HIP_OK(hipGetLastError());
+    auto launch = [&]<int K>() {
       if (can_split) {
-        MusePackWhtBatchKernel<<<dim3(batch.in_dim / 128, (rows + 7) / 8), 256, 0, stream>>>(
-            batch, rows, xh_scratch, shared_in);
-        HIP_OK(hipGetLastError());
-        if (k == 4) LaunchMuseFrontWmmaSplitForK<4, RoundBf16Out>(batch, rows, splits, xh_scratch, partial_scratch, done_counters, stream);
-        else if (k == 35) LaunchMuseFrontWmmaSplitForK<35, RoundBf16Out>(batch, rows, splits, xh_scratch, partial_scratch, done_counters, stream);
-        else if (k == 5) LaunchMuseFrontWmmaSplitForK<5, RoundBf16Out>(batch, rows, splits, xh_scratch, partial_scratch, done_counters, stream);
-        else if (k == 3) LaunchMuseFrontWmmaSplitForK<3, RoundBf16Out>(batch, rows, splits, xh_scratch, partial_scratch, done_counters, stream);
-        else if (k == 6) LaunchMuseFrontWmmaSplitForK<6, RoundBf16Out>(batch, rows, splits, xh_scratch, partial_scratch, done_counters, stream);
-        HIP_OK(hipGetLastError());
-        return;
+        LaunchMuseFrontWmmaSplitForK<K, RoundBf16Out>(
+            batch, rows, front_s, xh_scratch, partial_scratch, done_counters, stream);
+      } else if (pair) {
+        MuseFrontWmmaSplitPairKernel<K, RoundBf16Out><<<batch.blocks * pair, 256, 0, stream>>>(
+            batch, rows, xh_scratch, partial_scratch, done_counters);
+      } else {
+        LaunchMuseFrontWmmaWideForK<K, RoundBf16Out>(batch, rows, xh_scratch, stream);
       }
-    } else {
-      MusePackWhtBatchKernel<<<dim3(batch.in_dim / 128, (rows + 7) / 8), 256, 0, stream>>>(
-          batch, rows, xh_scratch, shared_in);
-      HIP_OK(hipGetLastError());
-      if (k == 4) LaunchMuseFrontWmmaWideForK<4, RoundBf16Out>(batch, rows, xh_scratch, stream);
-      else if (k == 35) LaunchMuseFrontWmmaWideForK<35, RoundBf16Out>(batch, rows, xh_scratch, stream);
-      else if (k == 5) LaunchMuseFrontWmmaWideForK<5, RoundBf16Out>(batch, rows, xh_scratch, stream);
-      else if (k == 3) LaunchMuseFrontWmmaWideForK<3, RoundBf16Out>(batch, rows, xh_scratch, stream);
-      else if (k == 6) LaunchMuseFrontWmmaWideForK<6, RoundBf16Out>(batch, rows, xh_scratch, stream);
-      HIP_OK(hipGetLastError());
-      return;
-    }
+    };
+    if (k == 4) launch.template operator()<4>();
+    else if (k == 35) launch.template operator()<35>();
+    else if (k == 5) launch.template operator()<5>();
+    else if (k == 3) launch.template operator()<3>();
+    else if (k == 6) launch.template operator()<6>();
+    HIP_OK(hipGetLastError());
+    return;
   }
 
   // Path 4: Exact mode (CRUCIBLE_EXACT=1) & rare/mixed-K fallback.
