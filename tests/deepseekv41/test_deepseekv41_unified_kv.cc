@@ -2497,6 +2497,45 @@ static void TestPeriodicDecodeCheckpointPolicyAndManager() {
   }
 }
 
+static void TestPendingDsparkSpillSurvivesDecoderRefresh() {
+  const auto cfg = MakeFlashConfig();
+  const auto dir = fs::current_path() / ("dsv41-pending-window-" + std::to_string(::getpid()));
+  auto opts = Opts(16, 1, 1, 1, true);
+  opts.state_dir = dir.string();
+  opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+  FakePagedStorage storage(cfg, true, 16, 1, 1, 1);
+  auto ids = Seq(64, 39);
+  {
+    Dsv41PagedKvManager mgr(cfg, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40);
+    const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "fast", ids, {}, false, "refresh", false);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(1, ids.size());
+    mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+    auto& store = *mgr.SpillStore();
+    const auto key = spill_test::BlockKey(ids, 1, r.effective_tenant);
+    std::vector<uint8_t> pending(mgr.StoredCheckpointBytes());
+    pending.back() = 1;  // Legacy checkpoint with a DSpark window.
+    store.SetWorkerPausedForTest(true);
+    store.EnqueueGdpSpill(key, std::move(pending), {});
+    CHECK(store.HasPendingGdp(key) && !store.HasGdpCheckpoint(key));
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, {}, Coherent(64), true));
+    mgr.PauseSequence(0, 1, true);
+    CHECK(mgr.SpillColdPages(1) == 1);
+    store.SetWorkerPausedForTest(false);
+    mgr.FlushSpills();
+    CHECK(store.HasGdpCheckpoint(key, true));
+  }
+  {
+    Dsv41PagedKvManager mgr(cfg, storage, opts);
+    ids.push_back(99);
+    const auto hit = mgr.OpenSequence(0, 2, 2, kLocalTenant, "fast", ids, {}, true, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 64 && hit.matched_mtp_valid);
+    mgr.ReleaseSequence(0, 2, true);
+  }
+  fs::remove_all(dir);
+}
+
 static void TestSpillUpgradesDSparkWindow() {
   const auto tiny = MakeTinyConfig();
   const auto dir = fs::current_path() / ("dsv41-upgrade-" + std::to_string(::getpid()));
@@ -3156,6 +3195,7 @@ int main() {
   TestPartialTailsAfterSpill();
   test_util::TestPagedKeyReads();
   TestShutdownWriteThrough();
+  TestPendingDsparkSpillSurvivesDecoderRefresh();
   TestSpillUpgradesDSparkWindow();
   TestStaleReleaseKeepsNewBinding();
   TestExactFlashByteMath();

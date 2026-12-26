@@ -413,7 +413,9 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     // A complete decoder can supersede an encoder-only file under the same key.
     if (SpillStore() && windows != Windows::Encoder) {
       const auto key = pool_.SequenceBlockKey(seq_id, block);
-      if (windows == Windows::Dspark || (key && !SpillStore()->HasGdpCheckpoint(*key, /*require_mtp=*/true))) {
+      // A queued write can contain a DSpark window that the disk index does not list yet.
+      const bool upgrade = key && !SpillStore()->HasPendingGdp(*key) && !SpillStore()->HasGdpCheckpoint(*key, true);
+      if (windows == Windows::Dspark || upgrade) {
         checkpoints_.Upgraded().insert(id);
       }
     }
