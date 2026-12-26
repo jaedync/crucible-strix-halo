@@ -1,0 +1,628 @@
+// Target MLA. Absorb W_K into the query and apply W_V once, after the softmax.
+// A split shares each KV load between 16 heads, including at batch size one.
+#pragma once
+
+#include "../../exl3/kernels/exl3_gemm.h"
+#include "mrope.h"
+
+namespace crucible::hy4flash {
+namespace mla_detail {
+
+inline constexpr int kKvWidth = kKvLora + kRope, kExpandWidth = kNope + kVHead;
+inline constexpr int kPartWidth = kKvLora + 2, kRotaryOffset = kKvLora + kKvLora / 32;
+inline constexpr float kAttentionScale = 0.0625f;  // 1 / sqrt(256)
+static_assert(kQkHead == 256 && kKvLora == 512 && kVHead == 256 && kIdxGroup == 4);
+
+struct MatrixRows {
+  float* data;
+  int stride;
+  __device__ __forceinline__ float* operator[](int row) const { return data + row * stride; }
+};
+
+inline MatrixRows RowsOf(const Hy4Pass& p, Hy4Region r) { return {Hy4Ptr(p, r), Hy4Stride(r)}; }
+
+inline void Linear(const Hy4DeviceLinear& w, MatrixRows src, MatrixRows dst, const Hy4Pass& p) {
+  RunHy4DeviceLinearTu(w, src.data, p.batch.rows, src.stride, dst.data, dst.stride, Hy4Scratch(p), p.exact_mode, p.stream);
+}
+
+inline int HeadCount(int layer, const Hy4Pass& p) {
+  if (p.batch.slots < 1 || p.batch.slots > kMaxBatchSlots || p.batch.rows < 1 || p.batch.rows > kMaxPrefillRows ||
+      (p.batch.slots > 1 && p.batch.rows > kMaxBatchRows))
+    throw std::invalid_argument("Hy4.1: invalid attention batch");
+  if (layer < 0 || layer >= kLayers || !Hy4ValidTier(p.paging.tier) ||
+      (p.exact_mode && (p.paging.tier != Hy4KvTier::kBf16 || p.paging.compact_index)))
+    throw std::invalid_argument("Hy4.1: invalid attention layer or KV tier");
+  return Sparse(layer) ? kHeadsSparse : kHeadsSwa;
+}
+
+// KV-B is dense, [head, key_nope + value, latent]. Its two slices have
+// different orientations in absorbed attention. Neither is an EXL3 linear.
+inline Hy4DeviceVector Kvb(const Hy4DeviceAttention& a, int heads) {
+  const auto& w = a.kvb;
+  if (w.in_dim != kKvLora || w.logical_out != heads * kExpandWidth || w.out_dim < w.logical_out)
+    throw std::invalid_argument("Hy4.1: incompatible KV-B shape");
+  if (w.exl3_k || !(w.weight_f32 || w.weight_f16 || w.weight_bf16) ||
+      !(a.sinks.f32 || a.sinks.f16 || a.sinks.bf16))
+    throw std::invalid_argument("Hy4.1: missing dense KV-B or attention sinks");
+  return {w.weight_f32, w.weight_f16, w.weight_bf16};
+}
+
+__device__ __forceinline__ float Read(Hy4DeviceVector v, int i) {
+  if (v.f32) return v.f32[i];
+  return v.f16 ? Hy4Half(v.f16[i]) : Hy4Bf16(v.bf16[i]);
+}
+
+__device__ __forceinline__ float Gate(float v, float gate) { return v * (1.f / (1.f + expf(-gate))); }
+
+__device__ __forceinline__ int SlotOf(const Hy4BatchPlan& b, int row) {
+  return b.slots == 1 ? 0 : b.row_slot[row];
+}
+
+__device__ __forceinline__ uint8_t* Page(const Hy4DeviceSlot& slot, Hy4FlashKvPaging paging, int source, int pos) {
+  const uint32_t id = slot.page_ids[pos >> kHy4FlashKvPageShift];
+  return slot.tables->kv[source][Hy4FlashGpuSegment(id)] +
+         paging.KvOffset(Hy4FlashLocalPage(id), pos & kHy4FlashKvPageMask);
+}
+
+template <int Width>
+__device__ __forceinline__ void Normalize(float* x, const uint16_t* gain, bool exact, float* red) {
+  const int tid = threadIdx.x;
+  float sum = 0.f;
+  if (exact) {
+    if (!tid) {
+#pragma clang loop unroll_count(8)
+      for (int i = 0; i < Width; ++i) sum += x[i] * x[i];
+      red[0] = sum;
+    }
+    __syncthreads();
+    sum = red[0];
+  } else {
+#pragma unroll
+    for (int i = tid; i < Width; i += 256) sum += x[i] * x[i];
+    sum = BlockSum<256>(sum, red);
+  }
+  const float inv = 1.f / sqrtf(sum / float(Width) + 1e-5f);
+#pragma unroll
+  for (int i = tid; i < Width; i += 256) x[i] = x[i] * inv * Hy4Bf16(gain[i]);
+}
+
+__global__ void __launch_bounds__(256) Hy4MlaQueryNormKernel(MatrixRows query, const uint16_t* gain, bool exact) {
+  __shared__ float red[8];
+  Normalize<kQLora>(query[blockIdx.x], gain, exact, red);
+}
+
+// The reductions use complete waves, including the masked lanes. The DPP
+// exchange stays inside a power-of-two subgroup and does not read LDS.
+template <int Lanes, bool Maximum>
+__device__ __forceinline__ float Reduce(float v) {
+  const float other = XorLaneMov<Lanes / 2>(v);
+  const float pair = Maximum ? fmaxf(v, other) : v + other;
+  if constexpr (Lanes == 2) return pair;
+  else return Reduce<Lanes / 2, Maximum>(pair);
+}
+
+template <Hy4KvTier Tier>
+__device__ __forceinline__ void StoreKv(const float* x, uint8_t* dst) {
+  const int tid = threadIdx.x;
+  if constexpr (Tier == Hy4KvTier::kBf16) {
+    for (int i = tid; i < kKvWidth; i += 256) reinterpret_cast<uint16_t*>(dst)[i] = Hy4BfBits(x[i]);
+  } else {
+    constexpr bool fp8 = Tier == Hy4KvTier::kFp8Latent;
+#pragma unroll
+    for (int i = tid; i < kKvLora; i += 256) {
+      const float peak = Reduce<32, true>(fabsf(x[i]));
+      const uint8_t code = Hy4ScaleCode(peak, fp8 ? 448.f : 127.f);
+      if (!(i & 31)) dst[kKvLora + i / 32] = code;
+      const float v = x[i] / Hy4Scale(code);
+      if constexpr (fp8) dst[i] = Hy4EncodeFp8(v);
+      else dst[i] = uint8_t(max(-127, min(127, __float2int_rn(v))));
+    }
+    if (tid < kRope) reinterpret_cast<uint16_t*>(dst + kRotaryOffset)[tid] = Fp16FromFloat(x[kKvLora + tid]);
+  }
+}
+
+// The first block for a row normalizes the latent and rotates K. The remaining
+// blocks rotate Q. Keep the FP32 latent and tail in the arena until ring commit.
+template <Hy4KvTier Tier>
+__global__ void __launch_bounds__(256) Hy4KvNormMRopeStoreKernel(
+    Hy4BatchPlan batch, Hy4FlashKvPaging paging, MatrixRows query, MatrixRows kv, const uint16_t* gain,
+    const Hy4Axes* axes, const double* inv_freq, int source, bool exact) {
+  const int row = blockIdx.x, s = SlotOf(batch, row), tid = threadIdx.x;
+  const auto& slot = batch.slot[s];
+  const int base = batch.row_off[s], local = row - base;
+  const auto a = Hy4RowAxes(slot, local, axes ? axes + base : nullptr);
+  if (blockIdx.y) {
+    const int h = (blockIdx.y - 1) * 8 + tid / 32;
+    Hy4RotatePair(query[row] + h * kQkHead + kNope, tid & 31, a, inv_freq);
+    return;
+  }
+  __shared__ float red[8];
+  float* x = kv[row];
+  Normalize<kKvLora>(x, gain, exact, red);
+  if (tid < 32) Hy4RotatePair(x + kKvLora, tid, a, inv_freq);
+  if (source < 0) return;
+  __syncthreads();
+  StoreKv<Tier>(x, Page(slot, paging, source, *slot.pos_dev + local));
+}
+
+using Pack8 = uint16_t __attribute__((ext_vector_type(8)));
+using Frag = short __attribute__((ext_vector_type(16)));
+using Acc = float __attribute__((ext_vector_type(8)));
+
+// A staged SWA row must round exactly as if an earlier pass had committed it.
+// For sparse attention even this pass's rows come from the actual page format.
+struct KvRef {
+  const uint8_t* bytes;
+  const float* staged;
+
+  __device__ __forceinline__ float Bf(int d) const {
+    return Hy4Bf16(staged ? Hy4BfBits(staged[d]) : reinterpret_cast<const uint16_t*>(bytes)[d]);
+  }
+
+  template <Hy4KvTier Tier>
+  __device__ __forceinline__ Pack8 Load(int d) const {
+    Pack8 v;
+    if constexpr (Tier == Hy4KvTier::kBf16) {
+      if (!staged) return *reinterpret_cast<const Pack8*>(reinterpret_cast<const uint16_t*>(bytes) + d);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = Hy4BfBits(staged[d + i]);
+    } else if (d < kKvLora) {
+      const float scale = Hy4Scale(bytes[kKvLora + d / 32]);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint8_t b = bytes[d + i];
+        const float value = Tier == Hy4KvTier::kFp8Latent ? Hy4Fp8(b) : float(int8_t(b));
+        v[i] = Hy4BfBits(value * scale);
+      }
+    } else {
+      const auto* pe = reinterpret_cast<const uint16_t*>(bytes + kRotaryOffset);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = Hy4BfBits(Hy4Half(pe[d - kKvLora + i]));
+    }
+    return v;
+  }
+};
+
+struct Cache {
+  Hy4DeviceSlot slot;
+  Hy4FlashKvPaging paging;
+  MatrixRows kv;
+  int base, first, source, ring;
+
+  template <Hy4KvTier Tier = Hy4KvTier::kBf16>
+  __device__ __forceinline__ KvRef Row(int pos) const {
+    if (Tier != Hy4KvTier::kBf16 || source >= 0) return {Page(slot, paging, source, pos), nullptr};
+    if (pos >= first) return {nullptr, kv[base + pos - first]};
+    return {reinterpret_cast<const uint8_t*>(slot.swa[ring * kSwaWindow + (pos & (kSwaWindow - 1))]), nullptr};
+  }
+};
+
+struct History {
+  MatrixRows kv;
+  Hy4FlashKvPaging paging;
+  int source, ring;
+  const int32_t* groups;
+  int group_stride;
+
+  __device__ __forceinline__ Cache ForSlot(const Hy4DeviceSlot& slot, int base) const {
+    return {slot, paging, kv, base, *slot.pos_dev, source, ring};
+  }
+};
+
+inline History HistoryFor(const Hy4Pass& p, int layer) {
+  const auto& l = p.workspace.layout;
+  return {RowsOf(p, l.kv), p.paging, kSparseSource[layer], kSwaRing[layer],
+          Sparse(layer) ? Hy4Ptr<int32_t>(p, l.index_groups) : nullptr, Hy4Stride(l.index_groups)};
+}
+
+struct Selection {
+  Cache cache;
+  const int32_t* ids;
+  int pos, count;
+
+  __device__ __forceinline__ int Token(int i) const {
+    if (i >= count) return -1;
+    if (!ids) return pos + 1 - count + i;
+    const int group = ids[i / kIdxGroup];
+    if (group < 0 || group > pos / kIdxGroup) return -1;
+    const int token = group * kIdxGroup + i % kIdxGroup;
+    return token <= pos ? token : -1;
+  }
+};
+
+__device__ __forceinline__ Selection Select(const History& history, const Hy4BatchPlan& batch, int row) {
+  const int s = SlotOf(batch, row);
+  const auto cache = history.ForSlot(batch.slot[s], batch.row_off[s]);
+  const int pos = cache.first + row - cache.base;
+  const auto* ids = history.groups ? history.groups + row * history.group_stride : nullptr;
+  const int count = ids ? min(pos / kIdxGroup, kIdxTopK) * kIdxGroup + pos % kIdxGroup + 1 : min(pos + 1, kSwaWindow);
+  return {cache, ids, pos, count};
+}
+
+// Each lane owns a column of W_K. Pack the fast query and its rotary tail
+// together, so a 16-head tile reads just 18 KiB and needs no query LDS.
+template <bool Exact, int R>
+__global__ void __launch_bounds__(128) Hy4MlaAbsorbQKernel(
+    Hy4DeviceVector w, MatrixRows q, MatrixRows absorbed, int rows) {
+  const int h = blockIdx.y, r0 = blockIdx.z * R, col = blockIdx.x * 128 + threadIdx.x;
+  float sums[R] = {};
+#pragma clang loop unroll_count(4)
+  for (int d = 0; d < kNope; ++d) {
+    const float weight = Read(w, (h * kExpandWidth + d) * kKvLora + col);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (r0 + r < rows) sums[r] += q[r0 + r][h * kQkHead + d] * weight;
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    if (r0 + r >= rows) continue;
+    if constexpr (Exact) {
+      absorbed[r0 + r][h * kKvLora + col] = sums[r];
+    } else {
+      auto* dst = reinterpret_cast<uint16_t*>(absorbed[r0 + r]) + h * kKvWidth;
+      dst[col] = Hy4BfBits(sums[r]);
+      if (col < kRope) dst[kKvLora + col] = Hy4BfBits(q[r0 + r][h * kQkHead + kNope + col]);
+    }
+  }
+}
+
+// The exact path parallelizes independent logits, not their reductions. Each
+// lane takes the rotary dot first, then adds the 512 channels in order.
+__global__ void __launch_bounds__(128) Hy4MlaExactScoreKernel(
+    Hy4BatchPlan batch, History history, MatrixRows q, MatrixRows absorbed, int first_row, int capacity, float* scores) {
+  const int h = blockIdx.y, row = first_row + blockIdx.z, i = blockIdx.x * 128 + threadIdx.x;
+  const auto keys = Select(history, batch, row);
+  if (i >= keys.count) return;
+  const int pos = keys.Token(i);
+  float sum = -INFINITY;
+  if (pos >= 0) {
+    const auto src = keys.cache.Row(pos);
+    const float* rope = q[row] + h * kQkHead + kNope;
+    const float* query = absorbed[row] + h * kKvLora;
+    sum = 0.f;
+#pragma clang loop unroll_count(8)
+    for (int d = 0; d < kRope; ++d) sum += rope[d] * src.Bf(kKvLora + d);
+#pragma clang loop unroll_count(8)
+    for (int d = 0; d < kKvLora; ++d) sum += query[d] * src.Bf(d);
+  }
+  scores[(blockIdx.z * gridDim.y + h) * capacity + i] = sum * kAttentionScale;
+}
+
+__global__ void __launch_bounds__(256) Hy4MlaAbsorbedExactKernel(
+    Hy4BatchPlan batch, History history, Hy4DeviceVector sinks, MatrixRows absorbed,
+    int first_row, int capacity, const float* scores) {
+  const int h = blockIdx.x, row = first_row + blockIdx.y, d = threadIdx.x;
+  const auto keys = Select(history, batch, row);
+  const float* logits = scores + (blockIdx.y * gridDim.x + h) * capacity;
+  float peak = Read(sinks, h), denom = 1.f, a = 0.f, b = 0.f;
+  for (int i = 0; i < keys.count; ++i) {
+    const int token = keys.Token(i);
+    if (token < 0) continue;
+    const auto src = keys.cache.Row(token);
+    const float x = logits[i], next = fmaxf(peak, x);
+    const float old = expf(peak - next), prob = expf(x - next);
+    a = a * old + prob * src.Bf(d);
+    b = b * old + prob * src.Bf(d + 256);
+    denom = denom * old + prob;
+    peak = next;
+  }
+  float* dst = absorbed[row] + h * kKvLora;
+  dst[d] = a / denom;
+  dst[d + 256] = b / denom;
+}
+
+__device__ __forceinline__ Frag Load16(const uint16_t* src) {
+  Frag f;
+  __builtin_memcpy(&f, src, sizeof(f));
+  return f;
+}
+
+__device__ __forceinline__ Acc Mma(Frag a, Frag b, Acc c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+
+// Scores and probabilities have disjoint lifetimes. The low part keeps the
+// probability rounding error out of long FP32 value accumulations.
+template <int BC, int Parts>
+union alignas(16) Tile {
+  float score[Parts][16][BC];
+  struct {
+    uint16_t hi[16][BC];
+    uint16_t lo[16][BC];
+  } prob;
+};
+
+template <int BC, int Parts, int Lanes>
+__device__ __forceinline__ void SoftmaxTile(Tile<BC, Parts>& tile, float (&x)[BC / Lanes],
+                                            float& peak, float& denom, float* alpha) {
+  const int row = threadIdx.x / Lanes, col = threadIdx.x % Lanes;
+  float next = peak;
+#pragma unroll
+  for (int i = 0; i < BC / Lanes; ++i) next = fmaxf(next, x[i]);
+  next = Reduce<Lanes, true>(next);
+  const float old = peak == -INFINITY ? 0.f : peak == next ? 1.f : __expf(peak - next);
+  float add = 0.f;
+  GemmGroupSync();  // Finish the score reads before overwriting the LDS union.
+#pragma unroll
+  for (int i = 0; i < BC / Lanes; ++i) {
+    const float p = x[i] == -INFINITY ? 0.f : x[i] == next ? 1.f : __expf(x[i] - next);
+    const uint16_t hi = Hy4BfBits(p);
+    tile.prob.hi[row][col + i * Lanes] = hi;
+    tile.prob.lo[row][col + i * Lanes] = Hy4BfBits(p - Hy4Bf16(hi));
+    add += p;
+  }
+  add = Reduce<Lanes, false>(add);
+  if (!col) alpha[row] = old;
+  denom = denom * old + add;
+  peak = next;
+}
+
+// Each wave owns 64 value channels. A pair of adjacent columns shares
+// the same dword reads for the register transpose of V.
+__device__ __forceinline__ int ValueColumn(int i) {
+  return __builtin_amdgcn_readfirstlane(threadIdx.x >> 5) * 64 + (i & ~1) * 16 + 2 * (threadIdx.x & 15) + (i & 1);
+}
+
+template <int BC, int Parts, int Pitch>
+__device__ __forceinline__ void ValueTile(Acc (&acc)[4], const Tile<BC, Parts>& tile,
+                                          const uint16_t (&v)[BC][Pitch], const float* alpha) {
+  const int col = threadIdx.x & 15, parity = (threadIdx.x >> 4) & 1;
+#pragma unroll
+  for (int z = 0; z < 8; ++z) {
+    const float old = alpha[2 * z + parity];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i][z] *= old;
+  }
+#pragma unroll
+  for (int k = 0; k < BC; k += 16) {
+    const Frag ph = Load16(tile.prob.hi[col] + k), pl = Load16(tile.prob.lo[col] + k);
+#pragma unroll
+    for (int i = 0; i < 4; i += 2) {
+      const int d = ValueColumn(i);
+      Frag a, b;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const unsigned even = *reinterpret_cast<const unsigned*>(&v[k + 2 * j][d]);
+        const unsigned odd = *reinterpret_cast<const unsigned*>(&v[k + 2 * j + 1][d]);
+        reinterpret_cast<unsigned*>(&a)[j] = __builtin_amdgcn_perm(odd, even, 0x05040100u);
+        reinterpret_cast<unsigned*>(&b)[j] = __builtin_amdgcn_perm(odd, even, 0x07060302u);
+      }
+      acc[i] = Mma(ph, a, Mma(pl, a, acc[i]));
+      acc[i + 1] = Mma(ph, b, Mma(pl, b, acc[i + 1]));
+      __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+}
+
+struct alignas(16) SplitShared {
+  uint16_t kv[16][kKvWidth + 8];
+  Tile<16, 4> tile;
+  float alpha[16];
+  int valid[16];
+};
+static_assert(sizeof(SplitShared) <= 23712);
+
+template <Hy4KvTier Tier>
+__device__ __forceinline__ void LoadSplitKv(SplitShared& sm, const Selection& keys, int start) {
+  const int key = threadIdx.x >> 4, lane = threadIdx.x & 15;
+  const int token = keys.Token(start + key);
+  if (!lane) sm.valid[key] = token >= 0;
+  const auto ref = token >= 0 ? keys.cache.Row<Tier>(token) : KvRef{};
+#pragma clang loop unroll_count(1)
+  for (int d = lane * 8; d < kKvWidth; d += 128) {
+    *reinterpret_cast<Pack8*>(&sm.kv[key][d]) = token >= 0 ? ref.template Load<Tier>(d) : Pack8{};
+  }
+}
+
+// Four waves reduce independent 128-channel slices. Wave zero also scores
+// the shared 64-channel rotary tail. All eight waves compute P times C.
+__device__ __forceinline__ void ScoreSplit(SplitShared& sm, const uint16_t* query) {
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int lane = threadIdx.x & 15, parity = (threadIdx.x >> 4) & 1;
+  if (wave >= 4) return;
+  Acc score = {};
+#pragma clang loop unroll_count(1)
+  for (int i = wave * 128; i < wave * 128 + 128; i += 16)
+    score = Mma(Load16(query + lane * kKvWidth + i), Load16(sm.kv[lane] + i), score);
+  if (!wave) {
+#pragma clang loop unroll_count(1)
+    for (int i = kKvLora; i < kKvWidth; i += 16)
+      score = Mma(Load16(query + lane * kKvWidth + i), Load16(sm.kv[lane] + i), score);
+  }
+#pragma unroll
+  for (int z = 0; z < 8; ++z) sm.tile.score[wave][2 * z + parity][lane] = score[z];
+}
+
+template <Hy4KvTier Tier>
+__global__ void __launch_bounds__(256) Hy4MlaAbsorbedSplitKernel(
+    Hy4BatchPlan batch, History history, MatrixRows absorbed, int first_row, float* partial) {
+  const int h0 = blockIdx.y * 16, row = first_row + blockIdx.z;
+  const int h = threadIdx.x >> 4, col = threadIdx.x & 15;
+  const auto keys = Select(history, batch, row);
+  const auto* query = reinterpret_cast<const uint16_t*>(absorbed[row]) + h0 * kKvWidth;
+  __shared__ SplitShared sm;
+  float peak = -INFINITY, denom = 0.f;
+  Acc acc[4] = {};
+  for (int start = blockIdx.x * 16; start < keys.count; start += gridDim.x * 16) {
+    LoadSplitKv<Tier>(sm, keys, start);
+    GemmGroupSync();
+    ScoreSplit(sm, query);
+    GemmGroupSync();
+    const auto& s = sm.tile.score;
+    const float dot = s[0][h][col] + s[1][h][col] + s[2][h][col] + s[3][h][col];
+    float logits[1] = {sm.valid[col] ? dot * kAttentionScale : -INFINITY};
+    SoftmaxTile<16, 4, 16>(sm.tile, logits, peak, denom, sm.alpha);
+    GemmGroupSync();
+    ValueTile(acc, sm.tile, sm.kv, sm.alpha);
+    GemmGroupSync();
+  }
+  const int stride = gridDim.x * kPartWidth;
+  float* dst = partial + (blockIdx.z * gridDim.y * 16 + h0) * stride + blockIdx.x * kPartWidth;
+  if (!col) {
+    dst[h * stride] = peak;
+    dst[h * stride + 1] = denom;
+  }
+#pragma unroll
+  for (int z = 0; z < 8; ++z) {
+    const int hh = 2 * z + (h & 1);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[hh * stride + 2 + ValueColumn(i)] = acc[i][z];
+  }
+}
+
+// No worker sees the sink. It has zero value and contributes one term to
+// the denominator here, even when some splits have no active keys.
+__global__ void __launch_bounds__(256) Hy4MlaAbsorbedMergeKernel(
+    Hy4DeviceVector sinks, const float* partial, int splits, MatrixRows absorbed, int first_row) {
+  const int h = blockIdx.x, row = first_row + blockIdx.y, d = threadIdx.x;
+  const float* src = partial + (blockIdx.y * gridDim.x + h) * splits * kPartWidth;
+  __shared__ float weights[16];
+  __shared__ float norm;
+  if (!d) {
+    const float sink = Read(sinks, h);
+    float peak = sink;
+    for (int i = 0; i < splits; ++i) peak = fmaxf(peak, src[i * kPartWidth]);
+    float denom = expf(sink - peak);
+    for (int i = 0; i < splits; ++i) {
+      const float* p = src + i * kPartWidth;
+      weights[i] = p[1] > 0.f ? expf(p[0] - peak) : 0.f;
+      denom += p[1] * weights[i];
+    }
+    norm = 1.f / denom;
+  }
+  __syncthreads();
+  float a = 0.f, b = 0.f;
+  for (int i = 0; i < splits; ++i) {
+    const float* p = src + i * kPartWidth + 2;
+    a += weights[i] * p[d];
+    b += weights[i] * p[d + 256];
+  }
+  float* dst = absorbed[row] + h * kKvLora;
+  dst[d] = a * norm;
+  dst[d + 256] = b * norm;
+}
+
+template <bool Exact, int R>
+__global__ void __launch_bounds__(256) Hy4MlaValueProjGateKernel(
+    Hy4DeviceVector w, MatrixRows absorbed, MatrixRows gate, MatrixRows out, int rows) {
+  const int h = blockIdx.y, r0 = blockIdx.z * R, lane = threadIdx.x & 31;
+  const int v = Exact ? int(threadIdx.x) : int(blockIdx.x * 8 + threadIdx.x / 32);
+  const int off = (h * kExpandWidth + kNope + v) * kKvLora;
+  float sums[R] = {};
+#pragma clang loop unroll_count(8)
+  for (int d = Exact ? 0 : lane; d < kKvLora; d += Exact ? 1 : 32) {
+    const float weight = Read(w, off + d);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (r0 + r < rows) sums[r] += absorbed[r0 + r][h * kKvLora + d] * weight;
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    if (r0 + r >= rows) continue;
+    const float sum = Exact ? sums[r] : WaveSum(sums[r]);
+    const int j = h * kVHead + v;
+    if (Exact || !lane) out[r0 + r][j] = Gate(sum, gate[r0 + r][j]);
+  }
+}
+
+inline void RunExact(const Hy4Pass& p, int heads, History history, Hy4DeviceVector sinks,
+                     MatrixRows query, MatrixRows absorbed) {
+  // Reuse the split buffer for scalar logits. No score or key order depends on
+  // the strip size. The sparse stride includes 256 B of bank padding.
+  const auto region = p.workspace.layout.split_partials;
+  float* scores = Hy4Ptr(p, region);
+  const int count = history.source >= 0 ? kIdxTokens : kSwaWindow;
+  const int width = count + (history.source >= 0 ? 64 : 0);
+  const int strip = int(region.bytes / (heads * width * sizeof(float)));
+  if (!strip) throw std::invalid_argument("Hy4.1: exact MLA workspace is too small");
+  for (int first = 0; first < p.batch.rows; first += strip) {
+    const int n = std::min(strip, p.batch.rows - first);
+    Hy4MlaExactScoreKernel<<<dim3(count / 128, heads, n), 128, 0, p.stream>>>(
+        p.batch, history, query, absorbed, first, width, scores);
+    HIP_OK(hipGetLastError());
+    Hy4MlaAbsorbedExactKernel<<<dim3(heads, n), 256, 0, p.stream>>>(
+        p.batch, history, sinks, absorbed, first, width, scores);
+    HIP_OK(hipGetLastError());
+  }
+}
+
+template <Hy4KvTier Tier>
+inline void RunSplits(const Hy4Pass& p, int heads, History history, Hy4DeviceVector sinks, MatrixRows absorbed) {
+  const int groups = heads / 16, blocks = groups * p.batch.rows;
+  const int splits = std::min(heads == kHeadsSparse ? 16 : 8, (64 + blocks - 1) / blocks);
+  const auto region = p.workspace.layout.split_partials;
+  float* partial = Hy4Ptr(p, region);
+  const int strip = int(region.bytes / (heads * splits * kPartWidth * sizeof(float)));
+  if (!strip) throw std::invalid_argument("Hy4.1: split MLA workspace is too small");
+  for (int first = 0; first < p.batch.rows; first += strip) {
+    const int n = std::min(strip, p.batch.rows - first);
+    Hy4MlaAbsorbedSplitKernel<Tier><<<dim3(splits, groups, n), 256, 0, p.stream>>>(
+        p.batch, history, absorbed, first, partial);
+    HIP_OK(hipGetLastError());
+    Hy4MlaAbsorbedMergeKernel<<<dim3(heads, n), 256, 0, p.stream>>>(sinks, partial, splits, absorbed, first);
+    HIP_OK(hipGetLastError());
+  }
+}
+
+template <bool Exact, int R>
+inline void RunAbsorbed(const Hy4DeviceAttention& a, int layer, int heads, const Hy4Pass& p) {
+  const auto& l = p.workspace.layout;
+  const auto query = RowsOf(p, l.query), absorbed = RowsOf(p, l.absorbed);
+  const auto history = HistoryFor(p, layer);
+  const auto w = Kvb(a, heads);
+  const int tiles = (p.batch.rows + R - 1) / R;
+  Hy4MlaAbsorbQKernel<Exact, R><<<dim3(kKvLora / 128, heads, tiles), 128, 0, p.stream>>>(
+      w, query, absorbed, p.batch.rows);
+  HIP_OK(hipGetLastError());
+  if constexpr (Exact) {
+    RunExact(p, heads, history, a.sinks, query, absorbed);
+  } else if (!Sparse(layer) || p.paging.tier == Hy4KvTier::kBf16) {
+    RunSplits<Hy4KvTier::kBf16>(p, heads, history, a.sinks, absorbed);
+  } else if (p.paging.tier == Hy4KvTier::kFp8Latent) {
+    RunSplits<Hy4KvTier::kFp8Latent>(p, heads, history, a.sinks, absorbed);
+  } else {
+    RunSplits<Hy4KvTier::kQ8Latent>(p, heads, history, a.sinks, absorbed);
+  }
+  Hy4MlaValueProjGateKernel<Exact, R><<<dim3(Exact ? 1 : kVHead / 8, heads, tiles), 256, 0, p.stream>>>(
+      w, absorbed, RowsOf(p, l.gate), RowsOf(p, l.attention), p.batch.rows);
+  HIP_OK(hipGetLastError());
+}
+
+}  // namespace mla_detail
+
+inline void LaunchHy4MlaProject(const Hy4DeviceAttention& a, int layer, const double* inv_freq, const Hy4Pass& p) {
+  using namespace mla_detail;
+  const int heads = HeadCount(layer, p);
+  const auto& l = p.workspace.layout;
+  if (a.qa.in_dim != kHidden || a.qa.logical_out != kQLora || a.qb.in_dim != kQLora ||
+      a.qb.logical_out != heads * kQkHead || a.kva.in_dim != kHidden || a.kva.logical_out != kKvWidth ||
+      a.gate.in_dim != kHidden || a.gate.logical_out != heads * kVHead)
+    throw std::invalid_argument("Hy4.1: incompatible attention projections");
+  const auto x = RowsOf(p, l.normalized), q = RowsOf(p, l.query);
+  const auto ql = RowsOf(p, l.q_latent), kv = RowsOf(p, l.kv);
+  Linear(a.qa, x, ql, p);
+  Hy4MlaQueryNormKernel<<<p.batch.rows, 256, 0, p.stream>>>(ql, a.q_norm_bf16, p.exact_mode);
+  HIP_OK(hipGetLastError());
+  Linear(a.qb, ql, q, p);
+  Linear(a.kva, x, kv, p);
+  const auto rotate = [&]<Hy4KvTier Tier>() {
+    Hy4KvNormMRopeStoreKernel<Tier><<<dim3(p.batch.rows, 1 + heads / 8), 256, 0, p.stream>>>(
+        p.batch, p.paging, q, kv, a.kv_norm_bf16, p.axes, inv_freq, kSparseSource[layer], p.exact_mode);
+    HIP_OK(hipGetLastError());
+  };
+  if (!Sparse(layer) || p.paging.tier == Hy4KvTier::kBf16) rotate.template operator()<Hy4KvTier::kBf16>();
+  else if (p.paging.tier == Hy4KvTier::kFp8Latent) rotate.template operator()<Hy4KvTier::kFp8Latent>();
+  else rotate.template operator()<Hy4KvTier::kQ8Latent>();
+  Linear(a.gate, x, RowsOf(p, l.gate), p);
+}
+
+inline void LaunchHy4MlaAbsorbed(const Hy4DeviceAttention& a, int layer, const Hy4Pass& p) {
+  const int heads = mla_detail::HeadCount(layer, p);
+  if (p.exact_mode) mla_detail::RunAbsorbed<true, 1>(a, layer, heads, p);
+  else if (p.batch.rows == 1) mla_detail::RunAbsorbed<false, 1>(a, layer, heads, p);
+  else mla_detail::RunAbsorbed<false, 8>(a, layer, heads, p);
+}
+
+}  // namespace crucible::hy4flash

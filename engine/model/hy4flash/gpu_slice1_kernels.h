@@ -1,0 +1,956 @@
+// Host dispatch policy and Wave32 kernels for the target and the shared linear TU.
+#pragma once
+
+#include "mrope.h"
+#ifdef __HIPCC__
+#include "../../exl3/front_order.h"
+#include "../../exl3/kernels/exl3_gemm.h"
+#endif
+
+namespace crucible::hy4flash {
+
+// A tight scratch buffer is legal for a standalone launch. Use the arena's
+// bank padding when it fits, without changing the physical weight geometry.
+inline int Hy4ScratchPitch(int width, int rows, int elem, uint64_t capacity) {
+  const uint64_t bytes = uint64_t(width) * elem;
+  if (bytes < 4096 || bytes >= (4u << 20) || bytes % 4096) return width;
+  const uint64_t padded = (bytes + 256) * rows;
+  return padded <= capacity && padded < (1ull << 31) ? width + 256 / elem : width;
+}
+
+struct Hy4LinearLayout {
+  int x_pitch, y_pitch, splits;
+  bool packed;
+};
+
+inline int Hy4LinearSplits(const Hy4DeviceLinear& w, int rows, uint64_t partial_bytes, bool exact) {
+  if (exact) return 1;
+  if (rows >= 16) {
+    // Keep long WMMA accumulators short. The epilogue reduces the four
+    // quarters after they finish and before the output transform.
+    const int pitch = Hy4ScratchPitch(w.out_dim, rows, 4, partial_bytes);
+    const uint64_t full = uint64_t(pitch) * rows * 4 * sizeof(float);
+    return !w.front_s && w.in_dim >= 8192 && full <= partial_bytes && full < (1ull << 31) ? 4 : 1;
+  }
+  const uint64_t one = uint64_t(rows) * w.out_dim * sizeof(float);
+  const int blocks = w.in_dim / 128;
+  // A fast split must contain whole 128-value chunks. Some callers reserve
+  // only one row of partials, independent of the checkpoint's front layout.
+  const int target = std::min(16, (160 + w.out_dim / 128 - 1) / (w.out_dim / 128));
+  for (int s = std::min(target, int(std::min<uint64_t>(16, partial_bytes / one))); s > 1; --s)
+    if (blocks % s == 0 && blocks / s >= 2) return s;
+  return 1;
+}
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline bool Hy4RouteBefore(float a, int ia, float b, int ib) {
+  if (__builtin_isnan(a) != __builtin_isnan(b)) return __builtin_isnan(b);
+  return __builtin_isnan(a) || a == b ? ia < ib : a > b;
+}
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+constexpr float Hy4ClampGate(float g) { return g > kSwiGluLimit ? kSwiGluLimit : g; }
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+constexpr float Hy4ClampUp(float u) { return u < -kSwiGluLimit ? -kSwiGluLimit : Hy4ClampGate(u); }
+
+#ifdef __HIPCC__
+namespace compute {
+
+using HalfPair = uint32_t __attribute__((ext_vector_type(2)));
+
+// Constant-address loads let Clang 24 keep a wave-uniform descriptor in SGPRs.
+template <class T>
+__device__ __forceinline__ T Hy4ReadUniformDesc(const T* p, int index) {
+  static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % 4 == 0 && alignof(T) >= 4);
+#if defined(__HIP_DEVICE_COMPILE__) && __clang_major__ >= 24
+  using Word = const __attribute__((address_space(4))) uint32_t;
+  const auto* src = reinterpret_cast<Word*>(reinterpret_cast<uintptr_t>(p + __builtin_amdgcn_readfirstlane(index)));
+  uint32_t words[sizeof(T) / 4];
+#pragma unroll
+  for (int i = 0; i < int(sizeof(T) / 4); ++i) words[i] = src[i];
+  return __builtin_bit_cast(T, words);
+#else
+  return p[index];
+#endif
+}
+
+__device__ __forceinline__ void TransformIn(float (&x)[4], const uint16_t* scale, uint16_t* dst) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) x[i] = RoundH(RoundH(x[i]) * Hy4Half(scale[i]));
+  Wht128Dpp(x);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    // Keep the normalization in FP32 until the final half conversion.
+    float scaled = x[i] * kHadNorm;
+    asm volatile("" : "+v"(scaled));
+    dst[i] = __half_as_ushort(__float2half_rn(scaled));
+  }
+}
+
+__global__ void __launch_bounds__(256) Hy4LinearInputKernel(
+    const float* src, int stride, const uint16_t* scale, int width, Hy4LinearLayout layout, uint16_t* dst) {
+  const int col = (blockIdx.x * 256 + threadIdx.x) * 4, row = blockIdx.y;
+  if (col >= width) return;
+  float v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = src[size_t(row) * stride + col + i];
+  const int index = layout.packed ? (col / 16 * layout.x_pitch + row) * 16 + col % 16
+                                  : row * layout.x_pitch + col;
+  TransformIn(v, scale + col, dst + index);
+}
+
+__device__ __forceinline__ void TransformOut(float (&x)[4], const uint16_t* scale, int valid, float* dst) {
+  Wht128Dpp(x);
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    if (i < valid) dst[i] = (x[i] * kHadNorm) * Hy4Half(scale[i]);
+}
+
+__global__ void __launch_bounds__(256) Hy4LinearOutputKernel(
+    const float* partial, int rows, Hy4LinearLayout layout, Hy4DeviceLinear w, float* dst, int stride) {
+  const int col = (blockIdx.x * 256 + threadIdx.x) * 4, row = blockIdx.y;
+  if (col >= w.out_dim) return;
+  float v[4]{};
+  for (int s = 0; s < layout.splits; ++s) {
+    const float* p = partial + (s * rows + row) * layout.y_pitch + col;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] += p[i];
+  }
+  // All 32 lanes must participate, including the padded half of KV-A.
+  TransformOut(v, w.out_scale + col, w.logical_out - col, dst + size_t(row) * stride + min(col, w.logical_out));
+}
+
+template <int K>
+__device__ __forceinline__ void Decode(const uint32_t* t, LaneWindow<K> win, __half2 (&p)[4]) {
+  constexpr int words = TileDwords(K);
+  DecodeLane<K, kMulTrue16, kCbMul1>(t[win.d0], t[(win.d0 + 1) % words],
+                                     K < 5 ? 0u : t[(win.d0 + 2) % words], win.shift, p);
+}
+
+// One thread owns both columns of all four lanes of a native fragment. This
+// reproduces HostMul1MatVec's lane and element order without a tree reduction.
+template <int K>
+__device__ __forceinline__ void OrderedPair(Hy4DeviceLinear w, const uint16_t* xh, int pair, float* out, int tile_stride = 1) {
+  const int b = pair / 8, c = pair % 8, tiles = w.in_dim / 16;
+  float lo = 0, hi = 0;
+  for (int a = 0; a < tiles; ++a) {
+    const size_t tile = w.front_s ? FrontTile(b, a, tiles, w.out_dim / 16, w.front_s) : size_t(b) * tiles + a;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      __half2 p[4];
+      Decode<K>(w.tiles + tile * TileDwords(K), LaneWindow<K>(4 * c + q), p);
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const int i = a * tile_stride * 16 + 2 * q + m * 8;
+        const float2 u = __half22float2(p[m]), v = __half22float2(p[m + 2]);
+        const float x = Hy4Half(xh[i]), y = Hy4Half(xh[i + 1]);
+        lo += u.x * x;
+        hi += v.x * x;
+        lo += u.y * y;
+        hi += v.y * y;
+      }
+    }
+  }
+  out[b * 16 + c] = lo;
+  out[b * 16 + c + 8] = hi;
+}
+
+template <int K>
+__global__ void __launch_bounds__(128) Hy4Exl3GemvExact(
+    Hy4DeviceLinear w, const uint16_t* xh, float* partial, Hy4LinearLayout layout) {
+  const int pair = blockIdx.x * 128 + threadIdx.x, row = blockIdx.y;
+  if (pair < w.out_dim / 2) OrderedPair<K>(w, xh + row * layout.x_pitch, pair, partial + row * layout.y_pitch);
+}
+
+// Eight adjacent engine tiles occupy 2*K cache lines. K5 needs two 128-bit
+// loads plus one 64-bit tail per lane; never issue a padded read past a tile.
+template <int K>
+struct Hy4MoeChunk {
+  static constexpr int kWords = 8 * TileDwords(K);
+  static constexpr int kLines = kWords / 32;
+  U32x4 full[K / 2];
+  HalfPair tail;
+
+  __device__ __forceinline__ void Load(const uint32_t* ptr, int lane) {
+    const auto rs = StreamRsrc(ptr, kWords * 4);
+#pragma unroll
+    for (int i = 0; i < K / 2; ++i) full[i] = LoadB128<kCacheSlcDlc>(rs, lane * 16, i * 512);
+    if constexpr (K % 2) tail = __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, K / 2 * 512, kCacheSlcDlc);
+  }
+  __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {
+#pragma unroll
+    for (int i = 0; i < K / 2; ++i) reinterpret_cast<U32x4*>(dst)[i * 32 + lane] = full[i];
+    if constexpr (K % 2) reinterpret_cast<HalfPair*>(dst + K / 2 * 128)[lane] = tail;
+  }
+};
+static_assert(Hy4MoeChunk<4>::kLines == 8 && Hy4MoeChunk<5>::kLines == 10);
+
+template <int K>
+__device__ __forceinline__ void FrontChunk(Hy4DeviceLinear w, int b, int a, int lane, uint32_t* wt) {
+  // The two runs can straddle a front split. Resolve each independently.
+#pragma unroll
+  for (int f = 0; f < 2; ++f) {
+    const size_t tile = FrontTile(b, a + f * kFrontTiles, w.in_dim / 16, w.out_dim / 16, w.front_s);
+    const auto rs = StreamRsrc(w.tiles + tile * TileDwords(K), K * 128);
+    auto* dst = wt + f * K * 32;
+#pragma unroll
+    for (int i = 0; i < K / 4; ++i) reinterpret_cast<U32x4*>(dst)[32 * i + lane] = LoadB128<kCacheSlcDlc>(rs, lane * 16, 512 * i);
+    if constexpr (K % 4 >= 2) reinterpret_cast<HalfPair*>(dst + K / 4 * 128)[lane] =
+        __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, K / 4 * 512, kCacheSlcDlc);
+    if constexpr (K % 2) dst[(K - 1) * 32 + lane] =
+        __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, (K - 1) * 128, kCacheSlcDlc);
+  }
+}
+
+template <int K, int R, bool Front>
+__device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, int rows, int b, int split,
+                                         int splits, float* out, uint32_t* wt, uint32_t* xs) {
+  const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+  const int span = w.in_dim / 128 / splits, first = split * span;
+  const LaneWindow<K> win(lane);
+  float acc[R][2]{};
+  Hy4MoeChunk<K> chunk;
+  const auto* tile = w.tiles + (size_t(b) * (w.in_dim / 128) + first) * chunk.kWords;
+  if constexpr (!Front) chunk.Load(tile, lane);
+  for (int step = 0; step < span; ++step) {
+    const int offset = first + step;
+    if constexpr (Front) FrontChunk<K>(w, b, offset * 8, lane, wt);
+    else chunk.Store(wt, lane);
+    // Eight waves share the transformed activation chunk, even at R=8.
+    if (wave < R) reinterpret_cast<HalfPair*>(xs)[wave * 32 + lane] =
+        reinterpret_cast<const HalfPair*>(xh + min(wave, rows - 1) * w.in_dim + offset * 128)[lane];
+    GemmGroupSync();
+    if constexpr (!Front) {
+      if (step + 1 < span) chunk.Load(tile + (step + 1) * chunk.kWords, lane);
+    }
+#pragma unroll 2
+    for (int f = 0; f < 8; ++f) {
+      __half2 p[4];
+      Decode<K>(wt + f * TileDwords(K), win, p);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const auto* x = reinterpret_cast<const __half2*>(xs + r * 64 + f * 8 + (lane & 3));
+        DualDot2(p, x[0], x[4], acc[r][0], acc[r][1]);
+      }
+    }
+    GemmGroupSync();
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+      float v = acc[r][m];
+      v += XorLane<1>(v);
+      v += XorLane<2>(v);
+      if (r < rows && !(lane & 3)) out[r * w.out_dim + 16 * b + lane / 4 + m * 8] = v;
+    }
+  }
+}
+
+template <int K, int R>
+__global__ void __launch_bounds__(256) Hy4Exl3FastGemv(
+    Hy4DeviceLinear w, const uint16_t* xh, int rows, int splits, float* partial) {
+  alignas(16) __shared__ uint32_t weights[8][Hy4MoeChunk<K>::kWords], xs[R * 64];
+  const int wave = threadIdx.x / 32, b = blockIdx.x * 8 + wave;
+  const int row = blockIdx.y * R, s = blockIdx.z;
+  xh += row * w.in_dim;
+  partial += (s * rows + row) * w.out_dim;
+  const int valid = min(R, rows - row);
+  if (w.front_s) ChunkDot<K, R, true>(w, xh, valid, b, s, splits, partial, weights[wave], xs);
+  else ChunkDot<K, R, false>(w, xh, valid, b, s, splits, partial, weights[wave], xs);
+}
+
+// The shared GEMM primitive reads engine order. For front order, walk four
+// input tiles at a time without making a second copy of the weights.
+template <int K, int RM>
+__device__ __forceinline__ void Hy4FrontPrefill(Exl3GemmJob j, Exl3GemmItem it, int width, uint32_t* ws) {
+  const int lane = threadIdx.x & 31, wave = threadIdx.x / 32;
+  const int b = it.b0 + wave;
+  const LaneWindow<K> win(lane);
+  GemmF8 acc[RM]{};
+  for (int a = 0; a < j.I / 16; a += kFrontTiles) {
+    const size_t first = FrontTile(b, a, j.I / 16, width / 16, j.front_s);
+#pragma unroll
+    for (int f = 0; f < kFrontTiles; ++f) {
+      __half2 p[4];
+      Decode<K>(j.tiles + (first + f) * TileDwords(K), win, p);
+      const GemmH16 bfrag = GemmBFragment<true>(p, ws + wave * kGemmWaveWords, lane);
+#pragma unroll
+      for (int r = 0; r < RM; ++r) {
+        const int row = it.m0 + r * 16 + (lane & 15);
+        const auto* src = j.x + ((a + f) * j.Xrows + min(row, j.M - 1)) * 16;
+        const GemmH16 afrag = *reinterpret_cast<const GemmH16*>(src);
+        acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afrag, bfrag, acc[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int row = it.m0 + r * 16 + lane / 16 + 2 * z;
+      if (row < j.M) j.partial[row * j.O + b * 16 + (lane & 15)] = acc[r][z];
+    }
+  }
+}
+
+inline constexpr int kHy4GemmRows = 64;
+template <int K>
+__global__ void __launch_bounds__(128) Hy4Exl3PrefillGemm(Exl3GemmJob job, int width) {
+  __shared__ uint32_t ws[kGemmWeightWords];
+  constexpr int rm = kHy4GemmRows / 16;
+  const Exl3GemmItem item{0, int(blockIdx.z), int(blockIdx.y) * kHy4GemmRows, int(blockIdx.x) * 4};
+  if (job.front_s) Hy4FrontPrefill<K, rm>(job, item, width, ws);
+  else Exl3GemmBody<K, rm, true, false, 4, false, true, true, false>(job, item, ws);
+}
+
+// Dense sidecars are row-major [out,in]. The ordered path also handles
+// non-tile widths (including the one-column confidence head).
+__device__ inline float DenseWeight(Hy4DeviceLinear w, size_t i) {
+  if (w.weight_f16) return Hy4Half(w.weight_f16[i]);
+  if (w.weight_bf16) return Hy4Bf16(w.weight_bf16[i]);
+  return w.weight_f32[i];
+}
+
+__global__ void __launch_bounds__(128) Hy4DenseOrderedKernel(
+    Hy4DeviceLinear w, const float* src, int stride, float* dst, int out_stride) {
+  const int row = blockIdx.y, col = blockIdx.x * 128 + threadIdx.x;
+  if (col >= w.logical_out) return;
+  src += size_t(row) * stride;
+  float sum = 0;
+#pragma unroll 8
+  for (int d = 0; d < w.in_dim; ++d) sum += DenseWeight(w, size_t(col) * w.in_dim + d) * src[d];
+  dst[size_t(row) * out_stride + col] = sum;
+}
+
+// A narrow output can put the entire projection on one CU if a thread
+// owns a column. Split each long row across eight waves instead. The exact
+// path retains the original sequential accumulation order.
+template <bool F32>
+__global__ void __launch_bounds__(256) Hy4DenseColumnGemvKernel(
+    Hy4DeviceLinear w, const float* src, int stride, float* dst, int out_stride) {
+  __shared__ float red[8];
+  const int col = blockIdx.x, row = blockIdx.y;
+  const size_t offset = size_t(col) * w.in_dim;
+  const auto* weights = w.weight_f16 ? w.weight_f16 : w.weight_bf16;
+  float sum = 0;
+#pragma unroll 3
+  for (int i = threadIdx.x * 4; i < w.in_dim; i += 1024) {
+    float4 x;
+    __builtin_memcpy(&x, src + size_t(row) * stride + i, sizeof(x));
+    float4 v;
+    if constexpr (F32) {
+      __builtin_memcpy(&v, w.weight_f32 + offset + i, sizeof(v));
+    } else {
+      uint16_t bits[4];
+      __builtin_memcpy(bits, weights + offset + i, sizeof(bits));
+      auto value = [&](int d) { return w.weight_f16 ? Hy4Half(bits[d]) : Hy4Bf16(bits[d]); };
+      v = make_float4(value(0), value(1), value(2), value(3));
+    }
+    sum = fmaf(v.x, x.x, sum);
+    sum = fmaf(v.y, x.y, sum);
+    sum = fmaf(v.z, x.z, sum);
+    sum = fmaf(v.w, x.w, sum);
+  }
+  const float result = BlockSum<256>(sum, red);
+  if (!threadIdx.x) dst[size_t(row) * out_stride + col] = result;
+}
+
+template <int R>
+__global__ void __launch_bounds__(256) Hy4RouterF16GemvKernel(
+    Hy4DeviceLinear w, const float* src, int rows, int stride, float* dst, int out_stride) {
+  const int lane = threadIdx.x % 32, col = blockIdx.x * 8 + threadIdx.x / 32;
+  if (col >= w.logical_out) return;
+  const int first = blockIdx.y * R;
+  float acc[R]{};
+  const auto* weights = w.weight_f16 ? w.weight_f16 : w.weight_bf16;
+  for (int d = lane * 8; d < w.in_dim; d += 256) {
+    const uint4 word = *reinterpret_cast<const uint4*>(weights + size_t(col) * w.in_dim + d);
+    const auto* v = reinterpret_cast<const uint16_t*>(&word);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float value = w.weight_f16 ? Hy4Half(v[j]) : Hy4Bf16(v[j]);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const int row = min(first + r, rows - 1);
+        acc[r] = fmaf(value, src[size_t(row) * stride + d + j], acc[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const float result = WaveSum(acc[r]);
+    if (!lane && first + r < rows) dst[size_t(first + r) * out_stride + col] = result;
+  }
+}
+
+// Split the FP32 operand into high and residual halves. Run four independent
+// K quarters to limit accumulated WMMA error on close router scores.
+using B16 = short __attribute__((ext_vector_type(16)));
+template <bool Bf, bool Router>
+__device__ __forceinline__ GemmF8 DenseTile(const float* x, const uint16_t* w, float scale, unsigned& risky) {
+  GemmF8 dot{};
+  if constexpr (Bf) {
+    B16 hi, lo;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      hi[i] = Hy4BfBits(x[i]);
+      lo[i] = Hy4BfBits(x[i] - Hy4Bf16(hi[i]));
+    }
+    const B16 b = *reinterpret_cast<const B16*>(w);
+    dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo, b, dot);
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(hi, b, dot);
+  } else {
+    GemmH16 hi, lo;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const float scaled = x[i] * scale;
+      hi[i] = _Float16(scaled);
+      const float residual = scaled - float(hi[i]);
+      lo[i] = _Float16(residual);
+    }
+    const GemmH16 b = *reinterpret_cast<const GemmH16*>(w);
+    if constexpr (Router) {
+      // With a scaled peak below 2^15, weights of 2^9 or more can cross
+      // FP32's consecutive integer range. Test both FP16 exponents at once.
+      const auto* packed = reinterpret_cast<const unsigned*>(&b);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) risky |= packed[i] & (packed[i] >> 1) & 0x20002000u;
+    }
+    dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lo, b, dot);
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(hi, b, dot);
+  }
+}
+
+__global__ void __launch_bounds__(256) Hy4DenseScaleKernel(const float* x, int stride, int width, float* scales) {
+  const int row = blockIdx.x;
+  float peak = 0;
+  for (int j = threadIdx.x; j < width; j += 256) peak = fmaxf(peak, fabsf(x[size_t(row) * stride + j]));
+  __shared__ float maxima[8];
+  for (int i = 16; i; i >>= 1) peak = fmaxf(peak, __shfl_xor(peak, i));
+  if (!(threadIdx.x & 31)) maxima[threadIdx.x / 32] = peak;
+  __syncthreads();
+  if (!threadIdx.x) {
+    for (float v : maxima) peak = fmaxf(peak, v);
+    const int e = peak > 0 && isfinite(peak) ? min(126, 14 - ilogbf(peak)) : 0;
+    scales[row] = ldexpf(1.f, e);
+  }
+}
+
+template <bool Bf, bool Router = false>
+__global__ void __launch_bounds__(128) Hy4RouterPrefillWmmaKernel(
+    Hy4DeviceLinear w, const float* src, int rows, int stride, float* dst, int out_stride, const float* scales) {
+  __shared__ GemmF8 part[4][2][32];
+  const int wave = threadIdx.x / 32, lane = threadIdx.x % 32, col = blockIdx.x * 32 + (lane & 15);
+  const int first = blockIdx.y * 16, m = min(first + (lane & 15), rows - 1);
+  const float scale = Bf ? 1.f : scales[m];
+  const uint16_t* weights = Bf ? w.weight_bf16 : w.weight_f16;
+  __shared__ unsigned guard[4];
+  unsigned risky[2]{};
+  GemmF8 acc[2]{};
+  for (int d = wave * 16; d < w.in_dim; d += 64) {
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int c = min(col + t * 16, w.logical_out - 1);
+      acc[t] += DenseTile<Bf, Router>(src + size_t(m) * stride + d, weights + size_t(c) * w.in_dim + d, scale, risky[t]);
+      if constexpr (Router) __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+  if constexpr (Router) {
+    const unsigned lo = __builtin_amdgcn_ballot_w32(risky[0] != 0) & 0xffffu;
+    const unsigned hi = __builtin_amdgcn_ballot_w32(risky[1] != 0) << 16;
+    if (!lane) guard[wave] = lo | hi;
+  }
+  part[wave][0][lane] = acc[0];
+  part[wave][1][lane] = acc[1];
+  __syncthreads();
+  const int t = wave / 2;
+  if (col + 16 * t >= w.logical_out) return;
+#pragma unroll
+  for (int z = 0; z < 4; ++z) {
+    const int i = z * 2 + (wave & 1), row = first + i * 2 + lane / 16;
+    if (row < rows) {
+      const float a = part[0][t][lane][i] + part[1][t][lane][i];
+      const float b = part[2][t][lane][i] + part[3][t][lane][i];
+      const int c = col + t * 16;
+      float value = Bf ? (a + b) : (a + b) / scales[row];
+      if constexpr (Router) {
+        const unsigned mask = guard[0] | guard[1] | guard[2] | guard[3];
+        if ((mask >> (c & 31)) & 1u) {
+          value = 0;
+#pragma unroll 1
+          for (int d = 0; d < kHidden; ++d) value += src[size_t(row) * stride + d] * Hy4Half(weights[c * kHidden + d]);
+        }
+      }
+      dst[size_t(row) * out_stride + c] = value;
+    }
+  }
+}
+
+constexpr float kIhcEps = 1.e-6f;
+constexpr float kRmsEps = 1.e-5f;
+constexpr float kEngramNormEps = 0x1p-23f;
+constexpr int kFlat = kHcMult * kHidden;
+constexpr int kHcColumns = 2 * kHcMult + 1;
+constexpr int kPerThread = kHidden / 256;
+
+__device__ inline float Logistic(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ inline float InvNorm(float ss, int width, float eps = kRmsEps) {
+  return 1.f / sqrtf(ss / float(width) + eps);
+}
+
+__global__ void __launch_bounds__(256) Hy4EmbedKernel(
+    const uint16_t* table, const int32_t* tokens, float* streams, int stride) {
+  const int row = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+  const int token = tokens[row];
+  const float value = token >= 0 && token < kVocab ? Hy4Bf16(table[token * kHidden + d]) : 0.f;
+#pragma unroll
+  for (int c = 0; c < kHcMult; ++c) streams[row * stride + c * kHidden + d] = value;
+}
+
+__global__ void __launch_bounds__(256) Hy4GatherHeadKernel(
+    const int* ids, const float* normalized, int stride, int rows, float* x) {
+  const int row = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+  const int id = ids ? ids[row] : row;
+  x[row * kHidden + d] = id >= 0 && id < rows ? normalized[id * stride + d] : 0.f;
+}
+
+template <int R>
+__global__ void __launch_bounds__(256) Hy4IhcProjectTileKernel(
+    const float* streams, int stride, int rows, const float* fn, int splits, float* part) {
+  const int col = blockIdx.x, first = blockIdx.y * R, split = blockIdx.z;
+  const int count = kFlat / splits;
+  const auto* w = reinterpret_cast<const float4*>(fn);
+  float sum[R]{};
+  for (int i = threadIdx.x; i < count / 4; i += 256) {
+    const int j = split * (count / 4) + i;
+    const float4 v = col ? w[(col - 1) * (kFlat / 4) + j] : float4{};
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const auto* x = reinterpret_cast<const float4*>(streams + min(first + r, rows - 1) * stride);
+      const float4 t = x[j], u = col ? v : t;
+      sum[r] += (u.x * t.x + u.y * t.y) + (u.z * t.z + u.w * t.w);
+    }
+  }
+  __shared__ float red[8];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const float value = BlockSum<256>(sum[r], red);
+    if (!threadIdx.x && first + r < rows) part[((first + r) * splits + split) * kHcColumns + col] = value;
+  }
+}
+
+// Match the CPU inner product order when exact inference is requested.
+__global__ void __launch_bounds__(32) Hy4IhcOrderedKernel(
+    const float* streams, int stride, const float* fn, int cols, float* part) {
+  const int row = blockIdx.x, col = threadIdx.x;
+  if (col >= cols) return;
+  const float* x = streams + row * stride;
+  const float* w = col ? fn + (col - 1) * kFlat : x;
+  float sum = 0;
+#pragma unroll 8
+  for (int i = 0; i < kFlat; ++i) sum += w[i] * x[i];
+  part[row * kHcColumns + col] = sum;
+}
+
+__device__ inline float HcSum(const float* p, int col, int splits) {
+  float sum = p[col];
+  for (int s = 1; s < splits; ++s) sum += p[s * kHcColumns + col];
+  return sum;
+}
+
+// In the exact path the FP32 branch is already in the output buffer, so
+// lane zero can accumulate it in the CPU order without a second kernel.
+template <bool Exact>
+__device__ __forceinline__ float BranchInv(float ss, const float* branch, float* red) {
+  if constexpr (!Exact) return InvNorm(BlockSum<256>(ss, red), kHidden);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float sum = 0;
+#pragma unroll 8
+    for (int i = 0; i < kHidden; ++i) sum += branch[i] * branch[i];
+    red[0] = InvNorm(sum, kHidden);
+  }
+  __syncthreads();
+  return red[0];
+}
+
+template <bool Exact>
+__global__ void __launch_bounds__(256) Hy4IhcFinalizePreMixRmsNormKernel(
+    const float* streams, int stride, const float* part, int splits, const float* base, const float* scale,
+    const uint16_t* norm, float* post, float* y, int y_stride) {
+  __shared__ float pre[kHcMult], red[8];
+  const int row = blockIdx.x, tid = threadIdx.x;
+  part += row * splits * kHcColumns;
+  if (tid < kHcMult) {
+    const float inv = InvNorm(HcSum(part, 0, splits), kFlat);
+    pre[tid] = Logistic(HcSum(part, 1 + tid, splits) * inv * scale[0] + base[tid]) + kIhcEps;
+    if (post) {
+      const float z = HcSum(part, 1 + kHcMult + tid, splits) * inv * scale[1] + base[kHcMult + tid];
+      post[row * kHcMult + tid] = 2.f * Logistic(z) + kIhcEps;
+    }
+  }
+  __syncthreads();
+  y += row * y_stride;
+  float mix[kPerThread]{}, ss = 0;
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int d = tid + i * 256;
+#pragma unroll
+    for (int c = 0; c < kHcMult; ++c) mix[i] += pre[c] * streams[row * stride + c * kHidden + d];
+    if constexpr (Exact) y[d] = mix[i];
+    else ss += mix[i] * mix[i];
+  }
+  const float inv = BranchInv<Exact>(ss, y, red);
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int d = tid + i * 256;
+    y[d] = mix[i] * inv * Hy4Bf16(norm[d]);
+  }
+}
+
+template <bool AddShared, bool Exact>
+__global__ void __launch_bounds__(256) Hy4IhcPostNormResidualKernel(
+    float* streams, int stride, const float* branch, int branch_stride, const float* shared, int shared_stride,
+    const uint16_t* norm, const float* post, float* scratch) {
+  __shared__ float red[8];
+  const int row = blockIdx.x, tid = threadIdx.x;
+  scratch += row * kHidden;
+  float v[kPerThread], ss = 0;
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int d = tid + i * 256;
+    v[i] = branch[row * branch_stride + d];
+    if constexpr (AddShared) v[i] += shared[row * shared_stride + d];
+    if constexpr (Exact) scratch[d] = v[i];
+    else ss += v[i] * v[i];
+  }
+  const float inv = BranchInv<Exact>(ss, scratch, red);
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int d = tid + i * 256;
+    const float x = v[i] * inv * Hy4Bf16(norm[d]);
+#pragma unroll
+    for (int c = 0; c < kHcMult; ++c) streams[row * stride + c * kHidden + d] += post[row * kHcMult + c] * x;
+  }
+}
+
+__device__ inline float SwiGate(float gate, float up, bool routed) {
+  if (routed) {
+    gate = Hy4ClampGate(gate);
+    up = Hy4ClampUp(up);
+  }
+  return gate * Logistic(gate) * up;
+}
+
+__global__ void __launch_bounds__(256) Hy4DenseSwiGluKernel(float* gate, const float* up, int stride, int mid) {
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  if (d >= mid) return;
+  const int i = blockIdx.y * stride + d;
+  gate[i] = SwiGate(gate[i], up[i], false);
+}
+
+template <bool Exact>
+__global__ void __launch_bounds__(256) Hy4EngramHeadsKernel(
+    const float* rows, const uint16_t* gain, float* input, int stride) {
+  const int row = blockIdx.y, head = blockIdx.x * 8 + threadIdx.x / 32;
+  const int lane = threadIdx.x % 32, start = head * kChannels;
+  rows += row * kEngramDim + start;
+  float sum = 0;
+  if constexpr (Exact) {
+    if (!lane) for (int d = 0; d < kChannels; ++d) sum += rows[d] * rows[d];
+    sum = __shfl(sum, 0);
+  } else {
+    for (int d = lane; d < kChannels; d += 32) sum += rows[d] * rows[d];
+    sum = WaveSum(sum);
+  }
+  const float inv = InvNorm(sum, kChannels, kEngramNormEps);
+  for (int d = lane; d < kChannels; d += 32)
+    input[row * stride + start + d] = rows[d] * inv * Hy4Half(gain[start + d]);
+}
+
+// In each block the channels of a single residual stream use the same
+// normalized query/key dot product. The four streams share the value signal.
+struct EngramParams {
+  const uint16_t *key_bias, *value_bias, *norm_key, *norm_query, *branch, *gamma;
+  const int* tokens;
+  const float *keys, *value;
+  float* streams;
+  int key_stride, value_stride, stream_stride;
+};
+
+template <bool Exact, class Term>
+__device__ __forceinline__ float EngramSum(Term term, float* red) {
+  float sum = 0;
+  if constexpr (Exact) {
+    __syncthreads();
+    if (!threadIdx.x) {
+#pragma unroll 4
+      for (int d = 0; d < kHidden; ++d) sum += term(d);
+      red[0] = sum;
+    }
+    __syncthreads();
+    return red[0];
+  } else {
+#pragma unroll
+    for (int d = threadIdx.x; d < kHidden; d += 256) sum += term(d);
+    return BlockSum<256>(sum, red);
+  }
+}
+
+template <bool Exact>
+__global__ void __launch_bounds__(256) Hy4EngramMixKernel(EngramParams p) {
+  const int row = blockIdx.x, start = blockIdx.y * kHidden;
+  const int token = p.tokens[row];
+  if (token == kPad || token == kImage) return;
+  float* stream = p.streams + row * p.stream_stride + start;
+  const float* key = p.keys + row * p.key_stride + start;
+  const float* value = p.value + row * p.value_stride;
+  __shared__ float red[8];
+  auto k = [&](int d) { return key[d] + Hy4Half(p.key_bias[start + d]); };
+  auto v = [&](int d) { return value[d] + Hy4Half(p.value_bias[d]); };
+  auto inv = [&](auto term) { return InvNorm(EngramSum<Exact>(term, red), kHidden, kEngramNormEps); };
+  const float ik = inv([&](int d) { return k(d) * k(d); });
+  const float iq = inv([&](int d) { return stream[d] * stream[d]; });
+  const float iv = inv([&](int d) { return v(d) * v(d); });
+  const float dot = EngramSum<Exact>([&](int d) {
+    const float a = k(d) * ik * Hy4Half(p.norm_key[start + d]);
+    const float b = stream[d] * iq * Hy4Half(p.norm_query[start + d]);
+    return a * b;
+  }, red) / sqrtf(float(kHidden));
+  const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+  const float gate = Logistic(dot == 0 ? 0 : copysignf(mag, dot));
+  for (int d = threadIdx.x; d < kHidden; d += 256) {
+    const float signal = v(d) * iv * Hy4Bf16(p.gamma[d]);
+    stream[d] += signal * (gate + Hy4Half(p.branch[start + d]));
+  }
+}
+
+__device__ inline int BetterExpert(const float* scores, int a, int b) {
+  if (a < 0) return b;
+  if (b < 0) return a;
+  return Hy4RouteBefore(scores[a], a, scores[b], b) ? a : b;
+}
+
+__device__ inline int WaveBest(const float* scores, int id) {
+#pragma unroll
+  for (int i = 16; i; i >>= 1) id = BetterExpert(scores, id, __shfl_xor(id, i));
+  return id;
+}
+
+__global__ void __launch_bounds__(256) Hy4MoeGateSigmoidTop16Kernel(
+    const float* logits, const float* correction, int* ids, float* weights) {
+  __shared__ float scores[kExperts], ranked[kExperts];
+  __shared__ int winners[8], selected[kTopK];
+  const int tid = threadIdx.x, row = blockIdx.x;
+  for (int e = tid; e < kExperts; e += 256) {
+    scores[e] = Logistic(logits[row * kExperts + e]);
+    ranked[e] = scores[e] + correction[e];
+  }
+  __syncthreads();
+  int a = tid, b = tid + 256;
+  for (int k = 0; k < kTopK; ++k) {
+    const int best = WaveBest(ranked, BetterExpert(ranked, a, b));
+    if (!(tid & 31)) winners[tid / 32] = best;
+    __syncthreads();
+    if (tid < 32) {
+      const int id = WaveBest(ranked, tid < 8 ? winners[tid] : -1);
+      if (tid == 0) selected[k] = id;
+    }
+    __syncthreads();
+    // A sentinel outside the ID range also removes NaN and -inf winners.
+    if (selected[k] == a) a = -1;
+    if (selected[k] == b) b = -1;
+  }
+  if (tid < kTopK) {
+    float sum = 0;
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) sum += scores[selected[k]];
+    const int id = selected[tid];
+    ids[row * kTopK + tid] = id;
+    weights[row * kTopK + tid] = (scores[id] / (sum + 1e-20f)) * kRouteScale;
+  }
+}
+
+struct RouteTile { int id, first, count; };
+
+// Each active expert consumes one initial tile. An extra tile requires
+// another full tile of routes. Restore the original rank before combining.
+__global__ void __launch_bounds__(256) Hy4GroupRoutesKernel(
+    const int* ids, int routes, int height, int* order, RouteTile* tiles, int capacity) {
+  __shared__ int count[kExperts], start[kExperts], first_tile[kExperts + 1];
+  const int tid = threadIdx.x;
+  for (int i = tid; i < kExperts; i += 256) count[i] = 0;
+  __syncthreads();
+  for (int i = tid; i < routes; i += 256) atomicAdd(count + ids[i], 1);
+  __syncthreads();
+  if (!tid) {
+    int cursor = 0, tile = 0;
+    for (int e = 0; e < kExperts; ++e) {
+      start[e] = cursor;
+      first_tile[e] = tile;
+      cursor += count[e];
+      tile += (count[e] + height - 1) / height;
+    }
+    first_tile[kExperts] = tile;
+  }
+  __syncthreads();
+  for (int e = tid; e < kExperts; e += 256) {
+    for (int r = 0; r < count[e]; r += height)
+      tiles[first_tile[e] + r / height] = {e, start[e] + r, min(height, count[e] - r)};
+  }
+  for (int i = first_tile[kExperts] + tid; i < capacity; i += 256) tiles[i] = {-1, 0, 0};
+  __syncthreads();
+  for (int r = tid; r < routes; r += 256) order[atomicAdd(start + ids[r], 1)] = r;
+}
+
+enum class Projection : int { Gate, Up, Down };
+struct ExpertJob {
+  const Hy4DeviceMlp* experts;
+  const int* ids;
+  const int* order;
+  const RouteTile* tiles;
+  int routes, packed_pitch;
+  Projection kind;
+  uint16_t* packed;
+  float* partial;
+  float* result;
+  const float* latent;
+  int latent_stride;
+  float *gate, *up;
+
+  __device__ int RouteIndex(int packed_row) const {
+    return order ? Hy4ReadUniformDesc(order, packed_row) : packed_row;
+  }
+  __device__ Hy4DeviceLinear Linear(int id) const {
+    const auto& expert = experts[id];
+    const auto* w = kind == Projection::Gate ? &expert.gate : kind == Projection::Up ? &expert.up : &expert.down;
+    return Hy4ReadUniformDesc(w, 0);
+  }
+};
+static_assert(kMoeInter == kLatentMoe && (kLatentMoe * sizeof(float)) % 4096 != 0);
+
+template <bool Down, bool Packed>
+__global__ void __launch_bounds__(256) Hy4PackRoutesKernel(ExpertJob j) {
+  const int wave = blockIdx.x * 8 + threadIdx.x / 32, row = wave / (kLatentMoe / 128);
+  if (row >= j.routes) return;
+  const int slot = j.RouteIndex(row), id = Hy4ReadUniformDesc(j.ids, slot);
+  const auto w = j.Linear(id);
+  if (!Down && !w.exl3_k) return;
+  const int d = wave % (kLatentMoe / 128) * 128 + (threadIdx.x % 32) * 4;
+  float x[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    if constexpr (Down) {
+      const int offset = slot * kMoeInter + d + i;
+      x[i] = SwiGate(j.gate[offset], j.up[offset], true);
+      if (!w.exl3_k) j.gate[offset] = x[i];
+    } else x[i] = j.latent[slot / kTopK * j.latent_stride + d + i];
+  }
+  if (w.exl3_k) {
+    const int offset = Packed ? (d / 16 * j.packed_pitch + row) * 16 + d % 16 : row * kLatentMoe + d;
+    TransformIn(x, w.in_scale + d, j.packed + offset);
+  }
+}
+
+template <int K, int R>
+__global__ void __launch_bounds__(256) Hy4MoeFastGemvKernel(ExpertJob j) {
+  const RouteTile tile = Hy4ReadUniformDesc(j.tiles, blockIdx.y);
+  if (tile.count == 0) return;
+  const auto w = j.Linear(tile.id);
+  if (w.exl3_k != K || w.front_s) return;
+  alignas(16) __shared__ uint32_t weights[8][Hy4MoeChunk<K>::kWords], xs[R * 64];
+  const int wave = threadIdx.x / 32, b = blockIdx.x * 8 + wave;
+  ChunkDot<K, R, false>(w, j.packed + tile.first * kLatentMoe, tile.count, b, 0, 1,
+                        j.partial + tile.first * kLatentMoe, weights[wave], xs);
+}
+
+template <int K, int Height>
+__global__ void __launch_bounds__(128) Hy4RouteProjectKernel(ExpertJob j) {
+  const RouteTile tile = Hy4ReadUniformDesc(j.tiles, blockIdx.y);
+  if (!tile.count) return;
+  const auto w = j.Linear(tile.id);
+  if (w.exl3_k != K || w.front_s) return;
+  __shared__ uint32_t ws[kGemmWeightWords];
+  const Exl3GemmJob job{w.tiles, reinterpret_cast<const __half*>(j.packed), j.partial, nullptr,
+                        kLatentMoe, kMoeInter, tile.first + tile.count, 1, K, j.packed_pitch, 0};
+  const Exl3GemmItem item{0, 0, tile.first, int(blockIdx.x * 4)};
+  Exl3GemmBody<K, Height / 16, true, false, 1, false, true, true, false>(job, item, ws);
+}
+
+// All official routed widths use K4/K5 engine order. Unusual checkpoint
+// widths use the same ordered dot as the target, including when grouped.
+template <int K, bool Packed>
+__device__ __forceinline__ void ExpertPair(Hy4DeviceLinear w, ExpertJob j, int row, int pair) {
+  const auto* x = j.packed + row * (Packed ? 16 : kLatentMoe);
+  OrderedPair<K>(w, x, pair, j.partial + row * kLatentMoe, Packed ? j.packed_pitch : 1);
+}
+
+template <bool Exact, bool Packed>
+__global__ void __launch_bounds__(128) Hy4MoeExactGemvKernel(ExpertJob j) {
+  const RouteTile tile = Exact ? RouteTile{0, int(blockIdx.x / (kLatentMoe / 256)), 1} : Hy4ReadUniformDesc(j.tiles, blockIdx.y);
+  const int first = tile.first, n = tile.count;
+  if (n == 0) return;
+  const int id = Hy4ReadUniformDesc(j.ids, j.RouteIndex(first));
+  const auto w = j.Linear(id);
+  if (!Exact && (w.exl3_k == 4 || w.exl3_k == 5) && !w.front_s) return;
+  const int pair = blockIdx.x % (kLatentMoe / 256) * 128 + threadIdx.x;
+  for (int row = first; row < first + n; ++row) {
+    switch (w.exl3_k) {
+      case 3: ExpertPair<3, Packed>(w, j, row, pair); break;
+      case 4: ExpertPair<4, Packed>(w, j, row, pair); break;
+      case 5: ExpertPair<5, Packed>(w, j, row, pair); break;
+      case 6: ExpertPair<6, Packed>(w, j, row, pair); break;
+      case 7: ExpertPair<7, Packed>(w, j, row, pair); break;
+      case 8: ExpertPair<8, Packed>(w, j, row, pair); break;
+      default: {
+        const int slot = j.RouteIndex(row);
+        const float* src = j.kind == Projection::Down ? j.gate + slot * kMoeInter : j.latent + slot / kTopK * j.latent_stride;
+        float a = 0.f, b = 0.f;
+        for (int i = 0; i < kLatentMoe; ++i) {
+          a += src[i] * DenseWeight(w, (2 * pair) * kLatentMoe + i);
+          b += src[i] * DenseWeight(w, (2 * pair + 1) * kLatentMoe + i);
+        }
+        j.partial[row * kLatentMoe + 2 * pair] = a;
+        j.partial[row * kLatentMoe + 2 * pair + 1] = b;
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) Hy4UnpackRoutesKernel(ExpertJob j) {
+  const int wave = blockIdx.x * 8 + threadIdx.x / 32, row = wave / (kLatentMoe / 128);
+  if (row >= j.routes) return;
+  const int slot = j.RouteIndex(row), id = Hy4ReadUniformDesc(j.ids, slot);
+  const auto w = j.Linear(id);
+  const int d = wave % (kLatentMoe / 128) * 128 + (threadIdx.x % 32) * 4;
+  float v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = j.partial[row * kLatentMoe + d + i];
+  float* dst = j.result + slot * kLatentMoe + d;
+  if (w.exl3_k) TransformOut(v, w.out_scale + d, 4, dst);
+  else for (int i = 0; i < 4; ++i) dst[i] = v[i];
+}
+
+__global__ void __launch_bounds__(256) Hy4MoeLatentCombineKernel(
+    const float* experts, const float* weights, float* latent, int stride) {
+  const int row = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+  float sum = 0;
+#pragma unroll
+  for (int k = 0; k < kTopK; ++k) {
+    const int slot = row * kTopK + k;
+    sum += weights[slot] * experts[slot * kLatentMoe + d];
+  }
+  latent[row * stride + d] = sum;
+}
+
+}  // namespace compute
+#endif  // __HIPCC__
+
+}  // namespace crucible::hy4flash
