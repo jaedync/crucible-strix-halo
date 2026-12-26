@@ -221,6 +221,18 @@ impl Batch {
         Ok(())
     }
 
+    // Measure decoder wait from the end of the round. If the round itself takes longer than
+    // decode_max, timing from its start would make every next choice another decode.
+    pub(super) fn finish_decode_round(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.last_step = self.mono();
+        for id in ids {
+            if let Some(entry) = self.active.get_mut(&id) {
+                entry.last_step = Some(self.last_step);
+                entry.stepped = true;
+            }
+        }
+    }
+
     /// server/batch_backend.py: _step_clock. The last step of the ready decoder that waited longest: decode_max
     /// counts from there (train 13 audit L2).
     pub fn step_clock(&self, ready: &[u64]) -> f64 {
@@ -440,33 +452,26 @@ impl Batch {
                 }
             }
             Action::Step(target) => {
-                self.last_step = self.mono();
-                for id in &target {
-                    let last = self.last_step;
-                    let entry = self.entry_mut(*id)?;
-                    entry.last_step = Some(last);
-                    entry.stepped = true;
-                }
                 let decoders =
                     self.active.values().filter(|e| e.ready && e.held.is_none() && !e.job.is_cancelled()).count();
                 self.packed = packed_mode(self.packed, decoders, self.pack_enter);
                 if self.packed {
                     let op = self.packed_op.clone();
                     self.command(crate::dict! {"op" => op, "request_ids" => ids_value(&target)}, None)?;
-                    self.sync_count();
-                    return Ok(true);
-                }
-                // Plain decoders share one packed pass; each speculative decoder runs its own solo step.
-                let plain: Vec<u64> =
-                    target.iter().copied().filter(|id| !Self::speculative(&self.active[id])).collect();
-                if !plain.is_empty() {
-                    self.command(crate::dict! {"op" => "step", "request_ids" => ids_value(&plain)}, None)?;
-                }
-                for id in target {
-                    if self.active.get(&id).is_some_and(Self::speculative) {
-                        self.command(crate::dict! {"op" => "spec_step", "request_id" => id_value(id)}, None)?;
+                } else {
+                    // Plain decoders share one packed pass; each speculative decoder runs its own solo step.
+                    let plain: Vec<u64> =
+                        target.iter().copied().filter(|id| !Self::speculative(&self.active[id])).collect();
+                    if !plain.is_empty() {
+                        self.command(crate::dict! {"op" => "step", "request_ids" => ids_value(&plain)}, None)?;
+                    }
+                    for &id in &target {
+                        if self.active.get(&id).is_some_and(Self::speculative) {
+                            self.command(crate::dict! {"op" => "spec_step", "request_id" => id_value(id)}, None)?;
+                        }
                     }
                 }
+                self.finish_decode_round(target);
             }
         }
         self.sync_count();
