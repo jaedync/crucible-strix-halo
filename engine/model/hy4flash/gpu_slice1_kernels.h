@@ -5,6 +5,7 @@
 #ifdef __HIPCC__
 #include "../../exl3/front_order.h"
 #include "../../exl3/kernels/exl3_gemm.h"
+#include "../../exl3/transform.h"
 #endif
 
 namespace crucible::hy4flash {
@@ -80,19 +81,6 @@ __device__ __forceinline__ T Hy4ReadUniformDesc(const T* p, int index) {
 #endif
 }
 
-__device__ __forceinline__ void TransformIn(float (&x)[4], const uint16_t* scale, uint16_t* dst) {
-#pragma unroll
-  for (int i = 0; i < 4; ++i) x[i] = RoundH(RoundH(x[i]) * Hy4Half(scale[i]));
-  Wht128Dpp(x);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    // Keep the normalization in FP32 until the final half conversion.
-    float scaled = x[i] * kHadNorm;
-    asm volatile("" : "+v"(scaled));
-    dst[i] = __half_as_ushort(__float2half_rn(scaled));
-  }
-}
-
 __global__ void __launch_bounds__(256) Hy4LinearInputKernel(
     const float* src, int stride, const uint16_t* scale, int width, Hy4LinearLayout layout, uint16_t* dst) {
   const int col = (blockIdx.x * 256 + threadIdx.x) * 4, row = blockIdx.y;
@@ -102,14 +90,7 @@ __global__ void __launch_bounds__(256) Hy4LinearInputKernel(
   for (int i = 0; i < 4; ++i) v[i] = src[size_t(row) * stride + col + i];
   const int index = layout.packed ? (col / 16 * layout.x_pitch + row) * 16 + col % 16
                                   : row * layout.x_pitch + col;
-  TransformIn(v, scale + col, dst + index);
-}
-
-__device__ __forceinline__ void TransformOut(float (&x)[4], const uint16_t* scale, int valid, float* dst) {
-  Wht128Dpp(x);
-#pragma unroll
-  for (int i = 0; i < 4; ++i)
-    if (i < valid) dst[i] = (x[i] * kHadNorm) * Hy4Half(scale[i]);
+  exl3::TransformIn(v, scale + col, dst + index);
 }
 
 __global__ void __launch_bounds__(256) Hy4LinearOutputKernel(
@@ -123,7 +104,7 @@ __global__ void __launch_bounds__(256) Hy4LinearOutputKernel(
     for (int i = 0; i < 4; ++i) v[i] += p[i];
   }
   // All 32 lanes must participate, including the padded half of KV-A.
-  TransformOut(v, w.out_scale + col, w.logical_out - col, dst + size_t(row) * stride + min(col, w.logical_out));
+  exl3::TransformOut(v, w.out_scale + col, w.logical_out - col, dst + size_t(row) * stride + min(col, w.logical_out));
 }
 
 template <int K>
@@ -855,7 +836,7 @@ __global__ void __launch_bounds__(256) Hy4PackRoutesKernel(ExpertJob j) {
   }
   if (w.exl3_k) {
     const int offset = Packed ? (d / 16 * j.packed_pitch + row) * 16 + d % 16 : row * kLatentMoe + d;
-    TransformIn(x, w.in_scale + d, j.packed + offset);
+    exl3::TransformIn(x, w.in_scale + d, j.packed + offset);
   }
 }
 
@@ -934,7 +915,7 @@ __global__ void __launch_bounds__(256) Hy4UnpackRoutesKernel(ExpertJob j) {
 #pragma unroll
   for (int i = 0; i < 4; ++i) v[i] = j.partial[row * kLatentMoe + d + i];
   float* dst = j.result + slot * kLatentMoe + d;
-  if (w.exl3_k) TransformOut(v, w.out_scale + d, 4, dst);
+  if (w.exl3_k) exl3::TransformOut(v, w.out_scale + d, 4, dst);
   else for (int i = 0; i < 4; ++i) dst[i] = v[i];
 }
 

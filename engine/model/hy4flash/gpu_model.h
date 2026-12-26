@@ -285,8 +285,8 @@ class Hy4GpuModel {
     auto* packed = top ? state_.screen.saved : state_.Ptr(w.branch);
     RunHy4GatherHeadTu(state_.head_rows, count, packed, pass_);
     if (top) state_.screen.Score(head, state_.Scratch().xh, count, top, Stream());
-    else RunHy4DeviceLinearTu(head, packed, count, kHidden, state_.Ptr(w.logits), int(w.logits.stride_bytes / 4),
-                              state_.Scratch(), mode_.exact_mode, Stream());
+    else RunHy4TargetLinear(head, packed, count, kHidden, state_.Ptr(w.logits), int(w.logits.stride_bytes / 4),
+                            state_.Scratch(), pass_);
   }
 
   std::vector<float> ReadLogits(int count, int top) {

@@ -660,6 +660,7 @@ engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runt
 engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.
 engine/cli/hy4flash_inspect.cc	engine/cli/hy4flash_inspect.cc	cli	Hy4.1 pack and sidecar inspection.	Hy4.1 Flash; tests/hy4flash/.
 engine/exl3/head_screen_api.h	engine/exl3/head_screen_api.h	exl3	Host launch declarations for the shared Q2 head screen.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/exl3/transform.h	engine/exl3/transform.h	exl3	Wave32 input and output transforms for padded projections.	Tests: tests/hy4flash/slice1_parity.hip.
 engine/ffi/hy4flash_backend.cc	engine/ffi/hy4flash_backend.cc	ffi	Host factories for plugin inspection.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.
 engine/ffi/hy4flash_backend.h	engine/ffi/hy4flash_backend.h	ffi	Batch protocol, sampling and paged session management.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.
 engine/ffi/hy4flash_ffi.hip	engine/ffi/hy4flash_ffi.hip	ffi	GPU engine factories, pack identity and admission.	Tests: tests/hy4flash/test_hy4flash_plugin_abi.cc.

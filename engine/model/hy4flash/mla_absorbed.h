@@ -22,7 +22,7 @@ struct MatrixRows {
 inline MatrixRows RowsOf(const Hy4Pass& p, Hy4Region r) { return {Hy4Ptr(p, r), Hy4Stride(r)}; }
 
 inline void Linear(const Hy4DeviceLinear& w, MatrixRows src, MatrixRows dst, const Hy4Pass& p) {
-  RunHy4DeviceLinearTu(w, src.data, p.batch.rows, src.stride, dst.data, dst.stride, Hy4Scratch(p), p.exact_mode, p.stream);
+  RunHy4TargetLinear(w, src.data, p.batch.rows, src.stride, dst.data, dst.stride, Hy4Scratch(p), p);
 }
 
 inline int HeadCount(int layer, const Hy4Pass& p) {
@@ -550,7 +550,9 @@ inline void RunExact(const Hy4Pass& p, int heads, History history, Hy4DeviceVect
 
 template <Hy4KvTier Tier>
 inline void RunSplits(const Hy4Pass& p, int heads, History history, Hy4DeviceVector sinks, MatrixRows absorbed) {
-  const int groups = heads / 16, blocks = groups * p.batch.rows;
+  // The split count sets the softmax merge order. Use one-row geometry for
+  // every decode slot, including the other rows of a speculative pass.
+  const int groups = heads / 16, blocks = groups * (p.DecodeMath() ? 1 : p.batch.rows);
   const int splits = std::min(heads == kHeadsSparse ? 16 : 8, (64 + blocks - 1) / blocks);
   const auto region = p.workspace.layout.split_partials;
   float* partial = Hy4Ptr(p, region);

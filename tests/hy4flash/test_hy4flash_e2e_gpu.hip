@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Usage: test_hy4flash_e2e_gpu libcrucible_hy4flash.so config.json SCRATCH_DIR
+// For the real regression use: test_hy4flash_e2e_gpu PLUGIN --pack PACK SCRATCH_DIR
 // Run once per CRUCIBLE_EXACT setting. The plugin alone owns the model kernels.
 #include <hip/hip_runtime.h>
 #include <dlfcn.h>
@@ -101,8 +102,8 @@ class Server {
   }
 
  public:
-  Server(const crucible_plugin_v1_t& api, const fs::path& root, bool dense) : api_(api) {
-    const auto state = root / (dense ? "state-bf16" : "state-k4");
+  Server(const crucible_plugin_v1_t& api, const fs::path& root, const fs::path& scratch, bool dense) : api_(api) {
+    const auto state = scratch / (dense ? "state-bf16" : "state-k4");
     fs::create_directory(state);
     fs::permissions(state, fs::perms::owner_all);
     const auto tables = dense ? root / "bf16" : root;
@@ -167,7 +168,7 @@ class Server {
   const Result& Get(int id) const { return turns_.at(id); }
   void Finish(Ids ids, bool spec) {
     for (int i = 0; !ids.empty(); ++i) {
-      Require(i < 32, "decode progress");
+      Require(i < 64, "decode progress");
       Step(ids, spec);
       std::erase_if(ids, [&](int id) { return Get(id).done; });
     }
@@ -264,8 +265,38 @@ void Spill(Server& server) {
   // A second use promotes the page. Its write can finish during later passes.
 }
 
+// The two colon encodings in this repeated-line continuation have close scores.
+// Grouping the rows by batch size changed the first winner at output index 7.
+void RealBatch(const crucible_plugin_v1_t& api, const fs::path& root, const fs::path& scratch) {
+  const Ids prompt{43, 2173, 220, 15, 11, 42700, 220, 15, 25, 220, 15, 9629, 40504, 11, 220, 15, 4180,
+      40504, 491, 43, 2173, 220, 15, 11, 42700, 220, 16, 25, 220, 5198, 9629, 40504, 11, 220, 3953, 4180,
+      40504, 491, 43, 2173, 220, 15, 11, 42700, 220, 17, 25, 220, 5930, 9629, 40504, 11, 220, 3480, 4180,
+      40504, 491, 43, 2173, 220, 198, 11445, 2021, 25};
+  Server server(api, root, scratch, false);
+  server.Start(1, prompt, 0, 32);
+  server.Finish({1}, false);
+  const auto ref = server.Get(1);
+  Require(ref.tokens.size() == 32, "real continuation length");
+  for (int spec : {0, 7}) {
+    if (spec) {
+      server.Start(1, prompt, spec, 32);
+      server.Finish({1}, true);
+      Equal(ref, server.Get(1));
+    }
+    for (int id = 1; id <= 4; ++id) server.Start(id, prompt, spec, 32);
+    server.Finish({4, 2, 1, 3}, spec != 0);
+    for (int id = 1; id <= 4; ++id) {
+      const auto& result = server.Get(id);
+      Equal(ref, result);
+      if (spec) Require(result.proposed >= 7, "real DFly2 coverage");
+    }
+  }
+  server.Stop();
+  std::cout << "Real batch, 32 greedy tokens and top-2 log probabilities matched\n";
+}
+
 void Run(const crucible_plugin_v1_t& api, const fs::path& root, bool dense) {
-  Server server(api, root, dense);
+  Server server(api, root, root, dense);
   Spill(server);
   VisionAndWrap(server, root);
   Rollback(server);
@@ -277,18 +308,22 @@ void Run(const crucible_plugin_v1_t& api, const fs::path& root, bool dense) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-  Require(argc == 4, "arguments: PLUGIN CONFIG SCRATCH");
-  Scratch scratch(argv[3]);
-  fs::copy_file(argv[2], scratch.root / "config.json");
-  WriteWeights(scratch.root);
-  WriteTables(scratch.root, ParseConfig(ReadConfig(argv[2])));
+  const bool real = argc == 5 && std::string_view(argv[2]) == "--pack";
+  Require(real || argc == 4, "arguments: PLUGIN (CONFIG | --pack PACK) SCRATCH");
+  Scratch scratch(argv[argc - 1]);
   void* so = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
   if (!so) throw std::runtime_error(dlerror());
   const auto entry = reinterpret_cast<crucible_plugin_v1_fn>(dlsym(so, CRUCIBLE_PLUGIN_ENTRY_SYMBOL));
   crucible_plugin_v1_t api{sizeof api};
   Require(entry && entry(&api) == CRUCIBLE_OK && api.abi_version == CRUCIBLE_PLUGIN_ABI_VERSION &&
           api.c_abi_version() == CRUCIBLE_ABI_VERSION && api.family_name == std::string_view("hy4flash"), "v1 ABI");
-  for (bool dense : {false, true}) Run(api, scratch.root, dense);
+  if (real) RealBatch(api, argv[3], scratch.root);
+  else {
+    fs::copy_file(argv[2], scratch.root / "config.json");
+    WriteWeights(scratch.root);
+    WriteTables(scratch.root, ParseConfig(ReadConfig(argv[2])));
+    for (bool dense : {false, true}) Run(api, scratch.root, dense);
+  }
   Require(dlclose(so) == 0, "dlclose");
   return 0;
 } catch (const std::exception& e) {

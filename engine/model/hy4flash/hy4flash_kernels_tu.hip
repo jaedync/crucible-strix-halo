@@ -119,8 +119,8 @@ int PassRows(const Hy4Pass& p) {
 }
 
 void Project(const Hy4Pass& p, const Hy4DeviceLinear& w, Hy4Region input, Hy4Region output) {
-  RunHy4DeviceLinearTu(w, Hy4Ptr(p, input), p.batch.rows, Hy4Stride(input), Hy4Ptr(p, output),
-                       Hy4Stride(output), Hy4Scratch(p), p.exact_mode, p.stream);
+  RunHy4TargetLinear(w, Hy4Ptr(p, input), p.batch.rows, Hy4Stride(input), Hy4Ptr(p, output),
+                     Hy4Stride(output), Hy4Scratch(p), p);
 }
 
 void FeedForward(const Hy4DeviceMlp& mlp, const Hy4Pass& p, Hy4Region gate, Hy4Region up, Hy4Region dst) {
@@ -156,7 +156,7 @@ void RunHy4GatherHeadTu(const int32_t* ids, int count, float* saved, const Hy4Pa
 void RunHy4IhcPreTu(const Hy4DeviceIhc& hc, const uint16_t* norm, bool head, const Hy4Pass& p) {
   const int rows = PassRows(p);
   const auto& l = p.workspace.layout;
-  const int splits = p.exact_mode || rows >= kHy4FlashMinRows ? 1 : 4;
+  const int splits = p.exact_mode || (!p.DecodeMath() && rows >= kHy4FlashMinRows) ? 1 : 4;
   const int cols = 1 + (head ? kHcMult : 2 * kHcMult);
   const auto* x = Hy4Ptr(p, l.streams);
   const int stride = Hy4Stride(l.streams);

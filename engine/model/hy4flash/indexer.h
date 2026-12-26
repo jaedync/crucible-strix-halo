@@ -191,8 +191,8 @@ inline void Compress(const Hy4DeviceIndexer& m, int source, const double* freq, 
   float* keys = Hy4Ptr(pass, w.index_keys);
   const Pool pool{m.token_norm_bf16, m.key_norm, m.intra_group_ape, freq, pass.axes, pass.paging,
                   source, pass.exact_mode};
-  RunHy4DeviceLinearTu(m.token_key, Hy4Ptr(pass, w.normalized), rows, Hy4Stride(w.normalized), keys, kIdxDim,
-                       Hy4Scratch(pass), pass.exact_mode, pass.stream);
+  RunHy4TargetLinear(m.token_key, Hy4Ptr(pass, w.normalized), rows, Hy4Stride(w.normalized), keys, kIdxDim,
+                     Hy4Scratch(pass), pass);
   if (pass.batch.slots > 1 || rows <= kVerifyRows) {
     Hy4IdxCompressStepKernel<<<pass.batch.slots, 128, 0, pass.stream>>>(
         pass.batch, pool, keys, m.key_value.weight_f32, m.key_gate.weight_f32, pass.verify);
@@ -696,11 +696,17 @@ __global__ void __launch_bounds__(256) Hy4IdxExportKernel(
   }
 }
 
+inline bool HalfQuery(const Hy4Pass& p) {
+  return p.paging.compact_index && !p.DecodeMath() && p.batch.rows >= kVerifyRows;
+}
+
 inline void Score(const Hy4Pass& pass, int source, Queries q, Panel panel, int count) {
   const auto stream = pass.stream;
-  const bool cold = pass.batch.rows == 1 && panel.end >= kHy4IndexWindow;
+  // The warm path adds pairs of heads first. Keep a single summation order
+  // in decode even when a longer peer changes the index bucket.
+  const bool cold = pass.DecodeMath();
   const int width = panel.end - panel.start;
-  if (pass.paging.compact_index && pass.batch.rows >= kVerifyRows) {
+  if (HalfQuery(pass)) {
     Hy4IdxScoreF16WmmaKernel<<<dim3((width + 127) / 128, count), 256, 0, stream>>>(
         pass.batch, source, pass.paging, q, panel);
   } else {
@@ -777,12 +783,13 @@ inline void LaunchHy4CompressedIndexer(const Hy4DeviceIndexer& m, int source, co
   const index_detail::Queries x{Hy4Ptr(pass, w.index_q), Hy4Ptr(pass, w.branch), Hy4Ptr(pass, w.attention),
                                 Hy4Stride(w.index_q), Hy4Stride(w.branch)};
   if (limit > kIdxTopK) {
-    RunHy4DeviceLinearTu(m.query, Hy4Ptr(pass, w.q_latent), rows, Hy4Stride(w.q_latent), x.q, x.q_stride,
-                         Hy4Scratch(pass), pass.exact_mode, pass.stream);
-    RunHy4DeviceLinearTu(m.head_weight, Hy4Ptr(pass, w.normalized), rows, Hy4Stride(w.normalized),
-                         x.weights, x.weight_stride, Hy4Scratch(pass), pass.exact_mode, pass.stream);
+    RunHy4TargetLinear(m.query, Hy4Ptr(pass, w.q_latent), rows, Hy4Stride(w.q_latent), x.q, x.q_stride,
+                       Hy4Scratch(pass), pass);
+    RunHy4TargetLinear(m.head_weight, Hy4Ptr(pass, w.normalized), rows, Hy4Stride(w.normalized),
+                       x.weights, x.weight_stride, Hy4Scratch(pass), pass);
+    const bool half = index_detail::HalfQuery(pass);
     index_detail::Hy4IdxRotateQueryKernel<<<dim3(rows, kIdxHeads / 8), 256, 0, pass.stream>>>(
-        pass.batch, x, pass.axes, inv_freq, pass.exact_mode, pass.paging.compact_index && rows >= kVerifyRows);
+        pass.batch, x, pass.axes, inv_freq, pass.exact_mode, half);
     HIP_OK(hipGetLastError());
   }
   auto* ids = Hy4Ptr<int>(pass, w.index_groups);

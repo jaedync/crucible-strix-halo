@@ -65,7 +65,7 @@ inline Options ParseFlags(const ServeConfig& config) {
   initial.context = h::kMaxContext;
   Options o = Defaults(initial);
   auto& sc = o.session;
-  sc.host_reserve_mib = 6144;
+  sc.host_reserve_mib = int(h::Hy4ArenaRequest{}.reserve_bytes >> 20);
   sc.kv_pages_per_segment = h::kHy4FlashKvDefaultPagesPerSegment;
   ServeArgs args(kFamily, config.args);
   while (args.Next()) {

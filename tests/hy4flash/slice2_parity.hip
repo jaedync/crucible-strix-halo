@@ -1070,11 +1070,6 @@ void TestWindows(const Attention& model) {
   std::cout << "MLA projections, tiers, paged attention, flash and SWA wrap passed" << std::endl;
 }
 
-void CompareRows(const char* name, const Vec& got, const Vec& ref) {
-  if (crucible::NumericsExact()) Same(name, got, ref);
-  else Near(name, got, ref, 2e-3f);
-}
-
 void TestBatch(const Attention& model, const Indexer& index) {
   const int src = kSparseSource[41];
   Fixture single(kVerifyRows, 1, 1, false), batch(kMaxBatchRows, kMaxBatchSlots, 1);
@@ -1114,7 +1109,7 @@ void TestBatch(const Attention& model, const Indexer& index) {
     Check(hipMemset(single.p.batch.slot[0].tails, 0, kGroupTailBytes));
     auto row = run(single, count - 1, 1);
     expected.insert(expected.end(), row.begin(), row.end());
-    CompareRows("C=1..16 sparse o_proj", run(batch, 0, count), expected);
+    Same("C=1..16 sparse o_proj", run(batch, 0, count), expected);
   }
 
   // Compare packed verify (including the final legal row_slot entry) against
@@ -1122,7 +1117,7 @@ void TestBatch(const Attention& model, const Indexer& index) {
   auto swa = [&](Fixture& f, int base, Ids counts) {
     Ids starts;
     for (int s = 0; s < int(counts.size()); ++s) {
-      starts.push_back((base + s) % 11);
+      starts.push_back(504 + (base + s) % 11);
       f.d.Upload(f.p.batch.slot[s].swa, Ring(starts.back(), base + s));
     }
     Stage(f, starts, counts, false, base);
@@ -1144,7 +1139,7 @@ void TestBatch(const Attention& model, const Indexer& index) {
     Vec ref;
     for (int s = 0; s < count; ++s)
       ref.insert(ref.end(), reference[s].begin(), reference[s].begin() + counts[s] * kHeadsSwa * kVHead);
-    CompareRows("C=1..16 packed SWA", swa(batch, 0, counts), ref);
+    Same("C=1..16 packed SWA", swa(batch, 0, counts), ref);
   }
   std::cout << "C=1..16 and 128-row verify passed" << std::endl;
 }
