@@ -45,7 +45,7 @@ RANKS = {
 # it into the model config); every switch read goes through the registry;
 # image and state digests use SHA-256 (design decision, Oct 10).
 LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/model/inkling2/geometry.h',
-                    'engine/model/muse_glimmer/geometry.h',
+                    'engine/model/muse_glimmer/geometry.h', 'engine/model/hy4flash/geometry.h',
                     'engine/model/glm5next/geometry.h', 'engine/model/deepseekv41/geometry.h',
                     'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h',
                     'engine/runtime/meminfo.h', 'engine/runtime/dflash_tree.h',
