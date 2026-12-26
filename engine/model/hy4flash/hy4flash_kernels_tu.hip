@@ -234,7 +234,8 @@ void RoutedProject(ExpertJob j, int capacity, Hy4Stream stream) {
     Hy4MoeExactGemvKernel<true, false><<<j.routes * (kLatentMoe / 256), 128, 0, stream>>>(j);
   } else {
     if constexpr (packed) {
-      const dim3 grid(kLatentMoe / 64, capacity);
+      constexpr int columns = Height == kHy4PairRows ? 128 : 64;
+      const dim3 grid(kLatentMoe / columns, capacity);
       Hy4RouteProjectKernel<4, Height><<<grid, 128, 0, stream>>>(j);
       Hy4RouteProjectKernel<5, Height><<<grid, 128, 0, stream>>>(j);
     } else {

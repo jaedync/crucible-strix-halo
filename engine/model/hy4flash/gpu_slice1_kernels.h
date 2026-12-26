@@ -939,11 +939,18 @@ __global__ void __launch_bounds__(128) Hy4RouteProjectKernel(ExpertJob j) {
   if (!tile.count) return;
   const auto w = j.Linear(tile.id);
   if (w.exl3_k != K || w.front_s) return;
-  __shared__ uint32_t ws[kGemmWeightWords];
   const Exl3GemmJob job{w.tiles, reinterpret_cast<const __half*>(j.packed), j.partial, nullptr,
                         kLatentMoe, kMoeInter, tile.first + tile.count, 1, K, j.packed_pitch, 0};
-  const Exl3GemmItem item{0, 0, tile.first, int(blockIdx.x * 4)};
-  Exl3GemmBody<K, Height / 16, true, false, 1, false, true, true, false>(job, item, ws);
+  if constexpr (Height == kHy4PairRows) {
+    // Reuse each activation across two output tiles. A partial final tile
+    // must stop at this expert's last route, not at the end of the batch.
+    __shared__ uint32_t ws[kGemmPairWords];
+    MoeWindowBody<K, Height / 16, 2>(job, {0, 0, tile.first, int(blockIdx.x * 8)}, ws);
+  } else {
+    __shared__ uint32_t ws[kGemmWeightWords];
+    const Exl3GemmItem item{0, 0, tile.first, int(blockIdx.x * 4)};
+    Exl3GemmBody<K, Height / 16, true, false, 1, false, true, true, false>(job, item, ws);
+  }
 }
 
 // All official routed widths use K4/K5 engine order. Unusual checkpoint
