@@ -140,7 +140,7 @@ Every safety invariant is broken by at least one model mutant or defect check.
 ## How to run
 
 ```bash
-node /home/jaedy/dev/pi-extras/skills/formal-verification/scripts/fv.mjs check tests/formal/hy41-paged-kv/fv.json
+node ~/dev/pi-extras/skills/formal-verification/scripts/fv.mjs check tests/formal/hy41-paged-kv/fv.json
 python3 tests/formal/hy41-paged-kv/replay.py
 python3 tests/formal/hy41-paged-kv/code_mutants.py
 g++ -std=c++20 -O2 -UNDEBUG -fsanitize=address,undefined -pthread tests/formal/hy41-paged-kv/engine_rules_probe.cpp -o /tmp/hy41_probe && /tmp/hy41_probe
