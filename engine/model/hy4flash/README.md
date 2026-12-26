@@ -27,14 +27,13 @@ Run `hy4flash_inspect PACK` to check the checkpoint directory. Use `--engram-dir
 Build `test_hy4flash_e2e_gpu` to test the linked library. Run the following commands from the repository root.
 Set `BUILD` to the CMake build directory. Use a private directory on a filesystem that supports sparse files for `SCRATCH`.
 The synthetic checkpoint uses the full model dimensions. It requires the same GPU memory class as the real checkpoint.
+Run both tests with the default settings. Then run both tests with the `EXACT` switch set to `1`.
 
 ```sh
 plugin="$BUILD/lib/libcrucible_hy4flash.so"
 test_bin="$BUILD/bin/test_hy4flash_e2e_gpu"
-for exact in 0 1; do
-  CRUCIBLE_EXACT=$exact "$test_bin" "$plugin" tests/hy4flash/config.json "$SCRATCH"
-  CRUCIBLE_EXACT=$exact "$test_bin" "$plugin" --pack "$PACK" "$SCRATCH"
-done
+"$test_bin" "$plugin" tests/hy4flash/config.json "$SCRATCH"
+"$test_bin" "$plugin" --pack "$PACK" "$SCRATCH"
 ```
 
 The real test uses the Honkware pack with its K4 table and EXL3 draft.
