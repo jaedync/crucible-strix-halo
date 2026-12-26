@@ -110,7 +110,10 @@ fn available(tools: &[Value]) -> Result<String> {
         let spec = Dict::from([
             ("name".into(), Value::str(field(f, "name")?)),
             ("description".into(), Value::str(f.get("description").and_then(Value::as_str).unwrap_or_default())),
-            ("parameters".into(), f.get("parameters").cloned().unwrap_or_else(|| Value::Dict(Dict::new()))),
+            (
+                "parameters".into(),
+                f.get("parameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(|| Value::Dict(Dict::new())),
+            ),
         ]);
         definitions.push(Value::Dict(Dict::from([
             ("type".into(), Value::str("function")),
@@ -215,7 +218,8 @@ pub fn prompt_with_replies(
                             out.extend([Control(THINK), Text(s.into()), Control(END_THINK)]);
                         }
                     }
-                    let reply = replies.and_then(|replies| {
+                    // Responses can split one reply around a thought. A fragment is not a complete remembered reply.
+                    let reply = replies.filter(|_| group.len() == 1).and_then(|replies| {
                         let reply = reply_text(m)?;
                         let controls = replies.find(&reply);
                         (!controls.is_empty()).then_some((reply, controls))

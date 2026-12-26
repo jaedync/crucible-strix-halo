@@ -28,7 +28,11 @@ impl CompletionResponse {
             None => thinking,
         };
         let text = &self.raw_text[raw..];
-        let blank = !text.is_empty() && text.trim().is_empty();
+        // Keep the complete native prefix, including dropped controls and partial whitespace scalars.
+        let blank = match &self.nemochonk {
+            Some(parser) => parser.answering() && !self.answered,
+            None => !text.is_empty() && text.trim().is_empty(),
+        };
         if self.thinking() || closed || (blank && self.answer_from + 1 == n) {
             self.answer_from = n;
         }
@@ -97,6 +101,8 @@ impl CompletionResponse {
         self.base = old.base;
         self.sink = old.sink;
         self.headers_sent = old.headers_sent;
+        // Replaying the kept tokens was silent. The original stream already sent this many characters.
+        self.displayed = old.displayed;
         self.adapted = old.adapted;
         self.place = old.place;
         self.closed = old.closed;

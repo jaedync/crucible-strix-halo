@@ -106,7 +106,9 @@ impl NativeTokenizer {
         match &self.kind {
             Kind::NemoChonk { tokenizer, replies } => {
                 let marks = nemochonk::dropped_controls(ids, |run| tokenizer.decode(run).ok(), &content);
-                marks.into_iter().for_each(|marks| replies.remember(&content, marks));
+                // A stop can leave the same visible reply as an earlier call. Without an exact match we cannot
+                // distinguish the two histories, so invalidate any earlier control positions for this text.
+                replies.remember(&content, marks.unwrap_or_default());
             }
             Kind::Hf { tokenizer, template, muse_replies, .. } if template.muse_glimmer => {
                 let marks = tokenizer.decode(ids, false).ok().and_then(|raw| muse_glimmer::reply_marks(&raw, &content));

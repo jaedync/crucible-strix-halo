@@ -5,6 +5,7 @@
 #include "g64.h"
 #include "huffman_device.h"
 #include "mxfp8.h"
+#include "native_tile.h"
 #include "short_prompt.h"
 
 namespace crucible::nemochonk::kernels::native_prefill {
@@ -149,6 +150,63 @@ inline hipError_t ExpandQ8(g64::Matrix matrix, uint16_t* tile, hipStream_t strea
   return hipGetLastError();
 }
 
+// Expand panel-layout Q8_G64 (bits==8, panel==true, k==3072, e.g. MoE down/gate and DSA ik)
+// directly into TileProduct's 128-row-striped BF16 layout with unit-stride PanelOffset loads.
+__global__ void __launch_bounds__(256) ExpandQ8PanelTile(g64::Matrix matrix, uint16_t* __restrict__ dst) {
+  __shared__ U32x4 smem[16][32];
+  const unsigned t = threadIdx.x;
+  const unsigned c_sub = t >> 7;        // 0..1 (which 64-col sub-block in 128-col strip)
+  const unsigned r = (t >> 2) & 31u;    // 0..31 within 32-row block
+  const unsigned c_in = t & 3u;         // 0..3 (16-element chunk within 64-col strip)
+  const unsigned c = (c_sub << 2) | c_in;
+  const unsigned kc = blockIdx.x;       // 0..23 (3072 / 128)
+  const unsigned rb = blockIdx.y;       // 0..n/32-1
+  const unsigned off = rb * 32u * 3072u + kc * 4096u + t * 16u;
+
+  const auto vr = StreamRsrc(reinterpret_cast<const uint32_t*>(matrix.values), unsigned(matrix.n) * 3072u);
+  const U32x4 raw = LoadB128<linear::kCold>(vr, off, 0);
+  const unsigned row = rb * 32u + r;
+  const float scale = format::Expand(matrix.scales[row * 48u + kc * 2u + c_sub]);
+
+  U32x4 v[2];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t w = raw[i];
+    unsigned pair[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const unsigned bits = __float_as_uint(g64::Signed<false>(w, j) * scale);
+      pair[j] = bits + 0x7fffu + ((bits >> 16) & 1u);
+    }
+    v[i >> 1][(i & 1) * 2 + 0] = __builtin_amdgcn_perm(pair[1], pair[0], 0x07060302u);
+    v[i >> 1][(i & 1) * 2 + 1] = __builtin_amdgcn_perm(pair[3], pair[2], 0x07060302u);
+  }
+
+  smem[c * 2u + 0u][r ^ c] = v[0];
+  smem[c * 2u + 1u][r ^ c] = v[1];
+  linear::PanelSync();
+
+  const unsigned sr = t & 31u;
+  const unsigned sw = t >> 5;
+  const unsigned tile = rb >> 2;
+  const unsigned sub = rb & 3u;
+  auto* d = reinterpret_cast<U32x4*>(dst) +
+            (size_t(tile) * size_t(3072u >> 3) + size_t(kc * 16u)) * 128u + size_t(sub * 32u);
+  d[size_t(sw) * 128u + sr] = smem[sw][sr ^ (sw >> 1)];
+  d[size_t(sw + 8u) * 128u + sr] = smem[sw + 8u][sr ^ ((sw + 8u) >> 1)];
+}
+
+inline hipError_t ExpandQ8Panel(g64::Matrix matrix, uint16_t* tile, hipStream_t stream = nullptr) {
+  if (!matrix.values || !matrix.scales || !tile || matrix.bits != 8 || !matrix.panel ||
+      matrix.k != 3072 || matrix.n <= 0 || matrix.n % 128 != 0 ||
+      int64_t(matrix.n) * int64_t(matrix.k) > INT32_MAX) {
+    return hipErrorInvalidValue;
+  }
+  const dim3 grid(3072u / 128u, unsigned(matrix.n / 32));
+  ExpandQ8PanelTile<<<grid, 256, 0, stream>>>(matrix, tile);
+  return hipGetLastError();
+}
+
 // Expand a narrow row-major Q8_G64 matrix (e.g. DSA indexer weights_proj: 4 x 3072) to row-major BF16.
 __global__ void __launch_bounds__(256) ExpandQ8RowsKernel(g64::Matrix matrix, uint16_t* __restrict__ dst,
                                                           unsigned count) {
@@ -192,6 +250,8 @@ inline hipError_t ProjectMx8Tiles(Mx8Matrix matrix, const uint16_t* packed, floa
     const auto status = ExpandMx8(matrix, tile);
     if (status != hipSuccess) return status;
   }
+  if (rows >= 256 && (matrix.n >= 3072 || rows >= 4096))
+    return native_tile::Launch<native_tile::Out::kRounded>(packed, tile, y, matrix.n, matrix.k, rows);
   return g64::MultiplyPanel<true>(packed, tile, y, matrix.n, matrix.k, rows);
 }
 
@@ -232,12 +292,14 @@ inline hipError_t ProjectMx8DensePair(Mx8Matrix w1, Mx8Matrix w2, const float* x
     status = ExpandMx8(w1, tile_w1);
     if (status != hipSuccess) return status;
   }
-  status = g64::MultiplyTiles<128, true>(packed, tile_w1, mid, w1.n, w1.k, rows, activation);
+  status = native_tile::MultiplyActivatedPanel(packed, tile_w1, mid, w1.n, w1.k, rows, activation);
   if (status != hipSuccess) return status;
   if (!w2_preexpanded) {
     status = ExpandMx8(w2, tile_w2);
     if (status != hipSuccess) return status;
   }
+  if (rows >= 256)
+    return native_tile::Launch<native_tile::Out::kRounded>(mid, tile_w2, y, w2.n, w2.k, rows);
   return g64::MultiplyPanel<true>(mid, tile_w2, y, w2.n, w2.k, rows);
 }
 
