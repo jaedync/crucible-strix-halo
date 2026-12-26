@@ -1,0 +1,304 @@
+//! Allocation oracles for the shared CLI and direct startup estimates.
+use super::*;
+use crate::testkit::TestDir;
+
+fn qsa(model: &str, layout: QsaLayout, moe: MoeFit) -> UmaBudget {
+    let dir = TestDir::new(std::thread::current().name().unwrap_or("qsa-admission"));
+    dir.write("config.json", &format!(r#"{{"model_type":"{model}","hidden_size":2048}}"#));
+    let (fp, storage, moe) = measure_checkpoint_for_window(&dir.0, 4096, None, moe);
+    assert_eq!(fp.family.is_qwen4(), model == "qwen4_moe");
+    layout.budget(&dir.0, &fp, storage, moe)
+}
+
+#[test]
+fn qsa_zero_cache_has_a_floor_only_for_the_shared_pool() {
+    for (static_backend, short_streams, cache_mib, expected) in
+        [(false, 0, 0, 2048), (true, 0, 0, 0), (false, 1, 0, 0), (false, 0, 1024, 1024)]
+    {
+        let layout = QsaLayout {
+            streams: 2,
+            ctx: 8192,
+            short_ctx: 2048,
+            static_backend,
+            short_streams,
+            cache_mib,
+            ..Default::default()
+        };
+        assert_eq!(qsa("qwen4_moe", layout, MoeFit::default()).cache, expected * BYTES_PER_MIB);
+    }
+}
+
+#[test]
+fn glm_zero_cache_covers_the_store_and_the_incoming_checkpoint() {
+    let mut cfg = formats::Glm5NextConfig::flash_53(false);
+    for (heads, expected) in [(64, 512 * BYTES_PER_MIB), (128, 4 * (34 * 16384 * (256 + 36) + 11 * 4096 + 16384))] {
+        cfg.kda_num_heads = heads;
+        let fit =
+            |cache| memory_fit::glm5next_layout_fits_uma(u64::MAX, 0, 0, &cfg, 1, 4096, 0, 0, cache, true).unwrap();
+        assert_eq!(fit(0), fit(1024) - 1024 * BYTES_PER_MIB + expected);
+        let checkpoint = 34 * heads as u64 * 128 * (256 + 36) + 11 * 4096 + 16384;
+        assert_eq!(fit(1), fit(1024) - 1024 * BYTES_PER_MIB + 4 * checkpoint);
+    }
+}
+
+#[test]
+fn deepseek_zero_uses_the_store_floor_not_the_glm_default() {
+    let cfg = formats::DeepseekV41Config::flash_41(false);
+    for (mtp, checkpoint) in [(true, 2_930_704), (false, 2_727_952)] {
+        let fit = |cache| {
+            memory_fit::deepseekv41_layout_fits_uma_with_vision(
+                u64::MAX,
+                0,
+                0,
+                &cfg,
+                1,
+                4096,
+                0,
+                0,
+                cache,
+                256,
+                mtp,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(fit(0), fit(512) - 512 * BYTES_PER_MIB + 4 * checkpoint);
+        assert_eq!(fit(1), fit(0));
+    }
+}
+
+#[test]
+fn qsa_vision_prices_the_encoder_and_each_live_image_slot() {
+    for (model, hidden) in [("qwen4_moe", 2048), ("qwen4_exp", 2560)] {
+        let moe = MoeFit { prefill: Some(256), ..Default::default() };
+        let text = QsaLayout { streams: 8, ctx: 262_144, ..Default::default() };
+        let vision = QsaLayout { vision: true, ..text };
+        let delta = qsa(model, vision, moe).total() - qsa(model, text, moe).total();
+        let slot = 72 * BYTES_PER_MIB + (256 + 8190) * hidden * 2 + 262_144 * 16;
+        assert_eq!(delta, 456 * BYTES_PER_MIB + 8 * slot, "{model}");
+        let serial = MoeFit { serial: true, ..moe };
+        let text = QsaLayout { streams: 1, static_backend: true, ..text };
+        let vision = QsaLayout { vision: true, ..text };
+        let delta = qsa(model, vision, serial).total() - qsa(model, text, serial).total();
+        assert_eq!(delta, 528 * BYTES_PER_MIB + 262_144 * (2 * hidden + 16), "{model} serial");
+    }
+}
+
+#[test]
+fn qwen4_dflash_charges_shared_q4_q8_arenas_bulk_taps_and_slot_rings() {
+    for streams in [1, 8, 16] {
+        let layout = QsaLayout { streams, ctx: 262_144, ..Default::default() };
+        let target = MoeFit { prefill: Some(256), ..Default::default() };
+        let draft = MoeFit { dflash: true, ..target };
+        let delta = qsa("qwen4_moe", layout, draft).total() - qsa("qwen4_moe", layout, target).total();
+        let arena = 410_192_384 + 8_304_128 + streams as u64 * 10_485_760;
+        assert_eq!(delta, (arena + 256 * 40_960).max(410_192_384 + 41_943_040));
+        let zero = MoeFit { prefill: Some(0), ..draft };
+        let plain = MoeFit { dflash: false, ..zero };
+        let zero_delta = qsa("qwen4_moe", layout, zero).total() - qsa("qwen4_moe", layout, plain).total();
+        assert_eq!(delta, zero_delta);
+        let joined = MoeFit { prefill: Some(4096), ..draft };
+        let plain = MoeFit { dflash: false, ..joined };
+        let delta = qsa("qwen4_moe", layout, joined).total() - qsa("qwen4_moe", layout, plain).total();
+        assert_eq!(delta, arena + 19_968 * 40_960);
+    }
+}
+
+#[test]
+fn inkling_mtp_defaults_to_full_attention_when_local_layers_are_absent() {
+    let dir = TestDir::new("inkling-mtp-layers");
+    dir.write("config.json", r#"{"model_type":"inkling2_loop","mtp_config":{"num_hidden_layers":3}}"#);
+    let cfg = formats::inkling2_config(&dir.0).unwrap();
+    assert_eq!((cfg.mtp_full_layers, cfg.mtp_sliding_layers), (3, 0));
+}
+
+#[test]
+fn inkling_rejects_unsupported_loop_counts_before_counting_visits() {
+    let dir = TestDir::new("inkling-mtp-loop");
+    dir.write("config.json", r#"{"model_type":"inkling2_loop","loop_config":{"num_passes":9223372036854775807}}"#);
+    assert!(formats::inkling2_config(&dir.0).is_err());
+}
+
+#[test]
+fn inkling_draft_upload_includes_the_host_copy_before_session_allocation() {
+    let dir = TestDir::new("inkling-draft-peak");
+    dir.write("config.json", r#"{"model_type":"inkling2_loop"}"#);
+    let fp = measure_checkpoint(&dir.0);
+    let layout = UmaDefaults {
+        class: MemoryClass::Full128G,
+        streams: 1,
+        ctx: 1024,
+        short_ctx: 0,
+        short_streams: 0,
+        host_reserve_mib: 0,
+        conversation_cache_mib: 0,
+    };
+    for (dflash, peak) in [(true, 2 * 989_966_848), (false, 1_271_591_488 + 747_827_968 - 635_795_744)] {
+        let cfg = formats::Inkling2Config::mini(!dflash);
+        let moe = MoeFit { prefill: Some(256), dflash, ..Default::default() };
+        let need = layout.inkling_fit(u64::MAX, &fp, &cfg, moe, false).unwrap();
+        assert!(need >= peak, "dflash={dflash} {need} < {peak}");
+        assert_eq!(layout.inkling_fit(need - 1, &fp, &cfg, moe, false), Err(need));
+    }
+}
+
+#[test]
+fn inkling_mtp_allocates_one_warm_workspace_and_one_verification_buffer() {
+    let dir = TestDir::new("inkling-mtp-fit");
+    dir.write("config.json", r#"{"model_type":"inkling2_loop"}"#);
+    let fp = measure_checkpoint(&dir.0);
+    let cfg = formats::Inkling2Config::mini(true);
+    // Three rows of convolution history and one FP32 recurrent vector.
+    let target = (40 * 1024 + 8 * 4096) * 4096 + 48 * 6656 * 3 * 4;
+    assert_eq!(memory_fit::inkling2_stream_bytes(&cfg, 4096, true), target + (2 * 1024 + 4096) * 8192 + 9216);
+    for (rows, extra) in [(256, 40_694_528), (2048, 137_949_952), (4096, 249_099_008)] {
+        for streams in [1, 8] {
+            let layout = UmaDefaults {
+                class: MemoryClass::Full128G,
+                streams,
+                ctx: 65_536,
+                short_ctx: 0,
+                short_streams: 0,
+                host_reserve_mib: 0,
+                conversation_cache_mib: 0,
+            };
+            let moe = MoeFit { prefill: Some(rows), ..Default::default() };
+            let need = layout.inkling_fit(u64::MAX, &fp, &cfg, moe, false).unwrap();
+            let base = fp.weights_bytes
+                + fp.head_screen_bytes
+                + moe.inkling_workspace(streams, false)
+                + streams as u64 * memory_fit::inkling2_stream_bytes(&cfg, 65_536, true);
+            assert_eq!(need - base, extra + 112_032_224);
+        }
+    }
+}
+
+#[test]
+fn muse_exact_defaults_to_256_rows_without_an_expansion_tile() {
+    let cfg = formats::MuseGlimmerConfig::model_15_30b();
+    let layout = crate::cli::muse_fit::Layout {
+        full: (1, 4096),
+        short: (0, 0),
+        cache_mib: 0,
+        prefill_rows: 0,
+        draft: None,
+        exact: true,
+    };
+    let fast =
+        memory_fit::muse_glimmer_layout_fits_uma_with_prefill(u64::MAX, 0, 0, &cfg, 1, 4096, 0, 0, 0, 256, false)
+            .unwrap();
+    let exact = fast - 2 * 6656 * 19968;
+    assert_eq!(layout.fits(exact, 0, 0, &cfg), Ok(exact));
+    assert_eq!(layout.fits(exact - 1, 0, 0, &cfg), Err(exact));
+}
+
+#[test]
+fn muse_glimmer_adds_the_draft_ring_and_pending_taps_per_slot() {
+    let cfg = formats::MuseGlimmerConfig::model_15_30b();
+    let fit =
+        |streams| memory_fit::muse_glimmer_layout_fits_uma(u64::MAX, 0, 0, &cfg, streams, 4096, 0, 0, 0, true).unwrap();
+    let ring = 5 * 2048 * 1024 * 4;
+    let taps = 128 * 5 * 6656 * 4;
+    let shared = |n| memory_fit::muse_glimmer_workspace_bytes(&cfg, n, 2048, true);
+    assert_eq!(
+        (fit(8) - shared(8)) - (fit(7) - shared(7)),
+        memory_fit::muse_glimmer_stream_bytes(&cfg, 4096) + ring + taps
+    );
+}
+
+// Match the 45 dense tensors and 36 linear maps of kMuseGlimmer15DFlash. A sparse
+// file exercises the actual header reader without materializing a multi-GiB assistant.
+fn muse_pack(path: &Path, dense: &str, bits: u64) -> fs::File {
+    use std::io::Write;
+    let d = 6656u64;
+    let mut vectors = vec![256 * d, 202048 * 256, 202048 * 256, d, d];
+    let mut maps = vec![(5 * d, d)];
+    for _ in 0..5 {
+        vectors.extend([4 * d, 4 * d, d * 1664, d * 1664, d, d, 128, 128]);
+        maps.extend([(d, 4096), (d, 1024), (d, 1024), (4096, d), (d, 19968), (d, 19968), (19968, d)]);
+    }
+    let mut tensors = Vec::new();
+    let mut end = 0u64;
+    let mut add = |suffix: &str, dtype: &str, bytes: u64| {
+        let id = tensors.len();
+        let start = end;
+        end += bytes;
+        tensors.push(format!(r#""{id}.{suffix}":{{"dtype":"{dtype}","data_offsets":[{start},{end}]}}"#));
+    };
+    let elem = if dense == "F32" { 4 } else { 2 };
+    for n in vectors {
+        add("weight", dense, n * elem);
+    }
+    for (input, output) in maps {
+        if bits == 16 {
+            add("weight", dense, input * output * elem);
+        } else {
+            add("trellis", "I16", input * output * bits / 8);
+            add("suh", "F16", input * 2);
+            add("svh", "F16", output * 2);
+            add("mul1", "I32", 4);
+        }
+    }
+    let header = format!("{{{}}}", tensors.join(","));
+    let mut f = fs::File::create(path).unwrap();
+    f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    f.write_all(header.as_bytes()).unwrap();
+    f.set_len(8 + header.len() as u64 + end).unwrap();
+    f
+}
+
+#[test]
+fn muse_glimmer_auto_fit_measures_dense_and_packed_assistants() {
+    let ckpt = TestDir::new("muse-target");
+    let draft = TestDir::new("muse-assistant");
+    ckpt.write("config.json", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#);
+    ckpt.write("model.safetensors.index.json", r#"{"metadata":{"total_size":19327352832}}"#);
+    draft.write(
+        "config.json",
+        r#"{"architectures":["DFlash2DraftModel"],"hidden_size":6656,
+        "num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+        "sliding_window":2048,"intermediate_size":19968,"dflash_config":{"target_layer_ids":[1,13,25,37,49],
+        "block_size":16,"selector_rank":256,"selector_top_k":16,"conv_kernel_size":2,"conv_group_size":16}}"#,
+    );
+    let args = [
+        "crucible",
+        "--offline",
+        "--no-state-dir",
+        ckpt.0.to_str().unwrap(),
+        "--dflash",
+        draft.0.to_str().unwrap(),
+        "--dflash-tree",
+        "--streams=8",
+        "--ctx=32768",
+        "--conversation-cache-mib=0",
+        "--memory-reserve-gib=8",
+        "--prefill=2048",
+    ]
+    .map(String::from);
+    let prepare = |limit| {
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20),
+            mem_available_kb: None,
+            hard_cap_kb: Some(limit),
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        crate::cli::zero_config::prepare_serve_with(&args, None, &host, &Default::default(), &Default::default())
+    };
+    let file = draft.0.join("model.safetensors");
+    for (dtype, bits, limit) in [
+        ("BF16", 16, 38_820_477),
+        ("F32", 16, 38_820_477),
+        ("F16", 16, 38_820_477),
+        ("BF16", 8, 36_325_695),
+        ("BF16", 6, 35_701_695),
+        ("F16", 4, 35_077_695),
+        ("BF16", 3, 34_765_695),
+    ] {
+        let f = muse_pack(&file, dtype, bits);
+        prepare(limit).unwrap();
+        assert!(prepare(limit - 1).is_err(), "{dtype}/{bits}: one KiB short");
+        f.set_len(f.metadata().unwrap().len() - 1).unwrap();
+        assert!(prepare(128 << 20).is_err(), "truncated draft payload");
+    }
+}

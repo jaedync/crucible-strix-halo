@@ -364,6 +364,7 @@ fn check_inkling_uma_fit(
 }
 
 fn check_muse_glimmer_uma_fit(
+    exact: bool,
     host: &HostMemory,
     fp: &uma_fit::CheckpointFootprint,
     moe: &MoeFit,
@@ -380,19 +381,11 @@ fn check_muse_glimmer_uma_fit(
         return FitCheck::HardError(msg);
     }
     if fp.weights_bytes > 0 {
-        if let Err(need) = memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
-            budget,
-            fp.weights_bytes,
-            eff.reserve_bytes(),
-            cfg,
-            eff.full_streams(),
-            eff.ctx,
-            eff.short_streams,
-            eff.short_ctx,
-            eff.cache_mib,
-            moe.prefill.unwrap_or(0),
-            moe.dflash,
-        ) {
+        let plan = crate::cli::muse_fit::Layout {
+            full: (eff.full_streams(), eff.ctx), short: (eff.short_streams, eff.short_ctx), cache_mib: eff.cache_mib,
+            prefill_rows: moe.prefill.unwrap_or(0), draft: moe.muse_draft(), exact,
+        };
+        if let Err(need) = plan.fits(budget, fp.weights_bytes, eff.reserve_bytes(), cfg) {
             return FitCheck::HardError(eff.format_refusal(
                 label,
                 need,
@@ -445,7 +438,7 @@ pub(super) fn check_family_uma_fit(
         UmaSizing::DeepseekV41 => check_deepseek_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
         UmaSizing::Glm => check_glm_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
         UmaSizing::Inkling => check_inkling_uma_fit(host, fp, moe, rec, flags, run, inject_ctx),
-        UmaSizing::MuseGlimmer => check_muse_glimmer_uma_fit(host, fp, moe, rec, flags, inject_ctx),
+        UmaSizing::MuseGlimmer => check_muse_glimmer_uma_fit(run.exact, host, fp, moe, rec, flags, inject_ctx),
         UmaSizing::Qsa | UmaSizing::DenseQsa => check_qsa_uma_fit(host, fp, qsa, run.vision),
     }
 }
@@ -487,7 +480,7 @@ pub(super) fn apply_ple_margin(
             cache = cache.min(available.saturating_sub(reserve.max(0) as u64) as i64);
         }
         rec.conversation_cache_mib = cache;
-        need.cache = (cache as u64) << 20;
+        need.cache = uma_fit::qsa_cache_bytes(cache, paged_qsa);
     }
     let cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
     let reserve = dec.effective_host_reserve_mib;

@@ -463,14 +463,16 @@ pub(crate) fn validate_phase_sampling(
     }))
 }
 
-fn resolve_phase_sampling(r: &mut Request, controls: &Dict, vocab: i64, preset: &str) -> Result<(), ApiError> {
+fn resolve_phase_sampling(r: &mut Request, controls: &Dict, options: &ValidateOptions) -> Result<(), ApiError> {
+    let vocab = options.vocab;
+    let preset = &options.defaults.output_sampling_preset;
     let base = r.base_sampling();
     r.output_sampling = validate_phase_sampling(controls, "output_sampling", &base, vocab)?;
     r.supplied_output_sampling = r.output_sampling.is_some();
     let client_set_sampling = OUTPUT_SAMPLING_FIELDS.iter().any(|name| controls.contains_key(*name));
     if !r.supplied_output_sampling
         && !client_set_sampling
-        && r.temperature > 0.0
+        && r.temperature > NEAR_GREEDY_TEMP_CEILING
         && r.is_chat()
         && r.enable_thinking
         && preset == "vendor-non-thinking"
@@ -493,6 +495,7 @@ fn resolve_phase_sampling(r: &mut Request, controls: &Dict, vocab: i64, preset: 
                 .extend(patch.iter().filter(|(_, v)| !v.is_null()).map(|(key, _)| format!("{phase}.{key}")));
         }
     }
+    r.apply_phase_penalties(options.defaults.for_mode(r.enable_thinking));
     Ok(())
 }
 

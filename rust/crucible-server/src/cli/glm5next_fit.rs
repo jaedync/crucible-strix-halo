@@ -342,7 +342,9 @@ mod tests {
             if streams > 8 {
                 prop_assert_eq!(result, Err(u64::MAX));
             } else {
-                let need = (48 << 30) + ((reserve + cache as u64) << 20) + slots + pool + scratch(&cfg, ctx, streams, run);
+                let retained = if cache == 0 { 512 << 20 } else { ((cache as u64) << 20).max(4 * 81_391_616) };
+                let cache_bytes = retained + 81_391_616;
+                let need = (48 << 30) + (reserve << 20) + cache_bytes + slots + pool + scratch(&cfg, ctx, streams, run);
                 prop_assert_eq!(fit(need, streams, ctx, run), Ok(need));
                 prop_assert_eq!(fit(need - 1, streams, ctx, run), Err(need));
                 prop_assert!(fit(need, streams, ctx / 2, run).is_ok());
@@ -395,7 +397,7 @@ mod tests {
                     };
                     let need = overhead
                         + pooled_kv_and_slots_bytes(&cfg, 4, 262_144)
-                        + (1 << 20)
+                        + 5 * 81_391_616
                         + 178;
                     assert_eq!(fit(need - 1), Err(need));
                     assert_eq!(fit(need), Ok(need));

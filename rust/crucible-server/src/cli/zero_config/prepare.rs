@@ -356,8 +356,15 @@ fn resolve_auto_fit_layout(
     ple_host_active: bool,
     static_backend: bool,
 ) -> Result<Option<ResolvedAutoFit>, String> {
-    let moe_base = MoeFit::resolve(parsed.int("moe_top_k"), parsed.int("prefill"), flags.has_dflash)
+    let mut moe_base = MoeFit::resolve(parsed.int("moe_top_k"), parsed.int("prefill"), flags.has_dflash)
         .with_tree(parsed.flag("dflash_tree"));
+    if caps.id.uma_policy().sizing == crate::cli::family::UmaSizing::MuseGlimmer {
+        crate::cli::muse_fit::validate_prefill(moe_base.prefill)?;
+        if let Some(path) = parsed.str("dflash") {
+            let dir = resolve_cli_path(&path)?;
+            moe_base.muse = Some(crate::cli::muse_fit::Draft::inspect(Path::new(&dir), moe_base.dflash_tree)?);
+        }
+    }
     let has_vision = formats::has_runnable_vision_tower(ckpt);
     let initial_vision = match pf.vision_mode {
         options::VisionMode::On => true,

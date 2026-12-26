@@ -476,7 +476,10 @@ impl<'s> Handler<'s> {
                 headers.push(("Retry-After".into(), "1".into()));
             }
             let r = self.wire.send_json(error.status, &body, &headers);
-            if r.is_ok() {
+            // GET already released its read deadline. A refused Expect client will not send a body.
+            if r.is_ok() && self.req.command == "POST" && !self.req.headers.as_ref().and_then(|h| h.get("Expect"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+            {
                 self.discard_body();
             }
             r

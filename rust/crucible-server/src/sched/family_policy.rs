@@ -40,6 +40,10 @@ impl SchedFamilyPolicy {
         match (self.default_prefill, requested) {
             (DefaultPrefill::EngineReported { fixed }, Some(rows)) if rows == 0 || rows == fixed => reported_rows,
             (DefaultPrefill::ContextCap(cap), Some(0)) => Some(context.min(cap)),
+            (DefaultPrefill::RoutedFastOrExact, Some(0)) => {
+                let valid = |&rows: &i64| rows == 256 || (8..=32).any(|k| rows == 16_384 / k);
+                Some(reported_rows.filter(valid).unwrap_or(-1))
+            }
             (DefaultPrefill::ReportedFastOrExact, Some(0)) => {
                 let fast_def = context.min(2048);
                 let exact_def = context.min(256);
@@ -207,7 +211,12 @@ mod tests {
         assert!(!ink.supports_think_moe_start);
         assert!(!ink.requires_engram_map);
         assert_eq!(ink.prefix_admission, PrefixAdmissionKind::None);
-        assert_eq!(ink.resolve_requested_prefill(Some(0), Some(2048), 262_144), Some(0));
+        for grid in [256, 512, 682, 1024, 2048] {
+            assert_eq!(ink.resolve_requested_prefill(Some(0), Some(grid), 128), Some(grid));
+        }
+        for grid in [0, 1, 128, 4096] {
+            assert_eq!(ink.resolve_requested_prefill(Some(0), Some(grid), 128), Some(-1));
+        }
 
         // Muse-Glimmer
         let mg = SchedFamilyPolicy::for_family(FamilyId::MuseGlimmer);

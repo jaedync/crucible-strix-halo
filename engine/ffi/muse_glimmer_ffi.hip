@@ -14,6 +14,7 @@
 #include "../layers/numerics.h"
 #include "../model/muse_glimmer/gpu_arena.h"
 #include "../model/muse_glimmer/gpu_state.h"
+#include "../runtime/batch_admission.h"
 #include "muse_glimmer_backend.h"
 
 #include <algorithm>
@@ -178,7 +179,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
  public:
   MuseGlimmerGpuSession(const crucible::muse_glimmer::MuseDeviceWeights& dw, int slots, int context,
                         int prefill_rows, int cache_mib, MuseGpuLogitView* logit_view,
-                        const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash, bool tree)
+                        const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash, bool tree, uint64_t reserve)
       : dw_(dw),
         dflash_(dflash),
         tree_enabled_(tree && dflash != nullptr),
@@ -191,6 +192,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
                           VerifyCapacity()}),
             dw.lm_head.out_dim),
         prefix_cache_(cache_mib > 0 ? size_t(cache_mib) * 1024u * 1024u : 0u),
+        reserve_(reserve),
         info_{slots, context, prefill_rows, prefill_rows},
         logit_view_(logit_view),
         forward_graphs_(crucible::muse_glimmer::CreateMuseForwardGraphsTu(),
@@ -629,6 +631,16 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
     const double ct0 = muse_glimmer::SteadyNowSeconds();
     if (r.dflash_state && r.dflash_state->pending_count > 0) FlushPendingDraft(r);
     auto* df_ptr = r.dflash_state ? &(*r.dflash_state) : nullptr;
+    if (reserve_) {
+      const auto* geom = df_ptr && df_ptr->end == r.state.pos ? &df_ptr->geom : nullptr;
+      const size_t bytes = prefix_cache_.SnapshotBytes(r.state.geom, r.state.pos, r.state.kv_format, geom);
+      const size_t need = crucible::muse_glimmer::CheckedAddBytes(bytes, r.kv_tokens.size() * sizeof(int));
+      if (!muse_glimmer::FitsHostReserve(AvailableHostMemory().value_or(0), need, reserve_)) {
+        // FlushPendingDraft can still own the request buffers when a capture is skipped.
+        HIP_OK(hipStreamSynchronize(stream_.handle));
+        return;
+      }
+    }
     prefix_cache_.Capture(r.req.tenant, r.kv_tokens, r.state, df_ptr, stream_.handle,
                           /*refresh=*/(r.req.cache_control == "refresh"));
     HIP_OK(hipStreamSynchronize(stream_.handle));
@@ -1141,6 +1153,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
   std::unique_ptr<crucible::muse_glimmer::MuseVerifyStaging> staging_;
   std::vector<std::unique_ptr<crucible::muse_glimmer::MuseVerifyStaging>> verify_stagings_;
   crucible::muse_glimmer::MusePrefixCache prefix_cache_;
+  const uint64_t reserve_;
   SessionInfo info_;
   MuseGpuLogitView* logit_view_ = nullptr;
   std::unique_ptr<crucible::muse_glimmer::MuseForwardGraphs, void (*)(crucible::muse_glimmer::MuseForwardGraphs*)>
@@ -1156,7 +1169,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
 class MuseGlimmerGpuEngine final : public EngineBackend {
  public:
   explicit MuseGlimmerGpuEngine(const LoadConfig& config, const std::string& draft_path = {}, bool tree = false)
-      : tree_(tree) {
+      : tree_(tree), reserve_(uint64_t(std::max(0, config.host_reserve_mib)) << 20) {
     geom_ = muse_glimmer::ResolveMuseGeometry(config.checkpoint);
     if (config.context < 0) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
@@ -1176,10 +1189,15 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
     }
     try {
       st::Checkpoint ck(config.checkpoint);
+      const auto check = [this](size_t bytes) {
+        if (reserve_ && !muse_glimmer::FitsHostReserve(AvailableHostMemoryForStart().value_or(0), bytes, reserve_)) {
+          throw Failure(CRUCIBLE_E_REFUSED, "Muse-Glimmer weights exceed available memory after the host reserve");
+        }
+      };
       device_weights_ = std::make_unique<crucible::muse_glimmer::MuseDeviceWeights>(
-          crucible::muse_glimmer::UploadMuseCheckpoint(ck, geom_));
+          crucible::muse_glimmer::UploadMuseCheckpoint(ck, geom_, check));
       if (!draft_path.empty()) {
-        dflash_ = crucible::muse_glimmer::LoadDFlashDeviceWeights(draft_path, geom_);
+        dflash_ = crucible::muse_glimmer::LoadDFlashDeviceWeights(draft_path, geom_, check);
       }
     } catch (const Failure&) {
       throw;
@@ -1210,7 +1228,7 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<MuseGlimmerGpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
-                                                   config.cache_mib, &logit_view_, dflash_.get(), tree_);
+                                                   config.cache_mib, &logit_view_, dflash_.get(), tree_, reserve_);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -1241,6 +1259,7 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
 
  private:
   const bool tree_;
+  const uint64_t reserve_;
   crucible::muse_glimmer::MuseGlimmerGeometry geom_;
   std::unique_ptr<crucible::muse_glimmer::MuseDeviceWeights> device_weights_;
   std::unique_ptr<crucible::muse_glimmer::MuseDFlashDeviceWeights> dflash_;

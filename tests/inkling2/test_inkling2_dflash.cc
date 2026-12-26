@@ -166,6 +166,9 @@ static void TestConfig() {
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "      23,", "      24,"), kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"selector_top_k\": 16", "\"selector_top_k\": 8"), kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"sliding_window\": 2048", "\"sliding_window\": 4096"), kInkling2Mini));
+  const auto routed = kInkling2Mini.WithRoute({.top_k = 16, .alpha_norm = false});
+  CHECK(ParseDFlashConfigText(up, routed) == kInkling2MiniDFlash);
+  CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"sliding_window\": 2048", "\"sliding_window\": 65536"), routed));
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"is_causal\": false", "\"is_causal\": true"), kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"after_correction\"", "\"before_correction\""), kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "      48\n", "      47\n"), kInkling2Mini));

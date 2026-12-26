@@ -289,6 +289,26 @@ impl Request {
         }
     }
 
+    /// Preserve explicit penalties from any preceding phase, even if they match a vendor default.
+    pub(crate) fn apply_phase_penalties(&mut self, defaults: &crate::api::ServerDefaults) {
+        if !self.phased() { return; }
+        let implicit_preset = self.output_sampling.is_some() && !self.supplied_output_sampling;
+        if defaults.greedy_penalties.is_none() && !implicit_preset { return; }
+        let greedy = defaults.penalties(0.0);
+        let supplied = |key: &str| self.supplied_sampling.iter().any(|s| s == key);
+        let mut explicit = crate::api::PENALTY_FIELDS.map(|(name, _)| supplied(name));
+        for (prefix, phase) in [("output_sampling", &mut self.output_sampling), ("tool_sampling", &mut self.tool_sampling)] {
+            let Some(phase) = phase else { continue };
+            let fields = [&mut phase.presence_penalty, &mut phase.frequency_penalty, &mut phase.repetition_penalty];
+            for (i, field) in fields.into_iter().enumerate() {
+                explicit[i] |= supplied(&format!("{prefix}.{}", crate::api::PENALTY_FIELDS[i].0));
+                if !explicit[i] && phase.temperature <= crate::api::NEAR_GREEDY_TEMP_CEILING {
+                    *field = greedy[i];
+                }
+            }
+        }
+    }
+
     /// The planner can replace the base defaults and remove the output preset together.
     /// Explicit overrides must win even if their values matched the previous defaults.
     pub(crate) fn rebase_phase_sampling(&mut self) {
