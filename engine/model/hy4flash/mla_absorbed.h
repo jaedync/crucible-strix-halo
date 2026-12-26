@@ -267,6 +267,58 @@ __global__ void __launch_bounds__(128) Hy4MlaAbsorbQKernel(
   }
 }
 
+// A wave reads 128 contiguous bytes of W_K per channel. Each lane owns two
+// columns, so it can reuse each query element without splitting either sum.
+template <int R>
+__global__ void __launch_bounds__(128) Hy4MlaAbsorbQF16Kernel(
+    const uint16_t* w, MatrixRows q, MatrixRows absorbed, int rows) {
+  const int h = blockIdx.z, r0 = blockIdx.y * R, tid = threadIdx.x;
+  const int col = 2 * (blockIdx.x * 128 + tid);
+  alignas(16) __shared__ float query[R][kQkHead];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const int row = min(r0 + r, rows - 1);
+    __builtin_memcpy(&query[r][2 * tid], q[row] + h * kQkHead + 2 * tid, 2 * sizeof(float));
+  }
+  // A single row streams the weights once. For prefill, consecutive tiles
+  // share the same head. Limit lookahead to W_K so it never fetches W_V.
+  constexpr int ahead = R == 1 ? 16 : 4, hint = R == 1 ? kCacheSlcDlc : kCacheDefault;
+  static_assert(kNope % ahead == 0 && kRope <= 128);
+  const auto* wk = w + h * kExpandWidth * kKvLora;
+  const auto rs = StreamRsrc(reinterpret_cast<const uint32_t*>(wk), kNope * kKvLora * sizeof(uint16_t));
+  auto load = [&](int d) {
+    return __builtin_amdgcn_raw_buffer_load_b32(rs, (d * kKvLora + col) * sizeof(uint16_t), 0, hint);
+  };
+  uint32_t next[ahead];
+#pragma unroll
+  for (int i = 0; i < ahead; ++i) next[i] = load(i);
+  GemmGroupSync();
+  float sums[R][2]{};
+#pragma clang loop unroll_count(1)
+  for (int d = 0; d < kNope; d += ahead) {
+#pragma unroll
+    for (int i = 0; i < ahead; ++i) {
+      const uint32_t pair = next[i];
+      next[i] = load(d + ahead + i);
+      const float lo = Hy4Half(uint16_t(pair)), hi = Hy4Half(uint16_t(pair >> 16));
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const float x = query[r][d + i];
+        sums[r][0] += x * lo;
+        sums[r][1] += x * hi;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    if (r0 + r >= rows) continue;
+    auto* dst = reinterpret_cast<uint16_t*>(absorbed[r0 + r]) + h * kKvWidth;
+    const uint16_t pair[2] = {Hy4BfBits(sums[r][0]), Hy4BfBits(sums[r][1])};
+    __builtin_memcpy(dst + col, pair, sizeof(pair));
+    if (!blockIdx.x && tid < kRope) dst[kKvLora + tid] = Hy4BfBits(query[r][kNope + tid]);
+  }
+}
+
 // The exact path parallelizes independent logits, not their reductions. Each
 // lane takes the rotary dot first, then adds the 512 channels in order.
 __global__ void __launch_bounds__(128) Hy4MlaExactScoreKernel(
@@ -409,7 +461,7 @@ __device__ __forceinline__ void LoadSplitKv(SplitShared& sm, const Selection& ke
   const int token = keys.Token(start + key);
   if (!lane) sm.valid[key] = token >= 0;
   const auto ref = token >= 0 ? keys.cache.Row<Tier>(token) : KvRef{};
-#pragma clang loop unroll_count(1)
+#pragma unroll
   for (int d = lane * 8; d < kKvWidth; d += 128) {
     *reinterpret_cast<Pack8*>(&sm.kv[key][d]) = token >= 0 ? ref.template Load<Tier>(d) : Pack8{};
   }
@@ -417,18 +469,18 @@ __device__ __forceinline__ void LoadSplitKv(SplitShared& sm, const Selection& ke
 
 // Four waves reduce independent 128-channel slices. Wave zero also scores
 // the shared 64-channel rotary tail. All eight waves compute P times C.
-__device__ __forceinline__ void ScoreSplit(SplitShared& sm, const uint16_t* query) {
+__device__ __forceinline__ void ScoreSplit(SplitShared& sm, const Frag (&query)[12]) {
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int lane = threadIdx.x & 15, parity = (threadIdx.x >> 4) & 1;
   if (wave >= 4) return;
   Acc score = {};
-#pragma clang loop unroll_count(1)
-  for (int i = wave * 128; i < wave * 128 + 128; i += 16)
-    score = Mma(Load16(query + lane * kKvWidth + i), Load16(sm.kv[lane] + i), score);
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    score = Mma(query[i], Load16(sm.kv[lane] + wave * 128 + i * 16), score);
   if (!wave) {
-#pragma clang loop unroll_count(1)
-    for (int i = kKvLora; i < kKvWidth; i += 16)
-      score = Mma(Load16(query + lane * kKvWidth + i), Load16(sm.kv[lane] + i), score);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      score = Mma(query[8 + i], Load16(sm.kv[lane] + kKvLora + i * 16), score);
   }
 #pragma unroll
   for (int z = 0; z < 8; ++z) sm.tile.score[wave][2 * z + parity][lane] = score[z];
@@ -440,7 +492,18 @@ __global__ void __launch_bounds__(256) Hy4MlaAbsorbedSplitKernel(
   const int h0 = blockIdx.y * 16, row = first_row + blockIdx.z;
   const int h = threadIdx.x >> 4, col = threadIdx.x & 15;
   const auto keys = Select(history, batch, row);
-  const auto* query = reinterpret_cast<const uint16_t*>(absorbed[row]) + h0 * kKvWidth;
+  // A long sparse prefill reuses this query for up to 128 consecutive key tiles.
+  const auto* src = reinterpret_cast<const uint16_t*>(absorbed[row]) + (h0 + col) * kKvWidth;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  Frag query[12];
+  if (wave < 4) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) query[i] = Load16(src + wave * 128 + i * 16);
+    if (!wave) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) query[8 + i] = Load16(src + kKvLora + i * 16);
+    }
+  }
   __shared__ SplitShared sm;
   float peak = -INFINITY, denom = 0.f;
   Acc acc[4] = {};
@@ -624,8 +687,13 @@ inline void RunAbsorbed(const Hy4DeviceAttention& a, int layer, int heads, const
   const auto history = HistoryFor(p, layer);
   const auto w = Kvb(a, heads);
   const int tiles = (p.batch.rows + R - 1) / R;
-  Hy4MlaAbsorbQKernel<Exact, R><<<dim3(kKvLora / 128, heads, tiles), 128, 0, p.stream>>>(
-      w, query, absorbed, p.batch.rows);
+  if (!Exact && !w.f32 && w.f16 && !(uintptr_t(w.f16) % 4)) {
+    Hy4MlaAbsorbQF16Kernel<R><<<dim3(kKvLora / 256, tiles, heads), 128, 0, p.stream>>>(
+        w.f16, query, absorbed, p.batch.rows);
+  } else {
+    Hy4MlaAbsorbQKernel<Exact, R><<<dim3(kKvLora / 128, heads, tiles), 128, 0, p.stream>>>(
+        w, query, absorbed, p.batch.rows);
+  }
   HIP_OK(hipGetLastError());
   if constexpr (Exact) {
     RunExact(p, heads, history, a.sinks, query, absorbed);

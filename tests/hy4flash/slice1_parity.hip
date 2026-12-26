@@ -323,9 +323,8 @@ void TestLinearGuards(const Device& gpu) {
   reject(w, scratch, kHidden, 576);
 }
 
-// Compare a complete K6 tile and its last partial tile with the same input
-// split into smaller WMMA launches. Both paths must round every output alike.
-void TestK6Epilogue(const Device& gpu, const Hy4DeviceLinear& d, const Rows& inputs) {
+// Use launches below the pairing threshold as an independent WMMA reference.
+void TestPrefillTiles(const Device& gpu, const Hy4DeviceLinear& d, const Rows& inputs) {
   const auto src = gpu.w.streams, dst = gpu.w.branch;
   constexpr Batch b{145, 0};
   gpu.Stage(src, inputs, b);
@@ -334,16 +333,37 @@ void TestK6Epilogue(const Device& gpu, const Hy4DeviceLinear& d, const Rows& inp
     RunHy4DeviceLinearTu(d, gpu.Ptr(src) + first * Stride(src), rows, Stride(src),
                          gpu.Ptr(dst) + first * stride, stride, gpu.Scratch(), false, gpu.stream);
   };
-  run(0, 80);
-  run(80, b.rows - 80);
+  run(0, 48);
+  run(48, 48);
+  run(96, b.rows - 96);
   const auto expected = gpu.Get(gpu.Ptr(dst), b.rows * stride);
   gpu.Poison(dst, b);
   run(0, b.rows);
   const auto actual = gpu.Get(gpu.Ptr(dst), b.rows * stride);
   for (int i = 0; i < b.rows; ++i) {
     const auto row = View(actual).subspan(i * stride, stride);
-    Compare("K6 output", row.first(d.logical_out), View(expected).subspan(i * stride, d.logical_out), 0, b.rows, i);
-    CheckGuard(row.subspan(d.logical_out), "K6 logical tail");
+    Compare("prefill output", row.first(d.logical_out), View(expected).subspan(i * stride, d.logical_out), 0, b.rows, i);
+    CheckGuard(row.subspan(d.logical_out), "prefill logical tail");
+  }
+}
+
+// A paired target launch must match two eight-row GEMVs, including the
+// padded half of KV-A and the tail after a full pair.
+void TestPairedDecode(const Device& gpu, const Hy4DeviceLinear& d, const Rows& inputs, Batch b) {
+  const auto src = gpu.w.streams, dst = gpu.w.branch;
+  const int stride = Stride(dst);
+  gpu.Stage(src, inputs, b);
+  for (int r = 0; r < b.rows; r += kVerifyRows)
+    RunHy4DeviceLinearTu(d, gpu.Ptr(src) + r * Stride(src), std::min(kVerifyRows, b.rows - r), Stride(src),
+                         gpu.Ptr(dst) + r * stride, stride, gpu.Scratch(), false, gpu.stream);
+  const auto expected = gpu.Get(gpu.Ptr(dst), b.rows * stride);
+  gpu.Poison(dst, b);
+  RunHy4TargetLinear(d, gpu.Ptr(src), b.rows, Stride(src), gpu.Ptr(dst), stride, gpu.Scratch(), gpu.Pass(b));
+  const auto actual = gpu.Get(gpu.Ptr(dst), b.rows * stride);
+  for (int i = 0; i < b.rows; ++i) {
+    const auto row = View(actual).subspan(i * stride, stride);
+    Compare("paired decode", row.first(d.logical_out), View(expected).subspan(i * stride, d.logical_out), 0, b.rows, i);
+    CheckGuard(row.subspan(d.logical_out), "paired decode tail");
   }
 }
 
@@ -358,10 +378,19 @@ void TestLinear(const Device& gpu) {
       Buffers mem;
       const auto d = Upload(mem, m, front);
       CheckLinear(gpu, d, x, ref, {64, 65, 1024});
-      if (!gpu.exact && k == 6 && !front) TestK6Epilogue(gpu, d, x);
+      if (!gpu.exact && k == 6 && !front) TestPrefillTiles(gpu, d, x);
+      if (!gpu.exact && (k == 6 || k == 8)) {
+        for (auto b : {Batch{9, 0}, Batch{15, 0}, Batch{3 * kVerifyRows, 0, true}}) TestPairedDecode(gpu, d, x, b);
+      }
     }
   }
   Buffers mem;
+  // At 8192 columns, each of four K splits starts inside the weight row.
+  if (!gpu.exact) for (int k : {6, 8}) {
+    std::mt19937 split_rng(1810 + k);
+    const auto split = Quant(split_rng, 8192, 256, k, 1, 1.f / 64);
+    TestPrefillTiles(gpu, Upload(mem, split), {Data(split_rng, 8192, .03125f), Data(split_rng, 8192, .0625f)});
+  }
   const auto lc = Quant(rng, kHidden, kDflyLcRank, 8, 1, 1.f / 64);
   const Rows x{Basis(5), Data(rng, kHidden, 1.f / 16)};
   Oracle ref{{lc(x[0]), lc(x[1])}};
@@ -713,7 +742,7 @@ void TestMoe(const Device& gpu, int k) {
     descriptors[id].down.out_scale = mem.Put(e.down.packed->svh);
   }
   Hy4DeviceMoe moe{F16(mem, cpu.router), Upload(mem, cpu.reduce), Upload(mem, cpu.expand), mem.Put(cpu.bias),
-                   Upload(mem, cpu.shared), mem.Put(descriptors)};
+                   Upload(mem, cpu.shared), mem.Put(descriptors), {4, 4, k}};
   const auto norm = Data(rng, kHidden, 1.f / 32, 1);
   const auto* gain = mem.Put(Encode(norm, true));
   Rows streams, post;
@@ -770,6 +799,39 @@ void TestMoe(const Device& gpu, int k) {
         CheckGuard(View(result).subspan(r * Stride(w.streams) + kFlat, Stride(w.streams) - kFlat), "MoE residual");
       }
     } else gpu.Check(residual, "MoE combine norm", w.streams, b, 0);
+  }
+  if (!gpu.exact) {
+    // Expert 52 wins on only one input. Its last tile shares the launch
+    // with paired tiles but must still use the front-order fallback.
+    descriptors[52].down = Upload(mem, cpu.experts[52].down, 1);
+    // An active expert of the other width must use its own paired kernel.
+    descriptors[119].down = Upload(mem, Quant(rng, kMoeInter, kLatentMoe, k == 4 ? 5 : 4, 1.f / 1024, .125f));
+    auto mixed = moe;
+    mixed.experts = mem.Put(descriptors);
+    mixed.uniform_k[2] = 0;
+    constexpr int span = kTopK * kLatentMoe;
+    const auto check_tiles = [&](const Hy4DeviceMoe& bank) {
+      Vec reference;
+      for (Batch b : {Batch{kHy4FlashMinRows, 0}, Batch{kHy4WideRouteRows, 0}, Batch{kHy4WideRouteRows + 1, 0}}) {
+        gpu.Stage(w.normalized, x, b);
+        gpu.Poison(w.moe_down, {b.rows * kTopK, 0});
+        RunHy4LatentMoeTu(bank, gpu.Pass(b));
+        routing.Check(gpu, b);
+        // Check each expert before the weighted sum can hide a misplaced result.
+        const auto* down = gpu.Ptr(w.moe_down);
+        if (reference.empty()) {
+          reference = gpu.Get(down, x.size() * span);
+          continue;
+        }
+        for (int r : {0, 1, b.rows - 1}) {
+          const int i = b.Index(r, int(x.size()));
+          Compare("MoE paired routes", gpu.Get(down + r * span, span), View(reference).subspan(i * span, span),
+                  0, b.rows, r);
+        }
+      }
+    };
+    check_tiles(mixed);
+    check_tiles(moe);
   }
   // A router that discards NaNs instead of ranking them last cannot fill
   // the final two slots. Keep their unbiased logits finite.

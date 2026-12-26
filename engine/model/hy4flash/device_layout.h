@@ -2,6 +2,7 @@
 // keep a copy for dispatch, but kernels receive only the fields they consume.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -46,11 +47,24 @@ struct Hy4DeviceMlp {
   Hy4DeviceLinear gate, up, down;
 };
 
+// Skip unmatched launches only when every expert uses the same fast format.
+inline int Hy4UniformExpertK(const std::array<Hy4DeviceMlp, kExperts>& bank,
+                             Hy4DeviceLinear Hy4DeviceMlp::* projection) {
+  const int k = (bank.front().*projection).exl3_k;
+  if (k != 4 && k != 5) return 0;
+  for (const auto& expert : bank) {
+    const auto& w = expert.*projection;
+    if (w.exl3_k != k || w.front_s) return 0;
+  }
+  return k;
+}
+
 struct Hy4DeviceMoe {
   Hy4DeviceLinear router, reduce, expand;
   const float* correction_bias = nullptr;
   Hy4DeviceMlp shared;
   const Hy4DeviceMlp* experts = nullptr;  // [kExperts], with independent K per projection
+  std::array<int, 3> uniform_k{};  // gate, up, down. Zero retains per-expert dispatch.
 };
 
 struct Hy4DeviceIndexer {

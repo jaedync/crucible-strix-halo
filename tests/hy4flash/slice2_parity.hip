@@ -854,6 +854,38 @@ void Stage(Fixture& f, const Ids& starts, const Ids& counts, bool sparse, int ba
   Check(hipMemset(f.At(f.w.attention), 0xff, b.rows * f.w.attention.stride_bytes));
 }
 
+// Compare the merged latent, before W_V can hide a changed query. Give the
+// scalar F32 fallback exactly the same dense W_K as the F16 kernel.
+void TestAbsorbOrder(const Attention& model) {
+  constexpr int h = kHeadsSwa - 1, rows = 13, count = kHeadsSwa * kExpanded * kKvLora;
+  Fixture f(rows, 1, 1);
+  auto fast = model.swa, ref = model.swa;
+  auto* half = f.d.Alloc<uint16_t>(count, true);
+  auto* full = f.d.Alloc<float>(count, true);
+  fast.kvb.weight_f16 = half;
+  ref.kvb.weight_f16 = nullptr;
+  ref.kvb.weight_f32 = full;
+  Vec weights(kNope * kKvLora);
+  for (int i = 0; i < int(weights.size()); ++i) weights[i] = ((53 * i + 17) % 1021 - 510) / 8192.f;
+  // The first three products sum to zero in order. Reassociation can keep
+  // the second product. Fusing the third multiply and add leaves -0.25.
+  std::fill_n(weights.begin(), kKvLora, 8192.f);
+  std::fill_n(weights.begin() + 2 * kKvLora, kKvLora, -24576.f);
+  Words bits(weights.size());
+  std::transform(weights.begin(), weights.end(), bits.begin(), codec::F32ToHalfBits);
+  f.d.Upload(half + h * kExpanded * kKvLora, bits);
+  f.d.Upload(full + h * kExpanded * kKvLora, weights);
+  for (int n : {1, rows}) {  // Single row, full tile and partial tile.
+    Stage(f, {0}, {n}, false);
+    for (int r = 0; r < n; ++r)
+      f.d.Upload(f.At(f.w.query) + r * Stride(f.w.query) + h * kQkHead, std::array{1024.f, 1.f, 1024.f / 3});
+    RunHy4MlaAbsorbedTu(ref, 2, f.p);
+    const auto expected = f.Read(f.w.absorbed, kHeadsSwa * kKvLora, 0, n);
+    RunHy4MlaAbsorbedTu(fast, 2, f.p);
+    Same("dense query absorption", f.Read(f.w.absorbed, kHeadsSwa * kKvLora, 0, n), expected);
+  }
+}
+
 // The one-tap weights cannot detect a different reduction order. Use a dense
 // W_V on the last head and replay the wave's FP32 sums from the merged latent.
 void TestValueOrder(const Attention& model) {
@@ -995,6 +1027,26 @@ void TestStaleBucket(const Attention& model, const Indexer& index) {
     RunHy4MlaFlashTu(model.sparse, 0, f.p);
     auto result = f.Read(f.w.attention, kHeadsSparse * kVHead);
     Require(std::all_of(result.begin(), result.end(), [](float x) { return std::isnan(x); }), "stale flash bucket");
+  }
+}
+
+// The low three F16 bits change the BF16 result. Check both sides of the
+// 64-row boundary and the first and last channels of the final head slab.
+void TestExpandResidual(const Attention& model) {
+  Fixture f(65, 1, 2);
+  Stage(f, {0}, {65}, false);
+  auto w = model.swa;
+  constexpr float scale = 1.f + 7.f / 1024;
+  w.kvb = Linear(f.d, kKvLora, kHeadsSwa * kExpanded, [](int) { return Tap{0, scale}; });
+  Vec kv(65 * Stride(f.w.kv));
+  for (int i = 0; i < 65; ++i) kv[i * Stride(f.w.kv)] = 1.f + i / 64.f;
+  f.d.Upload(f.At(f.w.kv), kv);
+  RunHy4MlaFlashTu(w, 2, f.p);
+  for (int r : {0, 63, 64}) {
+    const auto expected = codec::F32ToBf16Bits(kv[r * Stride(f.w.kv)] * scale);
+    const auto* row = f.At<uint16_t>(f.w.expanded) + r * (f.w.expanded.stride_bytes / sizeof(uint16_t));
+    const auto got = f.d.Get(row, kExpanded);
+    Require(got.front() == expected && got.back() == expected, "F16 expansion residual");
   }
 }
 
@@ -1417,6 +1469,8 @@ int main() try {
   if (crucible::NumericsExact()) {
     TestExactCanary(attention);
   } else {
+    TestExpandResidual(attention);
+    TestAbsorbOrder(attention);
     TestValueOrder(attention);
     for (auto tier : {Hy4KvTier::kFp8Latent, Hy4KvTier::kQ8Latent}) TestProjection(attention, true, tier);
   }
