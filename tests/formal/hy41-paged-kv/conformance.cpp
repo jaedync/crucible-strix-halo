@@ -345,11 +345,12 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
     o.idle_shrink_seconds = 0;
     o.draft_enabled = false;
     o.state_dir = spill_dir.string();
-    o.state_disk_write_delay_ms = 10;
+    o.state_disk_write_delay_ms = 40;
     o.spill_identity = "hy41-conformance-v1";
     ConfStorage store(o);
     ConfSlot s0(store, 0), s1(store, 1);
     hf::Hy4FlashPagedKvManager m(store, o);
+    m.SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
     const Ids t1_ids = MakeTokens(0, 0, 67);
     const auto o1 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", t1_ids);
     CONF_CHECK(o1.admitted, "guard3 open1");
@@ -378,6 +379,141 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
     ExpectEq("guard3.stale_match_cleared", size_t(0), reopen.matched_tokens);
     ExpectEq("guard3.written_zero", size_t(0), m.WrittenTokens(10));
     m.ReleaseSequence(1, 10, false);
+    if (m.Pool().HasSequence(50)) m.Pool().ReleaseSequence(50, false);
+    m.FlushSpills();
+    m.Pool().CheckInvariants();
+  }
+
+  // Guard 3b: 2-block partial prefix eviction (B0 active on slot 0, B1 evicted) must open private pages.
+  {
+    const fs::path spill_dir = dir / "h1b_partial";
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 4;
+    o.pages_per_segment = 8;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    o.state_dir = spill_dir.string();
+    o.state_disk_write_delay_ms = 40;
+    o.spill_identity = "hy41-h1b-partial-v1";
+    ConfStorage store(o);
+    ConfSlot s0(store, 0), s1(store, 1);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    m.SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
+    const Ids b0 = MakeTokens(0, 0, 64);
+    const Ids p = MakeTokens(0, 0, 130);
+    const auto o0 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", b0);
+    CONF_CHECK(o0.admitted, "guard3b open0");
+    m.MarkWrittenTokens(1, 64);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    const int32_t slot0_b0 = m.PageSpan(1)[0];
+    const auto o1 = m.OpenSequence(1, 2, 2, kLocalTenant, "fast", p);
+    CONF_CHECK(o1.admitted, "guard3b open1");
+    s1.CommitHost(std::span(p).first(128), 55);
+    m.MarkWrittenTokens(2, 128);
+    m.CanonicalizeCompletedBlocks(1, 2, 2);
+    CONF_CHECK(m.CaptureCheckpoint(1, 2, o1.effective_tenant, std::span(p).first(128)), "guard3b ckpt");
+    m.PauseSequence(1, 2, true);
+    const auto prom = m.OpenSequence(1, 3, 3, kLocalTenant, "fast", p);
+    CONF_CHECK(prom.admitted && prom.matched_tokens == 128, "guard3b promote");
+    m.PauseSequence(1, 3, true);
+    const StateTenant t2 = MakeBaseTenant(1);
+    const auto o2 = m.OpenSequence(1, 4, 4, t2, "fast", MakeTokens(1, 0, 384));
+    CONF_CHECK(o2.admitted, "guard3b open2");
+    m.MarkWrittenTokens(4, 384);
+    m.CanonicalizeCompletedBlocks(1, 4, 6);
+    m.PauseSequence(1, 4, true);
+    ExpectEq("guard3b.spill_6", uint32_t(6), m.SpillColdPages(6));
+    SequenceRequest queued;
+    queued.request_id = 50;
+    queued.tenant = t2;
+    queued.prompt_tokens = MakeTokens(1, 0, 128);
+    ExpectEq("guard3b.queued", int(AdmitStatus::Queued), int(m.Admission().Submit(queued, m.NowClock()).status));
+    const auto reopen = m.OpenSequence(1, 10, 10, kLocalTenant, "fast", p);
+    CONF_CHECK(reopen.admitted && reopen.matched_tokens == 0 && m.WrittenTokens(10) == 0, "guard3b reopen");
+    CONF_CHECK(m.PageSpan(10)[0] != slot0_b0 && !m.Pool().SequenceBlockKey(10, 0).has_value(),
+               "guard3b: unmatched reopen kept shared B0");
+    m.ReleaseSequence(1, 10, false);
+    if (m.Pool().HasSequence(50)) m.Pool().ReleaseSequence(50, false);
+    m.ReleaseSequence(0, 1, false);
+    m.FlushSpills();
+    m.Pool().CheckInvariants();
+  }
+
+  // Guard 3c: Restore returning false on shared B0 must reopen with private pages.
+  {
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 2;
+    o.pages_per_segment = 4;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    ConfStorage store(o);
+    ConfSlot s0(store, 0), s1(store, 1);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    const Ids ids = MakeTokens(0, 0, 128);
+    const auto o0 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", ids);
+    CONF_CHECK(o0.admitted, "guard3c open0");
+    m.MarkWrittenTokens(1, 64);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    const int32_t slot0_b0 = m.PageSpan(1)[0];
+    size_t matched = 64;
+    std::string err;
+    CONF_CHECK(m.AdmitAndBind(1, 2, 2, o0.effective_tenant, ids, {}, matched, err, [] { return false; }),
+               "guard3c admit");
+    CONF_CHECK(matched == 0 && m.WrittenTokens(2) == 0, "guard3c matched zero");
+    CONF_CHECK(m.PageSpan(2)[0] != slot0_b0 && !m.Pool().SequenceBlockKey(2, 0).has_value(),
+               "guard3c: restore false kept shared B0");
+    m.ReleaseSequence(1, 2, false);
+    m.ReleaseSequence(0, 1, false);
+    m.Pool().CheckInvariants();
+  }
+
+  // Guard 3d: M1 single steady_clock admission deadline across WaitForAdmissionSpills loop iterations.
+  {
+    const fs::path spill_dir = dir / "m1_deadline";
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 3;
+    o.pages_per_segment = 4;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    o.state_dir = spill_dir.string();
+    o.state_disk_write_delay_ms = 120;
+    o.spill_identity = "hy41-m1-deadline-v1";
+    ConfStorage store(o);
+    ConfSlot s0(store, 0), s1(store, 1);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    m.SetAdmissionWaitBudgetForTest(std::chrono::milliseconds(300));
+    const Ids p = MakeTokens(0, 0, 67);
+    const auto o1 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", p);
+    CONF_CHECK(o1.admitted, "guard3d open1");
+    s0.CommitHost(std::span(p).first(64), 77);
+    m.MarkWrittenTokens(1, 64);
+    m.CanonicalizeCompletedBlocks(0, 1, 1);
+    CONF_CHECK(m.CaptureCheckpoint(0, 1, o1.effective_tenant, std::span(p).first(64)), "guard3d ckpt");
+    m.PauseSequence(0, 1, true);
+    const auto prom = m.OpenSequence(0, 2, 2, kLocalTenant, "fast", p);
+    CONF_CHECK(prom.admitted && prom.matched_tokens == 64, "guard3d promote");
+    m.PauseSequence(0, 2, true);
+    const StateTenant t2 = MakeBaseTenant(1);
+    const auto o2 = m.OpenSequence(0, 3, 3, t2, "fast", MakeTokens(1, 0, 192));
+    CONF_CHECK(o2.admitted, "guard3d open2");
+    m.MarkWrittenTokens(3, 192);
+    m.CanonicalizeCompletedBlocks(0, 3, 3);
+    m.PauseSequence(0, 3, true);
+    ExpectEq("guard3d.spill_3", uint32_t(3), m.SpillColdPages(3));
+    SequenceRequest queued;
+    queued.request_id = 50;
+    queued.tenant = t2;
+    queued.prompt_tokens = MakeTokens(1, 0, 128);
+    ExpectEq("guard3d.queued", int(AdmitStatus::Queued), int(m.Admission().Submit(queued, m.NowClock()).status));
+    const auto reopen = m.OpenSequence(1, 10, 10, kLocalTenant, "fast", p);
+    CONF_CHECK(!reopen.admitted && reopen.error.find("kv_pool_busy") != std::string::npos,
+               "guard3d: admission wait exceeded total deadline");
     if (m.Pool().HasSequence(50)) m.Pool().ReleaseSequence(50, false);
     m.FlushSpills();
     m.Pool().CheckInvariants();
@@ -812,13 +948,17 @@ struct TraceRunner {
       const std::string& exp_pids = exp[idx++];
       const std::string& exp_dev = exp[idx++];
       (void)exp_matched;
-      (void)exp_canon;
 
       ExpectEq("slot.active", exp_active, sh[size_t(i)].active);
       if (exp_active) {
         const uint64_t seq = sh[size_t(i)].seq_id;
         ExpectEq("slot.tokenCount", exp_toks, int(mgr->SequencePoolTokenCount(seq)));
         ExpectEq("slot.writtenTokens", exp_written, int(mgr->WrittenTokens(seq)));
+        const int full_blocks = exp_toks / int(kKvPageTokens);
+        for (int b = 0; b < full_blocks; ++b) {
+          const bool has_key = mgr->Pool().SequenceBlockKey(seq, size_t(b)).has_value();
+          ExpectEq("slot.canonBlock", b < exp_canon, has_key);
+        }
         const auto view = mgr->Pool().GetSequenceView(seq);
         CONF_CHECK(view.has_value(), "missing active sequence view");
         ExpectEq("slot.partialTokens", exp_partial, int(view->partial_tokens));
@@ -882,6 +1022,6 @@ int main(int argc, char** argv) {
     }
   }
   std::cout << "hy41-paged-kv conformance: replayed " << traces << " traces (" << total_steps
-            << " steps) + 5 direct guard suites: ALL MATCHED\n";
+            << " steps) + 8 direct guard suites: ALL MATCHED\n";
   return 0;
 }

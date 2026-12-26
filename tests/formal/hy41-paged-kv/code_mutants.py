@@ -109,8 +109,29 @@ MUTANTS = {
     'coord-admit-drop-match-check': (
         'conformance',
         'runtime/paged_kv_coordinator.h',
-        'if (admit.matched_prefix_pages < matched / kKvPageTokens) matched = 0;',
-        '(void)admit;',
+        '    const auto normalize_plan = [&] {\n'
+        '      if (plan.matched_nodes.size() < matched / kKvPageTokens) {\n'
+        '        matched = 0;\n'
+        '        pool_.TruncatePrefixPlan(plan, 0, prompt_ids.size());\n'
+        '      }\n'
+        '    };',
+        '    const auto normalize_plan = [&] {};',
+    ),
+    'coord-admit-restore-false-no-reopen': (
+        'conformance',
+        'runtime/paged_kv_coordinator.h',
+        '    if (matched > 0 && !restore_checkpoint()) {\n'
+        '      matched = 0;\n'
+        '      if (admit.matched_prefix_pages > 0) {',
+        '    if (matched > 0 && !restore_checkpoint()) {\n'
+        '      matched = 0;\n'
+        '      if (false && admit.matched_prefix_pages > 0) {',
+    ),
+    'coord-admit-reset-wait-deadline': (
+        'conformance',
+        'runtime/paged_kv_coordinator.h',
+        'WaitForAdmissionSpills(pool_, *SpillStore(), plan, [this] { DrainSpillCompletions(); }, wait_deadline)) {',
+        'WaitForAdmissionSpills(pool_, *SpillStore(), plan, [this] { DrainSpillCompletions(); }, std::chrono::steady_clock::now() + admission_wait_budget_)) {',
     ),
     'coord-ensure-drop-max-pool-cap': (
         'conformance',

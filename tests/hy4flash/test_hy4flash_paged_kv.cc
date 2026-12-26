@@ -821,6 +821,11 @@ void TestAdmitWaitEvictsMatchedPrefix() {
     HostStorage store(o);
     Slot s0(store, 0), s1(store, 1);
     Hy4FlashPagedKvManager m(store, o);
+    struct WaitAccess : Hy4FlashPagedKvManager {
+      using Hy4FlashPagedKvManager::SetAdmissionWaitBudgetForTest;
+    };
+    // Allow extra headroom for 6 async page writes under TSan instrumentation.
+    static_cast<WaitAccess&>(m).SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
 
     // Tenant 1 writes and caches block 0 (plus a tail checkpoint at 66 tokens when use_tail is true).
     Ids t1_ids(67, 11);
@@ -928,6 +933,11 @@ void TestAdmitPartialPrefixEvictionAndRestoreFalse() {
     HostStorage store(o);
     Slot s0(store, 0), s1(store, 1);
     Hy4FlashPagedKvManager m(store, o);
+    struct WaitAccess : Hy4FlashPagedKvManager {
+      using Hy4FlashPagedKvManager::SetAdmissionWaitBudgetForTest;
+    };
+    // Allow extra headroom for 6 async page writes under TSan instrumentation.
+    static_cast<WaitAccess&>(m).SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
 
     Ids b0(64, 11);
     Ids b01(128, 11);
@@ -1000,6 +1010,11 @@ void TestAdmitPartialPrefixEvictionAndRestoreFalse() {
     HostStorage store(o);
     Slot s0(store, 0), s1(store, 1);
     Hy4FlashPagedKvManager m(store, o);
+    struct WaitAccess : Hy4FlashPagedKvManager {
+      using Hy4FlashPagedKvManager::SetAdmissionWaitBudgetForTest;
+    };
+    // Allow extra headroom for 6 async page writes under TSan instrumentation.
+    static_cast<WaitAccess&>(m).SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
     const Ids ids(128, 42);
     const auto o0 = m.OpenSequence(0, 1, 1, kLocalTenant, "fast", ids);
     CHECK(o0.admitted);

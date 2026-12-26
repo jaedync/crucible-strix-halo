@@ -895,9 +895,9 @@ void TestAdmissionWaitTotalDeadline() {
   auto cfg = Config(4, 1, 1, 3);
   cfg.state_dir = dir.string();
   cfg.spill_identity = "coord-deadline-v1";
-  cfg.state_disk_write_delay_ms = 50;
+  cfg.state_disk_write_delay_ms = 100;
   Kv<> kv(storage, cfg);
-  kv.SetAdmissionWaitBudgetForTest(std::chrono::milliseconds(115));
+  kv.SetAdmissionWaitBudgetForTest(std::chrono::milliseconds(250));
 
   const auto p = Tokens(67, 1);
   assert(kv.Open(0, 1, p));

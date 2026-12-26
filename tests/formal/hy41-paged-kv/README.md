@@ -6,8 +6,8 @@ It covers the 12-source storage binding, page tables, reference counts, prefix s
 TLC checks every reachable order of events inside the bounds of each configuration.
 A C++ harness replays the model traces on the real C++ headers under ASan and UBSan.
 
-**State:** The model matches commit `9e7cb51` (base `e031e31` plus fixes H1, H2, and H3/H3b).
-Checked on 2026-12-26 with Quint 0.33.1 and TLC on the agent server (CPU-only).
+**State:** The model matches commit `c036c61` (rebased onto `c759a0e`, with fixes H1, H1b, M1, H2, and H3/H3b).
+Checked on 2026-12-26 with Quint 0.33.1 and TLC (CPU-only).
 
 | File | Content |
 | --- | --- |
@@ -53,21 +53,20 @@ TLC explores every reachable interleaving within bounds and produces shortest co
 
 All 11 properties are safety invariants. The model checks safety only, without temporal fairness rules.
 
-## Findings discovered and fixed (commit `9e7cb51`)
+## Findings discovered and fixed (commits `6e0af2d` and `c036c61`)
 
-All findings below reproduced as failing ASan+UBSan C++ unit tests on base `e031e31` before fixing, and each `defect-*` check fails TLC when its `FIX_*` switch is set to `false`.
+All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing, and each `defect-*` check fails TLC when its `FIX_*` switch is set to `false`.
 
-### H1: Stale prefix match after `WaitForAdmissionSpills` (`engine/runtime/paged_kv_coordinator.h`, `engine/ffi/hy4flash_paged_kv.h`)
+### H1 and H1b: Stale prefix match and shared pages on unmatched admit (`engine/runtime/paged_kv_coordinator.h`, `engine/ffi/hy4flash_paged_kv.h`)
 
-1. Tenant 1 caches full block `B0` and an off-grid tail checkpoint `E` at token 66 (or grid checkpoint `C0` at token 64).
+1. Tenant 1 caches full block `B0` and an off-grid tail checkpoint `E` at token 66 (or 2-block prefix `B0 -> B1` where slot 0 pins `B0` active and `B1` is cold protected with a checkpoint at 128 or 130 tokens).
 2. Tenant 2 fills remaining pages and starts async SSD spills; a queued Tenant 2 request sits in `FifoAdmissionController`.
-3. Tenant 1 calls `OpenSequence`. `Find` matches `B0` + `E` (`matched = 66`). `AdmitAndBind` computes `plan` and enters `WaitForAdmissionSpills`.
-4. `DrainSpillCompletions` completes spill 1 and calls `TryAdmitFront`, which admits the queued Tenant 2 request and evicts `B0`.
-5. `AdmitAndBind` checks the stale `plan` and calls `pool_.OpenSequence(..., /*out_result=*/nullptr, matched, false)`.
-6. Either `WaitForAdmissionSpills` exits early and fails with `kv_pool_busy`, or `pool_.OpenSequence` opens with 0 matched blocks onto freshly allocated pages holding Tenant 2 KV bytes, and `Restore` silently restores `E` at token 66 over Tenant 2's page 0 (or throws `std::logic_error` for a grid checkpoint).
+3. Tenant 1 calls `OpenSequence`. `Find` matches the prefix, and `AdmitAndBind` enters `WaitForAdmissionSpills`.
+4. `DrainSpillCompletions` completes spill 1 and calls `TryAdmitFront`, which admits the queued Tenant 2 request and evicts `B0` (or `B1` while `B0` stays active on slot 0).
+5. Without H1, `AdmitAndBind` reuses the stale `plan` and restores `E` over Tenant 2 KV bytes (or throws `std::logic_error` for a missing grid checkpoint). Without H1b, resetting `matched = 0` after `pool_.OpenSequence` pinned `B0` (or after `restore_checkpoint()` returned `false`) leaves shared canonical `B0` bound with `written_tokens = 0`, so prefill from token 0 writes directly into slot 0's live shared page.
 
-**Fix:** Recompute `plan` in a `while` loop around `WaitForAdmissionSpills`, pass `AdmitResult` to `pool_.OpenSequence`, reset `matched = 0` when `admit.matched_prefix_pages < matched / kKvPageTokens`, and return `false` from `Hy4FlashPagedKvManager::Restore` if a grid checkpoint is absent.
-**Checks:** `defect-h1-admit-stale-match`, `admit-wait`, `TestAdmitWaitEvictsMatchedPrefix`, `code_mutants.py` (`coord-admit-drop-match-check`).
+**Fix:** Recompute `plan` in a `while` loop around `WaitForAdmissionSpills` under one shared `steady_clock` deadline (M1). Before `open()` (both initially and after recomputing `plan`), if `plan.matched_nodes.size() < matched / kKvPageTokens`, set `matched = 0` and call `pool_.TruncatePrefixPlan(plan, 0, prompt_ids.size())`. If `restore_checkpoint()` returns `false` while `admit.matched_prefix_pages > 0`, release `seq_id` with `keep_in_cache = true`, detach the slot, set `matched = 0`, and reopen cleanly with private pages (or return `kv_pool_busy`).
+**Checks:** `defect-h1-admit-stale-match`, `defect-h1b-partial-prefix-shared`, `admit-wait`, `admit-partial`, `TestAdmitWaitEvictsMatchedPrefix`, `TestAdmitPartialPrefixEvictionAndRestoreFalse`, `TestRestoreFalseTightPoolRefusesCleanly`, `TestPartialPrefixEvictionOpensPrivate`, `TestAdmissionWaitTotalDeadline`, and `code_mutants.py`.
 
 ### H2: Useless LIFO peer pause past `MaxTotalPages` (`engine/runtime/paged_kv_coordinator.h`)
 
@@ -101,49 +100,53 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests on base `e031
 
 ## Results
 
-All 25 TLC checks in `fv.json` match their expected outcomes (Quint 0.33.1, TLC with 4 workers, commit `9e7cb51`).
+All 27 TLC checks in `fv.json` match their expected outcomes (Quint 0.33.1, TLC with 4 workers, commit `c036c61`).
 Every safety invariant is broken by at least one model mutant or defect check.
 
 | Check | Expected | Result | Distinct states | Depth | Time (s) |
 | --- | --- | --- | ---: | ---: | ---: |
-| `core` | pass | pass | 57448 | 21 | 21.2 |
-| `admit-wait` | pass | pass | 25172 | 21 | 24.2 |
-| `lifo-cap` | pass | pass | 20092 | 18 | 22.5 |
-| `faults` | pass | pass | 92078 | 20 | 30.6 |
-| `spill-reload` | pass | pass | 35346 | 22 | 19.1 |
-| `ckpt-cap` | pass | pass | 26706 | 19 | 19.9 |
-| `defect-h1-admit-stale-match` | violates `tenantIsolation` | violates `tenantIsolation` | 2354 | 12 | 17.2 |
-| `defect-h2-lifo-useless-pause` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 320 | 8 | 16.9 |
-| `defect-h3-bind-diff-poison` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 319 | 8 | 16.6 |
-| `defect-h3b-set-segment-poison` | violates `pageConservation` | violates `pageConservation` | 33 | 6 | 16.8 |
-| `mutant-drop-tenant-check` | violates `tenantIsolation` | violates `tenantIsolation` | 240 | 8 | 16.7 |
-| `mutant-drop-policy-in-tenant` | violates `tenantIsolation` | violates `tenantIsolation` | 250 | 8 | 16.7 |
-| `mutant-drop-alloc-seg-sync` | violates `pageConservation` | violates `pageConservation` | 4 | 3 | 16.6 |
-| `mutant-fork-drop-ref-inc` | violates `refcountExact` | violates `refcountExact` | 129 | 7 | 17.2 |
-| `mutant-shrink-skip-rebind` | violates `noUseAfterFree` | violates `noUseAfterFree` | 315 | 8 | 16.6 |
-| `mutant-decode-skip-rebind` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 36 | 6 | 16.7 |
-| `mutant-decode-skip-make-tail-private` | violates `privatePartialTail` | violates `privatePartialTail` | 113 | 8 | 16.4 |
-| `mutant-canon-unwritten-blocks` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 99 | 7 | 17.1 |
-| `mutant-drop-image-safe-guard` | violates `checkpointSoundness` | violates `checkpointSoundness` | 207 | 8 | 17.7 |
-| `mutant-drop-ckpt-budget-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 7105 | 13 | 19.2 |
-| `mutant-spill-read-fail-leaks-page` | violates `spillAndRetiringSound` | violates `spillAndRetiringSound` | 160 | 7 | 18.3 |
-| `mutant-drop-child-detach` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 504 | 10 | 18.1 |
-| `mutant-lifo-pick-oldest` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 31 | 6 | 16.6 |
-| `mutant-corrupt-kvp-accepted` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 1275 | 10 | 17.0 |
-| `traces-base` | violates `witnessRestoredGrid` | violates `witnessRestoredGrid` | 23949 | 7 | 21.9 |
+| `core` | pass | pass | 57448 | 21 | 25.2 |
+| `admit-wait` | pass | pass | 25172 | 21 | 22.3 |
+| `admit-partial` | pass | pass | 431429 | 25 | 69.1 |
+| `lifo-cap` | pass | pass | 20092 | 18 | 24.0 |
+| `faults` | pass | pass | 92078 | 20 | 35.5 |
+| `spill-reload` | pass | pass | 35346 | 22 | 23.3 |
+| `ckpt-cap` | pass | pass | 26706 | 19 | 23.7 |
+| `defect-h1-admit-stale-match` | violates `tenantIsolation` | violates `tenantIsolation` | 2270 | 12 | 20.8 |
+| `defect-h1b-partial-prefix-shared` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 975 | 12 | 22.1 |
+| `defect-h2-lifo-useless-pause` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 322 | 8 | 23.1 |
+| `defect-h3-bind-diff-poison` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 328 | 8 | 26.6 |
+| `defect-h3b-set-segment-poison` | violates `pageConservation` | violates `pageConservation` | 33 | 6 | 26.1 |
+| `mutant-drop-tenant-check` | violates `tenantIsolation` | violates `tenantIsolation` | 228 | 8 | 25.8 |
+| `mutant-drop-policy-in-tenant` | violates `tenantIsolation` | violates `tenantIsolation` | 248 | 9 | 23.2 |
+| `mutant-drop-alloc-seg-sync` | violates `pageConservation` | violates `pageConservation` | 4 | 3 | 21.0 |
+| `mutant-fork-drop-ref-inc` | violates `refcountExact` | violates `refcountExact` | 126 | 7 | 20.9 |
+| `mutant-shrink-skip-rebind` | violates `noUseAfterFree` | violates `noUseAfterFree` | 355 | 8 | 26.1 |
+| `mutant-decode-skip-rebind` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 36 | 6 | 25.4 |
+| `mutant-decode-skip-make-tail-private` | violates `privatePartialTail` | violates `privatePartialTail` | 94 | 7 | 26.1 |
+| `mutant-canon-unwritten-blocks` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 112 | 8 | 19.3 |
+| `mutant-drop-image-safe-guard` | violates `checkpointSoundness` | violates `checkpointSoundness` | 203 | 8 | 22.1 |
+| `mutant-drop-ckpt-budget-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 8848 | 13 | 21.5 |
+| `mutant-spill-read-fail-leaks-page` | violates `spillAndRetiringSound` | violates `spillAndRetiringSound` | 153 | 7 | 21.3 |
+| `mutant-drop-child-detach` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 427 | 8 | 21.1 |
+| `mutant-lifo-pick-oldest` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 31 | 6 | 27.7 |
+| `mutant-corrupt-kvp-accepted` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 1422 | 11 | 27.4 |
+| `traces-base` | violates `witnessRestoredGrid` | violates `witnessRestoredGrid` | 24307 | 7 | 34.5 |
 
-- **Conformance replay (`replay.py`, ASan+UBSan):** 165 ITF traces (150 random runs and 15 witness traces, 5527 steps total) plus 5 direct guard suites all matched the real C++ headers.
-- **Code mutants (`code_mutants.py`):** 19 of 19 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `kv_segment_controller.h`, `kv_page_pool.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
+- **Conformance replay (`replay.py`, ASan+UBSan):** 165 ITF traces (150 random runs and 15 witness traces, 5527 steps total) plus 8 direct guard suites all matched the real C++ headers, including per-step canonical block checks (`SequenceBlockKey`).
+- **Code mutants (`code_mutants.py`):** 21 of 21 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `kv_segment_controller.h`, `kv_page_pool.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
-- **Model drift (`fv.mjs drift`):** In sync with commit `9e7cb51`.
+- **Model drift (`fv.mjs drift`):** In sync with commit `c036c61`.
 
 ## How to run
 
+`fv.mjs` is the script of the `formal-verification` skill.
+
 ```bash
-node ~/dev/pi-extras/skills/formal-verification/scripts/fv.mjs check tests/formal/hy41-paged-kv/fv.json
+node <skill>/scripts/fv.mjs check tests/formal/hy41-paged-kv/fv.json
 python3 tests/formal/hy41-paged-kv/replay.py
 python3 tests/formal/hy41-paged-kv/code_mutants.py
 g++ -std=c++20 -O2 -UNDEBUG -fsanitize=address,undefined -pthread tests/formal/hy41-paged-kv/engine_rules_probe.cpp -o /tmp/hy41_probe && /tmp/hy41_probe
 ```
 
-Run only one `fv.mjs check` command at a time on the agent server because Quint's Apalache compiler binds local port `8822`.
+Run only one `fv.mjs` command at a time on a machine because Quint's Apalache compiler binds local port `8822`.

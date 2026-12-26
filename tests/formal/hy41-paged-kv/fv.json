@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "9e7cb51",
+  "syncCommit": "c036c61",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -64,6 +64,14 @@
       "expect": "pass"
     },
     {
+      "name": "admit-partial",
+      "why": "2-block prefix B0 -> B1 where slot 0 pins B0 active while B1 is evicted during WaitForAdmissionSpills: verifies R1 H1b fix truncates partial plans to 0 and keeps unmatched admits private.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"admit-partial\"" }
+      ],
+      "expect": "pass"
+    },
+    {
       "name": "lifo-cap",
       "why": "3 slots on a 2-page pool with shared/forked prefixes and OOM expand ceiling: verifies Finding H2 fix prevents useless peer pauses when a sequence exceeds MaxTotalPages.",
       "replace": [
@@ -100,9 +108,19 @@
       "base": "admit-wait",
       "why": "Finding H1 on e031e31: AdmitAndBind uses stale plan and ignores AdmitResult::matched_prefix_pages after WaitForAdmissionSpills, restoring a tail checkpoint over another tenant's uninitialized page.",
       "replace": [
-        { "from": "pure val FIX_ADMIT_MATCH_CHECK = true", "to": "pure val FIX_ADMIT_MATCH_CHECK = false" }
+        { "from": "pure val FIX_ADMIT_MATCH_CHECK = true", "to": "pure val FIX_ADMIT_MATCH_CHECK = false" },
+        { "from": "pure val FIX_ADMIT_PRIVATE_UNMATCHED = true", "to": "pure val FIX_ADMIT_PRIVATE_UNMATCHED = false" }
       ],
       "expect": { "violates": "tenantIsolation" }
+    },
+    {
+      "name": "defect-h1b-partial-prefix-shared",
+      "base": "admit-partial",
+      "why": "R1 Finding H1: after partial eviction of B1 while slot 0 pins B0 active, resetting matched = 0 after OpenSequence leaves shared canonical B0 bound with writtenTokens = 0.",
+      "replace": [
+        { "from": "pure val FIX_ADMIT_PRIVATE_UNMATCHED = true", "to": "pure val FIX_ADMIT_PRIVATE_UNMATCHED = false" }
+      ],
+      "expect": { "violates": "noUnwrittenCanonicalPage" }
     },
     {
       "name": "defect-h2-lifo-useless-pause",
@@ -134,7 +152,7 @@
     {
       "name": "mutant-drop-tenant-check",
       "base": "core",
-      "mirrors": "kv_page_pool.h:209 and hy4flash_paged_kv.h:419 omit tenant from block lookup key",
+      "mirrors": "kv_page_pool.h:222 and hy4flash_paged_kv.h:442 omit tenant from block lookup key",
       "replace": [
         { "from": "if (n.alive and n.key == key and n.parent == parentId) nid else -1", "to": "if (n.alive and n.key.depth == key.depth and n.key.tag == key.tag and n.key.imgTag == key.imgTag and n.parent == parentId) nid else -1" }
       ],
@@ -143,7 +161,7 @@
     {
       "name": "mutant-drop-policy-in-tenant",
       "base": "core",
-      "mirrors": "hy4flash_paged_kv.h:421 omits policy string from PolicyTenant hash",
+      "mirrors": "hy4flash_paged_kv.h:443 omits policy string from PolicyTenant hash",
       "replace": [
         { "from": "baseTenant * 4 + policy * 2 + (if (exactMode) 1 else 0)", "to": "baseTenant * 4 + (if (exactMode) 1 else 0)" }
       ],
@@ -152,7 +170,7 @@
     {
       "name": "mutant-drop-alloc-seg-sync",
       "base": "faults",
-      "mirrors": "kv_segment_controller.h:358 expands pool without allocating storage segment",
+      "mirrors": "kv_segment_controller.h:395 expands pool without allocating storage segment",
       "replace": [
         { "from": "storageSegs: s.storageSegs.union(Set(newSeg)),", "to": "storageSegs: s.storageSegs," }
       ],
@@ -161,7 +179,7 @@
     {
       "name": "mutant-fork-drop-ref-inc",
       "base": "lifo-cap",
-      "mirrors": "kv_page_pool.h:359 ForkSequence omits active_ref increment",
+      "mirrors": "kv_page_pool.h:436 ForkSequence omits active_ref increment",
       "replace": [
         { "from": "val c1 = { ...cur, pages: cur.pages.set(pid, { ...p, ref: p.ref + 1 }) }", "to": "val c1 = cur" }
       ],
@@ -170,7 +188,7 @@
     {
       "name": "mutant-shrink-skip-rebind",
       "base": "faults",
-      "mirrors": "kv_segment_controller.h:421 omits RebindSequences after active page relocation",
+      "mirrors": "kv_segment_controller.h:460 omits RebindSequences after active page relocation",
       "replace": [
         { "from": "val br = bindSlotPages(ba.st, slIdx, ba.st.slots.get(slIdx).pageIds, injectBindFail)", "to": "val br = { st: ba.st, threw: false }" }
       ],
@@ -179,7 +197,7 @@
     {
       "name": "mutant-decode-skip-rebind",
       "base": "lifo-cap",
-      "mirrors": "paged_kv_coordinator.h:272 omits BindSlotPages when decode allocates a new page",
+      "mirrors": "paged_kv_coordinator.h:271 omits BindSlotPages when decode allocates a new page",
       "replace": [
         { "from": "if (finalPages != prevPages) bindSlotPages(sCanon, slot, sCanon.slots.get(slot).pageIds, false).st", "to": "if (false and finalPages != prevPages) bindSlotPages(sCanon, slot, sCanon.slots.get(slot).pageIds, false).st" }
       ],
@@ -188,7 +206,7 @@
     {
       "name": "mutant-decode-skip-make-tail-private",
       "base": "core",
-      "mirrors": "hy4flash_paged_kv.h:355 skips MakeTailPrivate before decode writes a forked partial tail",
+      "mirrors": "hy4flash_paged_kv.h:378 skips MakeTailPrivate before decode writes a forked partial tail",
       "replace": [
         { "from": "if (tailShared) {\n            val allocCow = allocateUrgentPages(capRes.st, 1)", "to": "if (false and tailShared) {\n            val allocCow = allocateUrgentPages(capRes.st, 1)" }
       ],
@@ -197,7 +215,7 @@
     {
       "name": "mutant-canon-unwritten-blocks",
       "base": "core",
-      "mirrors": "paged_kv_coordinator.h:168 canonicalizes tokenCount / 64 instead of WrittenTokens / 64",
+      "mirrors": "paged_kv_coordinator.h:163 canonicalizes tokenCount / 64 instead of WrittenTokens / 64",
       "replace": [
         { "from": "val limit = minInt(minInt(sl0.tokenCount / PAGE_TOKENS, sl0.writtenTokens / PAGE_TOKENS), maxBlocks)", "to": "val limit = minInt(sl0.tokenCount / PAGE_TOKENS, maxBlocks)" }
       ],
@@ -206,7 +224,7 @@
     {
       "name": "mutant-drop-image-safe-guard",
       "base": "spill-reload",
-      "mirrors": "hy4flash_paged_kv.h:375 omits !prefix.Safe(n) in CaptureCheckpoint",
+      "mirrors": "hy4flash_paged_kv.h:398 omits !prefix.Safe(n) in CaptureCheckpoint",
       "replace": [
         { "from": "if (exactBlocked or not(safePos) or not(histOk) or not(parentCanonical))", "to": "if (exactBlocked or not(histOk) or not(parentCanonical))" }
       ],
@@ -215,7 +233,7 @@
     {
       "name": "mutant-drop-ckpt-budget-evict",
       "base": "ckpt-cap",
-      "mirrors": "kv_segment_controller.h:169 omits EvictFor in HostCheckpointStore::StoreGrid",
+      "mirrors": "kv_segment_controller.h:179 omits EvictFor in HostCheckpointStore::StoreGrid",
       "replace": [
         { "from": "val s1 = evictFor(s0, GRID_BYTES, budget, true, protectedTailId)", "to": "val s1 = s0" }
       ],
@@ -224,7 +242,7 @@
     {
       "name": "mutant-spill-read-fail-leaks-page",
       "base": "faults",
-      "mirrors": "kv_spill_policy.h:120 omits pool.CompleteSpill(page_id, false) when ExtractKvPage throws",
+      "mirrors": "kv_spill_policy.h:119 omits pool.CompleteSpill(page_id, false) when ExtractKvPage throws",
       "replace": [
         { "from": "val sBack = transitionToFree(sCount, ev.pid)", "to": "val sBack = sCount" }
       ],
@@ -233,7 +251,7 @@
     {
       "name": "mutant-drop-child-detach",
       "base": "spill-reload",
-      "mirrors": "kv_page_pool.h:1195 omits parent.children removal in DetachColdLeafNode",
+      "mirrors": "kv_page_pool.h:1285 omits parent.children removal in DetachColdLeafNode",
       "replace": [
         { "from": "children: pn.children.exclude(Set(nid))", "to": "children: pn.children" }
       ],
@@ -242,7 +260,7 @@
     {
       "name": "mutant-lifo-pick-oldest",
       "base": "lifo-cap",
-      "mirrors": "kv_page_pool.h:820 NewestActiveSequence picks oldest admit_order instead of newest",
+      "mirrors": "kv_page_pool.h:846 NewestActiveSequence picks oldest admit_order instead of newest",
       "replace": [
         { "from": "else if (best < 0 or s.slots.get(i).admitOrder > s.slots.get(best).admitOrder) i", "to": "else if (best < 0 or s.slots.get(i).admitOrder < s.slots.get(best).admitOrder) i" }
       ],
@@ -251,7 +269,7 @@
     {
       "name": "mutant-corrupt-kvp-accepted",
       "base": "spill-reload",
-      "mirrors": "kv_spill_io.h TryReloadPage skips SHA-256 integrity check and restores corrupt page",
+      "mirrors": "kv_spill_io.h:849 TryReloadPage skips SHA-256 integrity check and restores corrupt page",
       "replace": [
         { "from": "if (dp.corrupt) {\n              // TryReloadPage SHA-256 mismatch:", "to": "if (false and dp.corrupt) {\n              // TryReloadPage SHA-256 mismatch:" }
       ],

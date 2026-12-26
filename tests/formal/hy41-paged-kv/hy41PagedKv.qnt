@@ -18,36 +18,38 @@
 //                                           PlanSpilledPrefix, CompleteSpills
 module hy41PagedKv {
   // ---- Config selector and bounds (override via fv.json replacements) ----
-  pure val CONFIG = "core"          // "core" | "admit-wait" | "lifo-cap" | "faults" | "spill-reload" | "ckpt-cap"
+  pure val CONFIG = "core"          // "core" | "admit-wait" | "admit-partial" | "lifo-cap" | "faults" | "spill-reload" | "ckpt-cap"
   pure val MAX_OPENS_OVR = 0        // 0 uses CONFIG default
   pure val MAX_DECODE_OVR = 0       // 0 uses CONFIG default
   pure val TRACK_WITNESSES = false  // true only during trace/witness generation so TLC merges states
 
-  // ---- Fix switches: true is fixed code; false reproduces discovered findings on base e031e31 ----
-  // H1 (CRITICAL): PagedKvCoordinator::AdmitAndBind (paged_kv_coordinator.h:354-389) recomputes plan after
-  // WaitForAdmissionSpills and checks AdmitResult::matched_prefix_pages == matched / PAGE_TOKENS so a
-  // checkpoint is never restored onto uninitialized/stale pages; Restore returns false when grid ckpt is gone.
+  // ---- Fix switches: true is fixed code; false reproduces discovered findings on base e031e31 / R1 ----
+  // H1 (CRITICAL): PagedKvCoordinator::AdmitAndBind (paged_kv_coordinator.h:358-425) recomputes plan after
+  // WaitForAdmissionSpills and checks matched prefix integrity so a checkpoint is never restored onto evicted pages.
   pure val FIX_ADMIT_MATCH_CHECK = true
-  // H2 (HIGH): PagedKvCoordinator::EnsureCapacityForStep and CommitDecodeTokens (paged_kv_coordinator.h:220-260)
+  // H1b (HIGH, R1): PagedKvCoordinator::AdmitAndBind (paged_kv_coordinator.h:369-374, 412-422) truncates partial
+  // prefix plans to 0 before OpenSequence and reopens private pages if Restore returns false on shared prefix blocks.
+  pure val FIX_ADMIT_PRIVATE_UNMATCHED = true
+  // H2 (HIGH): PagedKvCoordinator::EnsureCapacityForStep and CommitDecodeTokens (paged_kv_coordinator.h:213-258)
   // check final_pages > MaxTotalPages() before calling AtCeiling so no peer pauses for an ungrowable sequence.
   pure val FIX_LIFO_MAX_POOL_CAP = true
-  // H3 (HIGH): Hy4FlashPagedStorage::BindSlotPages (hy4flash_paged_kv.h:106-120) validates all page IDs and
+  // H3 (HIGH): Hy4FlashPagedStorage::BindSlotPages (hy4flash_paged_kv.h:110-131) validates all page IDs and
   // completes Upload before mutating host shadow cache b.gpu_ids / b.used.
   pure val FIX_BIND_ATOMIC_DIFF = true
-  // H3b (HIGH): Hy4FlashPagedStorage::SetSegment (hy4flash_paged_kv.h:189-196) restores host_ table pointers
+  // H3b (HIGH): Hy4FlashPagedStorage::SetSegment (hy4flash_paged_kv.h:207-222) restores host_ table pointers
   // if Upload(tables_, ...) fails so HasSegment(id) stays coherent with the device segment table.
   pure val FIX_SET_SEGMENT_ATOMIC = true
 
   // ---- Exact code geometry constants ----
   pure val PAGE_TOKENS = 64         // kv_pool_layout.h:18 kHy4FlashKvPageTokens
   pure val SEG_SHIFT = 1024         // kv_pool_layout.h:20 1 << kHy4FlashKvSegShift
-  pure val OVERFLOW_SEG = 256       // kv_pool_layout.h:24 kHy4FlashKvOverflowSeg
+  pure val OVERFLOW_SEG = 256       // kv_pool_layout.h:25 kHy4FlashKvOverflowSeg
   pure val IMG_START = 60           // multimodal image span [60, 65) straddling block 0/1 boundary (64)
   pure val IMG_END = 65
-  pure val MAX_NODES = 6            // bounded prefix tree node slots (alive nodes <= MAX_PAGES <= 4)
+  pure val MAX_NODES = 6            // bounded prefix tree node slots (alive nodes <= MAX_PAGES <= 6)
 
   // Normalized checkpoint byte weights for HostCheckpointStore budget checks
-  // (kv_segment_controller.h:168, hy4flash_paged_kv.h:438-443)
+  // (kv_segment_controller.h:178, hy4flash_paged_kv.h:458-464)
   pure val GRID_BYTES = 2
   pure val TAIL_BYTES = 3
 
@@ -56,24 +58,25 @@ module hy41PagedKv {
   pure val SLOTS: Set[int] = 0.to(NUM_SLOTS - 1)
 
   pure val PAGES_PER_SEG: int =
-    if (CONFIG == "admit-wait" or CONFIG == "ckpt-cap") 4
+    if (CONFIG == "admit-partial") 6
+    else if (CONFIG == "admit-wait" or CONFIG == "ckpt-cap") 4
     else if (CONFIG == "core" and not(TRACK_WITNESSES)) 3
     else if (CONFIG == "lifo-cap") 1
     else 2
   pure val MIN_SEGS: int = 1
   pure val MAX_SEGS: int =
-    if (CONFIG == "admit-wait" or CONFIG == "ckpt-cap" or ((CONFIG == "core" or CONFIG == "spill-reload") and not(TRACK_WITNESSES))) 1
+    if (CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "ckpt-cap" or ((CONFIG == "core" or CONFIG == "spill-reload") and not(TRACK_WITNESSES))) 1
     else 2
   pure val MAX_PAGES: int = MAX_SEGS * PAGES_PER_SEG
   pure val TABLE_LEN: int = MAX_PAGES + 1  // kHy4PageTableEntries always has >= 1 overflow sentinel
   pure val PAGE_IDS: Set[int] = 0.to(MAX_PAGES - 1)
   pure val NODE_IDS: Set[int] = 0.to(MAX_NODES - 1)
 
-  // HostCheckpointStore configured budget (kv_segment_controller.h:168,200)
+  // HostCheckpointStore configured budget (kv_segment_controller.h:178, 213)
   pure val CACHE_BUDGET: int =
     if (CONFIG == "ckpt-cap") 6     // holds 3 grid (6) or 2 tail (6); tests mixed eviction & protected_off
     else 100
-  // Minimum floor in StoreGrid is 4 * GRID_BYTES (kv_segment_controller.h:168), except ckpt-cap overrides floor to test cap
+  // Minimum floor in StoreGrid is 4 * GRID_BYTES (kv_segment_controller.h:178), except ckpt-cap overrides floor to test cap
   pure val GRID_BUDGET_FLOOR: int = if (CONFIG == "ckpt-cap") 4 else 4 * GRID_BYTES
   pure val TAIL_BUDGET_FLOOR: int = 2 * TAIL_BYTES
   // KvSegmentController::ExpandLowWater (kv_segment_controller.h:698)
@@ -86,15 +89,15 @@ module hy41PagedKv {
   pure val MAX_DECODE_STEPS: int =
     if (MAX_DECODE_OVR > 0) MAX_DECODE_OVR
     else if (CONFIG == "lifo-cap") 2
-    else if (CONFIG == "admit-wait" or CONFIG == "faults" or CONFIG == "spill-reload" or CONFIG == "ckpt-cap") 0
+    else if (CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "faults" or CONFIG == "spill-reload" or CONFIG == "ckpt-cap") 0
     else 1
 
   pure val ALLOW_SPILL: bool =
-    CONFIG == "admit-wait" or CONFIG == "faults" or CONFIG == "spill-reload" or TRACK_WITNESSES
+    CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "faults" or CONFIG == "spill-reload" or TRACK_WITNESSES
   pure val ALLOW_CORRUPT_DISK: bool = CONFIG == "spill-reload" or TRACK_WITNESSES
   pure val ALLOW_SHRINK: bool = CONFIG == "faults" or TRACK_WITNESSES
   pure val ALLOW_FAULT_INJECT: bool = CONFIG == "faults"
-  pure val ALLOW_FIFO_QUEUE: bool = CONFIG == "admit-wait"
+  pure val ALLOW_FIFO_QUEUE: bool = CONFIG == "admit-wait" or CONFIG == "admit-partial"
   pure val ALLOW_FORK: bool = CONFIG == "core" or CONFIG == "lifo-cap" or TRACK_WITNESSES
   pure val ALLOW_IMAGES: bool = CONFIG == "spill-reload" or TRACK_WITNESSES
   pure val ALLOW_EXACT: bool = CONFIG == "ckpt-cap" and not(TRACK_WITNESSES)
@@ -120,7 +123,7 @@ module hy41PagedKv {
 
   type PageDesc = {
     st: str,         // "Unallocated" | "Free" | "Active" | "ColdCached" | "Spilling"
-    ref: int,        // PageDesc::active_ref (kv_page_pool.h:952)
+    ref: int,        // PageDesc::active_ref (kv_page_pool.h:1035)
     node: int,       // PageDesc::tree_node (-1 = kInvalidTreeNode)
     partialLen: int, // PageDesc::partial_len
     kv: KvContent,   // physical KV rows currently stored on this page
@@ -217,7 +220,7 @@ module hy41PagedKv {
     pageIds: List[int],
     canonBlocks: int,
     partialTokens: int,
-    // Hy4FlashPagedStorage::Binding (hy4flash_paged_kv.h:62-68)
+    // Hy4FlashPagedStorage::Binding (hy4flash_paged_kv.h:63-69)
     hostShadowIds: List[int],
     hostUsed: int,
     devPageIds: List[int],
@@ -246,9 +249,9 @@ module hy41PagedKv {
     diskPages: BlockKey -> DiskPage,
     diskCkpts: BlockKey -> DiskCkpt,
     gridCkpts: int -> GridCkpt,
-    gridLru: List[int],      // oldest first (kv_segment_controller.h:254)
+    gridLru: List[int],      // oldest first (kv_segment_controller.h:265)
     upgradedCkpts: Set[int],
-    tailCkpts: List[TailCkpt], // MRU first (kv_segment_controller.h:112)
+    tailCkpts: List[TailCkpt], // MRU first (kv_segment_controller.h:118)
     evictedSincePrune: bool,
     pruneRecheck: bool,
     nextCkptId: int,
@@ -292,15 +295,15 @@ module hy41PagedKv {
   pure def noteWit(w: Set[str], tag: str, cond: bool): Set[str] =
     if (TRACK_WITNESSES and cond) w.union(Set(tag)) else w
 
-  // KvPagePool::PagesForTokens (kv_page_pool.h:943-945)
+  // KvPagePool::PagesForTokens (kv_page_pool.h:1028-1030)
   pure def pagesForTokens(n: int): int =
     if (n <= 0) 0 else (n - 1) / PAGE_TOKENS + 1
 
-  // EncodeHy4FlashGpuPageId (kv_pool_layout.h:39-44)
+  // EncodeHy4FlashGpuPageId (kv_pool_layout.h:38-43)
   pure def encodeGpuPageId(pid: int): int =
     (pid / PAGES_PER_SEG) * SEG_SHIFT + (pid % PAGES_PER_SEG)
 
-  // Hy4FlashOverflowGpuPageId (kv_pool_layout.h:46-49)
+  // Hy4FlashOverflowGpuPageId (kv_pool_layout.h:45-48)
   pure def overflowGpuPageId(slot: int): int =
     OVERFLOW_SEG * SEG_SHIFT + slot
 
@@ -313,7 +316,7 @@ module hy41PagedKv {
       else acc.append(overflowGpuPageId(slot))
     )
 
-  // PolicyTenant(base, policy) with exact_mode in identity_ (hy4flash_paged_kv.h:415-423)
+  // PolicyTenant(base, policy) with exact_mode in identity_ (hy4flash_paged_kv.h:439-445)
   pure def policyTenant(baseTenant: int, policy: int, exactMode: bool): int =
     baseTenant * 4 + policy * 2 + (if (exactMode) 1 else 0)
 
@@ -330,14 +333,14 @@ module hy41PagedKv {
     if (n <= 0 or b1 == b2) true
     else (b1 == 0 and b2 == 1 and n <= PAGE_TOKENS) or (b1 == 1 and b2 == 0 and n <= PAGE_TOKENS)
 
-  // ComputeBlockImageDigest (kv_page_pool_types.h:169-189) for image span [IMG_START, IMG_END) = [60, 66)
-  // imgMode == 0: text-only; imgMode == 1: digest A at [60, 66); imgMode == 2: digest B at [60, 66)
+  // ComputeBlockImageDigest (kv_page_pool_types.h:179-199) for image span [IMG_START, IMG_END) = [60, 65)
+  // imgMode == 0: text-only; imgMode == 1: digest A at [60, 65); imgMode == 2: digest B at [60, 65)
   pure def blockImageTag(imgMode: int, start: int, len: int): int =
     if (imgMode == 0 or len <= 0) 0
     else if (IMG_END <= start or IMG_START >= start + len) 0
     else imgMode
 
-  // Prefix::Safe (hy4flash_paged_kv.h:306-310): refuses checkpoints strictly inside an image span
+  // Prefix::Safe (hy4flash_paged_kv.h:321-325): refuses checkpoints strictly inside an image span
   pure def prefixSafe(n: int, imgMode: int): bool =
     not(imgMode > 0 and IMG_START < n and n < IMG_END)
 
@@ -394,7 +397,7 @@ module hy41PagedKv {
     overflowWritten: 0,
   }
 
-  // ---- Page counts & pool queries (kv_page_pool.h:73-108) ----
+  // ---- Page counts & pool queries (kv_page_pool.h:67-105) ----
   pure def countByState(s: State, target: str): int =
     PAGE_IDS.fold(0, (acc, pid) =>
       if (pid < totalPagesOf(s) and s.pages.get(pid).st == target) acc + 1 else acc
@@ -421,7 +424,7 @@ module hy41PagedKv {
       if (s.pages.get(pid).st == target) acc + 1 else acc
     )
 
-  // KvPagePool::CanShrinkTailSegment (kv_page_pool_segments.h:35-44)
+  // KvPagePool::CanShrinkTailSegment (kv_page_pool_segments.h:33-44)
   pure def canShrinkTailSegment(s: State): bool =
     if (s.retiringSeg >= 0 or s.allocSegs <= MIN_SEGS) false
     else {
@@ -431,7 +434,7 @@ module hy41PagedKv {
       activeUniqueCount(s) + spillingOutside <= remainingCap
     }
 
-  // KvPagePool::CanFinalizeRetiringSegment (kv_page_pool.h:73-78)
+  // KvPagePool::CanFinalizeRetiringSegment (kv_page_pool.h:70-76)
   pure def canFinalizeRetiring(s: State): bool =
     if (s.retiringSeg < 0 or s.retiringSeg != s.allocSegs - 1) false
     else {
@@ -442,7 +445,7 @@ module hy41PagedKv {
       segCountInState(s, tailSeg, "Free") == PAGES_PER_SEG
     }
 
-  // ---- HostCheckpointStore helpers (kv_segment_controller.h:111-262) ----
+  // ---- HostCheckpointStore helpers (kv_segment_controller.h:116-265) ----
   pure def tailBytesTotal(tails: List[TailCkpt]): int =
     tails.foldl(0, (acc, t) => acc + t.charge)
 
@@ -475,7 +478,7 @@ module hy41PagedKv {
     if (s.gridLru.length() == 0) { st: s, evicted: false }
     else { st: eraseGridCkpt(s, s.gridLru.nth(0)), evicted: true }
 
-  // HostCheckpointStore::EvictOldestOffGrid (kv_segment_controller.h:242-249)
+  // HostCheckpointStore::EvictOldestOffGrid (kv_segment_controller.h:252-262)
   pure def evictOldestTail(s: State, protectedTailId: int): { st: State, evicted: bool } = {
     val n = s.tailCkpts.length()
     val victimIdx = range(0, n).foldl(-1, (best, i) => {
@@ -491,7 +494,7 @@ module hy41PagedKv {
     }
   }
 
-  // HostCheckpointStore::EvictFor (kv_segment_controller.h:204-216)
+  // HostCheckpointStore::EvictFor (kv_segment_controller.h:213-225)
   pure def evictForOneStep(s: State, incoming: int, budget: int, preferOffGrid: bool, protectedTailId: int): State =
     if (storeTotalBytes(s) + incoming <= budget) s
     else if (preferOffGrid) {
@@ -525,7 +528,7 @@ module hy41PagedKv {
   pure def evictFor(s: State, incoming: int, budget: int, preferOffGrid: bool, protectedTailId: int): State =
     range(0, 8).foldl(s, (cur, _) => evictForOneStep(cur, incoming, budget, preferOffGrid, protectedTailId))
 
-  // HostCheckpointStore::StoreGrid (kv_segment_controller.h:165-179)
+  // HostCheckpointStore::StoreGrid (kv_segment_controller.h:175-192)
   pure def storeGridCkpt(s: State, cid: int, ckpt: GridCkpt, optional: bool, protectedTailId: int): { st: State, ok: bool } = {
     val s0 = eraseGridCkpt(s, cid)
     val budget = maxInt(CACHE_BUDGET, GRID_BUDGET_FLOOR)
@@ -541,7 +544,7 @@ module hy41PagedKv {
     }
   }
 
-  // ---- Prefix tree helpers (kv_page_pool.h:192-230, 998-1230) ----
+  // ---- Prefix tree helpers (kv_page_pool.h:205-242, 1158-1360) ----
   pure def findNodeByKey(s: State, key: BlockKey, parentId: int): int =
     NODE_IDS.fold(-1, (found, nid) =>
       if (found >= 0) found
@@ -607,7 +610,7 @@ module hy41PagedKv {
     }
   }
 
-  // KvPagePool::PinTreeNodeActive (kv_page_pool.h:1066-1079)
+  // KvPagePool::PinTreeNodeActive (kv_page_pool.h:1158-1174)
   pure def pinTreeNodeActive(s: State, nid: int, promote: bool): State = {
     val s1 = removeFromEvictList(s, nid)
     val s2 = if (promote) promoteNode(s1, nid) else s1
@@ -619,7 +622,7 @@ module hy41PagedKv {
     }
   }
 
-  // KvPagePool::DetachColdLeafNode + ReclaimEvicted (kv_page_pool.h:1170-1206, kv_segment_controller.h:160)
+  // KvPagePool::DetachColdLeafNode + ReclaimEvicted (kv_page_pool.h:1261-1290, kv_segment_controller.h:170)
   pure def detachColdLeafNode(s: State, nid: int, reclaimNow: bool): { st: State, ckptId: int } = {
     val n = s.nodes.get(nid)
     val parentId = n.parent
@@ -636,7 +639,7 @@ module hy41PagedKv {
     { st: s3, ckptId: evictedCid }
   }
 
-  // KvPagePool::AttachFullPageToTree (kv_page_pool.h:1092-1114)
+  // KvPagePool::AttachFullPageToTree (kv_page_pool.h:1187-1215)
   pure def attachFullPageToTree(s: State, pid: int, parentId: int, key: BlockKey): { st: State, nid: int } = {
     val nid = allocNodeSlot(s)
     val s1 = if (parentId >= 0) removeFromEvictList(s, parentId) else s
@@ -658,7 +661,7 @@ module hy41PagedKv {
     { st: s3, nid: nid }
   }
 
-  // KvPagePool::TransitionColdToFree (kv_page_pool.h:1229-1244)
+  // KvPagePool::TransitionColdToFree (kv_page_pool.h:1312-1330)
   // Note: preserves p.kv to catch any stale-page read after realloc!
   pure def transitionToFree(s: State, pid: int): State = {
     val seg = segOfPage(pid)
@@ -670,7 +673,7 @@ module hy41PagedKv {
     }
   }
 
-  // KvPagePool::ReleaseActivePage (kv_page_pool.h:1257-1292)
+  // KvPagePool::ReleaseActivePage (kv_page_pool.h:1340-1375)
   pure def releaseActivePage(s: State, pid: int, keepInCache: bool): State = {
     val p = s.pages.get(pid)
     if (p.ref <= 0) s
@@ -696,7 +699,7 @@ module hy41PagedKv {
     range(0, n).foldl(s, (cur, i) => releaseActivePage(cur, pids.nth(n - 1 - i), keepInCache))
   }
 
-  // PruneOrphanedOffGridCheckpoints (kv_spill_policy.h:30-55)
+  // PruneOrphanedOffGridCheckpoints (kv_spill_policy.h:32-55)
   pure def hasDiskOrPendingPage(s: State, key: BlockKey): bool =
     s.diskPages.keys().contains(key) or
     s.pendingSpills.keys().exists(pid => s.pendingSpills.get(pid).key == key)
@@ -714,7 +717,7 @@ module hy41PagedKv {
       { ...s, tailCkpts: res.kept, evictedSincePrune: false, pruneRecheck: res.recheck }
     }
 
-  // KvPagePool::EvictOneColdLeaf (kv_page_pool.h:839-907)
+  // KvPagePool::EvictOneColdLeaf (kv_page_pool.h:887-955)
   pure def evictOneColdLeaf(s: State, allowSpill: bool): { st: State, evicted: bool, pid: int, key: BlockKey, ckptId: int, kv: KvContent } = {
     val nid =
       if (s.probationLru.length() > 0) s.probationLru.nth(0)
@@ -757,7 +760,7 @@ module hy41PagedKv {
     }
   }
 
-  // KvPagePool::AllocateUrgentPages (kv_page_pool.h:1297-1317)
+  // KvPagePool::AllocateUrgentPages (kv_page_pool.h:1383-1405)
   pure def allocateUrgentPages(s: State, count: int): { st: State, pids: List[int] } = {
     val sEv = range(0, MAX_PAGES).foldl(s, (cur, _) =>
       if (allocatableFreePages(cur) >= count) cur
@@ -780,7 +783,7 @@ module hy41PagedKv {
     }
   }
 
-  // ---- Hy4FlashPagedStorage::BindSlotPages (hy4flash_paged_kv.h:106-120) ----
+  // ---- Hy4FlashPagedStorage::BindSlotPages (hy4flash_paged_kv.h:110-131) ----
   // Models differential upload: uploads only indices where hostShadowIds[i] != targetId.
   // When FIX_BIND_ATOMIC_DIFF == false, hostShadowIds is mutated BEFORE Upload, so an Upload throw
   // poisons hostShadowIds and suppresses subsequent retries!
@@ -819,7 +822,7 @@ module hy41PagedKv {
     }
   }
 
-  // ---- KvSegmentController::ExpandIfLow / EnsurePagesOrExpand (kv_segment_controller.h:333-366) ----
+  // ---- KvSegmentController::ExpandIfLow / EnsurePagesOrExpand (kv_segment_controller.h:367-402) ----
   pure def expandOneSegment(s: State): State =
     if (not(canExpandSegment(s)) or s.oomExpand) { ...s, pressureCeiling: true }
     else {
@@ -860,7 +863,7 @@ module hy41PagedKv {
     else ensurePagesOrExpand(s, needPages, coldMatched)
   }
 
-  // ---- Prefix matching (KvPagePool::PlanPrefix, kv_page_pool.h:192-230) ----
+  // ---- Prefix matching (KvPagePool::PlanPrefix, kv_page_pool.h:205-242) ----
   pure def planPrefix(s: State, tenant: int, branch: int, imgMode: int, maxTokens: int): {
     nodes: List[int], pids: List[int], coldMatched: int
   } = {
@@ -887,7 +890,7 @@ module hy41PagedKv {
     { nodes: r.nodes, pids: r.pids, coldMatched: r.coldMatched }
   }
 
-  // ---- Tail checkpoint matching (Hy4FlashPagedKvManager::Prefix::Matches, hy4flash_paged_kv.h:311-313) ----
+  // ---- Tail checkpoint matching (Hy4FlashPagedKvManager::Prefix::Matches, hy4flash_paged_kv.h:326-328) ----
   pure def tailMatchesPrefix(e: TailCkpt, tenant: int, branch: int, imgMode: int, prefixLen: int, matchedBlocks: int): bool = {
     val blocks = e.tokens / PAGE_TOKENS
     val rem = e.tokens % PAGE_TOKENS
@@ -901,14 +904,14 @@ module hy41PagedKv {
   }
 
   // ---- SSD Spill Reload (Hy4FlashPagedKvManager::Reload + RestoreSpilledPages) ----
-  // hy4flash_paged_kv.h:447-455, paged_kv_coordinator.h:333-342, kv_segment_controller.h:481-502, kv_page_pool.h:773-803
+  // hy4flash_paged_kv.h:468-478, paged_kv_coordinator.h:324-334, kv_segment_controller.h:563-584, kv_page_pool.h:764-815
   pure def reloadSpilledPrefix(s: State, tenant: int, branch: int, imgMode: int, prefixLen: int): State =
     if (not(ALLOW_SPILL) or prefixLen < PAGE_TOKENS) s
     else if (freeCount(s) == 0 and coldCachedCount(s) == 0 and not(canExpandSegment(s))) s
     else {
       val plan0 = planPrefix(s, tenant, branch, imgMode, prefixLen)
       val maxBlocks = prefixLen / PAGE_TOKENS
-      // PlanSpilledPrefix (kv_spill_policy.h:247-273): find contiguous disk suffix up to last usable checkpoint/tail
+      // PlanSpilledPrefix (kv_spill_policy.h:259-286): find contiguous disk suffix up to last usable checkpoint/tail
       val scan = range(plan0.nodes.length(), maxBlocks).foldl({ keys: [], usable: 0, stopped: false }, (acc, b) =>
         if (acc.stopped) acc
         else {
@@ -929,7 +932,7 @@ module hy41PagedKv {
       )
       val keysToLoad = scan.keys.slice(0, scan.usable)
       val initParent = if (plan0.nodes.length() > 0) plan0.nodes.nth(plan0.nodes.length() - 1) else -1
-      // RestoreSpilledPages loop (kv_segment_controller.h:488-501)
+      // RestoreSpilledPages loop (kv_segment_controller.h:569-584)
       range(0, keysToLoad.length()).foldl({ st: s, parent: initParent, stopped: false }, (acc, i) =>
         if (acc.stopped) acc
         else {
@@ -947,7 +950,7 @@ module hy41PagedKv {
               }
               { ...acc, st: sDel, stopped: true }
             } else {
-              // RestoreColdPageAfter (kv_page_pool.h:790-803): pin parent if no free pages so ancestors survive eviction!
+              // RestoreColdPageAfter (kv_page_pool.h:770-815): pin parent if no free pages so ancestors survive eviction!
               val pinParent = acc.parent >= 0 and allocatableFreePages(sExp) == 0
               val sPin = if (pinParent) pinTreeNodeActive(sExp, acc.parent, false) else sExp
               val alloc = allocateUrgentPages(sPin, 1)
@@ -971,7 +974,7 @@ module hy41PagedKv {
       ).st
     }
 
-  // ---- Hy4FlashPagedKvManager::Find (hy4flash_paged_kv.h:456-490) ----
+  // ---- Hy4FlashPagedKvManager::Find (hy4flash_paged_kv.h:479-509) ----
   pure def findBestMatch(s: State, tenant: int, branch: int, imgMode: int, prefixLen: int, allowDisk: bool): {
     st: State, tokens: int, gridId: int, tailId: int
   } = {
@@ -1018,7 +1021,7 @@ module hy41PagedKv {
                   exactMode: dc.exactMode, tokenPos: n, version: dc.version,
                 }
                 val sId = { ...acc.st, nextCkptId: newCid }
-                // Protect shorter host tail until reload + attach succeed (hy4flash_paged_kv.h:484-488)
+                // Protect shorter host tail until reload + attach succeed (hy4flash_paged_kv.h:501-506)
                 val stored = storeGridCkpt(sId, newCid, payload, true, acc.tailId)
                 if (not(stored.ok)) { ...acc, st: stored.st }
                 else {
@@ -1038,7 +1041,7 @@ module hy41PagedKv {
     { st: r.st, tokens: r.tokens, gridId: r.gridId, tailId: r.tailId }
   }
 
-  // ---- FifoAdmissionController::TryAdmitFront (kv_page_pool_admission.h:192-215) ----
+  // ---- FifoAdmissionController::TryAdmitFront (kv_page_pool_admission.h:208-231) ----
   // Models queued request admission when spills complete during DrainSpillCompletions!
   pure def tryAdmitFifoFront(s: State): State =
     if (not(s.fifoQ.present) or s.fifoActiveSeqs > 0) s
@@ -1070,7 +1073,7 @@ module hy41PagedKv {
       }
     }
 
-  // ---- TryFinalizeRetiringSegment (kv_segment_controller.h:392-403) ----
+  // ---- TryFinalizeRetiringSegment (kv_segment_controller.h:431-442) ----
   pure def finalizeRetiringSegment(s: State, injectFreeFail: bool, injectTableFail: bool): State =
     if (not(canFinalizeRetiring(s))) s
     else {
@@ -1099,7 +1102,7 @@ module hy41PagedKv {
       }
     }
 
-  // ---- Complete one pending spill (kv_page_pool.h:925-942, kv_spill_policy.h:204-210) ----
+  // ---- Complete one pending spill (kv_page_pool.h:999-1020, kv_spill_policy.h:216-225) ----
   pure def completeOneSpill(s: State, pid: int, succeeded: bool): State =
     if (not(s.pendingSpills.keys().contains(pid))) s
     else {
@@ -1129,11 +1132,11 @@ module hy41PagedKv {
           }
         }
       val sFifo = tryAdmitFifoFront(sDisk)
-      // TryFinalizeRetiringSegment if retiring segment is now completely free (kv_segment_controller.h:451)
+      // TryFinalizeRetiringSegment if retiring segment is now completely free (kv_segment_controller.h:514)
       if (canFinalizeRetiring(sFifo)) finalizeRetiringSegment(sFifo, false, false) else sFifo
     }
 
-  // ---- KvPagePool::CanonicalizeCompletedBlocks (kv_page_pool.h:642-652, 1118-1144) ----
+  // ---- KvPagePool::CanonicalizeCompletedBlocks (kv_page_pool.h:624-640, 1216-1245) ----
   pure def canonicalizeBlocks(s: State, slot: int, maxBlocks: int): State = {
     val sl0 = s.slots.get(slot)
     if (not(sl0.active)) s
@@ -1163,7 +1166,7 @@ module hy41PagedKv {
     }
   }
 
-  // ---- Pause / Release slot helpers (paged_kv_coordinator.h:277-291) ----
+  // ---- Pause / Release slot helpers (paged_kv_coordinator.h:277-289) ----
   pure def pauseSlot(s: State, slot: int, keepInCache: bool): State = {
     val sl = s.slots.get(slot)
     if (not(sl.active)) s
@@ -1180,7 +1183,7 @@ module hy41PagedKv {
     }
   }
 
-  // ---- Newest active slot (KvPagePool::NewestActiveSequence, kv_page_pool.h:815-826) ----
+  // ---- Newest active slot (KvPagePool::NewestActiveSequence, kv_page_pool.h:846-858) ----
   pure def newestActiveSlot(s: State): int =
     SLOTS.fold(-1, (best, i) =>
       if (not(s.slots.get(i).active)) best
@@ -1188,7 +1191,7 @@ module hy41PagedKv {
       else best
     )
 
-  // ---- PagedKvCoordinator::AtCeiling (paged_kv_coordinator.h:417-429) ----
+  // ---- PagedKvCoordinator::AtCeiling (paged_kv_coordinator.h:461-474) ----
   pure def runAtCeiling(s: State, reqSlot: int, needPages: int, finalPages: int, allowPreempt: bool): {
     st: State, outcome: str
   } = {
@@ -1240,6 +1243,44 @@ module hy41PagedKv {
     tailWrittenTenant: policyTenant(0, 0, false), tailWrittenBranch: 0, tailWrittenImgMode: 0,
   }
 
+  // Initial reachable state for admit-partial (H1b): 2-block prefix B0 -> B1 where slot 0 pins B0 active
+  // (ref=1) and B1 is ColdCached Protected with a tail checkpoint at 130 tokens; 4 pages free.
+  pure val ADMIT_PARTIAL_B1_KEY: BlockKey = makeBlockKey(policyTenant(0, 0, false), 0, 1, 0)
+  pure val ADMIT_PARTIAL_NODE0: TreeNode = {
+    alive: true, proven: true, pageId: 0, parent: -1, key: ADMIT_WAIT_KEY,
+    children: Set(1), ckptId: 0, ckptPos: 0, tier: "None",
+  }
+  pure val ADMIT_PARTIAL_NODE1: TreeNode = {
+    alive: true, proven: true, pageId: 1, parent: 0, key: ADMIT_PARTIAL_B1_KEY,
+    children: Set(), ckptId: 1, ckptPos: 128, tier: "Protected",
+  }
+  pure val ADMIT_PARTIAL_PAGE0: PageDesc = {
+    st: "Active", ref: 1, node: 0, partialLen: 0,
+    kv: { written: PAGE_TOKENS, tenant: policyTenant(0, 0, false), branch: 0, blockIdx: 0, imgMode: 0 },
+  }
+  pure val ADMIT_PARTIAL_PAGE1: PageDesc = {
+    st: "ColdCached", ref: 0, node: 1, partialLen: 0,
+    kv: { written: PAGE_TOKENS, tenant: policyTenant(0, 0, false), branch: 0, blockIdx: 1, imgMode: 0 },
+  }
+  pure val ADMIT_PARTIAL_GRID1: GridCkpt = {
+    tenant: policyTenant(0, 0, false), branch: 0, imgMode: 0, exactMode: false, tokenPos: 128, version: 1,
+  }
+  pure val ADMIT_PARTIAL_TAIL: TailCkpt = {
+    id: 1, hasParentKey: true, parentKey: ADMIT_PARTIAL_B1_KEY,
+    tenant: policyTenant(0, 0, false), branch: 0, imgMode: 0, exactMode: false,
+    tokens: 130, version: 1, charge: TAIL_BYTES,
+    tailWrittenTenant: policyTenant(0, 0, false), tailWrittenBranch: 0, tailWrittenImgMode: 0,
+  }
+  pure val ADMIT_PARTIAL_SLOT0: SlotEntry = {
+    active: true, seqId: 1, admitOrder: 1,
+    tenant: policyTenant(0, 0, false), baseTenant: 0, policy: 0, exactMode: false, cacheCtrl: "auto",
+    branch: 0, imgMode: 0, promptLen: 64, tokenCount: 64, writtenTokens: 64, matchedTokens: 0,
+    pageIds: [0], canonBlocks: 1, partialTokens: 0,
+    hostShadowIds: expectedDevTable(0, [0]), hostUsed: 1, devPageIds: expectedDevTable(0, [0]),
+    bindDirty: false, historyLen: 64, restoredPos: 0, restoredTenant: -1, restoredBranch: -1, restoredImgMode: 0,
+    overflowWritten: 0,
+  }
+
   action init = all {
     st' = {
       allocSegs: MIN_SEGS,
@@ -1247,30 +1288,41 @@ module hy41PagedKv {
       storageSegs: Set(0),
       tableSegs: Set(0),
       devTableSegs: Set(0),
-      segFree: Map(0 -> (if (CONFIG == "admit-wait") [3, 2, 1] else initSegFreeList(0))),
+      segFree: Map(0 -> (
+        if (CONFIG == "admit-partial") [5, 4, 3, 2]
+        else if (CONFIG == "admit-wait") [3, 2, 1]
+        else initSegFreeList(0)
+      )),
       pages: PAGE_IDS.mapBy(pid =>
-        if (CONFIG == "admit-wait" and pid == 0) ADMIT_WAIT_PAGE0
+        if (CONFIG == "admit-partial" and pid == 0) ADMIT_PARTIAL_PAGE0
+        else if (CONFIG == "admit-partial" and pid == 1) ADMIT_PARTIAL_PAGE1
+        else if (CONFIG == "admit-wait" and pid == 0) ADMIT_WAIT_PAGE0
         else if (pid < PAGES_PER_SEG) EMPTY_PAGE_FREE
         else EMPTY_PAGE_UNALLOC
       ),
-      nodes: NODE_IDS.mapBy(nid => if (CONFIG == "admit-wait" and nid == 0) ADMIT_WAIT_NODE else EMPTY_NODE),
+      nodes: NODE_IDS.mapBy(nid =>
+        if (CONFIG == "admit-partial" and nid == 0) ADMIT_PARTIAL_NODE0
+        else if (CONFIG == "admit-partial" and nid == 1) ADMIT_PARTIAL_NODE1
+        else if (CONFIG == "admit-wait" and nid == 0) ADMIT_WAIT_NODE
+        else EMPTY_NODE
+      ),
       probationLru: [],
-      protectedLru: if (CONFIG == "admit-wait") [0] else [],
+      protectedLru: if (CONFIG == "admit-partial") [1] else if (CONFIG == "admit-wait") [0] else [],
       pendingSpills: Map(),
       leakedSpilling: Set(),
       diskPages: Map(),
       diskCkpts: Map(),
-      gridCkpts: Map(),
-      gridLru: [],
+      gridCkpts: if (CONFIG == "admit-partial") Map(1 -> ADMIT_PARTIAL_GRID1) else Map(),
+      gridLru: if (CONFIG == "admit-partial") [1] else [],
       upgradedCkpts: Set(),
-      tailCkpts: if (CONFIG == "admit-wait") [ADMIT_WAIT_TAIL] else [],
+      tailCkpts: if (CONFIG == "admit-partial") [ADMIT_PARTIAL_TAIL] else if (CONFIG == "admit-wait") [ADMIT_WAIT_TAIL] else [],
       evictedSincePrune: false,
       pruneRecheck: false,
-      nextCkptId: 0,
-      nextTailId: if (CONFIG == "admit-wait") 1 else 0,
+      nextCkptId: if (CONFIG == "admit-partial") 1 else 0,
+      nextTailId: if (CONFIG == "admit-wait" or CONFIG == "admit-partial") 1 else 0,
       bypassNonce: 0,
-      admitSeq: 0,
-      slots: SLOTS.mapBy(i => emptySlot(i)),
+      admitSeq: if (CONFIG == "admit-partial") 1 else 0,
+      slots: SLOTS.mapBy(i => if (CONFIG == "admit-partial" and i == 0) ADMIT_PARTIAL_SLOT0 else emptySlot(i)),
       fifoQ: EMPTY_FIFO,
       fifoActiveSeqs: 0,
       fifoPages: [],
@@ -1297,8 +1349,8 @@ module hy41PagedKv {
     }
   }
 
-  // Action 1: Hy4FlashPagedKvManager::OpenSequence (hy4flash_paged_kv.h:331-352)
-  // + PagedKvCoordinator::AdmitAndBind (paged_kv_coordinator.h:354-390)
+  // Action 1: Hy4FlashPagedKvManager::OpenSequence (hy4flash_paged_kv.h:349-374)
+  // + PagedKvCoordinator::AdmitAndBind (paged_kv_coordinator.h:358-425)
   action openSeq(
     slot: int, branch: int, promptLen: int, baseTenant: int, policy: int,
     imgMode: int, cacheCtrl: str, exactMode: bool, allowHit: bool, injectRestoreFail: bool
@@ -1326,7 +1378,7 @@ module hy41PagedKv {
       val effImgMode = if (promptLen >= IMG_END) imgMode else 0
       val canHit = allowHit and promptLen > 1 and cacheCtrl != "bypass" and cacheCtrl != "refresh"
       val totalPagesNeeded = pagesForTokens(promptLen)
-      // Reload + Find (hy4flash_paged_kv.h:341-347)
+      // Reload + Find (hy4flash_paged_kv.h:364-369)
       val sReloaded =
         if (canHit and ALLOW_SPILL and totalPagesNeeded <= MAX_PAGES)
           reloadSpilledPrefix(sTen, effTenant, branch, effImgMode, promptLen - 1)
@@ -1336,11 +1388,14 @@ module hy41PagedKv {
           findBestMatch(sReloaded, effTenant, branch, effImgMode, promptLen - 1, true)
         else { st: sReloaded, tokens: 0, gridId: 0, tailId: 0 }
       val s1 = found.st
-      // AdmitAndBind (paged_kv_coordinator.h:354-390)
+      // AdmitAndBind (paged_kv_coordinator.h:358-425)
       if (totalPagesNeeded > MAX_PAGES) {
         { ...s1, wit: noteWit(s1.wit, "open-refused-capacity", true) }
       } else {
-        val plan1 = planPrefix(s1, effTenant, branch, effImgMode, found.tokens)
+        val rawPlan1 = planPrefix(s1, effTenant, branch, effImgMode, found.tokens)
+        val trunc1 = FIX_ADMIT_PRIVATE_UNMATCHED and rawPlan1.nodes.length() < found.tokens / PAGE_TOKENS
+        val matchTok1 = if (trunc1) 0 else found.tokens
+        val plan1 = if (trunc1) { nodes: [], pids: [], coldMatched: 0 } else rawPlan1
         val newNeed1 = totalPagesNeeded - plan1.nodes.length()
         val sExp1 = expandToFit(s1, newNeed1, plan1.coldMatched)
         val fifoBlocks1 = sExp1.fifoQ.present and activeSlotCount(sExp1) > 0
@@ -1350,19 +1405,22 @@ module hy41PagedKv {
         val waitRes =
           if (not(canOpen1) and ALLOW_SPILL and spillingCount(sExp1) > 0) {
             val sDrained = sExp1.pendingSpills.keys().fold(sExp1, (cur, pid) => completeOneSpill(cur, pid, true))
-            val plan2 = planPrefix(sDrained, effTenant, branch, effImgMode, found.tokens)
+            val rawPlan2 = planPrefix(sDrained, effTenant, branch, effImgMode, matchTok1)
+            val trunc2 = FIX_ADMIT_PRIVATE_UNMATCHED and rawPlan2.nodes.length() < matchTok1 / PAGE_TOKENS
+            val matchTok2 = if (trunc2) 0 else matchTok1
+            val plan2 = if (trunc2) { nodes: [], pids: [], coldMatched: 0 } else rawPlan2
             val usePlan = if (FIX_ADMIT_MATCH_CHECK) plan2 else plan1
             val need2 = totalPagesNeeded - usePlan.nodes.length()
             val sExp2 = ensurePagesOrExpand(sDrained, need2, usePlan.coldMatched)
             val fifoBlocks2 = sExp2.fifoQ.present and activeSlotCount(sExp2) > 0
             val room2 = allocatableFreePages(sExp2) + maxInt(0, coldCachedCount(sExp2) - usePlan.coldMatched)
-            { st: sExp2, ok: not(fifoBlocks2) and room2 >= need2, waited: true }
-          } else { st: sExp1, ok: canOpen1, waited: false }
+            { st: sExp2, ok: not(fifoBlocks2) and room2 >= need2, waited: true, matchTok: matchTok2 }
+          } else { st: sExp1, ok: canOpen1, waited: false, matchTok: matchTok1 }
         if (not(waitRes.ok)) {
           { ...waitRes.st, wit: noteWit(waitRes.st.wit, "open-refused-busy", true) }
         } else {
-          // KvPagePool::OpenSequence always recomputes PlanPrefix internally (kv_page_pool.h:295)
-          val livePlan = planPrefix(waitRes.st, effTenant, branch, effImgMode, found.tokens)
+          // KvPagePool::OpenSequence always recomputes PlanPrefix internally (kv_page_pool.h:311-335)
+          val livePlan = planPrefix(waitRes.st, effTenant, branch, effImgMode, waitRes.matchTok)
           val liveNeed = totalPagesNeeded - livePlan.nodes.length()
           val liveRoom = allocatableFreePages(waitRes.st) + maxInt(0, coldCachedCount(waitRes.st) - livePlan.coldMatched)
           if (liveRoom < liveNeed) {
@@ -1380,17 +1438,17 @@ module hy41PagedKv {
                 { ...alloc.st, pages: alloc.st.pages.set(tailPid, { ...alloc.st.pages.get(tailPid), partialLen: partialToks }) }
               } else alloc.st
             val newOrder = sTailMeta.admitSeq + 1
-            // Check H1: did livePlan match all full blocks that found.tokens depends on?
-            val reqFullBlocks = found.tokens / PAGE_TOKENS
+            // Check H1: did livePlan match all full blocks that waitRes.matchTok depends on?
+            val reqFullBlocks = waitRes.matchTok / PAGE_TOKENS
             val prefixIntact = livePlan.nodes.length() >= reqFullBlocks
             val effMatched =
               if (FIX_ADMIT_MATCH_CHECK and not(prefixIntact)) 0
-              else found.tokens
+              else waitRes.matchTok
             // Attach + BindSlotPages
             val sBound = bindSlotPages(sTailMeta, slot, allPids, false).st
-            // Restore checkpoint if effMatched > 0 (hy4flash_paged_kv.h:491-503)
+            // Restore checkpoint if effMatched > 0 (hy4flash_paged_kv.h:510-523)
             if (effMatched > 0 and injectRestoreFail) {
-              // OpenRollback (paged_kv_coordinator.h:392-404): release with keep_in_cache=false, prune, detach!
+              // OpenRollback (paged_kv_coordinator.h:430-444): release with keep_in_cache=false, prune, detach!
               val sRoll1 = releasePagesReverse(sBound, allPids, false)
               val sRoll2 = pruneOrphans({ ...sRoll1, pruneRecheck: true })
               val sRoll3 = bindSlotPages(sRoll2, slot, [], false).st
@@ -1405,6 +1463,40 @@ module hy41PagedKv {
                 val sRoll1 = releasePagesReverse(sBound, allPids, false)
                 val sRoll2 = bindSlotPages(sRoll1, slot, [], false).st
                 { ...sRoll2, badCheckpoint: true }
+              } else if (missingGrid and FIX_ADMIT_PRIVATE_UNMATCHED and livePlan.nodes.length() > 0) {
+                // H1b fix (paged_kv_coordinator.h:412-422): release shared pages (keep_in_cache=true),
+                // detach slot, and reopen cleanly with matched=0 private pages (or refuse busy).
+                val sRel = releasePagesReverse(sBound, allPids, true)
+                val sDet = bindSlotPages(sRel, slot, [], false).st
+                val sExpP = ensurePagesOrExpand(sDet, totalPagesNeeded, 0)
+                val roomP = allocatableFreePages(sExpP) + coldCachedCount(sExpP)
+                if (roomP < totalPagesNeeded) {
+                  { ...sExpP, wit: noteWit(sExpP.wit, "open-refused-busy", true) }
+                } else {
+                  val allocP = allocateUrgentPages(sExpP, totalPagesNeeded)
+                  if (allocP.pids.length() < totalPagesNeeded) allocP.st
+                  else {
+                    val sTailP =
+                      if (partialToks > 0) {
+                        val tp = allocP.pids.nth(allocP.pids.length() - 1)
+                        { ...allocP.st, pages: allocP.st.pages.set(tp, { ...allocP.st.pages.get(tp), partialLen: partialToks }) }
+                      } else allocP.st
+                    val sBindP = bindSlotPages(sTailP, slot, allocP.pids, false).st
+                    val slOldP = sBindP.slots.get(slot)
+                    val slPriv: SlotEntry = {
+                      active: true, seqId: 1, admitOrder: newOrder,
+                      tenant: effTenant, baseTenant: baseTenant, policy: policy,
+                      exactMode: exactMode, cacheCtrl: cacheCtrl, branch: branch, imgMode: effImgMode,
+                      promptLen: promptLen, tokenCount: promptLen, writtenTokens: 0, matchedTokens: 0,
+                      pageIds: allocP.pids, canonBlocks: 0, partialTokens: partialToks,
+                      hostShadowIds: slOldP.hostShadowIds, hostUsed: slOldP.hostUsed,
+                      devPageIds: slOldP.devPageIds, bindDirty: slOldP.bindDirty,
+                      historyLen: 0, restoredPos: 0, restoredTenant: -1, restoredBranch: -1, restoredImgMode: 0,
+                      overflowWritten: 0,
+                    }
+                    { ...sBindP, admitSeq: newOrder, slots: sBindP.slots.set(slot, slPriv) }
+                  }
+                }
               } else {
                 val finalMatched = if (missingGrid) 0 else effMatched
                 // If tail checkpoint is restored, copy its partial rows into page[blocks]
@@ -1492,7 +1584,7 @@ module hy41PagedKv {
   }
 
   // Action 2: Prefill write + MarkWrittenTokens + CanonicalizeCompletedBlocks
-  // (paged_kv_coordinator.h:158-174, hy4flash_backend.h:468-470)
+  // (paged_kv_coordinator.h:158-167, hy4flash_backend.h:471-472)
   action prefillWrite(slot: int, targetTokens: int, doCanon: bool): bool = all {
     st.slots.get(slot).active,
     not(st.slots.get(slot).bindDirty),
@@ -1524,7 +1616,7 @@ module hy41PagedKv {
     }),
   }
 
-  // Action 3: Hy4FlashPagedKvManager::CaptureCheckpoint (hy4flash_paged_kv.h:369-396, 427-446)
+  // Action 3: Hy4FlashPagedKvManager::CaptureCheckpoint (hy4flash_paged_kv.h:392-417, 449-467)
   action captureCheckpoint(slot: int): bool = all {
     st.slots.get(slot).active,
     not(st.slots.get(slot).bindDirty),
@@ -1545,7 +1637,7 @@ module hy41PagedKv {
       } else {
         val sPruned = pruneOrphans(s0)
         if (rem > 0) {
-          // CaptureTail (hy4flash_paged_kv.h:427-446)
+          // CaptureTail (hy4flash_paged_kv.h:449-467)
           val hasParent = blocks > 0
           val parentKey = if (hasParent) sPruned.nodes.get(sPruned.pages.get(sl.pageIds.nth(blocks - 1)).node).key else EMPTY_KEY
           val priorList = sPruned.tailCkpts.foldl([], (acc, e) =>
@@ -1586,7 +1678,7 @@ module hy41PagedKv {
             }
           }
         } else {
-          // Grid checkpoint at block boundary (hy4flash_paged_kv.h:382-395)
+          // Grid checkpoint at block boundary (hy4flash_paged_kv.h:403-416)
           val nid = sPruned.pages.get(sl.pageIds.nth(blocks - 1)).node
           val node = sPruned.nodes.get(nid)
           val prevCid = node.ckptId
@@ -1613,7 +1705,7 @@ module hy41PagedKv {
     }),
   }
 
-  // Action 4: EnsureCapacityForStep + CommitDecodeTokens (paged_kv_coordinator.h:220-275)
+  // Action 4: EnsureCapacityForStep + CommitDecodeTokens (paged_kv_coordinator.h:213-273)
   action decodeStep(slot: int, addTokens: int, allowPreempt: bool): bool = all {
     st.decodeSteps < MAX_DECODE_STEPS,
     st.slots.get(slot).active,
@@ -1633,10 +1725,12 @@ module hy41PagedKv {
         sStep.pages.get(sl.pageIds.nth(prevPages - 1)).node >= 0
       )
       val needPages = (if (tailShared) 1 else 0) + maxInt(0, finalPages - prevPages)
-      // 1. EnsureCapacityForStep (paged_kv_coordinator.h:220-235)
+      // 1. EnsureCapacityForStep (paged_kv_coordinator.h:213-231): check MaxTotalPages BEFORE ExpandIfLow
       val capRes =
         if (needPages == 0) { st: sStep, outcome: "Ok" }
-        else {
+        else if (FIX_LIFO_MAX_POOL_CAP and finalPages > MAX_PAGES) {
+          { st: { ...sStep, wit: noteWit(sStep.wit, "single-session-ceiling-no-pause", true) }, outcome: "SingleSessionCeiling" }
+        } else {
           val sExp0 = expandToFit(sStep, needPages, 0)
           val fits0 = allocatableFreePages(sExp0) + coldCachedCount(sExp0) >= needPages and finalPages <= totalPagesOf(sExp0)
           val sExp =
@@ -1654,7 +1748,7 @@ module hy41PagedKv {
                      activeSlotCount(capRes.st) > 1 and finalPages <= totalPagesOf(capRes.st)
         { ...capRes.st, badMissedPause: capRes.st.badMissedPause or missed }
       } else {
-        // 2. MakeTailPrivate if tail was shared (hy4flash_paged_kv.h:355-365)
+        // 2. MakeTailPrivate if tail was shared (hy4flash_paged_kv.h:378-388)
         val sPriv =
           if (tailShared) {
             val allocCow = allocateUrgentPages(capRes.st, 1)
@@ -1670,7 +1764,7 @@ module hy41PagedKv {
             val sRelOld = releaseActivePage(sSwap, oldTail, true)
             bindSlotPages(sRelOld, slot, newPids, false).st
           } else capRes.st
-        // 3. CommitDecodeTokens (paged_kv_coordinator.h:240-275)
+        // 3. CommitDecodeTokens (paged_kv_coordinator.h:233-273)
         val sl1 = sPriv.slots.get(slot)
         val extraPages = finalPages - prevPages
         // Check Hy4FlashPagedKvPolicy::OnDecodeCowCopy guard: tail must be private before decode write!
@@ -1713,7 +1807,7 @@ module hy41PagedKv {
     }),
   }
 
-  // Action 5: Fork an active sequence onto a free slot (kv_page_pool.h:348-370)
+  // Action 5: Fork an active sequence onto a free slot (kv_page_pool.h:421-445)
   action forkSeq(srcSlot: int, dstSlot: int): bool = all {
     ALLOW_FORK,
     st.forksDone < (if (TRACK_WITNESSES) 2 else 1),
@@ -1722,7 +1816,7 @@ module hy41PagedKv {
     not(st.slots.get(srcSlot).bindDirty),
     not(st.slots.get(dstSlot).active),
     not(st.slots.get(dstSlot).bindDirty),
-    // ForkSequence requires all full blocks canonicalized (kv_page_pool.h:355)
+    // ForkSequence requires all full blocks canonicalized (kv_page_pool.h:428)
     st.slots.get(srcSlot).canonBlocks == st.slots.get(srcSlot).tokenCount / PAGE_TOKENS,
     st' = letSt(st, s0 => {
       val src = s0.slots.get(srcSlot)
@@ -1749,10 +1843,11 @@ module hy41PagedKv {
     }),
   }
 
-  // Action 6: Hy4FlashPagedKvManager::ReleaseSequence (paged_kv_coordinator.h:283-289)
+  // Action 6: Hy4FlashPagedKvManager::ReleaseSequence (paged_kv_coordinator.h:282-288)
   action releaseSeq(slot: int, keepInCache: bool): bool = all {
     st.slots.get(slot).active,
     not(st.slots.get(slot).bindDirty),
+    (CONFIG != "admit-partial" or slot != 0),
     st' = letSt(st, s0 => {
       val sl = s0.slots.get(slot)
       val sRel = releasePagesReverse(s0, sl.pageIds, keepInCache)
@@ -1792,7 +1887,7 @@ module hy41PagedKv {
     },
   }
 
-  // Action 9: Hy4FlashPagedKvManager::SpillColdPages (paged_kv_coordinator.h:291-293, kv_segment_controller.h:460-474)
+  // Action 9: Hy4FlashPagedKvManager::SpillColdPages (paged_kv_coordinator.h:290-292, kv_segment_controller.h:535-550)
   pure def spillOneCold(s0: State, injectReadFail: bool): State = {
     val ev = evictOneColdLeaf(s0, true)
     if (not(ev.evicted)) s0
@@ -1824,12 +1919,14 @@ module hy41PagedKv {
 
   action spillCold(injectReadFail: bool): bool = all {
     ALLOW_SPILL,
-    st.spillsDone < (if (CONFIG == "admit-wait") 1 else 2),
+    st.spillsDone < (if (CONFIG == "admit-wait" or CONFIG == "admit-partial") 1 else 2),
     (not(TRACK_WITNESSES) or st.pendingSpills.keys() == Set()),
-    (if (CONFIG == "admit-wait") st.probationLru.length() > 0 else (st.probationLru.length() > 0 or st.protectedLru.length() > 0)),
+    (if (CONFIG == "admit-wait" or CONFIG == "admit-partial") st.probationLru.length() > 0 else (st.probationLru.length() > 0 or st.protectedLru.length() > 0)),
     (not(injectReadFail) or (ALLOW_FAULT_INJECT and st.faultsDone < 1)),
     st' = letSt({ ...st, spillsDone: st.spillsDone + 1 }, s0 =>
-      if (CONFIG == "admit-wait")
+      if (CONFIG == "admit-partial")
+        range(0, 4).foldl(s0, (cur, _) => if (cur.probationLru.length() > 0) spillOneCold(cur, false) else cur)
+      else if (CONFIG == "admit-wait")
         range(0, 3).foldl(s0, (cur, _) => if (cur.probationLru.length() > 0) spillOneCold(cur, false) else cur)
       else spillOneCold(s0, injectReadFail)
     ),
@@ -1859,7 +1956,7 @@ module hy41PagedKv {
     st' = { ...st, corruptsDone: st.corruptsDone + 1, diskCkpts: st.diskCkpts.set(key, { ...st.diskCkpts.get(key), corrupt: true }) },
   }
 
-  // Action 12: KvSegmentController::ShrinkTailSegmentNow (kv_segment_controller.h:405-433)
+  // Action 12: KvSegmentController::ShrinkTailSegmentNow (kv_segment_controller.h:443-470)
   action shrinkTail(allowSpillCold: bool, injectBindFail: bool, injectFreeFail: bool, injectTableFail: bool): bool = all {
     ALLOW_SHRINK,
     st.shrinksDone < 2,
@@ -1960,7 +2057,7 @@ module hy41PagedKv {
             { st: { ...sFreeSrc, wit: noteWit(sFreeSrc.wit, "shrink-relocated-active", true) }, remapped: slotRemap.remapped }
           }
         )
-        // Step 3: RebindSequences BEFORE WriteEvictedPages (kv_segment_controller.h:417-426)
+        // Step 3: RebindSequences BEFORE WriteEvictedPages (kv_segment_controller.h:460-465)
         // If BindSlotPages throws on one remapped slot, remaining remapped slots are also un-rebound (bindDirty).
         val bindRes = relRes.remapped.fold({ st: relRes.st, threw: false }, (ba, slIdx) =>
           if (ba.threw) {
@@ -1972,7 +2069,7 @@ module hy41PagedKv {
           }
         )
         if (bindRes.threw) {
-          // ReturnEnqueuedSpills + ReclaimEvicted on catch (kv_segment_controller.h:422-425)
+          // ReturnEnqueuedSpills + ReclaimEvicted on catch (kv_segment_controller.h:462-464)
           val sRetSpills = evRes.pending.foldl(bindRes.st, (cur, entry) => {
             val sF = transitionToFree(cur, entry.pid)
             if (entry.ckptId > 0) eraseGridCkpt(sF, entry.ckptId) else sF
@@ -2011,6 +2108,7 @@ module hy41PagedKv {
   // ---- Step relation ----
   pure val PROMPT_LENS: Set[int] =
     if (TRACK_WITNESSES) Set(64, 66, 128)
+    else if (CONFIG == "admit-partial") Set(130, 256)
     else if (CONFIG == "admit-wait") Set(67, 192)
     else if (CONFIG == "lifo-cap") Set(64, 128)
     else if (CONFIG == "faults") Set(64, 128)
@@ -2023,7 +2121,7 @@ module hy41PagedKv {
     else Set(0)
 
   pure val BASE_TENANTS: Set[int] =
-    if (TRACK_WITNESSES or CONFIG == "core" or CONFIG == "admit-wait" or CONFIG == "ckpt-cap") Set(0, 1)
+    if (TRACK_WITNESSES or CONFIG == "core" or CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "ckpt-cap") Set(0, 1)
     else Set(0)
 
   pure val POLICIES: Set[int] =
@@ -2060,13 +2158,14 @@ module hy41PagedKv {
     nondet slot = SLOTS.oneOf()
     nondet targetTokens = (
       if (TRACK_WITNESSES) Set(64, 66, 70, 128)
+      else if (CONFIG == "admit-partial") Set(130, 256)
       else if (CONFIG == "admit-wait") Set(67, 192)
       else if (CONFIG == "spill-reload") Set(64, 66, 128)
       else if (CONFIG == "ckpt-cap") Set(64, 66)
       else if (CONFIG == "core") Set(64, 66, 128)
       else Set(64, 128)
     ).oneOf()
-    nondet doCanon = (if (CONFIG == "admit-wait" or CONFIG == "ckpt-cap" or CONFIG == "spill-reload") Set(true) else Set(true, false)).oneOf()
+    nondet doCanon = (if (CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "ckpt-cap" or CONFIG == "spill-reload") Set(true) else Set(true, false)).oneOf()
     prefillWrite(slot, targetTokens, doCanon),
 
     nondet slot = SLOTS.oneOf()
@@ -2082,12 +2181,12 @@ module hy41PagedKv {
     forkSeq(srcSlot, dstSlot),
 
     nondet slot = SLOTS.oneOf()
-    nondet keepInCache = (if (CONFIG == "admit-wait" or CONFIG == "spill-reload") Set(true) else Set(true, false)).oneOf()
+    nondet keepInCache = (if (CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "spill-reload") Set(true) else Set(true, false)).oneOf()
     releaseSeq(slot, keepInCache),
 
     releaseFifoSeq,
 
-    nondet baseTenant = (if (CONFIG == "admit-wait") Set(1) else BASE_TENANTS).oneOf()
+    nondet baseTenant = (if (CONFIG == "admit-wait" or CONFIG == "admit-partial") Set(1) else BASE_TENANTS).oneOf()
     nondet branch = Set(0).oneOf()
     queueFifoReq(baseTenant, branch),
 
