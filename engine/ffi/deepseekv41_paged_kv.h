@@ -281,8 +281,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
       };
       // A page above the last checkpoint that this request can resume from costs a read and a pool page for nothing.
       const auto usable = [&](const PageKey& key, size_t blocks) {
-        return SpillStore()->HasGdpCheckpoint(key, lookup.WindowRequired(blocks * kKvPageTokens)) ||
-               matches_tail(key, blocks);
+        return HasDiskCheckpoint(key, lookup, blocks * kKvPageTokens) || matches_tail(key, blocks);
       };
       ReloadSpilledPrefix(lookup.tenant, lookup.ids, lookup.spans, matches_tail, usable);
       match = FindPagedMatch(lookup, /*allow_reload=*/true);
@@ -334,6 +333,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     // Older binaries ignore the decoder bit. Keep these spills out of their namespace.
     config.spill_identity += "|window-trailer=1";
     config.checkpoint_mtp_valid = CheckpointMtpValid;
+    config.checkpoint_decoder_valid = CheckpointDecoderValid;
     return config;
   }
 
@@ -360,6 +360,15 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
 
   static bool CheckpointMtpValid(const std::vector<uint8_t>& bytes) noexcept {
     return ReadWindows(bytes) == Windows::Dspark;
+  }
+
+  static bool CheckpointDecoderValid(std::span<const uint8_t> bytes) noexcept {
+    const auto windows = ReadWindows(bytes);
+    return windows && *windows != Windows::Encoder;
+  }
+
+  bool HasDiskCheckpoint(const PageKey& key, const Lookup& lookup, size_t n) {
+    return SpillStore()->HasGdpCheckpoint(key, lookup.WindowRequired(n), n > lookup.decoder_begin);
   }
 
   size_t PayloadBytes(Windows windows) const noexcept {
@@ -413,9 +422,12 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     // A complete decoder can supersede an encoder-only file under the same key.
     if (SpillStore() && windows != Windows::Encoder) {
       const auto key = pool_.SequenceBlockKey(seq_id, block);
-      // A queued write can contain a DSpark window that the disk index does not list yet.
-      const bool upgrade = key && !SpillStore()->HasPendingGdp(*key) && !SpillStore()->HasGdpCheckpoint(*key, true);
-      if (windows == Windows::Dspark || upgrade) {
+      // A refresh can replace the same window, but a decoder must never displace DSpark.
+      // Check the queue first: the worker indexes the file before it clears the in-flight write.
+      const bool require_mtp = refresh || windows == Windows::Dspark;
+      if ((refresh && windows == Windows::Dspark) ||
+          (key && !SpillStore()->HasPendingGdp(*key, require_mtp, true) &&
+           !SpillStore()->HasGdpCheckpoint(*key, require_mtp, true))) {
         checkpoints_.Upgraded().insert(id);
       }
     }
@@ -528,7 +540,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
       // A resident checkpoint can lack the DSpark window present on disk.
       const PageKey key{lookup.tenant, plan.matched_hashes[b],
                         ComputeBlockImageDigest(lookup.spans, b * kKvPageTokens, kKvPageTokens)};
-      if (!SpillStore()->HasGdpCheckpoint(key, lookup.WindowRequired(n))) continue;
+      if (!HasDiskCheckpoint(key, lookup, n)) continue;
       std::vector<uint8_t> bytes;
       if (!SpillStore()->TryReloadGdpCheckpoint(key, bytes, StoredCheckpointBytes()) || !Eligible(lookup, bytes, n)) continue;
       if (ReadWindows(bytes) == Windows::Encoder &&

@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -636,6 +637,8 @@ struct SpillStoreConfig {
   // The store keeps the answer with the disk entry, so a plan can skip a checkpoint that cannot serve a speculative
   // request without a read. Null: no such window, and the entry is recorded as not valid.
   bool (*checkpoint_mtp_valid)(const std::vector<uint8_t>& payload) = nullptr;
+  // Families with encoder-only checkpoints report decoder validity from the last four payload bytes.
+  bool (*checkpoint_decoder_valid)(std::span<const uint8_t> trailer) = nullptr;
   std::function<void(const std::string&)> log;  // default stderr
 };
 
@@ -761,7 +764,10 @@ class KvPageSpillStore {
   void EnqueueGdpSpill(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket, uint64_t day_id = 0,
                        bool is_protected = false) {
     const bool mtp_valid = cfg_.checkpoint_mtp_valid && cfg_.checkpoint_mtp_valid(payload);
-    Enqueue(SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload), mtp_valid});
+    const bool decoder_valid = cfg_.checkpoint_decoder_valid && payload.size() >= kWindowTrailerBytes &&
+                               cfg_.checkpoint_decoder_valid(std::span(payload).last(kWindowTrailerBytes));
+    Enqueue(SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload),
+                     mtp_valid, decoder_valid});
   }
 
   // Drains finished async spills in O(1) without blocking.
@@ -806,22 +812,27 @@ class KvPageSpillStore {
   // worker records the disk entry before it clears the in-progress mark, so the two together see
   // a page that is either on its way or on disk.
   bool HasPendingPage(const PageKey& key) { return HasPending(key, false); }
-  bool HasPendingGdp(const PageKey& key) { return HasPending(key, true); }
+  bool HasPendingGdp(const PageKey& key, bool require_mtp = false, bool require_decoder = false) {
+    return HasPending(key, true, require_mtp, require_decoder);
+  }
   size_t PagePayloadBytes() const noexcept { return cfg_.page_payload_bytes; }
 
   // require_mtp: only a checkpoint whose speculative window is valid counts (SpillStoreConfig::checkpoint_mtp_valid).
-  bool HasGdpCheckpoint(const PageKey& key, bool require_mtp = false) {
+  bool HasGdpCheckpoint(const PageKey& key, bool require_mtp = false, bool require_decoder = false) {
     const std::string name = PageFileStem(key) + ".gdp";
     std::lock_guard<std::mutex> lock(disk_mu_);
     const auto it = disk_map_.find(name);
-    return it != disk_map_.end() && (!require_mtp || it->second.it->mtp_valid);
+    return it != disk_map_.end() && (!require_mtp || it->second.it->mtp_valid) &&
+           (!require_decoder || it->second.it->decoder_valid);
   }
 
-  bool HasPending(const PageKey& key, bool gdp) {
+  bool HasPending(const PageKey& key, bool gdp, bool require_mtp = false, bool require_decoder = false) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (writing_ && writing_gdp_ == gdp && writing_key_ == key) return true;
+    if (writing_ && writing_gdp_ == gdp && writing_key_ == key && (!require_mtp || writing_mtp_valid_) &&
+        (!require_decoder || writing_decoder_valid_)) return true;
     for (const SpillJob& job : queue_) {
-      if (job.is_gdp == gdp && job.key == key) return true;
+      if (job.is_gdp == gdp && job.key == key && (!require_mtp || job.mtp_valid) &&
+          (!require_decoder || job.decoder_valid)) return true;
     }
     return false;
   }
@@ -898,6 +909,9 @@ class KvPageSpillStore {
   static constexpr size_t kDigestBytes = 32;
   static constexpr uint32_t kFlagProtected = 1u;
   static constexpr uint32_t kFlagMtpValid = 2u;
+  static constexpr uint32_t kFlagDecoderValid = 4u;
+  static constexpr uint32_t kFlagEncoderOnly = 8u;
+  static constexpr size_t kWindowTrailerBytes = 4;
 
   struct SpillJob {
     int32_t page_id = kInvalidPageId;
@@ -908,15 +922,17 @@ class KvPageSpillStore {
     PageKey key{};
     std::vector<uint8_t> payload;
     bool mtp_valid = false;
+    bool decoder_valid = false;
   };
 
-  // mtp_valid describes the file, not its LRU place, so it lives in the list node: a promotion or a demotion moves
-  // the whole node, and only a new write (RecordDiskEntryLocked) or the start scan sets it. generation names one file: a
+  // Window flags describe the file, not its LRU place, so they live in the list node: a promotion or a demotion moves
+  // the whole node. Only a new write or the startup scan sets the flags. The generation identifies one file: a
   // later write of the same page gets a new number, so a reload that failed on the old file does not remove the new one.
   struct DiskEntry {
     std::string name;
     uint64_t bytes = 0;
     bool mtp_valid = false;
+    bool decoder_valid = false;
     uint64_t generation = 0;
   };
 
@@ -976,6 +992,16 @@ class KvPageSpillStore {
     return uint32_t(src[0]) | (uint32_t(src[1]) << 8) | (uint32_t(src[2]) << 16) | (uint32_t(src[3]) << 24);
   }
 
+  // Older files have neither window flag. Read just the trailer for the index. Reload still verifies the full file.
+  bool DecoderValidOnDisk(int fd, uint64_t bytes, uint32_t flags) const {
+    if (flags & (kFlagDecoderValid | kFlagEncoderOnly)) return (flags & kFlagDecoderValid) != 0;
+    if (!cfg_.checkpoint_decoder_valid || bytes < kHeaderBytes + kWindowTrailerBytes + kDigestBytes) return false;
+    std::array<uint8_t, kWindowTrailerBytes> trailer{};
+    const off_t offset = static_cast<off_t>(bytes - kDigestBytes - trailer.size());
+    return ::lseek(fd, offset, SEEK_SET) == offset && ReadAll(fd, trailer.data(), trailer.size()) &&
+           cfg_.checkpoint_decoder_valid(trailer);
+  }
+
   void ScanExistingFiles() {
     std::vector<std::string> names;
     if (const int error = StateFolderNames(dir_fd_.Get(), names)) {
@@ -995,7 +1021,7 @@ class KvPageSpillStore {
         continue;
       }
       const uint64_t bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
-      bool is_protected = false, mtp_valid = false;
+      bool is_protected = false, mtp_valid = false, decoder_valid = false;
       const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
       if (fd >= 0) {
         std::array<uint8_t, 16> prefix{};
@@ -1003,15 +1029,16 @@ class KvPageSpillStore {
           const uint32_t flags = GetU32(prefix.data() + 12);
           is_protected = (flags & kFlagProtected) != 0;
           mtp_valid = (flags & kFlagMtpValid) != 0;
+          decoder_valid = name.ends_with(".gdp") && DecoderValidOnDisk(fd, bytes, flags);
         }
         ::close(fd);
       }
       if (is_protected) {
-        protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, ++generations_});
+        protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, decoder_valid, ++generations_});
         disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
         protected_used_bytes_ += bytes;
       } else {
-        probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid, ++generations_});
+        probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid, decoder_valid, ++generations_});
         disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
       }
       disk_used_bytes_ += bytes;
@@ -1076,16 +1103,17 @@ class KvPageSpillStore {
   }
 
   // Under the same hold of disk_mu_ as the rename of the file: no other thread sees one without the other.
-  void RecordDiskEntryLocked(const std::string& name, uint64_t bytes, bool is_protected, bool mtp_valid) {
+  void RecordDiskEntryLocked(const std::string& name, uint64_t bytes, bool is_protected, bool mtp_valid,
+                             bool decoder_valid) {
     ForgetDiskEntryLocked(name);
     EnforceDiskCapLocked(bytes);
     if (is_protected) {
-      protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, ++generations_});
+      protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, decoder_valid, ++generations_});
       disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
       protected_used_bytes_ += bytes;
       DemoteProtectedToCapLocked();
     } else {
-      probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid, ++generations_});
+      probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid, decoder_valid, ++generations_});
       disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
     }
     disk_used_bytes_ += bytes;
@@ -1139,7 +1167,8 @@ class KvPageSpillStore {
   }
 
   bool WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
-                         const uint8_t* payload, size_t payload_bytes, bool is_protected, bool mtp_valid) {
+                         const uint8_t* payload, size_t payload_bytes, bool is_protected, bool mtp_valid,
+                         bool decoder_valid) {
     const uint64_t total_bytes = kHeaderBytes + payload_bytes + kDigestBytes;
     if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
     // The folders of other identities leave before any own page. Not under disk_mu_: a removal can take seconds.
@@ -1149,7 +1178,11 @@ class KvPageSpillStore {
     std::array<uint8_t, kHeaderBytes> hdr{};
     std::memcpy(hdr.data(), magic, 8);
     PutU32(hdr.data() + 8, static_cast<uint32_t>(payload_bytes));
-    PutU32(hdr.data() + 12, (is_protected ? kFlagProtected : 0u) | (mtp_valid ? kFlagMtpValid : 0u));
+    uint32_t flags = (is_protected ? kFlagProtected : 0u) | (mtp_valid ? kFlagMtpValid : 0u);
+    if (cfg_.checkpoint_decoder_valid && name.ends_with(".gdp")) {
+      flags |= decoder_valid ? kFlagDecoderValid : kFlagEncoderOnly;
+    }
+    PutU32(hdr.data() + 12, flags);
     std::memcpy(hdr.data() + 16, cfg_.runtime_identity.data(), 32);
     std::memcpy(hdr.data() + 48, key.tenant.data(), 32);
     std::memcpy(hdr.data() + 80, key.prefix_block_hash.data(), 32);
@@ -1177,7 +1210,7 @@ class KvPageSpillStore {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
       return false;
     }
-    RecordDiskEntryLocked(name, total_bytes, is_protected, mtp_valid);
+    RecordDiskEntryLocked(name, total_bytes, is_protected, mtp_valid, decoder_valid);
     return true;
   }
 
@@ -1224,6 +1257,8 @@ class KvPageSpillStore {
         writing_ = true;
         writing_key_ = job.key;
         writing_gdp_ = job.is_gdp;
+        writing_mtp_valid_ = job.mtp_valid;
+        writing_decoder_valid_ = job.decoder_valid;
       }
       bool ok = false;
       KvDayWrites day_writes;
@@ -1236,7 +1271,7 @@ class KvPageSpillStore {
         const char* magic = job.is_gdp ? kGdpMagic : kKvMagic;
         const std::string name = PageFileStem(job.key) + ext;
         ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected,
-                               job.mtp_valid);
+                               job.mtp_valid, job.decoder_valid);
         if (ok) {
           day_writes = ledger_->Charge(job.day_id, payload_bytes);
           RecordWriteRateSample(payload_bytes);
@@ -1306,6 +1341,8 @@ class KvPageSpillStore {
   std::vector<CompletedSpill> completed_;
   bool writing_ = false;
   bool writing_gdp_ = false;
+  bool writing_mtp_valid_ = false;
+  bool writing_decoder_valid_ = false;
   std::optional<PageKey> writing_key_;  // Guarded by mu_.
   bool paused_for_test_ = false;        // Guarded by mu_.
   bool stop_ = false;

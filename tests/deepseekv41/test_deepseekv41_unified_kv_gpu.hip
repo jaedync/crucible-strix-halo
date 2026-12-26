@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <random>
 #include <span>
@@ -885,7 +886,7 @@ static void TestSlabHostOps(Dsv41UnifiedKvSlab& slab, hipStream_t stream) {
   CHECK(!slab.HasSegment(20));
 }
 
-static void TestFlashPause(crucible::ffi::EngineBackend& engine) {
+static void TestFlashPause(crucible::ffi::EngineBackend& engine, const std::vector<int>& token_map) {
   // Three pages for the older request and five for its victim leave no decode page.
   crucible::ffi::SessionConfig cfg;
   cfg.slots = 2;
@@ -894,6 +895,7 @@ static void TestFlashPause(crucible::ffi::EngineBackend& engine) {
   auto session = engine.CreateSession(cfg);
   SessionLogs logs;
   SessionDriver d(*session, engine.Info().vocab, logs);
+  if (!token_map.empty()) d.dsv.SetEngramTokenMap(token_map);
   const auto older = MakePrompt(192, d.V, 9001);
   const auto victim = MakePrompt(300, d.V, 9002);
   d.Open(1, older, 3, 0, "auto", false);
@@ -912,65 +914,103 @@ static void TestFlashPause(crucible::ffi::EngineBackend& engine) {
   std::printf("  Flash paused=%zu matched_tokens=%zu\n", cursor, size_t(logs[3].cached));
   CHECK(logs[3].cached == cursor && !logs[4].cached);
   CHECK(logs[3].tokens.size() == 3 && logs[3].tokens == logs[4].tokens);
+  CHECK(logs[3].logits.size() == 3 * size_t(d.V));
   CheckBits(logs[3].logits, logs[4].logits, "Flash resume vs cold");
 }
 
-static void TestFlashMidPrompt(const fs::path& path, test_util::SyntheticCkptOptions opt, bool exact) {
+static void CheckFlashBranch(SessionDriver& d, const crucible::ffi::OpenRequest& seed, bool exact, int id,
+                             int prefix, int tail, int spec) {
+  auto ids = seed.ids;
+  ids.resize(prefix + tail);
+  ids[prefix] = (ids[prefix] + id) % d.V;
+  // Leave room for the prefill token, all requested drafts and the verifier's next token.
+  const int count = std::max(3, spec + 2);
+  for (int rid : {id, id + 1}) {
+    if (!exact && tail >= Dsv41PrefillPlan::kTail && seed.shared_prefix_tokens) {
+      // Fast GEMV and WMMA differ. Recompute the same splits in a fresh tenant, including the
+      // restored cursor's next chunk boundary (225 for the off-grid hit at 97).
+      auto request = seed;
+      request.ids = ids;
+      request.max_tokens = count;
+      request.spec = spec;
+      request.default_stop = false;
+      request.cache_prefix_tokens = prefix + 128;
+      if (rid != id) request.tenant[0] ^= uint8_t(rid);
+      DrainEvents(d.logs, d.s.Open(rid, request));
+    } else {
+      d.Open(rid, ids, count, spec, rid == id ? "auto" : "bypass", false);
+    }
+    d.Prefill(rid, ids.size());
+    d.Run({uint64_t(rid)}, spec > 0);
+  }
+  const auto& warm = d.logs.at(id);
+  const auto& cold = d.logs.at(id + 1);
+  std::printf("  Flash exact=%d prefix=%d tail=%d spec=%d matched_tokens=%zu logits=%zu drafts=%lld\n",
+              int(exact), prefix, tail, spec, size_t(warm.cached), warm.logits.size(), (long long)warm.draft_proposed);
+  CHECK(warm.cached == (exact || tail >= Dsv41PrefillPlan::kTail ? size_t(prefix) : 0u));
+  CHECK(!cold.cached && warm.tokens.size() == size_t(count) && warm.tokens == cold.tokens);
+  CHECK(warm.draft_proposed >= spec && cold.draft_proposed >= spec);
+  CHECK(warm.logits.size() == size_t(count) * d.V && warm.logits.size() == cold.logits.size());
+  if (exact) CheckBits(warm.logits, cold.logits, "Flash exact vs unsplit cold");
+  else CheckBits(warm.logits, cold.logits, "Flash fast vs same-split cold");
+}
+
+static void TestFlashMidPrompt(const fs::path& path, bool exact, const std::vector<int>& token_map = {}) {
   namespace ff = crucible::ffi;
-  opt.flash_depth = true;
-  test_util::BuildSyntheticCheckpoint(path, opt);
   ff::LoadConfig lc;
   lc.checkpoint = path.string();
   lc.context = kCtx;
   lc.prefill_rows = 128;
   auto engine = ff::LoadEngineBackend(lc);
   CHECK(engine->Info().layers == 40);
-  TestFlashPause(*engine);
+  TestFlashPause(*engine, token_map);
   ff::SessionConfig cfg;
   cfg.slot_contexts = {kCtx};
   cfg.cache_mib = 64;
-  cfg.kv_pages_per_segment = 16;
+  cfg.kv_pool_pages = 32;
   auto session = engine->CreateSession(cfg);
   SessionLogs logs;
   SessionDriver d(*session, engine->Info().vocab, logs);
+  if (!token_map.empty()) d.dsv.SetEngramTokenMap(token_map);
   CHECK(d.dsv.UsesUnifiedKv());
   ff::OpenRequest seed;
   seed.ids = MakePrompt(300, d.V, 721);
-  seed.cache_breakpoints = {64, 128};
-  seed.shared_prefix_tokens = 97;
+  seed.cache_breakpoints = {128};
+  // On real weights, keep the fast GEMM widths identical for a bitwise cold reference.
+  const bool same_split = !token_map.empty() && !exact;
+  if (!same_split) {
+    seed.cache_breakpoints = {64, 128};
+    seed.shared_prefix_tokens = 97;
+  }
   seed.temperature = 0;
   seed.max_tokens = 2;
   DrainEvents(logs, session->Open(1, seed));
   d.Prefill(1, seed.ids.size());
   d.Run({1}, false);
   CHECK(logs[1].done && !logs[1].cached);
-  const auto branch = [&](int id, int prefix, int tail) {
-    auto ids = seed.ids;
-    ids.resize(prefix + tail);
-    ids[prefix] = (ids[prefix] + id) % d.V;
-    for (int rid : {id, id + 1}) {
-      d.Open(rid, ids, 3, 0, rid == id ? "auto" : "bypass", false);
-      d.Prefill(rid, ids.size());
-      d.Run({uint64_t(rid)}, false);
-    }
-    const auto& warm = logs[id];
-    const auto& cold = logs[id + 1];
-    std::printf("  Flash exact=%d prefix=%d tail=%d matched_tokens=%zu logits=%zu\n",
-                int(exact), prefix, tail, size_t(warm.cached), warm.logits.size());
-    CHECK(warm.cached == (exact || tail >= Dsv41PrefillPlan::kTail ? size_t(prefix) : 0u));
-    CHECK(!cold.cached && warm.tokens.size() == 3 && warm.tokens == cold.tokens);
-    CHECK(!warm.logits.empty());
-    CheckBits(warm.logits, cold.logits, "Flash branch vs cold");
-  };
-  branch(2, 128, 140);
-  branch(4, 97, 149);
-  branch(6, 64, 139);
+  CheckFlashBranch(d, seed, exact, 2, 128, 140, 0);
+  CheckFlashBranch(d, seed, exact, 4, 128, 140, 3);
+  if (!same_split) CheckFlashBranch(d, seed, exact, 6, 97, 149, 0);
+  // Use the first saved prefix so a shorter eligible checkpoint cannot mask a miss.
+  const int first = seed.cache_breakpoints.front();
+  CheckFlashBranch(d, seed, exact, 8, first, 139, 0);
+  CheckFlashBranch(d, seed, exact, 10, first, 139, 3);
 }
 
 int main(int argc, char** argv) {
-  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const bool exact = crucible::NumericsExact();
   std::printf("test_deepseekv41_unified_kv_gpu: exact_mode=%d\n", exact ? 1 : 0);
+  if (argc > 1 && std::string_view(argv[1]) == "--flash-checkpoint") {
+    if (argc != 4) throw std::runtime_error("expected --flash-checkpoint DIR ENGRAM_MAP");
+    std::ifstream input(argv[3]);
+    std::vector<int> token_map;
+    for (int id; input >> id;) token_map.push_back(id);
+    if (!input.eof() || token_map.empty()) throw std::runtime_error("invalid Engram token map");
+    TestFlashMidPrompt(argv[2], exact, token_map);
+    std::printf("  Flash real: logits_checked=%llu failures=%d\n", (unsigned long long)g_logits_checked, g_failures);
+    return g_failures ? 1 : 0;
+  }
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   (void)Dsv41KernelTableAnchor();
   const fs::path base = fs::current_path() / ("dsv41_unified_kv_gpu_" + std::to_string(::getpid()));
   fs::remove_all(base);
@@ -984,7 +1024,10 @@ int main(int argc, char** argv) {
   opt.include_dspark = true;
   opt.include_engram = true;
   opt.seed = 20261219u;
-  TestFlashMidPrompt(base, opt, exact);
+  opt.flash_depth = true;
+  test_util::BuildSyntheticCheckpoint(base, opt);
+  TestFlashMidPrompt(base, exact);
+  opt.flash_depth = false;
   if (argc == 2 && std::string_view(argv[1]) == "--flash-only") {
     fs::remove_all(base);
     return g_failures ? 1 : 0;

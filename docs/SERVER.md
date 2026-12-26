@@ -608,7 +608,9 @@ Paged-KV engines can save recurrent checkpoints during long prefills. This featu
 
 Exact mode (`CRUCIBLE_EXACT=1`) preserves bit-identical prefill output:
 
-- `POST /v1/messages` requests with `cache_control: {"type": "ephemeral"}` return HTTP 200, and the engine skips all mid-prefill splits and mid-prefill checkpoint saves.
+- Requests to `POST /v1/messages` with `cache_control: {"type": "ephemeral"}` return HTTP 200.
+- DeepSeek-V4.1-Flash splits prefill at explicit breakpoints and prefix hints. It saves complete decoder checkpoints at these positions.
+  Exact mode requires a valid decoder window for reuse. Other paged-KV engines skip these splits and checkpoint saves.
 - Starting the server or engine with `--prefill-checkpoint-interval` above `0` fails at startup under `CRUCIBLE_EXACT=1`.
 
 Requests with `cache_control: "bypass"` skip mid-prefill splits and save zero checkpoints.

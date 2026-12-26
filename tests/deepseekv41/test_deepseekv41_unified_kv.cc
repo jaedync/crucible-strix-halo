@@ -2497,9 +2497,14 @@ static void TestPeriodicDecodeCheckpointPolicyAndManager() {
   }
 }
 
-static void TestPendingDsparkSpillSurvivesDecoderRefresh() {
+enum class PriorSpill { PendingDspark, PendingEncoder, StoredDecoder };
+
+static void TestDecoderSpill(PriorSpill prior) {
+  const bool dspark = prior == PriorSpill::PendingDspark;
+  const bool pending_write = prior != PriorSpill::StoredDecoder;
   const auto cfg = MakeFlashConfig();
   const auto dir = fs::current_path() / ("dsv41-pending-window-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
   auto opts = Opts(16, 1, 1, 1, true);
   opts.state_dir = dir.string();
   opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
@@ -2508,29 +2513,40 @@ static void TestPendingDsparkSpillSurvivesDecoderRefresh() {
   {
     Dsv41PagedKvManager mgr(cfg, storage, opts);
     mgr.SetNvmeTempOverrideForTest(40);
-    const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "fast", ids, {}, false, "refresh", false);
+    const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "fast", ids, {}, false, dspark ? "refresh" : "auto", false);
     CHECK(r.admitted);
     mgr.MarkWrittenTokens(1, ids.size());
     mgr.CanonicalizeCompletedBlocks(0, 1, 1);
     auto& store = *mgr.SpillStore();
     const auto key = spill_test::BlockKey(ids, 1, r.effective_tenant);
     std::vector<uint8_t> pending(mgr.StoredCheckpointBytes());
-    pending.back() = 1;  // Legacy checkpoint with a DSpark window.
-    store.SetWorkerPausedForTest(true);
+    // An existing decoder file must survive a non-refresh capture after host eviction.
+    pending.front() = 0x57;
+    const std::array<uint8_t, 4> trailer{'D', 'V', 1, uint8_t(dspark ? 3 : pending_write ? 0 : 2)};
+    std::ranges::copy(trailer, pending.end() - 4);
+    store.SetWorkerPausedForTest(pending_write);
     store.EnqueueGdpSpill(key, std::move(pending), {});
-    CHECK(store.HasPendingGdp(key) && !store.HasGdpCheckpoint(key));
-    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, {}, Coherent(64), true));
+    if (!pending_write) store.Flush();
+    CHECK(store.HasPendingGdp(key) == pending_write);
+    CHECK(store.HasPendingGdp(key, true) == dspark);
+    CHECK(store.HasPendingGdp(key, false, true) == dspark);
+    CHECK(store.HasGdpCheckpoint(key) != pending_write);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, {}, Coherent(64), dspark));
     mgr.PauseSequence(0, 1, true);
     CHECK(mgr.SpillColdPages(1) == 1);
     store.SetWorkerPausedForTest(false);
     mgr.FlushSpills();
-    CHECK(store.HasGdpCheckpoint(key, true));
+    CHECK(store.HasGdpCheckpoint(key, true) == dspark);
+    CHECK(store.HasGdpCheckpoint(key, false, true));
+    std::vector<uint8_t> disk;
+    CHECK(store.TryReloadGdpCheckpoint(key, disk, mgr.StoredCheckpointBytes()));
+    if (!pending_write) CHECK(!disk.empty() && disk.front() == 0x57);
   }
   {
     Dsv41PagedKvManager mgr(cfg, storage, opts);
     ids.push_back(99);
-    const auto hit = mgr.OpenSequence(0, 2, 2, kLocalTenant, "fast", ids, {}, true, "auto", true);
-    CHECK(hit.admitted && hit.matched_tokens == 64 && hit.matched_mtp_valid);
+    const auto hit = mgr.OpenSequence(0, 2, 2, kLocalTenant, "fast", ids, {}, dspark, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 64 && hit.matched_decoder_valid && hit.matched_mtp_valid == dspark);
     mgr.ReleaseSequence(0, 2, true);
   }
   fs::remove_all(dir);
@@ -2828,7 +2844,33 @@ static void TestDiskPlanSkipsCheckpointWithoutMtpWindow() {
   fs::remove_all(dir);
 }
 
-// DSV41-07: the window flag follows the file through promotion on reload, demotion at the protected cap, overwrite,
+// The first window-trailer writer used only the MTP header bit. A missing bit did not mean encoder-only.
+static void TestLegacyDecoderIndex() {
+  using Store = crucible::nemochonk::KvPageSpillStore;
+  const auto dir = fs::current_path() / ("dsv41-old-index-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  crucible::nemochonk::SpillStoreConfig cfg;
+  cfg.state_dir = dir.string();
+  const auto ids = Seq(128, 8);
+  const auto encoder = spill_test::BlockKey(ids, 1), decoder = spill_test::BlockKey(ids, 2);
+  {
+    Store writer(cfg);
+    writer.EnqueueGdpSpill(encoder, {'D', 'V', 1, 0}, {});
+    writer.EnqueueGdpSpill(decoder, {'D', 'V', 1, 2}, {});
+    writer.Flush();
+  }
+  {
+    cfg.checkpoint_decoder_valid = [](std::span<const uint8_t> p) { return p.back() == 2; };
+    Store reader(cfg);
+    CHECK(reader.HasGdpCheckpoint(encoder) && !reader.HasGdpCheckpoint(encoder, false, true));
+    CHECK(reader.HasGdpCheckpoint(decoder, false, true));
+    std::vector<uint8_t> payload;
+    CHECK(reader.TryReloadGdpCheckpoint(decoder, payload, 4));
+  }
+  fs::remove_all(dir);
+}
+
+// DSV41-07: both window flags follow the file through promotion on reload, demotion at the protected cap, overwrite,
 // eviction and a restart scan, in any order.
 static void TestDiskMtpFlagFollowsTheFile() {
   using Store = crucible::nemochonk::KvPageSpillStore;
@@ -2840,11 +2882,12 @@ static void TestDiskMtpFlagFollowsTheFile() {
   cfg.page_payload_bytes = kPayload;
   cfg.max_disk_bytes = 6 * (144 + kPayload + 32);  // six files, so three protected ones
   cfg.checkpoint_mtp_valid = [](const std::vector<uint8_t>& p) { return (p.back() & 1u) != 0; };
+  cfg.checkpoint_decoder_valid = [](std::span<const uint8_t> p) { return (p.back() & 2u) != 0; };
   cfg.log = [](const std::string&) {};
   std::vector<PageKey> keys;
   const auto ids = Seq(int(kKeys * kKvPageTokens), 3);
   for (size_t k = 0; k < kKeys; ++k) keys.push_back(spill_test::BlockKey(ids, k + 1));
-  std::vector<bool> window(kKeys, false);
+  std::vector<bool> window(kKeys, false), decoder(kKeys, false);
   std::mt19937 rng(0xd507);
   auto store = std::make_unique<Store>(cfg);
   size_t present_windows = 0, reloads = 0;
@@ -2853,8 +2896,9 @@ static void TestDiskMtpFlagFollowsTheFile() {
     const unsigned op = rng() % 16;
     if (op < 7) {
       window[k] = rng() % 2;
+      decoder[k] = window[k] || rng() % 2;
       std::vector<uint8_t> payload(kPayload, uint8_t(step));
-      payload.back() = uint8_t(window[k]);
+      payload.back() = uint8_t(window[k]) | (decoder[k] ? 2u : 0u);
       store->EnqueueGdpSpill(keys[k], std::move(payload), {}, 0, /*is_protected=*/rng() % 2);
       store->Flush();
       CHECK(store->HasGdpCheckpoint(keys[k], window[k]));
@@ -2863,6 +2907,7 @@ static void TestDiskMtpFlagFollowsTheFile() {
       if (store->TryReloadGdpCheckpoint(keys[k], out, kPayload)) {
         ++reloads;
         CHECK((out.back() & 1u) == unsigned(window[k]));
+        CHECK(bool(out.back() & 2u) == decoder[k]);
       }
     } else {
       store.reset();
@@ -2871,6 +2916,7 @@ static void TestDiskMtpFlagFollowsTheFile() {
     for (size_t i = 0; i < kKeys; ++i) {
       const bool on_disk = store->HasGdpCheckpoint(keys[i]);
       CHECK(store->HasGdpCheckpoint(keys[i], /*require_mtp=*/true) == (on_disk && window[i]));
+      CHECK(store->HasGdpCheckpoint(keys[i], false, true) == (on_disk && decoder[i]));
       present_windows += on_disk && window[i];
     }
   }
@@ -3041,6 +3087,7 @@ static Dsv41CheckpointState EncoderAt(size_t n, int begin) {
 static void TestFlashCheckpointWalk() {
   const auto cfg = MakeFlashConfig();
   const auto dir = fs::current_path() / ("dsv41-flash-walk-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
   auto opts = Opts(16, 1, 1, 1, true);
   opts.state_dir = dir.string();
   opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
@@ -3073,6 +3120,12 @@ static void TestFlashCheckpointWalk() {
     }
     Dsv41PagedKvManager mgr(cfg, storage, opts);
     mgr.SetNvmeTempOverrideForTest(40);
+    // The disk index must reject a short tail before the first page read, including after restart.
+    const auto short_ids = Seq(n + tail - 1, salt);
+    const auto miss = mgr.OpenSequence(0, 33, 33, kLocalTenant, "fast", short_ids, {}, false, "auto", true);
+    CHECK(miss.admitted && !miss.matched_tokens);
+    CHECK(mgr.SpillStore()->PagesReloadedTotal() == 0);
+    mgr.ReleaseSequence(0, 33, false);
     for (int step = 1; step <= 32; ++step) {
       const bool exact = rng() % 5 == 0, other = rng() % 5 == 0;
       const int suffix = tail + int(rng() % 5) - 2;
@@ -3109,6 +3162,7 @@ static void TestFlashDiskTrailer() {
   const auto cfg = MakeFlashConfig();
   auto opts = Opts(16, 1, 1, 1, true);
   const auto dir = fs::current_path() / ("dsv41-flash-flags-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
   opts.state_dir = dir.string();
   opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
   FakePagedStorage storage(cfg, true, 16, 1, 1, 1);
@@ -3189,13 +3243,16 @@ int main() {
   TestFlashDiskTrailer();
   TestRefusedDiskCheckpointKeepsResident();
   TestDiskPlanSkipsCheckpointWithoutMtpWindow();
+  TestLegacyDecoderIndex();
   TestDiskMtpFlagFollowsTheFile();
   TestSpillIdentityFollowsTokenizer();
   TestPartialDiskSnapshot();
   TestPartialTailsAfterSpill();
   test_util::TestPagedKeyReads();
   TestShutdownWriteThrough();
-  TestPendingDsparkSpillSurvivesDecoderRefresh();
+  TestDecoderSpill(PriorSpill::PendingDspark);
+  TestDecoderSpill(PriorSpill::PendingEncoder);
+  TestDecoderSpill(PriorSpill::StoredDecoder);
   TestSpillUpgradesDSparkWindow();
   TestStaleReleaseKeepsNewBinding();
   TestExactFlashByteMath();
