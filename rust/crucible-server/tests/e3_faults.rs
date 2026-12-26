@@ -439,6 +439,67 @@ fn e3_hung_step_watchdog_stops_feeding_and_logs_stall() {
     let _ = std::fs::remove_file(&sock_path);
 }
 
+// Resident plugin finalizers still run on process exit, even with RTLD_NODELETE.
+#[test]
+fn plugin_exit_with_unfinished_prefill() {
+    use crucible_server::cli::{plugin_link::exit_now_if_pass_runs, run::EXIT_ENGINE_STOPPED};
+    use crucible_server::sched::{backend::EngineConfig, clock::SystemClock, link::EngineLink};
+
+    const MODE: &str = "CRUCIBLE_TEST_PLUGIN_EXIT";
+    const FINALIZER: i32 = 86;
+    extern "C" fn on_exit() {
+        // SAFETY: This child uses a distinct status to record that C finalization began.
+        unsafe { libc::_exit(FINALIZER) }
+    }
+    let Ok(mode) = std::env::var(MODE) else {
+        // A closed stderr pipe (`crucible serve 2>&1 | tee log` after Ctrl-C) must not change the exit path.
+        for (mode, closed_stderr, expected) in
+            [("idle", false, FINALIZER), ("busy", false, EXIT_ENGINE_STOPPED), ("busy", true, EXIT_ENGINE_STOPPED)]
+        {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "plugin_exit_with_unfinished_prefill", "--nocapture"]).env(MODE, mode);
+            if closed_stderr {
+                child.stderr(std::process::Stdio::piped());
+            }
+            let mut child = child.spawn().unwrap();
+            drop(child.stderr.take());
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(expected), "{mode}, closed stderr {closed_stderr}: {status}");
+        }
+        return;
+    };
+
+    // The C++ relay stays inside serve_command until EOF. Its first reply proves that the pass started.
+    let relay = python_exe()
+        + r#" -u -c '
+import sys
+print("{\"event\":\"ready\"}")
+if sys.stdin.readline():
+    print("{\"event\":\"started\"}")
+    sys.stdin.read()
+'"#;
+    let _env = EnvGuard::set(&[("FAKE_SERVE_COMMAND", relay.as_str())]);
+    let sink = Arc::new(CaptureSink::default());
+    let shared = Arc::new(Shared::new(EngineConfig::default(), Arc::new(SystemClock), sink.clone()));
+    let args = ["serve", "fixture", "--streams", "1"].map(String::from);
+    let link = PluginServeLineLink::start(&find_fake_plugin_so(), None, &args, shared.clone()).unwrap();
+    assert_eq!(link.recv(5.0).unwrap().get("event").and_then(Value::as_str), Some("ready"));
+    if mode == "busy" {
+        link.send(r#"{"op":"prefill","request_id":1}"#).unwrap();
+        assert_eq!(link.recv(5.0).unwrap().get("event").and_then(Value::as_str), Some("started"));
+        shared.close_jobs();
+        assert!(!link.join_reader(0.0));
+    } else {
+        shared.close_jobs();
+        link.shutdown(0.0, sink.as_ref()).unwrap();
+        assert!(link.join_reader(0.0));
+    }
+    drop(link);
+    // SAFETY: The callback has static lifetime and runs only in the isolated child.
+    assert_eq!(unsafe { libc::atexit(on_exit) }, 0);
+    std::process::exit(exit_now_if_pass_runs(EXIT_ENGINE_STOPPED));
+}
+
 #[test]
 fn e3_shutdown_during_inflight_work_completes_cleanly_and_frees_port() {
     let _lock = RELAY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
