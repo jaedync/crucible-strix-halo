@@ -154,6 +154,6 @@ class Mock:
                  "prompt_tokens_details": {"cached_tokens": size - 1 if size % 4 == 2 else 0}}
         if not body.get("logprobs"):
             return {"usage": usage}
-        entries = [{"token_id": i, "logprob": -1.0 - i} for i in range(20)]
+        entries = [{"token_id": i, "logprob": -1.0 - i} for i in range(body.get("top_logprobs", 20))]
         step = {"token_id": 0, "top_logprobs": entries}
         return {"usage": usage, "choices": [{"logprobs": {"content": [step]}}]}
