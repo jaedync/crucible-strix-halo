@@ -7,17 +7,10 @@
 
 #include "../../exl3/safetensors.h"
 #include "../../layers/engram_hash.h"
+#include "geometry.h"
 
 namespace crucible::hy4flash {
 
-inline constexpr std::array<int, 4> kEngramLayers{1, 11, 21, 31};
-inline constexpr std::array<int, 5> kDraftSources{25, 29, 33, 37, 41};
-inline constexpr int kVocab = 120832, kPad = 120002, kImage = 120120, kMask = 120009;
-inline constexpr int kLayers = 42, kHidden = 3072, kExperts = 512, kTop = 16, kLatent = 1536;
-inline constexpr int kGroup = 4, kGroups = 512, kWindow = 512, kStreams = 4;
-inline constexpr int kEngramHeads = 16, kChannels = 96, kRank = 128, kSlots = 7;
-inline constexpr float kRouteScale = 3.998f, kSwiGluLimit = 10.f;
-inline constexpr bool Sparse(int i) { return i == 0 || i % 4 == 1; }
 using Moduli = std::array<int64_t, kEngramHeads>;
 
 struct Hy4FlashConfig {
@@ -107,7 +100,7 @@ inline void CheckText(const Fields& t) {
   t.Flag("qk_norm", true);
   t.Flag("tie_word_embeddings", false);
   t.Number("num_hidden_layers", 42);
-  t.Number("max_position_embeddings", 1048576);
+  t.Number("max_position_embeddings", kMaxContext);
   t.Number("vocab_size", 120832);
   t.Number("hidden_size", 3072);
   t.Number("rms_norm_eps", 0.00001);
@@ -118,9 +111,9 @@ inline void CheckText(const Fields& t) {
   t.Number("hc_eps", 0.000001);
   t.Number("hc_magnitude", 2);
   t.Number("first_k_dense_replace", 1);
-  t.Number("intermediate_size", 13824);
-  t.Number("routed_expert_hidden_size", 1536);
-  t.Number("moe_intermediate_size", 1536);
+  t.Number("intermediate_size", kDenseInter);
+  t.Number("routed_expert_hidden_size", kLatentMoe);
+  t.Number("moe_intermediate_size", kMoeInter);
   t.Number("n_routed_experts", 512);
   t.Number("n_shared_experts", 1);
   t.Number("num_experts_per_tok", 16);
@@ -145,8 +138,8 @@ inline void CheckAttention(const Fields& t) {
   t.Number("index_topk", 2048);
   t.Number("index_head_dim", 128);
   t.Number("index_n_heads", 16);
-  t.Number("q_lora_rank", 1024);
-  t.Number("kv_lora_rank", 512);
+  t.Number("q_lora_rank", kQLora);
+  t.Number("kv_lora_rank", kKvLora);
   t.Number("sliding_window", 512);
   t.List("window_size", {511, 0});
   std::vector<int64_t> pattern;
@@ -156,10 +149,10 @@ inline void CheckAttention(const Fields& t) {
   for (bool sliding : {false, true}) {
     const std::string p = sliding ? "swa_" : "";
     t.Number(p + "num_attention_heads", sliding ? 64 : 32);
-    t.Number(p + "qk_head_dim", 256);
-    t.Number(p + "qk_nope_head_dim", 192);
-    t.Number(p + "qk_rope_head_dim", 64);
-    t.Number(p + "v_head_dim", 256);
+    t.Number(p + "qk_head_dim", kQkHead);
+    t.Number(p + "qk_nope_head_dim", kNope);
+    t.Number(p + "qk_rope_head_dim", kRope);
+    t.Number(p + "v_head_dim", kVHead);
     const Fields rope(rp.Get(sliding ? "sliding_attention" : "deepseek_sparse_attention"));
     rope.Number("rope_theta", sliding ? 1e4 : 1e7);
     rope.List("mrope_section", {12, 10, 10});
@@ -251,11 +244,13 @@ inline Hy4FlashConfig ParseConfig(std::string_view json) {
     const config::Fields q(root.Get("quantization_config"));
     q.Text("quant_method", "exl3");
     q.Text("codebook", "mul1");
-    q.Number("head_bits", 6);
-    q.Number("vision_bits", 6);
+    for (auto field : {"head_bits", "vision_bits"}) {
+      const double k = q.Reader(field).Real();
+      Require(k >= kMinExl3K && k <= kMaxExl3K && k == int(k), field);
+    }
     cfg.bits = q.Reader("bits").Real();
     cfg.out_scales = q.Reader("out_scales").Str();
-    Require(cfg.bits == 4.07 || cfg.bits == 4.1, "EXL3 bits");
+    Require(cfg.bits >= kMinExl3K && cfg.bits <= kMaxExl3K, "EXL3 bits");
     Require(cfg.out_scales == "auto", "out_scales");
     cfg.exl3 = true;
   }

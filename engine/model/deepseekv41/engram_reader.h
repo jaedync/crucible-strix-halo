@@ -27,6 +27,7 @@
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
 #include "../../layers/engram_hash.h"
+#include "../../layers/engram_row_cache.h"
 #include "config.h"
 
 namespace crucible::deepseekv41 {
@@ -361,68 +362,13 @@ class EngramHashState {
 
 namespace engram_detail {
 
-// Keep immutable Engram rows, not whole SSD pages (MIT gufo-org/gufo#2047).
-// Store each way separately so sparse fills touch only part of the slab.
-class RawRowCache {
- public:
-  struct Row {
-    uint8_t weight[256];
-    uint8_t scale[8];
-  };
-
- private:
-  struct Entry {
-    int64_t row;
-    int layer;
-    Row bytes;
-  };
-  struct Set {
-    uint8_t used, next;
-  };
-  static constexpr size_t kWays = 4;
-  static constexpr size_t kStripes = 4096;
-
- public:
-  static constexpr size_t kSets = (254u << 20) / (kWays * sizeof(Entry) + sizeof(Set));
-
-  // A null destination checks a hint without copying data or counting a hit.
-  bool Find(int layer, int64_t row, Row* dst) {
-    const size_t set = Index(layer, row);
-    std::lock_guard guard(locks_[set % kStripes]);
-    const auto* entry = Probe(set, layer, row);
-    if (!entry) return false;
-    if (dst) *dst = entry->bytes;
-    return true;
-  }
-
-  void Insert(int layer, int64_t row, const Row& bytes) {
-    const size_t set = Index(layer, row);
-    std::lock_guard guard(locks_[set % kStripes]);
-    // Workers do not hold locks across pread. Another miss can finish first.
-    if (Probe(set, layer, row)) return;
-    auto& state = sets_[set];
-    entries_[state.next][set] = {row, layer, bytes};
-    state.next = (state.next + 1) % kWays;
-    if (state.used < kWays) ++state.used;
-  }
-
- private:
-  static size_t Index(int layer, int64_t row) noexcept {
-    return (static_cast<uint64_t>(row) + static_cast<uint64_t>(layer) * 0x9e3779b9u) % kSets;
-  }
-
-  const Entry* Probe(size_t set, int layer, int64_t row) const noexcept {
-    for (unsigned way = 0; way < sets_[set].used; ++way) {
-      const auto& entry = entries_[way][set];
-      if (entry.row == row && entry.layer == layer) return &entry;
-    }
-    return nullptr;
-  }
-
-  std::mutex locks_[kStripes];
-  Set sets_[kSets]{};
-  Entry entries_[kWays][kSets];  // Only read ways below used. Do not zero the slab at Open.
+// Preserve the FP8 row layout, set count and hash mapping of the original slab.
+struct Fp8Row {
+  uint8_t weight[256];
+  uint8_t scale[8];
 };
+inline constexpr size_t kCacheBudget = (254u << 20) + 4096 * sizeof(std::mutex) + alignof(int64_t) - 1;
+using RawRowCache = engram::RawRowCache<264, Fp8Row, kCacheBudget>;
 
 }  // namespace engram_detail
 

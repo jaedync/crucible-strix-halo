@@ -27,7 +27,8 @@ class WeightSchema {
   explicit WeightSchema(Visit visitor, bool official_draft = false)
       : visit_(std::move(visitor)), dense_(official_draft) {}
 
-  void Backbone(bool honkware) const {
+  // The two pinned manifests use these fixture widths. Pack validation reads each real width below.
+  void Backbone(bool honkware = false) const {
     const int high = honkware ? 8 : 6;
     const int dense_bits = honkware ? 6 : 5;
     Tensor("model.embed_tokens.weight", "BF16", {kVocab, kHidden});
@@ -43,11 +44,11 @@ class WeightSchema {
         Tensor(p + suffix + "hc_base", "F32", {8});
         Tensor(p + suffix + "hc_scale", "F32", {2});
       }
-      Attention(p, Sparse(i) ? 32 : 64, {high, 6, high, 6, 6});
+      Attention(p, Sparse(i) ? kHeadsSparse : kHeadsSwa, {high, 6, high, 6, 6});
       if (Sparse(i)) Indexer(p + "self_attn.compressed_indexer.", high);
       if (i) Experts(p + "mlp.", high, honkware && (i <= 2 || i == 41) ? 5 : 4);
       else {
-        Mlp(p + "mlp.", kHidden, 13824, {dense_bits, dense_bits, dense_bits});
+        Mlp(p + "mlp.", kHidden, kDenseInter, {dense_bits, dense_bits, dense_bits});
         Tensor(p + "mlp.post_fc2_norm.weight", "BF16", {kHidden});
       }
     }
@@ -60,7 +61,7 @@ class WeightSchema {
     for (int i = 0; i < 5; ++i) {
       const auto layer = p + std::to_string(i) + ".";
       Attention(layer, 32, draft_attn[i]);
-      Mlp(layer + "mlp.", kHidden, 9216, draft_mlp[i]);
+      Mlp(layer + "mlp.", kHidden, kDflyInter, draft_mlp[i]);
     }
     const auto fusion = p + "mtp_fusion.";
     for (auto gate : {"gate", "gate1", "gate2"}) Tensor(fusion + gate, "F32", {kHidden});
@@ -100,25 +101,25 @@ class WeightSchema {
     Tensor(p + "combine_output_norm.weight", "BF16", {kHidden});
     Linear(p + "routed_expert_down_proj", kHidden, kLatent, high);
     Linear(p + "routed_expert_up_proj", kLatent, kHidden, high);
-    Mlp(p + "shared_experts.", kHidden, 1536, {6, 6, 6});
-    for (int e = 0; e < kExperts; ++e) Mlp(p + "experts." + std::to_string(e) + ".", kLatent, 1536, {4, 4, down});
+    Mlp(p + "shared_experts.", kHidden, kMoeInter, {6, 6, 6});
+    for (int e = 0; e < kExperts; ++e) Mlp(p + "experts." + std::to_string(e) + ".", kLatent, kMoeInter, {4, 4, down});
   }
   void Attention(const std::string& layer, int heads, AttentionBits bits) const {
     for (auto norm : {"input_layernorm", "post_attention_layernorm", "self_attn.post_proj_norm"})
       Tensor(layer + norm + ".weight", "BF16", {kHidden});
     const auto p = layer + "self_attn.";
-    Linear(p + "q_a_proj", kHidden, 1024, bits.qa);
-    Tensor(p + "q_a_layernorm.weight", "BF16", {1024});
-    Linear(p + "q_b_proj", 1024, heads * 256, bits.qb);
-    Linear(p + "kv_a_proj_with_mqa", kHidden, 576, bits.kva);
+    Linear(p + "q_a_proj", kHidden, kQLora, bits.qa);
+    Tensor(p + "q_a_layernorm.weight", "BF16", {kQLora});
+    Linear(p + "q_b_proj", kQLora, heads * kQkHead, bits.qb);
+    Linear(p + "kv_a_proj_with_mqa", kHidden, kKvLora + kRope, bits.kva);
     Tensor(p + "kv_a_layernorm.weight", "BF16", {512});
-    Tensor(p + "kv_b_proj.weight", "F16", {heads * 448, 512});
-    Linear(p + "linear_gate", kHidden, heads * 256, bits.gate);
-    Linear(p + "o_proj", heads * 256, kHidden, bits.output);
+    Tensor(p + "kv_b_proj.weight", "F16", {heads * (kNope + kVHead), kKvLora});
+    Linear(p + "linear_gate", kHidden, heads * kVHead, bits.gate);
+    Linear(p + "o_proj", heads * kVHead, kHidden, bits.output);
     Tensor(p + "learnable_sink_param", "F32", {heads});
   }
   void Indexer(const std::string& p, int high) const {
-    Linear(p + "query_projection", 1024, 2048, high);
+    Linear(p + "query_projection", kQLora, kIdxHeads * kIdxDim, high);
     Tensor(p + "token_key_projection.weight", "F16", {128, kHidden});
     Tensor(p + "token_key_norm.weight", "BF16", {128});
     Tensor(p + "head_weight_projection.weight", "F16", {16, kHidden});
@@ -170,6 +171,21 @@ inline void CheckTensor(const TensorSpec& spec, const st::TensorInfo& actual) {
   Require(spec.dtype == actual.dtype && spec.shape == actual.shape, spec.name);
 }
 
+// bits in config.json is a pack average, not a dispatch key. Only the word count
+// may vary. In particular, keep both physical tile axes and the scale shapes strict.
+inline int CheckPackTensor(const TensorSpec& spec, const st::TensorInfo& actual) {
+  if (!spec.name.ends_with(".trellis")) {
+    CheckTensor(spec, actual);
+    return 0;
+  }
+  const auto& shape = actual.shape;
+  Require(actual.dtype == "I16" && shape.size() == 3 && spec.shape.size() == 3 &&
+          shape[0] == spec.shape[0] && shape[1] == spec.shape[1], spec.name);
+  const int k = exl3_host::WidthCodeFromTrellisWords(shape[2]);
+  Require(k >= kMinExl3K && k <= kMaxExl3K, spec.name);
+  return k;
+}
+
 struct PackBytes {
   uint64_t text = 0, vision = 0, draft = 0;
 };
@@ -182,7 +198,7 @@ inline PackBytes ValidateWeights(st::Checkpoint& ck, const Hy4FlashConfig& cfg, 
   size_t count = 0;
   auto check = [&](st::Checkpoint& file, const TensorSpec& spec, uint64_t& total) {
     const auto& info = file.Info(spec.name);
-    CheckTensor(spec, info);
+    CheckPackTensor(spec, info);
     if (spec.name.ends_with(".mul1")) {
       uint32_t marker;
       file.ReadBytes(spec.name, &marker, sizeof(marker));
@@ -192,7 +208,7 @@ inline PackBytes ValidateWeights(st::Checkpoint& ck, const Hy4FlashConfig& cfg, 
     ++count;
   };
   WeightSchema([&](const TensorSpec& s) { check(ck, s, s.name.starts_with("vit.") ? bytes.vision : bytes.text); })
-      .Backbone(cfg.bits == 4.1);
+      .Backbone();
   auto& draft = external ? *external : ck;
   const auto is_draft = [](const auto& kv) { return kv.first.starts_with("model.dfly_layers."); };
   const auto& index = ck.IndexMap();

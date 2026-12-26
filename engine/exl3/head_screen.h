@@ -12,7 +12,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "head_screen_policy.h"
+#include "head_screen_api.h"
 #include "head_screen_confidence.h"
 #include "../gfx1151/common.h"
 
@@ -33,25 +33,7 @@ constexpr bool HeadScreenSupportsEngineOrder(int I, int O, int K) {
   return I == kHeadScreenDimInkling2 && O == kHeadScreenInkling2Stride && K == 6;
 }
 
-// Modular launch wrappers (implemented in engine/exl3/head_screen_tu.hip when MODULAR_BUILD=1).
-#if defined(MODULAR_BUILD) && !defined(MODULAR_HEAD_SCREEN_TU)
-void LaunchBuildHeadScreenQ2(int K, const uint32_t* tiles, const __half* svh, int I, int O, int front_s,
-                             uint4* words_t, __half* scales_t, hipStream_t stream = nullptr, float* blk_mse = nullptr);
-void LaunchHeadScreenConfidence(const float* src, const __half* suh, __half* xh, const uint4* words,
-                                const __half* scales, int R, int O, float* maxima, HeadScreenStats stats,
-                                hipStream_t stream);
-void LaunchHeadScreenQ2Coarse(int I, const uint4* words_t, const __half* scales_t, const __half* xh,
-                              int R, int O, float* maxima, hipStream_t stream = nullptr);
-void LaunchHeadScreenSelectTopB(const float* maxima, int n_blocks, int top_b, int R, int* chosen,
-                                hipStream_t stream = nullptr);
-void LaunchHeadScreenSparseRescore(int K, int I, const uint32_t* tiles, const __half* svh, const __half* xh,
-                                   const int* chosen, int top_b, int R, int O,
-                                   float* partial, unsigned* done, float* rescored, hipStream_t stream = nullptr);
-void LaunchHeadScreenArgmax(const float* rescored, const int* chosen, int top_b, int R, int O, int* out_ids,
-                            hipStream_t stream = nullptr);
-void LaunchHeadScreenLinIn(const float* src, const __half* suh, __half* xh, int I, int R,
-                           hipStream_t stream = nullptr);
-#else
+#if !defined(MODULAR_BUILD) || defined(MODULAR_HEAD_SCREEN_TU)
 
 // Exact EXL3 input transform for R rows: xh[r] = fp16(WHT128(fp16(fp16(src[r]) * suh)) * kHadNorm).
 // Empty argument packs keep the original kernel descriptors when confidence is off.
@@ -784,6 +766,11 @@ void LaunchHeadScreenQ2Coarse(int I, const uint4* words_t, const __half* scales_
     if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimQwen4, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimQwen4, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else HeadScreenQ2WmmaKernel<kHeadScreenDimQwen4><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+  } else if (I == kHeadScreenDimHy4Flash) {
+    constexpr int H = kHeadScreenDimHy4Flash;
+    if (R == 1) HeadScreenQ2TileVecKernel<H, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+    else if (R == 2) HeadScreenQ2TileVecKernel<H, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
+    else HeadScreenQ2WmmaKernel<H><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
   } else if (I == kHeadScreenDimInkling2) {
     if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimInkling2, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
     else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimInkling2, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
@@ -817,6 +804,9 @@ void LaunchHeadScreenSparseRescore(int K, int I, const uint32_t* tiles, const __
     else if (K == 6) HeadScreenSparseRescoreKernel<6, kHeadScreenDimQwen4><<<grid, 256, 0, stream>>>(tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
     else if (K == 5) HeadScreenSparseRescoreKernel<5, kHeadScreenDimQwen4><<<grid, 256, 0, stream>>>(tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
     else std::abort();
+  } else if (I == kHeadScreenDimHy4Flash && K == 6) {
+    HeadScreenSparseRescoreKernel<6, kHeadScreenDimHy4Flash><<<grid, 256, 0, stream>>>(
+        tiles, svh, xh, chosen, top_b, O, partial, done, rescored);
   } else if (I == kHeadScreenDimInkling2 && K == 6) {
     HeadScreenEngineK6RescoreKernel<<<dim3(top_b, R), 256, 0, stream>>>(tiles, svh, xh, chosen, rescored);
   } else if (I == kHeadScreenDimFlashNext) {

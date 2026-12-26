@@ -511,6 +511,10 @@ foreach(case schema weights forward)
 endforeach()
 add_test(NAME hy4flash_schema COMMAND hy4flash_schema_test
   "${CMAKE_SOURCE_DIR}/tests/hy4flash/config.json" "${CMAKE_BINARY_DIR}/hy4flash_schema_tmp")
+add_executable(pr0_contracts_test tests/hy4flash/pr0_contracts_test.cc)
+target_link_libraries(pr0_contracts_test PRIVATE Threads::Threads)
+target_compile_options(pr0_contracts_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME hy4flash_pr0_contracts_test COMMAND pr0_contracts_test "${CMAKE_SOURCE_DIR}/tests/hy4flash/config.json")
 add_test(NAME hy4flash_weights COMMAND hy4flash_weights_test)
 add_test(NAME hy4flash_forward COMMAND hy4flash_forward_test)
 set_tests_properties(hy4flash_forward PROPERTIES ENVIRONMENT "CRUCIBLE_EXACT=1")
@@ -1588,3 +1592,6 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_deepseekv41_wide_decode_gpu DEPENDS "${TEST_DEEPSEEKV41_WIDE_DECODE_GPU_BIN}")
+
+include(tools/cmake/hy4flash_w1.cmake)
+include(tools/cmake/hy4flash_w2.cmake)

@@ -656,6 +656,15 @@ engine/serve/plugin_batch_protocol.h	engine/serve/plugin_batch_protocol.h	serve	
 engine/layers/qwen4_moe_dyn.h	engine/layers/qwen4_moe_dyn.h	layers	Dynamic-top-k FP8 and BF16-Huffman MoE routing and shared-down combine launchers for Qwen4.	Qwen4-35B-A3B -prime decode fast path; tests/moe_alpha_norm_gpu_test.hip.
 engine/runtime/qwen4_dflash2_window.h	engine/runtime/qwen4_dflash2_window.h	runtime	DFlash2 draft window state, prompt-skip arithmetic, and LRU graph cache.	Qwen4-35B-A3B DFlash2 speculative decoding; tests/qwen4_dflash2_test.cpp.
 engine/serve/prefill_batch_plan.h	engine/serve/prefill_batch_plan.h	serve	Paged prefill checkpoint cut helper and deterministic PrefillBatch bucketing plan.	Batched prefill scheduling; tests/batch_session_test.cpp.
+engine/exl3/head_screen_api.h	engine/exl3/head_screen_api.h	exl3	Host launch declarations for the shared Q2 head screen.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/layers/engram_row_cache.h	engine/layers/engram_row_cache.h	layers	Striped raw Engram row cache for multiple packed row sizes.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/layers/engram_prefetch.h	engine/layers/engram_prefetch.h	layers	Asynchronous row staging and retirement for Engram reads.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/geometry.h	engine/model/hy4flash/geometry.h	model/hy4flash	Leaf constants and storage maps for the target, draft and vision layers.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/device_layout.h	engine/model/hy4flash/device_layout.h	model/hy4flash	Device descriptors, workspace ranges, batch plans and rollback snapshots.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/kv_pool_layout.h	engine/model/hy4flash/kv_pool_layout.h	model/hy4flash	Dual-shift KV and index pages with segmented device addressing.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/arena_plan.h	engine/model/hy4flash/arena_plan.h	model/hy4flash	Checked UMA sizing for weights, pooled KV, slots and phase scratch.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/prefill_policy.h	engine/model/hy4flash/prefill_policy.h	model/hy4flash	Prompt chunking, head selection and exact dispatch policy.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/hy4flash_tu_api.h	engine/model/hy4flash/hy4flash_tu_api.h	model/hy4flash	Host launch contracts for the compute, draft and vision kernel units.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/schema.h	engine/model/hy4flash/schema.h	model/hy4flash	Target, vision and DFly geometry plus the exact hash moduli.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	Tensor manifest and packed weight checks.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/engram.h	engine/model/hy4flash/engram.h	model/hy4flash	Streamed BF16 and K4 n-gram tables.	Hy4.1 Flash; tests/hy4flash/.
