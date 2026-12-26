@@ -126,6 +126,41 @@ It uses the lower of the smallest candidate probability and the tail mass for mi
 It rounds percentile indices to the nearest position. The bottom 5% means the 51 lowest exact top-1 probabilities.
 For existing v2 files, use `verify` on a new directory with the candidate JSONL. Pass `--reference` to select the exact files.
 
+## Compare v3 runs
+
+Use a new directory for each candidate and width. Select `--corpus v3` on both passes.
+The verifier reads the settings from the receipts. The v2 scoreboard rejects the v3 dataset.
+
+```sh
+python3 kld.py candidate run3 --corpus v3 --bos force --top-logprobs 20 --url "$URL" --model "$MODEL" --tekken "$TEKKEN"
+python3 kld.py exact run3 --corpus v3 --top-logprobs 20 --url "$EXACT_URL" --model "$MODEL" --tekken "$TEKKEN"
+python3 kld.py verify run3
+```
+
+The v3 default, `--bos force`, sends one probe with three ordinary IDs. A count of four indicates an automatic BOS.
+For a count of three, the collector inserts ID 1. Other counts stop collection.
+Every measured prefix must have one extra token. Counts alone cannot prove the identity of a hidden token.
+Confirm the tokenizer and BOS ID independently. The v2 default sends ID 1 without a probe.
+
+For an OpenAI completion server, add `--rival-build BUILD_ID` to the v3 candidate command.
+This label comes from the operator instead of the Crucible identity endpoint.
+The server must accept ID arrays and integer `logprobs`. It must report zero cached tokens and return two steps.
+The collector accepts IDs or unambiguous Tekken strings. It rejects shortened tables and ambiguous byte fragments.
+Use a separate Crucible exact pass for each candidate. It replays the actual first token.
+
+V3 uses numeric token IDs for the top-K plus tail estimate. Both passes must return exactly K distinct IDs per step.
+The range is 1 to 200. The Crucible server validator accepts 1 to 20. Test K=200 offline with `--dry-run` on both passes.
+The summary and each row record `top_logprobs`. Compare only runs with the same dataset, width and reference.
+
+[kld_v3_ids.json](kld_v3_ids.json) contains four documents per domain.
+Each domain rotates through four documents at lengths 64, 68, …, 1084. Each document contributes 64 nested prefixes.
+Treat documents as clusters, not 1,024 independent observations. The sources include technical prose, code, worked arithmetic and simulated tool exchanges.
+To regenerate the vectors, use a full clone and the pinned tokenizer:
+
+```sh
+uv run --no-project --with tiktoken==0.14.0 python kld_v3.py "$TEKKEN" | cmp - kld_v3_ids.json
+```
+
 ## Replay Weka traces
 
 Direct replay sends ordered, flat Weka requests to `/v1/completions`. It preserves block prefixes, timestamp floors and token counts.

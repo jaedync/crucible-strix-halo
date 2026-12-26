@@ -1,12 +1,12 @@
 """CPU tests for tools/perf/roofline_probe.py: telemetry, stage names, counter math and the loop audit."""
-from pathlib import Path
 import struct
 import sys
+from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf"))
-import roofline_probe as rp  # noqa: E402
+import roofline_probe as rp
 
 NS = "crucible::nemochonk::kernels::"
 TILE128 = f"void {NS}g64::TileProduct<128, true, true, false, false, unsigned short, std::nullptr_t>(unsigned short const*)"
@@ -128,12 +128,12 @@ def test_gpu_metrics_fields_and_unknown_layouts():
     struct.pack_into("<H", raw, 186, 4000)
     struct.pack_into("<5I", raw, 232, 1, 2, 3, 4, 5)
     got = rp.parse_metrics(bytes(raw))
-    assert got == dict(
-        gfxclk=2511, gfx_w=87.5, cores_w=24.0, fclk=2000, dram_r=60000, dram_w=7000,
-        spl=1, fppt=2, sppt=3, thm_gfx=5,
-        socket_w=120.5, apu_w=120.5, ipu_w=0.5, dgpu_w=0.0, soc_w=8.5,
-        socclk=1100, uclk=4000,
-    )
+    assert got == {
+        "gfxclk": 2511, "gfx_w": 87.5, "cores_w": 24.0, "fclk": 2000, "dram_r": 60000, "dram_w": 7000,
+        "spl": 1, "fppt": 2, "sppt": 3, "thm_gfx": 5,
+        "socket_w": 120.5, "apu_w": 120.5, "ipu_w": 0.5, "dgpu_w": 0.0, "soc_w": 8.5,
+        "socclk": 1100, "uclk": 4000,
+    }
     # Zeroed apu_mw omits derived soc_w rather than producing negative watts.
     struct.pack_into("<I", raw, 120, 0)
     assert rp.parse_metrics(bytes(raw))["soc_w"] is None

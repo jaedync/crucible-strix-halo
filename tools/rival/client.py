@@ -21,7 +21,9 @@ def connect(args):
 
 
 def cached(usage):
-    return usage.get("prompt_tokens_details", {}).get("cached_tokens", usage.get("cached_tokens"))
+    details = usage.get("prompt_tokens_details")
+    count = details.get("cached_tokens") if isinstance(details, dict) else None
+    return usage.get("cached_tokens") if count is None else count
 
 
 SHAPES = {"single": (1, 140000, 0, 7), "copy-off": (1, 8192, 0, 7),
@@ -154,6 +156,6 @@ class Mock:
                  "prompt_tokens_details": {"cached_tokens": size - 1 if size % 4 == 2 else 0}}
         if not body.get("logprobs"):
             return {"usage": usage}
-        entries = [{"token_id": i, "logprob": -1.0 - i} for i in range(20)]
+        entries = [{"token_id": i, "logprob": -1.0 - i} for i in range(body.get("top_logprobs", 20))]
         step = {"token_id": 0, "top_logprobs": entries}
         return {"usage": usage, "choices": [{"logprobs": {"content": [step]}}]}
