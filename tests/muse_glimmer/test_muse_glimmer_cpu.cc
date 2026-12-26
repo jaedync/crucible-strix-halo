@@ -745,6 +745,44 @@ void TestFrontSplitsAndGraphCache() {
          cache.stats().invalidations == 2);
 }
 
+// Keep the full cursor and turn count. One narrow sliding layer avoids quadratic global attention on the CPU.
+void TestWarmLongPrefill(const fs::path& root) {
+  auto g = kMuseGlimmerTiny;
+  g.max_context = 262144;
+  g.sliding_window = 160;
+  g.layers = g.q_heads = 1;
+  g.hidden = g.intermediate = g.head_dim = 2;
+  const auto dir = CreateSyntheticTargetPack(root / "warm", g, false, 431);
+  st::Checkpoint ck(dir.string());
+  const auto weights = LoadHostModelWeights(ck, g);
+  constexpr int rows = 2048, prefix = 148, length = 117290;
+  crucible::ffi::muse_glimmer::MuseGlimmerHostSession session(weights, 1, g.max_context, rows, 64, nullptr);
+  crucible::ffi::OpenRequest request;
+  request.ids.assign(prefix + 1, 7);
+  request.max_tokens = 1;
+  request.default_stop = false;
+  size_t cursor = 0;
+  for (int id = 1; id <= 512; ++id) {
+    request.ids.back() = 10 + id % 200;
+    const auto opened = session.Open(id, request);
+    assert(opened.front().cached_tokens == (id == 1 ? 0 : prefix));
+    const auto events = session.PrefillChunk(id, cursor);
+    assert(cursor == request.ids.size() && events.back().kind == CRUCIBLE_EVENT_DONE);
+  }
+  request.ids.resize(length, 8);
+  request.ids[prefix] = 9;
+  const auto opened = session.Open(513, request);
+  cursor = opened.front().cached_tokens;
+  assert(cursor == prefix);
+  for (int start = prefix; start < length; start += rows) {
+    const auto events = session.PrefillChunk(513, cursor);
+    assert(cursor == size_t(std::min(start + rows, length)));
+    if (cursor < length) assert(events.empty());
+    else assert(events.size() == 2 && events.back().kind == CRUCIBLE_EVENT_DONE);
+  }
+  assert(!session.Poisoned());
+}
+
 void TestHostSessionTurnEndKvCache(const fs::path& root) {
   const auto g = kMuseGlimmerTiny;
   const fs::path dir = CreateSyntheticTargetPack(root / "session_turn_end_dense", g, /*exl3=*/false, 4242);
@@ -939,6 +977,7 @@ int main() {
   TestTargetMathAndPrefillVsDecode(root);
   TestDFlash2AndSpecVerify(root);
   TestHostSessionTurnEndKvCache(root);
+  TestWarmLongPrefill(root);
   TestHostSessionSamplingPenalties(root);
   fs::remove_all(root);
   std::puts("muse_glimmer CPU geometry, EXL3/dense pack, forward math, tree, and DFlash2 tests passed");

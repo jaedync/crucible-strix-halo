@@ -603,12 +603,12 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
 
  public:
 
-  static crucible::HeadScreenHint ScreenHint(const Slot& sl, bool exact) {
+  static HeadScreenHint ScreenHint(const Slot& sl, bool exact, std::span<const int> drafts = {}) {
     if (sl.req.top_logprobs > 0 || sl.grammar != nullptr) return HeadScreenHint::kExact;
     auto hint = HeadScreenHint::kGreedy;
     sl.req.phases.Reachable(sl.sampler.base, sl.sampler.Phase(), [&](const sampling::Options& opt) {
-      const auto next =
-          crucible::deepseekv41::Dsv41ScreenHint(exact, opt.temperature, opt.top_k, opt.top_p, opt.Penalized());
+      const bool penalized = opt.Penalized() && !sl.sampler.history.GreedySpan(opt, drafts);
+      const auto next = crucible::deepseekv41::Dsv41ScreenHint(exact, opt.temperature, opt.top_k, opt.top_p, penalized);
       hint = CombineHeadScreenHint(hint, next);
     });
     return hint;
@@ -926,7 +926,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             sub_logits.push_back(crucible::deepseekv41::RunDsv41ForwardTu(
                 *model_, verify_ids[b], sl.dev_state, /*full_logits=*/is_spec[b], exact_mode, stream_->handle, nullptr,
                 /*capture_dspark_taps=*/need_taps[b], is_spec[b] ? &sl.rollback : nullptr, /*compute_logits=*/true,
-                ScreenHint(sl, exact_mode), 0, route));
+                ScreenHint(sl, exact_mode, drafts_per_slot[b]), 0, route));
           } else {
             std::vector<crucible::deepseekv41::Dsv41GpuBatchSlot> bslots(S);
             HeadScreenHint batch_hint = HeadScreenHint::kGreedy;
@@ -942,7 +942,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
               bslots[i].capture_dspark_taps = need_taps[b];
               bslots[i].rb = is_spec[b] ? &sl.rollback : nullptr;
               bslots[i].moe_route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
-              batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(sl, exact_mode));
+              batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(sl, exact_mode, drafts_per_slot[b]));
             }
             sub_logits = crucible::deepseekv41::RunDsv41BatchedForwardTu(*model_, bslots, /*full_logits=*/true,
                                                                          exact_mode, stream_->handle, batch_hint);
@@ -1304,7 +1304,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       CheckPagedWriteRoom(sl, verify_ids.size());
       const std::vector<float> all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
           *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_->handle, nullptr,
-          /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode), 0, route);
+          /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode, drafts), 0, route);
 
       const int V = cfg_.geom.vocab_size;
       const int W = std::max(1, cfg_.geom.sliding_window);

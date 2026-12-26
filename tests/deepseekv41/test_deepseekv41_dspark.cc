@@ -902,7 +902,34 @@ static void RunKvPoolReleaseOpCase(const std::string& ckpt_dir) {
   CHECK(serve.Finish() == 1);
 }
 
+static void RunGreedyDryCase() {
+  using namespace crucible;
+  ffi::OpenRequest req;
+  req.ids = {0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1};
+  req.phases.in_thinking = true;
+  req.phases.think_end_id = 4;
+  sampling::Options base{.penalty_prompt = 1};
+  auto dry = base;
+  dry.dry_multiplier = .8;
+  dry.dry_allowed_length = 2;
+  dry.dry_min_matches = 3;
+  req.phases.thinking_sampling = dry;
+  ffi::deepseekv41::Dsv41Sampler sampler(req, base, 5);
+  const std::vector<int> proposed{2, 3};
+  CHECK(sampler.history.GreedySpan(dry));
+  CHECK(!sampler.history.GreedySpan(dry, proposed));
+  CHECK(sampler.history.Count(2) == 3);
+  sampler.Commit(req.phases, 2);
+  std::vector<float> row{-10, .5f, -10, 1, -10};
+  const int rescue = sampling::Draw(row, dry, sampler.history, req.ids.size() + 1);
+  CHECK(rescue == 1 && sampler.Draw(req, row, 1) == rescue);
+  sampler.Commit(req.phases, 4);
+  row[3] = 1;
+  CHECK(sampler.Draw(req, row, 2) == 3);
+}
+
 int main() {
+  RunGreedyDryCase();
   crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
   fs::remove_all(base);

@@ -80,6 +80,21 @@ class PenaltyHistory {
     std::vector<std::pair<int, float>> tmp;
     return ComputeDryMatches(o, extra, tmp);
   }
+  // Heads without a full-row fallback must check the entire verify span before launch.
+  // The anchor is already in history. Include the bonus row after the last possible match.
+  bool GreedySpan(const Options& o, std::span<const int> drafts = {}) const {
+    if (!o.GreedyProposal()) return false;
+    if (!o.DryActive()) return true;
+    if (!Active()) return false;
+    for (size_t row = 0; row <= drafts.size(); ++row)
+      if (DryMaxPenalty(o, drafts.first(row)) > 0.f) return false;
+    return true;
+  }
+  // A screened winner need not be the full head's winner. Rebuild the row on any DRY match.
+  // ID zero can also denote an all-masked row, which Draw must reject.
+  bool DryKeepsGreedy(const Options& o, int id) const {
+    return id > 0 && o.DryActive() && GreedySpan(o);
+  }
   // The penalized logit of a listed token, in float. A finite logit stays finite: the
   // result is clamped to the float range, so no request's options can make a +inf (an error that stops the batch
   // session for every user) or a -inf (a masked token). A nonfinite model logit is returned as it is.
@@ -164,17 +179,20 @@ class PenaltyHistory {
     if (o.dry_min_matches < 1 || o.dry_min_matches > kDryMaxMatches) return 0.f;
     const size_t al = size_t(o.dry_allowed_length);
     const size_t range = size_t(o.dry_range);
-    if (n <= al) return 0.f;
+    if (std::min(n, range) < al + size_t(o.dry_min_matches)) return 0.f;
     const size_t window_start = n > range ? n - range : 0;
     const size_t first_j = window_start + al - 1;
-    if (first_j + 1 >= n) return 0.f;
-    const size_t cap_len = size_t(DryCapLength(o));
+    size_t cap_len = 0;
     const auto at = [&](size_t idx) -> int { return idx < seq_.size() ? seq_[idx] : extra[idx - seq_.size()]; };
     if (o.dry_min_distinct > 1) {
-      std::vector<int> tail;
-      for (size_t i = n - al; i < n; ++i)
-        if (std::find(tail.begin(), tail.end(), at(i)) == tail.end()) tail.push_back(at(i));
-      if (int(tail.size()) < o.dry_min_distinct) return 0.f;
+      // Stop at the diversity threshold without allocating a set on every token.
+      int distinct = 0;
+      for (size_t i = n - al; i < n; ++i) {
+        size_t j = n - al;
+        while (j < i && at(j) != at(i)) ++j;
+        if (j == i && ++distinct == o.dry_min_distinct) break;
+      }
+      if (distinct < o.dry_min_distinct) return 0.f;
     }
     const int last_tok = at(n - 1);
     const int al_tok = at(n - al);
@@ -184,6 +202,7 @@ class PenaltyHistory {
     for (size_t j = first_j; j + 1 < n; ++j) {
       if (at(j) != last_tok) continue;
       if (al > 1 && at(j - al + 1) != al_tok) continue;
+      if (!cap_len) cap_len = size_t(DryCapLength(o));
       const size_t max_k = std::min(cap_len, j - window_start + 1);
       size_t k = 1;
       while (k < max_k && at(j - k) == at(n - 1 - k)) ++k;
@@ -392,6 +411,15 @@ inline int Draw(std::span<const float> logits, const Options& o, const PenaltyHi
   std::vector<float> copy(logits.begin(), logits.end());
   history.Apply(copy, o, mapping);
   return KeyedDraw(copy, o, position, mapping);
+}
+
+// A screened head can legitimately pick zero even if a different block holds the full maximum.
+// The native head also returns zero for an all-masked row. Validate the row before keeping zero.
+inline int DrawAfterScreen(std::span<const float> logits, const Options& o, const PenaltyHistory& history,
+                           uint64_t position, int greedy) {
+  const int token = Draw(logits, o, history, position);
+  if (greedy == 0 && o.DryActive() && history.GreedySpan(o) && std::isfinite(logits.front())) return 0;
+  return token;
 }
 
 // The filtered distribution of a penalized row (FromLogits on a penalized copy); neutral options take FromLogits as is.
@@ -612,19 +640,24 @@ std::vector<int> MatchAcceptPhased(std::span<const int> drafts, std::span<const 
   const PenaltyHistory& hist = history ? *history : kInactive;
   return MatchAccept(drafts, history, [&](size_t row) {
     const Options& active = phases.Active(base, phase);
+    const int device_id = checked_argmax ? greedy[row] : -1;
+    const auto draw = [&](std::span<const float> values) {
+      return DrawAfterScreen(values, active, hist, next + uint64_t(row), device_id);
+    };
+    const bool certified = active.BasePenalized() ? PenaltiesKeepWinner(active, hist, device_id)
+                                                   : hist.DryKeepsGreedy(active, device_id);
     int token;
-    if (!active.HostDraw() || (checked_argmax && PenaltiesKeepWinner(active, hist, greedy[row]))) {
+    if (!active.HostDraw() || certified) {
       token = greedy[row];
     } else if (logits.size() >= (row + 1) * vocab) {
-      token = Draw(logits.subspan(row * vocab, vocab), active, hist, next + uint64_t(row));
+      token = draw(logits.subspan(row * vocab, vocab));
     } else if (row < packets.size()) {
       if (auto dist = VerifyShortlistPacket(packets[row], active, hist))
         token = dist->KeyedSample(active.seed, next + uint64_t(row));
       else
-        token = Draw(copy_row(int(row)), active, hist, next + uint64_t(row));
+        token = draw(copy_row(int(row)));
     } else {
-      const auto row_logits = copy_row(int(row));
-      token = Draw(row_logits, active, hist, next + uint64_t(row));
+      token = draw(copy_row(int(row)));
     }
     phase = phases.Next(phase, token);
     return token;

@@ -77,6 +77,13 @@ void WireDefaults() {
   }
   assert(Options{}.dry_min_matches == 1 && Options{}.dry_min_distinct == 1);
   assert(o.dry_min_distinct == kVariety && Served(R"(,"min_distinct":2)").dry_min_distinct == 2);
+  assert(!PenaltyHistory{}.GreedySpan(o));
+  auto sampled = o;
+  sampled.temperature = 1;
+  assert(!Empty().GreedySpan(sampled));
+  auto base = o;
+  base.presence_penalty = -.5;
+  assert(!Empty().GreedySpan(base));
 }
 
 // A direct caller can skip Options::Error(). A match count outside the table then gives no penalty and no bad read.
@@ -230,8 +237,17 @@ void RollbackMatchesTheOracle() {
     std::vector<int> seq;
     for (int step = 0; step < 150; ++step) {
       {
+        std::vector<int> proposed;
+        for (int k = int(rng() % 8); k > 0; --k) proposed.push_back(100 + int(rng() % uint32_t(alphabet)));
+        auto prefix = seq;
+        bool greedy = true;
+        for (size_t row = 0; row <= proposed.size(); ++row) {
+          for (int t = 100; t < 100 + alphabet; ++t) greedy &= Oracle(prefix, t, o) == 0;
+          assert(h.GreedySpan(o, std::span(proposed).first(row)) == greedy);
+          if (row < proposed.size()) prefix.push_back(proposed[row]);
+        }
         ProvisionalTokens drafts(h);
-        for (int k = int(rng() % 8); k > 0; --k) drafts.Add(100 + int(rng() % uint32_t(alphabet)));
+        for (int t : proposed) drafts.Add(t);
         if (rng() % 2) h.DryMaxPenalty(o);  // the cache of a drafted history must not outlive the drafts
       }
       float worst = 0;
@@ -241,6 +257,7 @@ void RollbackMatchesTheOracle() {
         worst = std::max(worst, want);
       }
       assert(std::fabs(h.DryMaxPenalty(o) - worst) < 1e-5f);
+      assert(h.GreedySpan(o) == (worst == 0));
       for (int k = 1 + int(rng() % 3); k > 0; --k) {
         const int t = 100 + int(rng() % uint32_t(alphabet));
         h.Add(t);
