@@ -93,7 +93,6 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::VerifyStep'): 358,
     ('engine/ffi/inkling2_ffi.hip', 'crucible::ffi::Inkling2GpuSession::BatchedDFlashStep'): 202,
     ('engine/ffi/inkling2_ffi.hip', 'crucible::ffi::Inkling2GpuSession::Step'): 198,
-    ('engine/ffi/nemochonk_backend.h', 'crucible::nemochonk::NemoSession::Open'): 162,
     ('engine/runtime/prefill_engine.inc', 'Engine::PrefillBlock'): 219,
     ('engine/runtime/prefill_engine.inc', 'Engine::PrefillMoeHalf'): 209,
     ('engine/runtime/qwen4_dflash2.h', 'crucible::qwen4::DFlash2Drafter::Load'): 305,

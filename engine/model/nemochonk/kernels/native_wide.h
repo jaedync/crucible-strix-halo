@@ -598,6 +598,17 @@ inline hipError_t ProjectHuffmanNarrowPanel(huffman::View view, const uint16_t* 
   return hipGetLastError();
 }
 
+inline hipError_t ProjectQ8NarrowPanel(g64::Matrix matrix, const uint16_t* x_panel, float* y,
+                                       int rows, uint16_t* tile) {
+  if (rows <= 0 || rows % 128 != 0 || matrix.k != kWideWidth || !x_panel || !y || !tile)
+    return hipErrorInvalidValue;
+  const auto status = native_prefill::ExpandQ8Rows(matrix, tile, nullptr);
+  if (status != hipSuccess) return status;
+  const dim3 grid((matrix.n + 127) / 128, (rows + 127) / 128);
+  detail::NarrowPanelBf16Kernel<<<grid, 256>>>(tile, x_panel, y, rows, matrix.n);
+  return hipGetLastError();
+}
+
 template <bool Panel = false, int GroupRows = (Panel ? 2 : 1)>
 inline hipError_t ApplyWideBf16(hipStream_t stream, int rows, uint16_t* streams, WideRead a, WideRead b,
                                 const uint16_t* update_bf16, const uint16_t* extra_bf16,

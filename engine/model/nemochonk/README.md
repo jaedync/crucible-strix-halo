@@ -28,7 +28,7 @@ The pack has 144 logical projections and 240 matrices because each GDP input has
 GDP keys use K4. The other matrices use K5. The draft and routed experts keep their original formats.
 The sidecar requires non-exact inference. Unset the variable to use the stock trunk weights.
 
-In non-exact mode (`EXACT=0` with the `CRUCIBLE_` prefix), lossless `native_prefill` (`NativePrefill::kAll`, `+4,480 MiB`) is enabled by default for both `full-k54` and stock trunks.
+In non-exact mode (`EXACT=0` with the `CRUCIBLE_` prefix), `native_prefill` (`NativePrefill::kAll`, `+2,688 MiB`) is enabled by default for both `full-k54` and stock trunks.
 Append `,native_prefill=off` to a trunk directory (or set `NEMO_TRUNK=native_prefill=off` with the `CRUCIBLE_` prefix for the stock trunk) to disable the native prefill overlay.
 Override modes `native_prefill=mx8`, `native_prefill=bf16`, and `native_prefill=fp32_gdp` remain accepted.
 
@@ -67,7 +67,7 @@ The values below are for the `full-k54` pack on a Radeon 8060S:
 
 When no slot decodes, a cancel or a new request waits for the end of the current pass.
 When a slot decodes, these options do not change the limit of a pass.
-`NEMOCHONK_PREFILL_16K=ON` adds 3,072 MiB to `kWorkspaceBudget` and 144.05 MiB to `kVisionWorkspaceBytes` relative to 4,096-row builds.
+`NEMOCHONK_PREFILL_16K=ON` adds 1,152 MiB to `kWorkspaceBudget` relative to 4,096-row builds, and `kVisionWorkspaceBytes` stays at 528 MiB across all pass sizes.
 Prompts of up to 16,384 tokens complete in one pass.
 
 With one GPU slot, the server defaults to MTP-5 at temperature zero and MTP-3 at positive temperatures.

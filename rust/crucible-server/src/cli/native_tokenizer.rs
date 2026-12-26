@@ -438,7 +438,7 @@ impl NativeTokenizer {
             |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
         );
         // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.
-        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. });
+        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. } | Kind::NemoChonk { .. });
         self.pieces = (deterministic && (self.qwen4 || self.deepseekv41 || split)).then(PieceCache::default);
     }
 
@@ -642,7 +642,8 @@ impl NativeTokenizer {
     ) -> Res<Vec<i64>> {
         if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
             let segments = Self::nemochonk_segments(replies, request, add_generation_prompt, messages)?;
-            return tokenizer.encode_chat(&segments).map(to_i64).map_err(|e| map_chat_err(e, request));
+            return PieceCache::encode_nemochonk(self.chat_cache(request), tokenizer, &segments, has_surrogate)
+                .map_err(|e| map_chat_err(e, request));
         }
         if self.qwen4 {
             let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
@@ -754,7 +755,7 @@ impl NativeTokenizer {
                         prefix_segs.push(nemochonk::Segment::Text(t[..pos].to_string()));
                     }
                 }
-                tokenizer.encode_chat(&prefix_segs).ok().map(to_i64)?
+                PieceCache::encode_nemochonk(self.chat_cache(req), tokenizer, &prefix_segs, has_surrogate).ok()?
             }
             Kind::Qwen4 { .. } => {
                 let segs = self.qwen4_segments(req, false, Some(probe_msgs)).ok()?;

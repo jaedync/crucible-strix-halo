@@ -549,6 +549,7 @@ engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochon
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
 engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
+engine/model/nemochonk/workspace_layout.h	engine/model/nemochonk/workspace_layout.h	model/nemochonk	Compile-time phase-aliased scratch layout and budget proofs for NemoChonk prefill.	Tests: tests/nemochonk/test_workspace_layout.cc.
 engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Default native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.
 engine/model/nemochonk/batch_forward.h	engine/model/nemochonk/batch_forward.h	model/nemochonk	Batched draft, verification and commit across slots.	Tests: tests/nemochonk/.
 engine/model/nemochonk/batch_pass.h	engine/model/nemochonk/batch_pass.h	model/nemochonk	Row maps for packed decode and draft selection.	Tests: tests/nemochonk/.
@@ -588,6 +589,7 @@ engine/model/nemochonk/vision_cache.h	engine/model/nemochonk/vision_cache.h	mode
 engine/model/nemochonk/vision_gpu.h	engine/model/nemochonk/vision_gpu.h	model/nemochonk	Zero-spill Wave32 HIP vision encoder, workspace and override scatter.	Tests: tests/nemochonk/test_vision.hip.
 engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_prompt_fifo.h	engine/ffi/nemochonk_prompt_fifo.h	ffi	Paged KV options, prompt FIFO admission and routed tenant history helpers for NemoChonk.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_serve.cc	engine/ffi/nemochonk_serve.cc	ffi	Single-stream batch-v1 protocol.	Tests: tests/nemochonk/.
 engine/model/nemochonk/kernels/README.md	engine/model/nemochonk/kernels/README.md	model/nemochonk/kernels	Module charter for NemoChonk Wave32 HIP kernels.	

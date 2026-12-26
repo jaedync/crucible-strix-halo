@@ -194,7 +194,7 @@ int main() {
     assert(all.dir == "pack" && all.native_prefill == trunk::NativePrefill::kAll);
     assert(trunk::NativePrefillTag(all.native_prefill) == "all");
     assert(trunk::NativePrefillNeedsMx8(all.native_prefill) && trunk::NativePrefillNeedsBf16(all.native_prefill));
-    assert(trunk::NativePrefillReservation(all.native_prefill) == ((1280ULL + 3200ULL) << 20));
+    assert(trunk::NativePrefillReservation(all.native_prefill) == ((1280ULL + 1408ULL) << 20));
 
     const auto pack_all = trunk::ParseOption("pack,native_prefill=all", false);
     assert(pack_all.dir == "pack" && pack_all.native_prefill == trunk::NativePrefill::kAll);

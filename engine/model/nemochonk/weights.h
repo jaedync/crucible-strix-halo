@@ -154,52 +154,56 @@ inline bool LosslessProjection(std::string_view key, int width) {
 }
 
 #ifdef __HIPCC__
-// Build these before allocating the expert arenas. The largest transient pair
-// (the BF16 head and its host encoding) never overlaps the full resident model.
+// Slab arena eliminates per-matrix ROCm BO fragmentation (~0.6 MiB/BO) while keeping
+// every suballocation 256-byte aligned.
+class DeviceSlabArena {
+ public:
+  uint8_t* Alloc(size_t bytes) {
+    const size_t n = Aligned(bytes);
+    if (n > free_) {
+      const size_t cap = std::max(n, kSlabBytes);
+      slabs_.emplace_back(cap);
+      free_ = cap;
+    }
+    free_ -= n;
+    return slabs_.back().Data() + free_;
+  }
+ private:
+  static constexpr size_t kSlabBytes = 32ULL << 20;
+  std::deque<Buffer> slabs_;
+  size_t free_ = 0;
+};
+
+// Standalone test helper for single-matrix lossless Huffman device loads.
 struct LosslessMatrix {
   Buffer words, rows, table;
   kernels::huffman::View view{};
 
   void Load(std::span<const uint16_t> raw) {
     const auto packed = kernels::huffman::Pack(raw);
-    words.Allocate(packed.words.size()*sizeof(uint32_t));
-    rows.Allocate(packed.rows.size()*sizeof(kernels::huffman::Row));
+    words.Allocate(packed.words.size() * sizeof(uint32_t));
+    rows.Allocate(packed.rows.size() * sizeof(kernels::huffman::Row));
     table.Allocate(sizeof(packed.table));
-    Buffer::Upload(words.Data(),packed.words.data(),packed.words.size()*sizeof(uint32_t));
-    Buffer::Upload(rows.Data(),packed.rows.data(),packed.rows.size()*sizeof(kernels::huffman::Row));
-    Buffer::Upload(table.Data(),packed.table.data(),sizeof(packed.table));
+    Buffer::Upload(words.Data(), packed.words.data(), packed.words.size() * sizeof(uint32_t));
+    Buffer::Upload(rows.Data(), packed.rows.data(), packed.rows.size() * sizeof(kernels::huffman::Row));
+    Buffer::Upload(table.Data(), packed.table.data(), sizeof(packed.table));
     view = {reinterpret_cast<const uint32_t*>(words.Data()),
             reinterpret_cast<const kernels::huffman::Row*>(rows.Data()),
-            reinterpret_cast<const uint32_t*>(table.Data()),unsigned(packed.words.size()),
-            unsigned(packed.rows.size()),packed.escape_bits};
+            reinterpret_cast<const uint32_t*>(table.Data()),
+            unsigned(packed.words.size()), unsigned(packed.rows.size()), packed.escape_bits};
   }
 };
 
-struct GroupedMatrix {
-  Buffer packed;
-  kernels::g64::Matrix view{};
+inline size_t GroupedMatrixBytes(int n, int k, int bits = 8) noexcept {
+  const size_t count = size_t(n) * size_t(k);
+  const size_t bytes = count * size_t(bits) / 8;
+  return Aligned(bytes + count / (bits == 8 ? 32 : 16));
+}
 
-  kernels::g64::Matrix Allocate(int n, int k, int bits=8) {
-    const size_t count=size_t(n)*k, bytes=count*bits/8;
-    packed.Allocate(bytes+count/(bits==8 ? 32 : 16));
-    view={packed.Data(),reinterpret_cast<uint16_t*>(packed.Data()+bytes),n,k,
-          bits==8 && k==kWidth && n!=kVocab && n%128==0,bits};
-    return view;
-  }
-};
-
-struct ScaledMatrix {
-  Buffer packed;
-  kernels::Mx8Matrix view{};
-
-  void Load(const uint16_t* w, const float* scales, int n, int k, int* bad) {
-    const size_t count = size_t(n)*k;
-    packed.Allocate(count+count/32);
-    const bool striped = k==kInner;
-    HIP_OK(kernels::PackMx8(w,scales,packed.Data(),packed.Data()+count,n,k,bad,nullptr,striped));
-    view = {packed.Data(),packed.Data()+count,n,k,striped};
-  }
-};
+inline size_t ScaledMatrixBytes(int n, int k) noexcept {
+  const size_t count = size_t(n) * size_t(k);
+  return Aligned(count + count / 32);
+}
 #endif
 
 struct NativeOverlayBytes {
@@ -225,20 +229,21 @@ class Weights {
                    const std::string& draft_overlay={},
                    const std::string& draft_overlay_sha256={}, bool raw_bf16=false,
                    std::optional<trunk::NativePrefill> native_prefill_override = std::nullopt,
-                   bool load_native_head = false)
+                   bool load_native_head = false, bool load_native_lossless = false)
       : exact_(exact), vision_(vision), raw_bf16_(raw_bf16) {
     Require(!raw_bf16 || exact, "raw BF16 projections require exact mode");
     const char* trunk_spec = SwitchText("CRUCIBLE_NEMO_TRUNK");
 #ifdef __HIPCC__
     const auto trunk_opt = trunk::ParseOption(trunk_spec, exact_);
     native_prefill_ = native_prefill_override ? *native_prefill_override : trunk_opt.native_prefill;
-    Require(!exact_ || (native_prefill_ == trunk::NativePrefill::kOff && !load_native_head),
+    Require(!exact_ || (native_prefill_ == trunk::NativePrefill::kOff && !load_native_head && !load_native_lossless),
             "native prefill overlay requires non-exact inference");
 #else
     Require(!trunk_spec, "CRUCIBLE_NEMO_TRUNK requires a HIP build");
     Require(!native_prefill_override || *native_prefill_override == trunk::NativePrefill::kOff,
             "native prefill requires a HIP build");
     (void)load_native_head;
+    (void)load_native_lossless;
 #endif
     ValidateParams(ReadText(root + "/params.json"));
     auto schema = Schema(vision_,raw_bf16_);
@@ -269,12 +274,15 @@ class Weights {
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
-    if (!exact_ && (native_prefill_ != trunk::NativePrefill::kOff || load_native_head)) {
-      PackNativePrefill(root, schema, index, offsets, native_prefill_, load_native_head);
-    }
     if (!trunk_opt.dir.empty()) trunk_.Load(trunk_opt.dir,root,schema);
-    if (exact_) PackProjections(root,schema,index,offsets);
-    else PackG64(root,schema,index,offsets,draft);
+    if (exact_) {
+      PackProjections(root,schema,index,offsets);
+    } else {
+      PackG64(root,schema,index,offsets,draft);
+      if (native_prefill_ != trunk::NativePrefill::kOff || load_native_head) {
+        PackNativePrefill(root, schema, index, offsets, native_prefill_, load_native_head, load_native_lossless);
+      }
+    }
 #else
     Require(!draft.Loaded(), "draft overlay requires a HIP build");
     const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
@@ -336,11 +344,14 @@ class Weights {
   const NativeOverlayBytes& NativeBytes() const noexcept { return native_bytes_; }
   bool HasMx8(const std::string& key) const { return scaled_.contains(key); }
   bool HasLossless(const std::string& key) const { return lossless_.contains(key); }
-  kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key).view; }
-  kernels::huffman::View Lossless(const std::string& key) const { return lossless_.at(key).view; }
+  bool HasNativeGdp(const std::string& key) const { return native_gdp_.contains(key); }
+  bool HasQ8(const std::string& key) const { return grouped_.contains(key); }
+  kernels::Mx8Matrix Mx8(const std::string& key) const { return scaled_.at(key); }
+  kernels::huffman::View Lossless(const std::string& key) const { return lossless_.at(key); }
+  kernels::g64::Matrix NativeGdp(const std::string& key) const { return native_gdp_.at(key); }
   kernels::GdpWeights Gdp(int layer) const { return gdp_[layer]; }
   bool Exact() const { return exact_; }
-  kernels::g64::Matrix Q8(const std::string& key) const { return grouped_.at(key).view; }
+  kernels::g64::Matrix Q8(const std::string& key) const { return grouped_.at(key); }
 #endif
  private:
   const bool exact_;
@@ -359,7 +370,67 @@ class Weights {
     if (key.ends_with(".w1") || key.ends_with(".w2")) return 5;
     return 8;
   }
+  kernels::huffman::View LoadLossless(const std::string& key, std::span<const uint16_t> raw) {
+    const auto packed = kernels::huffman::Pack(raw);
+    uint8_t* words_ptr = lossless_arena_.Alloc(packed.words.size() * sizeof(uint32_t));
+    uint8_t* rows_ptr = lossless_arena_.Alloc(packed.rows.size() * sizeof(kernels::huffman::Row));
+    uint8_t* table_ptr = lossless_arena_.Alloc(sizeof(packed.table));
+    Buffer::Upload(words_ptr, packed.words.data(), packed.words.size() * sizeof(uint32_t));
+    Buffer::Upload(rows_ptr, packed.rows.data(), packed.rows.size() * sizeof(kernels::huffman::Row));
+    Buffer::Upload(table_ptr, packed.table.data(), sizeof(packed.table));
+    const kernels::huffman::View view{
+        reinterpret_cast<const uint32_t*>(words_ptr),
+        reinterpret_cast<const kernels::huffman::Row*>(rows_ptr),
+        reinterpret_cast<const uint32_t*>(table_ptr),
+        unsigned(packed.words.size()),
+        unsigned(packed.rows.size()),
+        packed.escape_bits};
+    lossless_[key] = view;
+    return view;
+  }
   void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft) {
+    // Pre-size one contiguous GPU arena for all Q4/Q5/Q6/Q8 projections (1 BO instead of ~168 BOs).
+    constexpr int high = 65536;
+    std::unordered_map<std::string, bool> gdp_handled;
+    size_t grouped_total = 0;
+    for (size_t i = 0; i < kPattern.size(); ++i) if (kPattern[i] == 'M') {
+      const auto p = "layers." + std::to_string(i) + ".attention.";
+      if (schema.at(p + "wq.weight").resident) {
+        grouped_total += GroupedMatrixBytes(kernels::kGdpInput, kWidth, 4);
+        for (auto part : {"wq", "wk", "wv", "wo_gate"}) gdp_handled[p + part + ".weight"] = true;
+      }
+      grouped_total += GroupedMatrixBytes(kernels::kGdpLogits, kWidth, 8);
+      gdp_handled[p + "w_decay.weight"] = true;
+      gdp_handled[p + "w_beta.weight"] = true;
+    }
+    for (const auto& [name, t] : schema) {
+      if (!t.resident || gdp_handled.contains(name) || t.dtype != "BF16" || t.shape.size() != 2 ||
+          t.shape[1] % 64 || !name.ends_with(".weight") || name == "tok_embeddings.weight" ||
+          schema::IsVisionTensor(name)) continue;
+      const auto key = name.substr(0, name.size() - 7);
+      if (key == "output") {
+        grouped_total += GroupedMatrixBytes(high, kWidth, 8);
+        grouped_total += GroupedMatrixBytes(kVocab - high, kWidth, 6);
+        continue;
+      }
+      const int bits = ProjectionBits(key, int(t.shape[0]), int(t.shape[1]));
+      grouped_total += GroupedMatrixBytes(int(t.shape[0]), int(t.shape[1]), bits);
+    }
+    if (grouped_total) grouped_arena_.Allocate(grouped_total);
+    size_t grouped_pos = 0;
+    auto alloc_grouped = [&](const std::string& key, int n, int k, int bits = 8) -> kernels::g64::Matrix& {
+      const size_t count = size_t(n) * size_t(k);
+      const size_t bytes = count * size_t(bits) / 8;
+      const size_t span = GroupedMatrixBytes(n, k, bits);
+      Require(grouped_pos + span <= grouped_total, "grouped arena overflow");
+      uint8_t* ptr = grouped_arena_.Data() + grouped_pos;
+      grouped_pos += span;
+      auto& view = grouped_[key];
+      view = {ptr, reinterpret_cast<uint16_t*>(ptr + bytes), n, k,
+              bits == 8 && k == kWidth && n != kVocab && n % 128 == 0, bits};
+      return view;
+    };
+
     Buffer source(kStage), scales(kStage/16), error(sizeof(int));
     std::vector<uint16_t> raw(kStage/2);
     std::vector<float> qs(kStage/64);
@@ -411,11 +482,11 @@ class Weights {
     for (size_t i=0;i<kPattern.size();++i) if (kPattern[i]=='M') {
       const auto p="layers."+std::to_string(i)+".attention.";
       if (schema.at(p+"wq.weight").resident) {
-        auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,4);
+        auto& input = alloc_grouped(p+"input", kernels::kGdpInput, kWidth, 4);
         int first=0;
         for (auto part:{"wq","wk","wv","wo_gate"}) first+=append(p+part,input,first);
       }
-      auto logits=grouped_[p+"logits"].Allocate(kernels::kGdpLogits,kWidth);
+      auto& logits = alloc_grouped(p+"logits", kernels::kGdpLogits, kWidth, 8);
       const int beta_start=append(p+"w_decay",logits,0);
       append(p+"w_beta",logits,beta_start);
     }
@@ -424,41 +495,111 @@ class Weights {
           !name.ends_with(".weight") || name=="tok_embeddings.weight" || schema::IsVisionTensor(name)) continue;
       const auto key=name.substr(0,name.size()-7);
       if (key=="output") {
-        constexpr int high=65536;
-        auto& head=grouped_[key];
-        head.Allocate(high,kWidth);
-        head.view.panel=false;
-        append(key,head.view,0);
-        auto& tail=grouped_["output_tail"];
-        auto view=tail.Allocate(kVocab-high,kWidth,6);
-        tail.view.row_major=view.row_major=true;
-        append(key,view,0,high);
+        auto& head = alloc_grouped(key, high, kWidth, 8);
+        head.panel = false;
+        append(key, head, 0);
+        auto& tail = alloc_grouped("output_tail", kVocab - high, kWidth, 6);
+        tail.row_major = true;
+        append(key, tail, 0, high);
         continue;
       }
-      const int bits=ProjectionBits(key,t.shape[0],t.shape[1]);
-      append(key,grouped_[key].Allocate(t.shape[0],t.shape[1],bits),0);
+      const int bits=ProjectionBits(key,int(t.shape[0]),int(t.shape[1]));
+      append(key, alloc_grouped(key, int(t.shape[0]), int(t.shape[1]), bits), 0);
     }
+    Require(grouped_pos == grouped_total, "grouped arena size mismatch");
     int invalid;
     Buffer::Fetch(&invalid,bad,sizeof(invalid));
     Require(!invalid,"invalid projection weight or scale");
   }
   void PackNativePrefill(const std::string& root, const Layout& schema, const Index& index,
-                         const Offsets& offsets, trunk::NativePrefill mode, bool load_head) {
+                         const Offsets& offsets, trunk::NativePrefill mode, bool load_head,
+                         bool load_lossless) {
     const bool want_mx8 = trunk::NativePrefillNeedsMx8(mode);
     const bool want_bf16 = trunk::NativePrefillNeedsBf16(mode);
     const size_t max_count = size_t(kDenseWidth) * kWidth;
     Buffer source, scales, error;
-    if (want_mx8) {
+    if (want_mx8 || (want_bf16 && !load_lossless)) {
       source.Allocate(max_count * 2);
-      scales.Allocate(max_count / 8);
       error.Allocate(sizeof(int));
       error.Zero(sizeof(int));
     }
+    if (want_mx8) scales.Allocate(max_count / 8);
+
+    // Pre-size single contiguous arena for all MXFP8 native prefill weights (1 BO instead of 152 BOs).
+    size_t scaled_total = 0;
+    if (want_mx8) {
+      for (const auto& [name, t] : schema) {
+        if (t.dtype != "BF16" || t.shape.size() != 2 || !name.ends_with(".weight") ||
+            schema::IsVisionTensor(name)) continue;
+        const auto key = name.substr(0, name.size() - 7);
+        if (!key.starts_with("layers.")) continue;
+        if (schema.contains(key + ".qscale_weight")) {
+          scaled_total += ScaledMatrixBytes(int(t.shape[0]), int(t.shape[1]));
+        }
+      }
+      if (scaled_total) scaled_arena_.Allocate(scaled_total);
+    }
+    size_t scaled_pos = 0;
+
     auto read = [&](const std::string& name, void* dst) {
       const auto& t = schema.at(name);
       File file(root + "/" + Shard(index.at(name)));
       file.Read(offsets.at(name), dst, t.Bytes());
     };
+
+    // Compact Q5_G32 (wq/wv/wo_gate) + Q4_G32 (wk, matching full-k54 decode precision) + Q6_G32 (wo)
+    // in one single GPU arena (1 BO, 1,197 MiB vs 2,869 MiB Huffman). MoE/indexer/logits reuse grouped_ Q8_G64.
+    if (want_bf16 && !load_lossless) {
+      constexpr std::array<std::tuple<const char*, int, int>, 4> kGdpParts{{
+          {"wq", 3072, 5}, {"wk", 9216, 4}, {"wv", 4608, 5}, {"wo_gate", 1536, 5},
+      }};
+      size_t gdp_total = 0;
+      for (size_t i = 0; i < kPattern.size(); ++i) if (kPattern[i] == 'M') {
+        const auto p = "layers." + std::to_string(i) + ".attention.";
+        for (const auto& [part, rows, bits] : kGdpParts) gdp_total += GroupedMatrixBytes(rows, kWidth, bits);
+        if (!grouped_.contains(p + "wo")) gdp_total += GroupedMatrixBytes(kWidth, 1536, 6);
+      }
+      if (gdp_total) native_gdp_arena_.Allocate(gdp_total);
+      size_t gdp_pos = 0;
+      auto alloc_gdp = [&](const std::string& key, int n, int k, int bits) -> kernels::g64::Matrix {
+        const size_t count = size_t(n) * size_t(k);
+        const size_t bytes = count * size_t(bits) / 8;
+        const size_t span = GroupedMatrixBytes(n, k, bits);
+        Require(gdp_pos + span <= gdp_total, "native GDP arena overflow");
+        uint8_t* ptr = native_gdp_arena_.Data() + gdp_pos;
+        gdp_pos += span;
+        kernels::g64::Matrix m{ptr, reinterpret_cast<uint16_t*>(ptr + bytes), n, k, false, bits};
+        native_gdp_[key] = m;
+        native_bytes_.bf16_gdp += span;
+        return m;
+      };
+      auto* bad = reinterpret_cast<int*>(error.Data());
+      auto* w_dev = reinterpret_cast<uint16_t*>(source.Data());
+      std::vector<uint16_t> raw;
+      for (size_t i = 0; i < kPattern.size(); ++i) if (kPattern[i] == 'M') {
+        const auto p = "layers." + std::to_string(i) + ".attention.";
+        for (const auto& [part, rows, bits] : kGdpParts) {
+          const auto dst = alloc_gdp(p + part, rows, kWidth, bits);
+          const size_t count = size_t(rows) * kWidth;
+          raw.resize(count);
+          read(p + part + ".weight", raw.data());
+          Buffer::Upload(w_dev, raw.data(), count * sizeof(uint16_t));
+          uint8_t* extra = bits > 4 ? (dst.values + count / 2) : nullptr;
+          HIP_OK(kernels::g64::PackLow(w_dev, dst, bad, extra));
+        }
+        if (!grouped_.contains(p + "wo")) {
+          const auto dst_wo = alloc_gdp(p + "wo", kWidth, 1536, 6);
+          const size_t count = size_t(kWidth) * 1536;
+          raw.resize(count);
+          read(p + "wo.weight", raw.data());
+          Buffer::Upload(w_dev, raw.data(), count * sizeof(uint16_t));
+          uint8_t* extra = dst_wo.values + count / 2;
+          HIP_OK(kernels::g64::PackLow(w_dev, dst_wo, bad, extra));
+        }
+      }
+      Require(gdp_pos == gdp_total, "native GDP arena size mismatch");
+    }
+
     for (const auto& [name, t] : schema) {
       if (t.dtype != "BF16" || t.shape.size() != 2 || !name.ends_with(".weight") ||
           schema::IsVisionTensor(name)) continue;
@@ -475,21 +616,28 @@ class Weights {
         read(scale, qs.data());
         Buffer::Upload(source.Data(), raw.data(), t.Bytes());
         Buffer::Upload(scales.Data(), qs.data(), qs.size() * sizeof(float));
-        scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()),
-                          reinterpret_cast<float*>(scales.Data()), n, k,
-                          reinterpret_cast<int*>(error.Data()));
-        const uint64_t bytes = uint64_t(n) * uint64_t(k) + uint64_t(n) * uint64_t(k) / 32;
+        const size_t count = size_t(n) * k;
+        const size_t span = ScaledMatrixBytes(n, k);
+        Require(scaled_pos + span <= scaled_total, "scaled arena overflow");
+        uint8_t* dst = scaled_arena_.Data() + scaled_pos;
+        scaled_pos += span;
+        const bool striped = (k == kInner);
+        HIP_OK(kernels::PackMx8(reinterpret_cast<uint16_t*>(source.Data()),
+                                reinterpret_cast<float*>(scales.Data()),
+                                dst, dst + count, n, k,
+                                reinterpret_cast<int*>(error.Data()), nullptr, striped));
+        scaled_[key] = {dst, dst + count, n, k, striped};
+        const uint64_t bytes = uint64_t(count) + uint64_t(count) / 32;
         if (key.find(".indexer.") != std::string::npos) native_bytes_.mx8_indexer += bytes;
         else if (key.find(".attention.") != std::string::npos) native_bytes_.mx8_dsa += bytes;
         else if (key.find(".shared_experts.") != std::string::npos) native_bytes_.mx8_shared += bytes;
         else native_bytes_.mx8_dense += bytes;
-      } else if ((want_bf16 && LosslessProjection(key, k)) || (load_head && is_head)) {
+      } else if ((want_bf16 && load_lossless && LosslessProjection(key, k)) || (load_head && is_head)) {
         std::vector<uint16_t> raw(size_t(n) * k);
         read(name, raw.data());
-        auto& slot = lossless_[key];
-        slot.Load(raw);
-        const uint64_t bytes = uint64_t(slot.view.word_count) * 4 +
-                               uint64_t(slot.view.rows) * sizeof(kernels::huffman::Row) +
+        const auto view = LoadLossless(key, raw);
+        const uint64_t bytes = uint64_t(view.word_count) * 4 +
+                               uint64_t(view.rows) * sizeof(kernels::huffman::Row) +
                                kernels::huffman::kTableSize * sizeof(uint32_t);
         if (is_head) native_bytes_.bf16_head += bytes;
         else if (key.find(".indexer.") != std::string::npos) native_bytes_.bf16_indexer += bytes;
@@ -498,10 +646,11 @@ class Weights {
         else native_bytes_.bf16_routed += bytes;
       }
     }
-    if (want_mx8) {
+    Require(!want_mx8 || scaled_pos == scaled_total, "scaled arena size mismatch");
+    if (want_mx8 || (want_bf16 && !load_lossless)) {
       int bad = 0;
       Buffer::Fetch(&bad, error.Data(), sizeof(bad));
-      Require(!bad, "invalid native prefill MXFP8 weight or scale");
+      Require(!bad, "invalid native prefill weight or scale");
     }
   }
   void PackProjections(const std::string& root, Layout& schema, const Index& index,
@@ -509,6 +658,19 @@ class Weights {
     const size_t max_count = size_t(kDenseWidth)*kWidth;
     Buffer source(max_count*2), scales(max_count/8), error(sizeof(int));
     error.Zero(sizeof(int));
+    size_t scaled_total = 0;
+    if (!raw_bf16_) {
+      for (const auto& [name, t] : schema) {
+        if (!t.resident || t.dtype != "BF16" || t.shape.size() != 2 || !name.ends_with(".weight") ||
+            schema::IsVisionTensor(name)) continue;
+        const auto key = name.substr(0, name.size() - 7);
+        if (schema.contains(key + ".qscale_weight")) {
+          scaled_total += ScaledMatrixBytes(int(t.shape[0]), int(t.shape[1]));
+        }
+      }
+      if (scaled_total) scaled_arena_.Allocate(scaled_total);
+    }
+    size_t scaled_pos = 0;
     auto read = [&](const std::string& name, void* dst) {
       auto& t = schema.at(name);
       File file(root+"/"+Shard(index.at(name)));
@@ -520,7 +682,7 @@ class Weights {
           schema::IsVisionTensor(name)) continue;
       const auto key = name.substr(0,name.size()-7);
       const auto scale = key+".qscale_weight";
-      const int n = t.shape[0], k = t.shape[1];
+      const int n = int(t.shape[0]), k = int(t.shape[1]);
       if (schema.contains(scale)) {
         // The BF16 oracle streams the original matrix into the regular arena.
         if (raw_bf16_) continue;
@@ -530,14 +692,24 @@ class Weights {
         read(scale,qs.data());
         Buffer::Upload(source.Data(),raw.data(),t.Bytes());
         Buffer::Upload(scales.Data(),qs.data(),qs.size()*sizeof(float));
-        scaled_[key].Load(reinterpret_cast<uint16_t*>(source.Data()),reinterpret_cast<float*>(scales.Data()),
-                          n,k,reinterpret_cast<int*>(error.Data()));
+        const size_t count = size_t(n)*k;
+        const size_t span = ScaledMatrixBytes(n, k);
+        Require(scaled_pos + span <= scaled_total, "exact scaled arena overflow");
+        uint8_t* dst = scaled_arena_.Data() + scaled_pos;
+        scaled_pos += span;
+        const bool striped = (k == kInner);
+        HIP_OK(kernels::PackMx8(reinterpret_cast<uint16_t*>(source.Data()),
+                                reinterpret_cast<float*>(scales.Data()),
+                                dst, dst + count, n, k,
+                                reinterpret_cast<int*>(error.Data()), nullptr, striped));
+        scaled_[key] = {dst, dst + count, n, k, striped};
       } else if (LosslessProjection(key,k)) {
         std::vector<uint16_t> raw(size_t(n)*k);
         read(name,raw.data());
-        lossless_[key].Load(raw);
+        LoadLossless(key, raw);
       }
     }
+    Require(scaled_pos == scaled_total, "exact scaled arena size mismatch");
     int bad;
     Buffer::Fetch(&bad,error.Data(),sizeof(bad));
     Require(!bad,"invalid MXFP8 weight or scale");
@@ -572,7 +744,7 @@ class Weights {
   // storage in slabs instead of scanning the checkpoint twice or making
   // one device allocation per expert. No matrix crosses a slab boundary.
   void StoreScales(const std::string& key, std::span<const uint32_t> words) {
-    constexpr size_t slab=8<<20;
+    const size_t slab = scale_slabs_.size() < 3 ? (256ULL << 20) : (16ULL << 20);
     const auto bytes=Aligned(words.size_bytes());
     Require(bytes<=slab,"oversized scale matrix");
     if (bytes>scale_free_) {
@@ -586,11 +758,16 @@ class Weights {
   }
   std::deque<Buffer> scale_slabs_;
   size_t scale_free_=0;
-  std::unordered_map<std::string,GroupedMatrix> grouped_;
+  Buffer grouped_arena_;
+  std::unordered_map<std::string,kernels::g64::Matrix> grouped_;
+  Buffer native_gdp_arena_;
+  std::unordered_map<std::string,kernels::g64::Matrix> native_gdp_;
   Buffer filters_;
   std::array<kernels::GdpWeights,kGdp> gdp_;
-  std::unordered_map<std::string,ScaledMatrix> scaled_;
-  std::unordered_map<std::string,LosslessMatrix> lossless_;
+  Buffer scaled_arena_;
+  std::unordered_map<std::string,kernels::Mx8Matrix> scaled_;
+  DeviceSlabArena lossless_arena_;
+  std::unordered_map<std::string,kernels::huffman::View> lossless_;
   trunk::NativePrefill native_prefill_ = trunk::NativePrefill::kOff;
   NativeOverlayBytes native_bytes_{};
 #endif
@@ -665,6 +842,7 @@ struct RecurrentWeights {
   kernels::GdpWeights params;
   Quantized input,logits;
   trunk::GdpInput sidecar{};
+  Quantized native_q{}, native_k{}, native_v{}, native_gate{}, native_out{};
 #else
   BfWeight qc,kc,vc,log,bias,norm;
 #endif
@@ -815,18 +993,24 @@ struct WeightPlan {
     const Lossless lg = has_ll ? View(p+"wo_gate") : Lossless{};
     const Lossless ld = has_ll ? View(p+"w_decay") : Lossless{};
     const Lossless lb = has_ll ? View(p+"w_beta") : Lossless{};
+    const auto opt_gdp = [&](const std::string& name) {
+      return w_.HasNativeGdp(name) ? w_.NativeGdp(name) : Quantized{};
+    };
+    const Quantized nq = opt_gdp(p+"wq"), nk = opt_gdp(p+"wk"), nv = opt_gdp(p+"wv"), ng = opt_gdp(p+"wo_gate");
+    const Quantized nat_wo = w_.HasNativeGdp(p+"wo") ? w_.NativeGdp(p+"wo")
+                                                     : (w_.HasQ8(p+"wo") ? w_.Q8(p+"wo") : Quantized{});
     if (auto* q=w_.Trunk(p+"wq")) {
       trunk::GdpInput input{q,w_.Trunk(p+"wk"),w_.Trunk(p+"wv"),w_.Trunk(p+"wo_gate")};
       Require(input.k && input.v && input.gate,"incomplete GDP input");
-      return {lq,lk,lv,lg,ld,lb,Projection(p+"wo"),w_.Gdp(index),{},w_.Q8(p+"logits"),input};
+      return {lq,lk,lv,lg,ld,lb,Projection(p+"wo"),w_.Gdp(index),{},w_.Q8(p+"logits"),input,nq,nk,nv,ng,nat_wo};
     }
     if (!w_.Exact()) return {lq,lk,lv,lg,ld,lb,Projection(p+"wo"),w_.Gdp(index),
-                              w_.Q8(p+"input"),w_.Q8(p+"logits")};
+                              w_.Q8(p+"input"),w_.Q8(p+"logits"),{},nq,nk,nv,ng,nat_wo};
 #endif
     return {View(p+"wq"),View(p+"wk"),View(p+"wv"),View(p+"wo_gate"),
             View(p+"w_decay"),View(p+"w_beta"),Projection(p+"wo"),
 #ifdef __HIPCC__
-            w_.Gdp(index),{},{}};
+            w_.Gdp(index),{},{},{},{},{},{},{},{}};
 #else
             w_.Bf(p+"q_conv1d.weight"),w_.Bf(p+"k_conv1d.weight"),w_.Bf(p+"v_conv1d.weight"),
             w_.Bf(p+"decay.A_log"),w_.Bf(p+"decay.dt_bias"),w_.Bf(p+"o_norm.weight")};

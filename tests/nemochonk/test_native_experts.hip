@@ -417,6 +417,35 @@ void CheckEndToEndRows(const ExpertWeightsFixture& wf, const Buffer<uint16_t>& d
     }
   }
   std::printf("PASS %s (bitwise + canary)\n", tag.c_str());
+
+  // Multi-batch tile-stepping regression test (mid_slot_cap = 33024, tile_step = 256) with disjoint expert_rows.
+  if (rows >= 4096) {
+    constexpr int kMidCap = 33024;
+    constexpr int kTileStep = 256;
+    std::vector<uint16_t> token_rows(h_down.size());
+    std::transform(h_down.begin(), h_down.end(), token_rows.begin(), [](float v) { return format::Bfloat(v); });
+    Buffer<uint16_t> d_rows_in(token_rows);
+    const size_t mid_words = (size_t(kMidCap) * kInner * 33 / 32 + 1) / 2;
+    Buffer<uint16_t> d_mid_batch(mid_words + 512);
+    Poison(d_mid_batch);
+    Poison(d_out16);
+    Poison(got_panel);
+    NK_CHECK(ne::PrefillExpertsAndMixPanel(wf.table.ptr, d_ids.ptr, d_w.ptr, d_gain.ptr, d_down.ptr,
+                                           d_mid_batch.ptr, d_out16.ptr, got_panel.ptr, d_act.ptr,
+                                           d_tiles.ptr, d_perm.ptr, d_ord.ptr, rows, nullptr,
+                                           d_rows_in.ptr, kMidCap, kTileStep));
+    const std::string btag = "PrefillExpertsAndMixPanel_batched rows=" + std::to_string(rows);
+    CheckBitwiseWithCanary(got_panel, ref_host, size_t(padded) * kLatent, btag.c_str());
+    const auto mid_host = d_mid_batch.Get();
+    const auto* mbytes = reinterpret_cast<const uint8_t*>(mid_host.data());
+    for (size_t i = mid_words * sizeof(uint16_t); i < mid_host.size() * sizeof(uint16_t); ++i) {
+      if (mbytes[i] != 0xa5) {
+        std::fprintf(stderr, "FAIL %s mid_batch canary overrun at byte %zu\n", btag.c_str(), i);
+        std::exit(1);
+      }
+    }
+    std::printf("PASS %s (bitwise + canary)\n", btag.c_str());
+  }
 }
 
 static __global__ void CopyWords(const uint32_t* from, uint32_t* to, size_t words) {
