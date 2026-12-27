@@ -55,7 +55,7 @@ TLC explores every reachable interleaving within bounds and produces shortest co
 | `keptCheckpointsStay` | A pinned payload and a protected tail stay while the store makes room |
 | `resumeCountsAsUse` | A resume makes its checkpoint the last used one |
 | `storedLinksLive` | Each stored link names a checkpoint that is in the store, in an earlier place of the same text |
-| `ranksFollowTexts` | The link that the store finds in the page tree is the nearest earlier checkpoint of the same text. While the page of a tail is on the disk, the tail does not get a link to a checkpoint that the store saves in that time |
+| `ranksFollowTexts` | The link that the store finds in the page tree is the nearest earlier checkpoint of the same text. While the page of a tail is on the disk, a save gives the tail no new link. When the checkpoint that it links to leaves, the tail takes over the link of that checkpoint |
 | `spillAndRetiringSound` | Every `Spilling` page has a pending write, no page allocates from `retiringSeg`, and `retiringSeg` can always finalize |
 | `treeAndEvictionSound` | Prefix tree links and `probation`/`protected` cold-leaf lists agree; only cold leaves evict |
 | `lifoPauseOrderValid` | Preemption selects the newest active slot, never pauses peers for a sequence that exceeds `MaxTotalPages`, and never gives `SingleSessionCeiling` while a fittable pause exists |
@@ -70,7 +70,7 @@ The age is the number of saves since its last use, plus two.
 A checkpoint far before the end of its text costs less: at 2048 tokens before the end it costs half.
 
 - The model has the steps of the code: `Collect`, `LinkToNearest`, `LinkWithoutPages`, `MeasureEnds`, `Rank`, `EvictFor`, `PassLinkOn` and `EndSave`. It compares costs as whole numbers.
-- `cheapestCheckpointLeaves` and `ranksFollowTexts` do not use these steps. They read the full text of each checkpoint and find the nearest earlier one by its tokens, so a wrong walk in the tree breaks them.
+- `cheapestCheckpointLeaves` and `ranksFollowTexts` do not use these steps. They read the full text of each checkpoint and find the nearest earlier one by its tokens, so a wrong walk in the tree breaks them. There is one exception: when a checkpoint leaves, a tail whose page is on the disk takes over its stored link, and the two properties accept this link. The replay compares each stored link with the code.
 - The action `storeOptional` makes the call of DeepSeek-V4.1 with pinned payloads and a protected tail (`deepseekv41_paged_kv.h:550-564`).
 - `ckpt-cap` and `ckpt-disk-tail` give a grid payload a floor of two payloads in place of four. With the floor of the code, two pinned payloads always leave room, so the store would refuse no optional payload in the model. `store_guards.h` checks the refusal with the floor of the code.
 - The checks use two bytes for a grid payload and three for a tail, because TLC has 32-bit numbers. The traces use the byte counts of the code.
@@ -199,7 +199,7 @@ Every safety invariant is broken by at least one model mutant or defect check.
 | `traces-base` | violates `witnessCapturedTail` | violates `witnessCapturedTail` | 51874 | 4 | 142.3 |
 
 - **Conformance replay (`replay.py`, ASan+UBSan):** 223 ITF traces (200 random runs and 23 witness traces, 10717 steps total) plus 10 direct guard suites all matched the real C++ headers. After each step the harness compares the canonical blocks (`SequenceBlockKey`), the set of checkpoints in the store, their bytes and last uses, their links and costs, and the payloads that must replace a file.
-- **Code mutants (`code_mutants.py`):** 61 of 61 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_segment_controller.h`, `kv_page_pool.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
+- **Code mutants (`code_mutants.py`):** 61 of 61 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
 - **Model drift (`fv.mjs drift`):** In sync with commit `b7698da`.
 

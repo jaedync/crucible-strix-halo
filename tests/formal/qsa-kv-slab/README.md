@@ -117,7 +117,8 @@ tier, and an open loads its checkpoint in the same step. The fixes keep the clas
 
 ## Checks and bounds
 
-All 60 checks give the result that the record expects. `traces-base` is the configuration of the traces.
+All 60 checks of `fv.json` give the result that the record expects. `traces-base` is the configuration of its traces, and
+`checkpoints.fv.json` has only the configuration of the checkpoint traces.
 
 | Check that passes | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
