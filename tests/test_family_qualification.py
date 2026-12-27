@@ -1,0 +1,333 @@
+"""Exercise the CLI and wire checks against disposable, fault-controlled servers."""
+import argparse
+import base64
+import contextlib
+import io
+import json
+import os
+import signal
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    @property
+    def rid(self):
+        return self.headers.get("X-Client-Request-Id", "")
+
+    def reply(self, data, code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+
+    def do_GET(self):
+        s = self.server
+        if self.path.startswith("/v1/crucible/trace?"):
+            import time
+            return self.reply(dict(data=[dict(t_start=time.monotonic(), op="step", request_ids=list(range(s.width)))]))
+        flags = dict(crucible_exact=os.environ["CRUCIBLE_EXACT"] == "1", thinking_loop_guard=s.args.thinking_loop_guard == "on")
+        routes = {
+            "/v1/identity": dict(version="test", commit="mock", model={"id": s.args.model_id}, effective_runtime_flags=flags),
+            "/health": dict(status="ok", sessions=s.args.streams, context=s.args.ctx,
+                            active=len(s.active), queued=0),
+            "/v1/models": {"data": [dict(id=s.args.model_id, capabilities=dict(vision=s.vision))]},
+            "/v1/crucible/version": dict(version="test", commit="mock"),
+            "/v1/crucible/kv-pool": dict(supported=True, spill=dict(enabled=True, pages_reloaded_total=s.reloads)),
+            "/v1/requests": {"data": list(s.active.values())},
+        }
+        self.reply(routes[self.path])
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+        s = self.server
+        if self.path.endswith("/cancel"):
+            rid = int(self.path.split("/")[-2])
+            if s.fault != "leak":
+                del s.active[rid]
+            s.release.set()
+            return self.reply(dict(id=rid, status="cancelled"))
+        if self.path == "/tokenize":
+            if "messages" in req:
+                parts = req["messages"][0]["content"]
+                return self.reply(dict(tokens=([1, 2] if len(parts) > 1 else [1, 3]) + [4] * 126))
+            return self.reply(dict(tokens=list(range(10, 10 + len(req["content"])))))
+        if self.path == "/v1/completions":
+            return self.complete(req)
+        if self.path == "/v1/chat/completions" and (req.get("return_token_ids") or "stream" not in req):
+            return self.chat(req)
+        self.protocol(req)
+
+    def event(self, obj):
+        raw = obj if isinstance(obj, str) else json.dumps(obj)
+        self.wfile.write(f"data: {raw}\n\n".encode())
+
+    def begin(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+    def protocol(self, req):
+        path = self.path.split("/")[-1]
+        usage = dict(input_tokens=6, output_tokens=2)
+        if self.server.fault == "usage" and path == "responses":
+            usage["output_tokens"] = 0
+        item = dict(type="message", content=[dict(type="output_text", text="ok")])
+        message = dict(role="assistant", content="ok")
+        if req.get("response_format"):
+            message["content"] = "bad" if self.server.fault == "json" else '{"ok":true}'
+        if req.get("tools"):
+            name = req["tools"][0]["function"]["name"]
+            args = "bad" if self.server.fault == "tool" else '{"value":7}'
+            message["tool_calls"] = [dict(function=dict(name=name, arguments=args))]
+        if path == "responses":
+            out = dict(usage=usage, output=[item], status="completed")
+            events = [dict(type="response.completed", response=out)]
+        elif path == "messages":
+            out = dict(content=[dict(type="text", text="ok")], usage=usage)
+            events = [dict(type="message_start", message=dict(usage=dict(input_tokens=6))),
+                      dict(type="content_block_delta", delta=dict(type="text_delta", text="ok")),
+                      dict(type="message_delta", usage=dict(output_tokens=2)), dict(type="message_stop")]
+        else:
+            usage = dict(prompt_tokens=6, completion_tokens=2)
+            out = dict(usage=usage, choices=[dict(message=message)])
+            events = [dict(choices=[dict(delta=message, finish_reason="stop")]), dict(usage=usage), "[DONE]"]
+        print("crucible_turn " + json.dumps(dict(client_request_id=self.rid,
+                                               tool_tokens=int(self.server.fault == "accounting"))), flush=True)
+        if not req["stream"]:
+            return self.reply(out)
+        self.begin()
+        for event in events:
+            self.event(event)
+
+    def chat(self, req):
+        s = self.server
+        parts = req["messages"][0]["content"]
+        images = [base64.b64decode(p["image_url"]["url"].split(",")[1])
+                  for p in parts if p["type"] == "image_url"] if isinstance(parts, list) else []
+        if any(b"IEND" not in data for data in images):
+            return self.reply({"error": {"message": "bad image"}}, 500 if s.fault == "png" else 400)
+        if len(images) > s.args.vision_max_images:
+            return self.reply({"error": {"message": "too many"}}, 500 if s.fault == "count" else 400)
+        token = 5
+        if images and s.fault != "collision":
+            import zlib
+            token = zlib.crc32(images[0]) % 100000
+        cached = 64 if len(req["messages"]) > 1 and s.fault != "followup" else 0
+        self.stream(req, 128, cached, token)
+
+    def complete(self, req):
+        s, name, ids = self.server, self.rid, req["prompt"]
+        if name.startswith(("cancel-", "disconnect", "fair-long")):
+            return self.held(req)
+        if name.startswith("fair-short"):
+            s.release.set()
+        key = tuple(ids)
+        tenant = "a"
+        if s.bridge:
+            s.opens += 1
+            tenant = "b" if s.opens == 3 else "a"
+            with (s.bridge / "tenants").open("a") as log:
+                print(tenant, file=log)
+        if s.fault == "tenant":
+            tenant = "a"
+        cached = 0
+        if req["cache_control"] == "auto":
+            cached = max((len(p) for t, p in s.prefixes if t == tenant and key[:len(p)] == p), default=0)
+            if cached and s.restored:
+                s.reloads += 1
+            s.prefixes.add((tenant, key[:-1]))
+            s.prefixes.add((tenant, key))
+        if s.fault == "miss" or (s.fault == "restart" and s.restored):
+            cached = 0
+        if s.fault == "reuse" and s.args.streams > 1:
+            cached = min(cached, 64)
+        wrong = (s.fault == "diverge" and cached) or name.startswith(f"wave-{s.fault}-")
+        self.stream(req, len(ids), min(len(ids)-1, cached), 20 + int(bool(wrong)))
+
+    def held(self, req):
+        s = self.server
+        s.release.clear()
+        decoding = self.rid.startswith(("cancel-decode", "disconnect"))
+        s.active[7] = dict(client_request_id=self.rid, id=7, state="decoding" if decoding else "prefilling",
+                           completion_tokens=4 if decoding else 0, prefill_done=2, prompt_tokens=len(req["prompt"]))
+        if self.rid.startswith("disconnect"):
+            self.connection.settimeout(3)
+            with contextlib.suppress(ConnectionResetError):
+                self.connection.recv(1)
+            del s.active[7]
+            return
+        s.release.wait(3)
+        if s.fault != "leak":
+            s.active.pop(7, None)
+        if self.rid.startswith("fair-long"):
+            return self.stream(req, len(req["prompt"]), 0, 20)
+        self.reply({"error": {"message": "The request was cancelled."}}, 499)
+
+    def stream(self, req, n, cached, token):
+        s, count, spec = self.server, req["max_tokens"], req.get("spec", 0)
+        rate = 100
+        if s.fault == "guard" and s.args.thinking_loop_guard == "on" and os.environ["CRUCIBLE_EXACT"] == "0":
+            rate = 90
+        if s.fault == "solo" and s.args.streams > 1:
+            rate = 75
+        if s.fault == "cap" and s.args.streams > 1:
+            spec = min(spec, 1)
+        timing = dict(prompt_per_second=700 if n == 2047 and s.fault == "cliff" else 1000,
+                      prompt_n=n-cached, cache_n=cached, predicted_per_second=rate,
+                      predicted_ms=count * 1000 / rate, predicted_n=count)
+        if spec:
+            timing.update(draft_n=spec * 2, draft_n_accepted=2, draft_rounds=2)
+        usage = dict(prompt_tokens=n, completion_tokens=count, prompt_tokens_details=dict(cached_tokens=cached),
+                     completion_tokens_details=dict(reasoning_tokens=count if req.get("enable_thinking") else 0))
+        self.begin()
+        wave = self.rid.startswith("wave-")
+        width = int(self.rid.split("-")[1]) if wave else 1
+        for i in range(count):
+            self.event(dict(test_width=width, choices=[dict(token_id=token, delta=dict(content=str(token)),
+                                          finish_reason="length" if i+1 == count else None)]))
+            if not i and wave:
+                s.width = width
+                s.gates.setdefault(width, threading.Barrier(width)).wait(5)
+        self.event(dict(usage=usage, timings=timing, choices=[]))
+        self.event("[DONE]")
+
+
+def serve():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    for option in ("port", "streams", "ctx", "vision-max-images"):
+        parser.add_argument("--" + option, type=int, default=8)
+    for option in ("model-id", "thinking-loop-guard", "engine", "state-dir"):
+        parser.add_argument("--" + option)
+    a, _ = parser.parse_known_args()
+    folder = Path(a.state_dir) if a.state_dir else None
+    with ThreadingHTTPServer(("127.0.0.1", a.port), Handler) as s:
+        s.args, s.fault = a, os.environ.get("QUAL_FAULT")
+        s.vision = "--no-vision" not in sys.argv and s.fault != "novision"
+        s.gates, s.active, s.release, s.reloads, s.opens = {}, {}, threading.Event(), 0, 0
+        s.bridge = Path(a.engine).parent if a.engine and not a.engine.endswith(".so") else None
+        s.restored = folder and (folder / "page").exists()
+        saved = json.loads((folder / "page").read_text()) if s.restored else []
+        s.prefixes = {(t, tuple(p)) for t, p in saved}
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=s.shutdown).start())
+        s.serve_forever(poll_interval=0.01)
+        if folder:
+            (folder / "page").write_text(json.dumps(list(s.prefixes)))
+
+
+class FamilyQualification(unittest.TestCase):
+    def setUp(self):
+        from tools import family_qualification
+        self.suite = family_qualification
+        self.synchronize_readers()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        binary = self.root / "crucible"
+        binary.write_text(f"#!{sys.executable}\n" + Path(__file__).read_text())
+        binary.chmod(0o700)
+        for name in self.suite.MODELS:
+            (self.root / f"libcrucible_{name}.so").touch()
+
+    def synchronize_readers(self):
+        # A loopback mock can finish in one scheduling quantum. Release all readers after ID zero.
+        from tools.qualification import wire
+        original, gates = wire.packets, {}
+
+        def synchronize(*args):
+            stream = original(*args)
+            first = next(stream)
+            yield first
+            width = json.loads(first[5:])["test_width"]
+            if width > 1:
+                gates.setdefault(width, threading.Barrier(width)).wait(5)
+            yield from stream
+
+        self.enterContext(patch.object(wire, "packets", synchronize))
+
+    def exercise(self, battery="all", fault="none", *extra, mode="quick"):
+        out = Path(tempfile.mkdtemp(dir=self.root)) / "out"
+        args = ["--family", "qwen4", "--checkpoint", str(self.root), "--bin-dir", str(self.root),
+                "--out-dir", str(out), "--batteries", battery, "--mode", mode, "--runs", "1",
+                "--settle-timeout", "0.4", "--decode-tokens", "16", *map(str, extra)]
+        with patch.dict(os.environ, QUAL_FAULT=fault), contextlib.redirect_stdout(io.StringIO()):
+            code = self.suite.main(args)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(code, int(report["verdict"] == "FAIL"), report)
+        self.assertIn(report["verdict"], (out / "report.md").read_text())
+        return report["families"]["qwen4"]
+
+    def test_plan(self):
+        with patch("subprocess.Popen", side_effect=AssertionError("offline only")):
+            with contextlib.redirect_stdout(io.StringIO()) as stream:
+                self.assertEqual(self.suite.main(["--family", "all", "--mode", "plan"]), 0)
+        plan = json.loads(stream.getvalue())
+        self.assertEqual(len(plan["families"]), 8)
+        self.assertEqual(len(plan["families"]["hy4flash"]["batteries"]), 8)
+
+    def test_healthy(self):
+        build = self.root / "build"
+        (build / "bin").mkdir(parents=True)
+        for name in self.suite.MODELS:
+            (build / f"libcrucible_{name}.so").touch()
+        program = build / "bin/test_qwen4_e2e_synthetic"
+        program.write_text('#!/bin/sh\ntest -f "$1"\n')
+        program.chmod(0o700)
+        with patch("tools.kernel_regs.main", return_value=0) as spills:
+            row = self.exercise("all", "none", "--build-dir", build)
+        self.assertEqual(row["verdict"], "PASS", row["batteries"])
+        self.assertEqual([r["verdict"] for r in row["batteries"].values()], ["PASS"] * 8)
+        self.assertEqual(len(spills.call_args.args[0]), 10)
+        self.assertIn("cold.2047.prefill_tok_s", row["metrics"])
+        self.assertIn("decode.c8.spec.itl_p99_ms", row["metrics"])
+        self.assertIn("vision.8.ttft_p50_ms", row["metrics"])
+
+    def test_mutants(self):
+        mutants = {
+            "cache_restart": {"miss": "warm", "diverge": "token", "restart": "restart", "tenant": "tenant B"},
+            "concurrency_exact": {"4": "C=4", "8": "C=8", "cap": "depth", "solo": "throughput", "reuse": "reuse"},
+            "length_cliffs": {"cliff": "2047"},
+            "vision_fuzz": {"collision": "collision", "png": "500", "count": "500", "followup": "follow"},
+            "warm_cancel_soak": {"leak": "leak"},
+            "guards_protocol": {"guard": "overhead", "usage": "usage", "json": "JSON", "tool": "tool", "accounting": "tool"},
+        }
+        for battery, cases in mutants.items():
+            for fault, symptom in cases.items():
+                with self.subTest(battery=battery, fault=fault):
+                    row = self.exercise(battery, fault)
+                    result = row["batteries"][battery]
+                    self.assertEqual(result["verdict"], "FAIL", row)
+                    self.assertIn(symptom, " ".join(result["errors"]))
+
+    def test_baseline(self):
+        path = self.root / "base.json"
+        row = self.exercise("detailed_perf", "none", "--record-baseline", path, mode="perf")
+        self.assertEqual(row["verdict"], "PASS", row["batteries"])
+        baseline = json.loads(path.read_text())
+        key = "cold.2048.prefill_tok_s"
+        baseline["families"]["qwen4"]["metrics"][key] /= 0.95
+        path.write_text(json.dumps(baseline))
+        row = self.exercise("detailed_perf", "none", "--baseline", path, mode="perf")
+        self.assertEqual(row["verdict"], "FAIL")
+        self.assertIn(key, " ".join(row["batteries"]["detailed_perf"]["errors"]))
+
+    def test_sanitized(self):
+        raw = "/home/" + "operator/demo 10." + "20.30.40 Bearer " + "examplevalue"
+        result = self.suite.sanitize_text(raw)
+        for secret in ("operator", "20.30.40", "examplevalue"):
+            self.assertNotIn(secret, result)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["serve"]:
+        serve()
+    else:
+        unittest.main()

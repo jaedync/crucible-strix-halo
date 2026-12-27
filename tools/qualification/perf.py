@@ -1,0 +1,195 @@
+"""Matched prefill trials and barrier-synchronized greedy decode waves."""
+import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
+from statistics import median
+
+from tools.qualification.checks import parity, prime
+from tools.qualification.meter import Meter
+from tools.qualification.runtime import CLIFF, EXACT, GUARD, PERF
+from tools.qualification.wire import require
+
+BOUNDARIES = (2047, 2048, 2049, 4095, 4096, 4097)
+
+
+def lengths(mode):
+    return BOUNDARIES + ((16384,) if mode in ("full", "perf") else ())
+
+
+def percentile(values, p):
+    return sorted(values)[math.ceil(len(values)*p/100)-1]
+
+
+def record(run, label, rows, sensors, **extra):
+    ttft = [r["ttft_ms"] for r in rows]
+    stats = {f"ttft_p{p}_ms": percentile(ttft, p) for p in (50, 95)}
+    gaps = [(b-a)*1000 for r in rows for a, b in pairwise(r["events"])]
+    if gaps:
+        stats.update({f"itl_p{p}_ms": percentile(gaps, p) for p in (50, 95, 99)})
+    for key in set().union(*sensors):
+        values = [s[key] for s in sensors if key in s]
+        stats[key] = max(values) if key.startswith("peak_") else median(values)
+        if key in ("peak_gtt_mib", "peak_rss_mib"):
+            run.metrics[key] = max(run.metrics.get(key, 0), stats[key])
+    run.metrics.update({f"{label}.{k}": v for k, v in {**stats, **extra}.items()})
+    run.row["samples"][label] = dict(ttft_ms=ttft, sensors=sensors,
+                                      cached_tokens=[r["cached_tokens"] for r in rows],
+                                      token_hashes=[r["token_digest"] for r in rows],
+                                      timings=[r["timing"] for r in rows])
+
+
+def prefill(run, length, warm):
+    rows, sensors = [], []
+    for trial in range(run.args.runs):
+        ids = run.client.prompt(length, 100 + length + trial * 10)
+        if warm:
+            prime(run.client, ids)
+        with Meter(run.pid) as meter:
+            row = run.client.complete(ids, cache="auto" if warm else "bypass")
+        rows.append(row)
+        sensors.append(meter.summary())
+    label = ("warm" if warm else "cold") + f".{length}"
+    record(run, label, rows, sensors, prefill_tok_s=median(r["timing"]["prompt_per_second"] for r in rows),
+           cached_tokens=median(r["cached_tokens"] for r in rows))
+    if warm:
+        require(all(r["cached_tokens"] > 0 for r in rows), f"Warm miss at {length}")
+
+
+def cliffs(run):
+    keys = run.selected(CLIFF, PERF)
+    with run.test("prefill warmup", *keys):
+        run.client.complete(run.client.prompt(2048, 99))
+    for n in lengths(run.args.mode):
+        with run.test(f"cold {n}", *keys):
+            prefill(run, n, False)
+        if PERF in keys:
+            with run.test(f"warm {n}", PERF):
+                prefill(run, n, True)
+    for a, b in pairwise(BOUNDARIES):
+        if b == a+1:
+            with run.test(f"cliff {a}/{b}", CLIFF if CLIFF in keys else PERF):
+                x, y = (run.metrics[f"cold.{n}.prefill_tok_s"] for n in (a, b))
+                require(x >= .85*y, f"{x:.2f} vs {y:.2f} tok/s")
+
+
+def drafts(row, spec):
+    timing = row["timing"]
+    counts = [timing.get(k, 0) for k in ("draft_n", "draft_n_accepted", "draft_rounds")]
+    require(all(type(n) is int and n >= 0 for n in counts), "Invalid draft counters")
+    proposed, accepted, rounds = counts
+    if spec:
+        require(proposed and rounds and "draft_n_accepted" in timing and accepted <= min(proposed, len(row["ids"])),
+                "Missing or invalid draft activity")
+    else:
+        require(not any(counts), "Unexpected draft activity with spec=0")
+    return proposed, accepted, rounds
+
+
+def wave(run, width, spec, trial):
+    barrier = threading.Barrier(width)
+    ids = run.client.prompt(256, 65)
+    cap = run.args.decode_tokens
+    with ThreadPoolExecutor(width) as pool:
+        futures = [pool.submit(run.client.complete, ids, cap, spec, rid=f"wave-{width}-{spec}-{trial}-{lane}",
+                               barrier=barrier) for lane in range(width)]
+        return [job.result() for job in futures]
+
+
+def aggregate(rows):
+    first, last = max(r["events"][0] for r in rows), min(r["events"][-1] for r in rows)
+    require(first < last, "No overlapping decode interval")
+    tokens = sum(first < t <= last for r in rows for t in r["events"])
+    return tokens / (last-first), last-first
+
+
+def trace_width(client, rows):
+    since = min(r["start"] for r in rows)
+    events = client.json(f"/v1/crucible/trace?since={since:.9f}")["data"]
+    require(len(events) < 10000, "Truncated scheduler trace")
+    widths = [len(set(e["request_ids"])) for e in events if e["t_start"] >= since
+              and e["op"] in ("step", "verify_step", "spec_step")]
+    return max(widths, default=0)
+
+
+def decode(run, width, spec, reference):
+    rows, sensors, rates, seconds, widths = [], [], [], [], []
+    for i in range(run.args.runs):
+        with Meter(run.pid) as meter:
+            batch = wave(run, width, spec, i)
+        sensors.append(meter.summary())
+        rows.extend(batch)
+        rate, overlap = aggregate(batch)
+        rates.append(rate)
+        seconds.append(overlap)
+        widths.append(trace_width(run.client, batch))
+    label = f"decode.c{width}." + ("spec" if spec else "plain")
+    record(run, label, rows, sensors, decode_tok_s=median(rates), overlap_s=min(seconds),
+           packed_width=min(widths), lane_tok_s=median(r["decode_tok_s"] for r in rows))
+    require(min(widths) == width, f"Observed scheduler widths {widths}")
+    for row in rows:
+        parity(row, reference)
+    counts = [drafts(r, spec) for r in rows]
+    if spec:
+        proposals, accepted, rounds = map(sum, zip(*counts))
+        run.metrics[label + ".acceptance"] = accepted / proposals
+        run.metrics[label + ".depth"] = proposals / rounds
+    return rows
+
+
+def solo(run):
+    c = run.client
+    ids = c.prompt(256, 65)
+    c.complete(ids, 4)
+    for spec in dict.fromkeys((0, run.spec)):
+        with run.test(f"one slot spec={spec}", EXACT):
+            trials = [c.complete(ids, run.args.decode_tokens, spec) for _ in range(run.args.runs)]
+            for row in trials:
+                drafts(row, spec)
+                parity(row, run.solo.get(0, trials[0]))
+            run.solo[spec] = trials[0]
+            run.metrics[f"solo.spec{spec}.lane_tok_s"] = median(r["decode_tok_s"] for r in trials)
+    with run.test("one slot reuse", EXACT):
+        run.metrics["solo.cached_tokens"] = reuse(c)
+
+
+def reuse(c):
+    ids = c.prompt(8208, 67)
+    prime(c, ids)
+    cached = c.complete(ids, cache="auto")["cached_tokens"]
+    require(cached >= 8192, f"Prefix reuse stopped at {cached}/8192")
+    return cached
+
+
+def solo_compare(run, rows, spec):
+    base = f"solo.spec{spec}.lane_tok_s"
+    old = run.metrics[base]
+    rate = median(r["decode_tok_s"] for r in rows)
+    require(rate >= .9*old, f"Single-request throughput fell from {old:.2f} to {rate:.2f} tok/s")
+    if spec:
+        proposed, _, rounds = drafts(run.solo[spec], spec)
+        current = run.metrics["decode.c1.spec.depth"]
+        require(current >= .9*proposed/rounds, f"Draft depth fell from {proposed/rounds:.2f} to {current:.2f}")
+
+
+def matrix(run):
+    keys = run.selected(EXACT, GUARD, PERF)
+    with run.test("C=1 spec=0 reference", *keys):
+        base = run.client.complete(run.client.prompt(256, 65), run.args.decode_tokens)
+        if 0 in run.solo:
+            parity(base, run.solo[0])
+    if not run.spec:
+        for key in keys:
+            run.note(key, "Supply a drafter to test speculative decode.")
+    if EXACT in keys:
+        with run.test("multi-slot reuse", EXACT):
+            run.metrics["multi.cached_tokens"] = reuse(run.client)
+            require(run.metrics["multi.cached_tokens"] >= run.metrics["solo.cached_tokens"], "Prefix reuse fell")
+    for width in ((1, 4, 8) if EXACT in keys or PERF in keys else (1,)):
+        targets = keys if width == 1 else run.selected(EXACT, PERF)
+        for spec in dict.fromkeys((0, run.spec)):
+            with run.test(f"C={width} spec={spec}", *targets):
+                rows = decode(run, width, spec, base)
+                if width == 1 and EXACT in keys:
+                    with run.test(f"multi-slot C=1 spec={spec}", EXACT):
+                        solo_compare(run, rows, spec)

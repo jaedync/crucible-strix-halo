@@ -1,0 +1,184 @@
+"""Own one fresh loopback server at a time. Keep it inside the caller's process group."""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+from tools.qualification.wire import Client, WIRE_ERRORS, require, wait_for
+from tools.release_perf_canary import MODELS, sanitize_text
+
+TEXT_ONLY = {"inkling2", "muse_glimmer"}
+CACHE = "cache_restart"
+EXACT = "concurrency_exact"
+CLIFF = "length_cliffs"
+VISION = "vision_fuzz"
+SOAK = "warm_cancel_soak"
+GUARD = "guards_protocol"
+SYNTH = "synthetic_plugins"
+PERF = "detailed_perf"
+BATTERIES = (CACHE, EXACT, CLIFF, VISION, SOAK, GUARD, SYNTH, PERF)
+
+
+def spec_limit(family, drafter):
+    if family == "muse_glimmer":
+        return 15 if drafter else 0
+    if family == "nemochonk":
+        return 15 if drafter else 5
+    return 7
+
+
+def stop(proc):
+    if proc.poll() is not None:
+        raise ValueError(f"Server exited early with status {proc.returncode}")
+    proc.terminate()
+    try:
+        status = proc.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise TimeoutError("The server did not stop after SIGTERM")
+    require(status == 0, f"Server stop returned {status}")
+
+
+def port_number():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Run:
+    def __init__(self, args, family, pack, folder, row, save):
+        self.args, self.family, self.pack, self.folder = args, family, pack, folder
+        self.row, self.save = row, save
+        self.model = MODELS[family]
+        self.spec = spec_limit(family, pack.get("drafter"))
+        self.deep = 65536 if args.mode == "full" else 16384
+        self.ctx = self.deep + 2048
+        self.disk = family not in TEXT_ONLY and CACHE in args.batteries
+        self.state = folder / "state"
+        self.state.mkdir(mode=0o700)
+        self.metrics = row["metrics"]
+        self.results = row["batteries"]
+        self.solo, self.guard = {}, {}
+        self.pid = self.client = None
+
+    def selected(self, *keys):
+        return [key for key in keys if key in self.results]
+
+    def fail(self, key, reason):
+        result = self.results[key]
+        result["verdict"] = "FAIL"
+        result["errors"].append(sanitize_text(reason))
+
+    def note(self, key, message, *, skip=False):
+        result = self.results[key]
+        if skip and result["verdict"] != "FAIL":
+            result["verdict"] = "N/A"
+        result["notes"].append(message)
+
+    @contextmanager
+    def test(self, label, *keys):
+        print(f"{self.family}: {label}", file=sys.stderr, flush=True)
+        try:
+            yield
+        except (*WIRE_ERRORS, threading.BrokenBarrierError, subprocess.SubprocessError, ArithmeticError) as exc:
+            for key in keys:
+                self.fail(key, f"{label}: {exc}")
+        else:
+            for key in keys:
+                result = self.results[key]
+                result["checks"].append(label)
+                if result["verdict"] == "PENDING":
+                    result["verdict"] = "PASS"
+        self.save()
+
+    def command(self, name, streams, guard, port, disk, vision):
+        args = self.args
+        cmd = [args.bin_dir / "crucible", "serve", self.pack["checkpoint"], "--offline", "--no-update-check",
+               "--host", "127.0.0.1", "--port", port, "--streams", streams, "--ctx", self.ctx,
+               "--model-id", self.model, "--thinking-loop-guard", guard, "--conversation-cache-mib", 1024]
+        if self.family != "hy4flash":
+            cmd.extend(["--lookup", 0])
+        if disk:
+            cmd.extend(["--state-dir", self.state, "--state-disk-gib", args.state_disk_gib,
+                        "--state-disk-write-gib-per-day", args.state_disk_gib * 2, "--session-replay", 1])
+        else:
+            cmd.append("--no-state-dir")
+        if vision:
+            cmd.extend(["--vision", "--vision-max-images", args.max_images])
+        else:
+            cmd.append("--no-vision")
+        if self.pack.get("drafter"):
+            cmd.extend(["--dflash", self.pack["drafter"]])
+        if name == "tenant":
+            adapter = self.folder / "tenant"
+            shutil.copyfile(Path(__file__).with_name("tenant.py"), adapter)
+            adapter.chmod(0o700)
+            plugin = f"libcrucible_{self.family}.so"
+            (self.folder / plugin).symlink_to(self.args.plugin_dir / plugin)
+            cmd.extend(["--engine", adapter])
+        return list(map(str, cmd))
+
+    def ready(self, process, log):
+        def probe():
+            if process.poll() is not None:
+                raise ValueError(f"Startup failed ({process.returncode}): {self.tail(log)}")
+            try:
+                health = self.client.json("/health")
+            except (ConnectionError, TimeoutError):
+                return None
+            return health if health.get("status") == "ok" else None
+        return wait_for(probe, self.args.startup_timeout, "Server startup timed out")
+
+    @staticmethod
+    def tail(path):
+        with path.open("rb") as log:
+            log.seek(max(0, path.stat().st_size - 1300))
+            return sanitize_text(log.read().decode(errors="replace"))
+
+    def identify(self, name, health, streams, exact, guard, vision):
+        server = self.client.json("/v1/identity")
+        flags = server["effective_runtime_flags"]
+        require(flags["crucible_exact"] is exact, "The exact mode differs")
+        require(flags["thinking_loop_guard"] is (guard == "on"), "The thinking guard differs")
+        require(health["sessions"] == streams and health["context"] >= self.ctx, "The fitted layout differs")
+        require(server["model"]["id"] == self.model, "The model ID differs")
+        require(not flags.get("lookup"), "Turn off prompt lookup")
+        self.vision = self.client.json("/v1/models")["data"][0]["capabilities"]["vision"]
+        require(not vision or self.vision, "The server did not enable vision")
+        info = {k: server[k] for k in ("version", "commit", "model")}
+        info["manifest"] = (server.get("weights") or {}).get("manifest_sha256")
+        self.row["servers"].append(dict(info, phase=name, streams=streams, exact=exact, vision=self.vision,
+                                        guard=guard, context=health["context"], draft=flags.get("dflash_enabled")))
+
+    @contextmanager
+    def server(self, name, streams=1, *, exact=True, guard="off", disk=False, vision=False):
+        port = port_number()
+        cmd = self.command(name, streams, guard, port, disk, vision)
+        env = dict(os.environ, CRUCIBLE_EXACT=str(int(exact)), CRUCIBLE_PLUGIN_DIR=str(self.args.plugin_dir),
+                   CRUCIBLE_NO_UPDATE_CHECK="1", TMPDIR=str(self.folder), XDG_CACHE_HOME=str(self.folder))
+        if self.family == "flashnext":
+            env["CRUCIBLE_PLE_HOST"] = "1"
+        self.log = self.folder / f"{name}.log"
+        with self.log.open("wb") as log:
+            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, stdin=subprocess.DEVNULL)
+            self.pid, self.client = proc.pid, Client(port, self.model, self.args.timeout)
+            try:
+                health = self.ready(proc, self.log)
+                self.identify(name, health, streams, exact, guard, vision)
+                yield self.client
+            finally:
+                if proc.poll() is None:
+                    stop(proc)
+                elif sys.exc_info()[0] is None:
+                    raise ValueError(f"Server stopped: {self.tail(self.log)}")
+
+    def disk_bytes(self):
+        used = sum(p.stat().st_size for p in self.state.rglob("*") if p.is_file())
+        self.metrics["disk.peak_observed_bytes"] = max(used, self.metrics.get("disk.peak_observed_bytes", 0))
+        require(used <= self.args.state_disk_gib << 30, f"Disk budget exceeded: {used} bytes")
+        return used
