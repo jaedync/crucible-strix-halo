@@ -104,8 +104,9 @@ class Run:
         if self.family != "hy4flash":
             cmd.extend(["--lookup", 0])
         if disk:
+            budget = 0 if name == "solo" and args.mode == "full" else args.state_disk_gib * 2
             cmd.extend(["--state-dir", self.state, "--state-disk-gib", args.state_disk_gib,
-                        "--state-disk-write-gib-per-day", args.state_disk_gib * 2, "--session-replay", 1])
+                        "--state-disk-write-gib-per-day", budget, "--session-replay", 1])
         else:
             cmd.append("--no-state-dir")
         if vision:

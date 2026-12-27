@@ -55,15 +55,21 @@ def cache(run):
         after = c.complete(ids, 8, cache="auto")
         run.metrics["cache.after_pressure_tokens"] = after["cached_tokens"]
         parity(after, cold)
-    if run.disk:
-        # Prime last, independently of the eviction result. A promoted prefix can spill at shutdown.
-        fixture = c.prompt(1040, 12)
-        prime(c, fixture)
-        cold = c.complete(fixture, 8)
-        run.restart_fixture = (fixture, cold)
-        parity(c.complete(fixture, 8, cache="auto"), cold)
-    else:
+    if not run.disk:
         run.note(CACHE, "This family supports memory snapshots only.")
+
+
+def seed_disk(run):
+    # A full cache can evict the test prefix at shutdown. Isolate persistence from eviction pressure.
+    with run.server("seed", disk=True) as c:
+        fixture = c.prompt(1040, 12)
+        cold = c.complete(fixture, 8)
+        prime(c, fixture)
+        warm = c.complete(fixture, 8, cache="auto")
+        require(warm["cached_tokens"] > 0, "Missing warm hit before restart")
+        parity(warm, cold)
+        run.restart_fixture = (fixture, cold)
+    run.metrics["disk.seed_bytes"] = run.disk_bytes()
 
 
 def restart(run):
@@ -72,6 +78,8 @@ def restart(run):
     path = "/v1/crucible/kv-pool"
     pool = c.json(path)
     require(pool["supported"] and pool["spill"]["enabled"], "Inactive disk tier")
+    if run.args.mode == "full":
+        require(pool["spill"]["daily_budget_bytes"] == 0, "Expected a read-only disk tier")
     before = pool["spill"]["pages_reloaded_total"]
     ids, expected = run.restart_fixture
     restored = c.complete(ids, 8, cache="auto")
@@ -85,12 +93,21 @@ def restart(run):
 
 
 def progress(c, rid, stage, limit):
+    first_age = None
+
     def active():
+        nonlocal first_age
         for row in c.json("/v1/requests")["data"]:
             if row.get("client_request_id") != rid or row["state"] != stage:
                 continue
-            if stage == "prefilling" and 0 < row["prefill_done"] < row["prompt_tokens"]:
-                return row
+            if stage == "prefilling" and not row["completion_tokens"]:
+                if 0 < row["prefill_done"] < row["prompt_tokens"]:
+                    return row
+                # A single engine dispatch reports zero rows until the first token. Require a sustained state.
+                if first_age is None:
+                    first_age = row["age_ms"]
+                elif row["age_ms"] - first_age >= 100:
+                    return row
             if stage == "decoding" and 2 < row["completion_tokens"] < limit:
                 return row
         return None
@@ -124,6 +141,8 @@ def interrupt(run, label):
     with c.send(COMPLETE, c.request(ids, cap), rid=label) as (conn, _):
         row = progress(c, label, "prefilling" if prefill else "decoding", cap)
         run.metrics[label + ".progress"] = row["prefill_done"] if prefill else row["completion_tokens"]
+        if "age_ms" in row:
+            run.metrics[label + ".age_ms"] = row["age_ms"]
         if label != "disconnect":
             number = row["id"]
             ack = c.json(f"/v1/requests/{number}/cancel", {})

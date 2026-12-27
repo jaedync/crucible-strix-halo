@@ -289,6 +289,9 @@ class FamilyQualification(unittest.TestCase):
         self.assertEqual([r["verdict"] for r in row["batteries"].values()], ["PASS"] * 8)
         self.assertEqual(len(spills.call_args.args[0]), 10)
         self.assertIn("cold.2047.prefill_tok_s", row["metrics"])
+        phases = {r["phase"]: r for r in row["servers"]}
+        for flag in ("streams", "vision", "context", "exact"):
+            self.assertEqual(phases["seed"][flag], phases["solo"][flag])
         self.assertIn("decode.c8.spec.itl_p99_ms", row["metrics"])
         self.assertIn("vision.8.ttft_p50_ms", row["metrics"])
 
@@ -320,6 +323,16 @@ class FamilyQualification(unittest.TestCase):
         row = self.exercise("detailed_perf", "none", "--baseline", path, mode="perf")
         self.assertEqual(row["verdict"], "FAIL")
         self.assertIn(key, " ".join(row["batteries"]["detailed_perf"]["errors"]))
+
+    def test_progress_for_a_single_prefill_dispatch(self):
+        from tools.qualification.checks import progress
+        from unittest.mock import Mock
+        client = Mock(timeout=1)
+        event = dict(client_request_id="long", state="prefilling", prefill_done=0,
+                     completion_tokens=0, prompt_tokens=12288)
+        client.json.side_effect = [{"data": [dict(event, age_ms=age)]} for age in (2, 150)]
+        row = progress(client, "long", "prefilling", 1)
+        self.assertEqual(row["age_ms"], 150)
 
     def test_failed_reference_has_a_report(self):
         row = self.exercise("concurrency_exact", "no-reference")

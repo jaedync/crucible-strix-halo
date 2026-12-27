@@ -137,9 +137,6 @@ def synthetic(run):
 
 
 def native(run, keys):
-    if run.disk and hasattr(run, "restart_fixture"):
-        with run.test("disk restart", CACHE):
-            checks.restart(run)
     if CLIFF in keys or PERF in keys:
         perf.cliffs(run)
     if run.selected(EXACT, GUARD, PERF):
@@ -158,17 +155,24 @@ def native(run, keys):
 def exercise(run):
     if SYNTH in run.results:
         synthetic(run)
+    if run.disk:
+        with run.test("restart seed", CACHE):
+            checks.seed_disk(run)
     solo = run.selected(CACHE, EXACT)
     if solo:
         with run.test("single slot", *solo), run.server("solo", disk=run.disk):
             if CACHE in solo:
+                if run.disk and hasattr(run, "restart_fixture"):
+                    with run.test("disk restart", CACHE):
+                        checks.restart(run)
                 with run.test("cache fixture", CACHE):
                     checks.cache(run)
             if EXACT in solo:
                 perf.solo(run)
-    keys = run.selected(EXACT, GUARD, CLIFF, SOAK, PERF, VISION)
     if run.disk:
-        keys.append(CACHE)
+        with run.test("disk budget", CACHE):
+            run.disk_bytes()
+    keys = run.selected(EXACT, GUARD, CLIFF, SOAK, PERF, VISION)
     if run.family in TEXT_ONLY and VISION in keys:
         keys.remove(VISION)
         if run.args.require_vision:
@@ -178,11 +182,8 @@ def exercise(run):
     if keys:
         visual = run.family not in TEXT_ONLY and bool(run.selected(VISION, PERF))
         slots = 8 if run.selected(EXACT, PERF) else 1
-        with run.test("native server", *keys), run.server("native", slots, disk=run.disk, vision=visual):
+        with run.test("native server", *keys), run.server("native", slots, vision=visual):
             native(run, keys)
-        if run.disk:
-            with run.test("disk budget", CACHE):
-                run.disk_bytes()
     if GUARD in run.results:
         protocol.guard_check(run)
     if CACHE in run.results:
