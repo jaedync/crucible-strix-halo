@@ -1,0 +1,123 @@
+{
+  "spec": "schedFairness.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "5a01147",
+  "invariants": [
+    "promptGetsItsTurn",
+    "decoderGetsItsTurn",
+    "rowsAreExact",
+    "chunkMoves"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/sched/batch/dispatch.rs",
+      "what": "schedule, step_clock, finish_decode_round, prefill, adapted_chunk, interleave_decoders"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/scheduler.rs",
+      "what": "choose_with"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/prefill_adapt.rs",
+      "what": "chunk_rows and its floor"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/command.rs",
+      "what": "flush_interleaved_part, reported_rows"
+    }
+  ],
+  "checks": [
+    {
+      "name": "fairness",
+      "why": "Two decoders, a prompt, and clients that read at any speed. Runs of any length.",
+      "expect": "pass"
+    },
+    {
+      "name": "fairness-long-commands",
+      "why": "The same with commands of up to 1 s.",
+      "replace": [
+        {
+          "from": "pure val LONGEST = 4",
+          "to": "pure val LONGEST = 8"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "defect-round-start",
+      "why": "A1. The code before #394: a round that is longer than decode_max is due again at its end.",
+      "replace": [
+        {
+          "from": "pure val FIX_CLOCK = 1",
+          "to": "pure val FIX_CLOCK = 0"
+        }
+      ],
+      "expect": {
+        "violates": "promptGetsItsTurn"
+      }
+    },
+    {
+      "name": "defect-turns",
+      "why": "A2. Two slow clients read in turns. Each round leaves one decoder out, and its old clock takes the turn of the prompt.",
+      "replace": [
+        {
+          "from": "pure val FIX_TURNS = 1",
+          "to": "pure val FIX_TURNS = 0"
+        }
+      ],
+      "expect": {
+        "violates": "promptGetsItsTurn"
+      }
+    },
+    {
+      "name": "mutant-late-decode",
+      "mirrors": "scheduler.rs choose_with waits longer than decode_max",
+      "replace": [
+        {
+          "from": "waited >= BOUND))",
+          "to": "false))"
+        }
+      ],
+      "expect": {
+        "violates": "decoderGetsItsTurn"
+      }
+    },
+    {
+      "name": "mutant-chunk-counts-the-grid",
+      "mirrors": "dispatch.rs prefill does not lower its row count to the rows of adapted_chunk",
+      "replace": [
+        {
+          "from": "least(least(GRID, x.known), cap) else",
+          "to": "least(GRID, x.known) else"
+        }
+      ],
+      "expect": {
+        "violates": "rowsAreExact"
+      }
+    },
+    {
+      "name": "mutant-chunk-without-floor",
+      "mirrors": "prefill_adapt.rs chunk_rows does not clamp to the floor",
+      "replace": [
+        {
+          "from": "pure val FLOOR = 1",
+          "to": "pure val FLOOR = 0"
+        }
+      ],
+      "expect": {
+        "violates": "chunkMoves"
+      }
+    }
+  ],
+  "traces": {
+    "check": "fairness",
+    "witnesses": [
+      "noOldDecoder",
+      "noSmallChunk"
+    ],
+    "n": 60,
+    "steps": 40,
+    "seed": "0x5eed",
+    "out": "traces.itf.jsonl.gz"
+  }
+}

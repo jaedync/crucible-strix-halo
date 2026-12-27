@@ -14,7 +14,7 @@
     "noOrphanTicket",
     "cancelNeverFencesRoute"
   ],
-  "syncCommit": "980af4f",
+  "syncCommit": "5a01147",
   "covers": [
     {
       "path": "engine/serve/pd_usb4.h",
@@ -39,6 +39,10 @@
     {
       "path": "rust/crucible-server/src/sched/pd.rs",
       "what": "Admission and the route fence, Permit, Lease (wait, claim, drop), submit_reserved, exchange, await_status, prepare_mode"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/pd/mtp_bounds.rs",
+      "what": "router_mtp_rows, mtp_warmup_fits and producer_mtp_rows: the refusal of a prompt before the producer opens it"
     }
   ],
   "checks": [
@@ -312,7 +316,7 @@
     },
     {
       "name": "mutant-commit-keeps-reservation",
-      "mirrors": "The commit callback puts the snapshot in staged_ and does not call ErasePromise (pd_native.h:400). A replay then commits the same reservation again.",
+      "mirrors": "The commit callback puts the snapshot in staged_ and does not call ErasePromise (pd_native.h:409). A replay then commits the same reservation again.",
       "replace": [
         {
           "from": "pure val MAX_FAULTS = 1 ",
@@ -338,7 +342,7 @@
     {
       "name": "mutant-claim-keeps-entry",
       "base": "cancel-only",
-      "mirrors": "Claim copies the snapshot and does not erase the staged_ entry (pd_native.h:535-559), so a second open gets the same ticket.",
+      "mirrors": "Claim copies the snapshot and does not erase the staged_ entry (pd_native.h:541-565), so a second open gets the same ticket.",
       "replace": [
         {
           "from": "r: { ...x.r, reader: x.r.reader.set(t, ready.a), staged: x.r.staged.set(t, NO_ITEM),",
@@ -352,7 +356,7 @@
     {
       "name": "mutant-charge-counted-twice",
       "base": "cancel-only",
-      "mirrors": "The second section of Prepare allocates the snapshot and does not set the charge of the reservation to 0 (pd_native.h:316-324), so one ticket uses the credit twice.",
+      "mirrors": "The second section of Prepare allocates the snapshot and does not set the charge of the reservation to 0 (pd_native.h:320-328), so one ticket uses the credit twice.",
       "replace": [
         {
           "from": "promised: r.promised.setBy(q.t, c => { ...c, charge: 0 })",
@@ -380,7 +384,7 @@
     {
       "name": "mutant-commit-without-check",
       "base": "cancel-only",
-      "mirrors": "The commit callback puts the snapshot in staged_ without the check of the reservation (pd_native.h:401-405). This is also the wrong way to close F1.",
+      "mirrors": "The commit callback puts the snapshot in staged_ without the check of the reservation (pd_native.h:409-412). This is also the wrong way to close F1.",
       "replace": [
         {
           "from": "val sameCommit = r.promised.get(q.t).gen == q.gen",
@@ -433,7 +437,7 @@
     {
       "name": "mutant-refusal-means-fenced",
       "base": "no-fault",
-      "mirrors": "The producer reads the refusal and reports the text \"USB4 group fenced\", so the Rust side still stops remote prefill (pd.rs:1353, 1120-1123).",
+      "mirrors": "The producer reads the refusal and reports the text \"USB4 group fenced\", so the Rust side still stops remote prefill (pd.rs:1390, 1145-1148).",
       "replace": [
         {
           "from": "if (n.f7.v == \"ok\") \"ready\" else \"refused\"",
@@ -471,7 +475,7 @@
     },
     {
       "name": "mutant-no-digest-check",
-      "mirrors": "Transfer commits without the digest check of the blocks (pd_wire.h:765-769).",
+      "mirrors": "Transfer commits without the digest check of the blocks (pd_wire.h:775-779).",
       "replace": [
         {
           "from": "pure val MAX_SWEEPS = 1 ",
@@ -522,7 +526,7 @@
     {
       "name": "mutant-reserve-counts-promises-only",
       "base": "budget-one",
-      "mirrors": "ReserveTicket adds only the open reservations and not the snapshots that are still alive (pd_native.h:247-254, 496).",
+      "mirrors": "ReserveTicket adds only the open reservations and not the snapshots that are still alive (pd_native.h:251-258, 502).",
       "replace": [
         {
           "from": "val held = used(x)",
@@ -536,7 +540,7 @@
     {
       "name": "mutant-lease-drop-is-silent",
       "base": "cancel-only",
-      "mirrors": "Drop of the Rust Lease does not push a Cancel (pd.rs:573-583), so the reservation or the snapshot stays until its expiry.",
+      "mirrors": "Drop of the Rust Lease does not push a Cancel (pd.rs:577-587), so the reservation or the snapshot stays until its expiry.",
       "replace": [
         {
           "from": "owed: d.owed.set(t, false), ctl: d.ctl.append({ op: \"cancel\", t: t })",

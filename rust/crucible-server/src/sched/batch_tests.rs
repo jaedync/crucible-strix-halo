@@ -14,6 +14,7 @@ use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::sync::{Arc, Mutex};
 
+mod fairness_model;
 mod implicit_constraint_tests;
 mod state_order_tests;
 

@@ -15,6 +15,8 @@ if (!fv) throw new Error("Set FV_MJS to the path of fv.mjs of the formal-verific
 // The name is the CONFIG value. The test builds the same configuration from "#meta".check. Some plans take away the
 // client that leaves and the thought that closes early, so that more runs reach the answer phase.
 const answers = { MAX_CLEARS: 0, MAX_CANCELS: 0 };
+// The replay calls the real ActiveRequests::cancel, so its three steps are one step in these runs.
+const api = { MAX_API: 1, API_STEPS: false };
 const plans = [
 	{ name: "pool", n: 14, witnesses: ["noFork", "noFreshPause", "noBusyResume"] },
 	{ name: "pool", n: 14, witnesses: ["noAppend", "noLift"], budgets: answers },
@@ -31,6 +33,17 @@ const plans = [
 	{ name: "three", n: 16, witnesses: ["noTwoPaused", "noPauseWithEnd"], budgets: { MAX_CANCELS: 0, MAX_PAUSES: 2, MAX_STOPS: 1 } },
 	{ name: "resume", n: 20, witnesses: ["noLateWait"], budgets: { MAX_CANCELS: 0, MAX_PEND: 2, MAX_FULL: 1 } },
 	{ name: "resume", n: 6, witnesses: ["noFullResume"], budgets: { MAX_CANCELS: 0, MAX_PEND: 0, MAX_FULL: 2 } },
+	{ name: "resume", n: 10, witnesses: ["noOldId", "noSecondId"], budgets: { MAX_CANCELS: 0, MAX_RESERVES: 2, MAX_PAUSES: 2 } },
+	{ name: "resume", n: 8, witnesses: ["noSlowPaused"], budgets: { MAX_CANCELS: 0, MAX_PEND: 0, MAX_SLOW: 1, MAX_PARTS: 2 } },
+	{ name: "pool", n: 12, witnesses: ["noGroupCancel", "noQueuedCancel", "noLateTrack"], budgets: { ...api, ...answers } },
+	{ name: "append", n: 12, witnesses: ["noSettled"], budgets: { ...api, ...answers, MAX_RESERVES: 1 } },
+	{ name: "pd", n: 8, witnesses: ["noQueuedCancel"], budgets: { ...api, MAX_CANCELS: 0 } },
+	{ name: "pool", n: 10, witnesses: ["noPartLeader"], budgets: { ...answers, MAX_PARTS: 2, MAX_SLOW: 1 } },
+	{ name: "pool", n: 4, witnesses: ["noLostSettle"], budgets: { ...api, ...answers, MAX_BUSY: 0, MAX_PEND: 0, MAX_PAUSES: 0, MAX_READS: 0, MAX_TICKS: 0 } },
+	{ name: "implicit", n: 16, witnesses: ["noImplicitHold", "noSlowMark", "noFastAgain"], budgets: { MAX_CANCELS: 0, MAX_PEND: 3 } },
+	{ name: "implicit", n: 12, witnesses: ["noPausedCompile", "noBareResume"], budgets: { MAX_CANCELS: 0, MAX_PEND: 3, MAX_BUSY: 0, MAX_FULL: 1, MAX_PAUSES: 2 } },
+	{ name: "implicitpair", n: 10, witnesses: ["noPausedOrder"], budgets: { MAX_CANCELS: 0, MAX_PEND: 2, MAX_BUSY: 0, MAX_PAUSES: 2 } },
+	{ name: "softanswer", n: 14, witnesses: ["noBareAppend", "noBareSibling"], budgets: { ...answers, MAX_PEND: 2, MAX_FULL: 1 } },
 ].map((plan) => ({ ...plan, budgets: { MAX_TICKS: 3, ...plan.budgets } }));
 const spec = readFileSync(join(here, "schedForkPd.qnt"), "utf8");
 const { quint, syncCommit, covers } = JSON.parse(readFileSync(join(here, "fv.json"), "utf8"));
