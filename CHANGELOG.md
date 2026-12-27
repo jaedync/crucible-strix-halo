@@ -3,6 +3,83 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.60.0 (2026-12-26)
+
+### List and cancel requests
+
+You can now stop a generation request from another connection (#480, #478).
+
+- `GET /v1/requests` lists active requests with their IDs, states and token counts. It omits prompt and reply text.
+- `POST /v1/requests/{id}/cancel` stops all choices of a request in the queue, during prefill or during decode.
+- If the server has not sent reply headers, the original caller gets HTTP 499. For an open stream, the server sends an SSE error event instead.
+- The server writes one `crucible_cancel` log entry with `"reason": "api"`.
+
+The server reserves request IDs before scheduling.
+Both routes check `Host` and require a Bearer token when you set an API key.
+The server rejects cross-origin cancellation with HTTP 403.
+
+### NemoChonk tool calls
+
+NemoChonk now checks tool call syntax by default when a chat request declares tools (#482).
+This includes `tool_choice: "auto"` with non-strict tools.
+The lazy `xgrammar` constraint applies only to calls (`"implicit": 1`, `Constraint::OnlyCalls`).
+The model can still write thoughts and prose freely.
+
+- Non-strict tools share one `{"type": "object"}` node. A loose schema does not cause HTTP 400. Tools with `strict: true` keep full JSON Schema checks.
+- The server skips the implicit constraint if the grammar is unavailable or compilation takes more than one second. It also skips it with `logprobs` or `ignore_eos`.
+- The helper precomputes shared JSON object masks and sends them as bit sets. Compilation for 64 tools took 21 to 24 ms instead of 43 ms. Cache hits took 5 to 7 µs.
+
+We ran paired tests on a Radeon 8060S with sampling and `--lookup 7`.
+The throughput ratio (grammar on versus off) was 0.9999 for prose and tool calls, and 0.9988 for short agent prompts.
+All 32 pairs produced identical output.
+In a separate test with difficult quotation marks, all 61 complete calls contained valid JSON (zero `invalid_json` errors).
+
+### Hy4.1-flash prefill and decode
+
+Hy4.1-flash throughput rose by **6.39%** across eight workloads (geometric mean, #483).
+The smallest gain was 2.20%.
+We ran paired A/B/B/A tests against `v0.59.1` on a Radeon 8060S with ROCm 10.2, 4.0 bpw EXL3 and K4 Engram.
+The four-stream rows show total throughput.
+
+| Workload | v0.59.1 (tok/s) | With #483 (tok/s) | Gain |
+|---|---:|---:|---:|
+| One stream, plain decode | 16.57 | 18.24 | 10.07% |
+| One stream, speculative decode, EXL3 | 44.84 | 46.30 | 3.27% |
+| One stream, speculative decode, official BF16 | 51.94 | 53.68 | 3.35% |
+| Four streams, plain decode | 50.61 | 51.77 | 2.29% |
+| Four streams, speculative decode | 65.40 | 66.84 | 2.20% |
+| Cold prefill, 4K | 707.57 | 785.02 | 10.95% |
+| Cold prefill, 16K | 674.62 | 741.47 | 9.91% |
+| Cold prefill, 32K | 647.54 | 709.72 | 9.60% |
+
+The KV cache still used 15 GiB. All 200 plugin kernels had zero register spills and used zero scratch bytes.
+
+- Four waves share packed activations in LDS during prefill. The plugin applies direct output transforms to eligible K8 projections.
+- Above 1,536 rows, the plugin packs sliding-window attention values after row 512 into the existing absorbed workspace. It pads the last fragment with zeros and masks nonfinite values in groups of eight channels.
+- Eight waves share dense and routed inputs during decode.
+
+### Request IDs and prompt scheduling
+
+- Request IDs in `crucible_engine_error` entries now match those in `GET /v1/requests` and `crucible_turn` (#484). This covers refused appends, failed decode rounds, batched prefills and dropped implicit grammars.
+- When a turn has no reserved ID, the scheduler keeps its first `request_id` across reopens. It distinguishes a second open from a resume after a pause.
+- `Batch::prompt_waited` records whether a prompt waited through a decode round. The scheduler then gives that prompt a turn, even when slow clients take turns reading.
+
+### Paged KV cache
+
+- The coordinator recomputes the prefix plan after each spill wait (#477). All waits for one admission share a one-second limit.
+- After a partial eviction, the coordinator truncates the plan and opens private pages if the prefix match is zero. It also reopens private pages if `restore_checkpoint` returns false.
+- The coordinator checks `MaxTotalPages()` before it pauses peers in reverse order. A request that exceeds the limit cannot pause other requests.
+- If a device upload fails, `BindSlotPages` and `SetSegment` keep the previous host tables intact.
+
+We added a Quint model for Hy4.1-flash in `tests/formal/hy41-paged-kv`.
+All 27 TLC checks gave the expected results.
+The C++ conformance tests covered 5,527 steps in 165 traces. The suite detected all 21 code mutants.
+We updated all six KV verification records and added a check for operations that lock the same identity (#479).
+
+### Installation
+
+The installer pinned the SHA-256 digest of `SHA256SUMS` for `v0.59.1` (#476).
+
 ## v0.59.1 (2026-12-26)
 
 ### Hy4.1-flash prefill and batched decode
