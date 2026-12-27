@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-if len(sys.argv) == 2 and sys.argv[1] == os.environ["GATE_RESERVATION"]:
+def synchronize():
     root = Path(os.environ["GATE_BARRIER"])
     (root / str(os.getppid())).touch()
     for _ in range(1000):
@@ -24,6 +24,11 @@ if len(sys.argv) == 2 and sys.argv[1] == os.environ["GATE_RESERVATION"]:
         time.sleep(0.01)
     else:
         raise SystemExit(98)
+
+if sys.argv[1:] == ["-p", "results"]:
+    synchronize()
+if len(sys.argv) == 2 and sys.argv[1] == os.environ["GATE_RESERVATION"]:
+    synchronize()
     result = subprocess.call([os.environ["GATE_REAL_MKDIR"], *sys.argv[1:]])
     if result == 0 or Path(sys.argv[1]).is_dir():
         raise SystemExit(0)
@@ -64,8 +69,8 @@ class PrefillGateToolsTest(unittest.TestCase):
         for name in ("spec0.txt", "spec2.txt"):
             (self.out / name).write_text(self.ids + "\nprefill 1024 tok in 1 s (1024 tok/s)\n")
 
-    def gates(self):
-        return subprocess.run(["bash", "tools/pl_gates.sh", "test", "unused"], cwd=self.root,
+    def gates(self, tag="test"):
+        return subprocess.run(["bash", "tools/pl_gates.sh", tag, "unused"], cwd=self.root,
                               env=self.env, capture_output=True, text=True)
 
     def test_complete_gate_artifacts_pass(self):
@@ -73,7 +78,9 @@ class PrefillGateToolsTest(unittest.TestCase):
 
     def test_reused_tag_fails(self):
         self.output.mkdir(parents=True)
-        self.assertNotEqual(self.gates().returncode, 0)
+        result = self.gates()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("use a new gate tag", result.stderr)
 
     def test_same_tag_admission_is_atomic(self):
         mkdir = self.stub.parent / "mkdir"
@@ -88,10 +95,33 @@ class PrefillGateToolsTest(unittest.TestCase):
                    GATE_RESERVATION="results/test")
         commands = [["bash", "tools/pl_gates.sh", "test", "unused"]] * 2
         processes = [subprocess.Popen(command, cwd=self.root, env=env,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) for command in commands]
-        for process in processes:
-            process.communicate(timeout=30)
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                     for command in commands]
+        results = [process.communicate(timeout=30) for process in processes]
         self.assertEqual(sorted(process.returncode for process in processes), [0, 2])
+        self.assertEqual(len(list(barrier.iterdir())), 2)
+        losing_stderr = next(stderr for process, (_, stderr) in zip(processes, results)
+                             if process.returncode == 2)
+        self.assertIn("gate tag already exists: results/test", losing_stderr)
+        self.assertNotIn("Traceback", losing_stderr)
+
+    def test_reservation_oserror_is_concise(self):
+        result = self.gates("x" * 300)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot reserve gate tag", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_missing_python_is_a_runtime_error(self):
+        no_python = self.root / "no-python"
+        no_python.mkdir()
+        for name in ("dirname", "mkdir"):
+            (no_python / name).symlink_to(shutil.which(name))
+        env = dict(self.env, PATH=str(no_python))
+        result = subprocess.run([shutil.which("bash"), "tools/pl_gates.sh", "test", "unused"],
+                                cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("python3 is required to reserve gate tags", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_empty_captures_fail(self):
         for name in ("c1", "c8"):
