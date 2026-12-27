@@ -187,6 +187,8 @@ The CPU workflow cannot establish GPU correctness, throughput, or a clean HIP bu
 
 ## Pre-release GPU checks
 
+Use the [family qualification suite](QUALIFICATION.md) to start isolated servers and test cache, concurrency, vision, protocols, and performance.
+
 Use `python3 tools/pre_release_gpu_gate.py --plan` to inspect the commands without contacting a server.
 Select one or more families with `--models`. Use a separate run for each family if memory is limited.
 The driver uses existing loopback servers. It also loads a separate model for each local KLD check.
@@ -197,6 +199,8 @@ Start the candidate server in its shipping configuration (`CRUCIBLE_EXACT=0`, de
 For Nano, shipping parity runs C=1 and C=4 with speculative decoding (`--parity-spec`) and C=8 with the default MTP-1 degrade. After a GPU A/B/B/A on the candidate, raise `--parity-spec-max-concurrency` to 8.
 To also verify exact C=8 speculative parity on Nano, start a separate `CRUCIBLE_EXACT=1` server and pass `--parity-port nemochonk=PORT`.
 For each family, allow enough packed rows for eight streams and speculative tokens.
+Start Muse with `--dflash DIR`. The gate verifies that the server loaded its drafter.
+For Inkling, the release gate tests speculation at one stream and plain decode at each width.
 The parity check compares token IDs at temperature zero and seed 42. It reports the first mismatch at a zero-based index.
 It checks the scheduler trace for one-row and packed decode commands.
 It rejects speculative runs when narrower commands can explain all proposals.

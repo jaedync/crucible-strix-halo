@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate paged KV performance on existing local Crucible servers (one port per family).
+"""Gate prefix cache performance on existing local Crucible servers (one port per family).
 
 Example: python3 tools/release_perf_canary.py --models qwen4 --port qwen4=9000
          --hardware 'gfx1151 120W' --record-baseline release.json
@@ -45,6 +45,9 @@ MODELS = {
     "flashnext": "qwen3.8-flash-next",
     "glm5next": "glm-5.3-flash",
     "deepseekv41": "deepseek-v4.1-flash",
+    "inkling2": "inkling2-mini",
+    "muse_glimmer": "muse-glimmer-1.5-30b",
+    "hy4flash": "Hy4.1-flash",
 }
 LENGTHS = (30720, 122880, 262144, 4096)
 PAGE_TOKENS = 64
@@ -239,6 +242,10 @@ def decode(client, ids, count, cap):
 
 def pool_stats(client):
     data = client.json("/v1/crucible/kv-pool")
+    # Whole-turn snapshots expose the unsupported envelope. Still require a warm hit in complete().
+    if (client.model in (MODELS["inkling2"], MODELS["muse_glimmer"]) and data.get("supported") is False
+            and data.get("schema_version") == 1 and data.get("object") == "crucible.kv_pool"):
+        return data
     if (data.get("schema_version") != 1 or data.get("supported") is not True
             or data.get("model") != client.model or data.get("pages", {}).get("page_tokens") != PAGE_TOKENS
             or not data.get("stats")):
@@ -274,6 +281,10 @@ def prepare(client, args, length):
             raise ValueError("Invalid /tokenize response")
         return ids
 
+    if args.require_dflash:
+        flags = client.json("/v1/identity")["effective_runtime_flags"]
+        if flags.get("dflash_enabled") is not True:
+            raise ValueError("Start the server with --dflash DIR for draft parity")
     build = client.json("/v1/crucible/version")
     if args.expect_commit:
         reported = build.get("commit")
@@ -297,15 +308,18 @@ def decode_evidence(client, rows, spec):
     # Pure AR passes can still increment draft_rounds. With --lookup 0, bound
     # narrow-step proposals by the requested draft depth (TreeRows(min(spec, 5)) - 1 on Nano C=1).
     is_nano = getattr(client, "model", None) == MODELS["nemochonk"]
-    nano_max = min(7, min(spec, 5) + 2) if spec >= 3 else spec
+    nano_max = min(7, min(spec, 5) + 2) if 3 <= spec <= 5 else spec
     max_proposals = (nano_max if is_nano else spec) if spec else 0
     narrow = sum(len(ids) for ids in groups if len(ids) < count)
     proposals = sum(row["draft_n"] for row in rows)
     rounds = sum(row["draft_rounds"] for row in rows)
     verified = full.count("verify_step") + (full.count("spec_step") if count == 1 else 0)
-    minimum = max(0, proposals - max_proposals * narrow)
+    minimum = max(0, proposals - max_proposals * narrow) if spec else 0
     if spec and (not verified or not minimum or rounds > sum(map(len, groups)) or proposals > max_proposals * rounds):
         raise ValueError(f"C={count} spec={spec}: cannot confirm full-width draft activity")
+    if spec and count > 1 and getattr(client, "model", None) == MODELS["muse_glimmer"]:
+        if client.json("/v1/identity")["effective_runtime_flags"]["crucible_exact"]:
+            return dict(ar_rows=None, full_width_commands=len(full), verification="serial")
     return dict(ar_rows=None if spec else count, full_width_commands=len(full),
                 full_width_proposals_min=minimum)
 
@@ -380,6 +394,7 @@ def parse(argv):
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--concurrency", type=int, choices=(4, 8), default=4, help="maximum decode concurrency")
     parser.add_argument("--parity-only", action="store_true")
+    parser.add_argument("--require-dflash", action="store_true", help="Require a loaded DFlash drafter.")
     parser.add_argument("--expect-commit", help="require this full Git commit or HEAD on the server")
     parser.add_argument("--parity-spec", type=int, choices=range(1, 8), default=3)
     parser.add_argument("--parity-spec-max-concurrency", type=int, choices=(1, 4, 8), default=None,
@@ -474,7 +489,7 @@ def main(argv=None):
         return status
     except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             threading.BrokenBarrierError, subprocess.CalledProcessError) as exc:
-        print(f"Canary failed: {exc}", file=sys.stderr)
+        print(f"Canary failed: {sanitize_text(str(exc))}", file=sys.stderr)
         return 2
 
 

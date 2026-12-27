@@ -25,9 +25,10 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
 from tools import build_nano_kld_corpora as corpora
+from tools.crucible_cli.bundle import FAMILIES
 from tools.release_perf_canary import LENGTHS, MODELS, sanitize_text
 
-HOOKS = set(MODELS) - {"nemochonk", "qwen4"}
+HOOKS = set(FAMILIES) - {"nemochonk", "qwen4"}
 DEFAULT_STEP_TIMEOUT_S = 3600.0
 
 
@@ -122,6 +123,8 @@ def parse(argv):
     p.add_argument("--churn-arg", action="append", default=[], help="repeat with --churn-arg=VALUE")
     a = p.parse_args(argv)
     names = ",".join(a.models).split(",")
+    if set(FAMILIES) != MODELS.keys():
+        p.error("Update the release canary IDs to match the bundle")
     a.models = list(MODELS) if names == ["all"] else names
     if set(a.models) - MODELS.keys() or len(set(a.models)) != len(a.models):
         p.error("Select unique, known families")
@@ -194,7 +197,10 @@ def canary(a, name, parity, *, exact_parity=False):
            "--expect-commit", a.expect_commit]
     if parity:
         out_name = f"{name}-parity-exact.json" if exact_parity else f"{name}-parity.json"
-        extra = ["--parity-spec-max-concurrency", 4] if (name == "nemochonk" and not exact_parity) else []
+        # Inkling routes unphased exact waves of three or more lanes to plain decode.
+        extra = {"inkling2": ["--parity-spec-max-concurrency", 1], "muse_glimmer": ["--require-dflash"]}.get(name, [])
+        if name == "nemochonk" and not exact_parity:
+            extra = ["--parity-spec-max-concurrency", 4]
         return cmd + ["--parity-only", "--parity-spec", a.parity_spec, *extra,
                       "--decode-tokens", a.parity_decode_tokens,
                       "--output", a.out_dir / out_name]

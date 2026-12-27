@@ -91,6 +91,7 @@ def server(monkeypatch):
             data = {
                 "/health": {"status": "ok", "sessions": self.sessions, "context": 300000},
                 "/v1/crucible/version": {"version": "1.2.3", "commit": "a" * 40},
+                "/v1/identity": {"effective_runtime_flags": {"crucible_exact": True, "dflash_enabled": True}},
                 "/v1/crucible/kv-pool": {"schema_version": 1, "supported": self.fault != "flat", "model": self.model,
                                              "pages": {"page_tokens": 64}, "stats": {"prefix_hits": 4}},
             }
@@ -257,7 +258,7 @@ def test_paired_inputs_and_noisy_rates(capsys):
 def test_model_matrix():
     ports = [arg for i, name in enumerate(canary.MODELS) for arg in ("--port", f"{name}={9000+i}")]
     args = canary.parse(["--hardware", "test", "--models", "all", *ports])
-    assert len(args.models) == 5 and args.runs == 3 and tuple(args.lengths) == (30720, 122880)
+    assert len(args.models) == 8 and args.runs == 3 and tuple(args.lengths) == (30720, 122880)
     with pytest.raises(SystemExit):
         canary.parse(["--hardware", "test", "--models", "all", *ports[:-2]])
 
@@ -318,6 +319,9 @@ def test_parity_matrix(server, tmp_path, family):
     row = json.loads(path.read_text())["parity"][family]
     assert row["token_digest"] == canary.bench_http.digest(list(range(8)))
     assert len(row["arms"]) == 6
+    if family == "muse_glimmer":
+        assert row["arms"][-1]["verification"] == "serial"
+        assert "full_width_proposals_min" not in row["arms"][-1]
     assert [arm["ar_rows"] for arm in row["arms"] if arm["spec"] == 0] == [1, 4, 8]
 
 

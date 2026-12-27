@@ -55,7 +55,7 @@ def test_plan_is_offline_and_complete(monkeypatch, capsys):
     assert gate.main(["--plan", "--dual-oracle", "--churn-soak"]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert "cwd" not in plan
-    assert len(plan["models"]) == 5 and plan["verdict"] == "PLAN"
+    assert len(plan["models"]) == 8 and plan["verdict"] == "PLAN"
     commands = {step["name"]: step["argv"] for step in plan["steps"]}
     assert "check-spills" in commands["spills"]
     for name in plan["models"]:
