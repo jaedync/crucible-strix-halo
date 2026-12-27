@@ -57,10 +57,46 @@ struct HostPressureSample {
   std::optional<double> psi_some_avg10;
   bool valid = false;
   // Inside an LXC container MemAvailable reports the host total (about 127 GB on a 128 GB Strix
-  // Halo) and misses GPU allocations, so the expand decision also checks the GPU counters.
+  // Halo) and misses GPU allocations, so expansion and PSI contraction also check the GPU counters.
   std::optional<GpuMemCounters> gpu;
   bool gpu_stale = false;
+  std::optional<double> psi_full_avg10;
 };
+
+inline constexpr double kTightPsi = 10.0;
+// Matches /proc/pressure/memory avg10's 10-second EWMA window so one PSI spike cannot drain the pool.
+inline constexpr double kPsiShrinkCooldownSeconds = 10.0;
+inline constexpr uint64_t kPsiHeadroomSegments = 4;
+
+inline bool HostBelowReserve(const HostPressureSample& ps, uint64_t reserve_bytes) noexcept {
+  return ps.valid && ps.host_available_bytes < reserve_bytes;
+}
+
+// True when PSI justifies rate-limited contraction above reserve_bytes: host-wide full stalls reached
+// kTightPsi, or some stalls reached kTightPsi while headroom is unknown or within kPsiHeadroomSegments
+// of reserve_bytes (ignoring unrelated memory-capped sibling cgroups when host RAM and GPU memory are plentiful).
+inline bool PsiContractionEligible(const HostPressureSample& ps, uint64_t reserve_bytes,
+                                   uint64_t segment_bytes) noexcept {
+  if (ps.psi_full_avg10.has_value() && std::isfinite(*ps.psi_full_avg10) && *ps.psi_full_avg10 >= kTightPsi) {
+    return true;
+  }
+  if (!ps.psi_some_avg10.has_value() || !std::isfinite(*ps.psi_some_avg10) || *ps.psi_some_avg10 < kTightPsi) {
+    return false;
+  }
+  if (!ps.valid || ps.gpu_stale) return true;
+  uint64_t effective_available = ps.host_available_bytes;
+  if (ps.gpu.has_value()) {
+    const GpuMemCounters& g = *ps.gpu;
+    const uint64_t capacity = KvSaturatingAdd(g.gtt_total, g.vram_total);
+    const uint64_t used = KvSaturatingAdd(g.gtt_used, g.vram_used);
+    const uint64_t gpu_free = capacity > used ? capacity - used : 0;
+    effective_available = std::min(effective_available, gpu_free);
+  }
+  const uint64_t headroom = segment_bytes > std::numeric_limits<uint64_t>::max() / kPsiHeadroomSegments
+                                ? std::numeric_limits<uint64_t>::max()
+                                : segment_bytes * kPsiHeadroomSegments;
+  return effective_available < KvSaturatingAdd(reserve_bytes, headroom);
+}
 
 // True when one more KV segment of seg_bytes fits in GPU memory above reserve_bytes. GPU use is
 // the last counter reading plus what the pool allocated since (the counters are read only on the
@@ -224,7 +260,9 @@ class HostPressureReader {
     if (psi) {
       std::ostringstream ss;
       ss << psi.rdbuf();
-      s.psi_some_avg10 = crucible::ParsePsiSomeAvg10(ss.str());
+      const std::string text = ss.str();
+      s.psi_some_avg10 = crucible::ParsePsiSomeAvg10(text);
+      s.psi_full_avg10 = crucible::ParsePsiFullAvg10(text);
     }
     return s;
   }

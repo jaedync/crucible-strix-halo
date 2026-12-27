@@ -1593,16 +1593,31 @@ void TestDynamicSegmentExpandShrinkAndRelocation() {
   pool.CheckInvariants();
 
   // Verify PSI /proc/pressure/memory parser (including L3 trailing garbage rejection).
-  const auto psi_ok = ParsePsiSomeAvg10(
+  constexpr std::string_view kPsiSample =
       "some avg10=12.34 avg60=5.67 avg300=1.23 total=987654\n"
-      "full avg10=0.50 avg60=0.10 avg300=0.00 total=12345\n");
+      "full avg10=0.50 avg60=0.10 avg300=0.00 total=12345\n";
+  const auto psi_ok = ParsePsiSomeAvg10(kPsiSample);
   CHECK(psi_ok.has_value() && std::abs(*psi_ok - 12.34) < 1e-6);
+  const auto psi_full_ok = ParsePsiFullAvg10(kPsiSample);
+  CHECK(psi_full_ok.has_value() && std::abs(*psi_full_ok - 0.50) < 1e-6);
   CHECK(ParsePsiSomeAvg10("some avg10=4.5").has_value());
+  CHECK(ParsePsiFullAvg10("full avg10=4.5").has_value());
   CHECK(!ParsePsiSomeAvg10("").has_value());
+  CHECK(!ParsePsiFullAvg10("").has_value());
   CHECK(!ParsePsiSomeAvg10("full avg10=1.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("some avg10=1.00\n").has_value());
   CHECK(!ParsePsiSomeAvg10("some avg10=1.23xyz avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=1.23xyz avg60=0.00\n").has_value());
   CHECK(!ParsePsiSomeAvg10("some avg10=-1.0 avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=-1.0 avg60=0.00\n").has_value());
   CHECK(!ParsePsiSomeAvg10("some avg10=nan avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=nan avg60=0.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=-inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=-inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=+inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=+inf avg60=0.00\n").has_value());
 }
 
 // 14. Randomized dynamic segment expand/shrink + relocation + LIFO preemption fuzzer (20,000 steps).

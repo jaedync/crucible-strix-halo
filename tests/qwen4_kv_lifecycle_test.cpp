@@ -678,6 +678,147 @@ void TestRetainedPrefixFieldsRoundTrip() {
     CHECK(!RetainedPrefix::FromFields(bad, untouched) && untouched.Clean());
 }
 
+// Issue #489: QsaUnifiedKvController shares the same reserve-deficit vs rate-limited PSI contraction policy.
+void TestPsiContractionPolicy() {
+  auto make_opts = [] {
+    auto opts = SmallPool(2, 4, 4);
+    opts.reserve_bytes = 1024;  // 4 segments (256 B each); headroom band ends at 2048 B
+    opts.idle_shrink_seconds = 0.0;
+    return opts;
+  };
+  auto fill_four_cold = [](Rig& rig) {
+    rig.Seed(1, MakeTokens(10, 16 * kKvPageTokens), 1);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Counts().cold_cached_pages == 16);
+  };
+  auto sample = [](uint64_t avail, std::optional<double> psi_some, std::optional<double> psi_full = std::nullopt) {
+    auto s = HostWith(avail);
+    s.psi_some_avg10 = psi_some;
+    s.psi_full_avg10 = psi_full;
+    return s;
+  };
+
+  // MemAvailable deficit drains immediately until recovered, even while PSI some avg10 remains high.
+  {
+    const auto opts = make_opts();
+    Rig rig(opts);
+    fill_four_cold(rig);
+    rig.ctrl.SetHostPressureOverrideForTest(std::nullopt);
+    rig.ctrl.SetHostPressureProbeForTest([&] {
+      const uint32_t freed = 4 - rig.ctrl.Pool().AllocatedSegments();
+      return sample(opts.reserve_bytes - 512 + uint64_t(freed) * 256, 25.0);
+    });
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+  }
+
+  // High psi_some_avg10 with plentiful MemAvailable does not evict; within headroom band it respects cooldown.
+  {
+    const auto opts = make_opts();
+    Rig rig(opts);
+    fill_four_cold(rig);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(uint64_t(1) << 40, 35.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Stats().cold_evictions == 0);
+
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(5));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(6));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+
+    // Host-wide psi_full_avg10 >= 10.0 contracts with plentiful MemAvailable once cooldown elapses.
+    rig.ctrl.SetHostPressureOverrideForTest(sample(uint64_t(1) << 40, 25.0, 10.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(11));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 1);
+  }
+
+  // Idle contraction still proceeds during the 10s PSI cooldown when idle_shrink_seconds < 10.0,
+  // and manual shrinks do not arm the PSI cooldown.
+  {
+    auto opts = make_opts();
+    opts.idle_shrink_seconds = 2.0;
+    Rig rig(opts);
+    CHECK(rig.Open(1, 0, MakeTokens(10, 16 * kKvPageTokens)).ok);
+    rig.ctrl.ReleaseSlot(0, 16 * kKvPageTokens, /*keep_in_cache=*/false);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(3));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+  }
+  {
+    const auto opts = make_opts();
+    Rig rig(opts);
+    fill_four_cold(rig);
+    CHECK(rig.ctrl.ShrinkTailSegmentNow(/*allow_spill_cold=*/false));
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+  }
+
+  // Async retiring segment with an in-flight SSD spill arms the 10s PSI cooldown when finalization completes
+  // (both for PSI-only contraction and for a HostBelowReserve deficit that recovers to >= reserve_bytes).
+  {
+    auto opts = make_opts();
+    opts.state_disk_write_delay_ms = 120;
+    DiskRig disk(opts, "qwen4-psi-async");
+    Rig& rig = disk.rig;
+    rig.Seed(1, MakeTokens(10, 14 * kKvPageTokens), 1);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Counts().cold_cached_pages == 14);
+    CHECK(rig.ctrl.SpillColdPages(1) == 1 && rig.ctrl.Pool().Counts().spilling_pages == 1);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().HasRetiringSegment() && rig.ctrl.Pool().AllocatedSegments() == 4);
+    rig.ctrl.SpillStore()->Flush();
+    rig.ctrl.TickMaintenance();
+    CHECK(!rig.ctrl.Pool().HasRetiringSegment() && rig.ctrl.Pool().AllocatedSegments() == 3);
+    // Immediate follow-up tick must respect the 10s cooldown armed on finalization.
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(11));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+    rig.ctrl.FlushSpills();
+    rig.ctrl.Pool().CheckInvariants();
+  }
+  {
+    auto opts = make_opts();
+    opts.state_disk_write_delay_ms = 120;
+    DiskRig disk(opts, "qwen4-deficit-async");
+    Rig& rig = disk.rig;
+    rig.Seed(1, MakeTokens(10, 14 * kKvPageTokens), 1);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Counts().cold_cached_pages == 14);
+    CHECK(rig.ctrl.SpillColdPages(1) == 1 && rig.ctrl.Pool().Counts().spilling_pages == 1);
+    rig.ctrl.SetHostPressureOverrideForTest(std::nullopt);
+    rig.ctrl.SetHostPressureProbeForTest([&] {
+      const uint64_t avail = rig.ctrl.Pool().AllocatedSegments() == 4 ? opts.reserve_bytes - 256 : opts.reserve_bytes;
+      return sample(avail, 25.0);
+    });
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().HasRetiringSegment() && rig.ctrl.Pool().AllocatedSegments() == 4);
+    rig.ctrl.SpillStore()->Flush();
+    rig.ctrl.TickMaintenance();
+    CHECK(!rig.ctrl.Pool().HasRetiringSegment() && rig.ctrl.Pool().AllocatedSegments() == 3);
+    // MemAvailable recovered on async finalize; decaying avg10 EWMA must not drop another segment immediately.
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.FlushSpills();
+    rig.ctrl.Pool().CheckInvariants();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -705,6 +846,7 @@ int main() {
       {"RefusedForkLeavesThePrefixUnproven", TestRefusedForkLeavesThePrefixUnproven},
       {"RepeatedPromptWritesItsCheckpointOnce", TestRepeatedPromptWritesItsCheckpointOnce},
       {"RetainedPrefixFieldsRoundTrip", TestRetainedPrefixFieldsRoundTrip},
+      {"PsiContractionPolicy", TestPsiContractionPolicy},
   };
   // With CRUCIBLE_TEST_ONLY, one test runs: a failed CHECK ends the process, so this shows each failure of an old tree.
   const char* const only = std::getenv("CRUCIBLE_TEST_ONLY");

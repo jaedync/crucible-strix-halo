@@ -1718,7 +1718,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   }
   pin.ids.assign(1, 91);
   session.Open(4, pin);
-  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 10.0, true});
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{opts.reserve_bytes, 10.0, true});
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 2);
   assert(pool.Counts().active_unique_pages == 1);

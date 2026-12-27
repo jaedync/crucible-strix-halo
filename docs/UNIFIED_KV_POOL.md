@@ -242,7 +242,8 @@ Phase 2C replaces the monolithic startup KV slab with chunked dynamic GPU segmen
     down to the segment floor. With active requests, it releases one segment per idle delay.
   - Expired pages stay usable until contraction or an allocation takes them. Contraction evicts them without a disk
     write and counts them in `stats.idle_shrink_evicted_pages`.
-- **Memory pressure**: the pool can contract immediately when available memory falls below the reserve or memory PSI `some avg10` reaches `10`.
+- **Memory pressure**: when available memory falls below the reserve, the pool contracts immediately until available memory recovers.
+  When available memory is at or above the reserve, PSI contraction releases at most one segment every 10 seconds (matching the `avg10` window), and fires only when `full avg10` reaches `10` or when `some avg10` reaches `10` within four segments of the reserve (checking both `MemAvailable` and GPU free memory when available, or when either is unavailable/stale).
   The pool can evict cold subtrees without a disk write. It relocates active pages before it releases a segment.
   The counters in `stats` count all cold pages that contraction evicts, including descendants in other segments.
   The pool logs eviction counts and the reason to stderr at most once every 30 seconds.

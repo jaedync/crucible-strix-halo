@@ -102,11 +102,11 @@ static_assert(kQwen4ExpFp16Fp32PageBytes == 1671168ULL);
 static_assert(kQwen4DenseFp16Bf16PageBytes == 1392640ULL);
 static_assert(kQwen4DenseFp16Fp32PageBytes == 1474560ULL);
 
-// Parses "some avg10=<float> ..." from Linux /proc/pressure/memory (gracefully returns nullopt if absent/malformed).
-inline std::optional<double> ParsePsiSomeAvg10(std::string_view text) {
+// Parses "<prefix>avg10=<float> ..." from Linux /proc/pressure/memory (gracefully returns nullopt if absent/malformed).
+inline std::optional<double> ParsePsiAvg10(std::string_view text, std::string_view prefix) {
   std::istringstream iss{std::string(text)};
   for (std::string line; std::getline(iss, line);) {
-    if (!line.starts_with("some ")) continue;
+    if (!line.starts_with(prefix)) continue;
     const size_t pos = line.find("avg10=");
     if (pos == std::string::npos) return std::nullopt;
     const char* start = line.c_str() + pos + 6;
@@ -120,6 +120,9 @@ inline std::optional<double> ParsePsiSomeAvg10(std::string_view text) {
   }
   return std::nullopt;
 }
+
+inline std::optional<double> ParsePsiSomeAvg10(std::string_view text) { return ParsePsiAvg10(text, "some "); }
+inline std::optional<double> ParsePsiFullAvg10(std::string_view text) { return ParsePsiAvg10(text, "full "); }
 
 using BlockDigest = std::array<uint8_t, 32>;
 
