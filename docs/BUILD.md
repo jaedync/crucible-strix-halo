@@ -187,6 +187,8 @@ The CPU workflow cannot establish GPU correctness, throughput, or a clean HIP bu
 
 ## Pre-release GPU checks
 
+Use the [family qualification suite](QUALIFICATION.md) to start isolated servers and test cache, concurrency, vision, protocols, and performance.
+
 Use `python3 tools/pre_release_gpu_gate.py --plan` to inspect the commands without contacting a server.
 Select one or more families with `--models`. Use a separate run for each family if memory is limited.
 The driver uses existing loopback servers. It also loads a separate model for each local KLD check.
