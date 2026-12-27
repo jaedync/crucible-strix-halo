@@ -15,8 +15,24 @@ if [[ ! $tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || -e $d ]]; then
   exit 2
 fi
 mkdir -p results || exit 1
-# Reserve the tag atomically before another process can use the same captures.
-mkdir "$d" || exit 2
+# Reserve through the atomic OS API before another process can use the captures.
+if ! command -v python3 >/dev/null 2>&1; then
+  echo 'python3 is required to reserve gate tags' >&2
+  exit 1
+fi
+python3 -I - "$d" <<'PY' || exit $?
+import os
+import sys
+
+try:
+    os.mkdir(sys.argv[1])
+except FileExistsError:
+    print(f"gate tag already exists: {sys.argv[1]}", file=sys.stderr)
+    raise SystemExit(2)
+except OSError as exc:
+    print(f"cannot reserve gate tag {sys.argv[1]}: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+PY
 mkdir -p "$d/p24" "$d/c1" "$d/c8" || exit 1
 "${GPU_RUN:-$WORK_GPU_RUN}" -p 1 -- timeout -k 10 290 bash -e -c '
   bin=$1; ckpt=$2; fib=$3; src=$4; d=$5
