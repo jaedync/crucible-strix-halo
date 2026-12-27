@@ -540,8 +540,8 @@ inline void EnqueueForwardBody(
       const auto packed = down ? lw.block_down : lw.block_gu;
       if (exl3_wmma128) {
         __half* xh_scratch = reinterpret_cast<__half*>(down ? ws.expert_gu : ws.expert_act);
-        LaunchExl3Wmma128Routed(lw.exl3_experts, x, y, xh_scratch, slots, in, down ? d : g.moe_inter, down, ws.groups,
-                                bound, stream);
+        LaunchExl3Wmma128Routed(lw.exl3_experts, down ? x : ws.mlp_in, y, xh_scratch, slots, in, down ? d : g.moe_inter,
+                                down, ws.groups, bound, stream, down ? nullptr : ws.sorted_slots, g.top_k);
       } else if (exl3_wmma32) {
         LaunchExl3Wmma32Routed(lw.exl3_experts, x, y, slots, in, down ? d : g.moe_inter, down, ws.groups, bound,
                                stream);

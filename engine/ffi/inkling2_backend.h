@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../exl3/safetensors.h"
+#include "../layers/numerics.h"
 #include "../model/inkling2/cpu_forward.h"
 #include "../model/inkling2/family.h"
 #include "../model/inkling2/geometry.h"
@@ -44,6 +45,8 @@ namespace crucible::ffi::inkling2 {
 
 inline constexpr int kInkling2MaxServeStreams = 8;
 inline constexpr int kInkling2MaxPrefillRows = 4096;
+// Keep the reported workspace grid for admission. Ten 128-row tiles limit the wait for a fast pass.
+inline constexpr int kFastPrefillQuantum = 1280;
 
 // The ABI uses -1 for omission. The CLI also accepts zero for the same grid.
 inline constexpr int PrefillRows(int requested, bool exact) noexcept {
@@ -291,31 +294,29 @@ struct Inkling2Request {
     return sampled;
   }
 
-  // Prefills the prompt after the restored rows. A continuation can replay a routed prefix before the
-  // current (native) phase. The closing delimiter itself belongs to the native pass. Keep the stock
-  // grid when k is native.
-  void PrefillChunks(int max_rows, const auto& forward) {
-    const auto current = RouteFor(phase);
-    const auto thinking = RouteFor(sampling::Phase::Thinking);
-    const int split = RoutedPrefix();
+  // One forward per scheduler turn. A restored prefix or a change of route can shorten the pass.
+  void PrefillChunk(int max_rows, const auto& forward) {
+    const double start = SteadyNowSeconds();
+    if (!crucible::NumericsExact()) max_rows = std::min(max_rows, kFastPrefillQuantum);
+    const int offset = state.pos;
     const int length = int(req.ids.size());
-    for (int offset = state.pos; offset < length;) {
-      const bool prefix = offset < split;
-      state.route = prefix ? thinking : current;
-      const int k = state.route.top_k;
-      const int limit = k == state.geom.top_k ? max_rows
-                                               : crucible::inkling2::Inkling2MaxPrefillRowsForTopK(max_rows, k);
-      const int n = std::min(std::max(1, limit), (prefix ? split : length) - offset);
-      if (n == length) {
-        forward(req.ids, 0, true);
-      } else {
-        const auto first = req.ids.begin() + offset;
-        forward(std::vector<int>(first, first + n), offset, offset + n == length);
-      }
-      AppendRows(std::span<const int>(req.ids).subspan(size_t(offset), size_t(n)));
-      offset += n;
+    const int split = RoutedPrefix();
+    const bool prefix = offset < split;
+    state.route = RouteFor(prefix ? sampling::Phase::Thinking : phase);
+    const int k = state.route.top_k;
+    const int limit = k == state.geom.top_k ? max_rows
+                                             : crucible::inkling2::Inkling2MaxPrefillRowsForTopK(max_rows, k);
+    const int n = std::min(std::max(1, limit), (prefix ? split : length) - offset);
+    if (n == length) {
+      forward(req.ids, true);
+    } else {
+      const auto first = req.ids.begin() + offset;
+      forward(std::vector<int>(first, first + n), offset + n == length);
     }
-    state.route = current;
+    if (state.pos != offset + n) throw std::runtime_error("inkling2: unexpected prefill position");
+    AppendRows(std::span<const int>(req.ids).subspan(size_t(offset), size_t(n)));
+    state.route = RouteFor(phase);
+    prefill_seconds += std::max(0.0, SteadyNowSeconds() - start);
   }
 
   // The KV rows that a cold prefill of the prompt computes.
@@ -459,15 +460,37 @@ struct Inkling2HostRequest : Inkling2Request<crucible::inkling2::Inkling2State> 
   crucible::inkling2::Inkling2MtpState* Mtp() { return mtp_state ? &*mtp_state : nullptr; }
 };
 
-class Inkling2HostSession final : public SessionBackend {
+// The last draw can release the slot. Return its cursor with the events instead of looking up the request again.
+class Inkling2Session : public SessionBackend {
+ public:
+  struct PrefillResult {
+    size_t cursor;
+    Events events;
+  };
+
+  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int, const PartCallback&) final {
+    if (!decoders.empty()) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: interleaved prefill decoders are not supported");
+    }
+    return PrefillChunk(id).events;
+  }
+
+  virtual PrefillResult PrefillChunk(uint64_t id) = 0;
+
+ protected:
+  static PrefillResult YieldPrefill(size_t position) { return {position, {}}; }
+};
+
+class Inkling2HostSession final : public Inkling2Session {
  public:
   Inkling2HostSession(const crucible::inkling2::Inkling2Weights& weights, int slots, int context,
                       std::vector<float>* last_logits,
-                      const crucible::inkling2::Inkling2MtpWeights* mtp_weights = nullptr, int cache_mib = 0)
+                      const crucible::inkling2::Inkling2MtpWeights* mtp_weights = nullptr, int cache_mib = 0,
+                      int prefill_rows = PrefillRows(0, true))
       : cache_(cache_mib),
         weights_(weights),
         mtp_weights_(mtp_weights),
-        info_{slots, context, /*pass_rows=*/1},
+        info_{slots, context, prefill_rows},
         last_logits_(last_logits) {}
 
   SessionInfo Info() const override { return info_; }
@@ -502,48 +525,41 @@ class Inkling2HostSession final : public SessionBackend {
     return {OpenedEvent(id, gen, slot_ctx, r.cached_tokens)};
   }
 
-  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
-                 const PartCallback& /*part*/) override {
+  PrefillResult PrefillChunk(uint64_t id) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
-    if (!decoders.empty()) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
-                    "inkling2 host session: interleaved prefill decoders are not supported");
-    }
     auto it = requests_.find(id);
     if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
-    Inkling2HostRequest& r = it->second;
+    auto& r = it->second;
     if (r.prefilled) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request already prefilled");
     }
-    const double t0 = SteadyNowSeconds();
     bool mutated = false;
     try {
-      mutated = true;
-      std::optional<crucible::inkling2::Inkling2TapCollector> taps;
-      const int restored = r.state.pos;
-      const int fresh = int(r.req.ids.size()) - restored;
-      if (mtp_weights_ && r.mtp_state) taps.emplace(mtp_weights_->geom, fresh);
       std::vector<float> logits;
-      r.PrefillChunks(int(r.req.ids.size()), [&](const auto& slice, int offset, bool last) {
+      r.PrefillChunk(info_.pass_rows, [&](const auto& slice, bool last) {
+        const int rows = int(slice.size());
+        std::optional<crucible::inkling2::Inkling2TapCollector> taps;
         std::function<void(int, const std::vector<float>&)> on_app_cb;
-        if (taps) {
-          on_app_cb = [&](int app_idx, const std::vector<float>& h) {
-            taps->RecordApp(app_idx, h, offset - restored, int(slice.size()));
-          };
+        if (r.mtp_state) {
+          taps.emplace(mtp_weights_->geom, rows);
+          on_app_cb = [&](int app, const std::vector<float>& h) { taps->RecordApp(app, h, 0, rows); };
         }
-        auto rows = crucible::inkling2::ForwardTokens(weights_, slice, &r.state, false, on_app_cb);
-        if (last) logits = std::move(rows);
+        mutated = true;
+        auto output = crucible::inkling2::ForwardTokens(weights_, slice, &r.state, false, on_app_cb);
+        if (taps) crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), rows, r.Mtp());
+        if (last) logits = std::move(output);
       });
-      if (mtp_weights_ && r.mtp_state && taps) {
-        crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), fresh, &(*r.mtp_state));
+      const size_t pos = size_t(r.state.pos);
+      if (pos < r.req.ids.size()) {
+        last_logits_->clear();
+        return YieldPrefill(pos);
       }
-      r.prefill_seconds = std::max(0.0, SteadyNowSeconds() - t0);
       const int vocab = weights_.geom.unpadded_vocab;
       const float* last_row = logits.data() + logits.size() - vocab;
       last_logits_->assign(last_row, last_row + vocab);
       r.prefilled = true;
       Capture(r);
-      return EmitSampled(r, last_row, vocab);
+      return {pos, EmitSampled(r, last_row, vocab)};
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;
@@ -783,7 +799,7 @@ class Inkling2HostEngine final : public EngineBackend {
     }
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<Inkling2HostSession>(*dense_weights_, slots, info_.context, &last_logits_,
-                                                 mtp_weights_.get(), config.cache_mib);
+                                                 mtp_weights_.get(), config.cache_mib, info_.prefill_rows);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -882,6 +898,15 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
   }
   void ValidateOpen(const OpenRequest& req) const {
     ValidateOpenRequest(req, info_.vocab, req.slot_context, max_route_k_);
+  }
+
+  Events PrefillSession(uint64_t id, size_t prompt, std::optional<size_t>& cursor) {
+    // A factory can supply a generic backend that completes the prompt in one call.
+    auto* session = dynamic_cast<Inkling2Session*>(session_.get());
+    if (!session) return PluginBatchServe::PrefillSession(id, prompt, cursor);
+    auto result = session->PrefillChunk(id);
+    cursor = result.cursor;
+    return std::move(result.events);
   }
 
   int max_route_k_ = 0;

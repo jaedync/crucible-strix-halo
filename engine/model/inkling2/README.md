@@ -33,6 +33,16 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `gpu_dflash_kernels.h`: `gfx1151` wave32 DFlash 2 drafter kernels (BF16 linear, RMSNorm, grouped conv, fused conv + add + norm, q/k norm + RoPE, ring KV write, bidirectional sliding-window attention, two-stage top-K, selector lattice, path walk).
 - `spec_verify.h`: pure-host DSpark MTP tap collector, bit-exact KV/ShortConv rollback journal, and exact keyed-match speculative verify (`VerifyDraftRows`, `SpeculativeStepCpu`).
 
+## Prefill progress
+
+Each `prefill` command runs one pass. The `batch_end` cursor counts all prompt rows through that pass, including restored rows.
+Fast mode processes at most 1,280 rows per pass. Exact mode keeps its configured width (256 rows by default).
+The scheduler can run another request or close this one between passes.
+Closing an incomplete prefill releases the slot and leaves the last complete snapshot intact.
+
+For the C API, call `crucible_session_prefill` again if it succeeds without a token or a completion event.
+Only the last pass produces logits. The reported prefill time adds the pass times and excludes the time between calls.
+
 ## Conversation cache
 
 `--conversation-cache-mib N` keeps up to `N` MiB of conversation snapshots. `0` stores nothing.

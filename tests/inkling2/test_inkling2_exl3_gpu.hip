@@ -599,6 +599,17 @@ void TestWmma128ProjectionAndRoutedParity() {
   auto* d_ref_tasks = reinterpret_cast<ink::ExpertGroup*>(
       io_arena.AllocBytes(size_t(total_slots) * sizeof(ink::ExpertGroup)));
 
+  // Compare the fused gate/up reads with an explicit gather, including repeated and reordered token rows.
+  constexpr int top_k = 3;
+  std::vector<int> perm(total_slots);
+  std::vector<float> gathered(h_rx.size());
+  for (int i = 0; i < total_slots; ++i) {
+    perm[i] = total_slots - 1 - i;
+    std::copy_n(h_rx.data() + size_t(perm[i] / top_k) * kIn, kIn, gathered.data() + size_t(i) * kIn);
+  }
+  auto* d_perm = reinterpret_cast<int*>(io_arena.UploadRaw(perm.data(), perm.size() * sizeof(int)));
+  auto* d_gathered = reinterpret_cast<float*>(io_arena.UploadRaw(gathered.data(), gathered.size() * sizeof(float)));
+
   // Fail-closed guard checks on LaunchExl3Wmma128Routed.
   expect_throw([&] { ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, nullptr, total_slots, kIn, kOut, false, d_tasks, 1, nullptr); });
   expect_throw([&] { ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, d_rxh, total_slots, kIn, kOut, false, d_tasks, 0, nullptr); });
@@ -643,6 +654,15 @@ void TestWmma128ProjectionAndRoutedParity() {
         ref2 += double(a[i]) * double(a[i]);
       }
       assert(std::sqrt(diff2 / std::max(ref2, 1e-12)) < 2e-3);
+      if (!down) {
+        ink::LaunchExl3Wmma128Routed(d_experts, d_gathered, d_rref, d_rxh, total_slots, kIn, kOut, false,
+                                     d_tasks, int(h_tasks.size()), nullptr);
+        ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, d_rxh, total_slots, kIn, kOut, false,
+                                     d_tasks, int(h_tasks.size()), nullptr, d_perm, top_k);
+        HIP_OK(hipMemcpy(a.data(), d_rref, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(b.data(), d_rgot, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+        assert(a == b);
+      }
     }
   }
   std::puts("PASS: TestWmma128ProjectionAndRoutedParity (K=2..8, tail rows/groups, poisoned buffers, guards)");

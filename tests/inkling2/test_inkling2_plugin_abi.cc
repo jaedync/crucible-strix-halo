@@ -43,6 +43,66 @@ static void CollectLine(const char* line, size_t len, void* ud) {
   lines->emplace_back(line, len);
 }
 
+// The serve loop releases a slot on close or done. Keep the other slot occupied so a leak cannot hide.
+static void TestPrefillScheduling(const crucible_plugin_v1_t& p, const std::string& checkpoint) {
+  const char* args[] = {"--ctx", "32", "--streams", "2", "--prefill", "2", "--cache-mib", "8"};
+  crucible_serve_cfg_t cfg{};
+  cfg.struct_size = sizeof(cfg);
+  cfg.checkpoint = checkpoint.c_str();
+  cfg.args = args;
+  cfg.n_args = std::size(args);
+  std::vector<std::string> lines;
+  crucible_serve_t* srv = nullptr;
+  int32_t rc = -1;
+  CHECK(p.serve_start(&cfg, &CollectLine, &lines, &srv, &rc) == CRUCIBLE_OK);
+  if (!srv) return;
+  auto command = [&](const std::string& cmd) {
+    lines.clear();
+    CHECK(p.serve_command(srv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
+    CHECK(!lines.empty() && lines.back().find(R"("event":"batch_end")") != std::string::npos);
+  };
+  auto open = [&](int id, const std::string& ids, int cached) {
+    command(R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[)" + ids +
+            R"(],"max_tokens":1,"stop_ids":[]}})");
+    CHECK(lines.size() == 2 && lines[0].find(R"("event":"opened")") != std::string::npos &&
+          lines[0].find(R"("cached_tokens":)" + std::to_string(cached)) != std::string::npos);
+  };
+  auto prefill = [&](int id, int cursor, bool final) {
+    command(R"({"op":"prefill","request_id":)" + std::to_string(id) + "}");
+    CHECK(!lines.empty() && lines.back().find(R"("cursor":)" + std::to_string(cursor) + ",") != std::string::npos);
+    if (final) {
+      CHECK(lines.size() == 3 && lines[0].find(R"("event":"token")") != std::string::npos &&
+            lines[0].find(R"("request_id":)" + std::to_string(id)) != std::string::npos &&
+            lines[1].find(R"("event":"done")") != std::string::npos);
+    } else {
+      CHECK(lines.size() == 1);
+    }
+  };
+
+  open(1, "3,5", 0);
+  prefill(1, 2, true);
+  open(2, "3,5,18", 2);
+  const std::string prompt = "3,5,7,9,4,8,6,1,6";
+  // Cancel at every incomplete boundary. Only the original two rows may be restored on retry.
+  for (int stop : {4, 6, 8}) {
+    open(1, prompt, 2);
+    for (int pos = 4; pos <= stop; pos += 2) prefill(1, pos, false);
+    command(R"({"op":"close","request_id":1})");
+    CHECK(lines.size() == 1);
+  }
+  open(1, prompt, 2);
+  prefill(1, 4, false);
+  command(R"({"op":"step","request_ids":[1]})");
+  CHECK(lines.size() == 2 && lines[0].find("not prefilled") != std::string::npos);
+  prefill(2, 3, true);
+  prefill(1, 6, false);
+  prefill(1, 8, false);
+  prefill(1, 9, true);
+  open(1, prompt + ",10", 9);
+  prefill(1, 10, true);
+  CHECK(p.serve_stop(srv, &rc) == CRUCIBLE_OK && rc == 0);
+}
+
 static std::vector<int> RunMixedBatch(const crucible_plugin_v1_t& p, const fs::path& dir, Experts format) {
   WriteSyntheticTinyCheckpoint(dir, format);
   WriteSyntheticTinyMtpSidecar(dir);
@@ -62,6 +122,8 @@ static std::vector<int> RunMixedBatch(const crucible_plugin_v1_t& p, const fs::p
            R"({"op":"open","request_id":1,"request":{"ids":[3,5,7],"max_tokens":2,"stop_ids":[]}})",
            R"({"op":"open","request_id":2,"request":{"ids":[1,4,6,9,2],"max_tokens":3,"spec":1,"stop_ids":[]}})",
            R"({"op":"prefill","request_id":2})", R"({"op":"prefill","request_id":1})",
+           R"({"op":"prefill","request_id":2})", R"({"op":"prefill","request_id":1})",
+           R"({"op":"prefill","request_id":2})",
            R"({"op":"verify_step","request_ids":[2,1]})", R"({"op":"shutdown"})"}) {
     CHECK(p.serve_command(srv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
   }
@@ -99,11 +161,17 @@ static std::pair<int, std::vector<int>> ServeTwoTurns(const crucible_plugin_v1_t
     reply.clear();
     const std::string rid = std::string("\"request_id\":") + id;
     const std::string step = std::string(R"({"op":"step","request_ids":[)") + id + "]}";
-    for (const std::string& cmd :
-         {R"({"op":"open",)" + rid + R"(,"request":{"ids":[)" + prompt + R"(],"max_tokens":3,"stop_ids":[]}})",
-          R"({"op":"prefill",)" + rid + "}", step, step}) {
+    auto send = [&](const std::string& cmd) {
       CHECK(p.serve_command(srv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
+    };
+    send(R"({"op":"open",)" + rid + R"(,"request":{"ids":[)" + prompt + R"(],"max_tokens":3,"stop_ids":[]}})");
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const size_t before = lines.size();
+      send(R"({"op":"prefill",)" + rid + "}");
+      if (lines.size() > before + 1) break;
     }
+    send(step);
+    send(step);
     for (const auto& line : lines) {
       CHECK(line.find("\"event\":\"error\"") == std::string::npos);
       const size_t opened = line.find("\"cached_tokens\":");
@@ -256,6 +324,7 @@ int main(int argc, char** argv) {
   const fs::path tiny_dir = tmp / "inkling2_tiny";
   WriteSyntheticTinyCheckpoint(tiny_dir);
   const std::string tiny_s = tiny_dir.string();
+  TestPrefillScheduling(p, tiny_s);
   TestServeCacheFlag(p, tiny_s);
 
   // H2 + M2 regressions: negative --ctx, trailing garbage, missing flag value, and --streams > 8 fail closed.
