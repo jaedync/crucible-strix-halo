@@ -583,9 +583,11 @@ impl Replay {
         1
     }
 
-    /// Make the choice of Batch::schedule the choice of the trace: only times decide between the legal commands.
+    /// Make the choice of Batch::schedule the choice of the trace: only times and the turn of the
+    /// prompt decide between the legal commands.
     fn steer(&mut self, prefill: Option<u64>) {
         let now = self.batch.mono();
+        self.batch.prompt_waited = false;
         for (id, entry) in &mut self.batch.active {
             entry.capped_at = None;
             entry.last_step = entry.ready.then_some(if prefill.is_some() { now } else { now - 1000.0 });

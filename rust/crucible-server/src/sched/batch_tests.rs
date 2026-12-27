@@ -2,7 +2,7 @@
 //! server/tests/test_batch_backend.py, test_batch_scheduler.py, test_sched_l2.py, test_spec_span_server.py and
 //! test_ready_model.py). Each test names the Python test that it mirrors.
 use super::backend::{batch_submit_for_test, build_job, EngineConfig, Shared, SubmitOptions, MAX_KV_POOL_RELEASES};
-use super::batch::{Batch, LiveRequest, StageReply, SPEC_SPAN_MAX, STAGE_MIN_TOKENS};
+use super::batch::{as_id, Batch, LiveRequest, StageReply, SPEC_SPAN_MAX, STAGE_MIN_TOKENS};
 use super::batch_backend::{plan, BatchOptions, ReadyCheck};
 use super::error::SchedError;
 use super::job::SchedJob;
@@ -1595,6 +1595,36 @@ proptest::proptest! {
             proptest::prop_assert!(commands.windows(5).all(|w| w.iter().any(|op| op == decode)), "{:?}", ops);
         }
     }
+}
+
+/// The clients of two decoders read slowly and in turns, so each round has the decoder that the last one left out. Its old
+/// clock must not take the turn of the prompt.
+#[test]
+fn decoders_that_take_turns_yield_to_pending_prefill() {
+    let mut s = pending_prefill_with_decoders(2);
+    s.batch.prefill_rows = Some(32);
+    let clock = s.clock.clone();
+    s.link.respond(move |cmd| {
+        let op = cmd.get("op").and_then(Value::as_str).unwrap();
+        if op == "prefill" {
+            return vec![batch_end(op)];
+        }
+        clock.advance(0.370);
+        let ids = cmd.get("request_ids").and_then(Value::as_list).unwrap().iter().filter_map(|id| as_id(Some(id)));
+        ids.map(|id| token(id, id, 6)).chain([batch_end(op)]).collect()
+    });
+    s.clock.advance(0.3);
+    let clients = [2, 3].map(|id| s.batch.active[&id].job.clone());
+    for turn in 0..8 {
+        while clients[turn % 2].events.get_nowait().is_some() {}
+        let full = &clients[(turn + 1) % 2].events;
+        while full.qsize() + 3 <= full.maxsize() {
+            assert!(full.put_nowait(v(r#"{"event": "token"}"#)).is_ok());
+        }
+        assert!(s.batch.schedule().unwrap());
+    }
+    let ops = s.link.ops();
+    assert!(ops[1..].windows(2).all(|w| w.iter().any(|op| op == "prefill")), "{ops:?}");
 }
 
 #[test]
