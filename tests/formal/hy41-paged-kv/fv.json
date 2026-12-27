@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "cdc765a",
+  "syncCommit": "b7698da",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -11,6 +11,12 @@
     "privatePartialTail",
     "noUnwrittenCanonicalPage",
     "checkpointSoundness",
+    "budgetIsShared",
+    "cheapestCheckpointLeaves",
+    "keptCheckpointsStay",
+    "resumeCountsAsUse",
+    "storedLinksLive",
+    "ranksFollowTexts",
     "spillAndRetiringSound",
     "treeAndEvictionSound",
     "lifoPauseOrderValid"
@@ -29,8 +35,12 @@
       "what": "SlotMappedStorage, PagedKvCoordinator (EnsureCapacityForStep, CommitDecodeTokens, AtCeiling, AdmitAndBind, OpenRollback, PauseSequence, ReleaseSequence)"
     },
     {
+      "path": "engine/runtime/host_checkpoint_store.h",
+      "what": "HostCheckpointStore (StoreGrid, EvictFor, Rank, LinkToNearest, LinkWithoutPages, MeasureEnds, EvictForOffGrid, InsertOffGrid, EraseGrid, EraseOffGrid, PassLinkOn, TouchGrid, TouchOffGrid, PruneOrphans)"
+    },
+    {
       "path": "engine/runtime/kv_segment_controller.h",
-      "what": "HostCheckpointStore (StoreGrid, EvictFor, PruneOrphans), KvSegmentController (ExpandIfLow, ShrinkTailSegmentNow, TryFinalizeRetiringSegment, RestoreSpilledPages)"
+      "what": "KvSegmentController (ExpandIfLow, ShrinkTailSegmentNow, TryFinalizeRetiringSegment, RestoreSpilledPages)"
     },
     {
       "path": "engine/runtime/kv_page_pool.h",
@@ -97,9 +107,34 @@
     },
     {
       "name": "ckpt-cap",
-      "why": "Tight HostCheckpointStore budget with mixed grid and off-grid captures, refresh, protected_off reload, and orphan pruning.",
+      "why": "A store with room for two or three checkpoints, or only for the floor of two tails: grid and tail captures of two tenants, payloads and a match that must stay, an optional payload that the store refuses, and the prune of tails.",
       "replace": [
         { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"ckpt-cap\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "ckpt-cost",
+      "why": "Two texts share their first block, and each has checkpoints at 64, 66, 128 and 130 tokens. The store has room for four grid payloads or two tails. The checkpoint that costs least leaves.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"ckpt-cost\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "ckpt-disk",
+      "why": "The same texts, and the pages can go to the disk and come back. A tail whose page is on the disk keeps its link, its cost and its place in the order.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"ckpt-disk\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "ckpt-disk-tail",
+      "why": "One text with checkpoints at 64, 66, 128 and 130 tokens, and the disk. A matched tail stays while the store loads a longer payload from the disk.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"ckpt-disk\"" },
+        { "from": "pure val ONE_TEXT = false", "to": "pure val ONE_TEXT = true" }
       ],
       "expect": "pass"
     },
@@ -150,9 +185,45 @@
       "expect": { "violates": "pageConservation" }
     },
     {
+      "name": "defect-375-split-lru",
+      "base": "ckpt-cost",
+      "why": "Issue #375 before #491: the kind that held more than half of the budget gave way first, and in it the oldest use. A checkpoint that costs more than another one leaves.",
+      "replace": [
+        { "from": "pure val FIX_COST_RANKED = true", "to": "pure val FIX_COST_RANKED = false" }
+      ],
+      "expect": { "violates": "cheapestCheckpointLeaves" }
+    },
+    {
+      "name": "defect-no-link-pass",
+      "base": "ckpt-disk",
+      "why": "The store without PassLinkOn: a link names a checkpoint that left.",
+      "replace": [
+        { "from": "pure val FIX_PASS_LINK = true", "to": "pure val FIX_PASS_LINK = false" }
+      ],
+      "expect": { "violates": "storedLinksLive" }
+    },
+    {
+      "name": "defect-no-disk-link",
+      "base": "ckpt-disk",
+      "why": "The high finding in the review of #491: with a state folder, a tail whose page is on the disk had no link, and counted all its tokens as saved.",
+      "replace": [
+        { "from": "pure val FIX_DISK_LINK = true", "to": "pure val FIX_DISK_LINK = false" }
+      ],
+      "expect": { "violates": "ranksFollowTexts" }
+    },
+    {
+      "name": "defect-no-disk-link-eviction",
+      "base": "ckpt-disk",
+      "why": "The harm of the same finding: the store then drops a checkpoint that costs more than another one.",
+      "replace": [
+        { "from": "pure val FIX_DISK_LINK = true", "to": "pure val FIX_DISK_LINK = false" }
+      ],
+      "expect": { "violates": "cheapestCheckpointLeaves" }
+    },
+    {
       "name": "mutant-drop-tenant-check",
       "base": "core",
-      "mirrors": "kv_page_pool.h:222 and hy4flash_paged_kv.h:442 omit tenant from block lookup key",
+      "mirrors": "kv_page_pool.h:222 and hy4flash_paged_kv.h:446 omit tenant from block lookup key",
       "replace": [
         { "from": "if (n.alive and n.key == key and n.parent == parentId) nid else -1", "to": "if (n.alive and n.key.depth == key.depth and n.key.tag == key.tag and n.key.imgTag == key.imgTag and n.parent == parentId) nid else -1" }
       ],
@@ -161,7 +232,7 @@
     {
       "name": "mutant-drop-policy-in-tenant",
       "base": "core",
-      "mirrors": "hy4flash_paged_kv.h:443 omits policy string from PolicyTenant hash",
+      "mirrors": "hy4flash_paged_kv.h:447 omits policy string from PolicyTenant hash",
       "replace": [
         { "from": "baseTenant * 4 + policy * 2 + (if (exactMode) 1 else 0)", "to": "baseTenant * 4 + (if (exactMode) 1 else 0)" }
       ],
@@ -170,7 +241,7 @@
     {
       "name": "mutant-drop-alloc-seg-sync",
       "base": "faults",
-      "mirrors": "kv_segment_controller.h:395 expands pool without allocating storage segment",
+      "mirrors": "kv_segment_controller.h:219 expands pool without allocating storage segment",
       "replace": [
         { "from": "storageSegs: s.storageSegs.union(Set(newSeg)),", "to": "storageSegs: s.storageSegs," }
       ],
@@ -188,7 +259,7 @@
     {
       "name": "mutant-shrink-skip-rebind",
       "base": "faults",
-      "mirrors": "kv_segment_controller.h:460 omits RebindSequences after active page relocation",
+      "mirrors": "kv_segment_controller.h:284 omits RebindSequences after active page relocation",
       "replace": [
         { "from": "val br = bindSlotPages(ba.st, slIdx, ba.st.slots.get(slIdx).pageIds, injectBindFail)", "to": "val br = { st: ba.st, threw: false }" }
       ],
@@ -206,7 +277,7 @@
     {
       "name": "mutant-decode-skip-make-tail-private",
       "base": "core",
-      "mirrors": "hy4flash_paged_kv.h:378 skips MakeTailPrivate before decode writes a forked partial tail",
+      "mirrors": "hy4flash_paged_kv.h:382 skips MakeTailPrivate before decode writes a forked partial tail",
       "replace": [
         { "from": "if (tailShared) {\n            val allocCow = allocateUrgentPages(capRes.st, 1)", "to": "if (false and tailShared) {\n            val allocCow = allocateUrgentPages(capRes.st, 1)" }
       ],
@@ -224,7 +295,7 @@
     {
       "name": "mutant-drop-image-safe-guard",
       "base": "spill-reload",
-      "mirrors": "hy4flash_paged_kv.h:398 omits !prefix.Safe(n) in CaptureCheckpoint",
+      "mirrors": "hy4flash_paged_kv.h:402 omits !prefix.Safe(n) in CaptureCheckpoint",
       "replace": [
         { "from": "if (exactBlocked or not(safePos) or not(histOk) or not(parentCanonical))", "to": "if (exactBlocked or not(histOk) or not(parentCanonical))" }
       ],
@@ -233,16 +304,208 @@
     {
       "name": "mutant-drop-ckpt-budget-evict",
       "base": "ckpt-cap",
-      "mirrors": "kv_segment_controller.h:179 omits EvictFor in HostCheckpointStore::StoreGrid",
+      "mirrors": "host_checkpoint_store.h:139 omits EvictFor in StoreGrid",
       "replace": [
-        { "from": "val s1 = evictFor(s0, GRID_BYTES, budget, true, protectedTailId)", "to": "val s1 = s0" }
+        { "from": "val s1 = evictFor(s0, GRID_BYTES, budget, inc, pinned, protectedUid)", "to": "val s1 = s0" }
       ],
       "expect": { "violates": "checkpointSoundness" }
     },
     {
+      "name": "mutant-tail-skips-evict",
+      "base": "ckpt-cap",
+      "mirrors": "hy4flash_paged_kv.h:470 omits EvictForOffGrid before InsertOffGrid",
+      "replace": [
+        { "from": "val s1 = evictFor(s, entry.charge, budget, inc, Set(), 0)", "to": "val s1 = s" }
+      ],
+      "expect": { "violates": "checkpointSoundness" }
+    },
+    {
+      "name": "mutant-optional-over-budget",
+      "base": "ckpt-cap",
+      "mirrors": "host_checkpoint_store.h:140 stores an optional payload that does not fit",
+      "replace": [
+        { "from": "if (optional and storeTotalBytes(s1) + GRID_BYTES > budget)", "to": "if (false and storeTotalBytes(s1) + GRID_BYTES > budget)" }
+      ],
+      "expect": { "violates": "budgetIsShared" }
+    },
+    {
+      "name": "mutant-half-budget",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:186 gives a save only half of the budget",
+      "replace": [
+        { "from": "if (storeTotalBytes(s) + bytes <= budget) s", "to": "if (storeTotalBytes(s) + bytes <= budget / 2) s" }
+      ],
+      "expect": { "violates": "budgetIsShared" }
+    },
+    {
+      "name": "mutant-grid-floor",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:137 without the room for four grid payloads",
+      "replace": [
+        { "from": "val budget = maxInt(s.cacheBudget, GRID_BUDGET_FLOOR)", "to": "val budget = s.cacheBudget" }
+      ],
+      "expect": { "violates": "budgetIsShared" }
+    },
+    {
+      "name": "mutant-tail-floor",
+      "base": "ckpt-cap",
+      "mirrors": "host_checkpoint_store.h:160 without the room for two tails",
+      "replace": [
+        { "from": "val budget = maxInt(s.cacheBudget, 2 * entry.charge)", "to": "val budget = maxInt(s.cacheBudget, entry.charge)" }
+      ],
+      "expect": { "violates": "budgetIsShared" }
+    },
+    {
+      "name": "mutant-pinned-ignored",
+      "base": "ckpt-cap",
+      "mirrors": "host_checkpoint_store.h:191 ignores the pinned IDs",
+      "replace": [
+        { "from": "val keeps = pinned.contains(u) or u == protectedUid", "to": "val keeps = u == protectedUid" }
+      ],
+      "expect": { "violates": "keptCheckpointsStay" }
+    },
+    {
+      "name": "mutant-protected-ignored",
+      "base": "ckpt-cap",
+      "mirrors": "host_checkpoint_store.h:190 ignores protected_off",
+      "replace": [
+        { "from": "val keeps = pinned.contains(u) or u == protectedUid", "to": "val keeps = pinned.contains(u)" }
+      ],
+      "expect": { "violates": "keptCheckpointsStay" }
+    },
+    {
+      "name": "mutant-reload-drops-tail",
+      "base": "ckpt-disk-tail",
+      "mirrors": "hy4flash_paged_kv.h:509-510 loads a payload from the disk without the protection of the matched tail",
+      "replace": [
+        { "from": "true, Set(), if (acc.tailId > 0) tailUid(acc.tailId) else 0)", "to": "true, Set(), 0)" }
+      ],
+      "expect": { "violates": "keptCheckpointsStay" }
+    },
+    {
+      "name": "mutant-tie-newest",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:194 the newest use leaves when the costs are equal",
+      "replace": [
+        { "from": "else if (best == 0 or costLess(ranked, u, best)) u", "to": "else if (best == 0 or not(costLess(ranked, best, u))) u" }
+      ],
+      "expect": { "violates": "cheapestCheckpointLeaves" }
+    },
+    {
+      "name": "mutant-cost-ignores-age",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:236 without the saves since the last use",
+      "replace": [
+        { "from": "(HALF_COST_TOKENS + cb.toEnd) * (cb.age + 2) * cb.bytes", "to": "(HALF_COST_TOKENS + cb.toEnd) * cb.bytes" },
+        { "from": "(HALF_COST_TOKENS + ca.toEnd) * (ca.age + 2) * ca.bytes", "to": "(HALF_COST_TOKENS + ca.toEnd) * ca.bytes" }
+      ],
+      "expect": { "violates": "cheapestCheckpointLeaves" }
+    },
+    {
+      "name": "mutant-cost-ignores-bytes",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:236 without the bytes",
+      "replace": [
+        { "from": "(cb.age + 2) * cb.bytes", "to": "(cb.age + 2)" },
+        { "from": "(ca.age + 2) * ca.bytes", "to": "(ca.age + 2)" }
+      ],
+      "expect": { "violates": "cheapestCheckpointLeaves" }
+    },
+    {
+      "name": "mutant-cost-ignores-end",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:235 without to_end",
+      "replace": [
+        { "from": "(HALF_COST_TOKENS + cb.toEnd)", "to": "HALF_COST_TOKENS" },
+        { "from": "(HALF_COST_TOKENS + ca.toEnd)", "to": "HALF_COST_TOKENS" }
+      ],
+      "expect": { "violates": "cheapestCheckpointLeaves" }
+    },
+    {
+      "name": "mutant-cost-ignores-link",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:234 counts all tokens of a checkpoint as saved",
+      "replace": [
+        { "from": "c.at.tokens - (if (c.before == 0) 0 else ranked.get(c.before).at.tokens)", "to": "c.at.tokens" }
+      ],
+      "expect": { "violates": "cheapestCheckpointLeaves" }
+    },
+    {
+      "name": "mutant-rank-without-incoming",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:187 ranks without the incoming checkpoint",
+      "replace": [
+        { "from": "val ranked = rankCkpts(s, inc.text.uid, inc.place)", "to": "val ranked = rankCkpts(s, 0, NO_PLACE)" }
+      ],
+      "expect": { "violates": "cheapestCheckpointLeaves" }
+    },
+    {
+      "name": "mutant-link-own-page-only",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:335-346 without the walk to the root",
+      "replace": [
+        { "from": "if (acc.found != 0 or s.nodes.get(acc.page).parent < 0) acc", "to": "if (true) acc" }
+      ],
+      "expect": { "violates": "ranksFollowTexts" }
+    },
+    {
+      "name": "mutant-link-farthest",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:322 takes the first checkpoint in a page",
+      "replace": [
+        { "from": "else if (last != 0 and len <= ranked.get(last).at.tokens % PAGE_TOKENS) last", "to": "else if (last != 0 and len >= ranked.get(last).at.tokens % PAGE_TOKENS) last" }
+      ],
+      "expect": { "violates": "ranksFollowTexts" }
+    },
+    {
+      "name": "mutant-fork-is-no-end",
+      "base": "ckpt-cost",
+      "mirrors": "host_checkpoint_store.h:371-372 a checkpoint that two texts continue counts as an early part of one",
+      "replace": [
+        { "from": "continuedBy(ranked, u) != 1", "to": "continuedBy(ranked, u) == 0" }
+      ],
+      "expect": { "violates": "ranksFollowTexts" }
+    },
+    {
+      "name": "mutant-touch-grid-dropped",
+      "base": "core",
+      "mirrors": "hy4flash_paged_kv.h:527 omits TouchGrid after a resume",
+      "replace": [
+        { "from": "if (s.gridCkpts.keys().contains(cid)) {\n      ...s,\n      gridCkpts: s.gridCkpts.set(cid, { ...s.gridCkpts.get(cid), age: 0 }),", "to": "if (false and s.gridCkpts.keys().contains(cid)) {\n      ...s,\n      gridCkpts: s.gridCkpts.set(cid, { ...s.gridCkpts.get(cid), age: 0 })," }
+      ],
+      "expect": { "violates": "resumeCountsAsUse" }
+    },
+    {
+      "name": "mutant-touch-tail-dropped",
+      "base": "ckpt-cost",
+      "mirrors": "hy4flash_paged_kv.h:521 omits TouchOffGrid after a resume",
+      "replace": [
+        { "from": "val sTouchT = touchTailCkpt(sBound, te.id)", "to": "val sTouchT = sBound" }
+      ],
+      "expect": { "violates": "resumeCountsAsUse" }
+    },
+    {
+      "name": "mutant-save-keeps-old-links",
+      "base": "ckpt-disk",
+      "mirrors": "host_checkpoint_store.h:262 does not store the new link of an older tail at a save",
+      "replace": [
+        { "from": "val linked = { ...e, before: c.before, late: late }", "to": "val linked = { ...e, before: if (tailUid(e.id) == uid) c.before else e.before, late: late }" }
+      ],
+      "expect": { "violates": "ranksFollowTexts" }
+    },
+    {
+      "name": "mutant-disk-link-drops-chain",
+      "base": "ckpt-disk",
+      "mirrors": "host_checkpoint_store.h:267 sets the link to none in place of the one before",
+      "replace": [
+        { "from": "if (FIX_PASS_LINK and e.before == gone) before else e.before", "to": "if (FIX_PASS_LINK and e.before == gone) 0 else e.before" }
+      ],
+      "expect": { "violates": "ranksFollowTexts" }
+    },
+    {
       "name": "mutant-spill-read-fail-leaks-page",
       "base": "faults",
-      "mirrors": "kv_spill_policy.h:119 omits pool.CompleteSpill(page_id, false) when ExtractKvPage throws",
+      "mirrors": "kv_spill_policy.h:121 omits pool.CompleteSpill(page_id, false) when ExtractKvPage throws",
       "replace": [
         { "from": "val sBack = transitionToFree(sCount, ev.pid)", "to": "val sBack = sCount" }
       ],
@@ -251,7 +514,7 @@
     {
       "name": "mutant-drop-child-detach",
       "base": "spill-reload",
-      "mirrors": "kv_page_pool.h:1285 omits parent.children removal in DetachColdLeafNode",
+      "mirrors": "kv_page_pool.h:1288 omits parent.children removal in DetachColdLeafNode",
       "replace": [
         { "from": "children: pn.children.exclude(Set(nid))", "to": "children: pn.children" }
       ],
@@ -260,7 +523,7 @@
     {
       "name": "mutant-lifo-pick-oldest",
       "base": "lifo-cap",
-      "mirrors": "kv_page_pool.h:846 NewestActiveSequence picks oldest admit_order instead of newest",
+      "mirrors": "kv_page_pool.h:849 NewestActiveSequence picks oldest admit_order instead of newest",
       "replace": [
         { "from": "else if (best < 0 or s.slots.get(i).admitOrder > s.slots.get(best).admitOrder) i", "to": "else if (best < 0 or s.slots.get(i).admitOrder < s.slots.get(best).admitOrder) i" }
       ],
@@ -277,20 +540,20 @@
     },
     {
       "name": "traces-base",
-      "why": "Joint configuration with witness tracking enabled for generating 150 random + 15 witness conformance traces.",
+      "why": "The joint configuration that makes the conformance traces, with exact byte counts and three budgets.",
       "replace": [
-        { "from": "pure val MAX_OPENS_OVR = 0", "to": "pure val MAX_OPENS_OVR = 5" },
+        { "from": "pure val MAX_OPENS_OVR = 0", "to": "pure val MAX_OPENS_OVR = 8" },
         { "from": "pure val MAX_DECODE_OVR = 0", "to": "pure val MAX_DECODE_OVR = 4" },
         { "from": "pure val TRACK_WITNESSES = false", "to": "pure val TRACK_WITNESSES = true" }
       ],
-      "expect": { "violates": "witnessRestoredGrid" }
+      "expect": { "violates": "witnessCapturedTail" }
     }
   ],
   "traces": {
     "check": "traces-base",
     "out": "traces.itf.jsonl.gz",
-    "n": 150,
-    "steps": 35,
+    "n": 200,
+    "steps": 50,
     "seed": "0x4148",
     "witnesses": [
       "witnessRestoredGrid",
@@ -307,7 +570,15 @@
       "witnessCorruptKvp",
       "witnessCorruptGdp",
       "witnessShrinkReloc",
-      "witnessLifoPaused"
+      "witnessLifoPaused",
+      "witnessEvictAgainstSplitLru",
+      "witnessEvictTailByCost",
+      "witnessEvictReadsDiskLink",
+      "witnessEvictKeepsFork",
+      "witnessEvictSkipsKept",
+      "witnessSaveBeforeStored",
+      "witnessPassLinkOn",
+      "witnessOptionalStored"
     ]
   }
 }

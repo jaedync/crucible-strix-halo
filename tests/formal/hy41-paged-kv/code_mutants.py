@@ -19,6 +19,8 @@ from pathlib import Path
 from replay import FLAGS, HERE, REPO, build, run
 
 HOST_TEST = 'tests/hy4flash/test_hy4flash_paged_kv.cc'
+HOST_TEST_HEADER = 'tests/spill_test_helpers.h'
+STORE = 'runtime/host_checkpoint_store.h'
 
 # name: (program, path under engine/, exact single-occurrence old text, replacement text)
 MUTANTS = {
@@ -106,6 +108,18 @@ MUTANTS = {
         'device_.CopyPageRows(copy->dst_page_id, copy->src_page_id, int(copy->partial_len));',
         '(void)copy;',
     ),
+    'hy4-refresh-not-upgraded': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        '    if (refresh && SpillStore()) checkpoints_.Upgraded().insert(id);\n',
+        '',
+    ),
+    'hy4-reload-drops-tail': (
+        'conformance',
+        'ffi/hy4flash_paged_kv.h',
+        'const auto* keep = best.tail ? &**best.tail : nullptr;',
+        'const typename std::remove_reference_t<decltype(entries)>::value_type* keep = nullptr;',
+    ),
     'coord-admit-drop-match-check': (
         'conformance',
         'runtime/paged_kv_coordinator.h',
@@ -172,9 +186,243 @@ MUTANTS = {
     ),
     'seg-storegrid-skip-evict': (
         'conformance',
-        'runtime/kv_segment_controller.h',
-        '    EvictFor(grid_entry_bytes_, budget, /*prefer_evict_off_grid=*/true, pinned, protected_off);',
+        STORE,
+        '    EvictFor(grid_entry_bytes_, budget, place, pinned, protected_off);',
         '    (void)pinned; (void)protected_off;',
+    ),
+    'store-tail-skip-evict': (
+        'conformance',
+        STORE,
+        'EvictFor(charge, std::max(cache_budget_bytes_, 2 * charge), PlaceAfter(last_full_key, ids));',
+        '(void)charge; (void)last_full_key; (void)ids;',
+    ),
+    'store-half-budget': (
+        'conformance',
+        STORE,
+        'while (TotalBytes() + bytes > budget) {',
+        'while (TotalBytes() + bytes > budget / 2) {',
+    ),
+    'store-grid-floor': (
+        'conformance',
+        STORE,
+        'std::max<size_t>(cache_budget_bytes_, 4 * grid_entry_bytes_)',
+        'std::max<size_t>(cache_budget_bytes_, grid_entry_bytes_)',
+    ),
+    'store-tail-floor': (
+        'conformance',
+        STORE,
+        'std::max(cache_budget_bytes_, 2 * charge)',
+        'std::max(cache_budget_bytes_, charge)',
+    ),
+    'store-optional-over-budget': (
+        'conformance',
+        STORE,
+        '    if (optional && TotalBytes() + grid_entry_bytes_ > budget) return false;\n',
+        '    (void)optional;\n',
+    ),
+    'store-pinned-ignored': (
+        'conformance',
+        STORE,
+        '!c.grid_id || std::find(pinned.begin(), pinned.end(), c.grid_id) != pinned.end();',
+        '!c.grid_id;',
+    ),
+    'store-protected-ignored': (
+        'conformance',
+        STORE,
+        '&**c.off_grid == protected_off',
+        '&**c.off_grid == protected_off && false',
+    ),
+    'store-evicts-oldest-use': (
+        'conformance',
+        STORE,
+        'const bool cheaper = !victim || c.cost < victim->cost ||\n'
+        '                             (c.cost == victim->cost && c.use.order < victim->use.order);',
+        'const bool cheaper = !victim || c.use.order < victim->use.order;',
+    ),
+    # The victim before #491: the kind over its half of the budget first, and in it the oldest use.
+    'store-split-lru': (
+        'conformance',
+        STORE,
+        'const bool cheaper = !victim || c.cost < victim->cost ||\n'
+        '                             (c.cost == victim->cost && c.use.order < victim->use.order);',
+        'const bool grid_first = incoming.suffix.empty() ? off_grid_bytes_ <= budget / 2\n'
+        '                                                : grid_.size() * grid_entry_bytes_ > budget / 2;\n'
+        '        const auto first = [&](const Ranked& r) { return !r.off_grid == grid_first; };\n'
+        '        const bool cheaper = !victim || (first(c) != first(*victim) ? first(c) : c.use.order < victim->use.order);',
+    ),
+    'store-tie-newest': (
+        'conformance',
+        STORE,
+        'c.use.order < victim->use.order',
+        'c.use.order > victim->use.order',
+    ),
+    'store-cost-ignores-age': (
+        'conformance',
+        STORE,
+        'double(saves_ + 2 - c.use.save) / double(std::max<size_t>(1, c.bytes))',
+        'double(std::max<size_t>(1, c.bytes))',
+    ),
+    'store-cost-ignores-bytes': (
+        'conformance',
+        STORE,
+        'double(saves_ + 2 - c.use.save) / double(std::max<size_t>(1, c.bytes))',
+        'double(saves_ + 2 - c.use.save)',
+    ),
+    'store-cost-ignores-end': (
+        'conformance',
+        STORE,
+        'double(kHalfCostTokens + c.to_end)',
+        'double(kHalfCostTokens)',
+    ),
+    'store-cost-ignores-link': (
+        'conformance',
+        STORE,
+        'c.at.tokens - (c.before == kNone ? 0 : all[c.before].at.tokens)',
+        'c.at.tokens',
+    ),
+    'store-rank-without-incoming': (
+        'conformance',
+        STORE,
+        '      const auto ranked = Rank(incoming);',
+        '      const auto ranked = Rank();',
+    ),
+    'store-tail-place-dropped': (
+        'conformance',
+        STORE,
+        'EvictFor(charge, std::max(cache_budget_bytes_, 2 * charge), PlaceAfter(last_full_key, ids));',
+        '(void)last_full_key; (void)ids;\n    EvictFor(charge, std::max(cache_budget_bytes_, 2 * charge), CheckpointPlace{});',
+    ),
+    'store-grid-place-dropped': (
+        'conformance',
+        STORE,
+        'EvictFor(grid_entry_bytes_, budget, place, pinned, protected_off);',
+        'EvictFor(grid_entry_bytes_, budget, CheckpointPlace{}, pinned, protected_off);',
+    ),
+    'store-half-cost-1024': (
+        'conformance',
+        STORE,
+        'kHalfCostTokens = 2048;',
+        'kHalfCostTokens = 1024;',
+    ),
+    'store-half-cost-4096': (
+        'conformance',
+        STORE,
+        'kHalfCostTokens = 2048;',
+        'kHalfCostTokens = 4096;',
+    ),
+    'store-age-offset': (
+        'conformance',
+        STORE,
+        'double(saves_ + 2 - c.use.save)',
+        'double(saves_ + 3 - c.use.save)',
+    ),
+    'store-erase-keeps-upgraded': (
+        'conformance',
+        STORE,
+        '    upgraded_.erase(cid);\n',
+        '',
+    ),
+    'store-touch-grid-dropped': (
+        'conformance',
+        STORE,
+        'it != grid_.end()) it->second.record.use = {saves_, ++uses_};',
+        'it != grid_.end()) (void)it;',
+    ),
+    'store-touch-tail-dropped': (
+        'conformance',
+        STORE,
+        '    it->record.use = {saves_, ++uses_};\n',
+        '',
+    ),
+    'store-new-record-no-link': (
+        'conformance',
+        STORE,
+        '      record.before = ranked[ranked.back().before].id;',
+        '      record.before = 0;',
+    ),
+    'store-save-keeps-old-links': (
+        'conformance',
+        STORE,
+        '      if (c.record && c.at.tokens) c.record->before = c.before == kNone ? 0 : ranked[c.before].id;',
+        '      (void)c;',
+    ),
+    'store-pass-link-drops-chain': (
+        'conformance',
+        STORE,
+        'if (record.before == gone.id) record.before = gone.before;',
+        'if (record.before == gone.id) record.before = 0;',
+    ),
+    'store-pass-link-skips-grid': (
+        'conformance',
+        STORE,
+        '    for (auto& [cid, entry] : grid_) relink(entry.record);\n',
+        '',
+    ),
+    'store-pass-link-skips-tails': (
+        'conformance',
+        STORE,
+        '    for (auto& entry : off_grid_) relink(entry.record);\n',
+        '',
+    ),
+    'store-prune-keeps-link': (
+        'conformance',
+        STORE,
+        '[this](const OffGridEntry& gone) { PassLinkOn(gone.record); }',
+        '[](const OffGridEntry&) {}',
+    ),
+    'store-replaced-payload-keeps-place': (
+        'conformance',
+        STORE,
+        'const bool replaced = incoming.node == node && incoming.suffix.empty();',
+        'const bool replaced = false && incoming.node == node;',
+    ),
+    'store-superseded-payload-keeps-place': (
+        'conformance',
+        STORE,
+        'if (!meta || meta->checkpoint_id != cid || replaced) return {};',
+        '(void)cid;\n    if (!meta || replaced) return {};',
+    ),
+    'store-link-own-page-only': (
+        'conformance',
+        STORE,
+        'for (uint32_t page = c.at.node, up; c.before == kNone; page = up) {',
+        'for (uint32_t page = c.at.node, up; false; page = up) {',
+    ),
+    'store-link-first-in-page': (
+        'conformance',
+        STORE,
+        'suffix.size() <= all[last].at.suffix.size()',
+        'suffix.size() >= all[last].at.suffix.size()',
+    ),
+    'store-link-ignores-tokens': (
+        'conformance',
+        STORE,
+        'if (std::equal(suffix.begin(), suffix.end(), text.begin())) last = i;',
+        '(void)text;\n        last = i;',
+    ),
+    'store-disk-link-dropped': (
+        'conformance',
+        STORE,
+        '    LinkWithoutPages(all);\n',
+        '',
+    ),
+    'store-disk-link-stops-at-gone': (
+        'conformance',
+        STORE,
+        '      while (before != index.end() && !all[before->second].at.tokens) before = index.find(all[before->second].record->before);',
+        '      if (before != index.end() && !all[before->second].at.tokens) before = index.end();',
+    ),
+    'store-fork-is-no-end': (
+        'conformance',
+        STORE,
+        '      if (end.continued == 1) continue;',
+        '      if (end.continued) continue;',
+    ),
+    'store-end-walk-passes-fork': (
+        'conformance',
+        STORE,
+        'at != kNone && all[at].continued == 1; at = all[at].before)',
+        'at != kNone; at = all[at].before)',
     ),
 }
 
@@ -187,7 +435,8 @@ def write_tree(name, root):
                     ignore=shutil.ignore_patterns('*.cpp', '*.hip', '*.comp', '*.spv', '*.py', '*.o'))
     tests_dir = root / 'tests/hy4flash'
     tests_dir.mkdir(parents=True)
-    shutil.copy(REPO / HOST_TEST, tests_dir / Path(HOST_TEST).name)
+    shutil.copy(REPO / HOST_TEST, root / HOST_TEST)
+    shutil.copy(REPO / HOST_TEST_HEADER, root / HOST_TEST_HEADER)
     if name in CONTROLS:
         return name.removeprefix('control-')
     program, rel, old, new = MUTANTS[name]
@@ -250,8 +499,9 @@ def main():
             list(pool.map(lambda name: compile_program(programs[name], roots[name]), roots))
         traces = HERE / 'traces.itf.jsonl.gz'
         # Run binaries sequentially so async disk spill tests never contend on I/O under parallel load.
-        results = [run_program(programs[name], roots[name], traces) for name in roots]
-        for name, result in zip(roots, results):
+        for name, root in roots.items():
+            result = run_program(programs[name], root, traces)
+            shutil.rmtree(root)
             failed = result.returncode != 0
             if name in CONTROLS and failed:
                 print(f'{name} fails without a change: {first_failure(result)}', file=sys.stderr)
