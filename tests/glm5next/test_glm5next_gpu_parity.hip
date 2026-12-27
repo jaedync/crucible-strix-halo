@@ -107,6 +107,144 @@ void CheckPrefillBits(const char* name, const DevBuf<T>& ref, const DevBuf<T>& g
   CheckParity(name, (a.size() != b.size() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T))) ? 1.f : 0.f, 0.f);
 }
 
+// Pre-change single-buffered staging reference for the F16-stream mHC dynamic-coefficient kernel.
+__global__ void __launch_bounds__(256) ReferenceMhcDynamicStreamsF16Kernel(
+    const __half* __restrict__ streams_f16_txmxd, const __half* __restrict__ hc_fn_f16,
+    int T, int m, int d, float rms_eps, float* __restrict__ out_part_txo, float* __restrict__ out_inv_rms_t) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  using F16x16 = _Float16 __attribute__((ext_vector_type(16)));
+  using F32x8 = float __attribute__((ext_vector_type(8)));
+
+  const int flat_d = m * d;
+  const int out_d = 2 * m + m * m;
+  const int t0 = static_cast<int>(blockIdx.x) * 16;
+  if (t0 >= T || flat_d <= 0 || out_d <= 0 || out_d > 24 || (flat_d & 3) != 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row0 = lane >> 4;
+  const int col16 = lane & 15;
+
+  union SharedMhcDynBuf {
+    struct {
+      _Float16 s_x[16 * 64];  // 2 KiB
+      _Float16 s_w[32 * 64];  // 4 KiB
+    } tiles;
+    float s_red[3 * 16 * 32]; // 6 KiB (wk=1,2,3 partials; total 6 KiB LDS -> 4 WGs/CU!)
+  };
+  alignas(16) __shared__ SharedMhcDynBuf smem;
+  _Float16* s_x = smem.tiles.s_x;
+  _Float16* s_w = smem.tiles.s_w;
+
+  const int r_ld = tid >> 3;         // 0..15 for s_x (tid < 128), 0..31 for s_w
+  const int k8 = (tid & 7) << 3;     // 0, 8, 16, ..., 56
+  const int tg_ld = t0 + r_ld;
+  const bool x_tok_valid = (tid < 128 && tg_ld < T);
+  const bool w_row_valid = (r_ld < out_d);
+  const __half* x_row_ptr = x_tok_valid ? (streams_f16_txmxd + static_cast<size_t>(tg_ld) * static_cast<size_t>(flat_d)) : nullptr;
+  const __half* w_row_ptr = w_row_valid ? (hc_fn_f16 + static_cast<size_t>(r_ld) * static_cast<size_t>(flat_d)) : nullptr;
+
+  const int wn = (warp >> 2) & 1;    // 0..1 (output tile 0 or 16)
+  const int wk = warp & 3;           // 0..3 (K-split 0, 16, 32, 48)
+  const int w_wn_row = wn * 16 + col16;
+  const int k_base = wk * 16;
+
+  F32x8 acc = {};
+  float my_sq = 0.0f;
+
+#pragma nounroll
+  for (int kb = 0; kb < flat_d; kb += 64) {
+    const int k_off = kb + k8;
+    if (tid < 128) {
+      if (x_tok_valid && k_off + 8 <= flat_d) {
+        const uint4 xv = *reinterpret_cast<const uint4*>(x_row_ptr + k_off);
+        *reinterpret_cast<uint4*>(&s_x[r_ld * 64 + k8]) = xv;
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&xv.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&xv.w));
+        my_sq = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, my_sq))));
+        my_sq = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, my_sq))));
+      } else if (x_tok_valid && k_off < flat_d) {
+        const int rem = flat_d - k_off;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          if (j < rem) {
+            const __half hv = x_row_ptr[k_off + j];
+            const float fv = __half2float(hv);
+            my_sq = fmaf(fv, fv, my_sq);
+            s_x[r_ld * 64 + k8 + j] = static_cast<_Float16>(hv);
+          } else {
+            s_x[r_ld * 64 + k8 + j] = static_cast<_Float16>(0.0f);
+          }
+        }
+      } else {
+        *reinterpret_cast<uint4*>(&s_x[r_ld * 64 + k8]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+
+    if (w_row_valid && k_off + 8 <= flat_d) {
+      *reinterpret_cast<uint4*>(&s_w[r_ld * 64 + k8]) = *reinterpret_cast<const uint4*>(w_row_ptr + k_off);
+    } else if (w_row_valid && k_off < flat_d) {
+      const int rem = flat_d - k_off;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        s_w[r_ld * 64 + k8 + j] = (j < rem) ? static_cast<_Float16>(w_row_ptr[k_off + j]) : static_cast<_Float16>(0.0f);
+      }
+    } else {
+      *reinterpret_cast<uint4*>(&s_w[r_ld * 64 + k8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    F16x16 a, b;
+    uint4* ap = reinterpret_cast<uint4*>(&a);
+    uint4* bp = reinterpret_cast<uint4*>(&b);
+    const uint4* sx4 = reinterpret_cast<const uint4*>(&s_x[col16 * 64 + k_base]);
+    const uint4* sw4 = reinterpret_cast<const uint4*>(&s_w[w_wn_row * 64 + k_base]);
+    ap[0] = sx4[0];
+    ap[1] = sx4[1];
+    bp[0] = sw4[0];
+    bp[1] = sw4[1];
+    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+    __syncthreads();
+  }
+
+  // Exact 8-lane reduction for per-token inv_rms_t[t] (threads 8*r .. 8*r+7 all belong to token r for r=0..15!).
+  if (tid < 128) {
+    my_sq += __shfl_xor(my_sq, 1, 32);
+    my_sq += __shfl_xor(my_sq, 2, 32);
+    my_sq += __shfl_xor(my_sq, 4, 32);
+    if ((tid & 7) == 0 && x_tok_valid) {
+      out_inv_rms_t[tg_ld] = rsqrtf(my_sq / static_cast<float>(flat_d) + rms_eps);
+    }
+  }
+
+  // Combine wk=1,2,3 partials into wk=0 via reused s_red[3, 16, 32] and store out_part_txo[t, o].
+  const int oc = wn * 16 + col16;
+  if (wk >= 1) {
+    const int base_r = (wk - 1) * (16 * 32);
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      smem.s_red[base_r + (row0 + 2 * z) * 32 + oc] = acc[z];
+    }
+  }
+  __syncthreads();
+  if (wk == 0 && oc < out_d) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int lr = row0 + 2 * z;
+      const int tg = t0 + lr;
+      if (tg < T) {
+        const float s01 = acc[z] + smem.s_red[lr * 32 + oc];
+        const float s23 = smem.s_red[(16 * 32) + lr * 32 + oc] + smem.s_red[(32 * 32) + lr * 32 + oc];
+        out_part_txo[static_cast<size_t>(tg) * static_cast<size_t>(out_d) + static_cast<size_t>(oc)] = s01 + s23;
+      }
+    }
+  }
+#endif
+}
+
 void TestHeadScreenNonfiniteBlocks() {
   constexpr int n = 65, keep = kGlm5DraftQ2TopBlocks;
   std::vector<float> maxima(2 * n, -INFINITY);
@@ -305,6 +443,107 @@ void TestPrefillProjections(std::mt19937& rng) {
     check_indexer(32, 128, "DSA weights, key and gate bits");
     check_indexer(0, 128, "DSA key and gate bits");
     check_indexer(32, 0, "DSA shared key, weights bits");
+  }
+}
+
+void TestPrefillProjectionBounds(std::mt19937& rng) {
+  constexpr int H = 4096;
+  auto rand_half = [&](size_t count) {
+    std::vector<__half> result(count);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    for (auto& v : result) v = __float2half(dist(rng));
+    return result;
+  };
+  // T=17 crosses the model's T>=17 F16-stream branch and exercises the partial 16-token block tail.
+  {
+    const int T = 17, m = 4, d = 4096, out_d = 24, flat = m * d;
+    const auto hst = rand_half(size_t(T) * flat), hfn = rand_half(size_t(out_d) * flat);
+    std::vector<float> fst(hst.size());
+    for (size_t i = 0; i < hst.size(); ++i) fst[i] = __half2float(hst[i]);
+    const std::vector<float> scale{0.5f, 0.5f, 0.8f};
+    const auto base = RandVec(rng, out_d, -0.5f, 0.5f), norm_w = RandVec(rng, d, 0.7f, 1.3f);
+    DevBuf<__half> d_st(hst), d_fn(hfn);
+    DevBuf<float> d_fst(fst), d_scale(scale), d_base(base), d_nw(norm_w);
+    DevBuf<float> ref_part(size_t(T) * out_d), ref_inv(T), got_part(size_t(T) * out_d), got_inv(T);
+    hipLaunchKernelGGL(ReferenceMhcDynamicStreamsF16Kernel, dim3((T + 15) / 16), dim3(256), 0, nullptr, d_st.ptr,
+                       d_fn.ptr, T, m, d, 1e-5f, ref_part.ptr, ref_inv.ptr);
+    hipLaunchKernelGGL(Glm5NextMhcDynamicCoeffsF16SinglePassStreamsF16Kernel, dim3((T + 15) / 16), dim3(256), 0,
+                       nullptr, d_st.ptr, d_fn.ptr, T, m, d, 1e-5f, got_part.ptr, got_inv.ptr);
+    CheckPrefillBits("mHC F16-streams dyn part T=17 d=4096", ref_part, got_part);
+    CheckPrefillBits("mHC F16-streams dyn inv_rms T=17 d=4096", ref_inv, got_inv);
+    DevBuf<float> ref_pre(T * 4), ref_post(T * 4), ref_res(T * 16), ref_sn(size_t(T) * d);
+    DevBuf<float> got_pre(T * 4), got_post(T * 4), got_res(T * 16), got_sn(size_t(T) * d);
+    hipLaunchKernelGGL(Glm5NextMhcSinkhornPreMixNormStreamsF16Kernel, dim3(T), dim3(256), 0, nullptr, d_st.ptr,
+                       got_part.ptr, got_inv.ptr, d_scale.ptr, d_base.ptr, d_nw.ptr, T, d, 20, 1e-6f, 1e-5f,
+                       got_pre.ptr, got_post.ptr, got_res.ptr, got_sn.ptr);
+    hipLaunchKernelGGL(Glm5NextMhcSinkhornPreMixNormKernel, dim3(T), dim3(256), 0, nullptr, d_fst.ptr, got_part.ptr,
+                       got_inv.ptr, d_scale.ptr, d_base.ptr, d_nw.ptr, T, m, d, 1, 20, 1e-6f, 1e-5f, ref_pre.ptr,
+                       ref_post.ptr, ref_res.ptr, ref_sn.ptr);
+    CheckPrefillBits("mHC F16-streams sink h_pre T=17 d=4096", ref_pre, got_pre);
+    CheckPrefillBits("mHC F16-streams sink h_post T=17 d=4096", ref_post, got_post);
+    CheckPrefillBits("mHC F16-streams sink h_res T=17 d=4096", ref_res, got_res);
+    CheckPrefillBits("mHC F16-streams sink norm T=17 d=4096", ref_sn, got_sn);
+  }
+  {
+    constexpr int Heads = 64, Dq = 256, Dv = 256, R = 512;
+    const auto wuk = rand_half(size_t(Heads) * Dq * R), wuv = rand_half(size_t(Heads) * Dv * R);
+    DevBuf<__half> d_wuk(wuk), d_wuv(wuv);
+    for (int T : {129, 256}) {
+      const auto q = rand_half(size_t(T) * Heads * Dq), olat = rand_half(size_t(T) * Heads * R);
+      DevBuf<__half> d_q(q), d_olat(olat), d_qhm(q.size()), d_ohm(olat.size());
+      DevBuf<uint16_t> ref_q(size_t(T) * Heads * R), got_q(size_t(T) * Heads * R);
+      const dim3 qg(R / 128, (T + 63) / 64, Heads);
+      hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel<true>, qg, dim3(256), 0, nullptr, d_q.ptr, d_wuk.ptr, T,
+                         Heads, Dq, R, ref_q.ptr);
+      LaunchMlaTransposeHeadMajor256(d_q.ptr, d_qhm.ptr, T, Heads, nullptr);
+      LaunchMlaAbsorbHeadMajorFull(d_qhm.ptr, d_wuk.ptr, T, got_q.ptr, nullptr);
+      char label[64];
+      std::snprintf(label, sizeof(label), "MLA head-major Q T=%d, BF16 bits", T);
+      CheckPrefillBits(label, ref_q, got_q);
+      DevBuf<float> ref_v(size_t(T) * Heads * Dv), got_v(size_t(T) * Heads * Dv);
+      const dim3 vg(Dv / 128, (T + 63) / 64, Heads);
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaF16Kernel, vg, dim3(256), 0, nullptr, d_olat.ptr, d_wuv.ptr, T, Heads,
+                         Dv, R, ref_v.ptr);
+      LaunchMlaTransposeHeadMajor512(d_olat.ptr, d_ohm.ptr, T, Heads, nullptr);
+      LaunchMlaValueHeadMajorFull(d_ohm.ptr, d_wuv.ptr, T, got_v.ptr, nullptr);
+      std::snprintf(label, sizeof(label), "MLA head-major V T=%d, FP32 bits", T);
+      CheckPrefillBits(label, ref_v, got_v);
+    }
+  }
+  {
+    constexpr int E = 288;
+    const auto w = rand_half(size_t(E) * H);
+    DevBuf<__half> d_w(w);
+    for (int T : {33, 256}) {
+      const auto x = RandVec(rng, size_t(T) * H);
+      DevBuf<float> d_x(x), ref(size_t(T) * E), got(size_t(T) * E);
+      hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, dim3(3, (T + 63) / 64), dim3(256), 0, nullptr, d_w.ptr, d_x.ptr,
+                         T, E, H, ref.ptr);
+      LaunchRouterRows(d_x.ptr, d_w.ptr, T, got.ptr, nullptr);
+      char label[64];
+      std::snprintf(label, sizeof(label), "RouterRows T=%d, FP32 bits", T);
+      CheckPrefillBits(label, ref, got);
+    }
+  }
+  for (int first_width : {32, 64}) {
+    const auto w0 = rand_half(size_t(first_width) * H), w1 = rand_half(size_t(128) * H),
+               w2 = rand_half(size_t(128) * H);
+    DevBuf<__half> d_w0(w0), d_w1(w1), d_w2(w2);
+    for (int T : {33, 256}) {
+      const auto x = RandVec(rng, size_t(T) * H);
+      DevBuf<float> d_x(x), ref0(size_t(T) * first_width), ref1(size_t(T) * 128), ref2(size_t(T) * 128);
+      DevBuf<float> got0(size_t(T) * first_width), got1(size_t(T) * 128), got2(size_t(T) * 128);
+      hipLaunchKernelGGL(Glm5NextKdaFgaBProjWmmaF16Kernel, dim3((T + 31) / 32), dim3(256), 0, nullptr, d_w0.ptr,
+                         d_w1.ptr, d_w2.ptr, d_x.ptr, T, H, first_width, 128, 128, ref0.ptr, ref1.ptr, ref2.ptr);
+      LaunchTripleRows(d_x.ptr, d_w0.ptr, d_w1.ptr, d_w2.ptr, T, first_width, got0.ptr, got1.ptr, got2.ptr, nullptr);
+      char label[64];
+      std::snprintf(label, sizeof(label), "TripleRows first=%d T=%d o0 bits", first_width, T);
+      CheckPrefillBits(label, ref0, got0);
+      std::snprintf(label, sizeof(label), "TripleRows first=%d T=%d o1 bits", first_width, T);
+      CheckPrefillBits(label, ref1, got1);
+      std::snprintf(label, sizeof(label), "TripleRows first=%d T=%d o2 bits", first_width, T);
+      CheckPrefillBits(label, ref2, got2);
+    }
   }
 }
 
@@ -3607,6 +3846,7 @@ int main() {
   TestDedupK25(rng);
   TestGroupedMoePipeline(rng);
   TestPrefillProjections(rng);
+  TestPrefillProjectionBounds(rng);
   TestHeadScreenNonfiniteBlocks();
   TestHeadScreenRows();
   TestTargetHead();

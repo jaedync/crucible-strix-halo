@@ -595,6 +595,8 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   if (prof) prof->Start();
   if (!exact_decode && H == 4096 && E == 288 && Glm5NextFullProjectionRows(T)) {
     LaunchRouterFull(d_in_txh, moe.router_w_f16, T, ws.router_logits, stream);
+  } else if (!exact_decode && H == 4096 && E == 288 && T >= 32 && T <= 4096) {
+    LaunchRouterRows(d_in_txh, moe.router_w_f16, T, ws.router_logits, stream);
   } else if (!exact_decode && T >= 32 && (H & 15) == 0) {
     LaunchLinearF16Fast(moe.router_w_f16, d_in_txh, T, E, H, ws.router_logits, stream, false);
   } else {
@@ -1209,8 +1211,8 @@ inline void LaunchDsaIndexProjections(const float* x, int T, int H, const Glm5Ne
     LaunchGlm5NextTripleF16Lds(heads ? b.w[0] : nullptr, b.w[1], b.w[2], x, T, H, heads, dim, dim,
                                b.out[0], b.out[1], b.out[2], stream);
   } else if (wmma && heads && can_fuse_keys && heads + 2 * dim <= 384) {
-    if (H == 4096 && heads == 32 && dim == 128 && Glm5NextFullProjectionRows(T)) {
-      LaunchTripleFull(x, b.w[0], b.w[1], b.w[2], T, heads, b.out[0], b.out[1], b.out[2], stream);
+    if (H == 4096 && heads == 32 && dim == 128 && T >= 32 && T <= 4096) {
+      LaunchTripleRows(x, b.w[0], b.w[1], b.w[2], T, heads, b.out[0], b.out[1], b.out[2], stream);
     } else {
       hipLaunchKernelGGL(Glm5NextKdaFgaBProjWmmaF16Kernel, dim3(static_cast<unsigned>((T + 31) / 32)), dim3(256), 0,
                          stream, b.w[0], b.w[1], b.w[2], x, T, H, heads, dim, dim, b.out[0], b.out[1], b.out[2]);
@@ -1372,12 +1374,8 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
         if (use_f16_mla_q) {
           const __half* q_c_h =
               reinterpret_cast<const __half*>(ws.mla_q) + static_cast<size_t>(c0) * static_cast<size_t>(g.MlaQWidth());
-          if (Dq == 256 && Glm5NextFullProjectionRows(tc)) {
-            LaunchMlaAbsorbFull(q_c_h, mla.w_uk_f16, tc, qabs_bf16, stream);
-          } else {
-            hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel<true>, abs_grid, dim3(256), 0, stream, q_c_h,
-                               mla.w_uk_f16, tc, nh, Dq, R, qabs_bf16);
-          }
+          LaunchMlaAbsorbF16Prefill(q_c_h, mla.w_uk_f16, tc, nh, Dq, qabs_bf16,
+                                    reinterpret_cast<__half*>(ws.mla_o_lat), ws.mla_prefill_chunk, stream);
         } else {
           hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel<false>, abs_grid, dim3(256), 0, stream, q_c,
                              mla.w_uk_f16, tc, nh, Dq, R, qabs_bf16);
@@ -1535,13 +1533,9 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
 
       // Step 3c: Wave32 FP16 WMMA W_uv unabsorb (direct FP16 64x128 tile = 4x less o_lat traffic -> out_c [tc, nh, Dv]).
       if (prof) prof->Start();
-      if (use_f16_olat && Dv == 256 && Glm5NextFullProjectionRows(tc)) {
-        LaunchMlaValueFull(reinterpret_cast<const __half*>(ws.mla_o_lat), mla.w_uv_f16, tc, out_c, stream);
-      } else if (use_f16_olat) {
-        const dim3 unabs_grid(static_cast<unsigned>(Dv / 128), static_cast<unsigned>((tc + 63) / 64),
-                              static_cast<unsigned>(nh));
-        hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaF16Kernel, unabs_grid, dim3(256), 0, stream,
-                           reinterpret_cast<const __half*>(ws.mla_o_lat), mla.w_uv_f16, tc, nh, Dv, R, out_c);
+      if (use_f16_olat) {
+        LaunchMlaValueF16Prefill(reinterpret_cast<const __half*>(ws.mla_o_lat), mla.w_uv_f16, tc, nh, Dv, out_c,
+                                 reinterpret_cast<__half*>(ws.mla_q_abs), ws.mla_prefill_chunk, stream);
       } else if ((R % 16) == 0 && (Dv % 64) == 0) {
         const dim3 unabs_grid(static_cast<unsigned>(Dv / 64), static_cast<unsigned>((tc + 63) / 64),
                               static_cast<unsigned>(nh));
@@ -1799,8 +1793,8 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
 
   // Fused b_proj + f_a + g_a: 1-pass Wave32 FP16 WMMA (prefill T >= 32: reads d_in_txh ONCE instead of 3x!) or 4-tok decode.
   if (prof) prof->Start();
-  if (H == 4096 && nh == 64 && kda.f_rank == 128 && kda.g_rank == 128 && Glm5NextFullProjectionRows(T)) {
-    LaunchTripleFull(d_in_txh, kda.b_proj_f16, kda.f_a_w_f16, kda.g_a_w_f16, T, nh,
+  if (H == 4096 && nh == 64 && kda.f_rank == 128 && kda.g_rank == 128 && T >= 32 && T <= 4096) {
+    LaunchTripleRows(d_in_txh, kda.b_proj_f16, kda.f_a_w_f16, kda.g_a_w_f16, T, nh,
                      ws.kda_beta, ws.kda_fa, ws.kda_ga, stream);
   } else if (T >= 32 && (H & 15) == 0 && (nh + kda.f_rank + kda.g_rank) <= 384) {
     hipLaunchKernelGGL(Glm5NextKdaFgaBProjWmmaF16Kernel, dim3(static_cast<unsigned>((T + 31) / 32)), dim3(256), 0,
