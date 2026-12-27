@@ -1,10 +1,12 @@
 //! The request ID that an HTTP handler reserves before the engine opens its request, and the progress that the list of the
 //! active requests reads (GET /v1/requests).
+use super::append::enqueue_append;
 use super::backend::SubmitOptions;
-use super::batch::{as_id, PausedJob};
+use super::batch::{as_id, LiveRequest, PausedJob};
 use super::batch_backend::batch_submit_choices;
 use super::job::{JobParts, SchedJob};
 use super::lines::int_of;
+use super::payload::Payload;
 use super::serial_tests::serial;
 use super::sync::lock;
 use super::testkit::{collect, d, fake_options, job, request, scripted, start, v, wait_for, Scratch, Scripted};
@@ -55,6 +57,9 @@ fn a_request_keeps_its_reserved_id_when_it_opens_again() {
     assert_eq!(server.reserve_request_id(), Some(6));
 }
 
+const OPENED_AS_2: &str = r#"[{"event": "opened", "request_id": 2, "slot_generation": 1, "slot_context": 128,
+    "cached_tokens": 0}, {"event": "batch_end", "op": "open"}]"#;
+
 /// A request with ID 1. The pool is full at its first open, so the engine knows it as 2.
 fn opened_again(second: &'static str) -> (Scripted, std::sync::Arc<SchedJob>) {
     let mut s = scripted();
@@ -81,9 +86,10 @@ fn opened_again(second: &'static str) -> (Scripted, std::sync::Arc<SchedJob>) {
         };
         v(answers).as_list().unwrap().to_vec()
     });
-    let mut parts = JobParts::new(d(r#"{"ids": [1, 2, 3], "max_tokens": 1}"#), 0.0);
+    let (payload, _) = Payload::prepare(d(r#"{"ids": [1, 2, 3], "max_tokens": 1}"#), &[1, 2, 3]);
+    let mut parts = JobParts::new(payload.fields, 0.0);
     parts.request_id = Some(s.batch.shared.claim_request_id(1));
-    let job = SchedJob::from_parts(parts);
+    let job = SchedJob::with_prompt(parts, payload.prompt);
     assert!(!s.batch.open(&job, 128).expect("a full pool"));
     s.batch.open(&job, 128).expect("the second open");
     assert_eq!(turn_id(&job), Some(1));
@@ -98,9 +104,7 @@ fn logged_id(s: &Scripted, name: &str) -> Option<i64> {
 
 #[test]
 fn a_request_that_opens_again_shows_its_own_id() {
-    let opened = r#"[{"event": "opened", "request_id": 2, "slot_generation": 1, "slot_context": 128, "cached_tokens": 0},
-        {"event": "batch_end", "op": "open"}]"#;
-    let (mut s, _job) = opened_again(opened);
+    let (mut s, _job) = opened_again(OPENED_AS_2);
     s.batch.refresh_kv_pool().expect("a snapshot");
     let pool = lock(&s.batch.shared.kv_pool_cache).take().expect("a snapshot").1;
     let items = pool.get("sessions").and_then(|sessions| sessions.get("items")).and_then(Value::as_list).unwrap();
@@ -115,6 +119,45 @@ fn an_engine_error_after_a_second_open_shows_the_id_of_the_request() {
         {"event": "batch_end", "op": "open"}]"#;
     let (s, _job) = opened_again(refused);
     assert_eq!(logged_id(&s, "crucible_engine_error "), Some(1));
+}
+
+/// A held request answers its thinking cap. The engine refuses the append of its continuation.
+#[test]
+fn a_refused_append_shows_the_id_of_the_request() {
+    let (mut s, first) = opened_again(OPENED_AS_2);
+    let entry = s.batch.active.get_mut(&2).expect("the open request");
+    (entry.held, entry.ready) = (Some(0.0), true);
+    (entry.generated_tokens, entry.count) = (vec![7], 1);
+    let (payload, _) = Payload::prepare(d(r#"{"ids": [1, 2, 3, 7, 8], "max_tokens": 4}"#), &[1, 2, 3, 7, 8]);
+    let mut parts = JobParts::new(payload.fields, 0.0);
+    parts.after = Some(first.clone());
+    let follow = SchedJob::with_prompt(parts, payload.prompt);
+    enqueue_append(&s.batch.shared, &follow).expect("a continuation");
+    s.link.respond(|_| {
+        vec![
+            v(r#"{"event": "error", "error": "The slot is gone.", "recoverable": true}"#),
+            v(r#"{"event": "batch_end", "op": "append"}"#),
+        ]
+    });
+    assert!(s.batch.serve_held().expect("a refused append"));
+    assert_eq!(logged_id(&s, "crucible_engine_error "), Some(1));
+}
+
+/// A decode command names all its requests. Its error line shows the same IDs as their other log lines.
+#[test]
+fn a_failed_step_shows_the_ids_of_its_requests() {
+    let (mut s, _job) = opened_again(OPENED_AS_2);
+    s.batch.active.get_mut(&2).expect("the open request").ready = true;
+    let other = job(r#"{"ids": [1, 2, 3], "max_tokens": 4}"#);
+    let mut entry = LiveRequest::new(other);
+    (entry.generation, entry.ready) = (3, true);
+    s.batch.active.insert(3, entry);
+    s.link.respond(|_| vec![v(r#"{"event": "error", "error": "The device is gone.", "recoverable": false}"#)]);
+    s.batch.command(d(r#"{"op": "step", "request_ids": [2, 3]}"#), None).expect_err("a failed command");
+    let lines = s.sink.lines();
+    let line = lines.iter().find_map(|line| line.strip_prefix("crucible_engine_error ")).map(v).expect("an error line");
+    let ids = line.get("request_id").and_then(Value::as_list).expect("the IDs of the command");
+    assert_eq!(ids.iter().map(|id| int_of(Some(id))).collect::<Vec<_>>(), [Some(1), Some(3)]);
 }
 
 #[test]
