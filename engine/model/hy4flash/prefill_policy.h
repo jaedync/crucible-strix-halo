@@ -48,6 +48,15 @@ constexpr int PrefillChunk(int remaining, int capacity = kMaxPrefillRows) {
   return std::min(remaining, capacity);
 }
 
+// After the first window, each 16-row query tile starts with 511
+// preceding keys. Pad its last 32-key read to an expansion block.
+constexpr int Hy4SwaTailKeys(int rows) {
+  // A single row-major slab avoids a second expansion for short passes.
+  if (rows <= kIdxTokens - kSwaWindow) return 0;
+  const int last = (rows - 1) / 16 * 16;
+  return (last + 32 + 63) / 64 * 64;
+}
+
 struct Hy4PrefillPolicy {
   bool pass_wait;
   int engram_ahead, route_height, ihc_splits;

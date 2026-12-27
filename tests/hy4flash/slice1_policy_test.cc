@@ -70,6 +70,57 @@ void ProjectionPolicy() {
   assert(PlanPrefill(1023, kMaxContext, true, false).route_height == 32);
 }
 
+void SwaSlabLimits() {
+  for (int rows = 1; rows <= kMaxPrefillRows; ++rows) {
+    const int keys = Hy4SwaTailKeys(rows);
+    if (rows <= kIdxTokens - kSwaWindow) {
+      assert(!keys);
+      continue;
+    }
+    // The last 16-query tile consumes complete 32-key fragments, even
+    // with a single live row and a masked final fragment.
+    const int tail = rows - kSwaWindow;
+    const int last = (tail - 1) / 16 * 16;
+    assert(keys % 64 == 0 && keys >= last + kSwaWindow + 32);
+    assert(keys - 64 < last + kSwaWindow + 32);
+    const auto w = arena_detail::Workspace(rows, 1, false, false);
+    assert(uint64_t(keys / 16) * 8 * (16 * (kQkHead + kVHead) + 16) * 2 <= w.absorbed.bytes);
+  }
+}
+
+void ResidentInput() {
+  auto w = Hy4Exl3Shape(kLatentMoe, kMoeInter, 4);
+  assert(Hy4ResidentExpert(w, 0));
+  assert(!Hy4ResidentExpert(w, 8));
+  // A fixed 1536-wide weight strip would overread the last tile by 1 KiB.
+  w.in_dim -= 128;
+  assert(!Hy4ResidentExpert(w, 0));
+  w.in_dim = kLatentMoe;
+  w.out_dim -= 128;
+  assert(!Hy4ResidentExpert(w, 0));
+  for (int chunks = 1; chunks <= 64; ++chunks) {
+    const int width = chunks * 128;
+    for (int splits : {1, 2, 3, 4}) {
+      if (chunks % splits) continue;
+      const int span = chunks / splits;
+      assert(Hy4CacheInput(width, splits, 0) == (span <= 32 && span % 2 == 0));
+      assert(!Hy4CacheInput(width, splits, 8));
+    }
+  }
+}
+
+void StagedPrefill() {
+  for (int width = 3; width <= 8; ++width) {
+    auto w = Hy4Exl3Shape(8192, kHidden, width);
+    assert(!Hy4StagePrefill(w, 127, 4));
+    assert(Hy4StagePrefill(w, 128, 4) == (width == 6 || width == 8));
+    assert(!Hy4StagePrefill(w, 4096, 1));
+    w.front_s = 1;
+    assert(!Hy4StagePrefill(w, 4096, 1));
+    assert(!Hy4StagePrefill(w, 4096, 4));
+  }
+}
+
 void ScratchPitch() {
   for (int rows : {1, 8, 16, 128, 4096}) {
     const auto plan = arena_detail::Workspace(rows, 1, false, false);
@@ -171,6 +222,9 @@ void RouteOrder() {
 
 int main() {
   ProjectionPolicy();
+  SwaSlabLimits();
+  StagedPrefill();
+  ResidentInput();
   ScratchPitch();
   RotaryAndGraph();
   ExpertWidths();
