@@ -1,5 +1,5 @@
 // One disk cap for the identity folders of one state folder: hold, scan, trim and removal between engine processes.
-// Code at cdc765a: engine/runtime/state_siblings.h (SS) and the constructor and worker of engine/runtime/kv_spill_io.h (IO).
+// Code at 4ea1f8d: engine/runtime/state_siblings.h (SS) and the constructor and worker of engine/runtime/kv_spill_io.h (IO).
 // StateDisk uses the same hold and trim (state_disk.h:45-66,633-635). Rebuild counts local files (state_disk_index.h:69-130).
 // AdmitWriteSpace trims before MakeRoom (state_disk_io.h:291-303). The slot eviction policy is outside this model.
 // One action is one system call that another process can see. Two calls are one action only where a comment gives the
@@ -85,11 +85,11 @@ module siblings {
   // --- Outcomes ---------------------------------------------------------------------------------------------------------
   // HoldStateIdentity releases the folder lock before the 10 ms retry delay (SS:174-178).
   pure def again(r: Proc): Proc = { ...r, pc: "off", d: 0, l: 0 }
-  // On ENOSPC, Hold trims without a hold and retries once (SS:216-220). A second ENOSPC stops the store (IO:668-672).
+  // On ENOSPC, Hold trims without a hold and retries once (SS:216-220). A second ENOSPC stops the store (IO:706-710).
   pure def noSpace(r: Proc): Proc =
     if (r.retried) DOWN else { ...r, pc: "scan_open", d: 0, l: 0, after: "hold", retried: true }
-  // Trim stores the count (SS:315-317). Next: retry the hold (SS:219), finish startup (IO:684-685), or write (IO:1176).
-  // EnforceDiskCapLocked with room removes nothing (IO:1066-1067), so the engine is ready at once.
+  // Trim stores the count (SS:315-317). Next: retry the hold (SS:219), finish startup (IO:722-723), or write (IO:1214).
+  // EnforceDiskCapLocked with room removes nothing (IO:1104-1105), so the engine is ready at once.
   pure def endTrim(r: Proc, total: int): Proc = {
     val done = { ...r, bytes: total, td: 0, tl: 0, tf: false, seen: 0, cut: 0 }
     if (r.after == "hold") { ...done, pc: "off", bytes: 0, still: false, after: "" }
@@ -120,7 +120,7 @@ module siblings {
   }
 
   // --- Hold (SS:149-179, SS:208-231) ------------------------------------------------------------------------------------
-  // The engine starts (IO:659-668), or tries again. MakeOwnedFolderAt: mkdirat (SS:94). EEXIST: the folder is there. A new
+  // The engine starts (IO:697-706), or tries again. MakeOwnedFolderAt: mkdirat (SS:94). EEXIST: the folder is there. A new
   // name needs an inode [P9].
   action holdMkdir(p: str): bool = {
     val r = pr.get(p)
@@ -169,7 +169,7 @@ module siblings {
   // flock(LOCK_EX | LOCK_NB) (SS:164). A lock of another open file description, shared or exclusive, makes it busy [P1, P3].
   // Then StateLockNamed (SS:126-130, SS:167): the folder still names this lock file, else close, which drops the lock [P2].
   // One step: only a process with LOCK_EX on the named file unlinks it, so the answer is the same at any time after the
-  // flock. With the hold, ScanExistingFiles counts the files (IO:682). Then Trim(own, 0, cap, force) (IO:683).
+  // flock. With the hold, ScanExistingFiles counts the files (IO:720). Then Trim(own, 0, cap, force) (IO:721).
   action holdFlock(p: str): bool = {
     val r = pr.get(p)
     val busy = ex.get(r.l) != "" or sh.get(r.l) != Set()
@@ -387,7 +387,7 @@ module siblings {
   }
 
   // --- The own files (IO) -----------------------------------------------------------------------------------------------
-  // EnforceDiskCapLocked(0) in the constructor (IO:685, IO:1065-1085).
+  // EnforceDiskCapLocked(0) in the constructor (IO:723, IO:1103-1123).
   action enforce(p: str): bool = {
     val r = pr.get(p)
     val keep = atMost(r.own, CAP - r.bytes)
@@ -397,7 +397,7 @@ module siblings {
       pr' = disturb(pr.set(p, { ...r, pc: "idle", own: keep, after: "" }), p, ID_OF.get(p)),
     }
   }
-  // WriteVerifiedFile calls Trim (IO:1175). Trim can reuse a recent count only when the write fits (SS:299).
+  // WriteVerifiedFile calls Trim (IO:1213). Trim can reuse a recent count only when the write fits (SS:299).
   action writeScan(p: str): bool = {
     val r = pr.get(p)
     all { r.pc == "idle", only(p, { ...r, pc: "scan_open", after: "write" }) }
@@ -406,8 +406,8 @@ module siblings {
     val r = pr.get(p)
     all { r.pc == "idle", r.own + r.bytes + 1 <= CAP, only(p, { ...r, pc: "put", after: "write" }) }
   }
-  // IO:1176 refuses a write that cannot fit. A full disk fails it and the staging file leaves (IO:1198-1207). Else the
-  // rename and RecordDiskEntryLocked (IO:1208-1213): own oldest files leave, then the new file counts. store.qnt has the threads.
+  // IO:1214 refuses a write that cannot fit. A full disk fails it and the staging file leaves (IO:1236-1245). Else the
+  // rename and RecordDiskEntryLocked (IO:1246-1251): own oldest files leave, then the new file counts. store.qnt has the threads.
   action commit(p: str): bool = {
     val r = pr.get(p)
     val keep = atMost(r.own, CAP - r.bytes - 1)

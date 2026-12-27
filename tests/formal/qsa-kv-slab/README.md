@@ -4,8 +4,12 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** The model matches commit `cdc765a`, including the CK1 fix in #474. The first version followed `d0c65b3`.
-The model checks used Quint 0.33.1 and TLC on 2026-12-26.
+**State:** The model matches commit `4ea1f8d`, including the CK1 fix in #474. The first version followed `d0c65b3`.
+The model checks used Quint 0.33.1 and TLC on 2026-12-27. From `cdc765a` to `b7698da` (#491), `kv_page_pool.h` got
+`FindNode` and `NodeTokens`, two reads of the tree, and `kv_spill_policy.h` got a callback for each checkpoint that a prune
+drops. From there to `4ea1f8d` (#492), `qwen4_kv_pool.h` limits how often memory pressure shrinks the pool. The model lets
+a shrink occur at any time. The rules of this model stay the same. TLC ran when the model matched the code of `b7698da`.
+After that, only comments and line numbers of the model changed.
 
 | File | Content |
 | --- | --- |
@@ -115,7 +119,8 @@ tier, and an open loads its checkpoint in the same step. The fixes keep the clas
 
 ## Checks and bounds
 
-All 60 checks give the result that the record expects. `traces-base` is the configuration of the traces.
+All 60 checks of `fv.json` give the result that the record expects. `traces-base` is the configuration of its traces, and
+`checkpoints.fv.json` has only the configuration of the checkpoint traces.
 
 | Check that passes | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
@@ -145,7 +150,7 @@ have room for the 4 of the code. Slots with equal rules are interchangeable, so 
 The model leaves out these parts:
 
 - **`WaitForAdmissionSpills` and `ExtendPrompt`.** Unit tests cover them. Qwen4 uses the four-argument call
-  (`qwen4_kv_pool.h:345,521`). The wrapper sets a one-second deadline for the entire wait (`kv_spill_policy.h:181-212`).
+  (`qwen4_kv_pool.h:345,521`). The wrapper sets a one-second deadline for the entire wait (`kv_spill_policy.h:177-208`).
 - **A checkpoint that an open loads from the SSD.** It takes its place in the store with the same function as a saved one.
   `ACheckpointThatComesBackGetsItsPlace` and `LinksFollowTheTreeInEachOrder` cover it.
 - **Rounding of the checkpoint cost.** The model compares whole numbers, and the code compares doubles. In the bounds of the model
@@ -188,7 +193,7 @@ g++ -std=c++20 -I../../.. -I../../../engine engine_rules_probe.cpp -o /tmp/probe
 g++ -std=c++20 -I../../.. -I../../../engine repro.cpp -o /tmp/repro && /tmp/repro
 ```
 
-- The model comments and the `mirrors` fields cite line numbers at `cdc765a`.
+- The model comments and the `mirrors` fields cite line numbers at `4ea1f8d`.
 - Run one `fv.mjs` at a time on a machine: Quint uses one local port.
 - When a file under `covers` changes, compare the change with the model, then set `syncCommit`.
 - After a change of the model, make the traces again with `fv.mjs traces fv.json` and `fv.mjs traces checkpoints.fv.json`.

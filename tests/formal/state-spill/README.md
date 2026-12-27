@@ -3,7 +3,8 @@
 Three Quint models of the code that keeps the state files on the SSD. TLC checks each order of events inside the bounds.
 A replay runs the same event orders against the real C++ code.
 
-- Base: commit `cdc765a`. The checks ran on 2026-12-26 with Quint 0.33.1 and TLC on Linux 7.3.5 and ext4.
+- Base: commit `4ea1f8d` for `store.qnt` and `siblings.qnt`, and `cdc765a` for `ledger.qnt`. The covered file of `ledger.qnt` is equal in both commits.
+- The checks ran on 2026-12-27 with Quint 0.33.1 and TLC on Linux 7.3.5 and ext4. After that, only comments and line numbers of the models changed.
 - All 60 checks gave the expected results, including the violations for earlier defects and mutants.
 - The models found seven defects (F1 to F7) in commit `c257703`. This code has the fixes, and each property holds.
 
@@ -138,7 +139,9 @@ python3 replay.py
 python3 code_mutants.py
 ```
 
-- The model comments and `mirrors` fields cite `cdc765a`. The separate record step in `store.qnt` and the old ledger paths
+- The model comments and `mirrors` fields of `store.qnt` and `siblings.qnt` cite `4ea1f8d`, and those of `ledger.qnt` cite
+  `cdc765a`. In #491, a prune got a callback for each checkpoint that it drops (`kv_spill_policy.h:52`). In #492,
+  `kv_spill_io.h` got rules for memory pressure, which are outside these models. The separate record step in `store.qnt` and the old ledger paths
   in `ledger.qnt` cite `c257703`.
 - Run one `fv.mjs` at a time on a machine: Quint uses one local port.
 - When a file under "covers" in a record changes, compare the change with the model, then set `syncCommit`.

@@ -6,6 +6,7 @@ Usage: python3 tests/formal/hy41-paged-kv/replay.py [--engine FOLDER] [--traces 
 --engine is a folder with a copy of engine/ (code_mutants.py passes a mutated copy). CPU-only.
 """
 import argparse
+import functools
 import gzip
 import json
 import os
@@ -18,6 +19,9 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 FLAGS = ['-std=c++20', '-O2', '-g1', '-Wall', '-Wextra', '-pthread']
 SANITIZE = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+TAIL_UID = 1000  # as in hy41PagedKv.qnt: a smaller number names a grid payload
+GRID_BYTES = 17713176  # as in hy41PagedKv.qnt
+HALF_COST_TOKENS = 2048  # as in hy41PagedKv.qnt
 
 
 def unwrap(v):
@@ -53,9 +57,46 @@ def count_pages(pages, alloc_segs, pages_per_seg):
 
 
 def format_list(xs):
+    xs = list(xs)
     return ','.join(str(x) for x in xs) if xs else '-'
 
 
+def encode_key(key):
+    return [key['tenant'], key['depth'], key['tag'], key['imgTag'], key['prefixImg']]
+
+
+def encode_store(st):
+    """The checkpoint store: grid payloads, tails, the order of use, what Rank() gives, the bytes, and the upgraded payloads.
+
+    A label names a checkpoint: g<ID> for a grid payload, t<index> for a tail in the order of the list, 0 for none.
+    """
+    grids, tails, nodes = dict(st['gridCkpts']), st['tailCkpts'], st['nodes']
+    labels = {0: '0', **{cid: f'g{cid}' for cid in grids}}
+    labels.update({TAIL_UID + entry['id']: f't{i}' for i, entry in enumerate(tails)})
+
+    def place(cid):
+        node = nodes[grids[cid]['node']]
+        return node['ckptPos'] if node['alive'] and node['ckptId'] == cid else 0
+
+    grid = [f'{cid}:{place(cid)}:{labels[g["before"]]}:{g["age"]}' for cid, g in sorted(grids.items())]
+    tail = [f'{e["tokens"]}:{e["charge"]}:{labels[e["before"]]}:{e["age"]}' for e in tails]
+    uses = {cid: (g['age'], GRID_BYTES) for cid, g in grids.items()}
+    uses.update({TAIL_UID + e['id']: (e['age'], e['charge']) for e in tails})
+
+    def cost(uid, rank):  # in the order of Rank(), so that both sides round in the same way
+        age, size = uses[uid]
+        return rank['saved'] * HALF_COST_TOKENS / (HALF_COST_TOKENS + rank['toEnd']) / (age + 2) / size
+
+    ranks = sorted(f'{labels[uid]}:{labels[r["before"]]}:{r["saved"]}:{r["toEnd"]}:{cost(uid, r):.12g}'
+                   for uid, r in dict(st['ranks']).items())
+    return [
+        format_list(grid), format_list(tail), format_list(labels[uid] for uid in st['useLru']),
+        format_list(ranks), sum(e['charge'] for e in tails), len(grids),
+        format_list(sorted(st['upgradedCkpts'])),
+    ]
+
+
+@functools.lru_cache(maxsize=1)  # code_mutants.py replays one file many times
 def encode_traces(traces_path):
     lines = []
     with gzip.open(traces_path, 'rt', encoding='utf-8') as f:
@@ -73,7 +114,8 @@ def encode_traces(traces_path):
             alloc_segs0 = st0['allocSegs']
             pages_per_seg = len(st0['segFree'][0])
             max_segs = max_pages // pages_per_seg
-            lines.append(f'TRACE {idx} {label} {num_slots} {pages_per_seg} {alloc_segs0} {max_segs}')
+            lines.append(f'TRACE {idx} {label} {num_slots} {pages_per_seg} {alloc_segs0} {max_segs} '
+                         f'{st0["cacheBudget"]}')
 
             for step_i in range(1, len(states)):
                 s_obj = states[step_i]
@@ -96,6 +138,9 @@ def encode_traces(traces_path):
                     args = [picks['slot'], picks['targetTokens'], int(bool(picks['doCanon']))]
                 elif action == 'captureCheckpoint':
                     args = [picks['slot']]
+                elif action == 'storeOptional':
+                    k = unwrap(states[step_i - 1]['st'])['nodes'][picks['nid']]['key']
+                    args = [*encode_key(k), int(bool(picks['keepTail']))]
                 elif action == 'decodeStep':
                     args = [picks['slot'], picks['addTokens'], int(bool(picks['allowPreempt']))]
                 elif action == 'forkSeq':
@@ -112,7 +157,7 @@ def encode_traces(traces_path):
                     args = [picks['pid']]
                 elif action in ('corruptDiskPage', 'corruptDiskCkpt'):
                     k = picks['key']
-                    args = [k['tenant'], k['depth'], k['tag'], k['imgTag']]
+                    args = encode_key(k)
                 elif action == 'shrinkTail':
                     args = [
                         int(bool(picks.get('allowSpillCold', False))),
@@ -144,6 +189,7 @@ def encode_traces(traces_path):
                         format_list(sl['pageIds']),
                         format_list(sl['devPageIds']),
                     ])
+                exp.extend(encode_store(st))
                 arg_str = ' '.join(str(a) for a in args)
                 exp_str = ' '.join(str(e) for e in exp)
                 lines.append(f'STEP {step_i} {action} {len(args)} {arg_str} | {exp_str}')

@@ -1,7 +1,7 @@
 {
   "spec": "qsaKvSlab.qnt",
   "quint": "0.33.1",
-  "syncCommit": "cdc765a",
+  "syncCommit": "4ea1f8d",
   "invariants": [
     "noOverwrittenRingSlot",
     "checkpointMatchesCommittedTokens",
@@ -574,7 +574,7 @@
     {
       "name": "mutant-drop-alloc-seg-sync",
       "base": "pool",
-      "mirrors": "qwen4_kv_pool.h:1243 grows the pool without a new slab segment",
+      "mirrors": "qwen4_kv_pool.h:1247 grows the pool without a new slab segment",
       "replace": [
         {
           "from": "slabSegs: s.slabSegs.union(Set(segId)),",
@@ -602,7 +602,7 @@
     {
       "name": "mutant-free-seg-before-unbind",
       "base": "pool",
-      "mirrors": "qwen4_kv_pool.h:1281-1288 a shrink moves a page and does not bind it again before the segment ends",
+      "mirrors": "qwen4_kv_pool.h:1286-1293 a shrink moves a page and does not bind it again before the segment ends",
       "replace": [
         {
           "from": "if (skipGpuCopyAndRebind) updated else bindSlotIfChanged(updated, slIdx)",
@@ -756,7 +756,7 @@
     {
       "name": "mutant-drop-child-detach",
       "base": "faults",
-      "mirrors": "kv_page_pool.h:1280-1288 an evicted leaf stays in the child list of its parent",
+      "mirrors": "kv_page_pool.h:1283-1291 an evicted leaf stays in the child list of its parent",
       "replace": [
         {
           "from": "children: p.children.exclude(Set(nid))",
@@ -862,7 +862,7 @@
     {
       "name": "mutant-drop-tenant-check",
       "base": "pool",
-      "mirrors": "kv_page_pool.h:755 the page key has no tenant",
+      "mirrors": "kv_page_pool.h:758 the page key has no tenant",
       "replace": [
         {
           "from": "if (n.alive and n.tenant == tenant and n.parent == parent and n.tag == tag) nid else -1",
@@ -931,7 +931,7 @@
     {
       "name": "survivor-parent-stays-in-eviction-list",
       "base": "faults",
-      "mirrors": "kv_page_pool.h:1200 a parent with a new child stays in the eviction list. A slot holds the parent of each page that it shares, so the parent is in no list. Only a reload from the SSD attaches a page below a cold one, and a code mutant covers that path",
+      "mirrors": "kv_page_pool.h:1203 a parent with a new child stays in the eviction list. A slot holds the parent of each page that it shares, so the parent is in no list. Only a reload from the SSD attaches a page below a cold one, and a code mutant covers that path",
       "replace": [
         {
           "from": "letSt(removeFromEvictList(s1, parentId), sRm => {",

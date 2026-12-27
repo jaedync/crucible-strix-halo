@@ -3,6 +3,7 @@
 //   - engine/ffi/hy4flash_paged_kv.h
 //   - engine/model/hy4flash/kv_pool_layout.h
 //   - engine/runtime/paged_kv_coordinator.h
+//   - engine/runtime/host_checkpoint_store.h
 //   - engine/runtime/kv_segment_controller.h
 //   - engine/runtime/kv_page_pool*.h
 //   - engine/runtime/kv_spill_policy.h / kv_spill_io.h
@@ -66,6 +67,8 @@ void ExpectEq(const char* what, const T& model, const T& code) {
   Fail(os.str());
 }
 
+#include "store_guards.h"
+
 int BlockTokenTag(int branch, int block_idx) {
   return (branch == 1 && block_idx == 0) ? 0 : branch;
 }
@@ -98,6 +101,13 @@ StateTenant MakeBaseTenant(int base_tenant) {
 
 std::string_view MakePolicy(int policy) {
   return policy == 0 ? "fast" : "alt";
+}
+
+// As format(cost, '.12g') in replay.py.
+std::string FormatCost(double cost) {
+  std::array<char, 32> text{};
+  std::snprintf(text.data(), text.size(), "%.12g", cost);
+  return text.data();
 }
 
 std::string FormatIntList(std::span<const int32_t> xs) {
@@ -519,7 +529,36 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
     m.Pool().CheckInvariants();
   }
 
-  // Guard 4: exact_mode mid-prompt/written-tokens/bypass/refresh guards and exact spill_identity isolation.
+  // Guard 3e: three texts with equal tokens and equal images in the third page, and different images before it. Two of them
+  // have equal tokens everywhere. Each text gets its own pages.
+  {
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 3;
+    o.pages_per_segment = 16;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    ConfStorage store(o);
+    ConfSlot s0(store, 0), s1(store, 1), s2(store, 2);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    std::vector<PageKey> third;
+    for (int img_mode : {0, 1, 2}) {
+      const uint64_t seq = uint64_t(img_mode) + 1;
+      const auto open = m.OpenSequence(img_mode, seq, seq, kLocalTenant, "fast", MakeTokens(0, img_mode, 193), MakeImages(img_mode, 193));
+      CONF_CHECK(open.admitted, "guard3e open");
+      m.MarkWrittenTokens(seq, 192);
+      m.CanonicalizeCompletedBlocks(img_mode, seq, 3);
+      const auto key = m.Pool().SequenceBlockKey(seq, 2);
+      CONF_CHECK(key.has_value(), "guard3e key");
+      for (const PageKey& other : third) {
+        CONF_CHECK(key->image_digest == other.image_digest && !(*key == other), "guard3e: one key for two images before the page");
+      }
+      third.push_back(*key);
+    }
+  }
+
+  // Guard 4: policy, exact_mode mid-prompt/written-tokens/bypass/refresh guards and exact spill_identity isolation.
   {
     const fs::path exact_dir = dir / "exact_spill";
     hf::Hy4FlashPagedKvOptions o;
@@ -557,6 +596,9 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
     s0.CommitHost(ids, 333);
     CONF_CHECK(m.CaptureCheckpoint(0, 1, o1.effective_tenant, ids), "guard4: exact_mode full-prompt capture failed");
     m.ReleaseSequence(0, 1, true);
+    const Ids longer = MakeTokens(0, 0, 129);
+    CONF_CHECK(m.PeekMatchTokens(kLocalTenant, "fast", longer) == 128, "guard4: the same policy missed its prefix");
+    CONF_CHECK(m.PeekMatchTokens(kLocalTenant, "alt", longer) == 0, "guard4: another policy matched the prefix");
     // CaptureCheckpoint before MarkWrittenTokens on a 10-token prompt (blocks==0, n==token_count) must be refused.
     const Ids short_ids = MakeTokens(0, 0, 10);
     const auto o_short = m.OpenSequence(0, 93, 93, kLocalTenant, "fast", short_ids);
@@ -566,7 +608,7 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
                "guard4: captured before MarkWrittenTokens");
     m.ReleaseSequence(0, 93, false);
     // cache_control="refresh" must not hit cached prefix.
-    const auto ref = m.OpenSequence(0, 92, 92, kLocalTenant, "fast", MakeTokens(0, 0, 129), {}, "refresh");
+    const auto ref = m.OpenSequence(0, 92, 92, kLocalTenant, "fast", longer, {}, "refresh");
     CONF_CHECK(ref.admitted && ref.matched_tokens == 0, "guard4: refresh hit cached prefix");
     m.ReleaseSequence(0, 92, false);
     m.SpillColdPages(2);
@@ -623,6 +665,59 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
     ExpectEq("guard5.spilling_zero_after_fail", uint32_t(0), m.Pool().Counts().spilling_pages);
     m.Pool().CheckInvariants();
   }
+
+  // Guard 6: the disk and the store together. A matched tail stays while its text gets a longer payload from the disk, and a
+  // tail that PruneOrphans drops passes its link on.
+  for (const bool corrupt : {false, true}) {
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 1;
+    o.pages_per_segment = 8;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    o.cache_budget_bytes = 0;  // Only the floors: 4 grid payloads or 2 tails.
+    o.state_dir = (dir / (corrupt ? "guard6_prune" : "guard6_keep")).string();
+    o.spill_identity = "hy41-guard6-v1";
+    ConfStorage store(o);
+    ConfSlot s0(store, 0);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    uint64_t seq = 0;
+    std::optional<PageKey> first_page;
+    const auto save = [&](const StateTenant& tenant, size_t tokens) {
+      const Ids ids = MakeTokens(0, 0, tokens);
+      ++seq;
+      const auto res = m.OpenSequence(0, seq, seq, tenant, "fast", ids);
+      CONF_CHECK(res.admitted, "guard6 open");
+      s0.CommitHost(ids, seq);
+      m.MarkWrittenTokens(seq, tokens);
+      m.CanonicalizeCompletedBlocks(0, seq, tokens / kKvPageTokens);
+      if (!first_page) first_page = m.Pool().SequenceBlockKey(seq, 0);
+      CONF_CHECK(m.CaptureCheckpoint(0, seq, res.effective_tenant, ids), "guard6 capture");
+      m.ReleaseSequence(0, seq, true);
+    };
+    save(kLocalTenant, 66);
+    save(kLocalTenant, corrupt ? 130 : 128);
+    m.SpillColdPages(8);
+    m.FlushSpills();
+    if (corrupt) {
+      const auto& tails = m.Checkpoints().OffGrid();
+      CONF_CHECK(tails.size() == 2 && tails.front().record.before == tails.back().record.id, "guard6 link");
+      ToggleFileByte(m.SpillStore()->PageDirectory() / (m.SpillStore()->PageFileStem(*first_page) + ".kvp"));
+    } else {
+      for (const int tenant : {2, 3}) save(MakeBaseTenant(tenant), 128);
+      CONF_CHECK(m.Checkpoints().GridCount() == 2 && m.Checkpoints().OffGridCount() == 1, "guard6 setup");
+    }
+    ++seq;
+    const auto res = m.OpenSequence(0, seq, seq, kLocalTenant, "fast", MakeTokens(0, 0, 130));
+    CONF_CHECK(res.admitted, "guard6 reopen");
+    m.PruneOrphans();
+    ExpectEq("guard6.matched", size_t(corrupt ? 0 : 128), res.matched_tokens);
+    ExpectEq("guard6.tails", size_t(1), m.Checkpoints().OffGridCount());
+    ExpectEq("guard6.grid", size_t(corrupt ? 0 : 2), m.Checkpoints().GridCount());
+    if (corrupt) ExpectEq("guard6.link", uint64_t(0), m.Checkpoints().OffGrid().front().record.before);
+    m.Pool().CheckInvariants();
+  }
 }
 
 struct SlotShadow {
@@ -647,10 +742,9 @@ struct TraceRunner {
   std::vector<std::unique_ptr<ConfSlot>> slots;
   std::unique_ptr<hf::Hy4FlashPagedKvManager> mgr;
   std::vector<SlotShadow> sh;
-  std::map<std::array<int, 4>, PageKey> key_map;
   uint64_t next_seq = 0;
 
-  TraceRunner(int ns, uint32_t pps, uint32_t init_s, uint32_t max_s, fs::path dir)
+  TraceRunner(int ns, uint32_t pps, uint32_t init_s, uint32_t max_s, size_t cache_budget, fs::path dir)
       : num_slots(ns), pages_per_seg(pps), max_segs(max_s), spill_dir(std::move(dir)), sh(size_t(ns)) {
     opts.max_slots = uint32_t(ns);
     opts.pages_per_segment = pps;
@@ -660,7 +754,7 @@ struct TraceRunner {
     opts.reserve_bytes = 0;
     opts.idle_shrink_seconds = 0;
     opts.draft_enabled = false;
-    opts.cache_budget_bytes = 512ULL << 20;  // Matches model core config (unbounded for MAX_OPENS<=5; tight cap tested in Guard 5 and TLC ckpt-cap).
+    opts.cache_budget_bytes = cache_budget;
     opts.state_dir = spill_dir.string();
     opts.spill_identity = "hy41-replay-v1";
     storage = std::make_unique<ConfStorage>(opts);
@@ -669,23 +763,21 @@ struct TraceRunner {
     mgr->SetHostPressureOverrideForTest(nemochonk::HostPressureSample{95ULL << 30, 0.0, true, {}});
   }
 
-  void RecordKeysForSlot(int slot) {
-    const auto& s = sh[size_t(slot)];
-    if (!s.active) return;
-    const size_t blocks = s.written / kKvPageTokens;
-    for (size_t b = 0; b < blocks; ++b) {
-      if (const auto key = mgr->Pool().SequenceBlockKey(s.seq_id, b)) {
-        const int model_tenant = -1;  // Mapped via exact PageKey lookup by (depth, tag, imgTag, eff_tenant)
-        (void)model_tenant;
-        const int tag = BlockTokenTag(s.branch, int(b));
-        const int img_tag = (s.img_mode > 0 && b == 0) ? s.img_mode : 0;
-        key_map[{0, int(b), tag, img_tag}] = *key;
-      }
-    }
-  }
-
   // Record model-keyed PageKey using model's effective tenant integer so corruptDiskPage/Ckpt finds exact file.
-  std::map<std::array<int, 4>, PageKey> model_key_map;
+  // A key of the model (encode_key in replay.py): tenant, depth, tag of the tokens, image rows in the block, image rows from
+  // the start of the text to the end of the block.
+  using ModelKey = std::array<int, 5>;
+  static ModelKey ParseModelKey(const std::vector<std::string>& args) {
+    ModelKey key{};
+    for (size_t i = 0; i < key.size(); ++i) key[i] = std::stoi(args.at(i));
+    return key;
+  }
+  std::map<ModelKey, PageKey> model_key_map;
+  const PageKey& RealKey(const ModelKey& key) const {
+    const auto found = model_key_map.find(key);
+    CONF_CHECK(found != model_key_map.end(), "the step names a page that the code never made");
+    return found->second;
+  }
   void RecordModelKeys(int slot, int model_tenant) {
     const auto& s = sh[size_t(slot)];
     if (!s.active) return;
@@ -693,8 +785,10 @@ struct TraceRunner {
     for (size_t b = 0; b < blocks; ++b) {
       if (const auto key = mgr->Pool().SequenceBlockKey(s.seq_id, b)) {
         const int tag = BlockTokenTag(s.branch, int(b));
-        const int img_tag = (s.img_mode > 0 && b == 0) ? s.img_mode : 0;
-        model_key_map[{model_tenant, int(b), tag, img_tag}] = *key;
+        const int img_tag = b * kKvPageTokens < 65 ? s.img_mode : 0;  // the image rows [60, 65) are in two pages
+        const ModelKey model_key{model_tenant, int(b), tag, img_tag, s.img_mode};  // block 0 has the first image row
+        const auto [known, added] = model_key_map.emplace(model_key, *key);
+        CONF_CHECK(added || known->second == *key, "one key of the model names two pages of the code");
       }
     }
   }
@@ -729,6 +823,82 @@ struct TraceRunner {
       const int r = int(pos % kKvPageTokens);
       storage->StampRow(dev_ids[b], r, RowSignature(s.eff_tenant, s.branch, s.img_mode, pos));
     }
+  }
+
+  // The calls of DeepSeek-V4.1 when it reads a state from the disk (deepseekv41_paged_kv.h:550-564): the payload of the
+  // page and the best match so far must stay. That match is the newest tail, or the last used payload of another page.
+  void StoreOptional(const ModelKey& model_key, bool keep_tail) {
+    const PageKey& key = RealKey(model_key);
+    auto& store = mgr->checkpoints_;
+    const uint32_t node = mgr->Pool().FindNode(key);
+    CONF_CHECK(node != kInvalidTreeNode, "storeOptional names a page outside the tree");
+    const auto meta = mgr->Pool().GetNodeGdpCheckpoint(node);
+    const uint64_t resident = meta && store.FindGrid(meta->checkpoint_id) ? meta->checkpoint_id : 0;
+    uint64_t best = 0, last_use = 0;
+    for (const auto& [cid, entry] : store.Grid()) {
+      if (cid != resident && entry.record.use.order > last_use) best = cid, last_use = entry.record.use.order;
+    }
+    const auto* keep = keep_tail ? &store.OffGrid().front() : nullptr;
+    const std::array<uint64_t, 2> pinned{keep_tail ? 0 : best, resident};
+    const size_t tokens = size_t(model_key[1] + 1) * kKvPageTokens;
+    const uint64_t id = store.NextGridId();
+    if (!store.StoreGrid(id, Bytes(store.GridEntryBytes()), node, tokens, pinned, /*optional=*/true, keep)) return;
+    CONF_CHECK(mgr->Pool().AttachGdpCheckpointByKey(key, uint32_t(tokens), id, store.GridEntryBytes()), "attach failed");
+    if (resident) store.EraseGrid(resident);
+  }
+
+  // The store as replay.py writes it (encode_store): each checkpoint with its place, link and age, the order of use, the
+  // links, distances and costs that Rank() gives now, and the payloads that must replace a file.
+  void VerifyStore(std::span<const std::string> exp) {
+    auto& store = mgr->checkpoints_;
+    std::map<uint64_t, std::string> label{{0, "0"}};
+    std::map<uint64_t, uint64_t> grid_ids;  // sorted, to print them in order
+    for (const auto& [cid, entry] : store.Grid()) {
+      label[entry.record.id] = "g" + std::to_string(cid);
+      grid_ids[cid] = entry.record.id;
+    }
+    size_t index = 0;
+    for (const auto& entry : store.OffGrid()) label[entry.record.id] = "t" + std::to_string(index++);
+    const auto name = [&](uint64_t id) { return label.contains(id) ? label.at(id) : "gone" + std::to_string(id); };
+    const auto join = [](const std::vector<std::string>& xs) {
+      std::string out;
+      for (const auto& x : xs) out += (out.empty() ? "" : ",") + x;
+      return out.empty() ? std::string("-") : out;
+    };
+    const auto link = [&](const CheckpointRecord& record) {
+      return name(record.before) + ":" + std::to_string(store.saves_ - record.use.save);
+    };
+    std::vector<std::string> grid, tails, uses, ranks;
+    std::map<uint64_t, std::string> by_use;
+    for (const auto& [cid, record_id] : grid_ids) {
+      const auto& entry = store.Grid().at(cid);
+      const auto meta = mgr->Pool().GetNodeGdpCheckpoint(entry.node);
+      const size_t place = meta && meta->checkpoint_id == cid ? meta->token_pos : 0;
+      grid.push_back(std::to_string(cid) + ":" + std::to_string(place) + ":" + link(entry.record));
+      by_use[entry.record.use.order] = name(record_id);
+    }
+    for (const auto& entry : store.OffGrid()) {
+      tails.push_back(std::to_string(entry.tokens) + ":" + std::to_string(entry.charge) + ":" + link(entry.record));
+      by_use[entry.record.use.order] = name(entry.record.id);
+    }
+    for (const auto& [order, who] : by_use) uses.push_back(who);
+    const auto ranked = store.Rank();
+    for (const auto& c : ranked) {
+      ranks.push_back(name(c.id) + ":" + (c.before == store.kNone ? "0" : name(ranked[c.before].id)) + ":" +
+                      std::to_string(c.saved_tokens) + ":" + std::to_string(c.to_end) + ":" + FormatCost(c.cost));
+    }
+    std::ranges::sort(ranks);
+    ExpectEq("store.grid", exp[0], join(grid));
+    ExpectEq("store.tails", exp[1], join(tails));
+    ExpectEq("store.uses", exp[2], join(uses));
+    ExpectEq("store.ranks", exp[3], join(ranks));
+    const size_t tail_bytes = std::stoull(exp[4]);
+    ExpectEq("store.tailBytes", tail_bytes, store.OffGridBytes());
+    ExpectEq("store.totalBytes", tail_bytes + size_t(std::stoull(exp[5])) * store.GridEntryBytes(), store.TotalBytes());
+    const std::set<uint64_t> upgraded(store.Upgraded().begin(), store.Upgraded().end());
+    std::vector<std::string> replaced;
+    for (const uint64_t cid : upgraded) replaced.push_back(std::to_string(cid));
+    ExpectEq("store.upgraded", exp[6], join(replaced));
   }
 
   void Step(const std::string& action, const std::vector<std::string>& args) {
@@ -805,6 +975,8 @@ struct TraceRunner {
       CONF_CHECK(s.active, "captureCheckpoint on inactive slot");
       const bool refresh = s.cache_ctrl == "refresh";
       (void)mgr->CaptureCheckpoint(slot, s.seq_id, s.eff_tenant, std::span(s.tokens).first(s.written), s.images, refresh);
+    } else if (action == "storeOptional") {
+      StoreOptional(ParseModelKey(args), std::stoi(args[5]) != 0);
     } else if (action == "decodeStep") {
       const int slot = std::stoi(args[0]);
       const size_t add = size_t(std::stoi(args[1]));
@@ -880,13 +1052,11 @@ struct TraceRunner {
         mgr->DrainSpillCompletions();
       }
     } else if (action == "corruptDiskPage" || action == "corruptDiskCkpt") {
-      const std::array<int, 4> mk{std::stoi(args[0]), std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3])};
-      const auto it = model_key_map.find(mk);
-      if (it != model_key_map.end() && mgr->SpillStore()) {
-        const fs::path stem = mgr->SpillStore()->PageDirectory() / mgr->SpillStore()->PageFileStem(it->second);
-        const fs::path target = stem.string() + (action == "corruptDiskPage" ? ".kvp" : ".gdp");
-        if (fs::exists(target)) ToggleFileByte(target);
-      }
+      CONF_CHECK(mgr->SpillStore(), "the model has a page on the disk, and the code has no disk");
+      const std::string stem = mgr->SpillStore()->PageFileStem(RealKey(ParseModelKey(args)));
+      const fs::path target = mgr->SpillStore()->PageDirectory() / (stem + (action == "corruptDiskPage" ? ".kvp" : ".gdp"));
+      CONF_CHECK(fs::exists(target), "the code has no file for a page that the model has on the disk");
+      ToggleFileByte(target);
     } else if (action == "shrinkTail") {
       const bool allow_spill = std::stoi(args[0]) != 0;
       const bool inject_bind = std::stoi(args[1]) != 0;
@@ -968,6 +1138,7 @@ struct TraceRunner {
                                       slots[size_t(i)]->device.page_ids + table_len);
       ExpectEq("slot.devPageIds", exp_dev, FormatIntList(dev_prefix));
     }
+    VerifyStore(std::span(exp).subspan(idx));
   }
 };
 
@@ -989,6 +1160,7 @@ int main(int argc, char** argv) {
   RunDirectGuardChecks(scratch_root);
 
   std::unique_ptr<TraceRunner> runner;
+  fs::path trace_dir;
   size_t traces = 0, total_steps = 0;
   std::string line;
   while (std::getline(std::cin, line)) {
@@ -1001,10 +1173,11 @@ int main(int argc, char** argv) {
       const uint32_t pps = uint32_t(std::stoi(tok[4]));
       const uint32_t init_s = uint32_t(std::stoi(tok[5]));
       const uint32_t max_s = uint32_t(std::stoi(tok[6]));
+      const size_t cache_budget = std::stoull(tok[7]);
       g_where = "trace " + std::to_string(tidx) + " (" + label + ") init";
-      const fs::path dir = scratch_root / ("trace_" + std::to_string(tidx));
-      fs::remove_all(dir);
-      runner = std::make_unique<TraceRunner>(num_slots, pps, init_s, max_s, dir);
+      trace_dir = scratch_root / ("trace_" + std::to_string(tidx));
+      fs::remove_all(trace_dir);
+      runner = std::make_unique<TraceRunner>(num_slots, pps, init_s, max_s, cache_budget, trace_dir);
       ++traces;
     } else if (tok[0] == "STEP") {
       const int step_i = std::stoi(tok[1]);
@@ -1019,9 +1192,11 @@ int main(int argc, char** argv) {
       ++total_steps;
     } else if (tok[0] == "ENDTRACE") {
       runner.reset();
+      fs::remove_all(trace_dir);  // the spill files of all traces take gigabytes
     }
   }
+  RunStoreGuardChecks();  // last, so that code_mutants.py shows which store mutants the traces catch
   std::cout << "hy41-paged-kv conformance: replayed " << traces << " traces (" << total_steps
-            << " steps) + 8 direct guard suites: ALL MATCHED\n";
+            << " steps) + 11 direct guard suites: ALL MATCHED\n";
   return 0;
 }
