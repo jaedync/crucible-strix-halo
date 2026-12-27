@@ -678,6 +678,70 @@ void TestRetainedPrefixFieldsRoundTrip() {
     CHECK(!RetainedPrefix::FromFields(bad, untouched) && untouched.Clean());
 }
 
+// Issue #489: QsaUnifiedKvController shares the same reserve-deficit vs rate-limited PSI contraction policy.
+void TestPsiContractionPolicy() {
+  auto make_opts = [] {
+    auto opts = SmallPool(2, 4, 4);
+    opts.reserve_bytes = 1024;  // 4 segments (256 B each); headroom band ends at 2048 B
+    opts.idle_shrink_seconds = 0.0;
+    return opts;
+  };
+  auto fill_four_cold = [](Rig& rig) {
+    rig.Seed(1, MakeTokens(10, 16 * kKvPageTokens), 1);
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Counts().cold_cached_pages == 16);
+  };
+  auto sample = [](uint64_t avail, std::optional<double> psi_some, std::optional<double> psi_full = std::nullopt) {
+    auto s = HostWith(avail);
+    s.psi_some_avg10 = psi_some;
+    s.psi_full_avg10 = psi_full;
+    return s;
+  };
+
+  // MemAvailable deficit drains immediately until recovered, even while PSI some avg10 remains high.
+  {
+    const auto opts = make_opts();
+    Rig rig(opts);
+    fill_four_cold(rig);
+    rig.ctrl.SetHostPressureOverrideForTest(std::nullopt);
+    rig.ctrl.SetHostPressureProbeForTest([&] {
+      const uint32_t freed = 4 - rig.ctrl.Pool().AllocatedSegments();
+      return sample(opts.reserve_bytes - 512 + uint64_t(freed) * 256, 25.0);
+    });
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+  }
+
+  // High psi_some_avg10 with plentiful MemAvailable does not evict; within headroom band it respects cooldown.
+  {
+    const auto opts = make_opts();
+    Rig rig(opts);
+    fill_four_cold(rig);
+    rig.ctrl.SetHostPressureOverrideForTest(sample(uint64_t(1) << 40, 35.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 4 && rig.ctrl.Pool().Stats().cold_evictions == 0);
+
+    rig.ctrl.SetHostPressureOverrideForTest(sample(opts.reserve_bytes + 512, 15.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(5));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 3);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(6));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+
+    // Host-wide psi_full_avg10 >= 10.0 contracts with plentiful MemAvailable once cooldown elapses.
+    rig.ctrl.SetHostPressureOverrideForTest(sample(uint64_t(1) << 40, 25.0, 10.0));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 2);
+    rig.ctrl.AdvanceTimeForTest(std::chrono::seconds(11));
+    rig.ctrl.TickMaintenance();
+    CHECK(rig.ctrl.Pool().AllocatedSegments() == 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -705,6 +769,7 @@ int main() {
       {"RefusedForkLeavesThePrefixUnproven", TestRefusedForkLeavesThePrefixUnproven},
       {"RepeatedPromptWritesItsCheckpointOnce", TestRepeatedPromptWritesItsCheckpointOnce},
       {"RetainedPrefixFieldsRoundTrip", TestRetainedPrefixFieldsRoundTrip},
+      {"PsiContractionPolicy", TestPsiContractionPolicy},
   };
   // With CRUCIBLE_TEST_ONLY, one test runs: a failed CHECK ends the process, so this shows each failure of an old tree.
   const char* const only = std::getenv("CRUCIBLE_TEST_ONLY");

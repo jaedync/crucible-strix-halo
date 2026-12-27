@@ -1309,16 +1309,19 @@ class QsaUnifiedKvController {
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
     const nemochonk::HostPressureSample ps = pressure_.ReadFresh();
-    const bool host_tight = (ps.valid && ps.host_available_bytes < opts_.reserve_bytes) ||
-                            (ps.psi_some_avg10.has_value() && *ps.psi_some_avg10 >= 10.0);
-    if (host_tight) {
-      while (kv_pool_->CanShrinkTailSegment()) {
-        if (!ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) break;
-        const nemochonk::HostPressureSample after = pressure_.ReadFresh();
-        if (after.valid && after.host_available_bytes >= opts_.reserve_bytes &&
-            (!after.psi_some_avg10.has_value() || *after.psi_some_avg10 < 10.0)) {
-          break;
-        }
+    const uint64_t seg_bytes = uint64_t(kv_pool_->PagesPerSegment()) * opts_.page_payload_bytes;
+    if (nemochonk::HostBelowReserve(ps, opts_.reserve_bytes)) {
+      while (kv_pool_->CanShrinkTailSegment() &&
+             ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) {
+        last_psi_shrink_s_ = ElapsedSeconds();
+        if (!nemochonk::HostBelowReserve(pressure_.ReadFresh(), opts_.reserve_bytes)) break;
+      }
+      return;
+    }
+    if (nemochonk::PsiContractionEligible(ps, opts_.reserve_bytes, seg_bytes)) {
+      if (ElapsedSeconds() - last_psi_shrink_s_ >= nemochonk::kPsiShrinkCooldownSeconds &&
+          ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) {
+        last_psi_shrink_s_ = ElapsedSeconds();
       }
       return;
     }
@@ -1365,6 +1368,7 @@ class QsaUnifiedKvController {
   static constexpr double kExpandBackoffSeconds = 5.0;
   double expand_backoff_until_s_ = -1e9;
   double last_shrink_s_ = -100.0;
+  double last_psi_shrink_s_ = -1e9;
   bool pressure_ceiling_ = false;
 
   std::unique_ptr<KvPagePool> kv_pool_;

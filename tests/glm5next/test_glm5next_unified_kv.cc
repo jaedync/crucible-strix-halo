@@ -1417,7 +1417,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
     mgr.ReleaseSequence(1, 3, true);
   }
   CHECK(mgr.OpenSequence(0, 4, 4, kLocalTenant, std::vector<int>{91}, {}, 1, "auto", false).admitted);
-  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 10.0, true});
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{opts.reserve_bytes, 10.0, true});
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 2);
   CHECK(pool.Counts().active_unique_pages == 1);

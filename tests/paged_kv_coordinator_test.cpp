@@ -120,11 +120,12 @@ struct TestPolicy : PagedStoragePolicy<Storage> {
 static_assert(PagedKvFamilyPolicy<TestPolicy<false>>);
 static_assert(!std::is_polymorphic_v<PagedKvCoordinator<TestPolicy<false>>>);
 
-HostPressureSample Host(uint64_t available, std::optional<double> psi = {}) {
+HostPressureSample Host(uint64_t available, std::optional<double> psi = {}, std::optional<double> psi_full = {}) {
   HostPressureSample s;
   s.valid = true;
   s.host_available_bytes = available;
   s.psi_some_avg10 = psi;
+  s.psi_full_avg10 = psi_full;
   return s;
 }
 
@@ -761,6 +762,118 @@ void TestExpandStopsAtCeiling() {
   assert(kv.EnsurePagesOrExpand(16, 0) && kv.Pool().AllocatedSegments() == 3);
   assert(kv.ReleaseSegmentsJson(0).find("\"released_segments\":2") != std::string::npos);
   assert(storage.segments == std::set<uint32_t>{0});
+}
+
+// Issue #489: MemAvailable below reserve drains immediately until recovered, while PSI-only contraction
+// rate-limits to one segment per 10s avg10 window and ignores some-only spikes when host RAM is plentiful.
+void TestPressureContractionPolicy() {
+  auto make_four_cold = [](Storage& storage) {
+    storage = WithSegments(1);
+    KvSegmentControllerConfig cfg = Config(4, 1, 4, 2);
+    cfg.reserve_bytes = 4096;  // 4 segments (1024 B each); headroom band ends at 8192 B
+    cfg.idle_shrink_seconds = 0.0;
+    return cfg;
+  };
+  auto fill_four_cold = [](Kv<>& kv) {
+    assert(kv.Open(0, 1, Tokens(16 * kKvPageTokens, 1)));
+    kv.CanonicalizeCompletedBlocks(0, 1, 16);
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    assert(kv.Pool().AllocatedSegments() == 4 && kv.Pool().Counts().cold_cached_pages == 16);
+  };
+
+  // (a) Real MemAvailable deficit drains multiple segments in one call and stops once MemAvailable recovers,
+  // even while the 10s PSI EWMA remains high; immediate follow-up respects the PSI cooldown.
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    kv.SetHostPressureOverrideForTest(std::nullopt);
+    kv.SetHostPressureProbeForTest([&] {
+      const uint32_t freed = 4 - kv.Pool().AllocatedSegments();
+      return Host(cfg.reserve_bytes - 2048 + uint64_t(freed) * kv.SegmentBytes(), 25.0);
+    });
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2 && storage.segments.size() == 2);
+    // Still at reserve_bytes with high PSI some avg10, but inside the 10s cooldown from the deficit shrink.
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+    // A renewed MemAvailable deficit bypasses the PSI cooldown immediately.
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes - 1, 0.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 1 && storage.segments.size() == 1);
+  }
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes - 1, 0.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 1 && storage.segments.size() == 1);
+  }
+
+  // (b) High psi_some_avg10 with plentiful MemAvailable (e.g., capped sibling cgroup) does not evict cold KV,
+  // and (c) within the headroom band above reserve_bytes it shrinks at most one segment per 10s cooldown.
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    const uint64_t headroom_end = cfg.reserve_bytes + nemochonk::kPsiHeadroomSegments * kv.SegmentBytes();
+    kv.SetHostPressureOverrideForTest(Host(headroom_end, 35.0));
+    kv.MaybeContractSegments();
+    kv.AdvanceTimeForTest(std::chrono::seconds(20));
+    kv.MaybeContractSegments();
+    kv.SetHostPressureOverrideForTest(Host(uint64_t(1) << 40, 35.0, 9.9));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 4 && kv.Pool().Stats().cold_evictions == 0);
+
+    kv.SetHostPressureOverrideForTest(Host(headroom_end - 1, 15.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.MaybeContractSegments();
+    kv.AdvanceTimeForTest(std::chrono::seconds(5));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(6));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+  }
+
+  // (d) Host-wide psi_full_avg10 >= 10.0 contracts even with plentiful MemAvailable, rate-limited by cooldown.
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    kv.SetHostPressureOverrideForTest(Host(uint64_t(1) << 40, 25.0, 10.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(5));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(6));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+  }
+
+  // (e) Unknown MemAvailable (valid=false) with high psi_some_avg10 still shrinks safely, one segment per cooldown.
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    HostPressureSample no_meminfo{};
+    no_meminfo.psi_some_avg10 = 15.0;
+    kv.SetHostPressureOverrideForTest(no_meminfo);
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+  }
 }
 
 void TestEvictColdPagesWithoutDisk() {
@@ -1407,6 +1520,7 @@ int main() {
   TestStoreFuzzAgainstModel();
   TestBypassTenantBytes();
   TestExpandStopsAtCeiling();
+  TestPressureContractionPolicy();
   TestEvictColdPagesWithoutDisk();
   TestFailedSpillReturnsItsPage();
   TestFailedSpillInAReleaseFreesTheSlot();
