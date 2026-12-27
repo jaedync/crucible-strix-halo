@@ -56,8 +56,8 @@ struct Aggregate {
 }
 
 impl Sink for Aggregate {
-    fn buffered_tools(&self) -> Option<&std::collections::HashSet<String>> {
-        self.adapter.as_ref()?.buffered_tools()
+    fn delegate_input_buffering(&mut self) -> Option<&std::collections::HashSet<String>> {
+        self.adapter.as_mut()?.delegate_input_buffering()
     }
 
     fn chunk(&mut self, wire: &mut Wire, body: &Dict, out: &OutView) -> Res<()> {

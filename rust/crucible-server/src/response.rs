@@ -432,8 +432,8 @@ impl CompletionResponse {
     }
 
     fn configure_tool_stream(&mut self) {
-        let Some(names) = self.sink.as_ref().and_then(|sink| sink.buffered_tools()) else { return };
-        if let Some(stream) = self.tools.as_mut().and_then(|tools| tools.stream.as_mut()) {
+        let Some(stream) = self.tools.as_mut().and_then(|tools| tools.stream.as_mut()) else { return };
+        if let Some(names) = self.sink.as_mut().and_then(|sink| sink.delegate_input_buffering()) {
             stream.buffer_tools(names);
         }
     }
