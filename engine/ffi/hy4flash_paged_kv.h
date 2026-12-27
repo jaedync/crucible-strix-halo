@@ -282,6 +282,10 @@ struct Hy4FlashTailCheckpoint {
   BlockDigest suffix_hash;
   size_t tokens, charge;
   std::vector<uint8_t> state, rows;
+  std::vector<int> suffix;  // the tokens after the last full page
+  CheckpointRecord record{};
+  size_t TokenCount() const noexcept { return tokens; }
+  std::span<const int> Suffix() const noexcept { return suffix; }
 };
 
 class Hy4FlashPagedKvPolicy : public PagedStoragePolicy<Hy4FlashPagedStorage> {
@@ -404,7 +408,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
     if (!refresh && previous && checkpoints_.FindGrid(previous->checkpoint_id)) return true;
     const auto id = checkpoints_.NextGridId();
     auto bytes = device_.ExtractTurnCheckpoint(slot);
-    checkpoints_.StoreGrid(id, std::move(bytes));
+    checkpoints_.StoreGrid(id, std::move(bytes), pool_.SequenceBlockNode(seq, blocks - 1), n);
     if (!pool_.AttachGdpCheckpoint(seq, blocks - 1, id, StoredCheckpointBytes())) {
       checkpoints_.EraseGrid(id);
       return false;
@@ -457,11 +461,13 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
       return true;
     }
     const size_t tail_bytes = Geom().PartialTailBytes(rem);
-    const size_t charge = sizeof(OffGridEntry) + StoredCheckpointBytes() + tail_bytes;
-    OffGridEntry entry{key, hash, n, charge, device_.ExtractTurnCheckpoint(slot), std::vector<uint8_t>(tail_bytes)};
+    const auto suffix = p.ids.last(size_t(rem));
+    const size_t charge = sizeof(OffGridEntry) + StoredCheckpointBytes() + tail_bytes + suffix.size_bytes();
+    OffGridEntry entry{key, hash, n, charge, device_.ExtractTurnCheckpoint(slot), std::vector<uint8_t>(tail_bytes),
+                       {suffix.begin(), suffix.end()}};
     device_.TransferPartialTail(slot, n / kKvPageTokens, rem, entry.rows.data(), false);
     if (prior != tails.end()) checkpoints_.EraseOffGrid(prior);
-    checkpoints_.EvictFor(charge, std::max(checkpoints_.CacheBudgetBytes(), 2 * charge), false);
+    checkpoints_.EvictForOffGrid(charge, key, p.ids);
     checkpoints_.InsertOffGrid(std::move(entry));
     return true;
   }
@@ -501,7 +507,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
       // A shorter host tail stays valid until both the read and the attach succeed.
       const auto id = checkpoints_.NextGridId();
       const auto* keep = best.tail ? &**best.tail : nullptr;
-      if (!checkpoints_.StoreGrid(id, std::move(bytes), {}, true, keep)) continue;
+      if (!checkpoints_.StoreGrid(id, std::move(bytes), plan.matched_nodes[b - 1], n, {}, true, keep)) continue;
       if (pool_.AttachGdpCheckpointByKey(key, uint32_t(n), id, StoredCheckpointBytes())) return {n, id, {}};
       checkpoints_.EraseGrid(id);
     }

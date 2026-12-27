@@ -2,6 +2,7 @@
 #include "../../engine/ffi/hy4flash_paged_kv.h"
 #include "../../engine/ffi/hy4flash_backend.h"
 #include "../../engine/model/hy4flash/arena_plan.h"
+#include "../spill_test_helpers.h"
 
 #include <algorithm>
 #include <array>
@@ -278,6 +279,54 @@ void TestCheckpoints() {
   store.fail_restore = false;
   CHECK(m.OpenSequence(1, 15, 5, kLocalTenant, "fast", ids, images, "bypass").admitted);
   m.ReleaseSequence(1, 5, false);
+  m.Pool().CheckInvariants();
+}
+
+// Issue #375: one stream saves 40 checkpoints of a long conversation. The store holds 8. The checkpoint of an idle
+// conversation and the one at the start that two conversations share must stay.
+void TestBusyStreamKeepsIdleAndSharedCheckpoints() {
+  auto o = Options();
+  o.pages_per_segment = 256;
+  o.draft_enabled = false;
+  HostStorage store(o);
+  o.cache_budget_bytes = 8 * store.TurnCheckpointBytes();
+  Slot slot(store, 0, false);
+  Hy4FlashPagedKvManager m(store, o);
+  uint64_t seq = 0;
+  // Computes ids after its longest match and saves a checkpoint at each multiple of `step` and at the end.
+  const auto run = [&](const Ids& ids, size_t step) {
+    ++seq;
+    const auto open = m.OpenSequence(0, seq, seq, kLocalTenant, "", ids);
+    CHECK(open.admitted);
+    for (size_t n = open.matched_tokens; n < ids.size();) {
+      n = std::min(ids.size(), (n / step + 1) * step);
+      m.MarkWrittenTokens(seq, n);
+      m.CanonicalizeCompletedBlocks(0, seq, n / 64);
+      slot.Commit(std::span(ids).first(n), {}, 5);
+      CHECK(m.CaptureCheckpoint(0, seq, open.effective_tenant, std::span(ids).first(n)));
+    }
+    m.ReleaseSequence(0, seq, true);
+    CHECK(m.Checkpoints().TotalBytes() <= o.cache_budget_bytes);
+    return open.matched_tokens;
+  };
+  const auto text = [](size_t tokens, int seed) {
+    Ids ids(tokens);
+    std::iota(ids.begin(), ids.end(), seed);
+    return ids;
+  };
+  const auto after = [&](Ids start, size_t tokens, int seed) {
+    const auto more = text(tokens, seed);
+    start.insert(start.end(), more.begin(), more.end());
+    return start;
+  };
+  const auto idle = text(2560, 1000), start = text(2048, 4000), busy = text(40 * 64, 20000);
+  CHECK(run(idle, 4096) == 0);
+  CHECK(run(after(start, 40, 7000), 2048) == 0 && run(after(start, 50, 8000), 2048) == 2048);
+  CHECK(run(busy, 64) == 0);
+  CHECK(m.Pool().Stats().cold_evictions == 0);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "", after(idle, 9, 9000)) == 2560);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "", after(start, 9, 9000)) == 2048);
+  CHECK(m.PeekMatchTokens(kLocalTenant, "", after(busy, 9, 9000)) == 40 * 64);
   m.Pool().CheckInvariants();
 }
 
@@ -809,6 +858,51 @@ void TestBindAtomicityAndTableSafety() {
   CHECK(!store.HasSegment(1));
 }
 
+// The tails of a conversation stay while its pages are on disk. The second one still saves only the tokens after the first.
+void TestCheckpointPlacesWithPagesOnDisk(bool lose_first_pages) {
+  Scratch scratch;
+  auto o = Options();
+  o.initial_segments = o.max_segments = 1;
+  o.state_dir = scratch.root.string();
+  HostStorage store(o);
+  o.cache_budget_bytes = 8 * store.TurnCheckpointBytes();
+  Slot slot(store, 0);
+  Hy4FlashPagedKvManager m(store, o);
+  Ids ids(200);
+  std::iota(ids.begin(), ids.end(), 100);
+  const auto open = m.OpenSequence(0, 1, 1, kLocalTenant, "", ids);
+  CHECK(open.admitted);
+  for (const size_t n : {128, 130, 200}) {
+    m.MarkWrittenTokens(1, n);
+    m.CanonicalizeCompletedBlocks(0, 1, n / 64);
+    slot.Commit(std::span(ids).first(n), {}, 5);
+    CHECK(m.CaptureCheckpoint(0, 1, open.effective_tenant, std::span(ids).first(n)));
+  }
+  m.ReleaseSequence(0, 1, true);
+  CHECK(crucible::spill_test::RanksGridAt(m.Checkpoints(), 128));
+  // Another request takes all pages. A hot drive gets no more writes, so then only the third page is on disk.
+  m.SpillColdPages(lose_first_pages ? 1 : 4);
+  m.FlushSpills();
+  if (lose_first_pages) m.SetNvmeTempOverrideForTest(75);
+  CHECK(m.OpenSequence(0, 2, 2, kLocalTenant, "", Ids(256, 77), {}, "bypass").admitted);
+  m.ReleaseSequence(0, 2, false);
+  if (lose_first_pages) {  // The first tail is out of reach and leaves. The second one links to nothing.
+    const auto left = m.Checkpoints().Rank();
+    CHECK(left.size() == 1 && left[0].saved_tokens == 200 && left[0].record->before == 0);
+    return;
+  }
+  CHECK(m.Checkpoints().GridCount() == 0 && m.Checkpoints().OffGridCount() == 2);
+  for (const auto& c : m.Checkpoints().Rank()) {
+    CHECK(c.at.node == crucible::kInvalidTreeNode && c.saved_tokens == (c.at.tokens == 200 ? 70 : 130));
+  }
+  // A prompt that ends before the tails gets the grid checkpoint from disk.
+  const auto hit = m.OpenSequence(0, 3, 3, kLocalTenant, "", std::span(ids).first(129));
+  CHECK(hit.admitted && hit.matched_tokens == 128);
+  CHECK(crucible::spill_test::RanksGridAt(m.Checkpoints(), 128));
+  m.ReleaseSequence(0, 3, false);
+  m.Pool().CheckInvariants();
+}
+
 void TestAdmitWaitEvictsMatchedPrefix() {
   for (const bool use_tail : {true, false}) {
     Scratch scratch;
@@ -1046,10 +1140,12 @@ int main() try {
   TestSession();
   TestPlanes();
   TestCheckpoints();
+  TestBusyStreamKeepsIdleAndSharedCheckpoints();
   TestExactAndPeriodic();
   TestLifoAndForks();
   TestResize();
   TestSpill();
+  for (const bool lose_first_pages : {false, true}) TestCheckpointPlacesWithPagesOnDisk(lose_first_pages);
   TestBindAtomicityAndTableSafety();
   TestAdmitWaitEvictsMatchedPrefix();
   TestNoUselessPausePastMaxPool();

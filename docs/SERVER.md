@@ -681,9 +681,10 @@ Exact mode (`CRUCIBLE_EXACT=1`) preserves bit-identical prefill output:
 - Starting the server or engine with `--prefill-checkpoint-interval` above `0` fails at startup under `CRUCIBLE_EXACT=1`.
 
 Requests with `cache_control: "bypass"` skip mid-prefill splits and save zero checkpoints.
-Resident checkpoint hits promote their LRU entries on all four paged-KV families so shared prefixes survive mid-prefill checkpoint bursts.
-On Qwen4 and Flash-Next, a full host store drops the checkpoint that costs least to lose: few saved tokens, a long time without use, or a place far before the end of its conversation.
+A checkpoint hit counts as a use, so shared prefixes survive mid-prefill checkpoint bursts.
+On each paged-KV family, also Hy4.1-flash, a full host store drops the checkpoint that costs least to lose: few saved tokens, a long time without use, or a place far before the end of its conversation.
 Thus an idle long conversation keeps its last checkpoint while another conversation works.
+On all of them except Qwen4 and Flash-Next, checkpoints at page boundaries and inside a page share the whole host budget.
 When `(ctx / interval) * checkpoint_bytes` exceeds the active host checkpoint budget, the engine writes a sizing warning to stderr at startup.
 Use `--conversation-cache-mib` to size the host checkpoint budget for your prompt length and interval:
 

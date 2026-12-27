@@ -27,14 +27,15 @@ inline bool TouchCheckpointLru(std::list<uint64_t>& lru, IndexMap& index, uint64
 
 // Drops off-grid checkpoints whose last full page left both the pool and the spill tier.
 // Sets prune_recheck when a page stays alive only on disk or in flight, because disk eviction
-// does not increment pool.Stats().cold_evictions.
-template <class OffGridList>
+// does not increment pool.Stats().cold_evictions. on_drop gets each entry just before it leaves.
+template <class OffGridList, class OnDrop = decltype([](const auto&) {})>
 inline size_t PruneOrphanedOffGridCheckpoints(const KvPagePool& pool,
                                               nemochonk::KvPageSpillStore* spill_store,
                                               OffGridList& off_grid_ckpts,
                                               size_t& off_grid_used_bytes,
                                               uint64_t& pruned_at_evictions,
-                                              bool& prune_recheck) {
+                                              bool& prune_recheck,
+                                              OnDrop on_drop = {}) {
   const uint64_t evictions = pool.Stats().cold_evictions;
   if (evictions == pruned_at_evictions && !prune_recheck) return 0;
   pruned_at_evictions = evictions;
@@ -48,6 +49,7 @@ inline size_t PruneOrphanedOffGridCheckpoints(const KvPagePool& pool,
       prune_recheck = true;
       ++it;
     } else {
+      on_drop(*it);
       off_grid_used_bytes -= it->charge;
       it = off_grid_ckpts.erase(it);
       ++removed;
@@ -93,7 +95,7 @@ struct KvSpillWriter {
     if (!replace && (store.HasPendingGdp(item.key) || store.HasGdpCheckpoint(item.key))) return Result::Unneeded;
     const auto it = checkpoints.find(id);
     if (it == checkpoints.end()) return Result::Unneeded;  // The host cache can evict state independently.
-    const auto& bytes = Payload(it->second);
+    const auto& bytes = it->second.data;
     SpillTicket ticket;
     if (pool.TryReserveAuxiliarySpill(bytes.size(), clock, ticket) != SpillDecision::Enqueue) return Result::Blocked;
     try {
@@ -169,12 +171,6 @@ struct KvSpillWriter {
     backend.ExtractKvPage(page_id, bytes.data());
     if (RecordedDeviceFailures() != failures) return std::nullopt;
     return bytes;
-  }
-
-  // Qwen stores the state with its LRU metadata. The other controllers store byte vectors.
-  static const std::vector<uint8_t>& Payload(const typename Checkpoints::mapped_type& entry) {
-    if constexpr (requires { entry.data; }) return entry.data;
-    else return entry;
   }
 };
 

@@ -195,6 +195,9 @@ struct Dsv41OffGridCheckpoint {
   std::vector<uint8_t> ckpt_bytes;
   std::vector<uint8_t> tail_bytes;
   size_t charge = 0;
+  CheckpointRecord record{};
+  size_t TokenCount() const noexcept { return tokens; }
+  std::span<const int> Suffix() const noexcept { return std::span(suffix).last(tokens % kKvPageTokens); }
 };
 
 class Dsv41PagedKvPolicy : public PagedStoragePolicy<Dsv41PagedStorage> {
@@ -418,7 +421,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     const uint64_t id = checkpoints_.NextGridId();
     if (!pool_.AttachGdpCheckpoint(seq_id, block, id, StoredCheckpointBytes())) return false;
     if (existing) checkpoints_.EraseGrid(existing->checkpoint_id);
-    checkpoints_.StoreGrid(id, std::move(bytes));
+    checkpoints_.StoreGrid(id, std::move(bytes), pool_.SequenceBlockNode(seq_id, block), (block + 1) * kKvPageTokens);
     // A complete decoder can supersede an encoder-only file under the same key.
     if (SpillStore() && windows != Windows::Encoder) {
       const auto key = pool_.SequenceBlockKey(seq_id, block);
@@ -466,15 +469,13 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
       }
       if (Replace(it->ckpt_bytes, windows, refresh)) extract(*it);
       const size_t actual = it->ckpt_bytes.size() + tail_bytes + it->suffix.size() * sizeof(int) + sizeof(OffGridEntry);
-      const size_t growth = actual - std::min(actual, it->charge);
-      if (growth) {
-        checkpoints_.EvictFor(growth, std::max(checkpoints_.CacheBudgetBytes(), 2 * actual), false, {}, &*it);
-      }
+      const bool grew = actual > it->charge;
+      // The entry has its new size first, so a failed allocation in EvictFor leaves the byte count correct.
       checkpoints_.RechargeOffGrid(it, actual);
+      if (grew) checkpoints_.EvictFor(0, std::max(checkpoints_.CacheBudgetBytes(), 2 * actual), {}, {}, &*it);
       return;
     }
-    checkpoints_.EvictFor(charge, std::max<size_t>(checkpoints_.CacheBudgetBytes(), 2 * charge),
-                          /*prefer_evict_off_grid=*/false);
+    checkpoints_.EvictForOffGrid(charge, key, ids);
     OffGridEntry entry{.tenant = tenant,
                        .last_full_key = key,
                        .tokens = n,
@@ -552,7 +553,8 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
       const uint64_t id = checkpoints_.NextGridId(), resident_id = resident ? resident->checkpoint_id : 0;
       const std::array<uint64_t, 2> pinned{best.grid_id, resident_id};
       const OffGridEntry* keep = best.off_grid ? &**best.off_grid : nullptr;
-      if (!checkpoints_.StoreGrid(id, std::move(bytes), pinned, /*optional=*/true, keep)) continue;
+      if (!checkpoints_.StoreGrid(id, std::move(bytes), plan.matched_nodes[b], n, pinned, /*optional=*/true, keep))
+        continue;
       if (!pool_.AttachGdpCheckpointByKey(key, uint32_t(n), id, StoredCheckpointBytes())) {
         checkpoints_.EraseGrid(id);
         continue;
