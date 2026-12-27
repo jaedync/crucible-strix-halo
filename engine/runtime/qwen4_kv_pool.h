@@ -1214,6 +1214,10 @@ class QsaUnifiedKvController {
     expand_backoff_until_s_ = -1e9;
     last_shrink_s_ = ElapsedSeconds();
     last_high_usage_s_ = last_shrink_s_;
+    if (retiring_from_pressure_) {
+      last_psi_shrink_s_ = last_shrink_s_;
+      retiring_from_pressure_ = false;
+    }
     return true;
   }
 
@@ -1275,6 +1279,7 @@ class QsaUnifiedKvController {
     const bool can_spill = allow_spill_cold && spill_store_ != nullptr;
     const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill, reason);
     if (!sr.started) return false;
+    retiring_from_pressure_ = (reason == ShrinkReason::Pressure);
     // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
     // are disjoint: a spill reads the retiring segment, and a move writes outside it.
     try {
@@ -1313,17 +1318,16 @@ class QsaUnifiedKvController {
     if (nemochonk::HostBelowReserve(ps, opts_.reserve_bytes)) {
       while (kv_pool_->CanShrinkTailSegment() &&
              ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) {
-        last_psi_shrink_s_ = ElapsedSeconds();
         if (!nemochonk::HostBelowReserve(pressure_.ReadFresh(), opts_.reserve_bytes)) break;
       }
       return;
     }
-    if (nemochonk::PsiContractionEligible(ps, opts_.reserve_bytes, seg_bytes)) {
-      if (ElapsedSeconds() - last_psi_shrink_s_ >= nemochonk::kPsiShrinkCooldownSeconds &&
-          ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) {
-        last_psi_shrink_s_ = ElapsedSeconds();
+    if (nemochonk::PsiContractionEligible(ps, opts_.reserve_bytes, seg_bytes) &&
+        ElapsedSeconds() - last_psi_shrink_s_ >= nemochonk::kPsiShrinkCooldownSeconds) {
+      if (ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Pressure) ||
+          kv_pool_->HasRetiringSegment()) {
+        return;
       }
-      return;
     }
     if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
       // Each shrink restarts the idle timer.
@@ -1369,6 +1373,7 @@ class QsaUnifiedKvController {
   double expand_backoff_until_s_ = -1e9;
   double last_shrink_s_ = -100.0;
   double last_psi_shrink_s_ = -1e9;
+  bool retiring_from_pressure_ = false;
   bool pressure_ceiling_ = false;
 
   std::unique_ptr<KvPagePool> kv_pool_;

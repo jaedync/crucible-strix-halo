@@ -1612,6 +1612,12 @@ void TestDynamicSegmentExpandShrinkAndRelocation() {
   CHECK(!ParsePsiFullAvg10("full avg10=-1.0 avg60=0.00\n").has_value());
   CHECK(!ParsePsiSomeAvg10("some avg10=nan avg60=0.00\n").has_value());
   CHECK(!ParsePsiFullAvg10("full avg10=nan avg60=0.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=-inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=-inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiSomeAvg10("some avg10=+inf avg60=0.00\n").has_value());
+  CHECK(!ParsePsiFullAvg10("full avg10=+inf avg60=0.00\n").has_value());
 }
 
 // 14. Randomized dynamic segment expand/shrink + relocation + LIFO preemption fuzzer (20,000 steps).

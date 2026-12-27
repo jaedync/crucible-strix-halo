@@ -260,6 +260,10 @@ class KvSegmentController {
     storage_.FreeSegment(*id);
     if (!pool_.FinalizeShrinkTailSegment(*id)) throw std::logic_error("retired KV segment still has pages");
     last_shrink_s_ = NoteResize();
+    if (retiring_from_pressure_) {
+      last_psi_shrink_s_ = last_shrink_s_;
+      retiring_from_pressure_ = false;
+    }
     return true;
   }
   // Returns true when this call freed one segment.
@@ -274,6 +278,7 @@ class KvSegmentController {
     // Without a disk no write completes, so a cold page must never enter Spilling.
     const auto shrink = pool_.BeginShrinkTailSegment(clk, allow_spill_cold && spill_store_ != nullptr, reason);
     if (!shrink.started) return false;
+    retiring_from_pressure_ = (reason == ShrinkReason::Pressure);
     // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
     // are disjoint: a spill reads the retiring segment, and a move writes outside it.
     try {
@@ -310,17 +315,15 @@ class KvSegmentController {
     const HostPressureSample ps = pressure_.ReadFresh();
     if (nemochonk::HostBelowReserve(ps, config_.reserve_bytes)) {
       while (pool_.CanShrinkTailSegment() && ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) {
-        last_psi_shrink_s_ = ElapsedSeconds();
         if (!nemochonk::HostBelowReserve(pressure_.ReadFresh(), config_.reserve_bytes)) break;
       }
       return;
     }
-    if (nemochonk::PsiContractionEligible(ps, config_.reserve_bytes, SegmentBytes())) {
-      if (ElapsedSeconds() - last_psi_shrink_s_ >= nemochonk::kPsiShrinkCooldownSeconds &&
-          ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Pressure)) {
-        last_psi_shrink_s_ = ElapsedSeconds();
+    if (nemochonk::PsiContractionEligible(ps, config_.reserve_bytes, SegmentBytes()) &&
+        ElapsedSeconds() - last_psi_shrink_s_ >= nemochonk::kPsiShrinkCooldownSeconds) {
+      if (ShrinkTailSegmentNow(/*allow_spill_cold=*/false, ShrinkReason::Pressure) || pool_.HasRetiringSegment()) {
+        return;
       }
-      return;
     }
     if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
       // Each shrink restarts the idle timer.
@@ -704,6 +707,7 @@ class KvSegmentController {
   double last_expand_s_ = kNever;
   double last_shrink_s_ = kNever;
   double last_psi_shrink_s_ = kNever;
+  bool retiring_from_pressure_ = false;
   double expand_backoff_until_s_ = kNever;
   bool pressure_ceiling_ = false;
   uint64_t cached_day_id_ = 0;

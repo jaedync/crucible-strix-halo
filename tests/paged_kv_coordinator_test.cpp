@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <new>
 #include <random>
@@ -874,6 +875,74 @@ void TestPressureContractionPolicy() {
     kv.MaybeContractSegments();
     assert(kv.Pool().AllocatedSegments() == 3);
   }
+
+  // (f) Direct PsiContractionEligible checks: NaN/Inf, saturated headroom, reserve_bytes == 0, and LXC GPU counters.
+  {
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const uint64_t umax = std::numeric_limits<uint64_t>::max();
+
+    assert(!nemochonk::PsiContractionEligible(Host(0, qnan, qnan), 4096, 1024));
+    assert(!nemochonk::PsiContractionEligible(Host(0, inf, inf), 4096, 1024));
+    assert(!nemochonk::PsiContractionEligible(Host(0, -inf, -inf), 4096, 1024));
+    assert(nemochonk::PsiContractionEligible(Host(umax, qnan, 10.0), 4096, 1024));
+    assert(nemochonk::PsiContractionEligible(Host(0, 15.0, qnan), 4096, 1024));
+
+    // Saturated headroom and reserve_bytes == 0.
+    assert(nemochonk::PsiContractionEligible(Host(umax - 1, 15.0), 4096, umax));
+    assert(nemochonk::PsiContractionEligible(Host(umax - 1, 15.0), umax, 1024));
+    assert(nemochonk::PsiContractionEligible(Host(4095, 15.0), 0, 1024));
+    assert(!nemochonk::PsiContractionEligible(Host(4096, 15.0), 0, 1024));
+    assert(!nemochonk::PsiContractionEligible(Host(0, 15.0), 0, 0));
+    assert(nemochonk::PsiContractionEligible(Host(0, 15.0, 10.0), 0, 0));
+
+    // LXC containers: gpu_stale acts as unknown headroom, and low GPU free memory triggers despite plentiful host RAM.
+    HostPressureSample stale = Host(uint64_t(1) << 40, 15.0, 0.0);
+    stale.gpu_stale = true;
+    assert(nemochonk::PsiContractionEligible(stale, 4096, 1024));
+    stale.psi_some_avg10 = 9.9;
+    assert(!nemochonk::PsiContractionEligible(stale, 4096, 1024));
+
+    HostPressureSample lxc = Host(uint64_t(1) << 40, 15.0, 0.0);
+    nemochonk::GpuMemCounters gpu{};
+    gpu.gtt_total = 16384;
+    gpu.gtt_used = 8192;  // gpu_free = 8192 == reserve(4096) + 4*1024
+    lxc.gpu = gpu;
+    assert(!nemochonk::PsiContractionEligible(lxc, 4096, 1024));
+    lxc.gpu->gtt_used = 8193;  // gpu_free = 8191 < 8192
+    assert(nemochonk::PsiContractionEligible(lxc, 4096, 1024));
+    lxc.gpu->gtt_used = 20000;  // used > capacity clamps gpu_free to 0
+    assert(nemochonk::PsiContractionEligible(lxc, 4096, 1024));
+  }
+
+  // (g) Idle contraction proceeds during the 10s PSI cooldown when idle_shrink_seconds < 10.0,
+  // and manual shrinks leave last_psi_shrink_s_ unchanged.
+  {
+    Storage storage;
+    auto cfg = make_four_cold(storage);
+    cfg.idle_shrink_seconds = 2.0;
+    Kv<> kv(storage, cfg);
+    assert(kv.Open(0, 1, Tokens(16 * kKvPageTokens, 1)));
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/false);
+    assert(kv.Pool().AllocatedSegments() == 4);
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes + 512, 15.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(3));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+  }
+  {
+    Storage storage;
+    const auto cfg = make_four_cold(storage);
+    Kv<> kv(storage, cfg);
+    fill_four_cold(kv);
+    assert(kv.ShrinkTailSegmentNow(/*allow_spill_cold=*/false));
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes + 512, 15.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+  }
 }
 
 void TestEvictColdPagesWithoutDisk() {
@@ -904,6 +973,72 @@ struct DiskFolder {
     return cfg;
   }
 };
+
+// Issue #489: async retiring segments with an in-flight SSD spill must still arm the 10s PSI cooldown
+// when TryFinalizeRetiringSegment finishes, for both PSI-only contraction and recovered reserve deficits.
+void TestAsyncPressureContractionCooldown() {
+  auto make_cfg = [](const DiskFolder& disk) {
+    auto cfg = disk.Use(Config(4, 1, 4, 2));
+    cfg.reserve_bytes = 4096;  // 4 segments (1024 B each); headroom band ends at 8192 B
+    cfg.idle_shrink_seconds = 0.0;
+    cfg.state_disk_write_delay_ms = 120;
+    return cfg;
+  };
+  auto seed_with_tail_spill = [](Kv<>& kv) {
+    // 14 of 16 pages leaves 2 free pages (== low_water), so ReleaseSequence keeps pages cold until SpillColdPages.
+    assert(kv.Open(0, 1, Tokens(14 * kKvPageTokens, 1)));
+    kv.CanonicalizeCompletedBlocks(0, 1, 14);
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    assert(kv.Pool().AllocatedSegments() == 4 && kv.Pool().Counts().cold_cached_pages == 14);
+    assert(kv.SpillColdPages(1) == 1 && kv.Pool().Counts().spilling_pages == 1);
+  };
+
+  // PSI-only async retire arms cooldown when the spill completes and TryFinalizeRetiringSegment frees the segment.
+  {
+    const DiskFolder disk("crucible-coord-psi-async");
+    Storage storage = WithSegments(1);
+    const auto cfg = make_cfg(disk);
+    Kv<> kv(storage, cfg);
+    seed_with_tail_spill(kv);
+    kv.SetHostPressureOverrideForTest(Host(cfg.reserve_bytes + 512, 15.0));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().HasRetiringSegment() && kv.Pool().AllocatedSegments() == 4);
+    kv.SpillStore()->Flush();
+    kv.MaybeContractSegments();
+    assert(!kv.Pool().HasRetiringSegment() && kv.Pool().AllocatedSegments() == 3);
+    // Immediate follow-up tick must respect the 10s cooldown armed on finalization.
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.AdvanceTimeForTest(std::chrono::seconds(11));
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 2);
+    kv.FlushSpills();
+    kv.Pool().CheckInvariants();
+  }
+
+  // HostBelowReserve async retire that recovers MemAvailable >= reserve_bytes must also arm the PSI cooldown.
+  {
+    const DiskFolder disk("crucible-coord-deficit-async");
+    Storage storage = WithSegments(1);
+    const auto cfg = make_cfg(disk);
+    Kv<> kv(storage, cfg);
+    seed_with_tail_spill(kv);
+    kv.SetHostPressureOverrideForTest(std::nullopt);
+    kv.SetHostPressureProbeForTest([&] {
+      const uint64_t avail = kv.Pool().AllocatedSegments() == 4 ? cfg.reserve_bytes - 1024 : cfg.reserve_bytes;
+      return Host(avail, 25.0);
+    });
+    kv.MaybeContractSegments();
+    assert(kv.Pool().HasRetiringSegment() && kv.Pool().AllocatedSegments() == 4);
+    kv.SpillStore()->Flush();
+    kv.MaybeContractSegments();
+    assert(!kv.Pool().HasRetiringSegment() && kv.Pool().AllocatedSegments() == 3);
+    kv.MaybeContractSegments();
+    assert(kv.Pool().AllocatedSegments() == 3);
+    kv.FlushSpills();
+    kv.Pool().CheckInvariants();
+  }
+}
 
 template <class F>
 bool Throws(F f) {
@@ -1521,6 +1656,7 @@ int main() {
   TestBypassTenantBytes();
   TestExpandStopsAtCeiling();
   TestPressureContractionPolicy();
+  TestAsyncPressureContractionCooldown();
   TestEvictColdPagesWithoutDisk();
   TestFailedSpillReturnsItsPage();
   TestFailedSpillInAReleaseFreesTheSlot();
