@@ -1,6 +1,6 @@
 # Crucible
 
-Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.60.0` adds [request listing and cancellation](docs/SERVER.md) and speeds up [Hy4.1-flash](docs/HY4_FLASH_DESIGN.md).
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). Version `v0.61.0` stops [tool call loops](docs/SERVER.md#tool-calls) and speeds up [GLM-5.3-Flash](docs/GLM5.md) prefill.
 
 | Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
 |---|---|---:|---:|---:|---:|
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.60.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.61.0 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```

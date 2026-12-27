@@ -3,6 +3,66 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.61.0 (2026-12-27)
+
+### Tool call loops
+
+The server now stops exact token loops in tool call arguments that it holds before transmission (#490, closes #481).
+The guard applies to `/v1/chat/completions`, `/v1/messages` and `/v1/responses`.
+It uses at most 6 KiB per detector and leaves the logits unchanged.
+
+- `--tool-loop-guard on|off` defaults to `on`. The server disables the guard with `CRUCIBLE_EXACT=1` or `ignore_eos`.
+- The guard checks for a cycle of 1 to 256 tokens. It requires at least 16 consecutive copies and at least 2,048 tokens in total.
+- For cycles with fewer than 8 distinct tokens, the minimum increases to 8,192 tokens. Use `--tool-loop-guard off` for arguments that need this much repetition.
+- The server immediately cancels the job to free the engine slot. It logs `crucible_tool_loop_guard` and returns the call as text with `tool_call_invalid: "tool_call_loop"`.
+- With `--tool-call-retry`, the server can retry once without the repeated tokens. If the retry fails, the client gets the original fallback.
+
+### Host checkpoints
+
+NemoChonk, GLM-5.3, DeepSeek-V4.1 and Hy4.1-flash now use one budget for page-aligned checkpoints and off-grid tails (#491, addresses #375).
+Either type can use the full budget instead of half.
+
+- We moved `HostCheckpointStore` to `engine/runtime/host_checkpoint_store.h`. It evicts the checkpoint that costs the least to lose, as in Qwen4 (#471, #474).
+- The cost depends on unique token savings, distance from the end of the text, age and size in bytes. The store measures age in saves since the last use.
+- The store reads the current prefix tree links from `KvPagePool` each time it ranks checkpoints. If the last full page of a tail is on disk, the store uses the link from the last save.
+- NemoChonk removes obsolete tails before it makes room for a new page-aligned checkpoint. DeepSeek-V4.1 counts the extra bytes of a growing tail before eviction.
+
+### KV cache under memory pressure
+
+`KvSegmentController` and `QsaUnifiedKvController` now distinguish a host memory deficit from a pressure stall information (PSI) signal (#492, fixes #489).
+
+- `HostBelowReserve` checks whether `MemAvailable` is below `reserve_bytes`. If so, the controllers immediately release segments until available memory recovers.
+- At or above the reserve, `PsiContractionEligible` checks whether PSI warrants a release. The controllers release at most one tail segment per 10 seconds for PSI. They use `retiring_from_pressure_` to start this interval when the release finishes, even if a disk write delays it. Idle contraction can continue during this interval.
+- The controllers check both `full avg10` and `some avg10` in `/proc/pressure/memory`. They ignore isolated `some avg10` spikes from sibling cgroups when the host and GPU have ample free memory.
+- In LXC containers, the controllers also check GPU memory counters (`ps.gpu`) and whether the readings are stale (`ps.gpu_stale`).
+
+### GLM-5.3-Flash prefill
+
+We calibrated the cost table for adaptive multi-token prediction (MTP) and accelerated the mHC, MLA, KDA, indexer and MoE router kernels (#486).
+In paired A/B/B/A tests on a Radeon 8060S with ROCm 10.2, cold prefill throughput rose by **2.56% at 4K** and **2.12% at 16K**.
+
+- All 282 plugin kernels had zero register spills and used zero scratch bytes.
+- Raw prefill logits matched `v0.60.0` byte for byte in default and exact modes. With `CRUCIBLE_EXACT=1`, all 628 greedy token IDs matched.
+
+### Muse token counts
+
+The scheduler counts `<|start|>` tokens in the active frame until it matches the full `<|start|>assistant` marker (#493, follow-up to #462).
+This also applies when the marker spans multiple tokens.
+Turn counts now agree with `MuseGlimmerStreamParser` for literal, repeated, split and truncated markers.
+
+### Formal verification
+
+The verification records now match the code for all nine active suites (#488, #494).
+
+- TLC gave the expected results for `sched-fork-pd` (100/100), the new `sched-fairness` suite (7/7) and `pd-usb4-lease` (31/31).
+- The `hy41-paged-kv` model now covers the shared checkpoint budget and eviction by cost. All 60 TLC checks gave the expected results. The tests detected all 63 code mutants.
+- We replayed 225 traces with ASan and UBSan. `check_traces.py` confirmed all 17 invariants in all 11,005 states.
+- We updated the `qsa-kv-slab` and `state-spill` records to match `4ea1f8d`.
+
+### Installation
+
+We pinned the SHA-256 digest of `SHA256SUMS` for `v0.60.0` in `install.sh` (#487).
+
 ## v0.60.0 (2026-12-26)
 
 ### List and cancel requests
