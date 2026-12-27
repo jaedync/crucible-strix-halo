@@ -89,6 +89,11 @@ The handler also runs the 133 traces with a completed reply. The remaining 139 e
 The mutant runner copies the source, compiles alternatives and enables one per process.
 It requires a passing baseline and a failing replay. A compile error does not count as detection.
 
+The replay caught all 27 Rust changes in a fresh single-branch clone.
+They include the 22 changes in the table and both defect controls.
+Three additional checks bypass the prior-call gate, report a cut as a stop, or repeat the thought during takeover.
+The runner changes only the temporary copy. The replay caught the removal of the `answered` check on its own.
+
 ## Reproduce on a CPU
 
 Start at the repository root. Set `FV_MJS` to `scripts/fv.mjs` from the `formal-verification` skill.

@@ -12,7 +12,7 @@ All paths below start at `rust/crucible-server/src/sched/`.
 
 | File | Effect on this model |
 | --- | --- |
-| `backend.rs` | The shared state moved to `backend/shared.rs`. The lock now covers pending tokens, builders and their reservations. Job ownership ends at `forget_job`. |
+| `backend.rs` | The shared state moved to `backend/shared.rs`. The lock now covers pending tokens, builders and their reservations. A terminal event removes the job from `owned`. `forget_job` clears any remaining ownership, decrements `outstanding` and removes pixel files (lines 400-424). |
 | `batch_backend.rs` | Lines 854-876 reserve tokens before payload construction. Lines 862-866 allow an accepted continuation past the limit. Its tokens still count against new work. |
 | `batch.rs` | Admission moved to `batch/admit.rs`. The worker keeps the charge across the open and returns the slot on a compile wait. A release now clears ownership immediately. The new per-pass cap does not change one open. |
 | `link.rs` | The owned send, token parser and shutdown changes preserve the gap between a send and a reply. See lines 52-56 and 442-455. |
