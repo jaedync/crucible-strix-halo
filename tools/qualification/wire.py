@@ -94,7 +94,10 @@ class Client:
                    enable_thinking=thinking, cache_control=cache, stream=True, return_token_ids=True,
                    stream_options={"include_usage": True}, ignore_eos=thinking)
         with self.open(CHAT, req) as (reply, start):
-            return read_tokens(reply, start, thinking)
+            row = read_tokens(reply, start, thinking)
+        if cache == "bypass":
+            require(row["cached_tokens"] == 0, "Chat bypass used a cached prefix")
+        return row
 
 
 def read_tokens(response, start, thinking=False):

@@ -44,7 +44,8 @@ class Handler(BaseHTTPRequestHandler):
         if s.fault == "wrong-pack":
             arch = "unexpected"
         routes = {
-            "/v1/identity": dict(version="test", commit="mock", model=dict(id=s.args.model_id, arch=arch, constraint_ready=s.fault != "no-grammar"),
+            "/v1/identity": dict(version="test", commit="mock", weights=dict(manifest_sha256="same"),
+                                 model=dict(id=s.args.model_id, arch=arch, constraint_ready=s.fault != "no-grammar"),
                                  effective_runtime_flags=flags),
             "/health": dict(status="ok", sessions=s.args.streams, context=s.args.ctx,
                             active=len(s.active), queued=0),
@@ -135,6 +136,8 @@ class Handler(BaseHTTPRequestHandler):
             import zlib
             token = zlib.crc32(images[0]) % 100000
         cached = 64 if len(req["messages"]) > 1 and s.fault != "followup" else 0
+        if s.fault == "chat-hit" and req.get("cache_control") == "bypass":
+            cached = 64
         self.stream(req, 128, cached, token)
 
     def complete(self, req):
@@ -160,6 +163,8 @@ class Handler(BaseHTTPRequestHandler):
             s.prefixes.add((tenant, key[:-1]))
             s.prefixes.add((tenant, key))
         if s.fault == "miss" or (s.fault == "restart" and s.restored):
+            cached = 0
+        if s.fault == "late-miss" and len(ids) >= 640:
             cached = 0
         if s.fault == "reuse" and s.args.streams > 1:
             cached = min(cached, 64)
@@ -327,6 +332,13 @@ class FamilyQualification(unittest.TestCase):
                     self.assertEqual(result["verdict"], "FAIL", row)
                     self.assertIn(symptom, " ".join(result["errors"]))
 
+    def test_late_misses_and_chat_cache_contamination(self):
+        for battery, fault, error in [("warm_cancel_soak", "late-miss", "warm"), ("vision_fuzz", "chat-hit", "bypass")]:
+            with self.subTest(fault=fault):
+                row = self.exercise(battery, fault)
+                self.assertEqual(row["verdict"], "FAIL")
+                self.assertIn(error, str(row["batteries"][battery]["errors"]))
+
     def test_serial_proposals_do_not_prove_packed_verification(self):
         row = self.exercise("concurrency_exact", "serial")
         self.assertEqual(row["verdict"], "FAIL")
@@ -421,7 +433,8 @@ class FamilyQualification(unittest.TestCase):
             row["servers"] = [dict(phase="native", manifest="one")]
             row["metrics"][metric] = 100
             row["batteries"]["detailed_perf"]["verdict"] = "PASS"
-            ref = json.loads(json.dumps(dict(schema=1, families=dict(qwen4=row))))
+            row["verdict"] = "PASS"
+            ref = json.loads(json.dumps(dict(schema=1, verdict="PASS", families=dict(qwen4=row))))
             run = SimpleNamespace(family="qwen4", row=row, metrics=row["metrics"], args=args)
             run.results = row["batteries"]
             run.fail = lambda *a: Run.fail(run, *a)
@@ -429,6 +442,10 @@ class FamilyQualification(unittest.TestCase):
                 run.metrics[metric] = value
                 compare(run, ref)
                 self.assertEqual(run.results["detailed_perf"]["verdict"], "PASS" if value == values[0] else "FAIL")
+            for bad in (dict(verdict="PENDING"), dict(verdict="FAIL"), dict(model="other")):
+                broken = dict(ref, families=dict(qwen4={**ref["families"]["qwen4"], **bad}))
+                with self.assertRaisesRegex(ValueError, "baseline"):
+                    compare(run, broken)
             row["servers"][0]["manifest"] = "two"
             with self.assertRaisesRegex(ValueError, "checkpoint"):
                 compare(run, ref)

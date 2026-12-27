@@ -177,7 +177,7 @@ def soak(run):
             row = c.complete(c.prompt(256 + 64 * (i // 2), 85 + i % 2), 1 + i % 3, cache="auto")
             hits += int(row["cached_tokens"] > 0)
         run.metrics.update({"soak.warm_hits": hits, "soak.turns": turns})
-        require(hits > 0, "Every warm turn missed")
+        require(hits >= turns - 2, f"Only {hits} warm hits after two seed turns")
     with run.test(f"deep prefill {run.deep}", SOAK):
         row = c.complete(c.prompt(run.deep, 90), 4)
         run.metrics["soak.deep_prefill_tok_s"] = row["timing"]["prompt_per_second"]

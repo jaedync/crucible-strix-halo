@@ -65,6 +65,8 @@ Check `report.md` for the verdict and measurements.
 Use `report.json` for the samples, timing counters, token digests, and server settings.
 Exit codes: 0 for success or a plan, 1 for a failed check, and 2 for invalid input.
 A partial report contains `PENDING` until the server checks finish.
+`--record-baseline` keeps the measurements even when a check fails.
+Use only a passing report with the same model and checkpoint manifest as a comparison baseline.
 
 The default regression limit is 3 percent.
 Set `--max-regression-pct` to change it.

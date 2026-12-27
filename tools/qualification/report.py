@@ -29,7 +29,10 @@ def fingerprint(row):
 def compare(run, reference):
     require(reference.get("schema") == 1, "Unknown baseline schema")
     prior = reference["families"][run.family]
+    require(reference.get("verdict") == prior.get("verdict") == "PASS", "Incomplete or failed baseline")
+    require(prior["model"] == run.row["model"], "The baseline model differs")
     require(prior["config"] == run.row["config"], "Baseline settings differ")
+    require(fingerprint(prior)[0], "The baseline has no checkpoint manifest")
     require(fingerprint(prior) == fingerprint(run.row), "The checkpoint or server layout differs")
     require(prior["batteries"][PERF]["verdict"] == "PASS", "Incomplete performance baseline")
     current = run.metrics
