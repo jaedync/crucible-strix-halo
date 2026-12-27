@@ -561,12 +561,18 @@ fn buffered_values_leave_the_next_eager_call_live() {
     tool.insert("input_schema".into(), Value::Dict(schema));
     let write = ["<tool_call>\n<function=write>\n", family.open[1]];
     let lines = LINE.repeat(MIN_SPAN.div_ceil(LINE.len()));
-    let pieces = [family.thought, &[call.as_str(); 33], &write, &lines, family.close].concat();
-    let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
-    let run = send(family.name, MESSAGES_PATH, &request, opt, true, &[turn(&pieces, "stop")]);
-    assert_eq!(run.reply.calls.len(), 34, "{:?}", run.invalid());
-    assert_eq!(run.reply.end, "tool_use");
-    assert!(run.trace.events().len() > MIN_SPAN);
+    let short = [write.concat(), "x".to_owned(), family.close.concat()].concat();
+    // The larger reply leaves too little budget to look up each eager string type twice.
+    for (held, live) in [(33, 0), (46, 40)] {
+        let reads = vec![call.as_str(); held];
+        let writes = vec![short.as_str(); live];
+        let pieces = [family.thought, &reads, &writes, &write, &lines, family.close].concat();
+        let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
+        let run = send(family.name, MESSAGES_PATH, &request, opt, true, &[turn(&pieces, "stop")]);
+        assert_eq!(run.reply.calls.len(), held + live + 1, "{:?}", run.invalid());
+        assert_eq!(run.reply.end, "tool_use");
+        assert!(run.trace.events().len() > MIN_SPAN);
+    }
 }
 
 #[test]

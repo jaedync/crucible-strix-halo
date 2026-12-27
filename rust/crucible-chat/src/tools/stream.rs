@@ -6,7 +6,7 @@ use super::frame::{
     START,
 };
 use super::output::{argument_value, parse_function, tool_calls_delta, Flavor, SentCall, ToolRequest, CHECKPOINT};
-use super::schema::{resolve, types, TypeSet, WorkBudget};
+use super::schema::{resolve, WorkBudget};
 use super::{dict_get, held_suffix, new_call_id, ToolError, ToolResult, EMPTY_DICT};
 use crate::pyjson;
 use crate::pystr;
@@ -345,12 +345,15 @@ impl ToolCallStream {
         if self.buffering() {
             return Ok(false);
         }
-        let Some(Value::Dict(property)) = properties.get(key) else { return Ok(false) };
+        let Some(value @ Value::Dict(property)) = properties.get(key) else { return Ok(false) };
         if STRING_RULES.iter().any(|rule| property.contains_key(*rule)) {
             return Ok(false);
         }
-        let property = properties.get(key).expect("checked above");
-        Ok(types(property, schema, 0, &mut self.budget)? == TypeSet::STRING)
+        // Strict framing already checked this type. A second lookup also consumes schema work.
+        match self.raw {
+            Some(raw) => Ok(raw),
+            None => raw_string(value, schema, &mut self.budget),
+        }
     }
 
     /// Only a suffix can start a tag that crosses the next token boundary.
