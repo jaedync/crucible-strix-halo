@@ -64,14 +64,14 @@ def cliffs(run):
     for n in lengths(run.args.mode):
         with run.test(f"cold {n}", *keys):
             prefill(run, n, False)
+        # Keep the verdict even if a later long sample exceeds the lease.
+        if n-1 in BOUNDARIES:
+            with run.test(f"cliff {n-1}/{n}", CLIFF if CLIFF in keys else PERF):
+                x, y = (run.metrics[f"cold.{k}.prefill_tok_s"] for k in (n-1, n))
+                require(x >= .85*y, f"{x:.2f} vs {y:.2f} tok/s")
         if PERF in keys:
             with run.test(f"warm {n}", PERF):
                 prefill(run, n, True)
-    for a, b in pairwise(BOUNDARIES):
-        if b == a+1:
-            with run.test(f"cliff {a}/{b}", CLIFF if CLIFF in keys else PERF):
-                x, y = (run.metrics[f"cold.{n}.prefill_tok_s"] for n in (a, b))
-                require(x >= .85*y, f"{x:.2f} vs {y:.2f} tok/s")
 
 
 def drafts(row, spec):

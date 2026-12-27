@@ -333,6 +333,24 @@ class FamilyQualification(unittest.TestCase):
                     self.assertEqual(result["verdict"], "FAIL", row)
                     self.assertIn(symptom, " ".join(result["errors"]))
 
+    def test_early_cliff_survives_a_later_interrupt(self):
+        from tools.qualification import perf
+        from tools.qualification.runtime import Run
+        from unittest.mock import Mock
+        args = self.suite.options(["--batteries", "length_cliffs", "--mode", "quick"])
+        row = self.suite.template(args, "qwen4", {})
+        run = Run(args, "qwen4", {}, self.root, row, lambda: None)
+        run.client = Mock()
+
+        def sample(session, n, warm):
+            if n == 2049:
+                raise KeyboardInterrupt
+            session.metrics[f"cold.{n}.prefill_tok_s"] = 77.89 if n == 2047 else 93.41
+
+        with patch.object(perf, "prefill", sample), self.assertRaises(KeyboardInterrupt):
+            perf.cliffs(run)
+        self.assertEqual(row["batteries"]["length_cliffs"]["verdict"], "FAIL")
+
     def test_late_misses_and_chat_cache_contamination(self):
         for battery, fault, error in [("warm_cancel_soak", "late-miss", "warm"), ("vision_fuzz", "chat-hit", "bypass")]:
             with self.subTest(fault=fault):
