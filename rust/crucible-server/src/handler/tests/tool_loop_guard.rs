@@ -6,6 +6,8 @@ use crate::thinking_loop::MIN_VARIETY;
 use crate::tool_loop::{MIN_CYCLES, MIN_SPAN};
 use std::sync::atomic::Ordering;
 
+mod model;
+
 const PATHS: [&str; 3] = [CHAT, RESPONSES_PATH, MESSAGES_PATH];
 /// One line of a Go slice as a tokenizer cuts it.
 const LINE: [&str; 12] =

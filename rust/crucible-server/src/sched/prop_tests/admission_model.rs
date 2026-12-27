@@ -1,5 +1,7 @@
 //! Admission at the gap between sending an open and receiving the engine reply.
 use super::*;
+use crate::sched::admission::Reservation;
+use crate::sched::backend::{build_job, enqueue};
 
 #[test]
 fn an_open_refusal_stream_cannot_starve_a_decoder() {
@@ -93,7 +95,11 @@ fn trace_open(h: &mut Harness, states: &[Value]) {
             assert_eq!(shared.pending_tokens(), opening);
             if let Some(s) = &submit {
                 let n = number(s, "probe");
-                let peer = batch_submit(&shared, &vec![7; n as usize], &request(4), &SubmitOptions::new());
+                let mut options = SubmitOptions::new();
+                if field(s, "follow").truthy() {
+                    options.after = Some(SchedJob::new(crate::sched::job::payload(&[7], 4)));
+                }
+                let peer = batch_submit(&shared, &vec![7; n as usize], &request(4), &options);
                 assert_eq!(peer.is_ok(), number(s, "peer") == n);
                 assert_eq!(shared.pending_tokens(), number(s, "pending"));
             }
@@ -109,10 +115,20 @@ fn replay(states: &[Value], index: usize) {
     let first = batch_submit(&h.shared, &[1000; 2], &request(2), &SubmitOptions::new()).unwrap();
     let weak = Arc::downgrade(&first);
     drop(first);
+    let shared = h.shared.clone();
+    let mut building = None;
     let mut i = 0;
     while i < states.len() {
         match action(&states[i]) {
             "init" => {}
+            "reserve" => building = Some(Reservation::new(&shared, 1).unwrap()),
+            "finishBuild" => {
+                let slot = building.take().unwrap();
+                if field(&states[i], "build").as_str() == Some("published") {
+                    let job = build_job(&shared, &[8], &request(4), &SubmitOptions::new()).unwrap();
+                    enqueue(&shared, &job, Some(slot)).unwrap();
+                }
+            }
             "beginOpen" => {
                 let end = i + 1 + usize::from(action(&states[i + 1]) == "submit");
                 trace_open(&mut h, &states[i..=end]);
@@ -128,6 +144,12 @@ fn replay(states: &[Value], index: usize) {
         let state = &states[i];
         let phase = field(state, "phase").as_str().unwrap();
         assert_eq!(h.shared.pending_tokens(), number(state, "pending"), "trace {index} step {i}");
+        assert_eq!(building.is_some(), field(state, "build").as_str() == Some("building"));
+        // Check the private reserved count through the public admission decision, including after a failed build.
+        let available = 3 - number(state, "pending") - i64::from(building.is_some());
+        for n in 1..=3 {
+            assert_eq!(Reservation::new(&shared, n).is_ok(), n <= available, "trace {index} step {i} cost {n}");
+        }
         assert_eq!(h.batch.free_contexts.len() as i64, number(state, "free"));
         assert_eq!(h.batch.active.len(), usize::from(phase == "active"));
         assert_eq!(lock(&h.engine).active.len(), h.batch.active.len());
@@ -151,7 +173,7 @@ fn replay_admission_traces() {
         replay(trace.get("states").unwrap().as_list().unwrap(), count);
         count += 1;
     }
-    assert_eq!(count, 130);
+    assert_eq!(count, 132);
 }
 
 // Cancel after the command has run, before the reply reaches publish. Vary slot pressure and prompt order.

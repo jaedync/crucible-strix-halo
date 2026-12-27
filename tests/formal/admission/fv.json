@@ -1,29 +1,62 @@
 {
   "spec": "admission.qnt",
   "quint": "0.33.1",
-  "syncCommit": "c2ff412e",
+  "syncCommit": "dd54c8d7a65133dd22aead6de623f836ce8fd116",
   "invariants": [
     "withinBudget",
     "exactCharge",
     "allSlots",
-    "reclaimed"
+    "reclaimed",
+    "continuationFits"
   ],
   "covers": [
     {
       "path": "rust/crucible-server/src/sched/batch.rs",
-      "what": "admit, open, compile_pending, release, cancelled"
+      "what": "Worker pass and cleanup"
     },
     {
       "path": "rust/crucible-server/src/sched/batch_backend.rs",
-      "what": "batch_submit, work"
+      "what": "Reserve, prepare and enqueue"
     },
     {
       "path": "rust/crucible-server/src/sched/backend.rs",
-      "what": "pending tokens and ownership"
+      "what": "Shared backend and submit exports"
     },
     {
       "path": "rust/crucible-server/src/sched/link.rs",
-      "what": "send and reply boundary"
+      "what": "Send and reply boundary"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/admission.rs",
+      "what": "Reservation, publication and drop"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/shared.rs",
+      "what": "Pending charges, ownership and enqueue"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/submit.rs",
+      "what": "Job construction"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/admit.rs",
+      "what": "Open, retry and cancellation"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/command.rs",
+      "what": "Reject or finalize an open"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/events.rs",
+      "what": "Open and release"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/job.rs",
+      "what": "Reserved tokens and cancellation"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/fork.rs",
+      "what": "Queue order on retry"
     }
   ],
   "checks": [
@@ -59,10 +92,10 @@
     },
     {
       "name": "mutant-overbook",
-      "mirrors": "batch_backend.rs:603 omits the token limit",
+      "mirrors": "admission.rs:43 omits the token limit",
       "replace": [
         {
-          "from": "n <= LIMIT - s.pending",
+          "from": "n <= LIMIT - s.pending - reserved",
           "to": "true"
         }
       ],
@@ -72,7 +105,7 @@
     },
     {
       "name": "mutant-missing-debit",
-      "mirrors": "batch.rs: open keeps its pending charge on success",
+      "mirrors": "batch/admit.rs:544 keeps the charge after an open",
       "replace": [
         {
           "from": "if (EARLY) s.pending else s.pending - COST",
@@ -85,7 +118,7 @@
     },
     {
       "name": "mutant-lost-slot",
-      "mirrors": "batch.rs:1031 omits the return on compile_pending",
+      "mirrors": "batch/admit.rs:492 omits the slot return on compile_pending",
       "replace": [
         {
           "from": "retries: s.retries + 1, free: s.free + 1",
@@ -98,7 +131,7 @@
     },
     {
       "name": "mutant-keep-on-close",
-      "mirrors": "batch.rs:899 retains the cancelled job",
+      "mirrors": "batch/events.rs:689 retains the cancelled job",
       "replace": [
         {
           "from": "retained: KEEP_RELEASED",
@@ -108,17 +141,45 @@
       "expect": {
         "violates": "reclaimed"
       }
+    },
+    {
+      "name": "mutant-ignore-builder",
+      "mirrors": "admission.rs:43 omits state.reserved",
+      "replace": [
+        {
+          "from": "n <= LIMIT - s.pending - reserved",
+          "to": "n <= LIMIT - s.pending"
+        }
+      ],
+      "expect": {
+        "violates": "withinBudget"
+      }
+    },
+    {
+      "name": "mutant-refuse-continuation",
+      "mirrors": "batch_backend.rs:863 reserves an ordinary prompt for an accepted continuation",
+      "replace": [
+        {
+          "from": "continuation or n <=",
+          "to": "n < 0 or n <="
+        }
+      ],
+      "expect": {
+        "violates": "continuationFits"
+      }
     }
   ],
   "traces": {
     "check": "fixed",
     "out": "traces.itf.jsonl.gz",
     "n": 128,
-    "steps": 11,
+    "steps": 14,
     "seed": "0x5eed",
     "witnesses": [
       "witnessRetry",
-      "witnessRefusal"
+      "witnessRefusal",
+      "witnessBuild",
+      "witnessFollow"
     ]
   }
 }
