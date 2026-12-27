@@ -53,17 +53,19 @@ pub enum VisionTemplate {
     Glm5Next,
     DeepseekV41,
     NemoChonk,
+    MuseGlimmer,
     Hy4,
 }
 
 impl VisionTemplate {
     /// Every template with the name that a start passes to `vision_settings`.
-    const NAMES: [(VisionTemplate, &'static str); 6] = [
+    const NAMES: [(VisionTemplate, &'static str); 7] = [
         (Self::Qwen, "qwen"),
         (Self::FlashNext, "flashnext"),
         (Self::Glm5Next, "glm5next"),
         (Self::DeepseekV41, "deepseekv41"),
         (Self::NemoChonk, "nemochonk"),
+        (Self::MuseGlimmer, "muse_glimmer"),
         (Self::Hy4, "hy4"),
     ];
 
@@ -76,6 +78,11 @@ impl VisionTemplate {
         Self::NAMES.iter().find(|(_, known)| *known == name).map_or(Self::None, |(template, _)| *template)
     }
 
+    /// Muse checkpoints include a tower even for deployments that use only text.
+    pub fn auto_vision(self, checkpoint: &Path) -> bool {
+        self != Self::MuseGlimmer && formats::has_runnable_vision_tower(checkpoint)
+    }
+
     /// The image placeholder and the pixel limits, without the values that a checkpoint can change.
     pub const fn vision_family(self) -> VisionFamily {
         match self {
@@ -83,6 +90,7 @@ impl VisionTemplate {
             Self::Glm5Next => vision::GLM5NEXT_VISION,
             Self::DeepseekV41 => vision::DEEPSEEKV41_VISION,
             Self::NemoChonk => vision::NEMOCHONK_VISION,
+            Self::MuseGlimmer => vision::MUSE_GLIMMER_VISION,
             Self::Hy4 => vision::HY4_VISION,
         }
     }
@@ -94,6 +102,7 @@ impl VisionTemplate {
             Self::Glm5Next => "GLM5NEXT_VISION",
             Self::DeepseekV41 => "DEEPSEEKV41_VISION",
             Self::NemoChonk => "NEMOCHONK_VISION",
+            Self::MuseGlimmer => "MUSE_GLIMMER_VISION",
             Self::Hy4 => "HY4_VISION",
         }
     }
@@ -573,7 +582,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         sampled_spec_cap: None,
         default_native_positions: formats::MUSE_GLIMMER_MAX_POSITION_EMBEDDINGS,
         default_ctx: 262_144,
-        vision_template: VisionTemplate::None,
+        vision_template: VisionTemplate::MuseGlimmer,
     },
     FamilyCapabilities {
         id: FamilyId::Hy4Flash,
@@ -1371,6 +1380,7 @@ mod tests {
             ("glm5next", "GLM5NEXT_VISION", vision::GLM5NEXT_VISION, true),
             ("deepseekv41", "DEEPSEEKV41_VISION", vision::DEEPSEEKV41_VISION, true),
             ("nemochonk", "NEMOCHONK_VISION", vision::NEMOCHONK_VISION, true),
+            ("muse_glimmer", "MUSE_GLIMMER_VISION", vision::MUSE_GLIMMER_VISION, false),
             ("hy4", "HY4_VISION", vision::HY4_VISION, false),
             ("other", "QWEN_VISION", vision::QWEN_VISION, false),
         ];

@@ -4,8 +4,11 @@
 //! the port of Pillow in pil/, so the RGB bytes (and their digest, the key of the engine's conversation cache) are
 //! the bytes that the Python server sends.
 
+mod muse;
 pub mod pil;
 pub mod pixel_files;
+
+pub use muse::{MAX_PROMPT_PATCHES as MUSE_MAX_PROMPT_PATCHES, MUSE_GLIMMER_VISION};
 
 use crate::error::ApiError;
 use crucible_chat::{Dict, Value};
@@ -35,7 +38,7 @@ pub const DEEPSEEKV41_MAX_IMAGE_TOKENS: i64 = 1024;
 pub const DEEPSEEKV41_TOWER_MISSING: &str = "this DeepSeek-V4.1 checkpoint has no vision_config";
 pub const GLM5NEXT_TOWER_MISSING: &str = "this GLM-5.3-Flash checkpoint has no vision_config";
 pub const INKLING2_TOWER_MISSING: &str = "Inkling 2 Mini is a text-only checkpoint and has no vision tower";
-pub const MUSE_GLIMMER_TOWER_MISSING: &str = "Muse-Glimmer-1.5 text plugin does not support vision inference yet";
+pub const MUSE_GLIMMER_TOWER_MISSING: &str = "Muse-Glimmer-1.5 image input requires a compatible vision_config and vision tower";
 pub const MIN_PIXELS: i64 = 256 * 256;
 pub const MAX_PIXELS: i64 = 2560 * 1440;
 
@@ -52,6 +55,12 @@ pub struct VisionFamily {
     pub row_end: bool,
     pub downsample_ratio: i64,
     pub per_image_max_tokens: i64,
+}
+
+impl VisionFamily {
+    pub(crate) fn bare_placeholder(self) -> bool {
+        self.pad == MUSE_GLIMMER_VISION.pad || (self.start == self.pad && self.end == self.pad)
+    }
 }
 
 pub const QWEN_VISION: VisionFamily = VisionFamily {
@@ -155,7 +164,7 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
         return Some(INKLING2_TOWER_MISSING);
     }
     if crate::cli::formats::is_muse_glimmer(checkpoint) {
-        return Some(MUSE_GLIMMER_TOWER_MISSING);
+        return crate::cli::formats::tower_fault(checkpoint);
     }
     if crate::cli::formats::is_deepseekv41(checkpoint) {
         return match crate::cli::formats::deepseekv41_config(checkpoint) {
@@ -316,6 +325,8 @@ impl VisionSettings {
                 DEEPSEEKV41_VISION
             } else if pad == NEMOCHONK_VISION.pad {
                 NEMOCHONK_VISION
+            } else if pad == MUSE_GLIMMER_VISION.pad {
+                MUSE_GLIMMER_VISION
             } else if pad == GLM5NEXT_VISION.pad {
                 GLM5NEXT_VISION
             } else {
@@ -350,7 +361,16 @@ impl VisionSettings {
                 per_image_max_tokens,
             };
         }
-        Ok(settings)
+        Ok(settings.bounded())
+    }
+
+    fn bounded(mut self) -> Self {
+        if self.family.pad == MUSE_GLIMMER_VISION.pad {
+            self.max_images = self.max_images.min(MAX_IMAGES);
+            self.max_image_tokens = self.max_image_tokens.min(MUSE_MAX_PROMPT_PATCHES);
+            self.max_pixels = self.max_pixels.min(MUSE_GLIMMER_VISION.max_pixels);
+        }
+        self
     }
 
     /// The asdict value that from_value reads (ServiceOptions.vision holds it).
@@ -742,6 +762,7 @@ pub fn flatten_rgb(loaded: &pil::Loaded) -> pil::Res<pil::Im> {
 
 /// decode_bytes: the decode, the size and token checks, flatten_rgb, the resize and the digest.
 pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
+    let settings = settings.bounded();
     let limit = settings.max_pixels.max(0).saturating_mul(DECODE_FACTOR);
     let too_large = || error(format!("The image is too large. The limit before resizing is {limit} pixels."));
     let failed = |e: pil::PilError| match e {
@@ -749,11 +770,17 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         pil::PilError::Fail(_) => error(DECODE_ERROR),
     };
     let opened = pil::open(raw, limit.max(0) as u64).map_err(failed)?;
-    let (width0, height0) = (opened.width as i64, opened.height as i64);
+    let family = settings.family;
+    let muse = family.pad == MUSE_GLIMMER_VISION.pad;
+    let orientation = if muse { opened.orientation(raw) } else { Default::default() };
+    let (width, height) = orientation.size(opened.width, opened.height);
+    let (width0, height0) = (width as i64, height as i64);
     if (width0 as i128) * (height0 as i128) > limit as i128 {
         return Err(error(format!("The image is {width0}x{height0}. The limit before resizing is {limit} pixels.")));
     }
-    let family = settings.family;
+    if muse && opened.is_animated(raw) {
+        return Err(error("Muse-Glimmer accepts still images only."));
+    }
     let ResizedCanvas { height, width, content_h, content_w, pad_color, offset_x, offset_y } =
         if family.downsample_ratio > 0 {
             let per_image_cap = if family.per_image_max_tokens > 0 {
@@ -770,8 +797,9 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
                 family.downsample_ratio,
                 per_image_cap,
             )?
-        } else if family.pad == NEMOCHONK_VISION.pad {
-            let (height, width) = nemochonk_resize(height0, width0, settings.max_pixels)?;
+        } else if muse || family.pad == NEMOCHONK_VISION.pad {
+            let resize = if muse { muse::resize } else { nemochonk_resize };
+            let (height, width) = resize(height0, width0, settings.max_pixels)?;
             ResizedCanvas { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
         } else if family.unit == GLM_UNIT {
             glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
@@ -787,9 +815,15 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         )));
     }
     let loaded = opened.load().map_err(failed)?;
-    let mut image = flatten_rgb(&loaded).map_err(failed)?;
+    let mut image = if muse {
+        pil::convert::convert(&loaded.im, pil::Mode::Rgb).and_then(|image| orientation.apply(image))
+    } else {
+        flatten_rgb(&loaded)
+    }
+    .map_err(failed)?;
     if (content_w, content_h) != (width0, height0) {
-        image = pil::resample::resize_bicubic(&image, content_w as usize, content_h as usize).map_err(failed)?;
+        let resize = if muse { pil::resample::resize_lanczos } else { pil::resample::resize_bicubic };
+        image = resize(&image, content_w as usize, content_h as usize).map_err(failed)?;
     }
     if (content_h, content_w) != (height, width) {
         let mut canvas = pil::Im::new(pil::Mode::Rgb, width as usize, height as usize).map_err(failed)?;
@@ -859,8 +893,11 @@ pub fn expand_pads_tokens(
     if tokens.is_empty() {
         return Ok((ids.to_vec(), vec![]));
     }
-    let single_delimiter = family.start == family.pad && family.end == family.pad;
-    let pads: Vec<usize> = if single_delimiter {
+    let muse = family.pad == MUSE_GLIMMER_VISION.pad;
+    if muse {
+        muse::check_counts(tokens)?;
+    }
+    let pads: Vec<usize> = if family.bare_placeholder() {
         ids.iter().enumerate().filter_map(|(i, &id)| (id == family.pad).then_some(i)).collect()
     } else {
         (1..ids.len().saturating_sub(1))
@@ -868,6 +905,9 @@ pub fn expand_pads_tokens(
             .collect()
     };
     if pads.len() != tokens.len() {
+        if muse {
+            return Err(error("The Muse-Glimmer template must write one <|patch|> for each image."));
+        }
         return Err(error(format!(
             "The chat template wrote {} image placeholders for {} images. Do not type <|vision_start|><|image_pad|><|vision_end|> in a message with images.",
             pads.len(),
@@ -877,8 +917,14 @@ pub fn expand_pads_tokens(
     let (mut out, mut offsets, mut previous) = (vec![], vec![], 0);
     for (&index, &count) in pads.iter().zip(tokens) {
         out.extend_from_slice(&ids[previous..index]);
+        if muse {
+            out.push(family.start);
+        }
         offsets.push(out.len() as i64);
         out.extend(std::iter::repeat_n(family.pad, count.max(0) as usize));
+        if muse {
+            out.push(family.end);
+        }
         previous = index + 1;
     }
     out.extend_from_slice(&ids[previous..]);

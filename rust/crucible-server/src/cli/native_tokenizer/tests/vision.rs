@@ -14,13 +14,24 @@ use std::io::Write;
 pub(super) mod deepseekv41;
 mod glm;
 
-fn settings(family: &str) -> VisionSettings {
+pub(crate) fn muse_tokenizer(dir: &crate::sched::testkit::Scratch) -> NativeTokenizer {
+    std::fs::write(dir.file("config.json"), r#"{"model_type":"muse_glimmer","text_config":{}}"#).unwrap();
+    std::fs::write(dir.file("tokenizer.json"), synthetic_hf_tokenizer_json(&muse_glimmer::SPECIAL_IDS)).unwrap();
+    std::fs::write(dir.file("tokenizer_config.json"), "{}").unwrap();
+    std::fs::write(
+        dir.file("chat_template.jinja"),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../crucible-chat/tests/fixtures/muse_glimmer_chat_template.jinja")),
+    ).unwrap();
+    NativeTokenizer::load(&dir.0, "text").unwrap()
+}
+
+pub(crate) fn settings(family: &str) -> VisionSettings {
     let mut startup = NativeStartup::new(vec![]);
     let NativeObj::Vision(v) = startup.vision_settings(Call::new(vec![]), family).unwrap() else { panic!() };
     VisionSettings::from_value(&v).unwrap()
 }
 
-fn image(height: u32, width: u32, color: [u8; 3]) -> Value {
+pub(crate) fn image(height: u32, width: u32, color: [u8; 3]) -> Value {
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut chunk = |kind: &[u8; 4], data: &[u8]| {
         let mut crc = Crc::new();
@@ -85,6 +96,28 @@ fn request(body: &Value, vision: &VisionSettings) -> Request {
     let mut options = ValidateOptions::new("crucible");
     options.vision = Some(vision.to_value());
     validate_request(body, "chat", &options).unwrap()
+}
+
+#[test]
+fn muse_vision_keeps_tool_images_in_reply_order_in_cache_prefixes() {
+    let tok = muse_tokenizer(&crate::sched::testkit::Scratch::new());
+    let settings = settings("muse_glimmer");
+    let panels: Vec<_> = (0..2).map(|i| Value::List(vec![image(28, 28 * (i as u32 + 1), COLORS[i])])).collect();
+    for order in [[0, 1], [1, 0]] {
+        let req = request(&history(Value::str("Compare"), &panels, &order), &settings);
+        let (ids, offsets) = tok.encode_images(&req).unwrap();
+        let prefix = int_of(Some(&tok.cache_prefix_tokens(&req, &ids).unwrap())).unwrap();
+        for (j, i) in order.into_iter().enumerate() {
+            assert!(req.images[j].rgb.starts_with(&COLORS[i]));
+            let pos = offsets[j] as usize;
+            assert_eq!(ids[pos - 1], 200080);
+            assert_eq!(ids[pos + i + 1], 200081);
+            assert!(prefix > (pos + i + 1) as i64);
+            let raw = tok.encode_chat_ids(&req, false, Some(&req.messages[..3 + j])).unwrap();
+            let expanded = tok.expand_prefix_images(&req, raw).unwrap();
+            assert_eq!(&expanded[..pos + i + 2], &ids[..pos + i + 2]);
+        }
+    }
 }
 
 fn mismatches(tok: &NativeTokenizer, body: &Value, expected: &[usize]) -> usize {

@@ -511,6 +511,7 @@ fn has_vision_assets(dir: &Path, fam: FamilyId) -> bool {
     }
     match fam.caps().vision_template {
         VisionTemplate::None => false,
+        VisionTemplate::MuseGlimmer => formats::muse_glimmer_vision(dir),
         VisionTemplate::Hy4 => formats::hy4flash_vision(dir),
         VisionTemplate::NemoChonk => super::nemochonk::is_nano(dir),
         VisionTemplate::DeepseekV41 => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),

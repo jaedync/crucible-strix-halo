@@ -772,6 +772,7 @@ impl FamilyConfigs {
 #[derive(Default)]
 struct WeightScan {
     weights_bytes: u64,
+    muse_vision: Option<super::muse_fit::VisionWeights>,
     routed_expert_bytes: u64,
     counted_mtp: bool,
     counted_mtp4: bool,
@@ -876,7 +877,11 @@ impl WeightScan {
             }
         }
         for (shard, keys) in shards {
-            self.add_shard(&checkpoint.join(shard), &keys, configs.deepseekv41.as_ref(), window, modes)?;
+            let path = checkpoint.join(shard);
+            if let Some(tower) = &mut self.muse_vision {
+                tower.charge(&path);
+            }
+            self.add_shard(&path, &keys, configs.deepseekv41.as_ref(), window, modes)?;
         }
         if self.weights_bytes != 0 {
             self.weights_bytes = self.weights_bytes.saturating_add(projections);
@@ -939,6 +944,9 @@ impl WeightScan {
                             }
                         }
                     }
+                }
+                if let Some(tower) = &mut self.muse_vision {
+                    tower.charge(&entry.path());
                 }
                 // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
                 self.add_file(&entry.path());
@@ -1040,6 +1048,7 @@ fn measure_storage(
     let ple_bytes = if caps.has_ple_table { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
     let screen_on = !exact && head_screen != "0";
     let mut scan = WeightScan {
+        muse_vision: (vision && sizing == UmaSizing::MuseGlimmer).then(Default::default),
         check_inkling_head: sizing == UmaSizing::Inkling && screen_on,
         qsa_embed_hidden: (sizing == UmaSizing::Qsa).then_some(policy.qsa_head_screen_hidden).flatten(),
         ..WeightScan::default()
@@ -1049,6 +1058,9 @@ fn measure_storage(
         scan.add_folder(checkpoint, sizing, vision);
     } else {
         scan.add_unindexed_sidecars(checkpoint, vision && caps.kv_pool == KvPoolKind::QsaPaged);
+    }
+    if let Some(tower) = scan.muse_vision.take().filter(|_| scan.weights_bytes != 0) {
+        scan.weights_bytes = tower.replace_packed(scan.weights_bytes);
     }
     if scan.weights_bytes != 0 && !scan.pack.native_fp8 && !scan.has_embed_weight {
         scan.weights_bytes = scan.weights_bytes.saturating_add(scan.embed_trellis_extra_bytes);
@@ -2585,6 +2597,7 @@ mod tests {
             expert_stream: None,
         };
         assert!(matches!(check_serve_text_uma(&make_req(&host_fit)), VisionUmaOutcome::Fit));
+        assert!(matches!(check_serve_vision_uma(&make_req(&host_fit)), VisionUmaOutcome::Refuse(_)));
         match check_serve_text_uma(&make_req(&host_tight)) {
             VisionUmaOutcome::Refuse(msg) => assert!(msg.contains("Muse-Glimmer"), "msg={msg}"),
             VisionUmaOutcome::Fit => panic!("expected Muse-Glimmer refusal at need-1 KiB"),

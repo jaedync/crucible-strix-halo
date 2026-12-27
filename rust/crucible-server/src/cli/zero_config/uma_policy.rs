@@ -364,7 +364,7 @@ fn check_inkling_uma_fit(
 }
 
 fn check_muse_glimmer_uma_fit(
-    exact: bool,
+    run: memory_fit::GlmRun,
     host: &HostMemory,
     fp: &uma_fit::CheckpointFootprint,
     moe: &MoeFit,
@@ -383,7 +383,7 @@ fn check_muse_glimmer_uma_fit(
     if fp.weights_bytes > 0 {
         let plan = crate::cli::muse_fit::Layout {
             full: (eff.full_streams(), eff.ctx), short: (eff.short_streams, eff.short_ctx), cache_mib: eff.cache_mib,
-            prefill_rows: moe.prefill.unwrap_or(0), draft: moe.muse_draft(), exact,
+            prefill_rows: moe.prefill.unwrap_or(0), draft: moe.muse_draft(), exact: run.exact, vision: run.vision,
         };
         if let Err(need) = plan.fits(budget, fp.weights_bytes, eff.reserve_bytes(), cfg) {
             return FitCheck::HardError(eff.format_refusal(
@@ -450,7 +450,7 @@ pub(super) fn check_family_uma_fit(
         UmaSizing::DeepseekV41 => check_deepseek_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
         UmaSizing::Glm => check_glm_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
         UmaSizing::Inkling => check_inkling_uma_fit(host, fp, moe, rec, flags, run, inject_ctx),
-        UmaSizing::MuseGlimmer => check_muse_glimmer_uma_fit(run.exact, host, fp, moe, rec, flags, inject_ctx),
+        UmaSizing::MuseGlimmer => check_muse_glimmer_uma_fit(run, host, fp, moe, rec, flags, inject_ctx),
         UmaSizing::Qsa | UmaSizing::DenseQsa => check_qsa_uma_fit(host, fp, qsa, run.vision),
     }
 }

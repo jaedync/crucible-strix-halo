@@ -391,7 +391,8 @@ pub(in crate::cli) fn recommend_with_run(
             let cfg = ckpt.muse_glimmer_config.clone().unwrap_or_else(formats::MuseGlimmerConfig::model_15_30b);
             recommend_muse_glimmer_defaults_inner(
                 crate::cli::muse_fit::Layout {
-                    draft: moe.muse_draft(), prefill_rows: moe.prefill.unwrap_or(0), exact: run.exact, ..Default::default()
+                    draft: moe.muse_draft(), prefill_rows: moe.prefill.unwrap_or(0), exact: run.exact,
+                    vision: run.vision, ..Default::default()
                 },
                 host, &cfg, ckpt.weights_bytes, budget_bytes, reserve_mib,
             )

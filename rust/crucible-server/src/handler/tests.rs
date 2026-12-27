@@ -17,6 +17,7 @@ mod held;
 mod jobs;
 mod lenient_calls;
 mod models;
+mod muse_vision;
 mod native_calls;
 mod native_close;
 mod pd;

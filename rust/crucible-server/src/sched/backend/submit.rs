@@ -402,6 +402,15 @@ fn phase_fields(
 }
 
 fn validate_job_bounds(config: &EngineConfig, ids: &[i64], request: &Request) -> SchedResult<()> {
+    if !request.images.is_empty()
+        && !config.vision_confirmed
+        && config.policy().family.caps().vision_template == crate::cli::family::VisionTemplate::MuseGlimmer
+    {
+        return Err(SchedError::Api(ApiError::param(
+            "Start Muse-Glimmer with --vision and at least one batch stream to send images.",
+            "messages",
+        )));
+    }
     let effective_context = if request.loop_passes >= crate::looped::DEFAULT_LOOP_PASSES && config.loop_ctx > 0 {
         config.context.min(config.loop_ctx)
     } else {

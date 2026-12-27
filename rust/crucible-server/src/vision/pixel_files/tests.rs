@@ -121,6 +121,47 @@ fn shared_files_stay_until_the_last_owner_removes_them() {
 }
 
 #[test]
+fn muse_vision_drop_releases_cancelled_or_failed_jobs_in_any_owner_order() {
+    use proptest::prelude::*;
+    proptest!(|(actions in prop::collection::vec(any::<u8>(), 1..24))| {
+        let scratch = Scratch::new();
+        let store = PixelStore::new(Some(scratch.dir("shm")), Some(scratch.dir("tmp")));
+        let first = store.write(&[image(28, 56, 1), image(56, 28, 2)]).unwrap();
+        let paths = first.paths.clone();
+        let mut owners = vec![first];
+        for action in actions {
+            let index = action as usize % owners.len();
+            if action % 3 == 0 || owners.len() == 1 {
+                let next = owners[index].share();
+                owners.push(next);
+            } else {
+                let owner = owners.swap_remove(index);
+                if action % 3 == 1 {
+                    owner.remove().unwrap();
+                }
+            }
+            prop_assert!(paths.iter().all(|p| p.is_file()));
+        }
+        drop(owners);
+        prop_assert!(paths.iter().all(|p| !p.exists()));
+        store.close();
+    });
+}
+
+#[test]
+fn muse_vision_cleanup_attempts_every_file_even_after_a_filesystem_error() {
+    let scratch = Scratch::new();
+    let dir = scratch.dir("pixels");
+    let first = dir.join("invalid");
+    fs::create_dir(&first).unwrap();
+    let second = dir.join("valid");
+    fs::write(&second, [1, 2, 3]).unwrap();
+    let owner = PixelFiles::new(vec![first, second.clone()]);
+    assert!(owner.remove().is_err());
+    assert!(!second.exists());
+}
+
+#[test]
 fn close_removes_files_that_a_request_still_holds() {
     let scratch = Scratch::new();
     let store = PixelStore::new(Some(scratch.dir("shm")), Some(scratch.dir("tmp")));

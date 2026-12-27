@@ -182,6 +182,89 @@ impl Draft {
     }
 }
 
+// The SC4 tower includes the FP32 patch weights, positions, biases and norms.
+const SC4_VISION_WEIGHTS: u64 = 1_459_475_456;
+
+#[derive(Default)]
+pub(super) struct VisionWeights {
+    packed: u64,
+    device: u64,
+}
+
+impl VisionWeights {
+    // The ordinary shard estimate already contains the packed tower. Replace only known image ranges.
+    // For a metadata-only checkpoint the full SC4 reserve is additional to the reported file size.
+    pub fn charge(&mut self, path: &Path) {
+        if let Some(shard) = Self::shard(path) {
+            self.packed = self.packed.saturating_add(shard.packed);
+            self.device = self.device.saturating_add(shard.device);
+        }
+    }
+
+    fn shard(path: &Path) -> Option<Self> {
+        let (header, doc) = read_safetensors_header(path)?;
+        let payload = path.metadata().ok()?.len().checked_sub(8 + header)?;
+        let mut ranges = Vec::new();
+        let mut bytes = Self::default();
+        for (name, tensor) in doc.as_dict()? {
+            if name == "__metadata__" {
+                continue;
+            }
+            let [Value::Int(start), Value::Int(end)] = tensor.get("data_offsets")?.as_list()? else { return None };
+            if *start < 0 || end < start || *end as u64 > payload {
+                return None;
+            }
+            ranges.push((*start, *end));
+            if !["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                continue;
+            }
+            let size = (end - start) as u64;
+            bytes.packed = bytes.packed.checked_add(size)?;
+            let device = match tensor.get("dtype")?.as_str()? {
+                "I32" if name.ends_with(".mul1") => 0,
+                "F16" if name.ends_with(".weight") || name.ends_with(".bias") => size.checked_mul(2)?,
+                "BF16"
+                    if name.ends_with(".bias")
+                        || name.contains(".norm")
+                        || name.contains(".ln_")
+                        || name.contains(".position_embedding_table.") =>
+                {
+                    size.checked_mul(2)?
+                }
+                _ => size,
+            };
+            bytes.device = bytes.device.checked_add(align(device))?;
+        }
+        ranges.sort_unstable();
+        (!ranges.windows(2).any(|pair| pair[0].1 > pair[1].0)).then_some(bytes)
+    }
+
+    pub fn replace_packed(self, files: u64) -> u64 {
+        files.saturating_sub(self.packed).saturating_add(self.device.max(SC4_VISION_WEIGHTS))
+    }
+}
+
+fn vision_workspace(context: i64) -> u64 {
+    // One encoder per session, sized for a whole image even when prefill processes fewer rows.
+    let patches = 4 * context.clamp(0, crate::vision::MUSE_GLIMMER_VISION.per_image_max_tokens) as u64;
+    [588, 44, 6656, 6144, 35840].into_iter().map(|n| align(patches * n)).sum()
+}
+
+fn vision_host(context: i64, rows: i64, hidden: i64) -> u64 {
+    let family = crate::vision::MUSE_GLIMMER_VISION;
+    let tokens = context.clamp(0, crate::vision::MUSE_MAX_PROMPT_PATCHES);
+    // The HTTP request, its staged file and the plugin can all own a copy until encoding finishes.
+    let rgb = (tokens * family.unit * family.unit * 3) as u64;
+    let staged = 3 * rgb;
+    // ChunkImages keeps complete embeddings for images that intersect the chunk. Only the first and
+    // last can extend beyond its edges. ReleaseConsumedImages frees the others after each forward pass.
+    let active = tokens.min(rows.saturating_add(2 * (family.per_image_max_tokens - 1)));
+    staged.saturating_add((active as u64 * 4).saturating_mul(hidden.max(0) as u64))
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Layout {
     pub full: (i64, i64),
@@ -190,19 +273,23 @@ pub(super) struct Layout {
     pub prefill_rows: i64,
     pub draft: Option<Draft>,
     pub exact: bool,
+    pub vision: bool,
 }
 
 impl Layout {
     pub fn fits(self, budget: u64, weights: u64, reserve: u64, cfg: &MuseGlimmerConfig) -> Result<u64, u64> {
-        let Self { full, short, cache_mib, prefill_rows, draft, exact } = self;
+        let Self { full, short, cache_mib, prefill_rows, draft, exact, vision } = self;
         let streams = full.0.max(0).saturating_add(short.0.max(0)).max(1);
         let rows = if prefill_rows > 0 { prefill_rows } else { full.1.clamp(1, if exact { 256 } else { 2048 }) };
         let slots = |(count, ctx): (i64, i64)| {
             let target = super::memory_fit::muse_glimmer_stream_bytes(cfg, ctx);
-            (count.max(0) as u64).saturating_mul(target.saturating_add(draft.map_or(0, Draft::slot)))
+            let host = if vision { vision_host(ctx, rows, cfg.hidden_size) } else { 0 };
+            (count.max(0) as u64)
+                .saturating_mul(target.saturating_add(draft.map_or(0, Draft::slot)).saturating_add(host))
         };
         // The loader releases the one-tensor upload buffer before the session allocates its slots.
         let session = workspace(cfg, streams, rows, draft, exact)
+            .saturating_add(if vision { vision_workspace(full.1) } else { 0 })
             .saturating_add(slots(full))
             .saturating_add(slots(short))
             .saturating_add((cache_mib.max(0) as u64).saturating_mul(1 << 20));
@@ -273,4 +360,42 @@ pub(super) fn workspace(cfg: &MuseGlimmerConfig, streams: i64, prefill: i64, dra
         .saturating_add(a.workspace(batch, d, stride))
         .saturating_add(align(rows * a.feature * 4))
         .saturating_add(staging.saturating_mul(batch + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn muse_vision_live_copies_fit_alongside_the_embedding() {
+        let image = 4096 * 28 * 28 * 3;
+        let peak = 3 * image + (104 << 20);
+        assert!(vision_host(4352, 128, 6656) >= peak);
+    }
+
+    #[test]
+    fn muse_vision_session_allocations_use_context_once() {
+        for (ctx, bytes) in [(1, 197376), (7, 1379840), (1024, 201818112), (4096, 807272448), (1 << 20, 807272448)] {
+            assert_eq!(vision_workspace(ctx), bytes);
+        }
+        let cfg = MuseGlimmerConfig::model_15_30b();
+        for rows in [1, 128, 2048] {
+            let plan = Layout { full: (1, 4096), short: (2, 1024), prefill_rows: rows, ..Default::default() };
+            let text = plan.fits(u64::MAX, 0, 0, &cfg).unwrap();
+            let delta = 807_272_448 + (4096 + 2 * 1024) * (3 * 28 * 28 * 3 + 6656 * 4);
+            let active = Layout { vision: true, ..plan };
+            assert_eq!(active.fits(text + delta, 0, 0, &cfg), Ok(text + delta));
+            assert_eq!(active.fits(text + delta - 1, 0, 0, &cfg), Err(text + delta));
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn muse_vision_rounds_each_buffer_separately(ctx in 1..=8192i64) {
+            let p = 4 * ctx.min(4096) as u64;
+            let expected: u64 = [588, 44, 6656, 6144, 35840].map(|n| (p * n).div_ceil(256) * 256).iter().sum();
+            prop_assert_eq!(vision_workspace(ctx), expected);
+        }
+    }
 }

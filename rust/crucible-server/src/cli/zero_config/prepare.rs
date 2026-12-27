@@ -372,11 +372,10 @@ fn resolve_auto_fit_layout(
             moe_base.muse = Some(crate::cli::muse_fit::Draft::inspect(Path::new(&dir), moe_base.dflash_tree)?);
         }
     }
-    let has_vision = formats::has_runnable_vision_tower(ckpt);
     let initial_vision = match pf.vision_mode {
         options::VisionMode::On => true,
         options::VisionMode::Off => false,
-        options::VisionMode::Auto => has_vision,
+        options::VisionMode::Auto => caps.vision_template.auto_vision(ckpt),
     };
     let can_degrade =
         pf.vision_mode == options::VisionMode::Auto && initial_vision && !options::vision_required_by_flags(parsed);

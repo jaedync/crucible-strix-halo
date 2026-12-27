@@ -5,6 +5,7 @@ use base64::Engine;
 use pixel_files::tests::Scratch;
 
 mod fixtures;
+mod muse_vision;
 mod properties;
 
 #[test]

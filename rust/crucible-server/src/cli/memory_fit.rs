@@ -244,7 +244,7 @@ pub fn muse_glimmer_layout_fits_uma_with_prefill(
 ) -> Result<u64, u64> {
     super::muse_fit::Layout {
         full: (full_streams, full_ctx), short: (short_streams, short_ctx), cache_mib,
-        prefill_rows, draft: dflash.then_some(super::muse_fit::DENSE), exact: false,
+        prefill_rows, draft: dflash.then_some(super::muse_fit::DENSE), exact: false, vision: false,
     }.fits(budget_bytes, weights_bytes, reserve_bytes, cfg)
 }
 

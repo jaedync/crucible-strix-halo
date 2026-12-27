@@ -174,6 +174,60 @@ fn inkling_mtp_allocates_one_warm_workspace_and_one_verification_buffer() {
 }
 
 #[test]
+fn muse_vision_auto_fit_counts_a_session_workspace_and_live_host_pixels() {
+    let ckpt = TestDir::new("muse-vision-auto");
+    ckpt.write("config.json", r#"{"model_type":"muse_glimmer","text_config":{},
+        "vision_config":{"model_type":"muse_glimmer_vision","patch_size":14,"merge_size":2}}"#);
+    ckpt.write("model.safetensors.index.json", r#"{"metadata":{"total_size":19327352832}}"#);
+    let args = ["crucible", "--offline", "--no-state-dir", ckpt.0.to_str().unwrap(), "--streams=2", "--ctx=4096",
+        "--conversation-cache-mib=0", "--memory-reserve-gib=8", "--prefill=128"].map(String::from);
+    let prepare = |vision, bytes: u64| {
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20), mem_available_kb: None, hard_cap_kb: Some(bytes.div_ceil(1024)),
+            kfd_gfx: vec![], class: MemoryClass::Full128G,
+        };
+        let mut cmd = args.to_vec();
+        cmd.push(if vision { "--vision" } else { "--no-vision" }.into());
+        crate::cli::zero_config::prepare_serve_with(&cmd, None, &host, &Default::default(), &Default::default())
+    };
+    let cfg = formats::MuseGlimmerConfig::model_15_30b();
+    let text = memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
+        u64::MAX, 18 << 30, 8 << 30, &cfg, 2, 4096, 0, 0, 0, 128, false,
+    ).unwrap();
+    let host = 2 * (3 * 4096 * 28 * 28 * 3 + (104 << 20));
+    let active = text + 1_459_475_456 + 807_272_448 + host;
+    for (vision, bytes) in [(false, text), (true, active)] {
+        prepare(vision, bytes).unwrap();
+        let err = prepare(vision, bytes - 1024).unwrap_err();
+        assert!(err.contains("UMA"), "{err}");
+    }
+}
+
+#[test]
+fn muse_vision_replaces_packed_image_bytes_instead_of_charging_the_tower_twice() {
+    let dir = TestDir::new("muse-vision-weights");
+    dir.write("config.json", r#"{"model_type":"muse_glimmer","text_config":{},"vision_config":{}}"#);
+    dir.write("model.safetensors.index.json", r#"{"weight_map":{
+        "model.vision_tower.patch_embedder.patch_embedding.weight":"model.safetensors",
+        "model.vision_adapter.fc1.trellis":"model.safetensors",
+        "model.vision_projection.mul1":"model.safetensors",
+        "lm_head.trellis":"model.safetensors"}}"#);
+    let header = r#"{"model.vision_tower.patch_embedder.patch_embedding.weight":{"dtype":"F16","data_offsets":[0,256]},
+        "model.vision_adapter.fc1.trellis":{"dtype":"I16","data_offsets":[256,768]},
+        "model.vision_projection.mul1":{"dtype":"I32","data_offsets":[768,772]},
+        "lm_head.trellis":{"dtype":"I16","data_offsets":[772,1796]}}"#;
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(header.as_bytes());
+    file.resize(file.len() + 1796, 0);
+    fs::write(dir.0.join("model.safetensors"), &file).unwrap();
+    let bytes = |vision| {
+        measure_checkpoint_for_run(&dir.0, 0, None, MoeFit::default(), vision, None).unwrap().0.weights_bytes
+    };
+    assert_eq!(bytes(false), file.len() as u64);
+    assert_eq!(bytes(true), file.len() as u64 - 772 + 1_459_475_456);
+}
+
+#[test]
 fn muse_exact_defaults_to_256_rows_without_an_expansion_tile() {
     let cfg = formats::MuseGlimmerConfig::model_15_30b();
     let layout = crate::cli::muse_fit::Layout {
@@ -183,6 +237,7 @@ fn muse_exact_defaults_to_256_rows_without_an_expansion_tile() {
         prefill_rows: 0,
         draft: None,
         exact: true,
+        vision: false,
     };
     let fast =
         memory_fit::muse_glimmer_layout_fits_uma_with_prefill(u64::MAX, 0, 0, &cfg, 1, 4096, 0, 0, 0, 256, false)

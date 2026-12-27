@@ -32,7 +32,7 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
         return Some(crate::vision::INKLING2_TOWER_MISSING);
     }
     if is_muse_glimmer(checkpoint) {
-        return Some(crate::vision::MUSE_GLIMMER_TOWER_MISSING);
+        return (!muse_glimmer_vision(checkpoint)).then_some(crate::vision::MUSE_GLIMMER_TOWER_MISSING);
     }
     if is_deepseekv41(checkpoint) {
         return match deepseekv41_config(checkpoint) {
@@ -83,11 +83,28 @@ fn checkpoint_has_any_tensor(checkpoint: &Path, keys: &[&str]) -> Option<bool> {
     None
 }
 
+/// Check the fixed token and grid contract here. The plugin validates every tensor at load time.
+pub fn muse_glimmer_vision(checkpoint: &Path) -> bool {
+    let Ok(cfg) = read_json(&checkpoint.join("config.json")) else { return false };
+    let Some(tower) = cfg.get("vision_config").and_then(Value::as_dict) else { return false };
+    cfg.get("model_type").and_then(Value::as_str) == Some(super::MUSE_GLIMMER_MODEL_TYPE)
+        && cfg.get("image_token_id").is_none_or(|id| {
+            matches!(id, Value::Int(n) if *n == crate::vision::MUSE_GLIMMER_VISION.pad)
+        })
+        && tower.get("model_type").and_then(Value::as_str) == Some("muse_glimmer_vision")
+        && matches!(tower.get("patch_size"), Some(Value::Int(14)))
+        && matches!(tower.get("merge_size"), Some(Value::Int(2)))
+        && checkpoint_has_any_tensor(checkpoint, &["model.vision_tower.patch_embedder.patch_embedding.weight"])
+            .unwrap_or(true)
+}
+
 /// True when `checkpoint` has a probed runnable vision tower for its detected family.
-/// Used by automatic vision-by-default resolution when neither `--vision` nor `--no-vision` is passed.
 pub fn has_runnable_vision_tower(checkpoint: &Path) -> bool {
     if super::is_hy4flash(checkpoint) {
         return super::hy4flash_vision(checkpoint);
+    }
+    if is_muse_glimmer(checkpoint) {
+        return muse_glimmer_vision(checkpoint);
     }
     if !checkpoint.is_dir() || is_hy4(checkpoint) || is_inkling2(checkpoint) {
         return false;

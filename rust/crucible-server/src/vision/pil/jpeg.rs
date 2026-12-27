@@ -37,6 +37,7 @@ pub struct JpegFile<'a> {
     pub mode: Mode,
     raw: &'a [u8],
     rawmode: &'static str,
+    pub(super) orientation: super::orientation::Orientation,
 }
 
 impl<'a> JpegFile<'a> {
@@ -49,6 +50,7 @@ impl<'a> JpegFile<'a> {
         let mut size = (0u32, 0u32);
         let mut mode: Option<Mode> = None;
         let mut icclist: Vec<Vec<u8>> = vec![];
+        let mut orientation = None;
         loop {
             let i = u32::from(byte(&s, 0)?);
             let i = if i == 0xff {
@@ -67,6 +69,9 @@ impl<'a> JpegFile<'a> {
                     Handler::App => {
                         let n = i64::from(i16be(fp.read(2), 0)?) - 2;
                         let data = fp.safe_read(n)?;
+                        if i == 0xFFE1 && data.starts_with(b"Exif\0\0") && orientation.is_none() {
+                            orientation = super::orientation::Orientation::read(data);
+                        }
                         app(i, data, &mut icclist)?;
                     }
                     Handler::Dqt => {
@@ -127,7 +132,14 @@ impl<'a> JpegFile<'a> {
             Mode::Cmyk => "CMYK;I",
             _ => "RGBX",
         };
-        Ok(JpegFile { width: size.0 as usize, height: size.1 as usize, mode, raw, rawmode })
+        Ok(JpegFile {
+            width: size.0 as usize,
+            height: size.1 as usize,
+            mode,
+            raw,
+            rawmode,
+            orientation: orientation.unwrap_or_default(),
+        })
     }
 
     /// ImageFile.load: the jpeg decoder reads the file from offset 0 in MAXBLOCK pieces.

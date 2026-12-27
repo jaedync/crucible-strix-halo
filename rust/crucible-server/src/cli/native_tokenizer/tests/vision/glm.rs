@@ -1,5 +1,5 @@
 use super::*;
-use crate::vision;
+use crate::vision::{self, GLM5NEXT_VISION};
 
 fn glm(tag: &str) -> NativeTokenizer {
     let mut added = GLM5NEXT_REQUIRED.to_vec();

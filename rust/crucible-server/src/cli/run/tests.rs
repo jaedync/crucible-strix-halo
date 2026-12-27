@@ -842,6 +842,34 @@ fn vision_default_on_no_vision_opt_out_and_body_floor_across_families() {
 }
 
 #[test]
+fn muse_vision_is_explicit_and_requires_batch_mode() {
+    let dir = Scratch::new("muse-vision");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"muse_glimmer","text_config":{},
+        "vision_config":{"model_type":"muse_glimmer_vision","patch_size":14,"merge_size":2}}"#).unwrap();
+    let path = dir.0.to_string_lossy().into_owned();
+    assert_eq!(crate::vision::tower_fault(&dir.0), None);
+    assert!(formats::has_runnable_vision_tower(&dir.0));
+    assert!(crate::cli::catalog::detect_modifiers(&dir.0, "muse_glimmer").iter().any(|s| s == "--vision"));
+    for (flags, enabled) in [(vec![], false), (vec!["--no-vision"], false), (vec!["--vision"], true)] {
+        let mut argv = vec!["crucible".into(), path.clone(), "--no-update-check".into(), "--streams".into(), "1".into()];
+        argv.extend(flags.into_iter().map(String::from));
+        let mut spy = SpyStartup::new(argv);
+        assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+        assert_eq!(spy.service_has_vision, Some(enabled));
+        assert_eq!(spy.engine_options.windows(2).any(|a| a == ["--vision", "1"]), enabled);
+        if enabled {
+            assert_eq!(spy.vision_family.as_deref(), Some("muse_glimmer"));
+            assert_eq!(spy.vision_max_pixels, Some(4096 * 28 * 28));
+        }
+    }
+    let mut serial = SpyStartup::new(vec!["crucible".into(), path, "--serial".into(), "--vision".into()]);
+    assert_eq!(main(&mut serial), Flow::Exit(2));
+    assert!(serial.stderr.contains("--streams"), "{}", serial.stderr);
+    std::fs::write(dir.0.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+    assert_eq!(formats::tower_fault(&dir.0), Some(crate::vision::MUSE_GLIMMER_TOWER_MISSING));
+}
+
+#[test]
 fn dsv41_expert_stream_options_forward_resolved_store_and_trace() {
     let s = Scratch::new("spy-dsv41-expert");
     std::fs::write(
