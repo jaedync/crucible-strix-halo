@@ -94,13 +94,13 @@ class Client:
                    enable_thinking=thinking, cache_control=cache, stream=True, return_token_ids=True,
                    stream_options={"include_usage": True}, ignore_eos=thinking)
         with self.open(CHAT, req) as (reply, start):
-            return read_tokens(reply, start)
+            return read_tokens(reply, start, thinking)
 
 
-def read_tokens(response, start):
+def read_tokens(response, start, thinking=False):
     timings, ids = {}, []
     data = packets(response, timings, ids, None, "decode", None)
-    row = receive(data, start, False, 42)
+    row = receive(data, start, thinking, 42)
     require(timings["predicted_n"] == len(ids) and timings["cache_n"] == row["cached_tokens"]
             and timings["prompt_n"] + timings["cache_n"] == row["prompt_tokens"], "Inconsistent timings")
     if timings["prompt_n"]:

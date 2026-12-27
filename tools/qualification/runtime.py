@@ -12,6 +12,8 @@ from tools.qualification.wire import Client, WIRE_ERRORS, require, wait_for
 from tools.release_perf_canary import MODELS, sanitize_text
 
 TEXT_ONLY = {"inkling2", "muse_glimmer"}
+ARCH = {"qwen4": "qwen4_moe", "flashnext": "qwen4_exp", "glm5next": "glm5_next",
+        "deepseekv41": "deepseek_v41", "inkling2": "inkling2_loop"}
 CACHE = "cache_restart"
 EXACT = "concurrency_exact"
 CLIFF = "length_cliffs"
@@ -148,6 +150,7 @@ class Run:
         require(flags["thinking_loop_guard"] is (guard == "on"), "The thinking guard differs")
         require(health["sessions"] == streams and health["context"] >= self.ctx, "The fitted layout differs")
         require(server["model"]["id"] == self.model, "The model ID differs")
+        require(server["model"].get("arch") == ARCH.get(self.family, self.family), "The architecture differs")
         require(not flags.get("lookup"), "Turn off prompt lookup")
         self.vision = self.client.json("/v1/models")["data"][0]["capabilities"]["vision"]
         require(not vision or self.vision, "The server did not enable vision")

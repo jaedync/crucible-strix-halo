@@ -35,13 +35,14 @@ class Handler(BaseHTTPRequestHandler):
             import time
             return self.reply(dict(data=[dict(t_start=time.monotonic(), op="step", request_ids=list(range(s.width)))]))
         flags = dict(crucible_exact=os.environ["CRUCIBLE_EXACT"] == "1", thinking_loop_guard=s.args.thinking_loop_guard == "on")
+        arch = "unexpected" if s.fault == "wrong-pack" else "qwen4_moe"
         routes = {
-            "/v1/identity": dict(version="test", commit="mock", model={"id": s.args.model_id}, effective_runtime_flags=flags),
+            "/v1/identity": dict(version="test", commit="mock", model={"id": s.args.model_id, "arch": arch}, effective_runtime_flags=flags),
             "/health": dict(status="ok", sessions=s.args.streams, context=s.args.ctx,
                             active=len(s.active), queued=0),
             "/v1/models": {"data": [dict(id=s.args.model_id, capabilities=dict(vision=s.vision))]},
             "/v1/crucible/version": dict(version="test", commit="mock"),
-            "/v1/crucible/kv-pool": dict(supported=True, spill=dict(enabled=True, pages_reloaded_total=s.reloads)),
+            "/v1/crucible/kv-pool": dict(supported=True, spill=dict(enabled=True, pages_reloaded_total=s.reloads, daily_budget_bytes=0)),
             "/v1/requests": {"data": list(s.active.values())},
         }
         self.reply(routes[self.path])
@@ -177,6 +178,8 @@ class Handler(BaseHTTPRequestHandler):
     def stream(self, req, n, cached, token):
         s, count, spec = self.server, req["max_tokens"], req.get("spec", 0)
         rate = 100
+        if s.fault == "reasoning":
+            req["enable_thinking"] = False
         if s.fault == "guard" and s.args.thinking_loop_guard == "on" and os.environ["CRUCIBLE_EXACT"] == "0":
             rate = 90
         if s.fault == "solo" and s.args.streams > 1:
@@ -311,6 +314,33 @@ class FamilyQualification(unittest.TestCase):
                     result = row["batteries"][battery]
                     self.assertEqual(result["verdict"], "FAIL", row)
                     self.assertIn(symptom, " ".join(result["errors"]))
+
+    def test_server_identity(self):
+        wrong = self.exercise("length_cliffs", "wrong-pack")
+        self.assertEqual(wrong["verdict"], "FAIL")
+        self.assertIn("architecture", str(wrong["batteries"]))
+
+    def test_fallback_keeps_text_evidence(self):
+        row = self.exercise("vision_fuzz,length_cliffs", "novision")
+        self.assertEqual(row["batteries"]["vision_fuzz"]["verdict"], "FAIL")
+        self.assertEqual(row["batteries"]["length_cliffs"]["verdict"], "PASS")
+
+    def test_guard_requires_thinking(self):
+        row = self.exercise("guards_protocol", "reasoning")
+        self.assertEqual(row["verdict"], "FAIL")
+        self.assertIn("thinking", str(row["batteries"]))
+
+    def test_manifest_and_full_mode(self):
+        manifest = self.root / "models.json"
+        manifest.write_text(json.dumps({k: {"checkpoint": str(self.root)} for k in self.suite.MODELS}))
+        args = self.suite.options(["--mode", "perf", "--manifest", str(manifest), "--bin-dir", str(self.root),
+                                   "--batteries", "all"])
+        self.assertEqual(len(self.suite.packs(args)), 8)
+        self.assertEqual(len(args.batteries), 8)
+        row = self.exercise("cache_restart,warm_cancel_soak", mode="full")
+        self.assertEqual(row["verdict"], "PASS", row["batteries"])
+        self.assertEqual(row["metrics"]["soak.turns"], 64)
+        self.assertEqual(row["config"]["deep_tokens"], 65536)
 
     def test_baseline(self):
         path = self.root / "base.json"

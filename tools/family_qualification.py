@@ -26,7 +26,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=("plan", "quick", "full", "perf"), default="plan")
     p.add_argument("--family", choices=[*MODELS, "all"], default="all")
-    p.add_argument("--batteries", default="all", help="Use all or a comma-separated list: " + ", ".join(BATTERIES))
+    p.add_argument("--batteries", help="Use all or a comma-separated list: " + ", ".join(BATTERIES))
     p.add_argument("--manifest", type=Path, help="Map each family to a checkpoint and an optional drafter.")
     p.add_argument("--checkpoint", type=Path)
     p.add_argument("--drafter", type=Path)
@@ -52,8 +52,10 @@ def parser():
 
 def options(argv):
     args = parser().parse_args(argv)
-    if args.batteries == "all":
-        args.batteries = list(BATTERIES) if args.mode != "perf" else [CLIFF, VISION, PERF]
+    if args.batteries is None and args.mode == "perf":
+        args.batteries = [CLIFF, VISION, PERF]
+    elif args.batteries in (None, "all"):
+        args.batteries = list(BATTERIES)
     else:
         args.batteries = args.batteries.split(",")
     require(set(args.batteries) <= set(BATTERIES) and len(set(args.batteries)) == len(args.batteries),
@@ -152,6 +154,35 @@ def native(run, keys):
         checks.soak(run)
 
 
+def native_checks(run):
+    keys = run.selected(EXACT, GUARD, CLIFF, SOAK, PERF, VISION)
+    image_keys = run.selected(VISION, PERF)
+    if run.family in TEXT_ONLY:
+        if run.args.require_vision and image_keys:
+            run.fail(image_keys[0], "Vision is required for this run")
+        elif VISION in keys:
+            run.note(VISION, "This family accepts text only.", skip=True)
+        keys = [k for k in keys if k != VISION]
+    if not keys:
+        return
+    visual = run.family not in TEXT_ONLY and bool(image_keys)
+    slots = 8 if run.selected(EXACT, PERF) else 1
+    started = False
+    try:
+        with run.server("native", slots, vision=visual):
+            started = True
+            native(run, keys)
+    except WIRE_ERRORS as exc:
+        # A checkpoint can lack vision weights. Preserve the error and collect the independent text results.
+        if started or not visual:
+            raise
+        for key in image_keys:
+            run.fail(key, f"Vision startup: {exc}")
+        if any(k != VISION for k in keys):
+            with run.server("text", slots):
+                native(run, keys)
+
+
 def exercise(run):
     if SYNTH in run.results:
         synthetic(run)
@@ -173,17 +204,9 @@ def exercise(run):
         with run.test("disk budget", CACHE):
             run.disk_bytes()
     keys = run.selected(EXACT, GUARD, CLIFF, SOAK, PERF, VISION)
-    if run.family in TEXT_ONLY and VISION in keys:
-        keys.remove(VISION)
-        if run.args.require_vision:
-            run.fail(VISION, "Vision is required for this run")
-        else:
-            run.note(VISION, "This family accepts text only.", skip=True)
     if keys:
-        visual = run.family not in TEXT_ONLY and bool(run.selected(VISION, PERF))
-        slots = 8 if run.selected(EXACT, PERF) else 1
-        with run.test("native server", *keys), run.server("native", slots, vision=visual):
-            native(run, keys)
+        with run.test("native server", *keys):
+            native_checks(run)
     if GUARD in run.results:
         protocol.guard_check(run)
     if CACHE in run.results:
