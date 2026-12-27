@@ -135,7 +135,8 @@ class Handler(BaseHTTPRequestHandler):
         if images and s.fault != "collision":
             import zlib
             token = zlib.crc32(images[0]) % 100000
-        cached = 64 if len(req["messages"]) > 1 and s.fault != "followup" else 0
+        followup = len(req["messages"]) > 1 and req.get("cache_control") == "auto"
+        cached = 64 if followup and s.fault != "followup" else 0
         if s.fault == "chat-hit" and req.get("cache_control") == "bypass":
             cached = 64
         self.stream(req, 128, cached, token)
