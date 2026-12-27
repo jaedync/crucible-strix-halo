@@ -896,7 +896,8 @@ pub fn batch_submit_choices(
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
         }
     }
-    let options = SubmitOptions { fork_of: Some(leader.clone()), ..options.clone() };
+    // The ID of the request belongs to the leader. Each sibling gets its own at its open.
+    let options = SubmitOptions { fork_of: Some(leader.clone()), request_id: None, ..options.clone() };
     let mut siblings = vec![];
     for request in rest {
         match build_job(shared, ids, request, &options) {
@@ -954,6 +955,9 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
 }
 
 impl Backend for BatchedEngineBackend {
+    fn reserve_request_id(&self) -> Option<u64> {
+        Some(self.shared.claim_request_id(1))
+    }
     fn experimental_pro(&self) -> Option<(&Dict, f64, bool)> {
         self.pro.as_ref().map(|(event, high, exact)| (event, *high, *exact))
     }

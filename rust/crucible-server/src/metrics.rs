@@ -160,12 +160,25 @@ pub fn client_error_line(
     format!("crucible_error {}", dumps_log(&Value::Dict(d)))
 }
 
-pub fn cancel_line(request_id: &Value, completion_tokens: i64, streamed: bool, crid: Option<&str>) -> String {
+fn cancel_fields(request_id: &Value, completion_tokens: i64, streamed: bool, crid: Option<&str>) -> Dict {
     let mut d = dict! {
         "request_id" => log_id(Some(request_id)), "streamed" => streamed, "completion_tokens" => completion_tokens,
     };
     client(&mut d, crid);
-    format!("crucible_cancel {}", dumps_log(&Value::Dict(d)))
+    d
+}
+
+/// The client left.
+pub fn cancel_line(request_id: &Value, completion_tokens: i64, streamed: bool, crid: Option<&str>) -> String {
+    let fields = cancel_fields(request_id, completion_tokens, streamed, crid);
+    format!("crucible_cancel {}", dumps_log(&Value::Dict(fields)))
+}
+
+/// POST /v1/requests/{id}/cancel ended the request.
+pub fn api_cancel_line(request_id: &Value, completion_tokens: i64, streamed: bool, crid: Option<&str>) -> String {
+    let mut fields = cancel_fields(request_id, completion_tokens, streamed, crid);
+    fields.insert("reason".into(), Value::str("api"));
+    format!("crucible_cancel {}", dumps_log(&Value::Dict(fields)))
 }
 
 pub fn fallback_line(
@@ -287,6 +300,18 @@ mod tests {
             let valid = (1..=64).contains(&id.len()) && !id.contains([' ', '水']);
             prop_assert_eq!(fields.get("client_request_id").and_then(Value::as_str), valid.then_some(id.as_str()));
         }
+    }
+
+    #[test]
+    fn a_cancel_line_names_its_reason_only_for_the_api() {
+        assert_eq!(
+            cancel_line(&Value::Int(3), 17, true, Some("gateway-7")),
+            r#"crucible_cancel {"request_id": 3, "streamed": true, "completion_tokens": 17, "client_request_id": "gateway-7"}"#
+        );
+        assert_eq!(
+            api_cancel_line(&Value::Int(3), 17, true, Some("gateway-7")),
+            r#"crucible_cancel {"request_id": 3, "streamed": true, "completion_tokens": 17, "client_request_id": "gateway-7", "reason": "api"}"#
+        );
     }
 
     #[test]

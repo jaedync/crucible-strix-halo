@@ -208,7 +208,7 @@ impl Batch {
             }
         }
         if let Some(entry) = self.active.get_mut(&id) {
-            entry.prefilled += rows;
+            entry.set_prefilled(entry.prefilled + rows);
             entry.restored = false;
             let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
             // Without an engine cursor, rows are scheduled prompt rows: a restored tail's head chunk runs fewer.
@@ -404,7 +404,7 @@ impl Batch {
         }
         for (id, rows) in planned {
             if let Some(entry) = self.active.get_mut(&id) {
-                entry.prefilled += rows;
+                entry.set_prefilled(entry.prefilled + rows);
                 entry.restored = false;
                 let (job, done, eff_total) = (entry.job.clone(), entry.prefilled, entry.effective_prompt_len());
                 let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));

@@ -133,11 +133,12 @@ impl Batch {
         entry.stepped = old.stepped;
         entry.initial_prefill_rows = Some(follow.ids_len() - cached);
         self.active.insert(id, entry);
+        follow.show_admitted(cached);
         self.slot_lru.record_progress(id, follow.ids_len().max(0) as u64, mono);
         follow.set_session_key(id);
         follow.set_wire_cache_control(follow.payload.fields.get("cache_control").and_then(Value::as_str));
         follow.with_turn(|turn| {
-            turn.insert("request_id".into(), id_value(id));
+            turn.insert("request_id".into(), id_value(old.shown_id(id)));
             turn.insert("t_admit".into(), Value::Float(start));
             turn.insert("t_first_gpu".into(), Value::Float(start));
             turn.insert("queued".into(), Value::Bool(false));
@@ -306,6 +307,7 @@ mod tests {
         entry.generated_tokens = vec![10, 11];
         entry.count = 2;
         s.batch.active.insert(1, entry);
+        first.turn_set("request_id", id_value(5));
 
         let follow = follow_for(&first, &[1, 2, 10, 11, 99], 4);
         enqueue_append(&s.batch.shared, &follow).unwrap();
@@ -319,5 +321,7 @@ mod tests {
         let live = &s.batch.active[&1];
         assert!(live.stepped, "Batch::append must preserve old.stepped");
         assert!(live.last_step.is_none(), "Batch::append must leave last_step as None");
+        let shown = follow.turn_get("request_id");
+        assert_eq!(as_id(shown.as_ref()), Some(5), "the answer has the ID that the request shows");
     }
 }

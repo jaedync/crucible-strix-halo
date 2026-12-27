@@ -158,6 +158,19 @@ pub struct LiveRequest {
 }
 
 impl LiveRequest {
+    /// The ID of the request in the list, in its log lines and in the pool snapshot. The engine knows the request by
+    /// another ID after a second open.
+    pub(super) fn shown_id(&self, engine_id: u64) -> u64 {
+        let turn_id = || as_id(self.job.turn_get("request_id").as_ref());
+        self.original_request_id.or_else(turn_id).unwrap_or(engine_id)
+    }
+
+    /// Move the prompt cursor, here and in the list of the active requests.
+    pub(super) fn set_prefilled(&mut self, rows: i64) {
+        self.prefilled = rows;
+        self.job.show_prefilled(rows);
+    }
+
     pub fn effective_prompt_len(&self) -> i64 {
         self.resumed_prompt_len.unwrap_or_else(|| self.job.ids_len())
     }

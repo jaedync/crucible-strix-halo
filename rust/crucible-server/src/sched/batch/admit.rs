@@ -310,7 +310,8 @@ impl Batch {
     }
 
     /// Ascending by original_request_id: the strict arrival order of the resumes (M4).
-    pub(super) fn insert_paused(&mut self, pj: PausedJob) {
+    pub(in crate::sched) fn insert_paused(&mut self, pj: PausedJob) {
+        pj.job.show_waiting();
         let later = |other: &PausedJob| other.original_request_id > pj.original_request_id;
         let pos = self.paused.iter().position(later).unwrap_or(self.paused.len());
         self.paused.insert(pos, pj);
@@ -403,12 +404,18 @@ impl Batch {
         self.open_resumed(pj, slot_context, resumed_payload)
     }
 
-    fn open_resumed(&mut self, pj: PausedJob, slot_context: i64, resumed_payload: Payload) -> SchedResult<PausedAdmit> {
+    /// The engine ID of the next open: the reserved one of the request, or a new one.
+    fn next_engine_id(&mut self, reserved: Option<u64>) -> SchedResult<u64> {
         if self.next_id >= 1u128 << 64 {
             return protocol("The request ID limit was reached. Restart the worker.");
         }
-        let id = self.next_id as u64;
-        self.next_id += 1;
+        let id = reserved.unwrap_or_else(|| self.shared.claim_request_id(self.next_id as u64));
+        self.next_id = self.next_id.max(u128::from(id) + 1);
+        Ok(id)
+    }
+
+    fn open_resumed(&mut self, pj: PausedJob, slot_context: i64, resumed_payload: Payload) -> SchedResult<PausedAdmit> {
+        let id = self.next_engine_id(None)?;
         let index = self.free_contexts.iter().position(|c| *c == slot_context).ok_or_else(|| SchedError::Other {
             kind: "ValueError".into(),
             at: "batch_backend.py: free_contexts.remove".into(),
@@ -431,6 +438,7 @@ impl Batch {
         entry.slot_context = slot_context;
         pj.job.set_wire_cache_control(resumed_payload.fields.get("cache_control").and_then(Value::as_str));
         self.active.insert(id, entry);
+        pj.job.show_admitted(0);
         self.resuming_job = Some(pj);
         self.sync_count();
         let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
@@ -570,11 +578,7 @@ impl Batch {
         if let Some(stub) = self.open_stub.as_mut() {
             return Ok(stub(job, slot_context));
         }
-        if self.next_id >= 1u128 << 64 {
-            return protocol("The request ID limit was reached. Restart the worker.");
-        }
-        let id = self.next_id as u64;
-        self.next_id += 1;
+        let id = self.next_engine_id(job.take_unused_id())?;
         let index = self.free_contexts.iter().position(|c| *c == slot_context).ok_or_else(|| SchedError::Other {
             kind: "ValueError".into(),
             at: "batch_backend.py: free_contexts.remove".into(),
@@ -589,9 +593,12 @@ impl Batch {
         entry.slot_context = slot_context;
         self.apply_pending_slot_outcomes();
         self.active.insert(id, entry);
+        job.show_admitted(0);
         let now = self.now();
+        // A second open has another engine ID. The log lines keep the one that the list shows.
+        let request_id = job.request_id().unwrap_or(id);
         job.with_turn(|turn| {
-            turn.insert("request_id".into(), id_value(id));
+            turn.insert("request_id".into(), id_value(request_id));
             turn.insert("t_admit".into(), Value::Float(now));
             turn.insert("t_first_gpu".into(), Value::Float(now));
             let submit = turn.get("t_submit").and_then(|v| {

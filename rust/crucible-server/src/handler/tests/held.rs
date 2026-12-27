@@ -254,6 +254,34 @@ fn a_client_that_leaves_a_held_slot_frees_it() {
     }
 }
 
+/// The API cancels the request while the engine holds the slot: the slot is free again, and no answer runs.
+#[test]
+fn an_api_cancel_of_a_held_slot_frees_it() {
+    for (path, fields) in APIS {
+        for stream in [false, true] {
+            let body = format!(r#"{{"model":"crucible",{fields}:14,"stream":{stream}}}"#);
+            let (held, is_held) = channel();
+            let (go, wait) = channel();
+            let gate = Some(Gate { held: Mutex::new(held), go: Mutex::new(wait) });
+            let reply = run("1", path, &body, Counting { natural: -1, gate }, (10, 0), |mut socket| {
+                is_held.recv_timeout(Duration::from_secs(10)).unwrap();
+                let mut other = TcpStream::connect(socket.peer_addr().unwrap()).unwrap();
+                let cancel = "POST /v1/requests/1/cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                other.write_all(cancel.as_bytes()).unwrap();
+                let mut answer = String::new();
+                other.read_to_string(&mut answer).unwrap();
+                assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+                go.send(()).unwrap();
+                let mut response = String::new();
+                socket.read_to_string(&mut response).unwrap();
+                assert_eq!(response.matches("The request was cancelled.").count(), 1, "{response}");
+                String::new()
+            });
+            assert_eq!((reply.busy, count(&reply, "append")), (0, 0), "{path} {stream} {:?}", reply.ops);
+        }
+    }
+}
+
 #[test]
 fn a_close_without_answer_room_frees_the_held_slot() {
     // S2-F2: thinking_answer_room=1 upgrades to 2 and shortens the close to the end token, so max_tokens=5 leaves 1 answer token.

@@ -48,7 +48,7 @@ impl Batch {
         let rest = entry.effective_prompt_len() - entry.prefilled;
         match int_of(restored) {
             Some(r) if 0 < r && r <= rest && (cursor || r == rest) => {
-                entry.prefilled += r;
+                entry.set_prefilled(entry.prefilled + r);
                 // A twin copy advances the cursor without computing rows. Attribute it to
                 // this lease, never to the client's original prompt on a replay.
                 if entry.original_request_id.is_some() {
@@ -230,12 +230,8 @@ impl Batch {
                 self.check_dead(&event, &acc.finished, ctx.selected)?
             };
             let error = event.get("error").cloned();
-            self.emit(&lines::engine_error_line_now(
-                event.get("request_id").unwrap_or(&Value::Null),
-                ctx.op,
-                error.as_ref(),
-                true,
-            ));
+            let request = self.active.get(&dead_id).map_or(dead_id, |entry| entry.shown_id(dead_id));
+            self.emit(&lines::engine_error_line_now(&id_value(request), ctx.op, error.as_ref(), true));
             if in_part {
                 acc.part_dead.insert(dead_id);
                 acc.part.push(event);
@@ -250,8 +246,9 @@ impl Batch {
         let text = error.and_then(Value::as_str);
         let waits = self.waits_for_grammar(ctx, text) || text.is_some_and(|e| e.starts_with("kv_pool_busy:"));
         if ctx.op != "open" || !waits {
-            let request =
-                ctx.payload.get("request_id").or(ctx.payload.get("request_ids")).cloned().unwrap_or(Value::Null);
+            let shown = ctx.request_id.and_then(|id| Some(id_value(self.active.get(&id)?.shown_id(id))));
+            let ids = || ctx.payload.get("request_id").or(ctx.payload.get("request_ids")).cloned();
+            let request = shown.or_else(ids).unwrap_or(Value::Null);
             self.emit(&lines::engine_error_line_now(&request, ctx.op, error, is_true(event.get("recoverable"))));
         }
         // An open may be refused before it leases a slot; a prefill may end its own request when an image

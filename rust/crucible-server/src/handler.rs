@@ -17,10 +17,15 @@ use std::sync::Arc;
 
 mod choices;
 mod pro;
+mod query;
+mod requests;
 mod retry;
 #[cfg(test)]
 mod tests;
 
+pub use query::{identity_full_digest, trace_since};
+pub(crate) use requests::logged_path;
+pub use requests::{REQUESTS_PATH, REQUEST_CANCEL_PATH};
 pub use retry::RETRY_ROOM_FLOOR;
 
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
@@ -28,7 +33,7 @@ pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
-pub const LOGGED_PATHS: [&str; 14] = [
+pub const LOGGED_PATHS: [&str; 16] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/models",
@@ -43,6 +48,8 @@ pub const LOGGED_PATHS: [&str; 14] = [
     "/health",
     MESSAGES_PATH,
     RESPONSES_PATH,
+    REQUESTS_PATH,
+    REQUEST_CANCEL_PATH,
 ];
 /// Release idle KV segments, so another process can use the memory (#297).
 pub const KV_POOL_RELEASE_PATH: &str = "/v1/crucible/kv-pool/release";
@@ -113,71 +120,6 @@ pub fn declared_length(headers: Option<&Headers>) -> Option<u64> {
         return None;
     }
     l.parse().ok()
-}
-
-/// Parse optional `?digest=full` or `?digest=manifest` on `GET /v1/identity`.
-pub fn identity_full_digest(query: &str) -> Result<bool, ApiError> {
-    let mut full = false;
-    for pair in query.split(['&', ';']) {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(k) == "digest" {
-            let value = percent_decode(v);
-            match value.as_str() {
-                "full" => full = true,
-                "" | "manifest" => full = false,
-                _ => return Err(ApiError::param("digest must be 'full' or 'manifest'.", "digest")),
-            }
-        }
-    }
-    Ok(full)
-}
-
-/// http.trace_since
-pub fn trace_since(query: &str) -> Result<f64, ApiError> {
-    let mut since = "0".to_string();
-    for pair in query.split(['&', ';']) {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(k) == "since" {
-            since = percent_decode(v);
-        }
-    }
-    let value = crate::api::py_float(&since)
-        .ok_or_else(|| ApiError::param("since must be a number of server monotonic seconds.", "since"))?;
-    if !value.is_finite() {
-        return Err(ApiError::param("since must be finite.", "since"));
-    }
-    Ok(value)
-}
-
-/// urllib.parse.unquote_plus as parse_qs applies it (+ is a space).
-fn percent_decode(text: &str) -> String {
-    let bytes = text.replace('+', " ").into_bytes();
-    let mut out = vec![];
-    let mut i = 0;
-    while i < bytes.len() {
-        // unquote takes exactly two hex digits; from_str_radix alone would also take a sign.
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
-            if let Some(b) = hex {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The request as the handler sees it.
@@ -292,6 +234,7 @@ pub struct Handler<'s> {
     choice_tokens: usize,
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
+    tracked: requests::Tracked<'s>,
     pro_ready: Option<crate::pro::recipe::Ready>,
     pro_worker: bool,
     /// The thoughts that the server closed.
@@ -324,6 +267,7 @@ impl<'s> Handler<'s> {
             client_checked: monotonic(),
             choice_tokens: 0,
             group: None,
+            tracked: Default::default(),
             pro_ready: None,
             pro_worker: false,
             closed_thoughts: 0,
@@ -339,6 +283,7 @@ impl<'s> Handler<'s> {
         if let Some(group) = &self.group {
             group.add(&job);
         }
+        self.tracked.add(&job);
         self.wire.jobs.push(job);
     }
 
@@ -372,6 +317,7 @@ impl<'s> Handler<'s> {
         let _surrogates = crucible_chat::surrogates::Scope::request();
         self.wire.client_request_id = self.client_request_id();
         let result = match self.req.command.as_str() {
+            _ if self.is_requests_route() => self.serve_requests_route(),
             "GET" => self.do_get(),
             "POST" => self.do_post(),
             _ => {
@@ -391,6 +337,7 @@ impl<'s> Handler<'s> {
         let _surrogates = crucible_chat::surrogates::Scope::request();
         self.wire.client_request_id = self.client_request_id();
         let result = match self.req.command.as_str() {
+            _ if self.is_requests_route() => self.serve_requests_route(),
             "GET" => self.do_get(),
             "POST" => self.do_post(),
             _ => Err(Fail::unexpected("AttributeError", "no such method")),
@@ -485,11 +432,8 @@ impl<'s> Handler<'s> {
                 headers.push(("Retry-After".into(), "1".into()));
             }
             let r = self.wire.send_json(error.status, &body, &headers);
-            // GET already released its read deadline. A refused Expect client will not send a body.
-            if r.is_ok() && self.req.command == "POST" && !self.req.headers.as_ref().and_then(|h| h.get("Expect"))
-                .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
-            {
-                self.discard_body();
+            if r.is_ok() {
+                self.discard_sent_body();
             }
             r
         };
@@ -605,6 +549,14 @@ impl<'s> Handler<'s> {
         self.wire.send_json(200, &Value::Dict(body), &[])
     }
 
+    /// GET already released its read deadline. A refused Expect client will not send a body.
+    fn discard_sent_body(&mut self) {
+        let expect = self.req.headers.as_ref().and_then(|h| h.get("Expect"));
+        if self.req.command == "POST" && !expect.is_some_and(|value| value.eq_ignore_ascii_case("100-continue")) {
+            self.discard_body();
+        }
+    }
+
     /// SH-2: read the rest of a refused body before the close.
     fn discard_body(&mut self) {
         if self.body_read {
@@ -658,6 +610,7 @@ impl<'s> Handler<'s> {
     }
 
     fn idle(&mut self) -> Res<()> {
+        self.tracked.check()?;
         if self.wire.conn.client_gone() {
             return Err(Fail::Gone("ConnectionResetError"));
         }
@@ -666,6 +619,7 @@ impl<'s> Handler<'s> {
 
     /// idle() runs only when no event comes. Tokens can come faster than its poll, so read the client here too.
     fn check_client(&mut self) -> Res<()> {
+        self.tracked.check()?;
         let now = monotonic();
         if now - self.client_checked < crate::tunables::get().poll_seconds {
             return Ok(());
@@ -854,17 +808,18 @@ impl<'s> Handler<'s> {
         let mut started = false;
         let mut finished: Option<(Request, Vec<i64>)> = None;
         let result = self.post_body(&address, &route, &mut admitted, &mut started, &mut finished);
+        let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
+        let cancelled = result.is_err() && self.tracked.settle().is_err();
         let outcome = match result {
             Ok(()) => Ok(()),
+            Err(fail) if cancelled => self.end_cancelled(fail, started),
             Err(Fail::Api(error)) => {
-                let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
                 self.send_api_error(error, started);
                 Ok(())
             }
             Err(Fail::Gone(_)) => {
                 self.wire.close_connection = true;
                 if !self.wire.jobs.is_empty() {
-                    let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
                     let request_id = self.wire.request_id();
                     let count = self.output.as_ref().map_or(0, |o| o.ids.len()) + self.choice_tokens;
                     let crid = self.wire.client_request_id.clone();
@@ -877,6 +832,7 @@ impl<'s> Handler<'s> {
         for job in &self.wire.jobs {
             job.cancel();
         }
+        self.tracked = Default::default();
         if admitted {
             self.service.release_client(&address);
         }
@@ -968,10 +924,12 @@ impl<'s> Handler<'s> {
         }
         let pro = self.pro_recipe(&request, &body, &options)?;
         *admitted = service.admit_client(address)?;
+        self.track(route, &request);
         if let Some(recipe) = pro {
             return self.serve_pro(&request, recipe, adapted);
         }
         let (request, prompt_ids, offsets) = service.plan(&request)?;
+        self.tracked.set_prompt_tokens(prompt_ids.len());
         let mut options = Dict::new();
         if let Some(crid) = self.client_request_id() {
             options.insert("client_request_id".into(), Value::Str(crid));
@@ -1018,6 +976,7 @@ impl<'s> Handler<'s> {
             crate::tool_tail::wait(tails.as_ref(), &prompt_ids, service.log.as_ref(), &mut || self.idle())?;
         }
         let mut first_options = options.clone();
+        self.tracked.start(&mut first_options)?;
         if let Some(c) = &cap {
             first_options.insert("think_cap".into(), Value::Int(c.tokens));
         }
@@ -1027,7 +986,7 @@ impl<'s> Handler<'s> {
         }
         let job = service
             .backend
-            .submit_checked(&prompt_ids, &request, &first_options, &mut || self.wire.conn.client_gone())?;
+            .submit_checked(&prompt_ids, &request, &first_options, &mut || self.caller_gone())?;
         self.push_job(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
         let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
@@ -1051,6 +1010,7 @@ impl<'s> Handler<'s> {
     fn with_output<T>(&mut self, f: impl FnOnce(&mut CompletionResponse, &mut Wire, &Service) -> Res<T>) -> Res<T> {
         let mut output = self.output.take().expect("an output");
         let r = f(&mut output, &mut self.wire, self.service);
+        self.tracked.count(output.ids.len());
         self.output = Some(output);
         r
     }
@@ -1105,7 +1065,7 @@ impl<'s> Handler<'s> {
                 None
             };
             match outcome {
-                Some(Outcome::Ended) => return self.end_stopped(cap.as_ref(), loop_guard_armed, prompt_ids),
+                Some(Outcome::Ended) => return self.end_early("stop", cap.as_ref(), loop_guard_armed, prompt_ids),
                 Some(Outcome::Continued) => {
                     job = self.wire.jobs.last().unwrap().clone();
                     prompt_count = prompt_ids.len() + self.out().ids.len();
@@ -1132,7 +1092,7 @@ impl<'s> Handler<'s> {
                 job.clear_think_cap();
             }
             if self.out().stopped() {
-                return self.end_stopped(cap.as_ref(), loop_guard_armed, prompt_ids);
+                return self.end_early("stop", cap.as_ref(), loop_guard_armed, prompt_ids);
             }
             // The model ended its turn. A close after its stop token would start a second answer.
             let mut closed_now = false;
@@ -1143,16 +1103,7 @@ impl<'s> Handler<'s> {
                     closed_now = true;
                     let c = ThinkCap { tokens: n, by: c.by };
                     match self.close_thinking(request, prompt_ids, &c, options)? {
-                        None => {
-                            self.log_turn(
-                                cap.as_ref(),
-                                loop_guard_armed,
-                                prompt_ids,
-                                &dict! {"finish_reason" => "length"},
-                            );
-                            let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
-                            return self.with_output(|o, w, s| o.finish(w, s, &ev));
-                        }
+                        None => return self.end_early("length", cap.as_ref(), loop_guard_armed, prompt_ids),
                         Some(prompt) => {
                             prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
@@ -1180,16 +1131,7 @@ impl<'s> Handler<'s> {
                     let mut close_opts = options.clone();
                     close_opts.insert("log_turn".into(), Value::Bool(false));
                     match self.close_thinking(request, prompt_ids, &loop_cap, &close_opts)? {
-                        None => {
-                            self.log_turn(
-                                cap.as_ref(),
-                                loop_guard_armed,
-                                prompt_ids,
-                                &dict! {"finish_reason" => "length"},
-                            );
-                            let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
-                            return self.with_output(|o, w, s| o.finish(w, s, &ev));
-                        }
+                        None => return self.end_early("length", cap.as_ref(), loop_guard_armed, prompt_ids),
                         Some(prompt) => {
                             prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
@@ -1208,6 +1150,7 @@ impl<'s> Handler<'s> {
                 first_id = self.out().ids.len();
             }
         }
+        self.tracked.settle()?;
         self.log_turn(cap.as_ref(), loop_guard_armed, prompt_ids, &event);
         let end = end?;
         if first_id != 0 {
@@ -1252,9 +1195,11 @@ impl<'s> Handler<'s> {
         Ok(Some(continuation))
     }
 
-    fn end_stopped(&mut self, cap: Option<&ThinkCap>, log_here: bool, prompt_ids: &[i64]) -> Res<()> {
-        self.log_turn(cap, log_here, prompt_ids, &dict! {"finish_reason" => "stop"});
-        let ev = self.opened_count(dict! {"finish_reason" => "stop"}, prompt_ids);
+    /// End the reply before the engine does.
+    fn end_early(&mut self, reason: &str, cap: Option<&ThinkCap>, log_here: bool, prompt_ids: &[i64]) -> Res<()> {
+        self.tracked.settle()?;
+        self.log_turn(cap, log_here, prompt_ids, &dict! {"finish_reason" => reason});
+        let ev = self.opened_count(dict! {"finish_reason" => reason}, prompt_ids);
         self.with_output(|o, w, s| o.finish(w, s, &ev))
     }
 

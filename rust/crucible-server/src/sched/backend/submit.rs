@@ -4,6 +4,7 @@ use super::shared::Shared;
 use super::{ENGINE_LINE_BYTES, GLM5NEXT_MARKER_IDS, LINE_WRAPPER_BYTES, LOOKUP_MIN};
 use crate::error::ApiError;
 use crate::request::{OutputSampling, Request};
+use crate::sched::batch::{as_id, id_value};
 use crate::sched::error::{SchedError, SchedResult};
 use crate::sched::job::{JobParts, PixelFiles, SchedJob};
 use crate::sched::lines::{self, int_of};
@@ -26,6 +27,8 @@ pub struct SubmitOptions {
     pub fork_of: Option<Arc<SchedJob>>,
     pub think_cap: Option<i64>,
     pub client_request_id: Option<Value>,
+    /// The ID that Backend::reserve_request_id gave for this request. Its first job only.
+    pub request_id: Option<u64>,
     pub constraint_from: Option<Value>,
     pub prefix_marks: Option<Value>,
     /// Unset uses the family default. An explicit null means the tokenizer has no single-token marker.
@@ -64,6 +67,7 @@ impl SubmitOptions {
             fork_of: None,
             think_cap: int_of(options.get("think_cap")),
             client_request_id: some("client_request_id"),
+            request_id: as_id(options.get("request_id")),
             constraint_from: some("constraint_from"),
             prefix_marks: some("prefix_marks"),
             think_end_id: options.get("think_end_id").map(|v| int_of(Some(v))),
@@ -575,7 +579,7 @@ fn build_turn_dict(
     payload: &Payload,
     flags: TurnFlags,
 ) -> Dict {
-    let mut turn = lines::new_turn_at(Value::Null, shared.clock.now());
+    let mut turn = lines::new_turn_at(options.request_id.map_or(Value::Null, id_value), shared.clock.now());
     turn.insert("enabled".into(), Value::Bool(request.crucible_metrics));
     turn.insert("log".into(), Value::Bool(options.log_turn));
     turn.insert("engine_id".into(), config.engine_id.clone().map(Value::Str).unwrap_or(Value::Null));
@@ -711,6 +715,7 @@ pub fn build_job(
             tool_seqs,
             native_think_prefill: config.think_moe_start_ready,
             fork_of: options.fork_of.as_ref().map(Arc::downgrade),
+            request_id: options.request_id,
         },
         payload.prompt,
     );

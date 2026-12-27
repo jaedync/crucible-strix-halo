@@ -232,6 +232,7 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
         return Err(SchedError::Protocol(fatal));
     }
     let now = shared.clock.now();
+    job.show_admitted(0);
     job.with_turn(|turn| {
         turn.insert("t_admit".into(), Value::Float(now));
         turn.insert("t_first_gpu".into(), Value::Float(now));
@@ -291,6 +292,9 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
 }
 
 impl Backend for EngineBackend {
+    fn reserve_request_id(&self) -> Option<u64> {
+        Some(self.shared.claim_request_id(1))
+    }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
         Ok(job)

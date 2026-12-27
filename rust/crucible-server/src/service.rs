@@ -122,6 +122,8 @@ pub struct Service {
     pub(crate) sampling_limits: crate::traits::SamplingLimits,
     pub(crate) canon: Option<crate::canon::Recipe>,
     client_requests: Mutex<HashMap<Option<String>, i64>>,
+    /// The generation requests in work, for GET /v1/requests and the cancel route.
+    pub active_requests: crate::active_requests::ActiveRequests,
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
     default_thinking: AtomicBool,
     pub tail_extensions: Arc<dyn crate::tool_tail::TailPending>,
@@ -169,6 +171,7 @@ impl Service {
             sampling_limits,
             canon,
             client_requests: Mutex::new(HashMap::new()),
+            active_requests: Default::default(),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
             identity: OnceLock::new(),
