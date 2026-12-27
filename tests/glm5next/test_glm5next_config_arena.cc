@@ -237,6 +237,9 @@ int main() {
   CHECK(kGlm5NextVision.IsValid());
   CHECK(kGlm5NextTiny.IsValid());
   CHECK(kGlm5NextVisionTiny.IsValid());
+  auto overflow_patch = kGlm5NextVisionTiny;
+  overflow_patch.in_channels = overflow_patch.temporal_patch_size = std::numeric_limits<int>::max();
+  CHECK(!overflow_patch.IsValid());
   CHECK(kGlm5NextFlash.DefaultNumKdaLayers() == 34);
   CHECK(kGlm5NextFlash.DefaultNumMlaLayers() == 11);
   CHECK(kGlm5NextVision.HeadDim() == 64);
@@ -385,7 +388,7 @@ int main() {
   CHECK(slot_256k.mtp_state_bytes == size_t(262144) * 516);
   CHECK(slot_256k.TotalBytes() < 2u * gib);  // ~1.76 GiB per 256K slot!
 
-  // The largest image needs more space than the headroom in these text-only layouts.
+  // Only the vision plan reserves an image. The smaller arena changes the two longest context fits.
   auto text_cfg = cfg;
   text_cfg.has_vision = false;
   const auto plan_4x256k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/4, 262144, /*cache_mib=*/2048);
@@ -418,14 +421,14 @@ int main() {
   CHECK(plan_4x256k.total_need_bytes - plan_4x256k.vision_workspace_bytes <= uma_128g_usable);
 
   const auto plan_2x524k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/2, 524288, /*cache_mib=*/2048);
-  CHECK(!plan_2x524k.FitsBudget(uma_128g_usable));
+  CHECK(plan_2x524k.FitsBudget(uma_128g_usable));
   CHECK(plan_2x524k.total_need_bytes - plan_2x524k.vision_workspace_bytes <= uma_128g_usable);
 
   const auto plan_1x524k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 524288, /*cache_mib=*/4096);
   CHECK(plan_1x524k.FitsBudget(uma_128g_usable));
 
   const auto plan_1x1m = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 1048576, /*cache_mib=*/2048);
-  CHECK(!plan_1x1m.FitsBudget(uma_128g_usable));
+  CHECK(plan_1x1m.FitsBudget(uma_128g_usable));
   CHECK(plan_1x1m.total_need_bytes - plan_1x1m.vision_workspace_bytes <= uma_128g_usable);
 
   // Odd lengths require independent rounding of the FP8 rows and FP32 scales.
@@ -673,7 +676,8 @@ int main() {
       CHECK(plan.per_slot_bytes == 1889136640u);
       CHECK(plan.slot_breakdown.TotalBytes() == plan.per_slot_bytes);
       // Each 28x28 tile needs four patches. A rectangular image can use all 5,349 tiles.
-      constexpr size_t tile_floats = 6 * 28 * 28 + 10 * 4 * 1024 + 3 * 4 * 4096 + 5 * 4096;
+      // One residual and three reusable panels, each wide enough for the MLP.
+      constexpr size_t tile_floats = 4 * (1024 + 3 * 4096);
       CHECK(plan.vision_workspace_bytes == 5349 * tile_floats * sizeof(float));
       Glm5NextSlotStorageOptions no_draft;
       no_draft.include_mtp = false;
@@ -693,6 +697,12 @@ int main() {
     const auto small = PlanGlm5NextMemoryBytes(cfg, 0, 0, 1, 64, 0);
     CHECK(small.vision_workspace_bytes * 5349 == plan_4x256k.vision_workspace_bytes * 64);
     CHECK(PlanGlm5NextMemoryBytes(text_cfg, 0, 0, 1, 64, 0).vision_workspace_bytes == 0);
+    for (int ctx : {1, 9, 256, 3025, 4096, 5349, 5350}) {
+      const auto vision = PlanGlm5NextMemoryBytes(cfg, 0, 0, 1, ctx, 0);
+      const auto text = PlanGlm5NextMemoryBytes(text_cfg, 0, 0, 1, ctx, 0);
+      CHECK(vision.vision_workspace_bytes == size_t(std::min(ctx, 5349)) * 13 * 4096 * sizeof(float));
+      CHECK(vision.total_need_bytes - vision.vision_workspace_bytes == text.total_need_bytes);
+    }
 
     // 4K prefill needs more scratch than the default grid.
     const auto plan_4x256k_p4k =

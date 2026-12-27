@@ -253,6 +253,25 @@ struct Glm5NextMemoryPlan {
   bool FitsBudget(size_t budget_bytes) const noexcept { return total_need_bytes <= budget_bytes; }
 };
 
+// Keep the residual across layers. On one stream the three other panels can change roles
+// between patch embedding, QKV, the two MLP inputs and their product, and the merger.
+struct Glm5NextVisionScratch {
+  size_t residual_bytes, panel_bytes, total_bytes;
+
+  Glm5NextVisionScratch(const Glm5NextVisionGeometry& v, size_t merged) {
+    const size_t patches = CheckedMul3(merged, v.spatial_merge_size, v.spatial_merge_size);
+    const size_t pixels = CheckedMul4(v.in_channels, v.temporal_patch_size, v.patch_size, v.patch_size);
+    const size_t hidden = CheckedMulBytes(patches, v.hidden_size);
+    const size_t panel = std::max({CheckedMulBytes(patches, pixels), CheckedMulBytes(3, hidden),
+                                   CheckedMulBytes(patches, v.intermediate_size),
+                                   CheckedMulBytes(merged, v.out_hidden_size),
+                                   CheckedMulBytes(merged, v.projection_intermediate_size)});
+    residual_bytes = Align256(CheckedMulBytes(hidden, sizeof(float)));
+    panel_bytes = Align256(CheckedMulBytes(panel, sizeof(float)));
+    total_bytes = CheckedAddBytes(residual_bytes, CheckedMulBytes(3, panel_bytes));
+  }
+};
+
 // Computes total UMA memory requirement (weights + activation/vision scratch + N slots + cache + host reserve).
 inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, size_t weights_bytes,
                                                   size_t reserve_bytes, int streams, int ctx, int cache_mib,
@@ -288,24 +307,10 @@ inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, siz
 
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
-    // The encoder holds 17 buffers for one image. Rectangles can exceed the configured square.
-    // Each complete merge tile needs one prompt token and must fit the serve pixel limit.
-    const size_t merge = size_t(v.spatial_merge_size);
-    const size_t unit = CheckedMulBytes(size_t(v.patch_size), merge);
+    // Rectangles can exceed the configured square. Each merge tile needs one prompt token.
+    const size_t unit = CheckedMulBytes(v.patch_size, v.spatial_merge_size);
     const size_t merged = std::min(size_t(ctx), kGlm5NextMaxImagePixels / unit / unit);
-    const size_t n_patches = CheckedMul3(merged, merge, merge);
-    const size_t pixels = CheckedMul3(CheckedMul3(merged, unit, unit), size_t(v.in_channels),
-                                      size_t(v.temporal_patch_size));
-    const size_t hidden = CheckedMul3(10, n_patches, size_t(v.hidden_size));
-    const size_t mlp = std::max(CheckedMulBytes(n_patches, size_t(v.intermediate_size)),
-                                CheckedMulBytes(merged, size_t(v.projection_intermediate_size)));
-    // Both downsample widths are valid. Reserve the larger when the weights are not loaded.
-    const size_t width = size_t(v.MergedWidth()), output = size_t(v.out_hidden_size);
-    const size_t merged_widths = CheckedAddBytes(CheckedAddBytes(width, std::max(width, output)),
-                                                 CheckedMulBytes(3, output));
-    const size_t merger = CheckedMulBytes(merged, merged_widths);
-    const size_t elems = CheckedAddBytes(CheckedAddBytes(pixels, hidden), CheckedAddBytes(CheckedMulBytes(3, mlp), merger));
-    plan.vision_workspace_bytes = CheckedMulBytes(elems, sizeof(float));
+    plan.vision_workspace_bytes = Glm5NextVisionScratch(v, merged).total_bytes;
   }
 
   size_t total = CheckedAddBytes(plan.weights_bytes, plan.workspace_bytes);

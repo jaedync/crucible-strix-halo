@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2114,6 +2115,12 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
   SessionConfig sc_got;
   CapturingEngine* eng_ptr = nullptr;
   std::vector<std::string> lines;
+  // A positive interval is valid only in default mode. Exercise both CLI contracts
+  // regardless of the caller's mode and restore it for the remaining tests.
+  const char* mode = std::getenv("CRUCIBLE_EXACT");
+  const bool configured = mode != nullptr;
+  const std::string original = mode ? mode : "";
+  CHECK(setenv("CRUCIBLE_EXACT", "0", 1) == 0);
   ServeConfig scfg{ckpt_dir.string(), {"--streams", "1", "--ctx", "512", "--prefill-checkpoint-interval", "256"}};
   Glm5NextHostServe srv(scfg, [&](std::string_view l) { lines.emplace_back(l); }, [&](const LoadConfig&) {
     auto e = std::make_unique<CapturingEngine>();
@@ -2139,7 +2146,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     } catch (const ServeEnded&) { threw = true; }
     CHECK(threw);
   }
-  setenv("CRUCIBLE_EXACT", "1", 1);
+  CHECK(setenv("CRUCIBLE_EXACT", "1", 1) == 0);
   {
     bool threw = false;
     try {
@@ -2148,7 +2155,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     } catch (const ServeEnded&) { threw = true; }
     CHECK(threw);
   }
-  unsetenv("CRUCIBLE_EXACT");
+  CHECK(setenv("CRUCIBLE_EXACT", "0", 1) == 0);
   // M2: non-paged Glm5NextHostServe must reject positive --prefill-checkpoint-interval.
   {
     struct NonPagedSession final : Glm5NextSessionBase {
@@ -2184,6 +2191,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
     }
     CHECK(rejected);
   }
+  CHECK((configured ? setenv("CRUCIBLE_EXACT", original.c_str(), 1) : unsetenv("CRUCIBLE_EXACT")) == 0);
   fs::remove_all(ckpt_dir);
 }
 
