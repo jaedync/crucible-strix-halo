@@ -460,6 +460,46 @@ fn a_cancel_ends_an_answer_on_each_api() {
     });
 }
 
+/// The CPU engine ends a lease after two tokens. Keep those tokens and resume only the balance.
+#[test]
+fn an_implicit_decode_dead_end_keeps_the_reply() {
+    let path = "/v1/chat/completions";
+    let tools = r#", "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}], "parallel_tool_calls":false"#;
+    let engine = [
+        ("FAKE_SLOT_CONTEXTS", "4096"),
+        ("FAKE_QWEN4_PRO", "1"),
+        ("FAKE_DEAD_END", "10"),
+        ("FAKE_DEAD_END_AFTER", "2"),
+    ];
+    for stream in [false, true] {
+        let site = launch(&engine, vec![PIECE.to_owned(); 1024], "nemochonk", false);
+        let reply = read(send(site.addr, "POST", path, &LOCAL, &body(path, 8, stream, tools)));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        if stream {
+            assert!(reply.body.contains("data: [DONE]"), "{}", reply.body);
+        } else {
+            assert_eq!(int(reply.json().get("usage").unwrap(), "completion_tokens"), 8);
+        }
+        site.drained();
+        let opens: Vec<_> = site
+            .scratch
+            .read("commands")
+            .lines()
+            .map(|line| pyjson::loads(line).unwrap())
+            .filter(|cmd| text(cmd, "op") == "open")
+            .collect();
+        assert_eq!(opens.len(), 2);
+        let first = opens[0].get("request").unwrap();
+        assert_eq!(int(first.get("constraint").unwrap(), "implicit"), 1);
+        let next = opens[1].get("request").unwrap();
+        assert!(next.get("constraint").is_none() && next.get("constraint_from").is_none());
+        assert_eq!(int(next, "max_tokens"), 6);
+        let mut ids = first.get("ids").unwrap().as_list().unwrap().to_vec();
+        ids.extend([Value::Int(11), Value::Int(12)]);
+        assert!(crucible_chat::value::py_eq(next.get("ids").unwrap(), &Value::List(ids)));
+    }
+}
+
 /// Issue #481: the engine writes one line of an argument again and again. The server stops it long before max_tokens. The
 /// only slot then serves the next request, and the list is empty.
 #[test]

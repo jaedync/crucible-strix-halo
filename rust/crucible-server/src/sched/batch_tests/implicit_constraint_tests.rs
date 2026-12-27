@@ -158,6 +158,43 @@ fn the_line_of_a_dropped_grammar_has_the_id_of_the_request() {
     }
 }
 
+/// A replacement lease has one chance. It keeps the output from a previous pause, even at the first draw.
+#[test]
+fn an_implicit_dead_end_reopens_once() {
+    use crate::sched::constraint::DEAD_END_TEXT;
+    for (implicit, error) in [(true, DEAD_END_TEXT), (false, DEAD_END_TEXT), (true, POOL_BUSY)] {
+        let (mut s, j) = start(implicit, true, false);
+        let recover = implicit && error == DEAD_END_TEXT;
+        for attempt in 0..=usize::from(recover) {
+            answer_opens(&s, Answer::Opens);
+            assert!(s.batch.admit().unwrap());
+            let (request, grammar) = last_open(&s);
+            assert_eq!(grammar, attempt == 0);
+            assert_eq!(int_of(request.get("max_tokens")), Some(7));
+            assert!(same(request.get("ids"), "[1,2,3,80,81]"));
+            let id = *s.batch.active.keys().next().unwrap() as i64;
+            s.link.respond(move |_| {
+                let dead = crate::dict! {"event" => "error", "request_id" => id, "slot_generation" => id,
+                "error" => error, "recoverable" => true};
+                vec![Value::Dict(dead), batch_end("prefill")]
+            });
+            s.batch.command(crate::dict! {"op" => "prefill", "request_id" => id}, Some(5)).unwrap();
+            assert_eq!(s.batch.free_contexts, [128]);
+            assert!(!s.batch.kv_pool_blocked);
+            assert_eq!(s.batch.shared.pending_tokens(), 0);
+            if recover && attempt == 0 {
+                assert!(events(&j).is_empty() && j.constraint_dropped());
+                assert_eq!(s.batch.paused.len(), 1);
+            } else {
+                let out = events(&j);
+                assert_eq!(out.len(), 1);
+                assert_eq!(int_of(out[0].get("status")), Some(503));
+                assert!(s.batch.paused.is_empty());
+            }
+        }
+    }
+}
+
 /// The grammar compiles in milliseconds. A later request that takes the slot meanwhile keeps it for its full reply.
 #[test]
 fn a_job_with_an_implicit_grammar_keeps_its_place_while_it_compiles() {

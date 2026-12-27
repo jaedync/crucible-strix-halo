@@ -629,6 +629,7 @@ impl Batch {
         ends.sort_unstable();
         ends.dedup();
         let mut paused = false;
+        let mut resume = IndexSet::new();
         for event in events {
             let id = as_id(event.get("request_id")).ok_or_else(|| key_error("batch_backend.py: _publish"))?;
             let kind = str_of(&event, "event").unwrap_or_default();
@@ -653,12 +654,25 @@ impl Batch {
                     self.publish_paused(id, mono, ends.len() as u64)?;
                     paused = true;
                 }
+                "error"
+                    if str_of(&event, "error") == Some(constraint::DEAD_END_TEXT)
+                        && self.entry(id)?.job.drop_implicit_constraint() =>
+                {
+                    resume.insert(id);
+                }
                 "error" => self.publish_error(id, &event, mono)?,
                 _ => self.publish_done(id, event, mono)?,
             }
         }
         for id in ends {
-            self.release(id)?;
+            if resume.contains(&id) {
+                // The engine ended this lease, not the turn. Replay the committed prefix without the grammar.
+                // Unlike pool pressure, this end frees capacity for an immediate resume, even with live peers.
+                self.publish_paused(id, self.mono(), 0)?;
+                self.lease_ended();
+            } else {
+                self.release(id)?;
+            }
         }
         // The pool took a lease with the pages of these ends already free, so it stays full until a later end.
         self.kv_pool_blocked |= paused;
@@ -674,8 +688,12 @@ impl Batch {
         self.slot_lru.release_if_busy(id, SlotFinishReason::Stop, self.mono());
         self.forget_job(&entry.job);
         self.free_contexts.push(entry.slot_context);
+        self.lease_ended();
+        Ok(())
+    }
+
+    fn lease_ended(&mut self) {
         self.kv_pool_blocked = false;
         self.completion_epoch = self.completion_epoch.saturating_add(1);
-        Ok(())
     }
 }
