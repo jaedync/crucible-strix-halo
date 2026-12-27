@@ -111,6 +111,36 @@ inline std::vector<float> VisionPatchEmbed3D(const Glm5NextVisionGeometry& vg, c
   return out;
 }
 
+// A sampled row still attends to all keys. This keeps full-grid CPU checks linear in the patch count.
+inline void VisionAttentionRow(const float* q, const float* k, const float* v, int N, int nh, int hd,
+                               int t, int h, double* scores, float* attn_out) {
+  const double scale = 1.0 / std::sqrt(double(hd));
+  const float* qh = q + (size_t(t) * size_t(nh) + size_t(h)) * size_t(hd);
+  double max_s = -std::numeric_limits<double>::infinity();
+  for (int s = 0; s < N; ++s) {
+    const float* kh = k + (size_t(s) * size_t(nh) + size_t(h)) * size_t(hd);
+    double dot = 0.0;
+    for (int d = 0; d < hd; ++d) dot += double(qh[d]) * double(kh[d]);
+    scores[size_t(s)] = dot * scale;
+    max_s = std::max(max_s, scores[size_t(s)]);
+  }
+  double sum_e = 0.0;
+  for (int s = 0; s < N; ++s) {
+    scores[size_t(s)] = std::exp(scores[size_t(s)] - max_s);
+    sum_e += scores[size_t(s)];
+  }
+  const double inv_e = 1.0 / sum_e;
+  float* oh = attn_out + (size_t(t) * size_t(nh) + size_t(h)) * size_t(hd);
+  for (int d = 0; d < hd; ++d) {
+    double acc = 0.0;
+    for (int s = 0; s < N; ++s) {
+      const float* vh = v + (size_t(s) * size_t(nh) + size_t(h)) * size_t(hd);
+      acc += (scores[size_t(s)] * inv_e) * double(vh[d]);
+    }
+    oh[d] = float(acc);
+  }
+}
+
 // Single ViT block: RMSNorm -> QKV (biased) -> Q/K norm + 2D RoPE -> full bidirectional MHA -> proj -> res ->
 // RMSNorm -> biased ClampedSwiGLU MLP -> res.
 inline void VisionBlockForward(const Glm5NextVisionGeometry& vg, const VisionBlockWeightsRef& blk, int grid_h,
@@ -120,7 +150,6 @@ inline void VisionBlockForward(const Glm5NextVisionGeometry& vg, const VisionBlo
   const int I = vg.intermediate_size;
   const int nh = vg.num_heads;
   const int hd = vg.HeadDim();
-  const double scale = 1.0 / std::sqrt(double(hd));
 
   std::vector<float> q(size_t(N * H));
   std::vector<float> k(size_t(N * H));
@@ -152,30 +181,7 @@ inline void VisionBlockForward(const Glm5NextVisionGeometry& vg, const VisionBlo
   std::vector<double> scores(static_cast<size_t>(N));
   for (int t = 0; t < N; ++t) {
     for (int h = 0; h < nh; ++h) {
-      const float* qh = q.data() + (size_t(t) * size_t(nh) + size_t(h)) * size_t(hd);
-      double max_s = -std::numeric_limits<double>::infinity();
-      for (int s = 0; s < N; ++s) {
-        const float* kh = k.data() + (size_t(s) * size_t(nh) + size_t(h)) * size_t(hd);
-        double dot = 0.0;
-        for (int d = 0; d < hd; ++d) dot += double(qh[d]) * double(kh[d]);
-        scores[size_t(s)] = dot * scale;
-        max_s = std::max(max_s, scores[size_t(s)]);
-      }
-      double sum_e = 0.0;
-      for (int s = 0; s < N; ++s) {
-        scores[size_t(s)] = std::exp(scores[size_t(s)] - max_s);
-        sum_e += scores[size_t(s)];
-      }
-      const double inv_e = 1.0 / sum_e;
-      float* oh = attn_out.data() + (size_t(t) * size_t(nh) + size_t(h)) * size_t(hd);
-      for (int d = 0; d < hd; ++d) {
-        double acc = 0.0;
-        for (int s = 0; s < N; ++s) {
-          const float* vh = v.data() + (size_t(s) * size_t(nh) + size_t(h)) * size_t(hd);
-          acc += (scores[size_t(s)] * inv_e) * double(vh[d]);
-        }
-        oh[d] = float(acc);
-      }
+      VisionAttentionRow(q.data(), k.data(), v.data(), N, nh, hd, t, h, scores.data(), attn_out.data());
     }
   }
 

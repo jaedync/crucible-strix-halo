@@ -64,7 +64,7 @@ struct Glm5NextVisionGeometry {
     if (!IsFinite(swiglu_limit) || !(swiglu_limit > 0.0f)) return false;
     if (!IsFinite(rms_norm_eps) || !(rms_norm_eps >= 0.0f)) return false;
     if (int64_t(hidden_size) * int64_t(spatial_merge_size) > kMaxInt / int64_t(spatial_merge_size)) return false;
-    if (int64_t(in_channels) * int64_t(temporal_patch_size) * int64_t(patch_size) > kMaxInt / int64_t(patch_size)) {
+    if (int64_t(in_channels) * temporal_patch_size > kMaxInt / patch_size / patch_size) {
       return false;
     }
     return true;

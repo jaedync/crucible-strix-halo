@@ -22,12 +22,14 @@
 #include "gpu_moe_rows.h"
 #include "gpu_prefill_projection.h"
 #include "gpu_state.h"
+#include "gpu_vision_attention.h"
 #include "gpu_vision_kernels.h"
 #include "gpu_weights.h"
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -2077,66 +2079,57 @@ inline std::vector<float> Glm5NextEncodeVisionGpu(const Glm5NextDeviceWeights& d
     throw std::invalid_argument("glm5_next vision gpu: vision tower not loaded or null pixels");
   }
   const auto& v = dw.cfg.vision;
-  if (grid_h <= 0 || grid_w <= 0 || (grid_h % v.spatial_merge_size) != 0 || (grid_w % v.spatial_merge_size) != 0) {
+  if (!v.IsValid() || v.HeadDim() > kVisionMaxHeadDim || grid_h <= 0 || grid_w <= 0 ||
+      grid_h % v.spatial_merge_size || grid_w % v.spatial_merge_size ||
+      size_t(grid_h) * grid_w > kGlm5NextMaxImagePixels / v.patch_size / v.patch_size) {
     throw std::invalid_argument("glm5_next vision gpu: invalid patch grid dimensions");
   }
   const int N = grid_h * grid_w;
-  const int H = v.hidden_size;
-  const int I = v.intermediate_size;
-  const int D_out = v.out_hidden_size;
-  const int Ds_out = dw.vision.downsample_out_dim;
+  const int H = v.hidden_size, I = v.intermediate_size;
+  const int D_out = v.out_hidden_size, Ds_out = dw.vision.downsample_out_dim;
   const int P_inter = v.projection_intermediate_size;
   const int n_merged = (grid_h / v.spatial_merge_size) * (grid_w / v.spatial_merge_size);
   const int merged_w = v.MergedWidth();
+  const size_t N_u = N, H_u = H, I_u = I, D_u = D_out, Pi_u = P_inter, Nm_u = n_merged;
+  const int patch = v.in_channels * v.temporal_patch_size * v.patch_size * v.patch_size;
+  const size_t pix_bytes = CheckedMul3(N_u, patch, sizeof(float));
+  if (H > INT_MAX / 3 || N_u * v.num_heads > INT_MAX || (Ds_out != D_out && Ds_out != merged_w) ||
+      dw.vision.blocks.size() != size_t(v.depth)) {
+    throw std::invalid_argument("glm5_next vision gpu: invalid tower dimensions");
+  }
+  const Glm5NextVisionScratch layout(v, Nm_u);
+  Glm5NextDeviceArena arena(layout.total_bytes);
+  float* d_x = reinterpret_cast<float*>(arena.AllocBytes(layout.residual_bytes));
+  float* a = reinterpret_cast<float*>(arena.AllocBytes(layout.panel_bytes));
+  float* b = reinterpret_cast<float*>(arena.AllocBytes(layout.panel_bytes));
+  float* c = reinterpret_cast<float*>(arena.AllocBytes(layout.panel_bytes));
+  HIP_OK(hipMemcpyAsync(a, h_pixels_cthw, pix_bytes, hipMemcpyHostToDevice, stream));
+  Glm5NextVisionUnfoldKernel<<<N, 256, 0, stream>>>(a, grid_h, grid_w, v.patch_size, patch, b);
+  LaunchGlm5NextVisionDense(dw.vision.patch_embed_w, dw.vision.patch_embed_b, b, N, H, patch, d_x, stream);
 
-  const size_t N_u = static_cast<size_t>(N);
-  const size_t H_u = static_cast<size_t>(H);
-  const size_t I_u = static_cast<size_t>(I);
-  const size_t D_u = static_cast<size_t>(D_out);
-  const size_t Ds_u = static_cast<size_t>(Ds_out);
-  const size_t Pi_u = static_cast<size_t>(P_inter);
-  const size_t Nm_u = static_cast<size_t>(n_merged);
-  const size_t Mw_u = static_cast<size_t>(merged_w);
-  const size_t pix_elems = static_cast<size_t>(v.in_channels) * static_cast<size_t>(v.temporal_patch_size) *
-                           static_cast<size_t>(grid_h * v.patch_size) * static_cast<size_t>(grid_w * v.patch_size);
-
-  struct VisionBufGuard {
-    float* p[17]{};
-    ~VisionBufGuard() {
-      for (float* x : p) {
-        if (x) (void)hipFree(x);
-      }
+  // Each stage finishes on this stream before the next one reuses its panels.
+  float* d_norm = a;
+  float* d_qkv = b;
+  float* d_q = c;
+  float* d_k = c + N_u * H_u;
+  float* d_vv = d_k + N_u * H_u;
+  float* d_attn = a;
+  float* d_proj = b;
+  float* d_g = b;
+  float* d_u = c;
+  float* d_mid = a;
+  auto linear = [&](const Glm5NextLinearRef& w, const float* x, int rows, int cols, float* y, bool force_fp32 = false) {
+    if (w.dense_w && !w.IsExl3() && !w.IsDenseF16()) {
+      // B holds every full-width result except the up projection and split Q/K/V.
+      // Those use C, so only the unused tail of the A input is safe to overwrite.
+      const size_t used = y == b ? 0 : CheckedMul3(rows, w.in_dim, sizeof(float));
+      float* temp = y == b ? (x == c ? a : c) : a + used / sizeof(float);
+      LaunchGlm5NextVisionDense(w.dense_w, w.bias, x, rows, cols, w.in_dim, y, stream,
+                                force_fp32 ? nullptr : temp, layout.panel_bytes - used);
+    } else {
+      LaunchGlm5NextLinear(w, x, rows, cols, y, ws.exl3, stream);
     }
-    float* Alloc(int slot, size_t elems) {
-      HIP_OK(hipMalloc(&p[slot], CheckedMulBytes(elems, sizeof(float))));
-      return p[slot];
-    }
-  } buf;
-
-  const size_t max_mlp = std::max(CheckedMulBytes(N_u, I_u), CheckedMulBytes(Nm_u, Pi_u));
-  float* d_pix = buf.Alloc(0, pix_elems);
-  float* d_x = buf.Alloc(1, CheckedMulBytes(N_u, H_u));
-  float* d_norm = buf.Alloc(2, CheckedMulBytes(N_u, H_u));
-  float* d_qkv = buf.Alloc(3, CheckedMul3(N_u, 3u, H_u));
-  float* d_q = buf.Alloc(4, CheckedMulBytes(N_u, H_u));
-  float* d_k = buf.Alloc(5, CheckedMulBytes(N_u, H_u));
-  float* d_vv = buf.Alloc(6, CheckedMulBytes(N_u, H_u));
-  float* d_attn = buf.Alloc(7, CheckedMulBytes(N_u, H_u));
-  float* d_proj = buf.Alloc(8, CheckedMulBytes(N_u, H_u));
-  float* d_g = buf.Alloc(9, max_mlp);
-  float* d_u = buf.Alloc(10, max_mlp);
-  float* d_mid = buf.Alloc(11, max_mlp);
-  float* d_merged = buf.Alloc(12, CheckedMulBytes(Nm_u, Mw_u));
-  float* d_ds = buf.Alloc(13, CheckedMulBytes(Nm_u, Ds_u));
-  float* d_mp = buf.Alloc(14, CheckedMulBytes(Nm_u, D_u));
-  float* d_pn = buf.Alloc(15, CheckedMulBytes(Nm_u, D_u));
-  float* d_out = buf.Alloc(16, CheckedMulBytes(Nm_u, D_u));
-
-  HIP_OK(hipMemcpyAsync(d_pix, h_pixels_cthw, CheckedMulBytes(pix_elems, sizeof(float)), hipMemcpyHostToDevice, stream));
-  hipLaunchKernelGGL(Glm5NextVisionPatchEmbed3DKernel,
-                     dim3(static_cast<unsigned>((H + 7) / 8), static_cast<unsigned>(N)), dim3(256), 0, stream, d_pix,
-                     dw.vision.patch_embed_w, dw.vision.patch_embed_b, v.in_channels, v.temporal_patch_size,
-                     v.patch_size, grid_h, grid_w, H, d_x);
+  };
 
   const size_t nh_elems = CheckedMulBytes(N_u, H_u);
   const size_t ni_elems = CheckedMulBytes(N_u, I_u);
@@ -2145,53 +2138,57 @@ inline std::vector<float> Glm5NextEncodeVisionGpu(const Glm5NextDeviceWeights& d
     hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, d_x, blk.norm1, N,
                        H, v.rms_norm_eps, d_norm);
     if (blk.split_qkv) {
-      LaunchGlm5NextLinear(blk.q_proj, d_norm, N, H, d_q, ws.exl3, stream);
-      LaunchGlm5NextLinear(blk.k_proj, d_norm, N, H, d_k, ws.exl3, stream);
-      LaunchGlm5NextLinear(blk.v_proj, d_norm, N, H, d_vv, ws.exl3, stream);
+      linear(blk.q_proj, d_norm, N, H, d_q);
+      linear(blk.k_proj, d_norm, N, H, d_k);
+      linear(blk.v_proj, d_norm, N, H, d_vv);
       hipLaunchKernelGGL(Glm5NextVisionConcatQkvKernel, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, d_q, d_k,
                          d_vv, N, H, d_qkv);
     } else {
-      LaunchGlm5NextLinear(blk.qkv_fused, d_norm, N, 3 * H, d_qkv, ws.exl3, stream);
+      linear(blk.qkv_fused, d_norm, N, 3 * H, d_qkv);
     }
     hipLaunchKernelGGL(Glm5NextVisionQkvNorm2DRopeKernel, dim3(static_cast<unsigned>(N * v.num_heads)), dim3(64), 0,
                        stream, d_qkv, blk.q_norm, blk.k_norm, grid_h, grid_w, v.num_heads, v.HeadDim(), v.rms_norm_eps,
                        10000.0f, d_q, d_k, d_vv, blk.q_norm_per_head ? 1 : 0, blk.k_norm_per_head ? 1 : 0);
-    hipLaunchKernelGGL(Glm5NextVisionBidirectionalAttnKernel, dim3(static_cast<unsigned>(N * v.num_heads)), dim3(128),
-                       0, stream, d_q, d_k, d_vv, N, v.num_heads, v.HeadDim(), d_attn);
-    LaunchGlm5NextLinear(blk.proj, d_attn, N, H, d_proj, ws.exl3, stream);
+    LaunchGlm5NextVisionAttention(d_q, d_k, d_vv, N, v.num_heads, v.HeadDim(), d_qkv, d_attn, stream);
+    linear(blk.proj, d_attn, N, H, d_proj);
     hipLaunchKernelGGL(Glm5NextAddInplaceKernel, dim3(static_cast<unsigned>((nh_elems + 255u) / 256u)), dim3(256), 0,
                        stream, d_x, d_proj, nh_elems);
 
     hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, d_x, blk.norm2, N,
                        H, v.rms_norm_eps, d_norm);
-    LaunchGlm5NextLinear(blk.mlp_gate, d_norm, N, I, d_g, ws.exl3, stream);
-    LaunchGlm5NextLinear(blk.mlp_up, d_norm, N, I, d_u, ws.exl3, stream);
+    linear(blk.mlp_gate, d_norm, N, I, d_g);
+    linear(blk.mlp_up, d_norm, N, I, d_u);
     hipLaunchKernelGGL(Glm5NextClampedSwiGluKernel, dim3(static_cast<unsigned>((ni_elems + 255u) / 256u)), dim3(256), 0,
                        stream, d_g, d_u, ni_elems, v.swiglu_limit, d_mid);
-    LaunchGlm5NextLinear(blk.mlp_down, d_mid, N, H, d_proj, ws.exl3, stream);
+    linear(blk.mlp_down, d_mid, N, H, d_proj);
     hipLaunchKernelGGL(Glm5NextAddInplaceKernel, dim3(static_cast<unsigned>((nh_elems + 255u) / 256u)), dim3(256), 0,
                        stream, d_x, d_proj, nh_elems);
   }
 
   hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, d_x,
                      dw.vision.post_layernorm, N, H, v.rms_norm_eps, d_norm);
+  float* d_merged = b;
+  float* d_ds = c;
+  float* d_mp = b;
+  float* d_pn = a;
+  float* d_out = b;
   hipLaunchKernelGGL(Glm5NextVisionSpatialGatherKernel, dim3(static_cast<unsigned>(n_merged)), dim3(256), 0, stream,
                      d_norm, grid_h, grid_w, v.spatial_merge_size, H, d_merged);
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel,
-                     dim3(static_cast<unsigned>((Ds_out + 7) / 8), static_cast<unsigned>(n_merged)), dim3(256), 0,
-                     stream, dw.vision.downsample_w, dw.vision.downsample_b, d_merged, n_merged, Ds_out, merged_w, d_ds);
-  LaunchGlm5NextLinear(dw.vision.merger_proj, d_ds, n_merged, D_out, d_mp, ws.exl3, stream);
+  LaunchGlm5NextVisionDense(dw.vision.downsample_w, dw.vision.downsample_b, d_merged, n_merged, Ds_out,
+                            merged_w, d_ds, stream);
+  // Half rounding before normalization can erase small channel differences entirely.
+  linear(dw.vision.merger_proj, d_ds, n_merged, D_out, d_mp, /*force_fp32=*/true);
   hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(n_merged)), dim3(256), 0, stream, d_mp,
                      dw.vision.merger_post_norm_w, dw.vision.merger_post_norm_b, n_merged, D_out, v.rms_norm_eps, d_pn);
   const size_t nm_d = CheckedMulBytes(Nm_u, D_u);
   hipLaunchKernelGGL(Glm5NextGeluInplaceKernel, dim3(static_cast<unsigned>((nm_d + 255u) / 256u)), dim3(256), 0, stream,
                      d_pn, nm_d);
-  LaunchGlm5NextLinear(dw.vision.merger_gate, d_pn, n_merged, P_inter, d_g, ws.exl3, stream);
-  LaunchGlm5NextLinear(dw.vision.merger_up, d_pn, n_merged, P_inter, d_u, ws.exl3, stream);
+  linear(dw.vision.merger_gate, d_pn, n_merged, P_inter, d_g);
+  linear(dw.vision.merger_up, d_pn, n_merged, P_inter, d_u);
   const size_t nm_pi = CheckedMulBytes(Nm_u, Pi_u);
   hipLaunchKernelGGL(Glm5NextClampedSwiGluKernel, dim3(static_cast<unsigned>((nm_pi + 255u) / 256u)), dim3(256), 0,
                      stream, d_g, d_u, nm_pi, v.swiglu_limit, d_mid);
-  LaunchGlm5NextLinear(dw.vision.merger_down, d_mid, n_merged, D_out, d_out, ws.exl3, stream);
+  linear(dw.vision.merger_down, d_mid, n_merged, D_out, d_out);
 
   std::vector<float> host_out(CheckedMulBytes(Nm_u, D_u));
   HIP_OK(hipMemcpyAsync(host_out.data(), d_out, CheckedMulBytes(host_out.size(), sizeof(float)), hipMemcpyDeviceToHost,

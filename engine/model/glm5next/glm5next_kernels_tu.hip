@@ -209,10 +209,8 @@ void LaunchGlm5NextVisionQkvNorm2DRope(const float* qkv, const float* q_norm, co
 
 void LaunchGlm5NextVisionBidirectionalAttn(const float* q, const float* k, const float* v,
                                            int N, int num_heads, int head_dim, float* out, hipStream_t stream) {
-  const int blocks = N * num_heads;
-  if (blocks <= 0) return;
-  hipLaunchKernelGGL(Glm5NextVisionBidirectionalAttnKernel, dim3(static_cast<unsigned>(blocks)), dim3(128), 0, stream,
-                     q, k, v, N, num_heads, head_dim, out);
+  if (N <= 0 || num_heads <= 0 || head_dim <= 0 || head_dim > kVisionMaxHeadDim) return;
+  LaunchGlm5NextVisionAttention(q, k, v, N, num_heads, head_dim, nullptr, out, stream);
 }
 
 void LaunchGlm5NextVisionSpatialGather(const float* normed, int grid_h, int grid_w, int merge_size, int hidden,

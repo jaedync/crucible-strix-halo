@@ -1052,18 +1052,153 @@ void TestMoeAndMtpParity(std::mt19937& rng) {
   CheckParity("MTP Layer-45 logits", MaxAbsDiff(cpu_mtp_logits, d_mlog.ToHost()), 1e-5f);
 }
 
-void TestVisionTowerEndToEndParity(std::mt19937& rng) {
-  const Glm5NextVisionGeometry vg = kGlm5NextVisionTiny;
-  const int grid_h = 4;
-  const int grid_w = 4;
-  const int N = grid_h * grid_w;
+struct VisionErrors {
+  double abs_max = 0, rel_max = 0;
+  double dot = 0, ref2 = 0, got2 = 0;
+
+  void Compare(double ref, double got) {
+    if (!std::isfinite(ref) || !std::isfinite(got)) throw std::runtime_error("nonfinite vision output");
+    const double err = std::abs(ref - got);
+    abs_max = std::max(abs_max, err);
+    // Near zero, use an absolute tolerance instead of dividing by cancellation noise.
+    rel_max = std::max(rel_max, err / std::max(0.01, std::abs(ref)));
+    dot += ref * got;
+    ref2 += ref * ref;
+    got2 += got * got;
+  }
+
+  void Check(const char* what, int rows, int dim, bool fp32) const {
+    const double cosine = dot / std::sqrt(ref2 * got2);
+    std::printf("  vision %s N=%d dim=%d abs=%.5g rel=%.5g cos=%.12f\n", what, rows, dim, abs_max, rel_max, cosine);
+    if (!(abs_max < (fp32 ? 2e-5 : 1.5e-3) && rel_max < (fp32 ? 0.001 : 0.08) &&
+          cosine > (fp32 ? 0.99999999 : 0.999995))) {
+      throw std::runtime_error("vision parity failed");
+    }
+  }
+};
+
+void TestVisionAttentionGrids() {
+  std::mt19937 rng(14819);
+  constexpr int heads = 2;
+  struct Grid { int height, width, dim; };
+  for (auto [height, width, dim] : {Grid{2, 2, 4}, {6, 10, 12}, {6, 14, 60}, {10, 14, 128},
+                                   {2, 2, 64}, {6, 6, 64}, {10, 26, 64}, {32, 32, 64},
+                                   {110, 110, 64}, {128, 128, 64}}) {
+    const int n = height * width;
+    const size_t count = size_t(n) * heads * dim;
+    const auto q = RandVec(rng, count, -1.5f, 1.5f);
+    auto k = RandVec(rng, count, -1.5f, 1.5f);
+    const auto v = RandVec(rng, count, -1.0f, 1.0f);
+    // The first query must see the last key, even across a partial K/V tile.
+    for (int d = 0; d < dim; ++d) k[(n - 1) * heads * dim + d] = 4.f * q[d];
+    DevBuf<float> dq(q), dk(k), dv(v), pack(3 * count), out(count);
+    HIP_CHECK(hipMemset(out.ptr, 0xff, count * sizeof(float)));
+    LaunchGlm5NextVisionAttention(dq.ptr, dk.ptr, dv.ptr, n, heads, dim, pack.ptr, out.ptr, nullptr);
+    HIP_CHECK(hipGetLastError());
+    const auto got = out.ToHost();
+    for (float f : got) if (!std::isfinite(f)) throw std::runtime_error("missing vision output");
+    std::vector<float> ref(count);
+    std::vector<double> scores(n);
+    VisionErrors errors;
+    for (int t = 0; t < n; ++t) {
+      if (n > 1024 && t != 0 && t != 15 && t != 16 && t != 63 && t != 64 && t != n / 2 && t < n - 4) continue;
+      for (int h = 0; h < heads; ++h) {
+        VisionAttentionRow(q.data(), k.data(), v.data(), n, heads, dim, t, h, scores.data(), ref.data());
+        for (int i = (t * heads + h) * dim; i < (t * heads + h + 1) * dim; ++i) errors.Compare(ref[i], got[i]);
+      }
+    }
+    errors.Check("attention", n, dim, crucible::NumericsExact() || dim != 64);
+  }
+}
+
+void TestVisionSmallProbabilities(int dim, bool tail_values) {
+  constexpr int n = 16384;
+  // A 17-point gap tests the sum of many small weights. At 17.5 an unscaled
+  // half probability rounds to zero and can erase the whole output.
+  const float key = tail_values ? 1.09375f : 1.0625f;
+  std::vector<float> q(n * dim, dim == 16 ? 2.f : 1.f), k(n * dim, -key), v(n * dim, tail_values ? 4.f : 0.f);
+  std::fill_n(k.begin(), dim, key);
+  std::fill_n(v.begin(), dim, tail_values ? 0.f : 1.f);
+  // A constant channel checks the running numerator independently of the denominator.
+  for (int i = 0; i < n; ++i) v[i * dim + 1] = 1.f;
+  DevBuf<float> dq(q), dk(k), dv(v), pack(v.size() * 3), out(v.size());
+  LaunchGlm5NextVisionAttention(dq.ptr, dk.ptr, dv.ptr, n, 1, dim, pack.ptr, out.ptr, nullptr);
+  const auto got = out.ToHost();
+  std::vector<float> ref(dim);
+  std::vector<double> scores(n);
+  VisionAttentionRow(q.data(), k.data(), v.data(), n, 1, dim, 0, 0, scores.data(), ref.data());
+  VisionErrors errors;
+  for (size_t i = 0; i < got.size(); ++i) errors.Compare(ref[i % dim], got[i]);
+  errors.Check("small tail", n, dim, crucible::NumericsExact() || dim != 64);
+}
+
+void TestVisionDownsampleCancellation() {
+  constexpr int rows = 16, width = 4096, cols = 128;
+  std::vector<float> x(rows * width), w(cols * width);
+  for (int i = 0; i < rows * width; ++i) x[i] = 1.f + (i % width < width / 2 ? 0x1p-14f : -0x1p-14f);
+  for (int i = 0; i < cols * width; ++i) w[i] = i % width < width / 2 ? 1.f / 32 : -1.f / 32;
+  DevBuf<float> dx(x), dw(w), dst(rows * cols);
+  LaunchGlm5NextVisionDense(dw.ptr, nullptr, dx.ptr, rows, cols, width, dst.ptr, nullptr);
+  std::vector<float> ref(cols);
+  MatVec(w.data(), x.data(), cols, width, ref.data());
+  VisionErrors errors;
+  for (float f : dst.ToHost()) errors.Compare(ref[0], f);
+  errors.Check("downsample cancellation", rows, width, true);
+
+  // Alternating merger rows amplify the same residual through post-projection norm.
+  for (int o = 1; o < cols; o += 2) {
+    for (int i = 0; i < width; ++i) w[o * width + i] = -w[o * width + i];
+  }
+  DevBuf<float> merger(w), normalized(rows * cols);
+  LaunchGlm5NextVisionDense(merger.ptr, nullptr, dx.ptr, rows, cols, width, dst.ptr, nullptr);
+  Glm5NextLayerNormKernel<<<rows, 256>>>(dst.ptr, nullptr, nullptr, rows, cols, 1e-5f, normalized.ptr);
+  MatVec(w.data(), x.data(), cols, width, ref.data());
+  LayerNorm(ref.data(), nullptr, nullptr, cols, 1e-5f, ref.data());
+  const auto actual = normalized.ToHost();
+  VisionErrors norm_errors;
+  for (int i = 0; i < rows * cols; ++i) norm_errors.Compare(ref[i % cols], actual[i]);
+  norm_errors.Check("merger cancellation", rows, width, true);
+}
+
+void TestVisionDenseProjection() {
+  std::mt19937 rng(132);
+  constexpr int rows = 259, in = 256, out = 384;
+  const auto x = RandVec(rng, rows * in), w = RandVec(rng, out * in, -0.1f, 0.1f), bias = RandVec(rng, out);
+  DevBuf<float> dx(x), dw(w), db(bias), dst(rows * out), packed((rows + out) * in / 2);
+  for (bool biased : {false, true}) {
+    HIP_CHECK(hipMemset(dst.ptr, 0xff, rows * out * sizeof(float)));
+    LaunchGlm5NextVisionDense(dw.ptr, biased ? db.ptr : nullptr, dx.ptr, rows, out, in, dst.ptr, nullptr,
+                              packed.ptr, packed.count * sizeof(float));
+    HIP_CHECK(hipGetLastError());
+    const auto got = dst.ToHost();
+    std::vector<float> ref(out);
+    VisionErrors errors;
+    for (int t = 0; t < rows; ++t) {
+      MatVecBias(w.data(), biased ? bias.data() : nullptr, x.data() + t * in, out, in, ref.data());
+      for (int d = 0; d < out; ++d) errors.Compare(ref[d], got[t * out + d]);
+    }
+    errors.Check("dense", rows, out, crucible::NumericsExact());
+  }
+}
+
+void TestVisionTowerEndToEndParity(std::mt19937& rng, bool tiled = false, bool split = false) {
+  auto vg = kGlm5NextVisionTiny;
+  if (tiled) {
+    vg.image_size = 448;
+    vg.patch_size = 14;
+    vg.hidden_size = 128;
+    vg.intermediate_size = 256;
+    vg.out_hidden_size = 128;
+    vg.projection_intermediate_size = 256;
+  }
+  const int grid_h = tiled ? 2 : 4;
+  const int grid_w = tiled ? 34 : 4;
   const int H = vg.hidden_size;
   const int I = vg.intermediate_size;
   const int D_out = vg.out_hidden_size;
   const int P_inter = vg.projection_intermediate_size;
   const int patch_dim = vg.in_channels * vg.temporal_patch_size * vg.patch_size * vg.patch_size;
   const int merged_w = vg.MergedWidth();
-  const int n_merged = (grid_h / vg.spatial_merge_size) * (grid_w / vg.spatial_merge_size);
 
   const auto pixels = RandVec(rng, size_t(vg.in_channels * vg.temporal_patch_size * (grid_h * vg.patch_size) *
                                           (grid_w * vg.patch_size)));
@@ -1119,80 +1254,67 @@ void TestVisionTowerEndToEndParity(std::mt19937& rng) {
 
   const auto cpu_vis = VisionTowerForward(vg, ref, pixels.data(), grid_h, grid_w);
 
-  // Full GPU vision tower forward pass!
-  DevBuf<float> d_pix(pixels), d_pew(pe_w), d_peb(pe_b), d_x(static_cast<size_t>(N * H));
-  hipLaunchKernelGGL(Glm5NextVisionPatchEmbed3DKernel, dim3((H + 7) / 8, N), dim3(256), 0, nullptr,
-                     d_pix.ptr, d_pew.ptr, d_peb.ptr, vg.in_channels, vg.temporal_patch_size, vg.patch_size,
-                     grid_h, grid_w, H, d_x.ptr);
-
-  DevBuf<float> d_norm(static_cast<size_t>(N * H)), d_qkv(static_cast<size_t>(N * 3 * H));
-  DevBuf<float> d_q(static_cast<size_t>(N * H)), d_k(static_cast<size_t>(N * H)), d_v(static_cast<size_t>(N * H)), d_attn(static_cast<size_t>(N * H)), d_proj(static_cast<size_t>(N * H));
-  DevBuf<float> d_g(static_cast<size_t>(N * I)), d_u(static_cast<size_t>(N * I)), d_mid(static_cast<size_t>(N * I));
-
-  for (int l = 0; l < vg.depth; ++l) {
-    const auto& b = blks[static_cast<size_t>(l)];
-    DevBuf<float> d_n1(b.n1), d_qkvw(b.qkv_w), d_qkvb(b.qkv_b), d_qn(b.qn), d_kn(b.kn);
-    DevBuf<float> d_pw(b.pw), d_pb(b.pb), d_n2(b.n2), d_gw(b.gw), d_gb(b.gb), d_uw(b.uw), d_ub(b.ub), d_dw(b.dw), d_db(b.db);
-
-    hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(N), dim3(256), 0, nullptr,
-                       d_x.ptr, d_n1.ptr, N, H, vg.rms_norm_eps, d_norm.ptr);
-    hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((3 * H + 7) / 8, N), dim3(256), 0, nullptr,
-                       d_qkvw.ptr, d_qkvb.ptr, d_norm.ptr, N, 3 * H, H, d_qkv.ptr);
-    hipLaunchKernelGGL(Glm5NextVisionQkvNorm2DRopeKernel, dim3(N * vg.num_heads), dim3(64), 0, nullptr,
-                       d_qkv.ptr, d_qn.ptr, d_kn.ptr, grid_h, grid_w, vg.num_heads, vg.HeadDim(),
-                       vg.rms_norm_eps, 10000.0f, d_q.ptr, d_k.ptr, d_v.ptr);
-    hipLaunchKernelGGL(Glm5NextVisionBidirectionalAttnKernel, dim3(N * vg.num_heads), dim3(128), 0, nullptr,
-                       d_q.ptr, d_k.ptr, d_v.ptr, N, vg.num_heads, vg.HeadDim(), d_attn.ptr);
-    hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((H + 7) / 8, N), dim3(256), 0, nullptr,
-                       d_pw.ptr, d_pb.ptr, d_attn.ptr, N, H, H, d_proj.ptr);
-    hipLaunchKernelGGL(Glm5NextAddInplaceKernel, dim3((N * H + 255) / 256), dim3(256), 0, nullptr,
-                       d_x.ptr, d_proj.ptr, static_cast<size_t>(N * H));
-
-    hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(N), dim3(256), 0, nullptr,
-                       d_x.ptr, d_n2.ptr, N, H, vg.rms_norm_eps, d_norm.ptr);
-    hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((I + 7) / 8, N), dim3(256), 0, nullptr,
-                       d_gw.ptr, d_gb.ptr, d_norm.ptr, N, I, H, d_g.ptr);
-    hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((I + 7) / 8, N), dim3(256), 0, nullptr,
-                       d_uw.ptr, d_ub.ptr, d_norm.ptr, N, I, H, d_u.ptr);
-    hipLaunchKernelGGL(Glm5NextClampedSwiGluKernel, dim3((N * I + 255) / 256), dim3(256), 0, nullptr,
-                       d_g.ptr, d_u.ptr, static_cast<size_t>(N * I), vg.swiglu_limit, d_mid.ptr);
-    hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((H + 7) / 8, N), dim3(256), 0, nullptr,
-                       d_dw.ptr, d_db.ptr, d_mid.ptr, N, H, I, d_proj.ptr);
-    hipLaunchKernelGGL(Glm5NextAddInplaceKernel, dim3((N * H + 255) / 256), dim3(256), 0, nullptr,
-                       d_x.ptr, d_proj.ptr, static_cast<size_t>(N * H));
-    HIP_CHECK(hipDeviceSynchronize());
+  // Use the production encoder so this test also checks the scratch lifetimes.
+  Glm5NextDeviceWeights weights;
+  weights.cfg.vision = vg;
+  weights.cfg.has_vision = true;
+  auto& vision = weights.vision;
+  vision.loaded = true;
+  auto& arena = weights.arena2_small_embed;
+  arena = Glm5NextDeviceArena(4 << 20);
+  auto dense = [&](int in, int out, const std::vector<float>& w, const std::vector<float>& bias = {}) {
+    return Glm5NextLinearRef{.in_dim = in, .out_dim = out, .dense_w = arena.UploadVector(w),
+                             .bias = arena.UploadVector(bias)};
+  };
+  vision.patch_embed_w = arena.UploadVector(pe_w);
+  vision.patch_embed_b = arena.UploadVector(pe_b);
+  for (const auto& b : blks) {
+    auto& block = vision.blocks.emplace_back();
+    block.norm1 = arena.UploadVector(b.n1);
+    block.norm2 = arena.UploadVector(b.n2);
+    block.q_norm = arena.UploadVector(b.qn);
+    block.k_norm = arena.UploadVector(b.kn);
+    block.split_qkv = split;
+    if (split) {
+      auto slice = [&](int i) {
+        return dense(H, H, {b.qkv_w.begin() + i * H * H, b.qkv_w.begin() + (i + 1) * H * H},
+                     {b.qkv_b.begin() + i * H, b.qkv_b.begin() + (i + 1) * H});
+      };
+      block.q_proj = slice(0);
+      block.k_proj = slice(1);
+      block.v_proj = slice(2);
+    } else {
+      block.qkv_fused = dense(H, 3 * H, b.qkv_w, b.qkv_b);
+    }
+    block.proj = dense(H, H, b.pw, b.pb);
+    block.mlp_gate = dense(H, I, b.gw, b.gb);
+    block.mlp_up = dense(H, I, b.uw, b.ub);
+    block.mlp_down = dense(I, H, b.dw, b.db);
   }
-
-  DevBuf<float> d_pln(post_ln), d_dsw(ds_w), d_dsb(ds_b), d_mpw(mp_w), d_mpnw(mpn_w), d_mpnb(mpn_b);
-  DevBuf<float> d_mgw(mg_w), d_muw(mu_w), d_mdw(md_w);
-  DevBuf<float> d_merged(static_cast<size_t>(n_merged * merged_w)), d_ds(static_cast<size_t>(n_merged * D_out));
-  DevBuf<float> d_mp(static_cast<size_t>(n_merged * D_out)), d_pn(static_cast<size_t>(n_merged * D_out));
-  DevBuf<float> d_mg(static_cast<size_t>(n_merged * P_inter)), d_mu(static_cast<size_t>(n_merged * P_inter)), d_mmid(static_cast<size_t>(n_merged * P_inter));
-  DevBuf<float> d_out(static_cast<size_t>(n_merged * D_out));
-
-  hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(N), dim3(256), 0, nullptr,
-                     d_x.ptr, d_pln.ptr, N, H, vg.rms_norm_eps, d_norm.ptr);
-  hipLaunchKernelGGL(Glm5NextVisionSpatialGatherKernel, dim3(n_merged), dim3(256), 0, nullptr,
-                     d_norm.ptr, grid_h, grid_w, vg.spatial_merge_size, H, d_merged.ptr);
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((D_out + 7) / 8, n_merged), dim3(256), 0, nullptr,
-                     d_dsw.ptr, d_dsb.ptr, d_merged.ptr, n_merged, D_out, merged_w, d_ds.ptr);
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((D_out + 7) / 8, n_merged), dim3(256), 0, nullptr,
-                     d_mpw.ptr, nullptr, d_ds.ptr, n_merged, D_out, D_out, d_mp.ptr);
-  hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(n_merged), dim3(256), 0, nullptr,
-                     d_mp.ptr, d_mpnw.ptr, d_mpnb.ptr, n_merged, D_out, vg.rms_norm_eps, d_pn.ptr);
-  hipLaunchKernelGGL(Glm5NextGeluInplaceKernel, dim3((n_merged * D_out + 255) / 256), dim3(256), 0, nullptr,
-                     d_pn.ptr, static_cast<size_t>(n_merged * D_out));
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((P_inter + 7) / 8, n_merged), dim3(256), 0, nullptr,
-                     d_mgw.ptr, nullptr, d_pn.ptr, n_merged, P_inter, D_out, d_mg.ptr);
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((P_inter + 7) / 8, n_merged), dim3(256), 0, nullptr,
-                     d_muw.ptr, nullptr, d_pn.ptr, n_merged, P_inter, D_out, d_mu.ptr);
-  hipLaunchKernelGGL(Glm5NextClampedSwiGluKernel, dim3((n_merged * P_inter + 255) / 256), dim3(256), 0, nullptr,
-                     d_mg.ptr, d_mu.ptr, static_cast<size_t>(n_merged * P_inter), vg.swiglu_limit, d_mmid.ptr);
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((D_out + 7) / 8, n_merged), dim3(256), 0, nullptr,
-                     d_mdw.ptr, nullptr, d_mmid.ptr, n_merged, D_out, P_inter, d_out.ptr);
-  HIP_CHECK(hipDeviceSynchronize());
-
-  CheckParity("Vision Tower end-to-end (ViT+merge)", MaxAbsDiff(cpu_vis, d_out.ToHost()), 1e-4f);
+  vision.post_layernorm = arena.UploadVector(post_ln);
+  vision.downsample_out_dim = D_out;
+  vision.downsample_w = arena.UploadVector(ds_w);
+  vision.downsample_b = arena.UploadVector(ds_b);
+  vision.merger_proj = dense(D_out, D_out, mp_w);
+  vision.merger_post_norm_w = arena.UploadVector(mpn_w);
+  vision.merger_post_norm_b = arena.UploadVector(mpn_b);
+  vision.merger_gate = dense(D_out, P_inter, mg_w);
+  vision.merger_up = dense(D_out, P_inter, mu_w);
+  vision.merger_down = dense(P_inter, D_out, md_w);
+  Glm5NextDeviceWorkspace ws;
+  const auto actual = Glm5NextEncodeVisionGpu(weights, pixels.data(), grid_h, grid_w, ws);
+  CheckParity("Vision Tower end-to-end (ViT+merge)", MaxAbsDiff(cpu_vis, actual),
+              tiled && !crucible::NumericsExact() ? 0.003f : 1e-4f);
+  VisionErrors errors;
+  for (size_t i = 0; i < actual.size(); ++i) errors.Compare(cpu_vis[i], actual[i]);
+  errors.Check("tower", grid_h * grid_w, vg.HeadDim(), crucible::NumericsExact());
+  bool refused = false;
+  try {
+    (void)Glm5NextEncodeVisionGpu(weights, pixels.data(), 65536, 65536, ws);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  if (!refused) throw std::runtime_error("encoder accepted an overflowing patch grid");
 }
 
 // Tiny end-to-end text trunk chain: 4-stream mHC -> input_layernorm -> KDA -> mHC update ->
@@ -3840,6 +3962,15 @@ int main() {
   TestMoeAndMtpParity(rng);
   TestTextAndMtpEndToEndChain(rng);
   TestVisionTowerEndToEndParity(rng);
+  std::mt19937 vision_rng(236);
+  TestVisionTowerEndToEndParity(vision_rng, true);
+  TestVisionTowerEndToEndParity(vision_rng, true, true);
+  TestVisionAttentionGrids();
+  TestVisionDenseProjection();
+  TestVisionDownsampleCancellation();
+  TestVisionSmallProbabilities(16, false);
+  TestVisionSmallProbabilities(64, false);
+  TestVisionSmallProbabilities(64, true);
   TestSprint4BWmmaPrefillParity(rng);
   TestPlan1DecodeTurboParity(rng);
   TestV0447PrefillTurboParity(rng);
