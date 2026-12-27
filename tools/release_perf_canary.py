@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate paged KV performance on existing local Crucible servers (one port per family).
+"""Gate prefix cache performance on existing local Crucible servers (one port per family).
 
 Example: python3 tools/release_perf_canary.py --models qwen4 --port qwen4=9000
          --hardware 'gfx1151 120W' --record-baseline release.json
@@ -242,6 +242,10 @@ def decode(client, ids, count, cap):
 
 def pool_stats(client):
     data = client.json("/v1/crucible/kv-pool")
+    # Whole-turn snapshots expose the unsupported envelope. Still require a warm hit in complete().
+    if (client.model in (MODELS["inkling2"], MODELS["muse_glimmer"]) and data.get("supported") is False
+            and data.get("schema_version") == 1 and data.get("object") == "crucible.kv_pool"):
+        return data
     if (data.get("schema_version") != 1 or data.get("supported") is not True
             or data.get("model") != client.model or data.get("pages", {}).get("page_tokens") != PAGE_TOKENS
             or not data.get("stats")):
