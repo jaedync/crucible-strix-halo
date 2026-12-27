@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // HIP device arena allocator and weight uploader for Meta Muse-Glimmer-1.5-30B (gfx1151).
 // Supports both Honkware EXL3 mul1 packs (standard exl3 and exl3-SC, integer K=2..8 and half-integer
-// K=1.5/2.5/3.5) and dense BF16/F16/F32 checkpoints, skipping vision tower tensors cleanly.
+// K=1.5/2.5/3.5) and dense BF16/F16/F32 checkpoints, with a separate opt-in vision arena.
 #pragma once
 
 #include "../../exl3/host_exl3.h"
@@ -466,6 +466,56 @@ inline std::unique_ptr<MuseDFlashDeviceWeights> LoadDFlashDeviceWeights(const st
     L.down_proj = up_lin(p + "mlp.down_proj", g.intermediate, g.hidden, g.hidden);
   }
   return w;
+}
+
+using GpuVisionWeights = VisionWeights<MuseLinearRef, const float*>;
+
+struct VisionDeviceWeights {
+  std::vector<DeviceArena> arenas;
+  GpuVisionWeights tower;
+  size_t bytes = 0;
+};
+
+inline std::unique_ptr<VisionDeviceWeights> UploadVisionCheckpoint(
+    st::Checkpoint& ck, const VisionGeometry& v, const std::function<void(size_t)>& check = {}) {
+  ValidateVisionPack(ck, v);
+  st::NoMappedReads no_maps(ck);
+  auto device = std::make_unique<VisionDeviceWeights>();
+  // Split large dense towers at tensor boundaries. Keep each KFD allocation below 1 GiB.
+  std::vector<size_t> capacities{0};
+  auto reserve = [&](size_t bytes) {
+    if (capacities.back() + bytes > (size_t(1) << 30)) capacities.push_back(0);
+    capacities.back() += bytes;
+    device->bytes += bytes;
+    return 0;
+  };
+  auto half = [&](const std::string& name) {
+    return ck.Has(name + ".weight") && ck.Info(name + ".weight").dtype == "F16";
+  };
+  ReadVisionSchema<VisionWeights<int, int>>(v, [&](const std::string& name, int in, int out) {
+    if (half(name)) return reserve(Align256(CheckedMul3(in, out, sizeof(float))));
+    return reserve(EstimateLinearBytes(ck, name, in, out, ck.Has(name + ".trellis")));
+  }, [&](const std::string&, const std::vector<int64_t>& shape) {
+    return reserve(Align256(CheckedMul3(shape.front(), shape.size() == 1 ? 1 : shape.back(), sizeof(float))));
+  });
+  if (check) check(device->bytes);
+  for (auto size : capacities) device->arenas.emplace_back(size);
+  size_t part = 0;
+  auto next = [&]() -> DeviceArena& {
+    const auto& current = device->arenas.at(part);
+    if (current.offset == current.capacity) ++part;
+    return device->arenas.at(part);
+  };
+  device->tower = ReadVisionSchema<GpuVisionWeights>(v, [&](const std::string& name, int in, int out) {
+    if (!half(name)) return UploadCheckpointLinear(ck, next(), name, in, out, ck.Has(name + ".trellis"));
+    // Preserve the FP16 patch weights exactly instead of rounding them through BF16.
+    MuseLinearRef ref{.in_dim = in, .out_dim = out};
+    ref.dense_w = next().UploadVector(detail::ReadFloatTensorF32(ck, name + ".weight"));
+    return ref;
+  }, [&](const std::string& name, const std::vector<int64_t>&) {
+    return next().UploadVector(detail::ReadFloatTensorF32(ck, name));
+  });
+  return device;
 }
 
 }  // namespace crucible::muse_glimmer

@@ -138,4 +138,39 @@ inline constexpr MuseGlimmerGeometry kMuseGlimmerTiny = {
     .final_logit_softcap = 20.0f,
 };
 
+// Each image patch supplies both temporal planes. Four patches make one LM row.
+struct VisionGeometry {
+  int hidden, intermediate, q_heads, layers, side, projector, text, image_id, video_id;
+  static constexpr int patch = 14;
+  static constexpr int merge = 2;
+  static constexpr int patch_dim = 2 * 3 * patch * patch;
+  static constexpr int max_tokens = 4096;
+  static constexpr float theta = 10000.0f;
+  static constexpr float eps = 1e-5f;
+  constexpr int HeadDim() const { return hidden / q_heads; }
+  // HF masks reserved IDs before lookup, even when the model generated the ID itself.
+  constexpr int TargetToken(int id) const { return id == image_id || id == video_id ? 0 : id; }
+  constexpr bool Full(int layer) const { return (layer + 1) % 4 == 0 || layer == layers - 1; }
+  constexpr bool operator==(const VisionGeometry&) const = default;
+};
+
+inline constexpr VisionGeometry kMuseVision{1536, 8960, 16, 50, 32, 4096, 6656, 200092, 200091};
+inline constexpr VisionGeometry kTinyVision{128, 256, 4, 2, 4, 128, 128, 248, 247};
+
+struct VisionGrid {
+  int rows, cols, patches, tokens;
+  VisionGrid(int height, int width) {
+    constexpr int unit = VisionGeometry::patch * VisionGeometry::merge;
+    if (height <= 0 || width <= 0 || height % unit || width % unit ||
+        int64_t(height / unit) * (width / unit) > VisionGeometry::max_tokens) {
+      throw std::invalid_argument("muse_glimmer: image dimensions must use a 28-pixel grid with at most 4096 tokens");
+    }
+    rows = height / VisionGeometry::patch;
+    cols = width / VisionGeometry::patch;
+    patches = rows * cols;
+    tokens = patches / 4;
+  }
+  size_t Bytes() const { return size_t(patches) * (VisionGeometry::patch_dim / 2); }
+};
+
 }  // namespace crucible::muse_glimmer

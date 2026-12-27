@@ -5,6 +5,9 @@
 #include "../../engine/model/muse_glimmer/cpu_forward.h"
 #include "../../engine/model/muse_glimmer/geometry.h"
 
+#include "vision_serve_fixture.h"
+
+#include <random>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -102,12 +105,12 @@ static void WriteSafetensorsFile(const fs::path& path, const std::map<std::strin
   idx << "}}\n";
 }
 
-static void WriteTinyMuseCheckpoint(const fs::path& dir) {
+static void WriteTinyMuseCheckpoint(const fs::path& dir, bool vision = false) {
   fs::create_directories(dir);
   const auto& g = kMuseGlimmerTiny;
   {
     std::ofstream cfg(dir / "config.json");
-    cfg << R"({
+    cfg << "{" << (vision ? vision_fixture::kConfigFields : "") << R"(
       "model_type": "muse_glimmer",
       "text_config": {
         "model_type": "muse_glimmer_text",
@@ -143,8 +146,17 @@ static void WriteTinyMuseCheckpoint(const fs::path& dir) {
   t[kp + "embed_tokens.weight"] = MakeBf16({g.vocab, g.hidden}, 1, 0.2f);
   t[kp + "norm.weight"] = MakeConstBf16({g.hidden}, 1.0f);
   t["lm_head.weight"] = MakeBf16({g.vocab, g.hidden}, 2, 0.15f);
-  // Vision tensor should be cleanly ignored by the text plugin.
-  t["model.vision_tower.patch_embedding.weight"] = MakeConstBf16({8, 8}, 0.5f);
+  if (vision) {
+    uint32_t seed = 602;
+    vision_fixture::AddWeights([&](const std::string& name, std::vector<int64_t> shape, bool gain) {
+      t[name] = gain ? MakeConstBf16(shape, 1.0f) : MakeBf16(shape, ++seed, 0.02f);
+    }, [&](const std::string& name, int in, int out) {
+      t[name + ".weight"] = MakeBf16({out, in}, ++seed, 0.05f);
+    });
+  } else {
+    // An incomplete tower must not affect text-only loading.
+    t["model.vision_tower.patch_embedding.weight"] = MakeConstBf16({8, 8}, 0.5f);
+  }
   for (int l = 0; l < g.layers; ++l) {
     const std::string lp = kp + "layers." + std::to_string(l) + ".";
     const uint32_t s = uint32_t(100 + l * 37);
@@ -209,6 +221,109 @@ static std::string FormatIntArray(const std::vector<int>& ids) {
   }
   out += "]";
   return out;
+}
+
+static void TestVisionProtocol(const crucible_plugin_v1_t& vt, const fs::path& path) {
+  WriteTinyMuseCheckpoint(path, true);
+  const auto dir = path.string();
+  auto image = WriteImage(dir, 170);
+  auto other = WriteImage(dir, 211);
+  const char* args[] = {"--streams", "1", "--vision", "1", "--ctx", "64", "--cache-mib", "32", "--prefill", "2"};
+  crucible_serve_cfg_t cfg{};
+  cfg.struct_size = sizeof(cfg);
+  cfg.checkpoint = dir.c_str();
+  cfg.args = args;
+  cfg.n_args = std::size(args);
+  crucible_serve_t* session = nullptr;
+  int32_t status = -1;
+  std::vector<std::string> lines;
+  CHECK(vt.serve_start(&cfg, LineSinkCb, &lines, &session, &status) == CRUCIBLE_OK);
+  if (!session) return;
+  CHECK(!lines.empty() && lines.front().find(R"("has_vision":true)") != std::string::npos);
+  auto send = [&](const std::string& cmd) { CHECK(vt.serve_command(session, cmd.data(), cmd.size()) == CRUCIBLE_OK); };
+  auto open = [&](const std::string& desc) {
+    lines.clear();
+    send(R"({"op":"open","request_id":1,"request":{"ids":[1,248,248,248,248,248,248,9],"max_tokens":1,"images":[)" +
+         desc + "]}}");
+    return FindOpenedCachedTokens(lines, 0);
+  };
+  auto reject = [&](const std::string& desc) {
+    CHECK(open(desc) < 0);
+    CHECK(!lines.empty() && lines.front().find(R"("recoverable":true)") != std::string::npos);
+  };
+  reject("");
+  reject(image + "," + other);
+  reject(R"({"offset":1})");
+  for (auto [key, bad] : {std::pair{"\"offset\":1", "\"offset\":0"}, {"\"width\":84", "\"width\":82"},
+                          {"170.rgb", "211.rgb"}, {"170.rgb", "absent.rgb"}, {"170.rgb", "link.rgb"},
+                          {"\"offset\":1", "\"offset\":1.0000000000000001"}, {"\"width\":84", "\"width\":84.000000000000001"},
+                          {"\"width\":84", "\"width\":84,\"width\":84"}}) {
+    if (std::string(bad) == "link.rgb") fs::create_symlink("170.rgb", path / "link.rgb");
+    std::string input = image;
+    input.replace(input.find(key), std::strlen(key), bad);
+    reject(input);
+  }
+  auto finish = [&](int cached) {
+    for (int i = cached; i < 8; i += 2) send(R"({"op":"prefill","request_id":1})");
+    auto tokens = CollectTokens(lines, 0);
+    CHECK(tokens.size() == 1);
+    return tokens;
+  };
+  CHECK(open(image) == 0);
+  // After staging, a different file at the same path cannot affect the in-flight request.
+  fs::rename(path / "170.rgb", path / "saved.rgb");
+  const auto cold = finish(0);
+  reject(image);
+  fs::rename(path / "saved.rgb", path / "170.rgb");
+  CHECK(open(other) == 0);
+  const auto different = finish(0);
+  // PyTorch greedy IDs on the same prompt with two different RGB fixtures.
+  CHECK(cold == std::vector<int>{130});
+  CHECK(different == std::vector<int>{150});
+  CHECK(open(image) == 7);
+  CHECK(finish(7) == cold);
+  send(R"({"op":"shutdown"})");
+  CHECK(vt.serve_stop(session, &status) == CRUCIBLE_OK && status == 0);
+}
+
+// Try arbitrary restored cursors and chunk boundaries across two images. Every remaining row must occur once.
+static void TestChunkImages() {
+  namespace ffi = crucible::ffi::muse_glimmer;
+  struct Cursor { int pos; explicit Cursor(int p) : pos(p) {} };
+  std::mt19937 rng(726);
+  for (int i = 0; i < 256; ++i) {
+    const int start = int(rng() % 17);
+    ffi::MuseRequest<Cursor> request(1, 1, {}, 250, start);
+    request.images.resize(2);
+    request.images[0].offset = 1;
+    request.images[0].tokens = 6;
+    request.images[1].offset = 9;
+    request.images[1].tokens = 7;
+    int calls = 0;
+    std::vector<int> actual, expected;
+    for (int j = start; j < 17; ++j) if ((j >= 1 && j < 7) || (j >= 9 && j < 16)) expected.push_back(j);
+    while (request.state.pos < 17) {
+      const int n = std::min(17 - request.state.pos, 1 + int(rng() % 9));
+      auto spans = request.ChunkImages(n, 1, [&](const ffi::MuseImage& image) {
+        ++calls;
+        std::vector<float> result(image.tokens);
+        for (int k = 0; k < image.tokens; ++k) result[k] = float(k + image.offset);
+        return result;
+      });
+      for (auto span : spans) {
+        size_t first = request.state.pos + span.offset;
+        for (float f : span.rows) {
+          CHECK(size_t(f) == first++);
+          actual.push_back(int(f));
+        }
+      }
+      request.state.pos += n;
+      request.ReleaseConsumedImages();
+    }
+    CHECK(actual == expected);
+    CHECK(calls == int(start < 7) + int(start < 16));
+    CHECK(request.images.empty());
+  }
 }
 
 int main(int argc, char** argv) {
@@ -714,6 +829,8 @@ int main(int argc, char** argv) {
     CHECK(kv_exit == 0);
   }
 
+  TestChunkImages();
+  TestVisionProtocol(vt, tmp / "images");
   fs::remove_all(tmp);
   dlclose(handle);
 

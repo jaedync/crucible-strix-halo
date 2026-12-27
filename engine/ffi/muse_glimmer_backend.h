@@ -6,6 +6,11 @@
 // and the full batch-v1 serve protocol on CPU-only hosts without ROCm.
 #pragma once
 
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -33,6 +38,7 @@
 #include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
+#include "../runtime/sha256.h"
 #include "backend.h"
 #include "plugin_batch_serve.h"
 
@@ -149,6 +155,110 @@ inline SpecVerifyResult VerifyDraftRows(const std::vector<int>& drafts, const fl
   return res;
 }
 
+struct MuseImage {
+  int offset = -1, height = 0, width = 0;
+  std::string path, digest;
+  std::vector<uint8_t> rgb;
+  std::vector<float> embedding;
+  int tokens = 0;
+};
+
+struct MuseOpen {
+  OpenRequest request;
+  std::vector<MuseImage> images;
+};
+
+inline void ParseImages(st::Scanner& s, const RequestDialect& dialect, std::vector<MuseImage>& images) {
+  constexpr size_t kMaxImages = 256;
+  s.Expect('[');
+  while (!s.Peek(']')) {
+    if (images.size() >= kMaxImages) RefuseOpen(kMuseSessionLabel, "too many images");
+    auto& img = images.emplace_back();
+    using namespace crucible::muse_glimmer;
+    crucible::muse_glimmer::detail::ReadVisionObject(s, {"offset", "height", "width", "digest", "path"}, [&](const std::string& key) {
+      if (key == "offset") img.offset = ReadFieldInt(s, dialect, key);
+      else if (key == "height") img.height = ReadFieldInt(s, dialect, key);
+      else if (key == "width") img.width = ReadFieldInt(s, dialect, key);
+      else if (key == "digest") img.digest = s.Str();
+      else if (key == "path") img.path = s.Str();
+      else RefuseOpen(kMuseSessionLabel, "unknown image field");
+    });
+    img.tokens = VisionGrid(img.height, img.width).tokens;
+    s.Separator(']');
+  }
+  s.Expect(']');
+}
+
+inline void CheckImages(const MuseOpen& open, int hidden) {
+  using namespace crucible::muse_glimmer;
+  const auto& v = hidden == kTinyVision.text ? kTinyVision : kMuseVision;
+  const auto& ids = open.request.ids;
+  size_t end = 0, total = 0;
+  for (const auto& image : open.images) {
+    const size_t begin = size_t(image.offset);
+    if (begin < end || begin > ids.size() || size_t(image.tokens) > ids.size() - begin) {
+      RefuseOpen(kMuseSessionLabel, "image spans must be ordered, disjoint and inside the prompt");
+    }
+    end = begin + image.tokens;
+    total += image.tokens;
+    // Bound total staged RGB to about 37 MiB per active request, even with a million-token slot.
+    if (total > 4 * v.max_tokens) RefuseOpen(kMuseSessionLabel, "images exceed 16384 prompt tokens");
+    for (size_t i = begin; i < end; ++i) {
+      if (ids[i] != v.image_id) RefuseOpen(kMuseSessionLabel, "image span must contain patch tokens");
+    }
+    if (image.path.empty() || image.path.front() != '/' || image.path.size() > 4096 ||
+        image.path.find('\0') != std::string::npos || !ParseTenantHex(image.digest)) {
+      RefuseOpen(kMuseSessionLabel, "expected an absolute image path and a SHA-256 digest");
+    }
+  }
+  if (size_t(std::ranges::count(ids, v.image_id)) != total) RefuseOpen(kMuseSessionLabel, "unmatched image tokens");
+  if (std::ranges::find(ids, v.video_id) != ids.end()) RefuseOpen(kMuseSessionLabel, "video input is unsupported");
+}
+
+inline void HashImageInt(Sha256& hash, int value) {
+  uint8_t bytes[4];
+  for (int i = 0; i < 4; ++i) bytes[i] = uint8_t(uint32_t(value) >> (8 * i));
+  hash.Update(bytes, sizeof(bytes));
+}
+
+inline void StageImage(MuseImage& image, Sha256& key) {
+  // Read once from the checked descriptor. A rename after open must not change the encoder input.
+  struct File {
+    int fd;
+    ~File() { if (fd >= 0) ::close(fd); }
+  } file{::open(image.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
+  struct stat st{};
+  const size_t bytes = crucible::muse_glimmer::VisionGrid(image.height, image.width).Bytes();
+  if (file.fd < 0 || ::fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != off_t(bytes)) {
+    RefuseOpen(kMuseSessionLabel, "expected a regular RGB image file with height * width * 3 bytes");
+  }
+  image.rgb.resize(bytes);
+  for (size_t i = 0; i < bytes;) {
+    const auto n = ::read(file.fd, image.rgb.data() + i, bytes - i);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) RefuseOpen(kMuseSessionLabel, "cannot read complete RGB image");
+    i += size_t(n);
+  }
+  Sha256 content;
+  HashImageInt(content, image.height);
+  HashImageInt(content, image.width);
+  content.Update(image.rgb.data(), bytes);
+  const auto digest = content.Digest();
+  if (ParseTenantHex(image.digest) != digest) RefuseOpen(kMuseSessionLabel, "image digest mismatch");
+  HashImageInt(key, image.offset);
+  key.Update(digest.data(), digest.size());
+}
+
+inline void StageImages(MuseOpen& open) {
+  // Partition the existing cache by tenant and the complete ordered list of (offset, shape + RGB digest).
+  // Include the count for text requests on vision sessions. Token IDs used for sampling never change.
+  Sha256 key;
+  key.Update(open.request.tenant.data(), open.request.tenant.size());
+  HashImageInt(key, int(open.images.size()));
+  for (auto& image : open.images) StageImage(image, key);
+  open.request.tenant = key.Digest();
+}
+
 template <class State>
 struct MuseRequest {
   uint64_t id = 0;
@@ -182,6 +292,32 @@ struct MuseRequest {
         penalties(sampling::RequestPenalties(req.ids, sampling_opts, vocab)),
         state(std::forward<StateArgs>(args)...) {
     kv_tokens.reserve(req.ids.size());
+  }
+
+  std::vector<MuseImage> images;
+
+  template<class Encode>
+  std::vector<crucible::muse_glimmer::VisionSpan> ChunkImages(size_t n, int hidden, Encode encode) {
+    std::vector<crucible::muse_glimmer::VisionSpan> spans;
+    const size_t pos = state.pos;
+    for (auto& img : images) {
+      const size_t start = img.offset, end = start + img.tokens;
+      const size_t left = std::max(pos, start), right = std::min(pos + n, end);
+      if (left >= right) continue;
+      if (img.embedding.empty()) {
+        img.embedding = encode(img);
+        if (img.embedding.size() != size_t(img.tokens) * hidden) throw std::runtime_error("invalid image row count");
+        std::vector<uint8_t>().swap(img.rgb);
+      }
+      auto rows = std::span<const float>(img.embedding).subspan((left - start) * hidden, (right - left) * hidden);
+      spans.push_back({left - pos, rows});
+    }
+    return spans;
+  }
+
+  void ReleaseConsumedImages() {
+    // Forward has synchronized the stream, so no pending copy references these rows.
+    if (!images.empty()) std::erase_if(images, [&](const auto& img) { return img.offset + img.tokens <= state.pos; });
   }
 
   void AppendKv(std::span<const int> tokens) {
@@ -236,6 +372,12 @@ struct MuseRequest {
 
 class MuseSessionBase : public SessionBackend {
  public:
+  // Text-only sessions implement Open. Never discard image input on their behalf.
+  virtual Events OpenWithImages(uint64_t id, const OpenRequest& request, std::vector<MuseImage> images) {
+    if (!images.empty()) RefuseOpen(kMuseSessionLabel, "this session does not support images");
+    return Open(id, request);
+  }
+
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int, const PartCallback&) final {
     if (!decoders.empty()) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer session: interleaved prefill is not supported");
@@ -268,8 +410,9 @@ struct HostPrefixSnapshot {
 class MuseGlimmerHostSession final : public MuseSessionBase {
  public:
   MuseGlimmerHostSession(const crucible::muse_glimmer::HostModelWeights& weights, int slots, int context,
-                         int prefill_rows, int cache_mib, std::vector<float>* last_logits)
-      : weights_(weights),
+                         int prefill_rows, int cache_mib, std::vector<float>* last_logits,
+                         const crucible::muse_glimmer::HostVisionWeights* vision = nullptr)
+      : vision_(vision), weights_(weights),
         info_{slots, context, prefill_rows, prefill_rows},
         cache_enabled_(cache_mib > 0),
         last_logits_(last_logits) {}
@@ -341,12 +484,24 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
     return {OpenedEvent(id, gen, slot_ctx, uint64_t(r.cached_tokens))};
   }
 
+  Events OpenWithImages(uint64_t id, const OpenRequest& request, std::vector<MuseImage> images) override {
+    if (!vision_) RefuseOpen(kMuseSessionLabel, "vision is disabled");
+    // The verified image key is already part of the tenant before Open restores any KV rows.
+    auto opened = Open(id, request);
+    requests_.at(id).images = std::move(images);
+    return opened;
+  }
+
   Events PrefillChunk(uint64_t id, size_t& cursor) override {
     auto& r = PrefillRequest(requests_, id);
     const double t0 = SteadyNowSeconds();
     const auto slice = r.NextPrefillChunk(info_.pass_rows);
     try {
-      auto logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, slice, r.state, /*all_rows=*/false);
+      const auto spans = r.ChunkImages(slice.size(), weights_.geom.hidden, [&](const MuseImage& img) {
+        return crucible::muse_glimmer::EncodeVisionCpu(*vision_, img.height, img.width, img.rgb);
+      });
+      auto logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, slice, r.state, false, false, nullptr, nullptr, spans);
+      r.ReleaseConsumedImages();
       r.AppendKv(slice);
       r.prefill_seconds += std::max(0.0, SteadyNowSeconds() - t0);
       cursor = size_t(r.state.pos);
@@ -376,7 +531,7 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
         auto& r = it->second;
         const double t0 = SteadyNowSeconds();
         mutated = true;
-        const int tok_in[1] = {r.last_token};
+        const int tok_in[1] = {vision_ ? vision_->geom.TargetToken(r.last_token) : r.last_token};
         auto logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, tok_in, r.state, false);
         r.kv_tokens.push_back(r.last_token);
         r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
@@ -458,6 +613,7 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
     return out;
   }
 
+  const crucible::muse_glimmer::HostVisionWeights* vision_;
   const crucible::muse_glimmer::HostModelWeights& weights_;
   SessionInfo info_;
   bool cache_enabled_ = false;
@@ -483,6 +639,13 @@ class MuseGlimmerHostEngine final : public EngineBackend {
     try {
       st::Checkpoint ck(config.checkpoint);
       summary_ = crucible::muse_glimmer::ValidatePack(ck, geom_);
+      if (config.vision) {
+        using namespace crucible::muse_glimmer;
+        const auto v = ParseVisionConfig(ReadConfigFileBounded(config.checkpoint + "/config.json"), geom_);
+        if (geom_.hidden > 1024) ValidateVisionPack(ck, v);
+        else vision_ = std::make_unique<HostVisionWeights>(LoadVisionWeights(ck, v));
+        info_.has_vision = bool(vision_);
+      }
       // Host CPU plugin loads tiny/dense checkpoints (and small EXL3 test checkpoints) cleanly.
       if (geom_.hidden <= 1024) {
         host_weights_ = std::make_unique<crucible::muse_glimmer::HostModelWeights>(
@@ -519,7 +682,7 @@ class MuseGlimmerHostEngine final : public EngineBackend {
     }
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<MuseGlimmerHostSession>(*host_weights_, slots, info_.context, info_.prefill_rows,
-                                                    config.cache_mib, &last_logits_);
+                                                    config.cache_mib, &last_logits_, vision_.get());
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -538,6 +701,7 @@ class MuseGlimmerHostEngine final : public EngineBackend {
  private:
   crucible::muse_glimmer::MuseGlimmerGeometry geom_;
   crucible::muse_glimmer::PackSummary summary_;
+  std::unique_ptr<crucible::muse_glimmer::HostVisionWeights> vision_;
   std::unique_ptr<crucible::muse_glimmer::HostModelWeights> host_weights_;
   EngineInfo info_;
   std::vector<float> last_logits_;
@@ -577,6 +741,8 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     ServeArgs args(kCaps.family, config.args);
     while (args.Next()) {
       if (ParseCommonServeFlag(args, kLimits, start) || ParseDraftServeFlag(args, kCaps.family, bool(factory), start)) {
+      } else if (args.Is("--vision")) {
+        start.load.vision = args.Switch();
       } else if (args.Is("--cache-mib") || args.Is("--conversation-cache-mib")) {
         start.session.cache_mib = args.Int(0, 65536);
       } else if (args.Is("--host-reserve-mib")) {
@@ -602,7 +768,7 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     const auto contexts = SplitSlotContexts(start, info_.context);
     slots_ = SlotTable(contexts);
     Emit(FormatReadyHead(kCaps, info_, info_.context, contexts) + R"(,"ping":true,"cache_tail":false)" +
-         FormatReadyTail(kCaps, info_));
+         (info_.has_vision ? R"(,"has_vision":true)" : "") + FormatReadyTail(kCaps, info_));
   }
 
   int Finish() override {
@@ -629,11 +795,23 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
                                           .max_every = 51,
                                           .every_text = "prefill interval must be 1 to 51 layers"});
   }
-  PlainOpen ParseOpen(std::string_view json) const {
-    return {ParsePluginOpenRequest(kCaps, json, info_.vocab, /*max_route_k=*/0, [](const std::string& key, st::Scanner&, auto&) {
-      if (key == "images") RefuseOpen(kCaps.request.label, "image inputs are not supported in this text-only plugin");
-      return false;
-    })};
+  MuseOpen ParseOpen(std::string_view json) const {
+    MuseOpen open;
+    open.request = ParsePluginOpenRequest(kCaps, json, info_.vocab, 0, [&](const std::string& key, st::Scanner& s, auto&) {
+      if (key != "images") return false;
+      if (!info_.has_vision) RefuseOpen(kCaps.request.label, "image inputs require --vision 1");
+      ParseImages(s, kCaps.request, open.images);
+      return true;
+    });
+    return open;
+  }
+  void CheckOpen(const MuseOpen& open) const {
+    if (info_.has_vision) CheckImages(open, info_.hidden);
+  }
+  Events OpenSession(uint64_t id, MuseOpen& open) {
+    if (info_.has_vision) StageImages(open);
+    if (open.images.empty()) return session_->Open(id, open.request);
+    return dynamic_cast<MuseSessionBase&>(*session_).OpenWithImages(id, open.request, std::move(open.images));
   }
   Events PrefillSession(uint64_t id, size_t, std::optional<size_t>& cursor) {
     size_t position = 0;

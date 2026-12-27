@@ -392,6 +392,7 @@ struct MusePrefixCache {
 // Target device workspace shared across one in-flight forward pass.
 struct MuseDeviceWorkspace {
   MuseGlimmerGeometry geom;
+  const VisionGeometry* vision = nullptr;  // Owned by the engine, fixed for the session.
   int max_tokens = 0;
   int max_logit_rows = 0;
   int vocab_stride = 0;
@@ -667,6 +668,34 @@ struct DFlashBatchCommitReq {
   int src_row0 = 0;
   int count = 0;
   int pos0 = 0;
+};
+
+// Session-owned scratch. A text session allocates none. QKV, patch input, shuffled rows and
+// the expanded MLP never overlap, so one buffer covers all four uses.
+struct VisionWorkspace {
+  VisionGeometry geom;
+  int patches;
+  DeviceArena arena;
+  uint8_t* rgb = nullptr;
+  VisionPatch* order = nullptr;
+  float *x = nullptr, *norm = nullptr, *tmp = nullptr;
+
+  VisionWorkspace(const VisionGeometry& v, int context, const std::function<void(size_t)>& check = {})
+      : geom(v), patches(4 * std::min(context, v.max_tokens)) {
+    const int wide = std::max({v.intermediate, 3 * v.hidden, v.patch_dim, v.projector / 4});
+    const int residual = std::max({v.hidden, v.text / 4, v.projector / 4});
+    const size_t pixels = Align256(size_t(patches) * (v.patch_dim / 2));
+    const size_t indices = Align256(size_t(patches) * sizeof(VisionPatch));
+    auto bytes = [&](int cols) { return Align256(size_t(patches) * cols * sizeof(float)); };
+    const size_t total = pixels + indices + bytes(residual) + bytes(v.hidden) + bytes(wide);
+    if (check) check(total);
+    arena = DeviceArena(total);
+    rgb = arena.AllocBytes(pixels);
+    order = reinterpret_cast<VisionPatch*>(arena.AllocBytes(indices));
+    x = reinterpret_cast<float*>(arena.AllocBytes(bytes(residual)));
+    norm = reinterpret_cast<float*>(arena.AllocBytes(bytes(v.hidden)));
+    tmp = reinterpret_cast<float*>(arena.AllocBytes(bytes(wide)));
+  }
 };
 
 }  // namespace crucible::muse_glimmer

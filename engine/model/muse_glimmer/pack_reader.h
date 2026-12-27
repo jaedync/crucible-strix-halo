@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure-host fail-closed checkpoint validator and host weight loader for Meta Muse-Glimmer-1.5-30B.
 // Supports both Honkware EXL3 mul1 packs (standard exl3 and exl3-SC, integer K=2..8 and half-integer
-// K=1.5/2.5/3.5) and dense BF16/F16/F32 checkpoints. Vision tower tensors (if present) are ignored.
+// K=1.5/2.5/3.5) and dense BF16/F16/F32 checkpoints. Only the separate vision loader reads image weights.
 #pragma once
 
 #include "../../exl3/host_exl3.h"
@@ -324,6 +324,93 @@ inline constexpr int SelectMuseFrontSplits(int in_dim, int group_out_dim, int k)
     if (groups * s >= 128 && (in_dim / s) <= 4096) return s;
   }
   return 1;
+}
+
+// One schema binds validation, the host oracle and the GPU upload. Unlike the text tower,
+// the patch projection and positional table remain dense in quantized packs.
+template<class Linear, class Tensor>
+struct VisionWeights {
+  struct Norm { Tensor weight{}, bias{}; };
+  struct Layer {
+    Norm norm1, norm2;
+    Linear q{}, k{}, v{}, output{}, up{}, down{};
+    Tensor qb{}, kb{}, vb{}, ob{}, ub{}, db{};
+  };
+  VisionGeometry geom{};
+  Linear patch{}, fc1{}, fc2{}, projection{};
+  Tensor positions{};
+  Norm pre, post;
+  std::vector<Layer> layers;
+};
+using HostVisionWeights = VisionWeights<HostLinear, std::vector<float>>;
+
+template<class Weights, class MatrixReader, class TensorReader>
+inline Weights ReadVisionSchema(const VisionGeometry& v, MatrixReader matrix, TensorReader tensor) {
+  if (v != kMuseVision && v != kTinyVision) throw std::invalid_argument("muse_glimmer: unknown vision geometry");
+  Weights w;
+  w.geom = v;
+  const std::string root = "model.vision_tower.";
+  const int h = v.hidden;
+  auto norm = [&](const std::string& name) {
+    return typename Weights::Norm{tensor(name + ".weight", {h}), tensor(name + ".bias", {h})};
+  };
+  w.patch = matrix(root + "patch_embedder.patch_embedding", v.patch_dim, h);
+  w.positions = tensor(root + "patch_embedder.position_embedding_table.weight", {v.side * v.side, h});
+  w.pre = norm(root + "ln_pre");
+  w.post = norm(root + "ln_post");
+  w.layers.resize(v.layers);
+  for (int i = 0; i < v.layers; ++i) {
+    const auto prefix = root + "layers." + std::to_string(i) + ".";
+    auto& l = w.layers[i];
+    l.norm1 = norm(prefix + "norm1");
+    l.norm2 = norm(prefix + "norm2");
+    auto biased = [&](const char* op, int in, int out, auto& bias) {
+      bias = tensor(prefix + op + ".bias", {out});
+      return matrix(prefix + op, in, out);
+    };
+    l.q = biased("attn.q_proj", h, h, l.qb);
+    l.k = biased("attn.k_proj", h, h, l.kb);
+    l.v = biased("attn.v_proj", h, h, l.vb);
+    l.output = biased("attn.proj", h, h, l.ob);
+    l.up = biased("mlp.fc1", h, v.intermediate, l.ub);
+    l.down = biased("mlp.fc2", v.intermediate, h, l.db);
+  }
+  w.fc1 = matrix("model.vision_adapter.fc1", h * 4, v.projector);
+  w.fc2 = matrix("model.vision_adapter.fc2", v.projector, v.projector);
+  w.projection = matrix("model.vision_projection", v.projector, v.text);
+  return w;
+}
+
+inline void ValidateVisionPack(st::Checkpoint& ck, const VisionGeometry& v) {
+  st::NoMappedReads no_maps(ck);
+  size_t count = 0;
+  auto dense = [&](const std::string& name, const std::vector<int64_t>& shape) {
+    detail::RequireFloatShape(ck, name, shape);
+    ++count;
+    return 0;
+  };
+  ReadVisionSchema<VisionWeights<int, int>>(v, [&](const std::string& name, int in, int out) {
+    if (!ck.Has(name + ".trellis")) return dense(name + ".weight", {out, in});
+    detail::ValidateExl3Linear(ck, name, in, out);
+    count += 4;
+    return 0;
+  }, dense);
+  // Every expected key above is distinct. Reject mixed representations, extra layers or unconsumed biases.
+  size_t actual = 0;
+  for (const auto& name : ck.NamesEndingWith("")) {
+    if (name.starts_with("model.vision_")) ++actual;
+  }
+  if (actual != count) throw std::runtime_error("muse_glimmer: unexpected vision tensor");
+}
+
+inline HostVisionWeights LoadVisionWeights(st::Checkpoint& ck, const VisionGeometry& v) {
+  ValidateVisionPack(ck, v);
+  st::NoMappedReads no_maps(ck);
+  return ReadVisionSchema<HostVisionWeights>(v, [&](const std::string& name, int in, int out) {
+    return detail::LoadHostLinear(ck, name, in, out, ck.Has(name + ".trellis"));
+  }, [&](const std::string& name, const std::vector<int64_t>&) {
+    return detail::ReadFloatTensorF32(ck, name);
+  });
 }
 
 }  // namespace crucible::muse_glimmer

@@ -19,6 +19,8 @@
 #include "../../engine/model/muse_glimmer/state.h"
 #include "../../engine/model/muse_glimmer/verify_plan.h"
 
+#include "vision_fixture.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -966,11 +968,159 @@ void TestHostSessionSamplingPenalties(const fs::path& root) {
   }
 }
 
+template<class Fn>
+void ExpectVisionError(Fn run) {
+  try {
+    run();
+  } catch (const std::exception&) {
+    return;
+  }
+  assert(false && "invalid vision input was accepted");
+}
+
+void TestGeneratedMediaIds(const fs::path& root, const HostVisionWeights& vision) {
+  const auto& g = kMuseGlimmerTiny;
+  st::Checkpoint ck(CreateSyntheticTargetPack(root / "reserved", g, false, 22).string());
+  auto w = LoadHostModelWeights(ck, g);
+  crucible::ffi::OpenRequest req;
+  req.ids = {1, 11, 17};
+  req.default_stop = false;
+  req.max_tokens = 2;
+  MuseGlimmerCpuState prefix(g, 64);
+  auto logits = ForwardTokensCpu(w, req.ids, prefix);
+  int winner = DFlashArgmax(logits.data(), g.vocab);
+  for (int id : {vision.geom.image_id, vision.geom.video_id}) {
+    // Force a reserved prediction without changing the input table or the cached prefix.
+    auto* rows = w.lm_head.dense.data();
+    if (id != winner) std::swap_ranges(rows + winner * g.hidden, rows + (winner + 1) * g.hidden, rows + id * g.hidden);
+    winner = id;
+    for (bool enabled : {false, true}) {
+      auto state = prefix;
+      const int token = enabled ? 0 : id;
+      const auto expected = ForwardTokensCpu(w, {&token, 1}, state);
+      std::vector<float> actual;
+      crucible::ffi::muse_glimmer::MuseGlimmerHostSession session(w, 1, 64, 16, 0, &actual, enabled ? &vision : nullptr);
+      session.Open(1, req);
+      size_t cursor = 0;
+      const auto events = session.PrefillChunk(1, cursor);
+      assert(events.size() == 1 && events.front().token == id);
+      session.Step({1});
+      assert(actual == expected);
+    }
+  }
+}
+
+void TestVisionPack(const fs::path& root) {
+  std::string config = MakeTinyTargetConfigJson(kMuseGlimmerTiny);
+  config.insert(1, vision_fixture::kConfigFields);
+  auto parse = [](const std::string& text) { return ParseVisionConfig(text, kMuseGlimmerTiny); };
+  const auto v = parse(config);
+  assert(v == kTinyVision);
+  for (const auto* field : {"merge_size", "patch_size", "patch_temporal", "image_token_id", "projector_hidden_size",
+                            "out_hidden_size", "rope_theta", "num_attention_heads", "layer_norm_eps", "pos_emb_width"}) {
+    std::string bad = config;
+    const auto value = bad.find(':', bad.find(std::string("\"") + field + "\"")) + 1;
+    bad.replace(value, bad.find_first_of(",}", value) - value, "-1");
+    ExpectVisionError([&] { parse(bad); });
+  }
+  for (const auto* field : {"vision_config", "layer_types", "use_ij_pos_encoding", "rope_parameters", "hidden_act",
+                            "projector_hidden_act", "full_attention", "image_token_id"}) {
+    std::string bad = config;
+    bad.insert(bad.find(field), "unused_");
+    ExpectVisionError([&] { parse(bad); });
+  }
+  ExpectVisionError([&] { parse("{\"image_token_id\":248," + config.substr(1)); });
+  ExpectVisionError([&] { ParseVisionConfig(config, kMuseGlimmer15_30B); });
+  for (int dim : {0, -28, 29, 42, 28 * 4097, 2147483647}) {
+    ExpectVisionError([&] { VisionGrid(dim, 28); });
+  }
+  const fs::path dir = root / "vision";
+  fs::create_directories(dir);
+  for (bool quant : {false, true}) {
+    std::mt19937 rng(832);
+    std::vector<TensorBlob> blobs;
+    vision_fixture::AddWeights([&](const std::string& name, std::vector<int64_t> shape, bool scale) {
+      if (shape.size() == 2 && shape.back() == 1176) blobs.push_back(MakeF16Blob(name, shape, rng, 0.03f));
+      else blobs.push_back(MakeBf16Blob(name, shape, rng, 0.03f, scale ? 1.0f : 0.0f));
+    }, [&](const std::string& name, int in, int out) {
+      if (quant) AppendExl3Blobs(blobs, name, in, out, 6, rng);
+      else blobs.push_back(MakeBf16Blob(name + ".weight", {out, in}, rng, 0.04f));
+    });
+    auto pack = [&] {
+      WriteSafetensorsFile(dir / "model.safetensors", blobs);
+      WriteIndexJson(dir, "model.safetensors", blobs);
+      st::Checkpoint ck(dir.string());
+      return LoadVisionWeights(ck, v);
+    };
+    auto weights = pack();
+    if (!quant) TestGeneratedMediaIds(root, weights);
+    const auto rgb = vision_fixture::Pixels(56, 84, 11);
+    const auto embedding = EncodeVisionCpu(weights, 56, 84, rgb);
+    assert(embedding.size() == 6 * 128);
+    assert(std::all_of(embedding.begin(), embedding.end(), [](float x) { return std::isfinite(x); }));
+    assert(embedding != EncodeVisionCpu(weights, 84, 56, rgb));
+    ExpectVisionError([&] { EncodeVisionCpu(weights, 28, 28, rgb); });
+    std::swap(blobs[0].shape[0], blobs[0].shape[1]);
+    ExpectVisionError(pack);
+    std::swap(blobs[0].shape[0], blobs[0].shape[1]);
+    if (quant) {
+      blobs.back().bytes[0] ^= 1;
+      ExpectVisionError(pack);
+    }
+    blobs.pop_back();
+    ExpectVisionError(pack);
+  }
+}
+
+void RunVisionReference(const fs::path& root) {
+  const auto& g = kMuseGlimmerTiny;
+  const auto& d = kMuseGlimmerTinyDFlash;
+  st::Checkpoint ck((root / "target").string());
+  auto w = LoadHostModelWeights(ck, g);
+  const auto v = ParseVisionConfig(ReadConfigFileBounded((root / "target/config.json").string()), g);
+  auto vision = LoadVisionWeights(ck, v);
+  auto draft = LoadDFlashWeights((root / "draft/model.safetensors").string(), d);
+  std::vector<uint8_t> rgb(56 * 84 * 3);
+  std::ifstream input(root / "image.rgb", std::ios::binary);
+  assert(input.read(reinterpret_cast<char*>(rgb.data()), rgb.size()));
+  auto encoded = EncodeVisionCpu(vision, 56, 84, rgb);
+  std::vector<int> tokens{1, 11, 248, 248, 248, 248, 248, 248, 22};
+  std::vector<float> taps(tokens.size() * d.FeatureWidth());
+  CpuTapCapture capture{d.target_layer_ids.data(), d.num_taps, taps.data(), int(tokens.size())};
+  MuseGlimmerCpuState state(g, 64);
+  const VisionSpan span{2, encoded};
+  auto logits = ForwardTokensCpu(w, tokens, state, true, false, &capture, nullptr, {&span, 1});
+  MuseGlimmerDFlashState context(d);
+  CommitDFlashContext(draft, taps.data(), int(tokens.size()), 0, &context);
+  std::vector<float> raw(d.block_size * d.hidden);
+  for (int i = 0; i < d.block_size; ++i) EmbedTokenRawCpu(w, i ? d.mask_token_id : 33, raw.data() + i * d.hidden);
+  auto proposed = DraftDFlashBlock(draft, context, raw.data(), state.pos);
+  std::ofstream out(root / "result.f32", std::ios::binary);
+  for (const auto* block : {&encoded, &logits, &taps, &proposed}) {
+    out.write(reinterpret_cast<const char*>(block->data()), block->size() * sizeof(float));
+  }
+  out.close();
+  assert(out);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 3 && std::string(argv[1]) == "--vision-reference") {
+    RunVisionReference(argv[2]);
+    return 0;
+  }
+  if (argc == 3 && std::string(argv[1]) == "--vision-headers") {
+    st::Checkpoint ck(argv[2]);
+    const auto config = ReadConfigFileBounded(std::string(argv[2]) + "/config.json");
+    const auto v = ParseVisionConfig(config, ParseMuseGlimmerConfigText(config));
+    ValidateVisionPack(ck, v);
+    std::printf("Validated %d vision layers and projection to %d channels.\n", v.layers, v.text);
+    return 0;
+  }
   const fs::path root = fs::temp_directory_path() / "crucible_muse_glimmer_cpu_test";
   TestGeometryAndConfig();
+  TestVisionPack(root);
   TestReviewRegressionsH6M3();
   TestVerifyDispatch();
   TestFrontSplitsAndGraphCache();
