@@ -38,9 +38,9 @@ impl Pieces {
 
 const CAPACITY: usize = START_ASSISTANT.len() + " to=".len() + MAX_HEADER_BYTES;
 
-/// One per Muse chat job. A partial header is plain content until its
-/// delimiter arrives. Move its provisional count once, under the turn lock.
-/// Truncation therefore needs no flush and cannot lose or duplicate a token.
+/// One per Muse chat job. Charge a possible start marker to the active body
+/// until it matches, then charge the new header to answer until its recipient
+/// is known. Each token counts immediately, so truncation needs no flush.
 pub(crate) struct Counter {
     header: [u8; CAPACITY],
     len: usize,
@@ -62,22 +62,23 @@ impl Counter {
         self.body = None;
     }
 
-    fn resolve(&mut self, turn: &mut Dict, key: &'static str) {
-        if key != ANSWER {
-            if let [Some(Value::Int(answer)), Some(Value::Int(target))] = turn.get_disjoint_mut([ANSWER, key]) {
-                *answer -= self.pending;
+    fn move_pending(&self, turn: &mut Dict, from: &str, to: &str) {
+        if from != to {
+            if let [Some(Value::Int(source)), Some(Value::Int(target))] = turn.get_disjoint_mut([from, to]) {
+                *source -= self.pending;
                 *target += self.pending;
             }
         }
+    }
+
+    fn resolve(&mut self, turn: &mut Dict, key: &'static str) {
+        self.move_pending(turn, self.body.unwrap_or(ANSWER), key);
         self.body = Some(key);
         self.pending = 0;
     }
 
     pub(crate) fn token(&mut self, turn: &mut Dict, id: i64, pieces: &Pieces) {
         let token = u32::try_from(id).ok();
-        if token == Some(START_TOKEN_ID) {
-            self.reset();
-        }
         let key = self.body.unwrap_or(ANSWER);
         if let Some(Value::Int(count)) = turn.get_mut(key) {
             *count += 1;
@@ -86,29 +87,50 @@ impl Counter {
             self.reset();
             return;
         }
-        if self.body.is_some() {
+        if token == Some(START_TOKEN_ID) {
+            // A second start leaves the previous partial marker in the current body.
+            self.len = 0;
+            self.pending = 0;
+        } else if self.body.is_some() && self.pending == 0 {
             return;
         }
         self.pending += 1;
-        if token == Some(MESSAGE_TOKEN_ID) {
+        if self.body.is_none() && token == Some(MESSAGE_TOKEN_ID) {
             let key = self.recipient();
             self.resolve(turn, key);
             return;
         }
         let piece = if token == Some(START_TOKEN_ID) { Some(START_TOKEN) } else { pieces.get(id) };
         let Some(piece) = piece else {
-            self.resolve(turn, ANSWER);
+            self.resolve(turn, key);
             return;
         };
         let take = piece.len().min(CAPACITY - self.len);
         self.header[self.len..self.len + take].copy_from_slice(&piece.as_bytes()[..take]);
         self.len += take;
         let buf = &self.header[..self.len];
-        let rest = buf.strip_prefix(START_ASSISTANT.as_bytes()).unwrap_or(buf);
+        let start = START_ASSISTANT.as_bytes();
+        // Inside a body, only a complete assistant marker opens a new header.
+        // Until then even a truncated marker belongs to the current recipient.
+        let rest = match buf.strip_prefix(start) {
+            Some(rest) => {
+                if let Some(body) = self.body.take() {
+                    self.move_pending(turn, body, ANSWER);
+                }
+                rest
+            }
+            None if self.body.is_some() => {
+                if !start.starts_with(buf) {
+                    self.pending = 0;
+                }
+                return;
+            }
+            None => buf,
+        };
         if rest.starts_with(ATEM_CALLS_OPEN.as_bytes()) {
             self.resolve(turn, TOOL);
         } else if take != piece.len()
-            || !(START_ASSISTANT.as_bytes().starts_with(buf)
+            || !(start.starts_with(buf)
                 || ATEM_CALLS_OPEN.as_bytes().starts_with(rest)
                 || [b" to=".as_slice(), b"to="].iter().any(|p| p.starts_with(rest) || rest.starts_with(p)))
         {

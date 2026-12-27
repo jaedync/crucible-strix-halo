@@ -27,6 +27,7 @@ fn piece(id: i64) -> &'static str {
         262 => " a",
         328 => " to",
         341 => " and",
+        453 => "ass",
         460 => ">\n",
         508 => "=\"",
         517 => " with",
@@ -44,6 +45,7 @@ fn piece(id: i64) -> &'static str {
         16691 => "parameter",
         17755 => "Plan",
         19669 => "=self",
+        20336 => "istant",
         23496 => "city",
         32895 => "weather",
         33255 => "atem",
@@ -128,6 +130,33 @@ fn start_assistant_switches_recipients_without_eom() {
     // No intermediate terminators. Each new start belongs to the next frame.
     let stream = [&SELF[..4], &COMMENTARY[..8], &WEATHER[..43], USER].concat();
     check(&stream, true, "Plan", "NextOK", true, [4, 15, 43]);
+}
+
+#[test]
+fn stray_start_stays_in_reasoning() {
+    let stream = [&SELF[..4], &[200022, 6304, 200007], USER].concat();
+    check(&stream, true, "Plan<|start|>OK", "OK", false, [7, 7, 0]);
+    let literal = [&SELF[..4], &[200022, 200023, 6304, 200008]].concat();
+    check(&literal, true, "Plan<|start|><|message|>OK", "", false, [8, 0, 0]);
+}
+
+#[test]
+fn stray_start_stays_in_tool_payload() {
+    // Literal text between the ATEM opener and the weather invocation.
+    let stream = [&WEATHER[..11], &[200022, 6304], &WEATHER[11..]].concat();
+    check(&stream, true, "", "", true, [0, 0, 46]);
+}
+
+#[test]
+fn partial_start_belongs_to_the_body_until_assistant_matches() {
+    let partial = [&SELF[..4], &[200022, 453]].concat();
+    check(&partial, true, "Plan<|start|>ass", "", false, [6, 0, 0]);
+    let complete = [&partial[..], &[20336], &USER[2..]].concat();
+    check(&complete, true, "Plan", "OK", false, [4, 8, 0]);
+    let call = [&partial[..], &[20336], &WEATHER[2..]].concat();
+    check(&call, true, "Plan", "", true, [4, 0, 45]);
+    let retry = [&partial[..], USER].concat();
+    check(&retry, true, "Plan<|start|>ass", "OK", false, [6, 7, 0]);
 }
 
 #[test]
