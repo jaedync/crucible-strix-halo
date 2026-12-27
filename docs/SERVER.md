@@ -1146,10 +1146,11 @@ otherwise run to `max_tokens`.
   tokens. A cycle with fewer than 8 different tokens (zeros, padding, a tile map) needs 8,192 tokens. One different
   token starts the count again. So does a new call. An end tag of a call inside an argument can count as a new call.
 - A correct argument with that many equal lines ends too. Use `--tool-loop-guard off` for a client that writes such files.
-- When it triggers, the server cancels the engine job at once. The client gets the text of the call as content, with
-  `tool_call_fallback: true` and `tool_call_invalid: "tool_call_loop"`. The finish reason is `length` (`max_tokens` on
-  `/v1/messages`, `incomplete` on `/v1/responses`), because the call has no end. Valid calls before it stand. A `stop`
-  string in the text of a native call cuts that text, and the finish reason is then `stop`.
+- When the guard triggers, the server cancels the engine job at once. The fallback reports `tool_call_fallback: true`
+  and `tool_call_invalid: "tool_call_loop"`. The finish reason is `length` (`max_tokens` on `/v1/messages`,
+  `incomplete` on `/v1/responses`). A `stop` string in a native call cuts its text and changes the reason to `stop`.
+- The fallback normally returns the text of the call as content. If a stream with a grammar already sent a tool
+  header or arguments, the server omits the raw tool markup. Earlier valid calls stand.
 - With `--tool-call-retry`, the call gets the one retry under the rules above. The new job starts after the reasoning
   and has no token of the loop. If the retry loops or fails too, the client gets the first reply with `tool_call_loop`.
 - With `n` above 1, the guard ends only the choice that loops.
