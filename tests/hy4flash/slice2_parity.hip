@@ -1127,18 +1127,22 @@ void TestSwaValueMask(const Attention& model) {
   auto w = model.swa;
   w.kvb = Linear(f.d, kKvLora, kHeadsSwa * kExpanded, [](int i) {
     if (i == kExpanded - 1) return Tap{0, 256.f};
-    return i == kExpanded - 2 ? Tap{0, 2.f} : Tap{1, .25f};
+    return i == kExpanded - 2 ? Tap{0, 2.f} : Tap{1, 1.f + 7.f / 1024};
   });
   // An overflow and its finite neighbor share a pack. Both channels
   // must contribute the same zero as the reference for the prior query.
   const auto* prior = f.At(f.w.attention) + (bad - 1) * Stride(f.w.attention);
+  f.d.Upload(f.At(f.w.kv) + Stride(f.w.kv) + 1, std::array{1.f});
   f.d.Upload(f.At(f.w.kv) + bad * Stride(f.w.kv), std::array{0.f});
   RunHy4MlaFlashTu(w, 2, f.p);
   const auto baseline = f.d.Get(prior, kVHead);
   f.d.Upload(f.At(f.w.kv) + bad * Stride(f.w.kv), std::array{0x1p125f});
   Check(hipMemsetAsync(f.At(f.w.absorbed), 0xff, sizeof(float), f.d.stream));
   RunHy4MlaFlashTu(w, 2, f.p);
-  Require(f.d.Get(f.At<uint16_t>(f.w.absorbed), 1)[0] != 0xffffu, "packed SWA was not dispatched");
+  // The first key in the final packed slab uses staged row one. The low
+  // F16 bits must round the expanded result up to the next BF16 value.
+  Require(f.d.Get(f.At<uint16_t>(f.w.absorbed), 1)[0] == codec::F32ToBf16Bits(1.f + 7.f / 1024),
+          "packed SWA residual");
   Same("masked SWA overflow pack", f.d.Get(prior, kVHead), baseline);
   // At row 1025 the visible key occupies bit 16 of the first tile.
   for (int row : {bad - 1, bad, 1025, bad + kSwaWindow - 1, bad + kSwaWindow}) {
@@ -1181,6 +1185,10 @@ void TestWindows(const Attention& model) {
   Same("sparse flash fallback above 2048", Window(model, true, 1985, 64, 64, true, true, true),
        Window(model, true, 1985, 64, 64, false, true, false));
   if (!exact) {
+    // Both launches use one split. Short chunks resolve each token directly.
+    // Cross the first sparse selection and a page boundary in shuffled storage.
+    Same("sparse group addresses", Window(model, true, 1981, 288, 288, false, true, false),
+         Window(model, true, 1981, 288, 32, false, false, false));
     auto large = Window(model, false, 0, 1540, 1540, true, false, false);
     // The shorter launches use the original row-major flash path. Retain
     // the same 16-row query boundaries, including the final partial tile.
@@ -1190,6 +1198,9 @@ void TestWindows(const Attention& model) {
       Same("packed SWA ring", Window(model, false, start, n, n, true, false, false),
            Window(model, false, start, n, 512, true, false, false));
     }
+    // At maximum length the last expansion block extends beyond the slab.
+    Same("maximum packed SWA", Window(model, false, 1, kMaxPrefillRows, kMaxPrefillRows, true, false, false),
+         Window(model, false, 1, kMaxPrefillRows, kSwaWindow, true, false, false));
     auto suffix = Window(model, false, 1534, 6, 6, false, false, true);
     Near("SWA flash slab boundary", View(large).last(suffix.size()), suffix, 2e-3f);
   }

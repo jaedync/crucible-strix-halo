@@ -486,7 +486,46 @@ __device__ __forceinline__ void ScoreSplit(SplitShared& sm, const Frag (&query)[
   for (int z = 0; z < 8; ++z) sm.tile.score[wave][2 * z + parity][lane] = score[z];
 }
 
-template <Hy4KvTier Tier>
+// A selection group occupies four consecutive rows of one page. Resolve
+// the three dependent memory reads once, before scoring any of the keys.
+struct SparsePages {
+  const uint8_t* base[kGroups];
+  int live[kGroups];
+
+  __device__ void Resolve(const Selection& keys) {
+    static_assert(kHy4FlashKvPageTokens % kIdxGroup == 0 && kIdxTokens % 16 == 0);
+#pragma unroll
+    for (int g = threadIdx.x; g < kGroups; g += 256) {
+      const int start = g * kIdxGroup, token = keys.Token(start);
+      base[g] = token >= 0 ? Page(keys.cache.slot, keys.cache.paging, keys.cache.source, token) : nullptr;
+      // Either the selection or the causal bound can cut the group short.
+      live[g] = token >= 0 ? min(keys.count - start, keys.pos + 1 - token) : 0;
+    }
+  }
+};
+
+struct SparseStrip {
+  Pack8 pack[(kKvWidth + 127) / 128];
+  int valid;
+
+  __device__ void Fetch(const SparsePages& pages, int first, int stride) {
+    const int i = first + (threadIdx.x >> 4), g = i / kIdxGroup, r = i % kIdxGroup;
+    valid = r < pages.live[g];
+    const int col = (threadIdx.x & 15) * 8;
+#pragma unroll
+    for (int d = col; d < kKvWidth; d += 128)
+      pack[d / 128] = valid ? *reinterpret_cast<const Pack8*>(pages.base[g] + r * stride + 2 * d) : Pack8{};
+  }
+
+  __device__ void Publish(SplitShared& sm) const {
+    const int key = threadIdx.x >> 4, col = (threadIdx.x & 15) * 8;
+    if (!col) sm.valid[key] = valid;
+#pragma unroll
+    for (int d = col; d < kKvWidth; d += 128) *reinterpret_cast<Pack8*>(sm.kv[key] + d) = pack[d / 128];
+  }
+};
+
+template <Hy4KvTier Tier, bool Prefetch = false>
 __global__ void __launch_bounds__(256) Hy4MlaAbsorbedSplitKernel(
     Hy4BatchPlan batch, History history, MatrixRows absorbed, int first_row, float* partial) {
   const int h0 = blockIdx.y * 16, row = first_row + blockIdx.z;
@@ -505,10 +544,22 @@ __global__ void __launch_bounds__(256) Hy4MlaAbsorbedSplitKernel(
     }
   }
   __shared__ SplitShared sm;
+  __shared__ SparsePages pages;
+  SparseStrip strip;
+  if constexpr (Prefetch) {
+    static_assert(Tier == Hy4KvTier::kBf16);
+    pages.Resolve(keys);
+    GemmGroupSync();
+    strip.Fetch(pages, 0, history.paging.kv_row_bytes);
+  }
   float peak = -INFINITY, denom = 0.f;
   Acc acc[4] = {};
   for (int start = blockIdx.x * 16; start < keys.count; start += gridDim.x * 16) {
-    LoadSplitKv<Tier>(sm, keys, start);
+    if constexpr (Prefetch) {
+      strip.Publish(sm);
+      if (start + 16 < keys.count) strip.Fetch(pages, start + 16, history.paging.kv_row_bytes);
+      __builtin_amdgcn_sched_barrier(0);
+    } else LoadSplitKv<Tier>(sm, keys, start);
     GemmGroupSync();
     ScoreSplit(sm, query);
     GemmGroupSync();
@@ -694,10 +745,15 @@ inline void RunSplits(const Hy4Pass& p, int heads, History history, Hy4DeviceVec
   float* partial = Hy4Ptr(p, region);
   const int strip = int(region.bytes / (heads * splits * kPartWidth * sizeof(float)));
   if (!strip) throw std::invalid_argument("Hy4.1: split MLA workspace is too small");
+  auto split = Hy4MlaAbsorbedSplitKernel<Tier>;
+  if constexpr (Tier == Hy4KvTier::kBf16) {
+    // Only a full sparse pass reuses the group table across all key tiles.
+    if (history.groups && splits == 1 && p.batch.rows >= kHy4FlashMinRows)
+      split = Hy4MlaAbsorbedSplitKernel<Tier, true>;
+  }
   for (int first = 0; first < p.batch.rows; first += strip) {
     const int n = std::min(strip, p.batch.rows - first);
-    Hy4MlaAbsorbedSplitKernel<Tier><<<dim3(splits, groups, n), 256, 0, p.stream>>>(
-        p.batch, history, absorbed, first, partial);
+    split<<<dim3(splits, groups, n), 256, 0, p.stream>>>(p.batch, history, absorbed, first, partial);
     HIP_OK(hipGetLastError());
     Hy4MlaAbsorbedMergeKernel<<<dim3(heads, n), 256, 0, p.stream>>>(sinks, partial, splits, absorbed, first);
     HIP_OK(hipGetLastError());
