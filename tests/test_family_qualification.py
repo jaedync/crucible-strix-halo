@@ -359,6 +359,19 @@ class FamilyQualification(unittest.TestCase):
             if family == "inkling2":
                 self.assertEqual(argv[2], "--gpu")
 
+    def test_preemption_during_startup_is_terminal_even_if_stop_fails(self):
+        from tools.qualification.runtime import Run
+        args = self.suite.options(["--batteries", "guards_protocol", "--mode", "quick"])
+        row = self.suite.template(args, "qwen4", {})
+        run = Run(args, "qwen4", {"checkpoint": self.root}, self.root, row, lambda: None)
+        with patch("subprocess.Popen") as spawn, patch.object(run, "ready", side_effect=KeyboardInterrupt):
+            spawn.return_value.poll.return_value = None
+            spawn.return_value.wait.return_value = -signal.SIGTERM
+            with self.assertRaises(KeyboardInterrupt):
+                self.suite.exercise(run)
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(row["active_check"], "native server")
+
     def test_stream_keepalives_do_not_extend_the_deadline(self):
         from tools.qualification.wire import bounded
         with patch("tools.qualification.wire.time.monotonic", side_effect=[0.1, 1.1]):

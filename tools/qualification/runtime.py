@@ -61,6 +61,10 @@ def stop(proc):
         proc.kill()
         proc.wait()
         raise TimeoutError("The server did not stop after SIGTERM")
+    except KeyboardInterrupt:
+        proc.kill()
+        proc.wait()
+        raise
     require(status == 0, f"Server stop returned {status}")
 
 
@@ -209,9 +213,16 @@ class Run:
                 self.identify(name, health, streams, exact, guard, vision)
                 yield self.client
             finally:
+                primary = sys.exception()
                 if proc.poll() is None:
-                    stop(proc)
-                elif sys.exc_info()[0] is None:
+                    try:
+                        stop(proc)
+                    except (ValueError, OSError, subprocess.SubprocessError) as cleanup:
+                        # Lease preemption must not become a recoverable battery failure.
+                        if primary is None:
+                            raise
+                        primary.add_note(sanitize_text(f"Server cleanup: {cleanup}"))
+                elif primary is None:
                     raise ValueError(f"Server stopped: {self.tail(self.log)}")
 
     def disk_bytes(self):
