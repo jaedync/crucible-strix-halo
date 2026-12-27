@@ -166,6 +166,22 @@ impl<'a> GifFile<'a> {
         })
     }
 
+    pub(super) fn has_second_frame(&self) -> bool {
+        // Skip compressed data and extensions by block length. A comma inside the payload is not a frame.
+        let mut fp = Reader::new(self.raw);
+        fp.seek(self.offset);
+        loop {
+            while data(&mut fp).is_some() {}
+            match fp.read(1) {
+                b"!" => {
+                    fp.read(1);
+                }
+                b"," => return true,
+                _ => return false,
+            }
+        }
+    }
+
     /// ImageFile.load of the first frame with GifImageFile.load_prepare.
     pub fn load(self) -> Res<Loaded> {
         let mut im = match self.transparency {

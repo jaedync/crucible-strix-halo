@@ -440,11 +440,30 @@ pub struct PngFile<'a> {
     fp: Reader<'a>,
     png: PngStream,
     prepare_idat: i64,
-    is_animated: bool,
+    pub(super) is_animated: bool,
     palette: Option<Vec<u8>>,
 }
 
 impl<'a> PngFile<'a> {
+    pub(super) fn orientation(&self) -> super::orientation::Orientation {
+        // Image.open stops at the first IDAT. eXIf can also follow it. Skip data without decoding
+        // so that the caller can enforce the patch budget before allocating a pixel buffer.
+        let mut fp = self.fp.clone();
+        fp.seek(8);
+        let mut chunks = PngStream::new();
+        while let Ok(chunk) = chunks.read(&mut fp) {
+            if &chunk.cid == b"IEND" {
+                break;
+            }
+            let data = fp.read(chunk.length as usize);
+            if &chunk.cid == b"eXIf" {
+                return super::orientation::Orientation::read(data).unwrap_or_default();
+            }
+            fp.read(4); // CRC
+        }
+        Default::default()
+    }
+
     pub fn open(raw: &'a [u8], max_image_pixels: u64) -> Res<PngFile<'a>> {
         let mut fp = Reader::new(raw);
         if !accept(fp.read(8)) {

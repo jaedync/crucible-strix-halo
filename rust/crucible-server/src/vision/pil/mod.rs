@@ -13,6 +13,7 @@ pub mod convert;
 mod ffi;
 pub mod gif;
 pub mod jpeg;
+mod orientation;
 pub mod png;
 pub mod resample;
 pub mod unpack;
@@ -239,6 +240,16 @@ enum Loader<'a> {
 }
 
 impl Opened<'_> {
+    pub(super) fn is_animated(&self, raw: &[u8]) -> bool {
+        match &self.loader {
+            Loader::Png(file) => file.is_animated,
+            Loader::Gif(file) => file.has_second_frame(),
+            // In an extended WebP header bit 1 of the VP8X flags denotes animation.
+            Loader::Webp(_) => raw.get(12..16) == Some(b"VP8X") && raw.get(20).is_some_and(|flags| flags & 2 != 0),
+            Loader::Jpeg(_) | Loader::Bmp(_) => false,
+        }
+    }
+
     /// image.load()
     pub fn load(self) -> Res<Loaded> {
         match self.loader {

@@ -1,4 +1,4 @@
-//! Image.resize(size, Image.BICUBIC) of an RGB image: Pillow's Resample.c (8 bits per channel) and the
+//! Bicubic and Lanczos resize of an RGB image: Pillow's Resample.c (8 bits per channel) and the
 //! tall-image rule of Image.resize in Image.py.
 use super::{Im, Mode, Res};
 
@@ -16,7 +16,26 @@ fn bicubic_filter(x: f64) -> f64 {
     0.0
 }
 
-const BICUBIC_SUPPORT: f64 = 2.0;
+#[derive(Clone, Copy)]
+struct Filter {
+    radius: f64,
+    weight: fn(f64) -> f64,
+}
+
+fn lanczos_filter(x: f64) -> f64 {
+    fn sinc(t: f64) -> f64 {
+        if t == 0.0 {
+            return 1.0;
+        }
+        let t = t * std::f64::consts::PI;
+        t.sin() / t
+    }
+    if (-3.0..3.0).contains(&x) {
+        sinc(x) * sinc(x / 3.0)
+    } else {
+        0.0
+    }
+}
 
 /// clip8 of Resample.c: the lookup table maps (value >> PRECISION_BITS) in [-640, 639] to [0, 255].
 fn clip8(v: i32) -> u8 {
@@ -24,15 +43,24 @@ fn clip8(v: i32) -> u8 {
 }
 
 /// precompute_coeffs: (ksize, bounds [xmin, xmax] per output pixel, fixed-point coefficients).
-fn precompute_coeffs(in_size: usize, in0: f32, in1: f32, out_size: usize) -> (usize, Vec<i64>, Vec<i32>) {
+fn precompute_coeffs(
+    in_size: usize,
+    in0: f32,
+    in1: f32,
+    out_size: usize,
+    filter: Filter,
+) -> (usize, Vec<i64>, Vec<i32>) {
     let mut filterscale = f64::from(in1 - in0) / out_size as f64;
     let scale = filterscale;
     if filterscale < 1.0 {
         filterscale = 1.0;
     }
-    let support = BICUBIC_SUPPORT * filterscale;
+    let support = filter.radius * filterscale;
     let ksize = support.ceil() as usize * 2 + 1;
-    let mut kk = vec![0f64; out_size * ksize];
+    // Reuse a single column of floats. Very thin source images can need many taps per output pixel.
+    let mut k = vec![0f64; ksize];
+    let mut fixed = vec![0i32; out_size * ksize];
+    let scale_bits = f64::from(1u32 << PRECISION_BITS);
     let mut bounds = vec![0i64; out_size * 2];
     let inv_filterscale = 1.0 / filterscale;
     for xx in 0..out_size {
@@ -47,39 +75,31 @@ fn precompute_coeffs(in_size: usize, in0: f32, in1: f32, out_size: usize) -> (us
             xmax = in_size as i64;
         }
         xmax -= xmin;
-        let k = &mut kk[xx * ksize..(xx + 1) * ksize];
         for (x, value) in k.iter_mut().enumerate().take(xmax.max(0) as usize) {
-            let w = bicubic_filter(((x as i64 + xmin) as f64 - center + 0.5) * inv_filterscale);
+            let w = (filter.weight)(((x as i64 + xmin) as f64 - center + 0.5) * inv_filterscale);
             *value = w;
             ww += w;
         }
-        if ww != 0.0 {
-            for value in k.iter_mut().take(xmax.max(0) as usize) {
-                *value /= ww;
-            }
+        for (i, &value) in k.iter().take(xmax.max(0) as usize).enumerate() {
+            let v = if ww != 0.0 { value / ww } else { value };
+            fixed[xx * ksize + i] = (v * scale_bits).round() as i32;
         }
         bounds[xx * 2] = xmin;
         bounds[xx * 2 + 1] = xmax;
     }
-    // normalize_coeffs_8bpc
-    let scale_bits = f64::from(1u32 << PRECISION_BITS);
-    let fixed = kk
-        .iter()
-        .map(|&v| if v < 0.0 { (-0.5 + v * scale_bits) as i32 } else { (0.5 + v * scale_bits) as i32 })
-        .collect();
     (ksize, bounds, fixed)
 }
 
-/// ImagingResample(imIn, xsize, ysize, BICUBIC, box) for a four-byte image (RGB: three bands).
-fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4]) -> Res<Im> {
+/// ImagingResample(imIn, xsize, ysize, filter, box) for a four-byte image (RGB: three bands).
+fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter) -> Res<Im> {
     let need_horizontal = xsize != im.xsize || bx[0] != 0.0 || bx[2] != xsize as f32;
     let need_vertical = ysize != im.ysize || bx[1] != 0.0 || bx[3] != ysize as f32;
-    let (ksize_vert, mut bounds_vert, kk_vert) = precompute_coeffs(im.ysize, bx[1], bx[3], ysize);
+    let (ksize_vert, mut bounds_vert, kk_vert) = precompute_coeffs(im.ysize, bx[1], bx[3], ysize, filter);
     let ybox_first = bounds_vert[0];
     let ybox_last = bounds_vert[ysize * 2 - 2] + bounds_vert[ysize * 2 - 1];
     let mut current: Option<Im> = None;
     if need_horizontal {
-        let (ksize_horiz, bounds_horiz, kk_horiz) = precompute_coeffs(im.xsize, bx[0], bx[2], xsize);
+        let (ksize_horiz, bounds_horiz, kk_horiz) = precompute_coeffs(im.xsize, bx[0], bx[2], xsize, filter);
         for i in 0..ysize {
             bounds_vert[i * 2] -= ybox_first;
         }
@@ -131,14 +151,22 @@ fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4]) -> Res<Im> {
 
 /// image.resize((width, height), Image.BICUBIC) of an RGB image.
 pub fn resize_bicubic(im: &Im, width: usize, height: usize) -> Res<Im> {
+    resize(im, width, height, Filter { radius: 2.0, weight: bicubic_filter })
+}
+
+pub fn resize_lanczos(im: &Im, width: usize, height: usize) -> Res<Im> {
+    resize(im, width, height, Filter { radius: 3.0, weight: lanczos_filter })
+}
+
+fn resize(im: &Im, width: usize, height: usize, filter: Filter) -> Res<Im> {
     debug_assert_eq!(im.mode, Mode::Rgb);
     if (im.xsize, im.ysize) == (width, height) {
         return Ok(im.clone());
     }
     let (w0, h0) = (im.xsize, im.ysize);
     if h0 > w0 * 100 && height < h0 {
-        let first = resample(im, w0, height, [0.0, 0.0, w0 as f32, h0 as f32])?;
-        return resample(&first, width, height, [0.0, 0.0, w0 as f32, height as f32]);
+        let first = resample(im, w0, height, [0.0, 0.0, w0 as f32, h0 as f32], filter)?;
+        return resample(&first, width, height, [0.0, 0.0, w0 as f32, height as f32], filter);
     }
-    resample(im, width, height, [0.0, 0.0, w0 as f32, h0 as f32])
+    resample(im, width, height, [0.0, 0.0, w0 as f32, h0 as f32], filter)
 }

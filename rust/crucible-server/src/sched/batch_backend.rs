@@ -348,7 +348,38 @@ pub struct ReadyCheck {
     pub stage_job: bool,
 }
 
+impl BatchOptions {
+    fn confirm_vision(&self, config: &mut EngineConfig, ready: &Value) -> SchedResult<()> {
+        let enabled = self.engine_options.windows(2).rev().find(|args| args[0] == "--vision");
+        if enabled.is_none_or(|args| args[1] != "1") {
+            return Ok(());
+        }
+        // Older Muse plugins can accept a flag without providing the image path.
+        let policy = super::family_policy::SchedFamilyPolicy::from_checkpoint(Path::new(&self.checkpoint));
+        if policy.family.caps().vision_template == crate::cli::family::VisionTemplate::MuseGlimmer {
+            if !matches!(ready.get("has_vision"), Some(Value::Bool(true))) {
+                return Err(SchedError::protocol("Muse-Glimmer --vision requires has_vision: true in the ready event."));
+            }
+            config.vision_confirmed = true;
+        }
+        Ok(())
+    }
+}
+
 impl ReadyCheck {
+    fn for_plan(options: &BatchOptions, plan: &Plan) -> Self {
+        Self {
+            streams: options.streams,
+            requested_prefill: options.prefill,
+            expected_contexts: plan.expected_contexts.clone(),
+            short_streams: options.short_streams,
+            short_ctx: options.short_ctx,
+            requested_layout: (options.streams, options.context, options.conversation_cache_mib),
+            requested_state_dir: options.state_dir.clone(),
+            ..Self::default()
+        }
+    }
+
     /// server/batch_backend.py: _take_fit. The engine's memory fit: its slot count and --ctx.
     fn take_fit(&mut self, config: &mut EngineConfig, ready: &Value) -> SchedResult<()> {
         let fit = memory_fit::parse_fit(
@@ -603,21 +634,13 @@ impl BatchedEngineBackend {
             }
         };
         let closer = Arc::new(Closer { shared: shared.clone(), link: link.clone(), worker: Mutex::new(None) });
-        let mut check = ReadyCheck {
-            streams: options.streams,
-            requested_prefill: options.prefill,
-            expected_contexts: plan.expected_contexts.clone(),
-            short_streams: options.short_streams,
-            short_ctx: options.short_ctx,
-            requested_layout: (options.streams, options.context, options.conversation_cache_mib),
-            requested_state_dir: options.state_dir.clone(),
-            ..ReadyCheck::default()
-        };
+        let mut check = ReadyCheck::for_plan(&options, &plan);
         let ready = shared
             .next_event(link.as_ref())
             .and_then(|ready| {
                 let mut config = shared.config_mut();
                 check.validate(&mut config, &ready)?;
+                options.confirm_vision(&mut config, &ready)?;
                 if shared.pd.is_some() {
                     super::pd::validate_model(&config)?;
                 }

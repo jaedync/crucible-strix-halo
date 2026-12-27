@@ -102,7 +102,9 @@ impl PixelFiles for crate::vision::pixel_files::PixelFiles {
         self.path_strings()
     }
     fn remove(&self) {
-        let _ = crate::vision::pixel_files::PixelFiles::remove(self);
+        if let Err(error) = crate::vision::pixel_files::PixelFiles::remove(self) {
+            eprintln!("crucible: failed to remove staged pixels: {error}");
+        }
     }
     fn share(&self) -> Option<Box<dyn PixelFiles>> {
         Some(Box::new(crate::vision::pixel_files::PixelFiles::share(self)))

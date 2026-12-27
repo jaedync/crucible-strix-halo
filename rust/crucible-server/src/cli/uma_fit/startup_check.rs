@@ -67,7 +67,7 @@ pub(in crate::cli) fn kv_floor_delta(fp: &CheckpointFootprint, ctx: i64, segment
     0
 }
 
-/// Shared UMA fit check for vision-enabled startup on Qwen4, Flash-Next, GLM-5.3-Flash, and DeepSeek-V4.1-Flash.
+/// Shared UMA fit check for vision-enabled startup.
 pub(in crate::cli) fn check_serve_vision_uma(req: &ServeVisionCheck<'_>) -> VisionUmaOutcome {
     check_serve_uma(req, true)
 }
@@ -185,7 +185,7 @@ impl StartupLayout<'_> {
         let reserve_bytes = (self.reserve_mib().max(0) as u64).saturating_mul(BYTES_PER_MIB);
         let plan = crate::cli::muse_fit::Layout {
             full: (self.full, req.ctx), short: (self.short, req.short_ctx), cache_mib: req.cache_mib,
-            prefill_rows: self.moe.prefill.unwrap_or(0), draft: self.moe.muse_draft(),
+            prefill_rows: self.moe.prefill.unwrap_or(0), draft: self.moe.muse_draft(), vision: self.vision,
             exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1"),
         };
         match plan.fits(budget, self.fp.weights_bytes, reserve_bytes, cfg) {

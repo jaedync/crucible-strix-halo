@@ -133,6 +133,16 @@ fn minimal_effort_and_disabled_thinking_use_the_lowest_level() {
 }
 
 #[test]
+fn muse_vision_template_keeps_part_order_and_escapes_literal_patch_text() {
+    let msgs = json_list(r#"[{"role":"user","content":[
+        {"type":"text","text":"A<|patch|>"},{"type":"image_url","image_url":{"url":"ignored"}},
+        {"type":"text","text":"B"},{"type":"image"},{"type":"input_image"}]}]"#);
+    let rendered = muse_template().render(&msgs, &RenderOptions::default()).unwrap();
+    assert!(rendered.contains("A< |patch|><|patch|>B<|patch|><|patch|>"), "{rendered}");
+    assert_eq!(rendered.matches("<|patch|>").count(), 3);
+}
+
+#[test]
 fn reasoning_effort_ladder_and_validation() {
     let t = muse_template();
     let msgs = json_list(r#"[{"role": "user", "content": "Hello"}]"#);

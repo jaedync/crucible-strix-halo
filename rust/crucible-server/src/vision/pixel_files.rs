@@ -74,13 +74,25 @@ impl PixelFiles {
         if self.removed.swap(true, Ordering::SeqCst) || self.owners.fetch_sub(1, Ordering::SeqCst) > 1 {
             return Ok(());
         }
+        // A failure on one file must not leave the other images in the staging directory.
+        let mut first = None;
         for path in &self.paths {
-            match fs::remove_file(path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+            if let Err(error) = fs::remove_file(path) {
+                if error.kind() != io::ErrorKind::NotFound && first.is_none() {
+                    first = Some(error);
+                }
             }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for PixelFiles {
+    fn drop(&mut self) {
+        // Jobs can leave the queue before the normal terminal event. remove() is idempotent per owner.
+        if let Err(error) = self.remove() {
+            eprintln!("crucible: failed to remove staged pixels: {error}");
+        }
     }
 }
 
@@ -241,7 +253,7 @@ impl PixelStore {
             return Ok(directory.clone());
         }
         remove_stale(root);
-        let directory = mkdtemp(root, &format!("{PREFIX}{}-", std::process::id()))?;
+        let directory = mkdtemp(&std::path::absolute(root)?, &format!("{PREFIX}{}-", std::process::id()))?;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         state.directories.insert(root.to_path_buf(), directory.clone());
         Ok(directory)

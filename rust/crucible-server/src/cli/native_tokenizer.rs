@@ -11,7 +11,7 @@ use crate::error::{ApiError, Fail, Res};
 use crate::request::{CacheBreakpoint, Request};
 use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
-use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, GLM5NEXT_VISION, HY4_VISION, NEMOCHONK_VISION, QWEN_VISION};
+use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, NEMOCHONK_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
 use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::{inkling2, muse_glimmer, nemochonk};
@@ -417,13 +417,7 @@ impl NativeTokenizer {
             } else {
                 QWEN4_IM_START
             },
-            vision: if hy4 {
-                HY4_VISION
-            } else if glm5next {
-                GLM5NEXT_VISION
-            } else {
-                QWEN_VISION
-            },
+            vision: super::family::VisionTemplate::from_name(family).vision_family(),
             think_close: OnceLock::new(),
             end_of_turn_cache: Mutex::new(HashMap::new()),
             prefix_marks_state: PrefixMarks::new(),
@@ -928,11 +922,7 @@ impl NativeTokenizer {
 }
 
 fn count_image_placeholders(ids: &[i64], vision: &VisionFamily) -> usize {
-    if vision.pad == NEMOCHONK_VISION.pad {
-        let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
-        return ids.iter().filter(|&&id| id == img_id).count();
-    }
-    if vision.start == vision.pad && vision.end == vision.pad {
+    if vision.bare_placeholder() {
         return ids.iter().filter(|&&id| id == vision.pad).count();
     }
     (1..ids.len().saturating_sub(1))
@@ -1662,10 +1652,10 @@ fn nemochonk_cache_prefix_tokens(ids: &[i64]) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    mod vision;
+    pub(crate) mod vision;
     mod properties;
     mod forced_close;
 

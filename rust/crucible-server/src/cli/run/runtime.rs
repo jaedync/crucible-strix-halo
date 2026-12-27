@@ -126,14 +126,19 @@ fn build_vision_settings<S: Startup>(
         VisionTemplate::DeepseekV41 => formats::deepseekv41_config(&m.fs(checkpoint))
             .map_or(crate::vision::DEEPSEEKV41_VISION, |c| c.vision_family())
             .max_pixels,
-        VisionTemplate::NemoChonk => crate::vision::NEMOCHONK_VISION.max_pixels,
-        VisionTemplate::Glm5Next => crate::vision::GLM5NEXT_VISION.max_pixels,
+        VisionTemplate::NemoChonk | VisionTemplate::Glm5Next | VisionTemplate::MuseGlimmer => {
+            template.vision_family().max_pixels
+        }
         VisionTemplate::Hy4 => formats::HY4_MAX_PIXELS,
         VisionTemplate::Qwen | VisionTemplate::FlashNext | VisionTemplate::None => formats::QWEN_MAX_PIXELS,
     };
     // The image tokens of one request must fit the context (review F2: no aggregate pixel cap otherwise).
+    let max_tokens = match template {
+        VisionTemplate::MuseGlimmer => ctx.min(crate::vision::MUSE_MAX_PROMPT_PATCHES),
+        _ => ctx,
+    };
     let mut call = Call::new(vec![])
-        .kw("max_image_tokens", A::int(ctx))
+        .kw("max_image_tokens", A::int(max_tokens))
         .kw("max_pixels", A::int(max_pixels.filter(|p| *p != 0).unwrap_or(family_pixels)))
         .kw(
             "max_images",
@@ -166,9 +171,12 @@ pub(super) fn resolve_vision_and_uma_fit<S: Startup>(
     let mut vision_on = match vision_mode {
         options::VisionMode::On => true,
         options::VisionMode::Off => false,
-        options::VisionMode::Auto => formats::has_runnable_vision_tower(&m.fs(&checkpoint)),
+        options::VisionMode::Auto => family.model.caps().vision_template.auto_vision(&m.fs(&checkpoint)),
     };
     if vision_on {
+        if family.model.caps().vision_template == VisionTemplate::MuseGlimmer && mode.serial {
+            return Err(m.error("Muse-Glimmer image input requires batch mode. Use --streams 1 or more."));
+        }
         match m.s.tower_fault(&checkpoint) {
             Ok(Some(fault)) => {
                 if vision_mode == options::VisionMode::On {

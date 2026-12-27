@@ -27,6 +27,14 @@ Serve in the terminal (downloads the checkpoint once on first run):
 ./crucible serve muse-glimmer
 ```
 
+The default mode accepts text. To send still images, start the server with `--vision` and one or more batch streams:
+
+```sh
+./crucible serve muse-glimmer --vision --streams 1
+```
+
+Use OpenAI image parts or Anthropic base64 image blocks. See [Image input](../SERVER.md#image-input) for the request format and limits.
+
 Add `--dflash <drafter_dir>` to enable DFlash2 parallel block-diffusion drafting (`Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` or `meta-models/Muse-Glimmer-1.5-30B-assistant`).
 Add `--dflash-tree` with `--dflash` to enable 31-node tree verification for single-stream or multi-stream serving (`--streams 1` through `8`).
 
@@ -58,7 +66,7 @@ Measured on `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw` with `Honkware/Muse-G
 
 Prompt prefill throughput on Radeon 8060S: `393.5 tok/s` at 2,048 tokens (`5.20 s`) and `330.4 tok/s` at 16,384 tokens (`49.59 s`).
 
-This plugin serves text, reasoning (`reasoning_effort`: `low`, `medium`, `high`, `xhigh`), and ATEM XML tool calling. Vision inputs are refused explicitly because this plugin loads only the language model tensors.
+These measurements cover text requests. The plugin supports reasoning (`reasoning_effort`: `low`, `medium`, `high`, `xhigh`) and ATEM XML tool calls.
 
 ## 3. Client model ID and test request
 

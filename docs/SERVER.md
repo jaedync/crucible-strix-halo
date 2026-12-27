@@ -601,7 +601,7 @@ The template replays assistant `reasoning_content` inside `<think>` for every tu
 The server renders the checkpoint's real chat template.
 It accepts system, user, assistant, and tool messages.
 It also accepts text content blocks, assistant `reasoning_content` (or `reasoning`, its alias), and assistant `tool_calls`.
-When vision is active (enabled by default for multimodal checkpoints), it also accepts image content parts. See [Image input](#image-input).
+When vision is active, it also accepts image content parts. See [Image input](#image-input).
 It rejects video, unsupported sampling controls, and unknown fields. By default (`--lenient-fields on`), it ignores an
 allow-list of fields that cannot change the tokens and refuses all other unknown fields (see `docs/OPENAI_CLIENTS.md`,
 "Lenient request fields"). `--lenient-fields off` (or `CRUCIBLE_LENIENT_FIELDS=0`) refuses every unknown field.
@@ -844,8 +844,17 @@ MTP and lookup can run at all thinking widths. A change of route or sampling set
 
 ## Image input
 
-Vision is enabled by default for multimodal checkpoints that have a runnable vision tower and fit in UMA memory.
-This covers Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano.
+For Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano, the server checks the vision tower at startup.
+It enables image input by default if the tower can run and fits in UMA memory.
+
+Muse-Glimmer starts in text mode by default. Use `--vision --streams 1` or more streams for still images.
+The server requires `has_vision: true` in the engine's `batch-v1` ready event.
+Send OpenAI `image_url` parts to `/v1/chat/completions` or Anthropic base64 `image` blocks to `/v1/messages`.
+The server uses the RGB channels of each image. It discards alpha and applies EXIF orientation before it selects the grid.
+It uses Lanczos to resize the RGB8 image on a 28-pixel grid.
+Each grid cell uses one patch token. The limits are 4,096 patch tokens per image and 16,384 per prompt.
+The full prompt and output must fit the session context.
+
 Text-only checkpoints such as Inkling-2-Mini and Hy4-flash start silently in text-only mode.
 If UMA memory cannot fit the vision tower during automatic startup, the server logs one line and degrades to text-only mode.
 Use `--no-vision` to disable image input and reclaim RAM.
@@ -868,14 +877,14 @@ Send each image as an OpenAI `image_url` part with a base64 `data:` URL:
   next image.
 - The server gives the engine each resized image as a private file (mode 0600) in a private directory
   (mode 0700) under `/dev/shm`. The server deletes the files when the engine has finished with the request.
-  The engine reads only the files of images that it encodes; a cached image is not read.
+  Muse-Glimmer checks each file at open, including files for cached images.
 - The server does not fetch `http` or `https` URLs. Send the pixels in the request.
-- The server resizes each image as Halogen does: both sides become multiples of 32,
+- For Qwen4 and Flash-Next, the server resizes each image as Halogen does: both sides become multiples of 32,
   with at least 256x256 and at most 2560x1440 pixels. `--vision-max-pixels N` (65536 to 4194304) changes the maximum.
-- An image of H x W pixels after the resize uses (H/32) x (W/32) prompt tokens.
+  An image of H x W pixels after the resize uses (H/32) x (W/32) prompt tokens.
   A 1280x800 screenshot uses 1,000 tokens.
-- A bad image gets HTTP 400 with the reason: not base64, not decodable, aspect ratio above 200:1,
-  or above four times the maximum pixel count before the resize.
+- The server returns HTTP 400 for invalid base64, a decode error, or more than four times the pixel limit before resize.
+  Qwen4 and Flash-Next also reject an aspect ratio above 200:1.
 - The conversation cache keys each image by a SHA-256 of its resized pixels.
   Two different images never share a cache entry. A cached image is not encoded again.
 - Text-only requests give the same tokens with vision on or off (`--no-vision`).
@@ -1220,8 +1229,13 @@ The input limit per line follows the context: 8 bytes for each context token + 1
 With `--vision 1`, a request can add `"images"` (at most 256): a list of objects with `offset` (first image token),
 `height`, `width`, `digest` (64 hex characters), and `path` (an absolute path to a regular file of
 height x width x 3 RGB bytes, not a symbolic link). The digest is the SHA-256 of the little-endian `uint32` pair
-(height, width) followed by the pixels. The engine reads a file only when the image needs an encoder pass,
-and it refuses pixels that do not match the digest. The engine never deletes the file; the caller does.
+(height, width) followed by the pixels. The engine refuses pixels that do not match the digest. The caller deletes the file.
+
+Muse-Glimmer checks the file during `open`. Each `<|patch|>` expands to `200080`, then (height/28) x (width/28) copies of `200092`, then `200081`.
+The zero-based `offset` points to the first `200092`. The server adds no row separators.
+The engine reads packed RGB8 in row order and applies normalization.
+
+For Qwen4 and Flash-Next, the engine reads the file only when the image needs an encoder pass.
 In batch mode, a file that fails its check after the open ends only its request: the `prefill` command returns
 `{"event":"error","request_id":...,"slot_generation":...,"error":...,"recoverable":true}`, and the slot is free.
 Each image needs (height/32) x (width/32) image pad tokens (`248056`) at its offset.
