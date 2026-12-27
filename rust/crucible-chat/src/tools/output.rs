@@ -286,6 +286,20 @@ pub struct SentCall {
     pub sent: String,
 }
 
+impl SentCall {
+    pub(super) fn delta(&self, index: usize) -> Value {
+        let mut function = Dict::new();
+        function.insert("name".into(), Value::str(&self.name));
+        function.insert("arguments".into(), Value::str(&self.sent));
+        let mut item = Dict::new();
+        item.insert("index".into(), Value::Int(index as i64));
+        item.insert("id".into(), Value::str(&self.id));
+        item.insert("type".into(), Value::str("function"));
+        item.insert("function".into(), Value::Dict(function));
+        tool_calls_delta(item)
+    }
+}
+
 /// tool_output.ToolOutput and qwen4_format.Qwen4ToolOutput.
 pub struct ToolOutput {
     pub flavor: Flavor,
@@ -611,7 +625,7 @@ impl ToolOutput {
 
     /// True when at least one tool-call delta has already been emitted to the stream.
     pub fn streamed_calls_started(&self) -> bool {
-        self.stream.as_ref().is_some_and(|s| !s.calls.is_empty())
+        self.stream.as_ref().is_some_and(|s| !s.sent_calls().is_empty())
     }
 
     /// The prose content before any tool-call block.
@@ -665,8 +679,8 @@ impl ToolOutput {
 
     /// The calls with their streamed ids, and the deltas that complete them.
     fn streamed(&mut self, calls: Vec<Value>) -> ToolResult<(Vec<Value>, Vec<Value>)> {
-        let sent: Vec<SentCall> = self.stream.as_ref().map(|s| s.calls.clone()).unwrap_or_default();
         let mut deltas = self.take_deltas();
+        let sent = self.stream.as_ref().map(ToolCallStream::sent_calls).unwrap_or_default();
         if sent.len() > calls.len() {
             return Err(malformed("the streamed calls differ from the output.", "stream_mismatch"));
         }

@@ -114,6 +114,7 @@ impl CompletionResponse {
     pub(crate) fn take_over(&mut self, old: Self) {
         self.base = old.base;
         self.sink = old.sink;
+        self.configure_tool_stream();
         self.headers_sent = old.headers_sent;
         // Replaying the kept tokens was silent. The original stream already sent this many characters.
         self.displayed = old.displayed;

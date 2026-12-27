@@ -431,11 +431,19 @@ impl CompletionResponse {
         Ok(())
     }
 
+    fn configure_tool_stream(&mut self) {
+        let Some(names) = self.sink.as_ref().and_then(|sink| sink.buffered_tools()) else { return };
+        if let Some(stream) = self.tools.as_mut().and_then(|tools| tools.stream.as_mut()) {
+            stream.buffer_tools(names);
+        }
+    }
+
     pub fn start(&mut self, wire: &mut Wire) -> Res<()> {
         if !self.request.stream {
             return Ok(());
         }
         self.headers(wire)?;
+        self.configure_tool_stream();
         if self.request.kind == "chat" {
             self.chunk(wire, Value::Dict(dict! {"role" => "assistant", "content" => ""}), None, None, None, false)?;
         }

@@ -186,8 +186,9 @@ impl ToolCallStream {
     /// "</arg_value>".
     fn hy4_value_end(&mut self, raw: &str) -> ToolResult<Option<usize>> {
         if let Some(raw_mode) = self.raw {
-            let Some(tag) = raw[self.scan..].find(ARG_VALUE_END).map(|i| self.scan + i) else { return Ok(None) };
-            self.scan = tag + ARG_VALUE_END.len();
+            if !self.has_new_tag(raw, ARG_VALUE_END) {
+                return Ok(None);
+            }
             return match value_close(raw, 0, raw_mode) {
                 Scan::At(close) => Ok(Some(close)),
                 Scan::Off => Err(ToolError::Stopped), // off the grammar's form: finish decides

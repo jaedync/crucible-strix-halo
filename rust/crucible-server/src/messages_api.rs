@@ -204,7 +204,6 @@ pub struct MessagesSink {
     calls: HashMap<i64, i64>,
     omit_thinking: bool,
     buffered_tools: HashSet<String>,
-    pending_input: Option<String>,
     started: bool,
     reason: Value,
     counts: Value,
@@ -220,7 +219,6 @@ impl MessagesSink {
             calls: HashMap::new(),
             omit_thinking: false,
             buffered_tools: HashSet::new(),
-            pending_input: None,
             started: false,
             reason: Value::Null,
             counts: Value::Dict(Dict::new()),
@@ -261,9 +259,6 @@ impl MessagesSink {
                 // Local reasoning is unsigned. Match the empty signature in the non-streaming reply.
                 self.delta(wire, index, dict! {"type" => "signature_delta", "signature" => ""})?;
             }
-            if let Some(arguments) = self.pending_input.take().filter(|s| !s.is_empty()) {
-                self.delta(wire, index, dict! {"type" => "input_json_delta", "partial_json" => arguments})?;
-            }
             wire.event("content_block_stop", &Value::Dict(dict! {"type" => "content_block_stop", "index" => index}))?;
         }
         Ok(())
@@ -283,6 +278,10 @@ impl MessagesSink {
 }
 
 impl Sink for MessagesSink {
+    fn buffered_tools(&self) -> Option<&HashSet<String>> {
+        (!self.buffered_tools.is_empty()).then_some(&self.buffered_tools)
+    }
+
     fn chunk(&mut self, wire: &mut Wire, body: &Dict, out: &OutView) -> Res<()> {
         self.start(wire, out)?;
         let choice = match body.get("choices") {
@@ -327,11 +326,9 @@ impl Sink for MessagesSink {
             let function = call.get("function").filter(|v| v.truthy()).unwrap_or(&empty);
             if let Some(id) = call.get("id") {
                 let name = function.get("name").cloned().unwrap_or(Value::Null);
-                let buffered = name.as_str().is_some_and(|n| self.buffered_tools.contains(n));
                 let block = dict! {"type" => "tool_use", "id" => id.clone(), "name" => name, "input" => Dict::new(),
                 "caller" => dict! {"type" => "direct"}};
                 let index = self.open_block(wire, BlockKind::ToolUse, block)?;
-                self.pending_input = buffered.then(String::new);
                 self.calls.insert(call_index, index);
             }
             if let Some(arguments) = function.get("arguments").filter(|v| v.truthy()) {
@@ -341,17 +338,7 @@ impl Sink for MessagesSink {
                             ApiError::status("The server received arguments for a closed tool call.", 500).into()
                         );
                     }
-                    if let Some(input) = &mut self.pending_input {
-                        input.push_str(
-                            arguments.as_str().ok_or_else(|| Fail::unexpected("TypeError", "tool arguments"))?,
-                        );
-                    } else {
-                        self.delta(
-                            wire,
-                            index,
-                            dict! {"type" => "input_json_delta", "partial_json" => arguments.clone()},
-                        )?;
-                    }
+                    self.delta(wire, index, dict! {"type" => "input_json_delta", "partial_json" => arguments.clone()})?;
                 }
             }
         }
@@ -763,30 +750,8 @@ mod tests {
         }
         let bad = base(r#", "tools":[{"name":"one","eager_input_streaming":1}]"#);
         assert_eq!(refused(&bad).param.as_deref(), Some("tools"));
-        let (mut wire, written) = wire();
-        let mut sink = adapter().sink(&Request::new("chat", "m", 16, 0), &raw);
-        let out = view(2, None);
-        for (index, name) in ["one", "two"].into_iter().enumerate() {
-            for args in ["{", "}"] {
-                let mut function = dict! {"arguments" => args};
-                let mut call = dict! {"index" => index};
-                if args == "{" {
-                    function.insert("name".into(), Value::str(name));
-                    call.insert("id".into(), Value::str(name));
-                }
-                call.insert("function".into(), Value::Dict(function));
-                let delta = dict! {"tool_calls" => vec![Value::Dict(call)]};
-                let body = dict! {"choices" => vec![Value::Dict(dict! {"delta" => delta})]};
-                sink.chunk(&mut wire, &body, &out).unwrap();
-                if index == 0 && args == "{" {
-                    assert!(!text(&written).contains("input_json_delta"));
-                }
-            }
-        }
-        sink.done(&mut wire, &out).unwrap();
-        let ev = events(&written);
-        let fragments: Vec<_> = ev.iter().filter_map(|(_, d)| d.get("delta")?.get("partial_json")?.as_str()).collect();
-        assert_eq!(fragments, ["{}", "{", "}"]);
+        let sink = adapter().sink(&Request::new("chat", "m", 16, 0), &raw);
+        assert_eq!(sink.buffered_tools(), Some(&HashSet::from(["one".to_owned()])));
     }
 
     #[test]

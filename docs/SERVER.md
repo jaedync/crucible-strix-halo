@@ -967,6 +967,8 @@ no tool is strict. This call syntax needs no setting:
 
 The joined argument text of a valid call is byte-equal to the non-streamed `arguments`.
 Use `--stream-tool-calls off` to send all calls when the output ends.
+On `/v1/messages`, set `eager_input_streaming: false` on a tool to hold its `tool_use` block until the call closes.
+The server sends its input in one `input_json_delta`. Other tools can still stream their inputs.
 
 Without a grammar, the server also reads these call forms, which other models and quantized checkpoints write:
 
@@ -1136,7 +1138,8 @@ otherwise run to `max_tokens`.
 - It acts on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with and without `stream`. It covers each call
   that waits for its end: a reply without `stream`, `--stream-tool-calls off`, a call without a grammar, and a native
   JSON call. In a live stream with a grammar, it covers each argument that goes out when it closes: a list or an
-  object, and each GLM-5.3 and DeepSeek V4.1 argument.
+  object, and each GLM-5.3 and DeepSeek V4.1 argument. On `/v1/messages` it also covers calls to tools with
+  `eager_input_streaming: false`, even with `--stream-tool-calls on`.
 - It does not act on thinking, on answer text, or on a string argument that goes out as the model writes it. A
   DeepSeek V4.1 block that ordinary tokens spell is text until the reply ends, so the guard leaves it alone.
 - It triggers on an exact cycle of 1 to 256 tokens with 16 or more copies in a row. The copies must take 2,048 or more

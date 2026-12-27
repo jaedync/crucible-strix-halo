@@ -56,6 +56,10 @@ struct Aggregate {
 }
 
 impl Sink for Aggregate {
+    fn buffered_tools(&self) -> Option<&std::collections::HashSet<String>> {
+        self.adapter.as_ref()?.buffered_tools()
+    }
+
     fn chunk(&mut self, wire: &mut Wire, body: &Dict, out: &OutView) -> Res<()> {
         let mut packet;
         let data = if body.contains_key("usage") {
