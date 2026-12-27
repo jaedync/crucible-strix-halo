@@ -45,6 +45,9 @@ MODELS = {
     "flashnext": "qwen3.8-flash-next",
     "glm5next": "glm-5.3-flash",
     "deepseekv41": "deepseek-v4.1-flash",
+    "inkling2": "inkling2-mini",
+    "muse_glimmer": "muse-glimmer-1.5-30b",
+    "hy4flash": "Hy4.1-flash",
 }
 LENGTHS = (30720, 122880, 262144, 4096)
 PAGE_TOKENS = 64
@@ -474,7 +477,7 @@ def main(argv=None):
         return status
     except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             threading.BrokenBarrierError, subprocess.CalledProcessError) as exc:
-        print(f"Canary failed: {exc}", file=sys.stderr)
+        print(f"Canary failed: {sanitize_text(str(exc))}", file=sys.stderr)
         return 2
 
 

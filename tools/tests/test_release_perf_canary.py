@@ -257,7 +257,7 @@ def test_paired_inputs_and_noisy_rates(capsys):
 def test_model_matrix():
     ports = [arg for i, name in enumerate(canary.MODELS) for arg in ("--port", f"{name}={9000+i}")]
     args = canary.parse(["--hardware", "test", "--models", "all", *ports])
-    assert len(args.models) == 5 and args.runs == 3 and tuple(args.lengths) == (30720, 122880)
+    assert len(args.models) == 8 and args.runs == 3 and tuple(args.lengths) == (30720, 122880)
     with pytest.raises(SystemExit):
         canary.parse(["--hardware", "test", "--models", "all", *ports[:-2]])
 
