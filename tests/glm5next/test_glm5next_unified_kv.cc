@@ -1104,7 +1104,6 @@ static void TestRound1AuditRegressions() {
     mgr.FlushSpills();
     CHECK(mgr.Pool().AllocatedSegments() == 1u);
     CHECK(mgr.KdaStoreSizeForTest() == 0u);
-    CHECK(mgr.KdaLruSizeForTest() == 0u);  // L9 check!
 
     size_t kvp_files = 0;
     size_t gdp_files = 0;
@@ -1280,8 +1279,7 @@ static void TestRound1AuditRegressions() {
       mgr.CanonicalizeCompletedBlocks(0, uint64_t(10 + round), 1);
       mgr.CaptureCheckpoint(0, uint64_t(10 + round), kLocalTenant, std::span<const int>(prompt).first(64), {}, false);
       mgr.ReleaseSequence(0, uint64_t(10 + round), true);
-      CHECK(mgr.KdaLruSizeForTest() == mgr.KdaStoreSizeForTest());
-      CHECK(mgr.KdaLruSizeForTest() <= 2u);
+      CHECK(mgr.KdaStoreSizeForTest() <= 2u);
     }
   }
 }
@@ -1697,6 +1695,7 @@ static void TestSpillRestart() {
     CHECK(hit.admitted && hit.matched_tokens == expected);
     CHECK(restart.SpillStore()->PagesReloadedTotal() == expected / 64);
     if (expected == 192) CHECK(storage.slot_kda[0][0] == 192);
+    CHECK(!expected || spill_test::RanksGridAt(restart.Checkpoints(), expected));
     restart.ReleaseSequence(0, 3, false);
   }
   fs::remove_all(dir);
@@ -1907,13 +1906,14 @@ static void TestSharedPrefixCheckpointSurvivesBurst() {
     const auto hit = mgr.OpenSequence(1, 100 + i, 100 + i, kLocalTenant, prompt, {}, 1, "auto", true);
     CHECK(hit.admitted && hit.matched_tokens == 128);
     mgr.ReleaseSequence(1, 100 + i, true);
-    CacheTurn(mgr, 200 + i, Tokens(64, 1000 + int(i) * 50));
-    CHECK(mgr.KdaStoreSizeForTest() == mgr.KdaLruSizeForTest() && mgr.KdaStoreSizeForTest() <= 4);
+    CacheTurn(mgr, 200 + i, Tokens(128, 1000 + int(i) * 50));
+    CHECK(mgr.KdaStoreSizeForTest() <= 4);
   }
   // Peek is a query, not a use: the fourth checkpoint after the last hit (the burst stored the first) evicts the prefix.
+  // All of them save 128 tokens, so the least recently used one leaves.
   for (uint64_t i = 0; i < 3; ++i) {
     CHECK(mgr.PeekMatchTokens(kLocalTenant, prompt, {}) == 128);
-    CacheTurn(mgr, 300 + i, Tokens(64, 3000 + int(i) * 50));
+    CacheTurn(mgr, 300 + i, Tokens(128, 3000 + int(i) * 50));
   }
   CHECK(mgr.PeekMatchTokens(kLocalTenant, prompt, {}) == 0);
 }

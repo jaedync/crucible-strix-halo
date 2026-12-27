@@ -475,9 +475,39 @@ static void TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill() {
     CHECK(storage.PageBuf(p[0])[0] == 0x5A);
     CHECK(storage.PageBuf(p[1])[storage.geom.page_payload_bytes - 1] == 0x6B);
     CHECK(storage.slot_ckpt[0][0] == 0x77);
+    CHECK(spill_test::RanksGridAt(mgr.Checkpoints(), 128));
     mgr.ReleaseSequence(0, 9, false);
   }
   fs::remove_all(spill_dir);
+}
+
+// With the smallest budget, the store holds 4 grid checkpoints or 2 tails. A second capture of a tail adds no bytes, so the
+// grid checkpoints stay.
+static void TestSecondCaptureOfTailEvictsNothing() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 32, 1, 1, 4);
+  auto opts = Opts(32, 1, 1, 1, /*mtp=*/true);
+  opts.cache_budget_bytes = 1;
+  Dsv41PagedKvManager mgr(tiny, storage, opts);
+  uint64_t seq = 0;
+  const auto turn = [&](const std::vector<int>& ids) {
+    ++seq;
+    const auto open = mgr.OpenSequence(0, seq, seq, kLocalTenant, "", ids, kNoImages, true, "auto", true);
+    CHECK(open.admitted);
+    mgr.MarkWrittenTokens(seq, ids.size());
+    mgr.CanonicalizeCompletedBlocks(0, seq, ids.size() / 64);
+    CHECK(mgr.CaptureCheckpoint(0, seq, open.effective_tenant, ids, kNoImages, Coherent(ids.size(), true), false));
+    mgr.ReleaseSequence(0, seq, true);
+  };
+  const auto tail = Seq(1 + 64 * 8, 9);  // saves more than the others, so it stays
+  turn(tail);
+  for (int i = 1; i <= 4; ++i) turn(std::vector<int>(64, 20 + i));
+  const auto& store = mgr.Checkpoints();
+  const size_t grids = store.GridCount();
+  CHECK(store.OffGridCount() == 1 && store.TotalBytes() > 2 * store.OffGridBytes());
+  turn(tail);
+  CHECK(mgr.Pool().Stats().cold_evictions == 0);
+  CHECK(store.GridCount() == grids && store.OffGridCount() == 1);
 }
 
 static void TestOffGridCheckpointPartialTailAndMtp() {
@@ -3259,6 +3289,7 @@ int main() {
   TestTinyGeometryAndValidation();
   TestDynamicExpandOomRollbackAndShrinkRelocation();
   TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill();
+  TestSecondCaptureOfTailEvictsNothing();
   TestOffGridCheckpointPartialTailAndMtp();
   TestLifoPauseSingleSessionCeilingAndStatusJson();
   TestDecodeHotPathAndOverflowPromotion();

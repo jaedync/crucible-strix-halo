@@ -122,6 +122,9 @@ struct Glm5NextOffGridCheckpoint {
   std::vector<uint8_t> kda_bytes;
   std::vector<uint8_t> tail_bytes;
   size_t charge = 0;
+  CheckpointRecord record{};
+  size_t TokenCount() const noexcept { return ids.size(); }
+  std::span<const int> Suffix() const noexcept { return std::span(ids).last(ids.size() % kKvPageTokens); }
 };
 
 class Glm5NextPagedKvPolicy : public PagedStoragePolicy<Glm5NextPagedStorage> {
@@ -166,7 +169,6 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
 
   const crucible::glm5next::Glm5NextPagedKvGeometry& Geom() const noexcept { return geom_; }
   size_t KdaStoreSizeForTest() const noexcept { return checkpoints_.GridCount(); }
-  size_t KdaLruSizeForTest() const noexcept { return checkpoints_.GridLruSize(); }
   size_t OffGridCheckpointCountForTest() const noexcept { return checkpoints_.OffGridCount(); }
   size_t HostCheckpointBytesForTest() const noexcept { return checkpoints_.TotalBytes(); }
 
@@ -344,7 +346,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
     const uint64_t id = checkpoints_.NextGridId();
     if (!pool_.AttachGdpCheckpoint(seq_id, block, id, geom_.kda_checkpoint_bytes)) return;
     if (existing) checkpoints_.EraseGrid(existing->checkpoint_id);
-    checkpoints_.StoreGrid(id, std::move(kda));
+    checkpoints_.StoreGrid(id, std::move(kda), pool_.SequenceBlockNode(seq_id, block), (block + 1) * kKvPageTokens);
   }
 
   void CaptureOffGridCheckpoint(int slot_idx, uint64_t seq_id, const StateTenant& tenant, std::span<const int> ids,
@@ -374,12 +376,12 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
       if (refresh) extract(*same);
       return;
     }
-    checkpoints_.EvictFor(charge, std::max<size_t>(checkpoints_.CacheBudgetBytes(), 2 * charge),
-                          /*prefer_evict_off_grid=*/false);
+    auto key = last_full_key();
+    checkpoints_.EvictForOffGrid(charge, key, ids);
     OffGridEntry entry{.tenant = tenant,
                        .ids = {ids.begin(), ids.end()},
                        .images = std::move(images),
-                       .last_full_key = last_full_key(),
+                       .last_full_key = std::move(key),
                        .kda_bytes = {},
                        .tail_bytes = {},
                        .charge = charge};
@@ -422,7 +424,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
           it->last_full_key->prefix_block_hash != plan.matched_hashes[pages - 1]) continue;
       best = {.tokens = n, .off_grid = it, .grid_id = 0};
     }
-    // Host state has its own LRU. A page can still be resident after its checkpoint left RAM.
+    // Host state has its own budget. A page can still be resident after its checkpoint left RAM.
     for (size_t b = full_pages; b-- > 0;) {
       const size_t n = (b + 1) * kKvPageTokens;
       if (n <= best.tokens) break;
@@ -438,7 +440,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
       if (!SpillStore()->TryReloadGdpCheckpoint(key, bytes, geom_.kda_checkpoint_bytes)) continue;
       const uint64_t id = checkpoints_.NextGridId();
       if (!pool_.AttachGdpCheckpointByKey(key, uint32_t(n), id, geom_.kda_checkpoint_bytes)) continue;
-      checkpoints_.StoreGrid(id, std::move(bytes));
+      checkpoints_.StoreGrid(id, std::move(bytes), plan.matched_nodes[b], n);
       return {.tokens = n, .off_grid = {}, .grid_id = id};
     }
     return best;

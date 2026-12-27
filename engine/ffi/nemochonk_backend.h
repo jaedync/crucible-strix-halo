@@ -74,8 +74,11 @@ class NemoSession final : public ffi::SessionBackend {
     // was not in the prefix tree at capture; such a checkpoint is never pruned as an orphan.
     std::optional<PageKey> last_full_key;
     // Captured at, or later named by, cache_prefix_tokens or shared_prefix_tokens: an explicit
-    // branch point that other requests resume from. Supersede never drops it; the LRU budget can.
+    // branch point that other requests resume from. Supersede never drops it; the budget can.
     bool branch_point = false;
+    CheckpointRecord record{};
+    size_t TokenCount() const noexcept { return ids.size(); }
+    std::span<const int> Suffix() const noexcept { return std::span(ids).last(ids.size() % kKvPageTokens); }
   };
   struct PromptRoute {
     MoeRoute thinking;
@@ -244,13 +247,13 @@ class NemoSession final : public ffi::SessionBackend {
     FlushAllDeferredConst();
     return kv_ ? Checkpoints().GridCount() : 0;
   }
-  size_t GdpLruSizeForTest() const noexcept {
-    FlushAllDeferredConst();
-    return kv_ ? Checkpoints().GridLruSize() : 0;
-  }
   size_t HostCheckpointBytesForTest() const noexcept {
     FlushAllDeferredConst();
     return kv_ ? Checkpoints().TotalBytes() : 0;
+  }
+  auto& CheckpointsForTest() noexcept {
+    FlushAllDeferredConst();
+    return Checkpoints();
   }
   void SetHostPressureOverrideForTest(std::optional<HostPressureSample> sample) {
     if (kv_) kv_->SetHostPressureOverrideForTest(sample);
@@ -1810,7 +1813,7 @@ class NemoSession final : public ffi::SessionBackend {
       if (clamped != n) continue;
       best = {n, it, 0, routes.Prefix(n), plan, true};
     }
-    // Host state has its own LRU. A page can still be resident after its checkpoint left RAM.
+    // Host state has its own budget. A page can still be resident after its checkpoint left RAM.
     for (size_t b = avail_full; b-- > 0;) {
       const size_t n = (b + 1) * kKvPageTokens;
       if (n <= best.tokens) break;
@@ -1827,7 +1830,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, kNemoGdpCheckpointBytes)) continue;
         cid = Checkpoints().NextGridId();
         if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(n), cid, kNemoGdpCheckpointBytes)) continue;
-        Checkpoints().StoreGrid(cid, std::move(bytes));
+        Checkpoints().StoreGrid(cid, std::move(bytes), plan.matched_nodes[b], n);
       }
       best = {n, std::nullopt, cid, routes.Prefix(n), plan, true};
       return;
@@ -1856,7 +1859,7 @@ class NemoSession final : public ffi::SessionBackend {
         }
         Checkpoints().TouchOffGrid(*found.off_grid);
       } else if (found.full_cid != 0) {
-        model_.RestoreGdpCheckpoint(s.index, Checkpoints().Grid().at(found.full_cid).data());
+        model_.RestoreGdpCheckpoint(s.index, Checkpoints().Grid().at(found.full_cid).data.data());
         Checkpoints().TouchGrid(found.full_cid);
       }
       if (s.cache.live) {
@@ -2150,12 +2153,13 @@ class NemoSession final : public ffi::SessionBackend {
       if (existing.has_value() && !refresh && Checkpoints().FindGrid(existing->checkpoint_id)) return;
       std::vector<uint8_t> gdp = Checkpoints().TakeCheckpointBuffer();
       extract_gdp(gdp.data());
+      // First, so that the new checkpoint takes the room of its own conversation and not of another one.
+      if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, routes, ids, meta);
       const uint64_t cid = Checkpoints().NextGridId();
       if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid)) {
         if (existing.has_value()) Checkpoints().EraseGrid(existing->checkpoint_id);
-        Checkpoints().StoreGrid(cid, std::move(gdp));
+        Checkpoints().StoreGrid(cid, std::move(gdp), kv_pool_->SequenceBlockNode(s.pool_seq_id, block_idx), n);
       }
-      if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, routes, ids, meta);
       return;
     }
     // Off-grid boundary: share all full 64-token pages zero-copy; save ONLY O(1) GDP + <= 63 tail rows!
@@ -2181,11 +2185,11 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
     if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, routes, ids, meta);
-    Checkpoints().EvictFor(charge, eff_budget, /*prefer_evict_off_grid=*/false);
     OffGridCheckpoint ckpt;
+    if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
+    Checkpoints().EvictFor(charge, eff_budget, Checkpoints().PlaceAfter(ckpt.last_full_key, ids));
     ckpt.tenant = s.pool_tenant;
     ckpt.routes = routes;
-    if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
     ckpt.branch_point = branch_point;
     ckpt.ids.assign(ids.begin(), ids.end());
     ckpt.images = std::move(meta);

@@ -78,4 +78,11 @@ inline void SeedFourPages(nemochonk::KvPageSpillStore& store, std::span<const in
   assert(store.SpilledPagesOnDisk() == 4);
 }
 
+// The store knows the page of the grid checkpoint that ends at `tokens`. With another page it would count as useless.
+template <class Store>
+bool RanksGridAt(Store& store, size_t tokens) {
+  for (const auto& c : store.Rank()) if (c.grid_id && c.at.tokens == tokens) return true;
+  return false;
+}
+
 }  // namespace crucible::spill_test

@@ -1948,6 +1948,39 @@ void CheckOffGridCheckpointsSupersededAndPruned() {
   std::puts("NemoChonk off-grid checkpoints superseded and pruned passed");
 }
 
+// Issue #375: a busy conversation saves a grid checkpoint and a turn end in each turn. The store holds 8. The idle
+// conversation keeps its checkpoint, so its next turn computes only the new tokens.
+void CheckIdleConversationKeepsItsCheckpoint() {
+  HotPathPagedMock model;
+  NemoPagedOptions opts;
+  opts.kv_pool_pages = 128;
+  NemoSession session(model, 4096, true, 256, true, 2, {}, opts);
+  const auto turn = [&](std::vector<int>& ids, uint64_t id) {
+    OpenRequest r;
+    r.ids = ids;
+    r.max_tokens = 1;
+    r.default_stop = false;
+    int cached = 0;
+    RunTurn(session, id, r, &cached);
+    assert(session.HostCheckpointBytesForTest() <= size_t(256) << 20);
+    return size_t(cached);
+  };
+  const auto add = [](std::vector<int>& ids, size_t tokens, int seed) {
+    for (size_t i = 0; i < tokens; ++i) ids.push_back(seed + int(i));
+  };
+  std::vector<int> idle, busy;
+  add(idle, 384, 1000);
+  assert(turn(idle, 1) == 0);
+  for (int t = 0; t < 14; ++t) {
+    add(busy, 128, 20000 + 200 * t);
+    assert(turn(busy, uint64_t(10 + t)) + 128 == busy.size());
+  }
+  assert(session.PagePool()->Stats().cold_evictions == 0);
+  add(idle, 20, 9000);
+  assert(turn(idle, 100) == 384);
+  std::puts("NemoChonk idle conversation keeps its checkpoint passed");
+}
+
 // Review of the supersede rule: it dropped explicit branch points. The test_cache.cc n=83
 // sequence (prompt with cache_prefix_tokens=76, a follow-up turn, then a branch at 76) resumed
 // from 76 on main and from 0 with the rule. A checkpoint that a later request marks as shared must
@@ -2848,6 +2881,7 @@ static void CheckSpillRestart() {
     assert(restart.Open(3, r).front().cached_tokens == 192);
     assert(model.banks[model.selected].end == 192);
     assert(restart.SpillStore()->PagesReloadedTotal() == 3);
+    assert(RanksGridAt(restart.CheckpointsForTest(), 192));
     restart.Close(3);
   }
   r.ids.resize(257, 9);
@@ -2863,6 +2897,7 @@ static void CheckSpillRestart() {
     NemoSession restart(model, 1024, true, 256, true, 2, {}, opts);
     assert(restart.Open(3, r).front().cached_tokens == expected);
     assert(restart.SpillStore()->PagesReloadedTotal() == size_t(expected / 64));
+    assert(!expected || RanksGridAt(restart.CheckpointsForTest(), 128));
     restart.Close(3);
   }
   fs::remove_all(dir);
@@ -3704,7 +3739,6 @@ static void CheckRandomRoutedReplies(uint32_t seed, bool spill, int events) {
         }
       }
       session.PagePool()->CheckInvariants();
-      assert(session.GdpLruSizeForTest() == session.GdpCheckpointCountForTest());
       assert(session.HostCheckpointBytesForTest() <= size_t(384) << 20);
     }
     for (size_t i = 0; i < chats.size(); ++i) if (chats[i].open) session.Close(i + 1);
@@ -6637,6 +6671,7 @@ int main(int argc,char** argv) {
   CheckFourSessionsExpandWithoutEvicting();
   CheckThermalGateStaysClosedAfterDeviceLoss();
   CheckBranchCheckpointsSurviveSupersede();
+  CheckIdleConversationKeepsItsCheckpoint();
   CheckOrphanPruneWaitsForPendingSpills();
   CheckGpuCountersRefreshInBackground();
   // RED tests for v0.51.0 stall hardening:
@@ -6728,10 +6763,10 @@ int main(int argc,char** argv) {
     }
     assert(session.GdpCheckpointCountForTest() >= 1);
     assert(session.OffGridCheckpointCountForTest() >= 1);
-    // Evicting all cold pages must also clean gdp_lru_ with no stale entries.
+    // The grid checkpoints leave with their pages.
     session.SpillColdPages(1000);
     session.TickMaintenance();
-    assert(session.GdpLruSizeForTest() == session.GdpCheckpointCountForTest());
+    assert(session.GdpCheckpointCountForTest() == 0);
     std::puts("NemoChonk shared host checkpoint budget test passed");
   }
   // 3) Issue #270: multi-slot server keeps depth=5 when one decoder is active (even on non-zero slot),

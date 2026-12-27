@@ -682,6 +682,7 @@ class KvPagePool {
   // The tree around a live node, for an owner that links its checkpoints. The children stay valid until the tree changes.
   uint32_t NodeParent(uint32_t node_id) const { return nodes_.at(node_id).parent; }
   std::span<const uint32_t> NodeChildren(uint32_t node_id) const { return nodes_.at(node_id).children; }
+  std::span<const int32_t> NodeTokens(uint32_t node_id) const { return nodes_.at(node_id).tokens; }
 
   // The prefix-tree node of a sequence's full page, or kInvalidTreeNode if that page is not in the tree.
   uint32_t SequenceBlockNode(uint64_t seq_id, size_t logical_full_page_index) const {
@@ -701,9 +702,11 @@ class KvPagePool {
 
   // True while the prefix tree holds a page with this key. Leaves evict first, so a live node
   // implies that its whole prefix chain is live too.
-  bool HasPrefixKey(const PageKey& key) const {
+  bool HasPrefixKey(const PageKey& key) const { return FindNode(key) != kInvalidTreeNode; }
+  // The live node with this key, or kInvalidTreeNode.
+  uint32_t FindNode(const PageKey& key) const {
     const auto it = hash_index_.find(key);
-    return it != hash_index_.end() && nodes_[it->second].alive;
+    return it != hash_index_.end() && nodes_[it->second].alive ? it->second : kInvalidTreeNode;
   }
 
   // Queries the GDP checkpoint attached to a sequence's matched full page (if present).
