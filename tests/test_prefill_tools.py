@@ -8,6 +8,29 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+MKDIR_RACE = '''#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if len(sys.argv) == 2 and sys.argv[1] == os.environ["GATE_RESERVATION"]:
+    root = Path(os.environ["GATE_BARRIER"])
+    (root / str(os.getppid())).touch()
+    for _ in range(1000):
+        if len(list(root.iterdir())) >= 2:
+            break
+        time.sleep(0.01)
+    else:
+        raise SystemExit(98)
+    result = subprocess.call([os.environ["GATE_REAL_MKDIR"], *sys.argv[1:]])
+    if result == 0 or Path(sys.argv[1]).is_dir():
+        raise SystemExit(0)
+    raise SystemExit(result)
+os.execv(os.environ["GATE_REAL_MKDIR"], ["mkdir", *sys.argv[1:]])
+'''
+
 
 class PrefillGateToolsTest(unittest.TestCase):
     def setUp(self):
@@ -55,11 +78,16 @@ class PrefillGateToolsTest(unittest.TestCase):
     def test_same_tag_admission_is_atomic(self):
         mkdir = self.stub.parent / "mkdir"
         real_mkdir = shutil.which("mkdir")
-        mkdir.write_text('#!/bin/sh\nif [ "$2" = "results/test/p24" ]; then sleep 0.1; fi\n'
-                         f'exec "{real_mkdir}" "$@"\n')
+        barrier = self.root / "barrier"
+        barrier.mkdir()
+        # Force both processes past the initial check and emulate uutils'
+        # race by reporting success when the other process created the tag.
+        mkdir.write_text(MKDIR_RACE)
         mkdir.chmod(0o755)
+        env = dict(self.env, GATE_BARRIER=str(barrier), GATE_REAL_MKDIR=real_mkdir,
+                   GATE_RESERVATION="results/test")
         commands = [["bash", "tools/pl_gates.sh", "test", "unused"]] * 2
-        processes = [subprocess.Popen(command, cwd=self.root, env=self.env,
+        processes = [subprocess.Popen(command, cwd=self.root, env=env,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) for command in commands]
         for process in processes:
             process.communicate(timeout=30)

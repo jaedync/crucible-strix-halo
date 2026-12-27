@@ -15,8 +15,16 @@ if [[ ! $tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || -e $d ]]; then
   exit 2
 fi
 mkdir -p results || exit 1
-# Reserve the tag atomically before another process can use the same captures.
-mkdir "$d" || exit 2
+# Reserve through the atomic OS API before another process can use the captures.
+python3 - "$d" <<'PY' || exit 2
+import os
+import sys
+
+try:
+    os.mkdir(sys.argv[1])
+except FileExistsError:
+    raise SystemExit(2)
+PY
 mkdir -p "$d/p24" "$d/c1" "$d/c8" || exit 1
 "${GPU_RUN:-$WORK_GPU_RUN}" -p 1 -- timeout -k 10 290 bash -e -c '
   bin=$1; ckpt=$2; fib=$3; src=$4; d=$5

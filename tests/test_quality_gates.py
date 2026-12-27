@@ -32,16 +32,26 @@ if mode != "missing_verdict":
     verdict = "MISMATCH" if mode == "different_ids" else "exact"
     print(f"== s2: 1 tok/s, {verdict}")
 '''
-MKDIR_BARRIER = '''#!/usr/bin/env python3
+MKDIR_RACE = '''#!/usr/bin/env python3
 import os
-from pathlib import Path
-import time
+import subprocess
 import sys
-root = Path(os.environ["GATE_BARRIER"])
-(root / str(os.getppid())).touch()
-end = time.monotonic() + 5
-while len(list(root.iterdir())) < 2 and time.monotonic() < end:
-    time.sleep(0.01)
+import time
+from pathlib import Path
+
+if len(sys.argv) == 2 and sys.argv[1] == os.environ["GATE_RESERVATION"]:
+    root = Path(os.environ["GATE_BARRIER"])
+    (root / str(os.getppid())).touch()
+    for _ in range(1000):
+        if len(list(root.iterdir())) >= 2:
+            break
+        time.sleep(0.01)
+    else:
+        raise SystemExit(98)
+    result = subprocess.call([os.environ["GATE_REAL_MKDIR"], *sys.argv[1:]])
+    if result == 0 or Path(sys.argv[1]).is_dir():
+        raise SystemExit(0)
+    raise SystemExit(result)
 os.execv(os.environ["GATE_REAL_MKDIR"], ["mkdir", *sys.argv[1:]])
 '''
 
@@ -110,15 +120,18 @@ class QualityGateTests(unittest.TestCase):
             (root / "barrier").mkdir()
             (root / "bin").mkdir()
             wrapper = root / "bin/mkdir"
-            wrapper.write_text(MKDIR_BARRIER)
+            # Emulate a mkdir race that reports success for both racers.
+            wrapper.write_text(MKDIR_RACE)
             wrapper.chmod(0o755)
-            env = dict(env, GATE_BARRIER=str(root / "barrier"), GATE_REAL_MKDIR=shutil.which("mkdir"),
+            env = dict(env, GATE_BARRIER=str(root / "barrier"),
+                       GATE_REAL_MKDIR=shutil.which("mkdir"),
+                       GATE_RESERVATION="results/quality-gates-test",
                        PATH=str(root / "bin") + os.pathsep + env["PATH"])
             processes = [subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, text=True) for _ in range(2)]
             for process in processes:
                 process.communicate(timeout=15)
-            self.assertEqual(sum(process.returncode == 0 for process in processes), 1)
+            self.assertEqual(sorted(process.returncode for process in processes), [0, 2])
 
 
 if __name__ == "__main__":

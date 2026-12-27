@@ -14,8 +14,16 @@ if [[ ! $TAG =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   exit 2
 fi
 mkdir -p results
-# Reserve the tag before writing any captures or logs, including concurrent runs.
-mkdir "$OUT" || exit 2
+# Reserve through the atomic OS API before writing captures or logs.
+python3 - "$OUT" <<'PY' || exit 2
+import os
+import sys
+
+try:
+    os.mkdir(sys.argv[1])
+except FileExistsError:
+    raise SystemExit(2)
+PY
 mkdir "$OUT/c1" "$OUT/c8"
 IDS=$WORK_FIB_IDS
 check_dumps() {
