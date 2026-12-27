@@ -104,7 +104,7 @@ struct Run {
 }
 
 /// The reasoning deltas that the client joins.
-fn reasoning(path: &str, stream: bool, trace: &Trace) -> String {
+pub(super) fn reasoning(path: &str, stream: bool, trace: &Trace) -> String {
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let first = |v: &Value, key: &str| v.get(key).and_then(Value::as_list).and_then(|l| l.first()).cloned();
     if stream {

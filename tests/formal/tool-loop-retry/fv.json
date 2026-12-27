@@ -1,0 +1,479 @@
+{
+  "spec": "toolLoopRetry.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "dd54c8d7a65133dd22aead6de623f836ce8fd116",
+  "invariants": [
+    "leaseBalance",
+    "noLeak",
+    "bufferBoundary",
+    "closedCall",
+    "guardBoundary",
+    "oneRetry",
+    "noCorruption",
+    "allowedRetry",
+    "mustRetry",
+    "quietProbe",
+    "cleanFallback",
+    "validWins",
+    "implicitContinues",
+    "bareResume",
+    "explicitFails"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/handler.rs",
+      "what": "Event handling and the single retry site"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/tool_loop.rs",
+      "what": "Guard creation, cancellation and cut"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/retry.rs",
+      "what": "Retry eligibility, private probe, rollback and takeover"
+    },
+    {
+      "path": "rust/crucible-server/src/service.rs",
+      "what": "Exact mode and guard switch"
+    },
+    {
+      "path": "rust/crucible-server/src/tool_loop.rs",
+      "what": "Held identity, period and span"
+    },
+    {
+      "path": "rust/crucible-server/src/messages_api.rs",
+      "what": "Tool names with buffered input"
+    },
+    {
+      "path": "rust/crucible-server/src/response.rs",
+      "what": "Output, stream startup, deltas and answered"
+    },
+    {
+      "path": "rust/crucible-server/src/response/retry.rs",
+      "what": "Eligible first failure, kept prefix and mute"
+    },
+    {
+      "path": "rust/crucible-server/src/response/tool_loop.rs",
+      "what": "Held call and invalid reason"
+    },
+    {
+      "path": "rust/crucible-server/src/structured/implicit.rs",
+      "what": "Implicit grammar contract"
+    },
+    {
+      "path": "rust/crucible-server/src/structured/nemochonk.rs",
+      "what": "Control tokens and lazy grammar"
+    },
+    {
+      "path": "rust/crucible-server/src/structured/retry.rs",
+      "what": "Forced grammar"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch.rs",
+      "what": "Worker order"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/admission.rs",
+      "what": "Submission refusal"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/job.rs",
+      "what": "Cancellation and grammar removal"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/payload.rs",
+      "what": "Resumed prompt and remaining budget"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/admit.rs",
+      "what": "Admission, resume and close"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/command.rs",
+      "what": "Recoverable dead ends"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/events.rs",
+      "what": "Publication, lease release and pause"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/stream.rs",
+      "what": "Buffering and final argument"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/output.rs",
+      "what": "Held call and fallback"
+    },
+    {
+      "path": "engine/runtime/constraint.h",
+      "what": "Masked draw with no candidate"
+    },
+    {
+      "path": "engine/runtime/constraint_xgr.cc",
+      "what": "Tekken controls and implicit matcher"
+    },
+    {
+      "path": "engine/ffi/nemochonk_backend.h",
+      "what": "Per-request failure of the sampled draw"
+    },
+    {
+      "path": "engine/ffi/nemochonk_serve.cc",
+      "what": "Lease and error validation"
+    },
+    {
+      "path": "engine/ffi/plugin_batch_serve.h",
+      "what": "Recoverable error encoding"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/link.rs",
+      "what": "Command and reply boundaries"
+    },
+    {
+      "path": "rust/crucible-server/src/structured.rs",
+      "what": "Implicit constraint selection"
+    }
+  ],
+  "checks": [
+    {
+      "name": "fixed",
+      "expect": "pass"
+    },
+    {
+      "name": "defect-implicit-503",
+      "why": "At 15c729e a recoverable implicit grammar error ends the request.",
+      "replace": [
+        {
+          "from": "FIXED = true",
+          "to": "FIXED = false"
+        }
+      ],
+      "expect": {
+        "violates": "implicitContinues"
+      }
+    },
+    {
+      "name": "defect-header-before-499",
+      "why": "Before #499 the adapter held the argument but emitted a tool header first.",
+      "replace": [
+        {
+          "from": "val live = s.mode == \"eager\"",
+          "to": "val live = Set(\"eager\", \"buffered\").contains(s.mode)"
+        }
+      ],
+      "expect": {
+        "violates": "bufferBoundary"
+      }
+    },
+    {
+      "name": "mutant-ignore-buffer",
+      "mirrors": "chat/tools/stream.rs:127 ignores the buffer list",
+      "replace": [
+        {
+          "from": "val live = s.mode == \"eager\"",
+          "to": "val live = s.mode == \"eager\" or s.mode == \"buffered\""
+        }
+      ],
+      "expect": {
+        "violates": "bufferBoundary"
+      }
+    },
+    {
+      "name": "mutant-no-close-delta",
+      "mirrors": "chat/tools/stream.rs:140 loses the complete call",
+      "replace": [
+        {
+          "from": "Set(\"buffered\", \"eager\").contains(s.mode)",
+          "to": "s.mode == \"eager\""
+        }
+      ],
+      "expect": {
+        "violates": "closedCall"
+      }
+    },
+    {
+      "name": "mutant-guard-eager",
+      "mirrors": "response.rs:564 omits the call_parts increment",
+      "replace": [
+        {
+          "from": "guardActive and not(s.exposed)",
+          "to": "guardActive"
+        }
+      ],
+      "expect": {
+        "violates": "guardBoundary"
+      }
+    },
+    {
+      "name": "mutant-guard-off",
+      "mirrors": "service.rs:606 ignores the guard switch",
+      "replace": [
+        {
+          "from": "s.guard != \"off\" and s.guard != \"exact\"",
+          "to": "s.guard != \"exact\""
+        }
+      ],
+      "expect": {
+        "violates": "guardBoundary"
+      }
+    },
+    {
+      "name": "mutant-guard-exact",
+      "mirrors": "service.rs:606 ignores exact mode",
+      "replace": [
+        {
+          "from": "s.guard != \"off\" and s.guard != \"exact\"",
+          "to": "s.guard != \"off\""
+        }
+      ],
+      "expect": {
+        "violates": "guardBoundary"
+      }
+    },
+    {
+      "name": "mutant-late-trigger",
+      "mirrors": "tool_loop.rs:61 requires an extra token",
+      "replace": [
+        {
+          "from": "s.span + 1 >= SPAN",
+          "to": "s.span + 1 > SPAN"
+        }
+      ],
+      "expect": {
+        "violates": "guardBoundary"
+      }
+    },
+    {
+      "name": "mutant-no-cancel",
+      "mirrors": "handler/tool_loop.rs:21 omits cancellation",
+      "replace": [
+        {
+          "from": "closing: hit",
+          "to": "closing: false"
+        }
+      ],
+      "expect": {
+        "violates": "noLeak"
+      }
+    },
+    {
+      "name": "mutant-no-close",
+      "mirrors": "sched/batch/admit.rs:717 omits release",
+      "replace": [
+        {
+          "from": "closing: false, slot: 0, releases: s.releases + 1",
+          "to": "closing: false, slot: 0, releases: s.releases"
+        }
+      ],
+      "expect": {
+        "violates": "leaseBalance"
+      }
+    },
+    {
+      "name": "mutant-retry-disabled",
+      "mirrors": "response/retry.rs:7 ignores the retry option",
+      "replace": [
+        {
+          "from": "s.retry and not(s.answered)",
+          "to": "not(s.answered)"
+        }
+      ],
+      "expect": {
+        "violates": "allowedRetry"
+      }
+    },
+    {
+      "name": "mutant-retry-answered",
+      "mirrors": "response/retry.rs:52 ignores prior answer output (including a prior tool)",
+      "replace": [
+        {
+          "from": "s.retry and not(s.answered)",
+          "to": "s.retry"
+        }
+      ],
+      "expect": {
+        "violates": "noCorruption"
+      }
+    },
+    {
+      "name": "mutant-retry-short",
+      "mirrors": "handler/retry.rs:34 accepts one token too few",
+      "replace": [
+        {
+          "from": "s.room >= ROOM and Set",
+          "to": "s.room >= ROOM - 1 and Set"
+        }
+      ],
+      "expect": {
+        "violates": "allowedRetry"
+      }
+    },
+    {
+      "name": "mutant-skip-floor",
+      "mirrors": "handler/retry.rs:34 rejects exactly 64 tokens",
+      "replace": [
+        {
+          "from": "s.room >= ROOM and Set",
+          "to": "s.room > ROOM and Set"
+        }
+      ],
+      "expect": {
+        "violates": "mustRetry"
+      }
+    },
+    {
+      "name": "mutant-retry-length",
+      "mirrors": "handler/retry.rs:25 treats length as stop",
+      "replace": [
+        {
+          "from": "s.room >= ROOM and Set(\"stop\", \"loop\")",
+          "to": "s.room >= ROOM and Set(\"stop\", \"loop\", \"length\")"
+        }
+      ],
+      "expect": {
+        "violates": "allowedRetry"
+      }
+    },
+    {
+      "name": "mutant-skip-loop",
+      "mirrors": "handler/retry.rs:25 ignores loop termination",
+      "replace": [
+        {
+          "from": "Set(\"stop\", \"loop\").contains(s.first)",
+          "to": "Set(\"stop\").contains(s.first)"
+        }
+      ],
+      "expect": {
+        "violates": "mustRetry"
+      }
+    },
+    {
+      "name": "mutant-retry-again",
+      "mirrors": "handler.rs:1156-1161 calls retry_tool_call again after a failed probe",
+      "replace": [
+        {
+          "from": "phase: \"send\", second: reason",
+          "to": "phase: if (reason == \"bad\") \"decide\" else \"send\", second: reason"
+        }
+      ],
+      "expect": {
+        "violates": "oneRetry"
+      }
+    },
+    {
+      "name": "mutant-leak-probe",
+      "mirrors": "handler/retry.rs:97 uses a live output for the probe",
+      "replace": [
+        {
+          "from": "phase: \"checking\", probeSent: false",
+          "to": "phase: \"checking\", probeSent: true"
+        }
+      ],
+      "expect": {
+        "violates": "quietProbe"
+      }
+    },
+    {
+      "name": "mutant-accept-bad",
+      "mirrors": "handler/retry.rs:106 accepts malformed output",
+      "replace": [
+        {
+          "from": "if (s.second == \"valid\") \"rescued\"",
+          "to": "if (Set(\"bad\", \"valid\").contains(s.second)) \"rescued\""
+        }
+      ],
+      "expect": {
+        "violates": "cleanFallback"
+      }
+    },
+    {
+      "name": "mutant-discard-valid",
+      "mirrors": "handler/retry.rs:106 rejects a clean call",
+      "replace": [
+        {
+          "from": "if (s.second == \"valid\") \"rescued\"",
+          "to": "if (false) \"rescued\""
+        }
+      ],
+      "expect": {
+        "violates": "validWins"
+      }
+    },
+    {
+      "name": "mutant-probe-not-cancelled",
+      "mirrors": "handler/retry.rs:61-63 drops retry jobs without cancellation",
+      "replace": [
+        {
+          "from": "closing: looped",
+          "to": "closing: false"
+        }
+      ],
+      "expect": {
+        "violates": "noLeak"
+      }
+    },
+    {
+      "name": "mutant-keep-grammar",
+      "mirrors": "sched/batch/admit.rs:421 sends the discarded grammar again",
+      "replace": [
+        {
+          "from": "dropped: s.dropped",
+          "to": "dropped: false"
+        }
+      ],
+      "expect": {
+        "violates": "bareResume"
+      }
+    },
+    {
+      "name": "mutant-ignore-strict",
+      "mirrors": "sched/batch/events.rs:659 retries a client grammar",
+      "replace": [
+        {
+          "from": "FIXED and s.mode == \"implicit\"",
+          "to": "FIXED and s.mode != \"pool\""
+        }
+      ],
+      "expect": {
+        "violates": "explicitFails"
+      }
+    },
+    {
+      "name": "mutant-ignore-pool",
+      "mirrors": "sched/batch/events.rs:658 retries a capacity error",
+      "replace": [
+        {
+          "from": "FIXED and s.mode == \"implicit\"",
+          "to": "FIXED and s.mode != \"explicit\""
+        }
+      ],
+      "expect": {
+        "violates": "explicitFails"
+      }
+    }
+  ],
+  "traces": {
+    "check": "fixed",
+    "out": "traces.itf.jsonl.gz",
+    "n": 256,
+    "steps": 20,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessRoom",
+      "witnessLength",
+      "witnessRescue",
+      "witnessRetryLoop",
+      "witnessPrior",
+      "witnessExact",
+      "witnessOff",
+      "witnessEager",
+      "witnessNemo",
+      "witnessNoRoom",
+      "witnessRefused",
+      "witnessBad",
+      "witnessError",
+      "witnessLateRelease",
+      "witnessDisabled",
+      "witnessBothLoop"
+    ]
+  }
+}

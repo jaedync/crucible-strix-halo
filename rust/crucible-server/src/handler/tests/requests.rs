@@ -468,18 +468,41 @@ fn an_implicit_decode_dead_end_keeps_the_reply() {
     let engine = [
         ("FAKE_SLOT_CONTEXTS", "4096"),
         ("FAKE_QWEN4_PRO", "1"),
-        ("FAKE_DEAD_END", "10"),
+        ("FAKE_DEAD_END", "1010"),
         ("FAKE_DEAD_END_AFTER", "2"),
     ];
     for stream in [false, true] {
-        let site = launch(&engine, vec![PIECE.to_owned(); 1024], "nemochonk", false);
-        let reply = read(send(site.addr, "POST", path, &LOCAL, &body(path, 8, stream, tools)));
+        let pieces = (0..1280).map(|i| format!("[{i}]")).collect();
+        let site = launch(&engine, pieces, "nemochonk", false);
+        let usage = if stream { r#", "stream_options":{"include_usage":true}"# } else { "" };
+        let request = body(path, 8, stream, &format!("{tools}{usage}"));
+        let reply = read(send(site.addr, "POST", path, &LOCAL, &request));
         assert_eq!(reply.status, 200, "{}", reply.body);
-        if stream {
-            assert!(reply.body.contains("data: [DONE]"), "{}", reply.body);
+        let packets = if stream {
+            assert!(reply.body.trim_end().ends_with("data: [DONE]"), "{}", reply.body);
+            reply
+                .body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+                .map(|line| pyjson::loads(line).unwrap())
+                .collect()
         } else {
-            assert_eq!(int(reply.json().get("usage").unwrap(), "completion_tokens"), 8);
-        }
+            vec![reply.json()]
+        };
+        assert!(packets.iter().all(|p| p.get("error").is_none()), "{}", reply.body);
+        let reasons: Vec<_> = packets
+            .iter()
+            .filter_map(|p| p.get("choices")?.as_list()?.first()?.get("finish_reason")?.as_str())
+            .collect();
+        assert_eq!(reasons, ["length"]);
+        let field = if stream { "delta" } else { "message" };
+        let content: String = packets
+            .iter()
+            .filter_map(|p| p.get("choices")?.as_list()?.first()?.get(field)?.get("content")?.as_str())
+            .collect();
+        assert_eq!(content, "[1011][1012][1013][1014][1015][1016][1017][1018]");
+        assert_eq!(int(packets.last().unwrap().get("usage").unwrap(), "completion_tokens"), 8);
         site.drained();
         let opens: Vec<_> = site
             .scratch
@@ -495,7 +518,7 @@ fn an_implicit_decode_dead_end_keeps_the_reply() {
         assert!(next.get("constraint").is_none() && next.get("constraint_from").is_none());
         assert_eq!(int(next, "max_tokens"), 6);
         let mut ids = first.get("ids").unwrap().as_list().unwrap().to_vec();
-        ids.extend([Value::Int(11), Value::Int(12)]);
+        ids.extend([Value::Int(1011), Value::Int(1012)]);
         assert!(crucible_chat::value::py_eq(next.get("ids").unwrap(), &Value::List(ids)));
     }
 }
