@@ -281,6 +281,10 @@ def prepare(client, args, length):
             raise ValueError("Invalid /tokenize response")
         return ids
 
+    if args.require_dflash:
+        flags = client.json("/v1/identity")["effective_runtime_flags"]
+        if flags.get("dflash_enabled") is not True:
+            raise ValueError("Start the server with --dflash DIR for draft parity")
     build = client.json("/v1/crucible/version")
     if args.expect_commit:
         reported = build.get("commit")
@@ -304,7 +308,7 @@ def decode_evidence(client, rows, spec):
     # Pure AR passes can still increment draft_rounds. With --lookup 0, bound
     # narrow-step proposals by the requested draft depth (TreeRows(min(spec, 5)) - 1 on Nano C=1).
     is_nano = getattr(client, "model", None) == MODELS["nemochonk"]
-    nano_max = min(7, min(spec, 5) + 2) if spec >= 3 else spec
+    nano_max = min(7, min(spec, 5) + 2) if 3 <= spec <= 5 else spec
     max_proposals = (nano_max if is_nano else spec) if spec else 0
     narrow = sum(len(ids) for ids in groups if len(ids) < count)
     proposals = sum(row["draft_n"] for row in rows)
@@ -387,6 +391,7 @@ def parse(argv):
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--concurrency", type=int, choices=(4, 8), default=4, help="maximum decode concurrency")
     parser.add_argument("--parity-only", action="store_true")
+    parser.add_argument("--require-dflash", action="store_true", help="Require a loaded DFlash drafter.")
     parser.add_argument("--expect-commit", help="require this full Git commit or HEAD on the server")
     parser.add_argument("--parity-spec", type=int, choices=range(1, 8), default=3)
     parser.add_argument("--parity-spec-max-concurrency", type=int, choices=(1, 4, 8), default=None,

@@ -197,7 +197,10 @@ def canary(a, name, parity, *, exact_parity=False):
            "--expect-commit", a.expect_commit]
     if parity:
         out_name = f"{name}-parity-exact.json" if exact_parity else f"{name}-parity.json"
-        extra = ["--parity-spec-max-concurrency", 4] if (name == "nemochonk" and not exact_parity) else []
+        # Inkling routes unphased exact waves of three or more lanes to plain decode.
+        extra = {"inkling2": ["--parity-spec-max-concurrency", 1], "muse_glimmer": ["--require-dflash"]}.get(name, [])
+        if name == "nemochonk" and not exact_parity:
+            extra = ["--parity-spec-max-concurrency", 4]
         return cmd + ["--parity-only", "--parity-spec", a.parity_spec, *extra,
                       "--decode-tokens", a.parity_decode_tokens,
                       "--output", a.out_dir / out_name]

@@ -30,6 +30,7 @@ def parser():
     p.add_argument("--manifest", type=Path, help="Map each family to a checkpoint and an optional drafter.")
     p.add_argument("--checkpoint", type=Path)
     p.add_argument("--drafter", type=Path)
+    p.add_argument("--trunk", type=Path, help="Use this Nano trunk outside the separate exact matrix.")
     p.add_argument("--bin-dir", type=Path, default=Path("build/bin"), help="Use this folder for the crucible server.")
     p.add_argument("--plugin-dir", type=Path, help="Use this folder for the shared libraries.")
     p.add_argument("--build-dir", type=Path, help="Check all plugins for spills and run synthetic tests here.")
@@ -65,6 +66,8 @@ def options(argv):
         args.runs = 1 if quick else 3
     if args.decode_tokens is None:
         args.decode_tokens = 48 if quick else 256
+    if args.mode != "plan" and args.batteries == [SYNTH]:
+        require(args.build_dir, "Supply --build-dir for a synthetic-only run")
     require(1 <= args.runs <= 100 and 16 <= args.decode_tokens <= 8192, "Check runs and decode length")
     require(4 <= args.max_images <= 256 and 1 <= args.state_disk_gib <= 65536, "Check image and disk limits")
     require(0 <= args.max_regression_pct < 100, "Use a regression limit in [0, 100)")
@@ -82,19 +85,20 @@ def options(argv):
 
 def packs(args):
     names = list(MODELS) if args.family == "all" else [args.family]
-    require(not (args.manifest and (args.checkpoint or args.drafter)), "Use a manifest or direct paths")
+    require(not (args.manifest and (args.checkpoint or args.drafter or args.trunk)), "Use a manifest or direct paths")
     if args.manifest:
         data = json.loads(args.manifest.read_text())
         require(isinstance(data, dict) and set(data) <= MODELS.keys(), "Invalid manifest families")
     else:
-        data = {args.family: dict(checkpoint=args.checkpoint, drafter=args.drafter)}
+        data = {args.family: dict(checkpoint=args.checkpoint, drafter=args.drafter, trunk=args.trunk)}
     result = {}
     for name in names:
         entry = data.get(name, {})
         if isinstance(entry, str):
             entry = dict(checkpoint=entry)
-        require(isinstance(entry, dict) and set(entry) <= {"checkpoint", "drafter"}, "Invalid manifest entry")
+        require(isinstance(entry, dict) and set(entry) <= {"checkpoint", "drafter", "trunk"}, "Invalid manifest entry")
         paths = {k: Path(v).expanduser().resolve() for k, v in entry.items() if v}
+        require(name == "nemochonk" or not paths.get("trunk"), "Only Nano accepts --trunk")
         if args.mode != "plan" and args.batteries != [SYNTH]:
             require("checkpoint" in paths and all(p.is_dir() for p in paths.values()),
                     f"Supply a checkpoint for {name}. Use --manifest for all families")
@@ -107,7 +111,7 @@ def template(args, name, pack):
     status = "PLAN" if args.mode == "plan" else "PENDING"
     config = dict(runs=args.runs, lengths=list(perf.lengths(args.mode)), decode_tokens=args.decode_tokens,
                   vision=name not in TEXT_ONLY, max_images=args.max_images, disk=name not in TEXT_ONLY,
-                  spec=spec_limit(name, pack.get("drafter")), concurrency=[1, 4, 8],
+                  spec=spec_limit(name, pack.get("drafter")), concurrency=[1, 4, 8], trunk=bool(pack.get("trunk")),
                   turns=64 if args.mode == "full" else 32, deep_tokens=65536 if args.mode == "full" else 16384)
     return dict(verdict=status, model=MODELS[name], servers=[], config=config, samples={}, metrics={},
                 changes_pct={}, usage={}, batteries={k: dict(verdict=status, checks=[], errors=[], notes=[])
@@ -207,6 +211,9 @@ def exercise(run):
     if keys:
         with run.test("native server", *keys):
             native_checks(run)
+    if run.pack.get("trunk") and run.selected(EXACT, GUARD):
+        with run.test("exact server", *run.selected(EXACT, GUARD)), run.server("exact", 8, exact=True):
+            perf.exact_matrix(run)
     if GUARD in run.results:
         protocol.guard_check(run)
     if CACHE in run.results:

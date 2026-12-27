@@ -115,6 +115,8 @@ class Run:
             cmd.extend(["--vision", "--vision-max-images", args.max_images])
         else:
             cmd.append("--no-vision")
+        if self.pack.get("trunk") and name != "exact":
+            cmd.extend(["--trunk", self.pack["trunk"]])
         if self.pack.get("drafter"):
             cmd.extend(["--dflash", self.pack["drafter"]])
         if name == "tenant":
@@ -152,6 +154,7 @@ class Run:
         require(server["model"]["id"] == self.model, "The model ID differs")
         require(server["model"].get("arch") == ARCH.get(self.family, self.family), "The architecture differs")
         require(not flags.get("lookup"), "Turn off prompt lookup")
+        self.structured = server["model"]["constraint_ready"]
         self.vision = self.client.json("/v1/models")["data"][0]["capabilities"]["vision"]
         require(not vision or self.vision, "The server did not enable vision")
         info = {k: server[k] for k in ("version", "commit", "model")}
@@ -160,7 +163,9 @@ class Run:
                                         guard=guard, context=health["context"], draft=flags.get("dflash_enabled")))
 
     @contextmanager
-    def server(self, name, streams=1, *, exact=True, guard="off", disk=False, vision=False):
+    def server(self, name, streams=1, *, exact=None, guard="off", disk=False, vision=False):
+        if exact is None:
+            exact = not self.pack.get("trunk")
         port = port_number()
         cmd = self.command(name, streams, guard, port, disk, vision)
         env = dict(os.environ, CRUCIBLE_EXACT=str(int(exact)), CRUCIBLE_PLUGIN_DIR=str(self.args.plugin_dir),

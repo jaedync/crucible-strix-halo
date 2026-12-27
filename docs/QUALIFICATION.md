@@ -17,7 +17,11 @@ python3 tools/pre_release_gpu_gate.py --plan --models all
 Set `BIN` to the release folder that contains `crucible` and the plugins.
 Use `--plugin-dir` for a separate library folder.
 Set `PACK` to the checkpoint folder.
-Use the consolidated checkpoint for NemoChonk, not its optional trunk.
+Use the consolidated checkpoint for NemoChonk.
+Use `--trunk DIR` for the optional Nano overlay, or add `trunk` to its manifest entry.
+The server rejects this overlay in exact mode.
+With the overlay, the suite uses a separate exact server for the greedy matrix.
+It uses the shipping settings for throughput, cache pressure, and the guard.
 For Muse, add `--drafter DIR` to test speculation.
 
 ~~~sh
@@ -78,12 +82,14 @@ Use `--batteries` to select checks separately.
 - `cache_restart` compares warm, edited, refreshed, and displaced prompts with cold greedy IDs.
   The server cannot select a tenant from HTTP.
   A disposable batch adapter assigns tenants A, A, and B to three plugin requests.
-  The adapter runs outside the timed measurements.
+  The adapter runs outside the timed measurements. Nano uses the plugin directly.
   For paged families, the suite restarts with the same state folder and checks the reload counter.
   Full mode also sets the daily write budget to zero after restart.
   Inkling and Muse use memory snapshots.
 - `concurrency_exact` compares every ID with the exact one-request reference.
   The suite checks the scheduler trace for widths 1, 4, and 8.
+  Inkling uses plain decode for unphased exact waves at widths 4 and 8.
+  These rates carry the label `spec_request_ar`.
   One active request must retain at least 90 percent of its single-slot rate and draft depth.
   A short cached request must start within `--fair-ms` during a long prefill.
 - `length_cliffs` checks the adjacent lengths around 2,048 and 4,096 tokens.
@@ -98,8 +104,11 @@ Use `--batteries` to select checks separately.
   A single prefill command can report zero completed rows until decode starts.
 - `guards_protocol` checks Chat, Messages, and Responses with both transfer modes.
   It also checks JSON and a named tool call.
+  Engines without a grammar must reject the format with HTTP 400 and `constraint_unsupported`.
+  The suite then checks the JSON reply to an unconstrained prompt.
   The guard comparison uses two non-exact starts because exact mode disables the guard.
   The allowed slowdown is 3 percent.
+  Inkling and Muse lack thinking close IDs. Their comparison measures the switch only.
 - `synthetic_plugins` needs `--build-dir DIR`.
   Supply all eight plugin libraries and `DIR/bin/test_FAMILY_e2e_synthetic` for each selected family.
   The suite passes the plugin path as the first argument.

@@ -33,11 +33,19 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         if self.path.startswith("/v1/crucible/trace?"):
             import time
-            return self.reply(dict(data=[dict(t_start=time.monotonic(), op="step", request_ids=list(range(s.width)))]))
+            op = "verify_step" if s.spec else "step"
+            entries = [dict(t_start=time.monotonic(), op=op, request_ids=list(range(s.width)))] * 2
+            if s.fault == "serial" and s.spec and s.width > 1:
+                entries = [dict(entries[0], op="step")] + [dict(entries[0], op="spec_step", request_ids=[i])
+                                                           for i in range(s.width) for _ in range(2)]
+            return self.reply(dict(data=entries))
         flags = dict(crucible_exact=os.environ["CRUCIBLE_EXACT"] == "1", thinking_loop_guard=s.args.thinking_loop_guard == "on")
-        arch = "unexpected" if s.fault == "wrong-pack" else "qwen4_moe"
+        arch = "nemochonk" if s.args.model_id.startswith("nemo") else "qwen4_moe"
+        if s.fault == "wrong-pack":
+            arch = "unexpected"
         routes = {
-            "/v1/identity": dict(version="test", commit="mock", model={"id": s.args.model_id, "arch": arch}, effective_runtime_flags=flags),
+            "/v1/identity": dict(version="test", commit="mock", model=dict(id=s.args.model_id, arch=arch, constraint_ready=s.fault != "no-grammar"),
+                                 effective_runtime_flags=flags),
             "/health": dict(status="ok", sessions=s.args.streams, context=s.args.ctx,
                             active=len(s.active), queued=0),
             "/v1/models": {"data": [dict(id=s.args.model_id, capabilities=dict(vision=s.vision))]},
@@ -85,7 +93,9 @@ class Handler(BaseHTTPRequestHandler):
             usage["output_tokens"] = 0
         item = dict(type="message", content=[dict(type="output_text", text="ok")])
         message = dict(role="assistant", content="ok")
-        if req.get("response_format"):
+        if self.server.fault == "no-grammar" and req.get("response_format"):
+            return self.reply({"error": {"code": "constraint_unsupported"}}, 400)
+        if req.get("response_format") or "Return this JSON" in str(req):
             message["content"] = "bad" if self.server.fault == "json" else '{"ok":true}'
         if req.get("tools"):
             name = req["tools"][0]["function"]["name"]
@@ -200,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
             self.event(dict(test_width=width, choices=[dict(token_id=token, delta=dict(content=str(token)),
                                           finish_reason="length" if i+1 == count else None)]))
             if not i and wave:
-                s.width = width
+                s.width, s.spec = width, spec
                 s.gates.setdefault(width, threading.Barrier(width)).wait(5)
         self.event(dict(usage=usage, timings=timing, choices=[]))
         self.event("[DONE]")
@@ -213,6 +223,8 @@ def serve():
     for option in ("model-id", "thinking-loop-guard", "engine", "state-dir"):
         parser.add_argument("--" + option)
     a, _ = parser.parse_known_args()
+    if a.model_id.startswith("nemo") and (("--trunk" in sys.argv) == (os.environ["CRUCIBLE_EXACT"] == "1")):
+        raise ValueError("Wrong trunk mode")
     folder = Path(a.state_dir) if a.state_dir else None
     with ThreadingHTTPServer(("127.0.0.1", a.port), Handler) as s:
         s.args, s.fault = a, os.environ.get("QUAL_FAULT")
@@ -314,6 +326,36 @@ class FamilyQualification(unittest.TestCase):
                     result = row["batteries"][battery]
                     self.assertEqual(result["verdict"], "FAIL", row)
                     self.assertIn(symptom, " ".join(result["errors"]))
+
+    def test_serial_proposals_do_not_prove_packed_verification(self):
+        row = self.exercise("concurrency_exact", "serial")
+        self.assertEqual(row["verdict"], "FAIL")
+        self.assertIn("full-width", str(row["batteries"]))
+
+    def test_synthetic_only_requires_a_build(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = self.suite.main(["--mode", "full", "--family", "all", "--batteries", "synthetic_plugins",
+                                    "--out-dir", str(self.root / "empty")])
+        self.assertEqual(code, 2)
+
+    def test_json_without_a_grammar(self):
+        row = self.exercise("guards_protocol", "no-grammar")
+        self.assertEqual(row["verdict"], "PASS", row["batteries"])
+        self.assertIn("constraint_unsupported", str(row["batteries"]))
+
+    def test_trunk_does_not_disable_exact_comparisons(self):
+        args = self.suite.options(["--mode", "quick", "--family", "nemochonk", "--checkpoint", str(self.root),
+                                   "--trunk", str(self.root), "--batteries", "concurrency_exact,detailed_perf",
+                                   "--bin-dir", str(self.root), "--runs", "1", "--decode-tokens", "16"])
+        entry = self.suite.packs(args)["nemochonk"]
+        row = self.suite.template(args, "nemochonk", entry)
+        run = self.suite.Run(args, "nemochonk", entry, self.root, row, lambda: None)
+        with patch.dict(os.environ, QUAL_FAULT="4"):
+            self.suite.exercise(run)
+        self.assertIn("C=4", str(row["batteries"]["concurrency_exact"]["errors"]))
+        phases = {r["phase"]: r for r in row["servers"]}
+        self.assertTrue(phases["exact"]["exact"])
+        self.assertFalse(phases["native"]["exact"])
 
     def test_server_identity(self):
         wrong = self.exercise("length_cliffs", "wrong-pack")

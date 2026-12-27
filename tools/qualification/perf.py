@@ -9,6 +9,7 @@ from tools.qualification.checks import parity, prime
 from tools.qualification.meter import Meter
 from tools.qualification.runtime import CLIFF, EXACT, GUARD, PERF
 from tools.qualification.wire import require
+from tools.release_perf_canary import decode_evidence
 
 BOUNDARIES = (2047, 2048, 2049, 4095, 4096, 4097)
 
@@ -103,17 +104,15 @@ def aggregate(rows):
     return tokens / (last-first), last-first
 
 
-def trace_width(client, rows):
-    since = min(r["start"] for r in rows)
-    events = client.json(f"/v1/crucible/trace?since={since:.9f}")["data"]
-    require(len(events) < 10000, "Truncated scheduler trace")
-    widths = [len(set(e["request_ids"])) for e in events if e["t_start"] >= since
-              and e["op"] in ("step", "verify_step", "spec_step")]
-    return max(widths, default=0)
+def packed(client, batch, spec):
+    rows = [dict(start=r["start"], draft_n=r["timing"].get("draft_n", 0),
+                 draft_rounds=r["timing"].get("draft_rounds", 0)) for r in batch]
+    return decode_evidence(client, rows, spec)
 
 
 def decode(run, width, spec, reference):
-    rows, sensors, rates, seconds, widths = [], [], [], [], []
+    rows, sensors, rates, seconds, proofs = [], [], [], [], []
+    fallback = run.family == "inkling2" and width >= 4 and spec > 0
     for i in range(run.args.runs):
         with Meter(run.pid) as meter:
             batch = wave(run, width, spec, i)
@@ -122,18 +121,24 @@ def decode(run, width, spec, reference):
         rate, overlap = aggregate(batch)
         rates.append(rate)
         seconds.append(overlap)
-        widths.append(trace_width(run.client, batch))
-    label = f"decode.c{width}." + ("spec" if spec else "plain")
+        proofs.append(packed(run.client, batch, 0 if fallback else spec))
+    suffix = "spec_request_ar" if fallback else "spec" if spec else "plain"
+    label = f"decode.c{width}.{suffix}"
     record(run, label, rows, sensors, decode_tok_s=median(rates), overlap_s=min(seconds),
-           packed_width=min(widths), lane_tok_s=median(r["decode_tok_s"] for r in rows))
-    require(min(widths) == width, f"Observed scheduler widths {widths}")
-    for row in rows:
-        parity(row, reference)
-    counts = [drafts(r, spec) for r in rows]
-    if spec:
-        proposals, accepted, rounds = map(sum, zip(*counts))
+           packed_width=width, lane_tok_s=median(r["decode_tok_s"] for r in rows))
+    run.row["samples"][label]["proofs"] = proofs
+    if fallback:
+        for key in run.selected(EXACT, PERF):
+            run.note(key, f"Inkling uses plain decode for unphased exact requests at C={width}. The rate includes tail drafts.")
+    elif spec:
+        proposals, accepted, rounds = map(sum, zip(*(drafts(r, spec) for r in rows)))
         run.metrics[label + ".acceptance"] = accepted / proposals
         run.metrics[label + ".depth"] = proposals / rounds
+    else:
+        for row in rows:
+            drafts(row, 0)
+    for row in rows:
+        parity(row, reference)
     return rows
 
 
@@ -170,6 +175,22 @@ def solo_compare(run, rows, spec):
         proposed, _, rounds = drafts(run.solo[spec], spec)
         current = run.metrics["decode.c1.spec.depth"]
         require(current >= .9*proposed/rounds, f"Draft depth fell from {proposed/rounds:.2f} to {current:.2f}")
+
+
+def exact_matrix(run):
+    # Nano's optional trunk changes the weights. Never compare it with the exact reference.
+    keys = run.selected(EXACT, GUARD)
+    reference = run.client.complete(run.client.prompt(256, 65), run.args.decode_tokens)
+    for width in ((1, 4, 8) if EXACT in keys else (1,)):
+        for spec in (0, run.spec):
+            with run.test(f"exact C={width} spec={spec}", *(keys if width == 1 else [EXACT])):
+                batch = wave(run, width, spec, 0)
+                proof = packed(run.client, batch, spec)
+                run.row["samples"][f"exact.c{width}.spec{spec}"] = dict(
+                    proof=proof, token_hashes=[r["token_digest"] for r in batch])
+                for row in batch:
+                    drafts(row, spec)
+                    parity(row, reference)
 
 
 def matrix(run):

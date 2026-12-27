@@ -4,7 +4,7 @@ from statistics import median
 
 from tools.qualification.meter import Meter
 from tools.qualification.perf import record
-from tools.qualification.runtime import GUARD
+from tools.qualification.runtime import GUARD, TEXT_ONLY
 from tools.qualification.wire import CHAT, require
 
 QUESTION = "Reply with the word OK only."
@@ -32,6 +32,8 @@ def guard(run, switch):
 
 
 def guard_check(run):
+    if run.family in TEXT_ONLY:
+        run.note(GUARD, "Switch control only: the tokenizer supplies no thinking close IDs.")
     for switch in ("off", "on"):
         with run.test("thinking guard " + switch, GUARD):
             guard(run, switch)
@@ -119,7 +121,8 @@ def ordinary(run, path, stream):
     run.row["usage"][rid] = dict(input_tokens=inp, output_tokens=out, tool_tokens=logged)
 
 
-def structured(c, tool):
+def structured(run, tool):
+    c = run.client
     body = normal_body(c.model, CHAT, False)
     body["max_tokens"] = 128
     if tool:
@@ -131,6 +134,11 @@ def structured(c, tool):
     else:
         body.update(response_format={"type": "json_object"})
         body["messages"][0]["content"] = 'Return this JSON object: {"ok":true}'
+    if not tool and not run.structured:
+        error = c.json(CHAT, body, expected=400)["error"]
+        require(error["code"] == "constraint_unsupported", "Unexpected structured output refusal")
+        run.note(GUARD, "The server returned constraint_unsupported. The plain JSON check used the prompt only.")
+        body.pop("response_format")
     result = c.json(CHAT, body)
     require(not result["usage"].get("tool_call_fallback"), "Tool grammar fallback")
     msg = result["choices"][0]["message"]
@@ -148,6 +156,6 @@ def protocols(run):
             with run.test(f"{path} stream={stream}", GUARD):
                 ordinary(run, path, stream)
     with run.test("JSON object", GUARD):
-        structured(run.client, False)
+        structured(run, False)
     with run.test("tool syntax", GUARD):
-        structured(run.client, True)
+        structured(run, True)
