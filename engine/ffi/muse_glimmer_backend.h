@@ -372,7 +372,11 @@ struct MuseRequest {
 
 class MuseSessionBase : public SessionBackend {
  public:
-  virtual Events OpenWithImages(uint64_t id, const OpenRequest& request, std::vector<MuseImage> images) = 0;
+  // Text-only sessions implement Open. Never discard image input on their behalf.
+  virtual Events OpenWithImages(uint64_t id, const OpenRequest& request, std::vector<MuseImage> images) {
+    if (!images.empty()) RefuseOpen(kMuseSessionLabel, "this session does not support images");
+    return Open(id, request);
+  }
 
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int, const PartCallback&) final {
     if (!decoders.empty()) {
