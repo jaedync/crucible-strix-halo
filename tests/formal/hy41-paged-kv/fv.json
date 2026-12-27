@@ -52,7 +52,7 @@
     },
     {
       "path": "engine/runtime/kv_page_pool_segments.h",
-      "what": "BeginShrinkTailSegment, FinalizeShrinkTailSegment, RelocateActivePage, PopLowestFreePage"
+      "what": "BeginShrinkTailSegment, EvictColdSubtree, FinalizeShrinkTailSegment, RelocateActivePage, PopLowestFreePage"
     },
     {
       "path": "engine/runtime/kv_page_pool_admission.h",
@@ -343,7 +343,7 @@
     {
       "name": "reach-images-one-block",
       "base": "ckpt-image",
-      "why": "ckpt-image reaches a tree with two pages that have equal blocks and different images before them, so its pass says something about them.",
+      "why": "ckpt-image reaches two pages that have equal blocks and different images before them, one in the tree and one on the disk, so its pass says something about them.",
       "replace": [],
       "expect": { "violates": "witnessImagesOneBlock" }
     },
@@ -357,9 +357,19 @@
       "expect": { "violates": "ranksFollowTexts" }
     },
     {
+      "name": "mutant-tail-ignores-images",
+      "base": "spill-reload",
+      "mirrors": "hy4flash_paged_kv.h:330-332 matches a tail by its tokens, without the images",
+      "replace": [
+        { "from": "pure val MAX_OPENS_OVR = 0", "to": "pure val MAX_OPENS_OVR = 3" },
+        { "from": "    blockImageTag(e.imgMode, blocks * PAGE_TOKENS, rem) == blockImageTag(imgMode, blocks * PAGE_TOKENS, rem) and\n    (not(e.hasParentKey) or e.parentKey == makeBlockKey(tenant, branch, blocks - 1, imgMode))", "to": "    true" }
+      ],
+      "expect": { "violates": "tenantIsolation" }
+    },
+    {
       "name": "mutant-payload-image-of-block",
       "base": "ckpt-image",
-      "mirrors": "deepseekv41_paged_kv.h:550-564 stores a payload with the images of its last block in place of all images of its text",
+      "mirrors": "no line of the code: StoreGrid (deepseekv41_paged_kv.h:550-564) gets no images. This is the error that the model had before 2026-12-27: a payload with the images of its last block in place of all images of its text",
       "replace": [
         { "from": "branch: n.key.tag, imgMode: kv.imgMode, exactMode", "to": "branch: n.key.tag, imgMode: n.key.imgTag, exactMode" }
       ],

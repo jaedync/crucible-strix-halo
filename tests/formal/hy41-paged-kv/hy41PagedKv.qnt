@@ -14,14 +14,16 @@
 //   engine/runtime/kv_page_pool.h           KvPagePool (PlanPrefix, OpenSequence, ForkSequence, MakeTailPrivate,
 //                                           AppendTokens, CanonicalizeCompletedBlocks, AttachGdpCheckpoint,
 //                                           RestoreColdPageAfter, ReleaseSequence, EvictOneColdLeaf, CompleteSpill)
-//   engine/runtime/kv_page_pool_segments.h  BeginShrinkTailSegment, FinalizeShrinkTailSegment, RelocateActivePage
+//   engine/runtime/kv_page_pool_types.h     the hash of a page key
+//   engine/runtime/kv_page_pool_segments.h  BeginShrinkTailSegment, EvictColdSubtree, FinalizeShrinkTailSegment,
+//                                           RelocateActivePage
 //   engine/runtime/kv_page_pool_admission.h FifoAdmissionController (Submit, TryAdmitFront, CompleteSpill)
 //   engine/runtime/kv_spill_policy.h        PruneOrphanedOffGridCheckpoints, KvSpillWriter, WaitForAdmissionSpills,
 //                                           PlanSpilledPrefix, CompleteSpills
 module hy41PagedKv {
   // ---- Config selector and bounds (override via fv.json replacements) ----
   pure val CONFIG = "core"          // "core" | "admit-wait" | "admit-partial" | "lifo-cap" | "faults" | "spill-reload" | "ckpt-cap"
-                                    // | "ckpt-cost" | "ckpt-disk"
+                                    // | "ckpt-cost" | "ckpt-disk" | "ckpt-image"
   pure val MAX_OPENS_OVR = 0        // 0 uses CONFIG default
   pure val MAX_DECODE_OVR = 0       // 0 uses CONFIG default
   pure val TRACK_WITNESSES = false  // true only during trace/witness generation so TLC merges states
@@ -2662,8 +2664,9 @@ module hy41PagedKv {
           kv.written == PAGE_TOKENS and kv.tenant == expTen and branchesAgreeAt(kv.branch, sl.branch, b) and
           prefixImageTag(kv.imgMode, b) == prefixImageTag(sl.imgMode, b)
         }),
-        // Restored turn checkpoint matches effective tenant and image mode
-        sl.restoredPos == 0 or (sl.restoredTenant == sl.tenant and branchesAgreePrefix(sl.restoredBranch, sl.branch, sl.restoredPos)),
+        // The restored turn checkpoint has the tenant, the tokens and the images of this text up to its place
+        sl.restoredPos == 0 or (sl.restoredTenant == sl.tenant and branchesAgreePrefix(sl.restoredBranch, sl.branch, sl.restoredPos) and
+          blockImageTag(sl.restoredImgMode, 0, sl.restoredPos) == blockImageTag(sl.imgMode, 0, sl.restoredPos)),
       }
     }),
   }
@@ -2796,7 +2799,10 @@ module hy41PagedKv {
     st.tailCkpts.indices().forall(i => {
       val tc = st.tailCkpts.nth(i)
       tc.tokens > 0 and tc.tokens % PAGE_TOKENS != 0 and prefixSafe(tc.tokens, tc.imgMode) and
-      tc.tailWrittenTenant == tc.tenant and branchesAgreePrefix(tc.tailWrittenBranch, tc.branch, tc.tokens)
+      tc.tailWrittenTenant == tc.tenant and branchesAgreePrefix(tc.tailWrittenBranch, tc.branch, tc.tokens) and
+      blockImageTag(tc.tailWrittenImgMode, 0, tc.tokens) == blockImageTag(tc.imgMode, 0, tc.tokens) and
+      // and its last full page has the images of its text
+      (not(tc.hasParentKey) or tc.parentKey.prefixImg == prefixImageTag(tc.imgMode, tc.tokens / PAGE_TOKENS - 1))
     }),
   }
 
@@ -2907,13 +2913,9 @@ module hy41PagedKv {
   val witnessOptionalStored = not(st.wit.contains("optional-stored"))
   val witnessOptionalAfterImage = not(st.wit.contains("optional-stored-after-image"))
   val witnessShrinkThreeLevels = not(st.wit.contains("shrink-evicts-three-levels"))
-  // Two pages with equal blocks and different images before them.
-  val witnessImagesOneBlock = NODE_IDS.forall(i => NODE_IDS.forall(j => {
-    val a = st.nodes.get(i)
-    val b = st.nodes.get(j)
-    or {
-      not(a.alive), not(b.alive), a.key == b.key,
-      { ...a.key, prefixImg: 0 } != { ...b.key, prefixImg: 0 },
-    }
-  }))
+  // Two pages with equal blocks and different images before them, each in the tree or on the disk
+  val witnessImagesOneBlock = {
+    val pageKeys = NODE_IDS.filter(i => st.nodes.get(i).alive).map(i => st.nodes.get(i).key).union(st.diskPages.keys())
+    pageKeys.map(k => { ...k, prefixImg: 0 }).size() == pageKeys.size()
+  }
 }

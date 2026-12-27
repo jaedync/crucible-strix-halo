@@ -529,6 +529,35 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
     m.Pool().CheckInvariants();
   }
 
+  // Guard 3e: three texts with equal tokens and equal images in the third page, and different images before it. Two of them
+  // have equal tokens everywhere. Each text gets its own pages.
+  {
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 3;
+    o.pages_per_segment = 16;
+    o.initial_segments = o.max_segments = 1;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    ConfStorage store(o);
+    ConfSlot s0(store, 0), s1(store, 1), s2(store, 2);
+    hf::Hy4FlashPagedKvManager m(store, o);
+    std::vector<PageKey> third;
+    for (int img_mode : {0, 1, 2}) {
+      const uint64_t seq = uint64_t(img_mode) + 1;
+      const auto open = m.OpenSequence(img_mode, seq, seq, kLocalTenant, "fast", MakeTokens(0, img_mode, 193), MakeImages(img_mode, 193));
+      CONF_CHECK(open.admitted, "guard3e open");
+      m.MarkWrittenTokens(seq, 192);
+      m.CanonicalizeCompletedBlocks(img_mode, seq, 3);
+      const auto key = m.Pool().SequenceBlockKey(seq, 2);
+      CONF_CHECK(key.has_value(), "guard3e key");
+      for (const PageKey& other : third) {
+        CONF_CHECK(key->image_digest == other.image_digest && !(*key == other), "guard3e: one key for two images before the page");
+      }
+      third.push_back(*key);
+    }
+  }
+
   // Guard 4: policy, exact_mode mid-prompt/written-tokens/bypass/refresh guards and exact spill_identity isolation.
   {
     const fs::path exact_dir = dir / "exact_spill";
@@ -1168,6 +1197,6 @@ int main(int argc, char** argv) {
   }
   RunStoreGuardChecks();  // last, so that code_mutants.py shows which store mutants the traces catch
   std::cout << "hy41-paged-kv conformance: replayed " << traces << " traces (" << total_steps
-            << " steps) + 10 direct guard suites: ALL MATCHED\n";
+            << " steps) + 11 direct guard suites: ALL MATCHED\n";
   return 0;
 }

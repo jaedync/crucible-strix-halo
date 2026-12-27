@@ -71,7 +71,7 @@ The age is the number of saves since its last use, plus two.
 A checkpoint far before the end of its text costs less: at 2048 tokens before the end it costs half.
 
 - The model has the steps of the code: `Collect`, `LinkToNearest`, `LinkWithoutPages`, `MeasureEnds`, `Rank`, `EvictFor`, `PassLinkOn` and `EndSave`. It compares costs as whole numbers.
-- `cheapestCheckpointLeaves` and `ranksFollowTexts` do not use these steps. They read the full text of each checkpoint and find the nearest earlier one by its tokens, so a wrong walk in the tree breaks them. A tail whose page is on the disk needs one more rule: when the checkpoint that it links to leaves, it takes over the link of that one. The two properties find this link in the texts too (`knownBefore`).
+- `cheapestCheckpointLeaves` and `ranksFollowTexts` do not use these steps. They read the full text of each checkpoint and find the nearest earlier one by its tokens, so a wrong walk in the tree breaks them. A tail whose page is on the disk needs one more rule: when the checkpoint that it links to leaves, it takes over the link of that one. The two properties find this link in the texts too (`knownBefore`). They read the stored link only to know that the checkpoint that leaves is the one that the tail links to.
 - The action `storeOptional` makes the call of DeepSeek-V4.1 with pinned payloads and a protected tail (`deepseekv41_paged_kv.h:550-564`).
 - `ckpt-cap` and `ckpt-disk-tail` give a grid payload a floor of two payloads in place of four. With the floor of the code, two pinned payloads always leave room, so the store would refuse no optional payload in the model. `store_guards.h` checks the refusal with the floor of the code.
 - The checks use two bytes for a grid payload and three for a tail, because TLC has 32-bit numbers. The traces use the byte counts of the code.
@@ -79,10 +79,11 @@ A checkpoint far before the end of its text costs less: at 2048 tokens before th
 ### Pages after an image
 
 A page key of the code has the hash of all blocks before the page, with their images (`kv_page_pool_types.h:203-216`).
-Two texts can have equal tokens in their third page and different images in the first.
+Two texts can have equal tokens in their third page, and only one of them has an image in the first.
 The key of the model has `prefixImg` for this, so the pages, payloads and disk files of these texts stay apart.
-`ckpt-image` checks two such texts with a payload from `storeOptional`, and `reach-images-one-block` shows that both are in the tree at the same time. `mutant-key-without-ancestors` and `mutant-payload-image-of-block` show what each part prevents.
-The replay stops when one key of the model names two pages of the code, or when a step names a page or a file that the code does not have.
+`ckpt-image` checks two such texts with a payload from `storeOptional`. `reach-images-one-block` shows that it reaches both texts at the same time, one in the tree and one on the disk. `mutant-key-without-ancestors` and `mutant-payload-image-of-block` show what each part prevents.
+The committed traces do not reach both texts at the same time, so guard 3e of `conformance.cpp` checks them on the code. It opens one text without an image and two texts with different images.
+The replay stops when one key of the model names two pages of the code. It also stops when a step names a page or a file that the code does not have.
 
 ### Issue #375 and the review of #491
 
@@ -133,7 +134,7 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
 - Exact code constants: `PAGE_TOKENS = 64`, `SEG_SHIFT = 1024`, `OVERFLOW_SEG = 256`, multimodal image span `[60, 65)` straddling the 64-token block boundary.
 - The model uses 2 slots. `ckpt-cap`, `ckpt-cost`, `ckpt-disk`, `ckpt-disk-tail` and `ckpt-image` have small checkpoint budgets; the other checks have a budget that holds each checkpoint.
 - `ckpt-cost` and `ckpt-disk` use two prompts of 130 tokens that share their first block. `ckpt-cost` has checkpoints at 64, 66, 128 and 130 tokens, and `ckpt-disk` at 64, 128 and 130. `ckpt-disk-tail` uses one prompt, the disk, and all four places.
-- `ckpt-image` uses two prompts of 194 tokens, one with an image and one without, with checkpoints at 128, 192 and 194 tokens, one optional payload, and the disk.
+- `ckpt-image` uses two prompts of 194 tokens, one with an image and one without. It has checkpoints at 128, 192 and 194 tokens, one optional payload, and the disk. The model has one image, and `engine_rules_probe.cpp` and guard 3e compare different images on the code.
 - The base configurations use 1 to 2 segments with 1 to 6 pages per segment (6 pages maximum). Prompts contain 64 to 192 tokens.
 - `admit-partial` uses 1 segment with 6 pages and prompts of 130 or 256 tokens.
 - The traces use up to 3 segments with 2 pages each, up to 8 requests, and three budgets: 512 MiB, zero (only the floors), and the bytes of three grid payloads and two tails of two rows. A trace with a small budget has one tenant and no images, so its checkpoints share texts and compete.
@@ -142,73 +143,79 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
   - Real NVMe filesystem syscalls, sibling directory locks, and write-wear ledgers (covered by `tests/formal/state-spill/`).
   - `RechargeOffGrid` (DeepSeek-V4.1, covered by `tests/paged_kv_coordinator_test.cpp`) and the reuse of checkpoint buffers (NemoChonk, covered by `tests/nemochonk/test_session.cc`).
   - The rounding of the checkpoint cost. The model compares whole numbers and the code compares doubles. In the bounds of the model both give the same order. For two equal costs with different divisors, the doubles can differ in the last bit, and then the newer checkpoint can leave.
+  - The order in which a shrink evicts the branches of a cold fork. The code starts with the last added child (`kv_page_pool_segments.h:162-204`), and the model takes the deepest pages first. The order changes only which free page comes next.
   - Wall-clock pressure backoff timers and `ExpireColdPages` idle timers (expand, shrink, and OOM transitions fire nondeterministically).
   - `RuntimeSession` speculative draft proposal and verification arithmetic (covered by host unit tests in `tests/hy4flash/test_hy4flash_paged_kv.cc`).
 
 ## Results
 
-All 59 checks in `fv.json` gave the expected results for `b7698da` (Quint 0.33.1 and TLC): 11 `pass` checks, 9 `defect-*` checks, 37 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
+All 60 checks in `fv.json` gave the expected results for `b7698da` (Quint 0.33.1 and TLC): 11 `pass` checks, 9 `defect-*` checks, 38 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
 Every safety invariant is broken by at least one model mutant or defect check.
 
 | Check | Expected | Result | Distinct states | Depth | Time (s) |
 | --- | --- | --- | ---: | ---: | ---: |
-| `core` | pass | pass | 67320 | 21 | 147.0 |
-| `admit-wait` | pass | pass | 25474 | 21 | 93.9 |
-| `admit-partial` | pass | pass | 626106 | 25 | 440.9 |
-| `lifo-cap` | pass | pass | 22088 | 18 | 70.3 |
-| `faults` | pass | pass | 92078 | 20 | 57.4 |
-| `spill-reload` | pass | pass | 36679 | 22 | 36.3 |
-| `ckpt-cap` | pass | pass | 295190 | 21 | 193.5 |
-| `ckpt-cost` | pass | pass | 279657 | 36 | 436.6 |
-| `ckpt-disk` | pass | pass | 496804 | 28 | 283.4 |
-| `ckpt-disk-tail` | pass | pass | 137149 | 33 | 76.1 |
-| `defect-h1-admit-stale-match` | violates `tenantIsolation` | violates `tenantIsolation` | 760 | 7 | 84.3 |
-| `defect-h1b-partial-prefix-shared` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 641 | 7 | 84.4 |
-| `defect-h2-lifo-useless-pause` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 170 | 5 | 76.2 |
-| `defect-h3-bind-diff-poison` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 146 | 5 | 119.7 |
-| `defect-h3b-set-segment-poison` | violates `pageConservation` | violates `pageConservation` | 17 | 3 | 74.8 |
-| `defect-375-split-lru` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1598 | 10 | 77.1 |
-| `defect-no-link-pass` | violates `storedLinksLive` | violates `storedLinksLive` | 540 | 8 | 142.4 |
-| `defect-no-disk-link` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 445 | 8 | 52.4 |
-| `defect-no-disk-link-eviction` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 6414 | 11 | 84.6 |
-| `mutant-drop-tenant-check` | violates `tenantIsolation` | violates `tenantIsolation` | 95 | 5 | 83.2 |
-| `mutant-drop-policy-in-tenant` | violates `tenantIsolation` | violates `tenantIsolation` | 95 | 5 | 78.3 |
-| `mutant-drop-alloc-seg-sync` | violates `pageConservation` | violates `pageConservation` | 3 | 2 | 108.6 |
-| `mutant-fork-drop-ref-inc` | violates `refcountExact` | violates `refcountExact` | 36 | 4 | 94.8 |
-| `mutant-shrink-skip-rebind` | violates `noUseAfterFree` | violates `noUseAfterFree` | 144 | 5 | 97.8 |
-| `mutant-decode-skip-rebind` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 30 | 4 | 92.4 |
-| `mutant-decode-skip-make-tail-private` | violates `privatePartialTail` | violates `privatePartialTail` | 129 | 5 | 82.9 |
-| `mutant-canon-unwritten-blocks` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 14 | 3 | 112.3 |
-| `mutant-drop-image-safe-guard` | violates `checkpointSoundness` | violates `checkpointSoundness` | 45 | 4 | 102.8 |
-| `mutant-drop-ckpt-budget-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 11790 | 9 | 125.5 |
-| `mutant-tail-skips-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 8118 | 9 | 159.6 |
-| `mutant-optional-over-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 1885 | 7 | 112.9 |
-| `mutant-half-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 76 | 6 | 94.7 |
-| `mutant-grid-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 1962 | 10 | 122.5 |
-| `mutant-tail-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 4787 | 8 | 89.9 |
-| `mutant-pinned-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 1884 | 7 | 91.0 |
-| `mutant-protected-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 1885 | 7 | 99.7 |
-| `mutant-reload-drops-tail` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 14838 | 14 | 55.4 |
-| `mutant-tie-newest` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 6331 | 12 | 78.4 |
-| `mutant-cost-ignores-age` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 2012 | 10 | 86.2 |
-| `mutant-cost-ignores-bytes` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1671 | 10 | 74.3 |
-| `mutant-cost-ignores-end` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7681 | 12 | 110.6 |
-| `mutant-cost-ignores-link` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 373 | 8 | 79.0 |
-| `mutant-rank-without-incoming` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7681 | 12 | 156.9 |
-| `mutant-link-own-page-only` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 78 | 6 | 132.7 |
-| `mutant-link-farthest` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 371 | 8 | 67.8 |
-| `mutant-fork-is-no-end` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1620 | 10 | 84.8 |
-| `mutant-touch-grid-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 740 | 7 | 70.0 |
-| `mutant-touch-tail-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 460 | 8 | 103.0 |
-| `mutant-save-keeps-old-links` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 30548 | 13 | 119.0 |
-| `mutant-disk-link-drops-chain` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 2609 | 10 | 50.0 |
-| `mutant-spill-read-fail-leaks-page` | violates `spillAndRetiringSound` | violates `spillAndRetiringSound` | 156 | 5 | 76.6 |
-| `mutant-drop-child-detach` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 130 | 5 | 64.5 |
-| `mutant-lifo-pick-oldest` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 66 | 5 | 51.2 |
-| `mutant-corrupt-kvp-accepted` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 2130 | 9 | 56.5 |
-| `traces-base` | violates `witnessCapturedTail` | violates `witnessCapturedTail` | 51874 | 4 | 142.3 |
+| `core` | pass | pass | 67320 | 21 | 235.0 |
+| `admit-wait` | pass | pass | 25474 | 21 | 94.4 |
+| `admit-partial` | pass | pass | 626106 | 25 | 417.9 |
+| `lifo-cap` | pass | pass | 22088 | 18 | 218.5 |
+| `faults` | pass | pass | 92078 | 20 | 234.4 |
+| `spill-reload` | pass | pass | 36679 | 22 | 208.4 |
+| `ckpt-cap` | pass | pass | 295190 | 21 | 410.4 |
+| `ckpt-cost` | pass | pass | 279657 | 36 | 630.7 |
+| `ckpt-disk` | pass | pass | 496804 | 28 | 432.7 |
+| `ckpt-disk-tail` | pass | pass | 137149 | 33 | 251.5 |
+| `ckpt-image` | pass | pass | 693863 | 23 | 677.2 |
+| `defect-h1-admit-stale-match` | violates `tenantIsolation` | violates `tenantIsolation` | 760 | 7 | 184.5 |
+| `defect-h1b-partial-prefix-shared` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 641 | 7 | 202.0 |
+| `defect-h2-lifo-useless-pause` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 170 | 5 | 169.4 |
+| `defect-h3-bind-diff-poison` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 146 | 5 | 185.3 |
+| `defect-h3b-set-segment-poison` | violates `pageConservation` | violates `pageConservation` | 17 | 3 | 182.0 |
+| `defect-375-split-lru` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1598 | 10 | 121.5 |
+| `defect-no-link-pass` | violates `storedLinksLive` | violates `storedLinksLive` | 540 | 8 | 109.9 |
+| `defect-no-disk-link` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 445 | 8 | 116.2 |
+| `defect-no-disk-link-eviction` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 6414 | 11 | 124.9 |
+| `mutant-drop-tenant-check` | violates `tenantIsolation` | violates `tenantIsolation` | 95 | 5 | 106.9 |
+| `mutant-drop-policy-in-tenant` | violates `tenantIsolation` | violates `tenantIsolation` | 95 | 5 | 71.2 |
+| `mutant-drop-alloc-seg-sync` | violates `pageConservation` | violates `pageConservation` | 3 | 2 | 67.6 |
+| `mutant-fork-drop-ref-inc` | violates `refcountExact` | violates `refcountExact` | 36 | 4 | 71.1 |
+| `mutant-shrink-skip-rebind` | violates `noUseAfterFree` | violates `noUseAfterFree` | 144 | 5 | 68.9 |
+| `mutant-decode-skip-rebind` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 30 | 4 | 71.8 |
+| `mutant-decode-skip-make-tail-private` | violates `privatePartialTail` | violates `privatePartialTail` | 129 | 5 | 79.5 |
+| `mutant-canon-unwritten-blocks` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 14 | 3 | 87.0 |
+| `mutant-drop-image-safe-guard` | violates `checkpointSoundness` | violates `checkpointSoundness` | 45 | 4 | 141.2 |
+| `mutant-drop-ckpt-budget-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 11790 | 9 | 95.6 |
+| `mutant-tail-skips-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 8118 | 9 | 92.8 |
+| `mutant-optional-over-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 1885 | 7 | 97.1 |
+| `reach-images-one-block` | violates `witnessImagesOneBlock` | violates `witnessImagesOneBlock` | 1568 | 9 | 166.9 |
+| `mutant-key-without-ancestors` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1358 | 8 | 251.9 |
+| `mutant-tail-ignores-images` | violates `tenantIsolation` | violates `tenantIsolation` | 5264 | 13 | 88.0 |
+| `mutant-payload-image-of-block` | violates `checkpointSoundness` | violates `checkpointSoundness` | 32 | 4 | 143.1 |
+| `mutant-half-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 76 | 6 | 85.5 |
+| `mutant-grid-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 1962 | 10 | 85.8 |
+| `mutant-tail-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 4787 | 8 | 93.7 |
+| `mutant-pinned-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 1884 | 7 | 90.2 |
+| `mutant-protected-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 1885 | 7 | 107.6 |
+| `mutant-reload-drops-tail` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 14752 | 14 | 120.9 |
+| `mutant-tie-newest` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 6331 | 12 | 115.2 |
+| `mutant-cost-ignores-age` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 2012 | 10 | 100.3 |
+| `mutant-cost-ignores-bytes` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1671 | 10 | 93.0 |
+| `mutant-cost-ignores-end` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7681 | 12 | 157.0 |
+| `mutant-cost-ignores-link` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 373 | 8 | 140.0 |
+| `mutant-rank-without-incoming` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7681 | 12 | 151.8 |
+| `mutant-link-own-page-only` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 78 | 6 | 153.9 |
+| `mutant-link-farthest` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 371 | 8 | 125.5 |
+| `mutant-fork-is-no-end` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1620 | 10 | 168.0 |
+| `mutant-touch-grid-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 740 | 7 | 188.9 |
+| `mutant-touch-tail-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 460 | 8 | 164.9 |
+| `mutant-save-keeps-old-links` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 30548 | 13 | 240.8 |
+| `mutant-disk-link-drops-chain` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 2609 | 10 | 166.4 |
+| `mutant-spill-read-fail-leaks-page` | violates `spillAndRetiringSound` | violates `spillAndRetiringSound` | 156 | 5 | 159.5 |
+| `mutant-drop-child-detach` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 130 | 5 | 157.5 |
+| `mutant-lifo-pick-oldest` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 66 | 5 | 132.3 |
+| `mutant-corrupt-kvp-accepted` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 2130 | 9 | 163.9 |
+| `traces-base` | violates `witnessCapturedTail` | violates `witnessCapturedTail` | 51874 | 4 | 456.0 |
 
-- **Conformance replay (`replay.py`, ASan+UBSan):** 225 ITF traces (200 random runs and 25 witness traces, 10780 steps total) plus 10 direct guard suites all matched the real C++ headers. After each step the harness compares the canonical blocks (`SequenceBlockKey`), the set of checkpoints in the store, their bytes and last uses, their links and costs, and the payloads that must replace a file.
+- **Conformance replay (`replay.py`, ASan+UBSan):** 225 ITF traces (200 random runs and 25 witness traces, 10780 steps total) plus 11 direct guard suites all matched the real C++ headers. After each step the harness compares the canonical blocks (`SequenceBlockKey`), the set of checkpoints in the store, their bytes and last uses, their links and costs, and the payloads that must replace a file.
 - **Trace invariants (`check_traces.py`):** All 17 invariants hold in all 11005 states of the 225 traces, and the committed file is the one that the model makes.
 - **Code mutants (`code_mutants.py`):** 63 of 63 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_segments.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
