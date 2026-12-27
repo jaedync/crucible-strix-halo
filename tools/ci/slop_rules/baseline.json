@@ -116,7 +116,7 @@
         "tests/service/test_start_wait.py": 1,
         "tests/test_swarm_soak.py": 7,
         "tools/tests/test_prime_graders_v2.py": 2,
-        "tools/tests/test_release_perf_canary.py": 1
+        "tools/tests/test_release_perf_canary_cli.py": 1
       }
     },
     "py-except-pass": {
