@@ -1,5 +1,5 @@
 // The paged KV spill store inside one engine: the controller thread, the worker thread, a kill and a restart.
-// Code at cdc765a: engine/runtime/kv_spill_io.h (IO) and engine/runtime/kv_spill_policy.h (PO).
+// Code at b7698da: engine/runtime/kv_spill_io.h (IO) and engine/runtime/kv_spill_policy.h (PO).
 // One action is one critical section (mu_ or disk_mu_) or one system call on a page file. The tags [P..] name the platform
 // rules that platform_probe.py checks. siblings.qnt has the folders of other engines, so siblings_->Bytes() is 0 here.
 module store {
@@ -17,7 +17,7 @@ module store {
   pure val READ_CAN_FAIL = false    // openat or read can fail on a good file (EMFILE, ENFILE, EIO)
   // F6: a read that failed for another reason than ENOENT or a wrong content removes nothing.
   pure val FIX_READ_ERROR = true
-  pure val PENDING_FIRST = true   // HasPendingPage before HasPage (PO:47, PO:143)
+  pure val PENDING_FIRST = true   // HasPendingPage before HasPage (PO:48, PO:145)
   pure val STOP_AFTER_LOSS = false  // true: a run ends at the first wrong removal (the conformance traces)
 
   type Job = { id: int, key: str }
@@ -37,7 +37,7 @@ module store {
   // The controller
   var c: Reader
   var nextId: int                   // the id of the next job; the job keeps its RAM page until the completion is drained
-  var freed: Set[int]             // jobs whose page went back to the pool (CompleteSpill, kv_page_pool.h:999-1020)
+  var freed: Set[int]             // jobs whose page went back to the pool (CompleteSpill, kv_page_pool.h:1002-1023)
   var ckpt: str                   // an off-grid checkpoint on key A: "none", "check" (the next prune looks), "clean"
   // Ghosts
   var live: Set[str]              // written, recorded, and since then not evicted by the cap and not bad on the disk
@@ -86,15 +86,15 @@ module store {
   }
 
   // --- The controller thread ----------------------------------------------------------------------------------------------
-  // Only accepted page jobs enter the queue (PO:110-122, IO:940-950). A failed extraction returns the page directly.
-  // The page stays Spilling until the controller drains its completion. The eviction triggers a prune (PO:38-41).
+  // Only accepted page jobs enter the queue (PO:112-124, IO:940-950). A failed extraction returns the page directly.
+  // The page stays Spilling until the controller drains its completion. The eviction triggers a prune (PO:39-42).
   action enqueue(k: str): bool = all {
     up, c.pc == "idle", nextId <= MAX_JOBS,
     queue' = queue.append({ id: nextId, key: k }), nextId' = nextId + 1,
     ckpt' = if (k == "A") "check" else ckpt,
     up' = up, w' = w, lru' = lru, done' = done, c' = c, freed' = freed, keepDisk, keepGhosts,
   }
-  // DrainCompleted swaps the completed jobs under mu_ (IO:774-779). CompleteSpills returns only these pages (PO:217-224).
+  // DrainCompleted swaps the completed jobs under mu_ (IO:774-779). CompleteSpills returns only these pages (PO:213-220).
   action drain = all {
     up, c.pc == "idle", done.length() > 0,
     done' = [], freed' = freed.union(done.indices().map(i => done[i].id)),
@@ -131,8 +131,8 @@ module store {
       live' = live, recorded' = recorded, rots' = rots, wrongPrune' = wrongPrune,
     }
   }
-  // PruneOrphanedOffGridCheckpoints (PO:32-57) for a checkpoint whose page left RAM. It returns at once when no eviction came
-  // and prune_recheck is false (PO:39). First HasPendingPage under mu_ (PO:47, IO:829-838).
+  // PruneOrphanedOffGridCheckpoints (PO:32-59) for a checkpoint whose page left RAM. It returns at once when no eviction came
+  // and prune_recheck is false (PO:40). First HasPendingPage under mu_ (PO:48, IO:829-838).
   action pruneStart = {
     val seen = if (PENDING_FIRST) pending(queue, w, "A") else inMap(lru, "A")
     all {
@@ -142,7 +142,7 @@ module store {
       up' = up, queue' = queue, w' = w, lru' = lru, done' = done, nextId' = nextId, freed' = freed, keepDisk, keepGhosts,
     }
   }
-  // Then HasPage under disk_mu_ (PO:47, IO:840-844). On disk: keep it and set prune_recheck (PO:48). Else drop it (PO:51-52).
+  // Then HasPage under disk_mu_ (PO:48, IO:840-844). On disk: keep it and set prune_recheck (PO:49). Else drop it (PO:53-54).
   action pruneEnd = {
     val seen = if (PENDING_FIRST) inMap(lru, "A") else pending(queue, w, "A")
     all {

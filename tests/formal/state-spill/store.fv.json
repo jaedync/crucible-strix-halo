@@ -14,7 +14,7 @@
     "noOrphanStaging",
     "stopFinishesJobs"
   ],
-  "syncCommit": "cdc765a",
+  "syncCommit": "b7698da",
   "covers": [
     {
       "path": "engine/runtime/kv_spill_io.h",
@@ -204,7 +204,7 @@
     {
       "name": "mutant-release-ignores-pending-spills",
       "base": "fix-f3",
-      "mirrors": "kv_spill_policy.h:217-220: the controller frees every spilling page, including pages with pending writes",
+      "mirrors": "kv_spill_policy.h:213-216: the controller frees every spilling page, including pages with pending writes",
       "replace": [
         {
           "from": "freed' = freed.union(done.indices().map(i => done[i].id))",
@@ -218,7 +218,7 @@
     {
       "name": "mutant-page-before-pending",
       "base": "fix-f3",
-      "mirrors": "kv_spill_policy.h:47 with HasPage before HasPendingPage",
+      "mirrors": "kv_spill_policy.h:48 with HasPage before HasPendingPage",
       "replace": [
         {
           "from": "pure val PENDING_FIRST = true ",
@@ -246,7 +246,7 @@
     {
       "name": "mutant-no-recheck",
       "base": "fix-f3",
-      "mirrors": "kv_spill_policy.h:48 without `prune_recheck = true`",
+      "mirrors": "kv_spill_policy.h:49 without `prune_recheck = true`",
       "replace": [
         {
           "from": "ckpt' = if (seen) \"check\" else \"none\"",
