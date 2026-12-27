@@ -341,6 +341,9 @@ pub struct Batch {
     pub prefill_cursor: Option<i64>,
     pub prefill_copied: i64,
     pub last_step: f64,
+    /// The last decode round ran while a prompt waited, and no prefill ran since: the end of that round
+    /// counts for all decoders.
+    pub(super) prompt_waited: bool,
     last_prefill_id: Option<u64>,
     nano_burst: Option<(f64, u8)>,
     pub pack_enter: usize,
@@ -430,6 +433,7 @@ impl Batch {
             prefill_cursor: None,
             prefill_copied: 0,
             last_step: f64::NEG_INFINITY,
+            prompt_waited: false,
             last_prefill_id: None,
             nano_burst: None,
             pack_enter: PACK_ENTER,

@@ -458,7 +458,13 @@ impl Batch {
         let nano_tail = self.nano_tail(&ready, &pending);
         // A slow step can exceed the normal decode deadline. The interleaved chunk already gives
         // this decoder a pass, so do not let that deadline postpone the chunk past the burst limit.
-        let last_step = if nano_tail { now } else { self.step_clock(&ready) };
+        // Slow clients can read in turns, so each round leaves out a decoder that comes back with an old clock. After a
+        // round that a prompt waited for, the end of that round counts for all decoders: the prompt gets one chunk.
+        let last_step = match (nano_tail, self.prompt_waited) {
+            (true, _) => now,
+            (_, true) => self.last_step,
+            _ => self.step_clock(&ready),
+        };
         let action = choose_with(now, &ready, &pending, last_step, self.prefill_rate, options);
         let Some(mut action) = action else { return Ok(false) };
         if let Action::Prefill(target) = action {
@@ -476,6 +482,7 @@ impl Batch {
         match action {
             Action::Prefill(target) => {
                 self.nano_burst = None;
+                self.prompt_waited = false;
                 let batch = self.prefill_batch_candidates(target, &pending)?;
                 if batch.len() >= 2 {
                     self.prefill_batch(&batch)?;
@@ -504,6 +511,7 @@ impl Batch {
                     }
                 }
                 self.finish_decode_round(target);
+                self.prompt_waited = !pending.is_empty();
             }
         }
         self.sync_count();

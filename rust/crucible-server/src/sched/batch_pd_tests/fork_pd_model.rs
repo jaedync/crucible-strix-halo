@@ -173,6 +173,8 @@ struct Engine {
     victim: u64,
     stopper: u64,
     tickets: HashSet<usize>,
+    /// The ID that the log lines of each job show: the one of its first open, or of the job whose slot it took.
+    shown: BTreeMap<&'static str, u64>,
     faults: Vec<String>,
 }
 
@@ -190,6 +192,7 @@ impl Engine {
         // Each job has its own seed, as the choices of a real request have.
         let job = int_of(request.get("seed")).expect("seed") as usize;
         let attr = self.jobs[job];
+        self.shown.entry(attr.name).or_insert(id);
         let rows = request.get("ids").and_then(Value::as_list).expect("ids").len() as i64;
         let max = int_of(request.get("max_tokens")).expect("max_tokens");
         if attr.constr && want == "pending" {
@@ -267,6 +270,7 @@ impl Engine {
         if self.jobs[job].tenant != self.jobs[lease.job].tenant || rows <= lease.rows + lease.count {
             self.faults.push(format!("append to {id} does not extend its request"));
         }
+        self.shown.insert(self.jobs[job].name, self.shown[self.jobs[lease.job].name]);
         *lease = Lease {
             job,
             rows,
@@ -583,9 +587,11 @@ impl Replay {
         1
     }
 
-    /// Make the choice of Batch::schedule the choice of the trace: only times decide between the legal commands.
+    /// Make the choice of Batch::schedule the choice of the trace: only times and the turn of the
+    /// prompt decide between the legal commands.
     fn steer(&mut self, prefill: Option<u64>) {
         let now = self.batch.mono();
+        self.batch.prompt_waited = false;
         for (id, entry) in &mut self.batch.active {
             entry.capped_at = None;
             entry.last_step = entry.ready.then_some(if prefill.is_some() { now } else { now - 1000.0 });
@@ -715,7 +721,9 @@ impl Replay {
         assert!(engine.faults.is_empty(), "{at_step}: {:?}", engine.faults);
     }
 
+    /// The spec names a paused job by the engine ID of its last open. The worker keeps the ID of the first one.
     fn check_paused(&self, model: &Value) {
+        let engine = lock(&self.engine);
         let real: Vec<_> = self
             .batch
             .paused
@@ -731,7 +739,7 @@ impl Replay {
                 (
                     text(p, "job").to_string(),
                     num(at(p, "gen")),
-                    num(at(p, "orig")),
+                    engine.shown[text(p, "job")] as i64,
                     num(at(p, "epoch")),
                     num(at(p, "at")),
                 )
@@ -774,7 +782,9 @@ impl Replay {
             assert_eq!(lease.held, n("heldAt") >= 0, "{at_step}: engine hold of {id}");
             assert_eq!(entry.pause_at, positive(n("pauseAt")), "{at_step}: pause_at of {id}");
             assert_eq!(entry.effective_max_tokens(), n("max"), "{at_step}: max_tokens of {id}");
-            assert_eq!(entry.original_request_id.unwrap_or(0) as i64, n("orig"), "{at_step}: original ID of {id}");
+            let resumed = (n("orig") != 0).then(|| engine.shown[text(e, "job")]);
+            assert_eq!(entry.original_request_id, resumed, "{at_step}: original ID of {id}");
+            assert_eq!(entry.shown_id(id), engine.shown[text(e, "job")], "{at_step}: shown ID of {id}");
             assert_eq!(entry.prefix_cut > 0, flag(e, "cut"), "{at_step}: prefix cut of {id}");
         }
     }

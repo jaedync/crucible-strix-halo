@@ -1,6 +1,6 @@
 //! Queueing, arrival ordering, slot selection, request admission, pause/resume, cancellation, and PD retry.
 use super::{
-    id_value, key_error, protocol, Batch, LiveRequest, PausedAdmit, PausedJob, PdRetry, STAGE_POLL_SECONDS,
+    as_id, id_value, key_error, protocol, Batch, LiveRequest, PausedAdmit, PausedJob, PdRetry, STAGE_POLL_SECONDS,
     WAITING_LIMIT,
 };
 use crate::sched::backend::{error_event, QUEUED_SECONDS};
@@ -482,7 +482,12 @@ impl Batch {
     /// COMPILE_POLL_SECONDS. Other turns may take the free slot. After COMPILE_WAIT_SECONDS it ends with
     /// COMPILE_TIMEOUT. A turn whose implicit grammar the engine refused, or did not compile in
     /// IMPLICIT_WAIT_SECONDS, opens again at once without it. So do the next such turns, until a grammar opens.
-    pub(super) fn compile_pending(&mut self, entry: LiveRequest, resumed: Option<PausedJob>) -> SchedResult<()> {
+    pub(super) fn compile_pending(
+        &mut self,
+        id: u64,
+        entry: LiveRequest,
+        resumed: Option<PausedJob>,
+    ) -> SchedResult<()> {
         let job = entry.job.clone();
         self.free_contexts.push(entry.slot_context);
         let now = self.mono();
@@ -490,9 +495,8 @@ impl Batch {
         let slow = self.grammars_are_slow || now - first > constraint::IMPLICIT_WAIT_SECONDS;
         if slow && job.drop_implicit_constraint() {
             self.grammars_are_slow = true;
-            let id = job.request_id().map_or(Value::Null, id_value);
             let error = Value::str(constraint::PENDING_CODE);
-            self.shared.emit(&lines::engine_error_line_now(&id, "open", Some(&error), true));
+            self.shared.emit(&lines::engine_error_line_now(&id_value(entry.shown_id(id)), "open", Some(&error), true));
         }
         let dropped = job.constraint_dropped();
         if now - first > constraint::COMPILE_WAIT_SECONDS && !dropped {
@@ -623,9 +627,9 @@ impl Batch {
         self.active.insert(id, entry);
         job.show_admitted(0);
         let now = self.now();
-        // A second open has another engine ID. The log lines keep the one that the list shows.
-        let request_id = job.request_id().unwrap_or(id);
         job.with_turn(|turn| {
+            // A second open has another engine ID. The log lines keep the reserved ID, or else the ID of the first open.
+            let request_id = job.request_id().or_else(|| as_id(turn.get("request_id"))).unwrap_or(id);
             turn.insert("request_id".into(), id_value(request_id));
             turn.insert("t_admit".into(), Value::Float(now));
             turn.insert("t_first_gpu".into(), Value::Float(now));

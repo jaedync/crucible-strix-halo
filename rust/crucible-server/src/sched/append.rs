@@ -202,7 +202,7 @@ impl Batch {
                     // A grammar that compiles and a full pool are normal: the usual path waits for them.
                     let text = error.and_then(Value::as_str);
                     if !constraint::pending(text) && !text.is_some_and(|t| t.starts_with("kv_pool_busy:")) {
-                        self.shared.emit(&lines::engine_error_line_now(&id_value(id), "append", error, true));
+                        self.shared.emit(&lines::engine_error_line_now(&self.logged_id(id), "append", error, true));
                     }
                 }
                 _ => return protocol("The engine rejected the batch command. Check its stderr log."),

@@ -121,6 +121,43 @@ fn a_slow_implicit_grammar_opens_without_it() {
     }
 }
 
+/// A further choice and a think-cap continuation reserve no ID. Each open gives them a new engine ID, and all of their
+/// log lines keep the first one.
+#[test]
+fn the_line_of_a_dropped_grammar_has_the_id_of_the_request() {
+    // The first refusal comes as a pending grammar, the second one as an error.
+    for (refusal, paused) in [(PENDING, false), (PENDING, true), (REFUSALS[1], false), (REFUSALS[1], true)] {
+        let note = format!("{refusal} paused={paused}");
+        let (mut s, j) = start(true, paused, false);
+        let shown = if paused { 4 } else { 1 };
+        if paused {
+            // The open before the pause wrote it.
+            j.turn_set("request_id", Value::Int(4));
+        }
+        s.batch.grammars_are_slow = true;
+        s.link.respond(answer_grammar(refusal));
+        s.batch.admit().unwrap();
+        if !s.batch.running(&j) {
+            s.batch.admit().unwrap();
+        }
+        assert!(s.batch.running(&j) && j.request_id().is_none() && j.constraint_dropped(), "{note}");
+        let lines = s.sink.lines();
+        let line = lines.iter().find_map(|line| line.strip_prefix("crucible_engine_error ")).expect("an error line");
+        assert_eq!(as_id(v(line).get("request_id")), Some(shown), "{note}");
+        // The crucible_turn line has the ID of the turn.
+        assert_eq!(as_id(j.turn_get("request_id").as_ref()), Some(shown), "{note}");
+        let (&id, entry) = s.batch.active.first().expect("the open request");
+        assert_eq!((id, entry.shown_id(id)), (2, shown), "{note}");
+        assert_eq!(as_id(Some(&s.batch.logged_id(id))), Some(shown), "{note}: a later error");
+        s.link.respond(|_| {
+            let pause = r#"{"event":"paused","request_id":2,"slot_generation":2,"reason":"kv_pool_lifo"}"#;
+            vec![v(pause), batch_end("prefill")]
+        });
+        s.batch.command(crate::dict! {"op" => "prefill", "request_id" => 2i64}, Some(3)).expect("a pause");
+        assert_eq!(s.batch.paused.front().map(|pj| pj.original_request_id), Some(shown), "{note}");
+    }
+}
+
 /// The grammar compiles in milliseconds. A later request that takes the slot meanwhile keeps it for its full reply.
 #[test]
 fn a_job_with_an_implicit_grammar_keeps_its_place_while_it_compiles() {

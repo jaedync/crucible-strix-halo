@@ -36,7 +36,6 @@ struct CommandAccum {
 
 struct CommandCtx<'a> {
     op: &'a str,
-    payload: &'a Value,
     request_id: Option<u64>,
     selected: &'a [u64],
 }
@@ -213,6 +212,11 @@ impl Batch {
         Ok(())
     }
 
+    /// The ID in the log lines of an open request. The engine can know the request by another ID.
+    pub(in crate::sched) fn logged_id(&self, id: u64) -> Value {
+        id_value(self.active.get(&id).map_or(id, |entry| entry.shown_id(id)))
+    }
+
     fn ingest_error_event(
         &mut self,
         event: Value,
@@ -230,8 +234,7 @@ impl Batch {
                 self.check_dead(&event, &acc.finished, ctx.selected)?
             };
             let error = event.get("error").cloned();
-            let request = self.active.get(&dead_id).map_or(dead_id, |entry| entry.shown_id(dead_id));
-            self.emit(&lines::engine_error_line_now(&id_value(request), ctx.op, error.as_ref(), true));
+            self.emit(&lines::engine_error_line_now(&self.logged_id(dead_id), ctx.op, error.as_ref(), true));
             if in_part {
                 acc.part_dead.insert(dead_id);
                 acc.part.push(event);
@@ -246,9 +249,11 @@ impl Batch {
         let text = error.and_then(Value::as_str);
         let waits = self.waits_for_grammar(ctx, text) || text.is_some_and(|e| e.starts_with("kv_pool_busy:"));
         if ctx.op != "open" || !waits {
-            let shown = ctx.request_id.and_then(|id| Some(id_value(self.active.get(&id)?.shown_id(id))));
-            let ids = || ctx.payload.get("request_id").or(ctx.payload.get("request_ids")).cloned();
-            let request = shown.or_else(ids).unwrap_or(Value::Null);
+            let request = match (ctx.request_id, ctx.selected) {
+                (Some(id), _) => self.logged_id(id),
+                (None, []) => Value::Null,
+                (None, ids) => Value::List(ids.iter().map(|id| self.logged_id(*id)).collect()),
+            };
             self.emit(&lines::engine_error_line_now(&request, ctx.op, error, is_true(event.get("recoverable"))));
         }
         // An open may be refused before it leases a slot; a prefill may end its own request when an image
@@ -408,7 +413,7 @@ impl Batch {
         if opens_again {
             let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
             let resumed = self.resuming_job.take();
-            self.compile_pending(entry, resumed)?;
+            self.compile_pending(id, entry, resumed)?;
             self.sync_count();
             return Ok((start, end));
         }
@@ -566,7 +571,7 @@ impl Batch {
         let _in_flight_guard =
             self.note_in_flight(op, in_flight_now, |id| selected.contains(&id) || decoders.contains(&id));
         self.send_command_wire(&payload, request_id, open)?;
-        let ctx = CommandCtx { op, payload: &payload, request_id, selected: &selected };
+        let ctx = CommandCtx { op, request_id, selected: &selected };
         let mut acc = CommandAccum::default();
         let mut part_start = start;
         let (boundary, engine_s) = loop {
