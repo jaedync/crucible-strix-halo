@@ -113,6 +113,7 @@ def packed(client, batch, spec):
 def decode(run, width, spec, reference):
     rows, sensors, rates, seconds, proofs = [], [], [], [], []
     fallback = run.family == "inkling2" and width >= 4 and spec > 0
+    serial = run.family == "muse_glimmer" and width > 1 and spec > 0
     for i in range(run.args.runs):
         with Meter(run.pid) as meter:
             batch = wave(run, width, spec, i)
@@ -121,11 +122,16 @@ def decode(run, width, spec, reference):
         rate, overlap = aggregate(batch)
         rates.append(rate)
         seconds.append(overlap)
-        proofs.append(packed(run.client, batch, 0 if fallback else spec))
+        proof = packed(run.client, batch, 0 if fallback or serial else spec)
+        proofs.append({"serial_slots": width} if serial else proof)
     suffix = "spec_request_ar" if fallback else "spec" if spec else "plain"
     label = f"decode.c{width}.{suffix}"
     record(run, label, rows, sensors, decode_tok_s=median(rates), overlap_s=min(seconds),
-           packed_width=width, lane_tok_s=median(r["decode_tok_s"] for r in rows))
+           scheduler_width=width, packed_width=1 if serial else width,
+           lane_tok_s=median(r["decode_tok_s"] for r in rows))
+    if serial:
+        for key in run.selected(EXACT, PERF):
+            run.note(key, f"Muse verifies exact drafts serially at C={width}.")
     run.row["samples"][label]["proofs"] = proofs
     if fallback:
         for key in run.selected(EXACT, PERF):

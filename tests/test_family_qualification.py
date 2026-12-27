@@ -41,6 +41,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(dict(data=entries))
         flags = dict(crucible_exact=os.environ["CRUCIBLE_EXACT"] == "1", thinking_loop_guard=s.args.thinking_loop_guard == "on")
         arch = "nemochonk" if s.args.model_id.startswith("nemo") else "qwen4_moe"
+        flags["crucible_nemo_trunk_enabled"] = "--trunk" in sys.argv
+        flags["dflash_enabled"] = "--dflash" in sys.argv and s.fault != "no-draft"
+        if s.args.model_id.startswith("muse"):
+            arch = "muse_glimmer"
         if s.fault == "wrong-pack":
             arch = "unexpected"
         routes = {
@@ -113,7 +117,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             usage = dict(prompt_tokens=6, completion_tokens=2)
             out = dict(usage=usage, choices=[dict(message=message)])
-            events = [dict(choices=[dict(delta=message, finish_reason="stop")]), dict(usage=usage), "[DONE]"]
+            finish = None if self.server.fault == "unfinished" else "stop"
+            events = [dict(choices=[dict(delta=message, finish_reason=finish)]), dict(usage=usage), "[DONE]"]
         print("crucible_turn " + json.dumps(dict(client_request_id=self.rid,
                                                tool_tokens=int(self.server.fault == "accounting"))), flush=True)
         if not req["stream"]:
@@ -145,8 +150,6 @@ class Handler(BaseHTTPRequestHandler):
         s, name, ids = self.server, self.rid, req["prompt"]
         if name.startswith(("cancel-", "disconnect", "fair-long")):
             return self.held(req)
-        if name.startswith("fair-short"):
-            s.release.set()
         key = tuple(ids)
         tenant = "a"
         if s.bridge:
@@ -157,6 +160,8 @@ class Handler(BaseHTTPRequestHandler):
         if s.fault == "tenant":
             tenant = "a"
         cached = 0
+        if req["cache_control"] == "bypass" and s.fault == "publish":
+            s.prefixes.add((tenant, key))
         if req["cache_control"] == "auto":
             cached = max((len(p) for t, p in s.prefixes if t == tenant and key[:len(p)] == p), default=0)
             if cached and s.restored:
@@ -171,6 +176,12 @@ class Handler(BaseHTTPRequestHandler):
             cached = min(cached, 64)
         wrong = (s.fault == "diverge" and cached) or name.startswith(f"wave-{s.fault}-")
         self.stream(req, len(ids), min(len(ids)-1, cached), 20 + int(bool(wrong)))
+        if name.startswith("fair-short"):
+            # Wait for the ID consumer to close before releasing the long request.
+            self.connection.settimeout(5)
+            with contextlib.suppress(ConnectionResetError):
+                self.connection.recv(1)
+            s.release.set()
 
     def held(self, req):
         s = self.server
@@ -188,7 +199,8 @@ class Handler(BaseHTTPRequestHandler):
         if s.fault != "leak":
             s.active.pop(7, None)
         if self.rid.startswith("fair-long"):
-            return self.stream(req, len(req["prompt"]), 0, 20)
+            self.stream(req, len(req["prompt"]), 0, 20)
+            return
         self.reply({"error": {"message": "The request was cancelled."}}, 499)
 
     def stream(self, req, n, cached, token):
@@ -301,14 +313,12 @@ class FamilyQualification(unittest.TestCase):
         (build / "bin").mkdir(parents=True)
         for name in self.suite.MODELS:
             (build / f"libcrucible_{name}.so").touch()
-        program = build / "bin/test_qwen4_e2e_synthetic"
-        program.write_text('#!/bin/sh\ntest -f "$1"\n')
-        program.chmod(0o700)
         with patch("tools.kernel_regs.main", return_value=0) as spills:
             row = self.exercise("all", "none", "--build-dir", build)
         self.assertEqual(row["verdict"], "PASS", row["batteries"])
         self.assertEqual([r["verdict"] for r in row["batteries"].values()], ["PASS"] * 8)
         self.assertEqual(len(spills.call_args.args[0]), 10)
+        self.assertIn("synthetic", [s["phase"] for s in row["servers"]])
         self.assertIn("cold.2047.prefill_tok_s", row["metrics"])
         phases = {r["phase"]: r for r in row["servers"]}
         for flag in ("streams", "vision", "context", "exact"):
@@ -332,6 +342,71 @@ class FamilyQualification(unittest.TestCase):
                     result = row["batteries"][battery]
                     self.assertEqual(result["verdict"], "FAIL", row)
                     self.assertIn(symptom, " ".join(result["errors"]))
+
+    def test_synthetic_programs(self):
+        from tools.qualification.synthetic import command
+        for family, name in [("deepseekv41", "test_deepseekv41_e2e_synthetic"),
+                             ("hy4flash", "test_hy4flash_e2e_gpu"), ("muse_glimmer", "test_muse_glimmer_gpu_parity"),
+                             ("inkling2", "inkling2_plugin_abi_test"), ("glm5next", "test_glm5next_e2e_synthetic"),
+                             ("nemochonk", "nemochonk_plugin_test")]:
+            plugin = self.root / f"libcrucible_{family}.so"
+            (self.root / name).touch()
+            argv = command(self.root, family, plugin, self.root)
+            self.assertEqual(argv[:2], [self.root / name, plugin])
+            if family == "hy4flash":
+                self.assertTrue(argv[2].is_file())
+                self.assertEqual(argv[3], self.root)
+            if family == "inkling2":
+                self.assertEqual(argv[2], "--gpu")
+
+    def test_serialized_short_reply(self):
+        from tools.qualification.checks import check_fairness
+        late = dict(events=[2.1], ttft_ms=1000, cached_tokens=64)
+        with self.assertRaisesRegex(ValueError, "serialized"):
+            check_fairness(late, dict(events=[2.0]), 3000)
+        check_fairness(late, dict(events=[2.2]), 3000)
+
+    def test_no_effective_battery(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = self.suite.main(["--mode", "quick", "--family", "inkling2", "--checkpoint", str(self.root),
+                                    "--bin-dir", str(self.root), "--batteries", "synthetic_plugins,vision_fuzz",
+                                    "--out-dir", str(self.root / "none")])
+        self.assertNotEqual(code, 0)
+
+    def test_bypass_does_not_publish(self):
+        row = self.exercise("cache_restart", "publish")
+        self.assertEqual(row["verdict"], "FAIL")
+        self.assertIn("published", str(row["batteries"]))
+
+    def test_finish_required(self):
+        row = self.exercise("guards_protocol", "unfinished")
+        self.assertEqual(row["verdict"], "FAIL")
+        self.assertIn("finish", str(row["batteries"]))
+
+    def test_sidecar_identity(self):
+        from tools.qualification.runtime import sidecars
+        for name in ("drafter", "trunk"):
+            path = self.root / (name + ".safetensors")
+            path.write_bytes(b"first")
+            first = sidecars({name: self.root})
+            path.write_bytes(b"other")
+            self.assertNotEqual(first, sidecars({name: self.root}))
+        row = self.exercise("length_cliffs", "no-draft", "--drafter", self.root)
+        self.assertEqual(row["verdict"], "FAIL")
+        self.assertIn("drafter", str(row["batteries"]))
+
+    def test_muse_serial_verification_label(self):
+        (self.root / "model.safetensors").write_bytes(b"assistant")
+        args = self.suite.options(["--mode", "quick", "--family", "muse_glimmer", "--batteries", "detailed_perf",
+                                   "--bin-dir", str(self.root), "--checkpoint", str(self.root), "--drafter", str(self.root)])
+        entry = self.suite.packs(args)["muse_glimmer"]
+        row = self.suite.template(args, "muse_glimmer", entry)
+        run = self.suite.Run(args, "muse_glimmer", entry, self.root, row, lambda: None)
+        self.suite.exercise(run)
+        self.assertEqual(row["batteries"]["detailed_perf"]["verdict"], "PASS", row["batteries"])
+        self.assertEqual(row["metrics"]["decode.c8.spec.packed_width"], 1)
+        self.assertEqual(row["metrics"]["decode.c8.spec.scheduler_width"], 8)
+        self.assertNotIn("full_width_proposals_min", str(row["samples"]["decode.c8.spec"]["proofs"]))
 
     def test_early_cliff_survives_a_later_interrupt(self):
         from tools.qualification import perf
@@ -378,6 +453,7 @@ class FamilyQualification(unittest.TestCase):
         args = self.suite.options(["--mode", "quick", "--family", "nemochonk", "--checkpoint", str(self.root),
                                    "--trunk", str(self.root), "--batteries", "concurrency_exact,detailed_perf",
                                    "--bin-dir", str(self.root), "--runs", "1", "--decode-tokens", "16"])
+        (self.root / "trunk.safetensors").write_bytes(b"trunk")
         entry = self.suite.packs(args)["nemochonk"]
         row = self.suite.template(args, "nemochonk", entry)
         run = self.suite.Run(args, "nemochonk", entry, self.root, row, lambda: None)

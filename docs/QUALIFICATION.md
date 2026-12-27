@@ -67,6 +67,7 @@ Exit codes: 0 for success or a plan, 1 for a failed check, and 2 for invalid inp
 A partial report contains `PENDING` until the server checks finish.
 `--record-baseline` keeps the measurements even when a check fails.
 Use only a passing report with the same model and checkpoint manifest as a comparison baseline.
+The suite also compares SHA-256 digests of external trunk and drafter files.
 
 The default regression limit is 3 percent.
 Set `--max-regression-pct` to change it.
@@ -92,6 +93,7 @@ Use `--batteries` to select checks separately.
   The suite checks the scheduler trace for widths 1, 4, and 8.
   Inkling uses plain decode for unphased exact waves at widths 4 and 8.
   These rates carry the label `spec_request_ar`.
+  Muse verifies exact drafts one slot at a time. The report separates scheduler width from verification width.
   One active request must retain at least 90 percent of its single-slot rate and draft depth.
   A short cached request must start within `--fair-ms` during a long prefill.
 - `length_cliffs` checks the adjacent lengths around 2,048 and 4,096 tokens.
@@ -112,8 +114,11 @@ Use `--batteries` to select checks separately.
   The allowed slowdown is 3 percent.
   Inkling and Muse lack thinking close IDs. Their comparison measures the switch only.
 - `synthetic_plugins` needs `--build-dir DIR`.
-  Supply all eight plugin libraries and `DIR/bin/test_FAMILY_e2e_synthetic` for each selected family.
-  The suite passes the plugin path as the first argument.
+  Supply all eight plugin libraries.
+  The [target map](../tools/qualification/synthetic.py) lists the repository test binaries and their arguments.
+  The suite searches `DIR/bin` and `DIR`.
+  Supply a checkpoint for Nano and for any family without a dedicated binary.
+  In that case, the suite verifies two synthetic requests through the build plugin.
   It rejects VGPR spills, SGPR spills, and scratch allocation.
 - `detailed_perf` records per-arm latency, rates, acceptance, and device counters.
   Prefill rates use uncached tokens and server time to the first token.

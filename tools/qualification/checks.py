@@ -47,6 +47,11 @@ def tenant(run):
 
 def cache(run):
     c = run.client
+    with run.test("bypass write isolation", CACHE):
+        prefix = c.prompt(512, 17)
+        c.complete(prefix)
+        extended = c.complete([*prefix, 54], cache="auto")
+        require(not extended["cached_tokens"], "Bypass published a fresh snapshot")
     ids = c.prompt(2064, 10)
     cold = c.complete(ids, 8)
     with run.test("warm repeat", CACHE):
@@ -136,10 +141,16 @@ def fairness(run):
         cold = worker.submit(c.complete, c.prompt(12288, 73), rid="fair-long")
         progress(c, "fair-long", "prefilling", 1)
         follow = c.complete(short, cache="auto", rid="fair-short")
-        cold.result()
+        long = cold.result()
     run.metrics["fair.ttft_ms"] = follow["ttft_ms"]
+    run.metrics["fair.lead_ms"] = (long["events"][0] - follow["events"][0]) * 1000
+    check_fairness(follow, long, run.args.fair_ms)
+
+
+def check_fairness(follow, long, limit):
     require(follow["cached_tokens"] > 0, "Fairness probe missed its cached prefix")
-    require(follow["ttft_ms"] <= run.args.fair_ms, f"Short TTFT {follow['ttft_ms']:.2f} ms exceeds the bound")
+    require(follow["ttft_ms"] <= limit, f"Short TTFT {follow['ttft_ms']:.2f} ms exceeds the bound")
+    require(follow["events"][0] < long["events"][0], "The server serialized the short reply behind cold prefill")
 
 
 def drain(c):

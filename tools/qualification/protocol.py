@@ -56,13 +56,14 @@ def normal_body(model, path, stream):
 
 
 def stream_reply(reply, path):
-    usage, text, done = {}, [], False
+    usage, text, done, finish = {}, [], False, None
     for line in reply:
         if not line.startswith(b"data:"):
             continue
         data = line[5:].strip()
         if data == b"[DONE]":
             require(path == CHAT, "Unexpected terminator")
+            require(finish in ("stop", "length"), "Missing chat finish reason")
             done = True
             break
         event = json.loads(data)
@@ -76,6 +77,8 @@ def stream_reply(reply, path):
             require(event.get("content_block", {}).get("type") != "tool_use", "Unexpected tool use")
             done = kind == "message_stop"
         for choice in event.get("choices", []):
+            require(finish is None, "Extra choice after finish")
+            finish = choice.get("finish_reason")
             delta = choice["delta"]
             require(not delta.get("tool_calls"), "Unexpected tool call")
             text.append(delta.get("content") or "")
@@ -107,7 +110,7 @@ def ordinary(run, path, stream):
     usage = result["usage"]
     inp = usage.get("input_tokens", usage.get("prompt_tokens", 0)) + usage.get("cache_read_input_tokens", 0)
     out = usage.get("output_tokens", usage.get("completion_tokens", 0))
-    require(type(inp) is int and type(out) is int and min(inp, out) > 0, "Invalid usage counts")
+    require(type(inp) is int and type(out) is int and inp > 0 and 0 < out <= 48, "Invalid usage counts")
     for fields in (usage, usage.get("completion_tokens_details", {}), usage.get("output_tokens_details", {})):
         require(not fields.get("tool_tokens"), "Spurious tool tokens")
     # Some protocols omit token classes. Check the server's turn log for this exact request.
@@ -117,6 +120,7 @@ def ordinary(run, path, stream):
             turn = json.loads(line.split(" ", 1)[1])
             if turn.get("client_request_id") == rid and "tool_tokens" in turn:
                 logged.append(turn["tool_tokens"])
+    require(logged, "Missing tool token accounting")
     require(not any(logged), "The server counted tool tokens on an ordinary turn")
     run.row["usage"][rid] = dict(input_tokens=inp, output_tokens=out, tool_tokens=logged)
 

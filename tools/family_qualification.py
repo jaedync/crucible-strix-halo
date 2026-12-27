@@ -2,12 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qualify bundled Crucible families on isolated loopback servers. Use plan for an offline preview."""
 import argparse
-import contextlib
-import io
 import json
 import math
 import signal
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -15,11 +12,11 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.qualification import checks, perf, protocol, report, vision
+from tools.qualification import checks, perf, protocol, report, synthetic, vision
 from tools.qualification.runtime import (BATTERIES, CACHE, CLIFF, EXACT, GUARD, PERF, SOAK, SYNTH, TEXT_ONLY,
                                          VISION, Run, spec_limit)
 from tools.qualification.wire import WIRE_ERRORS, require
-from tools.release_perf_canary import MODELS, check_spills, sanitize_text
+from tools.release_perf_canary import MODELS, sanitize_text
 
 
 def parser():
@@ -66,8 +63,13 @@ def options(argv):
         args.runs = 1 if quick else 3
     if args.decode_tokens is None:
         args.decode_tokens = 48 if quick else 256
-    if args.mode != "plan" and args.batteries == [SYNTH]:
-        require(args.build_dir, "Supply --build-dir for a synthetic-only run")
+    if args.mode != "plan":
+        runnable = set(args.batteries)
+        if not args.build_dir:
+            runnable.discard(SYNTH)
+        if args.family in TEXT_ONLY and not args.require_vision:
+            runnable.discard(VISION)
+        require(runnable, "No applicable checks. Supply --build-dir or select another battery")
     require(1 <= args.runs <= 100 and 16 <= args.decode_tokens <= 8192, "Check runs and decode length")
     require(4 <= args.max_images <= 256 and 1 <= args.state_disk_gib <= 65536, "Check image and disk limits")
     require(0 <= args.max_regression_pct < 100, "Use a regression limit in [0, 100)")
@@ -118,30 +120,6 @@ def template(args, name, pack):
                                                      for k in args.batteries})
 
 
-def synthetic(run):
-    build = run.args.build_dir
-    if not build:
-        run.note(SYNTH, "Supply --build-dir for spill and synthetic checks.", skip=True)
-        return
-    with run.test("all plugin spills", SYNTH):
-        plugins = {}
-        for family in MODELS:
-            matches = list(build.rglob(f"libcrucible_{family}.so"))
-            require(len(matches) == 1, f"Expected one {family} library")
-            plugins[family] = matches[0]
-        output = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                check_spills(plugins.values())
-        except ValueError as exc:
-            raise ValueError(f"{exc}: {output.getvalue()[-600:]}") from exc
-    with run.test("synthetic plugin", SYNTH):
-        binary = build / f"bin/test_{run.family}_e2e_synthetic"
-        proc = subprocess.run([binary, plugins[run.family]], timeout=run.args.timeout, capture_output=True,
-                              text=True, errors="replace")
-        require(proc.returncode == 0, f"Synthetic exit {proc.returncode}: {(proc.stdout + proc.stderr)[-600:]}")
-
-
 def native(run, keys):
     if CLIFF in keys or PERF in keys:
         perf.cliffs(run)
@@ -189,7 +167,7 @@ def native_checks(run):
 
 def exercise(run):
     if SYNTH in run.results:
-        synthetic(run)
+        synthetic.exercise(run)
     if run.disk:
         with run.test("restart seed", CACHE):
             checks.seed_disk(run)
@@ -208,7 +186,9 @@ def exercise(run):
         with run.test("disk budget", CACHE):
             run.disk_bytes()
     keys = run.selected(EXACT, GUARD, CLIFF, SOAK, PERF, VISION)
-    if keys:
+    if keys == [VISION] and run.family in TEXT_ONLY:
+        native_checks(run)
+    elif keys:
         with run.test("native server", *keys):
             native_checks(run)
     if run.pack.get("trunk") and run.selected(EXACT, GUARD):
@@ -241,7 +221,8 @@ def qualify(args, targets):
             if args.baseline:
                 with run.test("baseline", PERF):
                     report.compare(run, reference)
-        failed = any(r["verdict"] not in ("PASS", "N/A") for r in row["batteries"].values())
+        statuses = {r["verdict"] for r in row["batteries"].values()}
+        failed = "PASS" not in statuses or not statuses <= {"PASS", "N/A"}
         row["verdict"] = "FAIL" if failed else "PASS"
     result["verdict"] = "PASS" if all(r["verdict"] == "PASS" for r in rows.values()) else "FAIL"
     data = report.save(result, args.out_dir)

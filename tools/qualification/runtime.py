@@ -1,4 +1,5 @@
 """Own one fresh loopback server at a time. Keep it inside the caller's process group."""
+import hashlib
 import os
 import shutil
 import socket
@@ -23,6 +24,23 @@ GUARD = "guards_protocol"
 SYNTH = "synthetic_plugins"
 PERF = "detailed_perf"
 BATTERIES = (CACHE, EXACT, CLIFF, VISION, SOAK, GUARD, SYNTH, PERF)
+
+
+def sidecars(pack):
+    hashes = {}
+    for key in ("drafter", "trunk"):
+        if key not in pack:
+            continue
+        root = pack[key]
+        files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in (".safetensors", ".json", ".bin"))
+        require(any(p.suffix != ".json" for p in files), f"Missing {key} weights")
+        digest = hashlib.sha256()
+        for path in files:
+            digest.update(os.fsencode(path.relative_to(root)) + b"\0")
+            with path.open("rb") as source:
+                digest.update(hashlib.file_digest(source, "sha256").digest())
+        hashes[key] = digest.hexdigest()
+    return hashes
 
 
 def spec_limit(family, drafter):
@@ -57,6 +75,7 @@ class Run:
         self.args, self.family, self.pack, self.folder = args, family, pack, folder
         self.row, self.save = row, save
         self.model = MODELS[family]
+        self.row["config"]["sidecars"] = sidecars(pack)
         self.spec = spec_limit(family, pack.get("drafter"))
         self.deep = 65536 if args.mode == "full" else 16384
         self.ctx = self.deep + 2048
@@ -154,22 +173,27 @@ class Run:
         require(server["model"]["id"] == self.model, "The model ID differs")
         require(server["model"].get("arch") == ARCH.get(self.family, self.family), "The architecture differs")
         require(not flags.get("lookup"), "Turn off prompt lookup")
+        require(flags.get("dflash_enabled") is bool(self.pack.get("drafter")), "The active drafter differs")
+        trunk = bool(self.pack.get("trunk")) and name != "exact"
+        require(flags.get("crucible_nemo_trunk_enabled") is trunk, "The active trunk differs")
         self.structured = server["model"]["constraint_ready"]
         self.vision = self.client.json("/v1/models")["data"][0]["capabilities"]["vision"]
         require(not vision or self.vision, "The server did not enable vision")
         info = {k: server[k] for k in ("version", "commit", "model")}
         info["manifest"] = (server.get("weights") or {}).get("manifest_sha256")
         self.row["servers"].append(dict(info, phase=name, streams=streams, exact=exact, vision=self.vision,
-                                        guard=guard, context=health["context"], draft=flags.get("dflash_enabled")))
+                                        guard=guard, context=health["context"], draft=flags["dflash_enabled"], trunk=trunk))
 
     @contextmanager
-    def server(self, name, streams=1, *, exact=None, guard="off", disk=False, vision=False):
+    def server(self, name, streams=1, *, exact=None, guard="off", disk=False, vision=False, plugin=None):
         if exact is None:
             exact = not self.pack.get("trunk")
         port = port_number()
         cmd = self.command(name, streams, guard, port, disk, vision)
         env = dict(os.environ, CRUCIBLE_EXACT=str(int(exact)), CRUCIBLE_PLUGIN_DIR=str(self.args.plugin_dir),
                    CRUCIBLE_NO_UPDATE_CHECK="1", TMPDIR=str(self.folder), XDG_CACHE_HOME=str(self.folder))
+        if plugin:
+            cmd.extend(["--engine", str(plugin)])
         if self.family == "flashnext":
             env["CRUCIBLE_PLE_HOST"] = "1"
         self.log = self.folder / f"{name}.log"
