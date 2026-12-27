@@ -21,6 +21,7 @@ pub struct Wire {
 }
 
 pub const CANARY_HEADER: &str = "X-Crucible-Rust";
+pub const QUEUE_WAIT_HEADER: &str = "X-Crucible-Queue-Wait-Ms";
 
 impl Wire {
     pub fn send_response(&mut self, code: u16) {
