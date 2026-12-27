@@ -1138,7 +1138,7 @@ void TestVisionDownsampleCancellation() {
   for (int i = 0; i < rows * width; ++i) x[i] = 1.f + (i % width < width / 2 ? 0x1p-14f : -0x1p-14f);
   for (int i = 0; i < cols * width; ++i) w[i] = i % width < width / 2 ? 1.f / 32 : -1.f / 32;
   DevBuf<float> dx(x), dw(w), dst(rows * cols);
-  LaunchGlm5NextVisionDense(dw.ptr, nullptr, dx.ptr, rows, cols, width, dst.ptr, nullptr, /*force_fp32=*/true);
+  LaunchGlm5NextVisionDense(dw.ptr, nullptr, dx.ptr, rows, cols, width, dst.ptr, nullptr);
   std::vector<float> ref(cols);
   MatVec(w.data(), x.data(), cols, width, ref.data());
   VisionErrors errors;
@@ -1150,7 +1150,7 @@ void TestVisionDownsampleCancellation() {
     for (int i = 0; i < width; ++i) w[o * width + i] = -w[o * width + i];
   }
   DevBuf<float> merger(w), normalized(rows * cols);
-  LaunchGlm5NextVisionDense(merger.ptr, nullptr, dx.ptr, rows, cols, width, dst.ptr, nullptr, /*force_fp32=*/true);
+  LaunchGlm5NextVisionDense(merger.ptr, nullptr, dx.ptr, rows, cols, width, dst.ptr, nullptr);
   Glm5NextLayerNormKernel<<<rows, 256>>>(dst.ptr, nullptr, nullptr, rows, cols, 1e-5f, normalized.ptr);
   MatVec(w.data(), x.data(), cols, width, ref.data());
   LayerNorm(ref.data(), nullptr, nullptr, cols, 1e-5f, ref.data());
@@ -1164,10 +1164,11 @@ void TestVisionDenseProjection() {
   std::mt19937 rng(132);
   constexpr int rows = 259, in = 256, out = 384;
   const auto x = RandVec(rng, rows * in), w = RandVec(rng, out * in, -0.1f, 0.1f), bias = RandVec(rng, out);
-  DevBuf<float> dx(x), dw(w), db(bias), dst(rows * out);
+  DevBuf<float> dx(x), dw(w), db(bias), dst(rows * out), packed((rows + out) * in / 2);
   for (bool biased : {false, true}) {
     HIP_CHECK(hipMemset(dst.ptr, 0xff, rows * out * sizeof(float)));
-    LaunchGlm5NextVisionDense(dw.ptr, biased ? db.ptr : nullptr, dx.ptr, rows, out, in, dst.ptr, nullptr);
+    LaunchGlm5NextVisionDense(dw.ptr, biased ? db.ptr : nullptr, dx.ptr, rows, out, in, dst.ptr, nullptr,
+                              packed.ptr, packed.count * sizeof(float));
     HIP_CHECK(hipGetLastError());
     const auto got = dst.ToHost();
     std::vector<float> ref(out);

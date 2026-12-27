@@ -9,7 +9,6 @@
 namespace crucible::glm5next {
 namespace vision {
 using F4 = float __attribute__((ext_vector_type(4)));
-using H4 = _Float16 __attribute__((ext_vector_type(4)));
 
 // Each of the 256 lanes owns an 8 x 8 register tile. The four-float pad
 // keeps successive K slices in different banks for the transposed input.
@@ -75,40 +74,35 @@ __global__ void __launch_bounds__(256) DenseFp32(const float* __restrict__ w, co
   }
 }
 
-// As in HalfGemmOutBody, one wave covers 64 x 64 outputs. Load FP32 rows
-// directly so neither weights nor activations need a persistent half copy.
-__global__ void __launch_bounds__(128) DenseWmma(const float* __restrict__ w, const float* bias,
-                                                const float* __restrict__ x, int rows, int cols, int width,
-                                                float* __restrict__ y) {
+// Transpose the K tiles, not their contents. Consecutive wave loads fetch
+// consecutive rows instead of one cache line from each of 32 distant pages.
+__global__ void __launch_bounds__(256) PackDense(const float* __restrict__ src, int rows, int width,
+                                                 GemmH16* __restrict__ dst) {
+  const unsigned id = blockIdx.x * 256 + threadIdx.x;
+  if (id >= size_t(rows) * (width / 16)) return;
+  using Float16 = float __attribute__((ext_vector_type(16)));
+  const Float16 x = reinterpret_cast<const Float16*>(src)[id];
+  const int tile = id % (width / 16), row = id / (width / 16);
+  dst[size_t(tile) * rows + row] = __builtin_convertvector(x, GemmH16);
+}
+
+__global__ void __launch_bounds__(128) DensePacked(const GemmH16* __restrict__ w, const float* bias,
+                                                  const GemmH16* __restrict__ x, int rows, int cols, int width,
+                                                  float* __restrict__ y) {
   __shared__ GemmH16 a[2][128], b[2][128];
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int row = blockIdx.y * 128, col = blockIdx.x * 128;
-  const int r = tid >> 2, d = (tid & 3) * 4;
   const int qi = (wave >> 1) * 64 + (lane & 15), wi = (wave & 1) * 64 + (lane & 15);
-  auto load = [&](int offset, H4 (&xf)[4], H4 (&wf)[4]) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int t = min(row + r + i * 32, rows - 1);
-      const int c = col + r + i * 32;
-      xf[i] = __builtin_convertvector(*reinterpret_cast<const F4*>(x + size_t(t) * width + offset + d), H4);
-      wf[i] = __builtin_convertvector(*reinterpret_cast<const F4*>(w + size_t(c) * width + offset + d), H4);
-    }
-  };
-  auto put = [&](int s, const H4 (&xf)[4], const H4 (&wf)[4]) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      reinterpret_cast<H4*>(a[s])[tid + i * 128] = xf[i];
-      reinterpret_cast<H4*>(b[s])[tid + i * 128] = wf[i];
-    }
-  };
+  const auto* xp = x + min(row + tid, rows - 1);
+  const auto* wp = w + col + tid;
   GemmF8 acc[4][4] = {};
-  H4 xf[4], wf[4];
-  load(0, xf, wf);
-  put(0, xf, wf);
+  a[0][tid] = *xp;
+  b[0][tid] = *wp;
 #pragma nounroll
-  for (int k = 0; k < width; k += 16) {
-    const int s = (k >> 4) & 1;
-    load(min(k + 16, width - 16), xf, wf);
+  for (int k = 0; k < width / 16; ++k) {
+    const int s = k & 1;
+    const int next = min(k + 1, width / 16 - 1);
+    const GemmH16 xf = xp[size_t(next) * rows], wf = wp[size_t(next) * cols];
     GemmGroupSync();
     GemmH16 q[4];
 #pragma unroll
@@ -122,7 +116,8 @@ __global__ void __launch_bounds__(128) DenseWmma(const float* __restrict__ w, co
       }
       __builtin_amdgcn_sched_barrier(0);
     }
-    put(s ^ 1, xf, wf);
+    a[s ^ 1][tid] = xf;
+    b[s ^ 1][tid] = wf;
   }
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -141,11 +136,20 @@ __global__ void __launch_bounds__(128) DenseWmma(const float* __restrict__ w, co
 }  // namespace vision
 
 inline void LaunchGlm5NextVisionDense(const float* w, const float* bias, const float* x, int rows,
-                                      int cols, int width, float* y, hipStream_t stream, bool force_fp32 = false) {
+                                      int cols, int width, float* y, hipStream_t stream,
+                                      float* scratch = nullptr, size_t capacity = 0) {
   if (rows >= 16 && cols % 128 == 0 && width % 8 == 0) {
     const dim3 grid(cols / 128, (rows + 127) / 128);
-    if (!force_fp32 && width % 16 == 0 && !NumericsExact()) {
-      vision::DenseWmma<<<grid, 128, 0, stream>>>(w, bias, x, rows, cols, width, y);
+    const size_t x_tiles = size_t(rows) * (width / 16), w_tiles = size_t(cols) * (width / 16);
+    if (scratch && width % 16 == 0 && x_tiles + w_tiles <= capacity / sizeof(GemmH16) &&
+        x_tiles <= UINT32_MAX && w_tiles <= UINT32_MAX && !NumericsExact()) {
+      auto* xp = reinterpret_cast<GemmH16*>(scratch);
+      auto* wp = xp + x_tiles;
+      vision::PackDense<<<(x_tiles + 255) / 256, 256, 0, stream>>>(x, rows, width, xp);
+      HIP_OK(hipGetLastError());
+      vision::PackDense<<<(w_tiles + 255) / 256, 256, 0, stream>>>(w, cols, width, wp);
+      HIP_OK(hipGetLastError());
+      vision::DensePacked<<<grid, 128, 0, stream>>>(wp, bias, xp, rows, cols, width, y);
     } else {
       vision::DenseFp32<<<grid, 256, 0, stream>>>(w, bias, x, rows, cols, width, y);
     }

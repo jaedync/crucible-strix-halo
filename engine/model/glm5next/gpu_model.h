@@ -2120,7 +2120,12 @@ inline std::vector<float> Glm5NextEncodeVisionGpu(const Glm5NextDeviceWeights& d
   float* d_mid = a;
   auto linear = [&](const Glm5NextLinearRef& w, const float* x, int rows, int cols, float* y, bool force_fp32 = false) {
     if (w.dense_w && !w.IsExl3() && !w.IsDenseF16()) {
-      LaunchGlm5NextVisionDense(w.dense_w, w.bias, x, rows, cols, w.in_dim, y, stream, force_fp32);
+      // B holds every full-width result except the up projection and split Q/K/V.
+      // Those use C, so only the unused tail of the A input is safe to overwrite.
+      const size_t used = y == b ? 0 : CheckedMul3(rows, w.in_dim, sizeof(float));
+      float* temp = y == b ? (x == c ? a : c) : a + used / sizeof(float);
+      LaunchGlm5NextVisionDense(w.dense_w, w.bias, x, rows, cols, w.in_dim, y, stream,
+                                force_fp32 ? nullptr : temp, layout.panel_bytes - used);
     } else {
       LaunchGlm5NextLinear(w, x, rows, cols, y, ws.exl3, stream);
     }
@@ -2170,7 +2175,7 @@ inline std::vector<float> Glm5NextEncodeVisionGpu(const Glm5NextDeviceWeights& d
   hipLaunchKernelGGL(Glm5NextVisionSpatialGatherKernel, dim3(static_cast<unsigned>(n_merged)), dim3(256), 0, stream,
                      d_norm, grid_h, grid_w, v.spatial_merge_size, H, d_merged);
   LaunchGlm5NextVisionDense(dw.vision.downsample_w, dw.vision.downsample_b, d_merged, n_merged, Ds_out,
-                            merged_w, d_ds, stream, /*force_fp32=*/true);
+                            merged_w, d_ds, stream);
   // Half rounding before normalization can erase small channel differences entirely.
   linear(dw.vision.merger_proj, d_ds, n_merged, D_out, d_mp, /*force_fp32=*/true);
   hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(n_merged)), dim3(256), 0, stream, d_mp,

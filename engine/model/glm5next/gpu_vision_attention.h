@@ -9,7 +9,7 @@ namespace crucible::glm5next::vision {
 inline constexpr float kProbabilityScale = 32768.f;
 inline constexpr float kLog2Scale = 1.4426950408889634f / 8.f;  // log2(e) / sqrt(64)
 
-// Pack each 16-key tile as K[16][64], V^T[64][16]. The QKV projection is dead
+// Pack each 16-key tile as K[4][16][16], V^T[64][16]. The QKV projection is dead
 // at this point. Even with the tail pad this fits in its three FP32 planes.
 __global__ void __launch_bounds__(128) PackKv(const float* __restrict__ k, const float* __restrict__ v,
                                               int n, int heads, _Float16* __restrict__ packed) {
@@ -24,7 +24,7 @@ __global__ void __launch_bounds__(128) PackKv(const float* __restrict__ k, const
     key = __builtin_convertvector(*reinterpret_cast<const GemmF8*>(k + off), H8);
     val = __builtin_convertvector(*reinterpret_cast<const GemmF8*>(v + off), H8);
   }
-  reinterpret_cast<H8*>(tile)[tid] = key;
+  reinterpret_cast<H8*>(tile)[(dim / 16) * 32 + row * 2 + (tid & 1)] = key;
 #pragma unroll
   for (int i = 0; i < 8; ++i) vt[row][dim + i] = val[i];
   GemmGroupSync();
@@ -65,13 +65,14 @@ __global__ void __launch_bounds__(256) AttentionWmma(const float* __restrict__ q
     for (int j = 0; j < 2; ++j) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const GemmH16 key = panel[s][j * 128 + col * 4 + i];
+        const GemmH16 key = panel[s][j * 128 + i * 16 + col];
         scores[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(key, q[i], scores[j]);
       }
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const int key = (base + j) * 16 + 2 * i + odd;
-        scores[j][i] = key < n ? scores[j][i] * kLog2Scale : -INFINITY;
+        scores[j][i] *= kLog2Scale;
+        if (base * 16 + 32 > n && key >= n) scores[j][i] = -INFINITY;
         maximum = fmaxf(maximum, scores[j][i]);
       }
     }
@@ -84,9 +85,10 @@ __global__ void __launch_bounds__(256) AttentionWmma(const float* __restrict__ q
       GemmH16 prob;
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const float p = exp2f(scores[j][i] - peak), other = __shfl_xor(p, 16);
-        prob[2 * i] = _Float16((odd ? other : p) * kProbabilityScale);
-        prob[2 * i + 1] = _Float16((odd ? p : other) * kProbabilityScale);
+        const float p = exp2f(scores[j][i] - peak);
+        const unsigned lo = __builtin_bit_cast(unsigned short, _Float16(p * kProbabilityScale));
+        const unsigned hi = __shfl_xor(lo, 16);
+        reinterpret_cast<unsigned*>(&prob)[i] = odd ? (lo << 16) | hi : (hi << 16) | lo;
         mass += p;
       }
 #pragma unroll
