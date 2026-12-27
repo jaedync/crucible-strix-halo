@@ -809,6 +809,7 @@ struct ConstraintVocab {
         helper(std::move(init)) {}
   xgrammar::TokenizerInfo info;
   int rows, stop, think_min_token;
+  int call_start = -1;  // the control token that starts a call (Tekken), for Constraint::OnlyCalls
   // Tokens the grammar never takes (empty texts: added tokens and pad rows), except the stop token.
   std::shared_ptr<const std::vector<uint8_t>> special;
   std::shared_ptr<const std::vector<uint32_t>> text_mask;
@@ -887,14 +888,19 @@ struct ConstraintVocab {
                                    int think_start = -1) {
     if (spec.require_answer && spec.reasoning && (think_end == stop || think_start == stop))
       throw ConstraintError("constraint_stop: a constrained request must stop on the grammar's stop token");
+    const auto start = [grammar, rows = rows, special = special]() -> std::unique_ptr<GrammarState> {
+      return std::make_unique<XgrammarState>(grammar, rows, special);
+    };
     std::unique_ptr<GrammarState> state;
     try {
-      state = std::make_unique<XgrammarState>(grammar, rows, special);
+      state = start();
     } catch (const std::exception&) {
       Refuse(HelperStatus::kMatcher);
     }
-    return std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start,
-                                        think_min_token, spec.require_answer ? text_mask : nullptr);
+    auto constraint = std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start,
+                                                   think_min_token, spec.require_answer ? text_mask : nullptr);
+    if (spec.implicit && call_start >= 0) constraint->OnlyCalls(call_start, start);
+    return constraint;
   }
 };
 
@@ -1069,6 +1075,7 @@ std::shared_ptr<ConstraintVocab> LoadTekkenConstraintVocab(const std::string& pa
     }
   }
   auto built = Build(tokens, rows, stop, false, static_cast<int>(specials));
+  if (!control_tokens.empty()) built->call_start = control_tokens.front();
   tokens.clear();
   tokens.shrink_to_fit();
   TrimHeap();
@@ -1131,7 +1138,8 @@ class ConstraintService {
       return {CompileState::kRefused, refused->second->second};
     if (std::find(queue_.begin(), queue_.end(), key) != queue_.end() || (running_ && *running_ == key))
       return {CompileState::kCompiling, ""};
-    if (queue_.size() >= kCompileQueue)
+    // A request with an implicit constraint opens without it, so half of the queue stays for the others.
+    if (queue_.size() >= (spec.implicit ? kCompileQueue / 2 : kCompileQueue))
       return {CompileState::kRefused, kBusyMessage};
     queue_.push_back(key);
     if (!worker_.joinable()) worker_ = std::thread([this] { Work(); });

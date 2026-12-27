@@ -274,6 +274,20 @@ void Busy() {
   assert(busy >= 3);
   std::printf("PASS: a full compile queue refuses at once (%d of %d)\n", busy, int(kCompileQueue) + 4);
 }
+
+// Constraints that the server added by itself fill only half of the queue: a request that needs its grammar has a place.
+void ImplicitHalf() {
+  auto service = StartConstraintService([] { return MakeConstraintVocab(CharTokens(), kStop); });
+  const auto compile = [&](int i, bool implicit) {
+    const std::string pattern = "[ab]{1,50000}x" + std::to_string(i);
+    return CompileConstraint(*service, {"json_schema", R"({"type":"string","pattern":")" + pattern + R"("})", false, false, implicit});
+  };
+  int busy = 0;
+  for (int i = 0; i < int(kCompileQueue); ++i) busy += compile(i, true).state == CompileState::kRefused;
+  assert(busy >= int(kCompileQueue) / 2 - 1);
+  assert(compile(int(kCompileQueue), false).state == CompileState::kCompiling);
+  std::printf("PASS: implicit constraints leave places in the compile queue (%d of %d refused)\n", busy, int(kCompileQueue));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -287,6 +301,7 @@ int main(int argc, char** argv) {
     Deadline(*vocab);
     Service();
     Busy();
+    ImplicitHalf();
   }
   RealRoundTrip();
   std::puts("PASS: constraint_guard");

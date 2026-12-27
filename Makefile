@@ -32,7 +32,7 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # never ran them, and nemochonk_session_test failed on main unnoticed after #169. CMake keeps the other NemoChonk host
 # tests: serve and plugin need extra sources or the host plugin, and ops, linear, gdp and dsa have a .hip file of the
 # same name, which the build/%: %.hip rule would pick.
-NEMO_CONSTRAINT_TESTS := $(addprefix build/tests/nemochonk/test_,session ablation router_bias dflash2)
+NEMO_CONSTRAINT_TESTS := $(addprefix build/tests/nemochonk/test_,session ablation router_bias dflash2 tool_grammar)
 NEMO_PLAIN_CPU_TESTS := $(addprefix build/tests/nemochonk/test_,loader routed_grouped_moe kld_long trunk prompt_pass workspace_layout)
 NEMO_CPU_TESTS := $(NEMO_CONSTRAINT_TESTS) $(NEMO_PLAIN_CPU_TESTS)
 MODEL_CPU_TESTS := $(NEMO_CPU_TESTS) build/tests/nemochonk/kernel_huffman_test build/tests/glm5next/test_glm5next_unified_kv build/tests/muse_glimmer/test_muse_glimmer_cpu build/tests/runtime/pass_wait_test
@@ -193,6 +193,8 @@ build/tests/crucible_c_api_test build/tests/crucible_serve_line_test: $(FFI_FAKE
 build/tests/crucible_c_api_test build/tests/crucible_serve_line_test: LDLIBS += $(FFI_FAKE_OBJECTS)
 # The serve-line test relays to tests/fake_batch_engine.py by its absolute path (the test can run from any folder).
 build/tests/crucible_serve_line_test.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
+# The grammars that the server builds are files in tests/data.
+build/tests/nemochonk/test_tool_grammar.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
 # A host-linker option, not the archive path or a plain -l: hipcc compiles every input file after its -x hip as
 # device source, and it unbundles a -l archive for the device link (tools/devsplit.py does not run that step).
 CONSTRAINT_LDLIBS := -Wl,-L$(dir $(CONSTRAINT_LIB)),-lcrucible_constraint

@@ -82,7 +82,8 @@ struct BatchFork {
   int children = 0;   // the siblings that will fork this request, so it keeps the outputs of its prompt end
 };
 inline constexpr int kMaxForkChildren = 15;  // the donor and its siblings fill sixteen slots
-// The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1, "require_answer": 0|1}.
+// The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1, "require_answer": 0|1,
+// "implicit": 0|1}.
 inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
   ConstraintSpec spec;
   std::set<std::string> fields;
@@ -101,6 +102,10 @@ inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
       const int64_t value = scanner.Int();
       if (value != 0 && value != 1) throw std::runtime_error("constraint reasoning must be 0 or 1");
       spec.reasoning = value == 1;
+    } else if (key == "implicit") {
+      const int64_t value = scanner.Int();
+      if (value != 0 && value != 1) throw std::runtime_error("constraint implicit must be 0 or 1");
+      spec.implicit = value == 1;
     } else throw std::runtime_error("unknown constraint field; check the serve protocol documentation");
     scanner.Separator('}');
   }
