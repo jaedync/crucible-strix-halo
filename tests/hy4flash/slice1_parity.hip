@@ -376,6 +376,34 @@ void TestPairedDecode(const Device& gpu, const Hy4DeviceLinear& d, const Rows& i
   }
 }
 
+// Use an eight-byte offset to force the original per-split path. Check both
+// partials before the sum and output transform can hide a swapped split.
+void TestAdjacentSplits(const Device& gpu, const Hy4DeviceLinear& w, const Rows& inputs) {
+  const auto src = gpu.w.normalized, dst = gpu.w.branch;
+  gpu.Stage(src, inputs, {kVerifyRows, 1});
+  auto run = [&](int first, int rows, int shift) {
+    auto scratch = gpu.Scratch();
+    scratch.xh += shift;
+    scratch.xh_bytes -= shift * sizeof(uint16_t);
+    scratch.partial_bytes = 2 * rows * w.out_dim * sizeof(float);
+    HIP_OK(hipMemsetAsync(scratch.partial, 0xff, scratch.partial_bytes, gpu.stream));
+    RunHy4DeviceLinearTu(w, gpu.Ptr(src) + first * Stride(src), rows, Stride(src), gpu.Ptr(dst), Stride(dst),
+                         scratch, false, gpu.stream);
+    auto v = gpu.Get(scratch.partial, 2 * rows * w.out_dim);
+    Require(std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); }), "two K6 partials");
+    return v;
+  };
+  Rows ref;
+  for (int i = 0; i < kVerifyRows; ++i) ref.push_back(run(i, 1, 4));
+  for (int rows : {1, 3, 4, 5, 7, kVerifyRows}) {
+    const auto paired = run(0, rows, 0);
+    for (int r = 0; r < rows; ++r) for (int s = 0; s < 2; ++s) {
+      const float* actual = paired.data() + (s * rows + r) * w.out_dim;
+      Require(!std::memcmp(actual, ref[r].data() + s * w.out_dim, w.out_dim * sizeof(float)), "adjacent K6 splits");
+    }
+  }
+}
+
 void TestLinear(const Device& gpu) {
   std::mt19937 rng(1701);
   for (int k = 3; k <= 8; ++k) {
@@ -387,6 +415,7 @@ void TestLinear(const Device& gpu) {
       Buffers mem;
       const auto d = Upload(mem, m, front);
       CheckLinear(gpu, d, x, ref, {64, 65, 1024});
+      if (!gpu.exact && k == 6 && !front) TestAdjacentSplits(gpu, d, x);
       if (!gpu.exact && (k == 6 || k == 8) && !front) TestPrefillTiles(gpu, d, x);
       if (!gpu.exact && (k == 6 || k == 8)) {
         for (auto b : {Batch{9, 0}, Batch{15, 0}, Batch{3 * kVerifyRows, 0, true}}) TestPairedDecode(gpu, d, x, b);
@@ -810,6 +839,21 @@ void TestMoe(const Device& gpu, int k) {
     } else gpu.Check(residual, "MoE combine norm", w.streams, b, 0);
   }
   if (!gpu.exact) {
+    // A mixed gate bank uses separate launches. Compare every restored
+    // expert row before weighting can hide an error in either projection.
+    auto separate = moe;
+    separate.uniform_k[0] = 0;
+    for (Batch b : {Batch{1, 1}, Batch{4, 0}, Batch{kVerifyRows, 1, true}, Batch{32, 0, true}}) {
+      gpu.Stage(w.normalized, x, b);
+      auto project = [&](const Hy4DeviceMoe& bank) {
+        gpu.Poison(w.moe_down, {b.rows * kTopK, 0});
+        RunHy4LatentMoeTu(bank, gpu.Pass(b));
+        return gpu.Get(gpu.Ptr(w.moe_down), b.rows * kTopK * kLatentMoe);
+      };
+      const auto reference = project(separate);
+      const auto actual = project(moe);
+      Require(!std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)), "decode gate and up");
+    }
     // Expert 52 wins on only one input. Its last tile shares the launch
     // with paired tiles but must still use the front-order fallback.
     descriptors[52].down = Upload(mem, cpu.experts[52].down, 1);

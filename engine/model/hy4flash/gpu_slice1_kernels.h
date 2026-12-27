@@ -244,6 +244,15 @@ __device__ __forceinline__ void Hy4ResidentDot(Hy4DeviceLinear w, const uint16_t
   constexpr int words = tiles * TileDwords(K), vectors = words / 128;
   static_assert(words % 128 == 0 && kLatentMoe % 256 == 0);
   const int span = K == 4 ? kLatentMoe / 64 : w.in_dim / 128 / splits;
+  // Map adjacent waves to consecutive weight ranges. Together the two
+  // splits still fit in the original activation buffer on these shapes.
+  const bool pair = K == 6 && splits == 2 && w.in_dim <= kHy4InputChunks * 128;
+  if (pair) {
+    const int linear = split * (w.out_dim / 16) + b;
+    out += ((linear & 1) - split) * w.out_dim;
+    split = linear & 1;
+    b = linear / 2;
+  }
   const int first = split * span;
   const int lane = threadIdx.x & 31;
   const LaneWindow<K> win(lane);
@@ -259,10 +268,11 @@ __device__ __forceinline__ void Hy4ResidentDot(Hy4DeviceLinear w, const uint16_t
   for (int i = 0; i < depth; ++i) fetch(i, i);
   __builtin_amdgcn_sched_barrier(0);
   // The experts have no split. Their second row follows the first in memory.
-  const auto* input = reinterpret_cast<const U32x4*>(xh + first * tiles * 16);
-  for (int i = threadIdx.x; i < R * span * tiles * 2; i += 256)
+  const auto* input = reinterpret_cast<const U32x4*>(xh + (pair ? 0 : first * tiles * 16));
+  for (int i = threadIdx.x; i < (pair ? 2 : R) * span * tiles * 2; i += 256)
     reinterpret_cast<U32x4*>(xs)[i] = input[i];
   GemmGroupSync();
+  if (pair) xs += first * tiles * 8;
   float acc[R][2]{};
 #pragma clang loop unroll_count(1)
   for (int base = 0; base < span; base += depth) {
@@ -300,11 +310,11 @@ __device__ __forceinline__ void Hy4ResidentDot(Hy4DeviceLinear w, const uint16_t
   }
 }
 
-template <int K, int R, bool Front, bool Short = false>
+template <int K, int R, bool Front, bool Short = false, bool Adjacent = false>
 __device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, int rows, int b, int split,
                                          int splits, float* out, uint32_t* wt, uint32_t* xs) {
   const int lane = threadIdx.x % 32, wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
-  const int span = Short ? 2 : w.in_dim / 128 / splits, first = split * span;
+  const int span = Short ? 2 : w.in_dim / 128 / splits, first = Adjacent ? 0 : split * span;
   const LaneWindow<K> win(lane);
   float acc[R][2]{};
   // A lone row fits in each wave's private LDS segment. This avoids two
@@ -316,9 +326,9 @@ __device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, 
   HalfPair activation{};
   if (loader < R) activation = input[lane];
   // Eight waves each load a second row for a full pair of verification groups.
-  constexpr bool paired = R == kHy4WideGemv;
+  constexpr bool paired = R == kHy4WideGemv || Adjacent;
   // Duplicate the last live activation for padded rows, as in the first group.
-  const int second = min(kVerifyRows, rows - 1 - loader) * w.in_dim / 4;
+  const int second = Adjacent ? span * 32 : min(kVerifyRows, rows - 1 - loader) * w.in_dim / 4;
   HalfPair upper{};
   if constexpr (paired) upper = input[second + lane];
   // Short splits can stage both activations and both weight chunks up front.
@@ -326,7 +336,7 @@ __device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, 
   if constexpr (Short) upper = input[32 + lane];
   Hy4MoeChunk<K> chunk, next;
   const int words = chunk.kWords;
-  const auto* tile = w.tiles + (size_t(b) * (w.in_dim / 128) + first) * words;
+  const auto* tile = w.tiles + (size_t(b) * (w.in_dim / 128) + split * span) * words;
   const auto rs = StreamRsrc(tile, span * words * sizeof(uint32_t));
   // The resource ends at the split boundary. The final lookahead loads
   // return zero and do not fetch another split or the next expert.
@@ -361,7 +371,8 @@ __device__ __forceinline__ void ChunkDot(Hy4DeviceLinear w, const uint16_t* xh, 
       Decode<K>(wt + f * TileDwords(K), win, p);
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        const auto* x = reinterpret_cast<const __half2*>(xs + r * 64 + f * 8 + (lane & 3));
+        const int row = Adjacent ? r + split * kVerifyRows : r;
+        const auto* x = reinterpret_cast<const __half2*>(xs + row * 64 + f * 8 + (lane & 3));
         DualDot2(p, x[0], x[4], acc[r][0], acc[r][1]);
       }
     }
@@ -393,6 +404,18 @@ __device__ __forceinline__ void LiveChunkDot(Hy4DeviceLinear w, const uint16_t* 
     case 4: return ChunkDot<K, 4, false>(w, xh, rows, b, split, splits, out, wt, xs);
     default: return ChunkDot<K, 8, false>(w, xh, rows, b, split, splits, out, wt, xs);
   }
+}
+
+// Adjacent waves consume both halves of a weight row. Keep the second
+// activation strip out of the LDS budget for other split counts.
+__global__ void __launch_bounds__(256) Hy4Exl3FastGemvAdjacent(
+    Hy4DeviceLinear w, const uint16_t* xh, int rows, float* partial) {
+  alignas(16) __shared__ uint32_t weights[8][Hy4MoeChunk<6>::kWords], xs[kHy4WideGemv * 64];
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
+  const int linear = blockIdx.x * 8 + wave, split = linear & 1;
+  partial += split * rows * w.out_dim;
+  if (rows <= 4) ChunkDot<6, 4, false, false, true>(w, xh, rows, linear / 2, split, 2, partial, weights[wave], xs);
+  else ChunkDot<6, 8, false, false, true>(w, xh, rows, linear / 2, split, 2, partial, weights[wave], xs);
 }
 
 template <int K, int R>
@@ -1167,8 +1190,31 @@ __global__ void __launch_bounds__(256) Hy4PackRoutesKernel(ExpertJob j) {
   }
 }
 
-template <int K, int R>
+// Use both scale vectors on the same source row. The up pack fits in the
+// up buffer until the two projections finish.
+__global__ void __launch_bounds__(256) Hy4PackDecodePairKernel(ExpertJob j) {
+  const int wave = blockIdx.x * 8 + threadIdx.x / 32, row = wave / (kLatentMoe / 128);
+  const int slot = j.RouteIndex(row), id = Hy4ReadUniformDesc(j.ids, slot);
+  const int d = wave % (kLatentMoe / 128) * 128 + (threadIdx.x % 32) * 4;
+  float g[4], u[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) g[i] = u[i] = j.latent[slot / kTopK * j.latent_stride + d + i];
+  const auto* expert = j.experts + id;
+  const int offset = row * kLatentMoe + d;
+  exl3::TransformIn(g, expert->gate.in_scale + d, j.packed + offset);
+  exl3::TransformIn(u, expert->up.in_scale + d, reinterpret_cast<uint16_t*>(j.up) + offset);
+}
+
+template <int K, int R, bool GateUp = false>
 __global__ void __launch_bounds__(256) Hy4MoeFastGemvKernel(ExpertJob j) {
+  if constexpr (GateUp) {
+    const bool up = blockIdx.z;
+    j.kind = up ? Projection::Up : Projection::Gate;
+    if (up) {
+      j.packed = reinterpret_cast<uint16_t*>(j.up);
+      j.partial = j.gate;
+    }
+  }
   // A single row has distinct IDs in rank order and needs no grouping.
   const RouteTile tile = R == 1 ? RouteTile{Hy4ReadUniformDesc(j.ids, blockIdx.y), int(blockIdx.y), 1}
                                 : Hy4ReadUniformDesc(j.tiles, blockIdx.y);

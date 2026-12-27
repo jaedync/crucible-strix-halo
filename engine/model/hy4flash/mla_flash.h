@@ -114,27 +114,16 @@ __device__ __forceinline__ void StoreSwaValue(SwaTile& tile, int d, Acc values, 
 // same weight fragment before the next conversion from F16 to BF16.
 inline constexpr int kExpandRows = 64, kExpandCols = 64, kExpandDepth = 128;
 static_assert(kExpandWidth % kExpandCols == 0 && kKvLora % kExpandDepth == 0);
-template <Hy4KvTier Tier, bool Packed = false>
+template <Hy4KvTier Tier>
 __global__ void __launch_bounds__(128) Hy4MlaExpandWmmaKernel(Hy4DeviceVector w, Slab slab) {
   const SlabRange range(slab);
   const int key0 = blockIdx.x * kExpandRows, head = blockIdx.z;
   const int pos0 = range.first_key + key0;
-  if (!range.Fits(slab) || (!Packed && pos0 >= range.end)) return;
+  if (!range.Fits(slab) || pos0 >= range.end) return;
   const int tid = threadIdx.x, key = tid >> 1, lane = tid & 15, parity = (tid >> 4) & 1;
   alignas(16) __shared__ uint16_t latent[kExpandRows][kExpandDepth + 8];
   const bool valid = pos0 + key < range.end;
   const auto ref = valid ? range.cache.Row<Tier>(pos0 + key) : KvRef{};
-  if constexpr (Packed) {
-    // The rotary key was not projected. Cache it once with the other keys.
-    if (!blockIdx.y) {
-      auto* dest = slab.Packed(head, key0 + key);
-#pragma unroll
-      for (int d = (tid & 1) * 8; d < kRope; d += 16) {
-        auto* ptr = dest->key[(kNope + d) / 16][key % 16] + d % 16;
-        *reinterpret_cast<Pack8*>(ptr) = valid ? ref.template Load<Tier>(kKvLora + d) : Pack8{};
-      }
-    }
-  }
   const int col = blockIdx.y * kExpandCols + (tid >> 5) * 16 + lane;
   const int base = ((slab.first_head + head) * kExpandWidth + col) * kKvLora;
   Acc acc[kExpandRows / 16] = {};
@@ -161,15 +150,90 @@ __global__ void __launch_bounds__(128) Hy4MlaExpandWmmaKernel(Hy4DeviceVector w,
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
       const int r = j * 16 + 2 * z + parity;
-      if constexpr (Packed) {
-        if (col < kNope) slab.Packed(head, key0 + r)->key[col / 16][r % 16][col % 16] = Hy4BfBits(acc[j][z]);
-      } else if (pos0 + r < range.end) slab.Row(head, key0 + r)[col] = Hy4BfBits(acc[j][z]);
-    }
-    if constexpr (Packed) {
-      if (col >= kNope)
-        StoreSwaValue(*slab.Packed(head, key0 + j * 16), col - kNope, acc[j], range.end - pos0 - j * 16);
+      if (pos0 + r < range.end) slab.Row(head, key0 + r)[col] = Hy4BfBits(acc[j][z]);
     }
   }
+}
+
+// The initial window finishes before the packed tail. Reuse its expansion
+// buffer for the staged keys and one slab of split KV-B weights.
+inline constexpr int kPreparedRows = 128, kDepthTiles = kKvLora / 16;
+inline constexpr int kKvPitch = (Hy4SwaTailKeys(kMaxPrefillRows) + kPreparedRows - 1) / kPreparedRows * kPreparedRows;
+inline constexpr int kWeightFragments = kHeadSlab * kExpandWidth * kKvLora / 16;
+constexpr size_t kPreparedBytes = kKvPitch * kKvWidth * sizeof(uint16_t) + kWeightFragments * sizeof(ExpandWeight);
+static_assert(kPreparedBytes <= kHeadSlab * kIdxTokens * kExpandWidth * sizeof(uint16_t));
+
+__global__ void __launch_bounds__(128) Hy4SwaPrepareKernel(MatrixRows kv, int rows, uint16_t* dst) {
+  const int key = blockIdx.x;
+  for (int d = threadIdx.x * 4; d < kKvWidth; d += 128 * 4) {
+    uint16_t v[4]{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) if (key < rows) v[i] = Hy4BfBits(kv[key][d + i]);
+    __builtin_memcpy(dst + (d / 16 * kKvPitch + key) * 16 + d % 16, v, sizeof(v));
+  }
+}
+
+__global__ void __launch_bounds__(128) Hy4SwaWeightsKernel(Hy4DeviceVector w, int head, ExpandWeight* dst) {
+  const int i = blockIdx.x * 128 + threadIdx.x, col = i / kDepthTiles, depth = i % kDepthTiles;
+  dst[(col / 16 * kDepthTiles + depth) * 16 + col % 16] = ExpandParts(w, head * kExpandWidth * kKvLora + i * 16);
+}
+
+__global__ void __launch_bounds__(128) Hy4SwaPreparedKernel(
+    Slab slab, const uint16_t* x, const ExpandWeight* weights, int live, bool residual) {
+  constexpr int height = kPreparedRows;
+  const int key0 = blockIdx.x * height, head = blockIdx.z;
+  const int tid = threadIdx.x, lane = tid & 15, parity = (tid >> 4) & 1;
+  const int col = blockIdx.y * kExpandCols + (tid >> 5) * 16 + lane;
+  if (!blockIdx.y && key0 + tid < slab.capacity) {
+    const int key = key0 + tid;
+#pragma unroll
+    for (int d = 0; d < kRope; d += 16) {
+      const auto* src = x + ((kKvLora + d) / 16 * kKvPitch + key) * 16;
+      __builtin_memcpy(slab.Packed(head, key)->key[(kNope + d) / 16][tid % 16], src, 32);
+    }
+  }
+  const auto* b = weights + ((head * kExpandWidth + col) / 16 * kDepthTiles) * 16 + lane;
+  Acc acc[height / 16] = {};
+#pragma clang loop unroll_count(2)
+  for (int i = 0; i < kKvLora / 16; ++i) {
+    const auto weight = b[i * 16];
+#pragma unroll
+    for (int j = 0; j < height / 16; ++j) {
+      const Frag a = Load16(x + (i * kKvPitch + key0 + j * 16 + lane) * 16);
+      if (residual) acc[j] = Mma(a, weight.lo, acc[j]);
+      acc[j] = Mma(a, weight.hi, acc[j]);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < height / 16; ++j) {
+    if (key0 + j * 16 >= slab.capacity) break;
+    auto& tile = *slab.Packed(head, key0 + j * 16);
+    if (col >= kNope) StoreSwaValue(tile, col - kNope, acc[j], live - key0 - j * 16);
+    else {
+#pragma unroll
+      for (int z = 0; z < 8; ++z) tile.key[col / 16][2 * z + parity][lane] = Hy4BfBits(acc[j][z]);
+    }
+  }
+}
+
+inline void ExpandSwaTail(const Hy4Pass& p, Hy4DeviceVector w, Slab slab) {
+  const int blocks = (slab.capacity + kPreparedRows - 1) / kPreparedRows;
+  auto* x = Hy4Ptr<uint16_t>(p, p.workspace.layout.expanded);
+  auto* weights = reinterpret_cast<ExpandWeight*>(x + kKvPitch * kKvWidth);
+  // The first tail query has exactly 511 predecessors. They start at
+  // staged row one, even if this pass started midway through a ring.
+  const int live = slab.rows + kSwaWindow - 1;
+  if (!slab.first_head) {
+    auto src = slab.history.kv;
+    src.data += (slab.slot_row + 1) * src.stride;
+    Hy4SwaPrepareKernel<<<blocks * kPreparedRows, 128, 0, p.stream>>>(src, live, x);
+    HIP_OK(hipGetLastError());
+  }
+  Hy4SwaWeightsKernel<<<kWeightFragments / 128, 128, 0, p.stream>>>(w, slab.first_head, weights);
+  HIP_OK(hipGetLastError());
+  const dim3 grid(blocks, kExpandWidth / kExpandCols, kHeadSlab);
+  Hy4SwaPreparedKernel<<<grid, 128, 0, p.stream>>>(slab, x, weights, live, !w.bf16);
+  HIP_OK(hipGetLastError());
 }
 
 template <bool Packed>
@@ -370,8 +434,7 @@ inline void RunFlash(const Hy4DeviceAttention& a, int layer, int heads, const Hy
                         pitch, h, p.batch.row_off[s], chunk, n, keys};
         if constexpr (!IsSparse) {
           if (packed) {
-            Hy4MlaExpandWmmaKernel<Tier, true><<<expand, 128, 0, p.stream>>>(w, slab);
-            HIP_OK(hipGetLastError());
+            ExpandSwaTail(p, w, slab);
             Hy4MlaExpandedFlashWmmaKernel<false, Tier, true><<<flash, 128, 0, p.stream>>>(
                 slab, a.sinks, RowsOf(p, l.query), RowsOf(p, l.gate), RowsOf(p, l.attention));
             HIP_OK(hipGetLastError());
