@@ -524,6 +524,11 @@ impl MuseGlimmerStreamParser {
         self.eos_seen
     }
 
+    /// The number of the open call. It changes with each call.
+    pub fn held_call(&self) -> Option<usize> {
+        (self.state == ParserState::ToolAtem).then(|| self.tool_calls.len() + self.malformed.len())
+    }
+
     /// Feed a decoded text piece (arbitrary UTF-8 chunking) and return incremental deltas.
     pub fn feed(&mut self, text: &str) -> MuseGlimmerDelta {
         self.feed_token(None, text)

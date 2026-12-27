@@ -235,6 +235,19 @@ pub fn thinking_loop_guard_line(
     format!("crucible_thinking_loop_guard {}", dumps_log(&Value::Dict(d)))
 }
 
+/// The tool loop guard ended the generation inside a held call. retry: in the job of a tool-call retry.
+pub fn tool_loop_guard_line(
+    request_id: &Value,
+    streamed: bool,
+    completion_tokens: usize,
+    found: crate::tool_loop::ToolLoop,
+    retry: bool,
+) -> String {
+    let d = dict! {"request_id" => log_id(Some(request_id)), "streamed" => streamed,
+    "completion_tokens" => completion_tokens, "period" => found.period, "repeats" => found.repeats, "retry" => retry};
+    format!("crucible_tool_loop_guard {}", dumps_log(&Value::Dict(d)))
+}
+
 /// One tool-call retry: the reason code of the first call, the result, and the tokens that the reply does not hold.
 pub fn tool_call_retry_line(
     request_id: &Value,

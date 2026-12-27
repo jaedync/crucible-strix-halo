@@ -79,6 +79,18 @@ pub(super) fn reply_actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--tool-loop-guard".into()],
+            dest: "tool_loop_guard".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["on", "off"])),
+            default: Arg::Str("on".into()),
+            default_is_str: true,
+            metavar: None,
+            help: Some("End a tool call that only repeats itself while the server still holds it back: an exact cycle of up to 256 tokens, 16 copies or more, together 2,048 tokens or more (8,192 for a cycle with fewer than 8 different tokens). The reply falls back with tool_call_loop, or gets its one --tool-call-retry. It never acts on thinking, answer text or streamed arguments, and it changes no logit. Default on; forced off under CRUCIBLE_EXACT=1.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--tool-call-retry".into()],
             dest: "tool_call_retry".into(),
             kind: Kind::StoreTrue,

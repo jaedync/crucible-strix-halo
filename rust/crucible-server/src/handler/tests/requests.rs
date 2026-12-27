@@ -94,21 +94,21 @@ fn site(slots: &str, delay: &str, rows: &str) -> Site {
 }
 
 fn site_with(slots: &str, delay: &str, rows: &str, locked: bool) -> Site {
+    let engine = [("FAKE_SLOT_CONTEXTS", slots), ("FAKE_DELAY", delay), ("FAKE_PREFILL_ROWS", rows)];
+    launch(&engine, vec![PIECE.to_owned(); 1024], "", locked)
+}
+
+/// engine: the variables of the engine fixture, the slot contexts first. pieces: the text of each token ID.
+fn launch(engine: &[(&str, &str)], pieces: Vec<String>, family: &'static str, locked: bool) -> Site {
     let scratch = Scratch::new();
-    let mut options = fake_options(&[
-        ("FAKE_COMMAND_LOG", &scratch.file("commands")),
-        ("FAKE_SLOT_CONTEXTS", slots),
-        ("FAKE_PREFILL_ROWS", rows),
-        ("FAKE_DELAY", delay),
-        ("FAKE_FORK", "1"),
-    ]);
-    options.context = 2048;
-    options.streams = slots.split(',').count() as i64;
+    let commands = scratch.file("commands");
+    let mut options = fake_options(&[engine, &[("FAKE_COMMAND_LOG", &commands), ("FAKE_FORK", "1")]].concat());
+    let slots: Vec<i64> = engine[0].1.split(',').map(|context| context.parse().unwrap()).collect();
+    (options.context, options.streams) = (slots[0], slots.len() as i64);
     options.output_timeout = 30.0;
     let started = start(options);
     let log = Arc::new(Recorder::default());
-    let words =
-        Script { record: log.clone(), pieces: vec![PIECE.to_owned(); 1024], family: "", empty_polls: 0, mask: 0 };
+    let words = Script { record: log.clone(), pieces, family, empty_polls: 0, mask: 0 };
     let hosts = locked.then(|| vec![("localhost".to_string(), None)]);
     let opt = ServiceOptions { allowed_hosts: hosts, ..Default::default() };
     let gate = locked.then(|| Arc::new(Gate) as Arc<dyn KeyGate>);
@@ -458,6 +458,70 @@ fn a_cancel_ends_an_answer_on_each_api() {
             }
         }
     });
+}
+
+/// Issue #481: the engine writes one line of an argument again and again. The server stops it long before max_tokens. The
+/// only slot then serves the next request, and the list is empty.
+#[test]
+fn a_looped_tool_call_frees_its_slot() {
+    const MOST: usize = 6000;
+    let tools = r#","tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]"#;
+    // The prompt ends with a line end (ID 10), and the engine counts up from there.
+    let mut pieces = vec![PIECE.to_owned(); 1024];
+    pieces[11] = "<tool_call>\n<function=read>\n<parameter=path>\n".into();
+    for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+        for stream in [false, true] {
+            let case = format!("{path} {stream}");
+            let engine = [("FAKE_SLOT_CONTEXTS", "16384"), ("FAKE_LOOP", "1:20")];
+            let site = launch(&engine, pieces.clone(), "qwen4", false);
+            let call = match path {
+                "/v1/responses" => tools.replace(r#""function":{"#, "").replace("}}}]", "}}]"),
+                "/v1/messages" => r#","tools":[{"name":"read","input_schema":{"type":"object"}}]"#.into(),
+                _ => tools.to_string(),
+            };
+            let looped = send(site.addr, "POST", path, &LOCAL, &body(path, MOST, stream, &call));
+            let next = send(site.addr, "POST", "/v1/completions", &LOCAL, &body("/v1/completions", 3, false, ""));
+            let reply = read(looped);
+            assert_eq!(reply.status, 200, "{case} {}{}", reply.head, reply.body);
+            assert_eq!(read(next).status, 200, "{case}");
+            site.drained();
+            let guard = site.lines("crucible_tool_loop_guard ");
+            assert_eq!(guard.len(), 1, "{case}");
+            let tokens = 1 + crate::tool_loop::MIN_SPAN;
+            assert_eq!((int(&guard[0], "period"), int(&guard[0], "completion_tokens")), (20, tokens as i64), "{case}");
+            let errors = site.lines("crucible_error ");
+            assert_eq!(errors.len(), 1, "{case}");
+            assert_eq!(text(&errors[0], "invalid"), "tool_call_loop", "{case}");
+            assert_eq!(int(&errors[0], "request_id"), int(&guard[0], "request_id"), "{case}");
+            assert!(site.lines("crucible_cancel ").is_empty(), "{case}: the client did not cancel");
+            let steps = site.scratch.read("commands").lines().filter(|line| line.contains("step")).count();
+            assert!((tokens / 8..MOST - 1000).contains(&steps), "{case}: {steps} steps");
+        }
+    }
+}
+
+/// A client that leaves, or a cancel, before the limit: the guard has no part in it.
+#[test]
+fn a_cancel_inside_a_looped_tool_call_is_a_plain_cancel() {
+    let tools = r#","tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]"#;
+    let mut pieces = vec![PIECE.to_owned(); 1024];
+    pieces[11] = "<tool_call>\n<function=read>\n<parameter=path>\n".into();
+    for leaves in [false, true] {
+        let engine = [("FAKE_SLOT_CONTEXTS", "16384"), ("FAKE_LOOP", "1:20"), ("FAKE_DELAY", ".005")];
+        let site = launch(&engine, pieces.clone(), "qwen4", false);
+        let path = "/v1/chat/completions";
+        let (socket, id) = site.begin(path, &body(path, 6000, false, tools), "decoding");
+        until("tokens", || site.list().iter().any(|entry| int(entry, "completion_tokens") > 50));
+        if leaves {
+            socket.shutdown(Shutdown::Both).unwrap();
+        } else {
+            assert_eq!(site.cancel(id).status, 200);
+            check_ended(&read(socket), path, false);
+        }
+        site.drained();
+        assert_eq!(site.lines("crucible_cancel ").len(), 1);
+        assert!(site.lines("crucible_tool_loop_guard ").is_empty() && site.lines("crucible_error ").is_empty());
+    }
 }
 
 #[test]

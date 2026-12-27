@@ -29,9 +29,9 @@ usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine 
                 [--vision-max-image-mib N] [--thinking-answer-room auto|N]
                 [--min-thinking-tokens N] [--max-thinking-tokens N] [--stream-tool-calls {on,off}]
                 [--end-of-turn-guard {on,off}] [--thinking-loop-guard {on,off}]
-                [--tool-call-retry] [--max-requests-per-client 0..64] [--log-engine-errors]
-                [--log-prefix-cache] [--content-special-tokens {text,parse}] [--lookup 0..7]
-                [--mtp FILE] [--mtp-window 0..262144] [--draft-capture DIR]
+                [--tool-loop-guard {on,off}] [--tool-call-retry] [--max-requests-per-client 0..64]
+                [--log-engine-errors] [--log-prefix-cache] [--content-special-tokens {text,parse}]
+                [--lookup 0..7] [--mtp FILE] [--mtp-window 0..262144] [--draft-capture DIR]
                 [--draft-capture-mode {counts,tokens}] [--draft-capture-max-gib 1..1024]
                 [--draft-blocks FILE] [--dflash DIR] [--dflash-tree] [--lora DIR] [--ablate PATH]
                 [--ablate-mode request|all] [--trunk DIR] [--draft-overlay PATH]
@@ -308,6 +308,13 @@ options:
                         suppresses repeated continuation logits while thinking stays open. Stage 2
                         closes thinking if a hard loop persists. Never intervenes outside
                         thinking. Default on; forced off under CRUCIBLE_EXACT=1.
+  --tool-loop-guard {on,off}
+                        End a tool call that only repeats itself while the server still holds it
+                        back: an exact cycle of up to 256 tokens, 16 copies or more, together
+                        2,048 tokens or more (8,192 for a cycle with fewer than 8 different
+                        tokens). The reply falls back with tool_call_loop, or gets its one --tool-
+                        call-retry. It never acts on thinking, answer text or streamed arguments,
+                        and it changes no logit. Default on; forced off under CRUCIBLE_EXACT=1.
   --tool-call-retry     When a chat reply is only a malformed tool call, run its answer once more
                         after the same reasoning, with a grammar that forces a tool call. The
                         client gets the malformed text only when the retry fails too. A valid call

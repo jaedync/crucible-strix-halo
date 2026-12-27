@@ -260,9 +260,16 @@ def append_tokens(command):
                  cached_tokens=len(ids) - 1)]
 
 
+# FAKE_LOOP=HEAD:PERIOD: after HEAD tokens, each request writes the same PERIOD token IDs again and again.
+loop_head, loop_period = (int(part) for part in os.environ.get("FAKE_LOOP", "0:0").split(":"))
+
+
 def next_token(id, state):
     assert not state.get("held"), "a pass of a held request"
     state["token"] += 1
+    in_loop = state["count"] - loop_head
+    if loop_period and in_loop >= loop_period and in_loop % loop_period == 0:
+        state["token"] -= loop_period
     state["count"] += 1
     state["output"].append(state["token"])
     event = dict(event="token", request_id=id, slot_generation=state["generation"], id=state["token"])

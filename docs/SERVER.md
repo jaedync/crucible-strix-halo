@@ -1034,7 +1034,7 @@ In a Qwen call, a parameter that the model writes again with the same text count
 the code `duplicate_parameter`. A parameter with two different texts, or any repeat in a strict call, is a malformed call.
 Model output that is not a well-formed call comes back as content, with `tool_call_fallback: true` and a fixed reason
 code in `usage.tool_call_invalid` (for example `incomplete_call`, `parameter_tag`, `unexpected_text`,
-`duplicate_parameter`, `tool_choice`, `parallel_calls`).
+`duplicate_parameter`, `tool_choice`, `parallel_calls`, or `tool_call_loop` from the tool loop guard below).
 Without a grammar, the finish reason is then `tool_calls` if valid calls came before it, else `stop`. It is `length` if
 `max_tokens` cut the malformed call.
 With a grammar, deltas of the malformed call can already be out. The stream then ends with `finish_reason`
@@ -1072,7 +1072,7 @@ This works the same way on `/v1/chat/completions`, `/v1/responses` and `/v1/mess
 - The server retries only if all of these are true:
   - The engine has structured output, and the model family has a call grammar. As of v0.54.0, the engines of Qwen, Hy4, DeepSeek V4.1
     and Mistral 5 Nano have it. GLM and Inkling replies keep the fallback.
-  - The model ended its turn. A call that `max_tokens` or a `stop` string cut keeps the fallback.
+  - The model ended its turn, or the tool loop guard ended the call. A call that `max_tokens` or a `stop` string cut keeps the fallback.
   - The malformed call is the first text of the answer. If answer text or a valid call came before it, that output stands.
     White space before the call does not count as answer text.
     Mistral calls are one group: a malformed call fails the whole group, and the retry writes the group again.
@@ -1126,6 +1126,39 @@ It uses two stages and never modifies answer content or tool-call arguments:
 - Pass `--thinking-loop-guard off` to disable both stages.
   Under `CRUCIBLE_EXACT=1`, both stages are disabled and an omitted `--thinking-answer-room` resolves to `0`.
   `GET /v1/identity` reports `thinking_loop_guard` and `thinking_answer_room` in `effective_runtime_flags` (`null` for `auto`, `0` under `CRUCIBLE_EXACT=1`).
+
+The tool loop guard (`--tool-loop-guard on`, the default) ends a tool call that only repeats itself. While the server
+holds a call back, the client gets only keepalive comments. A model that writes one line again and again would
+otherwise run to `max_tokens`.
+
+- The guard reads the token IDs of a held call. It changes no logit and no sampling field.
+- It acts on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with and without `stream`. It covers each call
+  that waits for its end: a reply without `stream`, `--stream-tool-calls off`, a call without a grammar, and a native
+  JSON call. In a live stream with a grammar, it covers each argument that goes out when it closes: a list or an
+  object, and each GLM-5.3 and DeepSeek V4.1 argument.
+- It does not act on thinking, on answer text, or on a string argument that goes out as the model writes it. A
+  DeepSeek V4.1 block that ordinary tokens spell is text until the reply ends, so the guard leaves it alone.
+- It triggers on an exact cycle of 1 to 256 tokens with 16 or more copies in a row. The copies must take 2,048 or more
+  tokens. A cycle with fewer than 8 different tokens (zeros, padding, a tile map) needs 8,192 tokens. One different
+  token starts the count again. So does a new call. An end tag of a call inside an argument can count as a new call.
+- A correct argument with that many equal lines ends too. Use `--tool-loop-guard off` for a client that writes such files.
+- When it triggers, the server cancels the engine job at once. The client gets the text of the call as content, with
+  `tool_call_fallback: true` and `tool_call_invalid: "tool_call_loop"`. The finish reason is `length` (`max_tokens` on
+  `/v1/messages`, `incomplete` on `/v1/responses`), because the call has no end. Valid calls before it stand. A `stop`
+  string in the text of a native call cuts that text, and the finish reason is then `stop`.
+- With `--tool-call-retry`, the call gets the one retry under the rules above. The new job starts after the reasoning
+  and has no token of the loop. If the retry loops or fails too, the client gets the first reply with `tool_call_loop`.
+- With `n` above 1, the guard ends only the choice that loops.
+- Each trigger writes one `crucible_tool_loop_guard` line to stderr with `completion_tokens`, `period`, `repeats` and
+  `retry` (true in the job of a retry), with no model text.
+- `--tool-loop-guard off` and `CRUCIBLE_EXACT=1` turn it off. A request with `ignore_eos` has no guard.
+  `GET /v1/identity` reports `tool_loop_guard` in `effective_runtime_flags`.
+
+The limits come from a scan of 56,268 texts (58.8 million Qwen tokens) on one development machine: tool-call arguments of
+more than 400 characters from agent sessions, and source files.
+In the source files, the longest cycle with 16 or more copies took 892 tokens (199 tokens with fewer than 8 different tokens).
+In the tool-call arguments, two calls had a cycle above 128 tokens: 10,103 tokens of one 9-token line, and one closing
+brace 42,426 times.
 
 The client must execute each function and send one tool result for each call ID.
 Include the assistant message and its `tool_calls` before these results.

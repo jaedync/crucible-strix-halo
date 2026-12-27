@@ -23,6 +23,7 @@ mod requests;
 mod retry;
 #[cfg(test)]
 mod tests;
+mod tool_loop;
 
 pub use query::{identity_full_digest, trace_since};
 pub(crate) use requests::logged_path;
@@ -1035,6 +1036,7 @@ impl<'s> Handler<'s> {
         let mut event = first;
         let loop_guard_armed = self.guard_active(request);
         let mut loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
+        let mut tool_guard = self.tool_loop_guard(request);
         loop {
             let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
             let Some(token) = token else {
@@ -1141,6 +1143,12 @@ impl<'s> Handler<'s> {
                     }
                 }
             }
+            if !is_stop {
+                if let Some(done) = self.end_tool_loop(&mut tool_guard, request, &job, token) {
+                    event = done;
+                    break;
+                }
+            }
             let first_wait = first_id != 0 && self.out().ids.len() == first_id;
             event = self.wait_event(&job, first_wait)?;
         }
@@ -1154,7 +1162,7 @@ impl<'s> Handler<'s> {
         self.tracked.settle()?;
         self.log_turn(cap.as_ref(), loop_guard_armed, prompt_ids, &event);
         let end = end?;
-        if first_id != 0 {
+        if first_id != 0 || self.out().looped {
             event = self.opened_count(event, prompt_ids);
         }
         self.with_output(|o, w, s| o.deliver(w, s, &event, end))

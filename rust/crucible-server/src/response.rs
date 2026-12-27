@@ -3,6 +3,7 @@ mod choices;
 mod inkling;
 mod muse_glimmer;
 mod retry;
+mod tool_loop;
 pub(crate) use choices::ChoiceEnd;
 use crate::dict;
 use crate::error::{ApiError, Fail, Res};
@@ -142,6 +143,10 @@ pub struct CompletionResponse {
     place: Option<choices::Place>,
     /// True when the engine ended generation due to max_tokens (distinct from streamed tool fallback).
     upstream_truncated: bool,
+    /// The parts of the output that are complete or went out. A new part starts the tool loop guard again.
+    call_parts: usize,
+    /// The tool loop guard ended the generation inside a held call.
+    pub(crate) looped: bool,
 }
 
 /// A parsed reply that did not go out yet.
@@ -347,6 +352,8 @@ impl CompletionResponse {
             retried: None,
             place: None,
             upstream_truncated: false,
+            call_parts: 0,
+            looped: false,
         })
     }
 
@@ -525,6 +532,7 @@ impl CompletionResponse {
 
     pub fn content(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
         self.answered |= !text.is_empty() && (self.nemochonk.is_none() || !text.trim().is_empty());
+        self.call_parts += usize::from(!text.is_empty());
         if !self.muted
             && self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
             self.text_chunk(wire, text, token, false)?;
@@ -545,6 +553,7 @@ impl CompletionResponse {
     ) -> Res<()> {
         let mut from = 0;
         self.answered |= !deltas.is_empty();
+        self.call_parts += deltas.len();
         for delta in deltas {
             let call = delta.get("tool_calls").and_then(Value::as_list).and_then(|calls| calls.first());
             let index = match call.and_then(|call| call.get("index")) {
@@ -580,6 +589,7 @@ impl CompletionResponse {
         let (thinking, raw) = (self.thinking(), self.raw_text.len());
         self.read_token(wire, service, token, server_time)?;
         self.mark_answer(token, thinking, raw);
+        self.mark_call_end(raw);
         Ok(())
     }
 
@@ -816,9 +826,9 @@ impl CompletionResponse {
             self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
-            } else if upstream == "length" && !native.eos_seen {
+            } else if upstream == "length" && !native.eos_seen && !self.looped {
                 // Text can follow a call, so a group that the token limit cuts is not the end of the content. It stays
-                // out.
+                // out. The end of a looped call is known: nothing follows it.
                 native.held.clear();
             }
             native.plain = std::mem::take(&mut self.held_prose);
@@ -837,7 +847,7 @@ impl CompletionResponse {
             self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
-            } else if upstream == "length" && !native.eos_seen {
+            } else if upstream == "length" && !native.eos_seen && !self.looped {
                 native.held.clear();
             }
             native.plain = std::mem::take(&mut self.held_prose);
@@ -922,6 +932,7 @@ impl CompletionResponse {
                 d.insert("reasoning_content".into(), Value::str(reasoning));
             }
         }
+        self.name_loop(&mut reason);
         let native_failed = self.native_invalid.map(|_| native_held);
         Ok(Conclusion { message, deltas, reason, reasoning_tail, full_text, native_cut, native_failed })
     }
@@ -990,9 +1001,11 @@ impl CompletionResponse {
             let invalid = self.native_invalid.or(tools.and_then(|t| t.invalid.as_deref()));
             usage.insert("tool_call_fallback".into(), Value::Bool(true));
             usage.insert("tool_call_invalid".into(), invalid.map(Value::str).unwrap_or(Value::Null));
-            // The token limit or a client stop string cuts a legal prefix. That is not a fault of the grammar.
+            // The token limit, the loop guard or a client stop string cuts a legal prefix. That is not a fault of the
+            // grammar.
             let violation = crate::structured::violation(&self.request)
                 && !native_cut
+                && !self.looped
                 && !self.stop_filter.stopped
                 && !tools.is_some_and(|t| t.free_text);
             service.emit(&crate::metrics::fallback_line(

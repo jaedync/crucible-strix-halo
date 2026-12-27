@@ -21,8 +21,8 @@ impl Handler<'_> {
         event: &Dict,
         end: &Conclusion,
     ) -> Res<Option<(Dict, Conclusion)>> {
-        // At the token limit the call is cut, and no room is left for another one.
-        let ended = event.get("finish_reason").and_then(Value::as_str) == Some("stop");
+        // At the token limit the call is cut, and no room is left for another one. The loop guard leaves room.
+        let ended = event.get("finish_reason").and_then(Value::as_str) == Some("stop") || self.out().looped;
         if request.ignore_eos || !ended || !self.out().only_a_failed_call(end) {
             return Ok(None);
         }
@@ -41,7 +41,7 @@ impl Handler<'_> {
         let jobs = self.wire.jobs.len();
         let mut tokens = vec![];
         let done = match self.run_retry(request, prompt_ids, &kept, grammar, options, &mut tokens) {
-            Ok(done) => self.is_call(request, prompt_ids, &kept, &tokens, &done)?.then_some(done),
+            Ok(done) => done,
             Err(Fail::Gone(kind)) => return Err(Fail::Gone(kind)),
             // The first reply is complete. An engine that refuses the retry must not change it to an error.
             Err(_) => None,
@@ -75,7 +75,8 @@ impl Handler<'_> {
         Ok(Some((done, end)))
     }
 
-    /// One job after the kept thought. Its tokens stay here until the calls are known to be good.
+    /// One job after the kept thought. Its tokens stay here, and a reply that sends nothing reads them: the stream can
+    /// start only when each call is complete and valid. None: the output is no clean call, or it is a loop too.
     fn run_retry(
         &mut self,
         request: &Request,
@@ -84,7 +85,7 @@ impl Handler<'_> {
         grammar: Value,
         options: &Dict,
         tokens: &mut Vec<(i64, Value)>,
-    ) -> Res<Dict> {
+    ) -> Res<Option<Dict>> {
         let ids = concat(prompt_ids, kept);
         let mut follow = continuation_request(request, request.max_tokens - kept.len() as i64, prompt_ids, None);
         follow.in_thinking = Some(false);
@@ -92,34 +93,27 @@ impl Handler<'_> {
         follow.constraint = Some(grammar);
         let mut opts = options.clone();
         opts.shift_remove("thinking_dry");
-        let job = self.service.backend.submit(&ids, &follow, &opts)?;
+        let service = self.service;
+        let mut probe = CompletionResponse::quiet(service, request, prompt_ids, &mut self.wire, kept)?;
+        let mut guard = self.tool_loop_guard(request);
+        let job = service.backend.submit(&ids, &follow, &opts)?;
         self.push_job(job.clone());
         loop {
             let event = self.wait_event(&job, tokens.is_empty())?;
             let count = kept.len() + tokens.len();
-            match self.service.validate_event(&event, count, ids.len(), request, kept.len())? {
-                Some(token) => tokens.push((token, event.get("crucible_t").cloned().unwrap_or(Value::Null))),
-                None => return Ok(event),
+            let Some(token) = service.validate_event(&event, count, ids.len(), request, kept.len())? else {
+                let end = probe.conclude(service, &event)?;
+                return Ok((end.called() && !probe.fell_back()).then_some(event));
+            };
+            tokens.push((token, event.get("crucible_t").cloned().unwrap_or(Value::Null)));
+            probe.token(&mut self.wire, service, token, Value::Null)?;
+            let stop = !request.ignore_eos && service.tokenizer.is_stop(token)?;
+            let found = guard.as_mut().filter(|_| !stop).and_then(|guard| guard.observe(probe.held_call(), token));
+            if let Some(found) = found {
+                let id = self.wire.request_id();
+                service.emit(&metrics::tool_loop_guard_line(&id, request.stream, count + 1, found, true));
+                return Ok(None);
             }
-        }
-    }
-
-    /// Read the retry in a reply that sends nothing. The stream can start only when each call is complete and valid.
-    fn is_call(
-        &mut self,
-        request: &Request,
-        prompt_ids: &[i64],
-        kept: &[i64],
-        tokens: &[(i64, Value)],
-        done: &Dict,
-    ) -> Res<bool> {
-        let quiet = Request { stream: false, ..request.clone() };
-        let ids = concat(kept, &tokens.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        let read = CompletionResponse::resumed(self.service, &quiet, prompt_ids, &mut self.wire, &ids)
-            .and_then(|mut probe| probe.conclude(self.service, done).map(|end| end.called() && !probe.fell_back()));
-        match read {
-            Err(Fail::Gone(kind)) => Err(Fail::Gone(kind)),
-            read => Ok(read.unwrap_or(false)),
         }
     }
 }
