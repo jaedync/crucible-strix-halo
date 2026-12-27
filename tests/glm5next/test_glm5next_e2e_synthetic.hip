@@ -1116,7 +1116,7 @@ void CheckCheckpointLogits(const Glm5NextDeviceWeights& dw) {
   }
 }
 
-// Two text requests on the same live plugin. Compare generated IDs, including MTP, to a cold control.
+// Compare paged prefix replay, including MTP, to cold controls on the same live plugin.
 void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt, const char* budget,
                        const fs::path& image_path, const std::string& digest, bool reserved = false) {
   const char* args[] = {"--ctx", "64", "--streams", "1", "--prefill", "16",
@@ -1129,7 +1129,10 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
   CHECK(plugin.serve_start(&cfg, CollectLine, &lines, &server, &status) == CRUCIBLE_OK);
   if (!server) return;
   auto send = [&](const std::string& command) {
+    const size_t start = lines.size();
     CHECK(plugin.serve_command(server, command.data(), command.size()) == CRUCIBLE_OK);
+    for (size_t i = start; i < lines.size(); ++i)
+      CHECK(lines[i].find(R"("event":"error")") == std::string::npos);
   };
   auto run = [&](int id, char tenant, const std::string& ids, const char* mode, int expected_cached, int spec,
                  const std::string& image = "", int seed = -1) {
@@ -1140,7 +1143,15 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
     send("{\"op\":\"open\",\"request_id\":" + number + ",\"request\":{\"ids\":[" + ids +
          "],\"temperature\":" + sampling + ",\"spec\":" + std::to_string(spec) + ",\"max_tokens\":4,\"stop_ids\":[]," +
          "\"tenant\":\"" + std::string(64, tenant) + "\",\"cache_control\":\"" + mode + "\"" + image + "}}");
-    int position = expected_cached;
+    // Measure progress from the actual restore. A wrong expectation must not strand the only slot.
+    constexpr std::string_view cached = R"("cached_tokens":)";
+    const bool opened = !lines.empty() && lines.front().find(R"("event":"opened")") != std::string::npos;
+    CHECK(opened);
+    if (!opened) return std::vector<int>{};
+    const auto cached_at = lines.front().find(cached);
+    CHECK(cached_at != std::string::npos);
+    int position = cached_at == std::string::npos ? 0 : std::stoi(lines.front().substr(cached_at + cached.size()));
+    CHECK(position == expected_cached);
     for (;;) {
       const auto start = lines.size();
       send("{\"op\":\"prefill\",\"request_id\":" + number + "}");
@@ -1148,14 +1159,16 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
       int next = 0;
       for (size_t i = start; i < lines.size(); ++i) {
         const auto& line = lines[i];
-        CHECK(line.find("\"event\":\"error\"") == std::string::npos);
         emitted |= line.find("\"event\":\"token\"") != std::string::npos;
         const auto field = line.find("\"cursor\":");
         if (field != std::string::npos) next = std::stoi(line.substr(field + 9));
       }
       if (emitted) break;
       CHECK(next > position && next < 64);
-      if (next <= position || next >= 64) return std::vector<int>{};
+      if (next <= position || next >= 64) {
+        send(R"({"op":"close","request_id":)" + number + "}");
+        return std::vector<int>{};
+      }
       position = next;
     }
     std::vector<int> tokens;
@@ -1174,22 +1187,26 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
       send("{\"op\":\"" + std::string(spec ? "verify_step" : "step") + "\",\"request_ids\":[" + number + "]}");
     }
     CHECK(false);
+    send(R"({"op":"close","request_id":)" + number + "}");
     return tokens;
   };
   std::string base;
   for (int i = 0; i < 36; ++i) base += (i ? "," : "") + std::to_string(10 + i);
-  const bool enabled = std::string_view(budget) != "0";
-  const int hit = enabled ? 32 : 0;
+  // Zero selects the default paged budget. Neither slot setting saves logits: a retry must run
+  // the last token. Exact mode saves prompt ends but skips the intermediate 16-row cuts.
+  const bool exact = crucible::NumericsExact();
+  const auto retry_cut = [exact](int length) { return exact ? 0 : (length - 1) / 16 * 16; };
   auto cold = run(1, '1', base, "bypass", 0, 0);
   CHECK(run(2, '1', base, "auto", 0, 0) == cold);
-  // An AR-only producer has no warmed draft state. Speculation fills it once; both modes may then read it.
+  // AR and MTP have separate cache keys because AR skips draft warming.
   CHECK(run(3, '1', base, "auto", 0, 3) == cold);
-  const int retry = reserved && enabled ? 36 : hit;
+  const int retry = retry_cut(36);
   CHECK(run(13, '1', base, "auto", retry, 3) == cold);
   CHECK(run(14, '1', base, "auto", retry, 0) == cold);
   auto first_seed = run(15, '1', base, "auto", retry, 3, "", 79);
   auto second_seed = run(16, '1', base, "auto", retry, 3, "", 91);
-  auto extended = run(5, '1', base + ",53", "auto", hit, 3);
+  // An extension can reuse the entire earlier prompt, including its partial last chunk.
+  auto extended = run(5, '1', base + ",53", "auto", 36, 3);
   CHECK(run(17, '1', base, "bypass", 0, 0, "", 79) == first_seed);
   CHECK(run(18, '1', base, "bypass", 0, 0, "", 91) == second_seed);
   CHECK(run(4, '1', base + ",53", "bypass", 0, 0) == extended);
@@ -1211,24 +1228,35 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
       std::string ids;
       for (int i = 0; i < length; ++i) ids += (i ? "," : "") + std::to_string(length);
       auto first = run(100 + length, '5', ids, "auto", 0, 0);
-      CHECK(run(200 + length, '5', ids, "auto", reserved ? length : (length == 33 ? 32 : 16), 0) == first);
+      CHECK(run(200 + length, '5', ids, "auto", retry_cut(length), 0) == first);
+      auto longer = run(400 + length, '5', ids + ",53", "auto", length, 0);
+      CHECK(run(500 + length, '5', ids + ",53", "bypass", 0, 0) == longer);
     }
-    // All branches use this tenant. Two agents share only the system prefix; one-off unrelated
-    // prompts then put the 1 MiB host budget under pressure without touching the common entry.
-    auto branch = [&](int system_id, int private_id) {
+    // Give two tenants the same shared prefix. Only one keeps using it under the 1 MiB budget.
+    auto branch = [](int system_id, int private_id, int length = 36) {
       std::string ids;
-      for (int i = 0; i < 36; ++i)
+      for (int i = 0; i < length; ++i)
         ids += (i ? "," : "") + std::to_string(i < 16 ? system_id : private_id);
       return ids;
     };
     const std::string common = ",\"shared_prefix_tokens\":19";  // round down to the grid
-    run(20, '3', branch(9, 41), "auto", 0, 0, common);
-    run(21, '3', branch(9, 42), "auto", 16, 0, common);
-    for (int i = 0; i < 48; ++i)
+    auto share = [&](int id, char tenant) {
+      // Exact mode needs a prompt that ends at the shared cut.
+      if (exact) run(id, tenant, branch(9, 41, 16), "auto", 0, 0);
+      else run(id, tenant, branch(9, 41), "auto", 0, 0, common);
+      run(id + 1, tenant, branch(9, 42), "auto", 16, 0, common);
+    };
+    // Start the active tenant last so its first reuse also follows only three unrelated prompts.
+    share(80, '7');
+    share(20, '3');
+    for (int i = 0; i < 48; ++i) {
       run(22 + i, '3', branch(50 + i, 41), "auto", 0, 0);
-    // An early one-off fell out while a previously unseen branch still hits all 16 shared tokens.
+      // A hit resets the checkpoint age. The shared hint alone does not pin it.
+      if (i % 3 == 2) run(300 + i, '3', branch(9, 50 + i), "auto", 16, 0, common);
+    }
     run(71, '3', branch(50, 41), "auto", 0, 0);
     auto control = run(72, '3', branch(9, 43), "bypass", 0, 0);
+    CHECK(run(70, '7', branch(9, 43), "auto", 0, 0, common) == control);
     CHECK(run(73, '3', branch(9, 43), "auto", 16, 0, common) == control);
     CHECK(run(74, '4', branch(9, 43), "auto", 0, 0, common) == control);
     if (reserved) {
@@ -1238,7 +1266,9 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
       auto expected = run(75, '6', shared_only, "auto", 0, 0, shared_end);
       run(76, '6', branch(12, 49), "auto", 0, 0);
       run(77, '6', branch(13, 50), "auto", 0, 0);
-      CHECK(run(78, '6', shared_only, "auto", 32, 0, shared_end) == expected);
+      auto follow = run(79, '6', shared_only + ",53", "auto", 36, 0, shared_end);
+      CHECK(run(82, '6', shared_only + ",53", "bypass", 0, 0) == follow);
+      CHECK(run(78, '6', shared_only, "auto", retry, 0, shared_end) == expected);
     }
   }
   CHECK(plugin.serve_stop(server, &status) == CRUCIBLE_OK && status == 0);
