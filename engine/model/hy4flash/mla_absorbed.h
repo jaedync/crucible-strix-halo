@@ -566,6 +566,16 @@ __global__ void __launch_bounds__(256) Hy4MlaAbsorbedMergeKernel(
   dst[d + 256] = b * norm;
 }
 
+// Only full waves enter the reduction. Row moves keep its XOR order
+// without using the LDS crossbar for the first four stages.
+__device__ __forceinline__ float ValueSum(float v) {
+  v += XorLaneMov<1>(v);
+  v += XorLaneMov<2>(v);
+  v += XorLaneMov<4>(v);
+  v += XorLaneMov<8>(v);
+  return v + XorLaneMov<16>(v);
+}
+
 // Eight waves share one FP32 latent tile. Each lane reuses its element for
 // four adjacent outputs, but each output keeps the original lane + 32*k order.
 inline constexpr int kValueCols = 4, kValueTile = 8 * kValueCols;
@@ -579,6 +589,19 @@ __global__ void __launch_bounds__(256) Hy4MlaValueProjGateF16Kernel(
   const int v0 = blockIdx.x * kValueTile + wave * kValueCols;
   const auto* src = w + (h * kExpandWidth + kNope + v0) * kKvLora + lane;
   alignas(16) __shared__ float latent[R][kKvLora];
+  // One row streams the weights only once. Vector loads give each wave
+  // a contiguous slice, then LDS restores the original lane order.
+  alignas(16) __shared__ uint16_t packed[8][kValueCols][kKvLora];
+  if constexpr (R == 1) {
+    const auto rs = StreamRsrc(reinterpret_cast<const uint32_t*>(src - lane), kValueCols * kKvLora * 2);
+    static_assert(kKvLora == 2 * 32 * 8);
+    U32x4 vectors[2 * kValueCols];
+#pragma unroll
+    for (int i = 0; i < 2 * kValueCols; ++i) vectors[i] = LoadB128<kCacheSlcDlc>(rs, lane * 16, i * 512);
+#pragma unroll
+    for (int i = 0; i < 2 * kValueCols; ++i)
+      reinterpret_cast<U32x4*>(packed[wave][i / 2])[lane + (i % 2) * 32] = vectors[i];
+  }
   const int pair = 2 * threadIdx.x;
 #pragma unroll
   for (int r = 0; r < R; ++r) {
@@ -592,7 +615,8 @@ __global__ void __launch_bounds__(256) Hy4MlaValueProjGateF16Kernel(
   for (int k = 0; k < kKvLora; k += 32) {
     float weight[kValueCols];
 #pragma unroll
-    for (int c = 0; c < kValueCols; ++c) weight[c] = Hy4Half(src[c * kKvLora + k]);
+    for (int c = 0; c < kValueCols; ++c)
+      weight[c] = Hy4Half(R == 1 ? packed[wave][c][lane + k] : src[c * kKvLora + k]);
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const float x = latent[r][k + lane];
@@ -604,7 +628,7 @@ __global__ void __launch_bounds__(256) Hy4MlaValueProjGateF16Kernel(
   for (int r = 0; r < R; ++r) {
     if (r0 + r >= rows) continue;
 #pragma unroll
-    for (int c = 0; c < kValueCols; ++c) sums[r][c] = WaveSum(sums[r][c]);
+    for (int c = 0; c < kValueCols; ++c) sums[r][c] = ValueSum(sums[r][c]);
     if (!lane) {
 #pragma unroll
       for (int c = 0; c < kValueCols; ++c) {
@@ -705,7 +729,7 @@ inline void RunAbsorbed(const Hy4DeviceAttention& a, int layer, int heads, const
     RunSplits<Hy4KvTier::kQ8Latent>(p, heads, history, a.sinks, absorbed);
   }
   const auto gate = RowsOf(p, l.gate), out = RowsOf(p, l.attention);
-  if (!Exact && !w.f32 && w.f16) {
+  if (!Exact && !w.f32 && w.f16 && (R != 1 || !(uintptr_t(w.f16) % 4))) {
     Hy4MlaValueProjGateF16Kernel<R><<<dim3(kVHead / kValueTile, heads, tiles), 256, 0, p.stream>>>(
         w.f16, absorbed, gate, out, p.batch.rows);
   } else {

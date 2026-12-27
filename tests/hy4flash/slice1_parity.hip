@@ -326,24 +326,33 @@ void TestLinearGuards(const Device& gpu) {
 // Use launches below the pairing threshold as an independent WMMA reference.
 void TestPrefillTiles(const Device& gpu, const Hy4DeviceLinear& d, const Rows& inputs) {
   const auto src = gpu.w.streams, dst = gpu.w.branch;
-  constexpr Batch b{145, 0};
+  constexpr Batch b{257, 0};
   gpu.Stage(src, inputs, b);
+  // The cyclic input bank repeats row 128 at 256. Give the one-row tail
+  // an independent input so an incorrect block offset changes the result.
+  std::mt19937 gen(892);
+  const auto last = Data(gen, d.in_dim, .03125f);
+  HIP_OK(hipMemcpyWithStream(gpu.Ptr(src) + (b.rows - 1) * Stride(src), last.data(), last.size() * sizeof(float),
+                             hipMemcpyHostToDevice, gpu.stream));
   const int stride = Stride(dst);
   auto run = [&](int first, int rows) {
     RunHy4DeviceLinearTu(d, gpu.Ptr(src) + first * Stride(src), rows, Stride(src),
                          gpu.Ptr(dst) + first * stride, stride, gpu.Scratch(), false, gpu.stream);
   };
-  run(0, 48);
-  run(48, 48);
-  run(96, b.rows - 96);
+  run(0, 96);
+  run(96, 96);
+  run(192, b.rows - 192);
   const auto expected = gpu.Get(gpu.Ptr(dst), b.rows * stride);
-  gpu.Poison(dst, b);
-  run(0, b.rows);
-  const auto actual = gpu.Get(gpu.Ptr(dst), b.rows * stride);
-  for (int i = 0; i < b.rows; ++i) {
-    const auto row = View(actual).subspan(i * stride, stride);
-    Compare("prefill output", row.first(d.logical_out), View(expected).subspan(i * stride, d.logical_out), 0, b.rows, i);
-    CheckGuard(row.subspan(d.logical_out), "prefill logical tail");
+  for (int rows : {145, b.rows}) {
+    gpu.Poison(dst, b);
+    run(0, rows);
+    const auto actual = gpu.Get(gpu.Ptr(dst), b.rows * stride);
+    for (int i = 0; i < rows; ++i) {
+      const auto row = View(actual).subspan(i * stride, stride);
+      Compare("prefill output", row.first(d.logical_out), View(expected).subspan(i * stride, d.logical_out), 0, rows, i);
+      CheckGuard(row.subspan(d.logical_out), "prefill logical tail");
+    }
+    CheckGuard(View(actual).subspan(rows * stride), "prefill padded rows");
   }
 }
 
@@ -378,7 +387,7 @@ void TestLinear(const Device& gpu) {
       Buffers mem;
       const auto d = Upload(mem, m, front);
       CheckLinear(gpu, d, x, ref, {64, 65, 1024});
-      if (!gpu.exact && k == 6 && !front) TestPrefillTiles(gpu, d, x);
+      if (!gpu.exact && (k == 6 || k == 8) && !front) TestPrefillTiles(gpu, d, x);
       if (!gpu.exact && (k == 6 || k == 8)) {
         for (auto b : {Batch{9, 0}, Batch{15, 0}, Batch{3 * kVerifyRows, 0, true}}) TestPairedDecode(gpu, d, x, b);
       }

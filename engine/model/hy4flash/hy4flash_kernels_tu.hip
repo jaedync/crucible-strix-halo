@@ -51,6 +51,13 @@ void ProjectPacked(Hy4DeviceLinear w, int rows, Hy4LinearLayout layout, Hy4Linea
     const dim3 grid(w.out_dim / 64, (rows + kHy4GemmRows - 1) / kHy4GemmRows, layout.splits);
     Exl3GemmJob job{w.tiles, reinterpret_cast<const __half*>(s.xh), s.partial, nullptr,
                     w.in_dim, layout.y_pitch, rows, layout.splits, K, layout.x_pitch, w.front_s};
+    if constexpr (K == 6 || K == 8) {
+      if (Hy4StagePrefill(w, rows, layout.splits)) {
+        const dim3 staged((rows + kHy4PairRows - 1) / kHy4PairRows, w.out_dim / 128, layout.splits);
+        Hy4StagedPrefillKernel<K><<<staged, 128, 0, stream>>>(job);
+        return;
+      }
+    }
     Hy4Exl3PrefillGemm<K><<<grid, 128, 0, stream>>>(job, w.out_dim);
   } else {
     const int splits = layout.splits;
@@ -86,7 +93,7 @@ void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride
   const Hy4LinearLayout layout{pitch, out, splits, packed, paired};
   Hy4LinearInputKernel<<<dim3((w.in_dim + 1023) / 1024, rows), 256, 0, stream>>>(
       x, stride, w.in_scale, w.in_dim, layout, s.xh);
-  if (packed && w.exl3_k == 6 && !w.front_s && layout.splits == 1 && rows >= kHy4PairRows) {
+  if (packed && (w.exl3_k == 6 || w.exl3_k == 8) && !w.front_s && layout.splits == 1 && rows >= kHy4PairRows) {
     // A fused store must not overwrite packed rows that other blocks still read.
     const uintptr_t in_begin = uintptr_t(s.xh), out_begin = uintptr_t(y);
     const uint64_t in_extent = uint64_t(pitch) * w.in_dim * sizeof(uint16_t);
@@ -96,7 +103,8 @@ void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride
       const int tiles = (rows + kHy4PairRows - 1) / kHy4PairRows;
       const int group = std::min(tiles, w.out_dim > 4096 ? 16 : 8);
       const dim3 grid(group, w.out_dim / 128, (tiles + group - 1) / group);
-      Hy4Exl3PrefillK6OutKernel<<<grid, 128, 0, stream>>>(w, s.xh, pitch, rows, y, out_stride);
+      auto project = w.exl3_k == 6 ? Hy4Exl3PrefillOutKernel<6> : Hy4Exl3PrefillOutKernel<8>;
+      project<<<grid, 128, 0, stream>>>(w, s.xh, pitch, rows, y, out_stride);
       return;
     }
   }

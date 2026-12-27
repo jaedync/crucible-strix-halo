@@ -889,7 +889,7 @@ void TestAbsorbOrder(const Attention& model) {
 // The one-tap weights cannot detect a different reduction order. Use a dense
 // W_V on the last head and replay the wave's FP32 sums from the merged latent.
 void TestValueOrder(const Attention& model) {
-  constexpr int h = kHeadsSwa - 1, rows = 13;
+  constexpr int h = kHeadsSwa - 1, rows = 17;
   Fixture f(rows, 1, 1);
   auto w = model.swa;
   auto* kvb = f.d.Alloc<uint16_t>(kHeadsSwa * kExpanded * kKvLora, true);
@@ -901,7 +901,7 @@ void TestValueOrder(const Attention& model) {
     bits[i] = codec::F32ToHalfBits(weights[i]);
   }
   f.d.Upload(kvb + (h * kExpanded + kNope) * kKvLora, bits);
-  for (int n : {1, rows}) {  // Single row, full tile and partial tile.
+  for (int n : {1, 4, 8, rows}) {  // Single row, partial wave group and two complete tiles with a tail.
     Stage(f, {0}, {n}, false);
     Check(hipMemset(f.At(f.w.gate), 0, n * f.w.gate.stride_bytes));
     RunHy4MlaAbsorbedTu(w, 2, f.p);
@@ -917,6 +917,15 @@ void TestValueOrder(const Attention& model) {
       }
       const auto* out = f.At(f.w.attention) + r * Stride(f.w.attention) + h * kVHead;
       Same("dense value projection row " + std::to_string(r), f.d.Get(out, kVHead), expected);
+      if (n == 1) {
+        // An odd half offset requires scalar loads instead of a vector descriptor.
+        auto unaligned = w;
+        auto* shifted = f.d.Alloc<uint16_t>(kHeadsSwa * kExpanded * kKvLora + 1, true) + 1;
+        f.d.Upload(shifted + (h * kExpanded + kNope) * kKvLora, bits);
+        unaligned.kvb.weight_f16 = shifted;
+        RunHy4MlaAbsorbedTu(unaligned, 2, f.p);
+        Same("unaligned value projection", f.d.Get(out, kVHead), expected);
+      }
     }
   }
 }
@@ -1109,6 +1118,38 @@ void TestPackedSelections(const Indexer& model) {
   Same("packed non-verify tail", f.Read<int>(f.w.index_groups, kGroups, 9), Selected(Vec(4), 17));
 }
 
+// Cause a nonfinite value in one column without changing any score.
+// Only rows that can see the key should receive a nonfinite result.
+void TestSwaValueMask(const Attention& model) {
+  constexpr int bad = 529, rows = kIdxTokens;
+  Fixture f(rows, 1, 32);
+  Stage(f, {0}, {rows}, false);
+  auto w = model.swa;
+  w.kvb = Linear(f.d, kKvLora, kHeadsSwa * kExpanded, [](int i) {
+    if (i == kExpanded - 1) return Tap{0, 256.f};
+    return i == kExpanded - 2 ? Tap{0, 2.f} : Tap{1, .25f};
+  });
+  // An overflow and its finite neighbor share a pack. Both channels
+  // must contribute the same zero as the reference for the prior query.
+  const auto* prior = f.At(f.w.attention) + (bad - 1) * Stride(f.w.attention);
+  f.d.Upload(f.At(f.w.kv) + bad * Stride(f.w.kv), std::array{0.f});
+  RunHy4MlaFlashTu(w, 2, f.p);
+  const auto baseline = f.d.Get(prior, kVHead);
+  f.d.Upload(f.At(f.w.kv) + bad * Stride(f.w.kv), std::array{0x1p125f});
+  Check(hipMemsetAsync(f.At(f.w.absorbed), 0xff, sizeof(float), f.d.stream));
+  RunHy4MlaFlashTu(w, 2, f.p);
+  Require(f.d.Get(f.At<uint16_t>(f.w.absorbed), 1)[0] != 0xffffu, "packed SWA was not dispatched");
+  Same("masked SWA overflow pack", f.d.Get(prior, kVHead), baseline);
+  // At row 1025 the visible key occupies bit 16 of the first tile.
+  for (int row : {bad - 1, bad, 1025, bad + kSwaWindow - 1, bad + kSwaWindow}) {
+    auto v = f.d.Get(f.At(f.w.attention) + row * Stride(f.w.attention), 2 * kVHead);
+    const bool visible = row >= bad && row < bad + kSwaWindow;
+    Require(visible ? std::isnan(v.front()) : std::isfinite(v.front()), "SWA value visibility");
+    if (!visible) Require(std::isfinite(v[kVHead - 1]), "masked SWA value entered WMMA");
+    Require(std::isfinite(v.back()), "SWA value crossed heads");
+  }
+}
+
 void TestWindows(const Attention& model) {
   const bool exact = crucible::NumericsExact();
   for (bool sparse : {false, true}) {
@@ -1141,6 +1182,14 @@ void TestWindows(const Attention& model) {
        Window(model, true, 1985, 64, 64, false, true, false));
   if (!exact) {
     auto large = Window(model, false, 0, 1540, 1540, true, false, false);
+    // The shorter launches use the original row-major flash path. Retain
+    // the same 16-row query boundaries, including the final partial tile.
+    Same("packed SWA tail", large, Window(model, false, 0, 1540, 512, true, false, false));
+    for (int start : {1, 511, 2049}) {
+      const int n = kIdxTokens - kSwaWindow + start % 32;
+      Same("packed SWA ring", Window(model, false, start, n, n, true, false, false),
+           Window(model, false, start, n, 512, true, false, false));
+    }
     auto suffix = Window(model, false, 1534, 6, 6, false, false, true);
     Near("SWA flash slab boundary", View(large).last(suffix.size()), suffix, 2e-3f);
   }
@@ -1470,6 +1519,7 @@ int main() try {
     TestExactCanary(attention);
   } else {
     TestExpandResidual(attention);
+    TestSwaValueMask(attention);
     TestAbsorbOrder(attention);
     TestValueOrder(attention);
     for (auto tier : {Hy4KvTier::kFp8Latent, Hy4KvTier::kQ8Latent}) TestProjection(attention, true, tier);
