@@ -47,7 +47,7 @@ __device__ __forceinline__ float Dsv41VisRoundBf16(float x) {
   return __uint_as_float(bits);
 }
 
-__device__ __forceinline__ double Dsv41VisWarpReduceSumD(double v) {
+__device__ __forceinline__ float Dsv41VisWarpReduceSum(float v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
     v += __shfl_xor(v, offset, 32);
   }
@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(256) Dsv41VisionPatchEmbedKernel(
   for (int tok = static_cast<int>(blockIdx.y); tok < n_patches; tok += static_cast<int>(gridDim.y)) {
     const int gh = tok / n_vit_w;
     const int gw = tok - gh * n_vit_w;
-    double acc = 0.0;
+    float acc = 0.0f;
     for (int k = lane; k < patch_dim; k += 32) {
       const int c = k / p2;
       const int rem = k - c * p2;
@@ -85,12 +85,12 @@ __global__ void __launch_bounds__(256) Dsv41VisionPatchEmbedKernel(
                                 static_cast<size_t>(c)];
       float norm = (static_cast<float>(u) / 255.0f - 0.5f) / 0.5f;
       if (round_bf16) norm = Dsv41VisRoundBf16(norm);
-      acc += static_cast<double>(wrow[k]) * static_cast<double>(norm);
+      acc += wrow[k] * norm;
     }
-    acc = Dsv41VisWarpReduceSumD(acc);
+    acc = Dsv41VisWarpReduceSum(acc);
     if (lane == 0) {
-      if (bias_h != nullptr) acc += static_cast<double>(bias_h[o]);
-      float v = static_cast<float>(acc);
+      if (bias_h != nullptr) acc += bias_h[o];
+      float v = acc;
       if (round_bf16) v = Dsv41VisRoundBf16(v);
       out_nxh[static_cast<size_t>(tok) * static_cast<size_t>(hidden) + static_cast<size_t>(o)] = v;
     }
@@ -109,22 +109,22 @@ __global__ void __launch_bounds__(256) Dsv41VisionRmsNormKernel(
   const float* src = x + static_cast<size_t>(row) * static_cast<size_t>(dim);
   float* dst = out + static_cast<size_t>(row) * static_cast<size_t>(dim);
 
-  __shared__ double s_red[8];
-  double sum_sq = 0.0;
+  __shared__ float s_red[8];
+  float sum_sq = 0.0f;
   for (int i = tid; i < dim; i += 256) {
-    const double v = static_cast<double>(src[i]);
+    const float v = src[i];
     sum_sq += v * v;
   }
-  sum_sq = Dsv41VisWarpReduceSumD(sum_sq);
+  sum_sq = Dsv41VisWarpReduceSum(sum_sq);
   if (lane == 0) s_red[warp] = sum_sq;
   __syncthreads();
   if (tid == 0) {
-    double total = 0.0;
+    float total = 0.0f;
     for (int i = 0; i < 8; ++i) total += s_red[i];
-    s_red[0] = 1.0 / sqrt(static_cast<double>(static_cast<float>(total / static_cast<double>(dim)) + eps));
+    s_red[0] = rsqrtf(total / static_cast<float>(dim) + eps);
   }
   __syncthreads();
-  const float rstd = static_cast<float>(s_red[0]);
+  const float rstd = s_red[0];
   for (int i = tid; i < dim; i += 256) {
     float v = src[i] * rstd * w[i];
     if (round_bf16) v = Dsv41VisRoundBf16(v);
@@ -191,26 +191,26 @@ __global__ void __launch_bounds__(64) Dsv41VisionQkv2DRopeKernel(
 
   const int half = head_dim >> 1;
   const int quarter = head_dim >> 2;
-  const double log_theta = log(static_cast<double>(rope_theta));
+  const float log_theta = logf(rope_theta);
   for (int pair = tid; pair < half; pair += 64) {
     const bool is_w = (pair >= quarter);
     const int k = is_w ? (pair - quarter) : pair;
     const int pos = is_w ? gw : gh;
-    const double inv_freq = exp(-log_theta * (static_cast<double>(2 * k) / static_cast<double>(half)));
-    const double angle = static_cast<double>(pos) * inv_freq;
-    const double c = cos(angle);
-    const double s = sin(angle);
+    const float inv_freq = expf(-log_theta * (static_cast<float>(2 * k) / static_cast<float>(half)));
+    const float angle = static_cast<float>(pos) * inv_freq;
+    float s, c;
+    sincosf(angle, &s, &c);
 
     const int i0 = pair;
     const int i1 = pair + half;
-    const double q0 = static_cast<double>(s_q[i0]);
-    const double q1 = static_cast<double>(s_q[i1]);
-    float oq0 = static_cast<float>(q0 * c - q1 * s);
-    float oq1 = static_cast<float>(q1 * c + q0 * s);
-    const double k0 = static_cast<double>(s_k[i0]);
-    const double k1 = static_cast<double>(s_k[i1]);
-    float ok0 = static_cast<float>(k0 * c - k1 * s);
-    float ok1 = static_cast<float>(k1 * c + k0 * s);
+    const float q0 = s_q[i0];
+    const float q1 = s_q[i1];
+    float oq0 = q0 * c - q1 * s;
+    float oq1 = q1 * c + q0 * s;
+    const float k0 = s_k[i0];
+    const float k1 = s_k[i1];
+    float ok0 = k0 * c - k1 * s;
+    float ok1 = k1 * c + k0 * s;
     if (round_bf16) {
       oq0 = Dsv41VisRoundBf16(oq0);
       oq1 = Dsv41VisRoundBf16(oq1);
@@ -224,8 +224,221 @@ __global__ void __launch_bounds__(64) Dsv41VisionQkv2DRopeKernel(
   }
 }
 
+// Normalize each channel once, rather than once per output of the patch projection.
+__global__ void __launch_bounds__(256) Dsv41VisionPatchInputKernel(
+    const uint8_t* __restrict__ rgb, int grid_w, int patch, bool round_bf16, float* __restrict__ out) {
+  const int row = blockIdx.x, plane = patch * patch;
+  const int y0 = (row / grid_w) * patch, x0 = (row % grid_w) * patch;
+  for (int i = threadIdx.x; i < 3 * plane; i += 256) {
+    const int y = y0 + (i % plane) / patch, x = x0 + i % patch;
+    const size_t pixel = static_cast<size_t>(y) * grid_w * patch + x;
+    const float norm = (rgb[3 * pixel + i / plane] / 255.f - .5f) / .5f;
+    out[static_cast<size_t>(row) * 3 * plane + i] = round_bf16 ? Dsv41VisRoundBf16(norm) : norm;
+  }
+}
+
+// A 64 by 64 tile reuses each input and filter across 64 outputs. Keep activations and sums in FP32.
+template <typename Weight>
+__global__ void __launch_bounds__(256) Dsv41VisionProjectKernel(
+    const float* __restrict__ x, const Weight* __restrict__ weight, const float* __restrict__ bias,
+    int rows, int width, int hidden, bool round_bf16, float* __restrict__ out) {
+  // Skew successive rows to distribute transposed stores over the LDS banks.
+  __shared__ float a[16][68], b[16][68];
+  const int tid = threadIdx.x, r = tid >> 4, c = tid & 15;
+  const int row = blockIdx.y * 64, col = blockIdx.x * 64;
+  float sum[4][4] = {};
+  for (int k = 0; k < width; k += 16) {
+#pragma unroll
+    for (int i = r; i < 64; i += 16) {
+      a[c][i] = row + i < rows && k + c < width ? x[static_cast<size_t>(row + i) * width + k + c] : 0.f;
+      b[c][i] = col + i < hidden && k + c < width
+                    ? static_cast<float>(weight[static_cast<size_t>(col + i) * width + k + c]) : 0.f;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < 16; ++t) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[i][j] = fmaf(a[t][r + i * 16], b[t][c + j * 16], sum[i][j]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int dest = row + r + i * 16;
+    if (dest >= rows) continue;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int ch = col + c + j * 16;
+      if (ch >= hidden) continue;
+      const float y = sum[i][j] + (bias ? bias[ch] : 0.f);
+      out[static_cast<size_t>(dest) * hidden + ch] = round_bf16 ? Dsv41VisRoundBf16(y) : y;
+    }
+  }
+}
+
+// For the 64-channel tower, each wave computes K Q^T and V^T P as in HY4.
+// Lanes j and j+16 share one query. The two halves own even and odd keys respectively.
+using VisTile = short __attribute__((ext_vector_type(16)));
+using VisHalf = _Float16 __attribute__((ext_vector_type(16)));
+using VisAcc = float __attribute__((ext_vector_type(8)));
+constexpr int kVisHead = 64;
+constexpr int kVisQueries = 128;
+constexpr int kVisKeys = 32;
+constexpr int kVisFragments = kVisHead / 16;
+constexpr float kVisScale = 1.4426950408889634f / 8.f;  // log2(e) / sqrt(64)
+
+template <bool Bf16>
+__device__ __forceinline__ short VisElement(float v) {
+  if constexpr (Bf16) return static_cast<short>(__float_as_uint(Dsv41VisRoundBf16(v)) >> 16);
+  return __builtin_bit_cast(short, _Float16(v));
+}
+
+template <bool Bf16>
+__device__ __forceinline__ VisAcc VisMma(VisTile a, VisTile b, VisAcc acc) {
+  if constexpr (Bf16) return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(VisHalf, a), __builtin_bit_cast(VisHalf, b), acc);
+}
+
+// The norm buffer is dead after QKV. Use it for two 16-bit planes, with V transposed in panels of 16.
+// Clear both tails: a zero probability cannot suppress a NaN from an earlier image.
+template <bool Bf16>
+__global__ void __launch_bounds__(128) Dsv41VisionPackKvKernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v, int rows, int padded,
+    short* __restrict__ packed, int* wide) {
+  __shared__ short trans[16][kVisHead + 2];
+  // Neighbouring groups read all the heads of the same rows instead of striding through the entire image.
+  const int h = blockIdx.x, row0 = blockIdx.y * 16;
+  if constexpr (Bf16) {
+    if (wide && !wide[h]) return;
+  }
+  float peak = 0.f;
+  const size_t base = (static_cast<size_t>(h) * padded + row0) * kVisHead;
+  const size_t plane = static_cast<size_t>(gridDim.x) * padded * kVisHead;
+#pragma unroll
+  for (int i = threadIdx.x; i < 16 * kVisHead; i += 128) {
+    const int r = i / kVisHead, d = i % kVisHead;
+    const size_t idx = (static_cast<size_t>(row0 + r) * gridDim.x + h) * kVisHead + d;
+    const float key = row0 + r < rows ? k[idx] : 0.f;
+    const float val = row0 + r < rows ? v[idx] : 0.f;
+    packed[base + i] = VisElement<Bf16>(key);
+    trans[r][d] = VisElement<Bf16>(val);
+    if constexpr (!Bf16) {
+      const float query = row0 + r < rows ? q[idx] : 0.f;
+      peak = fmaxf(peak, fmaxf(fabsf(query), fmaxf(fabsf(key), fabsf(val))));
+    }
+  }
+  if constexpr (!Bf16) {
+    if (peak > 65504.f) atomicExch(wide + h, 1);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = threadIdx.x; i < 16 * kVisHead; i += 128) {
+    packed[plane + base + i] = trans[i % 16][i / 16];
+  }
+}
+
+// In exact mode Q, K and V already carry the model's BF16 values. Decompose each FP32 probability
+// into three BF16 terms so the value product retains FP32 precision instead of rounding P to BF16.
+template <bool Exact>
+__device__ __forceinline__ void VisAccumulatePanel(VisAcc score, float peak, const VisTile* v, int col, int odd,
+                                                   VisAcc* value, float& mass) {
+  VisTile p[Exact ? 3 : 1];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float x = exp2f((score[i] - peak) * kVisScale);
+    mass += x;
+    const float other = __shfl_xor(x, 16);
+    float a = odd ? other : x, b = odd ? x : other;
+#pragma unroll
+    for (int j = 0; j < (Exact ? 3 : 1); ++j) {
+      p[j][2 * i] = VisElement<Exact>(a);
+      p[j][2 * i + 1] = VisElement<Exact>(b);
+      if constexpr (Exact) {
+        a -= __uint_as_float(static_cast<uint32_t>(p[j][2 * i]) << 16);
+        b -= __uint_as_float(static_cast<uint32_t>(p[j][2 * i + 1]) << 16);
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < kVisFragments; ++t) {
+    const VisTile vt = v[t * 16 + col];
+#pragma unroll
+    for (int j = 0; j < (Exact ? 3 : 1); ++j) value[t] = VisMma<Exact>(vt, p[j], value[t]);
+    __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+template <bool Exact>
+__global__ void __launch_bounds__(256) Dsv41VisionFlashKernel(
+    const float* __restrict__ q, const VisTile* __restrict__ packed, int rows, int padded, bool round_bf16,
+    float* __restrict__ out, const int* wide) {
+  if (wide && static_cast<bool>(wide[blockIdx.y]) != Exact) return;
+  constexpr int panel = 16 * kVisFragments;
+  constexpr int tiles = kVisKeys * kVisFragments;
+  __shared__ VisTile k[tiles], v[tiles];
+  const int tid = threadIdx.x, col = tid & 15, odd = (tid >> 4) & 1;
+  const int r = blockIdx.x * kVisQueries + (tid >> 5) * 16 + col;
+  const size_t idx = (static_cast<size_t>(r) * gridDim.y + blockIdx.y) * kVisHead;
+  const VisTile* head = packed + static_cast<size_t>(blockIdx.y) * padded * kVisFragments;
+  const size_t plane = static_cast<size_t>(gridDim.y) * padded * kVisFragments;
+  VisTile query[kVisFragments];
+#pragma unroll
+  for (int d = 0; d < kVisHead; ++d) query[d / 16][d % 16] = r < rows ? VisElement<Exact>(q[idx + d]) : 0;
+
+  VisAcc value[kVisFragments] = {};
+  float peak = -INFINITY, denom = 0.f;
+  // Issue the next panel read before the matrix products. Stagger the K fragments in LDS so that
+  // lanes loading the same channel group from different keys do not all hit the same bank.
+  const int slot = tid & (tiles - 1);
+  const VisTile* panel_src = head + (tid < tiles ? 0 : plane) + slot;
+  VisTile pending = *panel_src;
+  for (int first = 0; first < rows; first += kVisKeys) {
+    if (tid < tiles) k[(slot >> 2) + (slot & 3) * kVisKeys] = pending;
+    else v[slot] = pending;
+    __syncthreads();
+    if (first + kVisKeys < rows) pending = panel_src[(first + kVisKeys) * kVisFragments];
+    __builtin_amdgcn_sched_barrier(0);
+    VisAcc scores[2] = {};
+    float next = peak;
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+#pragma unroll
+      for (int t = 0; t < kVisFragments; ++t) {
+        scores[b] = VisMma<Exact>(k[t * kVisKeys + b * 16 + col], query[t], scores[b]);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        scores[b][i] = first + 16 * b + 2 * i + odd < rows ? scores[b][i] : -INFINITY;
+        next = fmaxf(next, scores[b][i]);
+      }
+    }
+    next = fmaxf(next, __shfl_xor(next, 16));
+    // Scale the difference to retain small gaps between large, nearly equal dots.
+    const float alpha = exp2f((peak - next) * kVisScale);
+    peak = next;
+    float mass = 0.f;
+#pragma unroll
+    for (int t = 0; t < kVisFragments; ++t) value[t] *= alpha;
+#pragma unroll
+    for (int b = 0; b < 2; ++b) VisAccumulatePanel<Exact>(scores[b], peak, v + b * panel, col, odd, value, mass);
+    denom = denom * alpha + (mass + __shfl_xor(mass, 16));
+    __syncthreads();
+  }
+  if (r >= rows) return;
+  const float inv = 1.f / denom;
+#pragma unroll
+  for (int d = 0; d < kVisHead / 2; ++d) {
+    const float y = value[d / 8][d % 8] * inv;
+    out[idx + 2 * d + odd] = round_bf16 ? Dsv41VisRoundBf16(y) : y;
+  }
+}
+
 // Full bidirectional multi-head self-attention for vision patches [N, num_heads, head_dim].
-// LDS-tiled Wave32 online FP64 softmax (8 queries/block x 16 K/V rows in 16 KiB LDS; head_dim <= 128).
+// General head widths and unrounded exact inputs use Wave32 online FP32 softmax (8 queries/block x 16 K/V rows in 16 KiB LDS; head_dim <= 128).
 // Grid: (ceil(N / 8), num_heads), Block: 256 threads (8 waves, 1 wave per query token). SCRATCH=0.
 __global__ void __launch_bounds__(256) Dsv41VisionBidirectionalAttnKernel(
     const float* __restrict__ q_nxhxd, const float* __restrict__ k_nxhxd, const float* __restrict__ v_nxhxd,
@@ -239,7 +452,7 @@ __global__ void __launch_bounds__(256) Dsv41VisionBidirectionalAttnKernel(
   const int t = static_cast<int>(blockIdx.x) * kQTile + warp;
   if (h >= num_heads || head_dim <= 0 || head_dim > kDsv41VisionMaxHeadDim) return;
 
-  const double scale = 1.0 / sqrt(static_cast<double>(head_dim));
+  const float scale = rsqrtf(static_cast<float>(head_dim));
   const int n_chunks = (head_dim + 31) >> 5;  // <= 4 for head_dim <= 128
   const size_t q_off =
       (static_cast<size_t>(t) * static_cast<size_t>(num_heads) + static_cast<size_t>(h)) *
@@ -249,15 +462,15 @@ __global__ void __launch_bounds__(256) Dsv41VisionBidirectionalAttnKernel(
   __shared__ float s_v[kKvTile][kDsv41VisionMaxHeadDim];
 
   float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  double acc_reg[4] = {0.0, 0.0, 0.0, 0.0};
+  float acc_reg[4] = {};
   if (t < N) {
     for (int c = 0; c < n_chunks; ++c) {
       const int d = (c << 5) + lane;
       if (d < head_dim) q_reg[c] = q_nxhxd[q_off + static_cast<size_t>(d)];
     }
   }
-  double m_prev = -1e300;
-  double l_prev = 0.0;
+  float m_prev = -INFINITY;
+  float l_prev = 0.0f;
 
   for (int s0 = 0; s0 < N; s0 += kKvTile) {
     const int s_count = (s0 + kKvTile <= N) ? kKvTile : (N - s0);
@@ -274,34 +487,46 @@ __global__ void __launch_bounds__(256) Dsv41VisionBidirectionalAttnKernel(
     __syncthreads();
 
     if (t < N) {
-      for (int ks = 0; ks < s_count; ++ks) {
-        double dot = 0.0;
+      // Reduce each panel locally. Adding one key at a time loses small contributions on long, flat rows.
+      float score[kKvTile];
+      float peak = m_prev;
+#pragma unroll
+      for (int ks = 0; ks < kKvTile; ++ks) {
+        if (ks >= s_count) break;
+        float dot = 0.f;
         for (int c = 0; c < n_chunks; ++c) {
           const int d = (c << 5) + lane;
-          if (d < head_dim) dot += static_cast<double>(q_reg[c]) * static_cast<double>(s_k[ks][d]);
+          if (d < head_dim) dot += q_reg[c] * s_k[ks][d];
         }
-        dot = Dsv41VisWarpReduceSumD(dot);
-        const double score = dot * scale;
-        const double m_new = (score > m_prev) ? score : m_prev;
-        const double alpha = (l_prev > 0.0) ? exp(m_prev - m_new) : 0.0;
-        const double p = exp(score - m_new);
-        m_prev = m_new;
-        l_prev = l_prev * alpha + p;
+        score[ks] = Dsv41VisWarpReduceSum(dot) * scale;
+        peak = fmaxf(peak, score[ks]);
+      }
+      float mass = 0.f, partial[4] = {};
+#pragma unroll
+      for (int ks = 0; ks < kKvTile; ++ks) {
+        if (ks >= s_count) break;
+        const float p = expf(score[ks] - peak);
+        mass += p;
         for (int c = 0; c < n_chunks; ++c) {
           const int d = (c << 5) + lane;
-          if (d < head_dim) acc_reg[c] = acc_reg[c] * alpha + p * static_cast<double>(s_v[ks][d]);
+          if (d < head_dim) partial[c] += p * s_v[ks][d];
         }
       }
+      const float alpha = expf(m_prev - peak);
+      l_prev = l_prev * alpha + mass;
+      m_prev = peak;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) acc_reg[c] = acc_reg[c] * alpha + partial[c];
     }
     __syncthreads();
   }
 
   if (t < N) {
-    const double inv_l = 1.0 / l_prev;
+    const float inv_l = 1.0f / l_prev;
     for (int c = 0; c < n_chunks; ++c) {
       const int d = (c << 5) + lane;
       if (d < head_dim) {
-        float v = static_cast<float>(acc_reg[c] * inv_l);
+        float v = acc_reg[c] * inv_l;
         if (round_bf16) v = Dsv41VisRoundBf16(v);
         out_nxhxd[q_off + static_cast<size_t>(d)] = v;
       }
@@ -386,13 +611,12 @@ __global__ void __launch_bounds__(256) Dsv41VisionBiasGeluInplaceKernel(
   const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (col >= dim) return;
   const float b = (bias != nullptr) ? bias[col] : 0.0f;
-  constexpr double kInvSqrt2 = 0.70710678118654752440;
+  constexpr float kInvSqrt2 = 0.70710678118654752440f;
   for (int r = static_cast<int>(blockIdx.y); r < rows; r += static_cast<int>(gridDim.y)) {
     const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(dim) + static_cast<size_t>(col);
     float v = data[idx] + b;
     if (round_bf16) v = Dsv41VisRoundBf16(v);
-    const double xd = static_cast<double>(v);
-    float g = static_cast<float>(0.5 * xd * (1.0 + erf(xd * kInvSqrt2)));
+    float g = 0.5f * v * (1.f + erff(v * kInvSqrt2));
     if (round_bf16) g = Dsv41VisRoundBf16(g);
     data[idx] = g;
   }
@@ -465,6 +689,48 @@ __global__ void __launch_bounds__(256) Dsv41ScatterImageEmbedsKernel(
 
 }  // namespace
 
+void RunDsv41VisionLinearTu(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_out, bool exact_mode,
+                            Dsv41VisionGpuWorkspace& ws, float* dst, hipStream_t stream) {
+  // Unclamped SwiGLU can produce 65536 or more. Exact projections must not pack these inputs as FP16.
+  if (exact_mode && lin.IsDenseF16() && rows >= 32) {
+    hipLaunchKernelGGL(Dsv41VisionProjectKernel<__half>, dim3((lin.out_dim + 63) / 64, (rows + 63) / 64),
+                       dim3(256), 0, stream, src, lin.weight_f16, nullptr, rows, lin.in_dim, lin.out_dim, round_out, dst);
+    CheckVisionLaunch("DenseProjection");
+    return;
+  }
+  RunDsv41DeviceLinearTu(lin, src, rows, round_out, exact_mode, ws.exl3_xh, ws.exl3_part, dst,
+                         stream, ws.exl3_part_cap);
+}
+
+const float* RunDsv41VisionAttentionTu(Dsv41VisionGpuWorkspace& ws, int rows, bool bf16_inputs, bool round_bf16,
+                                       bool exact_mode, hipStream_t stream) {
+  if (rows <= 0 || rows > ws.max_patches) throw std::invalid_argument("invalid vision attention row count");
+  const int heads = ws.vg.num_attention_heads, dim = ws.vg.HeadDim();
+  const int padded = ((rows + kVisKeys - 1) / kVisKeys) * kVisKeys;
+  if (dim == kVisHead && padded <= ws.max_patches && bf16_inputs) {
+    // Recycle the QKV staging area for one flag per head. If an input exceeds FP16 range, leave that
+    // head's K untouched until the BF16 pass repacks it. The stream orders the passes without a host read.
+    int* wide = exact_mode ? nullptr : reinterpret_cast<int*>(ws.qkv_chunk);
+    if (wide) HIP_OK(hipMemsetAsync(wide, 0, heads * sizeof(int), stream));
+    auto run = [&]<bool Exact>() {
+      hipLaunchKernelGGL(Dsv41VisionPackKvKernel<Exact>, dim3(heads, padded / 16), dim3(128), 0, stream,
+                         ws.q, ws.k, ws.v, rows, padded, reinterpret_cast<short*>(ws.buf_h), wide);
+      CheckVisionLaunch("PackKv");
+      hipLaunchKernelGGL(Dsv41VisionFlashKernel<Exact>, dim3((rows + kVisQueries - 1) / kVisQueries, heads),
+                         dim3(256), 0, stream, ws.q, reinterpret_cast<const VisTile*>(ws.buf_h), rows, padded,
+                         round_bf16, ws.k, wide);
+      CheckVisionLaunch("Flash");
+    };
+    if (!exact_mode) run.template operator()<false>();
+    run.template operator()<true>();
+    return ws.k;
+  }
+  hipLaunchKernelGGL(Dsv41VisionBidirectionalAttnKernel, dim3((rows + 7) / 8, heads), dim3(256), 0, stream,
+                     ws.q, ws.k, ws.v, rows, heads, dim, round_bf16, ws.buf_h);
+  CheckVisionLaunch("BidirectionalAttn");
+  return ws.buf_h;
+}
+
 void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGpuWorkspace& ws, const uint8_t* rgb_hwc,
                                 int height, int width, bool round_bf16, bool exact_mode, float* dst_host_span,
                                 hipStream_t stream) {
@@ -494,12 +760,24 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
   const int T_c = std::max(1, ws.tile_rows);
   const int r_bf16 = round_bf16 ? 1 : 0;
 
+  auto project = [&](const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_out, float* dst) {
+    RunDsv41VisionLinearTu(lin, src, rows, round_out, exact_mode, ws, dst, stream);
+  };
+
   // Phase 0: upload RGB uint8 and run PatchEmbed -> ws.x [N, H].
   const size_t rgb_bytes = static_cast<size_t>(height) * static_cast<size_t>(width) * 3u;
   HIP_OK(hipMemcpyWithStream(ws.rgb_u8, rgb_hwc, rgb_bytes, hipMemcpyHostToDevice, stream));
-  hipLaunchKernelGGL(Dsv41VisionPatchEmbedKernel,
-                     dim3(static_cast<unsigned>((H + 7) / 8), ClampGridDimY(static_cast<size_t>(N))), dim3(256), 0,
-                     stream, ws.rgb_u8, w.patch_embed_w, w.patch_embed_b, n_vit_h, n_vit_w, p, H, r_bf16, ws.x);
+  if (vg.PatchDim() <= H && N >= 64) {
+    hipLaunchKernelGGL(Dsv41VisionPatchInputKernel, dim3(N), dim3(256), 0, stream, ws.rgb_u8, n_vit_w,
+                       p, round_bf16, ws.buf_h);
+    CheckVisionLaunch("PatchInput");
+    hipLaunchKernelGGL(Dsv41VisionProjectKernel<float>, dim3((H + 63) / 64, (N + 63) / 64), dim3(256), 0, stream,
+                       ws.buf_h, w.patch_embed_w, w.patch_embed_b, N, vg.PatchDim(), H, round_bf16, ws.x);
+  } else {
+    hipLaunchKernelGGL(Dsv41VisionPatchEmbedKernel,
+                       dim3(static_cast<unsigned>((H + 7) / 8), ClampGridDimY(static_cast<size_t>(N))), dim3(256), 0,
+                       stream, ws.rgb_u8, w.patch_embed_w, w.patch_embed_b, n_vit_h, n_vit_w, p, H, r_bf16, ws.x);
+  }
   CheckVisionLaunch("PatchEmbed");
 
   // 32 ViT blocks (or vg.num_hidden_layers).
@@ -515,8 +793,7 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
       const int rc = std::min(T_c, N - r0);
       const float* in_ptr = ws.buf_h + static_cast<size_t>(r0) * static_cast<size_t>(H);
       if (blk.qkv_fused) {
-        RunDsv41DeviceLinearTu(blk.wqkv, in_ptr, rc, /*round_bf16=*/false, exact_mode, ws.exl3_xh, ws.exl3_part,
-                               ws.qkv_chunk, stream, ws.exl3_part_cap);
+        project(blk.wqkv, in_ptr, rc, /*round_bf16=*/false, ws.qkv_chunk);
         const float* bq = blk.bqkv ? blk.bqkv : nullptr;
         const float* bk = blk.bqkv ? (blk.bqkv + H) : nullptr;
         const float* bv = blk.bqkv ? (blk.bqkv + 2 * H) : nullptr;
@@ -527,12 +804,9 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
         float* q_tmp = ws.qkv_chunk;
         float* k_tmp = ws.qkv_chunk + static_cast<size_t>(rc) * static_cast<size_t>(H);
         float* v_tmp = ws.qkv_chunk + static_cast<size_t>(2 * rc) * static_cast<size_t>(H);
-        RunDsv41DeviceLinearTu(blk.wq, in_ptr, rc, /*round_bf16=*/false, exact_mode, ws.exl3_xh, ws.exl3_part, q_tmp,
-                               stream, ws.exl3_part_cap);
-        RunDsv41DeviceLinearTu(blk.wk, in_ptr, rc, /*round_bf16=*/false, exact_mode, ws.exl3_xh, ws.exl3_part, k_tmp,
-                               stream, ws.exl3_part_cap);
-        RunDsv41DeviceLinearTu(blk.wv, in_ptr, rc, /*round_bf16=*/false, exact_mode, ws.exl3_xh, ws.exl3_part, v_tmp,
-                               stream, ws.exl3_part_cap);
+        project(blk.wq, in_ptr, rc, /*round_bf16=*/false, q_tmp);
+        project(blk.wk, in_ptr, rc, /*round_bf16=*/false, k_tmp);
+        project(blk.wv, in_ptr, rc, /*round_bf16=*/false, v_tmp);
         hipLaunchKernelGGL(Dsv41VisionQkv2DRopeKernel, dim3(static_cast<unsigned>(rc * NH)), dim3(64), 0, stream,
                            q_tmp, k_tmp, v_tmp, blk.bq, blk.bk, blk.bv, 0, r0, rc, n_vit_w, NH, HD, vg.rope_theta,
                            r_bf16, ws.q, ws.k, ws.v);
@@ -540,19 +814,14 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
       CheckVisionLaunch("Qkv2DRope");
     }
 
-    // Full bidirectional MHA across all N patches -> writes into ws.buf_h [N, H].
-    hipLaunchKernelGGL(Dsv41VisionBidirectionalAttnKernel,
-                       dim3(static_cast<unsigned>((N + 7) / 8), static_cast<unsigned>(NH)), dim3(256), 0, stream,
-                       ws.q, ws.k, ws.v, N, NH, HD, r_bf16, ws.buf_h);
-    CheckVisionLaunch("BidirectionalAttn");
+    const float* attention = RunDsv41VisionAttentionTu(ws, N, round_bf16, round_bf16, exact_mode, stream);
 
     // Output projection wo + bias + residual add into ws.x (chunked by T_c, output staged in ws.q).
     for (int r0 = 0; r0 < N; r0 += T_c) {
       const int rc = std::min(T_c, N - r0);
-      const float* in_ptr = ws.buf_h + static_cast<size_t>(r0) * static_cast<size_t>(H);
+      const float* in_ptr = attention + static_cast<size_t>(r0) * static_cast<size_t>(H);
       float* out_tmp = ws.q;  // Safe to reuse ws.q now that attention is done!
-      RunDsv41DeviceLinearTu(blk.wo, in_ptr, rc, /*round_bf16=*/false, exact_mode, ws.exl3_xh, ws.exl3_part, out_tmp,
-                             stream, ws.exl3_part_cap);
+      project(blk.wo, in_ptr, rc, /*round_bf16=*/false, out_tmp);
       hipLaunchKernelGGL(Dsv41VisionAddBiasResidualKernel,
                          dim3(static_cast<unsigned>((H + 255) / 256), ClampGridDimY(static_cast<size_t>(rc))),
                          dim3(256), 0, stream, ws.x + static_cast<size_t>(r0) * static_cast<size_t>(H), out_tmp,
@@ -569,27 +838,23 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
       const int rc = std::min(T_c, N - r0);
       const float* in_ptr = ws.buf_h + static_cast<size_t>(r0) * static_cast<size_t>(H);
       if (blk.mlp_fused) {
-        RunDsv41DeviceLinearTu(blk.w13, in_ptr, rc, round_bf16, exact_mode, ws.exl3_xh, ws.exl3_part, ws.mlp_gu_chunk,
-                               stream, ws.exl3_part_cap);
+        project(blk.w13, in_ptr, rc, round_bf16, ws.mlp_gu_chunk);
         hipLaunchKernelGGL(Dsv41VisionSwigluKernel,
                            dim3(static_cast<unsigned>((I + 255) / 256), ClampGridDimY(static_cast<size_t>(rc))),
                            dim3(256), 0, stream, ws.mlp_gu_chunk, nullptr, 1, rc, I, r_bf16, ws.mlp_mid_chunk);
       } else {
         float* g_tmp = ws.mlp_gu_chunk;
         float* u_tmp = ws.mlp_gu_chunk + static_cast<size_t>(rc) * static_cast<size_t>(I);
-        RunDsv41DeviceLinearTu(blk.w_gate, in_ptr, rc, round_bf16, exact_mode, ws.exl3_xh, ws.exl3_part, g_tmp, stream,
-                               ws.exl3_part_cap);
-        RunDsv41DeviceLinearTu(blk.w_up, in_ptr, rc, round_bf16, exact_mode, ws.exl3_xh, ws.exl3_part, u_tmp, stream,
-                               ws.exl3_part_cap);
+        project(blk.w_gate, in_ptr, rc, round_bf16, g_tmp);
+        project(blk.w_up, in_ptr, rc, round_bf16, u_tmp);
         hipLaunchKernelGGL(Dsv41VisionSwigluKernel,
                            dim3(static_cast<unsigned>((I + 255) / 256), ClampGridDimY(static_cast<size_t>(rc))),
                            dim3(256), 0, stream, g_tmp, u_tmp, 0, rc, I, r_bf16, ws.mlp_mid_chunk);
       }
       CheckVisionLaunch("MlpSwiglu");
-      // Reuse ws.mlp_gu_chunk as w2 output buffer (2*I >= H in all configs; safe fallback: buf_h slice!).
+      // The current normalized rows are dead after the gate and up projections.
       float* w2_tmp = ws.buf_h + static_cast<size_t>(r0) * static_cast<size_t>(H);
-      RunDsv41DeviceLinearTu(blk.w2, ws.mlp_mid_chunk, rc, /*round_bf16=*/false, exact_mode, ws.exl3_xh, ws.exl3_part,
-                             w2_tmp, stream, ws.exl3_part_cap);
+      project(blk.w2, ws.mlp_mid_chunk, rc, /*round_bf16=*/false, w2_tmp);
       hipLaunchKernelGGL(Dsv41VisionAddBiasResidualKernel,
                          dim3(static_cast<unsigned>((H + 255) / 256), ClampGridDimY(static_cast<size_t>(rc))),
                          dim3(256), 0, stream, ws.x + static_cast<size_t>(r0) * static_cast<size_t>(H), w2_tmp,
@@ -612,19 +877,14 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
     const int rc = std::min(T_c, n_llm - r0);
     const float* in_ptr = ws.unfold + static_cast<size_t>(r0) * static_cast<size_t>(A_in);
     float* mid_ptr = ws.al_mid + static_cast<size_t>(r0) * static_cast<size_t>(D_txt);
-    RunDsv41DeviceLinearTu(w.aligner_w1, in_ptr, rc, /*round_bf16=*/false, exact_mode, ws.exl3_xh, ws.exl3_part,
-                           mid_ptr, stream, ws.exl3_part_cap);
+    project(w.aligner_w1, in_ptr, rc, /*round_bf16=*/false, mid_ptr);
     hipLaunchKernelGGL(Dsv41VisionBiasGeluInplaceKernel,
                        dim3(static_cast<unsigned>((D_txt + 255) / 256), ClampGridDimY(static_cast<size_t>(rc))),
                        dim3(256), 0, stream, mid_ptr, w.aligner_b1, rc, D_txt, r_bf16);
     CheckVisionLaunch("AlignerW1Gelu");
   }
 
-  // Overwrite ws.unfold (size max_llm * A_in >= max_llm * D_txt since A_in=9216 >= 5120, and on tiny 1152 >= 128!)
-  // Wait: check if A_in >= D_txt ALWAYS; if not, write into ws.span[0..n_llm) before assembling? No, assemble reads
-  // `aligned` while writing `ws.span`! So check A_in >= D_txt OR use ws.x if needed — A_in = H*r^2, and for safety
-  // we can reuse ws.al_mid in-place chunk by chunk via a temporary slice inside ws.unfold (A_in >= D_txt for both
-  // 9216 >= 5120 and 1152 >= 128, and assert it!).
+  // The assembled span still needs the second projection output, so reuse the completed unfold buffer.
   if (A_in < D_txt) {
     throw std::invalid_argument("deepseek_v41 vision gpu: aligner_in_dim < text_hidden_size unsupported");
   }
@@ -633,8 +893,7 @@ void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGp
     const int rc = std::min(T_c, n_llm - r0);
     const float* in_ptr = ws.al_mid + static_cast<size_t>(r0) * static_cast<size_t>(D_txt);
     float* out_ptr = aligned_out + static_cast<size_t>(r0) * static_cast<size_t>(D_txt);
-    RunDsv41DeviceLinearTu(w.aligner_w2, in_ptr, rc, /*round_bf16=*/false, exact_mode, ws.exl3_xh, ws.exl3_part,
-                           out_ptr, stream, ws.exl3_part_cap);
+    project(w.aligner_w2, in_ptr, rc, /*round_bf16=*/false, out_ptr);
     hipLaunchKernelGGL(Dsv41VisionAddBiasInplaceKernel,
                        dim3(static_cast<unsigned>((D_txt + 255) / 256), ClampGridDimY(static_cast<size_t>(rc))),
                        dim3(256), 0, stream, out_ptr, w.aligner_b2, rc, D_txt, r_bf16);

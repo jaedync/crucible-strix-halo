@@ -400,6 +400,11 @@ void RunDsv41DeviceLinearTu(const Dsv41DeviceLinear& lin, const float* src, int 
                             size_t part_cap = 0);
 
 // External TU entry points in deepseekv41_vision_kernels_tu.hip (sole TU instantiating vision __global__ kernels).
+void RunDsv41VisionLinearTu(const Dsv41DeviceLinear& lin, const float* src, int rows, bool round_out, bool exact_mode,
+                            Dsv41VisionGpuWorkspace& ws, float* dst, hipStream_t stream);
+// Attention consumes Q/K/V and returns a workspace view valid until the output projection.
+const float* RunDsv41VisionAttentionTu(Dsv41VisionGpuWorkspace& ws, int rows, bool bf16_inputs, bool round_bf16,
+                                       bool exact_mode, hipStream_t stream);
 void RunDsv41VisionEncodeSpanTu(const Dsv41DeviceVisionWeights& w, Dsv41VisionGpuWorkspace& ws, const uint8_t* rgb_hwc,
                                 int height, int width, bool round_bf16, bool exact_mode, float* dst_host_span,
                                 hipStream_t stream);

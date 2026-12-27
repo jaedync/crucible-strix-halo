@@ -283,7 +283,7 @@ static void RunPhaseCase(const std::string& ckpt_dir) {
 }
 
 // Confidence weights of zero give each draft a confidence of exactly 0.5. A limit at that value keeps the drafts and
-// a limit above it cuts all of them. The tokens do not depend on the limit.
+// a higher limit cuts all of them in default mode. Exact mode verifies the full block at either limit.
 static void RunConfidenceLimitCase(const std::string& ckpt_dir) {
   auto hw = LoadDeepseekV41HostCheckpoint(ckpt_dir);
   const auto cfg = hw.cfg;
@@ -328,7 +328,7 @@ static void RunConfidenceLimitCase(const std::string& ckpt_dir) {
     int64_t kept = 0, cut = 0;
     CHECK(run(0.5f, batch, kept) == run(0.51f, batch, cut));
     CHECK(kept > 0);
-    CHECK(cut == 0);
+    CHECK(cut == (crucible::NumericsExact() ? kept : 0));
   }
 }
 
