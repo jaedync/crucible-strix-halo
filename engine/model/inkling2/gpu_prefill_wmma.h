@@ -803,7 +803,8 @@ __global__ void __launch_bounds__(128) InklingMoeGroupWmmaKernel(
 // Pre-transform routed expert inputs ONCE per expert group (instead of 9-18x across output blocks).
 __global__ void __launch_bounds__(256) InklingExl3WhtInRoutedKernel(
     const DeviceExl3Expert* __restrict__ experts, const float* __restrict__ x,
-    __half* __restrict__ xh, int in, bool down, int z_idx, const ExpertGroup* __restrict__ tasks) {
+    __half* __restrict__ xh, int in, bool down, int z_idx, const ExpertGroup* __restrict__ tasks,
+    const int* __restrict__ sorted_slots, int top_k) {
   const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const auto task = tasks[blockIdx.y];
   const int rows = task.rows;
@@ -816,7 +817,9 @@ __global__ void __launch_bounds__(256) InklingExl3WhtInRoutedKernel(
   typedef _Float16 H4 __attribute__((ext_vector_type(4)));
   for (int r = w; r < rows; r += 8) {
     float v[4];
-    crucible::LinInLane(x + size_t(task.first + r) * in + c0 + lane * 4, s_in, v);
+    const int row = task.first + r;
+    const int source = sorted_slots ? sorted_slots[row] / top_k : row;
+    crucible::LinInLane(x + size_t(source) * in + c0 + lane * 4, s_in, v);
     const H4 h4 = {(_Float16)(v[0] * crucible::kHadNorm), (_Float16)(v[1] * crucible::kHadNorm),
                    (_Float16)(v[2] * crucible::kHadNorm), (_Float16)(v[3] * crucible::kHadNorm)};
     *reinterpret_cast<H4*>(xh + size_t(task.first + r) * in + c0 + lane * 4) = h4;
@@ -846,6 +849,8 @@ inline int GroupExpertInputsWmma(Inkling2DeviceWorkspace& ws, const Inkling2Geom
   InklingMoeGroupWmmaKernel<<<1, 128, 0, stream>>>(
       ws.top_k_idx, slots, bound, max_group_rows, ws.groups, ws.sorted_slots, ws.packed_rows);
   HIP_OK(hipGetLastError());
+  // Wide passes gather inside the input transform. Avoid writing and rereading a full FP32 row per route.
+  if (max_group_rows == 128) return bound;
   InklingGatherExpertInputsKernel<<<dim3((g.hidden + 255) / 256, slots), 256, 0, stream>>>(
       ws.mlp_in, ws.sorted_slots, g.top_k, g.hidden, ws.expert_out);
   HIP_OK(hipGetLastError());
@@ -894,15 +899,16 @@ inline void LaunchExl3Wmma32Routed(const DeviceExl3Expert* experts, const float*
 
 inline void LaunchExl3Wmma128Routed(const DeviceExl3Expert* experts, const float* x, float* y, __half* xh_scratch,
                                     int slots, int in, int out, bool down, const ExpertGroup* tasks,
-                                    int bound, hipStream_t stream) {
+                                    int bound, hipStream_t stream, const int* sorted_slots = nullptr, int top_k = 1) {
   if (!experts || !x || !y || !xh_scratch || !tasks || slots <= 0 || bound <= 0 ||
+      (sorted_slots && (down || top_k <= 0)) ||
       in <= 0 || out <= 0 || (in % 128) != 0 || (out % 128) != 0) {
     throw std::invalid_argument("inkling2: invalid LaunchExl3Wmma128Routed arguments");
   }
   const int z_count = down ? 1 : 2;
   for (int z = 0; z < z_count; ++z) {
     InklingExl3WhtInRoutedKernel<<<dim3(in / 128, bound), 256, 0, stream>>>(
-        experts, x, xh_scratch, in, down, z, tasks);
+        experts, x, xh_scratch, in, down, z, tasks, sorted_slots, top_k);
     HIP_OK(hipGetLastError());
     InklingExl3Wmma128RoutedKernel<<<dim3(out / 128, bound), 256, 0, stream>>>(
         experts, xh_scratch, y, in, out, down, z, tasks, slots);

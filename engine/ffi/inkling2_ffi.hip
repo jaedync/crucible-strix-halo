@@ -192,7 +192,7 @@ inline int CheckGpuSampledToken(int tok) {
   return tok;
 }
 
-class Inkling2GpuSession final : public SessionBackend {
+class Inkling2GpuSession final : public inkling2::Inkling2Session {
  public:
   Inkling2GpuSession(const crucible::inkling2::Inkling2DeviceWeights& dw, int slots, int context, int prefill_rows,
                      Inkling2GpuLogitView* logit_view,
@@ -269,39 +269,38 @@ class Inkling2GpuSession final : public SessionBackend {
     return {OpenedEvent(id, gen, slot_ctx, r.cached_tokens)};
   }
 
-  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
-                 const PartCallback& /*part*/) override {
+  PrefillResult PrefillChunk(uint64_t id) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 GPU session: session is poisoned");
-    if (!decoders.empty()) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
-                    "inkling2 GPU session: interleaved prefill decoders are not supported");
-    }
     auto it = requests_.find(id);
     if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: unknown request");
-    Inkling2GpuRequest& r = it->second;
+    auto& r = it->second;
     if (r.prefilled) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: request already prefilled");
     }
-    const double t0 = inkling2::SteadyNowSeconds();
     const int vocab = dw_.geom.unpadded_vocab;
     std::vector<float> logits;
     bool mutated = false;
     try {
-      r.PrefillChunks(info_.pass_rows, [&](const auto& slice, int, bool is_last) {
+      r.PrefillChunk(info_.pass_rows, [&](const auto& slice, bool is_last) {
         mutated = true;
         const auto mode = is_last ? crucible::inkling2::ForwardLogitsMode::kLastRowOnly
                                   : crucible::inkling2::ForwardLogitsMode::kSkipLogits;
         logits = ForwardAndWarm(r, slice, mode);
+        // DFlash submits its context writes after the target stream wait. Charge them to this request.
+        if (r.dflash_state) HIP_OK(hipStreamSynchronize(stream_.handle));
       });
-      r.prefill_seconds = std::max(0.0, inkling2::SteadyNowSeconds() - t0);
+      const size_t pos = size_t(r.state.pos);
+      if (pos < r.req.ids.size()) {
+        logit_view_->Clear();
+        return YieldPrefill(pos);
+      }
       if (logits.size() != size_t(vocab)) {
         throw std::runtime_error("inkling2 GPU prefill: unexpected last-row logits size");
       }
-      const float* last_row = logits.data();
-      logit_view_->SetHost(std::vector<float>(last_row, last_row + vocab));
+      logit_view_->SetHost(std::move(logits));
       r.prefilled = true;
       SaveSnapshot(r);
-      return EmitSampled(r, last_row, vocab);
+      return {pos, EmitSampled(r, logit_view_->host_logits.data(), vocab)};
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;

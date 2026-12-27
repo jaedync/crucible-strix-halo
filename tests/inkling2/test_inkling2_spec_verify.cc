@@ -645,7 +645,8 @@ static void TestRoutedContinuation() {
     std::vector<float> logits;
     Inkling2HostSession session(w, 1, 32, &logits, &mtp);
     session.Open(1, r);
-    CHECK(session.Prefill(1, {}, 0, {}).front().token == token);
+    if (split > 0 && split < int(r.ids.size())) CHECK(session.Prefill(1, {}, 0, {}).empty());
+    CHECK(session.Prefill(1, {}, 0, {}).at(0).token == token);
     CHECK(logits == expected);
     session.Step({1});
     CHECK(logits == ForwardTokens(w, {token}, &oracle));
@@ -708,14 +709,27 @@ static void TestMiniPrefillGrid() {
   for (int k : {8, 32}) {
     req.phases.think_moe_top_k = k;
     Inkling2Request<Slot> r(1, 1, req, kInkling2Mini, 4096);
-    std::vector<int> chunks;
-    r.PrefillChunks(2048, [&](const auto& ids, int offset, bool last) {
-      CHECK(r.state.route.top_k == (offset < 1025 ? k : 8));
-      CHECK(ids.size() * r.state.route.top_k <= kMaxGroupedSlots);
-      CHECK(last == (offset + ids.size() == req.ids.size()));
-      chunks.push_back(int(ids.size()));
-    });
-    CHECK(chunks == (k == 8 ? std::vector<int>{2048, 952} : std::vector<int>{512, 512, 1, 1975}));
+    const auto chunks = [k](auto& request) {
+      std::vector<int> sizes;
+      // A prior pass makes a timer reset detectable without a wall-clock threshold.
+      request.prefill_seconds = 1.0;
+      while (request.state.pos < int(request.req.ids.size())) {
+        const double previous = request.prefill_seconds;
+        request.PrefillChunk(2048, [&](const auto& ids, bool last) {
+          CHECK(request.state.route.top_k == (request.state.pos < 1025 ? k : 8));
+          CHECK(ids.size() * request.state.route.top_k <= kMaxGroupedSlots);
+          request.state.pos += int(ids.size());
+          CHECK(last == (size_t(request.state.pos) == request.req.ids.size()));
+          sizes.push_back(int(ids.size()));
+        });
+        CHECK(request.prefill_seconds >= previous);
+      }
+      return sizes;
+    };
+    const bool exact = crucible::NumericsExact();
+    const std::vector<int> native = exact ? std::vector<int>{2048, 952} : std::vector<int>{1280, 1280, 440};
+    const std::vector<int> routed = exact ? std::vector<int>{512, 512, 1, 1975} : std::vector<int>{512, 512, 1, 1280, 695};
+    CHECK(chunks(r) == (k == 8 ? native : routed));
     CHECK(r.state.route.top_k == 8 && !r.state.route.alpha_norm);
 
     // A restored prefix leaves the rest of the routed rows first. The recorded rows are the key of a cold prefill.
@@ -724,13 +738,9 @@ static void TestMiniPrefillGrid() {
     restored.caching = true;
     restored.state.pos = 600;
     restored.kv_rows.assign(rows.begin(), rows.begin() + 600);
-    chunks.clear();
-    restored.PrefillChunks(2048, [&](const auto& ids, int offset, bool last) {
-      CHECK(restored.state.route.top_k == (offset < 1025 ? k : 8));
-      CHECK(last == (offset + ids.size() == req.ids.size()));
-      chunks.push_back(int(ids.size()));
-    });
-    CHECK(chunks == (k == 8 ? std::vector<int>{2048, 352} : std::vector<int>{425, 1975}));
+    const std::vector<int> tail = exact ? std::vector<int>{2048, 352} : std::vector<int>{1280, 1120};
+    const std::vector<int> replay = exact ? std::vector<int>{425, 1975} : std::vector<int>{425, 1280, 695};
+    CHECK(chunks(restored) == (k == 8 ? tail : replay));
     CHECK(rows.size() == 3000 && restored.kv_rows == rows);
   }
 }

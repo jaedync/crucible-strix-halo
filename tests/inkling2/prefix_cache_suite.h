@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -152,7 +153,14 @@ class Suite {
     replies_[id].cached = session_->Open(id, request).at(0).cached_tokens;
     return id;
   }
-  void Prefill(uint64_t id) { Record({id}, session_->Prefill(id, {}, 0, {})); }
+  void Prefill(uint64_t id) {
+    for (int i = 0; i < config_.context; ++i) {
+      const auto events = session_->Prefill(id, {}, 0, {});
+      if (!events.empty()) return Record({id}, events);
+      CHECK(engine_->LogitRows() == 0);
+    }
+    throw std::runtime_error("prefill exceeded one call per prompt row");
+  }
   void Step(const std::vector<uint64_t>& ids, bool verify) {
     Record(ids, verify ? session_->VerifyStep(ids) : session_->Step(ids));
   }
@@ -534,9 +542,27 @@ inline void TestDraftChanges(const SuiteConfig& config) {
   s.Compare("draft after both", s.Request(Join(last.ids, third.tokens, {6}), 6), last.ids.size() + third.tokens.size() - 1);
 }
 
+// Retry with the same saved state after every possible partial prefill, including a ring wrap.
+inline void TestCloseDuringPrefill(SuiteConfig config) {
+  config.prefill_rows = 2;
+  Suite s(config, 1, 64);
+  const std::vector<int> prefix = {3, 5};
+  const auto request = s.Request(Join(prefix, {7, 9, 11, 13, 15, 17, 19}), 8);
+  s.Run(s.Request(prefix, 1));
+  for (size_t rows = 2; rows < request.ids.size() - prefix.size(); rows += 2) {
+    const auto id = s.Open(request);
+    CHECK(s.At(id).cached == prefix.size());
+    for (size_t i = 0; i < rows; i += 2) CHECK(s.Session().Prefill(id, {}, 0, {}).empty());
+    s.Session().Close(id);
+    CHECK(!s.Session().Poisoned());
+  }
+  s.Compare("retry after partial prefill", request, prefix.size());
+}
+
 inline void RunSuite(const SuiteConfig& config) {
   const int before = g_failures;
   TestTurns(config);
+  TestCloseDuringPrefill(config);
   TestLiveContinuations(config, {3, 5, 7, 11, 13}, {4, 9, 14, 19, 24}, 3);
   TestExactLength(config);
   TestStopsAndCloses(config);
