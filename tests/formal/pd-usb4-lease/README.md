@@ -3,7 +3,7 @@
 A Quint model of the prefill-decode (PD) ticket and of the lease of the USB4 lanes. TLC checks each order of events inside the
 bounds. A replay runs the same event orders against the real C++ code.
 
-- Base: commit `980af4f`. Checked on 2026-12-24 with Quint 0.33.1 and TLC, on Linux 7.3.5.
+- Base: commit `5a01147`. The covered files are the same as in `e9986de`. Checked on 2026-12-26 with Quint 0.33.1 and TLC, on Linux 7.3.5.
 - Result: all 31 model checks give the result that the record expects.
 - The model found three defects (F1 to F3) in commit `8cb5bf2`. Commit `5154027` closes F1, and closes F2 on the receiver. F3 is open.
 
@@ -14,6 +14,21 @@ bounds. A replay runs the same event orders against the real C++ code.
 | `code_mutants.py` | Changes one guard at a time in a copy of the headers. The replay must find each change |
 | `repro.cpp` | The events of F1 and F3 on the real code, with public calls only |
 | `platform_probe.py` | The seven Linux rules that the model uses, checked on the live kernel |
+
+### What changed between `980af4f` and `e9986de`
+
+The covered files changed, and the model did not. Each change was compared with the model:
+
+- `pd_wire.h`: `Transfer` now calls `NegotiateGeometry` (frames 5 and 6) and `MoveRange` (the lane threads). The order of the frames,
+  the lease, the digest check and the commit is the same.
+- `pd_native.h`: `numerics_exact` and `gdn_state_bf16` are part of the metadata that both hosts compare. A difference stops the
+  transfer before the lease, as each other metadata difference does.
+- `batch_session_open.h` and `batch_session_prefill.h`: the restore points, the forks and `BindScores` changed. The fence check,
+  `ClaimPrompt` and the send are the same.
+- `pd.rs` and `pd/mtp_bounds.rs`: the router and the producer check the MTP window of a prompt. The producer answers `REFUSED` before it opens
+  the prompt, so no lane moves. That is the branch of a request that the producer cannot take.
+- `POST /v1/requests/{id}/cancel` (#480) reaches a remote prefill through the `gone` check of the submitter. For this protocol it is a client
+  that leaves (`leave`, then `dropLease`). The model has that step at each point of the exchange.
 
 ## The promise
 
@@ -36,7 +51,7 @@ can also stop until an operator restarts both engines.
 | `engine/serve/pd_native.h` | `Receiver`: `ReserveTicket`, `Cancel`, `Claim`, `Sweep`, `Prepare`, `Loop`; `Publish` and `InstallExport` |
 | `engine/serve/batch_session_open.h` | The fence check of `Open`, and `ClaimPrompt` |
 | `engine/serve/batch_session_prefill.h` | The send with its catch at the end of a prefill |
-| `rust/crucible-server/src/sched/pd.rs` | The route fence, the permit, `Lease` (wait, claim, drop), the exchange and the status |
+| `rust/crucible-server/src/sched/pd.rs`, `pd/mtp_bounds.rs` | The route fence, the permit, `Lease` (wait, claim, drop), the exchange and the status |
 
 A lease is `Partial`, `Drained` or `Committed`. Only `Partial` fences the lanes when the lease ends. The receiver sets `Drained` after
 the digest check and before the commit callback. A refused commit sends an authenticated refusal in frame 7, and the producer then
@@ -60,7 +75,7 @@ also ends as `Drained`.
 
 ## Findings
 
-| | Defect in `8cb5bf2` | State at `980af4f` | Check that finds it | Test in `tests/pd_lease_test.cpp` |
+| | Defect in `8cb5bf2` | State at `5a01147` | Check that finds it | Test in `tests/pd_lease_test.cpp` |
 |---|---|---|---|---|
 | F1 (high) | A client that left during a transfer turned remote prefill off for all later requests | Closed | `d2-cancel-after-drain`, `d2-route-fence` | `TestCancelKeepsRemotePrefill`, `TestRefusedCommitKeepsLanes` |
 | F2 (medium) | A lost frame 7 fenced the empty lanes of both hosts | Closed on the receiver. The producer still fences (F3) | `lost-ack` | `TestLostAckKeepsDecoder`, `TestLostFinalFrame` |
@@ -93,9 +108,9 @@ the lanes are empty, so it still fences.
 
 The steps of the check `one-sided-fence`:
 
-1. The producer waits for frame 6 and holds no lease. Its deadline passes, and it closes the link with no fence (`pd_wire.h:618-623`).
+1. The producer waits for frame 6 and holds no lease. Its deadline passes, and it closes the link with no fence (`pd_wire.h:611-615`).
 2. The receiver sends frame 6. The sends pass, because the reset of the closed link is still on its way (platform rule P1).
-3. The receiver takes its lanes and writes its proofs (`pd_wire.h:643-644`). It sees the end of the link and fences.
+3. The receiver takes its lanes and writes its proofs (`pd_wire.h:715-716`). It sees the end of the link and fences.
 4. The producer stays open for work. The receiver is fenced.
 
 The opposite order also exists: frame 7 passes on the receiver and is lost, so only the producer fences (trace `wLostAckOneFence`).
@@ -114,7 +129,7 @@ Each condition has a mutant that shows the reason:
 
 - Set `Drained` after the digest check and before the commit callback. After the callback, F1 stays open
   (`mutant-drained-after-callback`). After the last read, a damaged leaf has no fence (`refusal-before-digest-check`).
-- With delta reuse, set the lease back to `Partial` before frame 10, because a second move follows (`pd_wire.h:739`). This part is
+- With delta reuse, set the lease back to `Partial` before frame 10, because a second move follows (`pd_wire.h:747-749`). This part is
   outside the model. `TestDeltaMoveFences` covers it.
 - Send the refusal. With only the three states, the producer fences alone (`mutant-no-refusal-frame`).
 - Give the refusal its own status on the producer. The text "USB4 group fenced" would still turn the route off
@@ -145,8 +160,8 @@ The model leaves these out:
 - An `Open` that fails after its claim. `CanAdmitRequest` checks for room before the claim (`batch_session_open.h:85-90`).
 - A base that is claimed near the end of its 10 minutes. In the model a claimed base always expires before the other entries.
 - A `Claim` of an expired entry. The code keeps the name in `seen_` until the next sweep, so a new reservation with this name waits for
-  up to 1 second (`pd_native.h:546-550`).
-- The two short sections in `Prepare` that take the credit and read the base (`pd_native.h:316-324` and `357-360`) are one step.
+  up to 1 second (`pd_native.h:552-556`).
+- The two short sections in `Prepare` that take the credit and read the base (`pd_native.h:320-328` and `361-364`) are one step.
   If the base leaves between them, the code does a full transfer, and that is the transfer in the model.
 - A refusal that fails in the send. A refusal that is lost on the link is in the model, and the result is the same:
   the receiver stays open and the producer fences alone (F3).
@@ -196,19 +211,19 @@ The pass checks with a fault leave out property 5 (F3). `no-fault`, `cancel-only
 | Mutant | The code mistake that it copies | Result |
 |---|---|---|
 | `mutant-drained-after-callback` | The fix sets the state to Drained after done() returns, so a refused commit still fences the lanes. | `lanePoisonOnlyWhenDirty` fails |
-| `mutant-commit-keeps-reservation` | The commit callback puts the snapshot in staged_ and does not call ErasePromise (pd_native.h:400). A replay then commits the same reservation again. | `atMostOnceCommitAndClaim` fails |
-| `mutant-claim-keeps-entry` | Claim copies the snapshot and does not erase the staged_ entry (pd_native.h:535-559), so a second open gets the same ticket. | `atMostOnceCommitAndClaim` fails |
-| `mutant-charge-counted-twice` | The second section of Prepare allocates the snapshot and does not set the charge of the reservation to 0 (pd_native.h:316-324), so one ticket uses the credit twice. | `creditConservation` fails |
+| `mutant-commit-keeps-reservation` | The commit callback puts the snapshot in staged_ and does not call ErasePromise (pd_native.h:409). A replay then commits the same reservation again. | `atMostOnceCommitAndClaim` fails |
+| `mutant-claim-keeps-entry` | Claim copies the snapshot and does not erase the staged_ entry (pd_native.h:541-565), so a second open gets the same ticket. | `atMostOnceCommitAndClaim` fails |
+| `mutant-charge-counted-twice` | The second section of Prepare allocates the snapshot and does not set the charge of the reservation to 0 (pd_native.h:320-328), so one ticket uses the credit twice. | `creditConservation` fails |
 | `mutant-credit-not-tracked` | Prepare moves the charge to the new snapshot and does not add it to credits_, so a live snapshot has no credit. | `creditConservation` fails |
-| `mutant-commit-without-check` | The commit callback puts the snapshot in staged_ without the check of the reservation (pd_native.h:401-405). This is also the wrong way to close F1. | `noCancelledStaged` fails |
+| `mutant-commit-without-check` | The commit callback puts the snapshot in staged_ without the check of the reservation (pd_native.h:409-412). This is also the wrong way to close F1. | `noCancelledStaged` fails |
 | `mutant-commit-checks-name-only` | The commit callback looks only for the ticket name and not for the generation. A name that is reserved again takes the bytes of the cancelled reservation. | `noCancelledStaged` fails |
 | `mutant-no-refusal-frame` | Only half of the fix: the lease gets the state Drained, and a refused commit sends nothing. The producer cannot tell a refusal from a loss and fences alone. | `fenceAgreementAtQuiescence` fails |
-| `mutant-refusal-means-fenced` | The producer reads the refusal and reports the text "USB4 group fenced", so the Rust side still stops remote prefill (pd.rs:1353, 1120-1123). | `cancelNeverFencesRoute` fails |
+| `mutant-refusal-means-fenced` | The producer reads the refusal and reports the text "USB4 group fenced", so the Rust side still stops remote prefill (pd.rs:1390, 1145-1148). | `cancelNeverFencesRoute` fails |
 | `mutant-receiver-never-fences` | The destructor of Lease releases the group and does not set poisoned (pd_usb4.h:91), so old lane proofs meet the next transfer with no fence. | `dirtyLanesAreFenced` fails |
-| `mutant-no-digest-check` | Transfer commits without the digest check of the blocks (pd_wire.h:765-769). | `stagedBytesAreVerified` fails |
+| `mutant-no-digest-check` | Transfer commits without the digest check of the blocks (pd_wire.h:775-779). | `stagedBytesAreVerified` fails |
 | `mutant-bind-ignores-fence` | BindStreams does not check poisoned (pd_wire.h:300), so a reservation from before the fence moves its payload on dirty lanes. | `noPayloadOnFencedLanes` fails |
-| `mutant-reserve-counts-promises-only` | ReserveTicket adds only the open reservations and not the snapshots that are still alive (pd_native.h:247-254, 496). | `creditWithinBudget` fails |
-| `mutant-lease-drop-is-silent` | Drop of the Rust Lease does not push a Cancel (pd.rs:573-583), so the reservation or the snapshot stays until its expiry. | `noOrphanTicket` fails |
+| `mutant-reserve-counts-promises-only` | ReserveTicket adds only the open reservations and not the snapshots that are still alive (pd_native.h:251-258, 502). | `creditWithinBudget` fails |
+| `mutant-lease-drop-is-silent` | Drop of the Rust Lease does not push a Cancel (pd.rs:577-587), so the reservation or the snapshot stays until its expiry. | `noOrphanTicket` fails |
 | `mutant-refusal-still-fences-producer` | The producer reads the refusal and throws (pd_wire.h:596-599) with its lease still in the state Partial, so it fences lanes that the refusal calls empty. | `lanePoisonOnlyWhenDirty` fails |
 | `mutant-settle-keeps-own-flag` | The added question tells the producer the result, and the receiver does not take the fence of the producer. | `fenceAgreementAtQuiescence` fails |
 | `mutant-settle-trusts-new-host` | A host that just started answers the question with "nothing is open", and the other side opens its lanes with old bytes in them. | `dirtyLanesAreFenced` fails |

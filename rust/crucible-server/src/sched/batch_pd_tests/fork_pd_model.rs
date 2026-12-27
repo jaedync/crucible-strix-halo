@@ -2,6 +2,7 @@
 //! functions. A fake engine gives the answers that the trace chose. After each step the test compares the worker state,
 //! the client view and the engine leases with the state of the model.
 use super::*;
+use crate::active_requests::{Accepted, ActiveRequests, Registration};
 use crate::request::Request;
 use crate::sched::admission::Reservation;
 use crate::sched::append::enqueue_append;
@@ -10,8 +11,12 @@ use crate::sched::batch_backend::{batch_continue, batch_submit, batch_submit_cho
 use crate::sched::clock::FakeClock;
 use crate::sched::link::ScriptLink;
 use crate::sched::testkit::{request, v, Scratch};
+use crate::traits::JobRef;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+
+/// The list of GET /v1/requests. The replay runs one trace at a time, and the end of a trace takes its entries away.
+static REQUESTS: LazyLock<ActiveRequests> = LazyLock::new(ActiveRequests::default);
 
 /// The attributes of a model job (type Attr of the spec).
 #[derive(Clone, Copy)]
@@ -24,6 +29,7 @@ struct Attr {
     mode: &'static str,
     ids: i64,
     constr: bool,
+    soft: bool,
     banks: i64,
     leader: &'static str,
     hint: bool,
@@ -38,12 +44,20 @@ const PLAIN: Attr = Attr {
     mode: "m",
     ids: 1,
     constr: false,
+    soft: false,
     banks: 0,
     leader: "",
     hint: false,
 };
 const LEADER: Attr = Attr { name: "L", max: 3, cap: 2, ..PLAIN };
 const FOLLOW: Attr = Attr { name: "F", prompt: 7, ids: 2, constr: true, ..PLAIN };
+
+impl Attr {
+    /// The engine sees an implicit grammar on the wire. The test gives the other grammars to the engine only.
+    fn has_grammar(&self, request: &Value) -> bool {
+        self.constr && (!self.soft || request.get("constraint").is_some())
+    }
+}
 
 /// A model configuration (type Cfg of the spec).
 struct Config {
@@ -142,6 +156,34 @@ fn config(name: &str) -> Config {
                 named("Y", Attr { max: 3, ids: 3, constr: true, ..PLAIN }),
             ])
         },
+        "implicitpair" => {
+            let soft = Attr { constr: true, soft: true, ..PLAIN };
+            Config {
+                slots: vec![8, 8, 8],
+                hold: false,
+                ..base(vec![
+                    named("X", soft),
+                    named("Y", Attr { max: 3, ids: 3, ..soft }),
+                    named("Z", Attr { max: 3, ids: 4, ..soft }),
+                ])
+            }
+        }
+        "implicit" => {
+            let soft = Attr { constr: true, soft: true, ..PLAIN };
+            Config {
+                hold: false,
+                ..base(vec![
+                    named("X", Attr { max: 3, ..soft }),
+                    named("Y", Attr { ids: 3, ..soft }),
+                    named("Z", Attr { ids: 4, ..PLAIN }),
+                ])
+            }
+        }
+        "softanswer" => base(vec![
+            Attr { constr: true, soft: true, ..LEADER },
+            named("S", Attr { constr: true, soft: true, leader: "L", ..PLAIN }),
+            Attr { soft: true, ..FOLLOW },
+        ]),
         other => panic!("no configuration {other}"),
     }
 }
@@ -150,6 +192,8 @@ struct Lease {
     job: usize,
     slot: usize,
     rows: i64,
+    /// The prompt rows that ran.
+    cursor: i64,
     count: i64,
     max: i64,
     pause_at: Option<i64>,
@@ -172,14 +216,16 @@ struct Engine {
     want: String,
     victim: u64,
     stopper: u64,
+    /// The next prefill ends before the prompt does.
+    part: bool,
     tickets: HashSet<usize>,
-    /// The ID that the log lines of each job show: the one of its first open, or of the job whose slot it took.
-    shown: BTreeMap<&'static str, u64>,
     faults: Vec<String>,
 }
 
 /// The token that ends an answer before max_tokens.
 const STOP: i64 = 2;
+/// The rows of a prefill chunk that ends before the prompt does (PART of the spec).
+const PART: i64 = 2;
 
 fn error(text: &str) -> Value {
     Value::Dict(crate::dict! {"event" => "error", "error" => text, "recoverable" => true})
@@ -192,13 +238,13 @@ impl Engine {
         // Each job has its own seed, as the choices of a real request have.
         let job = int_of(request.get("seed")).expect("seed") as usize;
         let attr = self.jobs[job];
-        self.shown.entry(attr.name).or_insert(id);
         let rows = request.get("ids").and_then(Value::as_list).expect("ids").len() as i64;
         let max = int_of(request.get("max_tokens")).expect("max_tokens");
-        if attr.constr && want == "pending" {
+        let grammar = attr.has_grammar(request);
+        if grammar && want == "pending" {
             return error("constraint_pending: the grammar is not compiled yet");
         }
-        if attr.constr && want == "full" {
+        if grammar && want == "full" {
             return error("constraint_busy: the grammar compile queue is full (kCompileQueue = 8)");
         }
         let used: HashSet<usize> = self.leases.values().map(|l| l.slot).collect();
@@ -231,6 +277,7 @@ impl Engine {
             job,
             slot,
             rows,
+            cursor: cached,
             count: 0,
             max,
             pause_at: int_of(request.get("pause_at")),
@@ -256,10 +303,10 @@ impl Engine {
         };
         let job = int_of(request.get("seed")).expect("seed") as usize;
         match std::mem::replace(&mut self.want, "ok".into()).as_str() {
-            "pending" if self.jobs[job].constr => {
+            "pending" if self.jobs[job].has_grammar(request) => {
                 return Some(error("constraint_pending: the grammar is not compiled yet"))
             }
-            "full" if self.jobs[job].constr => {
+            "full" if self.jobs[job].has_grammar(request) => {
                 return Some(error("constraint_busy: the grammar compile queue is full"))
             }
             "busy" if self.pool => return Some(error("kv_pool_busy: unified KV pool active pages full")),
@@ -270,10 +317,10 @@ impl Engine {
         if self.jobs[job].tenant != self.jobs[lease.job].tenant || rows <= lease.rows + lease.count {
             self.faults.push(format!("append to {id} does not extend its request"));
         }
-        self.shown.insert(self.jobs[job].name, self.shown[self.jobs[lease.job].name]);
         *lease = Lease {
             job,
             rows,
+            cursor: live,
             count: 0,
             max: int_of(request.get("max_tokens")).expect("max_tokens"),
             pause_at: None,
@@ -307,10 +354,33 @@ impl Engine {
         }
     }
 
+    fn pause(&mut self, victim: u64) -> Option<Value> {
+        let generation = self.leases.remove(&victim)?.generation;
+        Some(v(&format!(
+            r#"{{"event":"paused","request_id":{victim},"slot_generation":{generation},"reason":"kv_pool_lifo"}}"#
+        )))
+    }
+
+    fn part_of_a_prompt(&mut self, id: u64) -> Vec<Value> {
+        let mut events: Vec<Value> = self.pause(self.victim).into_iter().collect();
+        let mut end = crate::dict! {"event" => "batch_end", "op" => "prefill"};
+        if let Some(lease) = self.leases.get_mut(&id) {
+            lease.cursor += PART;
+            assert!(lease.cursor < lease.rows, "a chunk of {id} that ends its prompt");
+            end.insert("cursor".into(), Value::Int(lease.cursor));
+        }
+        events.push(Value::Dict(end));
+        events
+    }
+
     fn respond(&mut self, command: &Value) -> Vec<Value> {
         let op = command.get("op").and_then(Value::as_str).expect("op").to_string();
         let id = as_id(command.get("request_id")).unwrap_or(0);
         let mut events = vec![];
+        if std::mem::take(&mut self.part) {
+            assert_eq!(op, "prefill", "a chunk");
+            return self.part_of_a_prompt(id);
+        }
         match op.as_str() {
             "open" => events.push(self.open(id, command)),
             "append" => events.extend(self.append(id, command.get("request"))),
@@ -329,12 +399,7 @@ impl Engine {
                     self.leases.get_mut(id).expect("a lease").stepped |= op != "prefill";
                 }
                 ends.into_iter().for_each(|id| self.token(id, &mut events));
-                if let Some(lease) = self.leases.remove(&victim) {
-                    events.push(v(&format!(
-                        r#"{{"event":"paused","request_id":{victim},"slot_generation":{},"reason":"kv_pool_lifo"}}"#,
-                        lease.generation
-                    )));
-                }
+                events.extend(self.pause(victim));
                 grows.into_iter().for_each(|id| self.token(id, &mut events));
             }
             other => panic!("unexpected op {other}"),
@@ -390,6 +455,9 @@ struct Replay {
     clock: Arc<FakeClock>,
     reads: Arc<std::sync::atomic::AtomicBool>,
     jobs: HashMap<String, Arc<SchedJob>>,
+    /// The entry of each request in REQUESTS, by its first job, and the jobs that the entry knows.
+    requests: HashMap<String, Registration<'static>>,
+    tracked: HashSet<String>,
     /// A continuation between its build and its queue entry.
     built: Option<Arc<SchedJob>>,
     tokens: HashMap<String, Vec<i64>>,
@@ -428,6 +496,7 @@ impl Replay {
             event_capacity: 32,
             append_op: config.hold,
             fork_op: true,
+            constraint_ready: config.jobs.iter().any(|j| j.soft),
             loop_request: true,
             loop_max_passes: 8,
             loop_pass_banks: config.banks,
@@ -469,6 +538,8 @@ impl Replay {
             clock,
             reads,
             jobs: HashMap::new(),
+            requests: HashMap::new(),
+            tracked: HashSet::new(),
             built: None,
             tokens: HashMap::new(),
             ends: HashMap::new(),
@@ -491,6 +562,7 @@ impl Replay {
             seed: index as u64,
             ablate: attr.mode == "n",
             loop_passes: if attr.banks > 0 { attr.banks + 1 } else { 0 },
+            constraint: attr.soft.then(|| v(r#"{"kind": "structural_tag", "spec": "{}", "implicit": true}"#)),
             ..request(attr.max)
         }
     }
@@ -507,10 +579,66 @@ impl Replay {
         (0..attr.prompt).map(|i| 100 * attr.ids + i).collect()
     }
 
+    /// handler/requests.rs track: the ID (Backend::reserve_request_id) and the place in the list come before the queue.
+    fn reserve(&mut self, name: &str) -> u64 {
+        let shared = &self.batch.shared;
+        let accept = || {
+            let id = Some(shared.claim_request_id(1));
+            REQUESTS.register(Accepted { id, endpoint: "/v1/completions", choices: 1, ..Default::default() })
+        };
+        self.requests.entry(name.into()).or_insert_with(accept).entry().id()
+    }
+
+    fn root(&self, name: &str) -> String {
+        let leader = self.attr(name).1.leader;
+        match name {
+            "F" | "G" => "L".into(),
+            _ if leader.is_empty() => name.into(),
+            _ => leader.into(),
+        }
+    }
+
+    /// Entry::add, when the model says that the handler called it.
+    fn track(&mut self, model: &Value) {
+        for (name, o) in map(model, "jobs") {
+            let name = name.as_str().expect("a job");
+            let Some(job) = self.jobs.get(name).filter(|_| flag(o, "tracked") && !self.tracked.contains(name)) else {
+                continue;
+            };
+            let job: JobRef = job.clone();
+            self.requests[&self.root(name)].entry().add(&job);
+            self.tracked.insert(name.into());
+        }
+    }
+
+    /// The end of a request: Registration::settle and the cancel see one winner.
+    fn settle(&self, name: &str, model: &Value) {
+        let end = map(model, "reqs").into_iter().find(|(r, _)| r.as_str() == Some(name)).expect("a request").1;
+        let request = &self.requests[name];
+        assert_eq!(request.settle(), text(end, "end") == "reply", "{}: settle", self.at);
+        assert!(!REQUESTS.cancel(request.entry().id()), "{}: a cancel after the end", self.at);
+    }
+
+    /// The client of a job reads nothing for output_timeout.
+    fn expire(&mut self, name: &str, model: &Value) {
+        let job = self.jobs[name].clone();
+        while job.events.qsize() + 3 <= job.events.maxsize() {
+            assert!(job.events.put_nowait(v(r#"{"event":"unread"}"#)).is_ok(), "{}: room", self.at);
+        }
+        let since = Some(self.batch.mono() - self.batch.output_timeout);
+        self.batch.active.values_mut().filter(|e| Arc::ptr_eq(&e.job, &job)).for_each(|e| e.paused_since = since);
+        self.batch.paused.iter_mut().filter(|p| Arc::ptr_eq(&p.job, &job)).for_each(|p| p.paused_since = since);
+        assert!(self.batch.expire_output_timeouts().expect("a timeout"), "{}: no job expired", self.at);
+        if text(model, "pc") == "schedule" {
+            self.batch.cancelled().expect("a close");
+        }
+    }
+
     fn submit(&mut self, name: &str) {
         let (_, attr) = self.attr(name);
         let ids = self.prompt(name);
-        let options = SubmitOptions { think_cap: positive(attr.cap), ..SubmitOptions::new() };
+        let request_id = Some(self.reserve(name));
+        let options = SubmitOptions { think_cap: positive(attr.cap), request_id, ..SubmitOptions::new() };
         let sibling = self.config.jobs.iter().find(|j| j.leader == name).map(|j| j.name);
         let shared = self.batch.shared.clone();
         if let Some(sibling) = sibling {
@@ -588,7 +716,7 @@ impl Replay {
     }
 
     /// Make the choice of Batch::schedule the choice of the trace: only times and the turn of the
-    /// prompt decide between the legal commands.
+    /// prompt decide between the legal commands (tests/formal/sched-fairness has that rule).
     fn steer(&mut self, prefill: Option<u64>) {
         let now = self.batch.mono();
         self.batch.prompt_waited = false;
@@ -625,9 +753,23 @@ impl Replay {
                     self.steer(Some(num(pick(state, "lease")) as u64));
                     assert!(self.batch.schedule()?, "{}", self.at);
                 }
+                "prefillPart" => {
+                    self.steer(Some(num(pick(state, "lease")) as u64));
+                    lock(&self.engine).part = true;
+                    self.batch.prefill_rows = Some(PART);
+                    let ran = self.batch.schedule();
+                    self.batch.prefill_rows = None;
+                    assert!(ran?, "{}", self.at);
+                }
                 "stepAll" => {
                     self.steer(None);
                     assert!(self.batch.schedule()?, "{}", self.at);
+                }
+                "lateClose" => {
+                    // The end of Batch::work_once.
+                    if self.batch.active.values().any(|entry| entry.job.is_cancelled()) {
+                        self.batch.cancelled()?;
+                    }
                 }
                 "noCommand" => assert!(!self.batch.schedule()?, "{}", self.at),
                 other => panic!("{}: unknown action {other}", self.at),
@@ -646,6 +788,15 @@ impl Replay {
             "init" => {}
             "submit" => self.submit(pick(state, "j").as_str().expect("a job")),
             "cancel" => self.jobs[pick(state, "j").as_str().expect("a job")].cancel_job(),
+            "reserve" => drop(self.reserve(pick(state, "j").as_str().expect("a job"))),
+            // Entry::add runs in track(), before the check of each step.
+            "track" => {}
+            "apiCancel" => {
+                let id = self.requests[pick(state, "r").as_str().expect("a request")].entry().id();
+                assert!(REQUESTS.cancel(id), "{}: the cancel finds the request", self.at);
+            }
+            "settle" => self.settle(pick(state, "r").as_str().expect("a request"), at(state, "s")),
+            "expire" => self.expire(pick(state, "j").as_str().expect("a job"), at(state, "s")),
             "tick" => self.clock.advance(num(pick(state, "d")) as f64),
             "pdResult" => {
                 let name = pick(state, "j").as_str().expect("a job");
@@ -658,7 +809,8 @@ impl Replay {
                 });
                 self.results.remove(name).expect("a helper").send(payload).expect("the worker waits");
             }
-            "serveHeld" | "closeLeases" | "forkPhase" | "admitPhase" | "prefillOne" | "stepAll" | "noCommand" => {
+            "serveHeld" | "closeLeases" | "forkPhase" | "admitPhase" | "prefillOne" | "prefillPart" | "stepAll"
+            | "noCommand" | "lateClose" => {
                 self.worker(&action, state);
             }
             _ => return self.handler(&action, states),
@@ -677,6 +829,7 @@ impl Replay {
                     Some("token") => {
                         self.tokens.entry(name.clone()).or_default().push(int_of(event.get("id")).expect("id"))
                     }
+                    Some("unread") => {}
                     Some("done" | "error") => *self.ends.entry(name.clone()).or_default() += 1,
                     other => panic!("{}: event {other:?}", self.at),
                 }
@@ -701,6 +854,7 @@ impl Replay {
             "{at_step}: appends"
         );
         assert_eq!(b.kv_pool_blocked, flag(model, "blocked"), "{at_step}: kv_pool_blocked");
+        assert_eq!(b.grammars_are_slow, flag(model, "slow"), "{at_step}: grammars_are_slow");
         assert_eq!(b.completion_epoch as i64, num(at(model, "epoch")), "{at_step}: completion_epoch");
         assert_eq!(b.next_id as i64, num(at(model, "nextId")), "{at_step}: next_id");
         assert_eq!(b.shared.pending_tokens(), num(at(model, "pending")), "{at_step}: pending tokens");
@@ -721,9 +875,7 @@ impl Replay {
         assert!(engine.faults.is_empty(), "{at_step}: {:?}", engine.faults);
     }
 
-    /// The spec names a paused job by the engine ID of its last open. The worker keeps the ID of the first one.
     fn check_paused(&self, model: &Value) {
-        let engine = lock(&self.engine);
         let real: Vec<_> = self
             .batch
             .paused
@@ -739,7 +891,7 @@ impl Replay {
                 (
                     text(p, "job").to_string(),
                     num(at(p, "gen")),
-                    engine.shown[text(p, "job")] as i64,
+                    num(at(p, "orig")),
                     num(at(p, "epoch")),
                     num(at(p, "at")),
                 )
@@ -770,6 +922,10 @@ impl Replay {
                 "{at_step}: class of {id}"
             );
             assert_eq!(entry.ready, flag(e, "ready"), "{at_step}: ready of {id}");
+            // The fake engine gives a warm start to each open of a request with a warm estimate.
+            if !entry.ready && !engine.jobs[lease.job].hint {
+                assert_eq!((entry.prefilled, lease.cursor), (n("rows"), n("rows")), "{at_step}: prompt rows of {id}");
+            }
             assert_eq!((entry.count, lease.count), (n("count"), n("count")), "{at_step}: count of {id}");
             assert_eq!(entry.already_emitted, n("already"), "{at_step}: already_emitted of {id}");
             assert_eq!(entry.generated_tokens.len() as i64, n("already") + n("count"), "{at_step}: tokens of {id}");
@@ -782,9 +938,7 @@ impl Replay {
             assert_eq!(lease.held, n("heldAt") >= 0, "{at_step}: engine hold of {id}");
             assert_eq!(entry.pause_at, positive(n("pauseAt")), "{at_step}: pause_at of {id}");
             assert_eq!(entry.effective_max_tokens(), n("max"), "{at_step}: max_tokens of {id}");
-            let resumed = (n("orig") != 0).then(|| engine.shown[text(e, "job")]);
-            assert_eq!(entry.original_request_id, resumed, "{at_step}: original ID of {id}");
-            assert_eq!(entry.shown_id(id), engine.shown[text(e, "job")], "{at_step}: shown ID of {id}");
+            assert_eq!(entry.original_request_id.unwrap_or(0) as i64, n("orig"), "{at_step}: original ID of {id}");
             assert_eq!(entry.prefix_cut > 0, flag(e, "cut"), "{at_step}: prefix cut of {id}");
         }
     }
@@ -801,6 +955,8 @@ impl Replay {
             assert_eq!(lock(&b.shared.owned).contains_key(&job.key()), flag(o, "owned"), "{at_step}: {name} owned");
             assert_eq!(job.is_cancelled(), flag(o, "cancelled"), "{at_step}: {name} cancelled");
             assert_eq!(job.is_held(), flag(o, "held"), "{at_step}: {name} held");
+            let shown = as_id(job.turn_get("request_id").as_ref()).unwrap_or(0) as i64;
+            assert_eq!(shown, n("shown"), "{at_step}: the ID that {name} shows");
             assert_eq!(
                 job.arrival.load(std::sync::atomic::Ordering::Relaxed) as i64,
                 n("arrived"),
@@ -808,8 +964,13 @@ impl Replay {
             );
             assert_eq!(self.tokens.get(name).map_or(0, Vec::len) as i64, n("sent"), "{at_step}: {name} tokens");
             assert_eq!(self.ends.get(name).copied().unwrap_or(0), n("ends"), "{at_step}: {name} terminal events");
-            let wait = b.compile_waits.get(&job.key()).map(|w| (w.0 as i64, w.1 as i64));
+            // The model has whole seconds: a job can open when its clock is past next.
+            let wait = b.compile_waits.get(&job.key()).map(|w| (w.0 as i64, w.1.ceil() as i64 - 1));
             assert_eq!(wait, Some((n("first"), n("next"))).filter(|w| w.0 >= 0), "{at_step}: {name} compile_waits");
+            let root = self.root(name);
+            let bare = |job: &str| map(model, "jobs").iter().any(|(k, o)| k.as_str() == Some(job) && flag(o, "bare"));
+            let dropped = self.attr(name).1.soft && (bare(name) || bare(&root));
+            assert_eq!(job.constraint_dropped(), dropped, "{at_step}: {name} without its implicit grammar");
             assert_eq!(
                 b.prefix_waits.get(&job.key()).map_or(0, |id| *id as i64),
                 n("pfx"),
@@ -872,11 +1033,14 @@ fn replay(trace: &Value, index: usize, seen: &mut BTreeMap<String, usize>) {
         i += r.step(&states[i..]);
         let model = at(&states[i - 1], "s");
         r.take_helper(model);
+        r.track(model);
         r.check(model);
         *seen.entry(action).or_default() += 1;
     }
     let last = at(states.last().expect("a state"), "s");
-    for key in ["nBusy", "nPend", "nFull", "nPauses", "nReads", "nCancels", "nTicks"] {
+    for key in
+        ["nBusy", "nPend", "nFull", "nPauses", "nReads", "nCancels", "nTicks", "nReserves", "nApi", "nSlow", "nParts"]
+    {
         *seen.entry(key.into()).or_default() += num(at(last, key)) as usize;
     }
     for command in r.link.commands() {
@@ -884,8 +1048,12 @@ fn replay(trace: &Value, index: usize, seen: &mut BTreeMap<String, usize>) {
         let kind = match op {
             Some("open") if command.get("fork_from").is_some() => "wire fork",
             Some("open") if command.get("request").is_some_and(|q| q.get("pd_ticket").is_some()) => "wire ticket",
+            Some("append") if command.get("request").is_some_and(|q| q.get("constraint").is_some()) => {
+                "wire append grammar"
+            }
             Some("append") if command.get("request").is_some() => "wire append",
             Some("append") => "wire lift",
+            Some("open") if command.get("request").is_some_and(|q| q.get("constraint").is_some()) => "wire grammar",
             _ => continue,
         };
         *seen.entry(kind.into()).or_default() += 1;
@@ -910,12 +1078,24 @@ fn the_worker_follows_the_fork_pd_model() {
         "wire append",
         "wire lift",
         "wire ticket",
+        "wire grammar",
+        "wire append grammar",
+        "config implicit",
+        "config implicitpair",
+        "config softanswer",
         "nBusy",
         "nPend",
         "nFull",
         "nPauses",
         "nReads",
         "nCancels",
+        "nReserves",
+        "nApi",
+        "nSlow",
+        "nParts",
+        "track",
+        "settle",
+        "lateClose",
         "pdResult",
         "contStart",
         "secondAppend",

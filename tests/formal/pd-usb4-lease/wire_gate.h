@@ -287,7 +287,7 @@ extern "C" int clock_gettime(clockid_t id, timespec* out) noexcept {
   out->tv_nsec = now % 1000000000LL;
   return 0;
 }
-// The logits buffer is the only allocation between the two locked sections of Prepare (pd_native.h:314-315).
+// The logits buffer is the only allocation between the two locked sections of Prepare (pd_native.h:318-319).
 inline size_t gate_logits_bytes = 0;
 [[gnu::noinline]] void* operator new(size_t n) {
   if (n == gate_logits_bytes && n) {

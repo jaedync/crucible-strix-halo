@@ -1,7 +1,7 @@
 {
   "spec": "schedForkPd.qnt",
   "quint": "0.33.1",
-  "syncCommit": "ff653c2",
+  "syncCommit": "5a01147",
   "invariants": [
     "slotOwnership",
     "noLostJob",
@@ -22,16 +22,23 @@
     "noStuckJob",
     "compileBudget",
     "siblingsWait",
-    "replyGoesOn"
+    "replyGoesOn",
+    "idIsUnique",
+    "shownIdStays",
+    "oneWinner",
+    "cancelReachesAll",
+    "implicitGoesOn",
+    "implicitKeepsPlace",
+    "implicitWaitIsShort"
   ],
   "covers": [
     {
       "path": "rust/crucible-server/src/sched/batch.rs",
-      "what": "work_once, its phases and its state"
+      "what": "work_once, its phases and its state, LiveRequest::shown_id"
     },
     {
       "path": "rust/crucible-server/src/sched/batch_backend.rs",
-      "what": "batch_submit, batch_submit_choices, batch_continue"
+      "what": "reserve_request_id, batch_submit, batch_submit_choices, batch_continue"
     },
     {
       "path": "rust/crucible-server/src/sched/admission.rs",
@@ -59,19 +66,15 @@
     },
     {
       "path": "rust/crucible-server/src/sched/constraint.rs",
-      "what": "pending, engine_refusal, refusal_status"
+      "what": "pending, refused, engine_refusal, refusal_status, IMPLICIT_WAIT_SECONDS"
     },
     {
       "path": "rust/crucible-server/src/sched/job.rs",
-      "what": "successor, think cap, reserved_tokens"
-    },
-    {
-      "path": "rust/crucible-server/src/sched/backend.rs",
-      "what": "own, enqueue, forget_job, build_job"
+      "what": "successor, think cap, reserved_tokens, the implicit constraint and its drop"
     },
     {
       "path": "rust/crucible-server/src/sched/batch/admit.rs",
-      "what": "admit, open, open_resumed, compile_pending, cancelled, admit_successor"
+      "what": "admit, next_engine_id, open, open_resumed, compile_pending, cancelled, admit_successor"
     },
     {
       "path": "rust/crucible-server/src/sched/batch/command.rs",
@@ -79,7 +82,7 @@
     },
     {
       "path": "rust/crucible-server/src/sched/batch/dispatch.rs",
-      "what": "schedule"
+      "what": "schedule, expire_output_timeouts"
     },
     {
       "path": "rust/crucible-server/src/sched/batch/events.rs",
@@ -88,6 +91,22 @@
     {
       "path": "rust/crucible-server/src/sched/batch/stage.rs",
       "what": "poll_stage, stage_ahead"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/shared.rs",
+      "what": "claim_request_id, own, try_deliver, forget_job, add_pending"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/submit.rs",
+      "what": "build_job, enqueue"
+    },
+    {
+      "path": "rust/crucible-server/src/active_requests.rs",
+      "what": "register, cancel, Entry::add, Registration::settle"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/requests.rs",
+      "what": "Tracked: track, start, add, settle, caller_gone"
     }
   ],
   "checks": [
@@ -283,6 +302,13 @@
         "compileBudget",
         "siblingsWait",
         "replyGoesOn",
+        "idIsUnique",
+        "shownIdStays",
+        "oneWinner",
+        "cancelReachesAll",
+        "implicitGoesOn",
+        "implicitKeepsPlace",
+        "implicitWaitIsShort",
         "continuationGoesOn"
       ],
       "expect": "pass"
@@ -325,6 +351,13 @@
         "compileBudget",
         "siblingsWait",
         "replyGoesOn",
+        "idIsUnique",
+        "shownIdStays",
+        "oneWinner",
+        "cancelReachesAll",
+        "implicitGoesOn",
+        "implicitKeepsPlace",
+        "implicitWaitIsShort",
         "continuationGoesOn"
       ],
       "expect": "pass"
@@ -371,6 +404,13 @@
         "compileBudget",
         "siblingsWait",
         "replyGoesOn",
+        "idIsUnique",
+        "shownIdStays",
+        "oneWinner",
+        "cancelReachesAll",
+        "implicitGoesOn",
+        "implicitKeepsPlace",
+        "implicitWaitIsShort",
         "continuationGoesOn"
       ],
       "expect": "pass"
@@ -413,6 +453,13 @@
         "compileBudget",
         "siblingsWait",
         "replyGoesOn",
+        "idIsUnique",
+        "shownIdStays",
+        "oneWinner",
+        "cancelReachesAll",
+        "implicitGoesOn",
+        "implicitKeepsPlace",
+        "implicitWaitIsShort",
         "continuationGoesOn"
       ],
       "expect": "pass"
@@ -716,6 +763,13 @@
         "compileBudget",
         "siblingsWait",
         "replyGoesOn",
+        "idIsUnique",
+        "shownIdStays",
+        "oneWinner",
+        "cancelReachesAll",
+        "implicitGoesOn",
+        "implicitKeepsPlace",
+        "implicitWaitIsShort",
         "continuationGoesOn"
       ],
       "expect": "pass"
@@ -774,6 +828,13 @@
         "compileBudget",
         "siblingsWait",
         "replyGoesOn",
+        "idIsUnique",
+        "shownIdStays",
+        "oneWinner",
+        "cancelReachesAll",
+        "implicitGoesOn",
+        "implicitKeepsPlace",
+        "implicitWaitIsShort",
         "continuationGoesOn"
       ],
       "expect": "pass"
@@ -894,6 +955,702 @@
         {
           "from": "pure val MAX_PEND = 1",
           "to": "pure val MAX_PEND = 0"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "reserved-ids",
+      "why": "Requests reserve their IDs early, so a younger one can open first. The pool refuses one open and pauses one lease.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 2"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "pure val MAX_RESERVES = 0",
+          "to": "pure val MAX_RESERVES = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "reserved-ids-group",
+      "why": "The same for a group (n = 2), its answer and another tenant.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_RESERVES = 0",
+          "to": "pure val MAX_RESERVES = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "api-cancel",
+      "why": "An API cancel of a group (n = 2) with its answer, at each step of the worker and of the handler.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "api-cancel-pool",
+      "why": "The same cancel for two choices of one reply and another request, when the pool pauses a lease.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"choices\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "api-cancel-resume",
+      "why": "The same cancel for two decodes, when the pool refuses an open and pauses a lease.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "api-cancel-answer",
+      "why": "An API cancel of a held thought with two continuations.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"append\""
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "api-cancel-reserved",
+      "why": "An API cancel between the reserved ID and the submit, with one pause.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "pure val MAX_RESERVES = 0",
+          "to": "pure val MAX_RESERVES = 1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "api-cancel-leave",
+      "why": "An API cancel and a client that leaves, with one pause.",
+      "replace": [
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "api-cancel-pd",
+      "why": "An API cancel during the PD retry: close, remote helper, disk read, second open.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"pd\""
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "slow-client",
+      "why": "A client keeps a full output queue until the output timeout: a lease, a held thought or a paused job.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_SLOW = 0",
+          "to": "pure val MAX_SLOW = 1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "slow-client-answer",
+      "why": "The same with two continuations and a client that leaves.",
+      "replace": [
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"append\""
+        },
+        {
+          "from": "pure val MAX_SLOW = 0",
+          "to": "pure val MAX_SLOW = 1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "chunks",
+      "why": "Prefill chunks that end before the prompt: a pause, a client that leaves and a fork come between two chunks.",
+      "replace": [
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_PARTS = 0",
+          "to": "pure val MAX_PARTS = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "chunks-resume",
+      "why": "The same for a resumed prompt that the pool pauses again.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 2"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "pure val MAX_PARTS = 0",
+          "to": "pure val MAX_PARTS = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "implicit",
+      "why": "Two requests with an implicit grammar and one without a grammar on two slots: slow compiles, the refusal of a full queue and one pause. The limit of a grammar wait is 1 s in place of 120 s.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 2"
+        },
+        {
+          "from": "pure val MAX_FULL = 0",
+          "to": "pure val MAX_FULL = 1"
+        },
+        {
+          "from": "pure val COMPILE_WAIT = 120",
+          "to": "pure val COMPILE_WAIT = 1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "implicit-busy",
+      "why": "The same requests with a full pool and two pauses.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "implicit-cancel",
+      "why": "The same requests, and a client leaves.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "implicit-slow-mark",
+      "why": "The same requests with three slow compiles and no pause: after one slow grammar, the next job opens without its grammar at its first refusal.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 3"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "implicit-answer",
+      "why": "A group with a think cap and its answer. The server added their grammar, and the first job can lose it.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"softanswer\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "implicit-answer-refused",
+      "why": "The same requests. The engine refuses the grammar at any open.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"softanswer\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_FULL = 0",
+          "to": "pure val MAX_FULL = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "implicit-pair",
+      "why": "Three requests with implicit grammars on three slots and two pauses: one paused job waits for its grammar, and the other one must not pass it.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicitpair\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 2"
         }
       ],
       "expect": "pass"
@@ -1389,7 +2146,7 @@
     },
     {
       "name": "mutant-pause-keeps-slot",
-      "mirrors": "events.rs:505 publish_paused does not push the slot to free_contexts",
+      "mirrors": "events.rs:521 publish_paused does not push the slot to free_contexts",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1422,7 +2179,7 @@
     },
     {
       "name": "mutant-busy-drops-job",
-      "mirrors": "command.rs:410 a kv_pool_busy refusal does not requeue the job",
+      "mirrors": "command.rs:429 a kv_pool_busy refusal does not requeue the job",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1533,7 +2290,7 @@
     },
     {
       "name": "mutant-silent-timeout",
-      "mirrors": "admit.rs:440 the grammar timeout forgets the job and sends no error",
+      "mirrors": "admit.rs:503 the grammar timeout forgets the job and sends no error",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1566,7 +2323,7 @@
     },
     {
       "name": "mutant-resume-one-token-short",
-      "mirrors": "admit.rs:342 admit_paused computes one token too few for the rest of the reply",
+      "mirrors": "admit.rs:377 admit_paused computes one token too few for the rest of the reply",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1640,7 +2397,7 @@
     },
     {
       "name": "mutant-resume-forgets-tokens",
-      "mirrors": "admit.rs:401 open_resumed does not set already_emitted",
+      "mirrors": "admit.rs:446 open_resumed does not set already_emitted",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1673,7 +2430,7 @@
     },
     {
       "name": "mutant-double-refund",
-      "mirrors": "admit.rs:472-480 open_waiting returns the reservation of a job that went back to the queue",
+      "mirrors": "admit.rs:539-547 open_waiting returns the reservation of a job that went back to the queue",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1706,7 +2463,7 @@
     },
     {
       "name": "mutant-prefix-ignores-tenant",
-      "mirrors": "prefix_admission.rs:55-63 common_rows does not compare the tenant and the mode",
+      "mirrors": "prefix_admission.rs:58-66 common_rows does not compare the tenant and the mode",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1833,7 +2590,7 @@
     },
     {
       "name": "mutant-append-clears-stepped",
-      "mirrors": "append.rs:146 the entry of a continuation does not take the stepped mark of its lease",
+      "mirrors": "append.rs:133 the entry of a continuation does not take the stepped mark of its lease",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1878,7 +2635,7 @@
     },
     {
       "name": "mutant-resume-passes-cap",
-      "mirrors": "admit.rs:274-280 waits_at_cap is not checked, so a resume decodes past the think cap",
+      "mirrors": "admit.rs:303-309 waits_at_cap is not checked, so a resume decodes past the think cap",
       "replace": [
         {
           "from": "pure val MAX_CANCELS = 1",
@@ -1915,7 +2672,7 @@
     },
     {
       "name": "mutant-slot-ignores-kept",
-      "mirrors": "admit.rs:34-40 slot_for_need does not wait for a smaller kept slot",
+      "mirrors": "admit.rs:39-45 slot_for_need does not wait for a smaller kept slot",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -1960,7 +2717,7 @@
     },
     {
       "name": "mutant-looped-turn-ignores-banks",
-      "mirrors": "admit.rs:59-66 try_select_slot does not count the loop banks",
+      "mirrors": "admit.rs:64-71 try_select_slot does not count the loop banks",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -2005,7 +2762,7 @@
     },
     {
       "name": "mutant-refusal-drops-ticket",
-      "mirrors": "admit.rs:595-600 open does not keep the PdRetry::Staging payload when the grammar still compiles",
+      "mirrors": "admit.rs:663-668 open does not keep the PdRetry::Staging payload when the grammar still compiles",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -2034,7 +2791,7 @@
     },
     {
       "name": "mutant-resume-ignores-backoff",
-      "mirrors": "admit.rs:319 admit_paused does not read compile_waits",
+      "mirrors": "admit.rs:352 admit_paused does not read compile_waits",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -2063,7 +2820,7 @@
     },
     {
       "name": "mutant-ignores-paused-blocks",
-      "mirrors": "admit.rs:65 try_select_slot does not ask paused_blocks_slot",
+      "mirrors": "admit.rs:70 try_select_slot does not ask paused_blocks_slot",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -2100,7 +2857,7 @@
     },
     {
       "name": "mutant-no-epoch-gate",
-      "mirrors": "admit.rs:327 admit_paused does not compare completion_epoch with paused_epoch",
+      "mirrors": "admit.rs:362 admit_paused does not compare completion_epoch with paused_epoch",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -2133,7 +2890,7 @@
     },
     {
       "name": "mutant-release-keeps-epoch",
-      "mirrors": "events.rs:642 release does not add 1 to completion_epoch",
+      "mirrors": "events.rs:678 release does not add 1 to completion_epoch",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -2174,7 +2931,7 @@
     },
     {
       "name": "mutant-hold-has-no-timeout",
-      "mirrors": "append.rs:104-110 serve_held does not lift a hold after output_timeout",
+      "mirrors": "append.rs:93-95 serve_held does not lift a hold after output_timeout",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -2219,7 +2976,7 @@
     },
     {
       "name": "mutant-block-without-lease",
-      "mirrors": "admit.rs:215-217 the pool block also stops admission when no lease runs",
+      "mirrors": "admit.rs:243-245 the pool block also stops admission when no lease runs",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -2249,6 +3006,689 @@
       "expect": {
         "violates": "noStuckJob"
       }
+    },
+    {
+      "name": "mutant-late-job-runs-on",
+      "mirrors": "active_requests.rs Entry::add does not read the flag after it stores the job",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        },
+        {
+          "from": "s' = if (s.reqs.get(rootOf(j)).flag) x.leaveJob(j) else x,",
+          "to": "s' = x,"
+        }
+      ],
+      "expect": {
+        "violates": "cancelReachesAll"
+      }
+    },
+    {
+      "name": "mutant-settle-ignores-cancel",
+      "mirrors": "active_requests.rs Registration::settle does not read the flag after it removes the entry",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_API = 0",
+          "to": "pure val MAX_API = 1"
+        },
+        {
+          "from": "end: if (q.flag) \"499\" else \"reply\"",
+          "to": "end: \"reply\""
+        }
+      ],
+      "expect": {
+        "violates": "oneWinner"
+      }
+    },
+    {
+      "name": "mutant-open-skips-the-counter",
+      "mirrors": "admit.rs next_engine_id counts without Shared::claim_request_id",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "pure val MAX_RESERVES = 0",
+          "to": "pure val MAX_RESERVES = 2"
+        },
+        {
+          "from": "if (x.counter > x.nextId) x.counter else x.nextId",
+          "to": "x.nextId"
+        }
+      ],
+      "expect": {
+        "violates": "idIsUnique"
+      }
+    },
+    {
+      "name": "mutant-second-open-changes-id",
+      "mirrors": "admit.rs open_with writes the engine ID in the turn",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "shown: if (o.own != 0) o.own else if (o.shown != 0) o.shown else id })",
+          "to": "shown: id })"
+        }
+      ],
+      "expect": {
+        "violates": "shownIdStays"
+      }
+    },
+    {
+      "name": "mutant-pause-stores-engine-id",
+      "mirrors": "events.rs publish_paused stores the engine ID in place of shown_id",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "orig: x.shownId(v), epoch",
+          "to": "orig: v, epoch"
+        }
+      ],
+      "expect": {
+        "violates": "shownIdStays"
+      }
+    },
+    {
+      "name": "mutant-answer-shows-engine-id",
+      "mirrors": "append.rs append writes the engine ID in the turn of the answer",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"append\""
+        },
+        {
+          "from": ".upd(f, o => { ...o, shown: x.shownId(id) })",
+          "to": ".upd(f, o => { ...o, shown: id })"
+        }
+      ],
+      "expect": {
+        "violates": "shownIdStays"
+      }
+    },
+    {
+      "name": "mutant-slow-paused-keeps-place",
+      "mirrors": "dispatch.rs expire_output_timeouts keeps the expired job in paused",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "pure val MAX_SLOW = 0",
+          "to": "pure val MAX_SLOW = 1"
+        },
+        {
+          "from": "paused: y.paused.select(p => p.job != j), blocked: false }.forget(j)",
+          "to": "blocked: false }.forget(j)"
+        }
+      ],
+      "expect": {
+        "violates": "noLostJob"
+      }
+    },
+    {
+      "name": "mutant-slow-client-gets-no-end",
+      "mirrors": "dispatch.rs check_output_room_parts cancels the job and sends no error",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "pure val MAX_SLOW = 0",
+          "to": "pure val MAX_SLOW = 1"
+        },
+        {
+          "from": "val y = x.deliverEnd(j).upd(j,",
+          "to": "val y = x.upd(j,"
+        }
+      ],
+      "expect": {
+        "violates": "oneEnd"
+      }
+    },
+    {
+      "name": "mutant-fork-in-the-middle-of-a-prompt",
+      "mirrors": "fork.rs leader takes a leader that ran one prefill chunk",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_PARTS = 0",
+          "to": "pure val MAX_PARTS = 1"
+        },
+        {
+          "from": "if (not(e.ready)) -1",
+          "to": "if (not(e.ready)) (if (e.rows > 0) id else -1)"
+        },
+        {
+          "from": "else if (e.count == 1 and",
+          "to": "else if (e.count <= 1 and"
+        }
+      ],
+      "expect": {
+        "violates": "forkAtPromptEnd"
+      }
+    },
+    {
+      "name": "defect-unreserved-id-changes",
+      "why": "A further choice that a full pool refuses opens again. Before commit 5a01147 it got the engine ID of the second open.",
+      "replace": [
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "else if (o.shown != 0) o.shown else id })",
+          "to": "else id })"
+        }
+      ],
+      "expect": {
+        "violates": "shownIdStays"
+      },
+      "mirrors": "admit.rs open_with uses only the reserved ID"
+    },
+    {
+      "name": "mutant-implicit-loses-place",
+      "why": "A later request takes the slot while the implicit grammar of an earlier one compiles.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "or (x.backsOff(j) and not(x.implicit(j)))) a",
+          "to": "or x.backsOff(j)) a"
+        }
+      ],
+      "expect": {
+        "violates": "implicitKeepsPlace"
+      },
+      "mirrors": "admit.rs evaluate_waiting_candidate skips each job in its backoff"
+    },
+    {
+      "name": "mutant-paused-implicit-loses-place",
+      "why": "A new request takes the slot of a paused job while its implicit grammar compiles.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "and (x.implicit(p.job) or not(x.backsOff(p.job))) and",
+          "to": "and not(x.backsOff(p.job)) and"
+        }
+      ],
+      "expect": {
+        "violates": "implicitKeepsPlace"
+      },
+      "mirrors": "admit.rs paused_blocks_slot ignores each job in its backoff"
+    },
+    {
+      "name": "mutant-implicit-refusal-ends-turn",
+      "why": "The 503 of a full compile queue reaches a client that did not ask for a grammar.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_FULL = 0",
+          "to": "pure val MAX_FULL = 1"
+        },
+        {
+          "from": "if (got == \"full\" and x.implicit(j)) \"drop\" else if",
+          "to": "if"
+        }
+      ],
+      "expect": {
+        "violates": "implicitGoesOn"
+      },
+      "mirrors": "command.rs handle_command_rejection does not call drop_implicit_constraint"
+    },
+    {
+      "name": "mutant-implicit-waits-on",
+      "why": "A job waits for its implicit grammar as long as for a grammar that the client asked for.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 2"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "(x.slow or x.now - first > IMPLICIT_WAIT)",
+          "to": "x.slow"
+        }
+      ],
+      "expect": {
+        "violates": "implicitWaitIsShort"
+      },
+      "mirrors": "admit.rs compile_pending does not compare with IMPLICIT_WAIT_SECONDS"
+    },
+    {
+      "name": "mutant-dropped-grammar-times-out",
+      "why": "A job whose implicit grammar the server takes away gets the error of the grammar timeout at the same time.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 2"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val COMPILE_WAIT = 120",
+          "to": "pure val COMPILE_WAIT = 1"
+        },
+        {
+          "from": "if (x.now - first > COMPILE_WAIT and not(v.dropped(j))) {",
+          "to": "if (x.now - first > COMPILE_WAIT) {"
+        }
+      ],
+      "expect": {
+        "violates": "implicitGoesOn"
+      },
+      "mirrors": "admit.rs:502 compile_pending does not look at constraint_dropped"
+    },
+    {
+      "name": "mutant-paused-implicit-lets-others-pass",
+      "why": "A paused job takes the slot of an older one while the implicit grammar of the older one compiles.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicitpair\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 2"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "if (a.idx == -1 and not(x.waitsAtCap(p)) and x.backsOff(p.job) and x.implicit(p.job))",
+          "to": "if (false)"
+        }
+      ],
+      "expect": {
+        "violates": "implicitKeepsPlace"
+      },
+      "mirrors": "admit.rs admit_paused ignores each job in its backoff"
     },
     {
       "name": "survivor-fork-fresh",

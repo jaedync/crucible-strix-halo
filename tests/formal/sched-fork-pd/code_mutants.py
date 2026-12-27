@@ -17,14 +17,19 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 SCHED = Path('rust/crucible-server/src/sched')
 REPLAY = 'the_worker_follows_the_fork_pd_model'
-# Unit tests find these three. No trace has a grammar wait that a full pool ends, no reachable state of the model needs the
+# Unit tests find these. No trace has a grammar wait that a full pool ends, no reachable state of the model needs the
 # stepped check of fork.rs, and the over-limit witness can trigger on serve_held instead of batch_continue.
 OTHER_TEST = {'f1-busy-pool-keeps-compile-wait': 'a_pool_wait_ends_the_compile_wait',
               'fork-ignores-stepped': 'siblings_fork_only_a_leader_at_the_end_of_its_prompt',
-              'f6-unheld-answer-hits-limit': 'an_unheld_continuation_passes_the_admission_limit'}
+              'f6-unheld-answer-hits-limit': 'an_unheld_continuation_passes_the_admission_limit',
+              'slow-mark-has-no-effect': 'after_a_slow_implicit_grammar_the_next_ones_do_not_wait',
+              # The log lines are outside the model.
+              'append-error-shows-engine-id': 'a_refused_append_shows_the_id_of_the_request',
+              'step-error-shows-engine-ids': 'a_failed_step_shows_the_ids_of_its_requests'}
 
-COMMAND, ADMIT, EVENTS, FORK, APPEND, BATCH_BACKEND = (
-    'batch/command.rs', 'batch/admit.rs', 'batch/events.rs', 'fork.rs', 'append.rs', 'batch_backend.rs'
+COMMAND, ADMIT, EVENTS, DISPATCH, FORK, APPEND, BATCH_BACKEND, ACTIVE, JOB = (
+    'batch/command.rs', 'batch/admit.rs', 'batch/events.rs', 'batch/dispatch.rs', 'fork.rs', 'append.rs', 'batch_backend.rs',
+    '../active_requests.rs', 'job.rs'
 )
 
 # name: (file, old text that is in one place, new text)
@@ -34,7 +39,7 @@ MUTANTS = {
                                    'That wait has its own clock.\n            let _ = entry;'),
     'f1-busy-pool-keeps-compile-wait': (COMMAND, 'so the compile wait is over.\n            self.compile_waits.remove(&entry.job.key());',
                                         'so the compile wait is over.'),
-    'f2-full-queue-ends-resume': (COMMAND, 'queue_full && (self.resuming_job.is_some() || entry', 'queue_full && (entry'),
+    'f2-full-queue-ends-resume': (COMMAND, 'queue_full && !implicit && (self.resuming_job.is_some() || entry', 'queue_full && !implicit && (entry'),
     'f2-full-queue-ends-answer': (COMMAND, 'job.after.is_some() || job.fork_of.is_some() || job.payload.fields.contains_key("constraint_from")',
                                   'job.fork_of.is_some()'),
     'f2-full-queue-ends-sibling': (COMMAND, 'job.after.is_some() || job.fork_of.is_some() ||', 'job.after.is_some() ||'),
@@ -54,6 +59,35 @@ MUTANTS = {
     'compiling-resume-loses-state': (ADMIT, 'if let Some(pj) = resumed {', 'if let Some(pj) = resumed.filter(|_| false) {'),
     'fork-before-prompt-end': (FORK, 'if !entry.ready {', 'if false {'),
     'fork-ignores-stepped': (FORK, ' && !entry.stepped', ''),
+    'fork-in-the-middle-of-a-prompt': (FORK, 'if !entry.ready {', 'if !entry.ready && entry.prefilled == 0 {'),
+    # The API cancel, the reserved IDs and the output timeout.
+    'late-job-runs-on': (ACTIVE, 'if self.is_cancelled() {\n            job.cancel();', 'if false {\n            job.cancel();'),
+    'cancel-keeps-its-jobs': (ACTIVE, 'removed.inspect(|entry| entry.cancel_jobs()).is_some()', 'removed.is_some()'),
+    'settle-ignores-cancel': (ACTIVE, '        !self.entry.is_cancelled()\n', '        true\n'),
+    'open-skips-the-id-counter': (ADMIT, 'reserved.unwrap_or_else(|| self.shared.claim_request_id(self.next_id as u64))',
+                                  'reserved.unwrap_or(self.next_id as u64)'),
+    'second-open-changes-the-id': (ADMIT, 'let request_id = job.request_id().or_else(|| as_id(turn.get("request_id"))).unwrap_or(id);',
+                                   'let request_id = id;'),
+    'second-open-changes-an-unreserved-id': (ADMIT, 'job.request_id().or_else(|| as_id(turn.get("request_id"))).unwrap_or(id)',
+                                             'job.request_id().unwrap_or(id)'),
+    'pause-stores-engine-id': (EVENTS, 'let orig_id = entry.shown_id(id);\n        let pj', 'let orig_id = entry.original_request_id.unwrap_or(id);\n        let pj'),
+    'answer-shows-engine-id': (APPEND, 'id_value(old.shown_id(id))', 'id_value(id)'),
+    'timeout-keeps-a-paused-job': (DISPATCH, 'forgot.push(pj.job);', 'forgot.push(pj.job.clone());\n                kept.push_back(pj);'),
+    'timeout-keeps-the-pool-closed': (DISPATCH, 'if !forgot.is_empty() {\n            self.kv_pool_blocked = false;', 'if !forgot.is_empty() {'),
+    # The implicit grammar (structured/implicit.rs).
+    'implicit-refusal-ends-turn': (COMMAND, '|| constraint::refused(error)\n                    && self', '|| false\n                    && self'),
+    'implicit-waits-as-long-as-explicit': (ADMIT, 'self.grammars_are_slow || now - first > constraint::IMPLICIT_WAIT_SECONDS;', 'self.grammars_are_slow;'),
+    'slow-mark-has-no-effect': (ADMIT, 'self.grammars_are_slow || now - first', 'now - first'),
+    'slow-mark-stays': (COMMAND, 'self.grammars_are_slow = false;', ''),
+    'implicit-job-loses-its-place': (ADMIT, 'if keeps || compiles && !job.has_implicit_constraint() {', 'if keeps || compiles {'),
+    'implicit-job-holds-each-slot': (ADMIT, 'if free > *held_slots {', 'if false {'),
+    'paused-implicit-job-loses-its-place': (ADMIT, '(pj.job.has_implicit_constraint()\n', '(false\n'),
+    'paused-implicit-job-lets-others-resume': (ADMIT, 'if pj.job.has_implicit_constraint() {', 'if false {'),
+    'dropped-grammar-waits-for-its-backoff': (ADMIT, 'let again = if dropped { now }', 'let again = if false { now }'),
+    'resume-gets-the-dropped-grammar': (ADMIT, 'let resumed_payload = if dropped {', 'let resumed_payload = if false {'),
+    'answer-gets-the-dropped-grammar': (JOB, '[self.after.clone(), self.leader()].iter().flatten().any(|first| first.constraint_dropped())', 'false'),
+    'append-error-shows-engine-id': (APPEND, '&self.logged_id(id), "append"', '&id_value(id), "append"'),
+    'step-error-shows-engine-ids': (COMMAND, 'ids.iter().map(|id| self.logged_id(*id))', 'ids.iter().map(|id| id_value(*id))'),
 }
 
 
