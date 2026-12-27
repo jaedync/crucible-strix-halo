@@ -103,6 +103,9 @@ class Run:
 
     @contextmanager
     def test(self, label, *keys):
+        previous = self.row.get("active_check")
+        self.row["active_check"] = label
+        self.save()
         print(f"{self.family}: {label}", file=sys.stderr, flush=True)
         try:
             yield
@@ -115,6 +118,7 @@ class Run:
                 result["checks"].append(label)
                 if result["verdict"] == "PENDING":
                     result["verdict"] = "PASS"
+        self.row["active_check"] = previous
         self.save()
 
     def command(self, name, streams, guard, port, disk, vision):

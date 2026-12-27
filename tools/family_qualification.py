@@ -128,12 +128,12 @@ def native(run, keys):
     if EXACT in keys:
         with run.test("mixed prefill fairness", EXACT):
             checks.fairness(run)
-    if run.vision and run.selected(VISION, PERF):
-        vision.exercise(run)
     if GUARD in keys:
         protocol.protocols(run)
     if SOAK in keys:
         checks.soak(run)
+    if run.vision and run.selected(VISION, PERF):
+        vision.exercise(run)
 
 
 def native_checks(run):

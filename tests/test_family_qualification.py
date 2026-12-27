@@ -359,6 +359,25 @@ class FamilyQualification(unittest.TestCase):
             if family == "inkling2":
                 self.assertEqual(argv[2], "--gpu")
 
+    def test_stream_keepalives_do_not_extend_the_deadline(self):
+        from tools.qualification.wire import bounded
+        with patch("tools.qualification.wire.time.monotonic", side_effect=[0.1, 1.1]):
+            lines = bounded(iter([b": keepalive", b": keepalive"]), 1)
+            self.assertEqual(next(lines), b": keepalive")
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                next(lines)
+
+    def test_interrupted_phase_stays_in_the_report(self):
+        from tools.qualification.runtime import Run
+        args = self.suite.options(["--batteries", "vision_fuzz", "--mode", "quick"])
+        row = self.suite.template(args, "qwen4", {})
+        saves = []
+        run = Run(args, "qwen4", {}, self.root, row, lambda: saves.append(row.get("active_check")))
+        with self.assertRaises(KeyboardInterrupt):
+            with run.test("native server", "vision_fuzz"), run.test("large image", "vision_fuzz"):
+                raise KeyboardInterrupt
+        self.assertEqual(saves[-1], "large image")
+
     def test_serialized_short_reply(self):
         from tools.qualification.checks import check_fairness
         late = dict(events=[2.1], ttft_ms=1000, cached_tokens=64)

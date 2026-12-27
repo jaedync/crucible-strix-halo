@@ -61,6 +61,8 @@ def markdown(report):
                   "| Battery | Result | Checks |", "| --- | --- | ---: |"]
         for name, result in row["batteries"].items():
             lines.append(f"| {name} | {result['verdict']} | {len(result['checks'])} |")
+        if row.get("active_check"):
+            lines.extend(["", f"Active check: {row['active_check']}"])
         for name, result in row["batteries"].items():
             for message in result["notes"] + result["errors"]:
                 lines += ["", f"{name}:", "", "~~~text", message, "~~~"]

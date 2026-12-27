@@ -94,10 +94,11 @@ def exercise(run):
             image_stats(run, count)
     if VISION not in keys:
         return
-    cases = [(14, 14, False), (28, 28, False), (1536, 1536, False), (1400, 140, False), (224, 224, True)]
+    cases = [(14, 14, False), (28, 28, False), (1400, 140, False), (224, 224, True)]
     for width, height, alpha in cases:
         with run.test(f"{width}x{height} alpha={alpha}", VISION):
-            run.client.chat(messages([png(width, height, alpha=alpha)]), 4)
+            row = run.client.chat(messages([png(width, height, alpha=alpha)]), 4)
+            run.metrics[f"image.{width}x{height}.ttft_ms"] = row["ttft_ms"]
     small = png(28, 28)
     for name, images in [("truncated", [small[:24]]), ("corrupt", [b"invalid"]), ("overflow", [small]*(maximum+1))]:
         with run.test(name, VISION):
@@ -106,3 +107,7 @@ def exercise(run):
             require(error.get("error"), "Expected an HTTP error object")
     with run.test("same-token images", VISION):
         isolation(run)
+    # Keep independent results if the largest image exceeds the device time limit.
+    with run.test("1536x1536 RGB", VISION):
+        row = run.client.chat(messages([png(1536, 1536)]), 4)
+        run.metrics["image.1536x1536.ttft_ms"] = row["ttft_ms"]

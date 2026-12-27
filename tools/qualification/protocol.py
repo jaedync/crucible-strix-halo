@@ -5,7 +5,7 @@ from statistics import median
 from tools.qualification.meter import Meter
 from tools.qualification.perf import record
 from tools.qualification.runtime import GUARD, TEXT_ONLY
-from tools.qualification.wire import CHAT, require
+from tools.qualification.wire import CHAT, bounded, require
 
 QUESTION = "Reply with the word OK only."
 MESSAGES = "/v1/messages"
@@ -103,8 +103,8 @@ def check_message(path, result):
 def ordinary(run, path, stream):
     rid = f"normal-{path.split('/')[-1]}-{int(stream)}"
     body = normal_body(run.model, path, stream)
-    with run.client.open(path, body, rid=rid) as (resp, _):
-        result = stream_reply(resp, path) if stream else json.load(resp)
+    with run.client.open(path, body, rid=rid) as (resp, start):
+        result = stream_reply(bounded(resp, start + run.client.timeout), path) if stream else json.load(resp)
     if not stream or path == RESPONSES:
         check_message(path, result)
     usage = result["usage"]

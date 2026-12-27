@@ -29,6 +29,14 @@ def wait_for(check, seconds, error):
         time.sleep(0.02)
 
 
+def bounded(lines, deadline):
+    # The server can keep a socket alive with SSE comments while a request makes no progress.
+    for line in lines:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The stream exceeded its request deadline")
+        yield line
+
+
 def confirm(response, path, expected):
     if response.status != expected:
         error = response.read(2048).decode(errors="replace")
@@ -82,7 +90,7 @@ class Client:
     def complete(self, ids, cap=1, spec=0, cache="bypass", **options):
         body = self.request(ids, cap, spec, cache)
         with self.open(COMPLETE, body, **options) as (reply, start):
-            row = read_tokens(reply, start)
+            row = read_tokens(bounded(reply, start + self.timeout), start)
         require(row["prompt_tokens"] == len(ids), f"Expected {len(ids)} prompt tokens")
         require(len(row["ids"]) == cap and row["finish"] == "length", f"Expected {cap} generated IDs")
         if cache in ("bypass", "refresh"):
@@ -94,7 +102,7 @@ class Client:
                    enable_thinking=thinking, cache_control=cache, stream=True, return_token_ids=True,
                    stream_options={"include_usage": True}, ignore_eos=thinking)
         with self.open(CHAT, req) as (reply, start):
-            row = read_tokens(reply, start, thinking)
+            row = read_tokens(bounded(reply, start + self.timeout), start, thinking)
         if cache == "bypass":
             require(row["cached_tokens"] == 0, "Chat bypass used a cached prefix")
         return row
