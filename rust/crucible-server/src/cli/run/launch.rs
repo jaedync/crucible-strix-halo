@@ -65,6 +65,7 @@ impl Plan {
             "stream_tool_calls" => self.stream_tool_calls,
             "end_of_turn_guard" => self.end_of_turn_guard,
             "thinking_loop_guard" => self.thinking_loop_guard,
+            "tool_loop_guard" => self.tool_loop_guard,
             "tool_call_retry" => self.tool_call_retry,
             "extend_tool_tails" => self.extend_tool_tails,
             "lenient_fields" => self.lenient_fields,
@@ -179,6 +180,7 @@ fn build_service<S: Startup>(
         .kw("stream_tool_calls", A::bool(p.stream_tool_calls))
         .kw("end_of_turn_guard", A::bool(p.end_of_turn_guard))
         .kw("thinking_loop_guard", A::bool(p.thinking_loop_guard))
+        .kw("tool_loop_guard", A::bool(p.tool_loop_guard))
         .kw("tool_call_retry", A::bool(p.tool_call_retry))
         .kw("max_requests_per_client", A::int(p.max_requests_per_client))
         .kw("vision", obj(vision))

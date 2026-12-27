@@ -47,6 +47,7 @@ pub mod surrogate_body;
 #[cfg(test)]
 mod testkit;
 pub mod thinking_loop;
+pub mod tool_loop;
 pub mod timings;
 pub mod tool_requests;
 pub mod tool_tail;

@@ -449,6 +449,7 @@ struct SpyStartup {
     updates_disabled: Option<bool>,
     answer_room: Option<i64>,
     thinking_loop_guard: Option<bool>,
+    tool_loop_guard: Option<bool>,
     tool_call_retry: Option<bool>,
     cache_mib: Option<i64>,
     max_temp: Option<i64>,
@@ -478,6 +479,7 @@ impl SpyStartup {
             updates_disabled: None,
             answer_room: None,
             thinking_loop_guard: None,
+            tool_loop_guard: None,
             tool_call_retry: None,
             cache_mib: None,
             max_temp: None,
@@ -591,6 +593,9 @@ impl Startup for SpyStartup {
         if let Some(A::V(Value::Bool(v))) = call.get("thinking_loop_guard") {
             self.thinking_loop_guard = Some(*v);
         }
+        if let Some(A::V(Value::Bool(v))) = call.get("tool_loop_guard") {
+            self.tool_loop_guard = Some(*v);
+        }
         if let Some(A::V(Value::Bool(v))) = call.get("tool_call_retry") {
             self.tool_call_retry = Some(*v);
         }
@@ -674,6 +679,18 @@ fn thinking_loop_guard_defaults_and_exact_bypass() {
         startup_options(&["--thinking-loop-guard", "on"], &[("CRUCIBLE_EXACT", "1")]).thinking_loop_guard,
         Some(false)
     );
+}
+
+#[test]
+fn tool_loop_guard_defaults_and_exact_bypass() {
+    let guard = |args: &[&str], env: &[(&str, &str)]| startup_options(args, env).tool_loop_guard;
+    let exact = [("CRUCIBLE_EXACT", "1")];
+    assert_eq!(guard(&[], &[]), Some(true));
+    assert_eq!(guard(&["--tool-loop-guard", "on"], &[]), Some(true));
+    assert_eq!(guard(&["--tool-loop-guard", "off"], &[]), Some(false));
+    assert_eq!(guard(&["--thinking-loop-guard", "off"], &[]), Some(true));
+    assert_eq!(guard(&[], &exact), Some(false));
+    assert_eq!(guard(&["--tool-loop-guard", "on"], &exact), Some(false));
 }
 
 #[test]
@@ -2130,6 +2147,7 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
         stream_tool_calls: true,
         end_of_turn_guard: true,
         thinking_loop_guard: true,
+        tool_loop_guard: true,
         tool_call_retry: false,
         max_requests_per_client: 0,
         allowed_hosts: Some(vec![("private-proxy.internal".into(), Some("8443".into()))]),
@@ -2176,6 +2194,7 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
     assert!(matches!(flags.get("allowed_hosts_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("api_key_required"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_exact"), Some(Value::Bool(true))));
+    assert!(matches!(flags.get("tool_loop_guard"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_moe_top_k"), Some(Value::Int(12))));
     assert!(matches!(flags.get("crucible_kv_cache_dtype"), Some(Value::Str(s)) if s == "bf16"));
     assert!(matches!(flags.get("crucible_ablate_enabled"), Some(Value::Bool(true))));

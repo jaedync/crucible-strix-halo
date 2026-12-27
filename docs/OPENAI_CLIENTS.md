@@ -142,6 +142,7 @@ A request body above the limit returns HTTP 413.
 A client address above `--max-requests-per-client` returns HTTP 429. This limit is off by default.
 A full or failed engine queue returns HTTP 503.
 Invalid generated function calls come back as content with `usage.tool_call_fallback` (see docs/SERVER.md, "Tool calls").
+A held call that only repeats itself ends early with `finish_reason` `length` and `usage.tool_call_invalid` `tool_call_loop`.
 Multiple output choices are not supported.
 A JSON Schema keyword that the grammar cannot enforce returns HTTP 400 `constraint_keyword` with its JSON pointer.
 The grammar is stricter than JSON Schema in six named cases.

@@ -96,6 +96,20 @@ impl CompletionResponse {
         Ok(output)
     }
 
+    /// A reply that read ids and never sends anything.
+    pub(crate) fn quiet(
+        service: &Service,
+        request: &Request,
+        prompt_ids: &[i64],
+        wire: &mut Wire,
+        ids: &[i64],
+    ) -> Res<Self> {
+        let request = Request { stream: false, ..request.clone() };
+        let mut output = Self::resumed(service, &request, prompt_ids, wire, ids)?;
+        output.muted = true;
+        Ok(output)
+    }
+
     /// Go on with the stream of old: its identity, its adapter and what it already sent.
     pub(crate) fn take_over(&mut self, old: Self) {
         self.base = old.base;

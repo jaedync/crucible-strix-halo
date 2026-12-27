@@ -195,7 +195,7 @@ impl ThinkingLoopGuard {
 }
 
 /// Fewer than MIN_VARIETY different tokens.
-fn is_narrow(tokens: impl Iterator<Item = i64>) -> bool {
+pub(crate) fn is_narrow(tokens: impl Iterator<Item = i64>) -> bool {
     let mut seen = [0; MIN_VARIETY];
     let mut count = 0;
     for token in tokens {

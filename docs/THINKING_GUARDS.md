@@ -29,6 +29,7 @@ The three mechanisms change what a model writes. For a comparison with another e
 - A request with `top_logprobs` has no repeat penalty and no loop guard.
 - The repeat penalty and the loop guard act only while the thinking block is open.
   Answer text and tool-call arguments have no penalty from this feature.
+  A tool call that repeats itself has its own guard, `--tool-loop-guard` (see [Tool calls](SERVER.md#tool-calls)).
 
 ## Answer room
 

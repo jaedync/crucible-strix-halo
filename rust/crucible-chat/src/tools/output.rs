@@ -447,6 +447,15 @@ impl ToolOutput {
         pystr::strip(before).is_empty()
     }
 
+    /// The output is in a call (with a grammar: in the calls) whose text did not go out as content. The number changes
+    /// when a call closes without a grammar.
+    pub fn held_call(&self) -> Option<usize> {
+        if self.is_lenient() {
+            return self.lenient.held_call();
+        }
+        self.calls_text.as_ref().map(|_| 0)
+    }
+
     /// Tool-call deltas that are ready to send now (stream mode).
     pub fn take_deltas(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.deltas)

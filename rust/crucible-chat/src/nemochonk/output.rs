@@ -202,6 +202,11 @@ impl Parser {
         self.state == State::Call && !self.parse_tools && id == THINK
     }
 
+    /// The place of the open call. It changes with each call.
+    pub fn held_call(&self) -> Option<usize> {
+        (self.state == State::Call && self.parse_tools).then_some(self.body)
+    }
+
     /// The next ordinary token is answer text.
     pub fn answering(&self) -> bool {
         self.state == State::Answer

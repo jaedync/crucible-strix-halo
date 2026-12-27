@@ -2,6 +2,7 @@
 use super::*;
 use crucible_chat::deepseekv41::DSML;
 use crucible_chat::nemochonk::{ARGS, END_THINK, SPECIALS, THINK, TOOL_CALLS};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const NATIVE: [(u32, &str); 6] = [
     (2, ""),
@@ -26,7 +27,39 @@ pub(super) fn turn(pieces: &[&str], reason: &'static str) -> Turn {
     Turn::Reply(pieces.iter().map(|p| p.to_string()).collect(), reason)
 }
 
+/// What the handler did with a job.
+#[derive(Default)]
+pub(super) struct Watch {
+    /// The events that it took.
+    pub taken: AtomicUsize,
+    /// It read the last event of the job.
+    pub done: AtomicBool,
+    pub cancelled: AtomicBool,
+}
+
+struct Watched(JobRef, Arc<Watch>);
+
+impl Job for Watched {
+    fn next_event(&self, timeout: f64) -> Res<Option<Value>> {
+        assert!(!self.1.cancelled.load(Ordering::SeqCst), "a read of a cancelled job");
+        self.1.taken.fetch_add(1, Ordering::SeqCst);
+        let event = self.0.next_event(timeout)?;
+        let token = event.as_ref().is_some_and(|event| event.get("id").is_some());
+        self.1.done.store(!token, Ordering::SeqCst);
+        Ok(event)
+    }
+    fn cancel(&self) {
+        self.1.cancelled.store(true, Ordering::SeqCst);
+    }
+    fn bounded_at(&self) -> Value {
+        self.0.bounded_at()
+    }
+}
+
 pub(super) struct Seen {
+    pub job: Arc<Watch>,
+    /// No earlier job of the request was still in work.
+    pub alone: bool,
     pub ids: Vec<i64>,
     /// ids as text.
     pub text: String,
@@ -190,14 +223,21 @@ impl Backend for Jobs {
         self.constrained
     }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
-        self.seen.lock().unwrap().push(Seen {
+        let watch = Arc::new(Watch::default());
+        let mut seen = self.seen.lock().unwrap();
+        let ended = |job: &Watch| job.done.load(Ordering::SeqCst) || job.cancelled.load(Ordering::SeqCst);
+        let alone = seen.iter().all(|earlier| ended(&earlier.job));
+        seen.push(Seen {
+            job: watch.clone(),
+            alone,
             ids: ids.to_vec(),
             text: self.decode(ids)?,
             request: request.clone(),
             options: options.clone(),
         });
+        drop(seen);
         let turn = self.turns.lock().unwrap().pop_front().expect("one job more than the script has");
-        match turn {
+        let job: Res<JobRef> = match turn {
             Turn::Refused(status) => Err(ApiError::status("The queue is full.", status).into()),
             Turn::Broken(pieces) => {
                 let mut events = self.events(&pieces);
@@ -226,6 +266,7 @@ impl Backend for Jobs {
                     None => job,
                 })
             }
-        }
+        };
+        Ok(Arc::new(Watched(job?, watch)))
     }
 }

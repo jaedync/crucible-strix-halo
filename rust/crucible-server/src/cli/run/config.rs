@@ -27,6 +27,7 @@ pub(super) struct ModeSettings {
     pub default_thinking: bool,
     pub room_count: Option<i64>,
     pub thinking_loop_guard: bool,
+    pub tool_loop_guard: bool,
     pub defaults: PyDefaults,
     pub mtp_window: i64,
 }
@@ -262,6 +263,7 @@ pub(super) fn resolve_mode_and_defaults<S: Startup>(
         }
     };
     let thinking_loop_guard = !exact_mode && args.str("thinking_loop_guard").as_deref() == Some("on");
+    let tool_loop_guard = !exact_mode && args.str("tool_loop_guard").as_deref() == Some("on");
     let count_text = args.str("default_max_tokens").unwrap_or_default();
     let count = if count_text == MAX_ALL {
         Field::Max
@@ -291,6 +293,7 @@ pub(super) fn resolve_mode_and_defaults<S: Startup>(
         default_thinking,
         room_count,
         thinking_loop_guard,
+        tool_loop_guard,
         defaults,
         mtp_window,
     })

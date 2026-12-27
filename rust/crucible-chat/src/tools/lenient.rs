@@ -127,6 +127,11 @@ impl Lenient {
         self.literal = true;
     }
 
+    /// The number of the open call. A spelled DSML block is text until the output ends.
+    pub(super) fn held_call(&self) -> Option<usize> {
+        (self.waiting && self.spelled.is_none()).then_some(self.calls.len())
+    }
+
     pub(super) fn sites(&self) -> &[usize] {
         &self.sites
     }
