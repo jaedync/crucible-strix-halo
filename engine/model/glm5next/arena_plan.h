@@ -442,15 +442,24 @@ struct Glm5NextAdaptiveDraftState {
   int steps_since_probe = 0;
   int full_accept_streak = 0;
 
+  // Box-measured effective speculation step cost relative to same-B AR decode on the live GLM-5.3-Flash
+  // hybrid pack (gfx1151, 2026-12-26). Forced-k steady-state measurements (B=1 code/prose/math, B=2..4 mixed
+  // streams, normalized to k=0) gave raw ratios B=1: 1.284/1.526/1.760/2.002/2.212/2.422/2.617 for k=1..7;
+  // B=2: 1.373/1.720/2.032/2.327/2.602/2.856/3.125; B=3: 1.445/1.819/2.198/2.527; B=4: 1.470/1.864/2.239.
+  // Drafts past the confidence prefix are pruned before verify, so raw k>=4 (B=1) and B>=2 ratios overcharge
+  // the effective step when a deep k is chosen (live A/B regressed C=4 prose/math and C=2/3). B=1 takes the
+  // measured k=1..3 costs and keeps the calibrated tail marginals 0.18/0.17/0.16/0.15; every row has
+  // non-increasing marginal costs and is monotone in batch_size. Note B=4 k>3 and B=3 k>4 exceed the 16-row
+  // workspace logit cap and are unused at runtime.
   static constexpr float StepCostRatio(int k, int batch_size) noexcept {
     if (k <= 0) return 1.0f;
     if (k > kMaxDepth) k = kMaxDepth;
     if (batch_size <= 1) {
-      constexpr float kC1[kMaxDepth + 1] = {1.00f, 1.24f, 1.46f, 1.66f, 1.84f, 2.01f, 2.17f, 2.32f};
+      constexpr float kC1[kMaxDepth + 1] = {1.000f, 1.284f, 1.526f, 1.760f, 1.940f, 2.110f, 2.270f, 2.420f};
       return kC1[k];
     }
     if (batch_size == 2) {
-      constexpr float kC2[kMaxDepth + 1] = {1.00f, 1.28f, 1.54f, 1.80f, 2.04f, 2.26f, 2.48f, 2.68f};
+      constexpr float kC2[kMaxDepth + 1] = {1.00f, 1.29f, 1.55f, 1.80f, 2.04f, 2.26f, 2.48f, 2.68f};
       return kC2[k];
     }
     if (batch_size == 3) {

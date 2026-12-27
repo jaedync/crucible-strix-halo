@@ -95,7 +95,9 @@ static void ProbeRecovery(int batch) {
   glm::AdaptiveDraft state;
   const auto step = [&](int accepted) { return CoupledStep(state, batch, 3, accepted); };
   const auto wait = [&] {
-    for (int i = 0; i < 12; ++i) {
+    const int need = glm::AdaptiveDraft::kProbeInterval - state.steps_since_probe;
+    assert(need > 0 && need <= glm::AdaptiveDraft::kProbeInterval);
+    for (int i = 0; i < need; ++i) {
       assert(state.ChooseDraftDepth(3, batch) == 0);
       step(0);
     }
@@ -673,7 +675,33 @@ static void GuardedGreedySpan() {
   assert(history.Count(2) == 4 && history.Count(1) == 5 && history.Count(3) == 3);
 }
 
+static void CostTableShape() {
+  using Adaptive = glm::AdaptiveDraft;
+  for (int batch = 1; batch <= 4; ++batch) {
+    float prev_step = Adaptive::StepCostRatio(1, batch) - Adaptive::StepCostRatio(0, batch);
+    for (int k = 2; k <= Adaptive::kMaxDepth; ++k) {
+      assert(Adaptive::StepCostRatio(k, batch) >= Adaptive::StepCostRatio(k - 1, batch));
+      const float step = Adaptive::StepCostRatio(k, batch) - Adaptive::StepCostRatio(k - 1, batch);
+      assert(step <= prev_step + 1e-6f);
+      prev_step = step;
+    }
+    if (batch > 1) {
+      for (int k = 0; k <= Adaptive::kMaxDepth; ++k)
+        assert(Adaptive::StepCostRatio(k, batch) >= Adaptive::StepCostRatio(k, batch - 1));
+    }
+  }
+  bool selects_three = false;
+  for (int pct = 1; pct < 100; ++pct) {
+    Adaptive state;
+    const float p = float(pct) / 100.0f;
+    for (int j = 0; j < Adaptive::kMaxDepth; ++j) state.survival[j] = std::pow(p, j + 1);
+    selects_three = selects_three || state.ChooseDraftDepth(7, 1) == 3;
+  }
+  assert(selects_three);
+}
+
 int main() {
+  CostTableShape();
   GuardedGreedySpan();
   PhasePolicies();
   MixedRoutes();
