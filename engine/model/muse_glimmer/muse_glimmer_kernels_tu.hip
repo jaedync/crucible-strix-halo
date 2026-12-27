@@ -28,8 +28,13 @@ std::vector<float> RunMuseForwardTu(
     const MuseDeviceWeights& dw, std::span<const int> tokens, MuseDeviceState& st, MuseDeviceWorkspace& ws,
     bool bf16_act, hipStream_t stream, ForwardLogitsMode logits_mode,
     MuseVerifyStaging* stage, MuseDFlashTapBuffer taps, const dflash::TreePaths* tree, bool force_exact,
-    MuseForwardGraphs* graphs) {
-  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act, stream, logits_mode, stage, taps, tree, force_exact, graphs);
+    MuseForwardGraphs* graphs, std::span<const VisionSpan> images) {
+  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act, stream, logits_mode, stage, taps, tree, force_exact, graphs, images);
+}
+
+std::vector<float> RunMuseVisionTu(const VisionDeviceWeights& device, VisionWorkspace& buf, MuseDeviceWorkspace& ws,
+                                   int height, int width, std::span<const uint8_t> rgb, hipStream_t stream) {
+  return EncodeVisionGpu(device, buf, ws, height, width, rgb, stream);
 }
 
 void RunMuseForwardOnDeviceTu(

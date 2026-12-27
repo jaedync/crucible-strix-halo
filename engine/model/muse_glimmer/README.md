@@ -18,6 +18,30 @@ Geometry, pack validation, state sizing, CPU reference oracle, DFlash 2 drafter 
 - `gpu_forward.h`: target forward, tree verify/compaction, slot-batch AR/verify, and DFlash 2 draft/commit orchestrators.
 - `muse_glimmer_kernels_tu.hip`: standalone `gfx1151` translation unit compiled into `libcrucible_muse_glimmer.so`.
 
+## Image input
+
+Use `--vision 1` with the batch-v1 plugin. The ready event includes `"has_vision":true` after loading.
+The default text path skips the image config, weights, and workspace.
+
+- Convert images to RGB8. Use the Muse processor's aspect-preserving resize on a 28-pixel grid.
+- Supply each image as a regular file of interleaved RGB bytes in row order. Do not send a PNG or a JPEG.
+- Replace the chat template's single `<|patch|>` with `<|image_start|>` (200080), N patch tokens (200092), and `<|image_end|>` (200081).
+- Set N to `(height / 28) * (width / 28)`. Each image can use 4096 tokens. Each prompt can use 256 images and 16384 image tokens.
+- Add an `images` array to the open request. Order the entries by token position.
+  Each entry has `offset` (zero-based index of the first patch token), `height`, `width`, `digest`, and `path` (absolute).
+  Use the hexadecimal SHA-256 digest of `le32(height) || le32(width) || rgb`.
+  Keep the files available until the open response. The plugin verifies the bytes before cache lookup.
+
+The encoder duplicates each 14-pixel patch in temporal order. It uses window and full attention before a channel-major 2x2 shuffle.
+The target replaces normalized token rows with the normalized projection. DFlash2 reads the resulting target taps and uses raw anchor and mask embeddings.
+A cache hit requires the same tenant and ordered image identities, including offsets. Text without images uses the normal token prefix.
+
+## Checks
+
+- Run `muse_glimmer_cpu_test --vision-headers PACK` to check a checkpoint without a GPU.
+- Run `python tests/muse_glimmer/vision_reference.py PATH_TO_CPU_TEST` with CPU PyTorch, NumPy, and safetensors.
+- Run `test_muse_glimmer_gpu_parity PATH_TO_PLUGIN` to check the encoder, the target, image cache isolation, and DFlash2.
+
 ## Invariants
 
 - Pure-host headers (`geometry.h`, `family.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `dflash_geometry.h`, `dflash_pack.h`, `dflash_cpu_forward.h`, `forward_graph_cache.h`) have zero HIP dependency.

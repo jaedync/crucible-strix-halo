@@ -20,6 +20,8 @@
 #include "../../engine/model/muse_glimmer/family.h"
 #include "../../engine/model/muse_glimmer/gpu_forward.h"
 
+#include "vision_serve_fixture.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -152,12 +154,12 @@ static void WriteSafetensorsFile(const fs::path& path, const std::map<std::strin
   idx << "}}\n";
 }
 
-static void WriteTinyTarget(const fs::path& dir, bool exl3) {
+static void WriteTinyTarget(const fs::path& dir, bool exl3, bool vision = false) {
   fs::create_directories(dir);
   const auto& g = kMuseGlimmerTiny;
   {
     std::ofstream cfg(dir / "config.json");
-    cfg << R"({
+    cfg << "{" << (vision ? vision_fixture::kConfigFields : "") << R"(
       "model_type": "muse_glimmer",
       "text_config": {
         "model_type": "muse_glimmer_text",
@@ -231,6 +233,15 @@ static void WriteTinyTarget(const fs::path& dir, bool exl3) {
       t[lp + "mlp.up_proj.weight"] = MakeBf16({g.intermediate, g.hidden}, s + 16);
       t[lp + "mlp.down_proj.weight"] = MakeBf16({g.hidden, g.intermediate}, s + 17);
     }
+  }
+  if (vision) {
+    uint32_t seed = 1001;
+    vision_fixture::AddWeights([&](const std::string& name, std::vector<int64_t> shape, bool gain) {
+      t[name] = gain ? MakeConstBf16(shape, 1.0f) : MakeBf16(shape, ++seed, 0.03f);
+    }, [&](const std::string& name, int in, int out) {
+      if (exl3) AddExl3Tensors(t, name, in, out, 6, ++seed);
+      else t[name + ".weight"] = MakeBf16({out, in}, ++seed, 0.065f);
+    });
   }
   WriteSafetensorsFile(dir / "model.safetensors", t);
 }
@@ -1639,6 +1650,8 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
               mode_tag, exact ? "EXACT" : "FAST");
 }
 
+#include "vision_gpu_cases.h"
+
 static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugin_path) {
   void* handle = dlopen(plugin_path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!handle) {
@@ -1661,6 +1674,8 @@ static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugi
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, false, exact);
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, true, exact);
     }
+    WriteTinyTarget(tdir, false, true);
+    RunImageServe(vt, tdir.string(), ddir.string());
     unsetenv("CRUCIBLE_EXACT");
   }
   dlclose(handle);
@@ -1699,6 +1714,9 @@ int main(int argc, char** argv) {
 
   hipStream_t stream = nullptr;
   HIP_OK(hipStreamCreate(&stream));
+  TestVisionHeads(stream);
+  TestVisionGpu(tmp, false, stream);
+  TestVisionGpu(tmp, true, stream);
   TestVerifyFront(stream);
   TestSpecGqa4<uint16_t>(stream);
   TestSpecGqa4<float>(stream);
