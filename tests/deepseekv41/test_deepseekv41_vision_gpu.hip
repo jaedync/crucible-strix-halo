@@ -32,6 +32,7 @@
 #include "../../engine/model/deepseekv41/vision_gpu.h"
 #include "../../engine/model/deepseekv41/vision_ref.h"
 #include "synthetic_ckpt.h"
+#include "vision_attention_cases.h"
 
 namespace crucible::deepseekv41 {
 class DeepseekV41GpuModel;
@@ -131,23 +132,31 @@ void RunCase(const std::string& tag, bool use_exl3_vision, bool emit_dup, bool m
   } gpu_model{CreateDsv41GpuModelTu(&gpu_w, /*max_batch_rows=*/64, /*max_seq_len=*/128, /*simulate_act_quant=*/true)};
 
   // 2. Compare GPU vs CPU vision span embeddings across square and non-square non-multiple-of-3 shapes.
-  const std::vector<std::pair<int, int>> shapes = {{16, 16}, {20, 28}, {28, 16}};
+  const std::vector<std::pair<int, int>> shapes = {{16, 16}, {20, 28}, {28, 16}, {68, 76}};
   for (size_t si = 0; si < shapes.size(); ++si) {
     const int h = shapes[si].first;
     const int w = shapes[si].second;
+    // The last grid crosses a 256-row projection boundary. Use the production head dimension on that grid.
+    if (h * w > 256 * vg.patch_size * vg.patch_size) {
+      host_w.vision.vg.num_attention_heads = gpu_vis_w.vg.num_attention_heads = gpu_vis_ws.vg.num_attention_heads =
+          vg.hidden_size / kDeepseekV41Vision.HeadDim();
+    }
     const auto rgb = MakeRgb(h, w, 500u + static_cast<uint32_t>(si));
     const auto cpu_span = BuildDsv41ImageSpanEmbedsHost(host_w.vision, rgb.data(), h, w, /*round_bf16=*/true);
-    std::vector<float> gpu_span(cpu_span.size(), 0.0f);
-    RunDsv41VisionEncodeSpanTu(gpu_vis_w, gpu_vis_ws, rgb.data(), h, w, /*round_bf16=*/true, /*exact_mode=*/true,
-                               gpu_span.data(), stream);
-    const double max_diff = MaxAbsDiff(cpu_span, gpu_span);
-    const double cos_sim = CosineSim(cpu_span, gpu_span);
-    const double tol = use_exl3_vision ? 3e-2 : 2e-2;
-    std::printf("[GPU-VIS %s %dx%d] max_abs=%.3e cos=%.7f\n", tag.c_str(), h, w, max_diff, cos_sim);
-    if (!(max_diff <= tol && cos_sim > 0.999)) {
-      throw std::runtime_error("vision span GPU vs CPU parity exceeded tolerance");
+    for (bool exact : {false, true}) {
+      std::vector<float> gpu_span(cpu_span.size(), 0.0f);
+      RunDsv41VisionEncodeSpanTu(gpu_vis_w, gpu_vis_ws, rgb.data(), h, w, /*round_bf16=*/true, exact,
+                                 gpu_span.data(), stream);
+      const double max_diff = MaxAbsDiff(cpu_span, gpu_span);
+      const double cos_sim = CosineSim(cpu_span, gpu_span);
+      const double tol = use_exl3_vision ? 3e-2 : 2e-2;
+      std::printf("[GPU-VIS %s %dx%d exact=%d] max_abs=%.3e cos=%.7f\n", tag.c_str(), h, w, exact, max_diff, cos_sim);
+      if (!(max_diff <= tol && cos_sim > 0.999)) {
+        throw std::runtime_error("vision span GPU vs CPU parity exceeded tolerance");
+      }
     }
   }
+  host_w.vision.vg = gpu_vis_w.vg = gpu_vis_ws.vg = vg;
 
   // 3. Compare multimodal text forward (image span + bias_vl + Engram DEAD=-1 + chunked prefill + snapshot restore).
   const auto rgb = MakeRgb(16, 20, 999u);  // 4x5 patches -> 2x2 LLM grid -> 8 tokens
@@ -269,6 +278,7 @@ int main() {
       return 2;
     }
     HipStreamGuard stream;
+    test_util::CheckVisionAttention(stream.s);
     RunCase("dense_bf16", /*use_exl3=*/false, /*emit_dup=*/false, /*model_prefix=*/false, stream.s);
     RunCase("exl3_k6_turboderp", /*use_exl3=*/true, /*emit_dup=*/true, /*model_prefix=*/true, stream.s);
     std::printf("ALL test_deepseekv41_vision_gpu PASSED\n");

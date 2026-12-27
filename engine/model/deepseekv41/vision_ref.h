@@ -516,6 +516,36 @@ inline void ApplyDsv41Vision2DRope(float* vec, int head_dim, int h_pos, int w_po
   }
 }
 
+// The full block and the large-grid parity test use the same FP64 oracle. Each query sees every key.
+inline void Dsv41VisionAttentionRowHost(const float* query, const float* k, const float* v, int n, int heads, int dim,
+                                       bool round_bf16, double* scores, float* out) {
+  const double scale = 1.0 / std::sqrt(static_cast<double>(dim));
+  const size_t stride = static_cast<size_t>(heads) * dim;
+  for (int h = 0; h < heads; ++h) {
+    const float* qh = query + h * dim;
+    double max_s = -std::numeric_limits<double>::infinity();
+    for (int s = 0; s < n; ++s) {
+      const float* kh = k + s * stride + h * dim;
+      double dot = 0.0;
+      for (int d = 0; d < dim; ++d) dot += static_cast<double>(qh[d]) * static_cast<double>(kh[d]);
+      scores[s] = dot * scale;
+      if (scores[s] > max_s) max_s = scores[s];
+    }
+    double sum_e = 0.0;
+    for (int s = 0; s < n; ++s) {
+      scores[s] = std::exp(scores[s] - max_s);
+      sum_e += scores[s];
+    }
+    const double inv_e = 1.0 / sum_e;
+    for (int d = 0; d < dim; ++d) {
+      double acc = 0.0;
+      for (int s = 0; s < n; ++s) acc += (scores[s] * inv_e) * static_cast<double>(v[s * stride + h * dim + d]);
+      const float value = static_cast<float>(acc);
+      out[h * dim + d] = round_bf16 ? vision_detail::VisRoundBf16(value) : value;
+    }
+  }
+}
+
 // Single ViT block: RMSNorm(1e-6) -> QKV(+bias) -> 2D RoPE -> full bidirectional SDPA -> wo(+bias) -> res ->
 // RMSNorm(1e-6) -> unclamped SwiGLU MLP (no bias) -> res.
 inline void RunDsv41VisionBlockHost(const DeepseekV41VisionGeometry& vg, const HostVisionBlock& blk, int n_vit_h,
@@ -525,7 +555,6 @@ inline void RunDsv41VisionBlockHost(const DeepseekV41VisionGeometry& vg, const H
   const int I = vg.intermediate_size;
   const int nh = vg.num_attention_heads;
   const int hd = vg.HeadDim();
-  const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
 
   std::vector<float> q(static_cast<size_t>(N) * static_cast<size_t>(H));
   std::vector<float> k(static_cast<size_t>(N) * static_cast<size_t>(H));
@@ -560,38 +589,9 @@ inline void RunDsv41VisionBlockHost(const DeepseekV41VisionGeometry& vg, const H
   std::vector<float> attn_out(static_cast<size_t>(N) * static_cast<size_t>(H), 0.0f);
   std::vector<double> scores(static_cast<size_t>(N));
   for (int t = 0; t < N; ++t) {
-    for (int h = 0; h < nh; ++h) {
-      const float* qh = q.data() + (static_cast<size_t>(t) * static_cast<size_t>(nh) + static_cast<size_t>(h)) *
-                                       static_cast<size_t>(hd);
-      double max_s = -std::numeric_limits<double>::infinity();
-      for (int s = 0; s < N; ++s) {
-        const float* kh = k.data() + (static_cast<size_t>(s) * static_cast<size_t>(nh) + static_cast<size_t>(h)) *
-                                         static_cast<size_t>(hd);
-        double dot = 0.0;
-        for (int d = 0; d < hd; ++d) dot += static_cast<double>(qh[d]) * static_cast<double>(kh[d]);
-        const double sc = dot * scale;
-        scores[static_cast<size_t>(s)] = sc;
-        if (sc > max_s) max_s = sc;
-      }
-      double sum_e = 0.0;
-      for (int s = 0; s < N; ++s) {
-        const double e = std::exp(scores[static_cast<size_t>(s)] - max_s);
-        scores[static_cast<size_t>(s)] = e;
-        sum_e += e;
-      }
-      const double inv_e = 1.0 / sum_e;
-      float* oh = attn_out.data() + (static_cast<size_t>(t) * static_cast<size_t>(nh) + static_cast<size_t>(h)) *
-                                        static_cast<size_t>(hd);
-      for (int d = 0; d < hd; ++d) {
-        double acc = 0.0;
-        for (int s = 0; s < N; ++s) {
-          const float* vh = v.data() + (static_cast<size_t>(s) * static_cast<size_t>(nh) + static_cast<size_t>(h)) *
-                                           static_cast<size_t>(hd);
-          acc += (scores[static_cast<size_t>(s)] * inv_e) * static_cast<double>(vh[d]);
-        }
-        oh[d] = round_bf16 ? vision_detail::VisRoundBf16(static_cast<float>(acc)) : static_cast<float>(acc);
-      }
-    }
+    const size_t offset = static_cast<size_t>(t) * H;
+    Dsv41VisionAttentionRowHost(q.data() + offset, k.data(), v.data(), N, nh, hd, round_bf16, scores.data(),
+                                attn_out.data() + offset);
   }
 
   std::vector<float> proj_buf(static_cast<size_t>(H));
