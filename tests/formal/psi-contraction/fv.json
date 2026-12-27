@@ -1,0 +1,458 @@
+{
+  "spec": "psiContraction.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "646b129",
+  "invariants": [
+    "floorKept",
+    "activeKept",
+    "spillPinned",
+    "pressureOrigin",
+    "freeStartsClock",
+    "signalDecision",
+    "psiPolicy",
+    "deficitPolicy",
+    "idlePolicy",
+    "coldExpiry",
+    "releaseTarget"
+  ],
+  "covers": [
+    {
+      "path": "engine/runtime/kv_segment_controller.h",
+      "what": "KvSegmentController: maintenance, clocks, pressure, relocation and finalization"
+    },
+    {
+      "path": "engine/runtime/qwen4_kv_pool.h",
+      "what": "QsaUnifiedKvController: release, tick, probes, retirement and cooldown"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_segments.h",
+      "what": "Idle cap, expiration, capacity, relocation and tail removal"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool.h",
+      "what": "Physical pages, sequences, spills, capacity and retirement guards"
+    },
+    {
+      "path": "engine/runtime/kv_pool_release.h",
+      "what": "Target clamp, release loop and JSON results"
+    },
+    {
+      "path": "engine/runtime/kv_spill_io.h",
+      "what": "Fresh samples, stale counters, reserve and sibling guards"
+    },
+    {
+      "path": "engine/runtime/meminfo.h",
+      "what": "ParseMeminfoLine and MemAvailableLessCmaFromMeminfo"
+    },
+    {
+      "path": "engine/runtime/batch_admission.h",
+      "what": "AvailableHostMemory and HostMemoryFromMeminfo"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_types.h",
+      "what": "ParsePsiAvg10 and page states"
+    },
+    {
+      "path": "engine/runtime/kv_spill_policy.h",
+      "what": "CompleteSpills and single controller thread"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_admission.h",
+      "what": "Completion with an empty admission queue"
+    },
+    {
+      "path": "engine/runtime/paged_kv_coordinator.h",
+      "what": "ReleaseSequence call order"
+    }
+  ],
+  "checks": [
+    {
+      "name": "joint",
+      "why": "Both timers, spill, relocation, repeated growth, pressure and manual release.",
+      "expect": "pass"
+    },
+    {
+      "name": "floor-two",
+      "replace": [
+        {
+          "from": "val MIN_SEGMENTS = 1",
+          "to": "val MIN_SEGMENTS = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "no-expiry",
+      "replace": [
+        {
+          "from": "val COLD_LIMIT = 2",
+          "to": "val COLD_LIMIT = 0"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "no-idle",
+      "replace": [
+        {
+          "from": "val COLD_LIMIT = 2",
+          "to": "val COLD_LIMIT = 0"
+        },
+        {
+          "from": "val IDLE = 3",
+          "to": "val IDLE = 0"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "defect-pre-492-delayed",
+      "mirrors": "kv_segment_controller.h:263-266, qwen4_kv_pool.h:1217-1220. A delayed pressure free starts no cooldown.",
+      "replace": [
+        {
+          "from": "val q = finalize(update(st, first(at(st, SPILL)), FREE))",
+          "to": "val q = finalize({ ...update(st, first(at(st, SPILL)), FREE), arm: false })"
+        }
+      ],
+      "expect": {
+        "violates": "psiPolicy"
+      }
+    },
+    {
+      "name": "defect-pre-492-loop",
+      "mirrors": "kv_segment_controller.h:316-327. Repeat the PSI shrink like a reserve deficit.",
+      "replace": [
+        {
+          "from": "mode == \"deficit\" and again",
+          "to": "(mode == \"deficit\" and again) or mode == \"psi\""
+        }
+      ],
+      "expect": {
+        "violates": "psiPolicy"
+      }
+    },
+    {
+      "name": "mutant-full",
+      "mirrors": "kv_spill_io.h:80. Require full above 10.",
+      "replace": [
+        {
+          "from": "r.full >= 10",
+          "to": "r.full > 10"
+        }
+      ],
+      "expect": {
+        "violates": "signalDecision"
+      }
+    },
+    {
+      "name": "mutant-some",
+      "mirrors": "kv_spill_io.h:83. Require some above 10.",
+      "replace": [
+        {
+          "from": "r.some >= 10",
+          "to": "r.some > 10"
+        }
+      ],
+      "expect": {
+        "violates": "signalDecision"
+      }
+    },
+    {
+      "name": "mutant-gpu",
+      "mirrors": "kv_spill_io.h:93. Use only host memory.",
+      "replace": [
+        {
+          "from": "smaller(available(r), r.gpuFree)",
+          "to": "available(r)"
+        }
+      ],
+      "expect": {
+        "violates": "signalDecision"
+      }
+    },
+    {
+      "name": "mutant-edge",
+      "mirrors": "kv_spill_io.h:98. Include the four-segment boundary.",
+      "replace": [
+        {
+          "from": "room < RESERVE + 4",
+          "to": "room <= RESERVE + 4"
+        }
+      ],
+      "expect": {
+        "violates": "signalDecision"
+      }
+    },
+    {
+      "name": "mutant-no-host",
+      "mirrors": "kv_spill_io.h:86. Trust an invalid host reading.",
+      "replace": [
+        {
+          "from": "not(r.valid) or r.stale",
+          "to": "r.stale"
+        }
+      ],
+      "expect": {
+        "violates": "signalDecision"
+      }
+    },
+    {
+      "name": "mutant-stale",
+      "mirrors": "kv_spill_io.h:86. Trust stale counters.",
+      "replace": [
+        {
+          "from": "or r.stale or",
+          "to": "or"
+        }
+      ],
+      "expect": {
+        "violates": "signalDecision"
+      }
+    },
+    {
+      "name": "mutant-reserve",
+      "mirrors": "kv_spill_io.h:72. Treat equality as a deficit.",
+      "replace": [
+        {
+          "from": "available(r) < RESERVE",
+          "to": "available(r) <= RESERVE"
+        }
+      ],
+      "expect": {
+        "violates": "signalDecision"
+      }
+    },
+    {
+      "name": "mutant-cma",
+      "mirrors": "meminfo.h:56. Count CMA as available.",
+      "replace": [
+        {
+          "from": "r.avail - r.cma",
+          "to": "r.avail"
+        }
+      ],
+      "expect": {
+        "violates": "signalDecision"
+      }
+    },
+    {
+      "name": "mutant-cooldown",
+      "mirrors": "kv_segment_controller.h:323, qwen4_kv_pool.h:1326. Ignore the cooldown.",
+      "replace": [
+        {
+          "from": "p.psiAge >= COOLDOWN",
+          "to": "p.psiAge >= 0"
+        }
+      ],
+      "expect": {
+        "violates": "psiPolicy"
+      }
+    },
+    {
+      "name": "mutant-pressure-bit",
+      "mirrors": "kv_segment_controller.h:281, qwen4_kv_pool.h:1282. Forget the cause.",
+      "replace": [
+        {
+          "from": "arm: reason == \"pressure\"",
+          "to": "arm: false"
+        }
+      ],
+      "expect": {
+        "violates": "pressureOrigin"
+      }
+    },
+    {
+      "name": "mutant-manual-arms",
+      "mirrors": "kv_segment_controller.h:281, qwen4_kv_pool.h:1282. Arm every retirement.",
+      "replace": [
+        {
+          "from": "arm: reason == \"pressure\"",
+          "to": "arm: true"
+        }
+      ],
+      "expect": {
+        "violates": "freeStartsClock"
+      }
+    },
+    {
+      "name": "mutant-no-stamp",
+      "mirrors": "kv_segment_controller.h:263, qwen4_kv_pool.h:1217. Skip the pressure timestamp.",
+      "replace": [
+        {
+          "from": "if (p.arm) 0 else p.psiAge",
+          "to": "p.psiAge"
+        }
+      ],
+      "expect": {
+        "violates": "freeStartsClock"
+      }
+    },
+    {
+      "name": "mutant-stop-after-one",
+      "mirrors": "kv_segment_controller.h:318, qwen4_kv_pool.h:1321. Stop despite a second deficit.",
+      "replace": [
+        {
+          "from": "mode == \"deficit\" and again",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "deficitPolicy"
+      }
+    },
+    {
+      "name": "mutant-no-reprobe",
+      "mirrors": "kv_segment_controller.h:318, qwen4_kv_pool.h:1321. Ignore recovery.",
+      "replace": [
+        {
+          "from": "mode == \"deficit\" and again",
+          "to": "mode == \"deficit\""
+        }
+      ],
+      "expect": {
+        "violates": "deficitPolicy"
+      }
+    },
+    {
+      "name": "mutant-idle-blocked",
+      "mirrors": "kv_segment_controller.h:328, qwen4_kv_pool.h:1332. Block idle during cooldown.",
+      "replace": [
+        {
+          "from": "IDLE > 0 and p.idleAge >= IDLE",
+          "to": "IDLE > 0 and p.idleAge >= IDLE and p.psiAge >= COOLDOWN"
+        }
+      ],
+      "expect": {
+        "violates": "idlePolicy"
+      }
+    },
+    {
+      "name": "mutant-idle-early",
+      "mirrors": "kv_segment_controller.h:328, qwen4_kv_pool.h:1332. Ignore the idle delay.",
+      "replace": [
+        {
+          "from": "p.idleAge >= IDLE",
+          "to": "p.idleAge >= 0"
+        }
+      ],
+      "expect": {
+        "violates": "idlePolicy"
+      }
+    },
+    {
+      "name": "mutant-idle-once",
+      "mirrors": "kv_page_pool.h:115. Keep the second idle segment.",
+      "replace": [
+        {
+          "from": "mode == \"idle\" and COLD_LIMIT > 0",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "idlePolicy"
+      }
+    },
+    {
+      "name": "mutant-idle-cold",
+      "mirrors": "kv_page_pool_segments.h:11. Retire a fresh cold page.",
+      "replace": [
+        {
+          "from": "within(p) and lastPage(p) != COLD",
+          "to": "within(p)"
+        }
+      ],
+      "expect": {
+        "violates": "idlePolicy"
+      }
+    },
+    {
+      "name": "mutant-expire-early",
+      "mirrors": "kv_page_pool_segments.h:26. Expire before the age limit.",
+      "replace": [
+        {
+          "from": "p.coldAge >= COLD_LIMIT",
+          "to": "p.coldAge >= 0"
+        }
+      ],
+      "expect": {
+        "violates": "coldExpiry"
+      }
+    },
+    {
+      "name": "mutant-release-target",
+      "mirrors": "kv_pool_release.h:28. Ignore the requested target.",
+      "replace": [
+        {
+          "from": "larger(target, MIN_SEGMENTS)",
+          "to": "MIN_SEGMENTS"
+        }
+      ],
+      "expect": {
+        "violates": "releaseTarget"
+      }
+    },
+    {
+      "name": "mutant-floor",
+      "base": "floor-two",
+      "mirrors": "kv_page_pool_segments.h:35. Permit pressure at the floor.",
+      "replace": [
+        {
+          "from": "n(p) > MIN_SEGMENTS and live(p).size()",
+          "to": "n(p) >= MIN_SEGMENTS and live(p).size()"
+        }
+      ],
+      "expect": {
+        "violates": "floorKept"
+      }
+    },
+    {
+      "name": "mutant-capacity",
+      "mirrors": "kv_page_pool_segments.h:41. Ignore active pages.",
+      "replace": [
+        {
+          "from": "live(p).size() + outside <= n(p) - 1",
+          "to": "outside <= n(p) - 1"
+        }
+      ],
+      "expect": {
+        "violates": "activeKept"
+      }
+    },
+    {
+      "name": "mutant-free-pinned",
+      "mirrors": "kv_segment_controller.h:255, qwen4_kv_pool.h:1203. Free before the tail spill completes.",
+      "replace": [
+        {
+          "from": "p.pending == \"none\" or lastPage(p) != FREE",
+          "to": "p.pending == \"none\""
+        }
+      ],
+      "expect": {
+        "violates": "spillPinned"
+      }
+    },
+    {
+      "name": "reach-delayed-block",
+      "why": "Free a pressure tail after a spill. Block a second PSI shrink on the next tick.",
+      "expect": {
+        "violates": "witnessBlocked"
+      }
+    }
+  ],
+  "traces": {
+    "check": "joint",
+    "out": "traces.itf.jsonl.gz",
+    "n": 180,
+    "steps": 45,
+    "seed": "0x492",
+    "witnesses": [
+      "witnessPending",
+      "witnessDelayed",
+      "witnessBlocked",
+      "witnessIdle",
+      "witnessMove",
+      "witnessTwo",
+      "witnessExpired"
+    ]
+  }
+}
