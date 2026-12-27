@@ -8,7 +8,7 @@ from statistics import median
 from tools.qualification.checks import parity, prime
 from tools.qualification.meter import Meter
 from tools.qualification.runtime import CLIFF, EXACT, GUARD, PERF
-from tools.qualification.wire import require
+from tools.qualification.wire import WIRE_ERRORS, require
 from tools.release_perf_canary import decode_evidence
 
 BOUNDARIES = (2047, 2048, 2049, 4095, 4096, 4097)
@@ -107,7 +107,11 @@ def aggregate(rows):
 def packed(client, batch, spec):
     rows = [dict(start=r["start"], draft_n=r["timing"].get("draft_n", 0),
                  draft_rounds=r["timing"].get("draft_rounds", 0)) for r in batch]
-    return decode_evidence(client, rows, spec)
+    try:
+        return decode_evidence(client, rows, spec)
+    except WIRE_ERRORS as exc:
+        # Preserve the ID oracle and rates even when trace evidence is incomplete.
+        return {"error": str(exc)}
 
 
 def decode(run, width, spec, reference):
@@ -123,12 +127,12 @@ def decode(run, width, spec, reference):
         rates.append(rate)
         seconds.append(overlap)
         proof = packed(run.client, batch, 0 if fallback or serial else spec)
-        proofs.append({"serial_slots": width} if serial else proof)
+        proofs.append({"serial_slots": width} if serial and "error" not in proof else proof)
     suffix = "spec_request_ar" if fallback else "spec" if spec else "plain"
     label = f"decode.c{width}.{suffix}"
     record(run, label, rows, sensors, decode_tok_s=median(rates), overlap_s=min(seconds),
-           scheduler_width=width, packed_width=1 if serial else width,
            lane_tok_s=median(r["decode_tok_s"] for r in rows))
+    run.row["samples"][label]["ids_match"] = all(r["ids"] == reference["ids"] for r in rows)
     if serial:
         for key in run.selected(EXACT, PERF):
             run.note(key, f"Muse verifies exact drafts serially at C={width}.")
@@ -145,6 +149,10 @@ def decode(run, width, spec, reference):
             drafts(row, 0)
     for row in rows:
         parity(row, reference)
+    for proof in proofs:
+        require("error" not in proof, proof.get("error"))
+    run.metrics[label + ".scheduler_width"] = width
+    run.metrics[label + ".packed_width"] = 1 if serial else width
     return rows
 
 
@@ -193,10 +201,12 @@ def exact_matrix(run):
                 batch = wave(run, width, spec, 0)
                 proof = packed(run.client, batch, spec)
                 run.row["samples"][f"exact.c{width}.spec{spec}"] = dict(
-                    proof=proof, token_hashes=[r["token_digest"] for r in batch])
+                    proof=proof, token_hashes=[r["token_digest"] for r in batch],
+                    ids_match=all(r["ids"] == reference["ids"] for r in batch))
                 for row in batch:
-                    drafts(row, spec)
                     parity(row, reference)
+                    drafts(row, spec)
+                require("error" not in proof, proof.get("error"))
 
 
 def matrix(run):

@@ -456,6 +456,9 @@ class FamilyQualification(unittest.TestCase):
         row = self.exercise("concurrency_exact", "serial")
         self.assertEqual(row["verdict"], "FAIL")
         self.assertIn("full-width", str(row["batteries"]))
+        self.assertIn("decode.c8.spec.decode_tok_s", row["metrics"])
+        self.assertTrue(row["samples"]["decode.c8.spec"]["ids_match"])
+        self.assertNotIn("decode.c8.spec.packed_width", row["metrics"])
 
     def test_synthetic_only_requires_a_build(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -479,6 +482,7 @@ class FamilyQualification(unittest.TestCase):
         with patch.dict(os.environ, QUAL_FAULT="4"):
             self.suite.exercise(run)
         self.assertIn("C=4", str(row["batteries"]["concurrency_exact"]["errors"]))
+        self.assertFalse(row["samples"]["exact.c4.spec5"]["ids_match"])
         phases = {r["phase"]: r for r in row["servers"]}
         self.assertTrue(phases["exact"]["exact"])
         self.assertFalse(phases["native"]["exact"])
