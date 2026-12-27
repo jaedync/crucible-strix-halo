@@ -121,6 +121,19 @@ fn an_engine_error_after_a_second_open_shows_the_id_of_the_request() {
     assert_eq!(logged_id(&s, "crucible_engine_error "), Some(1));
 }
 
+/// Only a resume after a pause hides the cache counts of the engine. A second open has one lease, as a first open has.
+#[test]
+fn a_second_open_is_not_a_resume() {
+    let opened = r#"[{"event": "opened", "request_id": 2, "slot_generation": 1, "slot_context": 128,
+        "cached_tokens": 2}, {"event": "batch_end", "op": "open"}]"#;
+    let (mut s, job) = opened_again(opened);
+    assert_eq!(int_of(job.turn_get("opened_cached").as_ref()), Some(2));
+    s.batch.command(crate::dict! {"op" => "prefill", "request_id" => 2i64}, Some(1)).expect("prefill");
+    let events: Vec<Value> = std::iter::from_fn(|| job.events.get_nowait()).collect();
+    let done = events.last().filter(|event| event.get("event").and_then(Value::as_str) == Some("done")).expect("done");
+    assert!(done.get("cache_class_unknown").is_none(), "{done:?}");
+}
+
 /// A held request answers its thinking cap. The engine refuses the append of its continuation.
 #[test]
 fn a_refused_append_shows_the_id_of_the_request() {
@@ -158,6 +171,19 @@ fn a_failed_step_shows_the_ids_of_its_requests() {
     let line = lines.iter().find_map(|line| line.strip_prefix("crucible_engine_error ")).map(v).expect("an error line");
     let ids = line.get("request_id").and_then(Value::as_list).expect("the IDs of the command");
     assert_eq!(ids.iter().map(|id| int_of(Some(id))).collect::<Vec<_>>(), [Some(1), Some(3)]);
+}
+
+/// A further choice has no reservation. Each open gives it a new engine ID, and its log lines keep the first one.
+#[test]
+fn a_job_without_a_reservation_keeps_its_first_id_when_it_opens_again() {
+    let scratch = Scratch::new();
+    let log = scratch.file("commands");
+    let env = [("FAKE_COMMAND_LOG", log.as_str()), ("FAKE_PENDING_TOKEN", "7"), ("FAKE_PENDING_OPENS", "2")];
+    let server = start(fake_options(&env));
+    let own = server.submit_job(&[7], &request(3), &SubmitOptions::new()).expect("submit");
+    assert_eq!(collect(&own), [8, 9, 10]);
+    assert_eq!(opened(&scratch), [Some(1), Some(2), Some(3)]);
+    assert_eq!(turn_id(&own), Some(1));
 }
 
 #[test]

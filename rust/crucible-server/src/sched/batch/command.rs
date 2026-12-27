@@ -413,7 +413,7 @@ impl Batch {
         if opens_again {
             let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
             let resumed = self.resuming_job.take();
-            self.compile_pending(entry, resumed)?;
+            self.compile_pending(id, entry, resumed)?;
             self.sync_count();
             return Ok((start, end));
         }
