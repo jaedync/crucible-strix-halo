@@ -5,7 +5,9 @@
 #include "geometry.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -91,5 +93,63 @@ struct MuseGlimmerCpuState {
     return const_cast<MuseGlimmerCpuState*>(this)->ValRow(layer, p);
   }
 };
+
+// Keep patches in window order through the tower. Full attention uses the same permutation
+// of queries, keys and values. The final shuffle therefore also undoes the window permutation.
+struct VisionPatch {
+  int raster, begin, end;
+  int position[4];
+  float weight[4];
+};
+
+inline VisionPatch MakeVisionPatch(const VisionGrid& grid, int side, int raster, int begin, int end) {
+  VisionPatch p{raster, begin, end, {}, {}};
+  // HF interpolates grid_thw[:, [0,2,1]] and flattens it, including on rectangular inputs.
+  const float y = (float(raster / grid.rows) + 0.5f) * side / grid.cols - 0.5f;
+  const float x = (float(raster % grid.rows) + 0.5f) * side / grid.rows - 0.5f;
+  const int top = int(std::floor(y)), left = int(std::floor(x));
+  for (int i = 0; i < 4; ++i) {
+    const int r = top + i / 2, c = left + i % 2;
+    if (r < 0 || r >= side || c < 0 || c >= side) continue;  // zero padding, not edge replication
+    p.position[i] = r * side + c;
+    p.weight[i] = (i / 2 ? y - top : 1 - (y - top)) * (i % 2 ? x - left : 1 - (x - left));
+  }
+  return p;
+}
+
+inline std::vector<VisionPatch> VisionWindows(const VisionGrid& grid, const VisionGeometry& v) {
+  std::vector<VisionPatch> patches;
+  patches.reserve(grid.patches);
+  for (int y = 0; y < grid.rows; y += v.side) {
+    for (int x = 0; x < grid.cols; x += v.side) {
+      const int h = std::min(v.side, grid.rows - y), w = std::min(v.side, grid.cols - x);
+      const int start = int(patches.size());
+      for (int j = 0; j < h * w; ++j) {
+        const int raster = (y + j / w) * grid.cols + x + j % w;
+        patches.push_back(MakeVisionPatch(grid, v.side, raster, start, start + h * w));
+      }
+    }
+  }
+  return patches;
+}
+
+struct VisionSpan {
+  size_t offset;  // Relative to this prefill chunk, after the normal token lookup.
+  std::span<const float> rows;
+};
+
+inline void CheckVisionSpans(std::span<const VisionSpan> images, std::span<const int> ids, int hidden) {
+  size_t end = 0;
+  const auto& v = hidden == kTinyVision.text ? kTinyVision : kMuseVision;
+  for (const auto& image : images) {
+    const size_t n = image.rows.size() / v.text;
+    if (hidden != v.text || image.offset < end || image.offset > ids.size() || n == 0 || n > ids.size() - image.offset ||
+        image.rows.size() % v.text) throw std::invalid_argument("muse_glimmer: invalid image span");
+    end = image.offset + n;
+    for (int id : ids.subspan(image.offset, n)) {
+      if (id != v.image_id) throw std::invalid_argument("muse_glimmer: expected an image placeholder");
+    }
+  }
+}
 
 }  // namespace crucible::muse_glimmer

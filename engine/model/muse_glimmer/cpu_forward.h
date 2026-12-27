@@ -145,7 +145,8 @@ inline void ProjectLmHeadRawCpu(const HostModelWeights& w, const float* hidden_r
 inline std::vector<float> ForwardTokensCpu(const HostModelWeights& w, std::span<const int> tokens,
                                            MuseGlimmerCpuState& st, bool all_rows = false, bool bf16_act = false,
                                            const CpuTapCapture* taps = nullptr,
-                                           const crucible::dflash::TreePaths* tree = nullptr) {
+                                           const crucible::dflash::TreePaths* tree = nullptr,
+                                           std::span<const VisionSpan> images = {}) {
   const auto& g = w.geom;
   if (!g.IsValid() || !(st.geom == g)) throw std::invalid_argument("muse_glimmer: state geometry mismatch");
   const int R = int(tokens.size());
@@ -179,6 +180,12 @@ inline std::vector<float> ForwardTokensCpu(const HostModelWeights& w, std::span<
   std::vector<float> residual(size_t(R) * size_t(D));
   for (int r = 0; r < R; ++r) {
     EmbedTokenTargetCpu(w, tokens[size_t(r)], residual.data() + size_t(r) * size_t(D), bf16_act);
+  }
+
+  // HF scatters perception_emb_norm outputs AFTER embed_norm. The drafter still uses the raw table.
+  CheckVisionSpans(images, tokens, D);
+  for (const auto& image : images) {
+    std::copy(image.rows.begin(), image.rows.end(), residual.begin() + image.offset * D);
   }
 
   std::vector<float> h(static_cast<size_t>(D)), q_row(static_cast<size_t>(Q)), gate_row(static_cast<size_t>(Q)),
@@ -340,6 +347,158 @@ inline std::vector<float> ForwardTokensCpu(const HostModelWeights& w, std::span<
     }
   }
   return logits;
+}
+
+namespace cpu_ops {
+
+using Rows = std::vector<float>;
+
+inline Rows VisionLinear(const HostLinear& matrix, const Rows& x, const Rows& bias = {}, bool gelu = false) {
+  const size_t n = x.size() / matrix.in_dim;
+  Rows out(n * matrix.out_dim);
+  for (size_t r = 0; r < n; ++r) {
+    float* row = out.data() + r * matrix.out_dim;
+    LinearRow(matrix, x.data() + r * matrix.in_dim, row);
+    for (int j = 0; j < matrix.out_dim; ++j) {
+      if (!bias.empty()) row[j] += bias[j];
+      if (gelu) row[j] *= 0.5f * (1.0f + std::erf(row[j] / std::sqrt(2.0f)));
+    }
+  }
+  return out;
+}
+
+inline Rows VisionNorm(const Rows& x, const HostVisionWeights::Norm& norm) {
+  const size_t d = norm.weight.size();
+  Rows out(x.size());
+  for (size_t i = 0; i < x.size(); i += d) {
+    float mean = 0, sum = 0;
+    for (size_t j = 0; j < d; ++j) mean += x[i + j];
+    mean /= float(d);
+    for (size_t j = 0; j < d; ++j) {
+      const float diff = x[i + j] - mean;
+      sum += diff * diff;
+    }
+    const float inv = 1.0f / std::sqrt(sum / float(d) + VisionGeometry::eps);
+    for (size_t j = 0; j < d; ++j) out[i + j] = (x[i + j] - mean) * inv * norm.weight[j] + norm.bias[j];
+  }
+  return out;
+}
+
+inline Rows VisionInput(const HostVisionWeights& w, const VisionGrid& grid, std::span<const uint8_t> rgb,
+                        const std::vector<VisionPatch>& order) {
+  const auto& v = w.geom;
+  const int p = v.patch;
+  Rows patch(v.patch_dim), out(size_t(grid.patches) * v.hidden);
+  for (int i = 0; i < grid.patches; ++i) {
+    const auto& info = order[i];
+    const int base = (info.raster / grid.cols * grid.cols * p + info.raster % grid.cols) * p;
+    for (int j = 0; j < v.patch_dim / 2; ++j) {
+      const int pixel = base + (j / p % p) * grid.cols * p + j % p;
+      const float value = float(rgb[3 * pixel + j / (p * p)]) * (1.0f / 255.0f);
+      patch[j] = patch[j + v.patch_dim / 2] = (value - 0.5f) * 2.0f;
+    }
+    float* row = out.data() + size_t(i) * v.hidden;
+    LinearRow(w.patch, patch.data(), row);
+    for (int j = 0; j < v.hidden; ++j) {
+      float pos = 0;
+      for (int t = 0; t < 4; ++t) pos += info.weight[t] * w.positions[info.position[t] * v.hidden + j];
+      row[j] += pos;
+    }
+  }
+  return VisionNorm(out, w.pre);
+}
+
+inline void VisionRotate(Rows& x, const VisionGeometry& v, const VisionGrid& grid,
+                         const std::vector<VisionPatch>& order) {
+  const int dim = v.HeadDim();
+  for (int r = 0; r < grid.patches; ++r) {
+    const int raster = order[r].raster;
+    for (int i = 0; i < dim / 2; ++i) {
+      const int pos = 1 + (i < dim / 4 ? raster % grid.cols : raster / grid.cols);
+      const float angle = float(pos) / std::pow(v.theta, float(i % (dim / 4)) / (dim / 4));
+      const float c = std::cos(angle), s = std::sin(angle);
+      for (int h = 0; h < v.q_heads; ++h) {
+        float* pair = x.data() + r * v.hidden + h * dim + i;
+        const float a = *pair, b = pair[dim / 2];
+        *pair = c * a - s * b;
+        pair[dim / 2] = c * b + s * a;
+      }
+    }
+  }
+}
+
+inline Rows VisionAttention(const VisionGeometry& v, const std::vector<VisionPatch>& order, bool full,
+                            const Rows& q, const Rows& k, const Rows& values) {
+  const int dim = v.HeadDim();
+  const float scale = 1.0f / std::sqrt(float(dim));
+  Rows out(q.size()), scores(order.size());
+  for (int i = 0; i < int(order.size()) * v.q_heads; ++i) {
+    const auto& window = order[i / v.q_heads];
+    const int start = full ? 0 : window.begin, end = full ? int(order.size()) : window.end;
+    const int col = i % v.q_heads * dim;
+    float peak = -std::numeric_limits<float>::infinity();
+    for (int j = start; j < end; ++j) {
+      float dot = 0;
+      for (int t = 0; t < dim; ++t) dot += q[i * dim + t] * k[j * v.hidden + col + t];
+      scores[j] = dot * scale;
+      peak = std::max(peak, scores[j]);
+    }
+    float sum = 0;
+    for (int j = start; j < end; ++j) {
+      scores[j] = std::exp(scores[j] - peak);
+      sum += scores[j];
+    }
+    for (int j = start; j < end; ++j) {
+      const float prob = scores[j] / sum;
+      for (int t = 0; t < dim; ++t) out[i * dim + t] += prob * values[j * v.hidden + col + t];
+    }
+  }
+  return out;
+}
+
+inline Rows VisionShuffle(const VisionGeometry& v, const VisionGrid& grid, const std::vector<VisionPatch>& order,
+                         const Rows& x) {
+  Rows out(x.size());
+  for (int i = 0; i < grid.patches; ++i) {
+    const int y = order[i].raster / grid.cols, col = order[i].raster % grid.cols;
+    const int token = (y / 2) * (grid.cols / 2) + col / 2;
+    const int offset = 4 * token * v.hidden + 2 * (y % 2) + col % 2;
+    for (int j = 0; j < v.hidden; ++j) out[offset + 4 * j] = x[i * v.hidden + j];
+  }
+  return out;
+}
+
+}  // namespace cpu_ops
+
+inline std::vector<float> EncodeVisionCpu(const HostVisionWeights& w, int height, int width,
+                                          std::span<const uint8_t> rgb) {
+  using namespace cpu_ops;
+  const auto& v = w.geom;
+  const VisionGrid grid(height, width);
+  if (rgb.size() != grid.Bytes()) throw std::invalid_argument("muse_glimmer: invalid image byte count");
+  const auto order = VisionWindows(grid, v);
+  Rows x = VisionInput(w, grid, rgb, order);
+  for (int i = 0; i < v.layers; ++i) {
+    const auto& l = w.layers[i];
+    const Rows norm = VisionNorm(x, l.norm1);
+    Rows q = VisionLinear(l.q, norm, l.qb), k = VisionLinear(l.k, norm, l.kb);
+    VisionRotate(q, v, grid, order);
+    VisionRotate(k, v, grid, order);
+    const Rows attn = VisionAttention(v, order, v.Full(i), q, k, VisionLinear(l.v, norm, l.vb));
+    const Rows projected = VisionLinear(l.output, attn, l.ob);
+    for (size_t j = 0; j < x.size(); ++j) x[j] += projected[j];
+    const Rows up = VisionLinear(l.up, VisionNorm(x, l.norm2), l.ub, true);
+    const Rows down = VisionLinear(l.down, up, l.db);
+    for (size_t j = 0; j < x.size(); ++j) x[j] += down[j];
+  }
+  x = VisionShuffle(v, grid, order, VisionNorm(x, w.post));
+  x = VisionLinear(w.fc1, x, {}, true);
+  x = VisionLinear(w.fc2, x, {}, true);
+  x = VisionLinear(w.projection, x);
+  for (size_t row = 0; row < x.size(); row += v.text) {
+    WeightlessRmsNorm(x.data() + row, v.text, v.eps, x.data() + row, false);
+  }
+  return x;
 }
 
 }  // namespace crucible::muse_glimmer

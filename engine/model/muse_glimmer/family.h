@@ -263,4 +263,91 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigJson(const std::string& path) {
   return ParseMuseGlimmerConfigText(ReadConfigFileBounded(path), path);
 }
 
+namespace detail {
+
+inline void RequireVisionField(bool ok, const std::string& name) {
+  if (!ok) throw std::runtime_error("muse_glimmer: invalid or missing vision field: " + name);
+}
+
+template<class Reader>
+inline void ReadVisionObject(st::Scanner& s, std::initializer_list<const char*> required, Reader read) {
+  std::set<std::string> seen;
+  s.Expect('{');
+  while (!s.Peek('}')) {
+    auto name = s.Str();
+    RequireVisionField(seen.insert(name).second, name);
+    s.Expect(':');
+    read(name);
+    s.Separator('}');
+  }
+  s.Expect('}');
+  for (auto name : required) RequireVisionField(seen.contains(name), name);
+}
+
+inline void ReadVisionRope(st::Scanner& s) {
+  ReadVisionObject(s, {"rope_type", "rope_theta"}, [&](const std::string& key) {
+    if (key == "rope_type") {
+      // The original pack spells HF's axial RoPE implementation "default".
+      const auto type = s.Str();
+      RequireVisionField(type == "default" || type == "axial", key);
+    } else if (key == "rope_theta") RequireVisionField(s.Real() == VisionGeometry::theta, key);
+    else throw std::runtime_error("muse_glimmer: unsupported vision RoPE parameter " + key);
+  });
+}
+
+inline void ReadVisionTower(st::Scanner& s, const VisionGeometry& v) {
+  ReadVisionObject(s, {"model_type", "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
+                       "patch_size", "patch_temporal", "merge_size", "pos_emb_height", "pos_emb_width", "layer_types",
+                       "max_position_embeddings", "layer_norm_eps", "hidden_act", "use_ij_pos_encoding", "rope_parameters"},
+                   [&](const std::string& key) {
+    auto check = [&](int expected) { RequireVisionField(s.Int() == expected, key); };
+    if (key == "model_type") RequireVisionField(s.Str() == "muse_glimmer_vision", key);
+    else if (key == "hidden_size") check(v.hidden);
+    else if (key == "intermediate_size") check(v.intermediate);
+    else if (key == "num_hidden_layers") check(v.layers);
+    else if (key == "num_attention_heads") check(v.q_heads);
+    else if (key == "head_dim") check(v.HeadDim());
+    else if (key == "patch_size") check(v.patch);
+    else if (key == "patch_temporal") check(2);
+    else if (key == "merge_size") check(v.merge);
+    else if (key == "pos_emb_height" || key == "pos_emb_width") check(v.side);
+    else if (key == "max_position_embeddings") check(v.side * v.side);
+    else if (key == "layer_norm_eps") RequireVisionField(float(s.Real()) == v.eps, key);
+    else if (key == "hidden_act") RequireVisionField(s.Str() == "gelu", key);
+    else if (key == "use_ij_pos_encoding") RequireVisionField(ConfigBool(s), key);
+    else if (key == "rope_parameters") ReadVisionRope(s);
+    else if (key == "layer_types") {
+      s.Expect('[');
+      for (int i = 0; i < v.layers; ++i) {
+        if (i) s.Expect(',');
+        RequireVisionField(s.Str() == (v.Full(i) ? "full_attention" : "window_attention"), key);
+      }
+      s.Expect(']');
+    } else s.Skip();
+  });
+}
+
+}  // namespace detail
+
+// Parse separately so text-only loading never depends on the vision section.
+inline VisionGeometry ParseVisionConfig(const std::string& json, const MuseGlimmerGeometry& text) {
+  const auto v = text == kMuseGlimmerTiny ? kTinyVision : kMuseVision;
+  using detail::RequireVisionField;
+  RequireVisionField(text.hidden == v.text && text.vocab > v.image_id && text.rms_norm_eps == v.eps, "text_config");
+  st::Scanner s(json, "config.json", /*recover=*/true);
+  detail::ReadVisionObject(s, {"model_type", "vision_config", "image_token_id", "video_token_id", "projector_hidden_size",
+                               "out_hidden_size", "projector_hidden_act"}, [&](const std::string& key) {
+    if (key == "model_type") RequireVisionField(s.Str() == "muse_glimmer", key);
+    else if (key == "vision_config") detail::ReadVisionTower(s, v);
+    else if (key == "image_token_id") RequireVisionField(s.Int() == v.image_id, key);
+    else if (key == "video_token_id") RequireVisionField(s.Int() == v.video_id, key);
+    else if (key == "projector_hidden_size") RequireVisionField(s.Int() == v.projector, key);
+    else if (key == "out_hidden_size") RequireVisionField(s.Int() == v.hidden * 4, key);
+    else if (key == "projector_hidden_act") RequireVisionField(s.Str() == "gelu", key);
+    else s.Skip();
+  });
+  s.Finish();
+  return v;
+}
+
 }  // namespace crucible::muse_glimmer
