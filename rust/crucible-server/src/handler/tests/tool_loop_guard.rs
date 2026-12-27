@@ -316,10 +316,18 @@ fn equal_calls_in_a_row_are_no_loop() {
             let one = [open, &line(family).repeat(5), close].concat();
             assert!(one.len() * COUNT > MIN_SPAN + 512 && COUNT > MIN_CYCLES && one.len() * COUNT < LIMIT - 64);
             let turn = turn(&[family.thought, head, &one.repeat(COUNT), tail].concat(), "stop");
-            let run = send(family.name, CHAT, &body(CHAT, false, strict), defaults(), true, &[turn]);
+            let turns = [turn];
+            let run = send(family.name, CHAT, &body(CHAT, false, strict), defaults(), true, &turns);
             let note = format!("{} strict={strict} {:?}", family.name, run.trace.logs);
             assert!(run.records("crucible_tool_loop_guard").is_empty(), "{note}");
             assert_eq!((run.reply.calls.len(), run.reply.end.as_str()), (COUNT, "tool_calls"), "{note}");
+            if strict {
+                let request = messages_tools(&[("read", false)]);
+                let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
+                let run = send(family.name, MESSAGES_PATH, &request, opt, true, &turns);
+                assert_eq!((run.reply.calls.len(), run.reply.end.as_str()), (COUNT, "tool_use"), "{note}");
+                assert!(run.records("crucible_tool_loop_guard").is_empty(), "{note}");
+            }
         }
     }
 }
@@ -426,6 +434,188 @@ fn arguments_that_go_out_as_they_come_are_left_alone() {
             // --stream-tool-calls off holds the same call back.
             let run = send(false);
             assert_eq!((run.invalid(), run.job(0).1), (Some("tool_call_loop"), true), "{name} {path}");
+        }
+    }
+}
+
+fn messages_tools(tools: &[(&str, bool)]) -> Value {
+    let mut request = body(MESSAGES_PATH, true, true);
+    let Value::Dict(fields) = &mut request else { unreachable!() };
+    let Value::List(list) = fields.get_mut("tools").unwrap() else { unreachable!() };
+    let Value::Dict(read) = list.remove(0) else { unreachable!() };
+    for &(name, eager) in tools {
+        let mut tool = read.clone();
+        tool.insert("name".into(), Value::str(name));
+        tool.insert("eager_input_streaming".into(), Value::Bool(eager));
+        list.push(Value::Dict(tool));
+    }
+    request
+}
+
+#[test]
+fn messages_guards_buffered_input_in_a_live_stream() {
+    let family = family("qwen4");
+    let request = messages_tools(&[("read", false), ("write", true)]);
+    let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
+    let run = send(family.name, MESSAGES_PATH, &request, opt, true, &[looped(family, true)]);
+    assert_eq!(run.job(0), (family.thought.len() + family.open.len() + MIN_SPAN, true));
+    assert_eq!(run.invalid(), Some("tool_call_loop"));
+    assert_eq!(run.reply.end, "max_tokens");
+    assert!(run.reply.calls.is_empty() && run.reply.fallback && run.reply.text.contains(LINE[1]));
+}
+
+#[test]
+fn messages_only_guards_the_buffered_tool_in_a_mixed_reply() {
+    let family = family("qwen4");
+    let request = messages_tools(&[("read", false), ("write", true)]);
+    let write = ["<tool_call>\n<function=write>\n", family.open[1]];
+    for (first, last, held) in [(family.open, &write[..], false), (&write[..], family.open, true)] {
+        let lines = LINE.repeat(LIMIT / LINE.len() + 1);
+        let pieces = [family.thought, first, &["a.py"], family.close, last, &lines].concat();
+        let opt = ServiceOptions { stream_tool_calls: true, tool_call_retry: true, ..defaults() };
+        let run = send(family.name, MESSAGES_PATH, &request, opt, true, &[turn(&pieces, "stop")]);
+        assert_eq!(run.seen.len(), 1);
+        assert_eq!(run.job(0).1, held);
+        assert_eq!(run.reply.end, "max_tokens");
+        assert_eq!(run.reply.calls[0], r#"{"path":"a.py"}"#);
+        assert_eq!(run.reply.calls.len(), if held { 1 } else { 2 });
+        assert!(run.reply.text.is_empty());
+        if held {
+            assert_eq!(run.invalid(), Some("tool_call_loop"));
+        } else {
+            assert_eq!(run.completion(), LIMIT as i64);
+            assert!(run.trace.events().len() > LIMIT / 2);
+            assert!(run.records("crucible_tool_loop_guard").is_empty());
+        }
+    }
+}
+
+#[test]
+fn messages_retries_a_buffered_loop_once_without_exposing_the_failed_call() {
+    let request = messages_tools(&[("read", false)]);
+    for name in ["checkpoint", "qwen4", "glm5next", "deepseekv41"] {
+        let family = family(name);
+        for (second, rescued) in [(whole(family, false, 1), true), (looped(family, false), false)] {
+            let opt = ServiceOptions { stream_tool_calls: true, tool_call_retry: true, ..defaults() };
+            let turns = [looped(family, true), second];
+            let run = send(name, MESSAGES_PATH, &request, opt, true, &turns);
+            assert_eq!(run.seen.len(), 2, "{name}");
+            assert!(run.seen[1].alone && run.job(0).1);
+            assert_eq!(run.seen[1].text, format!("{PROMPT}{}", family.thought.concat()));
+            assert_eq!(run.job(1).1, !rescued);
+            assert_eq!(run.records("crucible_tool_call_retry").len(), 1);
+            let events = run.trace.events();
+            let deltas = events.iter().filter_map(|e| e.get("delta")?.get("partial_json")).count();
+            if rescued {
+                assert_eq!((run.reply.calls.len(), deltas, run.reply.end.as_str()), (1, 1, "tool_use"), "{name}");
+                let args = json(&run.reply.calls[0]);
+                assert_eq!(args.get("path").and_then(Value::as_str), Some(LINE.concat().as_str()));
+                assert!(!run.reply.fallback && run.reply.text.is_empty());
+            } else {
+                assert_eq!((run.reply.calls.len(), deltas, run.reply.end.as_str()), (0, 0, "max_tokens"), "{name}");
+                assert_eq!(run.invalid(), Some("tool_call_loop"));
+                assert!(run.reply.fallback && run.reply.text.contains(LINE[1]));
+            }
+        }
+    }
+}
+
+#[test]
+fn buffered_stop_prefix_keeps_unsent_calls_as_fallback_text() {
+    for (name, cut) in [("qwen4", "</tool_call>\n<tool_call>"), ("hy4", "</tool_call:opensource>")] {
+        let family = family(name);
+        let mut request = messages_tools(&[("read", false)]);
+        let Value::Dict(fields) = &mut request else { unreachable!() };
+        fields.insert("stop_sequences".into(), Value::List(vec![Value::str(format!("{cut}\n"))]));
+        let close = family.close.concat();
+        let tail = &close[..close.find("</tool_call").unwrap()];
+        let pieces = [family.thought, family.open, &["a.py", tail, cut]].concat();
+        let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
+        let run = send(name, MESSAGES_PATH, &request, opt, true, &[turn(&pieces, "length")]);
+        assert_eq!(run.reply.end, "max_tokens", "{name}");
+        assert!(run.reply.fallback && run.reply.calls.is_empty(), "{name}");
+        assert_eq!(run.reply.text, pieces[family.thought.len()..].concat(), "{name}");
+    }
+}
+
+/// A second validation of each held value exhausts the stream budget before the eager call.
+#[test]
+fn buffered_values_leave_the_next_eager_call_live() {
+    let family = family("qwen4");
+    let mut request = messages_tools(&[("read", false), ("write", true)]);
+    let Value::Dict(fields) = &mut request else { unreachable!() };
+    let Some(Value::List(list)) = fields.get_mut("tools") else { unreachable!() };
+    let Value::Dict(tool) = &mut list[0] else { unreachable!() };
+    let mut properties = Dict::new();
+    let mut required = vec![];
+    let mut call = family.open[0].to_owned();
+    for i in 0..100 {
+        let key = format!("arg{i}");
+        call += &format!("<parameter={key}>\nx\n</parameter>\n");
+        properties.insert(key.clone(), Value::Dict(dict! {"type" => "string"}));
+        required.push(Value::str(key));
+    }
+    call += "</function>\n</tool_call>\n";
+    let schema = dict! {"type" => "object", "properties" => properties, "required" => required,
+    "additionalProperties" => false};
+    tool.insert("input_schema".into(), Value::Dict(schema));
+    let write = ["<tool_call>\n<function=write>\n", family.open[1]];
+    let lines = LINE.repeat(MIN_SPAN.div_ceil(LINE.len()));
+    let short = [write.concat(), "x".to_owned(), family.close.concat()].concat();
+    // The larger reply leaves too little budget to look up each eager string type twice.
+    for (held, live) in [(33, 0), (46, 40)] {
+        let reads = vec![call.as_str(); held];
+        let writes = vec![short.as_str(); live];
+        let pieces = [family.thought, &reads, &writes, &write, &lines, family.close].concat();
+        let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
+        let run = send(family.name, MESSAGES_PATH, &request, opt, true, &[turn(&pieces, "stop")]);
+        assert_eq!(run.reply.calls.len(), held + live + 1, "{:?}", run.invalid());
+        assert_eq!(run.reply.end, "tool_use");
+        assert!(run.trace.events().len() > MIN_SPAN);
+    }
+}
+
+#[test]
+fn messages_with_guard_off_runs_a_buffered_loop_to_the_limit() {
+    let request = messages_tools(&[("read", false)]);
+    let opt = ServiceOptions { stream_tool_calls: true, tool_loop_guard: false, ..defaults() };
+    let run = send("qwen4", MESSAGES_PATH, &request, opt, true, &[looped(family("qwen4"), true)]);
+    assert_eq!(run.job(0), (LIMIT + 1, false));
+    assert_eq!(run.invalid(), Some("incomplete_call"));
+    assert!(run.records("crucible_tool_loop_guard").is_empty());
+}
+
+proptest::proptest! {
+    /// Calls can share a token or span many tokens. Each buffered call has one complete JSON delta.
+    #[test]
+    fn messages_preserves_mixed_calls_across_token_splits(
+        eager in proptest::collection::vec(proptest::bool::ANY, 1..9), width in 1usize..220,
+    ) {
+        let family = family("qwen4");
+        let request = messages_tools(&[("read", false), ("write", true)]);
+        let mut text = String::new();
+        let mut expected = vec![];
+        for (i, &live) in eager.iter().enumerate() {
+            let name = if live { "write" } else { "read" };
+            text += &format!("<tool_call>\n<function={name}>\n<parameter=path>\n{i}.py{}", family.close.concat());
+            expected.push(format!(r#"{{"path":"{i}.py"}}"#));
+        }
+        let chunks: Vec<_> = text.as_bytes().chunks(width).map(|piece| std::str::from_utf8(piece).unwrap()).collect();
+        let turns = [turn(&[family.thought, &chunks].concat(), "stop")];
+        let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
+        let run = send(family.name, MESSAGES_PATH, &request, opt, true, &turns);
+        proptest::prop_assert_eq!(run.reply.calls, expected);
+        let mut counts = vec![];
+        for event in run.trace.events() {
+            if event.get("content_block").and_then(|b| b.get("name")).is_some() {
+                counts.push(0);
+            }
+            if event.get("delta").and_then(|d| d.get("partial_json")).is_some() {
+                *counts.last_mut().unwrap() += 1;
+            }
+        }
+        for (live, count) in eager.into_iter().zip(counts) {
+            proptest::prop_assert_eq!(count > 1, live);
         }
     }
 }

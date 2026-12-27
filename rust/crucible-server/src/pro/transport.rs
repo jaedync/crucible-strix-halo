@@ -56,6 +56,10 @@ struct Aggregate {
 }
 
 impl Sink for Aggregate {
+    fn delegate_input_buffering(&mut self) -> Option<&std::collections::HashSet<String>> {
+        self.adapter.as_mut()?.delegate_input_buffering()
+    }
+
     fn chunk(&mut self, wire: &mut Wire, body: &Dict, out: &OutView) -> Res<()> {
         let mut packet;
         let data = if body.contains_key("usage") {

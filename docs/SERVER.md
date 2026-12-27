@@ -967,6 +967,8 @@ no tool is strict. This call syntax needs no setting:
 
 The joined argument text of a valid call is byte-equal to the non-streamed `arguments`.
 Use `--stream-tool-calls off` to send all calls when the output ends.
+On `/v1/messages`, set `eager_input_streaming: false` on a tool to hold its `tool_use` block until the call closes.
+The server sends its input in one `input_json_delta`. Other tools can still stream their inputs.
 
 Without a grammar, the server also reads these call forms, which other models and quantized checkpoints write:
 
@@ -1136,17 +1138,19 @@ otherwise run to `max_tokens`.
 - It acts on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with and without `stream`. It covers each call
   that waits for its end: a reply without `stream`, `--stream-tool-calls off`, a call without a grammar, and a native
   JSON call. In a live stream with a grammar, it covers each argument that goes out when it closes: a list or an
-  object, and each GLM-5.3 and DeepSeek V4.1 argument.
+  object, and each GLM-5.3 and DeepSeek V4.1 argument. On `/v1/messages` it also covers calls to tools with
+  `eager_input_streaming: false`, even with `--stream-tool-calls on`.
 - It does not act on thinking, on answer text, or on a string argument that goes out as the model writes it. A
   DeepSeek V4.1 block that ordinary tokens spell is text until the reply ends, so the guard leaves it alone.
 - It triggers on an exact cycle of 1 to 256 tokens with 16 or more copies in a row. The copies must take 2,048 or more
   tokens. A cycle with fewer than 8 different tokens (zeros, padding, a tile map) needs 8,192 tokens. One different
   token starts the count again. So does a new call. An end tag of a call inside an argument can count as a new call.
 - A correct argument with that many equal lines ends too. Use `--tool-loop-guard off` for a client that writes such files.
-- When it triggers, the server cancels the engine job at once. The client gets the text of the call as content, with
-  `tool_call_fallback: true` and `tool_call_invalid: "tool_call_loop"`. The finish reason is `length` (`max_tokens` on
-  `/v1/messages`, `incomplete` on `/v1/responses`), because the call has no end. Valid calls before it stand. A `stop`
-  string in the text of a native call cuts that text, and the finish reason is then `stop`.
+- When the guard triggers, the server cancels the engine job at once. The fallback reports `tool_call_fallback: true`
+  and `tool_call_invalid: "tool_call_loop"`. The finish reason is `length` (`max_tokens` on `/v1/messages`,
+  `incomplete` on `/v1/responses`). A `stop` string in a native call cuts its text and changes the reason to `stop`.
+- The fallback normally returns the text of the call as content. If a stream with a grammar already sent a tool
+  header or arguments, the server omits the raw tool markup. Earlier valid calls stand.
 - With `--tool-call-retry`, the call gets the one retry under the rules above. The new job starts after the reasoning
   and has no token of the loop. If the retry loops or fails too, the client gets the first reply with `tool_call_loop`.
 - With `n` above 1, the guard ends only the choice that loops.

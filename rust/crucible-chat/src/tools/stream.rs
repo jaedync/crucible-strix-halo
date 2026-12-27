@@ -6,7 +6,7 @@ use super::frame::{
     START,
 };
 use super::output::{argument_value, parse_function, tool_calls_delta, Flavor, SentCall, ToolRequest, CHECKPOINT};
-use super::schema::{resolve, types, TypeSet, WorkBudget};
+use super::schema::{resolve, WorkBudget};
 use super::{dict_get, held_suffix, new_call_id, ToolError, ToolResult, EMPTY_DICT};
 use crate::pyjson;
 use crate::pystr;
@@ -37,7 +37,14 @@ enum State {
     CallEnd,
 }
 
+/// A buffered call must remain replaceable until it closes, including its ID and name.
+struct BufferedCalls {
+    names: HashSet<String>,
+    pending: bool,
+}
+
 pub struct ToolCallStream {
+    buffered: Option<Box<BufferedCalls>>,
     flavor: Flavor,
     request: Rc<ToolRequest>,
     definitions: Rc<Definitions>,
@@ -75,6 +82,7 @@ fn dumps_str(text: &str) -> String {
 impl ToolCallStream {
     pub fn new(flavor: Flavor, request: Rc<ToolRequest>, definitions: Rc<Definitions>, whole: bool) -> Self {
         ToolCallStream {
+            buffered: None,
             flavor,
             request,
             definitions,
@@ -98,6 +106,41 @@ impl ToolCallStream {
         }
     }
 
+    /// Set the tools that emit one complete call instead of live deltas.
+    pub fn buffer_tools(&mut self, names: &HashSet<String>) {
+        self.buffered = Some(Box::new(BufferedCalls { names: names.clone(), pending: false }));
+    }
+
+    fn buffering(&self) -> bool {
+        self.buffered.as_ref().is_some_and(|b| b.pending)
+    }
+
+    /// The final parse must reconcile only the calls that actually went out.
+    pub(super) fn sent_calls(&self) -> &[SentCall] {
+        &self.calls[..self.calls.len() - usize::from(self.buffering())]
+    }
+
+    /// One step can open or close a call. One token can contain several such steps.
+    fn buffer_step(&mut self, deltas: &mut Vec<Value>, before: usize, calls: usize) {
+        let Some(buffer) = &mut self.buffered else { return };
+        if self.calls.len() != calls {
+            buffer.pending = buffer.names.contains(&self.name);
+        }
+        if !buffer.pending {
+            return;
+        }
+        deltas.truncate(before);
+        let closed = match self.flavor {
+            Flavor::DeepseekV41 => !self.dsml.in_invoke,
+            _ => self.state == State::Between,
+        };
+        if closed {
+            buffer.pending = false;
+            let index = self.calls.len() - 1;
+            deltas.push(self.calls[index].delta(index));
+        }
+    }
+
     /// Deltas for the new part of text (everything from the first "<tool_call>").
     pub fn advance(&mut self, text: &str) -> ToolResult<Vec<Value>> {
         self.advance_marked(text, crate::deepseekv41::dsml::Markers::default())
@@ -113,6 +156,7 @@ impl ToolCallStream {
             return Ok(deltas);
         }
         loop {
+            let (before, calls) = (deltas.len(), self.calls.len());
             let step = match self.state {
                 // The Hy4 and Glm5Next streams have their own state steps; the flavor matches of the states below
                 // read them as Checkpoint only to stay exhaustive.
@@ -139,6 +183,9 @@ impl ToolCallStream {
                 State::Repeat => self.repeat(text),
                 State::CallEnd => self.call_end(text, &mut deltas),
             };
+            if self.buffered.is_some() && deltas.len() != before {
+                self.buffer_step(&mut deltas, before, calls);
+            }
             match step {
                 Ok(true) => continue,
                 Ok(false) => break,
@@ -202,16 +249,9 @@ impl ToolCallStream {
         self.keys.clear();
         self.spans.clear();
         let id = new_call_id();
-        self.calls.push(SentCall { id: id.clone(), name: name.to_string(), sent: String::new() });
-        let mut function = Dict::new();
-        function.insert("name".into(), Value::str(name));
-        function.insert("arguments".into(), Value::str(""));
-        let mut item = Dict::new();
-        item.insert("index".into(), Value::Int(self.calls.len() as i64 - 1));
-        item.insert("id".into(), Value::Str(id));
-        item.insert("type".into(), Value::str("function"));
-        item.insert("function".into(), Value::Dict(function));
-        deltas.push(tool_calls_delta(item));
+        let call = SentCall { id, name: name.to_string(), sent: String::new() };
+        deltas.push(call.delta(self.calls.len()));
+        self.calls.push(call);
         self.pos += rest.len() - stripped.len() + close + 1;
         self.state = State::Parameters;
         Ok(true)
@@ -301,20 +341,39 @@ impl ToolCallStream {
     }
 
     fn streams_as_string(&mut self, properties: &Value, schema: &Value, key: &str) -> ToolResult<bool> {
-        let Some(Value::Dict(property)) = properties.get(key) else { return Ok(false) };
+        // A held string uses the whole-value reader. Do not escape and discard a delta on every token.
+        if self.buffering() {
+            return Ok(false);
+        }
+        let Some(value @ Value::Dict(property)) = properties.get(key) else { return Ok(false) };
         if STRING_RULES.iter().any(|rule| property.contains_key(*rule)) {
             return Ok(false);
         }
-        let property = properties.get(key).expect("checked above");
-        Ok(types(property, schema, 0, &mut self.budget)? == TypeSet::STRING)
+        // Strict framing already checked this type. A second lookup also consumes schema work.
+        match self.raw {
+            Some(raw) => Ok(raw),
+            None => raw_string(value, schema, &mut self.budget),
+        }
+    }
+
+    /// Only a suffix can start a tag that crosses the next token boundary.
+    fn has_new_tag(&mut self, raw: &str, tag: &str) -> bool {
+        if let Some(offset) = raw[self.scan..].find(tag) {
+            self.scan += offset + tag.len();
+            return true;
+        }
+        let suffix = raw.len().saturating_sub(tag.len() - 1);
+        self.scan = self.scan.max(raw.floor_char_boundary(suffix));
+        false
     }
 
     /// Where the value ends, or None while open.
     fn value_end(&mut self, raw: &str) -> ToolResult<Option<usize>> {
         if let Some(raw_mode) = self.raw {
             // The value can close only at a "</parameter>": read it again only when a new one arrives.
-            let Some(tag) = raw[self.scan..].find(PARAMETER_CLOSE).map(|i| self.scan + i) else { return Ok(None) };
-            self.scan = tag + PARAMETER_CLOSE.len();
+            if !self.has_new_tag(raw, PARAMETER_CLOSE) {
+                return Ok(None);
+            }
             match value_close(raw, 0, raw_mode) {
                 Scan::At(close) => return Ok(Some(close)),
                 Scan::Open => return Ok(None),
@@ -402,6 +461,11 @@ impl ToolCallStream {
     fn value(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
         let raw = &text[self.value_start..];
         let Some(close) = self.value_end(raw)? else { return Ok(false) };
+        // The whole-call parse checks held values. Checking each twice can exhaust the budget for later tools.
+        if self.buffering() {
+            self.close_value(close);
+            return Ok(true);
+        }
         let definitions = self.definitions.clone();
         let schema = dict_get(&definitions[self.name.as_str()], "parameters", &EMPTY_DICT)?;
         let properties = Self::properties(&definitions, &self.name)?;
@@ -498,18 +562,10 @@ impl ToolCallStream {
                 }
                 self.check_policy(name)?;
                 let id = new_call_id();
-                let index = self.calls.len() as i64;
                 self.name = name.to_string();
-                self.calls.push(SentCall { id: id.clone(), name: name.to_string(), sent: String::new() });
-                let mut func = Dict::new();
-                func.insert("name".into(), Value::Str(name.to_string()));
-                func.insert("arguments".into(), Value::str(""));
-                let mut item = Dict::new();
-                item.insert("index".into(), Value::Int(index));
-                item.insert("id".into(), Value::Str(id));
-                item.insert("type".into(), Value::str("function"));
-                item.insert("function".into(), Value::Dict(func));
-                deltas.push(tool_calls_delta(item));
+                let call = SentCall { id, name: name.to_string(), sent: String::new() };
+                deltas.push(call.delta(self.calls.len()));
+                self.calls.push(call);
                 self.pos += rel;
                 self.state = State::CallEnd;
                 Ok(true)
