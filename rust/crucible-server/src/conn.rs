@@ -295,6 +295,7 @@ pub fn phrase(code: u16) -> &'static str {
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        499 => "Client Closed Request",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
@@ -448,7 +449,7 @@ pub fn access_line(
     const VERSIONS: [&str; 2] = ["HTTP/1.0", "HTTP/1.1"];
     let command = command.filter(|c| METHODS.contains(c)).unwrap_or("OTHER");
     let path = path.unwrap_or("").split('?').next().unwrap_or("");
-    let path = if crate::handler::LOGGED_PATHS.contains(&path) { path } else { "<other>" };
+    let path = crate::handler::logged_path(path);
     let version = version.filter(|v| VERSIONS.contains(v)).unwrap_or("OTHER");
     format!("{address} - - [{}] \"{command} {path} {version}\" {code} {size}\n", log_date())
 }

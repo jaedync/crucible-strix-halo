@@ -145,6 +145,66 @@ raw top list. Then the token's `logprob` is `null`.
 A completion prompt can also contain one list of token IDs.
 Batches are not supported.
 
+### List and cancel requests (`GET /v1/requests`, `POST /v1/requests/{id}/cancel`)
+
+A proxy can send a long request again while the first one still runs. Use these two routes to find a request and to stop it.
+Both routes apply the `Host` check and the API key rule of the other `/v1/*` routes (see [API key](#api-key)).
+They return HTTP 405 for another method and HTTP 400 for a query string.
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/requests
+curl -sS -X POST http://127.0.0.1:8000/v1/requests/12/cancel
+```
+
+`GET /v1/requests` returns the generation requests that the server accepted and did not finish, in the order of their IDs:
+
+```json
+{"object": "list", "data": [{"id": 12, "state": "decoding", "endpoint": "/v1/chat/completions", "streamed": true,
+  "choices": 1, "prompt_tokens": 8123, "prefill_done": 8123, "completion_tokens": 214, "age_ms": 9120,
+  "client_request_id": "gateway-7"}]}
+```
+
+- `id`: the request ID. The log lines of the request have it in `request_id`, and `GET /v1/crucible/kv-pool` shows it as `req-12`.
+  With `n` above 1, this is the ID of the first choice, and it stands for all choices. The other choices have their own IDs in
+  their `crucible_turn` lines. A tool-call retry and an answer that needs a new slot after a closed thought also have their own.
+- `state`: `queued`, `prefilling` or `decoding`. A queued request has no engine slot. A request that loses its slot during
+  its answer is `queued` until it gets a slot again.
+- `endpoint`: the route of the request. `streamed` tells if the client asked for a stream. `choices` is the value of `n`.
+- `prompt_tokens`: the length of the prompt. It is 0 until the server has the tokens of the prompt.
+- `prefill_done`: the prompt tokens that are ready. The serial worker (`--serial`) reports 0 until the first token.
+- `completion_tokens`: the tokens of all choices so far, without the tokens of a tool-call retry that still runs.
+- `age_ms`: the time since the server accepted the request.
+- `client_request_id`: the gateway's ID, when the request has a valid one (see `X-Client-Request-Id` below).
+
+The list holds counts and names only. It leaves out the text of prompts and replies, tool calls, headers, keys and file paths.
+The server keeps the list apart from the scheduler, so a slow engine pass does not delay the reply.
+
+`POST /v1/requests/{id}/cancel` stops a request in each state, with all its choices. It returns
+`{"id": 12, "status": "cancelled"}`. The cancel does the same as a client that disconnects:
+
+- A queued request leaves the queue. The engine never opens it.
+- During the prefill, the batch worker stops the request before the next prefill chunk. During the decode, it stops the request
+  after the current step. The serial worker (`--serial`) finishes the request internally before the next request starts.
+- The server writes one `crucible_cancel` line with `"reason": "api"`. The line of a client that disconnects has no `reason`.
+
+The server then ends the reply to the original caller and closes that connection. During a wait for the engine, this takes about
+0.25 seconds. A step that prepares the prompt (text or images) or a write to a slow caller ends first.
+
+- A caller without reply headers gets HTTP 499 with the error code `request_cancelled`.
+- An open stream gets the same error as an event. `/v1/chat/completions` and `/v1/completions` then send `data: [DONE]`.
+- The error format of `/v1/messages` has no code. Its message is `The request was cancelled.`
+
+The first cancel removes the request from the list. A later cancel returns HTTP 404 with the code `request_not_found`, as for an
+unknown or a finished request. An ID is a positive integer without a sign or leading zeros. Another form returns HTTP 400.
+Use the `id` of the list, not the client request ID: a proxy can send the same client request ID with each retry.
+IDs start at 1 at each server start, so read the list immediately before you cancel.
+
+The cancel route returns HTTP 403 to a web page of another origin (the `Origin` header does not match `Host`). Without this rule,
+each page that you open could stop requests on a server without a key.
+
+Request IDs stay out of `/health` and `/metrics`. `/health` answers without a key, so it must not show who uses the server.
+In Prometheus, each new label value makes a new time series, and a request ID is new for each request.
+
 ### Behind a proxy (llama-swap)
 
 A reverse proxy such as llama-swap, nginx or LiteLLM sends the `Host` header of its client, for example `myserver:8080`.
@@ -510,7 +570,8 @@ or hyphens, matched without regard to case. An invalid name stops the start. Whe
 `^[A-Za-z0-9_.:-]{1,64}$`, the server writes it as the field `client_request_id` in every `crucible_prefill`,
 `crucible_decode`, `crucible_turn`, `crucible_error` and `crucible_cancel` line of that request, on both workers and
 on both jobs of a closed think turn. So a gateway can pair a request with its lines when requests overlap. A missing or
-invalid header adds no field and changes nothing else. The value is never part of a reply.
+invalid header adds no field and changes nothing else. `GET /v1/requests` shows the value while the request is in work.
+The value is never part of a generation reply.
 
 Two stderr lines show a turn while it runs. They hold counts only, never token IDs or text.
 
@@ -582,6 +643,8 @@ If the client closed it, the server cancels the request and logs a `crucible_can
 The batch worker then stops the request before its next prefill chunk.
 The serial worker (`--serial`) finishes a disconnected request internally before the next request starts.
 This keeps the engine protocol synchronized.
+To cancel a request from another connection, see
+[List and cancel requests](#list-and-cancel-requests-get-v1requests-post-v1requestsidcancel).
 On the legacy path, `--conversation-cache-mib 0` disables host snapshots. The shared paged pool can still reuse prefixes.
 With a positive value, the server keeps prompt snapshots in host memory. It enables session replay by default
 ([session replay](SESSION_REPLAY.md)). A restart clears the cache.

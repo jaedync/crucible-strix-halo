@@ -13,6 +13,9 @@ struct Bridge {
 }
 
 impl Backend for Bridge {
+    fn reserve_request_id(&self) -> Option<u64> {
+        self.batch.reserve_request_id()
+    }
     fn experimental_pro(&self) -> Option<(&Dict, f64, bool)> {
         self.batch.experimental_pro()
     }
@@ -168,6 +171,45 @@ fn trial(append: &str, high: &str, exact: &str, status: u16) -> Vec<Value> {
     wait_for("pro wave to drain", || engine.batch.counts().0 == 0);
     assert_eq!(engine.batch.pending_tokens(), 0);
     scratch.read("commands").lines().map(v).collect()
+}
+
+/// One request has many jobs here: the branches of a wave and the continuation of each branch.
+#[test]
+fn an_api_cancel_ends_every_branch() {
+    for stream in [false, true] {
+        let scratch = Scratch::new();
+        let log = scratch.file("commands");
+        let mut options = fake_options(&[
+            ("FAKE_FORK", "1"),
+            ("FAKE_QWEN4_PRO", "1"),
+            ("CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF", "4.0"),
+            ("FAKE_APPEND", "1"),
+            ("FAKE_DELAY", ".01"),
+            ("FAKE_SLOT_CONTEXTS", "128,128,128,128"),
+            ("FAKE_COMMAND_LOG", &log),
+        ]);
+        options.streams = 4;
+        options.output_timeout = 30.0;
+        let state = Arc::new(State::default());
+        let engine = Arc::new(Bridge { batch: start(options), profile: Fake(state.clone()) });
+        let body =
+            format!(r#"{{"model":"crucible-pro-n4",{QUESTION},"max_tokens":{LIMIT},"seed":7,"stream":{stream}}}"#);
+        exchange_while(state.clone(), engine.clone(), CHAT, body, false, |service| {
+            let field = |key: &str| {
+                service.active_requests.list().first().and_then(|entry| crate::pyval::as_int(entry.get(key)))
+            };
+            wait_for("tokens of each branch", || field("completion_tokens") > Some(4 * OPENING as i64 + 4));
+            assert_eq!((field("id"), field("prompt_tokens")), (Some(1), Some(PROMPT.len() as i64)));
+            assert!(service.active_requests.cancel(1));
+        });
+        assert_eq!(*state.status.lock().unwrap(), [if stream { 200 } else { 499 }]);
+        let raw = state.replies.lock().unwrap();
+        assert_eq!(raw.matches("The request was cancelled.").count(), 1, "{raw}");
+        wait_for("free slots", || engine.batch.shared.request_load() == (0, 0));
+        assert_eq!(engine.batch.pending_tokens(), 0);
+        let lines: Vec<Value> = scratch.read("commands").lines().map(v).collect();
+        assert_eq!(commands(&lines, "open").len(), 4, "no wave starts after the cancel");
+    }
 }
 
 fn commands(lines: &[Value], op: &str) -> Vec<Value> {

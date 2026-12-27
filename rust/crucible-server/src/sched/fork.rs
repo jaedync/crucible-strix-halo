@@ -133,6 +133,7 @@ impl Batch {
 
     /// A request that the engine did not open yet gets its place back, in front of the later ones and of its siblings.
     pub(super) fn requeue(&mut self, job: Arc<SchedJob>) {
+        job.show_waiting();
         let place = self.waiting.iter().position(|other| other.arrived() >= job.arrived());
         self.waiting.insert(place.unwrap_or(self.waiting.len()), job);
     }

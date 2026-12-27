@@ -54,6 +54,8 @@ mod prop_tests;
 #[cfg(test)]
 mod regress_tests;
 #[cfg(test)]
+mod request_id_tests;
+#[cfg(test)]
 mod serial_tests;
 #[cfg(test)]
 mod stamp_tests;

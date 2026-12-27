@@ -15,7 +15,7 @@ use crate::sched::sync::{lock, BoundedQueue, Event};
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 /// One active slot captured before an engine command runs, readable by the watchdog without locking `Batch`.
@@ -184,6 +184,8 @@ pub struct Shared {
     /// From enqueue to forget, including jobs in the worker's private waiting list.
     /// Unlike owned.len(), this includes jobs that just sent a terminal event but still hold a slot.
     outstanding: AtomicUsize,
+    /// The next request ID. The HTTP threads reserve from it, and the worker takes from it at an open.
+    request_ids: AtomicU64,
     pub clock: Arc<dyn Clock>,
     pub sink: Arc<dyn LineSink>,
     pub pixels: Arc<dyn PixelStore>,
@@ -222,6 +224,7 @@ impl Shared {
             watch: Mutex::new(Watch { last_event_at: now, ..Watch::default() }),
             active_count: AtomicUsize::new(0),
             outstanding: AtomicUsize::new(0),
+            request_ids: AtomicU64::new(1),
             clock,
             sink,
             pixels: Arc::new(crate::vision::pixel_files::PixelStore::new(None, None)),
@@ -300,6 +303,12 @@ impl Shared {
 
     pub fn emit(&self, line: &str) {
         self.sink.emit(line);
+    }
+
+    /// Take a request ID that no other request has: the next one, but not below least.
+    pub(in crate::sched) fn claim_request_id(&self, least: u64) -> u64 {
+        self.request_ids.fetch_max(least, Ordering::Relaxed);
+        self.request_ids.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn request_load(&self) -> (usize, usize) {
@@ -395,6 +404,7 @@ impl Shared {
             // All writers hold the ownership lock. Shutdown can reset the count before the final forget.
             self.outstanding.store(self.outstanding.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
         }
+        job.show_ended();
         if let Some(pixels) = &job.pixels {
             pixels.remove();
         }
@@ -479,6 +489,7 @@ impl Shared {
         let enabled = turn.get("enabled").is_some_and(Value::truthy);
         match kind {
             Some("token") => {
+                job.show_decoding();
                 if turn.get("t_first_token").is_none_or(Value::is_null) {
                     turn.insert("t_first_token".into(), Value::Float(t));
                     if let Some(start) = int_of(turn.get("optional_think_start")) {

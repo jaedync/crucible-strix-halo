@@ -7,6 +7,24 @@ use crate::request::Request;
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
+/// Where a job is on its way through the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobPhase {
+    /// It holds no engine slot.
+    Waiting,
+    Prefilling,
+    Decoding,
+    /// The engine is done with it.
+    Ended,
+}
+
+/// What GET /v1/requests shows of a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobProgress {
+    pub phase: JobPhase,
+    pub prefilled: i64,
+}
+
 /// An engine job (backend.Job): its events, its cancel flag, and the scheduler's turn record.
 pub trait Job: Send + Sync {
     /// job.events.get(timeout=...): None when no event came in time (queue.Empty).
@@ -31,6 +49,10 @@ pub trait Job: Send + Sync {
     }
     /// Session key assigned by the batched slot LRU tracker, if any.
     fn session_key(&self) -> Option<u64> {
+        None
+    }
+    /// The progress of the job, without a lock of the scheduler. None: the backend does not report it.
+    fn progress(&self) -> Option<JobProgress> {
         None
     }
 }
@@ -73,6 +95,11 @@ pub struct EngineIdentity {
 
 /// The backend (EngineBackend, BatchedEngineBackend, or a test fake).
 pub trait Backend: Send + Sync {
+    /// Reserve the ID of the next request, before its first job exists. The handler gives it back in the option
+    /// "request_id" of that job. None: the backend has no request IDs.
+    fn reserve_request_id(&self) -> Option<u64> {
+        None
+    }
     /// backend.submit(ids, request, **options)
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef>;
     /// A remote prefill can take seconds during submit. Let the caller interrupt that wait.

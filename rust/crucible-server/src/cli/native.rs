@@ -713,6 +713,9 @@ fn join(s: &NativeServer) -> R<()> {
 struct BackendRef(Arc<dyn ServeBackend>);
 
 impl Backend for BackendRef {
+    fn reserve_request_id(&self) -> Option<u64> {
+        self.0.reserve_request_id()
+    }
     fn submit(
         &self,
         ids: &[i64],
@@ -1257,6 +1260,9 @@ mod tests {
             ) -> crate::error::Res<crate::traits::JobRef> {
                 unreachable!()
             }
+            fn reserve_request_id(&self) -> Option<u64> {
+                Some(9)
+            }
             fn record_finish_outcome(&self, session_key: u64, finish_reason: &str) {
                 self.0.lock().unwrap().push((session_key, finish_reason.to_string()));
             }
@@ -1312,6 +1318,7 @@ mod tests {
         );
         let snap = wrapped.kv_pool_snapshot().expect("BackendRef must forward kv_pool_snapshot");
         assert_eq!(snap.get("object").and_then(Value::as_str), Some("crucible.kv_pool"));
+        assert_eq!(wrapped.reserve_request_id(), Some(9), "BackendRef must forward reserve_request_id");
         assert_eq!(wrapped.pending_tokens(), 42, "BackendRef must forward pending_tokens");
         assert_eq!(wrapped.disk_progress_at(), 7.5, "BackendRef must forward disk_progress_at");
         assert_eq!(NativeWatch { backend: Some(spy), server: None }.disk_progress_at(), Ok(7.5));

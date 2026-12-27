@@ -60,7 +60,8 @@ impl Batch {
                     .and_then(Value::as_str)
                     .and_then(|s| s.strip_prefix("req-"))
                     .and_then(|s| s.parse::<u64>().ok());
-                if let Some(entry) = id_num.and_then(|id| self.active.get(&id)) {
+                if let Some((id, entry)) = id_num.and_then(|id| Some((id, self.active.get(&id)?))) {
+                    d.insert("id".into(), Value::Str(format!("req-{}", entry.shown_id(id))));
                     d.insert("paused_count".into(), Value::Int(i64::from(entry.paused_count)));
                     if entry.already_emitted > 0 {
                         d.insert("prompt_tokens".into(), Value::Int(entry.original_prompt_len));
@@ -468,7 +469,7 @@ impl Batch {
                         entry.job.turn_set("forked", Value::Bool(true));
                     }
                 }
-                entry.prefilled = cached;
+                entry.set_prefilled(cached);
                 entry.restored = cached > 0;
             }
         }
@@ -526,7 +527,7 @@ impl Batch {
             (entry.job.events.qsize() + room > entry.job.events.maxsize()).then_some(mono)
         });
         let orig_max = entry.already_emitted + entry.effective_max_tokens();
-        let orig_id = entry.original_request_id.unwrap_or(id);
+        let orig_id = entry.shown_id(id);
         let pj = PausedJob {
             job: entry.job,
             original_prompt_len: entry.original_prompt_len,
@@ -562,7 +563,7 @@ impl Batch {
         let slot_context = entry.slot_context;
         let already_emitted = entry.already_emitted;
         let original_prompt_len = entry.original_prompt_len;
-        let orig_id = entry.original_request_id.unwrap_or(id);
+        let orig_id = entry.shown_id(id);
         let total_tokens = (entry.effective_prompt_len() + entry.count).max(0) as u64;
         let count = entry.count;
         let resumed = entry.original_request_id.is_some();

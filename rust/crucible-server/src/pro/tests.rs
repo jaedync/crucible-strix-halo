@@ -279,6 +279,18 @@ fn exchange<E: Backend + Tokenizer + 'static>(
     body: String,
     ready: bool,
 ) -> Arc<State> {
+    exchange_while(state, engine, path, body, ready, |_| ())
+}
+
+/// other runs on its own thread while the server answers the request.
+fn exchange_while<E: Backend + Tokenizer + 'static>(
+    state: Arc<State>,
+    engine: Arc<E>,
+    path: &str,
+    body: String,
+    ready: bool,
+    other: impl FnOnce(&Service) + Send,
+) -> Arc<State> {
     let opts = ServiceOptions { default_thinking: true, max_requests_per_client: 1, ..Default::default() };
     let service = Service::new(engine.clone(), engine, opts, None, None, state.clone());
     let req = Incoming {
@@ -307,8 +319,12 @@ fn exchange<E: Backend + Tokenizer + 'static>(
             false,
         );
     }
-    handler.dispatch_raising().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| other(&service));
+        handler.dispatch_raising().unwrap();
+    });
     assert!(service.client_requests().is_empty());
+    assert!(service.active_requests.list().is_empty());
     assert_eq!(state.active.load(SeqCst), 0);
     assert_eq!(state.issued.load(SeqCst), state.cancelled.load(SeqCst));
     state

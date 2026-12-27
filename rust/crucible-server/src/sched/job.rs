@@ -4,8 +4,9 @@ use super::lines;
 use super::payload::{Payload, Prompt};
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::Res;
+use crate::traits::{JobPhase, JobProgress};
 use crucible_chat::{Dict, Value};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The pixel files of one image request (server/pixel_files.py PixelFiles). remove() is idempotent.
@@ -93,6 +94,13 @@ pub struct SchedJob {
     /// Nonzero only for a warm estimate that can be corrected once at open.
     pub(super) pd_threshold: AtomicUsize,
     pub(super) pd_lease: Mutex<Option<Box<super::pd::Lease>>>,
+    /// The ID of the request in the list, in the log lines and in a cancel (SubmitOptions::request_id).
+    request_id: Option<u64>,
+    /// The first open of the job uses request_id as the engine ID too. 0: that open is done.
+    unused_id: AtomicU64,
+    /// What GET /v1/requests shows. The worker writes these two, and the HTTP threads read them without a lock.
+    phase: AtomicU8,
+    prefilled: AtomicI64,
     /// Effective wire `cache_control` sent on the latest open (captures PD `"refresh"` overrides across resume).
     wire_cache_control: Mutex<Option<String>>,
 }
@@ -111,6 +119,7 @@ pub struct JobParts {
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
     pub native_think_prefill: bool,
     pub(super) fork_of: Option<Weak<SchedJob>>,
+    pub request_id: Option<u64>,
 }
 
 impl JobParts {
@@ -128,6 +137,7 @@ impl JobParts {
             tool_seqs: None,
             native_think_prefill: false,
             fork_of: None,
+            request_id: None,
         }
     }
 }
@@ -167,6 +177,10 @@ impl SchedJob {
             session_key: AtomicU64::new(0),
             pd_threshold: AtomicUsize::new(0),
             pd_lease: Mutex::new(None),
+            request_id: parts.request_id,
+            unused_id: AtomicU64::new(parts.request_id.unwrap_or(0)),
+            phase: AtomicU8::new(JobPhase::Waiting as u8),
+            prefilled: AtomicI64::new(0),
             wire_cache_control: Mutex::new(None),
         });
         if let Some(first) = &job.after {
@@ -227,6 +241,44 @@ impl SchedJob {
 
     pub fn set_think_cap(&self, cap: Option<i64>) {
         *lock(&self.think_cap) = cap;
+    }
+
+    pub(super) fn request_id(&self) -> Option<u64> {
+        self.request_id
+    }
+
+    pub(super) fn take_unused_id(&self) -> Option<u64> {
+        match self.unused_id.swap(0, Ordering::Relaxed) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    fn show(&self, phase: JobPhase) {
+        self.phase.store(phase as u8, Ordering::Relaxed);
+    }
+
+    /// The job has no engine slot, or no longer has one. Its next slot starts the prompt again.
+    pub(super) fn show_waiting(&self) {
+        self.show_prefilled(0);
+        self.show(JobPhase::Waiting);
+    }
+
+    pub(super) fn show_admitted(&self, prefilled: i64) {
+        self.show_prefilled(prefilled);
+        self.show(JobPhase::Prefilling);
+    }
+
+    pub(super) fn show_prefilled(&self, rows: i64) {
+        self.prefilled.store(rows, Ordering::Relaxed);
+    }
+
+    pub(super) fn show_decoding(&self) {
+        self.show(JobPhase::Decoding);
+    }
+
+    pub(super) fn show_ended(&self) {
+        self.show(JobPhase::Ended);
     }
 
     pub(super) fn is_held(&self) -> bool {
@@ -377,6 +429,11 @@ impl crate::traits::Job for SchedJob {
     }
     fn session_key(&self) -> Option<u64> {
         self.get_session_key()
+    }
+    fn progress(&self) -> Option<JobProgress> {
+        const PHASES: [JobPhase; 4] = [JobPhase::Waiting, JobPhase::Prefilling, JobPhase::Decoding, JobPhase::Ended];
+        let phase = PHASES[usize::from(self.phase.load(Ordering::Relaxed))];
+        Some(JobProgress { phase, prefilled: self.prefilled.load(Ordering::Relaxed) })
     }
 }
 

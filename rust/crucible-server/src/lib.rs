@@ -7,6 +7,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod ablation;
+pub mod active_requests;
 pub mod anthropic;
 pub mod api;
 mod canon;

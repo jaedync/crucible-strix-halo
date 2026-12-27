@@ -2,6 +2,7 @@
 //! one choice (think cap, end-of-turn guard, tool-call retry), but its frames go to the thread of the request. That
 //! thread writes them in the order in which they come, so a slow choice does not hold the others.
 use super::*;
+use crate::active_requests::Entry;
 use crate::conn::Conn;
 use crate::response::ChoiceEnd;
 use crate::service::Log;
@@ -97,6 +98,8 @@ struct Choice<'a> {
     log: Arc<dyn Log>,
     /// The tokens of all choices, for the cancel line.
     tokens: &'a AtomicUsize,
+    /// The place of the whole request in GET /v1/requests.
+    entry: Option<Arc<Entry>>,
     surrogates: Option<u32>,
 }
 
@@ -119,6 +122,7 @@ impl Choice<'_> {
         let incoming = Incoming { command: "POST".into(), path: String::new(), headers: None };
         let mut handler = Handler::new(self.service, wire, incoming);
         handler.group = Some(group);
+        handler.tracked = requests::Tracked::part_of(self.entry);
         let (request, shared) = (&self.request, self.shared);
         let run = || handler.serve_choice(request, shared, self.base, self.index);
         let end = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err(Fail::unexpected("Panic", "a choice")));
@@ -156,9 +160,9 @@ impl Handler<'_> {
     ) -> Res<()> {
         let service = self.service;
         let requests = request.choices();
-        let jobs = service
-            .backend
-            .submit_choices(shared.prompt_ids, &requests, first_options, &mut || self.wire.conn.client_gone())?;
+        let jobs =
+            service.backend.submit_choices(shared.prompt_ids, &requests, first_options, &mut || self.caller_gone())?;
+        jobs.iter().for_each(|job| self.tracked.add(job));
         self.wire.jobs.extend(jobs.iter().cloned());
         let mut output = CompletionResponse::new(service, request, shared.prompt_ids, None)?;
         output.adapted = adapted;
@@ -187,6 +191,7 @@ impl Handler<'_> {
                 client_request_id: self.wire.client_request_id.clone(),
                 log: self.wire.log.clone(),
                 tokens: &tokens,
+                entry: self.tracked.entry(),
                 surrogates: surrogates::active(),
             })
             .collect();
@@ -234,6 +239,7 @@ impl Handler<'_> {
             self.check_client()?;
             self.keepalive(limits.keepalive_seconds)?;
         }
+        self.tracked.settle()?;
         let ends = ends.into_iter().flatten().collect();
         self.with_output(|o, w, _| o.finish_choices(w, ends))
     }
