@@ -40,19 +40,14 @@ class Handler(BaseHTTPRequestHandler):
                                                            for i in range(s.width) for _ in range(2)]
             return self.reply(dict(data=entries))
         flags = dict(crucible_exact=os.environ["CRUCIBLE_EXACT"] == "1", thinking_loop_guard=s.args.thinking_loop_guard == "on")
-        arch = "nemochonk" if s.args.model_id.startswith("nemo") else "qwen4_moe"
         flags["crucible_nemo_trunk_enabled"] = "--trunk" in sys.argv
         flags["dflash_enabled"] = "--dflash" in sys.argv and s.fault != "no-draft"
-        if s.args.model_id.startswith("muse"):
-            arch = "muse_glimmer"
-        if s.args.model_id == "Hy4.1-flash":
-            arch = "hy4flash"
-        if s.args.model_id.startswith("deepseek"):
-            arch = "deepseek_v41"
-        if s.args.model_id == "qwen3.8-flash-next":
-            arch = "qwen4_exp"
-        if s.args.model_id == "glm-5.3-flash":
-            arch = "glm5_next"
+        arch = {
+            "qwen4-35b-a3b": "qwen4_moe", "qwen3.8-flash-next": "qwen4_exp",
+            "nemochonk-nano-95b-a7b-preview": "nemochonk", "glm-5.3-flash": "glm5_next",
+            "deepseek-v4.1-flash": "deepseek_v41", "inkling2-mini": "inkling2_loop",
+            "muse-glimmer-1.5-30b": "muse_glimmer", "Hy4.1-flash": "hy4flash",
+        }[s.args.model_id]
         if s.fault == "wrong-pack":
             arch = "unexpected"
         routes = {
@@ -319,8 +314,12 @@ class FamilyQualification(unittest.TestCase):
         self.assertIn(report["verdict"], (out / "report.md").read_text())
         return report["families"]["qwen4"]
 
+    def quick_run(self, batteries, family="qwen4"):
+        args = self.suite.options(["--mode", "quick", "--family", family, "--batteries", batteries])
+        row = self.suite.template(args, family, {})
+        return self.suite.Run(args, family, {"checkpoint": self.root}, self.root, row, lambda: None)
+
     def test_peer_failure_aborts_the_barrier(self):
-        from tools.qualification.perf import wave
         ready = threading.Event()
         run = Mock()
 
@@ -333,7 +332,7 @@ class FamilyQualification(unittest.TestCase):
 
         run.client.complete.side_effect = lane
         with self.assertRaisesRegex(ConnectionRefusedError, "lane 1"):
-            wave(run, 2, 0, 0)
+            self.suite.perf.wave(run, 2, 0, 0)
 
     def test_interrupted_probes_do_not_wait_for_worker_shutdown(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -364,13 +363,24 @@ class FamilyQualification(unittest.TestCase):
                         checks.fairness(run)
                 self.assertEqual(shutdowns, [(False, True)])
 
+    def test_interrupt_does_not_strand_a_future_lock(self):
+        from concurrent.futures import Future, ThreadPoolExecutor
+        # CPython acquires the conditions in id order. Interrupt the second acquisition.
+        jobs = sorted((Future(), Future()), key=id)
+        jobs[0].set_exception(KeyboardInterrupt())
+        jobs[1].set_exception(ValueError("later failure"))
+        with patch.object(ThreadPoolExecutor, "submit", side_effect=jobs), \
+                patch.object(jobs[1]._condition, "acquire", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.suite.perf.wave(Mock(), 2, 0, 0)
+        self.assertFalse(jobs[0]._condition._is_owned())
+
     def test_no_drafter_exact_wave_runs_once_per_width(self):
         from tools.qualification import perf
-        run = Mock(family="muse_glimmer")
+        run = Mock(family="muse_glimmer", row={"samples": {}})
         run.spec = 0
         run.selected.return_value = ["concurrency_exact"]
         run.test.return_value = contextlib.nullcontext()
-        run.row = {"samples": {}}
         with patch.object(perf, "wave", return_value=[]) as wave, patch.object(perf, "packed", return_value={}):
             perf.exact_matrix(run)
         self.assertEqual([c.args[1:3] for c in wave.call_args_list], [(1, 0), (4, 0), (8, 0)])
@@ -391,8 +401,11 @@ class FamilyQualification(unittest.TestCase):
                 self.assertEqual(rows[name]["batteries"]["vision_fuzz"]["checks"], [])
 
     def test_unavailable_baseline_parent_fails_before_start(self):
-        with self.assertRaisesRegex(ValueError, "baseline"):
-            self.suite.options(["--mode", "perf", "--record-baseline", str(self.root / "missing" / "a.json")])
+        link = self.root / "link"
+        link.symlink_to(self.root / "absent")
+        for path in (link, self.root / "missing/../base", self.root / "missing/a.json"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "baseline"):
+                self.suite.options(["--mode", "perf", "--record-baseline", str(path)])
         self.suite.options(["--mode", "quick", "--record-baseline", str(self.root / "new/base.json"),
                             "--out-dir", str(self.root / "new")])
 
@@ -500,17 +513,14 @@ class FamilyQualification(unittest.TestCase):
         self.assertEqual(row["verdict"], "PASS", row["batteries"])
 
     def test_preemption_during_startup_is_terminal_even_if_stop_fails(self):
-        from tools.qualification.runtime import Run
-        args = self.suite.options(["--batteries", "guards_protocol", "--mode", "quick"])
-        row = self.suite.template(args, "qwen4", {})
-        run = Run(args, "qwen4", {"checkpoint": self.root}, self.root, row, lambda: None)
+        run = self.quick_run("guards_protocol")
         with patch("subprocess.Popen") as spawn, patch.object(run, "ready", side_effect=KeyboardInterrupt):
             spawn.return_value.poll.return_value = None
             spawn.return_value.wait.return_value = -signal.SIGTERM
             with self.assertRaises(KeyboardInterrupt):
                 self.suite.exercise(run)
         self.assertEqual(spawn.call_count, 1)
-        self.assertEqual(row["active_check"], "native server")
+        self.assertEqual(run.row["active_check"], "native server")
 
     def test_stream_keepalives_do_not_extend_the_deadline(self):
         from tools.qualification.wire import bounded
@@ -521,11 +531,9 @@ class FamilyQualification(unittest.TestCase):
                 next(lines)
 
     def test_interrupted_phase_stays_in_the_report(self):
-        from tools.qualification.runtime import Run
-        args = self.suite.options(["--batteries", "vision_fuzz", "--mode", "quick"])
-        row = self.suite.template(args, "qwen4", {})
+        run = self.quick_run("vision_fuzz")
         saves = []
-        run = Run(args, "qwen4", {}, self.root, row, lambda: saves.append(row.get("active_check")))
+        run.save = lambda: saves.append(run.row.get("active_check"))
         with self.assertRaises(KeyboardInterrupt):
             with run.test("native server", "vision_fuzz"), run.test("large image", "vision_fuzz"):
                 raise KeyboardInterrupt
@@ -583,10 +591,7 @@ class FamilyQualification(unittest.TestCase):
 
     def test_early_cliff_survives_a_later_interrupt(self):
         from tools.qualification import perf
-        from tools.qualification.runtime import Run
-        args = self.suite.options(["--batteries", "length_cliffs", "--mode", "quick"])
-        row = self.suite.template(args, "qwen4", {})
-        run = Run(args, "qwen4", {}, self.root, row, lambda: None)
+        run = self.quick_run("length_cliffs")
         run.client = Mock()
 
         def sample(session, n, warm):
@@ -596,7 +601,7 @@ class FamilyQualification(unittest.TestCase):
 
         with patch.object(perf, "prefill", sample), self.assertRaises(KeyboardInterrupt):
             perf.cliffs(run)
-        self.assertEqual(row["batteries"]["length_cliffs"]["verdict"], "FAIL")
+        self.assertEqual(run.results["length_cliffs"]["verdict"], "FAIL")
 
     def test_late_misses_and_chat_cache_contamination(self):
         for battery, fault, error in [("warm_cancel_soak", "late-miss", "warm"), ("vision_fuzz", "chat-hit", "bypass")]:
@@ -690,13 +695,10 @@ class FamilyQualification(unittest.TestCase):
         self.assertIn("thinking", str(row["batteries"]))
 
     def test_text_only_has_no_phantom_vision_check(self):
-        from tools.qualification.runtime import Run
-        args = self.suite.options(["--mode", "quick", "--batteries", "vision_fuzz,length_cliffs"])
-        row = self.suite.template(args, "inkling2", {})
-        run = Run(args, "inkling2", {}, self.root, row, lambda: None)
+        run = self.quick_run("vision_fuzz,length_cliffs", "inkling2")
         with patch.object(run, "server", return_value=contextlib.nullcontext()), patch.object(self.suite, "native"):
             self.suite.exercise(run)
-        self.assertEqual(row["batteries"]["vision_fuzz"]["checks"], [])
+        self.assertEqual(run.results["vision_fuzz"]["checks"], [])
 
     def test_manifest_and_full_mode(self):
         manifest = self.root / "models.json"

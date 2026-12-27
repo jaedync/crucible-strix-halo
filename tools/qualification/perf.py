@@ -1,7 +1,7 @@
 """Matched prefill trials and barrier-synchronized greedy decode waves."""
 import math
-from concurrent.futures import as_completed
 from itertools import pairwise
+from queue import SimpleQueue
 from statistics import median
 
 from tools.qualification.checks import parity, prime
@@ -90,11 +90,16 @@ def wave(run, width, spec, trial):
     ids = run.client.prompt(256, 65)
     cap = run.args.decode_tokens
     with request_pool(width) as (pool, barrier):
-        futures = [pool.submit(run.client.complete, ids, cap, spec, rid=f"wave-{width}-{spec}-{trial}-{lane}",
-                               barrier=barrier) for lane in range(width)]
-        # A later lane can fail before lane zero reaches its rendezvous.
-        for job in as_completed(futures):
-            job.result()
+        # SIGTERM can interrupt as_completed while it holds multiple future locks.
+        completed, futures = SimpleQueue(), []
+        for lane in range(width):
+            rid = f"wave-{width}-{spec}-{trial}-{lane}"
+            job = pool.submit(run.client.complete, ids, cap, spec, rid=rid, barrier=barrier)
+            job.add_done_callback(completed.put)
+            futures.append(job)
+        # Check failures in completion order, but return evidence in lane order.
+        for _ in futures:
+            completed.get().result()
         return [job.result() for job in futures]
 
 

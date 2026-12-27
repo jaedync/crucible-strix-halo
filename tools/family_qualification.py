@@ -78,11 +78,14 @@ def options(argv):
     if args.baseline or args.record_baseline:
         require(PERF in args.batteries and args.mode != "plan", "Run detailed_perf to use a baseline")
     if args.record_baseline:
-        path = args.record_baseline.resolve()
-        out = (args.out_dir or Path("qualification")).resolve()
-        require(path.parent.is_dir() or path.parent == out, "Create the baseline folder before the run")
-        require(not path.exists() and path not in (out, out / "report.md", out / "report.json"),
-                "Choose a new baseline path")
+        path = args.record_baseline
+        folder = args.out_dir or Path("qualification")
+        # The exclusive open traverses the supplied path, including directories before '..'.
+        require(path.parent.is_dir() or path.parent.absolute() == folder.absolute(),
+                "Create the baseline folder before the run")
+        out = folder.resolve()
+        require(not path.is_symlink() and not path.exists() and
+                path.resolve() not in (out, out / "report.md", out / "report.json"), "Choose a new baseline path")
     args.bin_dir = args.bin_dir.expanduser().resolve()
     if not args.plugin_dir:
         args.plugin_dir = args.bin_dir if any(args.bin_dir.glob("libcrucible_*.so")) else args.bin_dir.parent / "lib"
