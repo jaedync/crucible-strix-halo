@@ -239,6 +239,12 @@ impl ToolCallStream {
     fn hy4_value(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
         let raw = &text[self.value_start..];
         let Some(close) = self.hy4_value_end(raw)? else { return Ok(false) };
+        if self.buffering() {
+            // end_call validates the complete call before it goes out.
+            self.pos = self.value_start + close + ARG_VALUE_END.len();
+            self.state = State::Parameters;
+            return Ok(true);
+        }
         let definitions = self.definitions.clone();
         let schema = dict_get(&definitions[self.name.as_str()], "parameters", &EMPTY_DICT)?;
         let properties = Self::properties(&definitions, &self.name)?;

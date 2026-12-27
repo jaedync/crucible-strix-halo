@@ -491,7 +491,7 @@ impl ToolOutput {
     /// release: prose at the start of calls_text that opens no call goes back to the content.
     fn release(&mut self, fin: bool) -> ToolResult<String> {
         let mut released = String::new();
-        while let Some(text) = self.calls_text.clone() {
+        while let Some(text) = self.calls_text.as_deref() {
             if self.flavor != Flavor::Checkpoint || !text.starts_with(INVOKE_START) {
                 break;
             }
@@ -500,9 +500,10 @@ impl ToolOutput {
                 break;
             }
             self.checked = chars;
-            if block_end(&text, 0, &self.definitions, &mut WorkBudget::new(), fin)? != Scan::Off {
+            if block_end(text, 0, &self.definitions, &mut WorkBudget::new(), fin)? != Scan::Off {
                 break;
             }
+            let text = self.calls_text.take().expect("checked above");
             let marker = match self.first_call(&text, 1) {
                 Some(marker) => {
                     self.calls_text = Some(text[marker..].to_string());
@@ -621,6 +622,16 @@ impl ToolOutput {
             crate::deepseekv41::dsml::Ends::All,
             false,
         )
+    }
+
+    /// The stop filter can release the end of a call just before final validation. No live delta can go out
+    /// then. Let the final parse finish any open call, so a failed parse still returns its unsent text.
+    pub fn feed_tail(&mut self, tail: &str) -> ToolResult<()> {
+        if let Some(stream) = &mut self.stream {
+            stream.stopped = true;
+        }
+        self.feed(tail)?;
+        Ok(())
     }
 
     /// True when at least one tool-call delta has already been emitted to the stream.

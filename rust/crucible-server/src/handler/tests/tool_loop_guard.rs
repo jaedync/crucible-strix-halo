@@ -521,6 +521,55 @@ fn messages_retries_a_buffered_loop_once_without_exposing_the_failed_call() {
 }
 
 #[test]
+fn buffered_stop_prefix_keeps_unsent_calls_as_fallback_text() {
+    for (name, cut) in [("qwen4", "</tool_call>\n<tool_call>"), ("hy4", "</tool_call:opensource>")] {
+        let family = family(name);
+        let mut request = messages_tools(&[("read", false)]);
+        let Value::Dict(fields) = &mut request else { unreachable!() };
+        fields.insert("stop_sequences".into(), Value::List(vec![Value::str(format!("{cut}\n"))]));
+        let close = family.close.concat();
+        let tail = &close[..close.find("</tool_call").unwrap()];
+        let pieces = [family.thought, family.open, &["a.py", tail, cut]].concat();
+        let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
+        let run = send(name, MESSAGES_PATH, &request, opt, true, &[turn(&pieces, "length")]);
+        assert_eq!(run.reply.end, "max_tokens", "{name}");
+        assert!(run.reply.fallback && run.reply.calls.is_empty(), "{name}");
+        assert_eq!(run.reply.text, pieces[family.thought.len()..].concat(), "{name}");
+    }
+}
+
+/// A second validation of each held value exhausts the stream budget before the eager call.
+#[test]
+fn buffered_values_leave_the_next_eager_call_live() {
+    let family = family("qwen4");
+    let mut request = messages_tools(&[("read", false), ("write", true)]);
+    let Value::Dict(fields) = &mut request else { unreachable!() };
+    let Some(Value::List(list)) = fields.get_mut("tools") else { unreachable!() };
+    let Value::Dict(tool) = &mut list[0] else { unreachable!() };
+    let mut properties = Dict::new();
+    let mut required = vec![];
+    let mut call = family.open[0].to_owned();
+    for i in 0..100 {
+        let key = format!("arg{i}");
+        call += &format!("<parameter={key}>\nx\n</parameter>\n");
+        properties.insert(key.clone(), Value::Dict(dict! {"type" => "string"}));
+        required.push(Value::str(key));
+    }
+    call += "</function>\n</tool_call>\n";
+    let schema = dict! {"type" => "object", "properties" => properties, "required" => required,
+    "additionalProperties" => false};
+    tool.insert("input_schema".into(), Value::Dict(schema));
+    let write = ["<tool_call>\n<function=write>\n", family.open[1]];
+    let lines = LINE.repeat(MIN_SPAN.div_ceil(LINE.len()));
+    let pieces = [family.thought, &[call.as_str(); 33], &write, &lines, family.close].concat();
+    let opt = ServiceOptions { stream_tool_calls: true, ..defaults() };
+    let run = send(family.name, MESSAGES_PATH, &request, opt, true, &[turn(&pieces, "stop")]);
+    assert_eq!(run.reply.calls.len(), 34, "{:?}", run.invalid());
+    assert_eq!(run.reply.end, "tool_use");
+    assert!(run.trace.events().len() > MIN_SPAN);
+}
+
+#[test]
 fn messages_with_guard_off_runs_a_buffered_loop_to_the_limit() {
     let request = messages_tools(&[("read", false)]);
     let opt = ServiceOptions { stream_tool_calls: true, tool_loop_guard: false, ..defaults() };

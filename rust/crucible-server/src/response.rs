@@ -924,7 +924,7 @@ impl CompletionResponse {
                 d.insert("content".into(), Value::Null);
             }
         } else if let Some(tools) = self.tools.as_mut() {
-            tools.feed(&tail).map_err(tool_fail)?;
+            tools.feed_tail(&tail).map_err(tool_fail)?;
             tools.stopped = self.stop_filter.stopped;
             (message, deltas, reason) = tools.finish(&reason).map_err(tool_fail)?;
         } else {

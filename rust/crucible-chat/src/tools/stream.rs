@@ -111,10 +111,13 @@ impl ToolCallStream {
         self.buffered = Some(Box::new(BufferedCalls { names: names.clone(), pending: false }));
     }
 
+    fn buffering(&self) -> bool {
+        self.buffered.as_ref().is_some_and(|b| b.pending)
+    }
+
     /// The final parse must reconcile only the calls that actually went out.
     pub(super) fn sent_calls(&self) -> &[SentCall] {
-        let pending = self.buffered.as_ref().is_some_and(|b| b.pending);
-        &self.calls[..self.calls.len() - usize::from(pending)]
+        &self.calls[..self.calls.len() - usize::from(self.buffering())]
     }
 
     /// One step can open or close a call. One token can contain several such steps.
@@ -339,7 +342,7 @@ impl ToolCallStream {
 
     fn streams_as_string(&mut self, properties: &Value, schema: &Value, key: &str) -> ToolResult<bool> {
         // A held string uses the whole-value reader. Do not escape and discard a delta on every token.
-        if self.buffered.as_ref().is_some_and(|b| b.pending) {
+        if self.buffering() {
             return Ok(false);
         }
         let Some(Value::Dict(property)) = properties.get(key) else { return Ok(false) };
@@ -455,6 +458,11 @@ impl ToolCallStream {
     fn value(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
         let raw = &text[self.value_start..];
         let Some(close) = self.value_end(raw)? else { return Ok(false) };
+        // The whole-call parse checks held values. Checking each twice can exhaust the budget for later tools.
+        if self.buffering() {
+            self.close_value(close);
+            return Ok(true);
+        }
         let definitions = self.definitions.clone();
         let schema = dict_get(&definitions[self.name.as_str()], "parameters", &EMPTY_DICT)?;
         let properties = Self::properties(&definitions, &self.name)?;
