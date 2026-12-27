@@ -1,14 +1,13 @@
 """Matched prefill trials and barrier-synchronized greedy decode waves."""
 import math
-import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from itertools import pairwise
 from statistics import median
 
 from tools.qualification.checks import parity, prime
 from tools.qualification.meter import Meter
 from tools.qualification.runtime import CLIFF, EXACT, GUARD, PERF
-from tools.qualification.wire import WIRE_ERRORS, require
+from tools.qualification.wire import WIRE_ERRORS, request_pool, require
 from tools.release_perf_canary import decode_evidence
 
 BOUNDARIES = (2047, 2048, 2049, 4095, 4096, 4097)
@@ -88,12 +87,14 @@ def drafts(row, spec):
 
 
 def wave(run, width, spec, trial):
-    barrier = threading.Barrier(width)
     ids = run.client.prompt(256, 65)
     cap = run.args.decode_tokens
-    with ThreadPoolExecutor(width) as pool:
+    with request_pool(width) as (pool, barrier):
         futures = [pool.submit(run.client.complete, ids, cap, spec, rid=f"wave-{width}-{spec}-{trial}-{lane}",
                                barrier=barrier) for lane in range(width)]
+        # A later lane can fail before lane zero reaches its rendezvous.
+        for job in as_completed(futures):
+            job.result()
         return [job.result() for job in futures]
 
 
@@ -196,7 +197,7 @@ def exact_matrix(run):
     keys = run.selected(EXACT, GUARD)
     reference = run.client.complete(run.client.prompt(256, 65), run.args.decode_tokens)
     for width in ((1, 4, 8) if EXACT in keys else (1,)):
-        for spec in (0, run.spec):
+        for spec in dict.fromkeys((0, run.spec)):
             with run.test(f"exact C={width} spec={spec}", *(keys if width == 1 else [EXACT])):
                 batch = wave(run, width, spec, 0)
                 serial = run.family == "muse_glimmer" and width > 1 and spec > 0

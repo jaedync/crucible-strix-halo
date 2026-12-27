@@ -69,6 +69,7 @@ Use `report.json` for the samples, timing counters, token digests, and server se
 Exit codes: 0 for success or a plan, 1 for a failed check, and 2 for invalid input.
 A partial report contains `PENDING` until the server checks finish.
 `--record-baseline` keeps the measurements even when a check fails.
+Use a new file in an existing folder or in the new output folder.
 Use only a passing report with the same model and checkpoint manifest as a comparison baseline.
 The suite also compares SHA-256 digests of external trunk and drafter files.
 
@@ -94,6 +95,8 @@ Use `--batteries` to select checks separately.
   Inkling and Muse use memory snapshots.
 - `concurrency_exact` compares every ID with the exact one-request reference.
   The suite checks the scheduler trace for widths 1, 4, and 8.
+  A failed request stops the other requests in its group.
+  Without a drafter, Muse runs each plain width once per trial.
   Inkling uses plain decode for unphased exact waves at widths 4 and 8.
   These rates carry the label `spec_request_ar`.
   Muse verifies exact drafts one slot at a time. The report separates scheduler width from verification width.
@@ -105,6 +108,8 @@ Use `--batteries` to select checks separately.
 - `vision_fuzz` tests PNG size, transparency, truncation, image counts, cache isolation, and a second turn.
   The server limit defaults to eight images in this suite.
   Set `--max-images 256` to test the product limit when the context fits.
+  A vision-only run across all families marks text-only families as N/A.
+  At least one family must pass. A failure in any family fails the run.
   Use `--require-vision` to fail on text-only families.
 - `warm_cancel_soak` checks prefill cancellation, decode cancellation, client disconnect, and recovery.
   The suite uses request states, not a delay after submission.

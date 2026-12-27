@@ -3,12 +3,11 @@ import json
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
 from tools.qualification.runtime import CACHE, SOAK, environment
-from tools.qualification.wire import COMPLETE, bounded, require, wait_for
+from tools.qualification.wire import COMPLETE, bounded, request_pool, require, wait_for
 
 
 def parity(row, reference):
@@ -137,8 +136,8 @@ def fairness(run):
     c = run.client
     short = c.prompt(528, 72)
     prime(c, short)
-    with ThreadPoolExecutor(1) as worker:
-        cold = worker.submit(c.complete, c.prompt(12288, 73), rid="fair-long")
+    with request_pool(1) as (worker, barrier):
+        cold = worker.submit(c.complete, c.prompt(12288, 73), rid="fair-long", barrier=barrier)
         progress(c, "fair-long", "prefilling", 1)
         follow = c.complete(short, cache="auto", rid="fair-short")
         long = cold.result()

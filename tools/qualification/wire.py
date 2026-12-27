@@ -1,7 +1,11 @@
 """Local HTTP transport. Count token IDs, including empty text deltas."""
+import errno
 import json
+import socket
+import threading
 import time
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext
 from http.client import HTTPConnection, HTTPException
 from itertools import count
 
@@ -43,6 +47,55 @@ def confirm(response, path, expected):
         raise ValueError(f"{path}: HTTP {response.status}, expected {expected}: {sanitize_text(error)[:400]}")
 
 
+class RequestBarrier(threading.Barrier):
+    """Release peers before the barrier and interrupt readers after it."""
+
+    def __init__(self, width):
+        super().__init__(width)
+        self.sockets = set()
+        self.lock = threading.Lock()
+
+    @contextmanager
+    def track(self, sock):
+        with self.lock:
+            self.sockets.add(sock)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.sockets.discard(sock)
+
+    def abort(self):
+        super().abort()
+        with self.lock:
+            for sock in self.sockets:
+                try:
+                    # close() alone leaves the file object in HTTPResponse blocked on read.
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError as exc:
+                    if exc.errno not in (errno.EBADF, errno.ENOTCONN):
+                        raise
+
+
+@contextmanager
+def request_pool(width):
+    barrier = RequestBarrier(width)
+    pool = ThreadPoolExecutor(width)
+    try:
+        yield pool, barrier
+    except BaseException as primary:
+        # Let the server owner terminate its process before the lease escalates to SIGKILL.
+        try:
+            barrier.abort()
+        except OSError as exc:
+            primary.add_note(f"Cannot shut down a request socket: {exc.strerror}")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown()
+
+
 class Client:
     def __init__(self, port, model, timeout):
         self.port, self.model, self.timeout = port, model, timeout
@@ -55,11 +108,13 @@ class Client:
         headers = {"Content-Type": "application/json", "X-Client-Request-Id": rid or f"qual-{next(self.counter)}"}
         with closing(HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)) as conn:
             conn.connect()
-            if barrier:
-                barrier.wait(timeout=self.timeout)
-            start = time.monotonic()
-            conn.request("GET" if body is None else "POST", path, payload, headers)
-            yield conn, start
+            tracking = barrier.track(conn.sock) if isinstance(barrier, RequestBarrier) else nullcontext()
+            with tracking:
+                if barrier:
+                    barrier.wait(timeout=self.timeout)
+                start = time.monotonic()
+                conn.request("GET" if body is None else "POST", path, payload, headers)
+                yield conn, start
 
     @contextmanager
     def open(self, path, body=None, *, expected=200, **options):

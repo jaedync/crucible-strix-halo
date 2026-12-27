@@ -12,7 +12,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -49,6 +49,10 @@ class Handler(BaseHTTPRequestHandler):
             arch = "hy4flash"
         if s.args.model_id.startswith("deepseek"):
             arch = "deepseek_v41"
+        if s.args.model_id == "qwen3.8-flash-next":
+            arch = "qwen4_exp"
+        if s.args.model_id == "glm-5.3-flash":
+            arch = "glm5_next"
         if s.fault == "wrong-pack":
             arch = "unexpected"
         routes = {
@@ -315,6 +319,107 @@ class FamilyQualification(unittest.TestCase):
         self.assertIn(report["verdict"], (out / "report.md").read_text())
         return report["families"]["qwen4"]
 
+    def test_peer_failure_aborts_the_barrier(self):
+        from tools.qualification.perf import wave
+        ready = threading.Event()
+        run = Mock()
+
+        def lane(*args, rid, barrier):
+            if rid.endswith("-1"):
+                ready.wait(2)
+                raise ConnectionRefusedError("lane 1")
+            ready.set()
+            barrier.wait(timeout=1)
+
+        run.client.complete.side_effect = lane
+        with self.assertRaisesRegex(ConnectionRefusedError, "lane 1"):
+            wave(run, 2, 0, 0)
+
+    def test_interrupted_probes_do_not_wait_for_worker_shutdown(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tools.qualification import checks, perf
+        original = ThreadPoolExecutor.shutdown
+        for probe in ("wave", "fairness"):
+            run, release, shutdowns = Mock(), threading.Event(), []
+
+            def finish(pool, wait=True, **kwargs):
+                shutdowns.append((wait, kwargs.get("cancel_futures")))
+                release.set()
+                original(pool, wait=wait, **kwargs)
+
+            def lane(*args, rid="", **kwargs):
+                if rid.endswith("-0"):
+                    raise KeyboardInterrupt
+                if rid:
+                    release.wait(5)
+
+            run.client.prompt.return_value = [10] * 128
+            run.client.complete.side_effect = lane
+            with self.subTest(probe=probe), patch.object(ThreadPoolExecutor, "shutdown", finish), \
+                    patch.object(checks, "progress", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    if probe == "wave":
+                        perf.wave(run, 2, 0, 0)
+                    else:
+                        checks.fairness(run)
+                self.assertEqual(shutdowns, [(False, True)])
+
+    def test_no_drafter_exact_wave_runs_once_per_width(self):
+        from tools.qualification import perf
+        run = Mock(family="muse_glimmer")
+        run.spec = 0
+        run.selected.return_value = ["concurrency_exact"]
+        run.test.return_value = contextlib.nullcontext()
+        run.row = {"samples": {}}
+        with patch.object(perf, "wave", return_value=[]) as wave, patch.object(perf, "packed", return_value={}):
+            perf.exact_matrix(run)
+        self.assertEqual([c.args[1:3] for c in wave.call_args_list], [(1, 0), (4, 0), (8, 0)])
+
+    def test_all_vision_excludes_text_only_rows_from_the_gate(self):
+        manifest = self.root / "models.json"
+        manifest.write_text(json.dumps(dict.fromkeys(self.suite.MODELS, str(self.root))))
+        for strict in (False, True):
+            out = self.root / str(strict)
+            args = ["--mode", "quick", "--family", "all", "--batteries", "vision_fuzz", "--manifest", str(manifest),
+                    "--bin-dir", str(self.root), "--out-dir", str(out)]
+            code = self.suite.main(args + (["--require-vision"] if strict else []))
+            rows = json.loads((out / "report.json").read_text())["families"]
+            self.assertEqual(sum(r["verdict"] == "PASS" for r in rows.values()), 6, rows)
+            self.assertEqual(code, int(strict))
+            for name in ("muse_glimmer", "inkling2"):
+                self.assertEqual(rows[name]["verdict"], "FAIL" if strict else "N/A")
+                self.assertEqual(rows[name]["batteries"]["vision_fuzz"]["checks"], [])
+
+    def test_unavailable_baseline_parent_fails_before_start(self):
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            self.suite.options(["--mode", "perf", "--record-baseline", str(self.root / "missing" / "a.json")])
+        self.suite.options(["--mode", "quick", "--record-baseline", str(self.root / "new/base.json"),
+                            "--out-dir", str(self.root / "new")])
+
+    def test_plugin_stop_preserves_an_interrupt(self):
+        from tools.qualification import tenant
+        plugin = Mock()
+        plugin.stop.return_value = 1
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            try:
+                raise KeyboardInterrupt
+            finally:
+                tenant.stop(plugin, None, tenant.Status())
+        self.assertIn("stop", raised.exception.__notes__[0])
+        with self.assertRaisesRegex(RuntimeError, "stop"):
+            tenant.stop(plugin, None, tenant.Status())
+
+    def test_abort_unblocks_a_connected_worker(self):
+        from tools.qualification.wire import RequestBarrier
+        import socket
+        left, right = socket.socketpair()
+        with left, right:
+            gate = RequestBarrier(1)
+            with gate.track(left):
+                gate.abort()
+                right.settimeout(1)
+                self.assertEqual(right.recv(1), b"")
+
     def test_plan(self):
         with patch("subprocess.Popen", side_effect=AssertionError("offline only")):
             with contextlib.redirect_stdout(io.StringIO()) as stream:
@@ -479,7 +584,6 @@ class FamilyQualification(unittest.TestCase):
     def test_early_cliff_survives_a_later_interrupt(self):
         from tools.qualification import perf
         from tools.qualification.runtime import Run
-        from unittest.mock import Mock
         args = self.suite.options(["--batteries", "length_cliffs", "--mode", "quick"])
         row = self.suite.template(args, "qwen4", {})
         run = Run(args, "qwen4", {}, self.root, row, lambda: None)
@@ -585,6 +689,15 @@ class FamilyQualification(unittest.TestCase):
         self.assertEqual(row["verdict"], "FAIL")
         self.assertIn("thinking", str(row["batteries"]))
 
+    def test_text_only_has_no_phantom_vision_check(self):
+        from tools.qualification.runtime import Run
+        args = self.suite.options(["--mode", "quick", "--batteries", "vision_fuzz,length_cliffs"])
+        row = self.suite.template(args, "inkling2", {})
+        run = Run(args, "inkling2", {}, self.root, row, lambda: None)
+        with patch.object(run, "server", return_value=contextlib.nullcontext()), patch.object(self.suite, "native"):
+            self.suite.exercise(run)
+        self.assertEqual(row["batteries"]["vision_fuzz"]["checks"], [])
+
     def test_manifest_and_full_mode(self):
         manifest = self.root / "models.json"
         manifest.write_text(json.dumps({k: {"checkpoint": str(self.root)} for k in self.suite.MODELS}))
@@ -611,7 +724,6 @@ class FamilyQualification(unittest.TestCase):
 
     def test_progress_for_a_single_prefill_dispatch(self):
         from tools.qualification.checks import progress
-        from unittest.mock import Mock
         client = Mock(timeout=1)
         event = dict(client_request_id="long", state="prefilling", prefill_done=0,
                      completion_tokens=0, prompt_tokens=12288)

@@ -85,6 +85,17 @@ def direct(plugin, handle, lines):
     print(json.dumps(nano(command)), flush=True)
 
 
+def stop(plugin, handle, status):
+    primary = sys.exception()
+    try:
+        if plugin.stop(handle, c.byref(status)) or status.value:
+            raise RuntimeError(f"Cannot stop the plugin: {status.value}")
+    except (RuntimeError, OSError, c.ArgumentError) as cleanup:
+        if primary is None:
+            raise
+        primary.add_note(str(cleanup))
+
+
 def main():
     folder = Path(__file__).parent
     local = sys.argv[1] == "nano"
@@ -122,8 +133,7 @@ def main():
         else:
             dispatch(plugin, handle, folder)
     finally:
-        if plugin.stop(handle, c.byref(status)) or status.value:
-            raise RuntimeError(f"Cannot stop the plugin: {status.value}")
+        stop(plugin, handle, status)
 
 
 if __name__ == "__main__":

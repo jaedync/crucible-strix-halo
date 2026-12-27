@@ -77,7 +77,12 @@ def options(argv):
         require(math.isfinite(number) and number > 0, "Use positive finite time limits")
     if args.baseline or args.record_baseline:
         require(PERF in args.batteries and args.mode != "plan", "Run detailed_perf to use a baseline")
-    require(not args.record_baseline or not args.record_baseline.exists(), "Choose a new baseline path")
+    if args.record_baseline:
+        path = args.record_baseline.resolve()
+        out = (args.out_dir or Path("qualification")).resolve()
+        require(path.parent.is_dir() or path.parent == out, "Create the baseline folder before the run")
+        require(not path.exists() and path not in (out, out / "report.md", out / "report.json"),
+                "Choose a new baseline path")
     args.bin_dir = args.bin_dir.expanduser().resolve()
     if not args.plugin_dir:
         args.plugin_dir = args.bin_dir if any(args.bin_dir.glob("libcrucible_*.so")) else args.bin_dir.parent / "lib"
@@ -147,6 +152,11 @@ def native_checks(run):
         keys = [k for k in keys if k != VISION]
     if not keys:
         return
+    with run.test("native server", *keys):
+        serve_native(run, keys, image_keys)
+
+
+def serve_native(run, keys, image_keys):
     visual = run.family not in TEXT_ONLY and bool(image_keys)
     slots = 8 if run.selected(EXACT, PERF) else 1
     started = False
@@ -185,12 +195,7 @@ def exercise(run):
     if run.disk:
         with run.test("disk budget", CACHE):
             run.disk_bytes()
-    keys = run.selected(EXACT, GUARD, CLIFF, SOAK, PERF, VISION)
-    if keys == [VISION] and run.family in TEXT_ONLY:
-        native_checks(run)
-    elif keys:
-        with run.test("native server", *keys):
-            native_checks(run)
+    native_checks(run)
     if run.separate_exact and run.selected(EXACT, GUARD):
         with run.test("exact server", *run.selected(EXACT, GUARD)), run.server("exact", 8, exact=True):
             perf.exact_matrix(run)
@@ -222,9 +227,12 @@ def qualify(args, targets):
                 with run.test("baseline", PERF):
                     report.compare(run, reference)
         statuses = {r["verdict"] for r in row["batteries"].values()}
-        failed = "PASS" not in statuses or not statuses <= {"PASS", "N/A"}
-        row["verdict"] = "FAIL" if failed else "PASS"
-    result["verdict"] = "PASS" if all(r["verdict"] == "PASS" for r in rows.values()) else "FAIL"
+        if statuses == {"N/A"}:
+            row["verdict"] = "N/A"
+        else:
+            row["verdict"] = "PASS" if statuses <= {"PASS", "N/A"} else "FAIL"
+    verdicts = {r["verdict"] for r in rows.values()}
+    result["verdict"] = "PASS" if "PASS" in verdicts and "FAIL" not in verdicts else "FAIL"
     data = report.save(result, args.out_dir)
     if args.record_baseline:
         with args.record_baseline.open("x") as out:
