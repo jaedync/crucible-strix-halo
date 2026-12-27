@@ -978,6 +978,38 @@ void ExpectVisionError(Fn run) {
   assert(false && "invalid vision input was accepted");
 }
 
+void TestGeneratedMediaIds(const fs::path& root, const HostVisionWeights& vision) {
+  const auto& g = kMuseGlimmerTiny;
+  st::Checkpoint ck(CreateSyntheticTargetPack(root / "reserved", g, false, 22).string());
+  auto w = LoadHostModelWeights(ck, g);
+  crucible::ffi::OpenRequest req;
+  req.ids = {1, 11, 17};
+  req.default_stop = false;
+  req.max_tokens = 2;
+  MuseGlimmerCpuState prefix(g, 64);
+  auto logits = ForwardTokensCpu(w, req.ids, prefix);
+  int winner = DFlashArgmax(logits.data(), g.vocab);
+  for (int id : {vision.geom.image_id, vision.geom.video_id}) {
+    // Force a reserved prediction without changing the input table or the cached prefix.
+    auto* rows = w.lm_head.dense.data();
+    if (id != winner) std::swap_ranges(rows + winner * g.hidden, rows + (winner + 1) * g.hidden, rows + id * g.hidden);
+    winner = id;
+    for (bool enabled : {false, true}) {
+      auto state = prefix;
+      const int token = enabled ? 0 : id;
+      const auto expected = ForwardTokensCpu(w, {&token, 1}, state);
+      std::vector<float> actual;
+      crucible::ffi::muse_glimmer::MuseGlimmerHostSession session(w, 1, 64, 16, 0, &actual, enabled ? &vision : nullptr);
+      session.Open(1, req);
+      size_t cursor = 0;
+      const auto events = session.PrefillChunk(1, cursor);
+      assert(events.size() == 1 && events.front().token == id);
+      session.Step({1});
+      assert(actual == expected);
+    }
+  }
+}
+
 void TestVisionPack(const fs::path& root) {
   std::string config = MakeTinyTargetConfigJson(kMuseGlimmerTiny);
   config.insert(1, vision_fixture::kConfigFields);
@@ -1021,6 +1053,7 @@ void TestVisionPack(const fs::path& root) {
       return LoadVisionWeights(ck, v);
     };
     auto weights = pack();
+    if (!quant) TestGeneratedMediaIds(root, weights);
     const auto rgb = vision_fixture::Pixels(56, 84, 11);
     const auto embedding = EncodeVisionCpu(weights, 56, 84, rgb);
     assert(embedding.size() == 6 * 128);

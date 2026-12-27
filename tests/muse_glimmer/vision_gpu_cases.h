@@ -71,6 +71,13 @@ static void TestVisionGpu(const fs::path& root, bool quant, hipStream_t stream) 
   auto hw = LoadHostModelWeights(ck, g);
   auto dw = UploadMuseCheckpoint(ck, g);
   MuseDeviceWorkspace ws(g, 64, 64, dw.lm_head.out_dim);
+  ws.vision = &v;
+  // Generated placeholders have no image features. Only the target maps these IDs to zero.
+  auto decode = [&](std::vector<int> ids) {
+    MuseDeviceState state(g, 64, KvFormat::kF32);
+    return ForwardTokensGpu(dw, ids, state, ws, false, stream, ForwardLogitsMode::kAllRows);
+  };
+  CHECK(decode({v.image_id, v.video_id}) == decode({0, 0}));
   for (bool exact : {true, false}) {
     std::vector<int> prompt{1};
     std::vector<std::vector<float>> encoded_cpu, encoded_gpu;
@@ -156,6 +163,13 @@ static void RunImageServe(const crucible_plugin_v1_t& vt, const std::string& tar
         else send(R"({"op":"step","request_ids":[)" + key + "]}");
       }
       CHECK(SawDoneFor(lines, start, id));
+      if (spec && count > 1) {
+        int steps = 0;
+        for (size_t j = start; j < lines.size(); ++j) {
+          if (ParseJsonIntField(lines[j], "\"spec_steps\":", steps)) break;
+        }
+        CHECK(steps > 0);
+      }
     }
     return CollectEventTokensFor(lines, start, id);
   };

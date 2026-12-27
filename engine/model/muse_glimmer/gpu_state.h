@@ -392,6 +392,7 @@ struct MusePrefixCache {
 // Target device workspace shared across one in-flight forward pass.
 struct MuseDeviceWorkspace {
   MuseGlimmerGeometry geom;
+  const VisionGeometry* vision = nullptr;  // Owned by the engine, fixed for the session.
   int max_tokens = 0;
   int max_logit_rows = 0;
   int vocab_stride = 0;

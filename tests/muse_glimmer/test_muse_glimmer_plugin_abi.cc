@@ -226,8 +226,8 @@ static std::string FormatIntArray(const std::vector<int>& ids) {
 static void TestVisionProtocol(const crucible_plugin_v1_t& vt, const fs::path& path) {
   WriteTinyMuseCheckpoint(path, true);
   const auto dir = path.string();
-  auto image = WriteImage(dir, 7);
-  auto other = WriteImage(dir, 17);
+  auto image = WriteImage(dir, 170);
+  auto other = WriteImage(dir, 211);
   const char* args[] = {"--streams", "1", "--vision", "1", "--ctx", "64", "--cache-mib", "32", "--prefill", "2"};
   crucible_serve_cfg_t cfg{};
   cfg.struct_size = sizeof(cfg);
@@ -255,9 +255,10 @@ static void TestVisionProtocol(const crucible_plugin_v1_t& vt, const fs::path& p
   reject(image + "," + other);
   reject(R"({"offset":1})");
   for (auto [key, bad] : {std::pair{"\"offset\":1", "\"offset\":0"}, {"\"width\":84", "\"width\":82"},
-                          {"7.rgb", "17.rgb"}, {"7.rgb", "absent.rgb"}, {"7.rgb", "link.rgb"},
+                          {"170.rgb", "211.rgb"}, {"170.rgb", "absent.rgb"}, {"170.rgb", "link.rgb"},
+                          {"\"offset\":1", "\"offset\":1.0000000000000001"}, {"\"width\":84", "\"width\":84.000000000000001"},
                           {"\"width\":84", "\"width\":84,\"width\":84"}}) {
-    if (std::string(bad) == "link.rgb") fs::create_symlink("7.rgb", path / "link.rgb");
+    if (std::string(bad) == "link.rgb") fs::create_symlink("170.rgb", path / "link.rgb");
     std::string input = image;
     input.replace(input.find(key), std::strlen(key), bad);
     reject(input);
@@ -270,12 +271,15 @@ static void TestVisionProtocol(const crucible_plugin_v1_t& vt, const fs::path& p
   };
   CHECK(open(image) == 0);
   // After staging, a different file at the same path cannot affect the in-flight request.
-  fs::rename(path / "7.rgb", path / "saved.rgb");
+  fs::rename(path / "170.rgb", path / "saved.rgb");
   const auto cold = finish(0);
   reject(image);
-  fs::rename(path / "saved.rgb", path / "7.rgb");
+  fs::rename(path / "saved.rgb", path / "170.rgb");
   CHECK(open(other) == 0);
-  finish(0);
+  const auto different = finish(0);
+  // PyTorch greedy IDs on the same prompt with two different RGB fixtures.
+  CHECK(cold == std::vector<int>{130});
+  CHECK(different == std::vector<int>{150});
   CHECK(open(image) == 7);
   CHECK(finish(7) == cold);
   send(R"({"op":"shutdown"})");

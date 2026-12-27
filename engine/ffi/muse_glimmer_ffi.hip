@@ -205,6 +205,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
                        crucible::muse_glimmer::DestroyMuseDFlashGraphsTu) {
     crucible::muse_glimmer::ReserveFp16Tile(ws_, dw_, crucible::NumericsExact());
     if (vision_) {
+      ws_.vision = &vision_->tower.geom;
       vision_ws_ = std::make_unique<crucible::muse_glimmer::VisionWorkspace>(
           vision_->tower.geom, context, [&](size_t bytes) {
             if (reserve_ && !muse_glimmer::FitsHostReserve(AvailableHostMemoryForStart().value_or(0), bytes, reserve_)) {

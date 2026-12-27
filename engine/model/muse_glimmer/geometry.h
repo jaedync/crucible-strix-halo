@@ -148,6 +148,8 @@ struct VisionGeometry {
   static constexpr float theta = 10000.0f;
   static constexpr float eps = 1e-5f;
   constexpr int HeadDim() const { return hidden / q_heads; }
+  // HF masks reserved IDs before lookup, even when the model generated the ID itself.
+  constexpr int TargetToken(int id) const { return id == image_id || id == video_id ? 0 : id; }
   constexpr bool Full(int layer) const { return (layer + 1) % 4 == 0 || layer == layers - 1; }
   constexpr bool operator==(const VisionGeometry&) const = default;
 };

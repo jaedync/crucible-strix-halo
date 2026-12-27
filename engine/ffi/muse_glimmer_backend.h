@@ -168,7 +168,7 @@ struct MuseOpen {
   std::vector<MuseImage> images;
 };
 
-inline void ParseImages(st::Scanner& s, std::vector<MuseImage>& images) {
+inline void ParseImages(st::Scanner& s, const RequestDialect& dialect, std::vector<MuseImage>& images) {
   constexpr size_t kMaxImages = 256;
   s.Expect('[');
   while (!s.Peek(']')) {
@@ -176,9 +176,9 @@ inline void ParseImages(st::Scanner& s, std::vector<MuseImage>& images) {
     auto& img = images.emplace_back();
     using namespace crucible::muse_glimmer;
     crucible::muse_glimmer::detail::ReadVisionObject(s, {"offset", "height", "width", "digest", "path"}, [&](const std::string& key) {
-      if (key == "offset") img.offset = ConfigInt32(s, "offset");
-      else if (key == "height") img.height = ConfigInt32(s, "height");
-      else if (key == "width") img.width = ConfigInt32(s, "width");
+      if (key == "offset") img.offset = ReadFieldInt(s, dialect, key);
+      else if (key == "height") img.height = ReadFieldInt(s, dialect, key);
+      else if (key == "width") img.width = ReadFieldInt(s, dialect, key);
       else if (key == "digest") img.digest = s.Str();
       else if (key == "path") img.path = s.Str();
       else RefuseOpen(kMuseSessionLabel, "unknown image field");
@@ -527,7 +527,7 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
         auto& r = it->second;
         const double t0 = SteadyNowSeconds();
         mutated = true;
-        const int tok_in[1] = {r.last_token};
+        const int tok_in[1] = {vision_ ? vision_->geom.TargetToken(r.last_token) : r.last_token};
         auto logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, tok_in, r.state, false);
         r.kv_tokens.push_back(r.last_token);
         r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
@@ -796,7 +796,7 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     open.request = ParsePluginOpenRequest(kCaps, json, info_.vocab, 0, [&](const std::string& key, st::Scanner& s, auto&) {
       if (key != "images") return false;
       if (!info_.has_vision) RefuseOpen(kCaps.request.label, "image inputs require --vision 1");
-      ParseImages(s, open.images);
+      ParseImages(s, kCaps.request, open.images);
       return true;
     });
     return open;

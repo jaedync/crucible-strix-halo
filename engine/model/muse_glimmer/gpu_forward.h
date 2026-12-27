@@ -370,6 +370,17 @@ inline void EnqueueMuseForwardSingleBody(
   HIP_OK(hipGetLastError());
 }
 
+// Keep the original IDs for the prefix, penalties and raw DFlash2 anchors. Mask only the
+// target lookup buffer, before graph replay. Prefill spans replace those rows directly.
+inline void UploadTargetTokens(MuseDeviceWorkspace& ws, std::span<const int> tokens, hipStream_t stream,
+                               bool has_images = false) {
+  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), tokens.size_bytes(), hipMemcpyHostToDevice, stream));
+  if (!ws.vision || has_images) return;
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    if (ws.vision->TargetToken(tokens[i]) != tokens[i]) HIP_OK(hipMemsetD32Async(ws.tokens + i, 0, 1, stream));
+  }
+}
+
 inline void EnqueueMuseForwardSingle(
     const MuseDeviceWeights& dw, std::span<const int> tokens, MuseDeviceState& st, MuseDeviceWorkspace& ws,
     bool bf16_act, hipStream_t stream, ForwardLogitsMode logits_mode,
@@ -411,7 +422,7 @@ inline void EnqueueMuseForwardSingle(
 
   const bool exact = force_exact || crucible::NumericsExact();
 
-  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(R) * sizeof(int), hipMemcpyHostToDevice, stream));
+  UploadTargetTokens(ws, tokens, stream, !images.empty());
   const dflash::TreePaths* d_tree = nullptr;
   if (tree) {
     HIP_OK(hipMemcpyAsync(ws.tree_paths, tree, sizeof(dflash::TreePaths), hipMemcpyHostToDevice, stream));
@@ -667,7 +678,7 @@ inline void EnqueueMuseForwardSlots(
 
   const bool exact = force_exact || crucible::NumericsExact();
 
-  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(R) * sizeof(int), hipMemcpyHostToDevice, stream));
+  UploadTargetTokens(ws, tokens, stream);
   const dflash::TreePaths* d_trees = nullptr;
   if (trees) {
     HIP_OK(hipMemcpyAsync(ws.tree_paths, trees->data(), size_t(B) * sizeof(dflash::TreePaths),
