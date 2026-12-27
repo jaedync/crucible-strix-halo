@@ -120,7 +120,7 @@ def ordinary(run, path, stream):
             turn = json.loads(line.split(" ", 1)[1])
             if turn.get("client_request_id") == rid and "tool_tokens" in turn:
                 logged.append(turn["tool_tokens"])
-    require(logged, "Missing tool token accounting")
+    require(logged and all(type(n) is int for n in logged), "Missing tool token accounting")
     require(not any(logged), "The server counted tool tokens on an ordinary turn")
     run.row["usage"][rid] = dict(input_tokens=inp, output_tokens=out, tool_tokens=logged)
 

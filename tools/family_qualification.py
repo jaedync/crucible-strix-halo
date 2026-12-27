@@ -191,7 +191,7 @@ def exercise(run):
     elif keys:
         with run.test("native server", *keys):
             native_checks(run)
-    if run.pack.get("trunk") and run.selected(EXACT, GUARD):
+    if run.separate_exact and run.selected(EXACT, GUARD):
         with run.test("exact server", *run.selected(EXACT, GUARD)), run.server("exact", 8, exact=True):
             perf.exact_matrix(run)
     if GUARD in run.results:

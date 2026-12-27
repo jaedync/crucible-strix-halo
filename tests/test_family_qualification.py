@@ -45,6 +45,8 @@ class Handler(BaseHTTPRequestHandler):
         flags["dflash_enabled"] = "--dflash" in sys.argv and s.fault != "no-draft"
         if s.args.model_id.startswith("muse"):
             arch = "muse_glimmer"
+        if s.args.model_id.startswith("deepseek"):
+            arch = "deepseek_v41"
         if s.fault == "wrong-pack":
             arch = "unexpected"
         routes = {
@@ -120,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
             finish = None if self.server.fault == "unfinished" else "stop"
             events = [dict(choices=[dict(delta=message, finish_reason=finish)]), dict(usage=usage), "[DONE]"]
         print("crucible_turn " + json.dumps(dict(client_request_id=self.rid,
-                                               tool_tokens=int(self.server.fault == "accounting"))), flush=True)
+                                               tool_tokens=None if self.server.fault == "null-tool" else int(self.server.fault == "accounting"))), flush=True)
         if not req["stream"]:
             return self.reply(out)
         self.begin()
@@ -201,7 +203,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.rid.startswith("fair-long"):
             self.stream(req, len(req["prompt"]), 0, 20)
             return
-        self.reply({"error": {"message": "The request was cancelled."}}, 499)
+        if not decoding:
+            self.reply({"error": {"code": "request_cancelled"}}, 499)
+            return
+        self.begin()
+        if s.fault == "stop-cancel":
+            self.event({"choices": [{"text": "cancel", "finish_reason": "stop"}]})
+        else:
+            self.event({"error": {"code": "request_cancelled"}})
+        if s.fault != "cancel-truncated":
+            self.event("[DONE]")
 
     def stream(self, req, n, cached, token):
         s, count, spec = self.server, req["max_tokens"], req.get("spec", 0)
@@ -246,6 +257,8 @@ def serve():
     folder = Path(a.state_dir) if a.state_dir else None
     with ThreadingHTTPServer(("127.0.0.1", a.port), Handler) as s:
         s.args, s.fault = a, os.environ.get("QUAL_FAULT")
+        if s.fault == "override" and any(k in os.environ for k in ("CRUCIBLE_MOE_TOP_K", "CRUCIBLE_MTP_SIDECAR")):
+            raise ValueError("Unexpected model override")
         s.vision = "--no-vision" not in sys.argv and s.fault != "novision"
         s.gates, s.active, s.release, s.reloads, s.opens = {}, {}, threading.Event(), 0, 0
         s.bridge = Path(a.engine).parent if a.engine and not a.engine.endswith(".so") else None
@@ -333,7 +346,7 @@ class FamilyQualification(unittest.TestCase):
             "length_cliffs": {"cliff": "2047"},
             "vision_fuzz": {"collision": "collision", "png": "500", "count": "500", "followup": "follow"},
             "warm_cancel_soak": {"leak": "leak"},
-            "guards_protocol": {"guard": "overhead", "usage": "usage", "json": "JSON", "tool": "tool", "accounting": "tool"},
+            "guards_protocol": {"guard": "overhead", "usage": "usage", "json": "JSON", "tool": "tool", "accounting": "tool", "null-tool": "tool"},
         }
         for battery, cases in mutants.items():
             for fault, symptom in cases.items():
@@ -358,6 +371,26 @@ class FamilyQualification(unittest.TestCase):
                 self.assertEqual(argv[3], self.root)
             if family == "inkling2":
                 self.assertEqual(argv[2], "--gpu")
+
+    def test_cancel_terminator_and_error_code(self):
+        for fault in ("cancel-truncated", "stop-cancel"):
+            with self.subTest(fault=fault):
+                row = self.exercise("warm_cancel_soak", fault)
+                self.assertEqual(row["verdict"], "FAIL")
+                self.assertIn("cancel-decode", str(row["batteries"]["warm_cancel_soak"]["errors"]))
+
+    def test_cancel_keepalive_deadline(self):
+        from tools.qualification.checks import cancelled
+        reply = io.BytesIO(b": keepalive\n" * 40)
+        reply.status = 200
+        with patch("time.monotonic", side_effect=[i * 0.5 for i in range(40)]):
+            with self.assertRaises(TimeoutError):
+                cancelled(reply, 1)
+
+    def test_ignore_unmanaged_overrides(self):
+        with patch.dict(os.environ, CRUCIBLE_MOE_TOP_K="2", CRUCIBLE_MTP_SIDECAR="other"):
+            row = self.exercise("length_cliffs", "override")
+        self.assertEqual(row["verdict"], "PASS", row["batteries"])
 
     def test_preemption_during_startup_is_terminal_even_if_stop_fails(self):
         from tools.qualification.runtime import Run
@@ -483,6 +516,18 @@ class FamilyQualification(unittest.TestCase):
         row = self.exercise("guards_protocol", "no-grammar")
         self.assertEqual(row["verdict"], "PASS", row["batteries"])
         self.assertIn("constraint_unsupported", str(row["batteries"]))
+
+    def test_deepseek_keeps_exact_matrix_separate_from_shipping_prefill(self):
+        args = self.suite.options(["--mode", "quick", "--family", "deepseekv41", "--checkpoint", str(self.root),
+                                   "--bin-dir", str(self.root), "--batteries", "concurrency_exact,length_cliffs"])
+        entry = self.suite.packs(args)["deepseekv41"]
+        row = self.suite.template(args, "deepseekv41", entry)
+        run = self.suite.Run(args, "deepseekv41", entry, self.root, row, lambda: None)
+        self.suite.exercise(run)
+        phases = {r["phase"]: r for r in row["servers"]}
+        self.assertFalse(phases["native"]["exact"])
+        self.assertTrue(phases["exact"]["exact"])
+        self.assertTrue(row["samples"]["exact.c8.spec7"]["ids_match"])
 
     def test_trunk_does_not_disable_exact_comparisons(self):
         args = self.suite.options(["--mode", "quick", "--family", "nemochonk", "--checkpoint", str(self.root),

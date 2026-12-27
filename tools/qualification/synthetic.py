@@ -1,11 +1,10 @@
 """Use repository test targets where available. Run synthetic IDs through the selected library otherwise."""
 import contextlib
 import io
-import os
 import subprocess
 from pathlib import Path
 
-from tools.qualification.runtime import SYNTH
+from tools.qualification.runtime import SYNTH, environment
 from tools.qualification.wire import require
 from tools.release_perf_canary import MODELS, check_spills
 
@@ -54,7 +53,7 @@ def exercise(run):
         argv = command(build, run.family, plugin, run.folder)
         if argv:
             proc = subprocess.run(argv, timeout=run.args.timeout, capture_output=True, text=True,
-                                  errors="replace", env=dict(os.environ, TMPDIR=str(run.folder)))
+                                  errors="replace", env=environment(run.folder))
             require(proc.returncode == 0, f"Synthetic exit {proc.returncode}: {(proc.stdout + proc.stderr)[-600:]}")
             run.note(SYNTH, f"Passed {argv[0].name}.")
         # Nano's target checks only the ABI. The Qwen builds have no dedicated synthetic E2E target.

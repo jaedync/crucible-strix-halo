@@ -23,7 +23,7 @@ def performance(metrics):
 
 def fingerprint(row):
     native, = [s for s in row["servers"] if s["phase"] == "native"]
-    return tuple(native.get(key) for key in ("manifest", "draft", "vision", "context", "streams", "exact"))
+    return tuple(native.get(key) for key in ("manifest", "draft", "vision", "context", "streams", "exact", "effective"))
 
 
 def compare(run, reference):

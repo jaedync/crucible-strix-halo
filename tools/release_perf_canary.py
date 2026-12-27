@@ -314,9 +314,12 @@ def decode_evidence(client, rows, spec):
     proposals = sum(row["draft_n"] for row in rows)
     rounds = sum(row["draft_rounds"] for row in rows)
     verified = full.count("verify_step") + (full.count("spec_step") if count == 1 else 0)
-    minimum = max(0, proposals - max_proposals * narrow)
+    minimum = max(0, proposals - max_proposals * narrow) if spec else 0
     if spec and (not verified or not minimum or rounds > sum(map(len, groups)) or proposals > max_proposals * rounds):
         raise ValueError(f"C={count} spec={spec}: cannot confirm full-width draft activity")
+    if spec and count > 1 and getattr(client, "model", None) == MODELS["muse_glimmer"]:
+        if client.json("/v1/identity")["effective_runtime_flags"]["crucible_exact"]:
+            return dict(ar_rows=None, full_width_commands=len(full), verification="serial")
     return dict(ar_rows=None if spec else count, full_width_commands=len(full),
                 full_width_proposals_min=minimum)
 

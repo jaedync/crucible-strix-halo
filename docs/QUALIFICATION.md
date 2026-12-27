@@ -22,6 +22,9 @@ Use `--trunk DIR` for the optional Nano overlay, or add `trunk` to its manifest 
 The server rejects this overlay in exact mode.
 With the overlay, the suite uses a separate exact server for the greedy matrix.
 It uses the shipping settings for throughput, cache pressure, and the guard.
+DeepSeek also uses separate shipping and exact servers in quick mode.
+Its performance mode uses the shipping path. Full mode uses exact prefill.
+The suite removes inherited `CRUCIBLE_*` overrides before startup.
 For Muse, add `--drafter DIR` to test speculation.
 
 ~~~sh
@@ -105,6 +108,8 @@ Use `--batteries` to select checks separately.
   Use `--require-vision` to fail on text-only families.
 - `warm_cancel_soak` checks prefill cancellation, decode cancellation, client disconnect, and recovery.
   The suite uses request states, not a delay after submission.
+  A cancellation requires `request_cancelled` and the correct HTTP or stream ending.
+  The settlement deadline includes the cancellation response.
   A single prefill command can report zero completed rows until decode starts.
 - `guards_protocol` checks Chat, Messages, and Responses with both transfer modes.
   It also checks JSON and a named tool call.

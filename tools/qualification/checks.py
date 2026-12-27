@@ -1,14 +1,14 @@
 """Use cold greedy IDs as the oracle. Observe server progress before interrupting a request."""
 import json
-import os
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
-from tools.qualification.runtime import CACHE, SOAK
-from tools.qualification.wire import COMPLETE, require, wait_for
+from tools.qualification.runtime import CACHE, SOAK, environment
+from tools.qualification.wire import COMPLETE, bounded, require, wait_for
 
 
 def parity(row, reference):
@@ -28,7 +28,7 @@ def tenant(run):
         # The server refuses subprocess engines for this family. Keep HIP in a disposable child.
         plugin = run.args.plugin_dir / "libcrucible_nemochonk.so"
         cmd = [sys.executable, "-I", Path(__file__).with_name("tenant.py"), "nano", run.pack["checkpoint"], plugin]
-        env = dict(os.environ, CRUCIBLE_EXACT="1", TMPDIR=str(run.folder), XDG_CACHE_HOME=str(run.folder))
+        env = environment(run.folder, CRUCIBLE_EXACT="1")
         result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=run.args.startup_timeout)
         require(result.returncode == 0, f"Nano tenant probe exited {result.returncode}: {result.stderr[-800:]}")
         run.metrics.update(json.loads(result.stdout))
@@ -158,6 +158,29 @@ def drain(c):
     return not c.json("/v1/requests")["data"] and health["active"] == health["queued"] == 0
 
 
+def cancelled(response, deadline):
+    if response.status == 499:
+        body = json.loads(b"".join(bounded(response, deadline)))
+        require(body["error"]["code"] == "request_cancelled", "Wrong HTTP cancellation code")
+        return
+    require(response.status == 200, f"Unexpected cancellation HTTP {response.status}")
+    error = False
+    for raw in bounded(response, deadline):
+        if not raw.startswith(b"data:"):
+            continue
+        data = raw[5:].strip()
+        if data == b"[DONE]":
+            require(error, "Missing cancellation error")
+            return
+        require(not error, "Unexpected event after cancellation")
+        packet = json.loads(data)
+        require(not any(c.get("finish_reason") for c in packet.get("choices", [])), "Request finished before cancel")
+        if "error" in packet:
+            require(packet["error"]["code"] == "request_cancelled", "Wrong stream cancellation code")
+            error = True
+    raise ValueError("Truncated cancellation stream")
+
+
 def interrupt(run, label):
     c = run.client
     prefill = label == "cancel-prefill"
@@ -168,14 +191,19 @@ def interrupt(run, label):
         run.metrics[label + ".progress"] = row["prefill_done"] if prefill else row["completion_tokens"]
         if "age_ms" in row:
             run.metrics[label + ".age_ms"] = row["age_ms"]
+        start = time.monotonic()
+        deadline = start + run.args.settle_timeout
         if label != "disconnect":
             number = row["id"]
             ack = c.json(f"/v1/requests/{number}/cancel", {})
             require(ack == dict(id=number, status="cancelled"), "Missing cancel acknowledgement")
+            conn.sock.settimeout(min(c.timeout, max(0.001, deadline - time.monotonic())))
             with closing(conn.getresponse()) as response:
-                body = response.read()
-                require(response.status in (200, 499) and b"cancel" in body.lower(), "Missing cancel response")
-    wait_for(lambda: drain(c), run.args.settle_timeout, "Active request or slot leak")
+                cancelled(response, deadline)
+    error = "Active request or slot leak after cancellation deadline"
+    wait_for(lambda: drain(c), deadline - time.monotonic(), error)
+    run.metrics[label + ".drain_ms"] = (time.monotonic() - start) * 1000
+    require(time.monotonic() <= deadline, error)
     c.complete(c.prompt(64, 81), 2)
 
 

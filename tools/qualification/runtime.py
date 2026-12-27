@@ -43,6 +43,12 @@ def sidecars(pack):
     return hashes
 
 
+def environment(folder, **flags):
+    # A model override from the caller could change the weights behind a baseline.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CRUCIBLE_")}
+    return dict(env, TMPDIR=str(folder), XDG_CACHE_HOME=str(folder), CRUCIBLE_NO_UPDATE_CHECK="1", **flags)
+
+
 def spec_limit(family, drafter):
     if family == "muse_glimmer":
         return 15 if drafter else 0
@@ -81,6 +87,8 @@ class Run:
         self.model = MODELS[family]
         self.row["config"]["sidecars"] = sidecars(pack)
         self.spec = spec_limit(family, pack.get("drafter"))
+        # The exact DeepSeek path uses row-invariant GEMV even on long prompts.
+        self.separate_exact = bool(pack.get("trunk")) or (family == "deepseekv41" and args.mode != "full")
         self.deep = 65536 if args.mode == "full" else 16384
         self.ctx = self.deep + 2048
         self.disk = family not in TEXT_ONLY and CACHE in args.batteries
@@ -189,17 +197,18 @@ class Run:
         require(not vision or self.vision, "The server did not enable vision")
         info = {k: server[k] for k in ("version", "commit", "model")}
         info["manifest"] = (server.get("weights") or {}).get("manifest_sha256")
+        info["effective"] = {k: flags.get(k) for k in ("crucible_moe_top_k", "crucible_moe_alpha_norm",
+                              "crucible_kv_cache_dtype", "crucible_ple_host", "mtp_window", "dflash_tree", "lookup")}
         self.row["servers"].append(dict(info, phase=name, streams=streams, exact=exact, vision=self.vision,
                                         guard=guard, context=health["context"], draft=flags["dflash_enabled"], trunk=trunk))
 
     @contextmanager
     def server(self, name, streams=1, *, exact=None, guard="off", disk=False, vision=False, plugin=None):
         if exact is None:
-            exact = not self.pack.get("trunk")
+            exact = not self.separate_exact
         port = port_number()
         cmd = self.command(name, streams, guard, port, disk, vision)
-        env = dict(os.environ, CRUCIBLE_EXACT=str(int(exact)), CRUCIBLE_PLUGIN_DIR=str(self.args.plugin_dir),
-                   CRUCIBLE_NO_UPDATE_CHECK="1", TMPDIR=str(self.folder), XDG_CACHE_HOME=str(self.folder))
+        env = environment(self.folder, CRUCIBLE_EXACT=str(int(exact)), CRUCIBLE_PLUGIN_DIR=str(self.args.plugin_dir))
         if plugin:
             cmd.extend(["--engine", str(plugin)])
         if self.family == "flashnext":
