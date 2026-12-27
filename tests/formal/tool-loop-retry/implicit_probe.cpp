@@ -1,5 +1,5 @@
 // CPU reproducer. Use the same call syntax as structured/nemochonk.rs:103-118,190-210.
-#include "engine/runtime/constraint_vocab.h"
+#include "runtime/constraint_vocab.h"
 #include <cassert>
 #include <iostream>
 

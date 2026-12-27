@@ -25,7 +25,7 @@ def main():
         subprocess.run(['cmake', '--build', build, '-j4', '--target', 'crucible_constraint'], check=True)
         source = Path(__file__).with_name('implicit_probe.cpp')
         binary = build / 'probe'
-        subprocess.run(['c++', '-std=c++20', '-I', ROOT, source, '-L', build, '-lcrucible_constraint',
+        subprocess.run(['c++', '-std=c++20', '-I', ROOT / 'engine', source, '-L', build, '-lcrucible_constraint',
                         '-lcrucible_xgr_core', '-pthread', '-o', binary], check=True)
         subprocess.run([binary, tokenizer], check=True)
 
