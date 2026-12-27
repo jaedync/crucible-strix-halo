@@ -174,10 +174,13 @@ def solo_compare(run, rows, spec):
 
 def matrix(run):
     keys = run.selected(EXACT, GUARD, PERF)
+    base = None
     with run.test("C=1 spec=0 reference", *keys):
         base = run.client.complete(run.client.prompt(256, 65), run.args.decode_tokens)
         if 0 in run.solo:
             parity(base, run.solo[0])
+    if base is None:
+        return
     if not run.spec:
         for key in keys:
             run.note(key, "Supply a drafter to test speculative decode.")

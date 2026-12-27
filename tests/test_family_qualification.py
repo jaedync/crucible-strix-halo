@@ -49,6 +49,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
         s = self.server
+        if s.fault == "no-reference" and len(req.get("prompt", [])) == 256 and not self.rid.startswith("wave"):
+            return self.reply(dict(error="reference unavailable"), 500)
         if self.path.endswith("/cancel"):
             rid = int(self.path.split("/")[-2])
             if s.fault != "leak":
@@ -318,6 +320,33 @@ class FamilyQualification(unittest.TestCase):
         row = self.exercise("detailed_perf", "none", "--baseline", path, mode="perf")
         self.assertEqual(row["verdict"], "FAIL")
         self.assertIn(key, " ".join(row["batteries"]["detailed_perf"]["errors"]))
+
+    def test_failed_reference_has_a_report(self):
+        row = self.exercise("concurrency_exact", "no-reference")
+        self.assertEqual(row["verdict"], "FAIL")
+        self.assertIn("reference unavailable", str(row["batteries"]))
+
+    def test_baseline_contract(self):
+        from types import SimpleNamespace
+        from tools.qualification.report import compare
+        from tools.qualification.runtime import Run
+        for metric, values in [("cold.2048.prefill_tok_s", [97, 96.99]), ("decode.c1.plain.itl_p95_ms", [103, 103.01])]:
+            args = self.suite.options(["--mode", "perf", "--family", "qwen4", "--batteries", "detailed_perf"])
+            row = self.suite.template(args, "qwen4", {})
+            row["servers"] = [dict(phase="native", manifest="one")]
+            row["metrics"][metric] = 100
+            row["batteries"]["detailed_perf"]["verdict"] = "PASS"
+            ref = json.loads(json.dumps(dict(schema=1, families=dict(qwen4=row))))
+            run = SimpleNamespace(family="qwen4", row=row, metrics=row["metrics"], args=args)
+            run.results = row["batteries"]
+            run.fail = lambda *a: Run.fail(run, *a)
+            for value in values:
+                run.metrics[metric] = value
+                compare(run, ref)
+                self.assertEqual(run.results["detailed_perf"]["verdict"], "PASS" if value == values[0] else "FAIL")
+            row["servers"][0]["manifest"] = "two"
+            with self.assertRaisesRegex(ValueError, "checkpoint"):
+                compare(run, ref)
 
     def test_sanitized(self):
         raw = "/home/" + "operator/demo 10." + "20.30.40 Bearer " + "examplevalue"

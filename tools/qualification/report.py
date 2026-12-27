@@ -21,10 +21,16 @@ def performance(metrics):
             k.endswith(("_tok_s", "_ms", ".acceptance"))}
 
 
+def fingerprint(row):
+    native, = [s for s in row["servers"] if s["phase"] == "native"]
+    return tuple(native.get(key) for key in ("manifest", "draft", "vision", "context", "streams", "exact"))
+
+
 def compare(run, reference):
     require(reference.get("schema") == 1, "Unknown baseline schema")
     prior = reference["families"][run.family]
     require(prior["config"] == run.row["config"], "Baseline settings differ")
+    require(fingerprint(prior) == fingerprint(run.row), "The checkpoint or server layout differs")
     require(prior["batteries"][PERF]["verdict"] == "PASS", "Incomplete performance baseline")
     current = run.metrics
     old = prior["metrics"]
