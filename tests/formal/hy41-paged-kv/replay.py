@@ -61,6 +61,10 @@ def format_list(xs):
     return ','.join(str(x) for x in xs) if xs else '-'
 
 
+def encode_key(key):
+    return [key['tenant'], key['depth'], key['tag'], key['imgTag'], key['prefixImg']]
+
+
 def encode_store(st):
     """The checkpoint store: grid payloads, tails, the order of use, what Rank() gives, the bytes, and the upgraded payloads.
 
@@ -136,7 +140,7 @@ def encode_traces(traces_path):
                     args = [picks['slot']]
                 elif action == 'storeOptional':
                     k = unwrap(states[step_i - 1]['st'])['nodes'][picks['nid']]['key']
-                    args = [k['tenant'], k['depth'], k['tag'], k['imgTag'], int(bool(picks['keepTail']))]
+                    args = [*encode_key(k), int(bool(picks['keepTail']))]
                 elif action == 'decodeStep':
                     args = [picks['slot'], picks['addTokens'], int(bool(picks['allowPreempt']))]
                 elif action == 'forkSeq':
@@ -153,7 +157,7 @@ def encode_traces(traces_path):
                     args = [picks['pid']]
                 elif action in ('corruptDiskPage', 'corruptDiskCkpt'):
                     k = picks['key']
-                    args = [k['tenant'], k['depth'], k['tag'], k['imgTag']]
+                    args = encode_key(k)
                 elif action == 'shrinkTail':
                     args = [
                         int(bool(picks.get('allowSpillCold', False))),

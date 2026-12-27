@@ -69,13 +69,13 @@ module hy41PagedKv {
   pure val HALF_COST_TOKENS = 2048                              // host_checkpoint_store.h:220 kHalfCostTokens
 
   // ---- Derived bounds per CONFIG ----
-  pure val STORE_CONFIG: bool = CONFIG == "ckpt-cap" or CONFIG == "ckpt-cost" or CONFIG == "ckpt-disk"
+  pure val STORE_CONFIG: bool = CONFIG == "ckpt-cap" or CONFIG == "ckpt-cost" or CONFIG == "ckpt-disk" or CONFIG == "ckpt-image"
   pure val NUM_SLOTS: int = 2
   pure val SLOTS: Set[int] = 0.to(NUM_SLOTS - 1)
 
   pure val PAGES_PER_SEG: int =
     if (CONFIG == "admit-partial") 6
-    else if (CONFIG == "ckpt-cost") 6
+    else if (CONFIG == "ckpt-cost" or CONFIG == "ckpt-image") 6
     else if (CONFIG == "admit-wait" or CONFIG == "ckpt-cap" or CONFIG == "ckpt-disk") 4
     else if (CONFIG == "core" and not(TRACK_WITNESSES)) 3
     else if (CONFIG == "lifo-cap") 1
@@ -98,6 +98,7 @@ module hy41PagedKv {
     else if (CONFIG == "ckpt-cap") Set(5, 6)  // 6: 3 grid or 2 tail. 5: 2 grid, or the floor of 2 tail
     else if (CONFIG == "ckpt-cost") Set(7)    // the floor of 4 grid (8) for a grid payload, and 7 for a tail
     else if (CONFIG == "ckpt-disk") (if (ONE_TEXT) Set(6) else Set(7))
+    else if (CONFIG == "ckpt-image") Set(7)
     else Set(100)
   // A store with a small budget still holds 4 grid payloads (host_checkpoint_store.h:137) or 2 tails (:160). ckpt-cap has a
   // smaller floor: with the floor of the code, two pinned payloads always leave room, so no optional payload is refused.
@@ -112,7 +113,7 @@ module hy41PagedKv {
   pure val MAX_OPENS: int =
     if (MAX_OPENS_OVR > 0) MAX_OPENS_OVR
     else if (CONFIG == "ckpt-cost") 4
-    else if (STORE_CONFIG) 3
+    else if (STORE_CONFIG and CONFIG != "ckpt-image") 3
     else 2
   pure val MAX_DECODE_STEPS: int =
     if (MAX_DECODE_OVR > 0) MAX_DECODE_OVR
@@ -121,27 +122,28 @@ module hy41PagedKv {
     else 1
 
   pure val ALLOW_SPILL: bool =
-    CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "faults" or CONFIG == "spill-reload" or CONFIG == "ckpt-disk" or TRACK_WITNESSES
+    CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "faults" or CONFIG == "spill-reload" or CONFIG == "ckpt-disk" or CONFIG == "ckpt-image" or TRACK_WITNESSES
   pure val ALLOW_CORRUPT_DISK: bool = CONFIG == "spill-reload" or TRACK_WITNESSES
   pure val ALLOW_SHRINK: bool = CONFIG == "faults" or TRACK_WITNESSES
   pure val ALLOW_FAULT_INJECT: bool = CONFIG == "faults"
   pure val ALLOW_FIFO_QUEUE: bool = CONFIG == "admit-wait" or CONFIG == "admit-partial"
   pure val ALLOW_FORK: bool = CONFIG == "core" or CONFIG == "lifo-cap" or TRACK_WITNESSES
-  pure val ALLOW_IMAGES: bool = CONFIG == "spill-reload" or TRACK_WITNESSES
+  pure val ALLOW_IMAGES: bool = CONFIG == "spill-reload" or CONFIG == "ckpt-image" or TRACK_WITNESSES
   pure val ALLOW_EXACT: bool = CONFIG == "ckpt-cap" and not(TRACK_WITNESSES)
   pure val ALLOW_BYPASS_REFRESH: bool = CONFIG == "core" or CONFIG == "spill-reload" or TRACK_WITNESSES
   pure val ALLOW_RESTORE_FAIL: bool = CONFIG == "faults" or TRACK_WITNESSES
   pure val ALLOW_EXPAND_FAIL: bool = CONFIG == "lifo-cap"
   // A refresh of a payload that is already new gives the same state with a higher number, so the TLC checks leave it out.
   pure val MAX_VERSION: int = if (TRACK_WITNESSES) 3 else 2
-  pure val MAX_OPTIONALS: int = if (TRACK_WITNESSES) 4 else if (CONFIG == "ckpt-cap") 1 else 0
+  pure val MAX_OPTIONALS: int = if (TRACK_WITNESSES) 4 else if (CONFIG == "ckpt-cap" or CONFIG == "ckpt-image") 1 else 0
 
   // ---- Types ----
   type BlockKey = {
     tenant: int,
     depth: int,
     tag: int,        // blockTokenTag(branch, depth)
-    imgTag: int,     // blockImageTag(imgMode, depth)
+    imgTag: int,     // the image rows in this block: PageKey::image_digest
+    prefixImg: int,  // the image rows from the start of the text to the end of this block: PageKey::prefix_block_hash has them
   }
 
   type KvContent = {
@@ -388,11 +390,17 @@ module hy41PagedKv {
   pure def prefixSafe(n: int, imgMode: int): bool =
     not(imgMode > 0 and IMG_START < n and n < IMG_END)
 
+  // The images from the start of the text to the end of a block. The rows of the block depend on all of them.
+  pure def prefixImageTag(imgMode: int, blockIdx: int): int = blockImageTag(imgMode, 0, (blockIdx + 1) * PAGE_TOKENS)
+
+  // PageKey (kv_page_pool.h:219-222, 1221-1224). Its hash chains the hash of the block before it, so the key names the whole
+  // text up to the end of the block, with the images. Here tag names the tokens up to there, and prefixImg the images.
   pure def makeBlockKey(tenant: int, branch: int, depth: int, imgMode: int): BlockKey = {
     tenant: tenant,
     depth: depth,
     tag: blockTokenTag(branch, depth),
     imgTag: blockImageTag(imgMode, depth * PAGE_TOKENS, PAGE_TOKENS),
+    prefixImg: prefixImageTag(imgMode, depth),
   }
 
   pure def listRemove(xs: List[int], x: int): List[int] =
@@ -421,7 +429,7 @@ module hy41PagedKv {
       acc.append(segId * PAGES_PER_SEG + (PAGES_PER_SEG - 1 - i))
     )
 
-  pure val EMPTY_KEY: BlockKey = { tenant: -1, depth: -1, tag: -1, imgTag: -1 }
+  pure val EMPTY_KEY: BlockKey = { tenant: -1, depth: -1, tag: -1, imgTag: -1, prefixImg: -1 }
   pure val EMPTY_KV: KvContent = { written: 0, tenant: -1, branch: -1, blockIdx: -1, imgMode: 0 }
   pure val EMPTY_PAGE_UNALLOC: PageDesc = { st: "Unallocated", ref: 0, node: -1, partialLen: 0, kv: EMPTY_KV }
   pure val EMPTY_PAGE_FREE: PageDesc = { st: "Free", ref: 0, node: -1, partialLen: 0, kv: EMPTY_KV }
@@ -522,7 +530,8 @@ module hy41PagedKv {
   pure def storedUids(s: State): Set[int] = s.gridCkpts.keys().union(tailUids(s))
 
   // PassLinkOn (:265-271): the checkpoints after the one that leaves link to the one before it.
-  pure def passLinkOn(s: State, gone: int, before: int): State = {
+  // known is the same checkpoint, found in the texts (knownBefore).
+  pure def passLinkOn(s: State, gone: int, before: int, known: int): State = {
     ...s,
     gridCkpts: s.gridCkpts.keys().mapBy(cid => {
       val g = s.gridCkpts.get(cid)
@@ -532,7 +541,7 @@ module hy41PagedKv {
       acc.append({ ...e,
         before: if (FIX_PASS_LINK and e.before == gone) before else e.before,
         // This tail now depends on the checkpoint before the one that left, so that one is no longer unknown to it.
-        late: if (e.before == gone) e.late.exclude(Set(gone, before)) else e.late.exclude(Set(gone)) })),
+        late: if (e.before == gone) e.late.exclude(Set(gone, known)) else e.late.exclude(Set(gone)) })),
     wit: noteWit(s.wit, "pass-link-on", before > 0 and (
       s.gridCkpts.keys().exists(cid => s.gridCkpts.get(cid).before == gone) or
       s.tailCkpts.indices().exists(i => s.tailCkpts.nth(i).before == gone))),
@@ -544,7 +553,7 @@ module hy41PagedKv {
     if (not(s0.gridCkpts.keys().contains(cid))) s0
     else {
       val s1 = { ...s0, gridCkpts: mapRemoveGrid(s0.gridCkpts, cid), useLru: listRemove(s0.useLru, cid) }
-      passLinkOn(s1, cid, s0.gridCkpts.get(cid).before)
+      passLinkOn(s1, cid, s0.gridCkpts.get(cid).before, knownBefore(s0, cid))
     }
   }
 
@@ -552,7 +561,7 @@ module hy41PagedKv {
   pure def eraseTailCkpt(s: State, tid: int): State = {
     val gone = s.tailCkpts.foldl(0, (acc, e) => if (e.id == tid) e.before else acc)
     val s1 = { ...s, tailCkpts: removeTailById(s.tailCkpts, tid), useLru: listRemove(s.useLru, tailUid(tid)) }
-    passLinkOn(s1, tailUid(tid), gone)
+    passLinkOn(s1, tailUid(tid), gone, knownBefore(s, tailUid(tid)))
   }
 
   // TouchGrid (:89-91)
@@ -709,18 +718,37 @@ module hy41PagedKv {
   // ---- The promise of the store, over whole texts and without the tree ----
   type Text = { uid: int, tenant: int, branch: int, imgMode: int, tokens: int, late: Set[int], age: int, bytes: int }
 
-  // The checkpoints that a request can reach: not the payload that the incoming one replaces. A tail whose page is not in the
-  // tree does not know the incoming checkpoint uid yet.
+  pure def gridText(s: State, cid: int): Text = {
+    val g = s.gridCkpts.get(cid)
+    { uid: cid, tenant: g.tenant, branch: g.branch, imgMode: g.imgMode, tokens: g.tokenPos, late: Set(), age: g.age, bytes: GRID_BYTES }
+  }
+  pure def tailText(e: TailCkpt, late: Set[int]): Text = {
+    uid: tailUid(e.id), tenant: e.tenant, branch: e.branch, imgMode: e.imgMode, tokens: e.tokens, late: late, age: e.age, bytes: e.charge
+  }
+
+  pure def replacedBy(s: State, cid: int, incoming: Place): bool =
+    s.gridCkpts.keys().contains(cid) and incoming.node == s.gridCkpts.get(cid).node and incoming.tokens % PAGE_TOKENS == 0
+
+  // The nearest checkpoint before the stored checkpoint uid in its text, as of the last save.
+  pure def knownBefore(s: State, uid: int): int =
+    if (s.tailCkpts.indices().forall(i => s.tailCkpts.nth(i).late == Set())) 0  // no tail needs it
+    else {
+      val texts = s.tailCkpts.foldl(s.gridCkpts.keys().map(cid => gridText(s, cid)), (acc, e) => acc.union(Set(tailText(e, e.late))))
+      texts.fold(0, (b, c) => if (c.uid == uid) textBefore(texts, c) else b)
+    }
+
+  // The checkpoints that a tail does not know, while the checkpoint uid comes in. A tail whose page is not in the tree
+  // knows no checkpoint that came after the page left. When the incoming one replaces the payload that the tail links to, the
+  // tail takes over the link of that payload.
+  pure def unknownTo(s: State, e: TailCkpt, uid: int, incoming: Place): Set[int] =
+    if (findNode(s, e.parentKey) >= 0) Set()
+    else if (replacedBy(s, e.before, incoming)) e.late.union(Set(uid)).exclude(Set(knownBefore(s, e.before)))
+    else e.late.union(Set(uid))
+
+  // The checkpoints that a request can reach: not the payload that the incoming one replaces.
   pure def storedTexts(s: State, uid: int, incoming: Place): Set[Text] =
-    s.gridCkpts.keys()
-      .filter(cid => not(incoming.node == s.gridCkpts.get(cid).node and incoming.tokens % PAGE_TOKENS == 0))
-      .map(cid => {
-        val g = s.gridCkpts.get(cid)
-        { uid: cid, tenant: g.tenant, branch: g.branch, imgMode: g.imgMode, tokens: g.tokenPos, late: Set(), age: g.age, bytes: GRID_BYTES }
-      }).union(s.tailCkpts.foldl(Set(), (acc, e) => acc.union(Set({
-        uid: tailUid(e.id), tenant: e.tenant, branch: e.branch, imgMode: e.imgMode, tokens: e.tokens,
-        late: if (findNode(s, e.parentKey) < 0) e.late.union(Set(uid)) else Set(), age: e.age, bytes: e.charge
-      }))))
+    s.tailCkpts.foldl(s.gridCkpts.keys().filter(cid => not(replacedBy(s, cid, incoming))).map(cid => gridText(s, cid)),
+      (acc, e) => acc.union(Set(tailText(e, unknownTo(s, e, uid, incoming)))))
 
   // The text of d starts the text of c: equal full blocks with equal images, and equal tokens after them.
   pure def startsText(d: Text, c: Text): bool = {
@@ -824,7 +852,7 @@ module hy41PagedKv {
       }),
       tailCkpts: s.tailCkpts.foldl([], (acc, e) => {
         val c = ranked.get(tailUid(e.id))
-        val late = if (c.at.node >= 0 or not(e.hasParentKey)) Set() else e.late.union(Set(uid))
+        val late = if (c.at.node >= 0 or not(e.hasParentKey)) Set() else unknownTo(s, e, uid, ranked.get(uid).at)
         val linked = { ...e, before: c.before, late: late }
         acc.append(if (tailUid(e.id) == uid) { ...linked, age: 0 } else { ...linked, age: older(e.age) })
       }),
@@ -963,6 +991,37 @@ module hy41PagedKv {
       } else s1
     val s3 = if (reclaimNow and evictedCid > 0) eraseGridCkpt(s2, evictedCid) else s2
     { st: s3, ckptId: evictedCid }
+  }
+
+  // The node and all nodes below it, each one after its children.
+  pure def subtreeLeavesFirst(s: State, nid: int): List[int] = {
+    val down = range(0, MAX_NODES).foldl([nid], (acc, i) =>
+      if (i >= acc.length()) acc else s.nodes.get(acc.nth(i)).children.fold(acc, (xs, c) => xs.append(c)))
+    down.foldl([], (acc, n) => [n].concat(acc))
+  }
+
+  // One node of KvPagePool::EvictColdSubtree (kv_page_pool_segments.h:171-204), after its children left. Only a page of the
+  // retiring segment goes to the disk.
+  type Evicting = { st: State, pending: List[{ pid: int, ps: PendingSpill, ckptId: int }] }
+  pure def evictColdPage(acc: Evicting, nid: int, retiringSeg: int, allowSpill: bool): Evicting = {
+    val pid = acc.st.nodes.get(nid).pageId
+    val key = acc.st.nodes.get(nid).key
+    val kv = acc.st.pages.get(pid).kv
+    val doSpill = allowSpill and segOfPage(pid) == retiringSeg
+    val det = detachColdLeafNode(acc.st, nid, not(doSpill))
+    val s1 = { ...det.st, evictedSincePrune: true }
+    if (not(doSpill)) { ...acc, st: transitionToFree(s1, pid) }
+    else {
+      val s2 = { ...s1, pages: s1.pages.set(pid, { ...s1.pages.get(pid), st: "Spilling", ref: 0, node: -1, partialLen: 0 }) }
+      val hasCkpt = det.ckptId > 0 and s2.gridCkpts.keys().contains(det.ckptId)
+      val gc = if (hasCkpt) s2.gridCkpts.get(det.ckptId) else { tenant: 0, branch: 0, imgMode: 0, exactMode: false, tokenPos: 0, version: 0, node: -1, before: 0, age: 0 }
+      val ps: PendingSpill = {
+        key: key, branch: kv.branch, imgMode: kv.imgMode,
+        hasCkpt: hasCkpt, ckptId: det.ckptId, ckptExact: gc.exactMode,
+        ckptPos: gc.tokenPos, ckptVersion: gc.version, replaceCkpt: s2.upgradedCkpts.contains(det.ckptId),
+      }
+      { st: s2, pending: acc.pending.append({ pid: pid, ps: ps, ckptId: det.ckptId }) }
+    }
   }
 
   // KvPagePool::AttachFullPageToTree (kv_page_pool.h:1190-1211)
@@ -1872,7 +1931,7 @@ module hy41PagedKv {
                   val kv = sRestored.pages.get(allPids.nth(b)).kv
                   kv.written < PAGE_TOKENS or kv.tenant != effTenant or
                   not(branchesAgreeAt(kv.branch, branch, b)) or
-                  blockImageTag(kv.imgMode, b * PAGE_TOKENS, PAGE_TOKENS) != blockImageTag(effImgMode, b * PAGE_TOKENS, PAGE_TOKENS)
+                  prefixImageTag(kv.imgMode, b) != prefixImageTag(effImgMode, b)
                 })
                 val restoredMeta =
                   if (finalMatched > 0 and found.tailId > 0 and tailPresent) {
@@ -2054,10 +2113,11 @@ module hy41PagedKv {
   action storeOptional(nid: int, keepTail: bool): bool = all {
     st.optionalsDone < MAX_OPTIONALS,
     st.nodes.get(nid).alive,
-    prefixSafe((st.nodes.get(nid).key.depth + 1) * PAGE_TOKENS, st.nodes.get(nid).key.imgTag),
+    prefixSafe((st.nodes.get(nid).key.depth + 1) * PAGE_TOKENS, st.pages.get(st.nodes.get(nid).pageId).kv.imgMode),
     (not(keepTail) or st.tailCkpts.length() > 0),
     st' = letSt({ ...st, optionalsDone: st.optionalsDone + 1 }, s0 => {
       val n = s0.nodes.get(nid)
+      val kv = s0.pages.get(n.pageId).kv
       val pos = (n.key.depth + 1) * PAGE_TOKENS
       val resident = if (s0.gridCkpts.keys().contains(n.ckptId)) n.ckptId else 0
       val best = s0.useLru.foldl(0, (b, u) => if (u < TAIL_UID and u != resident) u else b)
@@ -2065,7 +2125,7 @@ module hy41PagedKv {
       val keep = if (keepTail) tailUid(s0.tailCkpts.nth(0).id) else 0
       val cid = s0.nextCkptId + 1
       val payload: GridCkpt = {
-        tenant: n.key.tenant, branch: n.key.tag, imgMode: n.key.imgTag, exactMode: n.key.tenant % 2 == 1, tokenPos: pos,
+        tenant: n.key.tenant, branch: n.key.tag, imgMode: kv.imgMode, exactMode: n.key.tenant % 2 == 1, tokenPos: pos,
         version: 1, node: nid, before: 0, age: 0,
       }
       val stored = storeGridCkpt({ ...s0, nextCkptId: cid }, cid, payload, true, pinned.exclude(Set(0)), keep)
@@ -2073,7 +2133,8 @@ module hy41PagedKv {
       else {
         val sAtt = { ...stored.st, nodes: stored.st.nodes.set(nid, { ...stored.st.nodes.get(nid), ckptId: cid, ckptPos: pos }) }
         val sEr = if (resident > 0) eraseGridCkpt(sAtt, resident) else sAtt
-        { ...sEr, wit: noteWit(sEr.wit, "optional-stored", true) }
+        val w = noteWit(sEr.wit, "optional-stored", true)
+        { ...sEr, wit: noteWit(w, "optional-stored-after-image", kv.imgMode > 0 and n.key.imgTag == 0 and sEr.gridCkpts.get(cid).before > 0) }
       }
     }),
   }
@@ -2359,56 +2420,14 @@ module hy41PagedKv {
         val segStart = tailSeg * PAGES_PER_SEG
         val segEnd = segStart + PAGES_PER_SEG
         val sRet = { ...sCnt, retiringSeg: tailSeg }
-        // Step 1: Evict all ColdCached pages in tail segment (and their subtrees, matching EvictColdSubtree)
+        // Step 1: Evict all ColdCached pages in tail segment, each with its subtree
         val evRes = range(segStart, segEnd).foldl({ st: sRet, pending: [] }, (acc, pid) =>
           if (acc.st.pages.get(pid).st != "ColdCached") acc
           else {
-            val nid = acc.st.pages.get(pid).node
-            val n = acc.st.nodes.get(nid)
-            // Post-order detach cold children first (kv_page_pool_segments.h:162-204)
-            val childRes = n.children.fold({ st: acc.st, pending: acc.pending }, (cAcc, cid) => {
-              val cn = cAcc.st.nodes.get(cid)
-              val cpid = cn.pageId
-              val ckv = cAcc.st.pages.get(cpid).kv
-              val ckey = cn.key
-              val cDoSpill = segOfPage(cpid) == tailSeg and allowSpillCold and ALLOW_SPILL
-              val detC = detachColdLeafNode(cAcc.st, cid, not(cDoSpill))
-              val cs1 = { ...detC.st, evictedSincePrune: true }
-              if (not(cDoSpill)) {
-                { ...cAcc, st: transitionToFree(cs1, cpid) }
-              } else {
-                val cp = cs1.pages.get(cpid)
-                val cs2 = { ...cs1, pages: cs1.pages.set(cpid, { ...cp, st: "Spilling", ref: 0, node: -1, partialLen: 0 }) }
-                val cHasCkpt = detC.ckptId > 0 and cs2.gridCkpts.keys().contains(detC.ckptId)
-                val cgc = if (cHasCkpt) cs2.gridCkpts.get(detC.ckptId) else { tenant: 0, branch: 0, imgMode: 0, exactMode: false, tokenPos: 0, version: 0, node: -1, before: 0, age: 0 }
-                val cps: PendingSpill = {
-                  key: ckey, branch: ckv.branch, imgMode: ckv.imgMode,
-                  hasCkpt: cHasCkpt, ckptId: detC.ckptId, ckptExact: cgc.exactMode,
-                  ckptPos: cgc.tokenPos, ckptVersion: cgc.version, replaceCkpt: cs2.upgradedCkpts.contains(detC.ckptId),
-                }
-                { st: cs2, pending: cAcc.pending.append({ pid: cpid, ps: cps, ckptId: detC.ckptId }) }
-              }
-            })
-            val sLeafFirst = childRes.st
-            val kv = sLeafFirst.pages.get(pid).kv
-            val key = sLeafFirst.nodes.get(nid).key
-            val doSpill = allowSpillCold and ALLOW_SPILL
-            val det = detachColdLeafNode(sLeafFirst, nid, not(doSpill))
-            val s1 = { ...det.st, evictedSincePrune: true }
-            if (not(doSpill)) {
-              { st: transitionToFree(s1, pid), pending: childRes.pending }
-            } else {
-              val p = s1.pages.get(pid)
-              val s2 = { ...s1, pages: s1.pages.set(pid, { ...p, st: "Spilling", ref: 0, node: -1, partialLen: 0 }) }
-              val hasCkpt = det.ckptId > 0 and s2.gridCkpts.keys().contains(det.ckptId)
-              val gc = if (hasCkpt) s2.gridCkpts.get(det.ckptId) else { tenant: 0, branch: 0, imgMode: 0, exactMode: false, tokenPos: 0, version: 0, node: -1, before: 0, age: 0 }
-              val ps: PendingSpill = {
-                key: key, branch: kv.branch, imgMode: kv.imgMode,
-                hasCkpt: hasCkpt, ckptId: det.ckptId, ckptExact: gc.exactMode,
-                ckptPos: gc.tokenPos, ckptVersion: gc.version, replaceCkpt: s2.upgradedCkpts.contains(det.ckptId),
-              }
-              { st: s2, pending: childRes.pending.append({ pid: pid, ps: ps, ckptId: det.ckptId }) }
-            }
+            val order = subtreeLeavesFirst(acc.st, acc.st.pages.get(pid).node)
+            val deep = acc.st.nodes.get(order.nth(0)).key.depth > acc.st.nodes.get(acc.st.pages.get(pid).node).key.depth + 1
+            val sW = { ...acc.st, wit: noteWit(acc.st.wit, "shrink-evicts-three-levels", deep) }
+            order.foldl({ ...acc, st: sW }, (cur, nid) => evictColdPage(cur, nid, tailSeg, allowSpillCold and ALLOW_SPILL))
           }
         )
         // Step 2: Relocate every Active page in tail segment into segments < tailSeg
@@ -2494,6 +2513,7 @@ module hy41PagedKv {
     else if (CONFIG == "spill-reload") Set(66, 128)
     else if (CONFIG == "ckpt-cap") Set(64, 66)
     else if (CONFIG == "ckpt-cost" or CONFIG == "ckpt-disk") Set(130)
+    else if (CONFIG == "ckpt-image") Set(194)
     else Set(66, 128)
 
   // ckpt-disk-tail: one text that also has a tail at 66 tokens, so a request can match a tail while the disk has a longer payload
@@ -2549,6 +2569,7 @@ module hy41PagedKv {
       else if (CONFIG == "ckpt-cap") Set(64, 66)
       else if (CONFIG == "ckpt-cost") Set(64, 66, 128, 130)
       else if (CONFIG == "ckpt-disk") (if (ONE_TEXT) Set(64, 66, 128, 130) else Set(64, 128, 130))
+      else if (CONFIG == "ckpt-image") Set(128, 192, 194)
       else if (CONFIG == "core") Set(64, 66, 128)
       else Set(64, 128)
     ).oneOf()
@@ -2572,7 +2593,7 @@ module hy41PagedKv {
     forkSeq(srcSlot, dstSlot),
 
     nondet slot = SLOTS.oneOf()
-    nondet keepInCache = (if (CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "spill-reload" or CONFIG == "ckpt-cost" or CONFIG == "ckpt-disk") Set(true) else Set(true, false)).oneOf()
+    nondet keepInCache = (if (CONFIG == "admit-wait" or CONFIG == "admit-partial" or CONFIG == "spill-reload" or CONFIG == "ckpt-cost" or CONFIG == "ckpt-disk" or CONFIG == "ckpt-image") Set(true) else Set(true, false)).oneOf()
     releaseSeq(slot, keepInCache),
 
     releaseFifoSeq,
@@ -2638,7 +2659,8 @@ module hy41PagedKv {
         range(0, sl.writtenTokens / PAGE_TOKENS).indices().forall(b => {
           val kv = st.pages.get(sl.pageIds.nth(b)).kv
           val expTen = if (sl.cacheCtrl == "bypass") sl.tenant else sl.baseTenant * 4 + sl.policy * 2 + (if (sl.exactMode) 1 else 0)
-          kv.written == PAGE_TOKENS and kv.tenant == expTen and branchesAgreeAt(kv.branch, sl.branch, b)
+          kv.written == PAGE_TOKENS and kv.tenant == expTen and branchesAgreeAt(kv.branch, sl.branch, b) and
+          prefixImageTag(kv.imgMode, b) == prefixImageTag(sl.imgMode, b)
         }),
         // Restored turn checkpoint matches effective tenant and image mode
         sl.restoredPos == 0 or (sl.restoredTenant == sl.tenant and branchesAgreePrefix(sl.restoredBranch, sl.branch, sl.restoredPos)),
@@ -2747,7 +2769,8 @@ module hy41PagedKv {
       val n = st.nodes.get(nid)
       not(n.alive) or {
         val p = st.pages.get(n.pageId)
-        p.kv.written == PAGE_TOKENS and p.kv.tenant == n.key.tenant
+        p.kv.written == PAGE_TOKENS and p.kv.tenant == n.key.tenant and
+        blockTokenTag(p.kv.branch, n.key.depth) == n.key.tag and prefixImageTag(p.kv.imgMode, n.key.depth) == n.key.prefixImg
       }
     }),
   }
@@ -2765,7 +2788,9 @@ module hy41PagedKv {
     // Every grid checkpoint is at an image-safe grid boundary
     st.gridCkpts.keys().forall(cid => {
       val gc = st.gridCkpts.get(cid)
-      gc.tokenPos > 0 and gc.tokenPos % PAGE_TOKENS == 0 and prefixSafe(gc.tokenPos, gc.imgMode)
+      gc.tokenPos > 0 and gc.tokenPos % PAGE_TOKENS == 0 and prefixSafe(gc.tokenPos, gc.imgMode) and
+      // and its page has the key of its text
+      st.nodes.get(gc.node).key == makeBlockKey(gc.tenant, gc.branch, gc.tokenPos / PAGE_TOKENS - 1, gc.imgMode)
     }),
     // Every tail checkpoint is at an image-safe off-grid position with matching tail bytes
     st.tailCkpts.indices().forall(i => {
@@ -2880,4 +2905,15 @@ module hy41PagedKv {
   val witnessSaveBeforeStored = not(st.wit.contains("save-before-stored"))
   val witnessPassLinkOn = not(st.wit.contains("pass-link-on"))
   val witnessOptionalStored = not(st.wit.contains("optional-stored"))
+  val witnessOptionalAfterImage = not(st.wit.contains("optional-stored-after-image"))
+  val witnessShrinkThreeLevels = not(st.wit.contains("shrink-evicts-three-levels"))
+  // Two pages with equal blocks and different images before them.
+  val witnessImagesOneBlock = NODE_IDS.forall(i => NODE_IDS.forall(j => {
+    val a = st.nodes.get(i)
+    val b = st.nodes.get(j)
+    or {
+      not(a.alive), not(b.alive), a.key == b.key,
+      { ...a.key, prefixImg: 0 } != { ...b.key, prefixImg: 0 },
+    }
+  }))
 }

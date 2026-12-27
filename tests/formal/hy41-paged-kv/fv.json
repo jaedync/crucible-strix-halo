@@ -47,6 +47,10 @@
       "what": "KvPagePool (PlanPrefix, OpenSequence, ForkSequence, MakeTailPrivate, AppendTokens, CanonicalizeCompletedBlocks, AttachGdpCheckpoint, RestoreColdPageAfter, ReleaseSequence, EvictOneColdLeaf, CompleteSpill)"
     },
     {
+      "path": "engine/runtime/kv_page_pool_types.h",
+      "what": "the hash of a page key: the tenant, the hash of the block before it, the tokens and the images of the block"
+    },
+    {
       "path": "engine/runtime/kv_page_pool_segments.h",
       "what": "BeginShrinkTailSegment, FinalizeShrinkTailSegment, RelocateActivePage, PopLowestFreePage"
     },
@@ -139,6 +143,14 @@
       "expect": "pass"
     },
     {
+      "name": "ckpt-image",
+      "why": "Two texts with equal tokens and equal images in the third page, and different images before it. Their pages, payloads and disk files stay apart, and a payload that the store gets for a page has the links of the text of that page.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"ckpt-image\"" }
+      ],
+      "expect": "pass"
+    },
+    {
       "name": "defect-h1-admit-stale-match",
       "base": "admit-wait",
       "why": "Finding H1 on e031e31: AdmitAndBind uses stale plan and ignores AdmitResult::matched_prefix_pages after WaitForAdmissionSpills, restoring a tail checkpoint over another tenant's uninitialized page.",
@@ -225,7 +237,7 @@
       "base": "core",
       "mirrors": "kv_page_pool.h:222 and hy4flash_paged_kv.h:446 omit tenant from block lookup key",
       "replace": [
-        { "from": "if (n.alive and n.key == key and n.parent == parentId) nid else -1", "to": "if (n.alive and n.key.depth == key.depth and n.key.tag == key.tag and n.key.imgTag == key.imgTag and n.parent == parentId) nid else -1" }
+        { "from": "if (n.alive and n.key == key and n.parent == parentId) nid else -1", "to": "if (n.alive and n.key.depth == key.depth and n.key.tag == key.tag and n.key.imgTag == key.imgTag and n.key.prefixImg == key.prefixImg and n.parent == parentId) nid else -1" }
       ],
       "expect": { "violates": "tenantIsolation" }
     },
@@ -327,6 +339,31 @@
         { "from": "if (optional and storeTotalBytes(s1) + GRID_BYTES > budget)", "to": "if (false and storeTotalBytes(s1) + GRID_BYTES > budget)" }
       ],
       "expect": { "violates": "budgetIsShared" }
+    },
+    {
+      "name": "reach-images-one-block",
+      "base": "ckpt-image",
+      "why": "ckpt-image reaches a tree with two pages that have equal blocks and different images before them, so its pass says something about them.",
+      "replace": [],
+      "expect": { "violates": "witnessImagesOneBlock" }
+    },
+    {
+      "name": "mutant-key-without-ancestors",
+      "base": "ckpt-image",
+      "mirrors": "kv_page_pool_types.h:209 leaves the hash of the block before it out of the page key",
+      "replace": [
+        { "from": "    prefixImg: prefixImageTag(imgMode, depth),", "to": "    prefixImg: 0," }
+      ],
+      "expect": { "violates": "ranksFollowTexts" }
+    },
+    {
+      "name": "mutant-payload-image-of-block",
+      "base": "ckpt-image",
+      "mirrors": "deepseekv41_paged_kv.h:550-564 stores a payload with the images of its last block in place of all images of its text",
+      "replace": [
+        { "from": "branch: n.key.tag, imgMode: kv.imgMode, exactMode", "to": "branch: n.key.tag, imgMode: n.key.imgTag, exactMode" }
+      ],
+      "expect": { "violates": "checkpointSoundness" }
     },
     {
       "name": "mutant-half-budget",
@@ -578,7 +615,9 @@
       "witnessEvictSkipsKept",
       "witnessSaveBeforeStored",
       "witnessPassLinkOn",
-      "witnessOptionalStored"
+      "witnessOptionalStored",
+      "witnessOptionalAfterImage",
+      "witnessShrinkThreeLevels"
     ]
   }
 }

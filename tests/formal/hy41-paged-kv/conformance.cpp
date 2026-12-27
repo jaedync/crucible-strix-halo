@@ -735,7 +735,20 @@ struct TraceRunner {
   }
 
   // Record model-keyed PageKey using model's effective tenant integer so corruptDiskPage/Ckpt finds exact file.
-  std::map<std::array<int, 4>, PageKey> model_key_map;
+  // A key of the model (encode_key in replay.py): tenant, depth, tag of the tokens, image rows in the block, image rows from
+  // the start of the text to the end of the block.
+  using ModelKey = std::array<int, 5>;
+  static ModelKey ParseModelKey(const std::vector<std::string>& args) {
+    ModelKey key{};
+    for (size_t i = 0; i < key.size(); ++i) key[i] = std::stoi(args.at(i));
+    return key;
+  }
+  std::map<ModelKey, PageKey> model_key_map;
+  const PageKey& RealKey(const ModelKey& key) const {
+    const auto found = model_key_map.find(key);
+    CONF_CHECK(found != model_key_map.end(), "the step names a page that the code never made");
+    return found->second;
+  }
   void RecordModelKeys(int slot, int model_tenant) {
     const auto& s = sh[size_t(slot)];
     if (!s.active) return;
@@ -744,7 +757,9 @@ struct TraceRunner {
       if (const auto key = mgr->Pool().SequenceBlockKey(s.seq_id, b)) {
         const int tag = BlockTokenTag(s.branch, int(b));
         const int img_tag = b * kKvPageTokens < 65 ? s.img_mode : 0;  // the image rows [60, 65) are in two pages
-        model_key_map[{model_tenant, int(b), tag, img_tag}] = *key;
+        const ModelKey model_key{model_tenant, int(b), tag, img_tag, s.img_mode};  // block 0 has the first image row
+        const auto [known, added] = model_key_map.emplace(model_key, *key);
+        CONF_CHECK(added || known->second == *key, "one key of the model names two pages of the code");
       }
     }
   }
@@ -783,10 +798,8 @@ struct TraceRunner {
 
   // The calls of DeepSeek-V4.1 when it reads a state from the disk (deepseekv41_paged_kv.h:550-564): the payload of the
   // page and the best match so far must stay. That match is the newest tail, or the last used payload of another page.
-  void StoreOptional(const std::array<int, 4>& model_key, bool keep_tail) {
-    const auto found = model_key_map.find(model_key);
-    CONF_CHECK(found != model_key_map.end(), "storeOptional names an unknown page");
-    const PageKey& key = found->second;
+  void StoreOptional(const ModelKey& model_key, bool keep_tail) {
+    const PageKey& key = RealKey(model_key);
     auto& store = mgr->checkpoints_;
     const uint32_t node = mgr->Pool().FindNode(key);
     CONF_CHECK(node != kInvalidTreeNode, "storeOptional names a page outside the tree");
@@ -934,7 +947,7 @@ struct TraceRunner {
       const bool refresh = s.cache_ctrl == "refresh";
       (void)mgr->CaptureCheckpoint(slot, s.seq_id, s.eff_tenant, std::span(s.tokens).first(s.written), s.images, refresh);
     } else if (action == "storeOptional") {
-      StoreOptional({std::stoi(args[0]), std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3])}, std::stoi(args[4]) != 0);
+      StoreOptional(ParseModelKey(args), std::stoi(args[5]) != 0);
     } else if (action == "decodeStep") {
       const int slot = std::stoi(args[0]);
       const size_t add = size_t(std::stoi(args[1]));
@@ -1010,13 +1023,11 @@ struct TraceRunner {
         mgr->DrainSpillCompletions();
       }
     } else if (action == "corruptDiskPage" || action == "corruptDiskCkpt") {
-      const std::array<int, 4> mk{std::stoi(args[0]), std::stoi(args[1]), std::stoi(args[2]), std::stoi(args[3])};
-      const auto it = model_key_map.find(mk);
-      if (it != model_key_map.end() && mgr->SpillStore()) {
-        const fs::path stem = mgr->SpillStore()->PageDirectory() / mgr->SpillStore()->PageFileStem(it->second);
-        const fs::path target = stem.string() + (action == "corruptDiskPage" ? ".kvp" : ".gdp");
-        if (fs::exists(target)) ToggleFileByte(target);
-      }
+      CONF_CHECK(mgr->SpillStore(), "the model has a page on the disk, and the code has no disk");
+      const std::string stem = mgr->SpillStore()->PageFileStem(RealKey(ParseModelKey(args)));
+      const fs::path target = mgr->SpillStore()->PageDirectory() / (stem + (action == "corruptDiskPage" ? ".kvp" : ".gdp"));
+      CONF_CHECK(fs::exists(target), "the code has no file for a page that the model has on the disk");
+      ToggleFileByte(target);
     } else if (action == "shrinkTail") {
       const bool allow_spill = std::stoi(args[0]) != 0;
       const bool inject_bind = std::stoi(args[1]) != 0;

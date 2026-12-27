@@ -14,6 +14,7 @@ Checked on 2026-12-27 with Quint 0.33.1 and TLC (CPU-only).
 | --- | --- |
 | `hy41PagedKv.qnt`, `fv.json` | The Quint model, its checks, its defects, its model mutants, and its covered source files |
 | `traces.itf.jsonl.gz` | Conformance traces generated from `traces-base` (random runs and witnesses) |
+| `check_traces.py` | Makes the traces again and checks every safety invariant on each of their states |
 | `replay.py`, `conformance.cpp` | Compiles and replays all traces against the real C++ headers under ASan and UBSan |
 | `store_guards.h` | Direct checks of the checkpoint store for cases that the traces seldom reach |
 | `code_mutants.py` | Applies single-guard mutations to a copy of `engine/` and verifies every mutant fails |
@@ -49,7 +50,7 @@ TLC explores every reachable interleaving within bounds and produces shortest co
 | `bindingMatchesPageTable` | Host shadow cache `b.gpu_ids` always matches device `b.device.page_ids`, and bound slots match `EncodeHy4FlashGpuPageId` plus overflow sentinels |
 | `privatePartialTail` | Partial tail pages are never indexed in the prefix tree, and decode never writes a shared tail |
 | `noUnwrittenCanonicalPage` | Every canonicalized tree page holds 64 written rows of its own tenant and prompt, and `canonBlocks <= writtenTokens / 64` |
-| `checkpointSoundness` | Grid and off-grid checkpoints stay inside the shared budget, sit only at image-safe offsets, and match their written content |
+| `checkpointSoundness` | Grid and off-grid checkpoints stay inside the shared budget, sit only at image-safe offsets, and match their written content. The page of a payload has the key of its text |
 | `budgetIsShared` | A checkpoint leaves only when the new one does not fit in the whole budget. A small budget still holds four grid payloads or two tails |
 | `cheapestCheckpointLeaves` | The checkpoint that leaves is one that no request can reach, or the one that costs least. Of equal ones, the oldest use leaves |
 | `keptCheckpointsStay` | A pinned payload and a protected tail stay while the store makes room |
@@ -70,10 +71,18 @@ The age is the number of saves since its last use, plus two.
 A checkpoint far before the end of its text costs less: at 2048 tokens before the end it costs half.
 
 - The model has the steps of the code: `Collect`, `LinkToNearest`, `LinkWithoutPages`, `MeasureEnds`, `Rank`, `EvictFor`, `PassLinkOn` and `EndSave`. It compares costs as whole numbers.
-- `cheapestCheckpointLeaves` and `ranksFollowTexts` do not use these steps. They read the full text of each checkpoint and find the nearest earlier one by its tokens, so a wrong walk in the tree breaks them. There is one exception: when a checkpoint leaves, a tail whose page is on the disk takes over its stored link, and the two properties accept this link. The replay compares each stored link with the code.
+- `cheapestCheckpointLeaves` and `ranksFollowTexts` do not use these steps. They read the full text of each checkpoint and find the nearest earlier one by its tokens, so a wrong walk in the tree breaks them. A tail whose page is on the disk needs one more rule: when the checkpoint that it links to leaves, it takes over the link of that one. The two properties find this link in the texts too (`knownBefore`).
 - The action `storeOptional` makes the call of DeepSeek-V4.1 with pinned payloads and a protected tail (`deepseekv41_paged_kv.h:550-564`).
 - `ckpt-cap` and `ckpt-disk-tail` give a grid payload a floor of two payloads in place of four. With the floor of the code, two pinned payloads always leave room, so the store would refuse no optional payload in the model. `store_guards.h` checks the refusal with the floor of the code.
 - The checks use two bytes for a grid payload and three for a tail, because TLC has 32-bit numbers. The traces use the byte counts of the code.
+
+### Pages after an image
+
+A page key of the code has the hash of all blocks before the page, with their images (`kv_page_pool_types.h:203-216`).
+Two texts can have equal tokens in their third page and different images in the first.
+The key of the model has `prefixImg` for this, so the pages, payloads and disk files of these texts stay apart.
+`ckpt-image` checks two such texts with a payload from `storeOptional`, and `reach-images-one-block` shows that both are in the tree at the same time. `mutant-key-without-ancestors` and `mutant-payload-image-of-block` show what each part prevents.
+The replay stops when one key of the model names two pages of the code, or when a step names a page or a file that the code does not have.
 
 ### Issue #375 and the review of #491
 
@@ -122,8 +131,9 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
 ## Bounds and scope
 
 - Exact code constants: `PAGE_TOKENS = 64`, `SEG_SHIFT = 1024`, `OVERFLOW_SEG = 256`, multimodal image span `[60, 65)` straddling the 64-token block boundary.
-- The model uses 2 slots. `ckpt-cap`, `ckpt-cost`, `ckpt-disk` and `ckpt-disk-tail` have small checkpoint budgets; the other checks have a budget that holds each checkpoint.
+- The model uses 2 slots. `ckpt-cap`, `ckpt-cost`, `ckpt-disk`, `ckpt-disk-tail` and `ckpt-image` have small checkpoint budgets; the other checks have a budget that holds each checkpoint.
 - `ckpt-cost` and `ckpt-disk` use two prompts of 130 tokens that share their first block. `ckpt-cost` has checkpoints at 64, 66, 128 and 130 tokens, and `ckpt-disk` at 64, 128 and 130. `ckpt-disk-tail` uses one prompt, the disk, and all four places.
+- `ckpt-image` uses two prompts of 194 tokens, one with an image and one without, with checkpoints at 128, 192 and 194 tokens, one optional payload, and the disk.
 - The base configurations use 1 to 2 segments with 1 to 6 pages per segment (6 pages maximum). Prompts contain 64 to 192 tokens.
 - `admit-partial` uses 1 segment with 6 pages and prompts of 130 or 256 tokens.
 - The traces use up to 3 segments with 2 pages each, up to 8 requests, and three budgets: 512 MiB, zero (only the floors), and the bytes of three grid payloads and two tails of two rows. A trace with a small budget has one tenant and no images, so its checkpoints share texts and compete.
@@ -137,7 +147,7 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
 
 ## Results
 
-All 55 checks in `fv.json` gave the expected results for `b7698da` (Quint 0.33.1 and TLC): 10 `pass` checks, 9 `defect-*` checks, 35 `mutant-*` checks, and `traces-base`.
+All 59 checks in `fv.json` gave the expected results for `b7698da` (Quint 0.33.1 and TLC): 11 `pass` checks, 9 `defect-*` checks, 37 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
 Every safety invariant is broken by at least one model mutant or defect check.
 
 | Check | Expected | Result | Distinct states | Depth | Time (s) |
@@ -198,8 +208,9 @@ Every safety invariant is broken by at least one model mutant or defect check.
 | `mutant-corrupt-kvp-accepted` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 2130 | 9 | 56.5 |
 | `traces-base` | violates `witnessCapturedTail` | violates `witnessCapturedTail` | 51874 | 4 | 142.3 |
 
-- **Conformance replay (`replay.py`, ASan+UBSan):** 223 ITF traces (200 random runs and 23 witness traces, 10717 steps total) plus 10 direct guard suites all matched the real C++ headers. After each step the harness compares the canonical blocks (`SequenceBlockKey`), the set of checkpoints in the store, their bytes and last uses, their links and costs, and the payloads that must replace a file.
-- **Code mutants (`code_mutants.py`):** 61 of 61 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
+- **Conformance replay (`replay.py`, ASan+UBSan):** 225 ITF traces (200 random runs and 25 witness traces, 10780 steps total) plus 10 direct guard suites all matched the real C++ headers. After each step the harness compares the canonical blocks (`SequenceBlockKey`), the set of checkpoints in the store, their bytes and last uses, their links and costs, and the payloads that must replace a file.
+- **Trace invariants (`check_traces.py`):** All 17 invariants hold in all 11005 states of the 225 traces, and the committed file is the one that the model makes.
+- **Code mutants (`code_mutants.py`):** 63 of 63 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_segments.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
 - **Model drift (`fv.mjs drift`):** In sync with commit `b7698da`.
 
@@ -209,6 +220,7 @@ Every safety invariant is broken by at least one model mutant or defect check.
 
 ```bash
 node <skill>/scripts/fv.mjs check tests/formal/hy41-paged-kv/fv.json
+python3 tests/formal/hy41-paged-kv/check_traces.py
 python3 tests/formal/hy41-paged-kv/replay.py
 python3 tests/formal/hy41-paged-kv/code_mutants.py
 g++ -std=c++20 -O2 -UNDEBUG -fsanitize=address,undefined -pthread tests/formal/hy41-paged-kv/engine_rules_probe.cpp -o /tmp/hy41_probe && /tmp/hy41_probe

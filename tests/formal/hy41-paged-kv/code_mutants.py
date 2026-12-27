@@ -171,6 +171,19 @@ MUTANTS = {
         'if (rows > 0) storage_.CopyOverflowToPage(slot, next.page_ids[prev_pages], rows);',
         '(void)rows;',
     ),
+    'pool-key-without-ancestors': (
+        'conformance',
+        'runtime/kv_page_pool_types.h',
+        '  sha.Update(parent_hash.data(), parent_hash.size());\n  HashLittleEndian32(',
+        '  (void)parent_hash;\n  HashLittleEndian32(',
+    ),
+    'pool-shrink-keeps-grandchildren': (
+        'conformance',
+        'runtime/kv_page_pool_segments.h',
+        '    EvictColdSubtree(child, retiring_seg_id, clock, allow_spill_retiring);\n',
+        '    if (!nodes_[child].children.empty()) return;\n'
+        '    EvictColdSubtree(child, retiring_seg_id, clock, allow_spill_retiring);\n',
+    ),
     'pool-fork-drop-ref-inc': (
         'conformance',
         'runtime/kv_page_pool.h',
