@@ -1,6 +1,11 @@
 """Use cold greedy IDs as the oracle. Observe server progress before interrupting a request."""
+import json
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 
 from tools.qualification.runtime import CACHE, SOAK
 from tools.qualification.wire import COMPLETE, require, wait_for
@@ -19,6 +24,15 @@ def prime(client, ids):
 
 
 def tenant(run):
+    if run.family == "nemochonk":
+        # The server refuses subprocess engines for this family. Keep HIP in a disposable child.
+        plugin = run.args.plugin_dir / "libcrucible_nemochonk.so"
+        cmd = [sys.executable, "-I", Path(__file__).with_name("tenant.py"), "nano", run.pack["checkpoint"], plugin]
+        env = dict(os.environ, CRUCIBLE_EXACT="1", TMPDIR=str(run.folder), XDG_CACHE_HOME=str(run.folder))
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=run.args.startup_timeout)
+        require(result.returncode == 0, f"Nano tenant probe exited {result.returncode}: {result.stderr[-800:]}")
+        run.metrics.update(json.loads(result.stdout))
+        return
     with run.server("tenant") as c:
         ids = c.prompt(528, 9)
         prime(c, ids)

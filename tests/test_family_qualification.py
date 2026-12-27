@@ -391,6 +391,27 @@ class FamilyQualification(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checkpoint"):
                 compare(run, ref)
 
+    def test_nano_uses_direct_tenant_commands(self):
+        from tools.qualification.tenant import nano
+        for leak in (False, True):
+            opened = []
+
+            def command(op, request_id, **opts):
+                if op == "open":
+                    r = opts["request"]
+                    opened.append((len(r["ids"]), r["tenant"]))
+                    return [dict(event="opened")]
+                self.assertEqual(op, "prefill")
+                cached = 512 if request_id == 2 or (leak and request_id == 3) else 0
+                return [dict(event="token", id=1), dict(event="done", cached_tokens=cached)]
+
+            if leak:
+                with self.assertRaisesRegex(ValueError, "tenant B"):
+                    nano(command)
+            else:
+                self.assertEqual(nano(command), {"cache.tenant_a": 512, "cache.tenant_b": 0})
+            self.assertEqual(opened, [(512, "a"*64), (528, "a"*64), (528, "b"*64)])
+
     def test_sanitized(self):
         raw = "/home/" + "operator/demo 10." + "20.30.40 Bearer " + "examplevalue"
         result = self.suite.sanitize_text(raw)
