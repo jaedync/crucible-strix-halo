@@ -139,6 +139,7 @@ inline ConstraintSpec ParseConstraintSpecObj(st::Scanner& s) {
     else if (key == "spec") spec.spec = s.Str();
     else if (key == "require_answer") spec.require_answer = flag("constraint require_answer must be 0 or 1");
     else if (key == "reasoning") spec.reasoning = flag("constraint reasoning must be 0 or 1");
+    else if (key == "implicit") spec.implicit = flag("constraint implicit must be 0 or 1");
     else throw std::runtime_error("unknown constraint field; check the serve protocol documentation");
     s.Separator('}');
   }

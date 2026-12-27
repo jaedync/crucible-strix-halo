@@ -37,6 +37,8 @@ struct ConstraintSpec {
   bool reasoning = false;
   // A mandatory answer cannot end the turn inside reasoning. This affects sampling, not the compiled grammar.
   bool require_answer = false;
+  // The server added the constraint, the client did not ask for it: it holds the calls only (Constraint::OnlyCalls).
+  bool implicit = false;
 };
 
 // A fixed-message error: the text never holds schema or output text.
@@ -89,8 +91,16 @@ class Constraint {
     if (!grammar_ || vocab_ <= 0 || (text_mask_ && text_mask_->size() != (size_t(vocab_) + 31) / 32))
       throw std::invalid_argument("constraint needs a grammar and a vocabulary");
   }
+  // An implicit constraint (ConstraintSpec::implicit) holds the calls and no other text. So each token stays legal that
+  // the reply parser of the family reads outside a call: all of a thought, and a new thought before the first call. A
+  // call in an open thought is a call unless the think end follows it. Then it is a part of the thought. So that call
+  // has its own grammar state (`start` makes one), and the think end stays legal in it.
+  void OnlyCalls(int call_start, std::function<std::unique_ptr<GrammarState>()> start) {
+    call_start_ = call_start;
+    start_ = std::move(start);
+  }
   bool Armed() const { return phase_ == Phase::kArmed; }
-  bool Free() const { return phase_ == Phase::kInThink && think_min_token_ <= 0 && !text_mask_; }
+  bool Free() const { return phase_ == Phase::kInThink && (start_ || think_min_token_ <= 0) && !text_mask_; }
   int Vocab() const { return vocab_; }
   int StopToken() const { return stop_; }
   // A model can list a second end-of-turn ID as ordinary vocabulary. Only the grammar stop can
@@ -108,7 +118,10 @@ class Constraint {
     if (local) text_mask_ = std::move(local);
     return true;
   }
-  bool Terminated() const { return phase_ == Phase::kArmed && grammar_->Terminated(); }
+  bool Terminated() const {
+    return phase_ == Phase::kArmed ? grammar_->Terminated()
+                                   : phase_ == Phase::kThoughtCall && thought_calls_.back()->Terminated();
+  }
   // No token was legal at a choice (DeadEndToken): the session ends the request with kConstraintDeadEndMessage.
   bool DeadEnd() const { return dead_end_; }
   void MarkDeadEnd() { dead_end_ = true; }
@@ -129,10 +142,20 @@ class Constraint {
     }
     if (phase_ == Phase::kInThink) {
       if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); return true; }
+      if (start_ && token == call_start_) return OpenThoughtCall(token);
       if (!AllowsReasoning(token)) return false;
       history_.push_back(kFree);
       return true;
     }
+    if (phase_ == Phase::kThoughtCall) {
+      if (thought_calls_.back()->Terminated()) return false;
+      if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kDropThoughtCall); return true; }
+      if (!thought_calls_.back()->Accept(token)) return false;
+      history_.push_back(kThoughtCallToken);
+      ++counts.tokens;
+      return true;
+    }
+    if (ReopensThought(token)) { phase_ = Phase::kInThink; history_.push_back(kReopenThink); return true; }
     if (!AcceptGrammar(token)) return false;
     history_.push_back(kGrammar);
     ++counts.tokens;
@@ -147,24 +170,35 @@ class Constraint {
   }
   void Rollback(int tokens) {
     if (tokens < 0 || size_t(tokens) > history_.size()) throw std::logic_error("constraint rollback exceeds its history");
-    int grammar = 0;
+    int grammar = 0, thought_call = 0;
     for (int i = 0; i < tokens; ++i) {
       const uint8_t kind = history_.back();
       history_.pop_back();
-      if (kind == kGrammar) { ++grammar; --counts.tokens; }
-      else if (kind == kEnterGrammar) {
+      if (kind == kGrammar || kind == kEnterGrammar) {
         ++grammar;
         --counts.tokens;
-        grammar_->Rollback(std::exchange(grammar, 0));
-        phase_ = Phase::kPendingThink;
+        if (call_tokens_ > 0) --call_tokens_;
+        if (kind == kEnterGrammar) phase_ = Phase::kPendingThink;
       } else if (kind == kArm) {
-        if (grammar) grammar_->Rollback(std::exchange(grammar, 0));
         phase_ = Phase::kInThink;
       } else if (kind == kEnterThink) {
         phase_ = Phase::kPendingThink;
+      } else if (kind == kReopenThink) {
+        phase_ = Phase::kArmed;
+      } else if (kind == kDropThoughtCall) {
+        phase_ = Phase::kThoughtCall;
+      } else if (kind == kThoughtCallToken) {
+        ++thought_call;
+        --counts.tokens;
+      } else if (kind == kOpenThoughtCall) {
+        thought_calls_.pop_back();
+        thought_call = 0;
+        --counts.tokens;
+        phase_ = Phase::kInThink;
       }
     }
     if (grammar) grammar_->Rollback(grammar);
+    if (thought_call) thought_calls_.back()->Rollback(thought_call);
     // Keep only the rollback window of grammar tokens; older history never rolls back.
     if (history_.size() > size_t(4 * kConstraintRollback)) history_.erase(history_.begin(), history_.end() - kConstraintRollback);
   }
@@ -187,7 +221,7 @@ class Constraint {
     }
     words.assign((size_t(vocab_) + 31) / 32, 0);
     if (phase_ == Phase::kInThink) {
-      if (think_min_token_ <= 0) {
+      if (start_ || think_min_token_ <= 0) {
         for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
       } else {
         if (think_end_ >= 0 && think_end_ < vocab_)
@@ -196,13 +230,21 @@ class Constraint {
       }
       return;
     }
+    if (phase_ == Phase::kThoughtCall) {
+      if (!thought_calls_.back()->Terminated()) {
+        thought_calls_.back()->FillMask(words);
+        if (think_end_ >= 0 && think_end_ < vocab_) words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
+      }
+      if (vocab_ % 32) words.back() &= (1u << (vocab_ % 32)) - 1;
+      return;
+    }
     if (!grammar_->Terminated()) grammar_->FillMask(words);
     if (text_mask_) {
       const bool complete = MaskAllows(words, stop_);
       for (size_t i = 0; i < words.size(); ++i) words[i] &= (*text_mask_)[i];
       if (complete) words[size_t(stop_) / 32] |= 1u << (stop_ % 32);
     }
-    if (phase_ == Phase::kPendingThink && think_start_ >= 0 && think_start_ < vocab_)
+    if ((phase_ == Phase::kPendingThink && think_start_ >= 0 && think_start_ < vocab_) || ReopensThought(think_start_))
       words[size_t(think_start_) / 32] |= 1u << (think_start_ % 32);
     // Rows past the vocabulary (pad bits of the last word) are never legal.
     if (vocab_ % 32) words.back() &= (1u << (vocab_ % 32)) - 1;
@@ -214,15 +256,37 @@ class Constraint {
     // Tekken tool controls have sentinel bytes in the matcher but no visible bytes in plain answers.
     // A mandatory marker must match the visible text, including across a draft or a replay.
     if (text_mask_ && token != stop_ && !MaskAllows(*text_mask_, token)) return false;
-    return !grammar_->Terminated() && grammar_->Accept(token);
+    if (grammar_->Terminated() || !grammar_->Accept(token)) return false;
+    if (start_ && (call_tokens_ > 0 || token == call_start_)) ++call_tokens_;
+    return true;
   }
   bool AllowsReasoning(int token) const {
-    return token == think_end_ || (text_mask_ ? MaskAllows(*text_mask_, token) : token >= think_min_token_);
+    return token == think_end_ ||
+           (text_mask_ ? MaskAllows(*text_mask_, token) : start_ || token >= think_min_token_);
   }
-  enum class Phase : uint8_t { kPendingThink, kInThink, kArmed };
-  static constexpr uint8_t kFree = 0, kArm = 1, kGrammar = 2, kEnterThink = 3, kEnterGrammar = 4;
+  bool ReopensThought(int token) const {
+    return start_ && phase_ == Phase::kArmed && call_tokens_ == 0 && token == think_start_ && token >= 0 &&
+           token < vocab_ && !grammar_->Terminated();
+  }
+  bool OpenThoughtCall(int token) {
+    auto call = start_();
+    if (!call->Accept(token)) return false;
+    // A closed call needs its state only for a rollback, and each call has three tokens or more with its thought.
+    if (thought_calls_.size() > size_t(kConstraintRollback)) thought_calls_.erase(thought_calls_.begin());
+    thought_calls_.push_back(std::move(call));
+    phase_ = Phase::kThoughtCall;
+    history_.push_back(kOpenThoughtCall);
+    ++counts.tokens;
+    return true;
+  }
+  enum class Phase : uint8_t { kPendingThink, kInThink, kArmed, kThoughtCall };
+  static constexpr uint8_t kFree = 0, kArm = 1, kGrammar = 2, kEnterThink = 3, kEnterGrammar = 4, kOpenThoughtCall = 5,
+                           kThoughtCallToken = 6, kDropThoughtCall = 7, kReopenThink = 8;
   std::unique_ptr<GrammarState> grammar_;
-  int vocab_, stop_, think_end_, think_start_, think_min_token_;
+  std::function<std::unique_ptr<GrammarState>()> start_;       // set: OnlyCalls
+  std::vector<std::unique_ptr<GrammarState>> thought_calls_;   // the last one is open in kThoughtCall
+  long call_tokens_ = 0;  // OnlyCalls: the grammar tokens from the first call on
+  int vocab_, stop_, think_end_, think_start_, think_min_token_, call_start_ = -1;
   std::shared_ptr<const std::vector<uint32_t>> text_mask_;
   Phase phase_;
   bool dead_end_ = false;

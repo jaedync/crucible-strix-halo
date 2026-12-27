@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 368] = [
+pub const KNOWN: [&str; 369] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -109,6 +109,7 @@ pub const KNOWN: [&str; 368] = [
     "cannot read available host memory; batch admission is disabled",
     "close and prefill require a positive request ID",
     "commit must retain at least one row and cannot exceed the forward row count",
+    "constraint implicit must be 0 or 1",
     "constraint kind must be json_schema, json_object or structural_tag",
     "constraint reasoning must be 0 or 1",
     "constraint require_answer must be 0 or 1",

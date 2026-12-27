@@ -5320,6 +5320,23 @@ int main(int argc,char** argv) {
       }
       assert(got == target_str);
     }
+    // A reply with a call in its open thought can continue under the constraint that the server added by itself.
+    for (const bool implicit : {true, false}) {
+      OpenRequest req;
+      req.ids = {1, 3, kThinkStart, tok('a'), kToolCalls, tok('f'), tok('n'), kArgs, tok('{')};
+      req.max_tokens = 8;
+      req.constraint = crucible::ConstraintSpec{"structural_tag", auto_dispatch, true, false, implicit};
+      req.constraint_from = 2;
+      bool opened = true;
+      try {
+        cs.Open(1, req);
+        cs.Close(1);
+      } catch (const crucible::ffi::Failure& e) {
+        opened = false;
+        assert(std::string(e.what()).starts_with("constraint_replay"));
+      }
+      assert(opened == implicit);
+    }
 
     // Medium #5b: constraint_dead_end isolation in a 2-slot concurrent VerifyStep batch.
     // Slot 1 hits an empty grammar node after 1 token -> CRUCIBLE_EVENT_ERROR with kConstraintDeadEndMessage.

@@ -14,6 +14,7 @@ use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::sync::{Arc, Mutex};
 
+mod implicit_constraint_tests;
 mod state_order_tests;
 
 fn err_is_runtime<T>(r: Result<T, SchedError>) -> bool {

@@ -127,13 +127,26 @@ fn has_routed_thinking(fields: &Dict, config: &EngineConfig) -> bool {
 }
 
 impl Payload {
-    pub(super) fn with_shared_prefix(&self, cut: usize) -> Self {
-        let mut fields = self.fields.clone();
-        fields.insert("shared_prefix_tokens".into(), Value::Int(cut as i64));
+    /// Other fields for the same prompt.
+    fn with_fields(&self, fields: Dict) -> Self {
         match &self.prompt {
             Some(prompt) => Self::prepare(fields, prompt.ids()).0,
             None => Self { fields, prompt: None },
         }
+    }
+
+    pub(super) fn with_shared_prefix(&self, cut: usize) -> Self {
+        let mut fields = self.fields.clone();
+        fields.insert("shared_prefix_tokens".into(), Value::Int(cut as i64));
+        self.with_fields(fields)
+    }
+
+    /// The engine refuses constraint_from without a constraint, so both go.
+    pub(super) fn without_constraint(&self) -> Self {
+        let mut fields = self.fields.clone();
+        fields.shift_remove("constraint");
+        fields.shift_remove("constraint_from");
+        self.with_fields(fields)
     }
 
     /// Name the pause that a resumed payload continues. Only a routed reply has a history to restore.
@@ -143,10 +156,7 @@ impl Payload {
         }
         let mut fields = self.fields.clone();
         fields.insert("pause_id".into(), super::batch::id_value(generation));
-        match &self.prompt {
-            Some(prompt) => Self::prepare(fields, prompt.ids()).0,
-            None => Self { fields, prompt: None },
-        }
+        self.with_fields(fields)
     }
 
     /// Build a resumed open payload whose `ids` concatenate the original prompt and already-emitted tokens,

@@ -485,11 +485,13 @@ impl Input<'_> {
             &o.format_field,
             o.call_form.as_deref(),
         )?;
+        // These two modes refuse a constraint, so the server adds none by itself.
+        let free = r.top_logprobs != 0 || r.ignore_eos;
         let hides_tools = self.nemochonk && r.is_chat() && r.tool_choice.as_str() == Some("none");
-        if constraint.is_none() && hides_tools && r.top_logprobs == 0 && !r.ignore_eos {
+        if constraint.is_none() && hides_tools && !free {
             return Ok(Some(crate::structured::nemochonk::forbid_tool_tokens()?));
         }
-        Ok(constraint)
+        Ok(constraint.filter(|constraint| !(free && crate::structured::implicit::is_implicit(constraint))))
     }
 
     fn read_think_moe(&self, r: &mut Request) -> Result<(), ApiError> {

@@ -7,6 +7,7 @@ use crate::error::{ApiError, Fail, Res};
 use crate::pyval::{dumps_log, monotonic};
 use crate::request::Request;
 use crate::service::{Log, Service};
+use crate::structured::implicit::requested;
 use crate::traits::JobRef;
 use crucible_chat::{Dict, Value};
 use std::sync::{Arc, Condvar, Mutex};
@@ -203,7 +204,7 @@ fn extension(
     if request.kind != "chat"
         || !calls
         || !request.images.is_empty()
-        || request.constraint.is_some()
+        || requested(request).is_some()
         // BatchSession cannot save a tail with per-request expert routing.
         || request.think_moe_top_k.is_some()
         || request.cache_control != "auto"
@@ -250,6 +251,7 @@ pub fn extend(
     job_request.top_logprobs = 0;
     job_request.temperature = 0.0;
     job_request.stop = vec![];
+    job_request.constraint = None;
     job_request.rope_clamped_from = 0;
     fields.insert("prompt_tokens".into(), Value::Int(ids.len() as i64));
     fields.insert("shared_tokens".into(), Value::Int(common as i64));

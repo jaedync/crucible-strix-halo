@@ -7,9 +7,11 @@
 //   The child sets its limits, compiles, checks a matcher, and writes the grammar in the binary form below.
 // - This process (the engine) loads the binary form and runs the per-token matcher. It never compiles.
 // The binary form is the upstream JSON form of the grammar (Grammar::SerializeJSON) and the token mask cache as
-// arrays: the upstream JSON form of the mask cache is 8 times the compile time (10 MB for a small schema at the
-// 248,320-token vocabulary). Loading checks every index as upstream DeserializeJSONValue does
-// (compiled_grammar.cc:528) and rebuilds the derived repeat bitsets (PopulateRepeatInteriorBitsets).
+// arrays or, for a long index list, as bits: the upstream JSON form of the mask cache is 8 times the compile time
+// (10 MB for a small schema at the 248,320-token vocabulary), and the arrays of an object with free fields are 12 MB
+// at the 262,144-token vocabulary, where the bits are under 1 MB. Loading checks every index as upstream
+// DeserializeJSONValue does (compiled_grammar.cc:528) and rebuilds the derived repeat bitsets
+// (PopulateRepeatInteriorBitsets).
 #include "constraint_vocab.h"
 #include <xgrammar/xgrammar.h>
 #include <picojson.h>
@@ -17,6 +19,7 @@
 #include <compiled_grammar_impl.h>
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -25,6 +28,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <list>
 #include <malloc.h>
 #include <map>
@@ -74,15 +78,31 @@ void CapHelperArenas() {
 }
 
 // ---- The binary form of a compiled grammar ----
-constexpr uint32_t kGrammarMagic = 0x31475843;  // "CXG1"
+constexpr uint32_t kGrammarMagic = 0x32475843;  // "CXG2"
 
 void Put(std::string& out, const void* data, size_t bytes) {
   if (bytes > 0) out.append(static_cast<const char*>(data), bytes);
 }
 template <class T> void PutValue(std::string& out, T value) { Put(out, &value, sizeof(value)); }
+// The number of 32-bit words that hold an index list as bits, or 0 when the plain list is the shorter form.
+uint32_t BitWords(const std::vector<int32_t>& values) {
+  if (values.empty() || values.front() < 0) return 0;
+  const size_t words = size_t(values.back()) / 32 + 1;
+  // The bits keep no order and no repeats, so only an ascending list has this form.
+  if (values.back() < 0 || words >= values.size() ||
+      std::adjacent_find(values.begin(), values.end(), std::greater_equal<>()) != values.end())
+    return 0;
+  return uint32_t(words);
+}
+// The list as its length, the number of bit words, and the bits (0 words: the plain list).
 void PutInts(std::string& out, const std::vector<int32_t>& values) {
   PutValue<uint64_t>(out, values.size());
-  Put(out, values.data(), values.size() * sizeof(int32_t));
+  const uint32_t words = BitWords(values);
+  PutValue<uint32_t>(out, words);
+  if (words == 0) return Put(out, values.data(), values.size() * sizeof(int32_t));
+  std::vector<uint32_t> bits(words);
+  for (const int32_t value : values) bits[size_t(value) / 32] |= 1u << (value % 32);
+  Put(out, bits.data(), bits.size() * sizeof(uint32_t));
 }
 
 class Reader {
@@ -104,9 +124,29 @@ class Reader {
     if (count > (data_.size() - at_) / unit) throw std::runtime_error("bad grammar count");
     return size_t(count);
   }
+  // An index list (PutInts). kMaxGrammarBytes also limits the lists in memory, where the bits take 32 times the space.
   std::vector<int32_t> Ints() {
-    std::vector<int32_t> values(Count(sizeof(int32_t)));
-    Bytes(values.data(), values.size() * sizeof(int32_t));
+    const uint64_t count = Value<uint64_t>();
+    const uint32_t words = Value<uint32_t>();
+    if (count > (kMaxGrammarBytes - list_bytes_) / sizeof(int32_t)) throw std::runtime_error("bad grammar count");
+    list_bytes_ += size_t(count) * sizeof(int32_t);
+    if (words == 0) {
+      if (count > (data_.size() - at_) / sizeof(int32_t)) throw std::runtime_error("bad grammar count");
+      std::vector<int32_t> values(static_cast<size_t>(count));
+      Bytes(values.data(), values.size() * sizeof(int32_t));
+      return values;
+    }
+    if (words > (data_.size() - at_) / sizeof(uint32_t)) throw std::runtime_error("bad grammar count");
+    std::vector<uint32_t> bits(words);
+    Bytes(bits.data(), bits.size() * sizeof(uint32_t));
+    uint64_t set = 0;
+    for (const uint32_t word : bits) set += uint64_t(std::popcount(word));
+    if (set != count) throw std::runtime_error("bad grammar count");
+    std::vector<int32_t> values(static_cast<size_t>(count));
+    int32_t* at = values.data();
+    for (uint32_t w = 0; w < words; ++w)
+      for (uint32_t word = bits[w]; word != 0; word &= word - 1)
+        *at++ = int32_t(w * 32 + uint32_t(std::countr_zero(word)));
     return values;
   }
   std::string Text() {
@@ -118,8 +158,16 @@ class Reader {
 
  private:
   std::string_view data_;
-  size_t at_ = 0;
+  size_t at_ = 0, list_bytes_ = 0;
 };
+
+// The bytes of the index lists in memory: the engine holds the plain lists, whatever their form in the message.
+size_t ListBytes(const xgrammar::CompiledGrammar& compiled) {
+  size_t values = 0;
+  for (const auto& [state, mask] : compiled.ImplPtr()->adaptive_token_mask_cache)
+    values += mask.accepted_indices.size() + mask.rejected_indices.size() + mask.uncertain_indices.size();
+  return values * sizeof(int32_t);
+}
 
 std::string EncodeGrammar(const xgrammar::CompiledGrammar& compiled) {
   const auto* impl = compiled.ImplPtr();
@@ -411,8 +459,8 @@ uint64_t AddressSpaceBytes() {
   return pages * uint64_t(sysconf(_SC_PAGESIZE));
 }
 
-[[noreturn]] void CompileChild(const xgrammar::TokenizerInfo& info, int rows, int stop,
-                               const std::vector<uint8_t>& special, uint32_t kind, bool reasoning,
+[[noreturn]] void CompileChild(xgrammar::GrammarCompiler& compiler, const xgrammar::TokenizerInfo& info, int rows,
+                               int stop, const std::vector<uint8_t>& special, uint32_t kind, bool reasoning,
                                const std::string& spec, int out) {
   prctl(PR_SET_PDEATHSIG, SIGKILL);
   prctl(PR_SET_DUMPABLE, 0);  // no core file, no ptrace
@@ -432,7 +480,6 @@ uint64_t AddressSpaceBytes() {
   uint32_t status = uint32_t(HelperStatus::kOk);
   std::string payload;
   try {
-    xgrammar::GrammarCompiler compiler(info, 8, false);
     const auto compiled = Compile(compiler, info, kind, spec, reasoning);
     try {
       CheckMatcher(compiled, rows, stop, special);
@@ -442,8 +489,8 @@ uint64_t AddressSpaceBytes() {
       status = uint32_t(HelperStatus::kMatcher);
     }
     if (status == uint32_t(HelperStatus::kOk)) {
-      payload = EncodeGrammar(compiled);
-      if (payload.size() > kMaxGrammarBytes) {
+      if (ListBytes(compiled) <= kMaxGrammarBytes) payload = EncodeGrammar(compiled);
+      if (payload.empty() || payload.size() > kMaxGrammarBytes) {
         status = uint32_t(HelperStatus::kTooBig);
         payload.clear();
       }
@@ -465,8 +512,9 @@ uint64_t AddressSpaceBytes() {
 }
 
 // The helper's first process: runs one child, classifies its end, and reads its result within the deadline.
-ReplyHeader RunChild(const xgrammar::TokenizerInfo& info, int rows, int stop, const std::vector<uint8_t>& special,
-                     int engine_fd, uint32_t kind, bool reasoning, const std::string& spec, std::string& payload) {
+ReplyHeader RunChild(xgrammar::GrammarCompiler& compiler, const xgrammar::TokenizerInfo& info, int rows, int stop,
+                     const std::vector<uint8_t>& special, int engine_fd, uint32_t kind, bool reasoning,
+                     const std::string& spec, std::string& payload) {
   ReplyHeader reply;
   payload.clear();
   const auto start = HelperClock::now();
@@ -486,7 +534,7 @@ ReplyHeader RunChild(const xgrammar::TokenizerInfo& info, int rows, int stop, co
   if (pid == 0) {
     close(engine_fd);
     close(pipe_fds[0]);
-    CompileChild(info, rows, stop, special, kind, reasoning, spec, pipe_fds[1]);
+    CompileChild(compiler, info, rows, stop, special, kind, reasoning, spec, pipe_fds[1]);
   }
   close(pipe_fds[1]);
   // The child's frame: status, length, payload. Read the 12-byte header first, then stream the payload directly
@@ -680,6 +728,27 @@ std::string InitMessage(const std::vector<std::string>& tokens, bool byte_level,
 }  // namespace
 
 // ---- The helper's main loop ----
+namespace {
+// The token masks of the rules that compiled grammars share. A child gets a copy at its fork, so a request never
+// changes the masks of a later one.
+constexpr int64_t kRuleMaskBytes = int64_t(96) << 20;
+
+// The compiler that each child uses. A Tekken vocabulary (raw bytes) serves a grammar for every request with tools
+// (structured/implicit.rs), so the first process compiles the fixed "any JSON object" grammar once: the masks of its
+// rules take most of the time of a tool grammar. The other vocabularies compile without a cache.
+xgrammar::GrammarCompiler HelperCompiler(const xgrammar::TokenizerInfo& info, bool byte_level) {
+  if (byte_level) return xgrammar::GrammarCompiler(info, 8, false);
+  xgrammar::GrammarCompiler compiler(info, 8, true, kRuleMaskBytes);
+  try {
+    Compile(compiler, info, KindCode("json_object"), "", false);
+  } catch (const std::exception&) {
+    // The shared masks only save time: without them each child computes its own.
+    return xgrammar::GrammarCompiler(info, 8, false);
+  }
+  return compiler;
+}
+}  // namespace
+
 int ConstraintHelperMain(int fd) {
   prctl(PR_SET_PDEATHSIG, SIGKILL);
   signal(SIGPIPE, SIG_IGN);
@@ -711,6 +780,7 @@ int ConstraintHelperMain(int fd) {
   const auto special = SpecialRows(tokens, rows, stop);
   tokens.clear();
   tokens.shrink_to_fit();
+  xgrammar::GrammarCompiler compiler = HelperCompiler(*info, byte_level != 0);
   TrimHeap();
   std::string spec, payload;
   for (;;) {
@@ -720,7 +790,7 @@ int ConstraintHelperMain(int fd) {
       return 0;
     spec.resize(size_t(bytes));
     if (!ReadAll(fd, spec.data(), spec.size())) return 0;
-    const ReplyHeader reply = RunChild(*info, rows, stop, special, fd, head[1], head[2] != 0, spec, payload);
+    const ReplyHeader reply = RunChild(compiler, *info, rows, stop, special, fd, head[1], head[2] != 0, spec, payload);
     const bool sent = WriteAll(fd, &reply, sizeof(reply)) && WriteAll(fd, payload.data(), payload.size());
     std::string().swap(spec);
     std::string().swap(payload);
@@ -739,6 +809,7 @@ struct ConstraintVocab {
         helper(std::move(init)) {}
   xgrammar::TokenizerInfo info;
   int rows, stop, think_min_token;
+  int call_start = -1;  // the control token that starts a call (Tekken), for Constraint::OnlyCalls
   // Tokens the grammar never takes (empty texts: added tokens and pad rows), except the stop token.
   std::shared_ptr<const std::vector<uint8_t>> special;
   std::shared_ptr<const std::vector<uint32_t>> text_mask;
@@ -817,14 +888,19 @@ struct ConstraintVocab {
                                    int think_start = -1) {
     if (spec.require_answer && spec.reasoning && (think_end == stop || think_start == stop))
       throw ConstraintError("constraint_stop: a constrained request must stop on the grammar's stop token");
+    const auto start = [grammar, rows = rows, special = special]() -> std::unique_ptr<GrammarState> {
+      return std::make_unique<XgrammarState>(grammar, rows, special);
+    };
     std::unique_ptr<GrammarState> state;
     try {
-      state = std::make_unique<XgrammarState>(grammar, rows, special);
+      state = start();
     } catch (const std::exception&) {
       Refuse(HelperStatus::kMatcher);
     }
-    return std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start,
-                                        think_min_token, spec.require_answer ? text_mask : nullptr);
+    auto constraint = std::make_shared<Constraint>(std::move(state), rows, stop, spec.reasoning, think_end, think_start,
+                                                   think_min_token, spec.require_answer ? text_mask : nullptr);
+    if (spec.implicit && call_start >= 0) constraint->OnlyCalls(call_start, start);
+    return constraint;
   }
 };
 
@@ -999,6 +1075,7 @@ std::shared_ptr<ConstraintVocab> LoadTekkenConstraintVocab(const std::string& pa
     }
   }
   auto built = Build(tokens, rows, stop, false, static_cast<int>(specials));
+  if (!control_tokens.empty()) built->call_start = control_tokens.front();
   tokens.clear();
   tokens.shrink_to_fit();
   TrimHeap();
@@ -1061,7 +1138,8 @@ class ConstraintService {
       return {CompileState::kRefused, refused->second->second};
     if (std::find(queue_.begin(), queue_.end(), key) != queue_.end() || (running_ && *running_ == key))
       return {CompileState::kCompiling, ""};
-    if (queue_.size() >= kCompileQueue)
+    // A request with an implicit constraint opens without it, so half of the queue stays for the others.
+    if (queue_.size() >= (spec.implicit ? kCompileQueue / 2 : kCompileQueue))
       return {CompileState::kRefused, kBusyMessage};
     queue_.push_back(key);
     if (!worker_.joinable()) worker_ = std::thread([this] { Work(); });

@@ -365,7 +365,8 @@ impl Batch {
 
     /// The engine refused an open because the grammar compiles, or because the compile queue is full. A new request gets
     /// the 503 of a full queue. A reply that already started waits, because its client has a part of the output. That is a
-    /// paused job, a continuation, or a sibling: it opens after the first token of its leader (fork.rs).
+    /// paused job, a continuation, or a sibling: it opens after the first token of its leader (fork.rs). A job with an
+    /// implicit grammar never waits for the queue: it opens without the grammar.
     fn waits_for_grammar(&self, ctx: &CommandCtx<'_>, error: Option<&str>) -> bool {
         if constraint::pending(error) {
             return true;
@@ -375,7 +376,8 @@ impl Batch {
             job.after.is_some() || job.fork_of.is_some() || job.payload.fields.contains_key("constraint_from")
         };
         let entry = ctx.request_id.and_then(|id| self.active.get(&id));
-        queue_full && (self.resuming_job.is_some() || entry.is_some_and(|entry| continues(&entry.job)))
+        let implicit = entry.is_some_and(|entry| entry.job.has_implicit_constraint());
+        queue_full && !implicit && (self.resuming_job.is_some() || entry.is_some_and(|entry| continues(&entry.job)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -399,7 +401,11 @@ impl Batch {
         self.credit_pending_prefills(ctx.op, ctx.selected, cmd_elapsed, mono_now, true);
         let id = ctx.request_id.ok_or_else(|| key_error("batch_backend.py: payload request_id"))?;
         let error = rejection.get("error").and_then(Value::as_str);
-        if ctx.op == "open" && self.waits_for_grammar(ctx, error) {
+        let opens_again = ctx.op == "open"
+            && (self.waits_for_grammar(ctx, error)
+                || constraint::refused(error)
+                    && self.active.get(&id).is_some_and(|entry| entry.job.drop_implicit_constraint()));
+        if opens_again {
             let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
             let resumed = self.resuming_job.take();
             self.compile_pending(entry, resumed)?;
@@ -453,6 +459,9 @@ impl Batch {
         if let Some(entry) = ctx.request_id.filter(|_| ctx.op == "open").and_then(|id| self.active.get(&id)) {
             // A pause can make the job wait for its grammar again. That wait has its own clock.
             self.compile_waits.remove(&entry.job.key());
+            if entry.job.payload.fields.contains_key("constraint") && !entry.job.constraint_dropped() {
+                self.grammars_are_slow = false;
+            }
         }
         self.check_complete(
             ctx.op,

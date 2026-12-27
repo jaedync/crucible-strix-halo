@@ -151,6 +151,7 @@ void TestConstraintSpec() {
   const auto spec = parse(R"({"kind":"json_schema","spec":"{}","require_answer":1,"reasoning":0})");
   CHECK(spec.kind == "json_schema" && spec.spec == "{}" && spec.require_answer && !spec.reasoning);
   CHECK(parse(R"({"kind":"structural_tag","reasoning":1})").reasoning);
+  CHECK(!spec.implicit && parse(R"({"kind":"structural_tag","implicit":1})").implicit);
   CHECK_TEXT(ErrorOf([&] { parse(R"({"kind":"json_object","kind":"json_object"})"); }), "duplicate constraint field");
   CHECK_TEXT(ErrorOf([&] { parse(R"({"kind":"regex"})"); }),
              "constraint kind must be json_schema, json_object or structural_tag");
@@ -158,6 +159,7 @@ void TestConstraintSpec() {
              "constraint require_answer must be 0 or 1");
   CHECK_TEXT(ErrorOf([&] { parse(R"({"kind":"json_object","reasoning":4294967296})"); }),
              "constraint reasoning must be 0 or 1");
+  CHECK_TEXT(ErrorOf([&] { parse(R"({"kind":"json_object","implicit":2})"); }), "constraint implicit must be 0 or 1");
   CHECK_TEXT(ErrorOf([&] { parse(R"({"grammar":"x"})"); }),
              "unknown constraint field; check the serve protocol documentation");
 }

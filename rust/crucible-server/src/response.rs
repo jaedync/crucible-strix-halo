@@ -10,6 +10,7 @@ use crate::pyval::{ints, py_len, py_slice_from, uuid4_hex, wall_time};
 use crate::request::Request;
 use crate::service::Service;
 use crate::stop::StopSequences;
+use crate::structured::implicit::requested;
 use crate::traits::StreamState;
 use crate::wire::{OutView, Sink, Wire};
 use crucible_chat::thinking::{ThinkCap, ThinkSplitter, END as THINK_END};
@@ -207,7 +208,7 @@ pub(crate) fn opens_thinking(request: &Request, glm5next: bool) -> bool {
 
 /// Keep stop strings active unless a forced-call or triggered_suffix grammar owns the stop boundary.
 fn stop_strings(request: &Request) -> Vec<String> {
-    let Some(constraint) = request.constraint.as_ref() else {
+    let Some(constraint) = requested(request) else {
         return request.stop.clone();
     };
     if crate::structured::nemochonk::is_tool_token_mask(constraint) {
@@ -228,13 +229,13 @@ fn tool_request(request: &Request) -> ToolRequest {
         tools: request.tools.clone(),
         tool_choice: request.tool_choice.clone(),
         parallel_tool_calls: request.parallel_tool_calls,
-        constraint: request.constraint.is_some(),
+        constraint: requested(request).is_some(),
     }
 }
 
 /// A call grammar keeps the form of the template, and so does a strict tool without one.
 fn call_forms(request: &Request) -> CallForms {
-    if request.constraint.is_some() {
+    if requested(request).is_some() {
         return CallForms::Template;
     }
     let strict = |tool: &&Value| matches!(tool.get("function").and_then(|f| f.get("strict")), Some(Value::Bool(true)));
@@ -646,7 +647,7 @@ impl CompletionResponse {
         let mut request = tool_request(&self.request);
         request.constraint = false;
         let parser = ToolOutput::new(self.flavor, request, false, self.whole).map_err(tool_fail)?;
-        let mut parser = parser.for_reasoning(self.request.constraint.is_some());
+        let mut parser = parser.for_reasoning(requested(&self.request).is_some());
         parser.feed(text).map_err(tool_fail)?;
         Ok(parser)
     }
@@ -1409,6 +1410,26 @@ mod tests {
         req.tools.clear();
         req.tool_choice = Value::str("auto");
         assert!(stop_strings(&req).is_empty());
+    }
+
+    /// The reply reader works as without a grammar, because the engine can open the request without it.
+    #[test]
+    fn an_implicit_call_syntax_does_not_change_the_reply_reader() {
+        let mut req = Request::new("chat", "nemochonk", 16, 0);
+        req.stop = vec!["END".into()];
+        req.tools = vec![Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => "f"}})];
+        req.tool_choice = Value::str("auto");
+        let tag = dict! {"kind" => "structural_tag", "spec" => "{}"};
+        for (implicit, template) in [(true, false), (false, true)] {
+            let mut constraint = tag.clone();
+            if implicit {
+                constraint.insert("implicit".into(), Value::Int(1));
+            }
+            req.constraint = Some(Value::Dict(constraint));
+            assert_eq!(matches!(call_forms(&req), CallForms::Template), template);
+            assert_eq!(tool_request(&req).constraint, template);
+            assert_eq!(stop_strings(&req), vec!["END"]);
+        }
     }
 
     #[test]

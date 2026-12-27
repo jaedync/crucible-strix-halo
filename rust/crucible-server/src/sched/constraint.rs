@@ -23,6 +23,10 @@ pub const PENDING_CODE: &str = "constraint_pending";
 pub const COMPILE_POLL_SECONDS: f64 = 0.02;
 /// structured.py: COMPILE_WAIT_SECONDS
 pub const COMPILE_WAIT_SECONDS: f64 = 120.0;
+/// An implicit grammar (structured::implicit) compiles in milliseconds. Only the first one after a start waits longer,
+/// for the vocabulary. After this time the job opens without it. Later requests for the same slot wait too, so the
+/// time is short.
+pub const IMPLICIT_WAIT_SECONDS: f64 = 1.0;
 /// structured.py: COMPILE_TIMEOUT
 pub const COMPILE_TIMEOUT: &str =
     "The engine did not compile the structured output grammar in time. Retry the request.";
@@ -60,6 +64,11 @@ pub fn refusal_status(message: Option<&str>) -> u16 {
 /// structured.py: pending. True for the engine's refusal of an open whose grammar still compiles.
 pub fn pending(message: Option<&str>) -> bool {
     message.is_some_and(|m| code(m) == PENDING_CODE)
+}
+
+/// True for each refusal of an open that a job without a constraint cannot get.
+pub fn refused(message: Option<&str>) -> bool {
+    message.is_some_and(|m| m.starts_with("constraint_")) || engine_refusal(message).is_some()
 }
 
 #[cfg(test)]

@@ -1013,6 +1013,53 @@ void HelperAndParentHeapReclaimed() {
 }
 }  // namespace
 
+// A grammar that takes each token until the stop token 2.
+class EndsOnStop final : public GrammarState {
+ public:
+  bool Accept(int token) override {
+    if (Terminated()) return false;
+    tokens_.push_back(token);
+    return true;
+  }
+  void Rollback(int tokens) override { tokens_.resize(tokens_.size() - size_t(tokens)); }
+  void FillMask(std::span<uint32_t> words) override { std::fill(words.begin(), words.end(), ~0u); }
+  bool Terminated() const override { return !tokens_.empty() && tokens_.back() == 2; }
+
+ private:
+  std::vector<int> tokens_;
+};
+
+void ImplicitThoughtBounds() {
+  static constexpr int kVocab = 100, kStopId = 2, kText = 5, kCall = 9, kThinkOpen = 34, kThinkClose = 35;
+  const auto open = [](int think_end, int think_start) {
+    auto c = std::make_unique<Constraint>(std::make_unique<EndsOnStop>(), kVocab, kStopId, true, think_end, think_start);
+    c->OnlyCalls(kCall, [] { return std::make_unique<EndsOnStop>(); });
+    return c;
+  };
+  const auto agrees = [](Constraint& c) {
+    const auto mask = Mask(c);
+    assert(mask.size() == 4 && mask.back() >> (kVocab % 32) == 0);
+    for (int t = 0; t < kVocab; ++t) assert(MaskAllows(mask, t) == c.Allows(t));
+  };
+  // A think token outside the vocabulary has no bit in the mask.
+  for (const int outside : {-1, kVocab, 4096}) {
+    auto in_call = open(outside, -1);
+    assert(in_call->Accept(kCall));
+    agrees(*in_call);
+    auto in_prose = open(kThinkClose, outside);
+    assert(in_prose->Accept(outside < 0 ? kThinkClose : kText) && in_prose->Armed());
+    agrees(*in_prose);
+  }
+  // The stop token ends a reply also in a thought: nothing is legal after it, not even the think end.
+  auto c = open(kThinkClose, kThinkOpen);
+  for (const int id : {kThinkOpen, kCall, kText, kStopId}) assert(c->Accept(id));
+  assert(c->Terminated() && !c->Accept(kThinkClose));
+  agrees(*c);
+  c->Rollback(1);
+  assert(!c->Terminated() && c->Allows(kThinkClose));
+  std::puts("PASS: an implicit constraint keeps think tokens in the vocabulary, and the stop token ends a thought call");
+}
+
 int main() {
   assert(ConstraintLibraryVersion() == "xgrammar 0.2.9 crucible-1");
   auto vocab = MakeConstraintVocab(CharTokens(), kStop);
@@ -1039,6 +1086,7 @@ int main() {
   Real();
   Hy4Real();
   HelperAndParentHeapReclaimed();
+  ImplicitThoughtBounds();
   // High #1: Constraint with think_min_token > 0 masks control tokens < think_min_token (except think_end) during kInThink.
   {
     struct AcceptAny final : GrammarState {

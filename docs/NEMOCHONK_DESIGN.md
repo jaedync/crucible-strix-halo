@@ -221,8 +221,12 @@ A partial page can still require a separate pass after a checkpoint at the last 
 
 ## Structured output and logprobs
 
-The plugin compiles native `xgrammar` constraints (`json_schema`, `json_object`, and Tekken v15 token-ID `[TOOL_CALLS]`/`[ARGS]` strict tool grammars) from `tekken.json`.
-A 3-state reasoning gate handles optional `[THINK]` (`34`) and `[/THINK]` (`35`) spans and masks Tekken control tokens during reasoning.
+The plugin compiles native `xgrammar` constraints (`json_schema`, `json_object`, and Tekken v15 token-ID `[TOOL_CALLS]`/`[ARGS]` tool grammars) from `tekken.json`.
+Each chat request with tools gets the call syntax. The strict tools keep their schemas, and all other tools share one `{"type":"object"}` node, so 64 tools compile about as fast as one.
+The helper process computes the token masks of the JSON object rules once at its start, and each compile starts from them.
+If the client asked for no grammar, the server marks the constraint `"implicit":1`. It then holds the calls only (`Constraint::OnlyCalls`):
+thoughts keep all control tokens, a call in a thought can still close with `[/THINK]`, and a new thought can start before the first call.
+A 3-state reasoning gate handles optional `[THINK]` (`34`) and `[/THINK]` (`35`) spans and masks Tekken control tokens during reasoning when the client asked for the grammar.
 The gate stays compatible with MTP verification and multi-slot serving.
 `/v1/completions` supports `top_logprobs` (`0..20`, `max_tokens: 1`, `temperature: 0`, `stream: false`, no active constraint) through `Model::Logits(0)`.
 

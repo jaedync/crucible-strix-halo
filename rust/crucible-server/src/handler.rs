@@ -9,6 +9,7 @@ use crate::request::Request;
 use crate::response::{CompletionResponse, KEPT_REASONING, KEPT_TOOL_CALL};
 use crate::sched::engine_wait::deadline;
 use crate::service::Service;
+use crate::structured::implicit::requested;
 use crate::traits::JobRef;
 use crate::wire::{Adapter, Wire};
 use crucible_chat::thinking::ThinkCap;
@@ -992,7 +993,7 @@ impl<'s> Handler<'s> {
         let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
         output.adapted = adapted;
         self.output = Some(output);
-        if request.constraint.is_none() {
+        if requested(&request).is_none() {
             let mut output = self.output.take().unwrap();
             let r = output.headers(&mut self.wire);
             self.output = Some(output);

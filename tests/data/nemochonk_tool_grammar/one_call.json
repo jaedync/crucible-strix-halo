@@ -1,0 +1,1 @@
+{"type":"structural_tag","format":{"type":"token_dispatch","rules":[[9,{"type":"sequence","elements":[{"type":"or","elements":[{"type":"const_string","value":"codemode"},{"type":"const_string","value":"ls"}]},{"type":"token","token":32},{"type":"json_schema","json_schema":{"type":"object"},"max_whitespace_cnt":16}]}]],"loop":false,"exclude_tokens":[32]}}

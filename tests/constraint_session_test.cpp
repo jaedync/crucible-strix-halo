@@ -524,9 +524,12 @@ void Protocol() {
   const auto suffix = ParseServeRequest(
       R"({"ids":[1],"constraint":{"kind":"structural_tag","reasoning":1,"require_answer":1}})", 64);
   assert(suffix.constraint && suffix.constraint->reasoning && suffix.constraint->require_answer);
+  const auto implicit = ParseServeRequest(R"({"ids":[1],"constraint":{"kind":"structural_tag","implicit":1}})", 64);
+  assert(implicit.constraint->implicit && !suffix.constraint->implicit);
   const auto plain = ParseServeRequest(R"({"ids":[1,2,3],"max_tokens":4})", 64);
   assert(!plain.constraint && plain.constraint_from == -1 && !plain.grammar);
   for (const char* bad : {R"({"ids":[1],"constraint":{"kind":"structural_tag","require_answer":2}})",
+                          R"({"ids":[1],"constraint":{"kind":"structural_tag","implicit":2}})",
                           R"({"ids":[1],"constraint":{"kind":"regex","spec":"a"}})",
                           R"({"ids":[1],"constraint":{"kind":"json_object","spec":"","extra":1}})",
                           R"({"ids":[1],"constraint_from":0})",
