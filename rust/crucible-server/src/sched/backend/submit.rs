@@ -9,6 +9,7 @@ use crate::sched::error::{SchedError, SchedResult};
 use crate::sched::job::{JobParts, PixelFiles, SchedJob};
 use crate::sched::lines::{self, int_of};
 use crate::sched::payload::{self, Payload, Thought};
+use crate::structured::implicit::is_implicit;
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
@@ -544,7 +545,8 @@ fn build_scoring_dict(config: &EngineConfig, request: &Request, options: &Submit
     if request.top_logprobs != 0 {
         scoring.insert("top_logprobs".into(), Value::Int(request.top_logprobs));
     }
-    let constraint = if request.constraint.as_ref().is_some_and(Value::truthy) {
+    let served = config.constraint_ready || !request.constraint.as_ref().is_some_and(is_implicit);
+    let constraint = if served && request.constraint.as_ref().is_some_and(Value::truthy) {
         crate::sched::constraint::engine_constraint(request)
     } else {
         None
@@ -701,8 +703,10 @@ pub fn build_job(
             return Err(e);
         }
     };
+    let implicit = request.constraint.as_ref().is_some_and(is_implicit) && payload.fields.contains_key("constraint");
     let job = SchedJob::with_prompt(
         JobParts {
+            implicit_constraint: implicit,
             payload: payload.fields,
             capacity: config.event_capacity,
             turn,

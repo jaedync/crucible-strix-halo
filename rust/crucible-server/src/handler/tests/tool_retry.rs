@@ -190,7 +190,7 @@ fn a_retry_replaces_a_malformed_call_in_each_family_api_and_stream_mode() {
             assert!(!run.trace.writes.concat().contains("DAMAGED"), "{note}");
 
             assert_eq!(run.seen.len(), 2, "{note}");
-            assert!(run.seen[0].request.constraint.is_none(), "{note}");
+            assert!(requested(&run.seen[0].request).is_none(), "{note}");
             // Blank text after the thought belongs to the kept prompt.
             let blank = family.bad[0].trim().is_empty();
             let kept = format!("{}Plan it.{}{}", family.open.concat(), family.close, if blank { "\n\n" } else { "" });
@@ -233,7 +233,7 @@ fn a_valid_call_and_a_plain_answer_never_build_a_grammar() {
                 let run =
                     send(family.name, CHAT, &body(CHAT, stream, false), options(true), true, &[thought(family, rest)]);
                 assert_eq!((run.reply.calls.len(), run.seen.len()), (calls, 1), "{}", family.name);
-                assert!(run.seen[0].request.constraint.is_none());
+                assert!(requested(&run.seen[0].request).is_none());
                 assert!(retry_field(&run, CHAT, "tool_call_retried").is_none());
             }
         }
@@ -620,7 +620,7 @@ proptest! {
         };
         prop_assert_eq!(failed(&runs[0].0), failed(&runs[1].0));
         for (_, seen) in &runs {
-            let constrained: Vec<_> = seen.iter().filter(|s| s.request.constraint.is_some()).collect();
+            let constrained: Vec<_> = seen.iter().filter(|s| requested(&s.request).is_some()).collect();
             prop_assert!(constrained.len() <= 1);
             prop_assert!(seen.iter().all(|s| s.ids.len() as i64 - 1 + s.request.max_tokens <= max_tokens));
             if let Some(retry) = constrained.first() {
@@ -633,7 +633,7 @@ proptest! {
         if failed(&runs[0].0) {
             return Ok(());
         }
-        let retried = |seen: &[super::jobs::Seen]| seen.iter().any(|s| s.request.constraint.is_some());
+        let retried = |seen: &[super::jobs::Seen]| seen.iter().any(|s| requested(&s.request).is_some());
         prop_assert_eq!(retried(&runs[0].1), retried(&runs[1].1));
         let replies = [false, true].map(|stream| {
             let trace = &runs[usize::from(stream)].0;

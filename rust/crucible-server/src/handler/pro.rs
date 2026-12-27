@@ -57,7 +57,7 @@ impl Worker<'_> {
         let mut cap = self.cap;
         h.output = Some(CompletionResponse::new(h.service, &request, self.prompt, sink)?);
         let (first, injected) = h.open_pro(&mut request, &mut cap, self.prompt, self.options, &self.cue)?;
-        if request.constraint.is_some() {
+        if requested(&request).is_some() {
             tx.send(Progress::GrammarReady).map_err(|_| Fail::Gone("BrokenPipeError"))?;
         }
         if let Some(event) = first {
@@ -271,7 +271,7 @@ impl Handler<'_> {
         }
         if self.wire.jobs.is_empty() {
             self.wire.jobs.push(jobs[0].clone());
-            if self.out().request.constraint.is_none() {
+            if requested(&self.out().request).is_none() {
                 self.start_pro_stream()?;
             }
         }

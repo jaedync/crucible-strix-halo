@@ -7,18 +7,18 @@ use crate::sched::constraint::{COMPILE_TIMEOUT, COMPILE_WAIT_SECONDS};
 use crate::sched::job::JobParts;
 use crate::sched::link::ENGINE_STOPPED;
 
-const PENDING: &str = "constraint_pending: the grammar is not compiled yet";
-const BUSY: &str = "constraint_busy: the grammar compile queue is full (kCompileQueue = 8)";
-const POOL_BUSY: &str = "kv_pool_busy: no free page";
+pub(super) const PENDING: &str = "constraint_pending: the grammar is not compiled yet";
+pub(super) const BUSY: &str = "constraint_busy: the grammar compile queue is full (kCompileQueue = 8)";
+pub(super) const POOL_BUSY: &str = "kv_pool_busy: no free page";
 
 /// The answer of the engine to an open.
 #[derive(Clone, Copy)]
-enum Answer {
+pub(super) enum Answer {
     Opens,
     Refuses(&'static str),
 }
 
-fn answer_open(command: &Value, answer: Answer) -> Vec<Value> {
+pub(super) fn answer_open(command: &Value, answer: Answer) -> Vec<Value> {
     let id = int_of(command.get("request_id")).unwrap_or(0);
     let event = match answer {
         Answer::Opens => {
@@ -34,20 +34,20 @@ fn answer_open(command: &Value, answer: Answer) -> Vec<Value> {
 }
 
 /// Give each open the same answer, and each other command its boundary.
-fn answer_opens(s: &Scripted, answer: Answer) {
+pub(super) fn answer_opens(s: &Scripted, answer: Answer) {
     s.link.respond(move |command| match command.get("op").and_then(Value::as_str).unwrap_or("") {
         "open" => answer_open(command, answer),
         op => vec![batch_end(op)],
     });
 }
 
-fn queue(s: &mut Scripted, job: &Arc<SchedJob>) {
+pub(super) fn queue(s: &mut Scripted, job: &Arc<SchedJob>) {
     s.batch.stamp(job);
     s.batch.shared.add_pending(job.ids_len());
     s.batch.waiting.push_back(job.clone());
 }
 
-fn events(job: &SchedJob) -> Vec<Value> {
+pub(super) fn events(job: &SchedJob) -> Vec<Value> {
     std::iter::from_fn(|| job.events.get_nowait()).collect()
 }
 
@@ -55,7 +55,7 @@ fn error_of(event: &Value) -> Option<&str> {
     event.get("error").and_then(Value::as_str)
 }
 
-fn paused_job(job: &Arc<SchedJob>, prompt: i64, tokens: &[i64]) -> PausedJob {
+pub(super) fn paused_job(job: &Arc<SchedJob>, prompt: i64, tokens: &[i64]) -> PausedJob {
     PausedJob {
         job: job.clone(),
         original_prompt_len: prompt,

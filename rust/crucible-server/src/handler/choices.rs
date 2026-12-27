@@ -168,7 +168,7 @@ impl Handler<'_> {
         output.adapted = adapted;
         let base = output.base.clone();
         self.output = Some(output);
-        if request.constraint.is_none() {
+        if requested(request).is_none() {
             self.with_output(|o, w, _| o.headers(w))?;
         }
         *started = self.out().headers_sent;

@@ -8,6 +8,7 @@ pub mod deepseekv41;
 pub mod format_grammar;
 pub mod grammar_limits;
 pub mod hy4;
+pub mod implicit;
 pub mod nemochonk;
 pub mod pattern_grammar;
 pub mod retry;
@@ -501,10 +502,16 @@ pub fn constraint(
     if require_answer && !tools.is_empty() {
         return Err(ApiError::param(format!("{field} triggered_suffix cannot be used with tools."), field));
     }
+    let requested = answer.is_some() || choice.as_str() != Some("auto") || enforced(tools);
+    let nemochonk = form == Some("nemochonk");
+    // Only NemoChonk has an implicit call syntax: its calls start at the control token [TOOL_CALLS]. Prose never holds
+    // that token, so the grammar cannot turn prose into a call, and the engine keeps its GPU draws. Qwen, Hy4 and
+    // DeepSeek mark a call with text. Prose can name that text (`the <tool_call> tag`), and a grammar with a text
+    // trigger then forces a call. These engines also leave their GPU shortlist or head screen for a grammar.
     let need_calls = kind == "chat"
         && !tools.is_empty()
         && choice.as_str() != Some("none")
-        && (answer.is_some() || choice.as_str() != Some("auto") || enforced(tools));
+        && (requested || nemochonk);
     let named = choice.get("function").and_then(|f| f.get("name")).and_then(Value::as_str);
     let empty = Value::Dict(Dict::new());
     let strict_parameters = || -> Vec<&Value> {
@@ -535,7 +542,7 @@ pub fn constraint(
         hy4::tool_format(tools, choice, parallel)?.map(Built::Block)
     } else if form == Some("deepseekv41") {
         deepseekv41::tool_format(tools, choice, parallel)?.map(Built::Block)
-    } else if form == Some("nemochonk") {
+    } else if nemochonk {
         nemochonk::tool_format(tools, choice, parallel, answer.is_some())?.map(|built| match built {
             nemochonk::BuiltCalls::Block(format) => Built::Block(format),
             nemochonk::BuiltCalls::AutoWithAnswer(calls) => Built::NemoAuto(calls),
@@ -614,6 +621,9 @@ pub fn constraint(
     if require_answer {
         constraint.insert("require_answer".into(), Value::Int(1));
     }
+    if !requested {
+        constraint.insert(implicit::MARK.into(), Value::Int(1));
+    }
     Ok(Some(Value::Dict(constraint)))
 }
 
@@ -627,8 +637,10 @@ pub fn engine_constraint(request: &Request) -> Option<Value> {
         "spec" => constraint.get("spec").cloned().unwrap_or(Value::Null),
         "reasoning" => constraint.get("reasoning").cloned().unwrap_or(Value::Int(reasoning)),
     };
-    if let Some(required) = constraint.get("require_answer") {
-        wire.insert("require_answer".into(), required.clone());
+    for key in ["require_answer", implicit::MARK] {
+        if let Some(flag) = constraint.get(key) {
+            wire.insert(key.into(), flag.clone());
+        }
     }
     Some(Value::Dict(wire))
 }

@@ -48,15 +48,16 @@ fn only_objects(schema: &Value, root: &Value, depth: usize, budget: &mut WorkBud
     Ok(declared == object_only)
 }
 
-fn args_schema_for(tool: &Value, strict: bool) -> Result<Value, ApiError> {
-    let default_object = Value::Dict(dict! {"type" => "object"});
-    if !strict {
-        return Ok(Value::Dict(dict! {
-            "type" => "json_schema",
-            "json_schema" => default_object,
-            "max_whitespace_cnt" => MAX_WHITESPACE,
-        }));
-    }
+fn json_schema(schema: Value) -> Value {
+    Value::Dict(dict! {"type" => "json_schema", "json_schema" => schema, "max_whitespace_cnt" => MAX_WHITESPACE})
+}
+
+fn any_object() -> Value {
+    Value::Dict(dict! {"type" => "object"})
+}
+
+/// The arguments of a strict tool.
+fn strict_arguments(tool: &Value) -> Result<Value, ApiError> {
     let default_params = Value::Dict(dict! {"type" => "object", "properties" => Dict::new()});
     let parameters = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default_params);
     let mut budget = grammar_work_budget();
@@ -71,7 +72,7 @@ fn args_schema_for(tool: &Value, strict: bool) -> Result<Value, ApiError> {
             .iter()
             .any(|k| d.contains_key(*k)));
     let schema = if unconstrained_root {
-        default_object
+        any_object()
     } else {
         if !only_objects(parameters, parameters, 0, &mut budget).map_err(limit_only("tools"))? {
             return Err(ApiError::param("A strict tool's parameters schema must describe a JSON object.", "tools")
@@ -88,30 +89,41 @@ fn args_schema_for(tool: &Value, strict: bool) -> Result<Value, ApiError> {
         }
         s
     };
-    Ok(Value::Dict(dict! {
-        "type" => "json_schema",
-        "json_schema" => schema,
-        "max_whitespace_cnt" => MAX_WHITESPACE,
-    }))
+    Ok(json_schema(schema))
 }
 
-/// One NemoChonk tool call body after the leading `[TOOL_CALLS]` token: `<name> [ARGS] <json_object>`.
-pub fn call_body(tool: &Value, strict: bool) -> Result<Value, ApiError> {
-    let name = function_name(tool);
-    let args = args_schema_for(tool, strict)?;
-    Ok(Value::Dict(dict! {
-        "type" => "sequence",
-        "elements" => vec![const_string(name), token(ARGS), args],
-    }))
+fn one_of(mut formats: Vec<Value>) -> Value {
+    if formats.len() == 1 {
+        formats.remove(0)
+    } else {
+        Value::Dict(dict! {"type" => "or", "elements" => formats})
+    }
+}
+
+/// The bodies of the calls after `[TOOL_CALLS]`: `<name> [ARGS] <json_object>`. A strict tool has the grammar of its
+/// schema. The other tools share one JSON object, so the size of the grammar does not grow with their schemas.
+fn call_bodies<'a>(tools: impl Iterator<Item = &'a Value>) -> Result<Vec<Value>, ApiError> {
+    let body = |name: Value, arguments: Value| {
+        Value::Dict(dict! {"type" => "sequence", "elements" => vec![name, token(ARGS), arguments]})
+    };
+    let (strict, loose): (Vec<_>, Vec<_>) = tools.partition(|tool| is_strict(tool));
+    let mut bodies = strict
+        .into_iter()
+        .map(|tool| Ok(body(const_string(function_name(tool)), strict_arguments(tool)?)))
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    if !loose.is_empty() {
+        let names = loose.into_iter().map(|tool| const_string(function_name(tool))).collect();
+        bodies.push(body(one_of(names), json_schema(any_object())));
+    }
+    Ok(bodies)
 }
 
 /// One complete NemoChonk tool call: `[TOOL_CALLS] <name> [ARGS] <json_object>`.
 pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
-    let name = function_name(tool);
-    let args = args_schema_for(tool, strict)?;
+    let arguments = if strict { strict_arguments(tool)? } else { json_schema(any_object()) };
     Ok(Value::Dict(dict! {
         "type" => "sequence",
-        "elements" => vec![token(TOOL_CALLS), const_string(name), token(ARGS), args],
+        "elements" => vec![token(TOOL_CALLS), const_string(function_name(tool)), token(ARGS), arguments],
     }))
 }
 
@@ -157,19 +169,11 @@ pub fn tool_format(
     if matches!(choice, Value::Dict(_)) && named.is_none() {
         return Err(crash("TypeError", "the named tool choice has no name"));
     }
-    let bodies = tools
-        .iter()
-        .filter(|tool| named.is_none_or(|n| function_name(tool) == n))
-        .map(|tool| call_body(tool, is_strict(tool)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let bodies = call_bodies(tools.iter().filter(|tool| named.is_none_or(|n| function_name(tool) == n)))?;
     if bodies.is_empty() {
         return Err(crash("StopIteration", ""));
     }
-    let one_body = if bodies.len() == 1 {
-        bodies.into_iter().next().expect("nonempty")
-    } else {
-        Value::Dict(dict! {"type" => "or", "elements" => bodies})
-    };
+    let one_body = one_of(bodies);
     let one_call = Value::Dict(dict! {
         "type" => "sequence",
         "elements" => vec![token(TOOL_CALLS), one_body.clone()],
@@ -250,10 +254,72 @@ mod tests {
         assert!(raw.contains(r#""token":32"#));
     }
 
+    /// Agent tools without `strict`, for a request with tool_choice auto.
+    const CODEMODE: &str = r#"{"type": "function", "function": {"name": "codemode", "parameters": {"type": "object",
+        "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false}}}"#;
+
+    fn lazy_spec(body: &str) -> String {
+        let constraint = chat_form(&v(body), Some("nemochonk")).unwrap().expect("a lazy call grammar");
+        constraint.get("spec").and_then(Value::as_str).unwrap().to_string()
+    }
+
+    /// tests/nemochonk/test_tool_grammar.cc runs these files through the grammar compiler of the engine.
     #[test]
-    fn auto_non_strict_tools_without_response_format_stays_unconstrained() {
-        let body = v(&format!(r#"{{"tools": [{LOOSE}]}}"#));
-        assert!(chat_form(&body, Some("nemochonk")).unwrap().is_none());
+    fn the_lazy_call_grammars_are_the_ones_that_the_engine_test_compiles() {
+        let many: Vec<String> = (0..64).map(|i| LOOSE.replace("\"ls\"", &format!("\"tool_{i}\""))).collect();
+        for (built, golden) in [
+            (
+                lazy_spec(&format!(r#"{{"tools": [{CODEMODE}, {LOOSE}]}}"#)),
+                include_str!("../../../../tests/data/nemochonk_tool_grammar/loose.json"),
+            ),
+            (
+                lazy_spec(&format!(r#"{{"tools": [{CODEMODE}, {READ}, {LOOSE}]}}"#)),
+                include_str!("../../../../tests/data/nemochonk_tool_grammar/mixed.json"),
+            ),
+            (
+                lazy_spec(&format!(r#"{{"tools": [{CODEMODE}, {LOOSE}], "parallel_tool_calls": false}}"#)),
+                include_str!("../../../../tests/data/nemochonk_tool_grammar/one_call.json"),
+            ),
+            (
+                lazy_spec(&format!(r#"{{"tools": [{}]}}"#, many.join(","))),
+                include_str!("../../../../tests/data/nemochonk_tool_grammar/loose_64.json"),
+            ),
+        ] {
+            assert_eq!(built, golden.trim_end());
+        }
+    }
+
+    /// Each JSON node costs compile time and memory, so the tools without a strict schema share one.
+    #[test]
+    fn loose_tools_share_one_json_object_node() {
+        let tools: Vec<String> = (0..128).map(|i| LOOSE.replace("\"ls\"", &format!("\"tool_{i}\""))).collect();
+        for choice in ["auto", "required"] {
+            let spec = lazy_spec(&format!(r#"{{"tools": [{}], "tool_choice": "{choice}"}}"#, tools.join(",")));
+            // The first call and the calls after it each have a copy of the call body.
+            assert_eq!(spec.matches("json_schema\":{").count(), 2, "{choice}");
+            assert_eq!(spec.matches("\"tool_127\"").count(), 2, "{choice}");
+        }
+        let mixed =
+            lazy_spec(&format!(r#"{{"tools": [{READ}, {}], "parallel_tool_calls": false}}"#, tools[1..].join(",")));
+        assert_eq!(mixed.matches("json_schema\":{").count(), 2, "one for read and one for the others");
+    }
+
+    /// The client did not ask for a schema check, so no schema of a loose tool can fail the request.
+    #[test]
+    fn no_schema_of_a_loose_tool_is_refused() {
+        let wide: Vec<String> = (0..2000).map(|i| format!(r#""f{i}": {{"type": "string", "pattern": "^a$"}}"#)).collect();
+        let wide = format!(r#"{{"type": "object", "properties": {{{}}}}}"#, wide.join(","));
+        for parameters in [
+            r#"{"oneOf": [{"type": "object"}, {"type": "object", "not": {"required": ["a"]}}]}"#,
+            r#"{"type": "object", "properties": {"x": {"type": "string", "pattern": "(?=a)b", "maxLength": 9}}}"#,
+            r#"{"type": "object", "properties": {"x": {"type": "integer", "multipleOf": 3}}, "patternProperties": {"^a": {}}}"#,
+            r#"{"type": "object", "properties": {}, "required": ["x"]}"#,
+            wide.as_str(),
+        ] {
+            let tool = format!(r#"{{"type": "function", "function": {{"name": "odd", "parameters": {parameters}}}}}"#);
+            let spec = lazy_spec(&format!(r#"{{"tools": [{tool}]}}"#));
+            assert!(spec.contains("\"odd\"") && !spec.contains("multipleOf") && !spec.contains("pattern"), "{spec}");
+        }
     }
 
     #[test]

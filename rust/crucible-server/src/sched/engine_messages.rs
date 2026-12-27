@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 412] = [
+pub const KNOWN: [&str; 413] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -115,6 +115,7 @@ pub const KNOWN: [&str; 412] = [
     "close and prefill require a positive request ID",
     "commit must retain at least one row and cannot exceed the forward row count",
     "confidence needs a non-speculative paged Qwen4 worker",
+    "constraint implicit must be 0 or 1",
     "constraint kind must be json_schema, json_object or structural_tag",
     "constraint reasoning must be 0 or 1",
     "constraint require_answer must be 0 or 1",
@@ -476,7 +477,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 412);
+        assert_eq!(KNOWN.len(), 413);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

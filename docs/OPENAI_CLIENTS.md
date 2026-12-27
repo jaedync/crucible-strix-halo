@@ -85,6 +85,8 @@ If such a call then fails a check, the stream ends with finish reason `length`.
 The client then does not run the partial call. Pi sends an error result and the model writes the call again.
 With `--stream-tool-calls off`, all calls come complete at the end of the output.
 A reply can hold text and calls together, also text after a call. See docs/SERVER.md, "Tool calls", for the call forms.
+Mistral 5 Nano (NemoChonk) keeps the syntax of each call valid without a strict tool (docs/SERVER.md, "Tool calls"), and
+sends the calls whole.
 Inkling always checks the full group before it sends calls.
 If the token limit cuts the group before the end of sampling, the server returns `length` without calls.
 
@@ -303,14 +305,14 @@ and the engine request are equal. The server keeps no state: send the whole conv
   `top_k`, `min_p`, `seed` and the three penalties are Crucible extensions.
 - `tools` (functions and namespaces of functions), `tool_choice` (`auto`, `none`, `required` or a top-level function by name) and
   `parallel_tool_calls`. A function tool with `strict: true` gets the strict call grammar of Chat Completions.
-  A function tool with `strict: false` gets no grammar.
+  A function tool with `strict: false` gets no grammar for its schema.
   A function tool without `strict` (or with `null`) gets the strict grammar when the strict checks accept its schema.
-  If they do not accept it, the tool gets no grammar, and the reply's `tools` show `strict: false`. This is the
+  If they do not accept it, the tool gets no grammar for its schema, and the reply's `tools` show `strict: false`. This is the
   OpenAI rule in <https://platform.openai.com/docs/guides/function-calling> ("Strict mode"): "If you omit
   `strict`, the default depends on the API: Responses requests will attempt to normalize your schema into strict mode
   when possible, and will fall back to non-strict, best-effort function calling if the schema cannot be made
   compatible with strict mode." On an engine with no structured output, the tool falls back too.
-  Chat Completions keep no grammar for a tool without `strict`. The engine compiles
+  Chat Completions keep no schema grammar for a tool without `strict`. The engine compiles
   the grammar after the server checks: a compile refusal stays HTTP 400 and does not fall back. The prompt never
   holds a `strict` flag that the server set (`rust/crucible-server/src/responses_strict.rs`).
 - `reasoning.effort` uses the `reasoning_effort` levels of Chat Completions (`none` turns thinking off).

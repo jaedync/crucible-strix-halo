@@ -326,6 +326,8 @@ pub struct Batch {
     pub staging: HashMap<usize, StageRecord>,
     /// id(job) -> (first refusal, next open)
     pub compile_waits: HashMap<usize, (f64, f64)>,
+    /// An implicit grammar did not compile in IMPLICIT_WAIT_SECONDS, and no grammar opened since then.
+    pub(super) grammars_are_slow: bool,
     pub kv_pool_blocked: bool,
     pub queued_polls: HashMap<usize, f64>,
     pub next_id: u128,
@@ -414,6 +416,7 @@ impl Batch {
             kept: IndexMap::new(),
             staging: HashMap::new(),
             compile_waits: HashMap::new(),
+            grammars_are_slow: false,
             kv_pool_blocked: false,
             queued_polls: HashMap::new(),
             next_id: 1,

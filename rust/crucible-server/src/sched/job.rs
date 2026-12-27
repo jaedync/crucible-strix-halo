@@ -103,6 +103,9 @@ pub struct SchedJob {
     prefilled: AtomicI64,
     /// Effective wire `cache_control` sent on the latest open (captures PD `"refresh"` overrides across resume).
     wire_cache_control: Mutex<Option<String>>,
+    /// The client did not ask for the constraint of the payload, so the job can open without it.
+    implicit_constraint: bool,
+    constraint_dropped: AtomicBool,
 }
 
 /// Options of a new job (the dataclass fields that a caller sets).
@@ -120,6 +123,7 @@ pub struct JobParts {
     pub native_think_prefill: bool,
     pub(super) fork_of: Option<Weak<SchedJob>>,
     pub request_id: Option<u64>,
+    pub(super) implicit_constraint: bool,
 }
 
 impl JobParts {
@@ -138,6 +142,7 @@ impl JobParts {
             native_think_prefill: false,
             fork_of: None,
             request_id: None,
+            implicit_constraint: false,
         }
     }
 }
@@ -182,11 +187,34 @@ impl SchedJob {
             phase: AtomicU8::new(JobPhase::Waiting as u8),
             prefilled: AtomicI64::new(0),
             wire_cache_control: Mutex::new(None),
+            implicit_constraint: parts.implicit_constraint,
+            constraint_dropped: AtomicBool::new(false),
         });
         if let Some(first) = &job.after {
             *lock(&first.successor) = Some(Arc::downgrade(&job));
         }
         job
+    }
+
+    pub(super) fn has_implicit_constraint(&self) -> bool {
+        self.implicit_constraint && !self.constraint_dropped()
+    }
+
+    /// Each later open goes without the implicit constraint. False: the job has none, so a refusal is final.
+    pub(super) fn drop_implicit_constraint(&self) -> bool {
+        self.implicit_constraint && !self.constraint_dropped.swap(true, Ordering::Relaxed)
+    }
+
+    /// A continuation and a sibling go without the implicit constraint too. Their first job wrote output without it.
+    pub(super) fn constraint_dropped(&self) -> bool {
+        self.constraint_dropped.load(Ordering::Relaxed)
+            || self.implicit_constraint
+                && [self.after.clone(), self.leader()].iter().flatten().any(|first| first.constraint_dropped())
+    }
+
+    /// The payload of the next open or append, if it differs from the payload of the job.
+    pub(super) fn bare_payload(&self) -> Option<Payload> {
+        self.constraint_dropped().then(|| self.payload.without_constraint())
     }
 
     /// Job(payload) with the defaults (a test job).

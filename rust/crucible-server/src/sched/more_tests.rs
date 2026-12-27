@@ -534,6 +534,22 @@ fn json_object(fields: &str) -> Request {
     request
 }
 
+/// The client did not ask for this constraint: an engine without structured output serves the request without it.
+#[test]
+fn an_implicit_constraint_reaches_only_an_engine_that_has_structured_output() {
+    let b = serial(32, &[]);
+    let mut request = chat("");
+    request.constraint = Some(v(r#"{"kind": "structural_tag", "spec": "{}", "implicit": 1}"#));
+    let from = SubmitOptions { constraint_from: Some(Value::Int(2)), ..SubmitOptions::new() };
+    let free = payload_of(&b, &request, &from).expect("submit");
+    assert!(!free.contains_key("constraint") && !free.contains_key("constraint_from"));
+    b.shared.config_mut().constraint_ready = true;
+    let armed = payload_of(&b, &request, &from).expect("submit");
+    let constraint = armed.get("constraint").expect("a constraint");
+    assert!(same(constraint.get("kind"), r#""structural_tag""#) && same(constraint.get("implicit"), "1"));
+    assert!(same(armed.get("constraint_from"), "2"));
+}
+
 #[test]
 fn test_constraint_payload() {
     let b = serial(32, &[]);

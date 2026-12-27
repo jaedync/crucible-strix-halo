@@ -931,7 +931,8 @@ The server uses the checkpoint template and its typed XML format.
 It returns OpenAI `tool_calls` with JSON argument strings and generated call IDs.
 Its finish reason is `tool_calls` when the response contains calls.
 The way that a call streams depends on the call grammar. On an engine with structured output, these arm the grammar:
-a tool with `strict: true`, `tool_choice` `required` or a named function, and `response_format` with tools.
+a tool with `strict: true`, `tool_choice` `required` or a named function, and `response_format` with tools. In this
+section, "without a grammar" means a request that has none of them.
 
 - Without a grammar (Checkpoint, Qwen 4, GLM-5.3 Flash, DeepSeek-V4.1 and Hy4 formats), each call goes out whole. One
   `delta.tool_calls` entry holds the id, name and full arguments. It goes out when the call closes and passes its checks,
@@ -942,6 +943,26 @@ a tool with `strict: true`, `tool_choice` `required` or a named function, and `r
   out when the function tag closes and the name passes `tool_choice` and `parallel_tool_calls`. A parameter whose
   schema is only `"type": "string"` streams as JSON-escaped argument text. Other parameters go out when they close and
   pass validation. The closing `}` goes out when the whole call passes validation.
+
+Mistral 5 Nano (NemoChonk) also checks the syntax of each call while the model writes it when `tool_choice` is `auto` and
+no tool is strict. This call syntax needs no setting:
+
+- Thinking and prose stay free. After `[TOOL_CALLS]`, the output is the name of a function in `tools`, `[ARGS]` and one
+  JSON object. Then another call follows, or the reply ends. Thus a line end inside a JSON string must be an escape, and no
+  text can follow the last call.
+- In an open thought, `[/THINK]` stays possible at each place of a call. It makes the call a part of the reasoning. The
+  output after a `[TOOL_CALLS]` in a thought is a call or `[/THINK]`, thus the thought cannot write about the marker itself.
+- The model selects the arguments. The schema of a tool that is not strict has no effect here, and cannot fail the request.
+- A `"` without an escape ends a JSON string. If the model writes one inside code, the call stays valid JSON, but the
+  string can end too early.
+- The request runs without the syntax if it has `ignore_eos`, or if the engine cannot open the grammar (a full compile
+  queue, a compile limit, or a compile of more than 1 second). A fault of this grammar thus never fails the request.
+- The first request with a new set of tools waits until the grammar is compiled, and a free slot stays reserved for it.
+  After a compile of more than 1 second, new requests do not wait until a grammar opens again. The engine keeps the last
+  64 grammars.
+- `stop` strings, the reply fields and the call forms below stay the same as without a grammar.
+- The other formats run without this syntax. Their calls start with text that prose can also name, such as `<tool_call>`,
+  and a grammar would make a call of each mention.
 
 The joined argument text of a valid call is byte-equal to the non-streamed `arguments`.
 Use `--stream-tool-calls off` to send all calls when the output ends.
