@@ -7,8 +7,10 @@ It also covers `HostCheckpointStore`, the store that Hy4.1, DeepSeek-V4.1, GLM-5
 TLC checks every reachable order of events inside the bounds of each configuration.
 A C++ harness replays the model traces on the real C++ headers under ASan and UBSan.
 
-**State:** The model matches commit `b7698da` (#491), including fixes H1, H1b, M1, H2, and H3/H3b of #477 and the shared checkpoint budget of #491.
+**State:** The model matches commit `4ea1f8d` (#492), including fixes H1, H1b, M1, H2, and H3/H3b of #477 and the shared checkpoint budget of #491.
 Checked on 2026-12-27 with Quint 0.33.1 and TLC (CPU-only).
+TLC ran on this model when it matched the code of `b7698da`. After that, only comments and line numbers of the model changed.
+#492 limits how often memory pressure shrinks the pool. The model lets a shrink occur at any time, so its rules stay the same.
 
 | File | Content |
 | --- | --- |
@@ -78,7 +80,7 @@ A checkpoint far before the end of its text costs less: at 2048 tokens before th
 
 ### Pages after an image
 
-A page key of the code has the hash of all blocks before the page, with their images (`kv_page_pool_types.h:203-216`).
+A page key of the code has the hash of all blocks before the page, with their images (`kv_page_pool_types.h:206-219`).
 Two texts can have equal tokens in their third page, and only one of them has an image in the first.
 The key of the model has `prefixImg` for this, so the pages, payloads and disk files of these texts stay apart.
 `ckpt-image` checks two such texts with a payload from `storeOptional`. `reach-images-one-block` shows that it reaches both texts at the same time, one in the tree and one on the disk. `mutant-key-without-ancestors` and `mutant-payload-image-of-block` show what each part prevents.
@@ -144,12 +146,12 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
   - `RechargeOffGrid` (DeepSeek-V4.1, covered by `tests/paged_kv_coordinator_test.cpp`) and the reuse of checkpoint buffers (NemoChonk, covered by `tests/nemochonk/test_session.cc`).
   - The rounding of the checkpoint cost. The model compares whole numbers and the code compares doubles. In the bounds of the model both give the same order. For two equal costs with different divisors, the doubles can differ in the last bit, and then the newer checkpoint can leave.
   - The order in which a shrink evicts the branches of a cold fork. The code starts with the last added child (`kv_page_pool_segments.h:162-204`), and the model takes the deepest pages first. The order changes only which free page comes next.
-  - Wall-clock pressure backoff timers and `ExpireColdPages` idle timers (expand, shrink, and OOM transitions fire nondeterministically).
+  - Wall-clock pressure backoff timers, the time between two pressure shrinks (#492), and `ExpireColdPages` idle timers (expand, shrink, and OOM transitions fire nondeterministically).
   - `RuntimeSession` speculative draft proposal and verification arithmetic (covered by host unit tests in `tests/hy4flash/test_hy4flash_paged_kv.cc`).
 
 ## Results
 
-All 60 checks in `fv.json` gave the expected results for `b7698da` (Quint 0.33.1 and TLC): 11 `pass` checks, 9 `defect-*` checks, 38 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
+All 60 checks in `fv.json` gave the expected results (Quint 0.33.1 and TLC, when the model matched `b7698da`): 11 `pass` checks, 9 `defect-*` checks, 38 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
 Every safety invariant is broken by at least one model mutant or defect check.
 
 | Check | Expected | Result | Distinct states | Depth | Time (s) |
@@ -219,7 +221,7 @@ Every safety invariant is broken by at least one model mutant or defect check.
 - **Trace invariants (`check_traces.py`):** All 17 invariants hold in all 11005 states of the 225 traces, and the committed file is the one that the model makes.
 - **Code mutants (`code_mutants.py`):** 63 of 63 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_segments.h`, and `kv_spill_policy.h` failed as expected (100% caught, zero survivors).
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
-- **Model drift (`fv.mjs drift`):** In sync with commit `b7698da`.
+- **Model drift (`fv.mjs drift`):** In sync with commit `4ea1f8d`.
 
 ## How to run
 

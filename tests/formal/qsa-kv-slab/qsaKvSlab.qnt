@@ -1,7 +1,7 @@
 // Model of the Qwen4 paged KV pool: page tables, reference counts, prefix sharing, eviction, segments, recurrent
 // checkpoints, and the ring and fold rules of the recurrent state that a checkpoint saves.
 //
-// The model and line numbers refer to b7698da, including the CK1 fix in #474.
+// The model and line numbers refer to 4ea1f8d, including the CK1 fix in #474.
 //
 //   engine/runtime/qwen4_kv_pool.h             QsaUnifiedKvController: each public step of a slot, the checkpoint store
 //   engine/runtime/kv_page_pool.h              KvPagePool: leases, prefix tree, eviction, relocation
@@ -1019,7 +1019,7 @@ module qsaKvSlab {
         badFreeSync: s.badFreeSync or stillBound }
     }
 
-  // TryFinalizeRetiringSegment when FreeKvSegment throws (qwen4_kv_pool.h:1202-1218). The pool drops the segment after
+  // TryFinalizeRetiringSegment when FreeKvSegment throws (qwen4_kv_pool.h:1202-1222). The pool drops the segment after
   // the slab, so both sides still have it. The old order left it in the slab only.
   pure def failedFinalize(s: State): State =
     if (FIX_FREE_BEFORE_FINALIZE) { ...s, freeFailsDone: s.freeFailsDone + 1 }
@@ -1886,7 +1886,7 @@ module qsaKvSlab {
     st' = { ...evictOneColdLeaf(st, true, injectThrow), spillsDone: st.spillsDone + 1 },
   }
 
-  // 7. CompleteSpill (kv_page_pool.h:1002-1023, qwen4_kv_pool.h:1351-1357)
+  // 7. CompleteSpill (kv_page_pool.h:1002-1023, qwen4_kv_pool.h:1358-1364)
   action completeSpill(pid: int, injectFreeFail: bool): bool = all {
     st.spillingPages.contains(pid),
     not(st.leakedSpilling.contains(pid)),
@@ -1903,7 +1903,7 @@ module qsaKvSlab {
     }
   }
 
-  // 8. ShrinkTailSegment (qwen4_kv_pool.h:1264-1299, kv_page_pool_segments.h:48-92, kv_spill_policy.h:112-136)
+  // 8. ShrinkTailSegment (qwen4_kv_pool.h:1268-1304, kv_page_pool_segments.h:48-92, kv_spill_policy.h:112-136)
   action shrinkTail(allowSpillCold: bool, injectThrow: bool, injectFreeFail: bool): bool = all {
     ALLOW_SHRINK,
     st.shrinksDone < 2,
@@ -1936,7 +1936,7 @@ module qsaKvSlab {
   }
 
   // 8b. The next maintenance tick, open or grow frees a retired segment that an exception left behind
-  // (qwen4_kv_pool.h:1202-1218,267-272).
+  // (qwen4_kv_pool.h:1202-1222,267-272).
   action finalizeRetiring(injectFreeFail: bool): bool = all {
     canFinalizeRetiring(st),
     st' = finalizeOrFail(st, injectFreeFail),

@@ -2,7 +2,7 @@
 // turn checkpoints (grid and off-grid partial tail), multimodal image boundaries, tenant/policy
 // isolation, SSD spill/reload with corruption handling, dynamic segments, and LIFO preemption.
 //
-// Covered headers at b7698da (#491):
+// Covered headers at 4ea1f8d (#492):
 //   engine/ffi/hy4flash_paged_kv.h          Hy4FlashPagedStorage, Hy4FlashPagedKvPolicy, Hy4FlashPagedKvManager
 //   engine/model/hy4flash/kv_pool_layout.h  EncodeHy4FlashGpuPageId, Hy4FlashOverflowGpuPageId
 //   engine/runtime/paged_kv_coordinator.h   SlotMappedStorage, PagedKvCoordinator (AdmitAndBind, EnsureCapacityForStep,
@@ -109,7 +109,7 @@ module hy41PagedKv {
   // The saves since a use have no effect while the budget holds each checkpoint, so only these configurations count them.
   pure val TRACK_AGES: bool = STORE_CONFIG or TRACK_WITNESSES
   pure val MAX_EVICTIONS: int = if (TRACK_WITNESSES) 12 else 6
-  // KvSegmentController::ExpandLowWater (kv_segment_controller.h:522)
+  // KvSegmentController::ExpandLowWater (kv_segment_controller.h:528)
   pure val EXPAND_LOW_WATER: int = maxInt(1, PAGES_PER_SEG / 4)
 
   pure val MAX_OPENS: int =
@@ -381,7 +381,7 @@ module hy41PagedKv {
     if (n <= 0 or b1 == b2) true
     else (b1 == 0 and b2 == 1 and n <= PAGE_TOKENS) or (b1 == 1 and b2 == 0 and n <= PAGE_TOKENS)
 
-  // ComputeBlockImageDigest (kv_page_pool_types.h:179-200) for image span [IMG_START, IMG_END) = [60, 65)
+  // ComputeBlockImageDigest (kv_page_pool_types.h:182-203) for image span [IMG_START, IMG_END) = [60, 65)
   // imgMode == 0: text-only; imgMode == 1: digest A at [60, 65); imgMode == 2: digest B at [60, 65)
   pure def blockImageTag(imgMode: int, start: int, len: int): int =
     if (imgMode == 0 or len <= 0) 0
@@ -1212,7 +1212,7 @@ module hy41PagedKv {
     }
   }
 
-  // ---- KvSegmentController::ExpandIfLow / EnsurePagesOrExpand (kv_segment_controller.h:191-229) ----
+  // ---- KvSegmentController::ExpandIfLow / EnsurePagesOrExpand (kv_segment_controller.h:190-228) ----
   pure def expandOneSegment(s: State): State =
     if (not(canExpandSegment(s)) or s.oomExpand) { ...s, pressureCeiling: true }
     else {
@@ -1294,7 +1294,7 @@ module hy41PagedKv {
   }
 
   // ---- SSD Spill Reload (Hy4FlashPagedKvManager::Reload + RestoreSpilledPages) ----
-  // hy4flash_paged_kv.h:474-484, paged_kv_coordinator.h:324-333, kv_segment_controller.h:387-409, kv_page_pool.h:772-818
+  // hy4flash_paged_kv.h:474-484, paged_kv_coordinator.h:324-333, kv_segment_controller.h:393-415, kv_page_pool.h:772-818
   pure def reloadSpilledPrefix(s: State, tenant: int, branch: int, imgMode: int, prefixLen: int): State =
     if (not(ALLOW_SPILL) or prefixLen < PAGE_TOKENS) s
     else if (freeCount(s) == 0 and coldCachedCount(s) == 0 and not(canExpandSegment(s))) s
@@ -1322,7 +1322,7 @@ module hy41PagedKv {
       )
       val keysToLoad = scan.keys.slice(0, scan.usable)
       val initParent = if (plan0.nodes.length() > 0) plan0.nodes.nth(plan0.nodes.length() - 1) else -1
-      // RestoreSpilledPages loop (kv_segment_controller.h:393-408)
+      // RestoreSpilledPages loop (kv_segment_controller.h:399-414)
       range(0, keysToLoad.length()).foldl({ st: s, parent: initParent, stopped: false }, (acc, i) =>
         if (acc.stopped) acc
         else {
@@ -1465,7 +1465,7 @@ module hy41PagedKv {
       }
     }
 
-  // ---- TryFinalizeRetiringSegment (kv_segment_controller.h:255-265) ----
+  // ---- TryFinalizeRetiringSegment (kv_segment_controller.h:254-268) ----
   pure def finalizeRetiringSegment(s: State, injectFreeFail: bool, injectTableFail: bool): State =
     if (not(canFinalizeRetiring(s))) s
     else {
@@ -1524,7 +1524,7 @@ module hy41PagedKv {
           }
         }
       val sFifo = tryAdmitFifoFront(sDisk)
-      // TryFinalizeRetiringSegment if retiring segment is now completely free (kv_segment_controller.h:338)
+      // TryFinalizeRetiringSegment if retiring segment is now completely free (kv_segment_controller.h:344)
       if (canFinalizeRetiring(sFifo)) finalizeRetiringSegment(sFifo, false, false) else sFifo
     }
 
@@ -2326,7 +2326,7 @@ module hy41PagedKv {
     },
   }
 
-  // Action 9: Hy4FlashPagedKvManager::SpillColdPages (paged_kv_coordinator.h:290-292, kv_segment_controller.h:359-372)
+  // Action 9: Hy4FlashPagedKvManager::SpillColdPages (paged_kv_coordinator.h:290-292, kv_segment_controller.h:365-378)
   pure def spillOneCold(s0: State, injectReadFail: bool): State = {
     val ev = evictOneColdLeaf(s0, true)
     if (not(ev.evicted)) s0
@@ -2398,7 +2398,7 @@ module hy41PagedKv {
     st' = { ...st, corruptsDone: st.corruptsDone + 1, diskCkpts: st.diskCkpts.set(key, { ...st.diskCkpts.get(key), corrupt: true }) },
   }
 
-  // Action 12: KvSegmentController::ShrinkTailSegmentNow (kv_segment_controller.h:267-292)
+  // Action 12: KvSegmentController::ShrinkTailSegmentNow (kv_segment_controller.h:270-296)
   action shrinkTail(allowSpillCold: bool, injectBindFail: bool, injectFreeFail: bool, injectTableFail: bool): bool = all {
     ALLOW_SHRINK,
     st.shrinksDone < 2,
@@ -2457,7 +2457,7 @@ module hy41PagedKv {
             { st: { ...sFreeSrc, wit: noteWit(sFreeSrc.wit, "shrink-relocated-active", true) }, remapped: slotRemap.remapped }
           }
         )
-        // Step 3: RebindSequences BEFORE WriteEvictedPages (kv_segment_controller.h:284-290)
+        // Step 3: RebindSequences BEFORE WriteEvictedPages (kv_segment_controller.h:288-294)
         // If BindSlotPages throws on one remapped slot, remaining remapped slots are also un-rebound (bindDirty).
         val bindRes = relRes.remapped.fold({ st: relRes.st, threw: false }, (ba, slIdx) =>
           if (ba.threw) {
@@ -2469,7 +2469,7 @@ module hy41PagedKv {
           }
         )
         if (bindRes.threw) {
-          // ReturnEnqueuedSpills + ReclaimEvicted on catch (kv_segment_controller.h:286-288)
+          // ReturnEnqueuedSpills + ReclaimEvicted on catch (kv_segment_controller.h:290-292)
           val sRetSpills = evRes.pending.foldl(bindRes.st, (cur, entry) => {
             val sF = transitionToFree(cur, entry.pid)
             if (entry.ckptId > 0) eraseGridCkpt(sF, entry.ckptId) else sF

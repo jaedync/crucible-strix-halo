@@ -4,10 +4,12 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** The model matches commit `b7698da`, including the CK1 fix in #474. The first version followed `d0c65b3`.
+**State:** The model matches commit `4ea1f8d`, including the CK1 fix in #474. The first version followed `d0c65b3`.
 The model checks used Quint 0.33.1 and TLC on 2026-12-27. From `cdc765a` to `b7698da` (#491), `kv_page_pool.h` got
 `FindNode` and `NodeTokens`, two reads of the tree, and `kv_spill_policy.h` got a callback for each checkpoint that a prune
-drops. The rules of this model stay the same.
+drops. From there to `4ea1f8d` (#492), `qwen4_kv_pool.h` limits how often memory pressure shrinks the pool. The model lets
+a shrink occur at any time. The rules of this model stay the same. TLC ran when the model matched the code of `b7698da`.
+After that, only comments and line numbers of the model changed.
 
 | File | Content |
 | --- | --- |
@@ -191,7 +193,7 @@ g++ -std=c++20 -I../../.. -I../../../engine engine_rules_probe.cpp -o /tmp/probe
 g++ -std=c++20 -I../../.. -I../../../engine repro.cpp -o /tmp/repro && /tmp/repro
 ```
 
-- The model comments and the `mirrors` fields cite line numbers at `b7698da`.
+- The model comments and the `mirrors` fields cite line numbers at `4ea1f8d`.
 - Run one `fv.mjs` at a time on a machine: Quint uses one local port.
 - When a file under `covers` changes, compare the change with the model, then set `syncCommit`.
 - After a change of the model, make the traces again with `fv.mjs traces fv.json` and `fv.mjs traces checkpoints.fv.json`.

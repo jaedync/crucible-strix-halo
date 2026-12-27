@@ -1,7 +1,7 @@
 {
   "spec": "qsaKvSlab.qnt",
   "quint": "0.33.1",
-  "syncCommit": "b7698da",
+  "syncCommit": "4ea1f8d",
   "invariants": [
     "noOverwrittenRingSlot",
     "checkpointMatchesCommittedTokens",
@@ -574,7 +574,7 @@
     {
       "name": "mutant-drop-alloc-seg-sync",
       "base": "pool",
-      "mirrors": "qwen4_kv_pool.h:1243 grows the pool without a new slab segment",
+      "mirrors": "qwen4_kv_pool.h:1247 grows the pool without a new slab segment",
       "replace": [
         {
           "from": "slabSegs: s.slabSegs.union(Set(segId)),",
@@ -602,7 +602,7 @@
     {
       "name": "mutant-free-seg-before-unbind",
       "base": "pool",
-      "mirrors": "qwen4_kv_pool.h:1281-1288 a shrink moves a page and does not bind it again before the segment ends",
+      "mirrors": "qwen4_kv_pool.h:1286-1293 a shrink moves a page and does not bind it again before the segment ends",
       "replace": [
         {
           "from": "if (skipGpuCopyAndRebind) updated else bindSlotIfChanged(updated, slIdx)",

@@ -24,7 +24,7 @@
     "stopEndsSharing",
     "refusedForkChangesNothing"
   ],
-  "syncCommit": "b7698da",
+  "syncCommit": "4ea1f8d",
   "covers": [
     {
       "path": "engine/runtime/qwen4_kv_pool.h",

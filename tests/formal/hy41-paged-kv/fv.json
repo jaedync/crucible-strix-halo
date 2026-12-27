@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "b7698da",
+  "syncCommit": "4ea1f8d",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -253,7 +253,7 @@
     {
       "name": "mutant-drop-alloc-seg-sync",
       "base": "faults",
-      "mirrors": "kv_segment_controller.h:219 expands pool without allocating storage segment",
+      "mirrors": "kv_segment_controller.h:218 expands pool without allocating storage segment",
       "replace": [
         { "from": "storageSegs: s.storageSegs.union(Set(newSeg)),", "to": "storageSegs: s.storageSegs," }
       ],
@@ -271,7 +271,7 @@
     {
       "name": "mutant-shrink-skip-rebind",
       "base": "faults",
-      "mirrors": "kv_segment_controller.h:284 omits RebindSequences after active page relocation",
+      "mirrors": "kv_segment_controller.h:288 omits RebindSequences after active page relocation",
       "replace": [
         { "from": "val br = bindSlotPages(ba.st, slIdx, ba.st.slots.get(slIdx).pageIds, injectBindFail)", "to": "val br = { st: ba.st, threw: false }" }
       ],
@@ -350,7 +350,7 @@
     {
       "name": "mutant-key-without-ancestors",
       "base": "ckpt-image",
-      "mirrors": "kv_page_pool_types.h:209 leaves the hash of the block before it out of the page key",
+      "mirrors": "kv_page_pool_types.h:212 leaves the hash of the block before it out of the page key",
       "replace": [
         { "from": "    prefixImg: prefixImageTag(imgMode, depth),", "to": "    prefixImg: 0," }
       ],
@@ -579,7 +579,7 @@
     {
       "name": "mutant-corrupt-kvp-accepted",
       "base": "spill-reload",
-      "mirrors": "kv_spill_io.h:849 TryReloadPage skips SHA-256 integrity check and restores corrupt page",
+      "mirrors": "kv_spill_io.h:887 TryReloadPage skips SHA-256 integrity check and restores corrupt page",
       "replace": [
         { "from": "if (dp.corrupt) {\n              // TryReloadPage SHA-256 mismatch:", "to": "if (false and dp.corrupt) {\n              // TryReloadPage SHA-256 mismatch:" }
       ],
