@@ -87,8 +87,9 @@ class Run:
         self.model = MODELS[family]
         self.row["config"]["sidecars"] = sidecars(pack)
         self.spec = spec_limit(family, pack.get("drafter"))
-        # The exact DeepSeek path uses row-invariant GEMV even on long prompts.
-        self.separate_exact = bool(pack.get("trunk")) or (family == "deepseekv41" and args.mode != "full")
+        # Exact GEMV on long prompts can exhaust the lease before any parity wave runs.
+        slow_prefill = family in ("deepseekv41", "muse_glimmer", "hy4flash")
+        self.separate_exact = bool(pack.get("trunk")) or (slow_prefill and args.mode != "full")
         self.deep = 65536 if args.mode == "full" else 16384
         self.ctx = self.deep + 2048
         self.disk = family not in TEXT_ONLY and CACHE in args.batteries

@@ -117,7 +117,7 @@ def packed(client, batch, spec):
 def decode(run, width, spec, reference):
     rows, sensors, rates, seconds, proofs = [], [], [], [], []
     fallback = run.family == "inkling2" and width >= 4 and spec > 0
-    serial = run.family == "muse_glimmer" and width > 1 and spec > 0
+    serial = run.family == "muse_glimmer" and not run.separate_exact and width > 1 and spec > 0
     for i in range(run.args.runs):
         with Meter(run.pid) as meter:
             batch = wave(run, width, spec, i)
@@ -192,14 +192,17 @@ def solo_compare(run, rows, spec):
 
 
 def exact_matrix(run):
-    # Nano's optional trunk changes the weights. Never compare it with the exact reference.
+    # Keep the reference and every exact wave on the same server, independent of the shipping path.
     keys = run.selected(EXACT, GUARD)
     reference = run.client.complete(run.client.prompt(256, 65), run.args.decode_tokens)
     for width in ((1, 4, 8) if EXACT in keys else (1,)):
         for spec in (0, run.spec):
             with run.test(f"exact C={width} spec={spec}", *(keys if width == 1 else [EXACT])):
                 batch = wave(run, width, spec, 0)
-                proof = packed(run.client, batch, spec)
+                serial = run.family == "muse_glimmer" and width > 1 and spec > 0
+                proof = packed(run.client, batch, 0 if serial else spec)
+                if serial and "error" not in proof:
+                    proof = {"serial_slots": width}
                 run.row["samples"][f"exact.c{width}.spec{spec}"] = dict(
                     proof=proof, token_hashes=[r["token_digest"] for r in batch],
                     ids_match=all(r["ids"] == reference["ids"] for r in batch))

@@ -45,6 +45,8 @@ class Handler(BaseHTTPRequestHandler):
         flags["dflash_enabled"] = "--dflash" in sys.argv and s.fault != "no-draft"
         if s.args.model_id.startswith("muse"):
             arch = "muse_glimmer"
+        if s.args.model_id == "Hy4.1-flash":
+            arch = "hy4flash"
         if s.args.model_id.startswith("deepseek"):
             arch = "deepseek_v41"
         if s.fault == "wrong-pack":
@@ -462,7 +464,8 @@ class FamilyQualification(unittest.TestCase):
 
     def test_muse_serial_verification_label(self):
         (self.root / "model.safetensors").write_bytes(b"assistant")
-        args = self.suite.options(["--mode", "quick", "--family", "muse_glimmer", "--batteries", "detailed_perf",
+        args = self.suite.options(["--mode", "full", "--family", "muse_glimmer", "--batteries", "detailed_perf",
+                                   "--runs", "1", "--decode-tokens", "16",
                                    "--bin-dir", str(self.root), "--checkpoint", str(self.root), "--drafter", str(self.root)])
         entry = self.suite.packs(args)["muse_glimmer"]
         row = self.suite.template(args, "muse_glimmer", entry)
@@ -516,6 +519,28 @@ class FamilyQualification(unittest.TestCase):
         row = self.exercise("guards_protocol", "no-grammar")
         self.assertEqual(row["verdict"], "PASS", row["batteries"])
         self.assertIn("constraint_unsupported", str(row["batteries"]))
+
+    def test_slow_exact_prefill_profiles(self):
+        for name in ("muse_glimmer", "hy4flash"):
+            with self.subTest(family=name):
+                root = self.root / name
+                root.mkdir()
+                args = self.suite.options(["--mode", "quick", "--family", name, "--checkpoint", str(self.root),
+                                           "--bin-dir", str(self.root), "--batteries", "concurrency_exact,length_cliffs"])
+                entry = self.suite.packs(args)[name]
+                if name == "muse_glimmer":
+                    (root / "assistant.safetensors").write_bytes(b"draft")
+                    entry["drafter"] = root
+                row = self.suite.template(args, name, entry)
+                run = self.suite.Run(args, name, entry, root, row, lambda: None)
+                self.suite.exercise(run)
+                phases = {r["phase"]: r for r in row["servers"]}
+                self.assertFalse(phases["native"]["exact"])
+                self.assertTrue(phases["exact"]["exact"])
+                self.assertEqual(row["metrics"]["decode.c8.spec.packed_width"], 8)
+                proof = row["samples"][f"exact.c8.spec{run.spec}"]["proof"]
+                if name == "muse_glimmer":
+                    self.assertEqual(proof, {"serial_slots": 8})
 
     def test_deepseek_keeps_exact_matrix_separate_from_shipping_prefill(self):
         args = self.suite.options(["--mode", "quick", "--family", "deepseekv41", "--checkpoint", str(self.root),
