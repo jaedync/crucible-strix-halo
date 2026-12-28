@@ -222,6 +222,8 @@ pub fn next_event(
 
 pub struct Handler<'s> {
     pub service: &'s Service,
+    /// Declared before `wire` so `Tracked::drop` cancels jobs while `wire.jobs` still owns strong `JobRef`s.
+    tracked: requests::Tracked<'s>,
     pub wire: Wire,
     pub req: Incoming,
     pub output: Option<CompletionResponse>,
@@ -238,7 +240,6 @@ pub struct Handler<'s> {
     choice_tokens: usize,
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
-    tracked: requests::Tracked<'s>,
     pro_ready: Option<crate::pro::recipe::Ready>,
     pro_worker: bool,
     /// The thoughts that the server closed.
@@ -260,6 +261,7 @@ impl<'s> Handler<'s> {
     pub fn new(service: &'s Service, wire: Wire, req: Incoming) -> Handler<'s> {
         let handler = Handler {
             service,
+            tracked: Default::default(),
             wire,
             req,
             output: None,
@@ -271,7 +273,6 @@ impl<'s> Handler<'s> {
             client_checked: monotonic(),
             choice_tokens: 0,
             group: None,
-            tracked: Default::default(),
             pro_ready: None,
             pro_worker: false,
             closed_thoughts: 0,

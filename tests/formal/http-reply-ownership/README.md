@@ -56,11 +56,11 @@ A request goes through these segments. The names are the values of `pc`.
 
 | Property | Meaning | Changes that break it |
 | --- | --- | --- |
-| `oneHead` | The connection gets at most one status line. | `head-twice`, `json-in-stream`, `last-resort-json`, `choice-writes-head`, finding 3 |
+| `oneHead` | The connection gets at most one status line. | `head-twice`, `last-resort-json`, `choice-writes-head`, `defect-second-status-after-reset` |
 | `oneEnd` | The reply has at most one end: `[DONE]` or one JSON body. | `choice-writes-done` |
 | `headFirst` | No body byte goes out before the status line. | `early-keepalive` |
 | `endLast` | No byte goes out after the end. | `frame-after-done` |
-| `answered` | A client that stays gets one status line and one end, unless its thread had a panic. | `no-done` |
+| `answered` | A client that stays gets one status line and one end, unless its thread had a panic. | `no-done`, `json-in-stream` |
 | `noFalse200` | An invalid grammar of the client never gives a 200. | `head-before-grammar`, `design-mark-on-pending` |
 | `only400ForGrammar` | Only an invalid grammar of the client gives a 400. | `implicit-refusal` |
 | `implicitGoesOn` | No refusal of an open ends a job with an implicit grammar before its first token. | `implicit-busy` |
@@ -144,7 +144,7 @@ Quint 0.33.1 and TLC, 2026-12-28.
 | `code-one` | one request, fixed code, all 17 properties | 127,916 | 22 |
 | `code-head-fails` | one request with broken headers (`HEAD_FAILS = true`), all 17 properties | 132,830 | 22 |
 | `code-choices` | one request with two choices, fixed code | 4,118,272 | 36 |
-| `today-silent` | one request, the fact `silentUntilEvent` | 129,908 | 22 |
+| `today-silent` | one request, the fact `silentUntilEvent` | 127,916 | 22 |
 | `design-early-200` | one request, the early-200 design | 140,262 | 22 |
 | `design-early-200-choices` | two choices, the early-200 design | 5,055,770 | 36 |
 
@@ -178,13 +178,13 @@ all its orders.
 | Change | What the replay sees |
 | --- | --- |
 | `head-before-grammar` | a 200 before the first event of a request with a grammar |
-| `head-twice`, `json-in-stream`, `last-resort-json` | a second status line |
+| `head-twice`, `last-resort-json` | a second status line |
+| `json-in-stream`, `silent-stream-error` | an open stream that ends with no error event |
 | `early-keepalive` | a comment before the status line |
 | `no-done` | a stream without its end |
 | `no-settle`, `entry-stays`, `entry-outlives-panic` | an entry that stays in the list |
 | `settle-ignores-cancel`, `cancel-forgotten` | a cancelled request without its 499 |
 | `deaf-to-cancel`, `deaf-to-leave` | a handler that waits on after a cancel, or after the client left |
-| `silent-stream-error` | an open stream that ends with no error event |
 | `late-job-runs-on`, `jobs-run-on` | a job that nobody stops |
 | `place-kept`, `one-place-more` | a wrong counter of the client, or no 429 |
 
@@ -219,7 +219,7 @@ The model depends on three platform rules:
 
 - A panic unwinds the thread. The Cargo profiles set no other panic strategy.
 - `client_gone` and a failed write are the only signs of a client that left. Either can come late, and the model lets both do so.
-- A client that sees the last bytes can act at once. The ignored test shows this on loopback.
+- A client that sees the last bytes can act at once. The loopback test `the_place_of_a_client_on_the_real_listener` exercises this directly.
 
 ## Run it
 

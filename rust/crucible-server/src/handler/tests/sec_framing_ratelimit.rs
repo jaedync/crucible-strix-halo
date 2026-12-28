@@ -569,7 +569,7 @@ fn f3_end_cancelled_does_not_write_second_status_line_when_response_started() {
 
 #[test]
 fn f1_panic_after_settle_cancels_running_job() {
-    struct CancelProbe(AtomicBool);
+    struct CancelProbe(Arc<AtomicBool>);
     impl Job for CancelProbe {
         fn next_event(&self, _: f64) -> Res<Option<Value>> {
             Ok(None)
@@ -583,10 +583,12 @@ fn f1_panic_after_settle_cancels_running_job() {
     let script = Arc::new(Script { record: rec.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
     let opt = ServiceOptions { max_requests_per_client: 1, ..Default::default() };
     let service = Service::new(script.clone(), script, opt, None, None, rec.clone());
-    let job = Arc::new(CancelProbe(AtomicBool::new(false)));
-    let job_ref: JobRef = job.clone();
+    // Keep only an AtomicBool outside Handler so wire.jobs holds the sole strong Arc<dyn Job>.
+    // This verifies Tracked drops before wire on unwind, allowing Weak::upgrade to cancel the job.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let job_ref: JobRef = Arc::new(CancelProbe(cancelled.clone()));
 
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let reads = Arc::new(AtomicUsize::new(0));
         let bytes = Arc::new(AtomicUsize::new(0));
         let conn = SpyConn::new(rec.clone(), Some("192.0.2.31"), b"", reads, bytes);
@@ -609,5 +611,5 @@ fn f1_panic_after_settle_cancels_running_job() {
         panic!("panic after settle before do_post cleanup");
     }));
     assert!(panicked.is_err());
-    assert!(job.0.load(Ordering::SeqCst), "running job must be cancelled when handler panics after settle()");
+    assert!(cancelled.load(Ordering::SeqCst), "running job must be cancelled when handler panics after settle()");
 }

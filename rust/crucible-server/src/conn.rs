@@ -551,6 +551,7 @@ impl Conn for TcpConn {
     }
 
     fn drain_body(&mut self, mut limit: usize, timeout: Duration) {
+        let prev_timeout = self.stream.read_timeout().ok().flatten();
         let deadline = std::time::Instant::now() + timeout;
         let mut buf = [0u8; 8192];
         while limit > 0 {
@@ -568,6 +569,7 @@ impl Conn for TcpConn {
                 Err(_) => break,
             }
         }
+        let _ = self.stream.set_read_timeout(prev_timeout);
     }
 
     fn client_address(&self) -> Option<String> {
@@ -796,5 +798,17 @@ mod tests {
             panic!("valid head");
         };
         assert!(h4.close, "close must win over keep-alive on HTTP/1.0");
+    }
+
+    #[test]
+    fn drain_body_restores_previous_socket_read_timeout() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut conn = TcpConn::new(listener.accept().unwrap().0, Box::new(|_| {})).unwrap();
+        let expected = Duration::from_secs(30);
+        assert_eq!(conn.stream.read_timeout().unwrap(), Some(expected));
+        client.write_all(b"abcd").unwrap();
+        conn.drain_body(4, Duration::from_millis(50));
+        assert_eq!(conn.stream.read_timeout().unwrap(), Some(expected));
     }
 }

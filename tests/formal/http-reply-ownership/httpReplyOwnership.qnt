@@ -245,11 +245,11 @@ module httpReplyOwnership {
   action reply(r: int): bool = {
     val x = q.get(r)
     val started = x.head
-    val fresh = x.heads == 0 or not(GUARD_RESPONSE_STARTED)
+    val replyFresh = x.heads == 0 or not(GUARD_RESPONSE_STARTED)
     all {
       x.pc == "reply",
       become(r, { ...(if (not(CODES.keys().contains(x.err))) x else if (started) finishReply(x)
-        else if (fresh) finishReply(status(x, CODES.get(x.err))) else x), pc: "closing" }),
+        else if (replyFresh) finishReply(status(x, CODES.get(x.err))) else x), pc: "closing" }),
     }
   }
 

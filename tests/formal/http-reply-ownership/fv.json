@@ -56,7 +56,7 @@
     },
     {
       "path": "rust/crucible-server/src/service.rs",
-      "what": "admit_client and release_client"
+      "what": "admit_client, ClientPermit, and release_key"
     },
     {
       "path": "rust/crucible-server/src/listener.rs",
@@ -298,7 +298,7 @@
         }
       ],
       "expect": {
-        "violates": "oneHead"
+        "violates": "answered"
       }
     },
     {
