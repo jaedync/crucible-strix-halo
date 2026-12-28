@@ -90,10 +90,8 @@ int Engine::ChoosePrefillRows(int requested) {
 // True when LaunchAblateWriteFp16 can do every write-back of the loaded sidecar: rank 1 on y (abl_attn and abl_mlp). The
 // extended sites (abl_attn_in, abl_routed, abl_shexp) and rank 2 write fp32 streams only.
 bool Engine::AblateFp16Sites() const {
-  if (!abl_y_) return false;
-  for (int l = 0; l < kLayers; ++l)
-    if (abl_attn_in_[l] || abl_moe_ext_[l] || abl_attn_rank_[l] > 1 || abl_mlp_rank_[l] > 1) return false;
-  return true;
+  return abl_y_ && crucible::AblateSitesRank1(abl_attn_in_.data(), abl_moe_ext_.data(), abl_attn_rank_.data(),
+                                              abl_mlp_rank_.data());
 }
 
 bool Engine::CanUseFp16PrefillH(int R, bool pass_ablated) const {
