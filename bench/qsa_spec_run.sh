@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 checkpoint=~/models/exl3/Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5
 mkdir -p results/spec_long/states
 run_gpu() {
-  local lock="${GPU_RUN_LOCK:-$HOME/.local/state/crucible/gpu.lock}"
-  (umask 077 && mkdir -p "$(dirname "$lock")")
+  local lock="${GPU_RUN_LOCK:-${XDG_STATE_HOME:-$HOME/.local/state}/crucible/gpu.lock}"
+  (umask 077 && mkdir -p "$(dirname "$lock")" && : >> "$lock")
   flock -w 900 "$lock" timeout -k 10 300 "$@"
 }
 start=0

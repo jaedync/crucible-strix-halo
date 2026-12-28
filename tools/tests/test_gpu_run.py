@@ -77,6 +77,7 @@ def run_gpu(
     env_updates: dict[str, str | None],
     umask_val: int | None = None,
     timeout: float = 10.0,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     for k, v in env_updates.items():
@@ -92,6 +93,7 @@ def run_gpu(
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
         env=env,
+        cwd=cwd,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -334,3 +336,188 @@ def test_group_writable_lock_and_parent_dir_are_refused(tmp_path: Path):
     os.chmod(gw_lock, 0o664)
     res_lock = run_gpu(["-w", "1", "--", "true"], {"GPU_RUN_LOCK": str(gw_lock)})
     assert res_lock.returncode not in (0, EXPIRED)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux /proc/locks check")
+def test_unlink_and_replace_while_waiting_prevents_overlap(tmp_path: Path):
+    lock_path = tmp_path / "state" / "gpu.lock"
+    make_private_dir(lock_path.parent)
+    log_path = tmp_path / "events.log"
+
+    holder_a_code = (
+        "import fcntl, os, sys; "
+        "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600); "
+        "os.fchmod(fd, 0o600); "
+        "fcntl.flock(fd, fcntl.LOCK_EX); "
+        "sys.stdout.write('a_locked\\n'); sys.stdout.flush(); "
+        "sys.stdin.readline(); "
+        "fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)"
+    )
+    holder_c_code = (
+        "import sys; from pathlib import Path; "
+        "p = Path(sys.argv[1]); "
+        "p.open('a').write('c_start\\n'); "
+        "sys.stdout.write('c_locked\\n'); sys.stdout.flush(); "
+        "sys.stdin.readline(); "
+        "p.open('a').write('c_end\\n')"
+    )
+    waiter_b_code = (
+        "import sys; from pathlib import Path; "
+        "Path(sys.argv[1]).open('a').write('b_start\\n')"
+    )
+
+    env = dict(os.environ, GPU_RUN_LOCK=str(lock_path))
+    holder_a = subprocess.Popen(
+        [sys.executable, "-c", holder_a_code, str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    waiter_b = None
+    holder_c = None
+    try:
+        assert holder_a.stdout is not None and holder_a.stdin is not None
+        assert holder_a.stdout.readline().strip() == "a_locked"
+
+        waiter_b = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "-w", "10", "--", sys.executable, "-c", waiter_b_code, str(log_path)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        assert wait_for_flock_waiter(lock_path, waiter_b.pid, timeout_s=5.0)
+
+        # Unlink the locked inode while waiter_b blocks on it, then start holder_c on a new inode.
+        lock_path.unlink()
+        holder_c = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "-w", "10", "--", sys.executable, "-c", holder_c_code, str(log_path)],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        assert holder_c.stdout is not None and holder_c.stdin is not None
+        assert holder_c.stdout.readline().strip() == "c_locked"
+
+        # Release holder_a on the unlinked inode: waiter_b must re-open and block behind holder_c.
+        holder_a.stdin.write("go\n")
+        holder_a.stdin.flush()
+        holder_a.wait(timeout=5.0)
+
+        assert wait_for_flock_waiter(lock_path, waiter_b.pid, timeout_s=5.0), (
+            "waiter_b did not re-open and block on the replacement lock inode"
+        )
+        assert log_path.read_text().splitlines() == ["c_start"]
+
+        holder_c.stdin.write("go\n")
+        holder_c.stdin.flush()
+        _, err_c = holder_c.communicate(timeout=5.0)
+        assert holder_c.returncode == 0, err_c
+        _, err_b = waiter_b.communicate(timeout=5.0)
+        assert waiter_b.returncode == 0, err_b
+        assert log_path.read_text().splitlines() == ["c_start", "c_end", "b_start"]
+    finally:
+        for proc in (holder_a, holder_c, waiter_b):
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.wait(timeout=5.0)
+
+
+def test_preexisting_owned_0644_lock_and_0755_dir_are_tightened_to_0600_0700(tmp_path: Path):
+    state_dir = tmp_path / "state_755"
+    state_dir.mkdir(mode=0o755)
+    os.chmod(state_dir, 0o755)
+    lock_path = state_dir / "gpu.lock"
+    lock_path.write_text("")
+    os.chmod(lock_path, 0o644)
+
+    res = run_gpu(["-w", "1", "--", "true"], {"GPU_RUN_LOCK": str(lock_path)}, umask_val=0o002)
+    assert res.returncode == 0, res.stderr
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+
+
+def test_relative_xdg_state_home_is_ignored_per_xdg_spec(tmp_path: Path):
+    fake_home = make_private_dir(tmp_path / "home")
+    work_dir = make_private_dir(tmp_path / "cwd")
+    res = run_gpu(
+        ["--", "true"],
+        {"GPU_RUN_LOCK": None, "XDG_STATE_HOME": "relative/state", "HOME": str(fake_home)},
+        umask_val=0o002,
+        cwd=work_dir,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (fake_home / ".local" / "state" / "crucible" / "gpu.lock").is_file()
+    assert not (work_dir / "relative").exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux ITIMER_REAL")
+def test_large_wait_caps_setitimer_step_without_overflow(tmp_path: Path, monkeypatch):
+    mod = load_gpu_run("crucible_public_gpu_run_overflow")
+    lock_path = tmp_path / "state" / "gpu.lock"
+    holder_fd = open_private_lock(lock_path)
+    waiter_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    recorded_steps: list[float] = []
+    real_setitimer = signal.setitimer
+
+    def fake_setitimer(which, delay, interval=0.0):
+        if delay > 0:
+            recorded_steps.append(delay)
+        return real_setitimer(which, delay, interval)
+
+    def fake_libc_flock(_fd, _op):
+        return 0
+
+    try:
+        fcntl.flock(holder_fd, fcntl.LOCK_EX)
+        monkeypatch.setattr(signal, "setitimer", fake_setitimer)
+        monkeypatch.setattr(mod, "_load_libc_flock", lambda: fake_libc_flock)
+        assert mod.acquire_lock(waiter_fd, 1e20) is True
+        assert recorded_steps == [3600.0]
+    finally:
+        os.close(waiter_fd)
+        os.close(holder_fd)
+
+
+def test_shell_scripts_and_oracle_docs_precreate_lock_under_umask_077_and_align_xdg(tmp_path: Path):
+    expected_expr = '${GPU_RUN_LOCK:-${XDG_STATE_HOME:-$HOME/.local/state}/crucible/gpu.lock}'
+    for rel in (
+        "bench/qsa_long_run.sh",
+        "bench/qsa_spec_run.sh",
+        "docs/oracle/oracle-baseline.md",
+        "docs/oracle/oracle-baseline-405.md",
+    ):
+        text = (ROOT / rel).read_text()
+        assert expected_expr in text, rel
+        assert ': >> "$lock"' in text, rel
+
+    fake_xdg = make_private_dir(tmp_path / "xdg")
+    snippet = (
+        f'lock="{expected_expr}"; '
+        '(umask 077 && mkdir -p "$(dirname "$lock")" && : >> "$lock"); '
+        'flock -w 5 "$lock" true'
+    )
+    env = dict(os.environ, XDG_STATE_HOME=str(fake_xdg))
+    env.pop("GPU_RUN_LOCK", None)
+    res = subprocess.run(
+        ["bash", "-c", snippet],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        preexec_fn=lambda: os.umask(0o002),
+    )
+    assert res.returncode == 0, res.stderr
+    created = fake_xdg / "crucible" / "gpu.lock"
+    assert stat.S_IMODE(created.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(created.stat().st_mode) == 0o600
+    follow = run_gpu(["-w", "1", "--", "true"], {"GPU_RUN_LOCK": None, "XDG_STATE_HOME": str(fake_xdg)}, umask_val=0o002)
+    assert follow.returncode == 0, follow.stderr

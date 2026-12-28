@@ -31,7 +31,9 @@ EXPIRED = 75
 MIN_TIMER_S = 0.001
 MIN_REPEAT_S = 0.005
 ALARM_REPEAT_S = 0.05
+MAX_TIMER_S = 3600.0
 FALLBACK_WAIT_S = 0.05
+MAX_ZERO_WAIT_REOPENS = 4
 
 
 def default_lock_path() -> str:
@@ -39,8 +41,9 @@ def default_lock_path() -> str:
     override = os.environ.get("GPU_RUN_LOCK")
     if override:
         return os.path.expanduser(override)
-    state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    return os.path.join(os.path.expanduser(state_home), "crucible", "gpu.lock")
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    state_home = xdg if (xdg and os.path.isabs(xdg)) else os.path.expanduser("~/.local/state")
+    return os.path.join(state_home, "crucible", "gpu.lock")
 
 
 LOCK = default_lock_path()
@@ -58,7 +61,7 @@ def _dir_open_error(dir_fd: int, name: str, full_path: str, exc: OSError) -> Per
     return PermissionError(f"cannot open lock directory {full_path}: {exc.strerror or exc}")
 
 
-def _validate_private_dir_fd(fd: int, path: str, euid: int) -> None:
+def _validate_private_dir_fd(fd: int, path: str, euid: int, mode: int = 0o700) -> None:
     st = os.fstat(fd)
     if not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f"lock parent is not a directory: {path}")
@@ -66,6 +69,11 @@ def _validate_private_dir_fd(fd: int, path: str, euid: int) -> None:
         raise PermissionError(f"lock directory {path} is owned by uid {st.st_uid}, expected {euid}")
     if (st.st_mode & 0o022) != 0:
         raise PermissionError(f"lock directory {path} has unsafe mode {stat.S_IMODE(st.st_mode):04o}")
+    if (st.st_mode & 0o077) != 0:
+        os.fchmod(fd, mode)
+        st_after = os.fstat(fd)
+        if (st_after.st_mode & 0o077) != 0:
+            raise PermissionError(f"lock directory {path} has unsafe mode {stat.S_IMODE(st_after.st_mode):04o}")
 
 
 def open_private_dir(path: str, mode: int = 0o700) -> int:
@@ -149,6 +157,11 @@ def open_lock_file(lock_path: str) -> int:
             raise PermissionError(f"lock file {lock_path} is owned by uid {st.st_uid}, expected {euid}")
         if (st.st_mode & 0o022) != 0:
             raise PermissionError(f"lock file {lock_path} has unsafe mode {stat.S_IMODE(st.st_mode):04o}")
+        if (st.st_mode & 0o077) != 0:
+            os.fchmod(fd, 0o600)
+            st_after = os.fstat(fd)
+            if (st_after.st_mode & 0o077) != 0:
+                raise PermissionError(f"lock file {lock_path} has unsafe mode {stat.S_IMODE(st_after.st_mode):04o}")
 
         cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
         fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
@@ -223,8 +236,9 @@ def acquire_lock(fd: int, wait_s: float) -> bool:
             if left < MIN_TIMER_S:
                 select.select([], [], [], left)
                 return _try_lock_once(fd)
-            repeat = max(MIN_REPEAT_S, min(left, ALARM_REPEAT_S))
-            signal.setitimer(signal.ITIMER_REAL, left, repeat)
+            step = min(left, MAX_TIMER_S)
+            repeat = max(MIN_REPEAT_S, min(step, ALARM_REPEAT_S))
+            signal.setitimer(signal.ITIMER_REAL, step, repeat)
             ctypes.set_errno(0)
             if libc_flock(fd, fcntl.LOCK_EX) == 0:
                 return True
@@ -246,6 +260,50 @@ def _try_lock_once(fd: int) -> bool:
         return False
 
 
+def _lock_matches_path(fd: int, lock_path: str) -> bool:
+    """True when `fd` still refers to the same regular inode currently at `lock_path`."""
+    expanded = os.path.expanduser(lock_path)
+    parent = os.path.dirname(expanded) or "."
+    name = os.path.basename(expanded)
+    dir_fd = open_private_dir(parent, mode=0o700)
+    try:
+        try:
+            path_st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(dir_fd)
+    if not stat.S_ISREG(path_st.st_mode):
+        raise PermissionError(f"refusing non-regular lock file: {lock_path}")
+    fd_st = os.fstat(fd)
+    return fd_st.st_dev == path_st.st_dev and fd_st.st_ino == path_st.st_ino
+
+
+def acquire_lock_path(lock_path: str, wait_s: float) -> int | None:
+    """Open `lock_path`, acquire exclusive flock, and verify the locked inode still matches `lock_path`."""
+    deadline = time.monotonic() + wait_s
+    zero_wait_attempts = 0
+    while True:
+        fd = open_lock_file(lock_path)
+        try:
+            remaining = 0.0 if wait_s <= 0 else max(0.0, deadline - time.monotonic())
+            if not acquire_lock(fd, remaining):
+                return None
+            if _lock_matches_path(fd, lock_path):
+                result_fd = fd
+                fd = -1
+                return result_fd
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if wait_s <= 0:
+            zero_wait_attempts += 1
+            if zero_wait_attempts >= MAX_ZERO_WAIT_REOPENS:
+                return None
+        elif time.monotonic() >= deadline:
+            return None
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="gpu-run", description=__doc__.splitlines()[0])
     parser.add_argument("-p", type=int, default=2, help="priority (accepted, not used)")
@@ -259,15 +317,15 @@ def main(argv: list[str]) -> int:
         parser.error("give a command after --")
 
     try:
-        fd = open_lock_file(LOCK)
+        fd = acquire_lock_path(LOCK, args.w)
     except OSError as exc:
         print(f"gpu-run: {exc}", file=sys.stderr)
         return 1
 
+    if fd is None:
+        print(f"gpu-run: the wait of {args.w:g} s expired", file=sys.stderr)
+        return EXPIRED
     try:
-        if not acquire_lock(fd, args.w):
-            print(f"gpu-run: the wait of {args.w:g} s expired", file=sys.stderr)
-            return EXPIRED
         return subprocess.call(cmd)
     finally:
         os.close(fd)
