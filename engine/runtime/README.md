@@ -20,7 +20,7 @@ For Qwen4 greedy batches, run `build/engine/crucible-qwen4 gen CKPT --streams 1 
 
 ## Invariants
 
-- A request's output depends only on the request: batching, load, and speculation do not change it. Session replay is the exception (see [docs/SESSION_REPLAY.md](../../docs/SESSION_REPLAY.md)).
+- A request's output depends only on the request: batching, load, and speculation do not change it. Session replay is the exception (docs/SESSION_REPLAY.md). See [SESSION_REPLAY.md](../../docs/SESSION_REPLAY.md).
 - Verification, never a proposal, commits tokens. Only verified tokens enter the suffix index. A copy can repeat a short period within one proposal.
 - A sampled proposal must match the target draw at its absolute position. For top-k from 1 to 64 without penalties, the GPU filters logits below the k-th largest shard maximum while keeping every tie. The CPU applies token order, filters, and the keyed draw; overflow or invalid rows fall back to full logits.
 - A single session verifies up to `SPEC_SPAN` rows (default 16) in one pass. By default, only prompt copies use rows past eight; when `SPEC_SPAN` explicitly sets 9 to 16, a DFlash2 draft block and its verify pass can also grow to that span (`NeuralSpanRows` in `spec_span.h`). Copy depth starts at 7, rises after each full acceptance, and resets to 7 at the first miss (`CopySpan`). Wide copies that keep 7 or fewer tokens delay the next wide copy. The engine buffers up to 8 pending pairs before warming the MTP cache. CLI conversation runs keep the 8-row limit.
