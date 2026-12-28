@@ -6,6 +6,7 @@ use super::update_check::{self, is_valid_release_tag, SemVer, DEFAULT_RELEASES_A
 use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::{Dict, Value};
 use flate2::bufread::GzDecoder;
+use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -13,8 +14,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/jaedync/crucible-strix-halo/releases/download";
 pub const ARCH: &str = "gfx1151";
@@ -27,7 +28,10 @@ const MAX_SUMS_BYTES: u64 = 1024;
 const MAX_ARCHIVE_BYTES: u64 = 3u64 << 30;
 const MAX_UNPACKED_BYTES: u64 = 4u64 << 30;
 const MAX_MANIFEST_BYTES: u64 = 1u64 << 20;
+const MAX_ARCHIVE_MEMBERS: usize = 64;
 const MIN_UPDATE_FREE_BYTES: u64 = 1u64 << 30;
+const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SELF_TEST_OUTPUT_BYTES: u64 = 64 * 1024;
 const TAR_BLOCK: usize = 512;
 const TAR_RECORDSIZE: usize = 10240;
 
@@ -207,11 +211,16 @@ pub fn verify_and_extract_bundle(
     expected_tag: &str,
     stage_dir: &Path,
 ) -> Result<VerifiedManifest, String> {
-    let file = File::open(archive_path).map_err(|e| format!("open {} failed: {e}", archive_path.display()))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(archive_path)
+        .map_err(|e| format!("open {} failed: {e}", archive_path.display()))?;
     let mut gz = GzDecoder::new(BufReader::new(file));
     let mut actual: HashMap<String, (u64, String)> = HashMap::new();
     let mut manifest: Option<VerifiedManifest> = None;
     let mut total_unpacked: u64 = 0;
+    let mut member_count: usize = 0;
 
     loop {
         let mut hdr = [0u8; TAR_BLOCK];
@@ -224,6 +233,10 @@ pub fn verify_and_extract_bundle(
         }
         if hdr.iter().all(|&b| b == 0) {
             break;
+        }
+        member_count += 1;
+        if member_count > MAX_ARCHIVE_MEMBERS {
+            return Err(format!("release archive exceeds maximum member count ({MAX_ARCHIVE_MEMBERS})"));
         }
         verify_tar_checksum(&hdr)?;
         let typeflag = hdr[156];
@@ -265,7 +278,7 @@ pub fn verify_and_extract_bundle(
             let mut out = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .mode(0o755)
                 .open(&dest)
                 .map_err(|e| format!("create staged {} failed: {e}", dest.display()))?;
@@ -282,8 +295,9 @@ pub fn verify_and_extract_bundle(
                 out.write_all(&buf[..got]).map_err(|e| format!("write staged {name} failed: {e}"))?;
                 rem -= got as u64;
             }
+            out.set_permissions(fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod staged {name} failed: {e}"))?;
             out.sync_all().map_err(|e| format!("sync staged {name} failed: {e}"))?;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
             actual.insert(name.to_string(), (size, hex_digest(&hasher.finalize())));
         }
 
@@ -344,6 +358,17 @@ pub enum InstallLayout {
     },
 }
 
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+}
+
+fn verify_not_symlink(path: &Path, label: &str) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing symlinked {label} {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Inspect `exe_path` to determine whether it is a source-tree dev build or an updatable bundle installation.
 pub fn detect_install_layout(exe_path: &Path) -> Result<InstallLayout, String> {
     let meta = fs::symlink_metadata(exe_path)
@@ -364,7 +389,7 @@ pub fn detect_install_layout(exe_path: &Path) -> Result<InstallLayout, String> {
     // Check bundle layouts.
     let fhs_lib = exe_dir.parent().map(|p| p.join("lib/crucible"));
     if let Some(ref lib) = fhs_lib {
-        if lib.is_dir() && !lib.is_symlink() {
+        if fs::symlink_metadata(lib).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir()) {
             return Ok(InstallLayout::Bundle {
                 bin_path: exe_path.to_path_buf(),
                 plugin_dir: lib.clone(),
@@ -374,13 +399,19 @@ pub fn detect_install_layout(exe_path: &Path) -> Result<InstallLayout, String> {
     }
 
     let sibling_lib = exe_dir.join("lib");
-    let release_json = exe_dir.join("engine/release.json");
-    let has_flat_plugins = CORE_FAMILIES.iter().any(|f| exe_dir.join(format!("libcrucible_{f}.so")).is_file());
+    let engine_dir = exe_dir.join("engine");
+    verify_not_symlink(&engine_dir, "engine directory")?;
+    let release_json = engine_dir.join("release.json");
+    verify_not_symlink(&release_json, "release record")?;
+    let has_release_json = is_regular_non_symlink_file(&release_json);
+    let has_flat_plugins = CORE_FAMILIES
+        .iter()
+        .any(|f| is_regular_non_symlink_file(&exe_dir.join(format!("libcrucible_{f}.so"))));
 
     // Source checkout `<repo>/build/crucible` without a release bundle record (even if plugins were built from source).
     if exe_dir.file_name().and_then(|n| n.to_str()) == Some("build") {
         if let Some(repo) = exe_dir.parent() {
-            if repo.join(".git").exists() && !release_json.is_file() {
+            if repo.join(".git").exists() && !has_release_json {
                 return Ok(InstallLayout::SourceCheckout { exe_path: exe_path.to_path_buf() });
             }
         }
@@ -394,7 +425,7 @@ pub fn detect_install_layout(exe_path: &Path) -> Result<InstallLayout, String> {
         });
     }
 
-    let record = release_json.is_file().then_some(release_json);
+    let record = has_release_json.then_some(release_json);
     Ok(InstallLayout::Bundle {
         bin_path: exe_path.to_path_buf(),
         plugin_dir: sibling_lib,
@@ -443,22 +474,76 @@ impl UpdateConfig {
     }
 }
 
-fn run_command_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+fn random_hex_suffix() -> Result<String, String> {
+    let mut raw = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| "cannot read random bytes from the system".to_string())?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     // On Linux, executing a freshly written binary can transiently return ETXTBSY if a sibling thread
     // forked while the writable descriptor was open. Retry briefly only on ETXTBSY.
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for attempt in 0..6 {
-        match cmd.output() {
-            Ok(out) => return Ok(out),
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(e),
         }
     }
-    cmd.output()
+    cmd.spawn()
 }
 
-fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) -> Result<(), String> {
+fn drain_bounded_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(r) = pipe {
+            let _ = r.take(MAX_SELF_TEST_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+    let mut child = spawn_retry_etxtbsy(cmd).map_err(|e| e.to_string())?;
+    let out_handle = drain_bounded_pipe(child.stdout.take());
+    let err_handle = drain_bounded_pipe(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(Output { status, stdout, stderr });
+            }
+            Ok(None) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timed out after {:.1}s", timeout.as_secs_f64()));
+                }
+                std::thread::sleep(Duration::from_millis(10).min(rem));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
+fn run_binary_self_test_with_timeout(
+    bin_path: &Path,
+    plugin_dir: &Path,
+    expected_tag: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let want_ver = expected_tag.strip_prefix('v').unwrap_or(expected_tag);
     // Isolate from any ambient CRUCIBLE_ROOT/VERSION so --version tests the staged binary's own embedded version.
     let mut ver_cmd = Command::new(bin_path);
@@ -466,7 +551,7 @@ fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) 
         .arg("--version")
         .env("CRUCIBLE_ROOT", "/nonexistent-crucible-root")
         .env("CRUCIBLE_NO_UPDATE_CHECK", "1");
-    let ver_out = run_command_retry_etxtbsy(&mut ver_cmd)
+    let ver_out = run_command_with_timeout(&mut ver_cmd, timeout)
         .map_err(|e| format!("self-test '{} --version' failed to run: {e}", bin_path.display()))?;
     if !ver_out.status.success() {
         return Err(format!("self-test '{} --version' exited {}", bin_path.display(), ver_out.status));
@@ -483,7 +568,7 @@ fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) 
         .env("CRUCIBLE_ROOT", "/nonexistent-crucible-root")
         .env("CRUCIBLE_PLUGIN_DIR", plugin_dir)
         .env("CRUCIBLE_NO_UPDATE_CHECK", "1");
-    let chk_out = run_command_retry_etxtbsy(&mut chk_cmd)
+    let chk_out = run_command_with_timeout(&mut chk_cmd, timeout)
         .map_err(|e| format!("self-test '{} setup --check' failed to run: {e}", bin_path.display()))?;
     if !chk_out.status.success() {
         return Err(format!(
@@ -494,6 +579,10 @@ fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) 
         ));
     }
     Ok(())
+}
+
+fn run_binary_self_test(bin_path: &Path, plugin_dir: &Path, expected_tag: &str) -> Result<(), String> {
+    run_binary_self_test_with_timeout(bin_path, plugin_dir, expected_tag, SELF_TEST_TIMEOUT)
 }
 
 fn prev_path(path: &Path) -> PathBuf {
@@ -515,31 +604,35 @@ fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
     let tmp = parent.join(format!(
         ".{}.tmp.{}",
         dst.file_name().and_then(|s| s.to_str()).unwrap_or("crucible"),
-        std::process::id()
+        random_hex_suffix()?
     ));
-    let _ = fs::remove_file(&tmp);
-    let mut reader = File::open(src).map_err(|e| format!("open {} failed: {e}", src.display()))?;
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)
+        .map_err(|e| format!("open {} failed: {e}", src.display()))?;
     let mut writer = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .mode(mode)
         .open(&tmp)
         .map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
-    if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+    let copy_res = (|| -> Result<(), String> {
+        std::io::copy(&mut reader, &mut writer)
+            .map_err(|e| format!("copy {} -> {} failed: {e}", src.display(), tmp.display()))?;
+        writer
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {} failed: {e}", tmp.display()))?;
+        writer.sync_all().map_err(|e| format!("sync {} failed: {e}", tmp.display()))?;
+        drop(writer);
+        fs::rename(&tmp, dst).map_err(|e| format!("rename {} -> {} failed: {e}", tmp.display(), dst.display()))?;
+        Ok(())
+    })();
+    if copy_res.is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("copy {} -> {} failed: {e}", src.display(), tmp.display()));
     }
-    if let Err(e) = writer.sync_all() {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("sync {} failed: {e}", tmp.display()));
-    }
-    drop(writer);
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
-    fs::rename(&tmp, dst).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename {} -> {} failed: {e}", tmp.display(), dst.display())
-    })?;
+    copy_res?;
     sync_parent_dir(dst);
     Ok(())
 }
@@ -574,6 +667,15 @@ fn rollback_files(backups: &[(PathBuf, PathBuf, u32)], created: &[PathBuf], log:
         }
     }
     all_ok
+}
+
+fn create_update_stage_dir(bin_dir: &Path) -> Result<PathBuf, String> {
+    let stage_dir = bin_dir.join(format!(".crucible-update-{}.tmp", random_hex_suffix()?));
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&stage_dir)
+        .map_err(|e| format!("cannot create staging directory {}: {e}", stage_dir.display()))?;
+    Ok(stage_dir)
 }
 
 fn say_line<W: Write>(writer: &mut W, line: &str) {
@@ -697,7 +799,7 @@ pub fn execute_update<R: BufRead, W: Write>(
         .write(true)
         .create(true)
         .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .mode(0o600)
         .open(&lock_path)
     {
@@ -718,12 +820,11 @@ pub fn execute_update<R: BufRead, W: Write>(
         return EXIT_FAILED;
     }
 
-    let stage_dir = bin_dir.join(format!(".crucible-update-{}.tmp", std::process::id()));
-    let _ = fs::remove_dir_all(&stage_dir);
-    if let Err(e) = DirBuilder::new().mode(0o700).create(&stage_dir) {
-        say_line(writer, &format!("crucible update: cannot create staging directory {}: {e}", stage_dir.display()));
+    let Ok(stage_dir) = create_update_stage_dir(bin_dir)
+        .map_err(|e| say_line(writer, &format!("crucible update: {e}")))
+    else {
         return EXIT_FAILED;
-    }
+    };
 
     let mut say = |line: &str| say_line(writer, line);
     let res = stage_and_swap(
@@ -936,15 +1037,15 @@ fn stage_and_swap(
             let mut rf = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .mode(0o644)
                 .open(&rec_stage)
                 .map_err(|e| format!("create staged release.json failed: {e}"))?;
             rf.write_all(format!("{}\n", pyjson::dumps(&Value::Dict(rec))).as_bytes())
+                .and_then(|()| rf.set_permissions(fs::Permissions::from_mode(0o644)))
+                .and_then(|()| rf.sync_all())
                 .map_err(|e| format!("write staged release.json failed: {e}"))?;
-            rf.sync_all().map_err(|e| format!("sync staged release.json failed: {e}"))?;
             drop(rf);
-            let _ = fs::set_permissions(&rec_stage, fs::Permissions::from_mode(0o644));
             swap_one(&rec_stage, rec_path, 0o644)?;
         }
         Ok(())
@@ -1453,6 +1554,62 @@ mod tests {
         unsafe { libc::close(dup_fd) };
         assert!(guard2.is_some(), "LOCK_UN on drop must release flock even with a duplicated fd");
         drop(guard2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec_m7_member_cap_and_symlink_rejections() {
+        let dir = temp_dir("m7");
+
+        // 1. Archive with > 64 members before manifest.json must be rejected at the cap.
+        let names: Vec<String> = (0..65).map(|i| format!("libcrucible_p{i:02}.so")).collect();
+        let entries: Vec<(&str, &[u8], u8, &str)> = names.iter().map(|n| (n.as_str(), b"x".as_slice(), b'0', "")).collect();
+        let bomb_path = dir.join("many-members.tar.gz");
+        fs::write(&bomb_path, build_tar_gz(&entries, &[])).unwrap();
+        let stage = dir.join("stage-cap");
+        fs::create_dir_all(&stage).unwrap();
+        let err_cap = verify_and_extract_bundle(&bomb_path, "v0.45.0", &stage).unwrap_err();
+        assert!(err_cap.contains("member count"), "expected member count cap error, got: {err_cap}");
+        assert!(fs::read_dir(&stage).unwrap().count() <= 64);
+
+        // 2. detect_install_layout rejects symlinked exe_dir/engine and symlinked engine/release.json.
+        let b1 = dir.join("b1");
+        fs::create_dir_all(&b1).unwrap();
+        let bin1 = b1.join("crucible");
+        write_exec(&bin1, "#!/bin/sh\necho 0.45.0\n");
+        let real_eng = dir.join("real-eng");
+        fs::create_dir_all(&real_eng).unwrap();
+        fs::write(real_eng.join("release.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&real_eng, b1.join("engine")).unwrap();
+        assert!(
+            detect_install_layout(&bin1).unwrap_err().contains("symlink"),
+            "symlinked engine dir must be rejected"
+        );
+
+        let b2 = dir.join("b2");
+        fs::create_dir_all(b2.join("engine")).unwrap();
+        let bin2 = b2.join("crucible");
+        write_exec(&bin2, "#!/bin/sh\necho 0.45.0\n");
+        std::os::unix::fs::symlink(real_eng.join("release.json"), b2.join("engine/release.json")).unwrap();
+        assert!(
+            detect_install_layout(&bin2).unwrap_err().contains("symlink"),
+            "symlinked release.json must be rejected"
+        );
+
+        // 3. copy_file_atomic refuses symlinked src via O_NOFOLLOW.
+        let real_src = dir.join("real-src");
+        fs::write(&real_src, b"secret").unwrap();
+        let sym_src = dir.join("sym-src");
+        std::os::unix::fs::symlink(&real_src, &sym_src).unwrap();
+        assert!(copy_file_atomic(&sym_src, &dir.join("dst"), 0o644).is_err());
+
+        // 4. Hung binary in run_binary_self_test times out cleanly and kills the child.
+        let hung = dir.join("hung-bin");
+        write_exec(&hung, "#!/bin/sh\nexec sleep 60\n");
+        let err_timeout =
+            run_binary_self_test_with_timeout(&hung, &dir, "v0.45.0", Duration::from_millis(120)).unwrap_err();
+        assert!(err_timeout.contains("timed out"), "expected timeout error, got: {err_timeout}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
