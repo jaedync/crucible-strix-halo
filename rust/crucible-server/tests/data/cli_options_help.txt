@@ -165,10 +165,11 @@ options:
                         generated tokens. Use 0 for the fresh-request path (exact reproduction of
                         a request alone).
   --extend-tool-tails {0,1}
-                        With session replay, this defaults to 1 for Qwen4 and Flash-Next (and
-                        legacy Hy4), and 0 for other families. After a turn with tool calls,
-                        prefill the reply as the next request renders it while the client runs its
-                        tools, so that request resumes from the end of the reply. 0 turns it off.
+                        With session replay, this defaults to 0 for every family in default paged
+                        mode, and 1 only for unpaged Qwen4 or Flash-Next (--short-streams > 0,
+                        CRUCIBLE_LOOP_ADAPTER, or --serial). After a turn with tool calls, prefill
+                        the reply as the next request renders it while the client runs its tools,
+                        so that request resumes from the end of the reply. 0 turns it off.
   --slot-resume {0,1}   Batch serve with session replay (default 1): a turn that repeats the state
                         still on its slot resumes there with no host restore. 0 always restores
                         from the host cache; outputs are the same.
