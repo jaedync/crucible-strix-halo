@@ -260,7 +260,7 @@ class Inkling2GpuSession final : public inkling2::Inkling2Session {
     Inkling2GpuRequest& r = it->second;
     r.graphs = std::move(graphs);
     try {
-      cache_.Open(r, [&](const auto& snapshot) { snapshot.Restore(r.state, r.Drafts(), stream_.handle); });
+      cache_.TryRestore(r, [&](const auto& snapshot) { snapshot.Restore(r.state, r.Drafts(), stream_.handle); });
     } catch (...) {
       poisoned_ = true;
       Close(id);
@@ -281,6 +281,10 @@ class Inkling2GpuSession final : public inkling2::Inkling2Session {
     std::vector<float> logits;
     bool mutated = false;
     try {
+      cache_.TryRestore(r, [&](const auto& snapshot) {
+        mutated = true;
+        snapshot.Restore(r.state, r.Drafts(), stream_.handle);
+      });
       r.PrefillChunk(info_.pass_rows, [&](const auto& slice, bool is_last) {
         mutated = true;
         const auto mode = is_last ? crucible::inkling2::ForwardLogitsMode::kLastRowOnly

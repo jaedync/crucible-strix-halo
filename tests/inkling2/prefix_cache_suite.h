@@ -153,10 +153,13 @@ class Suite {
     replies_[id].cached = session_->Open(id, request).at(0).cached_tokens;
     return id;
   }
-  void Prefill(uint64_t id) {
+  int Prefill(uint64_t id) {
     for (int i = 0; i < config_.context; ++i) {
       const auto events = session_->Prefill(id, {}, 0, {});
-      if (!events.empty()) return Record({id}, events);
+      if (!events.empty()) {
+        Record({id}, events);
+        return i + 1;
+      }
       CHECK(engine_->LogitRows() == 0);
     }
     throw std::runtime_error("prefill exceeded one call per prompt row");
@@ -542,6 +545,29 @@ inline void TestDraftChanges(const SuiteConfig& config) {
   s.Compare("draft after both", s.Request(Join(last.ids, third.tokens, {6}), 6), last.ids.size() + third.tokens.size() - 1);
 }
 
+// The producer can publish after open, but a consumer that already wrote rows must not restart.
+inline void TestSnapshotBetweenOpenAndPrefill(SuiteConfig config) {
+  config.prefill_rows = 2;
+  const std::vector<int> prefix = {3, 5, 7, 9, 11, 13, 15, 17};
+  for (const int started : {0, 1, 2}) {
+    Suite s(config, 2, 64);
+    const auto producer = s.Open(s.Request(prefix, 1));
+    CHECK(s.Session().Prefill(producer, {}, 0, {}).empty());
+    auto request = s.Request(Join(prefix, {19, 21}), 3);
+    const auto consumer = s.Open(request);
+    CHECK(s.At(consumer).cached == 0);
+    for (int i = 0; i < started; ++i) CHECK(s.Session().Prefill(consumer, {}, 0, {}).empty());
+    s.Prefill(producer);
+    CHECK(s.Prefill(consumer) == (started ? 5 - started : 1));
+    s.Finish(consumer);
+    const auto& result = s.At(consumer);
+    CHECK(result.done.cached_tokens == (started ? 0 : prefix.size()));
+    request.cache_control = "bypass";
+    const auto cold = s.Run(request);
+    CHECK(result.tokens == cold.tokens && result.logits == cold.logits);
+  }
+}
+
 // Retry with the same saved state after every possible partial prefill, including a ring wrap.
 inline void TestCloseDuringPrefill(SuiteConfig config) {
   config.prefill_rows = 2;
@@ -563,6 +589,7 @@ inline void RunSuite(const SuiteConfig& config) {
   const int before = g_failures;
   TestTurns(config);
   TestCloseDuringPrefill(config);
+  if (config.draft != Draft::kTree) TestSnapshotBetweenOpenAndPrefill(config);
   TestLiveContinuations(config, {3, 5, 7, 11, 13}, {4, 9, 14, 19, 24}, 3);
   TestExactLength(config);
   TestStopsAndCloses(config);

@@ -85,7 +85,7 @@ static void TestAblatedTenant() {
   const auto hit = [&](uint64_t id, bool ablate) {
     auto r = request(id, ablate);
     int found = -1;
-    cache.Open(r, [&](int value) {
+    cache.TryRestore(r, [&](int value) {
       found = value;
       r.state.pos = 2;
     });
@@ -93,7 +93,7 @@ static void TestAblatedTenant() {
   };
   for (const bool ablate : {false, true}) {
     auto r = request(1 + ablate, ablate);
-    cache.Open(r, [](int) {});
+    cache.TryRestore(r, [](int) {});
     r.AppendRows(std::vector<int>{3, 5});
     r.state.pos = 2;
     CHECK(!cache.Wants(r));  // A prefill that did not end has no snapshot.

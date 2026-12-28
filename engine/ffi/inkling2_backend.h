@@ -411,8 +411,9 @@ class Inkling2SessionCache {
 
   size_t UsedBytes() const noexcept { return entries_.UsedBytes(); }
 
-  // restore(snapshot) fills the empty state of r.
-  void Open(auto& r, const auto& restore) {
+  // Another slot can publish a snapshot between open and the first pass. Never replace live rows.
+  void TryRestore(auto& r, const auto& restore) {
+    if (r.state.pos != 0) return;
     r.caching = entries_.MaxBytes() > 0 && r.req.cache_control != "bypass";
     if (!r.caching || r.req.cache_control != "auto") return;
     const double t0 = SteadyNowSeconds();
@@ -517,7 +518,7 @@ class Inkling2HostSession final : public Inkling2Session {
     const uint64_t gen = next_generation_++;
     auto& r = requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx, mtp_weights_).first->second;
     try {
-      cache_.Open(r, [&r](const auto& snapshot) { snapshot.Restore(r.state, r.Mtp()); });
+      cache_.TryRestore(r, [&r](const auto& snapshot) { snapshot.Restore(r.state, r.Mtp()); });
     } catch (...) {
       requests_.erase(id);
       throw;
@@ -536,6 +537,10 @@ class Inkling2HostSession final : public Inkling2Session {
     bool mutated = false;
     try {
       std::vector<float> logits;
+      cache_.TryRestore(r, [&](const auto& snapshot) {
+        mutated = true;
+        snapshot.Restore(r.state, r.Mtp());
+      });
       r.PrefillChunk(info_.pass_rows, [&](const auto& slice, bool last) {
         const int rows = int(slice.size());
         std::optional<crucible::inkling2::Inkling2TapCollector> taps;
