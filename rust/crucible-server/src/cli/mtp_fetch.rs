@@ -6,9 +6,11 @@ use super::formats;
 use super::http_fetch::{self, build_metadata_agent, get_bytes, hex_digest, percent_encode_segment, url_matches_hf_host};
 use crucible_chat::pyjson;
 use crucible_chat::Value;
+use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Pinned pre-1207 revision of `Qwen/Qwen4-35B-A3B-FP8` whose `mtp.fc_hidden.weight` matches `EXPECTED_TENSOR_SHA256`.
@@ -288,23 +290,58 @@ fn read_existing_patch_sha256(path: &Path) -> Option<String> {
     Some(hex_digest(&Sha256::digest(&raw)))
 }
 
+fn read_bounded_index(path: &Path) -> Result<Vec<u8>, String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_INDEX_BYTES {
+        return Err(format!("{} exceeds {} byte limit", path.display(), MAX_INDEX_BYTES));
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_INDEX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_INDEX_BYTES {
+        return Err(format!("{} exceeds {} byte limit", path.display(), MAX_INDEX_BYTES));
+    }
+    Ok(buf)
+}
+
+fn random_hex_suffix() -> Result<String, String> {
+    let mut raw = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| "cannot read random bytes from the system".to_string())?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Probe `checkpoint` (`mtp4.safetensors` first, then `model.safetensors.index.json`) to classify its
 /// `mtp.pre_fc_norm_embedding.weight` fingerprint against `table`.
 pub fn probe_mtp_revision_with(checkpoint: &Path, table: &MtpRevisionTable) -> MtpRevisionProbe {
     let sidecar = checkpoint.join(MTP_SIDECAR_SHARD_NAME);
     let mut norm_bytes = if sidecar.is_file() { read_norm_tensor_bf16(&sidecar) } else { None };
     if norm_bytes.is_none() {
-        if let Ok(text) = fs::read_to_string(checkpoint.join("model.safetensors.index.json")) {
-            if let Ok(doc) = pyjson::loads(&text) {
-                if let Some(shard) = doc
-                    .get("weight_map")
-                    .and_then(|w| w.get(MTP_NORM_TENSOR_NAME))
-                    .and_then(Value::as_str)
-                    .filter(|s| is_plain_shard_name(s))
-                {
-                    let shard_path = checkpoint.join(shard);
-                    if shard_path.is_file() {
-                        norm_bytes = read_norm_tensor_bf16(&shard_path);
+        if let Ok(bytes) = read_bounded_index(&checkpoint.join("model.safetensors.index.json")) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if let Ok(doc) = pyjson::loads(text) {
+                    if let Some(shard) = doc
+                        .get("weight_map")
+                        .and_then(|w| w.get(MTP_NORM_TENSOR_NAME))
+                        .and_then(Value::as_str)
+                        .filter(|s| is_plain_shard_name(s))
+                    {
+                        let shard_path = checkpoint.join(shard);
+                        if shard_path.is_file() {
+                            norm_bytes = read_norm_tensor_bf16(&shard_path);
+                        }
                     }
                 }
             }
@@ -340,10 +377,13 @@ pub fn has_quantized_mtp_fc_hidden(checkpoint: &Path) -> bool {
             }
         }
     }
-    let Ok(text) = fs::read_to_string(checkpoint.join("model.safetensors.index.json")) else {
+    let Ok(bytes) = read_bounded_index(&checkpoint.join("model.safetensors.index.json")) else {
         return false;
     };
-    let Ok(doc) = pyjson::loads(&text) else {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(doc) = pyjson::loads(text) else {
         return false;
     };
     let Some(Value::Dict(wm)) = doc.get("weight_map") else {
@@ -455,7 +495,7 @@ fn verify_sha256(raw: &[u8], expected: Option<&str>) -> Result<String, String> {
 /// Extract raw 8,388,608-byte BF16 `mtp.fc_hidden.weight` from a local FP8/BF16 Qwen4 checkpoint directory.
 pub fn extract_from_local(src_dir: &Path) -> Result<Vec<u8>, String> {
     let index_path = src_dir.join("model.safetensors.index.json");
-    let index_bytes = fs::read(&index_path).map_err(|e| format!("cannot read {}: {e}", index_path.display()))?;
+    let index_bytes = read_bounded_index(&index_path)?;
     let shard_name = shard_name_from_index(&index_bytes)?;
     let shard_path = src_dir.join(&shard_name);
     let mut f = File::open(&shard_path).map_err(|e| format!("cannot open {}: {e}", shard_path.display()))?;
@@ -514,8 +554,7 @@ pub fn fetch_from_http(base_url: &str, allow_insecure_local: bool) -> Result<Vec
     Ok(raw)
 }
 
-/// Atomically write `mtp_fc_hidden_bf16.safetensors` via `<out>.tmp.<pid>` + `rename`.
-pub fn write_patch_safetensors(out_path: &Path, raw: &[u8]) -> Result<(), String> {
+fn write_patch_safetensors_with_tmp(out_path: &Path, tmp_path: &Path, raw: &[u8]) -> Result<(), String> {
     if raw.len() != EXPECTED_BYTES {
         return Err(format!("unexpected tensor byte count: {} (expected {EXPECTED_BYTES})", raw.len()));
     }
@@ -523,23 +562,35 @@ pub fn write_patch_safetensors(out_path: &Path, raw: &[u8]) -> Result<(), String
         "{{\"{TENSOR_NAME}\":{{\"dtype\":\"{EXPECTED_DTYPE}\",\"shape\":[{EXPECTED_DIM},{EXPECTED_DIM}],\"data_offsets\":[0,{EXPECTED_BYTES}]}}}}"
     );
     let hdr_bytes = hdr.as_bytes();
-    let tmp_name = format!("{OUTPUT_NAME}.tmp.{}", std::process::id());
-    let tmp_path = out_path.with_file_name(tmp_name);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o644)
+        .open(tmp_path)
+        .map_err(|e| format!("cannot create {}: {e}", tmp_path.display()))?;
     let write_res = (|| -> Result<(), String> {
-        let mut f = File::create(&tmp_path).map_err(|e| format!("cannot create {}: {e}", tmp_path.display()))?;
         f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
             .and_then(|()| f.write_all(hdr_bytes))
             .and_then(|()| f.write_all(raw))
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("write failed for {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, out_path)
+        drop(f);
+        fs::rename(tmp_path, out_path)
             .map_err(|e| format!("rename {} -> {} failed: {e}", tmp_path.display(), out_path.display()))?;
         Ok(())
     })();
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
     }
     write_res
+}
+
+/// Atomically write `mtp_fc_hidden_bf16.safetensors` via a random `O_CREAT | O_EXCL | O_NOFOLLOW` temp file + `rename`.
+pub fn write_patch_safetensors(out_path: &Path, raw: &[u8]) -> Result<(), String> {
+    let tmp_name = format!(".{OUTPUT_NAME}.tmp.{}", random_hex_suffix()?);
+    let tmp_path = out_path.with_file_name(tmp_name);
+    write_patch_safetensors_with_tmp(out_path, &tmp_path, raw)
 }
 
 fn resolve_fetch_source<'a>(
@@ -746,13 +797,21 @@ mod tests {
                 }
                 let body = if path.ends_with("index.json") { &index } else { &shard };
                 if let Some((s, e)) = range {
-                    let slice = &body[s..=e.min(body.len() - 1)];
-                    let resp = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        slice.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.write_all(slice);
+                    if body.is_empty() || s >= body.len() {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let end = e.min(body.len() - 1);
+                        let slice = &body[s..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(slice);
+                    }
                 } else {
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1252,6 +1311,45 @@ mod tests {
         assert!(!has_quantized_mtp_fc_hidden(&dir));
         assert_eq!(classify_mtp_patch_with(&dir, &table), MtpPatchAction::NotNeeded);
         assert_eq!(ensure_mtp_patch_with(&dir, &MtpFetchOptions::default(), &table).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec_m9_random_nofollow_temp_and_l9_oversized_index_cap() {
+        let dir = std::env::temp_dir().join(format!("crucible-mtp-m9-l9-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. M-9: pre-existing symlink at predictable `<OUTPUT_NAME>.tmp.<pid>` must not be followed or removed.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"UNTOUCHED_VICTIM").unwrap();
+        let pred_link = dir.join(format!("{OUTPUT_NAME}.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &pred_link).unwrap();
+        let raw = vec![0x42u8; EXPECTED_BYTES];
+        write_patch_safetensors(&dir.join(OUTPUT_NAME), &raw).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"UNTOUCHED_VICTIM", "symlink target was overwritten!");
+        assert!(fs::symlink_metadata(&pred_link).is_ok(), "pre-existing symlink should remain untouched");
+
+        // Direct symlink at temp path fails closed via O_CREAT | O_EXCL | O_NOFOLLOW without unlinking it.
+        let err_tmp = write_patch_safetensors_with_tmp(&dir.join("out2"), &pred_link, &raw).unwrap_err();
+        assert!(err_tmp.contains("cannot create"), "err_tmp={err_tmp}");
+        assert!(fs::symlink_metadata(&pred_link).is_ok(), "failed create must not unlink pre-existing symlink");
+        assert_eq!(fs::read(&victim).unwrap(), b"UNTOUCHED_VICTIM");
+
+        // 2. L-9: oversized model.safetensors.index.json (> 8 MiB) must be rejected by all local index readers.
+        let big_dir = dir.join("big-idx");
+        fs::create_dir_all(&big_dir).unwrap();
+        let prefix = r#"{"weight_map":{"mtp.fc_hidden.weight":"s.safetensors","mtp.fc_hidden.trellis":"s.safetensors"}}"#;
+        let pad_len = (8 * 1024 * 1024 + 1) - prefix.len();
+        let mut big = Vec::with_capacity(8 * 1024 * 1024 + 1);
+        big.extend_from_slice(prefix.as_bytes());
+        big.extend(std::iter::repeat_n(b' ', pad_len));
+        fs::write(big_dir.join("model.safetensors.index.json"), &big).unwrap();
+        let err = extract_from_local(&big_dir).unwrap_err();
+        assert!(err.contains("limit"), "expected index size limit error, got: {err}");
+        assert!(!has_quantized_mtp_fc_hidden(&big_dir));
+        assert_eq!(probe_mtp_revision(&big_dir), MtpRevisionProbe::Missing);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
