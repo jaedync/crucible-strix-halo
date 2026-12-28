@@ -11,11 +11,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
+#include <fcntl.h>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -562,15 +564,57 @@ inline AblationSet ParseAblationForGeometry(const std::vector<uint8_t>& bytes, c
 }
 
 inline std::vector<uint8_t> ReadAblationFileBytes(const std::string& path) {
-  std::ifstream f(path, std::ios::binary | std::ios::ate);
-  if (!f) throw std::invalid_argument("cannot open ablation file " + path + ": " + std::strerror(errno));
-  const std::streamoff size = f.tellg();
-  if (size < 0 || uint64_t(size) > kAblationMaxBytes)
+  struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ~ScopedFd() {
+      if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+  };
+  ScopedFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+  if (file.fd < 0) {
+    const int err = errno;
+    if (err == ELOOP) throw std::invalid_argument("ablation file " + path + " must not be a symlink");
+    throw std::invalid_argument("cannot open ablation file " + path + ": " + std::strerror(err));
+  }
+  struct stat st_buf {};
+  if (::fstat(file.fd, &st_buf) != 0) {
+    throw std::invalid_argument("cannot stat ablation file " + path + ": " + std::strerror(errno));
+  }
+  if (!S_ISREG(st_buf.st_mode)) {
+    throw std::invalid_argument("ablation file " + path + " must be a regular file");
+  }
+  if (st_buf.st_size < 0 || static_cast<uint64_t>(st_buf.st_size) > kAblationMaxBytes) {
     throw std::invalid_argument("ablation file " + path + " is larger than 16 MiB");
-  std::vector<uint8_t> bytes(static_cast<size_t>(size));
-  f.seekg(0);
-  if (size > 0 && !f.read(reinterpret_cast<char*>(bytes.data()), size))
-    throw std::invalid_argument("cannot read ablation file " + path);
+  }
+  const size_t total = static_cast<size_t>(st_buf.st_size);
+  std::vector<uint8_t> bytes(total);
+  size_t off = 0;
+  while (off < total) {
+    const ssize_t n = ::read(file.fd, bytes.data() + off, total - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw std::invalid_argument("cannot read ablation file " + path + ": " + std::strerror(errno));
+    }
+    if (n == 0) {
+      throw std::invalid_argument("ablation file " + path + " truncated during read");
+    }
+    off += static_cast<size_t>(n);
+  }
+  uint8_t extra = 0;
+  for (;;) {
+    const ssize_t n = ::read(file.fd, &extra, 1);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) {
+      throw std::invalid_argument("cannot read ablation file " + path + ": " + std::strerror(errno));
+    }
+    if (n > 0) {
+      throw std::invalid_argument("ablation file " + path + " changed size during read");
+    }
+    break;
+  }
   return bytes;
 }
 
