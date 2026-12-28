@@ -133,6 +133,8 @@ pub const MAX_IMAGE_BYTES: i64 = 16 << 20;
 pub const MAX_IMAGE_TOKENS: i64 = 262144;
 /// Cumulative uncompressed RGB byte cap across all images in one request (256 MiB).
 pub const MAX_REQUEST_RGB_BYTES: i64 = 256 << 20;
+/// Cumulative PNG text and iCCP metadata byte cap across all images in one request (16 MiB).
+pub const MAX_REQUEST_PNG_TEXT_BYTES: usize = 16 << 20;
 pub const VISION_BODY_MIB: i64 = 256;
 pub const VISION_BODY_MIB_MAX: i64 = 1024;
 pub const TOWER_MISSING: &str = concat!(
@@ -144,8 +146,7 @@ pub const TOWER_MISSING: &str = concat!(
 pub const DECODE_ERROR: &str = "The image could not be decoded.";
 
 fn read_json(path: &Path) -> Option<Value> {
-    let text = std::fs::read(path).ok()?;
-    let text = String::from_utf8(text).ok()?;
+    let text = crate::cli::mtp_fetch::read_bounded_utf8(path, crate::cli::mtp_fetch::MAX_INDEX_BYTES).ok()?;
     crucible_chat::pyjson::loads(&text).ok()
 }
 
@@ -735,6 +736,16 @@ pub fn b64decode(payload: &str) -> Option<Vec<u8>> {
 
 /// decode_url: a data: URL or bare base64 -> VisionImage. The server never fetches remote URLs.
 pub fn decode_url(url: &str, settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
+    let mut png_text_budget = MAX_REQUEST_PNG_TEXT_BYTES;
+    decode_url_with_png_budget(url, settings, used_tokens, &mut png_text_budget)
+}
+
+pub fn decode_url_with_png_budget(
+    url: &str,
+    settings: &VisionSettings,
+    used_tokens: i64,
+    png_text_budget: &mut usize,
+) -> Result<VisionImage, ApiError> {
     if url.is_empty() {
         return Err(error("image_url.url must be a nonempty string."));
     }
@@ -761,7 +772,7 @@ pub fn decode_url(url: &str, settings: &VisionSettings, used_tokens: i64) -> Res
     if raw.is_empty() {
         return Err(error("The image data is empty."));
     }
-    decode_bytes(&raw, settings, used_tokens)
+    decode_bytes_with_png_budget(&raw, settings, used_tokens, png_text_budget)
 }
 
 /// flatten_rgb: RGB of a loaded image. Transparent pixels go onto opaque white; images without transparency take
@@ -779,6 +790,16 @@ pub fn flatten_rgb(loaded: &pil::Loaded) -> pil::Res<pil::Im> {
 
 /// decode_bytes: the decode, the size and token checks, flatten_rgb, the resize and the digest.
 pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
+    let mut png_text_budget = MAX_REQUEST_PNG_TEXT_BYTES;
+    decode_bytes_with_png_budget(raw, settings, used_tokens, &mut png_text_budget)
+}
+
+pub fn decode_bytes_with_png_budget(
+    raw: &[u8],
+    settings: &VisionSettings,
+    used_tokens: i64,
+    png_text_budget: &mut usize,
+) -> Result<VisionImage, ApiError> {
     let settings = settings.bounded();
     let limit = settings.max_pixels.max(0).saturating_mul(DECODE_FACTOR);
     let too_large = || error(format!("The image is too large. The limit before resizing is {limit} pixels."));
@@ -786,7 +807,7 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         pil::PilError::Bomb => too_large(),
         pil::PilError::Fail(_) => error(DECODE_ERROR),
     };
-    let opened = pil::open(raw, limit.max(0) as u64).map_err(failed)?;
+    let opened = pil::open_with_text_budget(raw, limit.max(0) as u64, png_text_budget).map_err(failed)?;
     let family = settings.family;
     let muse = family.pad == MUSE_GLIMMER_VISION.pad;
     let orientation = if muse { opened.orientation(raw) } else { Default::default() };
@@ -839,7 +860,7 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
             MAX_REQUEST_RGB_BYTES >> 20
         )));
     }
-    let loaded = opened.load().map_err(failed)?;
+    let loaded = opened.load_with_text_budget(png_text_budget).map_err(failed)?;
     let mut image = if muse {
         pil::convert::convert(&loaded.im, pil::Mode::Rgb).and_then(|image| orientation.apply(image))
     } else {
@@ -1024,3 +1045,55 @@ pub fn engine_images(images: &[VisionImage], offsets: &[i64], paths: &[String]) 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod vtf09_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn vtf09_vision_read_json_rejects_fifo_and_oversized_config() {
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-vision-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. FIFO at config.json must not block is_hy4 / read_json.
+        let fifo = dir.join("config.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(is_hy4(&dir_clone));
+        });
+        let got = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("vision::read_json blocked on FIFO");
+            }
+        };
+        assert!(!got);
+        fs::remove_file(&fifo).unwrap();
+
+        // 2. Oversized (> 8 MiB) valid JSON config.json must be rejected.
+        let prefix = br#"{"model_type":"hy_v4_flash"}"#;
+        let mut big = Vec::with_capacity((8 << 20) + 1);
+        big.extend_from_slice(prefix);
+        big.resize((8 << 20) + 1, b' ');
+        fs::write(&fifo, &big).unwrap();
+        assert!(!is_hy4(&dir), "oversized config.json (> 8 MiB) must not be parsed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

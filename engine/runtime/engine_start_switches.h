@@ -12,6 +12,7 @@
 #include "../layers/moe_routing_config.h"
 #include "../layers/numerics.h"
 #include "../layers/persistent_decode.h"
+#include "../layers/prefill_moe_kset.h"
 #include "../layers/qsa_numerics.h"
 #include "../model/flashnext/geometry.h"
 #include "fatal.h"
@@ -57,6 +58,7 @@ inline EngineStartSwitches ReadEngineStartSwitches(bool hc_wmma, int context) {
   }
   try {
     (void)PersistentDecodeSwitchOn();
+    (void)PrefillMoeDownLiveOnly();
     (void)PagedCutSwitchOn();
   } catch (const std::invalid_argument& error) {
     SwitchFatal(error.what());
