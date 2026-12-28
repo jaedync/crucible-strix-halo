@@ -3,11 +3,12 @@
 import numpy as np
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from test_kld_behavior import captured_records, prompt_pins
+from test_kld_behavior import captured_records, prompt_bytes, prompt_pins
 from test_kld_manifest import bundle, seal
 from tools.kld_reference import corpus
 from tools.kld_reference.schema import canonical, parse, sha
 from tools.qualification import kld_inputs, kld_manifest, kld_metrics as metrics, kld_rows as rows
+from tools.qualification.kld_behavior import TOKEN_CAPS
 
 
 def _lines(records):
@@ -61,6 +62,16 @@ def _controls(data, key):
             'controls/exclusion.json': canonical(dict(receipt, signature=key.sign(canonical(receipt)).hex()))}
 
 
+def _prompts():
+    items, count = [], 0
+    for i, (raw, pin) in enumerate(zip(prompt_bytes(), prompt_pins(), strict=True)):
+        size = len(raw)//4
+        items.append(dict(index=i, ids_offset=count, ids_count=size, prompt_sha256=pin, cap=TOKEN_CAPS[i//8],
+                          stop_ids=[200], specials=[[2, '<2>']]))
+        count += size
+    return {'behavior.jsonl': _lines(items), 'behavior.u32': b''.join(prompt_bytes())}
+
+
 def _faults(data, signer):
     reasons = dict(scale='scale changed the logit distribution', expert='selected expert changed',
                    position='position ID changed', image_span='image span missing', byte='reference SHA-256 mismatch')
@@ -72,9 +83,10 @@ def _faults(data, signer):
     return canonical(dict(body, signature=signer.sign(canonical(body)).hex()))
 
 
-def replay_pack(tmp_path, monkeypatch, *, pack='2'*64, build='9'*64):
+def replay_pack(tmp_path, monkeypatch, *, pack='2'*64, build='9'*64, source=None, tower='3'*64):
     root, lock, data = bundle(tmp_path, monkeypatch)
-    data.update(pack_sha256=pack, build_sha256=build)
+    data['source'].update(source or {})
+    data.update(pack_sha256=pack, build_sha256=build, tower=tower)
     files = data['files']
     def put(name, raw):
         (root/name).write_bytes(raw)
@@ -82,6 +94,8 @@ def replay_pack(tmp_path, monkeypatch, *, pack='2'*64, build='9'*64):
     cases, tokens, ordered, positions, categories = _inputs()
     put('cases.jsonl', _lines(cases))
     put('ids.u32', tokens)
+    for name, raw in _prompts().items():
+        put(name, raw)
     data['corpus_id'] = kld_manifest.corpus_id(files)
     native, scores = _scores(data['V'], ordered, positions, categories)
     put('positions.jsonl', _lines(positions))

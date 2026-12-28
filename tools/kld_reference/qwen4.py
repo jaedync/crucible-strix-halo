@@ -1,4 +1,4 @@
-"""CPU Qwen4-MoE adapter for an already verified, local official BF16 snapshot.
+"""Qwen4-MoE adapter for an already verified, local official BF16 snapshot.
 
 Only the optional producer needs PyTorch, safetensors and Transformers. This
 module never fetches a model, runs snapshot code or loads a candidate. The
@@ -16,7 +16,7 @@ import re
 
 import numpy as np
 
-from .stream import Block, Step, coordinates, route
+from .stream import Step, coordinates, route
 
 
 _TEXT = "model.language_model."
@@ -90,17 +90,21 @@ class Shards:
             offset += size
 
 
-class Qwen4:
-    """Use upstream decoder, rotary, cache, PLE hash/convolution and final mixer.
+def route_scores(gate, args, output):
+    """The Qwen4 gate returns raw logits, renormalized top-k weights and selected IDs."""
+    import torch
+    return torch.nn.functional.softmax(output[0], dim=-1, dtype=torch.float32)
 
-    route_scores(gate, args, output) must return the upstream post-bias ranking
-    tensor, before top-k and excluding shared experts. A pinned upstream binding
-    must supply it. Neither raw logits nor normalized top-k weights suffice.
+
+class Qwen4:
+    """Use the upstream causal decoder, rotary, PLE hash/convolution and final mixer.
 
     The only PLE substitution is the backing embedding lookup. The optional
     image_encoder(span, dtype) must run an independent pinned tower and return
     one [span length, hidden_size] tensor. Missing vision support fails closed.
     """
+
+    full_sequence = True
 
     @classmethod
     def from_snapshot(cls, root: Path, **options):
@@ -112,17 +116,14 @@ class Qwen4:
             raise ValueError("not a Qwen4 MoE snapshot")
         return cls(Qwen4MoeConfig(**config).text_config, store, **options)
 
-    def __init__(self, config, store: Shards, *, upstream=None, cache_factory=None,
-                 head_tile=4096, image_encoder=None, route_scores=None):
+    def __init__(self, config, store: Shards, *, upstream=None, device="cpu",
+                 head_tile=4096, image_encoder=None, route_scores=route_scores):
         import torch
         if upstream is None:
             from transformers.models.qwen4_moe import modeling_qwen4_moe as upstream
-        if cache_factory is None:
-            from transformers.cache_utils import DynamicCache
-            cache_factory = lambda cfg: DynamicCache(config=cfg)
-
         self.torch, self.upstream, self.store = torch, upstream, store
-        self.cache_factory, self.image_encoder = cache_factory, image_encoder
+        self.device = torch.device(device)
+        self.image_encoder = image_encoder
         self.route_scores = route_scores
         self.cfg = copy(config)
         self.cfg._attn_implementation = "eager"
@@ -154,7 +155,7 @@ class Qwen4:
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
         try:
             torch.use_deterministic_algorithms(True)
-            with torch.inference_mode(), torch.autocast("cpu", enabled=False), torch.device("cpu"):
+            with torch.inference_mode(), torch.autocast(self.device.type, enabled=False), self.device:
                 yield
         finally:
             torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
@@ -164,10 +165,10 @@ class Qwen4:
         if integer is not None:
             if tensor.dtype != integer:
                 raise ValueError("incorrect integer buffer type")
-            return tensor  # Keep integer hash parameters exact.
+            return tensor.to(self.device)  # Keep integer hash parameters exact.
         if tensor.dtype != self.torch.bfloat16:
             raise ValueError("expected official BF16 tensor")
-        return tensor.to(self.dtype)
+        return tensor.to(device=self.device, dtype=self.dtype)
 
     def _load(self, module, prefix):
         state = {}
@@ -188,7 +189,7 @@ class Qwen4:
             patches = self.image_encoder(image, self.dtype)
             if patches.shape != (image.stop - image.start, self.cfg.hidden_size) or patches.dtype != self.dtype:
                 raise ValueError("image expansion does not match the input span")
-            encoded.append((image, patches))
+            encoded.append((image, patches.to(self.device)))
 
         def embed(block):
             ids, inverse = torch.unique(torch.tensor(block.ids), return_inverse=True)
@@ -204,7 +205,7 @@ class Qwen4:
             expected = {p for p, token in enumerate(block.ids, block.start) if token == self.image_token_id}
             if slots != expected:
                 raise ValueError("image positions differ from the expanded token IDs")
-            return x.repeat(1, self.cfg.hc_count).float().numpy()
+            return x.repeat(1, self.cfg.hc_count).float().cpu().numpy()
         return embed
 
     def _lookup(self):
@@ -234,12 +235,17 @@ class Qwen4:
                 return result[inverse]
         return Lookup()
 
-    def _mask(self, block, positions):
+    def _inputs(self, block, x):
         torch = self.torch
-        future = torch.arange(block.stop)[None, :] > positions[:, None]
-        tile = torch.zeros(future.shape, dtype=self.dtype)
-        tile.masked_fill_(future, torch.finfo(self.dtype).min)
-        return tile[None, None]
+        mask_args = dict(config=self.cfg, inputs_embeds=x[..., :self.cfg.hidden_size],
+                         attention_mask=None, cache=None)
+        counts = self.upstream.create_compression_mask(**mask_args)
+        conv = self.upstream.create_recurrent_attention_mask(**mask_args)
+        ids = torch.tensor([block.ids], dtype=torch.long)
+        if conv is not None:
+            eos = self.cfg.eos_token_id
+            ids = torch.where(conv.bool(), ids, eos[0] if isinstance(eos, list) else eos)
+        return dict(ple_input_ids=ids, attention_mask=counts, conv_mask=conv, cache=None)
 
     @contextmanager
     def layer(self, index):
@@ -251,6 +257,9 @@ class Qwen4:
         if layer.ple is not None:
             layer.ple.ple_embedding.ngram_embedding = self._lookup()
         self._load(layer, f"{_TEXT}layers.{index}.")
+        if layer.layer_type == "indexed_attention":
+            from .qwen4_attention import BlockedAttention
+            layer.self_attn = BlockedAttention(layer.self_attn, self.upstream).eval()
         rotary = self.upstream.Qwen4MoeTextRotaryEmbedding(config=self.cfg).eval()
         traces = []
 
@@ -261,41 +270,24 @@ class Qwen4:
             scores = self.route_scores(module, args, output)
             if selected.shape[-1] != k or scores.shape != (*selected.shape[:-1], self.cfg.num_experts):
                 raise ValueError("unexpected upstream route width")
-            ids = tuple(selected.reshape(-1, k)[-1].tolist())
-            ranking = scores.reshape(-1, self.cfg.num_experts)[-1].double().numpy()
-            traces.append(route(ids, ranking))
+            traces.append((selected, scores))
 
-        def apply(block, hidden, cache):
-            positions = torch.arange(block.start, block.stop)
+        def forward(block, hidden, cache):
+            if cache is not None or block.start:
+                raise ValueError("Qwen4 requires a complete sequence without a cache")
             axes = torch.tensor(coordinates(block.start, block.stop, block.axes), dtype=torch.long).T
             x = torch.tensor(hidden, dtype=self.dtype)[None]
-            mask = None if layer.layer_type == "linear_attention" else self._mask(block, positions)
-            output = layer(hidden_states=x, input_ids=torch.tensor([block.ids]),
-                           position_ids=positions[None], position_embeddings=rotary(x, axes[:, None]),
-                           attention_mask=mask, past_key_values=cache)
+            output = layer(hidden_states=x, position_embeddings=rotary(x, axes[:, None]), **self._inputs(block, x))
             if len(traces) != 1:
                 raise ValueError("missing or duplicate upstream gate decision")
             result = output[0] if isinstance(output, tuple) else output
             if result.shape != x.shape or result.dtype != self.dtype:
                 raise ValueError("incorrect decoder output shape or precision")
-            return Step(result[0].float().numpy(), cache, traces.pop())
-
-        def forward(block, hidden, cache):
-            if cache is None:
-                cache = self.cache_factory(self.cfg)
-                if cache is None:
-                    raise ValueError("missing upstream causal cache")
-            # A multi-token Gated DeltaNet prefill can initialize rather than
-            # update its convolution. Use the recurrent path after the cold tile.
-            if not block.start or layer.layer_type != "linear_attention" or len(block.ids) == 1:
-                return apply(block, hidden, cache)
-            rows = np.empty_like(hidden)
-            for i, token in enumerate(block.ids):
-                axes = None if block.axes is None else (block.axes[i],)
-                single = Block(block.start + i, (token,), axes)
-                step = apply(single, hidden[i:i + 1], cache)
-                rows[i] = step.hidden[0]
-            return Step(rows, cache, step.route)
+            selected, scores = traces.pop()
+            ids = selected.reshape(block.stop, self.cfg.num_experts_per_tok)[-block.scored:].tolist()
+            ranks = scores.reshape(block.stop, self.cfg.num_experts)[-block.scored:].float().cpu().numpy()
+            decisions = tuple(route(tuple(row), rank) for row, rank in zip(ids, ranks, strict=True))
+            return Step(result[0].float().cpu().numpy(), None, decisions)
 
         hook = layer.mlp.gate.register_forward_hook(record_gate)
         try:
@@ -308,11 +300,15 @@ class Qwen4:
         with torch.device("meta"):
             mixer = self.upstream.Qwen4MoeTextGatedResidual(self.cfg, use_combine=False)
         self._load(mixer, _TEXT + "hyper_connection_mixer.")
-        mixed = mixer(torch.tensor(selected, dtype=self.dtype)).float()
+        # A batched GEMM can change the reduction order even between two rows
+        # of one batch. Prefix checks require the same arithmetic for every row.
+        x = torch.tensor(selected, dtype=self.dtype)
+        mixed = [mixer(row).float().squeeze(0) for row in x.split(1)]
         logits = np.empty((len(selected), self.vocab_size), dtype=np.float32)
         for start in range(0, self.vocab_size, self.head_tile):
             tile = slice(start, min(start + self.head_tile, self.vocab_size))
             # Widen BOTH operands before multiplication, never the rounded product.
             weight = self._tensor(_HEAD, tile).float()
-            logits[:, tile] = torch.nn.functional.linear(mixed, weight).numpy()
+            result = torch.stack([torch.mv(weight, row) for row in mixed])
+            logits[:, tile] = result.cpu().numpy()
         return logits

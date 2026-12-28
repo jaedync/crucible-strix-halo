@@ -177,8 +177,8 @@ def test_quick_fake_driver_and_report(tmp_path, monkeypatch):
     monkeypatch.setenv('CRUCIBLE_EXACT', '1')
     monkeypatch.setattr(kld_replay, 'grade_suite', lambda records, scope: len(records))
     out = tmp_path/'result'
-    args = ['--family', 'qwen4', '--mode', 'quick', '--batteries', 'kld_ground_truth',
-            '--kld-lock', str(lock), '--kld-ground-truth-dir', str(root), '--checkpoint', str(checkpoint),
+    args = ['--family', 'qwen4', '--mode', 'quick', '--batteries', 'kld_reference',
+            '--kld-lock', str(lock), '--kld-reference-dir', str(root), '--checkpoint', str(checkpoint),
             '--kld-driver-dir', str(tmp_path), '--out-dir', str(out)]
     code = suite.main(args)
     report = json.loads((out/'report.json').read_bytes())

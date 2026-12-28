@@ -149,20 +149,20 @@ Use `--batteries` to select checks separately.
 
 ## Independent KLD (opt in)
 
-The ninth battery, `kld_ground_truth`, compares two engine modes with frozen upstream logits.
+The ninth battery, `kld_reference`, compares two engine modes with frozen upstream logits.
 Only the independent native model supplies the reference.
 The exact engine mode is a diagnostic.
 
 ~~~sh
-python3 tools/family_qualification.py --mode plan --family all --batteries kld_ground_truth
-python3 tools/crucible_truth.py verify-faults --require-all-red
+python3 tools/family_qualification.py --mode plan --family all --batteries kld_reference
+python3 tools/crucible_ref.py verify-faults --require-all-red
 ~~~
 
 The plan needs neither checkpoints nor drivers.
 The fault controls use a small CPU model.
-See [the offline protocol](../tools/truth/README.md) for local verification, data formats and dependencies.
+See [the offline protocol](../tools/reference/README.md) for local verification, data formats and dependencies.
 
-Quick and full modes add the battery when you supply `--kld-ground-truth-dir DIR` without a list.
+Quick and full modes add the battery when you supply `--kld-reference-dir DIR` without a list.
 An explicit `--batteries all` selects all nine batteries.
 Select the eight default names instead to run only those checks.
 Use a separate invocation for performance mode.

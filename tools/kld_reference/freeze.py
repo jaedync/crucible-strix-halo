@@ -111,7 +111,8 @@ class TinyModel:
                 chosen = int(np.argmax(scores))  # First maximum wins.
                 prev = self.cast(h + experts[chosen])
                 rows[j] = prev
-            return stream.Step(rows, prev, stream.route((chosen,), scores))
+            routes = (stream.route((chosen,), scores),) if block.scored else ()
+            return stream.Step(rows, prev, routes)
         yield forward
 
     def project(self, selected):

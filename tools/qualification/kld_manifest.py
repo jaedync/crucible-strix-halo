@@ -10,13 +10,16 @@ from tools.kld_reference.schema import (MIB, bounded, canonical, contained, dige
                                         keys, parse, require, sha)
 from . import kld_policy, kld_rows
 
-LOCK = Path(__file__).with_name('truth.lock.json')
+LOCK = Path(__file__).with_name('reference.lock.json')
 VOCAB = dict(qwen4=248320, nemochonk=262144, glm5next=154880, deepseekv41=129280,
              flashnext=248320, muse_glimmer=202048, inkling2=200058, hy4flash=120832)
 UPSTREAM = dict(qwen4='Qwen/Qwen4-35B-A3B', nemochonk='mistralai/NemoChonk-Nano-95B-A7B-Preview',
                 glm5next='zai-org/GLM-5.3-Flash', deepseekv41='deepseek-ai/DeepSeek-V4.1-Flash-1214',
                 flashnext='Qwen/Qwen3.8-Flash-Next', muse_glimmer='meta-models/Muse-Glimmer-1.5-30B',
                 inkling2='thinkingmachines/Inkling-2-Mini', hy4flash='tencent/Hy4.1-flash')
+TOKENIZER_FILES = dict(qwen4='tiktoken.model', nemochonk='tekken.json')
+# Published replays have no checkpoint. Pin the pilot text ranks locally too.
+TEXT_RANKS = dict(qwen4=range(248044), nemochonk=range(1000, VOCAB['nemochonk']))
 SOURCE_HASHES = ('config_sha256', 'tokenizer_sha256', 'template_sha256', 'processor_sha256',
                  'environment_sha256', 'vocabulary_sha256')
 N = 1024
@@ -37,6 +40,8 @@ def layout(vocab):
         'cases.jsonl': Spec('common', 'jsonl', (128,)),
         'positions.jsonl': Spec('common', 'jsonl', (N,)),
         'ids.u32': Spec('common', '<u4', (-1,)),
+        'behavior.jsonl': Spec('common', 'jsonl', (24,)),
+        'behavior.u32': Spec('common', '<u4', (-1,)),
         'controls/producer.json': Spec('common', 'json', ()),
         'controls/exclusion.json': Spec('common', 'json', ()),
         'controls/faults.json': Spec('common', 'json', ()),
@@ -81,8 +86,11 @@ def _entry(raw, family, pack):
     for entry in lock['entries']:
         keys(entry, ('dataset_id', 'hf_commit', 'manifest_sha256', 'family', 'upstream_commit', 'corpus_id',
                      'protocol_version', 'pack_sha256', 'policy_sha256', 'policy', 'calibration_sha256', 'exclusion_key', 'producer_key'))
-        require(entry['dataset_id'] == 'jaedync/crucible-truth' and entry['family'] in VOCAB
-                and entry['protocol_version'] == '1', 'Unknown dataset or protocol')
+        dataset = entry['dataset_id']
+        require(isinstance(dataset, str) and re.fullmatch(
+            r'[A-Za-z0-9](?:[A-Za-z0-9_-]{0,94}[A-Za-z0-9])?/crucible-reference', dataset)
+            and '--' not in dataset, 'Invalid reference dataset ID')
+        require(entry['family'] in VOCAB and entry['protocol_version'] == '1', 'Unknown family or protocol')
         for field in ('manifest_sha256', 'corpus_id', 'pack_sha256', 'calibration_sha256', 'exclusion_key', 'producer_key'):
             digest(entry[field])
         for field in ('hf_commit', 'upstream_commit'):
@@ -132,7 +140,7 @@ def _check_files(root, data, scope, capture):
             path = Path(directory)/item
             rel = path.relative_to(root).as_posix()
             require(not path.is_symlink() and (rel in parents if item in dirs else rel in allowed and path.is_file()),
-                    'Unexpected file in truth bundle')
+                    'Unexpected file in reference bundle')
     return tuple(stamps)
 
 
@@ -179,10 +187,13 @@ class Bundle:
         return tuple(map(bytes.fromhex, (sha(canonical(source)), self.entry['corpus_id'],
                                          source['vocabulary_sha256'], producer)))
 
-    def document(self, name):
+    def payload(self, name):
         raw = bounded(contained(self.root, name), 16*MIB)
         require(sha(raw) == self.manifest['files'][name]['sha256'], 'Document changed after verification')
-        return parse(raw, strict=True)
+        return raw
+
+    def document(self, name):
+        return parse(self.payload(name), strict=True)
 
 
 def load(root, lock, family, scope, pack=None, *, capture=False):

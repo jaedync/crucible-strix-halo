@@ -25,7 +25,7 @@ SOAK = "warm_cancel_soak"
 GUARD = "guards_protocol"
 SYNTH = "synthetic_plugins"
 PERF = "detailed_perf"
-KLD_GT = "kld_ground_truth"
+KLD_GT = "kld_reference"
 DEFAULT_BATTERIES = (CACHE, EXACT, CLIFF, VISION, SOAK, GUARD, SYNTH, PERF)
 BATTERIES = (*DEFAULT_BATTERIES, KLD_GT)
 

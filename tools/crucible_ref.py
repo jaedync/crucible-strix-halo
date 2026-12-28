@@ -37,7 +37,7 @@ def parser():
     faults.add_argument('--require-all-red', action='store_true', help='Require every control to fail (default).')
     verify = commands.add_parser('verify', help='Recompute a reviewed local bundle.')
     verify.add_argument('--family', choices=manifest.VOCAB, required=True)
-    verify.add_argument('--root', '--kld-ground-truth-dir', type=Path, required=True)
+    kld_gt.reference_argument(verify, verify=True)
     verify.add_argument('--lock', '--kld-lock', type=Path, default=manifest.LOCK)
     verify.add_argument('--pack', help='Select the locked pack by SHA-256, or use the unique family entry.')
     verify.add_argument('--published', action='store_true', help='Require the repository release lock.')

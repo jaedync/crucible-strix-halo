@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional independent KLD. Never run this battery on the shared native server."""
+import argparse
 import hashlib
 import math
 import os
@@ -9,12 +10,19 @@ from .runtime import KLD_GT, environment
 from .wire import WIRE_ERRORS, require
 
 DEFAULT_TIMEOUT = 21600
-LOCK = Path(__file__).with_name('truth.lock.json')
+LOCK = Path(__file__).with_name('reference.lock.json')
+
+
+def reference_argument(parser, *, verify=False):
+    group = parser.add_mutually_exclusive_group(required=verify)
+    names = ('--root', '--kld-reference-dir') if verify else ('--kld-reference-dir',)
+    option = group.add_argument(*names, type=Path, help='Local frozen reference bundle or family folders.')
+    group.add_argument('--kld-ground-truth-dir', dest=option.dest, type=Path, help=argparse.SUPPRESS)
 
 
 def arguments(parser):
     group = parser.add_argument_group('independent KLD')
-    group.add_argument('--kld-ground-truth-dir', type=Path, help='Local frozen truth bundle or family folders.')
+    reference_argument(group)
     group.add_argument('--kld-lock', type=Path, help='Reviewed lock outside the bundle.')
     group.add_argument('--kld-driver-dir', type=Path, help='Folder of standalone replay drivers.')
     group.add_argument('--kld-timeout', type=float, help='Deadline in seconds per arm.')
@@ -24,7 +32,7 @@ def arguments(parser):
 def validate(args):
     if KLD_GT not in args.batteries:
         require(not any(k.startswith('kld_') and v is not None for k, v in vars(args).items()),
-                'Select kld_ground_truth to use KLD options')
+                'Select kld_reference to use KLD options')
         return
     require(args.mode != 'perf', 'Run KLD separately from perf mode')
     if args.kld_timeout is None:
@@ -34,28 +42,30 @@ def validate(args):
     args.kld_driver_dir = args.kld_driver_dir or args.bin_dir
     if args.mode == 'plan':
         return
-    truth = args.kld_ground_truth_dir
-    require(truth and truth.is_dir() and not truth.is_symlink(), 'Supply --kld-ground-truth-dir')
-    require(args.kld_lock.is_file() and not args.kld_lock.resolve().is_relative_to(truth.resolve()),
-            'Supply a reviewed lock outside the truth directory')
+    reference = args.kld_reference_dir
+    require(reference and reference.is_dir() and not reference.is_symlink(), 'Supply --kld-reference-dir')
+    require(args.kld_lock.is_file() and not args.kld_lock.resolve().is_relative_to(reference.resolve()),
+            'Supply a reviewed lock outside the reference directory')
     require(args.kld_driver_dir.is_dir(), 'Supply --kld-driver-dir or --bin-dir')
     if args.kld_resume_dir:
         from .kld_capture import private_folder
         path = args.kld_resume_dir
         private_folder(path)
-        require(not path.resolve().is_relative_to(truth.resolve()) and
-                not path.resolve().is_relative_to((args.out_dir or Path('qualification')).resolve()),
-                'Keep resume data separate from the truth and report folders')
+        resume = path.resolve()
+        protected = (reference.resolve(), (args.out_dir or Path('qualification')).resolve())
+        require(all(not (resume.is_relative_to(root) or root.is_relative_to(resume)) for root in protected),
+                'Keep resume data separate from the reference and report folders')
 
 
 def plan(family):
-    from .kld_manifest import UPSTREAM, VOCAB, layout
+    from .kld_manifest import TOKENIZER_FILES, UPSTREAM, VOCAB, layout
     from .kld_rows import byte_size
     vocab = VOCAB[family]
     return dict(stage={'qwen4': 'pilot_1', 'nemochonk': 'pilot_2', 'deepseekv41': 'deferred'}.get(family, 'planned'),
                 upstream=UPSTREAM[family], driver='crucible-kld-'+family, vocabulary=vocab,
+                tokenizer_file=TOKENIZER_FILES.get(family),
                 reference_bytes=byte_size(1024, vocab), cache_budget_bytes=12 << 30,
-                inputs=['manifest.json', 'truth.lock.json', *(k for k, v in layout(vocab).items()
+                inputs=['manifest.json', 'reference.lock.json', *(k for k, v in layout(vocab).items()
                         if v.scope in ('reference', 'common'))],
                 smoke_only=dict(cases=64, rows=512, context=18432, behaviors=4),
                 full=dict(cases=128, rows=1024, context=67584, behaviors=24))
@@ -107,7 +117,7 @@ def _capture(run, bundle, scope, keys):
 def _run(run, scope):
     from . import kld_manifest, kld_replay
     args = run.args
-    root = args.kld_ground_truth_dir
+    root = args.kld_reference_dir
     if not (root/'manifest.json').is_file():
         root = root/run.family
         require(not root.is_symlink(), 'Invalid family directory')
@@ -127,7 +137,7 @@ def exercise(run):
             # Reports must not include payloads, driver diagnostics or local paths.
             run.row['kld'] = dict(plan(run.family)[scope], scope=scope, passed=False,
                                   errors=['Invalid or incomplete independent evidence'])
-            raise ValueError('Check the truth lock, inputs and offline driver') from exc
+            raise ValueError('Check the reference lock, inputs and offline driver') from exc
         run.row['kld'] = result
         for cohort, stats in result['summary'].items():
             for direction, values in stats.items():

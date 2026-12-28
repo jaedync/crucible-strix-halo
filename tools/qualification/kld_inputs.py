@@ -132,10 +132,10 @@ def read_cases(root, family, vocab, files=None):
     return records
 
 
-def lines(bundle, name):
+def lines(bundle, name, count=1024):
     raw = bounded(contained(bundle.root, name), 16*MIB)
     require(sha(raw) == bundle.manifest['files'][name]['sha256'], 'Changed metadata')
-    return _jsonl(raw, 1024)
+    return _jsonl(raw, count)
 
 
 def read(bundle):

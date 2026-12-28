@@ -56,7 +56,7 @@ def options(argv):
         args.batteries = [CLIFF, VISION, PERF]
     elif args.batteries is None:
         args.batteries = list(DEFAULT_BATTERIES)
-        if args.kld_ground_truth_dir and args.mode in ("quick", "full"):
+        if args.kld_reference_dir and args.mode in ("quick", "full"):
             args.batteries.append(KLD_GT)
     elif args.batteries == "all":
         args.batteries = list(BATTERIES)

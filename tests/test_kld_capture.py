@@ -7,6 +7,17 @@ import pytest
 from tools.qualification import kld_inputs as inputs, kld_rows as rows
 
 
+@pytest.mark.parametrize('row_id', [False, 0.0])
+def test_noise_row_id_is_an_integer(monkeypatch, row_id):
+    from types import SimpleNamespace
+    from tools.qualification import kld_replay
+    item = dict(row_id=row_id, native_top1=0, fp32_top1=0, top1_flip=False, repeatable=True,
+                route_changes=0, kl_native_fp32=0., kl_fp32_native=0., max_error=0.)
+    monkeypatch.setattr(inputs, 'lines', lambda *args: [item])
+    with pytest.raises(ValueError, match='Precision'):
+        kld_replay._noise(SimpleNamespace(vocab=2), [0])
+
+
 def test_conditioning_identity_and_fixed_labels():
     case = dict(case_id=1, prefix_len=4, family='qwen4', category='tool_calling_and_json',
                 messages=[dict(role='user', content='Read both values')], tools=['a', 'b'],

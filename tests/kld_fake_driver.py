@@ -30,7 +30,7 @@ def main():
     receipt = dict(role=role, family='qwen4', scope=args.scope, exact=exact, context=int(args.context),
                    spec=0, full_head=True, teacher_forced=True, cold=True, tokenizer_match=True,
                    behavior_complete=True, pack_sha256=manifest['pack_sha256'], build_sha256=manifest['build_sha256'],
-                   trunk=None, kv_profile='bf16', tower=manifest['tower'])
+                   trunk=None, kv_profile=manifest['kv_profile'], tower=manifest['tower'])
     frame(out, receipt)
     data = (folder/'results'/('exact.kld' if exact else 'ship.kld')).read_bytes()
     width = manifest['V']

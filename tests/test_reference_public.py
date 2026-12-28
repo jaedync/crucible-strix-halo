@@ -7,11 +7,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tools import crucible_truth as cli
+from tools import crucible_ref as cli
 from tools.qualification import kld_openai as external
 
 
-CLI = Path(__file__).resolve().parents[1]/'tools/crucible_truth.py'
+CLI = Path(__file__).resolve().parents[1]/'tools/crucible_ref.py'
 
 
 def test_offline_plan_and_fault_controls(tmp_path):
@@ -21,6 +21,19 @@ def test_offline_plan_and_fault_controls(tmp_path):
                                       cwd=tmp_path, timeout=30)
     assert set(json.loads(receipt)['failures']) == {'scale', 'expert', 'position', 'image_span', 'byte'}
     assert cli.main(['verify-faults', '--require-all-red', '--reference', str(tmp_path)]) == 1
+
+
+def test_reference_directory_help_and_compatibility(tmp_path, capsys):
+    from tools import family_qualification as suite
+    for flag in ('--kld-reference-dir', '--kld-ground-truth-dir'):
+        args = [flag, str(tmp_path)]
+        assert cli.parser().parse_args(['verify', '--family', 'qwen4', '--full', *args]).root == tmp_path
+        assert suite.options(['--mode', 'quick', '--bin-dir', str(tmp_path), *args]).kld_reference_dir == tmp_path
+    with pytest.raises(SystemExit) as exc:
+        cli.parser().parse_args(['verify', '--help'])
+    assert exc.value.code == 0
+    for usage in (capsys.readouterr().out, suite.parser().format_help()):
+        assert '--kld-reference-dir' in usage and '--kld-ground-truth-dir' not in usage
 
 
 def test_corpus_and_missing_calibration(tmp_path, capsys):
@@ -82,6 +95,7 @@ def test_public_compact_and_full_replay(tmp_path, monkeypatch, capsys):
     assert cli.main([*args, '--compact']) == 0
     compact = json.loads(capsys.readouterr().out)
     assert compact['scope'] == 'compact_audit' and compact['anchors'] == 96
+    assert compact['dataset_id'] == json.loads(lock.read_bytes())['entries'][0]['dataset_id']
     assert compact['rows'] == 1024 and compact['release'] is False
     assert compact['precision_lower_bound'] == 0
     from tools.qualification import kld_manifest

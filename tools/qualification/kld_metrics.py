@@ -179,6 +179,8 @@ def summary(values):
 
 def bootstrap(clusters, strata, draws=DRAWS):
     """Integer row multiplicities. Reuse these for all arms and both builds."""
+    if type(draws) is not int or draws < 1:
+        raise ValueError('Use a positive integer for bootstrap draws')
     if not len(clusters) or len(clusters) != len(strata):
         raise ValueError('Missing source groups')
     rng = np.random.Generator(np.random.PCG64(SEED))

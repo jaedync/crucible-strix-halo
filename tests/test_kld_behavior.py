@@ -1,4 +1,5 @@
 """Behavior receipts are untrusted. These solutions do not use the grading oracles."""
+from functools import cache
 import json
 import subprocess
 from pathlib import Path
@@ -47,9 +48,17 @@ def example_records(scope):
     return [dict(task_id=i, output=text, repeat=text) for i, text in enumerate(outputs[scope])]
 
 
+@cache
+def prompt_bytes():
+    import numpy as np
+    prompts = [[i+1, 5, 6] for i in range(16)]
+    prompts.extend(behavior.recall_ids(i, lambda text: list(text.encode())) for i in range(8))
+    return tuple(np.asarray(ids, '<u4').tobytes() for ids in prompts)
+
+
 def prompt_pins():
     from hashlib import sha256
-    return [sha256(f'fixture-prompt-{i}'.encode()).hexdigest() for i in range(24)]
+    return [sha256(raw).hexdigest() for raw in prompt_bytes()]
 
 
 def captured_records(scope):
@@ -61,6 +70,59 @@ def captured_records(scope):
         for arm in ('output', 'repeat'):
             row[arm] = dict(text=row[arm], prompt_sha256=pins[source], token_count=20, stop_reason='stop')
     return records
+
+
+@pytest.mark.parametrize('changes', [
+    dict(index=False), dict(ids_offset=0.0), dict(ids_count=1), dict(prompt_sha256='f'*64), dict(cap=255),
+    dict(stop_ids=[]), dict(stop_ids=[260]), dict(stop_ids=[False]), dict(stop_ids=[7, 7]),
+    dict(specials={}), dict(specials=[[0]]), dict(specials=[[True, 'x']]), dict(specials=[[260, 'x']]),
+    dict(specials=[[0, '']]), dict(specials=[[0, 1]]), dict(specials=[[1, 'a'], [1, 'b']]),
+])
+def test_frozen_behavior_metadata(monkeypatch, changes):
+    from types import SimpleNamespace
+    from kld_test_pack import _prompts
+    from tools.kld_reference.schema import parse
+    from tools.qualification import kld_replay
+    files = _prompts()
+    items = [parse(line) for line in files['behavior.jsonl'].splitlines()]
+    bundle = SimpleNamespace(payload=files.__getitem__, vocab=260, identity=dict(family='fixture'))
+    monkeypatch.setattr(kld_replay.inputs, 'lines', lambda *args: items)
+    kld_replay._prompts(bundle, prompt_pins())
+    items[0].update(changes)
+    with pytest.raises(ValueError):
+        kld_replay._prompts(bundle, prompt_pins())
+
+
+@pytest.mark.parametrize('family,vocab,rank', [('qwen4', 248320, 248043), ('nemochonk', 262144, 1000)])
+def test_special_cannot_replace_a_text_rank(monkeypatch, family, vocab, rank):
+    from types import SimpleNamespace
+    from kld_test_pack import _prompts
+    from tools.kld_reference.schema import parse
+    from tools.qualification import kld_replay
+    files = _prompts()
+    items = [parse(line) for line in files['behavior.jsonl'].splitlines()]
+    items[0]['specials'] = [[rank, 'replacement']]
+    bundle = SimpleNamespace(payload=files.__getitem__, vocab=vocab, identity=dict(family=family))
+    monkeypatch.setattr(kld_replay.inputs, 'lines', lambda *args: items)
+    with pytest.raises(ValueError, match='special'):
+        kld_replay._prompts(bundle, prompt_pins())
+
+
+def test_short_recall_prompt_fails_even_with_a_matching_pin(monkeypatch):
+    from types import SimpleNamespace
+    from kld_test_pack import _prompts
+    from tools.kld_reference.schema import parse, sha
+    from tools.qualification import kld_replay
+    files = _prompts()
+    items = [parse(line) for line in files['behavior.jsonl'].splitlines()]
+    last = items[-1]
+    raw = files['behavior.u32'][:4*last['ids_offset']] + bytes(4)
+    pins = prompt_pins()
+    pins[-1] = sha(bytes(4))
+    last.update(ids_count=1, prompt_sha256=pins[-1])
+    monkeypatch.setattr(kld_replay.inputs, 'lines', lambda *args: items)
+    with pytest.raises(ValueError, match='recall'):
+        kld_replay._prompts(SimpleNamespace(payload=lambda name: raw, vocab=260, identity=dict(family='fixture')), pins)
 
 
 def test_replay_checks_both_prompt_ids_caps_and_stops():

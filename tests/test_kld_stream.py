@@ -263,27 +263,16 @@ def _torch_fixture(tmp_path, monkeypatch):
             self.factor = nn.Parameter(torch.empty(1))
             seen["layers"].append(index)
 
-        def forward(self, hidden_states, input_ids, position_embeddings, position_ids,
-                    past_key_values, attention_mask, **kwargs):
+        def forward(self, hidden_states, position_embeddings, ple_input_ids, cache, conv_mask, attention_mask):
             assert torch.is_inference_mode_enabled() and not self.training
             x = hidden_states
-            assert x.dtype == self.factor.dtype
-            start = past_key_values.get("past", 0)
-            end = start + x.shape[1]
-            assert position_ids.tolist() == [list(range(start, end))]
-            assert position_embeddings.shape == (3, 1, end - start)
-            past_key_values["past"] = end
+            assert x.dtype == self.factor.dtype and cache is None and conv_mask is None
+            assert position_embeddings.shape == (3, 1, x.shape[1])
+            assert attention_mask.tolist() == [list(range(x.shape[1]+1))]
             if self.ple is not None:
-                assert attention_mask.shape == (1, 1, end - start, end)
-                for q in range(end - start):
-                    assert (attention_mask[0, 0, q] == 0).sum() == start + q + 1
-                values = self.ple.ple_embedding.ngram_embedding(input_ids)
+                values = self.ple.ple_embedding.ngram_embedding(ple_input_ids)
                 seen["ple"].append(values.clone())
                 x = x + values.repeat(1, 1, 2)
-            else:
-                assert attention_mask is None
-                # Cached Gated DeltaNet uses a one-token recurrent update.
-                assert not start or x.shape[1] == 1
             self.mlp.gate(x[0])
             return x * self.factor
 
@@ -320,9 +309,14 @@ def _torch_fixture(tmp_path, monkeypatch):
     safe.save_file(tensors, tmp_path / "fixture.safetensors")
     index = {key: "fixture.safetensors" for key in tensors}
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+
+    def counts(inputs_embeds, **kwargs):
+        return torch.arange(inputs_embeds.shape[1]+1)[None]
+
     bindings = SimpleNamespace(Qwen4MoeTextDecoderLayer=Decoder, Qwen4MoeTextGatedResidual=Mixer,
-                               Qwen4MoeTextRotaryEmbedding=Rotary)
-    model = Qwen4(config, Shards(tmp_path), upstream=bindings, cache_factory=lambda cfg: {}, head_tile=3,
+                               Qwen4MoeTextRotaryEmbedding=Rotary, create_compression_mask=counts,
+                               create_recurrent_attention_mask=lambda **kwargs: None)
+    model = Qwen4(config, Shards(tmp_path), upstream=bindings, head_tile=3,
                   route_scores=lambda gate, args, output: gate.ranking)
     return model, seen, table, head
 
@@ -333,10 +327,11 @@ def test_torch_qwen4_causal_adapter_ple_and_fp32_head(tmp_path, monkeypatch):
     pair = stream.precision_pair(model, [case], block_size=3)
     assert seen["layers"] == [0, 1] * 3
     assert all(len(row) == 2 for row in pair.native.routes)
-    np.testing.assert_array_equal(seen["ple"][0].float().numpy(), table[[2, 5, 2]].float().numpy()[None])
-    product = seen["mixed"][0].float().reshape(-1, 2) @ head.float().T
-    np.testing.assert_allclose(pair.native.logits, product.numpy(), atol=1e-7)
-    assert not np.array_equal(pair.native.logits, product.bfloat16().float().numpy())
+    np.testing.assert_array_equal(seen["ple"][0].float().numpy(), table[[2, 5, 2, 1, 4]].float().numpy()[None])
+    mixed = np.vstack([row.float().numpy() for row in seen["mixed"][:len(pair.native.keys)]])
+    product = mixed @ head.float().numpy().T
+    np.testing.assert_allclose(pair.native.logits, product, atol=1e-7)
+    assert not np.array_equal(pair.native.logits, freeze._bf16(product))
     assert np.any(pair.native.logits != pair.fp32.logits)
     assert all((b.kth_id, b.next_id) == (0, 1) and b.gap > 0 for b in pair.native.boundaries)
     model.route_scores = lambda gate, args, output: output[0]  # Raw logits omit the selection bias.
@@ -356,12 +351,12 @@ def test_torch_qwen4_blocks_cross_contamination_and_missing_vision(tmp_path, mon
             stream.capture(model, [case])
     with pytest.raises(ValueError, match="image"):
         stream.capture(model, [replace(case, images=(stream.Span(1, 2, b"rgb"),))])
-    model.cache_factory = lambda cfg: None
-    with pytest.raises(ValueError, match="cache"):
-        stream.capture(model, [case])
+    with model.execution("native"), model.layer(0) as forward:
+        with pytest.raises(ValueError, match="cache"):
+            forward(stream.Block(0, (1,), None), np.zeros((1, 4)), object())
 
 
-def test_torch_qwen4_image_slots_and_cached_chunks(tmp_path, monkeypatch):
+def test_torch_qwen4_image_slots_across_embedding_chunks(tmp_path, monkeypatch):
     model, _, table, _ = _torch_fixture(tmp_path, monkeypatch)
     model.image_token_id = 5
     case = stream.Case("vision", (2, 5, 5, 5, 4, 0), 5, axes=tuple((i, i, i) for i in range(5)))

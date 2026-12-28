@@ -89,7 +89,8 @@ def compare(corpus, calibration, *, sources=()):
 def _load(lock, tokenizer_sha256, pack_sha256):
     raw = bounded(lock)
     data = keys(parse(raw), ('schema', 'tokenizer_sha256', 'pack_sha256', 'sources'))
-    require(data['schema'] == 1 and data['tokenizer_sha256'] == digest(tokenizer_sha256)
+    require(type(data['schema']) is int and data['schema'] == 1
+            and data['tokenizer_sha256'] == digest(tokenizer_sha256)
             and data['pack_sha256'] == digest(pack_sha256), 'Calibration identity differs')
     sources = data['sources']
     require(isinstance(sources, list) and 1 <= len(sources) <= 1024, 'Missing inventory')
@@ -126,7 +127,8 @@ def verify_receipt(receipt, public, expected):
     keys(expected, BINDINGS)
     keys(receipt, (*BINDINGS, 'signature', 'schema', 'status', 'records', 'hits', 'windows', 'calibration_windows'))
     body = verify_signature(public, receipt)
-    require(body['schema'] == 1 and body['status'] == 'verified' and body['hits'] == 0, UNVERIFIED)
+    require(type(body['schema']) is int and body['schema'] == 1 and body['status'] == 'verified'
+            and type(body['hits']) is int and body['hits'] == 0, UNVERIFIED)
     require(all(type(body[k]) is int and body[k] > 0 for k in ('windows', 'calibration_windows', 'records')),
             'Incomplete calibration counts')
     require(all(body[k] == digest(v) for k, v in expected.items()), 'Wrong calibration inventory')

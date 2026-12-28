@@ -41,7 +41,7 @@ def test_unaligned_and_joined_records():
 def test_exact_source_text_without_appended_continuation(shared, tmp_path, monkeypatch):
     from types import SimpleNamespace
     import numpy as np
-    from tools import crucible_truth as cli
+    from tools import crucible_ref as cli
     case = dict(messages=[dict(role='user', content='Exact short prompt 123'),
                           dict(role='assistant', content='', tool_calls=[dict(function=dict(arguments='{"code":"X12"}'))]),
                           dict(role='tool', content='Short tool response'),
@@ -80,6 +80,15 @@ def test_exclusion_requires_actual_evidence(tmp_path):
     assert receipt['status'] == 'verified'
     expected = dict(inputs, calibration_sha256=sha(lock.read_bytes()))
     e.verify_receipt(receipt, public, expected)
+    for changes in (dict(schema=True), dict(schema=1.0), dict(hits=False), dict(hits=0.0)):
+        body = dict(receipt, **changes)
+        body.pop('signature')
+        with pytest.raises(ValueError):
+            e.verify_receipt(dict(body, signature=key.sign(canonical(body)).hex()), public, expected)
+    for schema in (True, 1.0):
+        lock.write_bytes(canonical(dict(inventory, schema=schema)))
+        assert e.exclude(corpus, lock, key, **inputs)['status'] == e.UNVERIFIED
+    lock.write_bytes(canonical(inventory))
     for field in expected:
         with pytest.raises(ValueError):
             e.verify_receipt(receipt, public, dict(expected, **{field: 'f'*64}))

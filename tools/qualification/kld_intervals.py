@@ -6,6 +6,8 @@ from . import kld_metrics as m
 
 
 def interval(draws):
+    if not len(draws):
+        raise ValueError('No valid bootstrap draws for this cohort')
     return np.quantile(draws, [.025, .975]).tolist()
 
 

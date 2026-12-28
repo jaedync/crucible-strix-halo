@@ -7,13 +7,49 @@ import numpy as np
 from tools.kld_reference import evidence, exclude
 from tools.kld_reference.schema import canonical, digest, keys, require, sha
 from . import kld_inputs as inputs, kld_metrics as metrics, kld_policy as policy, kld_rows as rows
-from .kld_behavior import grade_suite, validate_captures, validate_prompts
+from .kld_behavior import TOKEN_CAPS, VISIBLE_IDS, grade_suite, validate_captures, validate_prompts
+from .kld_manifest import TEXT_RANKS
+
+
+def _tokens(item, vocab, text_ranks):
+    stops, specials = item['stop_ids'], item['specials']
+    require(isinstance(stops, list) and stops and all(type(i) is int and 0 <= i < vocab for i in stops)
+            and len(set(stops)) == len(stops), 'Invalid stop IDs')
+    require(isinstance(specials, list), 'Expected a list of special tokens')
+    seen = set()
+    for pair in specials:
+        require(isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is int and 0 <= pair[0] < vocab
+                and pair[0] not in text_ranks and pair[0] not in seen
+                and isinstance(pair[1], str) and pair[1], 'Invalid special token')
+        seen.add(pair[0])
+
+
+def _prompts(bundle, pins):
+    """Bind each behavior pin to the frozen prompt IDs that the driver feeds."""
+    validate_prompts(pins)
+    text_ranks = TEXT_RANKS.get(bundle.identity['family'], ())
+    raw, offset = bundle.payload('behavior.u32'), 0
+    ids = np.frombuffer(raw, '<u4')
+    require(ids.size and ids.max() < bundle.vocab, 'Behavior token outside logical vocabulary')
+    for index, item in enumerate(inputs.lines(bundle, 'behavior.jsonl', 24)):
+        keys(item, ('index', 'ids_offset', 'ids_count', 'prompt_sha256', 'cap', 'stop_ids', 'specials'))
+        count = item['ids_count']
+        require(all(type(item[k]) is int for k in ('index', 'ids_offset', 'ids_count', 'cap'))
+                and item['index'] == index and item['ids_offset'] == offset
+                and 0 < count <= min(VISIBLE_IDS, len(ids)-offset)
+                and item['cap'] == TOKEN_CAPS[index//8], 'Invalid behavior prompt')
+        require(index < 16 or count == VISIBLE_IDS, 'Invalid recall prompt length')
+        _tokens(item, bundle.vocab, text_ranks)
+        require(item['prompt_sha256'] == pins[index] == sha(raw[4*offset:4*(offset+count)]),
+                'Behavior prompt differs from its pin')
+        offset += count
+    require(offset == len(ids), 'Trailing behavior IDs')
 
 
 def _controls(bundle):
     data, entry = bundle.manifest, bundle.entry
     body = bundle.document('controls/producer.json')
-    validate_prompts(body.pop('behavior_prompts', None))
+    _prompts(bundle, body.pop('behavior_prompts', None))
     expected = dict(schema=1, implementation='upstream', source_sha256=sha(canonical(data['source'])),
                     corpus_id=data['corpus_id'], precision_pair=['native', 'fp32'], repeatable=True,
                     independent=True, prefix_parity=True, behavior_solvable=True)
@@ -31,7 +67,8 @@ def _noise(bundle, native_ids, fp32_ids=None, bounds=None):
     for i, item in enumerate(records):
         keys(item, ('row_id', 'native_top1', 'fp32_top1', 'top1_flip', 'repeatable', 'route_changes', *numeric))
         a, b = item['native_top1'], item['fp32_top1']
-        require(item['row_id'] == i and item['repeatable'] is True and item['top1_flip'] is (a != b)
+        require(type(item['row_id']) is int and item['row_id'] == i
+                and item['repeatable'] is True and item['top1_flip'] is (a != b)
                 and type(a) is int and a == native_ids[i] and type(b) is int and 0 <= b < bundle.vocab
                 and (fp32_ids is None or b == fp32_ids[i]), 'Precision control top IDs differ')
         require(all(type(item[k]) in (float, int) and math.isfinite(item[k]) and item[k] >= 0 for k in numeric)
@@ -53,7 +90,7 @@ def _regimes(meta, positions, entropy):
     for bit, name in enumerate(('syntax', 'fork', 'router')):
         if flags[name] is not None:
             bits |= flags[name].astype(int) << bit
-    require(all(abs(rec['H_nats']-h) <= 1e-10 and rec['regime_bits'] == code
+    require(all(abs(rec['H_nats']-h) <= 1e-10 and type(rec['regime_bits']) is int and rec['regime_bits'] == code
                 for rec, h, code in zip(positions, entropy, bits, strict=True)), 'Reference regimes differ')
 
 
@@ -147,5 +184,6 @@ def verify(bundle, scope, capture=None):
         result = _full(bundle, scope, ordered, meta, positions, capture, evidence)
     bundle.check_snapshot()
     return dict(result, identity=bundle.identity, build_sha256=bundle.manifest['build_sha256'],
-                hf_commit=bundle.entry['hf_commit'], policy_sha256=bundle.entry['policy_sha256'],
+                dataset_id=bundle.entry['dataset_id'], hf_commit=bundle.entry['hf_commit'],
+                policy_sha256=bundle.entry['policy_sha256'],
                 trust='repository' if bundle.approved else 'external')

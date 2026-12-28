@@ -482,6 +482,7 @@ class FamilyQualification(unittest.TestCase):
         from tools.qualification.runtime import BATTERIES, DEFAULT_BATTERIES, KLD_GT
         self.assertEqual(BATTERIES, (*DEFAULT_BATTERIES, KLD_GT))
         self.assertEqual(len(DEFAULT_BATTERIES), 8)
+        self.assertEqual(KLD_GT, 'kld_reference')
         self.assertEqual(len(self.suite.options(['--batteries', 'all']).batteries), 9)
         with patch('subprocess.Popen', side_effect=AssertionError('offline only')):
             with contextlib.redirect_stdout(io.StringIO()) as stream:
@@ -495,11 +496,28 @@ class FamilyQualification(unittest.TestCase):
             self.assertEqual(row['kld']['smoke_only']['context'], 18432)
             self.assertEqual(row['servers'], [])
         self.assertEqual(families['qwen4']['kld']['reference_bytes'], 1017188352)
+        self.assertEqual(families['qwen4']['kld']['tokenizer_file'], 'tiktoken.model')
+        self.assertEqual(families['nemochonk']['kld']['tokenizer_file'], 'tekken.json')
+        self.assertTrue({'reference.lock.json', 'behavior.jsonl', 'behavior.u32'} <=
+                        set(families['qwen4']['kld']['inputs']))
         self.assertEqual(families['deepseekv41']['kld']['stage'], 'deferred')
 
+    def test_kld_resume_must_be_disjoint(self):
+        parent = self.root / 'private'
+        parent.mkdir(mode=0o700)
+        child = parent / 'nested'
+        child.mkdir(mode=0o700)
+        other = self.root / 'other'
+        other.mkdir(mode=0o700)
+        for resume, nested in ((parent, child), (child, parent), (parent, parent)):
+            for bundle, out in ((nested, other), (other, nested)):
+                with self.subTest(resume=resume, bundle=bundle, out=out), self.assertRaisesRegex(ValueError, 'separate'):
+                    self.suite.options(['--mode', 'quick', '--kld-reference-dir', str(bundle),
+                                        '--bin-dir', str(other), '--kld-resume-dir', str(resume), '--out-dir', str(out)])
+
     def test_kld_options(self):
-        selected = ['--mode', 'quick', '--family', 'qwen4', '--batteries', 'kld_ground_truth']
-        inputs = ['--kld-ground-truth-dir', str(self.root), '--kld-driver-dir', str(self.root)]
+        selected = ['--mode', 'quick', '--family', 'qwen4', '--batteries', 'kld_reference']
+        inputs = ['--kld-reference-dir', str(self.root), '--kld-driver-dir', str(self.root)]
         for bad in (selected, [*selected, *inputs, '--kld-timeout', 'nan'],
                     [*selected, *inputs, '--kld-timeout', '0'],
                     [*selected, *inputs, '--kld-lock', str(self.root)],
@@ -517,7 +535,7 @@ class FamilyQualification(unittest.TestCase):
         from tools.qualification import kld_gt, report
         from tools.qualification.runtime import KLD_GT
         args = self.suite.options(['--mode', 'quick', '--family', 'qwen4', '--batteries', KLD_GT,
-                                   '--kld-ground-truth-dir', str(self.root), '--bin-dir', str(self.root)])
+                                   '--kld-reference-dir', str(self.root), '--bin-dir', str(self.root)])
         row = self.suite.template(args, 'qwen4', {})
         run = self.suite.Run(args, 'qwen4', {'checkpoint': self.root}, self.root, row, lambda: None)
         with patch.object(run, 'server', side_effect=AssertionError('unexpected server')):

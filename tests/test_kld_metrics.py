@@ -7,6 +7,20 @@ import pytest
 from tools.qualification import kld_metrics as m
 
 
+@pytest.mark.parametrize('draws', [0, -1, True, 1.0])
+def test_positive_integer_draws(draws):
+    with pytest.raises(ValueError, match='draw'):
+        m.bootstrap([0], [0], draws)
+
+
+def test_empty_interval_fails_cleanly():
+    from tools.qualification.kld_intervals import Paired, interval
+    paired = Paired([0, 1], ['s', 's'], 1)
+    paired.counts = np.array([[2, 0]])
+    with pytest.raises(ValueError, match='draw'):
+        interval(paired.means([np.arange(2)], np.array([False, True]))[0])
+
+
 def test_full_and_reverse_with_decimal():
     p, q = [[1, 3, 3, -9, 4, 1]], [[2, 2, -1, 4, 6, 0]]
     with localcontext() as ctx:

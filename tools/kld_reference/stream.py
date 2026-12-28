@@ -18,7 +18,7 @@ from typing import BinaryIO, Callable, Protocol
 import numpy as np
 
 
-MAX_QUERIES = 32  # Keep a rectangular attention tile even at 64K.
+MAX_QUERIES = 32  # Embedding and incremental tiles. Full-sequence models tile attention internally.
 RESIDENT_BYTES = 256 * 1024**2  # Both residual queues, not device or output memory.
 ROUNDING_LIMIT = 1e-10  # Maximum negative roundoff in FP64 KL, in nats.
 
@@ -79,6 +79,7 @@ class Block:
     start: int
     ids: tuple[int, ...]
     axes: tuple[tuple[int, int, int], ...] | None
+    scored: int = 1  # Number of trailing hidden rows that predict a frozen label.
 
     @property
     def stop(self):
@@ -128,7 +129,7 @@ def route(selected: tuple[int, ...], scores: np.ndarray) -> Route:
 class Step:
     hidden: np.ndarray
     state: object  # KV, convolution history and recurrent state for this sequence.
-    route: Route | None = None  # Last visible input token. None only for dense visits.
+    routes: tuple[Route | None, ...]  # One per scored row. None only for dense visits.
 
 
 class Adapter(Protocol):
@@ -179,13 +180,17 @@ class Capture:
                      for row in self.decisions)
 
 
-def _blocks(case, size):
+def _blocks(case, size, *, full_sequence=False):
+    if full_sequence:
+        # The final label is never an input, even when scoring the whole causal sequence at once.
+        yield Block(0, case.ids[:-1], case.axes, len(case.ids) - case.prefix_len)
+        return
     start = 0
     while start < len(case.ids) - 1:
         # End the prefill exactly at p. Then force one fixed label per step.
         stop = min(case.prefix_len, start + size) if start < case.prefix_len else start + 1
         axes = None if case.axes is None else case.axes[start:stop]
-        yield Block(start, case.ids[start:stop], axes)
+        yield Block(start, case.ids[start:stop], axes, int(stop >= case.prefix_len))
         start = stop
 
 
@@ -219,15 +224,17 @@ def _visit(model, index, cases, block_size, source, target, routes):
     with model.layer(index) as forward:
         for case in cases:
             state = None
-            for block in _blocks(case, block_size):
+            for block in _blocks(case, block_size, full_sequence=getattr(model, "full_sequence", False)):
                 shape = (len(block.ids), model.width)
                 data = source.read(shape[0] * shape[1] * np.dtype(np.float32).itemsize)
                 hidden = np.frombuffer(data, dtype=np.float32).reshape(shape)
                 step = forward(block, hidden, state)
                 _write(target, step.hidden, shape)
                 state = step.state
-                if block.stop >= case.prefix_len:
-                    decision = None if step.route is None else replace(step.route, visit=len(routes[row]))
+                if len(step.routes) != block.scored:
+                    raise ValueError("misaligned route count")
+                for decision in step.routes:
+                    decision = None if decision is None else replace(decision, visit=len(routes[row]))
                     routes[row].append(decision)
                     row += 1
             del state, step

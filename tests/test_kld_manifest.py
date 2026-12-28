@@ -13,9 +13,9 @@ def seal(root, lock, data, pack='2'*64):
     raw = canonical(data)
     (root/'manifest.json').write_bytes(raw)
     policy = dict(identity=dict(manifest_sha256=sha(raw), family=data['family'], upstream_commit='1'*40,
-                                pack_sha256=pack, trunk=None, kv_profile='bf16', tower='3'*64,
+                                pack_sha256=pack, trunk=None, kv_profile=data['kv_profile'], tower=data['tower'],
                                 protocol_version='1'), sealed=True, mean=.125, top1=.85, top5=.95, delta=.006)
-    entry = dict(dataset_id='jaedync/crucible-truth', hf_commit='4'*40, manifest_sha256=sha(raw),
+    entry = dict(dataset_id='sample-user/crucible-reference', hf_commit='4'*40, manifest_sha256=sha(raw),
                  family=data['family'], upstream_commit='1'*40, corpus_id=data['corpus_id'], protocol_version='1',
                  pack_sha256=pack, policy_sha256=sha(canonical(policy)), policy=policy,
                  exclusion_key='5'*64, producer_key='7'*64, calibration_sha256='6'*64)
@@ -25,8 +25,9 @@ def seal(root, lock, data, pack='2'*64):
 def bundle(tmp_path, monkeypatch):
     root = tmp_path/'pack'
     root.mkdir()
-    lock = tmp_path/'truth.lock.json'
+    lock = tmp_path/'reference.lock.json'
     monkeypatch.setitem(manifest.VOCAB, 'qwen4', 260)
+    monkeypatch.setitem(manifest.TEXT_RANKS, 'qwen4', range(2))
     source = dict(upstream='Qwen/Qwen4-35B-A3B', upstream_commit='1'*40, code_commit='4'*40,
                   weights={'part.safetensors': '7'*64}, licenses=['Apache-2.0'], **dict.fromkeys(
                      ['config_sha256', 'tokenizer_sha256', 'template_sha256', 'processor_sha256',
@@ -41,9 +42,25 @@ def bundle(tmp_path, monkeypatch):
                            dtype=spec.dtype, shape=list(spec.shape))
     data = dict(schema=1, family='qwen4', N=1024, V=260, source=source, files=files,
                 corpus_id=manifest.corpus_id(files), build_sha256='9'*64, pack_sha256='2'*64,
-                trunk=None, tower='3'*64, kv_profile='bf16')
+                trunk=None, tower='3'*64, kv_profile='pool-bf16.kv-fp16')
     seal(root, lock, data)
     return root, lock, data
+
+
+def test_dataset_owner_comes_from_reviewed_lock(tmp_path, monkeypatch):
+    root, lock, _ = bundle(tmp_path, monkeypatch)
+    data = json.loads(lock.read_bytes())
+    for owner in ('sample-user', 'otherOrg2'):
+        name = owner+'/crucible-reference'
+        data['entries'][0]['dataset_id'] = name
+        lock.write_bytes(canonical(data))
+        assert manifest.load(root, lock, 'qwen4', 'full').entry['dataset_id'] == name
+    for bad in (None, 'user/other', 'crucible-reference', '../crucible-reference', 'user//crucible-reference',
+                '-user/crucible-reference', 'a--b/crucible-reference', 'a/crucible-reference@main'):
+        data['entries'][0]['dataset_id'] = bad
+        lock.write_bytes(canonical(data))
+        with pytest.raises(ValueError, match='dataset'):
+            manifest.load(root, lock, 'qwen4', 'full')
 
 
 def test_lock_and_byte_flip(tmp_path, monkeypatch):
@@ -59,9 +76,9 @@ def test_lock_and_byte_flip(tmp_path, monkeypatch):
     (root/'manifest.json').write_bytes(canonical(data))
     with pytest.raises(ValueError, match='lock'):
         manifest.load(root, lock, 'qwen4', 'full')
-    seal(root, root/'truth.lock.json', data)
+    seal(root, root/'reference.lock.json', data)
     with pytest.raises(ValueError, match='outside'):
-        manifest.load(root, root/'truth.lock.json', 'qwen4', 'full')
+        manifest.load(root, root/'reference.lock.json', 'qwen4', 'full')
 
 
 def test_bundle_binds_the_original_lock_and_role_after_load(tmp_path, monkeypatch):
@@ -72,7 +89,7 @@ def test_bundle_binds_the_original_lock_and_role_after_load(tmp_path, monkeypatc
     snapshot.entry['policy']['mean'] = 100
     assert snapshot.entry['policy']['mean'] == .125
     snapshot.identity['kv_profile'] = 'other'
-    assert snapshot.identity['kv_profile'] == 'bf16'
+    assert snapshot.identity['kv_profile'] == 'pool-bf16.kv-fp16'
     snapshot.manifest['files'].clear()
     assert 'ids.u32' in snapshot.manifest['files']
 
