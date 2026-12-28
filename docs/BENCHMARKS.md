@@ -45,7 +45,7 @@ See [results.json](results.json) for full artifact hashes, corpus hashes, sampli
 | Qwen 3.8 Flash Next | `4.05bpw_h6_ng6` | 1 | MTP-7 | 81.15 | 77.74 | 123.2 / 121.9 | 2,899 / 2,899 |
 | Qwen 3.8 Flash Next | `4.05bpw_h6_ng6` | 8 | MTP-7 | 177.30 | 170.71 | 124.4 / 127.1 | 2,899 / 2,899 |
 | GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 1 | MTP-3 | 30.65 | 29.91 | 113.1 / 113.3 | 2,898 / 2,867 |
-| GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 4 | MTP-3 | 48.74 | 47.35 | 133.3 / 129.8 | 2,891 / 2,809 |
+| GLM 5.3 Flash | `91 GB` (`2.32 bpw`) | 4 | MTP-3 | 48.74 | 47.35 | 133.4 / 129.8 | 2,891 / 2,809 |
 | DeepSeek V4.1 Flash | `1214 EXL3 1.60 bpw` | 1 | DSpark 5 | 36.25 | 27.65 | 118.2 / 119.7 | 2,799 / 2,726 |
 | DeepSeek V4.1 Flash | `1214 EXL3 1.60 bpw` | 8 | DSpark 5 | 83.96 | 72.70 | 140.5 / 135.6 | 2,694 / 2,608 |
 
