@@ -154,6 +154,7 @@ class Hy4GpuState {
   Hy4StreamOwner owner_;
   Hy4Buffer arena_, metadata_;
   std::vector<std::unique_ptr<Hy4GpuSlot>> slots_;
+  size_t draft_capacity_;
  public:
   hipStream_t stream = owner_.value;
   Hy4Wait wait{stream};
@@ -166,7 +167,8 @@ class Hy4GpuState {
   Hy4GpuState(const Hy4ArenaPlan& p, int count, const Hy4DeviceLinear& head)
       : arena_(p.workspace.total_bytes),
         metadata_(p.workspace.rows * (sizeof(Hy4Axes) + 2 * sizeof(int32_t)) +
-                  (p.workspace.output_rows + count + 2 * kDflyMaxDraft) * sizeof(int32_t)),
+                  (p.workspace.output_rows + count + 2 * size_t(count) * kDflyMaxDraft) * sizeof(int32_t)),
+        draft_capacity_(size_t(count) * kDflyMaxDraft),
         workspace{arena_.At(), p.workspace}, screen(p.screen_bytes, head, stream) {
     size_t off = 0;
     const auto ints = [&](size_t n) {
@@ -178,11 +180,13 @@ class Hy4GpuState {
     image_rows = ints(p.workspace.rows);
     head_rows = ints(p.workspace.output_rows);
     committed = ints(count);
-    proposals = ints(kDflyMaxDraft);
-    confidence = reinterpret_cast<float*>(ints(kDflyMaxDraft));
+    proposals = ints(draft_capacity_);
+    confidence = reinterpret_cast<float*>(ints(draft_capacity_));
     axes = metadata_.At<Hy4Axes>(off, p.workspace.rows);
     for (int i = 0; i < count; ++i) slots_.push_back(std::make_unique<Hy4GpuSlot>(i, p, workspace));
   }
+  int Slots() const { return int(slots_.size()); }
+  size_t DraftCapacity() const { return draft_capacity_; }
   Hy4GpuSlot& Slot(int physical) { return *slots_.at(physical); }
   template<class T = float> T* Ptr(const Hy4Region& region) const { return arena_.At<T>(region.offset); }
   Hy4LinearScratch Scratch() const {

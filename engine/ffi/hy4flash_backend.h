@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../model/hy4flash/arena_plan.h"
+#include "../model/hy4flash/hy4flash_tu_api.h"
 #include "../model/hy4flash/schema.h"
 #include "../runtime/dflash_accept.h"
 #include "../runtime/sha256.h"
@@ -134,6 +135,18 @@ inline EngineInfo ModelInfo(const Options& o, bool vision, bool draft) {
   return {.vocab = h::kVocab, .context = o.load.context, .prefill_rows = o.load.prefill_rows,
           .eos = kEos, .layers = h::kLayers, .hidden = h::kHidden, .has_vision = vision,
           .max_spec = draft ? h::kDflyMaxDraft : 0};
+}
+
+inline bool CanBatchDflyPropose(std::span<const int> limits, bool exact_mode) noexcept {
+  if (exact_mode) return false;
+  int active = 0, uniform = 0;
+  for (int limit : limits) {
+    if (limit <= 0) continue;
+    if (uniform == 0) uniform = limit;
+    else if (limit != uniform) return false;
+    ++active;
+  }
+  return active >= 2;
 }
 
 // A newline is an embedding, not a separate text token. All patches of a frame
@@ -626,18 +639,53 @@ class RuntimeSession final : public Hy4Session {
     std::vector<h::Hy4Axes> axes;
     size_t offset = 0;
   };
-  Chain Propose(Turn& t, int requested, uint64_t& extra) {
+  Chain FinalizeChain(Turn& t, int limit, std::vector<int> drafts) {
     Chain c;
-    const int limit = kv_.ClampSpeculativeDraftsToCapacity(t.slot_generation, requested, extra);
     if (limit > 0) {
-      c.tokens = model_->Propose(t.physical, t.anchor, limit);
-      if (t.grammar) CutDrafts(*t.grammar, c.tokens);
-      t.proposed += int(c.tokens.size());
+      if (t.grammar) CutDrafts(*t.grammar, drafts);
+      t.proposed += int(drafts.size());
       ++t.steps;
+      c.tokens = std::move(drafts);
     }
     c.tokens.insert(c.tokens.begin(), t.anchor);
     if (!t.images.empty()) c.axes = AxesFor(t.images, int(t.history.size()), int(t.history.size() + c.tokens.size()));
     return c;
+  }
+  std::vector<Chain> ProposeAll(std::span<const uint64_t> ids, bool spec, uint64_t& extra) {
+    std::vector<int> limits(ids.size(), 0);
+    if (spec) {
+      for (size_t i = 0; i < ids.size(); ++i) {
+        const auto& t = Find(ids[i]);
+        limits[i] = kv_.ClampSpeculativeDraftsToCapacity(t.slot_generation, t.DraftLimit(options_, ids.size()), extra);
+      }
+    }
+    std::vector<std::vector<int>> proposed(ids.size());
+    if (CanBatchDflyPropose(limits, options_.numerics.exact_mode)) {
+      std::vector<size_t> active;
+      std::vector<h::Hy4DflyBatchSlotReq> reqs;
+      active.reserve(ids.size());
+      reqs.reserve(ids.size());
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (limits[i] <= 0) continue;
+        const auto& t = Find(ids[i]);
+        active.push_back(i);
+        reqs.push_back({t.physical, t.anchor, limits[i]});
+      }
+      auto batched = model_->ProposeBatch(reqs);
+      if (batched.size() != active.size()) throw std::logic_error("Hy4.1: batch proposal size mismatch");
+      for (size_t k = 0; k < active.size(); ++k) proposed[active[k]] = std::move(batched[k]);
+    } else {
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (limits[i] <= 0) continue;
+        const auto& t = Find(ids[i]);
+        proposed[i] = model_->Propose(t.physical, t.anchor, limits[i]);
+      }
+    }
+    std::vector<Chain> chains;
+    chains.reserve(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      chains.push_back(FinalizeChain(Find(ids[i]), limits[i], std::move(proposed[i])));
+    return chains;
   }
 
   int Accept(Turn& t, const Chain& chain, Events& events) {
@@ -674,15 +722,14 @@ class RuntimeSession final : public Hy4Session {
       auto extra = Reserve(ids, spec, events);
       if (ids.empty()) return events;
       const auto begin = SteadyNowSeconds();
-      std::vector<Chain> chains;
+      auto chains = ProposeAll(ids, spec, extra);
       std::vector<Input> batch;
-      chains.reserve(ids.size());
+      batch.reserve(ids.size());
       size_t rows = 0;
       int screen = kHeadScreenTopBGreedy;
-      for (auto id : ids) {
-        auto& t = Find(id);
-        const int requested = spec ? t.DraftLimit(options_, ids.size()) : 0;
-        auto& c = chains.emplace_back(Propose(t, requested, extra));
+      for (size_t i = 0; i < ids.size(); ++i) {
+        auto& t = Find(ids[i]);
+        auto& c = chains[i];
         c.offset = rows;
         rows += c.tokens.size();
         batch.push_back({t.physical, c.tokens, c.axes, false});

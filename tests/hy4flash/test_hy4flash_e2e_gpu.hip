@@ -187,6 +187,63 @@ void Equal(const Result& a, const Result& b) {
   Require(a.done && b.done && a.tokens == b.tokens && a.scores == b.scores, "token or log probability mismatch");
 }
 
+void EqualPrefix(const Result& ref, const Result& got, size_t n) {
+  Require(got.done && got.tokens.size() == n && got.scores.size() == n && ref.tokens.size() >= n && ref.scores.size() >= n,
+          "prefix length mismatch");
+  Require(std::equal(got.tokens.begin(), got.tokens.end(), ref.tokens.begin()) &&
+          std::equal(got.scores.begin(), got.scores.end(), ref.scores.begin()),
+          "prefix token or log probability mismatch");
+}
+
+void BatchedDflyParity(Server& server) {
+  const std::array<Ids, 4> prompts{
+      Ids{9, kPad, 7, 9},
+      Ids{7, 9, kPad, 1, 7},
+      Ids{1, 7, 9, kPad, 9, 1},
+      Ids{9, 7, 1, kPad},
+  };
+  std::array<Result, 4> refs;
+  for (int i = 0; i < 4; ++i) {
+    server.Start(200 + i, prompts[size_t(i)], 0, kDraws);
+    server.Finish({200 + i}, false);
+    refs[size_t(i)] = server.Get(200 + i);
+  }
+  // Verify exact greedy parity for S = 1, 2, 3, 4 concurrent speculative slots (and CRUCIBLE_EXACT=1 serial fallback).
+  for (int S = 1; S <= 4; ++S) {
+    Ids ids;
+    for (int i = 0; i < S; ++i) {
+      const int id = 210 + S * 10 + i;
+      server.Start(id, prompts[size_t(i)], kDflyMaxDraft, kDraws);
+      ids.insert(ids.begin(), id);
+    }
+    server.Finish(ids, true);
+    for (int i = 0; i < S; ++i) {
+      const auto& got = server.Get(210 + S * 10 + i);
+      Equal(refs[size_t(i)], got);
+      Require(got.proposed >= 3 && got.accepted >= 1, "batched DFly2 progress");
+    }
+  }
+  // Uneven spec limits and staggered max_tokens exercise serial fallback and S=4->3->2->1 shrink transitions.
+  const std::array<int, 4> uneven_spec{7, 3, 2, 0};
+  const std::array<int, 4> uneven_len{12, 10, 8, 9};
+  Ids uneven_ids;
+  for (int i = 0; i < 4; ++i) {
+    server.Start(300 + i, prompts[size_t(i)], uneven_spec[size_t(i)], uneven_len[size_t(i)]);
+    uneven_ids.push_back(300 + i);
+  }
+  server.Finish({303, 301, 300, 302}, true);
+  for (int i = 0; i < 4; ++i) {
+    const auto& got = server.Get(300 + i);
+    EqualPrefix(refs[size_t(i)], got, size_t(uneven_len[size_t(i)]));
+    if (uneven_spec[size_t(i)] > 0) Require(got.proposed > 0, "uneven fallback proposal coverage");
+  }
+  // Equal spec=7 with staggered max_tokens transitions cleanly from ProposeBatch to uneven fallback as slots drain.
+  const std::array<int, 4> staggered_len{6, 8, 10, 12};
+  for (int i = 0; i < 4; ++i) server.Start(310 + i, prompts[size_t(i)], kDflyMaxDraft, staggered_len[size_t(i)]);
+  server.Finish({310, 311, 312, 313}, true);
+  for (int i = 0; i < 4; ++i) EqualPrefix(refs[size_t(i)], server.Get(310 + i), size_t(staggered_len[size_t(i)]));
+}
+
 void Rollback(Server& server) {
   const Ids prompt{9, kPad, kImage, 7, 9, kPad};
   const auto trials = Trials(prompt.size());
@@ -292,19 +349,26 @@ void RealBatch(const crucible_plugin_v1_t& api, const fs::path& root, const fs::
   const auto ref = server.Get(1);
   Require(ref.tokens.size() == 32, "real continuation length");
   for (int spec : {0, 7}) {
-    if (spec) {
-      server.Start(1, prompt, spec, 32);
-      server.Finish({1}, true);
-      Equal(ref, server.Get(1));
-    }
-    for (int id = 1; id <= 4; ++id) server.Start(id, prompt, spec, 32);
-    server.Finish({4, 2, 1, 3}, spec != 0);
-    for (int id = 1; id <= 4; ++id) {
-      const auto& result = server.Get(id);
-      Equal(ref, result);
-      if (spec) Require(result.proposed >= 7, "real DFly2 coverage");
+    for (int S : {1, 2, 3, 4}) {
+      if (!spec && S != 4) continue;
+      Ids order;
+      for (int id = 1; id <= S; ++id) {
+        server.Start(id, prompt, spec, 32);
+        order.insert(order.begin(), id);
+      }
+      server.Finish(order, spec != 0);
+      for (int id = 1; id <= S; ++id) {
+        const auto& result = server.Get(id);
+        Equal(ref, result);
+        if (spec) Require(result.proposed >= 7, "real DFly2 coverage");
+      }
     }
   }
+  // Mixed uneven limits on the real checkpoint verify fallback parity against solo AR.
+  const std::array<int, 4> uneven{7, 3, 2, 0};
+  for (int id = 1; id <= 4; ++id) server.Start(id, prompt, uneven[size_t(id - 1)], 32);
+  server.Finish({4, 2, 1, 3}, true);
+  for (int id = 1; id <= 4; ++id) Equal(ref, server.Get(id));
   server.Stop();
   std::cout << "Real batch, 32 greedy tokens and top-2 log probabilities matched\n";
 }
@@ -314,10 +378,12 @@ void Run(const crucible_plugin_v1_t& api, const fs::path& root, bool dense) {
   Spill(server);
   VisionAndWrap(server, root);
   Rollback(server);
+  BatchedDflyParity(server);
   BatchAndPause(server);
   Reload(server);
   server.Stop();
-  std::cout << (dense ? "BF16" : "K4") << ": 42 layers, vision, SWA, rollback 0..7, C=1..16, LIFO, spill and reload passed\n";
+  std::cout << (dense ? "BF16" : "K4")
+            << ": 42 layers, vision, SWA, rollback 0..7, batched DFly2 S=1..4, C=1..16, LIFO, spill and reload passed\n";
 }
 }  // namespace
 

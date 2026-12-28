@@ -104,6 +104,44 @@ void RunHy4DflyLogitCorrectionTu(const Hy4DeviceWeights& target, const Hy4Device
                                  int slot, const Hy4DflyPass& pass);
 void RunHy4DflyProposeTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft, const Hy4DflyPass& pass);
 
+// Host-to-model request entry for uniform-depth batched DFly2 drafting.
+struct Hy4DflyBatchSlotReq {
+  int physical = 0;
+  int anchor = 0;
+  int limit = 0;
+};
+
+struct Hy4DflyBatchSlot {
+  int32_t physical = 0, seed_id = 0;
+  const int32_t* history_indices = nullptr;
+  const float* accepted_hidden = nullptr;
+  const int32_t *page_ids = nullptr, *pos_dev = nullptr;
+  const Hy4RotaryState* rotary = nullptr;
+  const Hy4FlashKvSegTables* tables = nullptr;
+  Hy4KvRow* draft_kv = nullptr;
+};
+
+// Uniform-depth batched DFly2 pass across S slots (rows = depth d <= kDflyMaxDraft).
+// Output proposals, confidence, and logits are laid out slot-major at [s * rows + r].
+struct Hy4DflyBatchPass {
+  int32_t slots = 0, rows = kDflyMaxDraft;
+  Hy4DflyBatchSlot slot[kMaxBatchSlots]{};
+  Hy4FlashKvPaging paging;
+  int32_t* proposals = nullptr;
+  float *confidence = nullptr, *logits = nullptr;
+  bool exact_mode = false, use_confidence = false;
+  Hy4Workspace workspace;
+  Hy4Stream stream = nullptr;
+};
+void RunHy4DflyFuse012BatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                              const Hy4DflyBatchPass& pass);
+void RunHy4DflyLayerBatchTu(const Hy4DeviceDflyLayer& weights, int layer, const double* inv_freq,
+                            const Hy4DflyBatchPass& pass);
+void RunHy4DflyLogitCorrectionBatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                                      int depth, const Hy4DflyBatchPass& pass);
+void RunHy4DflyProposeBatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                              const Hy4DflyBatchPass& pass);
+
 // Snapshot before the first write. committed_rows includes the anchor; zero
 // restores the initial state. Clear rejected KV rows and newly completed groups.
 // Index verify_groups and committed_rows by packed slot. Promote Committed()
