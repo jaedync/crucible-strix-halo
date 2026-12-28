@@ -29,7 +29,7 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 | 3 | `model/muse_glimmer/` | [model/muse_glimmer/README.md](model/muse_glimmer/README.md) | Muse-Glimmer-1.5-30B model, vision, compact KV, and DFlash2 |
 | 3 | `model/nemochonk/` | [model/nemochonk/README.md](model/nemochonk/README.md) | NemoChonk Nano (Mistral 5 Nano) model, vision, MTP, and DFlash2 |
 | 3 | `model/nemochonk/kernels/` | [model/nemochonk/kernels/README.md](model/nemochonk/kernels/README.md) | NemoChonk DSA, GDP, and Huffman GPU kernels |
-| 3 | `model/qwen4/` | [model/qwen4/README.md](model/qwen4/README.md) | Qwen 4 (35B-A3B and 27B dense) code map over shared `engine.hip` |
+| 3 (guide) | `model/qwen4/` | [model/qwen4/README.md](model/qwen4/README.md) | Qwen 4 (35B-A3B and 27B dense) charter-only guide over shared `engine.hip` |
 | 4 | `runtime/` | [runtime/README.md](runtime/README.md) | Class `Engine` parts, decode, drafts, paged KV pool, and caches |
 | 5 | `serve/` | [serve/README.md](serve/README.md) | Serve protocols and batched sessions |
 | 6 | `cli/` | [cli/README.md](cli/README.md) | `gen`, inspector, and bench CLI modes |

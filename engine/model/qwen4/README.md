@@ -42,5 +42,5 @@ Run `make qwen4-engine` to build the standalone CLI binary `build/engine/crucibl
 - All engine switches live in [engine/switches.h](../../switches.h). Switch names omit the prefix in engine charters.
 - Relevant `runtime` and `layers` switches: `EXACT`, `ROPE_MODE`, `GDN_STATE_BF16`, `QSA_KV_QUANT`, `QSA_POOL_BF16`, `MOE_TOP_K`, `MOE_ALPHA_NORM`, and `PERSISTENT_DECODE`.
 - Relevant `model` and `serve` switches: `ABLATE`, `ABLATE_MODE`, `PLE_HOST`, `PLE_BF16`, `ROUTER_BIAS`, and `EXPERIMENTAL_PRO_HIGH_CONF`.
-- `EXACT=1` disables non-bitwise paths (FP32 GDN state, FP16 QSA KV, FP32 QSA indexer pool, and unscreened head logits).
+- `EXACT=1` disables non-bitwise paths and forces FP32 GDN state, FP16 QSA KV, FP32 QSA indexer pool, and unscreened head logits.
 - See [docs/QWEN4.md](../../../docs/QWEN4.md#batch-exactness) for batch exactness rules and [tests/formal/qsa-kv-slab/README.md](../../../tests/formal/qsa-kv-slab/README.md) for formal verification of the QSA paged KV pool.

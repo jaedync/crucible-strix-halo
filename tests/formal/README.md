@@ -5,7 +5,7 @@ Parents: [tests/README.md](../README.md) · [docs/README.md](../../docs/README.m
 
 ## Suites
 
-Each folder holds one or more `.qnt` specifications, an `fv.json` check record, compressed `.itf.jsonl.gz` conformance traces, and mutation checks.
+Each folder holds one or more `.qnt` specifications, an `fv.json` check record, compressed `.itf.jsonl.gz` traces, and replay checks (mutation checks live in the suite or its shared runner).
 
 | Suite | Specification | Covered behavior | Conformance target |
 | --- | --- | --- | --- |

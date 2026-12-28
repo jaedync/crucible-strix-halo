@@ -47,7 +47,7 @@ To install a persistent systemd user service with saved settings instead:
 - **Vision:** The server loads the vision tower automatically when the checkpoint includes it and UMA memory allows it. Pass `--no-vision` to disable image input.
 - **Thinking:** Default thinking is `on` (`--default-thinking on|off`). The two-level chat template accepts `high` and `no_think` (mapped to `off`); the renderer maps `xhigh` and `max` to `high`.
 - **DFly2-LC drafting:** Speculative decoding drafts up to `7` tokens per round (`spec` defaults to `7`, maximum `7`; `--lookup` defaults to `0`). Only verified target tokens enter the sequence.
-- **External draft or plain decode:** Pass `--mtp FILE` to load an external EXL3 or official BF16 DFly2-LC shard (`model-00132-of-00132.safetensors` from `tencent/Hy4.1-flash`) instead of `mtp.safetensors`. Pass `--mtp-window 0` to disable DFly2-LC at startup. The `hy4flash-xylo` pack has no embedded draft, so serve it with `--mtp FILE` or `--mtp-window 0`.
+- **External draft or plain decode:** Pass `--mtp FILE` to load an external EXL3 or official BF16 DFly2-LC shard (`model-00132-of-00132.safetensors` from `tencent/Hy4.1-flash`) instead of `mtp.safetensors`. Pass `--mtp-window 0` to disable DFly2-LC at startup. `./crucible serve hy4flash-xylo` runs plain decode automatically when `--mtp` is omitted; pass `--mtp FILE` to attach an external draft.
 
 ## 3. Measured performance on Radeon 8060S (`gfx1151`)
 

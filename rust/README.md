@@ -19,10 +19,10 @@ The server checks the pinned metadata, tokenizer, four shard sizes, and four saf
 This check does not hash weight payloads.
 
 - **Streams and context:** Supports `1` to `16` batch slots (`--streams`) and up to `1,048,576` positions. Defaults are `8` slots on 128 GB UMA, `4` on 96 GB, and `2` on tighter hosts.
-- **Prefill and vision:** Uses unified paged KV (`16` prefill rows in exact mode; `16,384`-row prompt passes by default in non-exact mode). Vision loads by default when it fits; pass `--no-vision` to disable it.
+- **Prefill and vision:** Uses unified paged KV (`256`-row prompt passes in exact mode and up to `16,384`-row passes by default in non-exact mode, negotiated on a `16`-row grid). Vision loads by default when it fits; pass `--no-vision` to disable it.
 - **Cache and lookup defaults:** Conversation cache defaults to `2,048 MiB` when `--conversation-cache-mib` is omitted. Disk state (`--state-dir`) and prompt lookup (`--lookup 0`) default off on direct `crucible serve`.
 - **Reasoning and thinking budgets:** Set `reasoning_effort` to `low`, `high` (default), or `max`. If you omit effort, `enable_thinking: false` selects `low`. Separate thinking budgets are supported via `max_thinking_tokens` per request or `--max-thinking-tokens` at startup.
-- **Speculative decoding:** `spec` defaults to `3` and accepts `0` through `5`. Single-slot greedy defaults to `5`, sampled requests cap at `3`, and `--dflash` raises speculation to `15`. With `--mtp-window 0` and no `--dflash`, MTP stays off and only `spec: 0` runs.
+- **Speculative decoding:** `spec` defaults to `3` and accepts `0` through `5`. Single-slot greedy defaults to `5`; sampled requests default to `3` (explicit `spec` up to `5` is accepted), and `--dflash` raises speculation to `15`. With `--mtp-window 0`, MTP stays off and only `spec: 0` runs (`--dflash` cannot combine with `--mtp-window 0`).
 - **Memory reserve and tool checks:** Both the server and plugin subtract `CmaFree` from `MemAvailable` before allocation. Only the template inserts control IDs, and the server checks tool calls before sending tool deltas.
 
 To run the ignored v15 tokenizer and checkpoint checks, set `NEMOCHONK_CHECKPOINT` to a local checkpoint directory and run from `rust/`:
