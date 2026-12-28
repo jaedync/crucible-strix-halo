@@ -2,14 +2,19 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <span>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <string>
 #include <string_view>
@@ -62,18 +67,53 @@ inline std::vector<int> ServeDraftBlocks(const std::string& text, int limit) {
 // The full selection (1940 blocks) is about 10 KB; a larger file is no head file.
 inline constexpr std::size_t kDraftBlocksFileMax = 64 * 1024;
 
+enum class BoundedReadStatus { Ok, OpenOrReadError, NotRegular, TooLarge };
+
+// Non-blocking bounded reader for small host config/vocab files. Rejects FIFOs, directories, and oversized files.
+inline BoundedReadStatus ReadRegularFileBounded(const std::string& path, size_t max_bytes, bool follow_symlinks,
+                                                std::string& out) {
+  out.clear();
+  const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (follow_symlinks ? 0 : O_NOFOLLOW);
+  const int fd = ::open(path.c_str(), flags);
+  if (fd < 0) {
+    return (errno == ELOOP || errno == ENXIO) ? BoundedReadStatus::NotRegular : BoundedReadStatus::OpenOrReadError;
+  }
+  struct FdGuard {
+    int fd;
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+  } guard{fd};
+  struct stat st{};
+  if (::fstat(fd, &st) != 0) return BoundedReadStatus::OpenOrReadError;
+  if (!S_ISREG(st.st_mode)) return BoundedReadStatus::NotRegular;
+  if (st.st_size < 0) return BoundedReadStatus::OpenOrReadError;
+  if (static_cast<uint64_t>(st.st_size) > max_bytes) return BoundedReadStatus::TooLarge;
+  out.reserve(static_cast<size_t>(st.st_size));
+  std::array<char, 65536> buf{};
+  for (;;) {
+    const size_t want = std::min(buf.size(), (max_bytes + 1) - out.size());
+    const ssize_t n = ::read(fd, buf.data(), want);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      out.clear();
+      return BoundedReadStatus::OpenOrReadError;
+    }
+    if (n == 0) break;
+    out.append(buf.data(), static_cast<size_t>(n));
+    if (out.size() > max_bytes) {
+      out.clear();
+      return BoundedReadStatus::TooLarge;
+    }
+  }
+  return BoundedReadStatus::Ok;
+}
+
 // serve --draft-blocks FILE: read and check the head file before the model loads.
 inline std::vector<int> ReadServeDraftBlocks(const std::string& path, int limit) {
-  std::error_code error;
-  const auto status = std::filesystem::status(path, error);
-  if (error || !std::filesystem::exists(status)) throw std::runtime_error("draft-blocks file could not be read");
-  if (!std::filesystem::is_regular_file(status)) throw std::runtime_error("draft-blocks file must be a regular file");
-  std::ifstream file(path, std::ios::binary);
-  std::string text(kDraftBlocksFileMax + 1, '\0');
-  if (!file || (!file.read(text.data(), text.size()) && !file.eof()))
-    throw std::runtime_error("draft-blocks file could not be read");
-  text.resize(file.gcount());
-  if (text.size() > kDraftBlocksFileMax) throw std::invalid_argument("draft-blocks file is larger than 64 KiB");
+  std::string text;
+  const BoundedReadStatus status = ReadRegularFileBounded(path, kDraftBlocksFileMax, /*follow_symlinks=*/false, text);
+  if (status == BoundedReadStatus::NotRegular) throw std::runtime_error("draft-blocks file must be a regular file");
+  if (status == BoundedReadStatus::TooLarge) throw std::invalid_argument("draft-blocks file is larger than 64 KiB");
+  if (status != BoundedReadStatus::Ok) throw std::runtime_error("draft-blocks file could not be read");
   return ServeDraftBlocks(text, limit);
 }
 
@@ -297,16 +337,12 @@ inline LookupTokenClasses LoadLookupTokenClasses(const std::string& checkpoint_d
   namespace fs = std::filesystem;
   constexpr size_t kMaxTokJsonBytes = 64ull << 20;
   for (const char* rel : {"vocab.json", "tokenizer.json", "tokenizer-compat/tokenizer.json"}) {
-    std::error_code ec;
     const fs::path p = fs::path(checkpoint_dir) / rel;
-    const auto st = fs::status(p, ec);
-    if (ec || !fs::is_regular_file(st)) continue;
-    const auto sz = fs::file_size(p, ec);
-    if (ec || sz == 0 || sz > kMaxTokJsonBytes) continue;
-    std::ifstream in(p, std::ios::binary);
-    if (!in) continue;
-    std::string text(size_t(sz), '\0');
-    if (!in.read(text.data(), std::streamsize(sz))) continue;
+    std::string text;
+    if (ReadRegularFileBounded(p.string(), kMaxTokJsonBytes, /*follow_symlinks=*/true, text) != BoundedReadStatus::Ok ||
+        text.empty()) {
+      continue;
+    }
     auto parsed = BuildLookupTokenClassesFromVocabJson(text, vocab_size);
     if (!parsed.Empty()) return parsed;
   }

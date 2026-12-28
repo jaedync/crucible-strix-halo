@@ -554,6 +554,156 @@ void ProbeDrmFailsClosedWhenGttUsedIsUnreadable() {
   assert(!GpuMemHasRoomForSegment(sample, 0, 10ULL << 30, 4ULL << 30));
 }
 
+// SEC-14: KvPageSpillStore enforces CheckStateRoot before OpenPrivateDirectory, re-checks after open,
+// pins fd inode to canonical path, and throws std::runtime_error on every refusal.
+void Sec14RootGuardRejectsUnsafeRoots() {
+  struct HomeGuard {
+    std::string saved;
+    bool had = false;
+    HomeGuard() {
+      if (const char* h = std::getenv("HOME")) { had = true; saved = h; }
+    }
+    ~HomeGuard() {
+      if (had) ::setenv("HOME", saved.c_str(), 1);
+      else ::unsetenv("HOME");
+    }
+  } home_guard;
+
+  auto mode_of = [](const fs::path& p) {
+    struct stat st{};
+    assert(::lstat(p.c_str(), &st) == 0);
+    return st.st_mode & 0777;
+  };
+  auto expect_runtime_error = [](SpillStoreConfig cfg) {
+    bool caught = false;
+    try {
+      KvPageSpillStore store(std::move(cfg));
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    assert(caught);
+  };
+
+  const fs::path fake_home = Base() / "sec14-home";
+  fs::remove_all(fake_home);
+  fs::create_directories(fake_home);
+  fs::permissions(fake_home, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+  ::setenv("HOME", fake_home.c_str(), 1);
+  expect_runtime_error(Config(fake_home, "home-root", 4));
+  assert(mode_of(fake_home) == 0750 && fs::is_empty(fake_home));
+
+  const fs::path foreign_root = Base() / "sec14-foreign";
+  fs::remove_all(foreign_root);
+  fs::create_directories(foreign_root);
+  fs::permissions(foreign_root, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+  Put(foreign_root / "notes.txt", "keep");
+  expect_runtime_error(Config(foreign_root, "foreign-root", 4));
+  assert(mode_of(foreign_root) == 0750);
+
+  const fs::path target = Base() / "sec14-target";
+  const fs::path leaf_link = Base() / "sec14-leaf-link";
+  fs::remove_all(target);
+  fs::remove(leaf_link);
+  fs::create_directories(target);
+  fs::permissions(target, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+  fs::create_symlink(target, leaf_link);
+  expect_runtime_error(Config(leaf_link, "link-leaf", 4));
+  assert(mode_of(target) == 0750 && fs::is_empty(target));
+
+  const fs::path elsewhere = Base() / "sec14-elsewhere";
+  const fs::path race_parent = Base() / "sec14-race-parent";
+  fs::remove_all(elsewhere);
+  fs::remove_all(race_parent);
+  fs::create_directories(elsewhere);
+  fs::permissions(elsewhere, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+  auto race_cfg = Config(race_parent / "states", "race-parent", 4);
+  race_cfg.after_root_check = [&] { fs::create_symlink(elsewhere, race_parent); };
+  expect_runtime_error(std::move(race_cfg));
+  assert(mode_of(elsewhere) == 0750 && fs::is_empty(elsewhere));
+
+  const fs::path real_parent = Base() / "sec14-real-parent";
+  const fs::path parent_link = Base() / "sec14-parent-link";
+  fs::remove_all(real_parent);
+  fs::remove(parent_link);
+  fs::create_directories(real_parent);
+  fs::permissions(real_parent, fs::perms::owner_all);
+  fs::create_symlink(real_parent, parent_link);
+  KvPageSpillStore canonical_store(Config(parent_link / "states", "parent-link", 4));
+  assert(canonical_store.Enabled());
+  assert(canonical_store.PageDirectory().parent_path().parent_path() == fs::canonical(real_parent) / "states");
+}
+
+// RSC-06: FIFOs in page dir, DRM sysfs, and hwmon sysfs never hang ScanExistingFiles, TryReloadPage, or probes.
+void Rsc06FifoDoesNotHangSpillStore() {
+  struct AlarmGuard {
+    explicit AlarmGuard(unsigned sec) { ::alarm(sec); }
+    ~AlarmGuard() { ::alarm(0); }
+  } guard(5);
+
+  const fs::path scan_root = NewRoot("rsc06-scan");
+  fs::path page_dir;
+  {
+    KvPageSpillStore init(Config(scan_root, "scan", 4));
+    page_dir = init.PageDirectory();
+  }
+  assert(::mkfifo((page_dir / (std::string(64, 'a') + ".kvp")).c_str(), 0600) == 0);
+  assert(::mkfifo((page_dir / (std::string(64, 'b') + ".gdp")).c_str(), 0600) == 0);
+  {
+    KvPageSpillStore reopened(Config(scan_root, "scan", 4));
+    assert(reopened.Enabled() && reopened.DiskFileCount() == 0);
+  }
+
+  const fs::path reload_root = NewRoot("rsc06-reload");
+  {
+    KvPageSpillStore store(Config(reload_root, "reload", 4));
+    assert(kPage.Write(store, 1));
+    const fs::path page_path = kPage.Path(store, 1);
+    fs::remove(page_path);
+    assert(::mkfifo(page_path.c_str(), 0600) == 0);
+    assert(!kPage.Reload(store, 1));
+    assert(!kPage.Has(store, 1) && !fs::exists(fs::symlink_status(page_path)));
+  }
+
+  const fs::path drm = NewRoot("rsc06-drm");
+  fs::create_directories(drm / "card0/device");
+  assert(::mkfifo((drm / "card0/device/mem_info_gtt_total").c_str(), 0600) == 0);
+  assert(!nemochonk::HostPressureReader::ProbeDrm(drm).has_value());
+
+  const fs::path hwmon = NewRoot("rsc06-hwmon");
+  fs::create_directories(hwmon / "hwmon0");
+  assert(::mkfifo((hwmon / "hwmon0/name").c_str(), 0600) == 0);
+  assert(nemochonk::NvmeThermalReader::ProbeSysfs(hwmon) == 40.0);
+}
+
+// RSC-08: GpuMemHasRoomForSegment saturates capacity, used, and pool growth delta without wraparound.
+void Rsc08GpuMemHasRoomSaturatesOverflow() {
+  using nemochonk::GpuMemCounters;
+  using nemochonk::GpuMemHasRoomForSegment;
+  using nemochonk::HostPressureSample;
+
+  HostPressureSample ps;
+  GpuMemCounters g;
+  g.gtt_total = 100ULL << 30;
+  g.vram_total = 16ULL << 30;
+  g.gtt_used = UINT64_MAX;
+  g.vram_used = 1;
+  ps.gpu = g;
+  assert(!GpuMemHasRoomForSegment(ps, 0, 1024, 0));
+
+  g.gtt_used = UINT64_MAX - 10;
+  g.vram_used = 0;
+  g.pool_bytes_at_sample = 0;
+  ps.gpu = g;
+  assert(!GpuMemHasRoomForSegment(ps, 100, 1024, 0));
+
+  g.gtt_total = UINT64_MAX;
+  g.vram_total = 100;
+  g.gtt_used = 0;
+  g.vram_used = 0;
+  ps.gpu = g;
+  assert(GpuMemHasRoomForSegment(ps, 0, 1024, 1024));
+}
+
 }  // namespace
 
 // kv_spill_store_test NAME: one test alone.
@@ -564,7 +714,9 @@ int main(int argc, char** argv) {
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
-      TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable)};
+      TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable),
+      TEST(Sec14RootGuardRejectsUnsafeRoots), TEST(Rsc06FifoDoesNotHangSpillStore),
+      TEST(Rsc08GpuMemHasRoomSaturatesOverflow)};
 #undef TEST
   bool found = false;
   for (const auto& [name, test] : tests) {

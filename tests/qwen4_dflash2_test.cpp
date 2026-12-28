@@ -1042,6 +1042,135 @@ int main() {
     assert(has_tok(248077));  // <|MASK|>
   }
 
+  // 17. RSC-06: OpenAndParseDFlash2Safetensors enforces non-blocking regular-file checks, header bounds,
+  // duplicate-key rejection, rank/entry caps, recover=true error handling, and HF symlink support.
+  {
+    namespace fs = std::filesystem;
+    struct AlarmGuard {
+      explicit AlarmGuard(unsigned sec) { ::alarm(sec); }
+      ~AlarmGuard() { ::alarm(0); }
+    } guard(5);
+
+    const fs::path dir = fs::temp_directory_path() / ("qwen4_dflash2_rsc06." + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    auto write_st = [](const fs::path& p, const std::string& header_json, const std::vector<uint8_t>& payload) {
+      const uint64_t hlen = header_json.size();
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      assert(out.good());
+      out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+      out.write(header_json.data(), static_cast<std::streamsize>(header_json.size()));
+      if (!payload.empty()) {
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+      }
+      assert(out.good());
+    };
+    auto expect_throw = [](const fs::path& p) {
+      bool threw = false;
+      try {
+        (void)OpenAndParseDFlash2Safetensors(p.string());
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      assert(threw);
+    };
+
+    // Reject FIFO without hanging.
+    const fs::path fifo = dir / "fifo.safetensors";
+    assert(::mkfifo(fifo.c_str(), 0600) == 0);
+    expect_throw(fifo);
+
+    // Reject directory.
+    expect_throw(dir);
+
+    // Reject file < 16 bytes.
+    {
+      const fs::path tiny = dir / "tiny.safetensors";
+      std::ofstream(tiny, std::ios::binary) << "short";
+      expect_throw(tiny);
+    }
+
+    // Reject hdr_len == 0.
+    {
+      const fs::path zero_hdr = dir / "zero.safetensors";
+      const uint64_t z = 0;
+      std::ofstream out(zero_hdr, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(&z), sizeof(z));
+      out.write("0123456789abcdef", 16);
+      expect_throw(zero_hdr);
+    }
+
+    // Reject hdr_len == 65 MiB (> kDFlashMaxHeaderBytes) even when file size accommodates it.
+    {
+      const fs::path huge_hdr = dir / "huge_hdr.safetensors";
+      const int fd = ::open(huge_hdr.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+      assert(fd >= 0);
+      const uint64_t big_len = 65ull << 20;
+      assert(::write(fd, &big_len, sizeof(big_len)) == ssize_t(sizeof(big_len)));
+      assert(::ftruncate(fd, off_t(big_len + 64)) == 0);
+      ::close(fd);
+      expect_throw(huge_hdr);
+    }
+
+    // Reject duplicate tensor keys.
+    {
+      const fs::path dup = dir / "dup.safetensors";
+      write_st(dup, R"({"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})",
+               {1, 2, 3, 4});
+      expect_throw(dup);
+    }
+
+    // Reject corrupt JSON via std::runtime_error (recover=true, must not exit).
+    {
+      const fs::path bad = dir / "corrupt.safetensors";
+      write_st(bad, "{not valid json", {1, 2, 3, 4});
+      expect_throw(bad);
+    }
+
+    // Reject tensor rank > 16.
+    {
+      const fs::path deep = dir / "rank17.safetensors";
+      write_st(deep, R"({"w":{"dtype":"BF16","shape":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"data_offsets":[0,2]}})",
+               {1, 2});
+      expect_throw(deep);
+    }
+
+    // Reject > 4096 tensor entries.
+    {
+      const fs::path many = dir / "many.safetensors";
+      std::string json = "{";
+      for (int i = 0; i < 4097; ++i) {
+        if (i > 0) json += ",";
+        json += "\"t" + std::to_string(i) + "\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}";
+      }
+      json += "}";
+      write_st(many, json, {1, 2});
+      expect_throw(many);
+    }
+
+    // Accept valid safetensors file AND HF-style symlink to it.
+    {
+      const fs::path blobs = dir / "blobs";
+      fs::create_directories(blobs);
+      const fs::path blob = blobs / "abc123";
+      write_st(blob, R"({"__metadata__":{"format":"pt"},"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})",
+               {0x11, 0x22, 0x33, 0x44});
+      const fs::path link = dir / "model.safetensors";
+      fs::create_symlink(blob, link);
+      const auto parsed = OpenAndParseDFlash2Safetensors(link.string());
+      assert(parsed.data_bytes == 4);
+      assert(parsed.entries.size() == 1);
+      const auto it = parsed.entries.find("w");
+      assert(it != parsed.entries.end());
+      assert(it->second.dtype == "BF16" && it->second.shape == std::vector<int64_t>{2});
+      assert(it->second.begin == 0 && it->second.end == 4);
+      assert(parsed.Payload()[0] == 0x11 && parsed.Payload()[3] == 0x44);
+    }
+
+    fs::remove_all(dir);
+  }
+
   std::printf("qwen4_dflash2_test: OK\n");
   return 0;
 }

@@ -2,6 +2,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 #include <random>
@@ -46,6 +47,10 @@ int main() {
   // The file read of serve --draft-blocks: a regular file of at most 64 KiB.
   {
     namespace fs = std::filesystem;
+    struct AlarmGuard {
+      explicit AlarmGuard(unsigned sec) { ::alarm(sec); }
+      ~AlarmGuard() { ::alarm(0); }
+    } guard(5);
     const fs::path dir = fs::temp_directory_path() / ("draft_policy_test." + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
@@ -67,6 +72,37 @@ int main() {
     assert(fault(write("big.txt", "1" + std::string(64 * 1024, ' '))) == "draft-blocks file is larger than 64 KiB");
     assert(crucible::ReadServeDraftBlocks(write("edge.txt", "1" + std::string(64 * 1024 - 1, ' ')), 1940) ==
            std::vector<int>({1}));
+    // RSC-06: ReadServeDraftBlocks rejects symlinks and FIFOs without blocking.
+    const fs::path sym = dir / "head_link.txt";
+    fs::create_symlink(dir / "head.txt", sym);
+    assert(fault(sym.string()) == "draft-blocks file must be a regular file");
+    const fs::path fifo = dir / "head_fifo.txt";
+    assert(::mkfifo(fifo.c_str(), 0600) == 0);
+    assert(fault(fifo.string()) == "draft-blocks file must be a regular file");
+
+    // RSC-06: LoadLookupTokenClasses follows HF-style symlinks and skips FIFOs without hanging.
+    const fs::path blobs = dir / "blobs";
+    fs::create_directories(blobs);
+    { std::ofstream(blobs / "vocab_blob.json", std::ios::binary) << R"({"\n": 1, " ": 2, "hello": 3})"; }
+    const fs::path ckpt_sym = dir / "ckpt_sym";
+    fs::create_directories(ckpt_sym);
+    fs::create_symlink(blobs / "vocab_blob.json", ckpt_sym / "vocab.json");
+    const auto sym_cls = crucible::LoadLookupTokenClasses(ckpt_sym.string(), 8);
+    assert(!sym_cls.Empty() && sym_cls.IsLineBreak(1) && sym_cls.IsBlank(1) && !sym_cls.IsLineBreak(2) &&
+           sym_cls.IsBlank(2) && !sym_cls.IsBlank(3));
+
+    const fs::path ckpt_fifo = dir / "ckpt_fifo";
+    fs::create_directories(ckpt_fifo);
+    assert(::mkfifo((ckpt_fifo / "vocab.json").c_str(), 0600) == 0);
+    { std::ofstream(ckpt_fifo / "tokenizer.json", std::ios::binary) << R"({"model": {"vocab": {"\n": 4, "world": 5}}})"; }
+    const auto fifo_cls = crucible::LoadLookupTokenClasses(ckpt_fifo.string(), 8);
+    assert(!fifo_cls.Empty() && fifo_cls.IsLineBreak(4) && !fifo_cls.IsBlank(5));
+
+    const fs::path ckpt_fifo_only = dir / "ckpt_fifo_only";
+    fs::create_directories(ckpt_fifo_only);
+    assert(::mkfifo((ckpt_fifo_only / "vocab.json").c_str(), 0600) == 0);
+    assert(crucible::LoadLookupTokenClasses(ckpt_fifo_only.string(), 8).Empty());
+
     fs::remove_all(dir);
   }
   // The startup line gives the head size and the built-in head size.

@@ -342,9 +342,10 @@ void TestPrefixSharingAndTenantIsolation() {
 void TestThermalSafeSsdSpillAndReload() {
   namespace fs = std::filesystem;
   const fs::path tmp_dir = fs::temp_directory_path() / ("qwen4_kv_spill_test_" + std::to_string(::getpid()));
+  const fs::path state_dir = tmp_dir / "state";
   fs::remove_all(tmp_dir);
-  fs::create_directories(tmp_dir);
-  ::chmod(tmp_dir.c_str(), 0700);
+  fs::create_directories(state_dir);
+  ::chmod(state_dir.c_str(), 0700);
 
   constexpr size_t kPageBytes = 64 * 128;
   constexpr size_t kGdnBytes = 256;
@@ -359,7 +360,7 @@ void TestThermalSafeSsdSpillAndReload() {
   opts.page_budget_bytes = kPageBytes;
   opts.recurrent_checkpoint_bytes = kGdnBytes;
   opts.cache_budget_bytes = 16 * kGdnBytes;
-  opts.state_dir = tmp_dir.string();
+  opts.state_dir = state_dir.string();
   opts.state_disk_gib = 1;
   opts.state_disk_write_gib_per_day = -1;
   opts.state_disk_max_temp_c = 75;
@@ -372,7 +373,7 @@ void TestThermalSafeSsdSpillAndReload() {
     auto& thermal = ctrl.ThermalReaderForTest();
     fs::create_directories(tmp_dir / "proc/self");
     std::ofstream(tmp_dir / "proc/self/mountinfo") << "1 0 0:42 / / rw - nfs4 server:/state rw\n";
-    thermal.Configure(tmp_dir, tmp_dir / "sys", tmp_dir / "proc");
+    thermal.Configure(state_dir, tmp_dir / "sys", tmp_dir / "proc");
     thermal.StartSampler();
     CHECK(!thermal.SamplerRunningForTest());
     CHECK(ctrl.KvPoolStatusJson().find(R"("spill":{"enabled":true,"state":"idle","nvme_temp_c":40.0)") != std::string::npos);
