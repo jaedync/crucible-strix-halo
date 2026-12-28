@@ -23,6 +23,7 @@ mod native_close;
 mod pd;
 mod requests;
 mod sec_framing_ratelimit;
+mod sec_json_body_limit;
 mod second_thought;
 mod thinking_loop_guard;
 mod tool_loop_guard;

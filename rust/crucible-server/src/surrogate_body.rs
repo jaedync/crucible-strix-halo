@@ -3,7 +3,7 @@
 //! (ED A0 80), a UTF-16 or UTF-32 body a lone code unit, and any body a "\ud800" escape. Each one stays in Python's str.
 //! Here each one becomes its stand-in in a block that no other character of the body uses, and that block becomes the
 //! active block of the thread.
-use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
+use crucible_chat::pyjson::{self, Duplicates, LoadLimits, LoadOptions};
 use crucible_chat::surrogates;
 use crucible_chat::Value;
 use std::collections::BTreeSet;
@@ -98,37 +98,60 @@ fn decode(b: &[u8], base: u32) -> Option<Decoded> {
     Some(out)
 }
 
+/// Why [parse_with_limits] refused a request body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    InvalidJson,
+    TooManyNodes,
+}
+
 /// json.loads of a body that can hold a lone surrogate (options as api::parse_body gives them). With one, the block of
 /// its stand-ins becomes the active block of this thread. None: Python refuses the body too, or every candidate block
 /// holds a character of the body (then the body is refused, a documented gap: Python reads it).
 pub fn parse(raw: &[u8], options: LoadOptions) -> Option<Value> {
-    let mut base = surrogates::candidates().next()?;
+    parse_with_limits(raw, options, LoadLimits::UNLIMITED).ok()
+}
+
+/// Same as [parse], enforcing [LoadLimits] and distinguishing node/memory rejections from invalid JSON.
+pub fn parse_with_limits(raw: &[u8], options: LoadOptions, limits: LoadLimits) -> Result<Value, ParseError> {
+    let mut base = surrogates::candidates().next().ok_or(ParseError::InvalidJson)?;
     // The used blocks do not depend on base, so a second pass with a free block is the last.
     for pass in 0..2 {
-        let decoded = decode(raw, base)?;
-        let (value, report) = match pyjson::loads_lone(&decoded.text, options, base) {
+        let decoded = decode(raw, base).ok_or(ParseError::InvalidJson)?;
+        let (value, report) = match pyjson::loads_lone_with_limits(&decoded.text, options, limits, base) {
             Ok((value, report)) => (Some(value), report),
-            Err(_) if pass == 0 && options.duplicates == Duplicates::Refuse => {
+            Err(error) if error.is_too_many_nodes() => return Err(ParseError::TooManyNodes),
+            Err(error)
+                if pass == 0 && options.duplicates == Duplicates::Refuse && error.is_duplicate_field() =>
+            {
                 // A stand-in can temporarily duplicate a real key. Probe only for occupied blocks.
                 // Never return the probe's value: the retry must still refuse real duplicates.
                 let probe = LoadOptions { duplicates: Duplicates::LastWins, ..options };
-                let (_, report) = pyjson::loads_lone(&decoded.text, probe, base).ok()?;
+                let (_, report) = pyjson::loads_lone_with_limits(&decoded.text, probe, limits, base).map_err(
+                    |probe_err| {
+                        if probe_err.is_too_many_nodes() {
+                            ParseError::TooManyNodes
+                        } else {
+                            ParseError::InvalidJson
+                        }
+                    },
+                )?;
                 (None, report)
             }
-            Err(_) => return None,
+            Err(_) => return Err(ParseError::InvalidJson),
         };
         if !decoded.lone && !report.lone {
-            return value;
+            return value.ok_or(ParseError::InvalidJson);
         }
         let used: BTreeSet<u32> = decoded.blocks.union(&report.blocks).copied().collect();
         if !used.contains(&base) {
-            let value = value?;
+            let value = value.ok_or(ParseError::InvalidJson)?;
             surrogates::set(Some(base));
-            return Some(value);
+            return Ok(value);
         }
-        base = surrogates::candidates().find(|b| !used.contains(b))?;
+        base = surrogates::candidates().find(|b| !used.contains(b)).ok_or(ParseError::InvalidJson)?;
     }
-    None
+    Err(ParseError::InvalidJson)
 }
 
 #[cfg(test)]
@@ -288,5 +311,27 @@ mod tests {
         let error = validate_request(&body, "completion", &ValidateOptions::new("crucible")).expect_err("refused");
         assert_eq!(error.message, "Each stop sequence must contain valid UTF-8 text.");
         assert_eq!(error.param.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn lone_surrogate_body_enforces_node_limit_without_probing() {
+        let _scope = Scope::request();
+        let options = crucible_chat::pyjson::LoadOptions {
+            duplicates: crucible_chat::pyjson::Duplicates::Refuse,
+            finite_only: true,
+            replace_surrogates: false,
+        };
+        let raw = br#"{"\ud800": [1, 2, 3, 4, 5]}"#;
+        let err = super::parse_with_limits(raw, options, crucible_chat::pyjson::LoadLimits::nodes(5)).unwrap_err();
+        assert_eq!(err, super::ParseError::TooManyNodes);
+        assert_eq!(surrogates::active(), None, "rejected body must not leave an active surrogate block");
+
+        // UTF-16LE body with lone surrogate also hits TooManyNodes cleanly.
+        let utf16: Vec<u8> = [0x5Bu16, 0x22, 0xD800, 0x22, 0x2C, 0x31, 0x2C, 0x32, 0x5D]
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let err = super::parse_with_limits(&utf16, options, crucible_chat::pyjson::LoadLimits::nodes(3)).unwrap_err();
+        assert_eq!(err, super::ParseError::TooManyNodes);
     }
 }

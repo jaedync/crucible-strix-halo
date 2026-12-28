@@ -6,8 +6,9 @@ mod validate;
 pub(crate) use self::validate::validate_with_recipe;
 use crate::error::ApiError;
 use crate::request::{OutputSampling, Request, MTP_WINDOW};
-use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
+use crucible_chat::pyjson::{self, Duplicates, LoadLimits, LoadOptions};
 use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 
 pub const STOP_IDS: [i64; 2] = [248046, 248044];
 pub const MAX_MTP_WINDOW: i64 = 262144;
@@ -306,25 +307,47 @@ pub fn tainted_text(s: &str) -> bool {
     crucible_chat::surrogates::has_surrogate(s)
 }
 
-/// The request body: json.loads with duplicate keys refused and no NaN or Infinity. A body that can hold a lone
-/// surrogate takes the slower path of surrogate_body.rs.
+/// Maximum JSON nodes (values plus object keys) permitted in an HTTP request body.
+pub const MAX_REQUEST_JSON_NODES: usize = 500_000;
+/// Maximum estimated structural heap bytes permitted while parsing an HTTP request body.
+pub const MAX_REQUEST_JSON_STRUCTURAL_BYTES: usize = 48 * 1024 * 1024;
+/// Resource limits enforced on untrusted HTTP JSON request bodies.
+pub const REQUEST_JSON_LIMITS: LoadLimits =
+    LoadLimits::bounded(MAX_REQUEST_JSON_NODES, MAX_REQUEST_JSON_STRUCTURAL_BYTES);
+
+/// The request body: json.loads with duplicate keys refused, finite numbers only, and node/memory limits enforced.
+/// A body that can hold a lone surrogate takes the slower path of surrogate_body.rs.
 pub fn parse_body(raw: &[u8]) -> Result<Value, ApiError> {
     let bad = || ApiError::new("The request body must contain valid UTF-8 JSON.");
+    let too_many_nodes = || {
+        ApiError::new("The JSON request body exceeds the maximum node limit.").with_code("json_node_limit")
+    };
     let options = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
     match decode_json_bytes(raw) {
         Some(text) if !crucible_chat::surrogates::may_hold_escape(&text) => {
-            pyjson::loads_with(&text, options).map_err(|_| bad())
+            pyjson::loads_with_limits(&text, options, REQUEST_JSON_LIMITS).map_err(|error| {
+                if error.is_too_many_nodes() {
+                    too_many_nodes()
+                } else {
+                    bad()
+                }
+            })
         }
-        _ => crate::surrogate_body::parse(raw, options).ok_or_else(bad),
+        _ => crate::surrogate_body::parse_with_limits(raw, options, REQUEST_JSON_LIMITS).map_err(|error| {
+            match error {
+                crate::surrogate_body::ParseError::TooManyNodes => too_many_nodes(),
+                crate::surrogate_body::ParseError::InvalidJson => bad(),
+            }
+        }),
     }
 }
 
-/// json.detect_encoding and the decode of json.loads(bytes).
-fn decode_json_bytes(b: &[u8]) -> Option<String> {
+/// json.detect_encoding and the decode of json.loads(bytes). Borrows plain UTF-8 without copying.
+fn decode_json_bytes(b: &[u8]) -> Option<Cow<'_, str>> {
     if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8(b[3..].to_vec()).ok();
+        return std::str::from_utf8(&b[3..]).ok().map(Cow::Borrowed);
     }
-    let utf16 = |data: &[u8], le: bool| -> Option<String> {
+    let utf16 = |data: &[u8], le: bool| -> Option<Cow<'_, str>> {
         if !data.len().is_multiple_of(2) {
             return None;
         }
@@ -332,9 +355,9 @@ fn decode_json_bytes(b: &[u8]) -> Option<String> {
             .chunks(2)
             .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
             .collect();
-        String::from_utf16(&units).ok()
+        String::from_utf16(&units).ok().map(Cow::Owned)
     };
-    let utf32 = |data: &[u8], le: bool| -> Option<String> {
+    let utf32 = |data: &[u8], le: bool| -> Option<Cow<'_, str>> {
         if !data.len().is_multiple_of(4) {
             return None;
         }
@@ -347,7 +370,8 @@ fn decode_json_bytes(b: &[u8]) -> Option<String> {
                 };
                 char::from_u32(n)
             })
-            .collect()
+            .collect::<Option<String>>()
+            .map(Cow::Owned)
     };
     if b.starts_with(&[0xFF, 0xFE, 0, 0]) || b.starts_with(&[0, 0, 0xFE, 0xFF]) {
         return utf32(&b[4..], b[0] == 0xFF);
@@ -370,7 +394,7 @@ fn decode_json_bytes(b: &[u8]) -> Option<String> {
             return utf16(b, true);
         }
     }
-    String::from_utf8(b.to_vec()).ok()
+    std::str::from_utf8(b).ok().map(Cow::Borrowed)
 }
 
 pub fn integer(value: Option<&Value>, field: &str, low: i64, high: i64) -> Result<i64, ApiError> {

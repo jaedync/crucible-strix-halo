@@ -608,6 +608,7 @@ impl<'s> Handler<'s> {
         if headers.content_type() != "application/json" {
             return Err(ApiError::status("Use Content-Type: application/json.", 415).into());
         }
+        let _body_permit = self.service.reserve_body_bytes(length)?;
         let raw = self.wire.conn.read_body(length as usize)?;
         self.body_read = true;
         self.request_read();
