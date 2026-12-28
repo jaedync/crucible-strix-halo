@@ -19,10 +19,8 @@ namespace crucible::inkling2 {
 
 struct Inkling2DeviceWorkspace;
 
-inline constexpr int kDFlashRtMaxBlock = 8;       // == kDFlashLinRows in gpu_dflash_kernels.h
 inline constexpr int kDFlashRtMaxHidden = 2304;   // == kDFlashMaxHidden
 inline constexpr int kDFlashRtMaxRank = 256;      // lattice: one thread per rank entry
-inline constexpr int kDFlashRtTopKChunks = 32;    // == kDFlashTopKChunks
 
 // Shapes that the gfx1151 kernels accept (vector loads, per-thread register arrays, one wave per head).
 inline constexpr bool DFlashKernelShapesSupported(const Inkling2DFlashGeometry& g) noexcept {
@@ -71,7 +69,7 @@ inline std::unique_ptr<Inkling2DFlashDeviceWeights> UploadDFlashWeights(const In
     if (src[i]->size() != size_t(DFlashElems(manifest[i].shape))) {
       throw std::invalid_argument("inkling2 dflash: host tensor size mismatch on " + manifest[i].name);
     }
-    total += Align256(src[i]->size() * sizeof(uint16_t));
+    total = CheckedAddBytes(total, Align256(CheckedMulBytes(src[i]->size(), sizeof(uint16_t))));
   }
   auto w = std::make_unique<Inkling2DFlashDeviceWeights>();
   w->geom = g;
@@ -122,12 +120,11 @@ struct Inkling2DFlashDeviceState {
 
   explicit Inkling2DFlashDeviceState(const Inkling2DFlashGeometry& g) : geom(g) {
     if (!DFlashKernelShapesSupported(g)) throw std::invalid_argument("inkling2 dflash: geometry unsupported");
-    const size_t kv_bytes = size_t(g.layers) * size_t(g.sliding_window) * size_t(g.KvDim()) * sizeof(uint16_t);
-    const size_t pending_bytes = size_t(kPendingCap) * size_t(g.FeatureWidth()) * sizeof(float);
-    arena = DeviceArena(2 * Align256(kv_bytes) + Align256(pending_bytes));
-    k = reinterpret_cast<uint16_t*>(arena.AllocBytes(kv_bytes));
-    v = reinterpret_cast<uint16_t*>(arena.AllocBytes(kv_bytes));
-    pending_taps = reinterpret_cast<float*>(arena.AllocBytes(pending_bytes));
+    const DFlashDeviceStatePlan plan = PlanDFlashDeviceStateBytes(g, kPendingCap);
+    arena = DeviceArena(plan.total_bytes);
+    k = reinterpret_cast<uint16_t*>(arena.AllocBytes(plan.kv_bytes));
+    v = reinterpret_cast<uint16_t*>(arena.AllocBytes(plan.kv_bytes));
+    pending_taps = reinterpret_cast<float*>(arena.AllocBytes(plan.pending_bytes));
     HIP_OK(hipMemset(arena.base, 0, arena.capacity));
   }
   uint16_t* KRing(int layer) const noexcept { return k + size_t(layer) * size_t(geom.sliding_window) * geom.KvDim(); }
@@ -176,35 +173,17 @@ struct Inkling2DFlashDeviceWorkspace {
   explicit Inkling2DFlashDeviceWorkspace(const Inkling2DFlashGeometry& g, int commit_rows = 256, int batch = 1)
       : geom(g) {
     if (!DFlashKernelShapesSupported(g)) throw std::invalid_argument("inkling2 dflash: geometry unsupported");
-    if (commit_rows < 1) throw std::invalid_argument("inkling2 dflash: commit_rows must be positive");
-    if (batch < 1 || batch > kDFlashMaxSlotBatch) throw std::invalid_argument("inkling2 dflash: invalid batch size");
+    const DFlashWorkspacePlan plan = PlanDFlashWorkspaceBytes(g, commit_rows, batch);
     max_commit_rows = commit_rows;
     max_batch = batch;
     // The EXL3 head stores complete 128-column tiles, including the padded tail.
-    logits_stride_cap = CheckedIntSize(CheckedAlignUp(size_t(g.vocab), 128));
-    const size_t B = size_t(batch);
-    const size_t Bk = size_t(g.block_size) * B, P = size_t(g.Proposals()) * B, D = size_t(g.hidden),
-                 K = size_t(g.selector_top_k);
-    const size_t C = size_t(commit_rows);
-    const size_t batch_commit = size_t(kDFlashRtMaxBlock * kDFlashMaxSlotBatch);
-    const std::vector<size_t> f32 = {
-        batch_commit * size_t(g.FeatureWidth()), C * D, C * D, C * g.KvDim(), C * g.KvDim(),  // ctx
-        Bk * D, Bk * D, Bk * D, Bk * D, Bk * g.ConvProjOut(), Bk * g.ConvProjOut(),           // res h y m cp mp
-        Bk * g.QDim(), Bk * g.KvDim(), Bk * g.KvDim(), Bk * g.QDim(),                         // q kb vb att
-        Bk * g.intermediate, Bk * g.intermediate, P * D,                                      // gate up hid
-        P * size_t(logits_stride_cap), P * kDFlashRtTopKChunks * K,                           // logits tmp_vals
-        P * K, P * g.selector_rank, P * K * K, P * K};                                        // unary hproj lattice q
-    const std::vector<size_t> i32 = {Bk, P * kDFlashRtTopKChunks * K, P * K, P, P,
-                                     batch_commit, batch_commit, batch_commit};
-    size_t total = 0;
-    for (size_t n : f32) total += Align256(n * sizeof(float) + 16);
-    for (size_t n : i32) total += Align256(n * sizeof(int) + 16);
-    arena = DeviceArena(total);
+    logits_stride_cap = plan.logits_stride_cap;
+    arena = DeviceArena(plan.total_bytes);
     HIP_OK(hipMemset(arena.base, 0, arena.capacity));
     size_t fi = 0;
-    auto F = [&]() { return reinterpret_cast<float*>(arena.AllocBytes(f32[fi++] * sizeof(float) + 16)); };
+    auto F = [&]() { return reinterpret_cast<float*>(arena.AllocBytes(plan.f32_bytes[fi++])); };
     size_t ii = 0;
-    auto I = [&]() { return reinterpret_cast<int*>(arena.AllocBytes(i32[ii++] * sizeof(int) + 16)); };
+    auto I = [&]() { return reinterpret_cast<int*>(arena.AllocBytes(plan.i32_bytes[ii++])); };
     ctx_taps = F(); ctx_proj = F(); ctx_hidden = F(); ctx_k = F(); ctx_v = F();
     res = F(); h = F(); y = F(); m = F(); cp = F(); mp = F();
     q = F(); kb = F(); vb = F(); att = F();

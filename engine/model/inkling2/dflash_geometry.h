@@ -10,6 +10,8 @@
 #pragma once
 
 #include "../../exl3/safetensors.h"
+#include "arena_plan.h"
+#include "family.h"
 #include "geometry.h"
 #include "../../runtime/dflash_tree.h"
 
@@ -17,10 +19,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -37,6 +37,8 @@ inline constexpr int kDFlashMaxTaps = 8;
 inline constexpr int kDFlashMaxBlock = dflash::kBlockRows;
 inline constexpr int kDFlashMaxSlotBatch = 8;
 inline constexpr int kDFlashMaxTopK = 32;
+inline constexpr int kDFlashRtMaxBlock = 8;     // == kDFlashLinRows in gpu_dflash_kernels.h
+inline constexpr int kDFlashRtTopKChunks = 32;  // == kDFlashTopKChunks
 
 struct Inkling2DFlashGeometry {
   int hidden = 0;
@@ -93,7 +95,12 @@ struct Inkling2DFlashGeometry {
         !(final_logit_softcap > 0.0f && final_logit_softcap < kInf)) {
       return false;
     }
-    return max_context > 0;
+    constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+    if (int64_t(q_heads) * int64_t(head_dim) > kMaxInt) return false;
+    if (int64_t(kv_heads) * int64_t(head_dim) > kMaxInt) return false;
+    if (int64_t(num_taps) * int64_t(hidden) > kMaxInt) return false;
+    if (int64_t(2) * int64_t(conv_taps) * int64_t(hidden / conv_group_size) > kMaxInt) return false;
+    return max_context > 0 && sliding_window <= max_context;
   }
   constexpr bool operator==(const Inkling2DFlashGeometry&) const = default;
 };
@@ -185,7 +192,96 @@ inline constexpr int DFlashFinalNormTap(const Inkling2DFlashGeometry& d) noexcep
 // Fixed BF16 sliding-window K+V ring bytes per stream across all draft layers (40 MiB for Inkling 2 Mini).
 inline constexpr uint64_t DFlashRingKvBytes(const Inkling2DFlashGeometry& d) noexcept {
   if (!d.IsValid()) return 0;
-  return uint64_t(d.layers) * uint64_t(d.sliding_window) * 2ULL * uint64_t(d.KvDim()) * 2ULL;
+  const auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+    if (a == 0 || b == 0) return 0;
+    if (a > std::numeric_limits<uint64_t>::max() / b) return std::numeric_limits<uint64_t>::max();
+    return a * b;
+  };
+  const uint64_t per_tok = sat_mul(sat_mul(2ULL, uint64_t(d.KvDim())), 2ULL);
+  return sat_mul(sat_mul(uint64_t(d.layers), uint64_t(d.sliding_window)), per_tok);
+}
+
+struct DFlashDeviceStatePlan {
+  size_t kv_bytes = 0;
+  size_t pending_bytes = 0;
+  size_t total_bytes = 0;
+};
+
+inline DFlashDeviceStatePlan PlanDFlashDeviceStateBytes(const Inkling2DFlashGeometry& g, int pending_cap = 256) {
+  if (!g.IsValid()) throw std::invalid_argument("inkling2 dflash: invalid geometry");
+  if (pending_cap < 1) throw std::invalid_argument("inkling2 dflash: pending_cap must be positive");
+  const size_t kv_bytes = CheckedMul4(size_t(g.layers), size_t(g.sliding_window), size_t(g.KvDim()), sizeof(uint16_t));
+  const size_t pending_bytes = CheckedMul3(size_t(pending_cap), size_t(g.FeatureWidth()), sizeof(float));
+  const size_t total = CheckedAddBytes(CheckedMulBytes(2, Align256(kv_bytes)), Align256(pending_bytes));
+  return {kv_bytes, pending_bytes, total};
+}
+
+struct DFlashWorkspacePlan {
+  int logits_stride_cap = 0;
+  std::array<size_t, 24> f32_bytes{};
+  std::array<size_t, 8> i32_bytes{};
+  size_t total_bytes = 0;
+};
+
+inline DFlashWorkspacePlan PlanDFlashWorkspaceBytes(const Inkling2DFlashGeometry& g, int commit_rows = 256,
+                                                    int batch = 1) {
+  if (!g.IsValid()) throw std::invalid_argument("inkling2 dflash: invalid geometry");
+  if (commit_rows < 1) throw std::invalid_argument("inkling2 dflash: commit_rows must be positive");
+  if (batch < 1 || batch > kDFlashMaxSlotBatch) throw std::invalid_argument("inkling2 dflash: invalid batch size");
+  DFlashWorkspacePlan plan;
+  plan.logits_stride_cap = CheckedIntSize(CheckedAlignUp(size_t(g.vocab), 128));
+  const size_t B = size_t(batch);
+  const size_t Bk = CheckedMulBytes(size_t(g.block_size), B);
+  const size_t P = CheckedMulBytes(size_t(g.Proposals()), B);
+  const size_t D = size_t(g.hidden);
+  const size_t K = size_t(g.selector_top_k);
+  const size_t C = size_t(commit_rows);
+  const size_t batch_commit = CheckedMulBytes(size_t(kDFlashRtMaxBlock), size_t(kDFlashMaxSlotBatch));
+  const std::array<size_t, 24> f32 = {
+      CheckedMulBytes(batch_commit, size_t(g.FeatureWidth())),
+      CheckedMulBytes(C, D),
+      CheckedMulBytes(C, D),
+      CheckedMulBytes(C, size_t(g.KvDim())),
+      CheckedMulBytes(C, size_t(g.KvDim())),
+      CheckedMulBytes(Bk, D),
+      CheckedMulBytes(Bk, D),
+      CheckedMulBytes(Bk, D),
+      CheckedMulBytes(Bk, D),
+      CheckedMulBytes(Bk, size_t(g.ConvProjOut())),
+      CheckedMulBytes(Bk, size_t(g.ConvProjOut())),
+      CheckedMulBytes(Bk, size_t(g.QDim())),
+      CheckedMulBytes(Bk, size_t(g.KvDim())),
+      CheckedMulBytes(Bk, size_t(g.KvDim())),
+      CheckedMulBytes(Bk, size_t(g.QDim())),
+      CheckedMulBytes(Bk, size_t(g.intermediate)),
+      CheckedMulBytes(Bk, size_t(g.intermediate)),
+      CheckedMulBytes(P, D),
+      CheckedMulBytes(P, size_t(plan.logits_stride_cap)),
+      CheckedMul3(P, size_t(kDFlashRtTopKChunks), K),
+      CheckedMulBytes(P, K),
+      CheckedMulBytes(P, size_t(g.selector_rank)),
+      CheckedMul3(P, K, K),
+      CheckedMulBytes(P, K),
+  };
+  const std::array<size_t, 8> i32 = {
+      Bk,
+      CheckedMul3(P, size_t(kDFlashRtTopKChunks), K),
+      CheckedMulBytes(P, K),
+      P,
+      P,
+      batch_commit,
+      batch_commit,
+      batch_commit,
+  };
+  for (size_t idx = 0; idx < f32.size(); ++idx) {
+    plan.f32_bytes[idx] = CheckedAddBytes(CheckedMulBytes(f32[idx], sizeof(float)), 16);
+    plan.total_bytes = CheckedAddBytes(plan.total_bytes, Align256(plan.f32_bytes[idx]));
+  }
+  for (size_t idx = 0; idx < i32.size(); ++idx) {
+    plan.i32_bytes[idx] = CheckedAddBytes(CheckedMulBytes(i32[idx], sizeof(int)), 16);
+    plan.total_bytes = CheckedAddBytes(plan.total_bytes, Align256(plan.i32_bytes[idx]));
+  }
+  return plan;
 }
 
 // ---- Host + device numeric helpers ----------------------------------------------------------------
@@ -371,19 +467,7 @@ inline Inkling2DFlashGeometry ParseDFlashConfigText(const std::string& text, con
 }
 
 inline Inkling2DFlashGeometry ParseDFlashConfigJson(const std::string& path, const Inkling2Geometry& target) {
-  constexpr size_t kMaxConfigBytes = 1ULL << 20;
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("inkling2 dflash: cannot open " + path);
-  std::string text;
-  char buf[4096];
-  while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
-    const size_t got = static_cast<size_t>(f.gcount());
-    if (text.size() + got > kMaxConfigBytes) {
-      throw std::runtime_error("inkling2 dflash: config.json exceeds 1 MiB limit: " + path);
-    }
-    text.append(buf, got);
-  }
-  return ParseDFlashConfigText(text, target, path);
+  return ParseDFlashConfigText(ReadConfigFileBounded(path), target, path);
 }
 
 }  // namespace crucible::inkling2

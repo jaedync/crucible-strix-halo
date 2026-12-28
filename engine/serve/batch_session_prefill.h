@@ -130,6 +130,10 @@ std::vector<BatchEvent> BatchSession<E>::PrefillOnDevice(uint64_t id, PrefillBet
   // A final chunk samples before the speculative hook: MTP pairing reuses the logits buffer, and serial
   // RunPrompt also reads the prompt logits before it pairs the MTP rows.
   if (final && output.empty()) throw std::runtime_error("engine returned no prompt prediction");
+  // x4-tail with paged KV: the page boundary inside the launch gets its checkpoint from the engine's cut buffer, before
+  // any other pass of the engine and before the first token can end the request. A launch that gave no prediction (above)
+  // changes no page and no checkpoint.
+  if (launch.paged_cut) SavePagedCut(state, launch);
   if (!final) {
     if (state.spec) spec_.chunk(id, state.cursor, rows, bulk);
     AdvancePrompt(state, rows, !NumericsExact());
@@ -155,16 +159,31 @@ void BatchSession<E>::CopyFromPeers(Request& state) {
 // The disk reads and the join of a launch, right before it runs.
 template <class E>
 void BatchSession<E>::PrepareLaunch(const Request& state, LaunchPlan& launch) {
-  // The PLE rows of the next two chunks start their disk reads now (CRUCIBLE_PLE_HOST).
+  // The PLE rows of the next two launches start their disk reads now (CRUCIBLE_PLE_HOST).
   if constexpr (requires { engine_.HintPle(state.options.ids, 0, 0); }) {
     const size_t next = state.cursor + launch.rows;
-    if (launch.bulk) engine_.HintPle(state.options.ids, next, next + 2 * size_t(launch.step));
+    const size_t ahead = PrefillHintRows(launch.step, EngineLaunchRows(engine_), launch.merged);
+    if (launch.bulk) engine_.HintPle(state.options.ids, next, next + ahead);
   }
   if (!launch.joined) return;
   JoinedLaunch& joined = *launch.joined;
   if (joined.cut) {
     joined.spec.copies = cache_.cut_prepare(joined.cut, joined.cut_window);
     if (joined.spec.copies.empty()) throw std::logic_error("a prefill cut needs device copies");
+  }
+  // x4-tail with paged KV: the copies of the page cut go to the engine's cut buffer (PlanPagedCut). Here and not in
+  // the plan: an encoder slice can run in place of the launch, and the buffer serves the launch that runs next.
+  // Without copies the launch runs whole and the boundary gets no checkpoint: a later prompt computes more rows, and
+  // this one is right.
+  if (launch.paged_cut) {
+    if constexpr (requires { engine_.PagedCutCopies(size_t{0}); })
+      joined.spec.copies = engine_.PagedCutCopies(launch.paged_cut);
+    if (joined.spec.copies.empty()) {
+      joined.spec.cut = 0;
+      joined.spec.pre = false;
+      joined.spec.start = 0;
+      launch.paged_cut = 0;
+    }
   }
   if constexpr (requires { engine_.SetPrefillJoin(PrefillJoinSpec{}); }) engine_.SetPrefillJoin(joined.spec);
 }
@@ -235,6 +254,14 @@ void BatchSession<E>::KeepPagedPrompt(const Request& state, bool checkpoint) {
   kv_pool_->CanonicalizeCompleted(state.slot, state.cursor);
   if (checkpoint && state.cursor > 0 && state.cursor % kKvPageTokens == 0)
     kv_pool_->SaveRecurrentCheckpointAt(state.slot, state.cursor);
+}
+
+// The checkpoint of the page boundary that the launch passed (PlanPagedCut). The pages up to the launch end need their
+// nodes in the prefix tree first: the checkpoint attaches to the node of its block.
+template <class E>
+void BatchSession<E>::SavePagedCut(const Request& state, const LaunchPlan& launch) {
+  kv_pool_->CanonicalizeCompleted(state.slot, state.cursor + size_t(launch.rows));
+  kv_pool_->SaveRecurrentCheckpointAt(state.slot, launch.paged_cut, /*from_cut=*/true);
 }
 
 // The save points at the end of a chunk that is not the prompt's last.

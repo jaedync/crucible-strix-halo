@@ -5,28 +5,56 @@
 #include "../../exl3/safetensors.h"
 #include "geometry.h"
 
+#include <cerrno>
 #include <cmath>
-#include <fstream>
+#include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace crucible::muse_glimmer {
 
 inline std::string ReadConfigFileBounded(const std::string& path) {
   constexpr size_t kMaxConfigBytes = 1ULL << 20;
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("muse_glimmer: cannot open " + path);
-  std::string text;
-  char buf[4096];
-  while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
-    const size_t got = static_cast<size_t>(f.gcount());
-    if (text.size() + got > kMaxConfigBytes) {
-      throw std::runtime_error("muse_glimmer: config.json exceeds 1 MiB limit: " + path);
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
     }
-    text.append(buf, got);
+  };
+  // Omit O_NOFOLLOW so Hugging Face snapshot symlinks to ../../blobs/<sha256> remain valid.
+  const FdGuard guard{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+  if (guard.fd < 0) {
+    throw std::runtime_error("muse_glimmer: cannot open " + st::BaseName(path) + ": " + std::strerror(errno));
+  }
+  struct stat sb{};
+  if (::fstat(guard.fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+    throw std::runtime_error("muse_glimmer: config file is not a regular file: " + st::BaseName(path));
+  }
+  if (sb.st_size > 0 && uint64_t(sb.st_size) > kMaxConfigBytes) {
+    throw std::runtime_error("muse_glimmer: config.json exceeds 1 MiB limit: " + st::BaseName(path));
+  }
+  std::string text;
+  if (sb.st_size > 0) text.reserve(size_t(sb.st_size));
+  char buf[4096];
+  while (true) {
+    const size_t avail = kMaxConfigBytes - text.size();
+    const size_t want = avail < sizeof(buf) ? avail + 1 : sizeof(buf);
+    const ssize_t got = ::read(guard.fd, buf, want);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error("muse_glimmer: cannot read " + st::BaseName(path) + ": " + std::strerror(errno));
+    }
+    if (got == 0) break;
+    if (size_t(got) > avail) {
+      throw std::runtime_error("muse_glimmer: config.json exceeds 1 MiB limit: " + st::BaseName(path));
+    }
+    text.append(buf, size_t(got));
   }
   return text;
 }
@@ -51,19 +79,30 @@ inline bool IsMuseGlimmerCheckpoint(const std::string& dir) noexcept {
   try {
     const std::string text = ReadConfigFileBounded(dir + "/config.json");
     st::Scanner s(text, dir + "/config.json", /*recover=*/true);
+    std::set<std::string> seen;
+    bool matched = false;
+    bool saw_model_type = false;
+    bool model_type_ok = false;
     s.Expect('{');
     while (!s.Peek('}')) {
       const std::string key = s.Str();
       s.Expect(':');
-      if (key == "model_type" && s.Peek('"')) {
-        const std::string mt = s.Str();
-        if (mt == "muse_glimmer" || mt == "muse_glimmer_text") return true;
+      if (!seen.insert(key).second) return false;
+      if (key == "model_type") {
+        saw_model_type = true;
+        if (s.Peek('"')) {
+          const std::string mt = s.Str();
+          model_type_ok = (mt == "muse_glimmer" || mt == "muse_glimmer_text");
+          if (model_type_ok) matched = true;
+        } else {
+          s.Skip();
+        }
       } else if (key == "architectures" && s.Peek('[')) {
         s.Expect('[');
         while (!s.Peek(']')) {
           if (s.Peek('"')) {
             const std::string arch = s.Str();
-            if (arch == "MuseGlimmerForConditionalGeneration" || arch == "MuseGlimmerForCausalLM") return true;
+            if (arch == "MuseGlimmerForConditionalGeneration" || arch == "MuseGlimmerForCausalLM") matched = true;
           } else {
             s.Skip();
           }
@@ -75,7 +114,10 @@ inline bool IsMuseGlimmerCheckpoint(const std::string& dir) noexcept {
       }
       s.Separator('}');
     }
-    return false;
+    s.Expect('}');
+    s.Finish();
+    if (saw_model_type && !model_type_ok) return false;
+    return matched;
   } catch (...) {
     return false;
   }
@@ -91,6 +133,8 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
   bool bias_ok = true;
   bool untied_ok = true;
   bool rope_type_ok = true;
+  bool saw_layer_types = false;
+  bool saw_layer_rope_theta = false;
   std::vector<std::string> layer_types;
   std::vector<double> layer_rope_theta;
 
@@ -119,7 +163,13 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
       else if (key == "eos_token_id") {
         if (sc.Peek('[')) {
           const auto arr = sc.IntArray();
-          if (!arr.empty()) g.eos = int(arr[0]);
+          if (arr.empty()) throw std::runtime_error("muse_glimmer: empty eos_token_id array");
+          for (int64_t v : arr) {
+            if (v < int64_t(std::numeric_limits<int>::min()) || v > int64_t(std::numeric_limits<int>::max())) {
+              throw std::runtime_error("muse_glimmer: eos_token_id exceeds 32-bit integer range");
+            }
+          }
+          g.eos = int(arr[0]);
         } else {
           g.eos = ConfigInt32(sc, "eos_token_id");
         }
@@ -129,15 +179,19 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
       else if (key == "qk_scale_factor") g.qk_scale_factor = float(sc.Real());
       else if (key == "output_multiplier") g.output_multiplier = float(sc.Real());
       else if (key == "final_logit_softcapping") g.final_logit_softcap = float(sc.Real());
-      else if (key == "hidden_activation" || key == "hidden_act") act_ok = (sc.Str() == "silu");
+      else if (key == "hidden_activation" || key == "hidden_act") act_ok = act_ok && (sc.Str() == "silu");
       else if (key == "attention_bias") bias_ok = !ConfigBool(sc);
       else if (key == "tie_word_embeddings") untied_ok = !ConfigBool(sc);
       else if (key == "rope_parameters") {
         auto parse_rope_leaf = [&](st::Scanner& rs, bool is_full) {
+          std::set<std::string> leaf_seen;
           rs.Expect('{');
           while (!rs.Peek('}')) {
             const std::string sub = rs.Str();
             rs.Expect(':');
+            if (!leaf_seen.insert(sub).second) {
+              throw std::runtime_error("muse_glimmer: duplicate rope_parameters field " + sub);
+            }
             if (sub == "rope_theta") {
               const double th = rs.Real();
               if (is_full) {
@@ -148,30 +202,37 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
             } else if (sub == "rope_type") {
               if (rs.Str() != "default") rope_type_ok = false;
             } else {
-              rs.Skip();
+              throw std::runtime_error("muse_glimmer: unsupported rope_parameters field " + sub);
             }
             rs.Separator('}');
           }
           rs.Expect('}');
         };
+        std::set<std::string> rope_seen;
         sc.Expect('{');
         while (!sc.Peek('}')) {
           const std::string rk = sc.Str();
           sc.Expect(':');
+          if (!rope_seen.insert(rk).second) {
+            throw std::runtime_error("muse_glimmer: duplicate rope_parameters key " + rk);
+          }
           if (rk == "rope_theta") g.rope_theta = float(sc.Real());
           else if (rk == "rope_type") {
             if (sc.Str() != "default") rope_type_ok = false;
-          } else if (rk == "sliding_attention" && sc.Peek('{')) {
+          } else if (rk == "sliding_attention") {
+            if (!sc.Peek('{')) throw std::runtime_error("muse_glimmer: rope_parameters.sliding_attention must be an object");
             parse_rope_leaf(sc, /*is_full=*/false);
-          } else if (rk == "full_attention" && sc.Peek('{')) {
+          } else if (rk == "full_attention") {
+            if (!sc.Peek('{')) throw std::runtime_error("muse_glimmer: rope_parameters.full_attention must be an object");
             parse_rope_leaf(sc, /*is_full=*/true);
           } else {
-            sc.Skip();
+            throw std::runtime_error("muse_glimmer: unsupported rope_parameters key " + rk);
           }
           sc.Separator('}');
         }
         sc.Expect('}');
       } else if (key == "layer_types") {
+        saw_layer_types = true;
         layer_types.clear();
         sc.Expect('[');
         while (!sc.Peek(']')) {
@@ -180,6 +241,7 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
         }
         sc.Expect(']');
       } else if (key == "layer_rope_theta") {
+        saw_layer_rope_theta = true;
         layer_rope_theta.clear();
         sc.Expect('[');
         while (!sc.Peek(']')) {
@@ -195,15 +257,21 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
     sc.Expect('}');
   };
 
+  std::set<std::string> top_seen;
   st::Scanner s(text, origin, /*recover=*/true);
   s.Expect('{');
   while (!s.Peek('}')) {
     const std::string key = s.Str();
     s.Expect(':');
+    if (!top_seen.insert(key).second) {
+      throw std::runtime_error("muse_glimmer: duplicate top-level key " + key);
+    }
     if (key == "model_type") {
       const std::string mt = s.Str();
       if (mt == "muse_glimmer" || mt == "muse_glimmer_text") model_type_ok = true;
-    } else if (key == "text_config" && s.Peek('{')) {
+      else throw std::runtime_error("muse_glimmer: unsupported top-level model_type " + mt);
+    } else if (key == "text_config") {
+      if (!s.Peek('{')) throw std::runtime_error("muse_glimmer: text_config must be a JSON object");
       parse_text_obj(s);
     } else {
       s.Skip();
@@ -230,7 +298,7 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
   require(rope_type_ok, "rope_parameters.rope_type must be default");
   require(g.IsValid(), "geometry failed validation");
 
-  if (!layer_types.empty()) {
+  if (saw_layer_types) {
     require(int(layer_types.size()) == g.layers, "layer_types length mismatch");
     for (int l = 0; l < g.layers; ++l) {
       const char* want = g.IsFullAttn(l) ? "full_attention" : "sliding_attention";
@@ -240,7 +308,7 @@ inline MuseGlimmerGeometry ParseMuseGlimmerConfigText(const std::string& text,
       }
     }
   }
-  if (!layer_rope_theta.empty()) {
+  if (saw_layer_rope_theta) {
     require(int(layer_rope_theta.size()) == g.layers, "layer_rope_theta length mismatch");
     for (int l = 0; l < g.layers; ++l) {
       const double got = layer_rope_theta[size_t(l)];

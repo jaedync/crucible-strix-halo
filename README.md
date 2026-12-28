@@ -1,4 +1,10 @@
-# Crucible
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/crucible-banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/img/crucible-banner-light.svg">
+  <img alt="Crucible: LLM inference for AMD Strix Halo" src="docs/img/crucible-banner-light.svg" width="838">
+</picture>
+</p>
 
 Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`).
 

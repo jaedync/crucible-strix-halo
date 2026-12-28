@@ -5,6 +5,7 @@ pub use std::ffi::{c_char, c_int, c_void};
 
 pub const RTLD_LOCAL: c_int = 0;
 pub const RTLD_NOW: c_int = 2;
+pub const RTLD_NOLOAD: c_int = 0x0004;
 pub const RTLD_NODELETE: c_int = 0x1000;
 
 extern "C" {

@@ -731,7 +731,9 @@ __device__ __forceinline__ int TileLive(int L, int g) { return L > g ? min(kTile
 //   - Conflict-free 128-word XOR-swizzled B tiles: 8 * 128 = 1,024 words/buf (saves 33% vs kGemmBStride=12)
 //   - Conflict-free 16-word-skewed A planes: 2 * (192 * 4 + 16) = 1,568 words/buf
 //   - Total LDS: 2 * (1,024 + 1,568) * 4 = 20,736 B (down from 25,088 B, guaranteeing 3+ WGs/SIMD)
-//   - Unified single body eliminates 4-way NLive code duplication and outer v_mov bloat; aux=0 weights preserved.
+//   - One body per count N of row slots that the wave multiplies: N = live, so the empty row tiles of a small expert cost
+//     no LDS read and no WMMA. No tile reads the accumulators of another one, so N does not change a stored bit.
+//     CRUCIBLE_MOE_DOWN_LIVE=0: N = 3 for each wave, and the store drops the rows past M. aux=0 weights preserved.
 constexpr int kTileCleanBWords = 8 * 128;              // 1,024 words = 4,096 B
 constexpr int kTileCleanAPlane = 16 * kTileRm * 4 + 16;  // 784 words (16-word bank-free skew)
 constexpr int kTileCleanAWords = 2 * kTileCleanAPlane;   // 1,568 words = 6,272 B
@@ -760,7 +762,7 @@ __device__ __forceinline__ GemmH16 TileLoadBSwizzled(const uint32_t* w, int lane
   return bf;
 }
 
-template <int K>
+template <int K, int N>
 __device__ __forceinline__ void TileDownCleanItem(const Exl3GemmJob& j, const Exl3GemmItem& it, int live,
                                                   uint32_t* lds) {
   constexpr int T = TileDwords(K);
@@ -846,7 +848,7 @@ __device__ __forceinline__ void TileDownCleanItem(const Exl3GemmJob& j, const Ex
 
     GemmH16 afr[kTileSlots];
 #pragma unroll
-    for (int i = 0; i < kTileSlots; ++i) {
+    for (int i = 0; i < N; ++i) {
       auto* ap = reinterpret_cast<U4*>(&afr[i]);
       const uint32_t* sp = aread + P * kTileCleanAWords + i * 64 * 4;
       ap[0] = *reinterpret_cast<const U4*>(sp);
@@ -857,7 +859,7 @@ __device__ __forceinline__ void TileDownCleanItem(const Exl3GemmJob& j, const Ex
     for (int c = 0; c < kTileCols; ++c) {
       const GemmH16 bf = TileLoadBSwizzled(bp + c * 128, lane);
 #pragma unroll
-      for (int i = 0; i < kTileSlots; ++i) {
+      for (int i = 0; i < N; ++i) {
         acc[i][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afr[i], bf, acc[i][c]);
       }
     }
@@ -866,7 +868,7 @@ __device__ __forceinline__ void TileDownCleanItem(const Exl3GemmJob& j, const Ex
 
   const auto ps = StreamRsrc(reinterpret_cast<const uint32_t*>(j.partial), static_cast<uint32_t>(j.M) * j.O * 2u);
 #pragma unroll
-  for (int i = 0; i < kTileSlots; ++i) {
+  for (int i = 0; i < N; ++i) {
     if (i >= live) break;
 #pragma unroll
     for (int c = 0; c < kTileCols; ++c) {
@@ -883,7 +885,8 @@ __device__ __forceinline__ void TileDownCleanItem(const Exl3GemmJob& j, const Ex
 }
 
 template <int K, int N, int MUT>
-__device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3GemmItem& it, uint32_t* lds) {
+__device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3GemmItem& it, int live, uint32_t* lds) {
+  if constexpr (MUT == 0) return TileDownCleanItem<K, N>(j, it, live, lds);
   GemmF8 acc[kTileSlots][kTileCols] = {};
   if constexpr (TileMutPipe(MUT))
     TileBodyPipe<K, N, 1, TileMutDepth(MUT), TileMutFast(MUT)>(j, it.m0, it.b0, lds, acc);
@@ -917,7 +920,7 @@ __device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3Gem
 // Down items of 192 rows x 128 columns (PrefillDownItems with tile_rows 192), 8 waves. MUT: bench only.
 template <int KMAX, int MUT = 0>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(8))))
-PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
+PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count, int live_only = 1) {
   constexpr int kDownLdsWords = (MUT == 0) ? kTileCleanTotalWords : TileLoopWords(1);
   __shared__ __attribute__((aligned(16))) uint32_t lds[kDownLdsWords];
   const int n = PrefillUniform(*count);
@@ -928,15 +931,11 @@ PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, con
     const int live = TileLive((min(16 * kTileRm, j.M - it.m0) + 15) / 16, g);
     TileDispatchK<KMAX>(j.K, [&](auto kc) {
       constexpr int K = decltype(kc)::value;
-      if constexpr (MUT == 0) {
-        TileDownCleanItem<K>(j, it, live, lds);
-      } else {
-        switch (live) {
-          case 0: TileDownItem<K, 0, MUT>(j, it, lds); break;
-          case 1: TileDownItem<K, 1, MUT>(j, it, lds); break;
-          case 2: TileDownItem<K, 2, MUT>(j, it, lds); break;
-          default: TileDownItem<K, 3, MUT>(j, it, lds); break;
-        }
+      switch (MUT != 0 || live_only ? live : kTileSlots) {
+        case 0: TileDownItem<K, 0, MUT>(j, it, live, lds); break;
+        case 1: TileDownItem<K, 1, MUT>(j, it, live, lds); break;
+        case 2: TileDownItem<K, 2, MUT>(j, it, live, lds); break;
+        default: TileDownItem<K, 3, MUT>(j, it, live, lds); break;
       }
     });
   }
@@ -1108,14 +1107,15 @@ template <int MUT = 0> inline void LaunchPrefillMoeTilePair(int kmax, const Pref
 }
 template <int MUT = 0>
 inline void LaunchPrefillMoeTileDown(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
+  const int live_only = PrefillMoeDownLiveOnly();
   switch (kmax) {
-    case 5: PrefillMoeTileDownKernel<5, MUT><<<1024, 256>>>(jobs, items, count); break;
-    case 6: PrefillMoeTileDownKernel<6, MUT><<<1024, 256>>>(jobs, items, count); break;
-    case 7: PrefillMoeTileDownKernel<7, MUT><<<1024, 256>>>(jobs, items, count); break;
-    case 8: PrefillMoeTileDownKernel<8, MUT><<<1024, 256>>>(jobs, items, count); break;
-    case kPrefillMoeK7Half: PrefillMoeTileDownKernel<kPrefillMoeK7Half, MUT><<<1024, 256>>>(jobs, items, count); break;
-    case kPrefillMoeK8Half: PrefillMoeTileDownKernel<kPrefillMoeK8Half, MUT><<<1024, 256>>>(jobs, items, count); break;
-    case kPrefillMoeK6Low: PrefillMoeTileDownKernel<kPrefillMoeK6Low, MUT><<<1024, 256>>>(jobs, items, count); break;
+    case 5: PrefillMoeTileDownKernel<5, MUT><<<1024, 256>>>(jobs, items, count, live_only); break;
+    case 6: PrefillMoeTileDownKernel<6, MUT><<<1024, 256>>>(jobs, items, count, live_only); break;
+    case 7: PrefillMoeTileDownKernel<7, MUT><<<1024, 256>>>(jobs, items, count, live_only); break;
+    case 8: PrefillMoeTileDownKernel<8, MUT><<<1024, 256>>>(jobs, items, count, live_only); break;
+    case kPrefillMoeK7Half: PrefillMoeTileDownKernel<kPrefillMoeK7Half, MUT><<<1024, 256>>>(jobs, items, count, live_only); break;
+    case kPrefillMoeK8Half: PrefillMoeTileDownKernel<kPrefillMoeK8Half, MUT><<<1024, 256>>>(jobs, items, count, live_only); break;
+    case kPrefillMoeK6Low: PrefillMoeTileDownKernel<kPrefillMoeK6Low, MUT><<<1024, 256>>>(jobs, items, count, live_only); break;
     default: std::fprintf(stderr, "MoE tile path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }

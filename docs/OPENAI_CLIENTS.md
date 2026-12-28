@@ -234,13 +234,15 @@ Query strings such as `?beta=true` work (see [the server guide](SERVER.md) for t
   Accepts `temperature`, `top_p`, `top_k`, `stop_sequences` (up to four strings), and extensions `seed`, `min_p`, and penalties.
 - **Thinking:** Supports `enabled` (with `budget_tokens`), `adaptive`, and `disabled`.
   `display: "summarized"` returns reasoning text; `display: "omitted"` returns an empty thinking block.
-- **Tools:** Custom tools with `input_schema`, `tool_choice`, `tool_use`, and `tool_result`.
+- **Tools:** Custom tools with `input_schema`, `tool_choice`, `tool_use`, and `tool_result` (with `tool_reference`).
   Call grammars activate for `strict: true` tools, `tool_choice: "any"`, a named `tool`, `output_config.format` with `tools`, or any `tools` on NemoChonk (`caller.type` is `direct`).
   Set `eager_input_streaming: false` on a tool to receive arguments in one delta.
+  Tools with `defer_loading: true` stay callable.
+- **Context management:** `context_management` applies zero edits; remove old turns in the client.
 - **Structured output and effort:** `output_config.format` (`json_schema`) maps to `response_format`; `output_config.effort` forwards all eight effort words directly to `reasoning_effort` (see [per-family effort ladders](SERVER.md#supported-request-options)).
   Top-level `output_format` returns HTTP 400.
 - **Ignored hints:** `metadata`, `service_tier`, `cache_control`, `inference_geo`, `speed`, `user_profile_id`, and `workspace_id`.
-- **Refused (HTTP 400):** `diagnostics`, `container`, `mcp_servers`, `context_management`, server tools, and blocks other than `text`, `image`, `tool_use`, `tool_result`, `thinking`, and `redacted_thinking`.
+- **Refused (HTTP 400):** `diagnostics`, `container`, `mcp_servers`, `frequency`, server tools, and message blocks other than `text`, `image`, `tool_use`, `tool_result`, `thinking`, and `redacted_thinking`.
 
 Replies return `thinking` (empty `signature`), `text`, and `tool_use` blocks in order.
 `usage.input_tokens` excludes `usage.cache_read_input_tokens`, and `cache_creation_input_tokens` is `0`; read final totals from `message_delta`.
@@ -272,6 +274,7 @@ claude --model qwen4-35b-a3b
 ```
 
 Replace `qwen4-35b-a3b` with any model ID from `GET /v1/models` (or `crucible`).
+Set `ENABLE_TOOL_SEARCH=false` to keep the tool list constant for prefix reuse.
 
 ## Pi coding agent
 

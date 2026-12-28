@@ -2,6 +2,9 @@
 #include "../../engine/model/glm5next/pack_reader.h"
 #include "../../engine/model/glm5next/stream_loader.h"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -682,9 +685,138 @@ void TestExl3RepackAndHostMul1MatVec() {
                "unsupported K1.5 repack rejected");
 }
 
+// SEC-09: the loader picks dense or EXL3 for each linear prefix, so a tensor of the other format on that prefix is an
+// error, also when a sibling linear has a different format.
+void TestMixedLinearFormats() {
+  const Glm5NextConfig cfg = MakeExl3TinyConfig();
+  const auto root = std::filesystem::temp_directory_path() / ("crucible_glm5next_mixed_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(root);
+  const auto exl3_tower = [&] { return BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false); };
+  const auto dense_tower = [&] {  // an EXL3 text trunk with a dense vision tower
+    std::vector<TensorSpec> out;
+    for (const bool vision : {false, true}) {
+      for (auto& t : BuildSyntheticPack(cfg, /*exl3=*/!vision, /*include_qkv_fallback=*/false)) {
+        if (t.name.starts_with("model.visual.") == vision) out.push_back(std::move(t));
+      }
+    }
+    return out;
+  };
+  int cases = 0;
+  const auto validate = [&](const std::vector<TensorSpec>& tensors) {
+    const auto dir = root / std::to_string(cases++);
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    (void)ValidateGlm5NextPack(ck, cfg);
+  };
+  const auto reject = [&](std::vector<TensorSpec> tensors, const std::string& stray) {
+    tensors.push_back(MakeZeroTensor(stray, "U8", {1}));
+    ExpectThrows([&] { validate(tensors); }, ("stray " + stray).c_str());
+  };
+  const std::string block = VisionBlockPrefix(0), merger = "model.visual.merger.";
+  validate(dense_tower());
+  for (const auto& name : {block + "mlp.up_proj.trellis", merger + "up_proj.trellis", block + "attn.k_proj.trellis",
+                           block + "attn.qkv.trellis", block + "attn.qkv.mul1", block + "attn.proj.suh", block + "attn.q_proj.suh",
+                           block + "mlp.down_proj.svh", merger + "gate_proj.mul1", merger + "proj.mcg",
+                           merger + "down_proj.out_scales"}) {
+    reject(dense_tower(), name);
+  }
+  for (const auto& name : {block + "mlp.gate_proj.weight", block + "attn.proj.weight", block + "attn.v_proj.weight",
+                           block + "attn.qkv.trellis", merger + "proj.weight", std::string("lm_head.weight")}) {
+    reject(exl3_tower(), name);
+  }
+  // One dense linear in an EXL3 block is a complete, consistent choice for its own prefix.
+  auto one_dense = exl3_tower();
+  const std::string up = block + "mlp.up_proj.";
+  std::erase_if(one_dense, [&](const TensorSpec& t) { return t.name.starts_with(up) && t.name != up + "bias"; });
+  one_dense.push_back(MakeZeroTensor(up + "weight", "BF16", {cfg.vision.intermediate_size, cfg.vision.hidden_size}));
+  validate(one_dense);
+  std::filesystem::remove_all(root);
+}
+
+// SEC-09: the uploader indexes tr.shape[2] and sizes the device buffers from these tensors, so it checks them itself.
+void TestUploadTensorShapes() {
+  const auto root = std::filesystem::temp_directory_path() / ("crucible_glm5next_upload_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(root);
+  int cases = 0;
+  const auto upload_k = [&](const std::vector<TensorSpec>& tensors, int in_dim, int out_dim) {
+    const auto dir = root / std::to_string(cases++);
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    if (ck.Has("p.trellis")) return detail::RequireUploadTrellis(ck, "p", in_dim, out_dim, /*allow_half_width=*/true);
+    (void)detail::RequireUploadWeight(ck, "p", in_dim, out_dim);
+    return 0;
+  };
+  const auto rejects = [&](const std::vector<TensorSpec>& tensors, const char* label, int in_dim = 128, int out_dim = 256) {
+    ExpectThrows([&] { (void)upload_k(tensors, in_dim, out_dim); }, label);
+  };
+  const auto trellis = [](const char* dtype, std::vector<int64_t> shape) {
+    return MakeZeroTensor("p.trellis", dtype, std::move(shape));
+  };
+  Expect(upload_k({trellis("I16", {8, 16, 64})}, 128, 256) == 4, "K4 trellis accepted");
+  rejects({trellis("U8", {8, 16, 64})}, "trellis dtype");
+  rejects({trellis("I16", {1})}, "rank-1 trellis");
+  rejects({trellis("I16", {8, 1024})}, "rank-2 trellis");
+  rejects({trellis("I16", {8, 16, 32, 2})}, "rank-4 trellis");
+  rejects({trellis("I16", {16, 8, 64})}, "transposed trellis");
+  rejects({trellis("I16", {8, 16, 63})}, "trellis K width");
+  rejects({trellis("I16", {4, 16, 64})}, "EXL3 width that is not a multiple of 128", 64, 256);
+  rejects({trellis("I16", {8, 16, 64})}, "negative EXL3 widths", -128, -256);
+  const auto weight = [](const char* dtype, std::vector<int64_t> shape) {
+    return MakeZeroTensor("p.weight", dtype, std::move(shape));
+  };
+  rejects({trellis("I16", {8, 16, 64}), weight("BF16", {256, 128})}, "trellis and weight on one prefix");
+  Expect(upload_k({weight("BF16", {256, 128})}, 128, 256) == 0, "dense weight accepted");
+  rejects({weight("I16", {256, 128})}, "dense weight dtype");
+  rejects({weight("BF16", {128, 256})}, "transposed dense weight");
+  rejects({weight("BF16", {256 * 128})}, "rank-1 dense weight");
+  rejects({weight("BF16", {256, 128}), MakeZeroTensor("p.suh", "F16", {128})}, "dense weight with an EXL3 sidecar");
+  std::filesystem::remove_all(root);
+}
+
+// CFG-IO-07: config.json is a regular file of at most 4 MiB. The open must not block on a FIFO.
+void TestConfigReadIsBounded() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("crucible_glm5next_config_io_" + std::to_string(::getpid()));
+  const fs::path config = dir / "config.json";
+  const std::string json = R"({"model_type":"glm5_next"})";
+  constexpr size_t kLimit = size_t(4) << 20;
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const auto load_error = [&]() -> std::string {
+    try {
+      (void)LoadGlm5NextConfig(dir.string());
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+    return "";
+  };
+  const auto expect_rejected = [&](const char* reason) {
+    Expect(!IsGlm5NextCheckpoint(dir.string()), reason);
+    Expect(load_error().find(reason) != std::string::npos, reason);
+    fs::remove_all(config);
+  };
+  expect_rejected("cannot open");
+  std::ofstream(dir / "blob") << json;
+  fs::create_symlink("blob", config);  // a Hugging Face snapshot links into ../../blobs
+  Expect(IsGlm5NextCheckpoint(dir.string()) && load_error().empty(), "symlinked config.json loads");
+  fs::remove(config);
+  std::ofstream(config) << json << std::string(kLimit - json.size(), ' ');
+  Expect(IsGlm5NextCheckpoint(dir.string()) && load_error().empty(), "config.json at the size limit loads");
+  std::ofstream(config, std::ios::app) << ' ';
+  expect_rejected("4 MiB");
+  fs::create_directory(config);
+  expect_rejected("not a regular file");
+  Expect(::mkfifo(config.c_str(), 0600) == 0, "mkfifo");
+  expect_rejected("not a regular file");
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
+  TestMixedLinearFormats();
+  TestUploadTensorShapes();
+  TestConfigReadIsBounded();
   TestExact151554Inventory();
   TestSyntheticExl3AndDensePacks();
   TestExl3RepackAndHostMul1MatVec();

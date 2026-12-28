@@ -5,12 +5,12 @@
 //! that /v1/chat/completions prefills for the same conversation with the same server flags.
 use crate::dict;
 use crate::error::ApiError;
-use crate::request::CacheBreakpoint;
+use crate::request::{CacheBreakpoint, MAX_CACHE_BREAKPOINTS};
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 
 /// IGNORED: known Anthropic fields that do not change this server's prompt. They are accepted so that a client can
-/// send its generation body as it is. Aligned with /v1/messages (container and context_management are refused).
+/// send its generation body as it is. Aligned with /v1/messages (container and mcp_servers are refused).
 pub const IGNORED: [&str; 17] = [
     "seed",
     "speed",
@@ -32,6 +32,13 @@ pub const IGNORED: [&str; 17] = [
 ];
 /// The fields of FIELDS that this module converts (FIELDS = IGNORED | these).
 pub const CONVERTED: [&str; 7] = ["model", "messages", "system", "tools", "tool_choice", "thinking", "output_config"];
+/// CHECKED: fields that chat_dict checks and that change nothing in the prompt. is_field and unknown_fields read this
+/// list for both routes, so /v1/messages and count_tokens accept the same bodies.
+const CHECKED: [&str; 1] = ["context_management"];
+/// The most context_management edits that one request may list. The hosted API has three kinds of edit.
+const MAX_CONTEXT_EDITS: usize = 16;
+/// REFERENCE_LINE: the start of the prompt line of a tool_reference. The tool's name and a newline follow.
+const REFERENCE_LINE: &str = "Tool loaded: ";
 /// BLOCK_HINTS: cache_control and citations are client hints with no prompt text.
 const BLOCK_HINTS: [&str; 2] = ["cache_control", "citations"];
 /// FORMAT_FIELD: output_config.format maps to the chat field response_format (server/structured.py); its errors
@@ -45,7 +52,10 @@ type R<T> = Result<T, ApiError>;
 
 /// key in FIELDS
 pub fn is_field(key: &str) -> bool {
-    IGNORED.contains(&key) || CONVERTED.contains(&key) || crate::api::sampling::adapter_field(key)
+    IGNORED.contains(&key)
+        || CONVERTED.contains(&key)
+        || CHECKED.contains(&key)
+        || crate::api::sampling::adapter_field(key)
 }
 
 /// fail(message, param="messages")
@@ -141,6 +151,21 @@ fn blocks(content: &Value) -> R<Vec<Value>> {
     }
 }
 
+/// reference_text(block): a tool_reference is the result of a client's own tool search. Every declared tool is in the
+/// prompt already, deferred or not (chat_tools), so one line with the tool's name is enough. The name has the form of a
+/// declared tool's name, so it cannot add a line of its own.
+fn reference_text(block: &Value) -> R<String> {
+    block_fields(block, &["tool_name"])?;
+    let name = crate::tool_requests::function_name(block.get("tool_name"), "messages")?;
+    Ok(format!("{REFERENCE_LINE}{name}\n"))
+}
+
+/// The length of reference_text(block) for a checked block.
+fn reference_text_len(block: &Value) -> usize {
+    let name = block.get("tool_name").and_then(Value::as_str).unwrap_or_default();
+    REFERENCE_LINE.len() + name.len() + 1
+}
+
 /// tool_result(block)
 fn tool_result(block: &Value) -> R<Value> {
     block_fields(block, &["tool_use_id", "content", "is_error", "toolset_name"])?;
@@ -162,8 +187,10 @@ fn tool_result(block: &Value) -> R<Value> {
             parts.push(text_part(text_of(&item)?));
         } else if kind_is(&item, "image") {
             parts.push(image_part(&item)?);
+        } else if kind_is(&item, "tool_reference") {
+            parts.push(text_part(reference_text(&item)?));
         } else {
-            return fail("tool_result content supports text and image blocks.");
+            return fail("tool_result content supports text, image, and tool_reference blocks.");
         }
     }
     if is_error.is_some_and(Value::truthy) {
@@ -295,7 +322,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
         return fail_at("tools must be a list.", "tools");
     };
     let mut tools = vec![];
-    for tool in list {
+    for (i, tool) in list.iter().enumerate() {
         let tool = match tool {
             Value::Dict(t)
                 if keys_within(
@@ -308,6 +335,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
                         "cache_control",
                         "strict",
                         "eager_input_streaming",
+                        "defer_loading",
                     ],
                 ) && given(tool, "type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
             {
@@ -322,6 +350,12 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
         };
         if !matches!(tool.get("eager_input_streaming"), None | Some(Value::Null | Value::Bool(_))) {
             return fail_at("eager_input_streaming must be true or false.", "tools");
+        }
+        // Crucible has no server-side tool search that could load a deferred tool later. So the tool stays in the
+        // prompt, where the model can call it, and the chat path applies the same limits to it as to any other tool.
+        if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(_))) {
+            let at = format!("tools[{i}].defer_loading");
+            return fail_at(format!("{at} must be true or false."), &at);
         }
         // The template renders each tool as JSON, so the keys keep the usual OpenAI order: name, description,
         // parameters.
@@ -406,9 +440,35 @@ fn thinking_switch(value: &Value, body: &mut Dict) -> R<()> {
     Ok(())
 }
 
+/// The form of a context_management edit type: 1 to 128 ASCII letters, digits, underscores, periods, or hyphens.
+fn edit_type_ok(kind: &str) -> bool {
+    (1..=128).contains(&kind.len())
+        && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// check_context_management(value): the shape of the field is checked and no edit is applied, so the prompt keeps the
+/// whole conversation of the request. An unknown edit type is accepted too: it has the same effect as a known one.
+fn check_context_management(value: &Value) -> R<()> {
+    const FIELD: &str = "context_management";
+    if !matches!(value, Value::Dict(d) if keys_within(d, &["edits"])) {
+        return fail_at(format!("{FIELD} must be an object with edits only."), FIELD);
+    }
+    let Some(edits) = given(value, "edits") else { return Ok(()) };
+    let Some(edits) = edits.as_list().filter(|l| l.len() <= MAX_CONTEXT_EDITS) else {
+        return fail_at(format!("{FIELD}.edits must be a list of at most {MAX_CONTEXT_EDITS} edits."), FIELD);
+    };
+    match edits.iter().position(|edit| !edit.get("type").and_then(Value::as_str).is_some_and(edit_type_ok)) {
+        Some(i) => fail_at(
+            format!("{FIELD}.edits[{i}] needs a type of 1 to 128 letters, digits, underscores, periods, or hyphens."),
+            FIELD,
+        ),
+        None => Ok(()),
+    }
+}
+
 /// The fields of a dict that FIELDS does not hold, sorted (sorted(set(body) - FIELDS)).
 pub fn unknown_fields(body: &Dict, known: impl Fn(&str) -> bool) -> Vec<&String> {
-    let mut unknown: Vec<&String> = body.keys().filter(|k| !known(k)).collect();
+    let mut unknown: Vec<&String> = body.keys().filter(|k| !known(k) && !CHECKED.contains(&k.as_str())).collect();
     unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
     unknown
 }
@@ -422,28 +482,43 @@ fn is_ephemeral_cache_control(obj: &Value) -> bool {
     )
 }
 
+fn push_breakpoint(out: &mut Vec<CacheBreakpoint>, bp: CacheBreakpoint, reject_overflow: bool) -> R<bool> {
+    if out.len() >= MAX_CACHE_BREAKPOINTS {
+        if reject_overflow {
+            return fail_at(
+                format!("At most {MAX_CACHE_BREAKPOINTS} cache_control breakpoints are supported."),
+                "cache_control",
+            );
+        }
+        return Ok(false);
+    }
+    out.push(bp);
+    Ok(true)
+}
+
 fn push_text_list_breakpoints(
     parts: &[Value],
     msg_idx: usize,
     out: &mut Vec<CacheBreakpoint>,
-) {
+    reject_overflow: bool,
+) -> R<bool> {
     let mut byte_end = 0usize;
     for (part_idx, block) in parts.iter().enumerate() {
         if let Some(Value::Str(s)) = block.get("text") {
             byte_end += s.len();
         }
         if is_ephemeral_cache_control(block) {
-            if part_idx + 1 == parts.len() {
-                out.push(CacheBreakpoint::Message(msg_idx));
+            let bp = if part_idx + 1 == parts.len() {
+                CacheBreakpoint::Message(msg_idx)
             } else {
-                out.push(CacheBreakpoint::MessagePart {
-                    msg_idx,
-                    part_idx,
-                    text_byte_end: Some(byte_end),
-                });
+                CacheBreakpoint::MessagePart { msg_idx, part_idx, text_byte_end: Some(byte_end) }
+            };
+            if !push_breakpoint(out, bp, reject_overflow)? {
+                return Ok(false);
             }
         }
     }
+    Ok(true)
 }
 
 /// The message of a tool result in the normalized messages.
@@ -453,6 +528,198 @@ fn result_message(block: &Value, normalized_messages: &[Value]) -> Option<usize>
         m.get("role").and_then(Value::as_str) == Some("tool")
             && m.get("tool_call_id").and_then(Value::as_str) == Some(id)
     })
+}
+
+fn push_user_breakpoints(
+    content: &Value,
+    normalized_messages: &[Value],
+    msg_idx: &mut usize,
+    out: &mut Vec<CacheBreakpoint>,
+    reject_overflow: bool,
+) -> R<bool> {
+    let raw_blocks: Vec<Value> = match content {
+        Value::Str(s) => vec![text_part(s.as_str())],
+        Value::List(l) => l.clone(),
+        _ => return Ok(true),
+    };
+    // Pass 1: tool_result blocks become individual tool messages first, in order.
+    let results: Vec<(&Value, usize)> = raw_blocks
+        .iter()
+        .filter(|block| kind_is(block, "tool_result"))
+        .zip(*msg_idx..)
+        .map(|(block, at)| (block, result_message(block, normalized_messages).unwrap_or(at)))
+        .collect();
+    *msg_idx += results.len();
+    for (n, &(block, resolved_msg_idx)) in results.iter().enumerate() {
+        // A result that the client sent after this one can be in front of it now. A mark then ends the prefix
+        // before that result.
+        let overtaken = results[n + 1..].iter().map(|r| r.1).min().filter(|first| *first < resolved_msg_idx);
+        let wrap = |mark: CacheBreakpoint| {
+            overtaken.map_or(mark, |first| CacheBreakpoint::Message(first.saturating_sub(1)))
+        };
+        let is_error = given(block, "is_error").is_some_and(Value::truthy);
+        if let Some(Value::List(inner)) = given(block, "content") {
+            let has_img = inner.iter().any(|item| kind_is(item, "image"));
+            let mut byte_end = if is_error { "Error: ".len() } else { 0 };
+            let part_offset = usize::from(is_error);
+            for (j, item) in inner.iter().enumerate() {
+                if !has_img {
+                    if let Some(Value::Str(s)) = item.get("text") {
+                        byte_end += s.len();
+                    } else if kind_is(item, "tool_reference") {
+                        byte_end += reference_text_len(item);
+                    }
+                }
+                if is_ephemeral_cache_control(item) {
+                    let mark = if j + 1 == inner.len() {
+                        CacheBreakpoint::Message(resolved_msg_idx)
+                    } else {
+                        CacheBreakpoint::MessagePart {
+                            msg_idx: resolved_msg_idx,
+                            part_idx: j + part_offset,
+                            text_byte_end: (!has_img).then_some(byte_end),
+                        }
+                    };
+                    if !push_breakpoint(out, wrap(mark), reject_overflow)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        if is_ephemeral_cache_control(block)
+            && !push_breakpoint(out, wrap(CacheBreakpoint::Message(resolved_msg_idx)), reject_overflow)?
+        {
+            return Ok(false);
+        }
+    }
+    // Pass 2: remaining text/image blocks form a single trailing user message.
+    let user_blocks: Vec<&Value> = raw_blocks.iter().filter(|b| !kind_is(b, "tool_result")).collect();
+    if !user_blocks.is_empty() {
+        let has_img = user_blocks.iter().any(|b| kind_is(b, "image"));
+        let mut byte_end = 0usize;
+        for (part_idx, block) in user_blocks.iter().enumerate() {
+            if !has_img {
+                if let Some(Value::Str(s)) = block.get("text") {
+                    byte_end += s.len();
+                }
+            }
+            if is_ephemeral_cache_control(block) {
+                let mark = if part_idx + 1 == user_blocks.len() {
+                    CacheBreakpoint::Message(*msg_idx)
+                } else {
+                    CacheBreakpoint::MessagePart {
+                        msg_idx: *msg_idx,
+                        part_idx,
+                        text_byte_end: (!has_img).then_some(byte_end),
+                    }
+                };
+                if !push_breakpoint(out, mark, reject_overflow)? {
+                    return Ok(false);
+                }
+            }
+        }
+        *msg_idx += 1;
+    }
+    Ok(true)
+}
+
+fn push_assistant_breakpoints(
+    content: &Value,
+    msg_idx: usize,
+    out: &mut Vec<CacheBreakpoint>,
+    reject_overflow: bool,
+) -> R<bool> {
+    let Value::List(parts) = content else {
+        return Ok(true);
+    };
+    let total_text = parts.iter().filter(|b| kind_is(b, "text")).count();
+    let has_tool_use = parts.iter().any(|b| kind_is(b, "tool_use"));
+    let mut seen_text = 0usize;
+    let mut byte_end = 0usize;
+    for (j, block) in parts.iter().enumerate() {
+        let is_last = j + 1 == parts.len();
+        if kind_is(block, "text") {
+            if let Some(Value::Str(s)) = block.get("text") {
+                byte_end += s.len();
+            }
+            seen_text += 1;
+            if is_ephemeral_cache_control(block) {
+                let bp = if is_last || (!has_tool_use && seen_text == total_text) {
+                    CacheBreakpoint::Message(msg_idx)
+                } else {
+                    CacheBreakpoint::MessagePart { msg_idx, part_idx: seen_text - 1, text_byte_end: Some(byte_end) }
+                };
+                if !push_breakpoint(out, bp, reject_overflow)? {
+                    return Ok(false);
+                }
+            }
+        } else if is_ephemeral_cache_control(block)
+            && (is_last || kind_is(block, "tool_use"))
+            && !push_breakpoint(out, CacheBreakpoint::Message(msg_idx), reject_overflow)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn extract_cache_breakpoints_dict(
+    body: &Dict,
+    normalized_messages: &[Value],
+    reject_overflow: bool,
+) -> R<Vec<CacheBreakpoint>> {
+    let mut out = Vec::new();
+    if let Some(Value::List(tools)) = body.get("tools").filter(|v| !v.is_null()) {
+        for (tool_idx, tool) in tools.iter().enumerate() {
+            if is_ephemeral_cache_control(tool)
+                && !push_breakpoint(&mut out, CacheBreakpoint::Tool(tool_idx), reject_overflow)?
+            {
+                return Ok(out);
+            }
+        }
+    }
+    let mut msg_idx = 0usize;
+    if let Some(system) = body.get("system") {
+        if let Value::List(parts) = system {
+            if !push_text_list_breakpoints(parts, msg_idx, &mut out, reject_overflow)? {
+                return Ok(out);
+            }
+        }
+        msg_idx += 1;
+    }
+    let Some(Value::List(list)) = body.get("messages") else {
+        return Ok(out);
+    };
+    for message in list {
+        let Some(m) = message.as_dict() else {
+            continue;
+        };
+        let role = m.get("role").and_then(Value::as_str);
+        let Some(content) = m.get("content") else {
+            continue;
+        };
+        let keep_going = match role {
+            Some("system") => {
+                let ok = match content {
+                    Value::List(parts) => push_text_list_breakpoints(parts, msg_idx, &mut out, reject_overflow)?,
+                    _ => true,
+                };
+                msg_idx += 1;
+                ok
+            }
+            Some("user") => push_user_breakpoints(content, normalized_messages, &mut msg_idx, &mut out, reject_overflow)?,
+            Some("assistant") => {
+                let ok = push_assistant_breakpoints(content, msg_idx, &mut out, reject_overflow)?;
+                msg_idx += 1;
+                ok
+            }
+            _ => true,
+        };
+        if !keep_going {
+            return Ok(out);
+        }
+    }
+    Ok(out)
 }
 
 /// Extract structural `CacheBreakpoint` descriptors from a validated Anthropic `/v1/messages` body.
@@ -470,149 +737,19 @@ pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages
     let Some(body) = body.as_dict() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    if let Some(Value::List(tools)) = body.get("tools").filter(|v| !v.is_null()) {
-        for (tool_idx, tool) in tools.iter().enumerate() {
-            if is_ephemeral_cache_control(tool) {
-                out.push(CacheBreakpoint::Tool(tool_idx));
-            }
-        }
-    }
-    let mut msg_idx = 0usize;
-    if let Some(system) = body.get("system") {
-        if let Value::List(parts) = system {
-            push_text_list_breakpoints(parts, msg_idx, &mut out);
-        }
-        msg_idx += 1;
-    }
-    let Some(Value::List(list)) = body.get("messages") else {
-        return out;
+    extract_cache_breakpoints_dict(body, normalized_messages, false).unwrap_or_default()
+}
+
+/// Same as `extract_cache_breakpoints_with_messages`, failing with HTTP 400 if more than
+/// `MAX_CACHE_BREAKPOINTS` ephemeral `cache_control` marks appear in `body`.
+pub fn try_extract_cache_breakpoints_with_messages(
+    body: &Value,
+    normalized_messages: &[Value],
+) -> R<Vec<CacheBreakpoint>> {
+    let Some(body) = body.as_dict() else {
+        return Ok(Vec::new());
     };
-    for message in list {
-        let Some(m) = message.as_dict() else {
-            continue;
-        };
-        let role = m.get("role").and_then(Value::as_str);
-        let Some(content) = m.get("content") else {
-            continue;
-        };
-        match role {
-            Some("system") => {
-                if let Value::List(parts) = content {
-                    push_text_list_breakpoints(parts, msg_idx, &mut out);
-                }
-                msg_idx += 1;
-            }
-            Some("user") => {
-                let raw_blocks: Vec<Value> = match content {
-                    Value::Str(s) => vec![text_part(s.as_str())],
-                    Value::List(l) => l.clone(),
-                    _ => continue,
-                };
-                // Pass 1: tool_result blocks become individual tool messages first, in order.
-                let results: Vec<(&Value, usize)> = raw_blocks
-                    .iter()
-                    .filter(|block| kind_is(block, "tool_result"))
-                    .zip(msg_idx..)
-                    .map(|(block, at)| (block, result_message(block, normalized_messages).unwrap_or(at)))
-                    .collect();
-                msg_idx += results.len();
-                for (n, &(block, resolved_msg_idx)) in results.iter().enumerate() {
-                    // A result that the client sent after this one can be in front of it now. A mark then ends the prefix
-                    // before that result.
-                    let overtaken = results[n + 1..].iter().map(|r| r.1).min().filter(|first| *first < resolved_msg_idx);
-                    let mut push = |mark: CacheBreakpoint| {
-                        out.push(overtaken.map_or(mark, |first| CacheBreakpoint::Message(first.saturating_sub(1))));
-                    };
-                    let is_error = given(block, "is_error").is_some_and(Value::truthy);
-                    if let Some(Value::List(inner)) = given(block, "content") {
-                        let has_img = inner.iter().any(|item| kind_is(item, "image"));
-                        let mut byte_end = if is_error { "Error: ".len() } else { 0 };
-                        let part_offset = usize::from(is_error);
-                        for (j, item) in inner.iter().enumerate() {
-                            if !has_img {
-                                if let Some(Value::Str(s)) = item.get("text") {
-                                    byte_end += s.len();
-                                }
-                            }
-                            if is_ephemeral_cache_control(item) {
-                                if j + 1 == inner.len() {
-                                    push(CacheBreakpoint::Message(resolved_msg_idx));
-                                } else {
-                                    push(CacheBreakpoint::MessagePart {
-                                        msg_idx: resolved_msg_idx,
-                                        part_idx: j + part_offset,
-                                        text_byte_end: (!has_img).then_some(byte_end),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    if is_ephemeral_cache_control(block) {
-                        push(CacheBreakpoint::Message(resolved_msg_idx));
-                    }
-                }
-                // Pass 2: remaining text/image blocks form a single trailing user message.
-                let user_blocks: Vec<&Value> = raw_blocks.iter().filter(|b| !kind_is(b, "tool_result")).collect();
-                if !user_blocks.is_empty() {
-                    let has_img = user_blocks.iter().any(|b| kind_is(b, "image"));
-                    let mut byte_end = 0usize;
-                    for (part_idx, block) in user_blocks.iter().enumerate() {
-                        if !has_img {
-                            if let Some(Value::Str(s)) = block.get("text") {
-                                byte_end += s.len();
-                            }
-                        }
-                        if is_ephemeral_cache_control(block) {
-                            if part_idx + 1 == user_blocks.len() {
-                                out.push(CacheBreakpoint::Message(msg_idx));
-                            } else {
-                                out.push(CacheBreakpoint::MessagePart {
-                                    msg_idx,
-                                    part_idx,
-                                    text_byte_end: (!has_img).then_some(byte_end),
-                                });
-                            }
-                        }
-                    }
-                    msg_idx += 1;
-                }
-            }
-            Some("assistant") => {
-                if let Value::List(parts) = content {
-                    let total_text = parts.iter().filter(|b| kind_is(b, "text")).count();
-                    let has_tool_use = parts.iter().any(|b| kind_is(b, "tool_use"));
-                    let mut seen_text = 0usize;
-                    let mut byte_end = 0usize;
-                    for (j, block) in parts.iter().enumerate() {
-                        let is_last = j + 1 == parts.len();
-                        if kind_is(block, "text") {
-                            if let Some(Value::Str(s)) = block.get("text") {
-                                byte_end += s.len();
-                            }
-                            seen_text += 1;
-                            if is_ephemeral_cache_control(block) {
-                                if is_last || (!has_tool_use && seen_text == total_text) {
-                                    out.push(CacheBreakpoint::Message(msg_idx));
-                                } else {
-                                    out.push(CacheBreakpoint::MessagePart {
-                                        msg_idx,
-                                        part_idx: seen_text - 1,
-                                        text_byte_end: Some(byte_end),
-                                    });
-                                }
-                            }
-                        } else if is_ephemeral_cache_control(block) && (is_last || kind_is(block, "tool_use")) {
-                            out.push(CacheBreakpoint::Message(msg_idx));
-                        }
-                    }
-                }
-                msg_idx += 1;
-            }
-            _ => {}
-        }
-    }
-    out
+    extract_cache_breakpoints_dict(body, normalized_messages, true)
 }
 
 /// Validate Anthropic stop_sequences (at most 4 nonempty UTF-8 strings).
@@ -661,6 +798,9 @@ pub fn chat_dict(body: &Dict) -> R<Dict> {
         return fail_at(format!("{first} is not supported by count_tokens."), first);
     }
     let mut result = dict! {"messages" => chat_messages(body)?};
+    if let Some(context) = body.get("context_management").filter(|v| !v.is_null()) {
+        check_context_management(context)?;
+    }
     if let Some(model) = body.get("model") {
         result.insert("model".into(), model.clone());
     }
@@ -687,6 +827,7 @@ pub fn chat_dict(body: &Dict) -> R<Dict> {
             result.insert("response_format".into(), output_format(format)?);
         }
     }
+    extract_cache_breakpoints_dict(body, &[], true)?;
     Ok(result)
 }
 
@@ -871,7 +1012,7 @@ mod tests {
     #[test]
     fn effort_and_ignored_fields() {
         // ANTHROPIC-06: metadata/service hints are ignored; generation controls are forwarded for validation;
-        // container and context_management are refused to match /v1/messages.
+        // container, mcp_servers, frequency and diagnostics are refused to match /v1/messages.
         let body = convert(&format!(
             r#"{{"messages": {USER}, "output_config": {{"effort": "max"}}, "max_tokens": 4096, "stream": false, "temperature": 0.7, "top_p": 0.9, "metadata": {{"user_id": "u"}}}}"#
         ));
@@ -879,10 +1020,160 @@ mod tests {
         assert_eq!(body.k("reasoning_effort").as_str(), Some("max"));
         assert!(matches!(body.k("max_tokens"), Value::Int(4096)));
         assert!(matches!(body.k("stream"), Value::Bool(false)));
-        for field in ["container", "context_management"] {
+        for field in ["container", "mcp_servers", "frequency", "diagnostics"] {
             let (_, param) = refused(&format!(r#"{{"messages": {USER}, "{field}": {{}}}}"#));
             assert_eq!(param.as_deref(), Some(field));
         }
+    }
+
+    /// The converters of both routes: /v1/messages/count_tokens and /v1/messages.
+    const ROUTES: [fn(&Value) -> R<Value>; 2] = [chat_body, crate::messages_api::chat_body];
+
+    fn request(extra: &str) -> Value {
+        j(&format!(r#"{{"messages": {USER}, "max_tokens": 16{extra}}}"#))
+    }
+
+    #[test]
+    fn context_management_is_checked_and_changes_no_chat_field() {
+        let limit = vec![r#"{"type": "clear_tool_uses_20250919"}"#; MAX_CONTEXT_EDITS].join(",");
+        for route in ROUTES {
+            let plain = route(&request("")).expect("a chat body");
+            for value in [
+                "null",
+                "{}",
+                r#"{"edits": null}"#,
+                r#"{"edits": []}"#,
+                r#"{"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}"#,
+                r#"{"edits": [{"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 2}},
+                    {"type": "clear_tool_uses_20250919", "trigger": {"type": "input_tokens", "value": 30000},
+                     "keep": {"type": "tool_uses", "value": 3}, "clear_tool_inputs": true, "exclude_tools": ["read"]}]}"#,
+                r#"{"edits": [{"type": "compact_20260112", "instructions": null}]}"#,
+                r#"{"edits": [{"type": "an_edit_of_a_later_api_version-2.0"}]}"#,
+                &format!(r#"{{"edits": [{{"type": "{}"}}]}}"#, "e".repeat(128)),
+                &format!(r#"{{"edits": [{limit}]}}"#),
+            ] {
+                let body = request(&format!(r#", "context_management": {value}"#));
+                assert!(py_eq(&route(&body).expect("a chat body"), &plain), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_context_management_is_refused_by_place() {
+        let list = format!("context_management.edits must be a list of at most {MAX_CONTEXT_EDITS} edits.");
+        let edit = |i: usize| {
+            format!(
+                "context_management.edits[{i}] needs a type of 1 to 128 letters, digits, underscores, periods, or hyphens."
+            )
+        };
+        let object = || "context_management must be an object with edits only.".to_string();
+        let over = vec![r#"{"type": "clear_tool_uses_20250919"}"#; MAX_CONTEXT_EDITS + 1].join(",");
+        for (value, message) in [
+            (r#""private_value""#, object()),
+            ("[]", object()),
+            ("7", object()),
+            ("false", object()),
+            (r#"{"edit": [{"type": "clear_thinking_20251015"}]}"#, object()),
+            (r#"{"edits": [], "private_key": null}"#, object()),
+            (r#"{"edits": {}}"#, list.clone()),
+            (r#"{"edits": "private_value"}"#, list.clone()),
+            (&format!(r#"{{"edits": [{over}]}}"#), list),
+            (r#"{"edits": ["private_value"]}"#, edit(0)),
+            (r#"{"edits": [null]}"#, edit(0)),
+            (r#"{"edits": [{}]}"#, edit(0)),
+            (r#"{"edits": [{"type": ""}]}"#, edit(0)),
+            (r#"{"edits": [{"type": "  "}]}"#, edit(0)),
+            (r#"{"edits": [{"type": "clear\nthinking"}]}"#, edit(0)),
+            (r#"{"edits": [{"type": "clear\u0000"}]}"#, edit(0)),
+            (r#"{"edits": [{"type": "\u00e9dit"}]}"#, edit(0)),
+            (&format!(r#"{{"edits": [{{"type": "{}"}}]}}"#, "e".repeat(129)), edit(0)),
+            (r#"{"edits": [{"type": "clear_thinking_20251015"}, {"type": 1}]}"#, edit(1)),
+        ] {
+            for route in ROUTES {
+                let error = route(&request(&format!(r#", "context_management": {value}"#))).expect_err(value);
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("context_management")), "{value}");
+                assert_eq!(error.message, message, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_deferred_tool_is_converted_like_any_other_tool() {
+        let tools = |flag: &str| {
+            request(&format!(
+                r#", "tools": [{{"name": "read", "strict": true, "input_schema": {{"type": "object"}}{flag}}}, {{"name": "bash"{flag}}}]"#
+            ))
+        };
+        for route in ROUTES {
+            let plain = route(&tools("")).expect("a chat body");
+            for flag in ["true", "false", "null"] {
+                let body = route(&tools(&format!(r#", "defer_loading": {flag}"#))).expect("a chat body");
+                assert!(py_eq(&body, &plain), "{flag}: the chat path applies the same tool and grammar limits");
+            }
+            for flag in [r#""private_value""#, "1", "0", "{}", "[]"] {
+                let body = format!(r#", "tools": [{{"name": "read"}}, {{"name": "bash", "defer_loading": {flag}}}]"#);
+                let error = route(&request(&body)).expect_err(flag);
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("tools[1].defer_loading")), "{flag}");
+                assert_eq!(error.message, "tools[1].defer_loading must be true or false.", "{flag}");
+            }
+            // The search tool of the hosted API stays refused, so its deferred tools cannot wait for a search.
+            let search = r#", "tools": [{"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}, {"name": "bash", "defer_loading": true}]"#;
+            assert_eq!(route(&request(search)).expect_err("a server tool").param.as_deref(), Some("tools"));
+        }
+    }
+
+    fn search_result(content: &str) -> String {
+        format!(
+            r#"{{"max_tokens": 16, "messages": [{{"role": "user", "content": "Q"}}, {{"role": "assistant", "content": [{{"type": "tool_use", "id": "t", "name": "ToolSearch", "input": {{}}}}]}},
+            {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "t", "content": {content}}}]}}]}}"#
+        )
+    }
+
+    #[test]
+    fn a_tool_reference_names_the_loaded_tool() {
+        for route in ROUTES {
+            let body = search_result(
+                r#"[{"type": "tool_reference", "tool_name": "mcp__demo__ping"}, {"type": "tool_reference", "tool_name": "WebFetch", "cache_control": null}, {"type": "text", "text": "2 of 9"}]"#,
+            );
+            let chat = route(&j(&body)).expect("a chat body");
+            assert_eq!(
+                chat.k("messages").n(2).k("content").as_str(),
+                Some("Tool loaded: mcp__demo__ping\nTool loaded: WebFetch\n2 of 9")
+            );
+            let name = |name: &str| format!(r#"{{"type": "tool_reference", "tool_name": "{name}"}}"#);
+            assert!(route(&j(&search_result(&format!("[{}]", name(&"n".repeat(64)))))).is_ok());
+            for block in [
+                r#"{"type": "tool_reference"}"#.to_string(),
+                r#"{"type": "tool_reference", "tool_name": 1}"#.into(),
+                r#"{"type": "tool_reference", "tool_name": "a", "other": 1}"#.into(),
+                name(""),
+                name(" "),
+                name("two words"),
+                name(r"ping\nTool loaded: other"),
+                name(r"ping\u0000"),
+                name(r"p\u00efng"),
+                name(&"n".repeat(65)),
+            ] {
+                let error = route(&j(&search_result(&format!("[{block}]")))).expect_err(&block);
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("messages")), "{block}");
+                assert!(!error.message.contains("Tool loaded"), "the error repeats no client value: {}", error.message);
+            }
+            // A tool_reference is a part of a tool result, never of a message.
+            let message = r#"{"max_tokens": 16, "messages": [{"role": "user", "content": [{"type": "tool_reference", "tool_name": "a"}]}]}"#;
+            assert_eq!(route(&j(message)).expect_err("a message block").param.as_deref(), Some("messages"));
+        }
+    }
+
+    #[test]
+    fn a_cache_mark_after_a_tool_reference_counts_the_reference_text() {
+        let marked = j(&search_result(
+            r#"[{"type": "tool_reference", "tool_name": "a"}, {"type": "tool_reference", "tool_name": "mcp__demo__ping"}, {"type": "text", "text": "bc", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "tail"}]"#,
+        ));
+        let chat = chat_body(&marked).expect("a chat body");
+        let end = chat.k("messages").n(2).k("content").as_str().and_then(|text| text.find("tail"));
+        let expected = CacheBreakpoint::MessagePart { msg_idx: 2, part_idx: 2, text_byte_end: end };
+        assert!(end.is_some());
+        assert_eq!(extract_cache_breakpoints(&marked), [expected]);
     }
 
     #[test]
@@ -1146,5 +1437,116 @@ mod tests {
                 CacheBreakpoint::MessagePart { msg_idx: 5, part_idx: 0, text_byte_end: Some("Part A. ".len()) },
             ]
         );
+    }
+
+    #[test]
+    fn sec03_cache_control_breakpoints_capped_at_16_across_routes_and_extractor() {
+        let make_body = |n: usize| {
+            let blocks: Vec<Value> = (0..n)
+                .map(|i| {
+                    Value::Dict(dict! {
+                        "type" => "text",
+                        "text" => format!("part {i} "),
+                        "cache_control" => dict! {"type" => "ephemeral"}
+                    })
+                })
+                .collect();
+            Value::Dict(dict! {
+                "max_tokens" => 16i64,
+                "messages" => vec![Value::Dict(dict! {"role" => "user", "content" => blocks})]
+            })
+        };
+
+        // 16 marks pass on both /v1/messages/count_tokens and /v1/messages.
+        let body16 = make_body(16);
+        for route in ROUTES {
+            assert!(route(&body16).is_ok());
+        }
+        assert_eq!(extract_cache_breakpoints(&body16).len(), 16);
+        assert_eq!(try_extract_cache_breakpoints_with_messages(&body16, &[]).unwrap().len(), 16);
+
+        // 17 and 1,000 marks fail with 400 on param "cache_control", and extractor caps at 16.
+        for n in [17usize, 1000usize] {
+            let over = make_body(n);
+            for route in ROUTES {
+                let err = route(&over).expect_err("over 16 breakpoints must fail");
+                assert_eq!((err.status, err.param.as_deref()), (400, Some("cache_control")), "n={n}");
+                assert_eq!(err.message, "At most 16 cache_control breakpoints are supported.");
+            }
+            assert_eq!(
+                try_extract_cache_breakpoints_with_messages(&over, &[]).expect_err("strict extractor must fail").param.as_deref(),
+                Some("cache_control")
+            );
+            assert_eq!(extract_cache_breakpoints(&over).len(), 16, "extractor must cap at 16 for n={n}");
+        }
+
+        // Mixed marks spread across tools (4) + system (4) + assistant (4) + user tool_result & text (5) = 17 -> fail.
+        let tools: Vec<Value> = (0..4)
+            .map(|i| {
+                Value::Dict(dict! {
+                    "name" => format!("t{i}"),
+                    "input_schema" => dict! {"type" => "object"},
+                    "cache_control" => dict! {"type" => "ephemeral"}
+                })
+            })
+            .collect();
+        let system: Vec<Value> = (0..4)
+            .map(|i| {
+                Value::Dict(dict! {
+                    "type" => "text",
+                    "text" => format!("sys {i}"),
+                    "cache_control" => dict! {"type" => "ephemeral"}
+                })
+            })
+            .collect();
+        let asst_blocks: Vec<Value> = (0..4)
+            .map(|i| {
+                Value::Dict(dict! {
+                    "type" => "tool_use",
+                    "id" => format!("id_{i}"),
+                    "name" => format!("t{i}"),
+                    "input" => Dict::new(),
+                    "cache_control" => dict! {"type" => "ephemeral"}
+                })
+            })
+            .collect();
+        let mut user_blocks: Vec<Value> = (0..4)
+            .map(|i| {
+                Value::Dict(dict! {
+                    "type" => "tool_result",
+                    "tool_use_id" => format!("id_{i}"),
+                    "content" => "ok",
+                    "cache_control" => dict! {"type" => "ephemeral"}
+                })
+            })
+            .collect();
+        let mixed16 = Value::Dict(dict! {
+            "max_tokens" => 16i64,
+            "tools" => tools.clone(),
+            "system" => system.clone(),
+            "messages" => vec![
+                Value::Dict(dict! {"role" => "user", "content" => "go"}),
+                Value::Dict(dict! {"role" => "assistant", "content" => asst_blocks.clone()}),
+                Value::Dict(dict! {"role" => "user", "content" => user_blocks.clone()}),
+            ]
+        });
+        assert!(chat_body(&mixed16).is_ok());
+        user_blocks.push(Value::Dict(dict! {
+            "type" => "text",
+            "text" => "17th mark",
+            "cache_control" => dict! {"type" => "ephemeral"}
+        }));
+        let mixed17 = Value::Dict(dict! {
+            "max_tokens" => 16i64,
+            "tools" => tools,
+            "system" => system,
+            "messages" => vec![
+                Value::Dict(dict! {"role" => "user", "content" => "go"}),
+                Value::Dict(dict! {"role" => "assistant", "content" => asst_blocks}),
+                Value::Dict(dict! {"role" => "user", "content" => user_blocks}),
+            ]
+        });
+        let err = chat_body(&mixed17).expect_err("17 mixed marks must fail");
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("cache_control")));
     }
 }

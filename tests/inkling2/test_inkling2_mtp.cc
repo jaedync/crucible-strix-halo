@@ -15,6 +15,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -331,6 +332,86 @@ static void TestParseMtpConfigJson(const fs::path& tmp) {
     })";
   }
   CHECK_THROWS(ParseMtpConfigJson(trunc.string()));
+
+  // IMH-07: explicit non-positive vocab sizes and duplicate top-level / text_config keys must fail closed.
+  auto write_and_reject = [&](const std::string& name, const std::string& json) {
+    const fs::path p = tmp / name;
+    std::ofstream out(p, std::ios::binary);
+    out << json;
+    out.close();
+    CHECK_THROWS(ParseMtpConfigJson(p.string()));
+  };
+  const std::string base_mtp = R"({
+        "hidden_size": 2304,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 9216,
+        "max_position_embeddings": 1048576,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "local_layer_ids": [0, 2],
+        "sliding_window_size": 1024,
+        "block_size": 8,
+        "markov_rank": 256,
+        "markov_head_type": "rnn_hidden",
+        "target_layer_ids": [5, 23, 41, 48]
+      })";
+  auto with_mtp_extra = [&](const std::string& extra) {
+    std::string m = base_mtp;
+    m.insert(1, extra + ",");
+    return std::string(R"({"model_type":"inkling2_loop","text_config":{"vocab_size":201024,"unpadded_vocab_size":200058},"mtp_config":)") +
+           m + "}";
+  };
+  write_and_reject("mtp_vocab_zero.json", with_mtp_extra(R"("vocab_size":0)"));
+  write_and_reject("mtp_vocab_neg.json", with_mtp_extra(R"("vocab_size":-1)"));
+  write_and_reject("mtp_unpadded_neg.json", with_mtp_extra(R"("unpadded_vocab_size":-5)"));
+  write_and_reject("mtp_unpadded_zero.json", with_mtp_extra(R"("unpadded_vocab_size":0)"));
+  write_and_reject(
+      "text_unpadded_zero.json",
+      std::string(R"({"model_type":"inkling2_loop","text_config":{"vocab_size":201024,"unpadded_vocab_size":0},"mtp_config":)") +
+          base_mtp + "}");
+  write_and_reject(
+      "dup_text_config.json",
+      std::string(
+          R"({"model_type":"inkling2_loop","text_config":{"vocab_size":100},"text_config":{"vocab_size":201024,"unpadded_vocab_size":200058},"mtp_config":)") +
+          base_mtp + "}");
+  write_and_reject(
+      "dup_top_vocab.json",
+      std::string(R"({"model_type":"inkling2_loop","vocab_size":100,"vocab_size":201024,"unpadded_vocab_size":200058,"mtp_config":)") +
+          base_mtp + "}");
+  write_and_reject(
+      "dup_text_vocab.json",
+      std::string(
+          R"({"model_type":"inkling2_loop","text_config":{"vocab_size":100,"vocab_size":201024,"unpadded_vocab_size":200058},"mtp_config":)") +
+          base_mtp + "}");
+
+  // IMH-04: oversized >1 MiB config fails, HF snapshot symlink succeeds, FIFO fails without blocking.
+  {
+    const fs::path big = tmp / "big_config.json";
+    std::ofstream out(big, std::ios::binary);
+    out << std::string((1ULL << 20) + 16, ' ');
+    out.close();
+    CHECK_THROWS(ParseMtpConfigJson(big.string()));
+  }
+  {
+    const fs::path blobs = tmp / "blobs";
+    const fs::path snap = tmp / "snapshots" / "rev1";
+    fs::create_directories(blobs);
+    fs::create_directories(snap);
+    fs::copy_file(good, blobs / "cfg_blob", fs::copy_options::overwrite_existing);
+    const fs::path sym_cfg = snap / "config.json";
+    fs::create_symlink("../../blobs/cfg_blob", sym_cfg);
+    CHECK(ParseMtpConfigJson(sym_cfg.string()) == kInkling2MiniMtp);
+  }
+  {
+    const fs::path fifo = tmp / "fifo_config.json";
+    CHECK(::mkfifo(fifo.c_str(), 0600) == 0);
+    ::alarm(10);
+    CHECK_THROWS(ParseMtpConfigJson(fifo.string()));
+    ::alarm(0);
+  }
 }
 
 static void TestValidateMtpPack(const fs::path& tmp) {

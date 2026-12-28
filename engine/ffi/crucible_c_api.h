@@ -28,9 +28,11 @@
  *     run out of device memory: after a failed load, prefer a new process.
  *   - Other internal checks of the engine (std::exit and std::abort on an invariant or a context overflow, and HIP
  *     errors on engine threads other than the caller's) still end the process.
- *   - crucible_engine_load sets HIP environment defaults (setenv of HSA_USERPTR_FOR_PAGED_MEM, HSA_USE_SVM and
- *     GPU_PINNED_MIN_XFER_SIZE; explicit values stay), and the engine reads CRUCIBLE_* variables during the load and
- *     crucible_session_create. Make these calls while no other thread reads or writes the environment.
+ *   - crucible_engine_load and crucible_serve_start apply HIP environment defaults (HSA_USERPTR_FOR_PAGED_MEM,
+ *     HSA_USE_SVM and GPU_PINNED_MIN_XFER_SIZE; explicit values stay) via setenv only in a single-threaded process.
+ *     In a multi-threaded process, pre-set all three variables before starting threads or the call fails closed
+ *     (errno = EPERM). The engine also reads CRUCIBLE_* variables during load and crucible_session_create; do not
+ *     mutate the environment concurrently.
  */
 #ifndef CRUCIBLE_C_API_H
 #define CRUCIBLE_C_API_H
@@ -129,7 +131,7 @@ typedef enum crucible_event_kind {
   CRUCIBLE_EVENT_OPENED = 1,
   CRUCIBLE_EVENT_TOKEN = 2,
   CRUCIBLE_EVENT_DONE = 3,
-  CRUCIBLE_EVENT_ERROR = 4,    /* only this request ended (its slot is free); message is set */
+  CRUCIBLE_EVENT_ERROR = 4,    /* only this request ended (its slot is free; also used for KV-pool preemption pauses); message is set */
   CRUCIBLE_EVENT_PART_END = 5  /* interleaved prefill: the end of one verify pass's events */
 } crucible_event_kind_t;
 

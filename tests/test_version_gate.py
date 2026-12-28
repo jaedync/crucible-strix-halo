@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from bundle_fakes import FIVE_PLUGINS, SIX_PLUGINS, write_bundle
+import contextlib
 import http.server
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -190,3 +192,106 @@ def test_manifest_rejects_dirty_or_mismatched_build_info(tmp_path, label, mutate
     write_bundle(assets, "v0.34.0", commit, change=lambda _entries, m: mutate(m))
     problems = version_gate.check_manifest("v0.34.0", repo, assets)
     assert problems and any(want in p for p in problems), (label, problems)
+
+
+@pytest.mark.parametrize("bad_url", [
+    "file:///etc/passwd",
+    "ftp://example.invalid/v1/models",
+    "http://example.invalid:8790",
+    "http://198.51.100.10:8790",
+    "https://user:pass@example.org:8790",
+    "http://127.0.0.1:8790?query=1",
+    "http://127.0.0.1:8790?",
+    "https://example.org?",
+    "https://example.org#",
+    "https://example.invalid/path#frag",
+])
+def test_check_served_rejects_unsafe_url_schemes_and_remote_http(tmp_path, bad_url, monkeypatch):
+    called = False
+
+    def fail_opener(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("network opener must not be called for invalid URL")
+
+    monkeypatch.setattr(version_gate.urllib.request, "build_opener", fail_opener)
+    key = tmp_path / "key"
+    key.write_text("secret-token\n")
+    with pytest.raises(version_gate.GateError):
+        version_gate.check_served("v0.34.0", bad_url, key_file=key)
+    assert not called
+    done = cli("v0.34.0", "--url", bad_url)
+    assert done.returncode == 2
+
+
+def test_check_served_caps_response_size(monkeypatch):
+    class FakeReply:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+            self._pos = 0
+
+        def read(self, n: int = -1) -> bytes:
+            if n < 0:
+                chunk = self._payload[self._pos:]
+                self._pos = len(self._payload)
+                return chunk
+            chunk = self._payload[self._pos:self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class FakeOpener:
+        def open(self, _req, timeout=15):
+            return FakeReply(b'{"crucible_version":"0.34.0","pad":"' + b"x" * (2 << 20) + b'"}')
+
+    monkeypatch.setattr(version_gate.urllib.request, "build_opener", lambda *_a: FakeOpener())
+    problems = version_gate.check_served("v0.34.0", "https://example.invalid:8790")
+    assert problems and any("size" in p.lower() or "bytes" in p.lower() or "large" in p.lower() for p in problems), problems
+
+
+@contextlib.contextmanager
+def _no_hang(seconds: int = 3):
+    def _timeout(_signum, _frame):
+        raise TimeoutError(f"operation blocked for {seconds}s (possible FIFO deadlock)")
+    prev = signal.signal(signal.SIGALRM, _timeout)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, prev)
+
+
+def test_check_served_rejects_symlink_fifo_and_crlf_key_file(tmp_path):
+    real_key = tmp_path / "real.key"
+    real_key.write_text("tok\n")
+    sym_key = tmp_path / "sym.key"
+    sym_key.symlink_to(real_key)
+    with pytest.raises(version_gate.GateError):
+        version_gate.check_served("v0.34.0", "https://example.invalid", key_file=sym_key)
+
+    fifo_key = tmp_path / "fifo.key"
+    os.mkfifo(fifo_key)
+    with _no_hang(3), pytest.raises(version_gate.GateError):
+        version_gate.check_served("v0.34.0", "https://example.invalid", key_file=fifo_key)
+
+    crlf_key = tmp_path / "crlf.key"
+    crlf_key.write_text("tok\r\nX-Injected: 1")
+    with pytest.raises(version_gate.GateError):
+        version_gate.check_served("v0.34.0", "https://example.invalid", key_file=crlf_key)
+
+
+def test_check_manifest_rejects_fifo_sums_file(tmp_path):
+    repo, commit = make_tagged_repo(tmp_path / "pub", "v0.34.0")
+    assets = make_assets(tmp_path / "dist", "v0.34.0", commit)
+    (assets / "SHA256SUMS").unlink()
+    os.mkfifo(assets / "SHA256SUMS")
+    with _no_hang(3):
+        problems = version_gate.check_manifest("v0.34.0", repo, assets)
+    assert problems
+

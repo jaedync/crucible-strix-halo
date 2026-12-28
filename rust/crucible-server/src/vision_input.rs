@@ -15,6 +15,16 @@ pub fn image_url_of(part: &Value) -> Result<Option<String>, ApiError> {
 /// The max_images check, then decode_url(url, vision, sum(image.tokens for image in images)).
 /// vision: the Service option (VisionSettings::to_value); rpc.rs checks it when the service starts.
 pub fn decode_url(url: &str, vision: &Value, images: &[VisionImage]) -> Result<VisionImage, ApiError> {
+    let mut png_text_budget = vision::MAX_REQUEST_PNG_TEXT_BYTES;
+    decode_url_with_png_budget(url, vision, images, &mut png_text_budget)
+}
+
+pub fn decode_url_with_png_budget(
+    url: &str,
+    vision: &Value,
+    images: &[VisionImage],
+    png_text_budget: &mut usize,
+) -> Result<VisionImage, ApiError> {
     let settings = VisionSettings::from_value(vision).map_err(|message| ApiError::status(message, 500))?;
     if images.len() as i64 >= settings.max_images {
         return Err(ApiError::param(
@@ -23,7 +33,7 @@ pub fn decode_url(url: &str, vision: &Value, images: &[VisionImage]) -> Result<V
         ));
     }
     let used: i64 = images.iter().map(VisionImage::tokens).sum();
-    vision::decode_url(url, &settings, used)
+    vision::decode_url_with_png_budget(url, &settings, used, png_text_budget)
 }
 
 /// The key of a VisionImage in the Request value that the test adapter reads (server/tests/rust_parity/codec.py).

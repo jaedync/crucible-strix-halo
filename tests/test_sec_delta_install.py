@@ -133,7 +133,7 @@ class VenvPackageTest(unittest.TestCase):
         real = '"$(PATH="$SHIM_REAL_PATH" command -v python3)"'
         (w.shims / "python3").write_text(
             f'#!/bin/sh\nprintf "python3 %s\\n" "$*" >> "{w.log}"\n'
-            f'case "$*" in "-m venv"*) [ -f "{flag}" ] || {{ echo "ensurepip is not available" >&2; exit 1; }} ;; esac\n'
+            f'case "$*" in "-I -m venv"*) [ -f "{flag}" ] || {{ echo "ensurepip is not available" >&2; exit 1; }} ;; esac\n'
             f'exec {real} "$@"\n')
         sudo = (w.shims / "sudo").read_text()
         (w.shims / "sudo").write_text(sudo.replace("exit 0\n", f'case "$*" in *python3-venv*) : > "{flag}" ;; esac\nexit 0\n'))
@@ -191,6 +191,40 @@ class VenvPackageTest(unittest.TestCase):
                                   capture_output=True, text=True).stdout.strip()
         self.assertEqual(pkg("debian"), "python3-venv")
         self.assertEqual((pkg("arch"), pkg("fedora")), ("", ""))
+
+    def test_ci_h2_venv_works_ignores_malicious_cwd_venv_py(self):
+        w = ish.Env(self)
+        w.os_release.write_text("ID=ubuntu\n")
+        poison_dir = w.t / "downloads"
+        poison_dir.mkdir()
+        marker = w.home / "cwd_venv_pwned"
+        (poison_dir / "venv.py").write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\n"
+        )
+        r = subprocess.run(
+            ["bash", str(ish.INSTALL), "--setup", "--model", "flash-next", "--ngram16", "yes", "--yes"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=w.env(),
+            start_new_session=True,
+            cwd=poison_dir,
+            timeout=120,
+        )
+        self.assertFalse(marker.exists(), f"install.sh executed $PWD/venv.py! output={r.stdout + r.stderr}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_ci_h2_python_probes_ignore_pythonpath_injection(self):
+        w = ish.Env(self)
+        poison_dir = w.t / "pypath"
+        poison_dir.mkdir()
+        marker = w.home / "pythonpath_pwned"
+        (poison_dir / "sitecustomize.py").write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\n"
+        )
+        r = w.install("--yes", PYTHONPATH=str(poison_dir))
+        self.assertFalse(marker.exists(), f"install.sh executed PYTHONPATH sitecustomize.py! output={r.stdout + r.stderr}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

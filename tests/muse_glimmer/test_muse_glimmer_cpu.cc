@@ -31,6 +31,9 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -639,6 +642,257 @@ void TestReviewRegressionsH6M3() {
   assert(std::fabs(parsed.rope_theta - 250000.0f) < 1.0f);
 }
 
+template <class Fn>
+int CountOpens(const fs::path& path, Fn&& fn) {
+  const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  assert(fd >= 0 && ::inotify_add_watch(fd, path.c_str(), IN_OPEN | IN_ACCESS | IN_CLOSE_NOWRITE) >= 0);
+  fn();
+  int opens = 0;
+  alignas(inotify_event) char buf[4096];
+  for (ssize_t n; (n = ::read(fd, buf, sizeof(buf))) > 0;) {
+    for (ssize_t i = 0; i < n;) {
+      const auto* e = reinterpret_cast<const inotify_event*>(buf + i);
+      assert((e->mask & IN_Q_OVERFLOW) == 0);
+      opens += (e->mask & IN_OPEN) != 0;
+      i += ssize_t(sizeof(inotify_event) + e->len);
+    }
+  }
+  ::close(fd);
+  return opens;
+}
+
+template <class Fn>
+void ExpectThrows(Fn&& fn) {
+  bool threw = false;
+  try {
+    fn();
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  assert(threw);
+}
+
+void TestSecurityPr9(const fs::path& root) {
+  // IMH-02 & L4: saturating DFlashRingKvBytes and sliding_window <= max_context guard.
+  {
+    auto bad_sw = kMuseGlimmerTinyDFlash;
+    bad_sw.sliding_window = bad_sw.max_context + 1;
+    assert(!bad_sw.IsValid());
+
+    auto huge = kMuseGlimmerTinyDFlash;
+    huge.layers = 1 << 20;
+    huge.sliding_window = 1 << 28;
+    huge.max_context = 1 << 28;
+    huge.q_heads = 1 << 20;
+    huge.kv_heads = 1 << 20;
+    huge.head_dim = 2;
+    assert(huge.IsValid());
+    assert(DFlashRingKvBytes(huge) == std::numeric_limits<uint64_t>::max());
+
+    // IMH-02: checked Align256, CheckedAlignUp, and CheckedIntSize throw std::overflow_error.
+    auto expect_ovf = [](auto&& fn) {
+      bool threw = false;
+      try {
+        (void)fn();
+      } catch (const std::overflow_error&) {
+        threw = true;
+      }
+      assert(threw);
+    };
+    assert(Align256(0) == 0 && Align256(1) == 256 && Align256(256) == 256);
+    assert(CheckedAlignUp(202048, 128) == 202112);
+    assert(CheckedIntSize(size_t(std::numeric_limits<int>::max())) == std::numeric_limits<int>::max());
+    expect_ovf([] { return Align256(std::numeric_limits<size_t>::max() - 10); });
+    expect_ovf([] { return CheckedAlignUp(std::numeric_limits<size_t>::max(), 128); });
+    expect_ovf([] { return CheckedIntSize(size_t(std::numeric_limits<int>::max()) + 1); });
+  }
+
+  // IMH-07: fail-closed DFlash & target config parsers.
+  {
+    // rope_parameters.rope_type="yarn" + top-level rope_theta must throw.
+    std::string df_yarn = MakeTinyDFlashConfigJson(kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers);
+    const size_t rp = df_yarn.find(R"("rope_type":"default")");
+    assert(rp != std::string::npos);
+    df_yarn.replace(rp, 21, R"("rope_type":"yarn")");
+    df_yarn.insert(1, R"("rope_theta":500000.0,)");
+    ExpectThrows([&] { (void)ParseDFlashConfigText(df_yarn, kMuseGlimmerTiny); });
+
+    // rope_parameters missing rope_type + top-level rope_theta must throw.
+    std::string df_no_type = MakeTinyDFlashConfigJson(kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers);
+    const size_t rt = df_no_type.find(R"(,"rope_type":"default")");
+    assert(rt != std::string::npos);
+    df_no_type.erase(rt, 22);
+    df_no_type.insert(1, R"("rope_theta":500000.0,)");
+    ExpectThrows([&] { (void)ParseDFlashConfigText(df_no_type, kMuseGlimmerTiny); });
+
+    // Mismatched top-level and rope_parameters rope_theta must throw.
+    std::string df_mismatch = MakeTinyDFlashConfigJson(kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers);
+    df_mismatch.insert(1, R"("rope_theta":10000.0,)");
+    ExpectThrows([&] { (void)ParseDFlashConfigText(df_mismatch, kMuseGlimmerTiny); });
+
+    // hidden_activation="gelu" + hidden_act="silu" must throw.
+    const std::string base_target = MakeTinyTargetConfigJson(kMuseGlimmerTiny);
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("hidden_activation":"silu")");
+      assert(p != std::string::npos);
+      s.replace(p, 26, R"("hidden_activation":"gelu","hidden_act":"silu")");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    // Unknown RoPE key (factor) must throw (outer and leaf).
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("rope_type":"default")");
+      assert(p != std::string::npos);
+      s.replace(p, 21, R"("rope_type":"default","factor":2.0)");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    ExpectThrows([&] {
+      (void)ParseMuseGlimmerConfigText(R"({
+        "model_type": "muse_glimmer",
+        "text_config": {
+          "model_type": "muse_glimmer_text",
+          "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 8,
+          "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 250,
+          "sliding_window": 8, "max_position_embeddings": 64,
+          "rope_parameters": {
+            "sliding_attention": {"rope_type": "default", "rope_theta": 500000.0, "factor": 2.0},
+            "full_attention": {"rope_theta": 0.0}
+          }
+        }
+      })");
+    });
+    // Duplicate RoPE keys and duplicate top-level keys must throw.
+    ExpectThrows([&] {
+      (void)ParseMuseGlimmerConfigText(R"({
+        "model_type": "muse_glimmer",
+        "text_config": {
+          "model_type": "muse_glimmer_text",
+          "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 8,
+          "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 250,
+          "sliding_window": 8, "max_position_embeddings": 64,
+          "rope_parameters": {
+            "sliding_attention": {"rope_type": "yarn", "rope_type": "default", "rope_theta": 500000.0},
+            "full_attention": {"rope_theta": 0.0}
+          }
+        }
+      })");
+    });
+    {
+      std::string s = base_target;
+      s.insert(1, R"("model_type":"muse_glimmer",)");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    // Invalid top-level model_type and non-object text_config must throw.
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("model_type":"muse_glimmer")");
+      assert(p != std::string::npos);
+      s.replace(p, 27, R"("model_type":"llama")");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(R"({"model_type":"muse_glimmer","text_config":null})"); });
+    // eos_token_id: [4294967298] and [] must throw.
+    for (const char* bad_eos : {"[4294967298]", "[]"}) {
+      std::string s = base_target;
+      const std::string want = R"("eos_token_id":)" + std::to_string(kMuseGlimmerTiny.eos);
+      const size_t p = s.find(want);
+      assert(p != std::string::npos);
+      s.replace(p, want.size(), std::string(R"("eos_token_id":)") + bad_eos);
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    // Empty layer_types: [] and layer_rope_theta: [] must throw.
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("layer_types":[)");
+      const size_t q = s.find(']', p);
+      assert(p != std::string::npos && q != std::string::npos);
+      s.replace(p, q - p + 1, R"("layer_types":[])");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+    {
+      std::string s = base_target;
+      const size_t p = s.find(R"("layer_rope_theta":[)");
+      const size_t q = s.find(']', p);
+      assert(p != std::string::npos && q != std::string::npos);
+      s.replace(p, q - p + 1, R"("layer_rope_theta":[])");
+      ExpectThrows([&] { (void)ParseMuseGlimmerConfigText(s); });
+    }
+  }
+
+  // SEC-19 & IMH-04: bpe==0, malformed JSON, single-open load, HF symlinks, FIFO reject.
+  {
+    const std::string bad_dtype = R"({"x":{"dtype":"Q99","shape":[4096],"data_offsets":[0,0]}})";
+    ExpectThrows([&] { (void)ParseDFlashSafetensorsHeader(bad_dtype, bad_dtype.size(), 8 + bad_dtype.size(), "bad"); });
+    const std::string bad_json = "{bad";
+    ExpectThrows([&] { (void)ParseDFlashSafetensorsHeader(bad_json, bad_json.size(), 8 + bad_json.size(), "bad"); });
+
+    const fs::path sec_dir = root / "sec_pr9";
+    fs::remove_all(sec_dir);
+    const fs::path raw_df = CreateSyntheticDFlashPack(sec_dir / "raw_df", kMuseGlimmerTinyDFlash, kMuseGlimmerTiny.layers,
+                                                      /*exl3=*/true, 901);
+    const fs::path blobs = sec_dir / "blobs";
+    const fs::path snap = sec_dir / "snapshots" / "rev1";
+    fs::create_directories(blobs);
+    fs::create_directories(snap);
+    const fs::path blob_st = blobs / "df_st";
+    const fs::path blob_cfg = blobs / "df_cfg";
+    fs::copy_file(raw_df / "model.safetensors", blob_st);
+    fs::copy_file(raw_df / "config.json", blob_cfg);
+    const fs::path sym_st = snap / "model.safetensors";
+    const fs::path sym_cfg = snap / "config.json";
+    fs::create_symlink("../../blobs/df_st", sym_st);
+    fs::create_symlink("../../blobs/df_cfg", sym_cfg);
+
+    assert(ParseDFlashConfigJson(sym_cfg.string(), kMuseGlimmerTiny) == kMuseGlimmerTinyDFlash);
+    assert(CountOpens(blob_st, [&] {
+             const auto sum = ValidateDFlashPack(sym_st.string(), kMuseGlimmerTinyDFlash);
+             assert(sum.format == PackFormat::kExl3Mul1);
+           }) == 1);
+    assert(CountOpens(blob_st, [&] {
+             const auto w = LoadDFlashWeights(sym_st.string(), kMuseGlimmerTinyDFlash);
+             assert(w.format == PackFormat::kExl3Mul1);
+           }) == 1);
+
+    // Shape mismatch in ReadFloatF32 / ReadFloatAsBf16 fails closed.
+    {
+      const dflash_detail::ScopedFd sfd(sym_st.string());
+      const auto hdr = dflash_detail::ReadHeaderFromFd(sfd, sym_st.string());
+      assert(dflash_detail::ReadFloatF32(hdr, sfd.fd, "norm.weight", {kMuseGlimmerTinyDFlash.hidden}).size() ==
+             size_t(kMuseGlimmerTinyDFlash.hidden));
+      ExpectThrows([&] {
+        (void)dflash_detail::ReadFloatF32(hdr, sfd.fd, "norm.weight", {kMuseGlimmerTinyDFlash.hidden - 1});
+      });
+      ExpectThrows([&] {
+        (void)dflash_detail::ReadFloatAsBf16(hdr, sfd.fd, "norm.weight", {kMuseGlimmerTinyDFlash.hidden + 1});
+      });
+    }
+
+    // IsMuseGlimmerCheckpoint rejects malformed trailing JSON after valid model_type.
+    {
+      const fs::path bad_chk = sec_dir / "bad_chk";
+      fs::create_directories(bad_chk);
+      std::ofstream out(bad_chk / "config.json", std::ios::binary);
+      out << R"({"model_type":"muse_glimmer", GARBAGE)";
+      out.close();
+      assert(!IsMuseGlimmerCheckpoint(bad_chk.string()));
+    }
+
+    // FIFO must fail immediately without blocking.
+    const fs::path fifo_cfg = sec_dir / "fifo_config.json";
+    const fs::path fifo_st = sec_dir / "fifo_model.safetensors";
+    assert(::mkfifo(fifo_cfg.c_str(), 0600) == 0);
+    assert(::mkfifo(fifo_st.c_str(), 0600) == 0);
+    ::alarm(10);
+    ExpectThrows([&] { (void)ReadConfigFileBounded(fifo_cfg.string()); });
+    ExpectThrows([&] { (void)ParseDFlashConfigJson(fifo_cfg.string(), kMuseGlimmerTiny); });
+    ExpectThrows([&] { (void)ReadDFlashSafetensorsHeader(fifo_st.string()); });
+    ExpectThrows([&] { (void)ValidateDFlashPack(fifo_st.string(), kMuseGlimmerTinyDFlash); });
+    ExpectThrows([&] { (void)LoadDFlashWeights(fifo_st.string(), kMuseGlimmerTinyDFlash); });
+    ::alarm(0);
+  }
+}
+
 void TestVerifyDispatch() {
   constexpr auto g = kMuseGlimmer15_30B;
   constexpr size_t cap = 32u * 2 * 2 * g.intermediate;
@@ -1122,6 +1376,7 @@ int main(int argc, char** argv) {
   TestGeometryAndConfig();
   TestVisionPack(root);
   TestReviewRegressionsH6M3();
+  TestSecurityPr9(root);
   TestVerifyDispatch();
   TestFrontSplitsAndGraphCache();
   TestTargetMathAndPrefillVsDecode(root);

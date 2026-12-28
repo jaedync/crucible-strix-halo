@@ -75,14 +75,15 @@ inline crucible::inkling2::Inkling2Geometry SupportedGeometry(int hidden, int la
 // Reads hidden_size and num_hidden_layers from DIR/config.json (preferring text_config) and maps to the supported
 // compile-time Inkling 2 geometry (kInkling2Mini or kInkling2Tiny). Fails closed on unsupported geometries.
 inline crucible::inkling2::Inkling2Geometry ResolveInkling2Geometry(const std::string& dir) {
-  if (!crucible::inkling2::IsInkling2Checkpoint(dir)) {
+  std::string text;
+  try {
+    text = crucible::inkling2::ReadConfigFileBounded(dir + "/config.json");
+  } catch (const std::exception& e) {
+    throw Failure(CRUCIBLE_E_CONFIG, e.what());
+  }
+  if (!crucible::inkling2::IsInkling2ConfigText(text)) {
     throw Failure(CRUCIBLE_E_CONFIG, "inkling2 plugin: checkpoint is not model_type \"inkling2_loop\": " + dir);
   }
-  std::ifstream f(dir + "/config.json", std::ios::binary);
-  if (!f) throw Failure(CRUCIBLE_E_CONFIG, "inkling2 plugin: cannot open config.json in " + dir);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  const std::string text = ss.str();
 
   int hidden = -1;
   int layers = -1;
@@ -181,7 +182,11 @@ inline std::optional<crucible::inkling2::Inkling2MtpGeometry> TryReadInkling2Mtp
            key.starts_with("markov_head.") || key.starts_with("layers.");
   });
   if (!indexed) {
-    if (!std::ifstream(checkpoint_dir + "/mtp.safetensors", std::ios::binary)) return std::nullopt;
+    try {
+      if (!crucible::inkling2::RegularFileExistsNonBlocking(checkpoint_dir + "/mtp.safetensors")) return std::nullopt;
+    } catch (const std::exception& e) {
+      throw Failure(CRUCIBLE_E_CONFIG, e.what());
+    }
     ck.AddFile("mtp.safetensors");
   }
 

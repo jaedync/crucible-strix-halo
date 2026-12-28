@@ -240,13 +240,56 @@ inline Exl3LinearMeta ValidateExl3Linear(st::Checkpoint& ck, const std::string& 
   return Exl3LinearMeta{prefix, in_dim, out_dim, k, marker, has_bias};
 }
 
+[[noreturn]] inline void ThrowMixedLinear(const std::string& prefix) {
+  throw std::runtime_error("glm5_next pack: mixed dense/EXL3 tensors on " + prefix);
+}
+
+inline void RejectExl3Tensors(const st::Checkpoint& ck, const std::string& prefix) {
+  for (const char* suffix : {".trellis", ".suh", ".svh", ".mul1", ".mcg", ".out_scales"}) {
+    if (ck.Has(prefix + suffix)) ThrowMixedLinear(prefix);
+  }
+}
+
+// A linear in an EXL3 pack can stay dense (community packs with a dense indexer.wq_b, vision linear or lm_head).
+// Each prefix decides for itself, as the uploader does. Without either tensor, the EXL3 check names the missing trellis.
+inline bool IsExl3Prefix(const st::Checkpoint& ck, const std::string& prefix, bool exl3_pack) {
+  return exl3_pack && (ck.Has(prefix + ".trellis") || !ck.Has(prefix + ".weight"));
+}
+
+// The width code of a trellis that the uploader can size and split into tiles.
+inline int RequireUploadTrellis(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
+                                bool allow_half_width) {
+  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 || (out_dim % 128) != 0) {
+    throw std::invalid_argument("glm5_next pack: EXL3 matrix dims must be positive multiples of 128 on " + prefix);
+  }
+  if (ck.Has(prefix + ".weight")) ThrowMixedLinear(prefix);
+  const st::TensorInfo tr = RequireTensor(ck, prefix + ".trellis");
+  if (tr.dtype != "I16" || tr.shape.size() != 3 || tr.shape[0] != in_dim / 16 || tr.shape[1] != out_dim / 16) {
+    throw std::runtime_error("glm5_next pack: bad trellis dtype or shape on " + prefix);
+  }
+  const int k = Glm5NextTrellisK(tr.shape[2], allow_half_width);
+  if (k == 0) throw std::runtime_error("glm5_next pack: unsupported trellis K width on " + prefix);
+  return k;
+}
+
+inline st::TensorInfo RequireUploadWeight(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim) {
+  RejectExl3Tensors(ck, prefix);
+  const st::TensorInfo wi = RequireTensor(ck, prefix + ".weight");
+  if (in_dim <= 0 || out_dim <= 0 || !IsFloatDtype(wi.dtype) || wi.shape != std::vector<int64_t>{out_dim, in_dim}) {
+    throw std::runtime_error("glm5_next pack: bad dense weight dtype or shape on " + prefix);
+  }
+  return wi;
+}
+
 inline void ValidateLinear(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim, bool exl3,
                            bool require_bias, bool allow_optional_bias, Glm5NextPackSummary& out,
                            bool allow_half_width = false) {
   if (exl3) {
+    if (ck.Has(prefix + ".weight")) ThrowMixedLinear(prefix);
     out.linears.push_back(
         ValidateExl3Linear(ck, prefix, in_dim, out_dim, require_bias, allow_optional_bias, allow_half_width, out));
   } else {
+    RejectExl3Tensors(ck, prefix);
     RequireFloatShape(ck, prefix + ".weight", {out_dim, in_dim}, out);
     if (require_bias || (allow_optional_bias && ck.Has(prefix + ".bias"))) {
       RequireFloatShape(ck, prefix + ".bias", {out_dim}, out);
@@ -327,15 +370,7 @@ inline void ValidateMlaDsaAttn(st::Checkpoint& ck, const std::string& lp, const 
   // Community EXL3 packs (e.g. tekosML/GLM-5.3-Flash-EXL3-91GB) store indexer.wq_b.weight as
   // unquantized F16/BF16/F32 instead of an EXL3 trellis; fall back when .weight is present without EXL3 tensors.
   const std::string wq_b = ap + "indexer.wq_b";
-  const bool wq_b_has_trellis = ck.Has(wq_b + ".trellis");
-  const bool wq_b_has_weight = ck.Has(wq_b + ".weight");
-  const bool wq_b_exl3 = exl3 && (wq_b_has_trellis || !wq_b_has_weight);
-  if ((wq_b_exl3 && wq_b_has_weight) ||
-      (!wq_b_exl3 && (wq_b_has_trellis || ck.Has(wq_b + ".suh") || ck.Has(wq_b + ".svh") ||
-                      ck.Has(wq_b + ".mul1") || ck.Has(wq_b + ".mcg") || ck.Has(wq_b + ".out_scales")))) {
-    throw std::runtime_error("glm5_next pack: mixed dense/EXL3 tensors on " + wq_b);
-  }
-  ValidateLinear(ck, wq_b, g.q_lora_rank, g.IndexerQWidth(), wq_b_exl3, false, false, out);
+  ValidateLinear(ck, wq_b, g.q_lora_rank, g.IndexerQWidth(), IsExl3Prefix(ck, wq_b, exl3), false, false, out);
   RequireFloatShape(ck, ap + "indexer.wk.weight", {g.index_head_dim, g.hidden_size}, out);
   RequireFloatShape(ck, ap + "indexer.k_norm.weight", {g.index_head_dim}, out);
   RequireFloatShape(ck, ap + "indexer.k_norm.bias", {g.index_head_dim}, out);
@@ -381,6 +416,10 @@ inline void ValidateMoeMlp(st::Checkpoint& ck, const std::string& lp, const Glm5
 
 inline void ValidateVisionTower(st::Checkpoint& ck, const Glm5NextVisionGeometry& v, bool exl3,
                                 Glm5NextPackSummary& out) {
+  const auto validate_linear = [&](const std::string& prefix, int in_dim, int out_dim, bool require_bias,
+                                   bool allow_optional_bias) {
+    ValidateLinear(ck, prefix, in_dim, out_dim, IsExl3Prefix(ck, prefix, exl3), require_bias, allow_optional_bias, out);
+  };
   const int64_t qkv_rows = CheckedMulInt64(3, v.hidden_size, "3*vision.hidden_size");
   RequireFloatShape(ck, "model.visual.patch_embed.proj.weight",
                     {v.hidden_size, v.in_channels, v.temporal_patch_size, v.patch_size, v.patch_size}, out);
@@ -393,7 +432,13 @@ inline void ValidateVisionTower(st::Checkpoint& ck, const Glm5NextVisionGeometry
     RequireFloatAnyShape(ck, bp + "attn.q_norm.weight", {{v.HeadDim()}, {v.hidden_size}}, out);
     RequireFloatAnyShape(ck, bp + "attn.k_norm.weight", {{v.HeadDim()}, {v.hidden_size}}, out);
 
-    const bool has_split_exl3 = exl3 && ck.Has(bp + "attn.q_proj.trellis");
+    // The uploader takes either three EXL3 projections or the fused dense qkv, so a partial split is an error.
+    RejectExl3Tensors(ck, bp + "attn.qkv");
+    const bool has_split_exl3 = exl3 && (ck.Has(bp + "attn.q_proj.trellis") || ck.Has(bp + "attn.k_proj.trellis") ||
+                                         ck.Has(bp + "attn.v_proj.trellis"));
+    if (!has_split_exl3) {
+      for (const char* name : {"attn.q_proj", "attn.k_proj", "attn.v_proj"}) RejectExl3Tensors(ck, bp + name);
+    }
     if (has_split_exl3) {
       ValidateLinear(ck, bp + "attn.q_proj", v.hidden_size, v.hidden_size, true, v.attention_bias, false, out);
       ValidateLinear(ck, bp + "attn.k_proj", v.hidden_size, v.hidden_size, true, v.attention_bias, false, out);
@@ -415,14 +460,10 @@ inline void ValidateVisionTower(st::Checkpoint& ck, const Glm5NextVisionGeometry
       throw std::runtime_error("glm5_next pack: missing vision QKV tensors at " + bp);
     }
 
-    const bool block_exl3 = exl3 && ck.Has(bp + "attn.proj.trellis");
-    ValidateLinear(ck, bp + "attn.proj", v.hidden_size, v.hidden_size, block_exl3, v.attention_bias, false, out);
-    const bool mlp_exl3 = exl3 && ck.Has(bp + "mlp.gate_proj.trellis");
-    ValidateLinear(ck, bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, mlp_exl3, v.attention_bias, false,
-                   out);
-    ValidateLinear(ck, bp + "mlp.up_proj", v.hidden_size, v.intermediate_size, mlp_exl3, v.attention_bias, false, out);
-    ValidateLinear(ck, bp + "mlp.down_proj", v.intermediate_size, v.hidden_size, mlp_exl3, v.attention_bias, false,
-                   out);
+    validate_linear(bp + "attn.proj", v.hidden_size, v.hidden_size, v.attention_bias, false);
+    validate_linear(bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, v.attention_bias, false);
+    validate_linear(bp + "mlp.up_proj", v.hidden_size, v.intermediate_size, v.attention_bias, false);
+    validate_linear(bp + "mlp.down_proj", v.intermediate_size, v.hidden_size, v.attention_bias, false);
     ++out.num_vision_blocks_validated;
   }
 
@@ -435,16 +476,12 @@ inline void ValidateVisionTower(st::Checkpoint& ck, const Glm5NextVisionGeometry
   const int merged_in = static_cast<int>(ds.shape[0]);
   RequireFloatShape(ck, "model.visual.downsample.bias", {merged_in}, out);
 
-  const bool merger_exl3 = exl3 && ck.Has("model.visual.merger.proj.trellis");
-  ValidateLinear(ck, "model.visual.merger.proj", merged_in, v.out_hidden_size, merger_exl3, false, true, out);
+  validate_linear("model.visual.merger.proj", merged_in, v.out_hidden_size, false, true);
   RequireFloatShape(ck, "model.visual.merger.post_projection_norm.weight", {v.out_hidden_size}, out);
   RequireFloatShape(ck, "model.visual.merger.post_projection_norm.bias", {v.out_hidden_size}, out);
-  ValidateLinear(ck, "model.visual.merger.gate_proj", v.out_hidden_size, v.projection_intermediate_size, merger_exl3,
-                 false, true, out);
-  ValidateLinear(ck, "model.visual.merger.up_proj", v.out_hidden_size, v.projection_intermediate_size, merger_exl3,
-                 false, true, out);
-  ValidateLinear(ck, "model.visual.merger.down_proj", v.projection_intermediate_size, v.out_hidden_size, merger_exl3,
-                 false, true, out);
+  validate_linear("model.visual.merger.gate_proj", v.out_hidden_size, v.projection_intermediate_size, false, true);
+  validate_linear("model.visual.merger.up_proj", v.out_hidden_size, v.projection_intermediate_size, false, true);
+  validate_linear("model.visual.merger.down_proj", v.projection_intermediate_size, v.out_hidden_size, false, true);
 }
 
 }  // namespace detail
@@ -475,8 +512,8 @@ inline Glm5NextPackSummary ValidateGlm5NextPack(st::Checkpoint& ck, const Glm5Ne
   detail::RequireFloatShape(ck, "model.language_model.embed_tokens.weight", {g.vocab_size, g.hidden_size}, out);
   detail::RequireFloatShape(ck, "model.language_model.norm.weight", {g.hidden_size}, out);
   if (!g.tie_word_embeddings) {
-    const bool head_exl3 = exl3 && ck.Has("lm_head.trellis");
-    detail::ValidateLinear(ck, "lm_head", g.hidden_size, g.vocab_size, head_exl3, false, false, out);
+    detail::ValidateLinear(ck, "lm_head", g.hidden_size, g.vocab_size, detail::IsExl3Prefix(ck, "lm_head", exl3), false,
+                           false, out);
   }
 
   for (int l = 0; l < g.num_hidden_layers; ++l) {

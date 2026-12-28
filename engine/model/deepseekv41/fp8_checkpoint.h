@@ -4,6 +4,59 @@
 
 namespace crucible::deepseekv41 {
 
+// stat follows the shard links of a Hugging Face snapshot and does not block on a FIFO. The result is not valid when
+// the file is missing: the later open reports that with the shard name.
+inline Dsv41ShardIdentity StatDsv41Shard(const std::string& path) {
+  struct stat sb{};
+  if (::stat(path.c_str(), &sb) != 0) return {};
+  if (!S_ISREG(sb.st_mode)) throw std::runtime_error("deepseek_v41: not a regular shard file: " + st::BaseName(path));
+  return Dsv41ShardIdentity::Of(sb);
+}
+
+inline Dsv41ShardIdentity PinDsv41Shard(const std::string& path) {
+  auto pin = std::make_shared<const detail::ScopedFd>(::open(path.c_str(), O_PATH | O_CLOEXEC));
+  if (pin->fd < 0 && errno == ENOENT) return {};
+  struct stat sb{};
+  if (pin->fd < 0 || ::fstat(pin->fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+    throw std::runtime_error("deepseek_v41: cannot open a regular shard file: " + st::BaseName(path));
+  }
+  auto id = Dsv41ShardIdentity::Of(sb);
+  id.pin = std::move(pin);
+  return id;
+}
+
+// A shard that is open for payload reads. It must be the file that supplied the offsets (expected, when valid).
+class Dsv41ShardFile {
+ public:
+  Dsv41ShardFile(const std::string& path, const Dsv41ShardIdentity& expected)
+      : file_(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)), name_(st::BaseName(path)) {
+    if (file_.fd < 0) throw std::runtime_error("deepseek_v41: cannot open shard " + name_ + ": " + std::strerror(errno));
+    struct stat sb{};
+    if (::fstat(file_.fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0) {
+      throw std::runtime_error("deepseek_v41: not a regular shard file: " + name_);
+    }
+    id_ = Dsv41ShardIdentity::Of(sb);
+    Require(expected);
+  }
+  int Fd() const noexcept { return file_.fd; }
+  void Require(const Dsv41ShardIdentity& expected) const {
+    if (expected.valid && expected != id_) {
+      throw std::runtime_error("deepseek_v41: shard changed after validation: " + name_);
+    }
+  }
+  void RequireRange(uint64_t offset, uint64_t bytes) const {
+    const auto size = static_cast<uint64_t>(id_.size);
+    if (offset > size || bytes > size - offset) {
+      throw std::runtime_error("deepseek_v41: read range lies outside shard " + name_);
+    }
+  }
+
+ private:
+  detail::ScopedFd file_;
+  std::string name_;
+  Dsv41ShardIdentity id_;
+};
+
 // The common safetensors parser rejects a whole shard if it contains UE8M0.
 // Reuse the Engram parser for these packs, including the other tensors in the
 // same shard. Keep only metadata and the four-byte codebook markers on host.
@@ -21,13 +74,32 @@ class Dsv41TensorReader {
   st::Checkpoint& Index() { return index_; }
   bool Has(const std::string& name) const { return index_.Has(name); }
   void PrefetchMarkers() {
-    if (!block_scaled_) index_.Prefetch(index_.NamesEndingWith(".mul1"), 16, sizeof(uint32_t));
+    if (block_scaled_) return;
+    const auto names = index_.NamesEndingWith(".mul1");
+    for (const auto& name : names) (void)Info(name);  // Prefetch maps the shards, so take their identities first.
+    index_.Prefetch(names, 16, sizeof(uint32_t));
+  }
+
+  // The identity of a shard at its first header read. Not valid before that read.
+  Dsv41ShardIdentity ShardIdentity(const std::string& file) const {
+    const auto it = shard_ids_.find(file);
+    return it == shard_ids_.end() ? Dsv41ShardIdentity{} : it->second;
   }
 
   const st::TensorInfo& Info(const std::string& name) {
-    if (!block_scaled_) return index_.Info(name);
     const auto& map = index_.IndexMap();
     const auto owner = map.find(name);
+    if (!block_scaled_) {
+      if (owner == map.end() || shard_ids_.contains(owner->second)) return index_.Info(name);
+      const std::string path = index_.PathOf(owner->second);
+      auto before = PinDsv41Shard(path);
+      const auto& ti = index_.Info(name);
+      if (StatDsv41Shard(path) != before) {
+        throw std::runtime_error("deepseek_v41: shard changed during validation: " + owner->second);
+      }
+      if (before.valid) shard_ids_.emplace(owner->second, std::move(before));
+      return ti;
+    }
     if (owner == map.end()) throw std::runtime_error("deepseek_v41: missing index entry " + name);
     if (!loaded_.contains(owner->second)) LoadShard(owner->second);
     const auto it = tensors_.find(name);
@@ -43,10 +115,9 @@ class Dsv41TensorReader {
       std::memcpy(dst, &marker->second, n);
       return;
     }
-    EngramSsdTable::Shard guard;
-    guard.fd = ::open(index_.PathOf(ti.file).c_str(), O_RDONLY | O_CLOEXEC);
-    if (guard.fd < 0) throw std::runtime_error("deepseek_v41: cannot open " + ti.file);
-    EngramSsdTable::PreadExact(guard.fd, static_cast<uint8_t*>(dst), n, ti.begin, name.c_str());
+    const Dsv41ShardFile shard(index_.PathOf(ti.file), shard_ids_.at(ti.file));
+    shard.RequireRange(ti.begin, n);
+    EngramSsdTable::PreadExact(shard.Fd(), static_cast<uint8_t*>(dst), n, ti.begin, name.c_str());
   }
 
   // Only the CPU reference needs payloads. The next Data call reuses this buffer.
@@ -61,7 +132,9 @@ class Dsv41TensorReader {
  private:
   void LoadShard(const std::string& file) {
     EngramSsdTable::Shard shard;
+    auto id = PinDsv41Shard(index_.PathOf(file));
     EngramSsdTable::ReadHeader(index_.PathOf(file), shard);
+    if (shard.id != id) throw std::runtime_error("deepseek_v41: shard changed during validation: " + file);
     const auto& map = index_.IndexMap();
     for (auto& [name, ti] : shard.tensors) {
       const auto owner = map.find(name);
@@ -77,12 +150,14 @@ class Dsv41TensorReader {
       }
       tensors_.emplace(name, std::move(ti));
     }
+    shard_ids_.insert_or_assign(file, std::move(id));
     loaded_.insert(file);
   }
 
   st::Checkpoint& index_;
   bool block_scaled_ = false;
   std::unordered_set<std::string> loaded_;
+  std::unordered_map<std::string, Dsv41ShardIdentity> shard_ids_;
   std::unordered_map<std::string, st::TensorInfo> tensors_;
   std::unordered_map<std::string, uint32_t> markers_;
   std::vector<uint8_t> scratch_;

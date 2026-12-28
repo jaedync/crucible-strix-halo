@@ -1,6 +1,7 @@
 // Host C++20 unit tests for Inkling 2 Mini Phase 1:
 // geometry, family detection, QuantEmbedding bit-exactness, fail-closed pack validation,
 // F16->F32 strict upcast, +1 attn_queries offset, unembed slicing, and state sizing.
+#include "../../engine/ffi/inkling2_backend.h"
 #include "../../engine/model/inkling2/cpu_forward.h"
 #include "../../engine/model/inkling2/family.h"
 #include "../../engine/model/inkling2/geometry.h"
@@ -20,6 +21,9 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #include "pack_fixture.h"
@@ -89,6 +93,112 @@ void TestFamilyDetection() {
   assert(!ink::IsInkling2Checkpoint(tmp.string()));
   fs::remove_all(tmp);
   std::printf("PASS TestFamilyDetection\n");
+}
+
+template <class Fn>
+int CountOpens(const fs::path& path, Fn&& fn) {
+  const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  assert(fd >= 0 && ::inotify_add_watch(fd, path.c_str(), IN_OPEN | IN_ACCESS | IN_CLOSE_NOWRITE) >= 0);
+  fn();
+  int opens = 0;
+  alignas(inotify_event) char buf[4096];
+  for (ssize_t n; (n = ::read(fd, buf, sizeof(buf))) > 0;) {
+    for (ssize_t i = 0; i < n;) {
+      const auto* e = reinterpret_cast<const inotify_event*>(buf + i);
+      assert((e->mask & IN_Q_OVERFLOW) == 0);
+      opens += (e->mask & IN_OPEN) != 0;
+      i += ssize_t(sizeof(inotify_event) + e->len);
+    }
+  }
+  ::close(fd);
+  return opens;
+}
+
+void TestImh04BoundedConfigAndSidecar() {
+  const fs::path tmp = fs::temp_directory_path() / ("inkling2_imh04_" + std::to_string(::getpid()));
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+  const std::string tiny_cfg =
+      R"({"model_type":"inkling2_loop","text_config":{"hidden_size":32,"num_hidden_layers":8}})";
+
+  // 1. Oversized (>1 MiB) config.json fails closed in both IsInkling2Checkpoint and ResolveInkling2Geometry.
+  {
+    const fs::path big_dir = tmp / "big";
+    fs::create_directories(big_dir);
+    std::ofstream f(big_dir / "config.json", std::ios::binary);
+    f << std::string((1ULL << 20) + 16, ' ') << tiny_cfg;
+    f.close();
+    assert(!ink::IsInkling2Checkpoint(big_dir.string()));
+    bool threw_cfg = false;
+    try {
+      (void)crucible::ffi::inkling2::ResolveInkling2Geometry(big_dir.string());
+    } catch (const crucible::ffi::Failure& e) {
+      threw_cfg = (e.Status() == CRUCIBLE_E_CONFIG);
+    }
+    assert(threw_cfg);
+  }
+
+  // 2. HF snapshot symlink config.json succeeds and ResolveInkling2Geometry opens it only once.
+  {
+    const fs::path blobs = tmp / "blobs";
+    const fs::path snap = tmp / "snapshots" / "rev1";
+    fs::create_directories(blobs);
+    fs::create_directories(snap);
+    const fs::path blob_cfg = blobs / "cfg_sha";
+    {
+      std::ofstream f(blob_cfg, std::ios::binary);
+      f << tiny_cfg;
+    }
+    fs::create_symlink("../../blobs/cfg_sha", snap / "config.json");
+    assert(ink::IsInkling2Checkpoint(snap.string()));
+    assert(ink::ReadConfigFileBounded((snap / "config.json").string(), std::numeric_limits<size_t>::max()) == tiny_cfg);
+    const int opens = CountOpens(blob_cfg, [&] {
+      const auto g = crucible::ffi::inkling2::ResolveInkling2Geometry(snap.string());
+      assert(g == ink::kInkling2Tiny);
+    });
+    assert(opens == 1);
+  }
+
+  // 3. FIFO at config.json returns false in IsInkling2Checkpoint and throws CRUCIBLE_E_CONFIG in ResolveInkling2Geometry.
+  {
+    const fs::path fifo_dir = tmp / "fifo_cfg";
+    fs::create_directories(fifo_dir);
+    assert(::mkfifo((fifo_dir / "config.json").c_str(), 0600) == 0);
+    ::alarm(10);
+    assert(!ink::IsInkling2Checkpoint(fifo_dir.string()));
+    bool threw_cfg = false;
+    try {
+      (void)crucible::ffi::inkling2::ResolveInkling2Geometry(fifo_dir.string());
+    } catch (const crucible::ffi::Failure& e) {
+      threw_cfg = (e.Status() == CRUCIBLE_E_CONFIG);
+    }
+    ::alarm(0);
+    assert(threw_cfg);
+  }
+
+  // 4. FIFO at mtp.safetensors fails closed without blocking in TryReadInkling2MtpGeometry.
+  {
+    const fs::path mtp_dir = tmp / "fifo_mtp";
+    fs::create_directories(mtp_dir);
+    {
+      std::ofstream idx(mtp_dir / "model.safetensors.index.json", std::ios::binary);
+      idx << R"({"weight_map":{}})";
+    }
+    assert(::mkfifo((mtp_dir / "mtp.safetensors").c_str(), 0600) == 0);
+    st::Checkpoint ck(mtp_dir.string());
+    ::alarm(10);
+    bool threw_cfg = false;
+    try {
+      (void)crucible::ffi::inkling2::TryReadInkling2MtpGeometry(ck, mtp_dir.string(), ink::kInkling2Tiny);
+    } catch (const crucible::ffi::Failure& e) {
+      threw_cfg = (e.Status() == CRUCIBLE_E_CONFIG);
+    }
+    ::alarm(0);
+    assert(threw_cfg);
+  }
+
+  fs::remove_all(tmp);
+  std::printf("PASS TestImh04BoundedConfigAndSidecar\n");
 }
 
 // Independent bit-exact reference of ExLlamaV3 ngram_codec.py dequant_rows.
@@ -673,6 +783,7 @@ void TestReviewRound1Regressions() {
 int main() {
   TestGeometryAndState();
   TestFamilyDetection();
+  TestImh04BoundedConfigAndSidecar();
   TestQuantEmbeddingBitExact();
   TestPackReaderFailClosedAndTransforms();
   TestReviewRound1Regressions();

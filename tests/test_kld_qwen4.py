@@ -240,3 +240,316 @@ def test_blocked_indexer_matches_dense_at_partial_group(snapshot, monkeypatch, a
     assert max(masks) <= 1024 and sum(masks) == length
     assert torch.equal(selected[0], torch.cat(selected[1:], dim=1))
     np.testing.assert_allclose(actual.logits, expected.numpy(), rtol=0, atol=atol)
+
+
+def test_vtf07_qwen4_snapshot_rejects_bad_tensor_meta_symlink_header_and_reopen_toctou(snapshot, tmp_path, monkeypatch):
+    import struct
+    from tools.kld_reference.schema import sha
+
+    _, store = snapshot
+    # Valid real tensor_meta works on the miniature Qwen4 snapshot.
+    dtype_str, shape, nbytes = store.tensor_meta('lm_head.weight')
+    assert dtype_str == 'BF16' and shape == (32, 16) and nbytes == 32 * 16 * 2
+
+    # Crafted shard with negative shape / mismatched byte span must fail closed.
+    bad_snap = tmp_path / 'bad_qwen4'
+    bad_snap.mkdir()
+    hdr = json.dumps({'lm_head.weight': {'dtype': 'BF16', 'shape': [-32, 16], 'data_offsets': [0, 1024]}}).encode()
+    (bad_snap / 'model.safetensors').write_bytes(struct.pack('<Q', len(hdr)) + hdr + bytes(1024))
+    (bad_snap / 'model.safetensors.index.json').write_text(
+        json.dumps({'weight_map': {'lm_head.weight': 'model.safetensors'}})
+    )
+    with pytest.raises(ValueError):
+        qwen4.Shards(bad_snap).tensor_meta('lm_head.weight')
+
+    # Non-dict safetensors header and symlink shard must fail closed.
+    non_dict = tmp_path / 'non_dict.safetensors'
+    non_dict.write_bytes(struct.pack('<Q', 2) + b'[]')
+    with pytest.raises(ValueError):
+        qwen4._read_safetensors_header(non_dict)
+    link_shard = tmp_path / 'link.safetensors'
+    link_shard.symlink_to(store.root / 'model.safetensors')
+    with pytest.raises(ValueError, match='symlink'):
+        qwen4._read_safetensors_header(link_shard)
+
+    # vision_processor_config parses and hashes from one single read.
+    proc = store.root / 'preprocessor_config.json'
+    first = json.dumps({
+        'do_rescale': True, 'rescale_factor': 1.0 / 255.0,
+        'do_normalize': True, 'image_mean': [0.5, 0.5, 0.5], 'image_std': [0.5, 0.5, 0.5],
+    }).encode()
+    second = json.dumps({
+        'do_rescale': True, 'rescale_factor': 0.25,
+        'do_normalize': True, 'image_mean': [0.5, 0.5, 0.5], 'image_std': [0.5, 0.5, 0.5],
+    }).encode()
+    proc.write_bytes(first)
+    orig_loads = json.loads
+
+    def swap_during_parse(text, *args, **kwargs):
+        proc.write_bytes(second)
+        return orig_loads(text, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(qwen4, 'file_sha', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('reopened via file_sha')))
+        mp.setattr(json, 'loads', swap_during_parse)
+        parsed = qwen4.vision_processor_config(store.root)
+    assert parsed['rescale_factor'] == pytest.approx(1.0 / 255.0)
+    assert parsed['source_sha256'] == sha(first)
+
+
+def _multi_shard_snapshot(tmp_path, monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith('CRUCIBLE_'):
+            monkeypatch.delenv(name)
+    cfg = m.Qwen4MoeTextConfig(
+        vocab_size=32, hidden_size=16, num_hidden_layers=4, hc_count=2, hc_lowrank=4,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, indexer_n_heads=4,
+        indexer_head_dim=8, indexer_budget=16, indexer_compress_ratio=4,
+        linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=8, linear_value_head_dim=8,
+        num_experts=4, num_experts_per_tok=2, moe_intermediate_size=8, shared_expert_intermediate_size=8,
+        eos_token_id=31, ple_layer_ids=[2], heads_per_ngram=2, ngram_vocab_size_base=47, split_ngram_parts=4,
+        rope_parameters=dict(rope_type='default', rope_theta=10000., mrope_section=[2, 1, 1]))
+    cfg._attn_implementation = cfg._experts_implementation = 'eager'
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(29)
+        model = m.Qwen4MoeTextModel(cfg).eval().bfloat16()
+        model.rotary_emb = m.Qwen4MoeTextRotaryEmbedding(cfg).eval()
+        tensors = {'model.language_model.' + k: t for k, t in model.state_dict().items()}
+        tensors['lm_head.weight'] = torch.randn(32, 16).bfloat16()
+    ple_prefix = 'model.language_model.layers.1.ple.ple_embedding.ngram_embedding.'
+    ple_chunks = tensors.pop(ple_prefix + 'weight').chunk(4)
+    embed_key = 'model.language_model.embed_tokens.weight'
+    embed_tensors = {embed_key: tensors.pop(embed_key)}
+    ple_0_tensors = {
+        f'{ple_prefix}shard_0.weight': ple_chunks[0].clone(),
+        f'{ple_prefix}shard_1.weight': ple_chunks[1].clone(),
+    }
+    ple_1_tensors = {
+        f'{ple_prefix}shard_2.weight': ple_chunks[2].clone(),
+        f'{ple_prefix}shard_3.weight': ple_chunks[3].clone(),
+    }
+    snap = tmp_path / 'multi_shard'
+    snap.mkdir()
+    safe.save_file(embed_tensors, snap / 'embed.safetensors')
+    safe.save_file(ple_0_tensors, snap / 'ple_0.safetensors')
+    safe.save_file(ple_1_tensors, snap / 'ple_1.safetensors')
+    safe.save_file(tensors, snap / 'model.safetensors')
+    weight_map = {}
+    weight_map.update(dict.fromkeys(embed_tensors, 'embed.safetensors'))
+    weight_map.update(dict.fromkeys(ple_0_tensors, 'ple_0.safetensors'))
+    weight_map.update(dict.fromkeys(ple_1_tensors, 'ple_1.safetensors'))
+    weight_map.update(dict.fromkeys(tensors, 'model.safetensors'))
+    (snap / 'model.safetensors.index.json').write_text(json.dumps(dict(weight_map=weight_map)))
+    (snap / 'config.json').write_text(json.dumps(dict(model_type='qwen4_moe', text_config=cfg.to_dict())))
+    return model, qwen4.Shards(snap)
+
+
+def _track_safe_open(monkeypatch):
+    import safetensors
+
+    orig_safe_open = safetensors.safe_open
+    opened: dict[str, int] = {}
+    closed: dict[str, int] = {}
+    active: dict[str, int] = {}
+
+    class TrackedOpen:
+        def __init__(self, path, *args, **kwargs):
+            self._name = os.path.basename(os.fspath(path))
+            self._inner = orig_safe_open(path, *args, **kwargs)
+            opened[self._name] = opened.get(self._name, 0) + 1
+
+        def __enter__(self):
+            entered = self._inner.__enter__()
+            active[self._name] = active.get(self._name, 0) + 1
+            return entered
+
+        def __exit__(self, exc_type, exc, tb):
+            try:
+                return self._inner.__exit__(exc_type, exc, tb)
+            finally:
+                active[self._name] -= 1
+                if active[self._name] == 0:
+                    del active[self._name]
+                closed[self._name] = closed.get(self._name, 0) + 1
+
+    monkeypatch.setattr(safetensors, 'safe_open', TrackedOpen)
+    return opened, closed, active
+
+
+def test_capture_and_precision_pair_use_recommended_block_size_and_reuse_embed_shard(tmp_path, monkeypatch):
+    _, store = _multi_shard_snapshot(tmp_path, monkeypatch)
+    adapter = qwen4.Qwen4.from_snapshot(store.root, device='cpu')
+    cases = (
+        stream.Case('emb0', tuple(i % 29 for i in range(136)), 128),
+        stream.Case('emb1', tuple((28 - i) % 29 for i in range(136)), 128),
+    )
+
+    budget = adapter.memory_budget(cases, arm='native')
+    assert budget.spool.recommended_block_size == 1024 > stream.MAX_QUERIES
+
+    baseline = adapter.capture(cases, arm='native', block_size=stream.MAX_QUERIES)
+
+    # Default capture uses budget.spool.recommended_block_size rather than clamping to MAX_QUERIES.
+    ckpt_cap = tmp_path / 'ckpt_cap'
+    out_default = adapter.capture(cases, arm='native', checkpoint_dir=ckpt_cap)
+    cap_state = json.loads((ckpt_cap / 'state.json').read_text())
+    assert cap_state['identity']['block_size'] == budget.spool.recommended_block_size
+    np.testing.assert_array_equal(out_default.logits.view(np.uint32), baseline.logits.view(np.uint32))
+    assert out_default.decisions == baseline.decisions
+
+    # Default precision_pair also uses budget.spool.recommended_block_size rather than clamping to MAX_QUERIES.
+    ckpt_pair = tmp_path / 'ckpt_pair'
+    fp32_budget = adapter.memory_budget(cases[:1], arm='fp32')
+    adapter.precision_pair(cases[:1], checkpoint_dir=ckpt_pair)
+    pair_state = json.loads((ckpt_pair / 'native' / 'state.json').read_text())
+    assert pair_state['identity']['block_size'] == fp32_budget.spool.recommended_block_size
+
+    # Tight host_limit_bytes still respects the smaller recommended_block_size bound.
+    row_bytes = adapter.width * np.dtype(np.float32).itemsize
+    tight_limit = max(budget.peak_layer_bytes, budget.vision_tower_bytes) + 16 * 16 * row_bytes
+    tight_budget = adapter.memory_budget(cases[:1], arm='native', host_limit_bytes=tight_limit)
+    assert 1 <= tight_budget.spool.recommended_block_size < stream.MAX_QUERIES
+    ckpt_tight = tmp_path / 'ckpt_tight'
+    adapter.capture(cases[:1], arm='native', host_limit_bytes=tight_limit, checkpoint_dir=ckpt_tight)
+    tight_state = json.loads((ckpt_tight / 'state.json').read_text())
+    assert tight_state['identity']['block_size'] == tight_budget.spool.recommended_block_size
+
+    # Explicit block_size override stays honored verbatim for resumable checkpoint identity.
+    ckpt_explicit = tmp_path / 'ckpt_explicit'
+    adapter.capture(cases[:1], arm='native', block_size=64, checkpoint_dir=ckpt_explicit)
+    explicit_state = json.loads((ckpt_explicit / 'state.json').read_text())
+    assert explicit_state['identity']['block_size'] == 64
+
+    # Across many embedding blocks and cases, embed.safetensors opens once and closes before layer 0.
+    opened, closed, active = _track_safe_open(monkeypatch)
+    embed_open_in_layer: list[bool] = []
+    orig_layer = adapter.layer
+
+    def spy_layer(index):
+        ctx = orig_layer(index)
+        class _Spy:
+            def __enter__(self):
+                fwd = ctx.__enter__()
+                embed_open_in_layer.append('embed.safetensors' in active)
+                return fwd
+            def __exit__(self, *exc):
+                return ctx.__exit__(*exc)
+        return _Spy()
+
+    monkeypatch.setattr(adapter, 'layer', spy_layer)
+    out_reused = adapter.capture(cases, arm='native', block_size=16)
+    assert opened.get('embed.safetensors') == 1
+    assert closed.get('embed.safetensors') == 1
+    assert active == {}
+    assert embed_open_in_layer == [False] * len(adapter.visits)
+    np.testing.assert_array_equal(out_reused.logits.view(np.uint32), baseline.logits.view(np.uint32))
+    assert out_reused.decisions == baseline.decisions
+
+    # Exception during embedding still closes the cached embedding shard handle unconditionally.
+    opened.clear()
+    closed.clear()
+    with pytest.raises(RuntimeError, match='embed abort'):
+        with adapter.execution('native'):
+            emb_fn = adapter.embedding(())
+            emb_fn(stream.Block(0, cases[0].ids[:16], None, 1))
+            assert active.get('embed.safetensors') == 1
+            raise RuntimeError('embed abort')
+    assert opened.get('embed.safetensors') == 1
+    assert closed.get('embed.safetensors') == 1
+    assert active == {}
+
+
+def test_layer1_ple_caches_unique_shard_handles_and_closes_on_exit_and_error(tmp_path, monkeypatch):
+    model, store = _multi_shard_snapshot(tmp_path, monkeypatch)
+    cases = tuple(
+        stream.Case(f'ple{i}', tuple((j * 3 + i) % 29 for j in range(24)), 16)
+        for i in range(4)
+    )
+
+    # Compute exact upstream layer-1 hidden output oracle from unsharded PLE table.
+    expected_hidden_native = []
+    with torch.inference_mode():
+        for case in cases:
+            ids = torch.tensor([case.ids[:-1]])
+            x = model.embed_tokens(ids)
+            kwargs = dict(config=model.config, inputs_embeds=x, cache=None, attention_mask=None)
+            pos = torch.arange(len(case.ids) - 1).view(1, 1, -1).expand(3, 1, -1)
+            h = model.layers[1](
+                x.repeat(1, 1, 2),
+                position_embeddings=model.rotary_emb(x, pos),
+                attention_mask=m.create_compression_mask(**kwargs),
+                cache=None,
+                conv_mask=m.create_recurrent_attention_mask(**kwargs),
+                ple_input_ids=ids,
+            )
+            expected_hidden_native.append(h[0].float())
+
+    adapter = qwen4.Qwen4.from_snapshot(store.root, device='cpu')
+    adapter.visits = (1,)
+    opened, closed, active = _track_safe_open(monkeypatch)
+
+    # Normal layer-1 pass across 4 cases (4 PLE slices across 2 unique shard files):
+    # each unique PLE shard file opens once and closes on layer exit.
+    actual_hidden_native = []
+    with adapter.execution('native'):
+        with adapter.layer(1) as forward:
+            assert 'model.safetensors' not in active
+            assert active == {'ple_0.safetensors': 1, 'ple_1.safetensors': 1}
+            for case in cases:
+                with torch.inference_mode():
+                    ids = torch.tensor([case.ids[:-1]])
+                    h_in = model.embed_tokens(ids).repeat(1, 1, 2)[0].float().numpy()
+                blk = stream.Block(0, case.ids[:-1], None, len(case.ids) - case.prefix_len)
+                step = forward(blk, h_in, None)
+                actual_hidden_native.append(torch.from_numpy(step.hidden))
+    assert opened.get('ple_0.safetensors') == 1
+    assert opened.get('ple_1.safetensors') == 1
+    assert closed.get('ple_0.safetensors') == 1
+    assert closed.get('ple_1.safetensors') == 1
+    assert active == {}
+    for actual_h, expected_h in zip(actual_hidden_native, expected_hidden_native, strict=True):
+        assert torch.equal(actual_h, expected_h)
+
+    # Full capture on both native and fp32 opens each unique PLE shard once per arm and closes cleanly.
+    for arm in ('native', 'fp32'):
+        opened.clear()
+        closed.clear()
+        cap = adapter.capture(cases, arm=arm)
+        assert opened.get('ple_0.safetensors') == 1
+        assert opened.get('ple_1.safetensors') == 1
+        assert closed.get('ple_0.safetensors') == 1
+        assert closed.get('ple_1.safetensors') == 1
+        assert active == {}
+        assert cap.logits.shape == (len(cases) * 8, 32)
+
+    # Exception inside layer-1 body still closes every cached PLE handle.
+    opened.clear()
+    closed.clear()
+    with pytest.raises(RuntimeError, match='layer 1 boom'):
+        with adapter.execution('native'):
+            with adapter.layer(1) as forward:
+                with torch.inference_mode():
+                    h_in = model.embed_tokens(torch.tensor([cases[0].ids[:-1]])).repeat(1, 1, 2)[0].float().numpy()
+                forward(stream.Block(0, cases[0].ids[:-1], None, 8), h_in, None)
+                assert active == {'ple_0.safetensors': 1, 'ple_1.safetensors': 1}
+                raise RuntimeError('layer 1 boom')
+    assert opened.get('ple_0.safetensors') == 1
+    assert opened.get('ple_1.safetensors') == 1
+    assert closed.get('ple_0.safetensors') == 1
+    assert closed.get('ple_1.safetensors') == 1
+    assert active == {}
+
+    # Exception during layer-1 weight loading after _lookup opened PLE shards still closes every handle.
+    opened.clear()
+    closed.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(adapter, '_load', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('load boom')))
+        with pytest.raises(RuntimeError, match='load boom'):
+            with adapter.execution('native'):
+                with adapter.layer(1):
+                    pass
+    assert opened.get('ple_0.safetensors') == 1
+    assert opened.get('ple_1.safetensors') == 1
+    assert closed.get('ple_0.safetensors') == 1
+    assert closed.get('ple_1.safetensors') == 1
+    assert active == {}

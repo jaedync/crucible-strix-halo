@@ -126,6 +126,14 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
     return true;
   }
 
+  // As Engine::SavePagedCut: the copy serves the position that the engine sealed, once.
+  bool SaveRecurrentCut(int, uint8_t* dst_host, size_t token_pos) override {
+    if (!cut || !cut_pos || std::exchange(cut_pos, size_t(0)) != token_pos) return false;
+    std::memcpy(dst_host, cut, gdn_bytes_);
+    ++save_cut_calls;
+    return true;
+  }
+
   void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) override {
     if (fail_checkpoint_restore) throw std::runtime_error("checkpoint copy failed");
     auto& g = slot_gdn_.at(size_t(slot));
@@ -176,6 +184,9 @@ class MockQsaKvSlab final : public QsaKvSlabBackend {
   bool fail_state_copy = false, refuse_state_copy = false;
   size_t bind_bytes = 0;
   bool refuse_next_save_gdn_ = false;
+  const uint8_t* cut = nullptr;  // the engine's copy of the state inside its last launch (PagedCutCopies)
+  size_t cut_pos = 0;            // the position that the copy holds (0: none)
+  int save_cut_calls = 0;
   int last_save_target_byte = -1;  // the first byte of the save target before the copy
   bool synced_since_last_copy_ = true;
   int alloc_calls = 0, free_calls = 0, bind_calls = 0, copy_calls = 0, overflow_promote_calls = 0;

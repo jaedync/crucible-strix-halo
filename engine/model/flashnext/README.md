@@ -45,6 +45,8 @@ Other `model`-module switches in [engine/switches.h](../../switches.h) belong to
 For Flash Next, `./crucible setup` sets `PLE_HOST=1` and `PLE_FETCH=1` in `tools/crucible_cli/measured.py`, and sets `PLE_BF16` when `--ngram16 yes` is enabled. It sets `MTP_SIDECAR` only when a user installs a custom draft head (`tools/crucible_cli/launch.py`).
 In [engine/switches.h](../../switches.h), `MTP_SIDECAR`, `PLE_FETCH`, and `PLE_HOST` have `decide_by` set to train 20, and `PLE_BF16` has `decide_by` set to train 24.
 
+`PLE_FETCH=1,inflight=256` (or `2,inflight=256`) keeps at most 256 n-gram table reads in flight and pauses the background hints while a gather runs. It is for a drive that gets slower with a deep queue; measure the number on the drive (`bench/ple_cold_probe.cpp`), because a low one costs speed. The default has no limit.
+
 ## Lever ledger (closed)
 
 | Lever | Result | Evidence |

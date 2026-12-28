@@ -157,8 +157,43 @@ EOF
 # ---- output and logging -------------------------------------------------------------------------------------------
 
 log_line() {
-  [ -n "${LOG:-}" ] && [ -w "$(dirname "$LOG")" ] && printf '%s\n' "$*" >>"$LOG"
+  if [ -n "${LOG:-}" ] && [ ! -L "$LOG" ] && [ -w "$(dirname "$LOG")" ]; then
+    printf '%s\n' "$*" >>"$LOG"
+  fi
   return 0
+}
+
+redact_url() {
+  local u=$1 scheme rest auth suffix
+  case "$u" in
+    https://* | http://*)
+      scheme="${u%%://*}://"
+      rest="${u#*://}"
+      auth="${rest%%[/?#]*}"
+      suffix="${rest#"$auth"}"
+      case "$auth" in
+        *@*) auth="REDACTED@${auth##*@}" ;;
+      esac
+      suffix="${suffix%%[?#]*}"
+      printf '%s%s%s' "$scheme" "$auth" "$suffix"
+      ;;
+    *)
+      printf '%s' "$u"
+      ;;
+  esac
+}
+
+redact_secret_url() {
+  local text=$1 raw=$2 safe=$3 out=""
+  if [ -z "$raw" ] || [ "$raw" = "$safe" ]; then
+    printf '%s' "$text"
+    return 0
+  fi
+  while [[ $text == *"$raw"* ]]; do
+    out+="${text%%"$raw"*}$safe"
+    text=${text#*"$raw"}
+  done
+  printf '%s' "$out$text"
 }
 
 command_text() {
@@ -463,7 +498,7 @@ venv_works() {
   local py tmp rc
   py=$(pick_python)
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/crucible-venv.XXXXXX") || return 0
-  "${py:-python3}" -m venv "$tmp/venv" >/dev/null 2>&1
+  "${py:-python3}" -I -m venv "$tmp/venv" >/dev/null 2>&1
   rc=$?
   rm -rf -- "$tmp"
   return $rc
@@ -504,7 +539,7 @@ settle_packages() {
 
 python_note() {
   local v
-  v=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) || return 0
+  v=$(python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) || return 0
   if ! ver_ge "$v" "3.12"; then
     warn "Note: python3 is $v. ./crucible needs Python 3.12 or newer. If python3.12 is installed, the installer uses it."
   fi
@@ -516,7 +551,7 @@ ver_ge() {
 
 pick_python() {
   local c
-  if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+  if python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
     return 0
   fi
   for c in python3.14 python3.13 python3.12; do
@@ -945,10 +980,20 @@ init_settings() {
   TAG=${TAG_ARG:-${CRUCIBLE_TAG:-$PIN_TAG}}
   [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 2 "The release tag must look like v0.34.0, not '$TAG'."
   REPO_URL=${CRUCIBLE_REPO_URL:-$REPO_URL_DEFAULT}
+  case "$REPO_URL" in
+    https://* | file://*) ;;
+    *) die 2 "CRUCIBLE_REPO_URL must start with https:// or file://." ;;
+  esac
+  case "$REPO_URL" in
+    *$'\n'* | *$'\r'*) die 2 "CRUCIBLE_REPO_URL must not contain control characters." ;;
+  esac
   RELEASE_BASE=${CRUCIBLE_RELEASE_BASE:-$RELEASE_BASE_DEFAULT/$TAG}
   case "$RELEASE_BASE" in
     https://* | file://*) ;;
     *) die 2 "CRUCIBLE_RELEASE_BASE must start with https:// or file://." ;;
+  esac
+  case "$RELEASE_BASE" in
+    *$'\n'* | *$'\r'*) die 2 "CRUCIBLE_RELEASE_BASE must not contain control characters." ;;
   esac
   # The built-in pin is for PIN_TAG only; CRUCIBLE_SUMS_SHA256 (a mirror, a test) pins any tag.
   SUMS_PIN=${CRUCIBLE_SUMS_SHA256:-}
@@ -957,9 +1002,16 @@ init_settings() {
   fi
   ASSET="crucible-${TAG}-linux-x86_64-${GPU_ARCH_NAME}.tar.gz"
   ROCM_DIR=${ROCM_PATH:-/opt/rocm}
+  while [[ $ROCM_DIR == */ ]]; do
+    ROCM_DIR=${ROCM_DIR%/}
+  done
+  [ -n "$ROCM_DIR" ] || ROCM_DIR=/
   PROC_DIR=${CRUCIBLE_PROC:-/proc}
   SYS_DIR=${CRUCIBLE_SYS:-/sys}
   STATE_BASE=${XDG_STATE_HOME:-$HOME/.local/state}
+  while [[ $STATE_BASE == */ ]]; do
+    STATE_BASE=${STATE_BASE%/}
+  done
   LOG_DIR="$STATE_BASE/crucible"
   LOG_PATH="$LOG_DIR/install.log"
   if [ -n "$DIR_ARG" ]; then
@@ -984,7 +1036,9 @@ init_settings() {
     /*) ;;
     *) DIR="$PWD/$DIR" ;;
   esac
-  DIR=${DIR%/}
+  while [[ $DIR == */ ]]; do
+    DIR=${DIR%/}
+  done
   case "$DIR" in
     "" | "$HOME" | /usr | /etc | /var | /opt | /bin | /lib | /boot | /root | /home | /tmp | /srv | /sys | /proc | /dev)
       die 2 "The install folder '$DIR' is a system or home folder. Use a new folder, for example --dir \$HOME/crucible."
@@ -998,20 +1052,45 @@ is_clone() {
 }
 
 start_log() {
-  mkdir -p "$LOG_DIR" 2>/dev/null && LOG=$LOG_PATH
+  local old_umask
+  if [ -L "$LOG_DIR" ]; then
+    return 0
+  fi
+  old_umask=$(umask)
+  umask 077
+  if mkdir -p "$LOG_DIR" 2>/dev/null; then
+    chmod 0700 "$LOG_DIR" 2>/dev/null || true
+    if [ ! -L "$LOG_PATH" ] && { [ ! -e "$LOG_PATH" ] || [ -f "$LOG_PATH" ]; }; then
+      if : >>"$LOG_PATH" 2>/dev/null && chmod 0600 "$LOG_PATH" 2>/dev/null; then
+        LOG=$LOG_PATH
+      fi
+    fi
+  fi
+  umask "$old_umask"
   [ -n "${LOG:-}" ] && log_line "---- $(date -u +%Y-%m-%dT%H:%M:%SZ) install.sh $CMD tag=$TAG dir=$DIR"
   return 0
 }
 
 # ---- the install folder -------------------------------------------------------------------------------------------
 
-# dir_state: fresh | same | other | foreign
+# dir_state: fresh | same | other | foreign | symlink | unowned
 dir_state() {
+  if [ -L "$DIR" ]; then
+    echo symlink
+    return
+  fi
   if [ ! -e "$DIR" ]; then
     echo fresh
     return
   fi
-  if [ -d "$DIR" ] && [ -z "$(ls -A "$DIR" 2>/dev/null)" ]; then
+  local owner me
+  owner=$(stat -c %u -- "$DIR" 2>/dev/null) || owner=""
+  me=$(id -u 2>/dev/null) || me=""
+  if [ ! -O "$DIR" ] || [ -z "$owner" ] || [ "$owner" != "$me" ]; then
+    echo unowned
+    return
+  fi
+  if [ -d "$DIR" ] && [ -r "$DIR" ] && [ -x "$DIR" ] && [ -z "$(ls -A "$DIR" 2>/dev/null)" ]; then
     echo fresh
     return
   fi
@@ -1210,9 +1289,28 @@ def check_install(build, record, tag, files=None):
 import ast
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
+
+
+def _read_regular_bounded(path, max_bytes):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{Path(path).name} is too large.")
+        with os.fdopen(fd, "rb", closefd=False) as src:
+            data = src.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"{Path(path).name} is too large.")
+    return data
 
 
 def _read_bundle_meta(path):
@@ -1340,7 +1438,7 @@ try:
     elif action == "place":
         place(root, Path(args[0]), tag)
     elif action == "hash":
-        print(sums_hash((root / "SHA256SUMS").read_bytes(), asset_name(tag)))
+        print(sums_hash(_read_regular_bounded(root / "SHA256SUMS", 1024), asset_name(tag)))
     elif action == "compat":
         cur = Path(args[0]) if args else Path.cwd()
         for part in ("tools", "crucible_cli", "bundle.py"):
@@ -1351,8 +1449,15 @@ try:
             sys.exit(1)
     elif action == "verify":
         name = asset_name(tag)
-        output = None if args[0] == "1" else lambda n: (root / n).open("xb")
-        m = verify(root / name, tag, output=output, published=True)
+        expected_commit = args[1] if len(args) > 1 and args[1] else None
+        if args[0] == "1":
+            m = verify(root / name, tag, commit=expected_commit, output=None, published=True)
+        else:
+            with tempfile.TemporaryDirectory(dir=root) as unpack_dir:
+                unpack = Path(unpack_dir)
+                m = verify(root / name, tag, commit=expected_commit, output=lambda n: (unpack / n).open("xb"), published=True)
+                for member in published_files(tag):
+                    (unpack / member).replace(root / member)
         (root / "release.json").write_text(json.dumps({**m, "format": 2, "asset": name}) + "\n")
         print(m["commit"], m["glibc_floor"], m["glibcxx_floor"], *m["needs_extra"], sep="\n")
 except (OSError, ValueError, RecursionError, SyntaxError) as exc:
@@ -1367,15 +1472,29 @@ engine_record_ok() {
 # ---- download and checks ------------------------------------------------------------------------------------------
 
 fetch() {
-  local name=$1 url="$RELEASE_BASE/$1" opts=(-fsSL) limit=3221225472
+  local name=$1 url="$RELEASE_BASE/$1" safe_url safe_base opts=(-fsSL) limit=3221225472 err=""
+  safe_url=$(redact_url "$url")
+  safe_base=$(redact_url "$RELEASE_BASE")
   [ "$name" = SHA256SUMS ] && limit=1024
   [ -t 2 ] && opts=(-fL --progress-bar)
   # https or a local file at the start; a redirect may go to https only (never to http, never to a file).
-  opts+=(--max-filesize "$limit" --proto '=https,file' --proto-redir '=https')
-  log_line "download $url"
-  if ! curl "${opts[@]}" --retry 3 --connect-timeout 20 -o "$WORK/$name.part" "$url" </dev/null 2>>"${LOG:-/dev/null}"; then
-    rm -f -- "$WORK/$name.part"
-    die 4 "The download of $url failed. Nothing was installed. Check the network and run this again. To build the engine from source instead, run again with --source-build."
+  opts+=(--max-filesize "$limit" --tlsv1.2 --proto '=https,file' --proto-redir '=https')
+  log_line "download $safe_url"
+  if [ -t 2 ] && [ "$url" = "$safe_url" ]; then
+    if ! curl "${opts[@]}" --retry 3 --connect-timeout 20 -o "$WORK/$name.part" -- "$url" </dev/null 2>>"${LOG:-/dev/null}"; then
+      rm -f -- "$WORK/$name.part"
+      die 4 "The download of $safe_url failed. Nothing was installed. Check the network and run this again. To build the engine from source instead, run again with --source-build."
+    fi
+  else
+    if ! err=$(curl "${opts[@]}" --retry 3 --connect-timeout 20 -o "$WORK/$name.part" -- "$url" </dev/null 2>&1); then
+      if [ -n "$err" ]; then
+        err=$(redact_secret_url "$err" "$url" "$safe_url")
+        err=$(redact_secret_url "$err" "$RELEASE_BASE" "$safe_base")
+        log_line "$err"
+      fi
+      rm -f -- "$WORK/$name.part"
+      die 4 "The download of $safe_url failed. Nothing was installed. Check the network and run this again. To build the engine from source instead, run again with --source-build."
+    fi
   fi
   mv -f -- "$WORK/$name.part" "$WORK/$name"
 }
@@ -1394,7 +1513,10 @@ ldconfig_list() {
 lib_present() {
   local name=$1 d dirs
   printf '%s\n' "$LDLIST" | grep -q "[[:space:]]$(printf '%s' "$name" | sed 's/[.+]/\\&/g') " && return 0
-  dirs=("$ROCM_DIR/lib" "$ROCM_DIR/lib64")
+  dirs=("$ROCM_DIR/lib" "$ROCM_DIR/lib64" "$ROCM_DIR/lib/llvm/lib" "$ROCM_DIR/lib/rocm_sysdeps/lib" "$ROCM_DIR/llvm/lib")
+  for d in "$ROCM_DIR"/core-*/lib "$ROCM_DIR"/core-*/lib/llvm/lib "$ROCM_DIR"/core-*/lib/rocm_sysdeps/lib; do
+    [ -d "$d" ] && dirs+=("$d")
+  done
   [ -z "$LDLIST" ] && dirs+=(/usr/lib /usr/lib64 /lib64 /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu)
   for d in "${dirs[@]}"; do
     [ -e "$d/$name" ] && return 0
@@ -1402,15 +1524,127 @@ lib_present() {
   return 1
 }
 
+elf_deps_tool() {
+  python3 -I - "$@" <<'PYTHON'
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROCM_PREFIXES = ("libamdhip", "libhsa", "libamd_comgr", "libhiprtc", "libroc")
+
+
+def is_within(path, root):
+    try:
+        path.resolve().relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def rocm_lib_dirs(rocm_root):
+    candidates = [
+        rocm_root / "lib",
+        rocm_root / "lib64",
+        rocm_root / "lib/llvm/lib",
+        rocm_root / "lib/rocm_sysdeps/lib",
+        rocm_root / "llvm/lib",
+    ]
+    for pattern in ("core-*/lib", "core-*/lib/llvm/lib", "core-*/lib/rocm_sysdeps/lib"):
+        candidates.extend(sorted(rocm_root.glob(pattern)))
+    dirs = []
+    seen = set()
+    for cand in candidates:
+        if cand.is_dir():
+            real = cand.resolve()
+            if real not in seen and is_within(real, rocm_root):
+                seen.add(real)
+                dirs.append(real)
+    return dirs
+
+
+def read_elf_dyn(path, rocm_root):
+    env = {**os.environ, "LC_ALL": "C"}
+    proc = subprocess.run(["readelf", "-d", "-W", "--", str(path)], capture_output=True, text=True, env=env, check=False)
+    out = proc.stdout
+    needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
+    for dep in needed:
+        if not dep or "/" in dep or "\x00" in dep or dep in (".", ".."):
+            sys.exit(f"Invalid ELF DT_NEEDED entry: {dep!r}")
+    origin = str(path.resolve().parent)
+    rpaths = []
+    for match in re.finditer(r"\((?:RPATH|RUNPATH)\)\s+Library r(?:un)?path: \[([^\]]*)\]", out):
+        for raw_dir in match.group(1).split(":"):
+            if not raw_dir or "\x00" in raw_dir:
+                continue
+            expanded = raw_dir.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+            if not expanded.startswith("/"):
+                continue
+            cand = Path(expanded)
+            if cand.is_dir():
+                real = cand.resolve()
+                if is_within(real, rocm_root) and real not in rpaths:
+                    rpaths.append(real)
+    return needed, rpaths
+
+
+def main():
+    rocm_root = Path(sys.argv[1]).resolve()
+    binaries = [Path(arg) for arg in sys.argv[2:] if Path(arg).is_file()]
+    rocm_dirs = rocm_lib_dirs(rocm_root)
+    queue = []
+    found_any_elf = False
+    for binary in binaries:
+        needed, rpaths = read_elf_dyn(binary, rocm_root)
+        if needed:
+            found_any_elf = True
+            for dep in needed:
+                queue.append((dep, rpaths))
+    if not found_any_elf:
+        sys.exit(10)
+    seen = set()
+    external = []
+    while queue:
+        dep, parent_rpaths = queue.pop(0)
+        if dep in seen:
+            continue
+        seen.add(dep)
+        if dep.startswith(("linux-vdso", "ld-linux")):
+            continue
+        resolved = None
+        for folder in (*parent_rpaths, *rocm_dirs):
+            cand = folder / dep
+            if cand.is_file() and is_within(cand, rocm_root):
+                resolved = cand.resolve()
+                break
+        if resolved is not None:
+            sub_needed, sub_rpaths = read_elf_dyn(resolved, rocm_root)
+            merged = list(dict.fromkeys([*sub_rpaths, *parent_rpaths]))
+            for sub_dep in sub_needed:
+                queue.append((sub_dep, merged))
+        elif dep.startswith(ROCM_PREFIXES):
+            continue
+        else:
+            external.append(dep)
+    for dep in external:
+        print(dep)
+
+
+if __name__ == "__main__":
+    main()
+PYTHON
+}
+
 # Fills ENGINE_USABLE (1 or 0), ENGINE_WHY and MISSING (library names). A missing library is not a reason for the source
 # build: ROCm needs it too. It is a package to install.
 check_target() {
-  LDD_USED=0
+  ELF_CHECKED=0
   ENGINE_USABLE=1
   ENGINE_WHY=""
   MISSING=()
   LDLIST=$(ldconfig_list)
-  local have lib out libcxx
+  local have lib libcxx
   have=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }')
   if [ -n "$GLIBC_MIN" ] && ! [[ $have =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
     ENGINE_USABLE=0
@@ -1441,19 +1675,27 @@ check_target() {
     fi
   fi
   # Only the local ROCm installation determines which indirect libraries are necessary.
-  out=""
-  if [ -d "$ROCM_DIR/lib" ]; then
-    out=$(LD_LIBRARY_PATH="$ROCM_DIR/lib:$ROCM_DIR/lib64" ldd "$WORK/crucible" "$WORK"/libcrucible_*.so 2>/dev/null) || :
-    grep -q '=>' <<<"$out" && LDD_USED=1
+  # Read ELF DT_NEEDED and RPATH/RUNPATH statically with readelf -d -W; never execute ldd or an untrusted dynamic loader.
+  local has_rocm=0 deps_out="" deps_rc=0
+  if [ -d "$ROCM_DIR/lib" ] || compgen -G "$ROCM_DIR/core-*/lib" >/dev/null; then
+    has_rocm=1
   fi
-  if [ "$LDD_USED" = 1 ]; then
-    while read -r lib; do
-      case "$lib" in
-        libamdhip* | libhsa* | libamd_comgr* | libhiprtc* | libroc*) ;;
-        *) printf '%s\n' "${MISSING[@]:-}" | grep -qxF "$lib" || MISSING+=("$lib") ;;
-      esac
-    done < <(printf '%s\n' "$out" | awk '/=> not found/ { print $1 }')
-  else
+  if [ "$has_rocm" = 1 ] && [ -f "$WORK/crucible" ] && command -v readelf >/dev/null 2>&1; then
+    deps_rc=0
+    deps_out=$(elf_deps_tool "$ROCM_DIR" "$WORK/crucible" "$WORK"/libcrucible_*.so) || deps_rc=$?
+    if [ "$deps_rc" = 0 ]; then
+      ELF_CHECKED=1
+      while IFS= read -r lib; do
+        [ -n "$lib" ] || continue
+        if ! lib_present "$lib"; then
+          printf '%s\n' "${MISSING[@]:-}" | grep -qxF "$lib" || MISSING+=("$lib")
+        fi
+      done <<<"$deps_out"
+    elif [ "$deps_rc" != 10 ]; then
+      die 4 "Invalid library dependency in the release binary. Nothing was installed."
+    fi
+  fi
+  if [ "$ELF_CHECKED" = 0 ]; then
     for lib in "${NEEDS[@]}"; do
       lib_present "$lib" || MISSING+=("$lib")
     done
@@ -1531,8 +1773,24 @@ install_missing_libraries() {
 
 # ---- steps 2 to 5: the engine --------------------------------------------------------------------------------------
 
+remote_tag_commit() {
+  local out peeled="" direct="" sha ref safe_url
+  safe_url=$(redact_url "$REPO_URL")
+  out=$(git -c protocol.ext.allow=never ls-remote --tags -- "$REPO_URL" "refs/tags/$TAG" "refs/tags/$TAG^{}" </dev/null 2>/dev/null) ||
+    die 4 "Could not verify tag $TAG in $safe_url. Nothing was installed."
+  while IFS=$'\t' read -r sha ref; do
+    case "$ref" in
+      "refs/tags/$TAG^{}") peeled=$sha ;;
+      "refs/tags/$TAG") direct=$sha ;;
+    esac
+  done <<<"$out"
+  sha=${peeled:-$direct}
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || die 4 "The repository $safe_url has no tag $TAG. Nothing was installed."
+  printf '%s' "$sha"
+}
+
 get_pin() {
-  local want meta
+  local skip_unpack=${1:-$SOURCE_BUILD} want meta
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/crucible-install.XXXXXX") || die 4 "Could not make a temp folder."
   step 2 "Download and check SHA256SUMS for $TAG"
   fetch SHA256SUMS
@@ -1546,7 +1804,20 @@ get_pin() {
   fetch "$ASSET"
   step 4 "Check the archive and its manifest (ROCm $ROCM_SERIES)"
   [ "$(file_sha256 "$WORK/$ASSET")" = "$want" ] || die 4 "The sha256 of $ASSET does not match SHA256SUMS. Nothing was installed."
-  bundle_tool verify "$WORK" "$TAG" "${1:-$SOURCE_BUILD}" >"$WORK/meta" || die 4 "Invalid release archive. Nothing was installed."
+  if [ -z "${EXPECTED_COMMIT:-}" ] && [ -z "$SUMS_PIN" ]; then
+    if command -v git >/dev/null 2>&1; then
+      EXPECTED_COMMIT=$(remote_tag_commit) || exit $?
+    else
+      # Without git installed yet, verify archive metadata only and defer unpack until git checks the tag commit.
+      skip_unpack=1
+    fi
+  fi
+  if [ "$skip_unpack" = 0 ] && [ -z "$SUMS_PIN" ]; then
+    [ -n "${EXPECTED_COMMIT:-}" ] || die 4 "Could not resolve expected commit for tag $TAG. Nothing was installed."
+  fi
+  UNPACKED=0
+  bundle_tool verify "$WORK" "$TAG" "$skip_unpack" "${EXPECTED_COMMIT:-}" >"$WORK/meta" || die 4 "Invalid release archive. Nothing was installed."
+  [ "$skip_unpack" = 0 ] && UNPACKED=1
   mapfile -t meta <"$WORK/meta"
   MAN_COMMIT=${meta[0]}
   GLIBC_MIN=${meta[1]}
@@ -1568,6 +1839,16 @@ get_engine() {
     fi
     ensure_packages "$(os_family)" "${groups[@]}"
     PENDING_PKGS=()
+    if [ "${UNPACKED:-0}" = 0 ] && [ "$SOURCE_BUILD" = 0 ]; then
+      if [ -z "${EXPECTED_COMMIT:-}" ] && [ -z "$SUMS_PIN" ]; then
+        EXPECTED_COMMIT=$(remote_tag_commit) || exit $?
+      fi
+      if [ -z "$SUMS_PIN" ]; then
+        [ -n "${EXPECTED_COMMIT:-}" ] || die 4 "Could not resolve expected commit for tag $TAG. Nothing was installed."
+      fi
+      bundle_tool verify "$WORK" "$TAG" 0 "${EXPECTED_COMMIT:-}" >"$WORK/meta" || die 4 "Invalid release archive. Nothing was installed."
+      UNPACKED=1
+    fi
     check_target
   fi
   if [ "$ENGINE_USABLE" = 1 ] && [ ${#MISSING[@]} -gt 0 ]; then
@@ -1577,8 +1858,8 @@ get_engine() {
     [ ${#MISSING[@]} -eq 0 ] || die 3 "These libraries are still missing: ${MISSING[*]}. Install them, then run this again."
   fi
   if [ "$ENGINE_USABLE" = 1 ]; then
-    if [ "${LDD_USED:-0}" = 1 ]; then
-      say "  Libraries: ldd finds every library of the engine."
+    if [ "${ELF_CHECKED:-0}" = 1 ]; then
+      say "  Libraries: readelf finds every library of the engine."
     else
       say "  Libraries: all ${#NEEDS[@]} needed libraries are present (besides ROCm and the base system)."
     fi
@@ -1598,10 +1879,16 @@ place_engine() {
 # ---- step 6: the source --------------------------------------------------------------------------------------------
 
 clone_checked() {
-  local dest=$1 commit head
-  log_line "git clone $REPO_URL $TAG"
-  git -c advice.detachedHead=false clone --quiet --branch "$TAG" -- "$REPO_URL" "$dest" </dev/null >>"${LOG:-/dev/null}" 2>&1 ||
+  local dest=$1 commit head safe_url err=""
+  safe_url=$(redact_url "$REPO_URL")
+  log_line "git clone $safe_url $TAG"
+  if ! err=$(git -c protocol.ext.allow=never -c advice.detachedHead=false clone --quiet --branch "$TAG" -- "$REPO_URL" "$dest" </dev/null 2>&1); then
+    if [ -n "$err" ]; then
+      err=$(redact_secret_url "$err" "$REPO_URL" "$safe_url")
+      log_line "$err"
+    fi
     die 4 "git clone of $TAG failed. Nothing was installed. Check the network and the log."
+  fi
   commit=$(git -C "$dest" rev-parse "refs/tags/$TAG^{commit}" 2>/dev/null) || die 4 "The clone has no tag $TAG."
   # git clone --branch takes a branch before a tag of the same name. What is checked out must be the tag commit.
   head=$(git -C "$dest" rev-parse HEAD 2>/dev/null) || head=""
@@ -1615,6 +1902,9 @@ clone_checked() {
 get_source() {
   local state=$1 parent
   if [ "$state" = same ]; then
+    if [ -L "$DIR" ] || [ ! -d "$DIR" ] || [ ! -O "$DIR" ]; then
+      die 4 "$DIR changed during install. Nothing was installed."
+    fi
     [ "$(git -C "$DIR" rev-parse HEAD)" = "$MAN_COMMIT" ] || die 4 "The checkout does not match the commit in the release manifest."
     say "  The source is at $TAG already."
     return 0
@@ -1623,9 +1913,21 @@ get_source() {
   mkdir -p "$parent" || die 4 "Could not make $parent."
   CLONE_TMP=$(mktemp -d "$parent/.crucible-install.XXXXXX") || die 4 "Could not make a folder in $parent."
   clone_checked "$CLONE_TMP/src"
-  [ -d "$DIR" ] && rmdir "$DIR" 2>/dev/null
-  mv -- "$CLONE_TMP/src" "$DIR" || die 4 "Could not move the source to $DIR."
-  rmdir "$CLONE_TMP" 2>/dev/null
+  if [ -L "$DIR" ]; then
+    die 4 "$DIR is a symbolic link. Nothing was installed."
+  fi
+  if [ -e "$DIR" ]; then
+    if [ ! -d "$DIR" ] || [ ! -O "$DIR" ]; then
+      die 4 "$DIR changed during install. Nothing was installed."
+    fi
+    rmdir -- "$DIR" 2>/dev/null || die 4 "$DIR is no longer empty or cannot be replaced. Nothing was installed."
+  fi
+  mv -T -- "$CLONE_TMP/src" "$DIR" || die 4 "Could not move the source to $DIR."
+  rmdir -- "$CLONE_TMP" 2>/dev/null || true
+  CLONE_TMP=""
+  if [ -L "$DIR" ] || [ ! -d "$DIR" ] || [ ! -O "$DIR" ]; then
+    die 4 "$DIR changed during install. Nothing was installed."
+  fi
   printf 'installed by install.sh, tag %s\n' "$TAG" >"$DIR/.git/crucible-install"
   say "  Source at $TAG ($MAN_COMMIT) in $DIR"
 }
@@ -1719,6 +2021,8 @@ cmd_install() {
     ref=$(git -C "$DIR" describe --tags --always --dirty 2>/dev/null || echo unknown)
   fi
   case "$state" in
+    symlink) die 2 "$DIR is a symbolic link. Choose a real folder with --dir. Nothing was changed." ;;
+    unowned) die 2 "$DIR is owned by another user. Choose a folder you own with --dir. Nothing was changed." ;;
     foreign) die 2 "$DIR exists and is not empty, and it is not a Crucible install. Choose another folder with --dir, or move it away. Nothing was changed." ;;
     other) [ "$own_source" = 1 ] || die 2 "$DIR is a Crucible checkout at another release than $TAG. To move it to the newest release, run: $DIR/install.sh update" ;;
   esac
@@ -1731,12 +2035,12 @@ cmd_install() {
     say "Plan (nothing is changed):"
     say "  release:        $TAG"
     say "  install folder: $DIR ($state)"
-    say "  files:          $RELEASE_BASE/{SHA256SUMS,$ASSET}"
+    say "  files:          $(redact_url "$RELEASE_BASE")/{SHA256SUMS,$ASSET}"
     say "  SHA256SUMS pin: $([ -n "$SUMS_PIN" ] && echo "${SUMS_PIN:0:16}..." || echo "none (a WARN line; the check finds a damaged download only)")"
     if [ "$IN_CLONE" = 1 ]; then
       say "  source:         this clone ($DIR)$([ "$own_source" = 1 ] && echo " at $ref, not at $TAG")"
     else
-      say "  source:         $REPO_URL at tag $TAG"
+      say "  source:         $(redact_url "$REPO_URL") at tag $TAG"
     fi
     say "  engine:         $([ "$SOURCE_BUILD" = 1 ] || [ "$own_source" = 1 ] && echo 'built from source by ./crucible setup' || echo 'release engine, checked by sha256')"
     case "$NEXT" in
@@ -1771,6 +2075,10 @@ cmd_install() {
     settle_packages
     finish
   fi
+  EXPECTED_COMMIT=""
+  if [ "$state" = same ]; then
+    EXPECTED_COMMIT=$(git -C "$DIR" rev-parse HEAD) || die 4 "Cannot check the installed commit."
+  fi
   if [ "$SOURCE_BUILD" = 1 ]; then
     get_pin
     step 5 "Skipped (--source-build): ./crucible setup builds the engine from source"
@@ -1783,7 +2091,7 @@ cmd_install() {
   step 6 "Get the source at $TAG"
   get_source "$state"
   if [ "$USE_ENGINE" = 1 ]; then
-    if [ -f "$DIR/build/crucible" ] && [ ! -f "$DIR/build/engine/release.json" ]; then
+    if [ "$state" = same ] && [ -f "$DIR/build/crucible" ] && [ ! -f "$DIR/build/engine/release.json" ]; then
       say "  A local build is in $DIR/build already. It is kept; setup uses it."
     else
       place_engine
@@ -1800,6 +2108,7 @@ cmd_engine() {
   check_platform
   if [ ! -f "$DIR/crucible" ] || [ ! -d "$DIR/.git" ]; then die 2 "$DIR is not a Crucible checkout."; fi
   [ "$(dir_state)" = same ] || die 5 "$DIR is not at the release $TAG, so there is no release engine for it."
+  EXPECTED_COMMIT=$(git -C "$DIR" rev-parse HEAD) || die 4 "Cannot check the installed commit."
   start_log
   trap cleanup EXIT
   check_tools

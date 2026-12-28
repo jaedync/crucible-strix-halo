@@ -2,6 +2,9 @@
 // M1: the K sets of the pair path. Host code only, no HIP, so the CPU
 // test (tests/prefill_moe_kset_test.cpp) checks the engine's own rule.
 #include "../exl3/decode_support.h"
+#include "../switches.h"
+#include <stdexcept>
+#include <string_view>
 namespace crucible {
 // Only the K sets that the bench envelope byte-tested take the pair path:
 // routed K3 with shared K5 (3.05) and routed K4 with shared K6 (4.05). k6 is
@@ -32,4 +35,13 @@ constexpr int kPrefillMoeTileRows = 1536;
 constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6; }
 #endif
 constexpr bool PrefillMoeTileLaunch(int rows) { return rows >= kPrefillMoeTileRows; }
+// CRUCIBLE_MOE_DOWN_LIVE: the waves of a 192-row down item multiply only the row tiles that hold rows of the expert
+// (default), or all 12 row tiles (0, the rollback). The same bits (TileDownCleanItem, prefill_moe_tile.h).
+constexpr bool PrefillMoeDownLiveText(const char* v) {
+  if (!v || !*v || std::string_view(v) == "1") return true;
+  if (std::string_view(v) == "0") return false;
+  throw std::invalid_argument("CRUCIBLE_MOE_DOWN_LIVE must be 0 or 1");
+}
+// The engine load reads it too (ReadEngineStartSwitches), so a bad word fails the load and not the first long prompt.
+inline bool PrefillMoeDownLiveOnly() { return PrefillMoeDownLiveText(SwitchText("CRUCIBLE_MOE_DOWN_LIVE")); }
 }  // namespace crucible

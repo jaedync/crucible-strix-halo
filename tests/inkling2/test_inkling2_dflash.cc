@@ -14,6 +14,8 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <sys/inotify.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -496,6 +498,198 @@ static void TestLosslessVerify() {
   CHECK(!DFlashAcceptDraft(0.1f, 0.5f, 0.3f));
 }
 
+struct HangGuard {
+  HangGuard() { ::alarm(10); }
+  HangGuard(const HangGuard&) = delete;
+  HangGuard& operator=(const HangGuard&) = delete;
+  ~HangGuard() { ::alarm(0); }
+};
+
+template <class Fn>
+static int CountOpens(const fs::path& path, Fn&& fn) {
+  const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  CHECK(fd >= 0 && ::inotify_add_watch(fd, path.c_str(), IN_OPEN | IN_ACCESS | IN_CLOSE_NOWRITE) >= 0);
+  fn();
+  int opens = 0;
+  alignas(inotify_event) char buf[4096];
+  for (ssize_t n; (n = ::read(fd, buf, sizeof(buf))) > 0;) {
+    for (ssize_t i = 0; i < n;) {
+      const auto* e = reinterpret_cast<const inotify_event*>(buf + i);
+      CHECK((e->mask & IN_Q_OVERFLOW) == 0);
+      opens += (e->mask & IN_OPEN) != 0;
+      i += ssize_t(sizeof(inotify_event) + e->len);
+    }
+  }
+  ::close(fd);
+  return opens;
+}
+
+static void TestSecurityPr9() {
+  // SEC-10: 64-bit overflow checks in IsValid() and saturating DFlashRingKvBytes().
+  {
+    auto bad = kInkling2TinyDFlash;
+    bad.q_heads = (1 << 27) + 1;
+    bad.kv_heads = (1 << 27) + 1;
+    bad.head_dim = 32;
+    CHECK(!bad.IsValid());
+
+    const std::string bad_json = R"JSON({
+      "architectures": ["DFlash2DraftModel"],
+      "is_causal": false,
+      "use_sliding_window": true,
+      "layer_types": ["sliding_attention", "sliding_attention"],
+      "hidden_act": "silu",
+      "attention_bias": false,
+      "tie_word_embeddings": false,
+      "num_target_layers": 16,
+      "hidden_size": 32,
+      "intermediate_size": 48,
+      "num_hidden_layers": 2,
+      "num_attention_heads": 134217729,
+      "num_key_value_heads": 134217729,
+      "head_dim": 32,
+      "vocab_size": 48,
+      "max_position_embeddings": 64,
+      "sliding_window": 6,
+      "rms_norm_eps": 1e-6,
+      "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+      "dflash_config": {
+        "block_size": 4,
+        "conv_group_size": 4,
+        "conv_kernel_size": 2,
+        "final_logit_softcapping": 30.0,
+        "mask_token_id": 39,
+        "selector_rank": 8,
+        "selector_softcap_mode": "after_correction",
+        "selector_top_k": 4,
+        "target_layer_ids": [2, 6, 10, 16]
+      }
+    })JSON";
+    CHECK_THROWS(ParseDFlashConfigText(bad_json, kInkling2Tiny));
+
+    bad = kInkling2TinyDFlash;
+    bad.hidden = 1 << 29;
+    bad.conv_group_size = 1 << 29;
+    bad.num_taps = 4;
+    CHECK(!bad.IsValid());  // FeatureWidth() overflows int32
+
+    bad = kInkling2TinyDFlash;
+    bad.hidden = 1 << 30;
+    bad.conv_group_size = 1;
+    bad.conv_taps = 2;
+    bad.num_taps = 1;
+    bad.target_layer_ids = {16, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(!bad.IsValid());  // ConvProjOut() overflows int32
+
+    bad = kInkling2TinyDFlash;
+    bad.sliding_window = bad.max_context + 1;
+    CHECK(!bad.IsValid());
+
+    auto huge = kInkling2TinyDFlash;
+    huge.layers = 1 << 20;
+    huge.sliding_window = 1 << 28;
+    huge.max_context = 1 << 28;
+    huge.q_heads = 1 << 20;
+    huge.kv_heads = 1 << 20;
+    huge.head_dim = 2;
+    CHECK(huge.IsValid());
+    CHECK(DFlashRingKvBytes(huge) == std::numeric_limits<uint64_t>::max());
+
+    // Pure-host checked device state and workspace planners throw std::overflow_error on overflow.
+    {
+      const auto ok_state = PlanDFlashDeviceStateBytes(kInkling2MiniDFlash, 256);
+      CHECK(ok_state.kv_bytes == 20ULL * 1024 * 1024);
+      CHECK(ok_state.total_bytes >= 2 * ok_state.kv_bytes + ok_state.pending_bytes);
+      const auto ok_ws = PlanDFlashWorkspaceBytes(kInkling2MiniDFlash, 256, 1);
+      CHECK(ok_ws.logits_stride_cap == 201088 && ok_ws.total_bytes > 0);
+
+      bool threw_state_ovf = false;
+      try {
+        (void)PlanDFlashDeviceStateBytes(huge, 256);
+      } catch (const std::overflow_error&) {
+        threw_state_ovf = true;
+      }
+      CHECK(threw_state_ovf);
+
+      auto ws_vocab_ovf = kInkling2TinyDFlash;
+      ws_vocab_ovf.vocab = std::numeric_limits<int>::max();
+      CHECK(ws_vocab_ovf.IsValid());
+      bool threw_ws_vocab = false;
+      try {
+        (void)PlanDFlashWorkspaceBytes(ws_vocab_ovf, 256, 1);
+      } catch (const std::overflow_error&) {
+        threw_ws_vocab = true;
+      }
+      CHECK(threw_ws_vocab);
+
+      auto ws_sum_ovf = kInkling2TinyDFlash;
+      ws_sum_ovf.hidden = 1 << 30;
+      ws_sum_ovf.conv_group_size = 1 << 30;
+      ws_sum_ovf.conv_taps = 1;
+      ws_sum_ovf.num_taps = 1;
+      ws_sum_ovf.target_layer_ids = {16, 0, 0, 0, 0, 0, 0, 0};
+      ws_sum_ovf.q_heads = 1 << 29;
+      ws_sum_ovf.kv_heads = 1 << 29;
+      ws_sum_ovf.head_dim = 2;
+      ws_sum_ovf.intermediate = 1 << 30;
+      CHECK(ws_sum_ovf.IsValid());
+      bool threw_ws_sum = false;
+      try {
+        (void)PlanDFlashWorkspaceBytes(ws_sum_ovf, 1 << 30, 1);
+      } catch (const std::overflow_error&) {
+        threw_ws_sum = true;
+      }
+      CHECK(threw_ws_sum);
+    }
+  }
+
+  // SEC-19: bpe == 0 rejected, malformed header throws instead of exiting, single-open load, HF symlinks, FIFO reject.
+  {
+    const std::string bad_dtype = R"({"x":{"dtype":"Q99","shape":[4096],"data_offsets":[0,0]}})";
+    CHECK_THROWS(ParseDFlashSafetensorsHeader(bad_dtype, bad_dtype.size(), 8 + bad_dtype.size(), "bad_dtype"));
+    const std::string malformed = "{bad";
+    CHECK_THROWS(ParseDFlashSafetensorsHeader(malformed, malformed.size(), 8 + malformed.size(), "malformed"));
+
+    const fs::path blobs = g_dir / "blobs";
+    const fs::path snap = g_dir / "snapshots" / "rev1";
+    fs::create_directories(blobs);
+    fs::create_directories(snap);
+    const fs::path blob_model = blobs / "sha_model";
+    const fs::path blob_cfg = blobs / "sha_cfg";
+    WriteFixture(blob_model, kInkling2TinyDFlash, 17);
+    {
+      std::ofstream out(blob_cfg, std::ios::binary);
+      out << kUpstreamConfig;
+    }
+    const fs::path sym_model = snap / "model.safetensors";
+    const fs::path sym_cfg = snap / "config.json";
+    fs::create_symlink("../../blobs/sha_model", sym_model);
+    fs::create_symlink("../../blobs/sha_cfg", sym_cfg);
+
+    CHECK(ParseDFlashConfigJson(sym_cfg.string(), kInkling2Mini) == kInkling2MiniDFlash);
+    CHECK(CountOpens(blob_model, [&] {
+            const auto loaded = LoadDFlashWeights(sym_model.string(), kInkling2TinyDFlash);
+            CHECK(loaded.layers.size() == size_t(kInkling2TinyDFlash.layers));
+          }) == 1);
+    {
+      const dflash_detail::ScopedFd sfd(sym_model.string());
+      uint8_t byte = 0;
+      CHECK_THROWS(dflash_detail::PreadExact(sfd.fd, std::numeric_limits<uint64_t>::max() - 1, &byte, 1, "ovf"));
+    }
+
+    const fs::path fifo_cfg = g_dir / "fifo_config.json";
+    const fs::path fifo_st = g_dir / "fifo_model.safetensors";
+    CHECK(::mkfifo(fifo_cfg.c_str(), 0600) == 0);
+    CHECK(::mkfifo(fifo_st.c_str(), 0600) == 0);
+    {
+      const HangGuard guard;
+      CHECK_THROWS(ParseDFlashConfigJson(fifo_cfg.string(), kInkling2Mini));
+      CHECK_THROWS(ReadDFlashSafetensorsHeader(fifo_st.string()));
+      CHECK_THROWS(LoadDFlashWeights(fifo_st.string(), kInkling2TinyDFlash));
+    }
+  }
+}
+
 int main() {
   char tmpl[] = "/tmp/inkling2_dflash_XXXXXX";
   const char* td = std::getenv("TMPDIR");
@@ -517,6 +711,7 @@ int main() {
   TestDraftBlock();
   TestSelector();
   TestLosslessVerify();
+  TestSecurityPr9();
   fs::remove_all(g_dir);
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

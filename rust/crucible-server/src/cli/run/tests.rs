@@ -444,7 +444,12 @@ impl super::super::sd_notify::WatchTarget for SpyWatch {
 
 struct SpyStartup {
     argv: Vec<String>,
+    stdout: String,
     stderr: String,
+    stderr_only: String,
+    stderr_is_tty: bool,
+    stderr_columns: Option<usize>,
+    stderr_at_tokenizer: Option<String>,
     engine_options: Vec<String>,
     updates_disabled: Option<bool>,
     answer_room: Option<i64>,
@@ -464,6 +469,9 @@ struct SpyStartup {
     service_has_vision: Option<bool>,
     service_max_body_mib: Option<i64>,
     service_extend_tool_tails: Option<bool>,
+    service_allowed_hosts: Option<Option<crate::hosts::Allowed>>,
+    uid: u32,
+    container_markers: Vec<String>,
     host_memory: Option<super::super::uma_fit::HostMemory>,
     home: Option<String>,
     env_extra: std::collections::HashMap<String, String>,
@@ -476,7 +484,12 @@ impl SpyStartup {
     fn new(argv: Vec<String>) -> Self {
         Self {
             argv,
+            stdout: String::new(),
             stderr: String::new(),
+            stderr_only: String::new(),
+            stderr_is_tty: false,
+            stderr_columns: None,
+            stderr_at_tokenizer: None,
             engine_options: Vec::new(),
             updates_disabled: None,
             answer_room: None,
@@ -496,6 +509,9 @@ impl SpyStartup {
             service_has_vision: None,
             service_max_body_mib: None,
             service_extend_tool_tails: None,
+            service_allowed_hosts: None,
+            uid: 1000,
+            container_markers: Vec::new(),
             host_memory: None,
             home: None,
             env_extra: std::collections::HashMap::new(),
@@ -519,6 +535,11 @@ impl SpyStartup {
         self.env_extra.insert(key.to_string(), value.to_string());
         self
     }
+
+    fn with_container_markers(mut self, markers: Vec<String>) -> Self {
+        self.container_markers = markers;
+        self
+    }
 }
 
 impl Startup for SpyStartup {
@@ -528,7 +549,7 @@ impl Startup for SpyStartup {
     fn columns(&self) -> usize { 80 }
     fn pid(&self) -> i64 { 1 }
     fn cwd(&self) -> PathBuf { std::env::temp_dir() }
-    fn uid(&self) -> u32 { 1000 }
+    fn uid(&self) -> u32 { self.uid }
     fn root(&self) -> PathBuf { std::env::temp_dir() }
     fn env(&self, name: &str) -> Option<String> {
         if let Some(v) = self.env_extra.get(name) {
@@ -536,12 +557,20 @@ impl Startup for SpyStartup {
         }
         if name == "HOME" { self.home.clone() } else { None }
     }
-    fn env_pop(&mut self, _name: &str) -> Option<String> { None }
+    fn env_pop(&mut self, name: &str) -> Option<String> { self.env_extra.remove(name) }
     fn env_set(&mut self, name: &str, value: &str) { self.env_extra.insert(name.into(), value.into()); }
-    fn write(&mut self, _stream: Stream, text: &str) { self.stderr.push_str(text); }
+    fn write(&mut self, stream: Stream, text: &str) {
+        match stream {
+            Stream::Stdout => self.stdout.push_str(text),
+            Stream::Stderr => self.stderr_only.push_str(text),
+        }
+        self.stderr.push_str(text);
+    }
+    fn stderr_is_tty(&self) -> bool { self.stderr_is_tty }
+    fn stderr_columns(&self) -> Option<usize> { self.stderr_columns }
     fn log(&self) -> super::super::sd_notify::LogFn { Arc::new(|_| {}) }
     fn host_memory(&self) -> Option<super::super::uma_fit::HostMemory> { self.host_memory.clone() }
-    fn container_markers(&mut self) -> Vec<String> { vec![] }
+    fn container_markers(&mut self) -> Vec<String> { self.container_markers.clone() }
     fn tower_fault(&mut self, checkpoint: &str) -> R<Option<String>> {
         Ok(formats::tower_fault(Path::new(checkpoint)).map(str::to_string))
     }
@@ -551,6 +580,7 @@ impl Startup for SpyStartup {
     fn draft_capture(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("cap") }
     fn capture_mode(&mut self, _capture: &Self::Obj) -> R<String> { Ok("counts".into()) }
     fn tokenizer(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+        self.stderr_at_tokenizer = Some(self.stderr_only.clone());
         self.tokenizer_reuses_pieces = Some(super::super::native_tokenizer::pieces::reuse_in(&call));
         if let Some(A::V(Value::Str(text))) = call.get("system_prompt") {
             self.tokenizer_system_prompt = Some(text.clone());
@@ -613,6 +643,30 @@ impl Startup for SpyStartup {
         if let Some(A::V(Value::Bool(v))) = call.get("extend_tool_tails") {
             self.service_extend_tool_tails = Some(*v);
         }
+        self.service_allowed_hosts = call.get("allowed_hosts").map(|arg| match arg {
+            A::V(Value::Null) => None,
+            A::Tuple(items) => Some(
+                items
+                    .iter()
+                    .map(|entry| match entry {
+                        A::Tuple(pair) if pair.len() == 2 => {
+                            let host = match &pair[0] {
+                                A::V(Value::Str(s)) => s.clone(),
+                                other => panic!("unexpected allowed_hosts name: {other:?}"),
+                            };
+                            let port = match &pair[1] {
+                                A::V(Value::Str(s)) => Some(s.clone()),
+                                A::V(Value::Null) => None,
+                                other => panic!("unexpected allowed_hosts port: {other:?}"),
+                            };
+                            (host, port)
+                        }
+                        other => panic!("unexpected allowed_hosts entry: {other:?}"),
+                    })
+                    .collect(),
+            ),
+            other => panic!("unexpected allowed_hosts arg: {other:?}"),
+        });
         Ok("service")
     }
     fn set_identity(&mut self, _service: &Self::Obj, _checkpoint: &str, _load_seconds: f64, flags: Value) -> R<()> {
@@ -2613,4 +2667,157 @@ fn uma_cli_01_serve_forever_panic_exits_nonzero_and_closes_backend() {
     assert_eq!(main(&mut spy), Flow::Return(1), "stderr={}", spy.stderr);
     assert!(spy.stderr.contains("the HTTP listener thread panicked"), "stderr={}", spy.stderr);
     assert!(spy.closed_objs.contains(&"backend"), "backend must close on listener panic: {:?}", spy.closed_objs);
+}
+
+#[test]
+fn serve_emits_5d_banner_to_stderr_before_engine_launch_on_tty() {
+    let dir = Scratch::new("banner-tty");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+    ]);
+    spy.stderr_is_tty = true;
+    spy.stderr_columns = Some(100);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert!(spy.stdout.is_empty(), "banner must never pollute stdout: {:?}", spy.stdout);
+    let before_tok = spy.stderr_at_tokenizer.as_deref().expect("tokenizer must run");
+    assert!(before_tok.contains(crate::cli::banner::TERMINAL_ANS), "banner must precede engine load");
+
+    // Non-TTY never prints the banner.
+    let mut piped = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into(),
+    ]);
+    assert_eq!(main(&mut piped), Flow::Return(0), "stderr={}", piped.stderr);
+    assert!(piped.stdout.is_empty());
+    assert!(!piped.stderr_only.contains("C R U C I B L E"));
+}
+
+#[test]
+fn serve_banner_respects_no_color_term_dumb_narrow_width_and_no_banner_env() {
+    let dir = Scratch::new("banner-env");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let argv = vec!["crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into()];
+
+    let mut nc = SpyStartup::new(argv.clone()).with_env("NO_COLOR", "1");
+    nc.stderr_is_tty = true;
+    nc.stderr_columns = Some(100);
+    assert_eq!(main(&mut nc), Flow::Return(0));
+    assert!(nc.stdout.is_empty());
+    assert!(nc.stderr_only.contains(crate::cli::banner::TERMINAL_TXT));
+    assert!(!nc.stderr_only.contains('\x1b'));
+
+    let mut dumb = SpyStartup::new(argv.clone()).with_env("TERM", "dumb");
+    dumb.stderr_is_tty = true;
+    dumb.stderr_columns = Some(100);
+    assert_eq!(main(&mut dumb), Flow::Return(0));
+    assert!(dumb.stderr_only.contains(crate::cli::banner::TERMINAL_TXT));
+    assert!(!dumb.stderr_only.contains('\x1b'));
+
+    let mut narrow = SpyStartup::new(argv.clone()).with_env("COLUMNS", "60");
+    narrow.stderr_is_tty = true;
+    narrow.stderr_columns = Some(120);
+    assert_eq!(main(&mut narrow), Flow::Return(0));
+    assert!(narrow.stderr_only.contains(crate::cli::banner::MARK_TXT));
+    assert!(!narrow.stderr_only.contains(crate::cli::banner::TERMINAL_ANS));
+
+    let mut suppressed = SpyStartup::new(argv).with_env(crate::cli::banner::NO_BANNER_ENV, "1");
+    suppressed.stderr_is_tty = true;
+    suppressed.stderr_columns = Some(100);
+    assert_eq!(main(&mut suppressed), Flow::Return(0));
+    assert!(!suppressed.stderr_only.contains("C R U C I B L E"));
+}
+
+#[test]
+fn serve_never_emits_banner_on_help_version_or_systemd() {
+    let dir = Scratch::new("banner-skip");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+
+    for flag in ["--help", "--version"] {
+        let mut spy = SpyStartup::new(vec!["crucible".into(), flag.into()]);
+        spy.stderr_is_tty = true;
+        spy.stderr_columns = Some(100);
+        assert_eq!(main(&mut spy), Flow::Exit(0));
+        assert!(spy.stderr_only.is_empty(), "{flag} must not emit banner to stderr");
+        assert!(!spy.stdout.contains("C R U C I B L E"), "{flag} must not emit banner to stdout");
+    }
+
+    let sock_path = dir.0.join("notify.sock");
+    let _sock = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+    let mut systemd = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--systemd".into(), "--no-update-check".into(), "--no-vision".into(),
+    ])
+    .with_env("NOTIFY_SOCKET", &sock_path.to_string_lossy());
+    systemd.stderr_is_tty = true;
+    systemd.stderr_columns = Some(100);
+    assert_eq!(main(&mut systemd), Flow::Return(0), "stderr={}", systemd.stderr);
+    assert!(systemd.stderr_at_tokenizer.is_some(), "--systemd test must reach serve()");
+    assert!(!systemd.stderr_only.contains("C R U C I B L E"), "--systemd must skip interactive banner");
+}
+
+#[test]
+fn container_open_bind_without_key_keeps_loopback_host_allowlist() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = Scratch::new("ci-h1-container-hosts");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let marker = dir.0.join(".dockerenv");
+    std::fs::write(&marker, "").unwrap();
+    let key_path = dir.0.join("api-key");
+    std::fs::write(&key_path, format!("{}\n", "k".repeat(32))).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let key_uid = std::fs::metadata(&key_path).unwrap().uid();
+
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let markers = vec![marker.to_string_lossy().into_owned()];
+    let want_loopback: crate::hosts::Allowed =
+        vec![("localhost".into(), None), ("127.0.0.1".into(), None), ("[::1]".into(), None)];
+
+    for bind_host in ["0.0.0.0", "::"] {
+        let mut spy = SpyStartup::new(vec![
+            "crucible".into(), ckpt.clone(), "--host".into(), bind_host.into(),
+            "--no-update-check".into(), "--no-vision".into(),
+        ])
+        .with_env(crate::cli::api_key::CONTAINER_SWITCH, "1")
+        .with_container_markers(markers.clone());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{bind_host}: {}", spy.stderr);
+        assert_eq!(spy.service_allowed_hosts, Some(Some(want_loopback.clone())), "{bind_host}");
+        let allowed = spy.service_allowed_hosts.as_ref().unwrap().as_deref();
+        for good in ["localhost:8790", "127.0.0.1:8790", "[::1]:8790"] {
+            assert!(crate::hosts::host_allowed(Some(good), allowed), "{bind_host} {good}");
+        }
+        for bad in [Some("attacker.example:8790"), Some("127.0.0.1.attacker.example"), None] {
+            assert!(!crate::hosts::host_allowed(bad, allowed), "{bind_host} {bad:?}");
+        }
+        assert!(spy.stderr.contains("Host check: only localhost, 127.0.0.1, [::1]"), "{}", spy.stderr);
+        assert!(!spy.stderr.contains("Host check: off"), "{}", spy.stderr);
+    }
+
+    let mut custom = SpyStartup::new(vec![
+        "crucible".into(), ckpt.clone(), "--host".into(), "0.0.0.0".into(),
+        "--allowed-host".into(), "proxy.internal,localhost".into(),
+        "--no-update-check".into(), "--no-vision".into(),
+    ])
+    .with_env(crate::cli::api_key::CONTAINER_SWITCH, "1")
+    .with_container_markers(markers.clone());
+    assert_eq!(main(&mut custom), Flow::Return(0), "{}", custom.stderr);
+    assert_eq!(
+        custom.service_allowed_hosts,
+        Some(Some(vec![("proxy.internal".into(), None), ("localhost".into(), None)])),
+    );
+
+    let mut keyed = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--host".into(), "0.0.0.0".into(),
+        "--api-key-file".into(), key_path.to_string_lossy().into_owned(),
+        "--no-update-check".into(), "--no-vision".into(),
+    ])
+    .with_env(crate::cli::api_key::CONTAINER_SWITCH, "1")
+    .with_container_markers(markers);
+    keyed.uid = key_uid;
+    assert_eq!(main(&mut keyed), Flow::Return(0), "{}", keyed.stderr);
+    assert_eq!(keyed.service_allowed_hosts, Some(None));
+    assert!(keyed.stderr.contains("Host check: off (any Host)"), "{}", keyed.stderr);
 }

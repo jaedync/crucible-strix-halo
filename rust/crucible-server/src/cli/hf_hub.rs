@@ -7,9 +7,10 @@ use super::http_fetch::{
 };
 use crucible_chat::pyjson;
 use crucible_chat::Value;
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
@@ -670,19 +671,9 @@ fn valid_external_engram_shard(file: &str) -> bool {
 
 pub(super) fn check_external_engram_manifest(dir: &Path, expected_keys: &HashSet<String>) -> Result<usize, String> {
     let manifest = dir.join("external_engram.json");
-    if !manifest.is_file() {
-        return Err("invalid external_engram.json size or type".into());
-    }
-    let file = File::open(&manifest).map_err(|_| "unreadable external_engram.json")?;
-    let meta = file.metadata().map_err(|_| "unreadable external_engram.json")?;
-    if !meta.is_file() {
-        return Err("invalid external_engram.json size or type".into());
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| "unreadable external_engram.json")?;
-    if raw.is_empty() || raw.len() as u64 > MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES {
+    let raw = super::mtp_fetch::read_bounded_file(&manifest, MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES)
+        .map_err(|_| "invalid external_engram.json size or type")?;
+    if raw.is_empty() {
         return Err("invalid external_engram.json size or type".into());
     }
     let text = std::str::from_utf8(&raw).map_err(|_| "invalid external_engram.json")?;
@@ -758,22 +749,13 @@ fn check_weights(dir: &Path) -> Result<(), String> {
     let index = dir.join("model.safetensors.index.json");
     // A dangling index link is an incomplete indexed snapshot, not an unindexed pack.
     if index.symlink_metadata().is_ok() {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&index)
-            .map_err(|_| "unreadable weight index")?;
-        let meta = file.metadata().map_err(|_| "unreadable weight index")?;
-        if !meta.file_type().is_file() || meta.len() > MAX_WEIGHT_INDEX_BYTES {
-            return Err("invalid weight index size or type".into());
-        }
-        let mut raw = Vec::new();
-        file.take(MAX_WEIGHT_INDEX_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|_| "unreadable weight index")?;
-        if raw.len() as u64 > MAX_WEIGHT_INDEX_BYTES {
-            return Err("weight index exceeds 8 MiB limit".into());
-        }
+        let raw = super::mtp_fetch::read_bounded_file(&index, MAX_WEIGHT_INDEX_BYTES).map_err(|e| {
+            match e.raw_os_error() {
+                Some(libc::EFBIG) => "weight index exceeds 8 MiB limit",
+                Some(libc::EISDIR | libc::EINVAL) => "invalid weight index size or type",
+                _ => "unreadable weight index",
+            }
+        })?;
         let text = std::str::from_utf8(&raw).map_err(|_| "invalid weight index")?;
         let doc = pyjson::loads(text).map_err(|_| "invalid weight index")?;
         let map = doc
@@ -950,6 +932,7 @@ struct RemoteFile {
     size: u64,
     oid: String,
     lfs_sha256: Option<String>,
+    git_sha1: Option<String>,
 }
 
 fn safe_rel_path(p: &str) -> Result<(), String> {
@@ -971,9 +954,13 @@ fn encode_rel_path(p: &str) -> String {
 fn sha256_file(path: &Path) -> Result<String, String> {
     let mut f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file {}", path.display()));
+    }
     let mut h = Sha256::new();
     let mut buf = vec![0u8; HASH_CHUNK_BYTES];
     loop {
@@ -986,17 +973,68 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex_digest(&h.finalize()))
 }
 
+fn git_blob_sha1_file(path: &Path, expected_len: u64) -> Result<String, String> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file {}", path.display()));
+    }
+    if meta.len() != expected_len {
+        return Err(format!("{} size changed ({} != {expected_len})", path.display(), meta.len()));
+    }
+    let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(format!("blob {expected_len}\0").as_bytes());
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    let mut read_bytes = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {} failed: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        read_bytes = read_bytes.saturating_add(n as u64);
+        if read_bytes > expected_len {
+            return Err(format!("{} grew past {expected_len} bytes while hashing", path.display()));
+        }
+        ctx.update(&buf[..n]);
+    }
+    if read_bytes != expected_len {
+        return Err(format!("{} truncated ({read_bytes} != {expected_len})", path.display()));
+    }
+    Ok(hex_digest(ctx.finish().as_ref()))
+}
+
+fn blob_digest_mismatch(path: &Path, file: &RemoteFile) -> Result<Option<String>, String> {
+    if let Some(want) = &file.lfs_sha256 {
+        let got = sha256_file(path)?;
+        return Ok((got != *want).then(|| format!("SHA-256 mismatch (expected {want}, got {got})")));
+    }
+    if let Some(want) = &file.git_sha1 {
+        let got = git_blob_sha1_file(path, file.size)?;
+        return Ok((got != *want).then(|| format!("Git blob SHA-1 mismatch (expected {want}, got {got})")));
+    }
+    Err(format!("{}: missing expected blob digest", file.path))
+}
+
 fn parse_tree(bytes: &[u8]) -> Result<Vec<RemoteFile>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("HF tree response is not UTF-8: {e}"))?;
     let val = pyjson::loads(text).map_err(|e| format!("invalid HF tree JSON: {e}"))?;
     let Value::List(items) = val else { return Err("HF tree response was not a JSON array".into()) };
     let mut files = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_oids: HashMap<String, (u64, Option<String>)> = HashMap::new();
     for item in items {
         if item.get("type").and_then(Value::as_str) != Some("file") {
             continue;
         }
         let path = item.get("path").and_then(Value::as_str).ok_or("HF tree item missing path")?.to_string();
         safe_rel_path(&path)?;
+        if !seen_paths.insert(path.clone()) {
+            return Err(format!("duplicate HF tree path: {path}"));
+        }
         let size = item
             .get("size")
             .and_then(|v| match v {
@@ -1013,20 +1051,51 @@ fn parse_tree(bytes: &[u8]) -> Result<Vec<RemoteFile>, String> {
         if size > limit {
             return Err(format!("HF tree item {path} size {size} exceeds limit {limit}"));
         }
-        let lfs_sha256 = item
-            .get("lfs")
-            .and_then(|l| l.get("oid"))
-            .and_then(Value::as_str)
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_ascii_lowercase);
+        let (lfs_sha256, git_sha1) = match item.get("lfs").filter(|v| !v.is_null()) {
+            Some(lfs) => {
+                let lfs_oid = lfs
+                    .get("oid")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_ascii_lowercase)
+                    .ok_or_else(|| format!("HF tree item {path} has invalid lfs.oid"))?;
+                let lfs_size = lfs
+                    .get("size")
+                    .and_then(|v| match v {
+                        Value::Int(i) if *i >= 0 => Some(*i as u64),
+                        _ => None,
+                    })
+                    .ok_or_else(|| format!("HF tree item {path} missing valid lfs.size"))?;
+                if lfs_size != size {
+                    return Err(format!("HF tree item {path} lfs.size {lfs_size} != size {size}"));
+                }
+                (Some(lfs_oid), None)
+            }
+            None => {
+                let sha1 = item
+                    .get("oid")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_commit_sha(s))
+                    .map(str::to_ascii_lowercase)
+                    .ok_or_else(|| format!("HF tree item {path} missing valid 40-hex git blob oid"))?;
+                (None, Some(sha1))
+            }
+        };
         let oid = lfs_sha256
             .clone()
-            .or_else(|| item.get("oid").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| hex_digest(&Sha256::digest(path.as_bytes())));
+            .or_else(|| git_sha1.clone())
+            .ok_or_else(|| format!("HF tree item {path} missing valid blob oid"))?;
         if !valid_segment(&oid) {
             return Err(format!("unsafe blob oid {oid:?} for {path}"));
         }
-        files.push(RemoteFile { path, size, oid, lfs_sha256 });
+        if let Some((prev_size, prev_lfs)) = seen_oids.get(&oid) {
+            if *prev_size != size || *prev_lfs != lfs_sha256 {
+                return Err(format!("HF tree oid {oid} has conflicting metadata for {path}"));
+            }
+        } else {
+            seen_oids.insert(oid.clone(), (size, lfs_sha256.clone()));
+        }
+        files.push(RemoteFile { path, size, oid, lfs_sha256, git_sha1 });
     }
     Ok(files)
 }
@@ -1131,15 +1200,11 @@ fn download_blob(
             return Err(format!("refusing blob {} owned by another user", blob_path.display()));
         }
         if meta.len() == file.size {
-            if let Some(want) = &file.lfs_sha256 {
-                if sha256_file(&blob_path)? == *want {
-                    return Ok(true);
-                }
-                // Corrupt cached blob counted as already present by estimate_remaining_bytes; rewind before re-fetching.
-                progress.rewind(file.size);
-            } else {
+            if blob_digest_mismatch(&blob_path, file)?.is_none() {
                 return Ok(true);
             }
+            // Corrupt cached blob counted as already present by estimate_remaining_bytes; rewind before re-fetching.
+            progress.rewind(file.size);
         }
     }
     // Standard caches use blob links. A copied snapshot can instead contain a regular file.
@@ -1247,12 +1312,9 @@ fn download_blob(
         // Keep `<oid>.incomplete` on disk so a retry resumes from `got_size`.
         return Err(format!("{}: incomplete download ({got_size} of {} bytes); re-run to resume", file.path, file.size));
     }
-    if let Some(want) = &file.lfs_sha256 {
-        let got = sha256_file(&tmp)?;
-        if got != *want {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("{}: SHA-256 mismatch (expected {want}, got {got})", file.path));
-        }
+    if let Some(mismatch) = blob_digest_mismatch(&tmp, file)? {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {mismatch}", file.path));
     }
     fs::rename(&tmp, &blob_path).map_err(|e| format!("rename {} failed: {e}", blob_path.display()))?;
     Ok(false)
@@ -1432,7 +1494,7 @@ mod tests {
     fn regression_lfs_hex_case_matches_local_digest_and_cache_name() {
         let digest = hex_digest(&Sha256::digest(b"weights"));
         let upper = digest.to_ascii_uppercase();
-        let tree = format!(r#"[{{"type":"file","path":"weights","size":7,"lfs":{{"oid":"{upper}"}}}}]"#);
+        let tree = format!(r#"[{{"type":"file","path":"weights","size":7,"lfs":{{"oid":"{upper}","size":7}}}}]"#);
         let file = parse_tree(tree.as_bytes()).unwrap().pop().unwrap();
         assert_eq!(file.lfs_sha256.as_deref(), Some(digest.as_str()));
         assert_eq!(file.oid, digest);
@@ -1445,13 +1507,17 @@ mod tests {
         fs::create_dir(&cache_dir).unwrap();
         let commit = "b".repeat(40);
         let spec = parse_repo_spec_unconditional(&format!("org/shared@{commit}")).unwrap();
-        let tree = br#"[
-            {"type":"file","path":"config.json","size":2,"oid":"json"},
-            {"type":"file","path":"tokenizer.json","size":2,"oid":"json"},
-            {"type":"file","path":"model.safetensors","size":1,"oid":"weights"}
-        ]"#;
+        let json_oid = test_git_oid_bytes(b"{}");
+        let weights_oid = test_git_oid_bytes(&[1]);
+        let tree = format!(
+            r#"[
+            {{"type":"file","path":"config.json","size":2,"oid":"{json_oid}"}},
+            {{"type":"file","path":"tokenizer.json","size":2,"oid":"{json_oid}"}},
+            {{"type":"file","path":"model.safetensors","size":1,"oid":"{weights_oid}"}}
+        ]"#
+        );
         let routes = HashMap::from([
-            (format!("/api/models/org/shared/tree/{commit}?recursive=1"), tree.to_vec()),
+            (format!("/api/models/org/shared/tree/{commit}?recursive=1"), tree.into_bytes()),
             (format!("/org/shared/resolve/{commit}/config.json"), b"{}".to_vec()),
             (format!("/org/shared/resolve/{commit}/model.safetensors"), vec![1]),
         ]);
@@ -1488,7 +1554,8 @@ mod tests {
 
         #[test]
         fn prop_tree_file_size_bounds(size in prop_oneof![-8i64..8, (1i64 << 36) - 8..(1i64 << 36) + 8]) {
-            let json = format!(r#"[{{"type":"file","path":"model.safetensors","size":{size}}}]"#);
+            let oid = "0".repeat(40);
+            let json = format!(r#"[{{"type":"file","path":"model.safetensors","size":{size},"oid":"{oid}"}}]"#);
             prop_assert_eq!(parse_tree(json.as_bytes()).is_ok(), (0..=(1i64 << 36)).contains(&size));
         }
 
@@ -1540,8 +1607,9 @@ mod tests {
 
     #[test]
     fn engram_pull_accepts_published_sizes_only_for_sidecars() {
+        let oid = "0".repeat(40);
         let tree = |name: &str, size: u64| {
-            parse_tree(format!(r#"[{{"type":"file","path":"{name}","size":{size}}}]"#).as_bytes())
+            parse_tree(format!(r#"[{{"type":"file","path":"{name}","size":{size},"oid":"{oid}"}}]"#).as_bytes())
         };
         for (name, size) in [
             ("ngram_embedding.safetensors", 202_758_032_904),
@@ -1690,16 +1758,23 @@ mod tests {
         let weight = b"FAKE_SAFETENSORS_BYTES_RESUMED_END".to_vec();
         let weight_sha = hex_digest(&Sha256::digest(&weight));
         let index = br#"{"weight_map":{"w":"model.safetensors","layers.1.engram.embed.weight":"engram-1-of-2.safetensors","layers.14.engram.embed.weight":"engram-2-of-2.safetensors"}}"#.to_vec();
+        let cfg_oid = test_git_oid_bytes(&cfg);
+        let empty_oid = test_git_oid_bytes(b"");
+        let part1_oid = test_git_oid_bytes(&[1]);
+        let part2_oid = test_git_oid_bytes(&[2]);
+        let tok_oid = test_git_oid_bytes(b"{}");
+        let idx_oid = test_git_oid_bytes(&index);
+        let git_ptr_oid = test_git_oid_bytes(b"gitoid");
 
         let tree_json = format!(
             r#"[
-              {{"type":"file","path":"config.json","size":{},"oid":"cfgblob"}},
-              {{"type":"file","path":".gitkeep","size":0,"oid":"emptyblob"}},
-              {{"type":"file","path":"engram-1-of-2.safetensors","size":1,"oid":"part1"}},
-              {{"type":"file","path":"engram-2-of-2.safetensors","size":1,"oid":"part2"}},
-              {{"type":"file","path":"tokenizer.json","size":2,"oid":"tokblob"}},
-              {{"type":"file","path":"model.safetensors.index.json","size":{},"oid":"idxblob"}},
-              {{"type":"file","path":"model.safetensors","size":{},"oid":"gitoid","lfs":{{"oid":"{weight_sha}","size":{}}}}}
+              {{"type":"file","path":"config.json","size":{},"oid":"{cfg_oid}"}},
+              {{"type":"file","path":".gitkeep","size":0,"oid":"{empty_oid}"}},
+              {{"type":"file","path":"engram-1-of-2.safetensors","size":1,"oid":"{part1_oid}"}},
+              {{"type":"file","path":"engram-2-of-2.safetensors","size":1,"oid":"{part2_oid}"}},
+              {{"type":"file","path":"tokenizer.json","size":2,"oid":"{tok_oid}"}},
+              {{"type":"file","path":"model.safetensors.index.json","size":{},"oid":"{idx_oid}"}},
+              {{"type":"file","path":"model.safetensors","size":{},"oid":"{git_ptr_oid}","lfs":{{"oid":"{weight_sha}","size":{}}}}}
             ]"#,
             cfg.len(),
             index.len(),
@@ -1766,7 +1841,7 @@ mod tests {
         assert_eq!(snap2, snap);
 
         // A lost tokenizer must not trigger another GET for a complete LFS shard.
-        fs::remove_file(blobs_dir.join("tokblob")).unwrap();
+        fs::remove_file(blobs_dir.join(&tok_oid)).unwrap();
         assert!(resolve_or_pull(&spec, &offline_opts, &mut |_| {}).is_err());
         routes.remove(&format!("/org/demo/resolve/{commit}/model.safetensors"));
         let (endpoint, repair) = spawn_mock_hf(routes.clone(), 3, true);
@@ -1776,7 +1851,7 @@ mod tests {
         assert!(snapshot_complete(&repaired));
 
         // Some caches hold a regular snapshot file instead of a symlink to blobs/<sha>.
-        fs::remove_file(blobs_dir.join("tokblob")).unwrap();
+        fs::remove_file(blobs_dir.join(&tok_oid)).unwrap();
         fs::remove_file(repaired.join("model.safetensors")).unwrap();
         fs::rename(blobs_dir.join(&weight_sha), repaired.join("model.safetensors")).unwrap();
         let (endpoint, repair) = spawn_mock_hf(routes, 3, true);
@@ -2006,11 +2081,14 @@ mod tests {
         let cfg = br#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
         let payload = vec![0x55u8; 4096];
         let payload_sha = hex_digest(&Sha256::digest(&payload));
+        let cfg_oid = test_git_oid_bytes(cfg);
+        let tok_oid = test_git_oid_bytes(b"{}");
+        let wt_oid = test_git_oid_bytes(b"wt");
         let tree_json = format!(
             r#"[
-              {{"type":"file","path":"config.json","size":{},"oid":"cfg"}},
-              {{"type":"file","path":"tokenizer.json","size":2,"oid":"tok"}},
-              {{"type":"file","path":"model.safetensors","size":{},"oid":"wt","lfs":{{"oid":"{payload_sha}","size":{}}}}}
+              {{"type":"file","path":"config.json","size":{},"oid":"{cfg_oid}"}},
+              {{"type":"file","path":"tokenizer.json","size":2,"oid":"{tok_oid}"}},
+              {{"type":"file","path":"model.safetensors","size":{},"oid":"{wt_oid}","lfs":{{"oid":"{payload_sha}","size":{}}}}}
             ]"#,
             cfg.len(),
             payload.len(),
@@ -2182,11 +2260,14 @@ mod tests {
         let cfg = br#"{"model_type":"qwen4_moe","hidden_size":2048}"#.to_vec();
         let weight = b"WEIGHT_PAYLOAD".to_vec();
         let weight_sha = hex_digest(&Sha256::digest(&weight));
+        let cfg_oid = test_git_oid_bytes(&cfg);
+        let tok_oid = test_git_oid_bytes(b"{}");
+        let git_ptr_oid = test_git_oid_bytes(b"gitoid");
         let tree_json = format!(
             r#"[
-              {{"type":"file","path":"config.json","size":{},"oid":"cfgblob"}},
-              {{"type":"file","path":"tokenizer.json","size":2,"oid":"tokblob"}},
-              {{"type":"file","path":"model.safetensors","size":{},"oid":"gitoid","lfs":{{"oid":"{weight_sha}","size":{}}}}}
+              {{"type":"file","path":"config.json","size":{},"oid":"{cfg_oid}"}},
+              {{"type":"file","path":"tokenizer.json","size":2,"oid":"{tok_oid}"}},
+              {{"type":"file","path":"model.safetensors","size":{},"oid":"{git_ptr_oid}","lfs":{{"oid":"{weight_sha}","size":{}}}}}
             ]"#,
             cfg.len(),
             weight.len(),
@@ -2216,7 +2297,7 @@ mod tests {
         fs::create_dir_all(&blobs_inc).unwrap();
         let victim_inc = base.join("victim-inc.txt");
         fs::write(&victim_inc, b"KEEP_ME_INC").unwrap();
-        std::os::unix::fs::symlink(&victim_inc, blobs_inc.join("cfgblob.incomplete")).unwrap();
+        std::os::unix::fs::symlink(&victim_inc, blobs_inc.join(format!("{cfg_oid}.incomplete"))).unwrap();
 
         let mut routes = HashMap::new();
         routes.insert("/api/models/org/sec/revision/main".into(), format!(r#"{{"sha":"{commit}"}}"#).into_bytes());
@@ -2316,6 +2397,169 @@ mod tests {
         assert!(RepoLockGuard::acquire(&lock_model_dir, "org/sec").is_err());
         drop(guard);
         assert!(RepoLockGuard::acquire(&lock_model_dir, "org/sec").is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn test_git_oid_bytes(data: &[u8]) -> String {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+        ctx.update(format!("blob {}\0", data.len()).as_bytes());
+        ctx.update(data);
+        hex_digest(ctx.finish().as_ref())
+    }
+
+    #[test]
+    fn vtf09_sha256_file_and_engram_manifest_reject_fifo() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-hf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("blob.fifo");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(sha256_file(&fifo_clone));
+        });
+        let res = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("sha256_file blocked on FIFO");
+            }
+        };
+        assert!(res.is_err(), "sha256_file must reject FIFO");
+        let ext_fifo = dir.join("external_engram.json");
+        let cext = CString::new(ext_fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cext is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cext.as_ptr(), 0o600) }, 0);
+        let expected = HashSet::from(["layers.1.engram.embed.weight".to_string()]);
+        assert!(check_external_engram_manifest(&dir, &expected).is_err(), "FIFO manifest must fail without blocking");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vtf11_parse_tree_rejects_duplicates_conflicts_and_invalid_lfs() {
+        let sha1_a = test_git_oid_bytes(b"aa");
+        let sha256_a = hex_digest(&Sha256::digest(b"aa"));
+
+        // 1. Duplicate paths rejected.
+        let dup = format!(
+            r#"[{{"type":"file","path":"config.json","size":2,"oid":"{sha1_a}"}},{{"type":"file","path":"config.json","size":2,"oid":"{sha1_a}"}}]"#
+        );
+        assert!(parse_tree(dup.as_bytes()).is_err(), "duplicate path must fail");
+
+        // 2. Conflicting shared OID with different sizes rejected.
+        let conflict = format!(
+            r#"[{{"type":"file","path":"a.json","size":2,"oid":"{sha1_a}"}},{{"type":"file","path":"b.json","size":3,"oid":"{sha1_a}"}}]"#
+        );
+        assert!(parse_tree(conflict.as_bytes()).is_err(), "conflicting shared oid size must fail");
+
+        // 3. Non-null invalid lfs MUST fail closed (never fall back to git_sha1).
+        for bad_lfs in [
+            format!(r#"[{{"type":"file","path":"w.bin","size":2,"oid":"{sha1_a}","lfs":{{}}}}]"#),
+            format!(r#"[{{"type":"file","path":"w.bin","size":2,"oid":"{sha1_a}","lfs":{{"oid":"short","size":2}}}}]"#),
+            format!(r#"[{{"type":"file","path":"w.bin","size":2,"oid":"{sha1_a}","lfs":{{"oid":"{sha256_a}","size":999}}}}]"#),
+            format!(r#"[{{"type":"file","path":"w.bin","size":2,"oid":"{sha1_a}","lfs":{{"oid":"{sha256_a}"}}}}]"#),
+            format!(r#"[{{"type":"file","path":"w.bin","size":2,"oid":"{sha1_a}","lfs":"bad"}}]"#),
+        ] {
+            assert!(parse_tree(bad_lfs.as_bytes()).is_err(), "invalid non-null lfs must fail: {bad_lfs}");
+        }
+
+        // 4. Null lfs with valid 40-hex oid succeeds; missing or non-40-hex oid on non-LFS fails.
+        let null_lfs = format!(r#"[{{"type":"file","path":"a.json","size":2,"oid":"{sha1_a}","lfs":null}}]"#);
+        assert!(parse_tree(null_lfs.as_bytes()).is_ok(), "null lfs with valid 40-hex oid should pass");
+        assert!(parse_tree(br#"[{"type":"file","path":"a.json","size":2}]"#).is_err());
+        assert!(parse_tree(br#"[{"type":"file","path":"a.json","size":2,"oid":"not40hex"}]"#).is_err());
+    }
+
+    #[test]
+    fn vtf11_git_blob_sha1_catches_download_tamper_and_corrupt_cache() {
+        let base = std::env::temp_dir().join(format!("crucible-vtf11-sha1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let commit = "f".repeat(40);
+        let cfg = br#"{"model_type":"glm5_next"}"#.to_vec();
+        let tampered_cfg = br#"{"model_type":"evil_xxxx"}"#.to_vec();
+        assert_eq!(cfg.len(), tampered_cfg.len());
+        let tok = b"{}".to_vec();
+        let wt = b"W".to_vec();
+        let cfg_oid = test_git_oid_bytes(&cfg);
+        let tok_oid = test_git_oid_bytes(&tok);
+        let wt_sha256 = hex_digest(&Sha256::digest(&wt));
+        let single_tree = format!(
+            r#"[{{"type":"file","path":"config.json","size":{},"oid":"{cfg_oid}"}}]"#,
+            cfg.len()
+        );
+        let ptr_oid = test_git_oid_bytes(b"pointer");
+        let full_tree = format!(
+            r#"[
+              {{"type":"file","path":"config.json","size":{},"oid":"{cfg_oid}"}},
+              {{"type":"file","path":"tokenizer.json","size":{},"oid":"{tok_oid}"}},
+              {{"type":"file","path":"model.safetensors","size":{},"oid":"{ptr_oid}","lfs":{{"oid":"{wt_sha256}","size":{}}}}}
+            ]"#,
+            cfg.len(),
+            tok.len(),
+            wt.len(),
+            wt.len(),
+        );
+        let spec = parse_repo_spec_unconditional(&format!("org/sha1test@{commit}")).unwrap();
+
+        // 1. Server serving tampered config.json (same length, wrong Git blob SHA-1) must fail and delete .incomplete.
+        let cache_tamper = base.join("cache-tamper");
+        fs::create_dir_all(&cache_tamper).unwrap();
+        let routes_bad = HashMap::from([
+            (format!("/api/models/org/sha1test/tree/{commit}?recursive=1"), single_tree.into_bytes()),
+            (format!("/org/sha1test/resolve/{commit}/config.json"), tampered_cfg.clone()),
+        ]);
+        let (endpoint, handle) = spawn_mock_hf(routes_bad, 2, true);
+        let opts_bad = HfOptions {
+            endpoint,
+            cache_dir: cache_tamper.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(100 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let err = resolve_or_pull(&spec, &opts_bad, &mut |_| {}).unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("SHA-1 mismatch"), "expected Git blob SHA-1 mismatch error, got: {err}");
+        let blobs_tamper = cache_tamper.join(spec.cache_folder_name()).join("blobs");
+        assert!(!blobs_tamper.join(format!("{cfg_oid}.incomplete")).exists());
+
+        // 2. Corrupt cached non-LFS blob (same size, wrong bytes) must be rejected and re-downloaded from server.
+        let cache_corrupt = base.join("cache-corrupt");
+        let blobs_corrupt = cache_corrupt.join(spec.cache_folder_name()).join("blobs");
+        fs::create_dir_all(&blobs_corrupt).unwrap();
+        fs::write(blobs_corrupt.join(&cfg_oid), &tampered_cfg).unwrap();
+        fs::write(blobs_corrupt.join(&tok_oid), &tok).unwrap();
+        fs::write(blobs_corrupt.join(&wt_sha256), &wt).unwrap();
+        let routes_good = HashMap::from([
+            (format!("/api/models/org/sha1test/tree/{commit}?recursive=1"), full_tree.into_bytes()),
+            (format!("/org/sha1test/resolve/{commit}/config.json"), cfg.clone()),
+        ]);
+        let (endpoint, handle) = spawn_mock_hf(routes_good, 2, true);
+        let opts_good = HfOptions {
+            endpoint,
+            cache_dir: cache_corrupt.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(100 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let snap = resolve_or_pull(&spec, &opts_good, &mut |_| {}).unwrap();
+        assert_eq!(fs::read(snap.join("config.json")).unwrap(), cfg, "corrupt cached blob must be replaced");
+        handle.join().unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }

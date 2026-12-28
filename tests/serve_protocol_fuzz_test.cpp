@@ -25,13 +25,13 @@ bool trace = false;  // one seed prints its events
 struct Totals {
   long tokens = 0, steps = 0, opens = 0, busy = 0, pauses = 0, resumes = 0, limits = 0, holds = 0, appends = 0,
        refused_appends = 0, forks = 0, hits = 0, invalid = 0, poisoned = 0, survived = 0, rejected = 0, accepted = 0,
-       rollbacks = 0, phase_changes = 0, prefill_cancels = 0, paused_prefills = 0;
+       rollbacks = 0, phase_changes = 0, prefill_cancels = 0, paused_prefills = 0, cuts = 0;
   Totals& operator+=(const Totals& o) {
     for (const auto field : {&Totals::tokens, &Totals::steps, &Totals::opens, &Totals::busy, &Totals::pauses,
                              &Totals::resumes, &Totals::limits, &Totals::holds, &Totals::appends, &Totals::refused_appends,
                              &Totals::forks, &Totals::hits, &Totals::invalid, &Totals::poisoned, &Totals::survived,
                              &Totals::rejected, &Totals::accepted, &Totals::rollbacks, &Totals::phase_changes,
-                             &Totals::prefill_cancels, &Totals::paused_prefills})
+                             &Totals::prefill_cancels, &Totals::paused_prefills, &Totals::cuts})
       this->*field += o.*field;
     return *this;
   }
@@ -76,6 +76,7 @@ class Case {
     }
     totals_.accepted += drafts_.accepted, totals_.rejected += drafts_.rejected;
     totals_.rollbacks += drafts_.rollbacks_on_throw;
+    totals_.cuts += slab_.cut_saves;
     return digest_;
   }
 
@@ -100,6 +101,10 @@ class Case {
     engine_.slab = &slab_;
     engine_.context = kContext;
     engine_.prefill_rows = 64 << Pick(3);
+    // x4-tail: two seeds in three give the engine join rows, and three of those in four a buffer for the state at a
+    // page cut (PlanPagedCut). The seed decides and not the generator, so a seed's commands start as before.
+    engine_.join_rows = current_seed % 3 ? 64 : 0;
+    engine_.cut_buffer = current_seed % 4 != 1;
     engine_.bad_token = Chance(50) ? kVocab : -1;
     for (int slot = 0; slot < slots_; ++slot) engine_.rows[slot] = 0;
     slab_.on_copy = [this](int dst, int src) { engine_.rows[dst] = engine_.rows[src]; };
@@ -598,6 +603,7 @@ void Print(const Totals& t) {
               t.paused_prefills, t.resumes, t.limits, t.holds, t.appends, t.refused_appends);
   std::printf("phase changes %ld, prefill cancels %ld, refused commands %ld, faults %ld (%ld unread), rollbacks %ld\n",
               t.phase_changes, t.prefill_cancels, t.invalid, t.poisoned, t.survived, t.rollbacks);
+  std::printf("checkpoints from a cut inside a launch %ld\n", t.cuts);
 }
 }  // namespace
 
@@ -617,7 +623,7 @@ int main(int argc, char** argv) {
   if (seeds >= kDefaultSeeds)
     for (const long reached : {totals.hits, totals.forks, totals.pauses, totals.paused_prefills, totals.resumes, totals.limits,
                                totals.appends, totals.refused_appends, totals.poisoned, totals.rollbacks,
-                               totals.prefill_cancels, totals.busy})
+                               totals.prefill_cancels, totals.busy, totals.cuts})
       CHECK(reached >= 3);
   std::printf("PASS %llu seeds\n", static_cast<unsigned long long>(seeds));
   return 0;

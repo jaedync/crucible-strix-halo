@@ -6,6 +6,7 @@
 pub mod api_key;
 pub mod api_key_file;
 pub mod argparse;
+pub mod banner;
 pub mod catalog;
 pub mod defaults;
 pub mod family;

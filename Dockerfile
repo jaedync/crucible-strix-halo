@@ -2,19 +2,44 @@
 # The image holds no model. Mount a supported checkpoint as a volume (docs/DOCKER.md).
 ARG CRUCIBLE_VERSION=v0.62.0
 ARG CRUCIBLE_COMMIT=""
-ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full
-ARG RUNTIME_IMAGE=docker.io/library/ubuntu:24.04
-ARG RUST_IMAGE=docker.io/library/rust:1.91-slim-bookworm
+ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full@sha256:21801c0ba1bc4aba31f81ab11fe576c43daa7f2c7f42bac7baaa4d2f75273f86
+ARG RUNTIME_IMAGE=docker.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ARG RUST_IMAGE=docker.io/library/rust:1.91-slim-bookworm@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65
+ARG AMD_ROCM_GPG_URL=https://stable.repo.amd.com/rocm/gpg/packages.gpg
+# SHA-256 of AMD's official ROCm APT signing key (RSA-4096 fingerprint D0F004A0025A1145C7807FCD0701EAC4D5E02107, expires 2029-01-25).
+ARG AMD_ROCM_GPG_SHA256=090a4bf906822c5eb450ae8024b728b9281f2fccb0304641eb75018e4ec6a6dd
 ARG ROCM_RUNTIME_PKG=amdrocm-runtime10.2
 
 FROM ${ROCM_IMAGE} AS engine-build
 ARG CRUCIBLE_VERSION
+ARG CRUCIBLE_COMMIT
 ARG CRUCIBLE_REPO=https://github.com/jaedync/crucible-strix-halo.git
 ARG BUILD_JOBS=1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git make cmake ninja-build python3 ca-certificates amdrocm-llvm-dev patchelf \
  && rm -rf /var/lib/apt/lists/*
-RUN git clone --depth 1 --branch "${CRUCIBLE_VERSION}" "${CRUCIBLE_REPO}" /opt/crucible
+RUN set -eu \
+ && printf '%s\n' \
+  'import os, re' \
+  'ver = os.environ["CRUCIBLE_VERSION"]' \
+  'commit = os.environ.get("CRUCIBLE_COMMIT", "")' \
+  'repo = os.environ["CRUCIBLE_REPO"]' \
+  'jobs = os.environ["BUILD_JOBS"]' \
+  'if not re.fullmatch(r"v0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", ver):' \
+  '    raise SystemExit(f"invalid CRUCIBLE_VERSION: {ver!r}")' \
+  'if commit and not re.fullmatch(r"[0-9a-f]{40}", commit):' \
+  '    raise SystemExit(f"invalid CRUCIBLE_COMMIT: {commit!r}")' \
+  'if not re.fullmatch(r"https://[^\s\x00-\x1f\x7f]+", repo):' \
+  '    raise SystemExit(f"invalid CRUCIBLE_REPO: {repo!r}")' \
+  'if not re.fullmatch(r"[1-9][0-9]*", jobs):' \
+  '    raise SystemExit(f"invalid BUILD_JOBS: {jobs!r}")' \
+  | CRUCIBLE_VERSION="${CRUCIBLE_VERSION}" CRUCIBLE_COMMIT="${CRUCIBLE_COMMIT}" CRUCIBLE_REPO="${CRUCIBLE_REPO}" BUILD_JOBS="${BUILD_JOBS}" python3 -I - \
+ && git init /opt/crucible \
+ && git -C /opt/crucible -c protocol.ext.allow=never fetch --depth 1 --no-tags -- "${CRUCIBLE_REPO}" "refs/tags/${CRUCIBLE_VERSION}:refs/tags/${CRUCIBLE_VERSION}" \
+ && git -C /opt/crucible checkout --detach "refs/tags/${CRUCIBLE_VERSION}^{commit}" \
+ && actual_commit="$(git -C /opt/crucible rev-parse --verify HEAD)" \
+ && if [ -n "${CRUCIBLE_COMMIT}" ] && [ "${actual_commit}" != "${CRUCIBLE_COMMIT}" ]; then echo "CRUCIBLE_COMMIT mismatch: ${actual_commit} != ${CRUCIBLE_COMMIT}" >&2; exit 1; fi \
+ && test "$(tr -d '[:space:]' < /opt/crucible/VERSION)" = "${CRUCIBLE_VERSION#v}"
 WORKDIR /opt/crucible
 # The published five-plugin tags have no NemoChonk target. Require it for all new builds.
 RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=ON -DCRUCIBLE_EMBED_RPATH=OFF \
@@ -66,12 +91,27 @@ FROM ${RUNTIME_IMAGE}
 ARG ROCM_RUNTIME_PKG
 ARG CRUCIBLE_VERSION
 ARG CRUCIBLE_COMMIT
-COPY --from=engine-build /etc/apt/keyrings/amdrocm.gpg /etc/apt/keyrings/amdrocm.gpg
-COPY --from=engine-build /etc/apt/sources.list.d/rocm.list /tmp/rocm.list
+ARG AMD_ROCM_GPG_URL
+ARG AMD_ROCM_GPG_SHA256
 RUN set -eu \
+ && export DEBIAN_FRONTEND=noninteractive \
  && apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
- && mv /tmp/rocm.list /etc/apt/sources.list.d/rocm.list \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && install -d -m 0755 /etc/apt/keyrings \
+ && curl --proto '=https' --tlsv1.2 -fsSL "${AMD_ROCM_GPG_URL}" -o /etc/apt/keyrings/amdrocm.asc \
+ && printf '%s  /etc/apt/keyrings/amdrocm.asc\n' "${AMD_ROCM_GPG_SHA256}" | sha256sum -c - \
+ && chmod 0644 /etc/apt/keyrings/amdrocm.asc \
+ && apt-get purge -y --auto-remove curl \
+ && printf '%s\n' \
+      'X-Repo-Id: amdrocm-stable' \
+      'Types: deb' \
+      'URIs: https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/' \
+      'Suites: stable' \
+      'Components: main' \
+      'Architectures: amd64' \
+      'Signed-By: /etc/apt/keyrings/amdrocm.asc' \
+      'Enabled: yes' \
+      > /etc/apt/sources.list.d/amdrocm-stable.sources \
  && apt-get update \
  && apt-get install -y --no-install-recommends "${ROCM_RUNTIME_PKG}" \
  && rm -rf /var/lib/apt/lists/* \

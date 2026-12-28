@@ -7,7 +7,7 @@ For Qwen4 greedy batches, run `build/engine/crucible-qwen4 gen CKPT --streams 1 
 
 ## Interface
 
-- Class `Engine` fragments (`engine.hip`): `batch_forward.h`, `batch_spec_forward.h`, `draft_overlap.h`, `prefill_engine.inc`, `conversation_snapshot.h`, `slot_checkpoint_io.h`.
+- Class `Engine` fragments (`engine.hip`): `batch_forward.h`, `batch_spec_forward.h`, `draft_overlap.h`, `prefill_engine.inc`, `paged_slot_state.inc`, `conversation_snapshot.h`, `slot_checkpoint_io.h`.
 - Single trunk layer loop: `layer_loop.h` (`RunTrunk`). All four forward passes call it; `tests/test_layer_loops.py` permits no other trunk loop.
 - Standard-library leaf helpers shared with model code: `dflash_tree.h`, `dflash_accept.h`, `pass_wait.h`, `sha256.h`, `fatal.h`, `meminfo.h`.
   In DFlash2 trees, row zero holds the anchor and parents precede children. Use the same logical-to-physical map for attention, short convolutions, and commits.
@@ -34,7 +34,7 @@ For Qwen4 greedy batches, run `build/engine/crucible-qwen4 gen CKPT --streams 1 
 Switch names omit the prefix; [engine/switches.h](../switches.h) is the registry.
 
 - Numerics: `ABLATE_FP16`, `EXACT`.
-- Exact-speed: `DRAFT_CHAIN`, `DRAFT_HEAD`, `FUSE`, `LOOKAHEAD`, `LOOKAHEAD_MIB`, `PF_LAUNCH_ROWS`, `PF_PRUNE`, `STATE_CACHE`, `STATIC_CACHE`, `TUNE_ROWS`, `WARMUP`.
+- Exact-speed: `DRAFT_CHAIN`, `DRAFT_HEAD`, `FUSE`, `LOOKAHEAD`, `LOOKAHEAD_MIB`, `PAGED_CUT`, `PF_LAUNCH_ROWS`, `PF_PRUNE`, `STATE_CACHE`, `STATIC_CACHE`, `TUNE_ROWS`, `WARMUP`.
 - Layout: `COMPACT_STATE`, `PF_PAD_H`.
 - Diagnostic: `INTERLEAVE_CHECK`, `ROUTE_DUMP`.
 - Build macro: `DEBUG_NONFINITE`.

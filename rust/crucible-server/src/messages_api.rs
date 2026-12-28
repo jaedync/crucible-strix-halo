@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_refused_by_name_and_hints_are_accepted() {
-        for field in ["container", "mcp_servers", "context_management", "frequency", "diagnostics"] {
+        for field in ["container", "mcp_servers", "frequency", "diagnostics"] {
             let error = refused(&base(&format!(r#", "{field}": {{}}"#)));
             assert_eq!(error.message, format!("{field} is not supported by /v1/messages."));
             assert_eq!(error.param.as_deref(), Some(field));

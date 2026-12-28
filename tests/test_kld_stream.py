@@ -393,3 +393,409 @@ def test_torch_qwen4_rejects_partial_ple_and_non_bf16_head(tmp_path, monkeypatch
     monkeypatch.setattr(model.store, "get", altered)
     with pytest.raises(ValueError, match="BF16"):
         stream.capture(model, [case])
+
+
+def test_vtf04_layer_checkpoint_dir_permissions_owner_temp_files_and_single_fd(tmp_path, monkeypatch):
+    import stat
+    from tools.kld_reference import checkpoint
+
+    case = freeze.control_case()
+    model = freeze.TinyModel()
+    keys = tuple(
+        stream.Key(case.case_id, p, case.ids[p], stream.position_digest(p, case.axes))
+        for p in range(case.prefix_len, len(case.ids))
+    )
+    identity, identity_sha = checkpoint.run_identity(
+        arm="native", width=model.width, vocab_size=model.vocab_size, visits=model.visits,
+        full_sequence=False, block_size=2, cases=(case,), keys=keys,
+        position_digest_fn=stream.position_digest,
+    )
+
+    # 1. Pre-existing directory with non-private mode (0o755 / 0o770) must fail closed.
+    for bad_mode in (0o755, 0o770, 0o705):
+        pub_dir = tmp_path / f"pub_{oct(bad_mode)}"
+        pub_dir.mkdir(mode=0o700)
+        os.chmod(pub_dir, bad_mode)
+        with pytest.raises(ValueError, match="private|permission|mode"):
+            checkpoint.LayerCheckpoint(pub_dir, identity, identity_sha, len(keys))
+
+    # 2. Pre-existing directory owned by a different uid must fail closed.
+    wrong_owner = tmp_path / "wrong_owner"
+    wrong_owner.mkdir(mode=0o700)
+    os.chmod(wrong_owner, 0o700)
+    real_uid = wrong_owner.stat().st_uid
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "geteuid", lambda: real_uid + 1)
+        with pytest.raises(ValueError, match="owner|owned|uid"):
+            checkpoint.LayerCheckpoint(wrong_owner, identity, identity_sha, len(keys))
+
+    # 3. stage_writer uses randomized O_CREAT|O_EXCL|O_NOFOLLOW mode 0o600 temp files,
+    #    and HashingWriter rejects pre-existing files or symlinks.
+    ckpt_dir = tmp_path / "ckpt_temps"
+    store = checkpoint.LayerCheckpoint(ckpt_dir, identity, identity_sha, len(keys))
+    t1, _, w1 = store.stage_writer(0)
+    t2, _, w2 = store.stage_writer(0)
+    try:
+        assert t1.name != t2.name
+        assert stat.S_IMODE(t1.lstat().st_mode) == 0o600
+        assert stat.S_IMODE(t2.lstat().st_mode) == 0o600
+    finally:
+        w1.abort()
+        w2.abort()
+
+    existing = ckpt_dir / "existing.tmp"
+    existing.write_bytes(b"already here")
+    with pytest.raises((FileExistsError, ValueError, OSError)):
+        checkpoint.HashingWriter(existing)
+    existing.unlink()
+
+    dangling = ckpt_dir / "dangling.tmp"
+    dangling.symlink_to(tmp_path / "outside_target")
+    with pytest.raises((FileExistsError, ValueError, OSError)):
+        checkpoint.HashingWriter(dangling)
+    dangling.unlink()
+
+    # 4. _atomic_write_bytes must not follow a pre-planted predictable .state.json.tmp symlink.
+    outside = tmp_path / "outside_atomic"
+    predictable = ckpt_dir / ".state.json.tmp"
+    predictable.symlink_to(outside)
+    checkpoint._atomic_write_bytes(ckpt_dir, "state.json", b'{"ok":true}')
+    assert not outside.exists()
+    assert stat.S_IMODE((ckpt_dir / "state.json").lstat().st_mode) == 0o600
+    predictable.unlink()
+
+    # 5. Single-FD read without reopening in LayerCheckpoint.load() for both "done" and "layer".
+    done_dir = tmp_path / "done_ckpt"
+    expected = stream.capture(model, [case], block_size=2, checkpoint_dir=done_dir)
+    done_store = checkpoint.LayerCheckpoint(done_dir, identity, identity_sha, len(keys))
+
+    open_counts: dict[str, int] = {}
+    orig_os_open = os.open
+
+    def count_os_open(path, flags, *args, **kwargs):
+        name = os.path.basename(os.fspath(path))
+        open_counts[name] = open_counts.get(name, 0) + 1
+        return orig_os_open(path, flags, *args, **kwargs)
+
+    from tools.kld_reference import schema as kld_schema
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", count_os_open)
+        mp.setattr(kld_schema, "file_sha", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("reopened via file_sha")))
+        mp.setattr(kld_schema, "bounded", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("reopened via bounded")))
+        mp.setattr(np, "fromfile", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("reopened via np.fromfile")))
+        loaded_done = done_store.load(stream.Route)
+    assert loaded_done is not None and loaded_done["stage"] == "done"
+    np.testing.assert_array_equal(loaded_done["logits"].view(np.uint32), expected.logits.view(np.uint32))
+    assert open_counts.get("state.json", 0) == 1
+    assert open_counts.get("logits.f32", 0) == 1
+    assert open_counts.get("routes_0.json", 0) + open_counts.get("routes_1.json", 0) == 1
+
+    # Layer stage single-FD verification and pinned hidden_path swap detection.
+    layer_dir = tmp_path / "layer_ckpt"
+
+    class StopAt1(freeze.TinyModel):
+        @contextmanager
+        def layer(self, index):
+            if index == 1:
+                raise RuntimeError("stop at 1")
+            with super().layer(index) as fwd:
+                yield fwd
+
+    with pytest.raises(RuntimeError, match="stop at 1"):
+        stream.capture(StopAt1(), [case], block_size=2, checkpoint_dir=layer_dir)
+    layer_store = checkpoint.LayerCheckpoint(layer_dir, identity, identity_sha, len(keys))
+    open_counts.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", count_os_open)
+        mp.setattr(kld_schema, "file_sha", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("reopened via file_sha")))
+        mp.setattr(kld_schema, "bounded", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("reopened via bounded")))
+        loaded_layer = layer_store.load(stream.Route)
+    assert loaded_layer is not None and loaded_layer["stage"] == "layer"
+    assert open_counts.get("state.json", 0) == 1
+    assert open_counts.get("slot_0.f32", 0) + open_counts.get("slot_1.f32", 0) == 1
+    assert open_counts.get("routes_0.json", 0) + open_counts.get("routes_1.json", 0) == 1
+
+    # Swapping the verified hidden slot file after load() must fail closed on open().
+    hidden_path = loaded_layer["hidden_path"]
+    replacement = layer_dir / "swapped_payload"
+    replacement.write_bytes(bytes(layer_store.payload_bytes))
+    os.replace(replacement, hidden_path)
+    with pytest.raises(ValueError, match="changed"):
+        with hidden_path.open("rb"):
+            pass
+
+
+def test_vtf07_qwen4_safetensors_header_tensor_meta_and_single_read_processor_config(tmp_path, monkeypatch):
+    import struct
+    from tools.kld_reference import qwen4
+    from tools.kld_reference.schema import sha
+
+    def write_st(path, header_bytes: bytes, payload: bytes = b""):
+        path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + payload)
+
+    # 1. _read_safetensors_header rejects non-dict JSON, NaN/Inf, header > file size, and symlinks.
+    for idx, raw_hdr in enumerate((b"[]", b'"str"', b"123", b"null", b'{"x": NaN}', b'{"x": Infinity}')):
+        bad = tmp_path / f"bad_hdr_{idx}.safetensors"
+        write_st(bad, raw_hdr)
+        with pytest.raises(ValueError):
+            qwen4._read_safetensors_header(bad)
+
+    real_st = tmp_path / "real.safetensors"
+    good_hdr = json.dumps({"w": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [0, 16]}}).encode()
+    write_st(real_st, good_hdr, bytes(16))
+    link_st = tmp_path / "link.safetensors"
+    link_st.symlink_to(real_st)
+    with pytest.raises(ValueError, match="symlink"):
+        qwen4._read_safetensors_header(link_st)
+
+    # 2. Shards.tensor_meta rejects negative dims, non-int dims, and mismatched/out-of-bounds byte spans.
+    bad_cases = (
+        {"w": {"dtype": "BF16", "shape": [-4, 4], "data_offsets": [0, 32]}},
+        {"w": {"dtype": "BF16", "shape": [-2, -2], "data_offsets": [0, 8]}},
+        {"w": {"dtype": "BF16", "shape": [True, 4], "data_offsets": [0, 8]}},
+        {"w": {"dtype": "BF16", "shape": [2.0, 4], "data_offsets": [0, 16]}},
+        {"w": {"dtype": "BF16", "shape": ["2", 4], "data_offsets": [0, 16]}},
+        {"w": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [0, 8]}},
+        {"w": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [0, 32]}},
+        {"w": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [16, 32]}},
+    )
+    for idx, hdr_obj in enumerate(bad_cases):
+        snap = tmp_path / f"snap_{idx}"
+        snap.mkdir()
+        write_st(snap / "m.safetensors", json.dumps(hdr_obj).encode(), bytes(16))
+        (snap / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "m.safetensors"}}))
+        shards = qwen4.Shards(snap)
+        with pytest.raises(ValueError):
+            shards.tensor_meta("w")
+
+    # Valid tensor_meta succeeds.
+    ok_snap = tmp_path / "snap_ok"
+    ok_snap.mkdir()
+    write_st(ok_snap / "m.safetensors", good_hdr, bytes(16))
+    (ok_snap / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "m.safetensors"}}))
+    assert qwen4.Shards(ok_snap).tensor_meta("w") == ("BF16", (2, 4), 16)
+
+    # 3. vision_processor_config parses and hashes from ONE single read (no reopen via file_sha).
+    proc_snap = tmp_path / "proc_snap"
+    proc_snap.mkdir()
+    proc_file = proc_snap / "preprocessor_config.json"
+    first_bytes = json.dumps({
+        "do_rescale": True, "rescale_factor": 1.0 / 255.0,
+        "do_normalize": True, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+    }).encode()
+    second_bytes = json.dumps({
+        "do_rescale": True, "rescale_factor": 0.5,
+        "do_normalize": True, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+    }).encode()
+    proc_file.write_bytes(first_bytes)
+
+    orig_loads = json.loads
+
+    def swap_on_parse(text, *args, **kwargs):
+        proc_file.write_bytes(second_bytes)
+        return orig_loads(text, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(qwen4, "file_sha", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("reopened via file_sha")))
+        mp.setattr(json, "loads", swap_on_parse)
+        cfg = qwen4.vision_processor_config(proc_snap)
+    assert cfg["rescale_factor"] == pytest.approx(1.0 / 255.0)
+    assert cfg["source_sha256"] == sha(first_bytes)
+
+    # Reject non-dict JSON and NaN in preprocessor_config.json.
+    for bad_proc in (b"[]", b"123", b'{"rescale_factor": NaN}', b'{"rescale_factor": Infinity}'):
+        proc_file.write_bytes(bad_proc)
+        with pytest.raises(ValueError):
+            qwen4.vision_processor_config(proc_snap)
+
+
+def _run_with_alarm(seconds: int, fn):
+    import signal
+
+    class _AlarmExpired(RuntimeError):
+        pass
+
+    def _on_alarm(signum, frame):
+        raise _AlarmExpired("blocking open(2) deadlock detected")
+
+    prev = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(seconds)
+    try:
+        return fn()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, prev)
+
+
+def test_r1_h1_checkpoint_fifo_no_deadlock(tmp_path):
+    from tools.kld_reference import checkpoint
+    from tools.kld_reference.schema import canonical, sha
+
+    case = freeze.control_case()
+    model = freeze.TinyModel()
+    keys = tuple(
+        stream.Key(case.case_id, p, case.ids[p], stream.position_digest(p, case.axes))
+        for p in range(case.prefix_len, len(case.ids))
+    )
+    identity, identity_sha = checkpoint.run_identity(
+        arm="native", width=model.width, vocab_size=model.vocab_size, visits=model.visits,
+        full_sequence=False, block_size=2, cases=(case,), keys=keys,
+        position_digest_fn=stream.position_digest,
+    )
+
+    fifo_state_dir = tmp_path / "fifo_state"
+    fifo_state_dir.mkdir(mode=0o700)
+    os.chmod(fifo_state_dir, 0o700)
+    os.mkfifo(fifo_state_dir / "state.json")
+    s1 = checkpoint.LayerCheckpoint(fifo_state_dir, identity, identity_sha, len(keys))
+    with pytest.raises(ValueError):
+        _run_with_alarm(2, lambda: s1.load(stream.Route))
+
+    fifo_routes_dir = tmp_path / "fifo_routes"
+    fifo_routes_dir.mkdir(mode=0o700)
+    os.chmod(fifo_routes_dir, 0o700)
+    os.mkfifo(fifo_routes_dir / "routes_0.json")
+    fake_state = dict(
+        schema=checkpoint.SCHEMA, identity_sha256=identity_sha, identity=identity,
+        stage="layer", completed_visits=0, slot=0, hidden_file="slot_0.f32",
+        hidden_sha256="a" * 64, routes_file="routes_0.json", routes_sha256="b" * 64,
+        logits_file=None, logits_sha256=None,
+    )
+    (fifo_routes_dir / "state.json").write_bytes(canonical(fake_state))
+    s2 = checkpoint.LayerCheckpoint(fifo_routes_dir, identity, identity_sha, len(keys))
+    with pytest.raises(ValueError):
+        _run_with_alarm(2, lambda: s2.load(stream.Route))
+
+    fifo_hidden_dir = tmp_path / "fifo_hidden"
+    fifo_hidden_dir.mkdir(mode=0o700)
+    os.chmod(fifo_hidden_dir, 0o700)
+    routes_bytes = checkpoint.serialize_routes([[] for _ in keys])
+    (fifo_hidden_dir / "routes_0.json").write_bytes(routes_bytes)
+    os.mkfifo(fifo_hidden_dir / "slot_0.f32")
+    fake_state["routes_sha256"] = sha(routes_bytes)
+    (fifo_hidden_dir / "state.json").write_bytes(canonical(fake_state))
+    s3 = checkpoint.LayerCheckpoint(fifo_hidden_dir, identity, identity_sha, len(keys))
+    with pytest.raises(ValueError):
+        _run_with_alarm(2, lambda: s3.load(stream.Route))
+
+
+def test_r1_m1_l3_checkpoint_inplace_overwrite_dir_swap_and_abort(tmp_path):
+    from tools.kld_reference import checkpoint
+
+    case = freeze.control_case()
+    model = freeze.TinyModel()
+    keys = tuple(
+        stream.Key(case.case_id, p, case.ids[p], stream.position_digest(p, case.axes))
+        for p in range(case.prefix_len, len(case.ids))
+    )
+    identity, identity_sha = checkpoint.run_identity(
+        arm="native", width=model.width, vocab_size=model.vocab_size, visits=model.visits,
+        full_sequence=False, block_size=2, cases=(case,), keys=keys,
+        position_digest_fn=stream.position_digest,
+    )
+
+    layer_dir = tmp_path / "m1_layer"
+
+    class StopAt1(freeze.TinyModel):
+        @contextmanager
+        def layer(self, index):
+            if index == 1:
+                raise RuntimeError("stop at 1")
+            with super().layer(index) as fwd:
+                yield fwd
+
+    with pytest.raises(RuntimeError, match="stop at 1"):
+        stream.capture(StopAt1(), [case], block_size=2, checkpoint_dir=layer_dir)
+    layer_store = checkpoint.LayerCheckpoint(layer_dir, identity, identity_sha, len(keys))
+    loaded = layer_store.load(stream.Route)
+    assert loaded is not None and loaded["stage"] == "layer"
+    hidden_path = loaded["hidden_path"]
+    before_st = hidden_path.lstat()
+    with open(hidden_path, "r+b") as fh:
+        fh.seek(0)
+        fh.write(bytes(before_st.st_size))
+    os.utime(hidden_path, ns=(before_st.st_atime_ns, before_st.st_mtime_ns + 1_000_000))
+    after_st = hidden_path.lstat()
+    assert (after_st.st_dev, after_st.st_ino, after_st.st_size) == (
+        before_st.st_dev, before_st.st_ino, before_st.st_size
+    )
+    with pytest.raises(ValueError, match="changed"):
+        with hidden_path.open("rb") as fh:
+            fh.read(1)
+
+    # Replacing the checkpoint directory itself must fail dir_identity check.
+    moved = tmp_path / "m1_moved"
+    layer_dir.rename(moved)
+    layer_dir.mkdir(mode=0o700)
+    os.chmod(layer_dir, 0o700)
+    (layer_dir / hidden_path.name).write_bytes(bytes(before_st.st_size))
+    with pytest.raises(ValueError, match="directory changed"):
+        with hidden_path.open("rb") as fh:
+            fh.read(1)
+
+    # L-3: commit_done cleans up its temp file if writer.written != logits_bytes.
+    abort_dir = tmp_path / "l3_abort"
+    abort_store = checkpoint.LayerCheckpoint(abort_dir, identity, identity_sha, len(keys))
+    with pytest.raises(ValueError, match="logits byte count"):
+        abort_store.commit_done(slot=0, routes=[[] for _ in keys], logits=np.zeros((1, 1), dtype=np.float32))
+    assert list(abort_dir.iterdir()) == []
+
+
+def test_r1_h1_qwen4_fifo_no_deadlock(tmp_path):
+    from tools.kld_reference import qwen4
+
+    fifo_dir = tmp_path / "qwen4_fifo"
+    fifo_dir.mkdir()
+    fifo_st = fifo_dir / "model.safetensors"
+    os.mkfifo(fifo_st)
+    with pytest.raises(ValueError, match="regular"):
+        _run_with_alarm(2, lambda: qwen4._read_safetensors_header(fifo_st))
+    with pytest.raises(ValueError, match="regular"):
+        _run_with_alarm(2, lambda: qwen4._read_regular_bytes(fifo_st, limit=1024, label="test"))
+
+    fifo_proc = fifo_dir / "preprocessor_config.json"
+    os.mkfifo(fifo_proc)
+    with pytest.raises(ValueError, match="regular"):
+        _run_with_alarm(2, lambda: qwen4.vision_processor_config(fifo_dir))
+
+
+def test_r1_l1_l3_qwen4_overflow_and_tower_pin(tmp_path, monkeypatch):
+    import struct
+    from tools.kld_reference import qwen4
+
+    # L-1: 400-digit integer raises ValueError, not OverflowError.
+    with pytest.raises(ValueError, match="rescale_factor"):
+        qwen4._finite_number(10**400, "rescale_factor", positive=True)
+    proc_dir = tmp_path / "qwen4_overflow"
+    proc_dir.mkdir()
+    (proc_dir / "preprocessor_config.json").write_text('{"rescale_factor": ' + "1" + "0" * 400 + "}")
+    with pytest.raises(ValueError, match="rescale_factor"):
+        qwen4.vision_processor_config(proc_dir)
+
+    # L-3: Shards.tower_digest pins shard inode/stat between header read and payload hash.
+    vis_dir = tmp_path / "qwen4_tower_swap"
+    vis_dir.mkdir()
+    hdr = json.dumps({"model.visual.w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}).encode()
+    shard = vis_dir / "model.safetensors"
+    shard.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"AAAAAAAA")
+    (vis_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.visual.w": "model.safetensors"}})
+    )
+    shards = qwen4.Shards(vis_dir)
+    orig_os_open = os.open
+    opens = [0]
+
+    def swap_after_header_open(path, flags, *args, **kwargs):
+        if os.path.basename(os.fspath(path)) == "model.safetensors":
+            opens[0] += 1
+            if opens[0] == 2:
+                alt = vis_dir / "alt.safetensors"
+                alt.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"BBBBBBBB")
+                os.replace(alt, shard)
+        return orig_os_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", swap_after_header_open)
+        with pytest.raises(ValueError, match="changed"):
+            shards.tower_digest()
