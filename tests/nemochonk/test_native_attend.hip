@@ -245,6 +245,46 @@ void CheckEndToEndParity() {
     std::printf("PASS native_attend unaligned first=123 (pos=5, m=128) bitwise + canaries\n");
   }
 
+  // Unaligned tail zero-padding canaries for LaunchZeroAttendPanelTail on m = 65, 127, 129, 540.
+  for (int rows : {65, 127, 129, 540}) {
+    const int padded = k::g64::PanelRows(rows);
+    Buffer<float> d_ref_u(size_t(rows) * 4096 + 256);
+    Buffer<uint16_t> d_ref_up(size_t(padded) * 4096 + 256);
+    Buffer<uint16_t> d_got_up(size_t(padded) * 4096 + 256);
+    Poison(d_ref_up);
+    Poison(d_got_up);
+    const k::DsaBatch batch{rows, ctx, ctx - rows};
+    NK_CHECK(k::launch_dsa_gather_fp8(d_q.ptr, d_kv.ptr, d_ids.ptr, d_ref_u.ptr, batch, k_use, d_stock_ws.ptr,
+                                      nullptr));
+    NK_CHECK((k::g64::PackInput<4096, true>(d_ref_u.ptr, d_ref_up.ptr, rows)));
+    NK_CHECK(na::LaunchGatherFp8Panel(d_q.ptr, d_kv.ptr, d_ids.ptr, d_got_up.ptr, 0, batch, k_use, d_comp_ws.ptr,
+                                      nullptr));
+    NK_CHECK(na::LaunchZeroAttendPanelTail(d_got_up.ptr, rows, nullptr));
+    NK_CHECK(hipDeviceSynchronize());
+    CheckBitwiseWithCanary(d_got_up, d_ref_up.Get(), size_t(padded) * 4096,
+                           ("ZeroAttendPanelTail_r" + std::to_string(rows)).c_str());
+    // Verify split MQA (0..122) + GatherFp8Panel (123..539) + LaunchZeroAttendPanelTail on m = 540.
+    if (rows == 540) {
+      Poison(d_ref_up);
+      Poison(d_got_up);
+      const k::DsaBatch b0{123, ctx, 5}, b1{rows - 123, ctx, 128};
+      NK_CHECK((k::launch_dsa_mqa<true, k::DsaKvRow>(d_q.ptr, d_kv.ptr, d_ids.ptr, d_ref_u.ptr, nullptr, b0, k_use, 2,
+                                                     d_stock_ws.ptr, d_stock_ws.n * sizeof(k::dsa_detail::Partial),
+                                                     nullptr)));
+      NK_CHECK(k::launch_dsa_gather_fp8(d_q.ptr + size_t(123) * 4096, d_kv.ptr, d_ids.ptr + size_t(123) * k_use,
+                                        d_ref_u.ptr + size_t(123) * 4096, b1, k_use, d_stock_ws.ptr, nullptr));
+      NK_CHECK((k::g64::PackInput<4096, true>(d_ref_u.ptr, d_ref_up.ptr, rows)));
+      NK_CHECK(na::LaunchMqaPanel(d_q.ptr, d_kv.ptr, d_ids.ptr, d_got_up.ptr, 0, b0, k_use, d_stock_ws.ptr, nullptr));
+      NK_CHECK(na::LaunchGatherFp8Panel(d_q.ptr + size_t(123) * 4096, d_kv.ptr, d_ids.ptr + size_t(123) * k_use,
+                                        d_got_up.ptr, 123, b1, k_use, d_comp_ws.ptr, nullptr));
+      NK_CHECK(na::LaunchZeroAttendPanelTail(d_got_up.ptr, rows, nullptr));
+      NK_CHECK(hipDeviceSynchronize());
+      CheckBitwiseWithCanary(d_got_up, d_ref_up.Get(), size_t(padded) * 4096,
+                             "ZeroAttendPanelTail_split_first123_r540");
+    }
+    std::printf("PASS native_attend LaunchZeroAttendPanelTail rows=%d padded=%d (bitwise + canaries)\n", rows, padded);
+  }
+
   // Design H (Class K): verify Pow2Scale=true accuracy against MQA on normal and extreme scales.
   {
     const k::DsaBatch b{16, ctx, ctx - 16};

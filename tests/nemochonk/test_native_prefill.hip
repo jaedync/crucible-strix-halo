@@ -411,6 +411,71 @@ void CheckExpandLowCoalesced() {
   std::printf("PASS Q4/Q5/Q6 ExpandTileCoalesced bitwise parity with ExpandTile\n");
 }
 
+void CheckQ5ShortTailBriefParity() {
+  // Verify default v0.59.0 Q4/Q5/Q6 GDP short-tail dispatch (m = 9..64): g64::Project<true>
+  // routes through brief::LaunchDense<true> with zero DRAM weight expansion and matches
+  // Expand + native_tile::Launch<kRounded> bit-for-bit across all Q4/Q5/Q6/Q8 GDP shapes.
+  constexpr int kMaxRows = 64;
+  for (int k : {3072, 1536}) {
+    constexpr int n = 256;
+    std::mt19937 rng(uint32_t(54000 + k));
+    std::vector<uint16_t> w_host(size_t(n) * k);
+    for (uint16_t& v : w_host) v = format::Bfloat((int(rng() % 2049) - 1024) * 0x1p-11f);
+    Buffer<uint16_t> dw(w_host), dscales(size_t(n) * k / 32), tile(size_t(n) * k);
+    Buffer<float> dx(MakeInputs(kMaxRows, k, uint32_t(55000 + k)));
+    Buffer<float> ref(size_t(kMaxRows) * n), out(size_t(kMaxRows + 8) * n);
+    for (int bits : {4, 5, 6}) {
+      const size_t val_bytes = size_t(n) * k / 2 + (bits == 4 ? 0 : size_t(n) * k * size_t(bits - 4) / 8);
+      Buffer<uint8_t> dvals(val_bytes);
+      Buffer<int> bad(std::vector<int>{0});
+      g64::Matrix mat{dvals.ptr, dscales.ptr, n, k, /*panel=*/false, bits};
+      uint8_t* extra = bits > 4 ? (dvals.ptr + size_t(n) * k / 2) : nullptr;
+      NK_CHECK(g64::PackLow(dw.ptr, mat, bad.ptr, extra));
+      assert(bad.Get()[0] == 0);
+      NK_CHECK(g64::Expand(mat, tile.ptr));
+      Buffer<uint16_t> packed(size_t(g64::PanelRows(kMaxRows)) * k);
+      if (k == 3072) NK_CHECK(g64::PackInput<3072>(dx.ptr, packed.ptr, kMaxRows));
+      else NK_CHECK(g64::PackInput<1536>(dx.ptr, packed.ptr, kMaxRows));
+      NK_CHECK((native_tile::Launch<native_tile::Out::kRounded>(packed.ptr, tile.ptr, ref.ptr, n, k, kMaxRows)));
+      const auto ref_host = ref.Get();
+      for (int rows : {9, 13, 16, 17, 31, 32, 33, 44, 64}) {
+        Poison(out);
+        NK_CHECK(g64::Project<true>(mat, dx.ptr, out.ptr, rows, /*prefill=*/true, /*batched=*/false));
+        CheckBitwiseWithCanary(out, ref_host, size_t(rows) * n,
+                               ("Q" + std::to_string(bits) + "_BriefDense_k" + std::to_string(k) + "_r" +
+                                std::to_string(rows))
+                                   .c_str());
+      }
+    }
+  }
+  // Verify Q8_G64 GDP decay (n=24) and beta (n=72) logits via brief::LaunchDense<true> for m = 9..64.
+  for (int n : {24, 72}) {
+    constexpr int k = 3072;
+    std::mt19937 rng(uint32_t(88000 + n));
+    std::vector<uint16_t> w_host(size_t(n) * k);
+    for (uint16_t& v : w_host) v = format::Bfloat((int(rng() % 2049) - 1024) * 0x1p-11f);
+    Buffer<uint16_t> dw(w_host), dscales(size_t(n) * k / 64);
+    Buffer<uint8_t> dvals(size_t(n) * k);
+    Buffer<int> bad(std::vector<int>{0});
+    g64::Matrix mat{dvals.ptr, dscales.ptr, n, k, /*panel=*/false, /*bits=*/8};
+    NK_CHECK(g64::Pack<false>(dw.ptr, mat, bad.ptr));
+    assert(bad.Get()[0] == 0);
+    Buffer<float> dx(MakeInputs(kMaxRows, k, uint32_t(89000 + n)));
+    Buffer<float> ref(size_t(kMaxRows) * n), out(size_t(kMaxRows + 8) * n);
+    linear::DensePanelKernel<g64::Q8G64Prefill<false>, true><<<dim3(1, 1), 256>>>(
+        g64::Q8G64Prefill<false>{mat}, dx.ptr, ref.ptr, kMaxRows, n, k, n);
+    NK_CHECK(hipGetLastError());
+    const auto ref_host = ref.Get();
+    for (int rows : {9, 16, 32, 44, 64}) {
+      Poison(out);
+      NK_CHECK(g64::Project<true>(mat, dx.ptr, out.ptr, rows, /*prefill=*/true, /*batched=*/false));
+      CheckBitwiseWithCanary(out, ref_host, size_t(rows) * n,
+                             ("Q8_Logits_BriefDense_n" + std::to_string(n) + "_r" + std::to_string(rows)).c_str());
+    }
+  }
+  std::printf("PASS Q4/Q5/Q6/Q8 short-tail brief::LaunchDense bitwise parity rows=9..64\n");
+}
+
 template <unsigned K>
 void CheckHuffmanBriefShape(int n, bool force_raw) {
   namespace nhb = crucible::nemochonk::kernels::native_huffman_brief;
@@ -513,6 +578,7 @@ int main() {
   CheckHuffmanBrief();
   CheckNativeMixtureDownQ8();
   CheckExpandLowCoalesced();
+  CheckQ5ShortTailBriefParity();
   // All NemoChonk MXFP8 shapes (unstriped & striped K=4096).
   for (auto [n, k, striped] : {std::tuple{256, 3072, false}, std::tuple{512, 3072, false},
                                std::tuple{4096, 3072, false}, std::tuple{12288, 3072, false},

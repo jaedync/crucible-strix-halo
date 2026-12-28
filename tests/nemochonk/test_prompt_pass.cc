@@ -2,6 +2,7 @@
 // The host state of a prompt pass: when a wait sleeps (pass_wait.h) and which rows the last layers skip (final_rows.h).
 #include "../../engine/model/nemochonk/dflash2_geometry.h"
 #include "../../engine/model/nemochonk/final_rows.h"
+#include "../../engine/model/nemochonk/kernels/native_select_stream.h"
 #include "../../engine/model/nemochonk/pass_wait.h"
 
 #include <cassert>
@@ -181,6 +182,78 @@ void TestNativeGdpScanDispatch() {
   }
 }
 
+void TestQ5ShortTailDispatch() {
+  using final_rows::UseNativeQ5Brief;
+  assert(!UseNativeQ5Brief(0, false, 0, 65));
+  assert(!UseNativeQ5Brief(-1, false, 0, 65));
+  for (int m = 1; m <= 64; ++m) {
+    assert(UseNativeQ5Brief(m, /*input_panel=*/false, /*skipped=*/0, /*tile_min=*/65));
+    assert(!UseNativeQ5Brief(m, /*input_panel=*/true, /*skipped=*/0, /*tile_min=*/65));
+    assert(!UseNativeQ5Brief(m, /*input_panel=*/false, /*skipped=*/128, /*tile_min=*/65));
+  }
+  for (int m : {65, 66, 127, 128, 540, 1024}) {
+    assert(!UseNativeQ5Brief(m, false, 0, 65));
+    assert(!UseNativeQ5Brief(m, false, 0, 128));  // Clamped to brief::kDenseRows = 64.
+  }
+  // Respect a tighter tile_min < 65 for m > 8 while preserving m <= 8.
+  assert(UseNativeQ5Brief(8, false, 0, 16));
+  assert(UseNativeQ5Brief(15, false, 0, 16));
+  assert(!UseNativeQ5Brief(16, false, 0, 16));
+}
+
+void TestAttendWideCrossover() {
+  using final_rows::UseAttendNativeWide;
+  using final_rows::UseAttendWide;
+  namespace nss = crucible::nemochonk::kernels::native_select_stream;
+  constexpr int kWin = kernels::dsa_detail::kStreamWindowF16;
+  constexpr size_t kDsaFrontBytes = 84ULL * 1024u * 1024u;
+  constexpr size_t kRetainedBytes = size_t(kernels::dsa_detail::kRetainedKeys / 16) * 12352u;
+
+  for (int ctx : {0, 128, 2048, 16384}) {
+    assert(!UseAttendNativeWide(true, ctx, kWin));
+    assert(!UseAttendNativeWide(false, ctx, kWin));
+  }
+  for (int ctx : {16385, 20000, 32768, 33324, 180225, 262144, 1048576}) {
+    assert(UseAttendNativeWide(true, ctx, kWin));
+    assert(!UseAttendNativeWide(false, ctx, kWin));
+  }
+
+  assert(!UseAttendWide(false, false, true, 16384, 32768, kWin));
+  assert(!UseAttendWide(true, true, true, 16384, 32768, kWin));
+  assert(!UseAttendWide(true, false, false, 16384, 32768, kWin));
+  assert(!UseAttendWide(true, false, true, 16383, 32768, kWin));
+  assert(!UseAttendWide(true, false, true, 16384, 16384, kWin));
+  assert(UseAttendWide(true, false, true, 16384, 16385, kWin));
+  assert(UseAttendWide(true, false, true, 32768, 33324, kWin));
+  assert(UseAttendWide(true, false, true, 200000, 216384, kWin));
+
+  // Adaptive FP8 batch size: Q=1024 for context <= 48K, Q=2048 for context > 48K.
+  for (int ctx : {16385, 32768, 33324, 49152}) assert(nss::FilteredFp8BatchQueries(ctx) == 1024);
+  for (int ctx : {49153, 65536, 131072, 180225, 262144, 1048576}) assert(nss::FilteredFp8BatchQueries(ctx) == 2048);
+
+  // Adaptive win_q: single-pass for m <= 640 (including warm 540-token TTFT), 512 at Q=1024, 256 at Q=2048.
+  for (int q : {1, 13, 44, 129, 512, 540, 640}) {
+    assert(nss::FilteredFp8WinQueries(q, kWin, kDsaFrontBytes) == q);
+    assert(nss::FilteredFp8ScratchBytes(q, kWin) <= kDsaFrontBytes);
+  }
+  assert(nss::FilteredFp8WinQueries(1024, kWin, kDsaFrontBytes) == 512);
+  assert(nss::FilteredFp8WinQueries(2048, kWin, kDsaFrontBytes) == 256);
+  assert(nss::FilteredFp8ScratchBytes(1024, kWin) <= kDsaFrontBytes);
+  assert(nss::FilteredFp8ScratchBytes(2048, kWin) <= kDsaFrontBytes);
+  assert(nss::FilteredFp8RetainedBytes(2048, kernels::kDsaTopK) <= kRetainedBytes);
+
+  // Property check across all batch sizes 1..2048: win_q fits inside 84 MiB and stays 4-aligned when split.
+  for (int q = 1; q <= 2048; ++q) {
+    const int wq = nss::FilteredFp8WinQueries(q, kWin, kDsaFrontBytes);
+    assert(wq > 0 && wq <= q);
+    if (wq < q) assert((wq & 3) == 0);
+    const size_t cand_bytes = size_t(q) * size_t(nss::kCandCap) * sizeof(nss::FilteredCand);
+    const size_t count_bytes = ((size_t(q) * sizeof(uint32_t) + 15u) & ~size_t(15u));
+    const size_t scores_bytes = size_t(wq) * size_t(kWin) * sizeof(float);
+    assert(16u + cand_bytes + count_bytes + scores_bytes <= kDsaFrontBytes);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -191,6 +264,8 @@ int main() {
   TestAlignmentAndTailDispatch();
   TestTapsKeepTheirRows();
   TestNativeGdpScanDispatch();
+  TestQ5ShortTailDispatch();
+  TestAttendWideCrossover();
   std::puts("nemochonk_prompt_pass_test: PASS");
   return 0;
 }
