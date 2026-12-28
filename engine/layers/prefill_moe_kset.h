@@ -42,8 +42,6 @@ constexpr bool PrefillMoeDownLiveText(const char* v) {
   if (std::string_view(v) == "0") return false;
   throw std::invalid_argument("CRUCIBLE_MOE_DOWN_LIVE must be 0 or 1");
 }
-inline bool PrefillMoeDownLiveOnly() {
-  static const bool on = PrefillMoeDownLiveText(SwitchText("CRUCIBLE_MOE_DOWN_LIVE"));
-  return on;
-}
+// The engine load reads it too (ReadEngineStartSwitches), so a bad word fails the load and not the first long prompt.
+inline bool PrefillMoeDownLiveOnly() { return PrefillMoeDownLiveText(SwitchText("CRUCIBLE_MOE_DOWN_LIVE")); }
 }  // namespace crucible
