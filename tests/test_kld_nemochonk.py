@@ -1284,3 +1284,88 @@ def test_l1_focused_ops_and_split_vision_span(tmp_path, monkeypatch):
     split = stream.capture(adapter, [case], arm="native", block_size=3)
     np.testing.assert_array_equal(unsplit.logits.view(np.uint32), split.logits.view(np.uint32))
     assert unsplit.decisions == split.decisions
+
+
+def test_vtf05_nemochonk_schema_bounds_mxfp4_columns_nan_and_json_types(tmp_path):
+    from tools.kld_reference import nemochonk_schema as nschema
+
+    # 1. int_field enforces sane upper bounds to prevent billion-iteration hangs/OOM.
+    with pytest.raises(ValueError):
+        nschema.int_field(10**9, "num_experts")
+
+    huge_experts = _official_nano_params()
+    huge_experts["moe"]["num_experts"] = 10**9
+    with pytest.raises(ValueError):
+        nschema.NemoChonkConfig.from_params(huge_experts)
+
+    huge_vis = _official_nano_params()
+    huge_vis["vision_encoder"]["num_hidden_layers"] = 10**9
+    with pytest.raises(ValueError):
+        nschema.NemoChonkConfig.from_params(huge_vis)
+
+    huge_layers = _official_nano_params()
+    huge_layers["n_layers"] = 10**9
+    with pytest.raises(ValueError):
+        nschema.NemoChonkConfig.from_params(huge_layers)
+
+    # 2. expert_hidden_dim must itself be a multiple of 32 (not just shared_dim = expert_hidden_dim * num_shared).
+    for bad_expert_dim in (16, 48):
+        with pytest.raises(ValueError, match="32|expert_hidden_dim|MX"):
+            replace(_tiny_config(), expert_hidden_dim=bad_expert_dim, num_shared_experts=2)
+
+    # 3. Non-finite JSON constants (NaN/Infinity) and non-dict root JSON must raise ValueError cleanly.
+    for idx, raw in enumerate((
+        '[]', '"hello"', '123', 'null',
+        '{"dim": NaN}', '{"dim": Infinity}', '{"dim": -Infinity}',
+    )):
+        snap = tmp_path / f"bad_json_{idx}"
+        snap.mkdir()
+        (snap / "params.json").write_text(raw, encoding="utf-8")
+        with pytest.raises(ValueError):
+            nschema.read_snapshot_metadata(snap, "params.json")
+
+    # Huge int overflow in float_field must raise ValueError, not OverflowError.
+    with pytest.raises(ValueError):
+        nschema.float_field(10**400, "norm_eps", strict_positive=True)
+
+    # 4. Non-dict/wrong-type sections in from_params and Shards must raise ValueError (never TypeError/AttributeError/KeyError).
+    for non_dict in ([], "bad", 123, None):
+        with pytest.raises(ValueError):
+            nschema.NemoChonkConfig.from_params(non_dict)
+        with pytest.raises(ValueError):
+            nschema.VisionConfig.from_params(non_dict)
+    with pytest.raises(ValueError):
+        nschema.VisionConfig.from_params({})
+
+    base = _official_nano_params()
+    type_mutations = (
+        lambda d: d.__setitem__("dsa", []),
+        lambda d: d.__setitem__("moe", "bad"),
+        lambda d: d.__setitem__("gdp", 123),
+        lambda d: d["gdp"].__setitem__("decay", []),
+        lambda d: d.__setitem__("residual", []),
+        lambda d: d["residual"].__setitem__("wide_residual", []),
+        lambda d: d["residual"]["wide_residual"].__setitem__("retention", []),
+        lambda d: d.__setitem__("quantization", []),
+        lambda d: d.__setitem__("converted", []),
+        lambda d: d.__setitem__("vision_encoder", []),
+        lambda d: d.__setitem__("vision_encoder", "bad"),
+        lambda d: d["dsa"].__setitem__("sharing", 123),
+        lambda d: d["quantization"].__setitem__("block_size_out", True),
+        lambda d: d["moe"].__setitem__("router_bias_space", 123),
+    )
+    for mutate in type_mutations:
+        doc = json.loads(json.dumps(base))
+        mutate(doc)
+        with pytest.raises(ValueError):
+            nschema.NemoChonkConfig.from_params(doc)
+
+    # Shards must reject unhashable / non-string weight_map values cleanly with ValueError.
+    bad_idx = tmp_path / "bad_idx"
+    bad_idx.mkdir()
+    (bad_idx / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"tok_embeddings.weight": ["unhashable.safetensors"]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        nschema.Shards(bad_idx)

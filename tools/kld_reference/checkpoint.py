@@ -8,16 +8,20 @@ Any identity, size, or SHA-256 mismatch fails closed.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import hashlib
 import os
 from pathlib import Path
+import secrets
+import stat
 import struct
 from typing import Any
 
 import numpy as np
 
-from .schema import bounded, canonical, digest, file_sha, keys as require_keys, parse, require, sha
+from .schema import MIB, canonical, digest, keys as require_keys, parse, require, sha
 
 SCHEMA = 1
 DEFAULT_HOST_LIMIT_BYTES = 48 * 1024**3  # Blueprint process MemoryMax=48G
@@ -111,12 +115,38 @@ def estimate_spool_budget(
     )
 
 
-def _fsync_dir(folder: Path) -> None:
-    fd = os.open(folder, os.O_DIRECTORY)
+def _open_private_dir(folder: Path, *, expected_id: tuple[int, int] | None = None) -> int:
     try:
-        os.fsync(fd)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("checkpoint directory must not be a symlink") from exc
+        raise ValueError("checkpoint path must be a directory") from exc
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISDIR(st.st_mode), "checkpoint path must be a directory")
+        require(st.st_uid == os.geteuid(), "checkpoint directory must be owned by current user")
+        require((st.st_mode & 0o077) == 0, "checkpoint directory must be private (mode 0700)")
+        if expected_id is not None:
+            require((st.st_dev, st.st_ino) == expected_id, "checkpoint directory changed")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _private_dir_fd(folder: Path, *, expected_id: tuple[int, int] | None = None):
+    fd = _open_private_dir(folder, expected_id=expected_id)
+    try:
+        yield fd
     finally:
         os.close(fd)
+
+
+def _fsync_dir(folder: Path) -> None:
+    with _private_dir_fd(folder) as fd:
+        os.fsync(fd)
 
 
 def _safe_child(root: Path, name: str) -> Path:
@@ -131,24 +161,66 @@ def _safe_child(root: Path, name: str) -> Path:
     return path
 
 
+def _open_unique_temp(dir_fd: int, prefix: str) -> tuple[str, int]:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    for _ in range(16):
+        temp_name = f".{prefix}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(temp_name, flags, 0o600, dir_fd=dir_fd)
+            return temp_name, fd
+        except FileExistsError:
+            continue
+    raise OSError("could not allocate unique checkpoint temp file")
+
+
 def _atomic_write_bytes(root: Path, name: str, data: bytes) -> str:
-    target = _safe_child(root, name)
-    temp = _safe_child(root, f".{name}.tmp")
-    with temp.open("wb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, target)
-    _fsync_dir(root)
+    _safe_child(root, name)
+    with _private_dir_fd(root) as dir_fd:
+        temp_name, fd = _open_unique_temp(dir_fd, name)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                count = os.write(fd, view[written:])
+                if count <= 0:
+                    raise OSError("short checkpoint write")
+                written += count
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            try:
+                existing = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None:
+                require(not stat.S_ISLNK(existing.st_mode), "symlink inside checkpoint directory")
+                require(stat.S_ISREG(existing.st_mode), "invalid checkpoint target file")
+            os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                temp_name = ""
+            raise
     return sha(data)
 
 
 class HashingWriter:
     """Buffered binary writer that tracks exact byte count and SHA-256 on the fly."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, fd: int | None = None):
         self._path = path
-        self._file = path.open("wb")
+        if fd is None:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = os.open(path, flags, 0o600)
+        try:
+            self._file = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
         self._hash = hashlib.sha256()
         self.written = 0
 
@@ -170,8 +242,39 @@ class HashingWriter:
     def abort(self) -> None:
         if not self._file.closed:
             self._file.close()
-        if self._path.exists() and not self._path.is_symlink():
+        if os.path.lexists(self._path) and not self._path.is_symlink():
             self._path.unlink()
+
+
+class _PinnedHiddenPath(type(Path())):
+    """Verified checkpoint Path that opens with O_NOFOLLOW|O_CLOEXEC and checks pinned inode."""
+
+    _expected_stat: tuple[int, int, int] | None = None
+
+    @classmethod
+    def pin(cls, path: Path, expected_stat: tuple[int, int, int]) -> _PinnedHiddenPath:
+        obj = cls(path)
+        obj._expected_stat = expected_stat
+        return obj
+
+    def open(self, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
+        if mode != "rb" or self._expected_stat is None:
+            return super().open(mode, buffering, encoding, errors, newline)
+        try:
+            fd = os.open(self, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise ValueError(f"cannot open verified checkpoint file {self.name}") from exc
+        try:
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode), f"invalid checkpoint file {self.name}")
+            require(
+                (st.st_dev, st.st_ino, st.st_size) == self._expected_stat,
+                f"checkpoint file changed after verification: {self.name}",
+            )
+            return os.fdopen(fd, "rb", buffering)
+        except BaseException:
+            os.close(fd)
+            raise
 
 
 def serialize_routes(routes) -> bytes:
@@ -297,10 +400,11 @@ class LayerCheckpoint:
     def __init__(self, directory: Path, identity: dict[str, Any], identity_sha256: str, row_count: int):
         path = Path(directory)
         require(not path.is_symlink(), "checkpoint directory must not be a symlink")
-        if path.exists():
-            require(path.is_dir(), "checkpoint path must be a directory")
-        else:
+        if not os.path.lexists(path):
             path.mkdir(mode=0o700, parents=True)
+        with _private_dir_fd(path) as dir_fd:
+            st = os.fstat(dir_fd)
+            self._dir_identity = (st.st_dev, st.st_ino)
         self.root = path.resolve(strict=True)
         self.identity = identity
         self.identity_sha256 = identity_sha256
@@ -309,117 +413,236 @@ class LayerCheckpoint:
         self.total_visits = len(identity["visits"])
         self.logits_bytes = row_count * identity["vocab_size"] * np.dtype(np.float32).itemsize
 
-    def _cleanup_temps(self) -> None:
-        for item in self.root.iterdir():
-            if item.name.startswith(".") and item.name.endswith(".tmp") and not item.is_symlink() and item.is_file():
-                item.unlink()
-
-    def _cleanup_incomplete_init(self) -> None:
-        journal = _safe_child(self.root, _INIT_JOURNAL)
-        if not journal.exists():
+    def _unlink_regular_in_dir(self, dir_fd: int, name: str) -> None:
+        _safe_child(self.root, name)
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
             return
-        allowed = {"slot_0.f32", "routes_0.json"}
-        for item in list(self.root.iterdir()):
-            if item.name.startswith(".") and item.name.endswith(".tmp") and not item.is_symlink() and item.is_file():
-                item.unlink()
-            elif item.name in allowed and not item.is_symlink() and item.is_file():
-                item.unlink()
-        _fsync_dir(self.root)
+        if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+            os.unlink(name, dir_fd=dir_fd)
 
-    def _verify_file(self, name: str, expected_sha: str, expected_size: int | None = None) -> Path:
-        path = _safe_child(self.root, name)
-        require(path.is_file(), f"missing checkpoint file {name}")
-        size = path.stat().st_size
-        if expected_size is not None:
-            require(size == expected_size, f"checkpoint file size mismatch for {name}")
-        actual = file_sha(path)
-        require(actual == digest(expected_sha), f"checkpoint digest mismatch for {name}")
-        return path
+    def _cleanup_temps_in_dir(self, dir_fd: int) -> None:
+        for name in os.listdir(dir_fd):
+            if name.startswith(".") and name.endswith(".tmp"):
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+                    os.unlink(name, dir_fd=dir_fd)
+
+    def _cleanup_incomplete_init_in_dir(self, dir_fd: int) -> None:
+        try:
+            journal_st = os.lstat(_INIT_JOURNAL, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        require(not stat.S_ISLNK(journal_st.st_mode), "symlink inside checkpoint directory")
+        allowed = {"slot_0.f32", "routes_0.json"}
+        for name in list(os.listdir(dir_fd)):
+            if (name.startswith(".") and name.endswith(".tmp")) or name in allowed:
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+                    os.unlink(name, dir_fd=dir_fd)
+        os.fsync(dir_fd)
+
+    def _open_verified_fd(self, dir_fd: int, name: str) -> int:
+        _safe_child(self.root, name)
+        try:
+            return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        except FileNotFoundError as exc:
+            raise ValueError(f"missing checkpoint file {name}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError("symlink inside checkpoint directory") from exc
+            raise ValueError(f"invalid checkpoint file {name}") from exc
+
+    def _read_bounded_fd(self, fd: int, limit: int, label: str) -> bytes:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_size <= limit, f"invalid or oversized {label}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(1 << 20, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= limit, f"oversized {label}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _read_verified_bytes(
+        self,
+        dir_fd: int,
+        name: str,
+        expected_sha: str,
+        *,
+        expected_size: int | None = None,
+        limit: int | None = None,
+    ) -> bytes:
+        expected_hex = digest(expected_sha)
+        fd = self._open_verified_fd(dir_fd, name)
+        try:
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode), f"missing checkpoint file {name}")
+            if expected_size is not None:
+                require(st.st_size == expected_size, f"checkpoint file size mismatch for {name}")
+            max_bytes = expected_size if expected_size is not None else limit
+            require(max_bytes is not None, f"missing read bound for {name}")
+            raw = self._read_bounded_fd(fd, max_bytes, f"checkpoint file {name}")
+            if expected_size is not None:
+                require(len(raw) == expected_size, f"checkpoint file size mismatch for {name}")
+            require(sha(raw) == expected_hex, f"checkpoint digest mismatch for {name}")
+            return raw
+        finally:
+            os.close(fd)
+
+    def _read_verified_logits(self, dir_fd: int, name: str, expected_sha: str) -> np.ndarray:
+        expected_hex = digest(expected_sha)
+        fd = self._open_verified_fd(dir_fd, name)
+        try:
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode), f"missing checkpoint file {name}")
+            require(st.st_size == self.logits_bytes, f"checkpoint file size mismatch for {name}")
+            buf = np.empty(self.logits_bytes, dtype=np.uint8)
+            view = memoryview(buf)
+            h = hashlib.sha256()
+            pos = 0
+            while pos < self.logits_bytes:
+                chunk = os.read(fd, min(1 << 20, self.logits_bytes - pos))
+                if not chunk:
+                    break
+                end = pos + len(chunk)
+                view[pos:end] = chunk
+                h.update(chunk)
+                pos = end
+            require(pos == self.logits_bytes and not os.read(fd, 1), f"checkpoint file size mismatch for {name}")
+            require(h.hexdigest() == expected_hex, f"checkpoint digest mismatch for {name}")
+            return buf.view("<f4").reshape(self.row_count, self.identity["vocab_size"])
+        finally:
+            os.close(fd)
+
+    def _verify_hidden_file(self, dir_fd: int, name: str, expected_sha: str) -> _PinnedHiddenPath:
+        expected_hex = digest(expected_sha)
+        fd = self._open_verified_fd(dir_fd, name)
+        try:
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode), f"missing checkpoint file {name}")
+            require(st.st_size == self.payload_bytes, f"checkpoint file size mismatch for {name}")
+            h = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                require(total <= self.payload_bytes, f"checkpoint file size mismatch for {name}")
+                h.update(chunk)
+            require(total == self.payload_bytes, f"checkpoint file size mismatch for {name}")
+            require(h.hexdigest() == expected_hex, f"checkpoint digest mismatch for {name}")
+            return _PinnedHiddenPath.pin(self.root / name, (st.st_dev, st.st_ino, st.st_size))
+        finally:
+            os.close(fd)
 
     def load(self, route_cls) -> dict[str, Any] | None:
         """Load and verify an existing checkpoint, or return None for a fresh directory."""
-        state_path = _safe_child(self.root, _STATE_FILE)
-        if not state_path.exists():
-            self._cleanup_incomplete_init()
-            self._cleanup_temps()
-            leftovers = [p.name for p in self.root.iterdir()]
-            require(not leftovers, "unindexed files in checkpoint directory without state.json")
-            return None
-        self._cleanup_temps()
-        require(state_path.is_file(), "invalid checkpoint state file")
-        raw = bounded(state_path)
-        state = parse(raw, strict=True)
-        require_keys(
-            state,
-            (
-                "schema",
-                "identity_sha256",
-                "identity",
-                "stage",
-                "completed_visits",
-                "slot",
-                "hidden_file",
-                "hidden_sha256",
-                "routes_file",
-                "routes_sha256",
-                "logits_file",
-                "logits_sha256",
-            ),
-        )
-        require(type(state["schema"]) is int and state["schema"] == SCHEMA, "unsupported checkpoint schema")
-        require(
-            state["identity_sha256"] == self.identity_sha256
-            and canonical(state["identity"]) == canonical(self.identity),
-            "checkpoint identity mismatch",
-        )
-        stage = state["stage"]
-        done = state["completed_visits"]
-        slot = state["slot"]
-        require(stage in ("layer", "done"), "invalid checkpoint stage")
-        require(type(done) is int and 0 <= done <= self.total_visits, "invalid checkpoint visit counter")
-        require(type(slot) is int and slot in (0, 1), "invalid checkpoint slot")
-        require(state["routes_file"] == f"routes_{slot}.json", "checkpoint routes slot mismatch")
-        if stage == "done":
+        with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+            try:
+                state_fd = os.open(_STATE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            except FileNotFoundError:
+                self._cleanup_incomplete_init_in_dir(dir_fd)
+                self._cleanup_temps_in_dir(dir_fd)
+                leftovers = os.listdir(dir_fd)
+                require(not leftovers, "unindexed files in checkpoint directory without state.json")
+                return None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError("symlink inside checkpoint directory") from exc
+                raise ValueError("invalid checkpoint state file") from exc
+
+            try:
+                raw = self._read_bounded_fd(state_fd, MIB, "checkpoint state file")
+            finally:
+                os.close(state_fd)
+
+            self._cleanup_temps_in_dir(dir_fd)
+            state = parse(raw, strict=True)
+            require_keys(
+                state,
+                (
+                    "schema",
+                    "identity_sha256",
+                    "identity",
+                    "stage",
+                    "completed_visits",
+                    "slot",
+                    "hidden_file",
+                    "hidden_sha256",
+                    "routes_file",
+                    "routes_sha256",
+                    "logits_file",
+                    "logits_sha256",
+                ),
+            )
+            require(type(state["schema"]) is int and state["schema"] == SCHEMA, "unsupported checkpoint schema")
             require(
-                state["logits_file"] == _LOGITS_FILE and state["hidden_file"] is None
-                and state["hidden_sha256"] is None and state["logits_sha256"] is not None,
-                "inconsistent checkpoint completion",
+                state["identity_sha256"] == self.identity_sha256
+                and canonical(state["identity"]) == canonical(self.identity),
+                "checkpoint identity mismatch",
             )
-        else:
-            require(
-                state["hidden_file"] == f"slot_{slot}.f32" and state["hidden_sha256"] is not None
-                and state["logits_file"] is None and state["logits_sha256"] is None,
-                "inconsistent checkpoint layer state",
+            stage = state["stage"]
+            done = state["completed_visits"]
+            slot = state["slot"]
+            require(stage in ("layer", "done"), "invalid checkpoint stage")
+            require(type(done) is int and 0 <= done <= self.total_visits, "invalid checkpoint visit counter")
+            require(type(slot) is int and slot in (0, 1), "invalid checkpoint slot")
+            require(state["routes_file"] == f"routes_{slot}.json", "checkpoint routes slot mismatch")
+            if stage == "done":
+                require(
+                    state["logits_file"] == _LOGITS_FILE and state["hidden_file"] is None
+                    and state["hidden_sha256"] is None and state["logits_sha256"] is not None,
+                    "inconsistent checkpoint completion",
+                )
+            else:
+                require(
+                    state["hidden_file"] == f"slot_{slot}.f32" and state["hidden_sha256"] is not None
+                    and state["logits_file"] is None and state["logits_sha256"] is None,
+                    "inconsistent checkpoint layer state",
+                )
+
+            routes_raw = self._read_verified_bytes(
+                dir_fd, state["routes_file"], state["routes_sha256"], limit=_ROUTES_LIMIT
             )
+            routes = deserialize_routes(routes_raw, route_cls, self.row_count, done)
 
-        routes_path = self._verify_file(state["routes_file"], state["routes_sha256"])
-        routes = deserialize_routes(bounded(routes_path, _ROUTES_LIMIT), route_cls, self.row_count, done)
+            if stage == "done":
+                require(done == self.total_visits, "completed checkpoint missing visits")
+                logits = self._read_verified_logits(dir_fd, state["logits_file"], state["logits_sha256"])
+                for start in range(0, len(logits), _LOGITS_CHUNK_ROWS):
+                    require(
+                        bool(np.isfinite(logits[start : start + _LOGITS_CHUNK_ROWS]).all()),
+                        "nonfinite logits in checkpoint",
+                    )
+                return dict(stage="done", completed_visits=done, slot=slot, routes=routes, logits=logits)
 
-        if stage == "done":
-            require(done == self.total_visits, "completed checkpoint missing visits")
-            logits_path = self._verify_file(state["logits_file"], state["logits_sha256"], self.logits_bytes)
-            logits = np.fromfile(logits_path, dtype="<f4").reshape(
-                self.row_count, self.identity["vocab_size"]
-            )
-            for start in range(0, len(logits), _LOGITS_CHUNK_ROWS):
-                require(bool(np.isfinite(logits[start : start + _LOGITS_CHUNK_ROWS]).all()),
-                        "nonfinite logits in checkpoint")
-            return dict(stage="done", completed_visits=done, slot=slot, routes=routes, logits=logits)
-
-        hidden_path = self._verify_file(state["hidden_file"], state["hidden_sha256"], self.payload_bytes)
-        # Clean up any stale unreferenced opposite slot from an interrupted write.
-        other = f"slot_{1 - slot}.f32"
-        other_routes = f"routes_{1 - slot}.json"
-        for stale in (other, other_routes):
-            stale_path = _safe_child(self.root, stale)
-            if stale_path.exists() and stale_path.is_file():
-                stale_path.unlink()
-        return dict(stage="layer", completed_visits=done, slot=slot, hidden_path=hidden_path, routes=routes)
+            hidden_path = self._verify_hidden_file(dir_fd, state["hidden_file"], state["hidden_sha256"])
+            # Clean up any stale unreferenced opposite slot from an interrupted write.
+            other = f"slot_{1 - slot}.f32"
+            other_routes = f"routes_{1 - slot}.json"
+            for stale in (other, other_routes):
+                self._unlink_regular_in_dir(dir_fd, stale)
+            return dict(stage="layer", completed_visits=done, slot=slot, hidden_path=hidden_path, routes=routes)
 
     def stage_writer(self, slot: int) -> tuple[Path, Path, HashingWriter]:
+        require(type(slot) is int and slot in (0, 1), "invalid checkpoint slot")
         target = _safe_child(self.root, f"slot_{slot}.f32")
-        temp = _safe_child(self.root, f".slot_{slot}.f32.tmp")
-        return temp, target, HashingWriter(temp)
+        with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+            temp_name, fd = _open_unique_temp(dir_fd, f"slot_{slot}.f32")
+        temp = self.root / temp_name
+        return temp, target, HashingWriter(temp, fd=fd)
 
     def commit_layer(
         self,
@@ -433,12 +656,24 @@ class LayerCheckpoint:
         routes,
     ) -> Path:
         require(written_bytes == self.payload_bytes, "checkpoint hidden payload byte count differs")
-        initial_commit = completed_visits == 0 and not _safe_child(self.root, _STATE_FILE).exists()
-        journal = _safe_child(self.root, _INIT_JOURNAL)
+        require(
+            temp_path.parent == self.root and target_path.parent == self.root,
+            "checkpoint file escapes directory",
+        )
+        _safe_child(self.root, temp_path.name)
+        _safe_child(self.root, target_path.name)
+        with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+            try:
+                os.lstat(_STATE_FILE, dir_fd=dir_fd)
+                state_exists = True
+            except FileNotFoundError:
+                state_exists = False
+        initial_commit = completed_visits == 0 and not state_exists
         if initial_commit:
             _atomic_write_bytes(self.root, _INIT_JOURNAL, b"1")
-        os.replace(temp_path, target_path)
-        _fsync_dir(self.root)
+        with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+            os.replace(temp_path.name, target_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
         routes_name = f"routes_{slot}.json"
         routes_sha = _atomic_write_bytes(self.root, routes_name, serialize_routes(routes))
         state = dict(
@@ -456,21 +691,23 @@ class LayerCheckpoint:
             logits_sha256=None,
         )
         _atomic_write_bytes(self.root, _STATE_FILE, canonical(state))
-        if initial_commit and journal.exists() and not journal.is_symlink():
-            journal.unlink()
-            _fsync_dir(self.root)
-        # Remove the previous slot only after state.json durably references the new slot.
-        old_slot = 1 - slot
-        for stale in (f"slot_{old_slot}.f32", f"routes_{old_slot}.json"):
-            stale_path = _safe_child(self.root, stale)
-            if stale_path.exists() and stale_path.is_file():
-                stale_path.unlink()
+        with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+            if initial_commit:
+                self._unlink_regular_in_dir(dir_fd, _INIT_JOURNAL)
+                os.fsync(dir_fd)
+            # Remove the previous slot only after state.json durably references the new slot.
+            old_slot = 1 - slot
+            for stale in (f"slot_{old_slot}.f32", f"routes_{old_slot}.json"):
+                self._unlink_regular_in_dir(dir_fd, stale)
         return target_path
 
     def commit_done(self, *, slot: int, routes, logits: np.ndarray) -> None:
-        target = _safe_child(self.root, _LOGITS_FILE)
-        temp = _safe_child(self.root, f".{_LOGITS_FILE}.tmp")
-        writer = HashingWriter(temp)
+        require(type(slot) is int and slot in (0, 1), "invalid checkpoint slot")
+        _safe_child(self.root, _LOGITS_FILE)
+        with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+            temp_name, fd = _open_unique_temp(dir_fd, _LOGITS_FILE)
+        temp = self.root / temp_name
+        writer = HashingWriter(temp, fd=fd)
         try:
             for start in range(0, len(logits), _LOGITS_CHUNK_ROWS):
                 chunk = np.ascontiguousarray(logits[start : start + _LOGITS_CHUNK_ROWS], dtype="<f4")
@@ -480,8 +717,13 @@ class LayerCheckpoint:
             writer.abort()
             raise
         require(writer.written == self.logits_bytes, "checkpoint logits byte count differs")
-        os.replace(temp, target)
-        _fsync_dir(self.root)
+        try:
+            with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+                os.replace(temp_name, _LOGITS_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.fsync(dir_fd)
+        except BaseException:
+            writer.abort()
+            raise
         routes_name = f"routes_{slot}.json"
         routes_sha = _atomic_write_bytes(self.root, routes_name, serialize_routes(routes))
         state = dict(
@@ -499,7 +741,6 @@ class LayerCheckpoint:
             logits_sha256=logits_sha,
         )
         _atomic_write_bytes(self.root, _STATE_FILE, canonical(state))
-        for old in ("slot_0.f32", "slot_1.f32", f"routes_{1 - slot}.json"):
-            old_path = _safe_child(self.root, old)
-            if old_path.exists() and old_path.is_file():
-                old_path.unlink()
+        with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+            for old in ("slot_0.f32", "slot_1.f32", f"routes_{1 - slot}.json"):
+                self._unlink_regular_in_dir(dir_fd, old)

@@ -188,3 +188,411 @@ def test_quick_fake_driver_and_report(tmp_path, monkeypatch):
     assert row['kld']['rows'] == 512 and row['metrics']['kld.3p_ship.overall.mean_nats'] == 0
     assert '| smoke_only | 512 | 18432 |' in (out/'report.md').read_text()
     assert str(tmp_path) not in str(row)
+
+
+def _mini_staging_bundle(tmp_path, monkeypatch, *, verified: bool = False):
+    from dataclasses import replace
+    from tools.kld_reference import corpus, freeze_real, stream
+    from tools.kld_reference.schema import sha
+    from tools.qualification import kld_behavior, kld_manifest
+
+    vocab = 260
+    monkeypatch.setitem(kld_manifest.VOCAB, 'qwen4', vocab)
+    monkeypatch.setitem(kld_manifest.TEXT_RANKS, 'qwen4', range(2))
+    cases = corpus.generate('qwen4', repo=None)
+    tokens = []
+    offset = 0
+    for case in cases:
+        length = case['target_len'] or 64
+        ids = (np.arange(length + 8) % 250).astype('<u4')
+        tokens.append(ids.tobytes())
+        spans = [[i, i + 1] for i in range(len(case['image_specs']))]
+        axes = [[i, i, i] for i in range(length + 7)] if spans else None
+        case.update(prefix_len=length, ids_offset=offset, ids_count=len(ids),
+                    expected_spans=spans, axes=axes)
+        offset += len(ids)
+    raw_ids = b''.join(tokens)
+
+    native_logits = np.zeros((1024, vocab), dtype=np.float32)
+    native_logits[::2, 0] = 20.0
+    fp32_logits = native_logits.copy()
+    fp32_logits[:, 1] += np.float32(1e-3)
+    ids_arr = np.frombuffer(raw_ids, '<u4')
+    keys = tuple(
+        stream.Key(
+            str(c['case_id']),
+            c['prefix_len'] + step,
+            int(ids_arr[c['ids_offset'] + c['prefix_len'] + step]),
+            stream.position_digest(c['prefix_len'] + step, c['axes']),
+        )
+        for c in cases for step in range(8)
+    )
+    decisions = tuple(
+        (stream.Route(tuple(range(8)), 7, 8, float((i % 8) / 10.0), visit=0),)
+        for i in range(1024)
+    )
+    native = stream.Capture(keys, native_logits, decisions)
+    fp32 = stream.Capture(keys, fp32_logits, decisions)
+    noise = tuple(
+        replace(stream.compare(a, b, ra, rb), repeatable=True)
+        for a, b, ra, rb in zip(native_logits, fp32_logits, native.routes, fp32.routes, strict=True)
+    )
+    pair = stream.Pair(native, fp32, noise)
+
+    beh_records, beh_bytes, beh_off = [], [], 0
+    for i in range(24):
+        if i < 16:
+            ids = np.asarray([i + 1, 5, 6], dtype='<u4').tobytes()
+        else:
+            ids = np.asarray(kld_behavior.recall_ids(i - 16, lambda t: list(t.encode())), dtype='<u4').tobytes()
+        count = len(ids) // 4
+        beh_records.append(dict(
+            index=i, ids_offset=beh_off, ids_count=count, prompt_sha256=sha(ids),
+            cap=kld_behavior.TOKEN_CAPS[i // 8], stop_ids=[200], specials=[[2, '<2>']],
+        ))
+        beh_bytes.append(ids)
+        beh_off += count
+
+    source = dict(
+        upstream='Qwen/Qwen4-35B-A3B', upstream_commit='1' * 40, code_commit='4' * 40,
+        weights={'model.safetensors': '7' * 64}, licenses=['Apache-2.0'],
+        config_sha256='8' * 64, tokenizer_sha256='8' * 64, template_sha256='8' * 64,
+        processor_sha256='8' * 64, environment_sha256='8' * 64, vocabulary_sha256='8' * 64,
+    )
+    cid = sha(b''.join(bytes.fromhex(sha(x)) for x in (
+        b''.join(canonical(c) + b'\n' for c in cases), raw_ids
+    )))
+    reasons = dict(
+        scale='scale changed the logit distribution', expert='selected expert changed',
+        position='position ID changed', image_span='image span missing',
+        byte='reference SHA-256 mismatch',
+    )
+
+    if verified:
+        ed25519 = pytest.importorskip('cryptography.hazmat.primitives.asymmetric.ed25519')
+        cal_dir = tmp_path / 'cal'
+        cal_dir.mkdir(exist_ok=True)
+        cal_lines = [canonical(dict(ids=[250 + (i + j) % 9 for j in range(40)], text=f'cal {i}', images=[]))
+                     for i in range(4)]
+        cal_data = b'\n'.join(cal_lines) + b'\n'
+        (cal_dir / 'cal.jsonl').write_bytes(cal_data)
+        cal_lock = cal_dir / 'calibration.lock.json'
+        cal_lock.write_bytes(canonical(dict(
+            schema=1, tokenizer_sha256='8' * 64, pack_sha256='2' * 64,
+            sources=[dict(path='cal.jsonl', sha256=sha(cal_data), records=4)],
+        )))
+        excl_key = ed25519.Ed25519PrivateKey.generate()
+        prod_key = ed25519.Ed25519PrivateKey.generate()
+        excl = freeze_real.build_exclusion_metadata(
+            cases, raw_ids, corpus_id=cid, tokenizer_sha256='8' * 64, pack_sha256='2' * 64,
+            calibration_index=cal_lock, exclusion_signer=excl_key,
+        )
+        cal_sha = excl['calibration_sha256']
+        excl_pub = excl_key.public_key().public_bytes_raw().hex()
+        prod_pub = prod_key.public_key().public_bytes_raw().hex()
+
+        def faults_builder(*, corpus_id, producer_sha256, reference_sha256, reference_bytes=None, reference_path=None):
+            body = dict(
+                schema=1, implementation='upstream', family='qwen4', corpus_id=corpus_id,
+                source_sha256=sha(canonical(source)), producer_sha256=producer_sha256,
+                reference_sha256=reference_sha256,
+                failures={k: dict(observed=v, mutant_sha256=sha(k.encode())) for k, v in reasons.items()},
+            )
+            return dict(body, signature=prod_key.sign(canonical(body)).hex())
+    else:
+        excl = freeze_real.build_exclusion_metadata(
+            cases, raw_ids, corpus_id=cid, tokenizer_sha256='8' * 64, pack_sha256='2' * 64,
+        )
+        cal_sha = '6' * 64
+        excl_pub = '5' * 64
+        prod_pub = '7' * 64
+
+        def faults_builder(*, corpus_id, producer_sha256, reference_sha256, reference_bytes=None, reference_path=None):
+            return dict(
+                schema=1, implementation='upstream', family='qwen4', corpus_id=corpus_id,
+                source_sha256=sha(canonical(source)), producer_sha256=producer_sha256,
+                reference_sha256=reference_sha256,
+                failures={k: dict(observed=v, mutant_sha256=sha(k.encode())) for k, v in reasons.items()},
+                signature='0' * 128,
+            )
+
+    bundle_dir = tmp_path / ('verified_bundle' if verified else 'bundle')
+    pkg = freeze_real.package_bundle(
+        bundle_dir, family='qwen4', vocab=vocab, source=source, case_records=cases,
+        ids_bytes=raw_ids, behavior_records=beh_records, behavior_bytes=b''.join(beh_bytes),
+        pair=pair, build_sha256='9' * 64, pack_sha256='2' * 64, tower='3' * 64,
+        kv_profile='pool-bf16.kv-fp16', exclusion_receipt=excl, faults_builder=faults_builder,
+    )
+    lock_path = tmp_path / ('verified.lock.json' if verified else 'reference.lock.json')
+    entry = freeze_real.build_lock_entry(
+        dataset_id='sample-user/crucible-reference', hf_commit='4' * 40,
+        manifest=pkg['manifest'], manifest_bytes=pkg['manifest_bytes'],
+        calibration_sha256=cal_sha, exclusion_key_hex=excl_pub, producer_key_hex=prod_pub,
+    )
+    freeze_real.write_lock(lock_path, [entry], bundle_root=bundle_dir)
+    return bundle_dir, lock_path, pkg
+
+
+def test_sec22_plan_and_verify_require_digest_and_check_git_blob_sha1(tmp_path):
+    import hashlib
+    from tools.kld_reference import staging
+    from tools.kld_reference.schema import sha
+
+    rev = 'a' * 40
+    dest = tmp_path / 'weights'
+    # Missing both lfs and oid must fail closed during planning.
+    with pytest.raises(ValueError, match='digest|oid'):
+        staging.plan_weight_fetch(
+            [dict(type='file', path='config.json', size=16)],
+            dest, repo='Qwen/Qwen4-35B-A3B', revision=rev,
+        )
+    # _verify_file_digest must fail closed if a FetchItem has neither lfs_sha256 nor git_blob_sha1.
+    payload = b'0123456789abcdef'
+    part = tmp_path / 'config.json.part'
+    part.write_bytes(payload)
+    undigested = staging.FetchItem(
+        rel_path='config.json', size=len(payload), lfs_sha256=None,
+        url='https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/' + rev + '/config.json',
+        command=('curl', '--globoff', '--limit-rate', '1000', '-o', str(part), '--', 'https://example.invalid'),
+        git_blob_sha1=None,
+    )
+    with pytest.raises(ValueError, match='digest'):
+        staging._verify_file_digest(part, undigested, unlink_on_error=False)
+    assert part.exists()
+    with pytest.raises(ValueError, match='digest'):
+        staging._verify_file_digest(part, undigested, unlink_on_error=True)
+    assert not part.exists()
+
+    # Non-LFS 40-hex Git blob SHA-1 verifies `blob <len>\0<data>` and rejects same-size substitution.
+    blob_oid = hashlib.sha1(f'blob {len(payload)}\0'.encode('ascii') + payload).hexdigest()
+    plan = staging.plan_weight_fetch(
+        [dict(type='file', path='config.json', size=len(payload), oid=blob_oid)],
+        dest, repo='Qwen/Qwen4-35B-A3B', revision=rev, min_free_bytes=0,
+    )
+    with pytest.raises(ValueError, match='SHA-1|blob'):
+        staging.fetch_source_weights(
+            plan, dry_run=False, free_bytes_fn=lambda _: 10**9,
+            runner=lambda cmd: (tmp_path / 'weights/config.json.part').write_bytes(b'X' * len(payload)),
+        )
+    ok = staging.fetch_source_weights(
+        plan, dry_run=False, free_bytes_fn=lambda _: 10**9,
+        runner=lambda cmd: (tmp_path / 'weights/config.json.part').write_bytes(payload),
+    )
+    assert ok['verified_sha256']['config.json'] == sha(payload)
+
+    # LFS entry carrying both 64-hex lfs.oid and 40-hex pointer oid verifies binary against lfs.oid.
+    lfs_dest = tmp_path / 'lfs_weights'
+    pointer_oid = hashlib.sha1(b'blob 12\0lfs-pointer\n').hexdigest()
+    lfs_plan = staging.plan_weight_fetch(
+        [dict(type='file', path='model.safetensors', size=len(payload),
+              oid=pointer_oid, lfs=dict(oid=sha(payload), size=len(payload)))],
+        lfs_dest, repo='Qwen/Qwen4-35B-A3B', revision=rev, min_free_bytes=0,
+    )
+    lfs_ok = staging.fetch_source_weights(
+        lfs_plan, dry_run=False, free_bytes_fn=lambda _: 10**9,
+        runner=lambda cmd: (lfs_dest / 'model.safetensors.part').write_bytes(payload),
+    )
+    assert lfs_ok['verified_sha256']['model.safetensors'] == sha(payload)
+
+
+def test_vtf06_staging_url_encoding_curl_flags_resolved_part_and_size_validation(tmp_path):
+    from pathlib import Path
+    from tools.kld_reference import staging
+    from tools.kld_reference.schema import sha
+
+    rev = 'b' * 40
+    payload = b'special-name-payload'
+    dest = tmp_path / 'dest'
+    # Control bytes in paths must fail closed.
+    for bad_path in ('bad\x00name.bin', 'bad\nname.bin', 'bad\rname.bin', 'bad\tname.bin', 'bad\x7fname.bin',
+                     'dir//file.bin', 'dir/./file.bin', 'dir/file.bin/'):
+        with pytest.raises(ValueError, match='path'):
+            staging.plan_weight_fetch(
+                [dict(type='file', path=bad_path, size=len(payload), lfs=dict(oid=sha(payload)))],
+                dest, repo='Qwen/Qwen4-35B-A3B', revision=rev,
+            )
+
+    # Size and entry type validation must run before sorting (no TypeError/AttributeError).
+    for bad_entries in (
+        ['not-a-dict'],
+        [dict(type='file', path='a.bin', size=None, lfs=dict(oid=sha(payload)))],
+        [dict(type='file', path='a.bin', size='12', lfs=dict(oid=sha(payload)))],
+        [dict(type='file', path='a.bin', size=True, lfs=dict(oid=sha(payload)))],
+        [dict(type='file', path='a.bin', size=-5, lfs=dict(oid=sha(payload)))],
+        [dict(type='file', path='a.bin', size=0, lfs=dict(oid=sha(payload)))],
+        [dict(type='file', path='a.bin', size=[], lfs=dict(oid=sha(payload)))],
+    ):
+        with pytest.raises(ValueError):
+            staging.plan_weight_fetch(bad_entries, dest, repo='Qwen/Qwen4-35B-A3B', revision=rev)
+
+    # URL segments must be percent-encoded and curl command must pass --globoff and --.
+    tricky = 'sub dir/file [1]{a}?q=1#frag%20.bin'
+    real_parent = tmp_path / 'real_parent'
+    real_parent.mkdir()
+    link_parent = tmp_path / 'link_parent'
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+    unresolved_dest = link_parent / 'weights'
+    plan = staging.plan_weight_fetch(
+        [dict(type='file', path=tricky, size=len(payload), lfs=dict(oid=sha(payload)))],
+        unresolved_dest, repo='Qwen/Qwen4-35B-A3B', revision=rev, min_free_bytes=0,
+    )
+    item = plan.items[0]
+    assert ' ' not in item.url and '?' not in item.url and '#' not in item.url
+    assert '[' not in item.url and '{' not in item.url
+    assert '%2520' in item.url and 'sub%20dir/' in item.url
+    assert '--globoff' in item.command
+    assert '--' in item.command
+    assert item.command[item.command.index('--') + 1] == item.url
+
+    # fetch_source_weights must build -o from resolved_dest, not unresolved_dest.
+    seen_cmds = []
+
+    def fake_curl(cmd):
+        seen_cmds.append(cmd)
+        out_path = Path(cmd[cmd.index('-o') + 1])
+        out_path.write_bytes(payload)
+
+    res = staging.fetch_source_weights(plan, dry_run=False, runner=fake_curl, free_bytes_fn=lambda _: 10**9)
+    assert res['downloaded'] == 1 and len(seen_cmds) == 1
+    out_arg = seen_cmds[0][seen_cmds[0].index('-o') + 1]
+    expected_part = str((real_parent.resolve() / 'weights' / tricky).with_name(Path(tricky).name + '.part'))
+    assert out_arg == expected_part
+
+    # _assert_throttled_command must reject commands missing --globoff or --.
+    with pytest.raises(ValueError, match='globoff'):
+        staging._assert_throttled_command(('curl', '--limit-rate', '1000', '--', 'https://example.invalid'))
+    with pytest.raises(ValueError, match='--'):
+        staging._assert_throttled_command(('curl', '--globoff', '--limit-rate', '1000', 'https://example.invalid'))
+
+
+def test_sec23_stage_hf_release_rejects_symlinks_post_load_swap_and_checks_snapshot(tmp_path, monkeypatch):
+    import stat
+    from tools.kld_reference import staging
+    from tools.qualification import kld_manifest
+
+    bundle_dir, lock_path, pkg = _mini_staging_bundle(tmp_path, monkeypatch, verified=False)
+
+    # 1. Symlink staging_dir/dataset pointing to an empty external dir must fail closed.
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    stage_link_ds = tmp_path / 'stage_link_ds'
+    stage_link_ds.mkdir()
+    (stage_link_ds / 'dataset').symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match='symlink'):
+        staging.stage_hf_release(
+            bundle_dir, lock_path, stage_link_ds,
+            dataset_id='sample-user/crucible-reference', regime_summary=pkg['regime_summary'],
+        )
+    assert list(outside.iterdir()) == []
+    assert not (stage_link_ds / 'upload_manifest.json').exists()
+
+    # 2. Dangling symlink at staging_dir/dataset must fail closed.
+    stage_dangling = tmp_path / 'stage_dangling'
+    stage_dangling.mkdir()
+    (stage_dangling / 'dataset').symlink_to(tmp_path / 'missing_target', target_is_directory=True)
+    with pytest.raises(ValueError, match='symlink'):
+        staging.stage_hf_release(
+            bundle_dir, lock_path, stage_dangling,
+            dataset_id='sample-user/crucible-reference', regime_summary=pkg['regime_summary'],
+        )
+
+    # 3. Symlink intermediate directory (`controls`) raced into dataset/ must fail closed.
+    stage_mid = tmp_path / 'stage_mid'
+    orig_load = kld_manifest.load
+
+    def plant_mid_symlink(*args, **kwargs):
+        loaded = orig_load(*args, **kwargs)
+        (stage_mid / 'dataset').mkdir(parents=True, exist_ok=True)
+        # Swap after empty check? Test by creating controls symlink inside mkdir hook instead.
+        return loaded
+
+    real_mkdir = os.mkdir
+
+    def race_controls_symlink(path, mode=0o777, *, dir_fd=None):
+        if path == 'controls' and dir_fd is not None:
+            os.symlink(str(outside), 'controls', dir_fd=dir_fd)
+            raise FileExistsError('simulated race')
+        return real_mkdir(path, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'mkdir', race_controls_symlink)
+        with pytest.raises(ValueError, match='symlink|directory'):
+            staging.stage_hf_release(
+                bundle_dir, lock_path, tmp_path / 'stage_race_mid',
+                dataset_id='sample-user/crucible-reference', regime_summary=pkg['regime_summary'],
+            )
+    assert list(outside.iterdir()) == []
+
+    # 4. Post-load swap of a public bundle file between kld_manifest.load() and copy must fail closed.
+    anchors = bundle_dir / 'compact/anchors.f32'
+    orig_anchors = anchors.read_bytes()
+
+    def load_then_swap(*args, **kwargs):
+        loaded = orig_load(*args, **kwargs)
+        mutated = bytearray(orig_anchors)
+        mutated[0] ^= 0xFF
+        anchors.write_bytes(bytes(mutated))
+        return loaded
+
+    stage_swap = tmp_path / 'stage_swap'
+    with monkeypatch.context() as mp:
+        mp.setattr(kld_manifest, 'load', load_then_swap)
+        with pytest.raises(ValueError, match='digest|changed|mismatch'):
+            staging.stage_hf_release(
+                bundle_dir, lock_path, stage_swap,
+                dataset_id='sample-user/crucible-reference', regime_summary=pkg['regime_summary'],
+            )
+    assert not (stage_swap / 'upload_manifest.json').exists()
+    anchors.write_bytes(orig_anchors)
+
+    # 5. check_snapshot() must be invoked before stamping upload_manifest.json.
+    snap_checks = []
+    orig_check = kld_manifest.Bundle.check_snapshot
+
+    def track_check(self):
+        snap_checks.append(True)
+        return orig_check(self)
+
+    stage_ok = tmp_path / 'stage_ok'
+    with monkeypatch.context() as mp:
+        mp.setattr(kld_manifest.Bundle, 'check_snapshot', track_check)
+        staged = staging.stage_hf_release(
+            bundle_dir, lock_path, stage_ok,
+            dataset_id='sample-user/crucible-reference', regime_summary=pkg['regime_summary'],
+        )
+    assert len(snap_checks) >= 1
+    assert (stage_ok / 'upload_manifest.json').is_file()
+    for rel in staging.PUBLIC_COMPACT_FILES:
+        st = (stage_ok / 'dataset' / rel).lstat()
+        assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+    assert staged['compact_total_bytes'] == sum(
+        (stage_ok / 'dataset' / rel).stat().st_size for rel in staging.PUBLIC_COMPACT_FILES
+    )
+
+
+def test_sec23_stage_hf_release_verified_bundle_blocks_post_load_swap(tmp_path, monkeypatch):
+    pytest.importorskip('cryptography')
+    from tools.kld_reference import staging
+    from tools.qualification import kld_replay
+
+    bundle_dir, lock_path, pkg = _mini_staging_bundle(tmp_path, monkeypatch, verified=True)
+    anchors = bundle_dir / 'compact/anchors.f32'
+    orig_anchors = anchors.read_bytes()
+    orig_verify = kld_replay.verify
+
+    def verify_then_swap(*args, **kwargs):
+        result = orig_verify(*args, **kwargs)
+        mutated = bytearray(orig_anchors)
+        mutated[0] ^= 0xAA
+        anchors.write_bytes(bytes(mutated))
+        return result
+
+    stage_bad = tmp_path / 'stage_verified_swap'
+    with monkeypatch.context() as mp:
+        mp.setattr(kld_replay, 'verify', verify_then_swap)
+        with pytest.raises(ValueError, match='digest|changed|mismatch'):
+            staging.stage_hf_release(
+                bundle_dir, lock_path, stage_bad,
+                dataset_id='sample-user/crucible-reference', regime_summary=pkg['regime_summary'],
+            )
+    assert not (stage_bad / 'upload_manifest.json').exists()

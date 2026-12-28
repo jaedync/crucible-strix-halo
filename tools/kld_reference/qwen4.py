@@ -11,12 +11,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 from typing import Any
 
@@ -54,6 +56,10 @@ _DTYPE_BYTES = {
 _FLOAT_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _unique(items):
     result = dict(items)
     if len(result) != len(items):
@@ -64,33 +70,96 @@ def _unique(items):
 def _local(root, name):
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("invalid snapshot file name")
-    path = (root / name).resolve(strict=True)
+    candidate = root / name
+    if candidate.is_symlink():
+        raise ValueError("snapshot file must not be a symlink")
+    path = candidate.resolve(strict=True)
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError("snapshot file outside local root")
     return path
 
 
+def _read_regular_bytes(path: Path, *, limit: int, label: str, dir_fd: int | None = None) -> bytes:
+    try:
+        if dir_fd is None:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{label} must not be a symlink") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise ValueError(f"oversized or non-regular {label}")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            data = source.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise ValueError(f"oversized {label}")
+    return data
+
+
 def _metadata(root, name):
-    with _local(root, name).open("rb") as source:
-        data = source.read(_JSON_LIMIT + 1)
-    if len(data) > _JSON_LIMIT:
-        raise ValueError("oversized snapshot metadata")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+    path = _local(root, name)
+    data = _read_regular_bytes(path, limit=_JSON_LIMIT, label="snapshot metadata")
+    try:
+        parsed = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid snapshot metadata JSON") from exc
+    if type(parsed) is not dict:
+        raise ValueError("snapshot metadata must be a JSON object")
+    return parsed
+
+
+def _read_safetensors_header_with_size(path: Path) -> tuple[int, int, dict[str, Any]]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("safetensors file must not be a symlink") from exc
+        raise ValueError("unreadable safetensors file") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("safetensors path must be a regular file")
+        if st.st_size < 8:
+            raise ValueError("short safetensors header length")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            raw_len = source.read(8)
+            if len(raw_len) != 8:
+                raise ValueError("short safetensors header length")
+            header_len, = struct.unpack("<Q", raw_len)
+            if header_len < 2 or header_len > _HEADER_LIMIT or header_len > st.st_size - 8:
+                raise ValueError("invalid safetensors header size")
+            raw_header = source.read(header_len)
+            if len(raw_header) != header_len:
+                raise ValueError("truncated safetensors header")
+        file_size = st.st_size
+    finally:
+        os.close(fd)
+    try:
+        header = json.loads(
+            raw_header.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid safetensors header JSON") from exc
+    if type(header) is not dict:
+        raise ValueError("safetensors header must be a JSON object")
+    return 8 + header_len, file_size, header
 
 
 def _read_safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
-    with path.open("rb") as source:
-        raw_len = source.read(8)
-        if len(raw_len) != 8:
-            raise ValueError("short safetensors header length")
-        header_len, = struct.unpack("<Q", raw_len)
-        if header_len < 2 or header_len > _HEADER_LIMIT:
-            raise ValueError("invalid safetensors header size")
-        raw_header = source.read(header_len)
-        if len(raw_header) != header_len:
-            raise ValueError("truncated safetensors header")
-    header = json.loads(raw_header.decode("utf-8"), object_pairs_hook=_unique)
-    return 8 + header_len, header
+    data_offset, _, header = _read_safetensors_header_with_size(path)
+    return data_offset, header
 
 
 def _json_safe(value: Any) -> Any:
@@ -167,13 +236,31 @@ def vision_processor_config(root: Path, vision_config=None) -> dict[str, Any]:
         temporal_patch_size=getattr(vision_config, "temporal_patch_size", 2),
         source_sha256=None,
     )
-    path = root / "preprocessor_config.json"
-    if not os.path.lexists(path):
-        return cfg
-    if path.is_symlink():
-        raise ValueError("vision processor config must not be a symlink")
-    raw_path = _local(root, "preprocessor_config.json")
-    data = _metadata(root, "preprocessor_config.json")
+    base = Path(root).resolve(strict=True)
+    dir_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        try:
+            raw_bytes = _read_regular_bytes(
+                Path("preprocessor_config.json"),
+                limit=_JSON_LIMIT,
+                label="vision processor config",
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            return cfg
+    finally:
+        os.close(dir_fd)
+
+    try:
+        data = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid vision processor config JSON") from exc
+    if type(data) is not dict:
+        raise ValueError("vision processor config must be a JSON object")
     if data.get("do_rescale", True) is not True or data.get("do_normalize", True) is not True:
         raise ValueError("unsupported vision processor rescale or normalize flag")
     rescale = _finite_number(data.get("rescale_factor", _DEFAULT_RESCALE), "rescale_factor", positive=True)
@@ -195,7 +282,7 @@ def vision_processor_config(root: Path, vision_config=None) -> dict[str, Any]:
         rescale_factor=rescale,
         image_mean=mean,
         image_std=std,
-        source_sha256=file_sha(raw_path),
+        source_sha256=sha(raw_bytes),
     )
     return cfg
 
@@ -250,10 +337,16 @@ class Shards:
 
     def __init__(self, root: Path):
         self.root = root.resolve(strict=True)
-        self.files = _metadata(self.root, "model.safetensors.index.json")["weight_map"]
-        if not isinstance(self.files, dict) or not self.files:
+        index_meta = _metadata(self.root, "model.safetensors.index.json")
+        weight_map = index_meta.get("weight_map")
+        if type(weight_map) is not dict or not weight_map:
             raise ValueError("empty snapshot index")
+        for tensor_name, shard_name in weight_map.items():
+            if not isinstance(tensor_name, str) or not tensor_name or not isinstance(shard_name, str):
+                raise ValueError("invalid snapshot weight_map entry")
+        self.files = weight_map
         self._headers: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._file_sizes: dict[str, int] = {}
 
     def _open(self, name):
         from safetensors import safe_open
@@ -264,7 +357,9 @@ class Shards:
     def _header(self, filename: str) -> tuple[int, dict[str, Any]]:
         if filename not in self._headers:
             path = _local(self.root, filename)
-            self._headers[filename] = _read_safetensors_header(path)
+            data_offset, file_size, header = _read_safetensors_header_with_size(path)
+            self._headers[filename] = (data_offset, header)
+            self._file_sizes[filename] = file_size
         return self._headers[filename]
 
     def has_prefix(self, prefix: str) -> bool:
@@ -274,15 +369,34 @@ class Shards:
         return sorted(name for name in self.files if name.startswith(prefix))
 
     def tensor_meta(self, name: str) -> tuple[str, tuple[int, ...], int]:
+        if name == "__metadata__" or name not in self.files:
+            raise ValueError(f"unknown tensor {name!r}")
         filename = self.files[name]
-        _, header = self._header(filename)
-        entry = header[name]
-        dtype_str = entry["dtype"]
-        shape = tuple(int(dim) for dim in entry["shape"])
-        start, stop = entry["data_offsets"]
-        nbytes = int(stop) - int(start)
-        if nbytes <= 0:
+        data_offset, header = self._header(filename)
+        file_size = self._file_sizes[filename]
+        entry = header.get(name)
+        if type(entry) is not dict:
+            raise ValueError(f"invalid tensor header entry for {name}")
+        dtype_str = entry.get("dtype")
+        if not isinstance(dtype_str, str) or dtype_str not in _DTYPE_BYTES:
+            raise ValueError(f"unsupported tensor dtype for {name}")
+        raw_shape = entry.get("shape")
+        if (not isinstance(raw_shape, list) or len(raw_shape) > 32
+                or any(type(dim) is not int or dim < 0 for dim in raw_shape)):
+            raise ValueError(f"invalid tensor shape for {name}")
+        shape = tuple(raw_shape)
+        offsets = entry.get("data_offsets")
+        if (not isinstance(offsets, list) or len(offsets) != 2
+                or type(offsets[0]) is not int or type(offsets[1]) is not int):
+            raise ValueError(f"invalid tensor offsets for {name}")
+        start, stop = offsets
+        data_bytes = file_size - data_offset
+        if start < 0 or stop <= start or stop > data_bytes:
             raise ValueError(f"invalid tensor byte range for {name}")
+        nbytes = stop - start
+        expected_nbytes = math.prod(shape) * _DTYPE_BYTES[dtype_str]
+        if nbytes != expected_nbytes:
+            raise ValueError(f"tensor byte span mismatch for {name}")
         return dtype_str, shape, nbytes
 
     def tensor_bytes(self, name: str, *, float_bytes: int | None = None) -> int:
@@ -309,18 +423,28 @@ class Shards:
             files = sorted({self.files[name] for name in self.files if name.startswith(prefix)})
         for filename in files:
             path = _local(self.root, filename)
-            data_offset, header = _read_safetensors_header(path)
+            data_offset, file_size, header = _read_safetensors_header_with_size(path)
+            data_bytes = file_size - data_offset
             for name, entry in header.items():
                 if name == "__metadata__" or not name.startswith(prefix):
                     continue
                 if name in tensors:
                     raise ValueError(f"duplicate vision tensor {name}")
-                offsets = entry["data_offsets"]
-                start, stop = int(offsets[0]), int(offsets[1])
-                if start < 0 or stop <= start:
+                if type(entry) is not dict:
+                    raise ValueError(f"invalid vision tensor entry for {name}")
+                dtype_str = entry.get("dtype")
+                raw_shape = entry.get("shape")
+                offsets = entry.get("data_offsets")
+                if (not isinstance(dtype_str, str) or not isinstance(raw_shape, list)
+                        or any(type(dim) is not int or dim < 0 for dim in raw_shape)
+                        or not isinstance(offsets, list) or len(offsets) != 2
+                        or type(offsets[0]) is not int or type(offsets[1]) is not int):
+                    raise ValueError(f"invalid vision tensor metadata for {name}")
+                start, stop = offsets
+                if start < 0 or stop <= start or stop > data_bytes:
                     raise ValueError(f"invalid vision tensor offsets for {name}")
-                shape_json = json.dumps(entry["shape"], separators=(",", ":"))
-                tensors[name] = (path, str(entry["dtype"]), shape_json, data_offset + start, stop - start)
+                shape_json = json.dumps(raw_shape, separators=(",", ":"))
+                tensors[name] = (path, dtype_str, shape_json, data_offset + start, stop - start)
         if not tensors:
             return None
         digest_obj = hashlib.sha256()
@@ -328,15 +452,22 @@ class Shards:
             path, dtype_str, shape_json, offset, size = tensors[name]
             for part in (name, dtype_str, shape_json):
                 digest_obj.update(part.encode("utf-8") + b"\x00")
-            with path.open("rb") as source:
-                source.seek(offset)
-                left = size
-                while left:
-                    chunk = source.read(min(left, 1 << 20))
-                    if not chunk:
-                        raise ValueError("short vision tensor read")
-                    digest_obj.update(chunk)
-                    left -= len(chunk)
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError as exc:
+                raise ValueError(f"unreadable vision shard for {name}") from exc
+            try:
+                with os.fdopen(fd, "rb", closefd=False) as source:
+                    source.seek(offset)
+                    left = size
+                    while left:
+                        chunk = source.read(min(left, 1 << 20))
+                        if not chunk:
+                            raise ValueError("short vision tensor read")
+                        digest_obj.update(chunk)
+                        left -= len(chunk)
+            finally:
+                os.close(fd)
         return digest_obj.hexdigest()
 
     def shape(self, name):
