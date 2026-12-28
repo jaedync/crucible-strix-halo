@@ -1,31 +1,46 @@
 # tools: charter
 
-The gate runner, the build records, the layout rules and the measurement tools.
+Gate runners, build records, layout checks, CLI tooling, qualification harnesses, and measurement scripts.
+Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 
 ## Interface
 
-- `gates.py`: the gate runner. Run `python3 tools/gates.py --help` for the options.
-  Do not change it, or its helpers, in a tree where a gate runs.
-- `layout.py` and `layout_map.tsv`: the module map and the include rules.
-- `work_paths.py` and `work_paths.sh`: the work layout of the tools. `WORK_DIR` sets the root
-  (default `~/crucible-work`).
-- `gpu-run`: a simple stand-in for a GPU queue. It takes one lock, so that two GPU jobs never overlap.
-  Copy it to `$WORK_DIR/bin/gpu-run`, or put a real queue program there with the same command line.
-- `tok.py`: tokenize a prompt with the checkpoint tokenizer.
-- `h2h_decode.py`: the request harness for a comparison of HTTP servers.
-- [rival](rival/README.md): grade NemoChonk speed and quality or replay Weka traces.
+- `gates.py`: gate runner (`python3 tools/gates.py --help`). Do not edit it in a tree where a gate runs.
+- `layout.py` and `layout_map.tsv`: engine module rank map and include rules.
+- `work_paths.py` and `work_paths.sh`: shared work directory layout (`WORK_DIR`, default `~/crucible-work`).
+- `gpu-run`: single-lock stand-in for a GPU job queue. Copy it to `$WORK_DIR/bin/gpu-run` or replace it with a queue binary sharing its CLI.
+- `tok.py`: tokenize prompts with a checkpoint tokenizer.
+- `h2h_decode.py`: HTTP comparison harness across servers.
+
+## Subfolders
+
+| Folder | Guide or role |
+| --- | --- |
+| `bf16/` | BF16 KL divergence scorer and tests |
+| `ci/` | Public hygiene scanner, link checker, import checker, and slop ratchet |
+| `cmake/` | Family-specific CMake fragments (`hy4flash`) |
+| [`colab/`](colab/README.md) | NemoChonk MTP overlay trace capture and distillation notebooks and CLI |
+| `crucible_cli/` | Python launcher package behind `./crucible` (`setup`, `models`, `update`, `service`) |
+| `kld_reference/` | Frozen KLD reference corpus builder, diffs, and fixtures |
+| `ngram16/` | Opt-in 16-bit n-gram table builder and codec tests |
+| `packs/` | Pack TSV and load-plan fixture helpers |
+| `perf/` | Hardware roofline probe helpers |
+| `qualification/` | Eight-family qualification checks and KLD capture drivers |
+| `readme/` | README word-budget ratchet, chart generator, and result verification scripts |
+| [`reference/`](reference/README.md) | Local causal verification and sandboxed patch grader (`crucible-reference`) |
+| [`repro/`](repro/README.md) | Public commands to reproduce README benchmark and quality tables |
+| [`rival/`](rival/README.md) | NemoChonk Nano rival scoreboard, benchmarks, and Weka trace replay |
+| `tests/` | Unit tests for CLI, prime eval, ISA diff, and Colab tooling |
+| [`update_selftest/`](update_selftest/README.md) | Self-test harness for `make update` (`tools/update.sh`) |
+| `yarn/` | YaRN RoPE reference parameters and header generator |
 
 ## Invariants
 
-- No copies. Extend the shared tool. Do not copy a tool into a new directory.
-- A tool that hashes the engine sources finds them recursively, so that a layout move needs no edit in it.
-- Synthetic content only. No prompt text or transcripts in the outputs.
+- Extend shared tools instead of duplicating scripts across directories.
+- Source-hashing tools scan recursively so directory moves require no edits.
+- Use synthetic content only; keep prompt text and transcripts out of tool outputs.
 
-## Allowed includes and imports
+## Allowed imports and switches
 
-- The Python standard library and `requirements-cpu.txt`. A tool can read any file of the repository.
-
-## Switches
-
-- Tool options are flags. A tool that sets engine switches lists them in its help text and uses the
-  registry names (`engine/switches.h`).
+- Tools use the Python standard library and `requirements-cpu.txt`, and may read any repository file.
+- Tool options are CLI flags. Engine environment switches use the registry names in `engine/switches.h`.
