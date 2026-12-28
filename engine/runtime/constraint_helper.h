@@ -25,8 +25,10 @@ inline constexpr int kHelperWalkTokens = 16;                        // the child
 // The engine's grammar cache: compiled grammars by spec, bounded by bytes (MemorySizeBytes) and entries.
 inline constexpr size_t kGrammarCacheBytes = size_t(512) << 20;
 inline constexpr size_t kGrammarCacheEntries = 64;
-// The engine's compile queue and its cache of refused specs (a refused spec is refused again at once).
+// Only invalid grammars stay in the refusal cache. A failed helper attempt can be retried.
 inline constexpr size_t kCompileQueue = 8;
+// A full waiting queue (WAITING_LIMIT) and a full append queue can both precede the next poll.
+inline constexpr size_t kCompileCompletions = 64 + 64;
 inline constexpr size_t kRefusalCacheEntries = 256;
 
 // The fixed results of one compile and their texts (HelperMessage); no library text and

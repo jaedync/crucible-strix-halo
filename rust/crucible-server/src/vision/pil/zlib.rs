@@ -61,13 +61,13 @@ pub enum Bounded {
     Data(Vec<u8>),
     /// ValueError: the output reached max_length with input left (dobj.unconsumed_tail).
     TooLarge,
-    /// zlib.error
-    Error,
+    /// zlib.error, with the number of output bytes produced before the error.
+    Error(usize),
 }
 
 /// zlib.decompressobj().decompress(s, max_length) (CPython Modules/zlibmodule.c), and the unconsumed_tail test.
 pub fn decompress_bounded(s: &[u8], max_length: usize) -> Bounded {
-    let Some(mut stream) = Inflater::new() else { return Bounded::Error };
+    let Some(mut stream) = Inflater::new() else { return Bounded::Error(0) };
     let mut out: Vec<u8> = Vec::new();
     let mut input = s;
     let mut chunk = vec![0u8; 16384];
@@ -84,7 +84,7 @@ pub fn decompress_bounded(s: &[u8], max_length: usize) -> Bounded {
         match err {
             Z_OK | Z_BUF_ERROR => {}
             Z_STREAM_END => return Bounded::Data(out),
-            _ => return Bounded::Error,
+            _ => return Bounded::Error(out.len()),
         }
         if made < want && (input.is_empty() || used == 0) {
             // zlib has nothing more to give without more input.

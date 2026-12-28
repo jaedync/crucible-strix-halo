@@ -41,6 +41,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
@@ -52,7 +53,7 @@
 
 namespace xgrammar {
 [[noreturn]] void LogFatalImpl(const std::string& file, int lineno, const std::string& message) {
-  throw std::runtime_error(message);
+  throw XGrammarError(message);
 }
 void LogMessageImpl(const std::string&, int, int, const std::string&) {}
 }  // namespace xgrammar
@@ -62,7 +63,17 @@ namespace {
 constexpr int kCallOpen = 248058, kCallClose = 248059;  // <tool_call>, </tool_call>: text inside a grammar
 using HelperClock = std::chrono::steady_clock;
 
-[[noreturn]] void Refuse(HelperStatus status) { throw ConstraintError(HelperMessage(status)); }
+struct HelperRefusal final : ConstraintError {
+  explicit HelperRefusal(HelperStatus status) : ConstraintError(HelperMessage(status)), status(status) {}
+  HelperStatus status;
+
+  bool InvalidGrammar() const {
+    return status == HelperStatus::kSchema || status == HelperStatus::kTag || status == HelperStatus::kKind ||
+           status == HelperStatus::kSpec;
+  }
+};
+
+[[noreturn]] void Refuse(HelperStatus status) { throw HelperRefusal(status); }
 
 void TrimHeap() {
 #if defined(__GLIBC__)
@@ -311,38 +322,31 @@ uint32_t KindCode(const std::string& kind) {
 // The compile itself (only in a helper child). Throws ConstraintError with a fixed message.
 xgrammar::CompiledGrammar Compile(xgrammar::GrammarCompiler& compiler, const xgrammar::TokenizerInfo& info,
                                   uint32_t kind, const std::string& spec, bool reasoning) {
-  std::optional<xgrammar::Grammar> grammar;
-  if (kind == 0 || kind == 1) {
-    if (kind == 1 && !spec.empty()) Refuse(HelperStatus::kSpec);
-    const std::string schema = kind == 1 ? std::string(R"({"type":"object"})") : spec;
-    try {
+  try {
+    std::optional<xgrammar::Grammar> grammar;
+    if (kind == 0 || kind == 1) {
+      if (kind == 1 && !spec.empty()) Refuse(HelperStatus::kSpec);
+      const std::string schema = kind == 1 ? std::string(R"({"type":"object"})") : spec;
       grammar = xgrammar::Grammar::FromJSONSchema(schema, true, std::nullopt, std::nullopt, true, kConstraintMaxWhitespace);
-    } catch (const std::bad_alloc&) {
-      throw;
-    } catch (const std::exception&) {
-      Refuse(HelperStatus::kSchema);
-    }
-  } else if (kind == 2) {
-    try {
+    } else if (kind == 2) {
       auto result = xgrammar::Grammar::FromStructuralTag(spec, info);
       if (std::holds_alternative<xgrammar::StructuralTagError>(result)) Refuse(HelperStatus::kTag);
       grammar = std::get<xgrammar::Grammar>(std::move(result));
-    } catch (const ConstraintError&) {
-      throw;
-    } catch (const std::bad_alloc&) {
-      throw;
-    } catch (const std::exception&) {
-      Refuse(HelperStatus::kTag);
+    } else {
+      Refuse(HelperStatus::kKind);
     }
-  } else {
-    Refuse(HelperStatus::kKind);
-  }
-  try {
     if (reasoning) grammar = xgrammar::Grammar::Concat({ReasoningPrefix(), *grammar});
     return compiler.CompileGrammar(*grammar);
-  } catch (const std::bad_alloc&) {
-    throw;
-  } catch (const std::exception&) {
+  } catch (const xgrammar::XGrammarError&) {
+    Refuse(kind == 2 ? HelperStatus::kTag : HelperStatus::kSchema);
+  } catch (const std::overflow_error&) {
+    // picojson rejects a JSON number outside the finite double range.
+    Refuse(kind == 2 ? HelperStatus::kTag : HelperStatus::kSchema);
+  } catch (const std::runtime_error& error) {
+    // The pinned picojson GET macro throws this fixed assertion for a field of the wrong type.
+    // Other runtime errors, including thread creation failures, are not grammar diagnostics.
+    constexpr std::string_view mismatch = R"msg("type mismatch! call is<type>() before get<type>()" && is<)msg";
+    if (!std::string_view(error.what()).starts_with(mismatch)) throw;
     Refuse(kind == 2 ? HelperStatus::kTag : HelperStatus::kSchema);
   }
 }
@@ -497,12 +501,10 @@ uint64_t AddressSpaceBytes() {
     }
   } catch (const std::bad_alloc&) {
     _exit(kExitMemory);
-  } catch (const ConstraintError& error) {
-    status = uint32_t(HelperStatus::kSchema);
-    for (uint32_t s = 1; s <= uint32_t(HelperStatus::kLoad); ++s)
-      if (std::strcmp(error.what(), HelperMessage(HelperStatus(s))) == 0) status = s;
+  } catch (const HelperRefusal& error) {
+    status = uint32_t(error.status);
   } catch (const std::exception&) {
-    status = uint32_t(kind == 2 ? HelperStatus::kTag : HelperStatus::kSchema);
+    status = uint32_t(HelperStatus::kHelper);
   }
   const uint64_t bytes = payload.size();
   if (!WriteAll(out, &status, sizeof(status)) || !WriteAll(out, &bytes, sizeof(bytes)) ||
@@ -601,18 +603,21 @@ ReplyHeader RunChild(xgrammar::GrammarCompiler& compiler, const xgrammar::Tokeni
 
 // ---- The engine side of the helper ----
 int HelperImageFd() {
-  static int fd = [] {
-    const auto image = ConstraintHelperImage();
-    if (image.empty()) return -1;
-    const int memfd = memfd_create("crucible-grammar-helper", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (memfd < 0) return -1;
-    if (!WriteAll(memfd, image.data(), image.size()) ||
-        fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
-      close(memfd);
-      return -1;
-    }
-    return memfd;
-  }();
+  // Share only a complete image. A failed creation must not disable all future helper starts.
+  static std::mutex mutex;
+  static int fd = -1;
+  std::lock_guard lock(mutex);
+  if (fd >= 0) return fd;
+  const auto image = ConstraintHelperImage();
+  if (image.empty()) return -1;
+  const int memfd = memfd_create("crucible-grammar-helper", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  if (memfd < 0) return -1;
+  if (!WriteAll(memfd, image.data(), image.size()) ||
+      fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
+    close(memfd);
+    return -1;
+  }
+  fd = memfd;
   return fd;
 }
 
@@ -1133,37 +1138,75 @@ class ConstraintService {
   CompileStatus Compile(const ConstraintSpec& spec) {
     const auto key = ConstraintVocab::GrammarKey(spec);
     std::lock_guard lock(mutex_);
-    if (vocab_ && vocab_->Find(key)) return {CompileState::kReady, ""};
-    if (const auto refused = refused_index_.find(key); refused != refused_index_.end())
-      return {CompileState::kRefused, refused->second->second};
+    auto [grammar, refusal] = Lookup(key);
+    if (grammar) return {CompileState::kReady, ""};
+    if (!refusal.empty()) return {CompileState::kRefused, std::move(refusal)};
     if (std::find(queue_.begin(), queue_.end(), key) != queue_.end() || (running_ && *running_ == key))
       return {CompileState::kCompiling, ""};
     // A request with an implicit constraint opens without it, so half of the queue stays for the others.
-    if (queue_.size() >= (spec.implicit ? kCompileQueue / 2 : kCompileQueue))
+    // Reserve a result slot before accepting a key. Do not drop a failure before its first poll.
+    if (queue_.size() >= (spec.implicit ? kCompileQueue / 2 : kCompileQueue) ||
+        failures_.size() + queue_.size() + running_.has_value() >= kCompileCompletions)
       return {CompileState::kRefused, kBusyMessage};
+    // Do not leave a key pending if the worker cannot start.
+    if (!worker_.joinable()) {
+      try {
+        worker_ = std::thread([this] { Work(); });
+      } catch (const std::system_error&) {
+        return {CompileState::kRefused, HelperMessage(HelperStatus::kHelper)};
+      }
+    }
     queue_.push_back(key);
-    if (!worker_.joinable()) worker_ = std::thread([this] { Work(); });
     wake_.notify_all();
     return {CompileState::kCompiling, ""};
   }
 
   std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end, int think_start = -1) {
     const auto key = ConstraintVocab::GrammarKey(spec);
-    std::shared_ptr<ConstraintVocab> vocab;
-    {
-      std::lock_guard lock(mutex_);
-      if (const auto refused = refused_index_.find(key); refused != refused_index_.end())
-        throw ConstraintError(refused->second->second);
-      vocab = vocab_;
-    }
-    const auto grammar = vocab ? vocab->Find(key) : std::nullopt;
-    if (!grammar) throw ConstraintError(kPendingMessage);
+    std::unique_lock lock(mutex_);
+    auto [grammar, refusal] = Lookup(key);
+    if (!grammar) throw ConstraintError(refusal.empty() ? kPendingMessage : refusal);
+    auto vocab = vocab_;
+    lock.unlock();
     auto constraint = vocab->Open(*grammar, spec, think_end, think_start);
     constraint->counts.cache_hit = 1;
     return constraint;
   }
 
  private:
+  struct Failure {
+    ConstraintVocab::Key key;
+    std::string message;
+    HelperClock::time_point completed;
+  };
+
+  struct Result {
+    std::optional<xgrammar::CompiledGrammar> grammar;
+    std::string refusal;
+  };
+
+  // Report a failed attempt once. Without this handoff, each poll would queue a new compile
+  // instead of returning the error. A later load can supply a ready grammar before the poll.
+  Result Lookup(const ConstraintVocab::Key& key) {
+    auto grammar = vocab_ ? vocab_->Find(key) : std::nullopt;
+    // Canceled jobs stop polling. Reclaim their slots after the server's COMPILE_WAIT_SECONDS.
+    if (!failures_.empty()) {
+      const auto cutoff = HelperClock::now() - std::chrono::seconds(120);
+      while (!failures_.empty() && failures_.front().completed < cutoff) failures_.pop_front();
+    }
+    const auto matches = [&](const Failure& item) { return item.key == key; };
+    const auto it = std::find_if(failures_.begin(), failures_.end(), matches);
+    if (it != failures_.end()) {
+      auto message = std::move(it->message);
+      failures_.erase(it);
+      if (!grammar) return {std::nullopt, std::move(message)};
+    }
+    if (grammar) return {std::move(grammar), {}};
+    if (const auto found = refused_index_.find(key); found != refused_index_.end())
+      return {std::nullopt, found->second->second};
+    return {};
+  }
+
   void Work() {
     for (;;) {
       ConstraintVocab::Key key;
@@ -1178,9 +1221,14 @@ class ConstraintService {
         vocab = vocab_;
       }
       std::string refusal;
+      bool invalid = false;
       try {
         if (!vocab) vocab = load_();  // the first compile loads the vocabulary here, off the serve loop
         vocab->CompileAndCache(key);
+      } catch (const HelperRefusal& error) {
+        // A loader can compile a different grammar. Its error says nothing about this key.
+        refusal = vocab ? error.what() : HelperMessage(HelperStatus::kHelper);
+        invalid = vocab && error.InvalidGrammar();
       } catch (const ConstraintError& error) {
         refusal = error.what();
       } catch (const std::exception&) {
@@ -1189,8 +1237,11 @@ class ConstraintService {
       std::lock_guard lock(mutex_);
       if (vocab && !vocab_) vocab_ = vocab;
       running_.reset();
-      if (!refusal.empty() && !refused_index_.contains(key)) {
-        refused_.emplace_front(key, refusal);
+      if (refusal.empty()) continue;
+      if (!invalid) {
+        failures_.push_back({std::move(key), std::move(refusal), HelperClock::now()});
+      } else if (!refused_index_.contains(key)) {
+        refused_.emplace_front(key, std::move(refusal));
         refused_index_[key] = refused_.begin();
         if (refused_.size() > kRefusalCacheEntries) {
           refused_index_.erase(refused_.back().first);
@@ -1207,6 +1258,7 @@ class ConstraintService {
   std::shared_ptr<ConstraintVocab> vocab_;
   std::deque<ConstraintVocab::Key> queue_;
   std::optional<ConstraintVocab::Key> running_;
+  std::deque<Failure> failures_;
   std::list<std::pair<ConstraintVocab::Key, std::string>> refused_;
   std::map<ConstraintVocab::Key, std::list<std::pair<ConstraintVocab::Key, std::string>>::iterator> refused_index_;
   std::thread worker_;

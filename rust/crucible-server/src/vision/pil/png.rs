@@ -179,6 +179,17 @@ impl PngStream {
         Ok(())
     }
 
+    // Charge inflation before filtering metadata. Even a discarded value or a bad checksum costs work.
+    fn decompress_text(&mut self, data: &[u8]) -> Res<Option<Vec<u8>>> {
+        let (bytes, value) = match zlib::decompress_bounded(data, MAX_TEXT_CHUNK) {
+            Bounded::TooLarge => return fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK"),
+            Bounded::Error(bytes) => (bytes, None),
+            Bounded::Data(text) => (text.len(), Some(text)),
+        };
+        self.check_text_memory(bytes)?;
+        Ok(value)
+    }
+
     fn set_text(&mut self, key: &[u8], value: InfoValue) {
         self.info.insert(latin1(key), value);
     }
@@ -220,9 +231,7 @@ impl PngStream {
                     return fail("Unknown compression method in iCCP chunk");
                 }
                 let start = python_slice_start(i + 2, s.len());
-                if decompress_text(&s[start..]) == Bounded::TooLarge {
-                    return fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK");
-                }
+                self.decompress_text(&s[start..])?;
                 self.info.insert("icc_profile".into(), InfoValue::Other);
             }
             b"IHDR" => {
@@ -316,14 +325,9 @@ impl PngStream {
                 if comp_method != 0 {
                     return fail("Unknown compression method in zTXt chunk");
                 }
-                let text = match decompress_text(if v.is_empty() { v } else { &v[1..] }) {
-                    Bounded::TooLarge => return fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK"),
-                    Bounded::Error => vec![],
-                    Bounded::Data(text) => text,
-                };
+                let text = self.decompress_text(if v.is_empty() { v } else { &v[1..] })?.unwrap_or_default();
                 if !k.is_empty() {
                     self.set_text(k, InfoValue::Str(!text.is_empty()));
-                    self.check_text_memory(text.len())?;
                 }
             }
             b"iTXt" => self.chunk_itxt(s)?,
@@ -396,28 +400,29 @@ impl PngStream {
         let (cf, cm, r) = (r[0], r[1], &r[2..]);
         let Some((lang, rest)) = split_null(r) else { return Ok(()) };
         let Some((tk, v)) = split_null(rest) else { return Ok(()) };
-        let mut value = v.to_vec();
-        if cf != 0 {
+        let inflated;
+        let value = if cf != 0 {
             if cm != 0 {
                 return Ok(());
             }
-            match decompress_text(v) {
-                Bounded::TooLarge => return fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK"),
-                Bounded::Error => return Ok(()),
-                Bounded::Data(text) => value = text,
-            }
-        }
+            let Some(text) = self.decompress_text(v)? else { return Ok(()) };
+            inflated = text;
+            inflated.as_slice()
+        } else {
+            v
+        };
         if k == b"XML:com.adobe.xmp" {
             self.info.insert("xmp".into(), InfoValue::Bytes(!value.is_empty()));
         }
-        let (Ok(_), Ok(_), Ok(text)) =
-            (std::str::from_utf8(lang), std::str::from_utf8(tk), std::str::from_utf8(&value))
+        let (Ok(_), Ok(_), Ok(text)) = (std::str::from_utf8(lang), std::str::from_utf8(tk), std::str::from_utf8(value))
         else {
             return Ok(());
         };
-        let chars = text.chars().count();
-        self.set_text(k, InfoValue::Str(chars > 0));
-        self.check_text_memory(chars)
+        self.set_text(k, InfoValue::Str(!text.is_empty()));
+        if cf == 0 {
+            self.check_text_memory(text.chars().count())?;
+        }
+        Ok(())
     }
 }
 
@@ -426,10 +431,6 @@ fn python_slice_start(k: i64, len: usize) -> usize {
     let len = len as i64;
     let start = if k < 0 { (k + len).max(0) } else { k.min(len) };
     start as usize
-}
-
-fn decompress_text(data: &[u8]) -> Bounded {
-    zlib::decompress_bounded(data, MAX_TEXT_CHUNK)
 }
 
 /// An opened PNG file (PngImageFile after _open).
