@@ -33,8 +33,8 @@ Speed changes must preserve model accuracy.
 Prefix caches and disk spill pages never bleed across incompatible runtime or execution modes.
 This isolates execution modes inside one server, not separate untrusted users (see [SECURITY.md#threat-model](../SECURITY.md#threat-model)).
 
-- Startup `StateDiskIdentity` hashes the checkpoint SHA-256, quantization and runtime switches, and state epoch (`engine/runtime/state_disk.h`).
-- Per-request `StateTenant` hashes active addons (`--ablate`, `-prime`, router bias, loop passes) and RoPE mode (`engine/runtime/tenant.h`).
+- Startup `StateDiskIdentity` hashes the checkpoint SHA-256, state-changing engine switches, and state epoch (`engine/runtime/state_disk_types.h`, included by `engine/runtime/state_disk.h`).
+- `engine/runtime/tenant.h` defines the 32-byte `StateTenant` key, `kLocalTenant`, and `ParseTenantHex`. Per-request tenant derivation hashes active addons (`--ablate`, loop passes, LoRA, steer) via `DeriveAddonTenant` (`engine/runtime/addon_pipeline.cc`), RoPE mode via `RopeTenant` (`engine/runtime/rope_policy.h`), and phase-routed expert settings (`-prime` / `think_moe_top_k`) via `PhaseTenant` (`engine/serve/phase_protocol.h`). Process-wide router bias (`CRUCIBLE_ROUTER_BIAS`) hashes into `StateDiskIdentity`.
 - Mixed batches run stock and modified requests side by side without sharing incompatible cached states.
 - `cache_control: "bypass"` and `"refresh"` never leak or borrow cached state. Only `"auto"` requests fork from a shared donor slot.
 
@@ -43,7 +43,7 @@ This isolates execution modes inside one server, not separate untrusted users (s
 A 128 GB Strix Halo host shares memory across weights, KV pool, activations, and the OS.
 
 - Zero-config auto-fit (`rust/crucible-server/src/cli/uma_fit.rs` with per-family formulas in `rust/crucible-server/src/cli/memory_fit.rs`) models weights, KV pool, prefill workspace, draft buffers, and host reserve before startup.
-- Disk tiers (`--state-dir`) enforce `--state-disk-gib` across all sibling identities under one root with one shared lock (`engine/runtime/state_siblings.h`).
+- Disk tiers (`--state-dir`) enforce `--state-disk-gib` per engine via `engine/runtime/state_siblings.h`. Each live engine holds `flock(LOCK_EX)` on its own identity folder and `.lock` file. The cap counts the engine's own files plus unheld sibling folders (pruning oldest unheld siblings first) and skips folders held by another live engine.
 - Uninstalling or cleaning Crucible never deletes user-owned files outside Crucible's managed folders or external Hugging Face caches.
 
 ## 6. Clean Module Boundaries and Stable Plugin ABI
@@ -54,7 +54,7 @@ Engine families compile as isolated shared libraries (`libcrucible_<family>.so`)
 - Family code lives in `engine/model/<family>/` (`qwen4` shares `engine/model/flashnext/` under `QWEN4_MODEL_TARGET=ON`).
 - `engine/ffi/` holds the shared C ABI (`crucible_c_api.cc`) and per-family plugin bridges.
 - New runtime switches require justification and pass the switch ratchet (`tests/test_switch_ratchet.py`).
-- Production file sizes, function lengths, Rust family checks outside `rust/crucible-server/src/cli/family.rs`, and `engine/ffi/` token clones pass the maintainability ratchet (`tests/test_maintainability_ratchet.py`). Run `python3 tools/maintainability_ratchet.py --report` to view current ceilings. Run `python3 tools/maintainability_ratchet.py --print-baselines` to update tightened ceilings after a refactor.
+- Production file sizes, function lengths, Rust family checks outside `rust/crucible-server/src/cli/family.rs`, and `engine/ffi/` token clones pass the maintainability ratchet (`tests/test_maintainability_ratchet.py`). Run `python3 tools/maintainability_ratchet.py --report` to view current ceilings. Run `python3 tools/maintainability_ratchet.py --print-baselines` to print the current ceiling dictionaries, then copy tightened values into `tools/maintainability_ratchet.py`.
 - Release binaries stay portable across supported Linux distributions (`tools/m3c_link_gate.sh` enforces maximum GLIBC, GLIBCXX, and CXXABI symbols).
 
 ## 7. Real-Silicon Verification Before Shipping

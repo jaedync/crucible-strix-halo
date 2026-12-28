@@ -43,12 +43,12 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 - The 13 leaf headers in `tools/layout.py` include only the standard library: `model/flashnext/geometry.h`, `model/inkling2/geometry.h`, `model/muse_glimmer/geometry.h`, `model/hy4flash/geometry.h`, `model/glm5next/geometry.h`, `model/deepseekv41/geometry.h`, `switches.h`, `runtime/sha256.h`, `runtime/fatal.h`, `runtime/meminfo.h`, `runtime/dflash_tree.h`, `runtime/dflash_accept.h`, and `runtime/pass_wait.h`.
 - `tests/test_layering.py` enforces include direction, symbol layering, family independence, and file ownership in `tools/layout_map.tsv`; its baselines may only shrink.
 - Bench-only kernel headers live in `bench/kernels/` (rank 8). Engine code never includes them.
-- Numerics switches default on. `EXACT=1` selects the bitwise path (see [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md)).
+- Selected numerics paths run by default. Set `EXACT=1` to select the bitwise reference path (see [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#exactness-rules)).
 - No new layer loop, no runtime model descriptor, and no dynamic shapes on hot paths.
 
 ## Switches
 
-- Every `CRUCIBLE_*` switch declares kind, default, module, issue, and decide_by in [switches.h](switches.h). The engine has no raw `getenv` outside it.
+- Every `CRUCIBLE_*` switch declares name, kind, default, module, issue, decide_by, use, and note in [switches.h](switches.h). The engine has no raw `getenv` outside it.
 - The registry defines six kinds: numerics, exact-speed, layout, diagnostic, build, and profile.
 - The registry is the source of truth for switch names and modules. Each module charter lists its switches without the prefix.
 
