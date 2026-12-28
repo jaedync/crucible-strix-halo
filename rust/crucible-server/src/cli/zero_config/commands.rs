@@ -58,6 +58,9 @@ pub fn run_models(args: &[String]) -> i32 {
         eprintln!("crucible models: error: {}", hf_hub::MISSING_CACHE_DIR_ERR);
         return 1;
     };
+    if !as_json {
+        crate::cli::banner::print_to_stderr_if_tty(true);
+    }
     println!("{}", catalog::render_models(&host, &cache_dir, as_json));
     0
 }
@@ -651,6 +654,7 @@ pub fn run_setup(args: &[String]) -> i32 {
     let ld_env = std::env::var_os("LD_LIBRARY_PATH");
     let rt = rocm_setup::detect_rocm_os(Path::new("/opt/rocm"), ld_env.as_deref(), &private_bases);
     let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
+    crate::cli::banner::print_to_stderr_if_tty(true);
     print_setup_host_report(&host, &rt, &pin, exe_path.as_deref());
     if cfg.check_only {
         return 0;

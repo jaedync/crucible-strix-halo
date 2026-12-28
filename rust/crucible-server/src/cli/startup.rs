@@ -153,6 +153,14 @@ pub trait Startup {
     fn env_set(&mut self, name: &str, value: &str);
     /// print(text, file=...) with flush
     fn write(&mut self, stream: Stream, text: &str);
+    /// True when stderr is an interactive terminal (default false for tests and RPC parity).
+    fn stderr_is_tty(&self) -> bool {
+        false
+    }
+    /// Interactive stderr terminal column width when known (default None).
+    fn stderr_columns(&self) -> Option<usize> {
+        None
+    }
     /// A stderr line writer that other threads may use (the notifier and the watchdog).
     fn log(&self) -> LogFn;
 
