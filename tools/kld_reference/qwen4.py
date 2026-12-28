@@ -1,30 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
 """Qwen4-MoE adapter for an already verified, local official BF16 snapshot.
 
 Only the optional producer needs PyTorch, safetensors and Transformers. This
-module never fetches a model, runs snapshot code or loads a candidate. The
-caller must pin the snapshot and upstream versions and check prefix parity.
+module never fetches a model, runs unpinned snapshot code or loads a candidate.
+The caller must pin the snapshot and upstream versions and check prefix parity.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import copy
+from dataclasses import dataclass
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import struct
+from typing import Any
 
 import numpy as np
 
-from .stream import Step, coordinates, route
-
+from .checkpoint import DEFAULT_HOST_LIMIT_BYTES, SpoolBudget, estimate_spool_budget
+from .qwen4_encoder import (
+    Qwen4Encoder,
+    TiktokenQwen4Tokenizer,
+    build_behavior_prompts,
+    load_pinned_encoding_module,
+    mrope_axes,
+    tiktoken_vocabulary_sha256,
+)
+from .schema import canonical, file_sha, sha
+from .stream import MAX_QUERIES, Step, capture as stream_capture, coordinates, precision_pair as stream_pair, route
 
 _TEXT = "model.language_model."
+_VISION = "model.visual."
 _PLE = 1  # Zero-based; the upstream configuration uses one-based layer IDs.
 _NGRAM = f"{_TEXT}layers.{_PLE}.ple.ple_embedding.ngram_embedding."
 _HEAD = "lm_head.weight"
 _IMAGE_PAD = 248056  # Expanded Qwen4 image placeholder, not either wrapper token.
 _JSON_LIMIT = 16 * 1024**2  # Metadata only, never checkpoint payloads.
+_HEADER_LIMIT = 100 * 1024**2
+_DEFAULT_MEAN = (0.5, 0.5, 0.5)
+_DEFAULT_STD = (0.5, 0.5, 0.5)
+_DEFAULT_RESCALE = 1.0 / 255.0
+_DTYPE_BYTES = {
+    "BOOL": 1, "I8": 1, "U8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "I32": 4, "U32": 4, "F32": 4,
+    "I64": 8, "U64": 8, "F64": 8,
+}
+_FLOAT_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
 
 
 def _unique(items):
@@ -51,6 +78,134 @@ def _metadata(root, name):
     return json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
 
 
+def _read_safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
+    with path.open("rb") as source:
+        raw_len = source.read(8)
+        if len(raw_len) != 8:
+            raise ValueError("short safetensors header length")
+        header_len, = struct.unpack("<Q", raw_len)
+        if header_len < 2 or header_len > _HEADER_LIMIT:
+            raise ValueError("invalid safetensors header size")
+        raw_header = source.read(header_len)
+        if len(raw_header) != header_len:
+            raise ValueError("truncated safetensors header")
+    header = json.loads(raw_header.decode("utf-8"), object_pairs_hook=_unique)
+    return 8 + header_len, header
+
+
+@dataclass(frozen=True)
+class MemoryBudget:
+    """Measured snapshot, layer, vision, indexer, head, and residual spool budgets."""
+
+    arm: str
+    device: str
+    total_snapshot_bytes: int
+    peak_layer_bytes: int
+    peak_layer_index: int
+    vision_tower_bytes: int
+    head_tile_bytes: int
+    index_block_bytes: int
+    spool: SpoolBudget
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(
+            arm=self.arm,
+            device=self.device,
+            total_snapshot_bytes=self.total_snapshot_bytes,
+            peak_layer_bytes=self.peak_layer_bytes,
+            peak_layer_index=self.peak_layer_index,
+            vision_tower_bytes=self.vision_tower_bytes,
+            head_tile_bytes=self.head_tile_bytes,
+            index_block_bytes=self.index_block_bytes,
+            spool=self.spool.to_dict(),
+        )
+
+
+def vision_processor_config(root: Path, vision_config=None) -> dict[str, Any]:
+    """Validate optional preprocessor_config.json against pinned Qwen4 vision rules."""
+    cfg = dict(
+        rescale_factor=_DEFAULT_RESCALE,
+        image_mean=_DEFAULT_MEAN,
+        image_std=_DEFAULT_STD,
+        patch_size=getattr(vision_config, "patch_size", 16),
+        spatial_merge_size=getattr(vision_config, "spatial_merge_size", 2),
+        temporal_patch_size=getattr(vision_config, "temporal_patch_size", 2),
+        source_sha256=None,
+    )
+    path = root / "preprocessor_config.json"
+    if not path.exists():
+        return cfg
+    raw_path = _local(root, "preprocessor_config.json")
+    data = _metadata(root, "preprocessor_config.json")
+    if data.get("do_rescale", True) is not True or data.get("do_normalize", True) is not True:
+        raise ValueError("unsupported vision processor rescale or normalize flag")
+    rescale = float(data.get("rescale_factor", _DEFAULT_RESCALE))
+    mean = tuple(float(v) for v in data.get("image_mean", _DEFAULT_MEAN))
+    std = tuple(float(v) for v in data.get("image_std", _DEFAULT_STD))
+    if len(mean) != 3 or len(std) != 3 or any(v <= 0 or not math.isfinite(v) for v in std):
+        raise ValueError("invalid vision processor normalization parameters")
+    if not math.isfinite(rescale) or rescale <= 0:
+        raise ValueError("invalid vision processor rescale factor")
+    for field, alias in (("patch_size", "patch_size"), ("spatial_merge_size", "merge_size"),
+                         ("temporal_patch_size", "temporal_patch_size")):
+        if alias in data:
+            val = data[alias]
+            if type(val) is not int or val != cfg[field]:
+                raise ValueError(f"vision processor {alias} differs from model vision_config")
+    cfg.update(
+        rescale_factor=rescale,
+        image_mean=mean,
+        image_std=std,
+        source_sha256=file_sha(raw_path),
+    )
+    return cfg
+
+
+def patchify_rgb(
+    pixels: bytes,
+    *,
+    patch_size: int = 16,
+    spatial_merge_size: int = 2,
+    temporal_patch_size: int = 2,
+    rescale_factor: float = _DEFAULT_RESCALE,
+    image_mean: tuple[float, float, float] = _DEFAULT_MEAN,
+    image_std: tuple[float, float, float] = _DEFAULT_STD,
+    height: int | None = None,
+    width: int | None = None,
+) -> tuple[np.ndarray, tuple[int, int, int]]:
+    """Convert raw uint8 RGB bytes into Qwen4 merge-block patches and (T, H, W) grid."""
+    if not isinstance(pixels, bytes) or not pixels or len(pixels) % 3 != 0:
+        raise ValueError("invalid raw RGB image bytes")
+    total_pixels = len(pixels) // 3
+    if height is None and width is None:
+        side = math.isqrt(total_pixels)
+        if side * side != total_pixels:
+            raise ValueError("non-square RGB payload requires explicit height and width")
+        height = width = side
+    elif type(height) is not int or type(width) is not int or height <= 0 or width <= 0 or height * width != total_pixels:
+        raise ValueError("RGB payload size differs from height * width * 3")
+    unit = patch_size * spatial_merge_size
+    if height % unit != 0 or width % unit != 0:
+        raise ValueError("image dimensions must be multiples of patch_size * spatial_merge_size")
+    rgb = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width, 3)
+    mean = np.asarray(image_mean, dtype=np.float32)
+    std = np.asarray(image_std, dtype=np.float32)
+    norm = (rgb.astype(np.float32) * np.float32(rescale_factor) - mean) / std
+    frames = np.broadcast_to(norm.transpose(2, 0, 1)[None], (temporal_patch_size, 3, height, width))
+    gh, gw = height // patch_size, width // patch_size
+    blocks = frames.reshape(
+        1, temporal_patch_size, 3,
+        gh // spatial_merge_size, spatial_merge_size, patch_size,
+        gw // spatial_merge_size, spatial_merge_size, patch_size,
+    )
+    ordered = blocks.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
+    patches = np.ascontiguousarray(
+        ordered.reshape(gh * gw, 3 * temporal_patch_size * patch_size * patch_size),
+        dtype=np.float32,
+    )
+    return patches, (1, gh, gw)
+
+
 class Shards:
     """Read individual tensors or bounded slices. No persistent shard mappings."""
 
@@ -59,12 +214,91 @@ class Shards:
         self.files = _metadata(self.root, "model.safetensors.index.json")["weight_map"]
         if not isinstance(self.files, dict) or not self.files:
             raise ValueError("empty snapshot index")
+        self._headers: dict[str, tuple[int, dict[str, Any]]] = {}
 
     def _open(self, name):
         from safetensors import safe_open
 
         path = _local(self.root, self.files[name])
         return safe_open(path, framework="pt", device="cpu")
+
+    def _header(self, filename: str) -> tuple[int, dict[str, Any]]:
+        if filename not in self._headers:
+            path = _local(self.root, filename)
+            self._headers[filename] = _read_safetensors_header(path)
+        return self._headers[filename]
+
+    def has_prefix(self, prefix: str) -> bool:
+        return any(name.startswith(prefix) for name in self.files)
+
+    def names_with_prefix(self, prefix: str) -> list[str]:
+        return sorted(name for name in self.files if name.startswith(prefix))
+
+    def tensor_meta(self, name: str) -> tuple[str, tuple[int, ...], int]:
+        filename = self.files[name]
+        _, header = self._header(filename)
+        entry = header[name]
+        dtype_str = entry["dtype"]
+        shape = tuple(int(dim) for dim in entry["shape"])
+        start, stop = entry["data_offsets"]
+        nbytes = int(stop) - int(start)
+        if nbytes <= 0:
+            raise ValueError(f"invalid tensor byte range for {name}")
+        return dtype_str, shape, nbytes
+
+    def tensor_bytes(self, name: str, *, float_bytes: int | None = None) -> int:
+        dtype_str, shape, nbytes = self.tensor_meta(name)
+        if float_bytes is not None and dtype_str in _FLOAT_DTYPES:
+            return math.prod(shape) * float_bytes
+        if dtype_str not in _DTYPE_BYTES:
+            return nbytes
+        return math.prod(shape) * _DTYPE_BYTES[dtype_str]
+
+    def shard_digests(self) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for filename in sorted(set(self.files.values())):
+            result[filename] = file_sha(_local(self.root, filename))
+        return result
+
+    def tower_digest(self, prefix: str = _VISION, owner: str | None = "vision_k6.safetensors") -> str | None:
+        """Compute canonical vision tower digest matching C++ kld_bundle.h TowerDigest."""
+        tensors: dict[str, tuple[Path, str, str, int, int]] = {}
+        owned = owner is not None and (self.root / owner).exists()
+        if owned:
+            files = [owner]
+        else:
+            files = sorted({self.files[name] for name in self.files if name.startswith(prefix)})
+        for filename in files:
+            path = _local(self.root, filename)
+            data_offset, header = _read_safetensors_header(path)
+            for name, entry in header.items():
+                if name == "__metadata__" or not name.startswith(prefix):
+                    continue
+                if name in tensors:
+                    raise ValueError(f"duplicate vision tensor {name}")
+                offsets = entry["data_offsets"]
+                start, stop = int(offsets[0]), int(offsets[1])
+                if start < 0 or stop <= start:
+                    raise ValueError(f"invalid vision tensor offsets for {name}")
+                shape_json = json.dumps(entry["shape"], separators=(",", ":"))
+                tensors[name] = (path, str(entry["dtype"]), shape_json, data_offset + start, stop - start)
+        if not tensors:
+            return None
+        digest_obj = hashlib.sha256()
+        for name in sorted(tensors):
+            path, dtype_str, shape_json, offset, size = tensors[name]
+            for part in (name, dtype_str, shape_json):
+                digest_obj.update(part.encode("utf-8") + b"\x00")
+            with path.open("rb") as source:
+                source.seek(offset)
+                left = size
+                while left:
+                    chunk = source.read(min(left, 1 << 20))
+                    if not chunk:
+                        raise ValueError("short vision tensor read")
+                    digest_obj.update(chunk)
+                    left -= len(chunk)
+        return digest_obj.hexdigest()
 
     def shape(self, name):
         with self._open(name) as source:
@@ -97,11 +331,11 @@ def route_scores(gate, args, output):
 
 
 class Qwen4:
-    """Use the upstream causal decoder, rotary, PLE hash/convolution and final mixer.
+    """Use the upstream causal decoder, vision blocks, rotary, PLE and final mixer.
 
-    The only PLE substitution is the backing embedding lookup. The optional
-    image_encoder(span, dtype) must run an independent pinned tower and return
-    one [span length, hidden_size] tensor. Missing vision support fails closed.
+    The only PLE substitution is the backing embedding lookup. When vision weights
+    and vision_config are present, image spans run through the upstream vision
+    tower in the active precision arm; missing vision support fails closed.
     """
 
     full_sequence = True
@@ -117,16 +351,38 @@ class Qwen4:
         model = Qwen4MoeConfig(**config)
         if options.pop("image_token_id", model.image_token_id) != model.image_token_id:
             raise ValueError("image token differs from the snapshot")
+        if "vision_config" not in options:
+            has_vision = (
+                not config.get("language_model_only", False)
+                and getattr(model, "vision_config", None) is not None
+                and store.has_prefix(_VISION)
+            )
+            options["vision_config"] = model.vision_config if has_vision else None
+        if options.get("vision_config") is not None and "processor_config" not in options:
+            options["processor_config"] = vision_processor_config(store.root, options["vision_config"])
         return cls(model.text_config, store, image_token_id=model.image_token_id, **options)
 
     def __init__(self, config, store: Shards, *, upstream=None, device="cpu",
-                 head_tile=4096, image_encoder=None, image_token_id=None, route_scores=route_scores):
+                 head_tile=4096, image_encoder=None, image_token_id=None,
+                 vision_config=None, processor_config=None, route_scores=route_scores):
         import torch
         if upstream is None:
             from transformers.models.qwen4_moe import modeling_qwen4_moe as upstream
         self.torch, self.upstream, self.store = torch, upstream, store
         self.device = torch.device(device)
         self.image_encoder = image_encoder
+        self.vision_cfg = copy(vision_config) if vision_config is not None else None
+        if self.vision_cfg is not None:
+            self.vision_cfg._attn_implementation = "eager"
+        self.processor_cfg = (
+            dict(processor_config)
+            if processor_config is not None
+            else (
+                vision_processor_config(store.root, self.vision_cfg)
+                if self.vision_cfg is not None
+                else None
+            )
+        )
         self.route_scores = route_scores
         self.cfg = copy(config)
         self.cfg._attn_implementation = "eager"
@@ -145,6 +401,142 @@ class Qwen4:
         for name in (_TEXT + "embed_tokens.weight", _HEAD):
             if store.shape(name) != (self.vocab_size, config.hidden_size):
                 raise ValueError("wrong Qwen4 vocabulary or embedding width")
+
+    def layer_bytes(self, index: int, *, arm: str = "native") -> int:
+        if arm not in ("native", "fp32"):
+            raise ValueError("invalid precision arm")
+        float_bytes = 2 if arm == "native" else 4
+        prefix = f"{_TEXT}layers.{index}."
+        return sum(self.store.tensor_bytes(name, float_bytes=float_bytes)
+                   for name in self.store.names_with_prefix(prefix))
+
+    def vision_bytes(self, *, arm: str = "native") -> int:
+        if arm not in ("native", "fp32"):
+            raise ValueError("invalid precision arm")
+        float_bytes = 2 if arm == "native" else 4
+        return sum(self.store.tensor_bytes(name, float_bytes=float_bytes)
+                   for name in self.store.names_with_prefix(_VISION))
+
+    def memory_budget(
+        self,
+        cases,
+        *,
+        arm: str = "native",
+        host_limit_bytes: int = DEFAULT_HOST_LIMIT_BYTES,
+        resident_limit_bytes: int | None = None,
+        max_block_size: int = 1024,
+    ) -> MemoryBudget:
+        """Report exact measured layer, vision, indexer, head, and residual spool budgets."""
+        if arm not in ("native", "fp32"):
+            raise ValueError("invalid precision arm")
+        cases = tuple(cases)
+        if not cases:
+            raise ValueError("empty case queue")
+        total_snapshot = sum(self.store.tensor_bytes(name) for name in self.store.files)
+        layer_sizes = [(self.layer_bytes(idx, arm=arm), idx) for idx in self.visits]
+        peak_layer_bytes, peak_layer_index = max(layer_sizes, key=lambda pair: (pair[0], -pair[1]))
+        vis_bytes = self.vision_bytes(arm=arm) if self.vision_cfg is not None else 0
+        head_rows = min(self.vocab_size, self.head_tile)
+        head_bytes = head_rows * self.cfg.hidden_size * 4  # Head projects in FP32 in both arms.
+        max_seq = max(len(c.ids) - 1 for c in cases)
+        compress = max(1, int(getattr(self.cfg, "indexer_compress_ratio", 4)))
+        index_heads = int(getattr(self.cfg, "indexer_n_heads", 4))
+        index_queries = min(max_seq, 1024)
+        index_groups = (max_seq + compress - 1) // compress
+        index_block = index_heads * index_queries * index_groups * 4
+        spool = estimate_spool_budget(
+            cases,
+            self.width,
+            peak_layer_bytes=max(peak_layer_bytes, vis_bytes),
+            host_limit_bytes=host_limit_bytes,
+            resident_limit_bytes=resident_limit_bytes,
+            max_block_size=max_block_size,
+        )
+        return MemoryBudget(
+            arm=arm,
+            device=str(self.device),
+            total_snapshot_bytes=total_snapshot,
+            peak_layer_bytes=peak_layer_bytes,
+            peak_layer_index=peak_layer_index,
+            vision_tower_bytes=vis_bytes,
+            head_tile_bytes=head_bytes,
+            index_block_bytes=index_block,
+            spool=spool,
+        )
+
+    def fingerprint(self, arm: str, *, shard_digests: dict[str, str] | None = None) -> str:
+        """Bind resumable checkpoints to exact weights, precision arm, device, and config."""
+        if arm not in ("native", "fp32"):
+            raise ValueError("invalid precision arm")
+        shards = dict(shard_digests) if shard_digests is not None else self.store.shard_digests()
+        payload = dict(
+            schema=1,
+            arm=arm,
+            device=self.device.type,
+            head_tile=self.head_tile,
+            image_token_id=self.image_token_id,
+            width=self.width,
+            vocab_size=self.vocab_size,
+            visits=list(self.visits),
+            has_vision=self.vision_cfg is not None,
+            weight_map=self.store.files,
+            shards=shards,
+        )
+        return sha(canonical(payload))
+
+    def capture(
+        self,
+        cases,
+        *,
+        arm: str = "native",
+        checkpoint_dir: Path | None = None,
+        host_limit_bytes: int = DEFAULT_HOST_LIMIT_BYTES,
+        block_size: int | None = None,
+        scratch: Path | None = None,
+        shard_digests: dict[str, str] | None = None,
+        on_progress=None,
+    ):
+        """Run layer-outer capture with measured spool budgets and optional SHA-256 checkpoints."""
+        cases = tuple(cases)
+        budget = self.memory_budget(cases, arm=arm, host_limit_bytes=host_limit_bytes)
+        chosen_block = block_size if block_size is not None else min(MAX_QUERIES, budget.spool.recommended_block_size)
+        return stream_capture(
+            self,
+            cases,
+            arm=arm,
+            block_size=chosen_block,
+            max_block_size=max(MAX_QUERIES, chosen_block),
+            memory_bytes=max(1, budget.spool.resident_limit_bytes),
+            scratch=scratch,
+            checkpoint_dir=checkpoint_dir,
+            model_fingerprint=self.fingerprint(arm, shard_digests=shard_digests),
+            on_progress=on_progress,
+        )
+
+    def precision_pair(
+        self,
+        cases,
+        *,
+        checkpoint_dir: Path | None = None,
+        host_limit_bytes: int = DEFAULT_HOST_LIMIT_BYTES,
+        block_size: int | None = None,
+        scratch: Path | None = None,
+        on_progress=None,
+    ):
+        """Run native, bit-identical native repeat, and promoted FP32 with optional resume."""
+        cases = tuple(cases)
+        budget = self.memory_budget(cases, arm="fp32", host_limit_bytes=host_limit_bytes)
+        chosen_block = block_size if block_size is not None else min(MAX_QUERIES, budget.spool.recommended_block_size)
+        return stream_pair(
+            self,
+            cases,
+            block_size=chosen_block,
+            max_block_size=max(MAX_QUERIES, chosen_block),
+            memory_bytes=max(1, budget.spool.resident_limit_bytes),
+            scratch=scratch,
+            checkpoint_dir=checkpoint_dir,
+            on_progress=on_progress,
+        )
 
     @contextmanager
     def execution(self, arm):
@@ -185,16 +577,61 @@ class Qwen4:
             raise ValueError("uninitialized upstream buffer")
         return module.eval()
 
+    def _load_vision_model(self):
+        torch = self.torch
+        with torch.device("meta"):
+            vision = self.upstream.Qwen4MoeVisionModel(self.vision_cfg)
+        vision.rotary_emb = self.upstream.Qwen4MoeVisionRotaryEmbedding(self.vision_cfg).to(self.device).eval()
+        return self._load(vision, _VISION)
+
+    def _encode_vision_images(self, images):
+        torch = self.torch
+        proc = self.processor_cfg
+        patch = int(self.vision_cfg.patch_size)
+        merge = int(self.vision_cfg.spatial_merge_size)
+        temporal = int(self.vision_cfg.temporal_patch_size)
+        vision = self._load_vision_model()
+        encoded = []
+        try:
+            for image in images:
+                patches_np, grid = patchify_rgb(
+                    image.pixels,
+                    patch_size=patch,
+                    spatial_merge_size=merge,
+                    temporal_patch_size=temporal,
+                    rescale_factor=proc["rescale_factor"],
+                    image_mean=proc["image_mean"],
+                    image_std=proc["image_std"],
+                )
+                expected_tokens = (grid[1] // merge) * (grid[2] // merge)
+                if expected_tokens != image.stop - image.start:
+                    raise ValueError("image expansion does not match the input span")
+                patches = torch.tensor(patches_np, device=self.device, dtype=self.dtype)
+                grid_thw = torch.tensor([list(grid)], device=self.device, dtype=torch.long)
+                out = vision(patches, grid_thw)
+                pooled = out.pooler_output
+                if pooled.shape != (expected_tokens, self.cfg.hidden_size) or pooled.dtype != self.dtype:
+                    raise ValueError("vision tower output shape or precision differs")
+                encoded.append((image, pooled))
+        finally:
+            del vision
+        return encoded
+
     def embedding(self, images):
         torch = self.torch
-        if images and self.image_encoder is None:
+        if images and self.image_encoder is None and self.vision_cfg is None:
             raise ValueError("missing pinned image encoder")
-        encoded = []
-        for image in images:
-            patches = self.image_encoder(image, self.dtype)
-            if patches.shape != (image.stop - image.start, self.cfg.hidden_size) or patches.dtype != self.dtype:
-                raise ValueError("image expansion does not match the input span")
-            encoded.append((image, patches.to(self.device)))
+        if not images:
+            encoded = []
+        elif self.image_encoder is not None:
+            encoded = []
+            for image in images:
+                patches = self.image_encoder(image, self.dtype)
+                if patches.shape != (image.stop - image.start, self.cfg.hidden_size) or patches.dtype != self.dtype:
+                    raise ValueError("image expansion does not match the input span")
+                encoded.append((image, patches.to(self.device)))
+        else:
+            encoded = self._encode_vision_images(images)
 
         def embed(block):
             ids, inverse = torch.unique(torch.tensor(block.ids), return_inverse=True)
@@ -317,3 +754,19 @@ class Qwen4:
             result = torch.stack([torch.mv(weight, row) for row in mixed])
             logits[:, tile] = result.cpu().numpy()
         return logits
+
+
+__all__ = [
+    "MemoryBudget",
+    "Qwen4",
+    "Qwen4Encoder",
+    "Shards",
+    "TiktokenQwen4Tokenizer",
+    "build_behavior_prompts",
+    "load_pinned_encoding_module",
+    "mrope_axes",
+    "patchify_rgb",
+    "route_scores",
+    "tiktoken_vocabulary_sha256",
+    "vision_processor_config",
+]
