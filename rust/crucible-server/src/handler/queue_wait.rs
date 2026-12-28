@@ -21,7 +21,11 @@ fn queue_s_to_ms(value: &Value) -> Option<u64> {
     if seconds < 0.0 {
         return Some(0);
     }
-    Some((seconds * 1000.0).round() as u64)
+    let ms = (seconds * 1000.0).round();
+    if !ms.is_finite() || ms >= 18_446_744_073_709_551_616.0 {
+        return None;
+    }
+    Some(ms as u64)
 }
 
 /// The largest valid queue wait of a multi-choice reply.
@@ -57,11 +61,14 @@ mod tests {
         assert_eq!(queue_wait_ms(&turn(Some(f64::NAN)), &event), None);
         assert_eq!(queue_wait_ms(&turn(Some(f64::INFINITY)), &event), None);
         assert_eq!(queue_wait_ms(&turn(None), &event), None);
+        assert_eq!(queue_wait_ms(&turn(Some(f64::MAX)), &event), None);
+        assert_eq!(queue_wait_ms(&turn(Some(1.0e17)), &event), None);
     }
 
     #[test]
     fn multi_choice_queue_wait_takes_max_valid() {
         assert_eq!(max_queue_wait_ms([Some(100), None, Some(250)]), Some(250));
+        assert_eq!(max_queue_wait_ms([Some(250), None, Some(100)]), Some(250));
         assert_eq!(max_queue_wait_ms([None, None]), None);
         assert_eq!(max_queue_wait_ms(std::iter::empty()), None);
     }

@@ -1072,10 +1072,10 @@ impl CompletionResponse {
                 choice.insert("logprobs".into(), scoring_field(&self.request, first, &scores)?);
             }
             choice.extend(self.own_fields());
-            let queue_wait = wire.jobs.first().and_then(|job| match job.turn() {
+            let queue_wait = match wire.first_turn() {
                 Value::Dict(turn) => crate::handler::queue_wait::queue_wait_ms(&turn, event),
                 _ => None,
-            });
+            };
             if let Some(place) = &mut self.place {
                 place.end = Some(ChoiceEnd { choice: Value::Dict(choice), usage, queue_wait_ms: queue_wait });
                 return Ok(());
