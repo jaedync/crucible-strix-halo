@@ -1,7 +1,15 @@
 #pragma once
 
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <memory>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
 
 #include "../../exl3/host_exl3.h"
 #include "schema.h"
@@ -69,36 +77,157 @@ inline EngramRow DecodeK4(const uint16_t* words, const EngramRow& bias) {
   return row;
 }
 
+inline uint64_t CheckedEngramRowOffset(uint64_t row, int width) {
+  Require(width > 0, "Engram row width");
+  const uint64_t row_bytes = uint64_t(width) * 2ULL;
+  Require(row <= std::numeric_limits<uint64_t>::max() / row_bytes, "Engram row offset");
+  return row * row_bytes;
+}
+
 inline EngramRow ReadRow(st::Checkpoint& file, const std::string& name, uint64_t row,
                          bool packed, const EngramRow& bias) {
   const auto& info = file.Info(name);
   const int width = packed ? kPackedWords : kChannels;
+  const uint64_t byte_offset = CheckedEngramRowOffset(row, width);
   Require(info.dtype == (packed ? "I16" : "BF16") && info.shape.size() == 2 && info.shape[1] == width &&
-          row < uint64_t(info.shape[0]), name);
+          info.shape[0] > 0 && row < uint64_t(info.shape[0]), name);
   std::array<uint16_t, kChannels> words;
-  file.ReadRange(name, row * width * 2, words.data(), width * 2);
+  file.ReadRange(name, byte_offset, words.data(), size_t(width) * 2);
   if (packed) return DecodeK4(words.data(), bias);
   EngramRow values;
   std::transform(words.begin(), words.end(), values.begin(), exl3_host::Bf16BitsToF32);
   return values;
 }
 
-inline void CheckTableMetadata(const std::filesystem::path& path, const Hy4FlashConfig& cfg) {
-  std::ifstream file(path, std::ios::binary);
+namespace engram_detail {
+
+struct ScopedFd {
+  int fd = -1;
   uint64_t size = 0;
-  Require(bool(file.read(reinterpret_cast<char*>(&size), 8)) && size <= (1 << 20), "Engram header");
-  std::string json(size, char{});
-  Require(bool(file.read(json.data(), std::streamsize(size))), "Engram header");
-  const config::Fields header(json);
+
+  ScopedFd() = default;
+  explicit ScopedFd(const std::filesystem::path& path) {
+    // Omit O_NOFOLLOW so Hugging Face snapshot symlinks to ../../blobs/<sha256> remain valid.
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+      throw std::runtime_error("Hy4.1: cannot open " + path.filename().string() + ": " + std::strerror(errno));
+    }
+    struct stat sb{};
+    if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 8) {
+      ::close(fd);
+      fd = -1;
+      throw std::runtime_error("Hy4.1: invalid Engram regular file: " + path.filename().string());
+    }
+    size = uint64_t(sb.st_size);
+  }
+  ~ScopedFd() {
+    if (fd >= 0) ::close(fd);
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  ScopedFd(ScopedFd&& o) noexcept : fd(o.fd), size(o.size) {
+    o.fd = -1;
+    o.size = 0;
+  }
+  ScopedFd& operator=(ScopedFd&& o) noexcept {
+    if (this != &o) {
+      if (fd >= 0) ::close(fd);
+      fd = o.fd;
+      size = o.size;
+      o.fd = -1;
+      o.size = 0;
+    }
+    return *this;
+  }
+};
+
+inline void PreadExact(int fd, uint64_t offset, void* dst, size_t bytes, const char* what = "Engram data") {
+  auto* out = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < bytes) {
+    const uint64_t pos = offset + uint64_t(done);
+    Require(pos <= uint64_t(std::numeric_limits<off_t>::max()), what);
+    const ssize_t got = ::pread(fd, out + done, bytes - done, off_t(pos));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error(std::string("Hy4.1: ") + what + " read failed: " + std::strerror(errno));
+    }
+    if (got == 0) throw std::runtime_error(std::string("Hy4.1: unexpected EOF in ") + what);
+    done += size_t(got);
+  }
+}
+
+inline std::string ReadHeaderJson(const ScopedFd& f, uint64_t max_header) {
+  uint8_t len8[8];
+  PreadExact(f.fd, 0, len8, sizeof(len8), "Engram header");
+  uint64_t size = 0;
+  for (int i = 7; i >= 0; --i) size = (size << 8) | len8[i];
+  Require(size > 0 && size <= max_header && size <= f.size - 8, "Engram header");
+  std::string json(size_t(size), '\0');
+  PreadExact(f.fd, 8, json.data(), size_t(size), "Engram header");
+  return json;
+}
+
+class ShardFile {
+ public:
+  ShardFile(const std::filesystem::path& path, uint64_t max_header)
+      : fd_(path), json_(ReadHeaderJson(fd_, max_header)), data_begin_(8 + json_.size()), fields_(json_) {}
+  ShardFile(const ShardFile&) = delete;
+  ShardFile& operator=(const ShardFile&) = delete;
+
+  int Fd() const noexcept { return fd_.fd; }
+  const config::Fields& Fields() const noexcept { return fields_; }
+  bool Has(const std::string& name) const { return fields_.Has(name); }
+
+  uint64_t Bind(const std::string& name, const char* dtype, const std::vector<int64_t>& shape, uint64_t bytes) {
+    const config::Fields tensor(fields_.Get(name));
+    tensor.Text("dtype", dtype);
+    tensor.List("shape", shape);
+    const auto offsets = tensor.Reader("data_offsets").IntArray();
+    Require(offsets.size() == 2 && offsets[0] >= 0 && offsets[1] >= offsets[0] &&
+            uint64_t(offsets[1]) <= fd_.size - data_begin_ &&
+            uint64_t(offsets[1] - offsets[0]) == bytes, name);
+    const uint64_t b = uint64_t(offsets[0]);
+    const uint64_t e = uint64_t(offsets[1]);
+    for (const auto& [rb, re] : ranges_) {
+      Require(e <= rb || re <= b, "overlapping Engram tensors");
+    }
+    ranges_.emplace_back(b, e);
+    return data_begin_ + b;
+  }
+
+  void Read(const std::string& name, const char* dtype, const std::vector<int64_t>& shape, void* dst, size_t bytes) {
+    const uint64_t offset = Bind(name, dtype, shape, uint64_t(bytes));
+    PreadExact(fd_.fd, offset, dst, bytes, "Engram tensor");
+  }
+
+ private:
+  ScopedFd fd_;
+  std::string json_;
+  uint64_t data_begin_ = 0;
+  config::Fields fields_;  // Views into json_; ShardFile is non-movable.
+  std::vector<std::pair<uint64_t, uint64_t>> ranges_;
+};
+
+}  // namespace engram_detail
+
+inline void CheckTableMetadataFields(const config::Fields& header, const Hy4FlashConfig& cfg) {
   const config::Fields metadata(header.Get("__metadata__"));
   metadata.Text("format", "exl3_ngram_trellis");
   metadata.Text("version", "1");
   metadata.Text("K", "4");
   metadata.Text("codebook", "mul1");
-  metadata.Text("row_dim", "96");
+  metadata.Text("row_dim", std::to_string(kChannels));
   int64_t total = 0;
   for (size_t slot = 0; slot < kEngramLayers.size(); ++slot) total += cfg.Rows(slot);
   metadata.Text("rows", std::to_string(total));
+}
+
+inline void CheckTableMetadata(const std::filesystem::path& path, const Hy4FlashConfig& cfg) {
+  const engram_detail::ScopedFd f(path);
+  const std::string json = engram_detail::ReadHeaderJson(f, 1u << 20);
+  const config::Fields header(json);
+  CheckTableMetadataFields(header, cfg);
 }
 
 class EngramTable {
@@ -106,13 +235,16 @@ class EngramTable {
   // Only four official shards are needed. Header mappings stay on the host.
   EngramTable(st::Checkpoint& backbone, const Hy4FlashConfig& cfg, const std::filesystem::path& root,
               const std::filesystem::path& bf16_dir = {})
-      : packed_(bf16_dir.empty()), files_((packed_ ? root : bf16_dir).string(), st::Checkpoint::Unindexed{}) {
+      : packed_(bf16_dir.empty()) {
     if (packed_) {
-      CheckTableMetadata(root / "ngram_embedding.safetensors", cfg);
-      files_.AddFile("ngram_embedding.safetensors");
+      auto shard = std::make_unique<engram_detail::ShardFile>(root / "ngram_embedding.safetensors", 1u << 20);
+      CheckTableMetadataFields(shard->Fields(), cfg);
+      shards_.push_back(std::move(shard));
     } else {
-      for (auto shard : {"00102", "00072", "00040", "00001"})
-        files_.AddFile(std::string("model-") + shard + "-of-00132.safetensors");
+      for (auto shard : {"00102", "00072", "00040", "00001"}) {
+        shards_.push_back(std::make_unique<engram_detail::ShardFile>(
+            bf16_dir / (std::string("model-") + shard + "-of-00132.safetensors"), 64u << 20));
+      }
     }
     for (size_t i = 0; i < layers_.size(); ++i) {
       const auto layer = "model.layers." + std::to_string(kEngramLayers[i]) + ".engram_layer.";
@@ -120,20 +252,37 @@ class EngramTable {
       auto& data = layers_[i];
       data.name = key + (packed_ ? "trellis" : "weight");
       const int width = packed_ ? kPackedWords : kChannels;
-      files_.Require(data.name, {packed_ ? "I16" : "BF16"}, {cfg.Rows(i), width});
+      const int64_t row_count = cfg.Rows(i);
+      Require(row_count > 0, data.name);
+      const uint64_t total_bytes = CheckedEngramRowOffset(uint64_t(row_count), width);
+      engram_detail::ShardFile& shard = FindShard(data.name);
+      data.fd = shard.Fd();
+      data.rows = uint64_t(row_count);
+      data.offset = shard.Bind(data.name, packed_ ? "I16" : "BF16", {row_count, width}, total_bytes);
       backbone.Require(layer + "lookup_table", {"I32"}, {kVocab});
       std::vector<int32_t> map(kVocab);
       backbone.ReadBytes(layer + "lookup_table", map.data(), map.size() * sizeof(int32_t));
       data.hash = MakeHash(cfg, i, std::move(map));
-      if (packed_) CheckAux(key, data);
+      if (packed_) CheckAux(shard, key, data);
     }
   }
 
   EngramRows Lookup(size_t slot, const TokenWindow& window) {
     const auto& data = layers_.at(slot);
     const auto ids = data.hash.Rows(window);
+    const int width = packed_ ? kPackedWords : kChannels;
     EngramRows rows;
-    for (int h = 0; h < kEngramHeads; ++h) rows[h] = ReadRow(files_, data.name, ids[h], packed_, data.bias[h]);
+    for (int h = 0; h < kEngramHeads; ++h) {
+      Require(ids[h] < data.rows, data.name);
+      const uint64_t row_off = CheckedEngramRowOffset(ids[h], width);
+      std::array<uint16_t, kChannels> words;
+      engram_detail::PreadExact(data.fd, data.offset + row_off, words.data(), size_t(width) * 2, "Engram row");
+      if (packed_) {
+        rows[h] = DecodeK4(words.data(), data.bias[h]);
+      } else {
+        std::transform(words.begin(), words.end(), rows[h].begin(), exl3_host::Bf16BitsToF32);
+      }
+    }
     return rows;
   }
 
@@ -141,23 +290,36 @@ class EngramTable {
   struct Layer {
     EngramHash hash;
     std::string name;
+    int fd = -1;
+    uint64_t offset = 0;
+    uint64_t rows = 0;
     EngramRows bias{};
   };
 
-  void CheckAux(const std::string& key, Layer& data) {
+  engram_detail::ShardFile& FindShard(const std::string& name) {
+    engram_detail::ShardFile* found = nullptr;
+    for (const auto& shard : shards_) {
+      if (shard->Has(name)) {
+        Require(found == nullptr, "duplicate " + name);
+        found = shard.get();
+      }
+    }
+    Require(found != nullptr, name);
+    return *found;
+  }
+
+  void CheckAux(engram_detail::ShardFile& shard, const std::string& key, Layer& data) {
     Moduli sizes, offsets;
     Multipliers multipliers;
     std::array<uint16_t, kEngramHeads * kChannels> bias;
     const auto read = [&](const std::string& suffix, auto& values) {
-      files_.Require(key + suffix, {"I64"}, {int64_t(values.size())});
-      files_.ReadBytes(key + suffix, values.data(), sizeof(values));
+      shard.Read(key + suffix, "I64", {int64_t(values.size())}, values.data(), sizeof(values));
     };
     read("head_vocab_sizes", sizes);
     read("head_offsets", offsets);
     read("layer_multipliers", multipliers);
     Require(sizes == data.hash.primes && multipliers == data.hash.multipliers, key + "hash parameters");
-    files_.Require(key + "head_bias", {"F16"}, {kEngramHeads, kChannels});
-    files_.ReadBytes(key + "head_bias", bias.data(), sizeof(bias));
+    shard.Read(key + "head_bias", "F16", {kEngramHeads, kChannels}, bias.data(), sizeof(bias));
     int64_t base = 0;
     for (int h = 0; h < kEngramHeads; ++h) {
       Require(offsets[h] == base, key + "head_offsets");
@@ -168,7 +330,7 @@ class EngramTable {
   }
 
   bool packed_;
-  st::Checkpoint files_;
+  std::vector<std::unique_ptr<engram_detail::ShardFile>> shards_;
   std::array<Layer, 4> layers_;
 };
 

@@ -160,12 +160,25 @@ class Hy4GpuModel {
   }
 
   void StageImage(std::span<const float> saved, int first_row, int count) {
-    const auto& region = state_.workspace.layout.vision_embeddings;
-    const size_t bytes = size_t(count) * region.stride_bytes, offset = size_t(first_row) * region.stride_bytes;
-    if (first_row < 0 || count < 1 || bytes > region.bytes || (saved.empty() && first_row != 0) ||
-        (!saved.empty() && offset + bytes > saved.size_bytes())) throw std::logic_error("Hy4.1: invalid image slice");
-    if (!saved.empty()) state_.Upload(state_.Ptr(region), saved.data() + offset / sizeof(float), bytes);
-    std::vector<int> indices(count);
+    const auto& layout = state_.workspace.layout;
+    const auto& region = layout.vision_embeddings;
+    if (first_row < 0 || count < 1 || count > layout.rows || !weights_.vision || !region.stride_bytes ||
+        (region.stride_bytes % sizeof(float)) != 0 || (saved.empty() && first_row != 0) ||
+        size_t(count) > region.bytes / region.stride_bytes) {
+      throw std::logic_error("Hy4.1: invalid image slice");
+    }
+    const size_t bytes = size_t(count) * region.stride_bytes;
+    if (!saved.empty()) {
+      if (size_t(first_row) > saved.size_bytes() / region.stride_bytes) {
+        throw std::logic_error("Hy4.1: invalid image slice");
+      }
+      const size_t offset = size_t(first_row) * region.stride_bytes;
+      if (bytes > saved.size_bytes() - offset) {
+        throw std::logic_error("Hy4.1: invalid image slice");
+      }
+      state_.Upload(state_.Ptr(region), saved.data() + offset / sizeof(float), bytes);
+    }
+    std::vector<int> indices(size_t(count));
     std::iota(indices.begin(), indices.end(), 0);
     state_.Upload(state_.image_rows, indices.data(), indices.size() * sizeof(int));
   }

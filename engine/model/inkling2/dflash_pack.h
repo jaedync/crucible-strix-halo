@@ -6,12 +6,16 @@
 #include "dflash_geometry.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
-#include <fstream>
+#include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -86,7 +90,7 @@ inline DFlashSafetensorsHeader ParseDFlashSafetensorsHeader(const std::string& j
   h.data_begin = 8 + header_len;
   if (h.data_begin > file_bytes) throw std::runtime_error("inkling2 dflash: header runs past end of " + origin);
   const uint64_t data_bytes = file_bytes - h.data_begin;
-  st::Scanner s(json, origin);
+  st::Scanner s(json, origin, /*recover=*/true);
   s.Expect('{');
   while (!s.Peek('}')) {
     const std::string name = s.Str();
@@ -117,8 +121,11 @@ inline DFlashSafetensorsHeader ParseDFlashSafetensorsHeader(const std::string& j
     }
     if (uint64_t(off[1]) > data_bytes) throw std::runtime_error("inkling2 dflash: tensor past end of file " + name);
     const size_t bpe = st::DtypeBytes(ti.dtype);
+    if (bpe == 0) {
+      throw std::runtime_error("inkling2 dflash: unsupported dtype " + ti.dtype + " on " + name);
+    }
     const uint64_t elems = DFlashElems(ti.shape);
-    if (bpe > 0 && elems > std::numeric_limits<uint64_t>::max() / uint64_t(bpe)) {
+    if (elems > std::numeric_limits<uint64_t>::max() / uint64_t(bpe)) {
       throw std::runtime_error("inkling2 dflash: tensor byte size overflow on " + name);
     }
     if (elems * uint64_t(bpe) != uint64_t(off[1] - off[0])) {
@@ -142,24 +149,89 @@ inline DFlashSafetensorsHeader ParseDFlashSafetensorsHeader(const std::string& j
   return h;
 }
 
-inline DFlashSafetensorsHeader ReadDFlashSafetensorsHeader(const std::string& path) {
-  std::ifstream f(path, std::ios::binary | std::ios::ate);
-  if (!f) throw std::runtime_error("inkling2 dflash: cannot open " + path);
-  const std::streamoff pos = f.tellg();
-  if (pos < 8) throw std::runtime_error("inkling2 dflash: file too small or non-seekable " + path);
-  const uint64_t file_bytes = uint64_t(pos);
-  f.seekg(0);
-  uint8_t len8[8];
-  if (!f.read(reinterpret_cast<char*>(len8), sizeof(len8))) {
-    throw std::runtime_error("inkling2 dflash: short header length read " + path);
+namespace dflash_detail {
+
+struct ScopedFd {
+  int fd = -1;
+  uint64_t size = 0;
+
+  ScopedFd() = default;
+  explicit ScopedFd(const std::string& path) {
+    // Omit O_NOFOLLOW so Hugging Face snapshot symlinks to ../../blobs/<sha256> remain valid.
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+      throw std::runtime_error("inkling2 dflash: cannot open " + st::BaseName(path) + ": " + std::strerror(errno));
+    }
+    struct stat sb{};
+    if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 8) {
+      ::close(fd);
+      fd = -1;
+      throw std::runtime_error("inkling2 dflash: file too small or not a regular file: " + st::BaseName(path));
+    }
+    size = uint64_t(sb.st_size);
   }
+  ~ScopedFd() {
+    if (fd >= 0) ::close(fd);
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  ScopedFd(ScopedFd&& o) noexcept : fd(o.fd), size(o.size) {
+    o.fd = -1;
+    o.size = 0;
+  }
+  ScopedFd& operator=(ScopedFd&& o) noexcept {
+    if (this != &o) {
+      if (fd >= 0) ::close(fd);
+      fd = o.fd;
+      size = o.size;
+      o.fd = -1;
+      o.size = 0;
+    }
+    return *this;
+  }
+};
+
+inline void PreadExact(int fd, uint64_t offset, void* dst, size_t bytes, const std::string& what) {
+  auto* out = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < bytes) {
+    const uint64_t pos = offset + uint64_t(done);
+    if (pos > uint64_t(std::numeric_limits<off_t>::max())) {
+      throw std::runtime_error("inkling2 dflash: offset overflow on " + what);
+    }
+    const ssize_t got = ::pread(fd, out + done, bytes - done, off_t(pos));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error("inkling2 dflash: read failed on " + what + ": " + std::strerror(errno));
+    }
+    if (got == 0) {
+      throw std::runtime_error("inkling2 dflash: short read on " + what);
+    }
+    done += size_t(got);
+  }
+}
+
+}  // namespace dflash_detail
+
+inline DFlashSafetensorsHeader OpenAndReadDFlashHeader(const std::string& path, dflash_detail::ScopedFd& fd_out) {
+  dflash_detail::ScopedFd f(path);
+  uint8_t len8[8];
+  dflash_detail::PreadExact(f.fd, 0, len8, sizeof(len8), st::BaseName(path));
   uint64_t n = 0;
   for (int i = 7; i >= 0; --i) n = (n << 8) | len8[i];
-  if (n == 0 || n > (64ULL << 20) || n > file_bytes - 8) throw std::runtime_error("inkling2 dflash: bad header length");
+  if (n == 0 || n > (64ULL << 20) || n > f.size - 8) {
+    throw std::runtime_error("inkling2 dflash: bad header length");
+  }
   std::string json(size_t(n), '\0');
-  f.read(json.data(), std::streamsize(n));
-  if (!f) throw std::runtime_error("inkling2 dflash: short header read " + path);
-  return ParseDFlashSafetensorsHeader(json, n, file_bytes, path);
+  dflash_detail::PreadExact(f.fd, 8, json.data(), size_t(n), st::BaseName(path));
+  DFlashSafetensorsHeader h = ParseDFlashSafetensorsHeader(json, n, f.size, path);
+  fd_out = std::move(f);
+  return h;
+}
+
+inline DFlashSafetensorsHeader ReadDFlashSafetensorsHeader(const std::string& path) {
+  dflash_detail::ScopedFd fd;
+  return OpenAndReadDFlashHeader(path, fd);
 }
 
 // Exact set, BF16 dtype, and shape check. Returns the tensor count (81 for Inkling 2 Mini).
@@ -204,7 +276,8 @@ inline std::vector<std::vector<uint16_t>*> DFlashWeightSlots(Inkling2DFlashWeigh
 }
 
 inline Inkling2DFlashWeights LoadDFlashWeights(const std::string& path, const Inkling2DFlashGeometry& g) {
-  const DFlashSafetensorsHeader h = ReadDFlashSafetensorsHeader(path);
+  dflash_detail::ScopedFd fd;
+  const DFlashSafetensorsHeader h = OpenAndReadDFlashHeader(path, fd);
   ValidateDFlashHeader(h, g);
   Inkling2DFlashWeights w;
   w.geom = g;
@@ -212,14 +285,18 @@ inline Inkling2DFlashWeights LoadDFlashWeights(const std::string& path, const In
   const auto manifest = DFlashTensorManifest(g);
   const auto slots = DFlashWeightSlots(w);
   if (slots.size() != manifest.size()) throw std::logic_error("inkling2 dflash: slot table drift");
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("inkling2 dflash: cannot open " + path);
   for (size_t i = 0; i < manifest.size(); ++i) {
     const st::TensorInfo& ti = h.tensors.at(manifest[i].name);
-    slots[i]->resize(size_t(DFlashElems(ti.shape)));
-    f.seekg(std::streamoff(ti.begin));
-    f.read(reinterpret_cast<char*>(slots[i]->data()), std::streamsize(ti.end - ti.begin));
-    if (!f) throw std::runtime_error("inkling2 dflash: short read on " + manifest[i].name);
+    const uint64_t elems = DFlashElems(manifest[i].shape);
+    if (elems > std::numeric_limits<size_t>::max() / sizeof(uint16_t)) {
+      throw std::runtime_error("inkling2 dflash: tensor byte size overflow on " + manifest[i].name);
+    }
+    const size_t bytes = size_t(elems) * sizeof(uint16_t);
+    if (ti.end - ti.begin != bytes) {
+      throw std::runtime_error("inkling2 dflash: byte length mismatch on " + manifest[i].name);
+    }
+    slots[i]->resize(size_t(elems));
+    dflash_detail::PreadExact(fd.fd, ti.begin, slots[i]->data(), bytes, manifest[i].name);
   }
   return w;
 }
