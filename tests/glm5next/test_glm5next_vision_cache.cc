@@ -334,6 +334,7 @@ Glm5NextHostRunner MakeDeterministicHostRunner(const Glm5NextConfig& cfg) {
 struct RunResult {
   std::vector<int> tokens;
   std::vector<float> last_logits;
+  std::vector<size_t> cursors;
   uint64_t opened_cached = 0;
   uint64_t done_cached = 0;
   uint64_t images_encoded = 0;
@@ -373,6 +374,7 @@ RunResult RunSessionTurn(Glm5NextCachedHostSession& sess, uint64_t req_id, const
   int guard = 0;
   while ((!cursor || *cursor < req.ids.size()) && ++guard < 256) {
     ingest(sess.PrefillChunk(req_id, req.ids.size(), cursor));
+    out.cursors.push_back(cursor.value());
   }
   CHECK(cursor.has_value() && *cursor == req.ids.size());
   guard = 0;
@@ -716,6 +718,39 @@ void TestMultimodalSessionCases(bool slot_checkpoints) {
   std::printf("[PASS] TestMultimodalSessionCases (slot_checkpoints=%d)\n", slot_checkpoints ? 1 : 0);
 }
 
+void TestImagePrefillYields() {
+  ScopedDir tmp("yield");
+  const auto cfg = MakeTinyVisionConfig();
+  const auto runner = MakeDeterministicHostRunner(cfg);
+  const auto image = WriteImageFile(tmp.path, "wide.rgb", 6, 16, 32, 606);
+  OpenRequest req;
+  req.ids.assign(95, 7);
+  std::fill(req.ids.begin() + image.offset, req.ids.begin() + image.End(cfg.vision), cfg.geom.image_token_id);
+  req.max_tokens = 1;
+  req.cache_control = "bypass";
+  SessionConfig sc;
+  sc.slots = 1;
+  sc.cache_mib = 0;
+  Glm5NextCachedHostSession single(cfg, 1, 128, 128, false, sc, runner);
+  const auto expected = RunSessionTurn(single, 1, req, {image});
+  CHECK(expected.cursors == std::vector<size_t>{req.ids.size()});
+  for (const size_t rows : {3, 8, 11, 16, 32}) {
+    Glm5NextCachedHostSession sess(cfg, 1, 128, int(rows), false, sc, runner);
+    // Cancel with live image data, then reuse the same slot.
+    sess.OpenWithImages(1, req, {image});
+    std::optional<size_t> cursor;
+    CHECK(sess.PrefillChunk(1, req.ids.size(), cursor).empty());
+    CHECK(cursor == rows);
+    sess.Close(1);
+    const auto retry = RunSessionTurn(sess, 2, req, {image});
+    std::vector<size_t> positions;
+    for (size_t pos = rows; pos < req.ids.size(); pos += rows) positions.push_back(pos);
+    positions.push_back(req.ids.size());
+    CHECK(retry.cursors == positions && retry.images_encoded == 1);
+    AssertBitExact(retry, expected);
+  }
+}
+
 void TestBoundaryMidImageClamping() {
   ScopedDir tmp("boundary");
   const Glm5NextConfig cfg = MakeTinyVisionConfig();
@@ -907,7 +942,10 @@ void TestServeJsonProtocolAndSecurity() {
     }
   }
   CHECK(t1_open);
-  srv.Command(R"({"op":"prefill","request_id":1})");
+  for (const int pos : {8, 16, 18}) {
+    srv.Command(R"({"op":"prefill","request_id":1})");
+    CHECK(lines.back().find(R"("cursor":)" + std::to_string(pos)) != std::string::npos);
+  }
   CHECK(eng_ptr->last_session_->VisionImagesEncoded() == 1);
 
   // Turn 2: follow-up extending Turn 1 with imgA -> OPENED reports cached_tokens:16, DONE reports cached_tokens:16,
@@ -936,7 +974,10 @@ void TestServeJsonProtocolAndSecurity() {
   srv.Command(
       R"({"op":"open","request_id":3,"request":{"ids":[5,6,60,60,60,60,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22],"max_tokens":1,"stop_ids":[],"images":)" +
       make_img_json(imgB) + "}}");
-  srv.Command(R"({"op":"prefill","request_id":3})");
+  for (const int pos : {8, 16, 22}) {
+    srv.Command(R"({"op":"prefill","request_id":3})");
+    CHECK(lines.back().find(R"("cursor":)" + std::to_string(pos)) != std::string::npos);
+  }
   bool t3_open = false;
   for (size_t i = b3; i < lines.size(); ++i) {
     if (lines[i].find(R"("event":"opened")") != std::string::npos &&
@@ -1169,6 +1210,7 @@ void TestReviewRegressions() {
     const auto img1 = WriteImageFile(dir.path, "m3_1.rgb", 10, 16, 16, 802);
     OpenRequest req1;
     req1.ids = make_prompt({{2, 4}, {10, 4}}, 18);
+    req1.cache_prefix_tokens = 8;
     req1.max_tokens = 2;
     req1.default_stop = false;
     OpenRequest req2;
@@ -1179,6 +1221,9 @@ void TestReviewRegressions() {
     (void)sess.OpenWithImages(1, req1, std::vector<Glm5NextImageInput>{img0, img1});
     (void)sess.OpenWithImages(2, req2, {});
 
+    std::optional<size_t> first;
+    CHECK(sess.PrefillChunk(1, req1.ids.size(), first).empty());
+    CHECK(first == 8);
     // Tamper img1 in place after OpenWithImages verified it (same byte length, different pixels).
     {
       std::vector<uint8_t> bad(img1.Bytes(), 0xEEu);
@@ -1189,6 +1234,11 @@ void TestReviewRegressions() {
     const Events evs1 = sess.Prefill(1, {}, 0, nullptr);
     CHECK(evs1.size() == 1u && evs1[0].kind == CRUCIBLE_EVENT_ERROR && evs1[0].request_id == 1);
     CHECK(!sess.Poisoned());
+
+    // A failure after the yield must also discard the first pass's reserved cut.
+    const auto restored = WriteImageFile(dir.path, "retry.rgb", 10, 16, 16, 802);
+    const auto retry = RunSessionTurn(sess, 3, req1, {img0, restored});
+    CHECK(retry.opened_cached == 0 && retry.images_encoded == 2);
 
     // Request 2 on Slot 2 must still finish cleanly with exact cold-matched logits.
     std::optional<size_t> cursor;
@@ -1207,6 +1257,7 @@ void TestReviewRegressions() {
     cold_sc.cache_mib = 0;
     cold_sc.slot_checkpoints = false;
     Glm5NextCachedHostSession cold(cfg, 1, 64, 8, false, cold_sc, runner);
+    AssertBitExact(retry, RunSessionTurn(cold, 3, req1, {img0, restored}));
     const auto ref2 = RunSessionTurn(cold, 1, req2, {});
     CHECK(logits2.size() == ref2.last_logits.size());
     CHECK(std::memcmp(logits2.data(), ref2.last_logits.data(), logits2.size() * sizeof(float)) == 0);
@@ -1293,6 +1344,7 @@ int main() {
   TestCacheKeyAndHelpers();
   TestMultimodalSessionCases(/*slot_checkpoints=*/false);
   TestMultimodalSessionCases(/*slot_checkpoints=*/true);
+  TestImagePrefillYields();
   TestBoundaryMidImageClamping();
   TestServeJsonProtocolAndSecurity();
   TestRandomizedMultimodalPrefixFuzz();

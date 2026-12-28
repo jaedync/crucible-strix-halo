@@ -1848,8 +1848,11 @@ int main(int argc, char** argv) {
       CHECK(p.serve_command(srv, open2.data(), open2.size()) == CRUCIBLE_OK);
       const std::string pf_cmd = R"({"op":"prefill","request_id":1})";
       CHECK(p.serve_command(srv, pf_cmd.data(), pf_cmd.size()) == CRUCIBLE_OK);
+      CHECK(lines.back().find(R"("cursor":16,)") != std::string::npos);
       const std::string pf2_cmd = R"({"op":"prefill","request_id":2})";
       CHECK(p.serve_command(srv, pf2_cmd.data(), pf2_cmd.size()) == CRUCIBLE_OK);
+      CHECK(p.serve_command(srv, pf_cmd.data(), pf_cmd.size()) == CRUCIBLE_OK);
+      CHECK(lines.back().find(R"("cursor":18,)") != std::string::npos);
       // Exercise live batched multi-slot concurrent decode (request_ids: [1, 2]) + verify_step!
       const std::string st_batch = R"({"op":"step","request_ids":[1,2]})";
       CHECK(p.serve_command(srv, st_batch.data(), st_batch.size()) == CRUCIBLE_OK);

@@ -2007,6 +2007,25 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
   CHECK(Glm5NextPagedKvManager::NextPrefillCapture(0, 500, 256, 256, bps, 128, {}, true, "auto") == 500u);
   CHECK(Glm5NextPagedKvManager::NextPrefillCapture(0, 500, 256, 256, bps, 128, {}, false, "bypass") == 500u);
 
+  // A yield can fall inside an image, but a checkpoint cannot. Cover the watchdog-sized prompt too.
+  const std::vector<ImageSpanDesc> wide{{4080, 4144, 64, 64, {}}};
+  for (const bool exact : {false, true}) {
+    constexpr size_t length = 65536;
+    constexpr size_t rows = 4096;
+    size_t pos = 0;
+    for (size_t end = rows; end <= length; end += rows) {
+      while (pos < end) {
+        const auto next = Glm5NextPagedKvManager::NextPrefillCapture(pos, length, 0, 0, {}, 768, wide, exact, "auto");
+        CHECK(next <= 4080 || next >= 4144);
+        const auto step = PlanGlm5NextPrefillStep(pos, length, rows, end, next);
+        CHECK(step.rows > 0 && pos + step.rows <= end);
+        pos += step.rows;
+        CHECK(step.should_yield_after == (pos == end && end < length));
+      }
+      CHECK(pos == end);
+    }
+  }
+
   // H1: cooperative yield every <= chunk rows even when prefill_checkpoint_interval < pass_rows.
   for (const int interval : {1024, 768, 64}) {
     constexpr size_t kPrompt = 5000;
@@ -2020,7 +2039,7 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
       while (pos < kPrompt) {
         const size_t next_cap =
             Glm5NextPagedKvManager::NextPrefillCapture(pos, kPrompt, 0, 0, {}, interval, {}, false, "auto");
-        const auto step = crucible::ffi::glm5next::PlanGlm5NextPrefillStep(pos, kPrompt, kChunk, yield_at, next_cap, false);
+        const auto step = PlanGlm5NextPrefillStep(pos, kPrompt, kChunk, yield_at, next_cap);
         CHECK(step.rows > 0 && pos + step.rows <= yield_at);
         pos += step.rows;
         if (pos == next_cap && pos < kPrompt) captured.push_back(pos);

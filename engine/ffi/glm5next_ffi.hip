@@ -972,7 +972,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const bool warm_req_mtp = r.warm_mtp;
     std::vector<float> logits;
     int greedy_tok = -1;
-    bool mutated = false;
+    bool mutated = r.State().pos > r.cached_tokens;
     try {
       const bool exact_mode = crucible::NumericsExact();
       std::vector<CacheFrontier> frontiers;
@@ -993,7 +993,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
                                           prefill_checkpoint_interval_, r.image_spans, exact_mode, r.req.cache_control)
             : r.req.ids.size();
         const auto step = glm5next::PlanGlm5NextPrefillStep(
-            off, r.req.ids.size(), pass.rows, yield_at, next_capture, !r.images.empty());
+            off, r.req.ids.size(), pass.rows, yield_at, next_capture);
         const size_t n = step.rows;
         std::vector<float> chunk_embeds;
         std::vector<int> chunk_slots;
