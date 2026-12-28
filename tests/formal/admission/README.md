@@ -16,10 +16,10 @@ All paths below start at `rust/crucible-server/src/sched/`.
 | File | Effect on this model |
 | --- | --- |
 | `backend.rs` | The shared state moved to `backend/shared.rs`. The lock now covers pending tokens, builders and their reservations. A terminal event removes the job from `owned`. `forget_job` clears any remaining ownership, decrements `outstanding` and removes pixel files (lines 402-426). |
-| `batch_backend.rs` | Lines 877-899 reserve tokens before payload construction. Lines 885-889 allow an accepted continuation past the limit. Its tokens still count against new work. |
+| `batch_backend.rs` | Lines 893-915 reserve tokens before payload construction. Lines 901-905 allow an accepted continuation past the limit. Its tokens still count against new work. |
 | `batch.rs` | Admission moved to `batch/admit.rs`. The worker keeps the charge across the open and returns the slot on a compile wait. A release now clears ownership immediately. The new per-pass cap does not change one open. |
 | `backend/submit.rs` | `validate_job_bounds` refuses Muse-Glimmer images when the engine did not confirm `--vision` (lines 404-413). The build fails and returns its reservation, as `finishBuild(false)` does in the model. |
-| `link.rs` | The owned send, token parser and shutdown changes preserve the gap between a send and a reply. See lines 52-56 and 442-455. |
+| `link.rs` | The owned send, token parser and shutdown changes preserve the gap between a send and a reply. See lines 54-58 and 530-543. |
 
 The model now covers the split files, `admission.rs`, `job.rs` and the queue order in `fork.rs`.
 The reservation can span several opens. Publication transfers it to the pending count. A failed build returns it.

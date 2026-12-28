@@ -126,7 +126,7 @@
     "build/tests/pd_native_test": 74.59,
     "build/tests/pd_sampled_test": 53.67,
     "build/tests/pd_usb4_test": 7.21,
-    "build/tests/pd_wire_test": 5.6,
+    "build/tests/pd_wire_test": 12.6,
     "build/tests/persistent_decode_test": 6.02,
     "build/tests/ple_bf16_test": 9.19,
     "build/tests/ple_fetch_test": 8.26,

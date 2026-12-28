@@ -6,7 +6,7 @@ TLC checks each order of events inside the bounds. A replay runs the same orders
 the server's own Rust link.
 Parent: [tests/formal/README.md](../README.md).
 
-- Base: commit `fd379af`. Checked on 2026-12-28 with Quint 0.33.1 and TLC, on Linux 7.3.5 with GCC 16.2.1.
+- Base: commit `f437a2a` (synced from `fd379af` after `#563` and `#564`). TLC checked the model on 2026-12-28 with Quint 0.33.1 on Linux 7.3.5 with GCC 16.2.1.
 - Result: all 25 model checks give the result that the record expects. TLC catches each of the 18 model mutants.
 - The model found one defect (F1, low). It is open. The check `fixed-f1-pixels` shows a fix.
 
@@ -75,7 +75,7 @@ finished with the job. A close breaks this rule. The steps of the check `finding
 
 1. The owner thread runs a prefill command. The prompt has an image, and the pass did not read its file yet.
 2. The server closes. The closed flag ends the wait of the scheduler worker (`engine_wait.rs:42`).
-3. `Batch::finish` drops the jobs (`batch.rs:869-887`), and each job removes its files (`pixel_files.rs:90-97`).
+3. `Batch::finish` drops the jobs (`batch.rs:943-961`), and each job removes its files (`pixel_files.rs:90-97`).
 4. The pass comes to the image, and the file is gone.
 
 There is a second way. `Closer::close` removes the whole folder after `link.shutdown` (`batch_backend.rs:509-511`). The comment there says
@@ -93,8 +93,7 @@ after `join_reader` returns true. After a timeout, `remove_stale` of the next se
 
 ### Observations
 
-- O1: `~BatchedServeLoop` resets five members, and `paged_pd_` is not one of them (`batched_serve.h:123-130`). It is destroyed after the engine
-  that it refers to. Its destructor reads none of these references as of `fd379af`. A reset between `spec_` and `session_` makes that safe for later changes.
+- O1 (fixed in `#564`): `~BatchedServeLoop` resets all seven members in reverse dependency order (`batched_serve.h:123-134`). Member declarations match that order (`batched_serve.h:414-422`).
 - O2: `crucible_serve` destroys `line` before `backend` (`crucible_c_api.cc:35-45`). A backend that sends a line from its destructor
   would use a destroyed string. The backends in the tree send none there.
 - O3: `dlclose` on the owner thread is safe only because of a rule of glibc. After an error, the plugin has a `thread_local` string

@@ -6,7 +6,7 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** The model matches commit `7810208` (#523), including the CK1 fix in #474 and the change for #297 and #375. The first version followed `d0c65b3`.
+**State:** The model matches commit `f437a2a` (synced from `7810208` after `#564`). It includes the CK1 fix (`#474`) and the changes for `#297` and `#375`. The first version followed `d0c65b3`.
 The runs below name the code `1b4fcaa`. That is the commit of #523 on its branch, before the squash. The covered files are the same in both.
 The checks use Quint 0.33.1 and TLC. From `cdc765a` to `b7698da` (#491), `kv_page_pool.h` added `FindNode` and `NodeTokens` for tree reads.
 In the same change, `kv_spill_policy.h` added a callback for each checkpoint dropped during a prune.
@@ -130,7 +130,7 @@ The fixes keep the classes correct for later callers.
 - **F4 came earlier.** An FP32 engine read the BF16 state of a snapshot without the unpack step. `#417` fixed it before `d0c65b3`.
   `defect-gdn-bf16` keeps the event order.
 - **F6 is a rule, not a defect.** A thinking route can differ from the native route only in `think_moe_alpha_norm`. A pass can then
-  cross the end of the thought, because the router ignores the normalization at the native width (`engine.hip:1214`).
+  cross the end of the thought, because the router ignores the normalization at the native width (`engine.hip:1206`).
   `think-route` has this rule, and `mutant-native-width-uses-alpha` shows why the code needs it.
 - **F7c is open.** `PagedPrefillCut` misses two possible checkpoints. A shared prefix ending fewer than 8 rows after the cursor leaves the bulk kernels. An image spanning the last page end also removes the cut. The output stays correct, but a later request reuses fewer tokens. `repro.cpp` shows both cases.
 
