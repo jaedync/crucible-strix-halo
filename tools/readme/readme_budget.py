@@ -22,10 +22,15 @@ LIMITS = {
     "tables": 2,
     "table_columns": 6,
     "code_lines": 3,         # lines in one code block
-    "sections": 8,           # ## headings; the ratchet: it can go down, not up
+    "sections": 6,           # ## headings; the ratchet: it can go down, not up
 }
 WORD = re.compile(r"[A-Za-z0-9]")
 BANNED = {"\u2014": "em dash", "\u2013": "en dash"}
+RELEASE_TICKER = re.compile(
+    r"(?<![A-Za-z0-9])(?:in|new\s+in|version|release|since)\s+v?\d+\.\d+(?:\.\d+)?(?![A-Za-z0-9])",
+    re.I,
+)
+RELEASE_TAG = re.compile(r"(?<![A-Za-z0-9])(?:v\d+|V0)\.\d+(?:\.\d+)?(?![A-Za-z0-9])")
 
 
 def clean(line):
@@ -42,7 +47,7 @@ def words(text):
 
 def measure(text):
     sections, tables, code_blocks, captions, sentences, problems = [], [], [], [], [], []
-    name, buf, fence, table = "(top)", [], None, None
+    name, buf, fence, table, seen_top_table = "(top)", [], None, None, False
     for ch, what in BANNED.items():
         if ch in text:
             problems.append(f"{what} in the text ({text.count(ch)} times)")
@@ -68,6 +73,8 @@ def measure(text):
             fence = 0
             continue
         if raw.startswith("|"):
+            if name == "(top)":
+                seen_top_table = True
             cells = [c for c in raw.strip().strip("|").split("|")]
             if table is None:
                 table = {"section": name, "columns": len(cells), "rows": 0}
@@ -83,8 +90,22 @@ def measure(text):
         if raw.startswith("#"):
             continue
         line = clean(raw)
+        stripped = raw.strip()
+        is_caption = stripped.startswith("<sub>") and stripped.endswith("</sub>") and stripped.count("</sub>") == 1
         if raw.startswith("<sub>"):
             captions.append({"section": name, "words": len(words(line)), "text": line.strip()})
+        if name == "(top)":
+            ticker = RELEASE_TICKER.search(line)
+            if ticker:
+                problems.append(
+                    f"release-ticker announcement '{ticker.group(0)}' in '(top)' prose (keep release notes in CHANGELOG.md)"
+                )
+            elif not (is_caption and seen_top_table):
+                tag = RELEASE_TAG.search(line)
+                if tag:
+                    problems.append(
+                        f"release tag '{tag.group(0)}' in '(top)' prose (keep release notes in CHANGELOG.md)"
+                    )
         buf.append(re.sub(r"^\s*[-*] ", "", line))
     close()
     total = sum(s["words"] for s in sections)

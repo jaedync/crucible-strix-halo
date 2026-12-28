@@ -1,26 +1,29 @@
 # Crucible
 
-Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`). In `v0.62.0`, [Muse-Glimmer](docs/models/muse-glimmer.md) accepts still images. DeepSeek-V4.1 and GLM-5.3 encode images faster.
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`).
 
-| Model | Pack (bold = measured; default unless noted) | 16K prefill | 1 stream (T=0 / Normal T)<br>real-world use (tok/s) | Copy (T=0)\*<br>benchmaxxed to compare (tok/s) | Multi-stream (T=0 / Normal T)<br>aggregate tok/s |
+| Model | Pack (bold = measured) | 16K prefill<br>(tok/s) | 1 stream<br>T=0 / sampled (tok/s) | Copy (T=0)<br>(tok/s) | Multi-stream<br>T=0 / sampled (tok/s) |
 |---|---|---:|---:|---:|---:|
-| **[NemoChonk Nano (Mistral 5 Nano)](docs/models/nemochonk.md)**<br>MTP-5/3 · `v0.58.2` | **`full-k54`** + lossless native prefill (vision)<br>96 to 128 GB · 1M ctx | **3,472** | **91.6 / 84.9** | **135.8**<br>`--lookup 7` | **205.9 / 191.1**<br>8 streams |
-| **[Qwen 4 35B](docs/models/qwen4.md)**<br>MTP-7 · `v0.58.2` | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw`<br>64 to 128 GB · 1M ctx | **4,673** | **126.2 / 117.9** | **365.4**<br>`--lookup 7` | **513.4 / 467.7**<br>16 streams |
-| **[Qwen 3.8 Flash Next](docs/models/flash-next.md)**<br>MTP-7 · `v0.58.2` | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | **2,367** | **81.2 / 77.7** | **196.6**<br>`--lookup 7` | **177.3 / 170.7**<br>8 streams |
-| **[GLM 5.3 Flash](docs/models/glm5.md)**<br>MTP-3 · `v0.58.2` | EXL3 `2.60 bpw` (default `glm5`), **`91 GB` (`2.32 bpw`, `glm5-91g`)** (vision)<br>128 GB · 1M ctx | **762** | **30.7 / 29.9** | **63.6**<br>`--lookup 7` | **48.7 / 47.4**<br>4 streams |
-| **[DeepSeek V4.1 Flash](docs/models/deepseek.md)**<br>DSpark 5 · `v0.58.2` | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,136** | **36.3 / 27.7** | **59.3**<br>`--lookup 7` | **84.0 / 72.7**<br>8 streams |
+| **[NemoChonk Nano (Mistral 5 Nano)](docs/models/nemochonk.md)**<br>MTP-5/3 | **`full-k54`** + lossless native prefill (vision)<br>96 to 128 GB · 1M ctx | **3,472** | **91.6 / 84.9** | **135.8** | **205.9 / 191.1**<br>8 streams |
+| **[Qwen 4 35B](docs/models/qwen4.md)**<br>MTP-7 | EXL3 **`4.08 HQ`**, `4.5`, `5.05 bpw` (vision)<br>64 to 128 GB · 1M ctx | **4,673** | **126.2 / 117.9** | **365.4** | **513.4 / 467.7**<br>16 streams |
+| **[Qwen 3.8 Flash Next](docs/models/flash-next.md)**<br>MTP-7 | EXL3 `3.05`, **`4.05`**, `4.18 bpw` (vision)<br>96 to 128 GB · 524K ctx | **2,367** | **81.2 / 77.7** | **196.6** | **177.3 / 170.7**<br>8 streams |
+| **[GLM 5.3 Flash](docs/models/glm5.md)**<br>MTP-3 | EXL3 `2.60` (default `glm5`), **`91 GB`** (`2.32 bpw`, `glm5-91g`, vision)<br>128 GB · 1M ctx | **762** | **30.7 / 29.9** | **63.6** | **48.7 / 47.4**<br>4 streams |
+| **[DeepSeek V4.1 Flash](docs/models/deepseek.md)**<br>DSpark 5 | EXL3 `1.68`, **`1.60`**, `1.55 bpw` (vision)<br>128 GB + 189 GiB NVMe · 1M ctx | **1,136** | **36.3 / 27.7** | **59.3** | **84.0 / 72.7**<br>8 streams |
+| **[Inkling-2-Mini](docs/models/inkling2.md)**<br>DFlash2 · `v0.44.28` | EXL3 **`4.09 SAGE`**, `5.10 bpw`<br>64 to 128 GB · 1M ctx | **1,025** | **92.1 / 87.6** | **122.6**<br>`--dflash`, `v0.46.7` | **190.7 / 156.4**<br>8 streams |
+| **[Muse-Glimmer-1.5-30B](docs/models/muse-glimmer.md)**<br>DFlash2 · `v0.56.0` | EXL3 **`4.0 SC`** (`--vision`)<br>64 to 128 GB · 1M ctx | **586** | **41.8**<br>linear (`45.4` tree, `T=1`) | - | **93.9**<br>4 streams |
+| **[Hy4.1-flash](docs/HY4_FLASH_DESIGN.md)**<br>DFly2-LC · `v0.62.0` | EXL3 **`4.10`**, `4.07 bpw` (vision)<br>128 GB + 31 GiB NVMe · 1M ctx | **741**<br>`v0.60.0` | **47.6**<br>`55.1` BF16 draft | - | **67.2**<br>4 streams |
 
-*\* Copy on `v0.58.2`. See [Inkling-2-Mini](docs/models/inkling2.md), [Muse-Glimmer-1.5-30B](docs/models/muse-glimmer.md) and [Benchmarks](docs/BENCHMARKS.md).*
+<sub>Radeon 8060S, ROCm 10.2, performance profile. Top five rows: v0.58.2 sweep (Dec 25, 2026); Copy uses `--lookup 7`.</sub>
 
 ## Install and serve
 
-**Prebuilt release (recommended)** into `~/crucible` (SHA-256 verified). It downloads no model and lists the models that fit your machine:
+Install the prebuilt release into `~/crucible` (SHA-256 checked, binaries only):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-**Choose, serve and update** in the install folder. The first `serve` downloads the model:
+List models that fit your machine, serve one, or update in `~/crucible` (the first `serve` downloads weights):
 
 ```sh
 ./crucible models
@@ -28,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 ./crucible update
 ```
 
-**Build from source** on system ROCm 10.2 (~9 minutes for all plugins):
+Build from source on system ROCm 10.2:
 
 <!-- results:start clone -->
 ```sh
@@ -42,19 +45,11 @@ cd crucible-strix-halo
 
 ## What you need
 
-- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`). Use 64 to 128 GB as shown above.
+- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`), 64 to 128 GB unified memory.
 - **OS:** Linux x86_64 (`GLIBC >= 2.36`).
-- **ROCm:** Builds use system ROCm 10.2. Releases can install it (`./crucible setup --private-runtime yes`).
-- **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#gpu-memory-kernel-parameters)).
-- **Disk:** 16 to 125 GB per model or 305 GiB for DeepSeek on NVMe. Reserve up to 200 GiB for KV cache.
-
-## Greedy vs sampled
-
-Greedy decoding (`T=0`) selects the most likely token at each step.
-Normal T uses each model's vendor sampling preset.
-Cold 16K prefill uses real non-repeating Crucible source code with cache bypass (`cached=0`).
-Multi-stream rates report aggregate decode throughput across active streams.
-See [Benchmarks](docs/BENCHMARKS.md) for prompts, sampling presets, power, and GPU clocks.
+- **ROCm:** System ROCm 10.2 for builds, or `./crucible setup --private-runtime yes` for releases.
+- **GPU memory:** Two kernel parameters expose unified memory ([setup steps](docs/QUICKSTART.md#gpu-memory-kernel-parameters)).
+- **Disk:** 16 to 125 GB per model (328 GB for DeepSeek on NVMe), plus up to 200 GiB for KV cache.
 
 ## Benchmarks
 
@@ -73,37 +68,30 @@ See [Benchmarks](docs/BENCHMARKS.md) for prompts, sampling presets, power, and G
 <sub>As of v0.58.2 (Dec 25, 2026): Radeon 8060S, ROCm 10.2, performance profile.</sub>
 <!-- results:end sweep -->
 
-Charts follow the 1 to 5 table order above.
+Greedy (`T=0`) selects the top token; sampled uses each family's vendor preset.
 
-[Chart data](docs/results.json) · [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [History](docs/HISTORY.md) · [Rivals](docs/RIVALS.md)
-
-`./crucible models` lists the repository, disk size and memory class of each model.
+[Benchmarks and method](docs/BENCHMARKS.md) · [Chart data](docs/results.json) · [Long context](docs/LONG_CONTEXT.md) · [History](docs/HISTORY.md) · [Rivals](docs/RIVALS.md)
 
 ## Features
 
-- Rust `crucible` server loads C++20 ROCm/HIP EXL3 and native MXFP4 plugins (`libcrucible_*.so`) in-process.
-- Exact speculative decoding (MTP, DSpark, and DFlash2) verified by the target model ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
-- Unified dynamic GPU KV pool with prefix sharing, LIFO pause and resume, SSD spill, and `/v1/crucible/kv-pool`.
-- OpenAI Chat, OpenAI Responses (including Codex `namespace` tools), and Anthropic Messages APIs with vision, `--lora`, and up to 16 streams.
+- Rust server loads C++20/HIP EXL3 and native MXFP4 plugins (`libcrucible_*.so`) in-process.
+- Target-verified speculative decoding (MTP, DSpark, DFlash2, and DFly2-LC; [Qwen4 limits](docs/QWEN4.md#batch-exactness)).
+- Paged GPU KV pool with prefix sharing, LIFO pause and resume, and SSD spill.
+- OpenAI Chat, Responses, and Anthropic Messages APIs with vision, `--lora`, and up to 16 streams.
+- Built-in [Prime mode](docs/PRIME.md) (`<model>-prime`) and opt-in [abliterated sidecars](docs/ABLITERATED.md) (`--ablate`) with isolated prefix caches.
 - [Kiln](https://github.com/jaedync/crucible-kiln): multi-model gateway and dashboard.
-
-## Prime and abliterated modes
-
-- **Prime mode (`<model>-prime`):** Built in and enabled by default on NemoChonk, Qwen 4 35B, and Flash Next, with no extra download. It widens active MoE experts during thinking and applies verified phase sampling, then returns to native routing for answers ([per-model guide](docs/PRIME.md)).
-- **Abliterated mode (`--ablate <file>`):** Opt in and off by default. Pass a sidecar file to enable it. One process serves stock `<model>` and `<model>-ablit` (or `<model>-prime-ablit`) with isolated prefix caches ([sidecars and setup](docs/ABLITERATED.md)).
 
 ## Read more
 
-- [NemoChonk](docs/models/nemochonk.md), [Qwen 4](docs/models/qwen4.md), [GLM 5.3](docs/models/glm5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
+- [All documents](docs/README.md): full guide index, per-model guides, and design notes.
+- [Quick start](docs/QUICKSTART.md), [Server](docs/SERVER.md), [Benchmarks](docs/BENCHMARKS.md), and [Build](docs/BUILD.md): setup, API options, methodology, and source builds.
+- [Why Crucible](docs/WHY_CRUCIBLE.md) and [Architecture](docs/ARCHITECTURE.md): design choices, modules, and exactness rules.
 - [Changelog](CHANGELOG.md): changes and known limits for each release.
-- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key (`./crucible api-key`).
-- [Updates](docs/UPDATES.md): update with `./crucible update` (`--check` reads GitHub only; automatic rollback on failure).
-
-This is research software for one GPU architecture.
+- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md): binds `127.0.0.1` by default; public binds require `./crucible api-key`.
 
 ## Licenses
 
 The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
 NemoChonk uses Mistral 5 Open-Weight. Qwen 4, Inkling, and Muse-Glimmer use Apache-2.0.
 Flash Next uses Qwen Community 1.0. GLM 5.3 and DeepSeek use MIT. Hy4.1-flash uses Tencent HY.
-See [model licenses](docs/THIRD_PARTY.md#model-weights). No weights are included.
+See [model licenses](docs/THIRD_PARTY.md#model-weights). Crucible distributes no weights.
