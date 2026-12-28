@@ -296,8 +296,7 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     };
     let budget_128 = uma_fit::glm5next_budget_bytes(&host_128).unwrap();
     let reserve_11g = 11_264 * (1u64 << 20);
-    // Phase 3C unified dynamic paged KV pool fits 4 x 262K, 8 x 262K, and 2 x 524K even with 101.3 GiB weights + vision,
-    // while 1 x 1M (32-segment floor) and 8 x 524K exceed 128 GB UMA with vision enabled.
+    // The shared vision panels leave room for eight streams at 524K, but not the 32-segment floor at 1M.
     assert!(
         memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_ok()
     );
@@ -310,9 +309,8 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     assert!(
         memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_err()
     );
-    // 8 x 524K must be refused (exceeds 128 GB UMA!).
     assert!(
-        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 8, 524_288, 2048, true).is_err()
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 8, 524_288, 2048, true).is_ok()
     );
 
     let fp = CheckpointFootprint {
@@ -334,10 +332,10 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     let tighter = HostMemory { mem_available_kb: Some(122 * KIB_PER_GIB), ..host_128.clone() };
     assert_eq!(uma_fit::glm5next_budget_bytes(&tighter), Some(122 * GIB));
     let reduced = uma_fit::recommend_defaults(&tighter, &fp, false).unwrap();
-    // Under a tighter 122 GiB budget with vision enabled, default recommendations step down gracefully.
+    // At 122 GiB, four streams keep the full cache.
     assert_eq!(reduced.ctx, 262_144);
-    assert!(reduced.streams >= 1 && reduced.streams <= 8);
-    assert!(reduced.conversation_cache_mib < rec.conversation_cache_mib);
+    assert_eq!(reduced.streams, 4);
+    assert_eq!(reduced.conversation_cache_mib, 2048);
 
     // Explicit and inferred layouts must use the same grid and reserve.
     let ckpt = scratch("zcfg");
@@ -362,12 +360,12 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
             ["crucible-server", &ckpt_s].into_iter().chain(flags.iter().copied()).map(String::from).collect::<Vec<_>>();
         zero_config::prepare_serve_with(&args, None, &host_128, &hf, &mtp)
     };
-    // A 16-segment floor costs as much as a 524K pool. A smaller layout still fits with vision.
-    let fixed = prepare(&["--kv-min-segments=16", "--streams=8", "--vision"]).unwrap();
+    // At 22 segments, eight streams fit with a 1,024 MiB cache or four with 2,048 MiB.
+    let fixed = prepare(&["--kv-min-segments=22", "--streams=8", "--vision"]).unwrap();
     assert!(fixed.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "1024"]), "{:?}", fixed.argv);
-    // Even at zero, the plugin keeps 512 MiB of checkpoints. Only 19 segments fit with vision.
-    assert!(prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", "--vision"]).is_err());
-    let uncached = prepare(&["--kv-min-segments=19", "--streams=8", "--memory-reserve-gib=11", "--vision"]).unwrap();
+    // Even at zero, the plugin keeps 512 MiB of checkpoints. Up to 25 segments fit with vision.
+    assert!(prepare(&["--kv-min-segments=26", "--streams=8", "--memory-reserve-gib=11", "--vision"]).is_err());
+    let uncached = prepare(&["--kv-min-segments=25", "--streams=8", "--memory-reserve-gib=11", "--vision"]).unwrap();
     assert!(uncached.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]));
     // GLM batch mode uses the paged KV pool, so replay/state-dir/reserve flags step to 0 MiB cache
     // and keep vision active instead of degrading to --no-vision.
@@ -375,27 +373,26 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
         "--session-replay=1", "--extend-tool-tails=1", "--cache-idle-minutes=10", "--cache-probation=1",
         "--state-dir=states", "--host-reserve-mib=11264",
     ] {
-        let paged = prepare(&["--kv-min-segments=19", "--streams=8", "--memory-reserve-gib=11", paged_flag]).unwrap();
+        let paged = prepare(&["--kv-min-segments=25", "--streams=8", "--memory-reserve-gib=11", paged_flag]).unwrap();
         assert!(!paged.argv.iter().any(|a| a == "--no-vision"), "{paged_flag}: {:?}", paged.argv);
         assert!(paged.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "0"]), "{paged_flag}: {:?}", paged.argv);
     }
     // An explicit --conversation-cache-mib=2048 cannot step down, so auto-fit degrades vision instead.
-    let pinned_cache = prepare(&["--kv-min-segments=19", "--streams=8", "--memory-reserve-gib=11", "--conversation-cache-mib=2048"]).unwrap();
+    let pinned_cache = prepare(&["--kv-min-segments=22", "--streams=8", "--memory-reserve-gib=11", "--conversation-cache-mib=2048"]).unwrap();
     assert!(pinned_cache.argv.iter().any(|a| a == "--no-vision"), "{:?}", pinned_cache.argv);
-    let floored = prepare(&["--kv-min-segments=16"]).unwrap();
+    let floored = prepare(&["--kv-min-segments=22"]).unwrap();
     assert!(!floored.argv.iter().any(|a| a == "--no-vision"), "{:?}", floored.argv);
     for pair in [["--streams", "4"], ["--conversation-cache-mib", "2048"]] {
         assert!(floored.argv.windows(2).any(|p| p == pair), "{:?}", floored.argv);
     }
-    assert!(prepare(&["--kv-min-segments=16", "--streams=8", "--conversation-cache-mib=2048", "--vision"]).is_err());
-    // Explicit --vision at 1M context exceeds 128 GB UMA; implicit vision degrades cleanly to --no-vision,
-    // while excessive conversation-cache-mib at 1M still exceeds UMA even without vision.
+    assert!(prepare(&["--kv-min-segments=22", "--streams=8", "--conversation-cache-mib=2048", "--vision"]).is_err());
+    // At 1M, a fixed 1,024 MiB cache and four streams fit only without vision.
     assert!(prepare(&["--streams", "8", "--ctx", "1048576", "--conversation-cache-mib", "4096"]).is_err());
-    assert!(prepare(&["--streams=2", "--ctx=1048576", "--vision"]).is_err());
-    let degraded = prepare(&["--streams=2", "--ctx=1048576"]).unwrap();
+    assert!(prepare(&["--streams=4", "--ctx=1048576", "--conversation-cache-mib=1024", "--vision"]).is_err());
+    let degraded = prepare(&["--streams=4", "--ctx=1048576", "--conversation-cache-mib=1024"]).unwrap();
     assert!(degraded.argv.iter().any(|a| a == "--no-vision"), "{:?}", degraded.argv);
     assert!(degraded.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", degraded.notes);
-    let silent_off = prepare(&["--streams=2", "--ctx=1048576", "--no-vision"]).unwrap();
+    let silent_off = prepare(&["--streams=4", "--ctx=1048576", "--conversation-cache-mib=1024", "--no-vision"]).unwrap();
     assert!(!silent_off.notes.iter().any(|n| n == formats::VISION_DEGRADED_NOTE), "{:?}", silent_off.notes);
     let auto_on = prepare(&["--streams=2", "--ctx=262144"]).unwrap();
     assert!(!auto_on.argv.iter().any(|a| a == "--no-vision"), "{:?}", auto_on.argv);
