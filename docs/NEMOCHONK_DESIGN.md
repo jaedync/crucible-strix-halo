@@ -304,7 +304,7 @@ The loader in [dflash2_geometry.h](../engine/model/nemochonk/dflash2_geometry.h)
 | `readout` (`560M` BF16, packed `Q4_G64`) | `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` | `16Q/2KV`, `d_ff=6144`, `5x SWA-2048`, causal, `conv_kernel_size=2`, sublayers `[5, 21, 39, 57, 72]` | `10.0 MiB` |
 | `block_readout` (`921.7M` BF16 or EXL3 8bpw) | `sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`, `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`, `abliter8-ai/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-8bpw` | `24Q/8KV`, `d_ff=12288`, `4x SWA-4096` + `1x full NoPE` (layer `4`), bidirectional, `conv_kernel_size=4`, logical blocks `[0, 10, 19, 29, 39]` -> sublayers `[2, 20, 36, 54, 72]` | `80.0 MiB` |
 
-C++ admission (`dflash2_pack.h`) reserves `1,032 MiB` for shared DFlash2 workspace at `16,384` rows (`672 MiB` at `4,096` rows plus `360 MiB` for taps).
+C++ admission (`dflash2_pack.h`) reserves `1,032 MiB` for shared DFlash2 workspace at `16,384` rows (`672 MiB` at `4,096` rows plus `360 MiB` for wider-pass taps).
 It also adds the checkpoint size and per-slot KV ring above.
 Rust preflight (`draft_fit.rs`) also checks per-geometry workspace, snapshot retention, and the temporary host load peak.
 See [models/nemochonk.md](models/nemochonk.md#optional-dflash2-drafters---dflash-and---dflash-tree-opt-in) for measured speeds and workload guidance.

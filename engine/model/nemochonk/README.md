@@ -18,8 +18,9 @@ In non-exact GPU mode (`EXACT=0` with the `CRUCIBLE_` prefix), the loader packs 
 - MTP drafts use `Q4_G32` for large projections and the first 16,384 vocabulary rows, plus one target-scored candidate per 32-ID tail band.
 - Routed experts keep MXFP4 weight codes in all modes, with lossless 2-bit packed UE8M0 scales in non-exact mode.
 
-For eligible greedy and unpenalized min-p draws, a Q4 head screen bounds all 262,144 IDs and rescores survivors with exact Q8/Q6 weights.
-Full-logit requests, penalties, sampled grammars, top-k, top-p, wide margins, and batches above 8 rows run the full head.
+At widths `1..32`, a Q4 head screen bounds all 262,144 IDs and rescores survivors with exact Q8/Q6 weights.
+It serves eligible greedy, min-p, DRY-guarded, and constrained draws when the packet certifies `eff_peak == raw_peak`.
+Full-logit requests, base penalties (`presence`, `frequency`, `repetition`), uncertified constrained or DRY packets, `top_k`, `top_p`, wide margins, and widths above 32 run the full head.
 Exact mode (`EXACT=1`) keeps exact MXFP8 and lossless BF16 Huffman weights.
 
 `./crucible setup` enables the `full-k54` EXL3 trunk by default (opt out with `--nemo-trunk stock`).

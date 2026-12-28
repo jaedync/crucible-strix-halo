@@ -15,7 +15,7 @@ Use checkpoint layouts directly, not swizzled CUDA working buffers.
 
 | Header (`engine/model/nemochonk/kernels/`) | Entry points | Key rules |
 | --- | --- | --- |
-| `tiled.h` | `PrepareDense`, `PrepareInput`, `DenseProject`, `ExpertProject`, `ExpertDecode`, `GroupRoutes` | Clear the device error flag before `PrepareDense`. Use `mx=true` for MXFP8 and routed experts (`K % 256 == 0`). Exact mode keeps decode reduction at all batch sizes; non-exact switches to LDS at 9 dense rows and 17 expert rows. `GroupRoutes` supports up to 4,096 rows (`10 * rows` slots) with no host sync. |
+| `tiled.h` | `PrepareDense`, `PrepareInput`, `DenseProject`, `ExpertProject`, `ExpertDecode`, `GroupRoutes` | Clear the device error flag before `PrepareDense`. Use `mx=true` for MXFP8 and routed experts (`K % 256 == 0`). Exact mode keeps decode reduction at all batch sizes; non-exact switches to WMMA tiles at 9 dense rows and coalesced LDS tiles at 17 expert rows. `GroupRoutes` supports up to 4,096 rows (`10 * rows` slots) with no host sync. |
 | `mxfp8.h` | `PackMx8`, `Mx8Project` | Replaces `PrepareDense` on the 104 scaled trunk matrices (all in shard 1). Allocates `n*k` E4M3FN bytes and `n*k/32` UE8M0 bytes; check the error flag after `PackMx8`. |
 | `huffman_device.h` | `huffman::Pack`, `huffman::Project<K>`, `huffman::ProjectExact`, `huffman::ExpandRows` | Lossless BF16 coding for `K=3072`, `1536`, and `768` (`groups = n*K/3072`). `Project<K>` runs `R=1..8`; `ExpandRows` restores BF16 panels for prefill (54 MiB max for the largest GDP matrix). |
 | `panel.h` | `DensePanel`, `ExpertPanel`, `Mx8Panel` | 128-column WMMA prefill variants on BF16-rounded FP32 inputs from `PrepareInput`. Two LDS stages keep ascending K order. |
