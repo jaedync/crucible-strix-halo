@@ -12,7 +12,7 @@ use super::clock::{Clock, SystemClock};
 use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
 use super::lines::{self, int_of, LineSink, StderrSink};
-use super::link::{stop_cause, EngineLink, SubprocessLink};
+use super::link::{stop_cause, EngineLink, LinkObserver, SubprocessLink};
 use super::memory_fit::{self, MemoryFit};
 use super::prefill_adapt;
 use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS};
@@ -506,7 +506,7 @@ impl Closer {
     pub(super) fn close(&self) -> SchedResult<()> {
         self.shared.close_jobs();
         let flush = self.shared.config().flush_seconds;
-        self.link.shutdown(flush, self.shared.sink.as_ref())?;
+        let shutdown_result = self.link.shutdown(flush, self.shared.sink.as_ref());
         // The engine has exited, so no request reads a pixel file any more.
         self.shared.pixels.close();
         let handle = lock(&self.worker).take();
@@ -520,7 +520,7 @@ impl Closer {
             }
         }
         self.link.join_reader(10.0);
-        Ok(())
+        shutdown_result
     }
 }
 
@@ -531,6 +531,30 @@ fn calibrated_host(env: &Environ, ready: &Value) -> Option<(Dict, f64, bool)> {
     }
     let exact = env.get("CRUCIBLE_EXACT").is_some_and(|v| v.trim() == "1");
     Some((ready.as_dict()?.clone(), high, exact))
+}
+
+/// Guarantees a backend worker thread sets fatal state, closes waiting jobs on unwind, and signals `worker_done`.
+pub(super) struct WorkerDoneGuard {
+    shared: Arc<Shared>,
+    worker_done: Arc<Event>,
+    cause: &'static str,
+}
+
+impl WorkerDoneGuard {
+    pub(super) fn new(shared: Arc<Shared>, worker_done: Arc<Event>, cause: &'static str) -> Self {
+        Self { shared, worker_done, cause }
+    }
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        self.shared.active_count.store(0, std::sync::atomic::Ordering::Relaxed);
+        if std::thread::panicking() && !self.shared.closed.is_set() {
+            self.shared.set_fatal_if_unset(self.cause);
+            self.shared.close_jobs();
+        }
+        self.worker_done.set();
+    }
 }
 
 /// Spawns a backend worker thread, closing the engine link cleanly if thread creation fails.
@@ -734,8 +758,7 @@ impl BatchedEngineBackend {
         });
         let handle = spawn_worker_or_close(&backend.closer, || {
             std::thread::Builder::new().name("batch-worker".into()).spawn(move || {
-                work(&shared, &state, &closer);
-                worker_done.set();
+                work(&shared, &state, &closer, &worker_done);
             })
         })?;
         *lock(&backend.closer.worker) = Some(handle);
@@ -956,7 +979,8 @@ pub fn batch_submit_choices(
 }
 
 /// server/batch_backend.py: _work. The worker loop; an error fails the backend and closes it.
-fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
+fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer, worker_done: &Arc<Event>) {
+    let _done = WorkerDoneGuard::new(shared.clone(), worker_done.clone(), WORKER_FAILED);
     let result = loop {
         if shared.closed.is_set() {
             break Ok(());
@@ -1492,5 +1516,151 @@ mod tests {
         // SAFETY: waitpid(WNOHANG) checks whether the child is already reaped.
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn batch_worker_panic_sets_fatal_notifies_waiting_job_and_signals_done() {
+        use crate::sched::testkit::request;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PanicOnSendLink {
+            sent_ready: AtomicBool,
+        }
+
+        impl EngineLink for PanicOnSendLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                panic!("injected batch worker panic");
+            }
+            fn recv(&self, _timeout: f64) -> Option<Value> {
+                if !self.sent_ready.swap(true, Ordering::SeqCst) {
+                    return Some(
+                        crucible_chat::pyjson::loads(
+                            r#"{"event":"ready","protocol":"batch-v1","context":128,"streams":1,"prefill_rows":16,"slot_contexts":[128],"model":{"arch":"qwen4_moe","vocab":248320,"eos":248044,"layers":40,"hidden":2048}}"#,
+                        )
+                        .expect("ready json"),
+                    );
+                }
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                Some(0)
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                Some(0)
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                Ok(())
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                true
+            }
+        }
+
+        let opts = BatchOptions {
+            context: 128,
+            streams: 1,
+            prefill: Some(16),
+            sink: Some(Arc::new(super::lines::CaptureSink::default())),
+            ..BatchOptions::default()
+        };
+        let backend = BatchedEngineBackend::start_with_link(opts, |_argv, _env, _shared| {
+            Ok(Arc::new(PanicOnSendLink { sent_ready: AtomicBool::new(false) }))
+        })
+        .expect("start backend");
+        let job = backend.submit_job(&[1, 2], &request(2), &SubmitOptions::new()).expect("submit job");
+
+        let done = backend.worker_done.wait(2.0);
+        let fatal = backend.fatal_text();
+        let closed = backend.shared.closed.is_set();
+        let ev = job.events.get_timeout(0.5);
+        let _ = backend.close();
+
+        assert!(done, "worker_done must be set when batch worker panics");
+        assert_eq!(fatal.as_deref(), Some(WORKER_FAILED));
+        assert!(closed, "shared.closed must be set when batch worker panics");
+        let ev = ev.expect("waiting job must receive terminal error event");
+        assert_eq!(ev.get("event").and_then(Value::as_str), Some("error"));
+        assert_eq!(ev.get("error").and_then(Value::as_str), Some(WORKER_FAILED));
+    }
+
+    #[test]
+    fn closer_runs_full_cleanup_and_returns_error_when_shutdown_fails() {
+        use crate::sched::job::PixelFiles;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SpyPixels {
+            closes: AtomicUsize,
+        }
+
+        impl PixelStore for SpyPixels {
+            fn write(&self, _images: &[crate::vision::VisionImage]) -> SchedResult<Box<dyn PixelFiles>> {
+                Err(SchedError::value("unused"))
+            }
+            fn close(&self) {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct FailingShutdownLink {
+            joins: AtomicUsize,
+        }
+
+        impl EngineLink for FailingShutdownLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                Ok(())
+            }
+            fn recv(&self, _timeout: f64) -> Option<Value> {
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                None
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                None
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                Err(SchedError::Os { kind: "OSError", text: "injected shutdown failure".into() })
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                self.joins.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let pixels = Arc::new(SpyPixels { closes: AtomicUsize::new(0) });
+        let mut shared = Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(super::lines::CaptureSink::default()),
+        );
+        shared.pixels = pixels.clone();
+        let shared = Arc::new(shared);
+        let link = Arc::new(FailingShutdownLink { joins: AtomicUsize::new(0) });
+        let closer = Closer::new(shared.clone(), link.clone());
+
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let exited_flag = worker_exited.clone();
+        let shared_w = shared.clone();
+        let handle = std::thread::spawn(move || {
+            shared_w.closed.wait(5.0);
+            exited_flag.store(true, Ordering::SeqCst);
+        });
+        *lock(&closer.worker) = Some(handle);
+
+        let result = closer.close();
+        assert!(
+            matches!(&result, Err(SchedError::Os { kind: "OSError", text }) if text.contains("injected shutdown failure")),
+            "expected original shutdown error, got {result:?}"
+        );
+        assert_eq!(pixels.closes.load(Ordering::SeqCst), 1, "pixels.close() must run even when shutdown fails");
+        assert!(worker_exited.load(Ordering::SeqCst), "worker thread must be joined even when shutdown fails");
+        assert!(lock(&closer.worker).is_none(), "worker handle must be taken during close");
+        assert_eq!(link.joins.load(Ordering::SeqCst), 1, "join_reader(10.0) must run even when shutdown fails");
     }
 }
