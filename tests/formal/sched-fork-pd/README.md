@@ -1,12 +1,14 @@
 # Batch scheduler: forks, appends, pauses and PD retry
 
+Parent: [tests/formal/README.md](../README.md).
+
 This folder holds a checked model of the batch scheduler of `crucible-server`. The model is `schedForkPd.qnt` (Quint). TLC
 checks each order of events inside the bounds of a check. A Rust test replays runs of the model on the real scheduler.
 
-**State:** the model follows `syncCommit` in `fv.json` (2026-12-28). It covers the API cancel with its reserved IDs (#480), the output
-timeout and the close after a command (#415), prefill chunks that end before the prompt (#384), the implicit grammar (#482) and its dead
-end (#506). The first version followed v0.57.0 (`8cb5bf2`) and found six defects. Three more came later: finding 7 from an audit, finding 8
-from a review and finding 9 from `../tool-loop-retry`. All nine are fixed. The choice between a decode round and a prefill chunk (#394) has its own record in `../sched-fairness`.
+**State:** the model follows `syncCommit` in `fv.json` (2026-12-28). It covers API cancel with reserved IDs (#480), output
+timeout, and close after a command (#415). It also covers prefill chunks ending before the prompt (#384), implicit grammars (#482), and implicit dead
+ends (#506). The first version followed v0.57.0 (`8cb5bf2`) and found six defects. Three more came later: finding 7 from an audit, finding 8
+from a review and finding 9 from [tool-loop-retry](../tool-loop-retry/README.md). All nine are fixed. The choice between a decode round and a prefill chunk (#394) has its own record in [sched-fairness](../sched-fairness/README.md).
 
 ## Promise
 
@@ -19,12 +21,13 @@ A client that sends a request gets each token once and exactly one end. This sta
 - goes to the remote prefill helper and comes back (PD retry), or
 - has a client that reads too slowly (output timeout).
 
-An operator who cancels a request with `POST /v1/requests/{id}/cancel` and gets status 200 stops each of its jobs. The ID that
-`GET /v1/requests` shows is the ID in the log lines of its first job, also after a pause, a second open or an append. The other choices
-have their own IDs, as `docs/SERVER.md` says. Each one keeps the ID of its first open.
+An operator who cancels a request with `POST /v1/requests/{id}/cancel` and gets status 200 stops each of its jobs.
+The ID shown by `GET /v1/requests` matches the log lines of its first job.
+That ID stays the same after a pause, a second open, or an append.
+Other choices have their own IDs, as [docs/SERVER.md](../../../docs/SERVER.md) describes. Each one keeps the ID of its first open.
 
-A broken promise shows itself as a reply that stops in the middle, a request that never ends, a slot that nobody can use, or
-rows of one tenant in the answer of another. A broken cancel shows itself as a reply that goes on after status 200, or as the cancel of
+A broken promise stops a reply in the middle, hangs a request, or leaks a slot.
+It can also serve one tenant's rows to another. A broken cancel shows itself as a reply that goes on after status 200, or as the cancel of
 another request.
 
 ## Why this target and this tool
@@ -132,8 +135,7 @@ leader. A sibling that got `constraint_busy` ended with the 503, and one failed 
 1. A thought ends. Its slot is kept for the answer, which has a grammar.
 2. The answer opens on the kept slot. The engine answers `constraint_pending`. The slot was now an ordinary free slot.
 3. Another request gets `kv_pool_busy`, so `kv_pool_blocked` is set.
-4. The grammar is ready and a slot is free. `admit_waiting` returned before it looked at the continuation, and the answer
-   waited until another lease ended.
+4. The grammar finishes and a slot is free. `Batch::admit` returned at `kv_pool_blocked` before checking the waiting queue. The answer then waited until another lease ended.
 
 Now `keep_while_compiling` puts the slot back in `kept`, and `admit_successor` respects the backoff. The limit of the compile
 ends this wait, not `KEEP_SECONDS`. Without the backoff the worker opens again and again (check `half-fix-kept-slot`).
@@ -179,15 +181,14 @@ keeps the old behavior (`FIX_ANSWER_LIMIT = 0`).
 
 ### Finding 7: an engine error line shows the ID of the engine
 
-The model shows that a request can have two IDs: a request that the pool refused opens again with a new engine ID. `docs/SERVER.md`
+The model shows that a request can have two IDs: a request that the pool refused opens again with a new engine ID. [docs/SERVER.md](../../../docs/SERVER.md)
 promises that the log lines of a request have the ID of the list. Two lines broke this:
 
 - `append.rs` `append_command`: the line for a refused append had the engine ID,
 - `command.rs` `ingest_error_event`: the line for a failed decode command or a prefill of several requests had the engine IDs.
 
 An operator who searched the log for the ID of the list did not find the error. Both lines now use `Batch::logged_id`. The log lines are
-outside the model. The silence line of a command that runs too long keeps the ID of the engine (`ActiveSlotDiag`), with the
-ID of the client next to it.
+outside the model. The silence line of a command that runs too long keeps the engine ID (`ActiveSlotDiag`). It prints the client ID next to it.
 
 ### Finding 8: a second open changes the ID of a job with no reserved ID
 
@@ -203,7 +204,7 @@ jobs resume in the order of their shown IDs, so a choice that opened two times k
 
 ### Finding 9: a dead end of an implicit grammar ends the turn
 
-The first versions of this model had this error as a stated limit. The record `../tool-loop-retry` showed that a valid request can reach it.
+The first versions of this model had this error as a stated limit. The record [tool-loop-retry](../tool-loop-retry/README.md) showed that a valid request can reach it.
 
 1. The server adds a grammar to a request. The request decodes and gives tokens.
 2. The grammar has no legal token for the next draw. The engine ends the lease with `constraint_dead_end`.
@@ -240,9 +241,10 @@ A continuation and a sibling go without the grammar that their first job lost. T
 
 ### Audit of the API cancel (#480)
 
-The checks `api-cancel*` have each order of the cancel, the handler and the worker: a cancel before the submit, in the queue, in the prefill,
-in a pause, during the append of an answer, during the PD retry, and at the same time as the end of the reply. The code keeps all
-properties. Two rules carry the result, and a mutant takes away the second half of each one:
+The checks `api-cancel*` test every interleaving of cancel, handler, and worker.
+They cover cancel before submit, in the queue, in prefill, in a pause, and during an append.
+They also cover cancel during a PD retry and concurrent with reply completion.
+The code keeps all properties. Two rules carry the result, and a mutant takes away the second half of each one:
 
 - `Entry::add` stores the job and then reads the flag under the lock of the job list. The cancel sets the flag first and then reads the list. So a
   job that comes late sees the flag (`mutant-late-job-runs-on`).
@@ -251,14 +253,17 @@ properties. Two rules carry the result, and a mutant takes away the second half 
 
 ### Precondition: loop banks and a pool that pauses
 
-`admit_paused` does not count loop banks. The check `precondition-loop-banks` shows an open that the engine refuses for
-good. As of v0.57.0 this needs an engine with loop banks and pauses together, and each engine has one of them at most. Add a
-bank check to `admit_paused` before an engine gets both.
+`admit_paused` does not count loop banks.
+The check `precondition-loop-banks` shows an open that the engine refuses permanently.
+Reaching this requires an engine that combines loop banks with KV-pool pauses.
+No shipped engine enables both features together.
+Add a bank check to `admit_paused` before an engine combines both.
 
 ## Results
 
-All 116 checks gave the expected result (TLC, Quint 0.33.1, 2026-12-28): 56 checks of the code, 15 checks that must break,
-44 mutants and 1 survivor. The checks visited 8,140,277 distinct states.
+All 116 checks gave the expected result (TLC, Quint 0.33.1, 2026-12-28).
+They include 56 checks of the code, 15 checks that must break, 44 mutants, and 1 survivor.
+The checks visited 8,140,277 distinct states.
 The number of states is the same in each run. A check that passes uses all CPU threads, so its depth can change by some steps.
 
 | Check on the code | Distinct states | Depth | What it covers |
@@ -408,10 +413,11 @@ Each check covers one row of jobs and the budgets in `fv.json`.
 | `three` | three decodes | 8, 8, 8 |
 | `banks` | three requests, two slot classes, one loop bank and a pool | 8, 16 |
 
-In each check there are at most two pauses, one `kv_pool_busy` refusal, one client that leaves, one early stop, one disk
-read and one clock step. There are at most two `constraint_pending` refusals (three in `implicit-slow-mark`) and two `constraint_busy` refusals. Prompts and answers
-have 2 to 12 tokens. There are at most two IDs that a request reserves early, one API cancel, one output timeout and two prefill chunks
-that end before the prompt. There are at most three dead ends, and two of them can come in one pass. A check has only some of these budgets, so that it stays small. `fv.json` names them.
+Each check allows at most two pauses, one `kv_pool_busy` refusal, one client disconnect, one early stop, one disk read, and one clock step.
+It allows at most two `constraint_pending` refusals (three in `implicit-slow-mark`) and two `constraint_busy` refusals.
+Prompts and answers have 2 to 12 tokens.
+Each check also caps reserved IDs at two, API cancels at one, output timeouts at one, and partial prefill chunks at two.
+There are at most three dead ends, and two of them can come in one pass. A check has only some of these budgets, so that it stays small. `fv.json` names them.
 
 These bounds leave out:
 
@@ -426,7 +432,7 @@ These bounds leave out:
 - a reply that the server ends early, for example at a stop string (`end_early`). The handler then settles while the engine job still runs,
   and cancels the job after that. In the model the handler settles after the last job ended,
 - an implicit grammar together with a grammar that the client asked for, or with a PD retry, in one configuration,
-- a `kv_pool_busy:` error during decode. It ends the job with status 503. `../tool-loop-retry` has this case,
+- a `kv_pool_busy:` error during decode. It ends the job with status 503. [tool-loop-retry](../tool-loop-retry/README.md) has this case,
 - when a real grammar reaches a dead end. In the model each lease with a grammar can reach one at each token,
 - implicit grammars with two slot classes or loop banks. There a job that waits for its grammar can hold back a later request that needs a
   smaller slot,
@@ -441,15 +447,15 @@ These bounds leave out:
 - a client that meets the output timeout inside `schedule`. In the model the timeout comes at the start of a pass or after the admissions,
 - the slot preference of `hot_slot_waiter_ready`. The replay runs the real slot records, but the model has none,
 - a prefix wait that ends in the middle of a prompt. In the model it ends at the end of the prompt,
-- the size of the chunks that `CRUCIBLE_PREFILL_ADAPT` sends, and the time of each command (`../sched-fairness` has both),
+- the size of the chunks that `CRUCIBLE_PREFILL_ADAPT` sends, and the time of each command ([sched-fairness](../sched-fairness/README.md) has both),
 - a tenant change between a request and its fork or its answer. All choices and answers of a request have its tenant, so
   `isolation` has a real test only in the prefix wait. The engine makes its own check (see "Engine rules"),
 - engine failures and restarts, final refusals of a request that is too large for the pool, and the stall bounds,
 - the choice of the next command by time (`scheduler.rs`). The model tries each legal choice, except that a continuation
   goes first,
 - a second refusal in one admission phase of a pass,
-- the wait order of a PD retry together with a grammar. `pd.rs` sends no request with a grammar to the helper as of
-  v0.57.0. The model allows this order, so the `pd` checks cover more than the code can do.
+- the wait order of a PD retry together with a grammar. `pd.rs` keeps constrained requests local and sends no request with a grammar to the helper.
+  The model allows this order, so the `pd` checks cover more than the code can do.
 
 Handler steps (submit, append, the end of a thought) run only just before a phase that reads what they write. At another
 time they give the same result. A second continuation of one held job is tried only while the first one waits in
@@ -485,21 +491,19 @@ without a KV pool. The order of a dead end and a pause in one step comes from th
 
 `rust/crucible-server/src/sched/batch_pd_tests/fork_pd_model.rs` replays `traces.itf.jsonl.gz` on the real
 `batch_submit`, `batch_submit_choices`, `batch_continue`, `enqueue_append`, `serve_held`, `cancelled`, `fork_siblings`,
-`admit` and `schedule`. A fake engine gives the answers that the trace chose, with its own slot choice. After each step the
-test compares the queues, the leases, the paused and kept records, the reservation, the compile and prefix waits, the PD
-retry, the disk state, the implicit grammar of each lease, the dropped grammars, the mark of a slow compiler, the shown IDs, the list of active requests, the prompt rows, and the tokens and ends of each client. The replay
-sets the start time of a full output queue itself, so the tests in `batch_tests.rs` cover the start of that clock.
+`admit` and `schedule`. A fake engine gives the answers that the trace chose, with its own slot choice. After each step, the test compares queues, leases, paused and kept records, reservations, compile and prefix waits, PD retries, and disk state.
+It also compares each lease's implicit grammar, dropped grammars, slow-compiler marks, shown IDs, active requests, prompt rows, and client tokens and ends.
+The replay sets the start time of a full output queue itself, so the tests in `batch_tests.rs` cover the start of that clock.
 
-The file has 415 traces in 13 configurations, with up to 100 steps: random runs, and runs to a rare state (a fork, an append,
-a lift, a pause before the first token, a second continuation, an answer that passes the admission limit, a kept slot, an
-answer that waits for its grammar in its kept slot, a full compile queue at a resume, an answer and a sibling, a pause and
-an end in one pass, an API cancel of a group, of a queued job, before the submit and after the last end, an output timeout of a paused job, a pause and a fork
-between two prefill chunks, a paused job and a resume that wait for an implicit grammar, an answer after a dropped grammar, a dead end of a
-leader before its first token, of a sibling, of an answer and of a client grammar, two dead ends in the pass of a pause, and others). 47 traces have a dead end. The model and the real worker agree after each step of all 415 traces.
+The archive holds 415 traces across 13 configurations of up to 100 steps.
+They mix random runs with rare-state witnesses: forks, appends, lifts, early pauses, second continuations, over-limit answers, kept slots, full compile queues, and pause-with-end passes.
+Witnesses also cover API cancels (groups, queued jobs, pre-submit, and post-end), paused output timeouts, mid-prefill pauses and forks, and implicit-grammar waits and drops.
+Of the 415 traces, 47 include dead ends (leaders before the first token, siblings, answers, client grammars, and two dead ends in a pause pass).
+The model and the real worker agree after each step of all 415 traces.
 
-`code_mutants.py` makes 49 changes of the scheduler in a copy of the tree, one at a time. 16 of them take away a part of the
-fixes of findings 1 to 8, 11 take away a rule of the implicit grammar, and 5 take away a rule of the dead end (finding 9). The replay
-finds 43 changes. Direct tests find the other six:
+`code_mutants.py` makes 49 changes of the scheduler in a copy of the tree, one at a time.
+Of those, 16 remove fixes for findings 1 to 8, 11 remove implicit-grammar rules, and 5 remove dead-end rules (finding 9).
+The replay finds 43 changes. Direct tests find the other six:
 
 - `f1-busy-pool-keeps-compile-wait`: no trace has a grammar wait that a full pool ends.
 - `fork-ignores-stepped`: this is the survivor of the model.
@@ -510,13 +514,9 @@ finds 43 changes. Direct tests find the other six:
 
 ## Commands
 
-`fv.mjs` is the script of the `formal-verification` skill. It installs Quint and Java on the first run.
+Run the Rust replay test, code mutants, and engine rules probe from the repository root:
 
 ```sh
-node <skill>/scripts/fv.mjs check tests/formal/sched-fork-pd                            # all checks
-node <skill>/scripts/fv.mjs check tests/formal/sched-fork-pd --only defect-kept-slot --trace
-node <skill>/scripts/fv.mjs drift tests/formal/sched-fork-pd                            # did the covered code change after syncCommit?
-FV_MJS=<skill>/scripts/fv.mjs node tests/formal/sched-fork-pd/make_traces.mjs           # write the traces again
 (cd rust && cargo test --offline -p crucible-server --lib the_worker_follows_the_fork_pd_model)
 python3 tests/formal/sched-fork-pd/code_mutants.py
 
@@ -527,8 +527,8 @@ g++ -std=c++20 -O1 -UNDEBUG -DMODULAR_BUILD=1 -I engine tests/formal/sched-fork-
   -o build/engine_rules_probe && build/engine_rules_probe
 ```
 
-- The line numbers in the comments of the model and in the "mirrors" lines are the ones of `syncCommit`.
-- A pass check that finds a violation then runs each property alone, to name the broken one. This takes some minutes: do not
-  read a long run as a large state space.
-- When you change the scheduler, run `drift`, compare the change with the model, set `syncCommit`, run all checks and make the
-  traces again.
+- Run Quint 0.33.1 (`quint verify --backend=tlc`) on `schedForkPd.qnt` using the check variants and invariants in `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+- `make_traces.mjs` records the 30 trace plans used to build `traces.itf.jsonl.gz` with `quint run --mbt`.
+- The line numbers in the model comments and `mirrors` fields match `syncCommit`.
+- A pass check that finds a violation checks each property alone to name the broken one. That extra pass takes several minutes.
+- When you change the scheduler, run `git diff --name-only` against `syncCommit` for the covered files in `fv.json`. Compare each change with the model, update `syncCommit`, rerun all checks, and regenerate the traces.

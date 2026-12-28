@@ -1,5 +1,7 @@
 # Formal record: the PD ticket and the USB4 lane lease
 
+Parent: [tests/formal/README.md](../README.md).
+
 A Quint model of the prefill-decode (PD) ticket and of the lease of the USB4 lanes. TLC checks each order of events inside the
 bounds. A replay runs the same event orders against the real C++ code.
 
@@ -93,7 +95,7 @@ No fault was necessary:
 3. All bytes move, and every digest passes. The lanes are empty.
 4. The commit callback finds no reservation and throws "PD credit cancelled".
 5. In `8cb5bf2` the end of the lease fenced the receiver. The link closed with no frame 7, so the producer also fenced.
-6. The next reservation got "USB4 group fenced", and the Rust side turned remote prefill off until a restart of both engines.
+6. The next reservation got "USB4 group fenced". The Rust side then turned remote prefill off until both engines restarted.
 
 The fix: the lease is `Drained` at step 4 (`pd_wire.h:573`), and frame 7 carries a refusal (`pd_wire.h:579-588`). Both sides stay open,
 and the client that left costs only its own request.
@@ -116,8 +118,7 @@ The steps of the check `one-sided-fence`:
 The opposite order also exists: frame 7 passes on the receiver and is lost, so only the producer fences (trace `wLostAckOneFence`).
 
 The harm is small. `ReserveTicket` and `Open` check the fence of their own side, so no payload moves on fenced lanes (property 8 holds).
-Each case costs a refused request, and the operator sees two hosts with a different state (`docs/PREFILL_DECODE.md`, "Recovery
-after a lane failure").
+Each case costs a refused request, and the operator sees two hosts with a different state ([docs/PREFILL_DECODE.md](../../../docs/PREFILL_DECODE.md#recovery-after-a-lane-failure)).
 
 A fix needs a signed question before new work, after a transfer with no final frame and after a start. The model calls it `FIX_SETTLE`,
 and the check `fix-settle` shows that all properties then hold. A host that just started must answer that it has no record. The answer
@@ -163,7 +164,7 @@ The model leaves these out:
   up to 1 second (`pd_native.h:552-556`).
 - The two short sections in `Prepare` that take the credit and read the base (`pd_native.h:320-328` and `361-364`) are one step.
   If the base leaves between them, the code does a full transfer, and that is the transfer in the model.
-- A refusal that fails in the send. A refusal that is lost on the link is in the model, and the result is the same:
+- A refusal that fails in the send. A refusal that is lost on the link is in the model. The result is the same:
   the receiver stays open and the producer fences alone (F3).
 - Progress. The model shows that bad states are out of reach. It does not show that each transfer ends.
 - The USB4 stream driver, which is out of this repository. Socket pairs stand in for the lanes.
@@ -241,8 +242,8 @@ Each property has at least one mutant that breaks it. The two survivors:
 
 `replay.py` turns each trace into plain steps. `conformance.cpp` drives the real `pd::Receiver`, `pd::Publish`, `wire::Send`,
 `HostStreams` and `BatchSession` through them, over loopback TCP and socket pairs. `wire_gate.h` stops each engine thread before one step
-of the model. It wraps the system calls, the clock and one allocation. After each step the replay compares these with the model: the
-reservations, the credit, the staged snapshots, the delta base, both fences, both leases and the bytes that are left in each lane.
+of the model. It wraps the system calls, the clock and one allocation. After each step, the replay compares the reservations, the credit, the staged snapshots, and the delta base with the model.
+It also compares both fences, both leases, and the remaining bytes in each lane.
 A claim also compares all snapshot bytes.
 
 The trace file has 138 traces: 120 random ones and 18 witnesses for rare states. Some of the witnesses:
@@ -286,18 +287,16 @@ Outside the replay: the Rust actions (the model gives their commands to the engi
 
 ## How to run it
 
-`fv.mjs` is the script of the `formal-verification` skill. It installs Quint and Java on the first run.
+Run the conformance replay, reproducer, code mutants, and platform probe at the repository root:
 
 ```sh
-node <skill>/scripts/fv.mjs check tests/formal/pd-usb4-lease    # all checks and mutants
-node <skill>/scripts/fv.mjs traces tests/formal/pd-usb4-lease   # writes the trace file again
-node <skill>/scripts/fv.mjs drift tests/formal/pd-usb4-lease    # covered files that changed after syncCommit
 python3 tests/formal/pd-usb4-lease/replay.py                    # conformance replay with ASan and UBSan
 python3 tests/formal/pd-usb4-lease/replay.py --repro            # the events of F1 and F3 on the real code
 python3 tests/formal/pd-usb4-lease/code_mutants.py              # product changes that the replay must find
 python3 -I tests/formal/pd-usb4-lease/platform_probe.py
 ```
 
-- `replay.py --repro` needs `unshare` and `tc`: it adds a network delay of 2 ms in a private network namespace.
-- When a covered file changes, compare the change with the model, then set `syncCommit`.
-- After a change of the model, make the traces again.
+- Run Quint 0.33.1 on `pdLease.qnt` using the check variants and trace settings in `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+- `replay.py --repro` needs `unshare` and `tc`. It adds a 2 ms network delay in a private network namespace.
+- When a covered file in `fv.json` changes, compare the change with `pdLease.qnt` and update `syncCommit`.
+- After a model change, regenerate `traces/pdLease.itf.jsonl.gz` with `quint run --mbt`.

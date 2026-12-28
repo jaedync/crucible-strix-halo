@@ -1,5 +1,7 @@
 # Held tool calls, retry and grammar recovery
 
+Parent: [tests/formal/README.md](../README.md).
+
 A client must receive one answer. A retry must never replace output that the client has already received.
 A loop must release its lease. A grammar that the server adds must not turn a valid request into an HTTP error.
 A failure here can duplicate a tool call, keep a slot busy, or discard a reply.
@@ -96,14 +98,15 @@ The runner changes only the temporary copy. The replay caught the removal of the
 
 ## Reproduce on a CPU
 
-Start at the repository root. Set `FV_MJS` to `scripts/fv.mjs` from the `formal-verification` skill.
-Use Quint 0.33.1. The CPU sampler probe needs CMake, Ninja, a C++20 compiler and Python 3.
+Start at the repository root.
+Use Quint 0.33.1 for model verification and trace generation.
+The CPU sampler probe needs CMake, Ninja, a C++20 compiler, and Python 3.
 
 ```sh
-node "$FV_MJS" check tests/formal/tool-loop-retry --trace
-node "$FV_MJS" traces tests/formal/tool-loop-retry
-node "$FV_MJS" drift tests/formal/tool-loop-retry
 python3 -I tests/formal/tool-loop-retry/run_implicit_probe.py
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- replay_tool_loop_traces an_implicit_decode_dead_end an_implicit_dead_end_reopens_once
 python3 -I tests/formal/tool-loop-retry/code_mutants.py
 ```
+
+Run `quint verify --backend=tlc` and `quint run --mbt` on `toolLoopRetry.qnt` using the variants, invariants, and trace settings in `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+Check covered-file drift against `syncCommit` in `fv.json` with `git diff --name-only`.
