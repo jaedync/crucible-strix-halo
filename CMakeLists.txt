@@ -728,7 +728,7 @@ add_custom_command(
 add_custom_target(crucible_plugin DEPENDS "${CRUCIBLE_PLUGIN_SO}")
 
 # Opt-in Qwen4 plugin target in the default (QWEN4_MODEL_TARGET=OFF) build graph so tools/build_release_plugins.sh
-# builds all seven release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
+# builds all eight release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
 if(NOT QWEN4_MODEL_TARGET)
   set(CRUCIBLE_QWEN4_MODEL_DEFS ${CRUCIBLE_MODEL_DEFS} -DQWEN4_MODEL_TARGET=1)
   set(CRUCIBLE_QWEN4_KERNEL_TU_OBJS "")

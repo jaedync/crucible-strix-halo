@@ -223,7 +223,7 @@ int32_t crucible_session_close(crucible_session_t* session, uint64_t request_id)
  *   host owns its signals and calls crucible_serve_stop to flush.
  * - The CPU fake library (tests only) relays the loop to a child process: crucible_serve_start has /bin/sh run the
  *   shell command in the variable FAKE_SERVE_COMMAND with the arguments serve CKPT ARGS..., for example
- *   FAKE_SERVE_COMMAND="python3 server/tests/fake_batch_engine.py". The child gets the environment of the host. Without
+ *   FAKE_SERVE_COMMAND="python3 tests/fake_batch_engine.py". The child gets the environment of the host. Without
  *   the variable the child exits 2 (CRUCIBLE_E_CONFIG). */
 typedef struct crucible_serve crucible_serve_t;
 
