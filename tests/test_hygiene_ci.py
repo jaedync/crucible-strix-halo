@@ -218,6 +218,7 @@ class VendoredAndWorkflowTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", wf)
         self.assertIn("tools/ci/hygiene_scan.py --check-ancestry", wf)
         self.assertIn("tools/ci/check_links.py", wf)
+        self.assertIn("tools/ci/check_docs_guide.py --strict", wf)
         self.assertIn("tools/ci/check_imports.py", wf)
         self.assertIn("tools/ci/check_vendored.py", wf)
         self.assertIn("tools/version_gate.py", wf)
