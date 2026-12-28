@@ -1,7 +1,7 @@
 {
   "spec": "schedForkPd.qnt",
   "quint": "0.33.1",
-  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
+  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
   "invariants": [
     "slotOwnership",
     "noLostJob",

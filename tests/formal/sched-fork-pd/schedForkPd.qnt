@@ -191,7 +191,7 @@ module schedForkPd {
 
   type State = {
     pc: str,            // the next worker phase: "held" | "cancelled" | "fork" | "admit" | "schedule" | "late"
-    forked: bool,       // batch.rs:838 forked
+    forked: bool,       // batch.rs:912 forked
     now: int,
     jobs: JobId -> Job,
     queue: List[JobId], appends: List[JobId], siblings: List[JobId], waiting: List[JobId],
@@ -914,28 +914,28 @@ module schedForkPd {
     val x = { ...s.expireJob(j), nSlow: s.nSlow + 1 }
     s' = if (s.pc == "schedule") x.closeCancelled() else x,
   }
-  // batch.rs:825 serve_held: one continuation, or the lifts after the last one.
+  // batch.rs:899 serve_held: one continuation, or the lifts after the last one.
   action serveHeld(want: str): bool = all {
     s.pc == "held",
     if (s.appends.length() > 0) s' = s.serveOne(want)
     else s' = { ...s.liftAll(), pc: "cancelled" },
   }
-  // batch.rs:826
+  // batch.rs:900
   action closeLeases = all { s.pc == "cancelled", s' = { ...s.closeCancelled(), pc: "fork" } }
-  // batch.rs:838
+  // batch.rs:912
   action forkPhase(want: str): bool = all {
     s.pc == "fork",
     val r = s.forkSiblings(want)
     s' = { ...r.x, pc: "admit", forked: r.ok },
   }
-  // batch.rs:839-841
+  // batch.rs:913-915
   action admitPhase(want: str, reads: bool): bool = all {
     s.pc == "admit",
     val r = s.admit(want, reads)
     val again = r.ok or s.forked
     s' = { ...r.x.flag(not(again) and r.x.missedResume(), "missedResume").flag(not(again) and r.x.stalled(), "continuationStalls"), pc: if (again) "fork" else "schedule", forked: false },
   }
-  // batch.rs:856
+  // batch.rs:930
   action prefillOne(i: int, victim: int, stopper: int, dead: Set[int]): bool = all {
     s.pc == "schedule", s.prefills().contains(i), dead.intersect(Set(victim, stopper)) == Set(),
     s' = { ...s.runPass(Set(i), victim, stopper, dead), pc: "late" },
@@ -966,7 +966,7 @@ module schedForkPd {
   // because the phases between do not read or write its data. This keeps the number of orders small. secondAppend is not
   // exact: it runs only between two steps of serve_held.
   pure def before(x: State, phases: Set[str]): bool = phases.contains(x.pc)
-  // batch_backend.rs:877-900 batch_submit_checked, 904 batch_submit_choices: one queue entry for a group.
+  // batch_backend.rs:893-916 batch_submit_checked, 920 batch_submit_choices: one queue entry for a group.
   // The queue is read by admit, the reservation also by serve_held.
   action submit(j: JobId): bool = all {
     s.before(Set("held", "admit")),
@@ -1016,7 +1016,7 @@ module schedForkPd {
     s.jobs.get(j).sub, s.jobs.get(j).owned, not(s.jobs.get(j).cancelled), s.nCancels < MAX_CANCELS,
     s' = { ...s, nCancels: s.nCancels + 1 }.leaveJob(j),
   }
-  // batch_backend.rs:832-844: the handler of L got the token at the cap. It reads is_held and builds the continuation,
+  // batch_backend.rs:848-860: the handler of L got the token at the cap. It reads is_held and builds the continuation,
   // which sets the weak link (backend/submit.rs build_job).
   // is_held changes in schedule and in serve_held only, and the close phases read the link.
   action contStart = all {
@@ -1034,14 +1034,14 @@ module schedForkPd {
       .upd("L", o => { ...o, left: true })
     else s' = { ...s, cont: "done" }.flag(true, "replyCut").upd("L", o => { ...o, link: "" }).leaveJob("L"),
   }
-  // batch_backend.rs:845
+  // batch_backend.rs:861
   action contSubmit = all {
     s.cont == "submit", s.before(Set("held", "admit")),
     if (s.pending + reserved("F") <= CFG.limit or FIX_ANSWER_LIMIT > 0)
       s' = { ...s, cont: "cancel", queue: s.queue.append("F"), pending: s.pending + reserved("F") }.upd("F", o => { ...o, sub: true, owned: true, tracked: MAX_API == 0 })
     else s' = { ...s, cont: "done" }.flag(true, "replyCut").upd("L", o => { ...o, link: "" }).leaveJob("L"),
   }
-  // batch_backend.rs:846
+  // batch_backend.rs:862
   action contCancel = all { s.cont == "cancel", s' = { ...s, cont: "done" }.leaveJob("L") }
   // A second continuation of the same held job: the guard of append.rs:41-46 must refuse it while the first one waits.
   action secondAppend = all {

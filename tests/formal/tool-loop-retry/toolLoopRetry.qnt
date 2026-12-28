@@ -13,13 +13,13 @@ module toolLoopRetry {
   }
   var s: State
 
-  // response.rs:250-281,345-355; handler.rs:222-242. No attempt or lease yet.
+  // response.rs:250-281,345-355; handler.rs:223-244. No attempt or lease yet.
   action init = s' = { phase: "new", mode: "", guard: "", retry: false, room: 0,
     slot: 0, closing: false, opens: 0, releases: 0, attempts: 0,
     prefix: 0, dropped: false, status: 0, prior: false, answered: false,
     exposed: false, span: 0, first: "", second: "", probeSent: false, result: "" }
 
-  // service.rs:605-607; response/retry.rs:6-18; messages_api.rs:434-444; sched/batch/admit.rs:613-662.
+  // service.rs:710-712; response/retry.rs:6-18; messages_api.rs:434-444; sched/batch/admit.rs:613-662.
   // The first lease starts after successful admission. The remaining room excludes the thought.
   action open(mode: str, guard: str, opt: bool, room: int): bool = all {
     s.phase == "new",
@@ -41,7 +41,7 @@ module toolLoopRetry {
 
   // sched/batch/command.rs:228-246,524; sched/batch/events.rs:548-558,628-679; sched/job.rs:199-213.
   // The engine ended this lease. Only a server-added grammar may be discarded.
-  // Status 503 is the job error, not a second HTTP status after stream headers (handler.rs:403-432).
+  // Status 503 is the job error, not a second HTTP status after stream headers (handler.rs:412-441).
   action deadEnd = all {
     s.phase == "decode",
     val soft = FIXED and s.mode == "implicit"
@@ -82,7 +82,7 @@ module toolLoopRetry {
   }
 
   val guardActive = s.guard != "off" and s.guard != "exact"
-  // handler.rs:1147-1155; handler/tool_loop.rs:13-27. Cancel sets a flag, not a synchronous close.
+  // handler.rs:1166-1174; handler/tool_loop.rs:13-27. Cancel sets a flag, not a synchronous close.
   action lastToken = all {
     s.phase == "near",
     val hit = guardActive and not(s.exposed) and s.span + 1 >= SPAN
@@ -101,7 +101,7 @@ module toolLoopRetry {
   }
 
   val retryable = s.retry and not(s.answered) and s.room >= ROOM and Set("stop", "loop").contains(s.first)
-  // handler.rs:1156-1162; response/retry.rs:50-79; handler/retry.rs:24-51,97-100.
+  // handler.rs:1175-1181; response/retry.rs:50-79; handler/retry.rs:24-51,97-100.
   // Submission may fail, or queue before the worker processes the first cancellation.
   action decide = all {
     s.phase == "decide",
@@ -114,7 +114,7 @@ module toolLoopRetry {
     s' = { ...s, phase: "send", second: "refused" },
   }
 
-  // sched/batch.rs:819-842; sched/batch/admit.rs:39-45,219-267,613-662. One slot only.
+  // sched/batch.rs:893-916; sched/batch/admit.rs:39-45,219-267,613-662. One slot only.
   action grant = all {
     s.phase == "submit", s.slot == 0,
     s' = { ...s, phase: "probe", slot: 2, opens: s.opens + 1 },
@@ -141,14 +141,14 @@ module toolLoopRetry {
     s' = { ...s, closing: false, slot: 0, releases: s.releases + 1 },
   }
 
-  // handler/retry.rs:61-77; handler.rs:1163-1169; response/tool_loop.rs:54-68.
+  // handler/retry.rs:61-77; handler.rs:1182-1188; response/tool_loop.rs:54-68.
   action deliver = all {
     s.phase == "send",
     val selected = if (s.second == "valid") "rescued" else if (s.first == "valid") "first" else "fallback"
     s' = { ...s, phase: "terminal", status: 200, result: selected },
   }
 
-  // handler.rs:1147-1169 and sched/batch.rs:819-855. Both workers have stopped at a terminal stutter.
+  // handler.rs:1166-1188 and sched/batch.rs:893-929. Both workers have stopped at a terminal stutter.
   action step = any {
     nondet mode = MODES.oneOf()
     nondet guard = GUARDS.oneOf()

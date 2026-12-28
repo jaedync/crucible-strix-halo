@@ -1,7 +1,7 @@
 {
   "spec": "toolLoopRetry.qnt",
   "quint": "0.33.1",
-  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
+  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
   "invariants": [
     "leaseBalance",
     "noLeak",
@@ -205,7 +205,7 @@
     },
     {
       "name": "mutant-guard-off",
-      "mirrors": "service.rs:606 ignores the guard switch",
+      "mirrors": "service.rs:711 ignores the guard switch",
       "replace": [
         {
           "from": "s.guard != \"off\" and s.guard != \"exact\"",
@@ -218,7 +218,7 @@
     },
     {
       "name": "mutant-guard-exact",
-      "mirrors": "service.rs:606 ignores exact mode",
+      "mirrors": "service.rs:711 ignores exact mode",
       "replace": [
         {
           "from": "s.guard != \"off\" and s.guard != \"exact\"",
@@ -348,7 +348,7 @@
     },
     {
       "name": "mutant-retry-again",
-      "mirrors": "handler.rs:1157-1162 calls retry_tool_call again after a failed probe",
+      "mirrors": "handler.rs:1176-1181 calls retry_tool_call again after a failed probe",
       "replace": [
         {
           "from": "phase: \"send\", second: reason",

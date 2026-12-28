@@ -35,7 +35,7 @@ module httpReplyOwnership {
     jobs: CHOICES.mapBy(_ => NOJOB), threads: CHOICES.mapBy(_ => "none"), frames: [], left: N, gone: false
   }
 
-  // handler.rs:801-812 starts each request with no job, no output and no place. sys.places: --max-requests-per-client.
+  // handler.rs:811-821 starts each request with no job, no output and no place. sys.places: --max-requests-per-client.
   action init = {
     nondet places = Set(1, 2).oneOf()
     nondet calm = Set(0, 1, 2).oneOf()
@@ -47,7 +47,7 @@ module httpReplyOwnership {
   pure def status(x: Req, code: int): Req = { ...x, heads: x.heads + 1, status: if (x.heads == 0) code else x.status }
   // wire.rs:46-48,93-97: body bytes.
   pure def say(x: Req): Req = { ...x, body: true, loose: x.loose or x.heads == 0, late: x.late or x.ends > 0 }
-  // The end of a reply: [DONE], or a whole JSON body (wire.rs:51-64). The place goes back later (handler.rs:839-841).
+  // The end of a reply: [DONE], or a whole JSON body (wire.rs:51-64). Tracked::settle returns the place first (handler/requests.rs:147-148).
   pure def finishReply(x: Req): Req = { ...say(x), ends: x.ends + 1, place: x.place and not(EARLY_RELEASE) }
   // response.rs:420-438: the 200 of a stream, one time.
   pure def startStream(x: Req): Req =
@@ -55,14 +55,14 @@ module httpReplyOwnership {
   // response.rs:447-457: start() sends the head and the role chunk. A whole reply sends nothing.
   pure def show(x: Req): Req = if (x.stream) say(startStream(x)) else x
   pure def fails(x: Req, err: str): Req = { ...x, pc: "fail", err: err }
-  // handler/requests.rs:93-98: Tracked::check.
+  // handler/requests.rs:130-135: Tracked::check.
   pure def seen(x: Req): bool = x.reg == "cancelled"
   pure def live(j: Job): bool = Set("queued", "compiling", "leased").contains(j.st)
   pure def setJob(x: Req, i: int, j: Job): Req = { ...x, jobs: x.jobs.set(i, j) }
   def hit(r: int): bool = STRESSED.contains(r) and (sys.calm == 0 or (sys.calm == 1 and q.get(r).jobs.get(0).sent > 0))
   pure def stopJobs(x: Req): Req = { ...x, jobs: CHOICES.mapBy(i => { ...x.jobs.get(i), cancelled: true }) }
 
-  // service.rs:350-364; handler.rs:929-930; handler/requests.rs:120-131. 429, or a place and an entry in the list.
+  // service.rs:454-469; handler.rs:901-902,948; handler/requests.rs:158-178. 429, or a place and an entry in the list.
   action admit(r: int, stream: bool, grammar: str, valid: bool): bool = {
     val held = REQS.filter(o => q.get(o).place)
     val x = { ...q.get(r), stream: stream, grammar: grammar, valid: valid }
@@ -76,7 +76,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:981-992; handler/requests.rs:101-107; sched/backend/shared.rs:369-393. A cancel, a closed engine or a full queue refuses.
+  // handler.rs:999-1010; handler/requests.rs:138-144; sched/backend/shared.rs:369-393. A cancel, a closed engine or a full queue refuses.
   action submit(r: int, full: bool): bool = {
     val x = q.get(r)
     all {
@@ -86,7 +86,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:285-291,993; active_requests.rs:49-56. A cancel that came first stops the job here.
+  // handler.rs:287-293,1011; active_requests.rs:49-56. A cancel that came first stops the job here.
   action join(r: int): bool = {
     val x = q.get(r)
     all {
@@ -96,7 +96,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:995-1005; handler/choices.rs:167-198; structured/implicit.rs:15-17. Only a grammar of the client holds the head back.
+  // handler.rs:1014-1024; handler/choices.rs:167-198; structured/implicit.rs:15-17. Only a grammar of the client holds the head back.
   action openHead(r: int): bool = {
     val x = q.get(r)
     val early = x.grammar != "explicit"
@@ -116,7 +116,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:615-620,637-645. The wire is silent for a time, so the owner writes a comment. A cancel ends the poll before that.
+  // handler.rs:621-626,643-651. The wire is silent for a time, so the owner writes a comment. A cancel ends the poll before that.
   action keepalive(r: int): bool = {
     val x = q.get(r)
     val allowed = x.head
@@ -132,7 +132,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:615-621 between two events: an API cancel, or a client that left. After relay() the receiver is closed.
+  // handler.rs:621-627 between two events: an API cancel, or a client that left. After relay() the receiver is closed.
   action poll(r: int): bool = {
     val x = q.get(r)
     all {
@@ -142,14 +142,14 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:184-199. No event before the deadline.
+  // handler.rs:185-200. No event before the deadline.
   action timeout(r: int): bool = {
     val x = q.get(r)
     all { hit(r), x.pc == "wait", x.jobs.get(0).events == [], become(r, fails(x, "e503")) }
   }
 
-  // handler.rs:203-218,648-660,1007-1155. An error event ends the wait before the client check. noticed: the write or the
-  // rate-limited check (handler.rs:624-635) finds that the client left. stop: a stop string ends the reply first (handler.rs:1098-1100).
+  // handler.rs:204-219,654-666,1026-1174. An error event ends the wait before the client check. noticed: the write or the
+  // rate-limited check (handler.rs:630-641) finds that the client left. stop: a stop string ends the reply first (handler.rs:1117-1119).
   action take(r: int, stop: bool, noticed: bool): bool = {
     val x = q.get(r)
     val j = x.jobs.get(0)
@@ -167,7 +167,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler/choices.rs:141-150; handler.rs:1007-1170. One choice thread reads its own job. Its frames go into the channel
+  // handler/choices.rs:141-150; handler.rs:1026-1189. One choice thread reads its own job. Its frames go into the channel
   // (handler/choices.rs:54-68), and its last chunk travels with its end. A closed channel or group ends it.
   action choose(r: int, i: int): bool = {
     val x = q.get(r)
@@ -205,7 +205,7 @@ module httpReplyOwnership {
     all { x.pc == "fanin", CHOICES.forall(i => x.threads.get(i) == "over"), become(r, { ...x, pc: "fail" }) }
   }
 
-  // handler.rs:1163,1210; handler/choices.rs:242; handler/requests.rs; active_requests.rs:185-188.
+  // handler.rs:1182,1229; handler/choices.rs:242; handler/requests.rs; active_requests.rs:185-188.
   // The entry and the client permit leave before the end of the reply.
   action settle(r: int): bool = {
     val x = q.get(r)
@@ -216,7 +216,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:1169,1213; response.rs:954-1092,1111-1147; response/choices.rs:53-79. broken: the write fails.
+  // handler.rs:1188,1232; response.rs:954-1092,1111-1147; response/choices.rs:53-79. broken: the write fails.
   // bad: the reply cannot be made (response.rs:959-1005), a 500 after the entry has gone.
   action deliver(r: int, how: str): bool = {
     val x = q.get(r)
@@ -228,7 +228,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:814-834; handler/requests.rs. The error is in hand. A cancel that came first decides the reply.
+  // handler.rs:823-843; handler/requests.rs. The error is in hand. A cancel that came first decides the reply.
   action failSettle(r: int): bool = {
     val x = q.get(r)
     val fault = x.err == "fault"
@@ -241,7 +241,7 @@ module httpReplyOwnership {
   }
 
   pure val CODES = Map("e400" -> 400, "e429" -> 429, "e499" -> 499, "e500" -> 500, "e503" -> 503)
-  // handler.rs:415-446,814; handler/requests.rs. JSON with a status, or an error in the open stream.
+  // handler.rs:424-457,823; handler/requests.rs. JSON with a status, or an error in the open stream.
   action reply(r: int): bool = {
     val x = q.get(r)
     val started = x.head
@@ -253,20 +253,20 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:835-837. Nobody reads the events of the jobs any more, so the model drops them.
+  // handler.rs:844-846. Nobody reads the events of the jobs any more, so the model drops them.
   action cancelJobs(r: int): bool = {
     val x = q.get(r)
     all { x.pc == "closing", become(r, { ...x, pc: "untrack", frames: [],
       jobs: CHOICES.mapBy(i => { ...x.jobs.get(i), cancelled: true, events: [] }) }) }
   }
 
-  // handler.rs:838-845; service.rs:366-374.
+  // handler.rs:847-852; service.rs:471-479.
   action release(r: int): bool = {
     val x = q.get(r)
     all { x.pc == "untrack", become(r, { ...x, place: false, pc: if (x.err == "fault") "last" else "closed" }) }
   }
 
-  // handler.rs:331-333,353-377. An unexpected failure: 500, or an error in the open stream.
+  // handler.rs:333-335,355-379. An unexpected failure: 500, or an error in the open stream.
   action lastResort(r: int): bool = {
     val x = q.get(r)
     val fresh = x.heads == 0
@@ -277,7 +277,7 @@ module httpReplyOwnership {
   }
 
   // listener.rs:277-304; active_requests.rs:191-196. The thread unwinds. Drop returns the connection slot and the entry,
-  // and it cancels the jobs of an entry that is still in the list. No drop guard holds the client place (handler.rs:839-841).
+  // and Tracked::drop releases ClientPermit and cancels unstopped jobs when PLACE_GUARD is true (handler/requests.rs:60-71; handler.rs:225-227).
   action panic(r: int): bool = {
     val x = q.get(r)
     all {
@@ -287,7 +287,7 @@ module httpReplyOwnership {
     }
   }
 
-  // active_requests.rs:158-167; handler/requests.rs:204-212. The flag is set under the lock of the list. The API answers 200.
+  // active_requests.rs:158-167; handler/requests.rs:254-262. The flag is set under the lock of the list. The API answers 200.
   action apiCancel(r: int): bool = {
     val x = q.get(r)
     all { hit(r), x.reg == "listed", become(r, { ...x, reg: "cancelled", told: true, sweep: true }) }
@@ -340,7 +340,7 @@ module httpReplyOwnership {
     }
   }
 
-  // sched/batch/events.rs:548-572. done, e503 (a grammar dead end, or a full KV pool in the decode), or fault: an event that is no object (handler.rs:200-202).
+  // sched/batch/events.rs:548-572. done, e503 (a grammar dead end, or a full KV pool in the decode), or fault: an event that is no object (handler.rs:201-203).
   action endJob(r: int, i: int, event: str): bool = {
     val x = q.get(r)
     val j = x.jobs.get(i)

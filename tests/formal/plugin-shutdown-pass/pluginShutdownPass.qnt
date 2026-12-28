@@ -1,5 +1,5 @@
 // The life of an in-process engine plugin: load, the owner thread, interleaved prefill passes over the paged KV pool,
-// the watchdog, and the shutdown of the server. The code is at commit fd379af. README.md has the scope and the results.
+// the watchdog, and the shutdown of the server. The code is at commit f437a2a. README.md has the scope and the results.
 //
 // Paths in the comments: "link" is rust/crucible-server/src/cli/plugin_link.rs, "plugin" is rust/crucible-ffi/src/plugin.rs,
 // "backend" is rust/crucible-server/src/sched/batch_backend.rs, "capi" is engine/ffi/crucible_c_api.cc,
@@ -24,8 +24,8 @@ module pluginShutdownPass {
   // The owner thread leaves the plugin in this order.
   pure val TEARDOWN = List(
     "finish",   // capi:768-783, serve/batched_serve.h:113-116
-    "session",  // serve/batched_serve.h:123-130, ffi/plugin_batch_serve.h: the session goes first
-    "engine",   // serve/batched_serve.h:123-130
+    "session",  // serve/batched_serve.h:123-134, ffi/plugin_batch_serve.h: the session goes first
+    "engine",   // serve/batched_serve.h:123-134
     "handle",   // capi:787-791, ffi/engine_ffi.hip:298: the claim, then the handle
     "arc",      // plugin:244-249, 346-357: the library reference is the last field
     "guard",    // link:275-288: exit code, fatal, then thread_done
@@ -184,7 +184,7 @@ module pluginShutdownPass {
   // ---------------------------------------------------------------- commands
 
   // link:442-448: the scheduler worker sends one command and waits for its batch_end. The worker reads the closed flag at
-  // the top of its loop (backend:945), so a command can still follow a close.
+  // the top of its loop (backend:961), so a command can still follow a close.
   action sendCommand = all {
     running,
     host.tx,
@@ -310,7 +310,7 @@ module pluginShutdownPass {
     family' = family, eng' = eng, pass' = pass, own' = own, lib' = lib, watch' = watch, bad' = bad,
   }
 
-  // publish:262-278: a close at a command boundary.
+  // publish:262-280: a close at a command boundary.
   action closeRequest(r: int): bool = all {
     ready,
     isActive(eng, r),
@@ -433,7 +433,7 @@ module pluginShutdownPass {
     family' = family, eng' = eng, pass' = pass, own' = own, lib' = lib, watch' = watch, bad' = bad,
   }
 
-  // engine_wait.rs:42, batch.rs:869-887, pixel_files.rs:90-97: the close ends the wait of the scheduler worker. It drops
+  // engine_wait.rs:42, batch.rs:943-961, pixel_files.rs:90-97: the close ends the wait of the scheduler worker. It drops
   // its jobs, and a job removes its pixel files when it goes.
   val pixelsMayGo = true
   action workerDropsJobs = all {
@@ -483,7 +483,7 @@ module pluginShutdownPass {
   // ---------------------------------------------------------------- the watchdog
 
   val waiting = and { WATCH, running, not(host.closed), not(watch.fatal), or { own.cmd, own.pc == "busy" } }
-  // engine_wait.rs:61-84, sd_notify.rs:386-467: time passes and no line comes. Disk progress restarts the silence, not
+  // engine_wait.rs:61-84, sd_notify.rs:386-475: time passes and no line comes. Disk progress restarts the silence, not
   // the total.
   action clockTicks(disk: bool): bool = {
     val silent = if (disk) 0 else watch.silent + 1

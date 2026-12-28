@@ -1,7 +1,7 @@
 {
   "spec": "pluginShutdownPass.qnt",
   "quint": "0.33.1",
-  "syncCommit": "fd379afbcd39b3c31f0a2d623d696cb21142d8f4",
+  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
   "invariants": [
     "noUseAfterFree",
     "noDeadRequest",
@@ -399,7 +399,7 @@
       "name": "mutant-engine-before-session",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "engine/serve/batched_serve.h:123-130: the engine and its pool go before the session",
+      "mirrors": "engine/serve/batched_serve.h:123-134: the engine and its pool go before the session",
       "replace": [
         {
           "from": "    \"session\",  // serve",

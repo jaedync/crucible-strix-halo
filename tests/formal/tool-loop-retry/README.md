@@ -14,7 +14,7 @@ The Rust tests replay the traces against the implementation.
 ## Finding: an implicit grammar ended the request
 
 1. The server adds a lazy grammar for a non-strict NemoChonk tool in auto mode.
-   See `structured.rs:506-514,619-625` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
+   See `structured.rs:946-955,1043-1055` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
 2. After `[TOOL_CALLS]read`, only `[ARGS]` can follow. A negative infinity masks that token in the test row.
    The sampler excludes masked logits. Other tokens still have finite logits.
 3. The CPU probe uses the production Tekken loader, XGrammar compiler and `ChooseKeyed`.
@@ -25,7 +25,7 @@ The Rust tests replay the traces against the implementation.
    The adapter sends the generation, request ID and recoverable flag (`engine/ffi/plugin_batch_serve.h:323-348`).
    The HTTP test feeds the same error through the CPU batch fixture after two tokens.
    At `15c729e`, `sched/batch/command.rs:228-246` accepted the error and `sched/batch/events.rs:548-558` returned status 503.
-   The real listener returned HTTP 503 instead of 200 (`handler.rs:202-216`).
+   The real listener returned HTTP 503 instead of 200 (`handler.rs:203-219`).
 5. Commit `8fbe702` (#506) drops the implicit constraint once. It returns the old slot and resumes the job with the committed prefix.
    The new open preserves the displayed request ID and uses the remaining token budget. A peer need not finish first.
    The HTTP test checks the two opens, the six remaining tokens and the final count of eight in both modes.
@@ -81,7 +81,7 @@ That header made a replacement unsafe. The parser now holds the header too.
 - The handler replay uses the scripted jobs in `handler/tests/jobs.rs:42-57,215-272`.
   It samples actual writes at each job read and cancel. It checks emitted blocks, the replacement prompt, cancellation, retry counts and the final reply.
   A child test process sets `CRUCIBLE_EXACT=1` to avoid changing other tests.
-- The slot replay drives `Batch` through `ScriptLink` (`sched/link.rs:442-455`).
+- The slot replay drives `Batch` through `ScriptLink` (`sched/link.rs:530-543`).
   It checks active and free slots, completion epochs and cancellation after each action. It checks the actual prompt at each recovery open.
   The scheduler projection uses a stop token for normal release. The handler projection checks the full output and finish reason.
   These projections share the trace and cancellation observations, not a live engine. The separate HTTP test exercises both layers together.
