@@ -97,6 +97,18 @@ pub(super) fn request_actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--system-prompt-file".into()],
+            dest: "system_prompt_file".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("PATH".into()),
+            help: Some("Regular UTF-8 text file (not a symbolic link) of 1 to 65536 bytes whose trimmed content is prepended to the first system message of every chat request on every model family. Read once at startup; a missing, unreadable, empty, oversized or non-regular file stops the start before the model loads.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--lenient-fields".into()],
             dest: "lenient_fields".into(),
             kind: Kind::Store,

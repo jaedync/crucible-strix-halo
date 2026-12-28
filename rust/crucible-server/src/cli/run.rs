@@ -28,6 +28,8 @@ use std::sync::Arc;
 
 /// DRAFT_BLOCKS_FILE_MAX: the engine's file limit (draft_policy.h kDraftBlocksFileMax).
 pub const DRAFT_BLOCKS_FILE_MAX: u64 = 64 * 1024;
+/// SYSTEM_PROMPT_FILE_MAX: the maximum size of the file given to --system-prompt-file.
+pub const SYSTEM_PROMPT_FILE_MAX: u64 = 64 * 1024;
 /// WATCHDOG_STALL_DEFAULT
 pub const WATCHDOG_STALL_DEFAULT: i64 = 50;
 /// EXIT_ENGINE_STOPPED: the engine stopped or failed; the unit's Restart=on-failure starts the server again.
@@ -338,6 +340,7 @@ struct Plan {
     api_key_file: Option<String>,
     open_in_container: bool,
     no_update_check: bool,
+    system_prompt: Option<String>,
 }
 
 struct Held<O> {
@@ -473,6 +476,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             args.flag("no_update_check"),
             m.s.env("CRUCIBLE_UPDATE_CHECK").as_deref(),
         ),
+        system_prompt: sidecars.system_prompt,
     };
     run_and_cleanup(m, &plan, &mode.defaults, vision_body.vision, proc.capture, http.api_gate, &mode.notifier, &proc.old_handlers)
 }

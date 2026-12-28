@@ -457,6 +457,7 @@ struct SpyStartup {
     backend_log_prefix_cache: Option<bool>,
     backend_paged_kv_pool: Option<bool>,
     tokenizer_reuses_pieces: Option<bool>,
+    tokenizer_system_prompt: Option<String>,
     backend_session_replay: Option<bool>,
     vision_family: Option<String>,
     vision_max_pixels: Option<i64>,
@@ -488,6 +489,7 @@ impl SpyStartup {
             backend_log_prefix_cache: None,
             backend_paged_kv_pool: None,
             tokenizer_reuses_pieces: None,
+            tokenizer_system_prompt: None,
             backend_session_replay: None,
             vision_family: None,
             vision_max_pixels: None,
@@ -550,6 +552,9 @@ impl Startup for SpyStartup {
     fn capture_mode(&mut self, _capture: &Self::Obj) -> R<String> { Ok("counts".into()) }
     fn tokenizer(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
         self.tokenizer_reuses_pieces = Some(super::super::native_tokenizer::pieces::reuse_in(&call));
+        if let Some(A::V(Value::Str(text))) = call.get("system_prompt") {
+            self.tokenizer_system_prompt = Some(text.clone());
+        }
         Ok("tok")
     }
     fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
@@ -2143,6 +2148,96 @@ fn admission_reserve_mib_forwards_only_to_supporting_backends() {
 }
 
 #[test]
+fn system_prompt_file_loads_trims_expands_user_and_reaches_the_tokenizer() {
+    let dir = Scratch::new("system-prompt-cli");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    std::fs::write(dir.0.join("prompt.txt"), "  \n\tRULE ONE\n  ").unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--no-update-check".into(),
+        "--no-vision".into(),
+        "--system-prompt-file".into(),
+        "~/prompt.txt".into(),
+    ])
+    .with_home(dir.0.to_string_lossy().into_owned());
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt.as_deref(), Some("RULE ONE"));
+    assert!(spy.stderr.contains("System prompt file: on"), "stderr={}", spy.stderr);
+
+    // A regular file of the maximum size is accepted; defaults leave the tokenizer argument empty.
+    let max_file = dir.0.join("max.txt");
+    std::fs::write(&max_file, vec![b'a'; SYSTEM_PROMPT_FILE_MAX as usize]).unwrap();
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--no-update-check".into(),
+        "--no-vision".into(),
+        "--system-prompt-file".into(),
+        max_file.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt.as_deref().map(str::len), Some(SYSTEM_PROMPT_FILE_MAX as usize));
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt,
+        "--no-update-check".into(),
+        "--no-vision".into(),
+    ]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt, None);
+    assert!(!spy.stderr.contains("System prompt file: on"), "stderr={}", spy.stderr);
+}
+
+#[test]
+fn system_prompt_file_rejects_bad_files_before_start() {
+    let dir = Scratch::new("system-prompt-bad");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let run = |path: &str| {
+        let mut spy = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt.clone(),
+            "--no-update-check".into(),
+            "--no-vision".into(),
+            "--system-prompt-file".into(),
+            path.into(),
+        ]);
+        let flow = main(&mut spy);
+        (flow, spy.stderr)
+    };
+    let empty = dir.0.join("empty.txt");
+    std::fs::write(&empty, b"").unwrap();
+    let blank = dir.0.join("blank.txt");
+    std::fs::write(&blank, " \t\n ").unwrap();
+    let big = dir.0.join("big.txt");
+    std::fs::write(&big, vec![b'a'; SYSTEM_PROMPT_FILE_MAX as usize + 1]).unwrap();
+    let bad_utf8 = dir.0.join("bad.txt");
+    std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+    let valid = dir.0.join("valid.txt");
+    std::fs::write(&valid, b"RULE").unwrap();
+    let link = dir.0.join("link.txt");
+    std::os::unix::fs::symlink(&valid, &link).unwrap();
+    for (name, path) in [
+        ("missing", dir.0.join("missing.txt")),
+        ("directory", dir.0.clone()),
+        ("empty", empty),
+        ("whitespace", blank),
+        ("oversized", big),
+        ("non-utf8", bad_utf8),
+        ("non-regular", PathBuf::from("/dev/null")),
+        ("symlink", link),
+    ] {
+        let path = path.to_string_lossy().into_owned();
+        let (flow, stderr) = run(&path);
+        assert_eq!(flow, Flow::Exit(2), "{name}: {stderr}");
+        assert!(stderr.contains("--system-prompt-file"), "{name}: {stderr}");
+    }
+}
+
+#[test]
 fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
     let plan = Plan {
         serial: false,
@@ -2209,6 +2304,7 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
         api_key_file: Some("/secret/api_key.txt".into()),
         open_in_container: false,
         no_update_check: true,
+        system_prompt: Some("RULE".into()),
     };
     let env = |k: &str| match k {
         "CRUCIBLE_EXACT" => Some("1".into()),
@@ -2232,9 +2328,11 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
         "pd.json",
         "adapter.safetensors",
         "dflash/model",
+        "RULE",
     ] {
         assert!(!serialized.contains(forbidden), "leaked {forbidden} in {serialized}");
     }
+    assert!(matches!(flags.get("system_prompt_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("dflash_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("dflash_tree"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("lora_enabled"), Some(Value::Bool(true))));

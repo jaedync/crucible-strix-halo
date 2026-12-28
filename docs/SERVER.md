@@ -191,6 +191,14 @@ The server keeps only a SHA-256 digest and never logs the key.
 Every route except `GET /health` requires `Authorization: Bearer KEY` or `x-api-key: KEY`.
 Duplicate auth headers return HTTP 400. Missing or invalid keys return HTTP 401 (`authentication_error` with `WWW-Authenticate: Bearer`) and log `crucible_error` with reason `auth`.
 
+### System prompt file (`--system-prompt-file`)
+
+Use `--system-prompt-file PATH` to prepend a fixed text block to the first system message of every chat request on every model family, including native encoders such as NemoChonk that have no checkpoint chat template.
+`PATH` is expanded (`~`) and must name a regular UTF-8 file (not a symbolic link) of 1 to 65536 bytes. The server opens the file once, checks the opened descriptor, trims leading and trailing whitespace, and exits with code 2 before loading the model when the file is missing, unreadable, a link, not regular, empty, or larger than the limit.
+
+If the chat starts with a `system` message, its content becomes `<file text>\n\n<message content>`; a whitespace-only system message becomes the file text. If the chat has no leading system message, the server adds one with the file text. A leading list of text parts gets the file text as a new first text part. Later system messages are unchanged.
+The server reads the file once at start, so restart the server to apply edits. `GET /v1/identity` reports `system_prompt_enabled` as a boolean and the startup banner prints `System prompt file: on`; neither exposes the path or text. The prompt-rendering routes `/apply-template` and `/tokenize` do return the rendered prompt text and its token IDs, which include the file text because that is what the model receives.
+
 ### Tokenize and apply the template (`POST /tokenize`, `POST /v1/tokenize`, `POST /apply-template`)
 
 These CPU-only routes accept OpenAI request shapes without touching the engine, queue, or cache.

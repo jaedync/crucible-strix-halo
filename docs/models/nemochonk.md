@@ -118,6 +118,12 @@ hf download OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored abliteration_edit.s
   --ablate ~/models/ablation/nemochonk-openuncensored/abliteration_edit.safetensors
 ```
 
+### System prompt file (`--system-prompt-file`, opt in)
+
+NemoChonk uses Crucible's native Mistral v15 chat encoder, so the checkpoint has no `chat_template.jinja` to edit.
+To prepend an always-on working protocol or persona block to every chat request, pass a text file with
+`--system-prompt-file PATH` (see the [server guide](../SERVER.md)).
+
 ### Optional DFlash2 drafters (`--dflash` and `--dflash-tree`, opt in)
 
 **Built-in MTP-3 (omit `--dflash`) is the recommended default.**
