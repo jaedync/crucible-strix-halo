@@ -14,6 +14,8 @@ pub(crate) struct ChoiceEnd {
     /// The choice object. Null in a stream: the client already has the choice.
     pub(super) choice: Value,
     pub(super) usage: Dict,
+    /// Queue wait of this choice's turn, for the shared response header.
+    pub(super) queue_wait_ms: Option<u64>,
 }
 
 /// The counters of completion_tokens_details. The other values of it describe one choice, so the first one stays.
@@ -49,14 +51,22 @@ impl CompletionResponse {
 
     /// Send what the choices share: the whole body, or the end of the stream.
     pub(crate) fn finish_choices(&mut self, wire: &mut Wire, ends: Vec<ChoiceEnd>) -> Res<()> {
-        let (choices, usages): (Vec<Value>, Vec<Dict>) = ends.into_iter().map(|end| (end.choice, end.usage)).unzip();
+        let mut choices = Vec::with_capacity(ends.len());
+        let mut usages = Vec::with_capacity(ends.len());
+        let mut waits = Vec::with_capacity(ends.len());
+        for end in ends {
+            choices.push(end.choice);
+            usages.push(end.usage);
+            waits.push(end.queue_wait_ms);
+        }
         let usage = Value::Dict(merged_usage(self.prompt_count, &usages));
         let mut body = self.base.clone();
         if !self.request.stream {
             body.insert("object".into(), Value::str(self.whole_object()));
             body.insert("choices".into(), Value::List(choices));
             body.insert("usage".into(), usage);
-            return self.send_json(wire, Value::Dict(body));
+            let queue_wait = crate::handler::queue_wait::max_queue_wait_ms(waits);
+            return self.send_json(wire, Value::Dict(body), queue_wait);
         }
         if self.request.include_usage {
             body.insert("choices".into(), Value::List(vec![]));

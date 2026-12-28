@@ -19,6 +19,7 @@ use std::sync::Arc;
 mod choices;
 mod pro;
 mod query;
+pub(crate) mod queue_wait;
 mod requests;
 mod retry;
 #[cfg(test)]
