@@ -294,11 +294,13 @@ Every safety invariant was broken by at least one model mutant or defect check t
 Run the trace invariant check, conformance replay, code mutants, and layout probe from the repository root:
 
 ```bash
-python3 tests/formal/hy41-paged-kv/check_traces.py
+python3 tests/formal/hy41-paged-kv/check_traces.py --quint "$(command -v quint)"
 python3 tests/formal/hy41-paged-kv/replay.py
 python3 tests/formal/hy41-paged-kv/code_mutants.py
 g++ -std=c++20 -O2 -UNDEBUG -fsanitize=address,undefined -pthread tests/formal/hy41-paged-kv/engine_rules_probe.cpp -o /tmp/hy41_probe && /tmp/hy41_probe
 ```
 
-Run Quint 0.33.1 (`quint verify --backend=tlc` and `quint run --mbt`) on `hy41PagedKv.qnt` using `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+Run `quint verify --backend=tlc` (Quint 0.33.1) on `hy41PagedKv.qnt` using `fv.json`.
+Run `quint run --mbt` on `hy41PagedKv.qnt` to regenerate `traces.itf.jsonl.gz`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
 Run one `quint verify` command at a time on a machine because Quint's Apalache compiler binds local port `8822`.

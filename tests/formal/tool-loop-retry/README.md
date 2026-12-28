@@ -108,5 +108,7 @@ cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- 
 python3 -I tests/formal/tool-loop-retry/code_mutants.py
 ```
 
-Run `quint verify --backend=tlc` and `quint run --mbt` on `toolLoopRetry.qnt` using the variants, invariants, and trace settings in `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+Run `quint verify --backend=tlc` on `toolLoopRetry.qnt` using the variants and invariants in `fv.json`.
+Run `quint run --mbt` on `toolLoopRetry.qnt` using `fv.json` to rebuild `traces.itf.jsonl.gz`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
 Check covered-file drift against `syncCommit` in `fv.json` with `git diff --name-only`.

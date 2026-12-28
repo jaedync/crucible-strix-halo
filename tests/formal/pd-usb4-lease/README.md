@@ -296,7 +296,7 @@ python3 tests/formal/pd-usb4-lease/code_mutants.py              # product change
 python3 -I tests/formal/pd-usb4-lease/platform_probe.py
 ```
 
-- Run Quint 0.33.1 on `pdLease.qnt` using the check variants and trace settings in `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+- Run `quint verify --backend=tlc` (Quint 0.33.1) on `pdLease.qnt` using the variants in `fv.json`. See [tests/formal/README.md](../README.md#how-to-run-checks).
 - `replay.py --repro` needs `unshare` and `tc`. It adds a 2 ms network delay in a private network namespace.
-- When a covered file in `fv.json` changes, compare the change with `pdLease.qnt` and update `syncCommit`.
+- When a covered file in `fv.json` changes, compare it with `pdLease.qnt`. Update `syncCommit` after review.
 - After a model change, regenerate `traces/pdLease.itf.jsonl.gz` with `quint run --mbt`.

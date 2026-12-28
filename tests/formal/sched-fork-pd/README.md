@@ -527,8 +527,7 @@ g++ -std=c++20 -O1 -UNDEBUG -DMODULAR_BUILD=1 -I engine tests/formal/sched-fork-
   -o build/engine_rules_probe && build/engine_rules_probe
 ```
 
-- Run Quint 0.33.1 (`quint verify --backend=tlc`) on `schedForkPd.qnt` using the check variants and invariants in `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+- Run `quint verify --backend=tlc` (Quint 0.33.1) on `schedForkPd.qnt` using the variants and invariants in `fv.json`. See [tests/formal/README.md](../README.md#how-to-run-checks).
 - `make_traces.mjs` records the 30 trace plans used to build `traces.itf.jsonl.gz` with `quint run --mbt`.
 - The line numbers in the model comments and `mirrors` fields match `syncCommit`.
-- A pass check that finds a violation checks each property alone to name the broken one. That extra pass takes several minutes.
-- When you change the scheduler, run `git diff --name-only` against `syncCommit` for the covered files in `fv.json`. Compare each change with the model, update `syncCommit`, rerun all checks, and regenerate the traces.
+- After a scheduler change, list modified covered files with `git diff --name-only` against `syncCommit` in `fv.json`. Compare each change with `schedForkPd.qnt`. Update `syncCommit` after review. Rerun the TLC checks in `fv.json`. Regenerate `traces.itf.jsonl.gz` after any model change.

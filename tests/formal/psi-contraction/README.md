@@ -184,12 +184,13 @@ Run one TLC check at a time because Quint's Apalache compiler binds a local port
 
 ```sh
 record=tests/formal/psi-contraction
-python3 "$record/check_traces.py"
+python3 "$record/check_traces.py" --quint "$(command -v quint)"
 python3 "$record/replay.py"
 python3 "$record/code_mutants.py" --jobs 4
 ```
 
-Run `quint verify` on `psiContraction.qnt` using the variants and invariants in `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+Run `quint verify --backend=tlc` on `psiContraction.qnt` using the variants and invariants in `fv.json`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
 Check drift with `git diff --name-only` against `syncCommit` for the covered paths in `fv.json`.
 
 For the historical probe, use an empty scratch directory.

@@ -219,8 +219,8 @@ g++ -std=c++20 -I../../.. -I../../../engine engine_rules_probe.cpp -o /tmp/probe
 g++ -std=c++20 -I../../.. -I../../../engine repro.cpp -o /tmp/repro && /tmp/repro
 ```
 
-- Run Quint 0.33.1 (`quint verify --backend=tlc`) on `qsaKvSlab.qnt` using `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+- Run `quint verify --backend=tlc` (Quint 0.33.1) on `qsaKvSlab.qnt` using `fv.json`. See [tests/formal/README.md](../README.md#how-to-run-checks).
 - The model comments and `mirrors` fields cite line numbers at `1b4fcaa`.
 - Run one `quint verify` command at a time on a machine because Quint binds a local port.
-- When a file under `covers` changes, compare the change with `qsaKvSlab.qnt` and update `syncCommit`.
+- When a file under `covers` changes, compare it with `qsaKvSlab.qnt`. Update `syncCommit` after review.
 - After a model change, regenerate the trace archives with `quint run --mbt` for `fv.json`, `checkpoints.fv.json`, and `contraction.fv.json`.

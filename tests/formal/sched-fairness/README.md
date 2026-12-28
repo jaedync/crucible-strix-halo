@@ -112,5 +112,7 @@ Run the conformance replay and code mutants from the repository root:
 python3 tests/formal/sched-fairness/code_mutants.py
 ```
 
-Run Quint 0.33.1 on `schedFairness.qnt` using the check variants and trace settings in `fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+Run `quint verify --backend=tlc` (Quint 0.33.1) on `schedFairness.qnt` using the variants in `fv.json`.
+Run `quint run --mbt` using the `traces` block in `fv.json` to rebuild `traces.itf.jsonl.gz`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
 Check covered-file drift with `git diff --name-only` against `syncCommit` in `fv.json`.

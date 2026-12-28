@@ -143,8 +143,8 @@ python3 replay.py
 python3 code_mutants.py
 ```
 
-- Run Quint 0.33.1 (`quint verify --backend=tlc`) for `fv.json`, `store.fv.json`, and `ledger.fv.json` (see [tests/formal/README.md](../README.md#how-to-run-checks)).
+- Run `quint verify --backend=tlc` (Quint 0.33.1) on `siblings.qnt` (`fv.json`), `store.qnt` (`store.fv.json`), and `ledger.qnt` (`ledger.fv.json`). See [tests/formal/README.md](../README.md#how-to-run-checks).
 - Run one `quint verify` command at a time on a machine because Quint binds a local port.
 - The model comments and `mirrors` fields of `store.qnt` and `siblings.qnt` cite `4ea1f8d`, and those of `ledger.qnt` cite `cdc765a`. In #491, a prune gained a callback for each dropped checkpoint (`kv_spill_policy.h:52`). In #492, `kv_spill_io.h` gained memory-pressure rules outside these models. The separate record step in `store.qnt` and the old ledger paths in `ledger.qnt` cite `c257703`.
-- When a file under `covers` in a record changes, compare the change with the model and update `syncCommit`.
+- When a file under `covers` in a record changes, compare it with the model. Update `syncCommit` after review.
 - After a model change, regenerate the trace archives with `quint run --mbt` using the `traces` settings in each JSON record.
