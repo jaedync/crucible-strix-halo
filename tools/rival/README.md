@@ -26,7 +26,7 @@ The radar plots the lowest ratio per cell, inverts lower-is-better metrics, and 
 | Grade | Rule |
 | --- | --- |
 | **PASS** | Matches or exceeds the best rival and meets the target. |
-| **WARN** | Matches or exceeds the rival, misses a target, or omits C4 identical sampled (provisional 178 tok/s target from C4 diverse sampled; absent in v2 archive). |
+| **WARN** | Matches or exceeds the rival but misses a target, or omits C4 identical sampled (provisional 178 tok/s target from C4 diverse sampled; absent in v2 archive). |
 | **FAIL** | Trails a rival or omits a referenced metric. Worst metric sets the cell grade; worst cell sets the run grade. |
 
 | Check or exit code | Limit or value |

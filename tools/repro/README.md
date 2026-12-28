@@ -90,8 +90,9 @@ The test tool checks the public example only.
 Grading checks saved files on the public example and five hidden datasets.
 Queries execute in a read-only in-memory SQLite sandbox with an instruction limit and no shell access.
 
-`summary.json` reports passes per elapsed hour (`3,600 * total_passes / sum(task_seconds)`), retries, first valid call time, longest intra-turn token gap, and prompt reuse (`cached_tokens / input_tokens`).
-A 5,000-draw paired ticket bootstrap computes 95% intervals (2.5th to 97.5th percentiles) for sampled minus greedy and sampled divided by greedy.
+`rows.jsonl` records per-attempt `retries`, `first_valid_tool_call_s`, `longest_inter_token_gap_s`, and `prompt_reuse_rate` (`cached_tokens / prompt_tokens`).
+`summary.json` reports passes per elapsed hour (`3,600 * total_passes / sum(task_seconds)`).
+It adds 5,000-draw paired ticket bootstrap 95% intervals (2.5th to 97.5th percentiles) for sampled minus greedy and sampled divided by greedy.
 
 ## Historical Flash-Next rows
 

@@ -74,7 +74,8 @@ See [the miniature fixture](../../tests/kld_test_pack.py) for an offline example
 Call `Qwen4.from_snapshot(root, device="cpu")` on a verified local snapshot.
 The adapter applies the upstream PLE hash, cumulative compression counts, and recurrent mask.
 Each layer runs one complete sequence without a cache, keeping the last label outside the input.
-The indexer scores up to 1,024 queries per block and breaks ties by lower group ID, so masked future groups keep the tie order intact.
+The indexer scores up to 1,024 queries per block and breaks ties by lower group ID.
+Masked future groups do not change this tie order.
 The output head uses FP32 in both precision modes.
 Before a freeze, run `stream.verify_prefix` on all eight native rows of a 4,096-token case.
 Use a separate prefix and unconsumed label per probe, and compare positions, routing decisions, and logit bits.
@@ -103,7 +104,7 @@ CPU tests use the [host driver](../../tests/qualification/kld_host_driver.cc) an
 | Wire stream | Little-endian `uint32` length-prefixed JSON receipt (`behavior_complete=true`), one `KLDGT001` file (eight rows) per requested sequence, then a length-prefixed behavior array and exact EOF. |
 
 The last frame always sends behavior results, even when all sequences come from resume cache.
-The shipping arm sends two greedy captures (`output` and `repeat`) per task.
-Each capture records task ID, text, locked prompt digest, token count, and a `stop` or `eos` reason.
+Each shipping task record holds `task_id` and two greedy captures (`output` and `repeat`).
+Each capture holds `text`, `prompt_sha256`, `token_count`, and `stop_reason` (`stop` or `eos`).
 The diagnostic arm sends an empty array. Failed drivers discard staged blocks; interrupts keep only verified blocks.
 See [the binary reader](../qualification/kld_rows.py) and [capture code](../qualification/kld_capture.py).

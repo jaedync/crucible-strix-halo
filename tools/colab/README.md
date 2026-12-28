@@ -84,7 +84,7 @@ Add setup and transfer time separately, and use pilot data for scheduling.
 | Memory reserves and caps | 12 GiB reserve; max 32 capture sequences; packed allocator capped at 72 GiB (88 GiB with 90 GiB free) |
 
 Inspect `peak_reserved_bytes` and `max_sampled_device_bytes` in `traces.json` after a pilot.
-The second field samples free memory after loading and after each batch.
+The second field records the peak drop in free device memory sampled after loading and after each batch.
 
 ## Check the result
 

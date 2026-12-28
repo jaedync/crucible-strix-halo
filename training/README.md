@@ -22,4 +22,4 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 
 ## Lever ledger
 
-- Training-time-test fine-tune of the MTP block: open, sequenced after the decode megakernel (see [docs/ROADMAP.md](../docs/ROADMAP.md) item 1).
+- Training-time-test fine-tune of the MTP block ([docs/ROADMAP.md](../docs/ROADMAP.md) item 1): open, sequenced after the decode megakernel.
