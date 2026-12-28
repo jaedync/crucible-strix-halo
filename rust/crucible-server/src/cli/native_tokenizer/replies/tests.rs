@@ -225,3 +225,186 @@ fn nemochonk_thinking_off_appends_empty_think_pair_for_generation_only() {
     assert_eq!(&turn2_ids[..cache_cut], &turn1_ids[..cache_cut]);
     assert_eq!(&turn2_ids[turn2_ids.len() - 3..], &[4, i64::from(THINK), i64::from(END_THINK)]);
 }
+
+#[test]
+fn nemochonk_empty_think_covers_effort_words_adapters_count_tokens_breakpoints_and_json_format() {
+    use crate::api::{validate_request, ValidateOptions};
+    use crate::{anthropic, messages_api, responses_api, structured};
+    use crucible_chat::nemochonk::{self, Segment, END_THINK, THINK};
+
+    let mut on_opts = ValidateOptions::new("nano");
+    on_opts.call_form = Some("nemochonk".into());
+    on_opts.default_thinking = true;
+    on_opts.structured = true;
+    on_opts.vocab = 262_144;
+    let replies = memory();
+
+    let encode_bytes = |segs: &[Segment]| -> Vec<i64> {
+        let mut ids = Vec::new();
+        for seg in segs {
+            match seg {
+                Segment::Control(id) => ids.push(i64::from(*id)),
+                Segment::Text(t) => ids.extend(t.bytes().map(|b| 1000 + i64::from(b))),
+            }
+        }
+        ids
+    };
+
+    // 1. reasoning_effort: "off" and "none" disable thinking and append [THINK][/THINK]; "minimal" keeps thinking on.
+    for word in ["off", "none"] {
+        let body = Value::Dict(crate::dict! {
+            "messages" => vec![user("Answer directly.")],
+            "reasoning_effort" => word,
+        });
+        let req = validate_request(&body, "chat", &on_opts).unwrap();
+        assert!(!req.enable_thinking, "word={word}");
+        assert_eq!(req.effort_word.as_deref(), Some("low"), "word={word}");
+        let gen = NativeTokenizer::nemochonk_segments(&replies, &req, true, None, None).unwrap();
+        assert_eq!(&gen[gen.len() - 3..], &[Segment::Control(4), Segment::Control(THINK), Segment::Control(END_THINK)]);
+        let hist = NativeTokenizer::nemochonk_segments(&replies, &req, false, None, None).unwrap();
+        assert_eq!(hist.last(), Some(&Segment::Control(4)));
+    }
+    let minimal_body = Value::Dict(crate::dict! {
+        "messages" => vec![user("Solve briefly.")],
+        "reasoning_effort" => "minimal",
+    });
+    let req_minimal = validate_request(&minimal_body, "chat", &on_opts).unwrap();
+    assert!(req_minimal.enable_thinking);
+    assert_eq!(req_minimal.effort_word.as_deref(), Some("low"));
+    let min_segs = NativeTokenizer::nemochonk_segments(&replies, &req_minimal, true, None, None).unwrap();
+    assert_eq!(min_segs.last(), Some(&Segment::Control(4)));
+
+    // 2. /v1/messages thinking: {"type": "disabled"} appends [THINK][/THINK].
+    let msg_body = Value::Dict(crate::dict! {
+        "model" => "nano",
+        "max_tokens" => 32,
+        "messages" => vec![user("Direct answer.")],
+        "thinking" => crate::dict! {"type" => "disabled"},
+    });
+    let msg_chat = messages_api::chat_body(&msg_body).unwrap();
+    let msg_req = validate_request(&msg_chat, "chat", &on_opts).unwrap();
+    assert!(!msg_req.enable_thinking);
+    assert_eq!(msg_req.effort_word.as_deref(), Some("low"));
+    let msg_segs = NativeTokenizer::nemochonk_segments(&replies, &msg_req, true, None, None).unwrap();
+    assert_eq!(
+        &msg_segs[msg_segs.len() - 3..],
+        &[Segment::Control(4), Segment::Control(THINK), Segment::Control(END_THINK)]
+    );
+
+    // 3. /v1/responses reasoning: {"effort": "none"} appends [THINK][/THINK].
+    let resp_body = Value::Dict(crate::dict! {
+        "model" => "nano",
+        "input" => "Direct answer.",
+        "reasoning" => crate::dict! {"effort" => "none"},
+    });
+    let resp_chat = responses_api::chat_body(&resp_body).unwrap();
+    let resp_req = validate_request(&resp_chat, "chat", &on_opts).unwrap();
+    assert!(!resp_req.enable_thinking);
+    assert_eq!(resp_req.effort_word.as_deref(), Some("low"));
+    let resp_segs = NativeTokenizer::nemochonk_segments(&replies, &resp_req, true, None, None).unwrap();
+    assert_eq!(
+        &resp_segs[resp_segs.len() - 3..],
+        &[Segment::Control(4), Segment::Control(THINK), Segment::Control(END_THINK)]
+    );
+
+    // 4. /v1/messages/count_tokens +2 token parity between thinking disabled and thinking enabled at the same effort.
+    let count_disabled_body = Value::Dict(crate::dict! {
+        "model" => "nano",
+        "messages" => vec![user("Count tokens.")],
+        "thinking" => crate::dict! {"type" => "disabled"},
+        "output_config" => crate::dict! {"effort" => "low"},
+    });
+    let count_enabled_body = Value::Dict(crate::dict! {
+        "model" => "nano",
+        "messages" => vec![user("Count tokens.")],
+        "thinking" => crate::dict! {"type" => "enabled", "budget_tokens" => 1024},
+        "output_config" => crate::dict! {"effort" => "low"},
+    });
+    let count_disabled_req = validate_request(&anthropic::chat_body(&count_disabled_body).unwrap(), "chat", &on_opts).unwrap();
+    let count_enabled_req = validate_request(&anthropic::chat_body(&count_enabled_body).unwrap(), "chat", &on_opts).unwrap();
+    let disabled_ids = encode_bytes(&NativeTokenizer::nemochonk_segments(&replies, &count_disabled_req, true, None, None).unwrap());
+    let enabled_ids = encode_bytes(&NativeTokenizer::nemochonk_segments(&replies, &count_enabled_req, true, None, None).unwrap());
+    assert_eq!(disabled_ids.len(), enabled_ids.len() + 2);
+    assert_eq!(&disabled_ids[..enabled_ids.len()], enabled_ids.as_slice());
+    assert_eq!(&disabled_ids[enabled_ids.len()..], &[i64::from(THINK), i64::from(END_THINK)]);
+
+    // 5. enable_thinking: false with cache_breakpoints aligns breakpoints inside the pre-[THINK][/THINK] prefix.
+    let long_system = "System policy rule. ".repeat(6);
+    let long_user = "User context block. ".repeat(6);
+    let bp_api_body = Value::Dict(crate::dict! {
+        "model" => "nano",
+        "max_tokens" => 32,
+        "system" => vec![Value::Dict(crate::dict! {
+            "type" => "text",
+            "text" => long_system.as_str(),
+            "cache_control" => crate::dict! {"type" => "ephemeral"},
+        })],
+        "messages" => vec![Value::Dict(crate::dict! {
+            "role" => "user",
+            "content" => vec![Value::Dict(crate::dict! {
+                "type" => "text",
+                "text" => long_user.as_str(),
+                "cache_control" => crate::dict! {"type" => "ephemeral"},
+            })],
+        })],
+        "thinking" => crate::dict! {"type" => "disabled"},
+    });
+    let bp_chat = messages_api::chat_body(&bp_api_body).unwrap();
+    let mut bp_req = validate_request(&bp_chat, "chat", &on_opts).unwrap();
+    bp_req.cache_breakpoints =
+        anthropic::try_extract_cache_breakpoints_with_messages(&bp_api_body, &bp_req.messages).unwrap();
+    assert_eq!(bp_req.cache_breakpoints.len(), 2);
+    let bp_gen_segs = NativeTokenizer::nemochonk_segments(&replies, &bp_req, true, None, None).unwrap();
+    let bp_gen_ids = encode_bytes(&bp_gen_segs);
+    let bp_hist_ids = encode_bytes(&NativeTokenizer::nemochonk_segments(&replies, &bp_req, false, None, None).unwrap());
+    assert!(bp_gen_ids.starts_with(&bp_hist_ids));
+    assert_eq!(bp_gen_ids.len(), bp_hist_ids.len() + 2);
+    assert_eq!(nemochonk_cache_prefix_tokens(&bp_gen_ids) as usize, bp_hist_ids.len());
+    let last_bp = clamp_breakpoint_pos(bp_hist_ids.len(), bp_gen_ids.len(), &[]).unwrap();
+    assert!(last_bp > 0 && last_bp % PREFILL_CHECKPOINT_GRID as i64 == 0 && last_bp <= bp_hist_ids.len() as i64);
+    let spliced = splice_breakpoint_in_place(&bp_req.messages, &bp_req.cache_breakpoints[0], false).unwrap();
+    let probe_segs = NativeTokenizer::nemochonk_segments(&replies, &bp_req, false, Some(&spliced), None).unwrap();
+    let mut before_sentinel = Vec::new();
+    for seg in &probe_segs {
+        match seg {
+            Segment::Text(t) if t.contains(BREAKPOINT_SENTINEL) => {
+                let prefix = t.split(BREAKPOINT_SENTINEL).next().unwrap();
+                if !prefix.is_empty() {
+                    before_sentinel.push(Segment::Text(prefix.to_string()));
+                }
+                break;
+            }
+            Segment::Control(id) => before_sentinel.push(Segment::Control(*id)),
+            Segment::Text(t) => before_sentinel.push(Segment::Text(t.clone())),
+        }
+    }
+    let sys_prefix_ids = encode_bytes(&before_sentinel);
+    assert!(bp_gen_ids.starts_with(&sys_prefix_ids));
+    let sys_bp = clamp_breakpoint_pos(sys_prefix_ids.len(), bp_gen_ids.len(), &[]).unwrap();
+    assert!(sys_bp > 0 && sys_bp < last_bp);
+
+    // 6. enable_thinking: false with response_format: {"type": "json_object"} appends [THINK][/THINK]
+    //    and arms the grammar immediately (reasoning: 0).
+    let json_off_body = Value::Dict(crate::dict! {
+        "messages" => vec![user("Return JSON.")],
+        "enable_thinking" => false,
+        "response_format" => crate::dict! {"type" => "json_object"},
+    });
+    let json_off_req = validate_request(&json_off_body, "chat", &on_opts).unwrap();
+    assert!(!json_off_req.enable_thinking);
+    let off_wire = structured::engine_constraint(&json_off_req).unwrap();
+    assert!(matches!(off_wire.get("reasoning"), Some(Value::Int(0))));
+    let json_off_segs = NativeTokenizer::nemochonk_segments(&replies, &json_off_req, true, None, None).unwrap();
+    assert!(nemochonk::render(&json_off_segs).ends_with("[/INST][THINK][/THINK]"));
+
+    let json_on_body = Value::Dict(crate::dict! {
+        "messages" => vec![user("Return JSON.")],
+        "enable_thinking" => true,
+        "response_format" => crate::dict! {"type" => "json_object"},
+    });
+    let json_on_req = validate_request(&json_on_body, "chat", &on_opts).unwrap();
+    let on_wire = structured::engine_constraint(&json_on_req).unwrap();
+    assert!(matches!(on_wire.get("reasoning"), Some(Value::Int(1))));
+    let json_on_segs = NativeTokenizer::nemochonk_segments(&replies, &json_on_req, true, None, None).unwrap();
+    assert_eq!(json_on_segs.last(), Some(&Segment::Control(4)));
+}

@@ -4,7 +4,7 @@ mod output;
 mod prompt;
 
 pub use output::{dropped_controls, Delta, Parser};
-pub use prompt::{prompt, prompt_with_replies, render, Segment};
+pub use prompt::{append_empty_think, prompt, prompt_with_replies, render, Segment};
 
 use crate::tiktoken::Tiktoken;
 use crate::{Error, Result};

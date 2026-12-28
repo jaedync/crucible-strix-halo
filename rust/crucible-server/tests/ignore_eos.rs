@@ -67,9 +67,15 @@ impl Conn for RecordingConn {
 /// Scripted family tokenizer + backend that respects `request.ignore_eos` just like the real engine (`stop_ids: []`).
 struct ScriptEngine {
     family: &'static str,
-    eos_id: i64,
+    stop_ids: Vec<i64>,
     vocab: HashMap<i64, String>,
     generated: Vec<i64>,
+    think_close: Option<Vec<i64>>,
+    think_end: Option<i64>,
+    repeat: bool,
+    constraint_ready: bool,
+    sessions: i64,
+    force_stop_reason: bool,
     seen_stop_ids: Mutex<Vec<Vec<i64>>>,
     seen_requests: Mutex<Vec<Request>>,
 }
@@ -84,16 +90,56 @@ impl ScriptEngine {
         }
         Self {
             family,
-            eos_id,
+            stop_ids: vec![eos_id],
             vocab,
             generated,
+            think_close: None,
+            think_end: None,
+            repeat: false,
+            constraint_ready: false,
+            sessions: 1,
+            force_stop_reason: false,
             seen_stop_ids: Mutex::new(vec![]),
             seen_requests: Mutex::new(vec![]),
         }
     }
 
+    fn with_stop_ids(mut self, stop_ids: Vec<i64>) -> Self {
+        self.stop_ids = stop_ids;
+        self
+    }
+
+    fn with_think_close(mut self, close: Vec<i64>, end: i64, extra_vocab: &[(&str, i64)]) -> Self {
+        for (text, id) in extra_vocab {
+            self.vocab.entry(*id).or_insert_with(|| (*text).to_string());
+        }
+        self.think_close = Some(close);
+        self.think_end = Some(end);
+        self
+    }
+
+    fn with_repeat(mut self) -> Self {
+        self.repeat = true;
+        self
+    }
+
+    fn with_constraints(mut self) -> Self {
+        self.constraint_ready = true;
+        self
+    }
+
+    fn with_sessions(mut self, sessions: i64) -> Self {
+        self.sessions = sessions;
+        self
+    }
+
+    fn with_force_stop_reason(mut self) -> Self {
+        self.force_stop_reason = true;
+        self
+    }
+
     fn piece(&self, id: i64) -> String {
-        if id == self.eos_id {
+        if self.stop_ids.contains(&id) {
             return String::new();
         }
         self.vocab.get(&id).cloned().unwrap_or_default()
@@ -102,16 +148,27 @@ impl ScriptEngine {
 
 impl Tokenizer for ScriptEngine {
     fn has(&self, name: &str) -> bool {
-        matches!(name, "end_of_turn_text_ids") && self.family != "nemochonk"
+        match name {
+            "end_of_turn_text_ids" => self.family != "nemochonk",
+            "think_close_ids" => self.think_close.is_some(),
+            "think_end_id" => self.think_end.is_some(),
+            _ => false,
+        }
     }
     fn flag(&self, name: &str) -> bool {
         name == self.family
     }
     fn stop_ids(&self) -> Res<Vec<i64>> {
-        Ok(vec![self.eos_id])
+        Ok(self.stop_ids.clone())
+    }
+    fn think_close_ids(&self) -> Res<Vec<i64>> {
+        Ok(self.think_close.clone().unwrap_or_default())
+    }
+    fn think_end_id(&self) -> Value {
+        self.think_end.map_or(Value::Null, Value::Int)
     }
     fn end_of_turn_text_ids(&self, token: i64) -> Res<Option<Vec<i64>>> {
-        if token == self.eos_id && self.family != "nemochonk" {
+        if self.stop_ids.contains(&token) && self.family != "nemochonk" {
             Ok(Some(vec![9999]))
         } else {
             Ok(None)
@@ -139,13 +196,18 @@ impl Tokenizer for ScriptEngine {
 
 impl Backend for ScriptEngine {
     fn submit(&self, ids: &[i64], request: &Request, _: &Dict) -> Res<JobRef> {
-        let stop_ids = if request.ignore_eos { vec![] } else { vec![self.eos_id] };
+        let stop_ids = if request.ignore_eos { vec![] } else { self.stop_ids.clone() };
         self.seen_stop_ids.lock().unwrap().push(stop_ids.clone());
         self.seen_requests.lock().unwrap().push(request.clone());
         let mut events = Vec::new();
         let mut emitted = 0usize;
         let mut stopped = false;
-        for &tok in self.generated.iter().take(request.max_tokens as usize) {
+        let iter: Box<dyn Iterator<Item = i64> + '_> = if self.repeat {
+            Box::new(self.generated.iter().copied().cycle().take(request.max_tokens as usize))
+        } else {
+            Box::new(self.generated.iter().copied().take(request.max_tokens as usize))
+        };
+        for tok in iter {
             events.push(Value::Dict(dict! {"event" => "token", "id" => tok}));
             emitted += 1;
             if stop_ids.contains(&tok) {
@@ -153,7 +215,7 @@ impl Backend for ScriptEngine {
                 break;
             }
         }
-        let reason = if stopped { "stop" } else { "length" };
+        let reason = if stopped || self.force_stop_reason { "stop" } else { "length" };
         events.push(Value::Dict(dict! {
             "event" => "done",
             "finish_reason" => reason,
@@ -161,6 +223,12 @@ impl Backend for ScriptEngine {
             "completion_tokens" => emitted as i64
         }));
         Ok(QueueJob::new(events))
+    }
+    fn choice_slots(&self) -> i64 {
+        self.sessions
+    }
+    fn constraint_ready(&self) -> bool {
+        self.constraint_ready
     }
     fn context(&self) -> Value {
         Value::Int(4096)
@@ -199,10 +267,9 @@ fn post(service: &Service, path: &str, body: &str) -> (u16, String, Vec<Value>) 
     let rec = handler.wire.conn.into_any().downcast::<RecordingConn>().unwrap();
     let status = *rec.status.first().expect("HTTP status");
     let joined = rec.writes.concat();
-    let events = rec
-        .writes
-        .iter()
-        .filter_map(|w| w.strip_prefix("data: ").map(str::trim))
+    let events = joined
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: ").map(str::trim))
         .filter(|s| !s.is_empty() && *s != "[DONE]")
         .map(|s| pyjson::loads(s).unwrap_or_else(|e| panic!("bad SSE {s}: {e}")))
         .collect();
@@ -327,35 +394,59 @@ fn request_round_trip_and_build_job_wire_empty_stop_ids() {
 
 #[test]
 fn ignore_eos_continues_past_eos_across_families_and_respects_caller_stop() {
-    type FamilyCase<'a> = (&'a str, i64, Vec<(&'a str, i64)>);
+    type FamilyCase<'a> = (&'a str, Vec<i64>, Vec<(&'a str, i64)>, &'a str);
     let families: &[FamilyCase<'_>] = &[
-        ("qwen4", 248046, vec![("Hello", 1001), ("", 248046), (" world", 1002), ("!", 1003)]),
-        ("nemochonk", 2, vec![("Hello", 1001), ("", 2), (" world", 1002), ("!", 1003)]),
+        ("qwen4", vec![248_046, 248_044], vec![("Hello", 1001), ("", 248_046), (" world", 1002), ("!", 1003)], "Hello world!"),
+        ("nemochonk", vec![2], vec![("Hello", 1001), ("", 2), (" world", 1002), ("!", 1003)], "Hello world!"),
         (
             "inkling2",
-            i64::from(crucible_chat::inkling2::EOS_TOKEN_ID),
+            vec![i64::from(crucible_chat::inkling2::EOS_TOKEN_ID)],
             vec![
                 ("<|message_model|><|content_text|>", 1000),
                 ("Hello", 1001),
                 ("", i64::from(crucible_chat::inkling2::EOS_TOKEN_ID)),
                 (" world", 1002),
             ],
+            "Hello world",
         ),
         (
             "muse_glimmer",
-            i64::from(crucible_chat::muse_glimmer::EOS_TOKEN_ID),
+            vec![i64::from(crucible_chat::muse_glimmer::EOS_TOKEN_ID)],
             vec![
                 (" to=user<|message|>", 1000),
                 ("Hello", 1001),
                 ("", i64::from(crucible_chat::muse_glimmer::EOS_TOKEN_ID)),
                 (" world", 1002),
             ],
+            "Hello world",
+        ),
+        ("deepseekv41", vec![1], vec![("Hello", 1001), ("", 1), (" world", 1002), ("!", 1003)], "Hello world!"),
+        (
+            "glm5next",
+            vec![154_820, 154_827, 154_829],
+            vec![
+                ("</think>", 1000),
+                ("Hello", 1001),
+                ("", 154_820),
+                (" world", 1002),
+                ("", 154_827),
+                ("!", 1003),
+                ("", 154_829),
+            ],
+            "Hello world!",
+        ),
+        ("hy4", vec![120_025], vec![("Hello", 1001), ("", 120_025), (" world", 1002), ("!", 1003)], "Hello world!"),
+        (
+            "flashnext",
+            vec![248_046, 248_044],
+            vec![("Hello", 1001), ("", 248_046), (" world", 1002), ("", 248_044), ("!", 1003)],
+            "Hello world!",
         ),
     ];
 
-    for (family, eos_id, pieces) in families {
+    for (family, stop_ids, pieces, expected_text) in families {
         for stream in [false, true] {
-            let engine = Arc::new(ScriptEngine::new(family, *eos_id, pieces));
+            let engine = Arc::new(ScriptEngine::new(family, stop_ids[0], pieces).with_stop_ids(stop_ids.clone()));
             let opt = ServiceOptions {
                 model: "crucible".into(),
                 end_of_turn_guard: true,
@@ -377,11 +468,9 @@ fn ignore_eos_continues_past_eos_across_families_and_respects_caller_stop() {
                 let resp = j(&raw);
                 let choice = &resp.get("choices").unwrap().as_list().unwrap()[0];
                 assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{family}: {raw}");
-                let expected_text =
-                    if *family == "qwen4" || *family == "nemochonk" { "Hello world!" } else { "Hello world" };
                 assert_eq!(
                     choice.get("message").and_then(|m| m.get("content")).and_then(Value::as_str),
-                    Some(expected_text),
+                    Some(*expected_text),
                     "{family}: {raw}"
                 );
                 assert_py_eq(
@@ -407,8 +496,7 @@ fn ignore_eos_continues_past_eos_across_families_and_respects_caller_stop() {
                 }
                 assert_eq!(finish.as_deref(), Some("length"), "{family}: {raw}");
                 assert_py_eq(completion.as_ref().unwrap(), &Value::Int(max_tokens as i64));
-                let expected_text = if *family == "qwen4" || *family == "nemochonk" { "Hello world!" } else { "Hello world" };
-                assert_eq!(content, expected_text, "{family}: {raw}");
+                assert_eq!(content, *expected_text, "{family}: {raw}");
             }
 
             // 2. ignore_eos: false -> stops on EOS with finish_reason "stop".
@@ -457,6 +545,372 @@ fn ignore_eos_continues_past_eos_across_families_and_respects_caller_stop() {
             };
             assert_eq!(finish_stop.as_deref(), Some("stop"), "caller stop {family}: {raw_stop}");
         }
+    }
+}
+
+#[test]
+fn ignore_eos_with_default_thinking_and_auto_room_reaches_exact_max_tokens_without_forced_close() {
+    // 1. Default thinking + auto thinking_answer_room (None): test min_thinking_tokens skip, implicit answer_room,
+    //    and server-level max_thinking_tokens; ignore_eos: true must skip all three without splitting jobs.
+    let qwen_pieces: Vec<(&str, i64)> = (0..16).map(|i| ("step ", 1000 + i)).collect();
+    for (min_thinking, server_budget) in [(256, None), (0, None), (0, Some(4))] {
+        let engine = Arc::new(
+            ScriptEngine::new("qwen4", 248_046, &qwen_pieces).with_think_close(
+                vec![1098, 248_069],
+                248_069,
+                &[("CLOSE", 1098), ("</think>", 248_069)],
+            ),
+        );
+        let opt = ServiceOptions {
+            model: "crucible".into(),
+            default_thinking: true,
+            thinking_answer_room: None,
+            min_thinking_tokens: min_thinking,
+            max_thinking_tokens: server_budget,
+            thinking_loop_guard: true,
+            ..ServiceOptions::default()
+        };
+        let service = Service::new(engine.clone(), engine.clone(), opt, None, None, Arc::new(Lines::default()));
+        let body = r#"{"messages":[{"role":"user","content":"Think"}],"max_tokens":16,"ignore_eos":true}"#;
+        let (status, raw, _) = post(&service, "/v1/chat/completions", body);
+        assert_eq!(status, 200, "min={min_thinking} budget={server_budget:?}: {raw}");
+        let resp = j(&raw);
+        let choice = &resp.get("choices").unwrap().as_list().unwrap()[0];
+        let usage = resp.get("usage").unwrap();
+        let details = usage.get("completion_tokens_details");
+        assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{raw}");
+        assert_py_eq(usage.get("completion_tokens").unwrap(), &Value::Int(16));
+        assert!(
+            details.and_then(|d| d.get("reasoning_skipped_by")).is_none(),
+            "must not flip thinking off: {raw}"
+        );
+        assert!(
+            details.and_then(|d| d.get("reasoning_closed_by")).is_none(),
+            "must not force-close on implicit room or server budget: {raw}"
+        );
+        let reqs = engine.seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1, "must not split into continuation jobs: {raw}");
+        assert!(reqs[0].enable_thinking, "default thinking must stay enabled under ignore_eos");
+        assert!(service.thinking_loop_guard_active(&reqs[0]), "Stage 1 DRY guard must remain active");
+    }
+
+    // 2. Explicit per-request max_thinking_tokens is still honored under ignore_eos: true,
+    //    and NemoChonk repeated [THINK] loops past MAX_CLOSED_THOUGHTS (4) must never end short of max_tokens.
+    let nemo_pieces = [("[THINK]", 34), ("loop ", 1001)];
+    let nemo_opt = ServiceOptions {
+        model: "crucible".into(),
+        default_thinking: true,
+        thinking_answer_room: None,
+        thinking_loop_guard: true,
+        ..ServiceOptions::default()
+    };
+    let nemo_ignore = Arc::new(
+        ScriptEngine::new("nemochonk", 2, &nemo_pieces)
+            .with_repeat()
+            .with_think_close(vec![35], 35, &[("[/THINK]", 35)]),
+    );
+    let nemo_service =
+        Service::new(nemo_ignore.clone(), nemo_ignore.clone(), nemo_opt.clone(), None, None, Arc::new(Lines::default()));
+    let nemo_body =
+        r#"{"messages":[{"role":"user","content":"Loop"}],"max_tokens":30,"max_thinking_tokens":2,"ignore_eos":true}"#;
+    let (status, raw, _) = post(&nemo_service, "/v1/chat/completions", nemo_body);
+    assert_eq!(status, 200, "{raw}");
+    let resp = j(&raw);
+    let choice = &resp.get("choices").unwrap().as_list().unwrap()[0];
+    let usage = resp.get("usage").unwrap();
+    let details = usage.get("completion_tokens_details").unwrap();
+    assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{raw}");
+    assert_py_eq(usage.get("completion_tokens").unwrap(), &Value::Int(30));
+    assert_eq!(details.get("reasoning_closed_by").and_then(Value::as_str), Some("max_thinking_tokens"), "{raw}");
+    // Exactly 4 forced closes (initial job + 4 continuations = 5 jobs), then undisturbed decode to max_tokens.
+    assert_eq!(nemo_ignore.seen_requests.lock().unwrap().len(), 5, "{raw}");
+
+    // Without ignore_eos, hitting MAX_CLOSED_THOUGHTS still stops early at the 5th thought.
+    let nemo_normal = Arc::new(
+        ScriptEngine::new("nemochonk", 2, &nemo_pieces)
+            .with_repeat()
+            .with_think_close(vec![35], 35, &[("[/THINK]", 35)]),
+    );
+    let normal_service =
+        Service::new(nemo_normal.clone(), nemo_normal.clone(), nemo_opt, None, None, Arc::new(Lines::default()));
+    let normal_body =
+        r#"{"messages":[{"role":"user","content":"Loop"}],"max_tokens":30,"max_thinking_tokens":2,"ignore_eos":false}"#;
+    let (status, raw_normal, _) = post(&normal_service, "/v1/chat/completions", normal_body);
+    assert_eq!(status, 200, "{raw_normal}");
+    let normal_comp = j(&raw_normal).get("usage").and_then(|u| u.get("completion_tokens")).cloned().unwrap();
+    assert!(matches!(normal_comp, Value::Int(n) if n < 30), "expected early stop without ignore_eos: {raw_normal}");
+}
+
+#[test]
+fn ignore_eos_http_completions_messages_responses_and_count_tokens() {
+    let pieces = [("Hello", 1001), ("", 248_046), (" world", 1002), ("!", 1003)];
+    let max_tokens = pieces.len();
+
+    for use_extra in [false, true] {
+        let flag = if use_extra {
+            r#""extra_body":{"ignore_eos":true}"#
+        } else {
+            r#""ignore_eos":true"#
+        };
+        for stream in [false, true] {
+            let engine = Arc::new(ScriptEngine::new("qwen4", 248_046, &pieces));
+            let opt = ServiceOptions { model: "crucible".into(), default_thinking: false, ..ServiceOptions::default() };
+            let service = Service::new(engine.clone(), engine.clone(), opt, None, None, Arc::new(Lines::default()));
+
+            // 1. /v1/completions
+            let stream_opts = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
+            let comp_body = format!(
+                r#"{{"prompt":"Say hello","max_tokens":{max_tokens},{flag},"stream":{stream}{stream_opts}}}"#
+            );
+            let (status, raw, events) = post(&service, "/v1/completions", &comp_body);
+            assert_eq!(status, 200, "completions extra={use_extra} stream={stream}: {raw}");
+            assert_eq!(engine.seen_stop_ids.lock().unwrap().last().unwrap(), &Vec::<i64>::new());
+            if !stream {
+                let resp = j(&raw);
+                let choice = &resp.get("choices").unwrap().as_list().unwrap()[0];
+                assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{raw}");
+                assert_eq!(choice.get("text").and_then(Value::as_str), Some("Hello world!"), "{raw}");
+                assert_py_eq(
+                    resp.get("usage").and_then(|u| u.get("completion_tokens")).unwrap(),
+                    &Value::Int(max_tokens as i64),
+                );
+            } else {
+                let mut text = String::new();
+                let mut finish = None;
+                let mut comp = None;
+                for ev in &events {
+                    if let Some(c) = ev.get("choices").and_then(Value::as_list).and_then(|l| l.first()) {
+                        if let Some(t) = c.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                        if let Some(r) = c.get("finish_reason").and_then(Value::as_str) {
+                            finish = Some(r.to_string());
+                        }
+                    }
+                    if let Some(u) = ev.get("usage").and_then(|u| u.get("completion_tokens")) {
+                        comp = Some(u.clone());
+                    }
+                }
+                assert_eq!(text, "Hello world!", "{raw}");
+                assert_eq!(finish.as_deref(), Some("length"), "{raw}");
+                assert_py_eq(comp.as_ref().unwrap(), &Value::Int(max_tokens as i64));
+            }
+
+            // 2. /v1/messages -> stop_reason: "max_tokens"
+            let msg_body = format!(
+                r#"{{"model":"crucible","max_tokens":{max_tokens},"messages":[{{"role":"user","content":"Say hello"}}],{flag},"stream":{stream}}}"#
+            );
+            let (status, raw, events) = post(&service, "/v1/messages", &msg_body);
+            assert_eq!(status, 200, "messages extra={use_extra} stream={stream}: {raw}");
+            assert_eq!(engine.seen_stop_ids.lock().unwrap().last().unwrap(), &Vec::<i64>::new());
+            if !stream {
+                let resp = j(&raw);
+                assert_eq!(resp.get("stop_reason").and_then(Value::as_str), Some("max_tokens"), "{raw}");
+                assert_py_eq(
+                    resp.get("usage").and_then(|u| u.get("output_tokens")).unwrap(),
+                    &Value::Int(max_tokens as i64),
+                );
+                let text = resp
+                    .get("content")
+                    .and_then(Value::as_list)
+                    .and_then(|l| l.first())
+                    .and_then(|b| b.get("text"))
+                    .and_then(Value::as_str);
+                assert_eq!(text, Some("Hello world!"), "{raw}");
+            } else {
+                let mut text = String::new();
+                let mut stop_reason = None;
+                let mut out_tokens = None;
+                for ev in &events {
+                    if ev.get("type").and_then(Value::as_str) == Some("content_block_delta") {
+                        if let Some(t) = ev.get("delta").and_then(|d| d.get("text")).and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                    if ev.get("type").and_then(Value::as_str) == Some("message_delta") {
+                        stop_reason = ev
+                            .get("delta")
+                            .and_then(|d| d.get("stop_reason"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        out_tokens = ev.get("usage").and_then(|u| u.get("output_tokens")).cloned();
+                    }
+                }
+                assert_eq!(text, "Hello world!", "{raw}");
+                assert_eq!(stop_reason.as_deref(), Some("max_tokens"), "{raw}");
+                assert_py_eq(out_tokens.as_ref().unwrap(), &Value::Int(max_tokens as i64));
+            }
+
+            // 3. /v1/responses -> status: "incomplete", incomplete_details.reason: "max_output_tokens"
+            let resp_body = format!(
+                r#"{{"model":"crucible","input":"Say hello","max_output_tokens":{max_tokens},{flag},"stream":{stream}}}"#
+            );
+            let (status, raw, events) = post(&service, "/v1/responses", &resp_body);
+            assert_eq!(status, 200, "responses extra={use_extra} stream={stream}: {raw}");
+            assert_eq!(engine.seen_stop_ids.lock().unwrap().last().unwrap(), &Vec::<i64>::new());
+            if !stream {
+                let resp = j(&raw);
+                assert_eq!(resp.get("status").and_then(Value::as_str), Some("incomplete"), "{raw}");
+                assert_eq!(
+                    resp.get("incomplete_details").and_then(|d| d.get("reason")).and_then(Value::as_str),
+                    Some("max_output_tokens"),
+                    "{raw}"
+                );
+                assert_py_eq(
+                    resp.get("usage").and_then(|u| u.get("output_tokens")).unwrap(),
+                    &Value::Int(max_tokens as i64),
+                );
+            } else {
+                let final_ev = events
+                    .iter()
+                    .find(|ev| ev.get("type").and_then(Value::as_str) == Some("response.incomplete"))
+                    .unwrap_or_else(|| panic!("expected response.incomplete event: {raw}"));
+                let resp = final_ev.get("response").unwrap();
+                assert_eq!(resp.get("status").and_then(Value::as_str), Some("incomplete"), "{raw}");
+                assert_eq!(
+                    resp.get("incomplete_details").and_then(|d| d.get("reason")).and_then(Value::as_str),
+                    Some("max_output_tokens"),
+                    "{raw}"
+                );
+                assert_py_eq(
+                    resp.get("usage").and_then(|u| u.get("output_tokens")).unwrap(),
+                    &Value::Int(max_tokens as i64),
+                );
+            }
+        }
+
+        // 4. /v1/messages/count_tokens accepts ignore_eos top-level and via extra_body.
+        let engine = Arc::new(ScriptEngine::new("qwen4", 248_046, &pieces).with_constraints());
+        let opt = ServiceOptions { model: "crucible".into(), default_thinking: false, ..ServiceOptions::default() };
+        let service = Service::new(engine.clone(), engine.clone(), opt, None, None, Arc::new(Lines::default()));
+        let count_body = format!(
+            r#"{{"model":"crucible","messages":[{{"role":"user","content":"Say hello"}}],{flag}}}"#
+        );
+        let (status, raw, _) = post(&service, "/v1/messages/count_tokens", &count_body);
+        assert_eq!(status, 200, "count_tokens extra={use_extra}: {raw}");
+        assert_py_eq(j(&raw).get("input_tokens").unwrap(), &Value::Int(3));
+        assert!(engine.seen_requests.lock().unwrap().is_empty(), "count_tokens must not submit to backend");
+    }
+}
+
+#[test]
+fn ignore_eos_multiple_choices_n_gt_1_reaches_exact_max_tokens_per_choice() {
+    let pieces = [("Hello", 1001), ("", 248_046), (" world", 1002), ("!", 1003)];
+    let max_tokens = pieces.len();
+
+    for stream in [false, true] {
+        let engine = Arc::new(ScriptEngine::new("qwen4", 248_046, &pieces).with_sessions(4));
+        let opt = ServiceOptions { model: "crucible".into(), default_thinking: false, ..ServiceOptions::default() };
+        let service = Service::new(engine.clone(), engine.clone(), opt, None, None, Arc::new(Lines::default()));
+        let stream_opts = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"Say hello"}}],"max_tokens":{max_tokens},"n":2,"ignore_eos":true,"stream":{stream}{stream_opts}}}"#
+        );
+        let (status, raw, events) = post(&service, "/v1/chat/completions", &body);
+        assert_eq!(status, 200, "n=2 stream={stream}: {raw}");
+        let seen_stops = engine.seen_stop_ids.lock().unwrap();
+        assert_eq!(seen_stops.len(), 2, "expected 2 choice submissions");
+        assert!(seen_stops.iter().all(Vec::is_empty), "every choice must submit empty stop_ids: {seen_stops:?}");
+
+        if !stream {
+            let resp = j(&raw);
+            let choices = resp.get("choices").unwrap().as_list().unwrap();
+            assert_eq!(choices.len(), 2, "{raw}");
+            for (idx, choice) in choices.iter().enumerate() {
+                assert_py_eq(choice.get("index").unwrap(), &Value::Int(idx as i64));
+                assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{raw}");
+                assert_eq!(
+                    choice.get("message").and_then(|m| m.get("content")).and_then(Value::as_str),
+                    Some("Hello world!"),
+                    "{raw}"
+                );
+            }
+            assert_py_eq(
+                resp.get("usage").and_then(|u| u.get("completion_tokens")).unwrap(),
+                &Value::Int((2 * max_tokens) as i64),
+            );
+        } else {
+            let mut texts = [String::new(), String::new()];
+            let mut finishes: [Option<String>; 2] = [None, None];
+            let mut comp = None;
+            for ev in &events {
+                if let Some(c) = ev.get("choices").and_then(Value::as_list).and_then(|l| l.first()) {
+                    if let Some(Value::Int(idx)) = c.get("index") {
+                        let i = *idx as usize;
+                        if let Some(s) = c.get("delta").and_then(|d| d.get("content")).and_then(Value::as_str) {
+                            texts[i].push_str(s);
+                        }
+                        if let Some(r) = c.get("finish_reason").and_then(Value::as_str) {
+                            finishes[i] = Some(r.to_string());
+                        }
+                    }
+                }
+                if let Some(u) = ev.get("usage").and_then(|u| u.get("completion_tokens")) {
+                    comp = Some(u.clone());
+                }
+            }
+            assert_eq!(texts, ["Hello world!".to_string(), "Hello world!".to_string()], "{raw}");
+            assert_eq!(finishes, [Some("length".to_string()), Some("length".to_string())], "{raw}");
+            assert_py_eq(comp.as_ref().unwrap(), &Value::Int((2 * max_tokens) as i64));
+        }
+    }
+}
+
+#[test]
+fn ignore_eos_suppresses_tool_call_retry() {
+    let malformed = [
+        ("<tool_call>\n<function=read>\n<parameter=path>oops</tool_call>", 1001),
+        ("", 248_046),
+        (" trailing", 1002),
+    ];
+    let tools = r#"[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]"#;
+    let opt = ServiceOptions {
+        model: "crucible".into(),
+        default_thinking: false,
+        end_of_turn_guard: false,
+        tool_call_retry: true,
+        ..ServiceOptions::default()
+    };
+
+    // Baseline: with ignore_eos: false, EOS ends the malformed call and --tool-call-retry submits a constrained retry.
+    let baseline_log = Arc::new(Lines::default());
+    let baseline_engine = Arc::new(ScriptEngine::new("qwen4", 248_046, &malformed).with_constraints());
+    let baseline_service =
+        Service::new(baseline_engine.clone(), baseline_engine.clone(), opt.clone(), None, None, baseline_log.clone());
+    let body_off = format!(
+        r#"{{"messages":[{{"role":"user","content":"Read"}}],"max_tokens":80,"tools":{tools},"ignore_eos":false}}"#
+    );
+    let (status, raw, _) = post(&baseline_service, "/v1/chat/completions", &body_off);
+    assert_eq!(status, 200, "{raw}");
+    let baseline_reqs = baseline_engine.seen_requests.lock().unwrap();
+    assert_eq!(baseline_reqs.len(), 2, "baseline must run a constrained retry job: {raw}");
+    assert!(baseline_reqs[1].constraint.is_some(), "retry job must carry forced-call grammar");
+    assert!(baseline_log.emitted().iter().any(|l| l.starts_with("crucible_tool_call_retry ")));
+
+    // Under ignore_eos: true (both normal finish_reason="length" and even if an engine reports "stop"),
+    // --tool-call-retry must never submit a retry job.
+    for force_stop in [false, true] {
+        let log = Arc::new(Lines::default());
+        let mut eng = ScriptEngine::new("qwen4", 248_046, &malformed).with_constraints().with_repeat();
+        if force_stop {
+            eng = eng.with_force_stop_reason();
+        }
+        let engine = Arc::new(eng);
+        let service = Service::new(engine.clone(), engine.clone(), opt.clone(), None, None, log.clone());
+        let body_on = format!(
+            r#"{{"messages":[{{"role":"user","content":"Read"}}],"max_tokens":80,"tools":{tools},"ignore_eos":true}}"#
+        );
+        let (status, raw, _) = post(&service, "/v1/chat/completions", &body_on);
+        assert_eq!(status, 200, "force_stop={force_stop}: {raw}");
+        assert_eq!(
+            engine.seen_requests.lock().unwrap().len(),
+            1,
+            "ignore_eos must suppress tool-call retry (force_stop={force_stop}): {raw}"
+        );
+        assert!(
+            !log.emitted().iter().any(|l| l.starts_with("crucible_tool_call_retry ")),
+            "must not emit retry metric under ignore_eos"
+        );
     }
 }
 

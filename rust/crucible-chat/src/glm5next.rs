@@ -789,6 +789,7 @@ enum ParserState {
 #[derive(Clone, Debug)]
 pub struct Glm5NextStreamParser {
     state: ParserState,
+    ignore_eos: bool,
     eos_seen: bool,
     finish_reason: Option<String>,
     buf: String,
@@ -812,6 +813,7 @@ impl Glm5NextStreamParser {
     pub fn new(starts_in_thinking: bool) -> Self {
         Glm5NextStreamParser {
             state: if starts_in_thinking { ParserState::Thinking } else { ParserState::Content },
+            ignore_eos: false,
             eos_seen: false,
             finish_reason: None,
             buf: String::new(),
@@ -822,6 +824,11 @@ impl Glm5NextStreamParser {
             tool_calls: Vec::new(),
             malformed: Vec::new(),
         }
+    }
+
+    pub fn with_ignore_eos(mut self, ignore_eos: bool) -> Self {
+        self.ignore_eos = ignore_eos;
+        self
     }
 
     pub fn stopped(&self) -> bool {
@@ -838,10 +845,11 @@ impl Glm5NextStreamParser {
             return delta;
         }
         self.buf.push_str(text);
-        if let Some(id) = token_id {
-            if EOS_TOKEN_IDS.contains(&id) && !STOP_TAGS.iter().any(|t| text.contains(t)) {
-                self.buf.push_str(ENDOFTEXT_TOKEN);
-            }
+        if !self.ignore_eos
+            && token_id.is_some_and(|id| EOS_TOKEN_IDS.contains(&id))
+            && !STOP_TAGS.iter().any(|t| text.contains(t))
+        {
+            self.buf.push_str(ENDOFTEXT_TOKEN);
         }
         self.pump(&mut delta, false);
         delta
@@ -1056,5 +1064,44 @@ mod tests {
         assert_eq!(EOS_TOKEN_IDS, [154_820, 154_827, 154_829]);
         assert_eq!(IMAGE_TOKEN_ID, 154_854);
         assert_eq!(VIDEO_TOKEN_ID, 154_855);
+    }
+
+    #[test]
+    fn stream_parser_with_ignore_eos_continues_past_eos_tokens() {
+        for eos in EOS_TOKEN_IDS {
+            let mut normal = Glm5NextStreamParser::new(false);
+            let _ = normal.feed_token(Some(100), "hi");
+            let _ = normal.feed_token(Some(eos), "");
+            let after = normal.feed_token(Some(101), " dropped");
+            assert!(normal.stopped(), "eos={eos}");
+            assert!(after.content.is_empty(), "eos={eos}");
+        }
+
+        let mut parser = Glm5NextStreamParser::new(true).with_ignore_eos(true);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for (id, text) in [
+            (Some(100), "plan"),
+            (Some(EOS_TOKEN_IDS[0]), ""),
+            (Some(101), " more"),
+            (Some(102), "</think>Hello"),
+            (Some(EOS_TOKEN_IDS[1]), ""),
+            (Some(103), " world"),
+            (Some(EOS_TOKEN_IDS[2]), ""),
+            (Some(104), "!"),
+        ] {
+            let delta = parser.feed_token(id, text);
+            reasoning.push_str(&delta.reasoning_content);
+            content.push_str(&delta.content);
+        }
+        assert!(!parser.stopped());
+        let done = parser.finish("length");
+        reasoning.push_str(&done.tail_reasoning_content);
+        content.push_str(&done.tail_content);
+        assert_eq!(done.finish_reason, "length");
+        assert_eq!(reasoning, "plan more");
+        assert_eq!(content, "Hello world!");
+        assert_eq!(done.reasoning_content, "plan more");
+        assert_eq!(done.content, "Hello world!");
     }
 }
