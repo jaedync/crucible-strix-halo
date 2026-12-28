@@ -426,7 +426,8 @@ fn pass_rows(op: &str, specs: &[i64], packed_rows: &str, streams: i64) -> (Vec<i
 #[test]
 fn test_a_packed_pass_counts_the_rows_of_every_speculative_decoder() {
     assert_eq!(pass_rows("verify_step", &[2, 0], "", 8), (vec![4], vec![2])); // 3 + 1
-    assert_eq!(pass_rows("verify_step", &[3, 3, 0], "", 8), (vec![8], vec![3])); // capped at the 8 rows of a pass
+    assert_eq!(pass_rows("verify_step", &[3, 3, 0], "", 8), (vec![9], vec![3])); // 4 + 4 + 1 within Flash-Next C=3 16-row cap
+    assert_eq!(pass_rows("verify_step", &[7, 7, 7], "", 8), (vec![16], vec![3])); // capped at the 16 rows of a Flash-Next C=3 pass
     assert_eq!(pass_rows("verify_step", &[0, 0, 0], "", 8), (vec![3], vec![3]));
     assert_eq!(pass_rows("step", &[7, 7], "", 8), (vec![2], vec![2])); // a plain step has one row per decoder
     assert_eq!(pass_rows("spec_step", &[7], "", 8), (vec![8], vec![1]));
@@ -455,9 +456,12 @@ fn test_a_payload_without_spec_still_counts_one_row_each() {
 
 #[test]
 fn test_the_default_pass_is_16_rows_from_4_decoders() {
-    // CRUCIBLE_PACKED_ROWS unset: engine/runtime/packed_rows_option.h, 16 rows from 4 decoders, else 8.
+    // CRUCIBLE_PACKED_ROWS unset: engine/runtime/packed_rows_option.h, Flash-Next widens to 16 rows at C=2..3
+    // (when slots >= 4) and stays at 8 at C=1 or slots < 4.
     assert_eq!(pass_rows("verify_step", &[7, 7, 7, 7], "", 8), (vec![16], vec![4]));
-    assert_eq!(pass_rows("verify_step", &[7, 7, 7], "", 8), (vec![8], vec![3]));
+    assert_eq!(pass_rows("verify_step", &[7, 7, 7], "", 8), (vec![16], vec![3]));
+    assert_eq!(pass_rows("verify_step", &[7, 7], "", 8), (vec![16], vec![2]));
+    assert_eq!(pass_rows("verify_step", &[7], "", 8), (vec![8], vec![1]));
     assert_eq!(pass_rows("verify_step", &[0, 0, 0, 0], "", 8), (vec![4], vec![4]));
     assert_eq!(pass_rows("verify_step", &[7, 7, 7, 7], "", 3), (vec![8], vec![4]));
     // fewer than 4 slots: no wide pass

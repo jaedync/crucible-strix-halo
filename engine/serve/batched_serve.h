@@ -189,7 +189,7 @@ class BatchedServeLoop {
     if (!ConfigurePassRows()) return 2;
     if (cache && settings.dflash.empty()) cache->SetMtp(spec_.get());
     if (paged_pd_ && settings.dflash.empty()) paged_pd_->SetMtp(spec_.get());
-    engine.WarmPlans(std::max(session.PassRows(), session.PackedCap(layout.streams)));
+    engine.WarmPlans(session.MaxPackedCap());
     HIP_OK(hipDeviceSynchronize());
     // `memory ready` comes before the slots and checkpoints; this is the headroom that the cache really has.
     Engine::ReportMemory("serve");

@@ -251,6 +251,13 @@ class BatchSession {
     const int cap = PackedPassRowCap(pass_rows_, wide_from_, decoders);
     return wide_from_ > 0 ? std::min(engine_max_pass_rows_, cap) : cap;
   }
+  // Largest packed verification pass width reachable for 1..slots_ active decoders (non-monotonic caps,
+  // e.g. Qwen4 C=3 at 24 vs C=4 at 16, require scanning 1..slots_ rather than only PackedCap(slots_)).
+  int MaxPackedCap() const {
+    int cap = 0;
+    for (int c = 1; c <= slots_; ++c) cap = std::max(cap, PackedCap(c));
+    return std::max(pass_rows_, cap);
+  }
 
   // One packed verification pass over every listed request (G6d). Speculative requests propose drafts within
   // their row caps; plain requests take one row. Each request's output equals its solo steps.
