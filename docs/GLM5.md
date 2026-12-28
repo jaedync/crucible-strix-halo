@@ -1,65 +1,73 @@
 # GLM-5.3-Flash
 
-Crucible supports `Glm5NextForConditionalGeneration` (GLM-5.3-Flash, `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`, `101.437 GiB`) on AMD Strix Halo (`gfx1151`) through the standalone per-family plugin `libcrucible_glm5next.so`.
-The plugin supports 4-stream mHC, 3:1 hybrid KDA linear attention, NoPE MLA/DSA sparse attention and a 288-expert top-8 MoE.
-The EXL3 experts include half-integer widths (`K=2.5` and `K=3.5`).
-The single MTP layer supports speculative decoding with up to seven draft tokens (`spec=1..7`), including concurrent batches.
-The plugin also supports `hipGraph` decode capture, `glm5_next_vision` image input, reasoning effort control and `<tool_call>` XML parsing.
+Crucible runs `Glm5NextForConditionalGeneration` (`GLM-5.3-Flash`) on AMD Strix Halo (`gfx1151`) through the standalone plugin `libcrucible_glm5next.so`.
+Supported EXL3 packs include `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB` weights, alias `glm5`) and `tekosML/GLM-5.3-Flash-EXL3-91GB` (`2.32 bpw`, alias `glm5-91g`).
+The 45-layer text trunk uses 4-stream mHC, 34 KDA linear attention layers, and 11 NoPE MLA/DSA sparse attention layers.
+Each MoE layer routes across 288 experts (top-8) plus 1 shared expert, after 3 dense initial layers.
+EXL3 experts support integer widths (`K=2..8`) and half-integer widths (`K=2.5` and `K=3.5`).
+One MTP layer supports speculative decoding up to seven draft tokens (`spec=1..7`), including concurrent batches.
+The plugin also supports `hipGraph` decode capture, `glm5_next_vision` image inputs, reasoning effort control, dynamic thinking MoE routing, and `<tool_call>` XML parsing.
+For quickstart commands, see [models/glm5.md](models/glm5.md).
 
 ## Conversation cache
 
-A positive `--conversation-cache-mib` gives the GLM HIP server a host RAM budget for text and multimodal prompts.
-A request can restore the longest saved prefix with matching rendered token IDs and image content digests in its tenant.
-The ordinary host cache uses the original prefill grid. A repeat processes the final chunk again.
-Slot checkpoints can also save the final logits.
+The GLM HIP server runs on the unified dynamic paged KV pool (`Glm5NextPagedKvManager`).
+See [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md) for segment sizing and eviction rules, and [CONVERSATION_CACHE.md](CONVERSATION_CACHE.md) for disk limits and SSD wear guards.
 
-The server can save the shared system-and-tools prefix as well as a conversation's own prefix.
-Both use the batch cache's existing retention and host-reserve policies. A shared prefix that serves
-multiple branches gets eviction protection under pressure. The token comparison also covers changes to
-the chat template, tools and reasoning effort wherever they affect the prefix. Each loaded engine session
-owns a separate cache, so restarting the worker or loading another pack starts cold.
+The pool stores 64-token KV and DSA index pages (`441,344` bytes per page) in dynamic GPU segments (`512` pages, `215.50 MiB` per segment).
+Sessions start with `2` segments (`431.00 MiB`) and expand while host memory above `--host-reserve-mib` permits.
+Each active slot holds `81,391,616` bytes (`77.62 MiB`) of fixed KDA, rolling-index, and hidden state.
 
-A checkpoint stores the KDA recurrent and convolution state, occupied MLA rows and scales, rolling index
-state, the last hidden row, and MTP state when the producer used speculation. A speculative request
-requires a checkpoint with warmed MTP state. Autoregressive requests can use either kind.
-A larger `--prefill` can leave a larger suffix to evaluate.
-The API reports actual reuse in `usage.prompt_tokens_details.cached_tokens`.
-As of `v0.45.1`, multimodal requests key image tokens by SHA-256 pixel digest and geometry so follow-up turns reuse cached KV past earlier images and encode only new images. Swapped images with the same dimensions invalidate at the changed image boundary. Disk persistence and generated-tail replay are outside this path.
-Tool-tail extension jobs default to off for GLM; ordinary tool conversations can still reuse text prefixes.
+A positive `--conversation-cache-mib` sets the host RAM budget for KDA checkpoints.
+With `--conversation-cache-mib 0`, the GPU session keeps a floor of `max(512 MiB, 4 checkpoints)`.
+On GLM-5.3-Flash, `512 MiB` holds 6 full `77.62 MiB` checkpoints.
+A request restores the longest matching prefix in its tenant across rendered token IDs and image content digests.
+The server then runs at least the final prompt token to produce logits.
 
-### Optional slot checkpoints
+The checkpoint store keeps both 64-token grid KDA checkpoints (`77.62 MiB`) and off-grid partial-tail checkpoints (KDA state plus 1 to 63 partial page rows).
+Prefix isolation covers changes to the chat template, tools, reasoning effort, thinking MoE routing, and `spec=0` versus `spec>0`.
+Multimodal requests key each image span by SHA-256 pixel digest and geometry.
+Follow-up turns reuse cached KV past earlier images and encode only new images.
+Swapped images with identical dimensions invalidate the cache at the changed image boundary.
 
-Set `--slot-checkpoints 1` with a positive cache budget. Each slot can keep up to three cuts.
-A cut contains the exact token IDs, recurrent state, convolution tails, rolling index, last hidden row and draft position.
-The slot keeps the MLA rows and complete index blocks. The cut also includes each incomplete index block.
-A full prompt match uses the saved logits and the new sampling options. It needs zero prefill rows.
-An extension can use only a complete chunk. Before a branch overwrites rows, the server drops all later cuts.
+`Glm5NextGpuSession` commits decode tokens into the paged KV pool and captures turn-end checkpoints for every cacheable request (`cache_control != "bypass"`).
+`crucible serve` defaults `--session-replay` to `1` (required for `--state-dir`), while the shipped GPU session ignores `--session-replay 0`.
+Tool-tail extension jobs (`--extend-tool-tails`) default to `0` for GLM-5.3-Flash.
+Ordinary tool conversations still reuse cached prefixes.
 
-Only an idle slot with the same capacity, tenant and matching tokens can supply a cut.
-If all idle slots of that size contain other branches, the server replaces the least recently used branch.
-Shared prefixes also use the ordinary cache when space permits.
+Pass `--state-dir DIR` to spill 64-token KV pages (`.kvp`) and KDA checkpoints (`.gdp`) to SSD under `kv_pages_v1/<identity>/` (spill tag `glm5next-spill-v2`).
+A restart reuses persisted pages and checkpoints, including image rows, for the same pack and state settings.
+`./crucible setup` enables `--state-dir` by default on a local SSD; `crucible serve` uses memory only unless you pass `--state-dir`.
+Loading another pack uses a different spill identity and starts cold until its own pages spill.
 
-The server reserves pinned space for two or three cuts per slot, up to 75% of the host cache budget.
-It protects the configured host reserve and space for all slots and draft rollback buffers first.
-If two cuts per slot do not fit, the ordinary cache gets the full budget.
-The done event reports allocated host cache bytes in `cache_bytes`, including the pinned reservation.
-The field `slot_checkpoint_bytes` gives the used part of that reservation.
-The field `slot_device_bytes` counts active and idle device slots at prefill completion.
+### Paged KV pool metrics
+
+The shipped GPU session ignores `--slot-checkpoints` and allocates the whole host cache budget to the paged KV checkpoint store, with no pinned per-slot cut reservation.
+The API reports actual prefix reuse in `usage.prompt_tokens_details.cached_tokens`.
+`GET /v1/crucible/kv-pool` serves live pool telemetry (`schema_version: 1`, `model: "glm-5.3-flash"`).
+
+In the engine `done` event, the GLM GPU session reports:
+
+- `cache_bytes`: cold cached pages in the shared pool times `441,344` bytes per page.
+- `slot_checkpoint_bytes`: fixed KDA checkpoint geometry size (`81,391,616` bytes, `77.62 MiB`).
+- `slot_device_bytes`: allocated GPU segment bytes plus fixed per-slot state, overflow, and staging bytes.
 
 ## Sampled speculation
 
-With positive temperature, GLM can use the target's keyed exponential race for draft tokens.
-The draft applies the request filters and penalties at each absolute position.
-It samples when the largest probability is in [0.30, 0.85) and entropy is in [0.5, 2.5] nats.
-Other rows keep the largest raw logit. Two net losses against that choice disable sampling for eight draft chains.
-The target computes its own token for every output position. A rejection ends the speculative span.
+With positive temperature, GLM can use the target's keyed exponential race to select draft tokens.
+The draft applies the request filters and penalties at each absolute token position.
+It samples when the largest probability is in `[0.30, 0.85)` and entropy is in `[0.5, 2.5]` nats.
+Other rows keep the largest raw logit.
+Two net losses against that greedy choice disable draft sampling for eight draft chains.
+The target computes its own token for every output position, and a rejection ends the speculative span.
 
-Greedy chains stay on the device. Sampled chains read confidence and selected logit rows before the next proposal.
-These transfers cost time. Agreement on synthetic rows does not establish a speed increase on hardware.
+Greedy draft chains stay on the device.
+Sampled draft chains read confidence values and selected logit rows before the next proposal.
+Those transfers add latency, so agreement on synthetic rows does not prove a hardware speedup.
 
 ## Build the GLM-5.3-Flash plugin
 
-Build `libcrucible_glm5next.so` from source with CMake and Ninja:
+Build `libcrucible_glm5next.so` from source with CMake and Ninja (see [BUILD.md](BUILD.md) for build prerequisites):
 
 ```sh
 cmake -S . -B build/glm5next -G Ninja -DQWEN4_MODEL_TARGET=OFF
@@ -68,38 +76,57 @@ mkdir -p build/lib
 cp build/glm5next/lib/libcrucible_glm5next.so build/lib/libcrucible_glm5next.so
 ```
 
-`install.sh` and `./crucible update` install the prebuilt `build/lib/libcrucible_glm5next.so` plugin alongside `build/crucible`, `build/lib/libcrucible_flashnext.so`, `build/lib/libcrucible_qwen4.so`, `build/lib/libcrucible_inkling2.so`, and `build/lib/libcrucible_deepseekv41.so` (verified by SHA-256 against `SHA256SUMS` and the release manifest).
+`install.sh` and `./crucible update` install all 8 prebuilt plugins alongside `build/crucible`: `build/lib/libcrucible_deepseekv41.so`, `build/lib/libcrucible_flashnext.so`, `build/lib/libcrucible_glm5next.so`, `build/lib/libcrucible_hy4flash.so`, `build/lib/libcrucible_inkling2.so`, `build/lib/libcrucible_muse_glimmer.so`, `build/lib/libcrucible_nemochonk.so`, and `build/lib/libcrucible_qwen4.so`.
+Both tools verify each binary by SHA-256 against `SHA256SUMS` and the release manifest.
 
 ## Download the weights and start the server
 
-Check that you have at least 110 GB of free disk space and 128 GB of unified memory, then download the EXL3 checkpoint and start `build/crucible serve`:
+Check that the host has at least `110 GB` of free disk space (`98 GB` for `glm5-91g`) and `128 GB` of unified memory.
+Download the EXL3 checkpoint and start `build/crucible serve`:
 
 ```sh
 hf download turboderp/GLM-5.3-Flash-exl3 --revision sc_2.60bpw \
   --local-dir ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw
-build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
+build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790
 ```
 
-`build/crucible serve` detects `glm5_next` from `config.json`, loads `build/lib/libcrucible_glm5next.so` in-process (`dlopen` with `RTLD_NOW | RTLD_LOCAL`), and auto-fits context slots in 128 GB unified memory (`4 x 256K` or `2 x 524K`, using `~1.76 GiB` per 256K slot; pass `--streams 1 --ctx 1048576` for `1 x 1M`).
+`build/crucible serve` detects `glm5_next` from `config.json` and loads `build/lib/libcrucible_glm5next.so` in-process (`dlopen` with `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE`).
+The streaming loader reads one safetensors shard at a time (`1` open shard file descriptor) with bounded host staging and `POSIX_FADV_DONTNEED` eviction.
+On `128 GB` unified memory, the auto-fit ladder tests `8`, `4`, `2`, and `1` streams at `256K` context (`262,144` tokens).
+When memory is tighter, it steps down to `1 x 128K`, `1 x 64K`, and a fallback of `1 x 32K`.
+Pass `--streams 1 --ctx 1048576` for `1 x 1M` context.
 
-- Pass `--vision` to enable `glm5_next_vision` multimodal image inputs (`image_token_id = 154854`).
-- Pass `--mtp-window 0` to disable MTP speculative decoding at startup and run pure autoregressive decode (or pass `"spec": 0` per request).
-- GLM-5.3-Flash renders reasoning and `<tool_call>` tags through `crucible-chat` automatically; the server separates thinking content from assistant text even when `enable_thinking` is false.
+- **Vision:** The server loads `glm5_next_vision` (`image_token_id = 154854`) automatically when the checkpoint has a runnable vision tower and UMA memory allows it. Pass `--vision` to require the vision tower at startup, or pass `--no-vision` to disable image inputs and reclaim RAM.
+- **Speculation:** Pass `--mtp-window 0` to disable MTP speculative decoding at startup, or send `"spec": 0` per request for autoregressive decode.
+- **Reasoning and tools:** `crucible-chat` renders reasoning and `<tool_call>` tags automatically. The server separates thinking content from assistant text even when `enable_thinking` is `false`. See [SERVER.md](SERVER.md) and [THINKING_GUARDS.md](THINKING_GUARDS.md) for request options and thinking budgets.
 
 ## Measured performance and gates
 
-### After v0.53.0 (prefill of 32 to 511 rows, and `--prefill 4096` with one stream)
+### Five-family sweep measurements
 
-As of Dec 22, 2026 (Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `performance` profile, `GLM-5.3-Flash-EXL3-91GB`):
+Measured on `v0.58.2` (Dec 25, 2026, commit `4450205`) using `tekosML/GLM-5.3-Flash-EXL3-91GB` (`2.32 bpw`) on Radeon 8060S (`gfx1151`, `128 GB` LPDDR5X UMA).
+The host ran ROCm 10.2 and Linux `7.2.11-arch1-1` in `performance` profile.
+Each rate is a 3-run median (`--conversation-cache-mib 0`; the `v0.58.2` sweep used `--lookup 0` except verbatim copy at `--lookup 7`):
 
-- **Kernels:** Expert groups of 1 to 32 rows keep 4 weight tiles in flight for each output column. `K=6` projections of
-  16 to 511 rows load the next activations one step ahead. The WMMA operands and their order stay the same.
-- **Launcher default:** `crucible serve` selects `--prefill 4096` when the server has one stream, the context has 4,096
-  tokens or more, and the same context and cache also fit with the larger workspace (1.62 GiB more peak GTT). An explicit
-  `--prefill` stays as given. With more streams the default stays 2,048: other streams wait for each prefill pass, and a
-  pass of 4,096 rows takes 5.3 s against 2.8 s. `CRUCIBLE_EXACT=1` also keeps 2,048.
+| Workload | Mode | Throughput | Mean power | Median clock |
+| --- | --- | ---: | ---: | ---: |
+| Cold `16K` source prefill (`16,384` tok) | `cached=0` | `762.49 tok/s` (`21.488 s` TTFT) | `140.04 W` | `2,696 MHz` |
+| Cold `32K` source prefill (`32,768` tok) | `cached=0` | `744.14 tok/s` (`44.034 s` TTFT) | `128.72 W` | `2,548 MHz` |
+| Single-stream decode (`C=1`) | MTP-3 greedy (`T=0`) | `30.65 tok/s` | `113.08 W` | `2,898 MHz` |
+| Single-stream decode (`C=1`) | MTP-3 sampled (`T=1.0, top_p=0.95`) | `29.91 tok/s` | `113.32 W` | `2,867 MHz` |
+| 4-stream decode (`C=4`, aggregate) | MTP-3 greedy (`T=0`) | `48.74 tok/s` | `133.35 W` | `2,891 MHz` |
+| 4-stream decode (`C=4`, aggregate) | MTP-3 sampled (`T=1.0, top_p=0.95`) | `47.35 tok/s` | `129.84 W` | `2,809 MHz` |
+| Verbatim copy (`256` tok, `28` think tok) | `T=0`, `--lookup 7` | `63.58 tok/s` | `125.46 W` | `2,894 MHz` |
 
-Medians of 4 process launches for each arm, in interleaved order, with equal token IDs in all cells:
+See [BENCHMARKS.md](BENCHMARKS.md) and [results.json](results.json) for full telemetry, corpus hashes, and artifact SHA-256 digests.
+
+### Short-prompt prefill and single-stream pass width
+
+- **Kernels:** Expert groups of 1 to 32 rows keep 4 weight tiles in flight per output column. `K=6` projections of 16 to 511 rows load the next activations one step ahead. The WMMA operands and their order stay identical.
+- **Launcher default:** `crucible serve` selects `--prefill 4096` for one stream when `ctx >= 4096` in default mode. The layout must also fit with the larger workspace (`1.62 GiB` more peak GTT). An explicit `--prefill` value overrides this default. Multi-stream servers and `CRUCIBLE_EXACT=1` keep `2,048` rows. Other streams wait during each prefill pass, which takes `5.3 s` at `4,096` rows against `2.8 s` at `2,048` rows.
+
+Measured on Dec 22, 2026 on Radeon 8060S (`gfx1151`, `128 GB` UMA, ROCm 10.2, `performance` profile) with `GLM-5.3-Flash-EXL3-91GB`.
+Values are medians of 4 interleaved launches per arm with equal token IDs across all cells:
 
 | Prefill | v0.53.0 | New kernels, `--prefill 2048` | New kernels, `--prefill 4096` |
 | --- | ---: | ---: | ---: |
@@ -115,88 +142,14 @@ Medians of 4 process launches for each arm, in interleaved order, with equal tok
 | 256 tokens after 4,096 cached | 964 ms | 651 ms (+48.2%) | 652 ms (+47.9%) |
 | 16,384 tokens after 4,096 cached | 24.75 s | 24.11 s (+2.7%) | 22.26 s (+11.2%) |
 
-- **Decode (MTP-3, 1 and 4 streams):** The rates stay within 1% of v0.53.0. Peak GTT stays 97.17 GiB at `--prefill 2048`.
-- **Parity:** `tests/glm5next/prefill_logits_gpu.cc` writes all logits of 15 prompt lengths (16 to 16,384 tokens) and 3 decode
-  steps. The files equal those of v0.53.0 bit for bit, in default and exact mode, with 2,048 and with 4,096 rows.
-- **2,048 against 4,096 rows:** 56 of 60 logit rows are bit-equal. The rows at 16,384 tokens differ with `KL <= 2.9e-7`
-  and the same top token. The KL limit of the default prefill is `1.49e-6`.
-- **Registers:** `266/266` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0`.
+- **Decode and memory:** Single-stream and 4-stream MTP-3 decode rates stayed within 1% of `v0.53.0`. Peak GTT stayed `97.17 GiB` at `--prefill 2048`.
+- **Parity:** `tests/glm5next/prefill_logits_gpu.cc` checks logits across 15 prompt lengths (`16` to `16,384` tokens) and 3 decode steps. All rows matched `v0.53.0` bit-for-bit in default and exact mode at both `2,048` and `4,096` rows.
+- **2,048 against 4,096 rows:** 56 of 60 logit rows are bit-equal. The rows at `16,384` tokens stay within `KL <= 2.9e-7` with the same top token (default prefill KL limit: `1.49e-6`).
+- **Registers:** `266/266` kernels reported `SCRATCH=0, VSPILL=0, SSPILL=0`.
 
-### v0.44.11 (decode WMMA, restore, and stream loader hardening)
+### Vision encoding, cold load, and isolation gates
 
-As of `v0.44.11` (Dec 12, 2026, ROCm 10.2), GLM-5.3-Flash skips the unused `Glm5NextExl3InDirectKernel` launch before `K=6` WMMA (`gpu_exl3_kernels.h`), propagates `used_q2` explicitly in `RunMtpStepCoreGpu`, guards stream-loader thread spawning and partial OOM cleanup, adds per-chunk `POSIX_FADV_DONTNEED` eviction on dtype-converting ops, and enforces byte-tail and alignment checks in `Glm5NextRestoreVerifyKernel` (`188/188` zero-spill kernels, `7/7` `CRUCIBLE_EXACT=1` parity, ASan+UBSan `test_glm5next_stream_loader` pass; 2-round ABAB decode parity vs `v0.44.10`: `15.86` `C=1` AR, `25.51` `C=1` MTP-3 greedy, `41.28 tok/s` `C=4` MTP-3 sampled at `-0.8 W`).
-
-### v0.44.10 (streaming cold start `#69`, prefill `+9.2%`, and MTP-3 decode `+8.1%`)
-
-As of `v0.44.10` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`):
-
-- **Streaming cold start (`Fixes #69`):** Reads one shard at a time with bounded host staging and `POSIX_FADV_DONTNEED` eviction (`1` open shard fd during upload). On `sc_2.60bpw` (`108.92 GB`, evicted page cache), peak host `VmRSS` drops from `20.0 GiB` to `982 MiB` (`20.8x` lower), `VmSwap` drops from `609 MiB` to `0 MiB`, and cold start to ready averages `39.8 s` (`24.6 to 55.1 s`).
-- **Prefill (4-lease interleaved ABAB vs `v0.44.9`):** `16K` `609.4 -> 665.7 tok/s` (`+9.24%`, `24.28 s`), `32K` `606.5 -> 659.7 tok/s` (`+8.78%`, `49.39 s`).
-- **Decode (4-round interleaved same-prompt ABAB vs prefill-only):** `C=4 MTP-3` (vendor-sampled `T=1.0, top_p=0.95`) `37.43 -> 40.45 tok/s` (`+8.07%`, `-0.7 W`), `C=1 MTP-3` (greedy) `24.54 -> 25.46 tok/s` (`+3.75%`, `-1.7 W`).
-- **Gates (`gfx1151`, As of `v0.44.10`):** `188/188` `libcrucible_glm5next.so` kernels compile with `SCRATCH=0, VSPILL=0, SSPILL=0`, and `7/7` `CRUCIBLE_EXACT=1` raw token-ID SHA-256 parity checks match.
-
-### v0.44.9 (exact-fit thinking-close guard and DSA pool ranking)
-
-As of `v0.44.9` (Dec 12, 2026), GLM-5.3-Flash preserves exact-fit context bounds when reserving answers for open thinking blocks at `ctx - 1` or `ctx - 2` (`clamp_max_tokens = false`) and ranks complete DSA pools before appending the partial tail (`167/167` zero-spill ROCm 10.2 kernels).
-
-### v0.44.8 (ROCm 10.2, Greedy vs Vendor Sampled, `performance` profile)
-
-As of `v0.44.8` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`, full 102-arm report in [BENCHMARKS.md](BENCHMARKS.md)):
-
-- **Cold prefill (vs `v0.44.7`):** `16K` `557.52` to `616.24 tok/s` (`+10.5%`, `26.131 s`, `135.5 W`, `2,804 MHz`); `32K` `545.83` to `611.97 tok/s` (`+12.1%`, `52.321 s`, `138.9 W`, `2,809 MHz`).
-- **Decode (`384` tokens, MTP-3, Greedy / Vendor-Sampled `T=1.0, top_p=0.95`):** `C=1` `28.74 / 27.28 tok/s` (`104.2 / 104.7 W`, `2,900 / 2,883 MHz`); `C=4` `57.02 / 49.64 tok/s` (`+20.9%` greedy vs `47.15`, `+16.0%` sampled vs `42.79`, `125.7 / 123.5 W`, exact AR-vs-MTP token-ID SHA-256 parity).
-- **Register gate (`gfx1151`, As of `v0.44.8`):** `167/167` `libcrucible_glm5next.so` kernels compile with `SCRATCH=0, VSPILL=0, SSPILL=0` on ROCm 10.2.
-
-Earlier `balanced`-profile measurements on `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`, greedy `T=0`):
-
-### v0.44.7 (ROCm 10.2.0, prefill optimizations, fused MoE/mHC, and reserved checkpoints)
-
-As of `v0.44.7` (ROCm 10.2.0 native runtime on `gfx1151`), GLM-5.3-Flash adds reserved pinned frontier buffers (`--slot-checkpoints 1`, PR `#64`), MALL-strip `K=6` prefill, 256-row split MoE prefill, Split-V KDA WY prefill, `BQ=2` FlashMLA prefill, and fused FP16 grouped MoE combine with the FP16 mHC update:
-
-- **Prefill (vs `v0.44.6`):** `pf_2048` `550.13` to `559.70 tok/s` (`+1.74%`), `pf_16384` (`--prefill 4096`) `556.62` to `564.97 tok/s` (`+1.50%`), `pf_32768` `531.78` to `534.33 tok/s` (`+0.48%`).
-- **Decode (vs `v0.44.6`):** 4-stream `c4_mtp3` `38.95` to `41.67 tok/s` (`+6.98%`); `C=1 AR >2K` `14.49` to `14.74 tok/s` (`+1.73%`); `C=1 AR <=2K` `15.45 tok/s`.
-- **Parity and register gates (`gfx1151`, As of `v0.44.7`):** `CRUCIBLE_EXACT=1` stays `100%` exact vs `v0.44.6` across `c1_ar_le2k`, `c1_ar_gt2k`, `c1_mtp3_code`, `c4_mtp3`, and prefix cache `tok0`; `159/159` `libcrucible_glm5next.so` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0` on both ROCm 10.2.0 and ROCm 7.2.4.
-
-### v0.44.6 (prefill and decode optimizations)
-
-As of `v0.44.6`, GLM-5.3-Flash adds 4-wave `NB=2` MoE WMMA, clamped FP16 prefill streams, `BQ=8` DSA scoring, 3-WG/CU MoE decode, zero-barrier EXL3 `StreamGemv`, split-head BF16 KDA decode, and device-chained adaptive MTP:
-
-| Cold prefill length | v0.44.6 (`--prefill 2048`) | v0.44.5 baseline (`--prefill 2048`) | Gain |
-|---|---:|---:|---:|
-| 2,048 tokens | 552.0 tok/s | 503.3 tok/s | +9.68% |
-| 8,192 tokens | 538.1 tok/s | 482.6 tok/s | +11.51% |
-| 16,384 tokens | 528.7 tok/s | 473.6 tok/s | +11.61% |
-| 32,768 tokens | 519.6 tok/s | 464.4 tok/s | +11.90% |
-
-- **Opt-in `--prefill 4096` (`v0.44.6` vs `v0.44.5`):** `8,192` tokens `512.5` to `552.1 tok/s` (`+7.74%`); `16,384` tokens `511.7` to `552.8 tok/s` (`+8.04%`).
-
-- **Decode speedups (`v0.44.6` vs `v0.44.5`, `0.000000` bit-exact):** up to `+19.5%` on 4-stream `c4_mtp3`, `+17.6%` on `c1_mtp3_think`, and `+13.0%` on `c1_mtp3_prose`.
-- **Stacked live sanity (`v0.44.6`, `--prefill 2048`, 4 streams):** `pf_2048` `504.9` to `560.3 tok/s` (`+11.0%`), `c4_mtp3` `38.19` to `42.98 tok/s` (`+12.5%`).
-- **Parity and register gates (`gfx1151`, As of `v0.44.6`):** `CRUCIBLE_EXACT=1` stays `0.000000` bit-exact; default prefill `KL <= 1.49e-6`; `147/147` `libcrucible_glm5next.so` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0`.
-
-### v0.44.2 (prefill and 4-stream concurrent MTP3)
-
-Release `v0.44.2` adds Phases 7 and 8 prefill and concurrent MTP3 optimizations (`9.96 GiB` RAM available at `--prefill 2048`):
-
-| Cold prefill length | v0.44.2 (`--prefill 2048`) | v0.44.2 (`--prefill 4096`, opt-in) | v0.44.0 baseline |
-|---|---:|---:|---:|
-| 2,048 tokens | 500.4 tok/s | 504.0 tok/s | 436.6 tok/s |
-| 8,192 tokens | 479.9 tok/s | 515.1 tok/s | 370.8 tok/s |
-| 16,384 tokens | 470.2 tok/s | 507.9 tok/s | 342.6 tok/s |
-
-- **4-stream concurrent MTP3 (`CONC_M3_4`):** `41.68 tok/s` at `--prefill 2048` and `42.32 tok/s` at `--prefill 4096` (`+31.3%` / `+33.3%` over `v0.44.0` `31.75 tok/s`, `0` token mismatches).
-- **Register and isolation gates (`gfx1151`, `v0.44.2`):** `124/124` `libcrucible_glm5next.so` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0`, with `0` edits to `engine/engine.hip` and sole exported symbol `crucible_plugin_v1`.
-
-### v0.44.0 (single-stream decode, baseline prefill, and vision)
-
-As of `v0.44.0` (`71.81 s` load, `10.57 GiB` RAM free):
-
-| Workload | AR | MTP1 | MTP3 | Exact vs AR |
-|---|---:|---:|---:|---|
-| Code decode (80 tok, 1 stream) | 15.07 tok/s | 22.70 tok/s (95.0% acc) | 28.29 tok/s (78.6% acc) | Bit-exact |
-| Prose decode (80 tok, 1 stream) | 15.30 tok/s | 22.75 tok/s (90.2% acc) | 22.82 tok/s (58.1% acc) | Bit-exact |
-| Concurrent decode (4 streams, aggregate) | 42.01 tok/s | 43.95 tok/s (92.6% acc) | 31.75 tok/s (67.3% acc) | Bit-exact (0 mismatches) |
-
-- **512-token cold prefill (`v0.44.0`):** `344.6 tok/s`.
-- **Multimodal vision (`v0.44.0`):** `224x224` red square input passes (`1.523 s`) and generates `"The image is red."`.
-- **Parity tests (`gfx1151`):** `tests/glm5next/test_glm5next_gpu_parity` (`50/50`) and `tests/glm5next/test_glm5next_e2e_synthetic` pass live on `gfx1151`.
+- **Tiled vision encoder (`v0.62.0`, standalone GPU encode on Radeon 8060S):** a `1,536 px` square image encodes in `1.35 s` (`4.41 s` exact). A `1,792 px` square image encodes in `2.07 s` (`7.28 s` exact).
+- **Streaming cold load (`v0.44.10`, `sc_2.60bpw`, `108.92 GB`, evicted page cache):** peak host `VmRSS` is `982 MiB` and `VmSwap` is `0 MiB`. Cold start to ready averages `39.8 s` (`24.6` to `55.1 s`).
+- **Isolation and parity:** `libcrucible_glm5next.so` exports only `crucible_plugin_v1` with zero edits to `engine/engine.hip`. GPU parity suites include `tests/glm5next/test_glm5next_gpu_parity.hip` and `tests/glm5next/test_glm5next_e2e_synthetic.hip`.
+- **Historical records:** [BENCHMARKS.md](BENCHMARKS.md), [RESULTS.md](RESULTS.md), and [CHANGELOG.md](../CHANGELOG.md) record earlier release sweeps and milestones.
