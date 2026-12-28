@@ -218,7 +218,7 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | --- | --- |
 | `system` (string or text blocks) or `system` message | First `system` message |
 | User `text` and `image` blocks, or string content | One `user` message (images active when vision loads) |
-| User `tool_result` blocks | One `tool` message each before user text (`tool_call_id = tool_use_id`; `is_error: true` prefixes `Error: `; a `tool_reference` becomes the line `Tool loaded: NAME`) |
+| User `tool_result` blocks | One `tool` message each before user text (`tool_call_id = tool_use_id`; `is_error: true` prefixes `Error: `; a `tool_reference` becomes the line `Tool loaded: NAME`). `tool_name` follows the function name rules (1 to 64 letters, digits, underscores, or hyphens), and names absent from `tools` are accepted. |
 | Assistant `text`, `thinking`, `tool_use` blocks | `content`, `reasoning_content` (`redacted_thinking` ignored), and `tool_calls` |
 | `tools` (`name`, `description`, `input_schema`, `strict`) | Function tools (`parameters = input_schema`; server tools refused) |
 | `defer_loading` on a tool (`true`, `false`, or `null`) | The tool stays in the prompt and callable, with the same limits as other tools; other types return HTTP 400 |
@@ -229,7 +229,7 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | `output_config.format` (`json_schema`) | `response_format` `json_schema` |
 | `enable_thinking`, `reasoning_effort`, `chat_template_kwargs` | Same as Chat Completions (including inside `extra_body`) |
 | `cache_control: {"type":"ephemeral"}` on blocks or tools | Up to 16 64-token-aligned breakpoints on `/v1/messages` (ignored by `count_tokens`) |
-| `context_management` (object or `null`) | Shape checked (`edits`: up to `16` objects with a nonempty `type`), zero edits applied; a malformed value returns HTTP 400 |
+| `context_management` (object or `null`) | Shape checked, zero edits applied. `edits` is the only key: up to `16` objects, each with a `type` of 1 to 128 letters, digits, underscores, periods, or hyphens. Other shapes return HTTP 400. |
 | Generation fields, `metadata`, `service_tier`, `citations` | Validated or ignored; unsupported fields (`container`, `mcp_servers`, `frequency`, `diagnostics`) return HTTP 400 |
 
 ### Connection limits and safety
