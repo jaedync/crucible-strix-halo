@@ -124,8 +124,8 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 58] = [
 ];
 /// Opt-in server-only env var for per-request prefix-cache hit/miss telemetry logging (`--log-prefix-cache`).
 pub const LOG_PREFIX_CACHE_ENV: &str = "CRUCIBLE_LOG_PREFIX_CACHE";
-/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity server-only vars).
-pub const SERVER_ONLY_VARIABLES: [&str; 9] = [
+/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity/banner server-only vars).
+pub const SERVER_ONLY_VARIABLES: [&str; 10] = [
     "CRUCIBLE_PREFILL_ADAPT",
     "CRUCIBLE_NO_UPDATE_CHECK",
     "CRUCIBLE_UPDATE_CHECK",
@@ -135,6 +135,7 @@ pub const SERVER_ONLY_VARIABLES: [&str; 9] = [
     "CRUCIBLE_ROOT",
     "CRUCIBLE_PRIVATE_RUNTIME_REEXEC",
     crate::identity::FULL_DIGEST_ENV,
+    crate::cli::banner::NO_BANNER_ENV,
 ];
 
 /// Resolve opt-in prefix-cache telemetry logging from `--log-prefix-cache` or `CRUCIBLE_LOG_PREFIX_CACHE`.
@@ -693,6 +694,22 @@ mod tests {
         let (kept, removed) = engine_environment(&environ, None);
         assert_eq!(removed, vec!["CRUCIBLE_UNKNOWN_DEBUG".to_string()]);
         assert!(!kept.contains_key(LOG_PREFIX_CACHE_ENV));
+        assert!(kept.contains_key("CRUCIBLE_FUSE"));
+    }
+
+    #[test]
+    fn engine_environment_treats_no_banner_as_server_only() {
+        let environ: Environ = [
+            (crate::cli::banner::NO_BANNER_ENV, "1"),
+            ("CRUCIBLE_FUSE", "1"),
+            ("PATH", "/bin"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let (kept, removed) = engine_environment(&environ, None);
+        assert!(!kept.contains_key(crate::cli::banner::NO_BANNER_ENV));
+        assert!(removed.is_empty(), "server-only banner var must not be reported as ignored: {removed:?}");
         assert!(kept.contains_key("CRUCIBLE_FUSE"));
     }
 

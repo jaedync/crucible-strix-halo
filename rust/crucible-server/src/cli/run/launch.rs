@@ -306,7 +306,7 @@ pub(super) fn serve<S: Startup>(
     if !p.systemd {
         if let Some(banner) = crate::cli::banner::render_for_env(
             m.s.stderr_is_tty(),
-            |k| m.s.env(k),
+            |k| m.s.env_os(k),
             m.s.stderr_columns(),
         ) {
             m.s.write(crate::cli::startup::Stream::Stderr, &banner);
