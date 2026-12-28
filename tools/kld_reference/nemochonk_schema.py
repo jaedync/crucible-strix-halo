@@ -4,17 +4,41 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import json
+import math
+import os
 from pathlib import Path
+import stat
 from typing import Any
-
-import numpy as np
 
 from . import schema
 
 _JSON_LIMIT = 16 * 1024**2
+_OPEN_RO_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
 _INDEX_FILES = ("consolidated.safetensors.index.json", "model.safetensors.index.json")
 _CONFIG_FILES = ("params.json", "config.json")
+_DEFAULT_INT_MAX = 16_777_216
+_MAX_LAYERS = 512
+_MAX_VISION_LAYERS = 256
+_MAX_DIM = 131_072
+_MAX_FFN_DIM = 1_048_576
+_MAX_HEADS = 4096
+_MAX_HEAD_DIM = 16_384
+_MAX_EXPERTS = 4096
+_MAX_MOE_EXPERT_SLOTS = 262_144
+_MAX_SHARED_EXPERTS = 256
+_MAX_RESIDUALS = 256
+_MAX_CONV_KERNEL = 1024
+_MAX_HOUSEHOLDER = 256
+_MAX_PATCH_SIZE = 1024
+_MAX_MERGE_SIZE = 64
+_MAX_IMAGE_SIZE = 65_536
+_MAX_VOCAB_SIZE = 16_777_216
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
 
 
 def _unique(items):
@@ -24,11 +48,25 @@ def _unique(items):
     return result
 
 
+def _dict_field(parent: dict[str, Any], key: str, *, allow_none: bool = True) -> dict[str, Any]:
+    value = parent.get(key)
+    if value is None:
+        if allow_none:
+            return {}
+        raise ValueError(f"missing object field: {key}")
+    if type(value) is not dict:
+        raise ValueError(f"invalid object field: {key}")
+    return value
+
+
 def _local(root: Path, name: str) -> Path:
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("invalid snapshot file name")
     base = Path(root).resolve(strict=True)
-    path = (base / name).resolve(strict=True)
+    candidate = base / name
+    if candidate.is_symlink():
+        raise ValueError("snapshot file must not be a symlink")
+    path = candidate.resolve(strict=True)
     if not path.is_relative_to(base) or not path.is_file():
         raise ValueError("snapshot file outside local root")
     return path
@@ -36,23 +74,51 @@ def _local(root: Path, name: str) -> Path:
 
 def read_snapshot_metadata(root: Path, name: str) -> dict[str, Any]:
     """Read a bounded JSON metadata file from the verified local snapshot root."""
-    with _local(root, name).open("rb") as source:
-        data = source.read(_JSON_LIMIT + 1)
+    path = _local(root, name)
+    try:
+        fd = os.open(path, _OPEN_RO_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("snapshot metadata must not be a symlink") from exc
+        raise ValueError("unreadable snapshot metadata") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _JSON_LIMIT:
+            raise ValueError("oversized or non-regular snapshot metadata")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            data = source.read(_JSON_LIMIT + 1)
+    finally:
+        os.close(fd)
     if len(data) > _JSON_LIMIT:
         raise ValueError("oversized snapshot metadata")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+    try:
+        parsed = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid snapshot metadata JSON") from exc
+    if type(parsed) is not dict:
+        raise ValueError("snapshot metadata must be a JSON object")
+    return parsed
 
 
-def int_field(value: Any, name: str, minimum: int = 1) -> int:
-    if type(value) is not int or value < minimum:
+def int_field(value: Any, name: str, minimum: int = 1, maximum: int = _DEFAULT_INT_MAX) -> int:
+    if type(value) is not int or value < minimum or value > maximum:
         raise ValueError(f"invalid integer field: {name}")
     return value
 
 
 def float_field(value: Any, name: str, minimum: float | None = None, *, strict_positive: bool = False) -> float:
-    if type(value) not in (int, float) or not np.isfinite(value):
+    if type(value) not in (int, float):
         raise ValueError(f"invalid float field: {name}")
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"float field out of range: {name}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"invalid float field: {name}")
     if strict_positive and out <= 0.0:
         raise ValueError(f"float field must be positive: {name}")
     if minimum is not None and out < minimum:
@@ -79,14 +145,21 @@ class VisionConfig:
     norm_eps: float = 1e-5
 
     def __post_init__(self):
-        for field in ("hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
-                      "patch_size", "spatial_merge_size", "max_image_size"):
-            int_field(getattr(self, field), field, 1)
+        for field, upper in (
+            ("hidden_size", _MAX_DIM),
+            ("intermediate_size", _MAX_FFN_DIM),
+            ("num_hidden_layers", _MAX_VISION_LAYERS),
+            ("num_attention_heads", _MAX_HEADS),
+            ("patch_size", _MAX_PATCH_SIZE),
+            ("spatial_merge_size", _MAX_MERGE_SIZE),
+            ("max_image_size", _MAX_IMAGE_SIZE),
+        ):
+            int_field(getattr(self, field), field, 1, upper)
         for field in ("image_token_id", "image_break_token_id", "image_end_token_id"):
-            int_field(getattr(self, field), field, 0)
+            int_field(getattr(self, field), field, 0, _MAX_VOCAB_SIZE)
         float_field(self.rope_theta, "vision.rope_theta", strict_positive=True)
         float_field(self.norm_eps, "vision.norm_eps", strict_positive=True)
-        if self.num_channels != 3:
+        if type(self.num_channels) is not int or self.num_channels != 3:
             raise ValueError("NemoChonk vision requires 3 RGB channels")
         if self.hidden_size % self.num_attention_heads != 0:
             raise ValueError("vision hidden_size must divide num_attention_heads")
@@ -103,6 +176,8 @@ class VisionConfig:
 
     @classmethod
     def from_params(cls, raw: dict[str, Any]) -> VisionConfig:
+        if type(raw) is not dict:
+            raise ValueError("vision_encoder must be a JSON object")
         if raw.get("mm_projector_id", "patch_merge") != "patch_merge":
             raise ValueError("unsupported vision mm_projector_id")
         if raw.get("add_pre_mm_projector_layer_norm", True) is not True:
@@ -112,17 +187,19 @@ class VisionConfig:
         if raw.get("projector_gelu_tanh_approximate", True) is not True:
             raise ValueError("NemoChonk vision adapter requires GELU tanh approximation")
         return cls(
-            image_token_id=int_field(raw["image_token_id"], "image_token_id", 0),
-            image_break_token_id=int_field(raw["image_break_token_id"], "image_break_token_id", 0),
-            image_end_token_id=int_field(raw["image_end_token_id"], "image_end_token_id", 0),
-            hidden_size=int_field(raw["hidden_size"], "vision.hidden_size"),
-            intermediate_size=int_field(raw["intermediate_size"], "vision.intermediate_size"),
-            num_hidden_layers=int_field(raw["num_hidden_layers"], "vision.num_hidden_layers"),
-            num_attention_heads=int_field(raw["num_attention_heads"], "vision.num_attention_heads"),
-            num_channels=int_field(raw.get("num_channels", 3), "vision.num_channels"),
-            patch_size=int_field(raw["patch_size"], "vision.patch_size"),
-            spatial_merge_size=int_field(raw["spatial_merge_size"], "vision.spatial_merge_size"),
-            max_image_size=int_field(raw.get("max_image_size", raw["image_size"]), "vision.max_image_size"),
+            image_token_id=int_field(raw.get("image_token_id"), "image_token_id", 0, _MAX_VOCAB_SIZE),
+            image_break_token_id=int_field(raw.get("image_break_token_id"), "image_break_token_id", 0, _MAX_VOCAB_SIZE),
+            image_end_token_id=int_field(raw.get("image_end_token_id"), "image_end_token_id", 0, _MAX_VOCAB_SIZE),
+            hidden_size=int_field(raw.get("hidden_size"), "vision.hidden_size", 1, _MAX_DIM),
+            intermediate_size=int_field(raw.get("intermediate_size"), "vision.intermediate_size", 1, _MAX_FFN_DIM),
+            num_hidden_layers=int_field(raw.get("num_hidden_layers"), "vision.num_hidden_layers", 1, _MAX_VISION_LAYERS),
+            num_attention_heads=int_field(raw.get("num_attention_heads"), "vision.num_attention_heads", 1, _MAX_HEADS),
+            num_channels=int_field(raw.get("num_channels", 3), "vision.num_channels", 1, 16),
+            patch_size=int_field(raw.get("patch_size"), "vision.patch_size", 1, _MAX_PATCH_SIZE),
+            spatial_merge_size=int_field(raw.get("spatial_merge_size"), "vision.spatial_merge_size", 1, _MAX_MERGE_SIZE),
+            max_image_size=int_field(
+                raw.get("max_image_size", raw.get("image_size")), "vision.max_image_size", 1, _MAX_IMAGE_SIZE
+            ),
             rope_theta=float_field(raw.get("rope_theta", 10000.0), "vision.rope_theta", strict_positive=True),
             norm_eps=float_field(raw.get("norm_eps", 1e-5), "vision.norm_eps", strict_positive=True),
         )
@@ -151,49 +228,64 @@ class VisionConfig:
 
 
 def _validate_params_sections(data: dict[str, Any]) -> tuple[str, dict, dict, dict, dict, dict]:
+    if type(data) is not dict:
+        raise ValueError("params must be a JSON object")
     if data.get("layer_naming_convention") != "megatron" or data.get("ffn_type") != "squared_relu":
         raise ValueError("NemoChonk requires megatron naming and squared_relu FFN")
     if (data.get("tied_embeddings", False) is not False or data.get("unemb_logits_in_fp32", True) is not True
             or data.get("nope", "nope") != "nope"):
         raise ValueError("unsupported top-level NemoChonk architecture flags")
     pattern = data.get("hybrid_layer_pattern")
-    n_layers = int_field(data.get("n_layers"), "n_layers")
+    n_layers = int_field(data.get("n_layers"), "n_layers", 1, _MAX_LAYERS)
     if not isinstance(pattern, str) or len(pattern) != n_layers:
         raise ValueError("n_layers does not match hybrid_layer_pattern length")
-    dsa, moe, gdp = data.get("dsa") or {}, data.get("moe") or {}, data.get("gdp") or {}
-    if dsa.get("rope_head_dim", 0) != 0 or not dsa.get("fp8_indexer") or not dsa.get("fp8_kv_cache"):
+    dsa = _dict_field(data, "dsa")
+    moe = _dict_field(data, "moe")
+    gdp = _dict_field(data, "gdp")
+    rope_head_dim = dsa.get("rope_head_dim", 0)
+    if (type(rope_head_dim) is not int or rope_head_dim != 0
+            or dsa.get("fp8_indexer") is not True or dsa.get("fp8_kv_cache") is not True):
         raise ValueError("unsupported DSA config")
     sharing = dsa.get("sharing")
-    if sharing is not None and sharing.split(",") != ["full" if ch == "*" else "off" for ch in pattern]:
-        raise ValueError("dsa.sharing does not align with '*' layers")
+    if sharing is not None:
+        if not isinstance(sharing, str) or sharing.split(",") != ["full" if ch == "*" else "off" for ch in pattern]:
+            raise ValueError("dsa.sharing does not align with '*' layers")
     if (moe.get("experts_fake_quant") != "mxfp4" or moe.get("renorm_strategy") != "NORMALIZED_SIGMOID"
-            or not moe.get("shortcut_moe_pos1") or not moe.get("expert_latent_rms_norm")
-            or not moe.get("use_load_balancing_bias", True)):
+            or moe.get("shortcut_moe_pos1") is not True or moe.get("expert_latent_rms_norm") is not True
+            or moe.get("use_load_balancing_bias", True) is not True):
         raise ValueError("unsupported MoE config")
-    decay = gdp.get("decay") or {}
+    decay = _dict_field(gdp, "decay")
     if gdp.get("output_gate") != "mamba2" or decay.get("activation") != "softplus":
         raise ValueError("unsupported GDP config")
-    wide = (data.get("residual") or {}).get("wide_residual") or {}
-    quant = data.get("quantization") or {}
+    residual = _dict_field(data, "residual")
+    wide = _dict_field(residual, "wide_residual")
+    quant = _dict_field(data, "quantization")
     if wide.get("wide_embedding", False) is not False:
         raise ValueError("unsupported wide_embedding=True")
+    block_in, block_out = quant.get("block_size_in"), quant.get("block_size_out")
     if (quant.get("qformat_weight") != "fp8_e4m3" or quant.get("qformat_act") != "fp8_e4m3"
-            or not quant.get("qdynamic_act") or not quant.get("use_ue8m0_for_qscales")
-            or quant.get("block_size_in") != 32 or quant.get("block_size_out") != 1):
+            or quant.get("qdynamic_act") is not True or quant.get("use_ue8m0_for_qscales") is not True
+            or type(block_in) is not int or block_in != 32
+            or type(block_out) is not int or block_out != 1):
         raise ValueError("unsupported quantization config")
     converted = data.get("converted")
-    if converted is not None and converted.get("PackMxfp4RoutedExperts") is not True:
-        raise ValueError("expected PackMxfp4RoutedExperts=True")
+    if converted is not None:
+        if type(converted) is not dict or converted.get("PackMxfp4RoutedExperts") is not True:
+            raise ValueError("expected PackMxfp4RoutedExperts=True")
     return pattern, dsa, moe, gdp, wide, decay
 
 
 def _add_tensor(layout: dict[str, tuple[tuple[int, ...], str]], key: str, *shape: int, dtype: str = "BF16") -> None:
     if key in layout:
         raise ValueError(f"duplicate schema key: {key}")
+    if not shape or any(type(d) is not int or d <= 0 for d in shape):
+        raise ValueError(f"invalid non-positive tensor shape for {key}: {shape!r}")
     layout[key] = (shape, dtype)
 
 
 def _add_scaled(layout, prefix: str, rows: int, cols: int) -> None:
+    if rows <= 0 or cols <= 0 or cols % 32 != 0:
+        raise ValueError(f"scaled projection width must be a positive multiple of 32: {prefix}")
     _add_tensor(layout, prefix + ".weight", rows, cols)
     _add_tensor(layout, prefix + ".qscale_weight", rows, cols // 32, dtype="F32")
 
@@ -246,6 +338,8 @@ def _add_moe(layout, cfg: NemoChonkConfig, prefix: str) -> None:
     for e in range(cfg.num_experts):
         for leaf, rows, cols in (("w1", cfg.expert_hidden_dim, cfg.latent_dim),
                                  ("w2", cfg.latent_dim, cfg.expert_hidden_dim)):
+            if rows <= 0 or cols <= 0 or cols % 32 != 0:
+                raise ValueError("MXFP4 expert dimensions must be positive multiples of 32")
             base = f"{prefix}experts.{e}.{leaf}.weight"
             _add_tensor(layout, base, rows, cols // 2, dtype="U8")
             _add_tensor(layout, base + "_scale", rows, cols // 32, dtype="U8")
@@ -308,12 +402,29 @@ class NemoChonkConfig:
     vision: VisionConfig | None = None
 
     def __post_init__(self):
-        for field in ("dim", "vocab_size", "n_heads", "head_dim", "dense_dim", "gdp_heads",
-                      "gdp_key_dim", "gdp_value_dim", "index_heads", "index_dim", "index_topk",
-                      "num_experts", "num_experts_per_tok", "expert_hidden_dim", "latent_dim",
-                      "gdp_conv_kernel", "gdp_householder", "num_shared_experts", "num_residuals"):
-            int_field(getattr(self, field), field, 1)
-        if self.n_kv_heads != 1 or not 1 <= self.num_experts_per_tok < self.num_experts:
+        for field, upper in (
+            ("dim", _MAX_DIM),
+            ("vocab_size", _MAX_VOCAB_SIZE),
+            ("n_heads", _MAX_HEADS),
+            ("head_dim", _MAX_HEAD_DIM),
+            ("dense_dim", _MAX_FFN_DIM),
+            ("gdp_heads", _MAX_HEADS),
+            ("gdp_key_dim", _MAX_HEAD_DIM),
+            ("gdp_value_dim", _MAX_HEAD_DIM),
+            ("index_heads", _MAX_HEADS),
+            ("index_dim", _MAX_HEAD_DIM),
+            ("index_topk", _MAX_FFN_DIM),
+            ("num_experts", _MAX_EXPERTS),
+            ("num_experts_per_tok", _MAX_EXPERTS),
+            ("expert_hidden_dim", _MAX_FFN_DIM),
+            ("latent_dim", _MAX_FFN_DIM),
+            ("gdp_conv_kernel", _MAX_CONV_KERNEL),
+            ("gdp_householder", _MAX_HOUSEHOLDER),
+            ("num_shared_experts", _MAX_SHARED_EXPERTS),
+            ("num_residuals", _MAX_RESIDUALS),
+        ):
+            int_field(getattr(self, field), field, 1, upper)
+        if type(self.n_kv_heads) is not int or self.n_kv_heads != 1 or not 1 <= self.num_experts_per_tok < self.num_experts:
             raise ValueError("invalid NemoChonk attention or MoE dimensions")
         float_field(self.norm_eps, "norm_eps", strict_positive=True)
         float_field(self.index_norm_eps, "index_norm_eps", strict_positive=True)
@@ -325,16 +436,23 @@ class NemoChonkConfig:
         if self.gdp_decay_lower_bound is not None:
             float_field(self.gdp_decay_lower_bound, "gdp_decay_lower_bound")
         if self.vision is not None:
+            if not isinstance(self.vision, VisionConfig):
+                raise ValueError("vision must be a VisionConfig")
             if max(self.vision.image_token_id, self.vision.image_break_token_id, self.vision.image_end_token_id) >= self.vocab_size:
                 raise ValueError("vision token ID outside vocabulary")
         if self.router_bias_space not in ("score", "logit"):
             raise ValueError("router_bias_space must be 'score' or 'logit'")
-        if any(w % 32 != 0 for w in (self.dim, self.dense_dim, self.latent_dim, self.shared_dim)):
-            raise ValueError("MX projection widths must be multiples of 32")
+        if any(
+            w % 32 != 0
+            for w in (self.dim, self.dense_dim, self.latent_dim, self.expert_hidden_dim, self.shared_dim)
+        ):
+            raise ValueError("MX projection widths and expert_hidden_dim must be multiples of 32")
         if self.head_dim % 128 != 0 or self.index_dim % 128 != 0:
             raise ValueError("DSA head_dim and index_dim must be multiples of 128")
-        if not isinstance(self.pattern, str) or not self.pattern:
-            raise ValueError("empty hybrid_layer_pattern")
+        if not isinstance(self.pattern, str) or not 1 <= len(self.pattern) <= _MAX_LAYERS:
+            raise ValueError("invalid hybrid_layer_pattern length")
+        if (self.pattern.count("E") + 1) * self.num_experts > _MAX_MOE_EXPERT_SLOTS:
+            raise ValueError("MoE expert layer product exceeds schema bound")
         for i, op in enumerate(self.pattern):
             if op not in ("M", "*", "-", "E"):
                 raise ValueError(f"unknown hybrid layer symbol {op!r}")
@@ -348,43 +466,48 @@ class NemoChonkConfig:
     @classmethod
     def from_params(cls, data: dict[str, Any]) -> NemoChonkConfig:
         pattern, dsa, moe, gdp, wide, decay = _validate_params_sections(data)
-        n_qk = int_field(gdp.get("n_qk_heads"), "gdp.n_qk_heads")
-        if int_field(gdp.get("n_v_heads"), "gdp.n_v_heads") != n_qk:
+        n_qk = int_field(gdp.get("n_qk_heads"), "gdp.n_qk_heads", 1, _MAX_HEADS)
+        if int_field(gdp.get("n_v_heads"), "gdp.n_v_heads", 1, _MAX_HEADS) != n_qk:
             raise ValueError("GDP n_qk_heads must equal n_v_heads")
-        retention = wide.get("retention") or {}
+        retention = _dict_field(wide, "retention")
         vision_raw = data.get("vision_encoder")
+        if vision_raw is not None and type(vision_raw) is not dict:
+            raise ValueError("vision_encoder must be a JSON object")
+        router_bias_space = moe.get("router_bias_space", "score")
+        if not isinstance(router_bias_space, str):
+            raise ValueError("router_bias_space must be a string")
         lower = decay.get("lower_bound")
         return cls(
-            dim=int_field(data.get("dim"), "dim"),
-            vocab_size=int_field(data.get("vocab_size"), "vocab_size"),
+            dim=int_field(data.get("dim"), "dim", 1, _MAX_DIM),
+            vocab_size=int_field(data.get("vocab_size"), "vocab_size", 1, _MAX_VOCAB_SIZE),
             pattern=pattern,
-            n_heads=int_field(data.get("n_heads"), "n_heads"),
-            head_dim=int_field(data.get("head_dim"), "head_dim"),
-            n_kv_heads=int_field(data.get("n_kv_heads"), "n_kv_heads"),
-            dense_dim=int_field(data.get("hidden_dim"), "hidden_dim"),
-            norm_eps=float_field(data.get("norm_eps", 1e-5), "norm_eps", 0.0),
+            n_heads=int_field(data.get("n_heads"), "n_heads", 1, _MAX_HEADS),
+            head_dim=int_field(data.get("head_dim"), "head_dim", 1, _MAX_HEAD_DIM),
+            n_kv_heads=int_field(data.get("n_kv_heads"), "n_kv_heads", 1, 1),
+            dense_dim=int_field(data.get("hidden_dim"), "hidden_dim", 1, _MAX_FFN_DIM),
+            norm_eps=float_field(data.get("norm_eps", 1e-5), "norm_eps", strict_positive=True),
             clamp_scale=float_field(data.get("squared_relu_tanh_clamp_scale", 16.0), "clamp_scale", 1e-6),
             gdp_heads=n_qk,
-            gdp_key_dim=int_field(gdp.get("qk_head_dim"), "gdp.qk_head_dim"),
-            gdp_value_dim=int_field(gdp.get("v_head_dim"), "gdp.v_head_dim"),
-            gdp_conv_kernel=int_field(gdp.get("conv_kernel_size", 4), "gdp.conv_kernel_size"),
-            gdp_householder=int_field(gdp.get("num_householder", 3), "gdp.num_householder"),
+            gdp_key_dim=int_field(gdp.get("qk_head_dim"), "gdp.qk_head_dim", 1, _MAX_HEAD_DIM),
+            gdp_value_dim=int_field(gdp.get("v_head_dim"), "gdp.v_head_dim", 1, _MAX_HEAD_DIM),
+            gdp_conv_kernel=int_field(gdp.get("conv_kernel_size", 4), "gdp.conv_kernel_size", 1, _MAX_CONV_KERNEL),
+            gdp_householder=int_field(gdp.get("num_householder", 3), "gdp.num_householder", 1, _MAX_HOUSEHOLDER),
             gdp_decay_lower_bound=None if lower is None else float_field(lower, "gdp.decay.lower_bound"),
-            index_heads=int_field(dsa.get("n_heads"), "dsa.n_heads"),
-            index_dim=int_field(dsa.get("head_dim"), "dsa.head_dim"),
-            index_topk=int_field(dsa.get("topk"), "dsa.topk"),
-            index_norm_eps=float_field(dsa.get("norm_eps", 1e-6), "dsa.norm_eps", 0.0),
+            index_heads=int_field(dsa.get("n_heads"), "dsa.n_heads", 1, _MAX_HEADS),
+            index_dim=int_field(dsa.get("head_dim"), "dsa.head_dim", 1, _MAX_HEAD_DIM),
+            index_topk=int_field(dsa.get("topk"), "dsa.topk", 1, _MAX_FFN_DIM),
+            index_norm_eps=float_field(dsa.get("norm_eps", 1e-6), "dsa.norm_eps", strict_positive=True),
             index_amax_floor=float_field(dsa.get("amax_floor", 0.0), "dsa.amax_floor", 0.0),
-            num_experts=int_field(moe.get("num_experts"), "moe.num_experts"),
-            num_experts_per_tok=int_field(moe.get("num_experts_per_tok"), "moe.num_experts_per_tok"),
-            routed_scale=float_field(moe.get("routed_scale", 3.16), "moe.routed_scale", 0.0),
-            expert_hidden_dim=int_field(moe.get("expert_hidden_dim"), "moe.expert_hidden_dim"),
-            num_shared_experts=int_field(moe.get("num_shared_experts", 1), "moe.num_shared_experts"),
-            latent_dim=int_field(moe.get("expert_latent_dim"), "moe.expert_latent_dim"),
-            router_bias_space=str(moe.get("router_bias_space", "score")),
-            num_residuals=int_field(wide.get("num_residuals", 3), "wide_residual.num_residuals"),
+            num_experts=int_field(moe.get("num_experts"), "moe.num_experts", 1, _MAX_EXPERTS),
+            num_experts_per_tok=int_field(moe.get("num_experts_per_tok"), "moe.num_experts_per_tok", 1, _MAX_EXPERTS),
+            routed_scale=float_field(moe.get("routed_scale", 3.16), "moe.routed_scale", strict_positive=True),
+            expert_hidden_dim=int_field(moe.get("expert_hidden_dim"), "moe.expert_hidden_dim", 1, _MAX_FFN_DIM),
+            num_shared_experts=int_field(moe.get("num_shared_experts", 1), "moe.num_shared_experts", 1, _MAX_SHARED_EXPERTS),
+            latent_dim=int_field(moe.get("expert_latent_dim"), "moe.expert_latent_dim", 1, _MAX_FFN_DIM),
+            router_bias_space=router_bias_space,
+            num_residuals=int_field(wide.get("num_residuals", 3), "wide_residual.num_residuals", 1, _MAX_RESIDUALS),
             max_forget=float_field(retention.get("max_forget", 0.1), "retention.max_forget", 0.0),
-            vision=VisionConfig.from_params(vision_raw) if isinstance(vision_raw, dict) else None,
+            vision=VisionConfig.from_params(vision_raw) if vision_raw is not None else None,
         )
 
     def to_params(self) -> dict[str, Any]:
@@ -466,9 +589,14 @@ class Shards:
         if index_name is None:
             raise ValueError("missing safetensors index file")
         weight_map = read_snapshot_metadata(self.root, index_name).get("weight_map")
-        if not isinstance(weight_map, dict) or not weight_map:
+        if type(weight_map) is not dict or not weight_map:
             raise ValueError("empty snapshot index")
-        for shard_name in set(weight_map.values()):
+        shard_names: set[str] = set()
+        for tensor_name, shard_name in weight_map.items():
+            if not isinstance(tensor_name, str) or not tensor_name or not isinstance(shard_name, str):
+                raise ValueError("invalid snapshot weight_map entry")
+            shard_names.add(shard_name)
+        for shard_name in shard_names:
             _local(self.root, shard_name)
         self.files: dict[str, str] = weight_map
 

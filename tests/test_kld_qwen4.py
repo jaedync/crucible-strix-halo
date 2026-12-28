@@ -240,3 +240,58 @@ def test_blocked_indexer_matches_dense_at_partial_group(snapshot, monkeypatch, a
     assert max(masks) <= 1024 and sum(masks) == length
     assert torch.equal(selected[0], torch.cat(selected[1:], dim=1))
     np.testing.assert_allclose(actual.logits, expected.numpy(), rtol=0, atol=atol)
+
+
+def test_vtf07_qwen4_snapshot_rejects_bad_tensor_meta_symlink_header_and_reopen_toctou(snapshot, tmp_path, monkeypatch):
+    import struct
+    from tools.kld_reference.schema import sha
+
+    _, store = snapshot
+    # Valid real tensor_meta works on the miniature Qwen4 snapshot.
+    dtype_str, shape, nbytes = store.tensor_meta('lm_head.weight')
+    assert dtype_str == 'BF16' and shape == (32, 16) and nbytes == 32 * 16 * 2
+
+    # Crafted shard with negative shape / mismatched byte span must fail closed.
+    bad_snap = tmp_path / 'bad_qwen4'
+    bad_snap.mkdir()
+    hdr = json.dumps({'lm_head.weight': {'dtype': 'BF16', 'shape': [-32, 16], 'data_offsets': [0, 1024]}}).encode()
+    (bad_snap / 'model.safetensors').write_bytes(struct.pack('<Q', len(hdr)) + hdr + bytes(1024))
+    (bad_snap / 'model.safetensors.index.json').write_text(
+        json.dumps({'weight_map': {'lm_head.weight': 'model.safetensors'}})
+    )
+    with pytest.raises(ValueError):
+        qwen4.Shards(bad_snap).tensor_meta('lm_head.weight')
+
+    # Non-dict safetensors header and symlink shard must fail closed.
+    non_dict = tmp_path / 'non_dict.safetensors'
+    non_dict.write_bytes(struct.pack('<Q', 2) + b'[]')
+    with pytest.raises(ValueError):
+        qwen4._read_safetensors_header(non_dict)
+    link_shard = tmp_path / 'link.safetensors'
+    link_shard.symlink_to(store.root / 'model.safetensors')
+    with pytest.raises(ValueError, match='symlink'):
+        qwen4._read_safetensors_header(link_shard)
+
+    # vision_processor_config parses and hashes from one single read.
+    proc = store.root / 'preprocessor_config.json'
+    first = json.dumps({
+        'do_rescale': True, 'rescale_factor': 1.0 / 255.0,
+        'do_normalize': True, 'image_mean': [0.5, 0.5, 0.5], 'image_std': [0.5, 0.5, 0.5],
+    }).encode()
+    second = json.dumps({
+        'do_rescale': True, 'rescale_factor': 0.25,
+        'do_normalize': True, 'image_mean': [0.5, 0.5, 0.5], 'image_std': [0.5, 0.5, 0.5],
+    }).encode()
+    proc.write_bytes(first)
+    orig_loads = json.loads
+
+    def swap_during_parse(text, *args, **kwargs):
+        proc.write_bytes(second)
+        return orig_loads(text, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(qwen4, 'file_sha', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('reopened via file_sha')))
+        mp.setattr(json, 'loads', swap_during_parse)
+        parsed = qwen4.vision_processor_config(store.root)
+    assert parsed['rescale_factor'] == pytest.approx(1.0 / 255.0)
+    assert parsed['source_sha256'] == sha(first)

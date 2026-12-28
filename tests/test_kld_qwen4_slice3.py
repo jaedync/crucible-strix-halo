@@ -218,7 +218,8 @@ def test_checkpoint_fault_injection_fails_closed(tmp_path, fault):
         return
 
     if fault == "orphan_file":
-        ckpt.mkdir()
+        ckpt.mkdir(mode=0o700)
+        os.chmod(ckpt, 0o700)
         (ckpt / "slot_0.f32").write_bytes(b"orphan")
         with pytest.raises(ValueError, match="unindexed"):
             stream.capture(freeze.TinyModel(), [case], block_size=2, checkpoint_dir=ckpt)
