@@ -1,5 +1,6 @@
 # Offline tests, tokenizer, and local HTTP server.
 numpy>=1.26,<3
+cryptography>=41,<51
 pytest>=8,<10
 Jinja2>=3.1.6,<4
 tokenizers>=0.21,<1
