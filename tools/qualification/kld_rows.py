@@ -193,9 +193,10 @@ def _matrix(path, dtype, shape):
 
 def _validate_compact(records, vocab):
     for ids, scores, mass, entropy in records:
-        ties = scores[1:] == scores[:-1]
+        # A large FP32 maximum can round distinct lower logits to identical
+        # FP64 log probabilities. Check original tie order at the raw anchors.
         if (ids.max() >= vocab or len(np.unique(ids)) != K or not np.isfinite(scores).all()
-                or np.any(np.diff(scores) > 0) or np.any(ties & (ids[1:] < ids[:-1]))
+                or np.any(np.diff(scores) > 0)
                 or not 0 <= mass <= 1 or not 0 <= entropy <= math.log(vocab-K)+1e-10
                 or abs(np.exp(scores).sum()+mass-1) > 1e-10
                 or mass > (vocab-K)*np.exp(scores[-1])+1e-10):

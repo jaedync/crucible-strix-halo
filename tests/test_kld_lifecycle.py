@@ -122,6 +122,21 @@ def test_deadlines_receipts_early_eof_and_exit(tmp_path):
         capture.run_driver([sys.executable, '-ISc', 'import signal; signal.pause()'], **args)
 
 
+def test_failed_driver_cannot_seed_resume(tmp_path):
+    wire = tmp_path/'input'
+    data = frame({'role': 2})+b''.join(blocks(tmp_path))+frame([])
+    wire.write_bytes(data)
+    options = dict(keys=KEYS, role=rows.SHIP, hashes=HASHES, vocab=9, folder=tmp_path,
+                   timeout=10, env={}, resume=tmp_path/'resume', expected={'role': 2})
+    driver = 'import sys; sys.stdout.buffer.write(open(sys.argv[1],"rb").read()); sys.exit(int(sys.argv[2]))'
+    with pytest.raises(ValueError, match='failed'):
+        capture.run_driver([sys.executable, '-ISc', driver, wire, '2'], **options)
+    wire.write_bytes(frame({'role': 2})+frame([]))
+    with pytest.raises(ValueError, match='EOF'):
+        capture.run_driver([sys.executable, '-ISc', driver, wire, '0'], **options)
+    assert not list(options['resume'].glob('*.block'))
+
+
 def test_cache_requires_private_directory(tmp_path):
     tmp_path.chmod(0o755)
     with pytest.raises(ValueError):

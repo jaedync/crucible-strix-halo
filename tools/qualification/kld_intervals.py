@@ -48,8 +48,16 @@ class Paired:
         np.add.at(sums, self.groups[mask], np.column_stack([mask, *values])[mask])
         totals = np.einsum('ij,jk->ik', self.counts, sums)
         valid = totals[totals[:, 0] > 0]
-        return (valid[:, 1:] / valid[:, :1]).T
+        means = (valid[:, 1:] / valid[:, :1]).T
+        # Repeated addition must not turn an inclusive margin into a failure.
+        for column, value in enumerate(values):
+            selected = value[mask]
+            if selected.size and np.all(selected == selected[0]):
+                means[column] = selected[0]
+        return means
 
     def tails(self, candidate, baseline, peak):
+        if np.array_equal(candidate, baseline):
+            return {k: [0., 0.] for k in ('p99', 'cvar99', 'fork')}
         after, before = (tail_statistics(x, self.weights, peak) for x in (candidate, baseline))
         return {k: interval(after[k]-before[k]) for k in after}

@@ -114,22 +114,44 @@ def _receive(command, env, deadline, expected, cache, missing, output):
             proc.wait()
 
 
+def _publish(stage, cache, missing):
+    # A failed driver must not seed a later run. On preemption preserve only
+    # individually verified objects already installed inside the private stage.
+    for _, part in missing:
+        source = stage.path(part)
+        if source.exists():
+            os.link(source, cache.path(part))
+    fd = os.open(cache.root, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def run_driver(command, *, keys, hashes, role, vocab, folder, timeout, env, resume, expected):
     require(math.isfinite(timeout) and timeout > 0 and len(keys) % 8 == 0, 'Invalid arm request')
     require(role in (rows.SHIP, rows.EXACT), 'Only a candidate can run as a driver')
     rows.byte_size(len(keys), vocab)
     deadline = time.monotonic()+timeout
-    with tempfile.TemporaryDirectory(dir=folder) as stage, tempfile.TemporaryFile(dir=folder) as backing:
-        cache = Cache(resume if resume is not None else stage, role, hashes, vocab, expected)
+    persistent = Cache(resume, role, hashes, vocab, expected) if resume is not None else None
+    with tempfile.TemporaryDirectory(dir=resume or folder) as path, tempfile.TemporaryFile(dir=folder) as backing:
+        stage = Cache(path, role, hashes, vocab, expected)
         output = np.memmap(backing, '<f4', mode='w+', shape=(len(keys), vocab))
         missing = []
         for index in range(0, len(keys), 8):
             part = keys[index:index+8]
-            prior = cache.get(part)
+            prior = persistent.get(part) if persistent else None
             if prior is None:
                 missing.append((index, part))
             else:
                 output[index:index+8] = prior
-        behavior = _receive(command, env, deadline, expected, cache, missing, output)
+        try:
+            behavior = _receive(command, env, deadline, expected, stage, missing, output)
+        except KeyboardInterrupt:
+            if persistent:
+                _publish(stage, persistent, missing)
+            raise
+        if persistent:
+            _publish(stage, persistent, missing)
         output.flags.writeable = False
         return output, behavior

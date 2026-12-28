@@ -95,6 +95,35 @@ def test_bad_control_and_p99_only_regression():
     assert result['intervals']['3p_ship']['p99'][1] > .06
 
 
+def test_inclusive_nonbinary_limits_and_one_ulp_failure():
+    data = cohort()
+    for name in ('3p_ship', '3p_exact'):
+        data['scores'][name][:] = .2
+        data['baseline'][name][:] = .2
+    data['policy']['mean'] = .2
+    data['scores']['ship_3p'][:] = .006
+    for key in ('ship_top1', 'ship_top5'):
+        for arm in ('scores', 'baseline'):
+            data[arm][key][1::16] = False
+    data['policy'].update(top1=.9375, top5=.9375)
+    result = p.evaluate(**data)
+    assert result['errors'] == []
+    assert result['intervals']['ship_3p']['mean'] == [.006, .006]
+    data['scores']['ship_3p'][:] = np.nextafter(.006, 1.)
+    data['scores']['3p_ship'][:] = np.nextafter(.2, 1.)
+    data['policy'].update(top1=float(np.nextafter(.9375, 1.)), top5=float(np.nextafter(.9375, 1.)))
+    assert set(p.evaluate(**data)['errors']) == {'ship_3p:paired_mean', '3p_ship:mean', 'ship:top1', 'ship:top5'}
+
+
+def test_both_diagnostic_directions_have_paired_limits():
+    data = cohort()
+    for name in ('ship_exact', 'exact_ship'):
+        data['scores'][name][:] = .017545
+    result = p.evaluate(**data)
+    assert set(m.DIRECTIONS) == set(result['intervals'])
+    assert {'ship_exact:paired_mean', 'exact_ship:paired_mean'} <= set(result['errors'])
+
+
 def test_missing_router_and_sparse_cell():
     data = cohort()
     data['meta']['gaps'] = None

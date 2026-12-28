@@ -154,13 +154,18 @@ def high_confidence(peak):
     return np.asarray(peak) > .9
 
 
+def mean(x):
+    # Preserve the exact constant when an entire cohort lies on a policy limit.
+    return float(x[0]) if np.all(x == x[0]) else math.fsum(x)/len(x)
+
+
 def summary(values):
     x = np.sort(np.asarray(values, float))
     if not len(x):
         return dict(count=0, mean=None)
     median, p95, p99, p999 = np.quantile(x, [.5, .95, .99, .999])
     tail = np.clip(len(x)/100 - np.arange(math.ceil(len(x)/100)), 0, 1)
-    return dict(count=len(x), mean=float(x.mean()), median=float(median), p95=float(p95),
+    return dict(count=len(x), mean=mean(x), median=float(median), p95=float(p95),
                 p99=float(p99), p999=float(p999), maximum=float(x[-1]),
                 cvar99=float(np.average(x[::-1][:len(tail)], weights=tail)))
 

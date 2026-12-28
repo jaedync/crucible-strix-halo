@@ -50,6 +50,12 @@ def test_common_partition_21_ids_and_tail():
     assert bucket == pytest.approx(0, abs=1e-15)
     assert bucket+gap == pytest.approx(.0000400053, abs=1e-10)
     assert gap <= bound
+    # Different top lists with a missing-token floor can exceed the true divergence.
+    from tools.rival.kld import kl as legacy
+    top_p = {i: np.log(x) for i, x in enumerate(p) if i != 20}
+    top_q = {i: np.log(x) for i, x in enumerate(q) if i != 19}
+    assert legacy(top_p, top_q) == pytest.approx(.0010201360, abs=1e-10)
+    assert legacy(top_p, top_q) > 25*(bucket+gap)
     for epsilon in (1e-5, 1e-12, 1e-30):
         bucket, gap, bound = m.grouped(np.log([.9, .09, .01]), np.log([.9, epsilon, .1-epsilon]), [0])
         assert bucket < 1e-14 and .79 < gap <= bound

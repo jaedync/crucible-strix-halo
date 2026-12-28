@@ -64,6 +64,16 @@ def test_bad_inputs(tmp_path):
     assert rows.conditioning(b'ab', b'c') != rows.conditioning(b'a', b'bc')
 
 
+def test_normalization_can_hide_strict_fp32_order(tmp_path):
+    x = np.broadcast_to(np.arange(260, dtype='<f4'), (96, 260)).copy()
+    x[:, -1] = 1e25
+    categories = np.repeat(np.arange(6), 16)
+    rows.write_compact(tmp_path, x, x, categories)
+    native, _, _ = rows.read_compact(tmp_path, categories, 260)
+    assert native[0]['ids'][:3].tolist() == [259, 258, 257]
+    assert native[0]['logp'][1] == native[0]['logp'][2]
+
+
 def test_compact(tmp_path):
     rng = np.random.default_rng(1)
     matrix = rng.normal(size=(120, 270)).astype('<f4')

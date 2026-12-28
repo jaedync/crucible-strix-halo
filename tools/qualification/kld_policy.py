@@ -17,7 +17,6 @@ IDENTITY = ('manifest_sha256', 'family', 'upstream_commit', 'pack_sha256', 'trun
 RATES = tuple(arm+'_'+stat for arm in ('ship', 'exact') for stat in ('top1', 'top5', 'overlap', 'equal5'))
 NLL = tuple(arm+'_nll' for arm in m.ARMS)
 METRICS = (*m.DIRECTIONS, *RATES, *NLL, 'peak', 'entropy', *(k+'_roundoff' for k in m.DIRECTIONS))
-UPSTREAM = ('3p_ship', '3p_exact', 'ship_3p', 'exact_3p')
 
 
 def categories(family):
@@ -137,19 +136,19 @@ def _rates(scores, baseline, paired, syntax, policy, overall, errors):
 
 
 def _paired_checks(scores, baseline, groups, paired, policy, errors):
-    changes = [scores[k]-baseline[k] for k in UPSTREAM]
-    result = {k: {} for k in UPSTREAM}
+    changes = [scores[k]-baseline[k] for k in m.DIRECTIONS]
+    result = {k: {} for k in m.DIRECTIONS}
     for name, mask in groups.items():
         if not mask.any():
             continue
         draws = paired.means(changes, mask)
-        for key, values in zip(UPSTREAM, draws):
+        for key, values in zip(m.DIRECTIONS, draws):
             ci = interval(values)
             overall = name == 'overall'
             result[key]['mean' if overall else name] = ci
             if ci[1] > policy['delta']*(1 if overall else 2):
                 errors.append(key+(':paired_mean' if overall else ':'+name))
-    for key in UPSTREAM:
+    for key in m.DIRECTIONS:
         tails = paired.tails(scores[key], baseline[key], scores['peak'])
         result[key].update(tails)
         for stat, factor in [('p99', 10), ('cvar99', 10), ('fork', 3)]:
@@ -180,7 +179,7 @@ def evaluate(scores, baseline, meta, policy, identity, scope, evidence, *, draws
     for arm in ('ship', 'exact'):
         key = '3p_'+arm
         overall[arm+'_nll_change'] = float((scores[arm+'_nll']-scores['3p_nll']).mean())
-        overall[key]['fork_mean'] = float(scores[key][fork].mean())
+        overall[key]['fork_mean'] = m.mean(scores[key][fork])
         if overall[key]['mean'] > policy['mean']:
             errors.append(key+':mean')
         if overall[key]['fork_mean'] > 3*policy['mean']:
