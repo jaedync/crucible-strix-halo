@@ -24,6 +24,7 @@ Use `--vision 1` with the batch-v1 plugin. The ready event includes `"has_vision
 The default text path skips the image config, weights, and workspace.
 
 - Convert images to RGB8. Use the Muse processor's aspect-preserving resize on a 28-pixel grid.
+  Above an aspect ratio of 200:1, the server shrinks the image if it does not fit, and puts it in the center of an `RGB(128, 128, 128)` canvas of at most 200:1.
 - Supply each image as a regular file of interleaved RGB bytes in row order. Do not send a PNG or a JPEG.
 - Replace the chat template's single `<|patch|>` with `<|image_start|>` (200080), N patch tokens (200092), and `<|image_end|>` (200081).
 - Set N to `(height / 28) * (width / 28)`. Each image can use 4096 tokens. Each prompt can use 256 images and 16384 image tokens.

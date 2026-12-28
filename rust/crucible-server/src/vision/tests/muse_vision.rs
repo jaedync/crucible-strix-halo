@@ -63,8 +63,8 @@ fn resize_matches_the_processor_for_tiny_tall_square_and_oversized_images() {
     let settings = settings("muse_glimmer");
     for ((h, w), expected) in [
         ((1, 1), (28, 28)),
-        ((1, 4800), (28, 4816)),
-        ((8000, 2), (8008, 28)),
+        ((24, 4800), (28, 4816)),
+        ((8000, 40), (8008, 56)),
         ((64, 64), (84, 84)),
         ((864, 864), (840, 840)),
         ((445, 701), (448, 700)),
@@ -76,6 +76,120 @@ fn resize_matches_the_processor_for_tiny_tall_square_and_oversized_images() {
         let im = decode_url(part.get("image_url").unwrap().as_str().unwrap(), &settings, 0).unwrap();
         assert_eq!((im.height, im.width), expected, "{h} x {w}");
         assert_eq!(im.tokens(), expected.0 * expected.1 / 784);
+    }
+}
+
+/// A 24-bit BMP of the noise that made the Pillow digests: the bytes of (index * 2654435761) mod 2^32.
+fn noise_bmp(height: usize, width: usize) -> Vec<u8> {
+    let stride = (width * 3).next_multiple_of(4);
+    let mut bmp = b"BM".to_vec();
+    for field in [54 + stride * height, 0, 54, 40, width, height, 1 | 24 << 16, 0, stride * height, 0, 0, 0, 0] {
+        bmp.extend((field as u32).to_le_bytes());
+    }
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let v = ((y * width + x) as u32).wrapping_mul(2_654_435_761);
+            bmp.extend([(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8]);
+        }
+        bmp.resize(54 + stride * (height - y), 0);
+    }
+    bmp
+}
+
+#[test]
+fn an_aspect_of_exactly_200_to_1_fills_the_grid() {
+    for (h, w) in [(1, 200), (200, 1), (100, 20_000), (20_000, 100), (7, 1400)] {
+        let (height, width) = muse::resize(h, w, 4096 * 784).unwrap();
+        let c = muse::canvas(h, w, 4096 * 784).unwrap();
+        assert_eq!((c.height, c.width, c.content_h, c.content_w), (height, width, height, width), "{h} x {w}");
+        assert_eq!((c.offset_y, c.offset_x), (0, 0));
+    }
+    let im = decode_bytes(&noise_bmp(100, 20_000), &settings("muse_glimmer"), 0).unwrap();
+    assert_eq!((im.height, im.width), (112, 20_020));
+    assert_eq!(im.digest, "387fad8802de49c7af01fbcfb4506446a75ec480ac6523464c1472644da2c698");
+}
+
+#[test]
+fn a_strip_over_200_to_1_is_centered_on_gray() {
+    // Digests from Pillow 12.3.0: Image.new("RGB", size, (128, 128, 128)), then paste the LANCZOS resize.
+    for ((h, w), size, content, digest) in [
+        (
+            (100, 20_100),
+            (112, 20_104),
+            (6..106, 2..20_102),
+            "64ff2a91d8f53741f89ad41b1c3da72f3cc624989e6523df1cede0eea6fb7df6",
+        ),
+        (
+            (24_000, 3),
+            (22_932, 140),
+            (0..22_932, 68..71),
+            "751506f39db2a3462ae6f678e1c680a6e76dde7ee40f4f36d920d81d8cf3f3cf",
+        ),
+    ] {
+        let im = decode_bytes(&noise_bmp(h, w), &settings("muse_glimmer"), 0).unwrap();
+        assert_eq!((im.height, im.width), size, "{h} x {w}");
+        for (i, pixel) in im.rgb.as_chunks::<3>().0.iter().enumerate() {
+            let (y, x) = (i as i64 / im.width, i as i64 % im.width);
+            assert!(*pixel == [128; 3] || (content.0.contains(&y) && content.1.contains(&x)), "{y}, {x}");
+        }
+        assert_eq!(im.digest, digest, "{h} x {w}");
+        let tokens = im.tokens();
+        assert_eq!((tokens * 784 * 3) as usize, im.rgb.len());
+        let (ids, offsets) = expand_pads(&[2, 200092, 9], &[im], &MUSE_GLIMMER_VISION).unwrap();
+        assert_eq!(offsets, [2]);
+        assert_eq!(ids.iter().filter(|&&id| id == 200092).count() as i64, tokens);
+    }
+}
+
+#[test]
+fn a_strip_that_fits_keeps_its_pixels_inside_a_gray_border() {
+    for (h, w, size) in [
+        (1, 201, (28, 224)),
+        (201, 1, (224, 28)),
+        (10, 2001, (28, 2016)),
+        (2001, 10, (2016, 28)),
+        (1, 4800, (28, 4816)),
+        (8000, 2, (8008, 56)),
+    ] {
+        let part = image(h, w, [5, 6, 7]);
+        let im = decode_url(part.get("image_url").unwrap().as_str().unwrap(), &settings("muse_glimmer"), 0).unwrap();
+        assert_eq!((im.height, im.width, im.tokens()), (size.0, size.1, size.0 * size.1 / 784));
+        let pixels = im.rgb.as_chunks::<3>().0;
+        assert_eq!(pixels.iter().filter(|&&p| p == [5, 6, 7]).count() as u32, h * w);
+        assert_eq!(pixels.iter().filter(|&&p| p == [128; 3]).count() as i64, size.0 * size.1 - i64::from(h * w));
+    }
+}
+
+proptest! {
+    #[test]
+    fn strip_canvas_stays_in_budget(short in 1i64..=300, extra in 1..=13_000_000i64, limit in 1..=5000i64) {
+        let long = MAX_ASPECT * short + extra;
+        let c = muse::canvas(short, long, limit * 784).unwrap();
+        prop_assert_eq!((c.height % 28, c.width % 28), (0, 0));
+        prop_assert!(c.height * c.width <= limit.min(4096) * 784);
+        prop_assert!(c.width >= c.height && c.width <= MAX_ASPECT * c.height);
+        prop_assert!(c.content_w == long.min(c.width) && (1..=c.height).contains(&c.content_h));
+        // The short side keeps the source aspect to the nearest pixel, with a minimum of one.
+        let exact = short as f64 * c.content_w as f64 / long as f64;
+        prop_assert!((c.content_h as f64 - exact).abs() <= 0.5 || (c.content_h == 1 && exact < 1.0));
+        prop_assert!((0..=1).contains(&(c.height - c.content_h - 2 * c.offset_y as i64)));
+        prop_assert!((0..=1).contains(&(c.width - c.content_w - 2 * c.offset_x as i64)));
+        // No other grid of these limits gives the content a longer side.
+        for rows in 1..=8 {
+            prop_assert!(c.content_w >= long.min(28 * (MAX_ASPECT * rows).min(limit.min(4096) / rows)));
+        }
+        let t = muse::canvas(long, short, limit * 784).unwrap();
+        prop_assert_eq!((t.height, t.width, t.content_h, t.content_w), (c.width, c.height, c.content_w, c.content_h));
+        prop_assert_eq!((t.offset_y, t.offset_x), (c.offset_x, c.offset_y));
+    }
+
+    #[test]
+    fn images_up_to_200_to_1_keep_the_processor_grid(h in 1..=20_000i64, w in 1..=20_000i64, limit in 1..=5000i64) {
+        prop_assume!(h.max(w) <= MAX_ASPECT * h.min(w));
+        let c = muse::canvas(h, w, limit * 784).unwrap();
+        let grid = muse::resize(h, w, limit * 784).unwrap();
+        prop_assert_eq!((c.height, c.width), grid);
+        prop_assert_eq!((c.content_h, c.content_w, c.offset_y, c.offset_x), (grid.0, grid.1, 0, 0));
     }
 }
 
