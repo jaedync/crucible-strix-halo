@@ -114,10 +114,11 @@ class Qwen4:
         config = _metadata(store.root, "config.json")
         if config.get("model_type") != "qwen4_moe":
             raise ValueError("not a Qwen4 MoE snapshot")
-        return cls(Qwen4MoeConfig(**config).text_config, store, **options)
+        model = Qwen4MoeConfig(**config)
+        return cls(model.text_config, store, image_token_id=model.image_token_id, **options)
 
     def __init__(self, config, store: Shards, *, upstream=None, device="cpu",
-                 head_tile=4096, image_encoder=None, route_scores=route_scores):
+                 head_tile=4096, image_encoder=None, image_token_id=None, route_scores=route_scores):
         import torch
         if upstream is None:
             from transformers.models.qwen4_moe import modeling_qwen4_moe as upstream
@@ -130,7 +131,9 @@ class Qwen4:
         self.cfg._experts_implementation = "eager"
         self.width = config.hidden_size * config.hc_count
         self.vocab_size = config.vocab_size
-        self.image_token_id = getattr(config, "image_token_id", _IMAGE_PAD)
+        if image_token_id is None:
+            image_token_id = getattr(config, "image_token_id", _IMAGE_PAD)
+        self.image_token_id = image_token_id
         self.visits = tuple(range(config.num_hidden_layers))
         if tuple(config.ple_layer_ids) != (_PLE + 1,) or _PLE not in self.visits:
             raise ValueError("expected Qwen4 PLE only at decoder layer 1")

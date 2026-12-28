@@ -86,6 +86,16 @@ def test_ple_and_indexed_layer_calls(snapshot, index):
     np.testing.assert_array_equal(actual.logits, expected.numpy())
 
 
+def test_snapshot_uses_top_level_image_token(snapshot):
+    _, store = snapshot
+    path = store.root / 'config.json'
+    config = json.loads(path.read_text())
+    config['image_token_id'] = 29
+    path.write_text(json.dumps(config))
+    adapter = qwen4.Qwen4.from_snapshot(store.root)
+    assert adapter.image_token_id == 29
+
+
 def test_local_snapshot_precision_pair_and_spill(snapshot, tmp_path):
     _, store = snapshot
     adapter = qwen4.Qwen4.from_snapshot(store.root, device='cpu')
