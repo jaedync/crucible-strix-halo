@@ -1,6 +1,6 @@
 # Run Hy4.1-flash
 
-Run `Hy4.1-flash` in EXL3 on `128 GB` unified memory plus `31 GiB` NVMe for the K4 Engram table.
+Run `Hy4.1-flash` in EXL3 on `128 GB` unified memory and `31 GiB` NVMe for the K4 Engram table.
 The plugin supports `1M` context, vision, unified paged KV, and DFly2-LC speculative decoding.
 
 ## 1. Install Crucible
@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 cd ~/crucible
 ```
 
-Install Crucible's private ROCm 10.2 runtime first if the host has no system ROCm 10.2 runtime:
+If the host has no system ROCm 10.2 runtime, install Crucible's private runtime (`134 MB`) first:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes
@@ -29,7 +29,7 @@ Serve in the terminal. The first run downloads the checkpoint and its K4 Engram 
 ./crucible serve hy4flash
 ```
 
-To install a persistent systemd user service with saved settings instead:
+To install a persistent systemd user service with saved settings instead, run:
 
 ```sh
 ./crucible setup --yes --model hy4flash --service yes
@@ -38,20 +38,20 @@ To install a persistent systemd user service with saved settings instead:
 ### Memory, NVMe Engram, and KV options
 
 - **Weights in UMA:** Honkware text uses `76.285 GiB` (`75.702 GiB` for Xylolabs). The packed 27-layer vision encoder uses `0.394 GiB`. The embedded EXL3 DFly2-LC draft uses `0.471 GiB` (`1.587 GiB` for the official BF16 draft).
-- **NVMe Engram tables:** The four Engram tables stay on NVMe and use `0 B` of wired GPU memory. Local K4 tables (`ngram_embedding.safetensors`) use `33.0 GB` on disk. To read the four official BF16 shards (`126.7 GB` total) instead, pass `--engram-dir DIR`.
+- **NVMe Engram tables:** The four Engram tables stay on NVMe and use `0 B` of wired GPU memory. Local K4 tables (`ngram_embedding.safetensors`) use `33.0 GB` on disk. Pass `--engram-dir DIR` to read the four official BF16 shards (`126.7 GB` total) instead.
 - **Unified paged KV:** Default mode uses `bf16` KV storage (`--kv-tier bf16|fp8|q8`; exact mode forces `bf16`). Segments default to `256` pages (`--kv-pages-per-segment`, power of two from `1` to `1024`). One `1M`-token stream or four `256K`-token streams use `15 GiB` of KV memory.
-- **Streams, context, and SSD spill:** Hy4.1-flash accepts `--streams 1` through `16` and `--ctx 1` through `1048576` with equal slot contexts. Pass `--kv-pool-tokens N` to share a fixed resident token pool across streams, or `--state-dir DIR` to spill cold pages to SSD.
+- **Streams, context, and SSD spill:** Hy4.1-flash accepts `--streams 1` to `16` and `--ctx 1` to `1048576` with equal slot contexts. Pass `--kv-pool-tokens N` to share a fixed resident token pool across streams. Pass `--state-dir DIR` to spill cold pages to SSD.
 
 ### Vision, thinking, and DFly2-LC speculative decoding
 
-- **Vision:** The server loads the vision tower automatically when the checkpoint includes it and UMA memory allows it. Pass `--no-vision` to disable image input.
-- **Thinking:** Default thinking is `on` (`--default-thinking on|off`). The two-level chat template accepts `high` and `no_think` (mapped to `off`); the renderer maps `xhigh` and `max` to `high`.
+- **Vision:** The server loads the vision tower automatically when the checkpoint includes it and UMA memory permits. Pass `--no-vision` to disable image input.
+- **Thinking:** Default thinking is `on` (`--default-thinking on|off`). The two-level chat template accepts `high` and `no_think` (mapped to `off`). The renderer maps `xhigh` and `max` to `high`.
 - **DFly2-LC drafting:** Speculative decoding drafts up to `7` tokens per round (`spec` defaults to `7`, maximum `7`; `--lookup` defaults to `0`). Only verified target tokens enter the sequence.
-- **External draft or plain decode:** Pass `--mtp FILE` to load an external EXL3 or official BF16 DFly2-LC shard (`model-00132-of-00132.safetensors` from `tencent/Hy4.1-flash`) instead of `mtp.safetensors`. Pass `--mtp-window 0` to disable DFly2-LC at startup. `./crucible serve hy4flash-xylo` runs plain decode automatically when `--mtp` is omitted; pass `--mtp FILE` to attach an external draft.
+- **External draft or plain decode:** Pass `--mtp FILE` to load an external EXL3 or official BF16 DFly2-LC shard (`model-00132-of-00132.safetensors` from `tencent/Hy4.1-flash`) instead of `mtp.safetensors`. Pass `--mtp-window 0` to disable DFly2-LC at startup. Running `./crucible serve hy4flash-xylo` uses plain decode automatically when `--mtp` is omitted; pass `--mtp FILE` to attach an external draft.
 
 ## 3. Measured performance on Radeon 8060S (`gfx1151`)
 
-Decode throughput with the Honkware `4.10 bpw` pack and K4 Engram table (paired A/B/B/A runs, ROCm 10.2, performance profile):
+Decode throughput with the Honkware `4.10 bpw` pack and K4 Engram table (paired A/B/B/A runs, ROCm 10.2, `performance` profile):
 
 | Streams | Decode mode | Throughput |
 | ---: | --- | ---: |
@@ -91,5 +91,7 @@ Hy4.1-flash checkpoints use the **Tencent HY License**, inherited from `tencent/
 - [HY4_FLASH_DESIGN.md](../HY4_FLASH_DESIGN.md): checkpoint contract, tensor layouts, Engram hashing, DFly2-LC blocks, and UMA allocation plan.
 - [engine/model/hy4flash/README.md](../../engine/model/hy4flash/README.md): rank 3 plugin modules, CPU oracle, and GPU parity checks.
 - [UNIFIED_KV_POOL.md](../UNIFIED_KV_POOL.md): dynamic paged KV segments, eviction, and SSD spill.
+- [CONVERSATION_CACHE.md](../CONVERSATION_CACHE.md): prefix caching and SSD spill budgets.
+- [SERVER.md](../SERVER.md): server options, endpoints, and sampling defaults.
 - [QUICKSTART.md](../QUICKSTART.md): full setup, ROCm runtime, and GPU memory kernel parameters.
 - [Documentation index](../README.md): all Crucible guides and references.
