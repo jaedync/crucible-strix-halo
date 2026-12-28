@@ -381,7 +381,7 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   opts.state_disk_gib = 1;
   opts.state_disk_max_temp_c = 73;
   opts.state_disk_write_gib_per_day = 10;
-  opts.spill_identity = "glm5next-spill-v1|exact=0|mtp=1";
+  opts.spill_identity = "glm5next-spill-v2|exact=0|mtp=1";
 
   Glm5NextPagedKvManager mgr(tiny, storage, opts);
   mgr.SetNvmeTempOverrideForTest(45.0);

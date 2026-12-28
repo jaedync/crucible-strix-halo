@@ -2962,6 +2962,7 @@ static void TestSpillIdentityFollowsTokenizer() {
   fs::create_directories(dir);
   const auto write = [&](const char* text) { std::ofstream(dir / "tokenizer.json") << text; };
   const std::string none = Dsv41SpillIdentity(dir.string(), 40, true);
+  CHECK(none.starts_with("deepseekv41-kv-v3|"));
   write(R"({"model":{"vocab":{"a":0,"b":1}}})");
   const std::string first = Dsv41SpillIdentity(dir.string(), 40, true);
   CHECK(first == Dsv41SpillIdentity(dir.string(), 40, true));

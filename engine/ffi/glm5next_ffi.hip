@@ -207,7 +207,7 @@ std::string BuildGlm5NextSpillIdentity(const std::string& checkpoint_dir,
     const uint8_t sep = 0x1Fu;
     sha.Update(&sep, 1);
   };
-  feed("glm5next-spill-v1");
+  feed("glm5next-spill-v2");
   namespace fs = std::filesystem;
   const fs::path ckpt(checkpoint_dir);
   std::ifstream cfg_in(ckpt / "config.json", std::ios::binary);
