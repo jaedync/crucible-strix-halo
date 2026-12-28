@@ -1,11 +1,11 @@
-## Reach the server from other machines
+# Reach the server from other machines
 
 By default the server listens on `127.0.0.1`. Only programs on the same machine can reach it. This is the safe choice.
 Keep it, and put a reverse proxy in front of the server. The proxy adds TLS (https) for the other machines.
 
 The server has no TLS code. Without TLS, a person on the network can read your prompts and your API key.
 
-### Step 1: make an API key
+## Step 1: make an API key
 
 ```sh
 ./crucible api-key
@@ -46,7 +46,7 @@ curl -sS http://127.0.0.1:8790/v1/models -H "x-api-key: $(cat ~/.config/crucible
 Set the key as the API key of your client. OpenAI clients send `Authorization`. Anthropic clients send `x-api-key`.
 A request without the key, or with a wrong key, gets `401`.
 
-### Step 2: use a reverse proxy
+## Step 2: use a reverse proxy
 
 Do not use `--host 0.0.0.0` and do not use `--bind 0.0.0.0` when a proxy can do the work. The proxy runs on the same
 machine and sends the requests to `127.0.0.1:8790`. The proxy passes the `Authorization` header on, and the server checks it.
@@ -78,33 +78,37 @@ location / {
 }
 ```
 
-`proxy_buffering off` lets the tokens arrive as the model makes them. `proxy_read_timeout` keeps a long answer open.
-`client_max_body_size` is above the 16 MiB body limit of the server. The nginx default of 1 MB refuses a large prompt or an image.
+`proxy_buffering off` lets tokens arrive as the model generates them. `proxy_read_timeout` keeps a long answer open.
+`client_max_body_size 20m` covers a text-only server (`--max-body-mib` defaults to at least 16 MiB, range 1 to 64 MiB).
+With vision active, the server defaults to 256 MiB (range 1 to 1024 MiB).
+Set `client_max_body_size` to at least `256m` (or match `--max-body-mib`) for image requests.
+The nginx default of 1 MB refuses large prompts and images.
 
-### Step 3: tell the server the name of the proxy
+## Step 3: tell the server the name of the proxy
 
-The service that `./crucible setup` and `./crucible start` run accepts only these `Host` names: `localhost`,
-`127.0.0.1`, `[::1]` and the bind address. This stops DNS rebinding. In a DNS rebinding attack, a web page in your
-browser uses a name that first points to a public address and then to `127.0.0.1`. The page can then send
-requests to a server on your machine. A `Host` list stops this, because the attacker name is not on it.
+On a loopback or unkeyed bind, `./crucible setup` and `./crucible start` accept only `localhost`, `127.0.0.1`, `[::1]`, and the bind address.
+This stops DNS rebinding: a browser page cannot reach a local server through an attacker name that resolves to `127.0.0.1`.
+On a keyed bind outside loopback, the launcher passes no `Host` list unless you set `--allowed-host`.
+The server then accepts any `Host` name until you add `--allowed-host`.
 
-Caddy and nginx (with `proxy_set_header Host $host`) send the name that the client used, for example
-`ai.example.org`. The server then answers `403` for that name, and the text of the answer names this command. Add the name to the
-list, and restart the server:
+Caddy and nginx (with `proxy_set_header Host $host`) send the name that the client used, for example `ai.example.org`.
+On a loopback bind, the server answers `403` for that name and prints the command to add it.
+Add the proxy name to the list and restart the server:
 
 ```sh
 ./crucible setup --yes --api-key --allowed-host ai.example.org
 ```
 
-Give `--allowed-host` more than once for more names. A name can have a port (`ai.example.org:8443`). The names that you
-give replace the names of an earlier `setup`, so give all of them each time. The list does not hold the name
-of a server that you start by hand with `build/crucible serve`. That server accepts any `Host` name until you give
-`--allowed-host` or set `CRUCIBLE_ALLOWED_HOSTS`.
+Pass `--allowed-host` more than once for multiple names. A name can include a port (`ai.example.org:8443`).
+Each `setup` run replaces the previous list, so pass every required name each time.
 
-As an alternative, set the `Host` header in the proxy to `127.0.0.1:8790` (`proxy_set_header Host 127.0.0.1:8790;` in
-nginx, `header_up Host 127.0.0.1:8790` inside `reverse_proxy` in Caddy). No name is then necessary in the list.
+A manual `build/crucible serve` start without an API key (outside Docker) enforces the same strict `Host` list (`localhost`, `127.0.0.1`, `[::1]`, and the bind address).
+Outside Docker, a manual start accepts any `Host` name only when `--api-key-file` is set, until you pass `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS` (a Docker wildcard bind also has no default `Host` list; see [Security](../SECURITY.md)).
 
-### Step 4: check
+As an alternative, set the `Host` header in the proxy to `127.0.0.1:8790` (`proxy_set_header Host 127.0.0.1:8790;` in nginx, `header_up Host 127.0.0.1:8790` inside `reverse_proxy` in Caddy).
+Then you do not need to add the proxy name to the list.
+
+## Step 4: check
 
 Run these commands on another machine:
 
@@ -114,7 +118,7 @@ curl -sS https://ai.example.org/v1/models                                # expec
 curl -sS https://ai.example.org/v1/models -H "Authorization: Bearer KEY" # expect: the model list
 ```
 
-### If you must listen on the network
+## If you must listen on the network
 
 `./crucible setup --bind 192.168.1.2 --no-api-key` starts without a key on that private address.
 Use an address assigned to this machine. Each unkeyed LAN start prints one warning.

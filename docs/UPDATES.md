@@ -33,7 +33,7 @@ In a source checkout without a release bundle, `build/crucible update` directs y
 
 Each bundle release has two files:
 
-- `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` contains the Rust server, the per-family plugins and `manifest.json`.
+- `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` contains the Rust server, the eight per-family plugins, and `manifest.json`.
 - `SHA256SUMS` contains the SHA-256 hash of the archive.
 
 For installations through `v0.44.20`, run the current installer once.
@@ -51,11 +51,10 @@ On `v0.44.26` and later, `./crucible update` loads the bundle verifier from the 
 The updater verifies each file's size and SHA-256 hash before it stops the service.
 It installs `build/crucible`, the per-family plugins in `build/lib/` and the record in `build/engine/release.json`.
 If the new service fails to start or answer a test request, the updater restores the previous installation automatically.
-This rollback restores both standalone binaries from an older release.
 
 To build from source during an update, run `./crucible update --source-build`.
-That builds `build/crucible` and the Flash-Next engine `build/engine/crucible`.
-To build per-family `.so` plugins locally from source, use CMake and Ninja (`CMakeLists.txt`) or `tools/build_release_plugins.sh`.
+That command builds `build/crucible` and the selected family's plugin (`build/lib/libcrucible_<family>.so`), or `build/crucible` alone when no model is configured.
+To build all eight per-family `.so` plugins locally from source, use CMake and Ninja (`CMakeLists.txt`) or `tools/build_release_plugins.sh` (see [Build and test](BUILD.md)).
 
 ## Release notifications
 

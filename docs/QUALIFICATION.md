@@ -25,7 +25,7 @@ Full mode uses exact prefill and decode unless you supply a Nano trunk.
 The server cannot use that overlay in exact mode.
 With the overlay, all modes run the exact comparisons on a separate server without the trunk.
 The suite removes inherited `CRUCIBLE_*` overrides before startup.
-For Muse, add `--drafter DIR` to test speculation.
+Pass `--drafter DIR` to test speculation on Muse-Glimmer (Inkling-2-Mini, NemoChonk, and Qwen4 also accept `--drafter DIR` for DFlash2).
 
 ~~~sh
 python3 tools/family_qualification.py --mode quick --family qwen4 \
@@ -108,11 +108,12 @@ Use `--batteries` to select checks separately.
   A smaller prompt must reach 85 percent of the next rate.
   Full and performance modes also measure 16,384 tokens.
 - `vision_fuzz` tests PNG size, transparency, truncation, image counts, cache isolation, and a second turn.
+  It covers the seven vision families: `qwen4`, `flashnext`, `glm5next`, `deepseekv41`, `nemochonk`, `hy4flash`, and `muse_glimmer`.
   The server limit defaults to eight images in this suite.
   Set `--max-images 256` to test the product limit when the context fits.
-  The suite starts Muse-Glimmer with `--vision`. Its cache stays in memory.
+  The suite starts each vision family with `--vision`, including Muse-Glimmer. Muse-Glimmer keeps its cache in memory.
   Each vision family must identify red and blue squares at 1,536 pixels per side and at its default pixel limit.
-  For a vision-only run across all families, the suite marks Inkling-2-Mini as N/A.
+  For a vision-only run across all families, the suite marks Inkling-2-Mini (text-only) as N/A.
   Use `--require-vision` to fail on Inkling-2-Mini. Muse-Glimmer must pass with or without this flag.
   At least one family must pass. A failure in any family fails the run.
 - `warm_cancel_soak` checks prefill cancellation, decode cancellation, client disconnect, and recovery.
@@ -175,3 +176,4 @@ PYTHONPATH=tests python3 -m unittest tests/test_family_qualification.py
 
 The offline server injects faults in isolation.
 The tests require a healthy run and the expected failure reason for each fault.
+See [Build and test](BUILD.md) for pre-release GPU gates and [Verification checklists](VERIFY.md) for subsystem checks.

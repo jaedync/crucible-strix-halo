@@ -9,15 +9,16 @@ The tested GPU uses gfx1151, Linux, and ROCm 10.2+.
 The engine requires a HIP compiler with C++20 support and POSIX threads.
 Other GPU targets and ROCm versions are not qualified.
 
-CPU tests require Linux, GNU Make, a C++20 compiler, and Python 3.12 or newer.
-They do not require ROCm, model weights, or a network after dependency installation.
+CPU tests require Linux, GNU Make, a C++20 compiler, Rust 1.91+ (`cargo`), Python 3.12+, and development packages for `libjpeg-turbo`, `zlib`, and `libwebp`.
+Fetch Python and Cargo dependencies first; then CPU tests run offline with no ROCm or model weights.
 
-Create a Python environment:
+Prepare Python and Cargo dependencies:
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements-cpu.txt
+cargo fetch --manifest-path rust/Cargo.toml --locked
 ```
 
 ## Engine and probes
@@ -29,22 +30,19 @@ make
 ```
 
 The output is `build/engine/crucible`.
-The device code compiles in parallel parts, and an edit rebuilds only the parts it touches.
-The number of parallel compiles follows `make -j` (default 1). On the test machine, build with `make -j 1` only.
-The ISA is the same as with plain `hipcc`. Run `make SPLIT=0` for plain `hipcc`.
+On ROCm 10.2+ (`hipcc` is clang 24), `make` builds with plain `hipcc` (`SPLIT=0`) in one compile, and `make isa-check` skips.
+On the older clang 22 toolchain, `make` splits device code into parallel parts.
+Use `make -j` to set parallel jobs, `make -j 1` on tight memory, or `make SPLIT=0` for plain `hipcc`.
 
-Every `hipcc` recipe runs through `tools/hipcc_checked.sh`. `hipcc` exits 0 when the system kills its compiler (for example out of memory). The helper removes the old output first and fails when the compiler leaves no output. The engine recipe also writes `build/engine/crucible.build-info` (commit, clean tree, hash). This record applies to the standalone engine.
+Every `hipcc` recipe runs through `tools/hipcc_checked.sh`.
+It deletes stale output first and fails if the compiler exits 0 without writing an object (for example after an OOM kill).
+The engine recipe also writes `build/engine/crucible.build-info` (commit, clean tree, hash) for the standalone engine.
 
-On a clean release tag, `make release-engine` builds the Rust server and the eight portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, `libcrucible_muse_glimmer.so`, and `libcrucible_hy4flash.so`).
-The server build needs static JPEG, zlib and WebP libraries.
-It puts the commit of `HEAD` in the server (`CRUCIBLE_GIT_SHA`), so `GET /v1/identity` names the commit of an installed release. The packager refuses a server without it.
-`tools/build_release_server.sh` builds the same server in a Debian 12 container for hosts with a newer glibc.
-`tools/release_identity.py` compares the `GET /v1/identity` answer of the release server with `manifest.json`.
-The plugin build uses `tools/build_release_plugins.sh` and a container runtime.
-Pass `--cache-dir DIR` to `tools/build_release_plugins.sh` to keep the verified CMake archive and host C++ `ccache` across runs (`hipcc` remains uncached and direct).
-Pass `--families LIST` to rebuild a subset of plugins during local checks.
-The packager verifies the build stamps and dependencies of all nine files.
-It writes the archive and `SHA256SUMS` to `dist/release-<TAG>/`.
+On a clean release tag, `make release-engine` builds the Rust server and all eight portable plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, `libcrucible_muse_glimmer.so`, and `libcrucible_hy4flash.so`).
+The release server build requires static JPEG, zlib, and WebP libraries and embeds `CRUCIBLE_GIT_SHA` so `GET /v1/identity` reports the release commit.
+`tools/build_release_server.sh` builds that server in a Debian 12 container for glibc portability; `tools/release_identity.py` checks `GET /v1/identity` against `manifest.json`.
+`tools/build_release_plugins.sh` builds plugins in a container (`--cache-dir DIR` persists the CMake archive and host C++ `ccache`, leaving `hipcc` direct; `--families LIST` builds a subset).
+The packager checks build stamps and dynamic dependencies for all nine files, then writes the archive and `SHA256SUMS` to `dist/release-<TAG>/`.
 
 ## Parallel worktrees and Rust cache
 
@@ -85,17 +83,16 @@ RUSTC_WRAPPER=sccache CRUCIBLE_CXX_LAUNCHER=sccache \
 For external C or C++ builds outside `build.rs`, set `SCCACHE_BASEDIRS` or pass relative paths with `-fno-working-directory`.
 Remove idle worktree `rust/target` folders after tests complete so disk usage stays bounded while `sccache` keeps cold rebuilds fast.
 
-After a kernel change:
+On the older clang 22 split build, after a kernel change (ROCm 10.2+ clang 24 skips `make isa-check`):
 
-1. Build. If the build stops with `argument facts drift`, run `make -j 8 split-facts` (the test machine: `make -j 1 split-facts`) and commit `tools/devsplit_facts.tsv`.
+1. Build. If it stops with `argument facts drift`, run `make -j 8 split-facts` (`make -j 1 split-facts` on tight memory) and commit `tools/devsplit_facts.tsv`.
 2. Run `make isa-check`.
 3. If it lists changed kernels, run `make split-groups CHANGED=<file>` and commit `tools/devsplit_groups.tsv`.
-4. On a merge conflict in either table, make the table again. Do not merge the lines by hand.
+4. On a merge conflict in either table, regenerate it. Do not merge lines by hand.
 
-Before you add a kernel, read the comment above the `isa-check` target in the Makefile.
-The same binary provides `gen`, `serve`, and `pfbench` commands.
-Experimental batching uses options on `gen`, not a separate `batch` command.
-The HTTP server is the unified zero-Python Rust binary `build/crucible` (`make crucible`). It loads per-family engine plugins (`libcrucible_*.so`) in-process or talks to `build/engine/crucible` over `--engine`.
+Read the comment above `isa-check` in the Makefile before adding a kernel.
+`build/engine/crucible` provides `gen`, `serve`, and `pfbench` (batched runs use options on `gen`, not a `batch` subcommand).
+The HTTP server is the zero-Python Rust binary `build/crucible` (`make crucible`). It loads per-family plugins (`libcrucible_*.so`) in-process or calls `build/engine/crucible` via `--engine`.
 
 Build the standard C++ and HIP executables, without running them:
 
@@ -196,17 +193,18 @@ Reserve memory for both models. Use an isolated server with eight streams, prefi
 The version endpoint must report the candidate commit. Set `CRUCIBLE_ROOT` to its checkout.
 
 Start the candidate server in its shipping configuration (`CRUCIBLE_EXACT=0`, default) on `--port`.
-For Nano, shipping parity runs C=1 and C=4 with speculative decoding (`--parity-spec`) and C=8 with the default MTP-1 degrade. After a GPU A/B/B/A on the candidate, raise `--parity-spec-max-concurrency` to 8.
-To also verify exact C=8 speculative parity on Nano, start a separate `CRUCIBLE_EXACT=1` server and pass `--parity-port nemochonk=PORT`.
+For Nano, `tools/pre_release_gpu_gate.py` caps shipping speculative parity at C=4 (`--parity-spec` at C=1 and C=4) and runs C=8 as plain decode (`spec=0`).
+The gate exposes no option to raise that cap.
+To test shipping C=8 speculation directly, run `tools/release_perf_canary.py --parity-only --concurrency 8 --parity-spec-max-concurrency 8 --models nemochonk --port nemochonk=PORT --hardware "$PROFILE"`.
+To verify exact C=8 speculative parity on Nano through the gate, start a separate `CRUCIBLE_EXACT=1` server and pass `--parity-port nemochonk=PORT`.
 For each family, allow enough packed rows for eight streams and speculative tokens.
-Start Muse with `--dflash DIR`. The gate verifies that the server loaded its drafter.
-For Inkling, the release gate tests speculation at one stream and plain decode at each width.
-The parity check compares token IDs at temperature zero and seed 42. It reports the first mismatch at a zero-based index.
-It checks the scheduler trace for one-row and packed decode commands.
-It rejects speculative runs when narrower commands can explain all proposals.
+Start Muse with `--dflash DIR`. The gate checks that the server loaded its drafter.
+For Inkling, the gate tests speculation at one stream and plain decode at each width.
+Parity checks compare token IDs at temperature 0 and seed 42, and report the first zero-based mismatch.
+They also verify one-row and packed decode traces, and fail speculative runs when narrower commands explain all proposals.
 
-Record a baseline on the reference release. Use the same model, hardware profile, flags and prompt lengths on the candidate.
-The server context must also fit the generated tokens. Use `--lengths` on both commands to select a shorter matrix.
+Record a baseline on the reference release. Use the same model, hardware profile, flags, and prompt lengths on the candidate.
+Ensure the server context fits prompt plus generated tokens. Pass `--lengths` on both runs for a shorter matrix.
 
 ```sh
 python3 tools/release_perf_canary.py --models nemochonk --port nemochonk=9000 \
@@ -214,11 +212,13 @@ python3 tools/release_perf_canary.py --models nemochonk --port nemochonk=9000 \
   --record-baseline baseline.json
 ```
 
-Build the Nano gate and prepare the evaluation data. Use the test split of WikiText-2 and independent code, math and reasoning sources.
-Supply all calibration windows. The builder rejects any shared sequence of 32 tokens.
+Configure a CMake build directory (`build/`) first. Then build the Nano gate binary and plugin, prepare evaluation data, and run the gate.
+Use the WikiText-2 test split plus independent code, math, and reasoning sources.
+Supply all calibration windows; the builder rejects any shared 32-token sequence.
 Keep the printed manifest digest with the reference results.
 
 ```sh
+cmake -S . -B build -G Ninja -DGPU_ARCH=gfx1151
 cmake --build build --target nemochonk_kld_long_gpu crucible_plugin_nemochonk
 uv run tools/build_nano_kld_corpora.py --tekken "$CKPT/tekken.json" \
   --wt2 wiki.test.raw --ood code.txt math.txt reasoning.txt \
@@ -229,24 +229,21 @@ python3 tools/pre_release_gpu_gate.py --models nemochonk --port nemochonk=9000 \
   --nano-max-kl "$KL_LIMIT" --dual-oracle
 ```
 
-The Nano check needs 12 GiB of free scratch space in the output directory.
-It scores all next-token positions using four-row teacher-forced replay (`kReplayRows = 4`, exercising `FuseDecode(4)` rather than bulk WMMA prefill kernels, which are covered by `nemochonk_cache_gpu` and `release_perf_canary.py`) and splits them by visible context length at 2,048 tokens.
-The limit applies to the mean KL in each split and each corpus for each selected reference.
+The Nano check needs 12 GiB of free scratch space in `--out-dir`.
+It scores all next-token positions with four-row teacher-forced replay (`kReplayRows = 4`, testing `FuseDecode(4)`) and splits scores at 2,048 tokens of visible context.
+`nemochonk_cache_gpu` and `release_perf_canary.py` test bulk WMMA prefill kernels.
+`--nano-max-kl` applies to the mean KL in each split, corpus, and reference.
 Top-5 measures how often the runtime top five include the reference winner.
-The default reference uses official MXFP8. `--dual-oracle` (alias `--vs-bf16`) also measures raw BF16 trunk projections.
-Both references retain the checkpoint's MXFP4 experts.
-By default, the candidate uses the built-in runtime pack. The JSON contains `"trunk":"stock"`.
-Set `CRUCIBLE_NEMO_TRUNK` to a full-k54 directory to test the sidecar only on the candidate.
-The JSON then contains the verified SHA-256 of `trunk.safetensors` in `trunk_digest`.
-Use `nemochonk_rollback_gpu "$CKPT" --timing-batch` to measure eight simultaneous greedy requests.
-The batch timing excludes loading, prompt processing, one warm-up trial and request completion.
-For one request, `--timing` reports the original rate including the last call.
-It also reports `steady_tps` before that call, which can include a cache replay.
-For a smoke test, run `build/bin/nemochonk_kld_long_gpu "$CKPT" --self-test`.
+The default reference uses official MXFP8. `--dual-oracle` (alias `--vs-bf16`) adds raw BF16 trunk projections. Both keep MXFP4 experts.
+By default the candidate uses the stock runtime pack (`"trunk":"stock"`).
+Set `CRUCIBLE_NEMO_TRUNK` to a full-k54 directory to test the sidecar on the candidate (`trunk_digest` records the SHA-256 of `trunk.safetensors`).
+Build target `nemochonk_rollback_gpu` and run `build/bin/nemochonk_rollback_gpu "$CKPT" --timing-batch` to time eight simultaneous greedy requests (excluding load, prefill, warm-up, and completion).
+Single-request `--timing` also reports `steady_tps`.
+For a smoke test after configuring and building `build/`, run `build/bin/nemochonk_kld_long_gpu "$CKPT" --self-test`.
 For custom data, repeat `--corpus NAME:PATH` with little-endian `.i32` or whitespace-separated text IDs.
 
-For Qwen 4, supply `--qwen-bin`, `--qwen-ref`, `--qwen-cand`, `--qwen-ids` and `--qwen-max-kl`.
-Use NumPy and at least 4,096 comma-separated prompt IDs. The gate requires at least 16 comparable positions.
-For other families, supply `--kld-hook 'FAMILY=COMMAND'`. Each command must return a nonzero exit code on failure.
-Use `--churn-soak` in a checkout that contains `tools/kv_churn_soak.py`.
-Keep `summary.json` and `summary.md` with the measurements.
+For Qwen 4, pass `--qwen-bin`, `--qwen-ref`, `--qwen-cand`, `--qwen-ids`, and `--qwen-max-kl`.
+Install NumPy and supply at least 4,096 comma-separated IDs; the gate requires at least 16 comparable positions.
+For other families, pass `--kld-hook 'FAMILY=COMMAND'` (nonzero exit on failure).
+Add `--churn-soak` when `tools/kv_churn_soak.py` is present. Keep `summary.json` and `summary.md` with the measurements.
+See [Verification checklists](VERIFY.md) for pre-review subsystem checks and [Quick start](QUICKSTART.md) for host setup.

@@ -63,11 +63,12 @@ docker run --rm --name crucible \
 | Machine | Framework Desktop, Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB |
 | Host | Ubuntu 26.04.1 LTS, kernel 7.0.0-42-generic, in-tree amdgpu driver |
 | Host ROCm | None. ROCm is only in the image. |
-| Image ROCm | 10.2 (build: `rocm/dev-ubuntu-24.04:10.2.0-full`, run: `ubuntu:24.04` with `amdrocm-runtime`) |
+| Image ROCm | 10.2 (build: `rocm/dev-ubuntu-24.04:10.2.0-full`, run: `ubuntu:24.04` with `amdrocm-runtime10.2`) |
 | Docker | 29.1.3 |
-| Crucible | v0.32.0, pack 4.05bpw_h6_ng6 |
+| Crucible | `v0.62.0` (`CRUCIBLE_VERSION` default; initial Ubuntu 26.04.1 host GPU check ran `v0.32.0`, pack `4.05bpw_h6_ng6`) |
 
-Verified on the host, kernel, and ROCm versions listed above.
+Each release image build checks `ldd` across `crucible` and all eight plugins.
+The GHCR release workflow also runs a non-root container smoke test (`crucible setup --check` on ROCm 10.2) before publishing.
 
 ## Build
 
@@ -79,14 +80,14 @@ The Docker build uses the tag in `CRUCIBLE_VERSION`. You can build the image on 
 The runtime image contains native C++/HIP and Rust code: the `crucible` server and eight gfx1151 plugins.
 CMake and Ninja build the plugins:
 
-- Flash-Next: `libcrucible_flashnext.so`
+- [Flash-Next](models/flash-next.md): `libcrucible_flashnext.so`
 - [Qwen4](QWEN4.md): `libcrucible_qwen4.so`
 - [GLM-5.3-Flash](GLM5.md): `libcrucible_glm5next.so`
-- Inkling-2-Mini: `libcrucible_inkling2.so`
+- [Inkling-2-Mini](models/inkling2.md): `libcrucible_inkling2.so`
 - [DeepSeek-V4.1-Flash](DEEPSEEK_V41_DESIGN.md): `libcrucible_deepseekv41.so`
 - [NemoChonk-Nano-95B-A7B](NEMOCHONK_DESIGN.md): `libcrucible_nemochonk.so`
-- Muse-Glimmer-1.5-30B: `libcrucible_muse_glimmer.so`
-- [Hy4.1-flash](HY4_FLASH_DESIGN.md): `libcrucible_hy4flash.so`
+- [Muse-Glimmer-1.5-30B](models/muse-glimmer.md): `libcrucible_muse_glimmer.so`
+- [Hy4.1-flash](models/hy4flash.md): `libcrucible_hy4flash.so`
 
 The server uses `config.json` (or `params.json` for NemoChonk) from the mounted model to select the plugin.
 
@@ -97,7 +98,7 @@ These build arguments change the defaults:
 | `CRUCIBLE_VERSION` | `v0.62.0` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
 | `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | The base image of the engine build; its AMD apt repository also serves the runtime stage |
-| `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | The base image of the run, plus only the HIP runtime (`amdrocm-runtime`) |
+| `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | The base image of the run, plus only the HIP runtime (`amdrocm-runtime10.2`) |
 
 Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.62.0 .`
 
@@ -117,8 +118,7 @@ For other models and packs, see [Choose a model](QUICKSTART.md#choose-a-model) a
 
 ## Run
 
-This run line gives the configuration of the speed table in the [main README](../README.md): the same words and options
-that `./crucible start` sets on a host (the table is `tools/crucible_cli/measured.py`; a test checks this page against it).
+This run line pins the speed-table layout from the [main README](../README.md): the `-e` variables match `./crucible start`, and the CLI flags pin the explicit table configuration (`tools/crucible_cli/measured.py`; a test checks this page against it).
 
 ```sh
 docker run --rm --name crucible \
@@ -136,8 +136,7 @@ docker run --rm --name crucible \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 --vision
 ```
 
-- The image runs `crucible serve`, not `./crucible start`. The `-e` words and the options after the image name are the ones
-  that `./crucible start` sets. The service also sets `--default-thinking on` and a state folder; add them if you want them.
+- The image runs `crucible serve`, not `./crucible start`. The `-e` variables match the Flash-Next environment that `./crucible start` sets, and the CLI flags pin the explicit speed-table layout (`tools/crucible_cli/measured.py`). The service also sets `--default-thinking on` and a state folder; add them if you want them.
   `--clamp-max-tokens` is on by default (`--no-clamp-max-tokens` turns it off).
 - The line is the layout of the speed table: the 4.05 pack, 4 sessions of 262,144 tokens, images on. For less memory, lower `--streams` or `--ctx` and keep the other words.
 - The example explicitly sets a 9,700 MiB cache budget. Qwen4 and Flash-Next normally share prefixes in the paged KV pool.

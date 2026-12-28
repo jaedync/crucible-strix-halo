@@ -24,7 +24,7 @@ Per-model setup and client guides:
 - **[Inkling-2-Mini](models/inkling2.md):** `inkling2` (~16 GB), `inkling2-5.10` (64 to 128 GB RAM).
 - **[GLM 5.3 Flash](models/glm5.md):** `glm5` (~109 GB), `glm5-91g` (~98 GB, 128 GB RAM).
 - **[DeepSeek V4.1 Flash](models/deepseek.md):** `deepseek` (~328 GB), `deepseek-1017` (~333 GB, 128 GB RAM + 189 GiB NVMe).
-- **[Hy4.1-flash](HY4_FLASH_DESIGN.md):** `hy4flash` (~116 GB), `hy4flash-xylo` (~115 GB, 128 GB RAM + 31 GiB NVMe).
+- **[Hy4.1-flash](models/hy4flash.md):** `hy4flash` (~116 GB), `hy4flash-xylo` (~115 GB, 128 GB RAM + 31 GiB NVMe).
 - **[Qwen 3.8 Flash Next](models/flash-next.md):** `flash-next`, `flash-next-96g`, `flash-next-4.18` (`turboderp/Qwen3.8-Flash-Next-exl3` revisions `4.05bpw_h6_ng6`, `3.05bpw_h5_ng5`, and `4.18bpw_h6_ng8`, also accepted via `--pack 4.05`, `3.05`, and `4.18`).
 
 ## Path A: install and serve in one command
@@ -113,7 +113,7 @@ Common setup options:
 - `--nemo-trunk full-k54|stock`: choose the trunk for `nemochonk`. `full-k54` (`1.88 GB`, higher precision) is the default; pass `--nemo-trunk stock` to opt out ([details](models/nemochonk.md#4-trunk-native-prefill-and-optional-sidecars)).
 - `--state-dir DIR`, `--no-state-dir`: disk KV cache (defaults to `~/.cache/crucible/states` on a local SSD for paged-KV models: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`, `hy4flash`).
 - `--port N`, `--models-dir DIR`, `--download-anyway`, `--dry-run` (all eight families download to the Hugging Face cache; existing legacy `models/` Flash-Next packs stay usable).
-- Python environment: `./crucible` uses only the system Python standard library; setup creates `.venv` only for `--ngram16` or Qwen `--abliterated`.
+- Python environment: `./crucible` uses only the system Python standard library. Setup creates `.venv` only for `--ngram16` or for `--abliterated` on Qwen4 and Flash-Next (any supported `--abliterated` model except `nemochonk`).
 
 ### LAN access and API keys
 
@@ -165,7 +165,8 @@ amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ```
 
 - **Automatic with backup:** When `./crucible setup` finds a low GTT limit, it locates your boot file (systemd-boot, GRUB, or UKI) and prints the diff. It backs up the file, applies the edit with `sudo` only after you type `yes`, and never restarts.
-- **Manual:** Add the parameters to `/boot/loader/entries/*.conf` (systemd-boot), `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` then `sudo grub-mkconfig -o /boot/grub/grub.cfg`, or `/etc/kernel/cmdline` then rebuild your UKI (`sudo mkinitcpio -P`). Keep existing parameters and restart.
+- **Immutable OSTree (Fedora Atomic, Bazzite):** `./crucible setup` prints the `sudo rpm-ostree kargs --append-if-missing=...` command for your RAM class. Run that command yourself, then restart. Setup does not edit boot files directly on immutable systems and never restarts.
+- **Manual:** Add the parameters to `/boot/loader/entries/*.conf` (systemd-boot). For GRUB, add them to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then run `sudo grub-mkconfig -o /boot/grub/grub.cfg`. For a UKI, add them to `/etc/kernel/cmdline`, then run `sudo mkinitcpio -P`. Keep existing parameters and restart.
 
 **Check (after restart):** `cat /sys/class/drm/card*/device/mem_info_gtt_total` reports about `133000000000` on a 128 GB host. Run `./crucible doctor` and confirm `PASS gtt`.
 
