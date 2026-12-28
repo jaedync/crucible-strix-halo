@@ -15,6 +15,7 @@ No GPU, no network, no sudo. Synthetic machines only.
 import io
 import json
 import re
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -23,6 +24,7 @@ from pathlib import Path
 from crucible_cli_fakes import FakeHttp, FakePrompt, FakeRunner, ModesNo, ROOT, add_engine, flash_build, flash_next, make_repo, wire
 
 import make_runtime_pin  # noqa: E402
+import test_install_sh as install_sh  # noqa: E402
 from crucible_cli import cli, doctor, hostcheck, kernelparams, rocm, runtime  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
 
@@ -344,6 +346,58 @@ class FiveHostBlockersAcrossDistrosTest(OnboardingBase):
         for c in data["checks"]:
             self.assertEqual(set(c.keys()), {"id", "title", "status", "detail", "fix", "blocks"})
             self.assertNotIn("\u2014", c["detail"] + c["fix"])
+
+
+class InstallerOnOstreeTest(unittest.TestCase):
+    """An OSTree system has a read-only /usr, so install.sh gives the steps and runs no package manager."""
+
+    def install(self, os_release, booted):
+        w = install_sh.Env(self)
+        w.make_release(needs=["libnuma.so.1"])
+        w.ld_hide.write_text("libnuma.so.1\n")
+        w.os_release.write_text(os_release)
+        if booted:
+            (w.run_dir / "ostree-booted").touch()
+        r = w.install("--yes", answers="y\n")
+        return w, r, r.stdout + r.stderr
+
+    def test_an_ostree_system_gets_the_steps_and_no_dnf_command(self):
+        # Either sign is enough, as in hostcheck.parse_os_release: the file ostree-booted, or the variant in os-release.
+        for name, booted in (("bazzite", True), ("bazzite", False), ("silverblue", False), ("fedora", True)):
+            with self.subTest(name=name, booted=booted):
+                w, r, out = self.install(OS_RELEASES[name], booted)
+                self.assertEqual(r.returncode, 3, out)
+                self.assertEqual(w.calls("sudo") + w.calls("dnf"), [])
+                self.assertNotIn("dnf install", out)
+                self.assertIn("sudo rpm-ostree install --idempotent numactl-libs", out)
+                self.assertIn("systemctl reboot", out)
+                self.assertIn("distrobox", out)
+                self.assertIn("docs/DOCKER.md", out)
+                self.assertFalse((w.dir / "build/crucible").exists())
+
+    def test_a_fedora_system_with_a_writable_usr_still_gets_dnf(self):
+        _, _, out = self.install(OS_RELEASES["fedora"], False)
+        self.assertIn("sudo dnf install -y numactl-libs", out)
+        self.assertNotIn("rpm-ostree", out)
+
+    def test_the_installer_and_the_doctor_agree_on_each_system(self):
+        source = (ROOT / "install.sh").read_text()
+        function = re.search(r"^os_family\(\) \{\n.*?^\}\n", source, re.M | re.S)[0]
+        variants = {v: f"ID=fedora\nVARIANT_ID={v}\n" for v in sorted(hostcheck._IMMUTABLE_VARIANTS | {"workstation"})}
+        with tempfile.TemporaryDirectory() as folder:
+            release, run_dir = Path(folder) / "os-release", Path(folder) / "run"
+            run_dir.mkdir()
+            env = {"PATH": "/usr/bin:/bin", "CRUCIBLE_OS_RELEASE": str(release), "CRUCIBLE_RUN": str(run_dir)}
+            for booted in (False, True):
+                if booted:
+                    (run_dir / "ostree-booted").touch()
+                for name, text in {**OS_RELEASES, **variants}.items():
+                    with self.subTest(name=name, booted=booted):
+                        release.write_text(text)
+                        family = subprocess.run(["bash", "-c", function + "os_family"], env=env, capture_output=True, text=True,
+                                                check=True).stdout.strip()
+                        distro = hostcheck.parse_os_release(text, ostree_booted=booted)
+                        self.assertEqual(family == "ostree", distro.immutable, family)
 
 
 class WhyCrucibleDocTest(unittest.TestCase):
