@@ -1104,6 +1104,28 @@ add_custom_command(
 )
 add_custom_target(test_glm5next_f16_tiles_gpu DEPENDS "${TEST_GLM5NEXT_F16_TILES_GPU_BIN}")
 
+# Kernel parity against the CPU reference, and the synthetic model run of the release qualification, which loads the
+# plugin from its first argument (built offline, run on the GPU host).
+foreach(test test_glm5next_gpu_parity test_glm5next_e2e_synthetic)
+  set(bin "${CMAKE_BINARY_DIR}/bin/${test}")
+  add_hip_tu(${test}_obj tests/glm5next/${test}.hip obj)
+  add_custom_command(
+    OUTPUT "${bin}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${obj}"
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -ldl
+            -o "${bin}"
+    DEPENDS ${test}_obj crucible_host "${obj}"
+    COMMENT "LINK ${bin}"
+    COMMAND_EXPAND_LISTS
+  )
+  add_custom_target(${test} DEPENDS "${bin}")
+endforeach()
+
 # ---------------------------------------------------------------------------
 # 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin:
 #    - crucible_plugin_deepseekv41: lib/libcrucible_deepseekv41.so (HIP gfx1151, independent of engine.hip)
