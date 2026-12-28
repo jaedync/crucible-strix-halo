@@ -22,6 +22,7 @@ Return to the [repository overview](../README.md).
 | --- | --- |
 | [QUICKSTART.md](QUICKSTART.md) | One-command install, interactive setup, host checks, and systemd service |
 | [SERVER.md](SERVER.md) | Unified Rust HTTP server: OpenAI, Responses, and Anthropic Messages APIs, CLI flags, vision, and tool calls |
+| [SERVER_PROTOCOL.md](SERVER_PROTOCOL.md) | Internal engine JSON-line protocol (`batch-v1`), held-slot appends, slot forks, sampling law, and stderr telemetry |
 | [OPENAI_CLIENTS.md](OPENAI_CLIENTS.md) | Connect OpenAI, Responses, and Anthropic clients |
 | [CONVERSATION_CACHE.md](CONVERSATION_CACHE.md) | Where conversation state lives across GPU memory, host memory, and `--state-dir` SSD spill |
 | [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md) | Unified dynamic 64-token paged KV pool, dynamic GPU segments, LIFO pause/resume, SSD spill budget, and `GET /v1/crucible/kv-pool` telemetry |
