@@ -16,6 +16,9 @@ As of `v0.58.2` (Dec 25, 2026, commit `4450205`), we ran a unified five-family s
 The host ran Linux `7.2.11-arch1-1` in the `performance` profile (`120 W` sustained, `140 W` boost).
 All six release binaries (`crucible` and the five model plugins) matched the `v0.58.2` `manifest.json` SHA-256 hashes.
 Every decode, source-code prefill, and verbatim copy rate is the median of 3 runs (`--conversation-cache-mib 0` unless stated otherwise).
+Greedy decoding (`T=0`) selects the highest-probability token at each step.
+Sampled decoding uses each family's vendor sampling preset.
+Multi-stream rates report aggregate decode throughput across active streams.
 Cold `16K` and `32K` prefill prompts use real non-repeating Crucible source code from commit `4450205` with unique nonces and `cache_control: "bypass"` (`cached=0`).
 All five families ran with shipped `v0.58.2` defaults (`--lookup 0`).
 NemoChonk Nano used the unified default `full-k54` EXL3 trunk with lossless `native_prefill` and `16,384`-row passes.
