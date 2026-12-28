@@ -2,9 +2,10 @@
 
 Our own measurements on the Framework Desktop (Ryzen AI Max+ 395, Radeon 8060S,
 128 GB LPDDR5X-8000), not spec sheets or third-party articles. Probes are in
-`bench/`; the raw outputs are not in this repository. Setup: Arch, kernel 7.2.7, ROCm/HIP
-7.2.4 (clang 22), `amdgpu.gttsize=126976`, platform profile `balanced` unless
-noted, GPU otherwise idle.
+`bench/` (see [bench/README.md](../bench/README.md)); raw outputs are stored outside this repository.
+Setup: Arch Linux, kernel 7.2.7, ROCm/HIP 7.2.4 (clang 22), `amdgpu.gttsize=126976`,
+platform profile `balanced` unless noted, GPU otherwise idle.
+For full engine throughput numbers, see [RESULTS.md](RESULTS.md).
 
 Note: `hipDeviceProp_t::multiProcessorCount` reports **20** on gfx11 (WGPs, not
 CUs). Per-CU numbers below use the real 40 CUs.
@@ -25,7 +26,7 @@ CUs). Per-CU numbers below use the real 40 CUs.
 **Best read shape:** few waves with deep unrolling. 128 threads x 1 block per WGP
 (1 wave per SIMD) with 16 outstanding 16-byte loads per lane: 245.5 GB/s.
 Grid-stride beats per-block contiguous chunks (236). Non-temporal loads
-(`slc dlc`) neither help nor hurt a cold stream. 168 of 601 shapes exceed 230 GB/s;
+(`slc dlc`) neither help nor hurt a cold stream. 168 of 600 shapes exceed 230 GB/s;
 the worst (1 wave, no unroll) gets 71.
 
 **One kernel streaming S cold bytes** (event-timed, launch included), i.e. what a
@@ -95,17 +96,22 @@ hwmon sampler, so read +-10%):
 | half | **v_dot4_u32_u8**, v_mov_b32 with DPP row_shr |
 | quarter | **v_mul_lo_u32** |
 
-Consequences for EXL3 `mul1` decode: use `v_sad_u8` (full rate) for the byte sum,
-not `v_dot4_u32_u8` (half); the state is 16 bits, so the 32-bit constant multiply
+Consequences for EXL3 `mul1` decode (see [EXL3_FORMAT.md](EXL3_FORMAT.md)): use `v_sad_u8` (full rate) for the byte sum,
+not `v_dot4_u32_u8` (half). Because the state is 16 bits, the 32-bit constant multiply
 splits into full-rate 24-bit multiplies (3 slots instead of 4).
 
 ## Probes
 
-`bench/build.sh` builds everything with `hipcc -O3 --offload-arch=gfx1151` and
-writes device ISA to `build/isa/`. Run each probe under `timeout`: a wrong peer
-index in an early `sync` build spun forever.
+Pass probe names to `bench/build.sh` (for example `bench/build.sh membw latency launch sync compute`)
+to build with `hipcc -O3 --offload-arch=gfx1151` and write device ISA to `build/isa/`.
+With no arguments on a clean checkout, `bench/build.sh` stops at `bench/split2048.hip` because that probe
+requires the generated `split2048_prompt.h` from `tools/split2048_probe.py`.
+To build all standard probes without generated headers, run `make benchmarks` (see [bench/README.md](../bench/README.md)).
+Run each probe under `timeout`: an early `sync` build spun indefinitely on a wrong peer index.
 
 - `membw occ|hot|cold|alloc|rw|scatter`
 - `latency [stride] [max_bytes]`
 - `launch`, `sync`
 - `compute valu|wmma`
+
+See [docs/README.md](README.md) for the full documentation index.

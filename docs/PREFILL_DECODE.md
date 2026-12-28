@@ -92,13 +92,13 @@ The protocol authenticates peers and verifies integrity but carries plaintext. U
 
 ## Validation
 
-Run the CPU suites in CONTRIBUTING.md, including the native and wire tests. Exercise bad identities, cancellation, resource bounds and disconnected peers. Validate real GPU continuations against the same pack and precision with local prefill. Check all logits as well as token IDs. Measure first-token latency, time between tokens, slot concurrency, host memory and end-to-end completion at equal output length before choosing a threshold.
+Run the CPU suites in [CONTRIBUTING.md](../CONTRIBUTING.md), including the native and wire tests. Exercise bad identities, cancellation, resource bounds and disconnected peers. Validate real GPU continuations against the same pack and precision with local prefill. Check all logits as well as token IDs. Measure first-token latency, time between tokens, slot concurrency, host memory and end-to-end completion at equal output length before choosing a threshold.
 
 ## Eviction and admission
 
 A predicted cache hit is provisional. If the actual open leaves at least the threshold uncached, the scheduler closes the slot before any local prefill and retries the producer once. Other requests can use that slot while preparation runs. A cancelled request does not reopen. If remote preparation fails, local admission remains available. At most 16 retry workers can run. At saturation the request stays local.
 
-Size host cache after subtracting snapshot staging and slot checkpoints. An SSD tier can preserve evicted conversation tails when many long sessions compete for RAM. Keep the host reserve and disk free-space guard intact.
+Size host cache after subtracting snapshot staging and slot checkpoints. An SSD tier can preserve evicted conversation tails when many long sessions compete for RAM (see [CONVERSATION_CACHE.md](CONVERSATION_CACHE.md) and [SERVER.md](SERVER.md)). Keep the host reserve and disk free-space guard intact.
 
 ## Tuning
 

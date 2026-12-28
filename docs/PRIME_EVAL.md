@@ -167,7 +167,7 @@ The panel leaves out AIME and single-turn tool calls, because models solve most 
 
 ### Graders
 
-- **Math:** The last line must contain one `\boxed{}` value. The grader computes integers and fractions exactly and other numbers to 80 digits. A rounded decimal fails. A box that is only a part of an expression, such as `\boxed{42} + 1`, also fails.
+- **Math:** The grader reads the last line that contains `\boxed{}` (trailing lines after it are allowed). Every `\boxed{}` value on that line must equal the reference value; two different values fail. The grader computes integers and fractions exactly and other numbers to 80 digits. A rounded decimal fails. A box that is only a part of an expression, such as `\boxed{42} + 1`, also fails.
 - **Instructions:** Each rule is a deterministic check. The panel leaves out rules that need a language model, a tagger or a sentence splitter. The grader checks the rules, not the quality of the text.
 - **Code:** Limits are 10 CPU seconds, 20 wall seconds, 1 GiB of address space and 16 MiB of output for each case. The comparison ignores whitespace between values.
 - **Tool episodes:** The model uses simulated file, trading, travel, vehicle, ticket and message systems for three or more turns. The pinned simulators run in the same sandbox as the code tasks.

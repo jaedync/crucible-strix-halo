@@ -47,7 +47,7 @@ A change must not change the output of a request, unless the change is a declare
 - Speculation, batches, and the load of other sessions must not change the token IDs. Session replay with a conversation cache is the declared exception ([SESSION_REPLAY.md](docs/SESSION_REPLAY.md)).
 - Run the gates of `tools/gates.py` for an engine change, against a named baseline binary
   that is not the candidate.
-- Run both checkpoint packs when a numerical behavior changes.
+- Run the relevant checkpoint packs and qualification checks for every affected model family when numerical behavior changes (see [QUALIFICATION.md](docs/QUALIFICATION.md)).
 - A lossy numerics change must be behind a `kNumerics` switch. `CRUCIBLE_EXACT=1` must turn it off.
   It needs the approval of a maintainer.
 

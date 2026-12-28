@@ -9,8 +9,9 @@
 - Prompt: `$WORK_FIB_IDS`.
 - Prompt rows: 24.
 
-`$WORK_DIR` and the `WORK_` variables come from `tools/work_paths.sh`.
-Run `. tools/work_paths.sh` in a checkout before the commands.
+Source `tools/work_paths.sh` (`. tools/work_paths.sh`) to define the path variables used below (see [bench/suite/README.md](../../bench/suite/README.md)).
+For the 4.05 quality checkpoint baseline, see [oracle-baseline-405.md](oracle-baseline-405.md).
+For the fp64 CPU oracle itself, see [ref/README.md](../../ref/README.md).
 
 The baseline binary was built from `git archive 5b57ceb`.
 All 49 baseline dump files match the fused dump files bit for bit.
