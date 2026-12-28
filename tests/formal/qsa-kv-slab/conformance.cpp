@@ -21,8 +21,12 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
+#include <limits>
+#include <list>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -122,6 +126,35 @@ std::string FormatCheckpoints(const QsaUnifiedKvController& ctrl) {
     os << (os.tellp() ? "," : "") << cid << ':' << entry.token_pos << ':' << entry.before << ':' << ctrl.ckpt_saves_ - entry.last_use;
   }
   return os.tellp() ? os.str() : "-";
+}
+
+// The cold pages by page number, and the pages of the two eviction lists in order. A use counts the released sequences, and
+// the model has its rank. A stranded page has the use 0.
+std::string FormatColdPages(const KvPagePool& pool) {
+  std::set<uint64_t> uses;
+  for (const auto& page : pool.pages_)
+    if (page.state == PageState::ColdCached && pool.nodes_[page.tree_node].last_use) uses.insert(pool.nodes_[page.tree_node].last_use);
+  std::ostringstream os;
+  for (size_t pid = 0; pid < pool.pages_.size(); ++pid) {
+    const auto& page = pool.pages_[pid];
+    if (page.state != PageState::ColdCached) continue;
+    const auto& node = pool.nodes_[page.tree_node];
+    int depth = 0;
+    for (uint32_t up = node.parent; up != kInvalidTreeNode; up = pool.nodes_[up].parent) ++depth;
+    os << (os.tellp() ? "," : "") << pid << ':' << int(node.key.tenant[0]) << ':' << depth << ':' << node.tokens[0] / 1000 - 1
+       << ':' << page.expired << ':' << node.proven << ':'
+       << (node.last_use ? 1 + std::distance(uses.begin(), uses.find(node.last_use)) : 0);
+  }
+  return os.tellp() ? os.str() : "-";
+}
+
+std::string FormatEvictionLists(const KvPagePool& pool) {
+  const auto pages = [&](const std::list<uint32_t>& leaves) {
+    std::vector<int32_t> out;
+    for (const uint32_t id : leaves) out.push_back(pool.nodes_[id].page_id);
+    return FormatIntList(out);
+  };
+  return pages(pool.probation_leaves_) + "/" + pages(pool.protected_leaves_);
 }
 
 struct CkptBlob {
@@ -349,6 +382,14 @@ class FoldingQsaKvSlab final : public QsaKvSlabBackend {
         if (word && *word != tag) return false;
     return true;
   }
+  // True when a page holds the 64 rows of one block. The tag names the text of the block.
+  bool PageHas(int32_t pid, int block, int tag) const {
+    for (int layer : {0, kQsaTrunkLayers - 1})
+      for (size_t row = 0; row < kKvPageTokens; ++row)
+        for (const uint32_t* word : PageWords(uint32_t(pages_.EncodeGpuPageId(pid)), row, layer))
+          if (word && *word != uint32_t(PackEntry(size_t(block) * kKvPageTokens + row, tag))) return false;
+    return true;
+  }
   size_t PagePayloadBytes() const { return pages_.PagePayloadBytes(); }
 
   SlotRecurrentState& Rec(int slot) { return rec_.at(size_t(slot)); }
@@ -362,8 +403,10 @@ class FoldingQsaKvSlab final : public QsaKvSlabBackend {
  private:
   // The last word of the K row, of the V row and of the index entry. Only the first row of 4 has an index entry.
   std::array<uint32_t*, 3> RowWords(int slot, size_t pos, int layer) const {
-    const uint32_t page = uint32_t(pages_.SlotPageIdsPtr(slot)[pos / kKvPageTokens]);
-    const size_t seg = page >> kQsaSegShift, in_seg = page & kQsaSegMask, row = pos % kKvPageTokens;
+    return PageWords(uint32_t(pages_.SlotPageIdsPtr(slot)[pos / kKvPageTokens]), pos % kKvPageTokens, layer);
+  }
+  std::array<uint32_t*, 3> PageWords(uint32_t page, size_t row, int layer) const {
+    const size_t seg = page >> kQsaSegShift, in_seg = page & kQsaSegMask;
     const QsaPagedLayerSegs& segs = *pages_.LayerSegsPtr(layer);
     CONF_CHECK(segs.k[seg] && segs.v[seg] && segs.pool[seg], "the page table names a segment that is not there");
     const auto last = [&](uint8_t* base, size_t row_bytes) {
@@ -405,10 +448,10 @@ void CheckStateMatchesModel(QsaUnifiedKvController& ctrl, FoldingQsaKvSlab& slab
   uint32_t exp_alloc_segs = 0;
   int exp_retiring = -1;
   uint32_t exp_free = 0, exp_active = 0, exp_cold = 0, exp_spilling = 0;
-  std::string exp_ckpts;
+  std::string exp_ckpts, exp_cold_pages, exp_lists;
   int exp_ceiling = 0;
   exp_stream >> exp_alloc_segs >> exp_retiring >> exp_free >> exp_active >> exp_cold >> exp_spilling
-      >> exp_ckpts >> exp_ceiling;
+      >> exp_ckpts >> exp_cold_pages >> exp_lists >> exp_ceiling;
 
   const auto counts = ctrl.Pool().Counts();
   ExpectEq("allocSegs", exp_alloc_segs, ctrl.Pool().AllocatedSegments());
@@ -419,6 +462,16 @@ void CheckStateMatchesModel(QsaUnifiedKvController& ctrl, FoldingQsaKvSlab& slab
   ExpectEq("spillingPages", exp_spilling, counts.spilling_pages);
   ExpectEq("checkpoints", exp_ckpts, FormatCheckpoints(ctrl));
   ExpectEq("ckptStoreSize", ctrl.ckpt_lru_.size(), ctrl.ckpt_store_.size());
+  ExpectEq("cold pages", exp_cold_pages, FormatColdPages(ctrl.Pool()));
+  ExpectEq("eviction lists", exp_lists, FormatEvictionLists(ctrl.Pool()));
+  // A cached page keeps its rows, also after a move.
+  std::istringstream cold(exp_cold_pages == "-" ? "" : exp_cold_pages);
+  int pid = 0, tenant = 0, block = 0, tag = 0, expired = 0, proven = 0, use = 0;
+  char sep = 0;
+  while (cold >> pid >> sep >> tenant >> sep >> block >> sep >> tag >> sep >> expired >> sep >> proven >> sep >> use) {
+    CONF_CHECK(slab.PageHas(pid, block, tag), "cold page " + std::to_string(pid) + " has wrong rows");
+    cold >> sep;
+  }
 
   for (int s = 0; s < num_slots; ++s) {
     int exp_act = 0;
@@ -456,6 +509,8 @@ void CheckStateMatchesModel(QsaUnifiedKvController& ctrl, FoldingQsaKvSlab& slab
   }
 }
 
+constexpr double kAgeLimit = 1e6;  // seconds. The clock of a trace is the number of its steps.
+
 // Replays every trace from stdin against the real QsaUnifiedKvController + KvPagePool + FoldingQsaKvSlab.
 void ReplayTracesFromStdin() {
   std::string line;
@@ -484,7 +539,17 @@ void ReplayTracesFromStdin() {
     opts.recurrent_checkpoint_bytes = sizeof(CkptBlob);
     opts.cache_budget_bytes = 4 * sizeof(CkptBlob);  // cap = std::max(4, 4) = 4
     opts.idle_shrink_seconds = 1e9;                  // disable wall-clock idle shrink during deterministic replay
+    opts.cold_max_idle_seconds = kAgeLimit;
     QsaUnifiedKvController ctrl(slab, opts);
+    // A release runs the scans for expired pages by the clock of the machine. Here a scan runs only in a step that names it.
+    constexpr double kNever = std::numeric_limits<double>::infinity();
+    KvPagePool& pool = ctrl.Pool();
+    pool.last_expire_scan_s_ = pool.last_stranded_scan_s_ = kNever;
+    const auto scan_ages = [&](double now_s) {
+      pool.last_expire_scan_s_ = -kNever;
+      pool.ExpireColdPages(now_s);
+      pool.last_expire_scan_s_ = kNever;
+    };
     // Keep pressure healthy and deterministic (no background host-RAM jitter).
     nemochonk::HostPressureSample healthy{};
     healthy.host_available_bytes = uint64_t(128) << 30;
@@ -679,11 +744,13 @@ void ReplayTracesFromStdin() {
           (void)ctrl.TryFinalizeRetiringSegment();
         }
       } else if (action == "shrinkTail") {
-        int allow_spill_i = 0, throw_i = 0;
-        lhs >> allow_spill_i >> throw_i;
+        int idle_i = 0, allow_spill_i = 0, throw_i = 0;
+        lhs >> idle_i >> allow_spill_i >> throw_i;
         CONF_CHECK(throw_i == 0, "unexpected throw flag in normal trace");
         if (allow_spill_i == 0) {
-          (void)ctrl.ExecuteShrinkTailSegment(/*allow_spill_cold=*/false);
+          // Pressure and a manual call have the same rules, so the steps take turns.
+          const ShrinkReason reason = idle_i ? ShrinkReason::Idle : step_i % 2 ? ShrinkReason::Pressure : ShrinkReason::Manual;
+          (void)ctrl.ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, reason);
         } else {
           const PoolClock clk{1.0, 1, 40.0};
           const auto sr = ctrl.Pool().BeginShrinkTailSegment(clk, /*allow_spill_cold=*/true, ShrinkReason::Manual);
@@ -705,6 +772,24 @@ void ReplayTracesFromStdin() {
           ctrl.ReclaimEvictedCheckpoints();
           if (sr.ready_to_finalize) (void)ctrl.TryFinalizeRetiringSegment();
         }
+      } else if (action == "expireStranded") {
+        pool.last_stranded_scan_s_ = -kNever;
+        ctrl.MaybeContractSegments();
+        pool.last_stranded_scan_s_ = kNever;
+      } else if (action == "expireAged") {
+        // The age limit takes each page that is as old as the newest page of the uses up to this one.
+        uint64_t up_to = 0;
+        lhs >> up_to;
+        std::set<uint64_t> uses;
+        for (const auto& page : pool.pages_)
+          if (page.state == PageState::ColdCached && pool.nodes_[page.tree_node].last_use) uses.insert(pool.nodes_[page.tree_node].last_use);
+        CONF_CHECK(up_to >= 1 && up_to <= uses.size(), "the model names a use that the pool does not have");
+        const uint64_t last = *std::next(uses.begin(), std::ptrdiff_t(up_to - 1));
+        double since = -1.0;
+        for (const auto& page : pool.pages_)
+          if (page.state == PageState::ColdCached && pool.nodes_[page.tree_node].last_use == last) since = std::max(since, page.cold_since_s);
+        CONF_CHECK(since >= 0.0, "a cold page has no age");
+        scan_ages(since + kAgeLimit);
       } else if (action == "stopSharing" || action == "promotePd") {
         int slot = 0;
         lhs >> slot;
@@ -716,6 +801,7 @@ void ReplayTracesFromStdin() {
         Fail("unknown action: " + action);
       }
 
+      scan_ages(double(step_i));  // a new cold page gets its age, and no page expires
       CheckStateMatchesModel(ctrl, slab, num_slots, rhs);
     }
     ++total_traces;
@@ -832,15 +918,26 @@ void RunTargetedGuardChecks() {
     pool.ReleaseSequence(1, true);
     CONF_CHECK(pool.EvictOneColdLeaf(clk, /*allow_spill=*/true).evicted, "spill pid 0");
     // Open 2 active pages (pid 1 in seg 0, pid 2 in seg 1) -> active(2) + spilling_outside(1) = 3 > remaining(2)!
-    CONF_CHECK(pool.OpenSequence(2, kLocalTenant, MakePrefixTokens(2, 64), {}, clk, 2, nullptr, 0, false), "open s2");
+    CONF_CHECK(pool.OpenSequence(2, kLocalTenant, MakePrefixTokens(2, 64), {}, clk, 2, nullptr, 0, true), "open s2");
     CONF_CHECK(pool.OpenSequence(3, kLocalTenant, MakePrefixTokens(3, 64), {}, clk, 3, nullptr, 0, true), "open s3");
     CONF_CHECK(!pool.CanShrinkTailSegment(), "CanShrinkTailSegment ignored spilling_outside_tail");
-    // Leave one cold page, in the tail segment: the pool is under the idle cap, but the page has not expired.
+    // Leave one cold page, in the tail segment, and a write in each other page: the pool is under the idle cap, but the cold
+    // page has no room.
+    pool.ReleaseSequence(2, true);
+    CONF_CHECK(pool.EvictOneColdLeaf(clk, /*allow_spill=*/true).page_id == 1, "spill pid 1");
     pool.ReleaseSequence(3, true);
-    pool.ReleaseSequence(2, false);
     CONF_CHECK(pool.Counts().cold_cached_pages == 1 && pool.WithinIdleShrinkCap(), "expected one cold tail page");
-    CONF_CHECK(!pool.CanIdleShrinkTailSegment(),
-               "CanIdleShrinkTailSegment allowed shrinking non-expired cold pages");
+    CONF_CHECK(!pool.CanIdleShrinkTailSegment() && !pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Idle).started,
+               "an idle shrink started without room for a usable cold page");
+    // After one write, the page has room. It moves and stays in the cache.
+    CONF_CHECK(pool.CompleteSpill(1, true), "write of pid 1");
+    const auto moved = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Idle);
+    CONF_CHECK(moved.started && moved.ready_to_finalize && moved.cold_pages_evicted == 0 && moved.relocations.size() == 1 &&
+                   moved.relocations[0].src_page_id == 2 && moved.relocations[0].dst_page_id == 1,
+               "an idle shrink did not move the cold page of the tail");
+    CONF_CHECK(pool.PlanPrefix(kLocalTenant, MakePrefixTokens(3, 64), {}, 64).matched_page_ids == std::vector<int32_t>{1},
+               "a moved cold page has no node");
+    pool.CheckInvariants();
   }
   {
     // RestoreColdPageAfter must pin parent so evicting a leaf cannot drop parent under child!
@@ -853,17 +950,21 @@ void RunTargetedGuardChecks() {
     KvPagePool pool(cfg);
     const PoolClock clk{1.0, 1, 40.0};
     const auto toks = MakePrefixTokens(0, 128);
-    // Insert block 0 as cold page, then restore block 1 after block 0 while pool has only 2 pages (0 free).
+    // Branch 2 is a proven cold page, because two requests used it.
+    for (const uint64_t seq : {2, 3}) {
+      CONF_CHECK(pool.OpenSequence(seq, kLocalTenant, MakePrefixTokens(2, 64), {}, clk, seq, nullptr, 0, true), "open br2");
+      pool.ReleaseSequence(seq, true);
+    }
+    // Insert block 0 as an unproven cold page, then restore block 1 after block 0 while pool has only 2 pages (0 free).
     CONF_CHECK(pool.OpenSequence(1, kLocalTenant, MakePrefixTokens(0, 64), {}, clk, 1, nullptr, 0, true), "open blk0");
     pool.ReleaseSequence(1, true);
     const auto plan0 = pool.PlanPrefix(kLocalTenant, toks, {}, 64);
     CONF_CHECK(plan0.matched_nodes.size() == 1, "blk0 matched");
     const uint32_t parent_nid = plan0.matched_nodes[0];
-    // Occupy the remaining free page with another cold leaf (branch 2) -> now 2 cold pages (blk0 and branch2), 0 free!
-    CONF_CHECK(pool.OpenSequence(2, kLocalTenant, MakePrefixTokens(2, 64), {}, clk, 2, nullptr, 0, true), "open br2");
-    pool.ReleaseSequence(2, true);
-    // blk0 is OLDER in probation_leaves_ than br2! RestoreColdPageAfter(parent_nid, ...) MUST pin parent_nid
-    // so allocating the page evicts br2 instead of evicting parent_nid itself!
+    CONF_CHECK(pool.probation_leaves_.size() == 1 && pool.protected_leaves_.size() == 1 && pool.AllocatableFreePages() == 0,
+               "blk0 is not the only unproven cold leaf of a full pool");
+    // An allocation takes the unproven blk0 first, although it has the newest use. RestoreColdPageAfter(parent_nid, ...)
+    // MUST pin parent_nid, so that the new page takes the place of br2 and not of parent_nid itself!
     const auto blk1 = std::span<const int32_t>(toks).subspan(64, 64);
     PageKey child_key{};
     child_key.tenant = kLocalTenant;
@@ -1116,7 +1217,71 @@ void RunTargetedGuardChecks() {
     CONF_CHECK(slab.FlatPrefix(0, layer, 64).first != nullptr, "the slab did not work after a failed configuration");
   }
 
-  std::cout << "guards: all 9 header guard groups passed\n";
+  // 10. kv_page_pool_segments.h: a checkpoint protects the blocks before it only while the host has its payload.
+  g_where = "guard:stranded_pages";
+  {
+    KvPagePoolConfig cfg{};
+    cfg.pages_per_segment = 4;
+    cfg.min_segments = cfg.initial_segments = cfg.max_segments = 1;
+    cfg.total_pages = 4;
+    cfg.page_bytes = 64;
+    cfg.max_active_sequences = 1;
+    KvPagePool pool(cfg);
+    const PoolClock clk{1.0, 1, 40.0};
+    CONF_CHECK(pool.OpenSequence(1, kLocalTenant, MakePrefixTokens(0, 192), {}, clk, 1, nullptr, 0, true), "open 192");
+    const auto key = pool.SequenceBlockKey(1, 1);
+    CONF_CHECK(key && pool.AttachGdpCheckpointByKey(*key, 128, 7), "checkpoint at 128");
+    pool.ReleaseSequence(1, true);
+    const auto expired = [&] {
+      std::string out;
+      for (const auto& page : pool.pages_) out += page.expired ? '1' : '0';
+      return out;
+    };
+    CONF_CHECK(pool.ExpireStrandedPages(1.0, {}, [](uint64_t id) { return id == 7; }) == 1 && expired() == "0010",
+               "the scan did not take exactly the page after the last stored checkpoint");
+    CONF_CHECK(pool.ExpireStrandedPages(1.5, {}, [](uint64_t) { return false; }) == 0, "two scans in one second");
+    CONF_CHECK(pool.ExpireStrandedPages(2.0, {}, [](uint64_t) { return false; }) == 2 && expired() == "1110",
+               "a checkpoint without its payload protects a page");
+    pool.CheckInvariants();
+  }
+  {
+    // The store holds four checkpoints. After five prompts, the scan of the controller takes the page of the one that left.
+    FoldingQsaKvSlab slab(1);
+    QsaKvPoolOptions opts;
+    opts.max_slots = 1;
+    opts.pages_per_segment = 8;
+    opts.min_segments = 1;
+    opts.max_segments = 2;
+    opts.page_payload_bytes = opts.page_budget_bytes = 64;
+    opts.recurrent_checkpoint_bytes = sizeof(CkptBlob);
+    opts.cache_budget_bytes = 4 * sizeof(CkptBlob);
+    opts.idle_shrink_seconds = 1e9;
+    QsaUnifiedKvController ctrl(slab, opts);
+    nemochonk::HostPressureSample healthy{};
+    healthy.host_available_bytes = uint64_t(128) << 30;
+    ctrl.SetHostPressureOverrideForTest(healthy);
+    ctrl.Pool().last_stranded_scan_s_ = std::numeric_limits<double>::infinity();
+    uint64_t request = 0;
+    for (const int branch : {0, 2, 3, 4, 5}) {
+      CONF_CHECK(ctrl.OpenRequest(++request, 0, 1, kLocalTenant, MakePrefixTokens(branch, 64), {}, "auto").ok, "open 64");
+      auto& r = slab.Rec(0);
+      r.Reset();
+      r.branch = branch;
+      r.hist_len = r.gstate_len = 64;
+      CONF_CHECK(r.retained.Forward(64, 0, 64).empty(), "fwd 64");
+      for (size_t p = 0; p < 64; ++p) r.ple_ring[p & 15] = r.ghist[p & 15] = PackEntry(p, PosTokenTag(branch, p));
+      ctrl.CanonicalizeCompleted(0, 64);
+      ctrl.SaveRecurrentCheckpointAt(0, 64);
+      ctrl.ReleaseSlot(0, 64, true);
+    }
+    CONF_CHECK(ctrl.ckpt_store_.size() == 4 && ctrl.Pool().ExpiredColdPages() == 0, "expected four of five checkpoints");
+    ctrl.Pool().last_stranded_scan_s_ = -std::numeric_limits<double>::infinity();
+    ctrl.MaybeContractSegments();
+    CONF_CHECK(ctrl.Pool().ExpiredColdPages() == 1, "the controller did not strand exactly the page without a stored checkpoint");
+    ctrl.Pool().CheckInvariants();
+  }
+
+  std::cout << "guards: all 10 header guard groups passed\n";
 }
 
 }  // namespace

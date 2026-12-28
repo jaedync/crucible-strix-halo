@@ -40,6 +40,13 @@ def mutations():
         probe = f'if (!nemochonk::HostBelowReserve(pressure_.ReadFresh(), {opts}.reserve_bytes)) break;'
         controller('stop-after-one', probe, 'break;')
         controller('no-reprobe', probe, '')
+        # #297: a disk can hold a checkpoint after a page that has nothing after it in memory.
+        scan, disk, never = (
+            ('spill_store_ ? std::nullopt : checkpoints_.OffGridNodes()', 'checkpoints_.OffGridNodes()',
+             'std::optional<std::vector<uint32_t>>{}') if key == 'shared' else
+            ('if (!spill_store_) {', 'if (true) {', 'if (false) {'))
+        controller('strand-disk', scan, disk)
+        controller('strand-never', scan, never)
 
     add('full', 'kv_spill_io', '*ps.psi_full_avg10 >= kTightPsi', '*ps.psi_full_avg10 > kTightPsi')
     add('some', 'kv_spill_io', '*ps.psi_some_avg10 < kTightPsi', '*ps.psi_some_avg10 <= kTightPsi')
@@ -57,7 +64,35 @@ def mutations():
     add('floor', 'kv_page_pool_segments', 'segments_.size() <= min_segments_', 'segments_.size() < min_segments_')
     add('capacity', 'kv_page_pool_segments', 'uint64_t(counts_.active_unique_pages) + ', '')
     add('outside-spill', 'kv_page_pool_segments', ' + uint64_t(spilling_outside_tail)', '')
-    add('idle-cold', 'kv_page_pool_segments', 'if (tail.pages_cold != tail.pages_expired) return false;', '')
+    segments = 'kv_page_pool_segments'
+    room = 'return room >= tail.pages_active + tail.pages_cold - tail.pages_expired;'
+    add('idle-cold', segments, room, 'if (tail.pages_cold != tail.pages_expired) return false;\n  ' + room)
+    add('idle-no-room', segments, room, 'return room < UINT32_MAX;')
+    add('idle-free-only', segments, 'tail.pages_free + expired_cold_pages_ - tail.pages_expired;', 'tail.pages_free;')
+    add('idle-evicts', segments, 'while (!evicted && expired_cold_pages_ > 0 &&', 'while (false && !evicted &&')
+    add('evict-tail', segments, 'evict_from(pid, allow_spill_cold);', 'evict_from(pid, true);')
+    add('evict-extra', segments, 'while (AllocatableFreePages() < retiring', 'while (AllocatableFreePages() <= retiring')
+    add('evict-tail-first', segments, 'if (!EvictOneColdLeaf(clock, /*allow_spill=*/false, EvictOrder::LeastRecentlyUsed)',
+        'if (evict_from(seg_begin, true)) continue;\n    if (!EvictOneColdLeaf(clock, /*allow_spill=*/false, EvictOrder::LeastRecentlyUsed)')
+    add('evict-unproven-first', segments, '/*allow_spill=*/false, EvictOrder::LeastRecentlyUsed)', '/*allow_spill=*/false)')
+    add('allocate-oldest-first', 'kv_page_pool', 'EvictOrder order = EvictOrder::UnprovenFirst)',
+        'EvictOrder order = EvictOrder::LeastRecentlyUsed)')
+    add('evict-order', 'kv_page_pool', 'nodes_[leaves.back()].last_use > node.last_use', 'false')
+    add('move-index', segments, '  dst = src;\n  nodes_[dst.tree_node].page_id = dst_pid;', '  dst = src;')
+    cold_copy = 'RelocateColdPage(src_pid, dst_pid);'
+    add('move-copy', segments, cold_copy + '\n    res.relocations.push_back(PageRelocationDesc{src_pid, dst_pid, kKvPageTokens});',
+        cold_copy)
+    add('strand-stored', segments, 'if (node.gdp_checkpoint && stored(node.gdp_checkpoint->checkpoint_id)) reach(id);', '')
+    add('strand-lost', segments, 'if (node.gdp_checkpoint && stored(node.gdp_checkpoint->checkpoint_id))',
+        'if (node.gdp_checkpoint)')
+    add('strand-off-grid', segments, 'if (id < nodes_.size() && nodes_[id].alive) reach(id);', '(void)id;')
+    add('strand-unknown-page', 'host_checkpoint_store', 'if (!entry.last_full_key) return std::nullopt;',
+        'if (!entry.last_full_key) continue;')
+    add('strand-last', segments, 'if (node.last_use == 0 && !node.proven) continue;', 'continue;')
+    add('strand-protected', segments, 'node.proven = false;', '')
+    add('strand-skips-old', segments, 'page.state != PageState::ColdCached || nodes_[page.tree_node].reach_mark',
+        'page.state != PageState::ColdCached || page.expired || nodes_[page.tree_node].reach_mark')
+    add('scan-rate', segments, 'if (now_s - last_stranded_scan_s_ < 1.0) return 0;', '')
     add('expire-early', 'kv_page_pool_segments', 'if (now_s - page.cold_since_s < config_.cold_max_idle_seconds)',
         'if (false)')
     add('idle-once', 'kv_page_pool', 'return config_.cold_max_idle_seconds > 0.0 && sequences_.empty();',

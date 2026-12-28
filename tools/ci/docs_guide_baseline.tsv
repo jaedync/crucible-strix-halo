@@ -161,13 +161,13 @@ size-budget	bench/suite/README.md	guide	973
 size-budget	docs/ABLITERATED.md	reference	751
 size-budget	docs/BENCHMARKS.md	reference	2858
 size-budget	docs/FLASHNEXT_FORWARD.md	reference	341
-size-budget	docs/NEMOCHONK_DESIGN.md	reference	937
+size-budget	docs/NEMOCHONK_DESIGN.md	reference	956
 size-budget	docs/OPENAI_CLIENTS.md	user	3563
 size-budget	docs/QWEN4.md	reference	3
 size-budget	docs/SERVER.md	reference	11882
-size-budget	docs/UNIFIED_KV_POOL.md	reference	2317
+size-budget	docs/UNIFIED_KV_POOL.md	reference	2541
 size-budget	engine/model/deepseekv41/README.md	guide	559
-size-budget	engine/model/inkling2/README.md	guide	954
+size-budget	engine/model/inkling2/README.md	guide	1091
 size-budget	engine/model/nemochonk/README.md	guide	347
 size-budget	tools/colab/README.md	guide	105
 size-budget	tools/reference/README.md	guide	439

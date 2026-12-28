@@ -90,12 +90,19 @@ If an identical full page already exists, the sequence shares the canonical page
 Only cold leaves (`active_ref == 0` and zero tree children) sit in the eviction lists.
 Each active sequence pins all ancestor pages along its prefix chain.
 Therefore, an ancestor of an active page always has `active_ref >= 1` and is never evicted.
-Eviction pops from two O(1) doubly linked lists:
+Eviction pops from the front of two doubly linked lists:
 
 1. `probation_leaves_` (LRU order): newly inserted pages from single-use prompts leave first.
 2. `protected_leaves_` (LRU order): pages promoted on a prefix hit or fork leave second.
 
 When a cold leaf detaches from the prefix tree, its parent enters the matching eviction list immediately if `active_ref == 0` and zero children remain.
+Each page records the release that made it cold, and both lists keep that order. The parent of an evicted leaf is as old as the leaf, so it leaves next in its list.
+An allocation empties the probation list first, so one long prompt does not flush the prefixes that came back.
+A contraction compares the fronts of both lists and takes the older page. It therefore gives up the least recently used conversation from its end and keeps the other conversations whole.
+
+A prompt can resume only at a stored checkpoint. When a checkpoint leaves the host store, the pages that only this checkpoint made usable give no hit.
+Without `--state-dir`, maintenance finds these pages at most once a second and marks them as expired. They leave before every usable page.
+With `--state-dir`, the disk can hold a checkpoint for them, so they keep their place in the order.
 
 ## Disk layout and restart
 
@@ -228,8 +235,9 @@ Phase 2C replaces the monolithic startup KV slab with chunked dynamic GPU segmen
   The default, `0`, selects the model default, usually two segments. The limit is 256.
   The engine limits the floor to available memory or refuses a layout that does not fit.
 - **Idle contraction**: `--kv-idle-shrink-seconds` sets the delay in seconds (default `45`, `0` disables it).
-  Active and cold pages together must occupy at most half the capacity of the remaining segments throughout the delay.
-  The last segment must contain no cold pages. Active pages must fit in free space in earlier segments.
+  Active and usable cold pages together must occupy at most half the capacity of the remaining segments throughout the delay.
+  The pool moves the active and the usable cold pages of the last segment to earlier segments, then releases the segment.
+  Free pages and expired pages must give them enough room. Idle contraction never evicts a page that a prompt can use.
 - **Age limit for cold pages**: `--kv-cold-max-idle-seconds N` lets idle contraction evict cold pages that no request
   used for `N` seconds. The default, `0`, keeps cold pages until memory pressure or an allocation needs the space.
   A cache hit or a reload from disk restarts the age of the pages that it uses. The limit needs idle contraction, so the server refuses it
@@ -244,8 +252,10 @@ Phase 2C replaces the monolithic startup KV slab with chunked dynamic GPU segmen
     write and counts them in `stats.idle_shrink_evicted_pages`.
 - **Memory pressure**: when available memory falls below the reserve, the pool contracts immediately until available memory recovers.
   When available memory is at or above the reserve, PSI contraction releases at most one segment every 10 seconds (matching the `avg10` window), and fires only when `full avg10` reaches `10` or when `some avg10` reaches `10` within four segments of the reserve (checking both `MemAvailable` and GPU free memory when available, or when either is unavailable/stale).
-  The pool can evict cold subtrees without a disk write. It relocates active pages before it releases a segment.
-  The counters in `stats` count all cold pages that contraction evicts, including descendants in other segments.
+  The pool relocates the active and cold pages of the last segment before it releases the segment.
+  It evicts only as many cold pages as have no room in the earlier segments, without a disk write: expired pages first,
+  then pages of the least recently used conversation in any segment.
+  The counters in `stats` count all cold pages that contraction evicts, also those in other segments.
   The pool logs eviction counts and the reason to stderr at most once every 30 seconds.
 
 - **On-demand release**: `POST /v1/crucible/kv-pool/release` contracts the pool at once, also at normal pressure.
@@ -400,8 +410,9 @@ curl -sS http://127.0.0.1:8000/v1/crucible/kv-pool/release \
 
 - `target_segments` is optional, `0` to `256`. The default, `0`, selects the segment floor (`--kv-min-segments`).
   A lower value than the floor has the same effect as the floor.
-- The pool retires segments from the end, as a memory pressure contraction does. It evicts the cold pages in them
-  without a disk write and moves active pages first. It stops when active pages need the remaining segments.
+- The pool retires segments from the end, as a memory pressure contraction does. It moves the active and cold pages
+  in them and evicts, without a disk write, only the cold pages that have no room in the remaining segments.
+  It stops when active pages need the remaining segments.
 - With `--state-dir`, the release also stops at a segment that still has disk writes in progress. The status is 200,
   but `allocated_segments` is higher than `target_segments`. Send the request again after a short wait.
 - The `stats` counters for idle and pressure contraction do not count these evictions. `evicted_pages` in the reply
@@ -466,8 +477,8 @@ Dedicated segment table slot `256` (`kQsaOverflowSegId`) holds private per-slot 
 
 - **Lean startup and dynamic sizing**: the default floor is `min(2, max_segments)` (`660.0 MiB` for `qwen4_moe`, `792.0 MiB` for `qwen4_exp`).
   The pool expands on demand within the available memory above `--host-reserve-mib`.
-  Idle contraction preserves cold prefixes. Pressure can evict them.
-  Before `hipFree`, the engine moves active pages with `QsaCopyKvPageRowsKernel` and calls `hipStreamSynchronize(0)`.
+  Idle contraction preserves usable cold prefixes. Pressure can evict them.
+  Before `hipFree`, the engine moves the pages of the segment with `QsaCopyKvPageRowsKernel` and calls `hipStreamSynchronize(0)`.
 - **O(1) GDN and PLE recurrent checkpoints**: each slot keeps its fixed-size GDN (`gstate`, `ghist`, `gpend`) and `ple_ring` slab plus its bounded MTP QSA cache (`--mtp-window`). Canonical FP32 recurrent checkpoints attach to 64-token prefix-tree nodes (`SaveRecurrentCheckpointAt`) so concurrent streams and returning turns share all ancestor QSA KV pages with zero copies. In non-exact `auto` cache mode, single-request prefill tail cuts (`> 8` trailing rows) save a checkpoint on a 64-token page boundary. Mid-decode saves every `512` tokens (`8` pages) to prevent synchronous `83` to `145 MiB` GPU-to-host stalls on every 64-token page. Unlike NemoChonk, GLM-5.3, and DeepSeek-V4.1 (which save off-grid turn-end checkpoints), Qwen4 and Flash-Next checkpoint only on 64-token boundaries. Turn end saves any newly completed 64-token tail page before slot release; turns ending mid-page leave up to `511` decode tokens for the next turn's prefill.
 - **Tenant, addon, and multimodal isolation**: prefix keys include `StateTenant` (covering abliteration, runtime addons, and RoPE mode) and multimodal image span digests, and match boundaries never split inside an image span.
 - **Interleaved prefill LIFO safety**: if an interleaved decode pass pauses the prefilling slot itself via LIFO preemption, `PrefillBetween::abort` stops the remaining trunk layers immediately before touching freed pages.

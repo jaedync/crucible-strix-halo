@@ -1709,7 +1709,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   assert(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
   session.AdvanceTimeForTest(std::chrono::seconds(3600));
   session.TickMaintenance();
-  assert(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  assert(pool.AllocatedSegments() == (seconds == 0.0 ? 3u : 2u));  // A usable cold page of the tail moves.
   assert(pool.Stats().cold_evictions == 0);
   if (cache) {
     prefix.ids.push_back(42);
@@ -1722,11 +1722,10 @@ static void CheckIdleContraction(double seconds, bool cache) {
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 2);
   assert(pool.Counts().active_unique_pages == 1);
-  assert(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  assert(pool.Stats().cold_evictions == 0);  // Each page has room in the other segments.
   const auto json = session.KvPoolStatusJson();
   assert(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
-  assert(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
-        std::string::npos);
+  assert(json.find(R"("pressure_shrink_evicted_pages":0)") != std::string::npos);
   session.Close(4);
   pool.CheckInvariants();
 }
@@ -1747,7 +1746,7 @@ static void CheckColdMaxIdle(double limit) {
   pin.max_tokens = 2;
   pin.default_stop = false;
   OpenRequest prefix = pin;
-  prefix.ids.assign(128, 22);
+  prefix.ids.assign(192, 22);
   session.Open(1, pin);
   session.Open(2, prefix);
   session.PrefillBatch({2});
@@ -1755,25 +1754,25 @@ static void CheckColdMaxIdle(double limit) {
   session.Close(1);
   const auto& pool = *session.PagePool();
   assert(pool.AllocatedSegments() == 3);
-  assert(pool.Counts().cold_cached_pages == 2u);
-  assert(pool.SegmentSnapshots().back().pages_cold == 1u);
+  assert(pool.Counts().cold_cached_pages == 3u);
+  assert(pool.SegmentSnapshots().back().pages_cold == 2u);
   session.TickMaintenance();
   session.AdvanceTimeForTest(std::chrono::seconds(590));
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
   // A hit restarts the age.
   prefix.ids.push_back(42);
-  assert(session.Open(3, prefix).front().cached_tokens == 128);
+  assert(session.Open(3, prefix).front().cached_tokens == 192);
   session.Close(3);
   session.AdvanceTimeForTest(std::chrono::seconds(2));
   session.TickMaintenance();
   session.AdvanceTimeForTest(std::chrono::seconds(590));
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
-  session.AdvanceTimeForTest(std::chrono::seconds(20));
+  session.AdvanceTimeForTest(std::chrono::seconds(46));
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
-  assert(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  assert(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 3u : 0u));
   assert(pool.Stats().pressure_shrink_evicted_pages == 0);
   pool.CheckInvariants();
 }
@@ -3683,7 +3682,9 @@ static void CheckRandomRoutedReplies(uint32_t seed, bool spill, int events) {
       }
     };
     for (auto& c : chats) reset(c);
-    for (int event = 0; event < events; ++event) {
+    // The speed of the disk decides which pages are free, and so how often a chat pauses. A run with few pauses goes on.
+    constexpr int kMinPauses = 6;
+    for (int event = 0; event < events || (pauses < kMinPauses && event < 20 * events); ++event) {
       const size_t index = rng() % chats.size();
       auto& c = chats[index];
       const uint64_t id = index + 1;

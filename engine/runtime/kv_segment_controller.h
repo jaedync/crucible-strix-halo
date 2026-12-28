@@ -279,8 +279,8 @@ class KvSegmentController {
     const auto shrink = pool_.BeginShrinkTailSegment(clk, allow_spill_cold && spill_store_ != nullptr, reason);
     if (!shrink.started) return false;
     retiring_from_pressure_ = (reason == ShrinkReason::Pressure);
-    // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
-    // are disjoint: a spill reads the retiring segment, and a move writes outside it.
+    // The pool has already moved the active pages and the kept cold pages. Copy and bind them before a disk write can fail.
+    // The two sets of pages are disjoint: a spill reads the retiring segment, and a move writes outside it.
     try {
       for (const auto& move : shrink.relocations) {
         storage_.CopyRelocatedPage(move.dst_page_id, move.src_page_id, int(move.rows));
@@ -310,6 +310,10 @@ class KvSegmentController {
       return;
     }
     pool_.ExpireColdPages(ElapsedSeconds());
+    if (const auto off_grid = spill_store_ ? std::nullopt : checkpoints_.OffGridNodes()) {
+      pool_.ExpireStrandedPages(ElapsedSeconds(), *off_grid,
+                                [this](uint64_t id) { return checkpoints_.FindGrid(id) != nullptr; });
+    }
     TouchHighUsageIfNeeded();
     if (!pool_.CanShrinkTailSegment()) return;
     const HostPressureSample ps = pressure_.ReadFresh();
