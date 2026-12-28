@@ -68,7 +68,8 @@ void BatchSession<E>::OpenPagedSlot(uint64_t id, int slot, const ServeRequest& r
   const auto img_spans = ToImageSpanDescs(request.images);
   const size_t max_safe_match = request.ids.size() > 1 ? request.ids.size() - 1 : 0;
   paged.result = kv_pool_->OpenRequest(id, slot, generations_[slot] + 1, request.tenant, request.ids, img_spans,
-                                       request.cache_control, max_safe_match);
+                                       request.cache_control, max_safe_match,
+                                       PagedSharedStart(request.ids.size(), request.shared_prefix_tokens, img_spans));
   if (!paged.result.ok) throw RecoverableOpenError(paged.result.error);
   paged.pool = kv_pool_;
   paged.slot = slot;
