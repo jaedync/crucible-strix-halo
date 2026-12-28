@@ -1,13 +1,13 @@
 # deploy: charter
 
-Opt-in service templates for a Crucible checkout.
+Opt-in service and timer templates for a Crucible checkout.
+Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 
 ## Interface
 
-- `user-systemd/`: templates of a systemd user timer that runs `./crucible update --yes --unattended` once a day, and of a user unit for the
-  server. They are off by default. `docs/UPDATES.md` shows the commands that install them.
+- [`user-systemd/`](user-systemd/README.md): templates for the `crucible-server.service` user unit and the daily `crucible-update.timer` unit (`./crucible update --yes --unattended`). Both stay disabled until installed. See [docs/UPDATES.md](../docs/UPDATES.md) for update timer setup.
 
 ## Invariants
 
-- No file here runs by itself. A person installs a template on purpose.
-- A template holds no path of a machine and no secret. `@CHECKOUT@` is replaced when you install it.
+- No file in `deploy/` runs automatically; the user installs each unit explicitly.
+- Templates contain no host paths and no secrets. Installation replaces `@CHECKOUT@` with the active checkout path.

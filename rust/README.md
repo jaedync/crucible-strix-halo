@@ -1,36 +1,37 @@
-# Rust crates (Pillar 2)
+# Rust crates
 
-The Rust side of the unified binary. The crates:
+The Rust workspace behind the unified zero-Python `crucible` binary and HTTP server.
+Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 
-- `crucible-ffi`: safe wrappers over the engine C ABI (`engine/ffi/crucible_c_api.h`). Without features it links
-  the CPU fake engine (`engine/ffi/fake_backend.cc`) and the serve-line relay (`engine/ffi/serve_relay.cc`), which
-  its build script compiles. `ServeLine` runs the batch-v1 loop of `crucible serve CKPT --streams N ...` in process.
-- `crucible-gen`: greedy generation through the C ABI, linked with the real `libcrucible_engine.a`.
-- `crucible-chat` (M1): the chat templates, tokenizers and output parsers (originally ported from the retired Python server).
-  See `crucible-chat/README.md`.
-- `crucible-server` (M2-M3): the unified zero-Python HTTP server and CLI binary (`build/crucible`), loading per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, `libcrucible_muse_glimmer.so`) via `crucible_plugin_v1`.
+## Crates
+
+| Crate | Role |
+| --- | --- |
+| [`crucible-server/`](crucible-server/README.md) | Unified zero-Python HTTP server and CLI (`build/crucible`), loading all eight per-family plugins (`libcrucible_deepseekv41.so`, `libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_hy4flash.so`, `libcrucible_inkling2.so`, `libcrucible_muse_glimmer.so`, `libcrucible_nemochonk.so`, `libcrucible_qwen4.so`) via `crucible_plugin_v1` |
+| [`crucible-ffi/`](crucible-ffi/README.md) | Safe Rust wrappers over `engine/ffi/crucible_c_api.h` and dynamic `crucible_plugin_v1` loader; builds the CPU fake engine and host test plugins under default features |
+| [`crucible-chat/`](crucible-chat/README.md) | Chat templates, tokenizers, thinking splitters, and tool-call parsers across DeepSeek V4.1, Flash Next, GLM 5.3, Hy4.1-flash, Inkling 2, Muse-Glimmer, NemoChonk, and Qwen 4 |
+| [`crucible-gen/`](crucible-gen/README.md) | Greedy generation smoke binary linked statically with `libcrucible_engine.a` |
 
 ## NemoChonk Nano Preview
 
-`crucible serve nemochonk` selects `mistralai/NemoChonk-Nano-95B-A7B-Preview` at revision
-`9cd610c3f4de49ebdaed5ca745acee74757713d6`. You can also supply the local checkpoint directory.
-The server checks the pinned metadata, tokenizer, four shard sizes and all four safetensors headers.
-This check does not verify the weight payloads.
+`crucible serve nemochonk` selects `mistralai/NemoChonk-Nano-95B-A7B-Preview` at revision `9cd610c3f4de49ebdaed5ca745acee74757713d6`, or accepts a local checkpoint directory.
+The server checks the pinned metadata, tokenizer, four shard sizes, and four safetensors headers before loading.
+This check does not hash weight payloads.
 
-- Use one batch slot, text input and up to 1,048,576 positions. The plugin uses 16 prefill rows.
-- Keep the conversation cache, disk state and prompt lookup off. The server uses those defaults.
-- Set `reasoning_effort` to `low`, `high` (default), or `max`. The plugin does not support separate reasoning token limits.
-- If you omit the effort, `enable_thinking: false` selects `low`. This does not prevent the model from reasoning.
-- Set `spec` to 0 (default) through 3. With `--mtp-window 0`, only `spec: 0` is available.
-- The server subtracts `CmaFree` from `MemAvailable`. The plugin checks the same reserve before allocation.
-- Put ordinary text in messages. Only the template inserts control IDs. The server checks all calls before it sends any tool delta.
+- **Streams and context:** Supports `1` to `16` batch slots (`--streams`) and up to `1,048,576` positions. Defaults are `8` slots on 128 GB UMA, `4` on 96 GB, and `2` on tighter hosts.
+- **Prefill and vision:** Uses unified paged KV (`16` prefill rows in exact mode; `16,384`-row prompt passes by default in non-exact mode). Vision loads by default when it fits; pass `--no-vision` to disable it.
+- **Cache and lookup defaults:** Conversation cache defaults to `2,048 MiB` when `--conversation-cache-mib` is omitted. Disk state (`--state-dir`) and prompt lookup (`--lookup 0`) default off on direct `crucible serve`.
+- **Reasoning and thinking budgets:** Set `reasoning_effort` to `low`, `high` (default), or `max`. If you omit effort, `enable_thinking: false` selects `low`. Separate thinking budgets are supported via `max_thinking_tokens` per request or `--max-thinking-tokens` at startup.
+- **Speculative decoding:** `spec` defaults to `3` and accepts `0` through `5`. Single-slot greedy defaults to `5`, sampled requests cap at `3`, and `--dflash` raises speculation to `15`. With `--mtp-window 0` and no `--dflash`, MTP stays off and only `spec: 0` runs.
+- **Memory reserve and tool checks:** Both the server and plugin subtract `CmaFree` from `MemAvailable` before allocation. Only the template inserts control IDs, and the server checks tool calls before sending tool deltas.
 
-To check prompt IDs against the pinned v15 tokenizer, set `NEMOCHONK_CHECKPOINT` to the local checkpoint directory.
-Run these commands from `rust/`:
+To run the ignored v15 tokenizer and checkpoint checks, set `NEMOCHONK_CHECKPOINT` to a local checkpoint directory and run from `rust/`:
 
 ```sh
 cargo test -p crucible-chat --test nemochonk -- --include-ignored
-cargo test -p crucible-server --test nemochonk_plugin -- --include-ignored --skip batch_v1_serves_real_chat_ids_through_the_cpu_bridge
+cargo test -p crucible-server --test nemochonk_plugin -- --include-ignored \
+  --skip batch_v1_serves_real_chat_ids_through_the_cpu_bridge \
+  --skip batch_v1_serves_mixed_lengths_on_eight_slots
 cargo test -p crucible-server --test m3_plugin_serve nemochonk_http -- --ignored
 ```
 
@@ -38,38 +39,27 @@ cargo test -p crucible-server --test m3_plugin_serve nemochonk_http -- --ignored
 
 ```sh
 cd rust
-CARGO_TARGET_DIR=~/.cache/pillar2/target cargo test
+cargo test
 ```
 
-With the C++ side under AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer (it prints
-`SANITIZED TESTS PASS` or `SANITIZED TESTS FAIL`):
+Run with C++ AddressSanitizer, LeakSanitizer, and UndefinedBehaviorSanitizer (prints `SANITIZED TESTS PASS` or `SANITIZED TESTS FAIL`):
 
 ```sh
-CARGO_TARGET_DIR=~/.cache/pillar2/target ./test_sanitized.sh
+bash rust/test_sanitized.sh
 ```
 
-The script runs the test programs with `LD_PRELOAD` set to the gcc `libasan.so`: rustc links with
-`-nodefaultlibs`, so the sanitizer runtimes come in as plain libraries and ASan must load first. A failed sanitized
-build fails the script.
+The script preloads GCC `libasan.so` because `rustc` links with `-nodefaultlibs`.
+Under default features (`static-fake`), `ServeLine` relays the `batch-v1` loop through `/bin/sh` using `FAKE_SERVE_COMMAND`.
+`rust/crucible-ffi/tests/serve_relay.rs` sets `FAKE_SERVE_COMMAND` to `python3 -I` with the canonical path to repository-root `tests/fake_batch_engine.py`.
+With `--features engine`, `ServeLine` runs in process and ignores `FAKE_SERVE_COMMAND`.
 
-The serve line of the fake library runs the loop in a child process: `/bin/sh` runs the shell command in
-`FAKE_SERVE_COMMAND` with the arguments `serve CKPT ARGS...`. `tests/serve_relay.rs` sets
-`FAKE_SERVE_COMMAND="python3 -I tests/fake_batch_engine.py"` and the `FAKE_*` switches of that fake engine.
-The real library (`--features engine`) runs the loop in the host process and does not read `FAKE_SERVE_COMMAND`.
+## Build against the real engine
 
-## The real engine
-
-Build the CMake targets `crucible_engine`, `crucible_host`, `crucible_constraint` and `crucible_xgr_core` (for
-example `-DQWEN4_MODEL_TARGET=ON -DCRUCIBLE_EMBED_RPATH=OFF`), then:
+Build the CMake targets `crucible_engine`, `crucible_host`, `crucible_constraint`, and `crucible_xgr_core`, then build `crucible-gen`:
 
 ```sh
-CRUCIBLE_ENGINE_BUILD_DIR=<cmake build dir> ROCM_PATH=<rocm prefix> \
-  CARGO_TARGET_DIR=~/.cache/pillar2/target cargo build --release -p crucible-gen
+CRUCIBLE_ENGINE_BUILD_DIR=<cmake build dir> ROCM_PATH=/opt/rocm \
+  cargo build --manifest-path rust/Cargo.toml --release -p crucible-gen
 ```
 
-The build script links `libcrucible_engine.a` as a whole archive, so every HIP object and its fat binary registration
-stays in the program, and it sets no RPATH: `libamdhip64.so` comes from the system library path at run time.
-
-```sh
-crucible-gen CKPT --prompts FILE --n 64 --ctx 4096 --spec 0   # one "ids: ..." line per prompt, as crucible gen
-```
+`crucible-ffi/build.rs` links `libcrucible_engine.a` with `+whole-archive` so HIP fat-binary registration stays intact, and sets no RPATH so `libamdhip64.so` resolves from the system library path.

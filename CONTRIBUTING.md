@@ -1,7 +1,9 @@
 # Contributing
 
-Crucible is an inference engine for Qwen3.8-Flash-Next (exact speculative and batched decode) and Qwen4-35B-A3B on AMD Strix Halo (gfx1151); see [Qwen4 batch exactness](docs/QWEN4.md#batch-exactness).
-Read [the architecture](docs/ARCHITECTURE.md) and [the build guide](docs/BUILD.md) first.
+Crucible is a native C++/HIP and Rust inference engine for AMD Strix Halo (`gfx1151`).
+It ships eight bundled families: DeepSeek V4.1, Flash Next, GLM 5.3, Hy4.1-flash, Inkling 2, Muse-Glimmer, NemoChonk, and Qwen 4.
+See [Qwen4 batch exactness](docs/QWEN4.md#batch-exactness) for Qwen 4 batch rules.
+Start with [README.md](README.md), [the documentation index](docs/README.md), [the architecture](docs/ARCHITECTURE.md), and [the build guide](docs/BUILD.md).
 
 ## License
 
@@ -42,7 +44,7 @@ A skipped test is not a pass. Do not report it as a pass.
 
 A change must not change the output of a request, unless the change is a declared numerics change.
 
-- Speculation, batches, caches and the load of other sessions must not change the token IDs.
+- Speculation, batches, and the load of other sessions must not change the token IDs. Session replay with a conversation cache is the declared exception ([SESSION_REPLAY.md](docs/SESSION_REPLAY.md)).
 - Run the gates of `tools/gates.py` for an engine change, against a named baseline binary
   that is not the candidate.
 - Run both checkpoint packs when a numerical behavior changes.
