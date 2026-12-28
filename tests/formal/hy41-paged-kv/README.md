@@ -7,8 +7,8 @@ It also covers `HostCheckpointStore`, the store that Hy4.1, DeepSeek-V4.1, GLM-5
 TLC checks every reachable order of events inside the bounds of each configuration.
 A C++ harness replays the model traces on the real C++ headers under ASan and UBSan.
 
-**State:** The model matches commit `1b4fcaa`, with the changes of #297 and #375 to the eviction of cold pages. It includes fixes H1, H1b, M1, H2, and H3/H3b of #477 and the shared checkpoint budget of #491.
-Checked on 2026-12-27 with Quint 0.33.1 and TLC (CPU-only).
+**State:** The model matches commit `7810208` (#523), with the changes of #297 and #375 to the eviction of cold pages. It includes fixes H1, H1b, M1, H2, and H3/H3b of #477 and the shared checkpoint budget of #491.
+Checked on 2026-12-27 and 2026-12-28 with Quint 0.33.1 and TLC (CPU-only).
 Only a part of the TLC checks ran on this model. The table in Results names the model of each run.
 #492 limits how often memory pressure shrinks the pool. The model lets a shrink occur at any time, so its rules stay the same.
 
@@ -164,7 +164,7 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
 - `ckpt-image` uses two prompts of 194 tokens, one with an image and one without. It has checkpoints at 128, 192 and 194 tokens, one optional payload, and the disk. The model has one image, and `engine_rules_probe.cpp` and guard 3e compare different images on the code.
 - The base configurations use 1 to 2 segments with 1 to 6 pages per segment (6 pages maximum). Prompts contain 64 to 192 tokens.
 - `admit-partial` uses 1 segment with 6 pages and prompts of 130 or 256 tokens.
-- `idle-shrink` uses one slot, no disk, 2 segments with 2 pages each, and up to 3 requests with 66 or 128 tokens of two texts that share their first block. `idle-shrink-two` is the same with 2 requests.
+- `idle-shrink` uses one slot, no disk, 2 segments with 2 pages each, and up to 3 requests with 66 or 128 tokens of two texts that share their first block. `idle-shrink-two` is the same with 2 requests. `idle-shrink-tenants` has 2 requests of two tenants with one text, so its pages are two trees. `mutant-expired-pages-last` needs this. With the texts of `idle-shrink-two` it breaks no property in all 62,015 states: under pressure the expired pages also have the oldest uses, and with one tree no usable page of the last segment meets a pool with only expired pages before it.
 - The traces use up to 3 segments with 2 pages each, up to 8 requests, a disk or none, and three budgets: 512 MiB, zero (only the floors), and the bytes of three grid payloads and two tails of two rows. A trace with a small budget has one tenant and no images, so its checkpoints share texts and compete.
 - What the model leaves out:
   - GPU HIP stream ordering and async kernel execution (`Hy4FlashGpuPagedStorage::Synchronize` is modeled as a synchronous barrier; HIP kernels are outside CPU scope).
@@ -182,14 +182,15 @@ All findings below reproduced as failing ASan+UBSan C++ unit tests before fixing
 
 ## Results
 
-`fv.json` has 77 checks: 13 `pass` checks, 11 `defect-*` checks, 51 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
+`fv.json` has 78 checks: 14 `pass` checks, 11 `defect-*` checks, 51 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
 Each check that ran gave the expected result (Quint 0.33.1 and TLC). Not all of them ran on the model in this folder. The last column names the model of the run:
 
-- `1b4fcaa` (27 checks): the model in this folder.
-- `now` (5 checks): the model in this folder, but without its last rule: no scan while a tail does not know its page. That rule passed only the type check.
+- `7810208` (3 checks): the model in this folder.
+- `1b4fcaa` (27 checks): the model in this folder. That is the commit of #523 on its branch, before the squash. The covered files are the same in both.
+- `now` (4 checks): the model in this folder, but without its last rule: no scan while a tail does not know its page. That rule passed only the type check.
 - `first` (3 checks): the model with #297 and #375, before the two rules that the review changed.
 - `b7698da` (40 checks): the model before #297 and #375. These checks did not run again.
-- No model (2 checks): the check is new and ran for 1,164 s without a result.
+- No model (1 check): the check ran for 1,164 s without a result.
 
 Every safety invariant was broken by at least one model mutant or defect check that ran.
 
@@ -207,7 +208,8 @@ Every safety invariant was broken by at least one model mutant or defect check t
 | `ckpt-disk-tail` | pass | pass | 137149 | 33 | 251.5 | `b7698da` |
 | `ckpt-image` | pass | pass | 693863 | 23 | 677.2 | `b7698da` |
 | `idle-shrink` | pass | did not run | - | - | - | - |
-| `idle-shrink-two` | pass | pass | 62015 | 19 | 749.3 | now |
+| `idle-shrink-two` | pass | pass | 62015 | 19 | 203.3 | `7810208` |
+| `idle-shrink-tenants` | pass | pass | 103411 | 22 | 350.4 | `7810208` |
 | `defect-h1-admit-stale-match` | violates `tenantIsolation` | violates `tenantIsolation` | 785 | 7 | 146.6 | `1b4fcaa` |
 | `defect-h1b-partial-prefix-shared` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 673 | 7 | 143.8 | `1b4fcaa` |
 | `defect-h2-lifo-useless-pause` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 170 | 5 | 126.3 | `1b4fcaa` |
@@ -257,7 +259,7 @@ Every safety invariant was broken by at least one model mutant or defect check t
 | `mutant-spill-read-fail-leaks-page` | violates `spillAndRetiringSound` | violates `spillAndRetiringSound` | 156 | 5 | 159.5 | `b7698da` |
 | `mutant-drop-child-detach` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 130 | 5 | 157.5 | `b7698da` |
 | `mutant-idle-ignores-room` | violates `idleKeepsUsablePages` | violates `idleKeepsUsablePages` | 17101 | 10 | 200.4 | `1b4fcaa` |
-| `mutant-expired-pages-last` | violates `pressureEvictsDeficit` | did not run | - | - | - | - |
+| `mutant-expired-pages-last` | violates `idleKeepsUsablePages` | violates `idleKeepsUsablePages` | 7133 | 9 | 133.1 | `7810208` |
 | `mutant-contraction-unproven-first` | violates `pressureEvictsDeficit` | violates `pressureEvictsDeficit` | 42973 | 11 | 668.6 | now |
 | `mutant-cold-move-keeps-node` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 1832 | 8 | 189.8 | now |
 | `mutant-cold-move-drops-rows` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 3154 | 8 | 155.7 | `1b4fcaa` |
@@ -275,9 +277,9 @@ Every safety invariant was broken by at least one model mutant or defect check t
 
 - **Conformance replay (`replay.py`, ASan+UBSan):** 231 ITF traces (200 random runs and 31 witness traces, 10802 steps total) plus 14 direct guard suites all matched the real C++ headers. This run used the headers of `1b4fcaa`. After each step the harness compares the canonical blocks (`SequenceBlockKey`), the cold pages with their use, tier and expiry, both lists of cold leaves, the set of checkpoints in the store, their bytes and last uses, their links and costs, and the payloads that must replace a file. Guard 9 checks the choice between the two lists, because the traces seldom reach it.
 - **Trace invariants:** All 20 invariants hold in all 11033 states of the 231 traces. The simulator checked them while it made the committed file, and each witness trace broke only its own witness. `check_traces.py` did not run on this file.
-- **Code mutants (`code_mutants.py`):** The file has 84 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_segments.h`, `kv_segment_controller.h`, and `kv_spill_policy.h`. 19 of them ran on this harness: 18 failed as expected, and `pool-reload-keeps-use` survived. `tests/kv_eviction_property_test.cpp` catches that change. The other 65 did not run on this harness.
+- **Code mutants (`code_mutants.py`):** The file has 84 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_segments.h`, `kv_segment_controller.h`, and `kv_spill_policy.h`. On 2026-12-27, 19 of them ran on this harness: 18 failed as expected, and `pool-reload-keeps-use` survived. `tests/kv_eviction_property_test.cpp` catches that change. The other 65 did not run then. On 2026-12-28 `pool-shrink-expired-last` ran at `7810208` and failed as expected in trace 224. It has the pressure half of the rule that `mutant-expired-pages-last` checks for an idle contraction.
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
-- **Model drift (`fv.mjs drift`):** In sync with commit `1b4fcaa`.
+- **Model drift (`fv.mjs drift`):** In sync with commit `7810208`.
 
 ## How to run
 

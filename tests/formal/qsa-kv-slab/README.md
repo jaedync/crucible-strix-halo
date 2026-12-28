@@ -4,7 +4,8 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** The model matches commit `1b4fcaa`, including the CK1 fix in #474 and the change for #297 and #375. The first version followed `d0c65b3`.
+**State:** The model matches commit `7810208` (#523), including the CK1 fix in #474 and the change for #297 and #375. The first version followed `d0c65b3`.
+The runs below name the code `1b4fcaa`. That is the commit of #523 on its branch, before the squash. The covered files are the same in both.
 The checks use Quint 0.33.1 and TLC. From `cdc765a` to `b7698da` (#491), `kv_page_pool.h` got
 `FindNode` and `NodeTokens`, two reads of the tree, and `kv_spill_policy.h` got a callback for each checkpoint that a prune
 drops. From there to `4ea1f8d` (#492), `qwen4_kv_pool.h` limits how often memory pressure shrinks the pool. The model lets

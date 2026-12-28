@@ -17,14 +17,14 @@ The Rust tests replay the traces against the implementation.
    The sampler excludes masked logits. Other tokens still have finite logits.
 3. The CPU probe uses the production Tekken loader, XGrammar compiler and `ChooseKeyed`.
    With finite logits it selects token 32. After rollback, the masked row produces `constraint_dead_end`.
-   See `engine/runtime/constraint_xgr.cc:902,1001-1078` and `engine/runtime/constraint.h:491-498,506-544`.
+   See `engine/runtime/constraint_xgr.cc:907,1006-1083` and `engine/runtime/constraint.h:491-498,506-544`.
 4. The NemoChonk backend reports an error for that lease (`engine/ffi/nemochonk_backend.h:1279-1313`).
    The engine removes the lease (`engine/ffi/nemochonk_serve.cc:546-619,674-678`).
    The adapter sends the generation, request ID and recoverable flag (`engine/ffi/plugin_batch_serve.h:323-348`).
    The HTTP test feeds the same error through the CPU batch fixture after two tokens.
    At `15c729e`, `sched/batch/command.rs:228-246` accepted the error and `sched/batch/events.rs:548-558` returned status 503.
    The real listener returned HTTP 503 instead of 200 (`handler.rs:202-216`).
-5. Commit `dd54c8d` drops the implicit constraint once. It returns the old slot and resumes the job with the committed prefix.
+5. Commit `8fbe702` (#506) drops the implicit constraint once. It returns the old slot and resumes the job with the committed prefix.
    The new open preserves the displayed request ID and uses the remaining token budget. A peer need not finish first.
    The HTTP test checks the two opens, the six remaining tokens and the final count of eight in both modes.
    The scheduler test covers a previous pause, a second dead end, explicit constraints and recoverable `kv_pool_busy:` errors.

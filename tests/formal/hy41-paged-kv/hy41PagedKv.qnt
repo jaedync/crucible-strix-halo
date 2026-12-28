@@ -2,7 +2,7 @@
 // turn checkpoints (grid and off-grid partial tail), multimodal image boundaries, tenant/policy
 // isolation, SSD spill/reload with corruption handling, dynamic segments, and LIFO preemption.
 //
-// Covered headers at 1b4fcaa, with the changes of #297 and #375 to the eviction of cold pages:
+// Covered headers at 7810208, with the changes of #297 and #375 to the eviction of cold pages:
 //   engine/ffi/hy4flash_paged_kv.h          Hy4FlashPagedStorage, Hy4FlashPagedKvPolicy, Hy4FlashPagedKvManager
 //   engine/model/hy4flash/kv_pool_layout.h  EncodeHy4FlashGpuPageId, Hy4FlashOverflowGpuPageId
 //   engine/runtime/paged_kv_coordinator.h   SlotMappedStorage, PagedKvCoordinator (AdmitAndBind, EnsureCapacityForStep,
