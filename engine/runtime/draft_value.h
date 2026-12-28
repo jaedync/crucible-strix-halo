@@ -11,7 +11,7 @@
 
 namespace crucible {
 
-inline constexpr int kDraftValueRows = 8;
+inline constexpr int kDraftValueRows = 16;  // matches kSpecSpanMax (engine/runtime/spec_span.h)
 inline constexpr int kDraftBuckets = 8;
 
 // Margin buckets of DraftAcceptProb and SampledDepthConfidence (same edges and values).
@@ -32,20 +32,25 @@ inline constexpr std::array<float, kDraftBuckets> kQwen4ChainBucketPrior{0.34f, 
 
 // Verify time by row count (ms) and the cost of one MTP chain call. Only ratios matter for the rule.
 struct DraftCosts {
-  std::array<float, kDraftValueRows + 1> verify_ms{};  // [R], R = 1..8
+  std::array<float, kDraftValueRows + 1> verify_ms{};  // [R], R = 1..16
   float mtp_ms = 1.0f;
-  // Short-context single-stream defaults (Flash-Next 4.05 bpw, Strix Halo gfx1151, R=1..8 verify sweep with
-  // D=2 MoeSgStageKernel<1..5>, D=2 MoeSgKernel<6..8>, and F16RouterSplit5Kernel<1..6,8>).
+  // Short-context single-stream defaults (Flash-Next 4.05 bpw, Strix Halo gfx1151, R=1..16 verify sweep with
+  // D=2 MoeSgStageKernel<1..5>, D=2 MoeSgKernel<6..8>, and F16RouterSplit5Kernel<1..6,8>; R=9..16 extrapolated
+  // pending silicon sweep update).
   static DraftCosts Default() {
     DraftCosts c;
-    c.verify_ms = {0.f, 23.1f, 26.8f, 30.4f, 33.7f, 37.6f, 40.0f, 42.7f, 44.4f};
+    c.verify_ms = {0.f,  23.1f, 26.8f, 30.4f, 33.7f, 37.6f, 40.0f, 42.7f, 44.4f,
+                   46.8f, 49.1f, 51.3f, 53.5f, 55.6f, 57.7f, 59.7f, 61.7f};
     c.mtp_ms = 0.88f;
     return c;
   }
-  // Single-stream Qwen4-35B-A3B defaults (4.08bpw-hq, Strix Halo gfx1151, R=1..8 verify sweep).
+  // Single-stream Qwen4-35B-A3B defaults (4.08bpw-hq, Strix Halo gfx1151, R=1..8 verify sweep;
+  // R=9..16 linearly extrapolated pending a silicon sweep. Note OverlappingMtpWindowFits disables
+  // AsyncHead overlap for R >= 9).
   static DraftCosts Qwen4() {
     DraftCosts c;
-    c.verify_ms = {0.f, 15.2f, 17.6f, 19.9f, 22.1f, 24.2f, 26.0f, 27.7f, 29.6f};
+    c.verify_ms = {0.f,  15.2f, 17.6f, 19.9f, 22.1f, 24.2f, 26.0f, 27.7f, 29.6f,
+                   31.1f, 32.5f, 33.9f, 35.3f, 36.6f, 37.9f, 39.2f, 40.5f};
     c.mtp_ms = 0.80f;
     return c;
   }

@@ -1,6 +1,8 @@
 // CPU checks of the value-aware draft length rule (engine/runtime/draft_value.h).
+#include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/draft_accept.h"
 #include "../engine/runtime/draft_value.h"
+#include "../engine/runtime/spec_span.h"
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -44,8 +46,11 @@ static void GeneratedDraftDepths() {
 int main() {
   GeneratedDraftDepths();
   const auto c = DraftCosts::Default();
+  static_assert(kDraftValueRows == kSpecSpanMax);
   assert(c.StepMs(0) == c.verify_ms[1]);
   assert(c.StepMs(7) == c.verify_ms[8] + 7 * c.mtp_ms);
+  assert(c.StepMs(15) == c.verify_ms[16] + 15 * c.mtp_ms);
+  for (int r = 2; r <= kDraftValueRows; ++r) assert(c.verify_ms[size_t(r)] > c.verify_ms[size_t(r - 1)]);
   assert(DraftMarginBucket(0.5f) == 0 && DraftMarginBucket(4.f) == 4 && DraftMarginBucket(100.f) == 7);
   // DraftAcceptProb (runtime/draft_accept.h) reads the same buckets: the edges and values must not drift.
   for (float m = -1.f; m < 15.f; m += 0.25f)
@@ -84,7 +89,34 @@ int main() {
   // Qwen4 calibrated costs and prior remain distinct from Flash-Next Default().
   const auto q4 = DraftCosts::Qwen4();
   assert(q4.verify_ms[1] < c.verify_ms[1] && q4.mtp_ms < c.mtp_ms);
+  assert(q4.StepMs(15) == q4.verify_ms[16] + 15 * q4.mtp_ms);
   for (int r = 2; r <= kDraftValueRows; ++r) assert(q4.verify_ms[size_t(r)] > q4.verify_ms[size_t(r - 1)]);
+  // Verify R=9..16 (drafts=7..14) regime where kDraftValueRows=8 previously clamped extra = 0.0f.
+  for (const auto* costs : {&c, &q4}) {
+    DraftValue full;
+    for (int d = 0; d < 15; ++d) {
+      assert(full.Try(*costs, 0.98f));
+      assert(full.Keep(*costs, 0.98f));
+      full.Add(0.98f);
+    }
+    assert(full.drafts == 15);
+    for (int d = 7; d <= 14; ++d) {
+      DraftValue at_d;
+      for (int k = 0; k < d; ++k) at_d.Add(0.98f);
+      assert(!at_d.Keep(*costs, 0.05f));
+      assert(!at_d.Try(*costs, 0.05f));
+    }
+  }
+  // DraftCalibration::Observe handles a full 15-proposal chain cleanly.
+  {
+    const std::vector<int> wide_buckets(15, 4);
+    DraftCalibration cal_partial;
+    cal_partial.Observe(wide_buckets, 15, 12);
+    assert(cal_partial.P(4) > kDraftBucketPrior[4]);
+    DraftCalibration cal_full;
+    cal_full.Observe(wide_buckets, 15, 15);
+    assert(cal_full.P(4) > cal_partial.P(4));
+  }
   assert(kQwen4DraftBucketPrior[1] > kDraftBucketPrior[1] && kQwen4DraftBucketPrior[2] > kDraftBucketPrior[2]);
   const auto target_costs = DraftCosts::ForTarget();
   const auto target_cal = DraftCalibration::ForTarget();

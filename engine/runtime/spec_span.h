@@ -125,7 +125,7 @@ inline int SpecSpanRows() {
   return v;
 }
 inline bool SpecSpanOn() { return SpecSpanRows() > kMaxRows; }
-// Rows of a DFlash2 draft block and its verify pass: wider than kMaxRows only when the switch names a span.
+// Rows of a solo neural MTP or DFlash2 verify pass: wider than kMaxRows only when the switch names a span.
 inline int NeuralSpanRows(int span) {
   static const bool named = [] { const char* v = SwitchText("CRUCIBLE_SPEC_SPAN"); return v && *v; }();
   return named ? span : kMaxRows;
