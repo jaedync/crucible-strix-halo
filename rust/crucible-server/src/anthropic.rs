@@ -160,6 +160,12 @@ fn reference_text(block: &Value) -> R<String> {
     Ok(format!("{REFERENCE_LINE}{name}\n"))
 }
 
+/// The length of reference_text(block) for a checked block.
+fn reference_text_len(block: &Value) -> usize {
+    let name = block.get("tool_name").and_then(Value::as_str).unwrap_or_default();
+    REFERENCE_LINE.len() + name.len() + 1
+}
+
 /// tool_result(block)
 fn tool_result(block: &Value) -> R<Value> {
     block_fields(block, &["tool_use_id", "content", "is_error", "toolset_name"])?;
@@ -588,9 +594,7 @@ pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages
                                 if let Some(Value::Str(s)) = item.get("text") {
                                     byte_end += s.len();
                                 } else if kind_is(item, "tool_reference") {
-                                    // the length of reference_text(item)
-                                    let name = item.get("tool_name").and_then(Value::as_str).unwrap_or_default();
-                                    byte_end += REFERENCE_LINE.len() + name.len() + 1;
+                                    byte_end += reference_text_len(item);
                                 }
                             }
                             if is_ephemeral_cache_control(item) {

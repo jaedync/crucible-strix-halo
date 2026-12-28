@@ -1,0 +1,5 @@
+{"op": "open", "request_id": 1, "request": {"ids": [5, 5, 5, 5, 5, 100], "max_tokens": 14, "spec": 0, "stop_ids": [248046, 248044], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 10381711892758018538, "cache_control": "auto", "cache_prefix_tokens": 0, "pause_at": 4, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096, "cache_tail": "guard"}}
+{"op": "prefill", "request_id": 1}
+{"op": "step", "request_ids": [1]}
+{"op": "step", "request_ids": [1]}
+{"op": "step", "request_ids": [1]}
