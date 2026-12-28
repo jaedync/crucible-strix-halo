@@ -95,6 +95,10 @@ def test_driver_resume_after_interrupt(tmp_path):
     values, behavior = capture.run_driver(command, **options)
     np.testing.assert_array_equal(values, VALUES)
     assert behavior == []
+    # Changing only the pack, with the same driver and corpus, must replay all blocks.
+    second = dict(role=2, pack='other')
+    path.write_bytes(frame(second)+b''.join(parts)+frame([]))
+    np.testing.assert_array_equal(capture.run_driver(command, **dict(options, expected=second))[0], VALUES)
     # An already complete replay still requires a new receipt and successful shutdown.
     path.write_bytes(frame({'role': 2})+frame([]))
     np.testing.assert_array_equal(capture.run_driver(command, **options)[0], VALUES)

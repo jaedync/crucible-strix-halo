@@ -61,6 +61,20 @@ def test_common_partition_21_ids_and_tail():
         assert 0 <= gap <= bound + 1e-14
 
 
+def test_compact_grouping_uses_one_common_partition():
+    from tools.qualification import kld_rows as rows
+    p = np.linspace(-1, 1, 320)
+    q = np.roll(p, 32)
+    native, candidate = (np.array([rows.compact_row(x)], dtype=rows.COMPACT)[0] for x in (p, q))
+    common = np.intersect1d(native['ids'], candidate['ids'])
+    result = m.compact_grouped(native, candidate)
+    assert result['scope'] == 'compact_audit' and result['common'] == len(common)
+    assert result['lower_bound'] == pytest.approx(m.grouped(p, q, common)[0], abs=1e-14)
+    candidate['tail_mass'] = 0
+    with pytest.raises(ValueError):
+        m.compact_grouped(native, candidate)
+
+
 def test_regimes_ties_and_fork():
     entropy = [.1, 1.5, 0, 2] * 5
     flags = m.regimes(entropy, ['one']*20, [0]*20)

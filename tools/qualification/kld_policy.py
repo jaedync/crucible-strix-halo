@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Evaluate only a sealed policy against the pinned cohort and control build."""
 import math
+import re
 from collections import Counter
 
 import numpy as np
@@ -25,9 +26,21 @@ def categories(family):
 
 
 def validate_policy(policy, identity):
+    from tools.kld_reference.corpus import VOCAB
     keys(policy, ('identity', 'sealed', 'mean', 'top1', 'top5', 'delta'))
     keys(identity, IDENTITY)
     require(policy['identity'] == identity and policy['sealed'] is True, 'Unapproved KLD policy')
+    family = identity['family']
+    require(family in VOCAB and identity['protocol_version'] == '1', 'Unsupported family or protocol')
+    require(isinstance(identity['kv_profile'], str) and re.fullmatch('[a-z0-9_.-]{1,64}', identity['kv_profile']),
+            'Invalid KV profile')
+    if identity['trunk'] is not None:
+        require(family == 'nemochonk', 'Unknown trunk')
+        digest(identity['trunk'])
+    if family == 'inkling2':
+        require(identity['tower'] is None, 'Unexpected tower')
+    else:
+        digest(identity['tower'])
     for name in ('manifest_sha256', 'pack_sha256', 'upstream_commit'):
         digest(identity[name], 40 if name == 'upstream_commit' else 64)
     for name in ('mean', 'top1', 'top5', 'delta'):

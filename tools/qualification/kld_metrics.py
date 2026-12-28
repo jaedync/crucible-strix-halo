@@ -101,6 +101,24 @@ def grouped(p, q, ids):
     return bucket, np.exp(lp)*kl(r, s), np.exp(lp)*max(0., np.ptp(q[tail])+math.log(r.size)-h)
 
 
+def compact_grouped(native, candidate):
+    """Bound KL using only IDs for which *both* files give probabilities."""
+    ids, left, right = np.intersect1d(native['ids'], candidate['ids'], return_indices=True)
+
+    def collapse(record, common):
+        mass = float(record['tail_mass'])
+        logp = record['logp']
+        if not 0 < mass <= 1 or abs(np.exp(logp).sum()+mass-1) > ROUND_OFF:
+            raise ValueError('Indeterminate compact tail')
+        mask = np.ones(len(logp), bool)
+        mask[common] = False
+        tail = mass + math.fsum(np.exp(logp[mask]))
+        return np.r_[logp[common], math.log(tail)]
+
+    p, q = collapse(native, left), collapse(candidate, right)
+    return dict(scope='compact_audit', common=len(ids), lower_bound=float(kl(p, q)))
+
+
 def route_gap(visits, k):
     """The caller supplies biased ranking scores for routed experts only."""
     scores = np.asarray(visits, float)

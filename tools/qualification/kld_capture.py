@@ -26,12 +26,13 @@ def private_folder(path):
 
 
 class Cache:
-    def __init__(self, root, role, hashes, vocab):
+    def __init__(self, root, role, hashes, vocab, identity=None):
         self.root = Path(root)
         self.root.mkdir(mode=0o700, exist_ok=True)
         private_folder(self.root)
         self.role, self.hashes, self.vocab = role, hashes, vocab
-        self.prefix = rows.conditioning(bytes([role]), *hashes, struct.pack('<I', vocab)).hex()
+        # One build may serve several packs, trunk settings and context profiles.
+        self.prefix = rows.conditioning(bytes([role]), *hashes, struct.pack('<I', vocab), canonical(identity)).hex()
 
     def path(self, keys):
         return self.root/f'{self.prefix}.{keys[0].sequence}.block'
@@ -119,7 +120,7 @@ def run_driver(command, *, keys, hashes, role, vocab, folder, timeout, env, resu
     rows.byte_size(len(keys), vocab)
     deadline = time.monotonic()+timeout
     with tempfile.TemporaryDirectory(dir=folder) as stage, tempfile.TemporaryFile(dir=folder) as backing:
-        cache = Cache(resume if resume is not None else stage, role, hashes, vocab)
+        cache = Cache(resume if resume is not None else stage, role, hashes, vocab, expected)
         output = np.memmap(backing, '<f4', mode='w+', shape=(len(keys), vocab))
         missing = []
         for index in range(0, len(keys), 8):

@@ -59,6 +59,20 @@ def test_identity_and_incomplete_evidence():
         p.evaluate(**dict(cohort('smoke_only'), scope='full'))
 
 
+def test_unknown_modes_and_wrong_role_metrics():
+    data = cohort()
+    for field, value in [('family', 'unknown'), ('protocol_version', '2'), ('trunk', 'b'*64),
+                         ('tower', None), ('kv_profile', ''), ('upstream_commit', 'main')]:
+        identity = dict(data['identity'], **{field: value})
+        with pytest.raises(ValueError):
+            p.validate_policy(dict(data['policy'], identity=identity), identity)
+    for field in m.DIRECTIONS:
+        bad = data['scores'].copy()
+        del bad[field]
+        with pytest.raises(ValueError):
+            p.evaluate(**dict(data, scores=bad))
+
+
 def test_bad_control_and_p99_only_regression():
     data = cohort()
     for name in ('3p_ship', '3p_exact'):
