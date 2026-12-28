@@ -82,11 +82,13 @@ impl SchedFamilyPolicy {
         if self.packed_row_cap == PackedRowCapPolicy::Dfly {
             return decoders.clamp(1, 16) * (self.family.caps().max_spec + 1);
         }
-        if setting.is_empty() && slots >= WIDE_DECODERS && decoders >= WIDE_DECODERS {
+        if setting.is_empty() && slots >= WIDE_DECODERS {
             match self.packed_row_cap {
-                PackedRowCapPolicy::Qwen4Linear4x => {
+                PackedRowCapPolicy::Qwen4Linear4x if decoders == 3 => return 24,
+                PackedRowCapPolicy::Qwen4Linear4x if decoders >= WIDE_DECODERS => {
                     return (decoders * 4).clamp(DEFAULT_PACKED_ROWS, PACKED_ROWS);
                 }
+                PackedRowCapPolicy::FlashNextArFull if matches!(decoders, 2 | 3) => return DEFAULT_PACKED_ROWS,
                 PackedRowCapPolicy::FlashNextArFull if decoders == AR_DECODERS => return PACKED_ROWS,
                 _ => {}
             }

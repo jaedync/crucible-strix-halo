@@ -4,8 +4,9 @@ use super::BYTES_PER_MIB;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -70,26 +71,92 @@ pub(super) fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
-fn dsv41_file_sha256(path: &Path) -> String {
-    let Ok(mut file) = fs::File::open(path) else { return "-".into() };
+/// Return `"-"` only for a missing file; return `Err` on every non-regular file, FIFO, permission, or I/O error.
+/// Follows Hugging Face snapshot symlinks to `../../blobs/<oid>` (matching C++ `Dsv41FileSha256`).
+fn dsv41_file_sha256(path: &Path) -> Result<String, String> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok("-".into()),
+        Err(e) => return Err(format!("DeepSeek-V4.1 expert sidecar cannot read {}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("DeepSeek-V4.1 expert sidecar cannot stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("DeepSeek-V4.1 expert sidecar {}: not a regular file", path.display()));
+    }
+    let expected_len = meta.len();
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
-    let mut off = 0i64;
+    let mut off = 0u64;
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 hash.update(&buf[..n]);
                 // Do not leave large source shards in the page cache while hashing for integrity.
-                let _ = unsafe {
-                    libc::posix_fadvise(file.as_raw_fd(), off, n as i64, libc::POSIX_FADV_DONTNEED)
-                };
-                off += n as i64;
+                if let (Ok(off_i64), Ok(len_i64)) = (i64::try_from(off), i64::try_from(n)) {
+                    // SAFETY: file is an open regular file descriptor owned by this function.
+                    let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), off_i64, len_i64, libc::POSIX_FADV_DONTNEED) };
+                }
+                off = off.saturating_add(n as u64);
             }
-            Err(_) => return "-".into(),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("DeepSeek-V4.1 expert sidecar cannot read {}: {e}", path.display())),
         }
     }
-    hex_digest(&hash.finalize())
+    if off != expected_len {
+        return Err(format!(
+            "DeepSeek-V4.1 expert sidecar {} changed size during read ({off} != {expected_len})",
+            path.display()
+        ));
+    }
+    Ok(hex_digest(&hash.finalize()))
+}
+
+fn dsv41_source_weight_names(checkpoint: &Path) -> Result<Vec<String>, String> {
+    let entries = fs::read_dir(checkpoint)
+        .map_err(|e| format!("DeepSeek-V4.1 expert sidecar cannot list {}: {e}", checkpoint.display()))?;
+    let mut weights = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!("DeepSeek-V4.1 expert sidecar cannot read directory entry in {}: {e}", checkpoint.display())
+        })?;
+        let raw_name = entry.file_name();
+        let raw_bytes = raw_name.as_bytes();
+        if raw_bytes.starts_with(b".") || !raw_bytes.ends_with(b".safetensors") {
+            continue;
+        }
+        let Some(name) = raw_name.to_str() else {
+            return Err(format!(
+                "DeepSeek-V4.1 expert sidecar source weight has non-UTF-8 name in {}",
+                checkpoint.display()
+            ));
+        };
+        if memory_fit::is_engram_sidecar(name) {
+            continue;
+        }
+        match fs::metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(meta) if meta.file_type().is_file() => weights.push(name.to_string()),
+            Ok(_) => {
+                return Err(format!("DeepSeek-V4.1 expert sidecar source weight {name} is not a regular file"));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => continue, // dangling symlink, matching C++
+            Err(e) => {
+                return Err(format!(
+                    "DeepSeek-V4.1 expert sidecar cannot inspect {}: {e}",
+                    entry.path().display()
+                ));
+            }
+        }
+    }
+    weights.sort();
+    Ok(weights)
 }
 
 #[cfg(test)]
@@ -100,36 +167,27 @@ thread_local! {
 /// Bind the sidecar to checkpoint metadata plus source weight content (all direct non-hidden,
 /// non-Engram `*.safetensors` shards), matching `engine/model/deepseekv41/expert_store.h` and
 /// `tools/build_dsv41_expert_sidecar.py`.
-pub(in crate::cli) fn dsv41_checkpoint_fingerprint(checkpoint: &Path) -> String {
+pub(in crate::cli) fn try_dsv41_checkpoint_fingerprint(checkpoint: &Path) -> Result<String, String> {
     #[cfg(test)]
     DSV41_HASH_CALLS.set(DSV41_HASH_CALLS.get() + 1);
-    let mut files = vec![
-        "config.json".to_string(),
-        "quantization_config.json".to_string(),
-        "model.safetensors.index.json".to_string(),
-    ];
-    if let Ok(entries) = fs::read_dir(checkpoint) {
-        let mut weights = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.')
-                || !name.ends_with(".safetensors")
-                || memory_fit::is_engram_sidecar(&name)
-            {
-                continue;
-            }
-            if fs::metadata(entry.path()).map(|m| m.is_file()).unwrap_or(false) {
-                weights.push(name);
-            }
-        }
-        weights.sort();
-        files.extend(weights);
-    }
     let mut text = String::new();
-    for name in &files {
-        text.push_str(&format!("{name}:{}\n", dsv41_file_sha256(&checkpoint.join(name))));
+    for name in ["config.json", "quantization_config.json", "model.safetensors.index.json"] {
+        let digest = dsv41_file_sha256(&checkpoint.join(name))?;
+        text.push_str(&format!("{name}:{digest}\n"));
     }
-    hex_digest(&Sha256::digest(text.as_bytes()))
+    for name in dsv41_source_weight_names(checkpoint)? {
+        let digest = dsv41_file_sha256(&checkpoint.join(&name))?;
+        if digest == "-" {
+            return Err(format!("DeepSeek-V4.1 expert sidecar source weight disappeared: {name}"));
+        }
+        text.push_str(&format!("{name}:{digest}\n"));
+    }
+    Ok(hex_digest(&Sha256::digest(text.as_bytes())))
+}
+
+#[cfg(test)]
+pub(in crate::cli) fn dsv41_checkpoint_fingerprint(checkpoint: &Path) -> String {
+    try_dsv41_checkpoint_fingerprint(checkpoint).expect("test checkpoint fingerprint")
 }
 
 fn dsv41_is_lower_hex_sha256(text: &str) -> bool {
@@ -203,7 +261,7 @@ fn dsv41_expert_sidecar_accounting(
     stream: &Dsv41ExpertStream,
 ) -> Result<Dsv41ExpertSidecarAccounting, String> {
     let layout = dsv41_expert_sidecar_layout(cfg, stream)?;
-    if layout.declared_fingerprint != dsv41_checkpoint_fingerprint(checkpoint) {
+    if layout.declared_fingerprint != try_dsv41_checkpoint_fingerprint(checkpoint)? {
         return Err(format!("{}: fingerprint does not match the checkpoint", stream.store_dir.display()));
     }
     Ok(layout)
@@ -710,6 +768,97 @@ mod tests {
             .contains("overlapping manifest records"));
         let lengths = vec![vec![8192u64; 200]];
         assert_eq!(dsv41_max_layer_bytes(&lengths).unwrap(), 200 * 8192);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expert_io_04_fingerprint_rejects_fifo_and_unreadable_but_allows_hf_symlinks() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-uma-dsv41-io04-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("blobs")).unwrap();
+        let ckpt = dir.join("ckpt");
+        fs::create_dir_all(&ckpt).unwrap();
+
+        // 1. Valid HF-style symlinks to ../../blobs/<oid> succeed and match direct regular files.
+        fs::write(dir.join("blobs/cfg"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(dir.join("blobs/w1"), b"SHARD_BYTES_01").unwrap();
+        std::os::unix::fs::symlink("../blobs/cfg", ckpt.join("config.json")).unwrap();
+        std::os::unix::fs::symlink("../blobs/w1", ckpt.join("model-00001.safetensors")).unwrap();
+
+        let direct = dir.join("direct");
+        fs::create_dir_all(&direct).unwrap();
+        fs::write(direct.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(direct.join("model-00001.safetensors"), b"SHARD_BYTES_01").unwrap();
+        assert_eq!(
+            try_dsv41_checkpoint_fingerprint(&ckpt).unwrap(),
+            try_dsv41_checkpoint_fingerprint(&direct).unwrap()
+        );
+        // Missing optional file returns Ok("-").
+        assert_eq!(dsv41_file_sha256(&direct.join("quantization_config.json")).unwrap(), "-");
+
+        // 2. FIFO must fail closed with Err without hanging (both directly and as a checkpoint shard).
+        let fifo = dir.join("bad.fifo");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(dsv41_file_sha256(&fifo_clone));
+        });
+        let got_fifo = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("dsv41_file_sha256 blocked on FIFO");
+            }
+        };
+        assert!(got_fifo.is_err(), "FIFO must fail closed with Err: {got_fifo:?}");
+
+        let fifo_ckpt = dir.join("fifo-ckpt");
+        fs::create_dir_all(&fifo_ckpt).unwrap();
+        fs::write(fifo_ckpt.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        let shard_fifo = fifo_ckpt.join("model-00001.safetensors");
+        let cshard = CString::new(shard_fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cshard is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cshard.as_ptr(), 0o600) }, 0);
+        assert!(
+            try_dsv41_checkpoint_fingerprint(&fifo_ckpt).is_err(),
+            "FIFO weight shard must fail closed"
+        );
+
+        // 3. Unreadable file (0o000), directory-as-file, and unreadable dir all fail closed with Err.
+        let unreadable = dir.join("unreadable.bin");
+        fs::write(&unreadable, b"secret").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        let got_unreadable = dsv41_file_sha256(&unreadable);
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(got_unreadable.is_err(), "unreadable file must fail closed with Err: {got_unreadable:?}");
+
+        let dir_as_cfg = dir.join("dir-as-cfg");
+        fs::create_dir_all(dir_as_cfg.join("config.json")).unwrap();
+        assert!(
+            try_dsv41_checkpoint_fingerprint(&dir_as_cfg).is_err(),
+            "directory named config.json must fail closed"
+        );
+
+        let no_read_dir = dir.join("no-read-dir");
+        fs::create_dir_all(&no_read_dir).unwrap();
+        fs::set_permissions(&no_read_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let got_dir_err = try_dsv41_checkpoint_fingerprint(&no_read_dir);
+        fs::set_permissions(&no_read_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(got_dir_err.is_err(), "unreadable checkpoint dir must fail closed: {got_dir_err:?}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

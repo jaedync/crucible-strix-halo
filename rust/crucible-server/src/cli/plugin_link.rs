@@ -385,7 +385,7 @@ impl PluginServeLineLink {
                     }
                     Err(_) => {
                         invalid = true;
-                        obs_cb.set_fatal(INVALID_EVENT);
+                        obs_cb.set_fatal_if_unset(INVALID_EVENT);
                     }
                 }
             };
@@ -841,5 +841,99 @@ mod tests {
             err.to_string().contains("./nonexistent_bare_plugin.so"),
             "bare .so path must be prefixed with ./, got: {err}"
         );
+    }
+
+    fn locate_fake_plugin_so() -> PathBuf {
+        let exe = std::env::current_exe().expect("current_exe");
+        let build_dir = exe
+            .ancestors()
+            .find_map(|p| {
+                if p.file_name().and_then(|n| n.to_str()) == Some("build") && p.is_dir() {
+                    Some(p.to_path_buf())
+                } else if p.join("build").is_dir() {
+                    Some(p.join("build"))
+                } else {
+                    None
+                }
+            })
+            .expect("locate target build dir");
+        let mut found: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(&build_dir).expect("read build dir").flatten() {
+            let p = entry.path();
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("crucible-ffi")) {
+                let direct = p.join("out/libcrucible_fake.so");
+                if direct.is_file() {
+                    found.push(direct);
+                }
+                if let Ok(sub) = std::fs::read_dir(&p) {
+                    for s in sub.flatten() {
+                        let nested = s.path().join("out/libcrucible_fake.so");
+                        if nested.is_file() {
+                            found.push(nested);
+                        }
+                    }
+                }
+            }
+        }
+        found
+            .into_iter()
+            .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            .unwrap_or_else(|| panic!("libcrucible_fake.so not found under {}", build_dir.display()))
+    }
+
+    #[test]
+    fn invalid_event_preserves_earlier_fatal_cause() {
+        if std::env::var_os("PLUGIN_LINK_INVALID_EVENT_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let python = std::env::var("CRUCIBLE_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+            let relay = python
+                + r#" -u -c 'import sys; print("{\"event\":\"ready\"}", flush=True); sys.stdin.readline(); print("not-valid-json", flush=True)'"#;
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "cli::plugin_link::tests::invalid_event_preserves_earlier_fatal_cause", "--nocapture"])
+                .env("PLUGIN_LINK_INVALID_EVENT_CHILD", "1")
+                .env("FAKE_SERVE_COMMAND", relay)
+                .output()
+                .expect("spawn child test");
+            assert!(
+                out.status.success(),
+                "child test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+        use crate::sched::backend::EngineConfig;
+        use crate::sched::clock::SystemClock;
+        use crate::sched::lines::CaptureSink;
+
+        let fake_so = locate_fake_plugin_so();
+        let args = ["crucible", "serve", "fixture", "--streams", "1"].map(String::from);
+
+        // 1. An earlier fatal cause must NOT be overwritten when an invalid event arrives.
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let link = PluginServeLineLink::start(&fake_so, None, &args, shared.clone()).expect("start plugin link");
+        let ready = link.recv(5.0).expect("ready event");
+        assert_eq!(ready.get("event").and_then(Value::as_str), Some("ready"));
+        shared.set_fatal("earlier root cause");
+        link.send(r#"{"op":"ping"}"#).expect("send trigger");
+        assert!(link.join_reader(5.0), "owner thread must exit");
+        assert_eq!(shared.fatal().as_deref(), Some("earlier root cause"));
+
+        // 2. When no fatal cause was set yet, an invalid event still sets INVALID_EVENT.
+        let shared2 = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let link2 = PluginServeLineLink::start(&fake_so, None, &args, shared2.clone()).expect("start second link");
+        let ready2 = link2.recv(5.0).expect("ready event 2");
+        assert_eq!(ready2.get("event").and_then(Value::as_str), Some("ready"));
+        link2.send(r#"{"op":"ping"}"#).expect("send trigger 2");
+        assert!(link2.join_reader(5.0), "owner thread 2 must exit");
+        assert_eq!(shared2.fatal().as_deref(), Some(INVALID_EVENT));
     }
 }

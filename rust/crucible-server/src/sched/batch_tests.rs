@@ -560,9 +560,10 @@ fn qwen4_paged_prefix_admission_shares_long_prefixes_and_skips_short_headers() {
 fn pass_row_cap_for_arch_mirrors_qwen4_and_flashnext_engine_caps() {
     use super::batch::pass_row_cap_for_arch;
     for arch in ["qwen4_moe", "qwen4_dense"] {
-        for c in 1..=3 {
-            assert_eq!(pass_row_cap_for_arch(arch, "", c, 8), 8);
-        }
+        assert_eq!(pass_row_cap_for_arch(arch, "", 1, 8), 8);
+        assert_eq!(pass_row_cap_for_arch(arch, "", 2, 8), 8);
+        assert_eq!(pass_row_cap_for_arch(arch, "", 3, 8), 24);
+        assert_eq!(pass_row_cap_for_arch(arch, "", 3, 3), 8);
         for c in 4..=8 {
             assert_eq!(pass_row_cap_for_arch(arch, "", c, 8), c * 4);
         }
@@ -571,6 +572,10 @@ fn pass_row_cap_for_arch_mirrors_qwen4_and_flashnext_engine_caps() {
         }
         assert_eq!(pass_row_cap_for_arch(arch, "16", 8, 8), 16);
     }
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 1, 8), 8);
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 2, 8), 16);
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 3, 8), 16);
+    assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 3, 3), 8);
     assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 6, 8), 16);
     assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 8, 8), 32);
     assert_eq!(pass_row_cap_for_arch("qwen4_exp", "", 12, 16), 12);

@@ -2775,6 +2775,247 @@ void FailedReadsExpire() {
   assert(disk.Entries() == 1 && StageWait(disk, meta).state == StageState::Ready);  // an I/O error keeps the file
 }
 
+// RSC-06: FileSha256 and ReadNvmeTempFromSysfs use non-blocking regular-file reads and stream >64 KiB cleanly.
+void Rsc06FileSha256AndSysfsBounded() {
+  const HangGuard guard(5);
+  const fs::path base = Root().parent_path() / "rsc06-io";
+  fs::remove_all(base);
+  fs::create_directories(base);
+
+  const fs::path fifo = base / "pipe.bin";
+  assert(::mkfifo(fifo.c_str(), 0600) == 0);
+  assert(FileSha256(fifo).empty());
+  assert(FileSha256(base).empty());
+
+  const std::string exe_sha = FileSha256("/proc/self/exe");
+  assert(exe_sha.size() == 64);
+
+  std::vector<uint8_t> big(160 * 1024);
+  for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>((i * 31 + 7) & 0xffu);
+  const fs::path blob = base / "blob.bin";
+  {
+    std::ofstream out(blob, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(big.data()), static_cast<std::streamsize>(big.size()));
+  }
+  const fs::path link = base / "hf-link.bin";
+  fs::create_symlink(blob, link);
+  const std::string expected = StateSha256(big.data(), big.size());
+  assert(FileSha256(blob) == expected);
+  assert(FileSha256(link) == expected);
+
+  const fs::path sys = base / "sys";
+  const fs::path hw = sys / "class/nvme/nvme0/hwmon0";
+  fs::create_directories(hw);
+  assert(::mkfifo((hw / "temp1_input").c_str(), 0600) == 0);
+  assert(!ReadNvmeTempFromSysfs(sys).has_value());
+  { std::ofstream(hw / "temp2_input") << "53000\n"; }
+  assert(ReadNvmeTempFromSysfs(sys) == 53);
+  fs::remove_all(base);
+}
+
+// RSC-07 + ISM Q6: saturating atomic write-ledger with bounded flock, crash-orphan cleanup in dir_fd_,
+// and midnight rollover day-matching in both Charge() and AdmitWriteSpace().
+void Rsc07AtomicLedgerAndShutdownAndOrphan() {
+  const HangGuard guard(10);
+  // 1. Saturation near UINT64_MAX and overflow parsing via std::from_chars.
+  {
+    Logs logs;
+    auto options = Options("5", logs, "rsc07-sat");
+    options.today = [] { return std::string("2026-10-10"); };
+    options.write_per_day = kUnlimitedWriteBytes;
+    { Disk init(options); assert(init.Enabled()); }
+    { std::ofstream(options.root / "write-ledger") << "2026-10-10 " << (UINT64_MAX - 16) << "\n"; }
+    {
+      Disk disk(options);
+      assert(disk.DayWritten() == UINT64_MAX - 16);
+      Spill(disk, Make(Tokens(10), 4096, 1));
+      assert(disk.Drain(kDrainS) && disk.Stats().written == 1);
+      assert(disk.DayWritten() == UINT64_MAX);
+      std::string line;
+      std::ifstream in(options.root / "write-ledger");
+      std::getline(in, line);
+      assert(line == "2026-10-10 " + std::to_string(UINT64_MAX));
+    }
+    { std::ofstream(options.root / "write-ledger") << "2026-10-10 99999999999999999999999999999\n"; }
+    {
+      Disk disk(options);
+      assert(disk.DayWritten() == UINT64_MAX);
+    }
+  }
+
+  // 2. Bounded non-blocking flock wait, clean shutdown abort, and zero leftover temp files in root or dir_fd_.
+  {
+    Logs logs;
+    auto options = Options("6", logs, "rsc07-lock");
+    options.today = [] { return std::string("2026-10-10"); };
+    Disk disk(options);
+    {
+      StateFd held(::open((options.root / "write-ledger").c_str(), O_RDWR | O_CLOEXEC));
+      assert(held.Valid() && ::flock(held.Get(), LOCK_EX | LOCK_NB) == 0);
+      Spill(disk, Make(Tokens(10, 1), 4096, 1));
+      assert(disk.Drain(kDrainS) && disk.Stats().written == 1 && disk.DayWritten() > 0);
+    }
+    Spill(disk, Make(Tokens(10, 2), 4096, 2));
+    assert(disk.Drain(kDrainS) && disk.Stats().written == 2);
+    for (const auto& entry : fs::directory_iterator(options.root)) {
+      const std::string n = entry.path().filename().string();
+      assert(n == "write-ledger" || n == options.directory);
+    }
+    for (const auto& entry : fs::directory_iterator(disk.Directory())) {
+      assert(entry.path().filename().string().find(".tmp.") == std::string::npos);
+    }
+  }
+  {
+    Logs logs;
+    auto options = Options("7", logs, "rsc07-stop");
+    options.today = [] { return std::string("2026-10-10"); };
+    std::promise<void> started;
+    options.before_write = [&] { started.set_value(); };
+    auto disk = std::make_unique<Disk>(options);
+    StateFd held(::open((options.root / "write-ledger").c_str(), O_RDWR | O_CLOEXEC));
+    assert(held.Valid() && ::flock(held.Get(), LOCK_EX | LOCK_NB) == 0);
+    Spill(*disk, Make(Tokens(10, 3), 4096, 3));
+    started.get_future().wait();
+    disk.reset();  // sets stopping_ and aborts bounded flock retries promptly
+  }
+
+  // 3. Hostile Catch #1: write-ledger.state.tmp.* crash orphans inside dir_fd_ are removed by Rebuild and StateSiblings.
+  {
+    Logs logs;
+    const auto opt_a = Options("8", logs, "rsc07-orphan");
+    fs::path dir_a;
+    {
+      Disk a(opt_a);
+      dir_a = a.Directory();
+    }
+    assert(StateTierFileName(StateFolderKind::Slots, "write-ledger.state.tmp.99999.0"));
+    const fs::path orphan = dir_a / "write-ledger.state.tmp.99999.0";
+    { std::ofstream(orphan) << "2026-10-10 4096\n"; }
+    {
+      Disk a(opt_a);
+      assert(a.Enabled() && !fs::exists(orphan));
+    }
+    const fs::path orphan2 = dir_a / "write-ledger.state.tmp.99999.1";
+    { std::ofstream(orphan2) << "2026-10-10 4096\n"; }
+    auto opt_b = Options("9", logs, "rsc07-orphan");
+    opt_b.budget = 0;  // forces TrimOthers to remove unused dir_a
+    Disk b(opt_b);
+    assert(b.Enabled() && !fs::exists(dir_a));
+  }
+
+  // 4a. Hostile Catch #2 (ISM Q6): midnight rollover between LedgerUpdate and Charge() RollDay().
+  {
+    Logs logs;
+    std::atomic<bool> rolled{false};
+    auto options = Options("a", logs, "rsc07-q6-charge");
+    options.today = [&] { return rolled.load() ? std::string("2026-10-11") : std::string("2026-10-10"); };
+    options.after_ledger = [&] { rolled.store(true); };
+    Disk disk(options);
+    Spill(disk, Make(Tokens(10, 4), 4096, 4));
+    assert(disk.Drain(kDrainS) && disk.Stats().written == 1 && disk.Stats().written_bytes > 0);
+    assert(disk.DayWritten() == 0);
+  }
+
+  // 4b. Hostile Catch #2 (ISM Q6): midnight rollover between AdmitWriteSpace() LedgerUpdate(0) and RollDay().
+  {
+    Logs logs;
+    std::atomic<bool> in_writer{false};
+    std::atomic<int> writer_today_calls{0};
+    auto options = Options("b", logs, "rsc07-q6-admit");
+    options.write_per_day = 64 * 1024;
+    options.before_write = [&] { in_writer.store(true); };
+    options.today = [&] {
+      if (in_writer.load() && writer_today_calls.fetch_add(1) >= 1) return std::string("2026-10-11");
+      return std::string("2026-10-10");
+    };
+    Disk disk(options);
+    { std::ofstream(options.root / "write-ledger") << "2026-10-10 1000000000\n"; }
+    Spill(disk, Make(Tokens(10, 5), 4096, 5));
+    assert(disk.Drain(kDrainS));
+    assert(disk.Stats().written == 1 && disk.Stats().refused_daily == 0);
+    assert(disk.DayWritten() > 0 && disk.DayWritten() < 1000000000ULL);
+  }
+}
+
+// RSC-08: StateBytesIn::Remaining pre-bounds ReadRanges, ParseStateHeader layout, and ParseStateHeader blocks
+// before large vector allocations.
+void Rsc08StateFormatPreAllocationBounds() {
+  // 1. ReadRanges rejects count = 1<<20 on a 16-byte buffer before allocating 16 MiB.
+  {
+    StateBytesOut raw;
+    raw.U64(uint64_t(1) << 20);
+    raw.U64(0);
+    StateBytesIn in(raw.Bytes().data(), raw.Bytes().size());
+    bool caught = false;
+    allocations_failed = 0;
+    allocations_left = 2;
+    try {
+      (void)ReadRanges(in);
+    } catch (const std::runtime_error& e) {
+      caught = std::string(e.what()) == "state header ranges";
+    }
+    allocations_left = -1;
+    assert(caught && allocations_failed == 0);
+  }
+
+  auto make_wrapped = [](const std::vector<uint8_t>& index_bytes) {
+    const uint64_t index_used = kStateFixedHeader + index_bytes.size() + 8;
+    const uint64_t used = index_used + 8;
+    StateBytesOut out;
+    out.U64(kStateMagic);
+    out.U32(kStateVersion);
+    out.U32(0);
+    out.U64(kStateAlign);
+    out.U64(used);
+    out.U64(0);
+    out.U64(SnapshotChunkPool::kChunkBytes);
+    out.U64(index_used);
+    out.Raw(index_bytes.data(), index_bytes.size());
+    out.U64(StateChecksum(out.Bytes().data(), out.Bytes().size()));
+    out.Bytes().resize(kStateAlign, 0);
+    return out.Bytes();
+  };
+
+  // 2. ParseStateHeader rejects layers = 4096 before loop/reserve.
+  {
+    StateBytesOut idx;
+    idx.Str("id");
+    WritePolicy(idx, Policy());
+    idx.U8(0); idx.U8(0); idx.U8(0);
+    idx.U64(0);     // key len
+    idx.U64(4096);  // layers > Remaining() / 8
+    const auto hdr = make_wrapped(idx.Bytes());
+    bool caught = false;
+    try {
+      (void)ParseStateHeader(hdr.data(), hdr.size(), /*full=*/false);
+    } catch (const std::runtime_error& e) {
+      caught = std::string(e.what()) == "state header layout";
+    }
+    assert(caught);
+  }
+
+  // 3. ParseStateHeader rejects blocks = 65536 before resizing header.blocks.
+  {
+    StateBytesOut idx;
+    idx.Str("id");
+    WritePolicy(idx, Policy());
+    idx.U8(0); idx.U8(0); idx.U8(0);
+    idx.U64(0);      // key len
+    idx.U64(0);      // layers
+    idx.U64(0);      // kv len
+    idx.U64(0);      // block_rows
+    idx.U64(65536);  // blocks > Remaining() / (32 + 16)
+    const auto hdr = make_wrapped(idx.Bytes());
+    bool caught = false;
+    try {
+      (void)ParseStateHeader(hdr.data(), hdr.size(), /*full=*/false);
+    } catch (const std::runtime_error& e) {
+      caught = std::string(e.what()) == "state header blocks";
+    }
+    assert(caught);
+  }
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
@@ -2804,11 +3045,17 @@ int main(int argc, char** argv) {
     else if (name == "WriteLedgerIsARegularFile") WriteLedgerIsARegularFile();
     else if (name == "SpaceChecksSaturate") SpaceChecksSaturate();
     else if (name == "FailedReadsExpire") FailedReadsExpire();
+    else if (name == "Rsc06FileSha256AndSysfsBounded") Rsc06FileSha256AndSysfsBounded();
+    else if (name == "Rsc07AtomicLedgerAndShutdownAndOrphan") Rsc07AtomicLedgerAndShutdownAndOrphan();
+    else if (name == "Rsc08StateFormatPreAllocationBounds") Rsc08StateFormatPreAllocationBounds();
     else return 2;
     fs::remove_all(Root().parent_path());
     std::printf("%s passed\n", name.c_str());
     return 0;
   }
+  Rsc06FileSha256AndSysfsBounded();
+  Rsc07AtomicLedgerAndShutdownAndOrphan();
+  Rsc08StateFormatPreAllocationBounds();
   StageAcrossReplacement();
   InterruptedStateFiles();
   ScopedChmodRestoresOnAbort();

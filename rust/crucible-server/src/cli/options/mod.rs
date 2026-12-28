@@ -406,6 +406,9 @@ mod tests {
         for name in ["localhost", "127.0.0.1", "[::1]", "--host", "--api-key-file"] {
             assert!(default.contains(name), "{name}: {help}");
         }
+        assert!(!help.contains("CRUCIBLE_CONTAINER_OPEN_BIND"), "{help}");
+        assert!(help.contains("excluding 0.0.0.0 and ::"), "{help}");
+        assert!(help.ends_with("Default with --api-key-file is any Host."), "{help}");
     }
 
     #[test]

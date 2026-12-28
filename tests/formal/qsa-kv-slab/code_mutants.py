@@ -296,7 +296,7 @@ LIFECYCLE_MUTANTS = {
     # The prompts of the traces are short, so this change moves a cost by 6% or less there. The tests have long prompts.
     'qwen4-ckpt-ends-pass-branch': (
         'runtime/qwen4_kv_pool.h',
-        'if (earlier.continued != 1) break;',
+        'if (earlier.IsEnd()) break;',
         '',
     ),
     'retained-old-field-rule': (

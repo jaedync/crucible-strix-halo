@@ -343,7 +343,10 @@ class KvSegmentController {
   void DrainSpillCompletions() {
     if (spill_store_) {
       auto done = spill_store_->DrainCompleted();
-      if (!done.empty()) CompleteSpills(pool_, admission_, std::move(done), CheapClock());
+      if (!done.empty()) {
+        CompleteSpills(pool_, admission_, std::move(done), CheapClock(), &checkpoints_.InFlightUpgrades(),
+                       &checkpoints_.Upgraded(), &checkpoints_.Grid());
+      }
     }
     TryFinalizeRetiringSegment();
   }
@@ -551,7 +554,8 @@ class KvSegmentController {
   }
 
   auto SpillWriter(PoolClock clk) {
-    return KvSpillWriter{pool_, *spill_store_, clk, storage_, checkpoints_.Grid(), &checkpoints_.Upgraded()};
+    return KvSpillWriter{pool_, *spill_store_, clk, storage_, checkpoints_.Grid(), &checkpoints_.Upgraded(),
+                         &checkpoints_.InFlightUpgrades()};
   }
   // Queues the evicted pages for the disk, then drops their checkpoints from the host, also when a write fails.
   size_t WriteEvictedPages(PoolClock clk) {

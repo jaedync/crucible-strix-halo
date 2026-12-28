@@ -21,7 +21,10 @@ constexpr int kQwen4AutoRowsPerDecoder = 4;
 
 // Effective row cap for a packed verify pass of `decoders` active streams.
 // Automatic mode (wide_from > 0, CRUCIBLE_PACKED_ROWS unset):
-//   - decoders < wide_from (1..3): kMaxRows (8)
+//   - decoders == 1: kMaxRows (8)
+//   - decoders == 2..3:
+//       * Qwen4: kMaxRows (8) at C=2, 24 at C=3 when pass_rows > kMaxRows
+//       * Flash-Next: pass_rows (16) at C=2..3 when pass_rows > kMaxRows
 //   - decoders >= wide_from (4..16):
 //       * Qwen4: min(kPackedRows, max(pass_rows, decoders * 4)) when pass_rows > kMaxRows
 //         (16 at C=4, 20 at C=5, 24 at C=6, 28 at C=7, 32 at C=8..16); else kMaxRows / pure AR
@@ -30,12 +33,14 @@ constexpr int kQwen4AutoRowsPerDecoder = 4;
 inline constexpr int PackedPassRowCap(int pass_rows, int wide_from, int decoders) {
   if (wide_from <= 0) return pass_rows;
 #ifdef QWEN4_MODEL_TARGET
+  if (decoders == 3 && pass_rows > kMaxRows) return 24;
   if (decoders >= wide_from && pass_rows > kMaxRows) {
     const int scaled = decoders * kQwen4AutoRowsPerDecoder;
     const int wanted = scaled > pass_rows ? scaled : pass_rows;
     return wanted > kPackedRows ? kPackedRows : wanted;
   }
 #else
+  if ((decoders == 2 || decoders == 3) && pass_rows > kMaxRows) return pass_rows;
   if (decoders == kArDecoders && decoders >= wide_from)
     return pass_rows > kMaxRows ? kPackedRows : pass_rows;
 #endif
@@ -43,17 +48,18 @@ inline constexpr int PackedPassRowCap(int pass_rows, int wide_from, int decoders
   return decoders < wide_from ? kMaxRows : pass_rows;
 }
 
-// rows: the row cap of a pass. wide_from: 0 for a fixed cap; else passes with fewer decoders use kMaxRows.
+// rows: the row cap of a pass. wide_from: 0 for a fixed cap; else automatic mode (8 at C=1, 16 at C=2..3 on
+// Flash-Next, 8 at C=2 and 24 at C=3 on Qwen4, scaling from wide_from).
 struct PackedRowsSetting {
   int rows = kMaxRows, wide_from = 0;
   bool operator==(const PackedRowsSetting&) const = default;
 };
 
-// Unset or empty: automatic (8 below kWideDecoders, scaling up to kPackedRows from kWideDecoders on
-// Qwen4 or 16/32 on Flash-Next; BatchSession::SetPassRows falls back to kMaxRows where wide passes
-// cannot run). Otherwise a plain decimal from kMaxRows to kPackedRows (8..32): a fixed cap, which
-// needs an engine that runs it (Engine::MaxPassRows). The rows change only how many drafts each
-// request proposes, never a request's output.
+// Unset or empty: automatic (8 at C=1; 16 at C=2..7 and 32 at C=8 on Flash-Next; 8 at C=2, 24 at C=3, and
+// linear decoders * 4 clamped to 16..32 from C=4 on Qwen4; BatchSession::SetPassRows falls back to kMaxRows
+// where wide passes cannot run). Otherwise a plain decimal from kMaxRows to kPackedRows (8..32): a fixed cap,
+// which needs an engine that runs it (Engine::MaxPassRows). The rows change only how many drafts each request
+// proposes, never a request's output.
 inline PackedRowsSetting PackedRowsOption(const char* value) {
   if (!value || !*value) return {kDefaultPackedRows, kWideDecoders};
   const std::string text(value);

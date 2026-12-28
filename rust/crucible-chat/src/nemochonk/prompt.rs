@@ -164,8 +164,17 @@ pub fn prompt(
     prompt_with_replies(messages, tools, effort, preserve_thinking, None)
 }
 
+/// Append an empty `[THINK][/THINK]` close pair after `[/INST]` (4) or `[/TOOL_RESULTS]` (8)
+/// so a generation prompt with thinking disabled answers directly.
+pub fn append_empty_think(segments: &mut Vec<Segment>) {
+    if matches!(segments.last(), Some(Control(4 | 8))) {
+        segments.extend([Control(THINK), Control(END_THINK)]);
+    }
+}
+
 /// Insert the definitions and settings only at the first user turn. The model generates its own
-/// optional [THINK] token. No assistant prefix follows [/INST] or [/TOOL_RESULTS].
+/// optional [THINK] token. Generation with thinking disabled appends `[THINK][/THINK]` after
+/// `[/INST]` (4) or `[/TOOL_RESULTS]` (8) via [`append_empty_think`].
 /// `replies` gives the call controls of the earlier replies.
 pub fn prompt_with_replies(
     messages: &[Value],

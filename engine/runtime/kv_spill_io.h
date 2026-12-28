@@ -3,6 +3,7 @@
 // runtime-identity scoping, and SHA-256 verification.
 #pragma once
 
+#include "../switches.h"
 #include "batch_admission.h"
 #include "kv_page_pool.h"
 #include "kv_spill_storage.h"
@@ -14,6 +15,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -109,11 +112,40 @@ inline bool GpuMemHasRoomForSegment(const HostPressureSample& ps, uint64_t pool_
   if (ps.gpu_stale) return false;
   if (!ps.gpu.has_value()) return true;
   const GpuMemCounters& g = *ps.gpu;
-  const uint64_t capacity = g.gtt_total + g.vram_total;
-  uint64_t used = g.gtt_used + g.vram_used;
+  const uint64_t capacity = KvSaturatingAdd(g.gtt_total, g.vram_total);
+  uint64_t used = KvSaturatingAdd(g.gtt_used, g.vram_used);
   // Growth since the reading counts; a shrink earns no credit until the next reading shows it.
-  if (pool_bytes_now > g.pool_bytes_at_sample) used += pool_bytes_now - g.pool_bytes_at_sample;
+  if (pool_bytes_now > g.pool_bytes_at_sample) {
+    used = KvSaturatingAdd(used, pool_bytes_now - g.pool_bytes_at_sample);
+  }
   return used < capacity && capacity - used >= reserve_bytes && capacity - used - reserve_bytes >= seg_bytes;
+}
+
+// Non-blocking bounded read for /proc and /sys pseudo-files (allows sysfs symlinks, rejects FIFOs/dirs).
+inline std::optional<std::string> ReadBoundedPseudoFile(const std::filesystem::path& path,
+                                                        size_t max_bytes = 4096) noexcept {
+  try {
+    const StateFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!fd.Valid()) return std::nullopt;
+    struct stat st{};
+    if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
+    std::string out;
+    out.reserve(std::min<size_t>(max_bytes, 256));
+    std::array<char, 512> buf{};
+    while (out.size() < max_bytes) {
+      const size_t want = std::min(buf.size(), max_bytes - out.size());
+      const ssize_t n = ::read(fd.Get(), buf.data(), want);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        return std::nullopt;
+      }
+      if (n == 0) break;
+      out.append(buf.data(), static_cast<size_t>(n));
+    }
+    return out;
+  } catch (...) {
+    return std::nullopt;
+  }
 }
 
 // Reads live host available memory (MemAvailable - CmaFree from /proc/meminfo) and optional
@@ -256,13 +288,9 @@ class HostPressureReader {
       s.host_available_bytes = *avail;
       s.valid = true;
     }
-    std::ifstream psi("/proc/pressure/memory");
-    if (psi) {
-      std::ostringstream ss;
-      ss << psi.rdbuf();
-      const std::string text = ss.str();
-      s.psi_some_avg10 = crucible::ParsePsiSomeAvg10(text);
-      s.psi_full_avg10 = crucible::ParsePsiFullAvg10(text);
+    if (const auto text = ReadBoundedPseudoFile("/proc/pressure/memory", 4096); text.has_value()) {
+      s.psi_some_avg10 = crucible::ParsePsiSomeAvg10(*text);
+      s.psi_full_avg10 = crucible::ParsePsiFullAvg10(*text);
     }
     return s;
   }
@@ -299,9 +327,16 @@ class HostPressureReader {
   }
 
   static std::optional<uint64_t> ReadCounter(const std::filesystem::path& p) {
-    std::ifstream f(p);
+    const auto raw = ReadBoundedPseudoFile(p, 4096);
+    if (!raw) return std::nullopt;
+    size_t i = 0;
+    while (i < raw->size() && ((*raw)[i] == ' ' || (*raw)[i] == '\t' || (*raw)[i] == '\n' || (*raw)[i] == '\r')) ++i;
+    size_t j = i;
+    while (j < raw->size() && (*raw)[j] >= '0' && (*raw)[j] <= '9') ++j;
+    if (j == i) return std::nullopt;
     uint64_t v = 0;
-    if (!(f >> v)) return std::nullopt;
+    const auto [ptr, ec] = std::from_chars(raw->data() + i, raw->data() + j, v);
+    if (ec != std::errc{} || ptr != raw->data() + j) return std::nullopt;
     return v;
   }
 
@@ -630,11 +665,10 @@ class NvmeThermalReader {
   }
 
   static std::optional<std::string> ReadSmallFile(const std::filesystem::path& p) {
-    std::ifstream f(p);
-    if (!f) return std::nullopt;
-    std::string line;
-    std::getline(f, line);
-    return Trim(std::move(line));
+    const auto raw = ReadBoundedPseudoFile(p, 4096);
+    if (!raw) return std::nullopt;
+    const size_t nl = raw->find('\n');
+    return Trim(nl == std::string::npos ? *raw : raw->substr(0, nl));
   }
 
   std::mutex probe_mu_;  // guards target_, hwmon_root_, layout_, resolved_at_
@@ -678,6 +712,7 @@ struct SpillStoreConfig {
   // Families with encoder-only checkpoints report decoder validity from the last four payload bytes.
   bool (*checkpoint_decoder_valid)(std::span<const uint8_t> trailer) = nullptr;
   std::function<void(const std::string&)> log;  // default stderr
+  std::function<void()> after_root_check;       // tests: runs after first CheckStateRoot, before open
 };
 
 struct CompletedSpill {
@@ -698,9 +733,25 @@ class KvPageSpillStore {
     if (cfg_.state_dir.empty()) throw std::invalid_argument("KvPageSpillStore state_dir is empty");
     if (cfg_.page_payload_bytes == 0) throw std::invalid_argument("KvPageSpillStore page_payload_bytes is zero");
     if (!cfg_.log) cfg_.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
-    const std::filesystem::path base = std::filesystem::path(cfg_.state_dir);
-    auto opened = OpenPrivateDirectory(base, PrivateDirRule::Process(), /*make=*/true);
+    const char* home = crucible::SwitchText("HOME");
+    const auto verdict = CheckStateRoot(std::filesystem::path(cfg_.state_dir), home, ::geteuid(), ::getegid());
+    if (!verdict.Accepted()) {
+      throw std::runtime_error("KvPageSpillStore: the state directory is not accepted: " + verdict.message);
+    }
+    if (cfg_.after_root_check) cfg_.after_root_check();
+    auto opened = OpenPrivateDirectory(verdict.path, PrivateDirRule::Process(), /*make=*/true);
     if (!opened.Ok()) throw std::runtime_error("KvPageSpillStore: " + opened.message);
+    const auto again = CheckStateRoot(verdict.path, home, ::geteuid(), ::getegid());
+    if (!again.Accepted() || again.path != verdict.path) {
+      throw std::runtime_error("KvPageSpillStore: the state directory is not accepted: " +
+                               (again.Accepted() ? verdict.path.string() + " changed while opening" : again.message));
+    }
+    struct stat fd_st{}, path_st{};
+    if (::fstat(opened.fd.Get(), &fd_st) != 0 || ::lstat(again.path.c_str(), &path_st) != 0 ||
+        fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino) {
+      throw std::runtime_error("KvPageSpillStore: the state directory changed while opening");
+    }
+    cfg_.state_dir = again.path.string();
     const std::string own = std::string(kKvPagesFolder) + "/" + IdentityDirName(cfg_.runtime_identity);
     siblings_.emplace(std::move(opened.fd), own, cfg_.log, cfg_.sibling_scan_seconds);
     auto hold = siblings_->Hold(cfg_.max_disk_bytes);
@@ -1053,23 +1104,20 @@ class KvPageSpillStore {
         continue;
       }
       if (!name.ends_with(".kvp") && !name.ends_with(".gdp")) continue;
+      const StateFd fd(::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+      if (!fd.Valid()) continue;
       struct stat st{};
-      if (::fstatat(dir_fd_.Get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
-          !S_ISREG(st.st_mode) || st.st_uid != my_uid) {
+      if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != my_uid) {
         continue;
       }
       const uint64_t bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
       bool is_protected = false, mtp_valid = false, decoder_valid = false;
-      const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-      if (fd >= 0) {
-        std::array<uint8_t, 16> prefix{};
-        if (ReadAll(fd, prefix.data(), prefix.size())) {
-          const uint32_t flags = GetU32(prefix.data() + 12);
-          is_protected = (flags & kFlagProtected) != 0;
-          mtp_valid = (flags & kFlagMtpValid) != 0;
-          decoder_valid = name.ends_with(".gdp") && DecoderValidOnDisk(fd, bytes, flags);
-        }
-        ::close(fd);
+      std::array<uint8_t, 16> prefix{};
+      if (ReadAll(fd.Get(), prefix.data(), prefix.size())) {
+        const uint32_t flags = GetU32(prefix.data() + 12);
+        is_protected = (flags & kFlagProtected) != 0;
+        mtp_valid = (flags & kFlagMtpValid) != 0;
+        decoder_valid = name.ends_with(".gdp") && DecoderValidOnDisk(fd.Get(), bytes, flags);
       }
       if (is_protected) {
         protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, decoder_valid, ++generations_});
@@ -1257,7 +1305,7 @@ class KvPageSpillStore {
 
   FileState ReadVerifiedFile(const std::string& name, const char magic[8], const PageKey& expected_key,
                         size_t expected_payload_bytes, std::vector<uint8_t>& buf) {
-    const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     // ELOOP: a link has the name.
     if (fd < 0) return errno == ENOENT || errno == ELOOP ? FileState::GoneOrWrong : FileState::Unread;
     StateFd owned(fd);

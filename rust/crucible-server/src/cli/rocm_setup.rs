@@ -4,15 +4,14 @@
 //! `flate2` `miniz_oxide`), embedding `tools/crucible_cli/runtime-pin.json` so `crucible setup` works with zero
 //! Python and zero repo checkout (including immutable-`/usr` systems like Bazzite via `~/.local/share/crucible`).
 use super::http_fetch::{self, build_agent, hex_digest, stream_to_writer};
+use super::stage_swap;
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use flate2::read::DeflateDecoder;
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const EMBEDDED_RUNTIME_PIN_JSON: &str = include_str!("../../../../tools/crucible_cli/runtime-pin.json");
@@ -157,19 +156,50 @@ pub fn default_user_runtime_dir() -> Option<PathBuf> {
     None
 }
 
-/// Candidate private ROCm runtime `lib/` directories in priority order:
-/// 1. `<repo_root>/.crucible/rocm-runtime/lib`
-/// 2. `<exe_dir>/../share/crucible/rocm-runtime/lib`
-/// 3. `$XDG_DATA_HOME/crucible/rocm-runtime/lib` (or `~/.local/share/crucible/rocm-runtime/lib`) when absolute
-pub fn private_runtime_lib_candidates(repo_root: &Path, exe_path: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = vec![repo_root.join(".crucible").join(PRIVATE_DIR_NAME).join("lib")];
-    if let Some(parent) = exe_path.and_then(Path::parent).and_then(Path::parent) {
-        dirs.push(parent.join("share/crucible").join(PRIVATE_DIR_NAME).join("lib"));
+fn private_runtime_base_candidates_with_user(
+    repo_root: &Path,
+    exe_path: Option<&Path>,
+    dest_override: Option<&Path>,
+    user_dir: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+    if let Some(dest) = dest_override {
+        push_unique(dest.to_path_buf());
     }
-    if let Some(user_dir) = default_user_runtime_dir() {
-        dirs.push(user_dir.join("lib"));
+    push_unique(repo_root.join(".crucible").join(PRIVATE_DIR_NAME));
+    if let Some(parent) = exe_path.and_then(Path::parent).and_then(Path::parent) {
+        push_unique(parent.join("share/crucible").join(PRIVATE_DIR_NAME));
+    }
+    if let Some(user_dir) = user_dir {
+        push_unique(user_dir);
     }
     dirs
+}
+
+/// Candidate private ROCm runtime base directories in unified priority order for both `setup` and `serve`:
+/// 1. explicit `dest_override` (e.g. `crucible setup --dest DIR`), if provided
+/// 2. `<repo_root>/.crucible/rocm-runtime`
+/// 3. `<exe_dir>/../share/crucible/rocm-runtime`
+/// 4. `$XDG_DATA_HOME/crucible/rocm-runtime` (or `~/.local/share/crucible/rocm-runtime`) when absolute
+pub fn private_runtime_base_candidates(
+    repo_root: &Path,
+    exe_path: Option<&Path>,
+    dest_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    private_runtime_base_candidates_with_user(repo_root, exe_path, dest_override, default_user_runtime_dir())
+}
+
+/// Candidate private ROCm runtime `lib/` directories in priority order (shared with [`private_runtime_base_candidates`]).
+pub fn private_runtime_lib_candidates(repo_root: &Path, exe_path: Option<&Path>) -> Vec<PathBuf> {
+    private_runtime_base_candidates(repo_root, exe_path, None)
+        .into_iter()
+        .map(|base| base.join("lib"))
+        .collect()
 }
 
 /// True when `dir` holds a usable `libamdhip64.so.<major>[.<minor>...]` with `major >= SONAME_MIN`.
@@ -458,14 +488,6 @@ fn runtime_meta_json(pin: &RuntimePin, file_count: usize) -> String {
     pyjson::dumps_with(&Value::Dict(dict), &DumpOptions::python(true)).expect("runtime.json metadata is JSON-safe")
 }
 
-fn random_hex_suffix() -> Result<String, String> {
-    let mut raw = [0u8; 8];
-    SystemRandom::new()
-        .fill(&mut raw)
-        .map_err(|_| "cannot read random bytes from the system".to_string())?;
-    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 fn check_not_symlink_dir(path: &Path, label: &str) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -499,42 +521,18 @@ fn check_trusted_dest_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct DirLockGuard(File);
+struct DirLockGuard {
+    _lock: stage_swap::FlockFile,
+}
 
 impl DirLockGuard {
     fn acquire(parent: &Path, name: &str) -> Result<Self, String> {
-        let lock_path = parent.join(format!(".{name}.lock"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| format!("cannot open lock file {}: {e}", lock_path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("cannot stat lock file {}: {e}", lock_path.display()))?;
-        // SAFETY: geteuid has no preconditions.
-        let my_uid = unsafe { libc::geteuid() };
-        if !meta.file_type().is_file() || meta.uid() != my_uid {
-            return Err(format!("refusing untrusted lock file {}", lock_path.display()));
-        }
-        // SAFETY: flock operates on an open regular file descriptor owned by `file`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(format!("another runtime install is already running in {}", parent.display()));
-        }
-        Ok(Self(file))
-    }
-}
-
-impl Drop for DirLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: unlocks the open file description owned by `self.0` before closing it.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        stage_swap::FlockFile::acquire(
+            &parent.join(format!(".{name}.lock")),
+            "lock file",
+            &format!("another runtime install is already running in {}", parent.display()),
+        )
+        .map(|_lock| Self { _lock })
     }
 }
 
@@ -560,7 +558,7 @@ fn fetch_member(
     m: &PinMember,
     allow_insecure_local: bool,
 ) -> Result<(), String> {
-    let part = stage.join(format!(".part.{}", random_hex_suffix()?));
+    let part = stage.join(format!(".part.{}", stage_swap::random_hex_suffix()?));
     let dest = stage.join(&m.to);
     ensure_staged_parent_dirs(stage, &m.to)?;
     let end = m.offset.checked_add(m.csize).and_then(|v| v.checked_sub(1)).ok_or("offset overflow")?;
@@ -686,6 +684,13 @@ pub fn install_pinned_runtime(
 
     let _lock = DirLockGuard::acquire(parent, name)?;
     check_trusted_dest_dir(dest_base)?;
+    stage_swap::recover_or_clean_dir(
+        parent,
+        dest_base,
+        &format!("{name}.old."),
+        &format!("{name}.new."),
+        |cand| installed_ok(cand, pin),
+    )?;
     if installed_ok(dest_base, pin) {
         return Ok(format!("already installed (ROCm {} in {})", pin.rocm, dest_base.display()));
     }
@@ -701,8 +706,8 @@ pub fn install_pinned_runtime(
         }
     }
 
-    let stage = parent.join(format!("{name}.new.{}", random_hex_suffix()?));
-    let old = parent.join(format!("{name}.old.{}", random_hex_suffix()?));
+    let stage = parent.join(format!("{name}.new.{}", stage_swap::random_hex_suffix()?));
+    let old = parent.join(format!("{name}.old.{}", stage_swap::random_hex_suffix()?));
     DirBuilder::new()
         .mode(0o700)
         .create(&stage)
@@ -718,16 +723,7 @@ pub fn install_pinned_runtime(
         let meta = runtime_meta_json(pin, members.len());
         write_staged_runtime_meta(&stage, &meta)?;
         check_trusted_dest_dir(dest_base)?;
-        if fs::symlink_metadata(dest_base).is_ok() {
-            fs::rename(dest_base, &old).map_err(|e| format!("backup {} failed: {e}", dest_base.display()))?;
-        }
-        if let Err(e) = fs::rename(&stage, dest_base) {
-            if fs::symlink_metadata(&old).is_ok() {
-                let _ = fs::rename(&old, dest_base);
-            }
-            return Err(format!("activate {} failed: {e}", dest_base.display()));
-        }
-        let _ = fs::remove_dir_all(&old);
+        stage_swap::activate_dir_atomic(&stage, dest_base, &old)?;
         Ok(())
     })();
     if res.is_err() {
@@ -1138,6 +1134,123 @@ mod tests {
         assert!(!trusted_runtime_meta(2000, 2000, 0o755, 1000, 1000));
         assert!(!trusted_runtime_meta(1000, 1000, 0o777, 1000, 1000));
         assert!(!trusted_runtime_meta(1000, 2000, 0o775, 1000, 1000));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ism1_q2_recover_missing_dest_from_old_or_new_without_network() {
+        let base = std::env::temp_dir().join(format!("crucible-rocm-ism1-q2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let payload = b"ROCM_RECOVERY_PAYLOAD";
+        let pin = RuntimePin {
+            rocm: "10.2".into(),
+            hip: "7.17.26434".into(),
+            url: "https://127.0.0.1:1/unreachable.whl".into(),
+            download_bytes: payload.len() as u64,
+            disk_bytes: payload.len() as u64,
+            members: vec![PinMember {
+                to: "lib/libamdhip64.so.7.17.26434".into(),
+                offset: 0,
+                csize: payload.len() as u64,
+                size: payload.len() as u64,
+                method: 0,
+                sha256: hex_digest(&Sha256::digest(payload)),
+            }],
+            licenses: vec![],
+        };
+        let meta = runtime_meta_json(&pin, 1);
+
+        // 1. Missing dest + valid .old.<hex> + corrupt .new.<hex> -> recovers .old without network and prunes .new.
+        let p1 = base.join("case-old");
+        let old_dir = p1.join("rocm-runtime.old.aabbccdd");
+        let bad_new = p1.join("rocm-runtime.new.11223344");
+        fs::create_dir_all(old_dir.join("lib")).unwrap();
+        fs::write(old_dir.join("runtime.json"), &meta).unwrap();
+        fs::write(old_dir.join("lib/libamdhip64.so.7.17.26434"), payload).unwrap();
+        fs::create_dir_all(&bad_new).unwrap();
+        fs::write(bad_new.join("partial"), b"corrupt").unwrap();
+        let dest1 = p1.join("rocm-runtime");
+        let msg1 = install_pinned_runtime(&dest1, &pin, None, false, &mut |_| {})
+            .expect("must recover valid .old without network");
+        assert!(msg1.contains("already installed"), "msg1={msg1}");
+        assert!(installed_ok(&dest1, &pin));
+        assert!(!old_dir.exists());
+        assert!(!bad_new.exists(), "stale invalid .new dir must be pruned");
+
+        // 2. Missing dest + valid .new.<hex> + symlink .old.<hex> -> recovers .new and leaves symlink target untouched.
+        let p2 = base.join("case-new");
+        let new_dir = p2.join("rocm-runtime.new.55667788");
+        let victim = base.join("victim-dir");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep"), b"keep").unwrap();
+        fs::create_dir_all(new_dir.join("lib")).unwrap();
+        fs::write(new_dir.join("runtime.json"), &meta).unwrap();
+        fs::write(new_dir.join("lib/libamdhip64.so.7.17.26434"), payload).unwrap();
+        std::os::unix::fs::symlink(&victim, p2.join("rocm-runtime.old.deadbeef")).unwrap();
+        let dest2 = p2.join("rocm-runtime");
+        let msg2 = install_pinned_runtime(&dest2, &pin, None, false, &mut |_| {})
+            .expect("must recover valid .new without network");
+        assert!(msg2.contains("already installed"), "msg2={msg2}");
+        assert!(installed_ok(&dest2, &pin));
+        assert!(victim.join("keep").exists(), "symlink target must never be deleted");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ism1_q9_unified_private_runtime_order_matches_setup_and_serve() {
+        let base = std::env::temp_dir().join(format!("crucible-rocm-ism1-q9-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo_root = base.join("repo");
+        let exe_path = base.join("prefix/bin/crucible");
+        let user_dir = base.join("user/rocm-runtime");
+        let override_dir = base.join("custom/rocm-runtime");
+
+        let bases = private_runtime_base_candidates_with_user(&repo_root, Some(&exe_path), None, Some(user_dir.clone()));
+        assert_eq!(
+            bases,
+            vec![
+                repo_root.join(".crucible/rocm-runtime"),
+                base.join("prefix/share/crucible/rocm-runtime"),
+                user_dir.clone(),
+            ]
+        );
+        // Without override, setup base candidates and serve lib candidates match 1:1.
+        let prod_bases = private_runtime_base_candidates(&repo_root, Some(&exe_path), None);
+        let prod_libs = private_runtime_lib_candidates(&repo_root, Some(&exe_path));
+        assert_eq!(prod_bases.iter().map(|b| b.join("lib")).collect::<Vec<_>>(), prod_libs);
+
+        // Explicit --dest override goes first and deduplicates.
+        let with_override = private_runtime_base_candidates_with_user(
+            &repo_root,
+            Some(&exe_path),
+            Some(&override_dir),
+            Some(user_dir.clone()),
+        );
+        assert_eq!(with_override[0], override_dir);
+        let dedup = private_runtime_base_candidates_with_user(
+            &repo_root,
+            Some(&exe_path),
+            Some(&user_dir),
+            Some(user_dir.clone()),
+        );
+        assert_eq!(dedup.iter().filter(|p| **p == user_dir).count(), 1);
+
+        // With two live runtimes (repo vs user), detect_rocm (setup) and private_runtime_reexec_ld_path (serve) pick identical lib.
+        for rt_base in [&bases[0], &bases[2]] {
+            fs::create_dir_all(rt_base.join("lib")).unwrap();
+            fs::write(rt_base.join("lib/libamdhip64.so.7.17.26434"), b"hip").unwrap();
+        }
+        let system = base.join("no-system-rocm");
+        let setup_rt = detect_rocm(&system, None, &bases);
+        let serve_libs: Vec<PathBuf> = bases.iter().map(|b| b.join("lib")).collect();
+        let serve_ld =
+            super::super::plugin_link::private_runtime_reexec_ld_path_with_candidates(None, &serve_libs, &system);
+        assert_eq!(setup_rt.root.as_ref(), Some(&bases[0]));
+        assert_eq!(serve_ld, setup_rt.lib.map(PathBuf::into_os_string));
 
         let _ = fs::remove_dir_all(&base);
     }

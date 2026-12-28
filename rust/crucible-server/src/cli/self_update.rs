@@ -2,11 +2,11 @@
 //! flat USTAR/gzip `manifest.json` verification, pre/post self-test, `.prev` backup, and automatic rollback.
 use super::hf_hub::{self, DownloadProgress};
 use super::http_fetch::{build_agent, build_metadata_agent, get_bytes, hex_digest, stream_to_writer_with, TransferHooks};
+use super::stage_swap;
 use super::update_check::{self, is_valid_release_tag, SemVer, DEFAULT_RELEASES_API_URL};
 use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::{Dict, Value};
 use flate2::bufread::GzDecoder;
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -476,14 +476,6 @@ impl UpdateConfig {
     }
 }
 
-fn random_hex_suffix() -> Result<String, String> {
-    let mut raw = [0u8; 8];
-    SystemRandom::new()
-        .fill(&mut raw)
-        .map_err(|_| "cannot read random bytes from the system".to_string())?;
-    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     // On Linux, executing a freshly written binary can transiently return ETXTBSY if a sibling thread
     // forked while the writable descriptor was open. Retry briefly only on ETXTBSY.
@@ -641,7 +633,7 @@ fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
     let tmp = parent.join(format!(
         ".{}.tmp.{}",
         dst.file_name().and_then(|s| s.to_str()).unwrap_or("crucible"),
-        random_hex_suffix()?
+        stage_swap::random_hex_suffix()?
     ));
     let mut reader = OpenOptions::new()
         .read(true)
@@ -707,7 +699,7 @@ fn rollback_files(backups: &[(PathBuf, PathBuf, u32)], created: &[PathBuf], log:
 }
 
 fn create_update_stage_dir(bin_dir: &Path) -> Result<PathBuf, String> {
-    let stage_dir = bin_dir.join(format!(".crucible-update-{}.tmp", random_hex_suffix()?));
+    let stage_dir = bin_dir.join(format!(".crucible-update-{}.tmp", stage_swap::random_hex_suffix()?));
     DirBuilder::new()
         .mode(0o700)
         .create(&stage_dir)
@@ -718,6 +710,164 @@ fn create_update_stage_dir(bin_dir: &Path) -> Result<PathBuf, String> {
 fn say_line<W: Write>(writer: &mut W, line: &str) {
     let _ = writeln!(writer, "{line}");
     let _ = writer.flush();
+}
+
+fn read_release_record_tag(path: &Path) -> Result<Option<String>, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?;
+    if !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_BYTES {
+        return Err(format!("invalid release record {}", path.display()));
+    }
+    let mut text = String::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    if text.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!("release record {} exceeds limit", path.display()));
+    }
+    let doc = pyjson::loads(&text).map_err(|e| format!("parse {} failed: {e}", path.display()))?;
+    Ok(doc.get("tag").and_then(Value::as_str).map(str::to_string))
+}
+
+fn mismatched_release_tag(release_record: Option<&Path>, installed_tag: &str) -> Option<String> {
+    let path = release_record?;
+    match read_release_record_tag(path) {
+        Ok(Some(tag)) if tag == installed_tag => None,
+        Ok(Some(tag)) => Some(tag),
+        Ok(None) | Err(_) => Some("unknown".to_string()),
+    }
+}
+
+fn repair_tag_for_mismatch(installed_tag: &str, installed_ver: Option<SemVer>, rec_tag: &str, latest_tag: &str) -> String {
+    if is_valid_release_tag(rec_tag) && SemVer::parse(rec_tag) > installed_ver {
+        return rec_tag.to_string();
+    }
+    if is_valid_release_tag(installed_tag) {
+        return installed_tag.to_string();
+    }
+    latest_tag.to_string()
+}
+
+fn resolve_target_tag<W: Write>(
+    cfg: &UpdateConfig,
+    installed_ver: Option<SemVer>,
+    installed_tag: &str,
+    release_record: Option<&Path>,
+    writer: &mut W,
+) -> Result<String, i32> {
+    if let Some(tag) = &cfg.target_tag {
+        return Ok(tag.clone());
+    }
+    let info = match update_check::fetch_latest_release(
+        &cfg.api_url,
+        Duration::from_secs(10),
+        cfg.allow_insecure_local,
+    ) {
+        Ok(info) => info,
+        Err(err) => {
+            say_line(writer, &format!("crucible update: {err}"));
+            return Err(EXIT_FAILED);
+        }
+    };
+    if installed_ver.is_some_and(|cur| info.version <= cur) {
+        if let Some(rec_tag) = mismatched_release_tag(release_record, installed_tag) {
+            let repair = repair_tag_for_mismatch(installed_tag, installed_ver, &rec_tag, &info.tag);
+            let safe_rec = hf_hub::sanitize_terminal_str(&rec_tag);
+            say_line(
+                writer,
+                &format!(
+                    "crucible update: binary is {installed_tag} but release.json records {safe_rec} (partial update). Run 'crucible update --tag {repair} --yes' to repair."
+                ),
+            );
+            return Err(EXIT_FAILED);
+        }
+        say_line(writer, &format!("Crucible is up to date ({installed_tag})."));
+        return Err(EXIT_OK);
+    }
+    Ok(info.tag)
+}
+
+fn acquire_update_lock<W: Write>(bin_dir: &Path, writer: &mut W) -> Result<FlockGuard, i32> {
+    // Acquire non-blocking lock on a persistent file (never unlinked while locked, avoids flock unlink races).
+    let lock_path = bin_dir.join(".crucible-update.lock");
+    let lock_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            say_line(writer, &format!("crucible update: cannot open lock file in {}: {e}", bin_dir.display()));
+            return Err(EXIT_FAILED);
+        }
+    };
+    let Some(lock_guard) = FlockGuard::try_lock_exclusive(lock_file) else {
+        say_line(writer, "crucible update: another update is already running. Nothing was changed.");
+        return Err(EXIT_FAILED);
+    };
+    stage_swap::cleanup_stale_dirs(bin_dir, ".crucible-update-", ".tmp");
+    Ok(lock_guard)
+}
+
+fn run_check_only<W: Write>(
+    cfg: &UpdateConfig,
+    installed_ver: Option<SemVer>,
+    installed_tag: &str,
+    writer: &mut W,
+) -> i32 {
+    if cfg.target_tag.is_some() {
+        say_line(writer, "crucible update: --tag cannot be combined with --check");
+        return EXIT_USAGE;
+    }
+    let latest = match update_check::fetch_latest_release(
+        &cfg.api_url,
+        Duration::from_secs(10),
+        cfg.allow_insecure_local,
+    ) {
+        Ok(info) => info,
+        Err(err) => {
+            say_line(writer, &format!("crucible update: {err}"));
+            return EXIT_FAILED;
+        }
+    };
+    let mismatch = match detect_install_layout(&cfg.exe_path) {
+        Ok(InstallLayout::Bundle { release_record, .. }) => {
+            mismatched_release_tag(release_record.as_deref(), installed_tag)
+        }
+        _ => None,
+    };
+    let status = if mismatch.is_some() {
+        "partial update; repair needed"
+    } else {
+        match installed_ver {
+            Some(cur) if latest.version > cur => "update available",
+            Some(_) => "up to date",
+            None => "unknown installed version",
+        }
+    };
+    say_line(writer, &format!("Installed: {installed_tag}"));
+    say_line(writer, &format!("Latest:    {} ({status})", latest.tag));
+    say_line(writer, &format!("Release:   {}", latest.html_url));
+    if let Some(rec_tag) = mismatch {
+        let repair = repair_tag_for_mismatch(installed_tag, installed_ver, &rec_tag, &latest.tag);
+        let safe_rec = hf_hub::sanitize_terminal_str(&rec_tag);
+        say_line(
+            writer,
+            &format!(
+                "Warning:   release.json records {safe_rec} (binary is {installed_tag}). Run 'crucible update --tag {repair} --yes' to repair."
+            ),
+        );
+        return EXIT_FAILED;
+    }
+    EXIT_OK
 }
 
 /// Execute `crucible update` with injectable reader/writer for tests.
@@ -740,30 +890,7 @@ pub fn execute_update<R: BufRead, W: Write>(
     }
 
     if cfg.check_only {
-        if cfg.target_tag.is_some() {
-            say_line(writer, "crucible update: --tag cannot be combined with --check");
-            return EXIT_USAGE;
-        }
-        let latest = match update_check::fetch_latest_release(
-            &cfg.api_url,
-            Duration::from_secs(10),
-            cfg.allow_insecure_local,
-        ) {
-            Ok(info) => info,
-            Err(err) => {
-                say_line(writer, &format!("crucible update: {err}"));
-                return EXIT_FAILED;
-            }
-        };
-        let status = match installed_ver {
-            Some(cur) if latest.version > cur => "update available",
-            Some(_) => "up to date",
-            None => "unknown installed version",
-        };
-        say_line(writer, &format!("Installed: {installed_tag}"));
-        say_line(writer, &format!("Latest:    {} ({status})", latest.tag));
-        say_line(writer, &format!("Release:   {}", latest.html_url));
-        return EXIT_OK;
+        return run_check_only(cfg, installed_ver, &installed_tag, writer);
     }
 
     let layout = match detect_install_layout(&cfg.exe_path) {
@@ -787,25 +914,9 @@ pub fn execute_update<R: BufRead, W: Write>(
         InstallLayout::Bundle { bin_path, plugin_dir, release_record } => (bin_path, plugin_dir, release_record),
     };
 
-    let target_tag = match &cfg.target_tag {
-        Some(tag) => tag.clone(),
-        None => match update_check::fetch_latest_release(
-            &cfg.api_url,
-            Duration::from_secs(10),
-            cfg.allow_insecure_local,
-        ) {
-            Ok(info) => {
-                if installed_ver.is_some_and(|cur| info.version <= cur) {
-                    say_line(writer, &format!("Crucible is up to date ({installed_tag})."));
-                    return EXIT_OK;
-                }
-                info.tag
-            }
-            Err(err) => {
-                say_line(writer, &format!("crucible update: {err}"));
-                return EXIT_FAILED;
-            }
-        },
+    let target_tag = match resolve_target_tag(cfg, installed_ver, &installed_tag, release_record.as_deref(), writer) {
+        Ok(tag) => tag,
+        Err(code) => return code,
     };
 
     if !cfg.yes {
@@ -829,26 +940,9 @@ pub fn execute_update<R: BufRead, W: Write>(
         return EXIT_FAILED;
     }
 
-    // Acquire non-blocking lock on a persistent file (never unlinked while locked, avoids flock unlink races).
-    let lock_path = bin_dir.join(".crucible-update.lock");
-    let lock_file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o600)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            say_line(writer, &format!("crucible update: cannot open lock file in {}: {e}", bin_dir.display()));
-            return EXIT_FAILED;
-        }
-    };
-    let Some(lock_guard) = FlockGuard::try_lock_exclusive(lock_file) else {
-        say_line(writer, "crucible update: another update is already running. Nothing was changed.");
-        return EXIT_FAILED;
+    let lock_guard = match acquire_update_lock(bin_dir, writer) {
+        Ok(g) => g,
+        Err(code) => return code,
     };
 
     // Pre-download statvfs space check (fail closed before downloading).
@@ -863,16 +957,18 @@ pub fn execute_update<R: BufRead, W: Write>(
         return EXIT_FAILED;
     };
 
+    let adopt_existing_prev =
+        installed_tag != target_tag || mismatched_release_tag(release_record.as_deref(), &installed_tag).is_some();
+    let targets = StageTargets {
+        target_tag: &target_tag,
+        stage_dir: &stage_dir,
+        bin_path: &bin_path,
+        plugin_dir: &plugin_dir,
+        release_record: release_record.as_deref(),
+        adopt_existing_prev,
+    };
     let mut say = |line: &str| say_line(writer, line);
-    let res = stage_and_swap(
-        cfg,
-        &target_tag,
-        &stage_dir,
-        &bin_path,
-        &plugin_dir,
-        release_record.as_deref(),
-        &mut say,
-    );
+    let res = stage_and_swap(cfg, &targets, &mut say);
     let _ = fs::remove_dir_all(&stage_dir);
     drop(lock_guard);
     res
@@ -903,16 +999,117 @@ impl Drop for FlockGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stage_and_swap(
-    cfg: &UpdateConfig,
-    target_tag: &str,
+struct StageTargets<'a> {
+    target_tag: &'a str,
+    stage_dir: &'a Path,
+    bin_path: &'a Path,
+    plugin_dir: &'a Path,
+    release_record: Option<&'a Path>,
+    adopt_existing_prev: bool,
+}
+
+fn write_staged_release_record(
     stage_dir: &Path,
-    bin_path: &Path,
-    plugin_dir: &Path,
-    release_record: Option<&Path>,
-    say: &mut dyn FnMut(&str),
-) -> i32 {
+    manifest: &VerifiedManifest,
+    archive_name: &str,
+) -> Result<(PathBuf, String), String> {
+    let mut rec = manifest.raw_doc.clone();
+    rec.insert("format".into(), Value::Int(2));
+    rec.insert("asset".into(), Value::str(archive_name));
+    let body = format!("{}\n", pyjson::dumps(&Value::Dict(rec)));
+    let digest = hex_digest(&Sha256::digest(body.as_bytes()));
+    let rec_stage = stage_dir.join("release.json");
+    let mut rf = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o644)
+        .open(&rec_stage)
+        .map_err(|e| format!("create staged release.json failed: {e}"))?;
+    rf.write_all(body.as_bytes())
+        .and_then(|()| rf.set_permissions(fs::Permissions::from_mode(0o644)))
+        .and_then(|()| rf.sync_all())
+        .map_err(|e| format!("write staged release.json failed: {e}"))?;
+    Ok((rec_stage, digest))
+}
+
+fn swap_one_file(
+    src: &Path,
+    dst: &Path,
+    mode: u32,
+    expected_sha: &str,
+    adopt_existing_prev: bool,
+    backups: &mut Vec<(PathBuf, PathBuf, u32)>,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if dst.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing to replace symlink {}", dst.display()));
+    }
+    let bak = prev_path(dst);
+    if bak.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing to overwrite symlinked backup {}", bak.display()));
+    }
+    // Skip already-matching targets; adopt existing `.prev` only during crash/mismatch recovery so
+    // a clean same-version reinstall never downgrades a healthy install to an N-2 `.prev`.
+    if is_regular_non_symlink_file(dst) && sha256_file(dst).is_ok_and(|got| got == expected_sha) {
+        if adopt_existing_prev && is_regular_non_symlink_file(&bak) {
+            backups.push((dst.to_path_buf(), bak, mode));
+        }
+        return Ok(());
+    }
+    if dst.exists() {
+        // Write `.prev` atomically while `dst` remains live on disk so a crash leaves zero gap.
+        copy_file_atomic(dst, &bak, mode)?;
+        backups.push((dst.to_path_buf(), bak, mode));
+    } else {
+        created.push(dst.to_path_buf());
+    }
+    replace_file_atomic(src, dst, mode)
+}
+
+fn any_bundle_member_differs(manifest: &VerifiedManifest, targets: &StageTargets<'_>) -> bool {
+    manifest.members.iter().any(|(name, (_, sha))| {
+        let dst = if name == "crucible" {
+            targets.bin_path.to_path_buf()
+        } else {
+            targets.plugin_dir.join(name)
+        };
+        !(is_regular_non_symlink_file(&dst) && sha256_file(&dst).is_ok_and(|got| got == *sha))
+    })
+}
+
+fn swap_bundle_files(
+    manifest: &VerifiedManifest,
+    extract_dir: &Path,
+    targets: &StageTargets<'_>,
+    archive_name: &str,
+    backups: &mut Vec<(PathBuf, PathBuf, u32)>,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let adopt_prev =
+        targets.adopt_existing_prev || (targets.release_record.is_none() && any_bundle_member_differs(manifest, targets));
+    // Swap plugins first, release.json second, and the crucible binary LAST so an interrupted update
+    // never leaves a newer binary claiming "up to date" over stale plugins.
+    for (name, (_, sha)) in &manifest.members {
+        if name == "crucible" {
+            continue;
+        }
+        swap_one_file(&extract_dir.join(name), &targets.plugin_dir.join(name), 0o755, sha, adopt_prev, backups, created)?;
+    }
+    if let Some(rec_path) = targets.release_record {
+        let (rec_stage, rec_sha) = write_staged_release_record(targets.stage_dir, manifest, archive_name)?;
+        swap_one_file(&rec_stage, rec_path, 0o644, &rec_sha, adopt_prev, backups, created)?;
+    }
+    let (_, bin_sha) = manifest
+        .members
+        .get("crucible")
+        .ok_or_else(|| "release manifest missing crucible binary".to_string())?;
+    swap_one_file(&extract_dir.join("crucible"), targets.bin_path, 0o755, bin_sha, adopt_prev, backups, created)
+}
+
+fn stage_and_swap(cfg: &UpdateConfig, targets: &StageTargets<'_>, say: &mut dyn FnMut(&str)) -> i32 {
+    let target_tag = targets.target_tag;
+    let stage_dir = targets.stage_dir;
     let base = cfg.release_base.trim_end_matches('/');
     let tag_base = if base.ends_with(target_tag) {
         base.to_string()
@@ -1031,72 +1228,22 @@ fn stage_and_swap(
         return EXIT_FAILED;
     }
 
-    if let Err(e) = fs::create_dir_all(plugin_dir) {
-        say(&format!("crucible update: cannot create plugin directory {}: {e}", plugin_dir.display()));
+    if let Err(e) = fs::create_dir_all(targets.plugin_dir) {
+        say(&format!("crucible update: cannot create plugin directory {}: {e}", targets.plugin_dir.display()));
         return EXIT_FAILED;
     }
 
-    // Atomic backup (.prev created while live file stays in place) then atomic rename(src, dst).
     let mut backups: Vec<(PathBuf, PathBuf, u32)> = Vec::new();
     let mut created: Vec<PathBuf> = Vec::new();
-
-    let mut swap_one = |src: &Path, dst: &Path, mode: u32| -> Result<(), String> {
-        if dst.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(format!("refusing to replace symlink {}", dst.display()));
-        }
-        if dst.exists() {
-            let bak = prev_path(dst);
-            if bak.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(format!("refusing to overwrite symlinked backup {}", bak.display()));
-            }
-            // Write `.prev` atomically while `dst` remains live on disk so a crash leaves zero gap.
-            copy_file_atomic(dst, &bak, mode)?;
-            backups.push((dst.to_path_buf(), bak, mode));
-        } else {
-            created.push(dst.to_path_buf());
-        }
-        replace_file_atomic(src, dst, mode)
-    };
-
-    let swap_res: Result<(), String> = (|| {
-        swap_one(&staged_bin, bin_path, 0o755)?;
-        for name in manifest.members.keys() {
-            if name == "crucible" {
-                continue;
-            }
-            swap_one(&extract_dir.join(name), &plugin_dir.join(name), 0o755)?;
-        }
-        if let Some(rec_path) = release_record {
-            let mut rec = manifest.raw_doc.clone();
-            rec.insert("format".into(), Value::Int(2));
-            rec.insert("asset".into(), Value::str(&archive_name));
-            let rec_stage = stage_dir.join("release.json");
-            let mut rf = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .mode(0o644)
-                .open(&rec_stage)
-                .map_err(|e| format!("create staged release.json failed: {e}"))?;
-            rf.write_all(format!("{}\n", pyjson::dumps(&Value::Dict(rec))).as_bytes())
-                .and_then(|()| rf.set_permissions(fs::Permissions::from_mode(0o644)))
-                .and_then(|()| rf.sync_all())
-                .map_err(|e| format!("write staged release.json failed: {e}"))?;
-            drop(rf);
-            swap_one(&rec_stage, rec_path, 0o644)?;
-        }
-        Ok(())
-    })();
-
-    if let Err(e) = swap_res {
+    if let Err(e) = swap_bundle_files(&manifest, &extract_dir, targets, &archive_name, &mut backups, &mut created) {
         say(&format!("crucible update: swap failed ({e}); rolling back..."));
         return if rollback_files(&backups, &created, say) { EXIT_ROLLED_BACK } else { EXIT_ROLLBACK_FAILED };
     }
 
     // Post-swap verification; roll back automatically from .prev on failure.
     let verify_res = match &cfg.post_swap_hook {
-        Some(hook) => hook(bin_path, plugin_dir),
-        None => run_binary_self_test(bin_path, plugin_dir, target_tag),
+        Some(hook) => hook(targets.bin_path, targets.plugin_dir),
+        None => run_binary_self_test(targets.bin_path, targets.plugin_dir, target_tag),
     };
     if let Err(e) = verify_res {
         say(&format!("crucible update: post-swap verification failed ({e}); rolling back to previous version..."));
@@ -1108,7 +1255,15 @@ fn stage_and_swap(
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file {}", path.display()));
+    }
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -1660,6 +1815,329 @@ mod tests {
         );
         let err = run_binary_self_test_with_timeout(&holder, &dir, "v0.45.0", Duration::from_millis(150)).unwrap_err();
         assert!(err.contains("timed out"), "expected bounded pipe timeout error, got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ism1_d3_crash_retry_mismatched_release_and_stale_tmp_cleanup() {
+        let dir = temp_dir("ism1-d3");
+        let build = dir.join("build");
+        let lib = build.join("lib");
+        let engine = build.join("engine");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&engine).unwrap();
+
+        let old_script = "#!/bin/sh\necho 'crucible 0.44.33'\n";
+        let new_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'crucible 0.45.0'; exit 0; fi\nexit 0\n";
+        let bin = build.join("crucible");
+        write_exec(&bin, old_script);
+        for fam in CORE_FAMILIES {
+            write_exec(&lib.join(format!("libcrucible_{fam}.so")), &format!("old-{fam}\n"));
+        }
+        fs::write(engine.join("release.json"), r#"{"tag":"v0.44.33"}"#).unwrap();
+
+        // Plant a stale `.crucible-update-*.tmp` directory from an earlier killed run.
+        let stale_tmp = build.join(".crucible-update-deadbeef12345678.tmp");
+        fs::create_dir_all(&stale_tmp).unwrap();
+        fs::write(stale_tmp.join("partial"), b"stale").unwrap();
+
+        // Simulate a crash after the first plugin swapped (new bytes live, old bytes in .prev) before binary swap.
+        let first_plugin = lib.join("libcrucible_qwen4.so");
+        let first_prev = prev_path(&first_plugin);
+        write_exec(&first_prev, "old-qwen4\n");
+        write_exec(&first_plugin, "plugin-qwen4-v0.45.0\n");
+
+        let (gz, sums) = make_fake_bundle("v0.45.0", new_script, "0");
+        let api_json = r#"{"tag_name":"v0.45.0","html_url":"https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.45.0"}"#;
+        let mut routes = HashMap::new();
+        routes.insert("/api/latest".into(), api_json.as_bytes().to_vec());
+        routes.insert("/dl/v0.45.0/SHA256SUMS".into(), sums.as_bytes().to_vec());
+        routes.insert(format!("/dl/v0.45.0/{}", asset_name("v0.45.0")), gz.clone());
+
+        // 1. Retry with post-swap failure must preserve old .prev and roll back even the already-swapped plugin!
+        let (base, h) = spawn_mock_http(routes.clone(), 3);
+        let cfg_rb = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.44.33".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: true,
+            target_tag: None,
+            post_swap_hook: Some(Box::new(|_, _| Err("simulated retry failure".into()))),
+        };
+        let mut out = Vec::new();
+        assert_eq!(execute_update(&cfg_rb, false, &mut Cursor::new(b"".as_slice()), &mut out), EXIT_ROLLED_BACK);
+        let _ = h.join();
+        assert!(!stale_tmp.exists(), "stale .crucible-update-*.tmp must be pruned under FlockGuard");
+        assert_eq!(
+            fs::read_to_string(&first_plugin).unwrap(),
+            "old-qwen4\n",
+            "retry rollback must restore already-swapped plugin from preserved .prev"
+        );
+        assert_eq!(fs::read_to_string(&bin).unwrap(), old_script);
+
+        // 2. Re-plant post-plugin-swap state; clean retry must succeed and preserve v1 in .prev.
+        write_exec(&first_prev, "old-qwen4\n");
+        write_exec(&first_plugin, "plugin-qwen4-v0.45.0\n");
+        let (base, h) = spawn_mock_http(routes.clone(), 3);
+        let cfg_ok = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.44.33".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: true,
+            target_tag: None,
+            post_swap_hook: None,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            execute_update(&cfg_ok, false, &mut Cursor::new(b"".as_slice()), &mut out),
+            EXIT_OK,
+            "out={}",
+            String::from_utf8_lossy(&out)
+        );
+        let _ = h.join();
+        assert_eq!(fs::read_to_string(&bin).unwrap(), new_script);
+        assert_eq!(fs::read_to_string(&first_prev).unwrap(), "old-qwen4\n", "retry must not clobber existing .prev");
+
+        // 3. Mismatched release.json (binary v0.45.0 vs release.json v0.44.33) must print repair hint and not exit up-to-date.
+        fs::write(engine.join("release.json"), r#"{"tag":"v0.44.33"}"#).unwrap();
+        let (base, h) = spawn_mock_http(routes, 1);
+        let cfg_mismatch = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.45.0".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: true,
+            target_tag: None,
+            post_swap_hook: None,
+        };
+        let mut out = Vec::new();
+        let rc = execute_update(&cfg_mismatch, false, &mut Cursor::new(b"".as_slice()), &mut out);
+        let _ = h.join();
+        let txt = String::from_utf8(out).unwrap();
+        assert_ne!(rc, EXIT_OK, "mismatched release.json must not exit EXIT_OK: {txt}");
+        assert!(!txt.contains("up to date"), "must not claim up to date on mismatched release.json: {txt}");
+        assert!(
+            txt.contains("crucible update --tag v0.45.0 --yes"),
+            "expected repair hint in output, got: {txt}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ism1_d3_swap_bundle_files_swaps_plugins_then_release_json_then_binary_last() {
+        let dir = temp_dir("ism1-d3-order");
+        let build = dir.join("build");
+        let lib = build.join("lib");
+        let engine = build.join("engine");
+        let stage = dir.join("stage");
+        let extract = stage.join("files");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&engine).unwrap();
+        fs::create_dir_all(&extract).unwrap();
+
+        let old_script = "#!/bin/sh\necho 'crucible 0.44.33'\n";
+        let new_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'crucible 0.45.0'; exit 0; fi\nexit 0\n";
+        let bin = build.join("crucible");
+        write_exec(&bin, old_script);
+        for fam in CORE_FAMILIES {
+            write_exec(&lib.join(format!("libcrucible_{fam}.so")), &format!("old-{fam}\n"));
+        }
+        let rec_path = engine.join("release.json");
+        fs::write(&rec_path, r#"{"tag":"v0.44.33"}"#).unwrap();
+
+        let (gz, _) = make_fake_bundle("v0.45.0", new_script, "0");
+        let arc = stage.join(asset_name("v0.45.0"));
+        fs::write(&arc, &gz).unwrap();
+        let manifest = verify_and_extract_bundle(&arc, "v0.45.0", &extract).unwrap();
+
+        // Inject a failure right at the binary swap by making crucible.prev a symlink.
+        std::os::unix::fs::symlink(dir.join("outside"), prev_path(&bin)).unwrap();
+        let targets = StageTargets {
+            target_tag: "v0.45.0",
+            stage_dir: &stage,
+            bin_path: &bin,
+            plugin_dir: &lib,
+            release_record: Some(&rec_path),
+            adopt_existing_prev: true,
+        };
+        let mut backups = Vec::new();
+        let mut created = Vec::new();
+        let err = swap_bundle_files(&manifest, &extract, &targets, &asset_name("v0.45.0"), &mut backups, &mut created)
+            .unwrap_err();
+        assert!(err.contains("symlinked backup"), "unexpected err={err}");
+
+        // Because binary swaps LAST, all plugins and release.json were already swapped before the binary fault!
+        for fam in CORE_FAMILIES {
+            assert_eq!(
+                fs::read_to_string(lib.join(format!("libcrucible_{fam}.so"))).unwrap(),
+                format!("plugin-{fam}-v0.45.0\n")
+            );
+            assert_eq!(
+                fs::read_to_string(lib.join(format!("libcrucible_{fam}.so.prev"))).unwrap(),
+                format!("old-{fam}\n")
+            );
+        }
+        assert!(fs::read_to_string(&rec_path).unwrap().contains("\"v0.45.0\""));
+        assert_eq!(fs::read_to_string(prev_path(&rec_path)).unwrap(), r#"{"tag":"v0.44.33"}"#);
+        assert_eq!(fs::read_to_string(&bin).unwrap(), old_script, "binary must still be old before binary swap");
+
+        // Remove injected symlink fault and retry swap_bundle_files: skips matching plugins/release.json, swaps binary!
+        fs::remove_file(prev_path(&bin)).unwrap();
+        let stage2 = dir.join("stage2");
+        let extract2 = stage2.join("files");
+        fs::create_dir_all(&extract2).unwrap();
+        let manifest2 = verify_and_extract_bundle(&arc, "v0.45.0", &extract2).unwrap();
+        let targets2 = StageTargets {
+            target_tag: "v0.45.0",
+            stage_dir: &stage2,
+            bin_path: &bin,
+            plugin_dir: &lib,
+            release_record: Some(&rec_path),
+            adopt_existing_prev: true,
+        };
+        let mut backups2 = Vec::new();
+        let mut created2 = Vec::new();
+        swap_bundle_files(&manifest2, &extract2, &targets2, &asset_name("v0.45.0"), &mut backups2, &mut created2)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&bin).unwrap(), new_script);
+        assert_eq!(fs::read_to_string(prev_path(&bin)).unwrap(), old_script);
+        // Every skipped file's original v1 .prev backup must remain intact and registered in backups2.
+        assert_eq!(backups2.len(), CORE_FAMILIES.len() + 2);
+        for fam in CORE_FAMILIES {
+            assert_eq!(
+                fs::read_to_string(lib.join(format!("libcrucible_{fam}.so.prev"))).unwrap(),
+                format!("old-{fam}\n")
+            );
+        }
+        assert_eq!(fs::read_to_string(prev_path(&rec_path)).unwrap(), r#"{"tag":"v0.44.33"}"#);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_m2_clean_reinstall_keeps_healthy_version_and_l2_check_reports_mismatch() {
+        let dir = temp_dir("r1-m2-l2");
+        let build = dir.join("build");
+        let lib = build.join("lib");
+        let engine = build.join("engine");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&engine).unwrap();
+
+        let v58_script = "#!/bin/sh\necho 'crucible 0.58.0'\n";
+        let v59_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'crucible 0.59.0'; exit 0; fi\nexit 0\n";
+        let bin = build.join("crucible");
+
+        // Install a healthy v0.59.0 bundle with stale N-2 (v0.58.0) .prev files on disk.
+        let (gz, sums) = make_fake_bundle("v0.59.0", v59_script, "0");
+        write_exec(&bin, v59_script);
+        write_exec(&prev_path(&bin), v58_script);
+        for fam in CORE_FAMILIES {
+            write_exec(&lib.join(format!("libcrucible_{fam}.so")), &format!("plugin-{fam}-v0.59.0\n"));
+            write_exec(&lib.join(format!("libcrucible_{fam}.so.prev")), &format!("old-v58-{fam}\n"));
+        }
+        let rec_path = engine.join("release.json");
+        fs::write(&rec_path, r#"{"tag":"v0.59.0"}"#).unwrap();
+        fs::write(prev_path(&rec_path), r#"{"tag":"v0.58.0"}"#).unwrap();
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/api/latest".into(),
+            br#"{"tag_name":"v0.59.0","html_url":"https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.59.0"}"#
+                .to_vec(),
+        );
+        routes.insert("/dl/v0.59.0/SHA256SUMS".into(), sums.as_bytes().to_vec());
+        routes.insert(format!("/dl/v0.59.0/{}", asset_name("v0.59.0")), gz);
+
+        // M2: Clean same-version reinstall whose post-swap verification fails must NOT downgrade v0.59.0 to stale v0.58.0 .prev!
+        let (base, h) = spawn_mock_http(routes.clone(), 2);
+        let cfg_reinstall = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.59.0".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: true,
+            target_tag: Some("v0.59.0".into()),
+            post_swap_hook: Some(Box::new(|_, _| Err("simulated reinstall check failure".into()))),
+        };
+        let mut out = Vec::new();
+        assert_eq!(execute_update(&cfg_reinstall, false, &mut Cursor::new(b"".as_slice()), &mut out), EXIT_ROLLED_BACK);
+        let _ = h.join();
+        assert_eq!(fs::read_to_string(&bin).unwrap(), v59_script, "clean reinstall must not downgrade binary to N-2 .prev");
+        assert_eq!(
+            fs::read_to_string(lib.join("libcrucible_qwen4.so")).unwrap(),
+            "plugin-qwen4-v0.59.0\n",
+            "clean reinstall must not downgrade plugins to N-2 .prev"
+        );
+        assert!(fs::read_to_string(&rec_path).unwrap().contains("v0.59.0"));
+
+        // Also test clean reinstall without release.json (flat/FHS layout) with stale v0.58.0 .prev.
+        fs::remove_file(&rec_path).unwrap();
+        let (base, h) = spawn_mock_http(routes.clone(), 2);
+        let cfg_no_rec = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.59.0".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: true,
+            target_tag: Some("v0.59.0".into()),
+            post_swap_hook: Some(Box::new(|_, _| Err("simulated reinstall check failure".into()))),
+        };
+        let mut out = Vec::new();
+        assert_eq!(execute_update(&cfg_no_rec, false, &mut Cursor::new(b"".as_slice()), &mut out), EXIT_ROLLED_BACK);
+        let _ = h.join();
+        assert_eq!(fs::read_to_string(&bin).unwrap(), v59_script);
+        assert_eq!(fs::read_to_string(lib.join("libcrucible_qwen4.so")).unwrap(), "plugin-qwen4-v0.59.0\n");
+
+        // L2: `crucible update --check` with mismatched release.json must report repair command, not "(up to date)".
+        fs::write(&rec_path, r#"{"tag":"v0.58.0"}"#).unwrap();
+        let (base, h) = spawn_mock_http(routes, 1);
+        let cfg_chk = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.59.0".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: true,
+            yes: false,
+            target_tag: None,
+            post_swap_hook: None,
+        };
+        let mut out = Vec::new();
+        let rc = execute_update(&cfg_chk, false, &mut Cursor::new(b"".as_slice()), &mut out);
+        let _ = h.join();
+        let txt = String::from_utf8(out).unwrap();
+        assert_ne!(rc, EXIT_OK, "--check must not exit EXIT_OK on mismatched release.json: {txt}");
+        assert!(!txt.contains("up to date"), "--check must not report up to date on mismatched release.json: {txt}");
+        assert!(
+            txt.contains("crucible update --tag v0.59.0 --yes"),
+            "--check must print repair command, got: {txt}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

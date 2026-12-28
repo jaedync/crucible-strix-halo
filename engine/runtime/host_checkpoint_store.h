@@ -79,6 +79,9 @@ class HostCheckpointStore {
   const GridMap& Grid() const noexcept { return grid_; }
   // The payloads that must replace an older file with the same page key. The spill writer removes the IDs it queued.
   std::unordered_set<uint64_t>& Upgraded() noexcept { return upgraded_; }
+  // In-flight upgrade spill tickets (ticket_id -> checkpoint_id) so failed writes restore upgraded_.
+  std::unordered_map<uint64_t, uint64_t>& InFlightUpgrades() noexcept { return in_flight_upgrades_; }
+  const std::unordered_map<uint64_t, uint64_t>& InFlightUpgrades() const noexcept { return in_flight_upgrades_; }
 
   uint64_t NextGridId() noexcept { return ++last_grid_id_; }
   const std::vector<uint8_t>* FindGrid(uint64_t cid) const noexcept {
@@ -394,6 +397,7 @@ class HostCheckpointStore {
   uint64_t uses_ = 0;
   GridMap grid_;
   std::unordered_set<uint64_t> upgraded_;
+  std::unordered_map<uint64_t, uint64_t> in_flight_upgrades_;
   OffGridList off_grid_;
   size_t off_grid_bytes_ = 0;
   uint64_t pruned_at_evictions_ = 0;

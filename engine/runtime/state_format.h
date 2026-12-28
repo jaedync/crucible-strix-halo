@@ -84,6 +84,7 @@ class StateBytesIn {
     at_ += n;
   }
   size_t At() const { return at_; }
+  size_t Remaining() const { return n_ - at_; }
  private:
   size_t Count(size_t each) {
     const uint64_t count = U64();
@@ -242,8 +243,9 @@ inline void WriteRanges(StateBytesOut& out, std::span<const StreamRange> ranges)
 }
 inline std::vector<StreamRange> ReadRanges(StateBytesIn& in) {
   const uint64_t count = in.U64();
-  if (count > (uint64_t(1) << 20)) throw std::runtime_error("state header ranges");
-  std::vector<StreamRange> ranges(count);
+  if (count > (uint64_t(1) << 20) || count > in.Remaining() / (2 * sizeof(uint64_t)))
+    throw std::runtime_error("state header ranges");
+  std::vector<StreamRange> ranges(static_cast<size_t>(count));
   for (auto& range : ranges) range.offset = in.U64(), range.bytes = in.U64();
   return ranges;
 }
@@ -336,7 +338,9 @@ inline StateHeader ParseStateHeader(const uint8_t* bytes, size_t size, bool full
   header.meta.guarded = in.U8() != 0;
   header.meta.key = in.Vec<int>();
   const uint64_t layers = in.U64();
-  if (layers > 4096) throw std::runtime_error("state header layout");
+  if (layers > 4096 || layers > in.Remaining() / (2 * sizeof(int32_t)))
+    throw std::runtime_error("state header layout");
+  header.layout.reserve(size_t(layers));
   for (uint64_t i = 0; i < layers; ++i) {
     const int layer = in.I32();
     header.layout.emplace_back(layer, in.I32());
@@ -344,8 +348,9 @@ inline StateHeader ParseStateHeader(const uint8_t* bytes, size_t size, bool full
   header.kv = in.Vec<uint64_t>();
   header.block_rows = in.U64();
   const uint64_t blocks = in.U64();
-  if (blocks > 65536) throw std::runtime_error("state header blocks");
-  header.blocks.resize(blocks);
+  if (blocks > 65536 || blocks > in.Remaining() / (sizeof(StateDigest) + 2 * sizeof(uint64_t)))
+    throw std::runtime_error("state header blocks");
+  header.blocks.resize(size_t(blocks));
   for (auto& block : header.blocks) {
     in.Raw(block.digest.data(), block.digest.size());
     block.bytes = in.U64();

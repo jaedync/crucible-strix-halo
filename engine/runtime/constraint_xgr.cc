@@ -13,11 +13,13 @@
 // DeserializeJSONValue does (compiled_grammar.cc:528) and rebuilds the derived repeat bitsets
 // (PopulateRepeatInteriorBitsets).
 #include "constraint_vocab.h"
+#include "sha256.h"
 #include <xgrammar/xgrammar.h>
 #include <picojson.h>
 // xgrammar internals (third_party/xgrammar/cpp, not changed): the mask cache of a compiled grammar.
 #include <compiled_grammar_impl.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -36,6 +38,7 @@
 #include <poll.h>
 #include <spawn.h>
 #include <sstream>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -43,7 +46,6 @@
 #include <sys/wait.h>
 #include <system_error>
 #include <thread>
-#include <tuple>
 #include <unistd.h>
 #include <variant>
 
@@ -61,6 +63,7 @@ void LogMessageImpl(const std::string&, int, int, const std::string&) {}
 namespace crucible {
 namespace {
 constexpr int kCallOpen = 248058, kCallClose = 248059;  // <tool_call>, </tool_call>: text inside a grammar
+constexpr const char* kSpecTooLargeMessage = "constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB";
 using HelperClock = std::chrono::steady_clock;
 
 struct HelperRefusal final : ConstraintError {
@@ -820,47 +823,70 @@ struct ConstraintVocab {
   std::shared_ptr<const std::vector<uint32_t>> text_mask;
   HelperClient helper;
   mutable std::mutex mutex;  // the cache and the last run
-  using Key = std::tuple<std::string, std::string, bool>;
+  // The caches keep a digest in place of the spec text, which a client can make 1 MiB long for each entry.
+  using Digest = std::array<uint8_t, 32>;
+  struct CompileJob {
+    Digest digest{};
+    std::string kind;
+    std::string spec;
+    bool prefix = false;
+    bool polled = false;  // a caller asked again after the call that queued the job
+  };
+  // Each text follows its length, so a byte cannot move from one field to the next.
+  static Digest GrammarDigest(std::string_view kind, std::string_view spec, bool prefix) {
+    constexpr std::string_view kDomain = "crucible-constraint-key-v1";
+    Sha256 sha;
+    for (const std::string_view text : {kDomain, kind, spec}) {
+      std::array<uint8_t, 8> length;
+      for (size_t i = 0; i < length.size(); ++i) length[i] = uint8_t(uint64_t(text.size()) >> (8 * i));
+      sha.Update(length.data(), length.size());
+      if (!text.empty()) sha.Update(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    }
+    const uint8_t flag = prefix;
+    sha.Update(&flag, 1);
+    return sha.Digest();
+  }
   // A suffix starts with any_text, so the whitespace prefix would duplicate matcher paths.
   // Cache by the compiled prefix, not the phase in which each request opens.
-  static Key GrammarKey(const ConstraintSpec& spec) {
-    return {spec.kind, spec.spec, spec.reasoning && !spec.require_answer};
+  static bool CompilePrefix(const ConstraintSpec& spec) { return spec.reasoning && !spec.require_answer; }
+  static Digest GrammarDigest(const ConstraintSpec& spec) {
+    return GrammarDigest(spec.kind, spec.spec, CompilePrefix(spec));
   }
   struct Entry {
-    Key key;
+    Digest digest;
     xgrammar::CompiledGrammar grammar;
     size_t bytes;
   };
   std::list<Entry> lru;
-  std::map<Key, std::list<Entry>::iterator> index;
+  std::map<Digest, std::list<Entry>::iterator> index;
   size_t cache_bytes = 0;
   HelperRun last;
 
-  std::optional<xgrammar::CompiledGrammar> Find(const Key& key) {
+  std::optional<xgrammar::CompiledGrammar> Find(const Digest& digest) {
     std::lock_guard lock(mutex);
-    const auto found = index.find(key);
+    const auto found = index.find(digest);
     if (found == index.end()) return std::nullopt;
     lru.splice(lru.begin(), lru, found->second);
     return found->second->grammar;
   }
   // Keeps at most kGrammarCacheEntries grammars and kGrammarCacheBytes bytes (the newest always stays).
-  void Insert(const Key& key, const xgrammar::CompiledGrammar& grammar) {
+  void Insert(const Digest& digest, const xgrammar::CompiledGrammar& grammar) {
     std::lock_guard lock(mutex);
-    if (index.contains(key)) return;
+    if (index.contains(digest)) return;
     const size_t bytes = grammar.MemorySizeBytes();
-    lru.push_front(Entry{key, grammar, bytes});
-    index[key] = lru.begin();
+    lru.push_front(Entry{digest, grammar, bytes});
+    index[digest] = lru.begin();
     cache_bytes += bytes;
     while (lru.size() > 1 && (lru.size() > kGrammarCacheEntries || cache_bytes > kGrammarCacheBytes)) {
       cache_bytes -= lru.back().bytes;
-      index.erase(lru.back().key);
+      index.erase(lru.back().digest);
       lru.pop_back();
     }
   }
   // Compiles the spec in the helper and caches the grammar. Throws ConstraintError.
-  xgrammar::CompiledGrammar CompileAndCache(const Key& key) {
-    const auto& [name, spec, prefix] = key;
-    if (spec.size() > kMaxSpecBytes) throw ConstraintError("constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB");
+  xgrammar::CompiledGrammar CompileAndCache(const Digest& digest, const std::string& name, const std::string& spec,
+                                            bool prefix) {
+    if (spec.size() > kMaxSpecBytes) throw ConstraintError(kSpecTooLargeMessage);
     const uint32_t kind = KindCode(name);
     if (kind == 3) Refuse(HelperStatus::kKind);
     std::string payload;
@@ -884,7 +910,7 @@ struct ConstraintVocab {
       TrimHeap();
       Refuse(status);
     }
-    Insert(key, *grammar);
+    Insert(digest, *grammar);
     // Return transient DecodeGrammar picojson DOM and any LRU-evicted grammar pages in one trim pass.
     TrimHeap();
     return *grammar;
@@ -1109,12 +1135,13 @@ size_t ConstraintCacheEntries(const ConstraintVocab& vocab) {
 std::shared_ptr<Constraint> MakeConstraint(ConstraintVocab& vocab, const ConstraintSpec& spec, int think_end,
                                            int think_start) {
   const auto start = HelperClock::now();
-  const auto key = ConstraintVocab::GrammarKey(spec);
+  if (spec.spec.size() > kMaxSpecBytes) throw ConstraintError(kSpecTooLargeMessage);
+  const auto digest = ConstraintVocab::GrammarDigest(spec);
   int hit = 1;
-  auto grammar = vocab.Find(key);
+  auto grammar = vocab.Find(digest);
   if (!grammar) {
     hit = 0;
-    grammar = vocab.CompileAndCache(key);
+    grammar = vocab.CompileAndCache(digest, spec.kind, spec.spec, ConstraintVocab::CompilePrefix(spec));
   }
   auto constraint = vocab.Open(*grammar, spec, think_end, think_start);
   constraint->counts.cache_hit = hit;
@@ -1136,19 +1163,26 @@ class ConstraintService {
   }
 
   CompileStatus Compile(const ConstraintSpec& spec) {
-    const auto key = ConstraintVocab::GrammarKey(spec);
+    if (spec.spec.size() > kMaxSpecBytes) return {CompileState::kRefused, kSpecTooLargeMessage};
+    const auto digest = ConstraintVocab::GrammarDigest(spec);
     std::lock_guard lock(mutex_);
-    auto [grammar, refusal] = Lookup(key);
+    auto [grammar, refusal] = Lookup(digest);
     if (grammar) return {CompileState::kReady, ""};
     if (!refusal.empty()) return {CompileState::kRefused, std::move(refusal)};
-    if (std::find(queue_.begin(), queue_.end(), key) != queue_.end() || (running_ && *running_ == key))
+    if (running_ == digest) {
+      running_polled_ = true;
       return {CompileState::kCompiling, ""};
+    }
+    const auto queued = std::ranges::find(queue_, digest, &ConstraintVocab::CompileJob::digest);
+    if (queued != queue_.end()) {
+      queued->polled = true;
+      return {CompileState::kCompiling, ""};
+    }
     // A request with an implicit constraint opens without it, so half of the queue stays for the others.
-    // Reserve a result slot before accepting a key. Do not drop a failure before its first poll.
-    if (queue_.size() >= (spec.implicit ? kCompileQueue / 2 : kCompileQueue) ||
-        failures_.size() + queue_.size() + running_.has_value() >= kCompileCompletions)
+    // Kept failures do not count here: clients that never poll must not stop new compiles (RecordFailureLocked).
+    if (queue_.size() >= (spec.implicit ? kCompileQueue / 2 : kCompileQueue))
       return {CompileState::kRefused, kBusyMessage};
-    // Do not leave a key pending if the worker cannot start.
+    // Do not leave a job pending if the worker cannot start.
     if (!worker_.joinable()) {
       try {
         worker_ = std::thread([this] { Work(); });
@@ -1156,15 +1190,16 @@ class ConstraintService {
         return {CompileState::kRefused, HelperMessage(HelperStatus::kHelper)};
       }
     }
-    queue_.push_back(key);
+    queue_.push_back({digest, spec.kind, spec.spec, ConstraintVocab::CompilePrefix(spec)});
     wake_.notify_all();
     return {CompileState::kCompiling, ""};
   }
 
   std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end, int think_start = -1) {
-    const auto key = ConstraintVocab::GrammarKey(spec);
+    if (spec.spec.size() > kMaxSpecBytes) throw ConstraintError(kSpecTooLargeMessage);
+    const auto digest = ConstraintVocab::GrammarDigest(spec);
     std::unique_lock lock(mutex_);
-    auto [grammar, refusal] = Lookup(key);
+    auto [grammar, refusal] = Lookup(digest);
     if (!grammar) throw ConstraintError(refusal.empty() ? kPendingMessage : refusal);
     auto vocab = vocab_;
     lock.unlock();
@@ -1174,10 +1209,12 @@ class ConstraintService {
   }
 
  private:
+  using Digest = ConstraintVocab::Digest;
   struct Failure {
-    ConstraintVocab::Key key;
+    Digest digest;
     std::string message;
     HelperClock::time_point completed;
+    bool polled;
   };
 
   struct Result {
@@ -1185,48 +1222,64 @@ class ConstraintService {
     std::string refusal;
   };
 
+  // Canceled jobs stop polling. Reclaim their slots after the server's COMPILE_WAIT_SECONDS.
+  void PruneExpiredFailuresLocked(HelperClock::time_point now) {
+    const auto cutoff = now - std::chrono::seconds(120);
+    while (!failures_.empty() && failures_.front().completed < cutoff) failures_.pop_front();
+  }
+
+  // Keeps the last kCompileCompletions failures, in the order of completion. A full list drops the oldest one that no
+  // caller polled, so a flood of abandoned specs does not take the result of a caller that waits.
+  void RecordFailureLocked(const Digest& digest, std::string message, bool polled) {
+    const auto now = HelperClock::now();
+    PruneExpiredFailuresLocked(now);
+    while (failures_.size() >= kCompileCompletions) {
+      const auto unpolled = std::ranges::find(failures_, false, &Failure::polled);
+      failures_.erase(unpolled == failures_.end() ? failures_.begin() : unpolled);
+    }
+    failures_.push_back({digest, std::move(message), now, polled});
+  }
+
   // Report a failed attempt once. Without this handoff, each poll would queue a new compile
   // instead of returning the error. A later load can supply a ready grammar before the poll.
-  Result Lookup(const ConstraintVocab::Key& key) {
-    auto grammar = vocab_ ? vocab_->Find(key) : std::nullopt;
-    // Canceled jobs stop polling. Reclaim their slots after the server's COMPILE_WAIT_SECONDS.
-    if (!failures_.empty()) {
-      const auto cutoff = HelperClock::now() - std::chrono::seconds(120);
-      while (!failures_.empty() && failures_.front().completed < cutoff) failures_.pop_front();
-    }
-    const auto matches = [&](const Failure& item) { return item.key == key; };
-    const auto it = std::find_if(failures_.begin(), failures_.end(), matches);
+  Result Lookup(const Digest& digest) {
+    auto grammar = vocab_ ? vocab_->Find(digest) : std::nullopt;
+    PruneExpiredFailuresLocked(HelperClock::now());
+    const auto it = std::ranges::find(failures_, digest, &Failure::digest);
     if (it != failures_.end()) {
       auto message = std::move(it->message);
       failures_.erase(it);
       if (!grammar) return {std::nullopt, std::move(message)};
     }
     if (grammar) return {std::move(grammar), {}};
-    if (const auto found = refused_index_.find(key); found != refused_index_.end())
+    if (const auto found = refused_index_.find(digest); found != refused_index_.end()) {
+      refused_.splice(refused_.begin(), refused_, found->second);
       return {std::nullopt, found->second->second};
+    }
     return {};
   }
 
   void Work() {
     for (;;) {
-      ConstraintVocab::Key key;
+      ConstraintVocab::CompileJob job;
       std::shared_ptr<ConstraintVocab> vocab;
       {
         std::unique_lock lock(mutex_);
         wake_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
         if (stopping_) return;
-        key = queue_.front();
+        job = std::move(queue_.front());
         queue_.pop_front();
-        running_ = key;
+        running_ = job.digest;
+        running_polled_ = job.polled;
         vocab = vocab_;
       }
       std::string refusal;
       bool invalid = false;
       try {
         if (!vocab) vocab = load_();  // the first compile loads the vocabulary here, off the serve loop
-        vocab->CompileAndCache(key);
+        vocab->CompileAndCache(job.digest, job.kind, job.spec, job.prefix);
       } catch (const HelperRefusal& error) {
-        // A loader can compile a different grammar. Its error says nothing about this key.
+        // A loader can compile a different grammar. Its error says nothing about this job.
         refusal = vocab ? error.what() : HelperMessage(HelperStatus::kHelper);
         invalid = vocab && error.InvalidGrammar();
       } catch (const ConstraintError& error) {
@@ -1234,15 +1287,18 @@ class ConstraintService {
       } catch (const std::exception&) {
         refusal = HelperMessage(HelperStatus::kHelper);
       }
+      // Free the spec text before a caller can see the result.
+      std::string().swap(job.spec);
+      std::string().swap(job.kind);
       std::lock_guard lock(mutex_);
       if (vocab && !vocab_) vocab_ = vocab;
       running_.reset();
       if (refusal.empty()) continue;
       if (!invalid) {
-        failures_.push_back({std::move(key), std::move(refusal), HelperClock::now()});
-      } else if (!refused_index_.contains(key)) {
-        refused_.emplace_front(key, std::move(refusal));
-        refused_index_[key] = refused_.begin();
+        RecordFailureLocked(job.digest, std::move(refusal), running_polled_);
+      } else if (!refused_index_.contains(job.digest)) {
+        refused_.emplace_front(job.digest, std::move(refusal));
+        refused_index_[job.digest] = refused_.begin();
         if (refused_.size() > kRefusalCacheEntries) {
           refused_index_.erase(refused_.back().first);
           refused_.pop_back();
@@ -1256,11 +1312,12 @@ class ConstraintService {
   std::condition_variable wake_;
   bool stopping_ = false;
   std::shared_ptr<ConstraintVocab> vocab_;
-  std::deque<ConstraintVocab::Key> queue_;
-  std::optional<ConstraintVocab::Key> running_;
+  std::deque<ConstraintVocab::CompileJob> queue_;
+  std::optional<Digest> running_;
+  bool running_polled_ = false;
   std::deque<Failure> failures_;
-  std::list<std::pair<ConstraintVocab::Key, std::string>> refused_;
-  std::map<ConstraintVocab::Key, std::list<std::pair<ConstraintVocab::Key, std::string>>::iterator> refused_index_;
+  std::list<std::pair<Digest, std::string>> refused_;
+  std::map<Digest, std::list<std::pair<Digest, std::string>>::iterator> refused_index_;
   std::thread worker_;
 };
 

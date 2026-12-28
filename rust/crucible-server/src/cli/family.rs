@@ -195,9 +195,9 @@ pub enum PackedRowCapPolicy {
     Standard,
     /// One anchor and up to seven DFly2-LC proposals per slot.
     Dfly,
-    /// Qwen4 MoE and Qwen4 dense scale packed pass rows linearly (`decoders * 4`, clamped to 16..=32).
+    /// Qwen4 MoE and Qwen4 dense use 8 rows at C=1..2, 24 at C=3, and `decoders * 4` clamped to 16..=32 from C=4.
     Qwen4Linear4x,
-    /// Flash-Next at `AR_DECODERS` decoders reaches full `PACKED_ROWS`.
+    /// Flash-Next widens to `DEFAULT_PACKED_ROWS` (16) at C=2..3 and reaches full `PACKED_ROWS` (32) at `AR_DECODERS`.
     FlashNextArFull,
 }
 

@@ -1876,7 +1876,7 @@ int main() {
     assert(fixed8 == fixed16 && fixed8 == automatic);
     bool wide = false, narrow_after = false;
     for (const auto& [decoders, rows] : passes_auto) {
-      assert(rows <= (decoders >= 4 ? crucible::kPackedRows : 8));
+      assert(rows <= crucible::PackedPassRowCap(crucible::kPackedRows, crucible::kWideDecoders, decoders));
       if (decoders >= 4) wide |= rows > 8;
       else if (wide) narrow_after = true;
     }
@@ -2223,10 +2223,18 @@ int main() {
   // The automatic cap changes as decoders finish. Check both the draft budget and the emitted tokens.
   {
     assert(crucible::kArDecoders == 8 && crucible::kBatchedMtpDecoders == 9);
-    for (int c = 1; c <= 3; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 8);
 #ifdef QWEN4_MODEL_TARGET
+    assert(crucible::PackedPassRowCap(16, 4, 1) == 8);
+    assert(crucible::PackedPassRowCap(16, 4, 2) == 8);
+    assert(crucible::PackedPassRowCap(16, 4, 3) == 24);
+    assert(crucible::PackedPassRowCap(8, 4, 3) == 8);
     for (int c = 4; c <= 8; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c * 4);
 #else
+    assert(crucible::PackedPassRowCap(16, 4, 1) == 8);
+    assert(crucible::PackedPassRowCap(16, 4, 2) == 16);
+    assert(crucible::PackedPassRowCap(16, 4, 3) == 16);
+    assert(crucible::PackedPassRowCap(8, 4, 2) == 8);
+    assert(crucible::PackedPassRowCap(8, 4, 3) == 8);
     for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
     assert(crucible::PackedPassRowCap(16, 4, 8) == crucible::kPackedRows);
 #endif
@@ -2331,7 +2339,7 @@ int main() {
         if (ids.size() == 8) saw_c8 = true;
         if (ids.size() == 4) saw_c4_spec = true;
       } else {
-        assert(width <= 8);
+        assert(width <= expected_cap);
       }
     }
     assert(saw_c8 && saw_c4_spec);
@@ -2339,6 +2347,90 @@ int main() {
       const size_t lim = lim_of(id);
       const auto& got = tokens[id];
       assert(got.size() == lim);
+      int cur = int(id * 3 + 1) % 16;
+      for (int tok : got) {
+        cur = (cur + 1) % 16;
+        assert(tok == cur);
+      }
+    }
+  }
+
+  // MaxPackedCap scans 1..slots_ (non-monotonic caps: Qwen4 C=3 uses 24 while C=4 uses 16, C=5 uses 20),
+  // and dynamic VerifyStep checks exact C=3 -> C=2 -> C=1 pass widths on both targets.
+  {
+    for (int slots : {4, 5}) {
+      MockEngine eng; eng.prefill_rows = 4;
+      crucible::BatchSession<MockEngine> sess(eng, slots);
+      sess.SetPassRows(crucible::kDefaultPackedRows, crucible::kWideDecoders);
+#ifdef QWEN4_MODEL_TARGET
+      assert(sess.MaxPackedCap() == 24);
+#else
+      assert(sess.MaxPackedCap() == 16);
+#endif
+      MockEngine eng16; eng16.prefill_rows = 4; eng16.max_pass_rows = 16;
+      crucible::BatchSession<MockEngine> sess16(eng16, slots);
+      sess16.SetPassRows(crucible::kDefaultPackedRows, crucible::kWideDecoders);
+      assert(sess16.MaxPackedCap() == 16);
+    }
+
+    MockEngine engine; engine.prefill_rows = 4;
+    crucible::BatchSession<MockEngine> session(engine, 4);
+    crucible::BatchSpecHooks hooks;
+    hooks.check = [](const crucible::ServeRequest&) { return std::string(); };
+    hooks.open = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+    hooks.chunk = [](uint64_t, size_t, int, bool) {};
+    hooks.first = [](uint64_t, int) {};
+    hooks.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last}; };
+    hooks.close = [](uint64_t) {};
+    hooks.want = [](uint64_t, int) { return 7; };
+    hooks.propose = [](uint64_t, int last, size_t, uint64_t, int cap) {
+      std::vector<int> rows{last};
+      for (int k = 0; k < cap; ++k) rows.push_back((rows.back() + 1) % 16);
+      return crucible::VerifySpan{-1, rows, 0, 1};
+    };
+    hooks.accept = [](uint64_t, int, std::span<const int> greedy) { return std::vector<int>(greedy.begin(), greedy.end()); };
+    hooks.settle = [] {};
+    session.SetSpecHooks(hooks);
+    session.SetPassRows(crucible::kDefaultPackedRows, crucible::kWideDecoders);
+
+    auto lim_of = [](uint64_t id) -> size_t { return id == 1 ? 8 : (id == 2 ? 16 : 24); };
+    std::vector<uint64_t> ids{1, 2, 3};
+    std::map<uint64_t, std::vector<int>> tokens;
+    for (uint64_t id : ids) {
+      auto r = Request(int(id * 3 + 1) % 16, int(lim_of(id)));
+      r.spec = 7;
+      for (const auto& ev : session.Open(id, r)) if (ev.token) tokens[id].push_back(*ev.token);
+    }
+    bool saw_c3 = false, saw_c2 = false, saw_c1 = false;
+    while (!ids.empty()) {
+      std::erase_if(ids, [&](uint64_t id) { return tokens[id].size() >= lim_of(id); });
+      if (ids.empty()) break;
+      for (const auto& ev : session.VerifyStep(ids)) if (ev.token) tokens[ev.request_id].push_back(*ev.token);
+      const int width = engine.pass_widths.back();
+      const int expected_cap = crucible::PackedPassRowCap(session.PassRows(), session.WideFrom(), int(ids.size()));
+      if (ids.size() == 3) {
+#ifdef QWEN4_MODEL_TARGET
+        assert(expected_cap == 24 && width == 24);
+#else
+        assert(expected_cap == 16 && width == 16);
+#endif
+        saw_c3 = true;
+      } else if (ids.size() == 2) {
+#ifdef QWEN4_MODEL_TARGET
+        assert(expected_cap == 8 && width == 8);
+#else
+        assert(expected_cap == 16 && width == 16);
+#endif
+        saw_c2 = true;
+      } else if (ids.size() == 1) {
+        assert(expected_cap == 8 && width <= 8);
+        saw_c1 = true;
+      }
+    }
+    assert(saw_c3 && saw_c2 && saw_c1);
+    for (uint64_t id = 1; id <= 3; ++id) {
+      const auto& got = tokens[id];
+      assert(got.size() == lim_of(id));
       int cur = int(id * 3 + 1) % 16;
       for (int tok : got) {
         cur = (cur + 1) % 16;

@@ -81,6 +81,7 @@
     "build/tests/inkling2_gated_ablation_test": 34.12,
     "build/tests/kv_eviction_property_test": 65.0,
     "build/tests/kv_page_pool_test": 17.38,
+    "build/tests/kv_spill_policy_test": 15.0,
     "build/tests/kv_spill_store_test": 20.0,
     "build/tests/kv_spill_thermal_test": 23.05,
     "build/tests/kv_transition_test": 12.27,

@@ -1,7 +1,8 @@
 //! Golden prompts from mistral-common 2.0.0rc1, ChatCompletionRequest.from_openai,
 //! MistralTokenizer.encode_chat_completion, and the Nano Preview v15 tekken.json.
 use crucible_chat::nemochonk::{
-    dropped_controls, is_control, prompt, prompt_with_replies, render, Parser, Segment, Tekken,
+    append_empty_think, dropped_controls, is_control, prompt, prompt_with_replies, render, Parser, Segment, Tekken,
+    END_THINK, EOS, THINK,
 };
 use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
@@ -484,4 +485,44 @@ fn is_control_matches_exact_v15_control_table() {
     for invalid in [0u32, 11, 14, 15, 16, 19, 31, 33, 38, 999, 1000, 262_143] {
         assert!(!is_control(invalid), "unexpected control id {invalid}");
     }
+}
+
+#[test]
+fn append_empty_think_only_follows_inst_and_tool_results() {
+    let mut after_inst = vec![Segment::Control(1), Segment::Control(3), Segment::Text("Hi".into()), Segment::Control(4)];
+    append_empty_think(&mut after_inst);
+    assert_eq!(render(&after_inst), "<s>[INST]Hi[/INST][THINK][/THINK]");
+    assert_eq!(
+        &after_inst[after_inst.len() - 3..],
+        &[Segment::Control(4), Segment::Control(THINK), Segment::Control(END_THINK)]
+    );
+    // Calling a second time is a no-op because the last segment is [/THINK] (35).
+    let len_after_once = after_inst.len();
+    append_empty_think(&mut after_inst);
+    assert_eq!(after_inst.len(), len_after_once);
+    assert_eq!(render(&after_inst), "<s>[INST]Hi[/INST][THINK][/THINK]");
+
+    let mut after_tool_results = vec![Segment::Control(7), Segment::Text("ok".into()), Segment::Control(8)];
+    append_empty_think(&mut after_tool_results);
+    assert_eq!(render(&after_tool_results), "[TOOL_RESULTS]ok[/TOOL_RESULTS][THINK][/THINK]");
+    assert_eq!(
+        &after_tool_results[after_tool_results.len() - 3..],
+        &[Segment::Control(8), Segment::Control(THINK), Segment::Control(END_THINK)]
+    );
+
+    let mut after_eos = vec![Segment::Text("done".into()), Segment::Control(EOS)];
+    append_empty_think(&mut after_eos);
+    assert_eq!(render(&after_eos), "done</s>");
+
+    let mut after_system = vec![Segment::Control(17), Segment::Text("rule".into()), Segment::Control(18)];
+    append_empty_think(&mut after_system);
+    assert_eq!(render(&after_system), "[SYSTEM_PROMPT]rule[/SYSTEM_PROMPT]");
+
+    let mut empty = Vec::new();
+    append_empty_think(&mut empty);
+    assert!(empty.is_empty());
+
+    let mut plain = vec![Segment::Text("plain".into())];
+    append_empty_think(&mut plain);
+    assert_eq!(plain, vec![Segment::Text("plain".into())]);
 }

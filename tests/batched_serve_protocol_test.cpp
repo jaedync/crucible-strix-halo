@@ -1,5 +1,8 @@
 #include "../engine/serve/batched_serve_protocol.h"
 #include "../engine/serve/batched_serve_settings.h"
+#include "../engine/serve/batch_event.h"
+#include "../engine/serve/plugin_batch_protocol.h"
+#include "../engine/runtime/constraint_helper.h"
 #include "../engine/runtime/draft_warmup.h"
 #include <cassert>
 #include <random>
@@ -66,7 +69,38 @@ static void ForkFields() {
   }
 }
 
+static void ConstraintSpecSizeLimit() {
+  for (bool spec_first : {false, true}) {
+    for (size_t bytes : {crucible::kMaxSpecBytes, crucible::kMaxSpecBytes + 1}) {
+      const std::string kind = R"("kind":"json_schema")";
+      const std::string spec = R"("spec":")" + std::string(bytes, ' ') + '"';
+      const std::string obj = "{" + (spec_first ? spec + "," + kind : kind + "," + spec) + "}";
+      const auto check = [&](auto parse) {
+        try {
+          const auto parsed = parse();
+          assert(bytes == crucible::kMaxSpecBytes && parsed.spec.size() == bytes);
+        } catch (const std::runtime_error& error) {
+          assert(bytes > crucible::kMaxSpecBytes);
+          assert(std::string(error.what()) == "constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB");
+          assert(!crucible::IsRecoverableBatchError(error, "open", false));
+        }
+      };
+      check([&] {
+        const auto cmd = crucible::ParseBatchCommand(
+            R"({"op":"open","request_id":1,"request":{"ids":[1],"spec":0,"constraint":)" + obj + "}}", 32);
+        assert(cmd.request && cmd.request->constraint);
+        return *cmd.request->constraint;
+      });
+      check([&] {
+        st::Scanner scanner(obj, "constraint", true);
+        return crucible::ParseConstraintSpecObj(scanner);
+      });
+    }
+  }
+}
+
 int main() {
+  ConstraintSpecSizeLimit();
   GeneratedRequests();
   ForkFields();
   using crucible::ParseBatchCommand;

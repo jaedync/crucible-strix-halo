@@ -2,26 +2,79 @@
 // Host only: inspects top-level model_type in config.json without reading weights.
 #pragma once
 
-#include <fstream>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <optional>
-#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../../exl3/safetensors.h"
 
 namespace crucible::inkling2 {
 
 inline constexpr char kModelType[] = "inkling2_loop";
+inline constexpr size_t kMaxConfigBytes = 1ULL << 20;
 
-// Returns true iff DIR/config.json is a JSON object whose top-level model_type is "inkling2_loop".
-// Nested objects do not count; any read or parse failure returns false so the caller fails closed.
-inline bool IsInkling2Checkpoint(const std::string& dir) noexcept {
+inline std::string ReadConfigFileBounded(const std::string& path, size_t max_bytes = kMaxConfigBytes) {
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  };
+  // Omit O_NOFOLLOW so Hugging Face snapshot symlinks to ../../blobs/<sha256> remain valid.
+  const FdGuard guard{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+  if (guard.fd < 0) {
+    throw std::runtime_error("inkling2: cannot open " + st::BaseName(path) + ": " + std::strerror(errno));
+  }
+  struct stat sb{};
+  if (::fstat(guard.fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+    throw std::runtime_error("inkling2: config file is not a regular file: " + st::BaseName(path));
+  }
+  if (sb.st_size > 0 && uint64_t(sb.st_size) > max_bytes) {
+    throw std::runtime_error("inkling2: config.json exceeds size limit: " + st::BaseName(path));
+  }
+  std::string text;
+  if (sb.st_size > 0) text.reserve(size_t(sb.st_size));
+  char buf[4096];
+  while (true) {
+    const size_t avail = max_bytes - text.size();
+    const size_t want = avail < sizeof(buf) ? avail + 1 : sizeof(buf);
+    const ssize_t got = ::read(guard.fd, buf, want);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error("inkling2: cannot read " + st::BaseName(path) + ": " + std::strerror(errno));
+    }
+    if (got == 0) break;
+    if (size_t(got) > avail) {
+      throw std::runtime_error("inkling2: config.json exceeds size limit: " + st::BaseName(path));
+    }
+    text.append(buf, size_t(got));
+  }
+  return text;
+}
+
+inline bool RegularFileExistsNonBlocking(const std::string& path) {
+  // Omit O_NOFOLLOW so Hugging Face snapshot symlinks to ../../blobs/<sha256> remain valid.
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    if (errno == ENOENT) return false;
+    throw std::runtime_error("inkling2: cannot open " + st::BaseName(path) + ": " + std::strerror(errno));
+  }
+  struct stat sb{};
+  const bool ok = (::fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode));
+  ::close(fd);
+  if (!ok) {
+    throw std::runtime_error("inkling2: sidecar is not a regular file: " + st::BaseName(path));
+  }
+  return true;
+}
+
+inline bool IsInkling2ConfigText(const std::string& text) noexcept {
   try {
-    std::ifstream f(dir + "/config.json", std::ios::binary);
-    if (!f) return false;
-    std::stringstream ss;
-    ss << f.rdbuf();
-    const std::string text = ss.str();
     st::Scanner s(text, "config.json", /*recover=*/true);
     std::optional<std::string> type;
     s.Expect('{');
@@ -39,6 +92,16 @@ inline bool IsInkling2Checkpoint(const std::string& dir) noexcept {
     s.Expect('}');
     s.Finish();
     return type && *type == kModelType;
+  } catch (...) {
+    return false;
+  }
+}
+
+// Returns true iff DIR/config.json is a JSON object whose top-level model_type is "inkling2_loop".
+// Nested objects do not count; any read or parse failure returns false so the caller fails closed.
+inline bool IsInkling2Checkpoint(const std::string& dir) noexcept {
+  try {
+    return IsInkling2ConfigText(ReadConfigFileBounded(dir + "/config.json"));
   } catch (...) {
     return false;
   }

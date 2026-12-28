@@ -8,6 +8,7 @@
 //! a write to /dev/shm removes the partial files and writes the request to the temp folder once.
 use super::VisionImage;
 use crate::error::ApiError;
+use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
@@ -23,17 +24,33 @@ pub const PREFIX: &str = "crucible-vision-";
 pub const SHM_MARGIN: u64 = 16 << 20;
 pub const NO_ROOM: &str = "The server has no room for the image pixels. Try again later.";
 
-/// tempfile.gettempdir(): TMPDIR, TEMP or TMP when it names a directory, else /tmp.
-pub fn temp_dir() -> PathBuf {
+/// Environment variables that pixel staging and C++ temp_directory_path read.
+pub const TEMP_ENV_NAMES: [&str; 4] = ["TMPDIR", "TEMP", "TMP", "TEMPDIR"];
+
+fn resolve_temp_dir<F, P>(mut lookup: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<P>,
+    P: Into<PathBuf>,
+{
     for name in ["TMPDIR", "TEMP", "TMP"] {
-        if let Some(value) = std::env::var_os(name) {
-            let path = PathBuf::from(value);
+        if let Some(value) = lookup(name) {
+            let path = value.into();
             if path.is_dir() {
                 return path;
             }
         }
     }
     PathBuf::from("/tmp")
+}
+
+/// tempfile.gettempdir(): TMPDIR, TEMP or TMP when it names a directory, else /tmp.
+pub fn temp_dir() -> PathBuf {
+    resolve_temp_dir(|name| std::env::var_os(name))
+}
+
+/// Return the temp directory for pixel staging from an explicit environment map.
+pub fn temp_dir_from(environ: &IndexMap<String, String>) -> PathBuf {
+    resolve_temp_dir(|name| environ.get(name).map(PathBuf::from))
 }
 
 pub fn default_root() -> PathBuf {
@@ -396,3 +413,46 @@ pub fn remove_stale(root: &Path) {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod temp_dir_tests {
+    use super::*;
+    use tests::Scratch;
+
+    fn env_map(pairs: &[(&str, &str)]) -> IndexMap<String, String> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    #[test]
+    fn temp_dir_from_prefers_valid_tmpdir_then_temp_then_tmp_else_slash_tmp() {
+        let scratch = Scratch::new();
+        let dir_tmpdir = scratch.dir("tmpdir");
+        let dir_temp = scratch.dir("temp");
+        let dir_tmp = scratch.dir("tmp");
+        let dir_tempdir = scratch.dir("tempdir");
+        let plain_file = scratch.dir("holder").join("not-a-dir");
+        fs::write(&plain_file, b"x").expect("write file");
+        let missing = scratch.dir("missing-parent").join("absent");
+
+        let s_tmpdir = dir_tmpdir.to_string_lossy().into_owned();
+        let s_temp = dir_temp.to_string_lossy().into_owned();
+        let s_tmp = dir_tmp.to_string_lossy().into_owned();
+        let s_tempdir = dir_tempdir.to_string_lossy().into_owned();
+        let s_file = plain_file.to_string_lossy().into_owned();
+        let s_missing = missing.to_string_lossy().into_owned();
+
+        // Valid TMPDIR wins over TEMP and TMP.
+        assert_eq!(temp_dir_from(&env_map(&[("TMPDIR", &s_tmpdir), ("TEMP", &s_temp), ("TMP", &s_tmp)])), dir_tmpdir);
+        // Unset TMPDIR falls back to TEMP before TMP.
+        assert_eq!(temp_dir_from(&env_map(&[("TEMP", &s_temp), ("TMP", &s_tmp)])), dir_temp);
+        // Nonexistent TMPDIR is skipped in favor of TEMP.
+        assert_eq!(temp_dir_from(&env_map(&[("TMPDIR", &s_missing), ("TEMP", &s_temp)])), dir_temp);
+        // File path or empty string in TMPDIR is skipped in favor of TMP.
+        assert_eq!(temp_dir_from(&env_map(&[("TMPDIR", &s_file), ("TMP", &s_tmp)])), dir_tmp);
+        assert_eq!(temp_dir_from(&env_map(&[("TMPDIR", ""), ("TEMP", &s_temp)])), dir_temp);
+        // TEMPDIR is ignored by pixel staging, matching temp_dir().
+        assert_eq!(temp_dir_from(&env_map(&[("TEMPDIR", &s_tempdir)])), PathBuf::from("/tmp"));
+        // Empty environment falls back to /tmp.
+        assert_eq!(temp_dir_from(&env_map(&[])), PathBuf::from("/tmp"));
+    }
+}

@@ -6,7 +6,7 @@ use super::backend::{
     validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions, LOOKUP_DEPTH,
     QUEUED_SECONDS,
 };
-use super::batch_backend::{spawn_worker_or_close, Closer};
+use super::batch_backend::{spawn_worker_or_close, Closer, WorkerDoneGuard};
 use super::clock::{Clock, SystemClock};
 use super::engine_messages::ENGINE_REJECTED;
 use super::error::{SchedError, SchedResult};
@@ -98,8 +98,7 @@ impl EngineBackend {
     pub fn start(options: SerialOptions) -> SchedResult<Arc<EngineBackend>> {
         Self::start_with_worker(options, |shared, link, worker_done| {
             std::thread::Builder::new().name("serial-worker".into()).spawn(move || {
-                serial_work(&shared, link.as_ref());
-                worker_done.set();
+                serial_work(&shared, link.as_ref(), &worker_done);
             })
         })
     }
@@ -218,7 +217,8 @@ pub fn serial_submit(
 }
 
 /// server/backend.py: EngineBackend._work. One job at a time: the payload line, then the events to done or error.
-pub fn serial_work(shared: &Shared, link: &dyn EngineLink) {
+pub fn serial_work(shared: &Arc<Shared>, link: &dyn EngineLink, worker_done: &Arc<Event>) {
+    let _done = WorkerDoneGuard::new(shared.clone(), worker_done.clone(), SERIAL_FAILED);
     while !shared.closed.is_set() {
         let Some(job) = shared.jobs.get_timeout(0.1) else { continue };
         if job.is_cancelled() {
@@ -227,9 +227,11 @@ pub fn serial_work(shared: &Shared, link: &dyn EngineLink) {
         }
         shared.active_count.store(1, std::sync::atomic::Ordering::Relaxed);
         if let Err(error) = serial_run(shared, link, &job) {
-            shared.emit(&lines::worker_error_line(&error));
-            let cause = stop_cause(shared, &error, SERIAL_FAILED);
-            shared.deliver_waiting(&job, error_event(&cause));
+            if !shared.closed.is_set() {
+                shared.emit(&lines::worker_error_line(&error));
+                let cause = stop_cause(shared, &error, SERIAL_FAILED);
+                shared.deliver_waiting(&job, error_event(&cause));
+            }
         }
         shared.forget_job(&job);
         shared.active_count.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -425,5 +427,135 @@ mod worker_spawn_tests {
         // SAFETY: waitpid(WNOHANG) checks whether the subprocess was already reaped by closer.close().
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn serial_worker_panic_sets_fatal_notifies_waiting_job_and_signals_done() {
+        use super::super::testkit::request;
+
+        struct PanicOnSendLink;
+
+        impl EngineLink for PanicOnSendLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                panic!("injected serial worker panic");
+            }
+            fn recv(&self, _timeout: f64) -> Option<Value> {
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                Some(0)
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                Some(0)
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                Ok(())
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                true
+            }
+        }
+
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(lines::CaptureSink::default()),
+        ));
+        let link: Arc<dyn EngineLink> = Arc::new(PanicOnSendLink);
+        let worker_done = Arc::new(Event::new());
+        let job = serial_submit(&shared, &[1, 2], &request(2), &SubmitOptions::new()).expect("submit");
+
+        let shared_w = shared.clone();
+        let link_w = link.clone();
+        let done_w = worker_done.clone();
+        let handle = std::thread::spawn(move || {
+            serial_work(&shared_w, link_w.as_ref(), &done_w);
+        });
+
+        let done = worker_done.wait(2.0);
+        let fatal = shared.fatal();
+        let closed = shared.closed.is_set();
+        let ev = job.events.get_timeout(0.5);
+        shared.close_jobs();
+        let _ = handle.join();
+
+        assert!(done, "worker_done must be set when serial worker panics");
+        assert_eq!(fatal.as_deref(), Some(SERIAL_FAILED));
+        assert!(closed, "shared.closed must be set when serial worker panics");
+        let ev = ev.expect("waiting job must receive terminal error event");
+        assert_eq!(ev.get("event").and_then(Value::as_str), Some("error"));
+        assert_eq!(ev.get("error").and_then(Value::as_str), Some(SERIAL_FAILED));
+    }
+
+    #[test]
+    fn clean_serial_close_leaves_fatal_unset_and_logs_no_worker_error() {
+        use super::super::testkit::request;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockingSerialLink {
+            sent: Event,
+            stopped: Event,
+            exited: AtomicBool,
+        }
+
+        impl EngineLink for BlockingSerialLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                self.sent.set();
+                Ok(())
+            }
+            fn recv(&self, timeout: f64) -> Option<Value> {
+                self.stopped.wait(timeout);
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                self.exited.load(Ordering::Acquire).then_some(0)
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                self.poll()
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                self.exited.store(true, Ordering::Release);
+                self.stopped.set();
+                Ok(())
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                true
+            }
+        }
+
+        let sink = Arc::new(lines::CaptureSink::default());
+        let shared = Arc::new(Shared::new(EngineConfig::default(), Arc::new(SystemClock), sink.clone()));
+        let link = Arc::new(BlockingSerialLink {
+            sent: Event::new(),
+            stopped: Event::new(),
+            exited: AtomicBool::new(false),
+        });
+        let closer = Closer::new(shared.clone(), link.clone());
+        let worker_done = Arc::new(Event::new());
+
+        let shared_w = shared.clone();
+        let link_w = link.clone();
+        let done_w = worker_done.clone();
+        let handle = std::thread::spawn(move || {
+            serial_work(&shared_w, link_w.as_ref(), &done_w);
+        });
+        *lock(&closer.worker) = Some(handle);
+
+        let _job = serial_submit(&shared, &[1, 2], &request(2), &SubmitOptions::new()).expect("submit");
+        assert!(link.sent.wait(2.0), "serial worker must send prompt before close");
+
+        closer.close().expect("clean serial close");
+        assert!(worker_done.wait(2.0), "serial worker must finish");
+        assert_eq!(shared.fatal(), None, "clean serial close must leave fatal unset");
+        assert!(
+            sink.bodies("crucible_worker_error").is_empty(),
+            "clean serial close must not emit crucible_worker_error"
+        );
     }
 }

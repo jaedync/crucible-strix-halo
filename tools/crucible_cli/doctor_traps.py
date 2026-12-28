@@ -196,7 +196,7 @@ def _strix_halo_host_traps(host, s, add, total_mem_kb, fit, distro, gtt):
             in_ctr = _is_container(host)
             where = " in a container" if in_ctr else ""
             fix_msg = (
-                "Start the container with --shm-size=4g (or --ipc=host), or remount /dev/shm with at least 2 GiB:\n"
+                "Start the container with --shm-size=4g, or remount /dev/shm with at least 2 GiB:\n"
                 "  sudo mount -o remount,size=4G /dev/shm"
                 if in_ctr
                 else "Remount /dev/shm with at least 2 GiB:\n  sudo mount -o remount,size=4G /dev/shm"

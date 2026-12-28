@@ -207,15 +207,13 @@ void OutstandingFailures() {
   }
   // The next key must not displace a result that its caller has not received.
   const ConstraintSpec extra{"json_object", ""};
-  const auto full = CompileConstraint(*service, extra);
-  assert(full.state == CompileState::kRefused && full.message == kBusyMessage);
+  assert(AwaitCompile(*service, extra).state == CompileState::kReady);
   std::shuffle(specs.begin(), specs.end(), std::mt19937(17));
   for (const auto& spec : specs) {
     const auto status = AwaitCompile(*service, spec);
     assert(status.state == CompileState::kRefused && status.message == HelperMessage(HelperStatus::kHelper));
     assert(AwaitCompile(*service, spec).state == CompileState::kReady);
   }
-  assert(AwaitCompile(*service, extra).state == CompileState::kReady);
   std::puts("PASS: each outstanding failure reaches one poll, then the same grammar compiles");
 }
 
