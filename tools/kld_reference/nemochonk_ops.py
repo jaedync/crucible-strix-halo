@@ -274,8 +274,22 @@ def _causal_topk_block(scores: Tensor, start_pos: int, topk: int) -> Tensor:
     return padded
 
 
-def sparse_mqa(q: Tensor, k_all: Tensor, v_all: Tensor, indices: Tensor) -> Tensor:
+def _sparse_mqa_row(q_row: Tensor, k_all: Tensor, v_all: Tensor, idx_row: Tensor) -> Tensor:
+    """Attend one query row over its exact valid causal keys without padding-width drift."""
+    valid = idx_row[idx_row >= 0]
+    k_sel = k_all.index_select(0, valid)
+    v_sel = v_all.index_select(0, valid)
+    scale = 1.0 / math.sqrt(q_row.shape[-1])
+    logits = torch.stack([k_sel.mv(head_q) for head_q in q_row.float()]) * scale
+    probs = logits.softmax(dim=-1)
+    v_t = v_sel.transpose(0, 1).contiguous()
+    return torch.stack([v_t.mv(head_p) for head_p in probs])
+
+
+def sparse_mqa(q: Tensor, k_all: Tensor, v_all: Tensor, indices: Tensor, *, row_wise: bool = True) -> Tensor:
     """Sparse multi-query NoPE attention over chronologically sorted top-k indices."""
+    if row_wise:
+        return torch.stack([_sparse_mqa_row(q[i], k_all, v_all, indices[i]) for i in range(q.shape[0])])
     rows = indices.clamp_min(0)
     logits = (q.float() @ k_all[rows].transpose(-1, -2)) / math.sqrt(q.shape[-1])
     pad = indices[:, None, :] < 0
@@ -315,7 +329,7 @@ def blocked_dsa_attention(
         for sub0 in range(0, q1 - q0, attn_query_block):
             sub1 = min(sub0 + attn_query_block, q1 - q0)
             out[q0 + sub0:q0 + sub1] = sparse_mqa(
-                query[q0 + sub0:q0 + sub1], k_all, v_all, indices[sub0:sub1]
+                query[q0 + sub0:q0 + sub1], k_all, v_all, indices[sub0:sub1], row_wise=row_wise
             )
     return out
 

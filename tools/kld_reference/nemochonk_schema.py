@@ -27,8 +27,9 @@ def _unique(items):
 def _local(root: Path, name: str) -> Path:
     if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
         raise ValueError("invalid snapshot file name")
-    path = (root / name).resolve(strict=True)
-    if not path.is_relative_to(root) or not path.is_file():
+    base = Path(root).resolve(strict=True)
+    path = (base / name).resolve(strict=True)
+    if not path.is_relative_to(base) or not path.is_file():
         raise ValueError("snapshot file outside local root")
     return path
 
@@ -48,10 +49,12 @@ def int_field(value: Any, name: str, minimum: int = 1) -> int:
     return value
 
 
-def float_field(value: Any, name: str, minimum: float | None = None) -> float:
+def float_field(value: Any, name: str, minimum: float | None = None, *, strict_positive: bool = False) -> float:
     if type(value) not in (int, float) or not np.isfinite(value):
         raise ValueError(f"invalid float field: {name}")
     out = float(value)
+    if strict_positive and out <= 0.0:
+        raise ValueError(f"float field must be positive: {name}")
     if minimum is not None and out < minimum:
         raise ValueError(f"float field out of range: {name}")
     return out
@@ -79,6 +82,10 @@ class VisionConfig:
         for field in ("hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
                       "patch_size", "spatial_merge_size", "max_image_size"):
             int_field(getattr(self, field), field, 1)
+        for field in ("image_token_id", "image_break_token_id", "image_end_token_id"):
+            int_field(getattr(self, field), field, 0)
+        float_field(self.rope_theta, "vision.rope_theta", strict_positive=True)
+        float_field(self.norm_eps, "vision.norm_eps", strict_positive=True)
         if self.num_channels != 3:
             raise ValueError("NemoChonk vision requires 3 RGB channels")
         if self.hidden_size % self.num_attention_heads != 0:
@@ -116,8 +123,8 @@ class VisionConfig:
             patch_size=int_field(raw["patch_size"], "vision.patch_size"),
             spatial_merge_size=int_field(raw["spatial_merge_size"], "vision.spatial_merge_size"),
             max_image_size=int_field(raw.get("max_image_size", raw["image_size"]), "vision.max_image_size"),
-            rope_theta=float_field(raw.get("rope_theta", 10000.0), "vision.rope_theta", 1.0),
-            norm_eps=float_field(raw.get("norm_eps", 1e-5), "vision.norm_eps", 0.0),
+            rope_theta=float_field(raw.get("rope_theta", 10000.0), "vision.rope_theta", strict_positive=True),
+            norm_eps=float_field(raw.get("norm_eps", 1e-5), "vision.norm_eps", strict_positive=True),
         )
 
     def to_params(self) -> dict[str, Any]:
@@ -136,6 +143,7 @@ class VisionConfig:
             "max_image_size": self.max_image_size,
             "patch_size": self.patch_size,
             "rope_theta": self.rope_theta,
+            "norm_eps": self.norm_eps,
             "add_pre_mm_projector_layer_norm": True,
             "adapter_bias": False,
             "projector_gelu_tanh_approximate": True,
@@ -307,6 +315,18 @@ class NemoChonkConfig:
             int_field(getattr(self, field), field, 1)
         if self.n_kv_heads != 1 or not 1 <= self.num_experts_per_tok < self.num_experts:
             raise ValueError("invalid NemoChonk attention or MoE dimensions")
+        float_field(self.norm_eps, "norm_eps", strict_positive=True)
+        float_field(self.index_norm_eps, "index_norm_eps", strict_positive=True)
+        float_field(self.clamp_scale, "clamp_scale", strict_positive=True)
+        float_field(self.routed_scale, "routed_scale", strict_positive=True)
+        float_field(self.index_amax_floor, "index_amax_floor", 0.0)
+        if float_field(self.max_forget, "max_forget", 0.0) > 1.0:
+            raise ValueError("max_forget must be in [0, 1]")
+        if self.gdp_decay_lower_bound is not None:
+            float_field(self.gdp_decay_lower_bound, "gdp_decay_lower_bound")
+        if self.vision is not None:
+            if max(self.vision.image_token_id, self.vision.image_break_token_id, self.vision.image_end_token_id) >= self.vocab_size:
+                raise ValueError("vision token ID outside vocabulary")
         if self.router_bias_space not in ("score", "logit"):
             raise ValueError("router_bias_space must be 'score' or 'logit'")
         if any(w % 32 != 0 for w in (self.dim, self.dense_dim, self.latent_dim, self.shared_dim)):
@@ -377,8 +397,8 @@ class NemoChonkConfig:
             "ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": self.clamp_scale,
             "unemb_logits_in_fp32": True,
             "dsa": {"topk": self.index_topk, "n_heads": self.index_heads, "head_dim": self.index_dim,
-                    "rope_head_dim": 0, "norm_eps": self.index_norm_eps, "sharing": sharing,
-                    "fp8_indexer": True, "fp8_kv_cache": True},
+                    "rope_head_dim": 0, "norm_eps": self.index_norm_eps, "amax_floor": self.index_amax_floor,
+                    "sharing": sharing, "fp8_indexer": True, "fp8_kv_cache": True},
             "moe": {"num_experts": self.num_experts, "num_experts_per_tok": self.num_experts_per_tok,
                     "routed_scale": self.routed_scale, "expert_hidden_dim": self.expert_hidden_dim,
                     "num_shared_experts": self.num_shared_experts, "expert_latent_dim": self.latent_dim,
@@ -494,7 +514,8 @@ class Shards:
 
 
 def load_snapshot_config(root: Path) -> NemoChonkConfig:
-    cfg_name = next((name for name in _CONFIG_FILES if (root / name).is_file()), None)
+    base = Path(root).resolve(strict=True)
+    cfg_name = next((name for name in _CONFIG_FILES if (base / name).is_file()), None)
     if cfg_name is None:
         raise ValueError("missing params.json or config.json in snapshot")
-    return NemoChonkConfig.from_params(read_snapshot_metadata(root, cfg_name))
+    return NemoChonkConfig.from_params(read_snapshot_metadata(base, cfg_name))

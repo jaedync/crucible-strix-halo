@@ -139,7 +139,7 @@ class NemoChonk:
         index_query_block: int = 1024,
         attn_query_block: int = 128,
         full_sequence: bool = True,
-        row_wise: bool | None = None,
+        row_wise: bool = True,
         image_encoder: Callable[[stream.Span, Any], Any] | None = None,
         validate_schema: bool = True,
     ):
@@ -150,7 +150,7 @@ class NemoChonk:
         self.store = store
         self.device = torch.device(device)
         self.full_sequence = bool(full_sequence)
-        self.row_wise = (self.device.type == "cpu") if row_wise is None else bool(row_wise)
+        self.row_wise = bool(row_wise)
         self.image_encoder = image_encoder
         self.head_tile = int_field(head_tile, "head_tile")
         self.index_query_block = int_field(index_query_block, "index_query_block")
@@ -169,6 +169,8 @@ class NemoChonk:
             "params": self.cfg.to_params(),
             "manifest": self.store.manifest_digest(),
             "full_sequence": self.full_sequence,
+            "row_wise": self.row_wise,
+            "device_type": self.device.type,
             "index_query_block": self.index_query_block,
             "attn_query_block": self.attn_query_block,
         }
@@ -518,45 +520,51 @@ class NemoChonk:
         return logits
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
-            tmp.write(data)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-    os.replace(tmp_path, path)
-    fd = os.open(path.parent, os.O_DIRECTORY)
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    _fsync_dir(path.parent)
 
 
 def _atomic_write_stream(path: Path, source) -> str:
     """Stream source to path atomically in bounded chunks and return its SHA-256 hex digest."""
     source.seek(0)
     digest = hashlib.sha256()
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
             while chunk := source.read(_COPY_CHUNK):
                 digest.update(chunk)
                 tmp.write(chunk)
             tmp.flush()
             os.fsync(tmp.fileno())
-        except BaseException:
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
-            raise
-    os.replace(tmp_path, path)
-    fd = os.open(path.parent, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        raise
+    _fsync_dir(path.parent)
     return digest.hexdigest()
 
 
@@ -616,22 +624,31 @@ def _deserialize_routes(raw: bytes, num_rows: int, num_visits: int) -> list[list
     return out
 
 
-def _checkpoint_identity(model: NemoChonk, cases: tuple[stream.Case, ...], arm: str) -> str:
+_HIDDEN_SLOTS = ("hidden.0.f32", "hidden.1.f32")
+_ROUTES_SLOTS = ("routes.0.json", "routes.1.json")
+
+
+def _checkpoint_identity(model: NemoChonk, cases: tuple[stream.Case, ...], arm: str, block_size: int) -> str:
     return schema.sha(schema.canonical({
-        "schema": 1, "arm": arm, "model": model.config_digest(), "cases": _cases_digest(cases),
-        "width": model.width, "vocab_size": model.vocab_size, "visits": list(model.visits),
+        "schema": 1, "arm": arm, "block_size": block_size, "model": model.config_digest(),
+        "cases": _cases_digest(cases), "width": model.width, "vocab_size": model.vocab_size,
+        "visits": list(model.visits),
     }))
 
 
 def _load_checkpoint(ckpt: Path, identity: str, arm: str, total_tokens: int,
                      width: int, num_rows: int, num_visits: int, target):
     state_path = ckpt / "state.json"
+    if state_path.is_symlink():
+        raise ValueError("checkpoint state file cannot be a symlink")
     if not state_path.exists():
         return None
+    if not state_path.is_file():
+        raise ValueError("invalid checkpoint state file")
     state = schema.keys(
         schema.parse(schema.bounded(state_path), strict=True),
         ("schema", "identity_sha256", "arm", "completed_visit", "total_tokens", "width",
-         "hidden_sha256", "routes_sha256"),
+         "hidden_file", "routes_file", "hidden_sha256", "routes_sha256"),
     )
     if (state["schema"] != 1 or state["identity_sha256"] != identity or state["arm"] != arm
             or state["total_tokens"] != total_tokens or state["width"] != width):
@@ -639,7 +656,12 @@ def _load_checkpoint(ckpt: Path, identity: str, arm: str, total_tokens: int,
     completed = state["completed_visit"]
     if type(completed) is not int or not -1 <= completed < num_visits:
         raise ValueError("invalid checkpoint completed_visit")
-    hidden_path, routes_path = ckpt / "hidden.f32", ckpt / "routes.json"
+    hidden_name, routes_name = state["hidden_file"], state["routes_file"]
+    if (hidden_name not in _HIDDEN_SLOTS or routes_name not in _ROUTES_SLOTS
+            or _HIDDEN_SLOTS.index(hidden_name) != _ROUTES_SLOTS.index(routes_name)):
+        raise ValueError("invalid checkpoint slot filenames")
+    slot = _HIDDEN_SLOTS.index(hidden_name)
+    hidden_path, routes_path = ckpt / hidden_name, ckpt / routes_name
     if hidden_path.is_symlink() or not hidden_path.is_file() or routes_path.is_symlink() or not routes_path.is_file():
         raise ValueError("missing or invalid checkpoint files")
     expected_bytes = total_tokens * width * np.dtype(np.float32).itemsize
@@ -650,20 +672,35 @@ def _load_checkpoint(ckpt: Path, identity: str, arm: str, total_tokens: int,
         raise ValueError("checkpoint routes digest mismatch")
     routes = _deserialize_routes(routes_raw, num_rows, completed + 1)
     _copy_verified_file(hidden_path, target, expected_bytes, state["hidden_sha256"])
-    return completed, routes
+    return completed, routes, slot
 
 
 def _save_checkpoint(ckpt: Path, identity: str, arm: str, completed: int,
-                     total_tokens: int, width: int, source, routes: list[list[stream.Route | None]]) -> None:
-    hidden_sha = _atomic_write_stream(ckpt / "hidden.f32", source)
+                     total_tokens: int, width: int, source, routes: list[list[stream.Route | None]],
+                     active_slot: int | None) -> int:
+    slot = 0 if active_slot is None else (active_slot ^ 1)
+    hidden_name, routes_name = _HIDDEN_SLOTS[slot], _ROUTES_SLOTS[slot]
+    hidden_path, routes_path, state_path = ckpt / hidden_name, ckpt / routes_name, ckpt / "state.json"
+    if hidden_path.is_symlink() or routes_path.is_symlink() or state_path.is_symlink():
+        raise ValueError("checkpoint target file cannot be a symlink")
+    hidden_sha = _atomic_write_stream(hidden_path, source)
     routes_bytes = _serialize_routes(routes)
-    _atomic_write(ckpt / "routes.json", routes_bytes)
+    _atomic_write(routes_path, routes_bytes)
     state = {
         "schema": 1, "identity_sha256": identity, "arm": arm, "completed_visit": completed,
         "total_tokens": total_tokens, "width": width,
+        "hidden_file": hidden_name, "routes_file": routes_name,
         "hidden_sha256": hidden_sha, "routes_sha256": schema.sha(routes_bytes),
     }
-    _atomic_write(ckpt / "state.json", schema.canonical(state))
+    _atomic_write(state_path, schema.canonical(state))
+    # Unlink superseded generation payloads only after state.json is durable.
+    old_slot = slot ^ 1
+    for old_name in (_HIDDEN_SLOTS[old_slot], _ROUTES_SLOTS[old_slot]):
+        old_path = ckpt / old_name
+        if not old_path.is_symlink():
+            old_path.unlink(missing_ok=True)
+    _fsync_dir(ckpt)
+    return slot
 
 
 def _prepare_checkpoint_dir(checkpoint_dir: Path) -> Path:
@@ -673,6 +710,9 @@ def _prepare_checkpoint_dir(checkpoint_dir: Path) -> Path:
     ckpt.mkdir(mode=0o700, parents=True, exist_ok=True)
     if ckpt.is_symlink() or not ckpt.is_dir():
         raise ValueError("invalid checkpoint directory")
+    info = ckpt.stat()
+    if info.st_uid != os.getuid() or (info.st_mode & 0o077):
+        raise ValueError("checkpoint directory must be private (owner-only mode 0700)")
     return ckpt
 
 
@@ -692,6 +732,10 @@ def capture_resumable(
     cases = tuple(cases)
     if arm not in ("native", "fp32") or not stream._integer(block_size, 1) or block_size > stream.MAX_QUERIES:
         raise ValueError("invalid precision or query tile")
+    if not stream._integer(memory_bytes, 1):
+        raise ValueError("invalid memory budget")
+    if not model.visits or not stream._integer(model.width, 1) or not stream._integer(model.vocab_size, 1):
+        raise ValueError("invalid adapter dimensions")
     if not cases or len({c.case_id for c in cases}) != len(cases) or any(max(c.ids) >= model.vocab_size for c in cases):
         raise ValueError("invalid case queue or token ID outside vocabulary")
     ckpt = _prepare_checkpoint_dir(checkpoint_dir)
@@ -700,7 +744,7 @@ def capture_resumable(
         for c in cases for p in range(c.prefix_len, len(c.ids))
     )
     total_tokens = sum(len(c.ids) - 1 for c in cases)
-    identity = _checkpoint_identity(model, cases, arm)
+    identity = _checkpoint_identity(model, cases, arm, block_size)
     byte_size = total_tokens * model.width * np.dtype(np.float32).itemsize
     spill_dir = ckpt if scratch is None else scratch
     make_store = lambda: stream.BytesIO() if 2 * byte_size <= memory_bytes else tempfile.TemporaryFile(dir=spill_dir)
@@ -711,13 +755,15 @@ def capture_resumable(
             routes: list[list[stream.Route | None]] = [[] for _ in keys]
             stream._embed(model, cases, block_size, source)
             completed = -1
-            _save_checkpoint(ckpt, identity, arm, completed, total_tokens, model.width, source, routes)
+            active_slot = _save_checkpoint(ckpt, identity, arm, completed, total_tokens, model.width, source, routes, None)
         else:
-            completed, routes = loaded
+            completed, routes, active_slot = loaded
         for visit_pos in range(completed + 1, len(model.visits)):
             stream._visit(model, model.visits[visit_pos], cases, block_size, source, target, routes)
             source, target = target, source
-            _save_checkpoint(ckpt, identity, arm, visit_pos, total_tokens, model.width, source, routes)
+            active_slot = _save_checkpoint(
+                ckpt, identity, arm, visit_pos, total_tokens, model.width, source, routes, active_slot
+            )
         selected = stream._selected(source, cases, len(keys), model.width)
         logits = stream._matrix(model.project(selected), (len(keys), model.vocab_size))
     logits.flags.writeable = False

@@ -722,8 +722,9 @@ def test_resumable_checkpoint_rejects_corruption_and_mismatches(tmp_path, monkey
     with pytest.raises(ValueError, match="symlink|checkpoint"):
         nemochonk.capture_resumable(adapter, cases, arm="native", checkpoint_dir=link)
 
-    # Bit-flip in hidden.f32 must fail digest check.
-    hidden_path = ckpt / "hidden.f32"
+    # Bit-flip in active hidden file must fail digest check.
+    state_doc = json.loads((ckpt / "state.json").read_text(encoding="utf-8"))
+    hidden_path = ckpt / state_doc["hidden_file"]
     original_hidden = hidden_path.read_bytes()
     corrupted = bytearray(original_hidden)
     corrupted[0] ^= 1
@@ -732,8 +733,8 @@ def test_resumable_checkpoint_rejects_corruption_and_mismatches(tmp_path, monkey
         nemochonk.capture_resumable(adapter, cases, arm="native", checkpoint_dir=ckpt)
     hidden_path.write_bytes(original_hidden)
 
-    # Corrupted routes.json must fail digest check.
-    routes_path = ckpt / "routes.json"
+    # Corrupted active routes file must fail digest check.
+    routes_path = ckpt / state_doc["routes_file"]
     original_routes = routes_path.read_bytes()
     routes_path.write_bytes(original_routes + b" ")
     with pytest.raises(ValueError, match="digest|routes"):
@@ -892,7 +893,10 @@ def test_resumable_capture_spills_with_bounded_memory(tmp_path, monkeypatch):
     expected = stream.capture(adapter, [case], arm="native")
     actual = nemochonk.capture_resumable(adapter, [case], arm="native", checkpoint_dir=ckpt, memory_bytes=1)
     np.testing.assert_array_equal(actual.logits.view(np.uint32), expected.logits.view(np.uint32))
-    assert sorted(p.name for p in ckpt.iterdir()) == ["hidden.f32", "routes.json", "state.json"]
+    state_doc = json.loads((ckpt / "state.json").read_text(encoding="utf-8"))
+    assert sorted(p.name for p in ckpt.iterdir()) == sorted([
+        state_doc["hidden_file"], state_doc["routes_file"], "state.json"
+    ])
 
 
 def test_isolation_and_schema_guards(tmp_path, monkeypatch):
@@ -987,3 +991,296 @@ def test_crucible_ref_plan_matches_nemochonk_config():
     cfg = nemochonk.NemoChonkConfig.from_params(_official_nano_params())
     assert nano["vocabulary"] == cfg.vocab_size == 262144
     assert nano["reference_bytes"] == kld_rows.byte_size(1024, cfg.vocab_size)
+
+
+def test_h1_interrupt_mid_checkpoint_save_preserves_prior_generation(tmp_path, monkeypatch):
+    _require_torch()
+    _clean_env(monkeypatch)
+    cfg = _tiny_config(pattern="M-M*EME", vocab_size=37, index_topk=3)
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    _write_synthetic_snapshot(snap, cfg, seed=21, shards=1)
+    cases = (stream.Case("mid-save", (2, 8, 14, 20, 26, 32, 1, 7, 13, 19, 25, 31, 4), 5),)
+
+    adapter = nemochonk.NemoChonk.from_snapshot(snap, device="cpu")
+    expected = stream.capture(adapter, cases, arm="native")
+
+    ckpt = tmp_path / "ckpt"
+    orig_atomic_write = nemochonk._atomic_write
+    routes_writes = 0
+
+    def fail_on_third_routes_write(path: Path, data: bytes) -> None:
+        nonlocal routes_writes
+        if "routes" in path.name:
+            routes_writes += 1
+            if routes_writes == 3:
+                raise KeyboardInterrupt("crash after hidden write, before routes/state commit")
+        orig_atomic_write(path, data)
+
+    monkeypatch.setattr(nemochonk, "_atomic_write", fail_on_third_routes_write)
+    with pytest.raises(KeyboardInterrupt):
+        nemochonk.capture_resumable(adapter, cases, arm="native", checkpoint_dir=ckpt)
+
+    # Prior committed checkpoint must still resume cleanly to bitwise-identical results.
+    monkeypatch.setattr(nemochonk, "_atomic_write", orig_atomic_write)
+    resumed = nemochonk.capture_resumable(adapter, cases, arm="native", checkpoint_dir=ckpt)
+    assert resumed.keys == expected.keys
+    assert resumed.decisions == expected.decisions
+    np.testing.assert_array_equal(resumed.logits.view(np.uint32), expected.logits.view(np.uint32))
+    # Only the latest committed generation files + state.json may remain.
+    remaining = sorted(p.name for p in ckpt.iterdir())
+    assert len(remaining) == 3 and "state.json" in remaining
+
+
+def test_h2_default_row_wise_true_and_prefix_parity_repros(tmp_path, monkeypatch):
+    torch, _ = _require_torch()
+    _clean_env(monkeypatch)
+
+    # Repro 1 (native, 16 experts, prefix_len=24, seed=1) + default row_wise=True even for non-CPU device.
+    cfg_native = nemochonk.NemoChonkConfig(
+        dim=64, vocab_size=37, pattern="M-M*EME", n_heads=2, head_dim=256, dense_dim=128,
+        gdp_heads=2, gdp_key_dim=16, gdp_value_dim=8, index_heads=2, index_dim=128, index_topk=3,
+        num_experts=16, num_experts_per_tok=2, expert_hidden_dim=64, latent_dim=32,
+    )
+    snap1 = tmp_path / "snap1"
+    snap1.mkdir()
+    _write_synthetic_snapshot(snap1, cfg_native, seed=1, shards=1)
+    adapter_native = nemochonk.NemoChonk.from_snapshot(snap1, device="cpu")
+    assert adapter_native.row_wise is True
+    # Verify non-CPU device object still defaults row_wise=True without touching GPU hardware.
+    meta_adapter = nemochonk.NemoChonk(
+        cfg_native, nemochonk.Shards(snap1), device=torch.device("meta"), validate_schema=False
+    )
+    assert meta_adapter.row_wise is True
+
+    case1 = stream.Case("h2-native", tuple((i * 5 + 3) % 37 for i in range(24 + 8)), 24)
+    cap1 = stream.capture(adapter_native, [case1], arm="native")
+    for row in range(8):
+        stream.verify_prefix(adapter_native, case1, cap1, row, arm="native")
+    chunked1 = stream.capture(
+        nemochonk.NemoChonk.from_snapshot(snap1, device="cpu", full_sequence=False),
+        [case1], arm="native", block_size=1,
+    )
+    np.testing.assert_array_equal(cap1.logits.view(np.uint32), chunked1.logits.view(np.uint32))
+
+    # Repro 2 (fp32, dim=256, prefix_len=64, seed=77).
+    cfg_fp32 = nemochonk.NemoChonkConfig(
+        dim=256, vocab_size=37, pattern="M*E", n_heads=2, head_dim=256, dense_dim=256,
+        gdp_heads=2, gdp_key_dim=16, gdp_value_dim=8, index_heads=2, index_dim=128, index_topk=4,
+        num_experts=4, num_experts_per_tok=2, expert_hidden_dim=64, latent_dim=32,
+    )
+    snap2 = tmp_path / "snap2"
+    snap2.mkdir()
+    _write_synthetic_snapshot(snap2, cfg_fp32, seed=77, shards=1)
+    adapter_fp32 = nemochonk.NemoChonk.from_snapshot(snap2, device="cpu")
+    case2 = stream.Case("h2-fp32", tuple((i * 11 + 1) % 37 for i in range(64 + 8)), 64)
+    cap2 = stream.capture(adapter_fp32, [case2], arm="fp32")
+    for row in range(8):
+        stream.verify_prefix(adapter_fp32, case2, cap2, row, arm="fp32")
+
+
+def test_m1_sparse_mqa_and_dsa_prefix_bitwise_invariant_below_topk(tmp_path, monkeypatch):
+    torch, _ = _require_torch()
+    _clean_env(monkeypatch)
+    from tools.kld_reference import nemochonk_ops as ops
+
+    # Direct sparse_mqa / blocked_dsa_attention check when vis_end <= index_topk.
+    gen = torch.Generator().manual_seed(0)
+    total_len = 16
+    prefix_len = 8
+    index_topk = 64  # strictly larger than total_len so vis_end <= index_topk
+    q = torch.randn(total_len, 2, 256, generator=gen)
+    k = torch.randn(total_len, 256, generator=gen)
+    v = torch.randn(total_len, 256, generator=gen)
+    iq = torch.randn(total_len, 2, 128, generator=gen)
+    ik = torch.randn(total_len, 128, generator=gen)
+    iw = torch.randn(total_len, 2, generator=gen)
+
+    # Direct sparse_mqa padding-width invariance check (width 16 vs width 24 with -1 pads).
+    idx16 = torch.full((4, 16), -1, dtype=torch.long)
+    idx24 = torch.full((4, 24), -1, dtype=torch.long)
+    for r in range(4):
+        idx16[r, :r + 1] = torch.arange(r + 1)
+        idx24[r, :r + 1] = torch.arange(r + 1)
+    mqa16 = ops.sparse_mqa(q[:4], k, v, idx16, row_wise=True)
+    mqa24 = ops.sparse_mqa(q[:4], k, v, idx24, row_wise=True)
+    np.testing.assert_array_equal(mqa16.numpy().view(np.uint32), mqa24.numpy().view(np.uint32))
+
+    full_out = ops.blocked_dsa_attention(
+        q, k, v, iq, ik, iw, start_pos=0, index_topk=index_topk,
+        index_query_block=32, attn_query_block=16, row_wise=True,
+    )
+    for p in range(prefix_len, total_len):
+        short_out = ops.blocked_dsa_attention(
+            q[:p], k[:p], v[:p], iq[:p], ik[:p], iw[:p], start_pos=0, index_topk=index_topk,
+            index_query_block=32, attn_query_block=16, row_wise=True,
+        )
+        np.testing.assert_array_equal(
+            full_out[p - 1].numpy().view(np.uint32), short_out[p - 1].numpy().view(np.uint32)
+        )
+
+    # Full adapter verify_prefix with index_topk > sequence length in both arms.
+    cfg = _tiny_config(pattern="*E", vocab_size=37, index_topk=64)
+    _write_synthetic_snapshot(tmp_path, cfg, seed=99, shards=1)
+    adapter = nemochonk.NemoChonk.from_snapshot(tmp_path, device="cpu")
+    case = stream.Case("m1-dsa", tuple((i * 3 + 5) % 37 for i in range(16 + 8)), 16)
+    for arm in ("native", "fp32"):
+        cap = stream.capture(adapter, [case], arm=arm)
+        for row in range(8):
+            stream.verify_prefix(adapter, case, cap, row, arm=arm)
+
+
+def test_m2_checkpoint_hardening_guards(tmp_path, monkeypatch):
+    _require_torch()
+    _clean_env(monkeypatch)
+    cfg = _tiny_config(pattern="M*E", vocab_size=37, index_topk=3)
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    _write_synthetic_snapshot(snap, cfg, seed=14, shards=1)
+    adapter = nemochonk.NemoChonk.from_snapshot(snap, device="cpu")
+    cases = (stream.Case("m2", (1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16), 4),)
+
+    # 1. Invalid memory_bytes (0, -1, True) and invalid adapter dimensions must fail closed.
+    for bad_mem in (0, -1, True):
+        with pytest.raises(ValueError, match="memory"):
+            nemochonk.capture_resumable(adapter, cases, checkpoint_dir=tmp_path / "mem", memory_bytes=bad_mem)
+    for bad_attr in ({"visits": ()}, {"width": 0}, {"vocab_size": 0}):
+        dummy = type("BadAdapter", (), {"visits": (0,), "width": 64, "vocab_size": 37, **bad_attr})()
+        with pytest.raises(ValueError, match="adapter dimensions"):
+            nemochonk.capture_resumable(dummy, cases, checkpoint_dir=tmp_path / "dims")
+
+    # 2. Existing checkpoint_dir with open permissions (0o755) must fail closed.
+    public_dir = tmp_path / "public_ckpt"
+    public_dir.mkdir(mode=0o755)
+    os.chmod(public_dir, 0o755)
+    with pytest.raises(ValueError, match="private|permission|mode"):
+        nemochonk.capture_resumable(adapter, cases, checkpoint_dir=public_dir)
+
+    # 3. Symlink state.json (valid target and dangling) must fail closed.
+    ckpt = tmp_path / "ckpt"
+    nemochonk.capture_resumable(adapter, cases, checkpoint_dir=ckpt)
+    state_path = ckpt / "state.json"
+    real_state = tmp_path / "outside_state.json"
+    real_state.write_bytes(state_path.read_bytes())
+    state_path.unlink()
+    state_path.symlink_to(real_state)
+    with pytest.raises(ValueError, match="symlink|checkpoint"):
+        nemochonk.capture_resumable(adapter, cases, checkpoint_dir=ckpt)
+    state_path.unlink()
+    state_path.symlink_to(tmp_path / "missing_target.json")
+    with pytest.raises(ValueError, match="symlink|checkpoint"):
+        nemochonk.capture_resumable(adapter, cases, checkpoint_dir=ckpt)
+    state_path.unlink()
+    state_path.write_bytes(real_state.read_bytes())
+
+    # 4. Changing row_wise, block_size, or mixing slot pairs must fail closed on resume.
+    other_rw = nemochonk.NemoChonk.from_snapshot(snap, device="cpu", row_wise=False)
+    with pytest.raises(ValueError, match="identity"):
+        nemochonk.capture_resumable(other_rw, cases, checkpoint_dir=ckpt)
+    with pytest.raises(ValueError, match="identity"):
+        nemochonk.capture_resumable(adapter, cases, checkpoint_dir=ckpt, block_size=4)
+    from tools.kld_reference import schema as kld_schema
+
+    tampered = json.loads(state_path.read_text(encoding="utf-8"))
+    tampered["routes_file"] = "routes.1.json" if tampered["hidden_file"] == "hidden.0.f32" else "routes.0.json"
+    state_path.write_bytes(kld_schema.canonical(tampered))
+    with pytest.raises(ValueError, match="slot"):
+        nemochonk.capture_resumable(adapter, cases, checkpoint_dir=ckpt)
+
+    # 5. Failing os.replace inside _atomic_write / _atomic_write_stream cleans up temp files.
+    replace_dir = tmp_path / "replace_fail"
+    replace_dir.mkdir(mode=0o700)
+    monkeypatch.setattr(os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError("injected replace error")))
+    with pytest.raises(OSError, match="injected"):
+        nemochonk._atomic_write(replace_dir / "target.json", b"{}")
+    assert list(replace_dir.iterdir()) == []
+    with pytest.raises(OSError, match="injected"):
+        nemochonk._atomic_write_stream(replace_dir / "target.f32", stream.BytesIO(b"1234"))
+    assert list(replace_dir.iterdir()) == []
+
+
+def test_m3_schema_relative_path_roundtrip_and_direct_validation(tmp_path, monkeypatch):
+    from tools.kld_reference import nemochonk_schema as nschema
+
+    # 1. to_params round-trips dsa.amax_floor and vision.norm_eps.
+    vcfg = nemochonk.VisionConfig(
+        hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
+        norm_eps=2e-5,
+    )
+    cfg = replace(_tiny_config(with_vision=False), index_amax_floor=1e-10, vision=vcfg)
+    params = cfg.to_params()
+    assert params["dsa"]["amax_floor"] == pytest.approx(1e-10)
+    assert params["vision_encoder"]["norm_eps"] == pytest.approx(2e-5)
+    parsed = nemochonk.NemoChonkConfig.from_params(params)
+    assert parsed == cfg
+
+    # 2. load_snapshot_config works on a relative Path.
+    snap = tmp_path / "rel_snap"
+    snap.mkdir()
+    (snap / "params.json").write_text(json.dumps(params), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    loaded = nschema.load_snapshot_config(Path("rel_snap"))
+    assert loaded == cfg
+
+    # 3. Direct constructor validation rejects invalid floats and negative token IDs.
+    with pytest.raises(ValueError):
+        nemochonk.VisionConfig(image_token_id=-1)
+    with pytest.raises(ValueError):
+        nemochonk.VisionConfig(rope_theta=0.0)
+    with pytest.raises(ValueError):
+        nemochonk.VisionConfig(norm_eps=0.0)
+    with pytest.raises(ValueError):
+        nemochonk.VisionConfig(norm_eps=-1e-5)
+    for bad_kwargs in (
+        {"clamp_scale": 0.0},
+        {"clamp_scale": -1.0},
+        {"norm_eps": 0.0},
+        {"index_norm_eps": 0.0},
+        {"index_amax_floor": -1e-6},
+        {"routed_scale": 0.0},
+        {"max_forget": -0.1},
+        {"max_forget": 1.5},
+        {"gdp_decay_lower_bound": math.nan},
+    ):
+        with pytest.raises(ValueError):
+            replace(cfg, **bad_kwargs)
+
+
+def test_l1_focused_ops_and_split_vision_span(tmp_path, monkeypatch):
+    torch, _ = _require_torch()
+    _clean_env(monkeypatch)
+    from tools.kld_reference import nemochonk_ops as ops
+    from tests.nemochonk import test_vision_parity as vp
+
+    # 1. fp8_cache with amax_floor > 0 produces a positive power-of-two scale on all-zero groups.
+    zeros = torch.zeros((2, 128), dtype=torch.float32)
+    raw, scales = ops.fp8_cache(zeros, group=128, amax_floor=1e-10)
+    assert bool(raw.eq(0).all())
+    assert bool((scales > 0.0).all()) and bool(torch.isfinite(scales).all())
+
+    # 2. route_experts with bias_space="logit" ranks by logits + bias before sigmoid.
+    logits = torch.tensor([[0.0, 1.0, 2.0, -1.0]])
+    bias = torch.tensor([5.0, 0.0, 0.0, 0.0])
+    ids, weights, ranking = ops.route_experts(logits, bias, topk=2, routed_scale=3.16, bias_space="logit")
+    assert ids.tolist() == [[0, 2]]
+    expected_rank = logits + bias
+    torch.testing.assert_close(ranking, expected_rank)
+    raw_sel = logits.sigmoid().gather(1, ids)
+    torch.testing.assert_close(weights, raw_sel / raw_sel.sum(dim=-1, keepdim=True) * 3.16)
+
+    # 3. Vision span split across multiple embedding blocks (block_size=3) matches unsplit capture bit-for-bit.
+    cfg = _tiny_config(pattern="M*E", vocab_size=37, index_topk=5, with_vision=True)
+    _write_synthetic_snapshot(tmp_path, cfg, seed=315, shards=2, include_vision=True)
+    rng = np.random.default_rng(78)
+    rgb = rng.integers(0, 256, size=(56, 84, 3), dtype=np.uint8)
+    img_tokens = tuple(vp.mistral_image_tokens(3, 2))
+    all_ids = (1, 5, *img_tokens, 7, 8, 2, 4, 6, 9, 14, 15, 16, 17)
+    span = stream.Span(2, 2 + len(img_tokens), rgb.tobytes())
+    axes = tuple((i, i, i) for i in range(len(all_ids) - 1))
+    case = stream.Case("vision-split", all_ids, 2 + len(img_tokens) + 2, images=(span,), axes=axes)
+
+    adapter = nemochonk.NemoChonk.from_snapshot(tmp_path, device="cpu")
+    unsplit = stream.capture(adapter, [case], arm="native", block_size=32)
+    split = stream.capture(adapter, [case], arm="native", block_size=3)
+    np.testing.assert_array_equal(unsplit.logits.view(np.uint32), split.logits.view(np.uint32))
+    assert unsplit.decisions == split.decisions
