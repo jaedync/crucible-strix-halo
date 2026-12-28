@@ -87,18 +87,85 @@ fn png_counts_output_before_a_zlib_error() {
 }
 
 #[test]
+fn sec05_png_charges_keywords_profile_names_and_uncompressed_itxt_before_utf8() {
+    let big_key = vec![b'k'; SAFEBLOCK - 1];
+    // 1. tEXt keyword length must be charged even when value is empty.
+    let text_kw = chunk(b"tEXt", &[big_key.as_slice(), b"\0"].concat());
+    let png = gray_png(&text_kw.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    // 2. zTXt keyword length must be charged even with minimal compressed value.
+    let ztxt_kw = chunk(b"zTXt", &[big_key.as_slice(), b"\0\0", &compress(b"")].concat());
+    let png = gray_png(&ztxt_kw.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    // 3. iCCP profile name length must be charged even with minimal compressed profile.
+    let iccp_name = chunk(b"iCCP", &[big_key.as_slice(), b"\0\0", &compress(b"")].concat());
+    let png = gray_png(&iccp_name.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    // 4. iTXt keyword + lang + translated keyword lengths must be charged.
+    let itxt_kw = chunk(b"iTXt", &[big_key.as_slice(), b"\0\0\0\0\0"].concat());
+    let png = gray_png(&itxt_kw.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    let itxt_lang = chunk(b"iTXt", &[b"k\0\0\0", big_key.as_slice(), b"\0\0"].concat());
+    let png = gray_png(&itxt_lang.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+
+    // 5. Uncompressed iTXt with invalid UTF-8 payload must still charge v.len().
+    let bad_utf8 = vec![0xffu8; SAFEBLOCK];
+    let itxt_bad = chunk(b"iTXt", &[b"k\0\0\0\0\0", bad_utf8.as_slice()].concat());
+    let png = gray_png(&itxt_bad.repeat(65), &[]);
+    assert_eq!(open(&png, 1).err(), Some(PilError::Fail("Too much memory used in text chunks".into())));
+}
+
+#[test]
 fn png_metadata_shares_one_budget_across_idat_and_preserves_pixels() {
-    let text = chunk(b"zTXt", &[&b"key\0\0"[..], &compress(&vec![b'x'; SAFEBLOCK])].concat());
+    let text = chunk(b"zTXt", &[&b"key\0\0"[..], &compress(&vec![b'x'; SAFEBLOCK - 3])].concat());
     let more = chunk(b"iTXt", &[&b"more\0\x01\0\0\0"[..], &compress(b"y")].concat());
     let decode = |png: &[u8]| open(png, 1)?.load();
     let plain = decode(&gray_png(&[], &[])).expect("plain PNG");
     assert_eq!(plain.im.data, [73]);
     assert_eq!(decode(&gray_png(&text, &more)), Ok(plain.clone()));
-    let utf8 = compress("é".repeat(SAFEBLOCK / 2).as_bytes());
+    let utf8 = compress("é".repeat((SAFEBLOCK - 4) / 2).as_bytes());
     let international = chunk(b"iTXt", &[&b"note\0\x01\0\0\0"[..], &utf8].concat());
     let full = [text.repeat(32), international.repeat(32)].concat();
     assert_eq!(decode(&gray_png(&full, &[])), Ok(plain));
     assert_eq!(decode(&gray_png(&full, &more)), fail("Too much memory used in text chunks"));
+}
+
+#[test]
+fn sec05_open_and_load_with_text_budget_deduct_across_phases_and_on_too_large_error() {
+    // Pre-IDAT (100 bytes) + post-IDAT (100 bytes) deducts 200 bytes from shared budget.
+    let pre = chunk(b"zTXt", &[&b"k\0\0"[..], &compress(&[b'a'; 99])].concat());
+    let post = chunk(b"zTXt", &[&b"k\0\0"[..], &compress(&[b'b'; 99])].concat());
+    let png = gray_png(&pre, &post);
+    let mut budget = 250usize;
+    let opened = open_with_text_budget(&png, 1, &mut budget).expect("pre fits");
+    assert_eq!(budget, 150);
+    let _loaded = opened.load_with_text_budget(&mut budget).expect("post fits");
+    assert_eq!(budget, 50);
+
+    // Bounded::TooLarge on a chunk > MAX_TEXT_CHUNK must still deduct cap (MAX_TEXT_CHUNK) from budget.
+    let huge = chunk(b"zTXt", &[&b"\0\0"[..], &compress(&vec![b'z'; SAFEBLOCK + 16])].concat());
+    let png_huge = gray_png(&huge, &[]);
+    let mut big_budget = 2 * SAFEBLOCK;
+    assert_eq!(
+        open_with_text_budget(&png_huge, 1, &mut big_budget).err(),
+        Some(PilError::Fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK".into()))
+    );
+    assert_eq!(big_budget, SAFEBLOCK, "TooLarge must charge cap to shared text budget");
+
+    // Bounded::TooLarge when remaining < MAX_TEXT_CHUNK reports text-memory limit and drains budget to 0.
+    let medium = chunk(b"zTXt", &[&b"\0\0"[..], &compress(&[b'm'; 1000])].concat());
+    let png_med = gray_png(&medium, &[]);
+    let mut small_budget = 50usize;
+    assert_eq!(
+        open_with_text_budget(&png_med, 1, &mut small_budget).err(),
+        Some(PilError::Fail("Too much memory used in text chunks".into()))
+    );
+    assert_eq!(small_budget, 0, "over-budget TooLarge must charge cap and exhaust remaining budget");
 }
 
 #[test]
