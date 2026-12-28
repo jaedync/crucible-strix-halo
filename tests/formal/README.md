@@ -11,6 +11,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | Suite | Specification | Covered behavior | Conformance target |
 | --- | --- | --- | --- |
 | [`admission/`](admission/README.md) | `admission.qnt` | Pending open token reservations, concurrent builds, cancellation, and refusal release | Rust `crucible-server` (`replay_admission_traces`) |
+| [`http-reply-ownership/`](http-reply-ownership/README.md) | `httpReplyOwnership.qnt` | HTTP reply ownership: status line, stream end, grammar refusal, cancel, disconnect, shutdown, and what each exit releases | Rust `Handler` (`the_handler_follows_the_reply_ownership_model`) |
 | [`hy41-paged-kv/`](hy41-paged-kv/README.md) | `hy41PagedKv.qnt` | Hy4.1-flash 12-source paged KV pool, prefix sharing, `HostCheckpointStore` budget and eviction, SSD spill, and LIFO preemption | C++ headers via `replay.py` (ASan/UBSan) |
 | [`pd-usb4-lease/`](pd-usb4-lease/README.md) | `pdLease.qnt` | Remote prefill-decode (PD) ticket lifecycle and USB4 lane lease protocol | C++ headers via `replay.py` (ASan/UBSan) |
 | [`plugin-shutdown-pass/`](plugin-shutdown-pass/README.md) | `pluginShutdownPass.qnt` | In-process plugin load, owner thread, interleaved prefill passes, last in, first out pauses, watchdog, and server close | C ABI plugin via `replay.py` (ASan/UBSan) and the Rust link via `link_probe.py` |
@@ -31,6 +32,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- \
   replay_admission_traces the_scheduler_follows_the_fairness_model \
   the_worker_follows_the_fork_pd_model replay_tool_loop_traces
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model
 ```
 
 Run `python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission` for `admission` mutants.
