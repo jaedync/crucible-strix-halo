@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(320) LinRingFlowKernel(const LinJob* __restric
                                                         const GemvItem* __restrict__ items, int n,
                                                         int xs_words, bool in, bool out) {
   __shared__ lin_ring::Control control;
-  __shared__ uint32_t payload[lin_ring::kSlots * lin_ring::SlotWords<MaxK>];
+  alignas(16) __shared__ uint32_t payload[lin_ring::kSlots * lin_ring::SlotWords<MaxK>];
   __shared__ uint32_t arrived;
   extern __shared__ uint32_t xs[];
   if (blockIdx.x == 0 && threadIdx.x == 0) PublishWeights(jobs[items[0].job].tiles);

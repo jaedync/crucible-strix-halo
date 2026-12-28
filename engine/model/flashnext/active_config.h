@@ -3,9 +3,13 @@
 // it to see what the engine really runs with. A path names the user, so a value with a '/' prints as "(path)", and the
 // sidecar never prints its path.
 #pragma once
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,18 +32,30 @@ inline std::string ActiveConfigLine(const std::vector<std::pair<std::string, std
   return line;
 }
 
-// "<bytes>B-sha256:<8 hex>" of the file, or "unreadable".
+// No draft head is this large. The limit bounds the time of the hash at the start.
+inline constexpr uint64_t kMaxSidecarIdBytes = uint64_t(4) << 30;
+
+// "<bytes>B-sha256:<8 hex>" of the file, or "unreadable" (also for a link, for a file that is not regular and for one
+// above the limit).
 inline std::string SidecarId(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return "unreadable";
+  const struct File {
+    int fd;
+    ~File() { if (fd >= 0) close(fd); }
+  } file{open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)};
+  struct stat info{};
+  if (file.fd < 0 || fstat(file.fd, &info) != 0 || !S_ISREG(info.st_mode) || uint64_t(info.st_size) > kMaxSidecarIdBytes)
+    return "unreadable";
   Sha256 hash;
-  std::vector<char> buffer(1 << 20);
+  std::vector<uint8_t> buffer(1 << 20);
   uint64_t bytes = 0;
-  while (in.read(buffer.data(), std::streamsize(buffer.size())) || in.gcount() > 0) {
-    hash.Update(reinterpret_cast<const uint8_t*>(buffer.data()), size_t(in.gcount()));
-    bytes += uint64_t(in.gcount());
+  for (;;) {
+    const ssize_t got = read(file.fd, buffer.data(), buffer.size());
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0 || bytes > kMaxSidecarIdBytes) return "unreadable";
+    if (got == 0) break;
+    hash.Update(buffer.data(), size_t(got));
+    bytes += uint64_t(got);
   }
-  if (in.bad()) return "unreadable";
   return std::to_string(bytes) + "B-sha256:" + hash.HexDigest().substr(0, 8);
 }
 

@@ -2,6 +2,10 @@
 #pragma once
 #include <algorithm>
 #include <filesystem>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "../../exl3/safetensors.h"
 #include "../../exl3/decode_support.h"
@@ -27,7 +31,7 @@ inline int ValidateLinear(st::Checkpoint& ck, const std::string& p, int I, int O
     ck.Error(name, "supported K values are " + supported + " (routed experts also " + half +
                        "); other fractional widths are not supported");
   }
-  ck.Require(name, {"I16"}, {I / 16, O / 16, ti.shape.size() == 3 ? ti.shape[2] : 0});
+  ck.Require(name, {"I16"}, {I / 16, O / 16, WidthHalves(K) * 8});
   ck.Require(p + ".suh", {"F16"}, {I});
   ck.Require(p + ".svh", {"F16"}, {O});
   ck.Require(p + ".mul1", {"I32"}, {});
@@ -92,9 +96,14 @@ inline void ValidateVision(st::Checkpoint& ck, const std::string& P) {
   ck.Require(P + "merger.norm.bias", {"F16", "BF16"}, {1152});
 }
 
-inline bool CheckpointIsNativeFp8Bf16(const st::Checkpoint& ck) {
+// Only the Qwen4 build runs a checkpoint of BF16 linears and FP8 experts.
+inline bool CheckpointIsNativeFp8Bf16([[maybe_unused]] const st::Checkpoint& ck) {
+#ifdef QWEN4_MODEL_TARGET
   return !ck.Has("model.language_model.layers.0.linear_attn.in_proj_qkv.trellis") &&
          ck.Has("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
+#else
+  return false;
+#endif
 }
 
 // True when mtp.layers.0 uses native BF16 dense + FP8 128x128 MoE weights (either a native FP8
@@ -247,7 +256,7 @@ inline void ValidatePle(st::Checkpoint& ck, const std::string& p) {
   if (ck.Has(n + "head_bias")) ck.Require(n + "head_bias", {"F16", "BF16"}, {kPleHeads, kPleRowDim});
 
   int64_t rows = 0;
-  // Support: (1) EXL3 trellis table/shards, (2) Qwen4 FP8 shards + weight_scale, (3) Qwen4 BF16 shards.
+  // (1) EXL3 trellis table/shards. The Qwen4 build also takes (2) FP8 shards + weight_scale and (3) BF16 shards.
   const bool has_exl3 = ck.Has(n + "trellis") || ck.Has(n + "shard_0.trellis");
   if (has_exl3) {
     if (!qwen4_meta && !ck.Has(n + "head_bias")) ck.Error(n + "head_bias", "EXL3 PLE table requires head_bias");
@@ -260,6 +269,8 @@ inline void ValidatePle(st::Checkpoint& ck, const std::string& p) {
       const auto& ti = ck.Info(name);
       if (ti.shape.size() != 2 || ti.shape[0] <= 0 || PleRowK(ti.shape[1]) == 0)
         ck.Error(name, "PLE gather requires nonempty 4-, 5-, 6- or 8-bit rows on this engine");
+      // The host table and the gather kernel step through all shards with one row size.
+      if (ti.shape[1] != ck.Info(tables[0]).shape[1]) ck.Error(name, "a PLE table in shards needs one row width");
       ck.Require(name, {"I16"}, ti.shape);
       if (rows > std::numeric_limits<int64_t>::max() - ti.shape[0]) ck.Error(name, "PLE row count overflow");
       rows += ti.shape[0];
@@ -267,6 +278,7 @@ inline void ValidatePle(st::Checkpoint& ck, const std::string& p) {
         ck.Error(name, "PLE table byte count exceeds the host address space");
     }
   } else {
+#ifdef QWEN4_MODEL_TARGET
     std::vector<std::string> tables;
     if (ck.Has(n + "weight")) tables.push_back(n + "weight");
     else
@@ -280,9 +292,8 @@ inline void ValidatePle(st::Checkpoint& ck, const std::string& p) {
       const auto& sc = ck.Info(n + "weight_scale");
       if (sc.dtype != "F32" && sc.dtype != "BF16" && sc.dtype != "F16")
         ck.Error(n + "weight_scale", "PLE weight_scale must be F32, BF16, or F16");
-      int64_t numel = 1;
-      for (int64_t d : sc.shape) numel *= d;
-      if (numel != 1) ck.Error(n + "weight_scale", "PLE weight_scale must be a scalar tensor");
+      for (const int64_t d : sc.shape)
+        if (d != 1) ck.Error(n + "weight_scale", "PLE weight_scale must be a scalar tensor");
     }
     for (const std::string& name : tables) {
       const auto& ti = ck.Info(name);
@@ -291,7 +302,12 @@ inline void ValidatePle(st::Checkpoint& ck, const std::string& p) {
       ck.Require(name, {dtype}, ti.shape);
       if (rows > std::numeric_limits<int64_t>::max() - ti.shape[0]) ck.Error(name, "PLE row count overflow");
       rows += ti.shape[0];
+      if (uint64_t(rows) > (std::numeric_limits<size_t>::max() - 255) / (size_t(kPleRowDim) * st::DtypeBytes(dtype)))
+        ck.Error(name, "PLE table byte count exceeds the host address space");
     }
+#else
+    ck.Error(n + "shard_0.trellis", "required PLE table is missing");
+#endif
   }
   if (!rows) ck.Error(n + "shard_0.trellis", "required PLE table is missing");
   int64_t vocab[kPleHeads], offsets[kPleHeads];
@@ -332,20 +348,23 @@ inline const char* PleBf16Path(const char* value, bool ple_host) {
 
 // Checks the header with pread only: a mapping fault would read megabytes of rows, and a hash of
 // the 102 GB file would take minutes. Throws std::runtime_error with the reason.
-inline PleBf16File CheckPleBf16File(const std::string& path, const std::string& tensor, int64_t rows) {
+// out_fd: takes the open file that passed the check (the caller closes it), so the path is not opened again.
+inline PleBf16File CheckPleBf16File(const std::string& path, const std::string& tensor, int64_t rows,
+                                    int* out_fd = nullptr) {
   auto fail = [&](const std::string& reason) -> void {
     throw std::runtime_error("CRUCIBLE_PLE_BF16 file " + path + ": " + reason);
   };
-  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) fail(std::string("cannot open: ") + std::strerror(errno));
-  struct Closer { int fd; ~Closer() { close(fd); } } closer{fd};
+  if (rows <= 0 || uint64_t(rows) > (std::numeric_limits<size_t>::max() - 255) / kPleBf16RowBytes)
+    fail("a table of " + std::to_string(rows) + " rows has no valid row count");
+  st::FdGuard file(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));  // the open of a FIFO must not wait
+  if (file.Get() < 0) fail(std::string("cannot open: ") + std::strerror(errno));
   struct stat sb{};
-  if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) fail("not a regular file");
+  if (fstat(file.Get(), &sb) != 0 || !S_ISREG(sb.st_mode)) fail("not a regular file");
   const uint64_t size = uint64_t(sb.st_size);
   auto read_at = [&](void* dst, size_t n, uint64_t at) {
     auto* out = static_cast<uint8_t*>(dst);
     for (size_t done = 0; done < n;) {
-      const ssize_t got = pread(fd, out + done, n - done, off_t(at + done));
+      const ssize_t got = pread(file.Get(), out + done, n - done, off_t(at + done));
       if (got < 0 && errno == EINTR) continue;
       if (got <= 0) fail("short header read");
       done += size_t(got);
@@ -356,7 +375,7 @@ inline PleBf16File CheckPleBf16File(const std::string& path, const std::string& 
   read_at(len_bytes, 8, 0);
   uint64_t hlen = 0;
   for (int b = 0; b < 8; ++b) hlen |= uint64_t(len_bytes[b]) << (8 * b);
-  if (hlen > size - 8 || hlen > (uint64_t(100) << 20)) fail("header length is not plausible");
+  if (hlen > size - 8 || hlen > st::kMaxHeaderBytes) fail("header length is not plausible");
   std::string header(size_t(hlen), '\0');
   read_at(header.data(), header.size(), 8);
   std::string name, dtype;
@@ -366,7 +385,7 @@ inline PleBf16File CheckPleBf16File(const std::string& path, const std::string& 
     st::Scanner sc(header, path, true);
     sc.Expect('{');
     while (!sc.Peek('}')) {
-      const std::string key = sc.Str();
+      const std::string key = sc.Str(st::kMaxNameBytes);
       sc.Expect(':');
       if (key == "__metadata__") sc.Skip();
       else {
@@ -374,11 +393,11 @@ inline PleBf16File CheckPleBf16File(const std::string& path, const std::string& 
         name = key;
         sc.Expect('{');
         while (!sc.Peek('}')) {
-          const std::string field = sc.Str();
+          const std::string field = sc.Str(st::kMaxNameBytes);
           sc.Expect(':');
-          if (field == "dtype") dtype = sc.Str();
-          else if (field == "shape") shape = sc.IntArray();
-          else if (field == "data_offsets") offsets = sc.IntArray();
+          if (field == "dtype") dtype = sc.Str(st::kMaxDtypeBytes);
+          else if (field == "shape") shape = sc.IntArray(st::kMaxRank);
+          else if (field == "data_offsets") offsets = sc.IntArray(st::kMaxRank);
           else sc.Skip();
           sc.Separator('}');
         }
@@ -398,10 +417,12 @@ inline PleBf16File CheckPleBf16File(const std::string& path, const std::string& 
   const uint64_t bytes = uint64_t(rows) * kPleBf16RowBytes;
   if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] < offsets[0] || uint64_t(offsets[1] - offsets[0]) != bytes)
     fail("data_offsets do not match the shape");
-  const uint64_t begin = 8 + hlen + uint64_t(offsets[0]);
+  const uint64_t data = 8 + hlen, begin = uint64_t(offsets[0]);
   // Exact size: a short file would end in SIGBUS at a row read, a longer one is not this table.
-  if (begin + bytes != size) fail("file size " + std::to_string(size) + " does not match the header");
-  return {begin, rows};
+  if (begin > size - data || bytes != size - data - begin)
+    fail("file size " + std::to_string(size) + " does not match the header");
+  if (out_fd) *out_fd = file.Release();
+  return {data + begin, rows};
 }
 
 inline void ValidateCheckpoint(st::Checkpoint& ck) {
@@ -445,11 +466,13 @@ inline void ValidateCheckpoint(st::Checkpoint& ck) {
 }
 
 // Attach optional sidecar safetensors files in `dir` onto `ck` before any indexed shard header loads.
+// Each file may hold only the tensors of its role; any other name in it stops the load.
 // Returns true when `mtp_fc_hidden_bf16.safetensors` was attached.
 inline bool AttachCheckpointSidecars(st::Checkpoint& ck, const std::string& dir, bool vision = false) {
   const std::filesystem::path root(dir);
+  const std::string ple = std::string("model.language_model.") + kPleTensor + "ple_embedding.";
   if (std::filesystem::exists(root / "ngram_embedding.safetensors")) {
-    ck.AddFile("ngram_embedding.safetensors");
+    ck.AddFile("ngram_embedding.safetensors", /*wins=*/false, ple);
   } else {
     std::error_code ec;
     std::vector<std::string> ple_shards;
@@ -463,23 +486,23 @@ inline bool AttachCheckpointSidecars(st::Checkpoint& ck, const std::string& dir,
       }
     }
     std::sort(ple_shards.begin(), ple_shards.end());
-    for (const std::string& shard : ple_shards) ck.AddFile(shard);
+    for (const std::string& shard : ple_shards) ck.AddFile(shard, /*wins=*/false, ple);
   }
   // The 4.05 pack keeps its 6-bit tower outside the index; 3.05 keeps it in a shard.
   if (vision && std::filesystem::exists(root / "vision_k6.safetensors"))
-    ck.AddFile("vision_k6.safetensors", /*wins=*/true);
+    ck.AddFile("vision_k6.safetensors", /*wins=*/true, "model.visual.");
   // Some Qwen4 EXL3 packs ship updated MTP weights in mtp4.safetensors alongside an older index.json.
   // Replace the full mtp.* prefix so stale EXL3 (.mul1/.trellis) or BF16 (.weight) index entries are pruned.
   if (std::filesystem::exists(root / "mtp4.safetensors"))
     ck.ReplacePrefixWithFile("mtp4.safetensors", "mtp.");
   if (!ck.Has("mtp.hyper_connection_mixer.hc_norm.weight") &&
       std::filesystem::exists(root / "mtp_hyper_connection_mixer_patch.safetensors"))
-    ck.AddFile("mtp_hyper_connection_mixer_patch.safetensors");
+    ck.AddFile("mtp_hyper_connection_mixer_patch.safetensors", /*wins=*/false, "mtp.hyper_connection_mixer.");
   // Skip mtp_fc_hidden_bf16.safetensors when mtp4.safetensors or the checkpoint already ships mtp.fc_hidden.weight.
   if (!ck.Has("mtp.fc_hidden.weight") &&
       std::filesystem::exists(root / "mtp_fc_hidden_bf16.safetensors")) {
-    ck.AddFile("mtp_fc_hidden_bf16.safetensors", /*wins=*/true);
-    return true;
+    ck.AddFile("mtp_fc_hidden_bf16.safetensors", /*wins=*/true, "mtp.fc_hidden.weight", /*exact_name=*/true);
+    return ck.Has("mtp.fc_hidden.weight");
   }
   return false;
 }

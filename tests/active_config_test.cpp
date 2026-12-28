@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 int main() {
   using namespace crucible;
@@ -25,6 +27,17 @@ int main() {
   // sha256("abc") = ba7816bf...
   assert(SidecarId(side) == "3B-sha256:ba7816bf");
   assert(SidecarId(std::string(dir) + "/none") == "unreadable");
+  // The identity is of the named file: no link, no FIFO (its open would wait for a writer), no folder, at most 4 GiB.
+  const std::string link = std::string(dir) + "/link", fifo = std::string(dir) + "/fifo", large = std::string(dir) + "/large";
+  assert(symlink(side.c_str(), link.c_str()) == 0 && SidecarId(link) == "unreadable");
+  assert(SidecarId(dir) == "unreadable");
+  assert(mkfifo(fifo.c_str(), 0600) == 0);
+  alarm(10);
+  assert(SidecarId(fifo) == "unreadable");
+  std::ofstream(large, std::ios::binary) << "x";
+  std::filesystem::resize_file(large, (uintmax_t(4) << 30) + 1);  // sparse
+  assert(SidecarId(large) == "unreadable");
+  alarm(0);
 
   unsetenv("CRUCIBLE_EXACT_RESUME");
   setenv("CRUCIBLE_EXACT_RESUME", "1", 1);

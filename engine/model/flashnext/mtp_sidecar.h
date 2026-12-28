@@ -4,21 +4,41 @@
 // A broken drafter fails silently: verify is exact, so every token gate passes and only the speed shows the fault.
 // The start therefore stops (exit 2) when the sidecar cannot be read or replaces fewer tensors than the model needs.
 #pragma once
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
 namespace crucible {
+// The size of the sidecar, or nullopt with the cause in *reason. It opens the file as st::Checkpoint::Override does: no
+// link is followed, and the open of a FIFO does not wait for a writer.
+inline std::optional<uint64_t> MtpSidecarBytes(const std::string& path, std::string* reason = nullptr) {
+  const auto fail = [&](const char* why) -> std::optional<uint64_t> {
+    if (reason) *reason = why;
+    return std::nullopt;
+  };
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+  if (fd < 0) return fail(errno == ELOOP ? "a symbolic link; name the file itself" : std::strerror(errno));
+  struct stat info{};
+  const bool regular = fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+  close(fd);
+  if (!regular) return fail("not a regular file");
+  return uint64_t(info.st_size);
+}
+
 inline std::string MtpSidecarLabel(const std::string& path) {
-  std::error_code error;
-  const auto bytes = std::filesystem::file_size(path, error);
+  const auto bytes = MtpSidecarBytes(path);
   const std::string name = std::filesystem::path(path).filename().string();
-  return name + (error ? " (size unknown)" : " (" + std::to_string(bytes) + " bytes)");
+  return name + (bytes ? " (" + std::to_string(*bytes) + " bytes)" : " (size unknown)");
 }
 
 // The plain (not EXL3) MTP tensors that a tuned head replaces: the table of training/mtp_tune/export.py (NAMES), which
@@ -62,15 +82,29 @@ inline std::string MtpSidecarFault(size_t replaced, size_t expected, const std::
          std::to_string(expected) + " or more; the draft head would run on the wrong weights; start stopped";
 }
 
+// The same check on the names that the sidecar replaced: a count can hide a missing head tensor behind another mtp.*
+// tensor. Each name of the table that the checkpoint holds must be in replaced_names.
+template <class Has>
+inline std::string MtpSidecarFault(const std::vector<std::string>& replaced_names, Has has, const std::string& label) {
+  size_t expected = 0, replaced = 0;
+  std::string missing;
+  for (const auto& name : MtpSidecarTensorNames()) {
+    if (!has(name)) continue;
+    ++expected;
+    if (std::find(replaced_names.begin(), replaced_names.end(), name) != replaced_names.end()) ++replaced;
+    else if (missing.empty()) missing = name;
+  }
+  if (replaced > 0 && replaced == expected) return "";
+  return "mtp sidecar error: " + std::to_string(replaced) + " of " + std::to_string(expected) + " head tensors from " + label +
+         (missing.empty() ? "" : ", " + missing + " is missing") +
+         "; the draft head would run on the wrong weights; start stopped";
+}
+
 // Empty when the file opens for reading, else the one stderr line that explains the stop (file name only).
 inline std::string MtpSidecarUnreadable(const std::string& path) {
-  const std::string name = std::filesystem::path(path).filename().string();
-  std::error_code error;
-  if (!std::filesystem::is_regular_file(path, error))
-    return "mtp sidecar error: " + name + " is not a readable file (" + (error ? error.message() : "missing or not a regular file") +
-           "); start stopped";
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return "mtp sidecar error: cannot read " + name + ": " + std::strerror(errno) + "; start stopped";
-  return "";
+  std::string reason;
+  if (MtpSidecarBytes(path, &reason)) return "";
+  return "mtp sidecar error: " + std::filesystem::path(path).filename().string() + " is not a readable file (" + reason +
+         "); start stopped";
 }
 }  // namespace crucible

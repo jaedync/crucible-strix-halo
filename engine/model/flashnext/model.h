@@ -193,25 +193,24 @@ class Arena {
 
 class Loader {
  public:
-  explicit Loader(const std::string& dir, bool vision = false) : dir_(dir), ck_(dir) {
+  explicit Loader(const std::string& dir, bool vision = false) : ck_(dir) {
     if (AttachCheckpointSidecars(ck_, dir, vision)) {
       std::fprintf(stderr, "mtp patch: loaded mtp_fc_hidden_bf16.safetensors\n");
     }
     // A tuned MTP head changes only drafts; verification keeps the trunk exact.
     // What this engine runs with: the set switches and the sidecar by size and sha (never a path).
     std::fprintf(stderr, "%s\n", ActiveConfig().c_str());
-    // The start stops (exit 2) when the sidecar cannot be read or replaces too few tensors: exact verify hides a
+    // The start stops (exit 2) when the sidecar cannot be read or lacks a tensor of the head: exact verify hides a
     // broken drafter from every token gate, and only the speed shows it.
     if (const char* side = crucible::SwitchText("CRUCIBLE_MTP_SIDECAR"); side && *side) {
       if (const std::string unreadable = MtpSidecarUnreadable(side); !unreadable.empty()) {
         crucible::SwitchFatal(unreadable);
       }
-      const size_t replaced = ck_.Override(side, "mtp.", /*allow_empty=*/true);
+      std::vector<std::string> names;
+      const size_t replaced = ck_.Override(side, "mtp.", /*allow_empty=*/true, &names);
       const std::string label = MtpSidecarLabel(side);
-      const size_t expected = MtpSidecarExpected([&](const std::string& name) { return ck_.Has(name); });
-      if (const std::string fault = MtpSidecarFault(replaced, expected, label); !fault.empty()) {
-        crucible::SwitchFatal(fault);
-      }
+      const auto has = [&](const std::string& name) { return ck_.Has(name); };
+      if (const std::string fault = MtpSidecarFault(names, has, label); !fault.empty()) crucible::SwitchFatal(fault);
       std::fprintf(stderr, "%s\n", MtpSidecarLine(replaced, label).c_str());
     }
     // Fixed-size kernels cannot safely consume arbitrary checkpoint geometry.
@@ -232,7 +231,7 @@ class Loader {
     front_total_ += prefixes.size();
     const FrontLoad front = FrontLoadSplits(trellis);
     if (front.bad >= 0) Die("front tile order does not fit " + prefixes[front.bad]);
-    if (front.splits[0] > 0) front_count_ += prefixes.size();
+    if (!front.splits.empty() && front.splits[0] > 0) front_count_ += prefixes.size();
     return front.splits;
   }
 
@@ -983,13 +982,18 @@ class Loader {
     const std::string PE = p + "ple_embedding.";
     const std::string N = PE + "ngram_embedding.";
     const bool qwen4_meta = ck_.Has(PE + "layer_multipliers");
-    std::memcpy(e.mult, Src(qwen4_meta ? (PE + "layer_multipliers") : (N + "layer_multipliers")), sizeof(e.mult));
-    std::memcpy(e.vocab, Src(qwen4_meta ? (PE + "ngram_heads_vocab_sizes") : (N + "head_vocab_sizes")),
-                sizeof(e.vocab));
-    std::memcpy(e.offset, Src(qwen4_meta ? (PE + "ngram_heads_offsets") : (N + "head_offsets")), sizeof(e.offset));
+    ck_.ReadBytes(qwen4_meta ? (PE + "layer_multipliers") : (N + "layer_multipliers"), e.mult, sizeof(e.mult));
+    ck_.ReadBytes(qwen4_meta ? (PE + "ngram_heads_vocab_sizes") : (N + "head_vocab_sizes"), e.vocab, sizeof(e.vocab));
+    ck_.ReadBytes(qwen4_meta ? (PE + "ngram_heads_offsets") : (N + "head_offsets"), e.offset, sizeof(e.offset));
     if (ck_.Has(N + "head_bias")) e.head_bias = Concat16({N + "head_bias"});
 
+    PleTableSize size;
+    const auto add = [&](const std::string& shard) {
+      const auto& ti = Info(shard);
+      if (ti.shape.empty() || !size.Add(ti.begin, ti.end, ti.shape[0])) Die("PLE table size overflow: " + shard);
+    };
     const bool has_exl3 = ck_.Has(N + "trellis") || ck_.Has(N + "shard_0.trellis");
+#ifdef QWEN4_MODEL_TARGET
     if (!has_exl3) {
       std::vector<std::string> shards;
       if (ck_.Has(N + "weight")) shards.push_back(N + "weight");
@@ -1009,23 +1013,17 @@ class Loader {
       } else {
         std::fprintf(stderr, "PLE table: native BF16 (%zu shard(s))\n", shards.size());
       }
-      size_t total = 0;
-      int64_t rows = 0;
-      for (const auto& s : shards) {
-        const auto& ti = Info(s);
-        total += ti.end - ti.begin;
-        rows += ti.shape[0];
-      }
+      for (const auto& s : shards) add(s);
       if (const char* bf16 = PleBf16()) {
         e.is_fp8 = false;
-        HostPleBf16(bf16, p + "ple_embedding.ngram_embedding.weight", e, rows);
+        HostPleBf16(bf16, p + "ple_embedding.ngram_embedding.weight", e, size.rows);
         return;
       }
       if (PleHost()) {
-        HostPleMulti(shards, e, total);
+        HostPleShards(shards, e, size.bytes);
         return;
       }
-      uint8_t* d = arena_.Alloc(total);
+      uint8_t* d = arena_.Alloc(size.bytes);
       size_t off = 0;
       for (const auto& s : shards) {
         size_t b;
@@ -1037,9 +1035,10 @@ class Loader {
       else e.bf16_table = reinterpret_cast<uint16_t*>(d);
       return;
     }
+#else
+    if (!has_exl3) Die("missing PLE table");  // the kernels of the FP8 and BF16 tables are in the Qwen4 build
+#endif
 
-    size_t total = 0;
-    int64_t rows = 0;
     std::vector<std::string> shards;
     if (ck_.Has(N + "trellis")) shards.push_back(N + "trellis");
     else
@@ -1052,18 +1051,17 @@ class Loader {
       const int K = PleRowK(ti.shape[1]);
       if (e.K && e.K != K) Die("mixed PLE row widths");
       e.K = K;
-      total += ti.end - ti.begin;
-      rows += ti.shape[0];
+      add(s);
     }
     if (const char* bf16 = PleBf16()) {
-      HostPleBf16(bf16, p + "ple_embedding.ngram_embedding.weight", e, rows);
+      HostPleBf16(bf16, p + "ple_embedding.ngram_embedding.weight", e, size.rows);
       return;
     }
     if (PleHost()) {
-      HostPle(shards, e, total);
+      HostPleShards(shards, e, size.bytes);
       return;
     }
-    uint8_t* d = arena_.Alloc(total);
+    uint8_t* d = arena_.Alloc(size.bytes);
     size_t off = 0;
     for (const auto& s : shards) {
       size_t b;
@@ -1126,8 +1124,13 @@ class Loader {
   // head bias stays loaded (the static layout counts it); the BF16 kernel does not read it.
   void HostPleBf16(const std::string& path, const std::string& tensor, Ple& e, int64_t rows) {
     try {
-      const PleBf16File f = CheckPleBf16File(path, tensor, rows);
-      e.host = std::make_shared<PleHostTable>(path, kPleBf16RowBytes, std::vector<PleSegment>{{0, f.rows, f.offset}});
+      int fd = -1;
+      std::vector<PleOwnedFd> files;  // the file that passed the check; its path is not opened again
+      files.reserve(1);
+      const PleBf16File f = CheckPleBf16File(path, tensor, rows, &fd);
+      files.emplace_back(fd, path);
+      e.host = std::make_shared<PleHostTable>(std::move(files), kPleBf16RowBytes,
+                                              std::vector<PleSegment>{{0, f.rows, f.offset}});
       e.host->SetFetch(PleFetch());
     } catch (const std::exception& error) {
       Die(error.what());
@@ -1138,51 +1141,29 @@ class Loader {
                  std::filesystem::path(path).filename().c_str());
   }
 
-  // Native Qwen4 FP8 or BF16 PLE shards spanning one or multiple safetensors files.
-  void HostPleMulti(const std::vector<std::string>& shards, Ple& e, size_t total) {
-    const size_t row = e.RowBytes();
-    std::vector<std::string> paths;
+  // The shards (EXL3, or native Qwen4 FP8 or BF16) stay in their checkpoint file(s); ple_host.h maps them read-only.
+  // It takes the open files of the checkpoint: the validated tensor offsets hold for those.
+  void HostPleShards(const std::vector<std::string>& shards, Ple& e, size_t total) {
+    std::vector<PleOwnedFd> files;
+    files.reserve(shards.size());
     std::unordered_map<std::string, int> file_idx;
     std::vector<PleSegment> segments;
     int64_t first = 0;
     for (const auto& s : shards) {
       const auto& ti = Info(s);
-      auto [it, ins] = file_idx.emplace(ti.file, int(paths.size()));
-      if (ins) paths.push_back(dir_ + "/" + ti.file);
+      auto [it, ins] = file_idx.emplace(ti.file, int(files.size()));
+      if (const std::string path = ck_.PathOf(ti.file); ins) files.emplace_back(ck_.DupShardFd(ti.file), path);
       segments.push_back({first, ti.shape[0], ti.begin, it->second});
       first += ti.shape[0];
     }
     try {
-      e.host = std::make_shared<PleHostTable>(std::move(paths), row, std::move(segments));
+      e.host = std::make_shared<PleHostTable>(std::move(files), e.RowBytes(), std::move(segments));
       e.host->SetFetch(PleFetch());
     } catch (const std::exception& error) {
       Die(error.what());
     }
-    std::fprintf(stderr, "PLE table on host: %s, %zu bytes not resident, %zu segment(s) across %zu file(s)\n",
-                 e.is_fp8 ? "FP8-E4M3" : "BF16", total, e.host->Segments(), file_idx.size());
-  }
-
-  // The shards stay in the checkpoint file(s); ple_host.h maps them read-only.
-  void HostPle(const std::vector<std::string>& shards, Ple& e, size_t total) {
-    const size_t row = size_t((kPleRowDim / 16) * e.K + 1) * 2;
-    std::vector<std::string> paths;
-    std::unordered_map<std::string, int> file_idx;
-    std::vector<PleSegment> segments;
-    int64_t first = 0;
-    for (const auto& s : shards) {
-      const auto& ti = Info(s);
-      auto [it, ins] = file_idx.emplace(ti.file, int(paths.size()));
-      if (ins) paths.push_back(dir_ + "/" + ti.file);
-      segments.push_back({first, ti.shape[0], ti.begin, it->second});
-      first += ti.shape[0];
-    }
-    try {
-      e.host = std::make_shared<PleHostTable>(std::move(paths), row, std::move(segments));
-      e.host->SetFetch(PleFetch());
-    } catch (const std::exception& error) {
-      Die(error.what());
-    }
-    std::fprintf(stderr, "PLE table on host: %zu bytes not resident, %zu segment(s) across %zu file(s)\n", total,
+    const char* type = e.is_fp8 ? "FP8-E4M3, " : e.bf16 ? "BF16, " : "";
+    std::fprintf(stderr, "PLE table on host: %s%zu bytes not resident, %zu segment(s) across %zu file(s)\n", type, total,
                  e.host->Segments(), file_idx.size());
   }
 
@@ -1453,7 +1434,6 @@ class Loader {
   }
 
   std::atomic<size_t> stage_live_{0}, stage_peak_{0};
-  const std::string dir_;
   st::Checkpoint ck_;
   Arena arena_;
   Arena* active_ = &arena_;

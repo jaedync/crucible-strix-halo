@@ -12,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -607,9 +608,36 @@ void TestQsaPoolDimOffsets() {
   }
 }
 
+// config.json is a regular file of at most 4 MiB. It can be a link (a Hugging Face snapshot).
+void TestDetectReadsABoundedRegularFile() {
+  namespace fs = std::filesystem;
+  char pattern[] = "/tmp/crucible-qwen4-detect-XXXXXX";
+  assert(mkdtemp(pattern));
+  const fs::path dir(pattern), config = dir / "config.json", blob = dir / "blob";
+  const std::string text = "{\"model_type\":\"qwen4_text\"}";
+  auto detect = [&] { return DetectQwen4DenseCheckpoint(dir.string()).has_value(); };
+  assert(!detect());
+  constexpr size_t kLimit = size_t(4) << 20;
+  std::ofstream(blob, std::ios::binary) << text << std::string(kLimit - text.size(), ' ');
+  fs::create_symlink("blob", config);
+  assert(detect());
+  std::ofstream(blob, std::ios::binary | std::ios::app) << ' ';  // one byte above the limit
+  assert(!detect());
+  fs::remove(config);
+  assert(mkfifo(config.c_str(), 0600) == 0);
+  alarm(10);  // an open that waits for a writer ends the test
+  assert(!detect());
+  alarm(0);
+  fs::remove(config);
+  fs::create_directory(config);
+  assert(!detect());
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
+  TestDetectReadsABoundedRegularFile();
   TestDefaultsAndConfigParsing();
   TestDecoupledPerTensorValidationAndFailClosed();
   TestQsaIdx16GdnGateAndDenseSwiGluMath();
