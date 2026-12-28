@@ -1,11 +1,12 @@
 # Formal verification models
 
-Quint state-machine specifications, TLC model checks, and conformance replay suites for Crucible's scheduling, paged KV, SSD spill, lease, and retry logic.
+Quint state-machine specifications, TLC model checks, and conformance replay suites for scheduling, paged KV, SSD spill, lease, and retry logic.
 Parents: [tests/README.md](../README.md) · [docs/README.md](../../docs/README.md).
 
 ## Suites
 
-Each folder holds one or more `.qnt` specifications, an `fv.json` check record, compressed `.itf.jsonl.gz` traces, and replay checks (mutation checks live in the suite or its shared runner).
+Each folder holds one or more `.qnt` specifications, an `fv.json` check record, and compressed `.itf.jsonl.gz` traces (inside `traces/` for `pd-usb4-lease/`).
+Conformance replays and mutation checks live in each suite folder or in `crucible-server` and the shared mutant runner.
 
 | Suite | Specification | Covered behavior | Conformance target |
 | --- | --- | --- | --- |
@@ -21,9 +22,9 @@ Each folder holds one or more `.qnt` specifications, an `fv.json` check record, 
 
 ## How to run checks
 
-- **Quint and TLC model checking:** Each suite's `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify` against the configurations in `fv.json` whenever a specification or covered state machine changes.
-- **C++ conformance replay and mutants:** Five suites test C++ headers (`hy41-paged-kv`, `pd-usb4-lease`, `psi-contraction`, `qsa-kv-slab`, and `state-spill`). Run each suite's `replay.py` under ASan and UBSan, then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
-- **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root, then run each suite's `code_mutants.py`:
+- **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify` with the configurations in `fv.json` whenever a specification or covered state machine changes.
+- **C++ conformance replay and mutants:** Five suites test C++ headers (`hy41-paged-kv`, `pd-usb4-lease`, `psi-contraction`, `qsa-kv-slab`, and `state-spill`). Run each suite's `replay.py` under ASan and UBSan. Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
+- **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root:
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- \
@@ -31,5 +32,6 @@ cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- 
   the_worker_follows_the_fork_pd_model replay_tool_loop_traces
 ```
 
-Run `python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission` for `admission` mutants, or `python3 tests/formal/<suite>/code_mutants.py` for the other suites.
+Run `python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission` for `admission` mutants.
+Run `python3 tests/formal/<suite>/code_mutants.py` for the other suites.
 See each suite guide for covered commits, trace regeneration commands, and defect records.
