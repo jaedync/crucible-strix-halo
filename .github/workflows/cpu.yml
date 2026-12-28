@@ -38,24 +38,25 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - name: Cache Python CPU venv
+      - name: Restore Python CPU venv
         id: venv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv-ci
-          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+          key: venv-cpu-v2-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('.ci/requirements-cpu.txt') }}
       - name: Install CPU dependencies
         if: steps.venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv-ci
-          .venv-ci/bin/python -m pip install --upgrade pip
-          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
+          .venv-ci/bin/python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r .ci/requirements-cpu.txt
+          .venv-ci/bin/python -m pip check
       - name: Restore latest pytest timings
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -79,6 +80,12 @@ jobs:
           test -s tests-files.txt
           tests_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-tests.json --files tests-files.txt --count 6 --matrix)
           echo "tests_matrix=$tests_matrix" >> "$GITHUB_OUTPUT"
+      - name: Save Python CPU venv
+        if: github.ref == 'refs/heads/main' && steps.venv.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ci
+          key: venv-cpu-v2-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('.ci/requirements-cpu.txt') }}
 
   cpp-constraint:
     needs: plan
@@ -87,6 +94,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -158,6 +167,8 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.cpp_matrix) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -232,6 +243,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Install image codec dev headers
         run: bash .ci/apt_install.sh libjpeg-turbo8-dev zlib1g-dev libwebp-dev
       - name: Restore Cargo registry and build cache
@@ -279,6 +292,8 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -348,6 +363,8 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -422,6 +439,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -504,23 +523,25 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.tests_matrix) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Install tested C++ compiler
         run: bash .ci/apt_install.sh g++-14
-      - name: Cache Python CPU venv
+      - name: Restore Python CPU venv
         id: venv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv-ci
-          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+          key: venv-cpu-v2-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('.ci/requirements-cpu.txt') }}
       - name: Install CPU dependencies
         if: steps.venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv-ci
-          .venv-ci/bin/python -m pip install --upgrade pip
-          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
+          .venv-ci/bin/python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r .ci/requirements-cpu.txt
+          .venv-ci/bin/python -m pip check
       - name: Download unified crucible binary
         if: needs.plan.outputs.run_rust_build == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -552,23 +573,23 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - name: Cache Python reference venv
+      - name: Restore Python reference venv
         id: venv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv-ref
-          key: venv-ref-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+          key: venv-ref-v2-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('.ci/requirements-ref.txt') }}
       - name: Install CPU and reference dependencies
         if: steps.venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv-ref
-          .venv-ref/bin/python -m pip install --upgrade pip
-          .venv-ref/bin/python -m pip install -r requirements-cpu.txt
-          .venv-ref/bin/python -m pip install 'torch>=2.4,<3' --index-url https://download.pytorch.org/whl/cpu
-          .venv-ref/bin/python -m pip install 'safetensors>=0.4,<1'
+          .venv-ref/bin/python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r .ci/requirements-ref.txt
+          .venv-ref/bin/python -m pip check
       - name: Run tools, bench, and reference tests
         run: |
           .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/tests
@@ -577,6 +598,12 @@ jobs:
           .venv-ref/bin/python -m unittest discover -s bench/suite -p 'test_*.py'
           .venv-ref/bin/python -m pytest -q -p no:cacheprovider ref --ignore=ref/test_quality_formats.py --ignore=ref/test_vision_hf.py
           make test-reference PYTHON=.venv-ref/bin/python
+      - name: Save Python reference venv
+        if: github.ref == 'refs/heads/main' && steps.venv.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ref
+          key: venv-ref-v2-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('.ci/requirements-ref.txt') }}
 
   affected:
     needs: [plan, rust-build]
@@ -590,21 +617,23 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - name: Cache Python CPU venv
+      - name: Restore Python CPU venv
         id: venv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv-ci
-          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+          key: venv-cpu-v2-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('.ci/requirements-cpu.txt') }}
       - name: Install CPU dependencies
         if: steps.venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv-ci
-          .venv-ci/bin/python -m pip install --upgrade pip
-          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
+          .venv-ci/bin/python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r .ci/requirements-cpu.txt
+          .venv-ci/bin/python -m pip check
       - name: Install tested C++ compiler
         if: needs.plan.outputs.run_affected_cxx == 'true'
         run: bash .ci/apt_install.sh g++-14
@@ -635,6 +664,8 @@ jobs:
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'

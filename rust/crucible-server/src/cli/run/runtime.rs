@@ -365,7 +365,7 @@ pub(super) fn resolve_http_and_auth<S: Startup>(
     if let Some(refusal) = api_key::bind_error(host, api_key_file.is_some(), open_in_container) {
         return Err(m.error(&refusal));
     }
-    if api_key_file.is_none() && allowed_hosts.is_none() && !open_in_container {
+    if api_key_file.is_none() && allowed_hosts.is_none() {
         // An unkeyed server must not accept a DNS-rebinding Host, including on hand starts (owner answer 991).
         let mut names: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()];
         if !host.is_unspecified() {

@@ -228,11 +228,10 @@ options:
                         the flag or use commas; HOST without a port matches any port; the match
                         ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default
                         without --api-key-file: only localhost, 127.0.0.1, [::1] and the --host
-                        address, as the defence against DNS rebinding. Behind a reverse proxy,
-                        list each name that clients use, for example --allowed-host
-                        ai.example.org,localhost,127.0.0.1,[::1]. Default with --api-key-file, or
-                        with CRUCIBLE_CONTAINER_OPEN_BIND=1 in a container that binds 0.0.0.0 or
-                        ::, is any Host.
+                        address (excluding 0.0.0.0 and ::), as the defence against DNS rebinding.
+                        Behind a reverse proxy, list each name that clients use, for example
+                        --allowed-host ai.example.org,localhost,127.0.0.1,[::1]. Default with
+                        --api-key-file is any Host.
   --system-prompt-file PATH
                         Regular UTF-8 text file (not a symbolic link) of 1 to 65536 bytes whose
                         trimmed content is prepended to the first system message of every chat
