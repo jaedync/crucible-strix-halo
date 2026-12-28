@@ -318,7 +318,7 @@ fn number(value: &Value) -> usize {
     get(value, "#bigint").as_str().unwrap().parse().unwrap()
 }
 
-fn at<'v>(map: &'v Value, key: usize) -> &'v Value {
+fn at(map: &Value, key: usize) -> &Value {
     let pairs = get(map, "#map").as_list().unwrap();
     let pair = pairs.iter().map(|pair| pair.as_list().unwrap()).find(|pair| number(&pair[0]) == key);
     &pair.expect("a key of the map")[1]
