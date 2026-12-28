@@ -139,14 +139,36 @@ impl PatternRead<'_> {
         let c = self.text[self.at];
         if c == '(' {
             self.at += 1;
-            self.depth += 1;
-            self.max_depth = self.max_depth.max(self.depth);
             if self.starts_with('?', self.at) {
-                // (?: (?= (?! (?<= (?<name> : skip the group's prefix up to its body.
-                while self.at < self.text.len() && !":=!>".contains(self.text[self.at]) {
+                // Scan a (?...) group prefix without crossing '(' or non-prefix syntax so inline flag groups
+                // like (?i), (?-i), or (?imsx) close at ')' instead of skipping the rest of the pattern.
+                let mut scan = self.at + 1;
+                while scan < self.text.len()
+                    && (self.text[scan].is_ascii_alphanumeric() || matches!(self.text[scan], '_' | '-' | '<'))
+                {
+                    scan += 1;
+                }
+                if scan < self.text.len() && self.text[scan] == ')' {
+                    let body = &self.text[self.at + 1..scan];
+                    let is_flag_group = body.iter().any(|ch| *ch != '-')
+                        && body.iter().all(|ch| matches!(ch, 'a' | 'i' | 'L' | 'm' | 's' | 'u' | 'x' | '-'));
+                    self.at = scan + 1;
+                    if is_flag_group {
+                        return 0;
+                    }
+                    self.max_depth = self.max_depth.max(self.depth + 1);
+                    return 1;
+                }
+                self.depth += 1;
+                self.max_depth = self.max_depth.max(self.depth);
+                if scan < self.text.len() && ":=!>".contains(self.text[scan]) {
+                    self.at = scan + 1;
+                } else {
                     self.at += 1;
                 }
-                self.at += 1;
+            } else {
+                self.depth += 1;
+                self.max_depth = self.max_depth.max(self.depth);
             }
             let size = self.alternation();
             if self.at < self.text.len() && self.text[self.at] == ')' {
@@ -615,5 +637,37 @@ mod tests {
         assert_eq!(py_decimal('\u{2155}'), None);
         assert_eq!(py_decimal('a'), None);
         assert_eq!(py_int(&['1', '2', '\u{663}']), 123);
+    }
+
+    #[test]
+    fn leading_flag_group_does_not_bypass_pattern_limits() {
+        // Exploit repro (H-3): (?i) followed by 127 nested {128} groups (894 bytes, <= 128 groups).
+        let nested_127 = format!("(?i){}a{}", "(".repeat(127), "){128}".repeat(127));
+        assert!(nested_127.len() <= MAX_PATTERN_BYTES);
+        assert_eq!(nested_127.matches('(').count(), MAX_PATTERN_GROUPS);
+        let err = pattern_expansion(&nested_127, "response_format").expect_err("(?i) nested {128} must be refused");
+        assert_eq!((err.status, err.code.as_deref()), (400, Some("constraint_limit")));
+        assert!(err.message.contains("MAX_PATTERN_GROUP_DEPTH"), "{}", err.message);
+        limit_error(answer_request(&pattern(&nested_127)));
+
+        // Depth > 16 after (?i), (?-i), (?imsx).
+        for prefix in ["(?i)", "(?-i)", "(?imsx)"] {
+            let deep = format!("{prefix}{}", nested(17));
+            let err = pattern_expansion(&deep, "f").expect_err("deep pattern after flag group must be refused");
+            assert!(err.message.contains("MAX_PATTERN_GROUP_DEPTH"), "{prefix}: {}", err.message);
+        }
+
+        // Expansion > 2048 at low depth after (?i) and malformed (?(.
+        for hostile in ["(?i)((a){128}){17}", "(?-i)((a){128}){17}", "(?((a){128}){17})"] {
+            let err = pattern_expansion(hostile, "f").expect_err("over-expansion after (? must be refused");
+            assert!(err.message.contains("MAX_PATTERN_EXPANSION"), "{hostile}: {}", err.message);
+        }
+        limit_error(answer_request(&pattern("(?i)((a){128}){17}")));
+
+        // Valid (?i)... and (?:...) patterns continue to pass.
+        for valid in ["(?i)abc", "(?:abc)", "(?i)^[a-z]{1,16}$", &format!("(?i){}", nested(16))] {
+            assert!(pattern_expansion(valid, "f").is_ok(), "valid pattern refused: {valid}");
+            assert!(answer_request(&pattern(valid)).unwrap().is_some(), "valid pattern answer refused: {valid}");
+        }
     }
 }

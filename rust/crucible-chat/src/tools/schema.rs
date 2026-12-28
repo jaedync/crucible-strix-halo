@@ -390,6 +390,11 @@ fn validate_schema_node(schema: &Value, root: &Value, depth: usize, b: &mut Work
         Some(Value::List(items)) => children.extend(items),
         Some(item) => children.push(item),
     }
+    match d.get("prefixItems") {
+        None => {}
+        Some(Value::List(items)) => children.extend(items),
+        Some(_) => return Err(value_error("schema prefixItems must be a list of schemas")),
+    }
     for child in children {
         check_schema(child, root, depth + 1, b)?;
     }
@@ -1007,5 +1012,24 @@ mod tests {
         assert!(json_value(&deep(64), false, 1).is_ok());
         assert!(json_value(&deep(65), false, 1).is_err());
         assert!(json_value(&deep(65), false, 0).is_ok());
+    }
+
+    #[test]
+    fn prefix_items_subtrees_are_validated() {
+        for bad in [
+            r#"{"type": "array", "items": true, "prefixItems": [{"type": [["x"]]}]}"#,
+            r#"{"type": "array", "items": true, "prefixItems": [1]}"#,
+            r#"{"type": "array", "items": true, "prefixItems": [{"minItems": -1}]}"#,
+            r#"{"type": "array", "items": true, "prefixItems": [{"$ref": "external.json"}]}"#,
+            r#"{"type": "array", "items": true, "prefixItems": 42}"#,
+            r#"{"type": "array", "items": true, "prefixItems": "bad"}"#,
+        ] {
+            let schema = v(bad);
+            let err = check_schema(&schema, &schema, 0, &mut WorkBudget::new()).expect_err("invalid prefixItems");
+            assert!(matches!(err, ToolError::Value(_) | ToolError::Type(_)), "{bad}: {err}");
+            assert!(!is_schema_limit(&err), "{bad}: {err}");
+        }
+        let good = v(r#"{"type": "array", "items": true, "prefixItems": [{"type": "string"}, {"type": "integer"}]}"#);
+        assert!(check_schema(&good, &good, 0, &mut WorkBudget::new()).is_ok());
     }
 }

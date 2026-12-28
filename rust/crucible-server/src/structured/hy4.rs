@@ -64,6 +64,9 @@ pub fn tool_format(tools: &[Value], choice: &Value, parallel: bool) -> Result<Op
         .filter(|tool| named.is_none_or(|n| function_name(tool) == n))
         .map(|tool| call_format(tool, is_strict(tool)))
         .collect::<Result<Vec<_>, _>>()?;
+    if tags.is_empty() {
+        return Err(crash("StopIteration", ""));
+    }
     let calls = Value::Dict(dict! {
         "type" => "tags_with_separator", "tags" => tags, "separator" => "", "at_least_one" => true,
         "stop_after_first" => named.is_some() || !parallel,
@@ -220,5 +223,11 @@ mod tests {
         let qwen = chat_form(&body, None).unwrap().unwrap();
         let text = qwen.get("spec").and_then(Value::as_str).unwrap();
         assert!(text.contains("<tool_call>") && !text.contains(CALLS));
+    }
+
+    #[test]
+    fn missing_named_choice_is_refused_instead_of_empty_tags() {
+        let missing = v(r#"{"type": "function", "function": {"name": "missing"}}"#);
+        assert!(tool_format(&[v(READ)], &missing, true).is_err());
     }
 }
