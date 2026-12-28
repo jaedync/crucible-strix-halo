@@ -7,10 +7,11 @@ mod system_prompt;
 pub(super) mod pieces;
 mod replies;
 use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start, BREAKPOINT_SENTINEL};
+use super::mtp_fetch::{read_bounded_utf8, MAX_TOKENIZER_JSON_BYTES};
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
-use crate::request::{CacheBreakpoint, Request};
+use crate::request::{CacheBreakpoint, Request, MAX_CACHE_BREAKPOINTS};
 use crate::sched::prefix_marks::PrefixMarks;
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, NEMOCHONK_VISION, QWEN_VISION};
@@ -31,7 +32,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHARED_SENTINEL: &str = "\u{2063}crucible-shared-prefix\u{2063}";
 const BREAKPOINT_TOOL_NAME: &str = "__crucible_bp_sentinel__";
 const PREFILL_CHECKPOINT_GRID: usize = 64;
-const MAX_CACHE_BREAKPOINTS: usize = 16;
 const FLASH_STOP_IDS: [i64; 2] = [248046, 248044];
 const QWEN4_STOP_IDS: [i64; 2] = [248046, 248044];
 const HY4_STOP_IDS: [i64; 1] = [120025];
@@ -325,7 +325,7 @@ impl NativeTokenizer {
             });
         }
         let path = checkpoint.join("tokenizer.json");
-        let tokenizer_json = std::fs::read_to_string(&path)
+        let tokenizer_json = read_bounded_utf8(&path, MAX_TOKENIZER_JSON_BYTES)
             .map_err(|e| Raised::native("FileNotFoundError", format!("{}: {e}", path.display())))?;
         let tokenizer: HfTokenizer =
             tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
@@ -1516,7 +1516,7 @@ impl Tokenizer for NativeTokenizer {
         }
         let image_spans = find_image_spans(ids, &request.images, &self.vision);
         let mut out: Vec<i64> = Vec::new();
-        for bp in &request.cache_breakpoints {
+        for bp in request.cache_breakpoints.iter().take(MAX_CACHE_BREAKPOINTS) {
             if let Some(tok_pos) = self.resolve_cache_breakpoint(request, ids, bp, &image_spans) {
                 out.push(tok_pos);
             }
@@ -2622,5 +2622,85 @@ pub(crate) mod tests {
                 assert_eq!(part_bps, bps, "{tag} suffix={suffix:?}: boundary MessagePart dropped");
             }
         }
+    }
+
+    #[test]
+    fn sec03_cache_breakpoint_tokens_caps_input_before_resolution() {
+        let dir = make_temp_ckpt(
+            "sec03-bp-cap",
+            r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut req = Request::new("chat", "qwen4", 16, 0);
+        req.messages = vec![
+            Value::Dict(crate::dict! {"role" => "user", "content" => "long prompt segment ".repeat(20)}),
+            Value::Dict(crate::dict! {"role" => "assistant", "content" => "reply body ".repeat(15)}),
+            Value::Dict(crate::dict! {"role" => "user", "content" => "follow up question"}),
+        ];
+        let ids = tok.encode(&req).unwrap();
+
+        // 15 unresolvable markers + 1 valid marker (index 15, within cap of 16) resolves the valid marker.
+        req.cache_breakpoints = (0..15).map(|i| CacheBreakpoint::Message(100 + i)).collect();
+        req.cache_breakpoints.push(CacheBreakpoint::Message(0));
+        let bps16 = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+        assert_eq!(bps16.len(), 1, "16th marker should resolve: {bps16:?}");
+
+        // 16 unresolvable markers + 1 valid marker (index 16, beyond cap of 16) must NOT resolve the 17th marker.
+        req.cache_breakpoints = (0..16).map(|i| CacheBreakpoint::Message(100 + i)).collect();
+        req.cache_breakpoints.push(CacheBreakpoint::Message(0));
+        let bps17 = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+        assert!(bps17.is_empty(), "17th marker must be ignored before resolution, got {bps17:?}");
+    }
+
+    #[test]
+    fn vtf09_tokenizer_json_rejects_fifo_and_oversized_file() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_next"}"#).unwrap();
+
+        // 1. FIFO at tokenizer.json must fail immediately without blocking.
+        let fifo = dir.join("tokenizer.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = NativeTokenizer::load(&dir_clone, "text").map(|_| ());
+            let _ = tx.send(res);
+        });
+        let fifo_res = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                drop(std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("NativeTokenizer::load blocked on FIFO tokenizer.json");
+            }
+        };
+        assert!(fifo_res.is_err(), "FIFO tokenizer.json must fail");
+        std::fs::remove_file(&fifo).unwrap();
+
+        // 2. Sparse > 64 MiB tokenizer.json must be rejected by size cap before reading/parsing.
+        let big = std::fs::File::create(&fifo).unwrap();
+        big.set_len((64 << 20) + 1).unwrap();
+        drop(big);
+        let err = match NativeTokenizer::load(&dir, "text") {
+            Ok(_) => panic!("oversized tokenizer.json must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, "FileNotFoundError", "expected bounded read I/O error before parse, got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

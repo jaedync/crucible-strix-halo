@@ -2,8 +2,11 @@
 #include "../../engine/model/nemochonk/trunk_pack.h"
 #include <cassert>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <stdlib.h>
 
 using namespace crucible;
 using namespace crucible::nemochonk;
@@ -31,6 +34,63 @@ static void CheckRepack(int k, int splits, int span) {
       assert(dst.at(i++) == src.at((a*B+b)*T+w));
     }
   assert(i == dst.size());
+}
+
+// SEC-20: the base hash covers the descriptors that the packers read later, not a second open of the paths.
+static void CheckRetainedBase() {
+  namespace fs = std::filesystem;
+  char pattern[] = "/tmp/nemo-trunk-base-XXXXXX";
+  assert(mkdtemp(pattern));
+  const fs::path root = pattern;
+  auto write=[&](const std::string& name, const std::string& text) {
+    std::ofstream out(root/name,std::ios::binary);
+    out << text;
+    assert(out.good());
+  };
+  auto digest=[](const std::string& text) {
+    Sha256 hash;
+    hash.Update(reinterpret_cast<const uint8_t*>(text.data()),text.size());
+    return hash.HexDigest();
+  };
+  write("params.json","{}");
+  write("consolidated.safetensors.index.json","{}");
+  std::array<std::string,4> sums;
+  for (int i=0;i<4;++i) {
+    const std::string text(100+i,char('a'+i));
+    write(Shard(i),text);
+    sums[i]=digest(text);
+  }
+  const BaseCheckpoint base(root.string());
+  // The attacker replaces every path after the open.
+  for (int i=0;i<4;++i) {
+    write("next","other bytes");
+    fs::rename(root/"next",root/Shard(i));
+  }
+  const std::array<const char*,4> expected{sums[0].c_str(),sums[1].c_str(),sums[2].c_str(),sums[3].c_str()};
+  trunk::VerifyShards(base.shards,expected);
+  assert(trunk::ShardDigest(base.shards[0]) == sums[0]);
+  assert(trunk::ShardDigest((root/Shard(0)).string()) == digest("other bytes"));
+  Reject([&]{ trunk::VerifyShards(OpenShards(root.string()),expected); });
+  for (int i=0;i<4;++i) {
+    auto wrong=expected;
+    wrong[i]=expected[(i+1)%4];
+    Reject([&]{ trunk::VerifyShards(base.shards,wrong); });
+  }
+
+  // Inside the scope, VerifyBase(root) opens no path: it still reaches the pinned params hash without the files.
+  fs::remove_all(root);
+  auto reason=[&](const std::string& path) -> std::string {
+    try { trunk::VerifyBase(path); } catch (const std::runtime_error& e) { return e.what(); }
+    return "accepted";
+  };
+  const std::string outside=reason(root.string());
+  assert(outside.find("cannot open") != std::string::npos);
+  {
+    const trunk::BaseScope scope(base);
+    assert(reason(root.string()).find("incompatible params.json") != std::string::npos);
+    assert(reason(root.string()+"-other") == outside);
+  }
+  assert(reason(root.string()) == outside);
 }
 
 // Exercise the file reader with one matrix. The full schedule and header
@@ -123,6 +183,7 @@ static void CheckGdpGrid(const trunk::Pack& pack) {
 }
 
 int main() {
+  CheckRetainedBase();
   CheckPayload();
   static_assert(TileDwords(5)==40 && TileDwords(35)==28);
   for (int k : kFusedMul1K) for (int s : {3,6,8,12}) for (int span : {512,1024}) CheckRepack(k,s,span);

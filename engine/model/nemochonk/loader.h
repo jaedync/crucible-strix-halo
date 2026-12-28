@@ -4,6 +4,7 @@
 #include "../../exl3/safetensors.h"
 #include "../../runtime/sha256.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstring>
@@ -31,6 +32,7 @@ class File {
       throw std::runtime_error("NemoChonk: expected nonempty regular file");
     }
     size = uint64_t(s.st_size);
+    mtime_ = s.st_mtim;
   }
   File(const File&) = delete;
   File& operator=(const File&) = delete;
@@ -56,10 +58,23 @@ class File {
     Read(8, header.data(), n);
     return header;
   }
+  // False after a rewrite of the open file, for example a download that writes in place. This finds accidents: a
+  // process that may write the file can also restore the time. A rename or unlink of the path changes nothing here.
+  bool Unmodified() const {
+    struct stat s{};
+    return !fstat(fd_, &s) && uint64_t(s.st_size) == size && s.st_mtim.tv_sec == mtime_.tv_sec &&
+           s.st_mtim.tv_nsec == mtime_.tv_nsec;
+  }
   uint64_t size;
  private:
   int fd_;
+  timespec mtime_{};
 };
+// Hugging Face snapshots link each shard to ../../blobs/<sha256>, so the open follows symlinks.
+using ShardFiles = std::array<File,4>;
+inline ShardFiles OpenShards(const std::string& root) {
+  return {File(root+"/"+Shard(0)), File(root+"/"+Shard(1)), File(root+"/"+Shard(2)), File(root+"/"+Shard(3))};
+}
 inline std::string ReadText(const std::string& path) {
   File file(path);
   Require(file.size <= kHeaderLimit, "oversized JSON");
@@ -67,6 +82,16 @@ inline std::string ReadText(const std::string& path) {
   file.Read(0, s.data(), s.size());
   return s;
 }
+
+// One open for each base checkpoint file. The header scan, the hash, the packers and the stream all use these
+// descriptors, so a path that is replaced between two passes cannot change the loaded bytes.
+struct BaseCheckpoint {
+  explicit BaseCheckpoint(const std::string& dir)
+      : root(dir), params(ReadText(dir+"/params.json")),
+        index(ReadText(dir+"/consolidated.safetensors.index.json")), shards(OpenShards(dir)) {}
+  std::string root, params, index;
+  ShardFiles shards;
+};
 
 template<class F> void Object(st::Scanner& s, F field) {
   std::unordered_set<std::string> keys;
@@ -141,14 +166,14 @@ inline std::vector<Entry> ParseNemoHeader(std::string_view text, const Layout& s
   return entries;
 }
 
-// Copy is synchronous: the next chunk reuses the same host storage. Only one shard is open.
-template<class Copy> void Stream(const std::string& root, const Layout& schema, const Index& index,
+// Copy is synchronous: the next chunk reuses the same host storage.
+template<class Copy> void Stream(const ShardFiles& shards, const Layout& schema, const Index& index,
                                  Copy copy, size_t chunk = kStage) {
   Require(chunk && chunk <= kStage, "invalid staging size");
   std::vector<uint8_t> staging(chunk);
   size_t count = 0;
   for (int i = 0; i < 4; ++i) {
-    File file(root + "/" + Shard(i));
+    const File& file = shards[i];
     auto header = file.Header();
     uint64_t base = 8 + header.size();
     auto entries = ParseNemoHeader(header, schema, file.size-base);
@@ -165,5 +190,7 @@ template<class Copy> void Stream(const std::string& root, const Layout& schema, 
     }
   }
   Require(count == index.size(), "missing tensors");
+  // Stream is the last pass, so this check covers the scan, the hash and the packers too.
+  for (const File& file : shards) Require(file.Unmodified(), "checkpoint changed during load");
 }
 }  // namespace crucible::nemochonk

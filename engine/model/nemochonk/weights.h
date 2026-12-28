@@ -246,17 +246,18 @@ class Weights {
     (void)load_native_head;
     (void)load_native_lossless;
 #endif
-    ValidateParams(ReadText(root + "/params.json"));
+    const BaseCheckpoint base(root);
+    ValidateParams(base.params);
     auto schema = Schema(vision_,raw_bf16_);
-    auto index = ParseIndex(ReadText(root + "/consolidated.safetensors.index.json"),schema);
-    // Reject incomplete downloads before reserving tens of GiB. Stream checks the reopened files too.
+    auto index = ParseIndex(base.index,schema);
+    // Reject incomplete downloads before reserving tens of GiB. Stream checks the headers again.
 #ifdef __HIPCC__
     std::unordered_map<std::string,uint64_t> offsets;
 #endif
     std::array<uint64_t,4> sizes{};
     for (const auto& [key,t] : schema) sizes[index.at(key)] += t.Bytes();
     for (int i=0;i<4;++i) {
-      File file(root + "/" + Shard(i));
+      const File& file = base.shards[i];
       auto header = file.Header();
       Require(file.size-8-header.size() == sizes[i], "incomplete shard");
       for (const auto& e : ParseNemoHeader(header,schema,sizes[i])) {
@@ -275,13 +276,17 @@ class Weights {
     size_t available = 0, total = 0;
     HIP_OK(hipMemGetInfo(&available,&total));
     if (available < need) throw NemoCapacityError("insufficient GPU memory for this context");
-    if (!trunk_opt.dir.empty()) trunk_.Load(trunk_opt.dir,root,schema);
+    if (!trunk_opt.dir.empty()) {
+      const trunk::BaseScope scope(base);
+      trunk_.Load(trunk_opt.dir,root,schema);
+    }
     if (exact_) {
-      PackProjections(root,schema,index,offsets);
+      PackProjections(base.shards,schema,index,offsets);
     } else {
-      PackG64(root,schema,index,offsets,draft);
+      PackG64(base.shards,schema,index,offsets,draft);
       if (native_prefill_ != trunk::NativePrefill::kOff || load_native_head) {
-        PackNativePrefill(root, schema, index, offsets, native_prefill_, load_native_head, load_native_lossless);
+        PackNativePrefill(base.shards, schema, index, offsets, native_prefill_, load_native_head,
+                          load_native_lossless);
       }
     }
 #else
@@ -290,7 +295,7 @@ class Weights {
     Require(pages > 0 && page > 0 && uint64_t(pages)*page >= need, "insufficient host memory");
 #endif
     Reserve(schema,index);
-    Stream(root,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src, size_t size) {
+    Stream(base.shards,schema,index,[&](const std::string& key, uint64_t offset, const uint8_t* src, size_t size) {
 #ifdef __HIPCC__
       if (auto* trained=draft.Find(key,offset,size)) src=trained;
       if (CompactScales(key)) {
@@ -389,7 +394,7 @@ class Weights {
     lossless_[key] = view;
     return view;
   }
-  void PackG64(const std::string& root, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft) {
+  void PackG64(const ShardFiles& shards, Layout& schema, const Index& index, const Offsets& offsets, DraftOverlay& draft) {
     // Pre-size one contiguous GPU arena for all Q4/Q5/Q6/Q8 projections (1 BO instead of ~168 BOs).
     constexpr int high = 65536;
     std::unordered_map<std::string, bool> gdp_handled;
@@ -439,8 +444,7 @@ class Weights {
     auto* bad=reinterpret_cast<int*>(error.Data());
     auto* w=reinterpret_cast<uint16_t*>(source.Data());
     auto read=[&](const std::string& name, size_t start, size_t bytes, void* dst) {
-      File file(root+"/"+Shard(index.at(name)));
-      file.Read(offsets.at(name)+start,dst,bytes);
+      shards[index.at(name)].Read(offsets.at(name)+start,dst,bytes);
       schema.at(name).resident=false;
     };
     // Pack complete rows into the final allocation. The two heads share
@@ -512,7 +516,7 @@ class Weights {
     Buffer::Fetch(&invalid,bad,sizeof(invalid));
     Require(!invalid,"invalid projection weight or scale");
   }
-  void PackNativePrefill(const std::string& root, const Layout& schema, const Index& index,
+  void PackNativePrefill(const ShardFiles& shards, const Layout& schema, const Index& index,
                          const Offsets& offsets, trunk::NativePrefill mode, bool load_head,
                          bool load_lossless) {
     const bool want_mx8 = trunk::NativePrefillNeedsMx8(mode);
@@ -544,8 +548,7 @@ class Weights {
 
     auto read = [&](const std::string& name, void* dst) {
       const auto& t = schema.at(name);
-      File file(root + "/" + Shard(index.at(name)));
-      file.Read(offsets.at(name), dst, t.Bytes());
+      shards[index.at(name)].Read(offsets.at(name), dst, t.Bytes());
     };
 
     // Compact Q5_G32 (wq/wv/wo_gate) + Q4_G32 (wk, matching full-k54 decode precision) + Q6_G32 (wo)
@@ -654,7 +657,7 @@ class Weights {
       Require(!bad, "invalid native prefill weight or scale");
     }
   }
-  void PackProjections(const std::string& root, Layout& schema, const Index& index,
+  void PackProjections(const ShardFiles& shards, Layout& schema, const Index& index,
                        const std::unordered_map<std::string,uint64_t>& offsets) {
     const size_t max_count = size_t(kDenseWidth)*kWidth;
     Buffer source(max_count*2), scales(max_count/8), error(sizeof(int));
@@ -674,8 +677,7 @@ class Weights {
     size_t scaled_pos = 0;
     auto read = [&](const std::string& name, void* dst) {
       auto& t = schema.at(name);
-      File file(root+"/"+Shard(index.at(name)));
-      file.Read(offsets.at(name),dst,t.Bytes());
+      shards[index.at(name)].Read(offsets.at(name),dst,t.Bytes());
       t.resident = false;  // Stream still checks the header, but skips this payload.
     };
     for (const auto& [name,t] : schema) {

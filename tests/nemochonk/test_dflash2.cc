@@ -22,9 +22,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -49,6 +53,20 @@ void ExpectThrow(Fn&& fn, const char* what) {
   }
   std::fprintf(stderr, "FAIL: expected exception for %s\n", what);
   std::exit(1);
+}
+
+// A checkpoint path can name a FIFO. Turn an open that blocks into a failure instead of a stuck test run.
+struct HangGuard {
+  HangGuard() { alarm(60); }
+  HangGuard(const HangGuard&) = delete;
+  HangGuard& operator=(const HangGuard&) = delete;
+  ~HangGuard() { alarm(0); }
+};
+
+void WriteText(const fs::path& path, const std::string& text) {
+  std::ofstream f(path, std::ios::binary);
+  f << text;
+  CHECK(f.good());
 }
 
 struct TensorBlob {
@@ -451,6 +469,240 @@ void TestPackValidationAndLoading(const fs::path& tmp) {
     const auto p_mul = tmp / "bad_mul1.safetensors";
     WriteSafetensors(p_mul, bad_mul);
     ExpectThrow([&] { (void)ValidateNemoDFlashPack(p_mul.string(), g, true); }, "bad mul1 marker");
+  }
+}
+
+// SEC-12: the BF16 kernels load input rows as float4 pairs, so a width with a tail read past the activation row.
+void TestProjectionWidths() {
+  CHECK(kNemoDFlashTlwu.IsValid() && kNemoDFlashBlockReadout.IsValid());
+  for (int width : {1, 2, 4, 8, 24, 6143, 6145, 6152}) {
+    auto g = kNemoDFlashTlwu;
+    g.intermediate = width;
+    CHECK(!g.IsValid());
+    CHECK(!g.IsValid(/*allow_synthetic_target=*/true));
+  }
+  // Every other projection takes hidden, taps * hidden or q_heads * head_dim as its input width.
+  auto g = MakeTinyGeom(NemoDFlashTapMode::kReadout, true, 2, false);
+  g.conv_group_size = 4;
+  for (int hidden : {4, 12, 20, 132}) {
+    g.hidden = hidden;
+    CHECK(!g.IsValid(true));
+  }
+  for (const auto& real : {kNemoDFlashTlwu, kNemoDFlashBlockReadout}) {
+    for (int in : {real.hidden, real.FeatureWidth(), real.QDim(), real.intermediate}) RequireNemoDFlashGemvWidth(in);
+  }
+  for (int in : {-8, 0, 1, 7, 12, 6145}) {
+    ExpectThrow([&] { RequireNemoDFlashGemvWidth(in); }, "BF16 GEMV width with a tail");
+  }
+}
+
+std::string ConfigJson(int layers, int64_t sliding, int64_t q_heads, int64_t kv_heads, int64_t intermediate) {
+  return R"({"architectures":["DFlash2DraftModel"],"hidden_size":3072,"intermediate_size":)" +
+         std::to_string(intermediate) + R"(,"num_hidden_layers":)" + std::to_string(layers) +
+         R"(,"num_attention_heads":)" + std::to_string(q_heads) + R"(,"num_key_value_heads":)" +
+         std::to_string(kv_heads) + R"(,"head_dim":128,"hidden_act":"silu","rms_norm_eps":1e-06,"rope_theta":10000.0,)" +
+         R"("vocab_size":262144,"max_position_embeddings":1048576,"attention_bias":false,)" +
+         R"("tie_word_embeddings":false,"is_causal":true,"num_target_layers":72,"sliding_window":)" +
+         std::to_string(sliding) + R"(,"dflash_config":{"block_size":16,"mask_token_id":999,)" +
+         R"("target_layer_ids":[5,21,39,57,72],"tap_mode":"readout","conv_kernel_size":2,"conv_group_size":16,)" +
+         R"("selector_rank":256,"selector_top_k":32}})";
+}
+
+// SEC-13: 8 layers * (2^30 - 2) rows * 2^23 heads * 512 bytes is 2^65 - 2^36. In 64 bits that became -64 GiB, which
+// cancelled the base model in the admission sum.
+void TestSizeLimits(const fs::path& tmp) {
+  const fs::path dir = tmp / "limits";
+  fs::create_directories(dir);
+  WriteText(dir / "model.safetensors", std::string(64, 'x'));
+  auto reserve = [&](const std::string& json, int slots = 1, int window = 0) {
+    WriteText(dir / "config.json", json);
+    return NemoDFlashReservationBytes(dir.string(), slots, false, window);
+  };
+  constexpr uint64_t kRing = 5ULL * 2048ULL * 1024ULL;
+  CHECK(reserve(ConfigJson(5, 2048, 16, 2, 6144)) == 64 + kNemoDFlashWorkspaceBytes + kRing);
+  CHECK(reserve(ConfigJson(5, 2048, 16, 2, 6144), 8) == 64 + kNemoDFlashWorkspaceBytes + 8 * kRing);
+  // The fixed workspace covers the two verified drafters. Eight target taps need 3 * 3072 more BF16 values for each
+  // prompt row, and a wider MLP needs larger draft rows.
+  CHECK(NemoDFlashExtraWorkspaceBytes(kNemoDFlashTlwu) == 0 && NemoDFlashExtraWorkspaceBytes(kNemoDFlashBlockReadout) == 0);
+  auto wide = kNemoDFlashBlockReadout;
+  wide.num_taps = 8;
+  CHECK(NemoDFlashExtraWorkspaceBytes(wide) >= 3ULL * 3072 * 2 * kPromptRows);
+  std::string taps = ConfigJson(5, 2048, 16, 2, 6144);
+  taps.replace(taps.find("[5,21,39,57,72]"), 15, "[1,5,9,21,39,57,63,72]");
+  const uint64_t extra = NemoDFlashExtraWorkspaceBytes(ParseNemoDFlashConfigText(taps, "taps"));
+  CHECK(extra > 0 && reserve(taps) == 64 + kNemoDFlashWorkspaceBytes + extra + kRing);
+  CHECK(reserve(ConfigJson(5, 2048, 16, 2, 32768)) > reserve(ConfigJson(5, 2048, 16, 2, 12288)));
+
+  ExpectThrow([&] { (void)reserve(ConfigJson(8, (1LL << 30) - 2, 1LL << 23, 1LL << 23, 6144)); }, "wrapped ring size");
+  ExpectThrow([&] { (void)reserve(ConfigJson(5, kDFlashMaxGlobalWindow + 1, 16, 2, 6144)); }, "sliding_window");
+  ExpectThrow([&] { (void)reserve(ConfigJson(5, 2048, 256, 2, 6144)); }, "q_heads");
+  ExpectThrow([&] { (void)reserve(ConfigJson(5, 2048, 256, 256, 6144)); }, "kv_heads");
+  ExpectThrow([&] { (void)reserve(ConfigJson(5, 2048, 16, 2, 65536)); }, "intermediate_size");
+  ExpectThrow([&] { (void)reserve(ConfigJson(9, 2048, 16, 2, 6144)); }, "num_hidden_layers");
+
+  auto g = kNemoDFlashTlwu;
+  g.max_context = 1024;  // A window can never hold more rows than the context.
+  CHECK(!g.IsValid());
+  g.sliding_window = g.global_window = 1024;
+  CHECK(g.IsValid());
+
+  // Unvalidated values saturate, they do not wrap to a small size.
+  g = kNemoDFlashTlwu;
+  g.layers = 8;
+  g.sliding_window = (1 << 30) - 2;
+  g.kv_heads = 1 << 23;
+  CHECK(g.RingKvBytesPerSlot() == std::numeric_limits<uint64_t>::max());
+  g.kv_heads = -1;
+  CHECK(g.RingKvBytesPerSlot() == std::numeric_limits<uint64_t>::max());
+  g.kv_heads = 1;
+  g.layers = 9;
+  CHECK(g.RingKvBytesPerSlot() == std::numeric_limits<uint64_t>::max());
+  CHECK(NemoDFlashExtraSlotBytes(1ULL << 62, 8) == std::numeric_limits<uint64_t>::max());
+
+  CHECK(NemoDFlashBufferBytes(4, {128, 3072}) == 1572864);
+  CHECK(NemoDFlashBufferBytes(4, {0, 3072}) == 0);
+  ExpectThrow([] { (void)NemoDFlashBufferBytes(2, {-1, 3072}); }, "negative buffer factor");
+  ExpectThrow([] { (void)NemoDFlashBufferBytes(4, {1LL << 31, 1LL << 31, 4}); }, "wrapped buffer size");
+
+  // Property: over random geometries the size equals exact 128-bit math, or it saturates.
+  std::mt19937_64 rng(20261228);
+  for (int i = 0; i < 20000; ++i) {
+    NemoDFlashGeometry r{};
+    r.layers = int(rng() % 9);
+    r.sliding_window = int(rng() >> (33 + rng() % 31));
+    r.global_window = int(rng() >> (33 + rng() % 31));
+    r.kv_heads = int(rng() >> (33 + rng() % 31));
+    r.head_dim = int(rng() >> (33 + rng() % 31));
+    unsigned __int128 exact = 0;
+    for (int l = 0; l < r.layers; ++l) {
+      r.layer_is_full[size_t(l)] = (rng() & 1) != 0;
+      exact += unsigned(r.LayerWindow(l));
+    }
+    exact *= static_cast<unsigned __int128>(r.kv_heads) * unsigned(r.head_dim) * 4;
+    const uint64_t cap = std::numeric_limits<uint64_t>::max();
+    CHECK(r.RingKvBytesPerSlot() == (exact > cap ? cap : uint64_t(exact)));
+  }
+}
+
+// Counts how often fn opens the file. The read and close events keep two opens from merging into one event.
+template <class Fn>
+int CountOpens(const fs::path& path, Fn&& fn) {
+  const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  CHECK(fd >= 0 && inotify_add_watch(fd, path.c_str(), IN_OPEN | IN_ACCESS | IN_CLOSE_NOWRITE) >= 0);
+  fn();
+  int opens = 0;
+  alignas(inotify_event) char buf[4096];
+  for (ssize_t n; (n = read(fd, buf, sizeof(buf))) > 0;) {
+    for (ssize_t i = 0; i < n;) {
+      const auto* e = reinterpret_cast<const inotify_event*>(buf + i);
+      CHECK((e->mask & IN_Q_OVERFLOW) == 0);
+      opens += (e->mask & IN_OPEN) != 0;
+      i += ssize_t(sizeof(inotify_event) + e->len);
+    }
+  }
+  close(fd);
+  return opens;
+}
+
+// SEC-18 and NC-07: one open and one header for each drafter file, with exact shapes on every tensor.
+void TestDrafterFiles(const fs::path& tmp) {
+  const fs::path dir = tmp / "snapshot", blobs = tmp / "blobs";
+  fs::create_directories(dir);
+  fs::create_directories(blobs);
+  const auto g = MakeTinyGeom(NemoDFlashTapMode::kReadout, true, 2, false);
+  std::mt19937 rng(7);
+  const auto tensors = BuildSyntheticPack(g, false, false, 0, rng);
+  WriteSafetensors(blobs / "weights", tensors);
+  const auto regular = LoadNemoDFlashWeights((blobs / "weights").string(), g, true);
+
+  // A Hugging Face snapshot holds relative symlinks into the blob folder.
+  const fs::path model = dir / "model.safetensors", config = dir / "config.json";
+  fs::create_symlink("../blobs/weights", model);
+  const auto linked = LoadNemoDFlashWeights(model.string(), g, true);
+  CHECK(linked.fc.dense == regular.fc.dense && linked.sel_pred == regular.sel_pred && linked.norm == regular.norm);
+  WriteText(blobs / "config", ConfigJson(5, 2048, 16, 2, 6144));
+  fs::create_symlink("../blobs/config", config);
+  CHECK(ParseNemoDFlashConfigJson(config.string()) == kNemoDFlashTlwu);
+  CHECK(NemoDFlashReservationBytes(dir.string()) > fs::file_size(model));
+  // A second open could read a header that validation never saw.
+  CHECK(CountOpens(model, [&] { (void)LoadNemoDFlashWeights(model.string(), g, true); }) == 1);
+  CHECK(CountOpens(config, [&] { (void)ParseNemoDFlashConfigJson(config.string()); }) == 1);
+
+  // FIFOs, folders and empty files fail at once.
+  auto refuse = [&](const char* what) {
+    const HangGuard guard;
+    ExpectThrow([&] { (void)ParseNemoDFlashConfigJson(config.string()); }, what);
+    ExpectThrow([&] { (void)LoadNemoDFlashWeights(model.string(), g, true); }, what);
+    ExpectThrow([&] { (void)ValidateNemoDFlashPack(model.string(), g, true); }, what);
+    ExpectThrow([&] { (void)NemoDFlashReservationBytes(dir.string()); }, what);
+  };
+  for (const auto& p : {model, config}) fs::remove(p);
+  refuse("missing file");
+  for (const auto& p : {model, config}) CHECK(mkfifo(p.c_str(), 0600) == 0);
+  refuse("FIFO");
+  for (const auto& p : {model, config}) CHECK(fs::remove(p) && fs::create_directory(p));
+  refuse("folder");
+  for (const auto& p : {model, config}) {
+    fs::remove(p);
+    WriteText(p, "");
+  }
+  refuse("empty file");
+  WriteText(config, ConfigJson(5, 2048, 16, 2, 6144) + std::string(1 << 20, ' '));
+  ExpectThrow([&] { (void)ParseNemoDFlashConfigJson(config.string()); }, "config.json above 1 MiB");
+
+  // The tensor readers take the geometry shape. A header that shrinks a vector must not give a short host buffer.
+  const File f((blobs / "weights").string());
+  const auto h = ReadNemoDFlashSafetensorsHeader(f, "weights");
+  CHECK(dflash2_pack_detail::ReadFloatF32(h, f, "norm.weight", {g.hidden}).size() == size_t(g.hidden));
+  for (const std::vector<int64_t>& shape : {std::vector<int64_t>{g.hidden - 1}, {g.hidden + 1}, {1, g.hidden}, {}}) {
+    ExpectThrow([&] { (void)dflash2_pack_detail::ReadFloatF32(h, f, "norm.weight", shape); }, "F32 reader shape");
+    ExpectThrow([&] { (void)dflash2_pack_detail::ReadFloatAsBf16(h, f, "norm.weight", shape); }, "BF16 reader shape");
+  }
+  for (const char* name : {"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook",
+                           "hidden_norm.weight", "norm.weight", "layers.1.attention_conv.base_kernel",
+                           "layers.0.input_layernorm.weight", "layers.0.mlp_conv.base_kernel",
+                           "layers.1.post_attention_layernorm.weight", "layers.0.self_attn.q_norm.weight",
+                           "layers.1.self_attn.k_norm.weight"}) {
+    auto bad = tensors;
+    for (auto& b : bad) {
+      if (b.name != name) continue;
+      b.shape.back() /= 2;
+      b.bytes.resize(b.bytes.size() / 2);
+    }
+    WriteSafetensors(model, bad);
+    ExpectThrow([&] { (void)LoadNemoDFlashWeights(model.string(), g, true); }, name);
+    for (auto& b : bad) {
+      if (b.name == name) b = {name, "I16", {1}, {0, 0}};
+    }
+    WriteSafetensors(model, bad);
+    ExpectThrow([&] { (void)LoadNemoDFlashWeights(model.string(), g, true); }, name);
+  }
+}
+
+// NC-07: a malformed header fails the load with an exception. The process and its open sessions stay alive.
+void TestMalformedHeaders(const fs::path& tmp) {
+  auto parse = [](const std::string& json, uint64_t payload) {
+    return ParseNemoDFlashSafetensorsHeader(json, json.size(), 8 + json.size() + payload, "test");
+  };
+  const std::string good = R"({"x":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})";
+  CHECK(parse(good, 4).tensors.size() == 1);
+  for (size_t n = 0; n < good.size(); ++n) {
+    ExpectThrow([&] { (void)parse(good.substr(0, n), 4); }, "truncated header JSON");
+  }
+  for (const char* bad : {"[]", "{\"x\":1}", "{\"x\":{\"dtype\":5}}", "{\"x\":{\"shape\":[1e9]}}", "{} {}"}) {
+    ExpectThrow([&] { (void)parse(bad, 4); }, bad);
+  }
+  // An unknown dtype has no element size. With a zero span it used to pass the byte check.
+  for (const char* bad : {R"({"x":{"dtype":"Q99","shape":[4096],"data_offsets":[0,0]}})",
+                          R"({"x":{"dtype":"","shape":[],"data_offsets":[4,4]}})"}) {
+    ExpectThrow([&] { (void)parse(bad, 4); }, "unknown dtype");
+  }
+  const auto path = tmp / "malformed.safetensors";
+  const auto g = MakeTinyGeom(NemoDFlashTapMode::kReadout, true, 2, false);
+  for (uint64_t n : {0ULL, 6ULL, 7ULL, 1ULL << 40, ~0ULL}) {
+    std::string file(reinterpret_cast<const char*>(&n), sizeof(n));
+    WriteText(path, file + "{\"x\":");
+    ExpectThrow([&] { (void)LoadNemoDFlashWeights(path.string(), g, true); }, "malformed header length");
   }
 }
 
@@ -1263,6 +1515,10 @@ int main() {
 
   TestRealHfConfigs();
   TestPackValidationAndLoading(tmp);
+  TestProjectionWidths();
+  TestSizeLimits(tmp);
+  TestDrafterFiles(tmp);
+  TestMalformedHeaders(tmp);
   TestCausalBidirectionalRopeAndStateFuzz(tmp);
   TestSelectorTreeAndLosslessVerify(tmp);
   TestCoupledGumbelPositionAndNemoSessionDFlash2();

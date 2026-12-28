@@ -8,6 +8,9 @@ pub const MTP_WINDOW: i64 = 4096;
 /// The protocol limit for per-request thinking routes. Each engine can advertise a smaller limit.
 pub const MAX_THINK_MOE_TOP_K: i64 = 32;
 
+/// Maximum number of explicit cache breakpoints accepted on one request.
+pub const MAX_CACHE_BREAKPOINTS: usize = 16;
+
 /// Qwen4 needs full history for its default continuation policy (engine/runtime/decode_policy.h).
 pub const fn default_mtp_window(qwen4: bool) -> i64 {
     if qwen4 { 0 } else { MTP_WINDOW }
@@ -527,7 +530,11 @@ impl Request {
                         .collect::<Result<_, _>>()?
                 }
                 "cache_breakpoints" => {
-                    r.cache_breakpoints = list()?
+                    let items = v.as_list().ok_or_else(bad)?;
+                    if items.len() > MAX_CACHE_BREAKPOINTS {
+                        return Err(format!("Request.cache_breakpoints: at most {MAX_CACHE_BREAKPOINTS} entries"));
+                    }
+                    r.cache_breakpoints = items
                         .iter()
                         .map(CacheBreakpoint::from_value)
                         .collect::<Result<_, _>>()?
@@ -671,5 +678,19 @@ mod tests {
     fn rpc_rejects_an_empty_stop_before_filter_construction() {
         let d = dict! {"stop" => vec![Value::str("")]};
         assert!(Request::from_value(&d).is_err());
+    }
+
+    #[test]
+    fn sec03_rpc_caps_cache_breakpoints_at_16() {
+        let make = |n: usize| {
+            let bps: Vec<Value> = (0..n).map(|i| CacheBreakpoint::Message(i).to_value()).collect();
+            dict! {"cache_breakpoints" => Value::List(bps)}
+        };
+        let ok = Request::from_value(&make(16)).expect("16 breakpoints allowed");
+        assert_eq!(ok.cache_breakpoints.len(), 16);
+        let err17 = Request::from_value(&make(17)).expect_err("17 breakpoints refused");
+        assert!(err17.contains("at most 16 entries"), "err={err17}");
+        let err1000 = Request::from_value(&make(1000)).expect_err("1000 breakpoints refused");
+        assert!(err1000.contains("at most 16 entries"), "err={err1000}");
     }
 }

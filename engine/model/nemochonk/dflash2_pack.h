@@ -12,7 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -91,6 +91,17 @@ inline uint64_t NemoDFlashElems(const std::vector<int64_t>& shape) {
   return n;
 }
 
+// Byte size of one device buffer. Throws instead of wrapping, so a bad factor can never give a short allocation.
+inline size_t NemoDFlashBufferBytes(size_t elem_bytes, std::initializer_list<int64_t> factors) {
+  uint64_t n = elem_bytes;
+  for (const int64_t f : factors) {
+    if (f < 0 || __builtin_mul_overflow(n, uint64_t(f), &n)) {
+      throw std::length_error("nemochonk dflash2: device buffer size out of range");
+    }
+  }
+  return size_t(n);
+}
+
 inline NemoDFlashSafetensorsHeader ParseNemoDFlashSafetensorsHeader(const std::string& json, uint64_t header_len,
                                                                     uint64_t file_bytes, const std::string& origin) {
   NemoDFlashSafetensorsHeader h;
@@ -102,7 +113,8 @@ inline NemoDFlashSafetensorsHeader ParseNemoDFlashSafetensorsHeader(const std::s
   if (h.data_begin > file_bytes) throw std::runtime_error("nemochonk dflash2: header past EOF in " + origin);
   const uint64_t data_bytes = file_bytes - h.data_begin;
 
-  st::Scanner s(json, origin);
+  // recover: a malformed drafter must fail this load, not exit the server.
+  st::Scanner s(json, origin, /*recover=*/true);
   s.Expect('{');
   while (!s.Peek('}')) {
     const std::string name = s.Str();
@@ -144,8 +156,9 @@ inline NemoDFlashSafetensorsHeader ParseNemoDFlashSafetensorsHeader(const std::s
       throw std::runtime_error("nemochonk dflash2: tensor past end of file " + name);
     }
     const size_t bpe = st::DtypeBytes(ti.dtype);
+    if (bpe == 0) throw std::runtime_error("nemochonk dflash2: unsupported dtype " + ti.dtype + " on " + name);
     const uint64_t elems = NemoDFlashElems(ti.shape);
-    if (bpe > 0 && elems > std::numeric_limits<uint64_t>::max() / uint64_t(bpe)) {
+    if (elems > std::numeric_limits<uint64_t>::max() / uint64_t(bpe)) {
       throw std::runtime_error("nemochonk dflash2: tensor byte size overflow on " + name);
     }
     if (elems * uint64_t(bpe) != uint64_t(off[1] - off[0])) {
@@ -173,26 +186,9 @@ inline NemoDFlashSafetensorsHeader ParseNemoDFlashSafetensorsHeader(const std::s
   return h;
 }
 
-inline NemoDFlashSafetensorsHeader ReadNemoDFlashSafetensorsHeader(const std::string& path) {
-  std::ifstream f(path, std::ios::binary | std::ios::ate);
-  if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + path);
-  const std::streamoff pos = f.tellg();
-  if (pos < 8) throw std::runtime_error("nemochonk dflash2: file too small " + path);
-  const uint64_t file_bytes = uint64_t(pos);
-  f.seekg(0);
-  uint8_t len8[8];
-  if (!f.read(reinterpret_cast<char*>(len8), sizeof(len8))) {
-    throw std::runtime_error("nemochonk dflash2: short header length read " + path);
-  }
-  uint64_t n = 0;
-  for (int i = 7; i >= 0; --i) n = (n << 8) | len8[i];
-  if (n == 0 || n > (64ULL << 20) || n > file_bytes - 8) {
-    throw std::runtime_error("nemochonk dflash2: invalid header length in " + path);
-  }
-  std::string json(size_t(n), '\0');
-  f.read(json.data(), std::streamsize(n));
-  if (!f) throw std::runtime_error("nemochonk dflash2: short header read " + path);
-  return ParseNemoDFlashSafetensorsHeader(json, n, file_bytes, path);
+inline NemoDFlashSafetensorsHeader ReadNemoDFlashSafetensorsHeader(const File& f, const std::string& origin) {
+  const std::string json = f.Header();
+  return ParseNemoDFlashSafetensorsHeader(json, json.size(), f.size, origin);
 }
 
 namespace dflash2_pack_detail {
@@ -205,18 +201,19 @@ inline st::TensorInfo Require(const NemoDFlashSafetensorsHeader& h, const std::s
   return it->second;
 }
 
-inline void RequireFloat(const NemoDFlashSafetensorsHeader& h, const std::string& name,
-                         const std::vector<int64_t>& shape) {
-  const st::TensorInfo ti = Require(h, name);
+inline st::TensorInfo RequireFloat(const NemoDFlashSafetensorsHeader& h, const std::string& name,
+                                   const std::vector<int64_t>& shape) {
+  st::TensorInfo ti = Require(h, name);
   if (!IsFloat(ti.dtype)) throw std::runtime_error("nemochonk dflash2: invalid float dtype on " + name);
   if (ti.shape != shape) throw std::runtime_error("nemochonk dflash2: shape mismatch on " + name);
+  return ti;
 }
 
 inline constexpr bool IsSupportedNemoDFlashExl3K(int k) noexcept {
   return k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 8;
 }
 
-inline NemoDFlashExl3Meta ValidateExl3(const NemoDFlashSafetensorsHeader& h, std::ifstream& f,
+inline NemoDFlashExl3Meta ValidateExl3(const NemoDFlashSafetensorsHeader& h, const File& f,
                                        const std::string& prefix, int in_dim, int out_dim) {
   if ((in_dim % 128) != 0 || (out_dim % 128) != 0) {
     throw std::runtime_error("nemochonk dflash2: unaligned EXL3 dims on " + prefix);
@@ -242,59 +239,45 @@ inline NemoDFlashExl3Meta ValidateExl3(const NemoDFlashSafetensorsHeader& h, std
     throw std::runtime_error("nemochonk dflash2: bad mul1 on " + prefix);
   }
   uint32_t marker = 0;
-  f.seekg(std::streamoff(mul1.begin));
-  if (!f.read(reinterpret_cast<char*>(&marker), sizeof(marker)) || marker != crucible::kMul1) {
+  f.Read(mul1.begin, &marker, sizeof(marker));
+  if (marker != crucible::kMul1) {
     throw std::runtime_error("nemochonk dflash2: invalid mul1 marker on " + prefix);
   }
   return NemoDFlashExl3Meta{prefix, in_dim, out_dim, k, marker};
 }
 
-inline std::vector<float> ReadFloatF32(const NemoDFlashSafetensorsHeader& h, std::ifstream& f,
-                                       const std::string& name) {
-  const st::TensorInfo ti = Require(h, name);
-  const size_t elems = size_t(NemoDFlashElems(ti.shape));
-  std::vector<float> out(elems);
-  f.seekg(std::streamoff(ti.begin));
+inline std::vector<uint16_t> ReadHalfWords(const File& f, const st::TensorInfo& ti) {
+  std::vector<uint16_t> raw(size_t(NemoDFlashElems(ti.shape)));
+  f.Read(ti.begin, raw.data(), raw.size() * sizeof(uint16_t));
+  return raw;
+}
+
+// Each float reader checks dtype and shape, so the element count comes from the geometry and not from the file.
+inline std::vector<float> ReadFloatF32(const NemoDFlashSafetensorsHeader& h, const File& f, const std::string& name,
+                                       const std::vector<int64_t>& shape) {
+  const st::TensorInfo ti = RequireFloat(h, name, shape);
+  std::vector<float> out(size_t(NemoDFlashElems(shape)));
   if (ti.dtype == "F32") {
-    if (!f.read(reinterpret_cast<char*>(out.data()), std::streamsize(elems * sizeof(float)))) {
-      throw std::runtime_error("nemochonk dflash2: short read on " + name);
-    }
-  } else if (ti.dtype == "BF16") {
-    std::vector<uint16_t> raw(elems);
-    if (!f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(elems * sizeof(uint16_t)))) {
-      throw std::runtime_error("nemochonk dflash2: short read on " + name);
-    }
-    for (size_t i = 0; i < elems; ++i) out[i] = crucible::exl3_host::Bf16BitsToF32(raw[i]);
-  } else if (ti.dtype == "F16") {
-    std::vector<uint16_t> raw(elems);
-    if (!f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(elems * sizeof(uint16_t)))) {
-      throw std::runtime_error("nemochonk dflash2: short read on " + name);
-    }
-    for (size_t i = 0; i < elems; ++i) out[i] = crucible::exl3_host::HalfBitsToF32(raw[i]);
-  } else {
-    throw std::runtime_error("nemochonk dflash2: unsupported float dtype on " + name);
+    f.Read(ti.begin, out.data(), out.size() * sizeof(float));
+    return out;
   }
+  const std::vector<uint16_t> raw = ReadHalfWords(f, ti);
+  const auto widen = ti.dtype == "BF16" ? crucible::exl3_host::Bf16BitsToF32 : crucible::exl3_host::HalfBitsToF32;
+  std::transform(raw.begin(), raw.end(), out.begin(), widen);
   return out;
 }
 
-inline std::vector<uint16_t> ReadFloatAsBf16(const NemoDFlashSafetensorsHeader& h, std::ifstream& f,
-                                             const std::string& name) {
-  const st::TensorInfo ti = Require(h, name);
-  const size_t elems = size_t(NemoDFlashElems(ti.shape));
-  std::vector<uint16_t> out(elems);
-  f.seekg(std::streamoff(ti.begin));
-  if (ti.dtype == "BF16") {
-    if (!f.read(reinterpret_cast<char*>(out.data()), std::streamsize(elems * sizeof(uint16_t)))) {
-      throw std::runtime_error("nemochonk dflash2: short read on " + name);
-    }
-  } else {
-    const std::vector<float> tmp = ReadFloatF32(h, f, name);
-    for (size_t i = 0; i < elems; ++i) out[i] = NemoDFlashF32ToBf16(tmp[i]);
-  }
+inline std::vector<uint16_t> ReadFloatAsBf16(const NemoDFlashSafetensorsHeader& h, const File& f,
+                                             const std::string& name, const std::vector<int64_t>& shape) {
+  const st::TensorInfo ti = RequireFloat(h, name, shape);
+  if (ti.dtype == "BF16") return ReadHalfWords(f, ti);
+  const std::vector<float> wide = ReadFloatF32(h, f, name, shape);
+  std::vector<uint16_t> out(wide.size());
+  for (size_t i = 0; i < wide.size(); ++i) out[i] = NemoDFlashF32ToBf16(wide[i]);
   return out;
 }
 
-inline NemoDFlashHostLinear ReadLinear(const NemoDFlashSafetensorsHeader& h, std::ifstream& f,
+inline NemoDFlashHostLinear ReadLinear(const NemoDFlashSafetensorsHeader& h, const File& f,
                                        const std::string& prefix, int in_dim, int out_dim) {
   NemoDFlashHostLinear lin;
   if (h.tensors.find(prefix + ".trellis") != h.tensors.end()) {
@@ -305,41 +288,27 @@ inline NemoDFlashHostLinear ReadLinear(const NemoDFlashSafetensorsHeader& h, std
     const size_t t_dwords = size_t(crucible::TileDwords(m.k));
     const size_t n_tiles = size_t(m.in_dim / 16) * size_t(m.out_dim / 16);
     std::vector<uint8_t> raw(n_tiles * t_dwords * sizeof(uint32_t));
-    const st::TensorInfo tr = Require(h, prefix + ".trellis");
-    f.seekg(std::streamoff(tr.begin));
-    if (!f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()))) {
-      throw std::runtime_error("nemochonk dflash2: short trellis read on " + prefix);
-    }
+    f.Read(Require(h, prefix + ".trellis").begin, raw.data(), raw.size());
     lin.tiles.resize(n_tiles * t_dwords);
     crucible::exl3_host::RepackTrellisToCrucible(raw.data(), m.in_dim, m.out_dim, m.k, lin.tiles.data());
     lin.suh.resize(size_t(m.in_dim));
     lin.svh.resize(size_t(m.out_dim));
-    f.seekg(std::streamoff(Require(h, prefix + ".suh").begin));
-    if (!f.read(reinterpret_cast<char*>(lin.suh.data()), std::streamsize(lin.suh.size() * sizeof(uint16_t)))) {
-      throw std::runtime_error("nemochonk dflash2: short suh read on " + prefix);
-    }
-    f.seekg(std::streamoff(Require(h, prefix + ".svh").begin));
-    if (!f.read(reinterpret_cast<char*>(lin.svh.data()), std::streamsize(lin.svh.size() * sizeof(uint16_t)))) {
-      throw std::runtime_error("nemochonk dflash2: short svh read on " + prefix);
-    }
+    f.Read(Require(h, prefix + ".suh").begin, lin.suh.data(), lin.suh.size() * sizeof(uint16_t));
+    f.Read(Require(h, prefix + ".svh").begin, lin.svh.data(), lin.svh.size() * sizeof(uint16_t));
   } else {
-    RequireFloat(h, prefix + ".weight", {out_dim, in_dim});
     lin.in_dim = in_dim;
     lin.out_dim = out_dim;
     lin.k = 0;
-    lin.dense = ReadFloatF32(h, f, prefix + ".weight");
+    lin.dense = ReadFloatF32(h, f, prefix + ".weight", {out_dim, in_dim});
   }
   return lin;
 }
 
 }  // namespace dflash2_pack_detail
 
-inline NemoDFlashPackSummary ValidateNemoDFlashPack(const std::string& path, const NemoDFlashGeometry& g,
-                                                    bool allow_synthetic_target = false) {
+inline NemoDFlashPackSummary ValidateNemoDFlashPack(const NemoDFlashSafetensorsHeader& h, const File& f,
+                                                    const NemoDFlashGeometry& g, bool allow_synthetic_target) {
   if (!g.IsValid(allow_synthetic_target)) throw std::invalid_argument("nemochonk dflash2: invalid geometry");
-  const NemoDFlashSafetensorsHeader h = ReadNemoDFlashSafetensorsHeader(path);
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + path);
 
   const int64_t D = g.hidden, R = g.selector_rank, V = g.vocab, F = g.FeatureWidth();
   const int64_t Q = g.QDim(), KV = g.KvDim(), I = g.intermediate, HD = g.head_dim, NC = g.ConvProjOut();
@@ -393,38 +362,45 @@ inline NemoDFlashPackSummary ValidateNemoDFlashPack(const std::string& path, con
   return sum;
 }
 
+inline NemoDFlashPackSummary ValidateNemoDFlashPack(const std::string& path, const NemoDFlashGeometry& g,
+                                                    bool allow_synthetic_target = false) {
+  const File f = OpenNemoDFlashFile(path);
+  return ValidateNemoDFlashPack(ReadNemoDFlashSafetensorsHeader(f, path), f, g, allow_synthetic_target);
+}
+
+// One open and one header parse: the reads below use the exact header and bytes that passed validation.
 inline NemoDFlashHostWeights LoadNemoDFlashWeights(const std::string& path, const NemoDFlashGeometry& g,
                                                    bool allow_synthetic_target = false) {
-  const NemoDFlashPackSummary sum = ValidateNemoDFlashPack(path, g, allow_synthetic_target);
-  const NemoDFlashSafetensorsHeader h = ReadNemoDFlashSafetensorsHeader(path);
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + path);
+  const File f = OpenNemoDFlashFile(path);
+  const NemoDFlashSafetensorsHeader h = ReadNemoDFlashSafetensorsHeader(f, path);
+  const NemoDFlashPackSummary sum = ValidateNemoDFlashPack(h, f, g, allow_synthetic_target);
+  const int64_t D = g.hidden, R = g.selector_rank, V = g.vocab, HD = g.head_dim;
 
   NemoDFlashHostWeights w;
   w.geom = g;
   w.format = sum.format;
   w.sel_hidden_proj = dflash2_pack_detail::ReadLinear(h, f, "candidate_selector.hidden_projection", g.hidden,
                                                       g.selector_rank);
-  w.sel_pred = dflash2_pack_detail::ReadFloatAsBf16(h, f, "candidate_selector.predecessor_codebook");
-  w.sel_succ = dflash2_pack_detail::ReadFloatAsBf16(h, f, "candidate_selector.successor_codebook");
+  w.sel_pred = dflash2_pack_detail::ReadFloatAsBf16(h, f, "candidate_selector.predecessor_codebook", {V, R});
+  w.sel_succ = dflash2_pack_detail::ReadFloatAsBf16(h, f, "candidate_selector.successor_codebook", {V, R});
   w.fc = dflash2_pack_detail::ReadLinear(h, f, "fc", g.FeatureWidth(), g.hidden);
-  w.hidden_norm = dflash2_pack_detail::ReadFloatF32(h, f, "hidden_norm.weight");
-  w.norm = dflash2_pack_detail::ReadFloatF32(h, f, "norm.weight");
+  w.hidden_norm = dflash2_pack_detail::ReadFloatF32(h, f, "hidden_norm.weight", {D});
+  w.norm = dflash2_pack_detail::ReadFloatF32(h, f, "norm.weight", {D});
   w.layers.resize(size_t(g.layers));
 
   for (int l = 0; l < g.layers; ++l) {
     const std::string p = "layers." + std::to_string(l) + ".";
     auto& L = w.layers[size_t(l)];
-    L.attn_conv_base = dflash2_pack_detail::ReadFloatAsBf16(h, f, p + "attention_conv.base_kernel");
+    L.attn_conv_base = dflash2_pack_detail::ReadFloatAsBf16(h, f, p + "attention_conv.base_kernel", {2, g.conv_taps, D});
     L.attn_conv_proj = dflash2_pack_detail::ReadLinear(h, f, p + "attention_conv.kernel_projection", g.hidden,
                                                        g.ConvProjOut());
-    L.input_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "input_layernorm.weight");
-    L.mlp_conv_base = dflash2_pack_detail::ReadFloatAsBf16(h, f, p + "mlp_conv.base_kernel");
+    L.input_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "input_layernorm.weight", {D});
+    L.mlp_conv_base = dflash2_pack_detail::ReadFloatAsBf16(h, f, p + "mlp_conv.base_kernel", {2, g.conv_taps, D});
     L.mlp_conv_proj = dflash2_pack_detail::ReadLinear(h, f, p + "mlp_conv.kernel_projection", g.hidden,
                                                      g.ConvProjOut());
-    L.post_attn_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "post_attention_layernorm.weight");
-    L.q_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "self_attn.q_norm.weight");
-    L.k_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "self_attn.k_norm.weight");
+    L.post_attn_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "post_attention_layernorm.weight", {D});
+    L.q_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "self_attn.q_norm.weight", {HD});
+    L.k_norm = dflash2_pack_detail::ReadFloatF32(h, f, p + "self_attn.k_norm.weight", {HD});
     L.q_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.q_proj", g.hidden, g.QDim());
     L.k_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.k_proj", g.hidden, g.KvDim());
     L.v_proj = dflash2_pack_detail::ReadLinear(h, f, p + "self_attn.v_proj", g.hidden, g.KvDim());
@@ -442,27 +418,45 @@ constexpr uint64_t NemoDFlashWorkspaceBytes(int prompt_rows) noexcept {
 }
 inline constexpr uint64_t kNemoDFlashWorkspaceBytes = NemoDFlashWorkspaceBytes(kPromptRows);
 
-inline constexpr uint64_t NemoDFlashExtraSlotBytes(uint64_t kv_bytes_per_slot, int slots) noexcept {
-  if (slots <= 1 || kv_bytes_per_slot == 0) return 0;
-  const uint64_t extra = uint64_t(slots - 1);
-  if (kv_bytes_per_slot > std::numeric_limits<uint64_t>::max() / extra) {
-    return std::numeric_limits<uint64_t>::max();
-  }
-  return extra * kv_bytes_per_slot;
+// The GpuRuntime buffers that grow with the drafter geometry: target taps, commit rows and draft rows. IsValid bounds
+// every factor, so the sum stays far below 2^64.
+constexpr uint64_t NemoDFlashRowBufferBytes(const NemoDFlashGeometry& g) noexcept {
+  const uint64_t D = uint64_t(g.hidden), Q = uint64_t(g.QDim()), KV = uint64_t(g.KvDim()), I = uint64_t(g.intermediate);
+  const uint64_t NC = uint64_t(g.ConvProjOut()), FW = uint64_t(g.FeatureWidth());
+  const uint64_t commit_floats = FW + D + 2 * KV;
+  const uint64_t draft_floats = 5 * D + 2 * NC + 2 * Q + 2 * KV + 3 * I;
+  const uint64_t draft_halves = D + std::max({FW, D, Q, I});
+  return 2 * FW * kPromptRows + 64 * 4 * commit_floats +
+         uint64_t(kMaxSlots) * kDFlashMaxBlock * (4 * draft_floats + 2 * draft_halves);
 }
 
+// kNemoDFlashWorkspaceBytes covers both verified drafters. A larger geometry must also pay for its larger buffers.
+constexpr uint64_t NemoDFlashExtraWorkspaceBytes(const NemoDFlashGeometry& g) noexcept {
+  const uint64_t covered =
+      std::max(NemoDFlashRowBufferBytes(kNemoDFlashTlwu), NemoDFlashRowBufferBytes(kNemoDFlashBlockReadout));
+  return std::max(NemoDFlashRowBufferBytes(g), covered) - covered;
+}
+
+inline constexpr uint64_t NemoDFlashExtraSlotBytes(uint64_t kv_bytes_per_slot, int slots) noexcept {
+  if (slots <= 1 || kv_bytes_per_slot == 0) return 0;
+  return NemoDFlashSatMul(uint64_t(slots - 1), kv_bytes_per_slot);
+}
+
+// Throws when the sum does not fit. The caller adds the result to its own total, so UINT64_MAX would wrap there.
 inline uint64_t NemoDFlashReservationBytes(const std::string& dir, int slots = 1,
                                            bool allow_synthetic_target = false,
                                            int global_window_override = 0) {
   const std::string cfg_path = dir + "/config.json";
   const std::string st_path = dir + "/model.safetensors";
   const NemoDFlashGeometry g = ParseNemoDFlashConfigJson(cfg_path, allow_synthetic_target, global_window_override);
-  std::ifstream f(st_path, std::ios::binary | std::ios::ate);
-  if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + st_path);
-  const auto sz = f.tellg();
-  if (sz <= 0) throw std::runtime_error("nemochonk dflash2: empty model.safetensors in " + dir);
-  const int n_slots = std::max(1, slots);
-  return uint64_t(sz) + kNemoDFlashWorkspaceBytes + uint64_t(n_slots) * g.RingKvBytesPerSlot();
+  const File f = OpenNemoDFlashFile(st_path);
+  const uint64_t rings = NemoDFlashSatMul(uint64_t(std::max(1, slots)), g.RingKvBytesPerSlot());
+  const uint64_t workspace = kNemoDFlashWorkspaceBytes + NemoDFlashExtraWorkspaceBytes(g);
+  const uint64_t total = NemoDFlashSatAdd(NemoDFlashSatAdd(f.size, workspace), rings);
+  if (total == std::numeric_limits<uint64_t>::max()) {
+    throw std::length_error("nemochonk dflash2: reservation size out of range for " + dir);
+  }
+  return total;
 }
 
 inline NemoDFlashHostWeights LoadNemoDFlashDir(const std::string& dir, bool allow_synthetic_target = false,

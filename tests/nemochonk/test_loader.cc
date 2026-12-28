@@ -1,12 +1,20 @@
 #include "../../engine/model/nemochonk/weights.h"
+#include "../../engine/model/nemochonk/route_dump.h"
 #include "../../engine/model/nemochonk/kernels/expert_scales.h"
 #include "../../engine/model/nemochonk/kernels/huffman.h"
 #include <cassert>
+#include <chrono>
+#include <csignal>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <numeric>
 #include <filesystem>
 #include <fstream>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace crucible::nemochonk;
 
@@ -15,44 +23,233 @@ template<class F> void rejects(F f) {
   assert(false && "accepted invalid checkpoint");
 }
 
-void StreamFixture() {
-  namespace fs = std::filesystem;
-  char pattern[] = "nemo-shards-XXXXXX";
-  assert(mkdtemp(pattern));
-  const std::string root = pattern;
-  Layout schema;
-  Index index;
+static std::string ReadAll(const std::filesystem::path& path) {
+  std::ifstream in(path,std::ios::binary);
+  return {std::istreambuf_iterator<char>(in),{}};
+}
+static void WriteAll(const std::filesystem::path& path, const std::string& text) {
+  std::ofstream out(path,std::ios::binary);
+  out << text;
+  assert(out.good());
+}
+// A path can name a FIFO. Turn an open that blocks into a failure instead of a stuck test run.
+struct HangGuard {
+  HangGuard() { alarm(60); }
+  HangGuard(const HangGuard&) = delete;
+  HangGuard& operator=(const HangGuard&) = delete;
+  ~HangGuard() { alarm(0); }
+};
+struct TempDir {
+  explicit TempDir(std::string pattern) {
+    assert(mkdtemp(pattern.data()));
+    path = std::filesystem::absolute(pattern);
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+  ~TempDir() { std::error_code ec; std::filesystem::remove_all(path,ec); }
+  std::filesystem::path path;
+};
+
+// Four tiny shards with one 17-byte tensor each. The third one is not resident.
+static void WriteShards(const std::filesystem::path& root, char first, Layout& schema, Index& index) {
+  schema.clear();
+  index.clear();
   for (int i=0;i<4;++i) {
     std::string name = "x" + std::to_string(i);
     auto header = "{\"" + name + R"(":{"shape":[17],"dtype":"U8","data_offsets":[0,17]}})";
     uint64_t length = header.size();
-    std::ofstream out(root+"/"+Shard(i),std::ios::binary);
-    out.write(reinterpret_cast<const char*>(&length),sizeof(length));
-    out << header << std::string(17,char('a'+i));
-    assert(out.good());
+    WriteAll(root/Shard(i), std::string(reinterpret_cast<const char*>(&length),sizeof(length)) + header +
+                                std::string(17,char(first+i)));
     schema.emplace(name, Tensor{"U8",{17},i!=2});
     index.emplace(name,i);
   }
+}
+
+// SEC-20: the scan, the hash, the packers and the stream read one set of descriptors.
+void RetainedShards() {
+  namespace fs = std::filesystem;
+  const TempDir tmp("nemo-retain-XXXXXX");
+  const fs::path root = tmp.path/"snapshot", blobs = tmp.path/"blobs", other = tmp.path/"other";
+  for (const auto& dir : {root,blobs,other}) fs::create_directory(dir);
+  Layout schema;
+  Index index;
+  WriteShards(other,'A',schema,index);
+  WriteShards(blobs,'a',schema,index);
+  // A Hugging Face snapshot holds relative symlinks into the blob folder.
+  for (int i=0;i<4;++i) fs::create_symlink("../blobs/"+Shard(i),root/Shard(i));
+  auto stream=[&](const ShardFiles& shards, const std::function<void()>& during={}) {
+    std::string seen;
+    Stream(shards,schema,index,[&](const std::string&, size_t, const uint8_t* src, size_t n) {
+      if (seen.empty() && during) during();
+      seen.append(reinterpret_cast<const char*>(src),n);
+    });
+    return seen;
+  };
+  auto expect=[](char first) {
+    return std::string(17,first)+std::string(17,char(first+1))+std::string(17,char(first+3));
+  };
+  assert(stream(OpenShards(root)) == expect('a'));
+  assert(stream(OpenShards(other)) == expect('A'));
+
+  // Replace every path after the open, and one more time between two shards of the stream.
+  {
+    const ShardFiles shards = OpenShards(root);
+    auto swap=[&] {
+      for (int i=0;i<4;++i) {
+        fs::remove(root/Shard(i));
+        fs::create_symlink("../other/"+Shard(i),root/Shard(i));
+      }
+    };
+    swap();
+    assert(shards[0].Header() == File((blobs/Shard(0)).string()).Header());
+    assert(stream(shards,swap) == expect('a'));
+    fs::remove(blobs/Shard(3));
+    assert(stream(shards) == expect('a'));
+    assert(stream(OpenShards(root)) == expect('A'));
+  }
+
+  // A new size or a new modification time of the open file itself invalidates the load.
+  {
+    const ShardFiles shards = OpenShards(other);
+    rejects([&] { stream(shards,[&] { fs::resize_file(other/Shard(1),fs::file_size(other/Shard(1))+1); }); });
+  }
+  WriteShards(other,'A',schema,index);
+  {
+    const ShardFiles shards = OpenShards(other);
+    assert(shards[2].Unmodified());
+    fs::last_write_time(other/Shard(2),fs::last_write_time(other/Shard(2))+std::chrono::seconds(5));
+    assert(!shards[2].Unmodified());
+    rejects([&] { stream(shards); });
+  }
+
+  // A FIFO, a folder and a missing shard fail at once and leave no descriptor behind.
+  auto open_files=[] {
+    return std::distance(fs::directory_iterator("/proc/self/fd"),fs::directory_iterator{});
+  };
+  const HangGuard guard;
+  const auto before = open_files();
+  fs::remove(root/Shard(3));
+  rejects([&] { OpenShards(root); });
+  assert(mkfifo((root/Shard(3)).c_str(),0600) == 0);
+  rejects([&] { OpenShards(root); });
+  fs::remove(root/Shard(3));
+  fs::create_directory(root/Shard(3));
+  rejects([&] { OpenShards(root); });
+  assert(open_files() == before);
+}
+
+// NC-06: the dump path is an operator setting, so a planted link or FIFO must not redirect or block the server.
+void RouteDumpFiles() {
+  namespace fs = std::filesystem;
+  const TempDir tmp("nemo-routes-XXXXXX");
+  const fs::path dump = tmp.path/"routes", victim = tmp.path/"victim";
+  const RouteDumpRowMeta meta{10,0,0,42};
+  std::array<int32_t,10> ids{};
+  std::iota(ids.begin(),ids.end(),0);
+  auto append=[&](const fs::path& path) {
+    RouteDumpWriter writer(path.string());
+    writer.WriteRecord(3,0,{&meta,1},ids);
+  };
+  const mode_t mask = umask(0);
+  append(dump);
+  umask(mask);
+  struct stat st{};
+  assert(stat(dump.c_str(),&st) == 0 && (st.st_mode & 0777) == 0600);
+  append(dump);  // A second writer appends.
+  const auto records = ReadRouteDump(dump.string());
+  assert(records.size() == 2 && records[1].moe_layer == 3 && records[1].rows[0].token_id == 42);
+  assert(std::equal(ids.begin(),ids.end(),records[1].ids.begin(),records[1].ids.end()));
+
+  // A write that fails half way (here at a file size limit) keeps the complete records and accepts the next one.
+  {
+    const fs::path small = tmp.path/"small";
+    RouteDumpWriter writer(small.string());
+    writer.WriteRecord(3,0,{&meta,1},ids);
+    const std::vector<RouteDumpRowMeta> rows(100,meta);
+    const std::vector<int32_t> many(1000,7);
+    rlimit old{};
+    assert(getrlimit(RLIMIT_FSIZE,&old) == 0);
+    const auto handler = std::signal(SIGXFSZ,SIG_IGN);
+    const rlimit limit{1000,old.rlim_max};
+    assert(setrlimit(RLIMIT_FSIZE,&limit) == 0);
+    rejects([&] { writer.WriteRecord(4,0,rows,many); });
+    assert(setrlimit(RLIMIT_FSIZE,&old) == 0);
+    std::signal(SIGXFSZ,handler);
+    assert(ReadRouteDump(small.string()).size() == 1);
+    writer.WriteRecord(5,0,{&meta,1},ids);
+    assert(ReadRouteDump(small.string()).size() == 2);
+  }
+
+  // A symlink is refused in both directions, and its target keeps its bytes. An empty target stays empty.
+  const fs::path link = tmp.path/"link";
+  for (const std::string& text : {std::string("do not touch"),std::string(),ReadAll(dump)}) {
+    WriteAll(victim,text);
+    fs::create_symlink("victim",link);
+    rejects([&] { append(link); });
+    rejects([&] { ReadRouteDump(link.string()); });
+    assert(ReadAll(victim) == text);
+    fs::remove(link);
+  }
+  fs::create_symlink("absent",link);
+  rejects([&] { append(link); });
+  assert(!fs::exists(tmp.path/"absent"));
+
+  const fs::path fifo = tmp.path/"fifo";
+  assert(mkfifo(fifo.c_str(),0600) == 0);
+  for (const fs::path& path : {fifo,tmp.path,fs::path("/dev/null")}) {
+    const HangGuard guard;
+    rejects([&] { append(path); });
+    rejects([&] { ReadRouteDump(path.string()); });
+  }
+
+  // A foreign file keeps its bytes. No open truncates.
+  WriteAll(victim,"a file with a different format");
+  rejects([&] { append(victim); });
+  assert(ReadAll(victim) == "a file with a different format");
+
+  // Every cut of a valid dump is corrupt, except at a record boundary.
+  const std::string bytes = ReadAll(dump);
+  const size_t record = sizeof(RouteDumpRecordHeader)+sizeof(meta)+sizeof(ids);
+  assert(bytes.size() == sizeof(RouteDumpFileHeader)+2*record);
+  for (size_t n=0;n<bytes.size();++n) {
+    WriteAll(victim,bytes.substr(0,n));
+    const bool whole = n>=sizeof(RouteDumpFileHeader) && (n-sizeof(RouteDumpFileHeader))%record==0;
+    bool refused = false;
+    try { ReadRouteDump(victim.string()); } catch (const std::invalid_argument&) { refused = true; }
+    assert(refused == !whole);
+  }
+  // A sparse file above the limit fails before the reader allocates for it.
+  WriteAll(victim,bytes);
+  fs::resize_file(victim,kRouteDumpMaxReadBytes+1);
+  rejects([&] { ReadRouteDump(victim.string()); });
+}
+
+void StreamFixture() {
+  namespace fs = std::filesystem;
+  const TempDir tmp("nemo-shards-XXXXXX");
+  const std::string root = tmp.path.string();
+  Layout schema;
+  Index index;
+  WriteShards(root,'a',schema,index);
+  const ShardFiles shards = OpenShards(root);
   for (size_t block : {1,4,7,16,17,32}) {
     std::array<size_t,4> ends{};
-    Stream(root,schema,index,[&](const std::string& name, size_t offset, const uint8_t* src, size_t n) {
+    Stream(shards,schema,index,[&](const std::string& name, size_t offset, const uint8_t* src, size_t n) {
       int i = index.at(name), open = 0;
       for (const auto& fd : fs::directory_iterator("/proc/self/fd")) {
         std::error_code ec;
-        if (fs::read_symlink(fd,ec).parent_path() == fs::absolute(root)) ++open;
+        if (fs::read_symlink(fd,ec).parent_path() == tmp.path) ++open;
       }
-      assert(open == 1 && n && n <= block && offset == ends[i]);
+      assert(open == 4 && n && n <= block && offset == ends[i]);
       for (size_t j=0;j<n;++j) assert(src[j] == 'a'+i);
       ends[i] += n;
     },block);
     assert((ends == std::array<size_t,4>{17,17,0,17}));
   }
   auto sink = [](const auto&...) { assert(false); };
-  rejects([&] { Stream(root,schema,index,sink,kStage+1); });
+  rejects([&] { Stream(shards,schema,index,sink,kStage+1); });
   index.at("x0") = 1;
-  rejects([&] { Stream(root,schema,index,sink,32); });
-  for (int i=0;i<4;++i) fs::remove(root+"/"+Shard(i));
-  fs::remove(root);
+  rejects([&] { Stream(shards,schema,index,sink,32); });
 }
 
 namespace scales = crucible::nemochonk::kernels::expert_scales;
@@ -290,6 +487,8 @@ static void ExactPlan(const Layout& schema) {
 
 int main(int argc, char** argv) {
   StreamFixture();
+  RetainedShards();
+  RouteDumpFiles();
   ScalePacking<false>();
   ScalePacking<true>();
 #if defined(NEMOCHONK_PREFILL_16K)
