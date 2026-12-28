@@ -22,14 +22,15 @@ The command selects only files that contain `ngram_embedding.shard_N.weight` ten
 | `qwen4` | 11, `model-00001-of-00033.safetensors` through `model-00011-of-00033.safetensors` | 42,058,742,736 bytes | 40,960,922,816 | 83.02 GB |
 
 The index for `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d4537b7c6731738147378729d8920` lists 128 n-gram shards in layer 1.
-Each shard has 1,250,028 rows of 128 BF16 values. The tensor uses 40,960,917,504 bytes, plus 5,312 bytes for the file header.
+Each shard has 1,250,028 rows of 128 BF16 values.
+The tensor uses 40,960,917,504 bytes, plus 5,312 bytes for the file header.
 
-The command checks disk space and memory before the download. It stops with exit code 2 if either is too low.
-It needs at least 15,625,000 kB of `MemAvailable`. During conversion, it pauses below 13,600,000 kB.
+The command checks disk space and memory before the download. It exits with code 2 if either is too low.
+It requires at least 15,625,000 kB of `MemAvailable`. During conversion, it pauses below 13,600,000 kB.
 The Hugging Face client can also use space in `HF_HOME` (default `~/.cache/huggingface`).
 
 The command checks each source file against the pinned SHA-256 list for the model.
-Then `convert.py` writes `ngram_embedding_bf16.safetensors` in the output folder.
+Then `tools/ngram16/convert.py` writes `ngram_embedding_bf16.safetensors` in the output folder.
 Use `--rate-mb` to set the write limit in MB/s (default 100).
 Run the same command again to resume a download or conversion.
 
@@ -40,18 +41,20 @@ The command checks the output size and the SHA-256 digest from the converter:
   `71205584be130551594a3e1f43949f47c576a3cc65486f1e51f4e7ba45fa42be`.
 
 Add `--delete-source` to the same command to remove the downloaded files after verification.
-You can also do this after the build, even on a full disk.
+You can also run `--delete-source` after the build, even on a full disk.
 
-To use the file, start the engine with these two variables. `CRUCIBLE_PLE_BF16` takes the path of the file,
-and it needs `CRUCIBLE_PLE_HOST=1`:
+To use the file, set these two environment variables before you start the engine.
+Set `CRUCIBLE_PLE_BF16` to the file path, and set `CRUCIBLE_PLE_HOST=1`:
 
 ```sh
 CRUCIBLE_PLE_HOST=1 CRUCIBLE_PLE_BF16=/path/to/ngram16/ngram_embedding_bf16.safetensors
 ```
 
-Use the path that the command prints for your model. The engine reads rows from the SSD during decode.
-An SSD can be slow for minutes after large writes, and one prefill chunk then takes minutes. While the engine reads 256 KiB/s or more,
-the server waits up to 1800 seconds for its next event. The server ends an engine that is silent and reads less for 300 seconds.
+Use the path that the command prints for your model.
+The engine reads rows from the SSD during decode.
+An SSD can be slow for minutes after large writes, so one prefill chunk can take minutes.
+While the engine reads 256 KiB/s or more, the server waits up to 1800 seconds for its next event.
+The server stops an engine that stays silent and reads less for 300 seconds.
 Do not change or move the file while the engine runs.
 
 The Flash-Next build took 26 minutes on the test system (66 MB/s with a 100 MB/s limit).
@@ -65,4 +68,12 @@ Measurements for the Flash-Next 4.05 pack (same binary, 5 A/B pairs for speed):
 | Serial decode | flat (0.1% lower) |
 | Cold 32K prefill | flat (0.4% higher) |
 
-The quality gain is small and the speed change goes both ways. Turn it on only if you want to test it.
+The quality gain is small, and speed results vary by workload.
+Enable this option only if you need to test it.
+
+## Related guides
+
+- [Qwen 3.8 Flash Next](models/flash-next.md): run Flash Next and enable `--ngram16 yes` in `./crucible setup`.
+- [Qwen 4 35B-A3B](models/qwen4.md): run Qwen 4 35B-A3B.
+- [Flash Next forward specification](FLASHNEXT_FORWARD.md): PLE n-gram hashing and forward equations.
+- [Documentation index](README.md): all Crucible guides and references.
