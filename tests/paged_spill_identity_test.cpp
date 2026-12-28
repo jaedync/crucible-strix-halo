@@ -7,9 +7,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <spawn.h>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -290,6 +295,140 @@ int main() {
     auto exact_b = exact_a;
     exact_b.qsa_union_long = true;
     assert(BuildPagedSpillIdentityKey(exact_a) == BuildPagedSpillIdentityKey(exact_b));
+  }
+
+  // 8. dlopen()ed shared library plugins resolve and hash their own .so rather than /proc/self/exe,
+  //    and fail closed when the backing file is unreadable or not a regular file.
+  {
+    const fs::path from_file = fs::path(__FILE__).parent_path().parent_path();
+    const fs::path repo_root = fs::exists(from_file / "engine/runtime/paged_spill_identity.h") ? from_file : fs::current_path();
+    const fs::path header = fs::weakly_canonical(repo_root / "engine/runtime/paged_spill_identity.h");
+    assert(fs::exists(header));
+
+    auto compile_plugin = [&](const fs::path& src, const fs::path& out_so, const char* tag) {
+      std::ostringstream code;
+      code << "#include <cassert>\n"
+           << "#include <cstdint>\n"
+           << "#include <cstdlib>\n"
+           << "#include <cstring>\n"
+           << "#include <exception>\n"
+           << "#include <string>\n"
+           << "template <class T> int hipHostMalloc(T** out, size_t n) { *out = static_cast<T*>(std::malloc(n)); return *out ? 0 : 1; }\n"
+           << "int hipHostFree(void* p) { std::free(p); return 0; }\n"
+           << "constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;\n"
+           << "int hipMemcpy(void* out, const void* in, size_t n, int) { std::memcpy(out, in, n); return 0; }\n"
+           << "int hipStreamSynchronize(int) { return 0; }\n"
+           << "#define HIP_OK(expr) assert((expr) == 0)\n"
+           << "#define HIP_OK_CLEANUP(x) HIP_OK(x)\n"
+           << "#include \"" << header.string() << "\"\n"
+           << "static const char kPluginPayload[] = \"" << tag << "\";\n"
+           << "extern \"C\" __attribute__((visibility(\"default\"))) int plugin_epoch(char* out, size_t cap) {\n"
+           << "  try {\n"
+           << "    if (kPluginPayload[0] == '\\0') return -2;\n"
+           << "    const std::string ep = crucible::CurrentStateEpoch();\n"
+           << "    if (ep.size() + 1 > cap) return -3;\n"
+           << "    std::memcpy(out, ep.c_str(), ep.size() + 1);\n"
+           << "    return static_cast<int>(ep.size());\n"
+           << "  } catch (const std::exception&) {\n"
+           << "    return -1;\n"
+           << "  }\n"
+           << "}\n"
+           << "extern \"C\" __attribute__((visibility(\"default\"))) int plugin_identity_key(const char* ckpt_path, char* out, size_t cap) {\n"
+           << "  try {\n"
+           << "    crucible::PagedSpillIdentityInput in;\n"
+           << "    in.arch = \"qwen4\";\n"
+           << "    in.layers = 48;\n"
+           << "    in.hidden = 2560;\n"
+           << "    in.checkpoint = ckpt_path;\n"
+           << "    in.prefill_rows = 4096;\n"
+           << "    const std::string key = crucible::BuildPagedSpillIdentityKey(in);\n"
+           << "    if (key.size() + 1 > cap) return -3;\n"
+           << "    std::memcpy(out, key.c_str(), key.size() + 1);\n"
+           << "    return static_cast<int>(key.size());\n"
+           << "  } catch (const std::exception&) {\n"
+           << "    return -1;\n"
+           << "  }\n"
+           << "}\n";
+      WriteFile(src, code.str());
+
+      std::vector<std::string> cmd;
+      const char* env_cxx = std::getenv("CXX");
+      if (env_cxx && *env_cxx) {
+        std::istringstream iss(env_cxx);
+        for (std::string tok; iss >> tok;) cmd.push_back(std::move(tok));
+      }
+      if (cmd.empty()) cmd.push_back("g++");
+      cmd.insert(cmd.end(), {"-std=c++20", "-O1", "-fPIC", "-shared", "-fvisibility=hidden",
+                             src.string(), "-o", out_so.string()});
+      std::vector<char*> argv;
+      argv.reserve(cmd.size() + 1);
+      for (std::string& arg : cmd) argv.push_back(arg.data());
+      argv.push_back(nullptr);
+
+      pid_t pid = -1;
+      const int spawn_rc = ::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), ::environ);
+      assert(spawn_rc == 0);
+      int status = 0;
+      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    };
+
+    const fs::path so_a = tmp.path / "libprobe_plugin_a.so";
+    const fs::path so_b = tmp.path / "libprobe_plugin_b.so";
+    compile_plugin(tmp.path / "plugin_a.cpp", so_a, "plugin-alpha-payload-v1");
+    compile_plugin(tmp.path / "plugin_b.cpp", so_b, "plugin-beta-payload-v2-different-bytes");
+
+    const std::string host_epoch = CurrentStateEpoch();
+    assert(host_epoch == crucible::FileSha256("/proc/self/exe"));
+
+    void* handle_a = ::dlopen(so_a.c_str(), RTLD_NOW | RTLD_LOCAL);
+    assert(handle_a != nullptr);
+    void* handle_b = ::dlopen(so_b.c_str(), RTLD_NOW | RTLD_LOCAL);
+    assert(handle_b != nullptr);
+
+    using EpochFn = int (*)(char*, size_t);
+    using KeyFn = int (*)(const char*, char*, size_t);
+    const auto epoch_fn_a = reinterpret_cast<EpochFn>(::dlsym(handle_a, "plugin_epoch"));
+    const auto epoch_fn_b = reinterpret_cast<EpochFn>(::dlsym(handle_b, "plugin_epoch"));
+    const auto key_fn_a = reinterpret_cast<KeyFn>(::dlsym(handle_a, "plugin_identity_key"));
+    const auto key_fn_b = reinterpret_cast<KeyFn>(::dlsym(handle_b, "plugin_identity_key"));
+    assert(epoch_fn_a && epoch_fn_b && key_fn_a && key_fn_b);
+
+    char buf_a[512]{}, buf_b[512]{};
+    const int len_a = epoch_fn_a(buf_a, sizeof(buf_a));
+    const int len_b = epoch_fn_b(buf_b, sizeof(buf_b));
+    assert(len_a == 64 && len_b == 64);
+    const std::string epoch_a(buf_a, static_cast<size_t>(len_a));
+    const std::string epoch_b(buf_b, static_cast<size_t>(len_b));
+
+    assert(epoch_a == crucible::FileSha256(so_a));
+    assert(epoch_b == crucible::FileSha256(so_b));
+    assert(epoch_a != host_epoch);
+    assert(epoch_b != host_epoch);
+    assert(epoch_a != epoch_b);
+
+    char key_buf_a[2048]{}, key_buf_b[2048]{};
+    const int klen_a = key_fn_a(ckpt.c_str(), key_buf_a, sizeof(key_buf_a));
+    const int klen_b = key_fn_b(ckpt.c_str(), key_buf_b, sizeof(key_buf_b));
+    assert(klen_a > 0 && klen_b > 0);
+    assert(std::string(key_buf_a, static_cast<size_t>(klen_a)) !=
+           std::string(key_buf_b, static_cast<size_t>(klen_b)));
+
+    // Fail closed if the backing shared library file disappears after dlopen.
+    fs::remove(so_b);
+    assert(epoch_fn_b(buf_b, sizeof(buf_b)) == -1);
+
+    assert(::dlclose(handle_b) == 0);
+    assert(::dlclose(handle_a) == 0);
+
+    // Fail closed on missing path or directory override.
+    bool threw_missing = false;
+    try { (void)CurrentStateEpoch(tmp.path / "does_not_exist.so"); } catch (const std::runtime_error&) { threw_missing = true; }
+    assert(threw_missing);
+
+    bool threw_dir = false;
+    try { (void)CurrentStateEpoch(tmp.path); } catch (const std::runtime_error&) { threw_dir = true; }
+    assert(threw_dir);
   }
 
   std::puts("paged_spill_identity_test: ok");

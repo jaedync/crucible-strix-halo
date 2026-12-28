@@ -138,6 +138,11 @@ int main() {
     };
 
     using crucible::JsonQuote;
+    // Out-of-bounds pos guard in ValidUtf8SequenceLength.
+    assert(crucible::ValidUtf8SequenceLength("", 0) == 0);
+    assert(crucible::ValidUtf8SequenceLength("abc", 3) == 0);
+    assert(crucible::ValidUtf8SequenceLength("abc", 100) == 0);
+
     // Basic ASCII and control characters.
     assert(JsonQuote("a\n\"b\\c") == "\"a\\u000a\\\"b\\\\c\"");
     assert(JsonQuote(std::string("\0\x1f", 2)) == "\"\\u0000\\u001f\"");

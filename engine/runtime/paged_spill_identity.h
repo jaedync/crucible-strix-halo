@@ -7,11 +7,19 @@
 #include "rope_mode.h"
 #include "state_disk_types.h"
 
+#include <array>
+#include <cerrno>
+#include <cstdint>
 #include <filesystem>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <link.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace crucible {
 
@@ -39,14 +47,107 @@ struct PagedSpillIdentityInput {
   bool qsa_union_long = false;
 };
 
-// Resolves the binary state epoch (stamped slot when present, else SHA-256 of the running executable).
-inline std::string CurrentStateEpoch(const std::filesystem::path& exe_path = "/proc/self/exe",
+// Computes SHA-256 of a regular file using a fixed 64 KiB streaming buffer (avoids loading large HIP .so files into RAM).
+// Returns an empty string if the file cannot be opened, is not a regular file, or hits a read error.
+inline std::string StreamFileSha256(const std::filesystem::path& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return {};
+  struct FdGuard {
+    int fd;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } guard{fd};
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return {};
+  Sha256 sha;
+  std::array<uint8_t, 65536> buf{};
+  for (;;) {
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n > 0) {
+      sha.Update(buf.data(), static_cast<size_t>(n));
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EINTR) continue;
+    return {};
+  }
+  return sha.HexDigest();
+}
+
+namespace detail {
+// Hidden per-ELF-object anchor so dlopen()ed engine plugins always resolve their own .so rather than the host binary.
+__attribute__((visibility("hidden"))) inline const void* CurrentStateEpochAnchor() noexcept {
+  return reinterpret_cast<const void*>(&CurrentStateEpochAnchor);
+}
+
+// Resolves the backing ELF file for `anchor`: "/proc/self/exe" when inside the main executable,
+// or the shared library pathname when inside a dlopen()ed / linked .so. Fails closed on error.
+inline std::filesystem::path ResolveContainingObjectPath(const void* anchor) {
+  Dl_info dl_info{};
+  const bool have_dladdr = ::dladdr(anchor, &dl_info) != 0 && dl_info.dli_fbase != nullptr;
+
+  struct PhdrMatch {
+    uintptr_t addr = 0;
+    bool found_main = false;
+    bool found_obj = false;
+    bool obj_is_main = false;
+    const void* main_base = nullptr;
+    std::string obj_name;
+  } match;
+  match.addr = reinterpret_cast<uintptr_t>(anchor);
+
+  ::dl_iterate_phdr(
+      [](struct dl_phdr_info* info, size_t, void* data) -> int {
+        auto* m = static_cast<PhdrMatch*>(data);
+        const bool is_main = (info->dlpi_name == nullptr || info->dlpi_name[0] == '\0');
+        if (is_main && !m->found_main) {
+          m->found_main = true;
+          m->main_base = reinterpret_cast<const void*>(info->dlpi_addr);
+        }
+        for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+          const auto& seg = info->dlpi_phdr[i];
+          if (seg.p_type != PT_LOAD || seg.p_memsz == 0) continue;
+          const uintptr_t start = static_cast<uintptr_t>(info->dlpi_addr) + static_cast<uintptr_t>(seg.p_vaddr);
+          const uintptr_t end = start + static_cast<uintptr_t>(seg.p_memsz);
+          if (m->addr >= start && m->addr < end) {
+            m->found_obj = true;
+            m->obj_is_main = is_main;
+            if (!is_main) m->obj_name = info->dlpi_name;
+            return 1;
+          }
+        }
+        return 0;
+      },
+      &match);
+
+  if (match.found_obj) {
+    if (match.obj_is_main) return "/proc/self/exe";
+    if (have_dladdr && dl_info.dli_fname && dl_info.dli_fname[0] != '\0') {
+      return std::filesystem::path(dl_info.dli_fname);
+    }
+    if (!match.obj_name.empty()) return std::filesystem::path(match.obj_name);
+    throw std::runtime_error("paged spill identity: shared library path is empty");
+  }
+  if (have_dladdr) {
+    if (match.found_main && dl_info.dli_fbase == match.main_base) return "/proc/self/exe";
+    if (dl_info.dli_fname && dl_info.dli_fname[0] != '\0') return std::filesystem::path(dl_info.dli_fname);
+  }
+  throw std::runtime_error("paged spill identity: cannot resolve containing ELF object");
+}
+}  // namespace detail
+
+// Resolves the binary state epoch (stamped slot when present, else streaming SHA-256 of the containing
+// engine binary or shared library plugin).
+inline std::string CurrentStateEpoch(const std::filesystem::path& override_path = {},
                                      bool* stamped_out = nullptr) {
   bool stamped = false;
   const std::string epoch = StateEpoch(std::string{}, &stamped);
   if (stamped_out) *stamped_out = stamped;
   if (stamped) return epoch;
-  const std::string binary = FileSha256(exe_path);
+  const std::filesystem::path object_path =
+      override_path.empty() ? detail::ResolveContainingObjectPath(detail::CurrentStateEpochAnchor()) : override_path;
+  const std::string binary = StreamFileSha256(object_path);
   if (binary.empty()) throw std::runtime_error("paged spill identity: cannot read the engine binary");
   return StateEpoch(binary, stamped_out);
 }

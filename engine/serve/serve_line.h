@@ -19,6 +19,7 @@
 namespace crucible {
 // Valid UTF-8 byte sequence length starting at value[pos] (RFC 3629), or 0 if invalid.
 inline size_t ValidUtf8SequenceLength(const std::string& value, size_t pos) {
+  if (pos >= value.size()) return 0;
   const auto b0 = static_cast<unsigned char>(value[pos]);
   if (b0 < 0x80) return 1;
   const auto is_cont = [&](size_t idx) {

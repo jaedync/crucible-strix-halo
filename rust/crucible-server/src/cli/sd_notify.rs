@@ -540,9 +540,12 @@ impl Watchdog {
     }
 }
 
-/// Strip control bytes and fold line breaks/tabs to single spaces so untrusted text cannot inject extra sd_notify keys.
+const MAX_SD_NOTIFY_VALUE_BYTES: usize = 512;
+
+/// Strip control bytes, fold line breaks/tabs to single spaces, and cap to MAX_SD_NOTIFY_VALUE_BYTES
+/// on a UTF-8 char boundary so untrusted text cannot inject extra sd_notify keys or hit EMSGSIZE.
 fn sanitize_sd_notify_value(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(MAX_SD_NOTIFY_VALUE_BYTES));
     let mut pending_space = false;
     for c in text.chars() {
         if matches!(c, '\r' | '\n' | '\t') {
@@ -552,12 +555,15 @@ fn sanitize_sd_notify_value(text: &str) -> String {
         } else if c.is_control() {
             // Drop NUL and all other C0/DEL/C1 control characters.
         } else {
-            if pending_space {
-                if !out.ends_with(' ') && c != ' ' {
-                    out.push(' ');
-                }
-                pending_space = false;
+            let need_space = pending_space && !out.ends_with(' ') && c != ' ';
+            let need_bytes = usize::from(need_space) + c.len_utf8();
+            if out.len() + need_bytes > MAX_SD_NOTIFY_VALUE_BYTES {
+                break;
             }
+            if need_space {
+                out.push(' ');
+            }
+            pending_space = false;
             out.push(c);
         }
     }
@@ -1184,5 +1190,39 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
         assert!(!r.dog.thread_alive());
         r.dog.stop();
+    }
+
+    #[test]
+    fn fatal_status_truncates_oversized_payload_utf8_safely() {
+        // ASCII payload exceeding the 512-byte cap.
+        let r = build(false, Some("S"));
+        *r.fake.fatal.lock().unwrap() = Some("a".repeat(2000));
+        assert!(!r.dog.tick().unwrap());
+        let sent = r.notes.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let suffix = sent[0].strip_prefix("STATUS=engine stopped: ").expect("expected status prefix");
+        assert_eq!(suffix.len(), 512);
+        assert!(suffix.bytes().all(|b| b == b'a'));
+
+        // Multi-byte UTF-8 payloads (4-byte emoji, 3-byte euro straddling cap, 2-byte exact boundary,
+        // and folded newline right before the cap).
+        let emojis = sanitize_sd_notify_value(&"🚀".repeat(200));
+        assert_eq!(emojis.len(), 512);
+        assert_eq!(emojis, "🚀".repeat(128));
+
+        let mut straddle = "a".repeat(510);
+        straddle.push('€'); // 3 bytes: 510 + 3 = 513 > 512
+        let cut = sanitize_sd_notify_value(&straddle);
+        assert_eq!(cut.len(), 510);
+        assert_eq!(cut, "a".repeat(510));
+
+        let mut exact = "a".repeat(510);
+        exact.push('é'); // 2 bytes: 510 + 2 = 512
+        assert_eq!(sanitize_sd_notify_value(&exact).len(), 512);
+
+        let mut trailing_break = "a".repeat(511);
+        trailing_break.push_str("\nb"); // 511 + ' ' + 'b' = 513 > 512; must not leave trailing space
+        let cut_break = sanitize_sd_notify_value(&trailing_break);
+        assert_eq!(cut_break, "a".repeat(511));
     }
 }
