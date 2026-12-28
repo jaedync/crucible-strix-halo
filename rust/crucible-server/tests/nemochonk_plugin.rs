@@ -430,9 +430,14 @@ fn http_validation_maps_openai_efforts_to_v15_levels() {
     }
     assert!(chat(r#", "reasoning_effort":"max", "chat_template_kwargs":{"reasoning_effort":"xhigh"}"#).is_err());
     assert!(chat(r#", "reasoning_effort":"max", "chat_template_kwargs":{"reasoning_effort":"high"}"#).is_err());
+    // NemoChonk accepts every thinking budget field: the budget closes the thought and the effort word stays.
     for field in crucible_server::api::BUDGET_FIELDS {
-        assert!(chat(&format!(r#", "{field}":1"#)).is_err());
-        assert!(chat(&format!(r#", "chat_template_kwargs":{{"{field}":1}}"#)).is_err());
+        let req = chat(&format!(r#", "{field}":1"#)).unwrap();
+        assert_eq!(req.thinking_budget, Some(1), "{field}");
+        assert_eq!(req.reasoning_effort, "high", "{field}");
+        let nested = chat(&format!(r#", "chat_template_kwargs":{{"{field}":2}}"#)).unwrap();
+        assert_eq!(nested.thinking_budget, Some(2), "{field}");
+        assert_eq!(nested.reasoning_effort, "high", "{field}");
     }
     assert!(chat(r#", "draft_adapt":1"#).is_err());
     assert!(chat(r#", "logprobs":true, "max_tokens":1"#).is_err());
@@ -748,7 +753,12 @@ fn pinned_headers_and_zero_config() {
         let invalid = [root.to_string_lossy().into_owned(), flag.into(), value.into()];
         assert!(parser.parse_args(&invalid).is_err());
     }
-    assert!(prepare(host(128, 120), &["--max-thinking-tokens", "1"]).is_err());
+    let budget = prepare(host(128, 120), &["--max-thinking-tokens", "24576"]).unwrap();
+    assert!(
+        budget.argv.windows(2).any(|w| w == ["--max-thinking-tokens", "24576"]),
+        "{:?}",
+        budget.argv
+    );
     prepare(host(128, 120), &["--slot-resume", "1", "--session-replay", "1", "--conversation-cache-mib", "256"])
         .unwrap();
     assert!(prepare(host(128, 120), &["--conversation-cache-mib", "65536"]).is_err());

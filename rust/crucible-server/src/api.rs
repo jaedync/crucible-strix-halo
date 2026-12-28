@@ -861,6 +861,37 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_accepts_a_thinking_budget_and_keeps_effort() {
+        let mut options = ValidateOptions::new("nemochonk");
+        options.call_form = Some("nemochonk".into());
+        options.default_thinking = true;
+        let chat = |fields: Dict| {
+            let mut body = crate::dict! {
+                "messages" => vec![Value::Dict(crate::dict! {"role" => "user", "content" => "hi"})],
+                "max_tokens" => 32768,
+            };
+            for (k, v) in fields {
+                body.insert(k, v);
+            }
+            validate_request(&Value::Dict(body), "chat", &options)
+        };
+        // The budget closes the thought; the effort word stays the default high.
+        let req = chat(crate::dict! {"max_thinking_tokens" => 24576}).unwrap();
+        assert_eq!(req.thinking_budget, Some(24576));
+        assert_eq!((req.reasoning_effort.as_str(), req.effort_word.as_deref()), ("high", Some("high")));
+        // Aliases and chat_template_kwargs keep the same path.
+        let req =
+            chat(crate::dict! {"chat_template_kwargs" => Value::Dict(crate::dict! {"thinking_budget_tokens" => 2048})}).unwrap();
+        assert_eq!(req.thinking_budget, Some(2048));
+        // Two budgets that disagree are still HTTP 400.
+        let err = chat(crate::dict! {"max_thinking_tokens" => 1024, "thinking_budget" => 2048}).unwrap_err();
+        assert_eq!(err.param.as_deref(), Some("max_thinking_tokens"));
+        // The effort is separate from the budget.
+        let req = chat(crate::dict! {"max_thinking_tokens" => 1024, "reasoning_effort" => "low"}).unwrap();
+        assert_eq!((req.reasoning_effort.as_str(), req.thinking_budget), ("low", Some(1024)));
+    }
+
+    #[test]
     fn near_greedy_temperature_clears_implicit_vendor_penalties_without_affecting_explicit_or_sampled() {
         let mut options = ValidateOptions::new("qwen4-35b-a3b");
         options.default_thinking = false;

@@ -514,8 +514,9 @@ By default, the server reserves tokens for the final answer so thinking models e
   The server then writes the budget sentence and `</think>`.
   Flash-Next adds two trailing newlines after `</think>`. Qwen4 and DeepSeek V4.1 add no trailing newlines.
   GLM-5.3 writes only `</think>`, with no budget sentence. These tokens count against `max_tokens`.
-- Mistral 5 Nano (NemoChonk) uses the same reserve when thinking is on. The server writes the budget sentence as ordinary text
-  and then the `[/THINK]` control token.
+- Mistral 5 Nano (NemoChonk) uses the same reserve and budget when thinking is on. The server writes the budget sentence
+  as ordinary text and then the `[/THINK]` control token. `reasoning_effort` still selects the effort word; a budget
+  closes the block earlier without a change of effort.
   On each family, the close text uses at most half of the tokens that remain. In a smaller room, the server writes only the end tag.
   A reserve of 1 counts as 2: the end token and one answer token. A call that the model opened in its thought stays open, because it can be the real call.
   When `--min-thinking-tokens` skips thinking on Mistral 5 Nano, the server renders the empty `[THINK][/THINK]` close pair and gives all tokens to the answer. Use `reasoning_effort` to select the amount of thinking when thinking is on.
