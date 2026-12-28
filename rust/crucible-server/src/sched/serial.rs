@@ -6,7 +6,7 @@ use super::backend::{
     validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions, LOOKUP_DEPTH,
     QUEUED_SECONDS,
 };
-use super::batch_backend::Closer;
+use super::batch_backend::{spawn_worker_or_close, Closer};
 use super::clock::{Clock, SystemClock};
 use super::engine_messages::ENGINE_REJECTED;
 use super::error::{SchedError, SchedResult};
@@ -96,6 +96,18 @@ pub struct EngineBackend {
 impl EngineBackend {
     /// EngineBackend(...): the engine process, the ready event and the worker thread. A failed start stops the engine.
     pub fn start(options: SerialOptions) -> SchedResult<Arc<EngineBackend>> {
+        Self::start_with_worker(options, |shared, link, worker_done| {
+            std::thread::Builder::new().name("serial-worker".into()).spawn(move || {
+                serial_work(&shared, link.as_ref());
+                worker_done.set();
+            })
+        })
+    }
+
+    fn start_with_worker<F>(options: SerialOptions, spawn_worker: F) -> SchedResult<Arc<EngineBackend>>
+    where
+        F: FnOnce(Arc<Shared>, Arc<dyn EngineLink>, Arc<Event>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    {
         let load_start = std::time::Instant::now();
         let environ = options.environ.clone().unwrap_or_else(os_environ);
         let checkpoint = Path::new(&options.checkpoint);
@@ -155,10 +167,7 @@ impl EngineBackend {
             load_seconds,
             worker_done: worker_done.clone(),
         });
-        let handle = std::thread::Builder::new().name("serial-worker".into()).spawn(move || {
-            serial_work(&shared, link.as_ref());
-            worker_done.set();
-        })?;
+        let handle = spawn_worker_or_close(&closer, || spawn_worker(shared, link, worker_done))?;
         *lock(&closer.worker) = Some(handle);
         Ok(backend)
     }
@@ -382,5 +391,39 @@ impl Backend for EngineBackend {
             state_disk: false,
             load_seconds: self.load_seconds,
         })
+    }
+}
+
+#[cfg(test)]
+mod worker_spawn_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn serial_start_worker_spawn_failure_closes_and_reaps_engine() {
+        let observed_pid = Arc::new(Mutex::new(None::<libc::pid_t>));
+        let pid_slot = observed_pid.clone();
+        let options = SerialOptions {
+            executable: "/bin/sh".into(),
+            checkpoint: "unused".into(),
+            context: 32768,
+            launcher: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"printf '{"event":"ready","context":32768}\n'; exec sleep 60"#.into(),
+            ]),
+            sink: Some(Arc::new(lines::CaptureSink::default())),
+            ..SerialOptions::default()
+        };
+        let result = EngineBackend::start_with_worker(options, |_shared, link, _done| {
+            *lock(&pid_slot) = link.pid().map(|p| p as libc::pid_t);
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        assert!(result.is_err(), "worker thread spawn error must fail EngineBackend::start");
+        let pid = lock(&observed_pid).expect("subprocess pid captured before worker spawn");
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid(WNOHANG) checks whether the subprocess was already reaped by closer.close().
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     }
 }
