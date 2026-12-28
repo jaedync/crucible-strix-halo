@@ -2595,11 +2595,6 @@ void WriterOutlivesNoMemory() {
 // "day_read" text of a good read took heap memory before the staged entry had its snapshot, so one read counted as both.
 void ReaderOutlivesNoMemory() {
   const SpareAllocations spare;
-  // The chunk pool keeps idle chunks, as in the engine, and its list has its room before. SnapshotChunkPool::Give takes heap
-  // memory for its lists in the destructor of a chunk, where an exception ends the process (engine/runtime/snapshot_bytes.h,
-  // a separate finding).
-  SnapshotChunkPool::Instance().SetPinnedLimit(8 * kChunk);
-  { const SnapshotBytes warm(8 * kChunk); }
   Logs logs;
   Disk disk(Options("6", logs, "reader-memory"));
   const auto state = Make(Tokens(10), 128 << 10, 1);
@@ -2620,7 +2615,6 @@ void ReaderOutlivesNoMemory() {
     failed += !ready;
     if (ready && !allocations_failed) break;
   }
-  SnapshotChunkPool::Instance().SetPinnedLimit(0);
   assert(failed > 0);
 }
 
