@@ -131,6 +131,8 @@ pub const DECODE_FACTOR: i64 = 4;
 pub const MAX_IMAGES: i64 = 256;
 pub const MAX_IMAGE_BYTES: i64 = 16 << 20;
 pub const MAX_IMAGE_TOKENS: i64 = 262144;
+/// Cumulative uncompressed RGB byte cap across all images in one request (256 MiB).
+pub const MAX_REQUEST_RGB_BYTES: i64 = 256 << 20;
 pub const VISION_BODY_MIB: i64 = 256;
 pub const VISION_BODY_MIB_MAX: i64 = 1024;
 pub const TOWER_MISSING: &str = concat!(
@@ -216,6 +218,12 @@ fn image_tokens(height: i64, width: i64, unit: i64, row_end: bool, downsample_ra
         return nh * (nw + 1) + 2;
     }
     (height / unit) * (width / unit + i64::from(row_end))
+}
+
+fn max_rgb_bytes_per_token(family: VisionFamily) -> i128 {
+    // Each output token covers at most one (unit * downsample_ratio)^2 pixel cell of 3-channel RGB.
+    let cell = i128::from(family.unit.max(0)).saturating_mul(i128::from(family.downsample_ratio.max(1)));
+    cell.saturating_mul(cell).saturating_mul(3)
 }
 
 impl VisionImage {
@@ -680,7 +688,9 @@ pub fn b64decode(payload: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    let mut out = Vec::with_capacity(payload.len() / 4 * 3 + 3);
+    let cap = payload.len() / 4 * 3 + 3;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap).ok()?;
     let (mut quad_pos, mut leftchar, mut pads, mut padded) = (0u8, 0u8, 0u32, false);
     for c in payload.bytes() {
         if c == b'=' {
@@ -813,11 +823,20 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         } else {
             ResizedCanvas::full(smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?)
         };
-    let tokens = used_tokens + image_tokens(height, width, family.unit, family.row_end, family.downsample_ratio);
+    let tokens =
+        used_tokens.saturating_add(image_tokens(height, width, family.unit, family.row_end, family.downsample_ratio));
     if tokens > settings.max_image_tokens {
         return Err(error(format!(
             "The images of this request need at least {tokens} tokens, which exceeds the context window of {} tokens. Send fewer or smaller images.",
             settings.max_image_tokens
+        )));
+    }
+    let used_rgb_bytes = i128::from(used_tokens.max(0)).saturating_mul(max_rgb_bytes_per_token(family));
+    let image_rgb_bytes = i128::from(height).saturating_mul(i128::from(width)).saturating_mul(3);
+    if used_rgb_bytes.saturating_add(image_rgb_bytes) > i128::from(MAX_REQUEST_RGB_BYTES) {
+        return Err(error(format!(
+            "The images of this request exceed the decoded RGB memory limit of {} MiB. Send fewer or smaller images.",
+            MAX_REQUEST_RGB_BYTES >> 20
         )));
     }
     let loaded = opened.load().map_err(failed)?;
@@ -846,7 +865,7 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         }
         image = canvas;
     }
-    let rgb = pil::convert::rgb_bytes(&image);
+    let rgb = pil::convert::rgb_bytes(&image).map_err(failed)?;
     if rgb.len() as i64 != height * width * 3 {
         return Err(error("The decoded image is not 3-channel RGB."));
     }

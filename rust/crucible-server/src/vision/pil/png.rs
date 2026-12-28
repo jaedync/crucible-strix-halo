@@ -655,7 +655,7 @@ impl ZipDecoder {
         ZipDecoder {
             started: false,
             bits,
-            bytes: (bits * xsize).div_ceil(8),
+            bytes: bits.checked_mul(xsize).map_or(usize::MAX, |n| n.div_ceil(8)),
             xsize,
             ysize,
             xoff,
@@ -686,8 +686,14 @@ impl ZipDecoder {
 impl Decoder for ZipDecoder {
     fn decode(&mut self, im: &mut Im, buf: &[u8]) -> (i64, i32) {
         if !self.started {
-            self.buffer = vec![0; self.bytes + 1];
-            self.previous = vec![0; self.bytes + 1];
+            let Some(buf_len) = self.bytes.checked_add(1) else {
+                return (-1, CODEC_MEMORY);
+            };
+            if self.buffer.try_reserve_exact(buf_len).is_err() || self.previous.try_reserve_exact(buf_len).is_err() {
+                return (-1, CODEC_MEMORY);
+            }
+            self.buffer.resize(buf_len, 0);
+            self.previous.resize(buf_len, 0);
             self.last_output = 0;
             match Inflater::new() {
                 Some(stream) => self.stream = Some(stream),
@@ -771,11 +777,11 @@ impl Decoder for ZipDecoder {
             }
             if self.interlaced {
                 let mut col = STARTING_COL[self.pass];
-                let row_start = self.y * im.linesize();
+                let row_start = (self.y + self.yoff) * im.linesize();
                 if self.bits >= 8 {
                     let mut i = 0;
                     while i < row_len {
-                        let at = row_start + col * self.pixelsize;
+                        let at = row_start + (self.xoff + col) * self.pixelsize;
                         (self.unpacker)(&mut im.data[at..at + self.pixelsize], &self.buffer[1 + i..], 1);
                         col += COL_INCREMENT[self.pass];
                         i += bpp;
@@ -785,7 +791,7 @@ impl Decoder for ZipDecoder {
                     let mut i = 0;
                     while i < row_bits {
                         let byte = self.buffer[1 + i / 8] << (i % 8);
-                        let at = row_start + col * self.pixelsize;
+                        let at = row_start + (self.xoff + col) * self.pixelsize;
                         (self.unpacker)(&mut im.data[at..at + self.pixelsize], &[byte], 1);
                         col += COL_INCREMENT[self.pass];
                         i += self.bits;

@@ -17,6 +17,9 @@
 
 /* ---------------------------------------------------------------- JPEG (JpegDecode.c) */
 
+#define PIL_JPEG_MAX_SCANS 128
+#define PIL_JPEG_MAX_MEMORY (128L * 1024L * 1024L)
+
 typedef struct {
     struct jpeg_source_mgr pub;
     long skip;
@@ -31,6 +34,7 @@ typedef struct {
     struct jpeg_decompress_struct cinfo;
     pil_error error;
     pil_source source;
+    struct jpeg_progress_mgr progress;
     int out_kind; /* 0: L (JCS_GRAYSCALE), 1: RGBX (JCS_EXT_RGBX), 2: CMYK (JCS_CMYK) */
     int state;
     int xsize, ysize, y;
@@ -49,12 +53,15 @@ static boolean pil_fill_input_buffer(j_decompress_ptr cinfo) {
 
 static void pil_skip_input_data(j_decompress_ptr cinfo, long num_bytes) {
     pil_source *source = (pil_source *)cinfo->src;
-    if (num_bytes > (long)source->pub.bytes_in_buffer) {
+    if (num_bytes <= 0) {
+        return;
+    }
+    if ((size_t)num_bytes > source->pub.bytes_in_buffer) {
         source->skip = num_bytes - (long)source->pub.bytes_in_buffer;
         source->pub.next_input_byte += source->pub.bytes_in_buffer;
         source->pub.bytes_in_buffer = 0;
     } else {
-        source->pub.bytes_in_buffer -= num_bytes;
+        source->pub.bytes_in_buffer -= (size_t)num_bytes;
         source->pub.next_input_byte += num_bytes;
         source->skip = 0;
     }
@@ -65,10 +72,40 @@ static void pil_error_exit(j_common_ptr cinfo) {
     longjmp(error->setjmp_buffer, 1);
 }
 
+static void pil_progress_monitor(j_common_ptr cinfo) {
+    if (cinfo->is_decompressor) {
+        j_decompress_ptr dinfo = (j_decompress_ptr)cinfo;
+        if (dinfo->input_scan_number > PIL_JPEG_MAX_SCANS) {
+            pil_error *error = (pil_error *)cinfo->err;
+            longjmp(error->setjmp_buffer, 1);
+        }
+    }
+}
+
+static int pil_jpeg_dims_ok(const pil_jpeg *context) {
+    JDIMENSION width = context->cinfo.output_width;
+    JDIMENSION height = context->cinfo.output_height;
+    int components = context->cinfo.output_components;
+    if (width == 0 || height == 0 || components <= 0 || context->xsize <= 0 || context->ysize <= 0) {
+        return 0;
+    }
+    if (width != (JDIMENSION)context->xsize || height != (JDIMENSION)context->ysize) {
+        return 0;
+    }
+    if ((size_t)width > context->row_bytes / (size_t)components) {
+        return 0;
+    }
+    return 1;
+}
+
 static void pil_output(j_common_ptr cinfo) { (void)cinfo; }
 
 pil_jpeg *pil_jpeg_new(int out_kind, int xsize, int ysize, unsigned char *rows, size_t row_bytes) {
-    pil_jpeg *context = calloc(1, sizeof(pil_jpeg));
+    pil_jpeg *context;
+    if (xsize <= 0 || ysize <= 0) {
+        return NULL;
+    }
+    context = calloc(1, sizeof(pil_jpeg));
     if (!context) {
         return NULL;
     }
@@ -101,6 +138,11 @@ long pil_jpeg_decode(pil_jpeg *context, const unsigned char *buf, size_t bytes, 
         context->error.pub.output_message = pil_output;
         jpeg_create_decompress(&context->cinfo);
         context->created = 1;
+        if (context->cinfo.mem) {
+            context->cinfo.mem->max_memory_to_use = PIL_JPEG_MAX_MEMORY;
+        }
+        context->progress.progress_monitor = pil_progress_monitor;
+        context->cinfo.progress = &context->progress;
         context->cinfo.src = (void *)&context->source;
         context->source.pub.init_source = pil_stub;
         context->source.pub.fill_input_buffer = pil_fill_input_buffer;
@@ -135,15 +177,22 @@ long pil_jpeg_decode(pil_jpeg *context, const unsigned char *buf, size_t bytes, 
             } else {
                 context->cinfo.out_color_space = JCS_CMYK;
             }
+            /* Verify output dimensions before jpeg_start_decompress allocates DCT virtual arrays. */
+            jpeg_calc_output_dimensions(&context->cinfo);
+            if (!pil_jpeg_dims_ok(context)) {
+                jpeg_destroy_decompress(&context->cinfo);
+                context->created = 0;
+                *errcode = -2;
+                return -1;
+            }
             context->state++;
             /* fall through */
         case 2:
             if (!jpeg_start_decompress(&context->cinfo)) {
                 break;
             }
-            /* Pillow's state->buffer holds state->bytes. A wider scanline from libjpeg would overrun it; refuse it. */
-            if ((size_t)context->cinfo.output_width * (size_t)context->cinfo.output_components >
-                context->row_bytes) {
+            /* Re-verify output dimensions after start_decompress before reading scanlines into context->line. */
+            if (!pil_jpeg_dims_ok(context)) {
                 jpeg_destroy_decompress(&context->cinfo);
                 context->created = 0;
                 *errcode = -2;
@@ -250,26 +299,80 @@ typedef struct {
     int rgba; /* 1: rawmode RGBA, 0: RGBX */
 } pil_webp;
 
-/* Returns NULL where Pillow raises "could not create decoder object". */
-pil_webp *pil_webp_new(const unsigned char *bytes, size_t size) {
+/* Parse WebP canvas dimensions and alpha via WebPDemux without allocating animation canvas buffers. */
+static int pil_webp_probe_dims(const unsigned char *bytes, size_t size,
+                               uint32_t *width, uint32_t *height, int *rgba) {
     WebPDecoderConfig config;
     WebPData source;
-    pil_webp *webp = calloc(1, sizeof(pil_webp));
+    WebPDemuxer *dmux;
+    uint32_t w;
+    uint32_t h;
+
+    if (!bytes || size == 0 || !width || !height || !rgba) {
+        return 0;
+    }
+    *rgba = 1;
+    if (WebPGetFeatures(bytes, size, &config.input) == VP8_STATUS_OK) {
+        if (!config.input.has_alpha) {
+            *rgba = 0;
+        }
+    }
+    source.bytes = bytes;
+    source.size = size;
+    dmux = WebPDemux(&source);
+    if (!dmux) {
+        return 0;
+    }
+    w = WebPDemuxGetI(dmux, WEBP_FF_CANVAS_WIDTH);
+    h = WebPDemuxGetI(dmux, WEBP_FF_CANVAS_HEIGHT);
+    WebPDemuxDelete(dmux);
+    if (w == 0 || h == 0) {
+        return 0;
+    }
+    *width = w;
+    *height = h;
+    return 1;
+}
+
+int pil_webp_probe(const unsigned char *bytes, size_t size, unsigned *width, unsigned *height, int *rgba) {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    if (!width || !height || !pil_webp_probe_dims(bytes, size, &w, &h, rgba)) {
+        return 0;
+    }
+    *width = (unsigned)w;
+    *height = (unsigned)h;
+    return 1;
+}
+
+/* Returns NULL where Pillow raises "could not create decoder object" or when canvas pixels exceed max_pixels. */
+pil_webp *pil_webp_new(const unsigned char *bytes, size_t size, uint64_t max_pixels) {
+    WebPData source;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    int rgba = 1;
+    uint64_t pixels;
+    pil_webp *webp;
+
+    if (!pil_webp_probe_dims(bytes, size, &w, &h, &rgba)) {
+        return NULL;
+    }
+    pixels = (uint64_t)w * (uint64_t)h;
+    if (pixels > max_pixels || pixels > (uint64_t)(SIZE_MAX / 4)) {
+        return NULL;
+    }
+    webp = calloc(1, sizeof(pil_webp));
     if (!webp) {
         return NULL;
     }
-    webp->rgba = 1;
-    if (WebPGetFeatures(bytes, size, &config.input) == VP8_STATUS_OK) {
-        if (!config.input.has_alpha) {
-            webp->rgba = 0;
-        }
-    }
+    webp->rgba = rgba;
     source.bytes = bytes;
     source.size = size;
     if (WebPDataCopy(&source, &webp->data)) {
         webp->dec = WebPAnimDecoderNew(&webp->data, NULL);
         if (webp->dec) {
-            if (WebPAnimDecoderGetInfo(webp->dec, &webp->info)) {
+            if (WebPAnimDecoderGetInfo(webp->dec, &webp->info) &&
+                webp->info.canvas_width == w && webp->info.canvas_height == h) {
                 return webp;
             }
             WebPAnimDecoderDelete(webp->dec);
@@ -278,12 +381,6 @@ pil_webp *pil_webp_new(const unsigned char *bytes, size_t size) {
     }
     free(webp);
     return NULL;
-}
-
-void pil_webp_info(const pil_webp *webp, unsigned *width, unsigned *height, int *rgba) {
-    *width = webp->info.canvas_width;
-    *height = webp->info.canvas_height;
-    *rgba = webp->rgba;
 }
 
 /* The first frame: the canvas (width * 4 * height bytes, RGBA), or NULL where Pillow raises. */
