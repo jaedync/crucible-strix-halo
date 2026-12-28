@@ -1,6 +1,7 @@
 # DeepSeek-V4.1 Vision Tower, Aligner, and Multimodal Prefix Caching
 
-This specification locks down the vision pipeline of `deepseek_v41` (`DeepseekV41ForCausalLM`).
+This specification defines the vision pipeline of `deepseek_v41` (`DeepseekV41ForCausalLM`).
+See [DEEPSEEK_V41_DESIGN.md](DEEPSEEK_V41_DESIGN.md) for the text backbone and UMA budget, and [Run DeepSeek V4.1 Flash](models/deepseek.md) for serving commands.
 Every formula, shape, dtype, and byte count comes directly from primary upstream files.
 
 ## 1. Primary Sources
@@ -48,7 +49,7 @@ Given original image size `(width, height)` in pixels, `p = patch_size = 14`, `r
 4. Aligner token grid (`llm_grid`, `image_processor.py:39-43`):
    - `n_vit_h = best_height // p`, `n_vit_w = best_width // p`
    - `n_llm_h = ceil(n_vit_h / r)`, `n_llm_w = ceil(n_vit_w / r)`
-   - Notice that `n_vit_h` and `n_vit_w` are multiples of `1`, not necessarily multiples of `r = 3`. The aligner zero-pads the right and bottom edges to multiples of `r`.
+   - `n_vit_h` and `n_vit_w` are integer patch counts and do not need to be multiples of `r = 3`. The aligner zero-pads the right and bottom edges to multiples of `r`.
 5. LLM placeholder token count (`num_image_tokens`, `image_processor.py:35-36`):
    - `total_tokens = n_llm_h * (n_llm_w + 1) + 2`
 6. Token budget shrink (`safe_resize` / `solve_resize_ratio`, `image_processor.py:46-67`):
@@ -66,18 +67,18 @@ Given original image size `(width, height)` in pixels, `p = patch_size = 14`, `r
 
 ### 3.2 Pixel Resize, Padding, and Normalization (`load_image`, `image_processor.py:115-129`)
 
-1. Convert the source image to 3-channel RGB (`source.convert("RGB")`; transparent inputs composite onto white in Crucible's image loader).
+1. Convert the source image to 3-channel RGB (`source.convert("RGB")`). Transparent inputs composite onto white in Crucible's image loader.
 2. When `max_wh_ratio` is unset (`null` in `config.json`) or `orig_width < max_wh_ratio * orig_height`:
    - Resize and center-pad into `(best_width, best_height)` with Pillow `ImageOps.pad(..., color=(127, 127, 127))` using bicubic resampling (`centering = (0.5, 0.5)`).
    - Otherwise call `image.resize((best_width, best_height))`.
 3. Normalize each `uint8` RGB channel `u`:
    - `x = (float(u) / 255.0 - 0.5) / 0.5` (mean `0.5`, std `0.5`, range `[-1.0, 1.0]`, rounded to BF16 in PyTorch).
-4. Extract `n_vit_h * n_vit_w` patches in row-major `(gh, gw)` order, each flattened in channel-major `(c, ph, pw)` order of length `3 * patch_size * patch_size = 588` (`image_processor.py:128`).
+4. Extract `n_vit_h * n_vit_w` patches in row-major `(gh, gw)` order. Flatten each patch in channel-major `(c, ph, pw)` order of length `3 * patch_size * patch_size = 588` (`image_processor.py:128`).
 
 ### 3.3 Prompt Placeholder Expansion (`image_processor.py:132-176`, `encoding.py:459-532`)
 
 - In the prompt template, each image content block emits one special `<｜deepseek_image｜>` token (`129264`).
-- Untrusted text fields reject or escape literal `<｜deepseek_image｜>` strings so user text never injects image placeholders (`encoding.py:478-503`; Crucible escapes literal occurrences in untrusted text with zero-width space `<\u{200b}｜deepseek_image｜>`).
+- Untrusted text fields reject or escape literal `<｜deepseek_image｜>` strings so user text never injects image placeholders (`encoding.py:478-503`). Crucible escapes literal occurrences with a zero-width space (`<\u{200b}｜deepseek_image｜>`).
 - During multimodal input expansion, each single `<｜deepseek_image｜>` placeholder expands to `n_llm_h * (n_llm_w + 1) + 2` copies of `image_token_id` (`129264`).
 - Each expanded span carries an internal per-position type sequence (`image_processor.py:132-137`):
   - Index `0`: `IMAGE_START` (uses learned vector `image_start[5120]`).
@@ -107,9 +108,9 @@ Verified from `inference/vision.py:8-119`.
 3. **Transformer Block (`Block`, `vision.py:46-84`, 32 layers `0..31`):**
    - `RMSNorm` uses `eps = 1e-6` (`vision.py:25`), computed in FP32 and cast back.
    - `h1 = RMSNorm(x, norm1.weight, eps=1e-6)`.
-   - `Q, K, V = chunk3(Linear(h1, wqkv.weight[3072, 1024], wqkv.bias[3072]))` (or split `q_proj`, `k_proj`, `v_proj` with biases in EXL3 checkpoints). No QK-norm exists in DeepSeek-V4.1 ViT.
-   - Reshape `Q, K, V` to `[N, 16, 64]`, apply 2D RoPE to `Q` and `K`.
-   - Full bidirectional scaled dot-product attention per head `h` with `scale = 1 / sqrt(64) = 0.125`, no causal mask, and no `attn_sink`.
+   - `Q, K, V = chunk3(Linear(h1, wqkv.weight[3072, 1024], wqkv.bias[3072]))` (or split `q_proj`, `k_proj`, `v_proj` with biases in EXL3 checkpoints). DeepSeek-V4.1 ViT has no QK-norm.
+   - Reshape `Q, K, V` to `[N, 16, 64]`, then apply 2D RoPE to `Q` and `K`.
+   - Run full bidirectional scaled dot-product attention per head `h` with `scale = 1 / sqrt(64) = 0.125`, no causal mask, and no `attn_sink`.
    - `x = x + Linear(attn_out, wo.weight[1024, 1024], wo.bias[1024])`.
    - `h2 = RMSNorm(x, norm2.weight, eps=1e-6)`.
    - `gate, up = chunk2(Linear(h2, mlp.w1.weight[5632, 1024]))` (no bias; or split `mlp.gate_proj` and `mlp.up_proj` without bias).
@@ -120,7 +121,7 @@ Verified from `inference/vision.py:8-119`.
 5. **Aligner (`Aligner`, `vision.py:106-119`):**
    - Reshape `x` to `[n_vit_h, n_vit_w, 1024]` and permute to `[1024, n_vit_h, n_vit_w]`.
    - Zero-pad right by `(-n_vit_w) % r` and bottom by `(-n_vit_h) % r` to `[1024, n_llm_h * r, n_llm_w * r]`.
-   - Unfold non-overlapping `r x r` blocks in reading order `(bh, bw)`: for each block, flatten in channel-major `(d, dh, dw)` order to length `1024 * 9 = 9216`.
+   - Unfold non-overlapping `r x r` blocks in reading order `(bh, bw)`. Flatten each block in channel-major `(d, dh, dw)` order to length `1024 * 9 = 9216`.
    - `y1 = Linear(unfolded, aligner.w1.weight[5120, 9216], aligner.w1.bias[5120])`.
    - Exact erf GELU (`F.gelu` default `approximate="none"`): `y2 = 0.5 * y1 * (1 + erf(y1 / sqrt(2)))`.
    - `out = Linear(y2, aligner.w2.weight[5120, 5120], aligner.w2.bias[5120])`.
@@ -136,7 +137,7 @@ Verified from `inference/model.py:350-366, 794-830, 970-997, 1231-1275` and `inf
    - Expand `h` to 4 Hyper-Connection streams `[B, L, 4, 5120]` after the overwrite.
 2. **Per-Token `image_mask` (`model.py:1252`):**
    - `image_mask[t]` is `true` for every position inside an image span (`IMAGE_START`, `IMAGE`, `IMAGE_NEW_LINE`, and `IMAGE_END`).
-   - `image_mask[t]` is `false` for every text token (including decode steps).
+   - `image_mask[t]` is `false` for every text token, including decode steps.
 3. **Engram `DEAD = -1` Look-Back Reset and Gate Masking (`model.py:363-364, 1254-1266`, `engram.py:160-175`):**
    - `engram_mask[t] = !image_mask[t]`.
    - `NgramHashState` writes `DEAD = -1` into its rolling history cache at every position where `engram_mask[t]` is `false`.
@@ -144,12 +145,12 @@ Verified from `inference/model.py:350-366, 794-830, 970-997, 1231-1275` and `inf
    - `Engram.forward` forces `gate = 0` wherever `engram_mask[t]` is `false`, so image-span tokens receive zero Engram residual contribution.
 4. **MoE Router `gate.bias_vl` (`model.py:820-824, 1129`):**
    - `bias_vl` applies per token on all 40 backbone layers (`0..39`).
-   - When `image_mask[t]` is `true` and `gate.bias_vl` is loaded, top-k expert selection adds `gate.bias_vl`; otherwise it adds `gate.bias`.
+   - When `image_mask[t]` is `true` and `gate.bias_vl` is loaded, top-k expert selection adds `gate.bias_vl`. Otherwise it adds `gate.bias`.
    - Routing weights always gather the unbiased `sqrtsoftplus` scores.
    - DSpark MTP blocks (`mtp.0..2`) always pass `image_mask = None` and never use `bias_vl`.
 5. **Fast-Prefill (`Dsv41PrefillPlan`) Compatibility:**
-   - Layers `0..19` execute all rows `0..total` with `d_image_mask` and `d_engram_mask`, producing exact compressed KV caches for layers `2, 8, 14` and layer `20`.
-   - At `kDecoder = 20`, when `skip > 0`, the GPU runner advances `d_img_ptr += skip` alongside `h_cur`, `h_nxt`, `pm_cur`, and `pm_nxt` so layers `20..39` keep exact `bias_vl` alignment across chunked multimodal prefills.
+   - Layers `0..19` run all rows `0..total` with `d_image_mask` and `d_engram_mask`, producing exact compressed KV caches for layers `2, 8, 14`, and `20`.
+   - At `kDecoder = 20`, when `skip > 0`, the GPU runner advances `d_img_ptr += skip` alongside `h_cur`, `h_nxt`, `pm_cur`, and `pm_nxt`. Layers `20..39` therefore keep exact `bias_vl` alignment across chunked multimodal prefills.
    - `ResolveDsv41PrefillPlan` uses the same condition on both the session driver and `gpu_model.h`, avoiding chunk boundary mismatches when an image appears in a later chunk.
 
 ## 6. Checkpoint Tensor Formats and Byte Inventory
@@ -172,8 +173,8 @@ In `tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw`, all `266` vision tensors liv
 
 ### 6.2 EXL3 `K=6` `mul1` Vision Tower (`turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw`)
 
-In `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw`, shard `17` contains split EXL3 `K=6` `mul1` projections (`q_proj`, `k_proj`, `v_proj`, `wo`, `gate_proj`, `up_proj`, `w2`, `aligner.w1`, `aligner.w2`) with `F16` biases and `F16` `patch_embed.proj.{weight,bias}`.
-Shard `18` contains `image_start`, `image_newline`, and `image_end`, plus `96` unquantized duplicate `wqkv.{weight,bias}` and `mlp.w1.weight` tensors (`570,621,952` bytes, `544.19 MiB`).
+In `turboderp/DeepSeek-V4.1-Flash-1017-exl3@1.68bpw`, shard `17` holds split EXL3 `K=6` `mul1` projections (`q_proj`, `k_proj`, `v_proj`, `wo`, `gate_proj`, `up_proj`, `w2`, `aligner.w1`, `aligner.w2`) with `F16` biases and `F16` `patch_embed.proj.{weight,bias}`.
+Shard `18` holds `image_start`, `image_newline`, and `image_end`, plus `96` unquantized duplicate `wqkv.{weight,bias}` and `mlp.w1.weight` tensors (`570,621,952` bytes, `544.19 MiB`).
 
 | Component | Storage | Tensors | Exact Bytes | Size (MiB) |
 |---|---|---:|---:|---:|
@@ -188,26 +189,35 @@ Shard `18` contains `image_start`, `image_newline`, and `image_end`, plus `96` u
 
 ### 6.3 Linear Projection Resolution Priority
 
-For each ViT block, Crucible resolves `qkv` and `mlp_in` with this deterministic priority:
+For each ViT block, Crucible resolves `qkv` and `mlp_in` in this order:
 
 1. Fused EXL3 `mul1` (`attn.wqkv.trellis` or `mlp.w1.trellis`)
 2. Split EXL3 `mul1` (`attn.{q,k,v}_proj.trellis` or `mlp.{gate,up}_proj.trellis`)
 3. Fused dense (`attn.wqkv.weight` or `mlp.w1.weight`)
 4. Split dense (`attn.{q,k,v}_proj.weight` or `mlp.{gate,up}_proj.weight`)
 
-This rule supports `1214` dense BF16, `tekosML` `1.60bpw` dense BF16, `turboderp` `1.68bpw` split EXL3 `mul1` (saving `544.19 MiB` of VRAM by skipping leftover duplicates), and any future fused EXL3 checkpoint.
-Vision is enabled by default when the checkpoint has a vision tower and fits in UMA.
+This priority supports `1214` dense BF16, `tekosML` `1.60bpw` dense BF16, `turboderp` `1.68bpw` split EXL3 `mul1`, and fused EXL3 checkpoints.
+On `turboderp` `1.68bpw`, skipping duplicate dense tensors saves `544.19 MiB` of UMA.
+Vision is on by default when the checkpoint has a vision tower and fits in UMA.
 With `--no-vision` (internal plugin `--vision 0`), Crucible loads zero vision tensors and allocates zero vision arena memory.
-When `crucible serve --vision` (internal plugin `--vision 1`) is passed on a checkpoint that lacks required vision tensors, loading fails closed with an explicit error.
+When `crucible serve --vision` (internal plugin `--vision 1`) runs on a checkpoint without required vision tensors, loading fails closed with an explicit error.
 
 ## 7. Image-Aware Prefix Caching
 
 Every token inside an image span shares the same raw token ID (`129264`).
-To prevent false cache hits across distinct images with identical dimensions:
+To prevent false cache hits across distinct images of the same size:
 
 - Each image carries a 64-hex SHA-256 `digest` computed over `(le32(height), le32(width), rgb_u8)`.
-- `BuildDsv41CacheKey(ids, images)` maps every text token to its raw token ID and every image-span position `offset + k` to a deterministic 31-bit tagged key `kDsv41ImageKeyBase | hash30(digest, height, width, k)` (`kDsv41ImageKeyBase = 1 << 30`).
-- `BatchConversationCache` keys prefix lookup, frontier capture, tail capture, and in-slot resident reuse on this image-aware cache key while keeping raw token IDs in the snapshot history.
-- Follow-up turns with unchanged earlier images reuse KV, indexer, compressor, and Engram (`DEAD = -1`) state past the images without re-running the ViT or re-prefilling earlier spans.
-- Replacing an image with different pixels of the same `(height, width)` diverges at the first token of that image span (`offset`), invalidating the suffix cleanly.
+- In GPU batch sessions, `Dsv41PagedKvManager` (`engine/ffi/deepseekv41_paged_kv.h`) hashes `(offset, end, height, width, digest)` for every image span overlapping a 64-token page into its `PageKey` ([UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md)). `ClampDsv41CachedTokens` keeps cached boundaries from splitting an image span.
+- In non-paged and host sessions (`engine/ffi/deepseekv41_backend.h`), `BuildDsv41CacheKey(ids, images)` keeps raw IDs for text tokens. Each image-span position `offset + k` maps to `kDsv41ImageKeyBase | hash30(digest, height, width, k)` (`kDsv41ImageKeyBase = 1 << 30`). `BatchConversationCache` keys prefix lookup, frontier capture, tail capture, and resident reuse on this key, and `Dsv41ImagesPrefixMatch` verifies full 256-bit digests ([CONVERSATION_CACHE.md](CONVERSATION_CACHE.md)).
+- Follow-up turns with unchanged earlier images reuse KV, indexer, compressor, and Engram (`DEAD = -1`) state past the images without re-running the ViT.
+- Replacing an image with different pixels of the same `(height, width)` diverges at `offset` and invalidates the suffix.
 - Adding a new image in a later turn runs the ViT only on images whose span extends past `cached_tokens`.
+
+## Related documents
+
+- [Run DeepSeek V4.1 Flash](models/deepseek.md): curated packs, serving commands, and client test request.
+- [DEEPSEEK_V41_DESIGN.md](DEEPSEEK_V41_DESIGN.md): text backbone architecture, EXL3 K-bit coverage, and UMA budget.
+- [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md): 64-token paged KV pool, prefix sharing, and SSD spill.
+- [engine/model/deepseekv41/README.md](../engine/model/deepseekv41/README.md): rank 3 plugin modules and invariants.
+- [Documentation index](README.md): all Crucible guides and references.
