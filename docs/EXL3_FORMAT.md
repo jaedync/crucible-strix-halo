@@ -2,9 +2,10 @@
 
 ## Scope and verdict
 
-The decoder is validated against two real checkpoint tensors. Layer 0 QKV is **5 bpw**, not 3 bpw. Routed expert 0 down is **3 bpw**. Relative Frobenius errors versus the original BF16 weights are **0.03710084** and **0.14183896**, respectively. Their correlations are **0.99931177** and **0.98989475**. Both complete reconstructed matrices match upstream's CPU pure-Torch Hadamard/reconstruction operations exactly in this environment. These results validate storage decoding, not NVIDIA GPU accumulation equivalence. [Validation: `ref/fixtures/validation.json:5-37`; `ref/test_exl3_ref.py:102-137`.]
+The decoder is validated against two real checkpoint tensors. Layer 0 QKV is **5 bpw**, not 3 bpw. Routed expert 0 down is **3 bpw**. Relative Frobenius errors versus the original BF16 weights are **0.03710084** and **0.14183896**, respectively. Their correlations are **0.99931177** and **0.98989475**. Both complete reconstructed matrices match upstream's CPU pure-Torch Hadamard/reconstruction operations exactly in this environment. These results validate storage decoding, not NVIDIA GPU accumulation equivalence. [Validation: `ref/fixtures/validation.json:5-37`; `ref/test_exl3_ref.py:102-132`.]
 
-Source baseline: ExLlamaV3 commit `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`, cloned with the commands in section 7. Checkpoint version is 1.4.4. The branch name `3.05bpw_h5_ng5` resolves to `69e33439ae950f17bcbe95c98f117d80f759ab6d`. The original model is pinned to `de4b8e4d43b917e7706784d8bb445c9af86a3540`, rather than floating `main`. [`docs/EXL3_CHECKPOINT_METADATA.json:1-20`; `ref/make_fixtures.py:13-23`.]
+Source baseline: ExLlamaV3 commit `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`, cloned with the commands in section 7 (license in [THIRD_PARTY.md](THIRD_PARTY.md)). Checkpoint version is 1.4.4. The branch name `3.05bpw_h5_ng5` resolves to `69e33439ae950f17bcbe95c98f117d80f759ab6d`. The original model is pinned to `de4b8e4d43b917e7706784d8bb445c9af86a3540`, rather than floating `main`. [`docs/EXL3_CHECKPOINT_METADATA.json:1-20`; `ref/make_fixtures.py:12-21`.]
+See [engine/exl3/README.md](../engine/exl3/README.md) for the GPU linear module, [ref/README.md](../ref/README.md) for the CPU references, and [ARCHITECTURE.md](ARCHITECTURE.md) for the full engine layout.
 
 ### Source citation key
 
@@ -43,7 +44,7 @@ These types/shapes are checked by `L:41-81`, serialized by `Q:1663-1687`, and ob
 
 Other supported cases:
 
-* Optional `name.mcg`, I32 scalar, expected bit pattern `0xCBAC1FED`, selects MCG instead of mul1. With neither marker, the legacy 3INST codebook is selected. The multiplier values are not read by upstream inference, only their presence is used. The NumPy reference rejects unknown marker values to avoid accepting an unsupported format. [`L:78-81`; `Q:1679-1687`; `R:185-190`; `ref/exl3_ref.py:89-107`.]
+* Optional `name.mcg`, I32 scalar, expected bit pattern `0xCBAC1FED`, selects MCG instead of mul1. With neither marker, the legacy 3INST codebook is selected. The multiplier values are not read by upstream inference, only their presence is used. The NumPy reference rejects unknown marker values to avoid accepting an unsupported format. [`L:78-81`; `Q:1679-1687`; `R:185-190`; `ref/exl3_ref.py:115-137`.]
 * Optional `name.bias`, conventionally F16 `[O]`, is added after the output transform. A supplied F32 bias is converted to F16 on construction. Neither fixture has bias. [`L:49, 219-223`; `exllamav3/exllamav3_ext/libtorch/linear.cpp:47-48`; `M:23-62, 285-325`.]
 * Older files can have `name.su` and `name.sv`, I16 packed sign vectors of `I/16` and `O/16` words. Bit `j` of word `t` controls element `16*t+j`, with zero mapping to +1 and one to -1. Upstream unpacks them to F16. The supplied NumPy reference targets this checkpoint's unpacked `suh/svh`, not this old sign-only serialization. [`L:40-46, 62-63, 153-170`; `P:179-206`.]
 
@@ -109,7 +110,7 @@ Bword = u32[q1 % (B//32)]
 state = (((uint64(A)<<32) | Bword) >> shift) & 0xffff
 ```
 
-If q0=q1, both words are the same. The extra ring length makes indices nonnegative. `decode_tile_symbols` implements this expression in NumPy and supports leading batch/tile dimensions. [`D:18-33`; `ref/exl3_ref.py:38-65`.]
+If q0=q1, both words are the same. The extra ring length makes indices nonnegative. `decode_tile_symbols` implements this expression in NumPy and supports leading batch/tile dimensions. [`D:18-33`; `ref/exl3_ref.py:56-80`.]
 
 Note: `F:9-13` has stale comments saying `16*K bits` and `2*K uint32`; actual 256-weight storage is **256*K bits, 16*K uint16, 8*K uint32**, as proved by the allocation, packing loops and runtime shape checks. Do not copy those comment factors into a kernel. [`F:50-65, 100-105`; `Q:93-97`; `G:54`.]
 
@@ -128,7 +129,7 @@ bias = bitcast_fp16(0xc931)         # -10.3828125
 value = fp16_fma(h, inv, bias)      # ONE rounding, not half multiply then half add
 ```
 
-The four bytes are **unsigned**. `__dp4a`'s unsigned overload is selected by uint32 operands. `b` is in 0..1020, so `0x6400+b` is a valid half encoding of `1024+b`, with no integer-to-half conversion. A HIP implementation can sum four masked bytes instead of using a GPU dot instruction. Use a genuine half FMA or compute the product and sum exactly then round once to half. The reference uses binary64 for that last exact operation; exhaustive 65536-state testing agrees bit-for-bit with upstream's pure-Torch `mul1_codebook`. [`C:76-88`; `exllamav3/modules/quant/exl3_lib/ngram_codec.py:29-37`; `ref/exl3_ref.py:68-86`; `ref/test_exl3_ref.py:78-87`.]
+The four bytes are **unsigned**. `__dp4a`'s unsigned overload is selected by uint32 operands. `b` is in 0..1020, so `0x6400+b` is a valid half encoding of `1024+b`, with no integer-to-half conversion. A HIP implementation can sum four masked bytes instead of using a GPU dot instruction. Use a genuine half FMA or compute the product and sum exactly then round once to half. The reference uses binary64 for that last exact operation; exhaustive 65536-state testing agrees bit-for-bit with upstream's pure-Torch `mul1_codebook`. [`C:76-88`; `exllamav3/modules/quant/exl3_lib/ngram_codec.py:29-37`; `ref/exl3_ref.py:83-112`; `ref/test_exl3_ref.py:78-87`.]
 
 ### mcg (cb=1) and legacy 3inst (cb=0)
 
@@ -191,11 +192,11 @@ The quantizer computes relative per-output-channel RMS values, incorporates them
 4. Right Hadamard matmul in F32; cast result to F16.
 5. Multiply by F16 svh; round to F16.
 
-`reconstruct(stored_tensors)` implements those boundaries and promotes the final F16 values exactly to F32 `[I,O]`. This is the fixture oracle. It is not the CUDA fused reconstruction rounding path. [`L:239-248`; `Q:401-419`; `ref/exl3_ref.py:129-137`.]
+`reconstruct(stored_tensors)` implements those boundaries and promotes the final F16 values exactly to F32 `[I,O]`. This is the fixture oracle. It is not the CUDA fused reconstruction rounding path. [`L:239-248`; `Q:401-419`; `ref/exl3_ref.py:188-196`.]
 
 **Ordinary activation transforms:** a half input multiplied by suh is rounded to half before the butterfly. The 4-element local butterfly and 32-lane butterfly use F32 adds/subtracts, in increasing XOR-stride order. Normalize with the F32 constant `0.088388347648f`, cast to half once, then multiply post-scale in half if present. A F32 activation path retains F32 throughout, multiplying F16 scales promoted to F32. The standalone API uses `scale * 0.088388347648f`. [`H:108-145, 166-207`; `exllamav3/exllamav3_ext/quant/hadamard.cu:129-161`.]
 
-`matvec(x, stored_tensors, out_dtype=np.float16)` uses those activation transforms around an F32 BLAS dot. `out_dtype=np.float32` models the output-side F32 transform. This parameter is module/activation metadata, **not encoded in the trellis**. Routed down projections are configured to return F32. [`ref/exl3_ref.py:140-178`; `exllamav3/modules/block_sparse_mlp.py:361-371`; `exllamav3/exllamav3_ext/libtorch/linear.cpp:56-66`.]
+`matvec(x, stored_tensors, out_dtype=np.float16)` uses those activation transforms around an F32 BLAS dot. `out_dtype=np.float32` models the output-side F32 transform. This parameter is module/activation metadata, **not encoded in the trellis**. Routed down projections are configured to return F32. [`ref/exl3_ref.py:199-238`; `exllamav3/modules/block_sparse_mlp.py:361-371`; `exllamav3/exllamav3_ext/libtorch/linear.cpp:56-66`.]
 
 ## 5. Accumulation precision is path-dependent
 
@@ -208,7 +209,7 @@ There is no single architecture-independent bit-exact EXL3 output arithmetic. Th
 
 The small-M GEMV selector covers integer K=2,3,4 and the half-integer mul1 rates, not K=5 QKV. Default choices depend on shape/device; forcing the same choice is necessary before comparing final numerical outputs. Experimental int8-activation GEMV adds further activation quantization and is not the baseline reference. [`exllamav3/exllamav3_ext/quant/exl3_gemv.cu:46-72, 112-121`; `exllamav3/exllamav3_ext/quant/exl3_gemm.cu:188-198, 230-241`.]
 
-For gfx1151 kernels, the bit-exact requirement can be met for state extraction and decoded F16 codebook values. Match the documented activation conversion points. Do not claim bit-identical final outputs against an unspecified NVIDIA kernel. The NumPy middle dot intentionally does not emulate NVIDIA's architecture-specific MMA internal summation. [`ref/exl3_ref.py:1-8, 159-178`; paths cited above.]
+For gfx1151 kernels, the bit-exact requirement can be met for state extraction and decoded F16 codebook values. Match the documented activation conversion points. Do not claim bit-identical final outputs against an unspecified NVIDIA kernel. The NumPy middle dot intentionally does not emulate NVIDIA's architecture-specific MMA internal summation. [`ref/exl3_ref.py:1-12, 218-238`; paths cited above.]
 
 ## 6. Actual layer 0 MoE names and layouts
 
@@ -254,13 +255,13 @@ EXLLAMAV3_SRC=/tmp/crucible-exllamav3 .venv/bin/python -m pytest \
   ref/test_exl3_ref.py -q -s --cov=exl3_ref --cov-report=term-missing
 ```
 
-Environment: CPython 3.12.12, macOS arm64; NumPy 2.5.3, pytest 9.1.1, Torch 2.14.1, pytest-cov 7.1.0. The installed macOS torch wheel has CPU support and does not require CUDA. Every upstream validation tensor is explicitly on CPU. No full package import or CUDA extension build was attempted: tests extract unchanged upstream function bodies with Python AST to bypass CUDA-only package initialization. The tests execute upstream `mul1_codebook`, `tensor_core_perm`, `sylvester`, `get_hadamard_dt`, `preapply_had_l`, and `preapply_had_r`. [`ref/test_exl3_ref.py:64-100`; source functions cited above.]
+Environment: CPython 3.12.12, macOS arm64; NumPy 2.5.3, pytest 9.1.1, Torch 2.14.1, pytest-cov 7.1.0. The installed macOS torch wheel has CPU support and does not require CUDA. Every upstream validation tensor is explicitly on CPU. No full package import or CUDA extension build was attempted: tests extract unchanged upstream function bodies with Python AST to bypass CUDA-only package initialization. The tests execute upstream `mul1_codebook`, `tensor_core_perm`, `sylvester`, `get_hadamard_dt`, `preapply_had_l`, and `preapply_had_r`. [`ref/test_exl3_ref.py:64-99`; source functions cited above.]
 
-No complete pure-Torch **linear trellis** unpacker exists in the inspected quantization/reconstruction paths: packing/unpacking and reconstruction call the CUDA extension. The pure-Torch ngram row packer has a different LSB-first format and is not a valid linear packing oracle. Tests therefore check linear packing against an independent literal MSB-first bit-ring oracle for all 11 supported rates, including boundary wraparound, while checking the shared mul1 codebook exhaustively against upstream. [`Q:1077-1092`; `L:226-235`; `exllamav3/modules/quant/exl3_lib/ngram_codec.py:40-74`; `ref/test_exl3_ref.py:24-39, 82-93`.]
+No complete pure-Torch **linear trellis** unpacker exists in the inspected quantization/reconstruction paths: packing/unpacking and reconstruction call the CUDA extension. The pure-Torch ngram row packer has a different LSB-first format and is not a valid linear packing oracle. Tests therefore check linear packing against an independent literal MSB-first bit-ring oracle for all 11 supported rates, including boundary wraparound, while checking the shared mul1 codebook exhaustively against upstream. [`Q:1077-1092`; `L:226-235`; `exllamav3/modules/quant/exl3_lib/ngram_codec.py:40-74`; `ref/test_exl3_ref.py:20-31, 78-87`.]
 
 ### Results
 
-**22 tests passed. `ref/exl3_ref.py` statement coverage: 94%.** Pure-Torch reconstructed weights versus NumPy: max absolute difference 0, unequal elements 0 for both matrices. All 65536 mul1 states match upstream exactly; all 65536 mcg and 3inst states match independent scalar bitcast oracles. Fixture tests reconstruct the raw stored values and compare every element with the saved full-matrix oracle. [`ref/test_exl3_ref.py:24-39, 55-71, 82-93, 115-156`.]
+**22 tests passed. `ref/exl3_ref.py` statement coverage: 94%.** Pure-Torch reconstructed weights versus NumPy: max absolute difference 0, unequal elements 0 for both matrices. All 65536 mul1 states match upstream exactly; all 65536 mcg and 3inst states match independent scalar bitcast oracles. Fixture tests reconstruct the raw stored values and compare every element with the saved full-matrix oracle. [`ref/test_exl3_ref.py:20-31, 47-61, 78-87, 102-154`.]
 
 | Tensor | K | Relative Frobenius error | Pearson correlation |
 | --- | --- | --- | --- |
@@ -271,16 +272,16 @@ The metric uses `||W_reconstructed-W_BF16.T||_F / ||W_BF16||_F`, and correlation
 
 ### Range reader and fixtures
 
-`ref/checkpoint_ranges.py` requests bytes 0..7, parses the little-endian uint64 header length, then requests exactly the JSON header. Tensor `data_offsets` are relative to `8+header_length`; for a stacked BF16 expert, the reader computes the contiguous expert slab before issuing the payload range. A 200 response, an unexpected Content-Range, or a wrong payload length raises an error **before a full shard can be consumed**. BF16 conversion is bitwise `uint32(bits)<<16`, viewed as F32. [`ref/checkpoint_ranges.py:13-31, 34-71`; `ref/test_exl3_ref.py:158-191`.]
+`ref/checkpoint_ranges.py` requests bytes 0..7, parses the little-endian uint64 header length, then requests exactly the JSON header. Tensor `data_offsets` are relative to `8+header_length`; for a stacked BF16 expert, the reader computes the contiguous expert slab before issuing the payload range. A 200 response, an unexpected Content-Range, or a wrong payload length raises an error **before a full shard can be consumed**. BF16 conversion is bitwise `uint32(bits)<<16`, viewed as F32. [`ref/checkpoint_ranges.py:13-31, 34-70`; `ref/test_exl3_ref.py:157-191`.]
 
 Two local, git-ignored fixtures contain the complete original raw EXL3 tensors and complete reconstructed W:
 
 * `ref/fixtures/layer0_qkv.npz`: 63,566,219 bytes.
 * `ref/fixtures/layer0_expert0_down.npz`: 3,560,530 bytes.
 
-Total **67,126,749 bytes (64.02 MiB)**, slightly above the requested approximate 60 MB cap. Full lossless matrices were retained rather than truncating or reducing precision. The archives use standard ZIP BZIP2 members, readable by `np.load`. `W` is stored F16 because the upstream reconstructed result is F16; `fixture['W'].astype(np.float32)` reproduces every returned reference value exactly. The raw tensors retain their native dtypes. Fixtures include metrics and the SHA256 of the original F32-promoted BF16 tensor. [`ref/make_fixtures.py:24-33, 52-60`; `ref/fixtures/validation.json:15, 32`; `.gitignore:5`.]
+Total **67,126,749 bytes (64.02 MiB)**, slightly above the requested approximate 60 MB cap. Full lossless matrices were retained rather than truncating or reducing precision. The archives use standard ZIP BZIP2 members, readable by `np.load`. `W` is stored F16 because the upstream reconstructed result is F16; `fixture['W'].astype(np.float32)` reproduces every returned reference value exactly. The raw tensors retain their native dtypes. Fixtures include metrics and the SHA256 of the original F32-promoted BF16 tensor. [`ref/make_fixtures.py:24-33, 51-60`; `ref/fixtures/validation.json:15, 32`; `.gitignore:7`.]
 
-Fixture generation is pinned to repository commit SHAs, uses fixed ZIP member timestamps, and requires no GPU. Run `ref/make_fixtures.py` to regenerate after cloning Crucible. Tests skip fixture-dependent cases with a clear instruction when the files are absent. CPU source cross-checks require the upstream clone or `EXLLAMAV3_SRC`. [`ref/make_fixtures.py:12-33`; `ref/test_exl3_ref.py:66-67, 105-106, 120-121, 138-139`.]
+Fixture generation is pinned to repository commit SHAs, uses fixed ZIP member timestamps, and requires no GPU. Run `ref/make_fixtures.py` to regenerate after cloning Crucible. Tests skip fixture-dependent cases with a clear instruction when the files are absent. CPU source cross-checks require the upstream clone or `EXLLAMAV3_SRC`. [`ref/make_fixtures.py:12-33`; `ref/test_exl3_ref.py:66-67, 105-106, 119-120, 137-138`.]
 
 ## 8. Kernel-author caveats and unresolved verification
 

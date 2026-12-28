@@ -5,13 +5,13 @@ The evaluation compares that answer with the actual branches from the same reque
 
 ## Activation
 
-The server accepts the following suffix order on a served ID or alias:
+The server accepts the following pro suffix order on a served ID or alias (`-loop` and `-pro` are mutually exclusive; non-pro requests use `<id>[-prime][-loop[-tN]][-ablit]`):
 
 ```text
-<id>[-prime][-loop[-tN]][-ablit][-pro[-n4|-n8|-n16]]
+<id>[-prime][-ablit]-pro[-n4|-n8|-n16]
 ```
 
-An exact served ID takes precedence over suffix parsing. Pro uses the prime recipe even if you omit `-prime`.
+An exact served ID takes precedence over suffix parsing. Pro uses the prime recipe ([PRIME.md](PRIME.md)) even if you omit `-prime`.
 Use one of these endpoints:
 
 - `/v1/chat/completions`
@@ -143,7 +143,7 @@ Check the panel offline:
 python3 tools/pro_eval.py --ids hard60_ids.json check
 ```
 
-Use an isolated evaluation server with the Stage 0 integration. Set `ENDPOINT` to its full Chat Completions URL.
+Use an isolated evaluation server with the host pro integration (`Handler::with_pro_ready` and `CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF`). Set `ENDPOINT` to its full Chat Completions URL.
 Set `MODEL` to the base ID. Use `PRIME_API_KEY` for an authenticated server.
 Run Qwen4 first. Use a different output path for NemoChonk.
 
@@ -166,4 +166,5 @@ The score command uses the existing Prime graders. Only the external Linux sandb
 `Oracle@N` counts a task once if any sampled branch passes. It excludes the critique and the synthesis.
 The report includes the actual sample counts, rescues, lost solves, paired accuracy differences, exact McNemar tests and the wall-time ratio.
 More rescues than lost solves means that pro beat the sampled oracle on that panel.
-Use the 60 tasks for development. Use the separate 203-task confirmation panel for promotion.
+`tools/pro_eval.py` evaluates only the frozen 60-task `v2` development subset (`HARD60`) and rejects any other ID list.
+Run a separate held-out evaluation outside this 60-task driver before promotion.

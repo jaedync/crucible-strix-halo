@@ -4,12 +4,12 @@ How much of the 16-bit model each weight file keeps. Speed is in [Results](RESUL
 
 ## Mistral 5 Nano (NemoChonk Nano)
 
-As of `v0.58.0` (`#387`), the 28 target `layers.*.routed_expert_down_proj` matrices use `Q8_G64` panel layout instead of `Q5_G32`.
-On Radeon 8060S across `3,277` held-out tokens (`full-k54` against exact MXFP8/BF16 reference):
+The 28 target `layers.*.routed_expert_down_proj` matrices use the `Q8_G64` panel layout.
+Measured on Radeon 8060S across `3,277` held-out tokens (`full-k54` against the exact MXFP8/BF16 reference), `Q8_G64` improves on the earlier `Q5_G32` layout:
 
-- Overall KL divergence dropped `19.27%`.
-- Bottom-10% fork-token KL divergence dropped `18.76%`.
-- Bottom-5% fork-token KL divergence dropped `20.36%`.
+- Overall KL divergence is `19.27%` lower.
+- Bottom-10% fork-token KL divergence is `18.76%` lower.
+- Bottom-5% fork-token KL divergence is `20.36%` lower.
 
 See [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) for the weight precision layout and numerical contract.
 
@@ -19,6 +19,7 @@ See [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md) for the weight precision layout a
 - [GLM-5.3-Flash](models/glm5.md): EXL3 pack options (`2.60 bpw` and `91 GB` `2.32 bpw`).
 - [DeepSeek-V4.1-Flash](models/deepseek.md): EXL3 pack options (`1.68`, `1.60`, and `1.55 bpw`).
 - [Inkling-2-Mini](models/inkling2.md): native, `sage409`, and `5.10 bpw` packs and detector-gated ablation receipts.
+- [Hy4.1-flash](models/hy4flash.md): EXL3 `4.10 bpw` and `4.07 bpw` packs with NVMe Engram tables.
 - [ABLITERATED.md](ABLITERATED.md): detector-gated sidecar quality and harmless-prompt KL controls.
 
 ## Qwen4-35B-A3B
@@ -31,8 +32,8 @@ different method (a 21-bucket lower bound on 896 positions), so the two tables a
 ## Distance from the 16-bit model, Oct 24 to 25, 2026
 
 KL divergence from the BF16 model on 896 text positions, scored by us. The reference is the BF16 model. Lower is closer.
-The value is a lower bound of the full-vocabulary KL (21 buckets for each position: the 20 best token ids and one rest bucket).
-Gufo 0.22.0 returned no log-probabilities, so it has no row. Gufo v0.27.0 (Oct 29, 2026) serves them; we did not score it.
+The value is a lower bound of the full-vocabulary KL (21 buckets per position: the 20 best token ids and one rest bucket).
+This Oct 24 to 25 run covers the four rows below; Gufo 0.22.0 returned no log-probabilities at the time.
 
 | Engine and pack | Bits per weight | KL from BF16 | Same top token as BF16 |
 |---|---:|---:|---:|

@@ -3,17 +3,29 @@
 The engine license is Apache-2.0 ([LICENSE](../LICENSE), [NOTICE](../NOTICE)).
 Dependency licenses and model licenses remain separate.
 This inventory is not legal advice or a complete source-origin audit.
+See [docs/README.md](README.md) for the full documentation index and [BUILD.md](BUILD.md) for build details.
+
+## Vendored libraries
+
+This repository vendors one third-party C++ library under `third_party/` (see [third_party/README.md](../third_party/README.md) and [NOTICE](../NOTICE)):
+
+| Component | Version and location | Use | Principal license |
+|---|---|---|---|
+| XGrammar | v0.2.9 (commit `8f9a1279`), `third_party/xgrammar/` | Structured output grammars and token masks | Apache-2.0 (`third_party/xgrammar/LICENSE`, `third_party/xgrammar/NOTICE`) |
+| PicoJSON (bundled in XGrammar) | `third_party/xgrammar/3rdparty/picojson/picojson.h` | JSON parsing inside XGrammar | BSD-2-Clause |
+| DLPack (bundled in XGrammar) | `third_party/xgrammar/3rdparty/dlpack/` | Tensor header definitions for XGrammar | Apache-2.0 (`third_party/xgrammar/3rdparty/dlpack/LICENSE`) |
+
+All files under `third_party/xgrammar/` match upstream commit `8f9a1279fdbed47739bd75b4099d1d059a1ce3e0` byte for byte.
+The build applies one local patch (`third_party/patches/xgrammar/0001-bounded-string-control-characters.patch`) to a build copy of `cpp/json_schema_converter.cc`.
 
 ## Reference implementation
 
-Crucible's EXL3 specification and CPU reference checks use ExLlamaV3 as a format reference.
+Crucible's EXL3 specification ([EXL3_FORMAT.md](EXL3_FORMAT.md)) and CPU reference checks use ExLlamaV3 as a format reference.
 The verified upstream source is commit `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`.
 Its [license is MIT](https://github.com/turboderp-org/exllamav3/blob/d3739fd393337b1ff4d6c2a342b12f0c87a9592f/LICENSE).
 The optional tests extract selected upstream Python functions from a separate local clone.
 They do not download that clone during CPU CI.
 
-No separate vendored library tree was found in the inspected Crucible source.
-This does not establish that every implementation fragment is independently authored.
 Review source origins before distributing binaries.
 Preserve this upstream notice for any copied or substantially adapted ExLlamaV3 material. [NOTICE](../NOTICE) keeps it:
 
@@ -52,7 +64,8 @@ Preserve their full notices when distributing an environment or a linked binary.
 | ROCm HIP | GPU headers and runtime | MIT; inspect the selected ROCm distribution |
 | LLVM/Clang | HIP compilation | Apache-2.0 with LLVM exceptions |
 | GNU compiler runtime | Host C++ build | GPL with applicable runtime exceptions |
-| Python | Tools and local HTTP frontend | Python Software Foundation License |
+| Rust and Cargo | Zero-Python HTTP server (`build/crucible`) and `pd-prefill` binaries | MIT or Apache-2.0 (see `rust/Cargo.lock` for crate licenses) |
+| Python | CLI tools, offline references, and test suites | Python Software Foundation License |
 | NumPy | CPU numerical references | BSD-3-Clause, plus bundled notices |
 | PyTorch CPU | Optional synthetic codec checks and oracle | BSD-3-Clause, plus bundled notices |
 | safetensors | Python oracle weight access | Apache-2.0 |

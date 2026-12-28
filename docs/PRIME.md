@@ -36,7 +36,7 @@ The server selects the recipe from the engine's reported architecture, never fro
 - **Routing:** Widens active routed experts from `k=10` to `k=14` during generated `[THINK]` tokens with `think_moe_alpha_norm=false`. Prompt prefill, final answers, and tool calls stay at native `k=10`.
 - **Sampling:** Preserves all caller sampling parameters unchanged.
 - **Category breakdown (`N=200`):** Math `40/40` vs `38/40` stock, Code `42/48` vs `40/48`, GPQA `32/48` vs `30/48`, Tools `39/40` vs `39/40`, and IFEval `18/24` vs `20/24`.
-- **Multi-turn KV reuse (`v0.52.0`):** `-prime` reuses routed reply KV caches across turns. At `35,000` prompt and `1,000` reply tokens, mean TTFT dropped from `716.0 ms` to `106.5 ms` (`6.7x` faster, `48/48` KLD top-1 matches, max turn mean KL `0.0006311`).
+- **Multi-turn KV reuse:** `-prime` reuses routed reply KV caches across turns. Measured on `v0.52.0` at `35,000` prompt and `1,000` reply tokens, mean TTFT dropped from `716.0 ms` to `106.5 ms` (`6.7x` faster). Parity held at `48/48` KLD top-1 matches and max turn mean KL `0.0006311`.
 - **Speed trade-off:** Widening `[THINK]` from `k=10` to `k=14` activates 40% more routed experts during reasoning tokens only. Use stock `<model>` when peak single-stream throughput is the priority.
 
 ### Qwen 4 35B-A3B
@@ -56,12 +56,12 @@ The server selects the recipe from the engine's reported architecture, never fro
 
 ### Other model families
 
-GLM 5.3 Flash, DeepSeek V4.1 Flash, and Inkling-2-Mini advertise `-prime` only after a family recipe passes the two-stage evaluation in [PRIME_EVAL.md](PRIME_EVAL.md).
+GLM 5.3 Flash, DeepSeek V4.1 Flash, Inkling-2-Mini, Muse-Glimmer-1.5-30B, and Hy4.1-flash advertise `-prime` only after a family recipe passes the two-stage evaluation in [PRIME_EVAL.md](PRIME_EVAL.md).
 Sending a `-prime` model ID to a family without a verified recipe returns HTTP `400`.
 
 ## Composing modifiers and precedence
 
-- **Suffix order:** Combine runtime modifiers in fixed order: `<id>[-prime][-loop][-ablit]` (for example `nemochonk-nano-95b-a7b-preview-prime-ablit` or `qwen4-35b-a3b-prime-ablit`). The short alias of the loaded family takes the same suffixes (`nemochonk-prime`, `qwen4-prime-ablit`).
+- **Suffix order:** Combine runtime modifiers in fixed order: `<id>[-prime][-loop[-tN]][-ablit]` (for example `nemochonk-nano-95b-a7b-preview-prime-ablit` or `qwen4-35b-a3b-prime-ablit`). The short alias of the loaded family takes the same suffixes (`nemochonk-prime`, `qwen4-prime-ablit`). For experimental `-pro` synthesis (mutually exclusive with `-loop`), see [PRO_SYNTHESIS.md](PRO_SYNTHESIS.md).
 - **Abliterated mode:** Set it up with `./crucible setup --abliterated yes`, or pass `--ablate <sidecar.safetensors>`. One process serves stock, `-prime`, `-ablit`, and `-prime-ablit` with isolated prefix caches ([ABLITERATED.md](ABLITERATED.md)).
 - **Precedence:** Recipe fields take precedence over caller parameters after API dialect conversion. Fields omitted by a recipe stay under caller control.
 - **Custom evaluation:** Run [tools/prime_eval.py](../tools/prime_eval.py) to test custom `think_moe_top_k` widths and phase sampling before promoting a recipe (guide in [PRIME_EVAL.md](PRIME_EVAL.md)).
