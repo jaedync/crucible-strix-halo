@@ -178,3 +178,49 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn strict_defaults_align_with_request_wide_tag_budget_and_envelope() {
+    let ref_params = |count: usize, target: Value| {
+        let names: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+        let props: crucible_server::Dict = names
+            .iter()
+            .map(|k| (k.clone(), Value::Dict(dict! {"$ref" => "#/$defs/a"})))
+            .collect();
+        Value::Dict(dict! {
+            "type" => "object", "properties" => props,
+            "required" => names.into_iter().map(Value::str).collect::<Vec<_>>(),
+            "$defs" => dict! {"a" => target},
+        })
+    };
+    let ipv6 = j(r#"{"type":"array","items":{"type":"string","format":"ipv6"}}"#);
+    // Parallel Qwen single unset tool with 17 $ref ipv6 fields falls back cleanly instead of HTTP 400.
+    let api = Value::Dict(dict! {
+        "input" => "hi",
+        "tools" => vec![Value::Dict(dict! {
+            "type" => "function", "name" => "f", "parameters" => ref_params(17, ipv6.clone()),
+        })],
+    });
+    let mut chat = responses_api::chat_body(&api).unwrap();
+    responses_strict::strict_default(&mut chat, true, None);
+    let req = validate_request(&chat, "chat", &opts("test")).unwrap();
+    assert_eq!(strict(&req.tools[0]), Some(false));
+
+    // Sequential multi-tool accumulation across Qwen, Hy4, and DeepSeek-V4.1.
+    let pair = Value::Dict(dict! {
+        "input" => "hi",
+        "parallel_tool_calls" => false,
+        "tools" => vec![
+            Value::Dict(dict! {"type" => "function", "name" => "f", "parameters" => ref_params(17, ipv6.clone())}),
+            Value::Dict(dict! {"type" => "function", "name" => "g", "parameters" => ref_params(16, ipv6)}),
+        ],
+    });
+    for form in [None, Some("hy4"), Some("deepseekv41")] {
+        let mut options = opts("test");
+        options.call_form = form.map(str::to_owned);
+        let mut chat = responses_api::chat_body(&pair).unwrap();
+        responses_strict::strict_default(&mut chat, true, form);
+        let req = validate_request(&chat, "chat", &options).unwrap();
+        assert_eq!((strict(&req.tools[0]), strict(&req.tools[1])), (Some(true), Some(false)), "{form:?}");
+    }
+}

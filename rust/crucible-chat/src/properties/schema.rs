@@ -56,6 +56,25 @@ proptest! {
     }
 
     #[test]
+    fn repeated_values_in_nested_containers_keep_distinct_paths(
+        n in -5..=256i32, len in 2..16usize, key in text(),
+    ) {
+        let schema = value(json!({"additionalProperties":{"items":{"allOf":[{"const":n},{"type":"integer"}]}}}));
+        let items = vec![n; len];
+        let mut input = value(json!({(format!("a/{key}")):items, "b":items}));
+        let mut budget = WorkBudget::new();
+        // Reuse the same storage between calls, including the address of the changed element.
+        for last in [n, n + 1, n] {
+            let Value::Dict(object) = &mut input else { unreachable!() };
+            let Value::List(values) = &mut object["b"] else { unreachable!() };
+            values[len - 1] = Value::Int(i64::from(last));
+            let result = matches(&input, &schema, &schema, &mut budget).unwrap();
+            prop_assert_eq!(result, last == n);
+            prop_assert_eq!(result, matches(&input, &schema, &schema, &mut WorkBudget::new()).unwrap());
+        }
+    }
+
+    #[test]
     fn nested_constraints(key in text(), items in prop::collection::vec(text(),0..6),
         min in 0..4usize, max in 1..10usize, extra in any::<bool>(), allow in any::<bool>(), missing in any::<bool>()) {
         let key = format!("雪{key}");

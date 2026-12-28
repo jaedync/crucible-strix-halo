@@ -3,8 +3,8 @@
 //! STRICTER. xgrammar's converter reads one branch of each schema node; a value keyword that the node's branch drops is
 //! a 400 constraint_keyword that names the keyword and the node's JSON pointer.
 //!
-//! Python lets a TypeError or a ValueError out of a few checks on the nodes that tool_schema.check_schema does not
-//! visit (the prefixItems subtrees): the handler then answers 500. Here such a fault is [super::crash].
+//! check_schema validates prefixItems before this walk. [super::crash] covers malformed subtrees
+//! from direct callers that skip that validation.
 use super::crash;
 use super::pattern_grammar::refusal;
 use crate::error::ApiError;

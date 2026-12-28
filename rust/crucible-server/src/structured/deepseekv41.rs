@@ -5,7 +5,10 @@
 //! `<｜DSML｜ calls>\n<｜DSML｜ invoke name="NAME">\n<｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>`.
 //! A pure string parameter uses `string="true"` with raw text; every other type (including unions) uses
 //! `string="false"` with JSON matching its schema.
-use super::{const_string, crash, function_name, is_strict, limit_only, parameter_value, raw_string, strict_arguments};
+use super::{
+    const_string, crash, function_name, is_strict, limit_only, parameter_value_with, raw_string, strict_arguments,
+    TagBudget,
+};
 use crate::dict;
 use crate::error::ApiError;
 use crucible_chat::deepseekv41::{CALLS_CLOSE, CALLS_OPEN, DSML};
@@ -67,6 +70,10 @@ fn argument_tag(key: &str, is_string: bool, value: Option<Value>, close_prefix: 
 
 /// One DeepSeek-V4.1 DSML invoke call for `tool`. Non-strict tools accept any inner text up to `</｜DSML｜ invoke>`.
 pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
+    call_format_with(tool, strict, &mut TagBudget::default())
+}
+
+pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget) -> Result<Value, ApiError> {
     let name = function_name(tool);
     if !is_safe_dsml_attr(name) {
         return Err(
@@ -84,8 +91,7 @@ pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
     let root = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
     let close_prefix = mark_close();
     let p_end_nl = param_end_nl();
-    let mut budget = super::grammar_work_budget();
-    let elements = strict_arguments(root, &mut budget, |key, schema, budget| {
+    let elements = strict_arguments(root, tags, |key, schema, budget, tags| {
         if !is_safe_dsml_attr(key) {
             return Err(ApiError::param(
                 "A strict DSML tool parameter name contains invalid attribute characters.",
@@ -94,7 +100,7 @@ pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
             .with_code("constraint_keyword"));
         }
         let is_str = raw_string(schema, root, budget).map_err(limit_only("tools"))?;
-        let val = parameter_value(schema, root, "tools", budget, &close_prefix)?;
+        let val = parameter_value_with(schema, root, "tools", budget, &close_prefix, tags)?;
         Ok(argument_tag(key, is_str, val, &close_prefix, &p_end_nl))
     })?;
     let content = if elements.is_empty() {
@@ -130,7 +136,16 @@ pub(super) fn frame(tool: &Value) -> Result<Value, ApiError> {
 
 /// DeepSeek-V4.1 DSML structural-tag format for `auto`, `required`, or named `tool_choice`; `None` for `none`/empty.
 pub fn tool_format(tools: &[Value], choice: &Value, parallel: bool) -> Result<Option<Value>, ApiError> {
-    tool_format_with(tools, choice, parallel, |tool| call_format(tool, is_strict(tool)))
+    tool_format_limited(tools, choice, parallel, &mut TagBudget::default())
+}
+
+pub(super) fn tool_format_limited(
+    tools: &[Value],
+    choice: &Value,
+    parallel: bool,
+    budget: &mut TagBudget,
+) -> Result<Option<Value>, ApiError> {
+    tool_format_with(tools, choice, parallel, |tool| call_format_with(tool, is_strict(tool), budget))
 }
 
 /// tool_format with another format of one call.
@@ -138,7 +153,7 @@ pub(super) fn tool_format_with(
     tools: &[Value],
     choice: &Value,
     parallel: bool,
-    format: impl Fn(&Value) -> Result<Value, ApiError>,
+    format: impl FnMut(&Value) -> Result<Value, ApiError>,
 ) -> Result<Option<Value>, ApiError> {
     if tools.is_empty() || choice.as_str() == Some("none") {
         return Ok(None);
@@ -147,11 +162,8 @@ pub(super) fn tool_format_with(
     if matches!(choice, Value::Dict(_)) && named.is_none() {
         return Err(crash("TypeError", "the named tool choice has no name"));
     }
-    let tags = tools
-        .iter()
-        .filter(|tool| named.is_none_or(|n| function_name(tool) == n))
-        .map(format)
-        .collect::<Result<Vec<_>, _>>()?;
+    let selected = tools.iter().filter(|tool| named.is_none_or(|n| function_name(tool) == n));
+    let tags = super::collect_tags(selected, false, format)?;
     if tags.is_empty() {
         return Err(crash("StopIteration", ""));
     }
