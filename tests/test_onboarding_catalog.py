@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from dataclasses import replace
 
-from crucible_cli import cli, packs  # noqa: E402
+from crucible_cli import cli, machine, packs  # noqa: E402
 from crucible_cli.host import Host  # noqa: E402
 
 
@@ -83,6 +83,21 @@ class OnboardingCatalogTest(unittest.TestCase):
         self.assertEqual(set(packs.PACKS.keys()), {"4.05", "3.05", "4.18"})
         self.assertEqual(packs.resolve_catalog("QWEN4").alias, "qwen4")
         self.assertIsNone(packs.resolve_catalog("nonexistent-model"))
+
+    def test_the_numbers_of_the_picker_count_up_from_one(self):
+        for name, picks in packs.PICKS.items():
+            with self.subTest(name=name):
+                # Linux shows less memory than the machine has.
+                fit = machine.fit((int(name.split()[0]) - 3) * 1024 ** 2)
+                self.assertEqual(fit.name, name)
+                text = cli._picker_text(fit)
+                numbers = [int(n) for n in re.findall(r"^ *(\d+)\) ", text, re.M)]
+                self.assertEqual(numbers, list(range(1, len(picks) + 1)))
+
+    def test_the_modifiers_name_the_vision_and_draft_support_of_the_family(self):
+        vision = {m.family for m in packs.CATALOG if "vision" in m.modifiers}
+        self.assertEqual(vision, {m.family for m in packs.CATALOG} - {"inkling2"})
+        self.assertIn("MTP-5/3", packs.CATALOG_BY_ALIAS["nemochonk"].modifiers)
 
     def test_cli_models_text_and_json_output(self):
         lines = []
