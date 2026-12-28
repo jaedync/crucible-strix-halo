@@ -1,8 +1,10 @@
 //! Muse-Glimmer uses the merged grid to select the resize, before the encoder sees RGB8.
-use super::{error, ApiError, VisionFamily, MAX_IMAGES};
+use super::{error, ApiError, ResizedCanvas, VisionFamily, MAX_ASPECT, MAX_IMAGES};
 use crucible_chat::muse_glimmer as tokens;
 
 const UNIT: i64 = 28;
+/// The encoder maps 0..=255 to -1..=1, so this gray is about zero.
+const PAD_COLOR: [u8; 3] = [128; 3];
 pub const MAX_PROMPT_PATCHES: i64 = 16_384;
 pub const MUSE_GLIMMER_VISION: VisionFamily = VisionFamily {
     start: tokens::IMAGE_START_TOKEN_ID as i64,
@@ -51,14 +53,19 @@ fn candidate_order(y: f64, x: f64) -> [Option<(i64, i64)>; 8] {
     slots
 }
 
-pub(super) fn resize(height: i64, width: i64, max_pixels: i64) -> Result<(i64, i64), ApiError> {
-    if height <= 0 || width <= 0 {
-        return Err(error("The image has a zero dimension."));
-    }
+fn patch_cap(max_pixels: i64) -> Result<i64, ApiError> {
     let cap = (max_pixels / (UNIT * UNIT)).min(MUSE_GLIMMER_VISION.per_image_max_tokens);
     if cap < 1 {
         return Err(error("The image pixel limit must fit one vision patch."));
     }
+    Ok(cap)
+}
+
+pub(super) fn resize(height: i64, width: i64, max_pixels: i64) -> Result<(i64, i64), ApiError> {
+    if height <= 0 || width <= 0 {
+        return Err(error("The image has a zero dimension."));
+    }
+    let cap = patch_cap(max_pixels)?;
     let (mut y, mut x) = (height as f64 / UNIT as f64, width as f64 / UNIT as f64);
     if y * x > cap as f64 {
         let ratio = x / y;
@@ -76,4 +83,39 @@ pub(super) fn resize(height: i64, width: i64, max_pixels: i64) -> Result<(i64, i
         // For a sub-cell side, HF's round-to-one fallback can overflow the engine limit.
         .unwrap_or(if height > width { (cap, 1) } else { (1, cap) });
     Ok((h * UNIT, w * UNIT))
+}
+
+/// The processor's resize for an aspect ratio up to MAX_ASPECT:1. A longer strip goes to the center of a gray canvas of
+/// at most MAX_ASPECT:1. If it does not fit, it shrinks with its aspect ratio, to a short side of at least one pixel.
+pub(super) fn canvas(height: i64, width: i64, max_pixels: i64) -> Result<ResizedCanvas, ApiError> {
+    let (long, short) = (height.max(width), height.min(width));
+    if short <= 0 || long <= short.saturating_mul(MAX_ASPECT) {
+        return Ok(ResizedCanvas::full(resize(height, width, max_pixels)?));
+    }
+    let cap = patch_cap(max_pixels)?;
+    let long_cells = long / UNIT + i64::from(long % UNIT != 0);
+    // The longest grid keeps the most detail. The first grid of that length uses the fewest tokens.
+    let (mut cells, mut rows) = (0, 0);
+    for candidate in 1..=cap {
+        let fit = long_cells.min(MAX_ASPECT * candidate).min(cap / candidate);
+        if fit > cells {
+            (cells, rows) = (fit, candidate);
+        }
+    }
+    let content_long = long.min(cells * UNIT);
+    let content_short = ((short as f64 * content_long as f64 / long as f64).round() as i64).max(1);
+    let (height, width, content_h, content_w) = if width > height {
+        (rows * UNIT, cells * UNIT, content_short, content_long)
+    } else {
+        (cells * UNIT, rows * UNIT, content_long, content_short)
+    };
+    Ok(ResizedCanvas {
+        height,
+        width,
+        content_h,
+        content_w,
+        pad_color: PAD_COLOR,
+        offset_x: ((width - content_w) / 2) as usize,
+        offset_y: ((height - content_h) / 2) as usize,
+    })
 }

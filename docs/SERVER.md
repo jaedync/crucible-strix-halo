@@ -898,6 +898,7 @@ Send each image as an OpenAI `image_url` part with a base64 `data:` URL:
   A 1280x800 screenshot uses 1,000 tokens.
 - The server returns HTTP 400 for invalid base64, a decode error, or more than four times the pixel limit before resize.
   Qwen4 and Flash-Next also reject an aspect ratio above 200:1.
+  Muse-Glimmer shrinks such an image if it does not fit, and puts it in the center of a gray canvas of at most 200:1.
 - The conversation cache uses a SHA-256 digest of each resized image.
   The engine skips image encoding when it reuses a prefix that includes the image.
   Muse-Glimmer requires the same images in the same order at the same token offsets.

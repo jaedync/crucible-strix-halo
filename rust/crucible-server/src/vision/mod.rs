@@ -461,6 +461,13 @@ struct ResizedCanvas {
     offset_y: usize,
 }
 
+impl ResizedCanvas {
+    /// The resized image fills the canvas.
+    fn full((height, width): (i64, i64)) -> Self {
+        Self { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
+    }
+}
+
 /// Mistral mistral-common ImageEncoder._image_to_num_tokens: scale longest side to <= 1540,
 /// round each side up to a multiple of 28 (patch_size * spatial_merge_size), and respect max_pixels.
 pub fn nemochonk_resize(h0: i64, w0: i64, max_pixels: i64) -> Result<(i64, i64), ApiError> {
@@ -797,15 +804,14 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
                 family.downsample_ratio,
                 per_image_cap,
             )?
-        } else if muse || family.pad == NEMOCHONK_VISION.pad {
-            let resize = if muse { muse::resize } else { nemochonk_resize };
-            let (height, width) = resize(height0, width0, settings.max_pixels)?;
-            ResizedCanvas { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
+        } else if muse {
+            muse::canvas(height0, width0, settings.max_pixels)?
+        } else if family.pad == NEMOCHONK_VISION.pad {
+            ResizedCanvas::full(nemochonk_resize(height0, width0, settings.max_pixels)?)
         } else if family.unit == GLM_UNIT {
             glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
         } else {
-            let (height, width) = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
-            ResizedCanvas { height, width, content_h: height, content_w: width, pad_color: [0, 0, 0], offset_x: 0, offset_y: 0 }
+            ResizedCanvas::full(smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?)
         };
     let tokens = used_tokens + image_tokens(height, width, family.unit, family.row_end, family.downsample_ratio);
     if tokens > settings.max_image_tokens {
