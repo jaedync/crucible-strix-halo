@@ -797,9 +797,11 @@ mod tests {
                 }
                 let body = if path.ends_with("index.json") { &index } else { &shard };
                 if let Some((s, e)) = range {
-                    let slice = &body[s..=e.min(body.len() - 1)];
+                    let end = e.min(body.len() - 1);
+                    let slice = &body[s..=end];
                     let resp = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
                         slice.len()
                     );
                     let _ = stream.write_all(resp.as_bytes());
