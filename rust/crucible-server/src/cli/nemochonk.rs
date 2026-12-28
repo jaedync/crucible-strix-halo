@@ -624,7 +624,7 @@ fn preflight_with_trunk_env(
     if args.str("content_special_tokens").as_deref() == Some("parse") {
         return Err("NemoChonk requires --content-special-tokens text.".into());
     }
-    for key in ["kv_cache_dtype", "draft_blocks", "draft_capture", "max_thinking_tokens"] {
+    for key in ["kv_cache_dtype", "draft_blocks", "draft_capture"] {
         if !args.get(key).is_none() {
             return Err(format!("NemoChonk does not support --{}.", key.replace('_', "-")));
         }

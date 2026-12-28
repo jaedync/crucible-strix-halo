@@ -84,6 +84,29 @@ fn a_long_nano_thought_closes_with_the_sentence_and_then_the_answer() {
 }
 
 #[test]
+fn a_nano_thinking_budget_closes_the_block_the_same_way() {
+    // A request budget is the cap, as --thinking-answer-room is for the tag families.
+    let jobs = [turn(&["[THINK]", "a ", "b ", "c ", "d "], "stop"), turn(&["Done.", ""], "stop")];
+    for stream in [false, true] {
+        let run = run_with(stream, 12, ServiceOptions::default(), r#","max_thinking_tokens":4"#, &jobs);
+        assert_eq!(run.reasoning, "a b c \n\nTime is up.");
+        assert_eq!((run.content.as_str(), run.reason.as_str()), ("Done.", "stop"));
+        assert!(matches!(detail(&run, "reasoning_closed_at"), Some(Value::Int(4))), "{:?}", run.usage);
+        assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("max_thinking_tokens"));
+        let seen = run.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].text, format!("{PROMPT}[THINK]a b c \n\nTime is up.[/THINK]"));
+        assert_eq!(seen[1].request.max_tokens, 12 - 7);
+    }
+    // --max-thinking-tokens sets the same cap as the server default.
+    let jobs = [turn(&["[THINK]", "a ", "b ", "c ", "d "], "stop"), turn(&["Done.", ""], "stop")];
+    let opt = ServiceOptions { max_thinking_tokens: Some(4), ..Default::default() };
+    let run = run_with(false, 12, opt, "", &jobs);
+    assert!(matches!(detail(&run, "reasoning_closed_at"), Some(Value::Int(4))), "{:?}", run.usage);
+    assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("max_thinking_tokens"));
+}
+
+#[test]
 fn a_small_nano_room_still_gets_the_end_token_and_an_answer() {
     // The sentence does not fit beside an answer token, so the server writes only the end token.
     for (max_tokens, room) in [(7, 3), (7, 2), (6, 2), (5, 1), (3, 1), (3, 1024)] {

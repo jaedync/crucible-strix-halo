@@ -245,10 +245,10 @@ fn anthropic06_count_tokens_aligns_validation_with_messages() {
         assert_eq!(trace.status, [400], "count_tokens must refuse budget_tokens={bad}");
     }
 
-    // 3. NemoChonk rejects thinking.budget_tokens on count_tokens just like /v1/messages.
+    // 3. NemoChonk accepts thinking.budget_tokens on count_tokens just like /v1/messages.
     let budget_body = json(&format!(r#"{{{base},"thinking":{{"type":"enabled","budget_tokens":1024}}}}"#));
     let trace = run(COUNT_TOKENS_PATH, &budget_body, true, &[], "nemochonk", 0);
-    assert_eq!(trace.status, [400], "nemochonk count_tokens must reject budget_tokens: {:?}", trace.writes);
+    assert_eq!(trace.status, [200], "nemochonk count_tokens must accept budget_tokens: {:?}", trace.writes);
 
     // 4. Invalid generation field types are refused on count_tokens.
     for bad_field in [

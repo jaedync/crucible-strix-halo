@@ -208,16 +208,16 @@ fn section(kind: &str, setup: &Setup, cases: &[(&'static str, Value)]) -> String
 const GOLDEN: &[(&str, &str)] = &[
     ("plain-chat", "ff8fa75cf7e3f83b"),
     ("plain-completion", "d386b78d688bf5b2"),
-    ("nemochonk-chat", "cff4746012d40e8c"),
-    ("nemochonk-completion", "776218a96ed72b89"),
+    ("nemochonk-chat", "36ad391a27eb1c82"),
+    ("nemochonk-completion", "a9bc0aa2a9b3dee9"),
     ("vendor-chat", "a3ea7fd7a891e8a0"),
     ("vendor-completion", "6afeb77f6b28404d"),
     ("limited-chat", "083ee1e8bb6422fa"),
     ("limited-completion", "bf2bba38795d74ec"),
     ("unstructured-chat", "06b5fbfae8ac4bff"),
     ("unstructured-completion", "741bb3d48a8d6935"),
-    ("nemochonk-unstructured-chat", "d5a45598125cf2b8"),
-    ("nemochonk-unstructured-completion", "a97e6647520a44ec"),
+    ("nemochonk-unstructured-chat", "37186506475e5dd0"),
+    ("nemochonk-unstructured-completion", "7ee226f03143a6e2"),
 ];
 
 #[test]
