@@ -268,6 +268,17 @@ impl Opened<'_> {
             Loader::Bmp(file) => file.load(),
         }
     }
+
+    /// image.load() charging PNG post-IDAT text/profile chunks against a shared request budget.
+    pub fn load_with_text_budget(self, text_budget: &mut usize) -> Res<Loaded> {
+        match self.loader {
+            Loader::Png(file) => file.load_with_text_budget(text_budget),
+            Loader::Jpeg(file) => file.load(),
+            Loader::Webp(file) => file.load(),
+            Loader::Gif(file) => file.load(),
+            Loader::Bmp(file) => file.load(),
+        }
+    }
 }
 
 /// Image._decompression_bomb_check with Image.MAX_IMAGE_PIXELS = max_image_pixels.
@@ -284,9 +295,18 @@ pub fn bomb_check(width: usize, height: usize, max_image_pixels: u64) -> Res<()>
 /// A plugin that raises SyntaxError (or IndexError, TypeError, struct.error) lets the next format try; the five
 /// accept functions never match the same prefix, so the first match decides. Every other exception ends the open.
 pub fn open(raw: &[u8], max_image_pixels: u64) -> Res<Opened<'_>> {
+    let mut budget = png::MAX_TEXT_MEMORY;
+    open_with_text_budget(raw, max_image_pixels, &mut budget)
+}
+
+pub fn open_with_text_budget<'a>(
+    raw: &'a [u8],
+    max_image_pixels: u64,
+    text_budget: &mut usize,
+) -> Res<Opened<'a>> {
     let prefix = &raw[..raw.len().min(16)];
     let (width, height, mode, loader) = if png::accept(prefix) {
-        let file = png::PngFile::open(raw, max_image_pixels)?;
+        let file = png::PngFile::open_with_text_budget(raw, max_image_pixels, text_budget)?;
         (file.width, file.height, file.mode, Loader::Png(file))
     } else if jpeg::accept(prefix) {
         let file = jpeg::JpegFile::open(raw)?;

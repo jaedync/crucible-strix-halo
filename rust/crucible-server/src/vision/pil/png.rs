@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 const MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 const MAX_TEXT_CHUNK: usize = super::SAFEBLOCK;
-const MAX_TEXT_MEMORY: usize = 64 * MAX_TEXT_CHUNK;
+pub const MAX_TEXT_MEMORY: usize = 64 * MAX_TEXT_CHUNK;
 
 pub fn accept(prefix: &[u8]) -> bool {
     prefix.starts_with(MAGIC)
@@ -107,6 +107,7 @@ struct PngStream {
     n_frames: Option<u32>,
     seq_num: Option<u32>,
     text_memory: usize,
+    text_limit: usize,
 }
 
 fn is_cid(cid: &[u8]) -> bool {
@@ -131,6 +132,10 @@ fn latin1(s: &[u8]) -> String {
 
 impl PngStream {
     fn new() -> PngStream {
+        Self::with_text_limit(MAX_TEXT_MEMORY)
+    }
+
+    fn with_text_limit(text_limit: usize) -> PngStream {
         PngStream {
             queue: vec![],
             info: HashMap::new(),
@@ -142,6 +147,7 @@ impl PngStream {
             n_frames: None,
             seq_num: None,
             text_memory: 0,
+            text_limit,
         }
     }
 
@@ -172,8 +178,8 @@ impl PngStream {
     }
 
     fn check_text_memory(&mut self, chunklen: usize) -> Res<()> {
-        self.text_memory += chunklen;
-        if self.text_memory > MAX_TEXT_MEMORY {
+        self.text_memory = self.text_memory.saturating_add(chunklen);
+        if self.text_memory > self.text_limit {
             return fail("Too much memory used in text chunks");
         }
         Ok(())
@@ -181,8 +187,18 @@ impl PngStream {
 
     // Charge inflation before filtering metadata. Even a discarded value or a bad checksum costs work.
     fn decompress_text(&mut self, data: &[u8]) -> Res<Option<Vec<u8>>> {
-        let (bytes, value) = match zlib::decompress_bounded(data, MAX_TEXT_CHUNK) {
-            Bounded::TooLarge => return fail("Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK"),
+        let remaining = self.text_limit.saturating_sub(self.text_memory);
+        let cap = MAX_TEXT_CHUNK.min(remaining.saturating_add(1));
+        let (bytes, value) = match zlib::decompress_bounded(data, cap) {
+            Bounded::TooLarge => {
+                self.text_memory = self.text_memory.saturating_add(cap);
+                let msg = if cap < MAX_TEXT_CHUNK {
+                    "Too much memory used in text chunks"
+                } else {
+                    "Decompressed data too large for PngImagePlugin.MAX_TEXT_CHUNK"
+                };
+                return fail(msg);
+            }
             Bounded::Error(bytes) => (bytes, None),
             Bounded::Data(text) => (text.len(), Some(text)),
         };
@@ -229,6 +245,9 @@ impl PngStream {
                 let comp_method = at(i + 1)?;
                 if comp_method != 0 {
                     return fail("Unknown compression method in iCCP chunk");
+                }
+                if i > 0 {
+                    self.check_text_memory(i as usize)?;
                 }
                 let start = python_slice_start(i + 2, s.len());
                 self.decompress_text(&s[start..])?;
@@ -315,8 +334,8 @@ impl PngStream {
                 if !k.is_empty() {
                     let value =
                         if k == b"exif" { InfoValue::Bytes(!v.is_empty()) } else { InfoValue::Str(!v.is_empty()) };
+                    self.check_text_memory(k.len().saturating_add(v.len()))?;
                     self.set_text(k, value);
-                    self.check_text_memory(v.len())?;
                 }
             }
             b"zTXt" => {
@@ -325,6 +344,7 @@ impl PngStream {
                 if comp_method != 0 {
                     return fail("Unknown compression method in zTXt chunk");
                 }
+                self.check_text_memory(k.len())?;
                 let text = self.decompress_text(if v.is_empty() { v } else { &v[1..] })?.unwrap_or_default();
                 if !k.is_empty() {
                     self.set_text(k, InfoValue::Str(!text.is_empty()));
@@ -400,6 +420,7 @@ impl PngStream {
         let (cf, cm, r) = (r[0], r[1], &r[2..]);
         let Some((lang, rest)) = split_null(r) else { return Ok(()) };
         let Some((tk, v)) = split_null(rest) else { return Ok(()) };
+        self.check_text_memory(k.len().saturating_add(lang.len()).saturating_add(tk.len()))?;
         let inflated;
         let value = if cf != 0 {
             if cm != 0 {
@@ -409,6 +430,7 @@ impl PngStream {
             inflated = text;
             inflated.as_slice()
         } else {
+            self.check_text_memory(v.len())?;
             v
         };
         if k == b"XML:com.adobe.xmp" {
@@ -419,9 +441,6 @@ impl PngStream {
             return Ok(());
         };
         self.set_text(k, InfoValue::Str(!text.is_empty()));
-        if cf == 0 {
-            self.check_text_memory(text.chars().count())?;
-        }
         Ok(())
     }
 }
@@ -466,50 +485,77 @@ impl<'a> PngFile<'a> {
     }
 
     pub fn open(raw: &'a [u8], max_image_pixels: u64) -> Res<PngFile<'a>> {
+        let mut budget = MAX_TEXT_MEMORY;
+        Self::open_with_text_budget(raw, max_image_pixels, &mut budget)
+    }
+
+    pub fn open_with_text_budget(raw: &'a [u8], max_image_pixels: u64, text_budget: &mut usize) -> Res<PngFile<'a>> {
         let mut fp = Reader::new(raw);
         if !accept(fp.read(8)) {
             return fail("not a PNG file");
         }
-        let mut png = PngStream::new();
-        let chunk = loop {
-            let chunk = png.read(&mut fp)?;
-            let s = match png.call(&mut fp, chunk)? {
-                Called::Eof => break chunk,
-                Called::Unknown => fp.safe_read(i64::from(chunk.length))?,
-                Called::Data(s) => s,
+        let mut png = PngStream::with_text_limit(*text_budget);
+        let res = (|| -> Res<_> {
+            let chunk = loop {
+                let chunk = png.read(&mut fp)?;
+                let s = match png.call(&mut fp, chunk)? {
+                    Called::Eof => break chunk,
+                    Called::Unknown => fp.safe_read(i64::from(chunk.length))?,
+                    Called::Data(s) => s,
+                };
+                png.crc(&mut fp, &chunk.cid, s)?;
             };
-            png.crc(&mut fp, &chunk.cid, s)?;
-        };
-        let Some(mode) = png.mode else { return fail("not identified by this driver") };
-        let (width, height) = (png.size.0 as usize, png.size.1 as usize);
-        let prepare_idat = if &chunk.cid == b"fdAT" { i64::from(chunk.length) - 4 } else { i64::from(chunk.length) };
-        let mut n_frames = png.n_frames.unwrap_or(1);
-        if png.n_frames.is_some() {
-            if png.info.get("default_image").is_some_and(InfoValue::truthy) {
-                n_frames += 1;
-            }
-            // _seek(0): the disposal of the first frame is prepared (and checked) here.
-            let mut dispose_op = png.info.get("disposal").cloned();
-            if dispose_op == Some(InfoValue::Int(2)) {
-                dispose_op = Some(InfoValue::Int(1));
-            }
-            if dispose_op == Some(InfoValue::Int(1)) {
-                match png.info.get("bbox") {
-                    Some(InfoValue::Bbox(x0, y0, x1, y1)) => bomb_check(
-                        (x1 - x0).unsigned_abs() as usize,
-                        (y1 - y0).unsigned_abs() as usize,
-                        max_image_pixels,
-                    )?,
-                    _ => return fail("APNG first frame disposal without a frame box"),
+            let Some(mode) = png.mode else { return fail("not identified by this driver") };
+            let (width, height) = (png.size.0 as usize, png.size.1 as usize);
+            let prepare_idat =
+                if &chunk.cid == b"fdAT" { i64::from(chunk.length) - 4 } else { i64::from(chunk.length) };
+            let mut n_frames = png.n_frames.unwrap_or(1);
+            if png.n_frames.is_some() {
+                if png.info.get("default_image").is_some_and(InfoValue::truthy) {
+                    n_frames += 1;
+                }
+                // _seek(0): the disposal of the first frame is prepared (and checked) here.
+                let mut dispose_op = png.info.get("disposal").cloned();
+                if dispose_op == Some(InfoValue::Int(2)) {
+                    dispose_op = Some(InfoValue::Int(1));
+                }
+                if dispose_op == Some(InfoValue::Int(1)) {
+                    match png.info.get("bbox") {
+                        Some(InfoValue::Bbox(x0, y0, x1, y1)) => bomb_check(
+                            (x1 - x0).unsigned_abs() as usize,
+                            (y1 - y0).unsigned_abs() as usize,
+                            max_image_pixels,
+                        )?,
+                        _ => return fail("APNG first frame disposal without a frame box"),
+                    }
                 }
             }
-        }
-        let palette = png.palette.clone();
-        Ok(PngFile { width, height, mode, fp, png, prepare_idat, is_animated: n_frames > 1, palette })
+            let palette = png.palette.clone();
+            Ok((width, height, mode, prepare_idat, n_frames > 1, palette))
+        })();
+        *text_budget = text_budget.saturating_sub(png.text_memory);
+        png.text_memory = 0;
+        png.text_limit = *text_budget;
+        let (width, height, mode, prepare_idat, is_animated, palette) = res?;
+        Ok(PngFile { width, height, mode, fp, png, prepare_idat, is_animated, palette })
     }
 
     /// ImageFile.load with PngImageFile.load_prepare, load_read and load_end.
-    pub fn load(mut self) -> Res<Loaded> {
+    pub fn load(self) -> Res<Loaded> {
+        let mut budget = self.png.text_limit;
+        self.load_with_text_budget(&mut budget)
+    }
+
+    pub fn load_with_text_budget(mut self, text_budget: &mut usize) -> Res<Loaded> {
+        self.png.text_limit = *text_budget;
+        self.png.text_memory = 0;
+        let res = self.load_inner();
+        *text_budget = text_budget.saturating_sub(self.png.text_memory);
+        self.png.text_memory = 0;
+        res
+    }
+
+    fn load_inner(&mut self) -> Res<Loaded> {
         let Some(tile) = self.png.tile.clone() else { return fail("cannot load this image") };
         let interlaced = self.png.info.get("interlace").is_some_and(InfoValue::truthy);
         let mut idat = self.prepare_idat;

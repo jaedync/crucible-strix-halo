@@ -799,7 +799,12 @@ impl WeightScan {
         window: i64,
         modes: StorageModes<'_>,
     ) -> Result<(), String> {
-        let Ok(text) = fs::read_to_string(checkpoint.join("model.safetensors.index.json")) else { return Ok(()) };
+        let Ok(text) = super::mtp_fetch::read_bounded_utf8(
+            &checkpoint.join("model.safetensors.index.json"),
+            super::mtp_fetch::MAX_INDEX_BYTES,
+        ) else {
+            return Ok(());
+        };
         let Ok(doc) = pyjson::loads(&text) else { return Ok(()) };
         if let Some(Value::Dict(wm)) = doc.get("weight_map") {
             self.read_weight_map(wm, checkpoint, sizing, configs, window, modes)?;
@@ -2604,6 +2609,61 @@ mod tests {
             VisionUmaOutcome::Fit => panic!("expected Muse-Glimmer refusal at need-1 KiB"),
             VisionUmaOutcome::DegradeToText(msg) => panic!("unexpected degrade: {msg}"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vtf09_weight_scan_read_index_rejects_fifo_and_oversized_index() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-uma-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None };
+
+        // 1. FIFO at model.safetensors.index.json must return immediately without blocking.
+        let fifo = dir.join("model.safetensors.index.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut scan = WeightScan::default();
+            let mut configs = FamilyConfigs::default();
+            let res = scan.read_index(&dir_clone, UmaSizing::Qsa, &mut configs, 0, modes);
+            let _ = tx.send((res, scan.weights_bytes));
+        });
+        let (res, bytes) = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("WeightScan::read_index blocked on FIFO");
+            }
+        };
+        assert!(res.is_ok());
+        assert_eq!(bytes, 0);
+        fs::remove_file(&fifo).unwrap();
+
+        // 2. Oversized (> 8 MiB) valid JSON index must be rejected instead of parsed.
+        let prefix = br#"{"metadata":{"total_size":12345}}"#;
+        let mut big = Vec::with_capacity((8 << 20) + 1);
+        big.extend_from_slice(prefix);
+        big.resize((8 << 20) + 1, b' ');
+        fs::write(&fifo, &big).unwrap();
+        let mut scan = WeightScan::default();
+        let mut configs = FamilyConfigs::default();
+        scan.read_index(&dir, UmaSizing::Qsa, &mut configs, 0, modes).unwrap();
+        assert_eq!(scan.weights_bytes, 0, "oversized index.json (> 8 MiB) must not be parsed");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
