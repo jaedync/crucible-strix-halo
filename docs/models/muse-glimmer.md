@@ -1,6 +1,7 @@
 # Run Muse-Glimmer-1.5-30B
 
-Run `Muse-Glimmer-1.5-30B` in EXL3 (`64` to `128 GB` unified memory, `18 GB` disk, compact BF16 KV cache, ATEM XML tool calling, and DFlash2 speculative decoding).
+Run `Muse-Glimmer-1.5-30B` in EXL3 on `64` to `128 GB` unified memory.
+The pack uses `18 GB` on disk, compact BF16 KV storage, ATEM XML tool calling, optional still-image vision, and DFlash2 speculative decoding.
 
 ## 1. Install Crucible
 
@@ -9,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 cd ~/crucible
 ```
 
-If your machine has no system ROCm 10.2 runtime, install Crucible's private runtime first:
+If the host has no system ROCm 10.2 runtime, install Crucible's private runtime (`134 MB`) first:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes
@@ -19,24 +20,24 @@ If your machine has no system ROCm 10.2 runtime, install Crucible's private runt
 
 | Alias | Pack | Disk size | Memory |
 | --- | --- | ---: | --- |
-| `muse-glimmer` (default) | EXL3 `4.0 SC` | `18 GB` | `64` to `128 GB` |
+| `muse-glimmer` (default) | `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw` (`4.0 SC`) | `18 GB` | `64` to `128 GB` |
 
-Serve in the terminal (downloads the checkpoint once on first run):
+Serve in the terminal. The first run downloads the checkpoint:
 
 ```sh
 ./crucible serve muse-glimmer
 ```
 
-The default mode accepts text. To send still images, start the server with `--vision` and one or more batch streams:
+Text mode is the default. To accept still images, pass `--vision` with one or more batch streams:
 
 ```sh
 ./crucible serve muse-glimmer --vision --streams 1
 ```
 
-Use OpenAI image parts or Anthropic base64 image blocks. See [Image input](../SERVER.md#image-input) for the request format and limits.
+Send OpenAI image parts or Anthropic base64 image blocks. See [Image input](../SERVER.md#image-input) for request formats and limits.
 
-Add `--dflash <drafter_dir>` to enable DFlash2 parallel block-diffusion drafting (`Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` or `meta-models/Muse-Glimmer-1.5-30B-assistant`).
-Add `--dflash-tree` with `--dflash` to enable 31-node tree verification for single-stream or multi-stream serving (`--streams 1` through `8`).
+Pass `--dflash <drafter_dir>` to enable DFlash2 parallel block-diffusion drafting (`Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` or `meta-models/Muse-Glimmer-1.5-30B-assistant`).
+Pass `--dflash-tree` with `--dflash` to enable 31-node tree verification for single-stream or multi-stream serving (`--streams 1` to `8`).
 
 ```sh
 ./crucible serve /path/to/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw \
@@ -44,33 +45,50 @@ Add `--dflash-tree` with `--dflash` to enable 31-node tree verification for sing
   --dflash-tree --streams 1 --ctx 32768
 ```
 
-Use `--dflash --dflash-tree` for single-stream interactive latency (`--streams 1`), where 31-node tree verification increases accepted tokens per round inside the memory-bandwidth regime.
-Use linear `--dflash` (without `--dflash-tree`) for batched multi-stream throughput (`--streams 2` through `8`), where `4 x 16 = 64` rows already reach the compute knee on Radeon 8060S (`gfx1151`).
+Use `--dflash --dflash-tree` for single-stream latency (`--streams 1`), where tree verification raises accepted tokens per round in the bandwidth regime.
+Use linear `--dflash` without `--dflash-tree` for multi-stream batches (`--streams 2` to `8`), where `4 x 16 = 64` rows reach the compute knee on Radeon 8060S (`gfx1151`).
 
-Linear DFlash2 can verify requests with top-k or top-p filtering in one GPU pass. The host samples each request with its own settings and seed.
-Changing the batch size can change the logits and sampled tokens even with a fixed seed. Set `CRUCIBLE_EXACT=1` to keep verification serial.
-Requests with penalties, batches mixing host and GPU sampling, and filtered tree verification also use separate passes.
+Linear DFlash2 batches requests with `top_k` or `top_p` filtering in one GPU pass, and the host samples each request with its own settings and seed.
+Changing the batch size can change logits and sampled tokens in fast mode even with a fixed seed. Set `CRUCIBLE_EXACT=1` to keep verification serial.
+Requests with penalties, mixed host and GPU sampling batches, and filtered tree verification run in separate passes.
 
-## Measured performance on Radeon 8060S (`gfx1151`)
+## 3. Measured performance on Radeon 8060S (`gfx1151`)
 
-Measured on `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw` with `Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` (`--profile performance`, paired A/B/B/A across 3 runs per arm on code, math, prose, and algorithm prompts, 128 output tokens per stream, 32K context):
+Decode throughput on `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw` with `Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` (ROCm 10.2, `performance` profile, 3-run paired A/B/B/A):
 
-| Mode | Concurrency | Median decode | Committed / round | Peak GTT |
-| --- | --- | ---: | ---: | ---: |
-| Plain AR | `C=1` | `9.15 tok/s` | `1.000` | `16.00 GiB` |
-| Linear DFlash2 (`--dflash`) | `C=1` | `18.97 tok/s` (`2.07x`) | `2.886` | `18.38 GiB` |
-| 31-node Tree DFlash2 (`--dflash --dflash-tree`) | `C=1` | `19.34 tok/s` (`2.11x`; math `28.51 tok/s`) | `3.239` | `18.39 GiB` |
-| Plain AR | `C=4` | `21.98 tok/s` (`5.50 / stream`) | `1.000` | `16.00 GiB` |
-| Linear DFlash2 (`--dflash`) | `C=4` | `43.40 tok/s` (`10.85 / stream`, `1.97x`) | `2.948` | `18.46 GiB` |
-| 31-node Tree DFlash2 (`--dflash --dflash-tree`) | `C=4` | `32.08 tok/s` (`8.02 / stream`, `1.46x`) | `3.258` | `18.52 GiB` |
+| Mode | Concurrency | Median decode |
+| --- | --- | ---: |
+| Plain AR | `C=1` | `15.05 tok/s` |
+| Linear DFlash2 (`--dflash`) | `C=1` | `41.84 tok/s` |
+| 31-node Tree DFlash2 (`--dflash --dflash-tree`, `T=1.0`) | `C=1` | `45.41 tok/s` |
+| Plain AR | `C=4` | `57.35 tok/s` |
+| Linear DFlash2 (`--dflash`) | `C=4` | `93.89 tok/s` |
 
-Prompt prefill throughput on Radeon 8060S: `393.5 tok/s` at 2,048 tokens (`5.20 s`) and `330.4 tok/s` at 16,384 tokens (`49.59 s`).
+<sub>Decode measurements: v0.56.0 on Radeon 8060S, ROCm 10.2, 4.0bpw EXL3-SC with 6.0bpw assistant, performance profile. Exact mode (`CRUCIBLE_EXACT=1`) verified 0 ULP across 7 records; default fast mode matched 100% top-1 (`KL <= 7.98e-5`).</sub>
 
-These measurements cover text requests. The plugin supports reasoning (`reasoning_effort`: `low`, `medium`, `high`, `xhigh`) and ATEM XML tool calls.
+Cold prompt prefill throughput on the same hardware and pack:
 
-## 3. Client model ID and test request
+| Prompt length | Cold prefill throughput |
+| ---: | ---: |
+| `2,048` tokens | `696.85 tok/s` |
+| `16,384` tokens | `586.12 tok/s` |
 
-The server advertises `muse-glimmer-1.5-30b` (with the aliases `muse-glimmer` and `crucible`).
+<sub>Prefill measurements: v0.56.0 on Radeon 8060S, ROCm 10.2, 4.0bpw EXL3-SC.</sub>
+
+Still-image encoding latency with `--vision` in default mode (two batch streams):
+
+| Image side | GPU encode | HTTP TTFT |
+| ---: | ---: | ---: |
+| `1,536 px` | `2.07 s` | `6.80 s` |
+| `1,792 px` | `3.06 s` | `9.48 s` |
+
+<sub>Vision measurements: v0.62.0 on Radeon 8060S, ROCm 10.2, default mode, two batch streams.</sub>
+
+The plugin supports reasoning (`reasoning_effort`: `low`, `medium`, `high`, `xhigh`) and ATEM XML tool calls.
+
+## 4. Client model ID and test request
+
+The server advertises `muse-glimmer-1.5-30b` with the aliases `muse-glimmer` and `crucible`.
 
 Test the running server:
 
@@ -80,7 +98,11 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
   -d '{"model":"muse-glimmer-1.5-30b","messages":[{"role":"user","content":"Reply with one word: ready."}],"max_tokens":64}'
 ```
 
-## Technical details
+## 5. License and technical details
 
-- [engine/model/muse_glimmer/README.md](../../engine/model/muse_glimmer/README.md): Muse-Glimmer-1.5-30B architecture, EXL3 half-integer kernel support, compact BF16 KV storage, and DFlash2 linear and tree verification.
-- [QUICKSTART.md](../QUICKSTART.md): full setup, ROCm runtime, and kernel parameter guide.
+Muse-Glimmer-1.5-30B weights use the **Apache-2.0** license ([model weight licenses](../THIRD_PARTY.md#model-weights)). Crucible distributes no weights.
+
+- [engine/model/muse_glimmer/README.md](../../engine/model/muse_glimmer/README.md): architecture, EXL3 half-integer kernel support, compact BF16 KV storage, vision encoder, and DFlash2 verification.
+- [SERVER.md](../SERVER.md): server options, image input limits, endpoints, and sampling defaults.
+- [QUICKSTART.md](../QUICKSTART.md): full setup, ROCm runtime, and GPU memory kernel parameters.
+- [Documentation index](../README.md): all Crucible guides and references.
