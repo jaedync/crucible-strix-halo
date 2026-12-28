@@ -1102,14 +1102,14 @@ class Loader {
   }
 
   // CRUCIBLE_PLE_FETCH (ple_host.h): 1 hints every page of a gather in blocks, 2 also splits gathers of 160 rows or
-  // more over the gather parts. The bytes do not change.
-  static int PleFetch() {
+  // more over the gather parts; ",inflight=N" limits the reads in flight. The bytes do not change.
+  static PleFetchConfig PleFetch() {
     try {
-      return RowPolicyInt("CRUCIBLE_PLE_FETCH", 0, 0, 2);
+      return ParsePleFetch(crucible::SwitchText("CRUCIBLE_PLE_FETCH"));
     } catch (const std::invalid_argument& error) {
       DieSwitch(error.what());
     }
-    return 0;
+    return {};
   }
 
   static const char* PleBf16() {
