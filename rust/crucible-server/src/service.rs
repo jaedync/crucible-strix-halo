@@ -679,6 +679,7 @@ impl Service {
         // GLM maps off to low effort and still opens a think block.
         if request.kind != "chat"
             || !request.enable_thinking
+            || request.ignore_eos
             || self.policy().always_thinks
             || !self.tokenizer.has("think_close_ids")
             // Auto keeps 75% for the thinking, so a client that asked for thinking gets it at every max_tokens.
@@ -753,7 +754,13 @@ impl Service {
         if !crate::response::opens_thinking(request, self.policy().always_thinks) || !self.tokenizer.has("think_close_ids") {
             return None;
         }
-        thinking::think_cap(request.max_tokens, self.budget(request), self.effective_answer_room())
+        let room = if request.ignore_eos { Some(0) } else { self.effective_answer_room() };
+        let budget = if request.ignore_eos {
+            request.thinking_budget.filter(|b| *b != 0)
+        } else {
+            self.budget(request)
+        };
+        thinking::think_cap(request.max_tokens, budget, room)
     }
 
     /// The legacy vocabulary of a backend without model fields.

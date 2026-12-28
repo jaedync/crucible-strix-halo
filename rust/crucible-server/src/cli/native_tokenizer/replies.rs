@@ -107,14 +107,8 @@ impl NativeTokenizer {
         )
         .map_err(|e| map_chat_err(e, request))?;
         // Prefill an empty [THINK][/THINK] close pair when thinking is disabled so the model answers directly.
-        if add_generation_prompt
-            && !request.enable_thinking
-            && matches!(segments.last(), Some(nemochonk::Segment::Control(4 | 8)))
-        {
-            segments.extend([
-                nemochonk::Segment::Control(nemochonk::THINK),
-                nemochonk::Segment::Control(nemochonk::END_THINK),
-            ]);
+        if add_generation_prompt && !request.enable_thinking {
+            nemochonk::append_empty_think(&mut segments);
         }
         Ok(segments)
     }

@@ -1119,7 +1119,7 @@ impl<'s> Handler<'s> {
             }
             // The model ended its turn. A close after its stop token would start a second answer.
             let mut closed_now = false;
-            if let Some(c) = cap.as_ref().filter(|_| !is_stop) {
+            if let Some(c) = cap.as_ref().filter(|_| !is_stop && self.can_close_thought(request)) {
                 let n = self.out().ids.len() as i64;
                 // A thought that opens after the cap is above it at once.
                 if now_thinking && n >= c.tokens {
@@ -1136,7 +1136,7 @@ impl<'s> Handler<'s> {
                 }
             }
             // Stage 2 safety net: active only while thinking is open; never intervenes outside thinking.
-            if !closed_now && !is_stop && was_thinking && now_thinking {
+            if !closed_now && !is_stop && was_thinking && now_thinking && self.can_close_thought(request) {
                 if let Some(trigger) = loop_guard.as_mut().and_then(|g| g.observe(token)) {
                     let n = self.out().ids.len() as i64;
                     let request_id = self.wire.request_id();
@@ -1375,6 +1375,10 @@ impl<'s> Handler<'s> {
             service.emit(&decode);
         }
         service.emit(&line);
+    }
+
+    fn can_close_thought(&self, request: &Request) -> bool {
+        !request.ignore_eos || self.closed_thoughts < MAX_CLOSED_THOUGHTS
     }
 
     fn close_thinking(
