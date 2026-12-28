@@ -118,8 +118,7 @@ For other models and packs, see [Choose a model](QUICKSTART.md#choose-a-model) a
 
 ## Run
 
-This run line gives the configuration of the speed table in the [main README](../README.md): the same words and options
-that `./crucible start` sets on a host (the table is `tools/crucible_cli/measured.py`; a test checks this page against it).
+This run line pins the speed-table layout from the [main README](../README.md): the `-e` variables match `./crucible start`, and the CLI flags pin the explicit table configuration (`tools/crucible_cli/measured.py`; a test checks this page against it).
 
 ```sh
 docker run --rm --name crucible \

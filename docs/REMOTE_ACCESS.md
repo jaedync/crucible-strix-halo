@@ -103,7 +103,7 @@ Pass `--allowed-host` more than once for multiple names. A name can include a po
 Each `setup` run replaces the previous list, so pass every required name each time.
 
 A manual `build/crucible serve` start without an API key (outside Docker) enforces the same strict `Host` list (`localhost`, `127.0.0.1`, `[::1]`, and the bind address).
-A manual start accepts any `Host` name only when `--api-key-file` is set, until you pass `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS` (see [Security](../SECURITY.md)).
+Outside Docker, a manual start accepts any `Host` name only when `--api-key-file` is set, until you pass `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS` (a Docker wildcard bind also has no default `Host` list; see [Security](../SECURITY.md)).
 
 As an alternative, set the `Host` header in the proxy to `127.0.0.1:8790` (`proxy_set_header Host 127.0.0.1:8790;` in nginx, `header_up Host 127.0.0.1:8790` inside `reverse_proxy` in Caddy).
 Then you do not need to add the proxy name to the list.

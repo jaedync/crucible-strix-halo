@@ -31,7 +31,8 @@ make
 
 The output is `build/engine/crucible`.
 On ROCm 10.2+ (`hipcc` is clang 24), `make` builds with plain `hipcc` (`SPLIT=0`) in one compile, and `make isa-check` skips.
-On the older clang 22 toolchain, `make` splits device code into parallel parts (`make -j` sets parallel jobs; use `make -j 1` on tight memory, or `make SPLIT=0` for plain `hipcc`).
+On the older clang 22 toolchain, `make` splits device code into parallel parts.
+Use `make -j` to set parallel jobs, `make -j 1` on tight memory, or `make SPLIT=0` for plain `hipcc`.
 
 Every `hipcc` recipe runs through `tools/hipcc_checked.sh`.
 It deletes stale output first and fails if the compiler exits 0 without writing an object (for example after an OOM kill).
@@ -194,7 +195,7 @@ The version endpoint must report the candidate commit. Set `CRUCIBLE_ROOT` to it
 Start the candidate server in its shipping configuration (`CRUCIBLE_EXACT=0`, default) on `--port`.
 For Nano, `tools/pre_release_gpu_gate.py` caps shipping speculative parity at C=4 (`--parity-spec` at C=1 and C=4) and runs C=8 as plain decode (`spec=0`).
 The gate exposes no option to raise that cap.
-To test shipping C=8 speculation directly, run `tools/release_perf_canary.py --parity-only --parity-spec-max-concurrency 8`.
+To test shipping C=8 speculation directly, run `tools/release_perf_canary.py --parity-only --concurrency 8 --parity-spec-max-concurrency 8 --models nemochonk --port nemochonk=PORT --hardware "$PROFILE"`.
 To verify exact C=8 speculative parity on Nano through the gate, start a separate `CRUCIBLE_EXACT=1` server and pass `--parity-port nemochonk=PORT`.
 For each family, allow enough packed rows for eight streams and speculative tokens.
 Start Muse with `--dflash DIR`. The gate checks that the server loaded its drafter.
@@ -236,7 +237,7 @@ Top-5 measures how often the runtime top five include the reference winner.
 The default reference uses official MXFP8. `--dual-oracle` (alias `--vs-bf16`) adds raw BF16 trunk projections. Both keep MXFP4 experts.
 By default the candidate uses the stock runtime pack (`"trunk":"stock"`).
 Set `CRUCIBLE_NEMO_TRUNK` to a full-k54 directory to test the sidecar on the candidate (`trunk_digest` records the SHA-256 of `trunk.safetensors`).
-Run `nemochonk_rollback_gpu "$CKPT" --timing-batch` to time eight simultaneous greedy requests (excluding load, prefill, warm-up, and completion).
+Build target `nemochonk_rollback_gpu` and run `build/bin/nemochonk_rollback_gpu "$CKPT" --timing-batch` to time eight simultaneous greedy requests (excluding load, prefill, warm-up, and completion).
 Single-request `--timing` also reports `steady_tps`.
 For a smoke test after configuring and building `build/`, run `build/bin/nemochonk_kld_long_gpu "$CKPT" --self-test`.
 For custom data, repeat `--corpus NAME:PATH` with little-endian `.i32` or whitespace-separated text IDs.

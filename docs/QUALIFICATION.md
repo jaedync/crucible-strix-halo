@@ -25,7 +25,7 @@ Full mode uses exact prefill and decode unless you supply a Nano trunk.
 The server cannot use that overlay in exact mode.
 With the overlay, all modes run the exact comparisons on a separate server without the trunk.
 The suite removes inherited `CRUCIBLE_*` overrides before startup.
-Pass `--drafter DIR` to test speculation on Muse-Glimmer (Inkling-2-Mini and NemoChonk also accept `--drafter DIR` for DFlash2).
+Pass `--drafter DIR` to test speculation on Muse-Glimmer (Inkling-2-Mini, NemoChonk, and Qwen4 also accept `--drafter DIR` for DFlash2).
 
 ~~~sh
 python3 tools/family_qualification.py --mode quick --family qwen4 \
