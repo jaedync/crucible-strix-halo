@@ -14,7 +14,10 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 - API: Chat Completions, or the Responses API with no server-side state.
 - Model discovery: `GET /v1/models` returns the loaded model and available variants. Query parameters do not change the list.
 - Chat Completions accepts a leading `developer` message in place of the leading `system` message.
-- Input: text and images (base64 `data:` URLs only). Vision is on by default for multimodal checkpoints that fit in UMA memory. This covers Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano. Pass `--no-vision` to disable image input and save RAM.
+- Input: text and images (base64 `data:` URLs only).
+  Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, Mistral 5 Nano and Hy4.1-flash enable images by default if the vision tower runs and fits in memory.
+  Muse-Glimmer needs `--vision`.
+  Pass `--no-vision` to disable image input and save RAM.
 
 - Token count: `POST /v1/messages/count_tokens` takes an Anthropic Messages body and returns `{"input_tokens": N}`,
   the prompt size that Chat Completions prefills for the same conversation. It does no generation. The field
@@ -164,7 +167,9 @@ A schema node that has no value, in a schema that has other valid documents, ret
 A number range whose values all have more than 6 decimal places returns HTTP 400 `constraint_range`.
 An integer `const` or `enum` value outside the 64-bit range returns HTTP 400 `constraint_keyword`.
 A Qwen or GLM string argument can contain `</tool_call>` before its parameter end tag.
-A grammar with no legal next token ends only that request with HTTP 503 (a stream gets an error event).
+If a grammar that the client requested permits no next token, the server ends only that request.
+It returns HTTP 503 or an error event if the stream has started.
+If the server added the grammar itself, the batch worker continues the reply once without the grammar.
 When the server runs without vision (a text-only checkpoint, `--no-vision`, or automatic fallback under low memory), an image part returns HTTP 400.
 
 ## Accepted and refused request fields
@@ -454,7 +459,7 @@ prompt bytes and the engine request are equal. The message, tool and thinking ma
   or `context_management`), server tools, and content blocks other than text, image, `tool_use`, `tool_result`,
   thinking and `redacted_thinking` (for example `document` or `search_result`). The message names the block place,
   for example `messages[0].content[0].type`, and the supported types, never the type that the client sent.
-  An image requires active vision on the server (enabled by default for multimodal checkpoints).
+  Images require active vision on the server. Hy4.1-flash enables it by default if the tower fits. Muse-Glimmer needs `--vision`.
 - `diagnostics` returns HTTP 400. It asks for prompt-cache diagnostic data (`diagnostics.previous_message_id`), and
   the server has none to give. The official Anthropic SDK leaves out `diagnostics` by default.
 - An assistant turn with only a `thinking` block (for example a reply that `max_tokens` ended) goes back unchanged.
@@ -528,7 +533,8 @@ Keep your existing providers and add this provider entry:
 
 Set `contextWindow` to the server's actual `--ctx` value or less.
 Pi compacts the history when a request gets the HTTP 400 text "exceeds the context window".
-For a multimodal server (vision enabled by default), set `"input": ["text", "image"]`.
+When the server accepts images, set `"input": ["text", "image"]`.
+Hy4.1-flash enables vision by default if the tower fits. Muse-Glimmer needs `--vision`.
 Pi then sends images, including images from tool results, as `image_url` parts with base64 `data:` URLs.
 This profile keeps reasoning off.
 The flags select the system role and disable storage, long cache retention, and reasoning controls.
