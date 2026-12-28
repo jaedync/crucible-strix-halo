@@ -270,6 +270,11 @@ void LaunchTreeIds16(int* ids, int count, int pos, int m, DFlashTreeFork fork, v
 void LaunchMaskSiblings16(float* scores, int context, int pos, int row_offset, int q_batch, DFlashTreeFork fork,
                           void* stream);
 
+inline const uint16_t* RowMajorBf16(const GpuLinearRef& lin) {
+  RequireNemoDFlashGemvWidth(lin.in_dim);
+  return reinterpret_cast<const uint16_t*>(lin.data);
+}
+
 // ---- Device memory RAII manager (compiled only under __HIPCC__) -------------------------------
 #ifdef __HIPCC__
 
@@ -348,14 +353,16 @@ struct OwnedGpuSlot {
   GpuKvSlotRef ref{};
 
   void Init(const NemoDFlashGeometry& g) {
-    size_t total_elems = 0;
+    if (!g.IsValid(/*allow_synthetic_target=*/true)) throw std::invalid_argument("nemochonk dflash2: invalid geometry");
+    int64_t total_rows = 0;
     std::array<size_t, kDFlashMaxLayers> offs = {};
     for (int l = 0; l < g.layers; ++l) {
-      offs[size_t(l)] = total_elems;
-      total_elems += size_t(g.LayerWindow(l)) * size_t(g.KvDim());
+      offs[size_t(l)] = NemoDFlashBufferBytes(1, {total_rows, g.KvDim()});
+      total_rows += g.LayerWindow(l);
     }
-    k_arena.Alloc(total_elems * sizeof(uint16_t));
-    v_arena.Alloc(total_elems * sizeof(uint16_t));
+    const size_t arena_bytes = NemoDFlashBufferBytes(sizeof(uint16_t), {total_rows, g.KvDim()});
+    k_arena.Alloc(arena_bytes);
+    v_arena.Alloc(arena_bytes);
     for (int l = 0; l < g.layers; ++l) {
       ref.k_ring[size_t(l)] = k_arena.As<uint16_t>() + offs[size_t(l)];
       ref.v_ring[size_t(l)] = v_arena.As<uint16_t>() + offs[size_t(l)];
@@ -488,6 +495,9 @@ class GpuRuntime {
 
   void Init(const NemoDFlashHostWeights& hw, int max_tap_rows, bool exact, bool tree,
             bool allocate_wide_gdp_saved = true) {
+    if (!hw.geom.IsValid(/*allow_synthetic_target=*/true)) {
+      throw std::invalid_argument("nemochonk dflash2: invalid geometry");
+    }
     DestroyGraphs();
     geom_ = hw.geom;
     exact_ = exact;
@@ -510,7 +520,8 @@ class GpuRuntime {
       dst.ref = {};
       dst.ref.in_dim = in_dim;
       dst.ref.out_dim = out_dim;
-      const size_t elems = size_t(out_dim) * size_t(in_dim);
+      const size_t elems = NemoDFlashBufferBytes(1, {out_dim, in_dim});
+      if (dense.size() != elems) throw std::runtime_error("nemochonk dflash2: dense linear size mismatch");
       std::vector<uint16_t> b(elems);
       for (size_t i = 0; i < elems; ++i) b[i] = NemoDFlashF32ToBf16(dense[i]);
       const bool can_tile = quantize_body && !exact && (in_dim % 64) == 0 && (out_dim % 16) == 0;
@@ -679,42 +690,43 @@ class GpuRuntime {
     ws_.commit_chunk = commit_chunk;
     ws_.max_draft_rows = max_draft_rows;
 
-    taps_bf16_.Alloc(size_t(ws_.max_tap_rows) * size_t(FW) * sizeof(uint16_t));
-    commit_feats_.Alloc(size_t(commit_chunk) * size_t(FW) * sizeof(float));
-    commit_ctx_.Alloc(size_t(commit_chunk) * size_t(D) * sizeof(float));
-    commit_kv_.Alloc(size_t(commit_chunk) * size_t(2 * KV) * sizeof(float));
+    taps_bf16_.Alloc(NemoDFlashBufferBytes(sizeof(uint16_t), {ws_.max_tap_rows, FW}));
+    commit_feats_.Alloc(NemoDFlashBufferBytes(sizeof(float), {commit_chunk, FW}));
+    commit_ctx_.Alloc(NemoDFlashBufferBytes(sizeof(float), {commit_chunk, D}));
+    commit_kv_.Alloc(NemoDFlashBufferBytes(sizeof(float), {commit_chunk, 2 * KV}));
 
-    residual_.Alloc(size_t(max_draft_rows) * size_t(D) * sizeof(float));
-    h_.Alloc(size_t(max_draft_rows) * size_t(D) * sizeof(float));
-    y_.Alloc(size_t(max_draft_rows) * size_t(D) * sizeof(float));
-    m_.Alloc(size_t(max_draft_rows) * size_t(D) * sizeof(float));
-    draft_out_.Alloc(size_t(max_draft_rows) * size_t(D) * sizeof(float));
-    draft_out_bf16_.Alloc(size_t(max_draft_rows) * size_t(D) * sizeof(uint16_t));
-    conv_proj_.Alloc(size_t(max_draft_rows) * size_t(NC) * sizeof(float));
-    mlp_conv_proj_.Alloc(size_t(max_draft_rows) * size_t(NC) * sizeof(float));
-    qkv_.Alloc(size_t(max_draft_rows) * size_t(Q + 2 * KV) * sizeof(float));
-    att_.Alloc(size_t(max_draft_rows) * size_t(Q) * sizeof(float));
-    gate_up_.Alloc(size_t(max_draft_rows) * size_t(2 * I) * sizeof(float));
-    gate_.Alloc(size_t(max_draft_rows) * size_t(I) * sizeof(float));
+    residual_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, D}));
+    h_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, D}));
+    y_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, D}));
+    m_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, D}));
+    draft_out_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, D}));
+    draft_out_bf16_.Alloc(NemoDFlashBufferBytes(sizeof(uint16_t), {max_draft_rows, D}));
+    conv_proj_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, NC}));
+    mlp_conv_proj_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, NC}));
+    qkv_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, Q + 2 * KV}));
+    att_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, Q}));
+    gate_up_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, 2 * I}));
+    gate_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, I}));
 
     const int max_in = std::max({FW, D, Q, I});
-    const size_t xh_elems = size_t(std::max(commit_chunk, max_draft_rows)) * size_t(max_in);
-    exl3_xh_.Alloc(xh_elems * sizeof(uint16_t));
+    const size_t xh_bytes =
+        NemoDFlashBufferBytes(sizeof(uint16_t), {std::max(commit_chunk, max_draft_rows), max_in});
+    exl3_xh_.Alloc(xh_bytes);
 
     // Zero full-vocab logit buffer in fast fused Q4 Screen+TopK mode!
     if (exact_ || head_mode_ == DFlashHeadMode::kQ8Readout) {
-      logits_.Alloc(size_t(B) * size_t(geom_.vocab) * sizeof(float));
+      logits_.Alloc(NemoDFlashBufferBytes(sizeof(float), {B, geom_.vocab}));
     }
-    topk_tmp_ids_.Alloc(size_t(max_draft_rows) * size_t(kMaxTopKChunks) * size_t(kDFlashMaxTopK) * sizeof(int));
-    topk_tmp_vals_.Alloc(size_t(max_draft_rows) * size_t(kMaxTopKChunks) * size_t(kDFlashMaxTopK) * sizeof(float));
-    cand_ids_.Alloc(size_t(max_draft_rows) * size_t(kDFlashMaxTopK) * sizeof(int));
-    unary_.Alloc(size_t(max_draft_rows) * size_t(kDFlashMaxTopK) * sizeof(float));
-    hproj_.Alloc(size_t(max_draft_rows) * size_t(geom_.selector_rank) * sizeof(float));
-    sel_linear_out_.Alloc(size_t(kMaxSlots) * sizeof(DraftLinearOut));
+    topk_tmp_ids_.Alloc(NemoDFlashBufferBytes(sizeof(int), {max_draft_rows, kMaxTopKChunks, kDFlashMaxTopK}));
+    topk_tmp_vals_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, kMaxTopKChunks, kDFlashMaxTopK}));
+    cand_ids_.Alloc(NemoDFlashBufferBytes(sizeof(int), {max_draft_rows, kDFlashMaxTopK}));
+    unary_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, kDFlashMaxTopK}));
+    hproj_.Alloc(NemoDFlashBufferBytes(sizeof(float), {max_draft_rows, geom_.selector_rank}));
+    sel_linear_out_.Alloc(NemoDFlashBufferBytes(sizeof(DraftLinearOut), {kMaxSlots}));
     sel_tree_out_.Alloc(sizeof(dflash::TreeWindow<dflash::kBlockRows, dflash::kBlockRows - 1>));
     step_args_.Alloc(sizeof(SingleStepArgs));
-    batch_descs_.Alloc(size_t(kMaxSlots) * sizeof(BatchSlotDesc));
-    gather_idx_.Alloc(size_t(B) * sizeof(int));
+    batch_descs_.Alloc(NemoDFlashBufferBytes(sizeof(BatchSlotDesc), {kMaxSlots}));
+    gather_idx_.Alloc(NemoDFlashBufferBytes(sizeof(int), {B}));
 
     ws_.taps_bf16 = taps_bf16_.As<uint16_t>();
     ws_.commit_feats = commit_feats_.As<float>();
@@ -733,7 +745,7 @@ class GpuRuntime {
     ws_.gate_up = gate_up_.As<float>();
     ws_.gate = gate_.As<float>();
     ws_.exl3_xh = exl3_xh_.As<uint16_t>();
-    ws_.exl3_xh_elems = xh_elems;
+    ws_.exl3_xh_elems = xh_bytes / sizeof(uint16_t);
     ws_.logits = logits_.As<float>();
     ws_.topk_tmp_ids = topk_tmp_ids_.As<int>();
     ws_.topk_tmp_vals = topk_tmp_vals_.As<float>();

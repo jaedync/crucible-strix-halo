@@ -2128,7 +2128,7 @@ void LaunchLinear(const GpuLinearRef& lin, const float* x, int rows, float* out,
   }
 
   // Row-major BF16 (exact GEMV or small projections like sel_hidden_proj).
-  const uint16_t* bw = reinterpret_cast<const uint16_t*>(lin.data);
+  const uint16_t* bw = RowMajorBf16(lin);
   if (!force_exact && rows >= 4 && (lin.in_dim % 16) == 0 && (lin.out_dim % 16) == 0) {
     const int gx = lin.out_dim / 16;
     if (rows > 32) {

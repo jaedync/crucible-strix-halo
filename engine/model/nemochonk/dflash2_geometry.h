@@ -18,6 +18,7 @@
 #include "../../exl3/safetensors.h"
 #include "../../runtime/dflash_tree.h"
 #include "ablation.h"
+#include "loader.h"
 #include "schema.h"
 
 #include <algorithm>
@@ -25,7 +26,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -47,6 +47,27 @@ inline constexpr int kDFlashMaxTopK = 32;
 inline constexpr int kDFlashMaxSelectorRank = 256;
 inline constexpr int kDFlashDefaultGlobalWindow = 4096;
 inline constexpr int kDFlashMaxGlobalWindow = 32768;
+// The verified drafters use at most 24 heads and a 12288 wide MLP. These limits keep every size product in range.
+inline constexpr int kDFlashMaxHeads = 128;
+inline constexpr int kDFlashMaxIntermediate = 32768;
+
+// Byte sizes saturate instead of wrapping: a size that is too large must never pass an admission check as a small one.
+constexpr uint64_t NemoDFlashSatMul(uint64_t a, uint64_t b) noexcept {
+  uint64_t out = 0;
+  return __builtin_mul_overflow(a, b, &out) ? std::numeric_limits<uint64_t>::max() : out;
+}
+constexpr uint64_t NemoDFlashSatAdd(uint64_t a, uint64_t b) noexcept {
+  uint64_t out = 0;
+  return __builtin_add_overflow(a, b, &out) ? std::numeric_limits<uint64_t>::max() : out;
+}
+
+// The BF16 GEMV loads eight input values at a time with no scalar tail, so any other width would read past the end
+// of the activation row.
+inline void RequireNemoDFlashGemvWidth(int in_dim) {
+  if (in_dim <= 0 || (in_dim % 8) != 0) {
+    throw std::invalid_argument("nemochonk dflash2: BF16 input width must be a multiple of 8");
+  }
+}
 
 enum class NemoDFlashTapMode {
   kReadout = 0,       // target_layer_ids index kPattern sublayers [0..71] or 72 (final readout)
@@ -133,11 +154,17 @@ struct NemoDFlashGeometry {
     return -1;
   }
 
+  // Returns UINT64_MAX for a geometry whose ring size is negative or does not fit.
   constexpr uint64_t RingKvBytesPerSlot() const noexcept {
+    constexpr uint64_t kTooLarge = std::numeric_limits<uint64_t>::max();
+    if (layers < 0 || layers > kDFlashMaxLayers || kv_heads < 0 || head_dim < 0) return kTooLarge;
     uint64_t total_rows = 0;
-    for (int l = 0; l < layers; ++l) total_rows += uint64_t(LayerWindow(l));
+    for (int l = 0; l < layers; ++l) {
+      if (LayerWindow(l) < 0) return kTooLarge;
+      total_rows += uint64_t(LayerWindow(l));
+    }
     // K + V in BF16 (2 bytes each)
-    return total_rows * 2ULL * uint64_t(KvDim()) * 2ULL;
+    return NemoDFlashSatMul(total_rows, NemoDFlashSatMul(4ULL, uint64_t(kv_heads) * uint64_t(head_dim)));
   }
 
   constexpr bool ResolveTapSublayers() noexcept {
@@ -160,18 +187,22 @@ struct NemoDFlashGeometry {
   }
 
   constexpr bool IsValid(bool allow_synthetic_target = false) const noexcept {
-    if (hidden <= 0 || layers <= 0 || layers > kDFlashMaxLayers) return false;
+    if (hidden <= 0 || hidden > kWidth || layers <= 0 || layers > kDFlashMaxLayers) return false;
     if (q_heads <= 0 || kv_heads <= 0 || head_dim <= 0 || intermediate <= 0) return false;
+    if (q_heads > kDFlashMaxHeads || kv_heads > kDFlashMaxHeads || intermediate > kDFlashMaxIntermediate) return false;
+    // The BF16 kernels load each input row as float4 pairs (GEMV) or 16 wide tiles (WMMA), with no scalar tail.
+    if ((hidden % 16) != 0 || (intermediate % 16) != 0) return false;
     if (head_dim < 32 || head_dim > 128 || (head_dim % 32) != 0 || (q_heads % kv_heads) != 0) return false;
-    if (vocab <= 0 || block_size < 2 || block_size > kDFlashMaxBlock) return false;
+    if (vocab <= 0 || vocab > kVocab || block_size < 2 || block_size > kDFlashMaxBlock) return false;
     if (conv_taps < 1 || conv_taps > block_size) return false;
     if (conv_group_size <= 0 || (hidden % conv_group_size) != 0) return false;
     if (selector_rank <= 0 || selector_rank > kDFlashMaxSelectorRank || selector_top_k <= 0 ||
         selector_top_k > kDFlashMaxTopK)
       return false;
     if (selector_top_k > vocab || mask_token_id < 0 || mask_token_id >= vocab) return false;
-    if (sliding_window < block_size) return false;
-    if (global_window < block_size) return false;
+    const int max_window = max_context < kDFlashMaxGlobalWindow ? max_context : kDFlashMaxGlobalWindow;
+    if (sliding_window < block_size || sliding_window > max_window) return false;
+    if (global_window < block_size || global_window > max_window) return false;
     for (int l = layers; l < kDFlashMaxLayers; ++l) {
       if (layer_is_full[size_t(l)] || layer_no_rope[size_t(l)]) return false;
     }
@@ -271,6 +302,8 @@ inline constexpr NemoDFlashGeometry kNemoDFlashBlockReadout = {
 
 static_assert(kNemoDFlashTlwu.IsValid());
 static_assert(kNemoDFlashBlockReadout.IsValid());
+// The largest geometry that IsValid accepts needs 16 GiB of rings for each slot, far from the 64-bit limit.
+static_assert(4ULL * kDFlashMaxLayers * kDFlashMaxGlobalWindow * kDFlashMaxHeads * 128 == (16ULL << 30));
 
 // ---- Host + device numeric helpers ----------------------------------------------------------------
 
@@ -491,30 +524,37 @@ inline NemoDFlashGeometry ParseNemoDFlashConfigText(const std::string& text,
       (g.tap_mode == NemoDFlashTapMode::kReadout) ? int(kPattern.size()) : kNemoBlocks;
   require(num_target_layers == expected_target_layers, "num_target_layers does not match tap_mode");
 
+  require(g.block_size >= 2 && g.block_size <= kDFlashMaxBlock, "block_size out of range");
   const int base_global = std::max(g.sliding_window, kDFlashDefaultGlobalWindow);
-  g.global_window = global_window_override > 0
-                        ? std::clamp(global_window_override, g.block_size, kDFlashMaxGlobalWindow)
-                        : std::min(base_global, std::max(g.block_size, g.max_context));
+  const int max_global = std::max(g.block_size, g.max_context);
+  g.global_window = global_window_override > 0 ? std::clamp(global_window_override, g.block_size,
+                                                            std::min(kDFlashMaxGlobalWindow, max_global))
+                                               : std::min(base_global, max_global);
 
   require(g.ResolveTapSublayers(), "failed to resolve target_layer_ids");
   require(g.IsValid(allow_synthetic_target), "geometry failed validation");
   return g;
 }
 
+// Opens one drafter file with the checkpoint rules of File: a regular file, or a symlink to one (Hugging Face
+// snapshots). A FIFO or a device fails here instead of blocking the server.
+inline File OpenNemoDFlashFile(const std::string& path) {
+  try {
+    return File(path);
+  } catch (const std::runtime_error& e) {
+    throw std::runtime_error("nemochonk dflash2: cannot open " + path + ": " + e.what());
+  }
+}
+
 inline NemoDFlashGeometry ParseNemoDFlashConfigJson(const std::string& path, bool allow_synthetic_target = false,
                                                     int global_window_override = 0) {
-  constexpr size_t kMaxConfigBytes = 1ULL << 20;
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("nemochonk dflash2: cannot open " + path);
-  std::string text;
-  char buf[4096];
-  while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
-    const size_t got = static_cast<size_t>(f.gcount());
-    if (text.size() + got > kMaxConfigBytes) {
-      throw std::runtime_error("nemochonk dflash2: config.json exceeds 1 MiB limit: " + path);
-    }
-    text.append(buf, got);
+  constexpr uint64_t kMaxConfigBytes = 1ULL << 20;
+  const File f = OpenNemoDFlashFile(path);
+  if (f.size > kMaxConfigBytes) {
+    throw std::runtime_error("nemochonk dflash2: config.json exceeds 1 MiB limit: " + path);
   }
+  std::string text(size_t(f.size), '\0');
+  f.Read(0, text.data(), text.size());
   return ParseNemoDFlashConfigText(text, path, allow_synthetic_target, global_window_override);
 }
 
