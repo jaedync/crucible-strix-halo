@@ -9,7 +9,7 @@ All shapes, equations, tensor inventories, and byte counts come from primary ups
 
 ## 1. Architecture Summary
 
-`DeepseekV41ForCausalLM` (`model_type: "deepseek_v41"`, text `model_type: "deepseek_v41_text"`, vision `model_type: "deepseek_v41_vision"`) combines six components that differ from Crucible's four existing model families:
+`DeepseekV41ForCausalLM` (`model_type: "deepseek_v41"`, text `model_type: "deepseek_v41_text"`, vision `model_type: "deepseek_v41_vision"`) combines six components:
 
 1. **Shifted 4-stream Hyper-Connections (`hc_mult = 4`):**
    - Token embeddings expand to 4 identical residual copies `[B, L, 4, 5120]`.
@@ -190,8 +190,8 @@ The `tests/test_format_seam.py` allowlist stays unchanged.
   - `rust/crucible-chat/src/deepseekv41.rs` and `rust/crucible-chat/src/deepseekv41/dsml/`: renders DeepSeek-V4.1 control tokens (`<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`) and numeric reasoning effort (`1..100`). It also parses spaced DSML tool calls (`<｜DSML｜ calls>`, `<｜DSML｜ invoke>`, `<｜DSML｜ parameter>`) with safe control-token boundary tokenization (`allow_special: false`).
   - Recommended default sampling: `temperature = 1.0`, `top_p = 1.0`.
   - `engine/model/deepseekv41/native_kv.h`, `stream_loader.h`, `gpu_weights.h`, `gpu_state.h`, `gpu_kernels.h`, `gpu_model.h`, and `dspark.h`: implements native FP4/FP8 KV storage and bounded 64 MiB streaming shard loads. The 40-layer `gfx1151` orchestrator uses grid-strided MoE launches (`gridDim.y <= 65535`), fused `K in {1, 1.5, 2, 2.5, 3}` and asymmetric `(K_gu, K_dn)` MoE GEMV, grouped WMMA prefill, and DSpark speculative rollback.
-- **Bundled 5-plugin packaging and container build:**
-  - `tools/release_engine.py`, `tools/crucible_cli/bundle.py`, `install.sh`, `tools/build_release_plugins.sh`, `Makefile`, and `Dockerfile` build, verify, and ship `libcrucible_deepseekv41.so` alongside `crucible` and the other four plugins (`libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_qwen4.so`).
+- **Bundled 8-plugin packaging and container build:**
+  - `tools/release_engine.py`, `tools/crucible_cli/bundle.py`, `install.sh`, `tools/build_release_plugins.sh`, `Makefile`, and `Dockerfile` build, verify, and ship `libcrucible_deepseekv41.so` alongside `crucible` and the other seven plugins (`libcrucible_flashnext.so`, `libcrucible_glm5next.so`, `libcrucible_hy4flash.so`, `libcrucible_inkling2.so`, `libcrucible_muse_glimmer.so`, `libcrucible_nemochonk.so`, `libcrucible_qwen4.so`).
   - Build `libcrucible_deepseekv41.so` locally with CMake and Ninja:
 
 ```sh

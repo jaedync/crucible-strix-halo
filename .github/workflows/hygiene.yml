@@ -30,6 +30,8 @@ jobs:
         run: python3 -I tools/ci/hygiene_scan.py --check-ancestry
       - name: Markdown link and image target check
         run: python3 -I tools/ci/check_links.py
+      - name: Documentation guide check (anchors, reachability, family coverage, references, prose)
+        run: python3 -I tools/ci/check_docs_guide.py
       - name: Python syntax and repository import closure check
         run: python3 -I tools/ci/check_imports.py
       - name: Vendored upstream pins and Apache-2.0 LICENSE check
