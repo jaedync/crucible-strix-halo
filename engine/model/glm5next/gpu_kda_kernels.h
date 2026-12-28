@@ -1108,55 +1108,6 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillKernel(
   }
 }
 
-// BF16-backed single-step KDA decode recurrence (halves KDA state footprint to 68 MiB/slot; SCRATCH=0).
-// Keeps LDS tiny (3 KiB) so 8 WGs/CU (32 waves/CU) hide DRAM latency while RDNA3.5 L1 caches S between passes.
-// Grid: n_heads blocks, Block: 128 threads.
-__global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
-    const float* __restrict__ q_hxd, const float* __restrict__ k_hxd,
-    const float* __restrict__ v_hxd, const float* __restrict__ log_decay_hxd,
-    const float* __restrict__ beta_h, int n_heads, int head_dim, float scale,
-    uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_hxd) {
-  const int h = static_cast<int>(blockIdx.x);
-  if (h >= n_heads || head_dim <= 0 || head_dim > kKdaMaxHeadDim) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
-  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
-
-  __shared__ float s_q[kKdaMaxHeadDim];
-  __shared__ float s_k[kKdaMaxHeadDim];
-  __shared__ float s_decay[kKdaMaxHeadDim];
-
-  for (int i = tid; i < head_dim; i += 128) {
-    s_q[i] = q_hxd[h_off + i];
-    s_k[i] = k_hxd[h_off + i];
-    s_decay[i] = expf(log_decay_hxd[h_off + i]);
-  }
-  __syncthreads();
-
-  const float beta = beta_h[h];
-  uint16_t* S = state_bf16_hxdxd + s_off;
-
-  for (int j = tid; j < head_dim; j += 128) {
-    float v_pred = 0.0f;
-    for (int i = 0; i < head_dim; ++i) {
-      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
-      v_pred = fmaf(s_k[i], decayed, v_pred);
-    }
-    const float delta = beta * (v_hxd[h_off + j] - v_pred);
-    float out_acc = 0.0f;
-    for (int i = 0; i < head_dim; ++i) {
-      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
-      const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
-      S[pos] = upd_b;
-      out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
-    }
-    out_hxd[h_off + j] = scale * out_acc;
-  }
-}
-
 // BF16-backed multi-token KDA prefill recurrence (SCRATCH=0).
 // When head_dim <= 128, keeps the entire [head_dim, head_dim] BF16 state resident in 32 KiB LDS across ALL T tokens
 // (1 DRAM read at t=0 + 1 DRAM write at t=T-1 instead of 3*T DRAM passes!).
