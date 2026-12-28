@@ -2,6 +2,7 @@
 use crate::api::text_content;
 use crate::dict;
 use crate::error::ApiError;
+use crucible_chat::pyjson::LoadBudget;
 use crucible_chat::{Dict, Value};
 use std::collections::HashSet;
 
@@ -52,11 +53,17 @@ pub fn validate_choice(value: &Value, tools: &[Value]) -> Result<Value, ApiError
     Err(ApiError::param("tool_choice must be auto, none, required, or one advertised function.", "tool_choice"))
 }
 
-fn history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
-    checked_history_calls(value).map_err(|e| e.with_code("invalid_tool_call_history"))
+fn history_calls(value: &Value, budget: &mut LoadBudget) -> Result<Vec<Value>, ApiError> {
+    checked_history_calls(value, budget).map_err(|e| {
+        if e.code.as_deref() == Some("json_node_limit") {
+            e
+        } else {
+            e.with_code("invalid_tool_call_history")
+        }
+    })
 }
 
-fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
+fn checked_history_calls(value: &Value, budget: &mut LoadBudget) -> Result<Vec<Value>, ApiError> {
     let Value::List(calls) = value else {
         return Err(ApiError::param("Assistant tool_calls must be a list of at most 128 calls.", "messages"));
     };
@@ -92,7 +99,8 @@ fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
         }
         let id = crate::validation::json_value(call.get("id").unwrap(), "messages")?;
         let name = function_name(function.get("name"), "messages")?;
-        let arguments = crate::validation::history_arguments(function.get("arguments").unwrap(), "messages")?;
+        let arguments =
+            crate::validation::history_arguments_with_budget(function.get("arguments").unwrap(), "messages", budget)?;
         result.push(Value::Dict(dict! {"id" => id, "type" => "function",
         "function" => Value::Dict(dict! {"name" => name, "arguments" => arguments})}));
     }
@@ -162,6 +170,17 @@ pub fn normalize_message(
     index: usize,
     vision: Option<&Value>,
     images: &mut Vec<crate::vision::VisionImage>,
+) -> Result<Value, ApiError> {
+    let mut arg_budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
+    normalize_message_with_budget(item, index, vision, images, &mut arg_budget)
+}
+
+fn normalize_message_with_budget(
+    item: &Value,
+    index: usize,
+    vision: Option<&Value>,
+    images: &mut Vec<crate::vision::VisionImage>,
+    arg_budget: &mut LoadBudget,
 ) -> Result<Value, ApiError> {
     let place = format!("messages[{index}]");
     let Value::Dict(item) = item else {
@@ -238,7 +257,7 @@ pub fn normalize_message(
     let reasoning = texts.first().cloned().unwrap_or_default();
     let calls = match item.get("tool_calls") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(history_calls(v)?),
+        Some(v) => Some(history_calls(v, arg_budget)?),
     };
     let empty = match item.get("content") {
         None | Some(Value::Null) => role == "assistant" || role == "tool",
@@ -315,10 +334,11 @@ pub fn chat_messages(
     let mut seen: HashSet<String> = HashSet::new();
     let order_images =
         vision.is_some_and(|v| crate::vision::VisionSettings::from_value(v).is_ok_and(|s| s.reorder_tool_results));
+    let mut arg_budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
     let mut replies = Vec::new();
     for pos in 0..items.len() {
         let index = replies.pop().unwrap_or(pos);
-        let message = normalize_message(&items[index], index, vision, images)?;
+        let message = normalize_message_with_budget(&items[index], index, vision, images, &mut arg_budget)?;
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "tool" {
             let call_id = message.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();

@@ -888,9 +888,30 @@ pub struct ResponsesSink {
     started: bool,
 }
 
+/// Only these fields of the original Responses request are echoed by `ResponsesSink`; omitting `input` avoids
+/// retaining large prompt histories and base64 vision payloads during generation.
+const RESPONSE_ECHO_FIELDS: [&str; 8] = [
+    "instructions",
+    "max_output_tokens",
+    "metadata",
+    "reasoning",
+    "reasoning_effort",
+    "text",
+    "tool_choice",
+    "tools",
+];
+
 impl ResponsesSink {
     pub fn new(request: &Request, body: &Value, sequence: Arc<AtomicI64>) -> ResponsesSink {
-        let mut body = body.as_dict().cloned().unwrap_or_default();
+        let mut body = body
+            .as_dict()
+            .map(|d| {
+                RESPONSE_ECHO_FIELDS
+                    .iter()
+                    .filter_map(|&k| d.get(k).map(|v| (k.to_string(), v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
         let aliases = prepare_tools(&mut body, request);
         ResponsesSink {
             request: request.clone(),
