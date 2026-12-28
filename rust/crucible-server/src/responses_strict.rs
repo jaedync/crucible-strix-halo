@@ -9,15 +9,33 @@
 //! On an engine with no structured output the template renders only the strict flags that the client sent
 //! (prompt_request), so the prompt there stays the prompt before this default.
 use crate::request::Request;
+use crate::responses_api::MAX_TOOLS;
 use crate::structured::{call_format, grammar_limits::GrammarBudget, grammar_work_budget};
-use crate::tool_requests::validate_tools;
-use crucible_chat::tools::schema::WorkBudget;
+use crate::tool_requests::function_name;
+use crucible_chat::tools::schema::{
+    check_schema, json_value, WorkBudget, MAX_GRAMMAR_SCHEMA_NODES, MAX_SCHEMA_BYTES, MAX_SCHEMA_NODES,
+};
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::collections::BTreeSet;
 
 /// The (GrammarBudget, WorkBudget) pair of the grammar limits.
 type Budget = (GrammarBudget, WorkBudget);
+
+/// Minimum WorkBudget footprint of an empty object schema `{}`.
+const MIN_SCHEMA_NODES: usize = 1;
+const MIN_SCHEMA_BYTES: usize = 2;
+const MIN_INSPECT_WORK: i64 = 1;
+const MIN_VALIDATE_WORK: i64 = 5;
+
+fn can_fit_minimal(budget: &WorkBudget, max_nodes: usize, min_work: i64) -> bool {
+    let (remaining, nodes, bytes, _) = budget.counters();
+    remaining >= min_work && nodes + MIN_SCHEMA_NODES <= max_nodes && bytes + MIN_SCHEMA_BYTES <= MAX_SCHEMA_BYTES
+}
+
+fn is_named_choice(choice: Option<&Value>) -> bool {
+    choice.and_then(|c| c.get("function")).and_then(|f| f.get("name")).is_some_and(|n| !n.is_null())
+}
 
 /// {"type": "object", "properties": {}}: the parameters of a function with none.
 fn empty_parameters() -> Value {
@@ -50,30 +68,97 @@ fn counted(function: &Dict, choice: Option<&Value>) -> bool {
     }
 }
 
+/// Validate and normalize one function tool with `strict = true` against the shared request-wide WorkBudget.
+fn validate_strict_tool(function: &Dict, parameters: &Value, work: &mut WorkBudget) -> Option<Value> {
+    if !function.keys().all(|k| ["name", "description", "parameters", "strict"].contains(&k.as_str())) {
+        return None;
+    }
+    function_name(function.get("name"), "tools").ok()?;
+    if function.get("description").is_some_and(|d| !matches!(d, Value::Str(_) | Value::Null)) {
+        return None;
+    }
+    let object = matches!(parameters, Value::Dict(p) if p.get("type").is_none_or(|t| t.as_str() == Some("object")));
+    if !object {
+        return None;
+    }
+    match parameters.get("properties") {
+        None => {}
+        Some(Value::Dict(props)) => {
+            for (key, schema) in props {
+                let bad_key = key.is_empty() || key.chars().count() > 256 || key.chars().any(|c| "<>\r\n".contains(c));
+                if bad_key || !matches!(schema, Value::Dict(_) | Value::Bool(_)) {
+                    return None;
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    // Clone clears pointer-keyed caches while keeping counters; always sync back so rejected tools spend budget too.
+    let mut trial = work.clone();
+    let result = (|| -> Option<Value> {
+        trial.inspect(parameters).ok()?;
+        let mut f = Dict::with_capacity(function.len() + 2);
+        let mut had_params = false;
+        for (k, v) in function {
+            if (k == "strict" || k == "description") && v.is_null() {
+                continue;
+            }
+            if k == "parameters" {
+                f.insert(k.clone(), parameters.clone());
+                had_params = true;
+            } else if k == "strict" {
+                f.insert(k.clone(), Value::Bool(true));
+            } else {
+                f.insert(k.clone(), v.clone());
+            }
+        }
+        if !had_params {
+            f.insert("parameters".into(), parameters.clone());
+        }
+        if !f.contains_key("strict") {
+            f.insert("strict".into(), Value::Bool(true));
+        }
+        let tool = Value::Dict(crate::dict! {"type" => "function", "function" => Value::Dict(f)});
+        json_value(&tool, false, 0).ok()?;
+        let root = tool.get("function").and_then(|f| f.get("parameters"))?;
+        check_schema(root, root, 0, &mut trial).ok()?;
+        Some(tool)
+    })();
+    *work = trial.clone();
+    result
+}
+
 /// responses_strict.fits: the budgets after one tool with strict true, or None when strict checks refuse it. The
 /// Python code catches ApiError and SchemaLimitError here: a refusal is the fallback, not an error of the request.
-fn fits(function: &Dict, budget: &Budget, choice: Option<&Value>, call_form: Option<&str>) -> Option<Budget> {
+fn fits(
+    function: &Dict,
+    budget: &Budget,
+    work: &mut WorkBudget,
+    choice: Option<&Value>,
+    call_form: Option<&str>,
+) -> Option<Budget> {
+    let default_params;
+    let parameters = match function.get("parameters").filter(|p| !p.is_null()) {
+        Some(p) => p,
+        None => {
+            default_params = empty_parameters();
+            &default_params
+        }
+    };
     let (grammar, nodes) = budget;
-    let mut strict = function.clone();
-    strict.insert("strict".into(), Value::Bool(true));
-    let tools =
-        validate_tools(&Value::List(vec![Value::Dict(crate::dict! {"type" => "function", "function" => strict})]))
-            .ok()?;
-    let tool = tools.into_iter().next()?;
+    let mut trial_grammar = grammar.clone();
+    let mut trial_nodes = nodes.clone();
+    if counted(function, choice) {
+        trial_nodes.inspect(parameters).ok()?;
+        trial_grammar.check(parameters, "tools").ok()?;
+    }
+    let tool = validate_strict_tool(function, parameters, work)?;
     match call_form {
         Some("deepseekv41") => crate::structured::deepseekv41::call_format(&tool, true).ok()?,
         Some("hy4") => crate::structured::hy4::call_format(&tool, true).ok()?,
         Some("nemochonk") => crate::structured::nemochonk::call_format(&tool, true).ok()?,
         _ => call_format(&tool, true).ok()?,
     };
-    let mut trial_grammar = grammar.clone();
-    let mut trial_nodes = nodes.clone();
-    if counted(function, choice) {
-        let parameters = tool.get("function").and_then(|f| f.get("parameters")).cloned();
-        let parameters = parameters.unwrap_or_else(|| Value::Dict(Dict::new()));
-        trial_nodes.inspect(&parameters).ok()?;
-        trial_grammar.check(&parameters, "tools").ok()?;
-    }
     Some((trial_grammar, trial_nodes))
 }
 
@@ -117,19 +202,47 @@ fn apply_default(
     choice: Option<&Value>,
     structured: bool,
     call_form: Option<&str>,
-) {
+) -> usize {
+    let named = is_named_choice(choice);
     let mut budget = if structured { strict_budget(tools, unset, answer, choice) } else { None };
+    if !named
+        && budget.as_ref().is_some_and(|(_, nodes)| !can_fit_minimal(nodes, MAX_GRAMMAR_SCHEMA_NODES, MIN_INSPECT_WORK))
+    {
+        budget = None;
+    }
+    let mut work = WorkBudget::new();
+    let mut probes = 0usize;
     for &i in unset {
         // tools[i]["function"]: chat_tools makes every tool a dict with a function dict.
         let Some(Value::Dict(function)) = function_mut(&mut tools[i]) else {
             continue;
         };
-        let after = budget.as_ref().and_then(|b| fits(function, b, choice, call_form));
+        if budget.is_some() && !can_fit_minimal(&work, MAX_SCHEMA_NODES, MIN_VALIDATE_WORK) {
+            budget = None;
+        }
+        let after = match budget.as_ref() {
+            Some(b)
+                if counted(function, choice)
+                    && !can_fit_minimal(&b.1, MAX_GRAMMAR_SCHEMA_NODES, MIN_INSPECT_WORK) =>
+            {
+                None
+            }
+            Some(b) => {
+                probes += 1;
+                fits(function, b, &mut work, choice, call_form)
+            }
+            None => None,
+        };
         function.insert("strict".into(), Value::Bool(after.is_some()));
-        if after.is_some() {
-            budget = after;
+        if let Some(next) = after {
+            budget = if !named && !can_fit_minimal(&next.1, MAX_GRAMMAR_SCHEMA_NODES, MIN_INSPECT_WORK) {
+                None
+            } else {
+                Some(next)
+            };
         }
     }
+    probes
 }
 
 /// tool["function"] of a chat tool, mutable.
@@ -148,10 +261,13 @@ pub fn strict_default(chat: &mut Value, structured: bool, call_form: Option<&str
     };
     let answer = chat.get("response_format").cloned();
     let choice = chat.get("tool_choice").cloned();
+    if choice.as_ref().and_then(Value::as_str) == Some("none") {
+        return;
+    }
     let Some(Value::List(tools)) = chat.get_mut("tools") else {
         return;
     };
-    if tools.is_empty() {
+    if tools.is_empty() || tools.len() > MAX_TOOLS {
         return;
     }
     let unset: BTreeSet<usize> = tools
@@ -160,6 +276,9 @@ pub fn strict_default(chat: &mut Value, structured: bool, call_form: Option<&str
         .filter(|(_, tool)| tool.get("function").and_then(Value::as_dict).is_some_and(|f| !f.contains_key("strict")))
         .map(|(i, _)| i)
         .collect();
+    if unset.is_empty() {
+        return;
+    }
     apply_default(tools, &unset, answer.as_ref(), choice.as_ref(), structured, call_form);
 }
 
@@ -399,5 +518,99 @@ mod tests {
         let schema =
             answer_schema(Some(&json(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}"#)));
         assert_eq!(schema.map(|s| dumps_ascii(&s)), Some(r#"{"type": "object"}"#.to_string()));
+    }
+
+    #[test]
+    fn strict_default_short_circuits_past_max_tools_and_on_tool_choice_none() {
+        // > 128 tools: returns early without probing or mutating strict flags.
+        let many: Vec<String> = (0..129)
+            .map(|i| format!(r#"{{"type":"function","function":{{"name":"f{i}","parameters":{{"type":"object"}}}}}}"#))
+            .collect();
+        let mut body = chat(&many);
+        strict_default(&mut body, true, None);
+        assert!(strict_flags(&body).iter().all(|f| f == "-"));
+
+        // tool_choice == "none": returns early without running per-tool validation or setting strict on unset tools.
+        let sum_strict =
+            r#"{"type":"function","function":{"name":"sum","strict":true,"parameters":{"type":"object"}}}"#;
+        let mut body = json(&format!(
+            r#"{{"messages":[{{"role":"user","content":"hi"}}],"tool_choice":"none","tools":[{ADD},{sum_strict}]}}"#
+        ));
+        strict_default(&mut body, true, None);
+        assert_eq!(strict_flags(&body), ["-", "true"]);
+        // Downstream chat validation still succeeds with no grammar constraint.
+        let options = crate::api::ValidateOptions::new("test");
+        let req = crate::api::validate_request(&body, "chat", &options).unwrap();
+        assert!(req.constraint.is_none());
+    }
+
+    #[test]
+    fn strict_default_shares_work_budget_and_stops_when_budget_exhausted() {
+        // Under a named tool_choice, other tools are uncounted by GrammarBudget/grammar_nodes, so only a shared
+        // request-wide WorkBudget caps total validation nodes across all fits() calls.
+        let per_tool_examples = vec!["{}"; 3000].join(",");
+        let mut tools = vec![
+            r#"{"type":"function","function":{"name":"target","parameters":{"type":"object"}}}"#.to_string(),
+        ];
+        for i in 0..8 {
+            tools.push(format!(
+                r#"{{"type":"function","function":{{"name":"u{i}","parameters":{{"type":"object","examples":[{per_tool_examples}]}}}}}}"#
+            ));
+        }
+        let mut body = json(&format!(
+            r#"{{"messages":[],"tool_choice":{{"type":"function","function":{{"name":"target"}}}},"tools":[{}]}}"#,
+            tools.join(",")
+        ));
+        strict_default(&mut body, true, None);
+        let flags = strict_flags(&body);
+        assert_eq!(flags[0], "true");
+        // 8 tools * ~3000 nodes = ~24,000 nodes > MAX_SCHEMA_NODES (16,384), so later tools must stop fitting.
+        assert!(flags.iter().any(|f| f == "false"), "shared WorkBudget must stop later tools: {flags:?}");
+
+        // When the grammar node budget is completely full (4,096 nodes), remaining unset tools stop probing cleanly.
+        // {"type":"object","examples":[...]} has 5 + N nodes; N = MAX_GRAMMAR_SCHEMA_NODES - 6 leaves 1 node for `{}`.
+        let fill_count = MAX_GRAMMAR_SCHEMA_NODES - 6;
+        let fill_examples = vec!["{}"; fill_count].join(",");
+        let mut fill_tools = vec![
+            json(&format!(
+                r#"{{"type":"function","function":{{"name":"explicit","strict":true,"parameters":{{"type":"object","examples":[{fill_examples}]}}}}}}"#
+            )),
+            json(r#"{"type":"function","function":{"name":"exact_fit","parameters":{}}}"#),
+        ];
+        for i in 0..20 {
+            fill_tools.push(json(&format!(
+                r#"{{"type":"function","function":{{"name":"extra{i}","parameters":{{}}}}}}"#
+            )));
+        }
+        let unset: BTreeSet<usize> = (1..fill_tools.len()).collect();
+        let probes = apply_default(&mut fill_tools, &unset, None, None, true, None);
+        assert_eq!(probes, 1, "probing must stop once grammar budget cannot hold even {{}}");
+        assert!(matches!(fill_tools[1].get("function").and_then(|f| f.get("strict")), Some(Value::Bool(true))));
+        for tool in &fill_tools[2..] {
+            assert!(matches!(tool.get("function").and_then(|f| f.get("strict")), Some(Value::Bool(false))));
+        }
+
+        // When explicit strict tools already consume all 4,096 grammar nodes, zero unset tools are probed.
+        let full_examples = vec!["{}"; MAX_GRAMMAR_SCHEMA_NODES - 5].join(",");
+        let mut already_full = vec![
+            json(&format!(
+                r#"{{"type":"function","function":{{"name":"explicit","strict":true,"parameters":{{"type":"object","examples":[{full_examples}]}}}}}}"#
+            )),
+            json(r#"{"type":"function","function":{"name":"never_probed","parameters":{}}}"#),
+        ];
+        let unset_full: BTreeSet<usize> = [1].into_iter().collect();
+        assert_eq!(apply_default(&mut already_full, &unset_full, None, None, true, None), 0);
+        assert!(matches!(already_full[1].get("function").and_then(|f| f.get("strict")), Some(Value::Bool(false))));
+
+        // An oversized tool rejected cheaply by trial_nodes must not block a later small valid tool.
+        let oversized = vec!["{}"; MAX_GRAMMAR_SCHEMA_NODES].join(",");
+        let mut mixed = chat(&[
+            format!(
+                r#"{{"type":"function","function":{{"name":"huge","parameters":{{"type":"object","examples":[{oversized}]}}}}}}"#
+            ),
+            ADD.to_string(),
+        ]);
+        strict_default(&mut mixed, true, None);
+        assert_eq!(strict_flags(&mixed), ["false", "true"]);
     }
 }

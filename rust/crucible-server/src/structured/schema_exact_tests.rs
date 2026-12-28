@@ -324,3 +324,42 @@ fn a_python_type_error_is_a_crash() {
     let error = check_exact(&schema, "response_format", false).unwrap_err();
     assert_eq!((error.status, error.param), (500, None));
 }
+
+#[test]
+fn finite_enum_shares_one_work_budget_and_rejects_exhaustion_with_400() {
+    // Each enum item is an array of 20 integers matched against an items schema (~120 work steps per item).
+    // With 1,000 items, per-item fresh WorkBudget (65,536 each) passes, while one shared WorkBudget exhausts cleanly.
+    let item = format!("[{}]", ["1"; 20].join(","));
+    let values = vec![item.as_str(); 1000].join(",");
+    let schema = v(&format!(
+        r#"{{"type": "array", "items": {{"type": "integer", "minimum": 0}}, "enum": [{values}]}}"#
+    ));
+    let error = check_exact(&schema, "response_format", false).expect_err("shared WorkBudget must exhaust");
+    assert_eq!(
+        (error.status, error.code.as_deref(), error.param.as_deref()),
+        (400, Some("constraint_limit"), Some("response_format"))
+    );
+    assert!(error.message.contains("MAX_SCHEMA_WORK"), "{}", error.message);
+
+    // A normal enum well within the shared budget continues to pass.
+    let small_values = [item.as_str(); 10].join(",");
+    let small = v(&format!(
+        r#"{{"type": "array", "items": {{"type": "integer", "minimum": 0}}, "enum": [{small_values}]}}"#
+    ));
+    assert!(check_exact(&small, "response_format", false).is_ok());
+}
+
+#[test]
+fn invalid_prefix_items_returns_400_instead_of_500() {
+    for raw in [
+        r#"{"type": "array", "items": true, "prefixItems": [{"type": [["x"]]}]}"#,
+        r#"{"type": "array", "items": true, "prefixItems": 42}"#,
+        r#"{"type": "array", "items": true, "prefixItems": [{"minItems": -1}]}"#,
+    ] {
+        let schema = v(raw);
+        for build in BOTH {
+            let error = build(&wrap(&schema)).expect_err("invalid prefixItems must fail");
+            assert_eq!(error.status, 400, "{raw}: {}", error.message);
+        }
+    }
+}
