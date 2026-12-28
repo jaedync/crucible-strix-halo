@@ -358,7 +358,7 @@ class Engine {
         << "|rope_forced=" << (rope_.Forced() ? 1 : 0)
         << "|moe_k=" << moe_routing_.top_k
         << "|moe_anorm=" << (moe_routing_.alpha_norm ? 1 : 0)
-        << "|abl_req=" << (abl_request_ ? 1 : 0)
+        << "|abl_req=" << (abl_request_ ? 1 : 0) << "|abl_fp16=" << (abl_fp16_ ? 1 : 0)
         << "|abl_sha=" << abl_sha << "|lora_sha=" << lm_head_lora_.sha256
         << "|vision=" << (vision ? 1 : 0);
     // A long union uses 32-key steps, not the old per-row reduction. Never

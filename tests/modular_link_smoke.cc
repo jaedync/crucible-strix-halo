@@ -73,6 +73,7 @@ int main() {
       reinterpret_cast<uintptr_t>(&crucible::LaunchPrefillPleRing),
       reinterpret_cast<uintptr_t>(&crucible::LaunchAblateWrite),
       reinterpret_cast<uintptr_t>(&crucible::LaunchAblateWriteRank2),
+      reinterpret_cast<uintptr_t>(&crucible::LaunchAblateWriteFp16),
       reinterpret_cast<uintptr_t>(&crucible::LaunchPrefillPack),
       reinterpret_cast<uintptr_t>(&crucible::LaunchHcFragFn),
       reinterpret_cast<uintptr_t>(&crucible::LaunchHcFragUp),

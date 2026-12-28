@@ -72,6 +72,10 @@ inline void ValidateNumericsSwitches() {
       if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
       throw std::invalid_argument("CRUCIBLE_NEMO_REUSE_REPLY needs 0 or 1");
     }
+    if (std::string_view(info.name) == "CRUCIBLE_ABLATE_FP16") {
+      if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
+      throw std::invalid_argument("CRUCIBLE_ABLATE_FP16 needs 0 or 1");
+    }
     if (std::string_view(info.name) == "CRUCIBLE_HEAD_SCREEN") {
       (void)ResolveHeadScreenMode(v, false);
       continue;

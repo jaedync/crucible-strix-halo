@@ -74,8 +74,9 @@ int main() {
   setenv("CRUCIBLE_TEST_INT","9",1);
   Reject([] { NumericsInt(Fixture("CRUCIBLE_TEST_INT"),1,0,1); });
   // Startup check: a bad value of any opt-in switch stops the process before a request, also in option A and for the
-  // switches that a function-local static reads at the first long prompt.
-  const char* opt_in[] = {"CRUCIBLE_PERSISTENT_GDN","CRUCIBLE_PF_EXACT_SPLIT","CRUCIBLE_PF_GDN_EAGER",
+  // switches that a function-local static reads at the first long prompt. CRUCIBLE_ABLATE_FP16 is on by default and has
+  // the same check: a typo must not leave it on.
+  const char* opt_in[] = {"CRUCIBLE_ABLATE_FP16","CRUCIBLE_PERSISTENT_GDN","CRUCIBLE_PF_EXACT_SPLIT","CRUCIBLE_PF_GDN_EAGER",
                           "CRUCIBLE_PF_GDN_MICRO","CRUCIBLE_PF_HC_FUSED","CRUCIBLE_PF_QSA_ROWS"};
   unsetenv("CRUCIBLE_TEST_SWITCH"); unsetenv("CRUCIBLE_TEST_INT");
   ValidateNumericsSwitches();
