@@ -3,7 +3,7 @@
 import numpy as np
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from test_kld_behavior import example_records
+from test_kld_behavior import captured_records, prompt_pins
 from test_kld_manifest import bundle, seal
 from tools.kld_reference import corpus
 from tools.kld_reference.schema import canonical, parse, sha
@@ -53,7 +53,7 @@ def _controls(data, key):
                    hits=0, records=50, calibration_windows=250, windows=500)
     producer = dict(schema=1, implementation='upstream', source_sha256=sha(canonical(data['source'])),
                     corpus_id=data['corpus_id'], precision_pair=['native', 'fp32'], repeatable=True,
-                    independent=True, prefix_parity=True, behavior_solvable=True)
+                    independent=True, prefix_parity=True, behavior_solvable=True, behavior_prompts=prompt_pins())
     noise = [dict(row_id=i, native_top1=0, fp32_top1=0, top1_flip=False, repeatable=True,
                   kl_native_fp32=0., kl_fp32_native=0., max_error=0., route_changes=0) for i in range(1024)]
     return {'controls/producer.json': canonical(producer),
@@ -105,7 +105,7 @@ def replay_pack(tmp_path, monkeypatch, *, pack='2'*64, build='9'*64):
                     reference_sha256=files['full/reference.kld']['sha256'])
     put('controls/baseline.json', canonical(dict(identity, row_ids=list(range(1024)), build_sha256='a'*64,
                                                  scores=scores)))
-    put('results/behavior.json', canonical(example_records('full')))
+    put('results/behavior.json', canonical(captured_records('full')))
     put('results/receipt.json', canonical(dict(identity, build_sha256=data['build_sha256'], scope='full',
                                               rows=1024, passed=True, means=dict.fromkeys(metrics.DIRECTIONS, 0.))))
     signer = Ed25519PrivateKey.generate()

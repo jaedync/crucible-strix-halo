@@ -25,6 +25,8 @@ With the pinned Git history, the generator extracts real parent diffs. Source ar
 The recipes contain stimuli, not model IDs.
 Supply the official encoder to `tools.kld_reference.corpus.write_corpus` to freeze IDs.
 Each sequence includes the complete prefix and eight fixed labels.
+For images, supply the rotary coordinate triples in input order. Include the seven consumed labels.
+The row key covers only visible coordinates, ordered images, spans, mask, render options, tools and visible IDs.
 
 For exclusion, supply an inventory of actual calibration records:
 
@@ -66,7 +68,11 @@ Use canonical UTF-8 JSON with sorted keys, compact separators and one LF per JSO
 A bundle contains only declared files. The case records include patch text and RGB primitives.
 The corpus ID hashes the raw SHA-256 digests of the case file and ID file, in that order.
 The manifest binds the source, reference, controls, baseline and result files.
-The external lock binds the manifest and policy. Thus the policy can name the manifest without a circular hash.
+The external lock binds the manifest, policy and two Ed25519 public keys.
+The producer signs the fault receipt for the specific source, producer, corpus and reference.
+Each applicable negative control needs a distinct mutant digest and the expected failure reason.
+The synthetic CLI controls supply a separate check. They cannot sign a freeze.
+The policy can name the manifest without a circular hash.
 See [the miniature fixture](../../tests/kld_test_pack.py) for an offline example.
 
 ## Offline driver interface
@@ -80,5 +86,8 @@ The driver digest pins the executable. The CPU tests use a [fixture driver](../.
 The driver writes a length-prefixed JSON receipt, one KLDGT001 file per requested sequence and a length-prefixed behavior array.
 Use little-endian unsigned 32-bit byte lengths. Each sequence has eight rows.
 The receipt binds effective flags and the model identity. The shipping arm supplies repeated greedy outputs.
+Each task has a scope-local task ID and two captures, output and repeat.
+Both captures must include text, the locked prompt digest, a token count and a stop reason of stop or eos.
 The diagnostic arm supplies an empty array. The parent requires exact EOF and successful exit.
+A failed driver discards its staged blocks. An interrupt preserves only complete, verified blocks.
 See [the binary reader](../qualification/kld_rows.py) and [capture code](../qualification/kld_capture.py).

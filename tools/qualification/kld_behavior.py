@@ -2,8 +2,7 @@
 
 Task IDs are local to the scope. Full uses tools 0..7, patches 8..15 and
 recall 16..23. Smoke uses the first two tools and first two patches as 0..3.
-Capture must check token counts, stop reasons and prompt identity. This
-module receives decoded strings, not token IDs or stop reasons.
+Validate capture receipts before grading their decoded strings.
 """
 import json
 import random
@@ -267,6 +266,34 @@ def _grade_record(row, task_id, grade, index, limit):
         raise ValueError("nonidentical repeat")
     grade(index, row["output"])
     grade(index, row["repeat"])
+
+
+def validate_prompts(pins):
+    from tools.kld_reference.schema import digest, require
+    require(isinstance(pins, list) and len(pins) == 24 and len(set(map(digest, pins))) == 24,
+            'Missing or duplicate behavior prompt')
+
+
+def validate_captures(records, scope, pins):
+    """Validate both runs of the same locked prompt, including their terminal events."""
+    from tools.kld_reference.schema import keys, require
+    validate_prompts(pins)
+    require(scope in ('full', 'smoke_only'), 'Invalid behavior scope')
+    indices = range(24) if scope == 'full' else (0, 1, 8, 9)
+    require(isinstance(records, list) and len(records) == len(indices), 'Missing behavior capture')
+    decoded = []
+    for task, index in enumerate(indices):
+        item = keys(records[task], ('task_id', 'output', 'repeat'))
+        require(type(item['task_id']) is int and item['task_id'] == task, 'Wrong behavior order')
+        cap = TOKEN_CAPS[index//8]
+        for arm in ('output', 'repeat'):
+            result = keys(item[arm], ('text', 'prompt_sha256', 'token_count', 'stop_reason'))
+            require(result['prompt_sha256'] == pins[index] and result['stop_reason'] in ('stop', 'eos')
+                    and type(result['token_count']) is int and 0 < result['token_count'] <= cap
+                    and type(result['text']) is str and result['text'], f'Incomplete behavior task {task}')
+        require(item['output'] == item['repeat'], f'Behavior repeat differs for task {task}')
+        decoded.append(dict(task_id=task, output=item['output']['text'], repeat=item['repeat']['text']))
+    return decoded
 
 
 def grade_suite(records, scope):

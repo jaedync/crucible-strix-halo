@@ -7,12 +7,13 @@ import numpy as np
 from tools.kld_reference import evidence, exclude
 from tools.kld_reference.schema import canonical, digest, keys, require, sha
 from . import kld_inputs as inputs, kld_metrics as metrics, kld_policy as policy, kld_rows as rows
-from .kld_behavior import grade_suite
+from .kld_behavior import grade_suite, validate_captures, validate_prompts
 
 
 def _controls(bundle):
     data, entry = bundle.manifest, bundle.entry
     body = bundle.document('controls/producer.json')
+    validate_prompts(body.pop('behavior_prompts', None))
     expected = dict(schema=1, implementation='upstream', source_sha256=sha(canonical(data['source'])),
                     corpus_id=data['corpus_id'], precision_pair=['native', 'fp32'], repeatable=True,
                     independent=True, prefix_parity=True, behavior_solvable=True)
@@ -124,7 +125,8 @@ def _full(bundle, scope, ordered, meta, positions, capture, evidence):
     scores = metrics.score(reference, ship, diagnostic, [key.label for key in ordered])
     if scope == 'full':
         _regimes(meta, positions, scores['entropy'])
-    evidence['behavior'] = grade_suite(behavior, scope)
+    pins = bundle.document('controls/producer.json')['behavior_prompts']
+    evidence['behavior'] = grade_suite(validate_captures(behavior, scope, pins), scope)
     result = policy.evaluate(scores, baseline, meta, bundle.entry['policy'], bundle.identity, scope, evidence)
     if not capture:
         _receipt(bundle, result)

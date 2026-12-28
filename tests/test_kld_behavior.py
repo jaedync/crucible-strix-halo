@@ -47,6 +47,38 @@ def example_records(scope):
     return [dict(task_id=i, output=text, repeat=text) for i, text in enumerate(outputs[scope])]
 
 
+def prompt_pins():
+    from hashlib import sha256
+    return [sha256(f'fixture-prompt-{i}'.encode()).hexdigest() for i in range(24)]
+
+
+def captured_records(scope):
+    records = example_records(scope)
+    pins = prompt_pins()
+    for row in records:
+        i = row['task_id']
+        source = i if scope == 'full' or i < 2 else i+6
+        for arm in ('output', 'repeat'):
+            row[arm] = dict(text=row[arm], prompt_sha256=pins[source], token_count=20, stop_reason='stop')
+    return records
+
+
+def test_replay_checks_both_prompt_ids_caps_and_stops():
+    for scope in ('smoke_only', 'full'):
+        records = captured_records(scope)
+        assert behavior.validate_captures(records, scope, prompt_pins()) == example_records(scope)
+        with pytest.raises(ValueError):
+            behavior.validate_captures(example_records(scope), scope, prompt_pins())
+    for task, cap in ((0, 256), (8, 768), (16, 64)):
+        for arm in ('output', 'repeat'):
+            for field, value in [('prompt_sha256', 'e'*64), ('stop_reason', 'length'), ('stop_reason', 'timeout'),
+                                 ('token_count', cap+1), ('token_count', True), ('token_count', 0)]:
+                rows = captured_records('full')
+                rows[task][arm][field] = value
+                with pytest.raises(ValueError):
+                    behavior.validate_captures(rows, 'full', prompt_pins())
+
+
 @pytest.fixture(scope="module")
 def sandbox_available():
     # Probe the kernel feature independently of the submitted code and its grader.
