@@ -46,6 +46,8 @@ int main() {
   const auto c = DraftCosts::Default();
   assert(c.StepMs(0) == c.verify_ms[1]);
   assert(c.StepMs(7) == c.verify_ms[8] + 7 * c.mtp_ms);
+  assert(c.StepMs(15) == c.verify_ms[16] + 15 * c.mtp_ms);
+  for (int r = 2; r <= kDraftValueRows; ++r) assert(c.verify_ms[size_t(r)] > c.verify_ms[size_t(r - 1)]);
   assert(DraftMarginBucket(0.5f) == 0 && DraftMarginBucket(4.f) == 4 && DraftMarginBucket(100.f) == 7);
   // DraftAcceptProb (runtime/draft_accept.h) reads the same buckets: the edges and values must not drift.
   for (float m = -1.f; m < 15.f; m += 0.25f)
