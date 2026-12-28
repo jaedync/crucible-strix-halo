@@ -471,3 +471,245 @@ fn in_flight_body_bytes_budget_caps_concurrent_uploads_and_releases_on_drop_and_
     assert_eq!(after.status, [200], "{:?}", after.writes);
     assert_eq!(service.in_flight_body_bytes(), 0);
 }
+
+fn nested_one_elem_args(items: usize, closed: bool) -> String {
+    let mut s = String::with_capacity(items * 4 + 16);
+    s.push_str(r#"{"x":["#);
+    for i in 0..items {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("[0]");
+    }
+    if closed {
+        s.push_str("]}");
+    } else {
+        // Cut inside a trailing key so history_arguments invokes close_json_prefix with probe + closed.
+        s.push_str(r#"],"tail":"#);
+    }
+    s
+}
+
+#[test]
+fn h1_rejects_nested_tool_arguments_single_multi_and_unclosed_floods() {
+    let rec = Arc::new(Recorder::default());
+    let script = Arc::new(Script { record: rec.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+    let opt = ServiceOptions { max_body_mib: 16, ..Default::default() };
+    let service = Service::new(script.clone(), script, opt, None, None, rec.clone());
+
+    // 1. Single tool call whose arguments string alone exceeds the 48 MiB structural cap (~160k `[0]` items).
+    let big_arg = nested_one_elem_args(160_000, true);
+    let chat_single = pyjson::dumps(&Value::Dict(dict! {
+        "model" => "crucible",
+        "messages" => vec![
+            Value::Dict(dict! {"role" => "user", "content" => "hi"}),
+            Value::Dict(dict! {
+                "role" => "assistant",
+                "tool_calls" => vec![Value::Dict(dict! {
+                    "id" => "call_1",
+                    "type" => "function",
+                    "function" => Value::Dict(dict! {"name" => "f", "arguments" => big_arg.as_str()}),
+                })],
+            }),
+            Value::Dict(dict! {"role" => "tool", "tool_call_id" => "call_1", "content" => "ok"}),
+        ],
+    }))
+    .into_bytes();
+    let resp_single = pyjson::dumps(&Value::Dict(dict! {
+        "model" => "crucible",
+        "input" => vec![
+            Value::Dict(dict! {"type" => "message", "role" => "user", "content" => "hi"}),
+            Value::Dict(dict! {"type" => "function_call", "call_id" => "call_1", "name" => "f", "arguments" => big_arg.as_str()}),
+            Value::Dict(dict! {"type" => "function_call_output", "call_id" => "call_1", "output" => "ok"}),
+        ],
+    }))
+    .into_bytes();
+
+    // 2. Multi-call split across 32 calls (5,000 `[0]` items each = 160,000 total -> >48 MiB combined, <2 MiB each).
+    let medium_arg = nested_one_elem_args(5_000, true);
+    let mut chat_calls = Vec::with_capacity(32);
+    let mut chat_results = Vec::with_capacity(32);
+    let mut resp_items = vec![Value::Dict(dict! {"type" => "message", "role" => "user", "content" => "hi"})];
+    for i in 0..32usize {
+        let id = format!("c{i}");
+        chat_calls.push(Value::Dict(dict! {
+            "id" => id.as_str(),
+            "type" => "function",
+            "function" => Value::Dict(dict! {"name" => "f", "arguments" => medium_arg.as_str()}),
+        }));
+        chat_results.push(Value::Dict(dict! {"role" => "tool", "tool_call_id" => id.as_str(), "content" => "ok"}));
+        resp_items.push(Value::Dict(dict! {
+            "type" => "function_call", "call_id" => id.as_str(), "name" => "f", "arguments" => medium_arg.as_str()
+        }));
+    }
+    for i in 0..32usize {
+        let id = format!("c{i}");
+        resp_items.push(Value::Dict(dict! {"type" => "function_call_output", "call_id" => id.as_str(), "output" => "ok"}));
+    }
+    let mut chat_multi_msgs = vec![
+        Value::Dict(dict! {"role" => "user", "content" => "hi"}),
+        Value::Dict(dict! {"role" => "assistant", "tool_calls" => chat_calls}),
+    ];
+    chat_multi_msgs.extend(chat_results);
+    let chat_multi = pyjson::dumps(&Value::Dict(dict! {"model" => "crucible", "messages" => chat_multi_msgs})).into_bytes();
+    let resp_multi = pyjson::dumps(&Value::Dict(dict! {"model" => "crucible", "input" => resp_items})).into_bytes();
+
+    // 3. Unclosed prefix sitting under the single-parse cap (100k `[0]` items ~= 34.3 MiB), where 3 attempts would
+    // exceed 48 MiB unless all attempts debit one shared budget.
+    let cut_arg = nested_one_elem_args(100_000, false);
+    let chat_unclosed = pyjson::dumps(&Value::Dict(dict! {
+        "model" => "crucible",
+        "messages" => vec![
+            Value::Dict(dict! {"role" => "user", "content" => "hi"}),
+            Value::Dict(dict! {
+                "role" => "assistant",
+                "tool_calls" => vec![Value::Dict(dict! {
+                    "id" => "call_cut",
+                    "type" => "function",
+                    "function" => Value::Dict(dict! {"name" => "f", "arguments" => cut_arg.as_str()}),
+                })],
+            }),
+            Value::Dict(dict! {"role" => "tool", "tool_call_id" => "call_cut", "content" => "ok"}),
+        ],
+    }))
+    .into_bytes();
+    let resp_unclosed = pyjson::dumps(&Value::Dict(dict! {
+        "model" => "crucible",
+        "input" => vec![
+            Value::Dict(dict! {"type" => "message", "role" => "user", "content" => "hi"}),
+            Value::Dict(dict! {"type" => "function_call", "call_id" => "call_cut", "name" => "f", "arguments" => cut_arg.as_str()}),
+            Value::Dict(dict! {"type" => "function_call_output", "call_id" => "call_cut", "output" => "ok"}),
+        ],
+    }))
+    .into_bytes();
+
+    for (label, route, body) in [
+        ("chat single", CHAT, chat_single.clone()),
+        ("responses single", RESPONSES_PATH, resp_single),
+        ("tokenize single", "/tokenize", chat_single.clone()),
+        ("apply-template single", "/apply-template", chat_single),
+        ("chat 32-call", CHAT, chat_multi),
+        ("responses 32-call", RESPONSES_PATH, resp_multi),
+        ("chat unclosed", CHAT, chat_unclosed),
+        ("responses unclosed", RESPONSES_PATH, resp_unclosed),
+    ] {
+        let trace = dispatch_raw(&service, route, body);
+        assert_eq!(trace.status, [400], "{label}: {:?}", trace.writes);
+        let reply = json(&trace.writes.concat());
+        let err_obj = reply.get("error").expect("error object");
+        assert_eq!(
+            err_obj.get("type").and_then(Value::as_str),
+            Some("invalid_request_error"),
+            "{label}: {reply:?}"
+        );
+        assert_eq!(
+            err_obj.get("code").and_then(Value::as_str),
+            Some("json_node_limit"),
+            "{label}: {reply:?}"
+        );
+    }
+
+    // Legitimate small unclosed prefix history still succeeds under the shared budget.
+    let small_cut = pyjson::dumps(&Value::Dict(dict! {
+        "model" => "crucible",
+        "messages" => vec![
+            Value::Dict(dict! {"role" => "user", "content" => "hi"}),
+            Value::Dict(dict! {
+                "role" => "assistant",
+                "tool_calls" => vec![Value::Dict(dict! {
+                    "id" => "call_ok",
+                    "type" => "function",
+                    "function" => Value::Dict(dict! {"name" => "f", "arguments" => r#"{"a":1,"b":"cut"#}),
+                })],
+            }),
+            Value::Dict(dict! {"role" => "tool", "tool_call_id" => "call_ok", "content" => "ok"}),
+        ],
+    }))
+    .into_bytes();
+    let ok_trace = dispatch_raw(&service, CHAT, small_cut);
+    assert_eq!(ok_trace.status, [200], "small unclosed prefix must still succeed: {:?}", ok_trace.writes);
+}
+
+#[test]
+fn m2_handler_clears_api_body_and_responses_sink_omits_input_while_preserving_echo_fields() {
+    let rec = Arc::new(Recorder::default());
+    let script = Arc::new(Script { record: rec.clone(), pieces: vec!["hi".into()], family: "qwen4", empty_polls: 0, mask: 0 });
+    let service = Service::new(script.clone(), script, ServiceOptions::default(), None, None, rec);
+
+    // 1. /v1/responses preserves echoed fields (`instructions`, `metadata`, `max_output_tokens`) and clears `api_body`.
+    let resp_body = pyjson::dumps(&Value::Dict(dict! {
+        "model" => "crucible",
+        "instructions" => "Be concise.",
+        "max_output_tokens" => 16i64,
+        "metadata" => dict! {"trace" => "m2"},
+        "input" => "x".repeat(4096),
+    }))
+    .into_bytes();
+    let len = resp_body.len().to_string();
+    let r = Arc::new(Recorder::default());
+    let wire = Wire {
+        conn: Box::new(MemoryConn { record: r.clone(), body: resp_body }),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: r.clone(),
+        canary: false,
+    };
+    let headers = Headers::new(vec![
+        ("Host".into(), "127.0.0.1".into()),
+        ("Content-Type".into(), "application/json".into()),
+        ("Content-Length".into(), len),
+    ]);
+    let mut handler = Handler::new(
+        &service,
+        wire,
+        Incoming { command: "POST".into(), path: RESPONSES_PATH.into(), headers: Some(headers) },
+    );
+    handler.dispatch();
+    assert!(handler.api_body.is_null(), "Handler::api_body must be cleared after /v1/responses dispatch");
+    drop(handler);
+    let trace = Arc::into_inner(r).unwrap().0.into_inner().unwrap();
+    assert_eq!(trace.status, [200], "{:?}", trace.writes);
+    let reply = json(&trace.writes.concat());
+    assert_eq!(reply.get("instructions").and_then(Value::as_str), Some("Be concise."));
+    assert_eq!(reply.get("metadata").and_then(|m| m.get("trace")).and_then(Value::as_str), Some("m2"));
+
+    // 2. /v1/messages preserves sink settings (`thinking.display: "omitted"`) and clears `api_body`.
+    let msg_body = pyjson::dumps(&Value::Dict(dict! {
+        "model" => "crucible",
+        "max_tokens" => 16i64,
+        "system" => "System prompt.",
+        "thinking" => dict! {"type" => "enabled", "budget_tokens" => 8i64, "display" => "omitted"},
+        "messages" => vec![Value::Dict(dict! {"role" => "user", "content" => "y".repeat(4096)})],
+    }))
+    .into_bytes();
+    let len = msg_body.len().to_string();
+    let r2 = Arc::new(Recorder::default());
+    let wire2 = Wire {
+        conn: Box::new(MemoryConn { record: r2.clone(), body: msg_body }),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: r2.clone(),
+        canary: false,
+    };
+    let headers2 = Headers::new(vec![
+        ("Host".into(), "127.0.0.1".into()),
+        ("Content-Type".into(), "application/json".into()),
+        ("Content-Length".into(), len),
+    ]);
+    let mut handler2 = Handler::new(
+        &service,
+        wire2,
+        Incoming { command: "POST".into(), path: MESSAGES_PATH.into(), headers: Some(headers2) },
+    );
+    handler2.dispatch();
+    assert!(handler2.api_body.is_null(), "Handler::api_body must be cleared after /v1/messages dispatch");
+    drop(handler2);
+    let trace2 = Arc::into_inner(r2).unwrap().0.into_inner().unwrap();
+    assert_eq!(trace2.status, [200], "{:?}", trace2.writes);
+}

@@ -845,6 +845,7 @@ impl<'s> Handler<'s> {
             job.cancel();
         }
         self.tracked.finish();
+        self.api_body = Value::Null;
         if let Some((request, prompt_ids)) = finished {
             self.capture(&request, &prompt_ids);
         }
@@ -874,6 +875,16 @@ impl<'s> Handler<'s> {
         service.capture_turn(tools, thinking, prompt_ids, output_ids);
         let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
         service.capture_draft(tools, thinking, &turns);
+    }
+
+    /// Drop heavy input payloads from `api_body` once chat conversion and prompt_request finish, keeping only small
+    /// response-echo and sink settings while the request waits in the queue or runs pro synthesis.
+    fn trim_api_body(&mut self) {
+        if let Value::Dict(d) = &mut self.api_body {
+            d.shift_remove("input");
+            d.shift_remove("messages");
+            d.shift_remove("system");
+        }
     }
 
     fn post_body(
@@ -932,6 +943,8 @@ impl<'s> Handler<'s> {
             request = adapter.prompt_request(request, &self.api_body)?;
         }
         let pro = self.pro_recipe(&request, &body, &options)?;
+        drop(body);
+        self.trim_api_body();
         self.track(route, &request);
         if let Some(recipe) = pro {
             return self.serve_pro(&request, recipe, adapted);
@@ -997,6 +1010,7 @@ impl<'s> Handler<'s> {
             .submit_checked(&prompt_ids, &request, &first_options, &mut || self.caller_gone())?;
         self.push_job(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
+        self.api_body = Value::Null;
         let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
         output.adapted = adapted;
         self.output = Some(output);

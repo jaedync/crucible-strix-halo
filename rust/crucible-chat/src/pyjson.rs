@@ -72,6 +72,47 @@ impl LoadLimits {
     }
 }
 
+/// Shared mutable accounting state enforcing one [LoadLimits] across one or more JSON parses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadBudget {
+    limits: LoadLimits,
+    nodes: usize,
+    structural_bytes: usize,
+}
+
+impl LoadBudget {
+    pub const fn new(limits: LoadLimits) -> Self {
+        LoadBudget { limits, nodes: 0, structural_bytes: 0 }
+    }
+
+    pub const fn nodes_used(&self) -> usize {
+        self.nodes
+    }
+
+    pub const fn structural_bytes_used(&self) -> usize {
+        self.structural_bytes
+    }
+
+    #[inline]
+    fn try_charge(&mut self, nodes: usize, structural_bytes: usize) -> bool {
+        if let Some(max_nodes) = self.limits.max_nodes {
+            let Some(next) = self.nodes.checked_add(nodes) else { return false };
+            self.nodes = next;
+            if next > max_nodes {
+                return false;
+            }
+        }
+        if let Some(max_bytes) = self.limits.max_structural_bytes {
+            let Some(next) = self.structural_bytes.checked_add(structural_bytes) else { return false };
+            self.structural_bytes = next;
+            if next > max_bytes {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// What json.loads does with a repeated object key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Duplicates {
@@ -115,6 +156,10 @@ pub fn loads_with_limits(text: &str, options: LoadOptions, limits: LoadLimits) -
     loads_report_with_limits(text, options, limits).map(|(value, _)| value)
 }
 
+pub fn loads_with_budget(text: &str, options: LoadOptions, budget: &mut LoadBudget) -> Result<Value, JsonError> {
+    loads_report_with_budget(text, options, budget).map(|(value, _)| value)
+}
+
 /// json.loads, and true when the value holds a lone surrogate (only with replace_surrogates): Python's value then
 /// fails a later UTF-8 check (json_values.json_value).
 pub fn loads_report(text: &str, options: LoadOptions) -> Result<(Value, bool), JsonError> {
@@ -126,7 +171,19 @@ pub fn loads_report_with_limits(
     options: LoadOptions,
     limits: LoadLimits,
 ) -> Result<(Value, bool), JsonError> {
-    load(Parser::new(text, options, limits, surrogates::active())).map(|(value, p)| (value, p.tainted))
+    let mut budget = LoadBudget::new(limits);
+    loads_report_with_budget(text, options, &mut budget)
+}
+
+/// Same as [loads_report_with_limits], debiting a shared [LoadBudget] across multiple parses (including failed ones).
+pub fn loads_report_with_budget(
+    text: &str,
+    options: LoadOptions,
+    budget: &mut LoadBudget,
+) -> Result<(Value, bool), JsonError> {
+    let (result, p) = load(Parser::new(text, options, *budget, surrogates::active()));
+    *budget = p.budget;
+    result.map(|value| (value, p.tainted))
 }
 
 /// What [loads_lone] found in the text.
@@ -151,9 +208,10 @@ pub fn loads_lone_with_limits(
     limits: LoadLimits,
     base: u32,
 ) -> Result<(Value, LoneReport), JsonError> {
-    let mut parser = Parser::new(text, options, limits, Some(base));
+    let mut parser = Parser::new(text, options, LoadBudget::new(limits), Some(base));
     parser.report = Some(LoneReport::default());
-    load(parser).map(|(value, p)| (value, p.report.unwrap_or_default()))
+    let (result, p) = load(parser);
+    result.map(|value| (value, p.report.unwrap_or_default()))
 }
 
 enum DeepCheck {
@@ -162,26 +220,35 @@ enum DeepCheck {
     TooManyNodes,
 }
 
-fn load(mut p: Parser<'_>) -> Result<(Value, Parser<'_>), JsonError> {
+fn load(mut p: Parser<'_>) -> (Result<Value, JsonError>, Parser<'_>) {
     p.ws();
+    let before = p.budget;
     let value = match p.value() {
         // Too deep for this parser: Python reads it when the whole text is JSON, else it is a syntax error there.
-        Err(error) if error.is_too_deep() => match valid_without_depth_limit(p.text, p.options, p.limits, p.lone_base) {
-            DeepCheck::Valid => return Err(error),
-            DeepCheck::TooManyNodes => return Err(JsonError(TOO_MANY_NODES.into())),
-            DeepCheck::SyntaxError => {
-                return Err(JsonError(
-                    "Expecting value (a syntax error past the nesting that this parser reads)".into(),
-                ));
+        Err(error) if error.is_too_deep() => {
+            let (check, deep_budget) = valid_without_depth_limit(p.text, p.options, before, p.lone_base);
+            p.budget = deep_budget;
+            match check {
+                DeepCheck::Valid => return (Err(error), p),
+                DeepCheck::TooManyNodes => return (Err(JsonError(TOO_MANY_NODES.into())), p),
+                DeepCheck::SyntaxError => {
+                    return (
+                        Err(JsonError(
+                            "Expecting value (a syntax error past the nesting that this parser reads)".into(),
+                        )),
+                        p,
+                    );
+                }
             }
-        },
-        other => other?,
+        }
+        Ok(value) => value,
+        Err(error) => return (Err(error), p),
     };
     p.ws();
     if p.i != p.s.len() {
-        return Err(JsonError("Extra data".into()));
+        return (Err(JsonError("Extra data".into())), p);
     }
-    Ok((value, p))
+    (Ok(value), p)
 }
 
 /// Whether text is one JSON value under options (the duplicate, finite and resource-limit rules too), checked with a
@@ -190,10 +257,10 @@ fn load(mut p: Parser<'_>) -> Result<(Value, Parser<'_>), JsonError> {
 fn valid_without_depth_limit(
     text: &str,
     options: LoadOptions,
-    limits: LoadLimits,
+    budget: LoadBudget,
     lone_base: Option<u32>,
-) -> DeepCheck {
-    let mut p = Parser::new(text, options, limits, lone_base);
+) -> (DeepCheck, LoadBudget) {
+    let mut p = Parser::new(text, options, budget, lone_base);
     // One entry per open container: the keys of an object, or None for an array.
     let mut open: Vec<Option<ObjectKeys>> = Vec::new();
     p.ws();
@@ -202,7 +269,7 @@ fn valid_without_depth_limit(
         match p.s.get(p.i) {
             Some(b'{') => {
                 if !p.try_charge(1, VALUE_STRUCTURAL_BYTES) {
-                    return DeepCheck::TooManyNodes;
+                    return (DeepCheck::TooManyNodes, p.budget);
                 }
                 p.i += 1;
                 p.ws();
@@ -210,18 +277,18 @@ fn valid_without_depth_limit(
                     p.i += 1;
                 } else {
                     if !p.try_charge(0, NONEMPTY_OBJECT_OVERHEAD_BYTES) {
-                        return DeepCheck::TooManyNodes;
+                        return (DeepCheck::TooManyNodes, p.budget);
                     }
                     open.push(Some(ObjectKeys::default()));
                     match p.object_key(open.last_mut().and_then(Option::as_mut)) {
                         DeepCheck::Valid => continue,
-                        other => return other,
+                        other => return (other, p.budget),
                     }
                 }
             }
             Some(b'[') => {
                 if !p.try_charge(1, VALUE_STRUCTURAL_BYTES) {
-                    return DeepCheck::TooManyNodes;
+                    return (DeepCheck::TooManyNodes, p.budget);
                 }
                 p.i += 1;
                 p.ws();
@@ -229,7 +296,7 @@ fn valid_without_depth_limit(
                     p.i += 1;
                 } else {
                     if !p.try_charge(0, NONEMPTY_ARRAY_OVERHEAD_BYTES) {
-                        return DeepCheck::TooManyNodes;
+                        return (DeepCheck::TooManyNodes, p.budget);
                     }
                     open.push(None);
                     continue;
@@ -237,15 +304,16 @@ fn valid_without_depth_limit(
             }
             _ => match p.value() {
                 Ok(_) => {}
-                Err(error) if error.is_too_many_nodes() => return DeepCheck::TooManyNodes,
-                Err(_) => return DeepCheck::SyntaxError,
+                Err(error) if error.is_too_many_nodes() => return (DeepCheck::TooManyNodes, p.budget),
+                Err(_) => return (DeepCheck::SyntaxError, p.budget),
             },
         }
         // After a value: close containers, or go on to the next item.
         loop {
             p.ws();
             let Some(top) = open.last_mut() else {
-                return if p.i == p.s.len() { DeepCheck::Valid } else { DeepCheck::SyntaxError };
+                let status = if p.i == p.s.len() { DeepCheck::Valid } else { DeepCheck::SyntaxError };
+                return (status, p.budget);
             };
             match (p.s.get(p.i), top.is_some()) {
                 (Some(b','), is_object) => {
@@ -254,7 +322,7 @@ fn valid_without_depth_limit(
                     if is_object {
                         match p.object_key(top.as_mut()) {
                             DeepCheck::Valid => {}
-                            other => return other,
+                            other => return (other, p.budget),
                         }
                     }
                     break;
@@ -263,7 +331,7 @@ fn valid_without_depth_limit(
                     p.i += 1;
                     open.pop();
                 }
-                _ => return DeepCheck::SyntaxError,
+                _ => return (DeepCheck::SyntaxError, p.budget),
             }
         }
     }
@@ -319,9 +387,7 @@ struct Parser<'a> {
     text: &'a str,
     i: usize,
     options: LoadOptions,
-    limits: LoadLimits,
-    nodes: usize,
-    structural_bytes: usize,
+    budget: LoadBudget,
     depth: usize,
     tainted: bool,
     /// The block of the stand-ins of lone surrogate escapes (crate::surrogates); None: such an escape is an error
@@ -331,15 +397,13 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: &'a str, options: LoadOptions, limits: LoadLimits, lone_base: Option<u32>) -> Parser<'a> {
+    fn new(text: &'a str, options: LoadOptions, budget: LoadBudget, lone_base: Option<u32>) -> Parser<'a> {
         Parser {
             s: text.as_bytes(),
             text,
             i: 0,
             options,
-            limits,
-            nodes: 0,
-            structural_bytes: 0,
+            budget,
             depth: 0,
             tainted: false,
             lone_base,
@@ -349,19 +413,7 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn try_charge(&mut self, nodes: usize, structural_bytes: usize) -> bool {
-        if let Some(max_nodes) = self.limits.max_nodes {
-            self.nodes = self.nodes.saturating_add(nodes);
-            if self.nodes > max_nodes {
-                return false;
-            }
-        }
-        if let Some(max_bytes) = self.limits.max_structural_bytes {
-            self.structural_bytes = self.structural_bytes.saturating_add(structural_bytes);
-            if self.structural_bytes > max_bytes {
-                return false;
-            }
-        }
-        true
+        self.budget.try_charge(nodes, structural_bytes)
     }
 
     #[cold]
@@ -1103,5 +1155,31 @@ mod tests {
         assert!(err_deep.is_too_deep(), "{err_deep}");
         let err_nodes = loads_with_limits(&deep, BODY, LoadLimits::nodes(905)).unwrap_err();
         assert!(err_nodes.is_too_many_nodes(), "{err_nodes}");
+    }
+
+    #[test]
+    fn shared_load_budget_accumulates_across_parses_and_fails_closed_on_overflow() {
+        let mut budget = LoadBudget::new(LoadLimits::nodes(6));
+        assert!(loads_with_budget(r#"{"a":1}"#, BODY, &mut budget).is_ok());
+        assert_eq!(budget.nodes_used(), 3);
+        // Failed truncated parse still debits the shared budget.
+        assert!(loads_with_budget(r#"{"b":2"#, BODY, &mut budget).is_err());
+        assert_eq!(budget.nodes_used(), 6);
+        let err = loads_with_budget("0", BODY, &mut budget).unwrap_err();
+        assert!(err.is_too_many_nodes(), "{err}");
+
+        // L-1: checked_add fails closed when counters would overflow usize::MAX.
+        let mut max_nodes_budget =
+            LoadBudget { limits: LoadLimits::nodes(usize::MAX), nodes: usize::MAX, structural_bytes: 0 };
+        let err = loads_with_budget("0", BODY, &mut max_nodes_budget).unwrap_err();
+        assert!(err.is_too_many_nodes(), "{err}");
+
+        let mut max_bytes_budget = LoadBudget {
+            limits: LoadLimits::bounded(usize::MAX, usize::MAX),
+            nodes: 0,
+            structural_bytes: usize::MAX,
+        };
+        let err = loads_with_budget("0", BODY, &mut max_bytes_budget).unwrap_err();
+        assert!(err.is_too_many_nodes(), "{err}");
     }
 }
