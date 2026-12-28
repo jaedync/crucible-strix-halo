@@ -19,7 +19,8 @@ Sessions start with `2` segments (`431.00 MiB`) and expand while host memory abo
 Each active slot holds `81,391,616` bytes (`77.62 MiB`) of fixed KDA, rolling-index, and hidden state.
 
 A positive `--conversation-cache-mib` sets the host RAM budget for KDA checkpoints.
-With `--conversation-cache-mib 0`, the GPU session keeps a minimum host budget of `512 MiB` (at least four `77.62 MiB` KDA checkpoints).
+With `--conversation-cache-mib 0`, the GPU session keeps a floor of `max(512 MiB, 4 checkpoints)`.
+On GLM-5.3-Flash, `512 MiB` holds 6 full `77.62 MiB` checkpoints.
 A request restores the longest matching prefix in its tenant across rendered token IDs and image content digests.
 The server then runs at least the final prompt token to produce logits.
 
@@ -29,7 +30,8 @@ Multimodal requests key each image span by SHA-256 pixel digest and geometry.
 Follow-up turns reuse cached KV past earlier images and encode only new images.
 Swapped images with identical dimensions invalidate the cache at the changed image boundary.
 
-Session replay (`--session-replay`, default `1`) commits decode tokens into the paged KV pool and captures turn-end checkpoints so later turns resume past generated tokens.
+`Glm5NextGpuSession` commits decode tokens into the paged KV pool and captures turn-end checkpoints for every cacheable request (`cache_control != "bypass"`).
+`crucible serve` defaults `--session-replay` to `1` (required for `--state-dir`), while the shipped GPU session ignores `--session-replay 0`.
 Tool-tail extension jobs (`--extend-tool-tails`) default to `0` for GLM-5.3-Flash.
 Ordinary tool conversations still reuse cached prefixes.
 
@@ -104,7 +106,7 @@ Pass `--streams 1 --ctx 1048576` for `1 x 1M` context.
 
 Measured on `v0.58.2` (Dec 25, 2026, commit `4450205`) using `tekosML/GLM-5.3-Flash-EXL3-91GB` (`2.32 bpw`) on Radeon 8060S (`gfx1151`, `128 GB` LPDDR5X UMA).
 The host ran ROCm 10.2 and Linux `7.2.11-arch1-1` in `performance` profile.
-Each rate is a 3-run median (`--conversation-cache-mib 0`, shipped `--lookup 0` except copy):
+Each rate is a 3-run median (`--conversation-cache-mib 0`; the `v0.58.2` sweep used `--lookup 0` except verbatim copy at `--lookup 7`):
 
 | Workload | Mode | Throughput | Mean power | Median clock |
 | --- | --- | ---: | ---: | ---: |
@@ -149,5 +151,5 @@ Values are medians of 4 interleaved launches per arm with equal token IDs across
 
 - **Tiled vision encoder (`v0.62.0`, standalone GPU encode on Radeon 8060S):** a `1,536 px` square image encodes in `1.35 s` (`4.41 s` exact). A `1,792 px` square image encodes in `2.07 s` (`7.28 s` exact).
 - **Streaming cold load (`v0.44.10`, `sc_2.60bpw`, `108.92 GB`, evicted page cache):** peak host `VmRSS` is `982 MiB` and `VmSwap` is `0 MiB`. Cold start to ready averages `39.8 s` (`24.6` to `55.1 s`).
-- **Isolation and parity:** `libcrucible_glm5next.so` exports only `crucible_plugin_v1` with zero edits to `engine/engine.hip`. GPU parity suites include `tests/glm5next/test_glm5next_gpu_parity` and `tests/glm5next/test_glm5next_e2e_synthetic`.
+- **Isolation and parity:** `libcrucible_glm5next.so` exports only `crucible_plugin_v1` with zero edits to `engine/engine.hip`. GPU parity suites include `tests/glm5next/test_glm5next_gpu_parity.hip` and `tests/glm5next/test_glm5next_e2e_synthetic.hip`.
 - **Historical records:** [BENCHMARKS.md](BENCHMARKS.md), [RESULTS.md](RESULTS.md), and [CHANGELOG.md](../CHANGELOG.md) record earlier release sweeps and milestones.

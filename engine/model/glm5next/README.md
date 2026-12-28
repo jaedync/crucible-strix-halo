@@ -15,7 +15,7 @@ These 14 headers have no HIP dependency and compile on CPU-only hosts under ASan
 - `prefix_snapshot.h`: portable snapshots and incremental slot cuts for GLM prefill state.
 - `draft_chain.h`: draft result structures and selective host readback interfaces for single and batched MTP proposals.
 - `projection_policy.h`: host dispatch rules for dense FP16 and DSA indexer WMMA projections.
-- `cpu_ref.h`: host FP32 reference for 4-stream mHC, KDA, NoPE MLA, FP8 E4M3FN latent KV, DSA `kpool=4` indexer, `sigmoid` + `noaux_tc` MoE, dense MLP, and 1-layer MTP.
+- `cpu_ref.h`: host FP32 reference for mHC, KDA, NoPE MLA, FP8 latent KV, DSA indexer, MoE, dense MLP, and 1-layer MTP.
 - `vision_ref.h`: host FP32 reference for `glm5_next_vision` (3D patch embed, 24-layer ViT with 2D RoPE, `2x2` spatial merge, clamped-SwiGLU projector).
 - `vision_cache.h`: image input validation, pixel staging, and SHA-256 content-digest prefix keys.
 - `tensors.h`: canonical 151,554-tensor inventory (`ExpectedGlm5NextTensorNames`) and strict-FP32 table (`IsStrictFp32Tensor`).
