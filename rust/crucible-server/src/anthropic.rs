@@ -10,7 +10,7 @@ use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 
 /// IGNORED: known Anthropic fields that do not change this server's prompt. They are accepted so that a client can
-/// send its generation body as it is. Aligned with /v1/messages (container and context_management are refused).
+/// send its generation body as it is. Aligned with /v1/messages (container and mcp_servers are refused).
 pub const IGNORED: [&str; 17] = [
     "seed",
     "speed",
@@ -32,6 +32,13 @@ pub const IGNORED: [&str; 17] = [
 ];
 /// The fields of FIELDS that this module converts (FIELDS = IGNORED | these).
 pub const CONVERTED: [&str; 7] = ["model", "messages", "system", "tools", "tool_choice", "thinking", "output_config"];
+/// CHECKED: fields that chat_dict checks and that change nothing in the prompt. is_field and unknown_fields read this
+/// list for both routes, so /v1/messages and count_tokens accept the same bodies.
+const CHECKED: [&str; 1] = ["context_management"];
+/// The most context_management edits that one request may list. The hosted API has three kinds of edit.
+const MAX_CONTEXT_EDITS: usize = 16;
+/// REFERENCE_LINE: the start of the prompt line of a tool_reference. The tool's name and a newline follow.
+const REFERENCE_LINE: &str = "Tool loaded: ";
 /// BLOCK_HINTS: cache_control and citations are client hints with no prompt text.
 const BLOCK_HINTS: [&str; 2] = ["cache_control", "citations"];
 /// FORMAT_FIELD: output_config.format maps to the chat field response_format (server/structured.py); its errors
@@ -45,7 +52,10 @@ type R<T> = Result<T, ApiError>;
 
 /// key in FIELDS
 pub fn is_field(key: &str) -> bool {
-    IGNORED.contains(&key) || CONVERTED.contains(&key) || crate::api::sampling::adapter_field(key)
+    IGNORED.contains(&key)
+        || CONVERTED.contains(&key)
+        || CHECKED.contains(&key)
+        || crate::api::sampling::adapter_field(key)
 }
 
 /// fail(message, param="messages")
@@ -141,6 +151,21 @@ fn blocks(content: &Value) -> R<Vec<Value>> {
     }
 }
 
+/// reference_text(block): a tool_reference is the result of a client's own tool search. Every declared tool is in the
+/// prompt already, deferred or not (chat_tools), so one line with the tool's name is enough. The name has the form of a
+/// declared tool's name, so it cannot add a line of its own.
+fn reference_text(block: &Value) -> R<String> {
+    block_fields(block, &["tool_name"])?;
+    let name = crate::tool_requests::function_name(block.get("tool_name"), "messages")?;
+    Ok(format!("{REFERENCE_LINE}{name}\n"))
+}
+
+/// The length of reference_text(block) for a checked block.
+fn reference_text_len(block: &Value) -> usize {
+    let name = block.get("tool_name").and_then(Value::as_str).unwrap_or_default();
+    REFERENCE_LINE.len() + name.len() + 1
+}
+
 /// tool_result(block)
 fn tool_result(block: &Value) -> R<Value> {
     block_fields(block, &["tool_use_id", "content", "is_error", "toolset_name"])?;
@@ -162,8 +187,10 @@ fn tool_result(block: &Value) -> R<Value> {
             parts.push(text_part(text_of(&item)?));
         } else if kind_is(&item, "image") {
             parts.push(image_part(&item)?);
+        } else if kind_is(&item, "tool_reference") {
+            parts.push(text_part(reference_text(&item)?));
         } else {
-            return fail("tool_result content supports text and image blocks.");
+            return fail("tool_result content supports text, image, and tool_reference blocks.");
         }
     }
     if is_error.is_some_and(Value::truthy) {
@@ -295,7 +322,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
         return fail_at("tools must be a list.", "tools");
     };
     let mut tools = vec![];
-    for tool in list {
+    for (i, tool) in list.iter().enumerate() {
         let tool = match tool {
             Value::Dict(t)
                 if keys_within(
@@ -308,6 +335,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
                         "cache_control",
                         "strict",
                         "eager_input_streaming",
+                        "defer_loading",
                     ],
                 ) && given(tool, "type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
             {
@@ -322,6 +350,12 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
         };
         if !matches!(tool.get("eager_input_streaming"), None | Some(Value::Null | Value::Bool(_))) {
             return fail_at("eager_input_streaming must be true or false.", "tools");
+        }
+        // Crucible has no server-side tool search that could load a deferred tool later. So the tool stays in the
+        // prompt, where the model can call it, and the chat path applies the same limits to it as to any other tool.
+        if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(_))) {
+            let at = format!("tools[{i}].defer_loading");
+            return fail_at(format!("{at} must be true or false."), &at);
         }
         // The template renders each tool as JSON, so the keys keep the usual OpenAI order: name, description,
         // parameters.
@@ -406,9 +440,35 @@ fn thinking_switch(value: &Value, body: &mut Dict) -> R<()> {
     Ok(())
 }
 
+/// The form of a context_management edit type: 1 to 128 ASCII letters, digits, underscores, periods, or hyphens.
+fn edit_type_ok(kind: &str) -> bool {
+    (1..=128).contains(&kind.len())
+        && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// check_context_management(value): the shape of the field is checked and no edit is applied, so the prompt keeps the
+/// whole conversation of the request. An unknown edit type is accepted too: it has the same effect as a known one.
+fn check_context_management(value: &Value) -> R<()> {
+    const FIELD: &str = "context_management";
+    if !matches!(value, Value::Dict(d) if keys_within(d, &["edits"])) {
+        return fail_at(format!("{FIELD} must be an object with edits only."), FIELD);
+    }
+    let Some(edits) = given(value, "edits") else { return Ok(()) };
+    let Some(edits) = edits.as_list().filter(|l| l.len() <= MAX_CONTEXT_EDITS) else {
+        return fail_at(format!("{FIELD}.edits must be a list of at most {MAX_CONTEXT_EDITS} edits."), FIELD);
+    };
+    match edits.iter().position(|edit| !edit.get("type").and_then(Value::as_str).is_some_and(edit_type_ok)) {
+        Some(i) => fail_at(
+            format!("{FIELD}.edits[{i}] needs a type of 1 to 128 letters, digits, underscores, periods, or hyphens."),
+            FIELD,
+        ),
+        None => Ok(()),
+    }
+}
+
 /// The fields of a dict that FIELDS does not hold, sorted (sorted(set(body) - FIELDS)).
 pub fn unknown_fields(body: &Dict, known: impl Fn(&str) -> bool) -> Vec<&String> {
-    let mut unknown: Vec<&String> = body.keys().filter(|k| !known(k)).collect();
+    let mut unknown: Vec<&String> = body.keys().filter(|k| !known(k) && !CHECKED.contains(&k.as_str())).collect();
     unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
     unknown
 }
@@ -533,6 +593,8 @@ pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages
                             if !has_img {
                                 if let Some(Value::Str(s)) = item.get("text") {
                                     byte_end += s.len();
+                                } else if kind_is(item, "tool_reference") {
+                                    byte_end += reference_text_len(item);
                                 }
                             }
                             if is_ephemeral_cache_control(item) {
@@ -661,6 +723,9 @@ pub fn chat_dict(body: &Dict) -> R<Dict> {
         return fail_at(format!("{first} is not supported by count_tokens."), first);
     }
     let mut result = dict! {"messages" => chat_messages(body)?};
+    if let Some(context) = body.get("context_management").filter(|v| !v.is_null()) {
+        check_context_management(context)?;
+    }
     if let Some(model) = body.get("model") {
         result.insert("model".into(), model.clone());
     }
@@ -871,7 +936,7 @@ mod tests {
     #[test]
     fn effort_and_ignored_fields() {
         // ANTHROPIC-06: metadata/service hints are ignored; generation controls are forwarded for validation;
-        // container and context_management are refused to match /v1/messages.
+        // container, mcp_servers, frequency and diagnostics are refused to match /v1/messages.
         let body = convert(&format!(
             r#"{{"messages": {USER}, "output_config": {{"effort": "max"}}, "max_tokens": 4096, "stream": false, "temperature": 0.7, "top_p": 0.9, "metadata": {{"user_id": "u"}}}}"#
         ));
@@ -879,10 +944,160 @@ mod tests {
         assert_eq!(body.k("reasoning_effort").as_str(), Some("max"));
         assert!(matches!(body.k("max_tokens"), Value::Int(4096)));
         assert!(matches!(body.k("stream"), Value::Bool(false)));
-        for field in ["container", "context_management"] {
+        for field in ["container", "mcp_servers", "frequency", "diagnostics"] {
             let (_, param) = refused(&format!(r#"{{"messages": {USER}, "{field}": {{}}}}"#));
             assert_eq!(param.as_deref(), Some(field));
         }
+    }
+
+    /// The converters of both routes: /v1/messages/count_tokens and /v1/messages.
+    const ROUTES: [fn(&Value) -> R<Value>; 2] = [chat_body, crate::messages_api::chat_body];
+
+    fn request(extra: &str) -> Value {
+        j(&format!(r#"{{"messages": {USER}, "max_tokens": 16{extra}}}"#))
+    }
+
+    #[test]
+    fn context_management_is_checked_and_changes_no_chat_field() {
+        let limit = vec![r#"{"type": "clear_tool_uses_20250919"}"#; MAX_CONTEXT_EDITS].join(",");
+        for route in ROUTES {
+            let plain = route(&request("")).expect("a chat body");
+            for value in [
+                "null",
+                "{}",
+                r#"{"edits": null}"#,
+                r#"{"edits": []}"#,
+                r#"{"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}"#,
+                r#"{"edits": [{"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 2}},
+                    {"type": "clear_tool_uses_20250919", "trigger": {"type": "input_tokens", "value": 30000},
+                     "keep": {"type": "tool_uses", "value": 3}, "clear_tool_inputs": true, "exclude_tools": ["read"]}]}"#,
+                r#"{"edits": [{"type": "compact_20260112", "instructions": null}]}"#,
+                r#"{"edits": [{"type": "an_edit_of_a_later_api_version-2.0"}]}"#,
+                &format!(r#"{{"edits": [{{"type": "{}"}}]}}"#, "e".repeat(128)),
+                &format!(r#"{{"edits": [{limit}]}}"#),
+            ] {
+                let body = request(&format!(r#", "context_management": {value}"#));
+                assert!(py_eq(&route(&body).expect("a chat body"), &plain), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_context_management_is_refused_by_place() {
+        let list = format!("context_management.edits must be a list of at most {MAX_CONTEXT_EDITS} edits.");
+        let edit = |i: usize| {
+            format!(
+                "context_management.edits[{i}] needs a type of 1 to 128 letters, digits, underscores, periods, or hyphens."
+            )
+        };
+        let object = || "context_management must be an object with edits only.".to_string();
+        let over = vec![r#"{"type": "clear_tool_uses_20250919"}"#; MAX_CONTEXT_EDITS + 1].join(",");
+        for (value, message) in [
+            (r#""private_value""#, object()),
+            ("[]", object()),
+            ("7", object()),
+            ("false", object()),
+            (r#"{"edit": [{"type": "clear_thinking_20251015"}]}"#, object()),
+            (r#"{"edits": [], "private_key": null}"#, object()),
+            (r#"{"edits": {}}"#, list.clone()),
+            (r#"{"edits": "private_value"}"#, list.clone()),
+            (&format!(r#"{{"edits": [{over}]}}"#), list),
+            (r#"{"edits": ["private_value"]}"#, edit(0)),
+            (r#"{"edits": [null]}"#, edit(0)),
+            (r#"{"edits": [{}]}"#, edit(0)),
+            (r#"{"edits": [{"type": ""}]}"#, edit(0)),
+            (r#"{"edits": [{"type": "  "}]}"#, edit(0)),
+            (r#"{"edits": [{"type": "clear\nthinking"}]}"#, edit(0)),
+            (r#"{"edits": [{"type": "clear\u0000"}]}"#, edit(0)),
+            (r#"{"edits": [{"type": "\u00e9dit"}]}"#, edit(0)),
+            (&format!(r#"{{"edits": [{{"type": "{}"}}]}}"#, "e".repeat(129)), edit(0)),
+            (r#"{"edits": [{"type": "clear_thinking_20251015"}, {"type": 1}]}"#, edit(1)),
+        ] {
+            for route in ROUTES {
+                let error = route(&request(&format!(r#", "context_management": {value}"#))).expect_err(value);
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("context_management")), "{value}");
+                assert_eq!(error.message, message, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_deferred_tool_is_converted_like_any_other_tool() {
+        let tools = |flag: &str| {
+            request(&format!(
+                r#", "tools": [{{"name": "read", "strict": true, "input_schema": {{"type": "object"}}{flag}}}, {{"name": "bash"{flag}}}]"#
+            ))
+        };
+        for route in ROUTES {
+            let plain = route(&tools("")).expect("a chat body");
+            for flag in ["true", "false", "null"] {
+                let body = route(&tools(&format!(r#", "defer_loading": {flag}"#))).expect("a chat body");
+                assert!(py_eq(&body, &plain), "{flag}: the chat path applies the same tool and grammar limits");
+            }
+            for flag in [r#""private_value""#, "1", "0", "{}", "[]"] {
+                let body = format!(r#", "tools": [{{"name": "read"}}, {{"name": "bash", "defer_loading": {flag}}}]"#);
+                let error = route(&request(&body)).expect_err(flag);
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("tools[1].defer_loading")), "{flag}");
+                assert_eq!(error.message, "tools[1].defer_loading must be true or false.", "{flag}");
+            }
+            // The search tool of the hosted API stays refused, so its deferred tools cannot wait for a search.
+            let search = r#", "tools": [{"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}, {"name": "bash", "defer_loading": true}]"#;
+            assert_eq!(route(&request(search)).expect_err("a server tool").param.as_deref(), Some("tools"));
+        }
+    }
+
+    fn search_result(content: &str) -> String {
+        format!(
+            r#"{{"max_tokens": 16, "messages": [{{"role": "user", "content": "Q"}}, {{"role": "assistant", "content": [{{"type": "tool_use", "id": "t", "name": "ToolSearch", "input": {{}}}}]}},
+            {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "t", "content": {content}}}]}}]}}"#
+        )
+    }
+
+    #[test]
+    fn a_tool_reference_names_the_loaded_tool() {
+        for route in ROUTES {
+            let body = search_result(
+                r#"[{"type": "tool_reference", "tool_name": "mcp__demo__ping"}, {"type": "tool_reference", "tool_name": "WebFetch", "cache_control": null}, {"type": "text", "text": "2 of 9"}]"#,
+            );
+            let chat = route(&j(&body)).expect("a chat body");
+            assert_eq!(
+                chat.k("messages").n(2).k("content").as_str(),
+                Some("Tool loaded: mcp__demo__ping\nTool loaded: WebFetch\n2 of 9")
+            );
+            let name = |name: &str| format!(r#"{{"type": "tool_reference", "tool_name": "{name}"}}"#);
+            assert!(route(&j(&search_result(&format!("[{}]", name(&"n".repeat(64)))))).is_ok());
+            for block in [
+                r#"{"type": "tool_reference"}"#.to_string(),
+                r#"{"type": "tool_reference", "tool_name": 1}"#.into(),
+                r#"{"type": "tool_reference", "tool_name": "a", "other": 1}"#.into(),
+                name(""),
+                name(" "),
+                name("two words"),
+                name(r"ping\nTool loaded: other"),
+                name(r"ping\u0000"),
+                name(r"p\u00efng"),
+                name(&"n".repeat(65)),
+            ] {
+                let error = route(&j(&search_result(&format!("[{block}]")))).expect_err(&block);
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("messages")), "{block}");
+                assert!(!error.message.contains("Tool loaded"), "the error repeats no client value: {}", error.message);
+            }
+            // A tool_reference is a part of a tool result, never of a message.
+            let message = r#"{"max_tokens": 16, "messages": [{"role": "user", "content": [{"type": "tool_reference", "tool_name": "a"}]}]}"#;
+            assert_eq!(route(&j(message)).expect_err("a message block").param.as_deref(), Some("messages"));
+        }
+    }
+
+    #[test]
+    fn a_cache_mark_after_a_tool_reference_counts_the_reference_text() {
+        let marked = j(&search_result(
+            r#"[{"type": "tool_reference", "tool_name": "a"}, {"type": "tool_reference", "tool_name": "mcp__demo__ping"}, {"type": "text", "text": "bc", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "tail"}]"#,
+        ));
+        let chat = chat_body(&marked).expect("a chat body");
+        let end = chat.k("messages").n(2).k("content").as_str().and_then(|text| text.find("tail"));
+        let expected = CacheBreakpoint::MessagePart { msg_idx: 2, part_idx: 2, text_byte_end: end };
+        assert!(end.is_some());
+        assert_eq!(extract_cache_breakpoints(&marked), [expected]);
     }
 
     #[test]
