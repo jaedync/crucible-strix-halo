@@ -10,7 +10,7 @@ optimization. Thus, the Gufo 0.22.0 values on this page can be lower than values
 optimization flags. The Halogen values are unaffected: Halogen ran from the container image of its authors.
 
 **Dates and versions.** The Oct 23 to 26, 2026 tables below measure Halogen 0.18.14, Gufo 0.22.0, and Crucible. Each
-section names its Crucible build (v0.26.0 or an Oct 23 to 25 build). The [older comparison](#history-the-comparison-of-oct-17-to-19-2026)
+section names its Crucible build (an Oct 23 to 24 or Oct 25 build). The [older comparison](#history-the-comparison-of-oct-17-to-19-2026)
 measures Halogen 0.16.2, Gufo 0.9.0, and Crucible v0.22.0 on Oct 17 to 19, 2026. Newer rival releases exist (including
 Halogen 0.18.18 and Gufo v0.27.0, which adds log-probabilities; Gufo 0.22.0 returned none). See
 [Benchmarks](BENCHMARKS.md) for current Crucible v0.58.2 five-family measurements.

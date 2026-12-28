@@ -1533,7 +1533,6 @@ The exact published `a60dfe2` regression also returns zero and passes all five c
 Its two serial rates increase by 1.73% and 2.00%. Its two spec2 rates increase by 2.85% and 1.09%.
 Its 4K prefill rate increases by 12.42%, with an 11.04% lower compute TTFT.
 All five complete ID sequences match the frozen published baseline.
-The `a60dfe2` run exited zero and passed all five comparisons.
 This performance check does not replace the mandatory correctness gates.
 
 ## Historical engine measurements

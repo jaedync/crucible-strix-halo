@@ -21,7 +21,8 @@ Sampled decoding uses each family's vendor sampling preset.
 Multi-stream rates report aggregate decode throughput across active streams.
 Cold `16K` and `32K` prefill prompts use real non-repeating Crucible source code from commit `4450205` with unique nonces and `cache_control: "bypass"` (`cached=0`).
 All five families ran with `--lookup 0` and `--conversation-cache-mib 0`. In `v0.58.2`, `--lookup 0` is the shipped default for NemoChonk, while the other four swept families default to `--lookup 7`.
-NemoChonk Nano used the default `full-k54` EXL3 trunk with the default `native_prefill` overlay (lossless MXFP8 and 4-to-6-bit GDP projections) and `16,384`-row passes.
+NemoChonk Nano used the default `full-k54` EXL3 trunk with the `v0.58.2` lossless `native_prefill` overlay (native MXFP8 and bit-exact BF16 Huffman) and `16,384`-row passes.
+Starting in `v0.59.0`, the default `native_prefill` overlay packs GDP projections at 4 to 6 bits to save memory.
 See [results.json](results.json) for full artifact hashes, corpus hashes, sampling presets, and telemetry.
 
 <p>
