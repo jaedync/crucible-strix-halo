@@ -3,6 +3,7 @@
 #include "../engine/layers/prefill_moe_kset.h"
 #include <array>
 #include <cassert>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -66,4 +67,12 @@ int main() {
   static_assert(crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileRows) &&
                 crucible::PrefillMoeTileLaunch(8192) && crucible::PrefillMoeTileLaunch(8320) &&
                 crucible::PrefillMoeTileLaunch(32768));
+  // CRUCIBLE_MOE_DOWN_LIVE: on unless 0; any other word stops the engine.
+  static_assert(crucible::PrefillMoeDownLiveText(nullptr) && crucible::PrefillMoeDownLiveText("") &&
+                crucible::PrefillMoeDownLiveText("1") && !crucible::PrefillMoeDownLiveText("0"));
+  for (const char* bad : {"2", "on", "00"}) {
+    bool refused=false;
+    try { (void)crucible::PrefillMoeDownLiveText(bad); } catch (const std::invalid_argument&) { refused=true; }
+    assert(refused);
+  }
 }
