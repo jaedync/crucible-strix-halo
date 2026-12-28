@@ -3,9 +3,11 @@
 // open-fd cap (<= 1), POSIX_FADV_DONTNEED eviction, and fail-closed I/O error handling under ASan+UBSan.
 #pragma once
 
+#include "../../runtime/fatal.h"
 #include "pack_reader.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -15,11 +17,14 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace crucible::glm5next {
@@ -52,8 +57,91 @@ inline size_t Glm5NextSrcElemBytes(Glm5NextSrcDtype dt) noexcept {
   return dt == Glm5NextSrcDtype::kF32 ? 4u : 2u;
 }
 
+// The file that supplied the offsets of a plan. Another inode or size at the same path is another file.
+struct Glm5NextShardIdentity {
+  dev_t dev = 0;
+  ino_t ino = 0;
+  off_t size = 0;
+  bool valid = false;
+  // An open O_PATH descriptor. While it is open, the filesystem cannot give the inode number to another file.
+  std::shared_ptr<const detail::ScopedFd> pin = nullptr;
+  bool operator==(const Glm5NextShardIdentity& o) const noexcept {
+    return dev == o.dev && ino == o.ino && size == o.size && valid == o.valid;
+  }
+};
+using Glm5NextShardIdentityMap = std::map<std::string, Glm5NextShardIdentity>;
+
+// stat follows the shard links of a Hugging Face snapshot and does not block on a FIFO. The result is not valid when
+// the file is missing: the later open reports that with the shard name.
+inline Glm5NextShardIdentity StatGlm5NextShard(const std::string& path) {
+  struct stat sb{};
+  if (::stat(path.c_str(), &sb) != 0) return {};
+  if (!S_ISREG(sb.st_mode)) {
+    throw std::runtime_error("glm5_next stream_loader: not a regular file: " + st::BaseName(path));
+  }
+  return {sb.st_dev, sb.st_ino, sb.st_size, true};
+}
+
+inline Glm5NextShardIdentity PinGlm5NextShard(const std::string& path) {
+  auto pin = std::make_shared<const detail::ScopedFd>(::open(path.c_str(), O_PATH | O_CLOEXEC));
+  if (pin->fd < 0 && errno == ENOENT) return {};
+  struct stat sb{};
+  if (pin->fd < 0 || ::fstat(pin->fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+    throw std::runtime_error("glm5_next stream_loader: cannot open a regular file: " + st::BaseName(path));
+  }
+  return {sb.st_dev, sb.st_ino, sb.st_size, true, std::move(pin)};
+}
+
+// Take the identities before the first header read and compare them after the last one. Then the metadata, the plan and
+// the payload all come from the same files. Keep the map until the end of the upload: it pins the files.
+inline Glm5NextShardIdentityMap CaptureGlm5NextShards(const st::Checkpoint& ck) {
+  Glm5NextShardIdentityMap shards;
+  for (const auto& [name, file] : ck.IndexMap()) {
+    if (const auto [it, inserted] = shards.try_emplace(file); inserted) it->second = PinGlm5NextShard(ck.PathOf(file));
+  }
+  return shards;
+}
+
+inline void RequireUnchangedGlm5NextShards(const st::Checkpoint& ck, const Glm5NextShardIdentityMap& shards) {
+  for (const auto& [file, identity] : shards) {
+    if (StatGlm5NextShard(ck.PathOf(file)) != identity) {
+      throw std::runtime_error("glm5_next stream_loader: shard changed during validation: " + file);
+    }
+  }
+}
+
+inline size_t CheckedStreamMul(size_t a, size_t b, const std::string& what) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    throw std::overflow_error("glm5_next stream_loader: size overflow on " + what);
+  }
+  return a * b;
+}
+
+// Bytes of a trellis [in/16][out/16][TileDwords(k)] with dimensions that the tile loops can use.
+inline size_t Glm5NextTrellisBytes(int in_dim, int out_dim, int k, const std::string& what) {
+  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 || (out_dim % 128) != 0 || !crucible::LoadableExpertK(k)) {
+    throw std::runtime_error("glm5_next stream_loader: invalid EXL3 geometry or K on " + what);
+  }
+  const size_t tiles = CheckedStreamMul(static_cast<size_t>(in_dim / 16), static_cast<size_t>(out_dim / 16), what);
+  return CheckedStreamMul(tiles, static_cast<size_t>(crucible::TileDwords(k)) * sizeof(uint32_t), what);
+}
+
+struct Glm5NextSplitKvElems {
+  size_t uk = 0, uv = 0, total = 0;
+  Glm5NextSplitKvElems(int H, int Dk, int Dv, int R, const std::string& what) {
+    if (H <= 0 || Dk <= 0 || Dv <= 0 || R <= 0) {
+      throw std::runtime_error("glm5_next stream_loader: invalid SplitKv geometry on " + what);
+    }
+    const size_t rows = CheckedStreamMul(static_cast<size_t>(H), static_cast<size_t>(R), what);
+    total = CheckedStreamMul(rows, static_cast<size_t>(Dk) + static_cast<size_t>(Dv), what);
+    uk = rows * static_cast<size_t>(Dk);
+    uv = rows * static_cast<size_t>(Dv);
+  }
+};
+
 struct Glm5NextUploadOp {
   std::string shard;
+  Glm5NextShardIdentity shard_id;
   uint64_t file_offset = 0;
   size_t file_bytes = 0;
   uint8_t* dst = nullptr;
@@ -93,6 +181,7 @@ inline Glm5NextUploadOp MakeRawDirectOp(st::Checkpoint& ck, const std::string& n
   }
   Glm5NextUploadOp op;
   op.shard = ti.file;
+  op.shard_id = StatGlm5NextShard(ck.PathOf(ti.file));
   op.file_offset = ti.begin;
   op.file_bytes = bytes;
   op.dst = dst;
@@ -105,13 +194,16 @@ inline Glm5NextUploadOp MakeRawDirectOp(st::Checkpoint& ck, const std::string& n
 inline Glm5NextUploadOp MakeExl3TrellisOp(st::Checkpoint& ck, const std::string& name, uint8_t* dst,
                                           int in_dim, int out_dim, int k) {
   const st::TensorInfo ti = ck.Info(name);
-  const size_t n_tiles = static_cast<size_t>(in_dim / 16) * static_cast<size_t>(out_dim / 16);
-  const size_t bytes = n_tiles * static_cast<size_t>(crucible::TileDwords(k)) * sizeof(uint32_t);
+  const size_t bytes = Glm5NextTrellisBytes(in_dim, out_dim, k, name);
+  if (ti.dtype != "I16" || ti.shape != std::vector<int64_t>{in_dim / 16, out_dim / 16, 2 * crucible::TileDwords(k)}) {
+    throw std::runtime_error("glm5_next stream_loader: trellis dtype or shape mismatch on " + name);
+  }
   if (static_cast<size_t>(ti.end - ti.begin) != bytes) {
     throw std::runtime_error("glm5_next stream_loader: trellis byte count mismatch on " + name);
   }
   Glm5NextUploadOp op;
   op.shard = ti.file;
+  op.shard_id = StatGlm5NextShard(ck.PathOf(ti.file));
   op.file_offset = ti.begin;
   op.file_bytes = bytes;
   op.dst = dst;
@@ -130,16 +222,17 @@ inline Glm5NextUploadOp MakeToF32Op(st::Checkpoint& ck, const std::string& name,
   if (sdt == Glm5NextSrcDtype::kI16) {
     throw std::runtime_error("glm5_next stream_loader: integer dtype I16 not allowed for F32 op on " + name);
   }
-  const size_t file_bytes = elems * Glm5NextSrcElemBytes(sdt);
+  const size_t file_bytes = CheckedStreamMul(elems, Glm5NextSrcElemBytes(sdt), name);
   if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
     throw std::runtime_error("glm5_next stream_loader: F32 source byte mismatch on " + name);
   }
   Glm5NextUploadOp op;
   op.shard = ti.file;
+  op.shard_id = StatGlm5NextShard(ck.PathOf(ti.file));
   op.file_offset = ti.begin;
   op.file_bytes = file_bytes;
   op.dst = dst;
-  op.dst_bytes = elems * sizeof(float);
+  op.dst_bytes = CheckedStreamMul(elems, sizeof(float), name);
   op.elems = elems;
   op.kind = (sdt == Glm5NextSrcDtype::kF32) ? Glm5NextUploadOpKind::kRawDirect : Glm5NextUploadOpKind::kToF32;
   op.src_dtype = sdt;
@@ -152,16 +245,17 @@ inline Glm5NextUploadOp MakeToF16Op(st::Checkpoint& ck, const std::string& name,
   if (sdt == Glm5NextSrcDtype::kI16) {
     throw std::runtime_error("glm5_next stream_loader: integer dtype I16 not allowed for F16 op on " + name);
   }
-  const size_t file_bytes = elems * Glm5NextSrcElemBytes(sdt);
+  const size_t file_bytes = CheckedStreamMul(elems, Glm5NextSrcElemBytes(sdt), name);
   if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
     throw std::runtime_error("glm5_next stream_loader: F16 source byte mismatch on " + name);
   }
   Glm5NextUploadOp op;
   op.shard = ti.file;
+  op.shard_id = StatGlm5NextShard(ck.PathOf(ti.file));
   op.file_offset = ti.begin;
   op.file_bytes = file_bytes;
   op.dst = dst;
-  op.dst_bytes = elems * sizeof(uint16_t);
+  op.dst_bytes = CheckedStreamMul(elems, sizeof(uint16_t), name);
   op.elems = elems;
   op.kind = (sdt == Glm5NextSrcDtype::kF16) ? Glm5NextUploadOpKind::kRawDirect : Glm5NextUploadOpKind::kToF16;
   op.src_dtype = sdt;
@@ -174,16 +268,17 @@ inline Glm5NextUploadOp MakeToBf16Op(st::Checkpoint& ck, const std::string& name
   if (sdt == Glm5NextSrcDtype::kI16) {
     throw std::runtime_error("glm5_next stream_loader: integer dtype I16 not allowed for BF16 op on " + name);
   }
-  const size_t file_bytes = elems * Glm5NextSrcElemBytes(sdt);
+  const size_t file_bytes = CheckedStreamMul(elems, Glm5NextSrcElemBytes(sdt), name);
   if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
     throw std::runtime_error("glm5_next stream_loader: BF16 source byte mismatch on " + name);
   }
   Glm5NextUploadOp op;
   op.shard = ti.file;
+  op.shard_id = StatGlm5NextShard(ck.PathOf(ti.file));
   op.file_offset = ti.begin;
   op.file_bytes = file_bytes;
   op.dst = dst;
-  op.dst_bytes = elems * sizeof(uint16_t);
+  op.dst_bytes = CheckedStreamMul(elems, sizeof(uint16_t), name);
   op.elems = elems;
   op.kind = (sdt == Glm5NextSrcDtype::kBf16) ? Glm5NextUploadOpKind::kRawDirect : Glm5NextUploadOpKind::kToBf16;
   op.src_dtype = sdt;
@@ -197,20 +292,21 @@ inline Glm5NextUploadOp MakeSplitKvF16Op(st::Checkpoint& ck, const std::string& 
   if (sdt == Glm5NextSrcDtype::kI16) {
     throw std::runtime_error("glm5_next stream_loader: integer dtype I16 not allowed for SplitKv op on " + name);
   }
-  const size_t total_elems = static_cast<size_t>(H) * static_cast<size_t>(Dk + Dv) * static_cast<size_t>(R);
-  const size_t file_bytes = total_elems * Glm5NextSrcElemBytes(sdt);
+  const Glm5NextSplitKvElems split(H, Dk, Dv, R, name);
+  const size_t file_bytes = CheckedStreamMul(split.total, Glm5NextSrcElemBytes(sdt), name);
   if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
     throw std::runtime_error("glm5_next stream_loader: SplitKv byte mismatch on " + name);
   }
   Glm5NextUploadOp op;
   op.shard = ti.file;
+  op.shard_id = StatGlm5NextShard(ck.PathOf(ti.file));
   op.file_offset = ti.begin;
   op.file_bytes = file_bytes;
   op.dst = dst_uk;
   op.dst2 = dst_uv;
-  op.dst_bytes = static_cast<size_t>(H) * static_cast<size_t>(Dk) * static_cast<size_t>(R) * sizeof(uint16_t);
-  op.dst2_bytes = static_cast<size_t>(H) * static_cast<size_t>(Dv) * static_cast<size_t>(R) * sizeof(uint16_t);
-  op.elems = total_elems;
+  op.dst_bytes = split.uk * sizeof(uint16_t);  // at most file_bytes
+  op.dst2_bytes = split.uv * sizeof(uint16_t);
+  op.elems = split.total;
   op.kind = Glm5NextUploadOpKind::kSplitKvF16;
   op.src_dtype = sdt;
   op.p0 = H;
@@ -247,15 +343,66 @@ inline float DecodeSrcFloat(const uint8_t* src, size_t idx, Glm5NextSrcDtype dt)
   return (dt == Glm5NextSrcDtype::kBf16) ? detail::Bf16BitsToF32(b) : crucible::EmbedF16ToF32(b);
 }
 
-struct ScopedFd {
-  int fd = -1;
-  explicit ScopedFd(int f) : fd(f) {}
-  ~ScopedFd() {
-    if (fd >= 0) close(fd);
+using ScopedFd = detail::ScopedFd;
+
+// The upload loops derive every read and write from these fields, so check all operations before the first upload.
+inline void CheckUploadOp(const Glm5NextUploadOp& op) {
+  const size_t src_bytes = Glm5NextSrcElemBytes(op.src_dtype);
+  const auto converts_to = [&](size_t dst_elem_bytes) {
+    return op.src_dtype != Glm5NextSrcDtype::kI16 && op.file_bytes == CheckedStreamMul(op.elems, src_bytes, op.shard) &&
+           op.dst_bytes == CheckedStreamMul(op.elems, dst_elem_bytes, op.shard);
+  };
+  bool ok = false;
+  switch (op.kind) {
+    case Glm5NextUploadOpKind::kRawDirect:
+      ok = op.dst_bytes == op.file_bytes;
+      break;
+    case Glm5NextUploadOpKind::kExl3Trellis:
+      ok = op.file_bytes == Glm5NextTrellisBytes(op.p0, op.p1, op.p2, op.shard) && op.dst_bytes == op.file_bytes;
+      break;
+    case Glm5NextUploadOpKind::kToF32:
+      ok = converts_to(sizeof(float));
+      break;
+    case Glm5NextUploadOpKind::kToF16:
+    case Glm5NextUploadOpKind::kToBf16:
+      ok = converts_to(sizeof(uint16_t));
+      break;
+    case Glm5NextUploadOpKind::kSplitKvF16: {
+      const Glm5NextSplitKvElems split(op.p0, op.p1, op.p2, op.p3, op.shard);
+      ok = op.src_dtype != Glm5NextSrcDtype::kI16 && op.elems == split.total &&
+           op.file_bytes == CheckedStreamMul(split.total, src_bytes, op.shard) &&
+           op.dst_bytes == split.uk * sizeof(uint16_t) && op.dst2_bytes == split.uv * sizeof(uint16_t) && op.dst2;
+      break;
+    }
   }
-  ScopedFd(const ScopedFd&) = delete;
-  ScopedFd& operator=(const ScopedFd&) = delete;
-};
+  if (!ok || (op.file_bytes != 0 && !op.dst)) {
+    throw std::runtime_error("glm5_next stream_loader: inconsistent upload operation on " + op.shard);
+  }
+}
+
+// The open shard must be the file that supplied the offsets, and it must hold every byte range of the plan.
+inline void CheckOpenShard(int fd, const std::string& shard, const std::vector<Glm5NextUploadOp>& ops,
+                           const std::vector<size_t>& indices, const Glm5NextShardIdentityMap* expected_shards) {
+  struct stat sb{};
+  if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0) {
+    throw std::runtime_error("glm5_next stream_loader: not a regular shard file: " + shard);
+  }
+  const Glm5NextShardIdentity actual{sb.st_dev, sb.st_ino, sb.st_size, true};
+  bool same = true;
+  if (expected_shards) {
+    const auto expected = expected_shards->find(shard);
+    same = expected != expected_shards->end() && expected->second == actual;
+  }
+  const uint64_t size = static_cast<uint64_t>(sb.st_size);
+  for (const size_t i : indices) {
+    const auto& op = ops[i];
+    same = same && (!op.shard_id.valid || op.shard_id == actual);
+    if (op.file_offset > size || op.file_bytes > size - op.file_offset) {
+      throw std::runtime_error("glm5_next stream_loader: upload range lies outside shard " + shard);
+    }
+  }
+  if (!same) throw std::runtime_error("glm5_next stream_loader: shard changed after validation: " + shard);
+}
 
 struct DefaultStageProvider {
   std::vector<std::vector<uint8_t>> stages;
@@ -276,12 +423,16 @@ struct DefaultStageProvider {
 // Evicts Linux page cache via POSIX_FADV_DONTNEED after every bounded window and after each shard.
 // DeviceSink must provide Copy1D(dst, src, bytes, worker) and Copy2D(dst, dpitch, src, spitch, width, height, worker).
 // StageProvider (optional) provides StageFor(worker, need_bytes) -> uint8_t* (e.g. pinned hipHostMalloc buffer).
+// expected_shards (optional) holds the identity of every shard at validation time.
 template <class DeviceSink, class StageProvider = stream_detail::DefaultStageProvider>
 inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, const std::vector<Glm5NextUploadOp>& ops,
                                                      const Glm5NextStreamConfig& cfg, DeviceSink& sink,
-                                                     StageProvider* stage_provider = nullptr) {
+                                                     StageProvider* stage_provider = nullptr,
+                                                     const Glm5NextShardIdentityMap* expected_shards = nullptr) {
   Glm5NextStreamStats stats;
   if (ops.empty()) return stats;
+  for (const auto& op : ops) stream_detail::CheckUploadOp(op);
+  const crucible::FatalMode caller_fatal_mode = crucible::CurrentFatalMode();
 
   const int workers = std::max(1, cfg.num_workers);
   const size_t stage_bytes = std::max<size_t>(4096u, cfg.stage_bytes);
@@ -363,7 +514,8 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
       } else {
         // Large matrix (e.g. 476 MB lm_head): stream A-strips <= stage_bytes and upload via 2D strided Copy2D!
         large_exl3_ops.fetch_add(1, std::memory_order_relaxed);
-        const int a_chunk = std::max(1, std::min(A, static_cast<int>(stage_bytes / std::max<size_t>(1u, row_bytes))));
+        const int a_chunk =
+            static_cast<int>(std::clamp<size_t>(stage_bytes / row_bytes, 1u, static_cast<size_t>(A)));
         const size_t need = static_cast<size_t>(a_chunk) * row_bytes;
         uint8_t* raw = ensure_raw(need);
         uint8_t* stage = stage_provider->StageFor(w, need);
@@ -434,13 +586,13 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
     if (op.kind == Glm5NextUploadOpKind::kSplitKvF16) {
       const int H = op.p0, Dk = op.p1, Dv = op.p2, R = op.p3;
       const size_t src_eb = Glm5NextSrcElemBytes(op.src_dtype);
-      const size_t head_elems = static_cast<size_t>(Dk + Dv) * static_cast<size_t>(R);
+      const size_t head_elems = (static_cast<size_t>(Dk) + static_cast<size_t>(Dv)) * static_cast<size_t>(R);
       const size_t uk_elems = static_cast<size_t>(Dk) * static_cast<size_t>(R);
       const size_t uv_elems = static_cast<size_t>(Dv) * static_cast<size_t>(R);
       const size_t head_src_bytes = head_elems * src_eb;
       const size_t head_dst_bytes = head_elems * sizeof(uint16_t);
-      const int h_chunk = std::max(
-          1, std::min(H, static_cast<int>(stage_bytes / std::max<size_t>(1u, std::max(head_src_bytes, head_dst_bytes)))));
+      const int h_chunk = static_cast<int>(
+          std::clamp<size_t>(stage_bytes / std::max(head_src_bytes, head_dst_bytes), 1u, static_cast<size_t>(H)));
       const bool per_chunk_evict = H > h_chunk;
       uint8_t* raw = ensure_raw(static_cast<size_t>(h_chunk) * head_src_bytes);
       uint8_t* stage = stage_provider->StageFor(w, static_cast<size_t>(h_chunk) * head_dst_bytes);
@@ -488,11 +640,12 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
 
   for (const auto& [shard, indices] : by_shard) {
     const std::string path = (shard.find('/') == std::string::npos) ? (dir + "/" + shard) : shard;
-    const int raw_fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const stream_detail::ScopedFd fd_guard(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    const int raw_fd = fd_guard.fd;
     if (raw_fd < 0) {
       throw std::runtime_error("glm5_next stream_loader: cannot open shard " + shard + ": " + std::strerror(errno));
     }
-    stream_detail::ScopedFd fd_guard(raw_fd);
+    stream_detail::CheckOpenShard(raw_fd, shard, ops, indices, expected_shards);
     stats.max_open_shard_fds = std::max<size_t>(stats.max_open_shard_fds, 1u);
     (void)posix_fadvise(raw_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
@@ -504,14 +657,14 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
       size_t win_bytes = 0;
       while (pos < indices.size()) {
         const auto& op = ops[indices[pos]];
-        if (pos > win_start_idx && win_bytes + op.file_bytes > window_bytes) break;
+        if (pos > win_start_idx && op.file_bytes > window_bytes - win_bytes) break;
         win_bytes += op.file_bytes;
         win_file_end = std::max(win_file_end, op.file_offset + op.file_bytes);
         ++pos;
         if (win_bytes >= window_bytes) break;
       }
       const size_t win_count = pos - win_start_idx;
-      const int active_workers = std::min<int>(workers, static_cast<int>(win_count));
+      const int active_workers = static_cast<int>(std::min(static_cast<size_t>(workers), win_count));
       if (active_workers <= 1) {
         for (size_t k = 0; k < win_count; ++k) run_op(raw_fd, ops[indices[win_start_idx + k]], 0);
       } else {
@@ -519,6 +672,7 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
         std::exception_ptr first_err;
         std::mutex err_mu;
         auto worker_fn = [&](int w) {
+          const crucible::FatalScope fatal_scope(caller_fatal_mode);
           try {
             for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < win_count;) {
               run_op(raw_fd, ops[indices[win_start_idx + k]], w);

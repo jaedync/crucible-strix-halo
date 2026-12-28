@@ -9,6 +9,8 @@
 #include "../../engine/model/deepseekv41/dspark.h"
 #include "synthetic_ckpt.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <tuple>
@@ -422,10 +425,288 @@ static void CheckRexl3(const fs::path& dir, bool split) {
   }
 }
 
+struct CountingSink : HostDeviceSink {
+  std::atomic<int> copies{0};
+  void Copy1D(uint8_t* dst, const uint8_t* src, size_t bytes, int worker) {
+    copies.fetch_add(1);
+    HostDeviceSink::Copy1D(dst, src, bytes, worker);
+  }
+};
+
+template <class Fn>
+static bool Throws(Fn&& fn) {
+  try {
+    fn();
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
+}
+
+// True when the plan uploads. A rejected plan must not have sent a single byte to the device.
+static bool Uploads(const fs::path& dir, const std::vector<Dsv41UploadOp>& ops) {
+  CountingSink sink;
+  const bool threw = Throws([&] { (void)ExecuteDsv41StreamPlan(dir.string(), ops, {1, 4096, 4096}, sink); });
+  CHECK(threw == (sink.copies == 0));
+  return !threw;
+}
+
+// SEC-17: the offsets of a plan hold only for the shard files that validation read.
+static void CheckShardIdentity(const fs::path& dir) {
+  fs::create_directories(dir);
+  const fs::path shard = dir / "a.safetensors", next = dir / "next";
+  const RawTensorSpec one{"w", "F32", {16}, std::vector<uint8_t>(64, 0x11)};
+  const RawTensorSpec two{"w", "F32", {16}, std::vector<uint8_t>(64, 0x22)};
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map":{"w":"a.safetensors"}})";
+  std::vector<uint8_t> got(64);
+  WriteShard(shard, {one});
+  {
+    st::Checkpoint index(dir.string());
+    Dsv41TensorReader reader(index);
+    (void)reader.Info("w");
+    index.EvictAndReleaseAll();
+    const auto plan = [&] { return std::vector{MakeDsv41RawDirectOp(reader, "w", got.data(), got.size())}; };
+    CHECK(Uploads(dir, plan()) && got == one.bytes);
+    WriteShard(next, {two});
+    fs::rename(next, shard);  // after validation, before the plan: same name and size, another inode
+    CHECK(!Uploads(dir, plan()));
+  }
+  {
+    // The marker prefetch reads the shard headers before any other call, so it must take the identity too.
+    const fs::path sub = dir / "prefetch";
+    const RawTensorSpec marker{"w.mul1", "I32", {1}, std::vector<uint8_t>(4)};
+    fs::create_directories(sub);
+    std::ofstream(sub / "model.safetensors.index.json")
+        << R"({"weight_map":{"w":"a.safetensors","w.mul1":"a.safetensors"}})";
+    WriteShard(sub / "a.safetensors", {one, marker});
+    st::Checkpoint index(sub.string());
+    Dsv41TensorReader reader(index);
+    reader.PrefetchMarkers();
+    WriteShard(next, {two, marker});
+    fs::rename(next, sub / "a.safetensors");
+    CHECK(!Uploads(sub, {MakeDsv41RawDirectOp(reader, "w", got.data(), got.size())}));
+  }
+  {
+    st::Checkpoint index(dir.string());
+    Dsv41TensorReader reader(index);
+    const std::vector ops{MakeDsv41RawDirectOp(reader, "w", got.data(), got.size())};
+    index.EvictAndReleaseAll();
+    fs::remove(shard);  // ext4 gives a free inode number to the next file
+    WriteShard(shard, {two});
+    CHECK(!Uploads(dir, ops));
+  }
+  const auto direct = [&] {
+    st::Checkpoint index(dir.string());
+    return std::vector{MakeDsv41RawDirectOp(index, "w", got.data(), got.size())};
+  };
+  auto ops = direct();
+  CHECK(Uploads(dir, ops) && got == two.bytes);
+  WriteShard(next, {one});
+  fs::rename(next, shard);
+  CHECK(!Uploads(dir, ops));
+  auto mixed = direct();
+  mixed.push_back(ops[0]);
+  CHECK(!Uploads(dir, mixed));  // two identities for one shard
+  ops = direct();
+  fs::remove(shard);
+  CHECK(::mkfifo(shard.c_str(), 0600) == 0);
+  CHECK(!Uploads(dir, ops));
+  // A Hugging Face snapshot links each shard to a blob. The blob is the identity.
+  fs::remove(shard);
+  WriteShard(dir / "blob_a", {one});
+  WriteShard(dir / "blob_b", {two});
+  fs::create_symlink("blob_a", shard);
+  ops = direct();
+  CHECK(Uploads(dir, ops) && got == one.bytes);
+  fs::remove(shard);
+  fs::create_symlink("blob_b", shard);
+  CHECK(!Uploads(dir, ops));
+}
+
+// SEC-17: FP8 scale and weight shards. A tile that overflows FP32 must stop the load before the first upload.
+static void CheckFp8BeforeUpload(const fs::path& dir) {
+  fs::create_directories(dir);
+  RawTensorSpec w{"proj.weight", "F8_E4M3", {64, 96}, std::vector<uint8_t>(64 * 96, 0x38)};
+  RawTensorSpec s{"proj.scale", "F8_E8M0", {2, 3}, std::vector<uint8_t>(6, 127)};
+  std::ofstream(dir / "model.safetensors.index.json")
+      << R"({"weight_map":{"proj.weight":"a.safetensors","proj.scale":"b.safetensors"}})";
+  std::vector<uint8_t> codes(w.bytes.size()), scales(s.bytes.size());
+  const auto plan = [&](Dsv41TensorReader& reader) {
+    return std::vector{MakeDsv41RawDirectOp(reader, w.name, codes.data(), codes.size()),
+                       MakeDsv41RawDirectOp(reader, s.name, scales.data(), scales.size())};
+  };
+  const auto uploads = [&] {
+    WriteShard(dir / "a.safetensors", {w});
+    WriteShard(dir / "b.safetensors", {s});
+    st::Checkpoint index(dir.string());
+    Dsv41TensorReader reader(index);
+    return Uploads(dir, plan(reader));
+  };
+  s.bytes.back() = 254;
+  CHECK(uploads());  // 1.0 * 2^127
+  w.bytes.back() = 0x7e;
+  s.bytes.back() = 247;
+  CHECK(!uploads());  // 448 * 2^120
+  w.bytes.back() = 0x38;
+  s.bytes.back() = 255;
+  CHECK(!uploads());  // a NaN scale
+  s.bytes.back() = 254;
+  CHECK(uploads());
+
+  // The large scale makes the check open the weight shard, also when the plan holds only the scale.
+  for (const char* name : {"a.safetensors", "b.safetensors"}) {
+    st::Checkpoint index(dir.string());
+    Dsv41TensorReader reader(index);
+    const auto ops = plan(reader);
+    const auto& spec = name[0] == 'a' ? w : s;
+    WriteShard(dir / "next", {spec});
+    fs::rename(dir / "next", dir / name);
+    CHECK(!Uploads(dir, ops));
+    CHECK(!Uploads(dir, {ops[1]}));
+    std::vector<uint8_t> bytes(spec.bytes.size());
+    CHECK(Throws([&] { reader.ReadBytes(spec.name, bytes.data(), bytes.size()); }));
+    fs::remove(dir / name);
+    {
+      WriteShard(dir / name, {spec});
+      st::Checkpoint fresh(dir.string());
+      Dsv41TensorReader fresh_reader(fresh);
+      const auto fresh_ops = plan(fresh_reader);
+      fs::remove(dir / name);
+      WriteShard(dir / name, {spec});  // can have the same inode number, as above
+      CHECK(!Uploads(dir, fresh_ops));
+      fs::remove(dir / name);
+    }
+    CHECK(::mkfifo((dir / name).c_str(), 0600) == 0);
+    CHECK(!Uploads(dir, ops));
+    CHECK(Throws([&] { reader.ReadBytes(spec.name, bytes.data(), bytes.size()); }));
+    fs::remove(dir / name);
+    WriteShard(dir / name, {spec});
+  }
+
+  // A write in place keeps the identity of the file. The check after the upload finds the new overflow.
+  w.bytes.back() = 0x7e;
+  s.bytes.back() = 246;
+  CHECK(uploads());
+  struct RewritingSink : HostDeviceSink {
+    fs::path scales;
+    void Copy1D(uint8_t* dst, const uint8_t* src, size_t bytes, int worker) {
+      std::fstream file(scales, std::ios::in | std::ios::out | std::ios::binary);
+      file.seekp(-1, std::ios::end).put(static_cast<char>(247));
+      CHECK(file.good());
+      HostDeviceSink::Copy1D(dst, src, bytes, worker);
+    }
+  } sink;
+  sink.scales = dir / "b.safetensors";
+  st::Checkpoint index(dir.string());
+  Dsv41TensorReader reader(index);
+  CHECK(Throws([&] { (void)ExecuteDsv41StreamPlan(dir.string(), plan(reader), {1, 4096, 4096}, sink); }));
+}
+
+// API-OVF-08: the stage size and every byte range are checked before the first upload.
+static void CheckStreamRanges(const fs::path& dir) {
+  fs::create_directories(dir);
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map":{"w":"a.safetensors"}})";
+  WriteShard(dir / "a.safetensors", {{"w", "BF16", {8}, std::vector<uint8_t>(16)}});
+  Dsv41UploadOp exl3;
+  exl3.kind = Dsv41UploadOpKind::kExl3Trellis;
+  const auto stage_rejects = [&](int out, int k) {
+    exl3.p1 = out;
+    exl3.p2 = k;
+    return Throws([&] { (void)Dsv41StageBytes({exl3}, {}); });
+  };
+  CHECK(!stage_rejects(256, 4));
+  for (const auto& [out, k] : {std::pair{0, 4}, {-256, 4}, {100, 4}, {256, 0}, {256, 9}, {256, -4}}) {
+    CHECK(stage_rejects(out, k));
+  }
+  st::Checkpoint ck(dir.string());
+  std::vector<uint8_t> dst(64);
+  const auto good = MakeDsv41ToF32Op(ck, "w", dst.data(), 8);
+  const auto rejects = [&](auto mutate) {
+    std::vector ops{good, good};
+    mutate(ops[1]);
+    return !Uploads(dir, ops);
+  };
+  CHECK(!rejects([](auto&) {}));
+  CHECK(rejects([](auto& op) { op.file_offset = std::numeric_limits<uint64_t>::max() - 8; }));
+  CHECK(rejects([](auto& op) { op.elems = 1 << 20; }));
+  CHECK(rejects([](auto& op) { op.dst_bytes = 8; }));
+  CHECK(rejects([](auto& op) { op.kind = Dsv41UploadOpKind::kExl3Trellis, op.p0 = -128, op.p1 = 128, op.p2 = 4; }));
+}
+
+// GLM5-FATAL-06: a device fault on an upload worker must follow the fatal mode of the caller. The sink has no scope.
+static void CheckWorkerFatalMode(const fs::path& dir) {
+  fs::create_directories(dir);
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map":{"w":"a.safetensors"}})";
+  WriteShard(dir / "a.safetensors", {{"w", "F32", {16}, std::vector<uint8_t>(64)}});
+  struct FaultSink {
+    std::atomic<int> faults{0};
+    void Copy1D(uint8_t*, const uint8_t*, size_t, int worker) {
+      if (worker == 0) {  // leave operations for a background worker
+        faults.wait(0);
+        return;
+      }
+      faults.fetch_add(1);
+      faults.notify_all();
+      crucible::Fatal(crucible::FatalKind::kDevice, 1, "simulated upload worker fault");
+    }
+    void Copy2D(uint8_t*, size_t, const uint8_t*, size_t, size_t, size_t, int w) { Copy1D(nullptr, nullptr, 0, w); }
+  } sink;
+  st::Checkpoint ck(dir.string());
+  std::vector<uint8_t> dst(64);
+  const std::vector<Dsv41UploadOp> ops(8, MakeDsv41RawDirectOp(ck, "w", dst.data(), dst.size()));
+  const crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  bool caught = false;
+  try {
+    (void)ExecuteDsv41StreamPlan(dir.string(), ops, {4, 4096, 4096}, sink);
+  } catch (const crucible::FatalError& e) {
+    caught = e.Kind() == crucible::FatalKind::kDevice;
+  }
+  CHECK(caught && sink.faults > 0);
+}
+
+// CFG-IO-07: config.json is a regular file of at most 4 MiB. The open must not block on a FIFO.
+static void CheckConfigReadIsBounded(const fs::path& dir) {
+  fs::create_directories(dir);
+  const fs::path config = dir / "config.json";
+  const std::string json = R"({"model_type":"deepseek_v41"})";
+  constexpr size_t kLimit = size_t(4) << 20;
+  const auto load_error = [&]() -> std::string {
+    try {
+      (void)LoadDeepseekV41Config(dir.string());
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+    return "";
+  };
+  const auto rejected = [&](const char* reason) {
+    const bool ok = !IsDeepseekV41Checkpoint(dir.string()) && load_error().find(reason) != std::string::npos;
+    fs::remove_all(config);
+    return ok;
+  };
+  CHECK(rejected("cannot open"));
+  std::ofstream(dir / "blob") << json;
+  fs::create_symlink("blob", config);  // a Hugging Face snapshot links into ../../blobs
+  CHECK(IsDeepseekV41Checkpoint(dir.string()) && load_error().empty());
+  fs::remove(config);
+  std::ofstream(config) << json << std::string(kLimit - json.size(), ' ');
+  CHECK(IsDeepseekV41Checkpoint(dir.string()) && load_error().empty());
+  std::ofstream(config, std::ios::app) << ' ';
+  CHECK(rejected("4 MiB"));
+  fs::create_directory(config);
+  CHECK(rejected("not a regular file"));
+  CHECK(::mkfifo(config.c_str(), 0600) == 0);
+  CHECK(rejected("not a regular file"));
+}
+
 int main() {
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_stream_" + std::to_string(::getpid()));
   fs::remove_all(base);
   fs::create_directories(base);
+  CheckShardIdentity(base / "identity");
+  CheckFp8BeforeUpload(base / "fp8-before-upload");
+  CheckStreamRanges(base / "ranges");
+  CheckWorkerFatalMode(base / "fatal-mode");
+  CheckConfigReadIsBounded(base / "config-io");
   CheckBlockScales(base / "block-scales");
   CheckRexl3(base / "unsplit-fp8", false);
   CheckRexl3(base / "split-fp8", true);

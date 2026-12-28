@@ -8,6 +8,8 @@
 #include "gfx11_dot_reference.h"
 #include "synthetic_ckpt.h"
 
+#include <sys/stat.h>
+
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -16,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <new>
 #include <random>
 #include <string>
@@ -579,8 +582,118 @@ static void TestEngramHashNeedsTokenMap() {
   CHECK(no_layers.ComputeHashes({5, 11, 23}, 0).empty());
 }
 
+// SEC-21: only regular files inside the checkpoint directory can supply sidecar rows. A symlink at any level of the
+// sidecar layout is an error, and only a missing root file moves the lookup to external_engram/.
+static void CheckSidecarContainment() {
+  using test_util::RawTensor;
+  using test_util::WriteSafetensorsFile;
+  const auto base = fs::temp_directory_path() / ("crucible_eng_contain_" + std::to_string(::getpid()));
+  const auto dir = base / "ckpt", nested = dir / "external_engram", outside = base / "outside";
+  fs::create_directories(dir);
+  fs::create_directories(outside);
+  const RawTensor w{"layers.1.engram.embed.weight", "F8_E4M3", {2, 256}, std::vector<uint8_t>(512, 0x38)};
+  const RawTensor s{"layers.1.engram.embed.scale", "F8_E8M0", {2, 8}, std::vector<uint8_t>(16, 128)};
+  const std::string leaf = "rows.safetensors";
+  const std::string map = "{\"weight_map\":{\"" + w.name + "\":\"" + leaf + "\",\"" + s.name + "\":\"" + leaf + "\"}}";
+  std::ofstream(dir / "model.safetensors.index.json") << R"({"weight_map":{}})";
+  std::ofstream(dir / "external_engram.json") << map;
+  DeepseekV41Config cfg;
+  cfg.engram_layer_ids = {1};
+  cfg.engram_num_embeddings = {2};
+  EngramSsdTable table;
+  const int before = CountOpenFds();
+  const auto opens = [&] {
+    st::Checkpoint ck(dir.string());
+    bool ok = true;
+    try {
+      table.Open(ck, cfg);
+    } catch (const std::runtime_error&) {
+      ok = false;
+    }
+    CHECK(table.IsOpen() == ok && CountOpenFds() == before + (ok ? 1 : 0));
+    table.Close();
+    return ok;
+  };
+  WriteSafetensorsFile(outside / leaf, {w, s});
+  CHECK(!opens());  // no shard at either location
+  fs::create_directories(nested);
+  WriteSafetensorsFile(nested / leaf, {w, s});
+  CHECK(opens());
+  fs::create_symlink("missing", dir / leaf);
+  CHECK(!opens());  // a dangling root symlink is not a missing file
+  fs::remove(dir / leaf);
+  fs::create_symlink(outside / leaf, dir / leaf);
+  CHECK(!opens());
+  fs::remove(dir / leaf);
+  CHECK(::mkfifo((dir / leaf).c_str(), 0600) == 0);
+  CHECK(!opens());
+  fs::remove(dir / leaf);
+  fs::remove(nested / leaf);
+  fs::create_symlink(outside / leaf, nested / leaf);
+  CHECK(!opens());
+  fs::remove_all(nested);
+  fs::create_directory_symlink(outside, nested);
+  CHECK(!opens());  // the directory itself leaves the checkpoint
+  fs::remove(nested);
+  fs::rename(dir / "external_engram.json", outside / "map.json");
+  WriteSafetensorsFile(dir / leaf, {w, s});
+  fs::create_symlink(outside / "map.json", dir / "external_engram.json");
+  CHECK(!opens());
+  fs::remove(dir / "external_engram.json");
+
+  // An indexed shard is a normal checkpoint file: a Hugging Face snapshot links it, and a FIFO must not block.
+  std::ofstream(dir / "model.safetensors.index.json") << map;
+  CHECK(opens());
+  fs::remove(dir / leaf);
+  fs::create_symlink(outside / leaf, dir / leaf);
+  CHECK(opens());
+  fs::remove(dir / leaf);
+  CHECK(::mkfifo((dir / leaf).c_str(), 0600) == 0);
+  CHECK(!opens());
+  fs::remove_all(base);
+}
+
+// API-OVF-08: positions, token maps and bucket layouts outside the model limits stop before the arithmetic wraps.
+static void TestEngramHashBounds() {
+  DeepseekV41Config tiny;
+  tiny.geom = kDeepseekV41Tiny;
+  tiny.engram_layer_ids = {1};
+  tiny.engram_num_embeddings = {1024};
+  const auto throws = [](auto fn) {
+    try {
+      fn();
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  const std::vector<int> map(size_t(tiny.geom.vocab_size), 3);
+  EngramHashState hash;
+  hash.Init(tiny, map);
+  CHECK(throws([&] { (void)hash.ComputeHashes({5, 11}, (1 << 24) - 1); }));
+  CHECK(hash.Cache().empty());
+  CHECK(throws([&] { (void)hash.ComputeHashes({5, 11}, std::numeric_limits<int>::max()); }));
+  CHECK(hash.Cache().empty());
+  CHECK(!hash.ComputeHashes({5, 11}, 4000).empty() && hash.Cache().size() == 4002);
+
+  for (const int bad : {-1, tiny.geom.engram_compressed_vocab_size, std::numeric_limits<int>::max()}) {
+    auto bad_map = map;
+    bad_map.back() = bad;
+    CHECK(throws([&] { EngramHashState().Init(tiny, bad_map); }));
+  }
+  auto missing_rows = tiny;
+  missing_rows.engram_layer_ids = {1, 2};
+  CHECK(throws([&] { (void)BuildEngramBucketLayout(missing_rows); }));
+  auto wide = tiny;
+  wide.geom.engram_max_ngram_size = 1 << 16;
+  wide.geom.engram_n_heads = 1 << 16;
+  CHECK(throws([&] { (void)BuildEngramBucketLayout(wide); }));
+}
+
 int main() {
   TestEngramHashNeedsTokenMap();
+  TestEngramHashBounds();
+  CheckSidecarContainment();
   EngramIdentityMapForTest() = true;  // the synthetic cases below have no tokenizer.json
   // Values from the routed projections where a second rounding changes the result.
   CHECK(test_util::Gfx11NormToHalf(0x1.1b48ep-5f) == 0x1.90cp-9f);

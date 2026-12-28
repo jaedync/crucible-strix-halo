@@ -31,6 +31,7 @@
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <sstream>
@@ -93,28 +94,62 @@ inline bool Dsv41IsEngramSidecarName(const std::string& name) {
   return stem.size() > engram.size() && stem.compare(0, engram.size(), engram) == 0;
 }
 
+// "-" for a missing file. Every other error throws: a fingerprint must not match because a file could not be read.
 inline std::string Dsv41FileSha256(const std::string& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return "-";
+  const auto fail = [&](const std::string& why) {
+    throw std::runtime_error("deepseek_v41 expert_store: cannot read " + st::BaseName(path) + ": " + why);
+  };
+  // A Hugging Face snapshot links its files to ../../blobs, so the open follows symlinks.
+  const detail::ScopedFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (file.fd < 0 && errno == ENOENT) return "-";
+  if (file.fd < 0) fail(std::system_category().message(errno));
+  struct stat sb{};
+  if (::fstat(file.fd, &sb) != 0) fail(std::system_category().message(errno));
+  if (!S_ISREG(sb.st_mode) || sb.st_size < 0) fail("not a regular file");
   crucible::Sha256 hash;
   uint8_t buf[65536];
-  uint64_t off = 0;
-  for (;;) {
-    const ssize_t got = ::pread(fd, buf, sizeof(buf), static_cast<off_t>(off));
+  const uint64_t size = static_cast<uint64_t>(sb.st_size);
+  for (uint64_t off = 0; off < size;) {
+    const ssize_t got = ::pread(file.fd, buf, std::min<uint64_t>(sizeof(buf), size - off), static_cast<off_t>(off));
     if (got < 0 && errno == EINTR) continue;
-    if (got < 0) {
-      ::close(fd);
-      return "-";
-    }
-    if (got == 0) break;
+    if (got < 0) fail(std::system_category().message(errno));
+    if (got == 0) fail("the file became shorter during the read");
     hash.Update(buf, static_cast<size_t>(got));
     // Source shards are read only to bind the sidecar fingerprint; do not leave their pages in
     // the page cache on memory-tight UMA machines.
-    (void)::posix_fadvise(fd, static_cast<off_t>(off), got, POSIX_FADV_DONTNEED);
+    (void)::posix_fadvise(file.fd, static_cast<off_t>(off), got, POSIX_FADV_DONTNEED);
     off += static_cast<uint64_t>(got);
   }
-  ::close(fd);
   return hash.HexDigest();
+}
+
+// Direct source weight files, in the order of the fingerprint. The builder skips the same names.
+inline std::vector<std::string> Dsv41SourceWeightNames(const std::string& dir_path) {
+  struct CloseDir {
+    void operator()(DIR* d) const noexcept { ::closedir(d); }
+  };
+  const auto fail = [&](const std::string& why) { throw std::runtime_error("deepseek_v41 expert_store: " + why); };
+  const std::unique_ptr<DIR, CloseDir> dir(::opendir(dir_path.c_str()));
+  if (!dir) fail("cannot list the checkpoint directory: " + std::system_category().message(errno));
+  std::vector<std::string> names;
+  for (;;) {
+    errno = 0;
+    const dirent* ent = ::readdir(dir.get());
+    if (!ent && errno != 0) fail("cannot list the checkpoint directory: " + std::system_category().message(errno));
+    if (!ent) break;
+    const std::string name = ent->d_name;
+    if (name[0] == '.' || !name.ends_with(".safetensors") || Dsv41IsEngramSidecarName(name)) continue;
+    struct stat sb{};
+    if (::fstatat(::dirfd(dir.get()), name.c_str(), &sb, 0) != 0) {
+      if (errno == ENOENT) continue;  // a dangling link
+      fail("cannot read " + name + ": " + std::system_category().message(errno));
+    }
+    if (S_ISDIR(sb.st_mode)) continue;
+    if (!S_ISREG(sb.st_mode)) fail("source weight is not a regular file: " + name);
+    names.push_back(name);
+  }
+  std::sort(names.begin(), names.end());
+  return names;
 }
 
 // The sidecar is bound to the checkpoint metadata and source weight content that determined its
@@ -129,21 +164,11 @@ inline std::string Dsv41CheckpointFingerprint(const std::string& checkpoint_dir)
   for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"}) {
     text += std::string(name) + ":" + Dsv41FileSha256(base + name) + "\n";
   }
-  std::vector<std::string> weights;
-  if (DIR* dir = ::opendir(base.c_str())) {
-    while (const dirent* ent = ::readdir(dir)) {
-      const std::string name = ent->d_name;
-      if (name.empty() || name[0] == '.' || !name.ends_with(".safetensors") ||
-          Dsv41IsEngramSidecarName(name)) {
-        continue;
-      }
-      struct stat sb{};
-      if (::stat((base + name).c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) weights.push_back(name);
-    }
-    ::closedir(dir);
+  for (const auto& name : Dsv41SourceWeightNames(base)) {
+    const std::string digest = Dsv41FileSha256(base + name);
+    if (digest == "-") throw std::runtime_error("deepseek_v41 expert_store: source weight disappeared: " + name);
+    text += name + ":" + digest + "\n";
   }
-  std::sort(weights.begin(), weights.end());
-  for (const auto& name : weights) text += name + ":" + Dsv41FileSha256(base + name) + "\n";
   crucible::Sha256 hash;
   hash.Update(reinterpret_cast<const uint8_t*>(text.data()), text.size());
   return hash.HexDigest();
@@ -184,17 +209,20 @@ class Dsv41ExpertStore {
         n_layers_(n_layers),
         n_experts_(n_experts),
         hidden_(hidden),
-        inter_(inter),
-        records_(static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts)),
-        entries_(records_.size()),
-        protected_epoch_(records_.size(), 0),
-        in_lru_(records_.size(), 0) {
+        inter_(inter) {
     try {
+      constexpr int64_t kMaxRecords = int64_t(1) << 20;  // V4.1 Flash has 40 x 384
       if (!settings_.enabled || settings_.checkpoint_dir.empty() || settings_.store_dir.empty() || n_layers <= 0 ||
-          n_experts <= 0 || hidden <= 0 || inter <= 0 || (hidden % 128) != 0 || (inter % 128) != 0) {
+          n_experts <= 0 || hidden <= 0 || inter <= 0 || (hidden % 128) != 0 || (inter % 128) != 0 ||
+          int64_t(n_layers) * n_experts > kMaxRecords) {
         throw std::runtime_error("deepseek_v41 expert_store: invalid settings or geometry");
       }
-      lru_iter_.resize(records_.size());
+      const size_t total = static_cast<size_t>(n_layers) * static_cast<size_t>(n_experts);
+      records_.resize(total);
+      entries_.resize(total);
+      protected_epoch_.resize(total, 0);
+      in_lru_.resize(total, 0);
+      lru_iter_.resize(total);
       LoadManifest();
       const std::string bin = settings_.store_dir + "/experts.bin";
       const int open_flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
@@ -253,7 +281,7 @@ class Dsv41ExpertStore {
       // memory bandwidth. Keeping the arena host-pinned lets buffered pread fill the cache
       // directly: no staging buffer and no per-record H2D copy on the critical path. Discrete
       // GPUs keep the device arena with staged H2D uploads.
-      const size_t arena_cap = static_cast<size_t>((settings_.cache_bytes + 4095ull) & ~4095ull);
+      const size_t arena_cap = static_cast<size_t>(AlignUpTo(settings_.cache_bytes, 4096));
       bool use_host_arena = false;
       int device = 0;
       int integrated = 0;
@@ -289,8 +317,8 @@ class Dsv41ExpertStore {
       // or is evicted. Previously one shared table was zeroed and rebuilt on every MoE sublayer
       // (40x per decode pass); per-layer tables let untouched hits skip the table copy completely.
       const size_t table_entries = static_cast<size_t>(n_layers_) * static_cast<size_t>(n_experts_);
-      const size_t table_bytes = sizeof(Dsv41DeviceExpert) * table_entries;
-      const size_t table_alloc = (table_bytes + 4095u) & ~size_t(4095);
+      const size_t table_bytes = CheckedMul(sizeof(Dsv41DeviceExpert), table_entries, "expert_table");
+      const size_t table_alloc = AlignUpTo(table_bytes, 4096);
       table_host_ = static_cast<Dsv41DeviceExpert*>(std::aligned_alloc(4096, table_alloc));
       if (!table_host_) throw std::runtime_error("deepseek_v41 expert_store: cannot allocate expert table staging");
       if (hipHostRegister(table_host_, table_alloc, hipHostRegisterDefault) != hipSuccess) {
@@ -303,7 +331,7 @@ class Dsv41ExpertStore {
       HIP_OK(hipMemset(d_table_, 0, table_bytes));
 
       if (!host_arena_) {
-        const size_t stage_cap = static_cast<size_t>((max_record_ + 4095ull) & ~4095ull);
+        const size_t stage_cap = static_cast<size_t>(AlignUpTo(max_record_, 4096));
         auto alloc_stage = [&](uint8_t*& dst, bool& pinned) {
           // O_DIRECT needs a 4 KiB-aligned host buffer; register that same allocation for async DMA.
           dst = static_cast<uint8_t*>(std::aligned_alloc(4096, stage_cap));
@@ -508,7 +536,7 @@ class Dsv41ExpertStore {
   };
 
   uint32_t Index(int layer, int expert) const noexcept {
-    return static_cast<uint32_t>(layer * n_experts_ + expert);
+    return static_cast<uint32_t>(int64_t(layer) * n_experts_ + expert);
   }
 
   static void SetLinear(Dsv41DeviceLinear& lin, const Dsv41ExpertProjectionRecord& p, int in_dim, int out_dim,
@@ -809,8 +837,8 @@ class Dsv41ExpertStore {
     }
   }
 
-  static uint64_t AlignUpTo(uint64_t bytes, uint64_t align) noexcept {
-    return (bytes + align - 1u) & ~(align - 1u);
+  static uint64_t AlignUpTo(uint64_t bytes, uint64_t align) {
+    return CheckedAdd(bytes, align - 1u, "expert_store_align") & ~(align - 1u);
   }
 
   uint64_t BlockAlign() const noexcept { return host_arena_ ? 4096ull : 256ull; }

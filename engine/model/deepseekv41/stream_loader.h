@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -25,6 +26,7 @@
 #include "expert_stripe.h"
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
+#include "../../runtime/fatal.h"
 #include "config.h"
 #include "fp8_checkpoint.h"
 
@@ -70,6 +72,7 @@ struct Dsv41UploadOp {
   }
 
   std::string shard;
+  Dsv41ShardIdentity shard_id;
   uint64_t file_offset = 0;
   size_t file_bytes = 0;
   uint8_t* dst = nullptr;
@@ -81,6 +84,7 @@ struct Dsv41UploadOp {
   int p1 = 0;  // out_dim (EXL3)
   int p2 = 0;  // k (EXL3)
   std::shared_ptr<const st::TensorInfo> fp8_weights;  // For range checks on the matching scale op.
+  Dsv41ShardIdentity fp8_weight_shard_id;
 };
 
 // Defaults enforce <= 64 MiB combined host staging across 4 workers (8 MiB raw + 8 MiB pinned per worker)
@@ -91,23 +95,34 @@ struct Dsv41StreamConfig {
   size_t window_bytes = size_t(64) << 20;
 };
 
-inline size_t Dsv41StageBytes(const std::vector<Dsv41UploadOp>& ops, const Dsv41StreamConfig& cfg) {
-  size_t stage = std::max<size_t>(4096, cfg.stage_bytes);
-  // A transposed EXL3 strip must hold at least one complete row of tiles.
-  for (const auto& op : ops) {
-    if (op.kind == Dsv41UploadOpKind::kExl3Trellis)
-      stage = std::max(stage, size_t(op.p1 / 16) * crucible::TileDwords(op.p2) * sizeof(uint32_t));
-  }
-  if (stage > (size_t{32} << 20) / std::max(1, cfg.num_workers))
-    throw std::invalid_argument("deepseek_v41: reduce upload workers or stage size to fit 64 MiB");
-  return stage;
-}
-
 inline size_t CheckedStreamMul(size_t a, size_t b, const char* what) {
   if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
     throw std::overflow_error(std::string("deepseek_v41 stream_loader overflow: ") + what);
   }
   return a * b;
+}
+
+inline bool ValidDsv41Exl3Dim(int dim) noexcept { return dim > 0 && dim % 128 == 0; }
+
+// Bytes of one in-tile row [out/16][TileDwords(k)] of a trellis.
+inline size_t Dsv41TrellisRowBytes(int out_dim, int k) {
+  if (!ValidDsv41Exl3Dim(out_dim) || !crucible::exl3_host::IsSupportedHostExl3K(k)) {
+    throw std::invalid_argument("deepseek_v41 stream_loader: invalid EXL3 output width or K");
+  }
+  return CheckedStreamMul(static_cast<size_t>(out_dim / 16),
+                          static_cast<size_t>(crucible::TileDwords(k)) * sizeof(uint32_t), "exl3_row_bytes");
+}
+
+inline size_t Dsv41StageBytes(const std::vector<Dsv41UploadOp>& ops, const Dsv41StreamConfig& cfg) {
+  size_t stage = std::max<size_t>(4096, cfg.stage_bytes);
+  // A transposed EXL3 strip must hold at least one complete row of tiles.
+  for (const auto& op : ops) {
+    if (op.kind == Dsv41UploadOpKind::kExl3Trellis)
+      stage = std::max(stage, Dsv41TrellisRowBytes(op.p1, op.p2));
+  }
+  if (stage > (size_t{32} << 20) / std::max(1, cfg.num_workers))
+    throw std::invalid_argument("deepseek_v41: reduce upload workers or stage size to fit 64 MiB");
+  return stage;
 }
 
 struct Dsv41StreamStats {
@@ -122,6 +137,12 @@ struct Dsv41StreamStats {
   size_t staging_bytes = 0;
 };
 
+// The reader took the identity when it read the header. A plain checkpoint keeps none, so take the current file.
+inline Dsv41ShardIdentity PlannedDsv41Shard(const auto& ck, const std::string& file) {
+  if constexpr (std::is_same_v<std::remove_cvref_t<decltype(ck)>, Dsv41TensorReader>) return ck.ShardIdentity(file);
+  else return StatDsv41Shard(ck.PathOf(file));
+}
+
 inline Dsv41UploadOp MakeDsv41RawDirectOp(auto& ck, const std::string& name, uint8_t* dst, size_t bytes) {
   const st::TensorInfo& ti = ck.Info(name);
   if (static_cast<size_t>(ti.end - ti.begin) != bytes) {
@@ -129,6 +150,7 @@ inline Dsv41UploadOp MakeDsv41RawDirectOp(auto& ck, const std::string& name, uin
   }
   Dsv41UploadOp op;
   op.shard = ti.file;
+  op.shard_id = PlannedDsv41Shard(ck, ti.file);
   op.file_offset = ti.begin;
   op.file_bytes = bytes;
   op.dst = dst;
@@ -141,6 +163,7 @@ inline Dsv41UploadOp MakeDsv41RawDirectOp(auto& ck, const std::string& name, uin
         w.shape[0] % 32 || w.shape[1] % 32 || ti.shape != std::vector<int64_t>{w.shape[0] / 32, w.shape[1] / 32})
       throw std::runtime_error("deepseek_v41: mismatched block scale on " + name);
     op.fp8_weights = std::make_shared<st::TensorInfo>(w);
+    op.fp8_weight_shard_id = PlannedDsv41Shard(ck, w.file);
   }
   // Only raw copies support FP8. Scalar conversion ops must not interpret byte codes as halves.
   op.src_dtype = ti.dtype == "F8_E4M3" ? Dsv41SrcDtype::kE4M3 :
@@ -167,6 +190,7 @@ inline Dsv41UploadOp MakeDsv41Exl3TrellisOp(auto& ck, const std::string& name, u
   }
   Dsv41UploadOp op;
   op.shard = ti.file;
+  op.shard_id = PlannedDsv41Shard(ck, ti.file);
   op.file_offset = ti.begin;
   op.file_bytes = bytes;
   op.dst = dst;
@@ -199,6 +223,7 @@ inline Dsv41UploadOp MakeDsv41ToF32Op(auto& ck, const std::string& name, uint8_t
   }
   Dsv41UploadOp op;
   op.shard = ti.file;
+  op.shard_id = PlannedDsv41Shard(ck, ti.file);
   op.file_offset = ti.begin + byte_off;
   op.file_bytes = file_bytes;
   op.dst = dst;
@@ -226,6 +251,7 @@ inline Dsv41UploadOp MakeDsv41SliceToF32Op(auto& ck, const std::string& name, ui
   }
   Dsv41UploadOp op;
   op.shard = ti.file;
+  op.shard_id = PlannedDsv41Shard(ck, ti.file);
   op.file_offset = ti.begin + byte_off;
   op.file_bytes = file_bytes;
   op.dst = dst;
@@ -249,6 +275,7 @@ inline Dsv41UploadOp MakeDsv41ToF16Op(auto& ck, const std::string& name, uint8_t
   }
   Dsv41UploadOp op;
   op.shard = ti.file;
+  op.shard_id = PlannedDsv41Shard(ck, ti.file);
   op.file_offset = ti.begin;
   op.file_bytes = file_bytes;
   op.dst = dst;
@@ -272,6 +299,7 @@ inline Dsv41UploadOp MakeDsv41ToBf16Op(auto& ck, const std::string& name, uint8_
   }
   Dsv41UploadOp op;
   op.shard = ti.file;
+  op.shard_id = PlannedDsv41Shard(ck, ti.file);
   op.file_offset = ti.begin;
   op.file_bytes = file_bytes;
   op.dst = dst;
@@ -317,46 +345,86 @@ inline float DecodeSrcFloat(const uint8_t* src, size_t idx, Dsv41SrcDtype dt) no
   return (dt == Dsv41SrcDtype::kBf16) ? crucible::exl3_host::Bf16BitsToF32(b) : crucible::exl3_host::HalfBitsToF32(b);
 }
 
-struct ScopedFd {
-  int fd = -1;
-  explicit ScopedFd(int f) : fd(f) {}
-  ~ScopedFd() {
-    if (fd >= 0) ::close(fd);
+inline std::string ShardPath(const std::string& dir, const std::string& shard) {
+  return shard.find('/') == std::string::npos ? dir + "/" + shard : shard;
+}
+
+// The upload loops derive every read and write from these fields, so check all operations before the first upload.
+inline void CheckUploadOp(const Dsv41UploadOp& op) {
+  const auto converts_to = [&](size_t dst_elem_bytes) {
+    const bool is_float = op.src_dtype == Dsv41SrcDtype::kF32 || op.src_dtype == Dsv41SrcDtype::kBf16 ||
+                          op.src_dtype == Dsv41SrcDtype::kF16;
+    return is_float && op.file_bytes == CheckedStreamMul(op.elems, Dsv41SrcElemBytes(op.src_dtype), "op_file_bytes") &&
+           op.dst_bytes == CheckedStreamMul(op.elems, dst_elem_bytes, "op_dst_bytes");
+  };
+  bool ok = false;
+  switch (op.kind) {
+    case Dsv41UploadOpKind::kRawDirect:
+      ok = op.dst_bytes == op.file_bytes;
+      break;
+    case Dsv41UploadOpKind::kExl3Trellis:
+      ok = ValidDsv41Exl3Dim(op.p0) && op.dst_bytes == op.file_bytes &&
+           op.file_bytes == CheckedStreamMul(static_cast<size_t>(op.p0 / 16), Dsv41TrellisRowBytes(op.p1, op.p2),
+                                             "op_trellis_bytes");
+      break;
+    case Dsv41UploadOpKind::kToF32:
+      ok = converts_to(sizeof(float));
+      break;
+    case Dsv41UploadOpKind::kToF16:
+    case Dsv41UploadOpKind::kToBf16:
+      ok = converts_to(sizeof(uint16_t));
+      break;
   }
-  ScopedFd(const ScopedFd&) = delete;
-  ScopedFd& operator=(const ScopedFd&) = delete;
-};
+  if (!ok || (op.file_bytes != 0 && !op.dst)) {
+    throw std::runtime_error("deepseek_v41 stream_loader: inconsistent upload operation on " + op.shard);
+  }
+}
 
 // Codes up to 246 cannot overflow: 448 * 2^119 fits in FP32. For higher
 // exponents the answer depends on the corresponding 32x32 tile. Reuse the
 // idle upload stages and close each scale file before opening its weights.
+// These reads are a check, not a part of the upload, so the stream statistics leave them out.
 inline void CheckLargeFp8Scales(const std::string& dir, const Dsv41UploadOp& op, uint8_t* scales,
                                uint8_t* weights, size_t stage_bytes) {
   const auto& w = *op.fp8_weights;
-  const size_t cols = w.shape[1], scale_cols = cols / 32;
+  if (w.shape.size() != 2 || w.shape[0] <= 0 || w.shape[1] <= 0 || w.shape[0] % 32 || w.shape[1] % 32 ||
+      w.end < w.begin) {
+    throw std::runtime_error("deepseek_v41: invalid FP8 weight for the scale in " + op.shard);
+  }
+  const size_t rows = static_cast<size_t>(w.shape[0]), cols = static_cast<size_t>(w.shape[1]), scale_cols = cols / 32;
+  if (CheckedStreamMul(rows, cols, "fp8_weight_bytes") != w.end - w.begin || op.file_bytes != rows / 32 * scale_cols) {
+    throw std::runtime_error("deepseek_v41: FP8 scale and weight sizes differ in " + op.shard);
+  }
   for (size_t base = 0; base < op.file_bytes; base += stage_bytes) {
     const size_t n = std::min(stage_bytes, op.file_bytes - base);
     {
-      ScopedFd fd(::open((dir + "/" + op.shard).c_str(), O_RDONLY | O_CLOEXEC));
-      if (fd.fd < 0) throw std::runtime_error("deepseek_v41: cannot reopen " + op.shard);
-      PreadExact(fd.fd, scales, n, op.file_offset + base, op.shard);
+      const Dsv41ShardFile file(ShardPath(dir, op.shard), op.shard_id);
+      file.RequireRange(op.file_offset, op.file_bytes);
+      PreadExact(file.Fd(), scales, n, op.file_offset + base, op.shard);
+      (void)::posix_fadvise(file.Fd(), static_cast<off_t>(op.file_offset + base), static_cast<off_t>(n),
+                            POSIX_FADV_DONTNEED);
     }
-    if (*std::max_element(scales, scales + n) <= 246) continue;
-    ScopedFd fd(::open((dir + "/" + w.file).c_str(), O_RDONLY | O_CLOEXEC));
-    if (fd.fd < 0) throw std::runtime_error("deepseek_v41: cannot reopen " + w.file);
+    const auto peak = *std::max_element(scales, scales + n);
+    if (peak == 255) throw std::runtime_error("deepseek_v41: invalid UE8M0 scale in " + op.shard);
+    if (peak <= 246) continue;
+    const Dsv41ShardFile file(ShardPath(dir, w.file), op.fp8_weight_shard_id);
+    file.RequireRange(w.begin, w.end - w.begin);
     for (size_t i = 0; i < n; ++i) {
       if (scales[i] <= 246) continue;
       const size_t tile = base + i;
       const size_t start = (tile / scale_cols) * 32 * cols + (tile % scale_cols) * 32;
       const float scale = F8E8M0ToF32(scales[i]);
       for (int r = 0; r < 32; ++r) {
-        PreadExact(fd.fd, weights, 32, w.begin + start + r * cols, w.file);
+        PreadExact(file.Fd(), weights, 32, w.begin + start + static_cast<size_t>(r) * cols, w.file);
         for (int j = 0; j < 32; ++j) {
           if (!std::isfinite(F8E4M3FnToF32(weights[j]) * scale))
             throw std::runtime_error("deepseek_v41: FP8 block overflows FP32 in " + w.file);
         }
       }
     }
+    // Once for all tiles: tiles in one block row share pages.
+    (void)::posix_fadvise(file.Fd(), static_cast<off_t>(w.begin), static_cast<off_t>(w.end - w.begin),
+                          POSIX_FADV_DONTNEED);
   }
 }
 
@@ -789,8 +857,10 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
   Dsv41StreamStats stats;
   if (ops.empty()) return stats;
 
+  const crucible::FatalMode caller_fatal_mode = crucible::CurrentFatalMode();
   const int workers = std::max(1, cfg.num_workers);
   const size_t stage_bytes = Dsv41StageBytes(ops, cfg);
+  for (const auto& op : ops) stream_detail::CheckUploadOp(op);
   stats.staging_bytes = size_t(workers) * 2 * stage_bytes;
   const size_t window_bytes = std::max<size_t>(stage_bytes, cfg.window_bytes);
 
@@ -815,6 +885,13 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
   // A vector that grows from a K5 to a K6 strip can double its capacity. Use
   // one fixed allocation so no worker ever holds two raw strips at once.
   auto raw_bufs = std::make_unique_for_overwrite<uint8_t[]>(size_t(workers) * stage_bytes);
+  const auto check_fp8_scales = [&] {
+    for (const auto& op : ops) {
+      if (op.fp8_weights)
+        stream_detail::CheckLargeFp8Scales(dir, op, stage_provider->StageFor(0, stage_bytes), raw_bufs.get(), stage_bytes);
+    }
+  };
+  check_fp8_scales();  // before the first upload
   std::atomic<bool> large_scales{false};
 
   std::atomic<size_t> fadvise_calls{0};
@@ -876,7 +953,8 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
         sink.Copy1D(op.dst, stage, op.file_bytes, w);
       } else {
         large_exl3_ops.fetch_add(1, std::memory_order_relaxed);
-        const int a_chunk = std::max(1, std::min(A, static_cast<int>(stage_bytes / std::max<size_t>(1u, row_bytes))));
+        const int a_chunk =
+            static_cast<int>(std::clamp<size_t>(stage_bytes / row_bytes, 1u, static_cast<size_t>(A)));
         const size_t need = static_cast<size_t>(a_chunk) * row_bytes;
         uint8_t* raw = ensure_raw(need);
         uint8_t* stage = stage_provider->StageFor(w, need);
@@ -947,12 +1025,12 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
   };
 
   for (const auto& [shard, indices] : by_shard) {
-    const std::string path = (shard.find('/') == std::string::npos) ? (dir + "/" + shard) : shard;
-    const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (raw_fd < 0) {
-      throw std::runtime_error("deepseek_v41 stream_loader: cannot open shard " + shard + ": " + std::strerror(errno));
+    const Dsv41ShardFile file(stream_detail::ShardPath(dir, shard), ops[indices.front()].shard_id);
+    for (const size_t i : indices) {
+      file.Require(ops[i].shard_id);
+      file.RequireRange(ops[i].file_offset, ops[i].file_bytes);
     }
-    stream_detail::ScopedFd fd_guard(raw_fd);
+    const int raw_fd = file.Fd();
     stats.max_open_shard_fds = std::max<size_t>(stats.max_open_shard_fds, 1u);
     (void)::posix_fadvise(raw_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
@@ -963,14 +1041,14 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
       size_t win_bytes = 0;
       while (pos < indices.size()) {
         const auto& op = ops[indices[pos]];
-        if (pos > win_start_idx && win_bytes + op.file_bytes > window_bytes) break;
+        if (pos > win_start_idx && op.file_bytes > window_bytes - win_bytes) break;
         win_bytes += op.file_bytes;
         win_file_end = std::max(win_file_end, op.file_offset + op.file_bytes);
         ++pos;
         if (win_bytes >= window_bytes) break;
       }
       const size_t win_count = pos - win_start_idx;
-      const int active_workers = std::min<int>(workers, static_cast<int>(win_count));
+      const int active_workers = static_cast<int>(std::min(static_cast<size_t>(workers), win_count));
       if (active_workers <= 1) {
         for (size_t k = 0; k < win_count; ++k) run_op(raw_fd, ops[indices[win_start_idx + k]], 0);
       } else {
@@ -978,6 +1056,7 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
         std::exception_ptr first_err;
         std::mutex err_mu;
         auto worker_fn = [&](int w) {
+          const crucible::FatalScope fatal_scope(caller_fatal_mode);
           try {
             for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < win_count;) {
               run_op(raw_fd, ops[indices[win_start_idx + k]], w);
@@ -1020,12 +1099,8 @@ inline Dsv41StreamStats ExecuteDsv41StreamPlan(const std::string& dir, const std
     ++stats.shards_loaded;
   }
 
-  if (large_scales.load(std::memory_order_relaxed)) {
-    for (const auto& op : ops) {
-      if (op.fp8_weights)
-        stream_detail::CheckLargeFp8Scales(dir, op, stage_provider->StageFor(0, stage_bytes), raw_bufs.get(), stage_bytes);
-    }
-  }
+  // An in-place write after the first check keeps the identity of the file, so check again what the device holds.
+  if (large_scales.load(std::memory_order_relaxed)) check_fp8_scales();
   stats.fadvise_dontneed_calls = fadvise_calls.load(std::memory_order_relaxed);
   stats.bytes_read = bytes_read.load(std::memory_order_relaxed);
   stats.bytes_evicted = bytes_evicted.load(std::memory_order_relaxed);

@@ -5,13 +5,17 @@
 #include "../../exl3/safetensors.h"
 #include "geometry.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
+#include <cstring>
 #include <limits>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -85,6 +89,40 @@ struct Glm5NextConfig {
 };
 
 namespace detail {
+
+// Owns one file descriptor, or none (-1).
+struct ScopedFd {
+  int fd = -1;
+  explicit ScopedFd(int f) : fd(f) {}
+  ~ScopedFd() {
+    if (fd >= 0) ::close(fd);
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+// A Hugging Face snapshot links config.json to ../../blobs, so the open follows symlinks. O_NONBLOCK keeps a FIFO from
+// blocking the open, and the limit bounds the parser input also when the file grows during the read.
+inline std::string ReadConfigJsonBounded(const std::string& path) {
+  constexpr size_t kMaxBytes = size_t(4) << 20;
+  const auto fail = [&](const std::string& why) -> std::string {
+    throw std::runtime_error("glm5_next config: " + why + " " + st::BaseName(path));
+  };
+  const ScopedFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (file.fd < 0) return fail("cannot open (" + std::string(std::strerror(errno)) + ")");
+  struct stat sb{};
+  if (::fstat(file.fd, &sb) != 0 || !S_ISREG(sb.st_mode)) return fail("not a regular file:");
+  std::string text;
+  char buf[16384];
+  for (;;) {
+    const ssize_t got = ::read(file.fd, buf, sizeof(buf));
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) return fail("cannot read (" + std::string(std::strerror(errno)) + ")");
+    if (got == 0) return text;
+    if (static_cast<size_t>(got) > kMaxBytes - text.size()) return fail("more than 4 MiB in");
+    text.append(buf, static_cast<size_t>(got));
+  }
+}
 
 inline int ReadInt32(st::Scanner& s, const char* field) {
   const int64_t v = s.Int();
@@ -606,11 +644,7 @@ inline Glm5NextConfig ParseGlm5NextConfigJson(std::string_view json_text, std::s
 // Fast pre-HIP family check for a checkpoint directory (returns false on missing or malformed config.json).
 inline bool IsGlm5NextCheckpoint(const std::string& dir) noexcept {
   try {
-    std::ifstream f(dir + "/config.json", std::ios::binary);
-    if (!f) return false;
-    std::stringstream ss;
-    ss << f.rdbuf();
-    const std::string text = ss.str();
+    const std::string text = detail::ReadConfigJsonBounded(dir + "/config.json");
     st::Scanner s(text, "config.json", /*recover=*/true);
     s.Expect('{');
     while (!s.Peek('}')) {
@@ -630,13 +664,7 @@ inline bool IsGlm5NextCheckpoint(const std::string& dir) noexcept {
 }
 
 inline Glm5NextConfig LoadGlm5NextConfig(const std::string& dir) {
-  std::ifstream f(dir + "/config.json", std::ios::binary);
-  if (!f) {
-    throw std::runtime_error("glm5_next config: cannot open config.json in checkpoint directory");
-  }
-  std::stringstream ss;
-  ss << f.rdbuf();
-  return ParseGlm5NextConfigJson(ss.str(), "config.json");
+  return ParseGlm5NextConfigJson(detail::ReadConfigJsonBounded(dir + "/config.json"), "config.json");
 }
 
 }  // namespace crucible::glm5next
