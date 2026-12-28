@@ -26,7 +26,7 @@ such connections for more than 2 seconds. When all 256 slots are full, the serve
 connection of the busiest address and takes the new one. If every address holds one connection, the server closes
 only a connection older than 2 seconds. If none is that old, it refuses the new connection with HTTP 503. An IPv6 `/64`
 counts as one address. A client that sent the key is never counted.
-A server with no key (the default on `127.0.0.1`) has the 10-second head limit only.
+A server with no key (default on `127.0.0.1`) enforces the 10-second head timeout and 60-second body deadline. It also enforces the 256-connection cap (HTTP 503 when full) and skips only per-address unauthenticated slot caps.
 
 ## Host names and DNS rebinding
 

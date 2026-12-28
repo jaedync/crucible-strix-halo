@@ -18,6 +18,9 @@ from typing import BinaryIO, Callable, Protocol
 import numpy as np
 
 
+from .checkpoint import LayerCheckpoint, SpoolBudget, estimate_spool_budget, run_identity
+
+
 MAX_QUERIES = 32  # Embedding and incremental tiles. Full-sequence models tile attention internally.
 RESIDENT_BYTES = 256 * 1024**2  # Both residual queues, not device or output memory.
 ROUNDING_LIMIT = 1e-10  # Maximum negative roundoff in FP64 KL, in nats.
@@ -216,10 +219,7 @@ def _embed(model, cases, block_size, target):
         del embed
 
 
-def _visit(model, index, cases, block_size, source, target, routes):
-    target.seek(0)
-    target.truncate()
-    source.seek(0)
+def _visit_stream(model, index, cases, block_size, source, target, routes):
     row = 0
     with model.layer(index) as forward:
         for case in cases:
@@ -242,6 +242,13 @@ def _visit(model, index, cases, block_size, source, target, routes):
         raise ValueError("misaligned activation queue")
 
 
+def _visit(model, index, cases, block_size, source, target, routes):
+    target.seek(0)
+    target.truncate()
+    source.seek(0)
+    _visit_stream(model, index, cases, block_size, source, target, routes)
+
+
 def _selected(source, cases, rows, width):
     result = np.empty((rows, width), dtype=np.float32)
     source.seek(0)
@@ -256,11 +263,111 @@ def _selected(source, cases, rows, width):
     return result
 
 
+def _capture_checkpointed(model, cases, keys, *, arm, block_size, checkpoint_dir,
+                          model_fingerprint=None, on_progress=None) -> Capture:
+    if callable(model_fingerprint):
+        model_fingerprint = model_fingerprint(arm)
+    elif model_fingerprint is None and callable(getattr(model, "fingerprint", None)):
+        model_fingerprint = model.fingerprint(arm)
+    identity, identity_sha = run_identity(
+        arm=arm,
+        width=model.width,
+        vocab_size=model.vocab_size,
+        visits=tuple(model.visits),
+        full_sequence=bool(getattr(model, "full_sequence", False)),
+        block_size=block_size,
+        cases=cases,
+        keys=keys,
+        position_digest_fn=position_digest,
+        model_fingerprint=model_fingerprint,
+    )
+    store = LayerCheckpoint(checkpoint_dir, identity, identity_sha, len(keys))
+    resumed = store.load(Route)
+    if resumed is not None and resumed["stage"] == "done":
+        logits = resumed["logits"]
+        logits.flags.writeable = False
+        if on_progress is not None:
+            on_progress(dict(stage="resumed_done", completed_visits=len(model.visits),
+                             total_visits=len(model.visits)))
+        return Capture(keys, logits, tuple(map(tuple, resumed["routes"])))
+
+    with model.execution(arm):
+        if resumed is None:
+            routes = [[] for _ in keys]
+            slot = 0
+            temp, target, writer = store.stage_writer(slot)
+            try:
+                _embed(model, cases, block_size, writer)
+                hidden_sha = writer.finish()
+            except BaseException:
+                writer.abort()
+                raise
+            hidden_path = store.commit_layer(
+                completed_visits=0,
+                slot=slot,
+                temp_path=temp,
+                target_path=target,
+                hidden_sha256=hidden_sha,
+                written_bytes=writer.written,
+                routes=routes,
+            )
+            completed = 0
+            if on_progress is not None:
+                on_progress(dict(stage="embedded", completed_visits=0, total_visits=len(model.visits),
+                                 hidden_sha256=hidden_sha))
+        else:
+            routes = resumed["routes"]
+            slot = resumed["slot"]
+            hidden_path = resumed["hidden_path"]
+            completed = resumed["completed_visits"]
+            if on_progress is not None:
+                on_progress(dict(stage="resumed", completed_visits=completed, total_visits=len(model.visits)))
+
+        for visit_ordinal in range(completed, len(model.visits)):
+            index = model.visits[visit_ordinal]
+            next_slot = 1 - slot
+            temp, target, writer = store.stage_writer(next_slot)
+            try:
+                with hidden_path.open("rb") as source:
+                    _visit_stream(model, index, cases, block_size, source, writer, routes)
+                hidden_sha = writer.finish()
+            except BaseException:
+                writer.abort()
+                raise
+            hidden_path = store.commit_layer(
+                completed_visits=visit_ordinal + 1,
+                slot=next_slot,
+                temp_path=temp,
+                target_path=target,
+                hidden_sha256=hidden_sha,
+                written_bytes=writer.written,
+                routes=routes,
+            )
+            slot = next_slot
+            if on_progress is not None:
+                on_progress(dict(stage="layer", visit_ordinal=visit_ordinal, layer_index=index,
+                                 completed_visits=visit_ordinal + 1, total_visits=len(model.visits),
+                                 hidden_sha256=hidden_sha))
+
+        with hidden_path.open("rb") as source:
+            selected = _selected(source, cases, len(keys), model.width)
+        logits = _matrix(model.project(selected), (len(keys), model.vocab_size))
+        store.commit_done(slot=slot, routes=routes, logits=logits)
+        if on_progress is not None:
+            on_progress(dict(stage="done", completed_visits=len(model.visits), total_visits=len(model.visits)))
+
+    logits.flags.writeable = False
+    return Capture(keys, logits, tuple(map(tuple, routes)))
+
+
 def capture(model: Adapter, cases, *, arm="native", block_size=MAX_QUERIES,
-            memory_bytes=RESIDENT_BYTES, scratch: Path | None = None) -> Capture:
+            max_block_size=MAX_QUERIES, memory_bytes=RESIDENT_BYTES, scratch: Path | None = None,
+            checkpoint_dir: Path | None = None, model_fingerprint: str | Callable[[str], str] | None = None,
+            on_progress: Callable[[dict], None] | None = None) -> Capture:
     """Load each logical visit once for the whole queue, never once per prefix."""
     cases = tuple(cases)
-    if arm not in ("native", "fp32") or not _integer(block_size, 1) or block_size > MAX_QUERIES:
+    if (arm not in ("native", "fp32") or not _integer(max_block_size, 1)
+            or not _integer(block_size, 1) or block_size > max_block_size):
         raise ValueError("invalid precision or query tile")
     if not cases or len({c.case_id for c in cases}) != len(cases):
         raise ValueError("empty or duplicate case queue")
@@ -270,6 +377,17 @@ def capture(model: Adapter, cases, *, arm="native", block_size=MAX_QUERIES,
         raise ValueError("token ID outside the logical vocabulary")
     keys = tuple(Key(c.case_id, p, c.ids[p], position_digest(p, c.axes))
                  for c in cases for p in range(c.prefix_len, len(c.ids)))
+    if checkpoint_dir is not None:
+        return _capture_checkpointed(
+            model,
+            cases,
+            keys,
+            arm=arm,
+            block_size=block_size,
+            checkpoint_dir=checkpoint_dir,
+            model_fingerprint=model_fingerprint,
+            on_progress=on_progress,
+        )
     routes = [[] for _ in keys]
     size = sum(len(c.ids) - 1 for c in cases) * model.width * np.dtype(np.float32).itemsize
     if not _integer(memory_bytes, 1) or (2 * size > memory_bytes and scratch is None):
@@ -350,16 +468,24 @@ def compare(native, fp32, routes, promoted_routes):
     return Noise(a, b, a != b, _kl(p, q), _kl(q, p), drift, changes)
 
 
-def precision_pair(model: Adapter, cases, **schedule) -> Pair:
+def precision_pair(model: Adapter, cases, *, checkpoint_dir: Path | None = None, **schedule) -> Pair:
     """Repeat native bit-for-bit. Then widen operations, not the trained values."""
     cases = tuple(cases)
-    native = capture(model, cases, arm="native", **schedule)
-    repeat = capture(model, cases, arm="native", **schedule)
+    base = Path(checkpoint_dir) if checkpoint_dir is not None else None
+    if base is not None:
+        if base.is_symlink():
+            raise ValueError("checkpoint directory must not be a symlink")
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    native_dir = None if base is None else base / "native"
+    repeat_dir = None if base is None else base / "native_repeat"
+    fp32_dir = None if base is None else base / "fp32"
+    native = capture(model, cases, arm="native", checkpoint_dir=native_dir, **schedule)
+    repeat = capture(model, cases, arm="native", checkpoint_dir=repeat_dir, **schedule)
     if (repeat.keys != native.keys or repeat.decisions != native.decisions or
             not np.array_equal(repeat.logits.view(np.uint32), native.logits.view(np.uint32))):
         raise ValueError("native reference is not repeatable")
     del repeat
-    fp32 = capture(model, cases, arm="fp32", **schedule)
+    fp32 = capture(model, cases, arm="fp32", checkpoint_dir=fp32_dir, **schedule)
     if native.keys != fp32.keys:
         raise ValueError("precision arms consumed different cases")
     rows = zip(native.logits, fp32.logits, native.routes, fp32.routes, strict=True)

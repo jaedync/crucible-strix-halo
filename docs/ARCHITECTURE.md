@@ -46,7 +46,9 @@ The request path, from HTTP to the kernels and back:
 The server never runs a tool call. It only parses and validates it.
 For `flashnext` and `qwen4`, `engine/engine.hip` compiles class `Engine` together with its `runtime/`, `serve/`, and `cli/` headers.
 The other six families compile separate C++ and HIP translation units under `engine/model/` and `engine/ffi/`, with no `engine.hip` include (see [engine/README.md](../engine/README.md)).
-`make` builds `build/engine/crucible`, `make qwen4-engine` builds `build/engine/crucible-qwen4`, `make build/lib/libcrucible_<family>.so` builds a per-family plugin, and CMake/Ninja builds each target in its own build folder (with `-DQWEN4_MODEL_TARGET=ON` for `qwen4`; see [docs/QWEN4.md](QWEN4.md) and the [build guide](BUILD.md)).
+`make` builds `build/engine/crucible`, `make qwen4-engine` builds `build/engine/crucible-qwen4`, and `make build/lib/libcrucible_<family>.so` builds a per-family plugin.
+CMake and Ninja build each target in its own folder.
+Standalone Qwen4 binaries use `-DQWEN4_MODEL_TARGET=ON`, while opt-in `crucible_plugin_qwen4` and `crucible_kld_qwen4` targets exist only under `-DQWEN4_MODEL_TARGET=OFF` (see [docs/QWEN4.md](QWEN4.md) and [Build and test](BUILD.md)).
 
 ## Layer diagram
 
@@ -216,9 +218,9 @@ In the batched stack:
 
 ## Caches
 
-- The conversation cache (`batch_conversation_cache.h`, `--conversation-cache-mib N`) keeps prompt
+- The conversation cache (`engine/serve/batch_conversation_cache.h`, `--conversation-cache-mib N`) keeps prompt
   snapshots in host memory. A later turn that repeats an earlier prompt starts from the snapshot.
-- The disk tier (`batch_state_disk.h`, `--state-dir`) keeps the states that the memory cache removes.
+- The disk tier (`engine/serve/batch_state_disk.h`, `--state-dir`) keeps the states that the memory cache removes.
 - Session replay and slot resume use the decode-time state of a finished turn.
   See [session replay](SESSION_REPLAY.md).
 

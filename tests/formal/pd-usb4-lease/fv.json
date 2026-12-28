@@ -14,7 +14,7 @@
     "noOrphanTicket",
     "cancelNeverFencesRoute"
   ],
-  "syncCommit": "5a01147",
+  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
   "covers": [
     {
       "path": "engine/serve/pd_usb4.h",
@@ -38,7 +38,11 @@
     },
     {
       "path": "rust/crucible-server/src/sched/pd.rs",
-      "what": "Admission and the route fence, Permit, Lease (wait, claim, drop), submit_reserved, exchange, await_status, prepare_mode"
+      "what": "Admission and the route fence, Permit, Lease (wait, claim, drop), submit_reserved, exchange, await_status, prepare_authenticated"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/pd/control_link.rs",
+      "what": "connect_bound, ControlGate::admit, and authenticate for the PD control link"
     },
     {
       "path": "rust/crucible-server/src/sched/pd/mtp_bounds.rs",
@@ -437,7 +441,7 @@
     {
       "name": "mutant-refusal-means-fenced",
       "base": "no-fault",
-      "mirrors": "The producer reads the refusal and reports the text \"USB4 group fenced\", so the Rust side still stops remote prefill (pd.rs:1390, 1145-1148).",
+      "mirrors": "The producer reads the refusal and reports the text \"USB4 group fenced\", so the Rust side still stops remote prefill (pd.rs:1369, 1114-1117).",
       "replace": [
         {
           "from": "if (n.f7.v == \"ok\") \"ready\" else \"refused\"",
@@ -475,7 +479,7 @@
     },
     {
       "name": "mutant-no-digest-check",
-      "mirrors": "Transfer commits without the digest check of the blocks (pd_wire.h:775-779).",
+      "mirrors": "Transfer commits without the digest check of the blocks (pd_wire.h:848-852).",
       "replace": [
         {
           "from": "pure val MAX_SWEEPS = 1 ",
@@ -500,7 +504,7 @@
     },
     {
       "name": "mutant-bind-ignores-fence",
-      "mirrors": "BindStreams does not check poisoned (pd_wire.h:300), so a reservation from before the fence moves its payload on dirty lanes.",
+      "mirrors": "BindStreams does not check poisoned (pd_wire.h:373), so a reservation from before the fence moves its payload on dirty lanes.",
       "replace": [
         {
           "from": "pure val MAX_SWEEPS = 1 ",
@@ -540,7 +544,7 @@
     {
       "name": "mutant-lease-drop-is-silent",
       "base": "cancel-only",
-      "mirrors": "Drop of the Rust Lease does not push a Cancel (pd.rs:577-587), so the reservation or the snapshot stays until its expiry.",
+      "mirrors": "Drop of the Rust Lease does not push a Cancel (pd.rs:525-535), so the reservation or the snapshot stays until its expiry.",
       "replace": [
         {
           "from": "owed: d.owed.set(t, false), ctl: d.ctl.append({ op: \"cancel\", t: t })",
@@ -554,7 +558,7 @@
     {
       "name": "mutant-refusal-still-fences-producer",
       "base": "cancel-only",
-      "mirrors": "The producer reads the refusal and throws (pd_wire.h:596-599) with its lease still in the state Partial, so it fences lanes that the refusal calls empty.",
+      "mirrors": "The producer reads the refusal and throws (pd_wire.h:669-672) with its lease still in the state Partial, so it fences lanes that the refusal calls empty.",
       "replace": [
         {
           "from": "val fence7 = p.poisoned ",
@@ -596,7 +600,7 @@
     {
       "name": "survivor-no-lane-proof",
       "base": "one-host-restarts",
-      "mirrors": "BindStreams reads each lane proof and does not compare it (pd_wire.h:321-329).",
+      "mirrors": "BindStreams reads each lane proof and does not compare it (pd_wire.h:394-402).",
       "why": "The properties still hold: the digest check is a second guard and refuses the wrong bytes. The proof stops the transfer before the payload moves, and that saving is outside the properties.",
       "invariants": [
         "lanePoisonOnlyWhenDirty",

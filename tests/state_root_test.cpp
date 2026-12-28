@@ -131,8 +131,10 @@ void TableRows(const fs::path& table) {
     const std::string home = c.h.string();
     const auto verdict = CheckStateRoot(c.Sub(row.path), home.c_str(), uid, gid);
     ++run;
-    if (verdict.code != row.code || verdict.message.empty() != verdict.Accepted()) {
-      std::fprintf(stderr, "state_root_test: row %s: want %s, got %s (%s)\n", row.name.c_str(), row.code.c_str(),
+    // The engine opens the write ledger for writing, so it refuses a folder at that name. The host copy takes one.
+    const std::string want = row.name == "home-ledger-folder" ? "foreign" : row.code;
+    if (verdict.code != want || verdict.message.empty() != verdict.Accepted()) {
+      std::fprintf(stderr, "state_root_test: row %s: want %s, got %s (%s)\n", row.name.c_str(), want.c_str(),
                    verdict.code.c_str(), verdict.message.c_str());
       ++failed;
     }
@@ -140,6 +142,28 @@ void TableRows(const fs::path& table) {
   fs::remove_all(base);
   std::printf("state_root_test: %d rows, %d failed\n", run, failed);
   assert(failed == 0 && run > 40);
+}
+
+// Security review M-1: only a regular file is the write ledger. A link (also to a regular file), a pipe or a folder at its
+// name is a file that the engine did not make.
+void LedgerKinds() {
+  const fs::path base = FreshDir(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp", "state_root_ledger.");
+  const fs::path root = base / "s", ledger = root / "write-ledger", target = base / "target";
+  fs::create_directory(root);
+  ::chmod(root.c_str(), 0700);
+  std::ofstream(target) << "2026-10-08 1\n";
+  const auto code = [&] { return CheckStateRoot(root, base.c_str(), ::geteuid(), ::getegid()).code; };
+  std::ofstream(ledger) << "2026-10-08 1\n";
+  assert(code() == "ok");
+  fs::remove(ledger);
+  fs::create_symlink(target, ledger);
+  assert(code() == "foreign");
+  fs::remove(ledger);
+  assert(::mkfifo(ledger.c_str(), 0600) == 0 && code() == "foreign");
+  fs::remove(ledger);
+  fs::create_directory(ledger);
+  assert(code() == "foreign");
+  fs::remove_all(base);
 }
 
 // The messages are the host copy's sentences (tools/crucible_cli/state_root.py).
@@ -171,6 +195,7 @@ void Messages() {
 int main(int argc, char** argv) {
   const fs::path table = argc > 1 ? fs::path(argv[1]) : fs::path(__FILE__).parent_path() / "data" / "state_root_rule.tsv";
   TableRows(table);
+  LedgerKinds();
   Messages();
   std::printf("state_root_test: ok\n");
   return 0;

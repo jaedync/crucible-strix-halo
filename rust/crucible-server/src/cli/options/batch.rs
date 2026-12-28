@@ -86,7 +86,7 @@ pub(super) fn slot_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("With session replay, this defaults to 0 for GLM-5.3-Flash and 1 for other families. After a turn with tool calls, prefill the reply as the next request renders it while the client runs its tools, so that request resumes from the end of the reply. 0 turns it off.".into()),
+            help: Some("With session replay, this defaults to 0 for every family in default paged mode, and 1 only for unpaged Qwen4 or Flash-Next (--short-streams > 0, CRUCIBLE_LOOP_ADAPTER, or --serial). After a turn with tool calls, prefill the reply as the next request renders it while the client runs its tools, so that request resumes from the end of the reply. 0 turns it off.".into()),
             required: false,
         },
         Action {

@@ -18,10 +18,10 @@ usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine 
                 [--cache-idle-minutes 0..10080] [--state-dir DIR] [--state-disk-max-temp-c N]
                 [--state-disk-gib 1..65536] [--state-disk-write-gib-per-day 0..65536|unlimited]
                 [--state-disk-write-delay-ms 0..60000] [--client-request-id-header NAME]
-                [--allowed-host HOST[:PORT]] [--lenient-fields {on,off}]
-                [--clamp-max-tokens | --no-clamp-max-tokens] [--yarn-reply-reserve 1..262144]
-                [--temperature 0..2] [--top-k N] [--top-p 0..1] [--min-p 0..1]
-                [--presence-penalty -2..2] [--frequency-penalty -2..2]
+                [--allowed-host HOST[:PORT]] [--system-prompt-file PATH]
+                [--lenient-fields {on,off}] [--clamp-max-tokens | --no-clamp-max-tokens]
+                [--yarn-reply-reserve 1..262144] [--temperature 0..2] [--top-k N] [--top-p 0..1]
+                [--min-p 0..1] [--presence-penalty -2..2] [--frequency-penalty -2..2]
                 [--repetition-penalty 0.01..2]
                 [--output-sampling-preset {none,vendor-non-thinking}]
                 [--default-max-tokens 1..262144|max] [--max-body-mib N] [--vision | --no-vision]
@@ -165,10 +165,11 @@ options:
                         generated tokens. Use 0 for the fresh-request path (exact reproduction of
                         a request alone).
   --extend-tool-tails {0,1}
-                        With session replay, this defaults to 0 for GLM-5.3-Flash and 1 for other
-                        families. After a turn with tool calls, prefill the reply as the next
-                        request renders it while the client runs its tools, so that request
-                        resumes from the end of the reply. 0 turns it off.
+                        With session replay, this defaults to 0 for every family in default paged
+                        mode, and 1 only for unpaged Qwen4 or Flash-Next (--short-streams > 0,
+                        CRUCIBLE_LOOP_ADAPTER, or --serial). After a turn with tool calls, prefill
+                        the reply as the next request renders it while the client runs its tools,
+                        so that request resumes from the end of the reply. 0 turns it off.
   --slot-resume {0,1}   Batch serve with session replay (default 1): a turn that repeats the state
                         still on its slot resumes there with no host restore. 0 always restores
                         from the host cache; outputs are the same.
@@ -223,13 +224,21 @@ options:
                         It replaces CRUCIBLE_CLIENT_REQUEST_ID_HEADER. Default: X-Client-Request-
                         Id.
   --allowed-host HOST[:PORT]
-                        Strict mode: refuse (HTTP 403) every request whose Host header is not
-                        listed. Repeat the flag or use commas; HOST without a port matches any
-                        port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same
-                        format). Default: any Host is accepted, which a reverse proxy needs;
-                        strict mode is the defence against DNS rebinding, so use it where a
-                        browser can reach the server, for example --allowed-host
-                        127.0.0.1,localhost,[::1].
+                        Refuse (HTTP 403) every request whose Host header is not listed. Repeat
+                        the flag or use commas; HOST without a port matches any port; the match
+                        ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default
+                        without --api-key-file: only localhost, 127.0.0.1, [::1] and the --host
+                        address, as the defence against DNS rebinding. Behind a reverse proxy,
+                        list each name that clients use, for example --allowed-host
+                        ai.example.org,localhost,127.0.0.1,[::1]. Default with --api-key-file, or
+                        with CRUCIBLE_CONTAINER_OPEN_BIND=1 in a container that binds 0.0.0.0 or
+                        ::, is any Host.
+  --system-prompt-file PATH
+                        Regular UTF-8 text file (not a symbolic link) of 1 to 65536 bytes whose
+                        trimmed content is prepended to the first system message of every chat
+                        request on every model family. Read once at startup; a missing,
+                        unreadable, empty, oversized or non-regular file stops the start before
+                        the model loads.
   --lenient-fields {on,off}
                         on: ignore an allow-list of request fields that cannot change the tokens
                         (user, metadata, neutral sampling values, docs/OPENAI_CLIENTS.md); every
@@ -276,8 +285,10 @@ options:
                         fits in UMA memory. Use --no-vision to disable image input and reclaim
                         RAM.
   --vision-max-pixels VISION_MAX_PIXELS
-                        Downscale larger images to this pixel count (default 2560*1440, as
-                        Halogen).
+                        Downscale larger images to this pixel count. Default: the limit of the
+                        model family (2560*1440 for Qwen4 and Flash-Next, 2048*2048 for
+                        DeepSeek-V4.1 and Hy4.1-flash, 1792*1792 for GLM-5.3 and Muse-Glimmer,
+                        1540*1540 for NemoChonk).
   --vision-max-images N
                         Most images in one request (default and limit 256).
   --vision-max-image-mib N

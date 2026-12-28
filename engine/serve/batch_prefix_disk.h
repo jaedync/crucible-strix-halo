@@ -68,11 +68,10 @@ crucible::BatchStage BatchPrefixCacheT<E>::Stage(const crucible::ServeRequest& r
     };
     // Fix 2 (cause.md items 7 and 8): a point leaves only when its state is on disk or queued (Took gives its tag);
     // a refused spill keeps the point in the cache (kept=1, no tag) and names the disk's reason.
-    const auto taken = [&](std::span<const int> point, size_t bytes, bool spilled) {
-      // cand-fri merge of W1 and fix 2: the evicted point's tenant is not in this callback, so the check uses the
-      // local tenant (every state today). For another tenant's point the answer can only keep or drop a host copy;
-      // a restore still matches the whole policy, so no state crosses tenants. Follow-up: pass the victim's policy.
-      const bool out = spilled || disk_->Holds(point, Policy(crucible::kLocalTenant));
+    const auto taken = [&](std::span<const int> point, const crucible::ConversationPolicy& policy, size_t bytes,
+                           bool spilled) {
+      // With the point's own policy (its tenant): a state of the same tokens of another tenant does not keep this one.
+      const bool out = spilled || disk_->Holds(point, policy);
       const char* disk = spilled ? "queued" : out ? "present" : "refused";
       const uint64_t tag = out ? read_queue_.Took(point) : 0;
       std::fprintf(stderr, "state_disk host_evict tokens=%zu bytes=%zu reason=read_ahead disk=%s spill=%s kept=%d "

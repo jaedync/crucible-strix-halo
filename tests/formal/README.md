@@ -1,17 +1,20 @@
 # Formal verification models
 
-Quint state-machine specifications, TLC model checks, and conformance replay suites for Crucible's scheduling, paged KV, SSD spill, lease, and retry logic.
+Quint state-machine specifications, TLC model checks, and conformance replay suites for scheduling, paged KV, SSD spill, lease, and retry logic.
 Parents: [tests/README.md](../README.md) · [docs/README.md](../../docs/README.md).
 
 ## Suites
 
-Each folder holds one or more `.qnt` specifications, an `fv.json` check record, compressed `.itf.jsonl.gz` traces, and replay checks (mutation checks live in the suite or its shared runner).
+Each folder holds one or more `.qnt` specifications, an `fv.json` check record, and compressed `.itf.jsonl.gz` traces (inside `traces/` for `pd-usb4-lease/`).
+Conformance replays and mutation checks live in each suite folder or in `crucible-server` and the shared mutant runner.
 
 | Suite | Specification | Covered behavior | Conformance target |
 | --- | --- | --- | --- |
 | [`admission/`](admission/README.md) | `admission.qnt` | Pending open token reservations, concurrent builds, cancellation, and refusal release | Rust `crucible-server` (`replay_admission_traces`) |
+| [`http-reply-ownership/`](http-reply-ownership/README.md) | `httpReplyOwnership.qnt` | HTTP reply ownership: status line, stream end, grammar refusal, cancel, disconnect, shutdown, and what each exit releases | Rust `Handler` (`the_handler_follows_the_reply_ownership_model`) |
 | [`hy41-paged-kv/`](hy41-paged-kv/README.md) | `hy41PagedKv.qnt` | Hy4.1-flash 12-source paged KV pool, prefix sharing, `HostCheckpointStore` budget and eviction, SSD spill, and LIFO preemption | C++ headers via `replay.py` (ASan/UBSan) |
 | [`pd-usb4-lease/`](pd-usb4-lease/README.md) | `pdLease.qnt` | Remote prefill-decode (PD) ticket lifecycle and USB4 lane lease protocol | C++ headers via `replay.py` (ASan/UBSan) |
+| [`plugin-shutdown-pass/`](plugin-shutdown-pass/README.md) | `pluginShutdownPass.qnt` | In-process plugin load, owner thread, interleaved prefill passes, last in, first out pauses, watchdog, and server close | C ABI plugin via `replay.py` (ASan/UBSan) and the Rust link via `link_probe.py` |
 | [`psi-contraction/`](psi-contraction/README.md) | `psiContraction.qnt` | PSI memory-pressure segment release, 10-second cooldown, reserve-deficit override, and spill protection | C++ headers via `replay.py` (ASan/UBSan) |
 | [`qsa-kv-slab/`](qsa-kv-slab/README.md) | `qsaKvSlab.qnt` | Qwen 4 and Flash Next unified QSA paged KV pool, dynamic GPU segments, and recurrent checkpoints | C++ headers via `replay.py` (ASan/UBSan) |
 | [`sched-fairness/`](sched-fairness/README.md) | `schedFairness.qnt` | Scheduler choice between decode rounds and prefill chunks under contention | Rust `Batch::schedule` (`the_scheduler_follows_the_fairness_model`) |
@@ -21,15 +24,17 @@ Each folder holds one or more `.qnt` specifications, an `fv.json` check record, 
 
 ## How to run checks
 
-- **Quint and TLC model checking:** Each suite's `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify` against the configurations in `fv.json` whenever a specification or covered state machine changes.
-- **C++ conformance replay and mutants:** Five suites test C++ headers (`hy41-paged-kv`, `pd-usb4-lease`, `psi-contraction`, `qsa-kv-slab`, and `state-spill`). Run each suite's `replay.py` under ASan and UBSan, then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
-- **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root, then run each suite's `code_mutants.py`:
+- **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify --backend=tlc` with the configurations in `fv.json` whenever a specification or covered state machine changes.
+- **C++ conformance replay and mutants:** Six suites test C++ code (`hy41-paged-kv`, `pd-usb4-lease`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, and `state-spill`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
+- **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root:
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- \
   replay_admission_traces the_scheduler_follows_the_fairness_model \
   the_worker_follows_the_fork_pd_model replay_tool_loop_traces
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model
 ```
 
-Run `python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission` for `admission` mutants, or `python3 tests/formal/<suite>/code_mutants.py` for the other suites.
+Run `python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission` for `admission` mutants.
+Run `python3 tests/formal/<suite>/code_mutants.py` for the other suites.
 See each suite guide for covered commits, trace regeneration commands, and defect records.

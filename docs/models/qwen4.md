@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 cd ~/crucible
 ```
 
-If your machine has no system ROCm 10.2 runtime, install the private Crucible runtime (`134 MB`) first:
+If the host lacks system ROCm 10.2, install the private runtime (`134 MiB`, `434 MB` unpacked) first:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes

@@ -1,11 +1,18 @@
 """Check the release plan against the installed bundle contract."""
+import re
 import unittest
+from pathlib import Path
 
 from tools import pre_release_gpu_gate as gate
 from tools.crucible_cli.bundle import FAMILIES
 
 
 class ReleasePlan(unittest.TestCase):
+    def test_the_default_qwen_binary_is_the_output_of_the_make_target(self):
+        makefile = (Path(__file__).resolve().parents[1] / "Makefile").read_text()
+        output = re.search(r"^qwen4-engine: (\S+)$", makefile, re.M)[1]
+        self.assertEqual(gate.parse(["--plan", "--models", "qwen4"]).qwen_bin, Path(output))
+
     def test_all(self):
         args = gate.parse(["--plan", "--models", "all"])
         steps = {row["name"]: row["argv"] for row, _ in gate.steps(args)}

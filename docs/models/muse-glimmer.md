@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 cd ~/crucible
 ```
 
-If the host has no system ROCm 10.2 runtime, install Crucible's private runtime (`134 MB`) first:
+If the host lacks system ROCm 10.2, install the private runtime (`134 MiB`, `434 MB` unpacked) first:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes
@@ -58,13 +58,13 @@ Decode throughput on `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw` with `Honkwa
 
 | Mode | Concurrency | Median decode |
 | --- | --- | ---: |
-| Plain AR | `C=1` | `15.05 tok/s` |
-| Linear DFlash2 (`--dflash`) | `C=1` | `41.84 tok/s` |
+| Plain AR (`T=0`) | `C=1` | `15.05 tok/s` |
+| Linear DFlash2 (`--dflash`, `T=0`) | `C=1` | `41.84 tok/s` |
 | 31-node Tree DFlash2 (`--dflash --dflash-tree`, `T=1.0`) | `C=1` | `45.41 tok/s` |
-| Plain AR | `C=4` | `57.35 tok/s` |
-| Linear DFlash2 (`--dflash`) | `C=4` | `93.89 tok/s` |
+| Plain AR (`T=0`) | `C=4` | `57.35 tok/s` |
+| Linear DFlash2 (`--dflash`, `T=0`) | `C=4` | `93.89 tok/s` |
 
-<sub>Decode measurements: v0.56.0 on Radeon 8060S, ROCm 10.2, 4.0bpw EXL3-SC with 6.0bpw assistant, performance profile. Exact mode (`CRUCIBLE_EXACT=1`) verified 0 ULP across 7 records; default fast mode matched 100% top-1 (`KL <= 7.98e-5`).</sub>
+<sub>Decode measurements: v0.56.0 on Radeon 8060S, ROCm 10.2, 4.0bpw EXL3-SC with 6.0bpw assistant, performance profile (greedy `T=0` unless marked `T=1.0`). Exact mode (`CRUCIBLE_EXACT=1`) verified 0 ULP across 7 records; default fast mode matched 100% top-1 (`KL <= 7.98e-5`).</sub>
 
 Cold prompt prefill throughput on the same hardware and pack:
 

@@ -80,6 +80,7 @@ fn read(pattern: &str, max_bytes: Option<usize>) -> Result<String, Refused> {
         return Ok(pattern.to_string());
     }
     let p: Vec<char> = pattern.chars().collect();
+    let mut total_len = p.len();
     let flags = pattern.starts_with(FLAGS);
     let mut at = if flags { FLAGS.len() } else { 0 };
     // The open groups, each a list of branches (lists of atoms); frames[0] is the whole pattern.
@@ -127,7 +128,7 @@ fn read(pattern: &str, max_bytes: Option<usize>) -> Result<String, Refused> {
             last_branch(&mut frames).push(atom);
             at += 1;
         } else if "*+?{".contains(c) {
-            at = quantify(&p, at, last_branch(&mut frames))?;
+            at = quantify(&p, at, last_branch(&mut frames), &mut total_len)?;
         } else {
             let end = leaf_end(&p, at)?;
             last_branch(&mut frames).push(Atom::new(Kind::Leaf, at, end));
@@ -147,7 +148,13 @@ fn read(pattern: &str, max_bytes: Option<usize>) -> Result<String, Refused> {
         parts.join("|")
     };
     if ends(&frames[0]).0 >= 2 {
-        return Ok(format!("{prefix}(?:{})()", join(false)));
+        let out = format!("{prefix}(?:{})()", join(false));
+        if out.chars().count() > MAX_ENGINE_PATTERN {
+            return refused(format!(
+                "nested repeats {{n,}} whose engine form is over {MAX_ENGINE_PATTERN} characters"
+            ));
+        }
+        return Ok(out);
     }
     if !frames[0].iter().flatten().any(|a| a.text.is_some()) {
         return Ok(pattern.to_string());
@@ -316,7 +323,7 @@ enum Safe {
 
 /// pattern_grammar._quantify: apply the quantifier at `at` to the last atom of `branch`; returns the index after it
 /// and its lazy `?`.
-fn quantify(p: &[char], at: usize, branch: &mut [Atom]) -> Result<usize, Refused> {
+fn quantify(p: &[char], at: usize, branch: &mut [Atom], total_len: &mut usize) -> Result<usize, Refused> {
     let Some(atom) = branch.last_mut() else { return refused("a quantifier with nothing to repeat") };
     if atom.kind == Kind::Anchor {
         return refused("a quantifier after an anchor");
@@ -351,7 +358,8 @@ fn quantify(p: &[char], at: usize, branch: &mut [Atom]) -> Result<usize, Refused
     }
     if atom.kind == Kind::Group && (c == '?' || (low.is_some() && high.is_none())) {
         let quantifier = if c == '?' { Safe::Optional } else { Safe::AtLeast(low.expect("checked")) };
-        atom.text = Some(safe_form(p, atom, quantifier)?);
+        let quant_len = end - atom.end;
+        atom.text = Some(safe_form(p, atom, quantifier, quant_len, total_len)?);
     } else if let Some(text) = &mut atom.text {
         text.extend_from_slice(slice(p, atom.end, end));
     }
@@ -369,15 +377,24 @@ fn quantify(p: &[char], at: usize, branch: &mut [Atom]) -> Result<usize, Refused
 }
 
 /// pattern_grammar._safe_form: the engine text of a group with `?` or with {n,}.
-fn safe_form(p: &[char], group: &Atom, quantifier: Safe) -> Result<Vec<char>, Refused> {
+fn safe_form(
+    p: &[char],
+    group: &Atom,
+    quantifier: Safe,
+    quant_len: usize,
+    total_len: &mut usize,
+) -> Result<Vec<char>, Refused> {
     let size = group.size();
     let needed = match quantifier {
-        Safe::Optional | Safe::AtLeast(0 | 1) => size + 1,
-        Safe::AtLeast(n) => 2 * size + (n - 1).to_string().len() + 3,
+        Safe::Optional | Safe::AtLeast(0 | 1) => size.saturating_add(1),
+        Safe::AtLeast(n) => size.saturating_mul(2).saturating_add((n - 1).to_string().len()).saturating_add(3),
     };
-    if needed > MAX_ENGINE_PATTERN {
+    let replaced = size.saturating_add(quant_len);
+    let new_total = total_len.saturating_sub(replaced).saturating_add(needed);
+    if needed > MAX_ENGINE_PATTERN || new_total > MAX_ENGINE_PATTERN {
         return refused(format!("nested repeats {{n,}} whose engine form is over {MAX_ENGINE_PATTERN} characters"));
     }
+    *total_len = new_total;
     let text: Vec<char> = match &group.text {
         None => slice(p, group.start, group.end).to_vec(),
         Some(text) => text.clone(),
@@ -589,5 +606,36 @@ mod tests {
         let kept = wrap(&v(r#"{"type": "string", "pattern": "^[a-z]+(-[0-9])*$"}"#));
         let constraint = answer_request(&kept).unwrap().unwrap();
         assert_eq!(constraint.get("spec").and_then(Value::as_str).unwrap(), crate::structured::compact(&kept).unwrap());
+    }
+
+    #[test]
+    fn cumulative_engine_pattern_length_is_bounded_across_all_groups() {
+        // Exploit repro (H-3): (?i) + 11 consecutive nested {2,} groups (741 bytes -> ~203 KiB).
+        let multi = format!("(?i){}", nested_repeats(11).repeat(11));
+        assert!(multi.len() <= MAX_PATTERN_BYTES);
+        let reason = refusal_of(&multi).expect("cumulative engine pattern over MAX_ENGINE_PATTERN must be refused");
+        assert!(reason.contains("engine form"), "{reason}");
+
+        // Two consecutive nested_repeats(11) already exceed 32,768 chars (36,848 chars).
+        let two = nested_repeats(11).repeat(2);
+        assert!(refusal_of(&two).expect("two nested_repeats(11) exceed MAX_ENGINE_PATTERN").contains("engine form"));
+
+        // Eight depth-8 character-class groups pass grammar_limits (expansion 8 * 256 = 2048) yet expand to ~180 KiB.
+        let mut class_group = format!("[{}]", "a".repeat(78));
+        for _ in 0..8 {
+            class_group = format!("({class_group}){{2,}}");
+        }
+        let eight = class_group.repeat(8);
+        assert!(eight.len() <= MAX_PATTERN_BYTES);
+        assert!(refusal_of(&eight).expect("eight class groups exceed MAX_ENGINE_PATTERN").contains("engine form"));
+        let err = answer_request(&Value::Dict(crate::dict! {"type" => "string", "pattern" => eight.as_str()}))
+            .expect_err("cumulative pattern expansion must fail with 400");
+        assert_eq!((err.status, err.code.as_deref()), (400, Some("constraint_keyword")));
+
+        // Valid (?i)... patterns under MAX_ENGINE_PATTERN continue to pass.
+        assert_eq!(refusal_of("(?i)abc"), None);
+        assert_eq!(engine_of("(?i)abc"), "(?i)abc");
+        assert_eq!(refusal_of(&format!("(?i){}", nested_repeats(11))), None);
+        assert!(engine_of(&format!("(?i){}", nested_repeats(11))).chars().count() <= MAX_ENGINE_PATTERN);
     }
 }

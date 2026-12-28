@@ -17,6 +17,7 @@
 #include "model/flashnext/model.h"
 #include "model/flashnext/prefill_wide.h"
 #include "runtime/qsa_kv_slab.h"
+#include "runtime/paged_spill_identity.h"
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
@@ -335,36 +336,27 @@ class Engine {
   }
 
   std::string PagedSpillIdentityKey(const std::string& checkpoint, bool vision) const {
-    const char* abl_path = crucible::SwitchText("CRUCIBLE_ABLATE");
-    std::string abl_sha;
-    if (abl_path && *abl_path) {
-      std::ifstream in(abl_path, std::ios::binary);
-      if (in) {
-        Sha256 sha;
-        char buf[8192];
-        while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
-          sha.Update(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(in.gcount()));
-        }
-        abl_sha = sha.HexDigest();
-      }
-    }
-    std::ostringstream oss;
-    oss << "qwen4-kv-v1|arch=" << kModelArch << "|layers=" << kLayers << "|hidden=" << kHidden
-        << "|ckpt=" << checkpoint << "|fp8=" << (m_.native_fp8_bf16 ? 1 : 0)
-        << "|exact=" << (NumericsExact() ? 1 : 0) << "|kvl=" << qsa_kv_layout_
-        << "|pool_bf16=" << (qsa_pool_bf16_ ? 1 : 0)
-        << "|gdn_bf16=" << (gdn_state_bf16_ ? 1 : 0)
-        << "|rope_start=" << RopeModeName(rope_.start)
-        << "|rope_forced=" << (rope_.Forced() ? 1 : 0)
-        << "|moe_k=" << moe_routing_.top_k
-        << "|moe_anorm=" << (moe_routing_.alpha_norm ? 1 : 0)
-        << "|abl_req=" << (abl_request_ ? 1 : 0) << "|abl_fp16=" << (abl_fp16_ ? 1 : 0)
-        << "|abl_sha=" << abl_sha << "|lora_sha=" << lm_head_lora_.sha256
-        << "|vision=" << (vision ? 1 : 0);
-    // A long union uses 32-key steps, not the old per-row reduction. Never
-    // restore its recurrent state or K/V across that arithmetic change.
-    if (pf_qsa_union_.list && !NumericsExact()) oss << "|qsa_union=long";
-    return oss.str();
+    crucible::PagedSpillIdentityInput in;
+    in.arch = kModelArch;
+    in.layers = kLayers;
+    in.hidden = kHidden;
+    in.checkpoint = checkpoint;
+    in.environ_list = crucible::SwitchEnvironment();
+    in.prefill_rows = prefill_rows_;
+    in.native_fp8_bf16 = m_.native_fp8_bf16;
+    in.numerics_exact = NumericsExact();
+    in.qsa_kv_layout = qsa_kv_layout_;
+    in.qsa_pool_bf16 = qsa_pool_bf16_;
+    in.gdn_state_bf16 = gdn_state_bf16_;
+    in.rope_start = rope_.start;
+    in.rope_forced = rope_.Forced();
+    in.moe_top_k = moe_routing_.top_k;
+    in.moe_alpha_norm = moe_routing_.alpha_norm;
+    in.abl_request = abl_request_;
+    in.lm_head_lora_sha256 = lm_head_lora_.sha256;
+    in.vision = vision;
+    in.qsa_union_long = pf_qsa_union_.list != nullptr;
+    return crucible::BuildPagedSpillIdentityKey(in);
   }
 
   void ConfigurePagedKvPool(QsaKvPoolOptions opts) {

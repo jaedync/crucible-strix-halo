@@ -266,7 +266,7 @@ inline int poll(pollfd* fds, int count, int timeout) {
 #undef accept4
 
 // steady_clock::now of the wire threads: a frozen time, so that no deadline passes by accident. The Check in Commit
-// (pd_wire.h:574) is the first use of the clock on the loop thread after frame 9: that call is the commit gate.
+// (pd_wire.h:647) is the first use of the clock on the loop thread after frame 9: that call is the commit gate.
 extern "C" int clock_gettime(clockid_t id, timespec* out) noexcept {
   const auto real = int(::syscall(SYS_clock_gettime, id, out));
   if (real || id != CLOCK_MONOTONIC || !gate::wire_thread) return real;

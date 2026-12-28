@@ -2,7 +2,7 @@
 
 ## Scope and verdict
 
-The decoder is validated against two real checkpoint tensors. Layer 0 QKV is **5 bpw**, not 3 bpw. Routed expert 0 down is **3 bpw**. Relative Frobenius errors versus the original BF16 weights are **0.03710084** and **0.14183896**, respectively. Their correlations are **0.99931177** and **0.98989475**. Both complete reconstructed matrices match upstream's CPU pure-Torch Hadamard/reconstruction operations exactly in this environment. These results validate storage decoding, not NVIDIA GPU accumulation equivalence. [Validation: `ref/fixtures/validation.json:5-37`; `ref/test_exl3_ref.py:102-132`.]
+The decoder is validated against two real checkpoint tensors. Layer 0 QKV is **5 bpw**, not 3 bpw. Routed expert 0 down is **3 bpw**. Relative Frobenius errors versus the original BF16 weights are **0.03710084** and **0.14183896**, respectively. Their correlations are **0.99931177** and **0.98989475**. Both complete reconstructed matrices match upstream's CPU pure-Torch Hadamard/reconstruction operations exactly in this environment. These results validate storage decoding, not NVIDIA GPU accumulation equivalence. [Validation: generated `validation.json` from `ref/make_fixtures.py` (git-ignored under `ref/fixtures/`); `ref/test_exl3_ref.py:102-132`.]
 
 Source baseline: ExLlamaV3 commit `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`, cloned with the commands in section 7 (license in [THIRD_PARTY.md](THIRD_PARTY.md)). Checkpoint version is 1.4.4. The branch name `3.05bpw_h5_ng5` resolves to `69e33439ae950f17bcbe95c98f117d80f759ab6d`. The original model is pinned to `de4b8e4d43b917e7706784d8bb445c9af86a3540`, rather than floating `main`. [`docs/EXL3_CHECKPOINT_METADATA.json:1-20`; `ref/make_fixtures.py:12-21`.]
 See [engine/exl3/README.md](../engine/exl3/README.md) for the GPU linear module, [ref/README.md](../ref/README.md) for the CPU references, and [ARCHITECTURE.md](ARCHITECTURE.md) for the full engine layout.
@@ -268,7 +268,7 @@ No complete pure-Torch **linear trellis** unpacker exists in the inspected quant
 | Layer 0 QKV | 5 | 0.03710083556334977 | 0.9993117734948177 |
 | Layer 0 expert 0 down | 3 | 0.14183896026714896 | 0.9898947545643074 |
 
-The metric uses `||W_reconstructed-W_BF16.T||_F / ||W_BF16||_F`, and correlation is over all flattened elements, computed in float64. These are weight-space errors, not end-to-end model quality or activation/Hessian-weighted errors. [`ref/make_fixtures.py:36-38`; `ref/fixtures/validation.json:5-37`.]
+The metric uses `||W_reconstructed-W_BF16.T||_F / ||W_BF16||_F`, and correlation is over all flattened elements, computed in float64. These are weight-space errors, not end-to-end model quality or activation/Hessian-weighted errors. [`ref/make_fixtures.py:36-38`, which writes git-ignored `validation.json` under `ref/fixtures/`.]
 
 ### Range reader and fixtures
 
@@ -279,7 +279,7 @@ Two local, git-ignored fixtures contain the complete original raw EXL3 tensors a
 * `ref/fixtures/layer0_qkv.npz`: 63,566,219 bytes.
 * `ref/fixtures/layer0_expert0_down.npz`: 3,560,530 bytes.
 
-Total **67,126,749 bytes (64.02 MiB)**, slightly above the requested approximate 60 MB cap. Full lossless matrices were retained rather than truncating or reducing precision. The archives use standard ZIP BZIP2 members, readable by `np.load`. `W` is stored F16 because the upstream reconstructed result is F16; `fixture['W'].astype(np.float32)` reproduces every returned reference value exactly. The raw tensors retain their native dtypes. Fixtures include metrics and the SHA256 of the original F32-promoted BF16 tensor. [`ref/make_fixtures.py:24-33, 51-60`; `ref/fixtures/validation.json:15, 32`; `.gitignore:7`.]
+Total **67,126,749 bytes (64.02 MiB)**, slightly above the requested approximate 60 MB cap. Full lossless matrices were retained rather than truncating or reducing precision. The archives use standard ZIP BZIP2 members, readable by `np.load`. `W` is stored F16 because the upstream reconstructed result is F16; `fixture['W'].astype(np.float32)` reproduces every returned reference value exactly. The raw tensors retain their native dtypes. Fixtures include metrics and the SHA256 of the original F32-promoted BF16 tensor. [`ref/make_fixtures.py:24-33, 51-60`, plus generated `validation.json` under git-ignored `ref/fixtures/`; `.gitignore:7`.]
 
 Fixture generation is pinned to repository commit SHAs, uses fixed ZIP member timestamps, and requires no GPU. Run `ref/make_fixtures.py` to regenerate after cloning Crucible. Tests skip fixture-dependent cases with a clear instruction when the files are absent. CPU source cross-checks require the upstream clone or `EXLLAMAV3_SRC`. [`ref/make_fixtures.py:12-33`; `ref/test_exl3_ref.py:66-67, 105-106, 119-120, 137-138`.]
 

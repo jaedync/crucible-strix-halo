@@ -73,13 +73,13 @@ CATALOG = (
                  paged_kv=True, native_ctx=262_144),
     CatalogModel("nemochonk", "nemochonk", "NemoChonk-Nano-95B-A7B-Preview", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                  "9cd610c3f4de49ebdaed5ca745acee74757713d6", "4.41 (MXFP4+Q4/5/6)", 96, "96 to 128 GB", 64,
-                 "Mistral 5 Ecosystem Open-Weight License", ("-prime", "MTP-3", "vision"), True, paged_kv=True),
+                 "Mistral 5 Ecosystem Open-Weight License", ("-prime", "MTP-5/3", "vision"), True, paged_kv=True),
     CatalogModel("inkling2", "inkling2", "Inkling-2-Mini", "r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3", "main",
                  "4.09 SAGE", 64, "64 to 128 GB", 16, "Apache-2.0", ("DFlash2",), True, paged_kv=False),
     CatalogModel("inkling2-5.10", "inkling2", "Inkling-2-Mini", "turboderp/Inkling-2-Mini-exl3", "sc_5.10bpw",
                  "5.10", 64, "64 to 128 GB", 20, "Apache-2.0", ("DFlash2",), False, paged_kv=False),
     CatalogModel("muse-glimmer", "muse_glimmer", "Muse-Glimmer-1.5-30B", "Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw",
-                 "main", "4.0 SC", 64, "64 to 128 GB", 18, "Apache-2.0", ("DFlash2",), True, paged_kv=False),
+                 "main", "4.0 SC", 64, "64 to 128 GB", 18, "Apache-2.0", ("DFlash2", "vision"), True, paged_kv=False),
     CatalogModel("glm5", "glm5next", "GLM-5.3-Flash", "turboderp/GLM-5.3-Flash-exl3", "sc_2.60bpw",
                  "2.60", 128, "128 GB", 109, "MIT", ("MTP-3", "vision"), True, paged_kv=True),
     CatalogModel("glm5-91g", "glm5next", "GLM-5.3-Flash", "tekosML/GLM-5.3-Flash-EXL3-91GB", "main",
@@ -105,12 +105,13 @@ FLASHNEXT = "flashnext"
 # The packs of the older --pack option are three catalog models.
 PACK_ALIASES = {m.bpw: m.alias for m in CATALOG if m.family == FLASHNEXT}
 
-# The setup list of each memory class, best choice first (PICKS_64, PICKS_96 and PICKS_128 in catalog.rs).
+# The setup list of each memory class, the recommended models (default_pick) first. PICKS_64, PICKS_96 and PICKS_128 in
+# catalog.rs have the same lists.
 PICKS = {
     "64 GB": ("qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10"),
     "96 GB": ("nemochonk", "qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10", "flash-next-96g"),
-    "128 GB": ("nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05",
-               "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017", "hy4flash", "hy4flash-xylo"),
+    "128 GB": ("nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "hy4flash", "qwen4-4.5",
+               "qwen4-5.05", "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017", "hy4flash-xylo"),
 }
 
 

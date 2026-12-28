@@ -1,91 +1,65 @@
 # crucible-chat
 
-The chat code of the Python server (`server/`) in Rust, for the unified binary of Pillar 2. The Python server is
-the reference: each function gives the same text, the same token IDs and the same error class as its original.
-The docs keep the Python names, so you can find the original.
+Chat templates, tokenizers, thinking splitters, and tool-call parsers for `crucible-server`.
+Parent: [rust/README.md](../README.md).
+
+This crate replaces the retired Python server chat layer.
+It keeps compatible text, token IDs, and error classes.
 
 ## Parts
 
-| Module | Python original |
+| Module | Role |
 | --- | --- |
-| `qwen4`, `tiktoken` | `server/qwen4_format.py` (chat encoding with the tiktoken or the HF tokenizer) |
-| `inkling2` | Inkling 2 Mini (`inkling2_loop`) effort mapping, tool-call canonicalizer, and streaming output parser |
-| `glm5next` | GLM-5.3-Flash (`glm5_next`) model-type detection and multimodal special token IDs |
-| `deepseekv41` | DeepSeek-V4.1-Flash (`deepseek-recipe`) prompt renderer, numeric effort mapping, and spaced DSML tool-call parser |
-| `template` | the Jinja chat template of a Flash-Next, Qwen4, Hy4-flash, Hy4.1-flash, or Inkling 2 checkpoint (minijinja with pycompat, Python `tojson` and `dictsort`) |
-| `content` | `ContentEncoder` (special-token escape and the generated strings) |
-| `tools` | `ToolOutput`, `ToolCallStream`, `Qwen4ToolOutput`, `Qwen4ToolParser` (the XML tool-call parsers) |
-| `thinking` | `ThinkSplitter`, `think_cap`, `answer_room` |
-| `pyjson`, `pystr`, `value` | Python `json`, `repr` and `str` of the values that the server uses |
+| `qwen4`, `tiktoken`, `tokenizer` | Qwen 4 segment chat encoder, tiktoken BPE reader, and `SegmentTokenizer` / `HfPair` backends |
+| `template` | Jinja chat templates (`minijinja` with `pycompat`, Python `tojson`, and `dictsort`) for Flash Next, Qwen 4, Hy4-flash, Hy4.1-flash, Inkling 2, GLM 5.3 Flash, and Muse-Glimmer |
+| `deepseekv41` | DeepSeek V4.1 (`deepseek_v41`) prompt renderer, numeric effort mapping, boundary tokenizer, and spaced DSML tool-call parser |
+| `glm5next` | GLM 5.3 Flash (`glm5_next`) model-type detection, multimodal special token IDs, and streaming `<think>` and `<tool_call>` parser |
+| `inkling2` | Inkling-2-Mini (`inkling2_loop`) effort mapping, tool-call canonicalizer, and streaming output parser |
+| `muse_glimmer` | Muse-Glimmer (`muse_glimmer`) recipient framing, effort mapping, multimodal special tokens, and ATEM XML tool-call parser |
+| `nemochonk` | NemoChonk Nano Preview v15 Tekken BPE tokenizer, control-ID prompt builder, and streaming output parser |
+| `content` | `ContentEncoder` special-token escaping and generated-token alignment |
+| `reply_marks` | `ReplyMemory` digest cache that restores assistant reply markers for KV reuse |
+| `tools` | Tool-call schema validation, framing, and streaming parsers (`ToolOutput`, `ToolCallStream`, `Qwen4ToolOutput`, `Qwen4ToolParser`, `hy4`) |
+| `thinking` | `ThinkSplitter`, `think_cap`, `skips_thinking`, and `answer_room` |
+| `pyjson`, `pystr`, `surrogates`, `value` | Python-compatible JSON, string whitespace and slicing, lone-surrogate stand-ins, and `Value` / `Dict` types |
 
 ## Tests
 
+Run the unit and property tests from the repository root:
+
 ```sh
-cd rust
-CARGO_TARGET_DIR=~/.cache/pillar2/target cargo test -p crucible-chat
+cargo test --manifest-path rust/Cargo.toml -p crucible-chat
 ```
 
-- `tests/stream_props.rs`: property tests. Any split of the model text into pieces gives the same parse as one piece.
-- `tests/parity.rs`: replays recorded Python calls and compares the results. It needs a corpus
-  (`PARITY_CORPUS`), so a plain `cargo test` shows it as ignored. No corpus is in the repository: its files are
-  data files, and the leak guard accepts a data file only after a person reviews it.
+- `tests/stream_props.rs`: Property tests checking that arbitrary chunk splits give the same parse as one piece.
+- `tests/parity.rs`: Replays an external recorded parity corpus (`PARITY_CORPUS`). Plain `cargo test` skips it because the repository holds no corpus files.
 
 ### Hy4.1-flash
 
-Hy4.1 uses the Hy4 tool parser. Its template accepts `high` and `no_think`.
+Hy4.1-flash uses the Hy4 tool parser, and its template accepts `high` and `no_think`.
 The server accepts `no_think` as an alias for `off` on Hy4 checkpoints.
-For `xhigh` and `max`, the renderer sends `high` to the two-level template and `max` to the original Hy4 template.
+For `xhigh` and `max`, the renderer sends `high` to the two-level template and `max` to the three-level Hy4 template.
 
-To compare five prompts with Python Jinja2, set `CRUCIBLE_TEST_HY41_CHECKPOINT` to a directory with `config.json` and `chat_template.jinja`.
-Run this test from `rust/` with Jinja2 on the `python3` path. The test needs no model weights.
+To compare five prompts against Python Jinja2, set `CRUCIBLE_TEST_HY41_CHECKPOINT` to a directory with `config.json` and `chat_template.jinja`.
+Run this test from `rust/` with Jinja2 installed on `python3`.
+The test needs no model weights:
 
 ```sh
 cargo test -p crucible-chat --test hy41 -- --include-ignored
 ```
 
-## The full parity gate
-
-`parity/run_parity.sh` records the Python code while `server/tests` runs (`parity/record_plugin.py`), adds
-the real-tokenizer prompts, the Qwen4 eval set and seeded fuzz sessions (`parity/build_corpus.py`), then runs
-`tests/parity.rs` on the result. It fails when one case differs or when fewer than `PARITY_MIN_CASES` cases ran.
-Before the replay, `parity/digest.py` checks the canonical unit count and SHA-256 of the corpus against the values
-in `run_parity.sh`, so a smaller or changed corpus fails. After a reviewed change of `server/tests` or of the
-generator, run with `PARITY_EXPECT=0`, check the new corpus, and set the new values.
-
-```sh
-PARITY_OUT=~/.cache/pillar2/parity PARITY_PYTHON=<python with tokenizers, tiktoken, jinja2, pytest-xdist> \
-  PARITY_QWEN4=<qwen4 checkpoint> PARITY_FLASHNEXT=<flash-next checkpoint> PARITY_EVALSET=<eval set folder> \
-  CARGO_TARGET_DIR=~/.cache/pillar2/target rust/crucible-chat/parity/run_parity.sh
-```
-
-`parity/make_small_corpus.py FULL_DIR OUT_DIR` takes a few cases of each kind from a full corpus, for a quick replay.
-
 ## Known differences from Python
 
-- Text offsets are byte offsets (Python: character offsets). The parity test converts them.
-- A lone surrogate in JSON text becomes U+FFFD, with a taint flag that keeps the Python failure result of the
-  value check. Object keys with a lone surrogate are compared by their code points, as Python compares them. The `Qwen4ToolParser` output for an escaped lone surrogate can differ from Python.
-- In a template, an integer outside the i128 range becomes a float, and `~` prints `none` and `true` (Python:
-  `None` and `True`). No shipped template uses these.
-- `ToolError::Escape` stands for the `AttributeError` and `KeyError` that Python does not catch. The request
-  check of the server keeps out the schemas that cause them.
-- JSON text deeper than 900 levels is not parsed. Python 3.14 parses about 52000 levels (a C stack check), and
-  for those depths its value then fails the 64-level check of `json_value`. The tool parsers give that same
-  failure for any depth above 900. Above about 52000 levels Python treats the text as not JSON, so the result can
-  differ there. Deep text that is not valid JSON stays raw text, as in Python. The detector (`Qwen4ToolParser`)
-  keeps the raw text of such a value, and the Qwen4 encoder does not map it for history arguments (the server's
-  history check refuses that request first).
-- `py_repr` escapes only the C0 and C1 control characters. Python also escapes the other characters that are
-  not printable (for example U+00A0, U+200B and U+2028). Only error messages and a template that calls `repr` show it.
-- A lone surrogate in the tool arguments of a history message gives a `ValueError` in the Qwen4 encoder. Python
-  renders it. The server refuses such a request before the encoder.
-- `reorder_tool_results` does not add the `tool` and `name` fields to the messages that it moves. The rendered
-  text is the same.
+- `content.rs` tracks byte offsets instead of character offsets.
+- In `pyjson.rs`, lone surrogates either fail or become `U+FFFD` with a taint flag when `replace_surrogates` is `true`. Request parsing uses per-thread stand-in code points (`surrogates.rs`) so error formatting and key comparison stay consistent. `Qwen4ToolParser` output for an escaped lone surrogate can differ from Python.
+- In `template.rs`, an integer outside `i128` / `u128` becomes a float, and `~` formats `none` and `true` in lowercase. No shipped template uses either behavior.
+- `ToolError::Escape` maps uncaught Python `AttributeError` and `KeyError` cases. Server request validation rejects schemas that trigger them.
+- `pyjson::loads` limits nesting to `900` levels, and tool argument checks enforce a `64`-level limit. Invalid deeply nested text stays raw text.
+- `py_repr` escapes only C0 and C1 control characters (`0x00`..`0x1F` and `0x7F`..`0x9F`). Other non-printable characters stay unescaped.
+- A lone surrogate in Qwen 4 history tool arguments returns `Error::Value`. Server request validation rejects such requests first.
+- `reorder_tool_results` moves tool result messages without adding `tool` or `name` fields. The rendered prompt text is identical.
 
 ## Limits for a caller
 
-- The value functions recurse once for each nesting level (`to_jinja`, `from_jinja`, the JSON writer,
-  `whole_numbers`, `py_eq`). A value of 900 levels needs more than 2 MB of stack in a debug build. Run this code
-  on a thread with a stack of 8 MB or more, or refuse request JSON deeper than 64 levels first.
-- Token counts are `i64`. `think_cap` and `skips_thinking` do not overflow, but a value outside `i64` (which Python
-  takes) is not possible.
+- Recursive value helpers (`to_jinja`, `from_jinja`, `pyjson`, `whole_numbers`, `py_eq`) recurse once per nesting level. A `900`-level value uses more than `2 MB` of stack in debug builds. Run callers on a thread with at least `8 MB` of stack, or reject request JSON deeper than `64` levels first.
+- Token counts in `thinking.rs` use `i64`. `answer_room` and `skips_thinking` use `i128` intermediate math, while `think_cap` calls `answer_room` and uses `saturating_sub` on `i64`.

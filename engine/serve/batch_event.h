@@ -8,6 +8,7 @@
 #include "draft_tally.h"
 #include "serve_protocol.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -199,10 +200,12 @@ inline std::string BatchCacheFields(const BatchEvent& event) {
   // The cache diagnosis and the per-tier counters; fixed words and numbers only.
   if (BatchCacheWord(event.cache_miss)) out += ",\"miss_reason\":\"" + std::string(event.cache_miss) + "\"";
   if (BatchCacheWord(event.closest_outcome)) {
+    out += ",\"closest_shared_tokens\":" + std::to_string(event.closest_tokens);
+    // JSON has no word for inf or nan, and a cut number can end in a dot: the server would refuse the whole line.
     char age[32];
-    std::snprintf(age, sizeof age, "%.3f", event.closest_age_s);
-    out += ",\"closest_shared_tokens\":" + std::to_string(event.closest_tokens) + ",\"closest_age_s\":" + age +
-           ",\"closest_outcome\":\"" + std::string(event.closest_outcome) + "\"";
+    const int length = std::isfinite(event.closest_age_s) ? std::snprintf(age, sizeof age, "%.3f", event.closest_age_s) : 0;
+    if (length > 0 && size_t(length) < sizeof age) out += ",\"closest_age_s\":" + std::string(age);
+    out += ",\"closest_outcome\":\"" + std::string(event.closest_outcome) + "\"";
   }
   if (event.counters_reported) out += BatchTierFields(event.counters);
   if (event.ledger_reported) {

@@ -36,11 +36,21 @@ struct Snapshot {
   // of the assembled destination is hashed again on this host.
   size_t predicted_blocks = SIZE_MAX;
 };
+// The producer sends one snapshot inside the 35 s that its engine watchdog leaves
+// after the prompt budget (pd.rs). A send past the watchdog ends the producer.
+// The decoder stops its wait after 12 s without progress, so a longer payload
+// limit has no use. pd.rs checks the sum of these limits.
+constexpr int kConnectMs = 2000;
+constexpr int kHandshakeMs = 500;
+constexpr int kPayloadMs = 12000;
+// A connection with no complete proof keeps its turn for this time when another
+// connection waits.
+constexpr int kTurnMs = 50;
 struct Config {
   std::array<std::string, 2> bind, peer;
   uint16_t port;
   Hash key;
-  int timeout_ms = 60000;
+  int timeout_ms = kPayloadMs;
   const std::atomic<bool> *cancel = nullptr;
   std::shared_ptr<HostStreams> streams{};
 };
@@ -53,6 +63,25 @@ struct Stats {
 using Prepare =
     std::function<Snapshot(const std::string &, const std::vector<char> &)>;
 using CommitTransfer = std::function<void(const Stats &)>;
+// Connections from an address that is not the peer. Closing them needs no
+// handshake. At most one line in five seconds shows them to the operator.
+struct Strangers {
+  std::chrono::steady_clock::time_point next{};
+  uint64_t closed = 0;
+  void Close(int fd, const sockaddr_in &from) {
+    ::close(fd);
+    ++closed;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next)
+      return;
+    char ip[INET_ADDRSTRLEN] = "unknown";
+    inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
+    std::fprintf(stderr, "pd_wire closed %llu connections that are not from the peer, last from %s\n",
+                 (unsigned long long)closed, ip);
+    closed = 0;
+    next = now + std::chrono::seconds(5);
+  }
+};
 class Listener {
 public:
   explicit Listener(const Config &);
@@ -65,6 +94,7 @@ public:
 private:
   Config cfg_;
   std::array<int, 2> listeners_{-1, -1};
+  Strangers strangers_;
 };
 // The receiver has no use for the snapshot, for example because the client left.
 // It sends this after the digest check, so the lanes are empty on both sides.
@@ -76,6 +106,7 @@ namespace detail {
 using WireClock = std::chrono::steady_clock;
 using Buffer = std::vector<uint8_t>;
 constexpr size_t kHeader = 4u << 20, kBlocks = 1024;
+constexpr int kBacklog = 64;
 constexpr uint64_t kLimit = uint64_t(16) << 30;
 inline void Require(bool ok, const char *message) {
   if (!ok)
@@ -148,12 +179,13 @@ struct Link {
   WireClock::time_point start = WireClock::now();
   std::atomic<bool> failed{false};
   int fd[2] = {-1, -1};
+  Strangers unshared;
+  Strangers *strangers = &unshared; // the listener keeps one for all its transfers
   Hash secret{};
   WireClock::time_point deadline = start + std::chrono::milliseconds(c.timeout_ms);
-  static constexpr int kHandshakeMs = 500;
-  void BeginHandshake() {
+  void Limit(int ms) {
     deadline = WireClock::now() +
-               std::chrono::milliseconds(std::min(kHandshakeMs, c.timeout_ms));
+               std::chrono::milliseconds(std::min(ms, c.timeout_ms));
   }
   void BeginPayload() {
     start = WireClock::now();
@@ -170,16 +202,19 @@ struct Link {
             "PD transfer cancelled");
     Require(WireClock::now() < deadline, "PD transfer timeout");
   }
-  void Wait(int s, short mask) const {
+  template <class F> void Wait(int s, short mask, F check) const {
     pollfd p{s, mask, 0};
     for (;;) {
-      Check();
+      check();
       int n = poll(&p, 1, 20);
       if (n > 0)
         return;
       if (n < 0 && errno != EINTR)
         throw std::runtime_error("PD poll");
     }
+  }
+  void Wait(int s, short mask) const {
+    Wait(s, mask, [&] { Check(); });
   }
   void Connect(int i) {
     const auto peer = Address(c.peer[i], c.port + i);
@@ -205,9 +240,10 @@ struct Link {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   }
+  // Another host on the link must not end this transfer or use its time, so a
+  // wrong address costs one accept and one close.
   void Accept(int i, int listener) {
-    sockaddr_in a{};
-    socklen_t n = sizeof a;
+    const auto peer = Address(c.peer[i], 0).sin_addr.s_addr;
     for (;;) {
       // A service supplies a cancellation source and may idle between jobs
       // indefinitely. Only a connected peer starts the handshake clock.
@@ -220,16 +256,30 @@ struct Link {
         Require(count > 0, "PD listener poll");
       } else
         Wait(listener, POLLIN);
-      fd[i] = accept4(listener, reinterpret_cast<sockaddr *>(&a), &n,
-                      SOCK_CLOEXEC | SOCK_NONBLOCK);
-      if (fd[i] >= 0)
-        break;
-      Require(errno == EAGAIN || errno == EINTR, "PD accept");
+      sockaddr_in a{};
+      socklen_t n = sizeof a;
+      const int s = accept4(listener, reinterpret_cast<sockaddr *>(&a), &n,
+                            SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (s < 0) {
+        Require(errno == EAGAIN || errno == EINTR, "PD accept");
+        continue;
+      }
+      if (a.sin_addr.s_addr == peer) {
+        fd[i] = s;
+        return;
+      }
+      strangers->Close(s, a);
     }
-    Require(a.sin_addr.s_addr == Address(c.peer[i], 0).sin_addr.s_addr,
-            "PD unexpected peer");
+  }
+  static bool ConnectionWaits(int listener) {
+    pollfd p{listener, POLLIN, 0};
+    return listener >= 0 && poll(&p, 1, 0) > 0;
   }
   void IO(int i, void *data, size_t bytes, bool tx) const {
+    IO(i, data, bytes, tx, [&] { Check(); });
+  }
+  // waiting runs only before a wait, so bytes that already arrived always count.
+  template <class F> void IO(int i, void *data, size_t bytes, bool tx, F waiting) const {
     auto p = static_cast<uint8_t *>(data);
     while (bytes) {
       Check();
@@ -238,7 +288,7 @@ struct Link {
       if (n < 0 && errno == EINTR)
         continue;
       if (n < 0 && errno == EAGAIN) {
-        Wait(fd[i], tx ? POLLOUT : POLLIN);
+        Wait(fd[i], tx ? POLLOUT : POLLIN, waiting);
         continue;
       }
       Require(n > 0, "PD peer disconnected");
@@ -246,18 +296,41 @@ struct Link {
       bytes -= n;
     }
   }
-  // The producer opens rail 1 only after authenticating rail 0. A stale
-  // connection in the secondary backlog cannot claim the next transfer.
-  void Authenticate(bool tx, int secondary = -1) {
-    BeginHandshake();
+  // A full backlog drops the connection of the producer, and the kernel tries
+  // again only after the handshake limit. One pass closes one full backlog.
+  void Empty(int i, int listener) {
+    for (int n = 0; n <= kBacklog && ConnectionWaits(listener); ++n) {
+      sockaddr_in a{};
+      socklen_t size = sizeof a;
+      const int s = accept4(listener, reinterpret_cast<sockaddr *>(&a), &size,
+                            SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (s < 0)
+        return;
+      if (a.sin_addr.s_addr == Address(c.peer[i], 0).sin_addr.s_addr)
+        ::close(s);
+      else
+        strangers->Close(s, a);
+    }
+  }
+  // The producer opens rail 1 only after authenticating rail 0. So a connection
+  // that waits on rail 1 before the handshake is stale or from another host, and
+  // cannot claim the next transfer. Only the receiver has listeners.
+  void Authenticate(bool tx, std::array<int, 2> listeners = {-1, -1}) {
+    Limit(kHandshakeMs);
+    Empty(1, listeners[1]);
     Hash local{}, remote{};
     Require(getrandom(local.data(), 32, 0) == 32, "PD entropy");
     auto prove = [&](int i) {
+      const auto turn = WireClock::now() + std::chrono::milliseconds(kTurnMs);
+      const auto waiting = [&] {
+        Check();
+        Require(WireClock::now() < turn || !ConnectionWaits(listeners[i]), "PD connection gave no proof in its turn");
+      };
       int on = 1;
       setsockopt(fd[i], IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
       IO(i, local.data(), 32, true);
       Hash nonce{};
-      IO(i, nonce.data(), 32, false);
+      IO(i, nonce.data(), 32, false, waiting);
       if (i == 0) {
         remote = nonce;
         Buffer context{'P', 'D', 'W', '3'};
@@ -269,7 +342,7 @@ struct Link {
         Verify(nonce, remote);
       Hash tag = Mac(secret, 1 + 2 * i + tx, {});
       IO(i, tag.data(), 32, true);
-      IO(i, tag.data(), 32, false);
+      IO(i, tag.data(), 32, false, waiting);
       Verify(tag, Mac(secret, 1 + 2 * i + !tx, {}));
     };
     prove(0);
@@ -281,7 +354,7 @@ struct Link {
       for (;;) {
         Check();
         try {
-          Accept(1, secondary);
+          Accept(1, listeners[1]);
           prove(1);
           break;
         } catch (const std::runtime_error &) {
@@ -795,7 +868,7 @@ inline Listener::Listener(const Config &c) : cfg_(c) {
     for (int i = 0; i < 2; ++i) {
       listeners_[i] = detail::Socket();
       detail::Bind(listeners_[i], c.bind[i], c.port + i);
-      detail::Require(listen(listeners_[i], 4) == 0, "PD listen");
+      detail::Require(listen(listeners_[i], detail::kBacklog) == 0, "PD listen");
     }
   } catch (...) {
     for (int fd : listeners_)
@@ -812,8 +885,9 @@ inline Listener::~Listener() {
 inline Stats Listener::Receive(Prepare prepare, const Snapshot *base,
                                CommitTransfer commit) {
   detail::Link link(cfg_);
+  link.strangers = &strangers_;
   link.Accept(0, listeners_[0]);
-  link.Authenticate(false, listeners_[1]);
+  link.Authenticate(false, listeners_);
   auto meta = link.Get(8, detail::kHeader + 260);
   detail::Require(meta.size() >= 4, "PD short metadata");
   size_t len = detail::Read32(meta.data());
@@ -832,6 +906,7 @@ inline Stats Send(const Config &c, const std::string &id, const Snapshot &src) {
                       src.header.size() <= detail::kHeader,
                   "PD invalid metadata size");
   detail::Link link(c);
+  link.Limit(kConnectMs);
   link.Connect(0);
   link.Authenticate(true);
   detail::Buffer meta;

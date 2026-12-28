@@ -139,15 +139,24 @@ class KvWriteLedger {
     return 0;
   }
 
+  // Writes all of `text`: a signal or a short write does not end it. Returns 0 or the errno.
+  static int WriteAll(int fd, std::string_view text) {
+    while (!text.empty()) {
+      const ssize_t done = ::write(fd, text.data(), text.size());
+      if (done < 0 && errno == EINTR) continue;
+      if (done <= 0) return done < 0 ? errno : ENOSPC;
+      text.remove_prefix(size_t(done));
+    }
+    return 0;
+  }
+
   // Replaces the file with a rename, so a reader sees the old line or the new one. Returns 0 or the errno.
   int Write(const KvDayWrites& count) {
     const std::string line = std::to_string(count.day) + " " + std::to_string(count.bytes) + "\n";
     const std::string staging = kStagingPrefix + std::to_string(++staging_serial_);
     StateFd fd(::openat(folder_, staging.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (!fd.Valid()) return errno;
-    int error = 0;
-    errno = ENOSPC;  // for a short write, which sets no errno
-    if (::write(fd.Get(), line.data(), line.size()) != ssize_t(line.size())) error = errno;
+    int error = WriteAll(fd.Get(), line);
     if (::close(fd.Release()) != 0 && !error) error = errno;
     if (!error && ::renameat(folder_, staging.c_str(), folder_, kName) != 0) error = errno;
     if (error) ::unlinkat(folder_, staging.c_str(), 0);

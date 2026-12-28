@@ -32,6 +32,8 @@ pub const ENGINE_STOPPED: &str = "The engine stopped. Check its stderr log.";
 pub const ENGINE_EVENTS: usize = 128;
 /// server/backend.py _read: the longest event line (characters, with the newline).
 pub const MAX_EVENT_CHARS: usize = 65536;
+/// Upper byte bound for one UTF-8 event line of at most MAX_EVENT_CHARS scalar values.
+const MAX_EVENT_LINE_BYTES: usize = 4 * MAX_EVENT_CHARS;
 
 /// What the link tells the backend (the attributes that server/backend.py _read writes).
 pub trait LinkObserver: Send + Sync {
@@ -113,14 +115,17 @@ fn plain_token(text: &str) -> Option<Value> {
 pub struct InvalidEvent;
 
 /// The reader loop of server/backend.py _read over any line source.
-pub fn read_events(source: &mut dyn BufRead, events: &BoundedQueue<Value>, observer: &dyn LinkObserver) {
+pub fn read_events(mut source: &mut dyn BufRead, events: &BoundedQueue<Value>, observer: &dyn LinkObserver) {
     let result = (|| -> Result<(), InvalidEvent> {
         loop {
-            let mut line = Vec::new();
-            if source.read_until(b'\n', &mut line).map_err(|_| InvalidEvent)? == 0 {
+            let line = crate::conn::read_line(&mut source, MAX_EVENT_LINE_BYTES + 1).map_err(|_| InvalidEvent)?;
+            if line.is_empty() {
                 return Ok(());
             }
             observer.note_event();
+            if line.len() > MAX_EVENT_LINE_BYTES {
+                return Err(InvalidEvent);
+            }
             let mut event = parse_event_line(&line)?;
             while !observer.is_closed() {
                 match events.put_timeout(event, 0.1) {
@@ -220,6 +225,46 @@ fn exit_code(status: std::process::ExitStatus) -> i64 {
     }
 }
 
+/// Kills and reaps `child` if it has not already exited, avoiding double-reap and PID reuse races.
+fn reap_child(child: &mut Child) -> Option<i64> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(exit_code(status)),
+            Ok(None) => {
+                let _ = child.kill();
+                return child.wait().ok().map(exit_code);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// RAII guard that kills and reaps a spawned child if startup fails before `SubprocessLink` owns it.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn disarm(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = reap_child(&mut child);
+        }
+    }
+}
+
 impl SubprocessLink {
     /// Popen(arguments, env=environment) and the reader thread.
     pub fn spawn(
@@ -236,26 +281,50 @@ impl SubprocessLink {
         observer: Arc<dyn LinkObserver>,
         streams: Option<[i32; 4]>,
     ) -> SchedResult<Arc<SubprocessLink>> {
+        Self::spawn_with_streams_and_reader(arguments, environment, observer, streams, |stdout, queue, done, obs| {
+            std::thread::Builder::new().name("engine-reader".into()).spawn(move || {
+                let mut source = BufReader::new(stdout);
+                read_events(&mut source, &queue, obs.as_ref());
+                done.set();
+            })
+        })
+    }
+
+    fn spawn_with_streams_and_reader<F>(
+        arguments: &[String],
+        environment: &IndexMap<String, String>,
+        observer: Arc<dyn LinkObserver>,
+        streams: Option<[i32; 4]>,
+        spawn_reader: F,
+    ) -> SchedResult<Arc<SubprocessLink>>
+    where
+        F: FnOnce(
+            std::process::ChildStdout,
+            Arc<BoundedQueue<Value>>,
+            Arc<Event>,
+            Arc<dyn LinkObserver>,
+        ) -> std::io::Result<JoinHandle<()>>,
+    {
         let (program, rest) = arguments.split_first().ok_or_else(|| SchedError::value("no engine command"))?;
         let mut command = Command::new(program);
         super::pd::inherit_streams(&mut command, streams);
-        let mut child = command
+        let child = command
             .args(rest)
             .env_clear()
             .envs(environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or_else(|| SchedError::value("the engine has no stdout pipe"))?;
+        let mut guard = ChildGuard::new(child);
+        let stdin = guard.as_mut().and_then(|c| c.stdin.take());
+        let stdout = guard
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .ok_or_else(|| SchedError::value("the engine has no stdout pipe"))?;
         let events = Arc::new(BoundedQueue::new(ENGINE_EVENTS));
         let reader_done = Arc::new(Event::new());
-        let (queue, done) = (events.clone(), reader_done.clone());
-        let reader = std::thread::Builder::new().name("engine-reader".into()).spawn(move || {
-            let mut source = BufReader::new(stdout);
-            read_events(&mut source, &queue, observer.as_ref());
-            done.set();
-        })?;
+        let reader = spawn_reader(stdout, events.clone(), reader_done.clone(), observer)?;
+        let child = guard.disarm().ok_or_else(|| SchedError::value("the engine child disappeared"))?;
         Ok(Arc::new(SubprocessLink {
             pid: child.id(),
             child: Mutex::new(child),
@@ -270,8 +339,14 @@ impl SubprocessLink {
     }
 
     fn signal(&self, signal: libc::c_int) {
-        if self.poll().is_none() {
-            // SAFETY: kill(2) with the child's own pid, which is not reaped while poll() is None.
+        let mut exit = lock(&self.exit);
+        if exit.is_none() {
+            let mut child = lock(&self.child);
+            if let Ok(Some(status)) = child.try_wait() {
+                *exit = Some(exit_code(status));
+                return;
+            }
+            // SAFETY: kill(2) targets self.pid while self.exit and self.child are locked and unreaped.
             unsafe { libc::kill(self.pid as libc::pid_t, signal) };
         }
     }
@@ -321,6 +396,19 @@ impl SubprocessLink {
     /// The stdin of a test: true when it is closed.
     pub fn stdin_closed(&self) -> bool {
         lock(&self.stdin).closed
+    }
+}
+
+impl Drop for SubprocessLink {
+    fn drop(&mut self) {
+        self.close_stdin_quietly();
+        let mut exit = lock(&self.exit);
+        if exit.is_none() {
+            let mut child = lock(&self.child);
+            if let Some(code) = reap_child(&mut child) {
+                *exit = Some(code);
+            }
+        }
     }
 }
 
@@ -541,5 +629,255 @@ mod token_tests {
         for invalid in ["00", "01", "+1", "", "1 ", "１２"] {
             assert!(plain_token(&line.replace(":0}", &format!(":{invalid}}}"))).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::super::testkit::scripted;
+    use super::*;
+    use std::io::{self, BufRead, Read};
+
+    struct NoNewlineStream {
+        prefix: Vec<u8>,
+        prefix_pos: usize,
+        remaining_filler: usize,
+        chunk: Vec<u8>,
+        consumed: usize,
+    }
+
+    impl NoNewlineStream {
+        fn new(prefix: &[u8], filler_bytes: usize) -> Self {
+            Self {
+                prefix: prefix.to_vec(),
+                prefix_pos: 0,
+                remaining_filler: filler_bytes,
+                chunk: vec![b'a'; 8192],
+                consumed: 0,
+            }
+        }
+    }
+
+    impl Read for NoNewlineStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let n = available.len().min(buf.len());
+            buf[..n].copy_from_slice(&available[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for NoNewlineStream {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.prefix_pos < self.prefix.len() {
+                return Ok(&self.prefix[self.prefix_pos..]);
+            }
+            if self.remaining_filler == 0 {
+                return Ok(&[]);
+            }
+            let n = self.remaining_filler.min(self.chunk.len());
+            Ok(&self.chunk[..n])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.consumed += amt;
+            if self.prefix_pos < self.prefix.len() {
+                self.prefix_pos = (self.prefix_pos + amt).min(self.prefix.len());
+            } else {
+                self.remaining_filler = self.remaining_filler.saturating_sub(amt);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_megabyte_non_newline_stream_stops_at_event_byte_cap() {
+        let s = scripted();
+        let queue = BoundedQueue::new(8);
+        let mut stream = NoNewlineStream::new(b"", 4 * 1024 * 1024);
+        read_events(&mut stream, &queue, s.batch.shared.as_ref());
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(INVALID_EVENT));
+        assert!(
+            stream.consumed <= 4 * MAX_EVENT_CHARS + 1,
+            "reader consumed {} bytes without newline, exceeding cap {}",
+            stream.consumed,
+            4 * MAX_EVENT_CHARS + 1
+        );
+        assert!(queue.get_timeout(0.0).is_none());
+    }
+
+    #[test]
+    fn valid_event_followed_by_runaway_line_delivers_first_then_stops_bounded() {
+        let s = scripted();
+        let queue = BoundedQueue::new(8);
+        let prefix = b"{\"event\":\"ready\"}\n";
+        let mut stream = NoNewlineStream::new(prefix, 4 * 1024 * 1024);
+        read_events(&mut stream, &queue, s.batch.shared.as_ref());
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(INVALID_EVENT));
+        let first = queue.get_timeout(0.0).expect("first valid event delivered");
+        assert_eq!(first.get("event").and_then(Value::as_str), Some("ready"));
+        assert!(
+            stream.consumed <= prefix.len() + 4 * MAX_EVENT_CHARS + 1,
+            "reader consumed {} bytes total, exceeding bounded cap",
+            stream.consumed
+        );
+    }
+
+    #[test]
+    fn max_utf8_event_chars_line_succeeds_and_one_more_char_fails() {
+        // 4-byte UTF-8 JSON string of exact MAX_EVENT_CHARS chars (quotes + 65533 emoji + newline = 65536 chars, 262135 bytes).
+        let ok_line = format!("\"{}\"\n", "😀".repeat(MAX_EVENT_CHARS - 3));
+        assert_eq!(ok_line.chars().count(), MAX_EVENT_CHARS);
+        let s = scripted();
+        let queue = BoundedQueue::new(8);
+        read_events(&mut ok_line.as_bytes(), &queue, s.batch.shared.as_ref());
+        assert!(queue.get_timeout(0.0).is_some(), "exact MAX_EVENT_CHARS multibyte line must parse");
+        assert_eq!(s.batch.shared.fatal().as_deref(), Some(ENGINE_STOPPED));
+
+        let too_long = format!("\"{}\"\n", "😀".repeat(MAX_EVENT_CHARS - 2));
+        assert_eq!(too_long.chars().count(), MAX_EVENT_CHARS + 1);
+        let s2 = scripted();
+        let queue2 = BoundedQueue::new(8);
+        read_events(&mut too_long.as_bytes(), &queue2, s2.batch.shared.as_ref());
+        assert_eq!(s2.batch.shared.fatal().as_deref(), Some(INVALID_EVENT));
+        assert!(queue2.get_timeout(0.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod drop_reap_tests {
+    use super::super::backend::{os_environ, EngineConfig, Shared};
+    use super::super::clock::SystemClock;
+    use super::super::lines::CaptureSink;
+    use super::*;
+
+    fn child_reaped(pid: libc::pid_t) -> bool {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid(WNOHANG) queries whether pid is still an unreaped child of this process.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+            let exists = unsafe { libc::kill(pid, 0) };
+            return exists == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        }
+        false
+    }
+
+    fn force_cleanup(pid: libc::pid_t) {
+        // SAFETY: test cleanup for an unreaped child created in this test.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[test]
+    fn dropping_live_subprocess_link_kills_and_reaps_child() {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let script = r#"printf '{"event":"ready"}\n'; exec sleep 60"#;
+        let process = SubprocessLink::spawn(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &os_environ(),
+            shared.clone(),
+        )
+        .expect("spawn");
+        let ready = shared.next_event(process.as_ref()).expect("ready event");
+        assert_eq!(ready.get("event").and_then(Value::as_str), Some("ready"));
+        let pid = process.pid().expect("pid") as libc::pid_t;
+        // SAFETY: kill(pid, 0) checks the live child spawned above.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child should be alive before drop");
+
+        drop(process);
+
+        let reaped = child_reaped(pid);
+        if !reaped {
+            force_cleanup(pid);
+        }
+        assert!(reaped, "dropping SubprocessLink must kill and reap live child pid {pid}");
+    }
+
+    #[test]
+    fn dropping_already_shutdown_subprocess_link_does_not_double_reap() {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let script = r#"printf '{"event":"ready"}\n'; exec sleep 60"#;
+        let process = SubprocessLink::spawn(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &os_environ(),
+            shared.clone(),
+        )
+        .expect("spawn");
+        assert!(shared.next_event(process.as_ref()).is_ok());
+        let pid = process.pid().expect("pid") as libc::pid_t;
+        process.set_term_seconds(0.2);
+        process.shutdown(0.0, shared.sink.as_ref()).expect("shutdown");
+        assert!(process.poll().is_some());
+        assert!(process.join_reader(5.0));
+
+        drop(process);
+        assert!(child_reaped(pid));
+    }
+
+    #[test]
+    fn spawn_reader_failure_kills_and_reaps_child() {
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        ));
+        let observed_pid = Arc::new(Mutex::new(None::<libc::pid_t>));
+        let pid_slot = observed_pid.clone();
+        let result = SubprocessLink::spawn_with_streams_and_reader(
+            &["/bin/sh".into(), "-c".into(), "echo $$; exec sleep 60".into()],
+            &os_environ(),
+            shared,
+            None,
+            move |stdout, _queue, _done, _obs| {
+                let mut line = String::new();
+                BufReader::new(stdout).read_line(&mut line).expect("read child pid");
+                let pid: libc::pid_t = line.trim().parse().expect("parse child pid");
+                *lock(&pid_slot) = Some(pid);
+                Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+            },
+        );
+        assert!(result.is_err(), "reader thread spawn failure must return Err");
+        let pid = lock(&observed_pid).expect("child pid observed before reader spawn failed");
+        let reaped = child_reaped(pid);
+        if !reaped {
+            force_cleanup(pid);
+        }
+        assert!(reaped, "ChildGuard must kill and reap child pid {pid} when engine-reader spawn fails");
+    }
+
+    #[test]
+    fn child_guard_kills_and_reaps_when_stdout_pipe_missing() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        let result: SchedResult<()> = (|| {
+            let mut guard = ChildGuard::new(child);
+            let _stdout = guard
+                .as_mut()
+                .and_then(|c| c.stdout.take())
+                .ok_or_else(|| SchedError::value("the engine has no stdout pipe"))?;
+            Ok(())
+        })();
+        assert!(result.is_err());
+        let reaped = child_reaped(pid);
+        if !reaped {
+            force_cleanup(pid);
+        }
+        assert!(reaped, "ChildGuard must kill and reap child pid {pid} when stdout take fails");
     }
 }

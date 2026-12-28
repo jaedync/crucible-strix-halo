@@ -2933,12 +2933,12 @@ fn http_wait_requests_per_client_above_the_limit_get_429() {
         ServiceOptions { max_requests_per_client: 2, ..ServiceOptions::default() },
     );
     let a = Some("a".to_string());
-    assert!(s.admit_client(&a).unwrap());
-    assert!(s.admit_client(&a).unwrap());
+    let p1 = s.admit_client(&a).unwrap().expect("permit 1");
+    let _p2 = s.admit_client(&a).unwrap().expect("permit 2");
     expect_err(s.admit_client(&a), "This client has too many open requests. Try again later.", None, 429);
-    assert!(s.admit_client(&Some("b".to_string())).unwrap(), "another address has its own count");
-    s.release_client(&a);
-    assert!(s.admit_client(&a).unwrap());
+    let _pb = s.admit_client(&Some("b".to_string())).unwrap().expect("another address has its own count");
+    drop(p1);
+    let _p3 = s.admit_client(&a).unwrap().expect("permit after release");
 }
 
 /// server/tests/test_http_wait.py::test_requests_per_client_are_not_limited_by_default (Service.admit_client)
@@ -2946,7 +2946,7 @@ fn http_wait_requests_per_client_above_the_limit_get_429() {
 fn http_wait_requests_per_client_are_not_limited_by_default() {
     let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), ServiceOptions::default());
     for _ in 0..12 {
-        assert!(!s.admit_client(&Some("a".to_string())).unwrap());
+        assert!(s.admit_client(&Some("a".to_string())).unwrap().is_none());
     }
     assert!(s.client_requests().is_empty());
 }

@@ -1,21 +1,25 @@
 # Admission during an open
 
+Parent: [tests/formal/README.md](../README.md).
+
 A new prompt must not spend tokens that a pending open or a concurrent build still reserves.
 Otherwise the server can accept more work than its configured budget.
 A cancellation or refusal must also return the slot and release the job without a later prefill.
 
 ## Source review
 
-This record follows the admission rules at `15c729e`. The sync commit also contains the decoder repair in `dd54c8d`.
+This record follows the code at `syncCommit` in `fv.json` (2026-12-28). It contains the decoder repair of #506 (`8fbe702`).
 That repair moved the release code in `batch/events.rs`. The four original files changed since `c2ff412e`.
+#504 (`01bc6fa`) added a refusal in `backend/submit.rs` and changed no admission rule.
 All paths below start at `rust/crucible-server/src/sched/`.
 
 | File | Effect on this model |
 | --- | --- |
-| `backend.rs` | The shared state moved to `backend/shared.rs`. The lock now covers pending tokens, builders and their reservations. A terminal event removes the job from `owned`. `forget_job` clears any remaining ownership, decrements `outstanding` and removes pixel files (lines 400-424). |
-| `batch_backend.rs` | Lines 854-876 reserve tokens before payload construction. Lines 862-866 allow an accepted continuation past the limit. Its tokens still count against new work. |
+| `backend.rs` | The shared state moved to `backend/shared.rs`. The lock now covers pending tokens, builders and their reservations. A terminal event removes the job from `owned`. `forget_job` clears any remaining ownership, decrements `outstanding` and removes pixel files (lines 402-426). |
+| `batch_backend.rs` | Lines 893-915 reserve tokens before payload construction. Lines 901-905 allow an accepted continuation past the limit. Its tokens still count against new work. |
 | `batch.rs` | Admission moved to `batch/admit.rs`. The worker keeps the charge across the open and returns the slot on a compile wait. A release now clears ownership immediately. The new per-pass cap does not change one open. |
-| `link.rs` | The owned send, token parser and shutdown changes preserve the gap between a send and a reply. See lines 52-56 and 442-455. |
+| `backend/submit.rs` | `validate_job_bounds` refuses Muse-Glimmer images when the engine did not confirm `--vision` (lines 404-413). The build fails and returns its reservation, as `finishBuild(false)` does in the model. |
+| `link.rs` | The owned send, token parser and shutdown changes preserve the gap between a send and a reply. See lines 54-58 and 530-543. |
 
 The model now covers the split files, `admission.rs`, `job.rs` and the queue order in `fork.rs`.
 The reservation can span several opens. Publication transfers it to the pending count. A failed build returns it.
@@ -49,13 +53,16 @@ The [fork and pause model](../sched-fork-pd/README.md) covers the wider worker.
 
 ## Reproduce
 
-Run these commands at the repository root. Set `FV_MJS` to the `formal-verification` skill's `scripts/fv.mjs`.
-The mutant test uses a temporary copy. Set `CARGO_TARGET_DIR` to an absolute external directory for build reuse.
+Run these commands at the repository root.
+The mutant test uses a temporary copy.
+Set `CARGO_TARGET_DIR` to an absolute external directory for build reuse.
 
 ```sh
-node "$FV_MJS" check tests/formal/admission --trace
-node "$FV_MJS" traces tests/formal/admission
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib replay_admission_traces
 python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission
-node "$FV_MJS" drift tests/formal/admission
 ```
+
+Run `quint verify --backend=tlc` (Quint 0.33.1) on `admission.qnt` using the check variants in `fv.json`.
+Run `quint run --mbt` with the `traces` settings in `fv.json` to regenerate `traces.itf.jsonl.gz`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
+Check covered-file drift with `git diff --name-only` against `syncCommit` in `fv.json`.

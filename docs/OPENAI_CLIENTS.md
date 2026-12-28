@@ -21,7 +21,7 @@ Start the server first (see [the server guide](SERVER.md)).
   Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, NemoChonk (Mistral 5 Nano), and Hy4.1-flash enable vision automatically when the tower fits.
   Muse-Glimmer requires `--vision`, Inkling-2-Mini accepts text only, and `--no-vision` frees RAM.
   See [Image input](SERVER.md#image-input) for resize rules and limits.
-- **Utility routes:** `GET /health` returns `{"status":"ok","sessions":N,"context":C}` when ready and HTTP 503 when stopped.
+- **Utility routes:** `GET /health` returns `status`, `sampling_defaults`, `active`, `queued`, `sessions`, and `context` when ready and HTTP 503 when stopped.
   `POST /v1/messages/count_tokens`, `POST /tokenize` (`/v1/tokenize`), and `POST /apply-template` run on CPU (see [the server guide](SERVER.md)).
 
 From another machine, open a foreground SSH tunnel and stop it with Ctrl-C:
@@ -86,7 +86,7 @@ When `n` is above 1, each choice carries its own `timings` object on the choice 
 - **Stop sequences:** `stop` takes one string or up to four strings (1 to 4096 UTF-8 bytes each).
   Visible output omits matched text across token boundaries; `usage` counts accepted tokens through the matched token.
 - **Request body limit:** The default limit is 256 MiB with active vision (`--max-body-mib` accepts 1 to 1024 MiB).
-  Text-only servers default to at least 16 MiB and scale at 16 bytes per `--ctx` token up to 64 MiB.
+  Text-only servers default to 16 MiB (16 bytes per `--ctx` token up to the 1,048,576-token cap; `--max-body-mib` accepts 1 to 64 MiB).
   The `./crucible` launcher passes no `--max-body-mib` flag and uses these `crucible serve` defaults.
 - **Sampling and penalties:** All three APIs accept `temperature` (`0` for greedy), `top_k`, `top_p`, `min_p`, and `seed`.
   They also accept `presence_penalty` (`-2..2`), `frequency_penalty` (`-2..2`), and `repetition_penalty` (`0.01..2`, alias `repeat_penalty`).
@@ -104,12 +104,14 @@ When `n` is above 1, each choice carries its own `timings` object on the choice 
 
 | HTTP status | Cause |
 |---|---|
-| `400` | Unsupported field, out-of-range value, refused schema, or image sent to a text-only server |
+| `400` | Unsupported field, out-of-range value, refused schema, chunked `Transfer-Encoding`, or image sent to a text-only server |
 | `401` | Missing or invalid key when `--api-key-file` is active |
 | `404` | Unknown model ID |
+| `411` | Missing, duplicate, or non-ASCII `Content-Length` header |
 | `413` | Request body above the configured limit |
+| `415` | `Content-Type` header is not `application/json` |
 | `429` | Client address above `--max-requests-per-client` (off by default) |
-| `503` | Full queue, failed engine, or client grammar that permits no next token |
+| `503` | Full queue, failed engine, unsupported plugin `top_logprobs`, or client grammar that permits no next token |
 
 ### Lenient request fields (`--lenient-fields`, on by default)
 
@@ -141,6 +143,11 @@ Environment=CRUCIBLE_LENIENT_FIELDS=0
 Chat Completions accepts `response_format` types `text`, `json_object`, `json_schema`, and `triggered_suffix`.
 `/v1/responses` (`text.format`) and `/v1/messages` (`output_config.format`) map to `response_format` (`rust/crucible-server/src/responses_api.rs`, `rust/crucible-server/src/anthropic.rs`) and share one grammar engine.
 
+| Family group | Structured output (`response_format`) | `strict: true` tool grammar | `logprobs` / `top_logprobs` |
+|---|---|---|---|
+| Qwen4, Flash-Next, NemoChonk, DeepSeek-V4.1, Hy4.1-flash | Supported | Enforced | Supported |
+| GLM-5.3-Flash, Inkling-2-Mini, Muse-Glimmer | HTTP 400 (`constraint_unsupported`) | Silent non-strict fallback | Plugin fails (HTTP 503) |
+
 | API field | Value | Chat `response_format` |
 |---|---|---|
 | Responses `text.format` | absent, `null`, or `{"type":"text"}` | absent (no grammar) |
@@ -162,10 +169,13 @@ Chat Completions accepts `response_format` types `text`, `json_object`, `json_sc
 
 | Grammar error (HTTP 400) | Meaning |
 |---|---|
+| `constraint_unsupported` | Engine plugin does not support structured output grammars |
 | `constraint_keyword` | Unsupported schema keyword, 64-bit integer overflow, or unsupported `pattern` syntax |
 | `constraint_impossible` | Schema that no JSON document can match |
 | `constraint_empty_branch` | Unsatisfiable branch inside an otherwise valid schema |
 | `constraint_range` | Numeric bounds where every valid value exceeds 6 decimal places |
+| `constraint_limit` | Schema exceeds grammar node, step, or pattern size limits |
+| `constraint_depth` | Schema nesting exceeds the maximum depth (`64`) |
 | Compile timeout | Grammar compilation exceeded 5 seconds |
 
 ## OpenAI Responses API
@@ -225,9 +235,9 @@ Query strings such as `?beta=true` work (see [the server guide](SERVER.md) for t
 - **Thinking:** Supports `enabled` (with `budget_tokens`), `adaptive`, and `disabled`.
   `display: "summarized"` returns reasoning text; `display: "omitted"` returns an empty thinking block.
 - **Tools:** Custom tools with `input_schema`, `tool_choice`, `tool_use`, and `tool_result`.
-  Only `strict: true` enables a call grammar, and `caller.type` is `direct`.
+  Call grammars activate for `strict: true` tools, `tool_choice: "any"`, a named `tool`, `output_config.format` with `tools`, or any `tools` on NemoChonk (`caller.type` is `direct`).
   Set `eager_input_streaming: false` on a tool to receive arguments in one delta.
-- **Structured output and effort:** `output_config.format` (`json_schema`) maps to `response_format`; `output_config.effort` sets thinking effort.
+- **Structured output and effort:** `output_config.format` (`json_schema`) maps to `response_format`; `output_config.effort` forwards all eight effort words directly to `reasoning_effort` (see [per-family effort ladders](SERVER.md#supported-request-options)).
   Top-level `output_format` returns HTTP 400.
 - **Ignored hints:** `metadata`, `service_tier`, `cache_control`, `inference_geo`, `speed`, `user_profile_id`, and `workspace_id`.
 - **Refused (HTTP 400):** `diagnostics`, `container`, `mcp_servers`, `context_management`, server tools, and blocks other than `text`, `image`, `tool_use`, `tool_result`, `thinking`, and `redacted_thinking`.
@@ -250,6 +260,18 @@ print(message.content[-1].text)
 ```
 
 For greedy decoding with the Anthropic Python SDK, pass `extra_body={"temperature": 0}`.
+
+### Claude Code
+
+Point Claude Code at `http://127.0.0.1:8790` with `ANTHROPIC_BASE_URL` and any placeholder key (or your `--api-key-file` secret):
+
+```sh
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8790"
+export ANTHROPIC_API_KEY="unused"
+claude --model qwen4-35b-a3b
+```
+
+Replace `qwen4-35b-a3b` with any model ID from `GET /v1/models` (or `crucible`).
 
 ## Pi coding agent
 
@@ -297,7 +319,7 @@ Add this `crucible` provider entry to `models.json` (no extension is needed):
 To enable thinking in Pi, update the model entry:
 
 1. Set `"reasoning": true`.
-2. Add `"thinkingLevelMap": {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}`.
+2. Add `"thinkingLevelMap": {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh"}`. Use `"high": "high"` for families that separate `high` from `xhigh`. Mapping `"high": "xhigh"` raises effort on Muse-Glimmer (`256` to `512`), Qwen4 (`high` to `xhigh`), and Inkling-2-Mini (`0.9` to `0.99`). It also raises effort from `high` to `max` on NemoChonk and GLM-5.3-Flash.
 3. Set `compat.supportsReasoningEffort` to `true`.
 4. Set `compat.thinkingFormat` to `"qwen"`.
 

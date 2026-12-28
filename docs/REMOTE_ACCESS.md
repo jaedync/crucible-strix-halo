@@ -74,15 +74,17 @@ location / {
     proxy_buffering off;
     proxy_read_timeout 3600s;
     proxy_send_timeout 3600s;
-    client_max_body_size 20m;
+    client_max_body_size 256m;
 }
 ```
 
 `proxy_buffering off` lets tokens arrive as the model generates them. `proxy_read_timeout` keeps a long answer open.
-`client_max_body_size 20m` covers a text-only server (`--max-body-mib` defaults to at least 16 MiB, range 1 to 64 MiB).
-With vision active, the server defaults to 256 MiB (range 1 to 1024 MiB).
-Set `client_max_body_size` to at least `256m` (or match `--max-body-mib`) for image requests.
+`client_max_body_size 256m` matches the default limit when vision is active (six of eight families enable vision by default; `--max-body-mib` accepts 1 to 1024 MiB).
+For text-only servers, `20m` covers the 16 MiB default (`--max-body-mib` accepts 1 to 64 MiB).
 The nginx default of 1 MB refuses large prompts and images.
+
+Crucible refuses `Transfer-Encoding: chunked` request bodies (HTTP 400) and requires a single ASCII decimal `Content-Length` (HTTP 411) and `Content-Type: application/json` (HTTP 415).
+Keep proxy request buffering enabled so the proxy forwards a fixed `Content-Length` upstream.
 
 ## Step 3: tell the server the name of the proxy
 
@@ -105,15 +107,15 @@ Each `setup` run replaces the previous list, so pass every required name each ti
 A manual `build/crucible serve` start without an API key (outside Docker) enforces the same strict `Host` list (`localhost`, `127.0.0.1`, `[::1]`, and the bind address).
 Outside Docker, a manual start accepts any `Host` name only when `--api-key-file` is set, until you pass `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS` (a Docker wildcard bind also has no default `Host` list; see [Security](../SECURITY.md)).
 
-As an alternative, set the `Host` header in the proxy to `127.0.0.1:8790` (`proxy_set_header Host 127.0.0.1:8790;` in nginx, `header_up Host 127.0.0.1:8790` inside `reverse_proxy` in Caddy).
-Then you do not need to add the proxy name to the list.
+As an alternative for non-browser API clients, set the `Host` header in the proxy to `127.0.0.1:8790` (`proxy_set_header Host 127.0.0.1:8790;` in nginx, `header_up Host 127.0.0.1:8790` inside `reverse_proxy` in Caddy).
+Warning: rewriting `Host` breaks browser `POST /v1/requests/{id}/cancel` calls (HTTP 403) because Crucible requires `Origin` to match `Host`.
 
 ## Step 4: check
 
 Run these commands on another machine:
 
 ```sh
-curl -sS https://ai.example.org/health                                   # expect: {"status":"ok","sessions":N,"context":C}
+curl -sS https://ai.example.org/health                                   # expect: {"status":"ok","sampling_defaults":...,"active":0,"queued":0,"sessions":N,"context":C}
 curl -sS https://ai.example.org/v1/models                                # expect: 401
 curl -sS https://ai.example.org/v1/models -H "Authorization: Bearer KEY" # expect: the model list
 ```

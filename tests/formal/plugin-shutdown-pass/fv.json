@@ -1,0 +1,607 @@
+{
+  "spec": "pluginShutdownPass.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
+  "invariants": [
+    "noUseAfterFree",
+    "noDeadRequest",
+    "pagesConserved",
+    "pauseIsLifo",
+    "passEndsClean",
+    "teardownOrdered",
+    "codeStaysMapped",
+    "finalizersAreSafe",
+    "joinCounted",
+    "nothingLeaks",
+    "noFlushAfterPoison",
+    "sinkNeverSticks",
+    "watchdogIsFair"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-ffi/src/plugin.rs",
+      "what": "load, load_resident, PluginServeLine (start, command, stop, drop order), dlclose"
+    },
+    {
+      "path": "rust/crucible-server/src/cli/plugin_link.rs",
+      "what": "OwnerThread, exit_now_if_pass_runs, OwnerDropGuard, PluginServeLineLink (start, sink, shutdown, join_reader)"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch_backend.rs",
+      "what": "Closer::close: the order of close_jobs, shutdown, the pixel folder, the worker and the reader"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/engine_wait.rs",
+      "what": "the silence limit, the disk progress and the total bound of an engine wait"
+    },
+    {
+      "path": "rust/crucible-server/src/cli/sd_notify.rs",
+      "what": "the watchdog: progress_at and tick"
+    },
+    {
+      "path": "engine/ffi/crucible_c_api.cc",
+      "what": "crucible_serve_start, crucible_serve_command, crucible_serve_stop, ServeOperation, last_error"
+    },
+    {
+      "path": "engine/ffi/plugin_batch_serve.h",
+      "what": "PluginBatchServe: the member order, Finish and Command"
+    },
+    {
+      "path": "engine/ffi/nemochonk_backend.h",
+      "what": "Prefill, RunInterleaveDecode, PauseSlotLifo, CommitPagedDecodeOutcome and the pinned prompt"
+    },
+    {
+      "path": "engine/serve/batched_serve.h",
+      "what": "Finish and the destructor of BatchedServeLoop"
+    },
+    {
+      "path": "engine/serve/batch_session_prefill.h",
+      "what": "Prefill, the abort flag and PrefillOnDevice"
+    },
+    {
+      "path": "engine/serve/batch_session_publish.h",
+      "what": "PublishOutputs, CommitRows, ApplyPausedSlots, Close"
+    },
+    {
+      "path": "engine/serve/batch_serve_loop.h",
+      "what": "BatchCommandLoop::Handle: one command at a time, the poisoned result"
+    },
+    {
+      "path": "engine/runtime/prefill_engine.inc",
+      "what": "the abort checks of the layer loop"
+    },
+    {
+      "path": "engine/runtime/prefill_interleave.h",
+      "what": "InterleaveAfterLayer and the contract of the abort flag"
+    },
+    {
+      "path": "engine/runtime/qwen4_kv_pool.h",
+      "what": "OpenRequest, Grow, ActiveSlotsByAdmitOrder, ReleaseSlot, PauseSlotLifoInternal"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool.h",
+      "what": "AppendTokens and ReleaseSequence: a page has one owner"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch.rs",
+      "what": "Batch::finish: the worker drops its jobs"
+    },
+    {
+      "path": "rust/crucible-server/src/vision/pixel_files.rs",
+      "what": "the pixel files of a job, PixelStore::close and remove_stale"
+    },
+    {
+      "path": "engine/ffi/engine_ffi.hip",
+      "what": "RealServe: the claim is the first member, so it goes after the loop"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/shared.rs",
+      "what": "Shared::close_jobs, note_event and is_closed"
+    }
+  ],
+  "checks": [
+    {
+      "name": "passes",
+      "why": "Three requests share a pool of four pages, and a pass has four layers with two decode passes between them. Both engine families, each load mode, each start result, the client that leaves, a pass that throws, and one server close with each deadline.",
+      "expect": "pass"
+    },
+    {
+      "name": "lifecycle",
+      "why": "Two threads close the server at the same time (the main close and the error path of the scheduler worker), and the event queue can be full. Two requests, two pages, three layers.",
+      "replace": [
+        {
+          "from": "pure val REQS = Set(1, 2, 3)",
+          "to": "pure val REQS = Set(1, 2)"
+        },
+        {
+          "from": "pure val PAGES = Set(1, 2, 3, 4)",
+          "to": "pure val PAGES = Set(1, 2)"
+        },
+        {
+          "from": "pure val LAYERS = 4",
+          "to": "pure val LAYERS = 3"
+        },
+        {
+          "from": "pure val CLOSERS = Set(1)",
+          "to": "pure val CLOSERS = Set(1, 2)"
+        },
+        {
+          "from": "pure val SLOW = false",
+          "to": "pure val SLOW = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "watchdog",
+      "why": "The clock of the watchdog runs while the engine works: silence, disk progress and the total bound. Two requests, two pages, three layers.",
+      "replace": [
+        {
+          "from": "pure val REQS = Set(1, 2, 3)",
+          "to": "pure val REQS = Set(1, 2)"
+        },
+        {
+          "from": "pure val PAGES = Set(1, 2, 3, 4)",
+          "to": "pure val PAGES = Set(1, 2)"
+        },
+        {
+          "from": "pure val LAYERS = 4",
+          "to": "pure val LAYERS = 3"
+        },
+        {
+          "from": "pure val WATCH = false",
+          "to": "pure val WATCH = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "finding-f1-pixels",
+      "why": "Finding F1: the server removes the pixel files at its close, before the owner thread has left the pass, and the pass still reads one.",
+      "replace": [
+        {
+          "from": "pure val REQS = Set(1, 2, 3)",
+          "to": "pure val REQS = Set(1, 2)"
+        },
+        {
+          "from": "pure val PAGES = Set(1, 2, 3, 4)",
+          "to": "pure val PAGES = Set(1, 2)"
+        },
+        {
+          "from": "pure val LAYERS = 4",
+          "to": "pure val LAYERS = 3"
+        },
+        {
+          "from": "pure val FAMILIES = Set(\"batch\", \"nemo\")",
+          "to": "pure val FAMILIES = Set(\"batch\")"
+        }
+      ],
+      "expect": {
+        "violates": "pixelsOutliveReads"
+      }
+    },
+    {
+      "name": "fixed-f1-pixels",
+      "why": "The proposed fix of F1: the files go only when the owner thread was joined. All properties hold, P14 too.",
+      "invariants": [
+        "noUseAfterFree",
+        "noDeadRequest",
+        "pagesConserved",
+        "pauseIsLifo",
+        "passEndsClean",
+        "teardownOrdered",
+        "codeStaysMapped",
+        "finalizersAreSafe",
+        "joinCounted",
+        "nothingLeaks",
+        "noFlushAfterPoison",
+        "sinkNeverSticks",
+        "watchdogIsFair",
+        "pixelsOutliveReads"
+      ],
+      "replace": [
+        {
+          "from": "pure val REQS = Set(1, 2, 3)",
+          "to": "pure val REQS = Set(1, 2)"
+        },
+        {
+          "from": "pure val PAGES = Set(1, 2, 3, 4)",
+          "to": "pure val PAGES = Set(1, 2)"
+        },
+        {
+          "from": "pure val LAYERS = 4",
+          "to": "pure val LAYERS = 3"
+        },
+        {
+          "from": "pure val CLOSERS = Set(1)",
+          "to": "pure val CLOSERS = Set(1, 2)"
+        },
+        {
+          "from": "val pixelsMayGo = true",
+          "to": "val pixelsMayGo = host.unjoined == 0"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "assume-tls-pins",
+      "why": "The rule of the C library that P7 stands on: without it, dlclose on the owner thread unmaps the plugin before the thread_local destructor of last_error runs.",
+      "replace": [
+        {
+          "from": "pure val REQS = Set(1, 2, 3)",
+          "to": "pure val REQS = Set(1, 2)"
+        },
+        {
+          "from": "pure val PAGES = Set(1, 2, 3, 4)",
+          "to": "pure val PAGES = Set(1, 2)"
+        },
+        {
+          "from": "pure val LAYERS = 4",
+          "to": "pure val LAYERS = 3"
+        },
+        {
+          "from": "pure val TLS_PINS = true",
+          "to": "pure val TLS_PINS = false"
+        }
+      ],
+      "expect": {
+        "violates": "codeStaysMapped"
+      }
+    },
+    {
+      "name": "mutant-trunk-ignores-abort",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/runtime/prefill_engine.inc:908: a layer runs after the abort flag is set",
+      "replace": [
+        {
+          "from": "    not(pass.abort),  // trunk:908\n",
+          "to": ""
+        },
+        {
+          "from": "                     else if (gone and family == \"batch\") \"return\" else \"layer\",",
+          "to": "                     else \"layer\","
+        }
+      ],
+      "expect": {
+        "violates": "noUseAfterFree"
+      }
+    },
+    {
+      "name": "mutant-abort-not-set",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/serve/batch_session_prefill.h:31-34: the session does not set prefill_aborted when a decode pass pauses the prompt",
+      "replace": [
+        {
+          "from": "                abort: and { gone, family == \"batch\" },                        // prefill:31-34",
+          "to": "                abort: false,"
+        },
+        {
+          "from": "                     else if (gone and family == \"batch\") \"return\" else \"layer\",",
+          "to": "                     else \"layer\","
+        }
+      ],
+      "expect": {
+        "violates": "noUseAfterFree"
+      }
+    },
+    {
+      "name": "mutant-session-ignores-abort",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/serve/batch_session_prefill.h:122: the session uses the request after an aborted launch",
+      "replace": [
+        {
+          "from": "  val passGone = or { pass.abort, eng.st.get(pass.id) != \"prompt\" }",
+          "to": "  val passGone = false"
+        }
+      ],
+      "expect": {
+        "violates": "noDeadRequest"
+      }
+    },
+    {
+      "name": "mutant-pause-oldest",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/runtime/qwen4_kv_pool.h:643-653: a full pool pauses the oldest request",
+      "replace": [
+        {
+          "from": "e.order.foldl(0, (acc, r) => if (r == pin) acc else r)",
+          "to": "e.order.foldl(0, (acc, r) => if (r == pin or acc != 0) acc else r)"
+        }
+      ],
+      "expect": {
+        "violates": "pauseIsLifo"
+      }
+    },
+    {
+      "name": "mutant-pin-not-set",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/ffi/nemochonk_backend.h:630-631: the pass does not pin its prompt, so a decode pass can pause it",
+      "replace": [
+        {
+          "from": "pin: if (and { family == \"nemo\", decs != Set(), not(fallback) }) r else 0 },",
+          "to": "pin: 0 },"
+        }
+      ],
+      "expect": {
+        "violates": "noUseAfterFree"
+      }
+    },
+    {
+      "name": "mutant-pause-keeps-pages",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/runtime/qwen4_kv_pool.h:959-969: a pause clears the entry and keeps the pages",
+      "replace": [
+        {
+          "from": "    pages: e.pages.set(r, Set()),",
+          "to": "    pages: if (how == \"paused\") e.pages else e.pages.set(r, Set()),"
+        }
+      ],
+      "expect": {
+        "violates": "pagesConserved"
+      }
+    },
+    {
+      "name": "mutant-commit-to-paused-peer",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/serve/batch_session_publish.h:28: a row is added for a request that a peer paused in the same pass",
+      "replace": [
+        {
+          "from": "      else if (not(isActive(acc, r))) { ...acc, skip: true }  // publish:28: a peer's commit paused it\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "noDeadRequest"
+      }
+    },
+    {
+      "name": "mutant-close-inside-pass",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/serve/batch_serve_loop.h:190-307: a close runs while the pass of the request runs",
+      "replace": [
+        {
+          "from": "  val ready = and { up, own.pc == \"idle\", own.cmd, not(own.blocked) }",
+          "to": "  val ready = and { up, own.pc == \"idle\", own.cmd, not(own.blocked) }\n  val closeReady = or { ready, and { up, own.pc == \"busy\" } }"
+        },
+        {
+          "from": "  action closeRequest(r: int): bool = all {\n    ready,",
+          "to": "  action closeRequest(r: int): bool = all {\n    closeReady,"
+        }
+      ],
+      "expect": {
+        "violates": "noUseAfterFree"
+      }
+    },
+    {
+      "name": "mutant-pass-state-stays",
+      "base": "passes",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/ffi/nemochonk_backend.h:623-631: the pin and the pause state outlive the pass",
+      "replace": [
+        {
+          "from": "    pass' = NO_PASS,                                                            // nemo:623-631: the pin goes too",
+          "to": "    pass' = { ...NO_PASS, pin: pass.pin },"
+        }
+      ],
+      "expect": {
+        "violates": "passEndsClean"
+      }
+    },
+    {
+      "name": "mutant-engine-before-session",
+      "base": "lifecycle",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/serve/batched_serve.h:123-134: the engine and its pool go before the session",
+      "replace": [
+        {
+          "from": "    \"session\",  // serve",
+          "to": "    \"engine\",  // serve"
+        },
+        {
+          "from": "    \"engine\",   // serve",
+          "to": "    \"session\",   // serve"
+        }
+      ],
+      "expect": {
+        "violates": "teardownOrdered"
+      }
+    },
+    {
+      "name": "mutant-library-before-handle",
+      "base": "lifecycle",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "rust/crucible-ffi/src/plugin.rs:244-249, 346-357: the library reference goes before the handle is stopped",
+      "replace": [
+        {
+          "from": "    \"handle\",   // capi",
+          "to": "    \"arc\",   // capi"
+        },
+        {
+          "from": "    \"arc\",      // plugin",
+          "to": "    \"handle\",      // plugin"
+        }
+      ],
+      "expect": {
+        "violates": "teardownOrdered"
+      }
+    },
+    {
+      "name": "mutant-handle-not-stopped",
+      "base": "lifecycle",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/ffi/crucible_c_api.cc:787-791: the thread ends and the handle is not freed",
+      "replace": [
+        {
+          "from": "    \"handle\",   // capi:787-791, ffi/engine_ffi.hip:298: the claim, then the handle\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "nothingLeaks"
+      }
+    },
+    {
+      "name": "mutant-done-counts-as-join",
+      "base": "lifecycle",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:34-37, 487-491: the count goes down at thread_done and not at the join",
+      "replace": [
+        {
+          "from": "host.join implies own.pc == \"ended\"  // link",
+          "to": "true  // link"
+        }
+      ],
+      "expect": {
+        "violates": "finalizersAreSafe"
+      }
+    },
+    {
+      "name": "mutant-exit-ignores-pass",
+      "base": "lifecycle",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:46-56: the server always takes the exit with finalizers",
+      "replace": [
+        {
+          "from": "val passMayRun = host.unjoined != 0",
+          "to": "val passMayRun = false"
+        }
+      ],
+      "expect": {
+        "violates": "finalizersAreSafe"
+      }
+    },
+    {
+      "name": "mutant-handle-taken-twice",
+      "base": "lifecycle",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:488, 498: the second close joins the thread again",
+      "replace": [
+        {
+          "from": "  val joined = { ...host, join: false,",
+          "to": "  val joined = { ...host, join: host.join,"
+        }
+      ],
+      "expect": {
+        "violates": "joinCounted"
+      }
+    },
+    {
+      "name": "mutant-flush-after-poison",
+      "base": "lifecycle",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "engine/ffi/crucible_c_api.cc:768-783: a poisoned session writes its states at the stop",
+      "replace": [
+        {
+          "from": "val skipFinish = own.poisoned",
+          "to": "val skipFinish = false"
+        }
+      ],
+      "expect": {
+        "violates": "noFlushAfterPoison"
+      }
+    },
+    {
+      "name": "mutant-sink-ignores-close",
+      "base": "lifecycle",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:354: the sink waits for room after the close",
+      "replace": [
+        {
+          "from": "val loopSeesClose = host.closed",
+          "to": "val loopSeesClose = false"
+        }
+      ],
+      "expect": {
+        "violates": "sinkNeverSticks"
+      }
+    },
+    {
+      "name": "mutant-lines-do-not-count",
+      "base": "watchdog",
+      "why": "A copy of the model with one guard removed or changed.",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:351: a line of the engine does not end the silence",
+      "replace": [
+        {
+          "from": "if (w.fatal) w else { ...w, silent: 0, since: 0, total: 0 }",
+          "to": "if (w.fatal) w else { ...w, since: 0, total: 0 }"
+        }
+      ],
+      "expect": {
+        "violates": "watchdogIsFair"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The bounds of the replay: the BatchSession family, prompts of one page and one chunk, and one new page at the first decode row. The guards make long sessions more likely than early closes; each trace is also a run of the model without them.",
+      "replace": [
+        {
+          "from": "pure val REGROW = true ",
+          "to": "pure val REGROW = false "
+        },
+        {
+          "from": "pure val FAMILIES = Set(\"batch\", \"nemo\")",
+          "to": "pure val FAMILIES = Set(\"batch\")"
+        },
+        {
+          "from": "    running,\n    host.c.get(c) == \"none\",",
+          "to": "    running,\n    or { lib.handle != \"live\", own.poisoned, and { pass.id == 3, pass.layer > 1 },\n         and { eng.st.get(3) != \"free\", eng.st.get(3) != \"prompt\" } },\n    host.c.get(c) == \"none\","
+        },
+        {
+          "from": "    isActive(eng, pass.id),\n    host.cancel == 0,",
+          "to": "    isActive(eng, pass.id),\n    pass.id == 3,\n    host.cancel == 0,"
+        },
+        {
+          "from": "    isActive(eng, r),\n    eng' = release(eng, r, \"done\"),",
+          "to": "    isActive(eng, r),\n    or { r == host.cancel, eng.st.get(3) == \"decode\" },\n    eng' = release(eng, r, \"done\"),"
+        },
+        {
+          "from": "    not(own.blocked),\n    own' = { ...own, poisoned: true",
+          "to": "    not(own.blocked),\n    pass.on,\n    or { pass.sub != \"layer\", pass.layer == 3 },\n    or { pass.id == 3, eng.st.get(3) == \"decode\" },\n    own' = { ...own, poisoned: true"
+        },
+        {
+          "from": "    r != host.cancel,\n    fallback implies",
+          "to": "    r != host.cancel,\n    or { decs != Set(), decoders == Set() },\n    r == 3 implies decs != Set(2),\n    fallback implies"
+        },
+        {
+          "from": "    startOk,\n    { nondet refused",
+          "to": "    startOk,\n    startOk,\n    startOk,\n    startOk,\n    { nondet refused"
+        },
+        {
+          "from": "      ends.subseteq(live),",
+          "to": "      ends.subseteq(live),\n      or { ends == Set(), and { pass.layer > 2, ends.size() == 1 } },"
+        },
+        {
+          "from": "      ids != Set(),",
+          "to": "      ids != Set(),\n      ends.size() < 2,\n      ids.size() > 1 or decoders.size() < 2,\n      decoders == Set(1, 2, 3) implies ids.contains(2) and ids.contains(3),\n      eng.st.get(3) != \"free\","
+        }
+      ],
+      "expect": "pass"
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "traces.itf.jsonl.gz",
+    "n": 400,
+    "steps": 60,
+    "seed": "0x5d0",
+    "witnesses": [
+      "noAbortSeen",
+      "noEndInPassSeen",
+      "noPoisonSeen",
+      "noCancelSeen",
+      "noFastExitSeen",
+      "noFinalizersSeen",
+      "noStopInPassSeen",
+      "noPixelMissSeen",
+      "noStartFailureSeen"
+    ]
+  }
+}

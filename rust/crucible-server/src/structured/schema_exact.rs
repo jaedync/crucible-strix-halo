@@ -3,14 +3,14 @@
 //! STRICTER. xgrammar's converter reads one branch of each schema node; a value keyword that the node's branch drops is
 //! a 400 constraint_keyword that names the keyword and the node's JSON pointer.
 //!
-//! Python lets a TypeError or a ValueError out of a few checks on the nodes that tool_schema.check_schema does not
-//! visit (the prefixItems subtrees): the handler then answers 500. Here such a fault is [super::crash].
+//! check_schema validates prefixItems before this walk. [super::crash] covers malformed subtrees
+//! from direct callers that skip that validation.
 use super::crash;
 use super::pattern_grammar::refusal;
 use crate::error::ApiError;
 use crucible_chat::pyjson::float_repr;
-use crucible_chat::tools::py_items;
-use crucible_chat::tools::schema::{matches, WorkBudget};
+use crucible_chat::tools::schema::{is_schema_limit, matches, WorkBudget};
+use crucible_chat::tools::{py_items, ToolError};
 use crucible_chat::value::{py_cmp_num, py_eq};
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
@@ -225,6 +225,7 @@ struct Walk<'a> {
     nodes: IndexMap<Path, &'a Value>,
     refs: Vec<(&'a str, Path)>,
     dead: HashMap<Path, Dead>,
+    budget: WorkBudget,
 }
 
 impl<'a> Walk<'a> {
@@ -387,18 +388,26 @@ impl<'a> Walk<'a> {
                  another literal",
             ));
         }
+        // Share one WorkBudget across all enum items (and across finite nodes in this schema). Clone drops
+        // pointer-keyed caches while keeping remaining work; each temporary `single` check runs on its own
+        // cache-free clone so reused stack addresses cannot collide in `types_cache`.
+        let mut budget = self.budget.clone();
         for value in values {
-            if !matches_fresh(value, &rest, self.root)? {
+            if !matches_with_budget(value, &rest, self.root, &mut budget)? {
                 let mut failed = "type";
                 for key in VALUE {
                     if let Some(rule) = rest.get(key) {
                         let single = Value::Dict([(key.to_string(), rule.clone())].into_iter().collect());
-                        if !matches_fresh(value, &single, self.root)? {
+                        let mut diag = budget.clone();
+                        let matched = matches_with_budget(value, &single, self.root, &mut diag);
+                        budget = diag.clone();
+                        if !matched? {
                             failed = key;
                             break;
                         }
                     }
                 }
+                self.budget = budget.clone();
                 if head == "const" {
                     self.dead.insert(
                         path.to_vec(),
@@ -409,6 +418,7 @@ impl<'a> Walk<'a> {
                 return Err(refuse(failed, path, "beside enum: an enum value fails it"));
             }
         }
+        self.budget = budget.clone();
         Ok(())
     }
 
@@ -734,9 +744,25 @@ fn py_contains(container: &Value, item: &Value) -> Result<bool, ApiError> {
     }
 }
 
-/// tool_schema.matches with a fresh budget: a fault is a Python exception that reaches the handler.
-fn matches_fresh(value: &Value, schema: &Value, root: &Value) -> Result<bool, ApiError> {
-    matches(value, schema, root, &mut WorkBudget::new()).map_err(|e| crash("ValueError", &e.to_string()))
+/// tool_schema.matches with a shared budget: a schema limit error is a 400 constraint_limit; any other fault is a
+/// Python exception that reaches the handler.
+fn matches_with_budget(
+    value: &Value,
+    schema: &Value,
+    root: &Value,
+    budget: &mut WorkBudget,
+) -> Result<bool, ApiError> {
+    matches(value, schema, root, budget).map_err(|e| {
+        if is_schema_limit(&e) {
+            let message = match e {
+                ToolError::Value(m) => m,
+                other => other.to_string(),
+            };
+            ApiError::new(message).with_code("constraint_limit")
+        } else {
+            crash("ValueError", &e.to_string())
+        }
+    })
 }
 
 /// A Python Decimal of a finite int or float bound: digits * 10^exponent.
@@ -1010,7 +1036,14 @@ fn uncheckable(d: &Dict, head: &str, root: &Value) -> Option<&'static str> {
 /// schema_exact.check_exact: refuse a schema whose grammar would take a document that the schema forbids (or one that
 /// is impossible). field: the request field of the 400 (response_format or tools).
 pub fn check_exact(schema: &Value, field: &str, tool: bool) -> Result<(), ApiError> {
-    let mut walk = Walk { root: schema, tool, nodes: IndexMap::new(), refs: vec![], dead: HashMap::new() };
+    let mut walk = Walk {
+        root: schema,
+        tool,
+        nodes: IndexMap::new(),
+        refs: vec![],
+        dead: HashMap::new(),
+        budget: WorkBudget::new(),
+    };
     walk.run().map_err(|mut error| {
         if error.status != 500 {
             error.param = Some(field.to_string());
