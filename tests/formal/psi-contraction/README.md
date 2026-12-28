@@ -1,5 +1,7 @@
 # PSI contraction and KV segment release
 
+Parent: [tests/formal/README.md](../README.md).
+
 **Promise.** Pressure can release spare capacity, but each live page and each pending spill must keep its storage.
 After a pressure release, PSI alone must wait 10 seconds before another release.
 A real reserve deficit can still release more segments immediately.
@@ -123,7 +125,8 @@ The ASan and UBSan probe ran both cases on QSA. The delayed case used a real suc
 
 The corpus has 180 seeded runs and ten witnesses. All 13 safety invariants hold in the 8,448 states.
 The witnesses cover a pending pressure retirement, completion, a blocked follow-up, idle during cooldown, relocation, a double release, and cold expiration.
-They also cover a stranded page, an idle release that moves a usable cold page, and a pressure release that evicts one of two usable pages.
+They also cover a stranded page and an idle release that moves a usable cold page.
+Another witness covers a pressure release that evicts one of two usable pages.
 The traces include 38 manual release requests during retirement and 18 pressure completions.
 In them, 92 writes succeed, 93 fail, 111 checkpoints leave the store, 30 pages become stranded, and 19 cold pages move.
 
@@ -143,8 +146,10 @@ The replay runs without a spill store, so the scan for stored checkpoints is on 
 A direct test pauses real disk workers with `SetWorkerPausedForTest` and calls `Flush` before a manual release.
 The release must count that completion once and preserve the pressure cooldown.
 Other direct tests cover a shared page, a failed free, a spill below the tail, the floor, and a one-day clock advance.
-For #297, they cover an off-grid checkpoint with and without a known page, a stranded page that two requests used, and a stranded page with a real disk.
-They cover an idle tail without room, a stranded page that gives room, a deficit of two pages in one segment, and a victim in either eviction list.
+For #297, they cover an off-grid checkpoint with and without a known page.
+They also cover a stranded page used by two requests and a stranded page with a real disk.
+Additional tests cover an idle tail without room and a stranded page that creates room.
+Others cover a two-page deficit in one segment and a victim in either eviction list.
 They also cover malformed meminfo, nonfinite PSI, saturated arithmetic, a live host probe, and absent, fresh, stale, and lost counters.
 Expansion charges growth since the last GPU sample. PSI uses the recorded free bytes directly.
 The shared controller can include allocation padding in its segment size. QSA uses the page payload times the page count.
@@ -174,20 +179,22 @@ A compiler error, timeout, signal, sanitizer report, or unexpected exception fai
 
 ## Run from the repository root
 
-Use Linux, Python 3, a C++20 compiler, Node 22 or later, and the `formal-verification` skill.
-Replace `<skill>` with the skill folder. Run one TLC command at a time because the compiler uses a local port.
+Use Linux, Python 3, a C++20 compiler, and Quint 0.33.1.
+Run one TLC check at a time because Quint's Apalache compiler binds a local port.
 
 ```sh
 record=tests/formal/psi-contraction
-node <skill>/scripts/fv.mjs setup
-node <skill>/scripts/fv.mjs check "$record/fv.json" --workers 1
-node <skill>/scripts/fv.mjs drift "$record/fv.json"
-python3 "$record/check_traces.py"
+python3 "$record/check_traces.py" --quint "$(command -v quint)"
 python3 "$record/replay.py"
 python3 "$record/code_mutants.py" --jobs 4
 ```
 
-For the historical probe, use an empty scratch directory. Set `tree` to a checkout of the revision under test.
+Run `quint verify --backend=tlc` on `psiContraction.qnt` using the variants and invariants in `fv.json`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
+Check drift with `git diff --name-only` against `syncCommit` for the covered paths in `fv.json`.
+
+For the historical probe, use an empty scratch directory.
+Set `tree` to a checkout of the revision under test.
 
 ```sh
 tree=.
@@ -197,5 +204,5 @@ g++ -std=c++20 -pthread -UNDEBUG -fsanitize=address,undefined -fno-sanitize-reco
 "$scratch/repro" "$scratch/state"
 ```
 
-After a model change, use `node <skill>/scripts/fv.mjs traces "$record/fv.json"` to regenerate the corpus.
+After a model change, regenerate `traces.itf.jsonl.gz` with `quint run --mbt` using the `traces` settings in `fv.json`.
 Review every covered change before updating `syncCommit`.

@@ -1,5 +1,7 @@
 # Scheduler: the turn of a decode round and of a prefill chunk
 
+Parent: [tests/formal/README.md](../README.md).
+
 This folder holds a checked model of one decision of `crucible-server`: the next engine command is a decode round or a prefill
 chunk. The model is `schedFairness.qnt` (Quint). TLC checks it, and a Rust test replays runs of the model on the real
 `Batch::schedule`.
@@ -14,8 +16,8 @@ While a prompt waits and other requests decode, both move on:
 - after one decode round, the prompt gets a chunk, when the next choice comes within `decode_max` (0.25 s) of the end of that round,
 - a decoder that has output room at a choice waits for `decode_max` and one engine command at most.
 
-A broken promise shows itself as a new request that gets no first token while other replies stream, or as a reply that stops during a long
-prompt.
+A broken promise leaves a new request without a first token while other replies stream.
+It can also stall a streaming reply during a long prompt.
 
 ## Properties
 
@@ -95,19 +97,22 @@ The model leaves these out:
 `rust/crucible-server/src/sched/batch_tests/fairness_model.rs` replays `traces.itf.jsonl.gz` (62 traces of up to 40 steps) on the real
 `Batch::schedule` with `CRUCIBLE_PREFILL_ADAPT` on. The test fills and drains the real output queues and gives each command the time of the
 trace. After each step it compares the command, its decoders, each decoder clock, the clock of the last round and `prompt_waited` with the
-model. It compares the prompt rows of the server with the rows that the fake engine ran, because a chunk at these prompt positions always
-has the floor of 512 rows. In half of the commands the engine reports no cursor, so the row count of the server is also tested alone.
+model. It compares the server prompt rows with the rows that the fake engine ran.
+At these prompt positions, every chunk has the 512-row floor.
+In half of the commands the engine reports no cursor, so the row count of the server is also tested alone.
 
 `code_mutants.py` makes 6 changes of the scheduler in a copy of the tree. The replay finds each one.
 
 ## Commands
 
-`fv.mjs` is the script of the `formal-verification` skill.
+Run the conformance replay and code mutants from the repository root:
 
 ```sh
-node <skill>/scripts/fv.mjs check tests/formal/sched-fairness
-node <skill>/scripts/fv.mjs drift tests/formal/sched-fairness
-node <skill>/scripts/fv.mjs traces tests/formal/sched-fairness
 (cd rust && cargo test --offline -p crucible-server --lib the_scheduler_follows_the_fairness_model)
 python3 tests/formal/sched-fairness/code_mutants.py
 ```
+
+Run `quint verify --backend=tlc` (Quint 0.33.1) on `schedFairness.qnt` using the variants in `fv.json`.
+Run `quint run --mbt` using the `traces` block in `fv.json` to rebuild `traces.itf.jsonl.gz`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
+Check covered-file drift with `git diff --name-only` against `syncCommit` in `fv.json`.

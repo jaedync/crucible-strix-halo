@@ -1,5 +1,7 @@
 # Admission during an open
 
+Parent: [tests/formal/README.md](../README.md).
+
 A new prompt must not spend tokens that a pending open or a concurrent build still reserves.
 Otherwise the server can accept more work than its configured budget.
 A cancellation or refusal must also return the slot and release the job without a later prefill.
@@ -51,13 +53,16 @@ The [fork and pause model](../sched-fork-pd/README.md) covers the wider worker.
 
 ## Reproduce
 
-Run these commands at the repository root. Set `FV_MJS` to the `formal-verification` skill's `scripts/fv.mjs`.
-The mutant test uses a temporary copy. Set `CARGO_TARGET_DIR` to an absolute external directory for build reuse.
+Run these commands at the repository root.
+The mutant test uses a temporary copy.
+Set `CARGO_TARGET_DIR` to an absolute external directory for build reuse.
 
 ```sh
-node "$FV_MJS" check tests/formal/admission --trace
-node "$FV_MJS" traces tests/formal/admission
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib replay_admission_traces
 python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission
-node "$FV_MJS" drift tests/formal/admission
 ```
+
+Run `quint verify --backend=tlc` (Quint 0.33.1) on `admission.qnt` using the check variants in `fv.json`.
+Run `quint run --mbt` with the `traces` settings in `fv.json` to regenerate `traces.itf.jsonl.gz`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
+Check covered-file drift with `git diff --name-only` against `syncCommit` in `fv.json`.
