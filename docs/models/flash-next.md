@@ -23,14 +23,14 @@ If your machine has no system ROCm 10.2 runtime, install Crucible's private runt
 | `flash-next-96g` | EXL3 `3.05 bpw` | `90 GB` | `96` to `128 GB` |
 | `flash-next-4.18` | EXL3 `4.18 bpw` | `125 GB` | `128 GB` |
 
-Serve in the terminal (downloads the checkpoint once on first run):
+Serve the model in the terminal (the first run downloads the checkpoint once):
 
 ```sh
 ./crucible serve flash-next
 ```
 
-On a `96 GB` machine, use `./crucible serve flash-next-96g`.
-To install a persistent systemd user service with saved settings instead:
+On a `96 GB` machine, run `./crucible serve flash-next-96g`.
+To install a systemd user service with saved settings instead, run:
 
 ```sh
 ./crucible setup --yes --model flash-next --service yes
@@ -38,15 +38,18 @@ To install a persistent systemd user service with saved settings instead:
 
 ## 3. Client model IDs and test request
 
-Every `crucible serve flash-next` process advertises both stock and `-prime` automatically with no extra download:
+Every `crucible serve flash-next` process advertises both stock and `-prime` with no extra download:
 
 | Mode | Client `model` ID | Notes |
 | --- | --- | --- |
-| Stock | `qwen3.8-flash-next` (aliases `flash-next`, `crucible`) | Native `k=10` routing (`81.1 / 77.5 tok/s` `C=1`, `173.2` `C=8` on `v0.53.0`) |
-| Prime (built in) | `qwen3.8-flash-next-prime` (aliases `flash-next-prime`, `crucible-prime`) | Widens `<think>` to `k=12` with `alpha_norm` when thinking is enabled ([Prime guide](../PRIME.md)) |
+| Stock | `qwen3.8-flash-next` (aliases `flash-next`, `crucible`) | Native `k=10` routing (`81.2 / 77.7 tok/s` `C=1`, `177.3 / 170.7 tok/s` `C=8`, measured on `v0.58.2`) |
+| Prime (built in) | `qwen3.8-flash-next-prime` (aliases `flash-next-prime`, `crucible-prime`) | Widens prompt prefill and `<think>` to `k=12` with `alpha_norm` when thinking is enabled ([Prime guide](../PRIME.md)) |
 
-`./crucible serve flash-next` starts with `--default-thinking off`, while `./crucible setup` enables `--default-thinking on`.
-Pass `--default-thinking on` at launch or `"enable_thinking": true` per request to use widened `-prime` routing.
+`./crucible serve flash-next` starts with `--default-thinking off`.
+`./crucible setup` enables `--default-thinking on`.
+To use widened `-prime` routing, send a `-prime` model ID (for example `qwen3.8-flash-next-prime`) and enable thinking.
+Enable thinking with `--default-thinking on` at launch or `"enable_thinking": true` per request.
+Requests that use the stock model ID keep native `k=10` routing even when thinking is enabled.
 
 Test the running server:
 
@@ -58,8 +61,8 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 
 ## 4. Optional sidecars and modes
 
-- **Abliterated mode (`--abliterated yes`, opt in):** Run `./crucible setup --model flash-next --abliterated yes` (or `--model flash-next-96g`) to download and verify the pinned Heretic sidecar. One process serves stock and `-ablit` per request ([ABLITERATED.md](../ABLITERATED.md)).
-- **16-bit n-gram table (`--ngram16 yes`, opt in):** `./crucible setup --model flash-next --ngram16 yes` builds the opt-in n-gram table ([NGRAM16.md](../NGRAM16.md)).
+- **Abliterated mode (`--abliterated yes`, opt in):** Run `./crucible setup --model flash-next --abliterated yes` (or `--model flash-next-96g`) to download and verify the pinned Heretic sidecar. One server process advertises and serves stock, `-prime`, `-ablit`, and `-prime-ablit` per request ([ABLITERATED.md](../ABLITERATED.md)).
+- **16-bit n-gram table (`--ngram16 yes`, opt in):** Run `./crucible setup --model flash-next --ngram16 yes` to build the opt-in n-gram table ([NGRAM16.md](../NGRAM16.md)).
 - **Long context (`524K`):** Pass `--layout long` (`96` or `128 GB`) or `--layout two-long` (`128 GB`) to `./crucible setup` ([LONG_CONTEXT.md](../LONG_CONTEXT.md)).
 
 ## Technical details
@@ -67,4 +70,5 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 - [FLASHNEXT_FORWARD.md](../FLASHNEXT_FORWARD.md): forward pass and MTP head architecture.
 - [PRIME.md](../PRIME.md): `-prime` routing and `N=400` factorial evaluation.
 - [ABLITERATED.md](../ABLITERATED.md): abliterated sidecar setup, measured costs, and responsibility note.
+- [BENCHMARKS.md](../BENCHMARKS.md): measured `v0.58.2` prefill, decode, and 8-stream results.
 - [QUICKSTART.md](../QUICKSTART.md): full setup, ROCm runtime, and kernel parameter guide.
