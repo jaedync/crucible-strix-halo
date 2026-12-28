@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: Apache-2.0
+import copy
+
+import numpy as np
+import pytest
+
+from tools.qualification import kld_metrics as m, kld_policy as p
+
+
+def cohort(scope='full'):
+    full = scope == 'full'
+    n = 1024 if full else 512
+    categories = np.repeat(p.categories('qwen4'), np.array([16, 16, 24, 24, 24, 24]) * (8 if full else 4))
+    lengths = np.full(n, 64)
+    lengths[categories == 'long_context_64k'] = np.repeat(p.LENGTHS[:4 if full else 2], 48)
+    meta = dict(categories=categories, lengths=lengths, clusters=np.arange(n)//8, steps=np.arange(n)%8,
+                gaps=(np.arange(n)%8)/10, row_ids=np.arange(n))
+    arm = np.zeros((n, 6))
+    arm[::2, 0] = 10
+    scores = m.score(arm, arm, arm, np.zeros(n, dtype=int))
+    identity = dict(family='qwen4', manifest_sha256='a'*64, upstream_commit='a'*40, pack_sha256='b'*64,
+                    trunk=None, kv_profile='bf16', tower='c'*64, protocol_version='1')
+    policy = dict(identity=identity.copy(), sealed=True, mean=.125, top1=.85, top5=.95, delta=.006)
+    evidence = dict(exclusion='verified', producer='upstream', faults=True, behavior=24 if full else 4)
+    return dict(scores=scores, baseline=copy.deepcopy(scores), meta=meta, policy=policy,
+                identity=identity, scope=scope, evidence=evidence, draws=64)
+
+
+def test_verified_scopes():
+    for scope in ('full', 'smoke_only'):
+        result = p.evaluate(**cohort(scope))
+        assert result['passed'] and result['scope'] == scope
+        assert result['release'] is (scope == 'full')
+        assert len(result['coverage']) == 18
+        assert result['summary']['overall']['3p_ship']['count'] == (1024 if scope == 'full' else 512)
+        assert result['summary']['overall']['ship_flips']['denominator'] > 0
+        assert result['intervals']['3p_ship']['mean'] == [0, 0]
+
+
+def test_identity_and_incomplete_evidence():
+    data = cohort()
+    for field in data['identity']:
+        with pytest.raises(ValueError):
+            p.evaluate(**dict(data, identity=dict(data['identity'], **{field: 'unknown'})))
+    for delta in (dict(extra=True), dict(sealed=False), dict(top1=1.1), dict(mean=float('nan'))):
+        with pytest.raises(ValueError):
+            p.evaluate(**dict(data, policy=dict(data['policy'], **delta)))
+    for field, value in [('exclusion', 'UNVERIFIED_CALIBRATION'), ('producer', 'synthetic'),
+                         ('behavior', 23), ('faults', False)]:
+        with pytest.raises(ValueError):
+            p.evaluate(**dict(data, evidence=dict(data['evidence'], **{field: value})))
+    for delta in (dict(baseline=None), dict(scores={}), dict(scope='compact_audit'), dict(scope='smoke_only')):
+        with pytest.raises(ValueError):
+            p.evaluate(**dict(data, **delta))
+    data['meta']['categories'][:128] = 'unknown'
+    with pytest.raises(ValueError):
+        p.evaluate(**data)
+    with pytest.raises(ValueError):
+        p.evaluate(**dict(cohort('smoke_only'), scope='full'))
+
+
+def test_bad_control_and_p99_only_regression():
+    data = cohort()
+    for name in ('3p_ship', '3p_exact'):
+        data['scores'][name][:] = .125
+        data['baseline'][name][:] = .125
+    assert p.evaluate(**data)['passed']
+    data['scores']['3p_ship'][:] = np.nextafter(.125, 1)
+    assert '3p_ship:mean' in p.evaluate(**data)['errors']
+    data = cohort()
+    # Move mass just below the worst 1%. The mean and the worst 1% stay fixed.
+    for values in (data['scores'], data['baseline']):
+        values['3p_ship'][1::80] = .2
+    data['scores']['3p_ship'][3::80] = .1
+    result = p.evaluate(**data)
+    assert '3p_ship:p99' in result['errors'] and '3p_ship:paired_mean' not in result['errors']
+    assert result['intervals']['3p_ship']['p99'][1] > .06
+
+
+def test_missing_router_and_sparse_cell():
+    data = cohort()
+    data['meta']['gaps'] = None
+    with pytest.raises(ValueError):
+        p.evaluate(**data)
+    data = cohort()
+    data['meta']['clusters'][:128] = 0
+    assert any('coverage' in error for error in p.evaluate(**data)['errors'])
+
+
+def test_identically_wrong_arms_and_new_flip():
+    data = cohort()
+    for name in ('3p_ship', '3p_exact'):
+        data['scores'][name][:] = 2
+    data['scores']['ship_top1'][0] = False
+    result = p.evaluate(**data)
+    assert {'3p_ship:mean', '3p_exact:mean', 'ship:syntax_flip'} <= set(result['errors'])
+
+
+def test_bootstrap_matches_expanded_draws():
+    from tools.qualification.kld_intervals import tail_statistics
+    rng = np.random.default_rng(19)
+    x = rng.random(123)
+    peak = rng.random(len(x))
+    weights = rng.integers(0, 4, (33, len(x)))
+    actual = tail_statistics(x, weights, peak)
+    for i, draw in enumerate(weights):
+        values = np.repeat(x, draw)
+        assert actual['p99'][i] == pytest.approx(np.quantile(values, .99))
+        assert actual['cvar99'][i] == pytest.approx(m.summary(values)['cvar99'])
+        assert actual['fork'][i] == pytest.approx(values[m.forks(np.repeat(peak, draw))].mean())
