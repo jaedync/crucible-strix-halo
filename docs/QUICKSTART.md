@@ -59,8 +59,9 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 ```
 
 Use `--dir FOLDER` for a custom empty install folder, or `--dry-run` to preview checks without changes.
-Pass `--source-build` with `--model ALIAS` or `--setup` to build `build/crucible` and the selected family's plugin (`build/lib/libcrucible_<family>.so`) from source.
-Without `--model` or `--setup`, `--source-build` only clones the source tree and skips compilation; see [Build and test](BUILD.md).
+Pass `--source-build` with `--model ALIAS` or `--setup` to build `build/crucible` and `build/lib/libcrucible_<family>.so` from source.
+Without `--model` or `--setup`, `--source-build` still downloads and SHA-256 verifies `SHA256SUMS` and the release archive.
+It then clones the source tree and skips binary installation and compilation; see [Build and test](BUILD.md).
 
 ## Path B: interactive setup and saved settings
 

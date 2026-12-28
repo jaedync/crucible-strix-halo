@@ -42,7 +42,16 @@ See [Docker](DOCKER.md) and [Design principles](DESIGN.md) for container and arc
 - **Clean container link gate:** Run `tools/m3c_link_gate.sh` across `crucible` and all eight plugins (`GLIBC <= 2.36`, `GLIBCXX <= 3.4.30`, `CXXABI <= 1.3.13`).
 - **Docker bind-mount check:** Mount a self-contained `--local-dir` checkpoint into `/models/pack` read-only. Never mount a lone Hugging Face `snapshots/<commit>` folder with broken `../../blobs/` links. Verify `/health` and `/v1/chat/completions`.
 - **Worktree invariance and CI selection:** Confirm compiles emit zero worktree paths. Confirm CI triggers fail closed on deleted, renamed, or unclassified paths.
-- **Repository gates:** Run `python3 -I tools/ci/hygiene_scan.py --check-ancestry`, `pytest tests/test_layering.py tests/test_crucible_layout.py`, `python3 -I tools/ci/check_links.py`, `python3 -I tools/ci/check_docs_guide.py`, `gitleaks detect --no-git --config .gitleaks.toml --source . --redact`, and `gitleaks detect --config .gitleaks.toml --source . --redact`.
+- **Repository gates:** Run all six hygiene, layout, link, guide, and secret scans before opening a PR:
+
+```sh
+python3 -I tools/ci/hygiene_scan.py --check-ancestry
+pytest tests/test_layering.py tests/test_crucible_layout.py
+python3 -I tools/ci/check_links.py
+python3 -I tools/ci/check_docs_guide.py
+gitleaks detect --no-git --config .gitleaks.toml --source . --redact
+gitleaks detect --config .gitleaks.toml --source . --redact
+```
 
 ## Related guides
 

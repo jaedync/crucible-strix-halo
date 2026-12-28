@@ -319,7 +319,7 @@ Add this `crucible` provider entry to `models.json` (no extension is needed):
 To enable thinking in Pi, update the model entry:
 
 1. Set `"reasoning": true`.
-2. Add `"thinkingLevelMap": {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}` (for Muse-Glimmer, use `"high": "high"` instead, because `"xhigh"` doubles thinking effort from `256` to `512`).
+2. Add `"thinkingLevelMap": {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh"}`. Use `"high": "high"` for families that separate `high` from `xhigh`. Mapping `"high": "xhigh"` raises effort on Muse-Glimmer (`256` to `512`), Qwen4 (`high` to `xhigh`), and Inkling-2-Mini (`0.9` to `0.99`). It also raises effort from `high` to `max` on NemoChonk and GLM-5.3-Flash.
 3. Set `compat.supportsReasoningEffort` to `true`.
 4. Set `compat.thinkingFormat` to `"qwen"`.
 

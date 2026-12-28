@@ -2,7 +2,8 @@
 
 Parent: [tools/README.md](../README.md). Top-level results: [README.md](../../README.md).
 
-This directory covers paired greedy-versus-sampled decode and coding-task runs for `qwen4`, `glm5`, and `flash-next`, archived Flash-Next rows in [docs/HISTORY.md](../../docs/HISTORY.md) ([docs/results.tsv](../../docs/results.tsv)), and Flash-Next BF16 KL scoring.
+This directory runs paired greedy-versus-sampled decode and coding-task suites for `qwen4`, `glm5`, and `flash-next`.
+It also covers archived Flash-Next rows in [docs/HISTORY.md](../../docs/HISTORY.md) ([docs/results.tsv](../../docs/results.tsv)) and Flash-Next BF16 KL scoring.
 It does not reproduce the current five-family `16K`/`32K` source-prefill or verbatim-copy sweep in [README.md](../../README.md) ([docs/BENCHMARKS.md](../../docs/BENCHMARKS.md)).
 Every command below uses only this repository and public downloads.
 None requires a private sidecar, tuned draft head, or private measurement tool.
