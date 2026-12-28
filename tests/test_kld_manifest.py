@@ -64,6 +64,31 @@ def test_lock_and_byte_flip(tmp_path, monkeypatch):
         manifest.load(root, root/'truth.lock.json', 'qwen4', 'full')
 
 
+def test_bundle_binds_the_original_lock_and_role_after_load(tmp_path, monkeypatch):
+    root, lock, _ = bundle(tmp_path, monkeypatch)
+    snapshot = manifest.load(root, lock, 'qwen4', 'full')
+    assert snapshot.hashes(4) == snapshot.hashes(1)
+    assert snapshot.hashes(4) != snapshot.hashes(2)
+    snapshot.entry['policy']['mean'] = 100
+    assert snapshot.entry['policy']['mean'] == .125
+    snapshot.identity['kv_profile'] = 'other'
+    assert snapshot.identity['kv_profile'] == 'bf16'
+    snapshot.manifest['files'].clear()
+    assert 'ids.u32' in snapshot.manifest['files']
+
+
+@pytest.mark.parametrize('name', ['manifest.json', 'results/ship.kld'])
+def test_file_changed_between_preflight_and_score(tmp_path, monkeypatch, name):
+    from tools.qualification import kld_replay
+    root, lock, _ = bundle(tmp_path, monkeypatch)
+    snapshot = manifest.load(root, lock, 'qwen4', 'full')
+    with (root/name).open('r+b') as stream:
+        stream.seek(-1, 2)
+        stream.write(b'X')
+    with pytest.raises(ValueError, match='changed'):
+        kld_replay.verify(snapshot, 'full')
+
+
 def test_structural_faults_with_matching_file_hashes(tmp_path, monkeypatch):
     root, lock, original = bundle(tmp_path, monkeypatch)
     for path, value in [('schema', True), ('N', 2**35), ('V', 201024), ('extra', ''),

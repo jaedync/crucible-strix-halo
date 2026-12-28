@@ -73,8 +73,8 @@ def _source(data, entry):
         digest(value)
 
 
-def read_lock(path, family, pack=None):
-    lock = keys(parse(bounded(path)), ('schema', 'entries'))
+def _entry(raw, family, pack):
+    lock = keys(parse(raw), ('schema', 'entries'))
     require(type(lock['schema']) is int and lock['schema'] == 1 and isinstance(lock['entries'], list),
             'Unknown lock schema')
     found = []
@@ -94,13 +94,18 @@ def read_lock(path, family, pack=None):
     return found[0]
 
 
+def _stamp(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns
+
+
 def _check_files(root, data, scope, capture):
     specs = layout(data['V'])
     files = keys(data['files'], specs)
     required = {'common', 'compact'} if scope == 'compact_audit' else {'common', 'reference'}
     if not capture and scope != 'compact_audit':
         required.add('results')
-    total = 0
+    total, stamps = 0, []
     for name, spec in specs.items():
         item = keys(files[name], ('size', 'sha256', 'role', 'shape', 'dtype', 'scope'))
         digest(item['sha256'])
@@ -114,7 +119,10 @@ def _check_files(root, data, scope, capture):
             total += size
         if spec.scope in required:
             path = contained(root, name)
-            require(path.stat().st_size == size and file_sha(path) == item['sha256'], 'File digest or size differs')
+            stamp = _stamp(path)
+            require(stamp[2] == size and file_sha(path) == item['sha256'] and _stamp(path) == stamp,
+                    'File digest or size differs')
+            stamps.append((name, stamp))
     require(total <= 128*MIB, 'Metadata exceeds limit')
     # Reject undeclared payloads, including links hidden in optional scopes.
     allowed = set(files) | {'manifest.json'}
@@ -125,6 +133,7 @@ def _check_files(root, data, scope, capture):
             rel = path.relative_to(root).as_posix()
             require(not path.is_symlink() and (rel in parents if item in dirs else rel in allowed and path.is_file()),
                     'Unexpected file in truth bundle')
+    return tuple(stamps)
 
 
 def _raise(error):
@@ -135,17 +144,38 @@ def _raise(error):
 class Bundle:
     root: Path
     vocab: int
-    identity: dict
-    entry: dict
-    manifest: dict
+    _entry_bytes: bytes
+    _manifest_bytes: bytes
+    _stamps: tuple
     approved: bool
     scope: str
     capture: bool
 
+    # Do not let callers mutate nested policy or inventory fields after validation.
+    @property
+    def entry(self):
+        return parse(self._entry_bytes)
+
+    @property
+    def manifest(self):
+        return parse(self._manifest_bytes)
+
+    @property
+    def identity(self):
+        return self.entry['policy']['identity']
+
+    def check_snapshot(self):
+        require(bounded(contained(self.root, 'manifest.json')) == self._manifest_bytes,
+                'Manifest changed after verification')
+        for name, stamp in self._stamps:
+            require(_stamp(contained(self.root, name)) == stamp, 'Bundle changed after verification')
+
     def hashes(self, role):
-        producer = (self.manifest['files']['controls/producer.json']['sha256'] if role == kld_rows.NATIVE
-                    else self.manifest['build_sha256'])
-        source = self.manifest['source']
+        require(role in (kld_rows.NATIVE, kld_rows.FP32, kld_rows.SHIP, kld_rows.EXACT), 'Unknown role')
+        data = self.manifest
+        upstream = role in (kld_rows.NATIVE, kld_rows.FP32)
+        producer = data['files']['controls/producer.json']['sha256'] if upstream else data['build_sha256']
+        source = data['source']
         return tuple(map(bytes.fromhex, (sha(canonical(source)), self.entry['corpus_id'],
                                          source['vocabulary_sha256'], producer)))
 
@@ -159,7 +189,8 @@ def load(root, lock, family, scope, pack=None, *, capture=False):
     root, lock = Path(root).resolve(strict=True), Path(lock).resolve(strict=True)
     require(scope in ('full', 'smoke_only', 'compact_audit'), 'Invalid scope')
     require(not lock.is_relative_to(root), 'Use a reviewed lock outside the data root')
-    entry = read_lock(lock, family, pack)
+    lock_bytes = bounded(lock)
+    entry = _entry(lock_bytes, family, pack)
     raw = bounded(contained(root, 'manifest.json'))
     require(sha(raw) == entry['manifest_sha256'], 'Manifest differs from the reviewed lock')
     data = keys(parse(raw, strict=True), ('schema', 'family', 'N', 'V', 'source', 'corpus_id', 'files',
@@ -181,6 +212,6 @@ def load(root, lock, family, scope, pack=None, *, capture=False):
     _source(data, entry)
     identity = {k: data[k] if k in data else entry[k] for k in kld_policy.IDENTITY}
     kld_policy.validate_policy(entry['policy'], identity)
-    _check_files(root, data, scope, capture)
+    stamps = _check_files(root, data, scope, capture)
     require(corpus_id(data['files']) == data['corpus_id'] == entry['corpus_id'], 'Corpus digest differs')
-    return Bundle(root, data['V'], identity, entry, data, file_sha(lock) == file_sha(LOCK), scope, capture)
+    return Bundle(root, data['V'], canonical(entry), raw, stamps, lock_bytes == bounded(LOCK), scope, capture)

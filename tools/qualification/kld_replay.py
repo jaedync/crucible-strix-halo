@@ -131,12 +131,14 @@ def _full(bundle, scope, ordered, meta, positions, capture, evidence):
 def verify(bundle, scope, capture=None):
     require(scope in ('full', 'smoke_only', 'compact_audit'), 'Unknown replay scope')
     require(bundle.scope == scope and bundle.capture == (capture is not None), 'Unverified scope')
+    bundle.check_snapshot()
     evidence = _controls(bundle)
     ordered, meta, positions = inputs.read(bundle)
     if scope == 'compact_audit':
         result = _compact(bundle, meta, positions)
     else:
         result = _full(bundle, scope, ordered, meta, positions, capture, evidence)
+    bundle.check_snapshot()
     return dict(result, identity=bundle.identity, build_sha256=bundle.manifest['build_sha256'],
                 hf_commit=bundle.entry['hf_commit'], policy_sha256=bundle.entry['policy_sha256'],
                 trust='repository' if bundle.approved else 'external')
