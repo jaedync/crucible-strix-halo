@@ -49,6 +49,33 @@ def test_ordered_pixels_and_spans():
     assert inputs.row(altered, ids, position).conditioning != baseline.conditioning
 
 
+def test_actual_visible_rotary_coordinates():
+    case = dict(case_id=0, prefix_len=4, family='qwen4', category='multimodal_vision',
+                messages=[{'role': 'user'}], tools=[], render_options={}, axes=[[i, i, i] for i in range(11)],
+                image_specs=[{'sha256': 'a'*64}], expected_spans=[[1, 2]])
+    ids = np.arange(12, dtype='<u4')
+    position = inputs.position(case, ids, 0)
+    original = inputs.row(case, ids, position)
+    case['axes'][4][1] += 1
+    assert inputs.row(case, ids, position) == original
+    case['axes'][1][2] += 1
+    assert inputs.row(case, ids, inputs.position(case, ids, 0)) != original
+    with pytest.raises(ValueError):
+        inputs.row(case, ids, position)
+
+
+def test_stream_key_tracks_the_consumed_axes():
+    from dataclasses import replace
+    from tools.kld_reference import freeze, stream
+    case = freeze.control_case()
+    axes = [(i, i, i) for i in range(len(case.ids)-1)]
+    native = stream.capture(freeze.TinyModel(), [replace(case, axes=tuple(axes))])
+    axes[case.prefix_len] = (5, 4, 3)
+    changed = stream.capture(freeze.TinyModel(), [replace(case, axes=tuple(axes))])
+    assert native.keys[0] == changed.keys[0]
+    assert native.keys[1] != changed.keys[1]
+
+
 def test_routing_contract():
     item = dict(route_gap=.1, route_k=8, route_ids=[1, 2], route_visit=0)
     assert inputs.route('qwen4', item) == .1

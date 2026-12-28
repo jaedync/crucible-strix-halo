@@ -63,6 +63,18 @@ def bounded(path, limit=MIB):
     return data
 
 
+def rotary_axes(axes, count, images):
+    """Native image positions cannot be reconstructed from the expanded token count."""
+    if axes is None:
+        require(not images, 'Missing rotary coordinates for images')
+        return None
+    require(isinstance(axes, (list, tuple)) and len(axes) == count, 'Wrong rotary coordinate count')
+    require(all(isinstance(xyz, (tuple, list)) and len(xyz) == 3
+                and all(type(i) is int and 0 <= i < 2**32 for i in xyz) for xyz in axes),
+            'Invalid rotary coordinates')
+    return [list(xyz) for xyz in axes]
+
+
 def contained(root, name):
     require(isinstance(name, str) and not PureWindowsPath(name).drive and '\\' not in name
             and all(p not in ('', '.', '..') for p in name.split('/')), 'Invalid relative path')

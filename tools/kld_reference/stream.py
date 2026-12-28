@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -69,7 +70,7 @@ class Case:
             if not isinstance(self.axes, tuple) or len(self.axes) != len(self.ids) - 1:
                 raise ValueError("missing rotary coordinates")
             for xyz in self.axes:
-                if not isinstance(xyz, tuple) or len(xyz) != 3 or not all(map(_integer, xyz)):
+                if not isinstance(xyz, tuple) or len(xyz) != 3 or not all(_integer(i) and i < 2**32 for i in xyz):
                     raise ValueError("invalid rotary coordinates")
 
 
@@ -146,6 +147,19 @@ class Key:
     case_id: str
     visible: int
     label: int
+    position_map_sha256: str
+
+
+def coordinates(start, stop, axes):
+    """Use the same little-endian triples for the model and the conditioning proof."""
+    if axes is None:
+        return np.repeat(np.arange(start, stop, dtype='<u4')[:, None], 3, axis=1)
+    return np.asarray(axes, dtype='<u4').reshape(stop-start, 3)
+
+
+def position_digest(visible, axes):
+    selected = None if axes is None else axes[:visible]
+    return sha256(coordinates(0, visible, selected).tobytes()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -247,7 +261,8 @@ def capture(model: Adapter, cases, *, arm="native", block_size=MAX_QUERIES,
         raise ValueError("invalid adapter dimensions")
     if any(max(c.ids) >= model.vocab_size for c in cases):
         raise ValueError("token ID outside the logical vocabulary")
-    keys = tuple(Key(c.case_id, p, c.ids[p]) for c in cases for p in range(c.prefix_len, len(c.ids)))
+    keys = tuple(Key(c.case_id, p, c.ids[p], position_digest(p, c.axes))
+                 for c in cases for p in range(c.prefix_len, len(c.ids)))
     routes = [[] for _ in keys]
     size = sum(len(c.ids) - 1 for c in cases) * model.width * np.dtype(np.float32).itemsize
     if not _integer(memory_bytes, 1) or (2 * size > memory_bytes and scratch is None):
@@ -279,7 +294,8 @@ def verify_prefix(model: Adapter, case: Case, reference: Capture, row: int, **sc
     axes = None if case.axes is None else case.axes[:p]
     short = Case(case.case_id, (*case.ids[:p], label), p, case.images, axes)
     replay = capture(model, (short,), **schedule)
-    if (replay.decisions[0] != reference.decisions[row] or
+    if (replay.keys[0].position_map_sha256 != key.position_map_sha256 or
+            replay.decisions[0] != reference.decisions[row] or
             not np.array_equal(replay.logits[0].view(np.uint32), reference.logits[row].view(np.uint32))):
         raise ValueError("prefix-only replay changed the reference row")
 

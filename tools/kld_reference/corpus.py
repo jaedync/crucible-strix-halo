@@ -22,6 +22,7 @@ from tempfile import TemporaryDirectory
 from . import corpus_fixtures as fixtures
 from .corpus_diffs import REPO, TASKS, extract_diffs
 from .corpus_fixtures import canonical
+from .schema import rotary_axes
 
 GENERATOR = "kld-corpus-v1"
 SEED = 20261227
@@ -101,7 +102,7 @@ def generate(family: str, seed: int = SEED, *, pilot: bool = False, repo: Path |
                           source_sha256=digest, license="Apache-2.0" if fixture.get("origin") == "git" else "synthetic",
                           generator=GENERATOR, seed=seed, split="pilot" if pilot else "release", **raw,
                           render_options=options, fixture=fixture, continuation=item["continuation"],
-                          quick=quick and not pilot, target_len=item.get("target_len"), expected_spans=[],
+                          quick=quick and not pilot, target_len=item.get("target_len"), expected_spans=[], axes=None,
                           ids_offset=None, ids_count=None, prefix_len=None))
     return cases
 
@@ -121,6 +122,7 @@ class Encoded:
     spans: Sequence[tuple[int, int]] = ()
     fact_start: int | None = None
     transition_label: int | None = None
+    axes: Sequence[tuple[int, int, int]] | None = None
 
 
 Encoder = Callable[[dict], Encoded]
@@ -227,6 +229,7 @@ def encode_case(case: dict, encoder: Encoder, offset: int = 0) -> tuple[dict, by
     if any(type(t) is not int or not 0 <= t < width for t in ids):
         raise ValueError("token ID outside the logical vocabulary")
     record = dict(rendered, prefix_len=p, ids_offset=offset, ids_count=len(ids),
+                  axes=rotary_axes(value.axes, len(ids)-1, value.spans),
                   expected_spans=[list(span) for span in value.spans])
     return record, struct.pack(f"<{len(ids)}I", *ids)
 
@@ -244,7 +247,8 @@ def encode_cases(cases: Sequence[dict], encoder: Encoder) -> tuple[list[dict], b
             step = case["fixture"]["transition_label"] if reasoning else 0
             cut = (record["prefix_len"] + step) * 4
             # Check the complete common input, not just its token count.
-            shared = packed[:cut], record["expected_spans"]
+            axes = record["axes"]
+            shared = packed[:cut], record["expected_spans"], axes[:cut//4] if axes else None
             branch = packed[cut:cut + 4] if reasoning else packed[cut:]
             if key in pending:
                 previous, other = pending.pop(key)

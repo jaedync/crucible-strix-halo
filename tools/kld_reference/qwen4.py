@@ -16,7 +16,7 @@ import re
 
 import numpy as np
 
-from .stream import Block, Step, route
+from .stream import Block, Step, coordinates, route
 
 
 _TEXT = "model.language_model."
@@ -267,7 +267,7 @@ class Qwen4:
 
         def apply(block, hidden, cache):
             positions = torch.arange(block.start, block.stop)
-            axes = positions.expand(3, -1) if block.axes is None else torch.tensor(block.axes).T
+            axes = torch.tensor(coordinates(block.start, block.stop, block.axes), dtype=torch.long).T
             x = torch.tensor(hidden, dtype=self.dtype)[None]
             mask = None if layer.layer_type == "linear_attention" else self._mask(block, positions)
             output = layer(hidden_states=x, input_ids=torch.tensor([block.ids]),

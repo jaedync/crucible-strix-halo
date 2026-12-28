@@ -5,12 +5,13 @@ from collections import Counter
 
 import numpy as np
 
-from tools.kld_reference.schema import MIB, bounded, canonical, contained, digest, keys, parse, require, sha
+from tools.kld_reference.schema import MIB, bounded, canonical, contained, digest, keys, parse, require, rotary_axes, sha
+from tools.kld_reference.stream import position_digest
 from . import kld_metrics as metrics, kld_policy as policy, kld_rows as rows
 
 CASE_FIELDS = ('case_id family category cluster_id source_id source_sha256 license generator seed split '
                'messages tools render_options fixture continuation quick target_len image_specs expected_spans '
-               'ids_offset ids_count prefix_len').split()
+               'ids_offset ids_count prefix_len axes').split()
 ROUTE_FIELDS = ('route_gap', 'route_k', 'route_ids', 'route_visit')
 # Native k, routed expert count and logical visits, including repeated Inkling visits.
 ROUTERS = dict(qwen4=(8, 256, 40), nemochonk=(10, 512, 72), glm5next=(8, 288, 45),
@@ -20,12 +21,10 @@ ROUTERS = dict(qwen4=(8, 256, 40), nemochonk=(10, 512, 72), glm5next=(8, 288, 45
 
 def position(case, ids, step):
     visible = case['prefix_len']+step
-    # The base map indexes the causal stream. Vision axes are bound by the
-    # processor digest and the ordered spans and pixel hashes in the row key.
     return dict(case_id=case['case_id'], row_id=case['case_id']*8+step, phase=int(step != 0),
                 step=step, visible=visible, label=int(ids[visible]), mask='causal',
                 prefix_sha256=sha(ids[:visible].tobytes()),
-                position_map_sha256=sha(np.arange(visible, dtype='<u4').tobytes()),
+                position_map_sha256=position_digest(visible, case.get('axes')),
                 image_sha256=[image['sha256'] for image in case['image_specs']])
 
 
@@ -97,6 +96,7 @@ def _case(case, index, family, offset):
     else:
         require(0 < length <= 4096 and case['target_len'] is None, 'Wrong prefix length')
     _images(case)
+    rotary_axes(case['axes'], case['ids_count']-1, case['image_specs'])
 
 
 def _jsonl(raw, count):

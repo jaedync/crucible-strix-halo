@@ -222,7 +222,8 @@ def byte_encoder(case):
         labels[3] = 111
     if "member" in f:
         labels[0] = f["member"]
-    return corpus.Encoded(prefix, labels, spans, fact, f.get("transition_label"))
+    axes = [(i, i, i) for i in range(len(prefix)+7)] if spans else None
+    return corpus.Encoded(prefix, labels, spans, fact, f.get("transition_label"), axes=axes)
 
 
 def test_encoder_fits_records_and_preserves_all_eight_labels(tmp_path):
@@ -257,6 +258,8 @@ def test_encoder_fits_records_and_preserves_all_eight_labels(tmp_path):
     ("prose_factual", {"labels": [248320] * 8}, "ID"),
     ("math_and_reasoning_cot", {"transition_label": 4}, "transition"),
     ("math_and_reasoning_cot", {"transition_label": 3.0}, "transition"),
+    ("multimodal_vision", {"axes": None}, "rotary"),
+    ("multimodal_vision", {"axes": [(0, 0, 0)]}, "rotary"),
     ("multimodal_vision", {"spans": []}, "span"),
     ("multimodal_vision", {"spans": [(1, 99999)]}, "span"),
     ("long_context_64k", {"fact_start": None}, "fact"),
@@ -287,7 +290,7 @@ def test_encoder_failure_does_not_publish(tmp_path):
     assert not out.exists()
 
 
-@pytest.mark.parametrize("fault", ["early_branch", "same_branch", "image_prefix", "image_span"])
+@pytest.mark.parametrize("fault", ["early_branch", "same_branch", "image_prefix", "image_span", "image_axes"])
 def test_encoder_rejects_bad_pairs(release, fault):
     def bad(case):
         value = byte_encoder(case)
@@ -300,6 +303,8 @@ def test_encoder_rejects_bad_pairs(release, fault):
         if f.get("member") == 1:
             if fault == "image_prefix":
                 return replace(value, prefix=b"x" + value.prefix[1:])
+            if fault == "image_axes":
+                value.axes[1] = (1, 2, 1)
             if fault == "image_span":
                 return replace(value, spans=[(start + 1, end + 1) for start, end in value.spans])
         return value

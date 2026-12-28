@@ -23,7 +23,8 @@ def _inputs():
         ids = (np.arange(length+8) % 250).astype('<u4')
         tokens.append(ids.tobytes())
         spans = [[i, i+1] for i in range(len(case['image_specs']))]
-        case.update(prefix_len=length, ids_offset=count, ids_count=len(ids), expected_spans=spans)
+        axes = [[i, i, i] for i in range(length+7)] if spans else None
+        case.update(prefix_len=length, ids_offset=count, ids_count=len(ids), expected_spans=spans, axes=axes)
         count += len(ids)
         for step in range(8):
             pos = kld_inputs.position(case, ids, step)
