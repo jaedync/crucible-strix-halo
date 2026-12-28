@@ -10,9 +10,29 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <new>
 #include <numeric>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
+
+// A thread with no memory left: while allocations_left is not negative, that many allocations of this thread succeed and
+// each later one fails, until the test sets it back.
+thread_local long allocations_left = -1, allocations_failed = 0;
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (allocations_left == 0) { ++allocations_failed; throw std::bad_alloc(); }
+  if (allocations_left > 0) --allocations_left;
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+// The tables of the fake runtime are not under test.
+struct SpareAllocations {
+  const long left = std::exchange(allocations_left, -1);
+  ~SpareAllocations() { allocations_left = left; }
+};
 
 constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
 // The reserve helper pins from its own thread, so the fake runtime locks its table.
@@ -23,6 +43,7 @@ std::atomic<bool> fail_allocation = false;
 const std::thread::id worker = std::this_thread::get_id();  // the test's main thread plays the device worker
 template<class T> int hipHostMalloc(T** out, size_t n) {
   if (fail_allocation) return 1;
+  const SpareAllocations spare;
   std::lock_guard lock(fake_runtime);
   *out = static_cast<T*>(std::malloc(n));
   if (*out) std::memset(*out, 0x5a, n);
@@ -64,7 +85,69 @@ void Settle(SnapshotChunkPool& pool) {
   assert(!pool.Filling());
 }
 
+// Security review H-1: a chunk goes back to the pool in a destructor, so its way back takes no heap memory: an exception
+// there ends the process. The memory for the idle list comes with the pin, where a failure is a std::bad_alloc.
+void ReleaseNeedsNoMemory() {
+  auto& pool = SnapshotChunkPool::Instance();
+  const auto unchanged = [&] { return pool.PinnedBytes() == 0 && pool.IdleBytes() == 0 && PinnedCount() == 0; };
+  // From the nth allocation on, a snapshot gets no memory: it is whole, or it gives back each chunk that it took.
+  size_t refused = 0;
+  for (const size_t limit : {8 * kChunk, size_t(0)})
+    for (long after = 0;; ++after) {
+      pool.SetPinnedLimit(limit);
+      bool made = false;
+      allocations_failed = 0, allocations_left = after;
+      try {
+        const SnapshotBytes bytes(5 * kChunk);
+        made = true;
+      } catch (const std::bad_alloc&) {
+        ++refused;
+      }
+      pool.SetPinnedLimit(0);  // it frees the idle chunks, also with no memory
+      allocations_left = -1;
+      assert(unchanged());
+      if (made && !allocations_failed) break;
+    }
+  assert(refused > 0);
+  // All chunks stay idle; some are above the limit; each leaves at once.
+  for (const size_t limit : {8 * kChunk, 2 * kChunk, size_t(0)}) {
+    pool.SetPinnedLimit(limit);
+    std::optional<SnapshotBytes> held(std::in_place, 5 * kChunk);
+    allocations_left = 0;
+    held.reset();
+    allocations_left = -1;
+    const size_t stay = std::min(limit, 5 * kChunk);
+    assert(pool.PinnedBytes() == stay && pool.IdleBytes() == stay && PinnedCount() == stay / kChunk);
+    pool.SetPinnedLimit(0);
+    assert(unchanged());
+  }
+}
+// The staging buffers of the lazy reads go back in a destructor too. They stay pinned for the life of the process.
+void LazyLeaseNeedsNoMemory() {
+  auto& staging = LazyStaging::Instance();
+  const size_t others = PinnedCount() - staging.Buffers();
+  std::vector<std::optional<LazyStaging::Lease>> held(16);
+  size_t leased = 0;
+  bool refused = false;
+  allocations_left = 0;
+  try {
+    for (; leased < held.size(); ++leased) held[leased].emplace();
+  } catch (const std::bad_alloc&) {
+    refused = true;  // no room to take one more buffer back: its pin left again
+  }
+  allocations_left = -1;
+  assert(refused && PinnedCount() == others + staging.Buffers());
+  held[leased].emplace();
+  const size_t buffers = staging.Buffers();
+  allocations_left = 0;
+  held.clear();
+  allocations_left = -1;
+  assert(staging.Buffers() == buffers && PinnedCount() == others + buffers);
+}
+
 int main() {
+  ReleaseNeedsNoMemory();
+  allocations = frees = worker_allocations = 0;  // the counts below start here
   auto& pool = SnapshotChunkPool::Instance();
   // Spans that straddle chunk edges, including odd sizes, round-trip byte for byte.
   std::vector<std::vector<uint8_t>> device;
@@ -431,5 +514,6 @@ int main() {
   const auto* host = first.Chunks().front().host;
   SnapshotBytes second = std::move(first);
   assert(first.empty() && second.Chunks().front().host == host);
+  LazyLeaseNeedsNoMemory();
   return 0;
 }

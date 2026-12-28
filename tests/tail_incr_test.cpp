@@ -698,6 +698,7 @@ void CheckpointPublication() {
   assert(target.hist == point.hist && SlotBytes(target).SameGdn(SlotBytes(donor)));
 }
 
+#ifndef TAIL_INCR_TEST_NO_MAIN
 int main() {
   CheckpointPublication();
   SaveKeepsTheTail();
@@ -724,3 +725,4 @@ int main() {
   std::puts("tail_incr_test passed (with the slot frontier copy)");
   return 0;
 }
+#endif

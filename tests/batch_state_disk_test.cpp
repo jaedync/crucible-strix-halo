@@ -395,8 +395,9 @@ void MakeRoomForRead() {
   // The rule allows only b's point: b leaves to disk and is reported; a stays.
   std::vector<std::pair<size_t, bool>> taken;
   const auto only_b = [&](std::span<const int> key) { return std::equal(key.begin(), key.end(), b.begin()); };
-  assert(cache.MakeRoom(64, memory, only_b, [&](std::span<const int> key, size_t bytes, bool held) {
-    assert(bytes == 64);
+  assert(cache.MakeRoom(64, memory, only_b, [&](std::span<const int> key, const ConversationPolicy& policy, size_t bytes,
+                                                bool held) {
+    assert(bytes == 64 && policy == Policy());
     taken.emplace_back(key.size(), held);
     return held;
   }));
@@ -423,7 +424,7 @@ void MakeRoomKeepsFree() {
   const uint64_t keep = uint64_t(1) << 30;
   size_t taken = 0;
   const auto only_b = [&](std::span<const int> key) { return std::equal(key.begin(), key.end(), b.begin()); };
-  const auto count = [&](std::span<const int>, size_t, bool) { ++taken; return true; };
+  const auto count = [&](std::span<const int>, const ConversationPolicy&, size_t, bool) { ++taken; return true; };
   // Host reserve 0: the memory holds the read, nothing leaves.
   assert(cache.MakeRoom(64, keep + 32, only_b, count) && taken == 0 && cache.Find(b, Policy(), 19, 19, 8));
   // With keep_free, the read needs keep + 64 bytes: b's point leaves (the rule allows it), a stays.
@@ -597,7 +598,7 @@ void ReadAheadKeptOnRefusal() {
   const auto only_b = [&](std::span<const int> key) { return std::equal(key.begin(), key.end(), b.begin()); };
   std::vector<std::pair<size_t, bool>> taken;
   bool on_disk = false;
-  const auto report = [&](std::span<const int> key, size_t, bool spilled) {
+  const auto report = [&](std::span<const int> key, const ConversationPolicy&, size_t, bool spilled) {
     taken.emplace_back(key.size(), spilled);
     return spilled || on_disk;
   };
@@ -610,6 +611,43 @@ void ReadAheadKeptOnRefusal() {
   on_disk = true;
   assert(cache.MakeRoom(64, memory, only_b, report) && !cache.Find(b, Policy(), 19, 19, 8));
   assert(cache.Find(a, Policy(), 19, 19, 8));
+}
+
+// Security review L-2: two tenants have a state of the same tokens. The disk holds the state of the local tenant only, and
+// it refuses the spill of the other tenant's point. That point must stay in the cache: the check asks the disk with the
+// policy of the evicted point (batch_prefix_disk.h Stage `taken`), and the local tenant's file does not count for it.
+void ReadAheadAsksForTheVictimsTenant() {
+  auto options = Options();
+  options.root = Home() / "states-tenants";
+  Tier tier(options, false);
+  const auto a = Tokens(2701, 20), b = Tokens(2801, 20);
+  const auto key = std::span<const int>(b).first(16);
+  ConversationPolicy other = Policy();
+  other.tenant.fill(7);
+  const auto capture = [&](Cache& cache, const std::vector<int>& ids, const ConversationPolicy& policy) {
+    return cache.Capture(ids, policy, {16, CacheRetention::Session}, 64, uint64_t(64) << 30,
+                         [&] { return Make(std::span<const int>(ids).first(16), false, ids.size() - 1); });
+  };
+  const auto state = Make(key, false, b.size() - 1);
+  assert(tier.Disk().Spill(key, Policy(), false, false, false, state, *state).empty() && tier.Drain(kDrainS));
+  assert(tier.Holds(key, Policy()) && !tier.Holds(key, other));
+  const auto only_b = [&](std::span<const int> at) { return std::equal(at.begin(), at.end(), b.begin()); };
+  for (const auto& tenant : {other, Policy()}) {
+    Cache cache(64 * 2, {}, 2, 0, false);
+    cache.SetSpill([](std::span<const int>, const ConversationPolicy&, const std::shared_ptr<const Cache::Entry>&, int,
+                      uint64_t) { return false; });
+    assert(capture(cache, a, Policy()) && capture(cache, b, tenant));
+    size_t asked = 0;
+    const bool room = cache.MakeRoom(64, uint64_t(64) << 30, only_b, [&](std::span<const int> point,
+                                                                        const ConversationPolicy& policy, size_t, bool spilled) {
+      ++asked;
+      assert(policy == tenant);
+      return spilled || tier.Holds(point, policy);
+    });
+    const bool held = tenant == Policy();  // the disk has this tenant's state: its host copy may leave
+    assert(asked == 1 && room == held && bool(cache.Find(b, tenant, 19, 19, 8)) == !held);
+    assert(held || std::string_view(cache.LastRefusal()) == "spill");
+  }
 }
 
 // Fix 2 (cause.md item 9): a victim of a read's eviction is in host memory already, so the writer queue limit does not
@@ -658,7 +696,7 @@ void ReadVictimRoomLeavesOutTheRead() {
   });
   assert(Capture(cache, a, 16) && Capture(cache, b, 16));
   const auto only_b = [&](std::span<const int> key) { return std::equal(key.begin(), key.end(), b.begin()); };
-  const auto report = [](std::span<const int>, size_t, bool spilled) { return spilled; };
+  const auto report = [](std::span<const int>, const ConversationPolicy&, size_t, bool spilled) { return spilled; };
   // MemAvailable is 32 bytes above the reserve: the read of 64 needs b's 64 bytes, which the writer frees.
   assert(cache.MakeRoom(64, reserve + 32, only_b, report));
   assert((rooms == std::vector<uint64_t>{32 + 64}));
@@ -689,7 +727,7 @@ void ReadTakesAProtectedPointOnDisk() {
   const uint64_t memory = uint64_t(64) << 30;
   const auto nobody = [](std::span<const int>) { return false; };  // no session waits behind the reader
   std::vector<std::pair<size_t, bool>> taken;
-  const auto report = [&](std::span<const int> key, size_t, bool queued) {
+  const auto report = [&](std::span<const int> key, const ConversationPolicy&, size_t, bool queued) {
     taken.emplace_back(key.size(), queued);
     return queued || (is_b(key) && b_on_disk);  // batched_serve.h Stage: out = spilled || disk Holds
   };
@@ -1128,6 +1166,7 @@ int main() {
   StageWaitsForWriter();
   WriteDelay();
   ReadAheadKeptOnRefusal();
+  ReadAheadAsksForTheVictimsTenant();
   ReadVictimSkipsQueueLimit();
   ReadVictimRoomLeavesOutTheRead();
   ReadTakesAProtectedPointOnDisk();

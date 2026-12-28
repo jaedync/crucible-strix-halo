@@ -34,7 +34,9 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   explicit BatchSpecDecoderT(E& engine, const std::vector<int>& blocks = {}) : engine_(engine) {
     for (int slot = 0; slot < kMaxStreams; ++slot) {
       stk_[slot] = Zeros<float>(size_t(stk_rows_) * kWide);
+      stk_memory_[slot].reset(stk_[slot]);
       carry_[slot] = Zeros<float>(kCarryFloats);
+      carry_memory_[slot].reset(carry_[slot]);
     }
     if (crucible::SpecSpanOn())
       std::fprintf(stderr, "verify span: %d rows for a solo step (CRUCIBLE_SPEC_SPAN=%d)\n", engine_.SpanRows(),
@@ -540,6 +542,9 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   // adds one more before Flush, so the stacks hold kPackedRows pairs and the chain row.
   const int pend_cap_ = crucible::SpecSpanOn() ? crucible::kSpecSpanPendRows : kMaxRows;
   const int stk_rows_ = pend_cap_ + 1;
+  // The owners of the pair buffers of stk_ and carry_: they free them also when the constructor throws.
+  struct FreeDevice { void operator()(float* buffer) const noexcept { HIP_OK_CLEANUP(hipFree(buffer)); } };
+  std::array<std::unique_ptr<float, FreeDevice>, kMaxStreams> stk_memory_, carry_memory_;
   std::array<float*, kMaxStreams> stk_{}, carry_{};
   // For each slot: the MTP history that its MTP cache and carry hold, and a closed request's pending pairs.
   std::array<std::optional<crucible::MtpHeld>, kMaxStreams> held_{};
