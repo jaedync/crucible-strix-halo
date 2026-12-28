@@ -193,6 +193,9 @@ inline void KvPagePool::CheckPrefixTreeInvariants() const {
     if (n.parent != kInvalidTreeNode) {
       // Eviction of an expired page takes its descendants, so they must be expired too.
       const PageDesc& up = pages_[static_cast<size_t>(nodes_[n.parent].page_id)];
+      if (up.state == PageState::ColdCached && nodes_[n.parent].last_use < n.last_use) {
+        throw std::logic_error("cold prefix page has an older use than its descendant");
+      }
       if ((up.expired && !p.expired) ||
           (up.cold_since_s >= 0.0 && (p.cold_since_s < 0.0 || p.cold_since_s > up.cold_since_s))) {
         throw std::logic_error("prefix page is older than its descendant");
@@ -225,6 +228,13 @@ inline void KvPagePool::CheckPrefixTreeInvariants() const {
   }
   if (probation_leaves_.size() != expected_probation || protected_leaves_.size() != expected_protected) {
     throw std::logic_error("eviction list size disagrees with cold leaf scan");
+  }
+  for (const auto* leaves : {&probation_leaves_, &protected_leaves_}) {
+    uint64_t last = 0;
+    for (const uint32_t id : *leaves) {
+      if (nodes_[id].last_use < last) throw std::logic_error("eviction list is not in the order of last use");
+      last = nodes_[id].last_use;
+    }
   }
   if (counts_.cold_cached_pages > 0 && probation_leaves_.empty() && protected_leaves_.empty()) {
     throw std::logic_error("ColdCached pages exist with zero evictable cold leaves");

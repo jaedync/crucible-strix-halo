@@ -278,6 +278,33 @@ void TestRestore(Fixture& f) {
   m.ReleaseSequence(1, 2, false);
   m.Pool().CheckInvariants();
 }
+
+// A release moves the cold page of the tail segment. The next turn finds the page with the same bytes.
+void TestColdMove(Fixture& f) {
+  auto& m = f.manager;
+  Ids ids(64, 52);
+  CHECK(m.OpenSequence(0, 20, 20, kLocalTenant, "", Ids(128, 51)).admitted);
+  const auto opened = m.OpenSequence(1, 21, 21, kLocalTenant, "", ids);
+  CHECK(opened.admitted && m.Pool().AllocatedSegments() == 2);
+  const auto page = Pattern(m.Geom().page_payload_bytes, 63);
+  f.storage.RestoreKvPage(m.PageSpan(21).front(), page.data());
+  f.second.history = {52, 52};
+  f.second.rotary = {{64, 64, 64}, 64};
+  m.MarkWrittenTokens(21, 64);
+  m.CanonicalizeCompletedBlocks(1, 21, 1);
+  CHECK(m.CaptureCheckpoint(1, 21, opened.effective_tenant, ids));
+  m.ReleaseSequence(1, 21, true);
+  m.ReleaseSequence(0, 20, false);
+  const auto before = m.Pool().Stats();
+  CHECK(m.ShrinkTailSegmentNow(false) && m.Pool().AllocatedSegments() == 1);
+  CHECK(m.Pool().Stats().cold_evictions == before.cold_evictions);
+  CHECK(m.Pool().Stats().page_relocations > before.page_relocations);
+  ids.push_back(2);
+  const auto hit = m.OpenSequence(0, 22, 22, kLocalTenant, "", ids);
+  CHECK(hit.admitted && hit.matched_tokens == 64 && f.Page(m.PageSpan(22).front()) == page);
+  m.ReleaseSequence(0, 22, false);
+  m.Pool().CheckInvariants();
+}
 // Only the last vocabulary block has nonzero output scales. Its reference
 // logits plus 943 zero blocks give the exact full-head argmax without decoding
 // 16 copies of 279 MB on the CPU. Use the real 3072 x 120832 front layout.
@@ -355,6 +382,7 @@ int main() try {
     TestSegments(f);
     TestRollback(f, exact);
     TestRestore(f);
+    TestColdMove(f);
     f.storage.Synchronize();
     std::printf("hy4flash unified KV: exact=%d tier=%d bytes/page=%zu passed\n", exact, int(tier),
                 f.plan.geometry.page_payload_bytes);

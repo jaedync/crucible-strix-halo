@@ -16,7 +16,7 @@ The host cache uses pressure and capacity limits by default (`--cache-idle-minut
 Set a positive value to make idle sessions eligible for eviction after that many minutes.
 
 With normal memory headroom, idle contraction keeps cached prefixes in RAM, even without `--state-dir`.
-The paged KV pool can release unused capacity after 45 seconds.
+The paged KV pool can release unused capacity after 45 seconds. It moves the cached prefixes out of the way first.
 Use `--kv-cold-max-idle-seconds N` to let idle contraction also evict prefixes that no request used for N seconds.
 The default, `0`, keeps them. A later turn of an evicted conversation computes its prompt again,
 unless `--state-dir` has a copy.
