@@ -3,6 +3,100 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.62.0 (2026-12-27)
+
+### Muse-Glimmer still images
+
+Muse-Glimmer-1.5-30B now accepts still images (#501, #504, for #426). Text mode stays the default.
+Use `--vision` with at least one batch stream, for example `--vision --streams 1`.
+
+- Send OpenAI `image_url` parts to `/v1/chat/completions` or Anthropic base64 `image` blocks to `/v1/messages`.
+- The server applies EXIF orientation, rejects animated images and resizes still images on a 28-pixel grid.
+  The limits are 4,096 image tokens per image and 16,384 per prompt.
+- The prefix cache matches the tenant, image positions and image content hashes. DFlash2 speculative decoding works with images.
+
+The encoder now uses tiled WMMA and FP32 attention, aligned EXL3 panels, tiled patch projections and a fused vision MLP (#513).
+We measured these times in default mode with two batch streams. TTFT means time to first token.
+
+| Image side | Previous GPU encode | GPU encode | HTTP TTFT |
+|---|---:|---:|---:|
+| 1,536 px | 78.68 s | 2.07 s | 6.80 s |
+| 1,792 px | 170.8 s | 3.06 s | 9.48 s |
+
+In exact mode at 1,792 px, the longest interval between engine events was 27.3 s.
+All 185 kernels had zero register spills and used zero scratch bytes. All 171 text kernels matched the previous build.
+
+### Faster image encoding on DeepSeek-V4.1 and GLM-5.3
+
+Both encoders now use tiled kernels for attention and dense projections on `gfx1151` (#507, #508).
+The table gives standalone encode times. For the 8,649-patch image, we measured GPU kernel time.
+
+| Model | Image side | Default mode | Exact mode |
+|---|---:|---:|---:|
+| DeepSeek-V4.1 | 448 px | 86 ms | 309 ms |
+| DeepSeek-V4.1 | 1,302 px (8,649 patches) | 1.03 s | 3.21 s |
+| GLM-5.3-Flash | 1,536 px | 1.35 s | 4.41 s |
+| GLM-5.3-Flash | 1,792 px | 2.07 s | 7.28 s |
+
+- In default mode, DeepSeek-V4.1 previously took 4,506 ms at 448 px and 312.2 s for 8,649 patches.
+- GLM-5.3 uses 1.24 GiB less workspace. The memory planner in `glm5next_fit.rs` now reserves the smaller amount (#511).
+  We added a barrier to prevent early writes to shared memory in the image LayerNorm kernel (#508).
+- GLM-5.3 yields between image prefill chunks. After an off-grid cache restore, the next pass ends at a grid boundary to keep later pass widths uniform (#512).
+- The new disk cache tags `glm5next-spill-v2` and `deepseekv41-kv-v3` prevent reuse of older image rows after a restart (#512).
+
+### Inkling-2-Mini prefill
+
+The scheduler runs one prefill pass per turn so it can process short requests and cancellations between passes (#505).
+
+- During a cold 16K prefill, a short cached request had a TTFT of 969 ms in default mode.
+  In exact mode, TTFT fell from 35.3 s to 402 ms.
+- The engine finished prefill cancellation in 0.56 s in exact mode and 1.06 s in default mode.
+- We fused the expert input gather into the fast prefill kernel. Median throughput in default mode rose 0.91% at 16K and fell 1.50% at 4K.
+  All 160 exact token IDs matched the baseline.
+- Each slot retries the prefix restore before its first prefill pass (#512). It can then reuse a snapshot that another slot just saved.
+  The `restored` field in `batch_end` reports the number of rows copied.
+
+### Hy4.1-flash prefill and decode
+
+The kernels reuse attention tiles and process pairs of EXL3 projections together (#503).
+Throughput rose **3.38%** (geometric mean) across eight prefill and decode workloads in paired A/B/B/A tests on a Radeon 8060S.
+All 207 kernels had zero register spills.
+
+| Streams | Decode method | Throughput |
+|---:|---|---:|
+| 1 | Plain | 19.25 tok/s |
+| 1 | Speculative, EXL3 | 47.60 tok/s |
+| 1 | Speculative, BF16 | 55.13 tok/s |
+| 4 | Speculative | 67.21 tok/s total across four streams |
+
+### Tool calls, thinking budgets and queue time
+
+- `ToolLoopGuard` now checks buffered tool arguments on `/v1/messages` when `eager_input_streaming` is `false` (#499).
+- If an implicit tool grammar blocks all next tokens, the batch worker reopens the request once without that grammar (#506).
+  The server keeps the output tokens and the remaining budget.
+  It still returns HTTP 503 if a client-specified grammar blocks all tokens or if the retry reaches a second dead end.
+- NemoChonk accepts `max_thinking_tokens` per request and `--max-thinking-tokens` as the server default (#509, thanks @crawlingweapon).
+  The request takes precedence. The budget can end a thought early. `reasoning_effort` still selects the effort.
+- Non-streaming HTTP 200 replies now report valid queue times in whole milliseconds through `X-Crucible-Queue-Wait-Ms` (#510, for #379).
+  For multiple choices, the header gives the longest valid wait.
+
+### Image decoding and grammar compilation
+
+- The BMP decoder caps RLE4 and RLE8 output at `dest_length` for delta, run, end-of-line and literal writes (#514).
+  Previously, a 62-byte BMP could cause a 3.28 GB allocation and stop the server. Valid BMPs still produce identical pixels.
+- The PNG decoder counts decompressed `iCCP`, `zTXt` and `iTXt` metadata against `MAX_TEXT_MEMORY`, including partial output on errors (#514).
+- The compiler caches a refusal only if the grammar is invalid (#514). After a temporary helper failure, the next request can retry.
+
+### Qualification, tests and installation
+
+- `tools/family_qualification.py` tests all eight model families (#502). Quick and performance checks cover default mode on every family and include Muse-Glimmer vision tests (#511).
+- The prefill and quality checks reserve tags atomically. Only one run can claim a tag (#497, thanks @audit8mind).
+- The GLM-5.3 prefix replay test now checks reuse and eviction with the paged KV cache (#498).
+  The DSpark test now checks the draft count at both confidence limits in exact mode (#507).
+- One formal model checks how pressure stall information (PSI) triggers KV pool contraction and how spill cooldowns work (#500).
+  Other models check request admission and tool loop retries (#506).
+- We pinned the SHA-256 digest of `SHA256SUMS` for `v0.61.0` in `install.sh` (#496).
+
 ## v0.61.0 (2026-12-27)
 
 ### Tool call loops

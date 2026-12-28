@@ -8,7 +8,7 @@ The image holds no model. Mount an EXL3 pack as a volume.
 Pull a prebuilt runtime image for gfx1151 from GitHub Container Registry instead of building from source:
 
 ```sh
-podman pull ghcr.io/jaedync/crucible-strix-halo:v0.61.0
+podman pull ghcr.io/jaedync/crucible-strix-halo:v0.62.0
 ```
 
 [Dockerfile.ghcr](../Dockerfile.ghcr) packages the verified release archive (`crucible` and all eight gfx1151 plugins) on `ubuntu:24.04` with `amdrocm-runtime10.2` (ROCm 10.2).
@@ -27,7 +27,7 @@ podman run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models:ro \
   -p 127.0.0.1:8790:8790 \
-  ghcr.io/jaedync/crucible-strix-halo:v0.61.0 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.62.0 \
   /models --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
@@ -42,7 +42,7 @@ docker run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models:ro \
   -p 127.0.0.1:8790:8790 \
-  ghcr.io/jaedync/crucible-strix-halo:v0.61.0 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.62.0 \
   /models --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
@@ -54,7 +54,7 @@ docker run --rm --name crucible \
 - With Docker, pass numeric `--group-add` IDs for the host `video` and `render` groups.
 - Add `--user "$(id -u):$(id -g)"` with Docker to run as your non-root host user.
 - All files under `/opt/crucible` are world-readable, and the binary and plugins are world-executable. Non-root runs need no write access to `/opt/crucible`.
-- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.61.0` with `ghcr.io/jaedync/crucible-strix-halo:v0.61.0`.
+- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.62.0` with `ghcr.io/jaedync/crucible-strix-halo:v0.62.0`.
 
 ## Tested setup
 
@@ -72,7 +72,7 @@ Verified on the host, kernel, and ROCm versions listed above.
 ## Build
 
 ```sh
-docker build -t crucible:v0.61.0 .
+docker build -t crucible:v0.62.0 .
 ```
 
 The Docker build uses the tag in `CRUCIBLE_VERSION`. You can build the image on a CPU.
@@ -94,12 +94,12 @@ These build arguments change the defaults:
 
 | Argument | Default | Content |
 |---|---|---|
-| `CRUCIBLE_VERSION` | `v0.61.0` | The release tag to build |
+| `CRUCIBLE_VERSION` | `v0.62.0` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
 | `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | The base image of the engine build; its AMD apt repository also serves the runtime stage |
 | `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | The base image of the run, plus only the HIP runtime (`amdrocm-runtime`) |
 
-Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.61.0 .`
+Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.62.0 .`
 
 ## Model
 
@@ -131,7 +131,7 @@ docker run --rm --name crucible \
   -e CRUCIBLE_EXACT_RESUME=1 -e CRUCIBLE_TWIN=1 \
   -v "$CKPT":/models/pack:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.61.0 \
+  crucible:v0.62.0 \
   /models/pack --host 0.0.0.0 --port 8790 --streams 4 --ctx 262144 --prefill 4096 \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 --vision
 ```
@@ -148,7 +148,7 @@ docker run --rm --name crucible \
 - `--device /dev/kfd --device /dev/dri` give the container access to the GPU.
 - `--group-add` adds the numeric IDs of the host groups `video` and `render`. The names in the image can have other IDs.
 - `--security-opt seccomp=unconfined` is the setting that we tested. The ROCm container documentation uses it.
-- When vision is active (the default for multimodal checkpoints; disable with `--no-vision`), the server writes the pixels of each request to `/dev/shm`: 11.1 MB for each 2560x1440 image. The
+- With vision on, the server writes the pixels of each request to `/dev/shm`: 11.1 MB for each 2560x1440 image. The
   default 64 MB holds 4 such images and `--shm-size=1g` holds 95; a larger request uses the temp folder of the container.
 - The arguments after the image name go to `crucible serve`. The first argument is the pack directory in the container.
 - `--host 0.0.0.0` is necessary in the container, because Docker forwards the port to the container address.
@@ -206,7 +206,7 @@ docker run --rm \
   -v ~/.config/crucible/api-key:/run/crucible-api-key:ro \
   --user "$(id -u):$(id -g)" \
   -p 8790:8790 \
-  crucible:v0.61.0 \
+  crucible:v0.62.0 \
   /models/pack --host 0.0.0.0 --port 8790 --ctx 32768 --api-key-file /run/crucible-api-key
 ```
 
@@ -239,12 +239,15 @@ docker run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$QWEN4_CKPT":/models/qwen4:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.61.0 \
+  crucible:v0.62.0 \
   /models/qwen4 --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
 - Without `--ctx`, the server defaults to 262,144 tokens (auto-fitted down when UMA memory is tight). The model's native limit is 1,048,576.
-- The draft environment variables above are for Flash-Next packs. Vision is enabled by default on Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano. Pass `--no-vision` to disable vision, or pass `--vision` to require it.
+- The draft environment variables above are for Flash-Next packs.
+- Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, Mistral 5 Nano and Hy4.1-flash enable vision by default if the image encoder runs and fits in memory.
+  Use `--no-vision` to disable vision. Use `--vision` to require it.
+- Muse-Glimmer starts in text mode. For still images, use `--vision` with one or more batch streams.
 
 ## Stop
 
