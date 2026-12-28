@@ -844,12 +844,15 @@ impl Glm5NextStreamParser {
         if self.state == ParserState::Stopped {
             return delta;
         }
-        self.buf.push_str(text);
-        if !self.ignore_eos
-            && token_id.is_some_and(|id| EOS_TOKEN_IDS.contains(&id))
-            && !STOP_TAGS.iter().any(|t| text.contains(t))
-        {
-            self.buf.push_str(ENDOFTEXT_TOKEN);
+        let is_eos = token_id.is_some_and(|id| EOS_TOKEN_IDS.contains(&id));
+        if self.ignore_eos && is_eos {
+            let trimmed = STOP_TAGS.iter().find_map(|tag| text.strip_suffix(tag)).unwrap_or(text);
+            self.buf.push_str(trimmed);
+        } else {
+            self.buf.push_str(text);
+            if is_eos && !STOP_TAGS.iter().any(|t| text.contains(t)) {
+                self.buf.push_str(ENDOFTEXT_TOKEN);
+            }
         }
         self.pump(&mut delta, false);
         delta
@@ -914,7 +917,8 @@ impl Glm5NextStreamParser {
             match self.state {
                 ParserState::Stopped => return,
                 ParserState::Thinking => {
-                    if let Some((pos, tag)) = Self::earliest_tag(&self.buf, &THINK_DELIMS) {
+                    let delims: &[&str] = if self.ignore_eos { &[THINK_END] } else { &THINK_DELIMS };
+                    if let Some((pos, tag)) = Self::earliest_tag(&self.buf, delims) {
                         if pos > 0 {
                             let chunk = &self.buf[..pos];
                             self.reasoning_content.push_str(chunk);
@@ -930,7 +934,7 @@ impl Glm5NextStreamParser {
                         self.state = ParserState::Stopped;
                         return;
                     }
-                    let keep = held_suffix(&self.buf, &THINK_DELIMS);
+                    let keep = held_suffix(&self.buf, delims);
                     let emit = self.buf.len() - keep;
                     if emit > 0 {
                         let chunk = &self.buf[..emit];
@@ -941,7 +945,9 @@ impl Glm5NextStreamParser {
                     return;
                 }
                 ParserState::Content => {
-                    if let Some((pos, tag)) = Self::earliest_tag(&self.buf, &CONTENT_DELIMS) {
+                    let delims: &[&str] =
+                        if self.ignore_eos { &[TOOL_CALL_START, THINK_START] } else { &CONTENT_DELIMS };
+                    if let Some((pos, tag)) = Self::earliest_tag(&self.buf, delims) {
                         if pos > 0 {
                             let chunk = &self.buf[..pos];
                             self.content.push_str(chunk);
@@ -963,7 +969,7 @@ impl Glm5NextStreamParser {
                         self.state = ParserState::Stopped;
                         return;
                     }
-                    let keep = held_suffix(&self.buf, &CONTENT_DELIMS);
+                    let keep = held_suffix(&self.buf, delims);
                     let emit = self.buf.len() - keep;
                     if emit > 0 {
                         let chunk = &self.buf[..emit];
@@ -974,7 +980,7 @@ impl Glm5NextStreamParser {
                     return;
                 }
                 ParserState::ToolCall => {
-                    let stop = Self::earliest_tag(&self.buf, &STOP_TAGS);
+                    let stop = (!self.ignore_eos).then(|| Self::earliest_tag(&self.buf, &STOP_TAGS)).flatten();
                     let body = stop.map_or(self.buf.as_str(), |(pos, _)| &self.buf[..pos]);
                     let at_eof = eof || stop.is_some();
                     if !at_eof && self.call_wait != CallWait::Ready && body.len() >= self.call_checked_len {
@@ -1084,24 +1090,54 @@ mod tests {
             (Some(100), "plan"),
             (Some(EOS_TOKEN_IDS[0]), ""),
             (Some(101), " more"),
-            (Some(102), "</think>Hello"),
-            (Some(EOS_TOKEN_IDS[1]), ""),
-            (Some(103), " world"),
-            (Some(EOS_TOKEN_IDS[2]), ""),
-            (Some(104), "!"),
+            (Some(EOS_TOKEN_IDS[0]), ENDOFTEXT_TOKEN),
+            (Some(102), " still"),
+            (Some(EOS_TOKEN_IDS[1]), USER_TOKEN),
+            (Some(103), "</think>Hello"),
+            (Some(EOS_TOKEN_IDS[0]), "\u{FFFD}<|endoftext|>"),
+            (Some(104), " world"),
+            (Some(EOS_TOKEN_IDS[2]), OBSERVATION_TOKEN),
+            (Some(105), "!"),
         ] {
             let delta = parser.feed_token(id, text);
             reasoning.push_str(&delta.reasoning_content);
             content.push_str(&delta.content);
+        }
+        // Literal stop-tag text without an EOS token ID stays literal content and does not stop.
+        let lit = parser.feed(ENDOFTEXT_TOKEN);
+        content.push_str(&lit.content);
+        // Open <tool_call> block with decoded and empty EOS tokens must complete without malformed errors.
+        let mut tool_calls = Vec::new();
+        for (id, text) in [
+            (Some(106), "<tool_call>read<arg_key>path</arg_key><arg_value>foo"),
+            (Some(EOS_TOKEN_IDS[0]), ENDOFTEXT_TOKEN),
+            (Some(EOS_TOKEN_IDS[1]), ""),
+            (Some(107), ".txt</arg_value></tool_call>"),
+            (Some(108), " done"),
+        ] {
+            let delta = parser.feed_token(id, text);
+            content.push_str(&delta.content);
+            tool_calls.extend(delta.tool_calls);
         }
         assert!(!parser.stopped());
         let done = parser.finish("length");
         reasoning.push_str(&done.tail_reasoning_content);
         content.push_str(&done.tail_content);
         assert_eq!(done.finish_reason, "length");
-        assert_eq!(reasoning, "plan more");
-        assert_eq!(content, "Hello world!");
-        assert_eq!(done.reasoning_content, "plan more");
-        assert_eq!(done.content, "Hello world!");
+        assert!(done.malformed.is_empty(), "unexpected malformed: {:?}", done.malformed);
+        assert_eq!(reasoning, "plan more still");
+        assert_eq!(content, format!("Hello\u{FFFD} world!{ENDOFTEXT_TOKEN} done"));
+        assert_eq!(done.reasoning_content, "plan more still");
+        assert_eq!(done.content, format!("Hello\u{FFFD} world!{ENDOFTEXT_TOKEN} done"));
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(done.tool_calls.len(), 1);
+        assert_eq!(
+            done.tool_calls[0].get("function").and_then(|f| f.get("name")).and_then(Value::as_str),
+            Some("read")
+        );
+        assert_eq!(
+            done.tool_calls[0].get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str),
+            Some(r#"{"path":"foo.txt"}"#)
+        );
     }
 }

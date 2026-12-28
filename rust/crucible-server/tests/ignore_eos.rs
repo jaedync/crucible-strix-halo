@@ -411,12 +411,14 @@ fn ignore_eos_continues_past_eos_across_families_and_respects_caller_stop() {
         ),
         (
             "muse_glimmer",
-            vec![i64::from(crucible_chat::muse_glimmer::EOS_TOKEN_ID)],
+            crucible_chat::muse_glimmer::STOP_TOKEN_IDS.iter().map(|&id| i64::from(id)).collect(),
             vec![
                 (" to=user<|message|>", 1000),
                 ("Hello", 1001),
                 ("", i64::from(crucible_chat::muse_glimmer::EOS_TOKEN_ID)),
-                (" world", 1002),
+                (" ", 1002),
+                ("", i64::from(crucible_chat::muse_glimmer::EOT_TOKEN_ID)),
+                ("world", 1003),
             ],
             "Hello world",
         ),
@@ -550,48 +552,75 @@ fn ignore_eos_continues_past_eos_across_families_and_respects_caller_stop() {
 
 #[test]
 fn ignore_eos_with_default_thinking_and_auto_room_reaches_exact_max_tokens_without_forced_close() {
-    // 1. Default thinking + auto thinking_answer_room (None): test min_thinking_tokens skip, implicit answer_room,
-    //    and server-level max_thinking_tokens; ignore_eos: true must skip all three without splitting jobs.
+    let extract = |stream: bool, raw: &str, events: &[Value]| -> (Option<String>, Value) {
+        if !stream {
+            let resp = j(raw);
+            let finish = resp
+                .get("choices")
+                .and_then(Value::as_list)
+                .and_then(|l| l.first())
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            (finish, resp.get("usage").cloned().unwrap())
+        } else {
+            let finish = events
+                .iter()
+                .filter_map(|ev| ev.get("choices")?.as_list()?.first()?.get("finish_reason")?.as_str())
+                .map(str::to_string)
+                .next_back();
+            let usage = events.iter().filter_map(|ev| ev.get("usage").cloned()).next_back().unwrap();
+            (finish, usage)
+        }
+    };
+
+    // 1. Default thinking with auto room (None), fixed room (Some(4)), min_thinking_tokens (256), and
+    //    server-level max_thinking_tokens (Some(4)): ignore_eos: true skips all implicit caps on both stream modes.
     let qwen_pieces: Vec<(&str, i64)> = (0..16).map(|i| ("step ", 1000 + i)).collect();
-    for (min_thinking, server_budget) in [(256, None), (0, None), (0, Some(4))] {
-        let engine = Arc::new(
-            ScriptEngine::new("qwen4", 248_046, &qwen_pieces).with_think_close(
-                vec![1098, 248_069],
-                248_069,
-                &[("CLOSE", 1098), ("</think>", 248_069)],
-            ),
-        );
-        let opt = ServiceOptions {
-            model: "crucible".into(),
-            default_thinking: true,
-            thinking_answer_room: None,
-            min_thinking_tokens: min_thinking,
-            max_thinking_tokens: server_budget,
-            thinking_loop_guard: true,
-            ..ServiceOptions::default()
-        };
-        let service = Service::new(engine.clone(), engine.clone(), opt, None, None, Arc::new(Lines::default()));
-        let body = r#"{"messages":[{"role":"user","content":"Think"}],"max_tokens":16,"ignore_eos":true}"#;
-        let (status, raw, _) = post(&service, "/v1/chat/completions", body);
-        assert_eq!(status, 200, "min={min_thinking} budget={server_budget:?}: {raw}");
-        let resp = j(&raw);
-        let choice = &resp.get("choices").unwrap().as_list().unwrap()[0];
-        let usage = resp.get("usage").unwrap();
-        let details = usage.get("completion_tokens_details");
-        assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{raw}");
-        assert_py_eq(usage.get("completion_tokens").unwrap(), &Value::Int(16));
-        assert!(
-            details.and_then(|d| d.get("reasoning_skipped_by")).is_none(),
-            "must not flip thinking off: {raw}"
-        );
-        assert!(
-            details.and_then(|d| d.get("reasoning_closed_by")).is_none(),
-            "must not force-close on implicit room or server budget: {raw}"
-        );
-        let reqs = engine.seen_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 1, "must not split into continuation jobs: {raw}");
-        assert!(reqs[0].enable_thinking, "default thinking must stay enabled under ignore_eos");
-        assert!(service.thinking_loop_guard_active(&reqs[0]), "Stage 1 DRY guard must remain active");
+    for stream in [false, true] {
+        let stream_opts = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
+        for (answer_room, min_thinking, server_budget) in
+            [(None, 256, None), (None, 0, None), (Some(4), 0, None), (None, 0, Some(4))]
+        {
+            let engine = Arc::new(
+                ScriptEngine::new("qwen4", 248_046, &qwen_pieces).with_think_close(
+                    vec![1098, 248_069],
+                    248_069,
+                    &[("CLOSE", 1098), ("</think>", 248_069)],
+                ),
+            );
+            let opt = ServiceOptions {
+                model: "crucible".into(),
+                default_thinking: true,
+                thinking_answer_room: answer_room,
+                min_thinking_tokens: min_thinking,
+                max_thinking_tokens: server_budget,
+                thinking_loop_guard: true,
+                ..ServiceOptions::default()
+            };
+            let service = Service::new(engine.clone(), engine.clone(), opt, None, None, Arc::new(Lines::default()));
+            let body = format!(
+                r#"{{"messages":[{{"role":"user","content":"Think"}}],"max_tokens":16,"ignore_eos":true,"stream":{stream}{stream_opts}}}"#
+            );
+            let (status, raw, events) = post(&service, "/v1/chat/completions", &body);
+            assert_eq!(status, 200, "stream={stream} room={answer_room:?} min={min_thinking} budget={server_budget:?}: {raw}");
+            let (finish, usage) = extract(stream, &raw, &events);
+            let details = usage.get("completion_tokens_details");
+            assert_eq!(finish.as_deref(), Some("length"), "{raw}");
+            assert_py_eq(usage.get("completion_tokens").unwrap(), &Value::Int(16));
+            assert!(
+                details.and_then(|d| d.get("reasoning_skipped_by")).is_none(),
+                "must not flip thinking off: {raw}"
+            );
+            assert!(
+                details.and_then(|d| d.get("reasoning_closed_by")).is_none(),
+                "must not force-close on implicit room or server budget: {raw}"
+            );
+            let reqs = engine.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1, "must not split into continuation jobs: {raw}");
+            assert!(reqs[0].enable_thinking, "default thinking must stay enabled under ignore_eos");
+            assert!(service.thinking_loop_guard_active(&reqs[0]), "Stage 1 DRY guard must remain active");
+        }
     }
 
     // 2. Explicit per-request max_thinking_tokens is still honored under ignore_eos: true,
@@ -604,26 +633,34 @@ fn ignore_eos_with_default_thinking_and_auto_room_reaches_exact_max_tokens_witho
         thinking_loop_guard: true,
         ..ServiceOptions::default()
     };
-    let nemo_ignore = Arc::new(
-        ScriptEngine::new("nemochonk", 2, &nemo_pieces)
-            .with_repeat()
-            .with_think_close(vec![35], 35, &[("[/THINK]", 35)]),
-    );
-    let nemo_service =
-        Service::new(nemo_ignore.clone(), nemo_ignore.clone(), nemo_opt.clone(), None, None, Arc::new(Lines::default()));
-    let nemo_body =
-        r#"{"messages":[{"role":"user","content":"Loop"}],"max_tokens":30,"max_thinking_tokens":2,"ignore_eos":true}"#;
-    let (status, raw, _) = post(&nemo_service, "/v1/chat/completions", nemo_body);
-    assert_eq!(status, 200, "{raw}");
-    let resp = j(&raw);
-    let choice = &resp.get("choices").unwrap().as_list().unwrap()[0];
-    let usage = resp.get("usage").unwrap();
-    let details = usage.get("completion_tokens_details").unwrap();
-    assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{raw}");
-    assert_py_eq(usage.get("completion_tokens").unwrap(), &Value::Int(30));
-    assert_eq!(details.get("reasoning_closed_by").and_then(Value::as_str), Some("max_thinking_tokens"), "{raw}");
-    // Exactly 4 forced closes (initial job + 4 continuations = 5 jobs), then undisturbed decode to max_tokens.
-    assert_eq!(nemo_ignore.seen_requests.lock().unwrap().len(), 5, "{raw}");
+    for stream in [false, true] {
+        let stream_opts = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
+        let nemo_ignore = Arc::new(
+            ScriptEngine::new("nemochonk", 2, &nemo_pieces)
+                .with_repeat()
+                .with_think_close(vec![35], 35, &[("[/THINK]", 35)]),
+        );
+        let nemo_service = Service::new(
+            nemo_ignore.clone(),
+            nemo_ignore.clone(),
+            nemo_opt.clone(),
+            None,
+            None,
+            Arc::new(Lines::default()),
+        );
+        let nemo_body = format!(
+            r#"{{"messages":[{{"role":"user","content":"Loop"}}],"max_tokens":30,"max_thinking_tokens":2,"ignore_eos":true,"stream":{stream}{stream_opts}}}"#
+        );
+        let (status, raw, events) = post(&nemo_service, "/v1/chat/completions", &nemo_body);
+        assert_eq!(status, 200, "stream={stream}: {raw}");
+        let (finish, usage) = extract(stream, &raw, &events);
+        let details = usage.get("completion_tokens_details").unwrap();
+        assert_eq!(finish.as_deref(), Some("length"), "{raw}");
+        assert_py_eq(usage.get("completion_tokens").unwrap(), &Value::Int(30));
+        assert_eq!(details.get("reasoning_closed_by").and_then(Value::as_str), Some("max_thinking_tokens"), "{raw}");
+        // Exactly 4 forced closes (initial job + 4 continuations = 5 jobs), then undisturbed decode to max_tokens.
+        assert_eq!(nemo_ignore.seen_requests.lock().unwrap().len(), 5, "{raw}");
+    }
 
     // Without ignore_eos, hitting MAX_CLOSED_THOUGHTS still stops early at the 5th thought.
     let nemo_normal = Arc::new(
@@ -631,14 +668,86 @@ fn ignore_eos_with_default_thinking_and_auto_room_reaches_exact_max_tokens_witho
             .with_repeat()
             .with_think_close(vec![35], 35, &[("[/THINK]", 35)]),
     );
-    let normal_service =
-        Service::new(nemo_normal.clone(), nemo_normal.clone(), nemo_opt, None, None, Arc::new(Lines::default()));
+    let normal_service = Service::new(
+        nemo_normal.clone(),
+        nemo_normal.clone(),
+        nemo_opt.clone(),
+        None,
+        None,
+        Arc::new(Lines::default()),
+    );
     let normal_body =
         r#"{"messages":[{"role":"user","content":"Loop"}],"max_tokens":30,"max_thinking_tokens":2,"ignore_eos":false}"#;
     let (status, raw_normal, _) = post(&normal_service, "/v1/chat/completions", normal_body);
     assert_eq!(status, 200, "{raw_normal}");
     let normal_comp = j(&raw_normal).get("usage").and_then(|u| u.get("completion_tokens")).cloned().unwrap();
     assert!(matches!(normal_comp, Value::Int(n) if n < 30), "expected early stop without ignore_eos: {raw_normal}");
+
+    // 3. Stage 2 thinking_loop_guard fires under ignore_eos: true and reaches exact max_tokens,
+    //    including when NemoChonk re-opens looping thoughts past MAX_CLOSED_THOUGHTS (4).
+    let cycle: [(&str, i64); 8] = [
+        ("w0 ", 1001),
+        ("w1 ", 1002),
+        ("w2 ", 1003),
+        ("w3 ", 1004),
+        ("w4 ", 1005),
+        ("w5 ", 1006),
+        ("w6 ", 1007),
+        ("w7 ", 1008),
+    ];
+    for stream in [false, true] {
+        let stream_opts = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
+        let log = Arc::new(Lines::default());
+        let qwen_loop = Arc::new(
+            ScriptEngine::new("qwen4", 248_046, &cycle)
+                .with_repeat()
+                .with_think_close(vec![1098, 248_069], 248_069, &[("CLOSE", 1098), ("</think>", 248_069)]),
+        );
+        let qwen_service = Service::new(qwen_loop.clone(), qwen_loop.clone(), nemo_opt.clone(), None, None, log.clone());
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"Repeat"}}],"max_tokens":600,"ignore_eos":true,"stream":{stream}{stream_opts}}}"#
+        );
+        let (status, raw, events) = post(&qwen_service, "/v1/chat/completions", &body);
+        assert_eq!(status, 200, "stage2 qwen4 stream={stream}: {raw}");
+        let (finish, usage) = extract(stream, &raw, &events);
+        assert_eq!(finish.as_deref(), Some("length"), "{raw}");
+        assert_py_eq(usage.get("completion_tokens").unwrap(), &Value::Int(600));
+        assert_eq!(
+            usage.get("completion_tokens_details").and_then(|d| d.get("reasoning_closed_by")).and_then(Value::as_str),
+            Some("loop_guard"),
+            "{raw}"
+        );
+        assert_eq!(qwen_loop.seen_requests.lock().unwrap().len(), 2, "{raw}");
+        assert!(log.emitted().iter().any(|l| l.starts_with("crucible_thinking_loop_guard ")));
+    }
+
+    // NemoChonk Stage 2 loop_guard past MAX_CLOSED_THOUGHTS (4): never terminates short of max_tokens.
+    let mut nemo_stage2_pieces = Vec::with_capacity(1 + 65 * 8);
+    nemo_stage2_pieces.push(("[THINK]", 34));
+    for _ in 0..65 {
+        nemo_stage2_pieces.extend_from_slice(&cycle);
+    }
+    let nemo_s2_log = Arc::new(Lines::default());
+    let nemo_s2 = Arc::new(
+        ScriptEngine::new("nemochonk", 2, &nemo_stage2_pieces)
+            .with_repeat()
+            .with_think_close(vec![35], 35, &[("[/THINK]", 35)]),
+    );
+    let nemo_s2_service =
+        Service::new(nemo_s2.clone(), nemo_s2.clone(), nemo_opt, None, None, nemo_s2_log.clone());
+    let body = r#"{"messages":[{"role":"user","content":"Loop stage 2"}],"max_tokens":2650,"ignore_eos":true}"#;
+    let (status, raw, _) = post(&nemo_s2_service, "/v1/chat/completions", body);
+    assert_eq!(status, 200, "stage2 nemochonk: {raw}");
+    let resp = j(&raw);
+    let choice = &resp.get("choices").unwrap().as_list().unwrap()[0];
+    let usage = resp.get("usage").unwrap();
+    assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{raw}");
+    assert_py_eq(usage.get("completion_tokens").unwrap(), &Value::Int(2650));
+    assert_eq!(nemo_s2.seen_requests.lock().unwrap().len(), 5, "{raw}");
+    assert_eq!(
+        nemo_s2_log.emitted().iter().filter(|l| l.starts_with("crucible_thinking_loop_guard ")).count(),
+        4
+    );
 }
 
 #[test]
