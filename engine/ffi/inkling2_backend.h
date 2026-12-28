@@ -412,19 +412,20 @@ class Inkling2SessionCache {
   size_t UsedBytes() const noexcept { return entries_.UsedBytes(); }
 
   // Another slot can publish a snapshot between open and the first pass. Never replace live rows.
-  void TryRestore(auto& r, const auto& restore) {
-    if (r.state.pos != 0) return;
+  size_t TryRestore(auto& r, const auto& restore) {
+    if (r.state.pos != 0) return 0;
     r.caching = entries_.MaxBytes() > 0 && r.req.cache_control != "bypass";
-    if (!r.caching || r.req.cache_control != "auto") return;
+    if (!r.caching || r.req.cache_control != "auto" || !entries_.Size()) return 0;
     const double t0 = SteadyNowSeconds();
     const auto prompt = r.PromptRows();
     const Snapshot* snapshot = entries_.Find(Tenant(r), prompt);
-    if (!snapshot) return;
+    if (!snapshot) return 0;
     restore(*snapshot);
     r.cached_tokens = r.captured_rows = size_t(r.state.pos);
     r.kv_rows.assign(prompt.begin(), prompt.begin() + r.state.pos);
     r.cache_bytes = entries_.UsedBytes();
     r.restore_seconds = std::max(0.0, SteadyNowSeconds() - t0);
+    return r.cached_tokens;
   }
 
   // True after a prefill or a decode pass added rows that no snapshot of this request holds.
@@ -467,6 +468,7 @@ class Inkling2Session : public SessionBackend {
   struct PrefillResult {
     size_t cursor;
     Events events;
+    size_t restored = 0;
   };
 
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int, const PartCallback&) final {
@@ -477,9 +479,6 @@ class Inkling2Session : public SessionBackend {
   }
 
   virtual PrefillResult PrefillChunk(uint64_t id) = 0;
-
- protected:
-  static PrefillResult YieldPrefill(size_t position) { return {position, {}}; }
 };
 
 class Inkling2HostSession final : public Inkling2Session {
@@ -537,7 +536,7 @@ class Inkling2HostSession final : public Inkling2Session {
     bool mutated = false;
     try {
       std::vector<float> logits;
-      cache_.TryRestore(r, [&](const auto& snapshot) {
+      const size_t restored = cache_.TryRestore(r, [&](const auto& snapshot) {
         mutated = true;
         snapshot.Restore(r.state, r.Mtp());
       });
@@ -557,14 +556,14 @@ class Inkling2HostSession final : public Inkling2Session {
       const size_t pos = size_t(r.state.pos);
       if (pos < r.req.ids.size()) {
         last_logits_->clear();
-        return YieldPrefill(pos);
+        return {pos, {}, restored};
       }
       const int vocab = weights_.geom.unpadded_vocab;
       const float* last_row = logits.data() + logits.size() - vocab;
       last_logits_->assign(last_row, last_row + vocab);
       r.prefilled = true;
       Capture(r);
-      return {pos, EmitSampled(r, last_row, vocab)};
+      return {pos, EmitSampled(r, last_row, vocab), restored};
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;
@@ -911,6 +910,7 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
     if (!session) return PluginBatchServe::PrefillSession(id, prompt, cursor);
     auto result = session->PrefillChunk(id);
     cursor = result.cursor;
+    prefill_restored_ = result.restored;
     return std::move(result.events);
   }
 

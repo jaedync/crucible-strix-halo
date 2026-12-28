@@ -420,10 +420,11 @@ class PluginBatchServe : public ServeBackend {
     if (ended_) return std::nullopt;
     const double start = SteadyNowSeconds();
     Envelope cmd;
+    prefill_restored_ = 0;
     std::optional<size_t> cursor;
     const auto end = [&] {
       Emit(FormatBatchEndJson(cmd.op.empty() ? std::string(Family::kCaps.unnamed_op) : cmd.op, cursor, std::nullopt,
-                              SteadyNowSeconds() - start));
+                              SteadyNowSeconds() - start, prefill_restored_));
     };
     try {
       if (line.size() > kPluginServeLineBytes) throw std::runtime_error(std::string(Family::kCaps.oversized));
@@ -522,6 +523,8 @@ class PluginBatchServe : public ServeBackend {
 
   // The session goes first: it can use the engine until its destructor ends.
   LineSink sink_;
+  // A late cache hit advances the cursor without computing these rows in this command.
+  size_t prefill_restored_ = 0;
   bool ended_ = false;
   EngineInfo info_;
   std::unique_ptr<EngineBackend> engine_;
