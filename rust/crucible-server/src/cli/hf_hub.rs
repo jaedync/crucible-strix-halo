@@ -889,8 +889,8 @@ pub fn snapshot_complete(snapshot_dir: &Path) -> bool {
 }
 
 fn snapshot_path_checked(spec: &RepoSpec, cache_dir: &Path) -> Result<Option<PathBuf>, String> {
-    if cache_dir.as_os_str().is_empty() {
-        return Ok(None);
+    if cache_dir.as_os_str().is_empty() || !cache_dir.is_absolute() {
+        return Err(MISSING_CACHE_DIR_ERR.into());
     }
     let model_dir = cache_dir.join(spec.cache_folder_name());
     if fs::symlink_metadata(&model_dir).is_err() {
@@ -2196,6 +2196,8 @@ mod tests {
 
         // 1. Empty or relative cache_dir must fail closed before any network/FS activity.
         for bad_cache in [PathBuf::new(), PathBuf::from("relative-hf-cache")] {
+            assert!(snapshot_path_checked(&spec, &bad_cache).is_err());
+            assert!(cached_snapshot(&spec, &bad_cache).is_none());
             let bad_opts = HfOptions {
                 cache_dir: bad_cache.clone(),
                 offline: true,
@@ -2222,7 +2224,7 @@ mod tests {
         routes.insert(format!("/org/sec/resolve/{commit}/config.json"), cfg.clone());
         routes.insert(format!("/org/sec/resolve/{commit}/tokenizer.json"), b"{}".to_vec());
         routes.insert(format!("/org/sec/resolve/{commit}/model.safetensors"), weight.clone());
-        let (endpoint, h_inc) = spawn_mock_hf(routes.clone(), 5, true);
+        let (endpoint, h_inc) = spawn_mock_hf(routes, 2, true);
         let inc_opts = HfOptions {
             endpoint,
             cache_dir: cache_inc.clone(),
@@ -2233,20 +2235,19 @@ mod tests {
             ..HfOptions::default()
         };
         let err_inc = resolve_or_pull(&spec, &inc_opts, &mut |_| {}).unwrap_err();
-        drop(h_inc);
+        h_inc.join().unwrap();
         assert!(err_inc.contains("symlink") || err_inc.contains("incomplete"), "err_inc={err_inc}");
         assert_eq!(fs::read(&victim_inc).unwrap(), b"KEEP_ME_INC");
 
-        // 3. Symlinked `refs/<rev>` must fail closed without overwriting the symlink target.
+        // 3. Symlinked `refs/<rev>` must fail closed before network calls and in direct atomic ref writes.
         let cache_ref = base.join("cache-ref");
         let refs_dir = cache_ref.join(spec.cache_folder_name()).join("refs");
         fs::create_dir_all(&refs_dir).unwrap();
         let victim_ref = base.join("victim-ref.txt");
         fs::write(&victim_ref, b"KEEP_ME_REF").unwrap();
         std::os::unix::fs::symlink(&victim_ref, refs_dir.join("main")).unwrap();
-        let (endpoint, h_ref) = spawn_mock_hf(routes, 5, true);
         let ref_opts = HfOptions {
-            endpoint,
+            endpoint: "http://127.0.0.1:1".into(),
             cache_dir: cache_ref.clone(),
             offline: false,
             allow_insecure_local: true,
@@ -2255,8 +2256,9 @@ mod tests {
             ..HfOptions::default()
         };
         let err_ref = resolve_or_pull(&spec, &ref_opts, &mut |_| {}).unwrap_err();
-        drop(h_ref);
         assert!(err_ref.contains("symlink"), "err_ref={err_ref}");
+        let err_write_ref = write_ref_atomic(&refs_dir, "main", &commit).unwrap_err();
+        assert!(err_write_ref.contains("symlink"), "err_write_ref={err_write_ref}");
         assert_eq!(fs::read(&victim_ref).unwrap(), b"KEEP_ME_REF");
 
         // 4. Symlinked cached snapshot directory must not be reused.

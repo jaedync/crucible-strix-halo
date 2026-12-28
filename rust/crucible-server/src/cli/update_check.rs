@@ -812,6 +812,7 @@ mod tests {
         // 2. read_cache must not block on a FIFO (requires O_NONBLOCK).
         let fifo = dir.join("cache.fifo");
         let cfifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: cfifo is a valid NUL-terminated path for creating a test FIFO.
         let rc = unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) };
         assert_eq!(rc, 0);
         let (tx, rx) = std::sync::mpsc::channel();

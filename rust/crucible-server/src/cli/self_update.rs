@@ -13,8 +13,10 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/jaedync/crucible-strix-halo/releases/download";
@@ -485,7 +487,7 @@ fn random_hex_suffix() -> Result<String, String> {
 fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     // On Linux, executing a freshly written binary can transiently return ETXTBSY if a sibling thread
     // forked while the writable descriptor was open. Retry briefly only on ETXTBSY.
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     for attempt in 0..6 {
         match cmd.spawn() {
             Ok(child) => return Ok(child),
@@ -498,40 +500,75 @@ fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Child
     cmd.spawn()
 }
 
-fn drain_bounded_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+fn kill_process_group_pid(pid: u32) {
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 0 {
+            // SAFETY: child was spawned with process_group(0), so -pgid targets only its process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+fn kill_and_reap_process_group(child: &mut std::process::Child) {
+    kill_process_group_pid(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn drain_bounded_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(r) = pipe {
             let _ = r.take(MAX_SELF_TEST_OUTPUT_BYTES).read_to_end(&mut buf);
         }
-        buf
-    })
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+fn collect_pipe_bounded(
+    rx: mpsc::Receiver<Vec<u8>>,
+    pid: u32,
+    deadline: Instant,
+    timeout: Duration,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(rem) {
+        Ok(buf) => Ok(buf),
+        Err(_) => {
+            kill_process_group_pid(pid);
+            Err(format!("timed out waiting for {label} after {:.1}s", timeout.as_secs_f64()))
+        }
+    }
 }
 
 fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
     let mut child = spawn_retry_etxtbsy(cmd).map_err(|e| e.to_string())?;
-    let out_handle = drain_bounded_pipe(child.stdout.take());
-    let err_handle = drain_bounded_pipe(child.stderr.take());
+    let pid = child.id();
+    let out_rx = drain_bounded_pipe(child.stdout.take());
+    let err_rx = drain_bounded_pipe(child.stderr.take());
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = out_handle.join().unwrap_or_default();
-                let stderr = err_handle.join().unwrap_or_default();
+                let stdout = collect_pipe_bounded(out_rx, pid, deadline, timeout, "stdout")?;
+                let stderr = collect_pipe_bounded(err_rx, pid, deadline, timeout, "stderr")?;
                 return Ok(Output { status, stdout, stderr });
             }
             Ok(None) => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap_process_group(&mut child);
                     return Err(format!("timed out after {:.1}s", timeout.as_secs_f64()));
                 }
                 std::thread::sleep(Duration::from_millis(10).min(rem));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_process_group(&mut child);
                 return Err(e.to_string());
             }
         }
@@ -1610,6 +1647,19 @@ mod tests {
             run_binary_self_test_with_timeout(&hung, &dir, "v0.45.0", Duration::from_millis(120)).unwrap_err();
         assert!(err_timeout.contains("timed out"), "expected timeout error, got: {err_timeout}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec_r1_m1_grandchild_holding_stdout_is_bounded_and_killed() {
+        let dir = temp_dir("r1-m1");
+        let holder = dir.join("grandchild-stdout-holder");
+        write_exec(
+            &holder,
+            "#!/bin/sh\n(sleep 5) &\nif [ \"$1\" = \"--version\" ]; then echo 'crucible 0.45.0'; fi\nexit 0\n",
+        );
+        let err = run_binary_self_test_with_timeout(&holder, &dir, "v0.45.0", Duration::from_millis(150)).unwrap_err();
+        assert!(err.contains("timed out"), "expected bounded pipe timeout error, got: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
