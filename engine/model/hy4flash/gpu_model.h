@@ -178,7 +178,7 @@ class Hy4GpuModel {
       }
       state_.Upload(state_.Ptr(region), saved.data() + offset / sizeof(float), bytes);
     }
-    std::vector<int> indices(size_t(count));
+    std::vector<int> indices(static_cast<size_t>(count));
     std::iota(indices.begin(), indices.end(), 0);
     state_.Upload(state_.image_rows, indices.data(), indices.size() * sizeof(int));
   }

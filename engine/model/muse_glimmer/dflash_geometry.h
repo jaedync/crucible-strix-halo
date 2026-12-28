@@ -96,7 +96,7 @@ struct MuseGlimmerDFlashGeometry {
     if (int64_t(kv_heads) * int64_t(head_dim) > kMaxInt) return false;
     if (int64_t(num_taps) * int64_t(hidden) > kMaxInt) return false;
     if (int64_t(2) * int64_t(conv_taps) * int64_t(hidden / conv_group_size) > kMaxInt) return false;
-    return max_context > 0;
+    return max_context > 0 && sliding_window <= max_context;
   }
 
   constexpr bool operator==(const MuseGlimmerDFlashGeometry&) const = default;

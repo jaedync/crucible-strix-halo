@@ -241,13 +241,14 @@ inline std::string TableKey(int i) { return LayerKey(i) + "multi_head_embedding.
 
 struct Layout {
   bool packed = false, manifest = false;
-  std::vector<File> files;
+  std::array<Path, kEngramLayerCount> files{};
+  std::vector<File> opened_files;
   std::array<size_t, kEngramLayerCount> layer_file{};
 };
 
 // Like the other NVMe packs, the manifest names local files, never URLs or
 // paths. A partial manifest is an error even if a packed table is present.
-inline Layout ReadManifest(const DirFd& root_fd, File manifest_file) {
+inline Layout ReadManifest(const Path& root, const DirFd& root_fd, File manifest_file) {
   const auto size = manifest_file.Size();
   Require(size <= (64u << 10), "external_engram.json size");
   const auto json = manifest_file.Text(0, size);
@@ -269,31 +270,32 @@ inline Layout ReadManifest(const DirFd& root_fd, File manifest_file) {
   Layout layout;
   layout.manifest = true;
   std::optional<DirFd> nested_fd;
-  std::map<std::pair<bool, std::string>, size_t> opened;
+  std::map<std::string, std::pair<size_t, Path>> opened;
   for (int i = 0; i < kEngramLayerCount; ++i) {
     const auto key = TableKey(i) + "weight";
     Require(names.contains(key), key);
     const std::string& fname = names.at(key);
-    if (auto it = opened.find({false, fname}); it != opened.end()) {
-      layout.layer_file[i] = it->second;
+    if (auto it = opened.find(fname); it != opened.end()) {
+      layout.layer_file[i] = it->second.first;
+      layout.files[i] = it->second.second;
       continue;
     }
     if (auto f = File::TryOpenAt(root_fd, fname, /*nofollow=*/true)) {
-      const size_t idx = layout.files.size();
-      layout.files.push_back(std::move(*f));
-      opened.emplace(std::make_pair(false, fname), idx);
+      const size_t idx = layout.opened_files.size();
+      const Path resolved = root / fname;
+      layout.opened_files.push_back(std::move(*f));
+      opened.emplace(fname, std::make_pair(idx, resolved));
       layout.layer_file[i] = idx;
-      continue;
-    }
-    if (auto it = opened.find({true, fname}); it != opened.end()) {
-      layout.layer_file[i] = it->second;
+      layout.files[i] = resolved;
       continue;
     }
     if (!nested_fd) nested_fd.emplace(DirFd::OpenDirAt(root_fd, "external_engram"));
-    const size_t idx = layout.files.size();
-    layout.files.push_back(File::OpenAt(*nested_fd, fname, /*nofollow=*/true));
-    opened.emplace(std::make_pair(true, fname), idx);
+    const size_t idx = layout.opened_files.size();
+    const Path resolved = root / "external_engram" / fname;
+    layout.opened_files.push_back(File::OpenAt(*nested_fd, fname, /*nofollow=*/true));
+    opened.emplace(fname, std::make_pair(idx, resolved));
     layout.layer_file[i] = idx;
+    layout.files[i] = resolved;
   }
   return layout;
 }
@@ -304,34 +306,39 @@ inline Layout Resolve(const Path& root, const Path& external) {
     const DirFd ext_fd = DirFd::OpenDir(external);
     constexpr std::array ids{"00102", "00072", "00040", "00001"};
     std::array<std::optional<File>, kEngramLayerCount> found_files;
+    std::array<Path, kEngramLayerCount> found_paths;
     int found = 0;
     for (int i = 0; i < kEngramLayerCount; ++i) {
       const std::string fname = std::string("model-") + ids[i] + "-of-00132.safetensors";
+      found_paths[i] = external / fname;
       // Omit O_NOFOLLOW on explicit HF BF16 Engram directories so snapshot symlinks keep working.
       found_files[i] = File::TryOpenAt(ext_fd, fname, /*nofollow=*/false);
       if (found_files[i]) ++found;
     }
     Require(found == 0 || found == kEngramLayerCount, "incomplete BF16 Engram directory");
     if (found) {
-      layout.files.reserve(kEngramLayerCount);
+      layout.opened_files.reserve(kEngramLayerCount);
       for (int i = 0; i < kEngramLayerCount; ++i) {
+        layout.files[i] = std::move(found_paths[i]);
         layout.layer_file[i] = size_t(i);
-        layout.files.push_back(std::move(*found_files[i]));
+        layout.opened_files.push_back(std::move(*found_files[i]));
       }
       return layout;
     }
     layout.packed = true;
-    layout.files.push_back(File::OpenAt(ext_fd, "ngram_embedding.safetensors", /*nofollow=*/false));
+    layout.files.fill(external / "ngram_embedding.safetensors");
+    layout.opened_files.push_back(File::OpenAt(ext_fd, "ngram_embedding.safetensors", /*nofollow=*/false));
     layout.layer_file.fill(0);
     return layout;
   }
   const DirFd root_fd = DirFd::OpenDir(root);
   if (auto mf = File::TryOpenAt(root_fd, "external_engram.json", /*nofollow=*/true)) {
-    return ReadManifest(root_fd, std::move(*mf));
+    return ReadManifest(root, root_fd, std::move(*mf));
   }
   layout.packed = true;
+  layout.files.fill(root / "ngram_embedding.safetensors");
   // Omit O_NOFOLLOW on HF checkpoint packed ngram_embedding.safetensors so snapshot symlinks keep working.
-  layout.files.push_back(File::OpenAt(root_fd, "ngram_embedding.safetensors", /*nofollow=*/false));
+  layout.opened_files.push_back(File::OpenAt(root_fd, "ngram_embedding.safetensors", /*nofollow=*/false));
   layout.layer_file.fill(0);
   return layout;
 }
@@ -391,8 +398,8 @@ class Hy4EngramReader {
   Hy4EngramReader(const Hy4FlashConfig& cfg, const std::filesystem::path& model_dir,
                   const std::filesystem::path& external_dir = {}, const st::Checkpoint* index = nullptr) {
     auto layout = engram_ssd::Resolve(model_dir, external_dir);
-    tables_.reserve(layout.files.size());
-    for (auto& file : layout.files) {
+    tables_.reserve(layout.opened_files.size());
+    for (auto& file : layout.opened_files) {
       tables_.push_back(std::make_unique<engram_ssd::Shard>(std::move(file)));
     }
     std::optional<st::Checkpoint> local;

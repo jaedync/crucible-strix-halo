@@ -151,6 +151,7 @@ void TestImh04BoundedConfigAndSidecar() {
     }
     fs::create_symlink("../../blobs/cfg_sha", snap / "config.json");
     assert(ink::IsInkling2Checkpoint(snap.string()));
+    assert(ink::ReadConfigFileBounded((snap / "config.json").string(), std::numeric_limits<size_t>::max()) == tiny_cfg);
     const int opens = CountOpens(blob_cfg, [&] {
       const auto g = crucible::ffi::inkling2::ResolveInkling2Geometry(snap.string());
       assert(g == ink::kInkling2Tiny);

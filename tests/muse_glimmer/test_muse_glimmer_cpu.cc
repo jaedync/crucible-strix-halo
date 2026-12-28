@@ -673,8 +673,12 @@ void ExpectThrows(Fn&& fn) {
 }
 
 void TestSecurityPr9(const fs::path& root) {
-  // IMH-02: saturating DFlashRingKvBytes on huge valid geometry.
+  // IMH-02 & L4: saturating DFlashRingKvBytes and sliding_window <= max_context guard.
   {
+    auto bad_sw = kMuseGlimmerTinyDFlash;
+    bad_sw.sliding_window = bad_sw.max_context + 1;
+    assert(!bad_sw.IsValid());
+
     auto huge = kMuseGlimmerTinyDFlash;
     huge.layers = 1 << 20;
     huge.sliding_window = 1 << 28;

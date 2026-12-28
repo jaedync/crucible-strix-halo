@@ -192,13 +192,14 @@ struct ScopedFd {
 };
 
 inline void PreadExact(int fd, uint64_t offset, void* dst, size_t bytes, const std::string& what) {
+  constexpr uint64_t kMaxOff = uint64_t(std::numeric_limits<off_t>::max());
   auto* out = static_cast<uint8_t*>(dst);
   size_t done = 0;
   while (done < bytes) {
-    const uint64_t pos = offset + uint64_t(done);
-    if (pos > uint64_t(std::numeric_limits<off_t>::max())) {
+    if (offset > kMaxOff || uint64_t(done) > kMaxOff - offset) {
       throw std::runtime_error("inkling2 dflash: offset overflow on " + what);
     }
+    const uint64_t pos = offset + uint64_t(done);
     const ssize_t got = ::pread(fd, out + done, bytes - done, off_t(pos));
     if (got < 0) {
       if (errno == EINTR) continue;

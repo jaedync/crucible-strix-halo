@@ -671,6 +671,11 @@ static void TestSecurityPr9() {
             const auto loaded = LoadDFlashWeights(sym_model.string(), kInkling2TinyDFlash);
             CHECK(loaded.layers.size() == size_t(kInkling2TinyDFlash.layers));
           }) == 1);
+    {
+      const dflash_detail::ScopedFd sfd(sym_model.string());
+      uint8_t byte = 0;
+      CHECK_THROWS(dflash_detail::PreadExact(sfd.fd, std::numeric_limits<uint64_t>::max() - 1, &byte, 1, "ovf"));
+    }
 
     const fs::path fifo_cfg = g_dir / "fifo_config.json";
     const fs::path fifo_st = g_dir / "fifo_model.safetensors";

@@ -19,41 +19,41 @@ inline constexpr char kModelType[] = "inkling2_loop";
 inline constexpr size_t kMaxConfigBytes = 1ULL << 20;
 
 inline std::string ReadConfigFileBounded(const std::string& path, size_t max_bytes = kMaxConfigBytes) {
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  };
   // Omit O_NOFOLLOW so Hugging Face snapshot symlinks to ../../blobs/<sha256> remain valid.
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-  if (fd < 0) {
+  const FdGuard guard{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+  if (guard.fd < 0) {
     throw std::runtime_error("inkling2: cannot open " + st::BaseName(path) + ": " + std::strerror(errno));
   }
   struct stat sb{};
-  if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-    ::close(fd);
+  if (::fstat(guard.fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
     throw std::runtime_error("inkling2: config file is not a regular file: " + st::BaseName(path));
   }
   if (sb.st_size > 0 && uint64_t(sb.st_size) > max_bytes) {
-    ::close(fd);
     throw std::runtime_error("inkling2: config.json exceeds size limit: " + st::BaseName(path));
   }
   std::string text;
   if (sb.st_size > 0) text.reserve(size_t(sb.st_size));
   char buf[4096];
   while (true) {
-    const size_t remain = (max_bytes - text.size()) + 1;
-    const size_t want = remain < sizeof(buf) ? remain : sizeof(buf);
-    const ssize_t got = ::read(fd, buf, want);
+    const size_t avail = max_bytes - text.size();
+    const size_t want = avail < sizeof(buf) ? avail + 1 : sizeof(buf);
+    const ssize_t got = ::read(guard.fd, buf, want);
     if (got < 0) {
       if (errno == EINTR) continue;
-      const int err = errno;
-      ::close(fd);
-      throw std::runtime_error("inkling2: cannot read " + st::BaseName(path) + ": " + std::strerror(err));
+      throw std::runtime_error("inkling2: cannot read " + st::BaseName(path) + ": " + std::strerror(errno));
     }
     if (got == 0) break;
-    if (size_t(got) > max_bytes - text.size()) {
-      ::close(fd);
+    if (size_t(got) > avail) {
       throw std::runtime_error("inkling2: config.json exceeds size limit: " + st::BaseName(path));
     }
     text.append(buf, size_t(got));
   }
-  ::close(fd);
   return text;
 }
 
