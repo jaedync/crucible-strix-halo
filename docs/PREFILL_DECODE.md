@@ -26,7 +26,7 @@ Loopback example. Replace the addresses with those of the two isolated links for
 }
 ```
 
-For the decoder, set `role` to `recv`, exchange the `bind` and `peer` strings and keep the producer control address. Use the same data port and its successor on both hosts. The optional decoder `threshold` defaults to 4096 new rows. The optional `max-rows` defaults to 23552 on both sides. Leave room for an output token. Set the optional `mtp` boolean explicitly on both hosts for speculative handoff. It defaults to false. Unknown keys and invalid values cause startup errors.
+For the decoder, set `role` to `recv`, exchange the `bind` and `peer` strings and keep the producer control address. Use the same data port and its successor on both hosts. Each address in `control`, `bind` and `peer` must be a private (RFC 1918) or loopback IPv4 address. Startup fails for all other addresses. The optional decoder `threshold` defaults to 4096 new rows. The optional `max-rows` defaults to 23552 on both sides. Leave room for an output token. Set the optional `mtp` boolean explicitly on both hosts for speculative handoff. It defaults to false. Unknown keys and invalid values cause startup errors.
 
 Set PACK and ENGINE to absolute paths. Run these commands on their respective hosts:
 
@@ -70,9 +70,11 @@ The threshold compares the request against recent same-tenant prompt and output 
 
 The decoder submitter asks the producer for a ticket before enqueueing. The producer takes a host snapshot before sampling, then sends immutable spans outside the device transaction. The receiver verifies metadata, state layout, history, tenant and integrity before making a ticket visible. An import consumes the ticket once. Unclaimed state expires. The cache budget includes pinned staging. Only unchanged 4,096-row KV blocks can reuse bytes of the most recent compatible base. The fixed recurrent state, incomplete block and final prompt outputs still travel. If preparation fails, the original local job remains intact. If a ticket expires in the queue after ten minutes, the decoder checks its normal local cache, including any SSD tier, and prefills missing rows locally. A disconnected client does not trigger fallback. Identity or prompt mismatches never authorize a restore. Restart a failed producer after investigating engine failure.
 
-The producer admits one prompt at a time. The decoder waits up to 100 seconds in FIFO order. Each admitted request has a fresh two-second handshake and five-second upload limit. After cancellation the next handshake can also use up to 12 seconds for the producer to finish its current chunk. Prefill has a separate budget of 20 seconds plus one second per 1,000 rows, rounded up. A 262,144-row request gets 283 seconds. The producer engine watchdog allows 30 seconds beyond the configured maximum prompt budget to complete cleanup.
+The producer admits one prompt at a time. The decoder waits up to 100 seconds in FIFO order. Each admitted request has a fresh two-second handshake and five-second upload limit. After cancellation the next handshake can also use up to 12 seconds for the producer to finish its current chunk. Prefill has a separate budget of 20 seconds plus one second per 1,000 rows, rounded up. A 262,144-row request gets 283 seconds. The producer engine watchdog allows 35 seconds beyond the configured maximum prompt budget to complete cleanup.
 
-The producer authenticates each progress update and the final result. The decoder falls back after 12 seconds without an advancing cursor or final result. A failed link or stalled producer sends queued and new work to local prefill for two seconds. Cancellation, queue pressure and signed per-request refusals do not start this cooldown. A host with no spare decoder capacity can still have high latency during fallback.
+The producer sends the snapshot inside these 35 seconds. The limits are 2 seconds for the connection, 500 ms for the handshake and 12 seconds for the payload. If the decoder stops reading, the send ends at its limit and the producer engine stays in service. With TCP only that request fails, and the engine then takes the next prompt. With USB4 a payload that reaches its limit also fences the lanes. See [Recovery after a lane failure](#recovery-after-a-lane-failure).
+
+The producer authenticates each progress update and the final result. The decoder falls back after 12 seconds without an advancing cursor or final result. A failed link or stalled producer sends queued and new work to local prefill for two seconds. A signed report of a failed snapshot transfer also starts this cooldown. Cancellation, queue pressure and signed per-request refusals do not start this cooldown. A host with no spare decoder capacity can still have high latency during fallback.
 
 At the maximum prompt size the limits can add up to 402 seconds before local fallback (100 + 12 + 2 + 5 + 283). The HTTP client receives no headers, bytes or keepalives during this submit wait. Configure client and proxy timeouts accordingly. Local prefill after a failure adds more time.
 
@@ -88,7 +90,7 @@ The receiver holds an accepted ticket until open, cancellation or a ten-minute l
 
 For saturation tests, compare `pd_credit` peak bytes with the logged budget. Look for `pd_capacity_wait` with its poll count, elapsed time and outcome (including timeout), and `pd_duplicate` when a prepared prompt opens with missing rows. Control messages never include prompt content, key material or logits.
 
-The protocol authenticates peers and verifies integrity but carries plaintext. Use trusted isolated networks only. It is neither a public endpoint nor a stable cross-version format. Protect keys, prompts, packet captures and diagnostics. Terminate both processes at teardown. Inspect pd_route, pd_send and pd_received messages to confirm the actual path.
+The protocol authenticates peers and verifies integrity but carries plaintext. Use trusted isolated networks only. Both hosts close a connection from an address other than the configured peer before the handshake. Each host logs these connections at most once in five seconds, with their number. A connection from the peer address that gives no proof loses its turn when another connection waits. This occurs after 50 ms on the data ports and after 100 ms on the control port. The protocol is neither a public endpoint nor a stable cross-version format. Protect keys, prompts, packet captures and diagnostics. Terminate both processes at teardown. Inspect pd_route, pd_send and pd_received messages to confirm the actual path.
 
 ## Validation
 
@@ -166,7 +168,7 @@ The control handshake checks transport agreement before opening a prompt. A dist
 
 ### Recovery after a lane failure
 
-Lane proofs share a five-second deadline bounded by the transfer deadline. A wrong proof fails immediately. A stall during payload I/O can occupy the producer for up to 60 seconds even if the decoder falls back after 12 seconds without progress. An uninterruptible kernel call or final close can outlast the application timeout.
+Lane proofs share a five-second deadline bounded by the transfer deadline. A wrong proof fails immediately. The payload limit is 12 seconds, the same as the progress limit of the decoder. A payload that reaches this limit on the USB4 lanes fences them. An uninterruptible kernel call or final close can outlast the application timeout.
 
 The receiver checks every digest before it commits a snapshot. After that check the lanes are empty. A client that leaves during a transfer costs only its own request: the receiver refuses the commit in the signed final frame, both sides keep their lanes open, and the next request can use remote prefill. The producer logs `PD commit refused by the receiver`.
 
