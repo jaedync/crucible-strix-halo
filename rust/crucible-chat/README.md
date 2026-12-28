@@ -62,4 +62,4 @@ cargo test -p crucible-chat --test hy41 -- --include-ignored
 ## Limits for a caller
 
 - Recursive value helpers (`to_jinja`, `from_jinja`, `pyjson`, `whole_numbers`, `py_eq`) recurse once per nesting level. A `900`-level value uses more than `2 MB` of stack in debug builds. Run callers on a thread with at least `8 MB` of stack, or reject request JSON deeper than `64` levels first.
-- Token counts in `thinking.rs` use `i64`. `think_cap`, `skips_thinking`, and `answer_room` use `i128` intermediate math to prevent `i64` overflow.
+- Token counts in `thinking.rs` use `i64`. `answer_room` and `skips_thinking` use `i128` intermediate math, while `think_cap` calls `answer_room` and uses `saturating_sub` on `i64`.

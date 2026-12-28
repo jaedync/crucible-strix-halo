@@ -34,7 +34,7 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 
 - Write a failing test first, then write the fix.
 - Shrink-only ratchet tests enforce explicit baselines and fail on new violations or stale entries.
-- Current ratchets: `test_layering.py`, `test_no_copies.py`, `test_near_copies.py`, `test_switch_ratchet.py`, `test_dead_kernels.py`, `test_layer_loops.py`, `test_model_geometry.py`, `test_slop_ratchet.py`, and `test_maintainability_ratchet.py`.
+- Current ratchets: `test_layering.py`, `test_no_copies.py`, `test_near_copies.py`, `test_switch_ratchet.py`, `test_dead_kernels.py`, `test_layer_loops.py`, `test_format_seam.py`, `test_bench_isolation.py`, `test_model_geometry.py`, `test_slop_ratchet.py`, and `test_maintainability_ratchet.py`.
 - A test requires no GPU unless its name or directory states it.
 - Use synthetic content only.
 
