@@ -104,6 +104,83 @@ int main() {
     close(fds[0]);
     close(fds[1]);
   }
+  {
+    // JsonQuote (serve_line.h): valid UTF-8 passes intact; invalid/truncated/overlong/surrogate bytes become \ufffd.
+    auto is_valid_utf8 = [](std::string_view s) {
+      size_t i = 0;
+      while (i < s.size()) {
+        const auto b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) { ++i; continue; }
+        auto cont = [&](size_t off) {
+          return off < s.size() && (static_cast<unsigned char>(s[off]) & 0xC0) == 0x80;
+        };
+        if (b0 >= 0xC2 && b0 <= 0xDF && cont(i + 1)) { i += 2; continue; }
+        if (b0 == 0xE0 && i + 2 < s.size()) {
+          const auto b1 = static_cast<unsigned char>(s[i + 1]);
+          if (b1 >= 0xA0 && b1 <= 0xBF && cont(i + 2)) { i += 3; continue; }
+        } else if (((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF)) && cont(i + 1) && cont(i + 2)) {
+          i += 3; continue;
+        } else if (b0 == 0xED && i + 2 < s.size()) {
+          const auto b1 = static_cast<unsigned char>(s[i + 1]);
+          if (b1 >= 0x80 && b1 <= 0x9F && cont(i + 2)) { i += 3; continue; }
+        } else if (b0 == 0xF0 && i + 3 < s.size()) {
+          const auto b1 = static_cast<unsigned char>(s[i + 1]);
+          if (b1 >= 0x90 && b1 <= 0xBF && cont(i + 2) && cont(i + 3)) { i += 4; continue; }
+        } else if (b0 >= 0xF1 && b0 <= 0xF3 && cont(i + 1) && cont(i + 2) && cont(i + 3)) {
+          i += 4; continue;
+        } else if (b0 == 0xF4 && i + 3 < s.size()) {
+          const auto b1 = static_cast<unsigned char>(s[i + 1]);
+          if (b1 >= 0x80 && b1 <= 0x8F && cont(i + 2) && cont(i + 3)) { i += 4; continue; }
+        }
+        return false;
+      }
+      return true;
+    };
+
+    using crucible::JsonQuote;
+    // Out-of-bounds pos guard in ValidUtf8SequenceLength.
+    assert(crucible::ValidUtf8SequenceLength("", 0) == 0);
+    assert(crucible::ValidUtf8SequenceLength("abc", 3) == 0);
+    assert(crucible::ValidUtf8SequenceLength("abc", 100) == 0);
+
+    // Basic ASCII and control characters.
+    assert(JsonQuote("a\n\"b\\c") == "\"a\\u000a\\\"b\\\\c\"");
+    assert(JsonQuote(std::string("\0\x1f", 2)) == "\"\\u0000\\u001f\"");
+
+    // Valid 2-, 3-, and 4-byte UTF-8 sequences (including boundary code points) stay intact.
+    const std::string valid_utf8 = "caf\xC3\xA9 \xC2\x80 \xDF\xBF \xE0\xA0\x80 \xE2\x82\xAC "
+                                   "\xED\x9F\xBF \xEE\x80\x80 \xEF\xBF\xBF \xF0\x90\x80\x80 "
+                                   "\xF0\x9F\x9A\x80 \xF4\x8F\xBF\xBF";
+    const std::string quoted_valid = JsonQuote(valid_utf8);
+    assert(quoted_valid == "\"" + valid_utf8 + "\"");
+    assert(is_valid_utf8(quoted_valid));
+
+    // Lone continuations, overlongs, surrogates, >U+10FFFF, and truncated sequences produce valid UTF-8 JSON.
+    assert(JsonQuote("\x80") == "\"\\ufffd\"");
+    assert(JsonQuote("\xBF") == "\"\\ufffd\"");
+    assert(JsonQuote("\xFF") == "\"\\ufffd\"");
+    assert(JsonQuote("\xC0\xAF") == "\"\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xC1\xBF") == "\"\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xC3") == "\"\\ufffd\"");
+    assert(JsonQuote("\xE2\x82") == "\"\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xE2\x82" "a") == "\"\\ufffd\\ufffda\"");
+    assert(JsonQuote("\xC3\xC3\xA9") == "\"\\ufffd\xC3\xA9\"");
+    assert(JsonQuote("\xE0\x80\xAF") == "\"\\ufffd\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xED\xA0\x80") == "\"\\ufffd\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xED\xBF\xBF") == "\"\\ufffd\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xF0\x80\x80\x80") == "\"\\ufffd\\ufffd\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xF4\x90\x80\x80") == "\"\\ufffd\\ufffd\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xF5\x80\x80\x80") == "\"\\ufffd\\ufffd\\ufffd\\ufffd\"");
+    assert(JsonQuote("\xF0\x9F\x9A") == "\"\\ufffd\\ufffd\\ufffd\"");
+
+    // Exhaustive single-byte check: every single byte produces strictly valid UTF-8 JSON.
+    for (int b = 0; b < 256; ++b) {
+      const std::string s(1, static_cast<char>(b));
+      const std::string q = JsonQuote(s);
+      assert(q.size() >= 2 && q.front() == '"' && q.back() == '"');
+      assert(is_valid_utf8(q));
+    }
+  }
   std::puts("serve_line_test: ok");
   return 0;
 }

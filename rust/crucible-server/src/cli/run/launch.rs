@@ -5,7 +5,7 @@ use crate::cli::defaults::{Field, PyDefaults};
 use crate::cli::ip::Ip;
 use crate::cli::memory_fit;
 use crate::cli::sd_notify::{Notifier, Watchdog, WatchdogOptions};
-use crate::cli::startup::{Call, Class, Flow, Startup, A, R};
+use crate::cli::startup::{Call, Class, Flow, Raised, Startup, A, R};
 use crucible_chat::Value;
 use std::sync::Arc;
 
@@ -30,7 +30,7 @@ impl Plan {
         let env_i64 = |name: &str| {
             env(name).and_then(|v| v.trim().parse::<i64>().ok()).map(Value::Int).unwrap_or(Value::Null)
         };
-        let kv_dtype = env("CRUCIBLE_KV_CACHE_DTYPE")
+        let kv_dtype = env("CRUCIBLE_QSA_KV_QUANT")
             .map(|v| v.trim().to_string())
             .filter(|v| {
                 !v.is_empty()
@@ -79,6 +79,7 @@ impl Plan {
             "vision_enabled" => vision_enabled,
             "capture_enabled" => capture_enabled,
             "api_key_required" => api_key_required,
+            "system_prompt_enabled" => self.system_prompt.is_some(),
             "dflash_enabled" => has_opt("--dflash"),
             "dflash_tree" => has_opt("--dflash-tree"),
             "lora_enabled" => has_opt("--lora"),
@@ -233,6 +234,9 @@ fn log_startup_banner<S: Startup>(
     if p.lenient_fields {
         m.say("Lenient request fields: on (an allow-list of fields is ignored; see docs/OPENAI_CLIENTS.md).");
     }
+    if p.system_prompt.is_some() {
+        m.say("System prompt file: on (prepended to the first system message of every chat request).");
+    }
     if api_gate_present {
         m.say(&format!(
             "API key required for every request but GET /health (key file {}).",
@@ -299,11 +303,21 @@ pub(super) fn serve<S: Startup>(
     held: &mut Held<S::Obj>,
 ) -> R<()> {
     let load_start = std::time::Instant::now();
+    if !p.systemd {
+        if let Some(banner) = crate::cli::banner::render_for_env(
+            m.s.stderr_is_tty(),
+            |k| m.s.env_os(k),
+            m.s.stderr_columns(),
+        ) {
+            m.s.write(crate::cli::startup::Stream::Stderr, &banner);
+        }
+    }
     let tokenizer = m.s.tokenizer(
         Call::new(vec![A::Path(p.checkpoint.clone())])
             .kw("content_special_tokens", A::str(&p.content_special_tokens))
             .kw("conversation_cache_mib", A::int(p.conversation_cache_mib))
-            .kw("paged_kv_pool", A::bool(p.paged_kv_pool)),
+            .kw("paged_kv_pool", A::bool(p.paged_kv_pool))
+            .kw("system_prompt", p.system_prompt.as_deref().map(A::str).unwrap_or_else(A::none)),
     )?;
     let backend = start_backend(m.s, p, held)?;
     if matches!(defaults.get("output_sampling_preset"), Field::Str(ref preset) if preset != "none")
@@ -330,7 +344,12 @@ pub(super) fn serve<S: Startup>(
     if p.systemd {
         notifier.send("READY=1\nSTATUS=ready");
     }
-    watchdog.start();
+    if let Err(err) = watchdog.start() {
+        if p.systemd {
+            notifier.send("STOPPING=1");
+        }
+        return Err(Raised::native("OSError", format!("cannot start watchdog thread: {err}")));
+    }
     m.s.serve_forever(&server)?;
     if watchdog.fatal_exit() {
         held.exit_code = EXIT_ENGINE_STOPPED;

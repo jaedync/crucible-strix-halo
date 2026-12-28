@@ -9,7 +9,10 @@ The tested GPU uses gfx1151, Linux, and ROCm 10.2+.
 The engine requires a HIP compiler with C++20 support and POSIX threads.
 Other GPU targets and ROCm versions are not qualified.
 
-CPU tests require Linux, GNU Make, a C++20 compiler, Rust 1.91+ (`cargo`), Python 3.12+, and development packages for `libjpeg-turbo`, `zlib`, and `libwebp`.
+CPU tests require Linux, GNU Make, a C++20 compiler, Rust 1.91+ (`cargo`), and Python 3.12+ (for `./crucible` and tests).
+Install development packages for `libjpeg-turbo`, `zlib`, and `libwebp`.
+Modular CMake plugin and GPU gate builds also require CMake 3.31.6+ (CMake 3.22 fails Ninja depfile parsing on `hipcc -MMD -MP`) and Ninja.
+`tools/build_nano_kld_corpora.py` uses `uv` with Python 3.13.
 Fetch Python and Cargo dependencies first; then CPU tests run offline with no ROCm or model weights.
 
 Prepare Python and Cargo dependencies:

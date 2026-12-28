@@ -1,7 +1,7 @@
 {
   "spec": "schedForkPd.qnt",
   "quint": "0.33.1",
-  "syncCommit": "5a01147",
+  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
   "invariants": [
     "slotOwnership",
     "noLostJob",
@@ -29,7 +29,8 @@
     "cancelReachesAll",
     "implicitGoesOn",
     "implicitKeepsPlace",
-    "implicitWaitIsShort"
+    "implicitWaitIsShort",
+    "grammarStaysOff"
   ],
   "covers": [
     {
@@ -86,7 +87,7 @@
     },
     {
       "path": "rust/crucible-server/src/sched/batch/events.rs",
-      "what": "publish_token, publish_paused, release"
+      "what": "publish, publish_token, publish_paused, publish_error, release, lease_ended"
     },
     {
       "path": "rust/crucible-server/src/sched/batch/stage.rs",
@@ -106,7 +107,8 @@
     },
     {
       "path": "rust/crucible-server/src/handler/requests.rs",
-      "what": "Tracked: track, start, add, settle, caller_gone"
+      "what": "Tracked: track, start, add, settle, caller_gone" },
+    { "path": "engine/serve/batch_session_publish.h", "what": "the order of the ends, the dead ends and the pauses of a step"
     }
   ],
   "checks": [
@@ -309,7 +311,8 @@
         "implicitGoesOn",
         "implicitKeepsPlace",
         "implicitWaitIsShort",
-        "continuationGoesOn"
+        "continuationGoesOn",
+        "grammarStaysOff"
       ],
       "expect": "pass"
     },
@@ -358,7 +361,8 @@
         "implicitGoesOn",
         "implicitKeepsPlace",
         "implicitWaitIsShort",
-        "continuationGoesOn"
+        "continuationGoesOn",
+        "grammarStaysOff"
       ],
       "expect": "pass"
     },
@@ -411,7 +415,8 @@
         "implicitGoesOn",
         "implicitKeepsPlace",
         "implicitWaitIsShort",
-        "continuationGoesOn"
+        "continuationGoesOn",
+        "grammarStaysOff"
       ],
       "expect": "pass"
     },
@@ -460,7 +465,8 @@
         "implicitGoesOn",
         "implicitKeepsPlace",
         "implicitWaitIsShort",
-        "continuationGoesOn"
+        "continuationGoesOn",
+        "grammarStaysOff"
       ],
       "expect": "pass"
     },
@@ -770,7 +776,8 @@
         "implicitGoesOn",
         "implicitKeepsPlace",
         "implicitWaitIsShort",
-        "continuationGoesOn"
+        "continuationGoesOn",
+        "grammarStaysOff"
       ],
       "expect": "pass"
     },
@@ -835,7 +842,8 @@
         "implicitGoesOn",
         "implicitKeepsPlace",
         "implicitWaitIsShort",
-        "continuationGoesOn"
+        "continuationGoesOn",
+        "grammarStaysOff"
       ],
       "expect": "pass"
     },
@@ -1628,6 +1636,49 @@
       "name": "implicit-pair",
       "why": "Three requests with implicit grammars on three slots and two pauses: one paused job waits for its grammar, and the other one must not pass it.",
       "replace": [
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicitpair\""
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "implicit-pair-full-queue",
+      "why": "The same requests. The resume after an end and a pause in one pass meets a full compile queue. The job loses its grammar and resumes in the next pass.",
+      "replace": [
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_FULL = 0",
+          "to": "pure val MAX_FULL = 1"
+        },
         {
           "from": "pure val CONFIG = \"pool\"",
           "to": "pure val CONFIG = \"implicitpair\""
@@ -2890,7 +2941,7 @@
     },
     {
       "name": "mutant-release-keeps-epoch",
-      "mirrors": "events.rs:678 release does not add 1 to completion_epoch",
+      "mirrors": "events.rs:697 release does not add 1 to completion_epoch",
       "replace": [
         {
           "from": "pure val CONFIG = \"pool\"",
@@ -3689,6 +3740,649 @@
         "violates": "implicitKeepsPlace"
       },
       "mirrors": "admit.rs admit_paused ignores each job in its backoff"
+    },
+    {
+      "name": "dead-end",
+      "why": "F9: two requests with an implicit grammar and one without a grammar. Each grammar can reach a dead end at any token, with one pause and one refusal of a compiling grammar.",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "dead-end-busy",
+      "why": "F9: the resume after a dead end meets a full pool, with one pause.",
+      "replace": [
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "dead-end-cancel",
+      "why": "F9: a client leaves before, during or after the dead end of its request.",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "dead-end-slow-client",
+      "why": "F9: the output timeout ends a request that paused at its dead end.",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 1"
+        },
+        {
+          "from": "pure val MAX_SLOW = 0",
+          "to": "pure val MAX_SLOW = 1"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "dead-end-pair",
+      "why": "F9: two dead ends and a pause of the pool can come in one pass.",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicitpair\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "dead-end-answer",
+      "why": "F9: a group with a think cap and its answer. A dead end can come before the first token of the leader, in a sibling or in the answer.",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"softanswer\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 3"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "dead-end-answer-timeout",
+      "why": "F9: the same requests. The answer can come later than the output timeout.",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"softanswer\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "dead-end-explicit",
+      "why": "A dead end of a grammar that the client asked for ends the turn one time, with one pause and a client that leaves.",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"resume\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "defect-dead-end",
+      "why": "F9: a dead end of an implicit grammar ends the turn with status 503, as before commit 8fbe702.",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 1"
+        },
+        {
+          "from": "pure val FIX_DEAD_END = 1",
+          "to": "pure val FIX_DEAD_END = 0"
+        }
+      ],
+      "expect": {
+        "violates": "implicitGoesOn"
+      }
+    },
+    {
+      "name": "mutant-dead-end-waits-for-a-peer",
+      "mirrors": "events.rs:671 publish gives 1 to publish_paused, so the end of the lease itself does not count",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 1"
+        },
+        {
+          "from": "epoch: x.epoch, at: x.now, ended: false }\n      val z",
+          "to": "epoch: x.epoch + 1, at: x.now, ended: false }\n      val z"
+        }
+      ],
+      "expect": {
+        "violates": "resumesInTime"
+      }
+    },
+    {
+      "name": "mutant-dead-end-keeps-epoch",
+      "mirrors": "events.rs:672 publish does not call lease_ended after a dead end",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 1"
+        },
+        {
+          "from": "{ ...z, blocked: false, epoch: z.epoch + 1 }.ghostEnded()                ",
+          "to": "{ ...z, blocked: true }.ghostEnded()                "
+        }
+      ],
+      "expect": {
+        "violates": "resumesInTime"
+      }
+    },
+    {
+      "name": "mutant-dead-end-releases-the-job",
+      "mirrors": "events.rs:668 publish releases each lease that ended, also the one that goes on",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 1"
+        },
+        {
+          "from": ".insertPaused(p)\n      { ...z, blocked: false",
+          "to": ".forget(e.job)\n      { ...z, blocked: false"
+        }
+      ],
+      "expect": {
+        "violates": "oneEnd"
+      }
+    },
+    {
+      "name": "mutant-dead-end-reads-the-leader",
+      "mirrors": "events.rs:659 publish asks has_implicit_constraint, which is false after a dead end of the leader",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"softanswer\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 2"
+        },
+        {
+          "from": "attr(e.job).soft and not(x.jobs.get(e.job).bare)) {",
+          "to": "attr(e.job).soft and not(x.dropped(e.job))) {"
+        }
+      ],
+      "expect": {
+        "violates": "implicitGoesOn"
+      }
+    },
+    {
+      "name": "mutant-dead-end-keeps-the-grammar",
+      "mirrors": "admit.rs:421 admit_paused sends the grammar again",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 1"
+        },
+        {
+          "from": "x.forkChildren(j), gram: x.hasGrammar(j) }\n        val y",
+          "to": "x.forkChildren(j), gram: attr(j).constr }\n        val y"
+        }
+      ],
+      "expect": {
+        "violates": "grammarStaysOff"
+      }
+    },
+    {
+      "name": "mutant-dead-end-loses-tokens",
+      "mirrors": "events.rs:535 publish_paused keeps no generated tokens after a dead end",
+      "replace": [
+        {
+          "from": "pure val MAX_BUSY = 1",
+          "to": "pure val MAX_BUSY = 0"
+        },
+        {
+          "from": "pure val MAX_PEND = 1",
+          "to": "pure val MAX_PEND = 0"
+        },
+        {
+          "from": "pure val MAX_PAUSES = 1",
+          "to": "pure val MAX_PAUSES = 0"
+        },
+        {
+          "from": "pure val MAX_CANCELS = 1",
+          "to": "pure val MAX_CANCELS = 0"
+        },
+        {
+          "from": "pure val MAX_TICKS = 1",
+          "to": "pure val MAX_TICKS = 0"
+        },
+        {
+          "from": "pure val MAX_READS = 1",
+          "to": "pure val MAX_READS = 0"
+        },
+        {
+          "from": "pure val MAX_CLEARS = 1",
+          "to": "pure val MAX_CLEARS = 0"
+        },
+        {
+          "from": "pure val CONFIG = \"pool\"",
+          "to": "pure val CONFIG = \"implicit\""
+        },
+        {
+          "from": "pure val MAX_DEAD = 0",
+          "to": "pure val MAX_DEAD = 1"
+        },
+        {
+          "from": "gen: e.already + e.count, orig: x.shownId(i)",
+          "to": "gen: e.already, orig: x.shownId(i)"
+        }
+      ],
+      "expect": {
+        "violates": "noLostToken"
+      }
     },
     {
       "name": "survivor-fork-fresh",

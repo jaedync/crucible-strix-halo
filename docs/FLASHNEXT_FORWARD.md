@@ -125,7 +125,7 @@ The 5-bit PLE `.trellis` uses a **row codec**, not an EXL3 linear matrix.
 Each row stores 51 int16 words: one fp16 scale plus 800 packed bits.
 Dequantization returns fp16 `codebook_value*row_scale + head_bias[h,d]` with `[16,160]` fp16 head bias.
 TensorFold converts looked-up values to bf16.
-Keep this table out of the linear-weight streamer. [E/modules/ngram_embedding.py:16-23,188-206; T/families/qwen4_exp/cuda/exl3_pack.py:110-156; TensorFold:tests/cuda/test_qwen4_exp_exl3.py:60-79; Q:54129-55185]
+Keep this table out of the linear-weight streamer. [E/modules/ngram_embedding.py:16-23,188-206; T/families/qwen4_exp/cuda/exl3_pack.py:110-156; upstream TensorFold repo `17c73e18`: `test_qwen4_exp_exl3.py:60-79`; Q:54129-55185]
 
 #### PLE forward
 

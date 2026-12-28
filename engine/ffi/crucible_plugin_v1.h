@@ -1,5 +1,7 @@
 /* Crucible engine plugin ABI v1: one exported symbol per per-family shared library
- * (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_inkling2.so, libcrucible_glm5next.so, libcrucible_fake.so).
+ * (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so, libcrucible_inkling2.so,
+ * libcrucible_deepseekv41.so, libcrucible_nemochonk.so, libcrucible_muse_glimmer.so, libcrucible_hy4flash.so, and
+ * libcrucible_fake.so for tests).
  *
  * Rules:
  * - Every plugin library compiles with -fvisibility=hidden and a linker version script that exports ONLY

@@ -87,6 +87,25 @@ int Engine::ChoosePrefillRows(int requested) {
   return 0;
 }
 
+// True when LaunchAblateWriteFp16 can do every write-back of the loaded sidecar: rank 1 on y (abl_attn and abl_mlp). The
+// extended sites (abl_attn_in, abl_routed, abl_shexp) and rank 2 write fp32 streams only.
+bool Engine::AblateFp16Sites() const {
+  return abl_y_ && crucible::AblateSitesRank1(abl_attn_in_.data(), abl_moe_ext_.data(), abl_attn_rank_.data(),
+                                              abl_mlp_rank_.data());
+}
+
+bool Engine::CanUseFp16PrefillH(int R, bool pass_ablated) const {
+  return pf_h_fp16_ &&
+         crucible::PrefillFp16ResidualAllowed(abl_y_ != nullptr, abl_request_, pass_ablated, abl_fp16_) &&
+         R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
+}
+
+// The write-back of AblateWrite on the fp16 stream. CanUseFp16PrefillH admits no rank-2 site and no mixed pass.
+void Engine::AblateWriteFp16(const float* ab, int rank, float* H, int ldh, int R) {
+  if (rank != 1 || abl_now_.stock) std::abort();
+  LaunchAblateWriteFp16(R, abl_y_, ab, post_, reinterpret_cast<uint16_t*>(H), ldh);
+}
+
 void Engine::InitPrefill() {
   // The persistent scan needs full-row q/k/v/ut/y and g/beta for one core part.
   const size_t core=(size_t)(std::min(prefill_rows_,kPrefillCoreRows)+63)/64*64;
@@ -173,6 +192,7 @@ void Engine::InitPrefill() {
                  && false
 #endif
         ;
+    abl_fp16_ = pf_h_fp16_ && NumericsDefaultOn("CRUCIBLE_ABLATE_FP16") && AblateFp16Sites();
     if (pf_h_fp16_) std::fprintf(stderr, "prefill residual stream: fp16 pf_H_ (stride %d)\n", pf_hstride_);
   }
   pf_x_=Scratch<__half>((size_t)pf_room_rows_*kHidden);
@@ -239,7 +259,7 @@ const Engine::PrefillPlans& Engine::PrefillPlansFor(int R, bool h_fp16) {
                   pf_wcopy_,pf_wcopy_cap_);
     const Lin& out=w.attn ? w.qsa.o : w.gdn.out;
     // An ablated output projection stores y; AblateWrite does the write-back. Request mode keeps FP16 stock plans
-    // separate from FP32 ablated plans; only FP32 plans ever run ablated passes.
+    // separate from FP32 ablated plans. Process-wide mode has no stock plan, and its FP16 plan runs ablated passes too.
     const LinJob ablated=Job(out,nullptr,0,abl_y_,kHidden,kEpiStore,nullptr,R);
     const bool split=abl_attn_[l] && abl_request_ && !h_fp16;
     const int out_epi=h_fp16 ? kEpiResidualFp16 : kEpiResidual;
@@ -538,7 +558,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     if (abl_attn) LoopLoraAddF16(P.output.jobs[0].xh, out_in, abl_y_, kHidden, loop_pass_, li, out_t, R);
     else LoopLoraAddF16Residual(P.output.jobs[0].xh, out_in, PrefillH(R), PrefillHStride(R), loop_pass_, li, out_t, R);
   }
-  if (abl_attn) AblateWriteAttn(li,abl_attn,P.output.jobs[0].xh,PrefillH(R),PrefillHStride(R),R);
+  if (abl_attn) AblateWriteAttn(li,abl_attn,P.output.jobs[0].xh,PrefillH(R),PrefillHStride(R),R,h_fp16);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   PrefillMoeHalf(li, L, P, R, first, half_x);
 }
@@ -725,7 +745,7 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
 #ifdef QWEN4_ABLATE_EXT_WRITE
     if (AblMoeExt(li)) LaunchPrefillMoeSharedY(half_pd,a,abl_ys_,R);
 #endif
-    AblateWriteMoe(li,ab,abl_ys_,kHidden,H,ldh,R);
+    AblateWriteMoe(li,ab,abl_ys_,kHidden,H,ldh,R,h_fp16);
   } else {
 #ifdef MODULAR_BUILD
     LaunchPrefillMoeCombineModular(half_pd,false,R,a,wts_,post_,H,ldh,h_fp16);
@@ -1097,7 +1117,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   } else
 #endif
   (abl_attn && abl_request_ ? P.output_abl : P.output).Run(false, true, lin, direct);
-  if (abl_attn) AblateWriteAttn(li, abl_attn, P.output.jobs[0].xh, PrefillH(R), PrefillHStride(R), R);
+  if (abl_attn) AblateWriteAttn(li, abl_attn, P.output.jobs[0].xh, PrefillH(R), PrefillHStride(R), R, h_fp16);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   PrefillMoeHalf(li, L, P, R, 0, half_x);
 }

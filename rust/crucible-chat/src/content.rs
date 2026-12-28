@@ -2,7 +2,12 @@
 //! text. Each such string in client content becomes a private-use sentinel before the template renders; the
 //! rendered text is split at the special-token strings that remain (the template wrote them, so they keep their
 //! IDs), and each piece between them gets the original strings back and is encoded with no added-token matching.
+//! A template can also write client content next to other content or next to its own text. A client string that ends
+//! with the start of a special-token string, or starts with the end of one, therefore gets a sentinel for the
+//! character at that edge. This goes further than the original, which escapes whole strings only. The template sees
+//! the sentinel in place of the character, so a replace filter does not change it and a sorted key comes last.
 //! Offsets here are byte offsets (the original uses character offsets); they stay inside this module.
+use crate::pystr;
 use crate::tokenizer::HfPair;
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
@@ -10,6 +15,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tokenizers::Tokenizer;
 
@@ -23,7 +29,7 @@ const SENTINEL_LAST: u32 = 0x10_FFFD;
 
 /// {(offset, special-token string)} of the generated added tokens of a returned text (a frozenset in Python).
 pub type Kept = BTreeSet<(usize, String)>;
-/// {sentinel: special-token string}: the table that gives a rendered text its strings back.
+/// {sentinel: special-token string or edge character}: the table that gives a rendered text its strings back.
 pub type Restore = BTreeMap<char, String>;
 /// escape's result: the messages and the tools with sentinels, and the restore table.
 pub type Escaped = (Vec<Value>, Vec<Value>, Restore);
@@ -42,8 +48,69 @@ pub struct ContentEncoder {
     ids: IndexMap<String, u32>,
     names: HashMap<u32, String>,
     pattern: Option<Regex>,
+    edges: Edges,
     stop_ids: HashSet<u32>,
     generated: Mutex<IndexMap<[u8; 32], (usize, Kept)>>,
+}
+
+/// The ways to cut a special-token string in two: the heads end a text, and the tails start one.
+#[derive(Default)]
+struct Edges {
+    heads: HashSet<String>,
+    tails: HashSet<String>,
+    /// The first characters of the heads and the last characters of the tails: a cheap test before a set lookup.
+    head_starts: BTreeSet<char>,
+    tail_ends: BTreeSet<char>,
+    /// The characters of the longest head or tail.
+    width: usize,
+}
+
+impl Edges {
+    fn new<'a>(names: impl Iterator<Item = &'a String>) -> Edges {
+        let mut edges = Edges::default();
+        for name in names {
+            for (cut, _) in name.char_indices().skip(1) {
+                let (head, tail) = name.split_at(cut);
+                edges.head_starts.extend(head.chars().next());
+                edges.tail_ends.extend(tail.chars().next_back());
+                edges.heads.insert(head.to_string());
+                edges.tails.insert(tail.to_string());
+            }
+            edges.width = edges.width.max(name.chars().count().saturating_sub(1));
+        }
+        edges
+    }
+
+    fn starts_with_tail(&self, text: &str) -> bool {
+        text.char_indices()
+            .take(self.width)
+            .any(|(at, c)| self.tail_ends.contains(&c) && self.tails.contains(&text[..at + c.len_utf8()]))
+    }
+
+    fn ends_with_head(&self, text: &str) -> bool {
+        text.char_indices()
+            .rev()
+            .take(self.width)
+            .any(|(at, c)| self.head_starts.contains(&c) && self.heads.contains(&text[at..]))
+    }
+
+    /// The byte ranges of the characters that a special-token string across the start or the end of text must use.
+    /// A template can trim the text first, so the trimmed text counts too.
+    fn of(&self, text: &str) -> BTreeSet<(usize, usize)> {
+        let mut found = BTreeSet::new();
+        for part in [text, pystr::lstrip(text)] {
+            if let Some(first) = part.chars().next().filter(|_| self.starts_with_tail(part)) {
+                let at = text.len() - part.len();
+                found.insert((at, at + first.len_utf8()));
+            }
+        }
+        for part in [text, pystr::rstrip(text)] {
+            if let Some(last) = part.chars().next_back().filter(|_| self.ends_with_head(part)) {
+                found.insert((part.len() - last.len_utf8(), part.len()));
+            }
+        }
+        found
+    }
 }
 
 fn is_high(c: char) -> bool {
@@ -86,6 +153,7 @@ impl ContentEncoder {
             generated_limit: GENERATED_LIMIT,
             max_copies: MAX_COPIES,
             pair,
+            edges: Edges::new(ids.keys()),
             ids,
             names,
             pattern,
@@ -122,10 +190,27 @@ impl ContentEncoder {
         }
     }
 
-    /// {special-token string: sentinel} for the strings that the texts hold; empty when they hold none.
+    /// The byte ranges of text that get a sentinel, in order: each special-token string outside kept, and each edge
+    /// character outside the special-token strings.
+    fn marks(&self, text: &str, kept: &Kept) -> Vec<Range<usize>> {
+        let Some(pattern) = &self.pattern else { return Vec::new() };
+        let mut marks: Vec<Range<usize>> = pattern.find_iter(text).map(|m| m.range()).collect();
+        let mut edges = self.edges.of(text);
+        edges.retain(|(at, _)| !marks.iter().any(|mark| mark.contains(at)));
+        if !kept.is_empty() {
+            marks.retain(|mark| !kept.contains(&(mark.start, text[mark.clone()].to_string())));
+        }
+        if !edges.is_empty() {
+            marks.extend(edges.into_iter().map(|(start, end)| start..end));
+            marks.sort_unstable_by_key(|mark| mark.start);
+        }
+        marks
+    }
+
+    /// {special-token string or edge character: sentinel} for those that the texts hold; empty when they hold none.
     pub fn sentinels(&self, texts: &[&str]) -> Result<BTreeMap<String, char>> {
-        let Some(pattern) = &self.pattern else { return Ok(BTreeMap::new()) };
-        let found: BTreeSet<&str> = texts.iter().flat_map(|t| pattern.find_iter(t).map(|m| m.as_str())).collect();
+        let found: BTreeSet<&str> =
+            texts.iter().flat_map(|t| self.marks(t, &Kept::new()).into_iter().map(|mark| &t[mark])).collect();
         if found.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -145,7 +230,8 @@ impl ContentEncoder {
         Ok(found.into_iter().map(str::to_string).zip(free).collect())
     }
 
-    /// escape: (messages, tools) with each special-token string replaced by a sentinel, and {sentinel: string}.
+    /// escape: (messages, tools) with each special-token string and edge character replaced by a sentinel, and
+    /// {sentinel: string}. The lists keep their lengths, so a message part keeps its index.
     /// In an assistant message, the generated tokens of a remembered returned text stay.
     pub fn escape(&self, messages: &[Value], tools: &[Value]) -> Result<Escaped> {
         let mut texts = Vec::new();
@@ -178,17 +264,15 @@ impl ContentEncoder {
     }
 
     fn replace_text(&self, text: &str, table: &BTreeMap<String, char>, kept: &Kept) -> String {
-        let Some(pattern) = self.pattern.as_ref().filter(|p| p.is_match(text)) else { return text.to_string() };
-        pattern
-            .replace_all(text, |caps: &regex::Captures| {
-                let m = caps.get(0).expect("the match");
-                if kept.contains(&(m.start(), m.as_str().to_string())) {
-                    m.as_str().to_string()
-                } else {
-                    table[m.as_str()].to_string()
-                }
-            })
-            .into_owned()
+        let mut out = String::with_capacity(text.len());
+        let mut pos = 0;
+        for mark in self.marks(text, kept) {
+            out.push_str(&text[pos..mark.start]);
+            out.push(table[&text[mark.clone()]]);
+            pos = mark.end;
+        }
+        out.push_str(&text[pos..]);
+        out
     }
 
     fn replace(&self, value: &Value, table: &BTreeMap<String, char>) -> Value {
@@ -322,6 +406,10 @@ impl ContentEncoder {
             }
         }
         pieces.push(text[pos..].to_string());
+        // A piece with no sentinel holds no control string: both tokenizers give it the same IDs, so requests with and
+        // without a restore table share its cache entry.
+        let restored: Vec<bool> =
+            pieces.iter().map(|p| p.chars().any(|c| is_high(c) && restore.contains_key(&c))).collect();
         if !restore.is_empty() {
             pieces = pieces
                 .into_iter()
@@ -341,7 +429,7 @@ impl ContentEncoder {
         // Look up restored text, never the sentinels: the same sentinel can mean a different control
         // string on another request. Keep the original parallel batch for misses.
         let hits: Vec<_> =
-            cache.map(|c| pieces.iter().map(|p| c.lookup(p, restore.is_empty())).collect()).unwrap_or_default();
+            cache.map(|c| pieces.iter().zip(&restored).map(|(p, r)| c.lookup(p, !r)).collect()).unwrap_or_default();
         let hit = |index: usize| hits.get(index).and_then(Option::as_deref);
         let missing: Vec<_> = pieces
             .iter()
@@ -359,7 +447,7 @@ impl ContentEncoder {
                 let encoding = encoded.next().expect("one encoding per miss");
                 let part = encoding.get_ids();
                 if let Some(cache) = cache {
-                    cache.remember(piece, restore.is_empty(), part);
+                    cache.remember(piece, !restored[index], part);
                 }
                 ids.extend_from_slice(part);
             }

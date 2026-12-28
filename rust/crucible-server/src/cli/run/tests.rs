@@ -444,7 +444,12 @@ impl super::super::sd_notify::WatchTarget for SpyWatch {
 
 struct SpyStartup {
     argv: Vec<String>,
+    stdout: String,
     stderr: String,
+    stderr_only: String,
+    stderr_is_tty: bool,
+    stderr_columns: Option<usize>,
+    stderr_at_tokenizer: Option<String>,
     engine_options: Vec<String>,
     updates_disabled: Option<bool>,
     answer_room: Option<i64>,
@@ -457,6 +462,7 @@ struct SpyStartup {
     backend_log_prefix_cache: Option<bool>,
     backend_paged_kv_pool: Option<bool>,
     tokenizer_reuses_pieces: Option<bool>,
+    tokenizer_system_prompt: Option<String>,
     backend_session_replay: Option<bool>,
     vision_family: Option<String>,
     vision_max_pixels: Option<i64>,
@@ -466,6 +472,7 @@ struct SpyStartup {
     host_memory: Option<super::super::uma_fit::HostMemory>,
     home: Option<String>,
     env_extra: std::collections::HashMap<String, String>,
+    identity_flags: Option<Value>,
     serve_error: Option<crate::cli::startup::Raised>,
     closed_objs: Vec<&'static str>,
 }
@@ -474,7 +481,12 @@ impl SpyStartup {
     fn new(argv: Vec<String>) -> Self {
         Self {
             argv,
+            stdout: String::new(),
             stderr: String::new(),
+            stderr_only: String::new(),
+            stderr_is_tty: false,
+            stderr_columns: None,
+            stderr_at_tokenizer: None,
             engine_options: Vec::new(),
             updates_disabled: None,
             answer_room: None,
@@ -487,6 +499,7 @@ impl SpyStartup {
             backend_log_prefix_cache: None,
             backend_paged_kv_pool: None,
             tokenizer_reuses_pieces: None,
+            tokenizer_system_prompt: None,
             backend_session_replay: None,
             vision_family: None,
             vision_max_pixels: None,
@@ -496,6 +509,7 @@ impl SpyStartup {
             host_memory: None,
             home: None,
             env_extra: std::collections::HashMap::new(),
+            identity_flags: None,
             serve_error: None,
             closed_objs: Vec::new(),
         }
@@ -532,9 +546,17 @@ impl Startup for SpyStartup {
         }
         if name == "HOME" { self.home.clone() } else { None }
     }
-    fn env_pop(&mut self, _name: &str) -> Option<String> { None }
-    fn env_set(&mut self, _name: &str, _value: &str) {}
-    fn write(&mut self, _stream: Stream, text: &str) { self.stderr.push_str(text); }
+    fn env_pop(&mut self, name: &str) -> Option<String> { self.env_extra.remove(name) }
+    fn env_set(&mut self, name: &str, value: &str) { self.env_extra.insert(name.into(), value.into()); }
+    fn write(&mut self, stream: Stream, text: &str) {
+        match stream {
+            Stream::Stdout => self.stdout.push_str(text),
+            Stream::Stderr => self.stderr_only.push_str(text),
+        }
+        self.stderr.push_str(text);
+    }
+    fn stderr_is_tty(&self) -> bool { self.stderr_is_tty }
+    fn stderr_columns(&self) -> Option<usize> { self.stderr_columns }
     fn log(&self) -> super::super::sd_notify::LogFn { Arc::new(|_| {}) }
     fn host_memory(&self) -> Option<super::super::uma_fit::HostMemory> { self.host_memory.clone() }
     fn container_markers(&mut self) -> Vec<String> { vec![] }
@@ -547,7 +569,11 @@ impl Startup for SpyStartup {
     fn draft_capture(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("cap") }
     fn capture_mode(&mut self, _capture: &Self::Obj) -> R<String> { Ok("counts".into()) }
     fn tokenizer(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+        self.stderr_at_tokenizer = Some(self.stderr_only.clone());
         self.tokenizer_reuses_pieces = Some(super::super::native_tokenizer::pieces::reuse_in(&call));
+        if let Some(A::V(Value::Str(text))) = call.get("system_prompt") {
+            self.tokenizer_system_prompt = Some(text.clone());
+        }
         Ok("tok")
     }
     fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
@@ -607,6 +633,10 @@ impl Startup for SpyStartup {
             self.service_extend_tool_tails = Some(*v);
         }
         Ok("service")
+    }
+    fn set_identity(&mut self, _service: &Self::Obj, _checkpoint: &str, _load_seconds: f64, flags: Value) -> R<()> {
+        self.identity_flags = Some(flags);
+        Ok(())
     }
     fn handler_for(&mut self, _service: &Self::Obj) -> R<Self::Obj> { Ok("handler") }
     fn bind_server(&mut self, _host: Ip, _port: i64, _handler: &Self::Obj) -> R<Self::Obj> { Ok("server") }
@@ -691,6 +721,20 @@ fn tool_loop_guard_defaults_and_exact_bypass() {
     assert_eq!(guard(&["--thinking-loop-guard", "off"], &[]), Some(true));
     assert_eq!(guard(&[], &exact), Some(false));
     assert_eq!(guard(&["--tool-loop-guard", "on"], &exact), Some(false));
+}
+
+#[test]
+fn identity_reports_the_kv_cache_dtype_that_the_engine_reads() {
+    let reported = |args: &[&str], env: &[(&str, &str)]| {
+        let flags = startup_options(args, env).identity_flags.expect("the start gives the identity flags");
+        flags.get("crucible_kv_cache_dtype").and_then(Value::as_str).map(str::to_string)
+    };
+    assert_eq!(reported(&[], &[]), None);
+    for dtype in ["fp16", "q8", "q8-q4_1"] {
+        assert_eq!(reported(&["--kv-cache-dtype", dtype], &[]).as_deref(), Some(dtype));
+        assert_eq!(reported(&[], &[("CRUCIBLE_QSA_KV_QUANT", dtype)]).as_deref(), Some(dtype));
+    }
+    assert_eq!(reported(&["--kv-cache-dtype", "q8"], &[("CRUCIBLE_QSA_KV_QUANT", "fp16")]).as_deref(), Some("q8"));
 }
 
 #[test]
@@ -2123,6 +2167,96 @@ fn admission_reserve_mib_forwards_only_to_supporting_backends() {
 }
 
 #[test]
+fn system_prompt_file_loads_trims_expands_user_and_reaches_the_tokenizer() {
+    let dir = Scratch::new("system-prompt-cli");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    std::fs::write(dir.0.join("prompt.txt"), "  \n\tRULE ONE\n  ").unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--no-update-check".into(),
+        "--no-vision".into(),
+        "--system-prompt-file".into(),
+        "~/prompt.txt".into(),
+    ])
+    .with_home(dir.0.to_string_lossy().into_owned());
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt.as_deref(), Some("RULE ONE"));
+    assert!(spy.stderr.contains("System prompt file: on"), "stderr={}", spy.stderr);
+
+    // A regular file of the maximum size is accepted; defaults leave the tokenizer argument empty.
+    let max_file = dir.0.join("max.txt");
+    std::fs::write(&max_file, vec![b'a'; SYSTEM_PROMPT_FILE_MAX as usize]).unwrap();
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--no-update-check".into(),
+        "--no-vision".into(),
+        "--system-prompt-file".into(),
+        max_file.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt.as_deref().map(str::len), Some(SYSTEM_PROMPT_FILE_MAX as usize));
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt,
+        "--no-update-check".into(),
+        "--no-vision".into(),
+    ]);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert_eq!(spy.tokenizer_system_prompt, None);
+    assert!(!spy.stderr.contains("System prompt file: on"), "stderr={}", spy.stderr);
+}
+
+#[test]
+fn system_prompt_file_rejects_bad_files_before_start() {
+    let dir = Scratch::new("system-prompt-bad");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let run = |path: &str| {
+        let mut spy = SpyStartup::new(vec![
+            "crucible".into(),
+            ckpt.clone(),
+            "--no-update-check".into(),
+            "--no-vision".into(),
+            "--system-prompt-file".into(),
+            path.into(),
+        ]);
+        let flow = main(&mut spy);
+        (flow, spy.stderr)
+    };
+    let empty = dir.0.join("empty.txt");
+    std::fs::write(&empty, b"").unwrap();
+    let blank = dir.0.join("blank.txt");
+    std::fs::write(&blank, " \t\n ").unwrap();
+    let big = dir.0.join("big.txt");
+    std::fs::write(&big, vec![b'a'; SYSTEM_PROMPT_FILE_MAX as usize + 1]).unwrap();
+    let bad_utf8 = dir.0.join("bad.txt");
+    std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+    let valid = dir.0.join("valid.txt");
+    std::fs::write(&valid, b"RULE").unwrap();
+    let link = dir.0.join("link.txt");
+    std::os::unix::fs::symlink(&valid, &link).unwrap();
+    for (name, path) in [
+        ("missing", dir.0.join("missing.txt")),
+        ("directory", dir.0.clone()),
+        ("empty", empty),
+        ("whitespace", blank),
+        ("oversized", big),
+        ("non-utf8", bad_utf8),
+        ("non-regular", PathBuf::from("/dev/null")),
+        ("symlink", link),
+    ] {
+        let path = path.to_string_lossy().into_owned();
+        let (flow, stderr) = run(&path);
+        assert_eq!(flow, Flow::Exit(2), "{name}: {stderr}");
+        assert!(stderr.contains("--system-prompt-file"), "{name}: {stderr}");
+    }
+}
+
+#[test]
 fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
     let plan = Plan {
         serial: false,
@@ -2189,12 +2323,13 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
         api_key_file: Some("/secret/api_key.txt".into()),
         open_in_container: false,
         no_update_check: true,
+        system_prompt: Some("RULE".into()),
     };
     let env = |k: &str| match k {
         "CRUCIBLE_EXACT" => Some("1".into()),
         "CRUCIBLE_MOE_TOP_K" => Some("12".into()),
         "CRUCIBLE_MOE_ALPHA_NORM" => Some("1".into()),
-        "CRUCIBLE_KV_CACHE_DTYPE" => Some("bf16".into()),
+        "CRUCIBLE_QSA_KV_QUANT" => Some("q8-q4_1".into()),
         "CRUCIBLE_PLE_HOST" => Some("1".into()),
         "CRUCIBLE_ABLATE" => Some("/secret/ablate.bin".into()),
         "CRUCIBLE_NEMO_TRUNK" => Some("/secret/trunk/dir".into()),
@@ -2212,9 +2347,11 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
         "pd.json",
         "adapter.safetensors",
         "dflash/model",
+        "RULE",
     ] {
         assert!(!serialized.contains(forbidden), "leaked {forbidden} in {serialized}");
     }
+    assert!(matches!(flags.get("system_prompt_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("dflash_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("dflash_tree"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("lora_enabled"), Some(Value::Bool(true))));
@@ -2224,7 +2361,7 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
     assert!(matches!(flags.get("crucible_exact"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("tool_loop_guard"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_moe_top_k"), Some(Value::Int(12))));
-    assert!(matches!(flags.get("crucible_kv_cache_dtype"), Some(Value::Str(s)) if s == "bf16"));
+    assert!(matches!(flags.get("crucible_kv_cache_dtype"), Some(Value::Str(s)) if s == "q8-q4_1"));
     assert!(matches!(flags.get("crucible_ablate_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_nemo_trunk_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_pd_config_enabled"), Some(Value::Bool(true))));
@@ -2495,4 +2632,93 @@ fn uma_cli_01_serve_forever_panic_exits_nonzero_and_closes_backend() {
     assert_eq!(main(&mut spy), Flow::Return(1), "stderr={}", spy.stderr);
     assert!(spy.stderr.contains("the HTTP listener thread panicked"), "stderr={}", spy.stderr);
     assert!(spy.closed_objs.contains(&"backend"), "backend must close on listener panic: {:?}", spy.closed_objs);
+}
+
+#[test]
+fn serve_emits_5d_banner_to_stderr_before_engine_launch_on_tty() {
+    let dir = Scratch::new("banner-tty");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+    ]);
+    spy.stderr_is_tty = true;
+    spy.stderr_columns = Some(100);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert!(spy.stdout.is_empty(), "banner must never pollute stdout: {:?}", spy.stdout);
+    let before_tok = spy.stderr_at_tokenizer.as_deref().expect("tokenizer must run");
+    assert!(before_tok.contains(crate::cli::banner::TERMINAL_ANS), "banner must precede engine load");
+
+    // Non-TTY never prints the banner.
+    let mut piped = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into(),
+    ]);
+    assert_eq!(main(&mut piped), Flow::Return(0), "stderr={}", piped.stderr);
+    assert!(piped.stdout.is_empty());
+    assert!(!piped.stderr_only.contains("C R U C I B L E"));
+}
+
+#[test]
+fn serve_banner_respects_no_color_term_dumb_narrow_width_and_no_banner_env() {
+    let dir = Scratch::new("banner-env");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let argv = vec!["crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into()];
+
+    let mut nc = SpyStartup::new(argv.clone()).with_env("NO_COLOR", "1");
+    nc.stderr_is_tty = true;
+    nc.stderr_columns = Some(100);
+    assert_eq!(main(&mut nc), Flow::Return(0));
+    assert!(nc.stdout.is_empty());
+    assert!(nc.stderr_only.contains(crate::cli::banner::TERMINAL_TXT));
+    assert!(!nc.stderr_only.contains('\x1b'));
+
+    let mut dumb = SpyStartup::new(argv.clone()).with_env("TERM", "dumb");
+    dumb.stderr_is_tty = true;
+    dumb.stderr_columns = Some(100);
+    assert_eq!(main(&mut dumb), Flow::Return(0));
+    assert!(dumb.stderr_only.contains(crate::cli::banner::TERMINAL_TXT));
+    assert!(!dumb.stderr_only.contains('\x1b'));
+
+    let mut narrow = SpyStartup::new(argv.clone()).with_env("COLUMNS", "60");
+    narrow.stderr_is_tty = true;
+    narrow.stderr_columns = Some(120);
+    assert_eq!(main(&mut narrow), Flow::Return(0));
+    assert!(narrow.stderr_only.contains(crate::cli::banner::MARK_TXT));
+    assert!(!narrow.stderr_only.contains(crate::cli::banner::TERMINAL_ANS));
+
+    let mut suppressed = SpyStartup::new(argv).with_env(crate::cli::banner::NO_BANNER_ENV, "1");
+    suppressed.stderr_is_tty = true;
+    suppressed.stderr_columns = Some(100);
+    assert_eq!(main(&mut suppressed), Flow::Return(0));
+    assert!(!suppressed.stderr_only.contains("C R U C I B L E"));
+}
+
+#[test]
+fn serve_never_emits_banner_on_help_version_or_systemd() {
+    let dir = Scratch::new("banner-skip");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+
+    for flag in ["--help", "--version"] {
+        let mut spy = SpyStartup::new(vec!["crucible".into(), flag.into()]);
+        spy.stderr_is_tty = true;
+        spy.stderr_columns = Some(100);
+        assert_eq!(main(&mut spy), Flow::Exit(0));
+        assert!(spy.stderr_only.is_empty(), "{flag} must not emit banner to stderr");
+        assert!(!spy.stdout.contains("C R U C I B L E"), "{flag} must not emit banner to stdout");
+    }
+
+    let sock_path = dir.0.join("notify.sock");
+    let _sock = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+    let mut systemd = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--systemd".into(), "--no-update-check".into(), "--no-vision".into(),
+    ])
+    .with_env("NOTIFY_SOCKET", &sock_path.to_string_lossy());
+    systemd.stderr_is_tty = true;
+    systemd.stderr_columns = Some(100);
+    assert_eq!(main(&mut systemd), Flow::Return(0), "stderr={}", systemd.stderr);
+    assert!(systemd.stderr_at_tokenizer.is_some(), "--systemd test must reach serve()");
+    assert!(!systemd.stderr_only.contains("C R U C I B L E"), "--systemd must skip interactive banner");
 }

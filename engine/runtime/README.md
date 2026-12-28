@@ -33,7 +33,7 @@ For Qwen4 greedy batches, run `build/engine/crucible-qwen4 gen CKPT --streams 1 
 
 Switch names omit the prefix; [engine/switches.h](../switches.h) is the registry.
 
-- Numerics: `EXACT`.
+- Numerics: `ABLATE_FP16`, `EXACT`.
 - Exact-speed: `DRAFT_CHAIN`, `DRAFT_HEAD`, `FUSE`, `LOOKAHEAD`, `LOOKAHEAD_MIB`, `PAGED_CUT`, `PF_LAUNCH_ROWS`, `PF_PRUNE`, `STATE_CACHE`, `STATIC_CACHE`, `TUNE_ROWS`, `WARMUP`.
 - Layout: `COMPACT_STATE`, `PF_PAD_H`.
 - Diagnostic: `INTERLEAVE_CHECK`, `ROUTE_DUMP`.

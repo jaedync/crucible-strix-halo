@@ -1,0 +1,608 @@
+{
+  "spec": "httpReplyOwnership.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
+  "invariants": [
+    "oneHead",
+    "oneEnd",
+    "headFirst",
+    "endLast",
+    "answered",
+    "noFalse200",
+    "only400ForGrammar",
+    "implicitGoesOn",
+    "cancelHolds",
+    "cancelAnswer",
+    "cancelReachesAll",
+    "noStrand",
+    "siblingsStop",
+    "unlisted",
+    "noOrphanJob",
+    "placeReturned",
+    "fair429"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/handler.rs",
+      "what": "do_post, post_body, complete, wait_event, idle, keepalive, last_resort, send_api_error"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/choices.rs",
+      "what": "Group, ChoiceConn, serve_choices and relay"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/requests.rs",
+      "what": "Tracked, settle, end_cancelled and the cancel route"
+    },
+    {
+      "path": "rust/crucible-server/src/active_requests.rs",
+      "what": "The list, its lock, cancel, settle and the drop of a Registration"
+    },
+    {
+      "path": "rust/crucible-server/src/wire.rs",
+      "what": "send_response, send_json and response_started"
+    },
+    {
+      "path": "rust/crucible-server/src/conn.rs",
+      "what": "client_gone, send_response, end_headers and write of a connection"
+    },
+    {
+      "path": "rust/crucible-server/src/response.rs",
+      "what": "headers, start, deliver and finish_stream"
+    },
+    {
+      "path": "rust/crucible-server/src/response/choices.rs",
+      "what": "The shared end of a reply with several choices"
+    },
+    {
+      "path": "rust/crucible-server/src/service.rs",
+      "what": "admit_client, ClientPermit, and release_key"
+    },
+    {
+      "path": "rust/crucible-server/src/listener.rs",
+      "what": "The guards that a panic drops"
+    },
+    {
+      "path": "rust/crucible-server/src/structured/implicit.rs",
+      "what": "The grammar that the client asked for"
+    },
+    {
+      "path": "rust/crucible-server/src/structured.rs",
+      "what": "The status of a refused grammar"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/constraint.rs",
+      "what": "The refusal codes of the engine: constraint_pending, constraint_busy, a dead end and a grammar that does not compile"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/job.rs",
+      "what": "The drop of an implicit grammar"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/shared.rs",
+      "what": "own, try_deliver and close_jobs"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/admit.rs",
+      "what": "compile_pending, sweep_cancelled and cancelled"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/command.rs",
+      "what": "waits_for_grammar and handle_command_rejection"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/events.rs",
+      "what": "publish_error and publish_done"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code with two requests of one client. All 17 properties hold after the fixes for Findings 1, 2, and 3.",
+      "expect": "pass"
+    },
+    {
+      "name": "code-one",
+      "why": "One request alone, the base of the mutants.",
+      "replace": [
+        {
+          "from": "pure val REQS = Set(1, 2)",
+          "to": "pure val REQS = Set(1)"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "code-head-fails",
+      "why": "Finding 3 fixed: a reset between the status line and end_headers does not emit a second status line.",
+      "base": "code-one",
+      "replace": [
+        {
+          "from": "pure val HEAD_FAILS = false",
+          "to": "pure val HEAD_FAILS = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "code-choices",
+      "why": "One request with two choices: two threads and one writer.",
+      "replace": [
+        {
+          "from": "pure val REQS = Set(1, 2)",
+          "to": "pure val REQS = Set(1)"
+        },
+        {
+          "from": "pure val N = 1 //",
+          "to": "pure val N = 2 //"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "code-without-panic",
+      "why": "Without a panic, each exit returns the place and stops each job.",
+      "replace": [
+        {
+          "from": "pure val PANICS = true",
+          "to": "pure val PANICS = false"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "defect-place-lost-on-panic",
+      "why": "Pre-fix Finding F1: without Tracked::drop permit guard, a panic keeps the place of the client.",
+      "base": "code-one",
+      "replace": [
+        {
+          "from": "pure val PLACE_GUARD = true",
+          "to": "pure val PLACE_GUARD = false"
+        },
+        {
+          "from": "pure val EARLY_RELEASE = true",
+          "to": "pure val EARLY_RELEASE = false"
+        }
+      ],
+      "expect": {
+        "violates": "placeReturned"
+      }
+    },
+    {
+      "name": "defect-job-outlives-panic",
+      "why": "Pre-fix Finding F1: without Tracked::drop job cancellation, a panic after settle() stops no job.",
+      "base": "code-one",
+      "replace": [
+        {
+          "from": "pure val PLACE_GUARD = true",
+          "to": "pure val PLACE_GUARD = false"
+        },
+        {
+          "from": "pure val EARLY_RELEASE = true",
+          "to": "pure val EARLY_RELEASE = false"
+        }
+      ],
+      "expect": {
+        "violates": "noOrphanJob"
+      }
+    },
+    {
+      "name": "defect-429-after-complete-reply",
+      "why": "Pre-fix Finding F2: releasing the client permit after the final write causes spurious 429s.",
+      "base": "code-without-panic",
+      "replace": [
+        {
+          "from": "pure val EARLY_RELEASE = true",
+          "to": "pure val EARLY_RELEASE = false"
+        }
+      ],
+      "expect": {
+        "violates": "fair429"
+      }
+    },
+    {
+      "name": "defect-second-status-after-reset",
+      "base": "code-one",
+      "why": "Pre-fix Finding F3: without the response_started guard in end_cancelled, a reset during headers emits a second status line.",
+      "replace": [
+        {
+          "from": "pure val HEAD_FAILS = false",
+          "to": "pure val HEAD_FAILS = true"
+        },
+        {
+          "from": "pure val GUARD_RESPONSE_STARTED = true",
+          "to": "pure val GUARD_RESPONSE_STARTED = false"
+        }
+      ],
+      "expect": {
+        "violates": "oneHead"
+      }
+    },
+    {
+      "name": "today-silent",
+      "why": "Issue 379, ask 3. A stream with a grammar of the client sends no byte before its first event.",
+      "base": "code-one",
+      "invariants": [
+        "silentUntilEvent"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "design-early-200",
+      "why": "The design for issue 379: the head goes out when the engine accepts the grammar.",
+      "base": "code-one",
+      "replace": [
+        {
+          "from": "pure val GATE = \"event\"",
+          "to": "pure val GATE = \"accepted\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "design-early-200-choices",
+      "why": "The same design with two choices.",
+      "base": "design-early-200",
+      "replace": [
+        {
+          "from": "pure val N = 1 //",
+          "to": "pure val N = 2 //"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "design-speaks-early",
+      "why": "The design ends the silent phase.",
+      "base": "design-early-200",
+      "expect": {
+        "violates": "silentUntilEvent"
+      }
+    },
+    {
+      "name": "mutant-head-before-grammar",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/handler.rs:1017 with `true` in place of `requested(&request).is_none()`",
+      "replace": [
+        {
+          "from": "val early = x.grammar != \"explicit\"",
+          "to": "val early = true"
+        }
+      ],
+      "expect": {
+        "violates": "noFalse200"
+      }
+    },
+    {
+      "name": "mutant-head-twice",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/response.rs:421 without `|| self.headers_sent`",
+      "replace": [
+        {
+          "from": "if (x.stream and not(x.head)) {",
+          "to": "if (x.stream) {"
+        }
+      ],
+      "expect": {
+        "violates": "oneHead"
+      }
+    },
+    {
+      "name": "mutant-json-in-stream",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/handler.rs:823 with `false` in place of the state of the head",
+      "replace": [
+        {
+          "from": "val started = x.head",
+          "to": "val started = false"
+        }
+      ],
+      "expect": {
+        "violates": "answered"
+      }
+    },
+    {
+      "name": "mutant-last-resort-json",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/handler.rs:373 with `true` in place of `!self.wire.response_started`",
+      "replace": [
+        {
+          "from": "val fresh = x.heads == 0",
+          "to": "val fresh = true"
+        }
+      ],
+      "expect": {
+        "violates": "oneHead"
+      }
+    },
+    {
+      "name": "mutant-early-keepalive",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/handler.rs:645 without `o.headers_sent`",
+      "replace": [
+        {
+          "from": "val allowed = x.head",
+          "to": "val allowed = true"
+        }
+      ],
+      "expect": {
+        "violates": "headFirst"
+      }
+    },
+    {
+      "name": "mutant-no-done",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/response.rs:1144 without the `[DONE]` event",
+      "replace": [
+        {
+          "from": "else { ...finishReply(if (x.stream) x else status(x, 200)), pc: \"closing\"",
+          "to": "else { ...(if (x.stream) say(x) else finishReply(status(x, 200))), pc: \"closing\""
+        }
+      ],
+      "expect": {
+        "violates": "answered"
+      }
+    },
+    {
+      "name": "mutant-no-settle",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/handler.rs:1182 without the `?` that ends a cancelled request",
+      "replace": [
+        {
+          "from": "become(r, if (seen(x)) fails(released, \"gone\") else { ...released, pc: \"deliver\"",
+          "to": "become(r, { ...released, pc: \"deliver\""
+        }
+      ],
+      "expect": {
+        "violates": "cancelHolds"
+      }
+    },
+    {
+      "name": "mutant-entry-stays",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/active_requests.rs:186 without the removal of the entry",
+      "replace": [
+        {
+          "from": "pc: \"deliver\", reg: \"settled\"",
+          "to": "pc: \"deliver\", reg: \"listed\""
+        }
+      ],
+      "expect": {
+        "violates": "cancelHolds"
+      }
+    },
+    {
+      "name": "mutant-flag-after-lock",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/active_requests.rs:162-165 with the flag set after the lock",
+      "replace": [
+        {
+          "from": "reg: \"cancelled\", told: true",
+          "to": "reg: \"settled\", told: true"
+        },
+        {
+          "from": "{ ...x, sweep: false, jobs:",
+          "to": "{ ...x, sweep: false, reg: \"cancelled\", jobs:"
+        }
+      ],
+      "expect": {
+        "violates": "cancelHolds"
+      }
+    },
+    {
+      "name": "mutant-cancel-forgotten",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/handler.rs:827 without the `if cancelled` arm",
+      "replace": [
+        {
+          "from": "if (seen(x) and not(fault)) \"e499\" else x.err",
+          "to": "x.err"
+        }
+      ],
+      "expect": {
+        "violates": "cancelAnswer"
+      }
+    },
+    {
+      "name": "mutant-late-job-runs-on",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/active_requests.rs:53-55 without the cancel of a late job",
+      "replace": [
+        {
+          "from": "cancelled: x.jobs.get(i).cancelled or seen(x) }",
+          "to": "cancelled: x.jobs.get(i).cancelled }"
+        }
+      ],
+      "expect": {
+        "violates": "cancelReachesAll"
+      }
+    },
+    {
+      "name": "mutant-implicit-refusal",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/sched/batch/command.rs:411-412 without `drop_implicit_constraint`",
+      "replace": [
+        {
+          "from": "else if (j.grammar and not(x.valid)) (if (hard)",
+          "to": "else if (j.grammar and not(x.valid)) (if (true)"
+        }
+      ],
+      "expect": {
+        "violates": "only400ForGrammar"
+      }
+    },
+    {
+      "name": "mutant-implicit-busy",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/sched/batch/command.rs:411-412 without `drop_implicit_constraint`, on a full compile queue",
+      "replace": [
+        {
+          "from": "else if (answer == \"busy\") (if (hard)",
+          "to": "else if (answer == \"busy\") (if (true)"
+        }
+      ],
+      "expect": {
+        "violates": "implicitGoesOn"
+      }
+    },
+    {
+      "name": "mutant-silent-shutdown",
+      "base": "code",
+      "mirrors": "rust/crucible-server/src/sched/backend/shared.rs:458-464 without the last event",
+      "replace": [
+        {
+          "from": "cancelled: true, events: j.events.append(\"e503\") }",
+          "to": "cancelled: true }"
+        }
+      ],
+      "expect": {
+        "violates": "noStrand"
+      }
+    },
+    {
+      "name": "mutant-entry-outlives-panic",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/active_requests.rs:191-196 without `impl Drop for Registration`",
+      "replace": [
+        {
+          "from": "reg: if (x.reg == \"listed\") \"settled\" else x.reg, place:",
+          "to": "reg: x.reg, place:"
+        }
+      ],
+      "expect": {
+        "violates": "unlisted"
+      }
+    },
+    {
+      "name": "mutant-jobs-run-on",
+      "base": "code-without-panic",
+      "mirrors": "rust/crucible-server/src/handler.rs:844-846 without the cancel loop",
+      "replace": [
+        {
+          "from": "cancelled: true, events: [] }",
+          "to": "events: [] }"
+        }
+      ],
+      "expect": {
+        "violates": "noOrphanJob"
+      }
+    },
+    {
+      "name": "mutant-place-kept",
+      "base": "code-without-panic",
+      "mirrors": "rust/crucible-server/src/service.rs ClientPermit::drop without release_key",
+      "replace": [
+        {
+          "from": "pure val EARLY_RELEASE = true",
+          "to": "pure val EARLY_RELEASE = false"
+        },
+        {
+          "from": "{ ...x, place: false, pc:",
+          "to": "{ ...x, pc:"
+        }
+      ],
+      "expect": {
+        "violates": "placeReturned"
+      }
+    },
+    {
+      "name": "mutant-choice-writes-head",
+      "base": "code-choices",
+      "mirrors": "rust/crucible-server/src/response.rs:424-427 without the choice branch, on a ChoiceConn that forwards the head",
+      "replace": [
+        {
+          "from": "(m == \"frame\" or m == \"end\") show(y)",
+          "to": "(m == \"frame\" or m == \"end\") say(status(y, 200))"
+        }
+      ],
+      "expect": {
+        "violates": "oneHead"
+      }
+    },
+    {
+      "name": "mutant-choice-writes-done",
+      "base": "code-choices",
+      "mirrors": "rust/crucible-server/src/response.rs:1131-1134 without the return of a choice",
+      "replace": [
+        {
+          "from": "(m == \"frame\" or m == \"end\") show(y)",
+          "to": "(m == \"end\" and x.stream) finishReply(show(y)) else if (m == \"frame\" or m == \"end\") show(y)"
+        }
+      ],
+      "expect": {
+        "violates": "oneEnd"
+      }
+    },
+    {
+      "name": "mutant-frame-after-done",
+      "base": "code-choices",
+      "mirrors": "rust/crucible-server/src/response.rs:1131-1134 without the return of a choice, seen by the sibling",
+      "replace": [
+        {
+          "from": "(m == \"frame\" or m == \"end\") show(y)",
+          "to": "(m == \"end\" and x.stream) finishReply(show(y)) else if (m == \"frame\" or m == \"end\") show(y)"
+        }
+      ],
+      "expect": {
+        "violates": "endLast"
+      }
+    },
+    {
+      "name": "mutant-siblings-run-on",
+      "base": "code-choices",
+      "mirrors": "rust/crucible-server/src/handler/choices.rs:212-215 without `group.cancel()`",
+      "replace": [
+        {
+          "from": "{ ...stopJobs(w), pc: \"fanin\"",
+          "to": "{ ...w, pc: \"fanin\""
+        }
+      ],
+      "expect": {
+        "violates": "siblingsStop"
+      }
+    },
+    {
+      "name": "mutant-design-mark-on-pending",
+      "base": "design-early-200",
+      "mirrors": "The design with the mark set when the compile starts",
+      "replace": [
+        {
+          "from": "if (answer == \"pending\") { ...j, st: \"compiling\" }",
+          "to": "if (answer == \"pending\") { ...j, st: \"compiling\", accepted: true }"
+        }
+      ],
+      "expect": {
+        "violates": "noFalse200"
+      }
+    }
+  ],
+  "traces": {
+    "check": "code",
+    "out": "traces.itf.jsonl.gz",
+    "n": 300,
+    "steps": 80,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessBadGrammar",
+      "witnessImplicitDropped",
+      "witnessConstrained",
+      "witnessCancelQueued",
+      "witnessCancelStream",
+      "witnessCancelBeforeJoin",
+      "witnessLateCancel",
+      "witnessDeliverFails",
+      "witnessBrokenEnd",
+      "witnessFault",
+      "witnessFaultInStream",
+      "witnessStop",
+      "witnessShutdownQueued",
+      "witnessShutdownStream",
+      "witnessPanicCleanup",
+      "witnessBackToBack",
+      "witnessQueue",
+      "witnessCancelLive",
+      "witnessLeaveLive",
+      "witnessTimeout"
+    ]
+  }
+}

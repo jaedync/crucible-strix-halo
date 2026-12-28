@@ -208,7 +208,7 @@ pub fn engine_error_line(
     log_text: bool,
 ) -> String {
     use sha2::{Digest, Sha256};
-    let word = crate::metrics_engine::loggable(error);
+    let word = crate::sched::engine_messages::loggable(error);
     let mut fields = Dict::new();
     fields.insert("request_id".into(), crate::metrics::log_id(Some(request_id)));
     fields.insert("op".into(), Value::str(op));
@@ -391,6 +391,23 @@ mod tests {
             engine_error_line(&Value::Null, "open", None, false, true),
             r#"crucible_engine_error {"request_id": null, "op": "open", "error": "other", "recoverable": false}"#
         );
+    }
+
+    #[test]
+    fn engine_error_line_logs_newer_canonical_engine_errors_directly() {
+        for msg in [
+            "kv_pool_busy: unified KV pool active pages full",
+            "append needs a held request",
+            "fork_children must be 1 to 15",
+            "output_sampling_unsupported: phase-dependent sampling needs the batch worker",
+            "think_moe_top_k must be positive",
+        ] {
+            let line = engine_error_line(&Value::Int(4), "open", Some(msg), true, false);
+            let record = crucible_chat::pyjson::loads(line.strip_prefix("crucible_engine_error ").unwrap()).unwrap();
+            assert_eq!(record.get("error").and_then(Value::as_str), Some(msg), "line={line}");
+            assert!(record.get("error_sha256").is_none(), "canonical error must not hash to other: {line}");
+            assert!(record.get("error_bytes").is_none(), "canonical error must not emit error_bytes: {line}");
+        }
     }
 
     #[test]

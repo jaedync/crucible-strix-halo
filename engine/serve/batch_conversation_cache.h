@@ -9,6 +9,7 @@
 #include "miss_ledger.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -460,11 +461,12 @@ class BatchConversationCache {
   // as for the save of a client prompt's state (Admit: victims go to the spill hook); false with LastRefusal
   // "protected" or "host" when it cannot. A live resume point (kKept) leaves only when `read_ahead(key)` allows it (the
   // point of a session that waits behind the reading turn, batched_serve.h Stage), after every other victim;
-  // `evicted(key, bytes, spilled)` then reports it, with whether the spill hook took it, and returns whether the point
-  // may stay out (its state is on disk or queued). Fix 2 (cause.md item 8): a point that may not stay out goes back
+  // `evicted(key, policy, bytes, spilled)` then reports it, with whether the spill hook took it, and returns whether the
+  // point may stay out (its state is on disk or queued). Fix 2 (cause.md item 8): a point that may not stay out goes back
   // into the cache with its marks, and MakeRoom returns false with LastRefusal "spill" (x6h request 19 lost its point).
   using ReadAhead = std::function<bool(std::span<const int> key)>;
-  using ReadAheadEvicted = std::function<bool(std::span<const int> key, size_t bytes, bool spilled)>;
+  using ReadAheadEvicted =
+      std::function<bool(std::span<const int> key, const ConversationPolicy& policy, size_t bytes, bool spilled)>;
   void SetOutside(std::function<size_t()> outside) { staged_ = std::move(outside), InstallOutside(); }
   // the writer's queue, apart from the staged reads. A save counts only the part of the queue
   // above the spill slack in Outside(): the first `slack` bytes of the queue are the slack's own, and an eviction for
@@ -633,7 +635,7 @@ class BatchConversationCache {
         if (!get(&cause, 1) || !get(&durable, 1) || !get(&refused, 1) || !get(fields, sizeof fields) ||
             !get(&age, sizeof age) || !get(&rows, sizeof rows) ||
             !get(record.policy.tenant.data(), record.policy.tenant.size()) || !get(&hashes, sizeof hashes) ||
-            cause >= kLostCauses.size() || hashes == 0 || hashes > kLostHashes + 1 || !(age >= 0))
+            cause >= kLostCauses.size() || hashes == 0 || hashes > kLostHashes + 1 || !std::isfinite(age) || age < 0)
           break;
         record.hashes.resize(hashes);
         if (!get(record.hashes.data(), size_t(hashes) * sizeof(uint64_t))) break;
@@ -1228,7 +1230,7 @@ class BatchConversationCache {
         if (budget_room != UINT64_MAX) budget_room -= std::min<uint64_t>(budget_room, victim.bytes);
       }
       if (victim.tier == kReadAhead && read_ahead_evicted_ &&
-          !read_ahead_evicted_(victim.key, victim.bytes, spilled) && victim.item) {
+          !read_ahead_evicted_(victim.key, victim.policy, victim.bytes, spilled) && victim.item) {
         cache_.Reinsert(*victim.item);
         read_ahead_kept_ = true;
       }

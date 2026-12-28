@@ -8,13 +8,24 @@ use crate::traits::{Backend, Tokenizer, LEGACY_VOCAB};
 use crucible_chat::thinking::{self, ThinkCap};
 use crucible_chat::{Dict, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_CLIENT_REQUEST_ID_HEADER: &str = "X-Client-Request-Id";
 pub const SKIPPED_BY: &str = "min_thinking_tokens";
 /// qwen4_format.MAX_POSITION_EMBEDDINGS of v0.42.11.
 pub const MAX_POSITION_EMBEDDINGS: i64 = 1048576;
+/// Default server-wide ceiling on simultaneous raw POST body bytes being read and parsed.
+/// Mirrors the 512 MiB server memory reserve (`docs/SERVER.md`).
+pub const DEFAULT_IN_FLIGHT_BODY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Server-wide ceiling on simultaneous raw POST body bytes for a given `--max-body-mib`.
+/// Caps concurrent uploads at `min(512 MiB, 16 * max_body_mib)` while always allowing at least
+/// one full `--max-body-mib` request.
+pub fn default_max_in_flight_body_bytes(max_body_mib: i64) -> u64 {
+    let single = (max_body_mib.max(1) as u64).saturating_mul(1024 * 1024);
+    single.saturating_mul(16).min(DEFAULT_IN_FLIGHT_BODY_BYTES).max(single)
+}
 
 /// Where the server's log lines go: metrics.emit (one line) and log_message (raw stderr text).
 pub trait Log: Send + Sync {
@@ -130,6 +141,10 @@ pub struct Service {
     pub(crate) sampling_limits: crate::traits::SamplingLimits,
     pub(crate) canon: Option<crate::canon::Recipe>,
     client_requests: Mutex<HashMap<Option<String>, i64>>,
+    /// Simultaneous raw POST body bytes currently being read and parsed across all connections.
+    in_flight_body_bytes: AtomicU64,
+    /// Server-wide ceiling for `in_flight_body_bytes`.
+    max_in_flight_body_bytes: u64,
     /// The generation requests in work, for GET /v1/requests and the cancel route.
     pub active_requests: crate::active_requests::ActiveRequests,
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
@@ -139,6 +154,53 @@ pub struct Service {
     identity: OnceLock<Arc<crate::identity::IdentityState>>,
     /// The adapter mode of the test seam: a reply header that proves the Rust server answered.
     pub canary_header: bool,
+}
+
+/// RAII permit holding one open request slot for a normalized client address (`--max-requests-per-client`).
+pub struct ClientPermit<'s> {
+    service: &'s Service,
+    key: Option<String>,
+}
+
+impl std::fmt::Debug for ClientPermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientPermit").field("key", &self.key).finish()
+    }
+}
+
+impl Drop for ClientPermit<'_> {
+    fn drop(&mut self) {
+        self.service.release_key(&self.key);
+    }
+}
+
+/// RAII permit holding a slice of the server-wide in-flight request body byte budget.
+/// Always returns its reserved bytes on drop (normal return, error, or panic unwind).
+pub struct BodyBytesPermit<'s> {
+    service: &'s Service,
+    bytes: u64,
+}
+
+impl std::fmt::Debug for BodyBytesPermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BodyBytesPermit").field("bytes", &self.bytes).finish()
+    }
+}
+
+impl Drop for BodyBytesPermit<'_> {
+    fn drop(&mut self) {
+        self.service.in_flight_body_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+fn body_budget_busy() -> ApiError {
+    let mut err = ApiError::status("The server is at its in-flight request body memory limit. Try again later.", 503);
+    err.headers.push(("Retry-After".into(), "1".into()));
+    err
+}
+
+fn client_key(address: &Option<String>) -> Option<String> {
+    address.as_deref().map(|a| crate::listener::address_key(Some(a)))
 }
 
 /// The Python type name of a failure, for the lines that name only the type.
@@ -167,6 +229,7 @@ impl Service {
         let default_thinking = AtomicBool::new(opt.default_thinking);
         let sampling_limits = backend.sampling_limits();
         let canon = crate::canon::verified(&sampling_limits, backend.as_ref(), tokenizer.as_ref());
+        let max_in_flight_body_bytes = default_max_in_flight_body_bytes(opt.max_body_mib);
         Service {
             backend,
             tokenizer,
@@ -179,6 +242,8 @@ impl Service {
             sampling_limits,
             canon,
             client_requests: Mutex::new(HashMap::new()),
+            in_flight_body_bytes: AtomicU64::new(0),
+            max_in_flight_body_bytes,
             active_requests: Default::default(),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
@@ -346,30 +411,70 @@ impl Service {
         self.backend.model_vocab()
     }
 
-    /// Service.admit_client: count one open request of this address, or 429.
-    pub fn admit_client(&self, address: &Option<String>) -> Result<bool, ApiError> {
-        if self.opt.max_requests_per_client == 0 {
-            return Ok(false);
+    /// Override the server-wide in-flight request body byte budget (primarily for tests).
+    pub fn with_max_in_flight_body_bytes(mut self, bytes: u64) -> Self {
+        self.max_in_flight_body_bytes = bytes;
+        self
+    }
+
+    pub fn max_in_flight_body_bytes(&self) -> u64 {
+        self.max_in_flight_body_bytes
+    }
+
+    pub fn in_flight_body_bytes(&self) -> u64 {
+        self.in_flight_body_bytes.load(Ordering::Acquire)
+    }
+
+    /// Reserve `bytes` of the server-wide in-flight request body budget before reading from the socket.
+    /// Returns HTTP 503 with `Retry-After: 1` when concurrent uploads would exceed the budget.
+    pub fn reserve_body_bytes(&self, bytes: u64) -> Result<BodyBytesPermit<'_>, ApiError> {
+        let budget = self.max_in_flight_body_bytes;
+        let mut current = self.in_flight_body_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return Err(body_budget_busy());
+            };
+            if next > budget {
+                return Err(body_budget_busy());
+            }
+            match self.in_flight_body_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(BodyBytesPermit { service: self, bytes }),
+                Err(observed) => current = observed,
+            }
         }
-        let mut map = self.client_requests.lock().unwrap();
-        let open = map.get(address).copied().unwrap_or(0);
+    }
+
+    /// Service.admit_client: count one open request of this normalized address, or 429.
+    /// Returns an RAII `ClientPermit` when `--max-requests-per-client` is enabled, or `None` when disabled.
+    pub fn admit_client(&self, address: &Option<String>) -> Result<Option<ClientPermit<'_>>, ApiError> {
+        if self.opt.max_requests_per_client == 0 {
+            return Ok(None);
+        }
+        let key = client_key(address);
+        let mut map = self.client_requests.lock().unwrap_or_else(|e| e.into_inner());
+        let open = map.get(&key).copied().unwrap_or(0);
         if open >= self.opt.max_requests_per_client {
             let mut err = ApiError::status("This client has too many open requests. Try again later.", 429)
                 .with_code("rate_limit_exceeded");
             err.headers.push(("Retry-After".into(), "1".into()));
             return Err(err);
         }
-        map.insert(address.clone(), open + 1);
-        Ok(true)
+        map.insert(key.clone(), open + 1);
+        Ok(Some(ClientPermit { service: self, key }))
     }
 
-    pub fn release_client(&self, address: &Option<String>) {
-        let mut map = self.client_requests.lock().unwrap();
-        let left = map.get(address).copied().unwrap_or(1) - 1;
+    fn release_key(&self, key: &Option<String>) {
+        let mut map = self.client_requests.lock().unwrap_or_else(|e| e.into_inner());
+        let left = map.get(key).copied().unwrap_or(1) - 1;
         if left > 0 {
-            map.insert(address.clone(), left);
+            map.insert(key.clone(), left);
         } else {
-            map.remove(address);
+            map.remove(key);
         }
     }
 

@@ -56,13 +56,28 @@ std::string FdPath(int fd) {
 }
 extern "C" int fsync(int fd) {
   const std::string path = FdPath(fd);
-  if (path.ends_with("/lost.ledger.tmp")) ++ledger_file_syncs;
+  const bool staged = path.find("/lost.ledger.tmp") != std::string::npos;
+  if (staged) ++ledger_file_syncs;
   if (!ledger_dir.empty() && path == ledger_dir) ++ledger_dir_syncs;
-  if (fail_ledger_file_sync && path.ends_with("/lost.ledger.tmp")) {
+  if (fail_ledger_file_sync && staged) {
     errno = ENOSPC;
     return -1;
   }
   return int(syscall(SYS_fsync, fd));
+}
+// A disk that fails in the middle of the lost ledger: while this is not negative, the first read of a lost.ledger is
+// interrupted (EINTR), the next ones give that many bytes, and then each one fails with EIO.
+std::atomic<int64_t> ledger_read_bytes{-1};
+std::atomic<bool> ledger_read_interrupts{false};
+extern "C" ssize_t read(int fd, void* data, size_t bytes) {
+  if (ledger_read_bytes >= 0 && FdPath(fd).ends_with("/lost.ledger")) {
+    if (ledger_read_interrupts.exchange(false)) { errno = EINTR; return -1; }
+    if (ledger_read_bytes == 0) { errno = EIO; return -1; }
+    const ssize_t n = ssize_t(syscall(SYS_read, fd, data, std::min(bytes, size_t(ledger_read_bytes))));
+    if (n > 0) ledger_read_bytes -= n;
+    return n;
+  }
+  return ssize_t(syscall(SYS_read, fd, data, bytes));
 }
 // A folder swap after the check (review stop-fit L3): the check of a folder at mode 0750 ends with the fchmod of its fd
 // (state_private_dir.h Readable). When the fd is the folder `swap_after_mode`, the folder moves to `<name>.checked` and
@@ -105,6 +120,14 @@ namespace {
 constexpr size_t kState = 2048;     // the tokens of each saved state (8 lost-record grid points)
 constexpr size_t kBytes = 100;      // the budget bytes of each entry
 constexpr size_t kTwo = 2 * kBytes + kBytes / 2;  // a host cache that holds two entries
+
+// The temporary ledger files in `folder`.
+size_t StagedLedgers(const fs::path& folder) {
+  size_t files = 0;
+  for (const auto& item : fs::directory_iterator(folder))
+    files += item.path().filename().string().starts_with("lost.ledger.tmp");
+  return files;
+}
 
 fs::path Home() {
   static const fs::path home = [] {
@@ -291,7 +314,7 @@ void Stop() {
     // list, never a short one).
     if (ledger_file_syncs == files) std::fprintf(stderr, "miss_ledger_test: SaveLedger renamed an unsynced file\n");
     assert(ledger_file_syncs > files && ledger_dir_syncs > dirs);
-    assert(fs::exists(ledger_dir + "/lost.ledger") && !fs::exists(ledger_dir + "/lost.ledger.tmp"));
+    assert(fs::exists(ledger_dir + "/lost.ledger") && StagedLedgers(ledger_dir) == 0);
     ledger_dir.clear();
   }
   Tier tier(options, false);
@@ -369,8 +392,8 @@ void LedgerWriteFails() {
   bool saved = true;
   const auto log = Stderr([&] { saved = tier.SaveLedger(cache); });
   fail_ledger_file_sync = false;
-  const bool left = fs::exists(folder + "/lost.ledger.tmp");
-  if (left) std::fprintf(stderr, "miss_ledger_test: a failed ledger write left lost.ledger.tmp\n");
+  const bool left = StagedLedgers(folder) != 0;
+  if (left) std::fprintf(stderr, "miss_ledger_test: a failed ledger write left a temporary file\n");
   assert(!saved && log.find("state_disk ledger_save result=refused reason=write") != std::string::npos);
   assert(fs::file_size(folder + "/lost.ledger") == size && !left);
   // The next save writes the new list.
@@ -393,10 +416,92 @@ void LedgerSwap() {
   swap_after_mode = folder;
   const bool saved = tier.SaveLedger(cache);
   assert(swap_after_mode.empty());  // the swap came after the check
-  const bool planted = fs::exists(folder + "/lost.ledger") || fs::exists(folder + "/lost.ledger.tmp");
+  const bool planted = fs::exists(folder + "/lost.ledger") || StagedLedgers(folder) != 0;
   if (planted) std::fprintf(stderr, "miss_ledger_test: the folder that took the checked path got the ledger\n");
   assert(!planted && fs::is_empty(folder));
   assert(saved && fs::file_size(folder + ".checked/lost.ledger") == size);
+}
+// Security review M-1: the lost list and its temporary name hold regular files of this user. A start reads nothing through
+// a link and waits for no pipe, in its own folder and in the folder of another identity. A stop never opens what it finds
+// at the temporary name, and removes the temporary files of a stopped engine.
+void LedgerKinds() {
+  ::alarm(60);  // an open that waits for the other end of a pipe ends the process
+  const auto options = Options("states-kinds");
+  const std::string side = fs::weakly_canonical(options.root).string() + ".ledger", folder = side + "/" + options.directory;
+  const std::string file = folder + "/lost.ledger", target = side + "-target";
+  const auto save = [&](int conversation) {
+    Tier tier(options, false);
+    Cache cache(kTwo, {}, 1, 1000, false);
+    Wire(cache, tier);
+    assert(Save(cache, Conversation(conversation)));
+    tier.NoteStop(cache);
+    assert(tier.SaveLedger(cache));
+  };
+  const auto records = [](const StateDiskOptions& at) {
+    Tier tier(at, false);
+    Cache cache(kTwo, {}, 1, 1000, false);
+    Wire(cache, tier);
+    return cache.LostRecords();
+  };
+  save(1);
+  assert(records(options) == 1);
+  // The start of another identity takes the newest list of the others, also a real one only.
+  assert(records(Options("states-kinds", '8')) == 1);
+  fs::rename(file, target);
+  for (const bool pipe : {false, true}) {
+    if (pipe) assert(::mkfifo(file.c_str(), 0600) == 0);
+    else fs::create_symlink(target, file);
+    assert(records(options) == 0 && records(Options("states-kinds", '8')) == 0);
+    fs::remove(file);
+  }
+  // A folder of an identity that is a link.
+  fs::rename(target, file);
+  fs::rename(folder, folder + ".moved");
+  fs::create_symlink(folder + ".moved", folder);
+  assert(records(options) == 1);  // the moved folder itself is a folder of the side folder
+  fs::rename(folder + ".moved", side + "-moved");
+  fs::remove(folder);
+  fs::create_symlink(side + "-moved", folder);
+  assert(records(options) == 0 && records(Options("states-kinds", '8')) == 0);
+  fs::remove(folder);
+  fs::rename(side + "-moved", folder);
+  // What stands at the names that a save uses or used: a pipe and a link stay, a file of a killed engine leaves.
+  std::ofstream(target) << "keep";
+  const std::string start = folder + "/lost.ledger.tmp", own = start + "." + std::to_string(::getpid()) + ".";
+  assert(::mkfifo(start.c_str(), 0600) == 0 && ::mkfifo((own + "0").c_str(), 0600) == 0);
+  fs::create_symlink(target, own + "1");
+  std::ofstream(start + ".77.0") << "short";
+  const auto size = fs::file_size(file);
+  save(2);
+  assert(fs::file_size(file) > size && StagedLedgers(folder) == 3 && !fs::exists(start + ".77.0"));
+  assert(fs::file_size(target) == 4 && fs::is_regular_file(fs::symlink_status(file)));
+  ::alarm(0);
+}
+// An I/O error in the middle of the list: no record of it is taken. Before, the part up to the error gave its records, as
+// if the list ended there.
+void LedgerReadFails() {
+  const auto options = Options("states-read-fault");
+  const fs::path file = fs::weakly_canonical(options.root).string() + ".ledger/" + options.directory + "/lost.ledger";
+  const auto open = [&](int conversation) {
+    Tier tier(options, false);
+    Cache cache(kTwo, {}, 1, 1000, false);
+    Wire(cache, tier);
+    const size_t records = cache.LostRecords();
+    if (conversation) {
+      assert(Save(cache, Conversation(conversation)));
+      tier.NoteStop(cache);
+      assert(tier.SaveLedger(cache));
+    }
+    return records;
+  };
+  assert(open(1) == 0 && open(2) == 1 && open(0) == 2);
+  const auto size = int64_t(fs::file_size(file));
+  for (const auto& [bytes, records] : {std::pair{size - 1, size_t(0)}, {int64_t(0), size_t(0)}, {size + 1, size_t(2)}}) {
+    ledger_read_interrupts = true, ledger_read_bytes = bytes;
+    const size_t got = open(0);
+    ledger_read_bytes = -1;
+    assert(got == records && !ledger_read_interrupts);
+  }
 }
 // The stop flush wrote the state; the next start has another state epoch, so the state is not readable: `switch`.
 // With the same epoch the state is on disk (best tier disk, no loss).
@@ -514,6 +619,8 @@ int main() {
   LedgerLink();
   LedgerWriteFails();
   LedgerSwap();
+  LedgerKinds();
+  LedgerReadFails();
   Lineage();
   Bounds();
   Stage();

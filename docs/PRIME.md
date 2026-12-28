@@ -17,7 +17,8 @@ Select the `-prime` model ID from `/v1/models` in your OpenAI Chat, OpenAI Respo
 # Default client IDs: nemochonk-nano-95b-a7b-preview-prime (or crucible-prime)
 ```
 
-For compatibility, `-canon` routes silently to `-prime`.
+For compatibility, `-canon` routes silently to `-prime` standalone and before `-loop[-tN]` or `-ablit`.
+Use `-prime` (not `-canon`) when combining with `-pro`.
 Every stock request to `<model>` keeps native routing and native speed in the same server process.
 
 ## Per-model recipes and measured results
@@ -61,7 +62,7 @@ Sending a `-prime` model ID to a family without a verified recipe returns HTTP `
 
 ## Composing modifiers and precedence
 
-- **Suffix order:** Combine runtime modifiers in fixed order: `<id>[-prime][-loop[-tN]][-ablit]` (for example `nemochonk-nano-95b-a7b-preview-prime-ablit` or `qwen4-35b-a3b-prime-ablit`). The short alias of the loaded family takes the same suffixes (`nemochonk-prime`, `qwen4-prime-ablit`). For experimental `-pro` synthesis (mutually exclusive with `-loop`), see [PRO_SYNTHESIS.md](PRO_SYNTHESIS.md).
+- **Suffix order:** Combine runtime modifiers in fixed order: `<id>[-prime][-loop[-tN]][-ablit]` (for example `nemochonk-nano-95b-a7b-preview-prime-ablit` or `qwen4-35b-a3b-prime-ablit`). The short alias of the loaded family takes the same suffixes (`nemochonk-prime`, `qwen4-prime-ablit`). Use canonical `-prime` and `-ablit` when combining with `-pro` or with each other. Legacy `-canon` and `-abliterated` return HTTP 400 in `-pro` or `-prime-abliterated` combinations. For experimental `-pro` synthesis (mutually exclusive with `-loop`), see [PRO_SYNTHESIS.md](PRO_SYNTHESIS.md).
 - **Abliterated mode:** Set it up with `./crucible setup --abliterated yes`, or pass `--ablate <sidecar.safetensors>`. One process serves stock, `-prime`, `-ablit`, and `-prime-ablit` with isolated prefix caches ([ABLITERATED.md](ABLITERATED.md)).
 - **Precedence:** Recipe fields take precedence over caller parameters after API dialect conversion. Fields omitted by a recipe stay under caller control.
 - **Custom evaluation:** Run [tools/prime_eval.py](../tools/prime_eval.py) to test custom `think_moe_top_k` widths and phase sampling before promoting a recipe (guide in [PRIME_EVAL.md](PRIME_EVAL.md)).

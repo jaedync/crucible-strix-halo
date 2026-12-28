@@ -54,7 +54,13 @@ pub fn run_models(args: &[String]) -> i32 {
         }
     }
     let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
-    let cache_dir = hf_hub::default_hub_cache();
+    let Some(cache_dir) = hf_hub::default_hub_cache() else {
+        eprintln!("crucible models: error: {}", hf_hub::MISSING_CACHE_DIR_ERR);
+        return 1;
+    };
+    if !as_json {
+        crate::cli::banner::print_to_stderr_if_tty(true);
+    }
     println!("{}", catalog::render_models(&host, &cache_dir, as_json));
     0
 }
@@ -109,7 +115,10 @@ pub fn run_list(args: &[String]) -> i32 {
             return reexec_after_update(exe_before.as_deref(), &full_args);
         }
     }
-    let cache_dir = hf_hub::default_hub_cache();
+    let Some(cache_dir) = hf_hub::default_hub_cache() else {
+        eprintln!("crucible list: error: {}", hf_hub::MISSING_CACHE_DIR_ERR);
+        return 1;
+    };
     let items = catalog::scan_local_checkpoints(&cache_dir, &extra_dirs);
     println!("{}", catalog::render_list(&items, &cache_dir, as_json));
     0
@@ -505,13 +514,35 @@ fn ensure_setup_rocm_runtime(
     }
 }
 
+fn auto_serve_exec_args(snap_path: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("serve"),
+        std::ffi::OsString::from("--no-update-check"),
+        std::ffi::OsString::from("--"),
+        snap_path.as_os_str().to_os_string(),
+    ]
+}
+
+fn auto_serve_fallback_argv(snap_path: &Path) -> Vec<String> {
+    vec![
+        "crucible".into(),
+        "--no-update-check".into(),
+        "--".into(),
+        snap_path.to_string_lossy().into_owned(),
+    ]
+}
+
 fn run_setup_guided_step(cfg: &SetupArgs, host: &HostMemory) -> i32 {
     let is_tty = !cfg.yes && update_check::stdin_stdout_are_tty();
     if cfg.model_alias.is_none() && !is_tty {
         return 0;
     }
-    let cache_dir = hf_hub::default_hub_cache();
+    let Some(cache_dir) = hf_hub::default_hub_cache() else {
+        eprintln!("crucible setup: error: {}", hf_hub::MISSING_CACHE_DIR_ERR);
+        return 1;
+    };
     let hf_opts = HfOptions {
+        cache_dir: cache_dir.clone(),
         offline: cfg.offline,
         allow_insecure_local: cfg.allow_insecure_local,
         ..HfOptions::default()
@@ -547,23 +578,17 @@ fn run_setup_guided_step(cfg: &SetupArgs, host: &HostMemory) -> i32 {
             if nread > 0 && matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                 drop(reader);
                 drop(writer);
-                // Re-exec `crucible serve --no-update-check <snapshot_path>` so bin/crucible.rs runs private ROCm
-                // re-exec and server allocator setup, skips duplicate update prompts, and avoids alias collisions.
+                // Re-exec `crucible serve --no-update-check -- <snapshot_path>` so bin/crucible.rs runs private ROCm
+                // re-exec and server allocator setup, skips duplicate update prompts, and never parses leading '-'.
                 if let Ok(exe) = std::env::current_exe() {
                     let err = std::process::Command::new(&exe)
-                        .arg("serve")
-                        .arg("--no-update-check")
-                        .arg(&snap_path)
+                        .args(auto_serve_exec_args(&snap_path))
                         .env("CRUCIBLE_NO_UPDATE_CHECK", "1")
                         .exec();
                     eprintln!("crucible setup: failed to exec {} serve: {err}", exe.display());
                     return 1;
                 }
-                return run_serve(vec![
-                    "crucible".into(),
-                    "--no-update-check".into(),
-                    snap_path.to_string_lossy().into_owned(),
-                ]);
+                return run_serve(auto_serve_fallback_argv(&snap_path));
             }
         }
     }
@@ -629,6 +654,7 @@ pub fn run_setup(args: &[String]) -> i32 {
     let ld_env = std::env::var_os("LD_LIBRARY_PATH");
     let rt = rocm_setup::detect_rocm_os(Path::new("/opt/rocm"), ld_env.as_deref(), &private_bases);
     let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
+    crate::cli::banner::print_to_stderr_if_tty(true);
     print_setup_host_report(&host, &rt, &pin, exe_path.as_deref());
     if cfg.check_only {
         return 0;
@@ -643,7 +669,11 @@ pub fn run_setup(args: &[String]) -> i32 {
             return 2;
         };
         if cfg.dry_run {
-            let cached = catalog::entry_cached(entry, &hf_hub::default_hub_cache());
+            let Some(cache_dir) = hf_hub::default_hub_cache() else {
+                eprintln!("crucible setup: error: {}", hf_hub::MISSING_CACHE_DIR_ERR);
+                return 1;
+            };
+            let cached = catalog::entry_cached(entry, &cache_dir);
             if cached {
                 println!("Dry run: model '{}' ({}) is already cached.", entry.alias, entry.repo_display());
             } else {
@@ -816,6 +846,39 @@ pub fn run_fetch_mtp(args: &[String]) -> i32 {
         Err(err) => {
             eprintln!("crucible fetch-mtp: error: {err}");
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::options;
+    use crate::cli::zero_config::scan_serve_argv;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn sec_l8_auto_serve_inserts_double_dash_before_snapshot_path() {
+        for tricky in ["-evil-cache/snapshots/abc", "--help", "--host=0.0.0.0"] {
+            let snap = Path::new(tricky);
+            let exec_args = auto_serve_exec_args(snap);
+            assert_eq!(
+                exec_args,
+                vec![
+                    OsStr::new("serve"),
+                    OsStr::new("--no-update-check"),
+                    OsStr::new("--"),
+                    OsStr::new(tricky),
+                ]
+            );
+            let fallback = auto_serve_fallback_argv(snap);
+            let (out, ckpt_idx, flags) = scan_serve_argv(&fallback);
+            assert!(!flags.help_or_version, "leading-dash snap path {tricky:?} parsed as help/version flag");
+            assert_eq!(ckpt_idx.and_then(|i| out.get(i)).map(String::as_str), Some(tricky));
+            let parsed = options::parser("crucible", "", 80)
+                .parse_args(&out[1..])
+                .expect("argparse must treat snap_path after -- as positional checkpoint");
+            assert_eq!(options::Args(parsed).str("checkpoint").as_deref(), Some(tricky));
         }
     }
 }

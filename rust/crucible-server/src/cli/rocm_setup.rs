@@ -7,10 +7,12 @@ use super::http_fetch::{self, build_agent, hex_digest, stream_to_writer};
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use flate2::read::DeflateDecoder;
+use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const EMBEDDED_RUNTIME_PIN_JSON: &str = include_str!("../../../../tools/crucible_cli/runtime-pin.json");
@@ -21,6 +23,7 @@ const CURRENT_MINOR: u32 = 2;
 const SONAME_MIN: u32 = 7;
 const INFLATE_CHUNK_BYTES: usize = 256 * 1024;
 const DISK_RESERVE_BYTES: u64 = 64 << 20;
+const MAX_RUNTIME_META_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinMember {
@@ -295,16 +298,70 @@ pub fn detect_rocm_os(
     fallback.unwrap_or(DetectedRuntime { root: None, lib: None, version: None, state: "none", source: "none" })
 }
 
+fn effective_ids() -> (u32, u32) {
+    // SAFETY: geteuid and getegid have no preconditions.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// Pure metadata trust predicate for private ROCm runtime entries: owned by effective UID or root,
+/// never world-writable, and group-writable only when owned by the caller's effective primary group (UPG).
+fn trusted_runtime_meta(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
+    let owner_ok = uid == euid || uid == 0;
+    let world_writable = (mode & 0o002) != 0;
+    let foreign_group_writable = (mode & 0o020) != 0 && gid != egid;
+    owner_ok && !world_writable && !foreign_group_writable
+}
+
+fn is_trusted_runtime_dir(path: &Path, euid: u32, egid: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        !m.file_type().is_symlink()
+            && m.file_type().is_dir()
+            && trusted_runtime_meta(m.uid(), m.gid(), m.mode(), euid, egid)
+    })
+}
+
+fn read_trusted_runtime_json(base: &Path, euid: u32, egid: u32) -> Option<String> {
+    let meta_path = base.join("runtime.json");
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&meta_path)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file()
+        || meta.len() > MAX_RUNTIME_META_BYTES
+        || !trusted_runtime_meta(meta.uid(), meta.gid(), meta.mode(), euid, egid)
+    {
+        return None;
+    }
+    let mut raw = Vec::new();
+    f.take(MAX_RUNTIME_META_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_RUNTIME_META_BYTES {
+        return None;
+    }
+    String::from_utf8(raw).ok()
+}
+
 /// Detection and re-exec must prefer the same supported library over an earlier fallback.
 pub(super) fn select_private_runtime(libs: impl Iterator<Item = PathBuf>) -> Option<DetectedRuntime> {
+    let (euid, egid) = effective_ids();
     let mut fallback = None;
     for lib in libs {
-        if !dir_has_usable_hip(&lib) {
+        if !is_trusted_runtime_dir(&lib, euid, egid) {
             continue;
         }
         let root = lib.parent().map(Path::to_path_buf);
-        let version = root.as_ref()
-            .and_then(|base| fs::read_to_string(base.join("runtime.json")).ok())
+        if let Some(ref base) = root {
+            if !is_trusted_runtime_dir(base, euid, egid) {
+                continue;
+            }
+        }
+        if !dir_has_usable_hip(&lib) {
+            continue;
+        }
+        let version = root
+            .as_ref()
+            .and_then(|base| read_trusted_runtime_json(base, euid, egid))
             .and_then(|t| pyjson::loads(&t).ok())
             .and_then(|d| d.get("rocm").and_then(Value::as_str).map(str::to_string))
             .or_else(|| version_from_lib_dir(&lib));
@@ -343,15 +400,33 @@ pub fn kfd_gfx_targets(sysfs_root: &Path) -> Vec<String> {
 
 /// True when `base` already holds a complete verified installation of `pin`.
 pub fn installed_ok(base: &Path, pin: &RuntimePin) -> bool {
-    let Ok(text) = fs::read_to_string(base.join("runtime.json")) else { return false };
+    let (euid, egid) = effective_ids();
+    if !is_trusted_runtime_dir(base, euid, egid) {
+        return false;
+    }
+    let Some(text) = read_trusted_runtime_json(base, euid, egid) else {
+        return false;
+    };
     let Ok(doc) = pyjson::loads(&text) else { return false };
     if doc.get("pin_sha256").and_then(Value::as_str) != Some(pin_id(pin).as_str()) {
         return false;
     }
     for m in pin.members.iter().chain(pin.licenses.iter()) {
+        let mut cur = base.to_path_buf();
+        let parts: Vec<&str> = m.to.split('/').collect();
+        for dir_seg in &parts[..parts.len().saturating_sub(1)] {
+            cur.push(dir_seg);
+            if !is_trusted_runtime_dir(&cur, euid, egid) {
+                return false;
+            }
+        }
         let p = base.join(&m.to);
         let Ok(meta) = fs::symlink_metadata(&p) else { return false };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != m.size {
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() != m.size
+            || !trusted_runtime_meta(meta.uid(), meta.gid(), meta.mode(), euid, egid)
+        {
             return false;
         }
     }
@@ -383,6 +458,101 @@ fn runtime_meta_json(pin: &RuntimePin, file_count: usize) -> String {
     pyjson::dumps_with(&Value::Dict(dict), &DumpOptions::python(true)).expect("runtime.json metadata is JSON-safe")
 }
 
+fn random_hex_suffix() -> Result<String, String> {
+    let mut raw = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| "cannot read random bytes from the system".to_string())?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn check_not_symlink_dir(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlinked {label} {}", path.display()));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!("{label} {} is not a directory", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn check_trusted_dest_dir(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlinked runtime destination {}", path.display()));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!("runtime destination {} is not a directory", path.display()));
+        }
+        let (euid, egid) = effective_ids();
+        if !trusted_runtime_meta(meta.uid(), meta.gid(), meta.mode(), euid, egid) {
+            return Err(format!(
+                "refusing untrusted runtime destination {} (owner uid {} mode {:04o})",
+                path.display(),
+                meta.uid(),
+                meta.mode() & 0o7777
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct DirLockGuard(File);
+
+impl DirLockGuard {
+    fn acquire(parent: &Path, name: &str) -> Result<Self, String> {
+        let lock_path = parent.join(format!(".{name}.lock"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| format!("cannot open lock file {}: {e}", lock_path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("cannot stat lock file {}: {e}", lock_path.display()))?;
+        // SAFETY: geteuid has no preconditions.
+        let my_uid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_file() || meta.uid() != my_uid {
+            return Err(format!("refusing untrusted lock file {}", lock_path.display()));
+        }
+        // SAFETY: flock operates on an open regular file descriptor owned by `file`.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(format!("another runtime install is already running in {}", parent.display()));
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for DirLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: unlocks the open file description owned by `self.0` before closing it.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn ensure_staged_parent_dirs(stage: &Path, rel_to: &str) -> Result<(), String> {
+    let mut cur = stage.to_path_buf();
+    let parts: Vec<&str> = rel_to.split('/').collect();
+    for dir_seg in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(dir_seg);
+        if fs::symlink_metadata(&cur).is_err() {
+            DirBuilder::new()
+                .mode(0o755)
+                .create(&cur)
+                .map_err(|e| format!("mkdir {} failed: {e}", cur.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn fetch_member(
     agent: &ureq::Agent,
     url: &str,
@@ -390,51 +560,84 @@ fn fetch_member(
     m: &PinMember,
     allow_insecure_local: bool,
 ) -> Result<(), String> {
-    let part = stage.join(".part");
+    let part = stage.join(format!(".part.{}", random_hex_suffix()?));
     let dest = stage.join(&m.to);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
-    }
+    ensure_staged_parent_dirs(stage, &m.to)?;
     let end = m.offset.checked_add(m.csize).and_then(|v| v.checked_sub(1)).ok_or("offset overflow")?;
-    {
-        let mut f = File::create(&part).map_err(|e| format!("create {} failed: {e}", part.display()))?;
-        let (_st, got) =
-            stream_to_writer(agent, url, m.csize, Some((m.offset, end)), None, allow_insecure_local, &mut f)?;
-        if got != m.csize {
-            return Err(format!("{}: download stopped at {got} of {} bytes", m.to, m.csize));
+    let res = (|| -> Result<(), String> {
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .mode(0o600)
+                .open(&part)
+                .map_err(|e| format!("create {} failed: {e}", part.display()))?;
+            let (_st, got) =
+                stream_to_writer(agent, url, m.csize, Some((m.offset, end)), None, allow_insecure_local, &mut f)?;
+            if got != m.csize {
+                return Err(format!("{}: download stopped at {got} of {} bytes", m.to, m.csize));
+            }
         }
-    }
-    let src = File::open(&part).map_err(|e| format!("open {} failed: {e}", part.display()))?;
-    let mut reader: Box<dyn Read> = if m.method == 8 { Box::new(DeflateDecoder::new(src)) } else { Box::new(src) };
-    let mut out = File::create(&dest).map_err(|e| format!("create {} failed: {e}", dest.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; INFLATE_CHUNK_BYTES];
-    let mut total: u64 = 0;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("inflate {} failed: {e}", m.to))?;
-        if n == 0 {
-            break;
+        let src = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&part)
+            .map_err(|e| format!("open {} failed: {e}", part.display()))?;
+        let mut reader: Box<dyn Read> = if m.method == 8 { Box::new(DeflateDecoder::new(src)) } else { Box::new(src) };
+        let is_so = dest.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".so"));
+        let mode = if is_so { 0o755 } else { 0o644 };
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(mode)
+            .open(&dest)
+            .map_err(|e| format!("create {} failed: {e}", dest.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; INFLATE_CHUNK_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("inflate {} failed: {e}", m.to))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > m.size {
+                return Err(format!("{} exceeded pinned size ({} bytes)", m.to, m.size));
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n]).map_err(|e| format!("write {} failed: {e}", dest.display()))?;
         }
-        total = total.saturating_add(n as u64);
-        if total > m.size {
-            return Err(format!("{} exceeded pinned size ({} bytes)", m.to, m.size));
+        out.flush().map_err(|e| format!("flush {} failed: {e}", dest.display()))?;
+        if total != m.size {
+            return Err(format!("{} has {total} bytes, pin expects {} bytes", m.to, m.size));
         }
-        hasher.update(&buf[..n]);
-        out.write_all(&buf[..n]).map_err(|e| format!("write {} failed: {e}", dest.display()))?;
-    }
-    out.flush().map_err(|e| format!("flush {} failed: {e}", dest.display()))?;
+        let digest = hex_digest(&hasher.finalize());
+        if digest != m.sha256 {
+            return Err(format!("{}: SHA-256 mismatch (expected {}, got {digest})", m.to, m.sha256));
+        }
+        out.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {} failed: {e}", dest.display()))?;
+        Ok(())
+    })();
     let _ = fs::remove_file(&part);
-    if total != m.size {
-        return Err(format!("{} has {total} bytes, pin expects {} bytes", m.to, m.size));
-    }
-    let digest = hex_digest(&hasher.finalize());
-    if digest != m.sha256 {
-        return Err(format!("{}: SHA-256 mismatch (expected {}, got {digest})", m.to, m.sha256));
-    }
-    let is_so = dest.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".so"));
-    fs::set_permissions(&dest, fs::Permissions::from_mode(if is_so { 0o755 } else { 0o644 }))
-        .map_err(|e| format!("chmod {} failed: {e}", dest.display()))?;
-    Ok(())
+    res
+}
+
+fn write_staged_runtime_meta(stage: &Path, meta: &str) -> Result<(), String> {
+    let path = stage.join("runtime.json");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o644)
+        .open(&path)
+        .map_err(|e| format!("create runtime.json failed: {e}"))?;
+    f.write_all(meta.as_bytes())
+        .and_then(|()| f.set_permissions(fs::Permissions::from_mode(0o644)))
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("write runtime.json failed: {e}"))
 }
 
 /// Download and verify every member of `pin` into `dest_base` atomically via `<dest_base>.new`.
@@ -471,12 +674,21 @@ pub fn install_pinned_runtime(
     };
     let dest_base_norm = parent.join(name);
     let dest_base = dest_base_norm.as_path();
+    check_not_symlink_dir(parent, "parent directory")?;
+    check_trusted_dest_dir(dest_base)?;
     if installed_ok(dest_base, pin) {
         return Ok(format!("already installed (ROCm {} in {})", pin.rocm, dest_base.display()));
     }
     let url = url_override.filter(|s| !s.is_empty()).unwrap_or(&pin.url);
     http_fetch::validate_url(url, allow_insecure_local)?;
     fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+    check_not_symlink_dir(parent, "parent directory")?;
+
+    let _lock = DirLockGuard::acquire(parent, name)?;
+    check_trusted_dest_dir(dest_base)?;
+    if installed_ok(dest_base, pin) {
+        return Ok(format!("already installed (ROCm {} in {})", pin.rocm, dest_base.display()));
+    }
 
     let need = pin.disk_bytes.saturating_add(DISK_RESERVE_BYTES);
     if let Some(avail) = free_disk_bytes(parent) {
@@ -489,10 +701,12 @@ pub fn install_pinned_runtime(
         }
     }
 
-    let stage = parent.join(format!("{name}.new.{}", std::process::id()));
-    let old = parent.join(format!("{name}.old.{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| format!("mkdir {} failed: {e}", stage.display()))?;
+    let stage = parent.join(format!("{name}.new.{}", random_hex_suffix()?));
+    let old = parent.join(format!("{name}.old.{}", random_hex_suffix()?));
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(|e| format!("mkdir {} failed: {e}", stage.display()))?;
 
     let agent = build_agent(allow_insecure_local);
     let members: Vec<&PinMember> = pin.members.iter().chain(pin.licenses.iter()).collect();
@@ -502,13 +716,13 @@ pub fn install_pinned_runtime(
             fetch_member(&agent, url, &stage, m, allow_insecure_local)?;
         }
         let meta = runtime_meta_json(pin, members.len());
-        fs::write(stage.join("runtime.json"), meta).map_err(|e| format!("write runtime.json failed: {e}"))?;
-        let _ = fs::remove_dir_all(&old);
-        if dest_base.exists() || dest_base.symlink_metadata().is_ok() {
+        write_staged_runtime_meta(&stage, &meta)?;
+        check_trusted_dest_dir(dest_base)?;
+        if fs::symlink_metadata(dest_base).is_ok() {
             fs::rename(dest_base, &old).map_err(|e| format!("backup {} failed: {e}", dest_base.display()))?;
         }
         if let Err(e) = fs::rename(&stage, dest_base) {
-            if old.exists() {
+            if fs::symlink_metadata(&old).is_ok() {
                 let _ = fs::rename(&old, dest_base);
             }
             return Err(format!("activate {} failed: {e}", dest_base.display()));
@@ -734,5 +948,197 @@ mod tests {
             assert!(err.contains("invalid runtime destination path"), "bad_dest={bad_dest:?} err={err}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec_h7_rejects_symlinked_dest_or_parent_and_uses_random_0700_stage_dir() {
+        use std::os::unix::fs::MetadataExt;
+        let payload = b"ROCM_H7_TEST_PAYLOAD".to_vec();
+        let sha = hex_digest(&Sha256::digest(&payload));
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&payload).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let compressed_arc = Arc::new(compressed.clone());
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let end = compressed_arc.len() - 1;
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                compressed_arc.len(),
+                compressed_arc.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&compressed_arc);
+        });
+
+        let pin = RuntimePin {
+            rocm: "10.2".into(),
+            hip: "7.17.26434".into(),
+            url: format!("http://127.0.0.1:{}/wheel.whl", addr.port()),
+            download_bytes: compressed.len() as u64,
+            disk_bytes: payload.len() as u64,
+            members: vec![PinMember {
+                to: "lib/libamdhip64.so.7".into(),
+                offset: 0,
+                csize: compressed.len() as u64,
+                size: payload.len() as u64,
+                method: 8,
+                sha256: sha,
+            }],
+            licenses: vec![],
+        };
+
+        let base = std::env::temp_dir().join(format!("crucible-rocm-h7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Symlinked dest_base fails closed before any network access.
+        let real_target = base.join("real-target");
+        fs::create_dir_all(&real_target).unwrap();
+        let sym_dest = base.join("sym-dest");
+        std::os::unix::fs::symlink(&real_target, &sym_dest).unwrap();
+        let err_dest = install_pinned_runtime(&sym_dest, &pin, None, true, &mut |_| {}).unwrap_err();
+        assert!(err_dest.contains("symlink"), "err_dest={err_dest}");
+
+        // 2. Symlinked parent directory fails closed before any network access.
+        let sym_parent = base.join("sym-parent");
+        std::os::unix::fs::symlink(&real_target, &sym_parent).unwrap();
+        let err_parent = install_pinned_runtime(&sym_parent.join("rocm-runtime"), &pin, None, true, &mut |_| {}).unwrap_err();
+        assert!(err_parent.contains("symlink"), "err_parent={err_parent}");
+
+        // 3. Staging dir uses a random non-PID suffix with mode 0o700 and a lock file in parent.
+        let inst_parent = base.join("clean-parent");
+        fs::create_dir_all(&inst_parent).unwrap();
+        let dest = inst_parent.join("rocm-runtime");
+        let predictable = format!("rocm-runtime.new.{}", std::process::id());
+        let mut saw_stage = false;
+        let mut stage_mode = 0u32;
+        let mut stage_was_predictable = false;
+        install_pinned_runtime(&dest, &pin, None, true, &mut |_| {
+            for entry in fs::read_dir(&inst_parent).unwrap().flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if fname.starts_with("rocm-runtime.new.") {
+                    saw_stage = true;
+                    stage_was_predictable = fname == predictable;
+                    stage_mode = fs::symlink_metadata(entry.path()).unwrap().mode() & 0o777;
+                }
+            }
+        })
+        .unwrap();
+        let _ = server.join();
+        assert!(saw_stage, "expected staging directory in parent");
+        assert!(!stage_was_predictable, "staging dir must not use predictable PID suffix");
+        assert_eq!(stage_mode, 0o700, "staging dir mode must be 0o700, got {:04o}", stage_mode);
+        assert_eq!(fs::metadata(dest.join("lib/libamdhip64.so.7")).unwrap().mode() & 0o777, 0o755);
+
+        // 4. Parent lock file rejects concurrent runtime installation.
+        let lock_guard = DirLockGuard::acquire(&inst_parent, "rocm-runtime").unwrap();
+        let other_dest = inst_parent.join("rocm-runtime");
+        fs::remove_dir_all(&other_dest).unwrap();
+        let err_lock = install_pinned_runtime(&other_dest, &pin, None, true, &mut |_| {}).unwrap_err();
+        assert!(err_lock.contains("already running"), "err_lock={err_lock}");
+        drop(lock_guard);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sec_r1_h1_installed_ok_and_select_private_runtime_trust_checks() {
+        let base = std::env::temp_dir().join(format!("crucible-rocm-r1-h1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let payload = b"TRUST_CHECK_LIB_PAYLOAD";
+        let pin = RuntimePin {
+            rocm: "10.2".into(),
+            hip: "7.17.26434".into(),
+            url: "https://example.invalid/wheel.whl".into(),
+            download_bytes: payload.len() as u64,
+            disk_bytes: payload.len() as u64,
+            members: vec![PinMember {
+                to: "lib/libamdhip64.so.7.17.26434".into(),
+                offset: 0,
+                csize: payload.len() as u64,
+                size: payload.len() as u64,
+                method: 0,
+                sha256: hex_digest(&Sha256::digest(payload)),
+            }],
+            licenses: vec![],
+        };
+        let meta = runtime_meta_json(&pin, 1);
+
+        // 1. Symlinked dest/lib -> attacker dir with size-matched file must fail installed_ok and install_pinned_runtime.
+        let attacker_lib = base.join("attacker-lib");
+        fs::create_dir_all(&attacker_lib).unwrap();
+        fs::write(attacker_lib.join("libamdhip64.so.7.17.26434"), payload).unwrap();
+        let sym_sub_dest = base.join("sym-sub-dest");
+        fs::create_dir_all(&sym_sub_dest).unwrap();
+        fs::set_permissions(&sym_sub_dest, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(sym_sub_dest.join("runtime.json"), &meta).unwrap();
+        std::os::unix::fs::symlink(&attacker_lib, sym_sub_dest.join("lib")).unwrap();
+        assert!(!installed_ok(&sym_sub_dest, &pin), "installed_ok must reject symlinked dest/lib");
+        let err_sub = install_pinned_runtime(&sym_sub_dest, &pin, Some("http://127.0.0.1:1/x"), true, &mut |_| {})
+            .unwrap_err();
+        assert!(!err_sub.contains("already installed"), "must not accept symlinked dest/lib: {err_sub}");
+
+        // 2. World-writable 0o777 dest must fail installed_ok and install_pinned_runtime.
+        let open_dest = base.join("open-dest");
+        fs::create_dir_all(open_dest.join("lib")).unwrap();
+        fs::write(open_dest.join("runtime.json"), &meta).unwrap();
+        fs::write(open_dest.join("lib/libamdhip64.so.7.17.26434"), payload).unwrap();
+        fs::set_permissions(&open_dest, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!installed_ok(&open_dest, &pin), "installed_ok must reject 0o777 dest");
+        let err_open = install_pinned_runtime(&open_dest, &pin, None, false, &mut |_| {}).unwrap_err();
+        assert!(err_open.contains("untrusted") || err_open.contains("writable"), "err_open={err_open}");
+
+        // 3. Oversized runtime.json (> 64 KiB) must fail installed_ok (L-2).
+        let big_dest = base.join("big-meta-dest");
+        fs::create_dir_all(big_dest.join("lib")).unwrap();
+        fs::set_permissions(&big_dest, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(big_dest.join("lib"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(big_dest.join("lib/libamdhip64.so.7.17.26434"), payload).unwrap();
+        let mut big_meta = meta.clone().into_bytes();
+        big_meta.resize(64 * 1024 + 1, b' ');
+        fs::write(big_dest.join("runtime.json"), &big_meta).unwrap();
+        assert!(!installed_ok(&big_dest, &pin), "installed_ok must reject > 64 KiB runtime.json");
+
+        // 4. select_private_runtime rejects symlinked or world-writable lib/ and root dirs.
+        assert!(
+            select_private_runtime([sym_sub_dest.join("lib")].into_iter()).is_none(),
+            "select_private_runtime must reject symlinked lib/"
+        );
+        assert!(
+            select_private_runtime([open_dest.join("lib")].into_iter()).is_none(),
+            "select_private_runtime must reject world-writable root dir"
+        );
+        let open_lib_root = base.join("open-lib-root");
+        fs::create_dir_all(open_lib_root.join("lib")).unwrap();
+        fs::set_permissions(&open_lib_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(open_lib_root.join("lib/libamdhip64.so.7.17.26434"), payload).unwrap();
+        fs::set_permissions(open_lib_root.join("lib"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            select_private_runtime([open_lib_root.join("lib")].into_iter()).is_none(),
+            "select_private_runtime must reject world-writable lib/"
+        );
+
+        // 5. Pure metadata trust predicate rejects foreign owner, world-writable, and foreign-group-writable modes.
+        assert!(trusted_runtime_meta(1000, 1000, 0o700, 1000, 1000));
+        assert!(trusted_runtime_meta(0, 0, 0o755, 1000, 1000));
+        assert!(trusted_runtime_meta(1000, 1000, 0o775, 1000, 1000));
+        assert!(!trusted_runtime_meta(2000, 2000, 0o755, 1000, 1000));
+        assert!(!trusted_runtime_meta(1000, 1000, 0o777, 1000, 1000));
+        assert!(!trusted_runtime_meta(1000, 2000, 0o775, 1000, 1000));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

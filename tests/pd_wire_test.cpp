@@ -166,6 +166,152 @@ static void TestHmacAuthentication(const Config& config) {
   assert(fresh != previous);
 }
 
+// Sockets that connect to one rail and send nothing. The kernel completes a loopback connection inside connect().
+class IdlePeers {
+  std::vector<int> fds_;
+
+public:
+  IdlePeers(const std::string& from, const std::string& to, int port, int count) {
+    const auto target = detail::Address(to, uint16_t(port));
+    for (int i = 0; i < count; ++i) {
+      fds_.push_back(detail::Socket());
+      detail::Bind(fds_.back(), from, 0);
+      const int done = connect(fds_.back(), reinterpret_cast<const sockaddr*>(&target), sizeof target);
+      assert(done == 0 || errno == EINPROGRESS);
+    }
+  }
+  IdlePeers(const IdlePeers&) = delete;
+  IdlePeers& operator=(const IdlePeers&) = delete;
+  ~IdlePeers() {
+    for (int fd : fds_) close(fd);
+  }
+};
+
+// Silent connections wait on a rail in front of the producer. Its one Send must still pass. The receiver can lose
+// one Receive for each silent socket on rail 0 that has the address of the producer, and its service then calls
+// Receive again (as pd::Receiver::Loop does).
+static void TestIdleConnections(const Config& a, const Config& b) {
+  const std::string stranger = "127.0.0.9";
+  std::string failures;
+  struct Case { const char* name; int rail; bool own_address; int count, lost; };
+  for (const Case& c : {Case{"another host on rail 0", 0, false, 16, 0}, Case{"another host on rail 1", 1, false, 16, 0},
+                        Case{"the address of the producer on rail 0", 0, true, 1, 1},
+                        Case{"the address of the producer on rail 1", 1, true, 2, 0}}) {
+    Config sender = a, receiver = b;
+    std::atomic<bool> cancelled{false};
+    receiver.cancel = &cancelled;
+    auto listener = ListenForTest<Listener>(receiver);
+    sender.port = receiver.port;
+    Blob source(70001, 5), dest(70001, 0);
+    const IdlePeers idle(c.own_address ? a.bind[c.rail] : stranger, b.bind[c.rail], receiver.port + c.rail, c.count);
+    auto service = std::async(std::launch::async, [&] {
+      std::string errors;
+      for (int lost = 0; lost <= c.lost; ++lost) {
+        try {
+          listener->Receive([&](auto&, auto&) { return dest.View(70001); });
+          return std::string();
+        } catch (const std::exception& error) {
+          errors += std::string(" receiver: ") + error.what();
+        }
+      }
+      return errors;
+    });
+    std::string failure;
+    try {
+      Send(sender, "idle", source.View(70001));
+    } catch (const std::exception& error) {
+      failure = std::string(" producer: ") + error.what();
+    }
+    cancelled = true;
+    failure += service.get();
+    if (!failure.empty() || !(source == dest)) failures += std::string("\n") + c.name + ":" + failure;
+  }
+  if (!failures.empty()) throw std::runtime_error("idle connections" + failures);
+}
+
+// The receiver side of a transfer with a chosen end.
+class KeyedPeer {
+  Config cfg_;
+  std::array<int, 2> listeners_{-1, -1};
+
+public:
+  explicit KeyedPeer(const Config& c) : cfg_(c) {
+    for (int i = 0; i < 2; ++i) {
+      listeners_[i] = detail::Socket();
+      detail::Bind(listeners_[i], c.bind[i], c.port + i);
+      assert(listen(listeners_[i], 4) == 0);
+    }
+  }
+  KeyedPeer(const KeyedPeer&) = delete;
+  KeyedPeer& operator=(const KeyedPeer&) = delete;
+  ~KeyedPeer() {
+    for (int fd : listeners_)
+      if (fd >= 0) close(fd);
+  }
+  void Handshake(detail::Link& link) {
+    link.Accept(0, listeners_[0]);
+    link.Authenticate(false, listeners_);
+  }
+  // Takes the metadata and the geometry, and then stops reading.
+  void Stall(std::future<void> release) {
+    detail::Link link(cfg_);
+    Handshake(link);
+    link.Get(8, 1 << 10);
+    link.Get(5, 1 << 10);
+    detail::Buffer full{0};
+    link.Put(6, full);
+    release.wait();
+  }
+};
+
+// Other hosts can fill the backlog of rail 1 while the receiver is idle. The kernel then drops the connection of the
+// producer, and tries again only after the handshake limit. So the receiver empties rail 1 when a handshake starts.
+// A wrong nonce and silent connections from the address of the producer can still arrive after that, in front of the
+// real one.
+static void TestIdleConnectionsDuringHandshake(Config a, Config b) {
+  auto peer = ListenForTest<KeyedPeer>(b);
+  a.port = b.port;
+  detail::Link tx(a), rx(b);
+  const IdlePeers strangers("127.0.0.9", b.bind[1], b.port + 1, 80);
+  auto received = std::async(std::launch::async, [&] { peer->Handshake(rx); });
+  tx.Connect(0);
+  tx.Wait(tx.fd[0], POLLIN);  // the handshake of the receiver started
+  detail::Link stale(a);
+  stale.Connect(1);
+  Hash wrong{99};
+  stale.IO(1, wrong.data(), 32, true);
+  const IdlePeers idle(a.bind[1], b.bind[1], b.port + 1, 2);
+  tx.Limit(400);
+  tx.Connect(1);
+  tx.Authenticate(true);
+  received.get();
+}
+
+// The default limit must end the send while the engine watchdog of the producer still has time (pd.rs gives the engine
+// 35 s after the prompt budget). A later end makes the producer loop return.
+static void TestStalledReceiver(Config a, Config b) {
+  a.timeout_ms = Config{}.timeout_ms;
+  auto peer = ListenForTest<KeyedPeer>(b);
+  a.port = b.port;
+  std::promise<void> release;
+  auto stalled = std::async(std::launch::async, [&] { peer->Stall(release.get_future()); });
+  Buffer payload(64 << 20, 'x');  // more than the socket buffers of both rails
+  auto sent = std::async(std::launch::async, [&]() -> std::string {
+    try {
+      Send(a, "stalled", Snapshot{Split(payload, 1 << 20), {}, {}, {'h'}});
+    } catch (const std::runtime_error& error) {
+      return error.what();
+    }
+    return "no error";
+  });
+  const bool in_time = sent.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+  release.set_value();
+  const auto error = sent.get();
+  stalled.get();
+  if (!in_time || error != "PD transfer timeout")
+    throw std::runtime_error("stalled receiver: " + (in_time ? error : std::string("the send went on for 20 s")));
+}
+
 int main(int argc, char **) {
   size_t n = argc > 1 ? ((256ull << 20) / 3) : ((2ull << 20) + 253);
   Config a{{"127.0.0.1", "127.0.0.5"},
@@ -179,6 +325,13 @@ int main(int argc, char **) {
   TestHmacAuthentication(a);
   Config b = a;
   std::swap(b.bind, b.peer);
+  // The stalled send takes its full limit, so it runs beside the other tests.
+  std::future<void> stall;
+  if (argc == 1) {
+    stall = std::async(std::launch::async, TestStalledReceiver, a, b);
+    TestIdleConnections(a, b);
+    TestIdleConnectionsDuringHandshake(a, b);
+  }
   Blob source(n, 5), dest(n, 0), old(n, 0);
   auto src = source.View(90003), dst = dest.View(133173),
        base = old.View(234531);
@@ -273,7 +426,6 @@ int main(int argc, char **) {
     {
       detail::Link tx(sender);
       tx.Connect(0);
-      tx.Connect(1);
       tx.Authenticate(true);
       detail::Buffer header{0, 0, 0, 1, 'a'};
       tx.Put(8, header);
@@ -337,13 +489,13 @@ int main(int argc, char **) {
   {
     std::atomic<bool> cancelled{false};
     Config idle = b;
-    idle.timeout_ms = 100;
+    idle.timeout_ms = 1000;  // also the limit of the real transfer below, so a busy host needs a margin
     idle.cancel = &cancelled;
     auto service = ListenForTest<Listener>(idle);
     auto result = std::async(std::launch::async, [&] {
       return service->Receive([&](auto &, auto &) { return dst; });
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     Config client = a;
     client.port = idle.port;
     auto stats = Send(client, "idle", src);
@@ -364,4 +516,5 @@ int main(int argc, char **) {
   stop = true;
   assert(job.wait_for(std::chrono::seconds(1)) == std::future_status::ready &&
          job.get());
+  stall.get();
 }

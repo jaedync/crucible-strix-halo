@@ -17,18 +17,74 @@
 #include <unistd.h>
 
 namespace crucible {
+// Valid UTF-8 byte sequence length starting at value[pos] (RFC 3629), or 0 if invalid.
+inline size_t ValidUtf8SequenceLength(const std::string& value, size_t pos) {
+  if (pos >= value.size()) return 0;
+  const auto b0 = static_cast<unsigned char>(value[pos]);
+  if (b0 < 0x80) return 1;
+  const auto is_cont = [&](size_t idx) {
+    return idx < value.size() && (static_cast<unsigned char>(value[idx]) & 0xC0) == 0x80;
+  };
+  if (b0 >= 0xC2 && b0 <= 0xDF) return is_cont(pos + 1) ? 2 : 0;
+  if (b0 == 0xE0) {
+    if (pos + 2 >= value.size()) return 0;
+    const auto b1 = static_cast<unsigned char>(value[pos + 1]);
+    return (b1 >= 0xA0 && b1 <= 0xBF && is_cont(pos + 2)) ? 3 : 0;
+  }
+  if ((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF)) {
+    return (is_cont(pos + 1) && is_cont(pos + 2)) ? 3 : 0;
+  }
+  if (b0 == 0xED) {
+    if (pos + 2 >= value.size()) return 0;
+    const auto b1 = static_cast<unsigned char>(value[pos + 1]);
+    return (b1 >= 0x80 && b1 <= 0x9F && is_cont(pos + 2)) ? 3 : 0;
+  }
+  if (b0 == 0xF0) {
+    if (pos + 3 >= value.size()) return 0;
+    const auto b1 = static_cast<unsigned char>(value[pos + 1]);
+    return (b1 >= 0x90 && b1 <= 0xBF && is_cont(pos + 2) && is_cont(pos + 3)) ? 4 : 0;
+  }
+  if (b0 >= 0xF1 && b0 <= 0xF3) {
+    return (is_cont(pos + 1) && is_cont(pos + 2) && is_cont(pos + 3)) ? 4 : 0;
+  }
+  if (b0 == 0xF4) {
+    if (pos + 3 >= value.size()) return 0;
+    const auto b1 = static_cast<unsigned char>(value[pos + 1]);
+    return (b1 >= 0x80 && b1 <= 0x8F && is_cont(pos + 2) && is_cont(pos + 3)) ? 4 : 0;
+  }
+  return 0;
+}
+
 // A JSON string literal of value, for the lines that the serve writes.
+// Valid multi-byte UTF-8 sequences pass through intact; invalid or truncated high bytes become \ufffd.
 inline std::string JsonQuote(const std::string& value) {
-  std::string out = "\"";
-  for (const unsigned char c : value) {
-    if (c == '"' || c == '\\') { out += '\\'; out += c; }
-    else if (c < 32) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  out += '"';
+  for (size_t i = 0; i < value.size();) {
+    const auto c = static_cast<unsigned char>(value[i]);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += static_cast<char>(c);
+      ++i;
+    } else if (c < 32) {
       char escaped[7];
       std::snprintf(escaped, sizeof(escaped), "\\u%04x", c);
       out += escaped;
-    } else out += c;
+      ++i;
+    } else if (c < 0x80) {
+      out += static_cast<char>(c);
+      ++i;
+    } else if (const size_t len = ValidUtf8SequenceLength(value, i); len > 0) {
+      out.append(value, i, len);
+      i += len;
+    } else {
+      out += "\\ufffd";
+      ++i;
+    }
   }
-  return out + '"';
+  out += '"';
+  return out;
 }
 
 inline constexpr size_t kServeLineFloorBytes = size_t(2) << 20;

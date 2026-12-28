@@ -117,6 +117,8 @@ class Env:
         self.ld_add.write_text("")
         self.os_release = self.t / "os-release"
         self.os_release.write_text('ID=ubuntu\nID_LIKE=debian\nVERSION_ID="24.04"\n')
+        self.run_dir = self.t / "run"   # an OSTree host has the file ostree-booted here
+        self.run_dir.mkdir()
         self.df_avail = self.t / "df.avail"   # free KiB that the df shim reports (item 3: the disk checks)
         self.df_avail.write_text(str(2 * 1024 ** 3))
         self.make_machine()
@@ -206,7 +208,7 @@ class Env:
             "TMPDIR": str(self.t), "HOME": str(self.home), "PATH": f"{self.shims}:{os.environ['PATH']}", "SHIM_REAL_PATH": os.environ["PATH"],
             "CRUCIBLE_RELEASE_BASE": f"file://{self.release}", "CRUCIBLE_REPO_URL": self.repo_url, "CRUCIBLE_TAG": TAG,
             "CRUCIBLE_DIR": str(self.dir), "CRUCIBLE_TTY": str(self.tty), "CRUCIBLE_OS_RELEASE": str(self.os_release),
-            "CRUCIBLE_PROC": str(self.proc), "CRUCIBLE_SYS": str(self.sys),
+            "CRUCIBLE_PROC": str(self.proc), "CRUCIBLE_SYS": str(self.sys), "CRUCIBLE_RUN": str(self.run_dir),
             "XDG_STATE_HOME": str(self.home / ".state"), "TERM": "dumb", "LC_ALL": "C",
             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
         }
@@ -1513,7 +1515,11 @@ class InCloneTest(InstallTestCase):
         self.assertFalse((c / "build/crucible").exists())
         self.assertTrue((c / "handover.args").exists())
         self.assertIn("a build of this source", self.out(r))
-        self.assertIn("make engine crucible", self.out(r))
+        command = re.search(r"^  (make .*?)  ", self.out(r), re.M)
+        self.assertIsNotNone(command, self.out(r))
+        self.assertEqual(command[1], "make crucible build/lib/libcrucible_qwen4.so")
+        dry = run([*command[1].replace("make", "make -n", 1).split(), "HIPCC=true"], cwd=ROOT)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
 
     def test_a_worktree_of_a_clone_is_a_clone(self):
         c = self.clone(later=True)

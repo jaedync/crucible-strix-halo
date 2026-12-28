@@ -9,6 +9,7 @@ use crate::sched::append::enqueue_append;
 use crate::sched::backend::{build_job, enqueue, EngineConfig, SubmitOptions};
 use crate::sched::batch_backend::{batch_continue, batch_submit, batch_submit_choices};
 use crate::sched::clock::FakeClock;
+use crate::sched::constraint::DEAD_END_TEXT;
 use crate::sched::link::ScriptLink;
 use crate::sched::testkit::{request, v, Scratch};
 use crate::traits::JobRef;
@@ -201,6 +202,8 @@ struct Lease {
     stepped: bool,
     children: i64,
     generation: u64,
+    /// A grammar masks the draws.
+    grammar: bool,
 }
 
 /// The engine: its own slot choice and its own refusals, in the order of BatchSession::Open.
@@ -216,6 +219,8 @@ struct Engine {
     want: String,
     victim: u64,
     stopper: u64,
+    /// The leases that find no legal token in the next pass.
+    dead: HashSet<u64>,
     /// The next prefill ends before the prompt does.
     part: bool,
     tickets: HashSet<usize>,
@@ -285,6 +290,7 @@ impl Engine {
             stepped: false,
             children: int_of(command.get("fork_children")).unwrap_or(0),
             generation: self.generation,
+            grammar,
         };
         self.leases.insert(id, lease);
         Value::Dict(
@@ -313,6 +319,7 @@ impl Engine {
             _ => {}
         }
         let rows = request.get("ids").and_then(Value::as_list).expect("ids").len() as i64;
+        let grammar = self.jobs[job].has_grammar(request);
         let live = lease.rows + lease.count - 1;
         if self.jobs[job].tenant != self.jobs[lease.job].tenant || rows <= lease.rows + lease.count {
             self.faults.push(format!("append to {id} does not extend its request"));
@@ -326,13 +333,27 @@ impl Engine {
             pause_at: None,
             held: false,
             children: 0,
+            grammar,
             ..*lease
         };
         Some(Value::Dict(crate::dict! {"event" => "opened", "request_id" => id_value(id),
         "slot_generation" => id_value(lease.generation), "slot_context" => context, "cached_tokens" => live}))
     }
 
+    /// EndDeadEnd (batch_session_publish.h): one error in place of the token, and the lease ends.
+    /// tests/constraint_session_test.cpp checks this rule on the real session.
+    fn dead_end(&mut self, id: u64) -> Value {
+        let lease = self.leases.remove(&id).expect("a lease");
+        assert!(lease.grammar && !lease.held, "a dead end of {id}, which has no grammar or is held");
+        Value::Dict(crate::dict! {"event" => "error", "request_id" => id_value(id),
+        "slot_generation" => id_value(lease.generation), "error" => DEAD_END_TEXT, "recoverable" => true})
+    }
+
     fn token(&mut self, id: u64, events: &mut Vec<Value>) {
+        if self.dead.remove(&id) {
+            events.push(self.dead_end(id));
+            return;
+        }
         let lease = self.leases.get_mut(&id).expect("a lease");
         assert!(!lease.held, "a pass of the held request {id}");
         lease.count += 1;
@@ -392,9 +413,12 @@ impl Engine {
                 };
                 // As in BatchSession: the leases that end come first, then the pause, then the leases that go on.
                 let (victim, stopper) = (self.victim, self.stopper);
-                let last = |lease: &Lease, id: u64| lease.count + 1 == lease.max || id == stopper;
+                let last = |id: u64| {
+                    let lease = &self.leases[&id];
+                    lease.count + 1 == lease.max || id == stopper || self.dead.contains(&id)
+                };
                 let (ends, grows): (Vec<u64>, Vec<u64>) =
-                    ids.into_iter().filter(|id| *id != victim).partition(|id| last(&self.leases[id], *id));
+                    ids.into_iter().filter(|id| *id != victim).partition(|id| last(*id));
                 for id in ends.iter().chain(&grows) {
                     self.leases.get_mut(id).expect("a lease").stepped |= op != "prefill";
                 }
@@ -735,6 +759,8 @@ impl Replay {
             engine.want = pick(state, "want").as_str().unwrap_or("ok").into();
             let id = |key| pick(state, key).get("#bigint").map_or(0, |_| num(pick(state, key)) as u64);
             (engine.victim, engine.stopper) = (id("victim"), id("stopper"));
+            let dead = pick(state, "dead").get("#set").and_then(Value::as_list).unwrap_or_default();
+            engine.dead = dead.iter().map(|id| num(id) as u64).collect();
         }
         self.reads.store(pick(state, "reads").truthy(), std::sync::atomic::Ordering::Relaxed);
         let run: SchedResult<()> = (|| {
@@ -902,7 +928,7 @@ impl Replay {
 
     fn check_active(&self, model: &Value) {
         let (engine, at_step) = (lock(&self.engine), &self.at);
-        let entries = map(model, "active");
+        let (entries, leases) = (map(model, "active"), map(model, "eng"));
         let ids: Vec<i64> = entries.iter().map(|(id, _)| num(id)).collect();
         let mut real: Vec<i64> = self.batch.active.keys().map(|id| *id as i64).collect();
         real.sort_unstable();
@@ -936,6 +962,8 @@ impl Replay {
             );
             assert_eq!(entry.held.map(|t| t as i64), Some(n("heldAt")).filter(|t| *t >= 0), "{at_step}: hold of {id}");
             assert_eq!(lease.held, n("heldAt") >= 0, "{at_step}: engine hold of {id}");
+            let (_, wanted) = leases.iter().find(|(k, _)| num(k) as u64 == id).expect("a lease of the model");
+            assert_eq!(lease.grammar, flag(wanted, "gram"), "{at_step}: grammar of {id}");
             assert_eq!(entry.pause_at, positive(n("pauseAt")), "{at_step}: pause_at of {id}");
             assert_eq!(entry.effective_max_tokens(), n("max"), "{at_step}: max_tokens of {id}");
             assert_eq!(entry.original_request_id.unwrap_or(0) as i64, n("orig"), "{at_step}: original ID of {id}");
@@ -1038,9 +1066,20 @@ fn replay(trace: &Value, index: usize, seen: &mut BTreeMap<String, usize>) {
         *seen.entry(action).or_default() += 1;
     }
     let last = at(states.last().expect("a state"), "s");
-    for key in
-        ["nBusy", "nPend", "nFull", "nPauses", "nReads", "nCancels", "nTicks", "nReserves", "nApi", "nSlow", "nParts"]
-    {
+    for key in [
+        "nBusy",
+        "nPend",
+        "nFull",
+        "nPauses",
+        "nReads",
+        "nCancels",
+        "nTicks",
+        "nReserves",
+        "nApi",
+        "nSlow",
+        "nParts",
+        "nDead",
+    ] {
         *seen.entry(key.into()).or_default() += num(at(last, key)) as usize;
     }
     for command in r.link.commands() {
@@ -1093,6 +1132,7 @@ fn the_worker_follows_the_fork_pd_model() {
         "nApi",
         "nSlow",
         "nParts",
+        "nDead",
         "track",
         "settle",
         "lateClose",

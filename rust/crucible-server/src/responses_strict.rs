@@ -9,15 +9,71 @@
 //! On an engine with no structured output the template renders only the strict flags that the client sent
 //! (prompt_request), so the prompt there stays the prompt before this default.
 use crate::request::Request;
-use crate::structured::{call_format, grammar_limits::GrammarBudget, grammar_work_budget};
-use crate::tool_requests::validate_tools;
-use crucible_chat::tools::schema::WorkBudget;
+use crate::responses_api::MAX_TOOLS;
+use crate::structured::{
+    answer_format_bytes, call_format_for, grammar_limits::GrammarBudget, grammar_work_budget, Answer, CallForm,
+    ChoiceKind, SpecBudget, TagBudget,
+};
+use crate::tool_requests::function_name;
+use crucible_chat::tools::schema::{
+    check_schema, json_value, WorkBudget, MAX_GRAMMAR_SCHEMA_NODES, MAX_SCHEMA_BYTES, MAX_SCHEMA_NODES,
+};
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::collections::BTreeSet;
 
-/// The (GrammarBudget, WorkBudget) pair of the grammar limits.
-type Budget = (GrammarBudget, WorkBudget);
+/// The request-wide source, emitted-tag, and final structural-tag envelope budgets.
+#[derive(Clone)]
+struct Budget {
+    grammar: GrammarBudget,
+    nodes: WorkBudget,
+    tags: TagBudget,
+    spec: SpecBudget,
+}
+
+fn parse_call_form(call_form: Option<&str>) -> CallForm {
+    match call_form {
+        Some("deepseekv41") => CallForm::DeepSeekV41,
+        Some("hy4") => CallForm::Hy4,
+        Some("nemochonk") => CallForm::NemoChonk,
+        _ => CallForm::Qwen,
+    }
+}
+
+fn choice_kind(choice: Option<&Value>) -> ChoiceKind {
+    if is_named_choice(choice) {
+        ChoiceKind::Named
+    } else if choice.is_none()
+        || choice.is_some_and(Value::is_null)
+        || choice.and_then(Value::as_str) == Some("auto")
+    {
+        ChoiceKind::Auto
+    } else {
+        ChoiceKind::Required
+    }
+}
+
+fn normalized_strict_tool(function: &Dict, parameters: &Value) -> Value {
+    let mut f = function.clone();
+    f.insert("parameters".into(), parameters.clone());
+    f.insert("strict".into(), Value::Bool(true));
+    Value::Dict(crate::dict! {"type" => "function", "function" => Value::Dict(f)})
+}
+
+/// Minimum WorkBudget footprint of an empty object schema `{}`.
+const MIN_SCHEMA_NODES: usize = 1;
+const MIN_SCHEMA_BYTES: usize = 2;
+const MIN_INSPECT_WORK: i64 = 1;
+const MIN_VALIDATE_WORK: i64 = 5;
+
+fn can_fit_minimal(budget: &WorkBudget, max_nodes: usize, min_work: i64) -> bool {
+    let (remaining, nodes, bytes, _) = budget.counters();
+    remaining >= min_work && nodes + MIN_SCHEMA_NODES <= max_nodes && bytes + MIN_SCHEMA_BYTES <= MAX_SCHEMA_BYTES
+}
+
+fn is_named_choice(choice: Option<&Value>) -> bool {
+    choice.and_then(|c| c.get("function")).and_then(|f| f.get("name")).is_some_and(|n| !n.is_null())
+}
 
 /// {"type": "object", "properties": {}}: the parameters of a function with none.
 fn empty_parameters() -> Value {
@@ -50,86 +106,223 @@ fn counted(function: &Dict, choice: Option<&Value>) -> bool {
     }
 }
 
-/// responses_strict.fits: the budgets after one tool with strict true, or None when strict checks refuse it. The
-/// Python code catches ApiError and SchemaLimitError here: a refusal is the fallback, not an error of the request.
-fn fits(function: &Dict, budget: &Budget, choice: Option<&Value>, call_form: Option<&str>) -> Option<Budget> {
-    let (grammar, nodes) = budget;
-    let mut strict = function.clone();
-    strict.insert("strict".into(), Value::Bool(true));
-    let tools =
-        validate_tools(&Value::List(vec![Value::Dict(crate::dict! {"type" => "function", "function" => strict})]))
-            .ok()?;
-    let tool = tools.into_iter().next()?;
-    match call_form {
-        Some("deepseekv41") => crate::structured::deepseekv41::call_format(&tool, true).ok()?,
-        Some("hy4") => crate::structured::hy4::call_format(&tool, true).ok()?,
-        Some("nemochonk") => crate::structured::nemochonk::call_format(&tool, true).ok()?,
-        _ => call_format(&tool, true).ok()?,
-    };
-    let mut trial_grammar = grammar.clone();
-    let mut trial_nodes = nodes.clone();
-    if counted(function, choice) {
-        let parameters = tool.get("function").and_then(|f| f.get("parameters")).cloned();
-        let parameters = parameters.unwrap_or_else(|| Value::Dict(Dict::new()));
-        trial_nodes.inspect(&parameters).ok()?;
-        trial_grammar.check(&parameters, "tools").ok()?;
+/// Validate and normalize one function tool with `strict = true` against the shared request-wide WorkBudget.
+fn validate_strict_tool(function: &Dict, parameters: &Value, work: &mut WorkBudget) -> Option<Value> {
+    if !function.keys().all(|k| ["name", "description", "parameters", "strict"].contains(&k.as_str())) {
+        return None;
     }
-    Some((trial_grammar, trial_nodes))
+    function_name(function.get("name"), "tools").ok()?;
+    if function.get("description").is_some_and(|d| !matches!(d, Value::Str(_) | Value::Null)) {
+        return None;
+    }
+    let object = matches!(parameters, Value::Dict(p) if p.get("type").is_none_or(|t| t.as_str() == Some("object")));
+    if !object {
+        return None;
+    }
+    match parameters.get("properties") {
+        None => {}
+        Some(Value::Dict(props)) => {
+            for (key, schema) in props {
+                let bad_key = key.is_empty() || key.chars().count() > 256 || key.chars().any(|c| "<>\r\n".contains(c));
+                if bad_key || !matches!(schema, Value::Dict(_) | Value::Bool(_)) {
+                    return None;
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    // Clone clears pointer-keyed caches while keeping counters; always sync back so rejected tools spend budget too.
+    let mut trial = work.clone();
+    let result = (|| -> Option<Value> {
+        trial.inspect(parameters).ok()?;
+        let mut f = Dict::with_capacity(function.len() + 2);
+        let mut had_params = false;
+        for (k, v) in function {
+            if (k == "strict" || k == "description") && v.is_null() {
+                continue;
+            }
+            if k == "parameters" {
+                f.insert(k.clone(), parameters.clone());
+                had_params = true;
+            } else if k == "strict" {
+                f.insert(k.clone(), Value::Bool(true));
+            } else {
+                f.insert(k.clone(), v.clone());
+            }
+        }
+        if !had_params {
+            f.insert("parameters".into(), parameters.clone());
+        }
+        if !f.contains_key("strict") {
+            f.insert("strict".into(), Value::Bool(true));
+        }
+        let tool = Value::Dict(crate::dict! {"type" => "function", "function" => Value::Dict(f)});
+        json_value(&tool, false, 0).ok()?;
+        let root = tool.get("function").and_then(|f| f.get("parameters"))?;
+        check_schema(root, root, 0, &mut trial).ok()?;
+        Some(tool)
+    })();
+    *work = trial.clone();
+    result
 }
 
-/// responses_strict.strict_budget: the grammar and schema-node budgets after the answer format and every explicit
-/// strict true tool, or None when they alone go over a limit (validate_request then gives its own 400). A tool with
-/// no strict never takes the room of a tool that the client marked strict.
+/// responses_strict.fits: the budgets after one tool with strict true, or None when strict checks refuse it. The
+/// Python code catches ApiError and SchemaLimitError here: a refusal is the fallback, not an error of the request.
+fn fits(
+    function: &Dict,
+    budget: &Budget,
+    work: &mut WorkBudget,
+    choice: Option<&Value>,
+    form: CallForm,
+) -> Option<Budget> {
+    let default_params;
+    let parameters = match function.get("parameters").filter(|p| !p.is_null()) {
+        Some(p) => p,
+        None => {
+            default_params = empty_parameters();
+            &default_params
+        }
+    };
+    let is_counted = counted(function, choice);
+    let mut trial = budget.clone();
+    if is_counted {
+        trial.nodes.inspect(parameters).ok()?;
+        trial.grammar.check(parameters, "tools").ok()?;
+    }
+    let tool = validate_strict_tool(function, parameters, work)?;
+    if is_counted {
+        let call_tag = call_format_for(form, &tool, true, &mut trial.tags).ok()?;
+        trial.spec.promote_to_strict(&tool, &call_tag).ok()?;
+        if !trial.spec.fits().ok()? {
+            return None;
+        }
+        return Some(trial);
+    }
+    let mut uncounted_tags = TagBudget::default();
+    call_format_for(form, &tool, true, &mut uncounted_tags).ok()?;
+    Some(budget.clone())
+}
+
+/// responses_strict.strict_budget: the source, emitted-tag, and spec-envelope budgets after the answer format, every
+/// explicit strict true tool, and the baseline loose tags of remaining selected tools, or None when the explicit
+/// schemas alone go over a limit (validate_request then gives its own 400). A tool with no strict never takes the room
+/// of a tool that the client marked strict.
 fn strict_budget(
     tools: &[Value],
     unset: &BTreeSet<usize>,
     answer: Option<&Value>,
     choice: Option<&Value>,
+    parallel: bool,
+    form: CallForm,
 ) -> Option<Budget> {
+    let kind = choice_kind(choice);
     let mut grammar = GrammarBudget::new();
     let mut nodes = grammar_work_budget();
-    if let Some(schema) = answer_schema(answer) {
-        nodes.inspect(&schema).ok()?;
-        grammar.check(&schema, "text.format").ok()?;
+    let mut answer_bytes = None;
+    let mut emitted_answer_grammar = GrammarBudget::new();
+    if let Some(answer_dict) = answer.and_then(Value::as_dict) {
+        match answer_dict.get("type").and_then(Value::as_str) {
+            Some("triggered_suffix") => return None,
+            Some("json_object") if answer_dict.len() == 1 => {
+                if kind == ChoiceKind::Auto {
+                    answer_bytes = Some(answer_format_bytes(&Answer::JsonObject).ok()?);
+                }
+            }
+            Some("json_schema") => {
+                if let Some(schema) = answer_schema(answer) {
+                    nodes.inspect(&schema).ok()?;
+                    grammar.check(&schema, "text.format").ok()?;
+                    if kind == ChoiceKind::Auto {
+                        emitted_answer_grammar = grammar.clone();
+                        answer_bytes = Some(answer_format_bytes(&Answer::JsonSchema(schema)).ok()?);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
+    let repeat = form == CallForm::Qwen && parallel && kind != ChoiceKind::Named;
+    let mut tags = TagBudget::new(repeat, emitted_answer_grammar);
+    let mut spec = SpecBudget::new(form, kind, parallel, answer_bytes);
     for (i, tool) in tools.iter().enumerate() {
         let Some(function) = tool.get("function").and_then(Value::as_dict) else {
             continue;
         };
-        if !unset.contains(&i) && matches!(function.get("strict"), Some(Value::Bool(true))) && counted(function, choice)
-        {
+        if !counted(function, choice) {
+            continue;
+        }
+        if !unset.contains(&i) && matches!(function.get("strict"), Some(Value::Bool(true))) {
             let parameters =
                 function.get("parameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(empty_parameters);
             nodes.inspect(&parameters).ok()?;
             grammar.check(&parameters, "tools").ok()?;
+            let normalized = normalized_strict_tool(function, &parameters);
+            let call_tag = call_format_for(form, &normalized, true, &mut tags).ok()?;
+            spec.add_strict(&call_tag).ok()?;
+        } else {
+            spec.add_loose(tool).ok()?;
         }
     }
-    Some((grammar, nodes))
+    if spec.strict_floor_exceeds_limit() {
+        return None;
+    }
+    Some(Budget { grammar, nodes, tags, spec })
 }
 
 /// responses_strict.apply_default: set strict on each chat function tool whose index is in unset, in place, in list
 /// order with the budget that the explicit strict tools leave. answer: the chat response_format; choice: the chat
-/// tool_choice. structured: false for an engine with no structured output (each tool falls back there).
+/// tool_choice; parallel: parallel_tool_calls (default true). structured: false for an engine with no structured
+/// output (each tool falls back there).
 fn apply_default(
     tools: &mut [Value],
     unset: &BTreeSet<usize>,
     answer: Option<&Value>,
     choice: Option<&Value>,
+    parallel: bool,
     structured: bool,
     call_form: Option<&str>,
-) {
-    let mut budget = if structured { strict_budget(tools, unset, answer, choice) } else { None };
+) -> usize {
+    let form = parse_call_form(call_form);
+    let named = is_named_choice(choice);
+    let mut budget = if structured { strict_budget(tools, unset, answer, choice, parallel, form) } else { None };
+    if !named
+        && budget.as_ref().is_some_and(|b| !can_fit_minimal(&b.nodes, MAX_GRAMMAR_SCHEMA_NODES, MIN_INSPECT_WORK))
+    {
+        budget = None;
+    }
+    let mut work = WorkBudget::new();
+    let mut probes = 0usize;
     for &i in unset {
         // tools[i]["function"]: chat_tools makes every tool a dict with a function dict.
         let Some(Value::Dict(function)) = function_mut(&mut tools[i]) else {
             continue;
         };
-        let after = budget.as_ref().and_then(|b| fits(function, b, choice, call_form));
+        if budget.is_some() && !can_fit_minimal(&work, MAX_SCHEMA_NODES, MIN_VALIDATE_WORK) {
+            budget = None;
+        }
+        let after = match budget.as_ref() {
+            Some(b)
+                if counted(function, choice)
+                    && !can_fit_minimal(&b.nodes, MAX_GRAMMAR_SCHEMA_NODES, MIN_INSPECT_WORK) =>
+            {
+                None
+            }
+            Some(b) => {
+                probes += 1;
+                fits(function, b, &mut work, choice, form)
+            }
+            None => None,
+        };
         function.insert("strict".into(), Value::Bool(after.is_some()));
-        if after.is_some() {
-            budget = after;
+        if let Some(next) = after {
+            budget = if !named && !can_fit_minimal(&next.nodes, MAX_GRAMMAR_SCHEMA_NODES, MIN_INSPECT_WORK) {
+                None
+            } else {
+                Some(next)
+            };
         }
     }
+    probes
 }
 
 /// tool["function"] of a chat tool, mutable.
@@ -148,10 +341,14 @@ pub fn strict_default(chat: &mut Value, structured: bool, call_form: Option<&str
     };
     let answer = chat.get("response_format").cloned();
     let choice = chat.get("tool_choice").cloned();
+    if choice.as_ref().and_then(Value::as_str) == Some("none") {
+        return;
+    }
+    let parallel = !matches!(chat.get("parallel_tool_calls"), Some(Value::Bool(false)));
     let Some(Value::List(tools)) = chat.get_mut("tools") else {
         return;
     };
-    if tools.is_empty() {
+    if tools.is_empty() || tools.len() > MAX_TOOLS {
         return;
     }
     let unset: BTreeSet<usize> = tools
@@ -160,7 +357,10 @@ pub fn strict_default(chat: &mut Value, structured: bool, call_form: Option<&str
         .filter(|(_, tool)| tool.get("function").and_then(Value::as_dict).is_some_and(|f| !f.contains_key("strict")))
         .map(|(i, _)| i)
         .collect();
-    apply_default(tools, &unset, answer.as_ref(), choice.as_ref(), structured, call_form);
+    if unset.is_empty() {
+        return;
+    }
+    apply_default(tools, &unset, answer.as_ref(), choice.as_ref(), parallel, structured, call_form);
 }
 
 /// responses_strict.prompt_request: the request with the template's tools when the template renders strict flags (an
@@ -399,5 +599,313 @@ mod tests {
         let schema =
             answer_schema(Some(&json(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}"#)));
         assert_eq!(schema.map(|s| dumps_ascii(&s)), Some(r#"{"type": "object"}"#.to_string()));
+    }
+
+    #[test]
+    fn strict_default_short_circuits_past_max_tools_and_on_tool_choice_none() {
+        // > 128 tools: returns early without probing or mutating strict flags.
+        let many: Vec<String> = (0..129)
+            .map(|i| format!(r#"{{"type":"function","function":{{"name":"f{i}","parameters":{{"type":"object"}}}}}}"#))
+            .collect();
+        let mut body = chat(&many);
+        strict_default(&mut body, true, None);
+        assert!(strict_flags(&body).iter().all(|f| f == "-"));
+
+        // tool_choice == "none": returns early without running per-tool validation or setting strict on unset tools.
+        let sum_strict =
+            r#"{"type":"function","function":{"name":"sum","strict":true,"parameters":{"type":"object"}}}"#;
+        let mut body = json(&format!(
+            r#"{{"messages":[{{"role":"user","content":"hi"}}],"tool_choice":"none","tools":[{ADD},{sum_strict}]}}"#
+        ));
+        strict_default(&mut body, true, None);
+        assert_eq!(strict_flags(&body), ["-", "true"]);
+        // Downstream chat validation still succeeds with no grammar constraint.
+        let options = crate::api::ValidateOptions::new("test");
+        let req = crate::api::validate_request(&body, "chat", &options).unwrap();
+        assert!(req.constraint.is_none());
+    }
+
+    #[test]
+    fn strict_default_shares_work_budget_and_stops_when_budget_exhausted() {
+        // Under a named tool_choice, other tools are uncounted by GrammarBudget/grammar_nodes, so only a shared
+        // request-wide WorkBudget caps total validation nodes across all fits() calls.
+        let per_tool_examples = vec!["{}"; 3000].join(",");
+        let mut tools = vec![
+            r#"{"type":"function","function":{"name":"target","parameters":{"type":"object"}}}"#.to_string(),
+        ];
+        for i in 0..8 {
+            tools.push(format!(
+                r#"{{"type":"function","function":{{"name":"u{i}","parameters":{{"type":"object","examples":[{per_tool_examples}]}}}}}}"#
+            ));
+        }
+        let mut body = json(&format!(
+            r#"{{"messages":[],"tool_choice":{{"type":"function","function":{{"name":"target"}}}},"tools":[{}]}}"#,
+            tools.join(",")
+        ));
+        strict_default(&mut body, true, None);
+        let flags = strict_flags(&body);
+        assert_eq!(flags[0], "true");
+        // 8 tools * ~3000 nodes = ~24,000 nodes > MAX_SCHEMA_NODES (16,384), so later tools must stop fitting.
+        assert!(flags.iter().any(|f| f == "false"), "shared WorkBudget must stop later tools: {flags:?}");
+
+        // When the grammar node budget is completely full (4,096 nodes), remaining unset tools stop probing cleanly.
+        // {"type":"object","examples":[...]} has 5 + N nodes; N = MAX_GRAMMAR_SCHEMA_NODES - 6 leaves 1 node for `{}`.
+        let fill_count = MAX_GRAMMAR_SCHEMA_NODES - 6;
+        let fill_examples = vec!["{}"; fill_count].join(",");
+        let mut fill_tools = vec![
+            json(&format!(
+                r#"{{"type":"function","function":{{"name":"explicit","strict":true,"parameters":{{"type":"object","examples":[{fill_examples}]}}}}}}"#
+            )),
+            json(r#"{"type":"function","function":{"name":"exact_fit","parameters":{}}}"#),
+        ];
+        for i in 0..20 {
+            fill_tools.push(json(&format!(
+                r#"{{"type":"function","function":{{"name":"extra{i}","parameters":{{}}}}}}"#
+            )));
+        }
+        let unset: BTreeSet<usize> = (1..fill_tools.len()).collect();
+        let probes = apply_default(&mut fill_tools, &unset, None, None, true, true, None);
+        assert_eq!(probes, 1, "probing must stop once grammar budget cannot hold even {{}}");
+        assert!(matches!(fill_tools[1].get("function").and_then(|f| f.get("strict")), Some(Value::Bool(true))));
+        for tool in &fill_tools[2..] {
+            assert!(matches!(tool.get("function").and_then(|f| f.get("strict")), Some(Value::Bool(false))));
+        }
+
+        // When explicit strict tools already consume all 4,096 grammar nodes, zero unset tools are probed.
+        let full_examples = vec!["{}"; MAX_GRAMMAR_SCHEMA_NODES - 5].join(",");
+        let mut already_full = vec![
+            json(&format!(
+                r#"{{"type":"function","function":{{"name":"explicit","strict":true,"parameters":{{"type":"object","examples":[{full_examples}]}}}}}}"#
+            )),
+            json(r#"{"type":"function","function":{"name":"never_probed","parameters":{}}}"#),
+        ];
+        let unset_full: BTreeSet<usize> = [1].into_iter().collect();
+        assert_eq!(apply_default(&mut already_full, &unset_full, None, None, true, true, None), 0);
+        assert!(matches!(already_full[1].get("function").and_then(|f| f.get("strict")), Some(Value::Bool(false))));
+
+        // An oversized tool rejected cheaply by trial_nodes must not block a later small valid tool.
+        let oversized = vec!["{}"; MAX_GRAMMAR_SCHEMA_NODES].join(",");
+        let mut mixed = chat(&[
+            format!(
+                r#"{{"type":"function","function":{{"name":"huge","parameters":{{"type":"object","examples":[{oversized}]}}}}}}"#
+            ),
+            ADD.to_string(),
+        ]);
+        strict_default(&mut mixed, true, None);
+        assert_eq!(strict_flags(&mixed), ["false", "true"]);
+    }
+
+    fn referenced_params(count: usize, target: Value) -> Value {
+        let names: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+        let properties: Dict = names
+            .iter()
+            .map(|k| (k.clone(), Value::Dict(crate::dict! {"$ref" => "#/$defs/a"})))
+            .collect();
+        Value::Dict(crate::dict! {
+            "type" => "object",
+            "properties" => properties,
+            "required" => names.into_iter().map(Value::str).collect::<Vec<_>>(),
+            "$defs" => crate::dict! {"a" => target},
+        })
+    }
+
+    fn responses_fn_tool(name: &str, parameters: Value, strict: Option<bool>) -> Value {
+        let mut tool = crate::dict! {"type" => "function", "name" => name, "parameters" => parameters};
+        if let Some(flag) = strict {
+            tool.insert("strict".into(), Value::Bool(flag));
+        }
+        Value::Dict(tool)
+    }
+
+    fn run_responses_default(api: &Value, form: Option<&str>) -> (Value, Request) {
+        let mut body = crate::responses_api::chat_body(api).expect("valid responses body");
+        let mut options = crate::api::ValidateOptions::new("test");
+        options.call_form = form.map(str::to_owned);
+        strict_default(&mut body, true, options.call_form.as_deref());
+        let request = crate::api::validate_request(&body, "chat", &options)
+            .unwrap_or_else(|e| panic!("validate_request failed for {form:?}: {e:?}"));
+        (body, request)
+    }
+
+    #[test]
+    fn strict_default_respects_parallel_qwen_expansion_limits() {
+        let ipv6_target = json(r#"{"type":"array","items":{"type":"string","format":"ipv6"}}"#);
+        let ipv6_tool = responses_fn_tool("f", referenced_params(17, ipv6_target), None);
+        // Trace 1A: parallel_tool_calls omitted (defaults to true) -> 17 * 2 = 34 > 32 on Qwen -> fallback.
+        let parallel_api = Value::Dict(crate::dict! {"input" => "hi", "tools" => vec![ipv6_tool.clone()]});
+        let (body, _) = run_responses_default(&parallel_api, None);
+        assert_eq!(strict_flags(&body), ["false"]);
+        // Hy4 and DeepSeek-V4.1 do not duplicate calls in parallel mode -> 17 <= 32 -> strict true.
+        for form in [Some("hy4"), Some("deepseekv41")] {
+            let (body, _) = run_responses_default(&parallel_api, form);
+            assert_eq!(strict_flags(&body), ["true"], "{form:?}");
+        }
+        // Sequential Qwen -> 17 <= 32 -> strict true.
+        let seq_api = Value::Dict(
+            crate::dict! {"input" => "hi", "parallel_tool_calls" => false, "tools" => vec![ipv6_tool]},
+        );
+        let (body, _) = run_responses_default(&seq_api, None);
+        assert_eq!(strict_flags(&body), ["true"]);
+
+        // Trace 1B: 5 refs to a ~110 KiB $defs/a -> ~550 KiB single, ~1,100 KiB parallel on Qwen -> fallback.
+        let big_target = Value::Dict(crate::dict! {"type" => "integer", "description" => "x".repeat(110 * 1024)});
+        let big_tool = responses_fn_tool("f", referenced_params(5, big_target), None);
+        let big_parallel = Value::Dict(crate::dict! {"input" => "hi", "tools" => vec![big_tool.clone()]});
+        let (body, _) = run_responses_default(&big_parallel, None);
+        assert_eq!(strict_flags(&body), ["false"]);
+        let big_seq =
+            Value::Dict(crate::dict! {"input" => "hi", "parallel_tool_calls" => false, "tools" => vec![big_tool]});
+        let (body, _) = run_responses_default(&big_seq, None);
+        assert_eq!(strict_flags(&body), ["true"]);
+    }
+
+    #[test]
+    fn strict_default_accumulates_emitted_tag_budget_across_unset_tools() {
+        let ipv6_target = json(r#"{"type":"array","items":{"type":"string","format":"ipv6"}}"#);
+        let fmt_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "parallel_tool_calls" => false,
+            "tools" => vec![
+                responses_fn_tool("f", referenced_params(17, ipv6_target.clone()), None),
+                responses_fn_tool("g", referenced_params(16, ipv6_target), None),
+            ],
+        });
+        let big_target = Value::Dict(crate::dict! {"type" => "integer", "description" => "x".repeat(55 * 1024)});
+        let bytes_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "parallel_tool_calls" => false,
+            "tools" => vec![
+                responses_fn_tool("f", referenced_params(10, big_target.clone()), None),
+                responses_fn_tool("g", referenced_params(10, big_target), None),
+            ],
+        });
+        for form in [None, Some("hy4"), Some("deepseekv41")] {
+            let (body, _) = run_responses_default(&fmt_api, form);
+            assert_eq!(strict_flags(&body), ["true", "false"], "formats {form:?}");
+            let (body, _) = run_responses_default(&bytes_api, form);
+            assert_eq!(strict_flags(&body), ["true", "false"], "bytes {form:?}");
+        }
+    }
+
+    #[test]
+    fn strict_default_seeds_tag_budget_from_answer_and_explicit_strict_tools() {
+        let ipv6_target = json(r#"{"type":"array","items":{"type":"string","format":"ipv6"}}"#);
+        let answer_props: Dict = (0..20)
+            .map(|i| (format!("a{i}"), json(r#"{"type":"string","format":"ipv6"}"#)))
+            .collect();
+        let answer_schema = Value::Dict(crate::dict! {
+            "type" => "object",
+            "properties" => answer_props,
+            "additionalProperties" => false,
+        });
+        let text = Value::Dict(crate::dict! {
+            "format" => crate::dict! {"type" => "json_schema", "name" => "ans", "schema" => answer_schema},
+        });
+        let auto_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "parallel_tool_calls" => false,
+            "text" => text.clone(),
+            "tools" => vec![responses_fn_tool("f", referenced_params(13, ipv6_target.clone()), None)],
+        });
+        let required_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "parallel_tool_calls" => false,
+            "tool_choice" => "required",
+            "text" => text,
+            "tools" => vec![responses_fn_tool("f", referenced_params(13, ipv6_target), None)],
+        });
+        let big_target = Value::Dict(crate::dict! {"type" => "integer", "description" => "x".repeat(55 * 1024)});
+        let explicit_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "parallel_tool_calls" => false,
+            "tools" => vec![
+                responses_fn_tool("f", referenced_params(16, big_target.clone()), Some(true)),
+                responses_fn_tool("g", referenced_params(4, big_target), None),
+            ],
+        });
+        for form in [None, Some("hy4"), Some("deepseekv41")] {
+            let (body, _) = run_responses_default(&auto_api, form);
+            assert_eq!(strict_flags(&body), ["false"], "answer auto {form:?}");
+            let (body, _) = run_responses_default(&required_api, form);
+            assert_eq!(strict_flags(&body), ["true"], "answer required {form:?}");
+            let (body, _) = run_responses_default(&explicit_api, form);
+            assert_eq!(strict_flags(&body), ["true", "false"], "explicit strict {form:?}");
+        }
+    }
+
+    #[test]
+    fn strict_default_enforces_exact_envelope_bytes_across_all_call_forms() {
+        const MAX_SPEC: usize = 1 << 20;
+        let build_tag_api = |each: usize, tail: usize| {
+            let mut params = referenced_params(
+                10,
+                Value::Dict(crate::dict! {"type" => "integer", "description" => "x".repeat(each)}),
+            );
+            if let Value::Dict(root) = &mut params {
+                if let Some(Value::Dict(props)) = root.get_mut("properties") {
+                    if let Some(Value::Dict(first)) = props.get_mut("p0") {
+                        first.insert("title".into(), Value::str("x".repeat(tail)));
+                    }
+                }
+            }
+            Value::Dict(crate::dict! {
+                "input" => "hi",
+                "parallel_tool_calls" => false,
+                "tools" => vec![responses_fn_tool("f", params, None)],
+            })
+        };
+        for form in [None, Some("hy4"), Some("deepseekv41")] {
+            let (_, base_req) = run_responses_default(&build_tag_api(0, 0), form);
+            let base_len = base_req.constraint.as_ref().unwrap().get("spec").unwrap().as_str().unwrap().len();
+            let room = MAX_SPEC - base_len;
+            let (fit_body, fit_req) = run_responses_default(&build_tag_api(room / 10, room % 10), form);
+            assert_eq!(strict_flags(&fit_body), ["true"], "exact fit {form:?}");
+            assert_eq!(
+                fit_req.constraint.as_ref().unwrap().get("spec").unwrap().as_str().unwrap().len(),
+                MAX_SPEC,
+                "exact spec len {form:?}"
+            );
+            let (over_body, _) = run_responses_default(&build_tag_api(room / 10, room % 10 + 1), form);
+            assert_eq!(strict_flags(&over_body), ["false"], "1 byte over {form:?}");
+        }
+
+        // NemoChonk: 7 nested `{2,}` groups double 128x in engine_pattern (~20 KiB each) while source stays tiny.
+        let wide_pat = format!("{0}[{1}]{2}", "(".repeat(7), "a".repeat(150), "){2,}".repeat(7));
+        let build_nemo_api = |count: usize, extra_desc: usize, parallel: bool| {
+            let mut props = Dict::new();
+            for i in 0..count {
+                props.insert(format!("p{i}"), Value::Dict(crate::dict! {"type" => "string", "pattern" => &wide_pat}));
+            }
+            let mut params = crate::dict! {"type" => "object", "properties" => props};
+            if extra_desc > 0 {
+                params.insert("description".into(), Value::str("x".repeat(extra_desc)));
+            }
+            Value::Dict(crate::dict! {
+                "input" => "hi",
+                "parallel_tool_calls" => parallel,
+                "tools" => vec![responses_fn_tool("f", Value::Dict(params), None)],
+            })
+        };
+        // Exact 1 MiB vs 1 MiB + 1 boundary for sequential NemoChonk.
+        let (_, nemo_base) = run_responses_default(&build_nemo_api(50, 0, false), Some("nemochonk"));
+        let nemo_base_len = nemo_base.constraint.as_ref().unwrap().get("spec").unwrap().as_str().unwrap().len();
+        let nemo_room = MAX_SPEC - nemo_base_len;
+        // Adding `"description":""` adds 17 bytes (`,"description":""`), so tune exact extra_desc.
+        let extra = nemo_room - 17;
+        let (nemo_fit, nemo_fit_req) = run_responses_default(&build_nemo_api(50, extra, false), Some("nemochonk"));
+        assert_eq!(strict_flags(&nemo_fit), ["true"], "nemochonk exact fit");
+        assert_eq!(
+            nemo_fit_req.constraint.as_ref().unwrap().get("spec").unwrap().as_str().unwrap().len(),
+            MAX_SPEC,
+            "nemochonk exact spec len"
+        );
+        let (nemo_over, _) = run_responses_default(&build_nemo_api(50, extra + 1, false), Some("nemochonk"));
+        assert_eq!(strict_flags(&nemo_over), ["false"], "nemochonk 1 byte over");
+
+        // Parallel NemoChonk duplicates the body (2 copies): 26 ~20 KiB patterns fit 1 copy, exceed 1 MiB for 2.
+        let (nemo_par, _) = run_responses_default(&build_nemo_api(26, 0, true), Some("nemochonk"));
+        assert_eq!(strict_flags(&nemo_par), ["false"], "nemochonk parallel fallback");
+        let (nemo_seq, _) = run_responses_default(&build_nemo_api(26, 0, false), Some("nemochonk"));
+        assert_eq!(strict_flags(&nemo_seq), ["true"], "nemochonk sequential fit");
     }
 }

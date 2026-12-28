@@ -1,9 +1,11 @@
 # Formal record: the disk cap of the state folder and the paged KV spill
 
+Parent: [tests/formal/README.md](../README.md).
+
 Three Quint models of the code that keeps the state files on the SSD. TLC checks each order of events inside the bounds.
 A replay runs the same event orders against the real C++ code.
 
-- Base: commit `4ea1f8d` for `store.qnt` and `siblings.qnt`, and `cdc765a` for `ledger.qnt`. The covered file of `ledger.qnt` is equal in both commits.
+- Base: commit `f437a2a` for `siblings.qnt` and `ledger.qnt`, and commit `4ea1f8d` for `store.qnt`.
 - The checks ran on 2026-12-27 with Quint 0.33.1 and TLC on Linux 7.3.5 and ext4. After that, only comments and line numbers of the models changed.
 - All 60 checks gave the expected results, including the violations for earlier defects and mutants.
 - The models found seven defects (F1 to F7) in commit `c257703`. This code has the fixes, and each property holds.
@@ -19,7 +21,7 @@ A replay runs the same event orders against the real C++ code.
 
 ## The promise
 
-From `docs/CONVERSATION_CACHE.md`: `--state-disk-gib` limits all files in the state folder. The folders of other identities
+From [docs/CONVERSATION_CACHE.md](../../../docs/CONVERSATION_CACHE.md): `--state-disk-gib` limits all files in the state folder. The folders of other identities
 leave first. The engine never removes a folder that a running engine uses. The write ledger keeps its count across restarts,
 and the guard counts one state folder.
 
@@ -65,8 +67,9 @@ The tests are in `tests/state_siblings_test.cpp` (F1, F2, F7) and `tests/kv_spil
 | F6 (medium) | A read error (for example EMFILE) removed a good page | A reload removes the file only for ENOENT, for a link, or for wrong content | `read-error` | `ReadErrorKeepsGoodFile`, `WrongFileLeaves` |
 | F7 (low) | On a full disk, a removal counted files that another engine had removed | The removal counts the files again when it has no lock | `two-removers-full-disk` | `FullDiskCountsOnlyFilesThatStay` |
 
-Each wait has an end. A removal and a ledger charge try a lock 250 times, 1 ms apart. A start tries for 5 s. After the wait, the
-removal counts the files that stay, and the bytes of the charge wait in memory for the next charge or the stop.
+Each wait has an end. A removal and a ledger charge try a lock 250 times, 1 ms apart. A start tries for 5 s.
+After the wait, the removal counts the files that stay.
+The bytes of the charge wait in memory for the next charge or for stop.
 
 The fixes need all engines on the state folder to have them. An engine of v0.57.0 or earlier takes no lock on its folder and
 none on the ledger.
@@ -105,8 +108,9 @@ The models leave out these parts:
 | `store.itf.jsonl.gz` | 130 (10 witnesses) | 7,568 |
 | `ledger.itf.jsonl.gz` | 123 (3 witnesses) | 3,671 |
 
-The code agrees with the models at each step. A witness is a trace that reaches a rare state, for example ENOSPC in a removal,
-two engines at one lock, a hold on an old lock inode, or a reload during a rename.
+The code agrees with the models at each step.
+A witness is a trace that reaches a rare state.
+Examples include ENOSPC in a removal, two engines at one lock, a hold on an old lock inode, and a reload during a rename.
 
 Each engine process or thread stops before each step of the model, and the replay lets one go at a time. A kill is a real
 SIGKILL. ENOSPC and EMFILE come from the hook, after the rules of `platform_probe.py`. After each step the replay compares:
@@ -117,8 +121,9 @@ SIGKILL. ENOSPC and EMFILE come from the hook, after the rules of `platform_prob
   The replay compares `DrainCompleted` with the model. It does not run the subsequent pool release.
 - **ledger:** the number in the file, the staging files, the place of each engine and its count.
 
-These parts have no comparison: the memory of a store after `stop` (only the disk counts then), and the order in which a start
-reads the folder. The tries of a busy lock are one step. A separate test kills the worker at each of its 4 gates.
+The replay does not compare store memory after `stop` because only the disk counts matter then.
+It also skips the order in which a start reads the folder.
+The tries of a busy lock are one step. A separate test kills the worker at each of its 4 gates.
 `TouchCheckpointLru` has one thread and no I/O, so 40,000 random operations against a plain list check it.
 
 ## The mutants
@@ -129,20 +134,17 @@ reads the folder. The tries of a busy lock are one step. A separate test kills t
 
 ## How to run it
 
-`fv.mjs` is the script of the `formal-verification` skill. It installs Quint and Java on the first run.
+Run the platform probe, conformance replay, and code mutants from `tests/formal/state-spill`:
 
 ```bash
 cd tests/formal/state-spill
 python3 platform_probe.py
-for record in fv.json store.fv.json ledger.fv.json; do node <skill>/scripts/fv.mjs check $record; done
 python3 replay.py
 python3 code_mutants.py
 ```
 
-- The model comments and `mirrors` fields of `store.qnt` and `siblings.qnt` cite `4ea1f8d`, and those of `ledger.qnt` cite
-  `cdc765a`. In #491, a prune got a callback for each checkpoint that it drops (`kv_spill_policy.h:52`). In #492,
-  `kv_spill_io.h` got rules for memory pressure, which are outside these models. The separate record step in `store.qnt` and the old ledger paths
-  in `ledger.qnt` cite `c257703`.
-- Run one `fv.mjs` at a time on a machine: Quint uses one local port.
-- When a file under "covers" in a record changes, compare the change with the model, then set `syncCommit`.
-- After a change of a model, make the traces again with `fv.mjs traces <record>`.
+- Run `quint verify --backend=tlc` (Quint 0.33.1) on `siblings.qnt` (`fv.json`), `store.qnt` (`store.fv.json`), and `ledger.qnt` (`ledger.fv.json`). See [tests/formal/README.md](../README.md#how-to-run-checks).
+- Run one `quint verify` command at a time on a machine because Quint binds a local port.
+- The model comments and `mirrors` fields of `store.qnt` cite `4ea1f8d`, and those of `siblings.qnt` and `ledger.qnt` cite `f437a2a`. In #491, a prune gained a callback for each dropped checkpoint (`kv_spill_policy.h:52`). In #492, `kv_spill_io.h` gained memory-pressure rules outside these models. The separate record step in `store.qnt` and the old ledger paths in `ledger.qnt` cite `c257703`.
+- When a file under `covers` in a record changes, compare it with the model. Update `syncCommit` after review.
+- After a model change, regenerate the trace archives with `quint run --mbt` using the `traces` settings in each JSON record.

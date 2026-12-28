@@ -141,6 +141,14 @@ impl Im {
         Ok(im)
     }
 
+    /// Fallible clone of an image buffer so callers avoid infallible Vec growth on large pixels.
+    pub fn try_clone(&self) -> Res<Im> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.data.len()).map_err(|_| PilError::Fail("out of memory".into()))?;
+        data.extend_from_slice(&self.data);
+        Ok(Im { mode: self.mode, xsize: self.xsize, ysize: self.ysize, data, palette: self.palette.clone() })
+    }
+
     pub fn linesize(&self) -> usize {
         self.xsize * self.mode.pixelsize()
     }
@@ -234,7 +242,7 @@ pub struct Opened<'a> {
 enum Loader<'a> {
     Png(png::PngFile<'a>),
     Jpeg(jpeg::JpegFile<'a>),
-    Webp(webp::WebpFile),
+    Webp(webp::WebpFile<'a>),
     Gif(gif::GifFile<'a>),
     Bmp(bmp::BmpFile<'a>),
 }
@@ -284,7 +292,7 @@ pub fn open(raw: &[u8], max_image_pixels: u64) -> Res<Opened<'_>> {
         let file = jpeg::JpegFile::open(raw)?;
         (file.width, file.height, file.mode, Loader::Jpeg(file))
     } else if webp::accept(prefix) {
-        let file = webp::WebpFile::open(raw)?;
+        let file = webp::WebpFile::open(raw, max_image_pixels)?;
         (file.width, file.height, file.mode, Loader::Webp(file))
     } else if gif::accept(prefix) {
         let file = gif::GifFile::open(raw, max_image_pixels)?;

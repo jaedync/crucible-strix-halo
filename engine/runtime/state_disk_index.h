@@ -68,34 +68,43 @@ size_t StateDisk<Snapshot>::PruneOtherIdentities() {
 template<class Snapshot>
 typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
   RebuildCounts counts;
-  std::error_code error;
-  std::vector<std::filesystem::path> states;
-  for (const auto& item : std::filesystem::directory_iterator(dir_, error)) {
-    const std::string name = item.path().filename();
-    if (!StateTierFileName(StateFolderKind::Slots, name) || !item.is_regular_file(error)) continue;
-    if (name.ends_with(".state")) { states.push_back(item.path()); continue; }
+  std::vector<std::string> names;
+  if (const int error = StateFolderNames(dir_fd_.Get(), names))
+    throw std::system_error(error, std::generic_category(), "cannot read the state directory");
+  std::vector<std::pair<std::pair<time_t, long>, std::string>> states, order;  // by modification time: seconds, ns
+  struct stat info{};
+  for (const auto& name : names) {
+    // Only a regular file of this user is a file of the tier. A link, a pipe or a folder at such a name stays: the tier did
+    // not make it, and its target can be a file of the user.
+    if (!StateTierFileName(StateFolderKind::Slots, name) ||
+        ::fstatat(dir_fd_.Get(), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != ::geteuid())
+      continue;
+    if (name.ends_with(".state")) {
+      states.push_back({{info.st_mtim.tv_sec, info.st_mtim.tv_nsec}, name});
+      continue;
+    }
     if (name.ends_with(".block")) {
       try {
-        const Fd fd(StateOpen(item.path(), O_RDONLY));
-        if (fd.fd < 0) throw std::runtime_error("cannot open a block file");
-        const auto header = OpenBlock(name, fd.fd);
+        const StateFd fd = StateOpen(dir_fd_.Get(), name, O_RDONLY);
+        if (!fd.Valid()) throw std::runtime_error("cannot open a block file");
+        const auto header = OpenBlock(name, fd.Get());
         blocks_[name] = {header.payload, header.FileBytes()};
         continue;
       } catch (const std::exception&) {
         ++counts.broken;
       }
     }
-    std::filesystem::remove(item.path(), error);
+    RemoveFile(name);
   }
-  std::vector<std::pair<std::filesystem::file_time_type, std::string>> order;
-  for (const auto& path : states) {
-    const std::string name = path.filename();
+  for (const auto& state : states) {
+    const std::string& name = state.second;
     try {
-      const Fd fd(StateOpen(path, O_RDONLY));
-      if (fd.fd < 0) throw std::runtime_error("cannot open a state file");
-      const auto [bytes, size] = ReadFront(fd.fd, true);
+      const StateFd fd = StateOpen(dir_fd_.Get(), name, O_RDONLY);
+      if (!fd.Valid()) throw std::runtime_error("cannot open a state file");
+      const auto [bytes, size] = ReadFront(fd.Get(), true);
       const auto header = ParseStateHeader(bytes.get(), size, false);
-      if (header.identity != options_.identity || header.meta.file_bytes != FileSize(fd.fd) ||
+      if (header.identity != options_.identity || header.meta.file_bytes != FileSize(fd.Get()) ||
           Name(header.meta.policy, header.meta.compact, header.meta.key) != name)
         throw std::runtime_error("foreign state file");
       StateMeta meta = header.meta;
@@ -110,16 +119,16 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
       for (const auto& block : meta.blocks) ++blocks_[block].refs;
       bytes_ += meta.file_bytes;
       Insert(std::move(meta));
-      order.emplace_back(std::filesystem::last_write_time(path, error), name);
+      order.push_back(state);
     } catch (const std::exception&) {
       ++counts.broken;
-      std::filesystem::remove(path, error);
+      RemoveFile(name);
     }
   }
   for (auto it = blocks_.begin(); it != blocks_.end();) {
     if (it->second.refs) { bytes_ += it->second.file_bytes; ++it; continue; }
     ++counts.orphans;
-    std::filesystem::remove(dir_ / it->first, error);
+    RemoveFile(it->first);
     it = blocks_.erase(it);
   }
   std::sort(order.begin(), order.end());
@@ -139,7 +148,8 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
 template<class Snapshot>
 bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming) {
   const auto over = [&] {
-    return bytes_ + siblings_->Bytes() + need > options_.budget || index_.size() + (incoming ? 1 : 0) > options_.max_states;
+    return StateBytesOver(options_.budget, bytes_, siblings_->Bytes(), need) ||
+           index_.size() + (incoming ? 1 : 0) > options_.max_states;
   };
   while (over()) {
     // Class 0: superseded, not a rung; class 1: a superseded rung; class 2: all others (live and shared states).

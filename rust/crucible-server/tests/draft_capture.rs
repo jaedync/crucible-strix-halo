@@ -49,6 +49,114 @@ fn fixed_clock(ts: f64) -> Arc<dyn Fn() -> f64 + Send + Sync> {
 }
 
 #[test]
+fn io_hardening_spool_checks_counts_and_remaining_bytes_before_allocation() {
+    let scratch = Scratch::new("record-limit");
+    let path = scratch.0.join("records.bin");
+    // Check the cap with a small sparse file before trying maximum counts.
+    for (prompt, output) in [(1_u32 << 20, 1_u32), (u32::MAX, u32::MAX), (0, u32::MAX)] {
+        let mut header = b"DCT1\0".to_vec();
+        header.extend_from_slice(&prompt.to_le_bytes());
+        header.extend_from_slice(&output.to_le_bytes());
+        fs::write(&path, header).unwrap();
+        if output == 1 {
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(13 + 4 * (u64::from(prompt) + 1)).unwrap();
+        }
+        assert!(read_spool(&path).is_err_and(|e| e.message.contains("record")));
+    }
+    for mut data in [SPOOL_MAGIC.to_vec(), spool_header()] {
+        data.extend_from_slice(&[0; RECORD_HEADER_SIZE]);
+        data.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0]);
+        fs::write(&path, data).unwrap();
+        assert_eq!(read_spool(&path).unwrap_err().message, "truncated draft token spool");
+    }
+}
+
+#[test]
+fn io_hardening_private_directory_rejects_a_link_without_changing_its_target() {
+    let s = Scratch::new("private-dir");
+    let dir = s.0.join("parent/capture");
+    DraftCapture::new(dir.clone(), "counts", 1024, false).unwrap().close().unwrap();
+    assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+    let link = s.0.join("link");
+    symlink(&dir, &link).unwrap();
+    for path in [link.clone(), link.join(""), link.join(".")] {
+        assert!(DraftCapture::new(path.clone(), "counts", 1024, false).is_err(), "{path:?}");
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(DraftCapture::new(dir.clone(), "counts", 1024, false).is_err());
+    assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o750);
+}
+
+#[test]
+fn io_hardening_live_upgrade_preserves_the_entire_dct1_body() {
+    let s = Scratch::new("live-upgrade");
+    let capture = DraftCapture::with_clock(s.0.clone(), "tokens", 8 << 30, false, fixed_clock(DAY)).unwrap();
+    let path = s.0.join("draft-tokens-2025-10-14.bin");
+    let mut legacy = SPOOL_MAGIC.to_vec();
+    let record = [2, 1, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0];
+    legacy.extend_from_slice(&record.repeat(8192));
+    fs::write(&path, &legacy).unwrap();
+    capture.record_turn(true, false, &[5], &[6]).unwrap();
+    capture.close().unwrap();
+    let mut expected = spool_header();
+    expected.extend_from_slice(&legacy[4..]);
+    expected.extend_from_slice(&record);
+    assert!(fs::read(&path).unwrap() == expected);
+    assert_eq!(read_spool(&path).unwrap().len(), 8193);
+}
+
+fn reject_unsafe_day_files(stats: bool) {
+    use std::os::unix::ffi::OsStrExt;
+    let kind = if stats { "stats" } else { "counts" };
+    let s = Scratch::new(kind);
+    let cap = DraftCapture::with_clock(s.0.clone(), "counts", 8 << 30, stats, fixed_clock(DAY)).unwrap();
+    let path = s.0.join(format!("draft-{kind}-2025-10-14.json"));
+    let target = s.0.join("other");
+    fs::write(&target, b"{}").unwrap();
+    let record = || {
+        if stats {
+            cap.record_draft_events(false, false, &[make_event(&[[70, 1, 2, 1]], &[], 2, 0, 0)])
+        } else {
+            cap.record_turn(false, false, &[1], &[2])
+        }
+    };
+    symlink(&target, &path).unwrap();
+    assert!(record().is_err());
+    assert!(path.is_symlink());
+    fs::remove_file(&path).unwrap();
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the test owns the directory and name is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || tx.send(record()).unwrap());
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(result) => assert!(result.is_err()),
+            Err(e) => {
+                // Unblock a regressed FIFO open before joining the test thread.
+                drop(fs::File::options().read(true).write(true).open(&path).unwrap());
+                panic!("the {kind} reader failed to reject the FIFO: {e}");
+            }
+        }
+    });
+    fs::remove_file(&path).unwrap();
+    fs::File::create(&path).unwrap().set_len(1 << 30).unwrap();
+    assert!(record().is_err());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 1 << 30);
+    cap.close().unwrap();
+}
+
+#[test]
+fn io_hardening_counts_reject_links_fifos_and_oversized_files() {
+    reject_unsafe_day_files(false);
+}
+
+#[test]
+fn io_hardening_stats_reject_links_fifos_and_oversized_files() {
+    reject_unsafe_day_files(true);
+}
+
+#[test]
 fn empty_spool_recovers_with_one_header_within_budget() {
     let scratch = Scratch::new("empty-spool");
     let path = scratch.0.join(format!("draft-tokens-{}.bin", format_utc_day(DAY)));

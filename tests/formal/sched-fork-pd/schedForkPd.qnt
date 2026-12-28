@@ -23,6 +23,7 @@ module schedForkPd {
   pure val MAX_API = 0           // POST /v1/requests/{id}/cancel calls that find their request
   pure val MAX_SLOW = 0          // clients that keep a full output queue for OUTPUT_TIMEOUT
   pure val MAX_PARTS = 0         // prefill chunks that end before the prompt does
+  pure val MAX_DEAD = 0          // leases that end because their grammar has no legal token (constraint_dead_end)
   // true: an API cancel sets its flag, reads the job list and stops each job in steps. false: one step (for the traces).
   pure val API_STEPS = true
 
@@ -39,6 +40,8 @@ module schedForkPd {
   pure val FIX_PAUSE_EPOCH = 1
   // F6: 1: a continuation does not need room under the admission limit.
   pure val FIX_ANSWER_LIMIT = 1
+  // F9: 1: a dead end of an implicit grammar takes only the grammar away. 0 is the code before commit 8fbe702.
+  pure val FIX_DEAD_END = 1
 
   // ---- Constants of the code (seconds) ----
   pure val COMPILE_POLL = 0      // 0.02 s, constraint.rs COMPILE_POLL_SECONDS: over after any tick (compare with <=)
@@ -174,8 +177,8 @@ module schedForkPd {
   // PausedJob (batch.rs:103-116). ended is a ghost: a lease ended after the pause.
   type Paused = { job: JobId, gen: int, orig: int, epoch: int, at: int, ended: bool }
   type Kept = { first: JobId, class: int, since: int }        // batch.rs:325
-  // A lease of the engine (batch_session.h, Request)
-  type Lease = { job: JobId, class: int, count: int, held: bool, pauseAt: int, max: int, stepped: bool, kids: bool }
+  // A lease of the engine (batch_session.h, Request). gram: a grammar masks its draws.
+  type Lease = { job: JobId, class: int, count: int, held: bool, pauseAt: int, max: int, stepped: bool, kids: bool, gram: bool }
 
   // An accepted request: its entry in ActiveRequests (active_requests.rs) and what the handler and the caller of the cancel saw.
   type Req = {
@@ -188,7 +191,7 @@ module schedForkPd {
 
   type State = {
     pc: str,            // the next worker phase: "held" | "cancelled" | "fork" | "admit" | "schedule" | "late"
-    forked: bool,       // batch.rs:838 forked
+    forked: bool,       // batch.rs:912 forked
     now: int,
     jobs: JobId -> Job,
     queue: List[JobId], appends: List[JobId], siblings: List[JobId], waiting: List[JobId],
@@ -204,7 +207,7 @@ module schedForkPd {
     cont: str,          // the handler of L: "idle" | "append" | "submit" | "cancel" | "done"
     bad: Set[str],      // ghost: broken rules that one step can show
     nBusy: int, nPend: int, nFull: int, nPauses: int, nCancels: int, nTicks: int, nStops: int, nReads: int,
-    nReserves: int, nApi: int, nSlow: int, nParts: int,
+    nReserves: int, nApi: int, nSlow: int, nParts: int, nDead: int,
   }
   var s: State
 
@@ -261,14 +264,14 @@ module schedForkPd {
   // backend.rs forget_job through admit.rs:522-536
   pure def forget(x: State, j: JobId): State =
     x.upd(j, o => { ...o, held: false, owned: false, first: -1, next: -1, pfx: 0, retry: NO_RETRY, stage: NO_STAGE, pend: -1 })
-  // backend/shared.rs:418 try_deliver drops the event of a cancelled job.
+  // backend/shared.rs:420 try_deliver drops the event of a cancelled job.
   pure def deliverEnd(x: State, j: JobId): State = x.upd(j, o => { ...o, ends: o.ends + (if (o.cancelled) 0 else 1) })
   // Ghost: a lease ended or gave up its slot for good, so its pages are free.
   pure def ghostEnded(x: State): State =
     { ...x, paused: x.paused.foldl([], (acc, p) => acc.append({ ...p, ended: true })),
       jobs: x.jobs.keys().mapBy(j => { ...x.jobs.get(j), noPages: false }) }
 
-  // events.rs:669-680
+  // events.rs:683-698
   pure def release(x: State, id: int): State = {
     val e = x.active.get(id)
     val y = { ...x, active: x.active.drop(id) }.forget(e.job).addFree(e.class, 1)
@@ -470,7 +473,7 @@ module schedForkPd {
       { x: x.flag(x.started(j), "replyCut").flag(attr(j).soft, "grammarEndsTurn").deliverEnd(j).release(id), ok: true }
     } else {
       val ec = x.engineSlot(need(j))
-      val lease: Lease = { job: j, class: ec, count: 0, held: false, pauseAt: entry.pauseAt, max: a.max, stepped: false, kids: x.forkChildren(j) }
+      val lease: Lease = { job: j, class: ec, count: 0, held: false, pauseAt: entry.pauseAt, max: a.max, stepped: false, kids: x.forkChildren(j), gram: x.hasGrammar(j) }
       // A copied slot and a warm prefix start at the end of the prompt.
       val y = { ...x, eng: x.eng.put(id, lease), active: x.active.setBy(id, e => { ...e, rows: if (from != 0 or (x.jobs.get(j).hint and got != "miss")) a.prompt else 0 }) }
         .flag(ec != class, "slotMismatch").grammarDone(j).compiled(j).upd(j, o => { ...o, hint: false, ticket: if (prepared) "claimed" else o.ticket })
@@ -507,7 +510,7 @@ module schedForkPd {
                      max: attr(f).max, orig: 0, cut: false, rows: attr(old.job).prompt + old.already + old.count - 1 }
     val l = x.eng.get(id)
     val y = { ...x, active: x.active.set(id, e),
-      eng: x.eng.set(id, { ...l, job: f, count: 0, held: false, pauseAt: 0, max: attr(f).max, kids: false }) }
+      eng: x.eng.set(id, { ...l, job: f, count: 0, held: false, pauseAt: 0, max: attr(f).max, kids: false, gram: x.hasGrammar(f) }) }
       .upd(f, o => { ...o, shown: x.shownId(id) })
     // The answer shows the ID of the request, not the one of the engine.
     y.flag(y.jobs.get(f).shown != x.jobs.get(old.job).shown, "idChanged").cancelJob(old.job).forget(old.job).grammarDone(f)
@@ -723,7 +726,7 @@ module schedForkPd {
         val ec = x.engineSlot(need(j))
         // open_resumed sends fork_children for a leader that paused in its prompt.
         val lease: Lease = { job: j, class: ec, count: 0, held: false, pauseAt: stopAt, max: left, stepped: false,
-                             kids: FIX_PAUSED_LEADER > 1 and p.gen == 0 and x.forkChildren(j) }
+                             kids: FIX_PAUSED_LEADER > 1 and p.gen == 0 and x.forkChildren(j), gram: x.hasGrammar(j) }
         val y = { ...x, eng: x.eng.put(id, lease), blocked: false }.flag(ec != pick.class, "slotMismatch").grammarDone(j).compiled(j)
         { x: y, stop: true, ok: true }
       }
@@ -848,7 +851,7 @@ module schedForkPd {
     val c = p.filter(i => attr(x.active.get(i).job).after != "" or x.active.get(i).already > 0)
     if (c != Set()) c else p
   }
-  // events.rs:490-509 publish_token, 642-651 the hold, 560-611 done and 669 release. ends: the engine stops here.
+  // events.rs:490-509 publish_token, 643-652 the hold, 560-611 done and 683 release. ends: the engine stops here.
   pure def oneToken(x: State, i: int, stops: bool): State = {
     val e = x.active.get(i)
     val l = x.eng.get(i)
@@ -870,11 +873,26 @@ module schedForkPd {
     { ...x, active: x.active.drop(v), eng: x.eng.drop(v), blocked: true, nPauses: x.nPauses + 1 }
       .addFree(e.class, 1).upd(e.job, o => { ...o, held: false }).insertPaused(p)
   }
-  pure def runPass(x: State, ids: Set[int], victim: int, stopper: int): State = {
+  // batch_session_publish.h:199 EndDeadEnd: an error takes the place of the token, and the engine frees the slot and its pages.
+  // events.rs:657-675 publish: the first dead end of an implicit grammar takes only the grammar away. The job pauses with the
+  // tokens that it has. Its own end is the reason to resume, also when other leases run. Each other dead end ends the turn.
+  pure def deadEnd(x: State, i: int): State = {
+    val e = x.active.get(i)
+    val y = { ...x, eng: x.eng.drop(i), nDead: x.nDead + 1 }
+    // drop_implicit_constraint reads the mark of this job only: a sibling can hold the grammar that its leader lost.
+    if (FIX_DEAD_END > 0 and attr(e.job).soft and not(x.jobs.get(e.job).bare)) {
+      val p: Paused = { job: e.job, gen: e.already + e.count, orig: x.shownId(i), epoch: x.epoch, at: x.now, ended: false }
+      val z = { ...y, active: y.active.drop(i) }.addFree(e.class, 1).upd(e.job, o => { ...o, held: false, bare: true }).insertPaused(p)
+      { ...z, blocked: false, epoch: z.epoch + 1 }.ghostEnded()                                // events.rs:695-698 lease_ended
+    }
+    else y.flag(attr(e.job).soft, "grammarEndsTurn").deliverEnd(e.job).release(i)
+  }
+  pure def runPass(x: State, ids: Set[int], victim: int, stopper: int, dead: Set[int]): State = {
     // A growing lease pauses the victim (qwen4_kv_pool.h:612-668); the pause has no token. The server releases the leases
-    // that ended after all events of the pass (events.rs:622-662), and publish_paused counts these ends in paused_epoch.
+    // that ended after all events of the pass (events.rs:622-676), and publish_paused counts these ends in paused_epoch.
     val y = if (victim != 0) x.pauseLease(victim) else x
-    val z = ordered(ids.exclude(Set(victim)), x.nextId).foldl(y, (acc, i) => acc.oneToken(i, i == stopper))
+    val z = ordered(ids.exclude(Set(victim)), x.nextId).foldl(y, (acc, i) =>
+      if (dead.contains(i)) acc.deadEnd(i) else acc.oneToken(i, i == stopper))
     // The engine ends the finished leases before it pauses one (batch_session_publish.h:20-55), so their pages
     // were free before the pause: they are no reason to resume, and the pool stays blocked.
     if (victim == 0) z
@@ -896,31 +914,31 @@ module schedForkPd {
     val x = { ...s.expireJob(j), nSlow: s.nSlow + 1 }
     s' = if (s.pc == "schedule") x.closeCancelled() else x,
   }
-  // batch.rs:825 serve_held: one continuation, or the lifts after the last one.
+  // batch.rs:899 serve_held: one continuation, or the lifts after the last one.
   action serveHeld(want: str): bool = all {
     s.pc == "held",
     if (s.appends.length() > 0) s' = s.serveOne(want)
     else s' = { ...s.liftAll(), pc: "cancelled" },
   }
-  // batch.rs:826
+  // batch.rs:900
   action closeLeases = all { s.pc == "cancelled", s' = { ...s.closeCancelled(), pc: "fork" } }
-  // batch.rs:838
+  // batch.rs:912
   action forkPhase(want: str): bool = all {
     s.pc == "fork",
     val r = s.forkSiblings(want)
     s' = { ...r.x, pc: "admit", forked: r.ok },
   }
-  // batch.rs:839-841
+  // batch.rs:913-915
   action admitPhase(want: str, reads: bool): bool = all {
     s.pc == "admit",
     val r = s.admit(want, reads)
     val again = r.ok or s.forked
     s' = { ...r.x.flag(not(again) and r.x.missedResume(), "missedResume").flag(not(again) and r.x.stalled(), "continuationStalls"), pc: if (again) "fork" else "schedule", forked: false },
   }
-  // batch.rs:856
-  action prefillOne(i: int, victim: int, stopper: int): bool = all {
-    s.pc == "schedule", s.prefills().contains(i),
-    s' = { ...s.runPass(Set(i), victim, stopper), pc: "late" },
+  // batch.rs:930
+  action prefillOne(i: int, victim: int, stopper: int, dead: Set[int]): bool = all {
+    s.pc == "schedule", s.prefills().contains(i), dead.intersect(Set(victim, stopper)) == Set(),
+    s' = { ...s.runPass(Set(i), victim, stopper, dead), pc: "late" },
   }
   // A chunk that ends before the prompt does (--interleave-rows, CRUCIBLE_PREFILL_ADAPT): the rows move, and no token comes.
   action prefillPart(i: int, victim: int): bool = all {
@@ -932,12 +950,12 @@ module schedForkPd {
       s' = { ...(if (victim != 0) x.pauseLease(victim) else x), pc: "late" },
     },
   }
-  action stepAll(victim: int, stopper: int): bool = all {
-    s.pc == "schedule", s.readyIds() != Set(),
+  action stepAll(victim: int, stopper: int, dead: Set[int]): bool = all {
+    s.pc == "schedule", s.readyIds() != Set(), dead.intersect(Set(victim, stopper)) == Set(),
     // dispatch.rs:493-512 and the decode row of the engine
     val marked = s.readyIds().fold(s, (x, i) => { ...x, active: x.active.setBy(i, e => { ...e, stepped: true }),
       eng: x.eng.setBy(i, l => { ...l, stepped: true }) })
-    s' = { ...marked.runPass(s.readyIds(), victim, stopper), pc: "late" },
+    s' = { ...marked.runPass(s.readyIds(), victim, stopper, dead), pc: "late" },
   }
   action noCommand = all { s.pc == "schedule", s.readyIds() == Set(), s.prefills() == Set(), s' = { ...s, pc: "late" } }
   // The end of work_once: a client that left during the command gives its slot back before the next pass.
@@ -948,7 +966,7 @@ module schedForkPd {
   // because the phases between do not read or write its data. This keeps the number of orders small. secondAppend is not
   // exact: it runs only between two steps of serve_held.
   pure def before(x: State, phases: Set[str]): bool = phases.contains(x.pc)
-  // batch_backend.rs:854-877 batch_submit_checked, 881 batch_submit_choices: one queue entry for a group.
+  // batch_backend.rs:893-916 batch_submit_checked, 920 batch_submit_choices: one queue entry for a group.
   // The queue is read by admit, the reservation also by serve_held.
   action submit(j: JobId): bool = all {
     s.before(Set("held", "admit")),
@@ -998,7 +1016,7 @@ module schedForkPd {
     s.jobs.get(j).sub, s.jobs.get(j).owned, not(s.jobs.get(j).cancelled), s.nCancels < MAX_CANCELS,
     s' = { ...s, nCancels: s.nCancels + 1 }.leaveJob(j),
   }
-  // batch_backend.rs:809-821: the handler of L got the token at the cap. It reads is_held and builds the continuation,
+  // batch_backend.rs:848-860: the handler of L got the token at the cap. It reads is_held and builds the continuation,
   // which sets the weak link (backend/submit.rs build_job).
   // is_held changes in schedule and in serve_held only, and the close phases read the link.
   action contStart = all {
@@ -1016,14 +1034,14 @@ module schedForkPd {
       .upd("L", o => { ...o, left: true })
     else s' = { ...s, cont: "done" }.flag(true, "replyCut").upd("L", o => { ...o, link: "" }).leaveJob("L"),
   }
-  // batch_backend.rs:822
+  // batch_backend.rs:861
   action contSubmit = all {
     s.cont == "submit", s.before(Set("held", "admit")),
     if (s.pending + reserved("F") <= CFG.limit or FIX_ANSWER_LIMIT > 0)
       s' = { ...s, cont: "cancel", queue: s.queue.append("F"), pending: s.pending + reserved("F") }.upd("F", o => { ...o, sub: true, owned: true, tracked: MAX_API == 0 })
     else s' = { ...s, cont: "done" }.flag(true, "replyCut").upd("L", o => { ...o, link: "" }).leaveJob("L"),
   }
-  // batch_backend.rs:823
+  // batch_backend.rs:862
   action contCancel = all { s.cont == "cancel", s' = { ...s, cont: "done" }.leaveJob("L") }
   // A second continuation of the same held job: the guard of append.rs:41-46 must refuse it while the first one waits.
   action secondAppend = all {
@@ -1056,7 +1074,7 @@ module schedForkPd {
     blocked: false, slow: false, epoch: 0, nextId: 1, arrivals: 0, pending: 0, counter: 1,
     reqs: JOBS.filter(j => rootOf(j) == j).mapBy(_ => { listed: false, flag: false, read: false, todo: Set(), end: "none" }), eng: Map(), cont: "idle", bad: Set(),
     nBusy: 0, nPend: 0, nFull: 0, nPauses: 0, nCancels: 0, nTicks: 0, nStops: 0, nReads: 0,
-    nReserves: 0, nApi: 0, nSlow: 0, nParts: 0,
+    nReserves: 0, nApi: 0, nSlow: 0, nParts: 0, nDead: 0,
   }
 
   pure def wants(x: State): Set[str] = Set("ok", "miss", "busy", "pending", "full").filter(w =>
@@ -1068,6 +1086,9 @@ module schedForkPd {
   pure def victims(x: State): Set[int] =
     if (CFG.pool and x.nPauses < MAX_PAUSES and x.eng.keys().size() > 1) x.eng.keys().union(Set(0)) else Set(0)
   pure def stoppers(x: State): Set[int] = if (x.nStops < MAX_STOPS) x.eng.keys().union(Set(0)) else Set(0)
+  // The leases of the pass that find no legal token. Each lease with a grammar can, also at its first token.
+  pure def deads(x: State, ids: Set[int]): Set[Set[int]] =
+    ids.filter(i => x.eng.get(i).gram).powerset().filter(d => d.size() <= MAX_DEAD - x.nDead)
 
   action step = any {
     nondet want = s.wants().oneOf()
@@ -1081,10 +1102,12 @@ module schedForkPd {
     nondet lease = s.prefills().oneOf()
     nondet victim = s.victims().oneOf()
     nondet stopper = s.stoppers().oneOf()
-    prefillOne(lease, victim, stopper),
+    nondet dead = s.deads(Set(lease)).oneOf()
+    prefillOne(lease, victim, stopper, dead),
     nondet victim = s.victims().oneOf()
     nondet stopper = s.stoppers().oneOf()
-    stepAll(victim, stopper),
+    nondet dead = s.deads(s.readyIds()).oneOf()
+    stepAll(victim, stopper, dead),
     nondet lease = s.prefills().oneOf()
     nondet victim = s.victims().oneOf()
     prefillPart(lease, victim),
@@ -1182,8 +1205,10 @@ module schedForkPd {
   val compileBudget = not(s.bad.contains("earlyCompileTimeout"))
   // A full queue (grammar compile queue, admission limit) does not end a reply that already gave output.
   val replyGoesOn = not(s.bad.contains("replyCut"))
-  // The client did not ask for an implicit grammar, so no refusal of an open and no slow compile ends the turn.
+  // The client did not ask for an implicit grammar, so no refusal of an open, no slow compile and no dead end ends the turn.
   val implicitGoesOn = not(s.bad.contains("grammarEndsTurn"))
+  // A job that lost its implicit grammar has no lease with a grammar any more, so it has one dead end at most.
+  val grammarStaysOff = s.eng.keys().forall(i => s.eng.get(i).gram implies not(s.jobs.get(s.eng.get(i).job).bare))
   // A later request does not take the slot of a job that waits for its implicit grammar.
   val implicitKeepsPlace = not(s.bad.contains("passedImplicit"))
   // No job waits for an implicit grammar that did not compile in IMPLICIT_WAIT.
@@ -1201,11 +1226,12 @@ module schedForkPd {
   val pausedFirst = not(s.bad.contains("passedPaused"))
   // A paused job resumes only after a lease ended or when no lease runs.
   val noThrash = not(s.bad.contains("resumeTooSoon"))
-  // A paused job that can resume does resume in the same pass.
-  pure def missedResume(x: State): bool = not(x.blocked) and x.paused.indices().exists(i => {
+  // A paused job that can resume does resume in the same pass. A blocked pool with no lease, or with a job that waits for its
+  // grammar, can mean that the engine refused this resume in this pass. The job then tries again in the next pass.
+  pure def missedResume(x: State): bool = x.paused.indices().exists(i => {
     val p = x.paused.nth(i)
     not(x.jobs.get(p.job).cancelled) and not(x.waitsAtCap(p)) and not(x.backsOff(p.job)) and x.slotFor(need(p.job)) != 0
-      and (x.active.keys() == Set() or p.ended)
+      and (if (x.blocked) p.ended and x.jobs.get(p.job).first < 0 else p.ended or x.active.keys() == Set())
       and range(0, i).select(k => need(x.paused.nth(k).job) <= x.slotFor(need(p.job))).length() == 0
   })
   val resumesInTime = not(s.bad.contains("missedResume"))
@@ -1295,6 +1321,21 @@ module schedForkPd {
   // The answer took the slot of its thought, or a sibling opened, with no grammar, because their first job lost it.
   val noBareAppend = not(s.activeJob("F") and s.active.get(s.idOf("F")).stepped and not(s.active.get(s.idOf("F")).ready) and s.jobs.get("L").bare)
   val noBareSibling = not(s.activeJob("S") and s.jobs.get("L").bare and s.nBusy + s.nPauses == 0)
+  // F9: a job goes on after a dead end while another lease runs.
+  val noDeadResume = not(s.nDead > 0 and s.nPauses == 0 and s.active.keys().size() > 1 and s.active.keys().exists(i => s.active.get(i).already > 0 and s.active.get(i).count > 0))
+  // A leader reached a dead end before its first token, and a sibling forked its second lease.
+  val noDeadLeader = not(s.pc == "admit" and s.nDead > 0 and s.nPauses == 0 and s.activeJob("S") and s.activeJob("L")
+    and s.active.get(s.idOf("L")).orig != 0 and s.active.get(s.idOf("L")).already == 0 and s.active.get(s.idOf("L")).count == 1)
+  // A sibling reached a dead end with the grammar that its leader lost before.
+  val noDeadSibling = not(s.paused.indices().exists(i => s.paused.nth(i).job == "S" and s.jobs.get("S").bare and s.paused.indices().exists(k =>
+    s.paused.nth(k).job == "L" and s.jobs.get("L").bare and s.paused.nth(k).epoch < s.paused.nth(i).epoch)))
+  // An answer reached a dead end in the slot of its thought and goes on.
+  val noDeadAnswer = not(s.nDead > 0 and s.activeJob("F") and s.jobs.get("F").bare and s.active.get(s.idOf("F")).already > 0)
+  // Two dead ends and a pause of the pool in one pass: the first job has the epoch before the two ends, and the victim the one after them.
+  val noDeadPair = not(s.pc == "late" and s.nDead > 1 and s.nPauses > 0 and s.paused.length() > 2
+    and s.paused.indices().exists(i => s.paused.nth(i).epoch == s.epoch) and s.paused.indices().exists(i => s.paused.nth(i).epoch == s.epoch - 2))
+  // The dead end of a grammar that the client asked for ends the reply in the middle.
+  val noDeadTurn = not(s.nDead > 0 and s.active.keys() != Set() and JOBS.exists(j => not(attr(j).soft) and s.jobs.get(j).ends == 1 and s.jobs.get(j).sent > 0 and s.jobs.get(j).sent < attr(j).max))
   // A kept slot waits for its continuation.
   val noKept = s.kept.length() == 0
   // A leader paused before its first token.

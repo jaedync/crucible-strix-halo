@@ -22,6 +22,17 @@
 
 namespace crucible {
 struct SnapshotChunk { uint8_t* host = nullptr; uint8_t* device = nullptr; };
+// Gives the list `idle` room for `chunks` chunks. False: no memory. The owners of an idle list call it before they count a
+// new chunk, so a chunk can always go back to its list: that happens in destructors, where no allocation may fail.
+inline bool SnapshotChunkRoom(std::vector<SnapshotChunk>& idle, size_t chunks) noexcept {
+  if (idle.capacity() >= chunks) return true;
+  try {
+    idle.reserve(std::max(chunks, 2 * idle.capacity()));
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
 
 class SnapshotChunkPool {
  public:
@@ -35,15 +46,13 @@ class SnapshotChunkPool {
   // budget, which admission already reserves). Chunks in use may pass it for a while (a disk write holds an evicted
   // snapshot, an earlier change); when they come back, the excess goes back to the system. Zero returns each released chunk at once.
   void SetPinnedLimit(size_t bytes) {
-    std::vector<SnapshotChunk> excess;
     {
       std::lock_guard lock(mutex_);
       pinned_limit_ = bytes;
       blocked_ = false;
-      excess = Trim();
     }
     wake_.notify_all();
-    Free(excess);
+    FreeExcess();
   }
   size_t IdleBytes() const {
     std::lock_guard lock(mutex_);
@@ -109,18 +118,23 @@ class SnapshotChunkPool {
 #if CRUCIBLE_DEBUG_NONFINITE & 2
     std::memset(chunk.host, 0xFF, kChunkBytes);
 #endif
-    std::lock_guard lock(mutex_);
-    ++pinned_;
-    return chunk;
+    {
+      std::lock_guard lock(mutex_);
+      if (SnapshotChunkRoom(idle_, pinned_ + 1)) {
+        ++pinned_;
+        return chunk;
+      }
+    }
+    HIP_OK_CLEANUP(hipHostFree(chunk.host));
+    throw std::bad_alloc();
   }
-  void Give(SnapshotChunk chunk) {
-    std::vector<SnapshotChunk> excess;
+  // ~PinnedChunk calls it. The idle list has room for every pinned chunk (SnapshotChunkRoom), so it takes no heap memory.
+  void Give(SnapshotChunk chunk) noexcept {
     {
       std::lock_guard lock(mutex_);
       idle_.push_back(chunk);
-      excess = Trim();
     }
-    Free(excess);
+    FreeExcess();
   }
 
  public:
@@ -178,44 +192,38 @@ class SnapshotChunkPool {
           }
         }
       } catch (const std::exception&) {}
-      std::vector<SnapshotChunk> excess;
       {
         std::lock_guard lock(mutex_);
         pinning_ = false;
-        bool stop = !chunk;
-        try {
-          if (chunk) {
-            idle_.push_back(*chunk);
-            ++pinned_;
-            chunk.reset();  // the pool holds it now
-            excess = Trim();  // a Take on the worker pinned at the same time and passed the limit
-          }
-        } catch (const std::exception&) {
-          stop = true;
+        if (!chunk || !SnapshotChunkRoom(idle_, pinned_ + 1)) {
+          blocked_ = true;
+        } else if ((pinned_ + 1) * kChunkBytes <= pinned_limit_) {  // else a Take on the worker pinned at the same time
+          idle_.push_back(*chunk);
+          ++pinned_;
+          chunk.reset();  // the pool holds it now
         }
-        if (stop) blocked_ = true;
       }
-      // HIP_OK_CLEANUP: ~PinnedChunk calls Give, and a destructor must not throw (a failure is counted).
       if (chunk) HIP_OK_CLEANUP(hipHostFree(chunk->host));  // the pool could not keep it
-      Free(excess);
+      FreeExcess();
     }
   }
-  // Under the lock: the idle chunks above the limit leave the pool.
-  std::vector<SnapshotChunk> Trim() {
-    std::vector<SnapshotChunk> excess;
-    while (!idle_.empty() && pinned_ * kChunkBytes > pinned_limit_) {
-      excess.push_back(idle_.back());
-      idle_.pop_back();
-      --pinned_;
-    }
-    return excess;
-  }
-  // Outside the lock: hipHostFree synchronizes the device, so a disk writer that frees hundreds of chunks must not
-  // stop the device worker's Take, Give and IdleBytes.
+  // The idle chunks above the limit leave the pool, one at a time: a list of them would take heap memory. Each free is
+  // outside the lock: hipHostFree synchronizes the device, so a disk writer that frees hundreds of chunks must not stop the
+  // device worker's Take, Give and IdleBytes.
   // HIP_OK_CLEANUP: Give (from ~PinnedChunk) calls it; a failed free is counted, and a C ABI call returns
   // CRUCIBLE_E_DEVICE for it.
-  static void Free(const std::vector<SnapshotChunk>& chunks) {
-    for (const auto& chunk : chunks) HIP_OK_CLEANUP(hipHostFree(chunk.host));
+  void FreeExcess() noexcept {
+    for (;;) {
+      SnapshotChunk chunk;
+      {
+        std::lock_guard lock(mutex_);
+        if (idle_.empty() || pinned_ * kChunkBytes <= pinned_limit_) return;
+        chunk = idle_.back();
+        idle_.pop_back();
+        --pinned_;
+      }
+      HIP_OK_CLEANUP(hipHostFree(chunk.host));
+    }
   }
   mutable std::mutex mutex_;
   std::vector<SnapshotChunk> idle_;
@@ -299,7 +307,7 @@ class LazyStaging {
     Lease() : chunk_(Instance().Acquire()) {}
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
-    ~Lease() { Instance().Release(chunk_); }
+    ~Lease() { Instance().Release(chunk_); }  // it takes no heap memory (SnapshotChunkRoom in Acquire)
     const SnapshotChunk& chunk() const { return chunk_; }
    private:
     SnapshotChunk chunk_;
@@ -319,12 +327,18 @@ class LazyStaging {
       }
     }
     const SnapshotChunk chunk = SnapshotChunkPool::Pin();
-    std::lock_guard lock(mutex_);
-    ++buffers_;
-    peak_ = std::max(peak_, ++leased_);
-    return chunk;
+    {
+      std::lock_guard lock(mutex_);
+      if (SnapshotChunkRoom(idle_, buffers_ + 1)) {
+        ++buffers_;
+        peak_ = std::max(peak_, ++leased_);
+        return chunk;
+      }
+    }
+    HIP_OK_CLEANUP(hipHostFree(chunk.host));
+    throw std::bad_alloc();
   }
-  void Release(SnapshotChunk chunk) {
+  void Release(SnapshotChunk chunk) noexcept {
     std::lock_guard lock(mutex_);
     idle_.push_back(chunk);
     --leased_;

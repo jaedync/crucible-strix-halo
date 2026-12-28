@@ -51,12 +51,49 @@ pub(super) struct Tracked<'s> {
     counted: usize,
     /// The scheduler knows the ID, so the first job can take it.
     reserved: bool,
+    /// The client rate-limit permit goes back before the final reply bytes, or when the handler unwinds.
+    permit: std::sync::Mutex<Option<crate::service::ClientPermit<'s>>>,
+    /// Set once `do_post` has run its explicit job-cancellation loop.
+    jobs_stopped: bool,
 }
 
-impl Tracked<'_> {
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        self.release_permit();
+        if let Some(registration) = self.registration.take() {
+            let entry = registration.entry().clone();
+            drop(registration);
+            if !self.jobs_stopped && !entry.is_cancelled() {
+                entry.cancel_jobs();
+            }
+        }
+    }
+}
+
+impl<'s> Tracked<'s> {
     /// For a choice or a branch of the request.
     pub(super) fn part_of(entry: Option<Arc<Entry>>) -> Self {
-        Tracked { entry, ..Default::default() }
+        Tracked {
+            registration: None,
+            entry,
+            counted: 0,
+            reserved: false,
+            permit: std::sync::Mutex::new(None),
+            jobs_stopped: false,
+        }
+    }
+
+    pub(super) fn set_permit(&mut self, permit: Option<crate::service::ClientPermit<'s>>) {
+        *self.permit.lock().unwrap_or_else(|e| e.into_inner()) = permit;
+    }
+
+    pub(super) fn release_permit(&self) {
+        drop(self.permit.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+
+    pub(super) fn finish(&mut self) {
+        self.jobs_stopped = true;
+        *self = Default::default();
     }
 
     pub(super) fn entry(&self) -> Option<Arc<Entry>> {
@@ -108,6 +145,7 @@ impl Tracked<'_> {
 
     /// Call it before the end of the reply goes out. After Ok, no cancel can reach the request.
     pub(super) fn settle(&self) -> Res<()> {
+        self.release_permit();
         match &self.registration {
             Some(registration) if registration.settle() => Ok(()),
             _ => self.check(),
@@ -127,7 +165,16 @@ impl<'s> Handler<'s> {
             client_request_id: self.client_request_id(),
         });
         let entry = Some(registration.entry().clone());
-        self.tracked = Tracked { registration: Some(registration), entry, counted: 0, reserved: id.is_some() };
+        let permit = self.tracked.permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.tracked.jobs_stopped = true;
+        self.tracked = Tracked {
+            registration: Some(registration),
+            entry,
+            counted: 0,
+            reserved: id.is_some(),
+            permit: std::sync::Mutex::new(permit),
+            jobs_stopped: false,
+        };
     }
 
     /// The caller left, or an API call cancelled the request.
@@ -149,12 +196,14 @@ impl<'s> Handler<'s> {
         }
         let error =
             ApiError::status("The request was cancelled.", CLIENT_CLOSED_REQUEST).with_code("request_cancelled");
-        // The caller can be gone too.
+        // The caller can be gone too; never emit a second status line after response headers started.
         let _ = if started {
             self.stream_error(&error)
-        } else {
+        } else if !self.wire.response_started {
             let body = self.error_body(&error);
             self.wire.send_json(error.status, &body, &[])
+        } else {
+            Ok(())
         };
         Ok(())
     }
@@ -184,6 +233,7 @@ impl<'s> Handler<'s> {
     fn requests_reply(&mut self) -> Result<Dict, ApiError> {
         self.local_host()?;
         self.authorize()?;
+        self.reject_transfer_encoding()?;
         let target = self.req.path.clone();
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         let not_found = || ApiError::status("This endpoint is not supported.", 404);

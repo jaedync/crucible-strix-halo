@@ -1626,7 +1626,32 @@ static void SameTurnSharedFrontier() {
   assert(roomy.Hit(ids) == 8);
 }
 
+// Security review M-3: the age of a lost record comes from a file. An infinite age or a NaN is not an age: the list ends
+// there, so no time of the cache becomes infinite.
+static void LedgerAgeIsFinite() {
+  const auto ids = Tokens(1, 40);
+  Cache source;
+  source.cache.NoteStop(ids, source.policy, ids.size(), 1, true);
+  const auto bytes = source.cache.LedgerBytes();
+  // The magic (8 bytes), two counts (u64, u32), then of the first record: three bytes and three u64 before the age.
+  const size_t at = 8 + 12 + 3 + 24;
+  assert(bytes.size() > at + sizeof(double));
+  const auto records = [&](double age) {
+    auto copy = bytes;
+    std::memcpy(copy.data() + at, &age, sizeof age);
+    Cache cache;
+    const size_t read = cache.cache.LoadLedgerBytes(copy, false);
+    assert(cache.cache.LostRecords() == read);
+    return read;
+  };
+  assert(records(0) == 1 && records(3600.5) == 1 && records(std::numeric_limits<double>::max()) == 1);
+  assert(records(-1) == 0 && records(-std::numeric_limits<double>::infinity()) == 0);
+  assert(records(std::numeric_limits<double>::infinity()) == 0);
+  assert(records(std::numeric_limits<double>::quiet_NaN()) == 0);
+}
+
 int main() {
+  LedgerAgeIsFinite();
   TightRestoreBudget();
   SameTurnSharedFrontier();
   AdvanceFrontierAtHostReserve();

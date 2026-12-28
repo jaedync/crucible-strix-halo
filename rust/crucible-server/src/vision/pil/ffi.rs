@@ -31,8 +31,14 @@ extern "C" {
     pub fn pil_inflate_free(handle: *mut c_void);
     pub fn pil_crc32(crc: c_ulong, data: *const u8, len: usize) -> c_ulong;
 
-    pub fn pil_webp_new(bytes: *const u8, size: usize) -> *mut PilWebp;
-    pub fn pil_webp_info(webp: *const PilWebp, width: *mut c_uint, height: *mut c_uint, rgba: *mut c_int);
+    pub fn pil_webp_probe(
+        bytes: *const u8,
+        size: usize,
+        width: *mut c_uint,
+        height: *mut c_uint,
+        rgba: *mut c_int,
+    ) -> c_int;
+    pub fn pil_webp_new(bytes: *const u8, size: usize, max_pixels: u64) -> *mut PilWebp;
     pub fn pil_webp_next(webp: *mut PilWebp) -> *const u8;
     pub fn pil_webp_free(webp: *mut PilWebp);
 }

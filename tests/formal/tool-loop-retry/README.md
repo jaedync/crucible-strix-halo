@@ -1,5 +1,7 @@
 # Held tool calls, retry and grammar recovery
 
+Parent: [tests/formal/README.md](../README.md).
+
 A client must receive one answer. A retry must never replace output that the client has already received.
 A loop must release its lease. A grammar that the server adds must not turn a valid request into an HTTP error.
 A failure here can duplicate a tool call, keep a slot busy, or discard a reply.
@@ -12,19 +14,19 @@ The Rust tests replay the traces against the implementation.
 ## Finding: an implicit grammar ended the request
 
 1. The server adds a lazy grammar for a non-strict NemoChonk tool in auto mode.
-   See `structured.rs:506-514,619-625` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
+   See `structured.rs:946-955,1043-1055` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
 2. After `[TOOL_CALLS]read`, only `[ARGS]` can follow. A negative infinity masks that token in the test row.
    The sampler excludes masked logits. Other tokens still have finite logits.
 3. The CPU probe uses the production Tekken loader, XGrammar compiler and `ChooseKeyed`.
    With finite logits it selects token 32. After rollback, the masked row produces `constraint_dead_end`.
-   See `engine/runtime/constraint_xgr.cc:902,1001-1078` and `engine/runtime/constraint.h:491-498,506-544`.
+   See `engine/runtime/constraint_xgr.cc:907,1006-1083` and `engine/runtime/constraint.h:491-498,506-544`.
 4. The NemoChonk backend reports an error for that lease (`engine/ffi/nemochonk_backend.h:1279-1313`).
    The engine removes the lease (`engine/ffi/nemochonk_serve.cc:546-619,674-678`).
    The adapter sends the generation, request ID and recoverable flag (`engine/ffi/plugin_batch_serve.h:323-348`).
    The HTTP test feeds the same error through the CPU batch fixture after two tokens.
    At `15c729e`, `sched/batch/command.rs:228-246` accepted the error and `sched/batch/events.rs:548-558` returned status 503.
-   The real listener returned HTTP 503 instead of 200 (`handler.rs:202-216`).
-5. Commit `dd54c8d` drops the implicit constraint once. It returns the old slot and resumes the job with the committed prefix.
+   The real listener returned HTTP 503 instead of 200 (`handler.rs:203-219`).
+5. Commit `8fbe702` (#506) drops the implicit constraint once. It returns the old slot and resumes the job with the committed prefix.
    The new open preserves the displayed request ID and uses the remaining token budget. A peer need not finish first.
    The HTTP test checks the two opens, the six remaining tokens and the final count of eight in both modes.
    The scheduler test covers a previous pause, a second dead end, explicit constraints and recoverable `kv_pool_busy:` errors.
@@ -79,7 +81,7 @@ That header made a replacement unsafe. The parser now holds the header too.
 - The handler replay uses the scripted jobs in `handler/tests/jobs.rs:42-57,215-272`.
   It samples actual writes at each job read and cancel. It checks emitted blocks, the replacement prompt, cancellation, retry counts and the final reply.
   A child test process sets `CRUCIBLE_EXACT=1` to avoid changing other tests.
-- The slot replay drives `Batch` through `ScriptLink` (`sched/link.rs:442-455`).
+- The slot replay drives `Batch` through `ScriptLink` (`sched/link.rs:530-543`).
   It checks active and free slots, completion epochs and cancellation after each action. It checks the actual prompt at each recovery open.
   The scheduler projection uses a stop token for normal release. The handler projection checks the full output and finish reason.
   These projections share the trace and cancellation observations, not a live engine. The separate HTTP test exercises both layers together.
@@ -96,14 +98,17 @@ The runner changes only the temporary copy. The replay caught the removal of the
 
 ## Reproduce on a CPU
 
-Start at the repository root. Set `FV_MJS` to `scripts/fv.mjs` from the `formal-verification` skill.
-Use Quint 0.33.1. The CPU sampler probe needs CMake, Ninja, a C++20 compiler and Python 3.
+Start at the repository root.
+Use Quint 0.33.1 for model verification and trace generation.
+The CPU sampler probe needs CMake, Ninja, a C++20 compiler, and Python 3.
 
 ```sh
-node "$FV_MJS" check tests/formal/tool-loop-retry --trace
-node "$FV_MJS" traces tests/formal/tool-loop-retry
-node "$FV_MJS" drift tests/formal/tool-loop-retry
 python3 -I tests/formal/tool-loop-retry/run_implicit_probe.py
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- replay_tool_loop_traces an_implicit_decode_dead_end an_implicit_dead_end_reopens_once
 python3 -I tests/formal/tool-loop-retry/code_mutants.py
 ```
+
+Run `quint verify --backend=tlc` on `toolLoopRetry.qnt` using the variants and invariants in `fv.json`.
+Run `quint run --mbt` on `toolLoopRetry.qnt` using `fv.json` to rebuild `traces.itf.jsonl.gz`.
+See [tests/formal/README.md](../README.md#how-to-run-checks).
+Check covered-file drift against `syncCommit` in `fv.json` with `git diff --name-only`.
