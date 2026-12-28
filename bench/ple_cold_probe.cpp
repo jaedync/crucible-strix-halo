@@ -5,7 +5,7 @@
 // absent from the page cache (mincore) are used, so every trial is cold. "drop" first sends
 // POSIX_FADV_DONTNEED for the whole file (clean pages only; no root; other readers see misses).
 // Strategies: f0 f1 f2 (PleHostTable::Gather, fetch mode 0, 1, 2)  fault  willneed  hot (second pass, rows resident)  readahead  fadvise  tfault:N  pread:N
-// N = threads. Each result is compared with a pread of the same rows.
+// N = threads; f1:N and f2:N keep at most N reads in flight. Each result is compared with a pread of the same rows.
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
       else if (name == "pread") ThreadsPread(c, rows, arg, out.data());
       else if (name == "f0" || name == "f1" || name == "f2") {  // ple_host.h Gather, fetch mode 0, 1, 2
         if (!table) table = std::make_unique<crucible::PleHostTable>(path, c.row, std::vector<crucible::PleSegment>{{0, c.nrows, (uint64_t)c.off}});
-        table->SetFetch(name[1] - '0');
+        table->SetFetch(name[1] - '0', arg);
         table->Gather(rows.data(), rows.size(), out.data());
       }
       else { std::fprintf(stderr, "unknown strategy %s\n", s.c_str()); return 2; }

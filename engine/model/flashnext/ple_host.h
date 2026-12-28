@@ -17,6 +17,13 @@
 // are in flight while the rows of this block are copied. Mode 2 also splits a gather
 // of 160 rows or more over the 16 gather parts, so the reads and the copies run in
 // parallel even when a hint does not queue a read. The copied bytes are the same.
+//
+// CRUCIBLE_PLE_FETCH=MODE,inflight=N (mode 1 or 2, N in 1..2048, default off): at most N reads in flight, for a drive
+// that gets slower with a deep queue. One read is the hint of one row (1 or 2 adjacent pages). A gather shares N over
+// its parts. The hint thread waits for the read N rows back before it sends the next one, and it sends none while a
+// gather runs. The reads that it sent before the gather started still finish: at most N more at that moment. The hint
+// thread forgets its sent rows when its queue is empty, so the same holds for a Hint right after the last one ended. The
+// best N depends on the drive; a low one leaves its queue half empty (bench/ple_cold_probe.cpp measures it: f1:N).
 #pragma once
 #include <fcntl.h>
 #include <pthread.h>
@@ -31,11 +38,14 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -49,6 +59,36 @@ struct PleSegment {
   uint64_t file_offset;
   int file_idx = 0;
 };
+
+// The value of CRUCIBLE_PLE_FETCH: "MODE" or "MODE,inflight=N". inflight 0 is no limit.
+struct PleFetchConfig {
+  static constexpr int kMaxInflight = 2048;
+  int mode = 0, inflight = 0;
+  bool Valid() const {
+    return mode >= 0 && mode <= 2 && inflight >= 0 && inflight <= kMaxInflight && (inflight == 0 || mode > 0);
+  }
+};
+// text: the switch text, or nullptr when it is unset.
+inline PleFetchConfig ParsePleFetch(const char* text) {
+  PleFetchConfig out;
+  if (!text) return out;
+  const auto number = [](const std::string& s) {
+    const bool digits = !s.empty() && s.size() <= 4 && s.find_first_not_of("0123456789") == std::string::npos;
+    return digits ? std::atoi(s.c_str()) : -1;
+  };
+  const std::string value = text, key = "inflight=";
+  const size_t comma = value.find(',');
+  out.mode = number(value.substr(0, comma));
+  if (comma != std::string::npos) {
+    const std::string option = value.substr(comma + 1);
+    out.inflight = option.starts_with(key) ? number(option.substr(key.size())) : -1;
+    if (out.inflight == 0) out.inflight = -1;  // leave the option out for no limit
+  }
+  if (!out.Valid())
+    throw std::invalid_argument("CRUCIBLE_PLE_FETCH needs 0, 1 or 2, or 1,inflight=N or 2,inflight=N with N within 1.." +
+                                std::to_string(PleFetchConfig::kMaxInflight));
+  return out;
+}
 
 // Persistent workers: thread creation would cost more than a hot gather.
 class GatherPool {
@@ -121,8 +161,9 @@ class PleHostTable {
   static constexpr size_t kPage = 4096;
   // Fetch modes: a part hints kFetchAhead blocks of kFetchBlock rows before it copies the first, then one block per
   // copied block. At most kParts x kFetchAhead x kFetchBlock = 2,048 rows (up to 2 pages each, for a row on a page
-  // edge) are in flight at any time. A plain gather has every page of its slice in flight. Mode 2 splits gathers of
-  // kFetchParMin rows (10 tokens) or more; decode and verify gathers (up to 8 tokens) stay on one thread.
+  // edge) are in flight at any time; an inflight limit lowers it. A plain gather has every page of its slice in flight.
+  // Mode 2 splits gathers of kFetchParMin rows (10 tokens) or more; decode and verify gathers (up to 8 tokens) stay on
+  // one thread.
 #ifdef PLE_FETCH_BLOCK_FOR_BENCH  // bench/ple_cold_probe.cpp sweeps the block size at build time
   static constexpr size_t kFetchBlock = PLE_FETCH_BLOCK_FOR_BENCH;
 #else
@@ -206,17 +247,39 @@ class PleHostTable {
   // Diagnostic sums over all parts since construction (nanoseconds, pages).
   // max_ahead_rows: the most rows that a fetch part hinted and had not yet copied. major_faults: major faults of the
   // gather threads while they copy (a plain gather counts the copy phase only).
+  // gather_peak: the most rows in flight in one fetch gather, as the sum of the peaks of its parts (an upper bound).
+  // With an inflight limit: hint_peak is the most rows that the hint thread had sent and not yet waited for, hint_rows
+  // are the rows that it sent, and hint_waits counts its pauses for a gather.
   struct Stats {
     std::atomic<uint64_t> hint_ns{0}, copy_ns{0}, fresh_pages{0}, major_faults{0}, max_ahead_rows{0};
+    std::atomic<uint64_t> gather_peak{0}, hint_peak{0}, hint_rows{0}, hint_waits{0};
   };
   Stats& stats() { return stats_; }
 
   // 0: plain gather (default); 1: hint every page in blocks; 2: also split gathers of kFetchParMin rows or more.
-  void SetFetch(int mode) {
-    if (mode < 0 || mode > 2) throw std::invalid_argument("PLE fetch mode must be 0, 1 or 2");
-    fetch_.store(mode, std::memory_order_relaxed);
+  // inflight: the most reads in flight (modes 1 and 2); 0 is no limit. Set it between gathers.
+  void SetFetch(int mode, int inflight = 0) { SetFetch(PleFetchConfig{mode, inflight}); }
+  void SetFetch(PleFetchConfig config) {
+    if (!config.Valid())
+      throw std::invalid_argument("PLE fetch mode must be 0, 1 or 2, and only 1 and 2 take a read limit");
+    fetch_.store(config, std::memory_order_relaxed);
   }
-  int Fetch() const { return fetch_.load(std::memory_order_relaxed); }
+  int Fetch() const { return fetch_.load(std::memory_order_relaxed).mode; }
+  int Inflight() const { return fetch_.load(std::memory_order_relaxed).inflight; }
+
+  // While one lives, the hint thread sends no read (only with an inflight limit). Each Gather holds one.
+  class HintPause {
+   public:
+    explicit HintPause(PleHostTable& table) : table_(table) { table_.gathers_.fetch_add(1); }
+    ~HintPause() {
+      if (table_.gathers_.fetch_sub(1) == 1) table_.gathers_.notify_all();
+    }
+    HintPause(const HintPause&) = delete;
+    HintPause& operator=(const HintPause&) = delete;
+
+   private:
+    PleHostTable& table_;
+  };
 
   // Tests and benches only: unmaps the file's pages from this process and drops the clean page-cache pages of
   // this one file (POSIX_FADV_DONTNEED), so the next read is cold. The engine never calls it.
@@ -284,8 +347,10 @@ class PleHostTable {
   void Gather(const int64_t* rows, size_t n, uint8_t* out) {
     for (size_t i = 0; i < n; ++i)
       if (rows[i] < 0 || rows[i] >= rows_) throw std::out_of_range("PLE row index is out of range");
-    const int fetch = Fetch();
-    if (fetch > 0) {
+    const PleFetchConfig fetch = fetch_.load(std::memory_order_relaxed);
+    if (fetch.mode > 0) {
+      std::optional<HintPause> pause;
+      if (fetch.inflight) pause.emplace(*this);
       GatherFetch(rows, n, out, fetch);
       return;
     }
@@ -314,15 +379,22 @@ class PleHostTable {
     return {it->file_idx, it->file_offset + size_t(r - it->first_row) * row_};
   }
 
-  void GatherFetch(const int64_t* rows, size_t n, uint8_t* out, int mode) {
-    const bool split = n >= kPoolRows || (mode >= 2 && n >= kFetchParMin);
+  void GatherFetch(const int64_t* rows, size_t n, uint8_t* out, PleFetchConfig fetch) {
+    const size_t limit = size_t(fetch.inflight);
+    // One read at a time needs one part.
+    const bool split = limit != 1 && (n >= kPoolRows || (fetch.mode >= 2 && n >= kFetchParMin));
+    gather_ahead_ = 0;
     if (!split) {
-      FetchPart(rows, 0, n, out);
-      return;
+      FetchPart(rows, 0, n, out, limit);
+    } else {
+      if (!pool_) pool_ = std::make_unique<GatherPool>(kParts - 1);
+      // A limit below the part count uses fewer parts, so each has at least one read.
+      const int parts = limit ? int(std::min(size_t(pool_->Parts()), limit)) : pool_->Parts();
+      pool_->Run([&](int k) {
+        if (k < parts) FetchPart(rows, n * k / parts, n * (k + 1) / parts, out, limit / parts);
+      });
     }
-    if (!pool_) pool_ = std::make_unique<GatherPool>(kParts - 1);
-    const int parts = pool_->Parts();
-    pool_->Run([&](int k) { FetchPart(rows, n * k / parts, n * (k + 1) / parts, out); });
+    RaiseTo(stats_.gather_peak, gather_ahead_);
   }
 
   void HintRow(int64_t r) const {
@@ -335,7 +407,8 @@ class PleHostTable {
   // Rows [b, e): every page is hinted (no seen filter), kFetchAhead blocks ahead of the copy. A page that is
   // resident, or already queued, costs one cheap call; a page that was evicted is read again, in flight with the
   // others, so the copy takes minor faults on pages whose read is queued. Without out, only the hints are sent.
-  void FetchPart(const int64_t* rows, size_t b, size_t e, uint8_t* out) {
+  // limit: the most rows that this part hints and has not yet copied (0: the kFetchAhead blocks).
+  void FetchPart(const int64_t* rows, size_t b, size_t e, uint8_t* out, size_t limit = 0) {
     const auto t0 = std::chrono::steady_clock::now();
     const long major0 = out ? MajorFaults() : 0;
     std::chrono::steady_clock::duration hint_time{};
@@ -350,11 +423,14 @@ class PleHostTable {
       stats_.fresh_pages += e - b;
       return;
     }
+    const size_t ahead = limit ? std::min(limit, kFetchAhead * kFetchBlock) : kFetchAhead * kFetchBlock;
+    // With a limit the part refills after ahead / 8 rows, so a small limit stays close to full.
+    const size_t block = limit ? std::max<size_t>(1, ahead / 8) : kFetchBlock;
     uint64_t max_ahead = 0;
-    for (size_t s = b; s < e; s += kFetchBlock) {
-      hint_to(std::min(e, s + kFetchAhead * kFetchBlock));
+    for (size_t s = b; s < e; s += block) {
+      hint_to(std::min(e, s + ahead));
       max_ahead = std::max<uint64_t>(max_ahead, hinted - s);
-      const size_t end = std::min(e, s + kFetchBlock);
+      const size_t end = std::min(e, s + block);
       for (size_t i = s; i < end; ++i) {
         const RowLoc loc = Locate(rows[i]);
         std::memcpy(out + i * row_, files_[size_t(loc.file_idx)].base + loc.offset, row_);
@@ -365,8 +441,37 @@ class PleHostTable {
     stats_.hint_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(hint_time).count();
     stats_.copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0 - hint_time).count();
     stats_.fresh_pages += e - b;
-    uint64_t seen = stats_.max_ahead_rows.load(std::memory_order_relaxed);
-    while (max_ahead > seen && !stats_.max_ahead_rows.compare_exchange_weak(seen, max_ahead)) {}
+    RaiseTo(stats_.max_ahead_rows, max_ahead);
+    gather_ahead_ += max_ahead;
+  }
+  static void RaiseTo(std::atomic<uint64_t>& peak, uint64_t value) {
+    uint64_t seen = peak.load(std::memory_order_relaxed);
+    while (value > seen && !peak.compare_exchange_weak(seen, value)) {}
+  }
+
+  // The hint thread with an inflight limit: sent holds the rows whose reads it has not waited for, the oldest first.
+  // With `limit` of them, it reads the bytes of the oldest one before it sends the next: the fault waits for that read.
+  // Each step first looks for the stop of the table and for a gather: while one runs, it sends and reads no row.
+  void HintLimited(const std::vector<int64_t>& rows, size_t limit, std::deque<int64_t>& sent) {
+    for (size_t i = 0; i < rows.size();) {
+      if (hint_stop_) return;
+      if (const int running = gathers_.load()) {
+        ++stats_.hint_waits;
+        gathers_.wait(running);
+      } else if (sent.size() >= limit) {
+        const RowLoc loc = Locate(sent.front());
+        const volatile uint8_t* p = files_[size_t(loc.file_idx)].base + loc.offset;
+        (void)p[0];
+        (void)p[row_ - 1];
+        sent.pop_front();
+      } else {
+        HintRow(rows[i]);
+        sent.push_back(rows[i++]);
+        ++stats_.hint_rows;
+        RaiseTo(stats_.hint_peak, sent.size());
+      }
+    }
+    stats_.fresh_pages += rows.size();
   }
 
   // The first touch of a page queues its read with MADV_WILLNEED, so one thread
@@ -446,20 +551,28 @@ class PleHostTable {
 
   void HintLoop() {
     setpriority(PRIO_PROCESS, 0, 19);  // this thread only (Linux thread id 0 = caller)
+    std::deque<int64_t> sent;  // HintLimited
     for (;;) {
       std::vector<int64_t> piece;
+      PleFetchConfig fetch;
+      size_t limit = 0;
       {
         std::unique_lock<std::mutex> lock(hint_mu_);
+        if (hint_pos_ >= hints_.size()) sent.clear();  // the next hints can come much later, with these pages evicted
         hint_wake_.wait(lock, [&] { return hint_stop_ || hint_pos_ < hints_.size(); });
         if (hint_stop_) return;
+        fetch = fetch_.load(std::memory_order_relaxed);
+        limit = size_t(fetch.inflight);
+        if (!limit) sent.clear();
         // Small pieces let a newer Hint replace the rest soon.
-        const size_t n = std::min(kHintPiece, hints_.size() - hint_pos_);
+        const size_t n = std::min(limit ? std::min(limit, kHintPiece) : kHintPiece, hints_.size() - hint_pos_);
         piece.assign(hints_.begin() + hint_pos_, hints_.begin() + hint_pos_ + n);
         hint_pos_ += n;
       }
       piece.erase(std::remove_if(piece.begin(), piece.end(), [&](int64_t r) { return r < 0 || r >= rows_; }),
                   piece.end());
-      if (Fetch() > 0) FetchPart(piece.data(), 0, piece.size(), nullptr);
+      if (limit) HintLimited(piece, limit, sent);
+      else if (fetch.mode > 0) FetchPart(piece.data(), 0, piece.size(), nullptr);
       else Part(piece.data(), 0, piece.size(), nullptr);
     }
   }
@@ -481,7 +594,9 @@ class PleHostTable {
   };
   const size_t row_;
   std::vector<MappedFile> files_;
-  std::atomic<int> fetch_{0};
+  std::atomic<PleFetchConfig> fetch_{PleFetchConfig{}};
+  std::atomic<int> gathers_{0};  // HintPause objects alive
+  std::atomic<uint64_t> gather_ahead_{0};  // the sum of the part peaks of the running fetch gather
   int64_t rows_ = 0;
   std::vector<PleSegment> segs_;
   std::unique_ptr<std::atomic<uint64_t>[]> seen_;
@@ -497,7 +612,7 @@ class PleHostTable {
   std::condition_variable hint_wake_;
   std::vector<int64_t> hints_;
   size_t hint_pos_ = 0;
-  bool hint_stop_ = false;
+  std::atomic<bool> hint_stop_{false};  // set under hint_mu_; HintLimited reads it without the lock
   std::exception_ptr front_error_;
   bool front_job_ = false, front_done_ = false, front_running_ = false, front_stop_ = false;
   std::unique_ptr<GatherPool> pool_;

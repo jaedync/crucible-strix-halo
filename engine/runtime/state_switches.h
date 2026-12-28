@@ -40,7 +40,7 @@ inline constexpr StateSwitchRule kStateSwitchRules[] = {
   {"CRUCIBLE_PF_OUT", false, "output path of pfbench; the serve path never reads it"},
   {"CRUCIBLE_PF_PRUNE", false, "drops the last layer's FFN rows that no logit needs; the state rows of attention and GDN are written before it; the gate arm neutral sets 0"},
   {"CRUCIBLE_PF_TILES", true, "prefill GEMM tile shapes can regroup the K loop of a GEMM; the registry calls it bitwise, but the gate arm neutral cannot set it (the valid sets are tuned per pack), so nothing shows equal bytes"},
-  {"CRUCIBLE_PLE_FETCH", false, "how the host gather of the PLE table reads pages (hints and parts); same bytes"},
+  {"CRUCIBLE_PLE_FETCH", false, "how the host gather of the PLE table reads pages (hints, parts and the inflight limit); same bytes"},
   {"CRUCIBLE_PLE_TRACE", false, "gather timings on stderr"},
   {"CRUCIBLE_PROFILE", false, "stage timings on stderr"},
   {"CRUCIBLE_QSA_CAPTURE_AT", true, "capture of attention tensors; it can select another QSA path while it runs, so a state written under capture stays apart"},
