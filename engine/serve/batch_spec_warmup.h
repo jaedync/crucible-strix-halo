@@ -45,7 +45,6 @@ void BatchSpecDecoderT<E>::Open(uint64_t id, int slot, const crucible::ServeRequ
     if (!extending || !same_tenant || !engine_.DFlashExtend(slot, int(r.ids.size()), int(cached)))
       engine_.DFlashStart(slot, int(r.ids.size()));
     state.dflash = true; state.mtp_off = true; state.value = false;
-    state.spec = crucible::SpanDraftDepth(r.spec, crucible::NeuralSpanRows(engine_.SpanRows()));
     // HTTP API defaults omitted draft_q to kDefaultDraftQ (0.30, MTP default); route default DFlash2
     // requests through the calibrated Logistic Dinkelbach verify-width selector (kDFlashDefaultDraftQ).
     if (std::fabs(r.draft_q - double(crucible::kDefaultDraftQ)) < 1e-6) {

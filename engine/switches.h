@@ -106,7 +106,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_ROUTER_BIAS", K::kProfile, "unset", "model", 0, 0, SR, "thinking-phase MoE router bias delta sidecar (crucible.router_bias.1, read only)"},
   {"CRUCIBLE_ROUTE_DUMP", K::kDiagnostic, "unset", "runtime", 0, 0, S, "appends every MoE routing record to a file"},
   {"CRUCIBLE_SERVE_PROFILE", K::kDiagnostic, "0", "serve", 0, 0, S, "packed-pass timings on stderr every N passes"},
-  {"CRUCIBLE_SPEC_SPAN", K::kExactSpeed, "16", "serve", 0, 20, SR, "most rows of one single-session verify span, 8..16 (default 16): a request at lookup 7 copies up to N - 1 tokens while its copies are accepted, and at most 7 after a miss; 8 is the rollback; a named span above 8 also lets a DFlash2 draft block grow to it; bitwise equal"},
+  {"CRUCIBLE_SPEC_SPAN", K::kExactSpeed, "16", "serve", 0, 20, SR, "most rows of one single-session verify span, 8..16 (default 16): a request at lookup 7 copies up to N - 1 tokens while its copies are accepted, and at most 7 after a miss; 8 is the rollback; a named span above 8 also lets solo neural MTP and DFlash2 draft blocks grow to it; bitwise equal"},
   {"CRUCIBLE_SPEC_STATS", K::kDiagnostic, "off", "serve", 0, 0, S, "draft counts on stderr"},
   {"CRUCIBLE_STATE_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy state cache 0..6"},
   {"CRUCIBLE_STATIC_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy static cache 0..4"},

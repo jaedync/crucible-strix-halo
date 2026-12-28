@@ -11,7 +11,7 @@
 
 namespace crucible {
 
-inline constexpr int kDraftValueRows = 16;
+inline constexpr int kDraftValueRows = 16;  // matches kSpecSpanMax (engine/runtime/spec_span.h)
 inline constexpr int kDraftBuckets = 8;
 
 // Margin buckets of DraftAcceptProb and SampledDepthConfidence (same edges and values).
@@ -44,7 +44,9 @@ struct DraftCosts {
     c.mtp_ms = 0.88f;
     return c;
   }
-  // Single-stream Qwen4-35B-A3B defaults (4.08bpw-hq, Strix Halo gfx1151, R=1..16 verify sweep).
+  // Single-stream Qwen4-35B-A3B defaults (4.08bpw-hq, Strix Halo gfx1151, R=1..8 verify sweep;
+  // R=9..16 linearly extrapolated pending a silicon sweep. Note OverlappingMtpWindowFits disables
+  // AsyncHead overlap for R >= 9).
   static DraftCosts Qwen4() {
     DraftCosts c;
     c.verify_ms = {0.f,  15.2f, 17.6f, 19.9f, 22.1f, 24.2f, 26.0f, 27.7f, 29.6f,
