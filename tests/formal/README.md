@@ -22,7 +22,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 
 ## How to run checks
 
-- **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify` with the configurations in `fv.json` whenever a specification or covered state machine changes.
+- **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify --backend=tlc` with the configurations in `fv.json` whenever a specification or covered state machine changes.
 - **C++ conformance replay and mutants:** Five suites test C++ headers (`hy41-paged-kv`, `pd-usb4-lease`, `psi-contraction`, `qsa-kv-slab`, and `state-spill`). Run each suite's `replay.py` under ASan and UBSan. Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
 - **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root:
 
