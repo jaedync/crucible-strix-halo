@@ -4,7 +4,9 @@
 #include "../../exl3/host_exl3.h"
 #include <array>
 #include <future>
+#include <span>
 #include <sstream>
+#include <utility>
 
 namespace crucible::nemochonk::trunk {
 struct Matrix {
@@ -71,8 +73,7 @@ inline constexpr const char* kShardHash[]={
     "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
     "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54"};
 
-inline std::string ShardDigest(const std::string& path) {
-  File f(path);
+inline std::string ShardDigest(const File& f) {
   Sha256 hash;
   std::vector<uint8_t> buf(8<<20);
   for (uint64_t off=0;off<f.size;off+=buf.size()) {
@@ -82,13 +83,38 @@ inline std::string ShardDigest(const std::string& path) {
   }
   return hash.HexDigest();
 }
-inline void VerifyBase(const std::string& root) {
-  ValidateParams(ReadText(root+"/params.json"));
-  Require(ShardDigest(root+"/consolidated.safetensors.index.json")==kIndexHash,"trunk base index mismatch");
+inline std::string ShardDigest(const std::string& path) { return ShardDigest(File(path)); }
+inline void VerifyShards(const ShardFiles& shards, std::span<const char* const, 4> expected) {
   std::array<std::future<std::string>, 4> jobs;
   for (int i=0;i<4;++i)
-    jobs[i]=std::async(std::launch::async,[path=root+"/"+Shard(i)] { return ShardDigest(path); });
-  for (int i=0;i<4;++i) Require(jobs[i].get()==kShardHash[i],"trunk base shard mismatch");
+    jobs[i]=std::async(std::launch::async,[&file=shards[i]] { return ShardDigest(file); });
+  for (int i=0;i<4;++i) Require(jobs[i].get()==expected[i],"trunk base shard mismatch");
+}
+inline void VerifyBase(const BaseCheckpoint& base) {
+  ValidateParams(base.params);
+  Sha256 hash;
+  hash.Update(reinterpret_cast<const uint8_t*>(base.index.data()),base.index.size());
+  Require(hash.HexDigest()==kIndexHash,"trunk base index mismatch");
+  VerifyShards(base.shards,kShardHash);
+}
+// The sidecar loader knows only the root path. While Weights holds this scope, VerifyBase(root) hashes the
+// descriptors that Weights reads later, not a second open of the same paths.
+class BaseScope {
+ public:
+  explicit BaseScope(const BaseCheckpoint& base) : outer_(std::exchange(current_, &base)) {}
+  BaseScope(const BaseScope&) = delete;
+  BaseScope& operator=(const BaseScope&) = delete;
+  ~BaseScope() { current_ = outer_; }
+  static const BaseCheckpoint* Find(const std::string& root) {
+    return current_ && current_->root == root ? current_ : nullptr;
+  }
+ private:
+  const BaseCheckpoint* outer_;
+  inline static thread_local const BaseCheckpoint* current_ = nullptr;
+};
+inline void VerifyBase(const std::string& root) {
+  if (const BaseCheckpoint* open = BaseScope::Find(root)) return VerifyBase(*open);
+  VerifyBase(BaseCheckpoint(root));
 }
 
 enum class NativePrefill : uint8_t {
