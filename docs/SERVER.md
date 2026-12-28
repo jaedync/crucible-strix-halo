@@ -218,7 +218,7 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | --- | --- |
 | `system` (string or text blocks) or `system` message | First `system` message |
 | User `text` and `image` blocks, or string content | One `user` message (images active when vision loads) |
-| User `tool_result` blocks | One `tool` message each before user text (`tool_call_id = tool_use_id`; `is_error: true` prefixes `Error: `) |
+| User `tool_result` blocks | One `tool` message each before user text (`tool_call_id = tool_use_id`; `is_error: true` prefixes `Error: `; a `tool_reference` becomes the line `Tool loaded: NAME`) |
 | Assistant `text`, `thinking`, `tool_use` blocks | `content`, `reasoning_content` (`redacted_thinking` ignored), and `tool_calls` |
 | `tools` (`name`, `description`, `input_schema`, `strict`) | Function tools (`parameters = input_schema`; server tools refused) |
 | `defer_loading` on a tool (`true`, `false`, or `null`) | The tool stays in the prompt and callable, with the same limits as other tools; other types return HTTP 400 |

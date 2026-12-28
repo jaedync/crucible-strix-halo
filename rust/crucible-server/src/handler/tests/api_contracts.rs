@@ -279,9 +279,9 @@ fn anthropic07_context_management_is_accepted_and_leaves_the_prompt_whole() {
     }
 }
 
-/// A client with its own tool search declares its search tool and a deferred tool.
+/// The two requests of a client with its own tool search: a deferred tool, then its tool_reference.
 #[test]
-fn anthropic08_deferred_tools_are_accepted() {
+fn anthropic08_deferred_tools_and_their_references_are_accepted() {
     const SEARCH: &str =
         r#"{"name":"ToolSearch","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}}"#;
     let first = |flag: &str| {
@@ -289,6 +289,9 @@ fn anthropic08_deferred_tools_are_accepted() {
             r#"{{"model":"crucible","max_tokens":16,"messages":[{{"role":"user","content":"ping"}}],"tools":[{SEARCH},{{"name":"ping","input_schema":{{"type":"object","properties":{{}}}}{flag}}}]}}"#
         )
     };
+    let second = format!(
+        r#"{{"model":"crucible","max_tokens":16,"context_management":{{"edits":[{{"type":"clear_thinking_20251015","keep":"all"}}]}},"messages":[{{"role":"user","content":"ping"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t","name":"ToolSearch","input":{{"query":"select:ping"}},"caller":{{"type":"direct"}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"tool_reference","tool_name":"ping"}}]}}]}}],"tools":[{SEARCH},{{"name":"ping","input_schema":{{"type":"object","properties":{{}}}},"defer_loading":true}}]}}"#
+    );
     for route in [MESSAGES_PATH, COUNT_TOKENS_PATH] {
         let plain = anthropic_prompt(route, &first(""));
         for flag in ["true", "false", "null"] {
@@ -302,6 +305,7 @@ fn anthropic08_deferred_tools_are_accepted() {
                 "{route} {flag}"
             );
         }
+        anthropic_prompt(route, &second);
     }
 
     // A deferred strict tool has the same schema limits as any other strict tool.

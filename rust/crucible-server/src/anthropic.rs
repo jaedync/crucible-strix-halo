@@ -149,6 +149,16 @@ fn blocks(content: &Value) -> R<Vec<Value>> {
     }
 }
 
+/// reference_text(block): a tool_reference is the result of a client's own tool search. Every declared tool is in the
+/// prompt already, deferred or not (chat_tools), so one line with the tool's name is enough.
+fn reference_text(block: &Value) -> R<String> {
+    block_fields(block, &["tool_name"])?;
+    match block.get("tool_name") {
+        Some(Value::Str(name)) if !name.is_empty() => Ok(format!("Tool loaded: {name}\n")),
+        _ => fail("A tool_reference block needs a tool_name."),
+    }
+}
+
 /// tool_result(block)
 fn tool_result(block: &Value) -> R<Value> {
     block_fields(block, &["tool_use_id", "content", "is_error", "toolset_name"])?;
@@ -170,8 +180,10 @@ fn tool_result(block: &Value) -> R<Value> {
             parts.push(text_part(text_of(&item)?));
         } else if kind_is(&item, "image") {
             parts.push(image_part(&item)?);
+        } else if kind_is(&item, "tool_reference") {
+            parts.push(text_part(reference_text(&item)?));
         } else {
-            return fail("tool_result content supports text and image blocks.");
+            return fail("tool_result content supports text, image, and tool_reference blocks.");
         }
     }
     if is_error.is_some_and(Value::truthy) {
@@ -566,6 +578,8 @@ pub fn extract_cache_breakpoints_with_messages(body: &Value, normalized_messages
                             if !has_img {
                                 if let Some(Value::Str(s)) = item.get("text") {
                                     byte_end += s.len();
+                                } else if let Ok(line) = reference_text(item) {
+                                    byte_end += line.len();
                                 }
                             }
                             if is_ephemeral_cache_control(item) {
@@ -1002,6 +1016,46 @@ mod tests {
             let search = r#", "tools": [{"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}, {"name": "bash", "defer_loading": true}]"#;
             assert_eq!(route(&request(search)).expect_err("a server tool").param.as_deref(), Some("tools"));
         }
+    }
+
+    fn search_result(content: &str) -> String {
+        format!(
+            r#"{{"max_tokens": 16, "messages": [{{"role": "user", "content": "Q"}}, {{"role": "assistant", "content": [{{"type": "tool_use", "id": "t", "name": "ToolSearch", "input": {{}}}}]}},
+            {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "t", "content": {content}}}]}}]}}"#
+        )
+    }
+
+    #[test]
+    fn a_tool_reference_names_the_loaded_tool() {
+        for route in ROUTES {
+            let body = search_result(
+                r#"[{"type": "tool_reference", "tool_name": "mcp__demo__ping"}, {"type": "tool_reference", "tool_name": "WebFetch", "cache_control": null}, {"type": "text", "text": "2 of 9"}]"#,
+            );
+            let chat = route(&j(&body)).expect("a chat body");
+            assert_eq!(
+                chat.k("messages").n(2).k("content").as_str(),
+                Some("Tool loaded: mcp__demo__ping\nTool loaded: WebFetch\n2 of 9")
+            );
+            for block in [
+                r#"{"type": "tool_reference"}"#,
+                r#"{"type": "tool_reference", "tool_name": ""}"#,
+                r#"{"type": "tool_reference", "tool_name": 1}"#,
+                r#"{"type": "tool_reference", "tool_name": "a", "other": 1}"#,
+            ] {
+                let error = route(&j(&search_result(&format!("[{block}]")))).expect_err(block);
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("messages")), "{block}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cache_mark_after_a_tool_reference_counts_the_reference_text() {
+        let marked = search_result(
+            r#"[{"type": "tool_reference", "tool_name": "a"}, {"type": "text", "text": "bc", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "tail"}]"#,
+        );
+        let expected =
+            CacheBreakpoint::MessagePart { msg_idx: 2, part_idx: 1, text_byte_end: Some("Tool loaded: a\nbc".len()) };
+        assert_eq!(extract_cache_breakpoints(&j(&marked)), [expected]);
     }
 
     #[test]
