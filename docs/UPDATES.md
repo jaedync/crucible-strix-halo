@@ -12,24 +12,18 @@ Crucible releases use `v0.<train>.<fix>`.
 - `<train>` increments (`v0.(N+1).0`) for a new model family or bundled plugin, a new public API capability, or a platform or ROCm floor change.
 - `<fix>` increments (`v0.N.(M+1)`) for bug fixes, hardening, single-family kernel speedups, small additive API fields, and documentation refreshes.
 
-## Native self-update
+## Upgrade to the release bundle
 
-The unified Rust binary updates release bundles directly without Python:
+For `install.sh` (`~/crucible`) checkouts on `v0.44.26` and later, update with `./crucible update`:
 
 ```sh
-build/crucible update            # prompt and install the latest verified release
-build/crucible update --check    # check GitHub Releases without changing files
-build/crucible update --yes      # install without a confirmation prompt
-build/crucible update --tag v0.62.0
+cd ~/crucible
+./crucible update
 ```
 
-`build/crucible update` fetches `SHA256SUMS` and `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` over HTTPS from GitHub Releases.
-It verifies the archive SHA-256 hash, validates the flat USTAR `manifest.json` (schema v2) sizes and hashes, and runs a staged `--version` self-test before modifying installed files.
-It then swaps `build/crucible` and `build/lib/*` atomically with `.prev` backups and runs a post-swap self-test.
-If any check fails, it restores the `.prev` files automatically.
-In a source checkout without a release bundle, `build/crucible update` directs you to `./crucible update` or `make update`.
-
-## Upgrade to the release bundle
+`./crucible update` keeps the git checkout (`VERSION`, `./crucible`, `tools/crucible_cli/`, and systemd templates) synchronized with `build/crucible`, `build/lib/*`, and `build/engine/release.json`.
+It loads the bundle verifier from the verified target tag and checks each file's size and SHA-256 hash before stopping the service.
+If the new service fails to start or answer a test request, it restores the previous installation automatically.
 
 Each bundle release has two files:
 
@@ -45,21 +39,39 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 ```
 
 Interactive piped runs prompt on `/dev/tty`. Add `--yes` to skip the confirmation prompt in scripts or non-interactive terminals.
-
-The installer verifies `SHA256SUMS`, the archive and the tag commit before it runs the updater from that tag.
-On `v0.44.26` and later, `./crucible update` loads the bundle verifier from the verified target tag, so future releases with new plugins update directly with `./crucible update`.
-The updater verifies each file's size and SHA-256 hash before it stops the service.
-It installs `build/crucible`, the per-family plugins in `build/lib/` and the record in `build/engine/release.json`.
-If the new service fails to start or answer a test request, the updater restores the previous installation automatically.
+The installer verifies `SHA256SUMS`, the archive, and the tag commit before it runs the updater from that tag.
 
 To build from source during an update, run `./crucible update --source-build`.
 That command builds `build/crucible` and the selected family's plugin (`build/lib/libcrucible_<family>.so`), or `build/crucible` alone when no model is configured.
 To build all eight per-family `.so` plugins locally from source, use CMake and Ninja (`CMakeLists.txt`) or `tools/build_release_plugins.sh` (see [Build and test](BUILD.md)).
 
+## Native self-update
+
+For standalone binary-only release bundles without a `.git` checkout, the unified Rust binary updates directly without Python:
+
+```sh
+build/crucible update            # prompt and install the latest verified release
+build/crucible update --check    # check GitHub Releases without changing files
+build/crucible update --yes      # install without a confirmation prompt
+build/crucible update --tag v0.62.0
+```
+
+Do not run `build/crucible update` inside an `install.sh` (`~/crucible`) checkout.
+Because `~/crucible` contains `build/engine/release.json`, `build/crucible update` updates only the binaries and `release.json` while leaving `VERSION`, `./crucible`, and `tools/crucible_cli/` on the old release.
+Use `./crucible update` in `~/crucible` instead.
+
+`build/crucible update` fetches `SHA256SUMS` and `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` over HTTPS from GitHub Releases.
+It verifies the archive SHA-256 hash and validates the flat USTAR `manifest.json` (schema v2) sizes and hashes.
+Before modifying installed files, it runs staged `--version` and `setup --check` self-tests.
+It then swaps `build/crucible` and `build/lib/*` atomically with `.prev` backups and runs a post-swap self-test.
+If any check fails, it restores the `.prev` files automatically.
+In a source checkout without `build/engine/release.json`, `build/crucible update` directs you to `./crucible update` or `make update`.
+
 ## Release notifications
 
-**Startup check (off by default).** Use `--update-check` or `CRUCIBLE_UPDATE_CHECK=1` with `build/crucible serve`, `setup`, `models` or `list`.
-The CLI checks GitHub Releases at most once every 12 hours with a 3-second timeout. `--json` skips the check.
+**Startup check (off by default).** Pass `--update-check` or set `CRUCIBLE_UPDATE_CHECK=1` with the Rust binary commands `build/crucible serve`, `build/crucible setup`, `build/crucible models`, or `build/crucible list`.
+Python `./crucible setup`, `./crucible models`, and `build/crucible pull` do not run update checks or accept `--update-check` / `--no-update-check`.
+The check queries GitHub Releases at most once every 12 hours with a 3-second timeout. `--json` skips the check.
 The check caches the latest tag and timestamp in `~/.cache/crucible/update-check.json` (mode `0600`).
 In an interactive terminal, an available update prints the release URL and asks `Update now? [y/N]`.
 If you answer `y`, Crucible runs the verified self-update and starts the new binary directly.
@@ -67,7 +79,7 @@ In non-interactive terminals, `--systemd`, or background runs, Crucible prints o
 
 These settings override the opt-in:
 
-- `--no-update-check` (also accepted for compatibility) or `--offline` (`serve`, `setup`, and `pull`)
+- `--no-update-check` (on `build/crucible serve`, `setup`, `models`, and `list`) or `--offline` (`build/crucible serve` and `build/crucible setup`)
 - `CRUCIBLE_NO_UPDATE_CHECK=1`
 - `CI=1` (or `CI=true`)
 - `CRUCIBLE_CONTAINER_OPEN_BIND=1`
@@ -89,8 +101,10 @@ build/crucible update --check
 make update
 ```
 
-The command gets the newest release tag, builds `build/engine/crucible` and `build/crucible`, and runs a short self-test. It stops and changes nothing when
-you have local changes, or when your checkout is not on the release line. If the build or the self-test fails, the
+The command gets the newest release tag, builds only `build/engine/crucible` and `build/crucible`, and runs a short self-test.
+It does not rebuild per-family `build/lib/libcrucible_<family>.so` plugins.
+For plugin source builds, run `./crucible update --source-build` or rebuild the plugin target with `make build/lib/libcrucible_<family>.so` after `make update`.
+`make update` stops and changes nothing when you have local changes, or when your checkout is not on the release line. If the build or the self-test fails, the
 command restores the previous release by itself. It keeps the previous engine binary as `build/engine/crucible.prev` and the previous server binary as `build/crucible.prev`.
 
 A kill or a power loss can stop an update half way. The next `make update` or `make rollback` finds the file

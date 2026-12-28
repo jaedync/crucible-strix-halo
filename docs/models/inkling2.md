@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 cd ~/crucible
 ```
 
-If the host has no system ROCm 10.2 runtime, install Crucible's private runtime (`134 MB`) first:
+If the host lacks system ROCm 10.2, install the private runtime (`134 MiB`, `434 MB` unpacked) first:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes
@@ -40,6 +40,7 @@ Set the cache limit with `--conversation-cache-mib N`, or pass `0` to turn it of
 
 Pass `--dflash <drafter_dir>` to enable DFlash2 parallel block-diffusion drafting (`incoai/Inkling-2-Mini-DFlash2`).
 Pass `--dflash-tree` with `--dflash` and `--streams 1` to enable experimental 31-node tree verification.
+Pass `--ablate <sidecar.safetensors>` to serve opt-in per-request abliterated mode (`-ablit`) alongside stock in one process ([ABLITERATED.md](../ABLITERATED.md)).
 
 ## 3. Measured performance on Radeon 8060S (`gfx1151`)
 
@@ -82,6 +83,7 @@ Inkling-2-Mini weights use the **Apache-2.0** license ([model weight licenses](.
 - [engine/model/inkling2/README.md](../../engine/model/inkling2/README.md): Inkling-2-Mini kernel architecture, compact BF16 KV storage, head screening, and DFlash2 runtime.
 - [RESULTS.md](../RESULTS.md#unified-v04428-sweep): full Inkling-2-Mini v0.44.28 sweep and [v0.46.7 verbatim copy sweep](../RESULTS.md#verbatim-copy-sweep-v0467).
 - [CONVERSATION_CACHE.md](../CONVERSATION_CACHE.md): host prefix snapshot caching.
+- [ABLITERATED.md](../ABLITERATED.md): optional `--ablate` sidecar format, SHA-256 pin, and responsibility note.
 - [SERVER.md](../SERVER.md): server options, endpoints, and sampling defaults.
 - [QUICKSTART.md](../QUICKSTART.md): full setup, ROCm runtime, and GPU memory kernel parameters.
 - [Documentation index](../README.md): all Crucible guides and references.

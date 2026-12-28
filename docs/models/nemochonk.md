@@ -2,7 +2,8 @@
 
 Run `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`4.41 bpw`, `64 GB` disk, `96` to `128 GB` unified memory, `1M` context).
 It includes vision, built-in MTP-5/3, built-in `-prime`, and optional `--dflash` / `--dflash-tree`.
-Default builds and `./crucible setup` use one unified configuration: the `full-k54` EXL3 trunk (`1.88 GB`), `native_prefill` (`+2,688 MiB`), and `16,384`-row prompt passes.
+`./crucible setup` installs the `full-k54` EXL3 trunk (`1.88 GB`) by default; direct `./crucible serve nemochonk` uses the stock trunk unless you pass `--trunk`.
+Default builds enable `native_prefill` (`+2,688 MiB`) and `16,384`-row prompt passes in non-exact mode (`CRUCIBLE_EXACT=0`).
 
 ## 1. Install Crucible
 
@@ -11,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 cd ~/crucible
 ```
 
-If your host has no system ROCm 10.2 runtime, install the private runtime (`134 MB`) first:
+If the host lacks system ROCm 10.2, install the private runtime (`134 MiB`, `434 MB` unpacked) first:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes
@@ -19,7 +20,8 @@ If your host has no system ROCm 10.2 runtime, install the private runtime (`134 
 
 ## 2. Serve in the terminal
 
-The first command downloads the `64 GB` checkpoint into your Hugging Face cache and starts the server on `127.0.0.1:8790`:
+The first command downloads the `64 GB` checkpoint into your Hugging Face cache and serves the stock trunk on `127.0.0.1:8790`.
+To use the `full-k54` trunk measured in [README.md](../../README.md), run `./crucible setup` or pass `--trunk` ([details](#exl3-full-k54-trunk-188-gb-default-in-setup)):
 
 ```sh
 ./crucible serve nemochonk
