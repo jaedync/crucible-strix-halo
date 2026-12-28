@@ -13,6 +13,7 @@ use std::io::Write;
 
 pub(super) mod deepseekv41;
 mod glm;
+mod split_control;
 
 pub(crate) fn muse_tokenizer(dir: &crate::sched::testkit::Scratch) -> NativeTokenizer {
     std::fs::write(dir.file("config.json"), r#"{"model_type":"muse_glimmer","text_config":{}}"#).unwrap();
