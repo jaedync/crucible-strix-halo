@@ -9,6 +9,7 @@ Usage: python3 tests/formal/qsa-kv-slab/replay.py [--engine FOLDER] [--build FOL
 --engine is a folder with a copy of engine/ (code_mutants.py passes a mutated copy). CPU-only.
 """
 import argparse
+import functools
 import gzip
 import json
 import os
@@ -20,8 +21,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
-# The second file has a pool with room for more checkpoints than the store holds, so its traces drop checkpoints by cost.
-TRACES = (HERE / 'traces.itf.jsonl.gz', HERE / 'checkpoints.itf.jsonl.gz')
+# The pool of the second file has room for more checkpoints than the store holds, so its traces drop checkpoints by cost. The
+# third file has no spill store, so its traces have stranded pages, the age limit and idle contraction.
+TRACES = (HERE / 'traces.itf.jsonl.gz', HERE / 'checkpoints.itf.jsonl.gz', HERE / 'contraction.itf.jsonl.gz')
 FLAGS = ['-std=c++20', '-O2', '-g1', '-Wall', '-Wextra', '-pthread']
 SHARING = ('auto', 'refresh', 'stopped', 'bypass')  # the order of SlotSharingPolicy
 SANITIZE = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
@@ -67,6 +69,19 @@ def format_checkpoints(st):
     return ','.join(f"{cid}:{c['tokenPos']}:{c['before']}:{c['age']}" for cid, c in entries) or '-'
 
 
+def format_cold(st):
+    """The cold pages (page, tenant, block, token tag, expired, proven, use), and the pages of the two eviction lists in order."""
+    nodes = st['nodes']
+    cold = []
+    for pid, page in sorted(st['pages'].items()):
+        if page['st'] == 'ColdCached':
+            n = nodes[page['node']]
+            cold.append(f"{pid}:{n['tenant']}:{n['depth']}:{n['tag']}:{int(page['exp'] > 0)}:{int(n['proven'])}:{n['use']}")
+    lists = [format_list([nodes[n]['pageId'] for n in st[name]]) for name in ('probationLru', 'protectedLru')]
+    return ','.join(cold) or '-', '/'.join(lists)
+
+
+@functools.cache  # code_mutants.py replays the same traces on each program
 def encode_traces(traces_path):
     lines = []
     with gzip.open(traces_path, 'rt', encoding='utf-8') as f:
@@ -119,8 +134,10 @@ def encode_traces(traces_path):
                 elif action in ('stopSharing', 'promotePd'):
                     args = [picks['slot']]
                 elif action == 'shrinkTail':
-                    args = [int(bool(picks['allowSpillCold'])), int(bool(picks.get('injectThrow', False)))]
-                elif action == 'rest':
+                    args = [int(bool(picks['idle'])), int(bool(picks['allowSpillCold'])), int(bool(picks.get('injectThrow', False)))]
+                elif action == 'expireAged':
+                    args = [picks['upTo']]
+                elif action in ('expireStranded', 'rest'):
                     args = []
                 else:
                     raise RuntimeError(f'unsupported action in trace {label} step {step_i}: {action}')
@@ -129,7 +146,7 @@ def encode_traces(traces_path):
                 exp = [
                     st['allocSegs'], st['retiringSeg'],
                     cnt['Free'], cnt['Active'], cnt['ColdCached'], cnt['Spilling'],
-                    format_checkpoints(st), int(bool(st['pressureCeiling'])),
+                    format_checkpoints(st), *format_cold(st), int(bool(st['pressureCeiling'])),
                 ]
                 for sl_id in range(num_slots):
                     sl = st['slots'][sl_id]
@@ -170,13 +187,13 @@ def write_host_slab(engine, folder):
     (folder / 'qsa_kv_slab_host.h').write_text(text)
 
 
-def build(source, program, engine, sanitize=True):
+def build(source, program, engine, sanitize=True, flags=()):
     compiler = os.environ.get('CXX', 'g++')
     extra = SANITIZE if sanitize else []
     host = program.parent / 'host'
     write_host_slab(engine, host)
     cmd = [
-        compiler, *FLAGS, *extra,
+        compiler, *FLAGS, *extra, *flags,
         '-I', str(engine.parent),
         '-I', str(engine),
         '-I', str(engine / 'runtime'),
@@ -206,7 +223,7 @@ def main():
     parser.add_argument('--no-sanitize', action='store_true')
     options = parser.parse_args()
 
-    cache_parent = Path.home() / '.cache'
+    cache_parent = Path(os.environ.get('TMPDIR', Path.home() / '.cache'))
     cache_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='fv4-build.') as build_tmp, \
          tempfile.TemporaryDirectory(prefix='fv4-replay.', dir=cache_parent) as scratch_tmp:

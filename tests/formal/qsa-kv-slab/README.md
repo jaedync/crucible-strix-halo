@@ -4,18 +4,29 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** The model matches commit `4ea1f8d`, including the CK1 fix in #474. The first version followed `d0c65b3`.
-The model checks used Quint 0.33.1 and TLC on 2026-12-27. From `cdc765a` to `b7698da` (#491), `kv_page_pool.h` got
+**State:** The model matches commit `1b4fcaa`, including the CK1 fix in #474 and the change for #297 and #375. The first version followed `d0c65b3`.
+The checks use Quint 0.33.1 and TLC. From `cdc765a` to `b7698da` (#491), `kv_page_pool.h` got
 `FindNode` and `NodeTokens`, two reads of the tree, and `kv_spill_policy.h` got a callback for each checkpoint that a prune
 drops. From there to `4ea1f8d` (#492), `qwen4_kv_pool.h` limits how often memory pressure shrinks the pool. The model lets
-a shrink occur at any time. The rules of this model stay the same. TLC ran when the model matched the code of `b7698da`.
-After that, only comments and line numbers of the model changed.
+a shrink occur at any time. The rules of this model stay the same.
+
+Commit `1b4fcaa` (#297, #375) gave the pool new rules for a contraction and for the order of eviction:
+
+- An idle contraction moves the usable cold pages of the last segment. It starts only if each page that stays has room. It
+  evicts only stranded pages and pages past the age limit. No stored checkpoint is at or after a stranded page, so no request
+  can use it.
+- A contraction for memory pressure, or by hand, moves cold pages too. It evicts only the pages that have no room: expired pages
+  first, then the least recently used ones. Proven and unproven pages have one order here.
+- The pages of one release have one use stamp, so a conversation leaves from its last page back.
+
+TLC did not run all checks again on this commit. The section Checks and bounds names the ones that ran.
 
 | File | Content |
 | --- | --- |
 | `qsaKvSlab.qnt`, `fv.json` | The model, its checks, its mutants and its source files (`covers`) |
-| `traces.itf.jsonl.gz` | 141 traces of the model: 120 random ones and 21 witnesses |
+| `traces.itf.jsonl.gz` | 142 traces of the model: 120 random ones and 22 witnesses |
 | `checkpoints.fv.json`, `checkpoints.itf.jsonl.gz` | 44 traces with more checkpoints than the store holds: 40 random ones and 4 witnesses |
+| `contraction.fv.json`, `contraction.itf.jsonl.gz` | 69 traces with idle and pressure contractions, moved cold pages and expired pages: 60 random ones and 9 witnesses |
 | `replay.py`, `conformance.cpp` | The replay of the traces on the real pool, controller and slab, with ASan and UBSan |
 | `hip_host.h` | A CPU stand-in for the HIP names, so the replay can use the real `qsa_kv_slab.h` |
 | `code_mutants.py` | Changes one guard at a time in a copy of `engine/`. The replay or the lifecycle tests must find each change |
@@ -56,6 +67,10 @@ for no reason.
 | `prefillTailCutSafe` | A cut of a prompt leaves a pass that the bulk kernels can take |
 | `stopEndsSharing` | After `StopSharing` no block of the slot becomes shared |
 | `refusedForkChangesNothing` | A refused fork does not change the state of the prefix |
+| `leastRecentPageLeaves` | Each eviction list has the oldest use first, stranded pages have the first place, and a page has no older use than the pages after it |
+| `expiredPagesHaveNoUse` | A scan marks each stranded page as expired. A stranded page has no stored checkpoint at or after it. Only cold pages expire, and always with the pages after them |
+| `idleShrinkKeepsUsablePages` | An idle contraction evicts only expired pages. Each other cold page stays in the tree |
+| `pressureShrinkTakesTheDeficit` | A contraction for memory pressure without a disk write evicts only as many usable pages as have no room, and they are the least recently used ones |
 
 These are all safety properties. The model has no fairness rule and no temporal property.
 
@@ -119,19 +134,23 @@ tier, and an open loads its checkpoint in the same step. The fixes keep the clas
 
 ## Checks and bounds
 
-All 60 checks of `fv.json` give the result that the record expects. `traces-base` is the configuration of its traces, and
-`checkpoints.fv.json` has only the configuration of the checkpoint traces.
+`fv.json` has 73 checks. On the model of `1b4fcaa`, 31 of them ran, each with the expected result: `faults`, `contract` and
+`survivor-stranded-keeps-its-use` passed, and TLC found the 11 new mutants and 17 of the older mutants and defects.
+The other 42 checks did not run again. The checks that existed at `4ea1f8d` gave the expected result there, and the counts below are
+from that run, except those of `faults` and `contract`. `traces-base` is the configuration of its traces.
+`checkpoints.fv.json` and `contraction.fv.json` have only the configuration of their traces.
 
 | Check that passes | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
 | `joint` | All parts together: 2 slots, 2 opens, 1 decode pass, 2 prompts, 1 tenant | 411,041 | 14 |
 | `pool` | Segments, spill, shrink, fork, failed opens: 2 slots, 2 opens, 2 decode passes, 3 prompts, 2 tenants | 140,110 | 15 |
+| `contract` | Idle and pressure contractions, stranded pages and the age limit: 3 segments of 2 pages, no disk, room for two checkpoints | 312,253 | 19 |
 | `lifo-three` | Pauses: 3 slots on 3 pages, 3 opens, 2 decode passes | 68,710 | 12 |
 | `prefill-finish` | Prompt cuts and the checkpoint at the end of a turn | 24,286 | 10 |
 | `ckpt-cost` | Room for two checkpoints, 2 slots, 4 opens, 2 texts with an equal first block | 397,805 | 13 |
 | `ckpt-cost-long` | Room for three checkpoints, 1 slot, 6 opens, the same texts | 140,125 | 19 |
 | `ckpt-pin` | Room for one checkpoint, 2 slots, 3 opens | 22,795 | 11 |
-| `faults` | A failed page read in a spill and in a shrink, and a failed free | 22,609 | 13 |
+| `faults` | A failed page read in a spill and in a shrink, and a failed free | 23,025 | 13 |
 | `ring` | Spans of 1 to 16 rows on the rings with 16 rows | 11,783 | 9 |
 | `fork` | A fork on a pool of two pages | 5,323 | 9 |
 | `sharing` | `StopSharing` and a PD promotion at each moment | 2,171 | 10 |
@@ -140,7 +159,7 @@ All 60 checks of `fv.json` give the result that the record expects. `traces-base
 | `think-route` | F6 | 250 | 9 |
 | `gdn-bf16` | F4 | 73 | 6 |
 
-The other checks are 12 `defect-*` and `precondition-*` checks, 28 mutants that TLC must catch, and 4 survivors.
+The other checks are 12 `defect-*` and `precondition-*` checks, 39 mutants that TLC must catch, and 5 survivors.
 
 The ring sizes, the page of 64 rows, the span of 16 rows and the 2,048 tokens of the checkpoint cost are the values of the code.
 The pool has 2 to 4 pages, and the prompts have 48 to 136 tokens. The checks of the checkpoint cost have 6 pages and prompts of 64
@@ -157,26 +176,31 @@ The model leaves out these parts:
   both give the same order.
 - **The SSD store.** Its files and its worker thread have a record of their own (`tests/formal/state-spill`). A write here can
   complete at any later step.
-- **Pressure policy.** An expand, a spill or a shrink can start at any step. The clock and the memory limits that start them are
-  outside the model.
+- **Pressure policy.** An expand, a spill, a shrink or a scan for expired pages can start at any step. The clock and the memory
+  limits that start them are outside the model.
+- **Expired pages with a disk.** The engine does not look for stranded pages when it has an SSD store, because the disk can hold
+  a later checkpoint. So the checks with expired pages have no SSD store.
+- **Checkpoints off the page grid.** Qwen4 has none. The families of `kv_segment_controller.h` have them, and that scan is not in this
+  record.
 - **Device order.** `Synchronize` is one step, and a kernel ends before the next step.
 - **Failures in the traces.** The traces have refused opens and failed uploads. The failed reads and frees are in `faults` and in the
   lifecycle tests. A failed copy or upload in a shrink is in the lifecycle tests.
 
 ## The replay
 
-The 185 traces have 7,110 steps, and the code agrees with the model at each step.
+The 255 traces have 11,072 steps, and the code agrees with the model at each step.
 
-After each step the replay compares the pages, the reference counts, the tree, the eviction lists, the segments, the checkpoint
-store with the links and ages of its entries, the lease and the sharing state of each slot, the ring rows, and the bound page
+After each step the replay compares the pages, the reference counts, the tree, the order of both eviction lists, the use and the
+expiry of each cold page, the rows in each cold page, the segments, the checkpoint store with the links and ages of its entries, the lease and the sharing state of each slot, the ring rows, and the bound page
 table. A witness is a trace that reaches a rare state, for example a shrink that moves an active page, a pause in a prompt, or a
-promotion after a stop. Nine groups of direct guard checks run before the traces.
+promotion after a stop. Ten groups of direct guard checks run before the traces.
 
 ## The mutants
 
-- **Model:** 28 checks change one guard as a real code mistake can. TLC finds each one. Four `survivor-*` checks remove a
+- **Model:** 39 checks change one guard as a real code mistake can. TLC found the 28 older ones at `4ea1f8d` and the 11 new ones at `1b4fcaa`. Five `survivor-*` checks remove a
   second defence and pass. The "mirrors" line of each one names the rule that comes first.
-- **Code:** `code_mutants.py` makes 56 changes in the engine, one at a time. The replay or the lifecycle tests find each one.
+- **Code:** `code_mutants.py` makes 70 changes in the engine, one at a time. The replay or the lifecycle tests found
+  each one on `1b4fcaa`.
   The state check in `PopLowestFreePage` is not in the list, because no event order needs it: both callers first make sure that a
   lower segment has a free page. `survivor-pop-has-no-state-check` shows the same in the model.
 
@@ -193,7 +217,8 @@ g++ -std=c++20 -I../../.. -I../../../engine engine_rules_probe.cpp -o /tmp/probe
 g++ -std=c++20 -I../../.. -I../../../engine repro.cpp -o /tmp/repro && /tmp/repro
 ```
 
-- The model comments and the `mirrors` fields cite line numbers at `4ea1f8d`.
+- The model comments and the `mirrors` fields cite line numbers at `1b4fcaa`.
 - Run one `fv.mjs` at a time on a machine: Quint uses one local port.
 - When a file under `covers` changes, compare the change with the model, then set `syncCommit`.
-- After a change of the model, make the traces again with `fv.mjs traces fv.json` and `fv.mjs traces checkpoints.fv.json`.
+- After a change of the model, make the traces again with `fv.mjs traces` for `fv.json`, `checkpoints.fv.json`
+  and `contraction.fv.json`.

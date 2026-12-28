@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "4ea1f8d",
+  "syncCommit": "1b4fcaa",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -19,6 +19,9 @@
     "ranksFollowTexts",
     "spillAndRetiringSound",
     "treeAndEvictionSound",
+    "idleKeepsUsablePages",
+    "pressureEvictsDeficit",
+    "strandedStaysUnreachable",
     "lifoPauseOrderValid"
   ],
   "covers": [
@@ -31,20 +34,24 @@
       "what": "EncodeHy4FlashGpuPageId, Hy4FlashOverflowGpuPageId, Hy4FlashPagedKvGeometry"
     },
     {
+      "path": "engine/model/hy4flash/arena_plan.h",
+      "what": "Hy4TurnCheckpointBytes and Hy4CheckpointPeakBytes: the bytes of a grid payload and the host bytes that the store can take"
+    },
+    {
       "path": "engine/runtime/paged_kv_coordinator.h",
       "what": "SlotMappedStorage, PagedKvCoordinator (EnsureCapacityForStep, CommitDecodeTokens, AtCeiling, AdmitAndBind, OpenRollback, PauseSequence, ReleaseSequence)"
     },
     {
       "path": "engine/runtime/host_checkpoint_store.h",
-      "what": "HostCheckpointStore (StoreGrid, EvictFor, Rank, LinkToNearest, LinkWithoutPages, MeasureEnds, EvictForOffGrid, InsertOffGrid, EraseGrid, EraseOffGrid, PassLinkOn, TouchGrid, TouchOffGrid, PruneOrphans)"
+      "what": "HostCheckpointStore (StoreGrid, EvictFor, Rank, LinkToNearest, LinkWithoutPages, MeasureEnds, EvictForOffGrid, InsertOffGrid, EraseGrid, EraseOffGrid, PassLinkOn, TouchGrid, TouchOffGrid, PruneOrphans, OffGridNodes)"
     },
     {
       "path": "engine/runtime/kv_segment_controller.h",
-      "what": "KvSegmentController (ExpandIfLow, ShrinkTailSegmentNow, TryFinalizeRetiringSegment, RestoreSpilledPages)"
+      "what": "KvSegmentController (ExpandIfLow, ShrinkTailSegmentNow, MaybeContractSegments, TryFinalizeRetiringSegment, RestoreSpilledPages)"
     },
     {
       "path": "engine/runtime/kv_page_pool.h",
-      "what": "KvPagePool (PlanPrefix, OpenSequence, ForkSequence, MakeTailPrivate, AppendTokens, CanonicalizeCompletedBlocks, AttachGdpCheckpoint, RestoreColdPageAfter, ReleaseSequence, EvictOneColdLeaf, CompleteSpill)"
+      "what": "KvPagePool (PlanPrefix, OpenSequence, ForkSequence, MakeTailPrivate, AppendTokens, CanonicalizeCompletedBlocks, AttachGdpCheckpoint, RestoreColdPageAfter, ReleaseSequence, RestartUse, AddToEvictionListIfColdLeaf, EvictOneColdLeaf, CompleteSpill)"
     },
     {
       "path": "engine/runtime/kv_page_pool_types.h",
@@ -52,7 +59,7 @@
     },
     {
       "path": "engine/runtime/kv_page_pool_segments.h",
-      "what": "BeginShrinkTailSegment, EvictColdSubtree, FinalizeShrinkTailSegment, RelocateActivePage, PopLowestFreePage"
+      "what": "BeginShrinkTailSegment, CanIdleShrinkTailSegment, ExpireStrandedPages, ExpireColdPages, EvictColdSubtree, FinalizeShrinkTailSegment, RelocateActivePage, RelocateColdPage, PopLowestFreePage"
     },
     {
       "path": "engine/runtime/kv_page_pool_admission.h",
@@ -151,6 +158,23 @@
       "expect": "pass"
     },
     {
+      "name": "idle-shrink",
+      "why": "One slot without a disk and two segments: texts that share a block, checkpoints that hold or lose their pages, the scan for stranded pages, the age limit, an optional payload on a cold page, and contractions for idle time and for pressure. Issues #297 and #375.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"idle-shrink\"" }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "idle-shrink-two",
+      "why": "idle-shrink with two requests in place of three, so that it ends in a few minutes.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"idle-shrink\"" },
+        { "from": "pure val MAX_OPENS_OVR = 0 ", "to": "pure val MAX_OPENS_OVR = 2 " }
+      ],
+      "expect": "pass"
+    },
+    {
       "name": "defect-h1-admit-stale-match",
       "base": "admit-wait",
       "why": "Finding H1 on e031e31: AdmitAndBind uses stale plan and ignores AdmitResult::matched_prefix_pages after WaitForAdmissionSpills, restoring a tail checkpoint over another tenant's uninitialized page.",
@@ -233,9 +257,27 @@
       "expect": { "violates": "cheapestCheckpointLeaves" }
     },
     {
+      "name": "defect-297-evicts-last-segment",
+      "base": "idle-shrink",
+      "why": "Issue #297 before the fix: a pressure contraction evicted each cold page of the last segment, also when other segments had free pages or older conversations.",
+      "replace": [
+        { "from": "pure val FIX_SHRINK_MOVES_COLD = true", "to": "pure val FIX_SHRINK_MOVES_COLD = false" }
+      ],
+      "expect": { "violates": "pressureEvictsDeficit" }
+    },
+    {
+      "name": "defect-375-leaf-order",
+      "base": "idle-shrink",
+      "why": "Issue #375 before the fix: the parent of an evicted leaf went to the end of the list, so a full pool took the last page of each conversation in turn.",
+      "replace": [
+        { "from": "pure val FIX_LEAVES_BY_USE = true", "to": "pure val FIX_LEAVES_BY_USE = false" }
+      ],
+      "expect": { "violates": "treeAndEvictionSound" }
+    },
+    {
       "name": "mutant-drop-tenant-check",
       "base": "core",
-      "mirrors": "kv_page_pool.h:222 and hy4flash_paged_kv.h:446 omit tenant from block lookup key",
+      "mirrors": "kv_page_pool.h:224 and hy4flash_paged_kv.h:441 omit tenant from block lookup key",
       "replace": [
         { "from": "if (n.alive and n.key == key and n.parent == parentId) nid else -1", "to": "if (n.alive and n.key.depth == key.depth and n.key.tag == key.tag and n.key.imgTag == key.imgTag and n.key.prefixImg == key.prefixImg and n.parent == parentId) nid else -1" }
       ],
@@ -244,7 +286,7 @@
     {
       "name": "mutant-drop-policy-in-tenant",
       "base": "core",
-      "mirrors": "hy4flash_paged_kv.h:447 omits policy string from PolicyTenant hash",
+      "mirrors": "hy4flash_paged_kv.h:442 omits policy string from PolicyTenant hash",
       "replace": [
         { "from": "baseTenant * 4 + policy * 2 + (if (exactMode) 1 else 0)", "to": "baseTenant * 4 + (if (exactMode) 1 else 0)" }
       ],
@@ -262,7 +304,7 @@
     {
       "name": "mutant-fork-drop-ref-inc",
       "base": "lifo-cap",
-      "mirrors": "kv_page_pool.h:436 ForkSequence omits active_ref increment",
+      "mirrors": "kv_page_pool.h:438 ForkSequence omits active_ref increment",
       "replace": [
         { "from": "val c1 = { ...cur, pages: cur.pages.set(pid, { ...p, ref: p.ref + 1 }) }", "to": "val c1 = cur" }
       ],
@@ -289,7 +331,7 @@
     {
       "name": "mutant-decode-skip-make-tail-private",
       "base": "core",
-      "mirrors": "hy4flash_paged_kv.h:382 skips MakeTailPrivate before decode writes a forked partial tail",
+      "mirrors": "hy4flash_paged_kv.h:377 skips MakeTailPrivate before decode writes a forked partial tail",
       "replace": [
         { "from": "if (tailShared) {\n            val allocCow = allocateUrgentPages(capRes.st, 1)", "to": "if (false and tailShared) {\n            val allocCow = allocateUrgentPages(capRes.st, 1)" }
       ],
@@ -307,7 +349,7 @@
     {
       "name": "mutant-drop-image-safe-guard",
       "base": "spill-reload",
-      "mirrors": "hy4flash_paged_kv.h:402 omits !prefix.Safe(n) in CaptureCheckpoint",
+      "mirrors": "hy4flash_paged_kv.h:397 omits !prefix.Safe(n) in CaptureCheckpoint",
       "replace": [
         { "from": "if (exactBlocked or not(safePos) or not(histOk) or not(parentCanonical))", "to": "if (exactBlocked or not(histOk) or not(parentCanonical))" }
       ],
@@ -325,7 +367,7 @@
     {
       "name": "mutant-tail-skips-evict",
       "base": "ckpt-cap",
-      "mirrors": "hy4flash_paged_kv.h:470 omits EvictForOffGrid before InsertOffGrid",
+      "mirrors": "hy4flash_paged_kv.h:465 omits EvictForOffGrid before InsertOffGrid",
       "replace": [
         { "from": "val s1 = evictFor(s, entry.charge, budget, inc, Set(), 0)", "to": "val s1 = s" }
       ],
@@ -359,7 +401,7 @@
     {
       "name": "mutant-tail-ignores-images",
       "base": "spill-reload",
-      "mirrors": "hy4flash_paged_kv.h:330-332 matches a tail by its tokens, without the images",
+      "mirrors": "hy4flash_paged_kv.h:325-327 matches a tail by its tokens, without the images",
       "replace": [
         { "from": "pure val MAX_OPENS_OVR = 0", "to": "pure val MAX_OPENS_OVR = 3" },
         { "from": "    blockImageTag(e.imgMode, blocks * PAGE_TOKENS, rem) == blockImageTag(imgMode, blocks * PAGE_TOKENS, rem) and\n    (not(e.hasParentKey) or e.parentKey == makeBlockKey(tenant, branch, blocks - 1, imgMode))", "to": "    true" }
@@ -378,7 +420,7 @@
     {
       "name": "mutant-half-budget",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:186 gives a save only half of the budget",
+      "mirrors": "host_checkpoint_store.h:198 gives a save only half of the budget",
       "replace": [
         { "from": "if (storeTotalBytes(s) + bytes <= budget) s", "to": "if (storeTotalBytes(s) + bytes <= budget / 2) s" }
       ],
@@ -396,7 +438,7 @@
     {
       "name": "mutant-tail-floor",
       "base": "ckpt-cap",
-      "mirrors": "host_checkpoint_store.h:160 without the room for two tails",
+      "mirrors": "host_checkpoint_store.h:172 without the room for two tails",
       "replace": [
         { "from": "val budget = maxInt(s.cacheBudget, 2 * entry.charge)", "to": "val budget = maxInt(s.cacheBudget, entry.charge)" }
       ],
@@ -405,7 +447,7 @@
     {
       "name": "mutant-pinned-ignored",
       "base": "ckpt-cap",
-      "mirrors": "host_checkpoint_store.h:191 ignores the pinned IDs",
+      "mirrors": "host_checkpoint_store.h:203 ignores the pinned IDs",
       "replace": [
         { "from": "val keeps = pinned.contains(u) or u == protectedUid", "to": "val keeps = u == protectedUid" }
       ],
@@ -414,7 +456,7 @@
     {
       "name": "mutant-protected-ignored",
       "base": "ckpt-cap",
-      "mirrors": "host_checkpoint_store.h:190 ignores protected_off",
+      "mirrors": "host_checkpoint_store.h:202 ignores protected_off",
       "replace": [
         { "from": "val keeps = pinned.contains(u) or u == protectedUid", "to": "val keeps = pinned.contains(u)" }
       ],
@@ -423,7 +465,7 @@
     {
       "name": "mutant-reload-drops-tail",
       "base": "ckpt-disk-tail",
-      "mirrors": "hy4flash_paged_kv.h:509-510 loads a payload from the disk without the protection of the matched tail",
+      "mirrors": "hy4flash_paged_kv.h:504-505 loads a payload from the disk without the protection of the matched tail",
       "replace": [
         { "from": "true, Set(), if (acc.tailId > 0) tailUid(acc.tailId) else 0)", "to": "true, Set(), 0)" }
       ],
@@ -432,7 +474,7 @@
     {
       "name": "mutant-tie-newest",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:194 the newest use leaves when the costs are equal",
+      "mirrors": "host_checkpoint_store.h:206 the newest use leaves when the costs are equal",
       "replace": [
         { "from": "else if (best == 0 or costLess(ranked, u, best)) u", "to": "else if (best == 0 or not(costLess(ranked, best, u))) u" }
       ],
@@ -441,7 +483,7 @@
     {
       "name": "mutant-cost-ignores-age",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:236 without the saves since the last use",
+      "mirrors": "host_checkpoint_store.h:248 without the saves since the last use",
       "replace": [
         { "from": "(HALF_COST_TOKENS + cb.toEnd) * (cb.age + 2) * cb.bytes", "to": "(HALF_COST_TOKENS + cb.toEnd) * cb.bytes" },
         { "from": "(HALF_COST_TOKENS + ca.toEnd) * (ca.age + 2) * ca.bytes", "to": "(HALF_COST_TOKENS + ca.toEnd) * ca.bytes" }
@@ -451,7 +493,7 @@
     {
       "name": "mutant-cost-ignores-bytes",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:236 without the bytes",
+      "mirrors": "host_checkpoint_store.h:248 without the bytes",
       "replace": [
         { "from": "(cb.age + 2) * cb.bytes", "to": "(cb.age + 2)" },
         { "from": "(ca.age + 2) * ca.bytes", "to": "(ca.age + 2)" }
@@ -461,7 +503,7 @@
     {
       "name": "mutant-cost-ignores-end",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:235 without to_end",
+      "mirrors": "host_checkpoint_store.h:247 without to_end",
       "replace": [
         { "from": "(HALF_COST_TOKENS + cb.toEnd)", "to": "HALF_COST_TOKENS" },
         { "from": "(HALF_COST_TOKENS + ca.toEnd)", "to": "HALF_COST_TOKENS" }
@@ -471,7 +513,7 @@
     {
       "name": "mutant-cost-ignores-link",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:234 counts all tokens of a checkpoint as saved",
+      "mirrors": "host_checkpoint_store.h:246 counts all tokens of a checkpoint as saved",
       "replace": [
         { "from": "c.at.tokens - (if (c.before == 0) 0 else ranked.get(c.before).at.tokens)", "to": "c.at.tokens" }
       ],
@@ -480,7 +522,7 @@
     {
       "name": "mutant-rank-without-incoming",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:187 ranks without the incoming checkpoint",
+      "mirrors": "host_checkpoint_store.h:199 ranks without the incoming checkpoint",
       "replace": [
         { "from": "val ranked = rankCkpts(s, inc.text.uid, inc.place)", "to": "val ranked = rankCkpts(s, 0, NO_PLACE)" }
       ],
@@ -489,7 +531,7 @@
     {
       "name": "mutant-link-own-page-only",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:335-346 without the walk to the root",
+      "mirrors": "host_checkpoint_store.h:347-358 without the walk to the root",
       "replace": [
         { "from": "if (acc.found != 0 or s.nodes.get(acc.page).parent < 0) acc", "to": "if (true) acc" }
       ],
@@ -498,7 +540,7 @@
     {
       "name": "mutant-link-farthest",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:322 takes the first checkpoint in a page",
+      "mirrors": "host_checkpoint_store.h:334 takes the first checkpoint in a page",
       "replace": [
         { "from": "else if (last != 0 and len <= ranked.get(last).at.tokens % PAGE_TOKENS) last", "to": "else if (last != 0 and len >= ranked.get(last).at.tokens % PAGE_TOKENS) last" }
       ],
@@ -507,7 +549,7 @@
     {
       "name": "mutant-fork-is-no-end",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:371-372 a checkpoint that two texts continue counts as an early part of one",
+      "mirrors": "host_checkpoint_store.h:383-384 a checkpoint that two texts continue counts as an early part of one",
       "replace": [
         { "from": "continuedBy(ranked, u) != 1", "to": "continuedBy(ranked, u) == 0" }
       ],
@@ -516,7 +558,7 @@
     {
       "name": "mutant-touch-grid-dropped",
       "base": "core",
-      "mirrors": "hy4flash_paged_kv.h:527 omits TouchGrid after a resume",
+      "mirrors": "hy4flash_paged_kv.h:522 omits TouchGrid after a resume",
       "replace": [
         { "from": "if (s.gridCkpts.keys().contains(cid)) {\n      ...s,\n      gridCkpts: s.gridCkpts.set(cid, { ...s.gridCkpts.get(cid), age: 0 }),", "to": "if (false and s.gridCkpts.keys().contains(cid)) {\n      ...s,\n      gridCkpts: s.gridCkpts.set(cid, { ...s.gridCkpts.get(cid), age: 0 })," }
       ],
@@ -525,7 +567,7 @@
     {
       "name": "mutant-touch-tail-dropped",
       "base": "ckpt-cost",
-      "mirrors": "hy4flash_paged_kv.h:521 omits TouchOffGrid after a resume",
+      "mirrors": "hy4flash_paged_kv.h:516 omits TouchOffGrid after a resume",
       "replace": [
         { "from": "val sTouchT = touchTailCkpt(sBound, te.id)", "to": "val sTouchT = sBound" }
       ],
@@ -534,7 +576,7 @@
     {
       "name": "mutant-save-keeps-old-links",
       "base": "ckpt-disk",
-      "mirrors": "host_checkpoint_store.h:262 does not store the new link of an older tail at a save",
+      "mirrors": "host_checkpoint_store.h:274 does not store the new link of an older tail at a save",
       "replace": [
         { "from": "val linked = { ...e, before: c.before, late: late }", "to": "val linked = { ...e, before: if (tailUid(e.id) == uid) c.before else e.before, late: late }" }
       ],
@@ -543,7 +585,7 @@
     {
       "name": "mutant-disk-link-drops-chain",
       "base": "ckpt-disk",
-      "mirrors": "host_checkpoint_store.h:267 sets the link to none in place of the one before",
+      "mirrors": "host_checkpoint_store.h:279 sets the link to none in place of the one before",
       "replace": [
         { "from": "if (FIX_PASS_LINK and e.before == gone) before else e.before", "to": "if (FIX_PASS_LINK and e.before == gone) 0 else e.before" }
       ],
@@ -561,16 +603,133 @@
     {
       "name": "mutant-drop-child-detach",
       "base": "spill-reload",
-      "mirrors": "kv_page_pool.h:1288 omits parent.children removal in DetachColdLeafNode",
+      "mirrors": "kv_page_pool.h:1310 omits parent.children removal in DetachColdLeafNode",
       "replace": [
         { "from": "children: pn.children.exclude(Set(nid))", "to": "children: pn.children" }
       ],
       "expect": { "violates": "treeAndEvictionSound" }
     },
     {
+      "name": "mutant-idle-ignores-room",
+      "base": "faults",
+      "mirrors": "kv_page_pool_segments.h:14 starts an idle contraction although pages with a write in flight leave too little room",
+      "replace": [
+        { "from": "      room >= segCountInState(s, tailId, \"Active\") + coldCount(s, Set(tailId), false)", "to": "      room >= 0" }
+      ],
+      "expect": { "violates": "idleKeepsUsablePages" }
+    },
+    {
+      "name": "mutant-expired-pages-last",
+      "base": "idle-shrink",
+      "mirrors": "kv_page_pool_segments.h:125-126 evicts the least recently used leaf before the expired pages",
+      "replace": [
+        { "from": "        if (expired >= 0) { ...acc, ev", "to": "        if (false and expired >= 0) { ...acc, ev" }
+      ],
+      "expect": { "violates": "pressureEvictsDeficit" }
+    },
+    {
+      "name": "mutant-contraction-unproven-first",
+      "base": "idle-shrink",
+      "mirrors": "kv_page_pool_segments.h:128 takes the unproven leaves first, so a contraction evicts the last turn of a newer conversation",
+      "replace": [
+        { "from": "          val leaf = evictOneColdLeaf(s, false, true)", "to": "          val leaf = evictOneColdLeaf(s, false, false)" }
+      ],
+      "expect": { "violates": "pressureEvictsDeficit" }
+    },
+    {
+      "name": "mutant-cold-move-keeps-node",
+      "base": "idle-shrink",
+      "mirrors": "kv_page_pool_segments.h:342 omits the new page of the tree node in RelocateColdPage",
+      "replace": [
+        { "from": "{ ...pop.st.nodes.get(page.node), pageId: pop.pid }", "to": "pop.st.nodes.get(page.node)" }
+      ],
+      "expect": { "violates": "treeAndEvictionSound" }
+    },
+    {
+      "name": "mutant-cold-move-drops-rows",
+      "base": "idle-shrink",
+      "mirrors": "kv_page_pool_segments.h:151 omits the relocation of a cold page, so nothing copies its rows",
+      "replace": [
+        { "from": "      pages: pop.st.pages.set(pop.pid, page),", "to": "      pages: pop.st.pages.set(pop.pid, { ...page, kv: pop.st.pages.get(pop.pid).kv })," }
+      ],
+      "expect": { "violates": "noUnwrittenCanonicalPage" }
+    },
+    {
+      "name": "mutant-stranded-forgets-tails",
+      "base": "idle-shrink",
+      "mirrors": "kv_segment_controller.h:314 omits the pages of OffGridNodes, so the page of a tail counts as stranded",
+      "replace": [
+        { "from": "stored.union(offGrid.exclude(Set(-1)))", "to": "stored.union(offGrid.exclude(offGrid))" }
+      ],
+      "expect": { "violates": "strandedStaysUnreachable" }
+    },
+    {
+      "name": "mutant-stranded-marks-own-page",
+      "base": "idle-shrink",
+      "mirrors": "kv_page_pool_segments.h:28-32 marks the page of a checkpoint without the pages before it",
+      "replace": [
+        { "from": ".fold(Set(), (acc, nid) => acc.union(pathOf(s, nid)))\n    range", "to": ".fold(Set(), (acc, nid) => acc.union(Set(nid)))\n    range" }
+      ],
+      "expect": { "violates": "strandedStaysUnreachable" }
+    },
+    {
+      "name": "mutant-stranded-skips-aged",
+      "base": "idle-shrink",
+      "mirrors": "kv_page_pool_segments.h:44 skips the pages that expired by age, so a stranded page gets an older use than the pages after it",
+      "replace": [
+        { "from": "      if (p.st != \"ColdCached\" or reached.contains(p.node)) cur", "to": "      if (p.st != \"ColdCached\" or isExpired(p) or reached.contains(p.node)) cur" }
+      ],
+      "expect": { "violates": "treeAndEvictionSound" }
+    },
+    {
+      "name": "mutant-stranded-scan-with-disk",
+      "base": "ckpt-disk",
+      "mirrors": "kv_segment_controller.h:313 scans with a spill store, and the disk has a checkpoint after the page",
+      "replace": [
+        { "from": "if (s0.disk or s0.tailCkpts", "to": "if (s0.tailCkpts" }
+      ],
+      "expect": { "violates": "strandedStaysUnreachable" }
+    },
+    {
+      "name": "mutant-attach-keeps-expiry",
+      "base": "idle-shrink",
+      "mirrors": "kv_page_pool.h:742 omits RestartColdAge, so a page with a new payload stays expired",
+      "replace": [
+        { "from": "    val sAge = restartColdAge(s, nid)", "to": "    val sAge = s" }
+      ],
+      "expect": { "violates": "strandedStaysUnreachable" }
+    },
+    {
+      "name": "mutant-release-keeps-stamp",
+      "base": "idle-shrink",
+      "mirrors": "kv_page_pool.h:830 omits the new use stamp of a released sequence",
+      "replace": [
+        { "from": "val sUse = { ...s, useClock: s.useClock + 1 }", "to": "val sUse = s" }
+      ],
+      "expect": { "violates": "treeAndEvictionSound" }
+    },
+    {
+      "name": "mutant-reload-keeps-use",
+      "base": "ckpt-disk",
+      "mirrors": "kv_page_pool.h:804 omits RestartUse, so the pages before a reloaded page have an older use",
+      "replace": [
+        { "from": "val sUsed = restartUse(restartColdAge(sExp, acc.parent), acc.parent)", "to": "val sUsed = restartColdAge(sExp, acc.parent)" }
+      ],
+      "expect": { "violates": "treeAndEvictionSound" }
+    },
+    {
+      "name": "mutant-attach-keeps-use",
+      "base": "ckpt-cap",
+      "mirrors": "kv_page_pool.h:743 omits RestartUse after a payload from the disk or from another use",
+      "replace": [
+        { "from": "noteUseOrder(restartUse(sAge, nid), pathOf(s, nid), false)", "to": "noteUseOrder(sAge, pathOf(s, nid), false)" }
+      ],
+      "expect": { "violates": "treeAndEvictionSound" }
+    },
+    {
       "name": "mutant-lifo-pick-oldest",
       "base": "lifo-cap",
-      "mirrors": "kv_page_pool.h:849 NewestActiveSequence picks oldest admit_order instead of newest",
+      "mirrors": "kv_page_pool.h:855 NewestActiveSequence picks oldest admit_order instead of newest",
       "replace": [
         { "from": "else if (best < 0 or s.slots.get(i).admitOrder > s.slots.get(best).admitOrder) i", "to": "else if (best < 0 or s.slots.get(i).admitOrder < s.slots.get(best).admitOrder) i" }
       ],
@@ -627,7 +786,13 @@
       "witnessPassLinkOn",
       "witnessOptionalStored",
       "witnessOptionalAfterImage",
-      "witnessShrinkThreeLevels"
+      "witnessShrinkThreeLevels",
+      "witnessShrinkMovedCold",
+      "witnessIdleMovedCold",
+      "witnessPressureDeficit",
+      "witnessStrandedExpired",
+      "witnessStrandedAfterAge",
+      "witnessAgedExpired"
     ]
   }
 }

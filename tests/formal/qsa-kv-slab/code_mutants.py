@@ -16,7 +16,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from replay import FLAGS, REPO, TRACES, build, run
+from replay import FLAGS, REPO, TRACES, build, encode_traces, run
 
 LIFECYCLE = ('qwen4_kv_lifecycle_test.cpp', 'mock_qsa_kv_slab.h', 'spill_test_helpers.h')
 
@@ -117,11 +117,6 @@ MUTANTS = {
         'if (const uint64_t later = StoredCheckpointAt(child)) ckpt_store_.at(later).before = cid;',
         'if (StoredCheckpointAt(child)) continue;',
     ),
-    'qwen4-ckpt-relink-passes-nearest': (
-        'runtime/qwen4_kv_pool.h',
-        '        else after.push_back(child);',
-        '        after.push_back(child);',
-    ),
     'qwen4-ckpt-insert-has-no-link': (
         'runtime/qwen4_kv_pool.h',
         '      before = StoredCheckpointAt(at);',
@@ -164,10 +159,80 @@ MUTANTS = {
         'if (it->second.block_hashes.size() < it->second.tokens.size() / kKvPageTokens) return false;',
         'if (false && it->second.block_hashes.size() < it->second.tokens.size() / kKvPageTokens) return false;',
     ),
-    'pool-idle-shrink-drop-expired': (
+    'pool-idle-ignores-cold-pages': (
         'runtime/kv_page_pool_segments.h',
-        'if (tail.pages_cold != tail.pages_expired) return false;',
-        'if (false && tail.pages_cold != tail.pages_expired) return false;',
+        'return room >= tail.pages_active + tail.pages_cold - tail.pages_expired;',
+        'return room >= tail.pages_active;',
+    ),
+    'pool-shrink-evicts-the-tail': (
+        'runtime/kv_page_pool_segments.h',
+        'evict_from(pid, allow_spill_cold);',
+        'evict_from(pid, /*any_cold=*/true);',
+    ),
+    'pool-shrink-takes-usable-before-expired': (
+        'runtime/kv_page_pool_segments.h',
+        'while (!evicted && expired_cold_pages_ > 0 && next_expired < seg_begin)',
+        'while (false && !evicted && expired_cold_pages_ > 0 && next_expired < seg_begin)',
+    ),
+    'pool-shrink-takes-unproven-first': (
+        'runtime/kv_page_pool_segments.h',
+        'EvictOneColdLeaf(clock, /*allow_spill=*/false, EvictOrder::LeastRecentlyUsed)',
+        'EvictOneColdLeaf(clock, /*allow_spill=*/false)',
+    ),
+    'pool-cold-move-not-copied': (
+        'runtime/kv_page_pool_segments.h',
+        '    RelocateColdPage(src_pid, dst_pid);\n    res.relocations.push_back(PageRelocationDesc{src_pid, dst_pid, kKvPageTokens});',
+        '    RelocateColdPage(src_pid, dst_pid);',
+    ),
+    'pool-cold-move-drop-node-page-id': (
+        'runtime/kv_page_pool_segments.h',
+        '  dst = src;\n  nodes_[dst.tree_node].page_id = dst_pid;',
+        '  dst = src;',
+    ),
+    'pool-evict-list-appends': (
+        'runtime/kv_page_pool.h',
+        'if (!leaves.empty() && nodes_[leaves.back()].last_use > node.last_use) {',
+        'if (false && !leaves.empty() && nodes_[leaves.back()].last_use > node.last_use) {',
+    ),
+    'pool-releases-share-one-use': (
+        'runtime/kv_page_pool.h',
+        '    ++use_clock_;\n',
+        '',
+    ),
+    'pool-stranded-ignores-later-checkpoints': (
+        'runtime/kv_page_pool_segments.h',
+        'nodes_[id].reach_mark != reach_scan_; id = nodes_[id].parent) {',
+        'nodes_[id].reach_mark != reach_scan_; id = kInvalidTreeNode) {',
+    ),
+    'pool-stranded-trusts-lost-checkpoints': (
+        'runtime/kv_page_pool_segments.h',
+        'if (node.gdp_checkpoint && stored(node.gdp_checkpoint->checkpoint_id)) reach(id);',
+        'if (node.gdp_checkpoint) reach(id);',
+    ),
+    'pool-stranded-skips-aged-pages': (
+        'runtime/kv_page_pool_segments.h',
+        'if (page.state != PageState::ColdCached || nodes_[page.tree_node].reach_mark == reach_scan_) continue;',
+        'if (page.state != PageState::ColdCached || page.expired || nodes_[page.tree_node].reach_mark == reach_scan_) continue;',
+    ),
+    'qwen4-stranded-trusts-lost-checkpoints': (
+        'runtime/qwen4_kv_pool.h',
+        '[this](uint64_t id) { return ckpt_store_.contains(id); }',
+        '[](uint64_t) { return true; }',
+    ),
+    'pool-stranded-keeps-its-use': (
+        'runtime/kv_page_pool_segments.h',
+        '    node.last_use = 0;\n',
+        '',
+    ),
+    'pool-stranded-stays-proven': (
+        'runtime/kv_page_pool_segments.h',
+        '    node.proven = false;\n',
+        '',
+    ),
+    'pool-pin-keeps-expired': (
+        'runtime/kv_page_pool.h',
+        '      ClearColdAge(node.page_id);\n      page.state = PageState::Active;',
+        '      page.state = PageState::Active;',
     ),
     'pool-attach-keeps-parent-in-eviction-list': (
         'runtime/kv_page_pool.h',
@@ -186,8 +251,8 @@ MUTANTS = {
     ),
     'pool-reloc-drop-node-page-id': (
         'runtime/kv_page_pool_segments.h',
-        'nodes_[dst.tree_node].page_id = dst_pid;',
-        '(void)dst_pid;',
+        '  if (dst.tree_node != kInvalidTreeNode) {\n    nodes_[dst.tree_node].page_id = dst_pid;\n  }',
+        '',
     ),
     'sampling-drop-think-limit': (
         'runtime/sampling.h',
@@ -223,6 +288,11 @@ MUTANTS = {
 
 # The replay has no failing device or disk call, so the lifecycle tests look for these.
 LIFECYCLE_MUTANTS = {
+    'qwen4-ckpt-relink-passes-nearest': (
+        'runtime/qwen4_kv_pool.h',
+        '        else after.push_back(child);',
+        '        after.push_back(child);',
+    ),
     # The prompts of the traces are short, so this change moves a cost by 6% or less there. The tests have long prompts.
     'qwen4-ckpt-ends-pass-branch': (
         'runtime/qwen4_kv_pool.h',
@@ -314,6 +384,7 @@ LIFECYCLE_MUTANTS = {
 
 ALL = {**{name: ('conformance', *change) for name, change in MUTANTS.items()},
        **{name: ('lifecycle', *change) for name, change in LIFECYCLE_MUTANTS.items()}}
+QUICK = ('-O0', '-g0')  # a mutant needs a short build and no debug data
 CONTROLS = ('control-conformance', 'control-lifecycle')
 
 
@@ -336,10 +407,10 @@ def write_tree(name, root):
 
 def compile_program(program, root):
     if program == 'conformance':
-        build('conformance.cpp', root / program, root / 'engine', sanitize=False)
+        build('conformance.cpp', root / program, root / 'engine', sanitize=False, flags=QUICK)
         return
     source = root / 'tests' / LIFECYCLE[0]
-    subprocess.run(['g++', *FLAGS, '-UNDEBUG', '-DQWEN4_MODEL_TARGET=1', str(source), '-o', str(root / program)], check=True)
+    subprocess.run(['g++', *FLAGS, *QUICK, '-UNDEBUG', '-DQWEN4_MODEL_TARGET=1', str(source), '-o', str(root / program)], check=True)
 
 
 def run_program(program, root):
@@ -363,13 +434,16 @@ def main():
     options = parser.parse_args()
     names = options.names or list(ALL)
     missed = []
-    with tempfile.TemporaryDirectory(prefix='fv4-mutants.', dir=Path.home() / '.cache') as folder, \
+    with tempfile.TemporaryDirectory(prefix='fv4-mutants.', dir=os.environ.get('TMPDIR', Path.home() / '.cache')) as folder, \
          ThreadPoolExecutor(options.jobs) as pool:
         roots = {name: Path(folder) / name for name in (*CONTROLS, *names)}
         with open(options.build_lock, 'a+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             programs = {name: write_tree(name, root) for name, root in roots.items()}
-            list(pool.map(lambda name: compile_program(programs[name], roots[name]), roots))
+            compiled = pool.map(lambda name: compile_program(programs[name], roots[name]), roots)
+            for path in TRACES:
+                encode_traces(path)  # once here, so the threads below share the result
+            list(compiled)
         results = pool.map(lambda name: run_program(programs[name], roots[name]), roots)
         for name, result in zip(roots, results):
             failed = result.returncode != 0

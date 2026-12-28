@@ -3,11 +3,13 @@
 **Promise.** Pressure can release spare capacity, but each live page and each pending spill must keep its storage.
 After a pressure release, PSI alone must wait 10 seconds before another release.
 A real reserve deficit can still release more segments immediately.
+An idle release evicts no cached page that a prompt can use. A pressure release evicts only the pages that have no room.
 
 A missed clock update can empty a warm cache during one pressure spike.
 An early free can leave a page table or a spill ticket in a segment that no longer exists.
+A wrong victim makes the newest conversation compute its whole prompt again.
 
-This record covers the time and pressure rules of #492 at `646b129`.
+This record covers the time and pressure rules of #492 and the cold page rules of #297 at `1b4fcaa`.
 The Hy4.1 and QSA records cover page sharing and checkpoint placement.
 They allow an arbitrary shrink, so neither one checks when contraction can start.
 Quint describes each controller call. TLC checks all reachable orders inside each bound and gives short counterexamples.
@@ -24,9 +26,17 @@ Quint describes each controller call. TLC checks all reachable orders inside eac
 
 One thread controls the pool (`kv_segment_controller.h:3`, `kv_spill_policy.h:1`).
 The model starts after growth and three opens. Each sequence holds one distinct 64-token page in a separate 1 KiB segment.
-A page value above zero names its owner. Zero means free. Negative values represent fresh cold, expired cold, or spilling pages.
+A page value above zero names its owner. Zero means free. Negative values represent cold, expired, or spilling pages.
+Each cold page is also a leaf in the eviction order. The leaf holds its page, its conversation, and its age.
 
-A close either frees a page or keeps it cold. A close uses a quiet sample. A maintenance tick can use any of 12 sample classes.
+A close either frees a page or keeps it cold. A cold page starts with a stored checkpoint.
+The host can lose that checkpoint at any later step. No prompt can then resume from the page, so the page is stranded.
+The next scan expires a stranded page and puts it first in the eviction order.
+A page that reaches the age limit also expires, but it keeps its place in the order until it loses its checkpoint.
+A spill store turns the scan for stored checkpoints off, because the disk can hold a later checkpoint.
+A stored checkpoint that does not know its page also stops the scan. The model has no such checkpoint, but a direct test covers it.
+
+A close uses a quiet sample. A maintenance tick can use any of 12 sample classes.
 Each class selects host validity, available memory, CMA, GPU headroom, counter freshness, and PSI readings.
 A valid reading below the 4 KiB reserve starts the deficit loop.
 The next reading either stays below reserve or recovers to the reserve with high PSI.
@@ -36,7 +46,11 @@ The next reading either stays below reserve or recovers to the reserve with high
 - Otherwise, high `some` needs less than four spare segments above reserve. Equality protects the pool from a sibling spike.
   Use the smaller of host and GPU free memory. With no GPU reading and no stale flag, use host memory alone.
 
-The model allows one cold leaf and one outstanding eviction ticket at the same time.
+Each contraction evicts an expired page of the tail and moves a kept page, active or cold, to the lowest free page.
+Without a free page, it evicts an expired page below the tail.
+Without an expired page, a pressure or manual release evicts the page of the oldest use. An idle release does not start.
+
+The model allows two cold leaves and two outstanding eviction tickets at the same time.
 A ticket can complete successfully or fail at any later step. Both results return its page.
 A spill outside the tail takes a destination. A spill in the tail blocks finalization.
 The pool can grow by one segment at a time after a release. Growth resets the idle timer, not the PSI timer.
@@ -44,28 +58,30 @@ Manual release requests target 0, 2, or 3 segments. Two iterations cover every p
 
 The steady clock advances by 1, 3, 9, or 10 seconds. Calls can share a timestamp.
 Ages stop increasing at their last decision boundary. A cold page starts aging at the first eligible scan.
-The pool scans at most once per second.
+Each of the two scans runs at most once per second.
 The default check uses a 3-second idle delay and a 2-second cold limit.
 At most half the remaining capacity can hold active and unexpired cold pages for an idle release.
-With expiration enabled and zero live sequences, one idle call can release two segments.
+With an age limit and zero live sequences, one idle call can release two segments.
 
 The oracle computes a capacity floor from the active count, spill count, and highest spill address.
+It lists the usable conversations before a contraction and requires that only the oldest ones over the capacity leave.
 It classifies samples by name, independently of the numeric guards. It measures time since the actual pressure free separately from the controller timestamp.
 The ghost fields `audit`, `since`, `event`, and the cause in `pending` support these checks and witnesses.
 
 ## Safety results
 
-Quint 0.33.1 and TLC gave the expected results for all 30 checks.
-The four safety checks exhaust the graph. Depth is the TLC graph depth, not a step cutoff.
+Quint 0.33.1 and TLC gave the expected results for all 44 checks.
+The five safety checks exhaust the graph. Depth is the TLC graph depth, not a step cutoff.
 
 | Check | Change from `joint` | Distinct states | Depth |
 | --- | --- | ---: | ---: |
-| `joint` | One-segment floor | 19,635 | 15 |
-| `floor-two` | Two-segment floor | 15,514 | 14 |
-| `no-expiry` | Keep fresh cold pages during idle | 8,156 | 13 |
-| `no-idle` | Disable idle and expiration | 3,130 | 12 |
+| `joint` | One-segment floor | 56,265 | 17 |
+| `floor-two` | Two-segment floor | 49,629 | 17 |
+| `no-expiry` | No age limit. Only a lost checkpoint expires a page | 15,340 | 17 |
+| `no-idle` | No idle release and no age limit | 5,948 | 15 |
+| `with-disk` | No scan for stored checkpoints | 46,759 | 15 |
 
-TLC detected all 23 single-guard model mutants. The last column omits the `mutant-` prefix.
+TLC detected all 36 single-guard model mutants. The last column omits the `mutant-` prefix.
 
 | Invariant | Requirement | Mutants |
 | --- | --- | --- |
@@ -77,9 +93,11 @@ TLC detected all 23 single-guard model mutants. The last column omits the `mutan
 | `signalDecision` | Distinguish reserve deficits, local pressure, and unrelated stalls. | full, some, gpu, edge, no-host, stale, reserve, cma |
 | `psiPolicy` | Start a single eligible PSI shrink only when the cooldown permits it. | cooldown |
 | `deficitPolicy` | Shrink until recovery or the capacity floor, even during cooldown. | stop-after-one, no-reprobe |
-| `idlePolicy` | Release only after the delay and preserve fresh pages. Allow idle during cooldown. | idle-blocked, idle-early, idle-once, idle-cold |
-| `coldExpiry` | Count only cold pages that reach the age limit at a scan. | expire-early |
+| `idlePolicy` | Release only after the delay and only with room for each kept page. Evict no usable page. Allow idle during cooldown. | idle-blocked, idle-early, idle-once, idle-cold, idle-no-room, idle-free-only, idle-evicts |
+| `coldExpiry` | Expire exactly the pages past the age limit and the pages without a stored checkpoint, at a scan. | expire-early, strand-never, strand-stored, strand-disk, strand-skips-old, scan-rate |
 | `releaseTarget` | Stop at the requested target or the first physical limit. | release-target |
+| `evictionPolicy` | Evict only the deficit: expired pages first, then the oldest use. Keep the order of the other pages. | evict-tail, evict-extra, evict-newest |
+| `evictionOrder` | List each cold page once, with stranded pages first. | move-index, strand-last |
 
 `reach-delayed-block` reaches a spill completion followed by a blocked PSI tick at depth 7.
 The other two checks isolate historical failures. Both violate `psiPolicy`.
@@ -98,17 +116,21 @@ The ASan and UBSan probe ran both cases on QSA. The delayed case used a real suc
 | --- | ---: | ---: | ---: |
 | `26ae4d0`, parent of #492 | 1 segment | 1 segment | 1 |
 | `646b129` | 2 segments | 2 segments | 0 |
+| `1b4fcaa` | 2 segments | 2 segments | 0 |
 
 ## Conformance and scope
 
-The corpus has 180 seeded runs and seven witnesses. All 11 safety invariants hold in the 8,394 states.
+The corpus has 180 seeded runs and ten witnesses. All 13 safety invariants hold in the 8,448 states.
 The witnesses cover a pending pressure retirement, completion, a blocked follow-up, idle during cooldown, relocation, a double release, and cold expiration.
-The traces include 15 manual release requests during retirement and ten pressure completions. Six writes succeed and four fail.
+They also cover a stranded page, an idle release that moves a usable cold page, and a pressure release that evicts one of two usable pages.
+The traces include 38 manual release requests during retirement and 18 pressure completions.
+In them, 92 writes succeed, 93 fail, 111 checkpoints leave the store, 30 pages become stranded, and 19 cold pages move.
 
 The replay uses `mbt::actionTaken` and `mbt::nondetPicks` for inputs. Expected states never determine the next operation.
-Both `KvSegmentController` and Qwen4's `QsaUnifiedKvController` execute the same 8,207 steps.
+Both `KvSegmentController` and Qwen4's `QsaUnifiedKvController` execute the same 8,258 steps.
 The replay compares every initial state and every subsequent state.
 It checks the allocation, synchronization count, page states, references, host and device addresses, row bytes, spill result, pressure flag, clocks, and cold scans.
+For each cold page, it checks the place in the eviction list, the conversation, the row bytes, the age, and the stored checkpoint.
 It also calls `KvPagePool::CheckInvariants` and compares each release reply, including the target, bytes, and evictions.
 
 The CPU storage adapter uses `tests/mock_qsa_kv_slab.h`. The replay reads private timestamps with `-fno-access-control`.
@@ -116,30 +138,37 @@ A Linux clock hook advances only the controller thread. The production timers us
 The pool keeps a retiring tail until finalization. A failed device free leaves the cause in place for a retry.
 
 The traces hold an eviction ticket and deliver the result through `CompleteSpills` with an empty admission queue.
+The replay runs without a spill store, so the scan for stored checkpoints is on while a ticket is out. Production never combines the two.
 A direct test pauses real disk workers with `SetWorkerPausedForTest` and calls `Flush` before a manual release.
 The release must count that completion once and preserve the pressure cooldown.
 Other direct tests cover a shared page, a failed free, a spill below the tail, the floor, and a one-day clock advance.
+For #297, they cover an off-grid checkpoint with and without a known page, a stranded page that two requests used, and a stranded page with a real disk.
+They cover an idle tail without room, a stranded page that gives room, a deficit of two pages in one segment, and a victim in either eviction list.
 They also cover malformed meminfo, nonfinite PSI, saturated arithmetic, a live host probe, and absent, fresh, stale, and lost counters.
 Expansion charges growth since the last GPU sample. PSI uses the recorded free bytes directly.
 The shared controller can include allocation padding in its segment size. QSA uses the page payload times the page count.
 
-These are bounded safety results. The model omits repeated admission, multiple simultaneous spills, deep prefix trees, disk capacity limits, and failures during relocation.
+These are bounded safety results. The model omits repeated admission, more than two simultaneous spills, deep prefix trees, disk capacity limits, and failures during relocation.
+With one page for each conversation, the model does not show that a conversation leaves from its last page back.
+The deficit test shows it for one case, and `tests/kv_eviction_property_test.cpp` tests it with random trees.
 The clock does not go backward. The checks assume successful synchronization and page copies.
 They do not establish device execution order, kernel accounting accuracy, or eventual disk progress.
 
 ## C++ mutation checks
 
-The replay must pass with unchanged headers. Then each of 45 single-guard changes must produce an explicit replay mismatch.
+The replay must pass with unchanged headers. Then each of 68 single-guard changes must produce an explicit replay mismatch.
+For the #297 update, all 68 changes ran at `1b4fcaa`, without sanitizers. The replay detected each of them.
 A compiler error, timeout, signal, sanitizer report, or unexpected exception fails the run instead of counting as a detection.
 
 | Header | Changes | Examples |
 | --- | ---: | --- |
-| `kv_segment_controller.h` | 13 | Forget the cause, charge a manual free, or skip the recheck. |
-| `qwen4_kv_pool.h` | 13 | Count a completed drain twice, block idle, or release a pending spill. |
+| `kv_segment_controller.h` | 15 | Forget the cause, charge a manual free, skip the recheck, or scan with a disk. |
+| `qwen4_kv_pool.h` | 15 | Count a completed drain twice, block idle, release a pending spill, or scan with a disk. |
 | `kv_spill_io.h` | 7 | Change thresholds or ignore missing and stale data. |
 | `meminfo.h` | 5 | Ignore CMA, accept a wrong unit, or miss an overflow. |
-| `kv_page_pool_segments.h` | 5 | Ignore the floor, outside spills, active pages, or cold age. |
-| `kv_page_pool.h` | 1 | Stop after one idle release. |
+| `kv_page_pool_segments.h` | 21 | Evict a usable tail, ignore room, skip a copy, or keep the use of a stranded page. |
+| `kv_page_pool.h` | 3 | Stop after one idle release, or change the victim order. |
+| `host_checkpoint_store.h` | 1 | Scan although a stored checkpoint does not know its page. |
 | `kv_pool_release.h` | 1 | Replace the requested target with the floor. |
 
 ## Run from the repository root
