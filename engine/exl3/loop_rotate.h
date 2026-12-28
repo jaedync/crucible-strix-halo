@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -34,14 +35,35 @@ inline float Exl3F16BitsToF32(uint16_t bits) {
   return f;
 }
 
+namespace loop_rotate_detail {
+
+inline size_t CheckedRotateElements(const std::vector<float>& lora_a, int rank, int in_dim) {
+  if (rank < 0)
+    throw std::invalid_argument("loop adapter: EXL3 LoRA A rotation requires rank >= 0");
+  if (in_dim <= 0 || (in_dim % 128) != 0)
+    throw std::invalid_argument("loop adapter: EXL3 LoRA A rotation requires in_dim multiple of 128");
+  const size_t u_rank = static_cast<size_t>(rank);
+  const size_t u_in_dim = static_cast<size_t>(in_dim);
+  if (u_rank > std::numeric_limits<size_t>::max() / u_in_dim)
+    throw std::invalid_argument("loop adapter: EXL3 LoRA A rotation size overflow");
+  const size_t total = u_rank * u_in_dim;
+  if (lora_a.size() != total)
+    throw std::invalid_argument("loop adapter: EXL3 LoRA A size does not match rank * in_dim");
+  return total;
+}
+
+}  // namespace loop_rotate_detail
+
 // Pre-rotate lora_a [rank, in_dim] so dot(a_rot, xh) == dot(lora_a, x) where
 // xh = (Wht128 / sqrt(128)) * diag(suh) * x. Keeps GDN and QSA output kernels untouched.
 inline std::vector<float> RotateLoraAForExl3Xh(const std::vector<float>& lora_a, int rank, int in_dim,
                                                const float* suh) {
-  if (in_dim <= 0 || (in_dim % 128) != 0)
-    throw std::invalid_argument("loop adapter: EXL3 LoRA A rotation requires in_dim multiple of 128");
+  const size_t total = loop_rotate_detail::CheckedRotateElements(lora_a, rank, in_dim);
+  if (total == 0) return {};
+  if (!suh)
+    throw std::invalid_argument("loop adapter: EXL3 LoRA A rotation requires non-null suh");
   constexpr float kNorm = 0.08838834764831845f;  // 1 / sqrt(128)
-  std::vector<float> out((size_t)rank * (size_t)in_dim);
+  std::vector<float> out(total);
   for (int r = 0; r < rank; ++r) {
     const float* src = lora_a.data() + (size_t)r * (size_t)in_dim;
     float* dst = out.data() + (size_t)r * (size_t)in_dim;
@@ -71,8 +93,12 @@ inline std::vector<float> RotateLoraAForExl3Xh(const std::vector<float>& lora_a,
 
 inline std::vector<float> RotateLoraAForExl3F16Scale(const std::vector<float>& lora_a, int rank, int in_dim,
                                                      const uint16_t* suh_f16) {
-  std::vector<float> suh_f((size_t)in_dim);
-  for (int k = 0; k < in_dim; ++k) suh_f[(size_t)k] = Exl3F16BitsToF32(suh_f16[k]);
+  const size_t total = loop_rotate_detail::CheckedRotateElements(lora_a, rank, in_dim);
+  if (total == 0) return {};
+  if (!suh_f16)
+    throw std::invalid_argument("loop adapter: EXL3 LoRA A rotation requires non-null suh_f16");
+  std::vector<float> suh_f(static_cast<size_t>(in_dim));
+  for (int k = 0; k < in_dim; ++k) suh_f[static_cast<size_t>(k)] = Exl3F16BitsToF32(suh_f16[k]);
   return RotateLoraAForExl3Xh(lora_a, rank, in_dim, suh_f.data());
 }
 
