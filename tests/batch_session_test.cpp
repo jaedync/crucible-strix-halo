@@ -297,6 +297,16 @@ int main() {
            std::string::npos);
     assert(fields.find(",\"cache_slot_lookups\":0,\"cache_slot_hits\":0,\"cache_slot_tokens\":0") !=
            std::string::npos);
+    // Security review M-3: JSON has no infinity and no NaN. The line leaves such an age out and keeps the other members.
+    for (const double age : {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::quiet_NaN()}) {
+      auto odd = event;
+      odd.closest_age_s = age;
+      const auto text = crucible::BatchCacheFields(odd);
+      assert(text.find("closest_age_s") == std::string::npos && text.find("inf") == std::string::npos &&
+             text.find("nan") == std::string::npos);
+      assert(text.find(",\"closest_shared_tokens\":32768,\"closest_outcome\":\"reply_differs\"") != std::string::npos);
+    }
     // A word outside the fixed set never reaches the line (it could carry request text).
     event.cache_miss = "the prompt was too long";
     assert(crucible::BatchCacheFields(event).find("miss_reason") == std::string::npos);

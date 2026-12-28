@@ -33,7 +33,9 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -365,18 +367,92 @@ inline int StateReadAll(int fd, uint8_t* p, size_t n, uint64_t offset) {
   }
   return 0;
 }
+// The regular file `name` of this user in the open folder `dir`. The open follows no link and never waits for the other
+// end of a pipe. Invalid with errno: ELOOP for a link, EPERM for another kind of file or another user's file, or
+// another open error.
+inline StateFd StateOpenAt(int dir, const std::string& name, int flags) {
+  StateFd fd(::openat(dir, name.c_str(), flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
+  if (!fd.Valid()) return fd;
+  struct stat info{};
+  if (::fstat(fd.Get(), &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == ::geteuid()) return fd;
+  fd = StateFd();
+  errno = EPERM;
+  return fd;
+}
 // O_DIRECT where the filesystem supports it: page cache copies would double the memory traffic. Payload I/O uses only
 // StateBounce buffers (malloc pages), never the pinned chunks.
-inline int StateOpen(const std::filesystem::path& path, int flags, mode_t mode = 0600) {
-  const int fd = ::open(path.c_str(), flags | O_DIRECT | O_CLOEXEC, mode);
-  if (fd >= 0 || errno != EINVAL) return fd;
-  return ::open(path.c_str(), flags | O_CLOEXEC, mode);
+inline StateFd StateOpen(int dir, const std::string& name, int flags) {
+  StateFd fd = StateOpenAt(dir, name, flags | O_DIRECT);
+  return fd.Valid() || errno != EINVAL ? std::move(fd) : StateOpenAt(dir, name, flags);
 }
+// The errno of an open says that the name holds no file of the tier: nothing, a link, or a pipe, a socket or a folder.
+inline bool StateFileGone(int error) {
+  return error == ENOENT || error == ELOOP || error == EPERM || error == ENXIO;
+}
+// A new file at a temporary name in the folder `dir`. It leaves with this object unless Publish gave it its name, also
+// when an exception ends the write.
+class StateTempFile {
+ public:
+  StateTempFile(int dir, std::string name) : dir_(dir), name_(std::move(name)) {
+    fd_ = StateOpen(dir_, name_, O_WRONLY | O_CREAT | O_EXCL);
+    error_ = fd_.Valid() ? 0 : errno;
+    made_ = fd_.Valid();
+  }
+  StateTempFile(const StateTempFile&) = delete;
+  StateTempFile& operator=(const StateTempFile&) = delete;
+  ~StateTempFile() { if (made_) ::unlinkat(dir_, name_.c_str(), 0); }
+  int Error() const { return error_; }  // the errno of the open, or 0
+  int Get() const { return fd_.Get(); }
+  // Syncs and closes the file and gives it its name. Returns 0 or the errno.
+  int Publish(const std::string& name) {
+    if (::fsync(fd_.Get()) != 0) return errno;
+    fd_ = StateFd();
+    if (::renameat(dir_, name_.c_str(), dir_, name.c_str()) != 0) return errno;
+    made_ = false;
+    return 0;
+  }
+
+ private:
+  const int dir_;
+  const std::string name_;
+  StateFd fd_;
+  int error_ = 0;
+  bool made_ = false;
+};
+// a + b, or UINT64_MAX when the sum does not fit.
+constexpr uint64_t StateBytesAdd(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 // The reason of a failed write step: "full", or "io errno=N" (the number only, for diagnosis).
 inline std::string StateIoReason(int error) {
   return error == ENOSPC || error == EDQUOT ? "full" : "io errno=" + std::to_string(error);
 }
-// Runs io(index, bounce) for every index on up to `threads` threads; returns the first error ("" when all pass).
+// The reason word of the exception that a catch block handles now. An exception that leaves a thread ends the process, so
+// the threads of the tier turn each one into a refused write or a failed read.
+inline std::string StateFaultReason() {
+  try {
+    throw;
+  } catch (const std::bad_alloc&) {
+    return "memory";
+  } catch (const SnapshotLost&) {
+    return "lost";
+  } catch (const std::system_error& error) {
+    const auto& category = error.code().category();
+    const bool is_errno = category == std::generic_category() || category == std::system_category();
+    return is_errno ? StateIoReason(error.code().value()) : "fault";
+  } catch (...) {
+    return "fault";
+  }
+}
+// Starts one more thread. False when the system has no room for it (EAGAIN, no memory).
+inline bool StateStartThread(std::vector<std::thread>& pool, const std::function<void()>& run) {
+  try {
+    pool.emplace_back(run);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+// Runs io(index, bounce) for every index on up to `threads` threads; returns the first error ("" when all pass). This
+// thread takes part, so the work ends also when no other thread can start.
 inline std::string StateParallel(size_t count, int threads, const std::function<std::string(size_t, StateBounce&)>& io) {
   std::atomic<size_t> next = 0;
   std::mutex mutex;
@@ -389,19 +465,26 @@ inline std::string StateParallel(size_t count, int threads, const std::function<
         if (!error.empty()) return;
       }
       std::string failed;
-      try { failed = io(index, bounce); }
-      catch (const std::bad_alloc&) { failed = "memory"; }
-      catch (const SnapshotLost&) { failed = "lost"; }  // an exception must not leave a thread
+      try {
+        failed = io(index, bounce);
+      } catch (...) {
+        failed = StateFaultReason();
+      }
       if (failed.empty()) continue;
       std::lock_guard lock(mutex);
-      if (error.empty()) error = failed;
+      if (error.empty()) error = std::move(failed);
       return;
     }
   };
-  std::vector<std::thread> pool;
-  for (int t = 1; t < std::min<int>(threads, int(count)); ++t) pool.emplace_back(run);
-  run();
-  for (auto& thread : pool) thread.join();
+  {
+    struct Pool {
+      std::vector<std::thread> threads;
+      ~Pool() { for (auto& thread : threads) thread.join(); }
+    } pool;
+    const size_t wanted = std::min(size_t(std::max(threads, 1)), count);
+    while (pool.threads.size() + 1 < wanted && StateStartThread(pool.threads, run)) continue;
+    run();
+  }
   return error;
 }
 
