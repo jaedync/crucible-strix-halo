@@ -54,6 +54,9 @@ class QsaKvSlabBackend {
     (void)token_pos;
     return SaveRecurrentCheckpoint(slot, dst_host);
   }
+  // The state at `token_pos` that the slot's last launch copied at its cut (Engine::PagedCutCopies). The live state is
+  // already past that row, so SaveRecurrentCheckpointAtPos cannot serve it. False: the slab holds no such copy.
+  virtual bool SaveRecurrentCut(int /*slot*/, uint8_t* /*dst_host*/, size_t /*token_pos*/) { return false; }
   virtual void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) = 0;
   // Copies every state outside the pages that a decode row of the slot reads: the recurrent state, the raw keys of the
   // open 4-row group and the token history. A page-boundary checkpoint has no raw keys, so it cannot serve a prompt end.
@@ -552,8 +555,9 @@ class QsaUnifiedKvController {
   }
 
   // Saves the O(1) recurrent (GDN + PLE) checkpoint at a completed 64-token page boundary and attaches
-  // it to that prefix-tree node so future turns or sibling streams can resume zero-copy.
-  void SaveRecurrentCheckpointAt(int slot, size_t token_pos) {
+  // it to that prefix-tree node so future turns or sibling streams can resume zero-copy. With `from_cut` the boundary
+  // is the cut of the slot's last launch, which ran past it (SaveRecurrentCut).
+  void SaveRecurrentCheckpointAt(int slot, size_t token_pos, bool from_cut = false) {
     auto& entry = slots_.at(size_t(slot));
     if (!entry.active || entry.sharing != SlotSharingPolicy::Auto || opts_.recurrent_checkpoint_bytes == 0) return;
     if (token_pos < kKvPageTokens || (token_pos % kKvPageTokens) != 0) return;
@@ -562,7 +566,8 @@ class QsaUnifiedKvController {
     // zero fill and page faults, about 45 ms, inside a decode step.
     std::vector<uint8_t> payload = std::exchange(spare_ckpt_, {});
     payload.resize(static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
-    if (!slab_.SaveRecurrentCheckpointAtPos(slot, payload.data(), token_pos)) {
+    if (!(from_cut ? slab_.SaveRecurrentCut(slot, payload.data(), token_pos)
+                   : slab_.SaveRecurrentCheckpointAtPos(slot, payload.data(), token_pos))) {
       spare_ckpt_ = std::move(payload);
       return;
     }

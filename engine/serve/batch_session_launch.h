@@ -22,17 +22,60 @@ typename BatchSession<E>::LaunchPlan BatchSession<E>::PlanLaunch(const Request& 
   if (launch.bulk && state.core_point) launch.rows = CorePointRows(state, launch.step, launch.rows);
   PlanSavePoints(state, alone, launch);
   LimitPhaseRows(state, launch);
-  // Unified paged KV pool: cut on a 64-token page boundary for a shared prefix or a non-page-aligned
-  // prompt tail so SaveRecurrentCheckpointAt persists a reusable GDN checkpoint before the final tail.
-  // Single-stream prefill allows tail_cut down to kKvPageTokens (64) new tokens; multi-request
-  // PrefillBatch keeps kPagedPreTailMinTokens (1024) in PlanPrefillBatchSpan.
-  // Skip under CRUCIBLE_EXACT=1 so GDN materialization stays strictly on the cold anchor grid.
-  if (kv_pool_ && launch.bulk && state.options.cache_control == "auto" && !NumericsExact())
-    launch.Limit(PagedPrefillCut(state.cursor, launch.rows, state.options.ids.size(),
-                                 state.options.shared_prefix_tokens, state.options.images,
-                                 state.options.cache_breakpoints, prefill_checkpoint_interval_,
-                                 state.options.cache_control, NumericsExact(), kKvPageTokens));
+  PlanPagedCut(state, alone, launch);
   return launch;
+}
+
+// Unified paged KV pool: cut on a 64-token page boundary for a shared prefix or a non-page-aligned
+// prompt tail so SaveRecurrentCheckpointAt persists a reusable GDN checkpoint before the final tail.
+// Single-stream prefill allows tail_cut down to kKvPageTokens (64) new tokens; multi-request
+// PrefillBatch keeps kPagedPreTailMinTokens (1024) in PlanPrefillBatchSpan.
+// Skip under CRUCIBLE_EXACT=1 so GDN materialization stays strictly on the cold anchor grid.
+// x4-tail: a launch that ends the prompt can hold the cut instead of ending there. The engine copies the fixed state
+// at the cut and the launch runs on, so the last 9 to 72 rows take no launch of their own; the checkpoint of the
+// boundary comes from that copy (SavePagedCut). A launch holds one cut, so with another point due after this one
+// (a shared prefix or a breakpoint before the tail) the launch ends here as before.
+template <class E>
+void BatchSession<E>::PlanPagedCut(const Request& state, bool alone, LaunchPlan& launch) const {
+  if (!kv_pool_ || !launch.bulk || state.options.cache_control != "auto" || NumericsExact()) return;
+  const auto due = [&](size_t at, int rows) {
+    return PagedPrefillCut(at, rows, state.options.ids.size(), state.options.shared_prefix_tokens,
+                           state.options.images, state.options.cache_breakpoints, prefill_checkpoint_interval_,
+                           state.options.cache_control, NumericsExact(), kKvPageTokens);
+  };
+  const int cut = due(state.cursor, launch.rows);
+  if (cut >= launch.rows) return;
+  const int rest = launch.rows - cut;
+  if (!PagedCutReady(state, launch, cut, alone) || due(state.cursor + size_t(cut), rest) < rest) return launch.Limit(cut);
+  if (!launch.joined) launch.joined = JoinedLaunch{launch.rows};
+  // Only the engine's spec takes the cut: JoinedLaunch::cut would ask the prefix cache, which a paged pool has not.
+  launch.joined->spec.cut = cut;
+  launch.joined->spec.pre = true;
+  launch.joined->spec.start = state.cursor;
+  launch.paged_cut = state.cursor + size_t(cut);
+}
+
+// As PreCutReady, for the cut of PlanPagedCut `cut` rows into the launch: an engine with a cut buffer for the active
+// stream (CRUCIBLE_PAGED_CUT=0 has none) and with joins, the launch alone (the PLE ring copy at the cut needs it) and up
+// to the prompt end, no other cut in it, and a cut that PrefillPreCutValid allows.
+// That rule keeps the bits of a launch without the cut only where the parts run 4-row QSA tiles. Exact resume forces
+// those; here a piece that ends at or before row 2,048 can run 8-row tiles (QsaUnionModeFor). A launch that starts at
+// 4 mod 8, as one after an append can, then groups its rows after the cut in another way than cache_control=bypass does,
+// so the last bits can differ from it. The plan that ends the launch at the cut starts its tiles at the same two rows.
+template <class E>
+bool BatchSession<E>::PagedCutReady(const Request& state, const LaunchPlan& launch, int cut, bool alone) const {
+  if constexpr (requires { engine_.PagedCutCopies(size_t{0}); engine_.SetPrefillJoin(PrefillJoinSpec{}); }) {
+    if (!alone || EngineJoinRows(engine_) <= 0 || NumericsOn("CRUCIBLE_PF_QSA_ROWS")) return false;
+    if (launch.pre_cut || launch.header_cut) return false;
+    if (launch.joined && (launch.joined->cut || launch.joined->spec.cut)) return false;
+    if (state.cursor + size_t(launch.rows) != state.options.ids.size()) return false;
+    if (!PrefillPreCutValid(state.cursor, launch.rows, cut, NumericsExact())) return false;
+    if constexpr (requires { engine_.PagedCutAvailable(); }) return engine_.PagedCutAvailable();
+    return true;
+  } else {
+    (void)state, (void)launch, (void)cut, (void)alone;
+    return false;
+  }
 }
 
 // a core-point resume runs grid chunks from its point (no merge: it is a tail), so its

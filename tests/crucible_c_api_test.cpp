@@ -727,6 +727,7 @@ void TestBadSwitchReturnsConfigStatus() {
       {"CRUCIBLE_COMPACT_STATE", "maybe"}, {"CRUCIBLE_ROPE_MODE", "yarn:3"}, {"CRUCIBLE_FUSE", "9"},
       {"CRUCIBLE_HC_MIX_HI", "5"},         {"CRUCIBLE_EXACT", "2"},          {"CRUCIBLE_PF_GDN_EAGER", "yes"},
       {"CRUCIBLE_MOE_DOWN_LIVE", "2"},
+      {"CRUCIBLE_PAGED_CUT", "false"},
   };
   for (const auto& entry : cases) {
     CHECK(setenv(entry[0], entry[1], 1) == 0);

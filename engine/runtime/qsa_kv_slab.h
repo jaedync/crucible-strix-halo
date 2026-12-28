@@ -110,9 +110,11 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
  public:
   using RecurrentHook = std::function<bool(int slot, uint8_t* host_buf, bool restore, size_t token_pos)>;
   using SlotCopyHook = std::function<bool(int dst_slot, int src_slot)>;
+  // The state that the slot's last launch copied at its cut, as a checkpoint at `token_pos` (SaveRecurrentCut).
+  using RecurrentCutHook = std::function<bool(int slot, uint8_t* host_buf, size_t token_pos)>;
 
   QsaUnifiedKvSlab(int kv_layout, bool pool_bf16, int max_context, RecurrentHook recurrent_hook,
-                   SlotCopyHook slot_copy_hook = {})
+                   SlotCopyHook slot_copy_hook = {}, RecurrentCutHook recurrent_cut_hook = {})
       : kv_layout_(kv_layout),
         pool_bf16_(pool_bf16),
         max_logical_pages_(static_cast<uint32_t>(KvPagePool::PagesForTokens(static_cast<size_t>(std::max(1, max_context)))) + 2u),
@@ -123,7 +125,8 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
         pool_page_bytes_(static_cast<size_t>(QsaPagedPoolPageBytes(pool_bf16))),
         page_payload_bytes_(static_cast<size_t>(QsaPagedPagePayloadBytes(kQsaTrunkLayers, kv_layout, pool_bf16))),
         recurrent_hook_(std::move(recurrent_hook)),
-        slot_copy_hook_(std::move(slot_copy_hook)) {}
+        slot_copy_hook_(std::move(slot_copy_hook)),
+        recurrent_cut_hook_(std::move(recurrent_cut_hook)) {}
 
   ~QsaUnifiedKvSlab() override { ReleaseAll(); }
   QsaUnifiedKvSlab(const QsaUnifiedKvSlab&) = delete;
@@ -258,6 +261,10 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
     return recurrent_hook_ ? recurrent_hook_(slot, dst_host, /*restore=*/false, token_pos) : true;
   }
 
+  bool SaveRecurrentCut(int slot, uint8_t* dst_host, size_t token_pos) override {
+    return recurrent_cut_hook_ && recurrent_cut_hook_(slot, dst_host, token_pos);
+  }
+
   void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) override {
     if (recurrent_hook_) (void)recurrent_hook_(slot, const_cast<uint8_t*>(src_host), /*restore=*/true, 0);
   }
@@ -377,6 +384,7 @@ class QsaUnifiedKvSlab final : public QsaKvSlabBackend {
   const size_t page_payload_bytes_;
   RecurrentHook recurrent_hook_;
   SlotCopyHook slot_copy_hook_;
+  RecurrentCutHook recurrent_cut_hook_;
 
   bool configured_ = false;
   uint32_t pages_per_seg_ = 0;

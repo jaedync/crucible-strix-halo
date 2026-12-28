@@ -523,12 +523,14 @@ class BatchSession {
     std::optional<JoinedLaunch> joined;
     size_t pre = 0;  // the end Pre point that a chunk end can still save (0: none)
     bool pre_cut = false, header_cut = false;
+    size_t paged_cut = 0;  // the page boundary inside the launch whose state the engine copies (PlanPagedCut; 0: none)
     // A shorter launch keeps no join and no cut.
     void Limit(int limit) {
       if (limit >= rows) return;
       rows = limit;
       joined.reset();
       pre_cut = header_cut = false;
+      paged_cut = 0;
     }
   };
   // the Pre point at `pre` (inside the launch that just ran) from the cut buffer.
@@ -691,6 +693,8 @@ class BatchSession {
   size_t HeaderPoint(const Request& state, int step) const;
   bool PreEndExact(const Request& state, int step) const;
   bool PreCutReady(const Request& state, bool alone) const;
+  void PlanPagedCut(const Request& state, bool alone, LaunchPlan& launch) const;
+  bool PagedCutReady(const Request& state, const LaunchPlan& launch, int cut, bool alone) const;
   size_t PreCutWindow(const Request& state, int step, size_t pre) const;
   static bool SplitAtCapture(size_t capture, size_t launch_end, size_t point);
   JoinedLaunch JoinLaunch(const Request& state, int step, bool capture_cut = true) const;
@@ -707,6 +711,7 @@ class BatchSession {
                                        std::function<void()>& send);
   void AdvancePrompt(Request& state, int rows, bool checkpoint);
   void KeepPagedPrompt(const Request& state, bool checkpoint);
+  void SavePagedCut(const Request& state, const LaunchPlan& launch);
   void SaveChunkEnd(Request& state, const LaunchPlan& launch, double start);
   void KeepForkOutputs(Request& state, int greedy, int row);
   std::vector<BatchEvent> ResumeEnd(Request& state);
