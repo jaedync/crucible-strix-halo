@@ -230,6 +230,7 @@ fn bad_arguments_leave_the_session_usable() {
     assert_eq!(session.open(1, &bad).err().unwrap().status, Status::InvalidArgument);
     assert_eq!(session.open(0, &good).err().unwrap().status, Status::InvalidArgument);
     assert_eq!(session.step(&[]).err().unwrap().status, Status::InvalidArgument);
+    assert_eq!(session.verify_step(&[]).err().unwrap().status, Status::InvalidArgument);
     assert_eq!(session.step(&[1; 17]).err().unwrap().status, Status::InvalidArgument);
     assert_eq!(session.step(&[1, 1]).err().unwrap().status, Status::InvalidArgument);
     session.open(1, &good).unwrap();

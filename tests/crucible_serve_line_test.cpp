@@ -300,6 +300,52 @@ void TestReentrantCallsAreRefused() {
   CHECK_RC(crucible_serve_stop(serve, nullptr), CRUCIBLE_OK);
 }
 
+// Nested operations on a sibling handle succeed inside another handle's sink, while the outer handle and
+// crucible_serve_start remain guarded against reentrancy after the sibling returns.
+void TestNestedSiblingServePreservesOuterReentrancyGuard() {
+  Env env({{"FAKE_PING", "1"}});
+  Lines sibling_lines;
+  crucible_serve_t* sibling = Start(sibling_lines);
+  sibling_lines.Take();
+  struct Nested {
+    crucible_serve_t* outer = nullptr;
+    crucible_serve_t* sibling = nullptr;
+    int32_t sib_cmd_rc = -99, sib_stop_rc = -99, sib_exit = -1;
+    int32_t outer_cmd_rc = 0, outer_stop_rc = 0, start_rc = 0;
+    int calls = 0;
+  } nested;
+  nested.sibling = sibling;
+  auto sink = [](const char*, size_t, void* ud) {
+    auto* n = static_cast<Nested*>(ud);
+    if (!n->outer) return;  // ready line during outer start
+    ++n->calls;
+    n->sib_cmd_rc = Command(n->sibling, R"({"op":"ping"})");
+    n->sib_stop_rc = crucible_serve_stop(n->sibling, &n->sib_exit);
+    if (n->sib_stop_rc == CRUCIBLE_OK) n->sibling = nullptr;
+    n->outer_cmd_rc = Command(n->outer, R"({"op":"ping"})");
+    int32_t ignored_exit = 0;
+    n->outer_stop_rc = crucible_serve_stop(n->outer, &ignored_exit);
+    Args args;
+    crucible_serve_t* third = nullptr;
+    n->start_rc = crucible_serve_start(&args.cfg, Collect, nullptr, &third, &ignored_exit);
+  };
+  Args args;
+  crucible_serve_t* outer = nullptr;
+  CHECK_RC(crucible_serve_start(&args.cfg, sink, &nested, &outer, nullptr), CRUCIBLE_OK);
+  nested.outer = outer;
+  CHECK_RC(Command(outer, R"({"op":"ping"})"), CRUCIBLE_OK);
+  nested.outer = nullptr;
+  CHECK_RC(crucible_serve_stop(outer, nullptr), CRUCIBLE_OK);
+  if (nested.sibling) CHECK_RC(crucible_serve_stop(nested.sibling, nullptr), CRUCIBLE_OK);
+  CHECK(nested.calls == 1);
+  CHECK(nested.sib_cmd_rc == CRUCIBLE_OK);
+  CHECK(nested.sib_stop_rc == CRUCIBLE_OK && nested.sib_exit == 0);
+  CHECK(sibling_lines.Take().size() == 1);
+  CHECK(nested.outer_cmd_rc == CRUCIBLE_E_REENTRANT);
+  CHECK(nested.outer_stop_rc == CRUCIBLE_E_REENTRANT);
+  CHECK(nested.start_rc == CRUCIBLE_E_REENTRANT);
+}
+
 void TestPoisonedLoopEnds() {
   // A failed prompt end (#29): its error line comes after the batch_end of the prefill, and the engine exits 1.
   Env env({{"FAKE_SETTLE_ERROR", "1"}, {"FAKE_PING", "1"}});
@@ -425,6 +471,7 @@ int main() {
   TestStartFailures();
   TestOwnerThreadAndArguments();
   TestReentrantCallsAreRefused();
+  TestNestedSiblingServePreservesOuterReentrancyGuard();
   TestPoisonedLoopEnds();
   TestEngineThatEndsAfterReady();
   TestRequestErrorEventKeepsTheLoop();

@@ -12,10 +12,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1408,43 +1410,30 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   void Close(uint64_t id) override {
     std::lock_guard<std::mutex> model_lk(*model_mu_);
     for (Slot& sl : slots_) {
-      if (sl.active && sl.request_id == id) {
-        if (paged_) {
-          // A closed request keeps its written pages; a complete prefill also leaves a turn checkpoint.
-          try {
-            ClosePagedSequence(sl, /*capture=*/!poisoned_ && sl.prefill_cursor == sl.req.ids.size());
-          } catch (...) {
-            poisoned_ = true;
-          }
-        } else if (!poisoned_ && sl.prefill_cursor == sl.req.ids.size() && sl.req.cache_control != "bypass" &&
-            sl.dev_state.pending_decoder_begin == 0) {
-          try {
-            FinalizeCompletedSlot(sl);
-          } catch (...) {
-            poisoned_ = true;
-            sl.resident_valid = false;
-            sl.resident_history.clear();
-            sl.resident_cache_key.clear();
-            sl.resident_images.clear();
-          }
-        } else {
-          sl.resident_valid = false;
-          sl.resident_history.clear();
-          sl.resident_cache_key.clear();
-          sl.resident_images.clear();
+      if (!sl.active || sl.request_id != id) continue;
+      std::exception_ptr err;
+      bool keep_resident = false;
+      if (paged_) {
+        // A closed request keeps its written pages; a complete prefill also leaves a turn checkpoint.
+        try {
+          ClosePagedSequence(sl, /*capture=*/!poisoned_ && sl.prefill_cursor == sl.req.ids.size());
+        } catch (...) {
+          poisoned_ = true;
+          err = std::current_exception();
         }
-        sl.active = false;
-        sl.request_id = 0;
-        sl.pending_logits.clear();
-        sl.grammar.reset();
-        sl.images.clear();
-        sl.staged_images.clear();
-        sl.encoded_spans.clear();
-        sl.encoded_image_flags.clear();
-        sl.full_cache_key.clear();
-        sl.cache_key.clear();
-        return;
+      } else if (!poisoned_ && sl.prefill_cursor == sl.req.ids.size() && sl.req.cache_control != "bypass" &&
+                 sl.dev_state.pending_decoder_begin == 0) {
+        try {
+          FinalizeCompletedSlot(sl);
+          keep_resident = true;
+        } catch (...) {
+          poisoned_ = true;
+          err = std::current_exception();
+        }
       }
+      ClearSlotAfterDeactivate(sl, !keep_resident);
+      if (err) std::rethrow_exception(err);
+      return;
     }
   }
 
@@ -1541,11 +1530,13 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     if (capture) CapturePagedCheckpoint(sl, dec_valid, mtp_valid, /*think_top_k=*/0);
   }
 
-  void ClearSlotAfterDeactivate(Slot& sl) noexcept {
-    sl.resident_valid = false;
-    sl.resident_history.clear();
-    sl.resident_cache_key.clear();
-    sl.resident_images.clear();
+  void ClearSlotAfterDeactivate(Slot& sl, bool clear_resident = true) noexcept {
+    if (clear_resident) {
+      sl.resident_valid = false;
+      sl.resident_history.clear();
+      sl.resident_cache_key.clear();
+      sl.resident_images.clear();
+    }
     sl.active = false;
     sl.request_id = 0;
     sl.pool_open = false;
@@ -1825,7 +1816,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   }
   void CheckNotPoisoned() const {
     if (poisoned_) {
-      throw Failure(CRUCIBLE_E_ENGINE, "deepseekv41 gpu session: session is poisoned after prior device error");
+      throw Failure(CRUCIBLE_E_POISONED, "deepseekv41 gpu session: session is poisoned after prior device error");
     }
   }
 
@@ -2010,6 +2001,10 @@ class DeepseekV41GpuEngine final : public EngineBackend {
           vision_ws_->Init(cfg_);
         }
         shared_stream_ = std::make_shared<Dsv41HipStream>();
+      } catch (const crucible::FatalError&) {
+        throw;
+      } catch (const std::bad_alloc&) {
+        throw;
       } catch (const Failure&) {
         throw;
       } catch (const std::exception& e) {
@@ -2065,14 +2060,16 @@ class DeepseekV41GpuEngine final : public EngineBackend {
 namespace crucible::ffi {
 
 std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& config) {
-  crucible::SetRuntimeMemoryDefaults();
+  if (!crucible::SetRuntimeMemoryDefaults())
+    throw Failure(CRUCIBLE_E_CONFIG, "cannot set the HIP host allocation policy");
   (void)crucible::deepseekv41::Dsv41KernelTableAnchor();
   (void)crucible::deepseekv41::Dsv41VisionKernelTableAnchor();
   return std::make_unique<deepseekv41::DeepseekV41GpuEngine>(config);
 }
 
 std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineSink sink) {
-  crucible::SetRuntimeMemoryDefaults();
+  if (!crucible::SetRuntimeMemoryDefaults())
+    throw Failure(CRUCIBLE_E_CONFIG, "cannot set the HIP host allocation policy");
   (void)crucible::deepseekv41::Dsv41KernelTableAnchor();
   (void)crucible::deepseekv41::Dsv41VisionKernelTableAnchor();
   auto gpu_factory = [](const LoadConfig& lc, bool enable_vision) -> std::unique_ptr<EngineBackend> {

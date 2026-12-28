@@ -77,17 +77,39 @@ pub fn is_default_engine_target(executable: &str, repo_root: &Path) -> bool {
     unique_engine_binaries().into_iter().any(|name| target == build.join(name))
 }
 
+fn is_valid_plugin_family(family: &str) -> bool {
+    !family.is_empty() && family.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_trusted_plugin_file(path: &Path, euid: u32, egid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        !m.file_type().is_symlink()
+            && m.file_type().is_file()
+            && super::rocm_setup::trusted_runtime_meta(m.uid(), m.gid(), m.mode(), euid, egid)
+    })
+}
+
 /// Search plugin directories for `libcrucible_<family>.so` in priority order:
 /// 1. `$CRUCIBLE_PLUGIN_DIR`
 /// 2. `<exe_dir>/../lib/crucible/`
 /// 3. `<exe_dir>/lib/`
 /// 4. `<exe_dir>/`
+///
+/// Rejects invalid family names and skips untrusted directories, symlinks, and world- or foreign-group-writable files.
 pub fn find_plugin(family: &str, plugin_dir_env: Option<&str>, exe_path: Option<&Path>) -> Option<PathBuf> {
+    if !is_valid_plugin_family(family) {
+        return None;
+    }
+    let (euid, egid) = super::rocm_setup::effective_ids();
     let filename = format!("libcrucible_{family}.so");
     if let Some(dir) = plugin_dir_env.filter(|s| !s.is_empty()) {
-        let candidate = Path::new(dir).join(&filename);
-        if candidate.is_file() {
-            return Some(candidate);
+        let dir_path = Path::new(dir);
+        if super::rocm_setup::is_trusted_runtime_dir(dir_path, euid, egid) {
+            let candidate = dir_path.join(&filename);
+            if is_trusted_plugin_file(&candidate, euid, egid) {
+                return Some(candidate);
+            }
         }
     }
     if let Some(exe_dir) = exe_path.and_then(Path::parent) {
@@ -98,8 +120,11 @@ pub fn find_plugin(family: &str, plugin_dir_env: Option<&str>, exe_path: Option<
         dirs.push(exe_dir.join("lib"));
         dirs.push(exe_dir.to_path_buf());
         for dir in dirs {
+            if !super::rocm_setup::is_trusted_runtime_dir(&dir, euid, egid) {
+                continue;
+            }
             let candidate = dir.join(&filename);
-            if candidate.is_file() {
+            if is_trusted_plugin_file(&candidate, euid, egid) {
                 return Some(candidate);
             }
         }
@@ -119,7 +144,7 @@ pub fn resolve_plugin(
     engine_explicit: bool,
 ) -> SchedResult<Option<(PathBuf, bool)>> {
     if is_plugin_path(executable) {
-        let path = PathBuf::from(executable);
+        let path = if executable.contains('/') { PathBuf::from(executable) } else { Path::new(".").join(executable) };
         if !path.is_file() {
             return Err(SchedError::Os {
                 kind: "FileNotFoundError",
@@ -707,5 +732,114 @@ mod tests {
         assert!(!kept.contains_key("CRUCIBLE_PLUGIN_DIR"));
         assert!(!kept.contains_key(PRIVATE_RUNTIME_REEXEC_ENV));
         assert!(removed.is_empty(), "expected no warning for server-only vars, got {removed:?}");
+    }
+
+    #[test]
+    fn find_plugin_rejects_invalid_family_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crucible-plug-fam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        let nested = sub.join("libcrucible_a");
+        std::fs::create_dir_all(&nested).unwrap();
+        let slash_so = nested.join("b.so");
+        let dot_so = sub.join("libcrucible_qwen4.evil.so");
+        let space_so = sub.join("libcrucible_a b.so");
+        for f in [&slash_so, &dot_so, &space_so] {
+            std::fs::write(f, b"").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for d in [&dir, &sub, &nested] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for bad in ["", "../evil", "a/b", "qwen4.evil", "qwen4\0", "a b"] {
+            assert_eq!(find_plugin(bad, Some(sub.to_str().unwrap()), None), None, "family={bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_plugin_rejects_untrusted_dirs_symlinks_and_world_writable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crucible-plug-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let install = dir.join("install");
+        let exe_dir = install.join("bin");
+        let trusted_lib = install.join("lib/crucible");
+        let untrusted_env = dir.join("world_writable_env");
+        let symlink_env = dir.join("symlink_env");
+        let file_env = dir.join("file_env");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&trusted_lib).unwrap();
+        std::fs::create_dir_all(&untrusted_env).unwrap();
+        std::fs::create_dir_all(&file_env).unwrap();
+        for d in [&dir, &install, &exe_dir, &trusted_lib, &file_env] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let trusted_so = trusted_lib.join("libcrucible_qwen4.so");
+        std::fs::write(&trusted_so, b"").unwrap();
+        std::fs::set_permissions(&trusted_so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exe = exe_dir.join("crucible");
+
+        // 1. World-writable CRUCIBLE_PLUGIN_DIR must be skipped, falling through to trusted exe-relative dir.
+        let bad_dir_so = untrusted_env.join("libcrucible_qwen4.so");
+        std::fs::write(&bad_dir_so, b"").unwrap();
+        std::fs::set_permissions(&bad_dir_so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&untrusted_env, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            find_plugin("qwen4", Some(untrusted_env.to_str().unwrap()), Some(&exe)),
+            Some(trusted_so.clone())
+        );
+
+        // 2. Symlinked CRUCIBLE_PLUGIN_DIR must be skipped, falling through.
+        std::os::unix::fs::symlink(&trusted_lib, &symlink_env).unwrap();
+        assert_eq!(
+            find_plugin("qwen4", Some(symlink_env.to_str().unwrap()), Some(&exe)),
+            Some(trusted_so.clone())
+        );
+
+        // 3. Symlinked .so inside a trusted dir must be skipped, falling through.
+        let sym_so = file_env.join("libcrucible_qwen4.so");
+        std::os::unix::fs::symlink(&trusted_so, &sym_so).unwrap();
+        assert_eq!(
+            find_plugin("qwen4", Some(file_env.to_str().unwrap()), Some(&exe)),
+            Some(trusted_so.clone())
+        );
+        std::fs::remove_file(&sym_so).unwrap();
+
+        // 4. World-writable .so inside a trusted dir must be skipped, falling through.
+        let ww_so = file_env.join("libcrucible_qwen4.so");
+        std::fs::write(&ww_so, b"").unwrap();
+        std::fs::set_permissions(&ww_so, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            find_plugin("qwen4", Some(file_env.to_str().unwrap()), Some(&exe)),
+            Some(trusted_so.clone())
+        );
+
+        // 5. Untrusted exe-relative <exe_dir>/../lib/crucible falls through to trusted <exe_dir>/lib.
+        let exe_lib = exe_dir.join("lib");
+        std::fs::create_dir_all(&exe_lib).unwrap();
+        std::fs::set_permissions(&exe_lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exe_lib_so = exe_lib.join("libcrucible_qwen4.so");
+        std::fs::write(&exe_lib_so, b"").unwrap();
+        std::fs::set_permissions(&exe_lib_so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&trusted_lib, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(find_plugin("qwen4", None, Some(&exe)), Some(exe_lib_so));
+
+        // 6. Restore permissions before cleanup.
+        let _ = std::fs::set_permissions(&untrusted_env, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&trusted_lib, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_plugin_prefixes_bare_cwd_so_names() {
+        let dir = Path::new("/nonexistent-repo-root");
+        let err = resolve_plugin("nonexistent_bare_plugin.so", dir, dir, None, None, true).unwrap_err();
+        assert!(
+            err.to_string().contains("./nonexistent_bare_plugin.so"),
+            "bare .so path must be prefixed with ./, got: {err}"
+        );
     }
 }

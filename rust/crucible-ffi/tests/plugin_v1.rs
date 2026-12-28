@@ -101,14 +101,129 @@ fn plugin_entry_fails_closed_on_bad_struct_size_and_null() {
     }
 }
 
+fn existing_system_non_plugin_so() -> PathBuf {
+    for cand in [
+        "/usr/lib/libm.so.6",
+        "/usr/lib64/libm.so.6",
+        "/lib/x86_64-linux-gnu/libm.so.6",
+        "/usr/lib/libc.so.6",
+        "/lib/x86_64-linux-gnu/libc.so.6",
+    ] {
+        let p = PathBuf::from(cand);
+        if p.is_file() {
+            return p;
+        }
+    }
+    panic!("no system ELF shared library found for non-plugin dlopen test");
+}
+
 #[test]
-fn plugin_load_rejects_missing_or_non_plugin_library() {
+fn plugin_load_rejects_empty_bare_missing_or_non_plugin_library() {
+    for bad in ["", "libc.so.6", "libcrucible_fake.so"] {
+        let err = EnginePlugin::load(bad).err().expect("bare or empty path must fail");
+        assert_eq!(err.status, Status::InvalidArgument, "load({bad:?})");
+        let err = EnginePlugin::load_resident(bad).err().expect("bare or empty resident path must fail");
+        assert_eq!(err.status, Status::InvalidArgument, "load_resident({bad:?})");
+    }
+
     let err = EnginePlugin::load("/nonexistent/libcrucible_missing.so").err().expect("missing must fail");
     assert_eq!(err.status, Status::Engine);
 
-    // A valid ELF shared library without crucible_plugin_v1 must fail closed with Status::Abi.
-    let err = EnginePlugin::load("libc.so.6").err().expect("non-plugin library must fail");
+    // A valid ELF shared library at an explicit path without crucible_plugin_v1 must fail closed with Status::Abi.
+    let sys_so = existing_system_non_plugin_so();
+    let err = EnginePlugin::load(&sys_so).err().expect("non-plugin library must fail");
     assert_eq!(err.status, Status::Abi);
+}
+
+#[test]
+fn plugin_load_resident_unloads_on_handshake_failure_and_pins_on_success() {
+    let dir = std::env::temp_dir().join(format!("crucible-ffi-res-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Copy a non-plugin ELF .so to a fresh path not yet loaded in this process.
+    let non_plugin = dir.join("not_a_plugin.so");
+    std::fs::copy(existing_system_non_plugin_so(), &non_plugin).unwrap();
+    let non_plugin_canon = std::fs::canonicalize(&non_plugin).unwrap();
+    let c_non_plugin = CString::new(non_plugin_canon.to_str().unwrap()).unwrap();
+    // SAFETY: RTLD_NOLOAD queries whether the shared object is already mapped without loading it.
+    let before = unsafe { libc::dlopen(c_non_plugin.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NOLOAD) };
+    assert!(before.is_null(), "fresh copy should not be loaded before test");
+
+    let err = EnginePlugin::load_resident(&non_plugin).err().expect("non-plugin resident load must fail");
+    assert_eq!(err.status, Status::Abi);
+
+    // Failed handshake must dlclose without pinning RTLD_NODELETE.
+    // SAFETY: RTLD_NOLOAD checks whether the rejected library stayed mapped.
+    let after = unsafe { libc::dlopen(c_non_plugin.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NOLOAD) };
+    if !after.is_null() {
+        // SAFETY: release probe reference if test fails.
+        unsafe {
+            libc::dlclose(after);
+        }
+    }
+    assert!(after.is_null(), "failed load_resident must unload rejected library instead of pinning RTLD_NODELETE");
+
+    // Successful load_resident via a symlinked path must canonicalize, pass handshake, and remain pinned after drop.
+    let fake_copy = dir.join("resident_fake_real.so");
+    let fake_link = dir.join("resident_fake_link.so");
+    std::fs::copy(FAKE_PLUGIN_SO, &fake_copy).unwrap();
+    std::os::unix::fs::symlink(&fake_copy, &fake_link).unwrap();
+    let fake_canon = std::fs::canonicalize(&fake_copy).unwrap();
+    let c_fake = CString::new(fake_canon.to_str().unwrap()).unwrap();
+    {
+        let plugin = EnginePlugin::load_resident(&fake_link).expect("load_resident through symlink");
+        assert_eq!(plugin.family_name(), "fake");
+    }
+    // SAFETY: RTLD_NOLOAD verifies the promoted resident plugin stays mapped after Arc drop.
+    let pinned = unsafe { libc::dlopen(c_fake.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NOLOAD) };
+    assert!(!pinned.is_null(), "successful load_resident must pin library with RTLD_NODELETE");
+    // SAFETY: release the probe reference added by RTLD_NOLOAD.
+    unsafe {
+        libc::dlclose(pinned);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_serve_line_panic_in_sink_is_sticky() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let script = repo_root().join("tests/fake_batch_engine.py");
+    let py = std::env::var("CRUCIBLE_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+    let saved_cmd = std::env::var("FAKE_SERVE_COMMAND").ok();
+    let saved_ping = std::env::var("FAKE_PING").ok();
+    std::env::set_var("FAKE_SERVE_COMMAND", format!("{py} -I {}", script.display()));
+    std::env::set_var("FAKE_PING", "1");
+
+    let plugin = EnginePlugin::load(FAKE_PLUGIN_SO).expect("load fake plugin");
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = seen.clone();
+    let cfg = ServeConfig::new("fake-ckpt", ["--streams", "1", "--ctx", "512"]);
+    let mut serve = PluginServeLine::start(plugin, &cfg, move |bytes| {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        seen_cb.lock().unwrap().push(text.clone());
+        if text.contains("\"op\": \"ping\"") {
+            panic!("plugin sink panic");
+        }
+    })
+    .expect("start PluginServeLine");
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve.command(r#"{"op":"ping"}"#)));
+    assert_eq!(caught.expect_err("panic resumes").downcast_ref::<&str>(), Some(&"plugin sink panic"));
+    let count_after_panic = seen.lock().unwrap().len();
+    serve.command(r#"{"op":"ping"}"#).expect("subsequent command runs without re-invoking panicked sink");
+    assert_eq!(seen.lock().unwrap().len(), count_after_panic);
+    serve.stop().expect("clean stop");
+
+    match saved_cmd {
+        Some(v) => std::env::set_var("FAKE_SERVE_COMMAND", v),
+        None => std::env::remove_var("FAKE_SERVE_COMMAND"),
+    }
+    match saved_ping {
+        Some(v) => std::env::set_var("FAKE_PING", v),
+        None => std::env::remove_var("FAKE_PING"),
+    }
 }
 
 #[test]

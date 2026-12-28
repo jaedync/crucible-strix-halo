@@ -193,8 +193,50 @@ fn a_panic_in_the_sink_resumes_after_the_call() {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve.command(r#"{"op":"ping"}"#)));
     let payload = caught.expect_err("the panic resumes");
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"sink panic"));
-    // The loop goes on: the call completed before the panic resumed.
+    // The loop goes on, and the panicked sink is never called again (sticky panic).
     serve.command(OPEN).expect("open after the panic");
-    assert_eq!(events(&seen.take()), ["ready", "batch_end", "opened", "batch_end"]);
+    assert_eq!(events(&seen.take()), ["ready", "batch_end"]);
     serve.stop().expect("stop");
+}
+
+#[test]
+fn stopping_sibling_serve_line_in_sink_succeeds_while_nested_start_is_reentrant() {
+    let _fake = Fake::new(&[("FAKE_PING", "1")]);
+    let sibling_lines = Lines::default();
+    let sibling = ServeLine::start(&config(), sibling_lines.sink()).expect("start sibling");
+    sibling_lines.take();
+    #[derive(Debug, PartialEq, Eq)]
+    struct NestedOutcome {
+        cmd: Result<(), Status>,
+        stop: Result<(), Status>,
+        nested_start: Status,
+    }
+    let sibling_slot = Rc::new(RefCell::new(Some(sibling)));
+    let nested_results: Rc<RefCell<Option<NestedOutcome>>> = Rc::new(RefCell::new(None));
+    let slot_cb = sibling_slot.clone();
+    let res_cb = nested_results.clone();
+    let mut outer = ServeLine::start(&config(), move |line: &[u8]| {
+        if !line.starts_with(br#"{"event": "batch_end", "op": "ping""#) {
+            return;
+        }
+        if let Some(mut sib) = slot_cb.borrow_mut().take() {
+            let cmd = sib.command(r#"{"op":"ping"}"#).map_err(|e| e.status);
+            let stop = sib.stop().map_err(|e| e.error.status);
+            let nested_start = ServeLine::start(&config(), |_| {})
+                .err()
+                .expect("nested start must be refused")
+                .error
+                .status;
+            *res_cb.borrow_mut() = Some(NestedOutcome { cmd, stop, nested_start });
+        }
+    })
+    .expect("start outer");
+    outer.command(r#"{"op":"ping"}"#).expect("outer ping");
+    outer.stop().expect("stop outer");
+    assert_eq!(
+        *nested_results.borrow(),
+        Some(NestedOutcome { cmd: Ok(()), stop: Ok(()), nested_start: Status::Reentrant }),
+        "sibling command/stop must succeed while nested start stays CRUCIBLE_E_REENTRANT"
+    );
+    assert_eq!(events(&sibling_lines.take()), ["batch_end"]);
 }

@@ -38,6 +38,7 @@ struct crucible_serve {
   crucible_line_cb sink = nullptr;
   void* user_data = nullptr;
   std::string line;               // the NUL-terminated copy of the current line
+  bool in_sink = false;           // true while this handle's sink is running on the owner thread
   bool sink_threw = false;        // during the current call
   int32_t ended = CRUCIBLE_OK;    // the status that ended the loop; CRUCIBLE_OK while it runs
   int exit_status = 0;            // the CLI's exit status once the loop ended
@@ -127,8 +128,13 @@ int32_t GuardedFree(F&& body) noexcept {
     const crucible::FatalScope record(crucible::FatalMode::kRecord);
     return body();
   });
-  if (rc == CRUCIBLE_OK && crucible::RecordedDeviceFailures() != before)
-    return Fail(CRUCIBLE_E_DEVICE, "HIP error during the free (see stderr); the handle is freed");
+  if (rc == CRUCIBLE_OK && crucible::RecordedDeviceFailures() != before) {
+    try {
+      return Fail(CRUCIBLE_E_DEVICE, "HIP error during the free (see stderr); the handle is freed");
+    } catch (...) {
+      return CRUCIBLE_E_DEVICE;
+    }
+  }
   return rc;
 }
 
@@ -180,7 +186,7 @@ class Entry {
 crucible_event_t ToC(const crucible::ffi::Event& e) {
   crucible_event_t out{};
   out.struct_size = sizeof out;
-  out.kind = e.kind;
+  out.kind = e.kind == crucible::ffi::kEventPaused ? CRUCIBLE_EVENT_ERROR : e.kind;
   out.request_id = e.request_id;
   out.slot_generation = e.slot_generation;
   out.token = e.token;
@@ -195,7 +201,11 @@ crucible_event_t ToC(const crucible::ffi::Event& e) {
   out.draft_proposed = e.draft_proposed;
   out.draft_accepted = e.draft_accepted;
   out.draft_steps = e.draft_steps;
-  out.message = e.kind == CRUCIBLE_EVENT_ERROR ? e.message.c_str() : nullptr;
+  if (e.kind == crucible::ffi::kEventPaused) {
+    out.message = e.message.empty() ? "request paused by KV pool preemption" : e.message.c_str();
+  } else {
+    out.message = e.kind == CRUCIBLE_EVENT_ERROR ? e.message.c_str() : nullptr;
+  }
   return out;
 }
 
@@ -204,7 +214,9 @@ crucible_event_t ToC(const crucible::ffi::Event& e) {
 // CRUCIBLE_E_UNKNOWN at its end.
 void Deliver(crucible_session* session, const Events& events, crucible_event_cb cb, void* user_data) {
   for (const auto& event : events) {
-    if (event.kind == CRUCIBLE_EVENT_DONE || event.kind == CRUCIBLE_EVENT_ERROR) session->active.erase(event.request_id);
+    if (event.kind == CRUCIBLE_EVENT_DONE || event.kind == CRUCIBLE_EVENT_ERROR ||
+        event.kind == crucible::ffi::kEventPaused)
+      session->active.erase(event.request_id);
     const crucible_event_t c = ToC(event);
     try {
       cb(&c, user_data);
@@ -320,27 +332,45 @@ int32_t CopyOpenRequest(const crucible_open_req_t* req, int vocab, crucible::ffi
   return CRUCIBLE_OK;
 }
 
-// True while a serve-line sink runs on this thread: a serve-line call from it is refused (CRUCIBLE_E_REENTRANT).
-thread_local bool in_serve_sink = false;
+// Nesting count of active serve-line sinks on this thread: crucible_serve_start is refused while nonzero, and each
+// handle's in_sink flag guards reentrant command/stop calls on that handle.
+thread_local size_t serve_sink_depth = 0;
+
+class ServeSinkGuard {
+ public:
+  explicit ServeSinkGuard(crucible_serve* serve) noexcept : serve_(serve), prev_in_sink_(serve->in_sink) {
+    serve_->in_sink = true;
+    ++serve_sink_depth;
+  }
+  ~ServeSinkGuard() {
+    --serve_sink_depth;
+    serve_->in_sink = prev_in_sink_;
+  }
+  ServeSinkGuard(const ServeSinkGuard&) = delete;
+  ServeSinkGuard& operator=(const ServeSinkGuard&) = delete;
+
+ private:
+  crucible_serve* serve_;
+  bool prev_in_sink_;
+};
 
 // Gives one line to the host's sink with a NUL after it. A throwing C++ sink does not stop the delivery (the loop state
 // already moved on); the call reports it at its end.
 void DeliverLine(crucible_serve* serve, std::string_view line) {
   serve->line.assign(line);
-  in_serve_sink = true;
+  const ServeSinkGuard guard(serve);
   try {
     serve->sink(serve->line.c_str(), serve->line.size(), serve->user_data);
   } catch (...) {
     serve->sink_threw = true;
   }
-  in_serve_sink = false;
 }
 
-// The owner thread and no call from inside a sink.
+// The owner thread and no reentrant call on the same handle from inside its sink.
 int32_t ServeEntry(const crucible_serve* serve) {
   if (serve->owner != ThreadToken())
     return Fail(CRUCIBLE_E_WRONG_THREAD, "the serve loop belongs to the thread that started it");
-  if (in_serve_sink) return Fail(CRUCIBLE_E_REENTRANT, "a serve-line call from inside the line sink");
+  if (serve->in_sink) return Fail(CRUCIBLE_E_REENTRANT, "a serve-line call from inside the line sink");
   return CRUCIBLE_OK;
 }
 
@@ -679,7 +709,7 @@ int32_t crucible_serve_start(const crucible_serve_cfg_t* cfg, crucible_line_cb s
   int exit = 2;  // the CLI's exit status of a bad option, until the backend runs
   const int32_t rc = Guarded([&]() -> int32_t {
     if (out) *out = nullptr;
-    if (in_serve_sink) return Fail(CRUCIBLE_E_REENTRANT, "a serve-line call from inside the line sink");
+    if (serve_sink_depth > 0) return Fail(CRUCIBLE_E_REENTRANT, "a serve-line call from inside the line sink");
     if (!cfg || !sink || !out) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "cfg, sink and out must not be NULL");
     if (!SizeOk<crucible_serve_cfg_t>(cfg->struct_size, ABI_V1_SIZE(crucible_serve_cfg_t, n_args)))
       return Fail(CRUCIBLE_E_ABI, "crucible_serve_cfg_t.struct_size does not match this library");

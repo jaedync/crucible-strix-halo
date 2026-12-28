@@ -298,21 +298,21 @@ pub fn detect_rocm_os(
     fallback.unwrap_or(DetectedRuntime { root: None, lib: None, version: None, state: "none", source: "none" })
 }
 
-fn effective_ids() -> (u32, u32) {
+pub(super) fn effective_ids() -> (u32, u32) {
     // SAFETY: geteuid and getegid have no preconditions.
     unsafe { (libc::geteuid(), libc::getegid()) }
 }
 
 /// Pure metadata trust predicate for private ROCm runtime entries: owned by effective UID or root,
 /// never world-writable, and group-writable only when owned by the caller's effective primary group (UPG).
-fn trusted_runtime_meta(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
+pub(super) fn trusted_runtime_meta(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
     let owner_ok = uid == euid || uid == 0;
     let world_writable = (mode & 0o002) != 0;
     let foreign_group_writable = (mode & 0o020) != 0 && gid != egid;
     owner_ok && !world_writable && !foreign_group_writable
 }
 
-fn is_trusted_runtime_dir(path: &Path, euid: u32, egid: u32) -> bool {
+pub(super) fn is_trusted_runtime_dir(path: &Path, euid: u32, egid: u32) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
         !m.file_type().is_symlink()
             && m.file_type().is_dir()
