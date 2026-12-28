@@ -26,6 +26,7 @@ pub struct PyDefaults {
     pub fields: Vec<(String, Field)>,
     pub greedy_penalties: Option<[f64; 3]>,
     pub sampled_spec_cap: Option<i64>,
+    pub refuses_logprobs: bool,
 }
 
 /// The dataclass defaults: temperature 0, top_k 0, top_p 1, min_p 0, max_tokens 128, spec 7, max_spec 7,
@@ -142,6 +143,7 @@ impl FamilyId {
             settings.set("max_spec", Field::Num(Num::Int(caps.max_spec)));
         }
         settings.sampled_spec_cap = if args.str("dflash").is_some() { None } else { caps.sampled_spec_cap };
+        settings.refuses_logprobs = !caps.supports_logprobs;
         settings.set("max_tokens", count);
         if self.is_qsa() {
             // A Qwen file covers thinking only. Switch stock values but keep pack-specific overrides.
@@ -170,7 +172,7 @@ impl PyDefaults {
     }
 
     fn with_flags(mut self, args: &Args, vocab: i64) -> Result<Self, String> {
-        let sampled_spec_cap = self.sampled_spec_cap;
+        let (sampled_spec_cap, refuses_logprobs) = (self.sampled_spec_cap, self.refuses_logprobs);
         for key in OUTPUT_SAMPLING_FIELDS {
             let value = match args.get(key) {
                 Arg::Float(f) => Num::Float(*f),
@@ -184,6 +186,7 @@ impl PyDefaults {
         checked.greedy_penalties =
             Some(PENALTY_FIELDS.map(|(name, neutral)| args.get(name).float().unwrap_or(neutral)));
         checked.sampled_spec_cap = sampled_spec_cap;
+        checked.refuses_logprobs = refuses_logprobs;
         Ok(checked)
     }
 
@@ -220,7 +223,7 @@ impl PyDefaults {
                 _ => value.clone(),
             };
         }
-        Ok(PyDefaults { fields: values, greedy_penalties: None, sampled_spec_cap: None })
+        Ok(PyDefaults { fields: values, ..PyDefaults::default() })
     }
 
     // Sampling has a separate log entry for the active mode. The stored profiles include
@@ -280,6 +283,7 @@ impl PyDefaults {
             spec: i("spec"),
             max_spec: i("max_spec"),
             sampled_spec_cap: self.sampled_spec_cap,
+            refuses_logprobs: self.refuses_logprobs,
             presence_penalty: f("presence_penalty"),
             frequency_penalty: f("frequency_penalty"),
             repetition_penalty: f("repetition_penalty"),
@@ -380,13 +384,12 @@ mod tests {
     fn test_non_default_description_names_only_the_changes() {
         assert_eq!(PyDefaults::default().describe(), "");
         let d = PyDefaults {
-            greedy_penalties: None,
-            sampled_spec_cap: None,
             fields: vec![
                 ("temperature".into(), num(0.6)),
                 ("top_k".into(), Field::Num(Num::Int(20))),
                 ("max_tokens".into(), Field::Max),
             ],
+            ..PyDefaults::default()
         };
         assert_eq!(d.describe(), "temperature 0.6, top_k 20, max_tokens max");
         let d = PyDefaults { fields: vec![("max_tokens".into(), Field::Num(Num::Int(512)))], ..Default::default() };
@@ -418,6 +421,51 @@ mod tests {
         assert!(FamilyId::Qwen4Moe.defaults(&checkpoint, &args, Field::Max).is_err());
         args.set("top_k", Arg::Int(262_145));
         assert!(FamilyId::NemoChonk.defaults(&checkpoint, &args, Field::Max).is_err());
+    }
+
+    /// A plugin names the request fields that it refuses, and that refusal reaches the client as a 503. The server must
+    /// refuse logprobs with a 400 for exactly these families.
+    #[test]
+    fn logprobs_get_a_400_on_each_family_whose_plugin_refuses_them() {
+        use crate::api::{validate_request, ValidateOptions};
+        let ffi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine/ffi");
+        let plugin_refuses = |id: FamilyId| {
+            let header = ffi.join(format!("{}_backend.h", id.caps().plugin_name));
+            if !header.is_file() {
+                return false; // the shared engine session has top_logprobs
+            }
+            let text = std::fs::read_to_string(&header).unwrap();
+            let list = text.split_once("UnsupportedFields[] = {").and_then(|(_, rest)| rest.split_once('}'));
+            list.is_some_and(|(fields, _)| fields.contains(r#""top_logprobs""#))
+        };
+        let checkpoint = std::env::temp_dir().join("unused-logprobs");
+        let mut refusing = vec![];
+        for id in FamilyId::ALL {
+            let mut options = ValidateOptions::new("m");
+            options.defaults = id.defaults(&checkpoint, &Args(Default::default()), Field::Max).unwrap().native();
+            let check = |kind: &str, body: &str| {
+                validate_request(&crucible_chat::pyjson::loads(body).unwrap(), kind, &options)
+            };
+            for scores in [r#""logprobs": 1"#, r#""logprobs": true, "top_logprobs": 5"#, r#""top_logprobs": 5"#] {
+                let body = format!(r#"{{"prompt": "a", "max_tokens": 1, "temperature": 0, {scores}}}"#);
+                match check("completion", &body) {
+                    Ok(request) => assert!(!plugin_refuses(id) && request.top_logprobs > 0, "{id:?} {body}"),
+                    Err(e) => {
+                        assert!(plugin_refuses(id), "{id:?} {body}: {}", e.message);
+                        assert_eq!((e.status, e.param.as_deref()), (400, Some("logprobs")), "{id:?}");
+                        assert_eq!(e.message, "This model does not support logprobs.", "{id:?}");
+                    }
+                }
+            }
+            for neutral in [r#""logprobs": false"#, r#""logprobs": null, "top_logprobs": null"#] {
+                let body = format!(r#"{{"messages": [{{"role": "user", "content": "a"}}], {neutral}}}"#);
+                assert_eq!(check("chat", &body).unwrap().top_logprobs, 0, "{id:?} {body}");
+            }
+            if plugin_refuses(id) {
+                refusing.push(id);
+            }
+        }
+        assert_eq!(refusing, [FamilyId::Glm, FamilyId::Inkling, FamilyId::MuseGlimmer]);
     }
 
     #[test]

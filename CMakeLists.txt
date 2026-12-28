@@ -728,7 +728,7 @@ add_custom_command(
 add_custom_target(crucible_plugin DEPENDS "${CRUCIBLE_PLUGIN_SO}")
 
 # Opt-in Qwen4 plugin target in the default (QWEN4_MODEL_TARGET=OFF) build graph so tools/build_release_plugins.sh
-# builds all seven release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
+# builds all eight release plugins in one Ninja invocation while compiling xgrammar, crucible_host, and crucible_c_api once.
 if(NOT QWEN4_MODEL_TARGET)
   set(CRUCIBLE_QWEN4_MODEL_DEFS ${CRUCIBLE_MODEL_DEFS} -DQWEN4_MODEL_TARGET=1)
   set(CRUCIBLE_QWEN4_KERNEL_TU_OBJS "")
@@ -1103,6 +1103,28 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(test_glm5next_f16_tiles_gpu DEPENDS "${TEST_GLM5NEXT_F16_TILES_GPU_BIN}")
+
+# Kernel parity against the CPU reference, and the synthetic model run of the release qualification, which loads the
+# plugin from its first argument (built offline, run on the GPU host).
+foreach(test test_glm5next_gpu_parity test_glm5next_e2e_synthetic)
+  set(bin "${CMAKE_BINARY_DIR}/bin/${test}")
+  add_hip_tu(${test}_obj tests/glm5next/${test}.hip obj)
+  add_custom_command(
+    OUTPUT "${bin}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${obj}"
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -ldl
+            -o "${bin}"
+    DEPENDS ${test}_obj crucible_host "${obj}"
+    COMMENT "LINK ${bin}"
+    COMMAND_EXPAND_LISTS
+  )
+  add_custom_target(${test} DEPENDS "${bin}")
+endforeach()
 
 # ---------------------------------------------------------------------------
 # 8. DeepSeek-V4.1-Flash (deepseek_v41) per-family dynamic engine plugin:

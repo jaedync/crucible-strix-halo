@@ -54,7 +54,7 @@ fn hosts_unlisted_host_is_refused() {
             && message.contains("--allowed-host")
             && !message.contains("myserver")
     );
-    assert_eq!(message, "The Host header is not allowed. For the service or a server that ./crucible start made, run `./crucible setup --allowed-host NAME` (it restarts the server). For a server that you start by hand with python -m server, add the name to CRUCIBLE_ALLOWED_HOSTS (comma-separated) or give it to --allowed-host.");
+    assert_eq!(message, "The Host header is not allowed. For the service or a server that ./crucible start made, run `./crucible setup --allowed-host NAME` (it restarts the server). For a server that you start by hand with crucible serve, add the name to CRUCIBLE_ALLOWED_HOSTS (comma-separated) or give it to --allowed-host.");
 }
 
 /// server/tests/test_allowed_hosts.py::StrictTest::test_listed_hosts_are_accepted_on_any_port

@@ -382,7 +382,7 @@
   default: List([]), default_is_str: false
   metavar: Some("HOST[:PORT]"), choices: None
   convert: None
-  help: Some("Strict mode: refuse (HTTP 403) every request whose Host header is not listed. Repeat the flag or use commas; HOST without a port matches any port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default: any Host is accepted, which a reverse proxy needs; strict mode is the defence against DNS rebinding, so use it where a browser can reach the server, for example --allowed-host 127.0.0.1,localhost,[::1].")
+  help: Some("Refuse (HTTP 403) every request whose Host header is not listed. Repeat the flag or use commas; HOST without a port matches any port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default without --api-key-file: only localhost, 127.0.0.1, [::1] and the --host address, as the defence against DNS rebinding. Behind a reverse proxy, list each name that clients use, for example --allowed-host ai.example.org,localhost,127.0.0.1,[::1]. Default with --api-key-file, or with CRUCIBLE_CONTAINER_OPEN_BIND=1 in a container that binds 0.0.0.0 or ::, is any Host.")
 [55] lenient_fields
   options: ["--lenient-fields"]
   kind: Store, required: false
@@ -487,7 +487,7 @@
   default: None, default_is_str: false
   metavar: None, choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("Downscale larger images to this pixel count (default 2560*1440, as Halogen).")
+  help: Some("Downscale larger images to this pixel count. Default: the limit of the model family (2560*1440 for Qwen4 and Flash-Next, 2048*2048 for DeepSeek-V4.1 and Hy4.1-flash, 1792*1792 for GLM-5.3 and Muse-Glimmer, 1540*1540 for NemoChonk).")
 [70] vision_max_images
   options: ["--vision-max-images"]
   kind: Store, required: false
