@@ -516,9 +516,10 @@ void TestSpill() {
   changed = o;
   changed.spill_identity = "fixture|engram=bf16|map=7|draft=embedded";
   reload(changed, false);
+  Scratch backup;
   for (auto ext : {".kvp", ".gdp"}) {
     const auto path = file.string() + ext;
-    const auto copy = scratch.root / "clean";
+    const auto copy = backup.root / "clean";
     fs::copy_file(path, copy);
     ToggleByte(path);
     reload(o, false);  // Same size and header. Only the SHA-256 check detects this change.
