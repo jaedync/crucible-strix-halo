@@ -17,8 +17,9 @@ def clean(obj):
 
 
 def performance(metrics):
+    # Several IDs can arrive in one speculative round. Their median gap measures client timing.
     return {k for k in metrics if k.startswith(("cold.", "warm.", "decode.", "vision.", "guard.")) and
-            k.endswith(("_tok_s", "_ms", ".acceptance"))}
+            k.endswith(("_tok_s", "_ms", ".acceptance")) and not k.endswith(".spec.itl_p50_ms")}
 
 
 def fingerprint(row):

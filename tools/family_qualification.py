@@ -13,8 +13,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.qualification import checks, perf, protocol, report, synthetic, vision
-from tools.qualification.runtime import (BATTERIES, CACHE, CLIFF, EXACT, GUARD, PERF, SOAK, SYNTH, TEXT_ONLY,
-                                         VISION, Run, spec_limit)
+from tools.qualification.runtime import (BATTERIES, CACHE, CLIFF, EXACT, GUARD, NO_DISK_STATE, PERF, SOAK,
+                                         SYNTH, TEXT_ONLY, VISION, Run, spec_limit)
 from tools.qualification.wire import WIRE_ERRORS, require
 from tools.release_perf_canary import MODELS, sanitize_text
 
@@ -120,7 +120,7 @@ def packs(args):
 def template(args, name, pack):
     status = "PLAN" if args.mode == "plan" else "PENDING"
     config = dict(runs=args.runs, lengths=list(perf.lengths(args.mode)), decode_tokens=args.decode_tokens,
-                  vision=name not in TEXT_ONLY, max_images=args.max_images, disk=name not in TEXT_ONLY,
+                  vision=name not in TEXT_ONLY, max_images=args.max_images, disk=name not in NO_DISK_STATE,
                   spec=spec_limit(name, pack.get("drafter")), concurrency=[1, 4, 8], trunk=bool(pack.get("trunk")),
                   turns=64 if args.mode == "full" else 32, deep_tokens=65536 if args.mode == "full" else 16384)
     return dict(verdict=status, model=MODELS[name], servers=[], config=config, samples={}, metrics={},

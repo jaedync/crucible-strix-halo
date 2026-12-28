@@ -19,11 +19,11 @@ Use `--plugin-dir` for a separate library folder.
 Set `PACK` to the checkpoint folder.
 Use the consolidated checkpoint for NemoChonk.
 Use `--trunk DIR` for the optional Nano overlay, or add `trunk` to its manifest entry.
-The server rejects this overlay in exact mode.
-With the overlay, the suite uses a separate exact server for the greedy matrix.
-It uses the shipping settings for throughput, cache pressure, and the guard.
-DeepSeek, Muse, and Hy4.1 also use separate shipping and exact servers in quick mode.
-For these families, performance mode uses the shipping path. Full mode uses exact prefill.
+Quick and performance modes use the default kernels (`CRUCIBLE_EXACT=0`) on all eight families.
+For `concurrency_exact` or `guards_protocol`, these modes start a separate server with `CRUCIBLE_EXACT=1` for the greedy comparisons.
+Full mode uses exact prefill and decode unless you supply a Nano trunk.
+The server cannot use that overlay in exact mode.
+With the overlay, all modes run the exact comparisons on a separate server without the trunk.
 The suite removes inherited `CRUCIBLE_*` overrides before startup.
 For Muse, add `--drafter DIR` to test speculation.
 
@@ -72,6 +72,7 @@ A partial report contains `PENDING` until the server checks finish.
 Use a new file in an existing folder or in the new output folder.
 Use only a passing report with the same model and checkpoint manifest as a comparison baseline.
 The suite also compares SHA-256 digests of external trunk and drafter files.
+Record a new baseline if the previous run used a different `exact` setting on the native server.
 
 The default regression limit is 3 percent.
 Set `--max-regression-pct` to change it.
@@ -93,11 +94,12 @@ Use `--batteries` to select checks separately.
   For paged families, the suite restarts with the same state folder and checks the reload counter.
   Full mode also sets the daily write budget to zero after restart.
   Inkling and Muse use memory snapshots.
-- `concurrency_exact` compares every ID with the exact one-request reference.
+- `concurrency_exact` compares each output ID with the one-request reference from the same mode.
+  The exact server uses its own reference.
   The suite checks the scheduler trace for widths 1, 4, and 8.
   A failed request stops the other requests in its group.
   Without a drafter, Muse runs each plain width once per trial.
-  Inkling uses plain decode for unphased exact waves at widths 4 and 8.
+  At widths 4 and 8, Inkling uses plain decode for unphased requests in exact mode or without DFlash.
   These rates carry the label `spec_request_ar`.
   Muse verifies exact drafts one slot at a time. The report separates scheduler width from verification width.
   One active request must retain at least 90 percent of its single-slot rate and draft depth.
@@ -108,9 +110,11 @@ Use `--batteries` to select checks separately.
 - `vision_fuzz` tests PNG size, transparency, truncation, image counts, cache isolation, and a second turn.
   The server limit defaults to eight images in this suite.
   Set `--max-images 256` to test the product limit when the context fits.
-  A vision-only run across all families marks text-only families as N/A.
+  The suite starts Muse-Glimmer with `--vision`. Its cache stays in memory.
+  Each vision family must identify red and blue squares at 1,536 pixels per side and at its default pixel limit.
+  For a vision-only run across all families, the suite marks Inkling-2-Mini as N/A.
+  Use `--require-vision` to fail on Inkling-2-Mini. Muse-Glimmer must pass with or without this flag.
   At least one family must pass. A failure in any family fails the run.
-  Use `--require-vision` to fail on text-only families.
 - `warm_cancel_soak` checks prefill cancellation, decode cancellation, client disconnect, and recovery.
   The suite uses request states, not a delay after submission.
   A cancellation requires `request_cancelled` and the correct HTTP or stream ending.
@@ -134,6 +138,9 @@ Use `--batteries` to select checks separately.
   Prefill rates use uncached tokens and server time to the first token.
   TTFT measures the time from HTTP submission to the first token ID.
   ITL measures the time between token IDs.
+  A speculative round can return several IDs together. The median gap can then measure client timing.
+  The report includes `spec.itl_p50_ms`, but the regression check excludes it.
+  The check still includes the 95th and 99th percentiles and the median for plain decode.
   Concurrent rates count IDs only in the common decode interval.
   Read the overlap duration before you use a rate.
   Treat image TTFT minus text TTFT as total overhead, not pure encoder time.

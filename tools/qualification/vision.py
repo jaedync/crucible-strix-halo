@@ -13,6 +13,9 @@ from tools.qualification.wire import CHAT, require
 RED = (255, 0, 0)
 BLUE = (0, 0, 255)
 QUESTION = "Name the color of this square in one word."
+# Square inputs at the default pixel limits in cli/run/runtime.rs and vision/mod.rs.
+MAX_SIDE = {"qwen4": 1920, "flashnext": 1920, "glm5next": 1792, "muse_glimmer": 1792,
+            "nemochonk": 1540, "deepseekv41": 2048, "hy4flash": 2048}
 
 
 def png(width, height, color=RED, *, alpha=False):
@@ -108,6 +111,12 @@ def exercise(run):
     with run.test("same-token images", VISION):
         isolation(run)
     # Keep independent results if the largest image exceeds the device time limit.
-    with run.test("1536x1536 RGB", VISION):
-        row = run.client.chat(messages([png(1536, 1536)]), 4)
-        run.metrics["image.1536x1536.ttft_ms"] = row["ttft_ms"]
+    for side in (1536, MAX_SIDE[run.family]):
+        for name, color in (("red", RED), ("blue", BLUE)):
+            with run.test(f"{side}x{side} {name}", VISION):
+                row = run.client.chat(messages([png(side, side, color)]), 4)
+                # Retain the original timing key for the red square.
+                suffix = "" if name == "red" else ".blue"
+                run.metrics[f"image.{side}x{side}{suffix}.ttft_ms"] = row["ttft_ms"]
+                answer = row["content"].strip().strip(".*!\"'").casefold()
+                require(answer == name, f"Expected the single color {name}")

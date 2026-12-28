@@ -139,15 +139,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"error": {"message": "bad image"}}, 500 if s.fault == "png" else 400)
         if len(images) > s.args.vision_max_images:
             return self.reply({"error": {"message": "too many"}}, 500 if s.fault == "count" else 400)
-        token = 5
+        token, answer = 5, None
         if images and s.fault != "collision":
             import zlib
             token = zlib.crc32(images[0]) % 100000
+            width = int.from_bytes(images[0][16:20], "big")
+            if width >= 1536:
+                # The corpus uses one IDAT chunk and filter zero. Read only the first pixel.
+                pixel = zlib.decompressobj().decompress(images[0][41:], 4)[1:]
+                answer = "Red." if pixel == bytes([255, 0, 0]) else "BLUE"
+                if s.fault == "wrong-large" and width == 1536:
+                    answer = "red" if answer == "BLUE" else "garbage"
+                if s.fault == "wrong-limit" and width > 1536:
+                    answer = "red or blue"
         followup = len(req["messages"]) > 1 and req.get("cache_control") == "auto"
         cached = 64 if followup and s.fault != "followup" else 0
         if s.fault == "chat-hit" and req.get("cache_control") == "bypass":
             cached = 64
-        self.stream(req, 128, cached, token)
+        self.stream(req, 128, cached, token, answer)
 
     def complete(self, req):
         s, name, ids = self.server, self.rid, req["prompt"]
@@ -215,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
         if s.fault != "cancel-truncated":
             self.event("[DONE]")
 
-    def stream(self, req, n, cached, token):
+    def stream(self, req, n, cached, token, answer=None):
         s, count, spec = self.server, req["max_tokens"], req.get("spec", 0)
         rate = 100
         if s.fault == "reasoning":
@@ -229,15 +238,18 @@ class Handler(BaseHTTPRequestHandler):
         timing = dict(prompt_per_second=700 if n == 2047 and s.fault == "cliff" else 1000,
                       prompt_n=n-cached, cache_n=cached, predicted_per_second=rate,
                       predicted_ms=count * 1000 / rate, predicted_n=count)
+        wave = self.rid.startswith("wave-")
+        width = int(self.rid.split("-")[1]) if wave else 1
+        if s.args.model_id == "inkling2-mini" and width >= 4 and os.environ["CRUCIBLE_EXACT"] == "1":
+            spec = 0
         if spec:
             timing.update(draft_n=spec * 2, draft_n_accepted=2, draft_rounds=2)
         usage = dict(prompt_tokens=n, completion_tokens=count, prompt_tokens_details=dict(cached_tokens=cached),
                      completion_tokens_details=dict(reasoning_tokens=count if req.get("enable_thinking") else 0))
         self.begin()
-        wave = self.rid.startswith("wave-")
-        width = int(self.rid.split("-")[1]) if wave else 1
         for i in range(count):
-            self.event(dict(test_width=width, choices=[dict(token_id=token, delta=dict(content=str(token)),
+            content = str(token) if answer is None else (answer if i == 0 else "")
+            self.event(dict(test_width=width, choices=[dict(token_id=token, delta=dict(content=content),
                                           finish_reason="length" if i+1 == count else None)]))
             if not i and wave:
                 s.width, s.spec = width, spec
@@ -253,14 +265,14 @@ def serve():
     for option in ("model-id", "thinking-loop-guard", "engine", "state-dir"):
         parser.add_argument("--" + option)
     a, _ = parser.parse_known_args()
-    if a.model_id.startswith("nemo") and (("--trunk" in sys.argv) == (os.environ["CRUCIBLE_EXACT"] == "1")):
+    if "--trunk" in sys.argv and os.environ["CRUCIBLE_EXACT"] == "1":
         raise ValueError("Wrong trunk mode")
     folder = Path(a.state_dir) if a.state_dir else None
     with ThreadingHTTPServer(("127.0.0.1", a.port), Handler) as s:
         s.args, s.fault = a, os.environ.get("QUAL_FAULT")
         if s.fault == "override" and any(k in os.environ for k in ("CRUCIBLE_MOE_TOP_K", "CRUCIBLE_MTP_SIDECAR")):
             raise ValueError("Unexpected model override")
-        s.vision = "--no-vision" not in sys.argv and s.fault != "novision"
+        s.vision = "--vision" in sys.argv and s.fault != "novision"
         s.gates, s.active, s.release, s.reloads, s.opens = {}, {}, threading.Event(), 0, 0
         s.bridge = Path(a.engine).parent if a.engine and not a.engine.endswith(".so") else None
         s.restored = folder and (folder / "page").exists()
@@ -302,9 +314,9 @@ class FamilyQualification(unittest.TestCase):
 
         self.enterContext(patch.object(wire, "packets", synchronize))
 
-    def exercise(self, battery="all", fault="none", *extra, mode="quick"):
+    def exercise(self, battery="all", fault="none", *extra, mode="quick", family="qwen4"):
         out = Path(tempfile.mkdtemp(dir=self.root)) / "out"
-        args = ["--family", "qwen4", "--checkpoint", str(self.root), "--bin-dir", str(self.root),
+        args = ["--family", family, "--checkpoint", str(self.root), "--bin-dir", str(self.root),
                 "--out-dir", str(out), "--batteries", battery, "--mode", mode, "--runs", "1",
                 "--settle-timeout", "0.4", "--decode-tokens", "16", *map(str, extra)]
         with patch.dict(os.environ, QUAL_FAULT=fault), contextlib.redirect_stdout(io.StringIO()):
@@ -312,7 +324,7 @@ class FamilyQualification(unittest.TestCase):
         report = json.loads((out / "report.json").read_text())
         self.assertEqual(code, int(report["verdict"] == "FAIL"), report)
         self.assertIn(report["verdict"], (out / "report.md").read_text())
-        return report["families"]["qwen4"]
+        return report["families"][family]
 
     def quick_run(self, batteries, family="qwen4"):
         args = self.suite.options(["--mode", "quick", "--family", family, "--batteries", batteries])
@@ -394,11 +406,36 @@ class FamilyQualification(unittest.TestCase):
                     "--bin-dir", str(self.root), "--out-dir", str(out)]
             code = self.suite.main(args + (["--require-vision"] if strict else []))
             rows = json.loads((out / "report.json").read_text())["families"]
-            self.assertEqual(sum(r["verdict"] == "PASS" for r in rows.values()), 6, rows)
             self.assertEqual(code, int(strict))
-            for name in ("muse_glimmer", "inkling2"):
-                self.assertEqual(rows[name]["verdict"], "FAIL" if strict else "N/A")
-                self.assertEqual(rows[name]["batteries"]["vision_fuzz"]["checks"], [])
+            self.assertEqual(rows["inkling2"]["verdict"], "FAIL" if strict else "N/A")
+            self.assertEqual(rows["inkling2"]["batteries"]["vision_fuzz"]["checks"], [])
+            limits = dict(qwen4=1920, flashnext=1920, glm5next=1792, muse_glimmer=1792,
+                          hy4flash=2048, deepseekv41=2048, nemochonk=1540)
+            for name, side in limits.items():
+                row = rows[name]
+                self.assertEqual(row["verdict"], "PASS", row["batteries"])
+                self.assertTrue(row["servers"][0]["vision"])
+                for size in (1536, side):
+                    for color in ("red", "blue"):
+                        self.assertIn(f"{size}x{size} {color}", row["batteries"]["vision_fuzz"]["checks"])
+            self.assertFalse(rows["muse_glimmer"]["config"]["disk"])
+
+    def test_muse_vision_failure_preserves_text_checks(self):
+        row = self.exercise("vision_fuzz,cache_restart,guards_protocol", "novision", family="muse_glimmer")
+        results = row["batteries"]
+        self.assertIn("Vision startup", str(results["vision_fuzz"]["errors"]))
+        self.assertEqual(results["cache_restart"]["verdict"], "PASS")
+        self.assertNotIn("seed", [s["phase"] for s in row["servers"]])
+        self.assertIn("thinking close IDs", str(results["guards_protocol"]["notes"]))
+
+    def test_large_image_answers(self):
+        for fault, side in [("wrong-large", 1536), ("wrong-limit", 1792)]:
+            with self.subTest(fault=fault):
+                row = self.exercise("vision_fuzz", fault, "--require-vision", family="muse_glimmer")
+                errors = str(row["batteries"]["vision_fuzz"]["errors"])
+                for color in ("red", "blue"):
+                    self.assertIn(f"{side}x{side} {color}", errors)
+                self.assertIn("image.1536x1536.ttft_ms", row["metrics"])
 
     def test_unavailable_baseline_parent_fails_before_start(self):
         link = self.root / "link"
@@ -456,6 +493,7 @@ class FamilyQualification(unittest.TestCase):
         phases = {r["phase"]: r for r in row["servers"]}
         for flag in ("streams", "vision", "context", "exact"):
             self.assertEqual(phases["seed"][flag], phases["solo"][flag])
+        self.assertIn("decode.c8.spec.itl_p50_ms", row["metrics"])
         self.assertIn("decode.c8.spec.itl_p99_ms", row["metrics"])
         self.assertIn("vision.8.ttft_p50_ms", row["metrics"])
 
@@ -577,14 +615,9 @@ class FamilyQualification(unittest.TestCase):
 
     def test_muse_serial_verification_label(self):
         (self.root / "model.safetensors").write_bytes(b"assistant")
-        args = self.suite.options(["--mode", "full", "--family", "muse_glimmer", "--batteries", "detailed_perf",
-                                   "--runs", "1", "--decode-tokens", "16",
-                                   "--bin-dir", str(self.root), "--checkpoint", str(self.root), "--drafter", str(self.root)])
-        entry = self.suite.packs(args)["muse_glimmer"]
-        row = self.suite.template(args, "muse_glimmer", entry)
-        run = self.suite.Run(args, "muse_glimmer", entry, self.root, row, lambda: None)
-        self.suite.exercise(run)
-        self.assertEqual(row["batteries"]["detailed_perf"]["verdict"], "PASS", row["batteries"])
+        row = self.exercise("detailed_perf", "none", "--drafter", self.root, mode="full", family="muse_glimmer")
+        self.assertEqual(row["verdict"], "PASS", row["batteries"])
+        self.assertTrue(row["servers"][0]["exact"])
         self.assertEqual(row["metrics"]["decode.c8.spec.packed_width"], 1)
         self.assertEqual(row["metrics"]["decode.c8.spec.scheduler_width"], 8)
         self.assertNotIn("full_width_proposals_min", str(row["samples"]["decode.c8.spec"]["proofs"]))
@@ -629,50 +662,39 @@ class FamilyQualification(unittest.TestCase):
         self.assertEqual(row["verdict"], "PASS", row["batteries"])
         self.assertIn("constraint_unsupported", str(row["batteries"]))
 
-    def test_slow_exact_prefill_profiles(self):
-        for name in ("muse_glimmer", "hy4flash"):
+    def test_native_numerics_for_every_family(self):
+        for mode in ("quick", "perf", "full"):
+            for name in self.suite.MODELS:
+                with self.subTest(family=name, mode=mode):
+                    args = self.suite.options(["--mode", mode, "--family", name])
+                    folder = self.root / f"{mode}-{name}"
+                    folder.mkdir()
+                    row = self.suite.template(args, name, {})
+                    run = self.suite.Run(args, name, {}, folder, row, lambda: None)
+                    self.assertEqual(run.separate_exact, mode != "full")
+
+    def test_separate_exact_matrix(self):
+        (self.root / "assistant.safetensors").write_bytes(b"draft")
+        for name in ("deepseekv41", "inkling2", "qwen4", "muse_glimmer", "hy4flash"):
             with self.subTest(family=name):
-                root = self.root / name
-                root.mkdir()
-                args = self.suite.options(["--mode", "quick", "--family", name, "--checkpoint", str(self.root),
-                                           "--bin-dir", str(self.root), "--batteries", "concurrency_exact,length_cliffs"])
-                entry = self.suite.packs(args)[name]
-                if name == "muse_glimmer":
-                    (root / "assistant.safetensors").write_bytes(b"draft")
-                    entry["drafter"] = root
-                row = self.suite.template(args, name, entry)
-                run = self.suite.Run(args, name, entry, root, row, lambda: None)
-                self.suite.exercise(run)
+                extra = ("--drafter", self.root) if name in ("muse_glimmer", "inkling2") else ()
+                row = self.exercise("concurrency_exact,length_cliffs", "none", *extra, family=name)
+                self.assertEqual(row["verdict"], "PASS", row["batteries"])
                 phases = {r["phase"]: r for r in row["servers"]}
                 self.assertFalse(phases["native"]["exact"])
                 self.assertTrue(phases["exact"]["exact"])
                 self.assertEqual(row["metrics"]["decode.c8.spec.packed_width"], 8)
-                proof = row["samples"][f"exact.c8.spec{run.spec}"]["proof"]
+                sample = row["samples"][f"exact.c8.spec{row['config']['spec']}"]
+                self.assertTrue(sample["ids_match"])
                 if name == "muse_glimmer":
-                    self.assertEqual(proof, {"serial_slots": 8})
-
-    def test_deepseek_keeps_exact_matrix_separate_from_shipping_prefill(self):
-        args = self.suite.options(["--mode", "quick", "--family", "deepseekv41", "--checkpoint", str(self.root),
-                                   "--bin-dir", str(self.root), "--batteries", "concurrency_exact,length_cliffs"])
-        entry = self.suite.packs(args)["deepseekv41"]
-        row = self.suite.template(args, "deepseekv41", entry)
-        run = self.suite.Run(args, "deepseekv41", entry, self.root, row, lambda: None)
-        self.suite.exercise(run)
-        phases = {r["phase"]: r for r in row["servers"]}
-        self.assertFalse(phases["native"]["exact"])
-        self.assertTrue(phases["exact"]["exact"])
-        self.assertTrue(row["samples"]["exact.c8.spec7"]["ids_match"])
+                    self.assertEqual(sample["proof"], {"serial_slots": 8})
+                if name == "inkling2":
+                    self.assertEqual(sample["proof"]["ar_rows"], 8)
 
     def test_trunk_does_not_disable_exact_comparisons(self):
-        args = self.suite.options(["--mode", "quick", "--family", "nemochonk", "--checkpoint", str(self.root),
-                                   "--trunk", str(self.root), "--batteries", "concurrency_exact,detailed_perf",
-                                   "--bin-dir", str(self.root), "--runs", "1", "--decode-tokens", "16"])
         (self.root / "trunk.safetensors").write_bytes(b"trunk")
-        entry = self.suite.packs(args)["nemochonk"]
-        row = self.suite.template(args, "nemochonk", entry)
-        run = self.suite.Run(args, "nemochonk", entry, self.root, row, lambda: None)
-        with patch.dict(os.environ, QUAL_FAULT="4"):
-            self.suite.exercise(run)
+        row = self.exercise("concurrency_exact,detailed_perf", "4", "--trunk", self.root,
+                            family="nemochonk", mode="full")
         self.assertIn("C=4", str(row["batteries"]["concurrency_exact"]["errors"]))
         self.assertFalse(row["samples"]["exact.c4.spec5"]["ids_match"])
         phases = {r["phase"]: r for r in row["servers"]}
@@ -716,6 +738,7 @@ class FamilyQualification(unittest.TestCase):
         path = self.root / "base.json"
         row = self.exercise("detailed_perf", "none", "--record-baseline", path, mode="perf")
         self.assertEqual(row["verdict"], "PASS", row["batteries"])
+        self.assertFalse(row["servers"][0]["exact"])
         baseline = json.loads(path.read_text())
         key = "cold.2048.prefill_tok_s"
         baseline["families"]["qwen4"]["metrics"][key] /= 0.95
@@ -742,17 +765,20 @@ class FamilyQualification(unittest.TestCase):
         from types import SimpleNamespace
         from tools.qualification.report import compare
         from tools.qualification.runtime import Run
-        for metric, values in [("cold.2048.prefill_tok_s", [97, 96.99]), ("decode.c1.plain.itl_p95_ms", [103, 103.01])]:
+        for metric, values in [("cold.2048.prefill_tok_s", [97, 96.99]), ("decode.c1.plain.itl_p50_ms", [103, 103.01]),
+                               ("decode.c8.spec.itl_p95_ms", [103, 103.01]), ("decode.c4.spec.itl_p99_ms", [103, 103.01])]:
             args = self.suite.options(["--mode", "perf", "--family", "qwen4", "--batteries", "detailed_perf"])
             row = self.suite.template(args, "qwen4", {})
             row["servers"] = [dict(phase="native", manifest="one")]
             row["metrics"][metric] = 100
+            row["metrics"]["decode.c1.spec.itl_p50_ms"] = 100
             row["batteries"]["detailed_perf"]["verdict"] = "PASS"
             row["verdict"] = "PASS"
             ref = json.loads(json.dumps(dict(schema=1, verdict="PASS", families=dict(qwen4=row))))
             run = SimpleNamespace(family="qwen4", row=row, metrics=row["metrics"], args=args)
             run.results = row["batteries"]
             run.fail = lambda *a: Run.fail(run, *a)
+            run.metrics["decode.c1.spec.itl_p50_ms"] = 200
             for value in values:
                 run.metrics[metric] = value
                 compare(run, ref)
