@@ -859,11 +859,11 @@ class KvPageSpillStore {
                      mtp_valid, decoder_valid});
   }
 
-  // Drains finished async spills in O(1) without blocking.
+  // Drains finished async spills while preserving reserved capacity so WorkerLoop never allocates on completion.
   std::vector<CompletedSpill> DrainCompleted() {
     std::lock_guard<std::mutex> lock(mu_);
-    std::vector<CompletedSpill> out;
-    out.swap(completed_);
+    std::vector<CompletedSpill> out(completed_);
+    completed_.clear();
     return out;
   }
 
@@ -1025,11 +1025,17 @@ class KvPageSpillStore {
     uint64_t generation = 0;
   };
 
+  struct DiskMapEntry {
+    std::list<DiskEntry>::iterator it;
+    bool is_protected = false;
+  };
+
   // A store that is off fails each write at once, so the pool frees the page and returns the budget ticket.
   void Enqueue(SpillJob job) {
     {
       std::lock_guard<std::mutex> lock(mu_);
       if (Enabled()) {
+        completed_.reserve(completed_.size() + queue_.size() + (writing_ ? 1 : 0) + 1);
         queue_.push_back(std::move(job));
       } else {
         completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, false, 0});
@@ -1137,27 +1143,29 @@ class KvPageSpillStore {
 
   uint64_t ProtectedCapBytes() const noexcept { return cfg_.max_disk_bytes / 2; }
 
-  void DemoteProtectedToCapLocked() {
+  void DemoteProtectedToCapLocked() noexcept {
     const uint64_t cap = ProtectedCapBytes();
     while (protected_used_bytes_ > cap && !protected_lru_.empty()) {
-      const DiskEntry demoted = protected_lru_.front();
-      protected_lru_.pop_front();
-      protected_used_bytes_ = protected_used_bytes_ >= demoted.bytes ? protected_used_bytes_ - demoted.bytes : 0;
-      probation_lru_.push_back(demoted);
-      disk_map_[demoted.name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
+      const auto node = protected_lru_.begin();
+      const uint64_t bytes = node->bytes;
+      const auto map_it = disk_map_.find(node->name);
+      probation_lru_.splice(probation_lru_.end(), protected_lru_, node);
+      protected_used_bytes_ = protected_used_bytes_ >= bytes ? protected_used_bytes_ - bytes : 0;
+      if (map_it != disk_map_.end()) {
+        map_it->second.it = node;
+        map_it->second.is_protected = false;
+      }
     }
   }
 
-  void EnforceDiskCapLocked(uint64_t incoming) {
+  void EnforceDiskCapLocked(uint64_t incoming) noexcept {
     while ((!probation_lru_.empty() || !protected_lru_.empty()) &&
            StateBytesOver(cfg_.max_disk_bytes, disk_used_bytes_, siblings_->Bytes(), incoming)) {
-      DiskEntry victim;
-      if (!probation_lru_.empty()) {
-        victim = probation_lru_.front();
-        probation_lru_.pop_front();
-      } else {
-        victim = protected_lru_.front();
-        protected_lru_.pop_front();
+      auto& lru = !probation_lru_.empty() ? probation_lru_ : protected_lru_;
+      const bool from_protected = probation_lru_.empty();
+      DiskEntry victim = std::move(lru.front());
+      lru.pop_front();
+      if (from_protected) {
         protected_used_bytes_ = protected_used_bytes_ >= victim.bytes ? protected_used_bytes_ - victim.bytes : 0;
       }
       disk_map_.erase(victim.name);
@@ -1189,19 +1197,20 @@ class KvPageSpillStore {
   }
 
   // Under the same hold of disk_mu_ as the rename of the file: no other thread sees one without the other.
-  void RecordDiskEntryLocked(const std::string& name, uint64_t bytes, bool is_protected, bool mtp_valid,
-                             bool decoder_valid) {
+  void RecordDiskEntryLocked(const std::string& name, uint64_t bytes, bool is_protected,
+                             std::list<DiskEntry>& staged_node,
+                             std::unordered_map<std::string, DiskMapEntry>::node_type map_node) noexcept {
     ForgetDiskEntryLocked(name);
     EnforceDiskCapLocked(bytes);
+    staged_node.front().generation = ++generations_;
     if (is_protected) {
-      protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, decoder_valid, ++generations_});
-      disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
+      protected_lru_.splice(protected_lru_.end(), staged_node, staged_node.begin());
       protected_used_bytes_ += bytes;
-      DemoteProtectedToCapLocked();
     } else {
-      probation_lru_.push_back(DiskEntry{name, bytes, mtp_valid, decoder_valid, ++generations_});
-      disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
+      probation_lru_.splice(probation_lru_.end(), staged_node, staged_node.begin());
     }
+    disk_map_.insert(std::move(map_node));
+    if (is_protected) DemoteProtectedToCapLocked();
     disk_used_bytes_ += bytes;
     if (name.ends_with(".kvp")) {
       ++spilled_kv_pages_;
@@ -1215,11 +1224,10 @@ class KvPageSpillStore {
       if (it->second.is_protected) {
         protected_lru_.splice(protected_lru_.end(), protected_lru_, it->second.it);
       } else {
-        const DiskEntry promoted = *it->second.it;
-        probation_lru_.erase(it->second.it);
-        protected_lru_.push_back(promoted);
-        it->second = DiskMapEntry{std::prev(protected_lru_.end()), true};
-        protected_used_bytes_ += promoted.bytes;
+        const auto node = it->second.it;
+        protected_lru_.splice(protected_lru_.end(), probation_lru_, node);
+        it->second.is_protected = true;
+        protected_used_bytes_ += node->bytes;
         DemoteProtectedToCapLocked();
       }
     }
@@ -1279,6 +1287,12 @@ class KvPageSpillStore {
     sha.Update(payload, payload_bytes);
     const auto digest = sha.Digest();
 
+    // Pre-allocate list and map nodes before creating the staging file so renameat cannot outrun bookkeeping.
+    std::list<DiskEntry> staged_node;
+    staged_node.emplace_back(DiskEntry{name, total_bytes, mtp_valid, decoder_valid, 0});
+    std::unordered_map<std::string, DiskMapEntry> staged_map;
+    staged_map.emplace(name, DiskMapEntry{staged_node.begin(), is_protected});
+
     const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
     const std::string tmp_name = name + ".tmp." + std::to_string(seq);
     const int fd = ::openat(dir_fd_.Get(), tmp_name.c_str(),
@@ -1292,11 +1306,17 @@ class KvPageSpillStore {
       return false;
     }
     std::lock_guard<std::mutex> lock(disk_mu_);
+    try {
+      disk_map_.reserve(disk_map_.size() + 1);
+    } catch (...) {
+      ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
+      throw;
+    }
     if (::renameat(dir_fd_.Get(), tmp_name.c_str(), dir_fd_.Get(), name.c_str()) != 0) {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
       return false;
     }
-    RecordDiskEntryLocked(name, total_bytes, is_protected, mtp_valid, decoder_valid);
+    RecordDiskEntryLocked(name, total_bytes, is_protected, staged_node, staged_map.extract(staged_map.begin()));
     return true;
   }
 
@@ -1400,11 +1420,6 @@ class KvPageSpillStore {
     recent_writes_.push_back(WriteRateSample{now, bytes});
     PruneWriteSamplesLocked(now);
   }
-
-  struct DiskMapEntry {
-    std::list<DiskEntry>::iterator it;
-    bool is_protected = false;
-  };
 
   std::mutex disk_mu_;
   std::list<DiskEntry> probation_lru_;

@@ -34,6 +34,7 @@ int hipStreamSynchronize(int) { return 0; }
 #include "../engine/runtime/lazy_snapshot.h"
 #include "support/disk_test_dir.h"
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <fstream>
 #include <future>
@@ -411,6 +412,70 @@ void Sha256Paths() {
   }
   Sha256::UseExtensions() = true;
   std::printf("sha256: extensions %s\n", Sha256::Accelerated() ? "on" : "off");
+}
+
+// PR-T1a: Sha256::Update(nullptr, 0) must not invoke memcpy(dst, nullptr, 0) (UBSan nonnull-attribute),
+// and concurrent UseExtensions()/Accelerated() toggles must be TSan-clean.
+void Sha256NullptrZeroAndConcurrentUseExtensions() {
+  const std::string kEmptyHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const std::string kSingleAHex = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+  std::array<uint8_t, 64> block64{};
+  for (size_t i = 0; i < block64.size(); ++i) block64[i] = uint8_t(i * 3 + 1);
+  Sha256 ref64_hash;
+  ref64_hash.Update(block64.data(), block64.size());
+  const std::string ref64_hex = ref64_hash.HexDigest();
+
+  for (const bool ni : {false, true}) {
+    Sha256::UseExtensions() = ni;
+    Sha256 empty;
+    empty.Update(nullptr, 0);
+    assert(empty.HexDigest() == kEmptyHex);
+
+    Sha256 partial;
+    const uint8_t a = 'a';
+    partial.Update(&a, 1);
+    partial.Update(nullptr, 0);
+    assert(partial.HexDigest() == kSingleAHex);
+
+    Sha256 exact64;
+    exact64.Update(block64.data(), block64.size());
+    exact64.Update(nullptr, 0);
+    assert(exact64.HexDigest() == ref64_hex);
+  }
+  Sha256::UseExtensions() = true;
+
+  std::vector<uint8_t> payload(4096);
+  for (size_t i = 0; i < payload.size(); ++i) payload[i] = uint8_t((i * 131 + 17) & 0xff);
+  Sha256 ref_hash;
+  ref_hash.Update(payload.data(), payload.size());
+  const auto expected = ref_hash.Digest();
+
+  constexpr int kReaders = 4;
+  constexpr int kIters = 2000;
+  std::barrier start(kReaders + 1);
+  std::atomic<bool> done{false};
+  std::vector<std::thread> readers;
+  readers.reserve(kReaders);
+  for (int t = 0; t < kReaders; ++t) {
+    readers.emplace_back([&] {
+      start.arrive_and_wait();
+      for (int i = 0; i < kIters; ++i) {
+        Sha256 h;
+        h.Update(payload.data(), payload.size());
+        assert(h.Digest() == expected);
+      }
+    });
+  }
+  std::thread writer([&] {
+    start.arrive_and_wait();
+    for (uint64_t i = 0; !done.load(std::memory_order_acquire); ++i) {
+      Sha256::UseExtensions() = (i & 1u) != 0;
+    }
+  });
+  for (auto& th : readers) th.join();
+  done.store(true, std::memory_order_release);
+  writer.join();
+  Sha256::UseExtensions() = true;
 }
 
 // the digest of a composed snapshot equals the digest of its flat copy.
@@ -1600,6 +1665,7 @@ int main() {
   PlanWholeOnMismatch();
   PlanEachKvLayout();
   Sha256Paths();
+  Sha256NullptrZeroAndConcurrentUseExtensions();
   ComposedDigestEqualsFlat();
   BadCoverRefused();
   BlocksRoundTrip();

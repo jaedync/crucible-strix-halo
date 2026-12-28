@@ -5,6 +5,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -17,6 +18,7 @@ namespace crucible {
 class Sha256 {
  public:
   void Update(const uint8_t* data, size_t size) {
+    if (!size) return;
     length_ += size;
     if (used_) {
       const size_t take = std::min(size, size_t(64) - used_);
@@ -29,7 +31,7 @@ class Sha256 {
     const size_t whole = size / 64;
     Blocks(data, whole);
     data += whole * 64, size -= whole * 64;
-    std::memcpy(block_.data(), data, size);
+    if (size) std::memcpy(block_.data(), data, size);
     used_ = size;
   }
   // The 32 digest bytes (big-endian words, as the hex text).
@@ -41,11 +43,14 @@ class Sha256 {
     return out;
   }
   // Tests: off forces the plain path, so a test can compare both paths on one host.
-  static bool& UseExtensions() { static bool use = true; return use; }
+  static std::atomic<bool>& UseExtensions() {
+    static std::atomic<bool> use{true};
+    return use;
+  }
   static bool Accelerated() {
 #ifdef SHA256_X86_EXTENSIONS
     static const bool supported = __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
-    return supported && UseExtensions();
+    return supported && UseExtensions().load(std::memory_order_relaxed);
 #else
     return false;
 #endif

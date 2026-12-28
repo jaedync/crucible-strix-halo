@@ -2,13 +2,16 @@
 // a failed reload never removes a page that is good or newer, and the daily write ledger keeps each write of each engine.
 // Formal verification #1 found the faults F3 to F6 that these tests reproduce.
 #undef _FORTIFY_SOURCE  // this file defines openat and read, which the fortified headers define too
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <new>
 #include <string>
 #include <string_view>
 #include <fcntl.h>
@@ -60,6 +63,42 @@ extern "C" int renameat(int from, const char* old_name, int to, const char* name
   errno = saved;
   return result;
 }
+
+// ASan-safe std::malloc-forwarding OOM injector (same pattern as snapshot_bytes_test.cpp).
+std::atomic<bool> g_worker_oom_armed{false};
+thread_local long allocations_left = -1, allocations_failed = 0;
+thread_local bool allocations_one_shot = false;
+thread_local bool allocations_require_armed = false;
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (allocations_left >= 0 && allocations_require_armed && !g_worker_oom_armed.load(std::memory_order_acquire)) {
+    allocations_left = -1;
+    allocations_require_armed = false;
+  }
+  if (allocations_left == 0) {
+    if (allocations_one_shot) allocations_left = -1;
+    ++allocations_failed;
+    throw std::bad_alloc();
+  }
+  if (allocations_left > 0) --allocations_left;
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (allocations_left >= 0 && allocations_require_armed && !g_worker_oom_armed.load(std::memory_order_acquire)) {
+    allocations_left = -1;
+    allocations_require_armed = false;
+  }
+  if (allocations_left == 0) {
+    if (allocations_one_shot) allocations_left = -1;
+    ++allocations_failed;
+    return nullptr;
+  }
+  if (allocations_left > 0) --allocations_left;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 #include "../engine/runtime/kv_spill_policy.h"
 #include "support/disk_test_dir.h"
@@ -704,6 +743,157 @@ void Rsc08GpuMemHasRoomSaturatesOverflow() {
   assert(GpuMemHasRoomForSegment(ps, 0, 1024, 1024));
 }
 
+size_t TmpFilesIn(const fs::path& folder) {
+  size_t count = 0;
+  for (const auto& item : fs::directory_iterator(folder))
+    count += item.path().filename().string().find(".tmp.") != std::string::npos;
+  return count;
+}
+
+// PR-T1a: TouchDiskEntry and DemoteProtectedToCapLocked use allocation-free std::list::splice so OOM
+// cannot leave a dangling list iterator in disk_map_ (ASan heap-use-after-free).
+void TouchAndDemoteSurviveOomWithoutUaf() {
+  const auto main_tid = std::this_thread::get_id();
+  for (long k = 0; k <= 16; ++k) {
+    KvPageSpillStore store(Config(NewRoot("oom-touch-demote"), "engine", 4));  // ProtectedCapBytes = 2 * kFile
+    for (uint32_t tag : {1u, 2u, 3u}) assert(kPage.Write(store, tag));
+    assert(store.DiskFileCount() == 3 && store.DiskUsedBytes() == 3 * kFile && store.ProtectedBytesOnDisk() == 0);
+    bool arm = false;
+    after_openat = [&](std::string_view name, int flags) {
+      if (arm && std::this_thread::get_id() == main_tid && kPage.Reads(name, flags)) {
+        allocations_one_shot = false;
+        allocations_left = k;
+      }
+    };
+    for (uint32_t tag : {1u, 2u, 3u}) {
+      std::vector<uint8_t> buf(kPayload);
+      allocations_failed = 0;
+      arm = true;
+      try {
+        (void)store.TryReloadPage(Key(tag), buf.data(), buf.size());
+      } catch (const std::bad_alloc&) {
+      }
+      arm = false;
+      allocations_left = -1;
+      assert(store.DiskFileCount() == 3 && store.DiskUsedBytes() == 3 * kFile);
+      assert(store.ProtectedBytesOnDisk() <= 2 * kFile);
+      // Reloading every file dereferences disk_map_ iterators and catches any dangling list node under ASan.
+      for (uint32_t check : {1u, 2u, 3u}) {
+        assert(kPage.Has(store, check) && kPage.Reload(store, check));
+      }
+    }
+    after_openat = nullptr;
+  }
+  // Confirm zero heap allocations happen during promotion and demotion when k == 0.
+  KvPageSpillStore store(Config(NewRoot("oom-touch-zero"), "engine", 4));
+  for (uint32_t tag : {1u, 2u, 3u}) assert(kPage.Write(store, tag));
+  bool arm = false;
+  after_openat = [&](std::string_view name, int flags) {
+    if (arm && std::this_thread::get_id() == main_tid && kPage.Reads(name, flags)) {
+      allocations_one_shot = false;
+      allocations_left = 0;
+    }
+  };
+  for (uint32_t tag : {1u, 2u, 3u}) {
+    std::vector<uint8_t> buf(kPayload);
+    allocations_failed = 0;
+    arm = true;
+    const bool hit = store.TryReloadPage(Key(tag), buf.data(), buf.size());
+    arm = false;
+    allocations_left = -1;
+    assert(hit && buf == Payload(tag) && allocations_failed == 0);
+  }
+  after_openat = nullptr;
+  assert(store.DiskFileCount() == 3 && store.DiskUsedBytes() == 3 * kFile && store.ProtectedBytesOnDisk() == 2 * kFile);
+}
+
+// PR-T1a: WriteVerifiedFile pre-allocates list/map nodes and reserves disk_map_ buckets BEFORE renameat
+// so OOM unlinks .tmp. before publishing and RecordDiskEntryLocked never throws after renameat.
+void WriteVerifiedFilePreallocatesBeforeRename() {
+  const auto main_tid = std::this_thread::get_id();
+  const auto check_books = [](KvPageSpillStore& store, uint32_t max_tag, size_t cap) {
+    assert(TmpFilesIn(store.PageDirectory()) == 0);
+    size_t listed = 0;
+    for (uint32_t tag = 1; tag <= max_tag; ++tag) {
+      const bool has = kPage.Has(store, tag);
+      assert(has == fs::exists(kPage.Path(store, tag)));
+      if (has) {
+        ++listed;
+        assert(kPage.Reload(store, tag));
+      }
+    }
+    assert(listed == store.DiskFileCount() && listed == FilesIn(store.PageDirectory()));
+    assert(store.DiskUsedBytes() == listed * kFile && listed <= cap);
+  };
+
+  for (const bool overwrite : {false, true}) {
+    for (long k = 0; k <= 12; ++k) {
+      KvPageSpillStore store(Config(NewRoot("oom-write-cap2"), "engine", 2));
+      assert(kPage.Write(store, 1) && kPage.Write(store, 2));
+      g_worker_oom_armed.store(true, std::memory_order_release);
+      before_openat = [&](std::string_view name, int) {
+        if (std::this_thread::get_id() != main_tid && name.find(".tmp.") != std::string_view::npos) {
+          allocations_require_armed = true;
+          allocations_one_shot = true;
+          allocations_left = k;
+        }
+        return 0;
+      };
+      const uint32_t target = overwrite ? 1u : 3u;
+      kPage.Enqueue(store, target);
+      store.Flush();
+      (void)store.DrainCompleted();
+      g_worker_oom_armed.store(false, std::memory_order_release);
+      before_openat = nullptr;
+      check_books(store, 3, 2);
+      assert(kPage.Write(store, target));
+      check_books(store, 3, 2);
+    }
+  }
+
+  // Trigger disk_map_.reserve bucket allocation OOM right before renameat (0->1 and prime rehash boundaries).
+  for (const uint32_t prefill : {0u, 1u, 2u, 12u, 13u}) {
+    KvPageSpillStore store(Config(NewRoot("oom-write-grow"), "engine", 20));
+    for (uint32_t tag = 1; tag <= prefill; ++tag) assert(kPage.Write(store, tag));
+    g_worker_oom_armed.store(true, std::memory_order_release);
+    before_openat = [&](std::string_view name, int) {
+      if (std::this_thread::get_id() != main_tid && name.find(".tmp.") != std::string_view::npos) {
+        allocations_require_armed = true;
+        allocations_one_shot = true;
+        allocations_left = 0;
+      }
+      return 0;
+    };
+    kPage.Enqueue(store, prefill + 1);
+    store.Flush();
+    (void)store.DrainCompleted();
+    g_worker_oom_armed.store(false, std::memory_order_release);
+    before_openat = nullptr;
+    check_books(store, prefill + 1, 20);
+    assert(kPage.Write(store, prefill + 1));
+    check_books(store, prefill + 1, 20);
+  }
+
+  // Explicit post-renameat zero-allocation check: RecordDiskEntryLocked must not allocate after renameat.
+  {
+    KvPageSpillStore store(Config(NewRoot("oom-post-rename"), "engine", 2));
+    assert(kPage.Write(store, 1) && kPage.Write(store, 2));
+    g_worker_oom_armed.store(true, std::memory_order_release);
+    after_renameat = [&](std::string_view) {
+      if (std::this_thread::get_id() != main_tid) {
+        allocations_require_armed = true;
+        allocations_one_shot = true;
+        allocations_left = 0;
+      }
+    };
+    const bool ok = kPage.Write(store, 3);
+    g_worker_oom_armed.store(false, std::memory_order_release);
+    after_renameat = nullptr;
+    assert(ok);
+    check_books(store, 3, 2);
+  }
+}
+
 }  // namespace
 
 // kv_spill_store_test NAME: one test alone.
@@ -716,7 +906,8 @@ int main(int argc, char** argv) {
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
       TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable),
       TEST(Sec14RootGuardRejectsUnsafeRoots), TEST(Rsc06FifoDoesNotHangSpillStore),
-      TEST(Rsc08GpuMemHasRoomSaturatesOverflow)};
+      TEST(Rsc08GpuMemHasRoomSaturatesOverflow), TEST(TouchAndDemoteSurviveOomWithoutUaf),
+      TEST(WriteVerifiedFilePreallocatesBeforeRename)};
 #undef TEST
   bool found = false;
   for (const auto& [name, test] : tests) {

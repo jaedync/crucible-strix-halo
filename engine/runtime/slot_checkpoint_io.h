@@ -6,6 +6,7 @@
 // restores: ConversationStateIO::Spans writes the same raw ring and the same pool floats up to the block of p.
 #pragma once
 #include <array>
+#include <span>
 #include "conversation_snapshot.h"
 #include "slot_checkpoints.h"
 
@@ -69,7 +70,13 @@ struct SlotCheckpointIO {
       if (tail > size) throw std::invalid_argument("slot checkpoint tail is larger than its buffer");
       HIP_OK(hipMalloc(&device, size));
 #if CRUCIBLE_DEBUG_NONFINITE & 2
-      HIP_OK(hipMemset(device, 0xFF, size));  // a restore must read only bytes that Save wrote
+      try {
+        HIP_OK(hipMemset(device, 0xFF, size));  // a restore must read only bytes that Save wrote
+      } catch (...) {
+        HIP_OK_CLEANUP(hipFree(device));
+        device = nullptr;
+        throw;
+      }
 #endif
     }
     Buffer(const Buffer&) = delete;
@@ -99,19 +106,8 @@ struct SlotCheckpointIO {
         !std::equal(point.hist.begin(), point.hist.end(), state.hist.begin()))
       throw std::logic_error("slot checkpoint rows are no longer on the slot");
     const auto spans = CheckedSpans(state, buffer, length);
-    size_t offset = 0;
-    for (const auto& span : spans) {
-      HIP_OK(hipMemcpyAsync(const_cast<void*>(span.pointer), buffer.device + offset, span.bytes,
-                            hipMemcpyDeviceToDevice, 0));
-      offset += span.bytes;
-    }
-    state.hist = point.hist;
-    state.retained = buffer.retained;
-    state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
-    [](auto& s) {
-      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
-      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
-    }(state);
+    std::vector<int> hist(point.hist);
+    ApplyRestoredSpans(state, buffer, spans, std::move(hist));
   }
   // the host snapshot of a Frontier point while the stream holds later rows.
   // The buffer holds Spans(state, length) as Save copied them; the rows below the point are the stream's own, written
@@ -236,8 +232,8 @@ struct SlotCheckpointIO {
         ConversationStateIO::StateKvLayout(donor) != ConversationStateIO::StateKvLayout(target) ||
         buffer.kv_layout != ConversationStateIO::StateKvLayout(target))
       throw std::runtime_error("snapshot cache layout changed");
-    // Restore checks the image too, but only after the row copies have changed the target.
-    CheckedSpans(target, buffer, length);
+    // Validate and pre-allocate every host buffer before the first device copy writes target.
+    const auto restore_spans = CheckedSpans(target, buffer, length);
     std::vector<std::pair<const void*, void*>> rows;
     std::vector<size_t> sizes;
     for (const auto& [layer, cache] : donor.qc) {
@@ -254,14 +250,30 @@ struct SlotCheckpointIO {
       for (size_t i = 0; i < 4; ++i)
         if (spans[i].bytes) rows.push_back(pairs[i]), sizes.push_back(spans[i].bytes);
     }
+    std::vector<int> hist(point.hist);
     for (size_t i = 0; i < rows.size(); ++i)
       HIP_OK(hipMemcpyAsync(rows[i].second, rows[i].first, sizes[i], hipMemcpyDeviceToDevice, 0));
-    target.hist = point.hist;
-    Restore(target, buffer, point);
+    ApplyRestoredSpans(target, buffer, restore_spans, std::move(hist));
     HIP_OK(hipStreamSynchronize(0));
   }
 
  private:
+  static void ApplyRestoredSpans(SequenceState& state, const Buffer& buffer, std::span<const DeviceSpan> spans,
+                                 std::vector<int> hist) {
+    size_t offset = 0;
+    for (const auto& span : spans) {
+      HIP_OK(hipMemcpyAsync(const_cast<void*>(span.pointer), buffer.device + offset, span.bytes,
+                            hipMemcpyDeviceToDevice, 0));
+      offset += span.bytes;
+    }
+    state.hist = std::move(hist);
+    state.retained = buffer.retained;
+    state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
+    [](auto& s) {
+      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
+      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
+    }(state);
+  }
   static std::vector<DeviceSpan> CheckedSpans(const SequenceState& state, const Buffer& buffer, size_t length) {
     if (buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(state) ||
         buffer.kv_layout != ConversationStateIO::StateKvLayout(state))

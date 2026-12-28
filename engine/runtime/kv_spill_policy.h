@@ -4,6 +4,7 @@
 #include "fatal.h"
 #include "kv_spill_io.h"
 
+#include <exception>
 #include <list>
 #include <optional>
 #include <unordered_map>
@@ -223,18 +224,28 @@ void CompleteSpills(KvPagePool& pool, Admission& admission, std::vector<nemochon
                     std::unordered_set<uint64_t>* upgrades = nullptr,
                     const Checkpoints* grid = nullptr) {
   for (auto& spill : done) {
-    if (spill.is_gdp && in_flight_upgrades) {
-      if (const auto it = in_flight_upgrades->find(spill.aux_ticket.ticket_id); it != in_flight_upgrades->end()) {
-        const uint64_t cid = it->second;
-        in_flight_upgrades->erase(it);
-        if (!spill.succeeded && upgrades && grid && grid->contains(cid)) upgrades->insert(cid);
-      }
-    }
     if (spill.is_gdp || spill.page_id == kInvalidPageId) pool.CompleteAuxiliarySpill(spill.aux_ticket, spill.succeeded);
     else admission.CompleteSpill(spill.page_id, spill.succeeded, clock);
     // After the completion: it adds the bytes of this write, which the ledger has too.
     if (spill.day_writes.day) pool.RestoreDailyWrittenBytes(spill.day_writes.day, spill.day_writes.bytes);
   }
+  if (!in_flight_upgrades) return;
+  std::exception_ptr first_error;
+  for (const auto& spill : done) {
+    if (!spill.is_gdp) continue;
+    const auto it = in_flight_upgrades->find(spill.aux_ticket.ticket_id);
+    if (it == in_flight_upgrades->end()) continue;
+    const uint64_t cid = it->second;
+    in_flight_upgrades->erase(it);
+    if (!spill.succeeded && upgrades && grid && grid->contains(cid)) {
+      try {
+        upgrades->insert(cid);
+      } catch (...) {
+        if (!first_error) first_error = std::current_exception();
+      }
+    }
+  }
+  if (first_error) std::rethrow_exception(first_error);
 }
 
 // A slow disk must not turn a clean stop into an unbounded sweep. Finish accepted jobs, but

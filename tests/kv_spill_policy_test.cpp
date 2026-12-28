@@ -6,13 +6,39 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
+
+// ASan-safe std::malloc-forwarding OOM injector (same pattern as snapshot_bytes_test.cpp).
+thread_local long allocations_left = -1, allocations_failed = 0;
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (allocations_left == 0) {
+    ++allocations_failed;
+    throw std::bad_alloc();
+  }
+  if (allocations_left > 0) --allocations_left;
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (allocations_left == 0) {
+    ++allocations_failed;
+    return nullptr;
+  }
+  if (allocations_left > 0) --allocations_left;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 using namespace crucible;
 using nemochonk::KvPageSpillStore;
@@ -332,12 +358,77 @@ void TestEvictedCheckpointDuringFailedUpgradeIsNotRestored() {
   assert(!ctrl.Checkpoints().Upgraded().contains(cid_new));
 }
 
+// PR-T1a: OOM inside upgrades->insert(cid) during CompleteSpills must not leak auxiliary spill
+// reservations, leave spilling pages stuck, skip RestoreDailyWrittenBytes, or strand in_flight_upgrades.
+void TestCompleteSpillsOomOnUpgradeRestoreStillCompletesBatch() {
+  constexpr size_t kCkptBytes = 512;
+  constexpr uint64_t kDayWritten = 4096;
+  const PoolClock clk{1.0, 20261228, 40.0};
+  bool saw_oom = false;
+
+  for (long after = 0; after <= 8; ++after) {
+    KvPagePool pool(SmallPoolConfig());
+    FifoAdmissionController admission(pool);
+    HostCheckpointStore<DummyOffGrid> store_ckpts(pool, kCkptBytes, 8 * kCkptBytes);
+
+    const auto tokens = MakePrompt(kKvPageTokens, 400);
+    PageKey key{};
+    uint32_t node = kInvalidTreeNode;
+    PopulateProvenColdPage(pool, tokens, clk, key, node);
+
+    const uint64_t cid1 = store_ckpts.NextGridId();
+    assert(store_ckpts.StoreGrid(cid1, std::vector<uint8_t>(kCkptBytes, 0x11), node, kKvPageTokens));
+    const uint64_t cid2 = store_ckpts.NextGridId();
+    assert(store_ckpts.StoreGrid(cid2, std::vector<uint8_t>(kCkptBytes, 0x22), node, kKvPageTokens));
+    assert(store_ckpts.Upgraded().empty());
+
+    SpillTicket aux1{}, aux2{};
+    assert(pool.TryReserveAuxiliarySpill(kCkptBytes, clk, aux1) == SpillDecision::Enqueue);
+    assert(pool.TryReserveAuxiliarySpill(kCkptBytes, clk, aux2) == SpillDecision::Enqueue);
+    store_ckpts.InFlightUpgrades()[aux1.ticket_id] = cid1;
+    store_ckpts.InFlightUpgrades()[aux2.ticket_id] = cid2;
+    assert(pool.GetSpillBudget().PendingBytes() == 2 * kCkptBytes);
+
+    const auto ev = pool.EvictOneColdLeaf(clk, /*allow_spill=*/true);
+    assert(ev.evicted && ev.spill_decision == SpillDecision::Enqueue && pool.Counts().spilling_pages == 1);
+    assert(pool.GetSpillBudget().PendingBytes() == 2 * kCkptBytes + kPagePayloadBytes);
+
+    std::vector<nemochonk::CompletedSpill> done;
+    done.push_back(nemochonk::CompletedSpill{kInvalidPageId, /*is_gdp=*/true, aux1, /*succeeded=*/false, 0, {}});
+    done.push_back(nemochonk::CompletedSpill{ev.page_id, /*is_gdp=*/false, SpillTicket{}, /*succeeded=*/true,
+                                             kPagePayloadBytes, KvDayWrites{clk.day_id, kDayWritten}});
+    done.push_back(nemochonk::CompletedSpill{kInvalidPageId, /*is_gdp=*/true, aux2, /*succeeded=*/false, 0, {}});
+
+    bool threw = false;
+    allocations_failed = 0;
+    allocations_left = after;
+    try {
+      CompleteSpills(pool, admission, std::move(done), clk, &store_ckpts.InFlightUpgrades(), &store_ckpts.Upgraded(),
+                     &store_ckpts.Grid());
+    } catch (const std::bad_alloc&) {
+      threw = true;
+      saw_oom = true;
+    }
+    allocations_left = -1;
+
+    assert(pool.GetSpillBudget().PendingBytes() == 0);
+    assert(pool.Counts().spilling_pages == 0);
+    assert(store_ckpts.InFlightUpgrades().empty());
+    assert(pool.GetSpillBudget().DayWrittenBytes() == kDayWritten);
+    if (!threw) {
+      assert(store_ckpts.Upgraded().contains(cid1) && store_ckpts.Upgraded().contains(cid2));
+    }
+  }
+  assert(saw_oom);
+}
+
 }  // namespace
 
 int main() {
   TestMaxDiskBytesFailureRestoresUpgradedAndRetriesOnNextProven();
   TestSegmentControllerRestoresUpgradedOnFailedWriteAndOverwritesStaleGdp();
   TestEvictedCheckpointDuringFailedUpgradeIsNotRestored();
+  TestCompleteSpillsOomOnUpgradeRestoreStillCompletesBatch();
   std::puts("kv_spill_policy_test passed");
   return 0;
 }
