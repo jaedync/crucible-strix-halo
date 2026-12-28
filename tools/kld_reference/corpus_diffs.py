@@ -15,7 +15,9 @@ REPO = Path(__file__).resolve().parents[2]
 PIN = "70c6798aa03fe5ba7343ada909db8322d5f5c3b6"
 RELEASE = 24
 PILOT = 6
-HISTORY_BATCH = 64  # Avoid one Git process per file and bound the buffered patch stream.
+# Keep transient patches bounded while reading the cold object database.
+HISTORY_BATCH = 16
+GIT_TIMEOUT = 60
 # SHA-256 over the exact concatenation, in first-parent order. Include the
 # release prefix in the second pin so that pilot selection cannot drift.
 PINS = {
@@ -68,7 +70,7 @@ def _git(repo: Path, *args: str, data: bytes = b"") -> bytes:
     env = {"PATH": os.environ.get("PATH", os.defpath), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
            "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_REPLACE_OBJECTS": "1"}
     return subprocess.run(["git", "-C", str(repo), *args], input=data, env=env,
-                          capture_output=True, timeout=10, check=True).stdout
+                          capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout
 
 
 def _changes(repo: Path, lines: list[bytes]):
