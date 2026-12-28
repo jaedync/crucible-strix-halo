@@ -4,10 +4,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <sys/stat.h>
 #include <tuple>
+#include <unistd.h>
 #include <vector>
 
 using crucible::kHidden;
@@ -710,6 +714,68 @@ void TestGatedAblationFormatAndRef() {
   check_case(d47.data(), 0.0f, 0.4f, -100.0f, true, true);                      // w=0 -> 0-ULP
 }
 
+void TestRsc06BoundedNonBlockingIo() {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() / ("crucible_ablation_rsc06_" + std::to_string(static_cast<long>(::getpid())));
+  struct Cleanup {
+    fs::path p;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(p, ec);
+    }
+  } cleanup{dir};
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir);
+
+  auto expect_bad_file = [](const std::string& path, const char* label) {
+    try {
+      (void)crucible::ReadAblationFileBytes(path);
+    } catch (const std::invalid_argument&) {
+      return;
+    }
+    std::fprintf(stderr, "FAIL: ReadAblationFileBytes accepted %s\n", label);
+    assert(false);
+  };
+
+  // Valid regular file reads exact bytes.
+  const fs::path regular = dir / "valid.safetensors";
+  const std::vector<uint8_t> payload = Safetensors(Pair(0, "attn", 1.0f));
+  {
+    std::ofstream out(regular, std::ios::binary | std::ios::trunc);
+    assert(out.good());
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    assert(out.good());
+  }
+  assert(crucible::ReadAblationFileBytes(regular.string()) == payload);
+
+  // FIFO must fail immediately without blocking.
+  const fs::path fifo = dir / "ablation.fifo";
+  assert(::mkfifo(fifo.c_str(), 0600) == 0);
+  expect_bad_file(fifo.string(), "FIFO");
+
+  // Symlink must fail closed.
+  const fs::path link = dir / "ablation.link";
+  fs::create_symlink(regular, link);
+  expect_bad_file(link.string(), "symlink");
+
+  // Directory, /dev/zero, oversized (> 16 MiB) sparse file, and missing path must fail closed.
+  expect_bad_file(dir.string(), "directory");
+  if (fs::exists("/dev/zero")) {
+    expect_bad_file("/dev/zero", "/dev/zero");
+  }
+  {
+    const fs::path big = dir / "oversized.safetensors";
+    const int fd = ::open(big.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    assert(::ftruncate(fd, static_cast<off_t>(crucible::kAblationMaxBytes + 1)) == 0);
+    ::close(fd);
+    expect_bad_file(big.string(), "oversized >16 MiB file");
+  }
+  expect_bad_file((dir / "missing.safetensors").string(), "missing file");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -721,6 +787,7 @@ int main(int argc, char** argv) {
   TestRank2AndFamilies();
   TestCraftedOffsetsAndBatchStockMask();
   TestGatedAblationFormatAndRef();
+  TestRsc06BoundedNonBlockingIo();
   std::puts("ablation_test: ok");
   int refused = 0;
   for (int i = 1; i < argc; ++i) refused += CheckPackFile(argv[i]) ? 0 : 1;
