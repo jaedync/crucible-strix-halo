@@ -317,12 +317,43 @@ fn decimals_compare_and_round_exactly() {
     assert_eq!(d("999999999999999").grid(true), (999_999_999_999_999_000_000, true));
 }
 
-/// A Python TypeError of a node that check_schema does not visit (a prefixItems subtree) is the handler's 500.
+/// Only a direct caller that skips check_schema can pass this invalid prefixItems subtree to check_exact.
 #[test]
 fn a_python_type_error_is_a_crash() {
     let schema = v(r#"{"type": "array", "items": true, "prefixItems": [{"type": [["x"]]}]}"#);
     let error = check_exact(&schema, "response_format", false).unwrap_err();
     assert_eq!((error.status, error.param), (500, None));
+}
+
+#[test]
+fn long_const_key_keeps_the_keyword_error_on_both_request_paths() {
+    let schema = Value::Dict(crate::dict! {
+        "const" => crate::dict! {"k".repeat(120_000) => vec![Value::Int(0); 1000]},
+        "additionalProperties" => crate::dict! {
+            "type" => "array", "items" => crate::dict! {"allOf" => vec![v("{}"); 15]},
+        },
+    });
+    let options = crate::api::ValidateOptions::new("m");
+    for (field, bytes) in [("response_format", 122_269), ("tools", 122_342)] {
+        let mut request = crate::dict! {"model" => "m", "messages" => v(r#"[{"role":"user","content":"a"}]"#)};
+        let setting = if field == "tools" {
+            crate::structured::testing::strict_tool(&wrap(&schema))
+        } else {
+            Value::Dict(crate::dict! {
+                "type" => "json_schema", "json_schema" => crate::dict! {"name" => "a", "strict" => true, "schema" => schema.clone()},
+            })
+        };
+        request.insert(field.into(), setting);
+        let wire = crate::structured::compact(&Value::Dict(request)).unwrap();
+        assert_eq!(wire.len(), bytes);
+        let body = crate::api::parse_body(wire.as_bytes()).unwrap();
+        let error = crate::api::validate_request(&body, "chat", &options).unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_deref(), error.param.as_deref()),
+            (400, Some("constraint_keyword"), Some(field))
+        );
+        assert!(error.message.contains("allOf"), "{}", error.message);
+    }
 }
 
 #[test]
