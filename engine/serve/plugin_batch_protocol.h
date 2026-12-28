@@ -19,6 +19,7 @@
 #include "../exl3/safetensors.h"
 #include "../runtime/ablate_request.h"
 #include "../runtime/constraint.h"
+#include "../runtime/constraint_helper.h"
 #include "../runtime/kv_pool_release.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
@@ -136,8 +137,11 @@ inline ConstraintSpec ParseConstraintSpecObj(st::Scanner& s) {
     if (!fields.insert(key).second) throw std::runtime_error("duplicate constraint field");
     s.Expect(':');
     if (key == "kind") spec.kind = s.Str();
-    else if (key == "spec") spec.spec = s.Str();
-    else if (key == "require_answer") spec.require_answer = flag("constraint require_answer must be 0 or 1");
+    else if (key == "spec") {
+      spec.spec = s.Str();
+      if (spec.spec.size() > kMaxSpecBytes)
+        throw std::runtime_error("constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB");
+    } else if (key == "require_answer") spec.require_answer = flag("constraint require_answer must be 0 or 1");
     else if (key == "reasoning") spec.reasoning = flag("constraint reasoning must be 0 or 1");
     else if (key == "implicit") spec.implicit = flag("constraint implicit must be 0 or 1");
     else throw std::runtime_error("unknown constraint field; check the serve protocol documentation");
