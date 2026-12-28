@@ -2,6 +2,7 @@
 //!
 //! The key lives in a file that only the server user can read. The server reads it once at start, keeps only its
 //! sha256 digest and drops the text. Errors name the file or the rule, never a key or a header value.
+use super::http_fetch::same_digest as same;
 use super::ip::{ip_address, Ip};
 use crate::conn::Headers;
 use crate::error::ApiError;
@@ -129,11 +130,6 @@ pub fn load_digest(path: &std::path::Path, uid: u32) -> Result<[u8; 32], String>
     let mut text = read_key(path, uid)?.into_bytes();
     let key = Scrub(&mut text);
     Ok(Sha256::digest(key.0.as_slice()).into())
-}
-
-#[expect(deprecated, reason = "ring 0.17 exposes its fixed-length comparison only through this deprecated API")]
-fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 fn auth_error(message: &str, status: u16) -> ApiError {

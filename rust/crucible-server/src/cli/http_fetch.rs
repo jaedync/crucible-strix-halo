@@ -479,6 +479,12 @@ fn copy_bounded_with<R: Read, W: Write>(
     Ok(total)
 }
 
+/// Compare SHA-256 digests without branching on the position of the first mismatch.
+#[expect(deprecated, reason = "ring 0.17 exposes its fixed-length comparison only through this deprecated API")]
+pub(super) fn same_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
 /// Format a 32-byte SHA-256 digest as lowercase hex.
 pub fn hex_digest(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
