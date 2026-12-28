@@ -110,6 +110,8 @@ pub struct ServerDefaults {
     pub spec: i64,
     pub max_spec: i64,
     pub sampled_spec_cap: Option<i64>,
+    /// The engine of this model refuses logprobs, so validation refuses them first.
+    pub refuses_logprobs: bool,
     pub presence_penalty: f64,
     pub frequency_penalty: f64,
     pub repetition_penalty: f64,
@@ -130,6 +132,7 @@ impl Default for ServerDefaults {
             spec: 7,
             max_spec: 7,
             sampled_spec_cap: None,
+            refuses_logprobs: false,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
