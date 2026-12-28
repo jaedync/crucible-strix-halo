@@ -517,7 +517,8 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
     const bool save_end = reserved_.ReservedBytes() && r.req.cache_control != "bypass";
     const bool warm_req_mtp = (mtp_enabled_ && r.req.spec > 0);
     std::vector<float> logits;
-    bool mutated = false;
+    // A later image can fail after an earlier command saved a cut in this slot.
+    bool mutated = r.State().pos > r.cached_tokens;
     try {
       if (!r.slot->logits.empty()) logits.assign(r.slot->logits.begin(), r.slot->logits.end());
       std::vector<CacheFrontier> frontiers;
@@ -567,7 +568,7 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
           }
           r.capture_seconds += SteadyNowSeconds() - start;
         }
-        if (!is_last && r.images.empty()) {
+        if (!is_last) {
           r.prefill_seconds += std::max(0.0, SteadyNowSeconds() - t0);
           return YieldPrefill(size_t(r.State().pos));
         }

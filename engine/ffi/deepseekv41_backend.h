@@ -372,7 +372,7 @@ inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers,
     if (!in.eof() || in.bad()) throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41: --state-dir needs a readable tokenizer.json");
     sha = hash.HexDigest();
   }
-  return "deepseekv41-kv-v2|ckpt=" + checkpoint + "|layers=" + std::to_string(layers) + "|mtp=" + (dspark ? "1" : "0") +
+  return "deepseekv41-kv-v3|ckpt=" + checkpoint + "|layers=" + std::to_string(layers) + "|mtp=" + (dspark ? "1" : "0") +
          "|tokenizer_sha256=" + sha;
 }
 

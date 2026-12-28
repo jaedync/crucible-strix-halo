@@ -67,9 +67,12 @@ static void TestPrefillScheduling(const crucible_plugin_v1_t& p, const std::stri
     CHECK(lines.size() == 2 && lines[0].find(R"("event":"opened")") != std::string::npos &&
           lines[0].find(R"("cached_tokens":)" + std::to_string(cached)) != std::string::npos);
   };
-  auto prefill = [&](int id, int cursor, bool final) {
+  auto prefill = [&](int id, int cursor, bool final, int restored = 0) {
     command(R"({"op":"prefill","request_id":)" + std::to_string(id) + "}");
     CHECK(!lines.empty() && lines.back().find(R"("cursor":)" + std::to_string(cursor) + ",") != std::string::npos);
+    const std::string field = R"("restored":)";
+    CHECK(!lines.empty() && (restored ? lines.back().find(field + std::to_string(restored) + ",") != std::string::npos
+                                     : lines.back().find(field) == std::string::npos));
     if (final) {
       CHECK(lines.size() == 3 && lines[0].find(R"("event":"token")") != std::string::npos &&
             lines[0].find(R"("request_id":)" + std::to_string(id)) != std::string::npos &&
@@ -100,6 +103,19 @@ static void TestPrefillScheduling(const crucible_plugin_v1_t& p, const std::stri
   prefill(1, 9, true);
   open(1, prompt + ",10", 9);
   prefill(1, 10, true);
+
+  // The scheduler subtracts late hits from the cursor delta only on the pass that copied them.
+  open(3, "2,4,6,8", 0);
+  prefill(3, 2, false);
+  open(4, "2,4,6,8,10,12,14", 0);
+  prefill(3, 4, true);
+  prefill(4, 6, false, 4);
+  prefill(4, 7, true);
+  open(5, "1,2,3", 0);
+  prefill(5, 2, false);
+  open(6, "1,2,3,4", 0);
+  prefill(5, 3, true);
+  prefill(6, 4, true, 3);
   CHECK(p.serve_stop(srv, &rc) == CRUCIBLE_OK && rc == 0);
 }
 

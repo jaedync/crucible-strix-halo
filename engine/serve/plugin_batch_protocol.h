@@ -405,9 +405,10 @@ inline std::string JsonSeconds(double seconds, int digits = 9) {
 }
 
 inline std::string FormatBatchEndJson(const std::string& op, std::optional<size_t> cursor,
-                                      std::optional<int64_t> pass_rows, double engine_seconds) {
+                                      std::optional<int64_t> pass_rows, double engine_seconds, size_t restored = 0) {
   return R"({"event":"batch_end","op":)" + JsonQuote(op) +
          (cursor ? R"(,"cursor":)" + std::to_string(*cursor) : std::string{}) +
+         (restored ? R"(,"restored":)" + std::to_string(restored) : std::string{}) +
          (pass_rows ? R"(,"pass_rows":)" + std::to_string(*pass_rows) : std::string{}) + R"(,"engine_s":)" +
          JsonSeconds(engine_seconds, 6) + "}";
 }

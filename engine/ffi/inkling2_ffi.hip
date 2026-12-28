@@ -260,7 +260,7 @@ class Inkling2GpuSession final : public inkling2::Inkling2Session {
     Inkling2GpuRequest& r = it->second;
     r.graphs = std::move(graphs);
     try {
-      cache_.Open(r, [&](const auto& snapshot) { snapshot.Restore(r.state, r.Drafts(), stream_.handle); });
+      cache_.TryRestore(r, [&](const auto& snapshot) { snapshot.Restore(r.state, r.Drafts(), stream_.handle); });
     } catch (...) {
       poisoned_ = true;
       Close(id);
@@ -281,6 +281,10 @@ class Inkling2GpuSession final : public inkling2::Inkling2Session {
     std::vector<float> logits;
     bool mutated = false;
     try {
+      const size_t restored = cache_.TryRestore(r, [&](const auto& snapshot) {
+        mutated = true;
+        snapshot.Restore(r.state, r.Drafts(), stream_.handle);
+      });
       r.PrefillChunk(info_.pass_rows, [&](const auto& slice, bool is_last) {
         mutated = true;
         const auto mode = is_last ? crucible::inkling2::ForwardLogitsMode::kLastRowOnly
@@ -292,7 +296,7 @@ class Inkling2GpuSession final : public inkling2::Inkling2Session {
       const size_t pos = size_t(r.state.pos);
       if (pos < r.req.ids.size()) {
         logit_view_->Clear();
-        return YieldPrefill(pos);
+        return {pos, {}, restored};
       }
       if (logits.size() != size_t(vocab)) {
         throw std::runtime_error("inkling2 GPU prefill: unexpected last-row logits size");
@@ -300,7 +304,7 @@ class Inkling2GpuSession final : public inkling2::Inkling2Session {
       logit_view_->SetHost(std::move(logits));
       r.prefilled = true;
       SaveSnapshot(r);
-      return {pos, EmitSampled(r, logit_view_->host_logits.data(), vocab)};
+      return {pos, EmitSampled(r, logit_view_->host_logits.data(), vocab), restored};
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;

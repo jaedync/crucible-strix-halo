@@ -50,6 +50,24 @@ void RunSessionSuite(EngineBackend& eng, const fs::path& tmp, bool slot_checkpoi
   auto s = eng.CreateSession(sc);
   auto& sess = dynamic_cast<Glm5NextSessionBase&>(*s);
 
+  // A cached prompt can end off the pass grid. Preserve the original image forward widths on extension.
+  OpenRequest short_turn;
+  short_turn.tenant[0] = 0x33;
+  short_turn.ids = {5, 6, kImgTok, kImgTok, kImgTok, kImgTok, 7, 8, 9};
+  short_turn.max_tokens = 1;
+  short_turn.temperature = 0.8;  // Sampling publishes a host row, not a pointer to the device workspace.
+  RunGpuTurn(eng, sess, 15, short_turn, {imgA});
+  CHECK(eng.LogitRows() == 1);
+  auto extension = short_turn;
+  extension.ids.resize(32, 10);
+  CHECK(sess.OpenWithImages(16, extension, {imgA}).at(0).cached_tokens == 9);
+  std::optional<size_t> resumed;
+  for (const size_t end : {16, 24, 32}) {
+    const auto events = sess.PrefillChunk(16, extension.ids.size(), resumed);
+    CHECK(resumed == end && events.empty() == (end < extension.ids.size()));
+    CHECK(eng.LogitRows() == (end < extension.ids.size() ? 0 : 1));
+  }
+
   // 1. Follow-up turn reuse past image A (images_encoded == 0, 0-ULP under CRUCIBLE_EXACT=1).
   OpenRequest r1;
   r1.ids = {5, 6, kImgTok, kImgTok, kImgTok, kImgTok, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};  // len=16
@@ -113,6 +131,17 @@ void RunSessionSuite(EngineBackend& eng, const fs::path& tmp, bool slot_checkpoi
   rb1.max_tokens = 3;
   rb1.spec = 2;
   rb1.default_stop = false;
+  // Cancel halfway through the image, while the request still owns the second half of the embedding.
+  auto cancel = rb1;
+  cancel.cache_control = "bypass";
+  sess.OpenWithImages(14, cancel, {imgW});
+  std::optional<size_t> cursor;
+  for (size_t end = 8; end <= 128; end += 8) {
+    CHECK(sess.PrefillChunk(14, cancel.ids.size(), cursor).empty());
+    CHECK(cursor == end);
+  }
+  sess.Close(14);
+  CHECK(!sess.Poisoned());
   const auto b1 = RunGpuTurn(eng, sess, 9, rb1, {imgW});
   CHECK(b1.opened_cached == 0 && b1.images_encoded == 1);
   AssertGpuParity(b1, run_cold(rb1, {imgW}), "mid_img_turn1");
@@ -166,7 +195,10 @@ void RunServeTelemetrySmoke(const fs::path& ckpt_dir, const fs::path& tmp) {
   srv->Command(
       R"({"op":"open","request_id":1,"request":{"ids":[5,6,125,125,125,125,7,8,9,10,11,12,13,14,15,16],"max_tokens":1,"stop_ids":[],"images":)" +
       img_json(imgA) + "}}");
-  srv->Command(R"({"op":"prefill","request_id":1})");
+  for (const int pos : {8, 16}) {
+    srv->Command(R"({"op":"prefill","request_id":1})");
+    CHECK(lines.back().find(R"("cursor":)" + std::to_string(pos)) != std::string::npos);
+  }
 
   const size_t b2 = lines.size();
   srv->Command(
@@ -190,7 +222,10 @@ void RunServeTelemetrySmoke(const fs::path& ckpt_dir, const fs::path& tmp) {
   srv->Command(
       R"({"op":"open","request_id":3,"request":{"ids":[5,6,125,125,125,125,7,8,9,10,11,12,13,14,15,16,17,18,19,20],"max_tokens":1,"stop_ids":[],"images":)" +
       img_json(imgB) + "}}");
-  srv->Command(R"({"op":"prefill","request_id":3})");
+  for (const int pos : {8, 16, 20}) {
+    srv->Command(R"({"op":"prefill","request_id":3})");
+    CHECK(lines.back().find(R"("cursor":)" + std::to_string(pos)) != std::string::npos);
+  }
   bool saw_open_0 = false;
   for (size_t i = b3; i < lines.size(); ++i) {
     if (lines[i].find(R"("event":"opened")") != std::string::npos &&

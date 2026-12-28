@@ -207,7 +207,7 @@ std::string BuildGlm5NextSpillIdentity(const std::string& checkpoint_dir,
     const uint8_t sep = 0x1Fu;
     sha.Update(&sep, 1);
   };
-  feed("glm5next-spill-v1");
+  feed("glm5next-spill-v2");
   namespace fs = std::filesystem;
   const fs::path ckpt(checkpoint_dir);
   std::ifstream cfg_in(ckpt / "config.json", std::ios::binary);
@@ -972,7 +972,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const bool warm_req_mtp = r.warm_mtp;
     std::vector<float> logits;
     int greedy_tok = -1;
-    bool mutated = false;
+    bool mutated = r.State().pos > r.cached_tokens;
     try {
       const bool exact_mode = crucible::NumericsExact();
       std::vector<CacheFrontier> frontiers;
@@ -982,7 +982,11 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         frontiers = glm5next::Glm5NextCacheFrontiers(r.req.ids.size(), boundary, chunk,
                                                      size_t(r.req.shared_prefix_tokens), r.images, dw_.cfg.vision);
       }
-      const size_t yield_at = std::min(r.req.ids.size(), size_t(r.State().pos) + size_t(chunk));
+      // Before image yields, an off-grid restore finished the current grid cell, then ran full cells.
+      // Preserve those forward widths and the existing text-only schedule.
+      const size_t start = size_t(r.State().pos);
+      const size_t partial = r.images.empty() ? 0 : start % size_t(chunk);
+      const size_t yield_at = std::min(r.req.ids.size(), start + size_t(chunk) - partial);
       while (size_t(r.State().pos) < r.req.ids.size()) {
         const size_t off = size_t(r.State().pos);
         const auto pass = r.sampling_opts.Prefill(dw_.cfg.geom, off, r.req.ids.size(), size_t(chunk));
@@ -993,7 +997,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
                                           prefill_checkpoint_interval_, r.image_spans, exact_mode, r.req.cache_control)
             : r.req.ids.size();
         const auto step = glm5next::PlanGlm5NextPrefillStep(
-            off, r.req.ids.size(), pass.rows, yield_at, next_capture, !r.images.empty());
+            off, r.req.ids.size(), pass.rows, yield_at, next_capture);
         const size_t n = step.rows;
         std::vector<float> chunk_embeds;
         std::vector<int> chunk_slots;
@@ -1051,7 +1055,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           }
         }
         if (step.should_yield_after) {
-          if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
+          if (logit_view_) logit_view_->Clear();
           r.prefill_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
           return YieldPrefill(size_t(r.State().pos));
         }
