@@ -982,7 +982,11 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         frontiers = glm5next::Glm5NextCacheFrontiers(r.req.ids.size(), boundary, chunk,
                                                      size_t(r.req.shared_prefix_tokens), r.images, dw_.cfg.vision);
       }
-      const size_t yield_at = std::min(r.req.ids.size(), size_t(r.State().pos) + size_t(chunk));
+      // Before image yields, an off-grid restore finished the current grid cell, then ran full cells.
+      // Preserve those forward widths and the existing text-only schedule.
+      const size_t start = size_t(r.State().pos);
+      const size_t partial = r.images.empty() ? 0 : start % size_t(chunk);
+      const size_t yield_at = std::min(r.req.ids.size(), start + size_t(chunk) - partial);
       while (size_t(r.State().pos) < r.req.ids.size()) {
         const size_t off = size_t(r.State().pos);
         const auto pass = r.sampling_opts.Prefill(dw_.cfg.geom, off, r.req.ids.size(), size_t(chunk));
@@ -1051,7 +1055,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           }
         }
         if (step.should_yield_after) {
-          if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
+          if (logit_view_) logit_view_->Clear();
           r.prefill_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
           return YieldPrefill(size_t(r.State().pos));
         }

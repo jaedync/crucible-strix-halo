@@ -50,6 +50,24 @@ void RunSessionSuite(EngineBackend& eng, const fs::path& tmp, bool slot_checkpoi
   auto s = eng.CreateSession(sc);
   auto& sess = dynamic_cast<Glm5NextSessionBase&>(*s);
 
+  // A cached prompt can end off the pass grid. Preserve the original image forward widths on extension.
+  OpenRequest short_turn;
+  short_turn.tenant[0] = 0x33;
+  short_turn.ids = {5, 6, kImgTok, kImgTok, kImgTok, kImgTok, 7, 8, 9};
+  short_turn.max_tokens = 1;
+  short_turn.temperature = 0.8;  // Sampling publishes a host row, not a pointer to the device workspace.
+  RunGpuTurn(eng, sess, 15, short_turn, {imgA});
+  CHECK(eng.LogitRows() == 1);
+  auto extension = short_turn;
+  extension.ids.resize(32, 10);
+  CHECK(sess.OpenWithImages(16, extension, {imgA}).at(0).cached_tokens == 9);
+  std::optional<size_t> resumed;
+  for (const size_t end : {16, 24, 32}) {
+    const auto events = sess.PrefillChunk(16, extension.ids.size(), resumed);
+    CHECK(resumed == end && events.empty() == (end < extension.ids.size()));
+    CHECK(eng.LogitRows() == (end < extension.ids.size() ? 0 : 1));
+  }
+
   // 1. Follow-up turn reuse past image A (images_encoded == 0, 0-ULP under CRUCIBLE_EXACT=1).
   OpenRequest r1;
   r1.ids = {5, 6, kImgTok, kImgTok, kImgTok, kImgTok, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};  // len=16

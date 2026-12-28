@@ -28,7 +28,7 @@ struct Glm5NextPrefillStep {
 };
 
 // Plans one sub-pass inside Glm5NextGpuSession::Prefill while capping each call at `yield_at`
-// (start + pass_rows) so sub-chunk checkpoint intervals still yield cooperatively every <= pass_rows.
+// so sub-chunk checkpoint intervals still yield cooperatively every <= pass_rows.
 inline Glm5NextPrefillStep PlanGlm5NextPrefillStep(size_t off, size_t prompt_len, size_t pass_rows, size_t yield_at,
                                                    size_t next_capture) noexcept {
   size_t n = std::min(pass_rows, prompt_len > off ? prompt_len - off : 0u);
