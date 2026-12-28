@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the real Transformers 5.26.0 decoder on a miniature, local BF16 snapshot."""
+from dataclasses import replace
+import json
+import os
+
+import numpy as np
+import pytest
+
+from tools.kld_reference import qwen4, stream
+
+
+torch = pytest.importorskip('torch')
+safe = pytest.importorskip('safetensors.torch')
+m = pytest.importorskip('transformers.models.qwen4_moe.modeling_qwen4_moe')
+
+
+@pytest.fixture(scope='module', autouse=True)
+def single_thread():
+    previous = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
+@pytest.fixture
+def snapshot(tmp_path, monkeypatch, request):
+    depth, budget = getattr(request, 'param', (4, 16))
+    for name in tuple(os.environ):
+        if name.startswith('CRUCIBLE_'):
+            monkeypatch.delenv(name)
+    cfg = m.Qwen4MoeTextConfig(
+        vocab_size=32, hidden_size=16, num_hidden_layers=depth, hc_count=2, hc_lowrank=4,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, indexer_n_heads=4,
+        indexer_head_dim=8, indexer_budget=budget, indexer_compress_ratio=4,
+        linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=8, linear_value_head_dim=8,
+        num_experts=4, num_experts_per_tok=2, moe_intermediate_size=8, shared_expert_intermediate_size=8,
+        eos_token_id=31, ple_layer_ids=[2], heads_per_ngram=2, ngram_vocab_size_base=47, split_ngram_parts=2,
+        rope_parameters=dict(rope_type='default', rope_theta=10000., mrope_section=[2, 1, 1]))
+    cfg._attn_implementation = cfg._experts_implementation = 'eager'
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(17)
+        model = m.Qwen4MoeTextModel(cfg).eval().bfloat16()
+        # Only trained weights are BF16. The producer constructs the rotary frequencies in FP32.
+        model.rotary_emb = m.Qwen4MoeTextRotaryEmbedding(cfg).eval()
+        tensors = {'model.language_model.'+k: t for k, t in model.state_dict().items()}
+        tensors['lm_head.weight'] = torch.randn(32, 16).bfloat16()
+    name = 'model.language_model.layers.1.ple.ple_embedding.ngram_embedding.'
+    for i, shard in enumerate(tensors.pop(name+'weight').chunk(2)):
+        tensors[f'{name}shard_{i}.weight'] = shard.clone()
+    safe.save_file(tensors, tmp_path/'model.safetensors')
+    index = dict(weight_map=dict.fromkeys(tensors, 'model.safetensors'))
+    (tmp_path/'model.safetensors.index.json').write_text(json.dumps(index))
+    data = dict(model_type='qwen4_moe', text_config=cfg.to_dict())
+    (tmp_path/'config.json').write_text(json.dumps(data))
+    return model, qwen4.Shards(tmp_path)
+
+
+def project_rows(hidden, store):
+    head = store.get('lm_head.weight').float()
+    return torch.stack([head @ row.float() for row in hidden])
+
+
+def scores(gate, args, output):
+    return output[0].softmax(dim=-1, dtype=torch.float32)
+
+
+@pytest.mark.parametrize('index', [1, 3])
+def test_ple_and_indexed_layer_calls(snapshot, index):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store, route_scores=scores)
+    adapter.visits = (index,)
+    case = stream.Case('layer', tuple(range(13)), 12)
+    with torch.inference_mode():
+        ids = torch.tensor([case.ids[:-1]])
+        x = model.embed_tokens(ids)
+        kwargs = dict(config=model.config, inputs_embeds=x, cache=None, attention_mask=None)
+        pos = torch.arange(12).view(1, 1, -1).expand(3, 1, -1)
+        h = model.layers[index](x.repeat(1, 1, 2), position_embeddings=model.rotary_emb(x, pos),
+                                attention_mask=m.create_compression_mask(**kwargs), cache=None,
+                                conv_mask=m.create_recurrent_attention_mask(**kwargs), ple_input_ids=ids)
+        expected = project_rows(model.hyper_connection_mixer(h)[0, -1:], store)
+    actual = stream.capture(adapter, [case])
+    np.testing.assert_array_equal(actual.logits, expected.numpy())
+
+
+def test_local_snapshot_precision_pair_and_spill(snapshot, tmp_path):
+    _, store = snapshot
+    adapter = qwen4.Qwen4.from_snapshot(store.root, device='cpu')
+    first = stream.Case('first', tuple(range(20)), 12)
+    other = stream.Case('other', tuple(reversed(first.ids)), 12)
+    result = stream.precision_pair(adapter, [first, other], scratch=tmp_path, memory_bytes=1)
+    assert len(result.noise) == 16 and all(row.repeatable for row in result.noise)
+    assert any(row.max_error > 0 for row in result.noise)
+    alone = stream.capture(adapter, [other])
+    np.testing.assert_array_equal(result.native.logits[8:], alone.logits)
+    assert result.native.decisions[8:] == alone.decisions
+
+
+def test_default_ranking_uses_fp32_probabilities(snapshot):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store)
+    output = (torch.tensor([[1., 2., -3., 4.]], dtype=torch.bfloat16), None, None)
+    actual = adapter.route_scores(None, (), output)
+    torch.testing.assert_close(actual, scores(None, (), output), rtol=0, atol=0)
+
+
+def test_device_and_full_precision_head(snapshot):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store, device=torch.device('cpu'), head_tile=8)
+    with adapter.execution('native'):
+        x = torch.arange(256, dtype=torch.float32).reshape(8, 32) / 21
+        actual = adapter.project(x.numpy())
+        h = model.hyper_connection_mixer(x.bfloat16()).float()
+        expected = project_rows(h, store)
+        np.testing.assert_array_equal(actual, expected.numpy())
+        assert not np.array_equal(actual, expected.bfloat16().float().numpy())
+
+
+@pytest.mark.parametrize('snapshot', [(40, 2048)], indirect=True)
+def test_official_depth_and_budget_are_prefix_invariant(snapshot):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store)
+    case = stream.Case('4k-ties', tuple(i % 29 for i in range(4096+8)), 4096)
+    result = stream.capture(adapter, [case])
+    stream.verify_prefix(adapter, case, result, 0)
+
+
+@pytest.mark.parametrize('arm', ['native', 'fp32'])
+def test_one_causal_pass_and_eight_prefixes(snapshot, monkeypatch, arm):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store)
+    calls = []
+    original = m.Qwen4MoeTextDecoderLayer.forward
+
+    def record(self, hidden_states, **kwargs):
+        calls.append((hidden_states.shape[1], kwargs.get('cache', 'missing')))
+        return original(self, hidden_states, **kwargs)
+
+    monkeypatch.setattr(m.Qwen4MoeTextDecoderLayer, 'forward', record)
+    case = stream.Case('4k', tuple(i % 29 for i in range(4096+8)), 4096)
+    result = stream.capture(adapter, [case], arm=arm)
+    assert calls == [(4103, None)] * 4
+    assert len(result.keys) == 8 and all(len(d) == 4 for d in result.decisions)
+    for i, key in enumerate(result.keys):
+        if arm == 'native':
+            stream.verify_prefix(adapter, case, result, i)
+        else:
+            # The promoted control uses different GEMM shapes in upstream projections.
+            # Check its drift separately. Only the native comparison proves bitwise parity.
+            prefix = replace(case, ids=case.ids[:key.visible+1], prefix_len=key.visible)
+            one = stream.capture(adapter, [prefix], arm=arm)
+            assert result.keys[i] == one.keys[0] and result.routes[i] == one.routes[0]
+            np.testing.assert_allclose(result.logits[i], one.logits[0], rtol=0, atol=1e-6)
+    assert calls[4:] == [(4096+i, None) for i in range(8) for _ in range(4)]
+
+
+@pytest.mark.parametrize('arm,tied', [('native', False), ('fp32', False), ('native', True)])
+def test_blocked_indexer_matches_dense_at_partial_group(snapshot, monkeypatch, arm, tied):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store, route_scores=scores)
+    adapter.visits = (3,)
+    length = 1031
+    case = stream.Case('indexed', tuple(i % 29 for i in range(length+1)), length-7)
+    selected = []
+    select = m.select_compression_indices
+
+    def capture_indices(*args, **kwargs):
+        ids = select(*args, **kwargs)
+        selected.append(ids)
+        return ids
+
+    monkeypatch.setattr(m, 'select_compression_indices', capture_indices)
+    if arm == 'fp32':
+        model.float()
+    topk = m.select_topk_indices
+    if tied:
+        # Equal scores force a tie at the last available group. Use the upstream
+        # deterministic option for the dense oracle only, never for the adapter.
+        monkeypatch.setattr(m, 'select_topk_indices', lambda x, k: topk(x, k, deterministic=True))
+        with torch.no_grad():
+            model.layers[3].self_attn.indexer.index_qk_proj.weight.zero_()
+        read = store.get
+
+        def zero_projection(name, selection=None):
+            value = read(name, selection)
+            return torch.zeros_like(value) if name.endswith('index_qk_proj.weight') else value
+
+        monkeypatch.setattr(store, 'get', zero_projection)
+    with torch.inference_mode():
+        ids = torch.tensor([case.ids[:-1]])
+        x = model.embed_tokens(ids)
+        pos = torch.arange(length).view(1, 1, -1).expand(3, 1, -1)
+        counts = torch.arange(length+1)[None]
+        h = model.layers[3](x.repeat(1, 1, 2), position_embeddings=model.rotary_emb(x, pos),
+                            attention_mask=counts, cache=None, ple_input_ids=ids)
+        mixed = torch.cat([model.hyper_connection_mixer(row) for row in h[0, -8:].split(1)])
+        expected = project_rows(mixed, store)
+    monkeypatch.setattr(m, 'select_topk_indices', topk)
+    project = adapter.project
+    # Keep index selection exact. Eager FP32 reductions can vary with the query tile shape.
+    atol = 0 if arm == 'native' else 1e-6
+
+    def compare_inputs(x):
+        np.testing.assert_allclose(x, h[0, -8:].float().numpy(), rtol=0, atol=atol)
+        return project(x)
+
+    monkeypatch.setattr(adapter, 'project', compare_inputs)
+    queries, masks = [], []
+    matmul, mask = torch.matmul, m.build_attention_mask_from_topk
+
+    def record(x, y):
+        if x.ndim == 4 and x.shape[-2] == 4 and y.shape[-1] == (length+3)//4:
+            queries.append(x.shape[1])
+        return matmul(x, y)
+
+    def record_mask(config, topk_indices, query_states, kv_length):
+        masks.append(query_states.shape[-2])
+        return mask(config, topk_indices, query_states, kv_length)
+
+    monkeypatch.setattr(torch, 'matmul', record)
+    monkeypatch.setattr(m, 'build_attention_mask_from_topk', record_mask)
+    actual = stream.capture(adapter, [case], arm=arm)
+    assert queries == [1024, 7]
+    assert max(masks) <= 1024 and sum(masks) == length
+    assert torch.equal(selected[0], torch.cat(selected[1:], dim=1))
+    np.testing.assert_allclose(actual.logits, expected.numpy(), rtol=0, atol=atol)

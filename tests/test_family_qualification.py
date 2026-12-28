@@ -478,13 +478,84 @@ class FamilyQualification(unittest.TestCase):
         self.assertEqual(len(plan["families"]), 8)
         self.assertEqual(len(plan["families"]["hy4flash"]["batteries"]), 8)
 
+    def test_kld_plan_and_scope(self):
+        from tools.qualification.runtime import BATTERIES, DEFAULT_BATTERIES, KLD_GT
+        self.assertEqual(BATTERIES, (*DEFAULT_BATTERIES, KLD_GT))
+        self.assertEqual(len(DEFAULT_BATTERIES), 8)
+        self.assertEqual(KLD_GT, 'kld_reference')
+        self.assertEqual(len(self.suite.options(['--batteries', 'all']).batteries), 9)
+        with patch('subprocess.Popen', side_effect=AssertionError('offline only')):
+            with contextlib.redirect_stdout(io.StringIO()) as stream:
+                code = self.suite.main(['--family', 'all', '--mode', 'plan', '--batteries', KLD_GT])
+        self.assertEqual(code, 0)
+        families = json.loads(stream.getvalue())['families']
+        self.assertEqual(len(families), 8)
+        for row in families.values():
+            self.assertEqual(list(row['batteries']), [KLD_GT])
+            self.assertEqual(row['kld']['full']['rows'], 1024)
+            self.assertEqual(row['kld']['smoke_only']['context'], 18432)
+            self.assertEqual(row['servers'], [])
+        self.assertEqual(families['qwen4']['kld']['reference_bytes'], 1017188352)
+        self.assertEqual(families['qwen4']['kld']['tokenizer_file'], 'tiktoken.model')
+        self.assertEqual(families['nemochonk']['kld']['tokenizer_file'], 'tekken.json')
+        self.assertTrue({'reference.lock.json', 'behavior.jsonl', 'behavior.u32'} <=
+                        set(families['qwen4']['kld']['inputs']))
+        self.assertEqual(families['deepseekv41']['kld']['stage'], 'deferred')
+
+    def test_kld_resume_must_be_disjoint(self):
+        parent = self.root / 'private'
+        parent.mkdir(mode=0o700)
+        child = parent / 'nested'
+        child.mkdir(mode=0o700)
+        other = self.root / 'other'
+        other.mkdir(mode=0o700)
+        for resume, nested in ((parent, child), (child, parent), (parent, parent)):
+            for bundle, out in ((nested, other), (other, nested)):
+                with self.subTest(resume=resume, bundle=bundle, out=out), self.assertRaisesRegex(ValueError, 'separate'):
+                    self.suite.options(['--mode', 'quick', '--kld-reference-dir', str(bundle),
+                                        '--bin-dir', str(other), '--kld-resume-dir', str(resume), '--out-dir', str(out)])
+
+    def test_kld_options(self):
+        selected = ['--mode', 'quick', '--family', 'qwen4', '--batteries', 'kld_reference']
+        inputs = ['--kld-reference-dir', str(self.root), '--kld-driver-dir', str(self.root)]
+        for bad in (selected, [*selected, *inputs, '--kld-timeout', 'nan'],
+                    [*selected, *inputs, '--kld-timeout', '0'],
+                    [*selected, *inputs, '--kld-lock', str(self.root)],
+                    [*selected, *inputs, '--kld-resume-dir', str(self.root)],
+                    ['--mode', 'perf', '--batteries', 'all'], ['--mode', 'quick', '--batteries', 'all'],
+                    ['--mode', 'plan', '--batteries', 'cache_restart', '--kld-timeout', '8']):
+            with self.subTest(args=bad), self.assertRaises(ValueError):
+                self.suite.options(bad)
+        for mode in ('quick', 'full'):
+            opts = self.suite.options(['--mode', mode, *inputs])
+            self.assertEqual(len(opts.batteries), 9)
+            self.assertEqual(opts.kld_driver_dir, self.root.resolve())
+
+    def test_kld_uses_own_check_and_preserves_failures(self):
+        from tools.qualification import kld_gt, report
+        from tools.qualification.runtime import KLD_GT
+        args = self.suite.options(['--mode', 'quick', '--family', 'qwen4', '--batteries', KLD_GT,
+                                   '--kld-reference-dir', str(self.root), '--bin-dir', str(self.root)])
+        row = self.suite.template(args, 'qwen4', {})
+        run = self.suite.Run(args, 'qwen4', {'checkpoint': self.root}, self.root, row, lambda: None)
+        with patch.object(run, 'server', side_effect=AssertionError('unexpected server')):
+            self.suite.exercise(run)
+        self.assertEqual(run.results[KLD_GT]['verdict'], 'FAIL')
+        self.assertNotIn(str(self.root), str(run.results[KLD_GT]))
+        with run.test('later', KLD_GT):
+            run.metrics['kld.3p_ship.overall.mean_nats'] = .1
+        self.assertEqual(run.results[KLD_GT]['verdict'], 'FAIL')
+        self.assertEqual(report.performance(run.metrics), set())
+        self.assertNotIn('kld', row['config'])
+        self.assertEqual(kld_gt.plan('qwen4')['full']['context'], 67584)
+
     def test_healthy(self):
         build = self.root / "build"
         (build / "bin").mkdir(parents=True)
         for name in self.suite.MODELS:
             (build / f"libcrucible_{name}.so").touch()
         with patch("tools.kernel_regs.main", return_value=0) as spills:
-            row = self.exercise("all", "none", "--build-dir", build)
+            row = self.exercise(",".join(self.suite.DEFAULT_BATTERIES), "none", "--build-dir", build)
         self.assertEqual(row["verdict"], "PASS", row["batteries"])
         self.assertEqual([r["verdict"] for r in row["batteries"].values()], ["PASS"] * 8)
         self.assertEqual(len(spills.call_args.args[0]), 10)
@@ -726,7 +797,7 @@ class FamilyQualification(unittest.TestCase):
         manifest = self.root / "models.json"
         manifest.write_text(json.dumps({k: {"checkpoint": str(self.root)} for k in self.suite.MODELS}))
         args = self.suite.options(["--mode", "perf", "--manifest", str(manifest), "--bin-dir", str(self.root),
-                                   "--batteries", "all"])
+                                   "--batteries", ",".join(self.suite.DEFAULT_BATTERIES)])
         self.assertEqual(len(self.suite.packs(args)), 8)
         self.assertEqual(len(args.batteries), 8)
         row = self.exercise("cache_restart,warm_cancel_soak", mode="full")

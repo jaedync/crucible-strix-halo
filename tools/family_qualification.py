@@ -12,8 +12,9 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.qualification import checks, perf, protocol, report, synthetic, vision
-from tools.qualification.runtime import (BATTERIES, CACHE, CLIFF, EXACT, GUARD, NO_DISK_STATE, PERF, SOAK,
+from tools.qualification import checks, kld_gt, perf, protocol, report, synthetic, vision
+from tools.qualification.runtime import (BATTERIES, CACHE, CLIFF, DEFAULT_BATTERIES, EXACT, GUARD, KLD_GT,
+                                         NO_DISK_STATE, PERF, SOAK,
                                          SYNTH, TEXT_ONLY, VISION, Run, spec_limit)
 from tools.qualification.wire import WIRE_ERRORS, require
 from tools.release_perf_canary import MODELS, sanitize_text
@@ -45,6 +46,7 @@ def parser():
     group.add_argument("--baseline", type=Path)
     group.add_argument("--record-baseline", type=Path)
     p.add_argument("--max-regression-pct", type=float, default=3.0)
+    kld_gt.arguments(p)
     return p
 
 
@@ -52,7 +54,11 @@ def options(argv):
     args = parser().parse_args(argv)
     if args.batteries is None and args.mode == "perf":
         args.batteries = [CLIFF, VISION, PERF]
-    elif args.batteries in (None, "all"):
+    elif args.batteries is None:
+        args.batteries = list(DEFAULT_BATTERIES)
+        if args.kld_reference_dir and args.mode in ("quick", "full"):
+            args.batteries.append(KLD_GT)
+    elif args.batteries == "all":
         args.batteries = list(BATTERIES)
     else:
         args.batteries = args.batteries.split(",")
@@ -90,6 +96,7 @@ def options(argv):
     if not args.plugin_dir:
         args.plugin_dir = args.bin_dir if any(args.bin_dir.glob("libcrucible_*.so")) else args.bin_dir.parent / "lib"
     args.plugin_dir = args.plugin_dir.expanduser().resolve()
+    kld_gt.validate(args)
     return args
 
 
@@ -112,7 +119,8 @@ def packs(args):
         if args.mode != "plan" and args.batteries != [SYNTH]:
             require("checkpoint" in paths and all(p.is_dir() for p in paths.values()),
                     f"Supply a checkpoint for {name}. Use --manifest for all families")
-            require((args.plugin_dir / f"libcrucible_{name}.so").is_file(), f"Missing plugin for {name}")
+            if args.batteries != [KLD_GT]:
+                require((args.plugin_dir / f"libcrucible_{name}.so").is_file(), f"Missing plugin for {name}")
         result[name] = paths
     return result
 
@@ -123,9 +131,12 @@ def template(args, name, pack):
                   vision=name not in TEXT_ONLY, max_images=args.max_images, disk=name not in NO_DISK_STATE,
                   spec=spec_limit(name, pack.get("drafter")), concurrency=[1, 4, 8], trunk=bool(pack.get("trunk")),
                   turns=64 if args.mode == "full" else 32, deep_tokens=65536 if args.mode == "full" else 16384)
-    return dict(verdict=status, model=MODELS[name], servers=[], config=config, samples={}, metrics={},
-                changes_pct={}, usage={}, batteries={k: dict(verdict=status, checks=[], errors=[], notes=[])
-                                                     for k in args.batteries})
+    row = dict(verdict=status, model=MODELS[name], servers=[], config=config, samples={}, metrics={},
+               changes_pct={}, usage={}, batteries={k: dict(verdict=status, checks=[], errors=[], notes=[])
+                                                    for k in args.batteries})
+    if KLD_GT in args.batteries:
+        row["kld"] = kld_gt.plan(name)
+    return row
 
 
 def native(run, keys):
@@ -207,6 +218,8 @@ def exercise(run):
     if CACHE in run.results:
         with run.test("tenant isolation", CACHE):
             checks.tenant(run)
+    if KLD_GT in run.results:
+        kld_gt.exercise(run)
 
 
 def qualify(args, targets):
