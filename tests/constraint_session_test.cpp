@@ -596,9 +596,9 @@ void ServeLoop() {
   assert(refusal.rfind("constraint_limit:", 0) == 0 && refusal.find("kHelperDeadlineMs") != std::string::npos);
   assert(compile_ms >= kHelperDeadlineMs - 100);
   assert(worst_open < 100 && worst_step < 100 && steps > 500);
-  // The refusal is for that spec only: it stays refused at once; the plain request still steps.
+  // A new request retries the timed-out compile while the plain request still steps.
   t = Clock::now();
-  assert(!try_open(4, slow, refusal) && refusal.rfind("constraint_limit:", 0) == 0 && ms(t) < 100);
+  assert(!try_open(4, slow, refusal) && refusal.rfind("constraint_pending:", 0) == 0 && ms(t) < 100);
   assert(!session.Step({2}).empty());
   std::printf("PASS: a %.0f ms compile never blocks the serve loop: %d steps, worst open %.2f ms, worst step %.2f ms\n",
               compile_ms, steps, worst_open, worst_step);

@@ -71,7 +71,8 @@ struct CompileStatus {
 };
 class ConstraintService;
 std::shared_ptr<ConstraintService> StartConstraintService(std::function<std::shared_ptr<ConstraintVocab>()> load);
-// The compile state of `spec`; the first call queues its compile. A full queue refuses (constraint_busy).
+// The first call queues the compile. A full queue refuses (constraint_busy). A poll or open returns a
+// transient failure once, then the next compile retries. Invalid grammars stay refused until eviction.
 CompileStatus CompileConstraint(ConstraintService& service, const ConstraintSpec& spec);
 // The constraint of a compiled `spec`. Throws ConstraintError: constraint_pending when it is not compiled (the serve
 // loop never waits for a compile), or the refusal of its compile.

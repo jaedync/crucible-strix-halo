@@ -3,6 +3,7 @@
 // process; this test process stands for the engine.
 #include "../engine/runtime/constraint_vocab.h"
 #include <xgrammar/xgrammar.h>
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -13,8 +14,11 @@
 #include <picojson.h>
 #include <sstream>
 #include <random>
+#include <semaphore>
 #include <signal.h>
 #include <string>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -78,6 +82,21 @@ std::string RefusalText(ConstraintVocab& vocab, const ConstraintSpec& spec) {
   return "";
 }
 
+// Before the first helper starts, make the write to its image fail once.
+void RetryHelperImage(ConstraintVocab& vocab) {
+  rlimit saved{};
+  assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+  const auto handler = signal(SIGXFSZ, SIG_IGN);
+  assert(handler != SIG_ERR);
+  const rlimit limited{0, saved.rlim_max};
+  assert(setrlimit(RLIMIT_FSIZE, &limited) == 0);
+  const auto error = RefusalText(vocab, {"json_object", "", false});
+  assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+  assert(signal(SIGXFSZ, handler) != SIG_ERR);
+  assert(error == HelperMessage(HelperStatus::kHelper));
+  assert(RefusalText(vocab, {"json_object", "", false}).empty());
+}
+
 // A compile over kHelperDeadlineMs is a constraint_limit refusal that names the deadline, within the deadline and 1 s.
 // The slow spec takes over 300 s (grammar probe). "(a|b|c){1,5000}" was host-bound: 2.7 s on an idle machine, a pass.
 void Deadline(ConstraintVocab& vocab) {
@@ -102,16 +121,134 @@ std::vector<pid_t> Children() {
   std::fclose(file);
   return children;
 }
-void Restart(ConstraintVocab& vocab) {
-  Works(vocab);
+CompileStatus AwaitCompile(ConstraintService& service, const ConstraintSpec& spec) {
+  const auto deadline = Clock::now() + std::chrono::seconds(30);
+  for (;;) {
+    auto status = CompileConstraint(service, spec);
+    if (status.state != CompileState::kCompiling) return status;
+    assert(Clock::now() < deadline);
+    std::this_thread::yield();
+  }
+}
+
+void Restart(const std::shared_ptr<ConstraintVocab>& vocab) {
+  Works(*vocab);
   const auto children = Children();
-  assert(!children.empty());
-  for (const pid_t child : children) kill(child, SIGKILL);
-  // The dead helper costs at most one refused compile (kHelper); then a new one runs.
-  const std::string text = RefusalText(vocab, {"json_schema", R"({"type":"string","pattern":"b+"})", false});
-  assert(text.empty() || text == "constraint_compile: the grammar helper does not run");
-  Works(vocab);
-  std::puts("PASS: a helper that ends is started again at the next compile");
+  assert(children.size() == 1);
+  assert(kill(children.front(), SIGKILL) == 0);
+  // Leave the child for HelperClient::Stop to reap, but make the failed exchange deterministic.
+  siginfo_t info{};
+  assert(waitid(P_PID, children.front(), &info, WEXITED | WNOWAIT) == 0);
+  auto service = StartConstraintService([vocab] { return vocab; });
+  const ConstraintSpec spec{"json_schema", R"({"type":"string","pattern":"b+"})", false};
+  const auto failed = AwaitCompile(*service, spec);
+  assert(failed.state == CompileState::kRefused && failed.message == HelperMessage(HelperStatus::kHelper));
+  assert(CompileConstraint(*service, spec).state == CompileState::kCompiling);
+  assert(AwaitCompile(*service, spec).state == CompileState::kReady);
+  auto constraint = OpenCompiledConstraint(*service, spec);
+  for (const char ch : std::string("\"bb\"")) assert(constraint->Accept(Id(ch)));
+  assert(constraint->Accept(kStop) && constraint->Terminated());
+  std::puts("PASS: the same schema compiles after a helper failure");
+}
+
+void CheckInvalid(const ConstraintSpec& bad, HelperStatus reason) {
+  auto service = StartConstraintService([] { return MakeConstraintVocab(CharTokens(), kStop); });
+  const auto failed = AwaitCompile(*service, bad);
+  assert(failed.state == CompileState::kRefused && failed.message == HelperMessage(reason));
+  const auto again = CompileConstraint(*service, bad);
+  assert(again.state == CompileState::kRefused && again.message == failed.message);
+  try {
+    OpenCompiledConstraint(*service, bad);
+    assert(false);
+  } catch (const ConstraintError& error) {
+    assert(failed.message == error.what());
+  }
+}
+
+void RefusalCache() {
+  CheckInvalid({"json_schema", "{not json"}, HelperStatus::kSchema);
+  CheckInvalid({"json_schema", R"({"type":"string","format":1})"}, HelperStatus::kSchema);
+  CheckInvalid({"json_schema", R"({"type":"string","format":)" + std::string(310, '9') + "}"}, HelperStatus::kSchema);
+  CheckInvalid({"structural_tag", R"({"format":{"type":"grammar","syntax":"lark","grammar":"!"}})"}, HelperStatus::kTag);
+  std::puts("PASS: invalid grammars stay refused on compile and open");
+}
+
+void UnrelatedLoaderError() {
+  auto service = StartConstraintService([first = true]() mutable {
+    auto vocab = MakeConstraintVocab(CharTokens(), kStop);
+    if (first) {
+      first = false;
+      MakeConstraint(*vocab, {"json_schema", "{not json"});
+    }
+    return vocab;
+  });
+  const ConstraintSpec valid{"json_object", ""};
+  const auto failed = AwaitCompile(*service, valid);
+  assert(failed.state == CompileState::kRefused && failed.message == HelperMessage(HelperStatus::kHelper));
+  assert(AwaitCompile(*service, valid).state == CompileState::kReady);
+}
+
+void OutstandingFailures() {
+  // A full waiting queue and its continuations can complete before the first poll.
+  constexpr int requests = 64 + 64;
+  std::binary_semaphore started(0);
+  auto service = StartConstraintService([&started, attempts = 0]() mutable {
+    if (++attempts <= requests) {
+      started.release();
+      throw ConstraintError(HelperMessage(HelperStatus::kHelper));
+    }
+    return MakeConstraintVocab(CharTokens(), kStop);
+  });
+  std::vector<ConstraintSpec> specs;
+  for (int i = 0; i < requests; ++i) {
+    specs.push_back({"json_schema", "{\"const\":" + std::to_string(i) + "}"});
+    assert(CompileConstraint(*service, specs.back()).state == CompileState::kCompiling);
+    started.acquire();
+  }
+  // The next key must not displace a result that its caller has not received.
+  const ConstraintSpec extra{"json_object", ""};
+  const auto full = CompileConstraint(*service, extra);
+  assert(full.state == CompileState::kRefused && full.message == kBusyMessage);
+  std::shuffle(specs.begin(), specs.end(), std::mt19937(17));
+  for (const auto& spec : specs) {
+    const auto status = AwaitCompile(*service, spec);
+    assert(status.state == CompileState::kRefused && status.message == HelperMessage(HelperStatus::kHelper));
+    assert(AwaitCompile(*service, spec).state == CompileState::kReady);
+  }
+  assert(AwaitCompile(*service, extra).state == CompileState::kReady);
+  std::puts("PASS: each outstanding failure reaches one poll, then the same grammar compiles");
+}
+
+void RetryLoad() {
+  const ConstraintSpec warm{"json_schema", R"({"const":1})", false};
+  auto service = StartConstraintService([warm, attempt = 0]() mutable {
+    if (++attempt == 1) throw ConstraintError(kBusyMessage);
+    if (attempt == 2) throw std::runtime_error("temporary failure");
+    if (attempt == 3) throw ConstraintError(HelperMessage(HelperStatus::kHelper));
+    auto vocab = MakeConstraintVocab(CharTokens(), kStop);
+    MakeConstraint(*vocab, warm);
+    return vocab;
+  });
+  const ConstraintSpec busy{"json_object", "", false};
+  const ConstraintSpec runtime{"json_schema", R"({"type":"number"})", false};
+  assert(CompileConstraint(*service, busy).state == CompileState::kCompiling);
+  assert(CompileConstraint(*service, runtime).state == CompileState::kCompiling);
+  assert(CompileConstraint(*service, warm).state == CompileState::kCompiling);
+  // The worker runs in FIFO order. The successful load supplies one of the earlier grammars.
+  assert(AwaitCompile(*service, {"json_schema", R"({"type":"boolean"})", false}).state == CompileState::kReady);
+  assert(CompileConstraint(*service, warm).state == CompileState::kReady);
+  assert(OpenCompiledConstraint(*service, warm)->Accept(Id('1')));
+  const auto status = CompileConstraint(*service, runtime);
+  assert(status.state == CompileState::kRefused && status.message == HelperMessage(HelperStatus::kHelper));
+  try {
+    OpenCompiledConstraint(*service, busy);
+    assert(false);
+  } catch (const ConstraintError& error) {
+    assert(std::string(error.what()) == kBusyMessage);
+  }
+  assert(AwaitCompile(*service, busy).state == CompileState::kReady);
+  assert(AwaitCompile(*service, runtime).state == CompileState::kReady);
+  std::puts("PASS: busy and runtime errors affect one compile each");
 }
 
 // The masks of a grammar that the helper compiled and this process loaded equal the masks of the same grammar
@@ -245,16 +382,14 @@ void Service() {
   assert(status.state == CompileState::kRefused && status.message.rfind("constraint_limit:", 0) == 0);
   assert(ms >= kHelperDeadlineMs - 50 && ms < kHelperDeadlineMs + 1500);
   assert(worst_poll < 5 && worst_step < 100 && passes > 100);
-  // The refused spec stays refused at once, also at open; the other spec still opens.
-  start = Clock::now();
-  assert(CompileConstraint(*service, slow).state == CompileState::kRefused && MsSince(start) < 5);
-  bool refused = false;
+  // A timeout ends this attempt. The next request can queue the same grammar again.
+  assert(CompileConstraint(*service, slow).state == CompileState::kCompiling);
   try {
     OpenCompiledConstraint(*service, slow);
+    assert(false);
   } catch (const ConstraintError& error) {
-    refused = std::string(error.what()).rfind("constraint_limit:", 0) == 0;
+    assert(std::string(error.what()) == kPendingMessage);
   }
-  assert(refused);
   OpenCompiledConstraint(*service, fast);
   std::printf("PASS: a %.0f ms compile runs off the caller: %d passes, worst poll %.2f ms, worst pass %.2f ms\n", ms,
               passes, worst_poll, worst_step);
@@ -291,11 +426,20 @@ void ImplicitHalf() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  {
+    // The replacement helper exits with the service worker. Give later tests their own helper.
+    auto vocab = MakeConstraintVocab(CharTokens(), kStop);
+    RetryHelperImage(*vocab);
+    Restart(vocab);
+  }
   auto vocab = MakeConstraintVocab(CharTokens(), kStop);
   Works(*vocab);
   Nested40000(*vocab);
   RoundTrip(*vocab);
-  Restart(*vocab);
+  RefusalCache();
+  UnrelatedLoaderError();
+  OutstandingFailures();
+  RetryLoad();
   // The slow cases take one deadline each; CONSTRAINT_GUARD_FAST=1 skips them in an edit loop.
   if (!std::getenv("CONSTRAINT_GUARD_FAST")) {
     Deadline(*vocab);

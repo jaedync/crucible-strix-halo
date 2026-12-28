@@ -223,6 +223,7 @@ impl<'a> BmpFile<'a> {
 fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8> {
     let mut data: Vec<u8> = vec![];
     let mut x: usize = 0;
+    // Im::new has already checked the pixel count. The raw decoder reads exactly these rows.
     let dest_length = xsize * ysize;
     while data.len() < dest_length {
         let pixels = fd.read(1);
@@ -231,11 +232,9 @@ fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8
             break;
         }
         let byte = value[0];
-        let mut num_pixels = usize::from(pixels[0]);
-        if num_pixels != 0 {
-            if x + num_pixels > xsize {
-                num_pixels = xsize.saturating_sub(x);
-            }
+        let remaining = dest_length - data.len();
+        if pixels[0] != 0 {
+            let num_pixels = usize::from(pixels[0]).min(xsize.saturating_sub(x)).min(remaining);
             if rle4 {
                 for index in 0..num_pixels {
                     data.push(if index % 2 == 0 { byte >> 4 } else { byte & 0x0F });
@@ -257,27 +256,25 @@ fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8
                 break;
             }
             let (right, up) = (usize::from(moved[0]), usize::from(moved[1]));
-            data.extend(std::iter::repeat_n(0u8, right + up * xsize));
+            let fill = right.saturating_add(up.saturating_mul(xsize)).min(remaining);
+            data.resize(data.len() + fill, 0);
             x = data.len() % xsize;
         } else {
             let (byte_count, bytes_read) = if rle4 {
                 let count = usize::from(byte) / 2;
                 let read = fd.read(count);
-                for b in read {
-                    data.push(b >> 4);
-                    data.push(b & 0x0F);
-                }
+                data.extend(read.iter().flat_map(|&b| [b >> 4, b & 0x0F]).take(remaining));
                 (count, read.len())
             } else {
                 let count = usize::from(byte);
                 let read = fd.read(count);
-                data.extend_from_slice(read);
+                data.extend_from_slice(&read[..read.len().min(remaining)]);
                 (count, read.len())
             };
             if bytes_read < byte_count {
                 break;
             }
-            x += usize::from(byte);
+            x = x.saturating_add(usize::from(byte));
             if !fd.tell().is_multiple_of(2) {
                 fd.seek(fd.tell() + 1);
             }
@@ -348,6 +345,87 @@ impl Decoder for RawDecoder {
                 return (-1, 0);
             }
             self.skipping = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn rle_bmp(width: u32, height: u32, compression: u32, colors: u32, pixels: &[u8]) -> Vec<u8> {
+        let offset = 54 + colors * 4;
+        let size = offset + pixels.len() as u32;
+        let mut bmp = vec![0; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&size.to_le_bytes());
+        bmp[10..14].copy_from_slice(&offset.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&width.to_le_bytes());
+        bmp[22..26].copy_from_slice(&height.to_le_bytes());
+        bmp[26] = 1;
+        bmp[28] = if compression == RLE4 { 4 } else { 8 };
+        bmp[30..34].copy_from_slice(&compression.to_le_bytes());
+        bmp[34..38].copy_from_slice(&(pixels.len() as u32).to_le_bytes());
+        bmp[46..50].copy_from_slice(&colors.to_le_bytes());
+        for gray in 0..colors as u8 {
+            bmp.extend_from_slice(&[gray, gray, gray, 0]);
+        }
+        bmp.extend_from_slice(pixels);
+        bmp
+    }
+
+    #[test]
+    fn rle_delta_stops_at_the_last_pixel() {
+        let width = 12_845_056;
+        let delta = [0, 2, 255, 255];
+        let bmp = rle_bmp(width, 1, RLE8, 1, &delta);
+        assert_eq!(bmp.len(), 62);
+        let file = super::super::open(&bmp, u64::from(width) / 2).expect("BMP header");
+        // Check the same command on a small row before exercising the full image size.
+        assert_eq!(rle_decode(&mut Reader::new(&delta), false, 8, 1).len(), 8);
+        let image = file.load().expect("RLE8").im;
+        assert_eq!(image.data.len(), width as usize);
+        assert!(image.data.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn valid_rle_deltas_preserve_rows_and_nibble_order() {
+        for (compression, first, last, expected) in [
+            (RLE8, 1, 3, [0, 0, 0, 3, 3, 3, 1, 1, 0, 0, 0, 0]),
+            (RLE4, 0x12, 0x34, [0, 0, 0, 3, 4, 3, 1, 2, 0, 0, 0, 0]),
+        ] {
+            let pixels = [2, first, 0, 2, 1, 1, 3, last, 0, 1];
+            let bmp = rle_bmp(6, 2, compression, 16, &pixels);
+            let image = BmpFile::open(&bmp).expect("BMP").load().expect("RLE");
+            assert_eq!(image.im.data, expected);
+        }
+    }
+
+    #[test]
+    fn rle_literals_keep_only_the_remaining_pixels() {
+        for (rle4, literal) in [(false, &[0, 4, 1, 2, 3, 4][..]), (true, &[0, 4, 0x12, 0x34][..])] {
+            assert_eq!(rle_decode(&mut Reader::new(literal), rle4, 3, 1), [1, 2, 3]);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn rle_commands_stay_in_the_image(
+            width in 1usize..32, height in 1usize..8,
+            commands in prop::collection::vec((0u8..4, any::<u8>(), any::<u8>(), any::<u8>()), 1..32),
+        ) {
+            let pixels: Vec<_> = commands.into_iter().flat_map(|(kind, n, a, b)| match kind {
+                0 => [0, 2, a, b],
+                1 => [0, 4, a, b],
+                2 => [0, 0, n, b],
+                _ => [n, a, n, b],
+            }).collect();
+            for rle4 in [false, true] {
+                let data = rle_decode(&mut Reader::new(&pixels), rle4, width, height);
+                prop_assert!(data.len() <= width * height);
+            }
         }
     }
 }
