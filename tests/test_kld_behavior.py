@@ -163,7 +163,7 @@ def test_fixture_indices_do_not_alias_other_tasks():
 def test_bad_encoding_cannot_silently_move_a_needle():
     for ids in ([], [-1], [True], [2**32], [0] * 4000, [0] * 65537):
         with pytest.raises(ValueError):
-            behavior.recall_ids(0, lambda text: ids)
+            behavior.recall_ids(0, lambda text, block=ids: block)
 
 
 def test_one_changed_digit_rejects_the_entire_suite(monkeypatch):

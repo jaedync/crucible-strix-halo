@@ -159,7 +159,7 @@ def test_not_repeatable_or_unusable_output_fails_closed():
         stream.precision_pair(Drift(), [freeze.control_case()])
     for bad in (np.nan, np.inf, -np.inf):
         model = freeze.TinyModel()
-        model.project = lambda x: np.full((len(x), model.vocab_size), bad, dtype=np.float32)
+        model.project = lambda x, value=bad, v=model.vocab_size: np.full((len(x), v), value, dtype=np.float32)
         with pytest.raises(ValueError, match="finite"):
             stream.capture(model, [freeze.control_case()])
     model = freeze.TinyModel()
@@ -207,7 +207,7 @@ def test_faults_have_real_effects_and_resigned_numerical_rows():
 def test_missed_or_wrong_stage_fails(monkeypatch, fault):
     control = freeze._control
     for replacement in (None, "byte" if fault != "byte" else "scale"):
-        monkeypatch.setattr(freeze, "_control", lambda name=None: control(replacement if name == fault else name))
+        monkeypatch.setattr(freeze, "_control", lambda name=None, alt=replacement: control(alt if name == fault else name))
         with pytest.raises(ValueError, match=fault):
             freeze.verify_faults()
 

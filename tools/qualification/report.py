@@ -62,6 +62,15 @@ def markdown(report):
                   "| Battery | Result | Checks |", "| --- | --- | ---: |"]
         for name, result in row["batteries"].items():
             lines.append(f"| {name} | {result['verdict']} | {len(result['checks'])} |")
+        if "kld" in row:
+            kld = row["kld"]
+            lines += ["", "| Independent KLD | Rows | Context |", "| --- | ---: | ---: |"]
+            for scope in ("smoke_only", "full"):
+                if scope in kld:
+                    item = kld[scope]
+                    lines.append(f"| {scope} | {item['rows']} | {item['context']} |")
+            if "scope" in kld:
+                lines.append(f"| {kld['scope']} | {kld['rows']} | {kld['context']} |")
         if row.get("active_check"):
             lines.extend(["", f"Active check: {row['active_check']}"])
         for name, result in row["batteries"].items():
