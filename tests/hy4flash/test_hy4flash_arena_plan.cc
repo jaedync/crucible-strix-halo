@@ -98,6 +98,14 @@ int main() {
   assert(!Plan({"--ctx", "64", "--kv-min-segments", "3"}).fits());
   assert(!Plan({"--ctx", "1048576", "--kv-pages-per-segment", "1"}).fits());
   assert(!Plan({"--conversation-cache-mib", "65536"}).fits());
+  // Four stored turn checkpoints and the one in capture. A larger cache budget replaces the four, not the one.
+  const auto uma = [](const char* mib, const char* window) {
+    const auto plan = Plan({"--host-reserve-mib", "1024", "--conversation-cache-mib", mib, "--mtp-window", window});
+    const auto fixed = plan.resident_bytes + plan.workspace.total_bytes + plan.screen_bytes + plan.staging_bytes + plan.cache_bytes;
+    return plan.uma_bytes - fixed - (1ull << 30);
+  };
+  assert(uma("0", "4096") == 5 * 17766424 && uma("0", "0") == 5 * 17713176);
+  assert(uma("67", "4096") == 5 * 17766424 && uma("1024", "4096") == (1ull << 30) + 17766424);
   setenv("CRUCIBLE_EXACT", "1", 1);
   const auto exact = Plan({"--kv-tier", "fp8", "--streams", "2", "--short-streams", "1", "--short-ctx", "32"});
   assert(exact.fits() && !exact.screen_bytes && exact.geometry.tier == h::Hy4KvTier::kBf16);

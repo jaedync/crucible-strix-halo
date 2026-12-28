@@ -805,7 +805,7 @@ Measured on `512`-token prompts across `5` interleaved pairs (`63` decode tokens
 | Pack | KL vs Native (`256` rows) | Top-1 agreement | `512`-tok prefill | `spec=0` (AR) | `spec=3` | `spec=7` | `spec=7` PPT (W) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **SAGE EXL3 (`4.09 bpw`)** | `0.01192 nats` | `96.09%` | `418.0 tok/s` | `37.8 tok/s` | `69.8 tok/s` | `92.9 tok/s` | `129.2 W` |
-| **Turbo EXL3 (`sc_5.10 bpw`)** | `0.00707 nats` | `95.70%` | `413.0 tok/s` | `32.3 tok/s` | `63.5 tok/s` | `84.1 tok/s` | `127.9 W` |
+| **turboderp EXL3 (`sc_5.10 bpw`)** | `0.00707 nats` | `95.70%` | `413.0 tok/s` | `32.3 tok/s` | `63.5 tok/s` | `84.1 tok/s` | `127.9 W` |
 | **Hybrid (Native exp + SAGE K6)** | `0.00627 nats` | `97.27%` | `156.1 tok/s` | `30.1 tok/s` | `44.7 tok/s` | `53.7 tok/s` | `131.5 W` |
 | **Native (`NVFP4/MXFP8` ref)** | `0.00000 nats` | `100.00%` | `145.2 tok/s` | `22.9 tok/s` | `37.1 tok/s` | `44.8 tok/s` | `128.0 W` |
 

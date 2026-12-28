@@ -5,11 +5,12 @@
 #include <array>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 // Like tests/formal/state-spill/syscall_gate.h:105-108. Only the controller thread sees the model clock.
-// kv_segment_controller.h:524-525 and qwen4_kv_pool.h:935-936 read CLOCK_MONOTONIC on Linux.
+// kv_segment_controller.h:528-530 and qwen4_kv_pool.h:935-937 read CLOCK_MONOTONIC on Linux.
 static thread_local time_t seconds = 0;
 extern "C" int clock_gettime(clockid_t id, timespec* ts) noexcept {
   if (id != CLOCK_MONOTONIC || seconds == 0) return int(::syscall(SYS_clock_gettime, id, ts));
@@ -23,7 +24,8 @@ using namespace crucible::nemochonk;
 namespace fs = std::filesystem;
 constexpr int kSlots = 3;
 constexpr int kPage = 1024, kReserve = 4096;
-constexpr int kCold = -1, kExpired = -2, kSpill = -3;
+constexpr int kCheckpoint = 64;
+constexpr int kCold = -1, kExpired = -2, kSpill = -3, kLost = -4, kLapsed = -5, kStranded = -6;
 constexpr int kIdle = 3, kAge = 2, kCooldown = 10;
 std::string where;
 struct Mismatch : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -36,12 +38,13 @@ void Eq(const char* field, T expected, U actual) {
   throw Mismatch(out.str());
 }
 
-// host_checkpoint_store.h:45-53. No off-grid payload occurs in a one-block request.
+// host_checkpoint_store.h:45-53. Only a guard stores an off-grid payload.
 struct OffGrid {
   std::optional<PageKey> last_full_key;
   size_t charge = 0;
   CheckpointRecord record;
-  size_t TokenCount() const { return 0; }
+  size_t tokens = 0;
+  size_t TokenCount() const { return tokens; }
   std::span<const int32_t> Suffix() const { return {}; }
 };
 
@@ -104,6 +107,7 @@ Config Options(uint32_t floor, const fs::path& disk) {
   if constexpr (std::is_same_v<Config, QsaKvPoolOptions>) {
     c.max_slots = kSlots;
     c.page_budget_bytes = kPage;
+    c.recurrent_checkpoint_bytes = kCheckpoint;
   } else {
     c.initial_segments = floor;
     c.max_active_sequences = kSlots;
@@ -111,14 +115,19 @@ Config Options(uint32_t floor, const fs::path& disk) {
   return c;
 }
 
+bool Stored(const Shared& c, uint64_t cid) { return c.Checkpoints().FindGrid(cid) != nullptr; }
+bool Stored(const QsaUnifiedKvController& c, uint64_t cid) { return c.ckpt_store_.contains(cid); }
+size_t StoredCount(const Shared& c) { return c.Checkpoints().GridCount(); }
+size_t StoredCount(const QsaUnifiedKvController& c) { return c.ckpt_store_.size(); }
+
 struct Pair {
-  MockQsaKvSlab a{kPage, 0, kSlots}, b{kPage, 0, kSlots};
+  MockQsaKvSlab a{kPage, kCheckpoint, kSlots}, b{kPage, kCheckpoint, kSlots};
   Shared shared;
   QsaUnifiedKvController qsa;
-  int ticket = -1;
+  std::set<int> tickets;
 
   explicit Pair(uint32_t floor = 1, const fs::path& disk = {})
-      : shared(Storage{a}, Options<KvSegmentControllerConfig>(floor, disk), 0, 0),
+      : shared(Storage{a}, Options<KvSegmentControllerConfig>(floor, disk), kCheckpoint, 0),
         qsa(b, Options<QsaKvPoolOptions>(floor, disk)) {
     a.ConfigureDynamic(1, floor, kSlots, kSlots);
     forBoth([](auto& c) {
@@ -143,11 +152,18 @@ struct Pair {
       qsa.CanonicalizeCompleted(slot, tokens.size());
       a.StampPage(slot, uint8_t(id));
       b.StampPage(slot, uint8_t(id));
+      // Like qwen4_kv_pool.h:556-575. Each page holds the only stored checkpoint of its conversation.
+      auto& store = shared.Checkpoints();
+      const auto cid = store.NextGridId();
+      Eq("attach", true, shared.Pool().AttachGdpCheckpoint(id, 0, cid, kCheckpoint));
+      Eq("store", true, store.StoreGrid(cid, std::vector<uint8_t>(kCheckpoint), shared.Pool().SequenceBlockNode(id, 0),
+                                        tokens.size()));
+      qsa.SaveRecurrentCheckpointAt(slot, tokens.size());
     }
   }
 
   void Close(int pid, bool cache) {
-    // paged_kv_coordinator.h:282-287 with no checkpoints or queued admissions.
+    // paged_kv_coordinator.h:282-288 with no queued admissions.
     forBoth([](auto& c) { Probe(c, "quiet"); });
     int id = 1;
     for (; id <= kSlots; ++id) {
@@ -155,6 +171,7 @@ struct Pair {
       if (!pages.empty() && pages.front() == pid) break;
     }
     Eq("close", true, shared.Pool().ReleaseSequence(id, cache));
+    shared.Checkpoints().ReclaimEvicted(shared.Pool());
     a.BindSlotPages(id - 1, {}, false);
     shared.SpillAfterRelease(true);
     shared.MaybeContractSegments();
@@ -165,21 +182,38 @@ struct Pair {
     forBoth([&](auto& c) { Probe(c, kind); c.TickMaintenance(); });
   }
 
+  // The host drops the payload. The page keeps the checkpoint ID (qwen4_kv_pool.h:978-982).
+  void Lose(int pid) {
+    forBoth([&](auto& c) {
+      auto& pool = c.Pool();
+      const auto meta = pool.GetNodeGdpCheckpoint(pool.pages_.at(pid).tree_node);
+      Eq("stored checkpoint", true, meta && Stored(c, meta->checkpoint_id));
+      if constexpr (std::is_same_v<std::decay_t<decltype(c)>, Shared>) c.Checkpoints().EraseGrid(meta->checkpoint_id);
+      else c.RemoveCheckpoint(meta->checkpoint_id);
+    });
+  }
+
   void Spill() {
     // Hold the real page ticket instead of starting a disk worker (kv_spill_policy.h:112-124).
-    Eq("one ticket", -1, ticket);
+    std::vector<int> pages;
     forBoth([&](auto& c) {
       const auto result = c.Pool().EvictOneColdLeaf(c.NowClock(), true);
       auto writes = c.Pool().DrainEnqueuedSpills();
       Eq("enqueued spills", size_t(1), writes.size());
       Eq("ticket address", result.page_id, writes.front().page_id);
-      if (ticket >= 0) Eq("same ticket", ticket, result.page_id);
-      ticket = result.page_id;
+      pages.push_back(result.page_id);
     });
+    shared.Checkpoints().ReclaimEvicted(shared.Pool());
+    qsa.ReclaimEvictedCheckpoints();
+    Eq("same ticket", pages[0], pages[1]);
+    Eq("new ticket", true, tickets.insert(pages[0]).second);
   }
-
   void Complete(bool ok) {
-    Eq("live ticket", true, ticket >= 0);
+    Eq("one ticket", size_t(1), tickets.size());
+    Complete(*tickets.begin(), ok);
+  }
+  void Complete(int ticket, bool ok) {
+    Eq("live ticket", size_t(1), tickets.erase(ticket));
     const auto count = [ok](const KvPagePool& p) {
       return ok ? p.Stats().spills_completed : p.Stats().spills_failed;
     };
@@ -192,15 +226,16 @@ struct Pair {
       c.DrainSpillCompletions();
       Eq("spill outcome", before + 1, count(c.Pool()));
     });
-    ticket = -1;
   }
 };
 
+struct Leaf { int pid = 0, id = 0, age = 0; };
 struct State {
   std::vector<int> pages;
+  std::vector<Leaf> leaves;  // oldest use first
   std::string pending;
   bool arm = false, scanned = false;
-  int psi = 0, idle = 0, cold = 0;
+  int psi = 0, idle = 0;
 };
 
 State ReadState(std::istream& in) {
@@ -209,23 +244,33 @@ State ReadState(std::istream& in) {
   if (!(in >> count) || count < 1 || count > kSlots) throw std::invalid_argument("segment count");
   s.pages.resize(count);
   for (int& page : s.pages) in >> page;
+  if (!(in >> count) || count < 0 || count > kSlots) throw std::invalid_argument("leaf count");
+  s.leaves.resize(count);
+  for (Leaf& leaf : s.leaves) in >> leaf.pid >> leaf.id >> leaf.age;
   std::string extra;
-  if (!(in >> s.pending >> s.arm >> s.psi >> s.idle >> s.scanned >> s.cold) || (in >> extra))
+  if (!(in >> s.pending >> s.arm >> s.psi >> s.idle >> s.scanned) || (in >> extra))
     throw std::invalid_argument("state fields");
   return s;
+}
+
+void CheckBytes(MockQsaKvSlab& device, int id, int pid) {
+  const auto& data = device.ReadPage(pid);
+  for (size_t i = 0; i < data.size(); ++i)
+    Eq("relocated byte", int((id + i * 13) & 255), int(data[i]));
 }
 
 void CheckRows(MockQsaKvSlab& device, int id, int pid) {
   const auto& bound = device.BoundPages(id - 1);
   Eq("bound slot", true, !bound.empty());
   Eq("device page", pid, bound.front());
-  const auto& data = device.ReadPage(pid);
-  for (size_t i = 0; i < data.size(); ++i)
-    Eq("relocated byte", int((id + i * 13) & 255), int(data[i]));
+  CheckBytes(device, id, pid);
 }
 
-int CheckPages(KvPagePool& pool, MockQsaKvSlab& device, const State& s, double now) {
-  int age = -1;
+template<class Controller>
+void CheckPages(Controller& c, MockQsaKvSlab& device, const State& s, double now) {
+  auto& pool = c.Pool();
+  size_t stored = 0;
+  uint32_t expired = 0;
   for (int pid = 0; pid < int(s.pages.size()); ++pid) {
     const int owner = s.pages[pid];
     const auto want = owner > 0 ? PageState::Active : owner == 0 ? PageState::Free :
@@ -238,13 +283,34 @@ int CheckPages(KvPagePool& pool, MockQsaKvSlab& device, const State& s, double n
       Eq("host page", pid, span.front());
       CheckRows(device, owner, pid);
     }
-    if (owner == kCold || owner == kExpired) {
-      const auto& page = pool.pages_.at(pid);
-      Eq("expired", owner == kExpired, page.expired);
-      if (page.cold_since_s >= 0) age = std::min(kAge, int(now - page.cold_since_s));
-    }
+    if (owner == 0 || owner == kSpill) continue;
+    const auto& page = pool.pages_.at(pid);
+    const auto& node = pool.nodes_.at(page.tree_node);
+    const bool has = node.gdp_checkpoint && Stored(c, node.gdp_checkpoint->checkpoint_id);
+    stored += has;
+    expired += page.expired;
+    Eq("tree page", pid, node.page_id);
+    Eq("expired", owner == kExpired || owner == kLapsed || owner == kStranded, page.expired);
+    Eq("payload in the store", owner > 0 || owner == kCold || owner == kExpired, has);
+    if (owner < 0) Eq("oldest use", owner == kStranded, node.last_use == 0);
   }
-  return age;
+  Eq("expired pages", expired, pool.ExpiredColdPages());
+  Eq("stored checkpoints", stored, StoredCount(c));
+
+  // kv_page_pool.h:1112-1126. The list holds the cold leaves in the order in which the pool gives them up.
+  Eq("protected leaves", size_t(0), pool.ProtectedLeafCount());
+  Eq("cold leaves", s.leaves.size(), pool.ProbationLeafCount());
+  auto at = pool.probation_leaves_.begin();
+  for (const Leaf& leaf : s.leaves) {
+    const auto& node = pool.nodes_.at(*at++);
+    Eq("eviction order", leaf.pid, node.page_id);
+    Eq("cold conversation", 100 * leaf.id, node.tokens.front());
+    CheckBytes(device, leaf.id, leaf.pid);
+    const auto& page = pool.pages_.at(leaf.pid);
+    const int age = page.cold_since_s < 0 ? -1 : std::min(kAge, int(now - page.cold_since_s));
+    if (s.pages[leaf.pid] == kStranded) Eq("scanned", true, age >= 0);
+    else Eq("cold age", leaf.age, age);
+  }
 }
 
 template<class Controller>
@@ -266,7 +332,8 @@ void Compare(Controller& c, MockQsaKvSlab& device, const State& s) {
   Eq("PSI age", double(s.psi), std::min(double(kCooldown), now - c.last_psi_shrink_s_));
   Eq("idle age", double(s.idle), std::min(double(kIdle), now - c.last_high_usage_s_));
   Eq("scan", s.scanned, now == pool.last_expire_scan_s_);
-  Eq("cold age", s.cold, CheckPages(pool, device, s, now));
+  Eq("checkpoint scan", s.scanned, now == pool.last_stranded_scan_s_);
+  CheckPages(c, device, s, now);
   for (int id = 1; id <= kSlots; ++id) {
     const bool active = std::find(s.pages.begin(), s.pages.end(), id) != s.pages.end();
     Eq("sequence", active, pool.HasSequence(id));
@@ -275,7 +342,7 @@ void Compare(Controller& c, MockQsaKvSlab& device, const State& s) {
   pool.CheckInvariants();
 }
 
-// kv_pool_release.h:21-36. Compare the whole reply, including the clamp and cold evictions.
+// kv_pool_release.h:21-37. Compare the whole reply, including the clamp and cold evictions.
 std::string Reply(uint32_t target, uint32_t floor, uint32_t before, uint32_t left, uint32_t evicted) {
   std::ostringstream s;
   s << R"({"object":"crucible.kv_pool.release","schema_version":1,"supported":true,"target_segments":)"
@@ -301,8 +368,12 @@ void Apply(Pair& rig, const std::string& action, std::istringstream& input) {
   } else if (action == "spill") {
     rig.Spill();
   } else if (action == "complete") {
+    bool ok = false;
+    input >> arg >> ok;
+    rig.Complete(arg, ok);
+  } else if (action == "loseCheckpoint") {
     input >> arg;
-    rig.Complete(arg != 0);
+    rig.Lose(arg);
   } else if (action == "expand") {
     rig.forBoth([](auto& c) {
       Probe(c, "quiet");
@@ -337,7 +408,7 @@ void Replay() {
     if (action == "release") pair->forBoth([&](auto& c) {
       const auto& pool = c.Pool();
       const auto cold = std::count_if(expected.pages.begin(), expected.pages.end(), [](int v) {
-        return v == kCold || v == kExpired;
+        return v < 0 && v != kSpill;
       });
       auto reply = Reply(target, 1, pool.AllocatedSegments(), expected.pages.size(), pool.Counts().cold_cached_pages - cold);
       Eq("release reply", reply, c.ReleaseSegmentsJson(target));

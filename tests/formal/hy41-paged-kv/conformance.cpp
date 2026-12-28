@@ -720,6 +720,104 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
   }
 }
 
+// Guards 7 to 9: idle contraction, the scan for stranded pages and the choice between the two lists of cold leaves.
+void RunIdleGuardChecks(const fs::path& scratch_root) {
+  g_where = "idle-guards";
+  const auto options = [&](uint32_t pages, const std::string& spill) {
+    hf::Hy4FlashPagedKvOptions o;
+    o.max_slots = 1;
+    o.pages_per_segment = pages;
+    o.max_segments = 2;
+    o.reserve_bytes = 0;
+    o.idle_shrink_seconds = 0;
+    o.draft_enabled = false;
+    if (!spill.empty()) o.state_dir = (scratch_root / "direct_guards" / spill).string();
+    o.spill_identity = "hy41-idle-guards-v1";
+    return o;
+  };
+  struct Rig {
+    ConfStorage store;
+    ConfSlot slot;
+    hf::Hy4FlashPagedKvManager m;
+    uint64_t seq = 0;
+    explicit Rig(const hf::Hy4FlashPagedKvOptions& o) : store(o), slot(store, 0), m(store, o) {
+      m.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{95ULL << 30, 0.0, true, {}});
+    }
+    // Computes a text of one tenant, with or without a checkpoint at its end, and leaves its pages cold.
+    void Save(int tenant, size_t tokens, bool capture) {
+      const Ids ids = MakeTokens(0, 0, tokens);
+      ++seq;
+      const auto open = m.OpenSequence(0, seq, seq, MakeBaseTenant(tenant), "fast", ids);
+      CONF_CHECK(open.admitted, "idle guard: open");
+      slot.CommitHost(ids, seq);
+      m.MarkWrittenTokens(seq, tokens);
+      m.CanonicalizeCompletedBlocks(0, seq, tokens / kKvPageTokens);
+      if (capture) CONF_CHECK(m.CaptureCheckpoint(0, seq, open.effective_tenant, ids), "idle guard: capture");
+      m.ReleasePages(seq, true);
+      m.ForgetSequence(0, seq);
+    }
+    size_t Peek(int tenant, size_t tokens) {
+      return m.PeekMatchTokens(MakeBaseTenant(tenant), "fast", MakeTokens(0, 0, tokens + 1));
+    }
+  };
+
+  // Guard 7: while pages with a write in flight fill the first segment, an idle contraction keeps the cold page of the last
+  // one. When the writes finish first, it moves that page.
+  {
+    auto o = options(2, "guard7_idle");
+    o.state_disk_write_delay_ms = 200;
+    Rig rig(o);
+    rig.Save(1, 128, false);
+    rig.Save(2, 64, true);
+    CONF_CHECK(rig.m.Pool().AllocatedSegments() == 2 && rig.m.Pool().TailSegmentColdPages() == 1, "guard7 setup");
+    ExpectEq("guard7.spilled", uint32_t(2), rig.m.SpillColdPages(2));
+    (void)rig.m.ShrinkTailSegmentNow(false, ShrinkReason::Idle);
+    ExpectEq("guard7.match", size_t(64), rig.Peek(2, 64));
+    rig.m.FlushSpills();
+    CONF_CHECK(rig.m.Pool().AllocatedSegments() == 1 || rig.m.ShrinkTailSegmentNow(false, ShrinkReason::Idle), "guard7 release");
+    ExpectEq("guard7.match_after_move", size_t(64), rig.Peek(2, 64));
+    rig.m.Pool().CheckInvariants();
+  }
+
+  // Guard 8: the maintenance call expires a page that no checkpoint can reach, and keeps the pages of a grid payload and of a
+  // tail. With a disk it expires none: here the disk has the only payload after the first page of tenant 1.
+  for (const bool disk : {false, true}) {
+    Rig rig(options(8, disk ? "guard8_scan" : ""));
+    rig.Save(1, 128, true);
+    rig.Save(2, 66, true);
+    rig.Save(3, 64, false);
+    if (disk) {
+      ExpectEq("guard8.spilled", uint32_t(1), rig.m.SpillColdPages(1));
+      rig.m.FlushSpills();
+    }
+    rig.m.MaybeContractSegments();
+    ExpectEq("guard8.expired", uint32_t(disk ? 0 : 1), rig.m.Pool().ExpiredColdPages());
+    if (!disk) ExpectEq("guard8.grid_match", size_t(128), rig.Peek(1, 128));
+    ExpectEq("guard8.tail_match", size_t(66), rig.Peek(2, 66));
+    rig.m.Pool().CheckInvariants();
+  }
+
+  // Guard 9: tenant 1 has the older page, and a second request used it, so it is proven. The page of tenant 2 is newer and
+  // unproven. An allocation takes the page of tenant 2, and a contraction takes the page of tenant 1.
+  for (const bool contraction : {false, true}) {
+    Rig rig(options(2, ""));
+    rig.Save(1, 64, true);
+    rig.Save(1, 66, false);
+    rig.Save(2, 64, true);
+    if (contraction) {
+      rig.Save(3, 64, true);
+      CONF_CHECK(rig.m.Pool().AllocatedSegments() == 2 && rig.m.Pool().TailSegmentColdPages() == 1, "guard9 setup");
+      (void)rig.m.ShrinkTailSegmentNow(false, ShrinkReason::Pressure);
+      ExpectEq("guard9.newest_match", size_t(64), rig.Peek(3, 64));
+    } else {
+      rig.Save(3, 192, false);
+    }
+    ExpectEq("guard9.proven_match", size_t(contraction ? 0 : 64), rig.Peek(1, 64));
+    ExpectEq("guard9.unproven_match", size_t(contraction ? 64 : 0), rig.Peek(2, 64));
+    rig.m.Pool().CheckInvariants();
+  }
+}
+
 struct SlotShadow {
   bool active = false;
   uint64_t seq_id = 0;
@@ -733,6 +831,7 @@ struct SlotShadow {
 };
 
 struct TraceRunner {
+  static constexpr double kAgeLimit = 1e6;  // seconds: no page goes over it by itself
   int num_slots;
   uint32_t pages_per_seg;
   uint32_t max_segs;
@@ -744,7 +843,7 @@ struct TraceRunner {
   std::vector<SlotShadow> sh;
   uint64_t next_seq = 0;
 
-  TraceRunner(int ns, uint32_t pps, uint32_t init_s, uint32_t max_s, size_t cache_budget, fs::path dir)
+  TraceRunner(int ns, uint32_t pps, uint32_t init_s, uint32_t max_s, size_t cache_budget, bool disk, fs::path dir)
       : num_slots(ns), pages_per_seg(pps), max_segs(max_s), spill_dir(std::move(dir)), sh(size_t(ns)) {
     opts.max_slots = uint32_t(ns);
     opts.pages_per_segment = pps;
@@ -753,9 +852,10 @@ struct TraceRunner {
     opts.max_segments = max_s;
     opts.reserve_bytes = 0;
     opts.idle_shrink_seconds = 0;
+    opts.cold_max_idle_seconds = kAgeLimit;
     opts.draft_enabled = false;
     opts.cache_budget_bytes = cache_budget;
-    opts.state_dir = spill_dir.string();
+    if (disk) opts.state_dir = spill_dir.string();
     opts.spill_identity = "hy41-replay-v1";
     storage = std::make_unique<ConfStorage>(opts);
     for (int i = 0; i < ns; ++i) slots.push_back(std::make_unique<ConfSlot>(*storage, i));
@@ -789,10 +889,58 @@ struct TraceRunner {
         const ModelKey model_key{model_tenant, int(b), tag, img_tag, s.img_mode};  // block 0 has the first image row
         const auto [known, added] = model_key_map.emplace(model_key, *key);
         CONF_CHECK(added || known->second == *key, "one key of the model names two pages of the code");
+        if (added) {
+          const auto sig = [&](size_t row) { return RowSignature(s.eff_tenant, s.branch, s.img_mode, b * kKvPageTokens + row); };
+          block_rows.push_back({*key, sig(0), sig(kKvPageTokens - 1)});
+        }
       }
     }
   }
   std::vector<int> slot_model_tenant;
+
+  // The first and the last row of each block that entered the tree. A move, a reload or an eviction never changes them.
+  struct BlockRows {
+    PageKey key;
+    uint64_t first, last;
+  };
+  std::vector<BlockRows> block_rows;
+  void CheckTreeRows() {
+    for (const auto& node : mgr->Pool().nodes_) {
+      if (!node.alive) continue;
+      const auto rows = std::ranges::find(block_rows, node.key, &BlockRows::key);
+      CONF_CHECK(rows != block_rows.end(), "the tree has a page that no step made");
+      const int32_t gpu = hy::EncodeHy4FlashGpuPageId(node.page_id, pages_per_seg);
+      CONF_CHECK(storage->ReadRowSig(gpu, 0) == rows->first && storage->ReadRowSig(gpu, int(kKvPageTokens) - 1) == rows->last,
+                 "page " + std::to_string(node.page_id) + " of the tree has the rows of another block");
+    }
+  }
+
+  // The eviction order as replay.py writes it (encode_eviction). A use is the rank of the stamp among the cold pages.
+  void VerifyEviction(std::span<const std::string> exp) {
+    const auto& pool = mgr->Pool();
+    std::set<uint64_t> stamps;
+    std::map<int32_t, const KvPagePool::TreeNode*> cold;
+    for (const auto& node : pool.nodes_) {
+      if (!node.alive || pool.pages_[size_t(node.page_id)].state != PageState::ColdCached) continue;
+      cold[node.page_id] = &node;
+      if (node.last_use) stamps.insert(node.last_use);
+    }
+    const auto rank = [&](uint64_t stamp) { return size_t(std::distance(stamps.begin(), stamps.upper_bound(stamp))); };
+    const auto pages_of = [&](const std::list<uint32_t>& leaves) {
+      std::vector<int32_t> out;
+      for (const uint32_t id : leaves) out.push_back(pool.nodes_[id].page_id);
+      return FormatIntList(out);
+    };
+    std::string all;
+    for (const auto& [pid, node] : cold) {
+      all += (all.empty() ? "" : ",") + std::to_string(pid) + ":" + std::to_string(rank(node->last_use)) + ":" +
+             std::to_string(int(pool.pages_[size_t(pid)].expired)) + ":" + std::to_string(int(node->proven));
+    }
+    ExpectEq("evict.probation", exp[0], pages_of(pool.probation_leaves_));
+    ExpectEq("evict.protected", exp[1], pages_of(pool.protected_leaves_));
+    ExpectEq("evict.coldPages", exp[2], all.empty() ? std::string("-") : all);
+    ExpectEq("evict.clock", exp[3], std::to_string(stamps.size() + (stamps.contains(pool.use_clock_) ? 0 : 1)));
+  }
 
   void CheckWrittenRows(int slot) {
     const auto& s = sh[size_t(slot)];
@@ -1058,19 +1206,45 @@ struct TraceRunner {
       CONF_CHECK(fs::exists(target), "the code has no file for a page that the model has on the disk");
       ToggleFileByte(target);
     } else if (action == "shrinkTail") {
-      const bool allow_spill = std::stoi(args[0]) != 0;
-      const bool inject_bind = std::stoi(args[1]) != 0;
-      const bool inject_free = std::stoi(args[2]) != 0;
-      const bool inject_table = std::stoi(args[3]) != 0;
+      const bool idle = std::stoi(args[0]) != 0;
+      const bool allow_spill = std::stoi(args[1]) != 0;
+      const bool inject_bind = std::stoi(args[2]) != 0;
+      const bool inject_free = std::stoi(args[3]) != 0;
+      const bool inject_table = std::stoi(args[4]) != 0;
+      const auto reason = idle ? ShrinkReason::Idle : allow_spill ? ShrinkReason::Manual : ShrinkReason::Pressure;
       storage->fail_page_upload = inject_bind;
       storage->fail_next_free = inject_free;
       storage->fail_table_upload = inject_table;
       try {
-        (void)mgr->ShrinkTailSegmentNow(allow_spill);
+        (void)mgr->ShrinkTailSegmentNow(allow_spill, reason);
       } catch (const std::runtime_error&) {
         CONF_CHECK(inject_bind || inject_free || inject_table, "unexpected ShrinkTailSegmentNow throw");
       }
       storage->fail_page_upload = storage->fail_next_free = storage->fail_table_upload = false;
+    } else if (action == "expireStrandedPages") {
+      // The host has free memory and the idle timer is off, so this call only runs the two scans. No page is over the age
+      // limit. With a disk the call must not look for stranded pages.
+      mgr->Pool().last_stranded_scan_s_ = mgr->Pool().last_expire_scan_s_ = -std::numeric_limits<double>::infinity();
+      mgr->MaybeContractSegments();
+    } else if (action == "expireAgedPages") {
+      // Gives the pages of the step an age over the limit, and each other cold page an age of zero. A negative time means that no
+      // scan saw the page (kv_page_pool_segments.h:73), so the scan runs at a late time.
+      auto& pool = mgr->Pool();
+      const double now = 2 * kAgeLimit;
+      std::set<std::string> old;
+      std::istringstream list(args[0]);
+      for (std::string pid; std::getline(list, pid, ',');) old.insert(pid);
+      for (size_t pid = 0; pid < pool.pages_.size(); ++pid) {
+        auto& page = pool.pages_[pid];
+        if (page.state != PageState::ColdCached || page.expired) continue;
+        page.cold_since_s = old.contains(std::to_string(pid)) ? 0.0 : now;
+      }
+      pool.last_expire_scan_s_ = -std::numeric_limits<double>::infinity();
+      pool.ExpireColdPages(now);
+      pool.last_expire_scan_s_ = -std::numeric_limits<double>::infinity();
+      for (auto& page : pool.pages_) {
+        if (page.state == PageState::ColdCached && !page.expired) page.cold_since_s = -1.0;
+      }
     } else if (action == "retryBind") {
       const int slot = std::stoi(args[0]);
       mgr->storage_.BindSlotPages(slot, mgr->PageSpan(sh[size_t(slot)].seq_id));
@@ -1138,7 +1312,9 @@ struct TraceRunner {
                                       slots[size_t(i)]->device.page_ids + table_len);
       ExpectEq("slot.devPageIds", exp_dev, FormatIntList(dev_prefix));
     }
-    VerifyStore(std::span(exp).subspan(idx));
+    CheckTreeRows();
+    VerifyEviction(std::span(exp).subspan(idx, 4));
+    VerifyStore(std::span(exp).subspan(idx + 4));
   }
 };
 
@@ -1158,6 +1334,7 @@ int main(int argc, char** argv) {
   }
   const fs::path scratch_root(argv[1]);
   RunDirectGuardChecks(scratch_root);
+  RunIdleGuardChecks(scratch_root);
 
   std::unique_ptr<TraceRunner> runner;
   fs::path trace_dir;
@@ -1174,10 +1351,11 @@ int main(int argc, char** argv) {
       const uint32_t init_s = uint32_t(std::stoi(tok[5]));
       const uint32_t max_s = uint32_t(std::stoi(tok[6]));
       const size_t cache_budget = std::stoull(tok[7]);
+      const bool disk = std::stoi(tok[8]) != 0;
       g_where = "trace " + std::to_string(tidx) + " (" + label + ") init";
       trace_dir = scratch_root / ("trace_" + std::to_string(tidx));
       fs::remove_all(trace_dir);
-      runner = std::make_unique<TraceRunner>(num_slots, pps, init_s, max_s, cache_budget, trace_dir);
+      runner = std::make_unique<TraceRunner>(num_slots, pps, init_s, max_s, cache_budget, disk, trace_dir);
       ++traces;
     } else if (tok[0] == "STEP") {
       const int step_i = std::stoi(tok[1]);
@@ -1197,6 +1375,6 @@ int main(int argc, char** argv) {
   }
   RunStoreGuardChecks();  // last, so that code_mutants.py shows which store mutants the traces catch
   std::cout << "hy41-paged-kv conformance: replayed " << traces << " traces (" << total_steps
-            << " steps) + 11 direct guard suites: ALL MATCHED\n";
+            << " steps) + 14 direct guard suites: ALL MATCHED\n";
   return 0;
 }

@@ -1,0 +1,194 @@
+# The ratchet of tools/ci/check_docs_guide.py: rule, file, detail, count. Lower it with --tighten. A raise is a reviewed hand edit.
+dup-paragraph	bench/suite/conversations/README.md	bench/suite/README.md	1
+dup-paragraph	docs/QWEN4.md	docs/BENCHMARKS.md	1
+dup-paragraph	docs/SERVER.md	SECURITY.md	1
+dup-paragraph	docs/THINKING_GUARDS.md	docs/SERVER.md	1
+dup-paragraph	docs/oracle/oracle-baseline-405.md	bench/suite/README.md	1
+dup-paragraph	docs/oracle/oracle-baseline.md	bench/suite/README.md	1
+dup-paragraph	engine/exl3/README.md	engine/cli/README.md	1
+dup-paragraph	engine/layers/README.md	engine/cli/README.md	1
+dup-paragraph	engine/model/flashnext/README.md	engine/cli/README.md	1
+dup-paragraph	engine/runtime/README.md	engine/cli/README.md	1
+dup-paragraph	engine/serve/README.md	engine/cli/README.md	1
+dup-paragraph	tests/formal/qsa-kv-slab/README.md	tests/formal/hy41-paged-kv/README.md	1
+family-list	docs/GLM5.md	hy4flash,muse_glimmer,nemochonk	1
+family-list	docs/SERVER.md	hy4flash,muse_glimmer,nemochonk	1
+guide-shape	bench/suite/conversations/README.md		1
+guide-shape	engine/model/nemochonk/README.md		1
+guide-shape	engine/model/nemochonk/kernels/README.md		1
+guide-shape	third_party/README.md		1
+nav-dead-end	docs/CALIBRATION.md		1
+nav-dead-end	docs/DEEPSEEK_V41_VISION.md		1
+nav-dead-end	docs/DSV41_EXPERT_STREAMING.md		1
+nav-dead-end	docs/EXL3_FORMAT.md		1
+nav-dead-end	docs/FLASHNEXT_FORWARD.md		1
+nav-dead-end	docs/NGRAM16.md		1
+nav-dead-end	docs/PREFILL_DECODE.md		1
+nav-dead-end	docs/ROADMAP.md		1
+nav-dead-end	docs/SESSION_REPLAY.md		1
+nav-dead-end	docs/THIRD_PARTY.md		1
+nav-dead-end	docs/VERIFY.md		1
+nav-dead-end	docs/oracle/oracle-baseline-405.md		1
+nav-dead-end	docs/oracle/oracle-baseline.md		1
+nav-no-parent	bench/nemochonk_kernels/README.md		1
+nav-no-parent	bench/suite/README.md		1
+nav-no-parent	bench/suite/conversations/README.md		1
+nav-no-parent	deploy/user-systemd/README.md		1
+nav-no-parent	engine/cli/README.md		1
+nav-no-parent	engine/exl3/README.md		1
+nav-no-parent	engine/exl3/kernels/README.md		1
+nav-no-parent	engine/ffi/README.md		1
+nav-no-parent	engine/gfx1151/README.md		1
+nav-no-parent	engine/layers/README.md		1
+nav-no-parent	engine/layers/kernels/README.md		1
+nav-no-parent	engine/model/deepseekv41/README.md		1
+nav-no-parent	engine/model/flashnext/README.md		1
+nav-no-parent	engine/model/glm5next/README.md		1
+nav-no-parent	engine/model/hy4flash/README.md		1
+nav-no-parent	engine/model/inkling2/README.md		1
+nav-no-parent	engine/model/muse_glimmer/README.md		1
+nav-no-parent	engine/model/nemochonk/README.md		1
+nav-no-parent	engine/model/nemochonk/kernels/README.md		1
+nav-no-parent	engine/runtime/README.md		1
+nav-no-parent	engine/serve/README.md		1
+nav-no-parent	ref/README.md		1
+nav-no-parent	rust/crucible-chat/README.md		1
+nav-no-parent	tests/formal/admission/README.md		1
+nav-no-parent	tests/formal/hy41-paged-kv/README.md		1
+nav-no-parent	tests/formal/pd-usb4-lease/README.md		1
+nav-no-parent	tests/formal/psi-contraction/README.md		1
+nav-no-parent	tests/formal/qsa-kv-slab/README.md		1
+nav-no-parent	tests/formal/sched-fairness/README.md		1
+nav-no-parent	tests/formal/sched-fork-pd/README.md		1
+nav-no-parent	tests/formal/state-spill/README.md		1
+nav-no-parent	tests/formal/tool-loop-retry/README.md		1
+nav-no-parent	tests/inkling2/README.md		1
+nav-no-parent	third_party/README.md		1
+nav-no-parent	tools/colab/README.md		1
+nav-no-parent	tools/reference/README.md		1
+nav-no-parent	tools/repro/README.md		1
+nav-no-parent	tools/rival/README.md		1
+nav-no-parent	tools/update_selftest/README.md		1
+nav-no-parent	training/README.md		1
+nav-unlinked	bench/suite/README.md	tools/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	bench/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	docs/BENCHMARKS.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/cli/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/exl3/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/exl3/kernels/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/ffi/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/gfx1151/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/layers/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/layers/kernels/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/model/deepseekv41/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/model/flashnext/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/model/glm5next/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/model/hy4flash/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/model/inkling2/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/model/muse_glimmer/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/model/nemochonk/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/model/nemochonk/kernels/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	engine/runtime/README.md	2
+nav-unlinked	docs/ARCHITECTURE.md	engine/serve/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	rust/README.md	1
+nav-unlinked	docs/ARCHITECTURE.md	tools/README.md	1
+nav-unlinked	docs/BENCHMARKS.md	bench/suite/results/2026-10-03-main-c286bda/README.md	1
+nav-unlinked	docs/DEEPSEEK_V41_DESIGN.md	README.md	1
+nav-unlinked	docs/OPENAI_CLIENTS.md	docs/REMOTE_ACCESS.md	1
+nav-unlinked	docs/OPENAI_CLIENTS.md	docs/SESSION_REPLAY.md	1
+nav-unlinked	docs/PREFILL_DECODE.md	CONTRIBUTING.md	1
+nav-unlinked	engine/exl3/README.md	docs/EXL3_FORMAT.md	1
+nav-unlinked	engine/exl3/kernels/README.md	engine/exl3/README.md	1
+nav-unlinked	engine/gfx1151/README.md	docs/CALIBRATION.md	1
+nav-unlinked	engine/layers/README.md	docs/FLASHNEXT_FORWARD.md	1
+nav-unlinked	engine/layers/kernels/README.md	engine/layers/README.md	2
+nav-unlinked	engine/model/flashnext/README.md	docs/FLASHNEXT_FORWARD.md	1
+nav-unlinked	engine/serve/README.md	docs/SERVER.md	1
+nav-unlinked	ref/README.md	docs/EXL3_FORMAT.md	1
+nav-unlinked	ref/README.md	docs/FLASHNEXT_FORWARD.md	1
+nav-unlinked	tests/formal/pd-usb4-lease/README.md	docs/PREFILL_DECODE.md	1
+nav-unlinked	tests/formal/sched-fork-pd/README.md	docs/SERVER.md	2
+nav-unlinked	tests/formal/state-spill/README.md	docs/CONVERSATION_CACHE.md	1
+ref-path	docs/BENCHMARKS.md	bench/suite/results/2026-10-03-main-093fc4c-three/README.md	1
+ref-path	docs/BENCHMARKS.md	bench/suite/results/2026-10-03-main-45c3f0e-three/README.md	1
+ref-path	docs/BENCHMARKS.md	bench/suite/results/2026-10-03-regression-main-a60dfe2/README.md	1
+ref-path	docs/BENCHMARKS.md	bench/suite/results/2026-10-03-spec444/ceiling-estimates.json	1
+ref-path	docs/BENCHMARKS.md	bench/suite/results/2026-10-03-spec444/results.json	1
+ref-path	docs/FLASHNEXT_FORWARD.md	tests/cuda/test_qwen4_exp_exl3.py	1
+ref-port	docs/SERVER.md	8000	2
+ref-port	docs/UNIFIED_KV_POOL.md	8000	1
+ref-private	docs/DEEPSEEK_V41_DESIGN.md	pillar 3	1
+ref-private	engine/exl3/README.md	development notes (not public)	4
+ref-private	engine/exl3/README.md	structure advice	1
+ref-private	engine/ffi/README.md	pillar 2	1
+ref-private	engine/gfx1151/README.md	development notes (not public)	2
+ref-private	engine/layers/README.md	an earlier change	1
+ref-private	engine/layers/README.md	development notes (not public)	8
+ref-private	engine/layers/README.md	structure rules	1
+ref-private	engine/model/flashnext/README.md	development notes (not public)	1
+ref-private	engine/model/flashnext/README.md	structure rules	1
+ref-private	engine/runtime/README.md	development notes (not public)	7
+ref-private	engine/serve/README.md	an earlier change	1
+ref-private	engine/serve/README.md	structure advice	1
+ref-private	rust/crucible-chat/README.md	pillar 2	1
+ref-private	training/README.md	ranked table item	1
+ref-switch	engine/exl3/README.md	HEAD_SCREEN	1
+ref-switch	engine/exl3/README.md	PF_FX_LEAD	1
+ref-switch	engine/exl3/README.md	PF_MOE_RM	1
+ref-switch	engine/gfx1151/README.md	UMA_OVERLAP	1
+ref-switch	engine/layers/README.md	GDN_STATE_BF16	1
+ref-switch	engine/layers/README.md	GDN_VERIFY	1
+ref-switch	engine/layers/README.md	HC_MIX_HI	1
+ref-switch	engine/layers/README.md	MOE_ALPHA_NORM	1
+ref-switch	engine/layers/README.md	MOE_B128	1
+ref-switch	engine/layers/README.md	MOE_TOP_K	1
+ref-switch	engine/layers/README.md	PERSISTENT_DECODE	1
+ref-switch	engine/layers/README.md	PERSISTENT_GDN_SERIAL	1
+ref-switch	engine/runtime/README.md	DEBUG_NONFINITE	1
+ref-switch	engine/runtime/README.md	DRAFT_CHAIN	1
+ref-switch	engine/runtime/README.md	DRAFT_HEAD	1
+ref-switch	engine/runtime/README.md	PF_LAUNCH_ROWS	1
+ref-switch	engine/runtime/README.md	PF_STAGE_SHARE	1
+ref-switch	engine/runtime/README.md	ROPE_MODE	1
+ref-switch	engine/serve/README.md	EXACT_RESUME	1
+ref-switch	engine/serve/README.md	EXPERIMENTAL_PRO_HIGH_CONF	1
+ref-switch	engine/serve/README.md	LAZY_SHADOW	1
+ref-switch	engine/serve/README.md	SPEC_SPAN	1
+ref-switch	engine/serve/README.md	TWIN	1
+size-budget	bench/nemochonk_kernels/README.md	guide	1515
+size-budget	bench/suite/README.md	guide	973
+size-budget	docs/ABLITERATED.md	reference	751
+size-budget	docs/BENCHMARKS.md	reference	2858
+size-budget	docs/FLASHNEXT_FORWARD.md	reference	341
+size-budget	docs/NEMOCHONK_DESIGN.md	reference	956
+size-budget	docs/OPENAI_CLIENTS.md	user	3563
+size-budget	docs/QWEN4.md	reference	3
+size-budget	docs/SERVER.md	reference	11882
+size-budget	docs/UNIFIED_KV_POOL.md	reference	2541
+size-budget	engine/model/deepseekv41/README.md	guide	559
+size-budget	engine/model/inkling2/README.md	guide	1091
+size-budget	engine/model/nemochonk/README.md	guide	347
+size-budget	tools/colab/README.md	guide	105
+size-budget	tools/reference/README.md	guide	439
+size-budget	tools/repro/README.md	guide	671
+size-budget	tools/rival/README.md	guide	629
+stale-measure	docs/models/deepseek.md	v0.53.0	1
+stale-measure	docs/models/flash-next.md	v0.53.0	1
+stale-measure	docs/models/glm5.md	v0.53.0	1
+stale-measure	docs/models/nemochonk.md	v0.53.0	2
+stale-measure	docs/models/qwen4.md	v0.53.0	2
+ticker-body	docs/ARCHITECTURE.md		1
+ticker-body	docs/DEEPSEEK_V41_DESIGN.md		1
+ticker-body	docs/GLM5.md		8
+ticker-body	docs/QUALITY.md		1
+ticker-body	docs/QWEN4.md		4
+ticker-body	docs/SERVER.md		1
+ticker-body	docs/THINKING_GUARDS.md		1
+ticker-body	tests/formal/sched-fork-pd/README.md		1
+ticker-heading	docs/BENCHMARKS.md		37
+ticker-heading	docs/GLM5.md		9
+ticker-heading	docs/LONG_CONTEXT.md		1
+ticker-heading	docs/QWEN4.md		5
+ticker-lede	docs/DEEPSEEK_V41_DESIGN.md		1
+ticker-lede	docs/LONG_CONTEXT.md		1

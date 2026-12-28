@@ -1953,7 +1953,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   CHECK(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
   ctrl.AdvanceTimeForTest(std::chrono::seconds(3600));
   ctrl.TickMaintenance();
-  CHECK(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  CHECK(pool.AllocatedSegments() == (seconds == 0.0 ? 3u : 2u));  // A usable cold page of the tail moves.
   CHECK(pool.Stats().cold_evictions == 0);
   if (cache) {
     prefix.push_back(42);
@@ -1966,11 +1966,10 @@ static void CheckIdleContraction(double seconds, bool cache) {
   ctrl.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 2);
   CHECK(pool.Counts().active_unique_pages == 1);
-  CHECK(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  CHECK(pool.Stats().cold_evictions == 0);  // Each page has room in the other segments.
   const auto json = ctrl.KvPoolStatusJson();
   CHECK(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
-  CHECK(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
-        std::string::npos);
+  CHECK(json.find(R"("pressure_shrink_evicted_pages":0)") != std::string::npos);
   ctrl.ReleaseSlot(0, 1, false);
   pool.CheckInvariants();
 }
@@ -1990,17 +1989,17 @@ static void CheckColdMaxIdle(double limit, bool busy = false) {
   opts.cold_max_idle_seconds = limit;
   QsaUnifiedKvController ctrl(slab, opts);
   ctrl.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
-  auto prefix = MakeTokens(500, 128);
+  auto prefix = MakeTokens(500, 192);
   CHECK(ctrl.OpenRequest(1, 0, 1, kLocalTenant, MakeTokens(10, 192), {}, "auto").ok);
   CHECK(ctrl.OpenRequest(2, 1, 2, kLocalTenant, prefix, {}, "auto").ok);
-  ctrl.CanonicalizeCompleted(1, 128);
-  ctrl.SaveRecurrentCheckpointAt(1, 128);
-  ctrl.ReleaseSlot(1, 128, true);
+  ctrl.CanonicalizeCompleted(1, 192);
+  ctrl.SaveRecurrentCheckpointAt(1, 192);
+  ctrl.ReleaseSlot(1, 192, true);
   ctrl.ReleaseSlot(0, 192, false);
   const auto& pool = ctrl.Pool();
   CHECK(pool.AllocatedSegments() == 3);
-  CHECK(pool.Counts().cold_cached_pages == 2u);
-  CHECK(pool.SegmentSnapshots().back().pages_cold == 1u);
+  CHECK(pool.Counts().cold_cached_pages == 3u);
+  CHECK(pool.SegmentSnapshots().back().pages_cold == 2u);
   ctrl.TickMaintenance();
   ctrl.AdvanceTimeForTest(std::chrono::seconds(590));
   ctrl.TickMaintenance();
@@ -2008,15 +2007,15 @@ static void CheckColdMaxIdle(double limit, bool busy = false) {
   // A hit restarts the age.
   prefix.push_back(42);
   const auto hit = ctrl.OpenRequest(3, 1, 3, kLocalTenant, prefix, {}, "auto");
-  CHECK(hit.ok && hit.matched_tokens == 128);
-  ctrl.ReleaseSlot(1, 129, true);
+  CHECK(hit.ok && hit.matched_tokens == 192);
+  ctrl.ReleaseSlot(1, 193, true);
   ctrl.AdvanceTimeForTest(std::chrono::seconds(2));
   ctrl.TickMaintenance();
   ctrl.AdvanceTimeForTest(std::chrono::seconds(590));
   ctrl.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
   if (busy) CHECK(ctrl.OpenRequest(4, 0, 4, kLocalTenant, MakeTokens(900, 1), {}, "auto").ok);
-  ctrl.AdvanceTimeForTest(std::chrono::seconds(busy ? 46 : 20));  // The open restarted the idle delay.
+  ctrl.AdvanceTimeForTest(std::chrono::seconds(46));  // The usable pages above the cap restarted the idle delay.
   ctrl.TickMaintenance();
   if (busy) {
     // An active request must not wait for the release of all segments, so one goes per delay.
@@ -2026,7 +2025,7 @@ static void CheckColdMaxIdle(double limit, bool busy = false) {
     ctrl.ReleaseSlot(0, 1, false);
   }
   CHECK(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
-  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 3u : 0u));
   CHECK(pool.Stats().pressure_shrink_evicted_pages == 0);
   pool.CheckInvariants();
 }

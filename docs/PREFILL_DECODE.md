@@ -52,7 +52,7 @@ For a smaller producer use `--conversation-cache-mib 4096`. Replace `--session-r
 
 For the initial greedy text test send `spec: 0` explicitly. The Qwen API defaults to `spec: 7`. The `--no-auto-mtp` option controls automatic patch fetching. The `xhigh` reasoning level enables thinking and leaves sampling and speculation as separate controls. Qwen4's vendor thinking profile uses temperature 1.0. Request temperature 0 explicitly for a greedy test.
 
-To test native speculative handoff, set `"mtp": true` on both hosts, include this setting in the shared identity and use matching `--mtp-window` values. Qwen4 defaults to full history (0), Flash-Next to 4,096 rows. Use the stock 64k draft head, text input, `spec` 1–7 and at least two output tokens. The producer transfers settled draft state and final carry before the decoder emits the first token. Leave one row free in the producer context beyond the longest prompt. Without the opt-in, speculative turns stay local. Grammar, images, nonstandard routing and unsupported layouts remain local.
+To test native speculative handoff, set `"mtp": true` on both hosts, include this setting in the shared identity and use matching `--mtp-window` values. Qwen4 defaults to full history (0), Flash-Next to 4,096 rows. Use the stock 64k draft head, text input, `spec` 1 to 7 and at least two output tokens. The producer transfers settled draft state and final carry before the decoder emits the first token. Leave one row free in the producer context beyond the longest prompt. Without the opt-in, speculative turns stay local. Grammar, images, nonstandard routing and unsupported layouts remain local.
 
 ### Experimental single-policy sampling
 

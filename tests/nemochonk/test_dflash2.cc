@@ -1150,9 +1150,12 @@ void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
     CHECK(!NarrowDFlashFork(linear).Branched());
   }
 
-  // H4 + M3 regression: DFlash2 extra-slot KV reservation and 672 MiB workspace constant.
+  // H4 + M3 regression: DFlash2 extra-slot KV reservation and the workspace of each prefill width.
   {
-    CHECK(kNemoDFlashWorkspaceBytes == (672ULL << 20));
+    CHECK(kNemoDFlashWorkspaceBytes == NemoDFlashWorkspaceBytes(kPromptRows));
+    CHECK(NemoDFlashWorkspaceBytes(4096) == (672ULL << 20));
+    // Five BF16 taps of 3072 floats for each of the 12,288 added rows.
+    CHECK(NemoDFlashWorkspaceBytes(16384) == (672ULL << 20) + 377'487'360ULL);
     const uint64_t kv80 = 80ULL << 20;
     CHECK(NemoDFlashExtraSlotBytes(kv80, 1) == 0ULL);
     CHECK(NemoDFlashExtraSlotBytes(kv80, 8) == 7ULL * kv80);

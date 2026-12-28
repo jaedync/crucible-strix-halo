@@ -1,7 +1,7 @@
 {
   "spec": "psiContraction.qnt",
   "quint": "0.33.1",
-  "syncCommit": "646b129",
+  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
   "invariants": [
     "floorKept",
     "activeKept",
@@ -13,7 +13,9 @@
     "deficitPolicy",
     "idlePolicy",
     "coldExpiry",
-    "releaseTarget"
+    "releaseTarget",
+    "evictionPolicy",
+    "evictionOrder"
   ],
   "covers": [
     {
@@ -26,11 +28,11 @@
     },
     {
       "path": "engine/runtime/kv_page_pool_segments.h",
-      "what": "Idle cap, expiration, capacity, relocation and tail removal"
+      "what": "Idle cap and room, both expiration scans, capacity, the deficit, relocation and tail removal"
     },
     {
       "path": "engine/runtime/kv_page_pool.h",
-      "what": "Physical pages, sequences, spills, capacity and retirement guards"
+      "what": "Physical pages, sequences, eviction order, spills, capacity and retirement guards"
     },
     {
       "path": "engine/runtime/kv_pool_release.h",
@@ -63,12 +65,16 @@
     {
       "path": "engine/runtime/paged_kv_coordinator.h",
       "what": "ReleaseSequence call order"
+    },
+    {
+      "path": "engine/runtime/host_checkpoint_store.h",
+      "what": "FindGrid, EraseGrid and OffGridNodes: the stored checkpoints that keep a page usable"
     }
   ],
   "checks": [
     {
       "name": "joint",
-      "why": "Both timers, spill, relocation, repeated growth, pressure and manual release.",
+      "why": "Both timers, two spills, two cold pages, lost checkpoints, relocation, repeated growth, pressure and manual release.",
       "expect": "pass"
     },
     {
@@ -106,12 +112,23 @@
       "expect": "pass"
     },
     {
+      "name": "with-disk",
+      "why": "A spill store turns the scan for stored checkpoints off.",
+      "replace": [
+        {
+          "from": "val DISK = false",
+          "to": "val DISK = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
       "name": "defect-pre-492-delayed",
       "mirrors": "kv_segment_controller.h:263-266, qwen4_kv_pool.h:1217-1220. A delayed pressure free starts no cooldown.",
       "replace": [
         {
-          "from": "val q = finalize(update(st, first(at(st, SPILL)), FREE))",
-          "to": "val q = finalize({ ...update(st, first(at(st, SPILL)), FREE), arm: false })"
+          "from": "val q = finalize(update(st, i, FREE))",
+          "to": "val q = finalize({ ...update(st, i, FREE), arm: false })"
         }
       ],
       "expect": {
@@ -120,7 +137,7 @@
     },
     {
       "name": "defect-pre-492-loop",
-      "mirrors": "kv_segment_controller.h:316-327. Repeat the PSI shrink like a reserve deficit.",
+      "mirrors": "kv_segment_controller.h:320-331. Repeat the PSI shrink like a reserve deficit.",
       "replace": [
         {
           "from": "mode == \"deficit\" and again",
@@ -237,7 +254,7 @@
     },
     {
       "name": "mutant-cooldown",
-      "mirrors": "kv_segment_controller.h:323, qwen4_kv_pool.h:1326. Ignore the cooldown.",
+      "mirrors": "kv_segment_controller.h:327, qwen4_kv_pool.h:1329. Ignore the cooldown.",
       "replace": [
         {
           "from": "p.psiAge >= COOLDOWN",
@@ -289,7 +306,7 @@
     },
     {
       "name": "mutant-stop-after-one",
-      "mirrors": "kv_segment_controller.h:318, qwen4_kv_pool.h:1321. Stop despite a second deficit.",
+      "mirrors": "kv_segment_controller.h:322, qwen4_kv_pool.h:1324. Stop despite a second deficit.",
       "replace": [
         {
           "from": "mode == \"deficit\" and again",
@@ -302,7 +319,7 @@
     },
     {
       "name": "mutant-no-reprobe",
-      "mirrors": "kv_segment_controller.h:318, qwen4_kv_pool.h:1321. Ignore recovery.",
+      "mirrors": "kv_segment_controller.h:322, qwen4_kv_pool.h:1324. Ignore recovery.",
       "replace": [
         {
           "from": "mode == \"deficit\" and again",
@@ -315,7 +332,7 @@
     },
     {
       "name": "mutant-idle-blocked",
-      "mirrors": "kv_segment_controller.h:328, qwen4_kv_pool.h:1332. Block idle during cooldown.",
+      "mirrors": "kv_segment_controller.h:332, qwen4_kv_pool.h:1335. Block idle during cooldown.",
       "replace": [
         {
           "from": "IDLE > 0 and p.idleAge >= IDLE",
@@ -328,7 +345,7 @@
     },
     {
       "name": "mutant-idle-early",
-      "mirrors": "kv_segment_controller.h:328, qwen4_kv_pool.h:1332. Ignore the idle delay.",
+      "mirrors": "kv_segment_controller.h:332, qwen4_kv_pool.h:1335. Ignore the idle delay.",
       "replace": [
         {
           "from": "p.idleAge >= IDLE",
@@ -354,11 +371,11 @@
     },
     {
       "name": "mutant-idle-cold",
-      "mirrors": "kv_page_pool_segments.h:11. Retire a fresh cold page.",
+      "mirrors": "kv_page_pool_segments.h:14. Let a usable cold page hold the tail.",
       "replace": [
         {
-          "from": "within(p) and lastPage(p) != COLD",
-          "to": "within(p)"
+          "from": "(not(moves(p)) or at(p, FREE).union(expired(p)).size() > 0)",
+          "to": "not(usable(p).contains(n(p) - 1)) and (not(moves(p)) or at(p, FREE).union(expired(p)).size() > 0)"
         }
       ],
       "expect": {
@@ -366,16 +383,186 @@
       }
     },
     {
-      "name": "mutant-expire-early",
-      "mirrors": "kv_page_pool_segments.h:26. Expire before the age limit.",
+      "name": "mutant-idle-no-room",
+      "mirrors": "kv_page_pool_segments.h:14. Start without room for the page of the tail.",
       "replace": [
         {
-          "from": "p.coldAge >= COLD_LIMIT",
-          "to": "p.coldAge >= 0"
+          "from": "(not(moves(p)) or at(p, FREE).union(expired(p)).size() > 0)",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "idlePolicy"
+      }
+    },
+    {
+      "name": "mutant-idle-free-only",
+      "mirrors": "kv_page_pool_segments.h:13. Count no expired page as room.",
+      "replace": [
+        {
+          "from": "at(p, FREE).union(expired(p)).size() > 0",
+          "to": "at(p, FREE).size() > 0"
+        }
+      ],
+      "expect": {
+        "violates": "idlePolicy"
+      }
+    },
+    {
+      "name": "mutant-idle-evicts",
+      "mirrors": "kv_page_pool_segments.h:125. Evict a usable page although an expired page could give room.",
+      "replace": [
+        {
+          "from": "else if (expired(a).size() > 0) evict(a, first(expired(a)))",
+          "to": "else if (false) a"
+        }
+      ],
+      "expect": {
+        "violates": "idlePolicy"
+      }
+    },
+    {
+      "name": "mutant-evict-tail",
+      "mirrors": "kv_page_pool_segments.h:117. Evict the usable page of the tail in place of a move.",
+      "replace": [
+        {
+          "from": "if (expired(p).contains(src)) evict(p, src) else p",
+          "to": "if (expired(p).union(usable(p)).contains(src)) evict(p, src) else p"
+        }
+      ],
+      "expect": {
+        "violates": "evictionPolicy"
+      }
+    },
+    {
+      "name": "mutant-evict-extra",
+      "mirrors": "kv_page_pool_segments.h:123. Evict one page more than the deficit.",
+      "replace": [
+        {
+          "from": "not(moves(a)) or at(a, FREE).size() > 0",
+          "to": "not(moves(a)) or at(a, FREE).size() > 1"
+        }
+      ],
+      "expect": {
+        "violates": "evictionPolicy"
+      }
+    },
+    {
+      "name": "mutant-evict-newest",
+      "mirrors": "kv_page_pool.h:1121-1124. Evict the newest use first.",
+      "replace": [
+        {
+          "from": "evict(a, a.leaves.head().pid)",
+          "to": "evict(a, a.leaves.nth(a.leaves.length() - 1).pid)"
+        }
+      ],
+      "expect": {
+        "violates": "evictionPolicy"
+      }
+    },
+    {
+      "name": "mutant-move-index",
+      "mirrors": "kv_page_pool_segments.h:342. Leave the old page in the tree node after a move.",
+      "replace": [
+        {
+          "from": "{ ...leaf, pid: dst }",
+          "to": "leaf"
+        }
+      ],
+      "expect": {
+        "violates": "evictionOrder"
+      }
+    },
+    {
+      "name": "mutant-expire-early",
+      "mirrors": "kv_page_pool_segments.h:74. Expire before the age limit.",
+      "replace": [
+        {
+          "from": "leaf.age >= COLD_LIMIT",
+          "to": "leaf.age >= 0"
         }
       ],
       "expect": {
         "violates": "coldExpiry"
+      }
+    },
+    {
+      "name": "mutant-strand-never",
+      "mirrors": "kv_segment_controller.h:313-316, qwen4_kv_pool.h:1314-1316. Keep pages without a stored checkpoint.",
+      "replace": [
+        {
+          "from": "not(DISK) and Set(LOST, LAPSED).contains(q.pages.nth(i))",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "coldExpiry"
+      }
+    },
+    {
+      "name": "mutant-strand-stored",
+      "mirrors": "kv_page_pool_segments.h:39. Ignore a stored checkpoint.",
+      "replace": [
+        {
+          "from": "not(DISK) and Set(LOST, LAPSED).contains(q.pages.nth(i))",
+          "to": "not(DISK) and usable(q).contains(i)"
+        }
+      ],
+      "expect": {
+        "violates": "coldExpiry"
+      }
+    },
+    {
+      "name": "mutant-strand-skips-old",
+      "mirrors": "kv_page_pool_segments.h:44. Skip a page that the age limit expired first.",
+      "replace": [
+        {
+          "from": "Set(LOST, LAPSED).contains(q.pages.nth(i))",
+          "to": "q.pages.nth(i) == LOST"
+        }
+      ],
+      "expect": {
+        "violates": "coldExpiry"
+      }
+    },
+    {
+      "name": "mutant-strand-disk",
+      "base": "with-disk",
+      "mirrors": "kv_segment_controller.h:313, qwen4_kv_pool.h:1314. Scan with a spill store.",
+      "replace": [
+        {
+          "from": "not(DISK) and Set(LOST, LAPSED).contains(q.pages.nth(i))",
+          "to": "Set(LOST, LAPSED).contains(q.pages.nth(i))"
+        }
+      ],
+      "expect": {
+        "violates": "coldExpiry"
+      }
+    },
+    {
+      "name": "mutant-scan-rate",
+      "mirrors": "kv_page_pool_segments.h:24. Scan twice in one second.",
+      "replace": [
+        {
+          "from": "if (p.scanned) p else",
+          "to": "if (false) p else"
+        }
+      ],
+      "expect": {
+        "violates": "coldExpiry"
+      }
+    },
+    {
+      "name": "mutant-strand-last",
+      "mirrors": "kv_page_pool_segments.h:57. Keep the use of a stranded page.",
+      "replace": [
+        {
+          "from": "if (front) List(leaf).concat(rest) else rest.append(leaf)",
+          "to": "rest.append(leaf)"
+        }
+      ],
+      "expect": {
+        "violates": "evictionOrder"
       }
     },
     {
@@ -394,7 +581,7 @@
     {
       "name": "mutant-floor",
       "base": "floor-two",
-      "mirrors": "kv_page_pool_segments.h:35. Permit pressure at the floor.",
+      "mirrors": "kv_page_pool_segments.h:83. Permit pressure at the floor.",
       "replace": [
         {
           "from": "n(p) > MIN_SEGMENTS and live(p).size()",
@@ -407,7 +594,7 @@
     },
     {
       "name": "mutant-capacity",
-      "mirrors": "kv_page_pool_segments.h:41. Ignore active pages.",
+      "mirrors": "kv_page_pool_segments.h:89. Ignore active pages.",
       "replace": [
         {
           "from": "live(p).size() + outside <= n(p) - 1",
@@ -452,7 +639,10 @@
       "witnessIdle",
       "witnessMove",
       "witnessTwo",
-      "witnessExpired"
+      "witnessExpired",
+      "witnessStranded",
+      "witnessIdleMove",
+      "witnessDeficit"
     ]
   }
 }

@@ -1,7 +1,7 @@
 {
   "spec": "qsaKvSlab.qnt",
   "quint": "0.33.1",
-  "syncCommit": "4ea1f8d",
+  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
   "invariants": [
     "noOverwrittenRingSlot",
     "checkpointMatchesCommittedTokens",
@@ -23,7 +23,11 @@
     "checkpointEndsExact",
     "cheapestCheckpointLeaves",
     "stopEndsSharing",
-    "refusedForkChangesNothing"
+    "refusedForkChangesNothing",
+    "leastRecentPageLeaves",
+    "expiredPagesHaveNoUse",
+    "idleShrinkKeepsUsablePages",
+    "pressureShrinkTakesTheDeficit"
   ],
   "covers": [
     {
@@ -297,6 +301,17 @@
         {
           "from": "pure val FIX_RESET_SIDE_SCOPE = false",
           "to": "pure val FIX_RESET_SIDE_SCOPE = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "contract",
+      "why": "#297 and #375. Idle and pressure contraction, stranded pages and the age limit on three segments: usable cold pages move, and only expired pages or the deficit leave.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"contract\""
         }
       ],
       "expect": "pass"
@@ -588,7 +603,7 @@
     {
       "name": "mutant-fork-drop-ref-inc",
       "base": "pool",
-      "mirrors": "kv_page_pool.h:436 ForkSequence does not count the new lease of a page",
+      "mirrors": "kv_page_pool.h:438 ForkSequence does not count the new lease of a page",
       "replace": [
         {
           "from": "val c1 = { ...cur, pages: cur.pages.set(pid, { ...p, ref: p.ref + 1 }) }",
@@ -756,10 +771,10 @@
     {
       "name": "mutant-drop-child-detach",
       "base": "faults",
-      "mirrors": "kv_page_pool.h:1283-1291 an evicted leaf stays in the child list of its parent",
+      "mirrors": "kv_page_pool.h:1305-1313 an evicted leaf stays in the child list of its parent",
       "replace": [
         {
-          "from": "children: p.children.exclude(Set(nid))",
+          "from": "children: removeChild(p.children, nid)",
           "to": "children: p.children"
         }
       ],
@@ -812,7 +827,7 @@
     {
       "name": "mutant-alloc-from-retiring",
       "base": "faults",
-      "mirrors": "kv_page_pool.h:88 and kv_page_pool_segments.h:209 the pool counts and gives the free pages of a retiring segment",
+      "mirrors": "kv_page_pool.h:88 and kv_page_pool_segments.h:286 the pool counts and gives the free pages of a retiring segment",
       "replace": [
         {
           "from": "else if (segId != s.retiringSeg and s.segFree.get(segId).length() > 0) segId",
@@ -862,7 +877,7 @@
     {
       "name": "mutant-drop-tenant-check",
       "base": "pool",
-      "mirrors": "kv_page_pool.h:758 the page key has no tenant",
+      "mirrors": "kv_page_pool.h:762 the page key has no tenant",
       "replace": [
         {
           "from": "if (n.alive and n.tenant == tenant and n.parent == parent and n.tag == tag) nid else -1",
@@ -905,6 +920,176 @@
       "mirrors": "qwen4_kv_pool.h:657 Grow ends a slot that outgrew the pool of now, also when the pool can still grow"
     },
     {
+      "name": "mutant-shrink-evicts-the-tail",
+      "base": "contract",
+      "mirrors": "kv_page_pool_segments.h:117 a shrink evicts each cold page of the tail and does not move it, as before #375",
+      "replace": [
+        {
+          "from": "if (p.st == \"ColdCached\" and (allowSpillCold or p.exp > 0))",
+          "to": "if (p.st == \"ColdCached\")"
+        }
+      ],
+      "expect": {
+        "violates": "pressureShrinkTakesTheDeficit"
+      }
+    },
+    {
+      "name": "mutant-idle-evicts-the-tail",
+      "base": "contract",
+      "mirrors": "kv_page_pool_segments.h:117 an idle shrink evicts each cold page of the tail, as before #297",
+      "replace": [
+        {
+          "from": "if (p.st == \"ColdCached\" and (allowSpillCold or p.exp > 0))",
+          "to": "if (p.st == \"ColdCached\" and (allowSpillCold or idle or p.exp > 0))"
+        }
+      ],
+      "expect": {
+        "violates": "idleShrinkKeepsUsablePages"
+      }
+    },
+    {
+      "name": "mutant-idle-ignores-cold-pages",
+      "base": "faults",
+      "mirrors": "kv_page_pool_segments.h:14 CanIdleShrinkTailSegment looks for room for the active pages only",
+      "replace": [
+        {
+          "from": "room >= segCountByState(s, tailId, \"Active\") + segCountByState(s, tailId, \"ColdCached\") - expiredTail",
+          "to": "room >= segCountByState(s, tailId, \"Active\")"
+        }
+      ],
+      "expect": {
+        "violates": "idleShrinkKeepsUsablePages"
+      }
+    },
+    {
+      "name": "mutant-shrink-takes-usable-before-expired",
+      "base": "contract",
+      "mirrors": "kv_page_pool_segments.h:125 a shrink does not evict the expired pages of the other segments first",
+      "replace": [
+        {
+          "from": "if (shrinkLacksRoom(cur, tailId) and p.st == \"ColdCached\" and p.exp > 0)",
+          "to": "if (false and p.st == \"ColdCached\" and p.exp > 0)"
+        }
+      ],
+      "expect": {
+        "violates": "idleShrinkKeepsUsablePages"
+      }
+    },
+    {
+      "name": "mutant-cold-move-loses-rows",
+      "base": "contract",
+      "mirrors": "qwen4_kv_pool.h:1286-1288 the controller does not copy the rows of a moved cold page",
+      "replace": [
+        {
+          "from": "pages: popped.st.pages.set(popped.pid, desc).set(srcPid, EMPTY_PAGE_FREE),",
+          "to": "pages: popped.st.pages.set(popped.pid, { ...desc, kv: EMPTY_KV }).set(srcPid, EMPTY_PAGE_FREE),"
+        }
+      ],
+      "expect": {
+        "violates": "noUnwrittenCanonicalPage"
+      }
+    },
+    {
+      "name": "mutant-cold-move-keeps-the-node",
+      "base": "contract",
+      "mirrors": "kv_page_pool_segments.h:342 RelocateColdPage does not give the tree node its new page",
+      "replace": [
+        {
+          "from": "nodes: popped.st.nodes.set(desc.node, { ...node, pageId: popped.pid }),",
+          "to": "nodes: popped.st.nodes.set(desc.node, node),"
+        }
+      ],
+      "expect": {
+        "violates": "treeAndEvictionSound"
+      }
+    },
+    {
+      "name": "mutant-evict-list-appends",
+      "base": "contract",
+      "mirrors": "kv_page_pool.h:1121-1123 a new cold leaf goes to the end of the list, so a full pool takes the end of each conversation in turn",
+      "replace": [
+        {
+          "from": "if (leaves.length() == 0 or s.nodes.get(leaves.nth(leaves.length() - 1)).use <= use) leaves.append(nid)",
+          "to": "if (true) leaves.append(nid)"
+        }
+      ],
+      "expect": {
+        "violates": "leastRecentPageLeaves"
+      }
+    },
+    {
+      "name": "mutant-stranded-ignores-later-checkpoints",
+      "base": "contract",
+      "mirrors": "kv_page_pool_segments.h:28-32 a stored checkpoint protects only its own block and not the blocks before it",
+      "replace": [
+        {
+          "from": "if (acc.at < 0) acc else { at: s.nodes.get(acc.at).parent, path: acc.path.union(Set(acc.at)) }",
+          "to": "if (acc.at < 0) acc else { at: -1, path: Set(acc.at) }"
+        }
+      ],
+      "expect": {
+        "violates": "expiredPagesHaveNoUse"
+      }
+    },
+    {
+      "name": "survivor-stranded-keeps-its-use",
+      "base": "contract",
+      "mirrors": "kv_page_pool_segments.h:57-58 a stranded page keeps its place in the eviction order. A contraction takes the marked pages first, so this rule only orders allocations, and no event order in these bounds shows it. TestStrandedAfterAge in kv_eviction_property_test.cpp does",
+      "replace": [
+        {
+          "from": "else letSt(forgetUse(removeFromEvictList(cur, nid), nid), s1 =>",
+          "to": "else letSt(removeFromEvictList(cur, nid), s1 =>"
+        },
+        {
+          "from": "nodes: s1.nodes.set(nid, { ...s1.nodes.get(nid), proven: false }) }, nid))",
+          "to": "nodes: s1.nodes }, nid))"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-shrink-takes-unproven-first",
+      "base": "contract",
+      "mirrors": "kv_page_pool_segments.h:128 a shrink takes the unproven pages first, as an allocation does, and not the oldest use of both lists",
+      "replace": [
+        {
+          "from": "letSt(evictOneColdLeaf(cur, false, false, true), s2 =>",
+          "to": "letSt(evictOneColdLeaf(cur, false, false, false), s2 =>"
+        }
+      ],
+      "expect": {
+        "violates": "pressureShrinkTakesTheDeficit"
+      }
+    },
+    {
+      "name": "mutant-stranded-skips-aged-pages",
+      "base": "contract",
+      "mirrors": "kv_page_pool_segments.h:44 the scan for stranded pages does not look at a page past its age limit",
+      "replace": [
+        {
+          "from": "coldNodes(s).filter(k => s.pages.get(s.nodes.get(k).pageId).exp != 1).exclude(nodesBeforeCkpt(s))",
+          "to": "coldNodes(s).filter(k => s.pages.get(s.nodes.get(k).pageId).exp == 0).exclude(nodesBeforeCkpt(s))"
+        }
+      ],
+      "expect": {
+        "violates": "expiredPagesHaveNoUse"
+      }
+    },
+    {
+      "name": "mutant-pin-keeps-expired",
+      "base": "contract",
+      "mirrors": "kv_page_pool.h:1189 a request pins an expired page and does not clear its age",
+      "replace": [
+        {
+          "from": "{ ...p, st: \"Active\", exp: 0, ref: p.ref + 1 }",
+          "to": "{ ...p, st: \"Active\", ref: p.ref + 1 }"
+        }
+      ],
+      "expect": {
+        "violates": "expiredPagesHaveNoUse"
+      }
+    },
+    {
       "name": "survivor-no-ghist-check",
       "base": "ring",
       "mirrors": "fixed_state.h:228 no ghist check. The PLE check is stricter for each reachable span, so this one is a second defence",
@@ -931,7 +1116,7 @@
     {
       "name": "survivor-parent-stays-in-eviction-list",
       "base": "faults",
-      "mirrors": "kv_page_pool.h:1203 a parent with a new child stays in the eviction list. A slot holds the parent of each page that it shares, so the parent is in no list. Only a reload from the SSD attaches a page below a cold one, and a code mutant covers that path",
+      "mirrors": "kv_page_pool.h:1225 a parent with a new child stays in the eviction list. A slot holds the parent of each page that it shares, so the parent is in no list. Only a reload from the SSD attaches a page below a cold one, and a code mutant covers that path",
       "replace": [
         {
           "from": "letSt(removeFromEvictList(s1, parentId), sRm => {",
@@ -943,7 +1128,7 @@
     {
       "name": "survivor-pop-has-no-state-check",
       "base": "faults",
-      "mirrors": "kv_page_pool_segments.h:209 PopLowestFreePage does not look at the state of a segment. AllocatableFreePages leaves out the retiring segment, and the lower segments come first, so this check is a second defence",
+      "mirrors": "kv_page_pool_segments.h:286 PopLowestFreePage does not look at the state of a segment. AllocatableFreePages leaves out the retiring segment, and the lower segments come first, so this check is a second defence",
       "replace": [
         {
           "from": "else if (segId != s.retiringSeg and s.segFree.get(segId).length() > 0) segId",
@@ -954,7 +1139,7 @@
     },
     {
       "name": "traces-base",
-      "why": "Joint configuration with witness tracking enabled for generating 120 random + 21 witness conformance traces.",
+      "why": "Joint configuration with witness tracking enabled for generating 120 random + 22 witness conformance traces.",
       "replace": [
         {
           "from": "pure val MAX_OPENS_OVR = 0",
@@ -994,6 +1179,7 @@
       "wOpenFailRollback",
       "wShrinkReloc",
       "wShrinkSpillRetire",
+      "wColdMove",
       "wDedup",
       "wOverflowPromote",
       "wMidPrefillPause",
