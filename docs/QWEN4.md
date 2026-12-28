@@ -65,11 +65,14 @@ The target model verifies all proposals in both modes.
 ### DFlash2 runtime behavior
 
 - **Block size and packing:** The default block has eight rows (one anchor and seven proposals).
-  A solo request can expand up to 16 rows in burst mode when `CRUCIBLE_SPEC_SPAN` permits.
+  In batched serve, a solo request expands up to 16 rows in burst mode only when `CRUCIBLE_SPEC_SPAN` is explicitly set (`9` to `16`).
+  Leaving `CRUCIBLE_SPEC_SPAN` unset keeps DFlash2 at 8 rows.
   Under concurrency, one eight-row draft pass packs two four-row prefixes or four two-row prefixes.
   Each prefix keeps its own convolution boundary, attention window, and selector.
 - **Weight format and adaptive depth:** `--dflash` defaults to a hybrid `Q4_64` 5-layer draft body with `Q8_64` context and KV projections (`q4_body = true`).
-  It uses calibrated `--draft-q 0.15` by default; pass `--draft-q 0` to disable proposal trimming.
+  In standalone `crucible-qwen4 gen`, `--draft-q` defaults to calibrated `0.15` (`--draft-q 0` disables trimming).
+  In HTTP serving, omitted `draft_q` routes to `0.15` for DFlash2.
+  Sending `"draft_q": 0` disables trimming in `--serial` mode only; batched serve requires `draft_q > 0`.
 - **Graph replay and cache:** On an EXL3 target with a quantized draft head, the engine replays a full draft block including vocabulary projection and selection.
   The host still chooses verification depth and accepted prefixes.
   Each slot uses about `10 MiB` of draft KV storage plus shared draft weights.
@@ -86,20 +89,21 @@ The target model verifies all proposals in both modes.
   Serial mode, short slots, and loop adapters use static slots and a `2,048 MiB` host cache by default ([CONVERSATION_CACHE.md](CONVERSATION_CACHE.md)).
   At `--ctx 1048576` with default FP16 KV and compact state, a full-1M EXL3 slot uses `22.77 GiB` (`20.78 GiB` with bounded 37K MTP rows).
   An FP8 1M slot uses `23.46 GiB`.
-  Passing `--kv-cache-dtype q8` or `q8-q4_1` cuts 1M KV slot memory nearly in half (`11.37 GiB` bounded EXL3, `12.46 GiB` full EXL3, `13.14 GiB` full FP8 under `q8`).
+  Passing `--kv-cache-dtype q8` or `q8-q4_1` cuts 1M KV slot memory nearly in half.
+  Under `q8`, 1M slots use `11.37 GiB` (bounded EXL3), `12.46 GiB` (full EXL3), or `13.14 GiB` (full FP8).
 - **Default switches and auto-fit:** `CRUCIBLE_COMPACT_STATE=1` and `CRUCIBLE_QSA_POOL_BF16=auto` (BF16 `ik_pool` on EXL3, FP32 on FP8) are enabled by default.
   `CRUCIBLE_GDN_STATE_BF16=auto` is also enabled by default (BF16 GDN state in DRAM with FP32 register math).
   Leave `CRUCIBLE_DRAFT_HEAD` unset to use the adaptive `q2` draft head instead of `exl3`.
   On a 128 GB UMA host with EXL3 `4.08 bpw`, default `build/crucible serve` auto-fits up to `12 x 262,144` sessions.
 - **Request limits:** The server clamps oversized `max_tokens` by default and grants remaining context room when `max_tokens` is omitted.
-  See [SERVER.md](SERVER.md#server-defaults) for `--no-clamp-max-tokens`, `--default-max-tokens`, and `--conversation-cache-mib`.
+  See [SERVER.md](SERVER.md#server-defaults) for `--no-clamp-max-tokens` and `--default-max-tokens`, and [CONVERSATION_CACHE.md](CONVERSATION_CACHE.md) for `--conversation-cache-mib`.
 - **MTP sidecar fetch:** `build/crucible fetch-mtp` and `tools/fetch_qwen4_mtp_bf16.py` probe revision `pre-1207` vs Dec 7 (`1207`) first.
   They fetch the `8.4 MB` BF16 `mtp.fc_hidden.weight` tensor into `mtp_fc_hidden_bf16.safetensors` using pinned commits and SHA-256 checks (or `--from-local DIR` offline).
   Dropping an official `1207` `mtp4.safetensors` sidecar into an EXL3 folder overrides stale `mtp.*` index entries automatically.
 
 ### Batch exactness
 
-Qwen4 decode rows stay independent of batch peers across three fixed paths: `WaveSumScaled` (FP8 MoE), BF16 `o_proj` merge (`R = 5..8`), and `LaunchHcQ8Rows` (`R <= 16`).
+Qwen4 decode rows stay independent of batch peers across three paths: `WaveSumScaled` (FP8 MoE), BF16 `o_proj` merge (`R=5..8`), and `LaunchHcQ8Rows` (`R<=16`).
 
 - **Kernel row-invariance test (`tests/qwen4_batch_rows_test.hip`, `R = 1..16`):** Build and run with `make gpu-tests && ./build/tests/qwen4_batch_rows_test`.
   All 16 checks pass on the GPU, including square `O = I = 2048` row invariance (`qwen4_batch_rows_test: PASS (0 failed)`).
@@ -107,12 +111,12 @@ Qwen4 decode rows stay independent of batch peers across three fixed paths: `Wav
   This held with `--spec 0` and default speculation on FP8, EXL3 `4.08 bpw`, and EXL3 `5.05 bpw`.
   All 32 requests also matched across `c1` and `c4` on Turboderp `3.17 bpw` and `2.17 bpw`.
   Default speculation matched `--spec 0` at 1 session (32 of 32).
-- **Batch CLI (`gen --batch-list`, `B = 1..8`, 32 tokens):** All 39 streams matched single-stream `gen --chunk 8 --prefill 0` bit for bit across all 41 layers.
+- **Batch CLI (`gen --batch-list`, `B=1..8`, 32 tokens):** All 39 streams matched `gen --chunk 8 --prefill 0` bit for bit across all 41 layers.
   This held on FP8, EXL3 `5.05 bpw`, EXL3 `4.08 bpw`, and abliterated EXL3 `5.05 bpw` (`2e7d929b...`).
   Compare batch streams only against single runs with the same prefill mode; plain `gen` uses automatic GEMM prefill.
-- **Sampled and long-context batching:** With a fixed seed (`temperature 0.8`, `top_p 0.95`, 32 prompts), 4 sessions matched 1 session (32 of 32) on FP8 and EXL3 `4.08 bpw`.
+- **Sampled and long-context batching:** On 32 fixed-seed prompts (`temperature 0.8`, `top_p 0.95`), 4 sessions matched 1 session (`32/32`) on FP8 and EXL3 `4.08 bpw`.
   At 16K prompts (`128` output tokens, `--spec 0 --prefill 0 --chunk 8`), all 4 streams on EXL3 `5.05 bpw` matched single-stream token IDs.
-- **Turboderp quality and span checks:** Over `5,132` rows (`18` sequences), BF16-gold KL measured `0.11429` (`88.37%` top-1) on `3.17 bpw` and `0.27485` (`83.67%` top-1) on `2.17 bpw`.
+- **Turboderp checks:** Over `5,132` rows (`18` sequences), BF16-gold KL measured `0.11429` (`88.37%` top-1) on `3.17 bpw` and `0.27485` (`83.67%` top-1) on `2.17 bpw`.
   `packed16` matched `--spec 0` across `11,103/11,103` rows bit for bit (`max_abs = 0.000e+00`) on FP8 (including span 13), `3.17 bpw`, and `2.17 bpw`.
 - **Verify spans of 9 to 16 rows (`CRUCIBLE_SPEC_SPAN`, default 16):** `tests/spec_span_parity_gpu_test.hip` checks all logits across 192 rows for spans 2 through 16.
   The test covers EXL3 `4.08 bpw`, EXL3 `5.05 bpw`, and FP8, including rejected drafts and state save/restore.
@@ -165,8 +169,10 @@ Draft acceptance dropped from 74% to 67% on `4.08 bpw` (with BF16 `mtp.fc_hidden
 
 ## Measured performance
 
-Measured on `v0.58.2` (Dec 25, 2026, commit `4450205`) on AMD Radeon 8060S (`gfx1151`, 128 GB LPDDR5X UMA, ROCm 10.2, `performance` profile: `120 W` sustained, `140 W` boost).
-All rates below are 3-run medians on EXL3 `4.08 HQ` (`heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`) with shipped `v0.58.2` defaults (`--lookup 0`, `--conversation-cache-mib 0`), except verbatim copy (`--lookup 7`).
+Measured on `v0.58.2` (Dec 25, 2026, commit `4450205`) on AMD Radeon 8060S (`gfx1151`, 128 GB LPDDR5X UMA, ROCm 10.2).
+The host used the `performance` profile (`120 W` sustained, `140 W` boost).
+Rates below are 3-run medians on EXL3 `4.08 HQ` (`heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`) using shipped `v0.58.2` defaults with `--lookup 0` and `--conversation-cache-mib 0`.
+Verbatim copy used the Qwen4 default `--lookup 7`.
 See [BENCHMARKS.md](BENCHMARKS.md) and [results.json](results.json) for full telemetry, artifact hashes, and five-family comparisons.
 
 | Workload (`v0.58.2`, EXL3 `4.08 HQ`) | Mode | Greedy (`T=0`) | Vendor-sampled | Mean power (W) | Median clock (MHz) |
@@ -183,12 +189,13 @@ Additional live Strix Halo measurements on EXL3 `4.08 HQ` (`performance` profile
   Greedy edit rose `287.8 -> 343.9 tok/s` (`+19.5%`), refactor `304.7 -> 364.6` (`+19.7%`), copy `301.0 -> 377.3` (`+25.3%`), and 4K copy `268.2 -> 324.1` (`+20.8%`).
   Sampled (`T=0.7`) edit rose `+19.4%` and copy `+21.6%`; JSON rose `+0.8%`.
   Peak GTT rose `0.04 GiB` (`35.22 -> 35.26 GiB`).
-- **DFlash2 hybrid `Q4_64` body (`v0.44.24`, paired ABBA):** Pooled `greedy_nothink` reached `162.37 tok/s` (`+39.1%`), `sampled_nothink` `152.69 tok/s` (`+36.3%`), `greedy_think` `158.62 tok/s` (`+32.7%`), and `sampled_think` `145.77 tok/s` (`+30.7%`).
+- **DFlash2 hybrid `Q4_64` body (`v0.44.24`, ABBA):** Non-thinking reached `162.37 tok/s` greedy (`+39.1%`) and `152.69 tok/s` sampled (`+36.3%`).
+  Thinking reached `158.62 tok/s` greedy (`+32.7%`) and `145.77 tok/s` sampled (`+30.7%`).
 - **Hybrid `Q8/Q4_1` KV cache (`--kv-cache-dtype q8-q4_1`, `v0.44.20`, `C=16`):** At `128K`, peak UMA dropped from `72.16` (`fp16`) to `51.50` (`q8`) and `46.69 GiB` (`q8-q4_1`).
   At `256K`, peak UMA dropped from `76.53` (`q8`) to `66.88 GiB` (`q8-q4_1`).
-  Quality held at `64/64` top-1 agreement and `12/12` needle recall at `32K` and `128K`.
+  Quality held at `64/64` top-1 agreement each on `short_256` and `long_4k`, and `12/12` needle recall at `32K` and `128K`.
 - **BF16 GDN state storage (`CRUCIBLE_GDN_STATE_BF16=auto`, `v0.44.16`):** `C=16` sampled MTP-7 rose `+8.31%` to `449.36 tok/s`.
-  Quality held at `64/64` top-1 agreement (`short_256` and `long_4k`) and `6/6` needle recall (`32K` and `128K`).
+  Quality held at `64/64` top-1 agreement each on `short_256` and `long_4k`, and `6/6` needle recall at `32K` and `128K`.
 
 See [CHANGELOG.md](../CHANGELOG.md) and [RESULTS.md](RESULTS.md) for historical release progression.
 
@@ -280,8 +287,10 @@ Method and scope:
 - **Scoring:** Teacher-forced next-token scoring over the full vocabulary at `--spec 0` through single-row decode.
   `KL(BF16 || X)` uses float64 from centered FP16 logits (FP16 storage changes per-row KL by at most `7.8e-5` and means by less than `1e-5`).
   Top-1 agreement compares FP32 argmax token IDs.
-- **BF16 reference:** Hugging Face `transformers` (`5.26.0`, PyTorch `2.10` ROCm) with one-layer streaming (SDPA for short and 4K, 1,024-row query-block eager attention for 32K, FP32 `lm_head`).
-- **Evaluation set:** 18 sequences (`5,132` rows) cover five categories: thinking chat (`3` short, `977` rows), Chinese (`3` short, `650` rows), and tool calls (`3` short, `934` rows).
+- **BF16 reference:** Hugging Face `transformers` (`5.26.0`, PyTorch `2.10` ROCm) ran with one-layer streaming and an FP32 `lm_head`.
+  Short and 4K used SDPA; 32K used 1,024-row query-block eager attention.
+- **Evaluation set:** 18 sequences (`5,132` rows) span five categories.
+  Three short categories cover thinking chat (`3`, `977` rows), Chinese (`3`, `650` rows), and tool calls (`3`, `934` rows).
   It also includes public-domain prose (`2` short, `1` at 4K, `1` at 32K) and Python standard-library code (`3` short, `1` at 4K, `1` at 32K).
   The 4K and 32K tiers have 2 sequences each (about 17 blocks per tier), so their intervals are wide.
 - **EXL3 vs FP8 reference:** Against Crucible FP8 over `5,132` rows, EXL3 `4.08 bpw` gives mean KL `0.0613 [0.0519, 0.0714]` (`92.15%` top-1).
@@ -358,10 +367,12 @@ Runtime memory was measured on `code_32k` (`32,256` prompt + `256` decode tokens
 `*` `Crucible FP8` shards its `19.07 GiB` PLE table across `model-00001..00011-of-00033.safetensors`.
 `42.87 GiB` sums `GPU delta` (`42.68 GiB`) and `RssAnon` (`0.19 GiB`); demand-paged PLE RSS is ~`0.08 GiB`.
 
-- **Paired quality ordering (whole-sequence 18-cluster 95% CI, `5,132` rows):** `EXL3 5.05` beats `UD-Q4_K_XL` (`+0.00970`, CI `[+0.00422, +0.01599]`), and `UD-Q4_K_XL` beats `EXL3 4.08` (`-0.01794`, CI `[-0.02508, -0.01121]`).
+- **Paired quality ordering (18-cluster 95% CI, `5,132` rows):** `EXL3 5.05` beats `UD-Q4_K_XL` (`+0.00970`, CI `[+0.00422, +0.01599]`).
+  `UD-Q4_K_XL` beats `EXL3 4.08` (`-0.01794`, CI `[-0.02508, -0.01121]`).
 - **Host PLE residency:** With `CRUCIBLE_PLE_HOST=1`, Crucible demand-pages touched `ngram_embedding` pages (`0.08 GiB` reclaimable clean file RSS on `code_32k + 256`).
   `llama.cpp` Vulkan and ROCm keep the `10.73 GiB` PLE table in non-reclaimable anonymous RAM (`11.06` and `11.71 GiB` `RssAnon`).
-- **TensorFold `1.3.10` (`TFQ Pro 4.00 bpw`, `60.81 GiB` disk, BF16-gold KL `0.0568 [0.0482, 0.0655]`, `92.56%` top-1):** The `1.3.10` Linux release ships CUDA only, and source `45aae07b` has no Qwen4 HIP path.
+- **TensorFold `1.3.10` (`TFQ Pro 4.00 bpw`, `60.81 GiB`):** BF16-gold KL measured `0.0568 [0.0482, 0.0655]` (`92.56%` top-1).
+  The `1.3.10` Linux release ships CUDA only, and source `45aae07b` has no Qwen4 HIP path.
   Unmodified `vulkan_tf` refuses `TFQ Pro 4.00` (`error: VulkanTfq6UnsupportedFormat` on `6,576` rate-6 expert tensors).
   A locally patched RADV `vulkan_tf` build ran `n = 2` interleaved pairs against Crucible `v0.42.9` `EXL3 4.08` (balanced profile).
   On a `20`-token prompt and `256`-token reply, it decoded at `0.060x` of default spec (`4.6` / `5.0` vs `79.7` / `79.5 tok/s`).
