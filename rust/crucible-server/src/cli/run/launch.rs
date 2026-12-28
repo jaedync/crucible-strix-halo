@@ -5,7 +5,7 @@ use crate::cli::defaults::{Field, PyDefaults};
 use crate::cli::ip::Ip;
 use crate::cli::memory_fit;
 use crate::cli::sd_notify::{Notifier, Watchdog, WatchdogOptions};
-use crate::cli::startup::{Call, Class, Flow, Startup, A, R};
+use crate::cli::startup::{Call, Class, Flow, Raised, Startup, A, R};
 use crucible_chat::Value;
 use std::sync::Arc;
 
@@ -335,7 +335,12 @@ pub(super) fn serve<S: Startup>(
     if p.systemd {
         notifier.send("READY=1\nSTATUS=ready");
     }
-    watchdog.start();
+    if let Err(err) = watchdog.start() {
+        if p.systemd {
+            notifier.send("STOPPING=1");
+        }
+        return Err(Raised::native("OSError", format!("cannot start watchdog thread: {err}")));
+    }
     m.s.serve_forever(&server)?;
     if watchdog.fatal_exit() {
         held.exit_code = EXIT_ENGINE_STOPPED;

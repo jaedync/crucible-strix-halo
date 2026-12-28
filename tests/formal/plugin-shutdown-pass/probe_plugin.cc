@@ -204,9 +204,63 @@ struct SinkOutput final : BatchServeOutput {
 
 // The parts of BatchedServeLoop (engine/serve/batched_serve.h), under its member names.
 class ProbeLoop {
+  struct TeardownState {
+    bool scores_alive = false;
+    bool spec_alive = false;
+    bool cache_alive = false;
+    bool paged_pd_alive = false;
+  };
+  struct ProbeScores {
+    ProbeGate& gate;
+    TeardownState& state;
+    ProbeScores(ProbeGate& g, TeardownState& s) : gate(g), state(s) { state.scores_alive = true; }
+    ~ProbeScores() {
+      if (gate.live_engines) gate.faults.push_back("scores_ went before engine_");
+      state.scores_alive = false;
+    }
+  };
+  struct ProbeSpec {
+    ProbeGate& gate;
+    TeardownState& state;
+    ProbeSpec(ProbeGate& g, TeardownState& s) : gate(g), state(s) { state.spec_alive = true; }
+    ~ProbeSpec() {
+      if (gate.live_sessions) gate.faults.push_back("spec_ went before session_");
+      if (state.cache_alive) gate.faults.push_back("spec_ went before cache_");
+      if (state.paged_pd_alive) gate.faults.push_back("spec_ went before paged_pd_");
+      if (!gate.live_engines) gate.faults.push_back("spec_ outlived engine_");
+      state.spec_alive = false;
+    }
+  };
+  struct ProbeCache {
+    ProbeGate& gate;
+    TeardownState& state;
+    ProbeCache(ProbeGate& g, TeardownState& s) : gate(g), state(s) { state.cache_alive = true; }
+    ~ProbeCache() {
+      if (gate.live_sessions) gate.faults.push_back("cache_ went before session_");
+      if (!state.spec_alive) gate.faults.push_back("cache_ outlived spec_");
+      if (!gate.live_engines) gate.faults.push_back("cache_ outlived engine_");
+      state.cache_alive = false;
+    }
+  };
+  struct ProbePagedPd {
+    ProbeGate& gate;
+    TeardownState& state;
+    ProbePagedPd(ProbeGate& g, TeardownState& s) : gate(g), state(s) { state.paged_pd_alive = true; }
+    ~ProbePagedPd() {
+      if (gate.live_sessions) gate.faults.push_back("paged_pd_ went before session_");
+      if (!state.spec_alive) gate.faults.push_back("paged_pd_ outlived spec_");
+      if (!gate.live_engines) gate.faults.push_back("paged_pd_ outlived engine_");
+      state.paged_pd_alive = false;
+    }
+  };
+
  public:
   ProbeLoop(ProbeGate& gate, ffi::LineSink sink) : gate_(gate), out_(std::move(sink)) {
+    scores_ = std::make_unique<ProbeScores>(gate, teardown_);
     engine_ = std::make_unique<PooledEngine>(gate);
+    spec_ = std::make_unique<ProbeSpec>(gate, teardown_);
+    cache_ = std::make_unique<ProbeCache>(gate, teardown_);
+    paged_pd_ = std::make_unique<ProbePagedPd>(gate, teardown_);
     session_ = std::make_unique<ProbeSession>(*engine_);
     commands_ = std::make_unique<BatchCommandLoop<ProbeEngine>>(engine_->engine, session_->session, 512, out_);
     gate_.active = [this] { return Active(); };
@@ -242,9 +296,13 @@ class ProbeLoop {
 
   ProbeGate& gate_;
   SinkOutput out_;
+  TeardownState teardown_;
+  std::unique_ptr<ProbeScores> scores_;
   std::unique_ptr<PooledEngine> engine_;
+  std::unique_ptr<ProbeSpec> spec_;
+  std::unique_ptr<ProbeCache> cache_;
+  std::unique_ptr<ProbePagedPd> paged_pd_;
   std::unique_ptr<ProbeSession> session_;
-  std::unique_ptr<int> cache_, spec_;
   std::unique_ptr<BatchCommandLoop<ProbeEngine>> commands_;
 };
 

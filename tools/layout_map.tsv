@@ -702,3 +702,4 @@ engine/model/hy4flash/mrope.h	engine/model/hy4flash/mrope.h	model/hy4flash	Inter
 engine/model/hy4flash/prefill_policy.h	engine/model/hy4flash/prefill_policy.h	model/hy4flash	Prompt chunking, head selection and exact dispatch policy.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/schema.h	engine/model/hy4flash/schema.h	model/hy4flash	Target, vision and DFly geometry plus the exact hash moduli.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	Tensor manifest and packed weight checks.	Hy4.1 Flash; tests/hy4flash/.
+engine/runtime/paged_spill_identity.h	engine/runtime/paged_spill_identity.h	runtime	Runtime identity key builder for the unified paged KV SSD spill store.	New file; tests/paged_spill_identity_test.cpp.

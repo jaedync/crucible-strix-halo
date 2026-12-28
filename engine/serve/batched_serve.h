@@ -121,12 +121,16 @@ class BatchedServeLoop {
   int Context() const { return context_; }
 
   ~BatchedServeLoop() {
-    // The order of the old function's locals at its return: the hooks of the session point into spec_ and cache_.
+    // Destroy members in strict reverse dependency order: commands_ refers to session_, session_ holds hooks
+    // into paged_pd_, cache_, and spec_, paged_pd_/cache_ hold MTP pointers to spec_, all refer to engine_,
+    // and engine_ holds a pointer to scores_.
     commands_.reset();
-    spec_.reset();
-    cache_.reset();
     session_.reset();
+    paged_pd_.reset();
+    cache_.reset();
+    spec_.reset();
     engine_.reset();
+    scores_.reset();
   }
   BatchedServeLoop(const BatchedServeLoop&) = delete;
   BatchedServeLoop& operator=(const BatchedServeLoop&) = delete;
@@ -410,10 +414,10 @@ class BatchedServeLoop {
   crucible::BatchServeOutput& out_;
   std::unique_ptr<crucible::DeepConfReadout> scores_;
   std::unique_ptr<Engine> engine_;
-  std::unique_ptr<crucible::BatchSession<Engine>> session_;
+  std::unique_ptr<BatchSpecDecoder> spec_;
   std::unique_ptr<BatchPrefixCache> cache_;
   std::unique_ptr<PagedPdBridge> paged_pd_;
-  std::unique_ptr<BatchSpecDecoder> spec_;
+  std::unique_ptr<crucible::BatchSession<Engine>> session_;
   std::unique_ptr<crucible::BatchCommandLoop<Engine>> commands_;
   int context_ = 0;
   size_t line_limit_ = 0;

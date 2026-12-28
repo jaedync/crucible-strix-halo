@@ -45,7 +45,8 @@ MUTANTS = {
         '    entry = SlotEntry{};\n    pressure_ceiling_ = false;\n    EnqueueProvenWriteThroughs();'),
     'loop-frees-engine-before-session': (
         'engine/serve/batched_serve.h',
-        '    session_.reset();\n    engine_.reset();\n', '    engine_.reset();\n    session_.reset();\n'),
+        '    session_.reset();\n    paged_pd_.reset();\n    cache_.reset();\n    spec_.reset();\n    engine_.reset();\n',
+        '    engine_.reset();\n    session_.reset();\n    paged_pd_.reset();\n    cache_.reset();\n    spec_.reset();\n'),
     'stop-flushes-poisoned-session': (
         'engine/ffi/crucible_c_api.cc',
         '    int32_t status = serve->ended;\n    if (!serve->ended) {',
