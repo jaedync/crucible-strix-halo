@@ -79,6 +79,7 @@ impl Plan {
             "vision_enabled" => vision_enabled,
             "capture_enabled" => capture_enabled,
             "api_key_required" => api_key_required,
+            "system_prompt_enabled" => self.system_prompt.is_some(),
             "dflash_enabled" => has_opt("--dflash"),
             "dflash_tree" => has_opt("--dflash-tree"),
             "lora_enabled" => has_opt("--lora"),
@@ -233,6 +234,9 @@ fn log_startup_banner<S: Startup>(
     if p.lenient_fields {
         m.say("Lenient request fields: on (an allow-list of fields is ignored; see docs/OPENAI_CLIENTS.md).");
     }
+    if p.system_prompt.is_some() {
+        m.say("System prompt file: on (prepended to the first system message of every chat request).");
+    }
     if api_gate_present {
         m.say(&format!(
             "API key required for every request but GET /health (key file {}).",
@@ -303,7 +307,8 @@ pub(super) fn serve<S: Startup>(
         Call::new(vec![A::Path(p.checkpoint.clone())])
             .kw("content_special_tokens", A::str(&p.content_special_tokens))
             .kw("conversation_cache_mib", A::int(p.conversation_cache_mib))
-            .kw("paged_kv_pool", A::bool(p.paged_kv_pool)),
+            .kw("paged_kv_pool", A::bool(p.paged_kv_pool))
+            .kw("system_prompt", p.system_prompt.as_deref().map(A::str).unwrap_or_else(A::none)),
     )?;
     let backend = start_backend(m.s, p, held)?;
     if matches!(defaults.get("output_sampling_preset"), Field::Str(ref preset) if preset != "none")

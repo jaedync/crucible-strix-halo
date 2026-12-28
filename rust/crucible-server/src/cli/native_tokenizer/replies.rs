@@ -1,5 +1,6 @@
 //! What the content string of a returned reply does not show, for the next prompt with this reply.
 use super::*;
+use super::system_prompt::with_system_prompt;
 use crucible_chat::reply_marks::reply_text;
 use std::borrow::Cow;
 
@@ -51,11 +52,39 @@ pub(super) fn decode_nemochonk(tokenizer: &nemochonk::Tekken, ids: &[i64]) -> Re
 }
 
 impl NativeTokenizer {
+    pub(super) fn nemochonk_prompt_segments(
+        &self,
+        replies: &ReplyMemory<u32>,
+        request: &Request,
+        add_generation_prompt: bool,
+        messages: Option<&[Value]>,
+    ) -> Res<Vec<nemochonk::Segment>> {
+        self.nemochonk_prompt_segments_with(
+            replies,
+            request,
+            add_generation_prompt,
+            messages,
+            self.system_prompt.as_deref(),
+        )
+    }
+
+    pub(super) fn nemochonk_prompt_segments_with(
+        &self,
+        replies: &ReplyMemory<u32>,
+        request: &Request,
+        add_generation_prompt: bool,
+        messages: Option<&[Value]>,
+        system_prompt: Option<&str>,
+    ) -> Res<Vec<nemochonk::Segment>> {
+        Self::nemochonk_segments(replies, request, add_generation_prompt, messages, system_prompt)
+    }
+
     pub(super) fn nemochonk_segments(
         replies: &ReplyMemory<u32>,
         request: &Request,
         add_generation_prompt: bool,
         messages: Option<&[Value]>,
+        system_prompt: Option<&str>,
     ) -> Res<Vec<nemochonk::Segment>> {
         let replies = (request.cache_control != "bypass").then_some(replies);
         let tools = if request.tool_choice.as_str() == Some("none") { &[][..] } else { Self::tools_of(request) };
@@ -68,9 +97,9 @@ impl NativeTokenizer {
                 Some(request.reasoning_effort.as_str())
             }
         });
-        let messages = messages.unwrap_or(&request.messages);
+        let messages = with_system_prompt(messages.unwrap_or(&request.messages), system_prompt);
         let mut segments = nemochonk::prompt_with_replies(
-            messages,
+            &messages,
             tools,
             effort,
             request.preserve_thinking.unwrap_or(true),

@@ -1,7 +1,8 @@
 //! Argument validation, sidecar/addon path checks, and memory/cache/state-dir layout resolution for `cli::run`.
 use super::{
     decimal, extend_tool_tails, Family, Main, CTX_DEFAULT, DRAFT_BLOCKS_FILE_MAX, HOST_RESERVE_MIB_DEFAULT,
-    INTERLEAVE_MIN_ROWS, MAX_ALL, MAX_CONVERSATION_CACHE_MIB, OTHER_BATCH_CACHE_MIB, WATCHDOG_STALL_DEFAULT,
+    INTERLEAVE_MIN_ROWS, MAX_ALL, MAX_CONVERSATION_CACHE_MIB, OTHER_BATCH_CACHE_MIB, SYSTEM_PROMPT_FILE_MAX,
+    WATCHDOG_STALL_DEFAULT,
 };
 use crate::api::{MAX_COUNT, MAX_MTP_WINDOW};
 use crate::cli::argparse::Arg;
@@ -13,6 +14,8 @@ use crate::cli::sd_notify::Notifier;
 use crate::cli::startup::{Flow, Startup};
 use crate::cli::uma_fit::{self, Dsv41ExpertStream};
 use crate::rope::{self, ROPE_ENV, YARN_REPLY_RESERVE};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 
 pub(super) struct ModeSettings {
@@ -39,6 +42,45 @@ pub(super) struct SidecarFlags {
     pub max_gib: Option<i64>,
     pub min_thinking: i64,
     pub max_thinking: Option<i64>,
+    pub system_prompt: Option<String>,
+}
+
+fn load_system_prompt_file(path: &std::path::Path) -> Result<String, String> {
+    // One open descriptor, then fstat and a bounded read on it: a path swap cannot turn the file
+    // into a FIFO or another file after the check. O_NOFOLLOW refuses symbolic links.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                format!("--system-prompt-file must be a regular file, not a symbolic link: {}", path.display())
+            } else {
+                format!("--system-prompt-file must be an existing regular file: {}: {e}", path.display())
+            }
+        })?;
+    let meta =
+        file.metadata().map_err(|e| format!("--system-prompt-file cannot be read: {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("--system-prompt-file must be a regular file: {}", path.display()));
+    }
+    if meta.len() == 0 || meta.len() > SYSTEM_PROMPT_FILE_MAX {
+        return Err(format!("--system-prompt-file must be a file of 1 to {SYSTEM_PROMPT_FILE_MAX} bytes"));
+    }
+    let mut bytes = Vec::new();
+    file.take(SYSTEM_PROMPT_FILE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("--system-prompt-file cannot be read: {}: {e}", path.display()))?;
+    if bytes.len() as u64 > SYSTEM_PROMPT_FILE_MAX {
+        return Err(format!("--system-prompt-file must be a file of 1 to {SYSTEM_PROMPT_FILE_MAX} bytes"));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("--system-prompt-file must be valid UTF-8 text: {}", path.display()))?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("--system-prompt-file must not be empty or whitespace only".into());
+    }
+    Ok(text.to_string())
 }
 
 pub(super) struct MemoryLayout {
@@ -383,6 +425,20 @@ pub(super) fn validate_sidecar_and_path_flags<S: Startup>(
             return Err(m.error(&format!("--draft-blocks must be a file of 1 to {DRAFT_BLOCKS_FILE_MAX} bytes")));
         }
     }
+    let system_prompt = match args.str("system_prompt_file") {
+        Some(raw) => {
+            let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
+            if expanded.is_empty() || expanded.len() > 4096 || expanded.chars().any(char::is_control) {
+                return Err(m.error("--system-prompt-file must be a valid file path"));
+            }
+            let path = m.fs(&expanded);
+            match load_system_prompt_file(&path) {
+                Ok(text) => Some(text),
+                Err(message) => return Err(m.error(&message)),
+            }
+        }
+        None => None,
+    };
     validate_addon_paths(m, args)?;
     let min_thinking = args.int("min_thinking_tokens").unwrap_or(0);
     if !(0..=262144).contains(&min_thinking) {
@@ -395,7 +451,7 @@ pub(super) fn validate_sidecar_and_path_flags<S: Startup>(
     if args.int("moe_top_k").is_some_and(|v| !(1..=32).contains(&v)) {
         return Err(m.error("--moe-top-k must be an integer in 1..=32"));
     }
-    Ok(SidecarFlags { draft_capture, capture_mode, draft_stats, max_gib, min_thinking, max_thinking })
+    Ok(SidecarFlags { draft_capture, capture_mode, draft_stats, max_gib, min_thinking, max_thinking, system_prompt })
 }
 
 struct ReserveBudget {

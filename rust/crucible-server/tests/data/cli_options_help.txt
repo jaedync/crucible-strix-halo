@@ -18,10 +18,10 @@ usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine 
                 [--cache-idle-minutes 0..10080] [--state-dir DIR] [--state-disk-max-temp-c N]
                 [--state-disk-gib 1..65536] [--state-disk-write-gib-per-day 0..65536|unlimited]
                 [--state-disk-write-delay-ms 0..60000] [--client-request-id-header NAME]
-                [--allowed-host HOST[:PORT]] [--lenient-fields {on,off}]
-                [--clamp-max-tokens | --no-clamp-max-tokens] [--yarn-reply-reserve 1..262144]
-                [--temperature 0..2] [--top-k N] [--top-p 0..1] [--min-p 0..1]
-                [--presence-penalty -2..2] [--frequency-penalty -2..2]
+                [--allowed-host HOST[:PORT]] [--system-prompt-file PATH]
+                [--lenient-fields {on,off}] [--clamp-max-tokens | --no-clamp-max-tokens]
+                [--yarn-reply-reserve 1..262144] [--temperature 0..2] [--top-k N] [--top-p 0..1]
+                [--min-p 0..1] [--presence-penalty -2..2] [--frequency-penalty -2..2]
                 [--repetition-penalty 0.01..2]
                 [--output-sampling-preset {none,vendor-non-thinking}]
                 [--default-max-tokens 1..262144|max] [--max-body-mib N] [--vision | --no-vision]
@@ -231,6 +231,12 @@ options:
                         strict mode is the defence against DNS rebinding, so use it where a
                         browser can reach the server, for example --allowed-host
                         127.0.0.1,localhost,[::1].
+  --system-prompt-file PATH
+                        Regular UTF-8 text file (not a symbolic link) of 1 to 65536 bytes whose
+                        trimmed content is prepended to the first system message of every chat
+                        request on every model family. Read once at startup; a missing,
+                        unreadable, empty, oversized or non-regular file stops the start before
+                        the model loads.
   --lenient-fields {on,off}
                         on: ignore an allow-list of request fields that cannot change the tokens
                         (user, metadata, neutral sampling values, docs/OPENAI_CLIENTS.md); every
