@@ -5,10 +5,10 @@ use super::http_fetch::{
     self, build_agent, build_metadata_agent, get_bytes, hex_digest, percent_encode_segment, stream_resumable_with,
     url_matches_hf_host, ResumeStatus, TransferHooks,
 };
+use super::stage_swap::{self, ensure_owned_dir, verify_owned_dir};
 use crucible_chat::pyjson;
 use crucible_chat::Value;
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
@@ -16,7 +16,6 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -455,74 +454,18 @@ pub fn default_hub_cache() -> Option<PathBuf> {
     )
 }
 
-fn my_euid() -> u32 {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
+struct RepoLockGuard {
+    _lock: stage_swap::FlockFile,
 }
-
-fn random_hex_suffix() -> Result<String, String> {
-    let mut raw = [0u8; 8];
-    SystemRandom::new()
-        .fill(&mut raw)
-        .map_err(|_| "cannot read random bytes from the system".to_string())?;
-    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn verify_owned_dir(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("refusing symlinked cache directory {}", path.display()));
-    }
-    if !meta.file_type().is_dir() {
-        return Err(format!("cache path {} is not a directory", path.display()));
-    }
-    if meta.uid() != my_euid() {
-        return Err(format!("refusing cache directory {} owned by another user", path.display()));
-    }
-    Ok(())
-}
-
-fn ensure_owned_dir(path: &Path) -> Result<(), String> {
-    if fs::symlink_metadata(path).is_err() {
-        fs::create_dir_all(path).map_err(|e| format!("mkdir {} failed: {e}", path.display()))?;
-    }
-    verify_owned_dir(path)
-}
-
-struct RepoLockGuard(File);
 
 impl RepoLockGuard {
     fn acquire(model_dir: &Path, repo_id: &str) -> Result<Self, String> {
-        let lock_path = model_dir.join(".pull.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| format!("cannot open repo lock {}: {e}", lock_path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("cannot stat repo lock {}: {e}", lock_path.display()))?;
-        if !meta.file_type().is_file() || meta.uid() != my_euid() {
-            return Err(format!("refusing untrusted repo lock {}", lock_path.display()));
-        }
-        // SAFETY: flock operates on an open regular file descriptor owned by `file`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(format!("another download is already in progress for {repo_id}"));
-        }
-        Ok(Self(file))
-    }
-}
-
-impl Drop for RepoLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: unlocks the open file description owned by `self.0` before closing it.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        stage_swap::FlockFile::acquire(
+            &model_dir.join(".pull.lock"),
+            "repo lock",
+            &format!("another download is already in progress for {repo_id}"),
+        )
+        .map(|_lock| Self { _lock })
     }
 }
 
@@ -545,7 +488,7 @@ fn read_ref_file(ref_path: &Path) -> Result<Option<String>, String> {
     if !meta.file_type().is_file() {
         return Err(format!("refusing non-regular ref file {}", ref_path.display()));
     }
-    if meta.uid() != my_euid() {
+    if meta.uid() != stage_swap::my_euid() {
         return Err(format!("refusing ref file {} owned by another user", ref_path.display()));
     }
     if meta.len() > MAX_REF_FILE_BYTES {
@@ -559,6 +502,18 @@ fn read_ref_file(ref_path: &Path) -> Result<Option<String>, String> {
         return Err(format!("ref file {} exceeds size limit", ref_path.display()));
     }
     Ok(Some(text.trim().to_string()))
+}
+
+fn verify_ref_target(ref_file: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(ref_file) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!("refusing symlinked or non-regular ref file {}", ref_file.display()));
+        }
+        if meta.uid() != stage_swap::my_euid() {
+            return Err(format!("refusing ref file {} owned by another user", ref_file.display()));
+        }
+    }
+    Ok(())
 }
 
 fn write_ref_atomic(refs_dir: &Path, revision: &str, commit: &str) -> Result<(), String> {
@@ -575,17 +530,10 @@ fn write_ref_atomic(refs_dir: &Path, revision: &str, commit: &str) -> Result<(),
         verify_owned_dir(&cur)?;
     }
     let ref_file = refs_dir.join(revision);
-    if let Ok(meta) = fs::symlink_metadata(&ref_file) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(format!("refusing symlinked or non-regular ref file {}", ref_file.display()));
-        }
-        if meta.uid() != my_euid() {
-            return Err(format!("refusing ref file {} owned by another user", ref_file.display()));
-        }
-    }
+    verify_ref_target(&ref_file)?;
     let ref_parent = ref_file.parent().ok_or_else(|| format!("ref {} has no parent", ref_file.display()))?;
     verify_owned_dir(ref_parent)?;
-    let ref_tmp = ref_parent.join(format!(".ref.{}.tmp", random_hex_suffix()?));
+    let ref_tmp = ref_parent.join(format!(".ref.{}.tmp", stage_swap::random_hex_suffix()?));
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -600,7 +548,9 @@ fn write_ref_atomic(refs_dir: &Path, revision: &str, commit: &str) -> Result<(),
             .map_err(|e| format!("write {} failed: {e}", ref_tmp.display()))?;
         drop(f);
         fs::rename(&ref_tmp, &ref_file)
-            .map_err(|e| format!("rename {} -> {} failed: {e}", ref_tmp.display(), ref_file.display()))
+            .map_err(|e| format!("rename {} -> {} failed: {e}", ref_tmp.display(), ref_file.display()))?;
+        stage_swap::sync_dir(ref_parent);
+        Ok(())
     })();
     if res.is_err() {
         let _ = fs::remove_file(&ref_tmp);
@@ -670,12 +620,11 @@ fn valid_external_engram_shard(file: &str) -> bool {
 }
 
 pub(super) fn check_external_engram_manifest(dir: &Path, expected_keys: &HashSet<String>) -> Result<usize, String> {
-    let manifest = dir.join("external_engram.json");
-    let raw = super::mtp_fetch::read_bounded_file(&manifest, MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES)
+    let mut root = stage_swap::SidecarRoot::open(dir)
+        .map_err(|_| "invalid external_engram.json size or type".to_string())?;
+    let raw = root
+        .read_file_bounded("external_engram.json", MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES)
         .map_err(|_| "invalid external_engram.json size or type")?;
-    if raw.is_empty() {
-        return Err("invalid external_engram.json size or type".into());
-    }
     let text = std::str::from_utf8(&raw).map_err(|_| "invalid external_engram.json")?;
     let doc = pyjson::loads(text).map_err(|_| "invalid external_engram.json")?;
     let map = doc
@@ -697,11 +646,8 @@ pub(super) fn check_external_engram_manifest(dir: &Path, expected_keys: &HashSet
         }
         shards.insert(file);
     }
-    let ext_dir = dir.join("external_engram");
     for file in &shards {
-        if !nonempty(&dir.join(file)) && !nonempty(&ext_dir.join(file)) {
-            return Err(format!("missing or empty external Engram shard {file:?}"));
-        }
+        root.check_shard(file)?;
     }
     Ok(shards.len())
 }
@@ -870,6 +816,30 @@ pub fn snapshot_complete(snapshot_dir: &Path) -> bool {
     check_snapshot(snapshot_dir).is_ok()
 }
 
+fn resolve_cached_commit(model_dir: &Path, spec: &RepoSpec) -> Result<Option<(String, bool)>, String> {
+    if is_commit_sha(&spec.revision) {
+        return Ok(Some((spec.revision.clone(), false)));
+    }
+    let refs_dir = model_dir.join("refs");
+    if fs::symlink_metadata(&refs_dir).is_err() {
+        return Ok(None);
+    }
+    verify_owned_dir(&refs_dir)?;
+    let mut cur = refs_dir.clone();
+    let parts: Vec<&str> = spec.revision.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(seg);
+        if fs::symlink_metadata(&cur).is_err() {
+            return Ok(None);
+        }
+        verify_owned_dir(&cur)?;
+    }
+    if let Some(c) = read_ref_file(&refs_dir.join(&spec.revision))? {
+        return Ok(Some((c, false)));
+    }
+    Ok(read_ref_file(&refs_dir.join(format!("{}.pending", spec.revision)))?.map(|c| (c, true)))
+}
+
 fn snapshot_path_checked(spec: &RepoSpec, cache_dir: &Path) -> Result<Option<PathBuf>, String> {
     if cache_dir.as_os_str().is_empty() || !cache_dir.is_absolute() {
         return Err(MISSING_CACHE_DIR_ERR.into());
@@ -879,28 +849,8 @@ fn snapshot_path_checked(spec: &RepoSpec, cache_dir: &Path) -> Result<Option<Pat
         return Ok(None);
     }
     verify_owned_dir(&model_dir)?;
-    let commit = if is_commit_sha(&spec.revision) {
-        spec.revision.clone()
-    } else {
-        let refs_dir = model_dir.join("refs");
-        if fs::symlink_metadata(&refs_dir).is_err() {
-            return Ok(None);
-        }
-        verify_owned_dir(&refs_dir)?;
-        let mut cur = refs_dir.clone();
-        let parts: Vec<&str> = spec.revision.split('/').collect();
-        for seg in &parts[..parts.len().saturating_sub(1)] {
-            cur.push(seg);
-            if fs::symlink_metadata(&cur).is_err() {
-                return Ok(None);
-            }
-            verify_owned_dir(&cur)?;
-        }
-        let ref_path = refs_dir.join(&spec.revision);
-        match read_ref_file(&ref_path)? {
-            Some(c) => c,
-            None => return Ok(None),
-        }
+    let Some((commit, from_pending)) = resolve_cached_commit(&model_dir, spec)? else {
+        return Ok(None);
     };
     if !valid_segment(&commit) {
         return Ok(None);
@@ -912,7 +862,41 @@ fn snapshot_path_checked(spec: &RepoSpec, cache_dir: &Path) -> Result<Option<Pat
     let snap = snaps_dir.join(commit);
     if fs::symlink_metadata(&snap).is_ok() {
         verify_owned_dir(&snap)?;
-        return Ok(Some(snap));
+        if !from_pending || check_snapshot(&snap).is_ok() {
+            return Ok(Some(snap));
+        }
+    }
+    Ok(None)
+}
+
+fn recover_cached_snapshot(spec: &RepoSpec, cache_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let model_dir = cache_dir.join(spec.cache_folder_name());
+    if fs::symlink_metadata(&model_dir).is_err() {
+        return Ok(None);
+    }
+    verify_owned_dir(&model_dir)?;
+    let _lock = RepoLockGuard::acquire(&model_dir, &spec.repo_id())?;
+    let Some((commit, from_pending)) = resolve_cached_commit(&model_dir, spec)? else {
+        return Ok(None);
+    };
+    if !valid_segment(&commit) {
+        return Ok(None);
+    }
+    let snaps_dir = model_dir.join("snapshots");
+    if fs::symlink_metadata(&snaps_dir).is_err() {
+        return Ok(None);
+    }
+    verify_owned_dir(&snaps_dir)?;
+    let snap_dir = snaps_dir.join(&commit);
+    let recovered = stage_swap::recover_or_clean_dir(
+        &snaps_dir,
+        &snap_dir,
+        &format!(".{commit}.old."),
+        &format!(".{commit}.tmp."),
+        snapshot_complete,
+    )?;
+    if recovered && (!from_pending || snapshot_complete(&snap_dir)) {
+        return Ok(Some(snap_dir));
     }
     Ok(None)
 }
@@ -1196,7 +1180,7 @@ fn download_blob(
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(format!("refusing symlinked or non-regular blob {}", blob_path.display()));
         }
-        if meta.uid() != my_euid() {
+        if meta.uid() != stage_swap::my_euid() {
             return Err(format!("refusing blob {} owned by another user", blob_path.display()));
         }
         if meta.len() == file.size {
@@ -1227,7 +1211,7 @@ fn download_blob(
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err(format!("refusing symlink or non-regular incomplete file {}", tmp.display()));
             }
-            if meta.uid() != my_euid() {
+            if meta.uid() != stage_swap::my_euid() {
                 return Err(format!("refusing incomplete file {} owned by another user", tmp.display()));
             }
             (meta.len(), true)
@@ -1279,7 +1263,7 @@ fn download_blob(
                         let meta = f
                             .metadata()
                             .map_err(|e| format!("stat {} failed: {e}", tmp.display()))?;
-                        if !meta.file_type().is_file() || meta.uid() != my_euid() {
+                        if !meta.file_type().is_file() || meta.uid() != stage_swap::my_euid() {
                             return Err(format!("refusing untrusted incomplete file {}", tmp.display()));
                         }
                         Ok(f)
@@ -1346,8 +1330,8 @@ fn stage_and_activate_snapshot(
     snaps_dir: &Path,
     snap_dir: &Path,
 ) -> Result<(), String> {
-    let snap_stage = snaps_dir.join(format!(".{commit}.tmp.{}", random_hex_suffix()?));
-    let snap_old = snaps_dir.join(format!(".{commit}.old.{}", random_hex_suffix()?));
+    let snap_stage = snaps_dir.join(format!(".{commit}.tmp.{}", stage_swap::random_hex_suffix()?));
+    let snap_old = snaps_dir.join(format!(".{commit}.old.{}", stage_swap::random_hex_suffix()?));
     DirBuilder::new()
         .mode(0o700)
         .create(&snap_stage)
@@ -1359,20 +1343,10 @@ fn stage_and_activate_snapshot(
         }
         check_snapshot(&snap_stage)
             .map_err(|problem| format!("incomplete snapshot {}@{commit}: {problem}", spec.repo_id()))?;
-        if let Ok(meta) = fs::symlink_metadata(snap_dir) {
-            if meta.file_type().is_symlink() {
-                return Err(format!("refusing symlinked snapshot directory {}", snap_dir.display()));
-            }
-            fs::rename(snap_dir, &snap_old).map_err(|e| format!("backup {} failed: {e}", snap_dir.display()))?;
+        if fs::symlink_metadata(snap_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("refusing symlinked snapshot directory {}", snap_dir.display()));
         }
-        if let Err(e) = fs::rename(&snap_stage, snap_dir) {
-            if fs::symlink_metadata(&snap_old).is_ok() {
-                let _ = fs::rename(&snap_old, snap_dir);
-            }
-            return Err(format!("activate {} failed: {e}", snap_dir.display()));
-        }
-        let _ = fs::remove_dir_all(&snap_old);
-        Ok(())
+        stage_swap::activate_dir_atomic(&snap_stage, snap_dir, &snap_old)
     })();
     if stage_res.is_err() {
         let _ = fs::remove_dir_all(&snap_stage);
@@ -1385,7 +1359,11 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
     if opts.cache_dir.as_os_str().is_empty() || !opts.cache_dir.is_absolute() {
         return Err(MISSING_CACHE_DIR_ERR.into());
     }
-    if let Some(existing) = snapshot_path_checked(spec, &opts.cache_dir)? {
+    let existing = match snapshot_path_checked(spec, &opts.cache_dir)? {
+        Some(p) => Some(p),
+        None => recover_cached_snapshot(spec, &opts.cache_dir)?,
+    };
+    if let Some(existing) = existing {
         match check_snapshot(&existing) {
             Ok(()) => {
                 log(&format!("crucible: using cached HF snapshot {} -> {}", spec.repo_id(), existing.display()));
@@ -1456,6 +1434,13 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
     ensure_owned_dir(&blobs_dir)?;
     ensure_owned_dir(&snaps_dir)?;
     ensure_owned_dir(&refs_dir)?;
+    stage_swap::recover_or_clean_dir(
+        &snaps_dir,
+        &snap_dir,
+        &format!(".{commit}.old."),
+        &format!(".{commit}.tmp."),
+        snapshot_complete,
+    )?;
 
     // Download and verify ALL blobs before exposing snapshots/<commit> (prevents partial commit-SHA snapshots).
     let ctx = PullCtx {
@@ -1474,9 +1459,25 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
         progress.finish_file(idx + 1, &file.path, file.size, skipped, log);
     }
 
-    stage_and_activate_snapshot(spec, &commit, &files, &blobs_dir, &snaps_dir, &snap_dir)?;
-    if !is_commit_sha(&spec.revision) {
-        write_ref_atomic(&refs_dir, &spec.revision, &commit)?;
+    let pending_rev = (!is_commit_sha(&spec.revision)).then(|| format!("{}.pending", spec.revision));
+    if let Some(ref pend) = pending_rev {
+        verify_ref_target(&refs_dir.join(&spec.revision))?;
+        write_ref_atomic(&refs_dir, pend, &commit)?;
+    }
+    if let Err(err) = stage_and_activate_snapshot(spec, &commit, &files, &blobs_dir, &snaps_dir, &snap_dir) {
+        if let Some(ref pend) = pending_rev {
+            let _ = fs::remove_file(refs_dir.join(pend));
+        }
+        return Err(err);
+    }
+    if let Some(ref pend) = pending_rev {
+        let src = refs_dir.join(pend);
+        let dst = refs_dir.join(&spec.revision);
+        verify_ref_target(&dst)?;
+        fs::rename(&src, &dst).map_err(|e| format!("rename {} -> {} failed: {e}", src.display(), dst.display()))?;
+        if let Some(parent) = dst.parent() {
+            stage_swap::sync_dir(parent);
+        }
     }
     Ok(snap_dir)
 }
@@ -2560,6 +2561,169 @@ mod tests {
         let snap = resolve_or_pull(&spec, &opts_good, &mut |_| {}).unwrap();
         assert_eq!(fs::read(snap.join("config.json")).unwrap(), cfg, "corrupt cached blob must be replaced");
         handle.join().unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ism1_q2_recover_missing_snapshot_from_old_and_pending_ref_offline() {
+        let base = std::env::temp_dir().join(format!("crucible-hf-ism1-q2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let commit = "d".repeat(40);
+        let spec = parse_repo_spec_unconditional("org/recover").unwrap();
+
+        // 1. Missing snapshots/<commit> + valid snapshots/.<commit>.old.<hex> recovers under --offline.
+        let c1 = base.join("cache-old");
+        let m1 = c1.join(spec.cache_folder_name());
+        let snaps1 = m1.join("snapshots");
+        let old1 = snaps1.join(format!(".{commit}.old.aabbccdd"));
+        let stale1 = snaps1.join(format!(".{commit}.tmp.11223344"));
+        fs::create_dir_all(&old1).unwrap();
+        fs::create_dir_all(&stale1).unwrap();
+        fs::create_dir_all(m1.join("refs")).unwrap();
+        fs::write(m1.join("refs/main"), &commit).unwrap();
+        fs::write(old1.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(old1.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(old1.join("model.safetensors"), b"weights").unwrap();
+        let opts1 = HfOptions { cache_dir: c1, offline: true, ..HfOptions::default() };
+        let recovered = resolve_or_pull(&spec, &opts1, &mut |_| {}).expect("must recover valid .old snapshot");
+        assert_eq!(recovered, snaps1.join(&commit));
+        assert!(!old1.exists());
+        assert!(!stale1.exists(), "stale .tmp dir must be pruned");
+
+        // 2. Absent refs/main + refs/main.pending + complete snapshots/<commit> resolves under --offline.
+        let c2 = base.join("cache-pending");
+        let m2 = c2.join(spec.cache_folder_name());
+        let snap2 = m2.join("snapshots").join(&commit);
+        fs::create_dir_all(&snap2).unwrap();
+        fs::create_dir_all(m2.join("refs")).unwrap();
+        fs::write(m2.join("refs/main.pending"), &commit).unwrap();
+        fs::write(snap2.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(snap2.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap2.join("model.safetensors"), b"weights").unwrap();
+        let opts2 = HfOptions { cache_dir: c2.clone(), offline: true, ..HfOptions::default() };
+        let resolved = resolve_or_pull(&spec, &opts2, &mut |_| {}).expect("refs/main.pending must resolve offline");
+        assert_eq!(resolved, snap2);
+
+        // 3. Absent refs/main + refs/main.pending + INCOMPLETE snapshots/<commit> must NOT resolve via .pending.
+        fs::remove_file(snap2.join("tokenizer.json")).unwrap();
+        assert_eq!(snapshot_path_checked(&spec, &c2).unwrap(), None);
+
+        // 4. Present refs/main takes precedence over refs/main.pending.
+        let commit_live = "e".repeat(40);
+        let snap_live = m2.join("snapshots").join(&commit_live);
+        fs::create_dir_all(&snap_live).unwrap();
+        fs::write(snap_live.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(snap_live.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_live.join("model.safetensors"), b"weights").unwrap();
+        fs::write(m2.join("refs/main"), &commit_live).unwrap();
+        assert_eq!(snapshot_path_checked(&spec, &c2).unwrap(), Some(snap_live));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sec21_external_engram_manifest_rejects_symlinks_without_fallback() {
+        use std::sync::mpsc;
+
+        let base = std::env::temp_dir().join(format!("crucible-hf-sec21-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let expected = HashSet::from([
+            "layers.1.engram.embed.weight".to_string(),
+            "layers.1.engram.embed.scale".to_string(),
+        ]);
+        let manifest_json = r#"{"weight_map":{
+            "layers.1.engram.embed.weight":"engram-01.safetensors",
+            "layers.1.engram.embed.scale":"engram-01.safetensors"
+        }}"#;
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("real_manifest.json"), manifest_json).unwrap();
+        fs::write(outside.join("engram-01.safetensors"), b"REAL_SHARD_DATA").unwrap();
+
+        // 1. Symlinked external_engram.json must fail closed.
+        let d1 = base.join("sym-manifest");
+        fs::create_dir_all(&d1).unwrap();
+        std::os::unix::fs::symlink(outside.join("real_manifest.json"), d1.join("external_engram.json")).unwrap();
+        fs::write(d1.join("engram-01.safetensors"), b"REAL_SHARD_DATA").unwrap();
+        assert!(
+            check_external_engram_manifest(&d1, &expected).is_err(),
+            "symlinked external_engram.json must be rejected"
+        );
+
+        // 2. Symlinked external_engram/ directory must fail closed.
+        let d2 = base.join("sym-dir");
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(d2.join("external_engram.json"), manifest_json).unwrap();
+        std::os::unix::fs::symlink(&outside, d2.join("external_engram")).unwrap();
+        assert!(
+            check_external_engram_manifest(&d2, &expected).is_err(),
+            "symlinked external_engram/ directory must be rejected"
+        );
+
+        // 3. Symlinked root shard must fail WITHOUT falling back to valid external_engram/ shard.
+        let d3 = base.join("sym-root-shard");
+        fs::create_dir_all(d3.join("external_engram")).unwrap();
+        fs::write(d3.join("external_engram.json"), manifest_json).unwrap();
+        fs::write(d3.join("external_engram/engram-01.safetensors"), b"NESTED_REAL").unwrap();
+        std::os::unix::fs::symlink(outside.join("engram-01.safetensors"), d3.join("engram-01.safetensors")).unwrap();
+        assert!(
+            check_external_engram_manifest(&d3, &expected).is_err(),
+            "symlinked root shard must fail without falling back to external_engram/"
+        );
+        // Dangling root symlink must ALSO fail on ELOOP without falling back to valid nested shard.
+        fs::remove_file(d3.join("engram-01.safetensors")).unwrap();
+        std::os::unix::fs::symlink(base.join("does-not-exist"), d3.join("engram-01.safetensors")).unwrap();
+        assert!(
+            check_external_engram_manifest(&d3, &expected).is_err(),
+            "dangling root shard symlink must fail on ELOOP without falling back"
+        );
+
+        // 4. Symlinked nested shard under external_engram/ must fail closed.
+        let d4 = base.join("sym-nested-shard");
+        fs::create_dir_all(d4.join("external_engram")).unwrap();
+        fs::write(d4.join("external_engram.json"), manifest_json).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("engram-01.safetensors"),
+            d4.join("external_engram/engram-01.safetensors"),
+        )
+        .unwrap();
+        assert!(
+            check_external_engram_manifest(&d4, &expected).is_err(),
+            "symlinked nested shard must be rejected"
+        );
+
+        // 5. FIFO shard at root must fail closed without blocking (and without fallback).
+        let d5 = base.join("fifo-shard");
+        fs::create_dir_all(d5.join("external_engram")).unwrap();
+        fs::write(d5.join("external_engram.json"), manifest_json).unwrap();
+        fs::write(d5.join("external_engram/engram-01.safetensors"), b"NESTED_REAL").unwrap();
+        let fifo = d5.join("engram-01.safetensors");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let d5_clone = d5.clone();
+        let exp_clone = expected.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(check_external_engram_manifest(&d5_clone, &exp_clone));
+        });
+        let res = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("check_external_engram_manifest blocked on FIFO shard");
+            }
+        };
+        assert!(res.is_err(), "FIFO shard must fail closed without falling back");
 
         let _ = fs::remove_dir_all(&base);
     }
