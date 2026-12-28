@@ -1,14 +1,14 @@
 # tools: charter
 
-Gate runners, build records, layout checks, CLI tooling, qualification harnesses, and measurement scripts.
+Gate runners, build records, layout checks, CLI tools, qualification harnesses, and measurement scripts.
 Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 
 ## Interface
 
-- `gates.py`: gate runner (`python3 tools/gates.py --help`). Do not edit it in a tree where a gate runs.
+- `gates.py`: gate runner (`python3 tools/gates.py --help`). Do not edit it while a gate runs.
 - `layout.py` and `layout_map.tsv`: engine module rank map and include rules.
 - `work_paths.py` and `work_paths.sh`: shared work directory layout (`WORK_DIR`, default `~/crucible-work`).
-- `gpu-run`: single-lock stand-in for a GPU job queue. Copy it to `$WORK_DIR/bin/gpu-run` or replace it with a queue binary sharing its CLI.
+- `gpu-run`: single-lock stand-in for a GPU job queue. Copy it to `$WORK_DIR/bin/gpu-run` or replace it with a queue binary that uses the same CLI.
 - `tok.py`: tokenize prompts with a checkpoint tokenizer.
 - `h2h_decode.py`: HTTP comparison harness across servers.
 
@@ -38,9 +38,9 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 
 - Extend shared tools instead of duplicating scripts across directories.
 - Source-hashing tools scan recursively so directory moves require no edits.
-- Use synthetic content only; keep prompt text and transcripts out of tool outputs.
+- Use synthetic content only. Keep prompt text and transcripts out of tool outputs.
 
 ## Allowed imports and switches
 
-- Tools use the Python standard library and `requirements-cpu.txt`, and may read any repository file.
+- Tools use the Python standard library and `requirements-cpu.txt` (or their subfolder package list). Tools can read any repository file.
 - Tool options are CLI flags. Engine environment switches use the registry names in `engine/switches.h`.

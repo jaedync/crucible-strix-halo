@@ -1,44 +1,44 @@
 # Agent conversation fixtures
 
-These are scripted cache-performance fixtures, not model-generated conversations or a quality benchmark.
-Each case has three request turns and a fixed history of user, assistant, and tool messages.
-The system prompt includes tool definitions through the checkpoint's real Jinja template.
-The code context contains deterministic cache tests.
+Parent: [bench/suite/README.md](../README.md).
 
-The final request sizes are near 4K, 16K, and 30K tokens.
-Each later request adds about 1,500 tokens.
-Whole code records are preserved, so lengths need not equal the target exactly.
+These fixtures test multi-turn cache performance with scripted user, assistant, and tool messages.
+They are not model-generated chats or quality benchmarks.
+Each case has three turns near 4K, 16K, and 30K final tokens (+1,500 tokens per turn).
+Whole code records stay intact, so token counts stay close to the target rather than exact.
 
-For each turn:
+## Fixture files
 
-- `turn-N.json` contains raw messages, tools, and the thinking setting.
-- `turn-N.ids.txt` contains the exact complete request IDs.
-- `manifest.json` records both hashes, the token count, and the common prefix with the preceding request.
-- `cache_prefix_tokens` marks the stable boundary before the assistant generation suffix.
+Each scenario folder (`4k/`, `16k/`, `30k/`) stores three turns built through the checkpoint's Jinja template with `enable_thinking=False`:
 
-The generator obtains that boundary with `add_generation_prompt=False`.
-It asserts that those IDs form an exact prefix of the full generation request.
-It uses `enable_thinking=False` and the checkpoint's own tool-call formatting.
-The current HTTP chat API rejects tool messages. Use the direct engine protocol for these IDs.
+- `turn-N.json`: raw messages, tool definitions, and thinking setting.
+- `turn-N.ids.txt`: complete prompt token IDs.
+- `manifest.json`: SHA-256 hashes, token counts, and common prefix lengths.
+- `cache_prefix_tokens`: stable boundary before the assistant generation suffix, computed with `add_generation_prompt=False` and checked as an exact prefix of the full request.
 
-The requested state-cache protocol is:
+The Rust HTTP chat API accepts `tool` messages when assistant tool calls include `id` and tool messages include `tool_call_id`.
+These fixture JSON files omit both IDs, so the HTTP API rejects them. Send these token IDs through the direct engine serve protocol instead.
+
+## Direct serve protocol
+
+Each request uses the JSON-lines serve protocol:
 
 ```json
 {"ids":[1,2,3],"max_tokens":1,"spec":0,"stop_ids":[],"cache_prefix_tokens":2,"cache_control":"auto"}
 ```
 
-Use `bypass` instead of `auto` for uncached comparisons.
-Use `refresh` to write a fresh cache without reuse.
-These cache fields require the statecache branch; the old serve parser rejects them.
+- `auto`: reuse matching cached prefixes and update cache state.
+- `bypass`: run uncached for baseline comparisons.
+- `refresh`: write a fresh cache entry without reusing an earlier one.
 
-Later histories use scripted assistant answers, not the IDs generated during timing.
-The runner must record the actual cached prefix and misses. It must not claim every suffix is a cache hit.
-Changing the template, thinking setting, or tools can change the exact prefix.
+Current engine serve parsers accept and validate `cache_control` and `cache_prefix_tokens`.
+For older engine builds without those fields, run `bench/suite/run.py serve` with `--legacy-protocol --cache-control bypass`.
+Later turns use fixed assistant replies rather than timed output IDs.
+The runner records actual cached tokens and misses; template, thinking, or tool changes alter the prefix boundary.
 
-Regenerate on the test machine without a GPU.
+## Regenerate fixtures
 
-`$WORK_DIR` and the `WORK_` variables come from `tools/work_paths.sh`.
-Run `. tools/work_paths.sh` in a checkout before the commands.
+Regenerate on CPU after loading `tools/work_paths.sh` (see [bench/suite/README.md](../README.md)):
 
 ```bash
 $WORK_REFENV_PYTHON bench/suite/conversation_generate.py "$CKPT"
