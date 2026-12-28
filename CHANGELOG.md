@@ -56,10 +56,10 @@ The scheduler runs one prefill pass per turn so it can process short requests an
 - Each slot retries the prefix restore before its first prefill pass (#512). It can then reuse a snapshot that another slot just saved.
   The `restored` field in `batch_end` reports the number of rows copied.
 
-### Hy4.1-flash decode
+### Hy4.1-flash prefill and decode
 
 The kernels reuse attention tiles and process pairs of EXL3 projections together (#503).
-Decode throughput rose **3.38%** (geometric mean) across eight workloads in paired A/B/B/A tests on a Radeon 8060S.
+Throughput rose **3.38%** (geometric mean) across eight prefill and decode workloads in paired A/B/B/A tests on a Radeon 8060S.
 All 207 kernels had zero register spills.
 
 | Streams | Decode method | Throughput |
@@ -67,7 +67,7 @@ All 207 kernels had zero register spills.
 | 1 | Plain | 19.25 tok/s |
 | 1 | Speculative, EXL3 | 47.60 tok/s |
 | 1 | Speculative, BF16 | 55.13 tok/s |
-| 4 | Speculative | 67.21 tok/s |
+| 4 | Speculative | 67.21 tok/s total across four streams |
 
 ### Tool calls, thinking budgets and queue time
 
