@@ -192,14 +192,14 @@ pub fn const_string(value: &str) -> Value {
 }
 
 // engine/runtime/constraint_helper.h: kMaxSpecBytes applies to compact UTF-8, including tag syntax.
-const MAX_SPEC_BYTES: usize = 1 << 20;
+pub(crate) const MAX_SPEC_BYTES: usize = 1 << 20;
 
 fn spec_limit(field: &str) -> ApiError {
     grammar_limits::over("kMaxSpecBytes", MAX_SPEC_BYTES, field, "bytes of compact grammar JSON")
 }
 
 // Measure before serializing the full spec. Use the wire encoder for escapes, numbers and Unicode.
-fn compact_bytes(value: &Value) -> Result<usize, ApiError> {
+pub(crate) fn compact_bytes(value: &Value) -> Result<usize, ApiError> {
     let mut pending = vec![value];
     let mut bytes = 0;
     let mut quoted = String::new();
@@ -235,14 +235,18 @@ fn compact_spec(value: &Value, field: &str) -> Result<String, ApiError> {
 
 // Count standalone parameter schemas separately from the source document. Each one carries its
 // own reachable definitions. Check formats before grammar_schema rewrites them as engine regexes.
-#[derive(Default)]
-struct TagBudget {
-    grammar: GrammarBudget,
+#[derive(Clone, Default)]
+pub(crate) struct TagBudget {
+    pub(crate) grammar: GrammarBudget,
     bytes: usize,
-    repeat: bool,
+    pub(crate) repeat: bool,
 }
 
 impl TagBudget {
+    pub(crate) fn new(repeat: bool, grammar: GrammarBudget) -> Self {
+        Self { grammar, bytes: 0, repeat }
+    }
+
     fn charge(&mut self, item: &Value) -> Result<(), ApiError> {
         let copies = if self.repeat { 2 } else { 1 };
         self.bytes += compact_bytes(item)? * copies;
@@ -250,6 +254,285 @@ impl TagBudget {
             return Err(spec_limit("tools"));
         }
         Ok(())
+    }
+}
+
+/// The call-tag wire form of a checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallForm {
+    Qwen,
+    Hy4,
+    DeepSeekV41,
+    NemoChonk,
+}
+
+/// The structural shape selected by tool_choice (excluding "none", which builds no call grammar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChoiceKind {
+    Auto,
+    Required,
+    Named,
+}
+
+/// Exact compact UTF-8 byte accounting for the final structural_tag envelope in [constraint].
+#[derive(Clone, Debug)]
+pub(crate) struct SpecBudget {
+    form: CallForm,
+    choice: ChoiceKind,
+    parallel: bool,
+    answer_bytes: Option<usize>,
+    tag_count: usize,
+    tag_bytes: usize,
+    strict_count: usize,
+    strict_bodies_bytes: usize,
+    loose_count: usize,
+    loose_names_bytes: usize,
+}
+
+fn slot_bytes(template: &Value, slots: usize, inner: usize) -> Result<usize, ApiError> {
+    Ok(compact_bytes(template)? - 4 * slots + inner)
+}
+
+fn list_bytes(template: &Value, count: usize, items: usize) -> Result<usize, ApiError> {
+    Ok(compact_bytes(template)? + items + count.saturating_sub(1))
+}
+
+fn one_of_bytes(count: usize, items: usize) -> Result<usize, ApiError> {
+    if count <= 1 {
+        return Ok(items);
+    }
+    list_bytes(&Value::Dict(dict! {"type" => "or", "elements" => Vec::<Value>::new()}), count, items)
+}
+
+fn pair_bytes(kind: &str, a: usize, b: usize) -> Result<usize, ApiError> {
+    slot_bytes(&Value::Dict(dict! {"type" => kind, "elements" => vec![Value::Null, Value::Null]}), 2, a + b)
+}
+
+fn nemo_tool_calls_token() -> Value {
+    Value::Dict(dict! {"type" => "token", "token" => i64::from(crucible_chat::nemochonk::TOOL_CALLS)})
+}
+
+fn nemo_body_bytes(call_tag: &Value) -> Result<usize, ApiError> {
+    let prefix = compact_bytes(&nemo_tool_calls_token())? + 1;
+    Ok(compact_bytes(call_tag)?.saturating_sub(prefix))
+}
+
+pub(crate) fn call_format_for(
+    form: CallForm,
+    tool: &Value,
+    strict: bool,
+    tags: &mut TagBudget,
+) -> Result<Value, ApiError> {
+    match form {
+        CallForm::Qwen => call_format_with(tool, strict, tags),
+        CallForm::Hy4 => hy4::call_format_with(tool, strict, tags),
+        CallForm::DeepSeekV41 => deepseekv41::call_format_with(tool, strict, tags),
+        CallForm::NemoChonk => nemochonk::call_format(tool, strict),
+    }
+}
+
+pub(crate) fn answer_format_bytes(answer: &Answer) -> Result<usize, ApiError> {
+    compact_bytes(&answer_format(answer))
+}
+
+impl SpecBudget {
+    pub(crate) fn new(form: CallForm, choice: ChoiceKind, parallel: bool, answer_bytes: Option<usize>) -> Self {
+        Self {
+            form,
+            choice,
+            parallel,
+            answer_bytes,
+            tag_count: 0,
+            tag_bytes: 0,
+            strict_count: 0,
+            strict_bodies_bytes: 0,
+            loose_count: 0,
+            loose_names_bytes: 0,
+        }
+    }
+
+    pub(crate) fn add_loose(&mut self, tool: &Value) -> Result<(), ApiError> {
+        if self.form == CallForm::NemoChonk {
+            self.loose_count += 1;
+            self.loose_names_bytes += compact_bytes(&const_string(function_name(tool)))?;
+            return Ok(());
+        }
+        let mut unused = TagBudget::default();
+        self.tag_count += 1;
+        self.tag_bytes += compact_bytes(&call_format_for(self.form, tool, false, &mut unused)?)?;
+        Ok(())
+    }
+
+    pub(crate) fn add_strict(&mut self, call_tag: &Value) -> Result<(), ApiError> {
+        if self.form == CallForm::NemoChonk {
+            self.strict_count += 1;
+            self.strict_bodies_bytes += nemo_body_bytes(call_tag)?;
+            return Ok(());
+        }
+        self.tag_count += 1;
+        self.tag_bytes += compact_bytes(call_tag)?;
+        Ok(())
+    }
+
+    pub(crate) fn promote_to_strict(&mut self, tool: &Value, call_tag: &Value) -> Result<(), ApiError> {
+        if self.form == CallForm::NemoChonk {
+            let name_bytes = compact_bytes(&const_string(function_name(tool)))?;
+            self.loose_count = self.loose_count.saturating_sub(1);
+            self.loose_names_bytes = self.loose_names_bytes.saturating_sub(name_bytes);
+            self.strict_count += 1;
+            self.strict_bodies_bytes += nemo_body_bytes(call_tag)?;
+            return Ok(());
+        }
+        let mut unused = TagBudget::default();
+        let old = compact_bytes(&call_format_for(self.form, tool, false, &mut unused)?)?;
+        let new = compact_bytes(call_tag)?;
+        self.tag_bytes = self.tag_bytes.saturating_sub(old) + new;
+        Ok(())
+    }
+
+    pub(crate) fn strict_floor_exceeds_limit(&self) -> bool {
+        if self.answer_bytes.is_some_and(|bytes| bytes > MAX_SPEC_BYTES) {
+            return true;
+        }
+        if self.form == CallForm::NemoChonk {
+            let copies = if self.choice != ChoiceKind::Named && self.parallel { 2 } else { 1 };
+            return self.strict_bodies_bytes.saturating_mul(copies) > MAX_SPEC_BYTES;
+        }
+        false
+    }
+
+    pub(crate) fn fits(&self) -> Result<bool, ApiError> {
+        Ok(self.spec_bytes()? <= MAX_SPEC_BYTES)
+    }
+
+    pub(crate) fn spec_bytes(&self) -> Result<usize, ApiError> {
+        let format_bytes = match self.form {
+            CallForm::Qwen => self.qwen_format_bytes()?,
+            CallForm::Hy4 => self.block_format_bytes(
+                "",
+                crucible_chat::tools::hy4::CALLS,
+                crucible_chat::tools::hy4::CALLS,
+                crucible_chat::tools::hy4::CALLS_END,
+            )?,
+            CallForm::DeepSeekV41 => {
+                let open = format!("{}\n", crucible_chat::deepseekv41::CALLS_OPEN);
+                let close = format!("\n{}", crucible_chat::deepseekv41::CALLS_CLOSE);
+                self.block_format_bytes("\n", crucible_chat::deepseekv41::CALLS_OPEN, &open, &close)?
+            }
+            CallForm::NemoChonk => self.nemo_format_bytes()?,
+        };
+        let Some(format_bytes) = format_bytes else {
+            return Ok(0);
+        };
+        slot_bytes(&Value::Dict(dict! {"type" => "structural_tag", "format" => Value::Null}), 1, format_bytes)
+    }
+
+    fn qwen_format_bytes(&self) -> Result<Option<usize>, ApiError> {
+        if self.tag_count == 0 {
+            return Ok(None);
+        }
+        let one = one_of_bytes(self.tag_count, self.tag_bytes)?;
+        let star = |inner| slot_bytes(&star_after_newline(Value::Null), 1, inner);
+        let format = match self.choice {
+            ChoiceKind::Named => self.tag_bytes,
+            ChoiceKind::Required if self.parallel => pair_bytes("sequence", one, star(one)?)?,
+            ChoiceKind::Required => one,
+            ChoiceKind::Auto => {
+                let first_tpl = Value::Dict(dict! {
+                    "type" => "triggered_tags", "triggers" => vec![Value::str("<tool_call>")],
+                    "tags" => Vec::<Value>::new(), "at_least_one" => self.answer_bytes.is_some(),
+                    "stop_after_first" => true,
+                });
+                let first = list_bytes(&first_tpl, self.tag_count, self.tag_bytes)?;
+                let calls = if self.parallel { pair_bytes("sequence", first, star(one)?)? } else { first };
+                match self.answer_bytes {
+                    Some(answer) => pair_bytes("or", answer, calls)?,
+                    None => calls,
+                }
+            }
+        };
+        Ok(Some(format))
+    }
+
+    fn block_format_bytes(
+        &self,
+        separator: &str,
+        trigger: &str,
+        open: &str,
+        close: &str,
+    ) -> Result<Option<usize>, ApiError> {
+        if self.tag_count == 0 {
+            return Ok(None);
+        }
+        let calls_tpl = Value::Dict(dict! {
+            "type" => "tags_with_separator", "tags" => Vec::<Value>::new(), "separator" => separator,
+            "at_least_one" => true, "stop_after_first" => self.choice == ChoiceKind::Named || !self.parallel,
+        });
+        let calls = list_bytes(&calls_tpl, self.tag_count, self.tag_bytes)?;
+        let format = if self.choice == ChoiceKind::Auto {
+            let block_tpl = Value::Dict(dict! {"type" => "tag", "begin" => open, "content" => Value::Null, "end" => close});
+            let block = slot_bytes(&block_tpl, 1, calls)?;
+            let trig_tpl = Value::Dict(dict! {
+                "type" => "triggered_tags", "triggers" => vec![Value::str(trigger)],
+                "tags" => vec![Value::Null], "at_least_one" => self.answer_bytes.is_some(),
+                "stop_after_first" => true,
+            });
+            let trig = slot_bytes(&trig_tpl, 1, block)?;
+            match self.answer_bytes {
+                Some(answer) => pair_bytes("or", answer, trig)?,
+                None => trig,
+            }
+        } else {
+            let seq_tpl = Value::Dict(dict! {
+                "type" => "sequence", "elements" => vec![const_string(open), Value::Null, const_string(close)],
+            });
+            slot_bytes(&seq_tpl, 1, calls)?
+        };
+        Ok(Some(format))
+    }
+
+    fn nemo_format_bytes(&self) -> Result<Option<usize>, ApiError> {
+        let total_bodies = self.strict_count + usize::from(self.loose_count > 0);
+        if total_bodies == 0 {
+            return Ok(None);
+        }
+        let tok_args = Value::Dict(dict! {"type" => "token", "token" => i64::from(crucible_chat::nemochonk::ARGS)});
+        let loose_body = if self.loose_count == 0 {
+            0
+        } else {
+            let names = one_of_bytes(self.loose_count, self.loose_names_bytes)?;
+            let any_obj = Value::Dict(dict! {
+                "type" => "json_schema", "json_schema" => dict! {"type" => "object"},
+                "max_whitespace_cnt" => MAX_WHITESPACE,
+            });
+            let body_tpl = Value::Dict(dict! {"type" => "sequence", "elements" => vec![Value::Null, tok_args, any_obj]});
+            slot_bytes(&body_tpl, 1, names)?
+        };
+        let one_body = one_of_bytes(total_bodies, self.strict_bodies_bytes + loose_body)?;
+        let one_call_tpl =
+            Value::Dict(dict! {"type" => "sequence", "elements" => vec![nemo_tool_calls_token(), Value::Null]});
+        let one_call = slot_bytes(&one_call_tpl, 1, one_body)?;
+        let allow_more = self.choice != ChoiceKind::Named && self.parallel;
+        let star_call = slot_bytes(&Value::Dict(dict! {"type" => "star", "content" => Value::Null}), 1, one_call)?;
+        let calls_seq = if allow_more { pair_bytes("sequence", one_call, star_call)? } else { one_call };
+        let format = match (self.choice, self.answer_bytes) {
+            (ChoiceKind::Auto, Some(answer)) => pair_bytes("or", answer, calls_seq)?,
+            (ChoiceKind::Auto, None) => {
+                let after = if allow_more { pair_bytes("sequence", one_body, star_call)? } else { one_body };
+                let dispatch_tpl = Value::Dict(dict! {
+                    "type" => "token_dispatch",
+                    "rules" => vec![Value::List(vec![
+                        Value::Int(i64::from(crucible_chat::nemochonk::TOOL_CALLS)),
+                        Value::Null,
+                    ])],
+                    "loop" => false,
+                    "exclude_tokens" => vec![Value::Int(i64::from(crucible_chat::nemochonk::ARGS))],
+                });
+                slot_bytes(&dispatch_tpl, 1, after)?
+            }
+            _ => calls_seq,
+        };
+        Ok(Some(format))
     }
 }
 
@@ -270,7 +553,7 @@ fn parameter_schema<'a>(schema: &'a Value, root: &Value) -> Cow<'a, Value> {
             }
         }
         pending.extend([d.get("items"), d.get("additionalProperties")].into_iter().flatten());
-        let Some(Value::Str(reference)) = d.get("$ref") else { continue };
+        let Some(reference) = d.get("$ref").and_then(Value::as_str).filter(|r| r.starts_with("#/")) else { continue };
         let path = schema_exact::ref_path(reference);
         let [map, name, ..] = path.as_slice() else { continue };
         let Some(i) = MAPS.iter().position(|key| key == map) else { continue };
@@ -508,7 +791,7 @@ pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
     call_format_with(tool, strict, &mut TagBudget::default())
 }
 
-fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget) -> Result<Value, ApiError> {
+pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget) -> Result<Value, ApiError> {
     let name = function_name(tool);
     let (begin, end) = (format!("<tool_call>\n<function={name}>\n"), "</function>\n</tool_call>");
     if !strict {
@@ -1339,6 +1622,130 @@ mod tests {
         let sub = parameter_schema(&schema, &root);
         let defs = sub.get("$defs").unwrap().as_dict().unwrap();
         assert_eq!(defs.keys().map(String::as_str).collect::<Vec<_>>(), ["z", "a"]);
+    }
+
+    #[test]
+    fn parameter_schema_ignores_non_local_references() {
+        let root = v(r#"{"$defs":{"a":{"type":"integer"}},"definitions":{"b":{"type":"boolean"}}}"#);
+        for reference in ["xx$defs/a", "http://example.com/$defs/a", "yydefinitions/b", "#$defs/a"] {
+            let schema = Value::Dict(dict! {"$ref" => reference});
+            let sub = parameter_schema(&schema, &root);
+            assert!(sub.get("$defs").is_none(), "non-local ref pulled $defs: {reference}");
+            assert!(sub.get("definitions").is_none(), "non-local ref pulled definitions: {reference}");
+        }
+    }
+
+    #[test]
+    fn spec_budget_matches_serialized_constraint_across_all_forms() {
+        let mk_tool = |name: &str, strict: bool, empty: bool| {
+            let params = if empty {
+                v(r#"{"type":"object","properties":{}}"#)
+            } else {
+                v(r#"{"type":"object","properties":{"n":{"type":"integer","description":"雪\n1"}},"required":["n"]}"#)
+            };
+            Value::Dict(dict! {
+                "type" => "function",
+                "function" => dict! {"name" => name, "strict" => strict, "parameters" => params},
+            })
+        };
+        let tool_sets = vec![
+            vec![mk_tool("t0", true, false)],
+            vec![mk_tool("t0", true, true), mk_tool("t1", false, false)],
+            vec![mk_tool("t0", true, false), mk_tool("t1", true, true)],
+            vec![mk_tool("t0", true, false), mk_tool("t1", false, false), mk_tool("t2", false, false)],
+            vec![
+                mk_tool("t0", true, false),
+                mk_tool("t1", true, false),
+                mk_tool("t2", false, false),
+                mk_tool("t3", false, false),
+            ],
+        ];
+        let ans_schema = v(r#"{"type":"object","properties":{"ip":{"type":"string","format":"ipv6","title":"雪"}},"additionalProperties":false}"#);
+        let answers: Vec<(Option<Value>, Option<Answer>)> = vec![
+            (None, None),
+            (Some(v(r#"{"type":"json_object"}"#)), Some(Answer::JsonObject)),
+            (
+                Some(Value::Dict(dict! {
+                    "type" => "json_schema",
+                    "json_schema" => dict! {"name" => "a", "schema" => ans_schema.clone()},
+                })),
+                Some(Answer::JsonSchema(ans_schema)),
+            ),
+        ];
+        let choices = [
+            (ChoiceKind::Auto, Value::str("auto")),
+            (ChoiceKind::Required, Value::str("required")),
+            (ChoiceKind::Named, v(r#"{"type":"function","function":{"name":"t0"}}"#)),
+        ];
+        let forms = [
+            (CallForm::Qwen, None),
+            (CallForm::Hy4, Some("hy4")),
+            (CallForm::DeepSeekV41, Some("deepseekv41")),
+            (CallForm::NemoChonk, Some("nemochonk")),
+        ];
+        for (call_form, form_name) in forms {
+            for (kind, choice_val) in &choices {
+                for parallel in [false, true] {
+                    for (ans_json, ans_val) in &answers {
+                        for tools in &tool_sets {
+                            let mut req = dict! {
+                                "tools" => tools.clone(),
+                                "tool_choice" => choice_val.clone(),
+                                "parallel_tool_calls" => parallel,
+                            };
+                            if let Some(rf) = ans_json {
+                                req.insert("response_format".into(), rf.clone());
+                            }
+                            let built = testing::chat_form(&Value::Dict(req), form_name).unwrap().unwrap();
+                            let actual_len = built.get("spec").unwrap().as_str().unwrap().len();
+                            let answer_bytes = if *kind == ChoiceKind::Auto {
+                                ans_val.as_ref().map(|a| answer_format_bytes(a).unwrap())
+                            } else {
+                                None
+                            };
+                            // Build SpecBudget both directly and via promote_to_strict from all-loose.
+                            let mut direct = SpecBudget::new(call_form, *kind, parallel, answer_bytes);
+                            let mut promoted = SpecBudget::new(call_form, *kind, parallel, answer_bytes);
+                            let selected: Vec<&Value> = tools
+                                .iter()
+                                .filter(|t| *kind != ChoiceKind::Named || function_name(t) == "t0")
+                                .collect();
+                            for tool in &selected {
+                                promoted.add_loose(tool).unwrap();
+                                if is_strict(tool) {
+                                    let mut tags = TagBudget::default();
+                                    let tag = call_format_for(call_form, tool, true, &mut tags).unwrap();
+                                    direct.add_strict(&tag).unwrap();
+                                } else {
+                                    direct.add_loose(tool).unwrap();
+                                }
+                            }
+                            for tool in &selected {
+                                if is_strict(tool) {
+                                    let mut tags = TagBudget::default();
+                                    let tag = call_format_for(call_form, tool, true, &mut tags).unwrap();
+                                    promoted.promote_to_strict(tool, &tag).unwrap();
+                                }
+                            }
+                            assert_eq!(
+                                direct.spec_bytes().unwrap(),
+                                actual_len,
+                                "direct mismatch: {call_form:?} {kind:?} parallel={parallel} ans={} tools={}",
+                                ans_val.is_some(),
+                                tools.len()
+                            );
+                            assert_eq!(
+                                promoted.spec_bytes().unwrap(),
+                                actual_len,
+                                "promoted mismatch: {call_form:?} {kind:?} parallel={parallel} ans={} tools={}",
+                                ans_val.is_some(),
+                                tools.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

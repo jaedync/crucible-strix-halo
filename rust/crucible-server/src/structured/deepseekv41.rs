@@ -73,7 +73,7 @@ pub fn call_format(tool: &Value, strict: bool) -> Result<Value, ApiError> {
     call_format_with(tool, strict, &mut TagBudget::default())
 }
 
-fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget) -> Result<Value, ApiError> {
+pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget) -> Result<Value, ApiError> {
     let name = function_name(tool);
     if !is_safe_dsml_attr(name) {
         return Err(
