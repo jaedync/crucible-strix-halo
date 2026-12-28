@@ -23,7 +23,7 @@ impl PyError {
 
 /// Path.read_text(encoding="utf-8")
 pub(super) fn read_text(path: &Path) -> Result<String, PyError> {
-    let bytes = std::fs::read(path).map_err(|e| PyError {
+    let bytes = crate::cli::mtp_fetch::read_bounded_file(path, crate::cli::mtp_fetch::MAX_INDEX_BYTES).map_err(|e| PyError {
         kind: crate::cli::sd_notify::os_error_name(e.raw_os_error()),
         text: format!(
             "[Errno {}] {}: {}",
@@ -145,5 +145,59 @@ pub(super) fn eos_token_ids(
             })
             .collect(),
         Some(other) => Err(format!("{label} invalid eos_token_id: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs::{self, File, OpenOptions};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn vtf09_read_text_rejects_fifo_and_oversized_file() {
+        let dir = std::env::temp_dir().join(format!("crucible-vtf09-fmtjson-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. FIFO must fail immediately without blocking.
+        let fifo = dir.join("config.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_text(&fifo_clone));
+        });
+        let fifo_res = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("formats::json::read_text blocked on FIFO");
+            }
+        };
+        let err = fifo_res.expect_err("FIFO must fail");
+        assert_eq!(err.kind, "OSError");
+        fs::remove_file(&fifo).unwrap();
+
+        // 2. Oversized > 8 MiB file must fail with EFBIG (OSError).
+        let big = dir.join("big.json");
+        let f = File::create(&big).unwrap();
+        f.set_len((8 << 20) + 1).unwrap();
+        drop(f);
+        let err = read_text(&big).expect_err("oversized file must fail");
+        assert_eq!(err.kind, "OSError");
+        assert!(err.text.contains(&format!("[Errno {}]", libc::EFBIG)), "err={err:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

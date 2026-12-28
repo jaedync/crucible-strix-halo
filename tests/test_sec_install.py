@@ -701,5 +701,327 @@ class PackageNamesMore(unittest.TestCase):
         self.assertEqual(w.calls("sudo"), ["sudo apt-get update", "sudo apt-get install -y curl"])
 
 
+class InstallHardeningMore(unittest.TestCase):
+    """PR-11 hardening tests for CI-M0, CI-M3, and CI-L1 in install.sh."""
+
+    def setUp(self):
+        self.w = ish.Env(self)
+
+    def _compile_elf_with_interp(self, interp_path: Path) -> bytes:
+        if not shutil.which("cc"):
+            self.skipTest("needs a C compiler")
+        cc_dir = self.w.t / "cc_interp"
+        cc_dir.mkdir(exist_ok=True)
+        src = cc_dir / "main.c"
+        out = cc_dir / "engine"
+        src.write_text("int main(void) { return 0; }\n")
+        r = ish.run(["cc", str(src), f"-Wl,--dynamic-linker,{interp_path}", "-o", str(out)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return out.read_bytes()
+
+    def test_ci_m0_dir_state_rejects_live_and_dangling_symlinks(self):
+        real_empty = self.w.t / "real-empty"
+        real_empty.mkdir()
+        for label, target in (("live", real_empty), ("dangling", self.w.t / "does-not-exist")):
+            with self.subTest(label=label):
+                if self.w.dir.exists() or self.w.dir.is_symlink():
+                    if self.w.dir.is_dir() and not self.w.dir.is_symlink():
+                        shutil.rmtree(self.w.dir)
+                    else:
+                        self.w.dir.unlink()
+                self.w.dir.symlink_to(target)
+                r = self.w.install("--yes")
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(self.w.calls("curl"), [])
+                self.assertEqual(list(real_empty.iterdir()), [])
+
+    def test_ci_m0_dir_state_rejects_foreign_owned_empty_dir(self):
+        self.w.dir.mkdir()
+        real_stat = shutil.which("stat")
+        shim = self.w.shims / "stat"
+        shim.write_text(
+            f'#!/bin/sh\nfor a in "$@"; do\n'
+            f'  if [ "$a" = "{self.w.dir}" ]; then echo 65534; exit 0; fi\n'
+            f'done\nexec "{real_stat}" "$@"\n'
+        )
+        shim.chmod(0o755)
+        r = self.w.install("--yes")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.w.calls("curl"), [])
+
+    def test_ci_m0_get_source_uses_mv_T_and_rejects_raced_prepopulated_dir(self):
+        rogue_ran = self.w.home / "rogue.ran"
+        curl_shim = self.w.shims / "curl"
+        real_curl = shutil.which("curl")
+        # Simulate a local attacker populating $DIR during the download window.
+        curl_shim.write_text(
+            f'#!/bin/sh\n'
+            f'printf "curl %s\\n" "$*" >> "{self.w.log}"\n'
+            f'case "$*" in *.tar.gz*)\n'
+            f'  mkdir -p "{self.w.dir}/build"\n'
+            f'  printf "#!/bin/sh\\necho pwn > \\"{rogue_ran}\\"\\n" > "{self.w.dir}/crucible"\n'
+            f'  chmod +x "{self.w.dir}/crucible"\n'
+            f'  printf "fake" > "{self.w.dir}/build/crucible"\n'
+            f'  ;;\nesac\n'
+            f'exec "{real_curl}" "$@"\n'
+        )
+        curl_shim.chmod(0o755)
+        r = self.w.install("--yes")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertFalse(rogue_ran.exists(), "rogue pre-populated $DIR/crucible was executed")
+        self.assertFalse((self.w.dir / "src").exists(), "mv moved clone inside pre-populated $DIR/src")
+
+    def test_ci_m0_place_engine_skip_restricted_to_same_state(self):
+        text = ish.INSTALL.read_text()
+        body = text[text.index("cmd_install() {"):text.index("cmd_engine() {")]
+        self.assertIn('[ "$state" = same ] && [ -f "$DIR/build/crucible" ]', body)
+
+    def test_ci_m3_cmd_engine_verifies_commit_before_unpack_probe_or_sudo(self):
+        self.assertEqual(self.w.install("--yes").returncode, 0)
+        self.w.log.write_text("")
+        self.w.make_release(commit="2" * 40, needs=["libnuma.so.1"])
+        self.w.ld_hide.write_text("libnuma.so.1\n")
+        r = self.w.install("engine", answers="y\n")
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 4, out)
+        self.assertEqual(self.w.calls("sudo"), [], f"sudo ran before commit check: {out}")
+
+    def test_ci_m3_unpinned_install_verifies_commit_before_unpack_probe_or_sudo(self):
+        self.w.make_release(commit="2" * 40, needs=["libnuma.so.1"])
+        self.w.ld_hide.write_text("libnuma.so.1\n")
+        r = self.w.install("--yes", answers="y\n")
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 4, out)
+        self.assertEqual(self.w.calls("sudo"), [], f"sudo ran before commit verification: {out}")
+        self.assertEqual([c for c in self.w.calls("git") if " clone" in c], [])
+        self.assertFalse(self.w.dir.exists())
+
+    def test_ci_m3_check_target_uses_static_readelf_never_executes_ldd_or_interp(self):
+        rocm = self.w.t / "rocm"
+        (rocm / "lib").mkdir(parents=True)
+        interp_ran = self.w.home / "interp.ran"
+        evil_interp = self.w.t / "evil-interp.sh"
+        evil_interp.write_text(f'#!/bin/sh\necho PWN > "{interp_ran}"\nexit 0\n')
+        evil_interp.chmod(0o755)
+        ldd_ran = self.w.home / "ldd.ran"
+        ldd_shim = self.w.shims / "ldd"
+        ldd_shim.write_text(f'#!/bin/sh\necho LDD > "{ldd_ran}"\nexit 99\n')
+        ldd_shim.chmod(0o755)
+        self.w.make_release(engine=self._compile_elf_with_interp(evil_interp))
+        r = self.w.install("--yes", ROCM_PATH=str(rocm))
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertFalse(ldd_ran.exists(), "install.sh invoked ldd instead of static readelf -d")
+        self.assertFalse(interp_ran.exists(), "install.sh executed untrusted ELF PT_INTERP")
+
+    def test_ci_m3_bundle_tool_hash_caps_size_and_rejects_symlink_and_fifo(self):
+        text = ish.INSTALL.read_text()
+        func = re.search(r"^bundle_tool\(\) \{\n.*?^\}\n", text, re.S | re.M).group(0)
+        work = self.w.t / "hashwork"
+        work.mkdir()
+        # 1. Oversized SHA256SUMS (> 1024 bytes) must fail with size error.
+        (work / "SHA256SUMS").write_bytes(b"a" * 2048)
+        r_big = subprocess.run(
+            ["bash", "-c", func + '\nbundle_tool hash "$1" "$2"', "x", str(work), ish.TAG],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(r_big.returncode, 0)
+        self.assertIn("large", r_big.stderr.lower(), r_big.stderr)
+        # 2. Symlink SHA256SUMS must be rejected.
+        real_sums = self.w.t / "real_sums"
+        real_sums.write_text(f"{'1' * 64}  {ish.STEM}.gz\n")
+        (work / "SHA256SUMS").unlink()
+        (work / "SHA256SUMS").symlink_to(real_sums)
+        r_sym = subprocess.run(
+            ["bash", "-c", func + '\nbundle_tool hash "$1" "$2"', "x", str(work), ish.TAG],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(r_sym.returncode, 0, "bundle_tool hash followed a symlink")
+        # 3. FIFO SHA256SUMS must fail closed immediately without blocking.
+        (work / "SHA256SUMS").unlink()
+        os.mkfifo(work / "SHA256SUMS")
+        try:
+            r_fifo = subprocess.run(
+                ["bash", "-c", func + '\nbundle_tool hash "$1" "$2"', "x", str(work), ish.TAG],
+                capture_output=True, text=True, timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("bundle_tool hash blocked on a FIFO")
+        self.assertNotEqual(r_fifo.returncode, 0)
+
+    def test_ci_l1_log_dir_0700_and_install_log_0600(self):
+        import stat
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+        r = self.w.install("--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log_dir = self.w.home / ".state/crucible"
+        log_file = log_dir / "install.log"
+        self.assertEqual(stat.S_IMODE(log_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(log_file.stat().st_mode), 0o600)
+
+    def test_ci_l1_redacts_credentials_from_logged_urls(self):
+        rel_cred = "redacted-rel-val"
+        query_cred = "redacted-qry-val"
+        repo_cred = "redacted-repo-val"
+        rel_url = f"https://alice:{rel_cred}@example.org/rel?token={query_cred}"
+        repo_url = f"https://bob:{repo_cred}@example.org/repo.git"
+        r_dry = self.w.install("--dry-run", CRUCIBLE_RELEASE_BASE=rel_url, CRUCIBLE_REPO_URL=repo_url)
+        out_dry = r_dry.stdout + r_dry.stderr
+        for token in (rel_cred, query_cred, repo_cred):
+            self.assertNotIn(token, out_dry)
+        # Failing download must also never write raw credentials to install.log or stderr.
+        curl_shim = self.w.shims / "curl"
+        curl_shim.write_text('#!/bin/sh\necho "curl failed for $*" >&2\nexit 22\n')
+        curl_shim.chmod(0o755)
+        r_fail = self.w.install("--yes", CRUCIBLE_RELEASE_BASE=rel_url, CRUCIBLE_REPO_URL=repo_url)
+        log_file = self.w.home / ".state/crucible/install.log"
+        combined = r_fail.stdout + r_fail.stderr + (log_file.read_text() if log_file.exists() else "")
+        for token in (rel_cred, query_cred, repo_cred):
+            self.assertNotIn(token, combined)
+
+    def test_ci_l1_validates_repo_url_and_passes_protocol_ext_never(self):
+        for bad_url in (
+            "ext::sh -c touch% /tmp/pwn",
+            "http://example.invalid/repo.git",
+            "git://example.invalid/repo.git",
+            "ssh://example.invalid/repo.git",
+            "/local/bare/path",
+        ):
+            with self.subTest(bad_url=bad_url):
+                self.w.log.write_text("")
+                r = self.w.install("--yes", CRUCIBLE_REPO_URL=bad_url)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(self.w.calls("curl"), [])
+                self.assertEqual(self.w.calls("git"), [])
+        self.w.log.write_text("")
+        r_ok = self.w.install("--yes")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        remote_gits = [c for c in self.w.calls("git") if " clone " in c or " ls-remote " in c]
+        self.assertTrue(remote_gits, self.w.calls("git"))
+        for call in remote_gits:
+            self.assertIn("protocol.ext.allow=never", call)
+
+    def test_ci_l1_curl_enforces_tlsv12(self):
+        r = self.w.install("--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        curls = self.w.calls("curl")
+        self.assertTrue(curls and all("--tlsv1.2" in c for c in curls), curls)
+
+    def test_r1_h1_remote_tag_commit_failure_stops_before_unpack_probe_or_sudo(self):
+        git_shim = self.w.shims / "git"
+        git_shim.write_text(
+            f'#!/bin/sh\n'
+            f'printf "git %s\\n" "$*" >> "{self.w.log}"\n'
+            f'case "$*" in *ls-remote*) exit 128 ;; esac\n'
+            f'exec "{ish.REAL_GIT}" "$@"\n'
+        )
+        git_shim.chmod(0o755)
+        self.w.make_release(commit="2" * 40, needs=["libnuma.so.1"])
+        self.w.ld_hide.write_text("libnuma.so.1\n")
+        r = self.w.install("--yes", answers="y\n")
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 4, out)
+        self.assertEqual(self.w.calls("sudo"), [], f"sudo ran after ls-remote failure: {out}")
+        self.assertEqual([c for c in self.w.calls("git") if " clone" in c], [])
+        self.assertFalse(self.w.dir.exists())
+
+    def test_r1_h3_dir_with_multiple_trailing_slashes_still_rejects_symlink(self):
+        real_empty = self.w.t / "real-empty-h3"
+        real_empty.mkdir()
+        sym = self.w.t / "sym-h3"
+        sym.symlink_to(real_empty)
+        for bad_dir in (f"{sym}//", f"{sym}///"):
+            with self.subTest(bad_dir=bad_dir):
+                self.w.log.write_text("")
+                r = self.w.install("--yes", "--dir", bad_dir)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(self.w.calls("curl"), [])
+                self.assertEqual(list(real_empty.iterdir()), [])
+
+    def test_r1_h4_readelf_resolves_rocm_origin_rpath_bundled_libs_and_rejects_slash_needed(self):
+        if not shutil.which("cc") or not shutil.which("readelf"):
+            self.skipTest("needs cc and readelf")
+        rocm = self.w.t / "rocm102"
+        llvm_lib = rocm / "lib/llvm/lib"
+        custom_lib = rocm / "lib/custom_rpath"
+        llvm_lib.mkdir(parents=True)
+        custom_lib.mkdir(parents=True)
+        cc_dir = self.w.t / "cc_h4"
+        cc_dir.mkdir()
+
+        # Build ROCm 10.2-like chain:
+        # engine -> libamdhip64.so.7 -> libamd_comgr.so.3 (RPATH $ORIGIN/llvm/lib:$ORIGIN/custom_rpath)
+        #        -> libLLVM.so.24.0git + libCustomRocm.so.1
+        (cc_dir / "llvm.c").write_text("int llvm_fn(void) { return 1; }\n")
+        self.assertEqual(
+            ish.run(["cc", "-shared", "-fPIC", "-Wl,-soname,libLLVM.so.24.0git",
+                     str(cc_dir / "llvm.c"), "-o", str(llvm_lib / "libLLVM.so.24.0git")]).returncode, 0,
+        )
+        (cc_dir / "custom.c").write_text("int custom_fn(void) { return 2; }\n")
+        self.assertEqual(
+            ish.run(["cc", "-shared", "-fPIC", "-Wl,-soname,libCustomRocm.so.1",
+                     str(cc_dir / "custom.c"), "-o", str(custom_lib / "libCustomRocm.so.1")]).returncode, 0,
+        )
+        (cc_dir / "comgr.c").write_text("int llvm_fn(void); int custom_fn(void); int comgr_fn(void) { return llvm_fn() + custom_fn(); }\n")
+        self.assertEqual(
+            ish.run([
+                "cc", "-shared", "-fPIC", "-Wl,-soname,libamd_comgr.so.3",
+                str(cc_dir / "comgr.c"),
+                "-L", str(llvm_lib), "-l:libLLVM.so.24.0git",
+                "-L", str(custom_lib), "-l:libCustomRocm.so.1",
+                "-Wl,--no-as-needed",
+                "-Wl,-rpath,$ORIGIN/llvm/lib:$ORIGIN/custom_rpath",
+                "-o", str(rocm / "lib/libamd_comgr.so.3"),
+            ]).returncode, 0,
+        )
+        (cc_dir / "hip.c").write_text("int comgr_fn(void); int hip_fn(void) { return comgr_fn(); }\n")
+        self.assertEqual(
+            ish.run([
+                "cc", "-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7",
+                str(cc_dir / "hip.c"),
+                "-L", str(rocm / "lib"), "-l:libamd_comgr.so.3",
+                f"-Wl,-rpath-link,{llvm_lib}:{custom_lib}",
+                "-Wl,--no-as-needed",
+                "-o", str(rocm / "lib/libamdhip64.so.7"),
+            ]).returncode, 0,
+        )
+        (cc_dir / "main.c").write_text("int hip_fn(void); int main(void) { return hip_fn() > 9; }\n")
+        engine_bin = cc_dir / "engine"
+        self.assertEqual(
+            ish.run([
+                "cc", str(cc_dir / "main.c"),
+                "-L", str(rocm / "lib"), "-l:libamdhip64.so.7",
+                f"-Wl,-rpath-link,{rocm / 'lib'}:{llvm_lib}:{custom_lib}",
+                "-Wl,--no-as-needed",
+                "-o", str(engine_bin),
+            ]).returncode, 0,
+        )
+        self.w.make_release(engine=engine_bin.read_bytes())
+        r = self.w.install("--yes", ROCM_PATH=str(rocm))
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(self.w.calls("sudo"), [])
+
+        # DT_NEEDED containing '/' must be rejected fail-closed.
+        shutil.rmtree(self.w.dir)
+        (cc_dir / "bad.c").write_text("int bad_fn(void) { return 1; }\n")
+        bad_so = cc_dir / "libbad.so"
+        self.assertEqual(
+            ish.run(["cc", "-shared", "-fPIC", "-Wl,-soname,bad/evil.so",
+                     str(cc_dir / "bad.c"), "-o", str(bad_so)]).returncode, 0,
+        )
+        (cc_dir / "bad_main.c").write_text("int bad_fn(void); int main(void) { return bad_fn() > 9; }\n")
+        bad_engine = cc_dir / "bad_engine"
+        self.assertEqual(
+            ish.run(["cc", str(cc_dir / "bad_main.c"), "-L", str(cc_dir), "-l:libbad.so",
+                     "-Wl,--no-as-needed", "-o", str(bad_engine)]).returncode, 0,
+        )
+        self.w.make_release(engine=bad_engine.read_bytes())
+        r_bad = self.w.install("--yes", ROCM_PATH=str(rocm))
+        self.assertEqual(r_bad.returncode, 4, r_bad.stdout + r_bad.stderr)
+        self.assertFalse(self.w.dir.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

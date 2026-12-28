@@ -114,6 +114,7 @@ fn message_content(
     role: &str,
     vision: Option<&Value>,
     images: &mut Vec<crate::vision::VisionImage>,
+    png_text_budget: &mut usize,
 ) -> Result<Value, ApiError> {
     let Some(Value::List(parts)) = content else {
         return Ok(Value::Str(text_content(content)?));
@@ -138,7 +139,7 @@ fn message_content(
                 dict! {"type" => "text", "text" => text_content(Some(&Value::List(vec![part.clone()])))?},
             )),
             Some(url) => {
-                images.push(crate::vision_input::decode_url(&url, vision, images)?);
+                images.push(crate::vision_input::decode_url_with_png_budget(&url, vision, images, png_text_budget)?);
                 out.push(Value::Dict(dict! {"type" => "image"}));
             }
         }
@@ -172,7 +173,8 @@ pub fn normalize_message(
     images: &mut Vec<crate::vision::VisionImage>,
 ) -> Result<Value, ApiError> {
     let mut arg_budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
-    normalize_message_with_budget(item, index, vision, images, &mut arg_budget)
+    let mut png_text_budget = crate::vision::MAX_REQUEST_PNG_TEXT_BYTES;
+    normalize_message_with_budget(item, index, vision, images, &mut arg_budget, &mut png_text_budget)
 }
 
 fn normalize_message_with_budget(
@@ -181,6 +183,7 @@ fn normalize_message_with_budget(
     vision: Option<&Value>,
     images: &mut Vec<crate::vision::VisionImage>,
     arg_budget: &mut LoadBudget,
+    png_text_budget: &mut usize,
 ) -> Result<Value, ApiError> {
     let place = format!("messages[{index}]");
     let Value::Dict(item) = item else {
@@ -268,7 +271,7 @@ fn normalize_message_with_budget(
         Value::str("")
     } else {
         let parts = if role == "tool" { tool_text_parts(item.get("content")) } else { None };
-        message_content(parts.as_ref().or(item.get("content")), role, vision, images)?
+        message_content(parts.as_ref().or(item.get("content")), role, vision, images, png_text_budget)?
     };
     let mut result = dict! {"role" => role, "content" => crate::validation::json_value(&content, "messages")?,
     "reasoning_content" => crate::validation::json_value(&Value::Str(reasoning), "messages")?};
@@ -335,10 +338,12 @@ pub fn chat_messages(
     let order_images =
         vision.is_some_and(|v| crate::vision::VisionSettings::from_value(v).is_ok_and(|s| s.reorder_tool_results));
     let mut arg_budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
+    let mut png_text_budget = crate::vision::MAX_REQUEST_PNG_TEXT_BYTES;
     let mut replies = Vec::new();
     for pos in 0..items.len() {
         let index = replies.pop().unwrap_or(pos);
-        let message = normalize_message_with_budget(&items[index], index, vision, images, &mut arg_budget)?;
+        let message =
+            normalize_message_with_budget(&items[index], index, vision, images, &mut arg_budget, &mut png_text_budget)?;
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "tool" {
             let call_id = message.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -538,5 +543,77 @@ mod tests {
         let err = chat_messages(Some(&Value::List(items)), None, &mut vec![]).unwrap_err();
         assert_eq!(err.status, 400);
         assert_eq!(err.message, "Tool call IDs must be unique in the conversation.");
+    }
+
+    #[test]
+    fn sec05_shared_request_png_metadata_cap_bounds_repeated_iccp_images() {
+        use base64::Engine;
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        };
+        let chunk = |id: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut crc_in = Vec::with_capacity(4 + data.len());
+            crc_in.extend_from_slice(id);
+            crc_in.extend_from_slice(data);
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(&crc_in);
+            out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+            out
+        };
+        let compress = |data: &[u8]| -> Vec<u8> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let make_png_url = |pre_chunks: usize, post_chunks: usize| -> String {
+            // Each iCCP chunk charges "profile" (7 bytes) + (1 MiB - 7) = exactly 1 MiB.
+            let profile = compress(&vec![0u8; (1 << 20) - 7]);
+            let iccp = chunk(b"iCCP", &[&b"profile\0\0"[..], &profile].concat());
+            let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0];
+            let png = [
+                &b"\x89PNG\r\n\x1a\n"[..],
+                &chunk(b"IHDR", &ihdr),
+                &iccp.repeat(pre_chunks),
+                &chunk(b"IDAT", &compress(&[0, 73])),
+                &iccp.repeat(post_chunks),
+                &chunk(b"IEND", b""),
+            ]
+            .concat();
+            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
+        };
+
+        let vision = crate::vision::VisionSettings::default().to_value();
+        let run = |url: &str, copies: usize| {
+            let parts: Vec<Value> = (0..copies)
+                .map(|_| Value::Dict(dict! {"type" => "image_url", "image_url" => dict! {"url" => url}}))
+                .collect();
+            let msgs = Value::List(vec![Value::Dict(dict! {"role" => "user", "content" => parts})]);
+            let mut images = Vec::new();
+            chat_messages(Some(&msgs), Some(&vision), &mut images).map(|_| images.len())
+        };
+
+        // 4 MiB pre-IDAT metadata per PNG: 4 copies (16 MiB) fit; 5 copies (20 MiB) and 256 copies fail.
+        let url_pre4 = make_png_url(4, 0);
+        assert_eq!(run(&url_pre4, 4).unwrap(), 4);
+        let err5 = run(&url_pre4, 5).unwrap_err();
+        assert_eq!((err5.status, err5.message.as_str()), (400, crate::vision::DECODE_ERROR));
+        let err256 = run(&url_pre4, 256).unwrap_err();
+        assert_eq!((err256.status, err256.message.as_str()), (400, crate::vision::DECODE_ERROR));
+
+        // 2 MiB pre-IDAT + 2 MiB post-IDAT per PNG: 4 copies (16 MiB) fit; 5th copy fails.
+        let url_split = make_png_url(2, 2);
+        assert_eq!(run(&url_split, 4).unwrap(), 4);
+        let err_split = run(&url_split, 5).unwrap_err();
+        assert_eq!((err_split.status, err_split.message.as_str()), (400, crate::vision::DECODE_ERROR));
     }
 }

@@ -30,6 +30,7 @@ inline constexpr StateSwitchRule kStateSwitchRules[] = {
   {"CRUCIBLE_LOOKAHEAD", false, "prefetch depth of the row policy; schedule only"},
   {"CRUCIBLE_LOOKAHEAD_MIB", false, "prefetch size of the row policy; schedule only"},
   {"CRUCIBLE_MOE_B128", false, "decode expert body variants, bitwise to the v0 body (registry kind kExactSpeed); the gate arm neutral sets 0"},
+  {"CRUCIBLE_MOE_DOWN_LIVE", true, "row tiles that a prefill MoE down item multiplies; equal logits in every comparison so far, but no state-equality gate has shown equal bytes yet, so it stays (the safe side)"},
   {"CRUCIBLE_MTP_SIDECAR", true, "other head file; the MTP rows are in the state, and StateDiskSettings hashes the file content"},
   {"CRUCIBLE_PACKED_ROWS", false, "rows of a packed verify pass; per-row results do not depend on the row grouping (batch invariance); the gate arm neutral sets 8"},
   {"CRUCIBLE_PERSISTENT_DECODE", true, "fuses R=1 Qwen4 int8 HC dots+mix into one 32-WG resident persistent kernel; bitwise equal in CPU ref, kept in state identity until the GPU state-equality gate confirms equal saved-state bytes"},

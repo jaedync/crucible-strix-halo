@@ -10,12 +10,15 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace crucible::nemochonk {
@@ -23,6 +26,8 @@ namespace crucible::nemochonk {
 inline constexpr char kRouteDumpMagic[4] = {'C', 'R', 'T', 'D'};
 inline constexpr uint32_t kRouteDumpVersion = 1u;
 inline constexpr uint32_t kRouteDumpRecordMagic = 0x52434431u;  // "1DCR"
+// The reader keeps every record in host memory.
+inline constexpr uint64_t kRouteDumpMaxReadBytes = 1ULL << 30;
 
 // Pass-level bit flags stored in RouteDumpRecordHeader::pass_flags.
 inline constexpr uint32_t kRoutePassPrefill = 1u << 0;
@@ -61,6 +66,80 @@ struct RouteDumpRowMeta {
 };
 static_assert(sizeof(RouteDumpRowMeta) == 8);
 
+inline bool ValidRouteDumpHeader(const RouteDumpFileHeader& h) noexcept {
+  return std::memcmp(h.magic, kRouteDumpMagic, sizeof(kRouteDumpMagic)) == 0 && h.version == kRouteDumpVersion &&
+         h.num_layers == uint32_t(kMoe) && h.num_experts == uint32_t(kExperts);
+}
+
+// Owns one descriptor to a regular dump file. The path is an operator setting that can sit in a shared directory:
+// O_NOFOLLOW refuses a planted symlink, and O_NONBLOCK with the type check refuses a FIFO without a hang.
+class RouteDumpFile {
+ public:
+  RouteDumpFile() = default;
+  RouteDumpFile(const std::string& path, int flags) {
+    fd_ = open(path.c_str(), flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd_ < 0) throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: cannot open " + path + ": " + std::strerror(errno));
+    struct stat st{};
+    if (fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+      Close();
+      throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: not a regular file: " + path);
+    }
+    size_ = uint64_t(st.st_size);
+  }
+  RouteDumpFile(RouteDumpFile&& o) noexcept : fd_(std::exchange(o.fd_, -1)), size_(std::exchange(o.size_, 0)) {}
+  RouteDumpFile& operator=(RouteDumpFile&& o) noexcept {
+    std::swap(fd_, o.fd_);
+    std::swap(size_, o.size_);
+    return *this;
+  }
+  ~RouteDumpFile() { Close(); }
+
+  bool IsOpen() const noexcept { return fd_ >= 0; }
+  uint64_t Size() const noexcept { return size_; }
+
+  // Reads exactly n bytes. Returns false when the file ends first.
+  bool Read(uint64_t off, void* dst, size_t n) const {
+    auto* p = static_cast<uint8_t*>(dst);
+    while (n > 0) {
+      const ssize_t got = pread(fd_, p, n, off_t(off));
+      if (got < 0 && errno == EINTR) continue;
+      if (got < 0) throw std::runtime_error(std::string("CRUCIBLE_ROUTE_DUMP: read failed: ") + std::strerror(errno));
+      if (got == 0) return false;
+      p += got;
+      off += uint64_t(got);
+      n -= size_t(got);
+    }
+    return true;
+  }
+
+  // Writes all n bytes at the end. A failed write removes its torn part, so the records before it stay readable.
+  void Append(const void* src, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    for (size_t done = 0; done < n;) {
+      const ssize_t put = pwrite(fd_, p + done, n - done, off_t(size_ + done));
+      if (put < 0 && errno == EINTR) continue;
+      if (put <= 0) {
+        const std::string reason = std::strerror(errno);
+        const bool clean = ftruncate(fd_, off_t(size_)) == 0;
+        throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: write failed: " + reason +
+                                 (clean ? "" : "; the file ends with a torn record"));
+      }
+      done += size_t(put);
+    }
+    size_ += n;
+  }
+
+  void Close() noexcept {
+    if (fd_ >= 0) close(fd_);
+    fd_ = -1;
+    size_ = 0;
+  }
+
+ private:
+  int fd_ = -1;
+  uint64_t size_ = 0;
+};
+
 struct RouteDumpRecord {
   uint16_t moe_layer = 0;
   uint32_t pass_flags = 0;
@@ -85,49 +164,21 @@ class RouteDumpWriter {
   void Open(const std::string& path) {
     std::lock_guard<std::mutex> lock(mu_);
     CloseLocked();
-    // Open read/write if it already exists so we can validate an existing CRTD header before appending.
-    FILE* f = std::fopen(path.c_str(), "r+b");
-    if (!f) {
-      f = std::fopen(path.c_str(), "w+b");
-      if (!f) {
-        throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: cannot open " + path + ": " + std::strerror(errno));
-      }
-    }
-    if (std::fseek(f, 0, SEEK_END) != 0) {
-      std::fclose(f);
-      throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: seek failed on " + path);
-    }
-    const long size = std::ftell(f);
-    if (size < 0) {
-      std::fclose(f);
-      throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: ftell failed on " + path);
-    }
-    if (size == 0) {
+    // No O_TRUNC: a second run appends to a dump that has a matching header.
+    RouteDumpFile f(path, O_RDWR | O_CREAT);
+    if (f.Size() == 0) {
       const RouteDumpFileHeader hdr{};
-      if (std::fwrite(&hdr, sizeof(hdr), 1, f) != 1 || std::fflush(f) != 0) {
-        std::fclose(f);
-        throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: failed to write header to " + path);
-      }
+      f.Append(&hdr, sizeof(hdr));
     } else {
-      if (size < long(sizeof(RouteDumpFileHeader)) || std::fseek(f, 0, SEEK_SET) != 0) {
-        std::fclose(f);
+      RouteDumpFileHeader hdr{};
+      if (!f.Read(0, &hdr, sizeof(hdr))) {
         throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: existing file has truncated header: " + path);
       }
-      RouteDumpFileHeader hdr{};
-      if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 ||
-          std::memcmp(hdr.magic, kRouteDumpMagic, sizeof(kRouteDumpMagic)) != 0 ||
-          hdr.version != kRouteDumpVersion || hdr.num_layers != uint32_t(kMoe) ||
-          hdr.num_experts != uint32_t(kExperts)) {
-        std::fclose(f);
+      if (!ValidRouteDumpHeader(hdr)) {
         throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: existing file header mismatch: " + path);
       }
-      if (std::fseek(f, 0, SEEK_END) != 0) {
-        std::fclose(f);
-        throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: seek-to-end failed on " + path);
-      }
     }
-    file_ = f;
-    path_ = path;
+    file_ = std::move(f);
     enabled_.store(true, std::memory_order_release);
   }
 
@@ -158,14 +209,12 @@ class RouteDumpWriter {
     const size_t meta_bytes = meta.size() * sizeof(RouteDumpRowMeta);
     const size_t ids_bytes = ids.size() * sizeof(int32_t);
     std::lock_guard<std::mutex> lock(mu_);
-    if (!file_) return;
+    if (!file_.IsOpen()) return;
     staging_.resize(sizeof(hdr) + meta_bytes + ids_bytes);
     std::memcpy(staging_.data(), &hdr, sizeof(hdr));
     std::memcpy(staging_.data() + sizeof(hdr), meta.data(), meta_bytes);
     std::memcpy(staging_.data() + sizeof(hdr) + meta_bytes, ids.data(), ids_bytes);
-    if (std::fwrite(staging_.data(), 1, staging_.size(), file_) != staging_.size() || std::fflush(file_) != 0) {
-      throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: write failed on " + path_);
-    }
+    file_.Append(staging_.data(), staging_.size());
   }
 
   void Close() {
@@ -176,16 +225,12 @@ class RouteDumpWriter {
  private:
   void CloseLocked() {
     enabled_.store(false, std::memory_order_release);
-    if (!file_) return;
-    std::fflush(file_);
-    std::fclose(file_);
-    file_ = nullptr;
+    file_.Close();
   }
 
   std::mutex mu_;
   std::atomic<bool> enabled_{false};
-  FILE* file_ = nullptr;
-  std::string path_;
+  RouteDumpFile file_;
   std::vector<uint8_t> staging_;
 };
 
@@ -220,66 +265,51 @@ inline RouteDumpRecord FilterRouteDumpRecord(const RouteDumpRecord& rec, std::sp
 
 // Reads and strictly validates all records from a CRTD v1 dump file.
 inline std::vector<RouteDumpRecord> ReadRouteDump(const std::string& path) {
-  FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: cannot open " + path);
-  RouteDumpFileHeader fhdr{};
-  if (std::fread(&fhdr, sizeof(fhdr), 1, f) != 1 ||
-      std::memcmp(fhdr.magic, kRouteDumpMagic, sizeof(kRouteDumpMagic)) != 0 ||
-      fhdr.version != kRouteDumpVersion || fhdr.num_layers != uint32_t(kMoe) ||
-      fhdr.num_experts != uint32_t(kExperts)) {
-    std::fclose(f);
-    throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: invalid file header");
+  const RouteDumpFile f(path, O_RDONLY);
+  if (f.Size() > kRouteDumpMaxReadBytes) {
+    throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: file exceeds the 1 GiB read limit: " + path);
   }
-  std::vector<RouteDumpRecord> out;
-  for (;;) {
-    RouteDumpRecordHeader rhdr{};
-    const size_t got = std::fread(&rhdr, 1, sizeof(rhdr), f);
-    if (got == 0) {
-      if (std::ferror(f)) {
-        std::fclose(f);
-        throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: read error on " + path);
-      }
-      break;
+  uint64_t off = 0;
+  auto read = [&](void* dst, size_t bytes, const char* error) {
+    if (bytes > f.Size() - off || !f.Read(off, dst, bytes)) {
+      throw std::invalid_argument(std::string("CRUCIBLE_ROUTE_DUMP: ") + error);
     }
-    if (got != sizeof(rhdr) || rhdr.record_magic != kRouteDumpRecordMagic ||
-        rhdr.moe_layer >= uint16_t(kMoe) || rhdr.rows == 0) {
-      std::fclose(f);
+    off += bytes;
+  };
+  RouteDumpFileHeader fhdr{};
+  read(&fhdr, sizeof(fhdr), "invalid file header");
+  if (!ValidRouteDumpHeader(fhdr)) throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: invalid file header");
+  std::vector<RouteDumpRecord> out;
+  while (off < f.Size()) {
+    RouteDumpRecordHeader rhdr{};
+    read(&rhdr, sizeof(rhdr), "corrupt or truncated record header");
+    if (rhdr.record_magic != kRouteDumpRecordMagic || rhdr.moe_layer >= uint16_t(kMoe) || rhdr.rows == 0) {
       throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: corrupt or truncated record header");
     }
     RouteDumpRecord rec;
     rec.moe_layer = rhdr.moe_layer;
     rec.pass_flags = rhdr.pass_flags;
     rec.rows.resize(rhdr.rows);
-    if (std::fread(rec.rows.data(), sizeof(RouteDumpRowMeta), rec.rows.size(), f) != rec.rows.size()) {
-      std::fclose(f);
-      throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: truncated row metadata");
-    }
+    read(rec.rows.data(), rec.rows.size() * sizeof(RouteDumpRowMeta), "truncated row metadata");
     uint32_t expected_slots = 0;
     for (const RouteDumpRowMeta& m : rec.rows) {
       if (m.top_k < 1 || m.top_k > kMaxRouteK) {
-        std::fclose(f);
         throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: invalid row top_k in record");
       }
       expected_slots += m.top_k;
     }
     if (expected_slots != rhdr.total_slots) {
-      std::fclose(f);
       throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: total_slots mismatch");
     }
     rec.ids.resize(rhdr.total_slots);
-    if (std::fread(rec.ids.data(), sizeof(int32_t), rec.ids.size(), f) != rec.ids.size()) {
-      std::fclose(f);
-      throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: truncated expert IDs");
-    }
+    read(rec.ids.data(), rec.ids.size() * sizeof(int32_t), "truncated expert IDs");
     for (int32_t id : rec.ids) {
       if (id < 0 || id >= kExperts) {
-        std::fclose(f);
         throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: expert ID out of range");
       }
     }
     out.push_back(std::move(rec));
   }
-  std::fclose(f);
   return out;
 }
 
