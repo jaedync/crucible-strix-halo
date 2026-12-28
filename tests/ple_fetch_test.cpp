@@ -253,18 +253,48 @@ int main() {
     const auto later = make_rows(200000), rows = make_rows(40000);
     std::vector<uint8_t> out(rows.size() * kRow);
     t.Hint(later);
+    uint64_t queued = later.size();
     CHECK(wait_for([&] {
-      if (stats.hint_rows.load() % later.size() == 0) t.Hint(later);  // the hints ended before a gather met them
+      if (stats.hint_rows.load() == queued) {  // the hints ended before a gather met them
+        t.Hint(later);
+        queued += later.size();
+      }
       std::fill(out.begin(), out.end(), 0);
       t.Start(rows.data(), rows.size(), out.data());
       t.Wait();
       for (size_t i = 0; i < rows.size(); ++i) CHECK(!std::memcmp(out.data() + i * kRow, expect(rows[i]), kRow));
       return stats.hint_waits.load() > 0;
     }));
-    const uint64_t sent = stats.hint_rows.load();
-    CHECK(wait_for([&] { return stats.hint_rows.load() > sent || stats.hint_rows.load() % later.size() == 0; }));
+    CHECK(wait_for([&] { return stats.hint_rows.load() == queued; }));
     CHECK(stats.hint_peak.load() <= 64 && stats.gather_peak.load() <= 64);
   }
+  // 9. Hints that come after an idle time do not read the last rows of the hints before them: those pages can be evicted by
+  // then, and each read would be one synchronous fault.
+  {
+    PleHostTable t(path, kRow, {{0, kRows, kHeader}});
+    t.SetFetch(1, 64);
+    auto& stats = t.stats();
+    long faults = -1;
+    // More than one try: the hint thread can be late to see its empty queue.
+    for (int i = 0; i < 5 && (faults < 0 || faults >= 16); ++i) {
+      const uint64_t before = stats.hint_rows.load();
+      t.Hint(make_rows(1000));
+      CHECK(wait_for([&] { return stats.hint_rows.load() == before + 1000; }));
+      const auto evicted = [&] {
+        t.EvictForTest();
+        return ResidentPages(path) <= 100;
+      };
+      if (!evicted()) std::this_thread::yield();  // a read in flight keeps its page
+      if (!evicted()) continue;
+      const long f0 = MajorFaults();
+      t.Hint(make_rows(64));
+      CHECK(wait_for([&] { return stats.hint_rows.load() == before + 1064; }));
+      faults = MajorFaults() - f0;
+    }
+    if (faults < 0) std::puts("ple_fetch_test: SKIP stale hint check (this file system keeps the pages)");
+    else CHECK(faults < 16);
+  }
+
   // Destroying a table with hints queued and a limit ends its threads.
   {
     PleHostTable t(path, kRow, {{0, kRows, kHeader}});

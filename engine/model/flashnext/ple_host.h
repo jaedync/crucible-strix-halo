@@ -21,8 +21,9 @@
 // CRUCIBLE_PLE_FETCH=MODE,inflight=N (mode 1 or 2, N in 1..2048, default off): at most N reads in flight, for a drive
 // that gets slower with a deep queue. One read is the hint of one row (1 or 2 adjacent pages). A gather shares N over
 // its parts. The hint thread waits for the read N rows back before it sends the next one, and it sends none while a
-// gather runs. The reads that it sent before the gather started still finish: at most N more at that moment. The best N
-// depends on the drive; a low one leaves its queue half empty (bench/ple_cold_probe.cpp measures it: f1:N).
+// gather runs. The reads that it sent before the gather started still finish: at most N more at that moment. The hint
+// thread forgets its sent rows when its queue is empty, so the same holds for a Hint right after the last one ended. The
+// best N depends on the drive; a low one leaves its queue half empty (bench/ple_cold_probe.cpp measures it: f1:N).
 #pragma once
 #include <fcntl.h>
 #include <pthread.h>
@@ -261,11 +262,10 @@ class PleHostTable {
   void SetFetch(PleFetchConfig config) {
     if (!config.Valid())
       throw std::invalid_argument("PLE fetch mode must be 0, 1 or 2, and only 1 and 2 take a read limit");
-    inflight_.store(config.inflight, std::memory_order_relaxed);
-    fetch_.store(config.mode, std::memory_order_relaxed);
+    fetch_.store(config, std::memory_order_relaxed);
   }
-  int Fetch() const { return fetch_.load(std::memory_order_relaxed); }
-  int Inflight() const { return inflight_.load(std::memory_order_relaxed); }
+  int Fetch() const { return fetch_.load(std::memory_order_relaxed).mode; }
+  int Inflight() const { return fetch_.load(std::memory_order_relaxed).inflight; }
 
   // While one lives, the hint thread sends no read (only with an inflight limit). Each Gather holds one.
   class HintPause {
@@ -347,10 +347,10 @@ class PleHostTable {
   void Gather(const int64_t* rows, size_t n, uint8_t* out) {
     for (size_t i = 0; i < n; ++i)
       if (rows[i] < 0 || rows[i] >= rows_) throw std::out_of_range("PLE row index is out of range");
-    const int fetch = Fetch();
-    if (fetch > 0) {
+    const PleFetchConfig fetch = fetch_.load(std::memory_order_relaxed);
+    if (fetch.mode > 0) {
       std::optional<HintPause> pause;
-      if (Inflight()) pause.emplace(*this);
+      if (fetch.inflight) pause.emplace(*this);
       GatherFetch(rows, n, out, fetch);
       return;
     }
@@ -379,9 +379,10 @@ class PleHostTable {
     return {it->file_idx, it->file_offset + size_t(r - it->first_row) * row_};
   }
 
-  void GatherFetch(const int64_t* rows, size_t n, uint8_t* out, int mode) {
-    const bool split = n >= kPoolRows || (mode >= 2 && n >= kFetchParMin);
-    const size_t limit = size_t(Inflight());
+  void GatherFetch(const int64_t* rows, size_t n, uint8_t* out, PleFetchConfig fetch) {
+    const size_t limit = size_t(fetch.inflight);
+    // One read at a time needs one part.
+    const bool split = limit != 1 && (n >= kPoolRows || (fetch.mode >= 2 && n >= kFetchParMin));
     gather_ahead_ = 0;
     if (!split) {
       FetchPart(rows, 0, n, out, limit);
@@ -450,21 +451,25 @@ class PleHostTable {
 
   // The hint thread with an inflight limit: sent holds the rows whose reads it has not waited for, the oldest first.
   // With `limit` of them, it reads the bytes of the oldest one before it sends the next: the fault waits for that read.
-  // It sends no row while a gather runs.
+  // Each step first looks for the stop of the table and for a gather: while one runs, it sends and reads no row.
   void HintLimited(const std::vector<int64_t>& rows, size_t limit, std::deque<int64_t>& sent) {
-    for (const int64_t r : rows) {
-      for (; sent.size() >= limit; sent.pop_front()) {
+    for (size_t i = 0; i < rows.size();) {
+      if (hint_stop_) return;
+      if (const int running = gathers_.load()) {
+        ++stats_.hint_waits;
+        gathers_.wait(running);
+      } else if (sent.size() >= limit) {
         const RowLoc loc = Locate(sent.front());
         const volatile uint8_t* p = files_[size_t(loc.file_idx)].base + loc.offset;
         (void)p[0];
         (void)p[row_ - 1];
+        sent.pop_front();
+      } else {
+        HintRow(rows[i]);
+        sent.push_back(rows[i++]);
+        ++stats_.hint_rows;
+        RaiseTo(stats_.hint_peak, sent.size());
       }
-      if (gathers_.load()) ++stats_.hint_waits;
-      while (const int running = gathers_.load()) gathers_.wait(running);
-      HintRow(r);
-      sent.push_back(r);
-      ++stats_.hint_rows;
-      RaiseTo(stats_.hint_peak, sent.size());
     }
     stats_.fresh_pages += rows.size();
   }
@@ -549,12 +554,16 @@ class PleHostTable {
     std::deque<int64_t> sent;  // HintLimited
     for (;;) {
       std::vector<int64_t> piece;
+      PleFetchConfig fetch;
       size_t limit = 0;
       {
         std::unique_lock<std::mutex> lock(hint_mu_);
+        if (hint_pos_ >= hints_.size()) sent.clear();  // the next hints can come much later, with these pages evicted
         hint_wake_.wait(lock, [&] { return hint_stop_ || hint_pos_ < hints_.size(); });
         if (hint_stop_) return;
-        limit = size_t(Inflight());
+        fetch = fetch_.load(std::memory_order_relaxed);
+        limit = size_t(fetch.inflight);
+        if (!limit) sent.clear();
         // Small pieces let a newer Hint replace the rest soon.
         const size_t n = std::min(limit ? std::min(limit, kHintPiece) : kHintPiece, hints_.size() - hint_pos_);
         piece.assign(hints_.begin() + hint_pos_, hints_.begin() + hint_pos_ + n);
@@ -563,7 +572,7 @@ class PleHostTable {
       piece.erase(std::remove_if(piece.begin(), piece.end(), [&](int64_t r) { return r < 0 || r >= rows_; }),
                   piece.end());
       if (limit) HintLimited(piece, limit, sent);
-      else if (Fetch() > 0) FetchPart(piece.data(), 0, piece.size(), nullptr);
+      else if (fetch.mode > 0) FetchPart(piece.data(), 0, piece.size(), nullptr);
       else Part(piece.data(), 0, piece.size(), nullptr);
     }
   }
@@ -585,7 +594,7 @@ class PleHostTable {
   };
   const size_t row_;
   std::vector<MappedFile> files_;
-  std::atomic<int> fetch_{0}, inflight_{0};
+  std::atomic<PleFetchConfig> fetch_{PleFetchConfig{}};
   std::atomic<int> gathers_{0};  // HintPause objects alive
   std::atomic<uint64_t> gather_ahead_{0};  // the sum of the part peaks of the running fetch gather
   int64_t rows_ = 0;
@@ -603,7 +612,7 @@ class PleHostTable {
   std::condition_variable hint_wake_;
   std::vector<int64_t> hints_;
   size_t hint_pos_ = 0;
-  bool hint_stop_ = false;
+  std::atomic<bool> hint_stop_{false};  // set under hint_mu_; HintLimited reads it without the lock
   std::exception_ptr front_error_;
   bool front_job_ = false, front_done_ = false, front_running_ = false, front_stop_ = false;
   std::unique_ptr<GatherPool> pool_;
