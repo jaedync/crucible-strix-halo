@@ -25,7 +25,9 @@ git archive 5b57ceb | tar -xf - -C baseline-source
 /opt/rocm/bin/hipcc -O3 -std=c++20 --offload-arch=gfx1151 \
   --rocm-path=/opt/rocm -I/opt/rocm/include \
   -o build/engine/baseline baseline-source/engine/engine.hip -lpthread
-flock -w 900 /tmp/crucible-gpu.lock timeout -k 10 300 build/engine/baseline gen \
+lock="${GPU_RUN_LOCK:-${XDG_STATE_HOME:-$HOME/.local/state}/crucible/gpu.lock}"
+(umask 077 && mkdir -p "$(dirname "$lock")" && : >> "$lock")
+flock -w 900 "$lock" timeout -k 10 300 build/engine/baseline gen \
   ~/models/exl3/Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5 \
   --ids-file $WORK_FIB_IDS \
   --n 1 --chunk 8 --dump results/gate-baseline8
