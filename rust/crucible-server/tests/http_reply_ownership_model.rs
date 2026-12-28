@@ -677,9 +677,24 @@ fn a_silent_wait_ends_after_a_cancel_or_a_lost_client() {
     }
 }
 
-/// Finding 3 on the real Handler: the client resets the connection while the head of the stream goes out.
+/// A job that joins the entry after an API cancel stops immediately (active_requests.rs:53-55).
 #[test]
-#[ignore = "shows a finding of tests/formal/http-reply-ownership/README.md"]
+fn a_late_job_joining_after_cancel_is_stopped_immediately() {
+    let mut replay = Replay::new(false, 1);
+    assert_eq!(replay.admit(1, true, "none"), Gate::Planned);
+    let pad = replay.runs[0].pad.clone();
+    assert_eq!(pad.go(Go::On), Gate::Submitted);
+    assert!(replay.service.active_requests.cancel(1));
+    assert_eq!(pad.go(Go::On), Gate::Joined);
+    assert!(
+        pad.state(|s| s.job.as_ref().expect("submitted job").0.load(Ordering::SeqCst)),
+        "a late job joining after apiCancel must be cancelled immediately"
+    );
+    replay.end();
+}
+
+/// Finding 3 regression test on the real Handler: the client resets the connection while the head of the stream goes out.
+#[test]
 fn a_reset_in_the_head_of_a_cancelled_stream() {
     let mut replay = Replay::new(false, 1);
     assert_eq!(replay.admit(1, true, "none"), Gate::Planned);
@@ -687,14 +702,15 @@ fn a_reset_in_the_head_of_a_cancelled_stream() {
     assert_eq!((pad.go(Go::On), pad.go(Go::On)), (Gate::Submitted, Gate::Joined));
     assert!(replay.service.active_requests.cancel(1));
     pad.state(|s| s.broken = true);
-    assert_eq!((pad.go(Go::On), pad.go(Go::On)), (Gate::Reply, Gate::Written));
-    println!("the status lines of one request: {:?}", pad.state(|s| s.statuses.clone()));
+    // After the broken 200 head, end_cancelled logs and stops the job without writing a second 499 status line.
+    assert_eq!((pad.go(Go::On), pad.go(Go::On)), (Gate::Reply, Gate::CancelJob));
+    assert_eq!(pad.state(|s| s.statuses.clone()), vec![200]);
     replay.end();
 }
 
-/// Findings 1 and 2 on the real listener. It shows defects, so it is not a part of the suite.
+/// Findings 1 and 2 regression test on the real listener: back-to-back replies never hit spurious 429s,
+/// and a handler panic never leaks the client permit.
 #[test]
-#[ignore = "shows two findings of tests/formal/http-reply-ownership/README.md"]
 fn the_place_of_a_client_on_the_real_listener() {
     let fake = Arc::new(Fake { family: "qwen4" });
     let options = ServiceOptions { max_requests_per_client: 1, ..Default::default() };
@@ -707,16 +723,19 @@ fn the_place_of_a_client_on_the_real_listener() {
         std::thread::spawn(move || server.serve(listener))
     };
     let mut statuses = std::collections::BTreeMap::<String, usize>::new();
-    for _ in 0..5000 {
+    for _ in 0..500 {
         *statuses.entry(ask(address, 64)).or_default() += 1;
     }
-    println!("5000 requests, each after the end of the last reply: {statuses:?}");
+    assert_eq!(statuses.get("200").copied(), Some(500), "unexpected back-to-back statuses: {statuses:?}");
+    assert_eq!(statuses.get("429").copied(), None, "spurious 429 after complete reply: {statuses:?}");
     while !service.client_requests().is_empty() {
         std::thread::yield_now();
     }
-    println!("a request with a panic: {}", ask(address, 1));
-    let statuses: std::collections::BTreeSet<String> = (0..1000).map(|_| ask(address, 64)).collect();
-    println!("the 1000 requests after it: {statuses:?}, open requests {:?}", service.client_requests());
+    // Request with max_tokens == 1 triggers a scripted handler panic; the permit must still release.
+    let _ = ask(address, 1);
+    let after: std::collections::BTreeSet<String> = (0..100).map(|_| ask(address, 64)).collect();
+    assert_eq!(after, std::collections::BTreeSet::from(["200".to_string()]), "leaked permit after panic: {after:?}");
+    assert!(service.client_requests().is_empty(), "open requests leaked: {:?}", service.client_requests());
     server.stop.store(true, Ordering::SeqCst);
     accept.join().unwrap();
 }

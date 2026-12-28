@@ -33,7 +33,7 @@ fn disc01_disc02_error_codes_rate_limit_and_model_not_found() {
     let log = Arc::new(Recorder::default());
     let service = Service::new(engine.clone(), engine, opt, None, None, log);
     let addr = Some("127.0.0.1".to_string());
-    assert!(service.admit_client(&addr).unwrap());
+    let permit = service.admit_client(&addr).unwrap().expect("first permit");
     let err429 = service.admit_client(&addr).unwrap_err();
     assert_eq!(err429.status, 429);
     assert_eq!(err429.code.as_deref(), Some("rate_limit_exceeded"));
@@ -42,7 +42,7 @@ fn disc01_disc02_error_codes_rate_limit_and_model_not_found() {
     let b429 = error_body(&err429);
     assert_eq!(b429.get("error").and_then(|e| e.get("type")).and_then(Value::as_str), Some("rate_limit_error"));
     assert_eq!(b429.get("error").and_then(|e| e.get("code")).and_then(Value::as_str), Some("rate_limit_exceeded"));
-    service.release_client(&addr);
+    drop(permit);
 }
 
 #[test]

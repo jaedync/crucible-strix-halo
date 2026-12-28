@@ -183,7 +183,7 @@ fn stdlib_request_line_and_header_rules() {
     let mut diffs: Vec<String> = vec![];
     collect(&mut diffs, got(&b""[..]), Got::Closed, "b''");
     collect(&mut diffs, got(&b"\r\n"[..]), Got::Blank, "b'\\r\\n'");
-    collect(&mut diffs, got(&b"  \t \r\n"[..]), Got::Blank, "b'  \\t \\r\\n'");
+    collect(&mut diffs, got(&b"  \t \r\n"[..]), Got::Error(400, "".to_string(), None), "b'  \\t \\r\\n'");
     collect(&mut diffs, got(&b"GET\r\n"[..]), Got::Error(400, "".to_string(), None), "b'GET\\r\\n'");
     collect(
         &mut diffs,
@@ -302,7 +302,7 @@ fn stdlib_request_line_and_header_rules() {
     collect(
         &mut diffs,
         got(&b"GET / HTTP/1.1\r\nConnection: close, x\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[("Connection", "close, x")])),
+        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), true, items(&[("Connection", "close, x")])),
         "b'GET / HTTP/1.1\\r\\nConnection: close, x\\r\\n\\r\\n'",
     );
     collect(
@@ -351,13 +351,13 @@ fn stdlib_request_line_and_header_rules() {
     collect(
         &mut diffs,
         got(&b"GET\t/\tHTTP/1.1\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[])),
+        Got::Error(400, "".to_string(), None),
         "b'GET\\t/\\tHTTP/1.1\\r\\n\\r\\n'",
     );
     collect(
         &mut diffs,
         got(&b"GET /\x1cHTTP/1.1\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[])),
+        Got::Error(400, "".to_string(), None),
         "b'GET /\\x1cHTTP/1.1\\r\\n\\r\\n'",
     );
     collect(
@@ -381,37 +381,37 @@ fn stdlib_request_line_and_header_rules() {
     collect(
         &mut diffs,
         got(&b"GET / HTTP/1.1\r\nX-A: one\r\n two\r\n\tthree\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[("X-A", "one\r\n two\r\n\tthree")])),
+        Got::Error(400, "HTTP/1.1".to_string(), Some("GET".to_string())),
         "b'GET / HTTP/1.1\\r\\nX-A: one\\r\\n two\\r\\n\\tthree\\r\\n\\r\\n'",
     );
     collect(
         &mut diffs,
         got(&b"GET / HTTP/1.1\r\n continued\r\nX-A: b\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[("X-A", "b")])),
+        Got::Error(400, "HTTP/1.1".to_string(), Some("GET".to_string())),
         "b'GET / HTTP/1.1\\r\\n continued\\r\\nX-A: b\\r\\n\\r\\n'",
     );
     collect(
         &mut diffs,
         got(&b"GET / HTTP/1.1\r\nnot a header\r\nX-A: b\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[])),
+        Got::Error(400, "HTTP/1.1".to_string(), Some("GET".to_string())),
         "b'GET / HTTP/1.1\\r\\nnot a header\\r\\nX-A: b\\r\\n\\r\\n'",
     );
     collect(
         &mut diffs,
         got(&b"GET / HTTP/1.1\r\nFrom me\r\nX-A: b\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[("X-A", "b")])),
+        Got::Error(400, "HTTP/1.1".to_string(), Some("GET".to_string())),
         "b'GET / HTTP/1.1\\r\\nFrom me\\r\\nX-A: b\\r\\n\\r\\n'",
     );
     collect(
         &mut diffs,
         got(&b"GET / HTTP/1.1\r\n: empty name\r\nX-A: b\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[("X-A", "b")])),
+        Got::Error(400, "HTTP/1.1".to_string(), Some("GET".to_string())),
         "b'GET / HTTP/1.1\\r\\n: empty name\\r\\nX-A: b\\r\\n\\r\\n'",
     );
     collect(
         &mut diffs,
         got(&b"GET / HTTP/1.1\r\nX A: b\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[])),
+        Got::Error(400, "HTTP/1.1".to_string(), Some("GET".to_string())),
         "b'GET / HTTP/1.1\\r\\nX A: b\\r\\n\\r\\n'",
     );
     collect(
@@ -441,7 +441,7 @@ fn stdlib_request_line_and_header_rules() {
     collect(
         &mut diffs,
         got(&b"GET / HTTP/1.1\r\nX-A: a\rb\r\n\r\n"[..]),
-        Got::Ok("GET".into(), "/".into(), "HTTP/1.1".into(), false, items(&[("X-A", "a")])),
+        Got::Error(400, "HTTP/1.1".to_string(), Some("GET".to_string())),
         "b'GET / HTTP/1.1\\r\\nX-A: a\\rb\\r\\n\\r\\n'",
     );
     collect(
