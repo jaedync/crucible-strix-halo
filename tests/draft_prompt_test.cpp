@@ -255,8 +255,39 @@ void CheckMergedLaunch() {
   assert((eng.chunks == std::vector<int>{16, 16, 16, 16, 16, 16, 16, 16, 16, 6}));
 }
 
+// The PLE read hint of a bulk launch covers the next two launches where chunks merge. A caller that saves snapshots and
+// an engine without merged launches keep two grid chunks.
+struct HintPromptEngine : PromptEngine {
+  using PromptEngine::PromptEngine;
+  std::vector<std::pair<size_t, size_t>> hints;
+  void HintPle(std::span<const int> ids, size_t begin, size_t end) { hints.emplace_back(begin, std::min(end, ids.size())); }
+};
+
+void CheckHintRange() {
+  using Hints = std::vector<std::pair<size_t, size_t>>;
+  std::vector<int> ids(300); std::iota(ids.begin(), ids.end(), 1);
+  std::vector<float> stk((kMaxRows + 1) * kWide), carry(kWide);
+  const auto run = [&](HintPromptEngine& eng, ConversationHooks* hooks) {
+    int mpos = 0;
+    RunPrompt(eng, ids, 8, false, "", stk.data(), carry.data(), mpos, [](float*, const float*, size_t) {},
+              [](float*, const int*, int, int) {}, [](int) {}, 0, {}, hooks);
+  };
+  HintPromptEngine merged(16, 64);
+  run(merged, nullptr);
+  assert((merged.chunks == std::vector<int>{64, 64, 64, 64, 44}));
+  assert((merged.hints == Hints{{64, 192}, {128, 256}, {192, 300}, {256, 300}, {300, 300}}));
+  ConversationHooks hooks;
+  hooks.save = [](const ConversationResume&, float*, float*) {};
+  HintPromptEngine saving(16, 64), grid(16);
+  run(saving, &hooks);
+  run(grid, nullptr);
+  assert(saving.chunks == grid.chunks && saving.hints == grid.hints);
+  assert(grid.hints.at(0) == (std::pair<size_t, size_t>{16, 48}) && grid.hints.at(1) == (std::pair<size_t, size_t>{32, 64}));
+}
+
 int main() {
   CheckMergedLaunch();
+  CheckHintRange();
   CheckCanonicalSchedule();
   CheckTailSchedule();
   CheckCachedBulk();

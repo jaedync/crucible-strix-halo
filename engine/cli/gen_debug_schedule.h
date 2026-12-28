@@ -119,7 +119,7 @@ template <class E> GenResult RunDebugSchedule(E& eng, const GenOptions& o) {
       last = eng.Forward(o.ids.data() + i, c.rows, 0, c.rows, o.dump);
       row = c.rows - 1;
     } else {
-      // As RunPrompt and batch serve: the PLE rows of the next two chunks start their reads now.
+      // As RunPrompt and batch serve without merged launches: the PLE rows of the next two chunks start their reads now.
       eng.HintPle(o.ids, i + size_t(c.rows), i + size_t(c.rows) + 2 * size_t(step));
       last = eng.Prefill(o.ids.data() + i, c.rows, o.dump, final || c.predict, nullptr, c.rows);
       row = 0;

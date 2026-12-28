@@ -490,6 +490,79 @@ int main() {
                      : mode == 3 ? std::vector<size_t>{16, 20} : std::vector<size_t>{}));
   }
 
+  // The PLE read hint of a launch (HintPle) covers the next two launches where chunks merge: 2 x 16 rows here. It keeps
+  // the launch setting behind a launch that a capture point made short. It stays at two grid chunks (2 x 4) while a
+  // decoder interleaves, without merged launches, and in a replayed turn.
+  {
+    struct HintEngine : MockEngine {
+      std::vector<std::pair<size_t, size_t>> hints;
+      void HintPle(std::span<const int> ids, size_t begin, size_t end) {
+        assert(end >= begin);
+        hints.emplace_back(begin, std::min(end, ids.size()));  // the engine clips the end too
+      }
+    };
+    using Hints = std::vector<std::pair<size_t, size_t>>;
+    auto prompt = Request(1, 1); prompt.ids.resize(60); std::iota(prompt.ids.begin(), prompt.ids.end(), 1);
+    const auto prefill = [&](crucible::BatchSession<HintEngine>& session, uint64_t id) {
+      session.Open(id, prompt, true);
+      while (session.Prefill(id).empty()) {}
+    };
+    {
+      HintEngine engine; engine.prefill_rows = 4; engine.launch_rows = 16;
+      crucible::BatchSession<HintEngine> session(engine, 1);
+      prefill(session, 91);
+      assert((engine.chunks == std::vector<int>{-16, -16, -16, -12}));
+      assert((engine.hints == Hints{{16, 48}, {32, 60}, {48, 60}, {60, 60}}));
+    }
+    {
+      HintEngine engine; engine.prefill_rows = 4; engine.launch_rows = 16;
+      crucible::BatchSession<HintEngine> session(engine, 1);
+      crucible::BatchCacheHooks hooks;
+      hooks.restore = [](const crucible::ServeRequest&) { return crucible::BatchRestore{}; };
+      hooks.bytes = [] { return size_t(0); };
+      hooks.capture = [](const crucible::ServeRequest&, size_t) {};
+      hooks.next_capture = [](const crucible::ServeRequest&, size_t cursor) { return cursor < 4 ? size_t(4) : SIZE_MAX; };
+      session.SetCacheHooks(hooks);
+      prefill(session, 92);
+      assert(engine.chunks.at(0) == -4 && engine.chunks.at(1) == -16);
+      assert((engine.hints.at(0) == std::pair<size_t, size_t>{4, 36}));
+      assert((engine.hints.at(1) == std::pair<size_t, size_t>{20, 52}));
+    }
+    {
+      HintEngine engine; engine.prefill_rows = 4;
+      crucible::BatchSession<HintEngine> session(engine, 1);
+      prefill(session, 93);
+      assert(engine.hints.size() == 15);
+      for (size_t i = 0; i < 15; ++i)
+        assert((engine.hints[i] == std::pair<size_t, size_t>{4 * i + 4, std::min<size_t>(4 * i + 12, 60)}));
+    }
+    {
+      HintEngine engine; engine.prefill_rows = 12; engine.launch_rows = 48;
+      crucible::BatchSession<HintEngine> session(engine, 2);
+      session.Open(1, Request(1, 40));
+      session.Open(2, prompt, true);
+      engine.hints.clear();
+      const auto part = [](std::vector<crucible::BatchEvent>) {};
+      assert(session.Prefill(2, {1}, 8, part).empty() && engine.between_runs > 0);
+      assert((engine.hints == Hints{{12, 36}}));
+      assert(!session.Prefill(2).empty());  // alone: the last 48 rows in one launch
+    }
+    {
+      HintEngine engine; engine.prefill_rows = 4; engine.launch_rows = 16;
+      crucible::BatchSession<HintEngine> session(engine, 1);
+      crucible::BatchCacheHooks hooks;
+      hooks.restore = [&](const crucible::ServeRequest& r) -> crucible::BatchRestore {
+        engine.histories[engine.selected].assign(r.ids.begin(), r.ids.begin() + 3);
+        return {3, false, 0, true};
+      };
+      hooks.bytes = [] { return size_t(0); };
+      session.SetCacheHooks(hooks);
+      prefill(session, 94);
+      assert(engine.chunks.at(0) == 4 && engine.chunks.at(1) == -4);  // the small-row head sends no hint
+      assert((engine.hints.at(0) == std::pair<size_t, size_t>{11, 19}));
+    }
+  }
+
   // A turn restored from a session-replay tail keeps the grid after its small-row head chunk (it saves slot
   // checkpoints at grid ends), even with merged launches allowed.
   {

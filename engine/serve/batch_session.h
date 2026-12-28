@@ -519,7 +519,7 @@ class BatchSession {
   // One prefill launch: its rows, its joins and the save points in it.
   struct LaunchPlan {
     int step = 0, rows = 0;
-    bool bulk = false;
+    bool bulk = false, merged = false;  // merged: whole grid chunks can merge, here and in the launches after it
     std::optional<JoinedLaunch> joined;
     size_t pre = 0;  // the end Pre point that a chunk end can still save (0: none)
     bool pre_cut = false, header_cut = false;
@@ -678,6 +678,7 @@ class BatchSession {
   // batch_session_launch.h: the rows, joins and save points of one prefill launch
   LaunchPlan PlanLaunch(const Request& state, bool alone) const;
   int CorePointRows(const Request& state, int step, int rows) const;
+  bool MergesChunks(const Request& state, const LaunchPlan& launch, bool alone) const;
   std::pair<int, std::optional<JoinedLaunch>> PlanRows(const Request& state, const LaunchPlan& launch, bool alone,
                                                        size_t point, bool capture_cut) const;
   void PlanSavePoints(const Request& state, bool alone, LaunchPlan& launch) const;

@@ -155,10 +155,11 @@ void BatchSession<E>::CopyFromPeers(Request& state) {
 // The disk reads and the join of a launch, right before it runs.
 template <class E>
 void BatchSession<E>::PrepareLaunch(const Request& state, LaunchPlan& launch) {
-  // The PLE rows of the next two chunks start their disk reads now (CRUCIBLE_PLE_HOST).
+  // The PLE rows of the next two launches start their disk reads now (CRUCIBLE_PLE_HOST).
   if constexpr (requires { engine_.HintPle(state.options.ids, 0, 0); }) {
     const size_t next = state.cursor + launch.rows;
-    if (launch.bulk) engine_.HintPle(state.options.ids, next, next + 2 * size_t(launch.step));
+    const size_t ahead = PrefillHintRows(launch.step, EngineLaunchRows(engine_), launch.merged);
+    if (launch.bulk) engine_.HintPle(state.options.ids, next, next + ahead);
   }
   if (!launch.joined) return;
   JoinedLaunch& joined = *launch.joined;
