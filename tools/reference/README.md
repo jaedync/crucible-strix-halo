@@ -90,6 +90,11 @@ Each probe uses a separate prefix and a different unconsumed label. Compare the 
 
 ## Offline driver interface
 
+```sh
+cmake -S . -B build -G Ninja -DQWEN4_MODEL_TARGET=OFF
+cmake --build build --target crucible_kld_qwen4 crucible_kld_nemochonk
+```
+
 Family qualification runs each standalone driver after other servers close.
 Use `--kld-driver-dir DIR` to override `--bin-dir` and `--kld-timeout SECONDS` to set the deadline per arm.
 For resume, supply an existing private directory via `--kld-resume-dir DIR`.

@@ -85,6 +85,8 @@ def scan(root=ROOT):
 # literals in 8 bench files.
 # tests/spec_span_parity_gpu_test.hip (2026-12-22) needs Engine: it rolls back and restores the side rows of a verify
 # span and compares logits. It reads 2 internals, the save and the restore of the conversation state.
+# tests/qualification/kld_qwen4.hip (2026-12-27) needs Engine: it is the offline reference driver and must run the
+# production prompt and decode passes. It reads no internals.
 # Targets: main 13 after S2, internal 0 and
 # schedule 0; engine only down.
 ALLOWED = {
@@ -132,6 +134,7 @@ ALLOWED = {
     'tests/draft_defaults_test.hip': {'engine': 1},
     'tests/draft_head_api_test.hip': {'engine': 1},
     'tests/prefill_stride_test.hip': {'main': 1},
+    'tests/qualification/kld_qwen4.hip': {'engine': 1},
     'tests/spec_span_parity_gpu_test.hip': {'engine': 1, 'internal': 2},
 }
 
