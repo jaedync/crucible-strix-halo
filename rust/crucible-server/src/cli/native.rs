@@ -353,6 +353,12 @@ impl Startup for NativeStartup {
             }
         }
     }
+    fn stderr_is_tty(&self) -> bool {
+        std::io::IsTerminal::is_terminal(&std::io::stderr())
+    }
+    fn stderr_columns(&self) -> Option<usize> {
+        super::banner::probe_stderr_columns()
+    }
     fn log(&self) -> LogFn {
         Arc::new(|line: &str| crate::conn::stderr_write(&format!("{line}\n")))
     }

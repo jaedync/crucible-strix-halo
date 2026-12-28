@@ -303,6 +303,15 @@ pub(super) fn serve<S: Startup>(
     held: &mut Held<S::Obj>,
 ) -> R<()> {
     let load_start = std::time::Instant::now();
+    if !p.systemd {
+        if let Some(banner) = crate::cli::banner::render_for_env(
+            m.s.stderr_is_tty(),
+            |k| m.s.env(k),
+            m.s.stderr_columns(),
+        ) {
+            m.s.write(crate::cli::startup::Stream::Stderr, &banner);
+        }
+    }
     let tokenizer = m.s.tokenizer(
         Call::new(vec![A::Path(p.checkpoint.clone())])
             .kw("content_special_tokens", A::str(&p.content_special_tokens))

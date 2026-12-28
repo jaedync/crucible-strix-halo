@@ -444,7 +444,12 @@ impl super::super::sd_notify::WatchTarget for SpyWatch {
 
 struct SpyStartup {
     argv: Vec<String>,
+    stdout: String,
     stderr: String,
+    stderr_only: String,
+    stderr_is_tty: bool,
+    stderr_columns: Option<usize>,
+    stderr_at_tokenizer: Option<String>,
     engine_options: Vec<String>,
     updates_disabled: Option<bool>,
     answer_room: Option<i64>,
@@ -476,7 +481,12 @@ impl SpyStartup {
     fn new(argv: Vec<String>) -> Self {
         Self {
             argv,
+            stdout: String::new(),
             stderr: String::new(),
+            stderr_only: String::new(),
+            stderr_is_tty: false,
+            stderr_columns: None,
+            stderr_at_tokenizer: None,
             engine_options: Vec::new(),
             updates_disabled: None,
             answer_room: None,
@@ -536,9 +546,17 @@ impl Startup for SpyStartup {
         }
         if name == "HOME" { self.home.clone() } else { None }
     }
-    fn env_pop(&mut self, _name: &str) -> Option<String> { None }
+    fn env_pop(&mut self, name: &str) -> Option<String> { self.env_extra.remove(name) }
     fn env_set(&mut self, name: &str, value: &str) { self.env_extra.insert(name.into(), value.into()); }
-    fn write(&mut self, _stream: Stream, text: &str) { self.stderr.push_str(text); }
+    fn write(&mut self, stream: Stream, text: &str) {
+        match stream {
+            Stream::Stdout => self.stdout.push_str(text),
+            Stream::Stderr => self.stderr_only.push_str(text),
+        }
+        self.stderr.push_str(text);
+    }
+    fn stderr_is_tty(&self) -> bool { self.stderr_is_tty }
+    fn stderr_columns(&self) -> Option<usize> { self.stderr_columns }
     fn log(&self) -> super::super::sd_notify::LogFn { Arc::new(|_| {}) }
     fn host_memory(&self) -> Option<super::super::uma_fit::HostMemory> { self.host_memory.clone() }
     fn container_markers(&mut self) -> Vec<String> { vec![] }
@@ -551,6 +569,7 @@ impl Startup for SpyStartup {
     fn draft_capture(&mut self, _call: Call<Self::Obj>) -> R<Self::Obj> { Ok("cap") }
     fn capture_mode(&mut self, _capture: &Self::Obj) -> R<String> { Ok("counts".into()) }
     fn tokenizer(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
+        self.stderr_at_tokenizer = Some(self.stderr_only.clone());
         self.tokenizer_reuses_pieces = Some(super::super::native_tokenizer::pieces::reuse_in(&call));
         if let Some(A::V(Value::Str(text))) = call.get("system_prompt") {
             self.tokenizer_system_prompt = Some(text.clone());
@@ -2613,4 +2632,93 @@ fn uma_cli_01_serve_forever_panic_exits_nonzero_and_closes_backend() {
     assert_eq!(main(&mut spy), Flow::Return(1), "stderr={}", spy.stderr);
     assert!(spy.stderr.contains("the HTTP listener thread panicked"), "stderr={}", spy.stderr);
     assert!(spy.closed_objs.contains(&"backend"), "backend must close on listener panic: {:?}", spy.closed_objs);
+}
+
+#[test]
+fn serve_emits_5d_banner_to_stderr_before_engine_launch_on_tty() {
+    let dir = Scratch::new("banner-tty");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(), ckpt.clone(), "--no-update-check".into(), "--no-vision".into(),
+    ]);
+    spy.stderr_is_tty = true;
+    spy.stderr_columns = Some(100);
+    assert_eq!(main(&mut spy), Flow::Return(0), "stderr={}", spy.stderr);
+    assert!(spy.stdout.is_empty(), "banner must never pollute stdout: {:?}", spy.stdout);
+    let before_tok = spy.stderr_at_tokenizer.as_deref().expect("tokenizer must run");
+    assert!(before_tok.contains(crate::cli::banner::TERMINAL_ANS), "banner must precede engine load");
+
+    // Non-TTY never prints the banner.
+    let mut piped = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into(),
+    ]);
+    assert_eq!(main(&mut piped), Flow::Return(0), "stderr={}", piped.stderr);
+    assert!(piped.stdout.is_empty());
+    assert!(!piped.stderr_only.contains("C R U C I B L E"));
+}
+
+#[test]
+fn serve_banner_respects_no_color_term_dumb_narrow_width_and_no_banner_env() {
+    let dir = Scratch::new("banner-env");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+    let argv = vec!["crucible".into(), ckpt, "--no-update-check".into(), "--no-vision".into()];
+
+    let mut nc = SpyStartup::new(argv.clone()).with_env("NO_COLOR", "1");
+    nc.stderr_is_tty = true;
+    nc.stderr_columns = Some(100);
+    assert_eq!(main(&mut nc), Flow::Return(0));
+    assert!(nc.stdout.is_empty());
+    assert!(nc.stderr_only.contains(crate::cli::banner::TERMINAL_TXT));
+    assert!(!nc.stderr_only.contains('\x1b'));
+
+    let mut dumb = SpyStartup::new(argv.clone()).with_env("TERM", "dumb");
+    dumb.stderr_is_tty = true;
+    dumb.stderr_columns = Some(100);
+    assert_eq!(main(&mut dumb), Flow::Return(0));
+    assert!(dumb.stderr_only.contains(crate::cli::banner::TERMINAL_TXT));
+    assert!(!dumb.stderr_only.contains('\x1b'));
+
+    let mut narrow = SpyStartup::new(argv.clone()).with_env("COLUMNS", "60");
+    narrow.stderr_is_tty = true;
+    narrow.stderr_columns = Some(120);
+    assert_eq!(main(&mut narrow), Flow::Return(0));
+    assert!(narrow.stderr_only.contains(crate::cli::banner::MARK_TXT));
+    assert!(!narrow.stderr_only.contains(crate::cli::banner::TERMINAL_ANS));
+
+    let mut suppressed = SpyStartup::new(argv).with_env(crate::cli::banner::NO_BANNER_ENV, "1");
+    suppressed.stderr_is_tty = true;
+    suppressed.stderr_columns = Some(100);
+    assert_eq!(main(&mut suppressed), Flow::Return(0));
+    assert!(!suppressed.stderr_only.contains("C R U C I B L E"));
+}
+
+#[test]
+fn serve_never_emits_banner_on_help_version_or_systemd() {
+    let dir = Scratch::new("banner-skip");
+    std::fs::write(dir.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let ckpt = dir.0.to_string_lossy().into_owned();
+
+    for flag in ["--help", "--version"] {
+        let mut spy = SpyStartup::new(vec!["crucible".into(), flag.into()]);
+        spy.stderr_is_tty = true;
+        spy.stderr_columns = Some(100);
+        assert_eq!(main(&mut spy), Flow::Exit(0));
+        assert!(spy.stderr_only.is_empty(), "{flag} must not emit banner to stderr");
+        assert!(!spy.stdout.contains("C R U C I B L E"), "{flag} must not emit banner to stdout");
+    }
+
+    let sock_path = dir.0.join("notify.sock");
+    let _sock = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+    let mut systemd = SpyStartup::new(vec![
+        "crucible".into(), ckpt, "--systemd".into(), "--no-update-check".into(), "--no-vision".into(),
+    ])
+    .with_env("NOTIFY_SOCKET", &sock_path.to_string_lossy());
+    systemd.stderr_is_tty = true;
+    systemd.stderr_columns = Some(100);
+    assert_eq!(main(&mut systemd), Flow::Return(0), "stderr={}", systemd.stderr);
+    assert!(systemd.stderr_at_tokenizer.is_some(), "--systemd test must reach serve()");
+    assert!(!systemd.stderr_only.contains("C R U C I B L E"), "--systemd must skip interactive banner");
 }
