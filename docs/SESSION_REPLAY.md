@@ -7,7 +7,7 @@ Session replay is the default when the server has a conversation cache
 
 - In an agent session, each new prompt repeats the earlier prompt and the answer that the model wrote.
 - Without replay, the legacy host cache keeps states only at grid multiples of the engine prefill row count (`--prefill`).
-  The default is 4,096 rows on Qwen4 and Flash-Next and 256 rows on Muse-Glimmer.
+  The default is 4,096 rows on Qwen4 and Flash-Next and 2,048 rows on Muse-Glimmer (256 under `CRUCIBLE_EXACT=1`, clamped to `--ctx`).
   The server computes again everything after the last grid position, including the earlier answer.
   Paged KV families cache 64-token pages and turn checkpoints in the shared pool (see [Unified KV pool](UNIFIED_KV_POOL.md)).
 - With replay, the server also keeps the state at the end of each answer.

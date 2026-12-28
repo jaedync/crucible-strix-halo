@@ -7,13 +7,14 @@ User-facing HTTP routes, CLI flags, and request validation rules live in [SERVER
 
 ## Session lifecycle and framing
 
-Start the standalone engine with `crucible serve CKPT [--ctx N]` using exclusive GPU access, or run it in-process via `crucible` and its eight plugins.
+Start the standalone C++ engine binary with `build/engine/crucible serve CKPT [--ctx N]` using exclusive GPU access, or run the HTTP server (`build/crucible serve`) in-process with its eight plugins.
 Only stdout carries protocol JSON events. The engine writes diagnostics and telemetry to stderr.
 
-Use `--spec 0`, `--draft-q 0`, `--draft-head full`, or `--draft-adapt 0` to override resident engine defaults at startup.
-On Qwen4 and Flash-Next, `--mtp-prefix 0` (server flag `--mtp-window 0`) sets an unbounded full-prompt MTP warm-up window rather than disabling MTP.
-Pass `--spec 0` to disable drafting on Qwen4 and Flash-Next.
-On GLM-5.3-Flash, DeepSeek-V4.1, Hy4.1-flash, and NemoChonk (without `--dflash`), `--mtp-window 0` disables MTP at startup.
+On the standalone C++ engine binary (`build/engine/crucible`), pass `--spec 0`, `--draft-q 0`, `--draft-head full`, `--draft-adapt 0`, or `--mtp-prefix 0` to override resident engine defaults at startup.
+Those flags are standalone engine options only; `build/crucible serve` does not accept them (use `--mtp-window` and per-request JSON fields on the HTTP server).
+On Qwen4 and Flash-Next, standalone `--mtp-prefix 0` (HTTP server flag `--mtp-window 0`) sets an unbounded full-prompt MTP warm-up window rather than disabling MTP.
+Pass `--spec 0` to the standalone engine (or `"spec": 0` per HTTP request) to disable drafting on Qwen4 and Flash-Next.
+On GLM-5.3-Flash, DeepSeek-V4.1, Hy4.1-flash, and NemoChonk (without `--dflash`), `--mtp-window 0` on `build/crucible serve` disables MTP at startup.
 Per-request fields override startup settings for one request only.
 
 The engine loads weights once and writes a `ready` event. Send one JSON object per stdin line:
@@ -153,5 +154,8 @@ Values matching `^[A-Za-z0-9_.:-]{1,64}$` appear as `client_request_id` on `cruc
 | `crucible_end_of_turn_kept` | `--end-of-turn-guard` retained token | Request and count fields |
 | `crucible_thinking_loop_guard` | Stage 2 thinking loop close | Request and close counters |
 | `crucible_tool_loop_guard` | `--tool-loop-guard` cancel | `completion_tokens`, `period`, `repeats`, `retry` |
+| `crucible_lenient` | When `--lenient-fields` ignores allowed unknown fields | `ignored` (field names only), optional `client_request_id` |
+| `crucible_prefix_cache` | Prefix cache lookup/restore (with `--log-prefix-cache`) | `request_id`, `prompt_tokens`, `cached_tokens`, `hit_pct`, `prefill_tokens`, `cache_control`, optional `restore_ms` |
+| `crucible_adapted` | When `-prime` or Responses adaptation rewrites request controls | `rules` (comma-separated active rule names), optional `client_request_id` |
 
 Related guides: [SERVER.md](SERVER.md), [ARCHITECTURE.md](ARCHITECTURE.md), [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md), [THINKING_GUARDS.md](THINKING_GUARDS.md).
