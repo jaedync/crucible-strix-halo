@@ -20,9 +20,10 @@ import subprocess
 from typing import Any, Callable
 from urllib.parse import quote
 
-from .schema import bounded, canonical, digest, file_sha, parse, require, sha
+from .schema import MIB, canonical, digest, parse, require, sha
 
 UNVERIFIED = "UNVERIFIED_CALIBRATION"
+_OPEN_RO_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
 MAX_DOWNLOAD_RATE_BYTES_PER_SEC = 60_000_000  # Strict <= 60 MB/s cap.
 DEFAULT_MIN_FREE_BYTES = 200_000_000_000  # 200 GB free disk floor on GPU host.
 DATASET_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,94}[A-Za-z0-9])?/crucible-reference$")
@@ -217,19 +218,100 @@ def _assert_throttled_command(cmd: tuple[str, ...]) -> None:
 
 
 def _unlink_if_regular(path: Path) -> None:
-    if os.path.lexists(path) and not path.is_symlink():
-        path.unlink()
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(st.st_mode):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
 
 
-def _verify_file_digest(path: Path, item: FetchItem, *, unlink_on_error: bool) -> str:
-    if item.lfs_sha256 is None and item.git_blob_sha1 is None:
-        if unlink_on_error:
+def _unlink_if_regular_in_dir(dir_fd: int, name: str) -> None:
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(st.st_mode):
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+
+
+def _read_regular_file_bytes_with_stat(
+    path: Path,
+    *,
+    limit: int = MIB,
+    label: str,
+) -> tuple[bytes, tuple[int, int, int, int, int]]:
+    try:
+        fd = os.open(path, _OPEN_RO_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{label} must not be a symlink") from exc
+        raise ValueError(f"missing or unreadable {label}") from exc
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_size <= limit, f"invalid or oversized {label}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(1 << 20, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= limit, f"oversized {label}")
+            chunks.append(chunk)
+        file_stat = (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
+        return b"".join(chunks), file_stat
+    finally:
+        os.close(fd)
+
+
+def _stat_regular_nofollow(path: Path, label: str) -> tuple[int, int, int, int, int]:
+    try:
+        fd = os.open(path, _OPEN_RO_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{label} must not be a symlink") from exc
+        raise ValueError(f"missing or unreadable {label}") from exc
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode), f"expected regular file for {label}")
+        return (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
+    finally:
+        os.close(fd)
+
+
+def _verify_file_digest(
+    path: Path,
+    item: FetchItem,
+    *,
+    unlink_on_error: bool,
+    dir_fd: int | None = None,
+    name: str | None = None,
+) -> str:
+    def _cleanup() -> None:
+        if not unlink_on_error:
+            return
+        if dir_fd is not None and name is not None:
+            _unlink_if_regular_in_dir(dir_fd, name)
+        else:
             _unlink_if_regular(path)
+
+    if item.lfs_sha256 is None and item.git_blob_sha1 is None:
+        _cleanup()
         raise ValueError(f"missing expected digest for {item.rel_path}")
     expected_sha256 = digest(item.lfs_sha256) if item.lfs_sha256 is not None else None
     expected_blob = digest(item.git_blob_sha1, 40) if expected_sha256 is None else None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if dir_fd is not None and name is not None:
+            fd = os.open(name, _OPEN_RO_FLAGS, dir_fd=dir_fd)
+        else:
+            fd = os.open(path, _OPEN_RO_FLAGS)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"file must not be a symlink: {item.rel_path}") from exc
@@ -244,20 +326,20 @@ def _verify_file_digest(path: Path, item: FetchItem, *, unlink_on_error: bool) -
         if h1 is not None:
             h1.update(f"blob {item.size}\0".encode("ascii"))
         read_bytes = 0
-        with os.fdopen(fd, "rb", closefd=False) as source:
-            while True:
-                chunk = source.read(1 << 20)
-                if not chunk:
-                    break
-                h256.update(chunk)
-                if h1 is not None:
-                    h1.update(chunk)
-                read_bytes += len(chunk)
+        while True:
+            chunk = os.read(fd, min(1 << 20, item.size - read_bytes + 1))
+            if not chunk:
+                break
+            read_bytes += len(chunk)
+            if read_bytes > item.size:
+                raise ValueError(f"downloaded size differs for {item.rel_path}")
+            h256.update(chunk)
+            if h1 is not None:
+                h1.update(chunk)
         if read_bytes != item.size:
             raise ValueError(f"downloaded size differs for {item.rel_path}")
     except ValueError:
-        if unlink_on_error:
-            _unlink_if_regular(path)
+        _cleanup()
         raise
     finally:
         os.close(fd)
@@ -265,14 +347,12 @@ def _verify_file_digest(path: Path, item: FetchItem, *, unlink_on_error: bool) -
     actual_sha256 = h256.hexdigest()
     if expected_sha256 is not None:
         if actual_sha256 != expected_sha256:
-            if unlink_on_error:
-                _unlink_if_regular(path)
+            _cleanup()
             raise ValueError(f"downloaded SHA-256 differs from LFS OID for {item.rel_path}")
     else:
         assert h1 is not None and expected_blob is not None
         if h1.hexdigest() != expected_blob:
-            if unlink_on_error:
-                _unlink_if_regular(path)
+            _cleanup()
             raise ValueError(f"downloaded Git blob SHA-1 differs for {item.rel_path}")
     return actual_sha256
 
@@ -301,64 +381,108 @@ def fetch_source_weights(
     dest = plan.dest_dir
     require(not dest.is_symlink(), "destination directory must not be a symlink")
     dest.mkdir(parents=True, exist_ok=True)
-    resolved_dest = dest.resolve(strict=True)
-    disk_free = free_bytes_fn if free_bytes_fn is not None else (lambda p: shutil.disk_usage(p).free)
-    exec_fn = runner if runner is not None else (lambda cmd: subprocess.run(cmd, check=True))
+    dest_fd = _open_dir_nofollow(dest, "destination directory")
+    try:
+        resolved_dest = dest.resolve(strict=True)
+        dest_fd_st = os.fstat(dest_fd)
+        resolved_st = resolved_dest.stat()
+        require(
+            (dest_fd_st.st_dev, dest_fd_st.st_ino) == (resolved_st.st_dev, resolved_st.st_ino),
+            "destination directory changed during open",
+        )
+        disk_free = free_bytes_fn if free_bytes_fn is not None else (lambda p: shutil.disk_usage(p).free)
+        exec_fn = runner if runner is not None else (lambda cmd: subprocess.run(cmd, check=True))
 
-    verified: dict[str, str] = {}
-    downloaded = 0
-    reused = 0
-    for item in plan.items:
-        rel = _safe_rel_path(item.rel_path)
-        parent = resolved_dest
-        for segment in PurePosixPath(rel).parts[:-1]:
-            parent = parent / segment
-            require(not parent.is_symlink(), f"parent directory must not be a symlink: {rel}")
-        target = resolved_dest / rel
-        require(target.resolve(strict=False).is_relative_to(resolved_dest), "target escapes destination")
-        require(not target.is_symlink(), "target must not be a symlink")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file() and target.lstat().st_size == item.size:
-            verified[rel] = _verify_file_digest(target, item, unlink_on_error=False)
-            reused += 1
-            continue
-
-        part = target.with_name(target.name + ".part")
-        require(not part.is_symlink(), "partial download file must not be a symlink")
-        have = part.lstat().st_size if part.is_file() else 0
-        if have > item.size:
-            part.unlink()
-            raise ValueError(f"oversized partial download for {rel}")
-        if have < item.size:
-            need = item.size - have
-            avail = int(disk_free(resolved_dest))
-            require(
-                avail - need >= plan.min_free_bytes,
-                f"insufficient disk space before {rel}: {avail} bytes free",
+        verified: dict[str, str] = {}
+        downloaded = 0
+        reused = 0
+        for item in plan.items:
+            rel = _safe_rel_path(item.rel_path)
+            parts = PurePosixPath(rel).parts
+            parent_parts, leaf = parts[:-1], parts[-1]
+            part_name = leaf + ".part"
+            parent_fd = _open_dir_chain(
+                dest_fd, parent_parts, create=True, label=f"destination directory for {rel}"
             )
-            _assert_throttled_command(item.command)
-            exec_cmd = _build_curl_command(plan.rate_bytes_per_sec, part, item.url)
-            _assert_throttled_command(exec_cmd)
-            exec_fn(exec_cmd)
-            require(part.is_file() and not part.is_symlink(), f"missing downloaded part for {rel}")
-            if part.lstat().st_size != item.size:
-                part.unlink()
-                raise ValueError(f"downloaded size differs for {rel}")
-        actual = _verify_file_digest(part, item, unlink_on_error=True)
-        os.replace(part, target)
-        verified[rel] = actual
-        downloaded += 1
+            try:
+                target = resolved_dest / rel
+                part = target.with_name(part_name)
+                try:
+                    t_st = os.lstat(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    t_st = None
+                if t_st is not None:
+                    require(not stat.S_ISLNK(t_st.st_mode), "target must not be a symlink")
+                    require(stat.S_ISREG(t_st.st_mode), f"target must be a regular file: {rel}")
+                    if t_st.st_size == item.size:
+                        verified[rel] = _verify_file_digest(
+                            target, item, unlink_on_error=False, dir_fd=parent_fd, name=leaf
+                        )
+                        reused += 1
+                        continue
 
-    return dict(
-        dry_run=False,
-        executed=True,
-        repo=plan.repo,
-        revision=plan.revision,
-        rate_bytes_per_sec=plan.rate_bytes_per_sec,
-        downloaded=downloaded,
-        reused=reused,
-        verified_sha256=verified,
-    )
+                try:
+                    p_st = os.lstat(part_name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    p_st = None
+                if p_st is not None:
+                    require(not stat.S_ISLNK(p_st.st_mode), "partial download file must not be a symlink")
+                    require(stat.S_ISREG(p_st.st_mode), f"partial download must be a regular file: {rel}")
+                    have = p_st.st_size
+                else:
+                    have = 0
+
+                if have > item.size:
+                    _unlink_if_regular_in_dir(parent_fd, part_name)
+                    raise ValueError(f"oversized partial download for {rel}")
+                if have < item.size:
+                    need = item.size - have
+                    avail = int(disk_free(resolved_dest))
+                    require(
+                        avail - need >= plan.min_free_bytes,
+                        f"insufficient disk space before {rel}: {avail} bytes free",
+                    )
+                    _assert_throttled_command(item.command)
+                    exec_cmd = _build_curl_command(plan.rate_bytes_per_sec, part, item.url)
+                    _assert_throttled_command(exec_cmd)
+                    exec_fn(exec_cmd)
+                    try:
+                        p_st_after = os.lstat(part_name, dir_fd=parent_fd)
+                    except FileNotFoundError as exc:
+                        raise ValueError(f"missing downloaded part for {rel}") from exc
+                    require(not stat.S_ISLNK(p_st_after.st_mode), "partial download file must not be a symlink")
+                    require(stat.S_ISREG(p_st_after.st_mode), f"partial download must be a regular file: {rel}")
+                    if p_st_after.st_size != item.size:
+                        _unlink_if_regular_in_dir(parent_fd, part_name)
+                        raise ValueError(f"downloaded size differs for {rel}")
+                actual = _verify_file_digest(
+                    part, item, unlink_on_error=True, dir_fd=parent_fd, name=part_name
+                )
+                try:
+                    t_st_after = os.lstat(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    t_st_after = None
+                if t_st_after is not None:
+                    require(not stat.S_ISLNK(t_st_after.st_mode), "target must not be a symlink")
+                    require(stat.S_ISREG(t_st_after.st_mode), f"target must be a regular file: {rel}")
+                os.replace(part_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                verified[rel] = actual
+                downloaded += 1
+            finally:
+                os.close(parent_fd)
+
+        return dict(
+            dry_run=False,
+            executed=True,
+            repo=plan.repo,
+            revision=plan.revision,
+            rate_bytes_per_sec=plan.rate_bytes_per_sec,
+            downloaded=downloaded,
+            reused=reused,
+            verified_sha256=verified,
+        )
+    finally:
+        os.close(dest_fd)
 
 
 def render_dataset_card(
@@ -507,7 +631,7 @@ def _copy_verified_regular_file(
     rel: str,
 ) -> tuple[int, str]:
     try:
-        src_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=src_dir_fd)
+        src_fd = os.open(leaf, _OPEN_RO_FLAGS, dir_fd=src_dir_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"public bundle file must not be a symlink: {rel}") from exc
@@ -535,9 +659,14 @@ def _copy_verified_regular_file(
         h = hashlib.sha256()
         copied = 0
         while True:
-            chunk = os.read(src_fd, 1 << 20)
+            to_read = min(1 << 20, expected_size - copied + 1)
+            chunk = os.read(src_fd, to_read)
             if not chunk:
                 break
+            require(
+                copied + len(chunk) <= expected_size,
+                f"staged file size differs from verified manifest for {rel}",
+            )
             _write_all_fd(dst_fd, chunk)
             h.update(chunk)
             copied += len(chunk)
@@ -660,10 +789,14 @@ def stage_hf_release(
     bundle_input = Path(bundle_root)
     require(not bundle_input.is_symlink(), "bundle directory must not be a symlink")
     bundle = bundle_input.resolve(strict=True)
-    lock = Path(lock_path).resolve(strict=True)
+    lock_input = Path(lock_path)
+    require(not lock_input.is_symlink(), "external lock must not be a symlink")
+    lock = lock_input.resolve(strict=True)
     require(not lock.is_relative_to(bundle), "external lock must stay outside bundle root")
 
-    manifest_raw = bounded(bundle / "manifest.json")
+    lock_bytes, lock_stat = _read_regular_file_bytes_with_stat(lock, limit=MIB, label="external lock")
+    lock_sha256 = sha(lock_bytes)
+    manifest_raw, _ = _read_regular_file_bytes_with_stat(bundle / "manifest.json", limit=MIB, label="manifest.json")
     parsed_manifest = parse(manifest_raw, strict=True)
     bundle_family = family or parsed_manifest.get("family")
     require(isinstance(bundle_family, str) and bool(bundle_family), "missing family in manifest")
@@ -703,6 +836,11 @@ def stage_hf_release(
 
     stage = Path(staging_dir)
     require(not stage.is_symlink(), "staging directory must not be a symlink")
+    pre_resolved_stage = stage.resolve(strict=False)
+    require(
+        not pre_resolved_stage.is_relative_to(bundle) and not bundle.is_relative_to(pre_resolved_stage),
+        "staging directory must stay separate from the reference bundle",
+    )
     if not os.path.lexists(stage):
         stage.mkdir(mode=0o700, parents=True, exist_ok=True)
     stage_fd = _open_dir_nofollow(stage, "staging directory")
@@ -710,6 +848,12 @@ def stage_hf_release(
     bundle_fd = -1
     try:
         resolved_stage = stage.resolve(strict=True)
+        stage_fd_st = os.fstat(stage_fd)
+        resolved_st = resolved_stage.stat()
+        require(
+            (stage_fd_st.st_dev, stage_fd_st.st_ino) == (resolved_st.st_dev, resolved_st.st_ino),
+            "staging directory changed during open",
+        )
         require(
             not resolved_stage.is_relative_to(bundle) and not bundle.is_relative_to(resolved_stage),
             "staging directory must stay separate from the reference bundle",
@@ -724,7 +868,7 @@ def stage_hf_release(
         else:
             require(not stat.S_ISLNK(ds_stat.st_mode), "staging dataset directory must not be a symlink")
             dataset_fd = _open_dir_nofollow("dataset", "staging dataset directory", dir_fd=stage_fd)
-            require(not os.listdir(dataset_fd), "staging dataset directory must be empty")
+        require(not os.listdir(dataset_fd), "staging dataset directory must be empty")
 
         bundle_fd = _open_dir_nofollow(bundle, "bundle directory")
         manifest_bytes = canonical(verified_manifest)
@@ -780,8 +924,9 @@ def stage_hf_release(
         _write_new_regular_file(dataset_fd, "README.md", card_bytes)
         staged_files.append(dict(path="README.md", size=len(card_bytes), sha256=sha(card_bytes)))
 
-        # Re-verify bundle snapshot integrity before stamping upload_manifest.json.
+        # Re-verify bundle snapshot and external lock integrity before stamping upload_manifest.json.
         loaded.check_snapshot()
+        require(_stat_regular_nofollow(lock, "external lock") == lock_stat, "external lock changed after verification")
 
         upload_manifest = dict(
             schema=1,
@@ -791,7 +936,7 @@ def stage_hf_release(
             family=verified_manifest["family"],
             corpus_id=verified_manifest["corpus_id"],
             manifest_sha256=verified_sha,
-            lock_sha256=file_sha(lock),
+            lock_sha256=lock_sha256,
             calibration_status=derived_status,
             calibration_sha256=derived_cal_sha,
             release_eligible=derived_status == "verified",

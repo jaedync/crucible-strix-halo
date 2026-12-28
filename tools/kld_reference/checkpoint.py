@@ -31,6 +31,7 @@ _LOGITS_FILE = "logits.f32"
 _INIT_JOURNAL = ".init_commit.tmp"
 _ROUTES_LIMIT = 64 * 1024**2
 _LOGITS_CHUNK_ROWS = 16
+_OPEN_RO_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
 
 
 @dataclass(frozen=True)
@@ -173,9 +174,15 @@ def _open_unique_temp(dir_fd: int, prefix: str) -> tuple[str, int]:
     raise OSError("could not allocate unique checkpoint temp file")
 
 
-def _atomic_write_bytes(root: Path, name: str, data: bytes) -> str:
+def _atomic_write_bytes(
+    root: Path,
+    name: str,
+    data: bytes,
+    *,
+    expected_id: tuple[int, int] | None = None,
+) -> str:
     _safe_child(root, name)
-    with _private_dir_fd(root) as dir_fd:
+    with _private_dir_fd(root, expected_id=expected_id) as dir_fd:
         temp_name, fd = _open_unique_temp(dir_fd, name)
         try:
             view = memoryview(data)
@@ -206,6 +213,9 @@ def _atomic_write_bytes(root: Path, name: str, data: bytes) -> str:
                 temp_name = ""
             raise
     return sha(data)
+
+
+_DEFAULT_ATOMIC_WRITE_BYTES = _atomic_write_bytes
 
 
 class HashingWriter:
@@ -247,28 +257,37 @@ class HashingWriter:
 
 
 class _PinnedHiddenPath(type(Path())):
-    """Verified checkpoint Path that opens with O_NOFOLLOW|O_CLOEXEC and checks pinned inode."""
+    """Verified checkpoint Path that opens via pinned dir_fd with full stat verification."""
 
-    _expected_stat: tuple[int, int, int] | None = None
+    _expected_stat: tuple[int, int, int, int, int] | None = None
+    _dir_identity: tuple[int, int] | None = None
 
     @classmethod
-    def pin(cls, path: Path, expected_stat: tuple[int, int, int]) -> _PinnedHiddenPath:
+    def pin(
+        cls,
+        path: Path,
+        expected_stat: tuple[int, int, int, int, int],
+        dir_identity: tuple[int, int],
+    ) -> _PinnedHiddenPath:
         obj = cls(path)
         obj._expected_stat = expected_stat
+        obj._dir_identity = dir_identity
         return obj
 
     def open(self, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
         if mode != "rb" or self._expected_stat is None:
             return super().open(mode, buffering, encoding, errors, newline)
-        try:
-            fd = os.open(self, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError as exc:
-            raise ValueError(f"cannot open verified checkpoint file {self.name}") from exc
+        with _private_dir_fd(self.parent, expected_id=self._dir_identity) as dir_fd:
+            try:
+                fd = os.open(self.name, _OPEN_RO_FLAGS, dir_fd=dir_fd)
+            except OSError as exc:
+                raise ValueError(f"cannot open verified checkpoint file {self.name}") from exc
         try:
             st = os.fstat(fd)
             require(stat.S_ISREG(st.st_mode), f"invalid checkpoint file {self.name}")
+            actual_stat = (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
             require(
-                (st.st_dev, st.st_ino, st.st_size) == self._expected_stat,
+                actual_stat == self._expected_stat,
                 f"checkpoint file changed after verification: {self.name}",
             )
             return os.fdopen(fd, "rb", buffering)
@@ -449,10 +468,17 @@ class LayerCheckpoint:
                     os.unlink(name, dir_fd=dir_fd)
         os.fsync(dir_fd)
 
+    def _write_atomic(self, name: str, data: bytes) -> str:
+        if _atomic_write_bytes is _DEFAULT_ATOMIC_WRITE_BYTES:
+            return _atomic_write_bytes(self.root, name, data, expected_id=self._dir_identity)
+        with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
+            os.fstat(dir_fd)
+        return _atomic_write_bytes(self.root, name, data)
+
     def _open_verified_fd(self, dir_fd: int, name: str) -> int:
         _safe_child(self.root, name)
         try:
-            return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            return os.open(name, _OPEN_RO_FLAGS, dir_fd=dir_fd)
         except FileNotFoundError as exc:
             raise ValueError(f"missing checkpoint file {name}") from exc
         except OSError as exc:
@@ -543,7 +569,8 @@ class LayerCheckpoint:
                 h.update(chunk)
             require(total == self.payload_bytes, f"checkpoint file size mismatch for {name}")
             require(h.hexdigest() == expected_hex, f"checkpoint digest mismatch for {name}")
-            return _PinnedHiddenPath.pin(self.root / name, (st.st_dev, st.st_ino, st.st_size))
+            pinned_stat = (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
+            return _PinnedHiddenPath.pin(self.root / name, pinned_stat, self._dir_identity)
         finally:
             os.close(fd)
 
@@ -551,7 +578,7 @@ class LayerCheckpoint:
         """Load and verify an existing checkpoint, or return None for a fresh directory."""
         with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
             try:
-                state_fd = os.open(_STATE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+                state_fd = os.open(_STATE_FILE, _OPEN_RO_FLAGS, dir_fd=dir_fd)
             except FileNotFoundError:
                 self._cleanup_incomplete_init_in_dir(dir_fd)
                 self._cleanup_temps_in_dir(dir_fd)
@@ -670,12 +697,12 @@ class LayerCheckpoint:
                 state_exists = False
         initial_commit = completed_visits == 0 and not state_exists
         if initial_commit:
-            _atomic_write_bytes(self.root, _INIT_JOURNAL, b"1")
+            self._write_atomic(_INIT_JOURNAL, b"1")
         with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
             os.replace(temp_path.name, target_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             os.fsync(dir_fd)
         routes_name = f"routes_{slot}.json"
-        routes_sha = _atomic_write_bytes(self.root, routes_name, serialize_routes(routes))
+        routes_sha = self._write_atomic(routes_name, serialize_routes(routes))
         state = dict(
             schema=SCHEMA,
             identity_sha256=self.identity_sha256,
@@ -690,7 +717,7 @@ class LayerCheckpoint:
             logits_file=None,
             logits_sha256=None,
         )
-        _atomic_write_bytes(self.root, _STATE_FILE, canonical(state))
+        self._write_atomic(_STATE_FILE, canonical(state))
         with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
             if initial_commit:
                 self._unlink_regular_in_dir(dir_fd, _INIT_JOURNAL)
@@ -713,11 +740,7 @@ class LayerCheckpoint:
                 chunk = np.ascontiguousarray(logits[start : start + _LOGITS_CHUNK_ROWS], dtype="<f4")
                 writer.write(chunk)
             logits_sha = writer.finish()
-        except BaseException:
-            writer.abort()
-            raise
-        require(writer.written == self.logits_bytes, "checkpoint logits byte count differs")
-        try:
+            require(writer.written == self.logits_bytes, "checkpoint logits byte count differs")
             with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
                 os.replace(temp_name, _LOGITS_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 os.fsync(dir_fd)
@@ -725,7 +748,7 @@ class LayerCheckpoint:
             writer.abort()
             raise
         routes_name = f"routes_{slot}.json"
-        routes_sha = _atomic_write_bytes(self.root, routes_name, serialize_routes(routes))
+        routes_sha = self._write_atomic(routes_name, serialize_routes(routes))
         state = dict(
             schema=SCHEMA,
             identity_sha256=self.identity_sha256,
@@ -740,7 +763,7 @@ class LayerCheckpoint:
             logits_file=_LOGITS_FILE,
             logits_sha256=logits_sha,
         )
-        _atomic_write_bytes(self.root, _STATE_FILE, canonical(state))
+        self._write_atomic(_STATE_FILE, canonical(state))
         with _private_dir_fd(self.root, expected_id=self._dir_identity) as dir_fd:
             for old in ("slot_0.f32", "slot_1.f32", f"routes_{1 - slot}.json"):
                 self._unlink_regular_in_dir(dir_fd, old)

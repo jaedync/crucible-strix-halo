@@ -15,6 +15,7 @@ from typing import Any
 from . import schema
 
 _JSON_LIMIT = 16 * 1024**2
+_OPEN_RO_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
 _INDEX_FILES = ("consolidated.safetensors.index.json", "model.safetensors.index.json")
 _CONFIG_FILES = ("params.json", "config.json")
 _DEFAULT_INT_MAX = 16_777_216
@@ -75,7 +76,7 @@ def read_snapshot_metadata(root: Path, name: str) -> dict[str, Any]:
     """Read a bounded JSON metadata file from the verified local snapshot root."""
     path = _local(root, name)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, _OPEN_RO_FLAGS)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError("snapshot metadata must not be a symlink") from exc

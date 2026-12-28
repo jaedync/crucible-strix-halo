@@ -1369,3 +1369,30 @@ def test_vtf05_nemochonk_schema_bounds_mxfp4_columns_nan_and_json_types(tmp_path
     )
     with pytest.raises(ValueError):
         nschema.Shards(bad_idx)
+
+
+def test_r1_h1_nemochonk_read_snapshot_metadata_rejects_fifo(tmp_path, monkeypatch):
+    import signal
+    from tools.kld_reference import nemochonk_schema as nschema
+
+    class _AlarmExpired(RuntimeError):
+        pass
+
+    def _on_alarm(signum, frame):
+        raise _AlarmExpired("blocking open(2) deadlock detected")
+
+    fifo_dir = tmp_path / "fifo_meta"
+    fifo_dir.mkdir()
+    fifo = fifo_dir / "params.json"
+    os.mkfifo(fifo)
+
+    # Simulate TOCTOU swap to FIFO right after _local() returns.
+    monkeypatch.setattr(nschema, "_local", lambda root, name: fifo)
+    prev = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(2)
+    try:
+        with pytest.raises(ValueError, match="regular"):
+            nschema.read_snapshot_metadata(fifo_dir, "params.json")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, prev)

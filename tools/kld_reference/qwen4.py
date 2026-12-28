@@ -54,6 +54,7 @@ _DTYPE_BYTES = {
     "I64": 8, "U64": 8, "F64": 8,
 }
 _FLOAT_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
+_OPEN_RO_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -82,9 +83,9 @@ def _local(root, name):
 def _read_regular_bytes(path: Path, *, limit: int, label: str, dir_fd: int | None = None) -> bytes:
     try:
         if dir_fd is None:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(path, _OPEN_RO_FLAGS)
         else:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            fd = os.open(path, _OPEN_RO_FLAGS, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"{label} must not be a symlink") from exc
@@ -100,6 +101,28 @@ def _read_regular_bytes(path: Path, *, limit: int, label: str, dir_fd: int | Non
     if len(data) > limit:
         raise ValueError(f"oversized {label}")
     return data
+
+
+def _hash_regular_file(path: Path, label: str) -> str:
+    try:
+        fd = os.open(path, _OPEN_RO_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{label} must not be a symlink") from exc
+        raise ValueError(f"unreadable {label}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest()
+    finally:
+        os.close(fd)
 
 
 def _metadata(root, name):
@@ -118,9 +141,9 @@ def _metadata(root, name):
     return parsed
 
 
-def _read_safetensors_header_with_size(path: Path) -> tuple[int, int, dict[str, Any]]:
+def _read_safetensors_header_with_stat(path: Path) -> tuple[int, tuple[int, int, int, int, int], dict[str, Any]]:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, _OPEN_RO_FLAGS)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError("safetensors file must not be a symlink") from exc
@@ -141,7 +164,7 @@ def _read_safetensors_header_with_size(path: Path) -> tuple[int, int, dict[str, 
             raw_header = source.read(header_len)
             if len(raw_header) != header_len:
                 raise ValueError("truncated safetensors header")
-        file_size = st.st_size
+        file_stat = (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
     finally:
         os.close(fd)
     try:
@@ -154,7 +177,12 @@ def _read_safetensors_header_with_size(path: Path) -> tuple[int, int, dict[str, 
         raise ValueError("invalid safetensors header JSON") from exc
     if type(header) is not dict:
         raise ValueError("safetensors header must be a JSON object")
-    return 8 + header_len, file_size, header
+    return 8 + header_len, file_stat, header
+
+
+def _read_safetensors_header_with_size(path: Path) -> tuple[int, int, dict[str, Any]]:
+    data_offset, file_stat, header = _read_safetensors_header_with_stat(path)
+    return data_offset, file_stat[2], header
 
 
 def _read_safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
@@ -218,11 +246,17 @@ class MemoryBudget:
 
 
 def _finite_number(value: Any, name: str, *, positive: bool = False) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float):
         raise ValueError(f"invalid vision processor {name}")
-    if positive and value <= 0:
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"invalid vision processor {name}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"invalid vision processor {name}")
+    if positive and out <= 0:
         raise ValueError(f"non-positive vision processor {name}")
-    return float(value)
+    return out
 
 
 def vision_processor_config(root: Path, vision_config=None) -> dict[str, Any]:
@@ -410,12 +444,12 @@ class Shards:
     def shard_digests(self) -> dict[str, str]:
         result: dict[str, str] = {}
         for filename in sorted(set(self.files.values())):
-            result[filename] = file_sha(_local(self.root, filename))
+            result[filename] = _hash_regular_file(_local(self.root, filename), filename)
         return result
 
     def tower_digest(self, prefix: str = _VISION, owner: str | None = "vision_k6.safetensors") -> str | None:
         """Compute canonical vision tower digest matching C++ kld_bundle.h TowerDigest."""
-        tensors: dict[str, tuple[Path, str, str, int, int]] = {}
+        tensors: dict[str, tuple[Path, tuple[int, int, int, int, int], str, str, int, int]] = {}
         owned = owner is not None and (self.root / owner).exists()
         if owned:
             files = [owner]
@@ -423,8 +457,8 @@ class Shards:
             files = sorted({self.files[name] for name in self.files if name.startswith(prefix)})
         for filename in files:
             path = _local(self.root, filename)
-            data_offset, file_size, header = _read_safetensors_header_with_size(path)
-            data_bytes = file_size - data_offset
+            data_offset, file_stat, header = _read_safetensors_header_with_stat(path)
+            data_bytes = file_stat[2] - data_offset
             for name, entry in header.items():
                 if name == "__metadata__" or not name.startswith(prefix):
                     continue
@@ -444,19 +478,25 @@ class Shards:
                 if start < 0 or stop <= start or stop > data_bytes:
                     raise ValueError(f"invalid vision tensor offsets for {name}")
                 shape_json = json.dumps(raw_shape, separators=(",", ":"))
-                tensors[name] = (path, dtype_str, shape_json, data_offset + start, stop - start)
+                tensors[name] = (path, file_stat, dtype_str, shape_json, data_offset + start, stop - start)
         if not tensors:
             return None
         digest_obj = hashlib.sha256()
         for name in sorted(tensors):
-            path, dtype_str, shape_json, offset, size = tensors[name]
+            path, expected_stat, dtype_str, shape_json, offset, size = tensors[name]
             for part in (name, dtype_str, shape_json):
                 digest_obj.update(part.encode("utf-8") + b"\x00")
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                fd = os.open(path, _OPEN_RO_FLAGS)
             except OSError as exc:
                 raise ValueError(f"unreadable vision shard for {name}") from exc
             try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"vision shard must be a regular file for {name}")
+                actual_stat = (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
+                if actual_stat != expected_stat:
+                    raise ValueError(f"vision shard changed after header read for {name}")
                 with os.fdopen(fd, "rb", closefd=False) as source:
                     source.seek(offset)
                     left = size

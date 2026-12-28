@@ -497,15 +497,7 @@ def test_sec23_stage_hf_release_rejects_symlinks_post_load_swap_and_checks_snaps
         )
 
     # 3. Symlink intermediate directory (`controls`) raced into dataset/ must fail closed.
-    stage_mid = tmp_path / 'stage_mid'
     orig_load = kld_manifest.load
-
-    def plant_mid_symlink(*args, **kwargs):
-        loaded = orig_load(*args, **kwargs)
-        (stage_mid / 'dataset').mkdir(parents=True, exist_ok=True)
-        # Swap after empty check? Test by creating controls symlink inside mkdir hook instead.
-        return loaded
-
     real_mkdir = os.mkdir
 
     def race_controls_symlink(path, mode=0o777, *, dir_fd=None):
@@ -596,3 +588,158 @@ def test_sec23_stage_hf_release_verified_bundle_blocks_post_load_swap(tmp_path, 
                 dataset_id='sample-user/crucible-reference', regime_summary=pkg['regime_summary'],
             )
     assert not (stage_bad / 'upload_manifest.json').exists()
+
+
+def _run_with_alarm(seconds: int, fn):
+    import signal
+
+    class _AlarmExpired(RuntimeError):
+        pass
+
+    def _on_alarm(signum, frame):
+        raise _AlarmExpired('blocking open(2) deadlock detected')
+
+    prev = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(seconds)
+    try:
+        return fn()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, prev)
+
+
+def test_r1_h1_staging_fifo_no_deadlock(tmp_path):
+    from tools.kld_reference import staging
+    from tools.kld_reference.schema import sha
+
+    rev = 'c' * 40
+    payload = b'0123456789abcdef'
+    fifo = tmp_path / 'pipe.bin'
+    os.mkfifo(fifo)
+    item = staging.FetchItem(
+        rel_path='pipe.bin', size=len(payload), lfs_sha256=sha(payload),
+        url='https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/' + rev + '/pipe.bin',
+        command=('curl', '--globoff', '--limit-rate', '1000', '-o', str(fifo), '--',
+                 'https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/' + rev + '/pipe.bin'),
+    )
+    with pytest.raises(ValueError, match='regular'):
+        _run_with_alarm(2, lambda: staging._verify_file_digest(fifo, item, unlink_on_error=False))
+
+    src_dir = tmp_path / 'copy_src'
+    dst_dir = tmp_path / 'copy_dst'
+    src_dir.mkdir()
+    dst_dir.mkdir()
+    os.mkfifo(src_dir / 'pipe.bin')
+    src_fd = os.open(src_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    dst_fd = os.open(dst_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with pytest.raises(ValueError, match='regular'):
+            _run_with_alarm(
+                2,
+                lambda: staging._copy_verified_regular_file(
+                    src_fd, dst_fd, 'pipe.bin',
+                    expected_size=len(payload), expected_sha256=sha(payload), rel='pipe.bin',
+                ),
+            )
+    finally:
+        os.close(src_fd)
+        os.close(dst_fd)
+
+
+def test_r1_m2_staging_unlink_and_fetch_reject_non_regular(tmp_path):
+    from tools.kld_reference import staging
+    from tools.kld_reference.schema import sha
+
+    rev = 'c' * 40
+    payload = b'0123456789abcdef'
+    fifo = tmp_path / 'keep_fifo'
+    os.mkfifo(fifo)
+    keep_dir = tmp_path / 'keep_dir'
+    keep_dir.mkdir()
+    staging._unlink_if_regular(keep_dir)
+    assert keep_dir.is_dir()
+    staging._unlink_if_regular(fifo)
+    assert os.path.lexists(fifo)
+
+    for kind in ('dir_target', 'fifo_target', 'dir_part', 'fifo_part'):
+        dest = tmp_path / f'dest_{kind}'
+        dest.mkdir()
+        if kind == 'dir_target':
+            (dest / 'weights.bin').mkdir()
+        elif kind == 'fifo_target':
+            os.mkfifo(dest / 'weights.bin')
+        elif kind == 'dir_part':
+            (dest / 'weights.bin.part').mkdir()
+        elif kind == 'fifo_part':
+            os.mkfifo(dest / 'weights.bin.part')
+        plan = staging.plan_weight_fetch(
+            [dict(type='file', path='weights.bin', size=len(payload), lfs=dict(oid=sha(payload)))],
+            dest, repo='Qwen/Qwen4-35B-A3B', revision=rev, min_free_bytes=0,
+        )
+        called = []
+        with pytest.raises(ValueError, match='regular'):
+            _run_with_alarm(
+                2,
+                lambda p=plan, c=called: staging.fetch_source_weights(
+                    p, dry_run=False, runner=lambda cmd: c.append(cmd), free_bytes_fn=lambda _: 10**9
+                ),
+            )
+        assert called == []
+
+
+def test_r1_m3_copy_verified_regular_file_caps_before_write(tmp_path, monkeypatch):
+    from tools.kld_reference import staging
+    from tools.kld_reference.schema import sha
+
+    payload = b'0123456789abcdef'
+    grow_src = tmp_path / 'grow_src'
+    grow_dst = tmp_path / 'grow_dst'
+    grow_src.mkdir()
+    grow_dst.mkdir()
+    grow_file = grow_src / 'data.bin'
+    grow_file.write_bytes(payload)
+    orig_read = os.read
+    orig_write_all = staging._write_all_fd
+    written_total = [0]
+    grew = [False]
+
+    def growing_read(fd, n):
+        if not grew[0]:
+            grew[0] = True
+            with grow_file.open('ab') as fh:
+                fh.write(b'Z' * 64)
+        return orig_read(fd, n)
+
+    def count_write_all(fd, data):
+        written_total[0] += len(data)
+        return orig_write_all(fd, data)
+
+    s_fd = os.open(grow_src, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    d_fd = os.open(grow_dst, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os, 'read', growing_read)
+            mp.setattr(staging, '_write_all_fd', count_write_all)
+            with pytest.raises(ValueError, match='size'):
+                staging._copy_verified_regular_file(
+                    s_fd, d_fd, 'data.bin',
+                    expected_size=len(payload), expected_sha256=sha(payload), rel='data.bin',
+                )
+    finally:
+        os.close(s_fd)
+        os.close(d_fd)
+    assert written_total[0] <= len(payload)
+    assert not (grow_dst / 'data.bin').exists()
+
+
+def test_r1_l2_stage_hf_release_prechecks_bundle_separation_before_mkdir(tmp_path, monkeypatch):
+    from tools.kld_reference import staging
+
+    bundle_dir, lock_path, pkg = _mini_staging_bundle(tmp_path / 'l2', monkeypatch, verified=False)
+    nested_stage = bundle_dir / 'inside_bundle_stage'
+    with pytest.raises(ValueError, match='separate'):
+        staging.stage_hf_release(
+            bundle_dir, lock_path, nested_stage,
+            dataset_id='sample-user/crucible-reference', regime_summary=pkg['regime_summary'],
+        )
+    assert not nested_stage.exists()
