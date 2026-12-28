@@ -235,7 +235,10 @@ int main() {
       PleHostTable::HintPause pause(t);
       t.Hint(rows);
       CHECK(wait_for([&] { return stats.hint_waits.load() == 1; }));
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      // A gather that ends inside another pause does not start the hints.
+      const auto now = make_rows(5000);
+      std::vector<uint8_t> out(now.size() * kRow);
+      for (int i = 0; i < 20; ++i) t.Gather(now.data(), now.size(), out.data());
       CHECK(stats.hint_rows.load() == 0);
     }
     CHECK(wait_for([&] { return stats.hint_rows.load() == rows.size() - 2; }));
