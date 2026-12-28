@@ -1776,7 +1776,7 @@ int main() {
     assert(fixed8 == fixed16 && fixed8 == automatic);
     bool wide = false, narrow_after = false;
     for (const auto& [decoders, rows] : passes_auto) {
-      assert(rows <= (decoders >= 4 ? crucible::kPackedRows : 8));
+      assert(rows <= crucible::PackedPassRowCap(crucible::kPackedRows, crucible::kWideDecoders, decoders));
       if (decoders >= 4) wide |= rows > 8;
       else if (wide) narrow_after = true;
     }
@@ -2123,10 +2123,18 @@ int main() {
   // The automatic cap changes as decoders finish. Check both the draft budget and the emitted tokens.
   {
     assert(crucible::kArDecoders == 8 && crucible::kBatchedMtpDecoders == 9);
-    for (int c = 1; c <= 3; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 8);
 #ifdef QWEN4_MODEL_TARGET
+    assert(crucible::PackedPassRowCap(16, 4, 1) == 8);
+    assert(crucible::PackedPassRowCap(16, 4, 2) == 8);
+    assert(crucible::PackedPassRowCap(16, 4, 3) == 24);
+    assert(crucible::PackedPassRowCap(8, 4, 3) == 8);
     for (int c = 4; c <= 8; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c * 4);
 #else
+    assert(crucible::PackedPassRowCap(16, 4, 1) == 8);
+    assert(crucible::PackedPassRowCap(16, 4, 2) == 16);
+    assert(crucible::PackedPassRowCap(16, 4, 3) == 16);
+    assert(crucible::PackedPassRowCap(8, 4, 2) == 8);
+    assert(crucible::PackedPassRowCap(8, 4, 3) == 8);
     for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
     assert(crucible::PackedPassRowCap(16, 4, 8) == crucible::kPackedRows);
 #endif

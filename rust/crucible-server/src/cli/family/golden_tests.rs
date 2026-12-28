@@ -132,9 +132,9 @@ const SCHED: &[(&str, &str)] = &[
     ("MuseGlimmer", "274ae773c7cff5b3"),
     ("Hy4Flash", "143ea55d8db1a39f"),
     ("Hy4", "ebf094cf79c9884a"),
-    ("Qwen4Dense", "7686453c2f041fea"),
-    ("Qwen4Moe", "f9bbdd9744097464"),
-    ("FlashNext", "83273969e4e5171f"),
+    ("Qwen4Dense", "91aa28ea49f429e9"),
+    ("Qwen4Moe", "7278e811e7579936"),
+    ("FlashNext", "1d025e1fb9146b2f"),
     ("Unknown", "60042098f8640aab"),
 ];
 
