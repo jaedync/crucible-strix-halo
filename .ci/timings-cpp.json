@@ -15,6 +15,7 @@
     "build/tests/batch_mtp_history_test": 35.72,
     "build/tests/batch_options_test": 6.22,
     "build/tests/batch_penalty_test": 54.12,
+    "build/tests/batch_prefix_cache_test": 5.0,
     "build/tests/batch_rejection_test": 85.73,
     "build/tests/batch_serve_loop_test": 57.86,
     "build/tests/batch_session_test": 64.83,

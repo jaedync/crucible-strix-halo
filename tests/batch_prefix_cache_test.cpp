@@ -1,9 +1,8 @@
 // Security review M-4: BatchPrefixCacheT frees the zeroed pair (stk_, carry_) that it allocates, when it ends and when its
 // constructor throws. The class needs an engine: this test uses the fake device memory of tail_incr_test.cpp and counts
 // each allocation of Zeros and each hipFree.
-#define main TailIncrMain
+#define TAIL_INCR_TEST_NO_MAIN
 #include "tail_incr_test.cpp"
-#undef main
 #include "support/disk_test_dir.h"
 #include <filesystem>
 #include <optional>
