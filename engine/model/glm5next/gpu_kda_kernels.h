@@ -71,11 +71,11 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepKernel(
 // Optional snap0 captures post-step-0 conv_state and raw_qkv_dst captures raw inputs x[1..T-2] so partial rejection
 // at any step n in 1..14 reconstructs conv_state bit-identically with ZERO extra DRAM reads!
 // Grid: ceil(channels / 256) blocks, Block: 256 threads (SCRATCH=0).
-__global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
+__device__ __forceinline__ void Glm5NextKdaShortConvBody(
     const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
     const float* __restrict__ conv_bias_c, int T, int channels, int kernel_size, int apply_silu,
     float* __restrict__ conv_state_k1xc, float* __restrict__ out_txc,
-    float* __restrict__ snap0 = nullptr, float* __restrict__ raw_qkv_dst = nullptr, size_t raw_qkv_stride_f = 0) {
+    float* __restrict__ snap0, float* __restrict__ raw_qkv_dst, size_t raw_qkv_stride_f) {
   const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (c >= channels || T <= 0 || kernel_size <= 0) return;
 
@@ -135,6 +135,15 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
       }
     }
   }
+}
+
+__global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
+    const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
+    const float* __restrict__ conv_bias_c, int T, int channels, int kernel_size, int apply_silu,
+    float* __restrict__ conv_state_k1xc, float* __restrict__ out_txc,
+    float* __restrict__ snap0 = nullptr, float* __restrict__ raw_qkv_dst = nullptr, size_t raw_qkv_stride_f = 0) {
+  Glm5NextKdaShortConvBody(x_txc, conv_weight_cxk, conv_bias_c, T, channels, kernel_size, apply_silu, conv_state_k1xc,
+                           out_txc, snap0, raw_qkv_dst, raw_qkv_stride_f);
 }
 
 // Parallel 16-token-tiled fused ShortConv4 + SiLU + per-head Q/K L2-norm + sigmoid(beta) for KDA prefill (T >= 16)!
@@ -2614,6 +2623,10 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
 
 constexpr int kGlm5NextKdaMaxBatchSlots = 8;
 struct Glm5NextKdaBatchSlotArgs {
+  float* conv_state[kGlm5NextKdaMaxBatchSlots];
+  float* conv_snap0[kGlm5NextKdaMaxBatchSlots];
+  float* raw_qkv_base[kGlm5NextKdaMaxBatchSlots];
+  size_t raw_qkv_stride_f[kGlm5NextKdaMaxBatchSlots];
   uint16_t* state_bf16[kGlm5NextKdaMaxBatchSlots];
   uint16_t* snap0[kGlm5NextKdaMaxBatchSlots];
   uint8_t* replay_base[kGlm5NextKdaMaxBatchSlots];
@@ -2622,6 +2635,20 @@ struct Glm5NextKdaBatchSlotArgs {
   int off[kGlm5NextKdaMaxBatchSlots];
   int tc[kGlm5NextKdaMaxBatchSlots];
 };
+
+// Batched causal depthwise short conv1d step/verify across B slots in ONE launch (grid (ceil(3*kw/256), B)).
+// Eliminates 34*(B-1) per-slot launches per batched step (0-ULP bit-exact). SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepBatchKernel(
+    const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
+    const float* __restrict__ conv_bias_c, Glm5NextKdaBatchSlotArgs args, int B, int channels, int kernel_size,
+    int apply_silu, float* __restrict__ out_txc) {
+  const int b = static_cast<int>(blockIdx.y);
+  if (b >= B || b >= kGlm5NextKdaMaxBatchSlots) return;
+  const size_t row_off = static_cast<size_t>(args.off[b]) * static_cast<size_t>(channels);
+  Glm5NextKdaShortConvBody(x_txc + row_off, conv_weight_cxk, conv_bias_c, args.tc[b], channels, kernel_size,
+                           apply_silu, args.conv_state[b], out_txc + row_off, args.conv_snap0[b],
+                           args.raw_qkv_base[b], args.raw_qkv_stride_f[b]);
+}
 
 __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBatchBf16Kernel(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
