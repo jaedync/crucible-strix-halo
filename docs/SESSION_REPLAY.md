@@ -6,8 +6,10 @@ Session replay is the default when the server has a conversation cache
 ## What it does
 
 - In an agent session, each new prompt repeats the earlier prompt and the answer that the model wrote.
-- Without replay, the server keeps only states at fixed grid positions (every 4,096 tokens).
-  It must compute again everything after the last grid position, including the earlier answer.
+- Without replay, the legacy host cache keeps states only at grid multiples of the engine prefill row count (`--prefill`).
+  The default is 4,096 rows on Qwen4 and Flash-Next and 256 rows on Muse-Glimmer.
+  The server computes again everything after the last grid position, including the earlier answer.
+  Paged KV families cache 64-token pages and turn checkpoints in the shared pool (see [Unified KV pool](UNIFIED_KV_POOL.md)).
 - With replay, the server also keeps the state at the end of each answer.
   The next turn starts from that state and computes only the new tokens.
 
@@ -44,9 +46,11 @@ On the 4.05 pack, later turns take 1.45 to 1.56 s with replay and 2.1 to 3.9 s w
 
 ## Limits
 
-- Replay needs the saved state of the previous answer. If the cache removed that state (many sessions,
-  small cache) or the server restarted, the turn uses the normal path. The tokens of that turn can then
-  differ from a run where the state stayed in the cache.
+- Replay needs the saved state of the previous answer.
+  With `--state-dir`, a saved tail survives a server restart and disk lookup restores it (see [Conversation cache](CONVERSATION_CACHE.md)).
+  If no matching state remains in RAM or on disk, the turn uses the normal path.
+  For example, cache eviction or a restart without `--state-dir` clears the state.
+  The tokens of that turn can then differ from a run where the state stayed in cache.
 - Replay applies only when the new prompt repeats the earlier answer token for token.
   A client that changes or removes the earlier answer uses the normal path.
 - In batch serve, the state of the previous answer also stays on the session's slot until another request
@@ -58,12 +62,16 @@ On the 4.05 pack, later turns take 1.45 to 1.56 s with replay and 2.1 to 3.9 s w
   The client sends the answer back as text, so the new prompt differs from the saved tail at that token.
   The turn then starts from the previous tail. The server log line `session_replay diverged` gives the
   position (numbers only). A turn whose think block the server closes uses the tokenizer's split for its reasoning.
-- A turn that ends with tool calls: the server prefills the reply as the next request renders it, after the response
-  and while the client runs its tools (`--extend-tool-tails`, default 1 with session replay; `cache_control` `auto`
-  only). The job generates 2 tokens, because the engine keeps no tail for a job of 1 token. When the model writes the
+- A turn that ends with tool calls: when `--extend-tool-tails 1` is active (with session replay and `cache_control` `auto`),
+  the server prefills the reply as the next request renders it. It runs this prefill after the response while the client
+  runs its tools.
+  `--extend-tool-tails` defaults to `0` (off) for every bundled family in its default mode.
+  It defaults to `1` only on Qwen4 or Flash-Next in unpaged static-slot mode (`--short-streams` above 0 or
+  `CRUCIBLE_LOOP_ADAPTER`) with session replay active.
+  The job generates 2 tokens, because the engine keeps no tail for a job of 1 token. When the model writes the
   template's next-message start, the next request that sends the reply back unchanged resumes 1 row after the end
   of the reply. Else it resumes from the job's slot point 64 rows before the reply end, or from a host point on the
-  4,096-row grid. It waits for that prefill when it is still running (at most 120 s). A stream gets no byte during
+  engine prefill-row grid. It waits for that prefill when it is still running (at most 120 s). A stream gets no byte during
   the wait: its headers go out when the server accepts it after the wait, so a refusal keeps its HTTP status (503,
   400). The server sees a client that leaves during the wait. The prompt stays the template's render of the
   request. With the switch on, integral numbers up to 2**53 in the returned tool-call arguments have no fraction
@@ -71,7 +79,7 @@ On the 4.05 pack, later turns take 1.45 to 1.56 s with replay and 2.1 to 3.9 s w
 - Limit of the tool-call extension: the prompt tokens do not change,
   but the point where the next turn resumes now depends on load and timing. A full queue refuses the extension, the
   wait can end after 120 s, and another session can take the extension's slot. A resume at a point off the core
-  grid (2,048 rows) is not always bitwise equal to a cold prefill (docs/ARCHITECTURE.md, contract A). So with
+  grid (2,048 rows) is not always bitwise equal to a cold prefill ([ARCHITECTURE.md](ARCHITECTURE.md), contract A). So with
   other sessions active, the same session history can give other tokens after a tool-call turn. Use
   `--extend-tool-tails 0` for that reproduction.
 
@@ -80,3 +88,10 @@ On the 4.05 pack, later turns take 1.45 to 1.56 s with replay and 2.1 to 3.9 s w
 - Start the server with `--session-replay 0`.
 - Use this setting when you must reproduce a request exactly as if it were sent alone,
   for example in tests or comparisons.
+
+## See also
+
+- [Documentation index](README.md)
+- [Conversation cache](CONVERSATION_CACHE.md)
+- [Unified KV pool](UNIFIED_KV_POOL.md)
+- [Server reference](SERVER.md)

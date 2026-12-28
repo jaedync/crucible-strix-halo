@@ -22,6 +22,7 @@ The three mechanisms change what a model writes. For a comparison with another e
 | Qwen 4, Flash-Next, DeepSeek V4.1 | yes | yes | yes |
 | Mistral 5 Nano (when thinking is on) | yes | yes, in the first thought of a reply | yes, in each thought |
 | GLM-5.3 (always opens `<think>`) | yes | yes | yes |
+| Hy4.1-flash | yes | no | yes |
 | Inkling 2, Muse Glimmer | no | no | no |
 
 - The three mechanisms apply to `/v1/chat/completions`, `/v1/responses` and `/v1/messages`.
@@ -67,7 +68,9 @@ The server obeys it exactly up to `M - floor(M)`. Above that line, the server cl
 For example, `max_tokens: 32000` with `budget_tokens: 31999` closes at 30,976, so 1,024 tokens remain for the answer.
 
 A fixed `--thinking-answer-room N` replaces `room(M)` and `floor(M)` with `N`, also next to a budget.
-A request with `max_tokens` of `N + 1` or less then gets a thinking limit of 1 token.
+A value of `1` counts as `2`, so the close token and at least one answer token fit.
+For example, `max_tokens: 3` with `--thinking-answer-room 1` gets a thinking limit of `1`.
+For any effective room `R`, a request with `max_tokens` of `R + 1` or less gets a thinking limit of 1 token.
 
 ### Short replies with thinking on by default
 
@@ -89,9 +92,9 @@ At the limit, the server writes this sentence and the end tag of the family, and
 > Considering the limited time by the user, I have to give the solution based on the thinking directly now.
 
 - GLM-5.3 always writes only `</think>`, with no budget sentence.
-- Flash-Next adds two newlines after `</think>`. Qwen 4, DeepSeek V4.1, and Mistral 5 Nano add no trailing newlines after their end tag.
+- Flash-Next adds two newlines after `</think>`. Qwen 4, DeepSeek V4.1, Mistral 5 Nano (`[/THINK]`), and Hy4.1-flash (`</think:opensource>`) add no trailing newlines after their end tag.
 - The sentence is a part of `reasoning_content`. The client can see it.
-- The close text uses at most half of the tokens that remain. In a smaller room, the server writes only the end tag.
+- When fewer than twice the close-text tokens remain, the server writes only the end tag so closing never consumes over half of the room.
 - The close text counts in `completion_tokens`. The total stays at or below `max_tokens`.
 - The usage details give `reasoning_closed_at` and `reasoning_closed_by` (`answer_room`, `max_thinking_tokens` or `loop_guard`).
   For a reply with more than one thought, the two fields describe the last close.
@@ -144,20 +147,21 @@ The source is a set of 353 recorded tasks for each of two routing settings of Mi
 The recordings have no guard active. The engine's own sampler code replayed the first thought of each turn.
 A "strong" step is a step where the token that the model chose gets a penalty of 7 or more.
 
-| Passing replies | Thinking tokens | Steps with a penalty, v0.57.0 | Steps with a penalty, now | Strong steps, v0.57.0 | Strong steps, now |
+| Passing replies | Thinking tokens | Steps with a penalty, prior limits | Steps with a penalty, current | Strong steps, prior limits | Strong steps, current |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Setting used to select the limits | 769,503 | 2.898% | 0.008% | 1.361% | 0.005% |
 | Second setting | 822,273 | 2.838% | 0.001% | 1.268% | 0.0002% |
 | Instruction tasks, first setting | 154,113 | 7.882% | 0.040% | 4.911% | 0.025% |
 | Instruction tasks, second setting | 166,502 | 6.926% | 0.006% | 4.152% | 0.001% |
 
-- With the current limits, 3 of 355 passing thoughts of the first setting have one or more steps with a penalty. In v0.57.0 it was 199.
+- With the current limits, 3 of 355 passing thoughts of the first setting have one or more penalized steps.
+  Under the prior tighter limits, 199 passing thoughts had penalized steps.
 - The loop guard closes 0 of the 706 recorded replies, passing or not.
   The set has no reply that is a true loop. The unit tests and the C++ torture test, not this set, show that the two stages act on loops.
 
-A second run repeated the 77 tasks that reached `max_tokens` in the first setting, with the v0.57.0 guards on.
+A second run repeated the 77 tasks that reached `max_tokens` in the first setting with the prior guard limits active.
 Of these, 43 passed: 39 after an answer-room close, and 4 after a thought that ended by itself.
-At `max_tokens` 16,384, the answer room of v0.57.0 and the current one are equal.
+At `max_tokens` 16,384, the answer room is unchanged between the prior and current limits.
 
 ## Limits of these claims
 
@@ -165,7 +169,12 @@ At `max_tokens` 16,384, the answer room of v0.57.0 and the current one are equal
   It does not show the text that the model writes after a penalty.
 - Text that is an exact repeat by request can meet both stages. For example, a thought that writes one 20-word sentence more than three times gets the penalty.
 - Mistral 5 Nano and DeepSeek V4.1 can call a tool from an open thought. The penalty and the loop guard end at the start of that call.
-  Qwen 4, Flash-Next and GLM-5.3 can quote a call in a thought, and only the end of the reply shows that it is a real call.
-  A real call in an open thought of these families can therefore get the penalty.
+  Qwen 4, Flash-Next, GLM-5.3, and Hy4.1-flash do not end thinking at a tool tag.
+  A quoted or real call inside an open thought of those families stays under the active guards for that family.
 - A loop with fewer than 8 different tokens runs for 2,048 tokens before the loop guard acts. The answer room closes it earlier if `max_tokens` is small.
 - The answer room can end a thought that would find the answer later. A larger `max_tokens` gives the thought more room.
+
+## See also
+
+- [Documentation index](README.md)
+- [Server reference](SERVER.md)
