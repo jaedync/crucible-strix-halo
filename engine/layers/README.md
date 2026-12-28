@@ -30,7 +30,7 @@ Parent: [engine/README.md](../README.md).
 Switch names omit the prefix; [engine/switches.h](../switches.h) is the registry.
 
 - Numerics: `GDN_STATE_BF16`, `HC_MIX_HI`, `HC_WMMA`, `PERSISTENT_GDN`, `PF_EXACT_SPLIT`, `PF_GDN_EAGER`, `PF_GDN_MICRO`, `PF_HC_FUSED`, `PF_QSA_ROWS`, `QSA_KV_QUANT`, `QSA_POOL_BF16`.
-- Exact-speed: `GDN_VERIFY`, `MOE_B128`, `PERSISTENT_DECODE`.
+- Exact-speed: `GDN_VERIFY`, `MOE_B128`, `MOE_DOWN_LIVE`, `PERSISTENT_DECODE`.
 - Diagnostic: `QSA_CAPTURE_AT`, `QSA_CAPTURE_DIR`, `QSA_CAPTURE_INDEX_ONLY`.
 - Build macro: `GDN_VSCAN_MUTANT`, `PERSISTENT_GDN_PREFETCH`, `PERSISTENT_HC_PIPE`, `PF_QSA_SCORE_MODE`, `QSA_TRACE`.
 - Profile: `MOE_ALPHA_NORM`, `MOE_TOP_K`.

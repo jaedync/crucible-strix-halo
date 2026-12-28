@@ -804,8 +804,9 @@ int RunGpuVerifyAndBench(bool run_bench) {
   }
 
   // ---- Suite 2: Clean 20,736 B LDS PrefillMoeTileDownKernel Parity (MUT=0 vs MUT=kTileMutPlane32) ----
+  // M covers each count of live row slots of a wave (0..3); each M runs with CRUCIBLE_MOE_DOWN_LIVE on and off.
   std::printf("\n=== Suite 2: Clean 20,736 B LDS PrefillMoeTileDownKernel ===\n");
-  for (int M : {192, 113}) {
+  for (int M : {192, 113, 97, 64, 31, 16, 1}) for (int live_only : {1, 0}) {
     constexpr int N = 256, K = 256, Kbits = 5;
     const int A = K / 16, NB = N / 16;
     constexpr int T = TileDwords(Kbits);
@@ -848,22 +849,22 @@ int RunGpuVerifyAndBench(bool run_bench) {
     j.partial = reinterpret_cast<float*>(d_out_clean);
     GPU_CHECK(hipMemcpy(d_jobs, &j, sizeof(j), hipMemcpyHostToDevice));
     GPU_CHECK(hipMemset(d_out_clean, 0, static_cast<size_t>(M) * N * sizeof(__half)));
-    PrefillMoeTileDownKernel<5, 0><<<2, 256>>>(d_jobs, d_items, d_cnt);
+    PrefillMoeTileDownKernel<5, 0><<<2, 256>>>(d_jobs, d_items, d_cnt, live_only);
 
     j.partial = reinterpret_cast<float*>(d_out_ref);
     GPU_CHECK(hipMemcpy(d_jobs, &j, sizeof(j), hipMemcpyHostToDevice));
     GPU_CHECK(hipMemset(d_out_ref, 0, static_cast<size_t>(M) * N * sizeof(__half)));
-    PrefillMoeTileDownKernel<5, kTileMutPlane32><<<2, 256>>>(d_jobs, d_items, d_cnt);
+    PrefillMoeTileDownKernel<5, kTileMutPlane32><<<2, 256>>>(d_jobs, d_items, d_cnt, live_only);
     GPU_CHECK(hipDeviceSynchronize());
 
     std::vector<uint16_t> out_c(static_cast<size_t>(M) * N), out_r(static_cast<size_t>(M) * N);
     GPU_CHECK(hipMemcpy(out_c.data(), d_out_clean, out_c.size() * 2, hipMemcpyDeviceToHost));
     GPU_CHECK(hipMemcpy(out_r.data(), d_out_ref, out_r.size() * 2, hipMemcpyDeviceToHost));
     if (out_c != out_r) {
-      std::fprintf(stderr, "FAIL PrefillMoeTileDownKernel 0-ULP parity at M=%d\n", M);
+      std::fprintf(stderr, "FAIL PrefillMoeTileDownKernel 0-ULP parity at M=%d live_only=%d\n", M, live_only);
       return 1;
     }
-    std::printf("  PrefillMoeTileDownKernel<5,0> (20,736 B LDS) M=%d N=%d K=%d: 0-ULP PASS\n", M, N, K);
+    std::printf("  PrefillMoeTileDownKernel<5,0> (20,736 B LDS) M=%d N=%d K=%d live_only=%d: 0-ULP PASS\n", M, N, K, live_only);
 
     GPU_CHECK(hipFree(d_cnt));
     GPU_CHECK(hipFree(d_items));
