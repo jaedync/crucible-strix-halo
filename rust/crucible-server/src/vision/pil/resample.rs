@@ -122,11 +122,19 @@ impl Axis {
 
     /// Calls apply for blocks of output pixels, in order. A block has at least one output pixel, and as many as fit
     /// in `budget` coefficients.
-    fn for_each_block(&self, budget: usize, mut apply: impl FnMut(&Block)) {
-        let taps = (self.support.ceil() as usize * 2 + 1).min(self.in_size.max(1));
+    fn for_each_block(&self, budget: usize, mut apply: impl FnMut(&Block)) -> Res<()> {
+        let taps = (self.support.ceil() as usize).saturating_mul(2).saturating_add(1).min(self.in_size.max(1));
         let len = (budget / taps).clamp(1, self.out_size);
-        let mut weights = vec![0f64; taps];
-        let mut block = Block { first: 0, taps, bounds: Vec::with_capacity(len), fixed: vec![0i32; len * taps] };
+        let fixed_len = len.checked_mul(taps).ok_or_else(|| super::PilError::Fail("image too large".into()))?;
+        let mut weights = Vec::new();
+        weights.try_reserve_exact(taps).map_err(|_| super::PilError::Fail("out of memory".into()))?;
+        weights.resize(taps, 0.0);
+        let mut bounds = Vec::new();
+        bounds.try_reserve_exact(len).map_err(|_| super::PilError::Fail("out of memory".into()))?;
+        let mut fixed = Vec::new();
+        fixed.try_reserve_exact(fixed_len).map_err(|_| super::PilError::Fail("out of memory".into()))?;
+        fixed.resize(fixed_len, 0);
+        let mut block = Block { first: 0, taps, bounds, fixed };
         for first in (0..self.out_size).step_by(len) {
             block.first = first;
             block.bounds.clear();
@@ -138,6 +146,7 @@ impl Axis {
             }
             apply(&block);
         }
+        Ok(())
     }
 }
 
@@ -169,7 +178,7 @@ fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, b
                     line_out[xx * 4..xx * 4 + 4].copy_from_slice(&[clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 0]);
                 }
             }
-        });
+        })?;
         current = Some(temp);
     }
     if need_vertical {
@@ -190,10 +199,13 @@ fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, b
                     line_out[xx * 4..xx * 4 + 4].copy_from_slice(&[clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 0]);
                 }
             }
-        });
+        })?;
         return Ok(out);
     }
-    Ok(current.unwrap_or_else(|| im.clone()))
+    match current {
+        Some(out) => Ok(out),
+        None => im.try_clone(),
+    }
 }
 
 /// image.resize((width, height), Image.BICUBIC) of an RGB image.
@@ -208,7 +220,7 @@ pub fn resize_lanczos(im: &Im, width: usize, height: usize) -> Res<Im> {
 fn resize(im: &Im, width: usize, height: usize, filter: Filter, budget: usize) -> Res<Im> {
     debug_assert_eq!(im.mode, Mode::Rgb);
     if (im.xsize, im.ysize) == (width, height) {
-        return Ok(im.clone());
+        return im.try_clone();
     }
     let (w0, h0) = (im.xsize, im.ysize);
     if h0 > w0 * 100 && height < h0 {

@@ -21,7 +21,8 @@
 # closing brace before it runs a line, so a download that stops half way runs nothing.
 #
 # Environment (for mirrors and tests): CRUCIBLE_TAG, CRUCIBLE_RELEASE_BASE (https:// or file://), CRUCIBLE_REPO_URL,
-# CRUCIBLE_DIR, CRUCIBLE_SUMS_SHA256, CRUCIBLE_TTY, CRUCIBLE_OS_RELEASE, CRUCIBLE_PROC, CRUCIBLE_SYS, ROCM_PATH.
+# CRUCIBLE_DIR, CRUCIBLE_SUMS_SHA256, CRUCIBLE_TTY, CRUCIBLE_OS_RELEASE, CRUCIBLE_PROC, CRUCIBLE_SYS, CRUCIBLE_RUN,
+# ROCM_PATH.
 
 {
 # PIN_SUMS_SHA256: the sha256 of SHA256SUMS of release PIN_TAG. The release step sets it in one commit on main after the
@@ -310,11 +311,24 @@ check_platform() {
   [ "$(uname -m)" = "x86_64" ] || die 2 "Crucible runs on x86-64 only. This machine is $(uname -m)."
 }
 
+# os_family: arch, debian, fedora, ostree or unknown. An ostree system (Bazzite, Silverblue and the other Fedora Atomic
+# variants) has a read-only /usr, so dnf install fails on it. The rule is that of tools/crucible_cli/hostcheck.py.
 os_family() {
-  local file id like text
+  local file id like variant text
   file=${CRUCIBLE_OS_RELEASE:-/etc/os-release}
   id=$(sed -n 's/^ID=//p' "$file" 2>/dev/null | head -n 1 | tr -d '"')
   like=$(sed -n 's/^ID_LIKE=//p' "$file" 2>/dev/null | head -n 1 | tr -d '"')
+  variant=$(sed -n 's/^VARIANT_ID=//p' "$file" 2>/dev/null | head -n 1 | tr -d '"')
+  if [ -e "${CRUCIBLE_RUN:-/run}/ostree-booted" ]; then
+    echo ostree
+    return
+  fi
+  case "$id:$variant" in
+    bazzite:* | *:*bazzite* | *:silverblue | *:kinoite | *:sericea | *:onyx | *:sway-atomic | *:budgie-atomic | *:iot)
+      echo ostree
+      return
+      ;;
+  esac
   text=" $id $like "
   case "$text" in
     *" arch "* | *" manjaro "*) echo arch ;;
@@ -327,6 +341,7 @@ os_family() {
 # pkg_for FAMILY NAME: the package that holds a library (by soname) or a tool. Empty when not known.
 pkg_for() {
   local family=$1 name=$2
+  [ "$family" != ostree ] || family=fedora
   case "$family:$name" in
     arch:libelf.so.1) echo libelf ;;
     debian:libelf.so.1) echo libelf1t64 ;;
@@ -365,6 +380,19 @@ pkg_for() {
   esac
 }
 
+# ostree_steps PACKAGES: a package on an OSTree system needs a new system image and a restart, so the user does it. Exits 3.
+ostree_steps() {
+  say ""
+  say "These packages are missing: $1"
+  say "This is an OSTree system with a read-only /usr, so the installer does not install packages. Use one of these ways:"
+  say "  Fedora Atomic or Bazzite: add the packages to the system image, restart, then run the installer again:"
+  say "    sudo rpm-ostree install --idempotent $1"
+  say "    systemctl reboot"
+  say "  distrobox or toolbox: make a Fedora container, then run the installer in it."
+  say "  Podman: use the container image. docs/DOCKER.md has the commands."
+  die 3 "Nothing was installed."
+}
+
 # ensure_packages FAMILY GROUP...: each GROUP is a string of package names. Show the exact commands, ask once, run them.
 # The installer asks once per run: a second call (a package that only a later check finds) shows its command and stops.
 # Exits 3 when the user does not run the commands.
@@ -388,6 +416,7 @@ ensure_packages() {
       verb=(apt-get install -y)
       ;;
     fedora) verb=(dnf install -y) ;;
+    ostree) ostree_steps "$all" ;;
     *) die 3 "This system is not known. Install these packages with its package manager, then run this again: $all" ;;
   esac
   if command -v sudo >/dev/null 2>&1; then
@@ -1640,7 +1669,8 @@ next_commands() {
     [ "$MEM_CLASS" -ge 96 ] && say "  ./crucible serve nemochonk   download NemoChonk Nano ($(model_field nemochonk 3) GB) one time, then serve it"
     say "  ./crucible serve qwen4       download Qwen4-35B ($(model_field qwen4 3) GB) one time, then serve it"
   else
-    say "  make engine crucible         build the server from this source (./crucible setup does it too)"
+    say "  make crucible build/lib/libcrucible_qwen4.so   build the server and the Qwen4 plugin from this source"
+    say "    (./crucible setup builds the plugin of the model that you choose)"
   fi
   say "  ./crucible setup             choose a model from a list, save the settings, and install the service if you want it"
   [ -f tools/crucible_cli/api_key_cmd.py ] && say "  ./crucible api-key           make the API key file for a server that other machines use"

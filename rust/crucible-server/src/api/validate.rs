@@ -56,6 +56,9 @@ pub(crate) fn validate_with_recipe(
     } else {
         r.prompt = completion_prompt(body, o.vocab)?;
     }
+    if o.defaults.refuses_logprobs && asks_scores(body) {
+        return Err(ApiError::param("This model does not support logprobs.", "logprobs"));
+    }
     r.top_logprobs = scoring_count(body, kind, r.max_tokens, r.temperature, r.stream)?;
     r.constraint = input.constraint(&r)?;
     if !r.is_chat() {

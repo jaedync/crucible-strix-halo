@@ -157,6 +157,14 @@ class BuildTests(unittest.TestCase):
             self.assertIn("SKIP", res_c24.stdout)
             self.assertNotIn("SAME ISA", res_c24.stdout)
 
+    def test_cmake_builds_the_glm_parity_and_qualification_programs(self):
+        from tools.qualification.synthetic import PROGRAMS
+        cmake = re.sub(r"#.*", "", (ROOT / "CMakeLists.txt").read_text())
+        for name in ("test_glm5next_gpu_parity", PROGRAMS["glm5next"]):
+            with self.subTest(name=name):
+                self.assertTrue((ROOT / f"tests/glm5next/{name}.hip").is_file())
+                self.assertIn(name, re.findall(r"\w+", cmake))
+
     def test_sanitized_script_serializes_every_dlopen_rust_test(self):
         # GCC 14.2.0 libasan8 shares GetGlobalLowLevelAllocator() unlocked between
         # __asan::GetAsanThreadContext (pthread_create) and __asan_register_globals (dlopen).
