@@ -1351,15 +1351,32 @@ void TestColdTailShrinkPolicy() {
   CHECK(pool.AppendTokens(2, std::span(prefix).last(kKvPageTokens), clk).status == GrowStatus::Ok);
   CHECK(pool.ReleaseSequence(2, true));
   CHECK(pool.TailSegmentColdPages() == 1);
-  CHECK(!pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Idle).started);
-  CHECK(pool.Stats().cold_evictions == 0);
+  // The cold page moves to a free page of an earlier segment, so the prefix stays whole.
+  const auto shrink = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Idle);
+  CHECK(shrink.started && shrink.cold_pages_evicted == 0 && shrink.relocations.size() == 1);
   CHECK(pool.PlanPrefix(kLocalTenant, prefix).matched_nodes.size() == 2);
-  const auto shrink = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Pressure);
-  CHECK(shrink.started && shrink.cold_pages_evicted == 2);
-  CHECK(pool.Stats().pressure_shrink_evicted_pages == 2);
-  CHECK(pool.Stats().idle_shrink_evicted_pages == 0);
   CHECK(pool.FinalizeShrinkTailSegment(shrink.segment_id));
+  pool.CheckInvariants();
   CHECK(!pool.CanShrinkTailSegment());
+
+  // With 4 full pages, pressure evicts only the pages that have no room: the oldest prefix gives up its end.
+  CHECK(pool.ExpandSegment());
+  const auto late = MakeTokens(1600, 3 * kKvPageTokens);
+  CHECK(pool.OpenSequence(4, kLocalTenant, late, {}, clk, 4));
+  CHECK(pool.ReleaseSequence(4, true));
+  CHECK(pool.Counts().cold_cached_pages == 5 && pool.TailSegmentColdPages() == 1);
+  CHECK(!pool.CanIdleShrinkTailSegment());
+  const auto tight = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Pressure);
+  CHECK(tight.started && tight.cold_pages_evicted == 1 && tight.relocations.size() == 1);
+  CHECK(pool.Stats().pressure_shrink_evicted_pages == 1);
+  CHECK(pool.Stats().idle_shrink_evicted_pages == 0);
+  CHECK(pool.PlanPrefix(kLocalTenant, prefix).matched_nodes.size() == 1);
+  CHECK(pool.PlanPrefix(kLocalTenant, late).matched_nodes.size() == 3);
+  CHECK(pool.FinalizeShrinkTailSegment(tight.segment_id));
+  pool.CheckInvariants();
+  CHECK(pool.EvictOneColdLeaf(clk, false).evicted && pool.EvictOneColdLeaf(clk, false).evicted);
+  CHECK(pool.EvictOneColdLeaf(clk, false).evicted && pool.EvictOneColdLeaf(clk, false).evicted);
+  CHECK(pool.Counts().cold_cached_pages == 0);
 
   // An empty tail does not justify retirement if earlier segments exceed the occupancy cap.
   CHECK(pool.OpenSequence(3, kLocalTenant, pin, {}, clk, 3));

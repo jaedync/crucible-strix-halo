@@ -12,7 +12,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 ARGS = {'init': (), 'advance': ('delta',), 'tick': ('signal',), 'closePage': ('pid', 'cache'),
-        'release': ('requested',), 'expand': (), 'spill': (), 'complete': ('success',)}
+        'release': ('requested',), 'expand': (), 'spill': (), 'complete': ('ticket', 'success'),
+        'loseCheckpoint': ('page',)}
 
 
 def unwrap(obj):
@@ -28,8 +29,9 @@ def encode(state, label, step):
     if not all(state['audit'].values()) or state['since'] != p['psiAge']:
         raise ValueError(f'{label}:{step} violated a model postcondition')
     fields = [label, step, action, *(picks[key] for key in ARGS[action]),
-              len(p['pages']), *p['pages'], p['pending'], p['arm'], p['psiAge'], p['idleAge'],
-              p['scanned'], p['coldAge']]
+              len(p['pages']), *p['pages'],
+              len(p['leaves']), *(leaf[key] for leaf in p['leaves'] for key in ('pid', 'id', 'age')),
+              p['pending'], p['arm'], p['psiAge'], p['idleAge'], p['scanned']]
     return ' '.join(str(int(x)) if isinstance(x, bool) else str(x) for x in fields)
 
 

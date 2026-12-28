@@ -1280,8 +1280,8 @@ class QsaUnifiedKvController {
     const auto sr = kv_pool_->BeginShrinkTailSegment(clk, can_spill, reason);
     if (!sr.started) return false;
     retiring_from_pressure_ = (reason == ShrinkReason::Pressure);
-    // The pool has already moved the active pages. Copy and bind them before a disk write can fail. The two sets of pages
-    // are disjoint: a spill reads the retiring segment, and a move writes outside it.
+    // The pool has already moved the active pages and the kept cold pages. Copy and bind them before a disk write can fail.
+    // The two sets of pages are disjoint: a spill reads the retiring segment, and a move writes outside it.
     try {
       for (const auto& rel : sr.relocations) {
         slab_.CopyPageRows(rel.dst_page_id, 0, rel.src_page_id, 0, static_cast<int>(rel.rows));
@@ -1311,6 +1311,9 @@ class QsaUnifiedKvController {
       return;
     }
     kv_pool_->ExpireColdPages(ElapsedSeconds());
+    if (!spill_store_) {
+      kv_pool_->ExpireStrandedPages(ElapsedSeconds(), {}, [this](uint64_t id) { return ckpt_store_.contains(id); });
+    }
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
     const nemochonk::HostPressureSample ps = pressure_.ReadFresh();

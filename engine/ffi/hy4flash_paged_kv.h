@@ -158,12 +158,7 @@ class Hy4FlashPagedStorage {
     }
   }
 
-  // The permanent draft state is the last committed selection and hidden vector.
-  // Draft KV, verifier logs and page bindings are scratch, not part of a turn.
-  size_t TurnCheckpointBytes() const noexcept {
-    return geom_.checkpoint_bytes + sizeof(h4::Hy4RotaryState) +
-           (draft_ ? h4::kDraftIndexBytes + h4::kHidden * sizeof(float) : 0);
-  }
+  size_t TurnCheckpointBytes() const noexcept { return h4::Hy4TurnCheckpointBytes(draft_); }
   bool HistoryMatches(int slot, std::span<const int> ids) {
     const auto& h = *Bound(slot).history;
     return !ids.empty() && h.previous == ids.back() && h.older == (ids.size() == 1 ? h4::kPad : ids[ids.size() - 2]);

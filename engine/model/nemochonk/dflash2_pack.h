@@ -436,7 +436,11 @@ inline NemoDFlashHostWeights LoadNemoDFlashWeights(const std::string& path, cons
   return w;
 }
 
-inline constexpr uint64_t kNemoDFlashWorkspaceBytes = 672ULL << 20;
+// 672 MiB covers a pass of 4096 rows. The target taps hold every row of a wider pass.
+constexpr uint64_t NemoDFlashWorkspaceBytes(int prompt_rows) noexcept {
+  return (672ULL << 20) + uint64_t(prompt_rows - 4096) * kNemoDFlashTlwu.FeatureWidth() * sizeof(uint16_t);
+}
+inline constexpr uint64_t kNemoDFlashWorkspaceBytes = NemoDFlashWorkspaceBytes(kPromptRows);
 
 inline constexpr uint64_t NemoDFlashExtraSlotBytes(uint64_t kv_bytes_per_slot, int slots) noexcept {
   if (slots <= 1 || kv_bytes_per_slot == 0) return 0;

@@ -34,6 +34,19 @@ constexpr Hy4SlotLayout PlanHy4Slot(bool draft) {
 }
 static_assert(PlanHy4Slot(true).bytes == 17860352);
 
+// The permanent draft state is the last committed selection and hidden vector.
+// Draft KV, verifier logs and page bindings are scratch, not part of a turn.
+constexpr size_t Hy4TurnCheckpointBytes(bool draft) {
+  return Hy4FlashPagedKvGeometry::checkpoint_bytes + sizeof(Hy4RotaryState) +
+         (draft ? kDraftIndexBytes + kHidden * sizeof(float) : 0);
+}
+// HostCheckpointStore keeps at least four entries. A capture allocates its payload before the store evicts one.
+constexpr uint64_t Hy4CheckpointPeakBytes(uint64_t cache_bytes, bool draft) {
+  const uint64_t payload = Hy4TurnCheckpointBytes(draft);
+  return std::max(cache_bytes, 4 * payload) + payload;
+}
+static_assert(Hy4CheckpointPeakBytes(0, true) == 88832120);
+
 namespace arena_detail {
 // All matrix dimensions below are bounded by the validated model geometry.
 // Avoid 4 KiB strides in the LPDDR5X bank-conflict range. Allocate each phase

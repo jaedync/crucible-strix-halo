@@ -365,7 +365,8 @@ The loader in [dflash2_geometry.h](../engine/model/nemochonk/dflash2_geometry.h)
 | `readout` (`560M` BF16, packed `Q4_G64`) | `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` | `16Q/2KV`, `d_ff=6144`, `5x SWA-2048`, causal, `conv_kernel_size=2`, sublayers `[5, 21, 39, 57, 72]` | `10.0 MiB` |
 | `block_readout` (`921.7M` BF16 or EXL3 8bpw) | `sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`, `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`, `abliter8-ai/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-8bpw` | `24Q/8KV`, `d_ff=12288`, `4x SWA-4096` + `1x full NoPE` (layer `4`), bidirectional, `conv_kernel_size=4`, logical blocks `[0, 10, 19, 29, 39]` -> sublayers `[2, 20, 36, 54, 72]` | `80.0 MiB` |
 
-Admission reserves `672 MiB` for shared DFlash2 workspace plus the per-slot KV ring above.
+Admission reserves `1,032 MiB` for shared DFlash2 workspace plus the per-slot KV ring above.
+The target taps of the 16,384-row prefill pass use `360 MiB` of it. A 4,096-row build reserves `672 MiB`.
 The `921.7M` `block_readout` drafters have higher per-round draft latency and trail built-in MTP-3 on prose and general serving on Radeon 8060S.
 See [models/nemochonk.md](models/nemochonk.md#optional-dflash2-drafters---dflash-and---dflash-tree-opt-in) for measured speeds and workload recommendations.
 

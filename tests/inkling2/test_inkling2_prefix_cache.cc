@@ -106,6 +106,36 @@ static void TestAblatedTenant() {
   CHECK(hit(3, false) == 0 && hit(4, true) == 1);
 }
 
+// The session tells the cache where the reply starts. A client that drops the reply finds its last prompt, next to an idle
+// conversation, in a budget of three snapshots.
+static void TestReplyNotSentBack() {
+  host::Inkling2SessionCache<int> cache(1);
+  const auto turn = [&](uint64_t id, std::vector<int> ids) {
+    OpenRequest open;
+    open.ids = std::move(ids);
+    auto r = host::Inkling2HostRequest(id, id, open, kInkling2Tiny, 64, nullptr);
+    const size_t restored = cache.TryRestore(r, [&](int rows) { r.state.pos = rows; });
+    const auto save = [&](std::vector<int> tokens) {
+      r.AppendRows(tokens);
+      r.state.pos += int(tokens.size());
+      CHECK(cache.Wants(r));
+      cache.Capture(r, 300 << 10, 0, [&] { return std::optional(r.state.pos); });
+    };
+    r.prefilled = true;
+    save({open.ids.begin() + r.state.pos, open.ids.end()});
+    save({90, 91});
+    return restored;
+  };
+  CHECK(turn(1, {7, 8, 9}) == 0);
+  std::vector<int> ids = {3, 5};
+  for (uint64_t id = 2; id < 12; ++id) {
+    const size_t last = ids.size() - 2;
+    CHECK(turn(id, ids) == last);
+    ids.insert(ids.end(), {10, int(id)});
+  }
+  CHECK(turn(12, {7, 8, 9, 4}) == 3);
+}
+
 // A pass that throws leaves half-written rows. Its request never reaches the cache, and older entries stay.
 static void TestPoisonedSession(const std::string& checkpoint) {
   st::Checkpoint ck(checkpoint);
@@ -139,6 +169,7 @@ int main() {
   TestMaxAbsDiff();
   TestContainer();
   TestAblatedTenant();
+  TestReplyNotSentBack();
   const fs::path tmp = fs::temp_directory_path() / ("inkling2_prefix_cache_" + std::to_string(::getpid()));
   WriteSyntheticTinyCheckpoint(tmp / "plain");
   TestPoisonedSession((tmp / "plain").string());

@@ -1,0 +1,91 @@
+{
+  "spec": "qsaKvSlab.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "noOverwrittenRingSlot",
+    "checkpointMatchesCommittedTokens",
+    "noUnwrittenCanonicalPage",
+    "pageConservation",
+    "refcountExact",
+    "noUseAfterFree",
+    "noLeakedPagesOrCheckpoints",
+    "treeAndEvictionSound",
+    "privatePartialTail",
+    "lifoPauseOrderValid",
+    "bindingMatchesPageTable",
+    "noRetiringAlloc",
+    "retiredSegmentCanEnd",
+    "prefillTailCutSafe",
+    "activeSlotTenantAndTreeSound",
+    "matchedCheckpointStays",
+    "checkpointLinksFollowTree",
+    "checkpointEndsExact",
+    "cheapestCheckpointLeaves",
+    "stopEndsSharing",
+    "refusedForkChangesNothing",
+    "leastRecentPageLeaves",
+    "expiredPagesHaveNoUse",
+    "idleShrinkKeepsUsablePages",
+    "pressureShrinkTakesTheDeficit"
+  ],
+  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
+  "covers": [
+    {
+      "path": "engine/runtime/qwen4_kv_pool.h",
+      "what": "QsaUnifiedKvController: open, fork, prefill, grow and pause, release, checkpoint store, sharing policy, spill, shrink"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool.h",
+      "what": "KvPagePool: leases, reference counts, prefix tree, probation and protected eviction, relocation"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool_segments.h",
+      "what": "free lists, growth, shrink and the end of a retired segment"
+    }
+  ],
+  "traces": {
+    "check": "traces-contract",
+    "out": "contraction.itf.jsonl.gz",
+    "n": 60,
+    "steps": 60,
+    "seed": "0x5eed",
+    "witnesses": [
+      "wIdleMove",
+      "wIdleDropsExpired",
+      "wDeficitAndMove",
+      "wHitAfterColdMove",
+      "wAgedPageHit",
+      "wStrandedLeavesFirst",
+      "wEvictListInsert",
+      "wShrinkTakesProven",
+      "wStrandsAgedPage"
+    ]
+  },
+  "checks": [
+    {
+      "name": "traces-contract",
+      "why": "The traces of idle and pressure contraction without a spill store. The store has the cap of the code, four. The checks of these rules are in fv.json.",
+      "replace": [
+        {
+          "from": "pure val CONFIG = \"joint\"",
+          "to": "pure val CONFIG = \"contract\""
+        },
+        {
+          "from": "pure val CKPT_CAP_OVR = 0",
+          "to": "pure val CKPT_CAP_OVR = 4"
+        },
+        {
+          "from": "pure val MAX_OPENS_OVR = 0",
+          "to": "pure val MAX_OPENS_OVR = 14"
+        },
+        {
+          "from": "pure val TRACK_WITNESSES = false",
+          "to": "pure val TRACK_WITNESSES = true"
+        }
+      ],
+      "expect": {
+        "violates": "wIdleMove"
+      }
+    }
+  ]
+}

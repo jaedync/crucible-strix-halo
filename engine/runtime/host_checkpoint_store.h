@@ -144,6 +144,18 @@ class HostCheckpointStore {
     return true;
   }
 
+  // The last full page of each off-grid checkpoint, if it is in the tree. nullopt: a checkpoint does not know its page. Two
+  // requests that computed the same prompt at the same time have private pages, and one copy enters the tree later.
+  std::optional<std::vector<uint32_t>> OffGridNodes() const {
+    std::vector<uint32_t> nodes;
+    for (const OffGridEntry& entry : off_grid_) {
+      if (entry.TokenCount() < kKvPageTokens) continue;
+      if (!entry.last_full_key) return std::nullopt;
+      const uint32_t node = pool_.FindNode(*entry.last_full_key);
+      if (node != kInvalidTreeNode) nodes.push_back(node);
+    }
+    return nodes;
+  }
   // Entries can change in place. Only the methods below add, remove or recharge one.
   OffGridList& OffGrid() noexcept { return off_grid_; }
   const OffGridList& OffGrid() const noexcept { return off_grid_; }

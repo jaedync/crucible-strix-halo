@@ -1,7 +1,7 @@
 // Model of the Qwen4 paged KV pool: page tables, reference counts, prefix sharing, eviction, segments, recurrent
 // checkpoints, and the ring and fold rules of the recurrent state that a checkpoint saves.
 //
-// The model and line numbers refer to 4ea1f8d, including the CK1 fix in #474.
+// The model and line numbers refer to 1b4fcaa, including the CK1 fix in #474.
 //
 //   engine/runtime/qwen4_kv_pool.h             QsaUnifiedKvController: each public step of a slot, the checkpoint store
 //   engine/runtime/kv_page_pool.h              KvPagePool: leases, prefix tree, eviction, relocation
@@ -17,7 +17,7 @@ module qsaKvSlab {
   // ---- Config selector and bounds (override via fv.json replacements) ----
   pure val CONFIG = "joint"         // "joint" | "ring" | "pool" | "prefill-finish" | "lifo-three"
                                     // | "faults" | "ckpt-pin" | "sharing" | "fork" | "f2-reset-side"
-                                    // | "f3-grow-preempt" | "f4-gdn-bf16" | "f6-think-alpha" | "ckpt-cost"
+                                    // | "f3-grow-preempt" | "f4-gdn-bf16" | "f6-think-alpha" | "ckpt-cost" | "contract"
   pure val MAX_OPENS_OVR = 0        // 0 uses CONFIG default
   pure val MAX_DECODE_OVR = 0       // 0 uses CONFIG default
   pure val CKPT_CAP_OVR = 0         // 0 uses CONFIG default (4, matching qwen4_kv_pool.h:1059)
@@ -60,7 +60,7 @@ module qsaKvSlab {
   pure val GDN_SAFE_TAIL = 13       // fixed_state.h:223 kGdnSafeTailRows = 16 - 3 (kGdnRingSafeRows)
   pure val SPEC_SPAN_MAX = 16       // spec_span.h:27 kSpecSpanMax
   pure val HALF_COST_TOKENS = 2048  // qwen4_kv_pool.h kHalfCostTokens
-  pure val MAX_NODES: int = if (CONFIG == "ckpt-cost") MAX_PAGES else 6  // node table slots (alive nodes <= total pages)
+  pure val MAX_NODES: int = if (CONFIG == "ckpt-cost" or CONFIG == "contract") MAX_PAGES else 6  // node table slots (alive nodes <= total pages)
 
   // ---- Derived bounds per CONFIG ----
   pure val NUM_SLOTS: int =
@@ -83,6 +83,7 @@ module qsaKvSlab {
     if (CONFIG == "ring" or CONFIG == "lifo-three" or CONFIG == "prefill-finish"
         or CONFIG == "ckpt-pin" or CONFIG == "sharing" or CONFIG == "fork"
         or CONFIG == "f4-gdn-bf16" or CONFIG == "f6-think-alpha" or CONFIG == "ckpt-cost") 1
+    else if (CONFIG == "contract") 3
     else 2
   pure val MAX_PAGES: int = MAX_SEGS * PAGES_PER_SEG
   pure val PAGE_IDS: Set[int] = 0.to(MAX_PAGES - 1)
@@ -96,7 +97,7 @@ module qsaKvSlab {
   pure val CKPT_CAP: int =
     if (CKPT_CAP_OVR > 0) CKPT_CAP_OVR
     else if (CONFIG == "ckpt-pin") 1
-    else if (CONFIG == "ckpt-cost") 2
+    else if (CONFIG == "ckpt-cost" or CONFIG == "contract") 2
     else 4
   // Each stored checkpoint has a page of its own, so with fewer pages the store is never over its cap and reads no age.
   pure val TRACK_AGES: bool = MAX_PAGES > CKPT_CAP or TRACK_WITNESSES
@@ -111,7 +112,7 @@ module qsaKvSlab {
 
   pure val MAX_DECODE_STEPS: int =
     if (MAX_DECODE_OVR > 0) MAX_DECODE_OVR
-    else if (CONFIG == "ckpt-cost") 0
+    else if (CONFIG == "ckpt-cost" or CONFIG == "contract") 0
     else if (CONFIG == "ring" or CONFIG == "lifo-three" or CONFIG == "pool") 2
     else if (CONFIG == "faults" or CONFIG == "ckpt-pin" or CONFIG == "sharing" or CONFIG == "f4-gdn-bf16") 1
     else 2
@@ -123,7 +124,10 @@ module qsaKvSlab {
     CONFIG == "joint" or CONFIG == "pool" or CONFIG == "faults"
   pure val ALLOW_SPILL_FAIL: bool = CONFIG == "faults"
   pure val ALLOW_SHRINK: bool =
-    CONFIG == "joint" or CONFIG == "pool" or CONFIG == "faults"
+    CONFIG == "joint" or CONFIG == "pool" or CONFIG == "faults" or CONFIG == "contract"
+  pure val MAX_SHRINKS: int = if (CONFIG == "contract" and TRACK_WITNESSES) 8 else 2
+  // Without a spill store, maintenance marks cold pages as expired (qwen4_kv_pool.h:1313-1316).
+  pure val ALLOW_EXPIRE: bool = CONFIG == "contract"
   pure val ALLOW_FREE_FAIL: bool = CONFIG == "faults"
   pure val ALLOW_SHARING_OPS: bool = CONFIG == "sharing" or TRACK_WITNESSES
   pure val ALLOW_FORK: bool =
@@ -146,9 +150,10 @@ module qsaKvSlab {
 
   type PageDesc = {
     st: str,            // "Unallocated" | "Free" | "Active" | "ColdCached" | "Spilling"
-    ref: int,           // PageDesc::active_ref (kv_page_pool.h:1040)
+    ref: int,           // PageDesc::active_ref (kv_page_pool.h:1042)
     node: int,          // PageDesc::tree_node (-1 = kInvalidTreeNode)
     partialLen: int,    // PageDesc::partial_len
+    exp: int,           // PageDesc::expired: 0 = no, 1 = no stored checkpoint is at or after it, 2 = past the age limit
     kv: KvContent,      // physical KV rows currently stored on this page
   }
 
@@ -160,7 +165,8 @@ module qsaKvSlab {
     tenant: int,
     depth: int,         // 0-based block index
     tag: int,           // blockTokenTag(branch, depth)
-    children: Set[int],
+    children: List[int],
+    use: int,           // TreeNode::last_use of a cold page. The code only compares it, so it is a rank. 0 = active or stranded
     ckptId: int,        // 0 = none
     ckptPos: int,       // (depth + 1) * PAGE_TOKENS when ckptId > 0
     tier: str,          // "None" | "Probation" | "Protected"
@@ -276,6 +282,10 @@ module qsaKvSlab {
     badCkptDrop: bool,
     badStop: bool,
     badForkUndo: bool,
+    badEvictOrder: bool,
+    badIdleShrink: bool,
+    badStrandedScan: bool,
+    badShrinkDeficit: bool,
     wit: Set[str],
   }
 
@@ -292,11 +302,11 @@ module qsaKvSlab {
   pure val EMPTY_SIDE: SideBuf = {
     stream: -1, pos0: 0, rows: 0, ple: EMPTY_PLE_SIDE, gdn: EMPTY_GDN_SIDE, gdnSliValid: false,
   }
-  pure val EMPTY_PAGE_UNALLOC: PageDesc = { st: "Unallocated", ref: 0, node: -1, partialLen: 0, kv: EMPTY_KV }
-  pure val EMPTY_PAGE_FREE: PageDesc = { st: "Free", ref: 0, node: -1, partialLen: 0, kv: EMPTY_KV }
+  pure val EMPTY_PAGE_UNALLOC: PageDesc = { st: "Unallocated", ref: 0, node: -1, partialLen: 0, exp: 0, kv: EMPTY_KV }
+  pure val EMPTY_PAGE_FREE: PageDesc = { st: "Free", ref: 0, node: -1, partialLen: 0, exp: 0, kv: EMPTY_KV }
   pure val EMPTY_NODE: TreeNode = {
     alive: false, proven: false, pageId: -1, parent: -1, tenant: 0, depth: 0, tag: -1,
-    children: Set(), ckptId: 0, ckptPos: 0, tier: "None",
+    children: [], use: 0, ckptId: 0, ckptPos: 0, tier: "None",
   }
   pure val EMPTY_SLOT: SlotEntry = {
     active: false, reqId: 0, admitOrder: 0, tenant: 0, baseTenant: 0, reqCtrl: "auto", cacheCtrl: "auto",
@@ -322,7 +332,7 @@ module qsaKvSlab {
   pure val STALE_GEN = 2
   pure val BOUND_GEN = 1
 
-  // KvPagePool::PagesForTokens (kv_page_pool.h:1031-1033)
+  // KvPagePool::PagesForTokens (kv_page_pool.h:1033-1035)
   pure def pagesForTokens(n: int): int =
     if (n <= 0) 0 else (n - 1) / PAGE_TOKENS + 1
 
@@ -593,15 +603,57 @@ module qsaKvSlab {
     else s
   }
 
+  // KvPagePool::AddToEvictionListIfColdLeaf (kv_page_pool.h:1112-1126): the oldest use comes first.
+  pure def insertByUse(s: State, leaves: List[int], nid: int): List[int] = {
+    val use = s.nodes.get(nid).use
+    if (leaves.length() == 0 or s.nodes.get(leaves.nth(leaves.length() - 1)).use <= use) leaves.append(nid)
+    else leaves.foldl({ out: [], placed: false }, (acc, e) =>
+      if (not(acc.placed) and s.nodes.get(e).use >= use) { out: acc.out.append(nid).append(e), placed: true }
+      else { ...acc, out: acc.out.append(e) }
+    ).out
+  }
+
   pure def addToEvictListIfColdLeaf(s: State, nid: int): State = {
     val n = s.nodes.get(nid)
-    if (not(n.alive) or n.tier != "None" or n.children != Set()) s
+    if (not(n.alive) or n.tier != "None" or n.children.length() > 0) s
     else if (s.pages.get(n.pageId).st != "ColdCached") s
-    else if (n.proven)
-      { ...s, protectedLru: s.protectedLru.append(nid), nodes: s.nodes.set(nid, { ...n, tier: "Protected" }) }
-    else
-      { ...s, probationLru: s.probationLru.append(nid), nodes: s.nodes.set(nid, { ...n, tier: "Probation" }) }
+    else {
+      val leaves = if (n.proven) s.protectedLru else s.probationLru
+      val placed = insertByUse(s, leaves, nid)
+      val wit = noteWit(s.wit, "evictListInsert", placed != leaves.append(nid))
+      if (n.proven) { ...s, protectedLru: placed, nodes: s.nodes.set(nid, { ...n, tier: "Protected" }), wit: wit }
+      else { ...s, probationLru: placed, nodes: s.nodes.set(nid, { ...n, tier: "Probation" }), wit: wit }
+    }
   }
+
+  // The use of the next released sequence: KvPagePool::ReleaseSequence adds one to use_clock_ (kv_page_pool.h:830).
+  pure def nextUse(s: State): int = 1 + NODE_IDS.fold(0, (acc, k) => maxInt(acc, s.nodes.get(k).use))
+
+  // Takes the use of a page that leaves the cold pages. The other uses stay a rank without a gap.
+  pure def forgetUse(s: State, nid: int): State = {
+    val use = s.nodes.get(nid).use
+    if (use == 0) s
+    else {
+      val shared = NODE_IDS.exists(k => k != nid and s.nodes.get(k).use == use)
+      { ...s, nodes: s.nodes.keys().mapBy(k => {
+        val n = s.nodes.get(k)
+        if (k == nid) { ...n, use: 0 } else if (not(shared) and n.use > use) { ...n, use: n.use - 1 } else n
+      }) }
+    }
+  }
+
+  // The order in which cold pages leave. Pages that no request can resume from are first. Then an allocation takes the
+  // unproven pages before the proven ones, and the oldest use first in each group. A shrink takes the oldest use of both
+  // groups, and the unproven page on a tie. The rank reads the pages and not the eviction lists.
+  pure def evictRank(s: State, nid: int, oldestFirst: bool): int = {
+    val n = s.nodes.get(nid)
+    val proven = if (n.proven) 1 else 0
+    if (s.pages.get(n.pageId).exp == 1) 0
+    else if (oldestFirst) 2 * n.use + proven
+    else n.use + (1 + proven) * MAX_NODES
+  }
+  pure def coldNodes(s: State): Set[int] =
+    NODE_IDS.filter(k => s.nodes.get(k).alive and s.pages.get(s.nodes.get(k).pageId).st == "ColdCached")
 
   pure def promoteNode(s: State, nid: int): State = {
     val n = s.nodes.get(nid)
@@ -644,6 +696,8 @@ module qsaKvSlab {
     if (n.alive and ckptStored(s, n.ckptId)) n.ckptId else 0
   }
 
+  pure def childSet(n: TreeNode): Set[int] = n.children.indices().map(i => n.children.nth(i))
+
   // The nearest stored checkpoint before a block, or 0.
   pure def storedCkptBefore(s: State, nid: int): int =
     if (nid < 0) 0
@@ -658,7 +712,7 @@ module qsaKvSlab {
     letSt(
       { ...s, ckptStore: s.ckptStore.set(cid, { ...s.ckptStore.get(cid), before: storedCkptBefore(s, nid) }) },
       s1 => if (not(FIX_CKPT_RELINK)) s1 else range(0, MAX_DEPTH).foldl({ cur: s1, open: Set(nid) }, (acc, _) => {
-        val children = acc.open.map(n => acc.cur.nodes.get(n).children).flatten()
+        val children = acc.open.map(n => childSet(acc.cur.nodes.get(n))).flatten()
         val stored = children.filter(n => storedCkptAt(acc.cur, n) > 0)
         {
           cur: { ...acc.cur,
@@ -772,18 +826,26 @@ module qsaKvSlab {
     )
   }
 
+  // The last child takes the place of the removed one, as in DetachColdLeafNode (kv_page_pool.h:1305-1313).
+  pure def removeChild(children: List[int], nid: int): List[int] = {
+    val last = children.nth(children.length() - 1)
+    children.slice(0, children.length() - 1).foldl([], (acc, c) => acc.append(if (c == nid) last else c))
+  }
+
   pure def detachColdLeafNode(s: State, nid: int): State = {
     val n = s.nodes.get(nid)
     val parentId = n.parent
     val evictedCid = n.ckptId
-    letSt(reclaimCkptId({ ...s, nodes: s.nodes.set(nid, EMPTY_NODE) }, evictedCid), s2 =>
-      if (parentId >= 0) {
-        val p = s2.nodes.get(parentId)
-        addToEvictListIfColdLeaf(
-          { ...s2, nodes: s2.nodes.set(parentId, { ...p, children: p.children.exclude(Set(nid)) }) },
-          parentId
-        )
-      } else s2
+    letSt(forgetUse(s, nid), s1 =>
+      letSt(reclaimCkptId({ ...s1, nodes: s1.nodes.set(nid, EMPTY_NODE) }, evictedCid), s2 =>
+        if (parentId >= 0) {
+          val p = s2.nodes.get(parentId)
+          addToEvictListIfColdLeaf(
+            { ...s2, nodes: s2.nodes.set(parentId, { ...p, children: removeChild(p.children, nid) }) },
+            parentId
+          )
+        } else s2
+      )
     )
   }
 
@@ -794,12 +856,23 @@ module qsaKvSlab {
       segFree: s.segFree.set(segId, s.segFree.get(segId).append(pid)) }
   }
 
-  pure def evictOneColdLeaf(s: State, allowSpill: bool, injectSpillThrow: bool): State =
+  // KvPagePool::NextVictimIsUnproven (kv_page_pool.h:1086-1090). A shrink takes the oldest use of both lists, and a tie takes the
+  // unproven leaf.
+  pure def nextLeaf(s: State, oldestFirst: bool): int =
+    if (s.probationLru.length() == 0) s.protectedLru.nth(0)
+    else if (oldestFirst and s.protectedLru.length() > 0 and
+             s.nodes.get(s.protectedLru.nth(0)).use < s.nodes.get(s.probationLru.nth(0)).use) s.protectedLru.nth(0)
+    else s.probationLru.nth(0)
+
+  pure def evictOneColdLeaf(s: State, allowSpill: bool, injectSpillThrow: bool, oldestFirst: bool): State =
     if (coldLeafCount(s) == 0) s
     else {
-      val nid = if (s.probationLru.length() > 0) s.probationLru.nth(0) else s.protectedLru.nth(0)
+      val nid = nextLeaf(s, oldestFirst)
       val pid = s.nodes.get(nid).pageId
-      letSt(detachColdLeafNode(removeFromEvictList(s, nid), nid), s2 => {
+      val outOfOrder = coldNodes(s).exists(k => evictRank(s, k, oldestFirst) < evictRank(s, nid, oldestFirst))
+      val strandedFirst = s.pages.get(pid).exp == 1 and coldNodes(s).exists(k => s.pages.get(s.nodes.get(k).pageId).exp == 0)
+      letSt({ ...s, badEvictOrder: s.badEvictOrder or outOfOrder, wit: noteWit(s.wit, "strandedLeavesFirst", strandedFirst) }, s1 =>
+      letSt(detachColdLeafNode(removeFromEvictList(s1, nid), nid), s2 => {
         val p = s2.pages.get(pid)
         letSt({ ...s2, pages: s2.pages.set(pid, { ...p, node: -1, partialLen: 0 }) }, s3 =>
           if (not(allowSpill)) transitionColdToFree(s3, pid)
@@ -817,7 +890,7 @@ module qsaKvSlab {
             spillingPages: s3.spillingPages.union(Set(pid)),
           }
         )
-      })
+      }))
     }
 
   pure def popLowestFreePage(s: State): { st: State, pid: int } = {
@@ -839,7 +912,7 @@ module qsaKvSlab {
       if (allocatableFreePages(s) >= count) s
       else range(0, MAX_PAGES).foldl(s, (cur, _) =>
         if (allocatableFreePages(cur) < count and coldLeafCount(cur) > 0)
-          evictOneColdLeaf(cur, false, false)
+          evictOneColdLeaf(cur, false, false, false)
         else cur
       )
     if (allocatableFreePages(sEvicted) < count) { st: sEvicted, pids: [] }
@@ -848,7 +921,7 @@ module qsaKvSlab {
         val popped = popLowestFreePage(acc.st)
         if (popped.pid < 0) acc
         else {
-          val p = { st: "Active", ref: 1, node: -1, partialLen: 0, kv: EMPTY_KV }
+          val p = { st: "Active", ref: 1, node: -1, partialLen: 0, exp: 0, kv: EMPTY_KV }
           { st: { ...popped.st, pages: popped.st.pages.set(popped.pid, p) },
             pids: acc.pids.append(popped.pid) }
         }
@@ -857,21 +930,26 @@ module qsaKvSlab {
   }
 
   pure def pinTreeNodeActive(s: State, nid: int, promote: bool): State =
-    letSt(if (promote) promoteNode(removeFromEvictList(s, nid), nid) else removeFromEvictList(s, nid), s2 => {
-      val pid = s2.nodes.get(nid).pageId
-      val p = s2.pages.get(pid)
-      { ...s2, pages: s2.pages.set(pid, { ...p, st: "Active", ref: p.ref + 1 }) }
-    })
+    letSt(if (promote) promoteNode(removeFromEvictList(s, nid), nid) else removeFromEvictList(s, nid), s1 =>
+      letSt(forgetUse(s1, nid), s2 => {
+        val pid = s2.nodes.get(nid).pageId
+        val p = s2.pages.get(pid)
+        { ...s2, pages: s2.pages.set(pid, { ...p, st: "Active", exp: 0, ref: p.ref + 1 }),
+                 wit: noteWit(s2.wit, "agedPageHit", p.exp == 2) }
+      })
+    )
 
-  pure def releaseActivePage(s: State, pid: int, keepInCache: bool): State = {
+  // KvPagePool::ReleaseActivePage (kv_page_pool.h:1365-1403). A page without a tree node has no use.
+  pure def releaseActivePage(s: State, pid: int, keepInCache: bool, use: int): State = {
     val p = s.pages.get(pid)
     if (p.ref <= 0) s
     else if (p.ref > 1)
       { ...s, pages: s.pages.set(pid, { ...p, ref: p.ref - 1 }) }
     else if (p.node >= 0) {
       val nid = p.node
-      if (keepInCache or s.nodes.get(nid).children != Set()) {
-        addToEvictListIfColdLeaf({ ...s, pages: s.pages.set(pid, { ...p, st: "ColdCached", ref: 0 }) }, nid)
+      if (keepInCache or s.nodes.get(nid).children.length() > 0) {
+        addToEvictListIfColdLeaf({ ...s, pages: s.pages.set(pid, { ...p, st: "ColdCached", ref: 0 }),
+                                         nodes: s.nodes.set(nid, { ...s.nodes.get(nid), use: use }) }, nid)
       } else {
         letSt(detachColdLeafNode(removeFromEvictList(s, nid), nid), s2 => {
           val segId = segOfPage(pid)
@@ -886,21 +964,22 @@ module qsaKvSlab {
 
   pure def releasePagesReverse(s: State, pageIds: List[int], keepInCache: bool): State = {
     val n = pageIds.length()
-    range(0, n).foldl(s, (cur, i) => releaseActivePage(cur, pageIds.nth(n - 1 - i), keepInCache))
+    val use = nextUse(s)
+    range(0, n).foldl(s, (cur, i) => releaseActivePage(cur, pageIds.nth(n - 1 - i), keepInCache, use))
   }
 
   pure def attachFullPageToTree(s: State, pid: int, tenant: int, parentId: int, depth: int, tag: int): State = {
     val nid = allocNodeSlot(s)
     val newNode: TreeNode = {
       alive: true, proven: false, pageId: pid, parent: parentId, tenant: tenant,
-      depth: depth, tag: tag, children: Set(), ckptId: 0, ckptPos: 0, tier: "None",
+      depth: depth, tag: tag, children: [], use: 0, ckptId: 0, ckptPos: 0, tier: "None",
     }
     letSt({ ...s, nodes: s.nodes.set(nid, newNode) }, s1 =>
       letSt(
         if (parentId >= 0) {
           letSt(removeFromEvictList(s1, parentId), sRm => {
             val par = sRm.nodes.get(parentId)
-            { ...sRm, nodes: sRm.nodes.set(parentId, { ...par, children: par.children.union(Set(nid)) }) }
+            { ...sRm, nodes: sRm.nodes.set(parentId, { ...par, children: par.children.append(nid) }) }
           })
         } else s1,
         s2 => {
@@ -932,7 +1011,7 @@ module qsaKvSlab {
           releaseActivePage(
             { ...s1, slots: s1.slots.set(slot, nextSl),
               wit: noteWit(s1.wit, "dedup", true) },
-            localPid, false
+            localPid, false, 0
           )
         })
       } else {
@@ -1041,7 +1120,7 @@ module qsaKvSlab {
     s: State, nid: int, retiringSegId: int, allowSpillRetiring: bool, injectSpillThrow: bool
   ): State = {
     val n = s.nodes.get(nid)
-    if (not(n.alive) or n.children != Set()) s
+    if (not(n.alive) or n.children.length() > 0) s
     else {
       val pid = n.pageId
       if (s.pages.get(pid).st != "ColdCached") s
@@ -1071,35 +1150,26 @@ module qsaKvSlab {
     }
   }
 
-  pure def isDescendantOf(s: State, nid: int, root: int): bool =
-    if (nid == root) true
-    else if (not(s.nodes.get(nid).alive)) false
-    else {
-      val p1 = s.nodes.get(nid).parent
-      if (p1 == root) true
-      else if (p1 < 0 or not(s.nodes.get(p1).alive)) false
-      else {
-        val p2 = s.nodes.get(p1).parent
-        p2 == root or (p2 >= 0 and s.nodes.get(p2).alive and s.nodes.get(p2).parent == root)
-      }
-    }
+  // KvPagePool::EvictColdSubtree (kv_page_pool_segments.h:235-281): the last child first, and each page after its children.
+  pure def lastLeafAfter(s: State, root: int): int =
+    range(0, MAX_DEPTH).foldl(root, (at, _) => {
+      val children = s.nodes.get(at).children
+      if (children.length() == 0) at else children.nth(children.length() - 1)
+    })
 
   pure def evictColdSubtree(
     s: State, rootNid: int, retiringSegId: int, allowSpillRetiring: bool, injectSpillThrow: bool
   ): State =
-    [2, 1, 0].foldl(s, (cur, d) =>
-      range(0, MAX_NODES).foldl(cur, (c2, nid) =>
-        if (c2.nodes.get(nid).alive and c2.nodes.get(nid).depth == d and isDescendantOf(c2, nid, rootNid))
-          detachSingleColdNode(c2, nid, retiringSegId, allowSpillRetiring, injectSpillThrow)
-        else c2
-      )
+    range(0, MAX_NODES).foldl(s, (cur, _) =>
+      if (not(cur.nodes.get(rootNid).alive)) cur
+      else detachSingleColdNode(cur, lastLeafAfter(cur, rootNid), retiringSegId, allowSpillRetiring, injectSpillThrow)
     )
 
   pure def relocateActivePage(s: State, srcPid: int, skipGpuCopyAndRebind: bool): State = {
     val sEv =
       if (allocatableFreePages(s) > 0) s
       else range(0, MAX_PAGES).foldl(s, (cur, _) =>
-        if (allocatableFreePages(cur) == 0 and coldLeafCount(cur) > 0) evictOneColdLeaf(cur, false, false)
+        if (allocatableFreePages(cur) == 0 and coldLeafCount(cur) > 0) evictOneColdLeaf(cur, false, false, false)
         else cur
       )
     val popped = popLowestFreePage(sEv)
@@ -1136,6 +1206,83 @@ module qsaKvSlab {
         )
       })
     }
+  }
+
+  // KvPagePool::RelocateColdPage (kv_page_pool_segments.h:338-351). The controller copies the rows (qwen4_kv_pool.h:1286-1288).
+  pure def relocateColdPage(s: State, srcPid: int): State = {
+    val popped = popLowestFreePage(s)
+    val desc = popped.st.pages.get(srcPid)
+    val node = popped.st.nodes.get(desc.node)
+    val srcSeg = segOfPage(srcPid)
+    { ...popped.st,
+      pages: popped.st.pages.set(popped.pid, desc).set(srcPid, EMPTY_PAGE_FREE),
+      nodes: popped.st.nodes.set(desc.node, { ...node, pageId: popped.pid }),
+      segFree: popped.st.segFree.set(srcSeg, popped.st.segFree.get(srcSeg).append(srcPid)),
+      wit: noteWit(popped.st.wit, "coldMove", true) }
+  }
+
+  // The loop of BeginShrinkTailSegment that makes room for the pages of the tail (kv_page_pool_segments.h:121-129): expired
+  // pages leave first, then the least recently used ones. An idle shrink stops after the expired ones.
+  pure def shrinkLacksRoom(s: State, tailId: int): bool =
+    allocatableFreePages(s) < segCountByState(s, tailId, "Active") + segCountByState(s, tailId, "ColdCached")
+  pure def makeShrinkRoom(s: State, tailId: int, idle: bool): State =
+    letSt(range(0, tailId * PAGES_PER_SEG).foldl(s, (cur, pid) => {
+      val p = cur.pages.get(pid)
+      if (shrinkLacksRoom(cur, tailId) and p.st == "ColdCached" and p.exp > 0)
+        letSt(evictColdSubtree(cur, p.node, tailId, false, false), s1 =>
+          { ...s1, wit: noteWit(s1.wit, "idleDropsExpired", idle) })
+      else cur
+    }), s1 =>
+      if (idle) s1
+      else range(0, MAX_PAGES).foldl(s1, (cur, _) =>
+        if (shrinkLacksRoom(cur, tailId) and coldLeafCount(cur) > 0)
+          letSt(evictOneColdLeaf(cur, false, false, true), s2 =>
+            { ...s2, wit: noteWit(s2.wit, "shrinkTakesProven", nextLeaf(cur, true) != nextLeaf(cur, false)) })
+        else cur
+      )
+    )
+
+  pure def countExpired(s: State, begin: int, end: int): int =
+    begin.to(end - 1).fold(0, (acc, pid) => if (s.pages.get(pid).exp > 0) acc + 1 else acc)
+
+  // KvPagePool::WithinIdleShrinkCap (kv_page_pool.h:108-111)
+  pure def withinIdleShrinkCap(s: State): bool = {
+    val occupied = countByState(s, "Active") + countByState(s, "ColdCached") - countExpired(s, 0, totalPagesOf(s))
+    s.allocSegs > MIN_SEGS and occupied <= (s.allocSegs - 1) * PAGES_PER_SEG / 2
+  }
+
+  // KvPagePool::CanIdleShrinkTailSegment (kv_page_pool_segments.h:8-15): each page that stays usable has room.
+  pure def canIdleShrink(s: State): bool = {
+    val tailId = s.allocSegs - 1
+    val expiredTail = countExpired(s, tailId * PAGES_PER_SEG, totalPagesOf(s))
+    val room = countByState(s, "Free") - segCountByState(s, tailId, "Free") + countExpired(s, 0, tailId * PAGES_PER_SEG)
+    withinIdleShrinkCap(s) and s.retiringSeg < 0 and
+    room >= segCountByState(s, tailId, "Active") + segCountByState(s, tailId, "ColdCached") - expiredTail
+  }
+
+  // The blocks with a stored checkpoint at or after them. A request resumes at a stored checkpoint, so it can use only these.
+  pure def nodesBeforeCkpt(s: State): Set[int] =
+    NODE_IDS.filter(k => storedCkptAt(s, k) > 0).map(k =>
+      range(0, MAX_DEPTH).foldl({ at: k, path: Set() }, (acc, _) =>
+        if (acc.at < 0) acc else { at: s.nodes.get(acc.at).parent, path: acc.path.union(Set(acc.at)) }
+      ).path
+    ).flatten()
+
+  // A page past its age limit can be stranded too. It then also gets the first place in the eviction order.
+  pure def strandedNodes(s: State): Set[int] =
+    coldNodes(s).filter(k => s.pages.get(s.nodes.get(k).pageId).exp != 1).exclude(nodesBeforeCkpt(s))
+
+  // KvPagePool::ExpireStrandedPages (kv_page_pool_segments.h:23-62)
+  pure def markStranded(s: State): State = {
+    val stranded = strandedNodes(s)
+    range(0, MAX_PAGES).foldl(s, (cur, pid) => {
+      val nid = cur.pages.get(pid).node
+      if (not(stranded.contains(nid))) cur
+      else letSt(forgetUse(removeFromEvictList(cur, nid), nid), s1 =>
+        addToEvictListIfColdLeaf({ ...s1,
+          pages: s1.pages.set(pid, { ...s1.pages.get(pid), exp: 1 }),
+          nodes: s1.nodes.set(nid, { ...s1.nodes.get(nid), proven: false }) }, nid))
+    })
   }
 
   pure def canShrinkTailSegment(s: State): bool =
@@ -1332,13 +1479,14 @@ module qsaKvSlab {
       freeFailsDone: 0,
       badRingRead: false, badFoldRead: false, badCheckpoint: false, badKv: false,
       badLifo: false, badPreempt: false, badPrefillCut: false, badFreeSync: false,
-      badCkptCap: false, badCkptDrop: false, badStop: false, badForkUndo: false, wit: Set(),
+      badCkptCap: false, badCkptDrop: false, badStop: false, badForkUndo: false,
+      badEvictOrder: false, badIdleShrink: false, badStrandedScan: false, badShrinkDeficit: false, wit: Set(),
     }
   }
 
   // ---- Actions (strict singleton nondet bindings for fast first-order TLC evaluation) ----
 
-  // 1. OpenRequest (qwen4_kv_pool.h:295-404, kv_page_pool.h:322-416, batch_session_open.h:233-250)
+  // 1. OpenRequest (qwen4_kv_pool.h:295-404, kv_page_pool.h:324-418, batch_session_open.h:233-250)
   action openReq(
     slot: int, branch: int, promptLen: int, baseTenant: int,
     cacheCtrl: str, exactMode: bool, specEnabled: bool,
@@ -1431,7 +1579,8 @@ module qsaKvSlab {
             engineUsesBf16: false, alphaOnlyRoute: alphaOnlyRoute, routeContaminated: false,
           }
           val w1 = noteWit(sTouched.wit, "ckptHit", hasHit)
-          val w2 = noteWit(w1, "ckptHitAfterFold", hasHit and sTouched.wit.contains("foldSave"))
+          val w2 = noteWit(noteWit(w1, "ckptHitAfterFold", hasHit and sTouched.wit.contains("foldSave")),
+                           "hitAfterColdMove", hasHit and sTouched.wit.contains("coldMove"))
           st' = bindSlotIfChanged({
             ...sTouched,
             nextReqId: reqId, admitSeq: nextAdmit,
@@ -1782,7 +1931,7 @@ module qsaKvSlab {
     }
   }
 
-  // 4. ForkSlot (qwen4_kv_pool.h:410-458, kv_page_pool.h:421-443,448-473, engine.hip:445-471)
+  // 4. ForkSlot (qwen4_kv_pool.h:410-458, kv_page_pool.h:423-445,450-475, engine.hip:445-471)
   action forkSlot(srcSlot: int, dstSlot: int, expandFail: bool): bool = all {
     ALLOW_FORK,
     st.forksDone < 1,
@@ -1844,10 +1993,10 @@ module qsaKvSlab {
           nondet sCopied = Set({
             ...sAlloc,
             pages: sAlloc.pages.set(freshPid, {
-              st: "Active", ref: 1, node: -1, partialLen: src.partialTokens, kv: oldTailDesc.kv,
+              st: "Active", ref: 1, node: -1, partialLen: src.partialTokens, exp: 0, kv: oldTailDesc.kv,
             }),
           }).oneOf()
-          nondet sRelOld = Set(releaseActivePage(sCopied, oldTailPid, true)).oneOf()
+          nondet sRelOld = Set(releaseActivePage(sCopied, oldTailPid, true, 0)).oneOf()
           val dstPageIds = src.pageIds.replaceAt(src.pageIds.length() - 1, freshPid)
           val dstEntry: SlotEntry = {
             ...src,
@@ -1883,10 +2032,10 @@ module qsaKvSlab {
     st.spillsDone < 2,
     coldLeafCount(st) > 0,
     not(injectThrow) or ALLOW_SPILL_FAIL,
-    st' = { ...evictOneColdLeaf(st, true, injectThrow), spillsDone: st.spillsDone + 1 },
+    st' = { ...evictOneColdLeaf(st, true, injectThrow, false), spillsDone: st.spillsDone + 1 },
   }
 
-  // 7. CompleteSpill (kv_page_pool.h:1002-1023, qwen4_kv_pool.h:1358-1364)
+  // 7. CompleteSpill (kv_page_pool.h:1004-1025, qwen4_kv_pool.h:1361-1367)
   action completeSpill(pid: int, injectFreeFail: bool): bool = all {
     st.spillingPages.contains(pid),
     not(st.leakedSpilling.contains(pid)),
@@ -1903,14 +2052,17 @@ module qsaKvSlab {
     }
   }
 
-  // 8. ShrinkTailSegment (qwen4_kv_pool.h:1268-1304, kv_page_pool_segments.h:48-92, kv_spill_policy.h:112-136)
-  action shrinkTail(allowSpillCold: bool, injectThrow: bool, injectFreeFail: bool): bool = all {
+  // 8. ShrinkTailSegment (qwen4_kv_pool.h:1268-1304, kv_page_pool_segments.h:96-163, kv_spill_policy.h:112-136). An idle shrink
+  // that cannot start changes nothing. Pressure and a manual call have the same rules.
+  action shrinkTail(idle: bool, allowSpillCold: bool, injectThrow: bool, injectFreeFail: bool): bool = all {
     ALLOW_SHRINK,
-    st.shrinksDone < 2,
+    st.shrinksDone < MAX_SHRINKS,
     canShrinkTailSegment(st),
-    not(allowSpillCold) or ALLOW_SPILL,
+    not(allowSpillCold) or (ALLOW_SPILL and not(idle)),
     not(injectThrow) or (ALLOW_SPILL_FAIL and allowSpillCold),
-    {
+    if (idle and not(canIdleShrink(st))) {
+      st' = st
+    } else {
       val tailId = st.allocSegs - 1
       val segBegin = tailId * PAGES_PER_SEG
       val segEnd = segBegin + PAGES_PER_SEG
@@ -1918,21 +2070,62 @@ module qsaKvSlab {
       val spillThrew = injectThrow and allowSpillCold and hasTailCold
       val skipCopyRebind = spillThrew and not(FIX_SPILL_THROW_ROLLBACK)
       nondet sRet = Set({ ...st, retiringSeg: tailId }).oneOf()
-      nondet sCold = Set(range(segBegin, segEnd).foldl(sRet, (cur, pid) =>
-        if (cur.pages.get(pid).st != "ColdCached") cur
-        else {
-          val nid = cur.pages.get(pid).node
-          if (nid >= 0) evictColdSubtree(cur, nid, tailId, allowSpillCold, injectThrow) else cur
-        }
-      )).oneOf()
-      nondet sReloc = Set(range(segBegin, segEnd).foldl(sCold, (cur, pid) =>
+      nondet sCold = Set(range(segBegin, segEnd).foldl(sRet, (cur, pid) => {
+        val p = cur.pages.get(pid)
+        if (p.st == "ColdCached" and (allowSpillCold or p.exp > 0))
+          evictColdSubtree(cur, p.node, tailId, allowSpillCold, injectThrow)
+        else cur
+      })).oneOf()
+      nondet sRoom = Set(makeShrinkRoom(sCold, tailId, idle)).oneOf()
+      nondet sActive = Set(range(segBegin, segEnd).foldl(sRoom, (cur, pid) =>
         if (cur.pages.get(pid).st != "Active") cur
         else relocateActivePage(cur, pid, skipCopyRebind)
       )).oneOf()
+      nondet sReloc = Set(range(segBegin, segEnd).foldl(sActive, (cur, pid) =>
+        if (cur.pages.get(pid).st != "ColdCached") cur
+        else if (allocatableFreePages(cur) == 0) evictColdSubtree(cur, cur.pages.get(pid).node, tailId, false, false)
+        else relocateColdPage(cur, pid)
+      )).oneOf()
+      // What the shrink gave up, read from the state before it. The capacity is what the other segments can hold.
+      val usable = coldNodes(st).filter(k => st.pages.get(st.nodes.get(k).pageId).exp == 0)
+      val lost = usable.filter(k => not(sReloc.nodes.get(k).alive))
+      val capacity = segBegin - (countByState(st, "Spilling") - segCountByState(st, tailId, "Spilling"))
+      val deficit = maxInt(0, countByState(st, "Active") + usable.size() - capacity)
+      val wrongPages = lost.exists(k => usable.exclude(lost).exists(o => evictRank(st, o, true) < evictRank(st, k, true)))
       // A throw leaves the shrink before its end, so a later step frees the segment.
       nondet sFin = Set(if (spillThrew) sReloc else finalizeOrFail(sReloc, injectFreeFail)).oneOf()
-      st' = { ...sFin, shrinksDone: sFin.shrinksDone + 1 }
+      st' = { ...sFin, shrinksDone: sFin.shrinksDone + 1,
+              badIdleShrink: sFin.badIdleShrink or (idle and lost != Set()),
+              badShrinkDeficit: sFin.badShrinkDeficit or
+                                (not(idle) and not(allowSpillCold) and (lost.size() != deficit or wrongPages)),
+              wit: noteWit(noteWit(sFin.wit, "idleMove", idle and not(st.wit.contains("coldMove")) and sFin.wit.contains("coldMove")),
+                           "deficitAndMove", deficit > 0 and segBegin.to(segEnd - 1).exists(pid =>
+                             st.pages.get(pid).st == "ColdCached" and sFin.nodes.get(st.pages.get(pid).node).alive)) }
     }
+  }
+
+  // 8a. MaybeContractSegments marks the cold pages that an idle shrink can evict (qwen4_kv_pool.h:1313-1316). A page expires
+  // when no stored checkpoint is at or after it, or by its age. Pages of one release have one age, and an earlier release is
+  // older, so the age limit takes the pages up to some use.
+  action expireStranded: bool = all {
+    ALLOW_EXPIRE,
+    st.retiringSeg < 0,
+    strandedNodes(st) != Set(),
+    {
+      nondet sMarked = Set(markStranded(st)).oneOf()
+      val missed = coldNodes(sMarked).exclude(nodesBeforeCkpt(sMarked)).exists(k =>
+        sMarked.pages.get(sMarked.nodes.get(k).pageId).exp != 1)
+      st' = { ...sMarked, badStrandedScan: sMarked.badStrandedScan or missed,
+              wit: noteWit(sMarked.wit, "strandsAgedPage", strandedNodes(st).exists(k => st.pages.get(st.nodes.get(k).pageId).exp == 2)) }
+    },
+  }
+  action expireAged(upTo: int): bool = all {
+    ALLOW_EXPIRE,
+    st.retiringSeg < 0,
+    st' = { ...st, pages: st.pages.keys().mapBy(pid => {
+      val p = st.pages.get(pid)
+      if (p.st == "ColdCached" and p.exp == 0 and st.nodes.get(p.node).use <= upTo) { ...p, exp: 2 } else p
+    }) },
   }
 
   // 8b. The next maintenance tick, open or grow frees a retired segment that an exception left behind
@@ -2051,6 +2244,7 @@ module qsaKvSlab {
     else if (CONFIG == "f3-grow-preempt") Set(64, 128)
     else if (CONFIG == "f6-think-alpha") Set(62)
     else if (CONFIG == "ckpt-cost") Set(64, 128, 192)
+    else if (CONFIG == "contract") Set(64, 128, 136)
     else Set(62, 64, 70, 74, 128)
 
   pure val BRANCHES: Set[int] =
@@ -2105,7 +2299,8 @@ module qsaKvSlab {
         nondet exactMode = (if (ALLOW_EXACT) Set(false, true) else Set(false)).oneOf()
         nondet specEnabled = (if (CONFIG == "ring" or CONFIG == "f2-reset-side" or CONFIG == "f6-think-alpha") Set(true)
                               else if (CONFIG == "f3-grow-preempt" or CONFIG == "faults" or CONFIG == "ckpt-pin"
-                                       or CONFIG == "ckpt-cost" or CONFIG == "sharing" or CONFIG == "lifo-three" or CONFIG == "pool") Set(false)
+                                       or CONFIG == "ckpt-cost" or CONFIG == "sharing" or CONFIG == "lifo-three" or CONFIG == "pool"
+                                       or CONFIG == "contract") Set(false)
                               else Set(false, true)).oneOf()
         nondet injectBindFail = (if (ALLOW_OPEN_FAIL and st.openFailsDone < 1) Set(false, true) else Set(false)).oneOf()
         nondet alphaOnlyRoute = (if (ALLOW_THINK_ALPHA) Set(true) else Set(false)).oneOf()
@@ -2179,7 +2374,7 @@ module qsaKvSlab {
       all {
         actSlots != Set(),
         nondet slot = actSlots.oneOf()
-        nondet keepInCache = (if (CONFIG == "ckpt-cost") Set(true) else Set(false, true)).oneOf()
+        nondet keepInCache = (if (CONFIG == "ckpt-cost" or (CONFIG == "contract" and not(TRACK_WITNESSES))) Set(true) else Set(false, true)).oneOf()
         releaseSlot(slot, keepInCache)
       }
     },
@@ -2216,12 +2411,29 @@ module qsaKvSlab {
     },
     all {
       ALLOW_SHRINK,
-      st.shrinksDone < 2,
+      st.shrinksDone < MAX_SHRINKS,
       canShrinkTailSegment(st),
-      nondet allowSpillCold = (if (ALLOW_SPILL) Set(false, true) else Set(false)).oneOf()
+      nondet idle = Set(false, true).oneOf()
+      nondet allowSpillCold = (if (ALLOW_SPILL and not(idle)) Set(false, true) else Set(false)).oneOf()
       nondet injectThrow = (if (ALLOW_SPILL_FAIL and allowSpillCold) Set(false, true) else Set(false)).oneOf()
       nondet injectFreeFail = freeFailChoice(st).oneOf()
-      shrinkTail(allowSpillCold, injectThrow, injectFreeFail)
+      shrinkTail(idle, allowSpillCold, injectThrow, injectFreeFail)
+    },
+    all {
+      ALLOW_EXPIRE,
+      st.retiringSeg < 0,
+      strandedNodes(st) != Set(),
+      expireStranded,
+    },
+    {
+      val uses = coldNodes(st).filter(k => st.pages.get(st.nodes.get(k).pageId).exp == 0).map(k => st.nodes.get(k).use)
+      all {
+        ALLOW_EXPIRE,
+        st.retiringSeg < 0,
+        uses != Set(),
+        nondet upTo = uses.oneOf()
+        expireAged(upTo)
+      }
     },
     all {
       ALLOW_ENGINE_RESET,
@@ -2370,13 +2582,14 @@ module qsaKvSlab {
       if (not(n.alive)) not(probSet.contains(nid)) and not(protSet.contains(nid))
       else {
         val p = st.pages.get(n.pageId)
-        val shouldBeLeaf = p.st == "ColdCached" and n.children == Set()
+        val shouldBeLeaf = p.st == "ColdCached" and n.children.length() == 0
         p.node == nid and
         (p.st == "Active" or p.st == "ColdCached") and
         (n.parent >= 0 implies (st.nodes.get(n.parent).alive and
-          st.nodes.get(n.parent).children.contains(nid) and
+          childSet(st.nodes.get(n.parent)).contains(nid) and
           (p.st == "Active" implies st.pages.get(st.nodes.get(n.parent).pageId).st == "Active"))) and
-        n.children.forall(ch => st.nodes.get(ch).alive and st.nodes.get(ch).parent == nid) and
+        childSet(n).size() == n.children.length() and
+        childSet(n).forall(ch => st.nodes.get(ch).alive and st.nodes.get(ch).parent == nid) and
         (shouldBeLeaf implies (if (n.proven) (n.tier == "Protected" and protSet.contains(nid))
                                else (n.tier == "Probation" and probSet.contains(nid)))) and
         (not(shouldBeLeaf) implies (n.tier == "None" and not(probSet.contains(nid)) and not(protSet.contains(nid)))) and
@@ -2481,6 +2694,36 @@ module qsaKvSlab {
   // The SSD tier writes a proven prefix early. Only a second request makes a prefix proven.
   val refusedForkChangesNothing = not(st.badForkUndo)
 
+  // The page that leaves the cache is the first one of the order in evictRank. A conversation has one use, so it leaves from
+  // its last page back before the pool takes a page of a later one. The lists agree with that order.
+  val leastRecentPageLeaves =
+    not(st.badEvictOrder) and
+    Set(st.probationLru, st.protectedLru).forall(leaves =>
+      1.to(leaves.length() - 1).forall(k => st.nodes.get(leaves.nth(k - 1)).use <= st.nodes.get(leaves.nth(k)).use)
+    ) and
+    coldNodes(st).forall(k => {
+      val up = st.nodes.get(k).parent
+      up < 0 or st.pages.get(st.nodes.get(up).pageId).st != "ColdCached" or st.nodes.get(up).use >= st.nodes.get(k).use
+    })
+
+  // An expired page is cold, and the pages after it are expired too. While a page is stranded, no request can resume at it or
+  // after it. A scan finds each stranded page, also one past its age limit.
+  val expiredPagesHaveNoUse =
+    not(st.badStrandedScan) and
+    PAGE_IDS.forall(pid => {
+      val p = st.pages.get(pid)
+      p.exp == 0 or (p.st == "ColdCached" and
+        childSet(st.nodes.get(p.node)).forall(ch => st.pages.get(st.nodes.get(ch).pageId).exp > 0) and
+        (p.exp == 1 implies not(nodesBeforeCkpt(st).contains(p.node))))
+    })
+
+  // An idle shrink evicts only expired pages. Each other cold page keeps its place in the tree.
+  val idleShrinkKeepsUsablePages = not(st.badIdleShrink)
+
+  // A shrink for memory pressure without a disk write evicts as many usable pages as the other segments cannot hold, and
+  // takes the least recently used ones.
+  val pressureShrinkTakesTheDeficit = not(st.badShrinkDeficit)
+
   // ---- Witnesses for conformance trace generation ----
   val wFoldSave = not(st.wit.contains("foldSave"))
   val wFoldRefusePle = not(st.wit.contains("foldRefusePle"))
@@ -2507,4 +2750,14 @@ module qsaKvSlab {
   val wPromotePd = not(st.wit.contains("promotePd"))
   val wPromoteAfterStop = not(st.wit.contains("promoteAfterStop"))
   val wWideSpanSettle = not(st.wit.contains("wideSpanSettle"))
+  val wColdMove = not(st.wit.contains("coldMove"))
+  val wIdleMove = not(st.wit.contains("idleMove"))
+  val wIdleDropsExpired = not(st.wit.contains("idleDropsExpired"))
+  val wDeficitAndMove = not(st.wit.contains("deficitAndMove"))
+  val wHitAfterColdMove = not(st.wit.contains("hitAfterColdMove"))
+  val wAgedPageHit = not(st.wit.contains("agedPageHit"))
+  val wStrandedLeavesFirst = not(st.wit.contains("strandedLeavesFirst"))
+  val wShrinkTakesProven = not(st.wit.contains("shrinkTakesProven"))
+  val wStrandsAgedPage = not(st.wit.contains("strandsAgedPage"))
+  val wEvictListInsert = not(st.wit.contains("evictListInsert"))
 }

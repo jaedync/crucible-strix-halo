@@ -46,6 +46,11 @@ impl MoeFit {
         super::stage_fit::batch_extra_bytes(qwen4, self.prefill, self.top_k, self.pack)
     }
 
+    /// The QSA block scores of a context above 256K.
+    pub fn score_growth_bytes(self, ctx: i64) -> u64 {
+        super::stage_fit::score_growth_bytes(self.prefill, ctx)
+    }
+
     // UploadDFlashWeights retains the 81 BF16 tensors until the device arena has a copy.
     pub fn inkling_upload_bytes(self, mtp: bool) -> u64 {
         if self.dflash {

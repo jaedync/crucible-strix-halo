@@ -203,6 +203,11 @@ target_link_libraries(inkling2_prefix_cache_test PRIVATE crucible_host Threads::
 target_compile_options(inkling2_prefix_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_prefix_cache_test COMMAND inkling2_prefix_cache_test)
 
+add_executable(inkling2_prefix_cache_idle_test tests/inkling2/test_inkling2_prefix_cache_idle.cc)
+target_link_libraries(inkling2_prefix_cache_idle_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_prefix_cache_idle_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_prefix_cache_idle_test COMMAND inkling2_prefix_cache_idle_test)
+
 add_executable(inkling2_graph_cache_test tests/inkling2/test_inkling2_graph_cache.cc)
 target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_compile_options(inkling2_graph_cache_test PRIVATE -O2 -UNDEBUG)
@@ -1414,6 +1419,11 @@ add_executable(kv_page_pool_test tests/kv_page_pool_test.cpp)
 target_compile_options(kv_page_pool_test PRIVATE -UNDEBUG)
 target_include_directories(kv_page_pool_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME kv_page_pool_test COMMAND kv_page_pool_test)
+
+add_executable(kv_eviction_property_test tests/kv_eviction_property_test.cpp)
+target_compile_options(kv_eviction_property_test PRIVATE -UNDEBUG)
+target_include_directories(kv_eviction_property_test PRIVATE "${CMAKE_SOURCE_DIR}")
+add_test(NAME kv_eviction_property_test COMMAND kv_eviction_property_test)
 
 add_executable(kv_transition_test tests/kv_transition_test.cpp)
 target_compile_options(kv_transition_test PRIVATE -UNDEBUG)

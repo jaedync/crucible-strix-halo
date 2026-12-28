@@ -1340,11 +1340,11 @@ fn dflash_and_no_ple_qsa_replay_match_both_phases_in_run_main() {
 fn qsa_replay_colocated_vision() {
     use super::super::uma_fit::{HostMemory, MemoryClass};
     let host = HostMemory {
-        mem_total_kb: Some(128 << 20), mem_available_kb: Some(54 << 20),
+        mem_total_kb: Some(128 << 20), mem_available_kb: Some(55 << 20),
         hard_cap_kb: None,
         kfd_gfx: vec![], class: MemoryClass::Full128G,
     };
-    let dir = qsa_checkpoint("colocated-54", "qwen4_moe", 20);
+    let dir = qsa_checkpoint("colocated-55", "qwen4_moe", 20);
     replay_qsa(&dir.0, &host, &["--streams=3", "--ctx=524288", "--vision", "--fit=off",
         "--admission-reserve-mib=20480"]).unwrap();
 }
@@ -1400,9 +1400,9 @@ fn qsa_pool_admits_colocated_vision_but_static_slots_exceed_budget() {
     // Exact mode uses the FP32 indexer pool and omits the EXL3 head screen.
     let narrow = std::env::var("CRUCIBLE_SPEC_SPAN").as_deref() == Ok("8");
     let (paged_need, static_need) = if std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") {
-        (if narrow { "needs 54.1 GiB" } else { "needs 54.2 GiB" }, "needs 75.4 GiB")
+        (if narrow { "needs 54.6 GiB" } else { "needs 54.7 GiB" }, "needs 75.9 GiB")
     } else {
-        (if narrow { "needs 53.9 GiB" } else { "needs 54.0 GiB" }, "needs 74.5 GiB")
+        (if narrow { "needs 54.4 GiB" } else { "needs 54.5 GiB" }, "needs 75.0 GiB")
     };
     for fit in ["off", "auto"] {
         let mut spy = serve(fit, 64);
