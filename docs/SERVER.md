@@ -221,6 +221,7 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | User `tool_result` blocks | One `tool` message each before user text (`tool_call_id = tool_use_id`; `is_error: true` prefixes `Error: `) |
 | Assistant `text`, `thinking`, `tool_use` blocks | `content`, `reasoning_content` (`redacted_thinking` ignored), and `tool_calls` |
 | `tools` (`name`, `description`, `input_schema`, `strict`) | Function tools (`parameters = input_schema`; server tools refused) |
+| `defer_loading` on a tool (`true`, `false`, or `null`) | The tool stays in the prompt and callable, with the same limits as other tools; other types return HTTP 400 |
 | `tool_choice` (`auto`, `none`, `any`, named `tool`) | `auto`, `none`, `required`, or named function |
 | `disable_parallel_tool_use: true` | `parallel_tool_calls: false` |
 | `thinking` (`disabled`, `enabled`, `adaptive`) | `enable_thinking` (`budget_tokens` maps to `max_thinking_tokens` when `enabled`) |
@@ -228,7 +229,8 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | `output_config.format` (`json_schema`) | `response_format` `json_schema` |
 | `enable_thinking`, `reasoning_effort`, `chat_template_kwargs` | Same as Chat Completions (including inside `extra_body`) |
 | `cache_control: {"type":"ephemeral"}` on blocks or tools | Up to 16 64-token-aligned breakpoints on `/v1/messages` (ignored by `count_tokens`) |
-| Generation fields, `metadata`, `service_tier`, `citations` | Validated or ignored; unknown fields (`container`, `context_management`) return HTTP 400 |
+| `context_management` (object or `null`) | Shape checked (`edits`: up to `16` objects with a nonempty `type`), zero edits applied; a malformed value returns HTTP 400 |
+| Generation fields, `metadata`, `service_tier`, `citations` | Validated or ignored; unsupported fields (`container`, `mcp_servers`, `frequency`, `diagnostics`) return HTTP 400 |
 
 ### Connection limits and safety
 

@@ -227,15 +227,106 @@ fn anthropic04_unstructured_engine_skips_grammar_checks_on_strict_tools() {
     );
 }
 
+/// The message of an Anthropic HTTP 400 reply.
+fn anthropic_refusal(trace: &Trace) -> String {
+    assert_eq!(trace.status, [400], "{:?}", trace.writes);
+    let reply = json(&trace.writes.concat());
+    let error = reply.get("error").expect("error");
+    assert_eq!(error.get("type").and_then(Value::as_str), Some("invalid_request_error"));
+    error.get("message").and_then(Value::as_str).expect("message").to_string()
+}
+
+/// The prompt of an accepted request: its IDs on /v1/messages, their count on count_tokens.
+fn anthropic_prompt(route: &str, body: &str) -> (Vec<i64>, Option<i64>) {
+    let trace = post(route, &json(body), true, &["</think>", "ok"]);
+    assert_eq!(trace.status, [200], "{route} {body}: {:?}", trace.writes);
+    let count = crate::pyval::as_int(json(&trace.writes.concat()).get("input_tokens"));
+    assert_eq!(count.is_some(), route == COUNT_TOKENS_PATH);
+    (trace.submissions.first().map(|s| s.0.clone()).unwrap_or_default(), count)
+}
+
+#[test]
+fn anthropic07_context_management_is_accepted_and_leaves_the_prompt_whole() {
+    let body = |extra: &str| {
+        format!(
+            r#"{{"model":"crucible","max_tokens":16,"messages":[{{"role":"user","content":"hello"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t","name":"read","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"old result"}}]}}]{extra}}}"#
+        )
+    };
+    for route in [MESSAGES_PATH, COUNT_TOKENS_PATH] {
+        let plain = anthropic_prompt(route, &body(""));
+        for value in [
+            "null",
+            "{}",
+            r#"{"edits":[]}"#,
+            r#"{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}"#,
+            r#"{"edits":[{"type":"clear_tool_uses_20250919","trigger":{"type":"input_tokens","value":1},"keep":{"type":"tool_uses","value":0}}]}"#,
+        ] {
+            assert_eq!(anthropic_prompt(route, &body(&format!(r#","context_management":{value}"#))), plain, "{value}");
+        }
+        let edits = vec![r#"{"type":"clear_tool_uses_20250919"}"#; 1000].join(",");
+        for value in [
+            r#""clear""#,
+            "[]",
+            r#"{"edits":{}}"#,
+            r#"{"edits":[1]}"#,
+            r#"{"edits":[{"type":2}]}"#,
+            &format!(r#"{{"edits":[{edits}]}}"#),
+        ] {
+            let bad = json(&body(&format!(r#","context_management":{value}"#)));
+            let message = anthropic_refusal(&post(route, &bad, true, &[]));
+            assert!(message.starts_with("context_management"), "{route}: {message}");
+        }
+    }
+}
+
+/// A client with its own tool search declares its search tool and a deferred tool.
+#[test]
+fn anthropic08_deferred_tools_are_accepted() {
+    const SEARCH: &str =
+        r#"{"name":"ToolSearch","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}}"#;
+    let first = |flag: &str| {
+        format!(
+            r#"{{"model":"crucible","max_tokens":16,"messages":[{{"role":"user","content":"ping"}}],"tools":[{SEARCH},{{"name":"ping","input_schema":{{"type":"object","properties":{{}}}}{flag}}}]}}"#
+        )
+    };
+    for route in [MESSAGES_PATH, COUNT_TOKENS_PATH] {
+        let plain = anthropic_prompt(route, &first(""));
+        for flag in ["true", "false", "null"] {
+            assert_eq!(anthropic_prompt(route, &first(&format!(r#","defer_loading":{flag}"#))), plain, "{flag}");
+        }
+        for flag in [r#""yes""#, "123", "{}"] {
+            let bad = json(&first(&format!(r#","defer_loading":{flag}"#)));
+            assert_eq!(
+                anthropic_refusal(&post(route, &bad, true, &[])),
+                "tools[1].defer_loading must be true or false.",
+                "{route} {flag}"
+            );
+        }
+    }
+
+    // A deferred strict tool has the same schema limits as any other strict tool.
+    let strict = |flag: &str| {
+        json(&format!(
+            r#"{{"model":"crucible","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"name":"edit","strict":true,"input_schema":{{"type":"object","patternProperties":{{"^x":{{"type":"string"}}}}}}{flag}}}]}}"#
+        ))
+    };
+    let plain = anthropic_refusal(&run(MESSAGES_PATH, &strict(""), true, &[], "structured", 0));
+    let deferred = run(MESSAGES_PATH, &strict(r#","defer_loading":true"#), true, &[], "structured", 0);
+    assert_eq!(anthropic_refusal(&deferred), plain);
+}
+
 #[test]
 fn anthropic06_count_tokens_aligns_validation_with_messages() {
     let base = r#""model":"crucible","messages":[{"role":"user","content":"hello"}]"#;
 
-    // 1. container and context_management are refused just like /v1/messages.
-    for field in ["container", "context_management"] {
-        let body = json(&format!(r#"{{{base},"{field}":{{}}}}"#));
-        let trace = post(COUNT_TOKENS_PATH, &body, true, &[]);
-        assert_eq!(trace.status, [400], "count_tokens must refuse {field}");
+    // 1. Both routes refuse the hosted features that Crucible does not have, by name.
+    for route in [MESSAGES_PATH, COUNT_TOKENS_PATH] {
+        for field in ["container", "mcp_servers", "frequency", "diagnostics"] {
+            for value in ["{}", "null"] {
+                let trace = post(route, &json(&format!(r#"{{{base},"max_tokens":16,"{field}":{value}}}"#)), true, &[]);
+                assert!(anthropic_refusal(&trace).starts_with(&format!("{field} is not supported by ")), "{route}");
+            }
+        }
     }
 
     // 2. thinking.budget_tokens type and [1, 262144] bounds are validated.
