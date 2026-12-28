@@ -201,11 +201,10 @@ inline std::string BatchCacheFields(const BatchEvent& event) {
   if (BatchCacheWord(event.cache_miss)) out += ",\"miss_reason\":\"" + std::string(event.cache_miss) + "\"";
   if (BatchCacheWord(event.closest_outcome)) {
     out += ",\"closest_shared_tokens\":" + std::to_string(event.closest_tokens);
-    if (std::isfinite(event.closest_age_s)) {  // JSON has no word for inf or nan: the server would refuse the whole line
-      char age[32];
-      std::snprintf(age, sizeof age, "%.3f", event.closest_age_s);
-      out += ",\"closest_age_s\":" + std::string(age);
-    }
+    // JSON has no word for inf or nan, and a cut number can end in a dot: the server would refuse the whole line.
+    char age[32];
+    const int length = std::isfinite(event.closest_age_s) ? std::snprintf(age, sizeof age, "%.3f", event.closest_age_s) : 0;
+    if (length > 0 && size_t(length) < sizeof age) out += ",\"closest_age_s\":" + std::string(age);
     out += ",\"closest_outcome\":\"" + std::string(event.closest_outcome) + "\"";
   }
   if (event.counters_reported) out += BatchTierFields(event.counters);

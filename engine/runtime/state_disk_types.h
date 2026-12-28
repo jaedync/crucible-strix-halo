@@ -16,6 +16,7 @@
 #include "../switches.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -425,9 +426,11 @@ constexpr uint64_t StateBytesAdd(uint64_t a, uint64_t b) { return b > UINT64_MAX
 inline std::string StateIoReason(int error) {
   return error == ENOSPC || error == EDQUOT ? "full" : "io errno=" + std::to_string(error);
 }
+constexpr int kStateErrnoMax = 4095;  // the largest errno of a Linux system call (MAX_ERRNO)
 // The reason word of the exception that a catch block handles now. An exception that leaves a thread ends the process, so
-// the threads of the tier turn each one into a refused write or a failed read.
-inline std::string StateFaultReason() {
+// the threads of the tier turn each one into a refused write or a failed read. Each word fits in the string object (15
+// characters), so it needs no heap memory: a second std::bad_alloc in the catch block would leave the thread.
+inline std::string StateFaultReason() noexcept {
   try {
     throw;
   } catch (const std::bad_alloc&) {
@@ -436,14 +439,18 @@ inline std::string StateFaultReason() {
     return "lost";
   } catch (const std::system_error& error) {
     const auto& category = error.code().category();
-    const bool is_errno = category == std::generic_category() || category == std::system_category();
-    return is_errno ? StateIoReason(error.code().value()) : "fault";
+    const int value = error.code().value();
+    const bool is_errno = (category == std::generic_category() || category == std::system_category()) && value > 0 &&
+                          value <= kStateErrnoMax;
+    return is_errno ? StateIoReason(value) : "fault";
   } catch (...) {
     return "fault";
   }
 }
-// Starts one more thread. False when the system has no room for it (EAGAIN, no memory).
-inline bool StateStartThread(std::vector<std::thread>& pool, const std::function<void()>& run) {
+// Starts one more thread. False when the system has no room for it (EAGAIN, no memory). A template: a std::function of
+// `run` would take its memory in the caller, before the try.
+template<class Run>
+bool StateStartThread(std::vector<std::thread>& pool, const Run& run) {
   try {
     pool.emplace_back(run);
     return true;

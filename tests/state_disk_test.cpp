@@ -9,11 +9,44 @@
 #include <regex>
 #include <set>
 #include <vector>
+#include <atomic>
+#include <new>
+#include <utility>
+
+// A process with no memory left: while allocations_left is not negative, that many allocations succeed and each later one
+// fails, until the test sets it back. A thread with allocations_spared set (the test's own) never sees a failure.
+std::atomic<long> allocations_left = -1, allocations_failed = 0;
+thread_local bool allocations_spared = false;
+struct SpareAllocations {
+  const bool before = std::exchange(allocations_spared, true);
+  ~SpareAllocations() { allocations_spared = before; }
+};
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (!allocations_spared) {
+    long left = allocations_left;
+    while (left > 0 && !allocations_left.compare_exchange_weak(left, left - 1)) continue;
+    if (left == 0) { ++allocations_failed; return nullptr; }
+  }
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (void* p = ::operator new(bytes, std::nothrow)) return p;
+  throw std::bad_alloc();
+}
+void* operator new[](size_t bytes) { return ::operator new(bytes); }
+void* operator new[](size_t bytes, const std::nothrow_t&) noexcept { return ::operator new(bytes, std::nothrow); }
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete[](void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 std::mutex pinned_mutex;
 std::map<uintptr_t, size_t> pinned;
 // Page-aligned, as hipHostMalloc gives: so the payload chunks can take direct I/O in place, as on the test machine.
 template<class T> int hipHostMalloc(T** out, size_t n) {
+  const SpareAllocations spare;  // the table is this mock's own
   std::lock_guard lock(pinned_mutex);
   *out = static_cast<T*>(std::aligned_alloc(4096, (n + 4095) / 4096 * 4096));
   pinned[uintptr_t(*out)] = n;
@@ -2400,6 +2433,43 @@ void ParallelContainsFaults() {
     }
 }
 
+// Review of the H-3 fix: with no memory for more threads (each allocation from the nth on fails), StateParallel does the
+// work on the threads that it has. The copy of its worker for a thread took memory outside of the guarded start.
+void ParallelNeedsNoMemory() {
+  constexpr size_t kCount = 64;
+  std::atomic<size_t> done = 0;
+  const std::function<std::string(size_t, StateBounce&)> work = [&](size_t, StateBounce&) -> std::string {
+    ++done;
+    return "";
+  };
+  for (long after = 0;; ++after) {
+    done = 0, allocations_failed = 0, allocations_left = after;
+    const std::string error = StateParallel(kCount, 4, work);
+    allocations_left = -1;
+    assert(error.empty() && done == kCount);
+    if (!allocations_failed) break;
+  }
+}
+
+// The reason word of an exception takes no heap memory, whatever number its error code holds: a catch block of a thread asks
+// for it when there is none.
+void FaultReasonNeedsNoMemory() {
+  const std::vector<std::pair<int, std::string>> codes = {
+      {EIO, "io errno=5"}, {ENOSPC, "full"}, {4095, "io errno=4095"}, {0, "fault"}, {-5, "fault"}, {INT_MAX, "fault"},
+      {INT_MIN, "fault"}};
+  for (const auto& [code, reason] : codes) {
+    std::string got;
+    try {
+      throw std::system_error(code, std::generic_category());
+    } catch (...) {
+      allocations_failed = 0, allocations_left = 0;
+      got = StateFaultReason();
+      allocations_left = -1;
+    }
+    assert(got == reason && !allocations_failed);
+  }
+}
+
 // The names in the state folder besides the lock.
 std::set<std::string> TierNames(const fs::path& dir) {
   std::set<std::string> names;
@@ -2479,6 +2549,79 @@ void ReaderContainsFaults() {
       assert(StageWait(disk, *meta).state == StageState::Ready);
       Equal(*disk.Ready(Tokens(11), Policy(), false, Any).snapshot, *state);
     }
+}
+
+// A turn takes the ready read of `state`, so the next Stage reads the files again.
+void Restore(Disk& disk, const TestSnapshot& state) {
+  const auto ready = disk.Ready(state.hist, Policy(), false, Any);
+  assert(ready.snapshot);
+  Equal(*ready.snapshot, state);
+  disk.Consume(ready);
+  assert(disk.StagedBytes() == 0);
+}
+
+// Review of the H-3 fix: from its nth allocation on, a write has no memory, up to its log line. For each n the write ends as
+// one refusal or one written state, the writer goes on, and the state can be written and read after it. The text
+// "result=refused reason=..." took heap memory in the catch block, and that second exception ended the process.
+void WriterOutlivesNoMemory() {
+  const SpareAllocations spare;
+  Logs logs;
+  Disk disk(Options("5", logs, "writer-memory"));
+  size_t refused = 0;
+  for (long after = 0;; ++after) {
+    auto hist = Tokens(10);
+    hist[0] = int(after);
+    const auto state = Make(hist, 4096, 1);
+    const auto before = disk.Stats();
+    allocations_failed = 0, allocations_left = after;
+    Spill(disk, state);
+    const bool drained = disk.Drain(kDrainS);
+    allocations_left = -1;
+    const auto stats = disk.Stats();
+    assert(drained && disk.QueuedBytes() == 0);
+    assert(stats.written + stats.refused == before.written + before.refused + 1);
+    refused += stats.refused - before.refused;
+    if (!disk.Present(hist, Policy(), false)) Spill(disk, state);
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(hist, Policy(), false, Any);
+    assert(meta && StageWait(disk, *meta).state == StageState::Ready);
+    Restore(disk, *state);
+    if (!allocations_failed) break;
+  }
+  assert(refused > 0);
+}
+
+// The same for a read: for each n it ends as one read or one failure with the reason "memory", and the state stays. The
+// "day_read" text of a good read took heap memory before the staged entry had its snapshot, so one read counted as both.
+void ReaderOutlivesNoMemory() {
+  const SpareAllocations spare;
+  // The chunk pool keeps idle chunks, as in the engine, and its list has its room before. SnapshotChunkPool::Give takes heap
+  // memory for its lists in the destructor of a chunk, where an exception ends the process (engine/runtime/snapshot_bytes.h,
+  // a separate finding).
+  SnapshotChunkPool::Instance().SetPinnedLimit(8 * kChunk);
+  { const SnapshotBytes warm(8 * kChunk); }
+  Logs logs;
+  Disk disk(Options("6", logs, "reader-memory"));
+  const auto state = Make(Tokens(10), 128 << 10, 1);
+  Spill(disk, state);
+  assert(disk.Drain(kDrainS));
+  const auto meta = disk.Best(Tokens(11), Policy(), false, Any).value();
+  size_t failed = 0;
+  for (long after = 0;; ++after) {
+    const auto before = disk.Stats();
+    allocations_failed = 0, allocations_left = after;
+    const auto status = StageWait(disk, meta);
+    allocations_left = -1;
+    const auto stats = disk.Stats();
+    const bool ready = status.state == StageState::Ready;
+    assert(stats.reads == before.reads + ready && stats.failed == before.failed + !ready);
+    assert(disk.Entries() == 1 && (ready || (status.reason == "memory" && disk.StagedBytes() == 0)));
+    if (ready) Restore(disk, *state);
+    failed += !ready;
+    if (ready && !allocations_failed) break;
+  }
+  SnapshotChunkPool::Instance().SetPinnedLimit(0);
+  assert(failed > 0);
 }
 
 // Ends the process when an open waits for the other end of a pipe (the fault of security review M-1), so that the test
@@ -2655,6 +2798,10 @@ int main(int argc, char** argv) {
     else if (name == "ScopedChmodRestoresOnAbort") ScopedChmodRestoresOnAbort();
     else if (name == "ThreadLaunchFails") ThreadLaunchFails();
     else if (name == "ParallelContainsFaults") ParallelContainsFaults();
+    else if (name == "ParallelNeedsNoMemory") ParallelNeedsNoMemory();
+    else if (name == "FaultReasonNeedsNoMemory") FaultReasonNeedsNoMemory();
+    else if (name == "WriterOutlivesNoMemory") WriterOutlivesNoMemory();
+    else if (name == "ReaderOutlivesNoMemory") ReaderOutlivesNoMemory();
     else if (name == "WriterContainsFaults") WriterContainsFaults();
     else if (name == "ReaderContainsFaults") ReaderContainsFaults();
     else if (name == "ThreadsContainLogFaults") ThreadsContainLogFaults();
@@ -2673,6 +2820,10 @@ int main(int argc, char** argv) {
   ScopedChmodRestoresOnAbort();
   ThreadLaunchFails();
   ParallelContainsFaults();
+  ParallelNeedsNoMemory();
+  FaultReasonNeedsNoMemory();
+  WriterOutlivesNoMemory();
+  ReaderOutlivesNoMemory();
   WriterContainsFaults();
   ReaderContainsFaults();
   ThreadsContainLogFaults();

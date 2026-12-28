@@ -393,7 +393,7 @@ class BatchPrefixCacheT {
   const crucible::pd::Options pd_;
   const crucible::pd::Reserve pd_reserve_;
   // The zeroed pair and its owners. They free it also when the constructor throws, and after the tiers below end.
-  struct FreeDevice { void operator()(float* buffer) const { HIP_OK_CLEANUP(hipFree(buffer)); } };
+  struct FreeDevice { void operator()(float* buffer) const noexcept { HIP_OK_CLEANUP(hipFree(buffer)); } };
   const std::unique_ptr<float, FreeDevice> stk_memory_, carry_memory_;
   float* const stk_;
   float* const carry_;

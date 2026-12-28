@@ -417,7 +417,11 @@ class BatchDiskTier {
     while (size < bytes.size()) {
       const ssize_t n = ::read(file.Get(), bytes.data() + size, bytes.size() - size);
       if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) break;
+      if (n < 0) {  // the part up to the error is not the list
+        std::fprintf(stderr, "state_disk ledger_load result=refused reason=read errno=%d\n", errno);
+        return 0;
+      }
+      if (n == 0) break;
       size += size_t(n);
     }
     bytes.resize(size);

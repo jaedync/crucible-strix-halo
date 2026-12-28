@@ -65,6 +65,20 @@ extern "C" int fsync(int fd) {
   }
   return int(syscall(SYS_fsync, fd));
 }
+// A disk that fails in the middle of the lost ledger: while this is not negative, the first read of a lost.ledger is
+// interrupted (EINTR), the next ones give that many bytes, and then each one fails with EIO.
+std::atomic<int64_t> ledger_read_bytes{-1};
+std::atomic<bool> ledger_read_interrupts{false};
+extern "C" ssize_t read(int fd, void* data, size_t bytes) {
+  if (ledger_read_bytes >= 0 && FdPath(fd).ends_with("/lost.ledger")) {
+    if (ledger_read_interrupts.exchange(false)) { errno = EINTR; return -1; }
+    if (ledger_read_bytes == 0) { errno = EIO; return -1; }
+    const ssize_t n = ssize_t(syscall(SYS_read, fd, data, std::min(bytes, size_t(ledger_read_bytes))));
+    if (n > 0) ledger_read_bytes -= n;
+    return n;
+  }
+  return ssize_t(syscall(SYS_read, fd, data, bytes));
+}
 // A folder swap after the check (review stop-fit L3): the check of a folder at mode 0750 ends with the fchmod of its fd
 // (state_private_dir.h Readable). When the fd is the folder `swap_after_mode`, the folder moves to `<name>.checked` and
 // a new empty folder takes its path, as another process of this user could do between the check and the write.
@@ -463,6 +477,32 @@ void LedgerKinds() {
   assert(fs::file_size(target) == 4 && fs::is_regular_file(fs::symlink_status(file)));
   ::alarm(0);
 }
+// An I/O error in the middle of the list: no record of it is taken. Before, the part up to the error gave its records, as
+// if the list ended there.
+void LedgerReadFails() {
+  const auto options = Options("states-read-fault");
+  const fs::path file = fs::weakly_canonical(options.root).string() + ".ledger/" + options.directory + "/lost.ledger";
+  const auto open = [&](int conversation) {
+    Tier tier(options, false);
+    Cache cache(kTwo, {}, 1, 1000, false);
+    Wire(cache, tier);
+    const size_t records = cache.LostRecords();
+    if (conversation) {
+      assert(Save(cache, Conversation(conversation)));
+      tier.NoteStop(cache);
+      assert(tier.SaveLedger(cache));
+    }
+    return records;
+  };
+  assert(open(1) == 0 && open(2) == 1 && open(0) == 2);
+  const auto size = int64_t(fs::file_size(file));
+  for (const auto& [bytes, records] : {std::pair{size - 1, size_t(0)}, {int64_t(0), size_t(0)}, {size + 1, size_t(2)}}) {
+    ledger_read_interrupts = true, ledger_read_bytes = bytes;
+    const size_t got = open(0);
+    ledger_read_bytes = -1;
+    assert(got == records && !ledger_read_interrupts);
+  }
+}
 // The stop flush wrote the state; the next start has another state epoch, so the state is not readable: `switch`.
 // With the same epoch the state is on disk (best tier disk, no loss).
 void Switch() {
@@ -580,6 +620,7 @@ int main() {
   LedgerWriteFails();
   LedgerSwap();
   LedgerKinds();
+  LedgerReadFails();
   Lineage();
   Bounds();
   Stage();

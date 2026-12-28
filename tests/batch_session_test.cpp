@@ -298,8 +298,9 @@ int main() {
     assert(fields.find(",\"cache_slot_lookups\":0,\"cache_slot_hits\":0,\"cache_slot_tokens\":0") !=
            std::string::npos);
     // Security review M-3: JSON has no infinity and no NaN. The line leaves such an age out and keeps the other members.
+    // So it does with an age whose text does not fit: a cut one ("199999999999999982866301714432.") is not a number.
     for (const double age : {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
-                             std::numeric_limits<double>::quiet_NaN()}) {
+                             std::numeric_limits<double>::quiet_NaN(), 2e29, 1e28, std::numeric_limits<double>::max()}) {
       auto odd = event;
       odd.closest_age_s = age;
       const auto text = crucible::BatchCacheFields(odd);
@@ -307,6 +308,10 @@ int main() {
              text.find("nan") == std::string::npos);
       assert(text.find(",\"closest_shared_tokens\":32768,\"closest_outcome\":\"reply_differs\"") != std::string::npos);
     }
+    auto longest = event;
+    longest.closest_age_s = 1e26;  // 31 characters, the longest text that fits
+    assert(crucible::BatchCacheFields(longest).find(",\"closest_age_s\":100000000000000004764729344.000,\"") !=
+           std::string::npos);
     // A word outside the fixed set never reaches the line (it could carry request text).
     event.cache_miss = "the prompt was too long";
     assert(crucible::BatchCacheFields(event).find("miss_reason") == std::string::npos);

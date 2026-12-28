@@ -36,26 +36,26 @@ void StateDisk<Snapshot>::WriterLoop() {
 }
 
 // Write, with every exception as a refusal of this job alone: "lost" when the slot rows changed, "memory", an I/O error, or
-// "fault". The writer goes on with the next job.
+// "fault". The writer goes on with the next job. The refusal takes no heap memory; FinishWrite makes its text for the log.
 template<class Snapshot>
-std::string StateDisk<Snapshot>::RunWrite(const Job& job) {
+typename StateDisk<Snapshot>::WriteEnd StateDisk<Snapshot>::RunWrite(const Job& job) noexcept {
   try {
     if (options_.before_write) options_.before_write();
     if (options_.write_delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(options_.write_delay_ms));
-    return Write(job);
+    return {Write(job), {}};
   } catch (...) {
-    return "result=refused reason=" + StateFaultReason();
+    return {{}, StateFaultReason()};
   }
 }
 
 // The job leaves the counts of the queue first: a log line that fails does not keep its bytes there.
 template<class Snapshot>
-void StateDisk<Snapshot>::FinishWrite(Job& job, const std::string& result) {
+void StateDisk<Snapshot>::FinishWrite(Job& job, const WriteEnd& end) noexcept {
   Contain([&] { Unlink(); });  // the blocks that a refused write unpinned
   // the snapshot memory leaves before the queue count falls, so a save never counts a state as free while
   // the writer still pins it. `writing_` stays true until the end, so Drain still waits.
   job.keep.reset();
-  const bool written = result.starts_with("ms=");
+  const bool written = end.result.starts_with("ms=");
   uint64_t day_written, total_written;
   {
     std::lock_guard lock(mutex_);
@@ -70,7 +70,8 @@ void StateDisk<Snapshot>::FinishWrite(Job& job, const std::string& result) {
   }
   Contain([&] {
     Log("state_disk spill tokens=" + std::to_string(job.meta.key.size()) + " bytes=" + std::to_string(job.meta.payload) +
-        " " + result + " day_written=" + std::to_string(day_written) + " total_written=" + std::to_string(total_written) +
+        " " + (end.fault.empty() ? end.result : "result=refused reason=" + end.fault) +
+        " day_written=" + std::to_string(day_written) + " total_written=" + std::to_string(total_written) +
         (job.lazy ? " lazy=" + std::to_string(job.lazy) : std::string()));
   });
 }
@@ -451,24 +452,27 @@ void StateDisk<Snapshot>::RunRead(const std::string& name) {
   std::snprintf(text, sizeof text, "state_disk read tokens=%zu bytes=%llu files=%zu ms=%.1f result=%s%s%s",
                 meta.key.size(), static_cast<unsigned long long>(meta.payload), files, (StateNow() - start) * 1e3,
                 snapshot ? "ok" : "failed", snapshot ? "" : " reason=", snapshot ? "" : reason.c_str());
-  const std::string more = FinishRead(name, meta, std::move(snapshot), reason, bad);
+  const auto more = FinishRead(name, meta, std::move(snapshot), reason, bad);
   Unlink();
-  Contain([&] { Log(text + more); });
+  Contain([&] { Log(std::string(text) + more.data()); });
 }
 
-// Puts the end of a read in the index, the counts and the staged entry. Returns the last words of its log line.
+// Puts the end of a read in the index, the counts and the staged entry. Returns the last words of its log line, in no heap
+// memory: a good read that counts already must not fail here.
 template<class Snapshot>
-std::string StateDisk<Snapshot>::FinishRead(const std::string& name, const StateMeta& meta,
-                                            std::shared_ptr<Snapshot> snapshot, const std::string& reason,
-                                            const std::string& bad) {
-  std::string more;
+std::array<char, 64> StateDisk<Snapshot>::FinishRead(const std::string& name, const StateMeta& meta,
+                                                     std::shared_ptr<Snapshot> snapshot, const std::string& reason,
+                                                     const std::string& bad) {
+  std::array<char, 64> more{};
   std::lock_guard lock(mutex_);
   ++(snapshot ? stats_.reads : stats_.failed);
   RollDay();
   if (snapshot) {
     stats_.read_bytes += meta.payload, day_read_ += meta.payload;
-    more = " day_read=" + std::to_string(day_read_);
-    if (lazy_names_.contains(name)) ++stats_.lazy_read, more += " lazy=1";
+    const bool lazy = lazy_names_.contains(name);
+    if (lazy) ++stats_.lazy_read;
+    std::snprintf(more.data(), more.size(), " day_read=%llu%s", static_cast<unsigned long long>(day_read_),
+                  lazy ? " lazy=1" : "");
   }
   const auto found = staged_.find(name);
   if (found != staged_.end() && found->second.pinned) {

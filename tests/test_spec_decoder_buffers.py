@@ -2,6 +2,8 @@
 constructor throws. Its header compiles only with the HIP compiler (sampling_shortlist.h launches a kernel), so this test
 takes the allocation loop and the members from the source and runs them with a counted device memory. The CPU test of
 the other owner, BatchPrefixCacheT, is tests/batch_prefix_cache_test.cpp."""
+import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -77,8 +79,9 @@ class SpecDecoderBuffersTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "test.cpp"
             source.write_text(HARNESS.replace("@LOOP@", loop).replace("@MEMBERS@", members), encoding="utf-8")
-            built = subprocess.run(["g++", "-std=c++20", "-O1", "-g", "-fsanitize=address,undefined", str(source), "-o",
-                                    str(Path(folder) / "test")], capture_output=True, text=True, check=False)
+            built = subprocess.run([*shlex.split(os.environ.get("CXX", "g++")), "-std=c++20", "-O1", "-g",
+                                    "-fsanitize=address,undefined", str(source), "-o", str(Path(folder) / "test")],
+                                   capture_output=True, text=True, check=False)
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(Path(folder) / "test")], capture_output=True, text=True, check=False)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)

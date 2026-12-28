@@ -543,7 +543,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   const int pend_cap_ = crucible::SpecSpanOn() ? crucible::kSpecSpanPendRows : kMaxRows;
   const int stk_rows_ = pend_cap_ + 1;
   // The owners of the pair buffers of stk_ and carry_: they free them also when the constructor throws.
-  struct FreeDevice { void operator()(float* buffer) const { HIP_OK_CLEANUP(hipFree(buffer)); } };
+  struct FreeDevice { void operator()(float* buffer) const noexcept { HIP_OK_CLEANUP(hipFree(buffer)); } };
   std::array<std::unique_ptr<float, FreeDevice>, kMaxStreams> stk_memory_, carry_memory_;
   std::array<float*, kMaxStreams> stk_{}, carry_{};
   // For each slot: the MTP history that its MTP cache and carry hold, and a closed request's pending pairs.

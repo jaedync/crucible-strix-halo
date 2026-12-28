@@ -820,8 +820,10 @@ class StateDisk {
 
   // state_disk_io.h: writer loop, block/state I/O, thermal check, reader loop, and verified reads.
   void WriterLoop();
-  std::string RunWrite(const Job& job);
-  void FinishWrite(Job& job, const std::string& result);
+  // How a write ended: the result words of Write, or the reason word of the exception that stopped it (`fault`).
+  struct WriteEnd { std::string result, fault; };
+  WriteEnd RunWrite(const Job& job) noexcept;
+  void FinishWrite(Job& job, const WriteEnd& end) noexcept;
   // The names of a write's new block files. They leave with this object unless Keep gave them to the index, so a write
   // that ends early, also with an exception, leaves no file that no state lists.
   class NewFiles {
@@ -855,8 +857,8 @@ class StateDisk {
   std::string Write(const Job& job);
   void ReaderLoop();
   void RunRead(const std::string& name);
-  std::string FinishRead(const std::string& name, const StateMeta& meta, std::shared_ptr<Snapshot> snapshot,
-                         const std::string& reason, const std::string& bad);
+  std::array<char, 64> FinishRead(const std::string& name, const StateMeta& meta, std::shared_ptr<Snapshot> snapshot,
+                                  const std::string& reason, const std::string& bad);
   void FailRead(const std::string& name, const std::string& reason);
   // One chunk of a read: from file `fd` at `offset`, checked against `sum`, to the stream bytes [from, from + length)
   // of `ranges`. `block`: the block file's name ("" for the state file).
