@@ -4,16 +4,16 @@ Our own measurements of Crucible, Halogen and Gufo on one machine. We did not co
 The README links to this page. This page has all rows, the packs, the dates and the method.
 Where an engine leads, the table shows it.
 
-**Caution about the Gufo values (Nov 14, 2026).** We built the Gufo 0.22.0 binary of these runs ourselves, from the release
-source. On Nov 14, 2026 we found that our build method compiled a large part of the Gufo GPU code without compiler optimization.
-Thus the Gufo 0.22.0 values on this page can be lower than the values of a build with the flags of the Gufo authors. We do
-not know the size of the difference yet. We will measure Gufo again with a build that uses the optimization flags of its authors
-and replace these values; no date is set. The Halogen values are not affected: Halogen ran from the container image of its authors.
+**Caution about the Gufo values (Nov 14, 2026).** We built the Gufo 0.22.0 binary for these runs from the release
+source. On Nov 14, 2026, we found that our build compiled a large part of the Gufo GPU code without compiler
+optimization. Thus, the Gufo 0.22.0 values on this page can be lower than values from a build with the authors'
+optimization flags. The Halogen values are unaffected: Halogen ran from the container image of its authors.
 
-**Dates and versions.** All rival values on this page were measured Oct 23 to 26, 2026, on Halogen 0.18.14 and Gufo 0.22.0.
-Newer versions exist: Halogen 0.18.18 and Gufo v0.27.0 (both Oct 29, 2026). We did not measure them. We did not measure the
-rivals again for Crucible v0.32.0. The Crucible values in these tables are from the builds named in each section (v0.26.0 or an
-internal build of Oct 25), not from v0.32.0. Gufo v0.27.0 serves log-probabilities; Gufo 0.22.0 did not.
+**Dates and versions.** The Oct 23 to 26, 2026 tables below measure Halogen 0.18.14, Gufo 0.22.0, and Crucible. Each
+section names its Crucible build (an Oct 23 to 24 or Oct 25 build). The [older comparison](#history-the-comparison-of-oct-17-to-19-2026)
+measures Halogen 0.16.2, Gufo 0.9.0, and Crucible v0.22.0 on Oct 17 to 19, 2026. Newer rival releases exist (including
+Halogen 0.18.18 and Gufo v0.27.0, which adds log-probabilities; Gufo 0.22.0 returned none). See
+[Benchmarks](BENCHMARKS.md) for current Crucible v0.58.2 five-family measurements.
 
 Contents: [the run of Oct 23 to 24](#the-run-of-oct-23-to-24-2026) · [the power profile run of Oct 26](#the-power-profile-run-of-oct-26-2026) ·
 [the follow-up turn](#the-follow-up-turn-single-runs-oct-25-to-26-2026) · [the packs](#what-differs-between-the-engines) ·
@@ -44,7 +44,7 @@ client and the balanced power profile. Bold marks the fastest engine in the row.
   Halogen ran the prefill rows at a clock about 3% higher than Crucible (2,422 against 2,347 MHz).
 - The rates of P1c and P2c are new rows divided by the first-token time. The engines compute different numbers of rows
   (next section), so quote the first-token time and not the rate for these two rows.
-- The Crucible build is an engine build of Oct 23 to 24. It is older than the current release.
+- These Crucible rows come from an engine build of Oct 23 to 24, 2026.
 
 ## The power profile run of Oct 26, 2026
 
@@ -97,7 +97,7 @@ computed 2,058 rows. Halogen computes each row faster; Crucible computes fewer r
 - The prompts are the same for all engines. They hold no user text.
 - The rows D1 to D5 and P1 to P2c are the same rows for all engines.
 - We did not measure other engines. A value of another project is not in this table.
-- The rival values were not measured again for the current Crucible release. A same-run table for the current release is planned.
+- These tables record dated Oct 2026 comparisons (Crucible v0.22.0 and Oct 23 to 25 builds). See [Benchmarks](BENCHMARKS.md) for current Crucible v0.58.2 five-family results.
 
 ## History: the comparison of Oct 17 to 19, 2026
 
@@ -108,8 +108,7 @@ Crucible values are the median of repeat runs: 5 runs for the 4.05 pack (Oct 17 
 the 3.05 pack (Oct 18 to 19, 2026). Halogen 0.16.2 and Gufo 0.9.0 (MTP) ran once, on Oct 17, 2026. All
 columns ran on one machine with one request client, one engine at a time. The 3.05 column used the same
 engine binary and prompts as the 4.05 column. The Quality section shows the quality difference of each
-engine and weight format. The Crucible columns are from the v0.22.0 engine, measured Oct 17 to 19, 2026 (4.05) and Oct 18 to 19, 2026 (3.05). They are not measured again
-for v0.26.0.
+engine and weight format. The Crucible columns are from the v0.22.0 engine, measured Oct 17 to 19, 2026 (4.05) and Oct 18 to 19, 2026 (3.05).
 
 Engines: Crucible 4.05 (4.05 bpw EXL3, median of 5 runs (Oct 17 to 19, 2026), v0.22.0 build, 4 sessions); Crucible 3.05 (3.05 bpw EXL3, median of 9 runs (Oct 18 to 19, 2026), same engine binary and prompts, 4 sessions, conversation cache 25,600 MiB against 9,700 MiB); Halogen (0.16.2, one run (Oct 17, 2026), 4 sessions); Gufo (0.9.0, one run (Oct 17, 2026), GGUF UD-Q4_K_XL, MTP).
 
@@ -192,5 +191,5 @@ conversation, and generated test images. They hold no user text. Each engine run
 image or the flags that its authors publish. The engine and the weight format differ, so a rate difference
 is not an engine-only comparison. Halogen ran at 2% to 4% higher mean GPU clock than Crucible (2,498 MHz
 against 2,454 MHz for 4.05 and 2,406 MHz for 3.05). Gufo runs one session in the prefill and one-session
-blocks, and four sessions in the four-session blocks. The client of these runs is not part of this tree yet.
-`tools/h2h_decode.py` is the client of the earlier runs.
+blocks, and four sessions in the four-session blocks. The client for the Oct 17 to 19 runs lives outside this repository;
+`tools/h2h_decode.py` is the client for the earlier decode runs.
