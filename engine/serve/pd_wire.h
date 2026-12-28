@@ -36,7 +36,7 @@ struct Snapshot {
   // of the assembled destination is hashed again on this host.
   size_t predicted_blocks = SIZE_MAX;
 };
-// The producer sends one snapshot inside the 30 s that its engine watchdog leaves
+// The producer sends one snapshot inside the 35 s that its engine watchdog leaves
 // after the prompt budget (pd.rs). A send past the watchdog ends the producer.
 // The decoder stops its wait after 12 s without progress, so a longer payload
 // limit has no use. pd.rs checks the sum of these limits.
@@ -296,11 +296,28 @@ struct Link {
       bytes -= n;
     }
   }
-  // The producer opens rail 1 only after authenticating rail 0. A stale
-  // connection in the secondary backlog cannot claim the next transfer.
-  // Only the receiver has listeners.
+  // A full backlog drops the connection of the producer, and the kernel tries
+  // again only after the handshake limit. One pass closes one full backlog.
+  void Empty(int i, int listener) {
+    for (int n = 0; n <= kBacklog && ConnectionWaits(listener); ++n) {
+      sockaddr_in a{};
+      socklen_t size = sizeof a;
+      const int s = accept4(listener, reinterpret_cast<sockaddr *>(&a), &size,
+                            SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (s < 0)
+        return;
+      if (a.sin_addr.s_addr == Address(c.peer[i], 0).sin_addr.s_addr)
+        ::close(s);
+      else
+        strangers->Close(s, a);
+    }
+  }
+  // The producer opens rail 1 only after authenticating rail 0. So a connection
+  // that waits on rail 1 before the handshake is stale or from another host, and
+  // cannot claim the next transfer. Only the receiver has listeners.
   void Authenticate(bool tx, std::array<int, 2> listeners = {-1, -1}) {
     Limit(kHandshakeMs);
+    Empty(1, listeners[1]);
     Hash local{}, remote{};
     Require(getrandom(local.data(), 32, 0) == 32, "PD entropy");
     auto prove = [&](int i) {

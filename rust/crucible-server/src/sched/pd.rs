@@ -50,7 +50,7 @@ impl Execution {
 // send has its own shorter limits in pd_wire.h: past this budget the producer
 // must stop, because it cannot know the state of the engine.
 fn engine_budget(rows: usize) -> Duration {
-    prefill_budget(rows) + Duration::from_secs(30)
+    prefill_budget(rows) + Duration::from_secs(35)
 }
 
 const UPLOAD: Duration = Duration::from_secs(5);
@@ -2514,9 +2514,8 @@ open(sys.argv[0]+".received","w").write(str(fds))
         assert!(header.contains("int timeout_ms = kPayloadMs;"));
         let send = limit("kConnectMs") + limit("kHandshakeMs") + limit("kPayloadMs");
         for rows in [1, 23552, 262144] {
-            // The last chunk can start just before the decoder gives up, so it needs time too.
-            let last_chunk = Duration::from_secs(10);
-            assert!(engine_budget(rows) >= UPLOAD + prefill_budget(rows) + last_chunk + send);
+            // The last chunk can start just before the decoder gives up, so it needs its full time too.
+            assert!(engine_budget(rows) > UPLOAD + prefill_budget(rows) + CHUNK_IDLE + send);
         }
     }
 

@@ -6,7 +6,7 @@ use std::{
     fmt::Display,
     io,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
-    os::fd::{AsRawFd, FromRawFd},
+    os::fd::{AsRawFd, FromRawFd, RawFd},
     time::{Duration, Instant},
 };
 
@@ -122,15 +122,16 @@ impl ControlGate {
         }
         stream
             .set_nonblocking(false)
-            .and_then(|()| authenticate(stream, (&config.key, config.transport), || connection_waits(listener)))
+            .and_then(|()| authenticate(stream, (&config.key, config.transport), || readable(listener.as_raw_fd())))
             .map_err(|error| self.consumer.refuse(peer, error))
             .ok()
     }
 }
 
-fn connection_waits(listener: &TcpListener) -> bool {
-    let mut p = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: listener is borrowed for this call and p is one writable pollfd.
+// A stream has bytes or its end, or a listener has a connection that waits.
+fn readable(fd: RawFd) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: p is one writable pollfd. The callers own the descriptor for the length of the call.
     unsafe { libc::poll(&mut p, 1, 0) > 0 }
 }
 
@@ -142,14 +143,16 @@ pub(super) fn authenticate(
 ) -> io::Result<[u8; 32]> {
     let start = Instant::now();
     let until = start + HANDSHAKE_LIMIT;
-    let mut turn_over = || start.elapsed() >= TURN && other_waits();
+    let own = s.as_raw_fd();
+    // Bytes that already arrived always count, also when this thread was late.
+    let mut turn_over = || start.elapsed() >= TURN && other_waits() && !readable(own);
     let mut exchange = || {
         s.set_nodelay(true)?;
         let mut challenge = [0; 32];
         receive(s, &mut challenge, until, &mut turn_over)?;
         let nonce = random()?;
         let answer = [nonce.as_slice(), &proof(key, transport.label(), &nonce, &challenge)].concat();
-        send(s, &answer, until, &mut turn_over)?;
+        send(s, &answer, until, &mut || false)?; // a new connection has space for 64 bytes
         let mut client_proof = [0; 32];
         receive(s, &mut client_proof, until, &mut turn_over)?;
         if !verify(key, transport.consumer_label(), &nonce, &challenge, &client_proof) {
@@ -168,6 +171,7 @@ pub(super) fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     #[test]
     fn a_noisy_host_gets_one_line_in_each_interval_with_the_hidden_count() {
@@ -189,8 +193,30 @@ mod tests {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &[1; 32]);
         let mut run =
             |waits: &dyn Fn() -> bool| authenticate(&mut stream, (&key, Transport::Tcp), waits).unwrap_err().kind();
-        assert_eq!(run(&|| connection_waits(&listener)), io::ErrorKind::TimedOut);
+        assert_eq!(run(&|| readable(listener.as_raw_fd())), io::ErrorKind::TimedOut);
         let _next = TcpStream::connect(addr).unwrap();
-        assert_eq!(run(&|| connection_waits(&listener)), io::ErrorKind::ConnectionAborted);
+        assert_eq!(run(&|| readable(listener.as_raw_fd())), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn a_challenge_that_arrived_at_the_end_of_the_turn_gets_its_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut stream = listener.accept().unwrap().0;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &[1; 32]);
+        let mut challenge = Some([7; 32]);
+        // Another connection always waits. The challenge comes just before the check of the turn.
+        let waits = || {
+            if let Some(bytes) = challenge.take() {
+                client.write_all(&bytes).unwrap();
+            }
+            true
+        };
+        let error = authenticate(&mut stream, (&key, Transport::Tcp), waits).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        drop(stream);
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer.len(), 64);
     }
 }
