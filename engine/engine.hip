@@ -414,8 +414,10 @@ class Engine {
           }
           return FoldSequenceSlabPendingGdn(host_buf, s, SequenceState::PendBytes(), fold_rows, was_bf16);
         },
-        [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); });
+        [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); },
+        [this](int slot, uint8_t* host_buf, size_t token_pos) { return SavePagedCut(slot, host_buf, token_pos); });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);
+    AllocatePagedCut();
 
     for (int slot = 0; slot < opts.max_slots; ++slot) {
       SequenceState& s = *sequences_[size_t(slot)];
@@ -442,33 +444,7 @@ class Engine {
   // ForkSlot). The bytes and the flags go verbatim: a lazy GDN scale stays lazy, so the first decode row of each slot
   // materializes it as a cold run does. The raw ring holds the keys of the open 4-row group, which no page has yet.
   // Every check comes before the first write. The copies run on the null stream, in order with the passes around them.
-  bool CopyPagedSlotState(int dst_slot, int src_slot) {
-    if (dst_slot == src_slot) return false;
-    SequenceState& dst = *sequences_.at(size_t(dst_slot));
-    const SequenceState& src = *sequences_.at(size_t(src_slot));
-    const auto rows = src.retained.Fields();
-    if (rows[0] != rows[1] || rows[0] != src.hist.size() || src.hist.empty() || src.rope_mode != dst.rope_mode ||
-        !src.borrowed_qsa_layers.empty() || !src.borrowed_gdn_layers.empty() || !dst.borrowed_qsa_layers.empty() ||
-        !dst.borrowed_gdn_layers.empty() || !src.FixedSlabBytes() || src.FixedSlabBytes() != dst.FixedSlabBytes())
-      return false;
-    std::vector<std::pair<float*, const float*>> rings;
-    for (const auto& [layer, cache] : src.qc) {
-      if (QsaUnifiedKvSlab::TrunkQsaIndex(layer) < 0) continue;
-      const auto found = dst.qc.find(layer);
-      if (found == dst.qc.end() || cache.raw_slots != kQsaRawSlots || found->second.raw_slots != kQsaRawSlots) return false;
-      rings.emplace_back(found->second.ik_raw, cache.ik_raw);
-    }
-    HIP_OK(hipMemcpyAsync(const_cast<uint8_t*>(dst.FixedSlabBase()), src.FixedSlabBase(), src.FixedSlabBytes(),
-                          hipMemcpyDeviceToDevice, 0));
-    for (const auto& [to, from] : rings)
-      HIP_OK(hipMemcpyAsync(to, from, size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float), hipMemcpyDeviceToDevice, 0));
-    dst.gdn_lazy = src.gdn_lazy;
-    dst.gdn_bf16 = src.gdn_bf16;
-    dst.gdn_bf16_unknown = src.gdn_bf16_unknown;
-    dst.hist = src.hist;
-    dst.retained = src.retained;
-    return true;
-  }
+  bool CopyPagedSlotState(int dst_slot, int src_slot);
 
   void RestorePagedPrefixState(int slot, std::span<const int> prefix_tokens) {
     SequenceState& s = *sequences_.at(size_t(slot));
@@ -1596,6 +1572,12 @@ class Engine {
     pf_join_ = std::move(spec);
     pf_join_set_ = true;
   }
+  // x4-tail with paged KV (paged_slot_state.inc): the next launch of the active stream copies its fixed state at the cut
+  // that ends at `token_pos`, and SavePagedCut gives that copy as the checkpoint of the page boundary.
+  bool PagedCutAvailable() const;
+  std::vector<crucible::PrefillCutCopy> PagedCutCopies(size_t token_pos);
+  bool SavePagedCut(int slot, uint8_t* host_buf, size_t token_pos);
+  void AllocatePagedCut();
   // PrefillRows() trunk stacks for MTP prompt pairing (nullptr without prefill).
   float* PromptStacks() const { return pf_prompt_stacks_; }
 
@@ -4351,6 +4333,9 @@ class Engine {
   // x4-tail: the spec of the next Prefill call, and the cut of the running call with its copies done.
   crucible::PrefillJoinSpec pf_join_{}, pf_cut_{};
   bool pf_join_set_ = false;
+  crucible::ScopedFixedSlab paged_cut_;  // PagedCutCopies: the state at a cut, from the launch to its SavePagedCut
+  const SequenceState* paged_cut_owner_ = nullptr;
+  size_t paged_cut_pos_ = 0;
   std::vector<char> pf_cut_done_;
   size_t xh_capacity_, partial_capacity_, partial_plan_floats_ = 0;  // floats; the plan size is the old partial size
   // Budget: 1 GiB and 16 entries, or one oversized custom plan. Keyed by {rows, h_fp16} so
@@ -5043,6 +5028,7 @@ class Engine {
 };
 
 #include "runtime/prefill_engine.inc"
+#include "runtime/paged_slot_state.inc"
 
 std::vector<int> ParseIds(const std::string& s) {
   std::vector<int> v;

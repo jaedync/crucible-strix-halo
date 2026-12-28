@@ -389,6 +389,7 @@ Each segment holds `256` pages (`16,384` tokens; `kQsaSegShift = 8`), up to `256
   Idle contraction preserves usable cold prefixes.
   Before `hipFree`, the engine moves the pages of the retiring segment with `QsaCopyKvPageRowsKernel` and calls `hipStreamSynchronize(0)`.
 - **Recurrent checkpoints**: canonical FP32 GDN (`gstate`, `ghist`, `gpend`) and `ple_ring` checkpoints attach only on 64-token page boundaries (`SaveRecurrentCheckpointAt`).
+  When the prompt runs alone and its last launch can take a cut there, the launch does not end at the boundary: it copies the fixed state at the cut, and the checkpoint comes from that copy (`CRUCIBLE_PAGED_CUT`, default on).
   Mid-decode saves every `512` tokens (`8` pages) to avoid frequent `83` to `145 MiB` GPU-to-host stalls.
   Turns ending mid-page leave up to `511` decode tokens for the next turn's prefill.
 - **Interleaved prefill safety**: if an interleaved decode pass pauses the prefilling slot via LIFO preemption, `PrefillBetween::abort` stops remaining layers before touching freed pages.

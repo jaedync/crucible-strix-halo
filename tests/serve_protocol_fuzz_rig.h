@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <utility>
 
@@ -80,6 +81,12 @@ struct Slab final : QsaKvSlabBackend {
   std::vector<Page> overflow;
   std::vector<std::vector<int>> bound;  // -1: the overflow page of the slot
   std::vector<Recurrent> state;
+  // x4-tail with paged KV (Engine::PagedCutCopies): the state of `cut_slot` at row `cut_pos`, which its last launch
+  // copied on the way (0: no copy).
+  Recurrent cut;
+  int cut_slot = -1;
+  size_t cut_pos = 0;
+  long cut_saves = 0;
   std::function<void(int, int)> on_copy;
   uint32_t per_segment = 0;
 
@@ -108,6 +115,16 @@ struct Slab final : QsaKvSlabBackend {
     std::memcpy(host, &state.at(size_t(slot)), kStateBytes);
     return true;
   }
+  // As Engine::SavePagedCut: the copy serves the slot and the position of its launch, once.
+  bool SaveRecurrentCut(int slot, uint8_t* host, size_t token_pos) override {
+    const bool sealed = cut_pos && cut_pos == token_pos && cut_slot == slot;
+    cut_pos = 0;
+    if (!sealed) return false;
+    CHECK(cut.rows == token_pos);
+    std::memcpy(host, &cut, kStateBytes);
+    ++cut_saves;
+    return true;
+  }
   void RestoreRecurrentCheckpoint(int slot, const uint8_t* host) override {
     std::memcpy(&state.at(size_t(slot)), host, kStateBytes);
   }
@@ -132,7 +149,20 @@ struct Engine : MockEngine {
   int route = RouteCode(0, false), bad_token = -1;
   Fault fault = Fault::None;
   long rows_run = 0;
+  // x4-tail: the spec of the next Prefill, as the engine holds it (Engine::SetPrefillJoin), and its buffer for the state
+  // at a page cut.
+  std::optional<PrefillJoinSpec> join;
+  bool cut_buffer = false;
 
+  void SetPrefillJoin(PrefillJoinSpec spec) {
+    CHECK(join_rows > 0 && !join);
+    join = std::move(spec);
+  }
+  bool PagedCutAvailable() const { return cut_buffer; }
+  std::vector<PrefillCutCopy> PagedCutCopies(size_t token_pos) {
+    slab->cut_slot = selected, slab->cut_pos = token_pos;
+    return {{&slab->state.at(size_t(selected)), &slab->cut, kStateBytes}};
+  }
   void SetPhaseRouting(int experts, bool alpha) { route = RouteCode(experts, alpha); }
   void EnableProfile(bool) {}
   void Report(int) {}
@@ -168,9 +198,14 @@ struct Engine : MockEngine {
     return greedy;
   }
   // The decode passes of the peers run in the middle of the chunk. One of them can take this slot's pages.
+  // A joined launch fails here where Engine::BeginPrefillJoin stops the process, and it copies the state at its cut.
   std::vector<int> Prefill(const int* ids, int count, const std::string&, bool predict,
                            const PrefillBetween* between = nullptr, int = 0) {
     const int slot = selected;
+    const PrefillJoinSpec spec = std::exchange(join, std::nullopt).value_or(PrefillJoinSpec{});
+    const std::vector<std::pair<const void*, size_t>> spans{{&slab->state.at(size_t(slot)), kStateBytes}};
+    CHECK(PrefillJoinValid(spec, count, prefill_rows, spans) && (!spec.pre || spec.start == rows.at(slot)));
+    CHECK(!spec.cut || !between);
     for (int row = 0; row < count; ++row) {
       if (between && row == count / 2) {
         between->run();
@@ -178,6 +213,8 @@ struct Engine : MockEngine {
         if (between->abort && *between->abort) return {};
       }
       Write(slot, ids[row]);
+      if (row + 1 == spec.cut)
+        for (const auto& copy : spec.copies) std::memcpy(copy.target, copy.source, copy.bytes);
     }
     out.clear();
     return predict ? std::vector<int>{Output(slot)} : std::vector<int>{};

@@ -162,6 +162,7 @@ engine/plans.h	engine/exl3/plans.h	exl3	EXL3 linear plan descriptors.
 engine/ple_host.h	engine/model/flashnext/ple_host.h	model/flashnext	PLE n-gram rows gathered on the CPU.	
 engine/prefill_bench.h	engine/cli/prefill_bench.h	cli	Fragment after class Engine: prefill bench mode.	
 engine/prefill_engine.inc	engine/runtime/prefill_engine.inc	runtime	Fragment inside class Engine: bulk prefill.	
+engine/runtime/paged_slot_state.inc	engine/runtime/paged_slot_state.inc	runtime	Fragment after class Engine: the fixed state of a paged slot, copied to a sibling and at a cut inside a launch.	New file.
 engine/prefill_front_check.h	engine/runtime/prefill_front_check.h	runtime	Engine-order check for MoE prefill tiles.	
 engine/prefill_hc.h	engine/layers/prefill_hc.h	layers	Prefill HC kernels.	
 engine/prefill_interleave.h	engine/runtime/prefill_interleave.h	runtime	Decode passes between prefill layers.	
