@@ -66,7 +66,8 @@ def exclusion(args):
                    for c, part in cases]
     except (OSError, ValueError, TypeError, KeyError):
         return dict(status=exclude.UNVERIFIED)
-    return exclude.exclude(records, args.calibration_index, key, corpus_id=manifest.corpus_id(files),
+    sources = (s for case, _ in cases for s in exclude.source_texts(case))
+    return exclude.exclude(records, args.calibration_index, key, sources=sources, corpus_id=manifest.corpus_id(files),
                            tokenizer_sha256=args.tokenizer_sha256, pack_sha256=args.pack_sha256)
 
 

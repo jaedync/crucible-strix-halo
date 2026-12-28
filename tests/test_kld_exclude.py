@@ -36,6 +36,33 @@ def test_unaligned_and_joined_records():
         e.compare([record(0, text='a '*40+'b')], [record(100, text='X '+'A '*40)])
 
 
+@pytest.mark.parametrize('shared', ['Exact short prompt 123', 'Short tool response', 'Brief correction',
+                                     'Item lookup', '{"code":"X12"}', 'Secret-free review'])
+def test_exact_source_text_without_appended_continuation(shared, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from tools import crucible_truth as cli
+    case = dict(messages=[dict(role='user', content='Exact short prompt 123'),
+                          dict(role='assistant', content='', tool_calls=[dict(function=dict(arguments='{"code":"X12"}'))]),
+                          dict(role='tool', content='Short tool response'),
+                          dict(role='user', content=[dict(type='text', text='Brief correction')])],
+                tools=[dict(function=dict(description='Item lookup'))], image_specs=[], continuation='Secret-free review')
+    monkeypatch.setattr(cli.kld_inputs, 'read_cases', lambda *args: [(case, np.arange(50))])
+    inputs = dict(pack_sha256='c'*64, tokenizer_sha256='a'*64)
+    args = SimpleNamespace(corpus=tmp_path, calibration_index=tmp_path/'lock', **inputs)
+    for name in ('cases.jsonl', 'ids.u32'):
+        (tmp_path/name).write_bytes(b'fixture')
+    info = dict(family='qwen4', mode='encoded', cases_sha256=sha(b'fixture'), ids_sha256=sha(b'fixture'))
+    (tmp_path/'corpus.json').write_bytes(canonical(info))
+    data = canonical(record(100, text=shared))
+    (tmp_path/'records').write_bytes(data)
+    inventory = dict(schema=1, sources=[dict(path='records', sha256=sha(data), records=1)], **inputs)
+    args.calibration_index.write_bytes(canonical(inventory))
+    monkeypatch.setenv('KLD_EXCLUSION_KEY_HEX', Ed25519PrivateKey.generate().private_bytes_raw().hex())
+    with pytest.raises(ValueError, match='text collision'):
+        cli.exclusion(args)
+
+
 def test_exclusion_requires_actual_evidence(tmp_path):
     key = Ed25519PrivateKey.generate()
     public = key.public_key().public_bytes_raw().hex()

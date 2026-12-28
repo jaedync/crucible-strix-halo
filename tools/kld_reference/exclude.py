@@ -27,6 +27,38 @@ def windows(blocks):
         carry = raw[-4*(WINDOW-1):]
 
 
+def source_texts(case):
+    """Retain source boundaries as well as the concatenated teacher trace."""
+    def payload(item):
+        if isinstance(item, str) and item.strip():
+            yield item
+        elif isinstance(item, list):
+            for part in item:
+                yield from payload(part)
+        elif isinstance(item, dict):
+            yield canonical(item).decode()
+            for name, value in item.items():
+                if name not in ('role', 'type'):
+                    yield from payload(value)
+
+    for message in case['messages']:
+        yield from payload(message)
+    yield from payload(case['tools'])
+    yield case['continuation']
+    if case.get('category') == 'code_and_diffs':
+        yield case['fixture']['patch']
+
+
+def _text_digests(text):
+    require(isinstance(text, str) and text.strip(), 'Missing source text')
+    normalized = ' '.join(unicodedata.normalize('NFKC', text).casefold().split())
+    yield sha(text.encode())
+    yield sha(normalized.encode())
+    words = normalized.split()
+    for i in range(len(words)-WINDOW+1):
+        yield sha(' '.join(words[i:i+WINDOW]).encode())
+
+
 def _metadata(records):
     texts, images = set(), set()
     for record in records:
@@ -34,19 +66,17 @@ def _metadata(records):
         text = record['text']
         require(isinstance(text, str) and text.strip() and isinstance(record['ids'], list)
                 and record['ids'] and isinstance(record['images'], list), 'Incomplete source record')
-        normalized = ' '.join(unicodedata.normalize('NFKC', text).casefold().split())
-        texts.update((sha(text.encode()), sha(normalized.encode())))
-        words = normalized.split()
-        for i in range(len(words)-WINDOW+1):
-            texts.add(sha(' '.join(words[i:i+WINDOW]).encode()))
+        texts.update(_text_digests(text))
         images.update(map(digest, record['images']))
     return texts, images
 
 
-def compare(corpus, calibration):
+def compare(corpus, calibration, *, sources=()):
     require(corpus and calibration, 'Missing calibration evidence')
     texts, images = _metadata(corpus)
     other, assets = _metadata(calibration)
+    for source in sources:
+        require(other.isdisjoint(_text_digests(source)), 'Calibration text collision')
     require(texts.isdisjoint(other), 'Calibration text collision')
     require(images.isdisjoint(assets), 'Calibration image collision')
     held = set(windows(r['ids'] for r in corpus))
@@ -81,14 +111,14 @@ def _load(lock, tokenizer_sha256, pack_sha256):
     return records, sha(raw)
 
 
-def exclude(corpus, lock, signer, *, corpus_id, tokenizer_sha256, pack_sha256):
+def exclude(corpus, lock, signer, *, corpus_id, tokenizer_sha256, pack_sha256, sources=()):
     if signer is None:
         return dict(status=UNVERIFIED)
     try:
         records, inventory = _load(Path(lock), tokenizer_sha256, pack_sha256)
     except (OSError, ValueError, TypeError):
         return dict(status=UNVERIFIED)
-    counts = compare(corpus, records)
+    counts = compare(corpus, records, sources=sources)
     body = dict(status='verified', schema=1, corpus_id=digest(corpus_id), tokenizer_sha256=tokenizer_sha256,
                 pack_sha256=pack_sha256, calibration_sha256=inventory, **counts)
     return dict(body, signature=signer.sign(canonical(body)).hex())
