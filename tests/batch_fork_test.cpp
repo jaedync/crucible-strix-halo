@@ -721,7 +721,7 @@ void TestImagesMustMatch() {
   image.digest = std::string(64, 'b');
   image.path = path;
   // The file check of an open needs a pixel file of the right size.
-  char name[] = "batch_fork_pixels_XXXXXX";
+  char name[] = "/tmp/batch_fork_pixels_XXXXXX";
   const int fd = mkstemp(name);
   CHECK(fd >= 0 && ftruncate(fd, off_t(image.Bytes())) == 0);
   close(fd);
