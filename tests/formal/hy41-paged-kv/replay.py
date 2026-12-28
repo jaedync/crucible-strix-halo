@@ -65,6 +65,27 @@ def encode_key(key):
     return [key['tenant'], key['depth'], key['tag'], key['imgTag'], key['prefixImg']]
 
 
+def encode_eviction(st):
+    """The cold pages in the order of eviction, and each cold page with its last use, its expiry and its tier.
+
+    A use is the rank of the stamp (normUse in hy41PagedKv.qnt). The last value is the rank of the clock.
+    """
+    nodes, pages = st['nodes'], st['pages']
+    cold = sorted((n['pageId'], n) for n in nodes.values() if n['alive'] and pages[n['pageId']]['st'] == 'ColdCached')
+    return [
+        format_list(nodes[nid]['pageId'] for nid in st['probationLru']),
+        format_list(nodes[nid]['pageId'] for nid in st['protectedLru']),
+        format_list(f'{pid}:{n["lastUse"]}:{int(pages[pid]["expiry"] != "No")}:{int(n["proven"])}' for pid, n in cold),
+        st['useClock'],
+    ]
+
+
+def aged_pages(st, up_to):
+    """The usable cold pages with a use up to up_to: the ones that the age limit expires."""
+    return [n['pageId'] for n in st['nodes'].values() if n['alive'] and n['lastUse'] <= up_to
+            and st['pages'][n['pageId']]['st'] == 'ColdCached' and st['pages'][n['pageId']]['expiry'] == 'No']
+
+
 def encode_store(st):
     """The checkpoint store: grid payloads, tails, the order of use, what Rank() gives, the bytes, and the upgraded payloads.
 
@@ -115,7 +136,7 @@ def encode_traces(traces_path):
             pages_per_seg = len(st0['segFree'][0])
             max_segs = max_pages // pages_per_seg
             lines.append(f'TRACE {idx} {label} {num_slots} {pages_per_seg} {alloc_segs0} {max_segs} '
-                         f'{st0["cacheBudget"]}')
+                         f'{st0["cacheBudget"]} {int(st0["disk"])}')
 
             for step_i in range(1, len(states)):
                 s_obj = states[step_i]
@@ -160,6 +181,7 @@ def encode_traces(traces_path):
                     args = encode_key(k)
                 elif action == 'shrinkTail':
                     args = [
+                        int(bool(picks['idle'])),
                         int(bool(picks.get('allowSpillCold', False))),
                         int(bool(picks.get('injectBindFail', False))),
                         int(bool(picks.get('injectFreeFail', False))),
@@ -167,7 +189,9 @@ def encode_traces(traces_path):
                     ]
                 elif action == 'retryBind':
                     args = [picks['slot']]
-                elif action in ('toggleOom', 'rest'):
+                elif action == 'expireAgedPages':
+                    args = [format_list(sorted(aged_pages(unwrap(states[step_i - 1]['st']), picks['upTo'])))]
+                elif action in ('expireStrandedPages', 'toggleOom', 'rest'):
                     args = []
                 else:
                     raise RuntimeError(f'unsupported action in trace {label} step {step_i}: {action}')
@@ -189,6 +213,7 @@ def encode_traces(traces_path):
                         format_list(sl['pageIds']),
                         format_list(sl['devPageIds']),
                     ])
+                exp.extend(encode_eviction(st))
                 exp.extend(encode_store(st))
                 arg_str = ' '.join(str(a) for a in args)
                 exp_str = ' '.join(str(e) for e in exp)

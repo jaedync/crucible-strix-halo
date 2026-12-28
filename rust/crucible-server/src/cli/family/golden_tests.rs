@@ -256,9 +256,9 @@ const PREFLIGHT: &[(&str, &str)] = &[
     ("Hy4Flash", "eff40cff0d030364"),
     ("Hy4", "27833f6531502543"),
     ("Qwen4Dense", "abce76c8687c1fc2"),
-    ("Qwen4Moe", "3b74234f71b9fd4d"),
-    ("FlashNext", "c918c5649543d803"),
-    ("Unknown", "ee6f7b72b39e38c4"),
+    ("Qwen4Moe", "c571ec7ef0bdbde3"),
+    ("FlashNext", "c26cbbc41a826042"),
+    ("Unknown", "c8a57b6a60309d76"),
 ];
 
 #[test]

@@ -169,7 +169,7 @@ void DelayedGuard(const std::string& kind, bool ok) {
   rig.forBoth([](auto& c) { Eq("ten seconds", 1u, c.Pool().AllocatedSegments()); });
 }
 
-// kv_spill_io.h:825-846. The gate holds real writes until Flush. No wall-clock delay decides the order.
+// kv_spill_io.h:826-847. The gate holds real writes until Flush. No wall-clock delay decides the order.
 void DiskGuard(const fs::path& scratch) {
   where = "worker completion in release";
   Pair rig(1, scratch);
@@ -257,18 +257,187 @@ void IdleGuards() {
   cold.Close(1, false);
   seconds += kIdle;
   cold.Close(2, true);
-  ++seconds;
-  cold.Tick("quiet");
+  // The usable page of the tail moves. One page is above half of one segment, so it then holds two segments.
   cold.forBoth([](auto& c) {
-    Eq("protect fresh tail", 3u, c.Pool().AllocatedSegments());
-    Eq("scan age", 0u, c.Pool().ExpiredColdPages());
+    Eq("move cold tail", 2u, c.Pool().AllocatedSegments());
+    Eq("keep usable page", 1u, c.Pool().Counts().cold_cached_pages);
+    Eq("moved tree page", 0, c.Pool().nodes_.at(c.Pool().pages_.at(0).tree_node).page_id);
+    Eq("no idle eviction", uint64_t(0), c.Pool().Stats().idle_shrink_evicted_pages);
   });
+  CheckBytes(cold.a, 3, 0);
+  CheckBytes(cold.b, 3, 0);
+  Pair aged;
+  aged.Open();
+  aged.Close(0, false);
   ++seconds;
-  cold.Tick("quiet");
-  cold.forBoth([](auto& c) {
-    Eq("idle all", 1u, c.Pool().AllocatedSegments());
+  aged.Close(2, true);
+  ++seconds;
+  aged.Tick("quiet");
+  aged.forBoth([](auto& c) { Eq("scan age", 0u, c.Pool().ExpiredColdPages()); });
+  ++seconds;
+  aged.Tick("quiet");
+  aged.forBoth([](auto& c) { Eq("age limit", 1u, c.Pool().ExpiredColdPages()); });
+  seconds += kIdle;
+  aged.Tick("quiet");
+  aged.forBoth([](auto& c) {
+    Eq("release expired tail", 2u, c.Pool().AllocatedSegments());
     Eq("expired evictions", uint64_t(1), c.Pool().Stats().idle_shrink_evicted_pages);
   });
+}
+
+// kv_page_pool_segments.h:17-62. The age limit is off, so only a lost checkpoint can expire a page.
+void StrandedGuard(const fs::path& scratch) {
+  where = "off-grid checkpoint";
+  Pair rig;
+  rig.Open();
+  auto& pool = rig.shared.Pool();
+  pool.config_.cold_max_idle_seconds = 0;
+  rig.Close(0, true);
+  rig.Lose(0);
+  auto& store = rig.shared.Checkpoints();
+  // host_checkpoint_store.h:147-158. A checkpoint that does not know its page can belong to any page, so it stops the scan.
+  for (const bool known : {false, true}) {
+    std::optional<PageKey> key;
+    if (known) key = pool.nodes_.at(pool.pages_.at(0).tree_node).key;
+    store.InsertOffGrid(OffGrid{.last_full_key = key, .charge = 0, .record = {}, .tokens = kKvPageTokens});
+    ++seconds;
+    rig.Tick("quiet");
+    Eq(known ? "off-grid checkpoint keeps its page" : "unknown page", 0u, pool.ExpiredColdPages());
+    store.EraseOffGrid(store.OffGrid().begin());
+  }
+  rig.Tick("quiet");
+  Eq("one scan a second", 0u, pool.ExpiredColdPages());
+  ++seconds;
+  rig.Tick("quiet");
+  Eq("no checkpoint", 1u, pool.ExpiredColdPages());
+  pool.CheckInvariants();
+
+  where = "stranded page of two requests";
+  Pair twice;
+  twice.Open();
+  auto& shared = twice.shared.Pool();
+  shared.config_.cold_max_idle_seconds = 0;
+  twice.Close(1, false);
+  twice.Close(0, true);
+  const auto tokens = MakeTokens(100, kKvPageTokens);
+  Eq("second request", true, shared.OpenSequence(4, kLocalTenant, tokens, {}, twice.shared.NowClock(), 4));
+  Eq("second release", true, shared.ReleaseSequence(4, true));
+  Eq("protected", size_t(1), shared.ProtectedLeafCount());
+  twice.Lose(0);
+  ++seconds;
+  twice.Tick("quiet");
+  Eq("no longer protected", size_t(0), shared.ProtectedLeafCount());
+  Eq("evict first", size_t(1), shared.ProbationLeafCount());
+  shared.CheckInvariants();
+
+  where = "stranded page with a disk";
+  Pair disk(1, scratch / "stranded");
+  disk.Open();
+  disk.Close(1, false);  // One free page, so that the release writes no cold page.
+  disk.Close(0, true);
+  disk.Lose(0);
+  ++seconds;
+  disk.Tick("quiet");
+  disk.forBoth([](auto& c) {
+    Eq("disk enabled", true, c.SpillStore() != nullptr);
+    Eq("the disk can hold a later checkpoint", 0u, c.Pool().ExpiredColdPages());
+  });
+}
+
+// kv_page_pool.h:1112-1126, kv_page_pool_segments.h:119-129. Two conversations of three pages, four pages in a segment.
+void DeficitPagesGuard() {
+  where = "deficit of two pages";
+  KvPagePoolConfig config;
+  config.pages_per_segment = 4;
+  config.initial_segments = config.max_segments = 2;
+  KvPagePool pool(config);
+  const auto old = MakeTokens(1000, 3 * kKvPageTokens), recent = MakeTokens(2000, 3 * kKvPageTokens);
+  Eq("open old", true, pool.OpenSequence(1, kLocalTenant, old, {}, {}, 1));
+  Eq("open recent", true, pool.OpenSequence(2, kLocalTenant, recent, {}, {}, 2));
+  pool.ReleaseSequence(1);
+  pool.ReleaseSequence(2);
+  const auto shrink = pool.BeginShrinkTailSegment({}, false, ShrinkReason::Pressure);
+  Eq("evict the deficit", 2u, shrink.cold_pages_evicted);
+  Eq("move the tail", size_t(2), shrink.relocations.size());
+  Eq("start of the old conversation", size_t(1), pool.PlanPrefix(kLocalTenant, old).matched_nodes.size());
+  Eq("whole recent conversation", size_t(3), pool.PlanPrefix(kLocalTenant, recent).matched_nodes.size());
+  pool.CheckInvariants();
+}
+
+// kv_page_pool_segments.h:8-15,119-129. Two writes in flight leave no room. A stranded page gives room.
+void IdleRoomGuard() {
+  where = "no idle room";
+  Pair full;
+  full.Open();
+  full.Close(0, true);
+  full.Spill();
+  full.Close(1, true);
+  full.Spill();
+  full.Close(2, true);
+  seconds += kIdle;
+  full.Tick("quiet");
+  full.forBoth([](auto& c) {
+    Eq("wait for a write", false, c.Pool().HasRetiringSegment());
+    Eq("keep the tail", 3u, c.Pool().AllocatedSegments());
+  });
+  CheckBytes(full.a, 3, 2);
+  full.Complete(0, true);
+  full.Tick("quiet");
+  full.forBoth([](auto& c) {
+    Eq("room after a write", 2u, c.Pool().AllocatedSegments());
+    Eq("keep the page", 1u, c.Pool().Counts().cold_cached_pages);
+  });
+  CheckBytes(full.a, 3, 0);
+  CheckBytes(full.b, 3, 0);
+
+  where = "stranded page gives idle room";
+  Pair rig;
+  rig.Open();
+  rig.Close(0, true);
+  rig.Spill();
+  rig.Close(1, true);
+  rig.Lose(1);
+  rig.Close(2, true);
+  seconds += kIdle;
+  rig.Tick("quiet");
+  rig.forBoth([](auto& c) {
+    Eq("use the stranded page", 2u, c.Pool().AllocatedSegments());
+    Eq("usable page stays", 1u, c.Pool().Counts().cold_cached_pages);
+    Eq("no expired page", 0u, c.Pool().ExpiredColdPages());
+    c.Pool().CheckInvariants();
+  });
+  CheckBytes(rig.a, 3, 1);
+  CheckBytes(rig.b, 3, 1);
+}
+
+// kv_page_pool.h:1086-1090. A contraction compares both eviction lists. An allocation takes the unproven list first.
+void BothTiersGuard() {
+  where = "oldest use of both lists";
+  for (const bool contraction : {true, false}) {
+    Pair rig;
+    rig.Open();
+    auto& pool = rig.shared.Pool();
+    rig.Close(1, false);
+    rig.Close(0, true);
+    const auto first = MakeTokens(100, kKvPageTokens), second = MakeTokens(200, kKvPageTokens);
+    Eq("second request", true, pool.OpenSequence(4, kLocalTenant, first, {}, rig.shared.NowClock(), 4));
+    Eq("second release", true, pool.ReleaseSequence(4, true));
+    Eq("newer request", true, pool.OpenSequence(5, kLocalTenant, second, {}, rig.shared.NowClock(), 5));
+    Eq("newer release", true, pool.ReleaseSequence(5, true));
+    Eq("proven", size_t(1), pool.ProtectedLeafCount());
+    Eq("not proven", size_t(1), pool.ProbationLeafCount());
+    if (contraction) {
+      Probe(rig.shared, "full");
+      rig.shared.TickMaintenance();
+      Eq("one segment", 2u, pool.AllocatedSegments());
+      CheckRows(rig.a, 3, 0);
+    } else {
+      Eq("evict", true, pool.EvictOneColdLeaf(rig.shared.NowClock(), false).evicted);
+    }
+    Eq("older conversation", size_t(contraction ? 0 : 1), pool.PlanPrefix(kLocalTenant, first).matched_nodes.size());
+    Eq("newer conversation", size_t(contraction ? 1 : 0), pool.PlanPrefix(kLocalTenant, second).matched_nodes.size());
+    pool.CheckInvariants();
+  }
 }
 
 void DisabledIdleGuard() {
@@ -309,6 +478,10 @@ void Guards(const fs::path& scratch) {
   OutsideSpillGuard();
   RetryGuard();
   IdleGuards();
+  StrandedGuard(scratch);
+  DeficitPagesGuard();
+  IdleRoomGuard();
+  BothTiersGuard();
   DisabledIdleGuard();
   DeficitGuards();
   std::cout << "Direct controller and platform checks passed\n";

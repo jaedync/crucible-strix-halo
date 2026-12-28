@@ -436,7 +436,8 @@ class Inkling2SessionCache {
   // save() returns the snapshot of the current state.
   void Capture(auto& r, size_t snapshot_bytes, int draft_rows, const auto& save) {
     const double t0 = SteadyNowSeconds();
-    entries_.Put(Tenant(r), r.kv_rows, snapshot_bytes, draft_rows, r.req.cache_control == "refresh", save);
+    entries_.Put(Tenant(r), r.kv_rows, snapshot_bytes, draft_rows, r.req.cache_control == "refresh", save,
+                 r.req.ids.size());
     r.captured_rows = r.kv_rows.size();
     r.cache_bytes = entries_.UsedBytes();
     r.capture_seconds += std::max(0.0, SteadyNowSeconds() - t0);

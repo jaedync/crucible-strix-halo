@@ -839,7 +839,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   CHECK(pool.SegmentSnapshots().back().pages_cold == (cache ? 1u : 0u));
   mgr.AdvanceTimeForTest(std::chrono::seconds(3600));
   mgr.TickMaintenance();
-  CHECK(pool.AllocatedSegments() == (cache || seconds == 0.0 ? 3u : 2u));
+  CHECK(pool.AllocatedSegments() == (seconds == 0.0 ? 3u : 2u));  // A usable cold page of the tail moves.
   CHECK(pool.Stats().cold_evictions == 0);
   if (cache) {
     prefix.push_back(42);
@@ -852,11 +852,10 @@ static void CheckIdleContraction(double seconds, bool cache) {
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 2);
   CHECK(pool.Counts().active_unique_pages == 1);
-  CHECK(pool.Stats().cold_evictions == (cache ? 1u : 0u));
+  CHECK(pool.Stats().cold_evictions == 0);  // Each page has room in the other segments.
   const auto json = mgr.StatusJson("test", {}, 1);
   CHECK(json.find(R"("idle_shrink_evicted_pages":0)") != std::string::npos);
-  CHECK(json.find(cache ? R"("pressure_shrink_evicted_pages":1)" : R"("pressure_shrink_evicted_pages":0)") !=
-        std::string::npos);
+  CHECK(json.find(R"("pressure_shrink_evicted_pages":0)") != std::string::npos);
   mgr.ReleaseSequence(0, 4, false);
   pool.CheckInvariants();
 }
@@ -870,19 +869,19 @@ static void CheckColdMaxIdle(double limit) {
   opts.cold_max_idle_seconds = limit;
   Dsv41PagedKvManager mgr(tiny, storage, opts);
   mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
-  auto prefix = Seq(128, 22);
+  auto prefix = Seq(192, 22);
   CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(192, 11), kNoImages, false, "auto", false).admitted);
   const auto r = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
   CHECK(r.admitted);
-  mgr.MarkWrittenTokens(2, 128);
-  mgr.CanonicalizeCompletedBlocks(1, 2, 2);
-  CHECK(mgr.CaptureCheckpoint(1, 2, r.effective_tenant, prefix, kNoImages, Coherent(128), false));
+  mgr.MarkWrittenTokens(2, 192);
+  mgr.CanonicalizeCompletedBlocks(1, 2, 3);
+  CHECK(mgr.CaptureCheckpoint(1, 2, r.effective_tenant, prefix, kNoImages, Coherent(192), false));
   mgr.ReleaseSequence(1, 2, true);
   mgr.ReleaseSequence(0, 1, false);
   const auto& pool = mgr.Pool();
   CHECK(pool.AllocatedSegments() == 3);
-  CHECK(pool.Counts().cold_cached_pages == 2u);
-  CHECK(pool.SegmentSnapshots().back().pages_cold == 1u);
+  CHECK(pool.Counts().cold_cached_pages == 3u);
+  CHECK(pool.SegmentSnapshots().back().pages_cold == 2u);
   mgr.TickMaintenance();
   mgr.AdvanceTimeForTest(std::chrono::seconds(590));
   mgr.TickMaintenance();
@@ -890,17 +889,17 @@ static void CheckColdMaxIdle(double limit) {
   // A hit restarts the age.
   prefix.push_back(42);
   const auto hit = mgr.OpenSequence(1, 3, 3, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
-  CHECK(hit.admitted && hit.matched_tokens == 128);
+  CHECK(hit.admitted && hit.matched_tokens == 192);
   mgr.ReleaseSequence(1, 3, true);
   mgr.AdvanceTimeForTest(std::chrono::seconds(2));
   mgr.TickMaintenance();
   mgr.AdvanceTimeForTest(std::chrono::seconds(590));
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
-  mgr.AdvanceTimeForTest(std::chrono::seconds(20));
+  mgr.AdvanceTimeForTest(std::chrono::seconds(46));
   mgr.TickMaintenance();
   CHECK(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
-  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 3u : 0u));
   CHECK(pool.Stats().pressure_shrink_evicted_pages == 0);
   pool.CheckInvariants();
 }

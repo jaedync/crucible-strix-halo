@@ -22,9 +22,13 @@
     "checkpointEndsExact",
     "cheapestCheckpointLeaves",
     "stopEndsSharing",
-    "refusedForkChangesNothing"
+    "refusedForkChangesNothing",
+    "leastRecentPageLeaves",
+    "expiredPagesHaveNoUse",
+    "idleShrinkKeepsUsablePages",
+    "pressureShrinkTakesTheDeficit"
   ],
-  "syncCommit": "4ea1f8d",
+  "syncCommit": "1b4fcaa",
   "covers": [
     {
       "path": "engine/runtime/qwen4_kv_pool.h",

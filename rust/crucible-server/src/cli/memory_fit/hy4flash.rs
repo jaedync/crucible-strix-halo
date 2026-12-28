@@ -178,10 +178,19 @@ pub fn slot_bytes(draft: bool) -> u64 {
     }
 }
 
+/// Hy4TurnCheckpointBytes (arena_plan.h): the SWA ring, group tails, Engram history and rotary state.
+/// A draft adds its last index and hidden vector.
+fn turn_checkpoint_bytes(draft: bool) -> u64 {
+    let fixed = SWA * 512 * KV_ROW + TAILS + 8 + 16;
+    if draft { fixed + DFLY_LAYERS * 2048 * 4 + HIDDEN * 4 } else { fixed }
+}
+
 impl Arena {
     // The host conversation cache is independent of the bounded Engram row cache.
     pub fn layout(self, slots: i64, ctx: i64, reserve_mib: i64, cache_mib: i64, budget: u64) -> Self {
-        let reserve = (reserve_mib as u64).saturating_add(cache_mib as u64).saturating_mul(1 << 20);
+        let mib = |n: i64| (n as u64).saturating_mul(1 << 20);
+        let cache = super::checkpoint_peak(mib(cache_mib), turn_checkpoint_bytes(self.draft != 0));
+        let reserve = mib(reserve_mib).saturating_add(cache);
         Self { slots: slots as u64, context: ctx as u64, reserve, budget, ..self }
     }
 
