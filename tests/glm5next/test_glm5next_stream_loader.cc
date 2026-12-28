@@ -7,14 +7,21 @@
 //    across K=2.5, K=3.5, K=6 (both fast <=stage path and 2D-strip >stage path), kRawDirect,
 //    kToF32, kToF16, kToBf16, and kSplitKvF16, under both 1-worker and 4-worker execution.
 // 5. Fail-closed errors on truncated or missing shard files without fd leaks.
+// 6. A shard that changed after planning, a wrapped size or a worker fault stops the load before a wrong upload.
 #include "../../engine/model/glm5next/stream_loader.h"
+#include "../../engine/runtime/fatal.h"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -416,9 +423,233 @@ void TestRejectI16InFloatOpsAndChunkedConvertEviction() {
   fs::remove_all(dir);
 }
 
+struct CountingSink : HostDeviceSink {
+  std::atomic<int> copies{0};
+  void Copy1D(uint8_t* dst, const uint8_t* src, size_t bytes, int worker) {
+    copies.fetch_add(1);
+    HostDeviceSink::Copy1D(dst, src, bytes, worker);
+  }
+  void Copy2D(uint8_t* dst, size_t dpitch, const uint8_t* src, size_t spitch, size_t width, size_t height,
+              int worker) {
+    copies.fetch_add(1);
+    HostDeviceSink::Copy2D(dst, dpitch, src, spitch, width, height, worker);
+  }
+};
+
+template <class Fn>
+bool Throws(Fn&& fn) {
+  try {
+    fn();
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
+}
+
+fs::path FreshDir(const char* name) {
+  const fs::path dir = fs::temp_directory_path() / (std::string(name) + "_" + std::to_string(getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  return dir;
+}
+
+// SEC-17: a plan is valid only for the shard files that supplied its offsets. No byte may reach the device from another
+// inode, another size or a file that is not regular.
+void TestShardIdentity() {
+  const fs::path dir = FreshDir("glm5_stream_identity");
+  const fs::path shard = dir / "s0.safetensors";
+  constexpr size_t kBytes = 4096;
+  const std::vector<uint8_t> a(kBytes, 0x11), b(kBytes, 0x22);
+  const auto write = [&](const fs::path& path, const std::vector<uint8_t>& bytes) {
+    WriteShard(path, {{"w", "F32", {int64_t(kBytes / 4)}, bytes}});
+  };
+  std::vector<uint8_t> got(kBytes);
+  const auto plan = [&] {
+    st::Checkpoint ck(dir.string());
+    return std::vector<Glm5NextUploadOp>{MakeRawDirectOp(ck, "w", got.data(), kBytes)};
+  };
+  const auto accepts = [&](const std::vector<Glm5NextUploadOp>& ops) {
+    CountingSink sink;
+    const bool threw =
+        Throws([&] { ExecuteGlm5NextStreamPlan(dir.string(), ops, Glm5NextStreamConfig{1, 4096, 4096}, sink); });
+    assert(threw == (sink.copies == 0));
+    return !threw;
+  };
+  WriteIndex(dir, {{"w", "s0.safetensors"}});
+
+  write(shard, a);
+  const auto first = plan();
+  assert(accepts(first) && got == a);
+  write(dir / "next", b);
+  fs::rename(dir / "next", shard);  // same name and size, another inode
+  assert(!accepts(first));
+
+  auto mixed = plan();
+  assert(accepts(mixed) && got == b);
+  mixed.push_back(first[0]);
+  assert(!accepts(mixed));  // two identities for one shard
+
+  const auto second = plan();
+  std::ofstream(shard, std::ios::app) << 'x';  // same inode, another size
+  assert(!accepts(second));
+
+  const auto third = plan();
+  fs::remove(shard);
+  assert(mkfifo(shard.c_str(), 0600) == 0);
+  assert(!accepts(third));
+
+  // A Hugging Face snapshot links each shard to a blob. The blob is the identity.
+  fs::remove(shard);
+  write(dir / "blob_a", a);
+  write(dir / "blob_b", b);
+  fs::create_symlink("blob_a", shard);
+  const auto linked = plan();
+  assert(accepts(linked) && got == a);
+  fs::remove(shard);
+  fs::create_symlink("blob_b", shard);
+  assert(!accepts(linked));
+  fs::remove_all(dir);
+}
+
+// SEC-17: the loader takes the shard identities before validation, compares them after it, and gives them to the
+// executor. A swap in any of the intervals stops the load.
+void TestValidatedShardMap() {
+  const fs::path dir = FreshDir("glm5_stream_map");
+  const fs::path shard = dir / "s0.safetensors";
+  const auto write = [&](const fs::path& path, uint8_t value) {
+    WriteShard(path, {{"w", "F32", {16}, std::vector<uint8_t>(64, value)}});
+  };
+  const auto swap = [&](uint8_t value) {
+    write(dir / "next", value);
+    fs::rename(dir / "next", shard);
+  };
+  WriteIndex(dir, {{"w", "s0.safetensors"}});
+  write(shard, 1);
+  const st::Checkpoint index(dir.string());
+  const auto shards = CaptureGlm5NextShards(index);
+  assert(shards.size() == 1 && shards.at("s0.safetensors").valid);
+  RequireUnchangedGlm5NextShards(index, shards);
+
+  std::vector<uint8_t> got(64);
+  const auto execute = [&](const std::vector<Glm5NextUploadOp>& ops, const Glm5NextShardIdentityMap& expected) {
+    CountingSink sink;
+    stream_detail::DefaultStageProvider* const default_stages = nullptr;
+    const bool threw = Throws([&] {
+      ExecuteGlm5NextStreamPlan(dir.string(), ops, Glm5NextStreamConfig{1, 4096, 4096}, sink, default_stages, &expected);
+    });
+    assert(threw == (sink.copies == 0));
+    return !threw;
+  };
+  const auto plan = [&] {
+    st::Checkpoint ck(dir.string());
+    return std::vector<Glm5NextUploadOp>{MakeRawDirectOp(ck, "w", got.data(), got.size())};
+  };
+  assert(execute(plan(), shards) && got[0] == 1);
+  assert(!execute(plan(), {}));  // validation did not see this shard
+  swap(2);
+  assert(Throws([&] { RequireUnchangedGlm5NextShards(index, shards); }));
+  assert(!execute(plan(), shards));  // the plan agrees with the new file, the validation does not
+
+  fs::remove(shard);
+  write(shard, 3);
+  const auto deleted = CaptureGlm5NextShards(index);
+  fs::remove(shard);  // ext4 gives the lowest free inode number to the next file
+  write(shard, 4);
+  assert(Throws([&] { RequireUnchangedGlm5NextShards(index, deleted); }));
+  assert(!execute(plan(), deleted));
+
+  fs::remove(shard);
+  assert(!CaptureGlm5NextShards(index).at("s0.safetensors").valid);
+  assert(Throws([&] { RequireUnchangedGlm5NextShards(index, shards); }));
+  assert(mkfifo(shard.c_str(), 0600) == 0);
+  assert(Throws([&] { CaptureGlm5NextShards(index); }));
+  fs::remove_all(dir);
+}
+
+// GLM5-FATAL-06: a device fault on an upload worker must follow the fatal mode of the caller. The sink has no scope.
+void TestWorkerFatalMode() {
+  const fs::path dir = FreshDir("glm5_stream_fatal");
+  WriteShard(dir / "s0.safetensors", {{"w", "F32", {16}, std::vector<uint8_t>(64)}});
+  WriteIndex(dir, {{"w", "s0.safetensors"}});
+  struct FaultSink {
+    std::atomic<int> faults{0};
+    void Copy1D(uint8_t*, const uint8_t*, size_t, int worker) {
+      if (worker == 0) {  // leave operations for a background worker
+        faults.wait(0);
+        return;
+      }
+      faults.fetch_add(1);
+      faults.notify_all();
+      crucible::Fatal(crucible::FatalKind::kDevice, 1, "simulated upload worker fault");
+    }
+    void Copy2D(uint8_t*, size_t, const uint8_t*, size_t, size_t, size_t, int worker) { Copy1D(nullptr, nullptr, 0, worker); }
+  } sink;
+  st::Checkpoint ck(dir.string());
+  std::vector<uint8_t> dst(64);
+  const std::vector<Glm5NextUploadOp> ops(8, MakeRawDirectOp(ck, "w", dst.data(), dst.size()));
+  const crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  bool caught = false;
+  try {
+    ExecuteGlm5NextStreamPlan(dir.string(), ops, Glm5NextStreamConfig{4, 4096, 4096}, sink);
+  } catch (const crucible::FatalError& e) {
+    caught = e.Kind() == crucible::FatalKind::kDevice;
+  }
+  assert(caught && sink.faults > 0);
+  fs::remove_all(dir);
+}
+
+// API-OVF-08: builders and the executor reject dimensions and byte ranges whose products wrap.
+void TestCheckedUploadRanges() {
+  const fs::path dir = FreshDir("glm5_stream_checked");
+  constexpr size_t kWrap = std::numeric_limits<size_t>::max() / 2 + 1;  // times 2 bytes is 0
+  WriteShard(dir / "s0.safetensors", {
+      {"half", "BF16", {8}, std::vector<uint8_t>(16)},
+      {"t4", "I16", {16, 16, 64}, std::vector<uint8_t>(256 * 128)},
+      {"t9", "I16", {8, 8, 144}, std::vector<uint8_t>(64 * 288)},
+      {"t_u8", "U8", {8, 8, 128}, std::vector<uint8_t>(64 * 128)},
+      {"kv", "F16", {80}, std::vector<uint8_t>(160)},
+  });
+  WriteIndex(dir, {{"half", "s0.safetensors"}, {"t4", "s0.safetensors"}, {"t9", "s0.safetensors"},
+                   {"t_u8", "s0.safetensors"}, {"kv", "s0.safetensors"}});
+  st::Checkpoint ck(dir.string());
+  std::vector<uint8_t> dst(1 << 16);
+  uint8_t* const out = dst.data();
+  assert(Throws([&] { MakeToF32Op(ck, "half", out, kWrap + 8); }));
+  assert(Throws([&] { MakeToF16Op(ck, "half", out, kWrap + 8); }));
+  assert(Throws([&] { MakeToBf16Op(ck, "half", out, kWrap + 8); }));
+  assert(!Throws([&] { MakeExl3TrellisOp(ck, "t4", out, 256, 256, 4); }));
+  assert(Throws([&] { MakeExl3TrellisOp(ck, "t4", out, -256, -256, 4); }));
+  assert(Throws([&] { MakeExl3TrellisOp(ck, "t4", out, 128, 512, 4); }));  // same bytes, another shape
+  assert(Throws([&] { MakeExl3TrellisOp(ck, "t9", out, 128, 128, 9); }));
+  assert(Throws([&] { MakeExl3TrellisOp(ck, "t_u8", out, 128, 128, 4); }));
+  assert(Throws([&] { MakeSplitKvF16Op(ck, "kv", out, out, -4, -10, -10, 1); }));
+  assert(Throws([&] { MakeSplitKvF16Op(ck, "kv", out, out, 1, std::numeric_limits<int>::max(), 1, 1); }));
+
+  // A valid first operation must not reach the device when a later one is invalid.
+  const auto good = MakeToF32Op(ck, "half", out, 8);
+  const auto rejects = [&](auto mutate) {
+    std::vector<Glm5NextUploadOp> ops{good, good};
+    mutate(ops[1]);
+    CountingSink sink;
+    const bool threw =
+        Throws([&] { ExecuteGlm5NextStreamPlan(dir.string(), ops, Glm5NextStreamConfig{1, 4096, 4096}, sink); });
+    return threw && sink.copies == 0;
+  };
+  assert(rejects([](auto& op) { op.file_offset = std::numeric_limits<uint64_t>::max() - 8; }));
+  assert(rejects([](auto& op) { op.elems = 1 << 20; }));
+  assert(rejects([](auto& op) { op.dst_bytes = 8; }));
+  assert(rejects([](auto& op) { op.kind = Glm5NextUploadOpKind::kExl3Trellis, op.p0 = op.p1 = -128, op.p2 = 4; }));
+  assert(rejects([](auto& op) { op.kind = Glm5NextUploadOpKind::kSplitKvF16, op.p0 = -1, op.p1 = -8, op.p3 = 1; }));
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
+  TestShardIdentity();
+  TestValidatedShardMap();
+  TestWorkerFatalMode();
+  TestCheckedUploadRanges();
   TestStreamingParityAndInvariants();
   TestRejectI16InFloatOpsAndChunkedConvertEviction();
   std::puts("test_glm5next_stream_loader: ok");

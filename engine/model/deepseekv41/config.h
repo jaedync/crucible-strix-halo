@@ -2,13 +2,17 @@
 // Pure host C++20 with zero HIP dependency.
 #pragma once
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
+#include <cstring>
 #include <limits>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -161,6 +165,40 @@ inline Dsv41PrefillPlan ResolveDsv41PrefillPlan(const DeepseekV41Config& cfg, in
 }
 
 namespace detail {
+
+// Owns one file descriptor, or none (-1).
+struct ScopedFd {
+  int fd = -1;
+  explicit ScopedFd(int f) : fd(f) {}
+  ~ScopedFd() {
+    if (fd >= 0) ::close(fd);
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+// A Hugging Face snapshot links config.json to ../../blobs, so the open follows symlinks. O_NONBLOCK keeps a FIFO from
+// blocking the open, and the limit bounds the parser input also when the file grows during the read.
+inline std::string ReadConfigJsonBounded(const std::string& path) {
+  constexpr size_t kMaxBytes = size_t(4) << 20;
+  const auto fail = [&](const std::string& why) -> std::string {
+    throw std::runtime_error("deepseek_v41 config: " + why + " " + st::BaseName(path));
+  };
+  const ScopedFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (file.fd < 0) return fail("cannot open (" + std::string(std::strerror(errno)) + ")");
+  struct stat sb{};
+  if (::fstat(file.fd, &sb) != 0 || !S_ISREG(sb.st_mode)) return fail("not a regular file:");
+  std::string text;
+  char buf[16384];
+  for (;;) {
+    const ssize_t got = ::read(file.fd, buf, sizeof(buf));
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) return fail("cannot read (" + std::string(std::strerror(errno)) + ")");
+    if (got == 0) return text;
+    if (static_cast<size_t>(got) > kMaxBytes - text.size()) return fail("more than 4 MiB in");
+    text.append(buf, static_cast<size_t>(got));
+  }
+}
 
 inline int ReadInt32(st::Scanner& s, const char* field) {
   const int64_t v = s.Int();
@@ -655,12 +693,8 @@ inline DeepseekV41Config ParseDeepseekV41ConfigJson(std::string_view json, const
 }
 
 inline bool IsDeepseekV41Checkpoint(const std::string& dir) {
-  std::ifstream in(dir + "/config.json");
-  if (!in.is_open()) return false;
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  const std::string text = ss.str();
   try {
+    const std::string text = detail::ReadConfigJsonBounded(dir + "/config.json");
     st::Scanner s(text, dir + "/config.json", /*recover=*/true);
     s.Expect('{');
     while (!s.Peek('}')) {
@@ -681,13 +715,7 @@ inline bool IsDeepseekV41Checkpoint(const std::string& dir) {
 
 inline DeepseekV41Config LoadDeepseekV41Config(const std::string& dir) {
   const std::string path = dir + "/config.json";
-  std::ifstream in(path);
-  if (!in.is_open()) {
-    throw std::runtime_error("deepseek_v41 config: cannot open " + path);
-  }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  return ParseDeepseekV41ConfigJson(ss.str(), path);
+  return ParseDeepseekV41ConfigJson(detail::ReadConfigJsonBounded(path), path);
 }
 
 }  // namespace crucible::deepseekv41

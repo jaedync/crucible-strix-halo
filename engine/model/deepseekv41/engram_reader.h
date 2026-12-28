@@ -32,6 +32,20 @@
 
 namespace crucible::deepseekv41 {
 
+// The file that supplied the tensor offsets of a shard. Another inode or size at the same path is another file.
+struct Dsv41ShardIdentity {
+  dev_t dev = 0;
+  ino_t ino = 0;
+  off_t size = 0;
+  bool valid = false;
+  // An open O_PATH descriptor. While it is open, the filesystem cannot give the inode number to another file.
+  std::shared_ptr<const detail::ScopedFd> pin = nullptr;
+  static Dsv41ShardIdentity Of(const struct stat& sb) noexcept { return {sb.st_dev, sb.st_ino, sb.st_size, true}; }
+  bool operator==(const Dsv41ShardIdentity& o) const noexcept {
+    return dev == o.dev && ino == o.ino && size == o.size && valid == o.valid;
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Exact FP8 E4M3FN, UE8M0FNU, and FP4 E2M1FN conversion & block quantization
 // matching ds1214/inference/kernel.py and PyTorch float8/float4 dtypes.
@@ -205,6 +219,11 @@ inline EngramBucketLayout BuildEngramBucketLayout(const DeepseekV41Config& cfg) 
   layout.num_embeddings = cfg.engram_num_embeddings;
   if (layout.layer_ids.empty() || layout.max_ngram_size <= 1 || layout.n_heads <= 0) return layout;
 
+  if (layout.layer_ids.size() != layout.num_embeddings.size() ||
+      static_cast<int64_t>(layout.max_ngram_size - 1) * layout.n_heads > std::numeric_limits<int>::max()) {
+    throw std::runtime_error("deepseek_v41 engram: invalid layer count or hash column count");
+  }
+
   const int n_layers = layout.NumLayers();
   const int n_ngrams = layout.max_ngram_size - 1;
   const int n_cols = layout.NumHashCols();
@@ -220,6 +239,9 @@ inline EngramBucketLayout BuildEngramBucketLayout(const DeepseekV41Config& cfg) 
       int64_t cur = static_cast<int64_t>(cfg.geom.engram_vocab_size) - 1;
       for (int h = 0; h < layout.n_heads; ++h) {
         cur = engram_detail::FindNextPrime(cur, seen);
+        if (cur <= 0 || cum > std::numeric_limits<int64_t>::max() - cur) {
+          throw std::runtime_error("deepseek_v41 engram: prime bucket sum exceeds int64");
+        }
         const size_t col = static_cast<size_t>(ng * layout.n_heads + h);
         layout.primes[static_cast<size_t>(li)][col] = cur;
         layout.offsets[static_cast<size_t>(li)][col] = cum;
@@ -258,6 +280,8 @@ class EngramHashState {
  public:
   using History = std::vector<int32_t>;
   static constexpr int32_t kDead = -1;
+  // The geometry check allows no longer context (max_position_embeddings). A session enforces its own, lower limit.
+  static constexpr size_t kMaxPositions = size_t(1) << 24;
 
   EngramHashState() = default;
 
@@ -267,6 +291,12 @@ class EngramHashState {
       const int v = std::max(cfg.geom.vocab_size, cfg.geom.engram_compressed_vocab_size);
       token_map.resize(static_cast<size_t>(v));
       for (int i = 0; i < v; ++i) token_map[static_cast<size_t>(i)] = i % std::max(1, cfg.geom.engram_compressed_vocab_size);
+    }
+    // A compressed id also selects the hash products, which fit in int64 only below the compressed vocabulary size.
+    for (const int id : token_map) {
+      if (id < 0 || id >= cfg.geom.engram_compressed_vocab_size) {
+        throw std::out_of_range("deepseek_v41 engram: compressed token id out of range in token_map");
+      }
     }
     token_map_ = std::move(token_map);
     const int pad_raw = cfg.geom.engram_pad_token_id;
@@ -297,36 +327,41 @@ class EngramHashState {
     if (token_mask != nullptr && token_mask->size() < input_ids.size()) {
       throw std::invalid_argument("deepseek_v41 engram: token_mask shorter than input_ids");
     }
-    const int seqlen = static_cast<int>(input_ids.size());
+    const size_t seqlen = input_ids.size();
     const int n_layers = layout_.NumLayers();
     const int n_cols = layout_.NumHashCols();
-    const int max_ng = layout_.max_ngram_size;
-    std::vector<int64_t> out(static_cast<size_t>(seqlen) * static_cast<size_t>(n_layers) * static_cast<size_t>(n_cols), 0);
-    if (seqlen == 0 || n_layers == 0 || n_cols == 0) return out;
+    const size_t max_ng = static_cast<size_t>(layout_.max_ngram_size);
+    if (seqlen == 0 || n_layers == 0 || n_cols == 0) return {};
     if (!Ready()) {
       throw std::runtime_error("deepseek_v41 engram: no compressed token map is installed (set_engram_token_map)");
     }
 
-    const size_t need = static_cast<size_t>(start_pos) + static_cast<size_t>(seqlen);
-    if (cache_.size() < need) cache_.resize(need, kDead);
-    for (int t = 0; t < seqlen; ++t) {
-      const int raw = input_ids[static_cast<size_t>(t)];
+    const size_t start = static_cast<size_t>(start_pos);
+    if (start > kMaxPositions || seqlen > kMaxPositions - start) {
+      throw std::out_of_range("deepseek_v41 engram: positions exceed the maximum context length");
+    }
+    const size_t row_hashes = static_cast<size_t>(n_layers) * static_cast<size_t>(n_cols);  // two int32 values
+    if (row_hashes > std::numeric_limits<size_t>::max() / sizeof(int64_t) / seqlen) {
+      throw std::overflow_error("deepseek_v41 engram: hash output size overflow");
+    }
+    std::vector<int64_t> out(seqlen * row_hashes, 0);
+    if (cache_.size() < start + seqlen) cache_.resize(start + seqlen, kDead);
+    for (size_t t = 0; t < seqlen; ++t) {
+      const int raw = input_ids[t];
       if (raw < 0 || static_cast<size_t>(raw) >= token_map_.size()) {
         throw std::out_of_range("deepseek_v41 engram: token id out of compressed token_map range");
       }
-      const bool alive = (token_mask == nullptr) || ((*token_mask)[static_cast<size_t>(t)] != 0);
-      cache_[static_cast<size_t>(start_pos + t)] = alive ? token_map_[static_cast<size_t>(raw)] : kDead;
+      const bool alive = (token_mask == nullptr) || ((*token_mask)[t] != 0);
+      cache_[start + t] = alive ? token_map_[static_cast<size_t>(raw)] : kDead;
     }
 
-    std::vector<int64_t> lookback(static_cast<size_t>(max_ng), pad_id_);
-    for (int t = 0; t < seqlen; ++t) {
-      const int pos = start_pos + t;
+    std::vector<int64_t> lookback(max_ng, pad_id_);
+    for (size_t t = 0; t < seqlen; ++t) {
+      const size_t pos = start + t;
       bool blocked = false;
-      for (int shift = 0; shift < max_ng; ++shift) {
-        const int src_pos = std::max(0, pos - shift);
-        const int64_t src_val = cache_[static_cast<size_t>(src_pos)];
-        blocked = blocked || (pos < shift) || (src_val == kDead);
-        lookback[static_cast<size_t>(shift)] = blocked ? pad_id_ : src_val;
+      for (size_t shift = 0; shift < max_ng; ++shift) {
+        blocked = blocked || pos < shift || cache_[pos - shift] == kDead;
+        lookback[shift] = blocked ? pad_id_ : cache_[pos - shift];
       }
       for (int li = 0; li < n_layers; ++li) {
         const auto& mults = layout_.multipliers[static_cast<size_t>(li)];
@@ -335,13 +370,11 @@ class EngramHashState {
         // Rolling int64 XOR matches PyTorch int64 bitwise_xor and Euclidean/non-negative modulo
         // (both lookback >= 0 and mults > 0 and lookback * mults <= INT64_MAX, so values are strictly >= 0).
         int64_t rolling = lookback[0] * mults[0];
-        const size_t base = (static_cast<size_t>(t) * static_cast<size_t>(n_layers) + static_cast<size_t>(li)) *
-                            static_cast<size_t>(n_cols);
-        for (int i = 1; i < max_ng; ++i) {
-          rolling ^= (lookback[static_cast<size_t>(i)] * mults[static_cast<size_t>(i)]);
-          const int ng_idx = i - 1;
+        const size_t base = t * row_hashes + static_cast<size_t>(li) * static_cast<size_t>(n_cols);
+        for (size_t i = 1; i < max_ng; ++i) {
+          rolling ^= (lookback[i] * mults[i]);
           for (int h = 0; h < layout_.n_heads; ++h) {
-            const size_t col = static_cast<size_t>(ng_idx * layout_.n_heads + h);
+            const size_t col = (i - 1) * static_cast<size_t>(layout_.n_heads) + static_cast<size_t>(h);
             const int64_t p = primes[col];
             int64_t rem = rolling % p;
             if (rem < 0) rem += p;
@@ -444,6 +477,7 @@ class EngramSsdTable {
   friend class Dsv41TensorReader;
   struct Shard {
     int fd = -1;
+    Dsv41ShardIdentity id;
     std::unordered_map<std::string, st::TensorInfo> tensors;
     Shard() = default;
     Shard(const Shard&) = delete;
@@ -453,8 +487,37 @@ class EngramSsdTable {
     }
   };
 
-  static void ReadHeader(const std::string& path, Shard& guard, bool external = false) {
-    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (external ? O_NOFOLLOW | O_NONBLOCK : 0));
+  // A checkpoint shard. A Hugging Face snapshot links it to ../../blobs, so the open follows symlinks.
+  static void ReadHeader(const std::string& path, Shard& guard) {
+    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    ReadOpenHeader(path, guard);
+  }
+
+  // Sidecar files are read below one open checkpoint directory. No component below it can be a symlink. O_PATH needs
+  // only the search permission on the directories, as a path open does.
+  static constexpr int kSidecarFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+  struct SidecarDirs {
+    detail::ScopedFd root;
+    detail::ScopedFd nested{-1};  // external_engram/, opened when the first shard is not at the root
+  };
+
+  // Only a missing root file moves the lookup to external_engram/. A symlink or an unreadable file is an error.
+  static void ReadSidecarHeader(SidecarDirs& dirs, const std::string& leaf, Shard& guard) {
+    guard.fd = ::openat(dirs.root.fd, leaf.c_str(), kSidecarFlags);
+    if (guard.fd < 0 && errno == ENOENT) {
+      if (dirs.nested.fd < 0) {
+        dirs.nested.fd = ::openat(dirs.root.fd, "external_engram", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      }
+      if (dirs.nested.fd < 0 && errno != ENOENT) {
+        throw std::runtime_error("deepseek_v41 engram: external_engram must be a directory, not a symlink or a file");
+      }
+      if (dirs.nested.fd >= 0) guard.fd = ::openat(dirs.nested.fd, leaf.c_str(), kSidecarFlags);
+    }
+    ReadOpenHeader(leaf, guard);
+  }
+
+  // Takes errno of the caller's open when guard.fd is not open.
+  static void ReadOpenHeader(const std::string& path, Shard& guard) {
     if (guard.fd < 0) {
       throw std::runtime_error("deepseek_v41 engram: cannot open " + path + ": " + std::strerror(errno));
     }
@@ -462,6 +525,7 @@ class EngramSsdTable {
     if (::fstat(guard.fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 8) {
       throw std::runtime_error("deepseek_v41 engram: invalid safetensors file " + path);
     }
+    guard.id = Dsv41ShardIdentity::Of(sb);
     // Disable kernel 128 KiB readahead amplification on 264-byte random row fetches.
     const int advice = ::posix_fadvise(guard.fd, 0, 0, POSIX_FADV_RANDOM);
     if (advice != 0) {
@@ -541,10 +605,9 @@ class EngramSsdTable {
   using ExternalMap = std::unordered_map<std::string, std::string>;
 
   // The source field is descriptive. Only local shard basenames can supply rows.
-  static ExternalMap ExternalEmbeddings(const st::Checkpoint& ck, const DeepseekV41Config& cfg) {
-    const auto path = ck.PathOf("external_engram.json");
-    Shard manifest;
-    manifest.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  static ExternalMap ExternalEmbeddings(const SidecarDirs& dirs, const DeepseekV41Config& cfg) {
+    const std::string path = "external_engram.json";
+    const detail::ScopedFd manifest(::openat(dirs.root.fd, path.c_str(), kSidecarFlags));
     if (manifest.fd < 0) {
       if (errno == ENOENT) return {};
       throw std::runtime_error("deepseek_v41: cannot open external_engram.json");
@@ -599,16 +662,16 @@ class EngramSsdTable {
              entry.first.ends_with(".engram.wkv.scale");
     });
     if (cfg.engram_layer_ids.empty() && !indexed) return;
-    const auto external = ck && !indexed ? ExternalEmbeddings(*ck, cfg) : ExternalMap{};
     // Mia's One-DGX-Spark pack stores the two external shards under external_engram/.
     // Accept either that layout or the shards at the checkpoint root.
-    std::string external_dir;
-    if (!external.empty()) {
-      const std::string manifest_path = ck->PathOf("external_engram.json");
-      const size_t slash = manifest_path.find_last_of('/');
-      external_dir = (slash == std::string::npos ? std::string(".") : manifest_path.substr(0, slash)) +
-                     "/external_engram/";
+    const bool may_have_sidecar = ck && !indexed;
+    SidecarDirs dirs{detail::ScopedFd(
+        may_have_sidecar ? ::open(ck->PathOf("").c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC) : -1)};
+    if (may_have_sidecar && dirs.root.fd < 0) {
+      throw std::runtime_error(std::string("deepseek_v41 engram: cannot open the checkpoint directory: ") +
+                               std::strerror(errno));
     }
+    const auto external = may_have_sidecar ? ExternalEmbeddings(dirs, cfg) : ExternalMap{};
 
     // Bind a tensor to the exact shard in the index. A partial split must not
     // pick up any missing rows or scales from a stale 1017 file.
@@ -619,14 +682,10 @@ class EngramSsdTable {
       const bool sidecar = !use_index && !external.empty();
       if (sidecar && !external.contains(name)) throw std::runtime_error("deepseek_v41: missing external entry " + name);
       const auto& file = use_index ? ck->IndexMap().at(name) : (sidecar ? external.at(name) : legacy);
-      std::string shard_path = (use_index || sidecar) ? ck->PathOf(file) : legacy;
-      if (sidecar && ::access(shard_path.c_str(), R_OK) != 0) {
-        const std::string nested = external_dir + file;
-        if (::access(nested.c_str(), R_OK) == 0) shard_path = nested;
-      }
       auto [it, inserted] = shards.try_emplace(file);
       Shard& shard = it->second;
-      if (inserted) ReadHeader(shard_path, shard, sidecar);
+      if (inserted && sidecar) ReadSidecarHeader(dirs, file, shard);
+      else if (inserted) ReadHeader(use_index ? ck->PathOf(file) : legacy, shard);
       auto t = shard.tensors.find(name);
       if (t == shard.tensors.end() || t->second.dtype != dtype || t->second.shape != std::vector<int64_t>{rows, cols}) {
         throw std::runtime_error("deepseek_v41 engram: missing or invalid tensor " + name);

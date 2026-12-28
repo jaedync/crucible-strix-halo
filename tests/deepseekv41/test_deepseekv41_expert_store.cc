@@ -5,6 +5,8 @@
 #include "../../engine/model/deepseekv41/expert_store.h"
 #include "../../engine/model/deepseekv41/pinned_host_buf.h"
 
+#include <sys/stat.h>
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -763,7 +766,60 @@ void TestPinnedHostBufFallbackConsumesHipError() {
   CHECK(second.pinned && second.bytes == 16384);
 }
 
+// EXPERT-IO-04: only a missing file has the placeholder digest. Every other read error stops the fingerprint.
+void TestFingerprintReadErrors() {
+  TempDir dir("fingerprint-io");
+  const fs::path file = dir.path / "quantization_config.json";
+  const auto digest_throws = [&] { return ThrowsContaining([&] { (void)Dsv41FileSha256(file.string()); }, "expert_store"); };
+  CHECK(Dsv41FileSha256(file.string()) == "-");
+  std::ofstream(dir.path / "blob", std::ios::binary) << "{}";
+  fs::create_symlink("blob", file);  // a Hugging Face snapshot links into ../../blobs
+  CHECK(Dsv41FileSha256(file.string()) == Dsv41FileSha256((dir.path / "blob").string()));
+  CHECK(Dsv41FileSha256(file.string()).size() == 64);
+  if (::geteuid() != 0) {
+    fs::permissions(dir.path / "blob", fs::perms::none);
+    CHECK(digest_throws());
+  }
+  fs::remove(file);
+  fs::create_directory(file);
+  CHECK(digest_throws());
+  fs::remove(file);
+  CHECK(::mkfifo(file.c_str(), 0600) == 0);
+  CHECK(digest_throws());
+
+  const fs::path ckpt = dir.path / "ckpt", weight = ckpt / "model.safetensors";
+  const auto fingerprint = [&] { return Dsv41CheckpointFingerprint(ckpt.string()); };
+  CHECK(ThrowsContaining([&] { (void)fingerprint(); }, "cannot list"));
+  WriteCheckpoint(ckpt);
+  const std::string bare = fingerprint();
+  fs::create_directory(weight);  // the builder also skips a directory with this name
+  CHECK(fingerprint() == bare);
+  fs::remove(weight);
+  std::ofstream(weight, std::ios::binary) << "weights";
+  CHECK(fingerprint() != bare);
+  fs::remove(weight);
+  CHECK(::mkfifo(weight.c_str(), 0600) == 0);
+  CHECK(ThrowsContaining([&] { (void)fingerprint(); }, "not a regular file"));
+}
+
+// EXPERT-OVF-05: geometry is checked before the first allocation, and the arena size does not wrap to zero.
+void TestGeometryAndSizeOverflow() {
+  TempDir dir("geometry");
+  WriteCheckpoint(dir.path / "ckpt");
+  WriteSidecar(dir.path / "sidecar", MakeSidecar(dir.path / "ckpt", 1, 1, 128, 128, {1}));
+  const auto rejects = [&](uint64_t cache, int layers, int experts, const char* text) {
+    return ThrowsContaining([&] { Dsv41ExpertStore store(Settings(dir, cache), layers, experts, 128, 128); }, text);
+  };
+  CHECK(rejects(8192, -1, 1, "invalid settings or geometry"));
+  CHECK(rejects(8192, 1, -1, "invalid settings or geometry"));
+  CHECK(rejects(8192, 0, 1, "invalid settings or geometry"));
+  CHECK(rejects(8192, 65536, 65536, "invalid settings or geometry"));
+  CHECK(rejects(std::numeric_limits<uint64_t>::max(), 1, 1, "overflow"));
+}
+
 int main() {
+  TestFingerprintReadErrors();
+  TestGeometryAndSizeOverflow();
   TestPinnedHostBufFallbackConsumesHipError();
   TestStandaloneHeaderAndBasicMetadata();
   TestManifestValidationRejectsBadSidecars();
