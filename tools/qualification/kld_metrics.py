@@ -118,8 +118,10 @@ def compact_grouped(native, candidate):
     p, q = collapse(native, left), collapse(candidate, right)
     # Removing a shared normalizer only translates the logit differences.
     # The largest absolute logit change is at least half their observed range.
-    shift = p[:-1]-q[:-1]
-    drift = max(np.ptp(shift), np.max(np.abs(shift)))/2 if len(shift) else 0.
+    # The tail log ratio lies between the smallest and largest omitted
+    # log ratios. It can expose a shift that is constant across the head.
+    shift = p-q
+    drift = max(np.ptp(shift), np.max(np.abs(shift)))/2
     return dict(scope='compact_audit', common=len(ids), lower_bound=float(kl(p, q)),
                 reverse_lower_bound=float(kl(q, p)), min_max_error=float(drift))
 

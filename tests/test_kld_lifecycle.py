@@ -137,6 +137,21 @@ def test_failed_driver_cannot_seed_resume(tmp_path):
     assert not list(options['resume'].glob('*.block'))
 
 
+def test_interrupt_after_unsuccessful_exit_cannot_publish(tmp_path):
+    wire = tmp_path/'wire'
+    wire.write_bytes(frame({'role': 2})+b''.join(blocks(tmp_path))+frame([]))
+    options = dict(keys=KEYS, role=rows.SHIP, hashes=HASHES, vocab=9, folder=tmp_path,
+                   timeout=10, env={}, resume=tmp_path/'resume', expected={'role': 2})
+    driver = 'import sys; sys.stdout.buffer.write(open(sys.argv[1],"rb").read()); sys.exit(2)'
+    wait = capture.subprocess.Popen.wait
+    def interrupted_wait(proc, *args, **kwargs):
+        assert wait(proc, *args, **kwargs) == 2
+        raise KeyboardInterrupt
+    with patch.object(capture.subprocess.Popen, 'wait', interrupted_wait), pytest.raises(KeyboardInterrupt):
+        capture.run_driver([sys.executable, '-ISc', driver, wire], **options)
+    assert not list(options['resume'].glob('*.block'))
+
+
 def test_cache_requires_private_directory(tmp_path):
     tmp_path.chmod(0o755)
     with pytest.raises(ValueError):

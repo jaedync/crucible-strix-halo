@@ -95,7 +95,7 @@ class Reader:
         return behavior
 
 
-def _receive(command, env, deadline, expected, cache, missing, output):
+def _receive(command, env, deadline, expected, cache, missing, output, persistent):
     sequences = ','.join(str(part[0].sequence) for _, part in missing)
     proc = subprocess.Popen([*command, '--sequences', sequences], env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
@@ -103,9 +103,15 @@ def _receive(command, env, deadline, expected, cache, missing, output):
         with selectors.DefaultSelector() as selector:
             reader = Reader(selector, proc.stdout, deadline)
             require(canonical(reader.frame()) == canonical(expected), 'Driver identity or flags differ')
-            for index, part in missing:
-                data = reader.read(rows.byte_size(8, cache.vocab))
-                output[index:index+8] = cache.save(part, data)
+            try:
+                for index, part in missing:
+                    data = reader.read(rows.byte_size(8, cache.vocab))
+                    output[index:index+8] = cache.save(part, data)
+            except KeyboardInterrupt:
+                if persistent and proc.poll() in (None, 0):
+                    _publish(cache, persistent, missing)
+                raise
+            # Once finalization starts, only a verified clean exit may publish.
             return reader.finish(proc)
     finally:
         proc.stdout.close()
@@ -145,12 +151,7 @@ def run_driver(command, *, keys, hashes, role, vocab, folder, timeout, env, resu
                 missing.append((index, part))
             else:
                 output[index:index+8] = prior
-        try:
-            behavior = _receive(command, env, deadline, expected, stage, missing, output)
-        except KeyboardInterrupt:
-            if persistent:
-                _publish(stage, persistent, missing)
-            raise
+        behavior = _receive(command, env, deadline, expected, stage, missing, output, persistent)
         if persistent:
             _publish(stage, persistent, missing)
         output.flags.writeable = False

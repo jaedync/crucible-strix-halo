@@ -81,6 +81,17 @@ def test_compact_grouping_uses_one_common_partition():
         m.compact_grouped(native, candidate)
 
 
+def test_tail_only_shift_bounds_logit_drift():
+    from tools.qualification import kld_rows as rows
+    native = np.zeros(260)
+    promoted = native.copy()
+    promoted[256:] = -.1
+    records = [np.array([rows.compact_row(x)], dtype=rows.COMPACT)[0] for x in (native, promoted)]
+    result = m.compact_grouped(*records)
+    assert result['min_max_error'] == pytest.approx(.05, abs=1e-14)
+    assert result['min_max_error'] > .04
+
+
 def test_regimes_ties_and_fork():
     entropy = [.1, 1.5, 0, 2] * 5
     flags = m.regimes(entropy, ['one']*20, [0]*20)
