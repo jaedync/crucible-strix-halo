@@ -106,6 +106,17 @@ def _finite(x, keys):
             raise ValueError(f'Nonfinite logits in case {key.sequence}')
 
 
+def decode_sequence(data, role, hashes, keys, vocab):
+    if len(keys) != 8 or keys[0].sequence != keys[-1].sequence or len(data) != byte_size(8, vocab):
+        raise ValueError('Expected one complete sequence')
+    prefix = _header(role, hashes, 8, vocab) + b''.join(_records(keys, vocab))
+    if not data.startswith(prefix):
+        raise ValueError(f'Wrong role, build or conditioning in case {keys[0].sequence}')
+    matrix = np.frombuffer(data, '<f4', offset=len(prefix)).reshape(8, vocab)
+    _finite(matrix, keys)
+    return matrix
+
+
 def write_rows(path, role, hashes, keys, logits, *, vocab):
     header = _header(role, hashes, len(keys), vocab)
     if logits.shape != (len(keys), vocab):

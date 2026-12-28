@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+import os
+import random
+import struct
+import sys
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from tools.kld_reference.schema import canonical
+from tools.qualification import kld_capture as capture, kld_rows as rows
+
+
+HASHES = tuple(bytes([i])*32 for i in range(4))
+KEYS = tuple(rows.Row(i, i//8, 16+i%8, i%8, 0, int(i%8 != 0), 1, i%8, bytes([i])*32) for i in range(24))
+VALUES = np.arange(24*9, dtype='<f4').reshape(24, 9)
+
+
+def blocks(tmp_path):
+    result = []
+    for i in range(3):
+        path = tmp_path/str(i)
+        part = slice(i*8, i*8+8)
+        rows.write_rows(path, rows.SHIP, HASHES, KEYS[part], VALUES[part], vocab=9)
+        result.append(path.read_bytes())
+    return result
+
+
+def test_reset_capture_fail_resume_property(tmp_path):
+    pieces = blocks(tmp_path)
+    root = tmp_path/'cache'
+    cache = capture.Cache(root, rows.SHIP, HASHES, 9)
+    rng = random.Random(20261227)
+    expected = set()
+    for _ in range(80):
+        index = rng.randrange(3)
+        part = KEYS[index*8:index*8+8]
+        if index not in expected:
+            if rng.randrange(2):
+                with pytest.raises(ValueError):
+                    cache.save(part, pieces[index][:rng.randrange(len(pieces[index]))])
+            else:
+                cache.save(part, pieces[index])
+                expected.add(index)
+        cache = capture.Cache(root, rows.SHIP, HASHES, 9)
+        assert {i for i in range(3) if cache.get(KEYS[i*8:i*8+8]) is not None} == expected
+    assert expected == {0, 1, 2}
+    assert capture.Cache(root, rows.EXACT, HASHES, 9).get(KEYS[:8]) is None
+    assert capture.Cache(root, rows.SHIP, HASHES[::-1], 9).get(KEYS[:8]) is None
+    with pytest.raises(ValueError):
+        cache.get((KEYS[0]._replace(conditioning=b'X'*32), *KEYS[1:8]))
+    path = next(root.glob('*.block'))
+    path.write_bytes(path.read_bytes()[:-1]+b'!')
+    with pytest.raises(ValueError, match='digest'):
+        for i in range(3):
+            cache.get(KEYS[i*8:i*8+8])
+
+
+def test_interrupt_atomic_boundaries(tmp_path):
+    raw = blocks(tmp_path)[0]
+    for i, target in enumerate(('os.fsync', 'os.link')):
+        cache = capture.Cache(tmp_path/f'cache{i}', rows.SHIP, HASHES, 9)
+        with patch(target, side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+            cache.save(KEYS[:8], raw)
+        assert cache.get(KEYS[:8]) is None
+    for size in (0, 1, 159, 4095, 4096, 4607, 4608, len(raw)-1):
+        with pytest.raises(ValueError):
+            cache.save(KEYS[:8], raw[:size])
+    with patch('os.fsync', side_effect=[None, KeyboardInterrupt]), pytest.raises(KeyboardInterrupt):
+        cache.save(KEYS[:8], raw)
+    np.testing.assert_array_equal(cache.get(KEYS[:8]), VALUES[:8])
+
+
+def frame(obj):
+    raw = canonical(obj)
+    return struct.pack('<I', len(raw)) + raw
+
+
+def test_driver_resume_after_interrupt(tmp_path):
+    parts = blocks(tmp_path)
+    path = tmp_path/'wire'
+    path.write_bytes(frame({'role': 2})+b''.join(parts)+frame([]))
+    options = dict(keys=KEYS, role=rows.SHIP, hashes=HASHES, vocab=9, folder=tmp_path,
+                   timeout=10, env={}, resume=tmp_path/'resume', expected={'role': 2})
+    command = [sys.executable, '-ISc', 'import sys; sys.stdout.buffer.write(open(sys.argv[1],"rb").read())', path]
+    original = capture.Cache.save
+    def interrupt(cache, keys, data):
+        if keys[0].sequence == 1:
+            raise KeyboardInterrupt
+        original(cache, keys, data)
+    with patch.object(capture.Cache, 'save', interrupt), pytest.raises(KeyboardInterrupt):
+        capture.run_driver(command, **options)
+    path.write_bytes(frame({'role': 2})+b''.join(parts[1:])+frame([]))
+    values, behavior = capture.run_driver(command, **options)
+    np.testing.assert_array_equal(values, VALUES)
+    assert behavior == []
+    # An already complete replay still requires a new receipt and successful shutdown.
+    path.write_bytes(frame({'role': 2})+frame([]))
+    np.testing.assert_array_equal(capture.run_driver(command, **options)[0], VALUES)
+
+
+def test_deadlines_receipts_early_eof_and_exit(tmp_path):
+    parts = blocks(tmp_path)
+    good = frame({'role': 2})+b''.join(parts)+frame([])
+    path = tmp_path/'wire'
+    args = dict(keys=KEYS, role=rows.SHIP, hashes=HASHES, vocab=9, folder=tmp_path,
+                timeout=10, env={}, resume=None, expected={'role': 2})
+    program = 'import sys; sys.stdout.buffer.write(open(sys.argv[1],"rb").read()); sys.exit(int(sys.argv[2]))'
+    for data, code in [(good[:-5], 0), (good+b'!', 0), (good, 2), (frame({'role': 3}), 0),
+                       (bytes([255])*4, 0), (frame({'role': 2})+parts[1], 0)]:
+        path.write_bytes(data)
+        with pytest.raises(ValueError) as exc:
+            capture.run_driver([sys.executable, '-ISc', program, path, str(code)], **args)
+        assert os.fspath(tmp_path) not in str(exc.value)
+    args['timeout'] = .01
+    with pytest.raises(TimeoutError):
+        capture.run_driver([sys.executable, '-ISc', 'import signal; signal.pause()'], **args)
+
+
+def test_cache_requires_private_directory(tmp_path):
+    tmp_path.chmod(0o755)
+    with pytest.raises(ValueError):
+        capture.Cache(tmp_path, rows.SHIP, HASHES, 9)
