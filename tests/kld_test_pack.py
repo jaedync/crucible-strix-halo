@@ -5,7 +5,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from test_kld_behavior import example_records
 from test_kld_manifest import bundle, seal
-from tools.kld_reference import corpus, freeze
+from tools.kld_reference import corpus
 from tools.kld_reference.schema import canonical, parse, sha
 from tools.qualification import kld_inputs, kld_manifest, kld_metrics as metrics, kld_rows as rows
 
@@ -54,12 +54,22 @@ def _controls(data, key):
     producer = dict(schema=1, implementation='upstream', source_sha256=sha(canonical(data['source'])),
                     corpus_id=data['corpus_id'], precision_pair=['native', 'fp32'], repeatable=True,
                     independent=True, prefix_parity=True, behavior_solvable=True)
-    faults = dict(schema=1, implementation='upstream', failures=freeze.verify_faults())
     noise = [dict(row_id=i, native_top1=0, fp32_top1=0, top1_flip=False, repeatable=True,
                   kl_native_fp32=0., kl_fp32_native=0., max_error=0., route_changes=0) for i in range(1024)]
-    return {'controls/producer.json': canonical(producer), 'controls/faults.json': canonical(faults),
+    return {'controls/producer.json': canonical(producer),
             'controls/noise.jsonl': _lines(noise),
             'controls/exclusion.json': canonical(dict(receipt, signature=key.sign(canonical(receipt)).hex()))}
+
+
+def _faults(data, signer):
+    reasons = dict(scale='scale changed the logit distribution', expert='selected expert changed',
+                   position='position ID changed', image_span='image span missing', byte='reference SHA-256 mismatch')
+    failures = {k: dict(observed=v, mutant_sha256=sha(k.encode())) for k, v in reasons.items()}
+    body = dict(schema=1, implementation='upstream', family=data['family'], failures=failures,
+                corpus_id=data['corpus_id'], source_sha256=sha(canonical(data['source'])),
+                producer_sha256=data['files']['controls/producer.json']['sha256'],
+                reference_sha256=data['files']['full/reference.kld']['sha256'])
+    return canonical(dict(body, signature=signer.sign(canonical(body)).hex()))
 
 
 def replay_pack(tmp_path, monkeypatch, *, pack='2'*64, build='9'*64):
@@ -98,8 +108,11 @@ def replay_pack(tmp_path, monkeypatch, *, pack='2'*64, build='9'*64):
     put('results/behavior.json', canonical(example_records('full')))
     put('results/receipt.json', canonical(dict(identity, build_sha256=data['build_sha256'], scope='full',
                                               rows=1024, passed=True, means=dict.fromkeys(metrics.DIRECTIONS, 0.))))
+    signer = Ed25519PrivateKey.generate()
+    put('controls/faults.json', _faults(data, signer))
     seal(root, lock, data, pack)
     reviewed = parse(lock.read_bytes())
     reviewed['entries'][0]['exclusion_key'] = key.public_key().public_bytes_raw().hex()
+    reviewed['entries'][0]['producer_key'] = signer.public_key().public_bytes_raw().hex()
     lock.write_bytes(canonical(reviewed))
     return root, lock

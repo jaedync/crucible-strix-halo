@@ -5,9 +5,7 @@ import struct
 import unicodedata
 from pathlib import Path
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
+from .evidence import verify_signature
 from .schema import MIB, bounded, canonical, contained, digest, keys, parse, require, sha
 
 WINDOW = 32
@@ -127,13 +125,8 @@ def exclude(corpus, lock, signer, *, corpus_id, tokenizer_sha256, pack_sha256, s
 def verify_receipt(receipt, public, expected):
     keys(expected, BINDINGS)
     keys(receipt, (*BINDINGS, 'signature', 'schema', 'status', 'records', 'hits', 'windows', 'calibration_windows'))
-    body = receipt.copy()
-    signature = bytes.fromhex(digest(body.pop('signature'), 128))
+    body = verify_signature(public, receipt)
     require(body['schema'] == 1 and body['status'] == 'verified' and body['hits'] == 0, UNVERIFIED)
     require(all(type(body[k]) is int and body[k] > 0 for k in ('windows', 'calibration_windows', 'records')),
             'Incomplete calibration counts')
     require(all(body[k] == digest(v) for k, v in expected.items()), 'Wrong calibration inventory')
-    try:
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(digest(public))).verify(signature, canonical(body))
-    except InvalidSignature as exc:
-        raise ValueError('Invalid exclusion signature') from exc

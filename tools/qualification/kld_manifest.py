@@ -80,10 +80,10 @@ def _entry(raw, family, pack):
     found = []
     for entry in lock['entries']:
         keys(entry, ('dataset_id', 'hf_commit', 'manifest_sha256', 'family', 'upstream_commit', 'corpus_id',
-                     'protocol_version', 'pack_sha256', 'policy_sha256', 'policy', 'calibration_sha256', 'exclusion_key'))
+                     'protocol_version', 'pack_sha256', 'policy_sha256', 'policy', 'calibration_sha256', 'exclusion_key', 'producer_key'))
         require(entry['dataset_id'] == 'jaedync/crucible-truth' and entry['family'] in VOCAB
                 and entry['protocol_version'] == '1', 'Unknown dataset or protocol')
-        for field in ('manifest_sha256', 'corpus_id', 'pack_sha256', 'calibration_sha256', 'exclusion_key'):
+        for field in ('manifest_sha256', 'corpus_id', 'pack_sha256', 'calibration_sha256', 'exclusion_key', 'producer_key'):
             digest(entry[field])
         for field in ('hf_commit', 'upstream_commit'):
             digest(entry[field], 40)

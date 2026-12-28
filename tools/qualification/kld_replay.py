@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from tools.kld_reference import exclude, freeze
+from tools.kld_reference import evidence, exclude
 from tools.kld_reference.schema import canonical, digest, keys, require, sha
 from . import kld_inputs as inputs, kld_metrics as metrics, kld_policy as policy, kld_rows as rows
 from .kld_behavior import grade_suite
@@ -17,8 +17,7 @@ def _controls(bundle):
                     corpus_id=data['corpus_id'], precision_pair=['native', 'fp32'], repeatable=True,
                     independent=True, prefix_parity=True, behavior_solvable=True)
     require(canonical(body) == canonical(expected), 'Incomplete independent producer checks')
-    controls = dict(schema=1, implementation='upstream', failures=freeze.verify_faults())
-    require(canonical(bundle.document('controls/faults.json')) == canonical(controls), 'Incomplete fault controls')
+    evidence.verify_fault_receipt(entry['producer_key'], bundle.document('controls/faults.json'), data)
     expected = dict(corpus_id=data['corpus_id'], tokenizer_sha256=data['source']['tokenizer_sha256'],
                     pack_sha256=data['pack_sha256'], calibration_sha256=entry['calibration_sha256'])
     exclude.verify_receipt(bundle.document('controls/exclusion.json'), entry['exclusion_key'], expected)

@@ -18,7 +18,7 @@ def seal(root, lock, data, pack='2'*64):
     entry = dict(dataset_id='jaedync/crucible-truth', hf_commit='4'*40, manifest_sha256=sha(raw),
                  family=data['family'], upstream_commit='1'*40, corpus_id=data['corpus_id'], protocol_version='1',
                  pack_sha256=pack, policy_sha256=sha(canonical(policy)), policy=policy,
-                 exclusion_key='5'*64, calibration_sha256='6'*64)
+                 exclusion_key='5'*64, producer_key='7'*64, calibration_sha256='6'*64)
     lock.write_bytes(canonical(dict(schema=1, entries=[entry])))
 
 
@@ -129,6 +129,29 @@ def test_traversal_and_unlisted_files(tmp_path, monkeypatch):
     name.symlink_to(tmp_path/'payload')
     with pytest.raises(ValueError):
         manifest.load(root, lock, 'qwen4', 'full')
+
+
+def test_tiny_fault_map_is_not_upstream_evidence(tmp_path, monkeypatch):
+    from kld_test_pack import replay_pack
+    from tools.kld_reference import freeze
+    from tools.qualification import kld_replay
+    root, lock = replay_pack(tmp_path, monkeypatch)
+    snapshot = manifest.load(root, lock, 'qwen4', 'full')
+    from tools.kld_reference.evidence import verify_fault_receipt
+    payload = snapshot.document('controls/faults.json')
+    verify_fault_receipt(snapshot.entry['producer_key'], payload, snapshot.manifest)
+    for name in ('corpus_id', 'source_sha256', 'producer_sha256', 'reference_sha256', 'signature'):
+        with pytest.raises(ValueError):
+            verify_fault_receipt(snapshot.entry['producer_key'], dict(payload, **{name: 'e'*len(payload[name])}),
+                                 snapshot.manifest)
+    read = manifest.Bundle.document
+    def synthetic(self, name):
+        if name == 'controls/faults.json':
+            return dict(schema=1, implementation='upstream', failures=freeze.verify_faults())
+        return read(self, name)
+    monkeypatch.setattr(manifest.Bundle, 'document', synthetic)
+    with pytest.raises(ValueError):
+        kld_replay._controls(snapshot)
 
 
 def test_duplicate_json_policy_and_scope(tmp_path, monkeypatch):
