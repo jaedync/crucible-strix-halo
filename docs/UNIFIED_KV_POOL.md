@@ -394,6 +394,9 @@ Each segment holds `256` pages (`16,384` tokens; `kQsaSegShift = 8`), up to `256
   At the start the engine logs its size and subtracts it from the free memory before it counts segments.
   Mid-decode saves every `512` tokens (`8` pages) to avoid frequent `83` to `145 MiB` GPU-to-host stalls.
   Turns ending mid-page leave up to `511` decode tokens for the next turn's prefill.
+  The checkpoint at the end of a request's shared start (`shared_prefix_tokens`) counts as an end of its text.
+  A quarter of the store is a reserve for the most recently used of these checkpoints, so a client that compacts a long chat finds its start.
+  The reserve gives way before the store passes its cap.
 - **Interleaved prefill safety**: if an interleaved decode pass pauses the prefilling slot via LIFO preemption, `PrefillBetween::abort` stops remaining layers before touching freed pages.
 
 ## GLM-5.3-Flash

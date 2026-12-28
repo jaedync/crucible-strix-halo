@@ -3296,6 +3296,67 @@ static void TestPagedCutInsideTheLaunch() {
   std::printf("PASS TestPagedCutInsideTheLaunch\n");
 }
 
+// A chat takes 30 turns and its client then compacts it. The session gives the shared start of each request to the pool, so
+// the compacted prompt finds the checkpoint at the last page boundary of the start. Without the hint it finds nothing.
+static void TestCompactedChatKeepsSharedPrefixCheckpoint() {
+  struct PooledMockEngine : MockEngine {
+    void RestorePagedPrefixState(int slot, std::span<const int> prefix) { histories[slot].assign(prefix.begin(), prefix.end()); }
+  };
+  CHECK(PagedSharedStart(4000, 700) == 640 && PagedSharedStart(4000, 255) == 0 && PagedSharedStart(4000, 0) == 0);
+  CHECK(PagedSharedStart(324, 320) == 256 && PagedSharedStart(260, 256) == 0 && PagedSharedStart(329, 320) == 320);
+  ImageSpanDesc image;
+  image.offset = 600;
+  image.end = 660;
+  CHECK(PagedSharedStart(4000, 700, std::span<const ImageSpanDesc>(&image, 1)) == 576);
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 256;
+  opts.min_segments = 2;
+  opts.max_segments = 4;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  opts.recurrent_checkpoint_bytes = 32;
+  opts.cache_budget_bytes = 8 * 32;
+  for (const bool hint : {true, false}) {
+    MockQsaKvSlab slab(64, 32, 2);
+    QsaUnifiedKvController ctrl(slab, opts);
+    PooledMockEngine engine;
+    engine.context = 65536;
+    engine.prefill_rows = 4096;
+    BatchSession<PooledMockEngine> session(engine, 2);
+    session.SetUnifiedKvPool(&ctrl);
+    ServeRequest req;
+    req.max_tokens = 2;
+    req.spec = 0;
+    req.cache_control = "auto";
+    // Both runs cut the first prompt at 640. Only one says that this is the end of a shared start.
+    if (hint) req.shared_prefix_tokens = 700;
+    else req.cache_breakpoints = {640};
+    uint64_t id = 0;
+    const auto ask = [&] {
+      const size_t cached = session.Open(++id, req, true).at(0).cached_tokens;
+      while (session.Prefill(id).empty()) {}
+      session.Close(id);
+      CHECK(ctrl.CheckpointStoreSizeForTest() <= 8);
+      return cached;
+    };
+    const auto start = MakeTokens(1, 700);
+    req.ids = start;
+    const auto add = [&](int first, size_t count) {
+      for (const int token : MakeTokens(first, count)) req.ids.push_back(token);
+    };
+    add(5000, 310);
+    CHECK(ask() == 0);
+    for (int turn = 0; turn < 30; ++turn) {
+      add(10000 + 1000 * turn, 1000);
+      CHECK(ask() + 1000 + 2 * kKvPageTokens > req.ids.size());
+    }
+    req.ids = start;
+    add(90000, 500);
+    CHECK(ask() == (hint ? 640u : 0u));
+  }
+  std::printf("PASS TestCompactedChatKeepsSharedPrefixCheckpoint\n");
+}
+
 // Solo multi-turn Qwen4 session adding 128..512 tokens per turn saves a recurrent checkpoint at
 // each 64-token boundary (< prompt_len with > kMaxRows tail), while multi-request PrefillBatch
 // keeps the 1024-token floor so short prompts stay batched in one launch.
@@ -4056,6 +4117,7 @@ int main() {
   TestBackoffSuppressesLowWaterProbesWithZeroColdPages();
   TestPagedPrefillCutAndNearEndReuse();
   TestPagedCutInsideTheLaunch();
+  TestCompactedChatKeepsSharedPrefixCheckpoint();
   TestPdAdmissionAndPromotePrefixReuse();
   TestPrefillCheckpointsBreakpointsPeriodicAndExactMode();
   TestResidentCheckpointLruPromotionUnderBurst();

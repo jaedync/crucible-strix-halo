@@ -24,6 +24,14 @@ inline constexpr size_t kPagedSharedMinTokens = 4 * kKvPageTokens;
 inline constexpr size_t kPagedPreTailMinTokens = 1024;
 inline constexpr size_t kPrefillBatchShortPromptRows = 1024;
 
+// The page boundary where PagedPrefillCut ends a chunk for the shared start of a prompt, or 0. The pool keeps the
+// checkpoint there longer (QsaUnifiedKvController::MarkSharedStart).
+inline size_t PagedSharedStart(size_t prompt_len, int shared_prefix_tokens, std::span<const ImageSpanDesc> images = {}) {
+  if (shared_prefix_tokens < int(kPagedSharedMinTokens)) return 0;
+  return AlignSafeCheckpointPos(size_t(shared_prefix_tokens), kPagedSharedMinTokens, prompt_len, images, prompt_len,
+                                size_t(kMaxRows));
+}
+
 // Returns a smaller bulk prefill row count when unified paged KV should end a chunk on a 64-token
 // page boundary to persist a reusable GDN checkpoint (explicit cache_breakpoints, opt-in periodic
 // checkpoints, an explicit/inferred shared prefix boundary >= 256 tokens, or a pre-tail page

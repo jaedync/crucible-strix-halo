@@ -43,8 +43,9 @@ struct Rig {
   explicit Rig(const QsaKvPoolOptions& opts) : slab(kPageBytes, kStateBytes, opts.max_slots), ctrl(slab, opts) {
     ctrl.SetHostPressureOverrideForTest(HostWith(64ULL << 30));
   }
-  QsaOpenResult Open(uint64_t id, int slot, const std::vector<int32_t>& ids, const char* cache = "auto") {
-    return ctrl.OpenRequest(id, slot, id, kLocalTenant, ids, {}, cache);
+  QsaOpenResult Open(uint64_t id, int slot, const std::vector<int32_t>& ids, const char* cache = "auto",
+                     size_t shared_start = 0) {
+    return ctrl.OpenRequest(id, slot, id, kLocalTenant, ids, {}, cache, std::numeric_limits<size_t>::max(), shared_start);
   }
   // A pass wrote the rows below `rows`. At a page end the state gets a checkpoint.
   void Write(int slot, size_t rows, uint8_t state = 0) {
@@ -198,16 +199,17 @@ struct Chats {
     rig.ctrl.SaveRecurrentCheckpointAt(0, end);
   }
   // Runs one request as the server does: a checkpoint at the end of each prefill launch, one near the end of the prompt
-  // and one near the end of the answer. Returns how many tokens of the prompt it computed.
-  size_t Ask(Text& text, size_t answer) {
-    const auto open = rig.Open(++request, 0, text);
+  // and one near the end of the answer. `shared` is the page boundary at the end of the shared start: the prefill cuts
+  // there too. Returns how many tokens of the prompt it computed.
+  size_t Ask(Text& text, size_t answer, size_t shared = 0) {
+    const auto open = rig.Open(++request, 0, text, "auto", shared);
     CHECK(open.ok);
     rig.ctrl.RestoreSlotRecurrentCheckpoint(0);
     if (open.matched_tokens) CHECK(rig.slab.ReadGdn(0)[0] == uint8_t(text[open.matched_tokens - 1]));
     const size_t computed = text.size() - open.matched_tokens;
     const size_t cut = (text.size() - 1) / kKvPageTokens * kKvPageTokens;
     for (size_t row = open.matched_tokens; row < cut;) {
-      row = std::min(row + kLaunchRows, cut);
+      row = std::min(row + kLaunchRows, row < shared ? std::min(shared, cut) : cut);
       rig.ctrl.CanonicalizeCompleted(0, row);
       Save(text, row);
     }
@@ -288,6 +290,131 @@ void TestSharedStartSavedLateKeepsItsCheckpoint() {
   auto fresh = start;
   chats.Add(fresh, 100);
   CHECK(chats.Ask(fresh, 10) <= 100 + kKvPageTokens);
+}
+
+// One chat grows and its client then compacts it: the next prompt is the shared start, a summary and the last messages. No
+// other request goes back to the end of the start, so the tree does not show that it is an end. The request names it.
+// Without that, the store drops the checkpoint there and the client computes the start again. In the second round another
+// client names a new start with each message, so the chat keeps its place in the reserve only because it uses it.
+void TestCompactedChatFindsItsSharedStart() {
+  constexpr size_t kStart = 204 * kKvPageTokens;
+  Chats chats(14);
+  const auto start = chats.New(kStart);
+  auto chat = start;
+  chats.Add(chat, 2000);
+  CHECK(chats.Ask(chat, 130, kStart) == kStart + 2000);
+  for (int compaction = 0; compaction < 2; ++compaction) {
+    for (int message = 0; message < 60; ++message) {
+      chats.Add(chat, 1500);
+      CHECK(chats.Ask(chat, 130, kStart) <= 1500 + 130 + kKvPageTokens);
+      if (compaction) {
+        auto other = chats.New(1024);
+        chats.Add(other, 100);
+        chats.Ask(other, 70, 1024);
+      }
+      CHECK(chats.rig.ctrl.CheckpointStoreSizeForTest() <= 14);
+    }
+    chat = start;
+    chats.Add(chat, 5000);
+    CHECK(chats.Ask(chat, 130, kStart) == 5000);
+  }
+  chats.rig.ctrl.Pool().CheckInvariants();
+}
+
+// Each request of a chat counts as a use of its start: an append on a held slot, and an open that matches a later
+// checkpoint. The starts of other requests come later and would else take the two places that this store reserves.
+void TestEachRequestUsesItsSharedStart() {
+  for (const bool holds_slot : {true, false}) {
+    auto opts = SmallPool(2, 256, 1);
+    opts.cache_budget_bytes = 8 * kStateBytes;
+    Rig rig(opts);
+    const auto start = MakeTokens(1, 320);
+    auto chat = start;
+    for (const int token : MakeTokens(5000, 321)) chat.push_back(token);
+    CHECK(rig.Open(1, 0, chat, "auto", 320).ok);
+    rig.Write(0, 320, 1);
+    rig.Write(0, 640, 2);
+    rig.ctrl.CanonicalizeCompleted(0, chat.size());
+    for (int i = 0; i < 12; ++i) {
+      CHECK(rig.Open(uint64_t(10 + i), 1, MakeTokens(1000 * (i + 10), 640), "auto", 256).ok);
+      rig.Write(1, 256, 3);
+      rig.Write(1, 640, 4);
+      rig.ctrl.ReleaseSlot(1, 640, /*keep_in_cache=*/true);
+      if (holds_slot) {
+        CHECK(rig.ctrl.ExtendPrompt(0, MakeTokens(90000 + 10 * i, 10)));
+      } else {
+        rig.ctrl.ReleaseSlot(0, chat.size(), /*keep_in_cache=*/true);
+        CHECK(rig.Open(uint64_t(100 + i), 0, chat, "auto", 320).matched_tokens == 640);
+        rig.ctrl.CanonicalizeCompleted(0, chat.size());
+      }
+      CHECK(LinksOf(rig.ctrl, start).contains(320) && rig.ctrl.CheckpointStoreSizeForTest() <= 8);
+    }
+  }
+}
+
+// Clients that name many different starts get only the reserve, a quarter of the store. The newest ones stay, the others
+// compete as every checkpoint does, and the store never passes its cap.
+void TestManySharedStartsGetOnlyTheReserve() {
+  Chats chats(12);
+  auto chat = chats.New(20000);
+  chats.Ask(chat, 130);
+  std::vector<Chats::Text> starts;
+  for (int i = 0; i < 20; ++i) {
+    starts.push_back(chats.New(1024));
+    auto text = starts.back();
+    chats.Add(text, 100);
+    CHECK(chats.Ask(text, 70, 1024) == 1124);
+    CHECK(chats.rig.ctrl.CheckpointStoreSizeForTest() <= 12);
+  }
+  chats.Add(chat, 50);
+  CHECK(chats.Ask(chat, 130) <= 50 + 130 + kKvPageTokens);  // the reserve leaves room for a chat that names no start
+  for (int message = 0; message < 60; ++message) {
+    chats.Add(chat, 3000);
+    CHECK(chats.Ask(chat, 130) <= 3000 + kKvPageTokens);
+    CHECK(chats.rig.ctrl.CheckpointStoreSizeForTest() == 12);
+  }
+  for (size_t i = 0; i < starts.size(); ++i)
+    CHECK(LinksOf(chats.rig.ctrl, starts[i]).contains(1024) == (i + 3 >= starts.size()));
+  chats.rig.ctrl.Pool().CheckInvariants();
+}
+
+// A shared start outside the reserve counts in full, as each end of a text does: here it is far before the end of its chat,
+// and it saves more tokens than the newer request that leaves in its place.
+void TestASharedStartOutsideTheReserveCountsInFull() {
+  for (const bool named : {true, false}) {
+    Rig rig(SmallPool(1, 256, 1));
+    const auto chat = MakeTokens(1, 8832), other = MakeTokens(20000, 64), quick = MakeTokens(30000, 192);
+    CHECK(rig.Open(1, 0, chat, "auto", named ? 640 : 0).ok);
+    rig.Write(0, 640, 1);
+    rig.Write(0, 8832, 2);
+    rig.ctrl.ReleaseSlot(0, 8832, /*keep_in_cache=*/true);
+    CHECK(rig.Open(2, 0, other, "auto", 64).ok);  // it takes the only place of the reserve
+    rig.Write(0, 64, 3);
+    rig.ctrl.ReleaseSlot(0, 64, /*keep_in_cache=*/true);
+    rig.Seed(3, quick, 4);
+    rig.Seed(4, MakeTokens(40000, 192), 5);
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && LinksOf(rig.ctrl, other).contains(64));
+    CHECK(LinksOf(rig.ctrl, chat).contains(640) == named && LinksOf(rig.ctrl, quick).contains(192) != named);
+  }
+}
+
+// The reserve gives way when each other checkpoint is in use: the store must not pass its cap for a shared start.
+void TestTheReserveGoesBeforeTheCap() {
+  Rig rig(SmallPool(4, 64, 1));
+  const auto start = MakeTokens(500, 320);
+  CHECK(rig.Open(1, 0, start, "auto", 320).ok);
+  rig.Write(0, 320, 1);
+  rig.ctrl.ReleaseSlot(0, 320, /*keep_in_cache=*/true);
+  for (int i = 1; i <= 3; ++i) {
+    auto ids = MakeTokens(1000 * i, 64);
+    rig.Seed(uint64_t(1 + i), ids, uint8_t(1 + i));
+    ids.push_back(7);
+    CHECK(rig.Open(uint64_t(10 + i), i, ids).matched_tokens == 64);
+  }
+  CHECK(LinksOf(rig.ctrl, start).contains(320) && rig.ctrl.CheckpointStoreSizeForTest() == 4);
+  rig.Seed(20, MakeTokens(9000, 64), 20);
+  CHECK(!LinksOf(rig.ctrl, start).contains(320) && rig.ctrl.CheckpointStoreSizeForTest() == 4);
+  for (int i = 1; i <= 3; ++i) rig.ctrl.RestoreSlotRecurrentCheckpoint(i);
 }
 
 // Short requests that no client continues fill the store. A long conversation saves more tokens than any of them.
@@ -828,6 +955,11 @@ int main() {
       {"IdleConversationKeepsItsCheckpoint", TestIdleConversationKeepsItsCheckpoint},
       {"SharedStartKeepsItsCheckpoint", TestSharedStartKeepsItsCheckpoint},
       {"SharedStartSavedLateKeepsItsCheckpoint", TestSharedStartSavedLateKeepsItsCheckpoint},
+      {"CompactedChatFindsItsSharedStart", TestCompactedChatFindsItsSharedStart},
+      {"EachRequestUsesItsSharedStart", TestEachRequestUsesItsSharedStart},
+      {"ManySharedStartsGetOnlyTheReserve", TestManySharedStartsGetOnlyTheReserve},
+      {"ASharedStartOutsideTheReserveCountsInFull", TestASharedStartOutsideTheReserveCountsInFull},
+      {"TheReserveGoesBeforeTheCap", TestTheReserveGoesBeforeTheCap},
       {"ShortRequestsKeepALongConversation", TestShortRequestsKeepALongConversation},
       {"OldConversationsLeaveTheStore", TestOldConversationsLeaveTheStore},
       {"TheNextCheckpointTakesOverTheTokens", TestTheNextCheckpointTakesOverTheTokens},
