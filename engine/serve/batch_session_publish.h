@@ -264,17 +264,19 @@ void BatchSession<E>::Close(uint64_t id) {
   RequireHealthy();
   const auto found = active_.find(id);
   if (found == active_.end()) throw std::invalid_argument("request is not active");
-  if (cache_.expect) cache_.expect(found->second->options, found->second->slot, 0);
-  const int slot = found->second->slot;
-  const size_t written = found->second->last >= 0
-                             ? (kv_pool_ ? kv_pool_->SlotTokenCount(slot) : found->second->cursor)
-                             : found->second->cursor;
-  if (kv_pool_) kv_pool_->ReleaseSlot(slot, written, /*keep_in_cache=*/true);
-  slot_used_[size_t(slot)] = ++resident_tick_;
-  MarkSlotLoopIdle(slot);
-  const bool spec = found->second->spec;
-  active_.erase(found);
-  if (spec) spec_.close(id);
+  DeviceUpdate([&] {
+    if (cache_.expect) cache_.expect(found->second->options, found->second->slot, 0);
+    const int slot = found->second->slot;
+    const size_t written = found->second->last >= 0
+                               ? (kv_pool_ ? kv_pool_->SlotTokenCount(slot) : found->second->cursor)
+                               : found->second->cursor;
+    if (kv_pool_) kv_pool_->ReleaseSlot(slot, written, /*keep_in_cache=*/true);
+    slot_used_[size_t(slot)] = ++resident_tick_;
+    MarkSlotLoopIdle(slot);
+    const bool spec = found->second->spec;
+    active_.erase(found);
+    if (spec) spec_.close(id);
+  });
 }
 
 // Runs after the command's last publication and draft settle, so every stream holds its final state.
