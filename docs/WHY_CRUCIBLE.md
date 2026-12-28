@@ -91,5 +91,7 @@ Crucible instead runs optional addons inside one shared engine instance with zer
 - **Looped recurrent-depth adapters (`T=2..8`):** Re-runs the core transformer layers for `T` passes (`2` through `8`) through typed layer-schedule and LoRA delta hooks.
   Each loop pass uses a disjoint logical KV and GDN state layer ID so pass states never overwrite base layers.
   Mixed batches separate stock (`T=1`) steps from looped (`T=2..8`) steps cleanly.
-- **Isolated prefix-cache tenants:** Every request builds a canonical `AddonSet` and derives a deterministic 32-byte SHA-256 `StateTenant`.
-  Stock requests, abliterated requests, and looped `T=2..8` requests each occupy an isolated prefix-cache tenant, so cached states never bleed across modes.
+- **Isolated prefix-cache tenants:** Every request builds a canonical `AddonSet`.
+  Stock requests keep their base `StateTenant` unchanged (32 zero bytes for the local tenant).
+  Requests with active addons derive a deterministic 32-byte SHA-256 `StateTenant` (`engine/runtime/addon_pipeline.cc`).
+  Stock, abliterated, and looped `T=2..8` requests each occupy an isolated prefix-cache tenant, so cached states never mix across modes.

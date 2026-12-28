@@ -1,7 +1,8 @@
 # How it got fast
 
 This page explains six ideas behind the speed of Crucible. Each idea has a short text, one number, and a link.
-The numbers are from [Results](RESULTS.md). The rival numbers are in [Rivals](RIVALS.md).
+The current five-family sweep is in [Benchmarks](BENCHMARKS.md). The Flash-Next release ladder is in
+[Results](RESULTS.md), and the rival comparison is in [Rivals](RIVALS.md).
 
 ## 1. Read fewer bytes
 
@@ -59,7 +60,8 @@ The server keeps the model state of the earlier turns. A later turn computes onl
 - An optional disk tier keeps conversations across a restart.
 
 [Session replay](SESSION_REPLAY.md) explains the cache and lists the cases in which a cache hit gives other tokens than a cold prompt.
-A cold prompt is still slow: the first 32K tokens need about 18 s. The cache helps only after the first turn.
+A cold prompt still takes time. On Flash-Next 4.05 bpw, a cold 32K prompt takes 14.18 s in the v0.58.2 performance
+sweep ([Benchmarks](BENCHMARKS.md)). The cache helps only after the first turn.
 
 ## 5. Keep the output exact
 
@@ -92,6 +94,6 @@ A GPU is idle between small kernels. Two changes use this time.
 
 ## What is not solved
 
-Halogen is faster at one-session decode and at cold prefill ([Rivals](RIVALS.md)). Crucible has room left:
-serial decode uses 70% to 77% of the measured memory bandwidth, and cold prefill is at 53% to 56% of the estimated
-compute ceiling (Oct 22 audit). The [roadmap](ROADMAP.md) lists the next steps.
+In the Oct 2026 comparison ([Rivals](RIVALS.md)), Halogen is faster at one-session decode and cold prefill. Crucible
+has room left: serial decode uses 70% to 77% of the measured memory bandwidth, and cold prefill is at 53% to 56% of the
+estimated compute ceiling (Oct 22 audit). The [roadmap](ROADMAP.md) lists the next steps.
