@@ -3,14 +3,13 @@
 #pragma once
 
 #include "../../exl3/safetensors.h"
+#include "family.h"
 #include "geometry.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <fstream>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 #include <set>
 #include <string>
@@ -203,32 +202,40 @@ inline constexpr bool ValidateMtpAgainstTarget(const Inkling2MtpGeometry& mtp,
 // Parses `mtp_config` (plus parent `text_config` vocab sizes) from config.json. Fails closed on any missing
 // or unsupported field (including any markov_head_type other than "rnn_hidden").
 inline Inkling2MtpGeometry ParseMtpConfigJson(const std::string& config_path) {
-  std::ifstream f(config_path, std::ios::binary);
-  if (!f) throw std::runtime_error("inkling2 mtp: cannot open " + config_path);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  const std::string text = ss.str();
+  const std::string text = ReadConfigFileBounded(config_path);
 
   Inkling2MtpGeometry g;
   bool saw_mtp = false;
   bool saw_markov_type = false;
   std::string markov_head_type;
+  bool has_top_vocab = false;
+  bool has_top_unpadded = false;
+  bool has_text_vocab = false;
+  bool has_text_unpadded = false;
+  bool has_mtp_vocab = false;
+  bool has_mtp_unpadded = false;
   int top_vocab = 0;
   int top_unpadded = 0;
+  int text_vocab = 0;
+  int text_unpadded = 0;
   int mtp_vocab = 0;
   int mtp_unpadded = 0;
 
-  auto parse_vocab_obj = [&](st::Scanner& s, bool allow_override) {
+  auto parse_vocab_obj = [&](st::Scanner& s) {
+    std::set<std::string> text_fields;
     s.Expect('{');
     while (!s.Peek('}')) {
       const std::string key = s.Str();
       s.Expect(':');
+      if (!text_fields.insert(key).second) {
+        throw std::runtime_error("inkling2 mtp: duplicate text_config field " + key);
+      }
       if (key == "vocab_size") {
-        const int v = ReadJsonInt32(s, "vocab_size");
-        if (allow_override || top_vocab == 0) top_vocab = v;
+        has_text_vocab = true;
+        text_vocab = ReadJsonInt32(s, "vocab_size");
       } else if (key == "unpadded_vocab_size") {
-        const int v = ReadJsonInt32(s, "unpadded_vocab_size");
-        if (allow_override || top_unpadded == 0) top_unpadded = v;
+        has_text_unpadded = true;
+        text_unpadded = ReadJsonInt32(s, "unpadded_vocab_size");
       } else {
         s.Skip();
       }
@@ -259,8 +266,10 @@ inline Inkling2MtpGeometry ParseMtpConfigJson(const std::string& config_path) {
       } else if (key == "intermediate_size") {
         g.intermediate = ReadJsonInt32(s, "intermediate_size");
       } else if (key == "vocab_size") {
+        has_mtp_vocab = true;
         mtp_vocab = ReadJsonInt32(s, "vocab_size");
       } else if (key == "unpadded_vocab_size") {
+        has_mtp_unpadded = true;
         mtp_unpadded = ReadJsonInt32(s, "unpadded_vocab_size");
       } else if (key == "max_position_embeddings") {
         g.max_context = ReadJsonInt32(s, "max_position_embeddings");
@@ -314,21 +323,27 @@ inline Inkling2MtpGeometry ParseMtpConfigJson(const std::string& config_path) {
     s.Expect('}');
   };
 
+  std::set<std::string> top_fields;
   st::Scanner s(text, config_path, /*recover=*/true);
   s.Expect('{');
   while (!s.Peek('}')) {
     const std::string key = s.Str();
     s.Expect(':');
-    if (key == "text_config" && s.Peek('{')) {
-      parse_vocab_obj(s, /*allow_override=*/true);
-    } else if (key == "mtp_config" && s.Peek('{')) {
+    if (!top_fields.insert(key).second) {
+      throw std::runtime_error("inkling2 mtp: duplicate top-level field " + key);
+    }
+    if (key == "text_config") {
+      if (!s.Peek('{')) throw std::runtime_error("inkling2 mtp: text_config must be a JSON object");
+      parse_vocab_obj(s);
+    } else if (key == "mtp_config") {
+      if (!s.Peek('{')) throw std::runtime_error("inkling2 mtp: mtp_config must be a JSON object");
       parse_mtp_obj(s);
     } else if (key == "vocab_size") {
-      const int v = ReadJsonInt32(s, "vocab_size");
-      if (top_vocab == 0) top_vocab = v;
+      has_top_vocab = true;
+      top_vocab = ReadJsonInt32(s, "vocab_size");
     } else if (key == "unpadded_vocab_size") {
-      const int v = ReadJsonInt32(s, "unpadded_vocab_size");
-      if (top_unpadded == 0) top_unpadded = v;
+      has_top_unpadded = true;
+      top_unpadded = ReadJsonInt32(s, "unpadded_vocab_size");
     } else {
       s.Skip();
     }
@@ -342,8 +357,22 @@ inline Inkling2MtpGeometry ParseMtpConfigJson(const std::string& config_path) {
     throw std::runtime_error("inkling2 mtp: unsupported markov_head_type \"" + markov_head_type +
                              "\" (expected \"rnn_hidden\")");
   }
-  g.vocab = mtp_vocab > 0 ? mtp_vocab : top_vocab;
-  g.unpadded_vocab = mtp_unpadded > 0 ? mtp_unpadded : (top_unpadded > 0 ? top_unpadded : g.vocab);
+  if (has_mtp_vocab) {
+    g.vocab = mtp_vocab;
+  } else if (has_text_vocab) {
+    g.vocab = text_vocab;
+  } else if (has_top_vocab) {
+    g.vocab = top_vocab;
+  }
+  if (has_mtp_unpadded) {
+    g.unpadded_vocab = mtp_unpadded;
+  } else if (has_text_unpadded) {
+    g.unpadded_vocab = text_unpadded;
+  } else if (has_top_unpadded) {
+    g.unpadded_vocab = top_unpadded;
+  } else {
+    g.unpadded_vocab = g.vocab;
+  }
   if (!g.IsValid()) {
     throw std::runtime_error("inkling2 mtp: parsed mtp_config failed geometry validation");
   }

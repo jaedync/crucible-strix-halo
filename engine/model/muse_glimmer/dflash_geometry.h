@@ -12,13 +12,14 @@
 
 #include "../../exl3/safetensors.h"
 #include "../../runtime/dflash_tree.h"
+#include "family.h"
 #include "geometry.h"
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -95,7 +96,7 @@ struct MuseGlimmerDFlashGeometry {
     if (int64_t(kv_heads) * int64_t(head_dim) > kMaxInt) return false;
     if (int64_t(num_taps) * int64_t(hidden) > kMaxInt) return false;
     if (int64_t(2) * int64_t(conv_taps) * int64_t(hidden / conv_group_size) > kMaxInt) return false;
-    return max_context > 0;
+    return max_context > 0 && sliding_window <= max_context;
   }
 
   constexpr bool operator==(const MuseGlimmerDFlashGeometry&) const = default;
@@ -178,7 +179,45 @@ inline constexpr int DFlashTapAfterLayer(const MuseGlimmerDFlashGeometry& d, int
 // Fixed BF16 sliding-window K+V ring bytes per stream across all draft layers (40 MiB for Muse-Glimmer-1.5).
 inline constexpr uint64_t DFlashRingKvBytes(const MuseGlimmerDFlashGeometry& d) noexcept {
   if (!d.IsValid()) return 0;
-  return uint64_t(d.layers) * uint64_t(d.sliding_window) * 2ULL * uint64_t(d.KvDim()) * 2ULL;
+  const auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+    if (a == 0 || b == 0) return 0;
+    if (a > std::numeric_limits<uint64_t>::max() / b) return std::numeric_limits<uint64_t>::max();
+    return a * b;
+  };
+  const uint64_t per_tok = sat_mul(sat_mul(2ULL, uint64_t(d.KvDim())), 2ULL);
+  return sat_mul(sat_mul(uint64_t(d.layers), uint64_t(d.sliding_window)), per_tok);
+}
+
+inline size_t CheckedAddBytes(size_t a, size_t b) {
+  if (a > std::numeric_limits<size_t>::max() - b) {
+    throw std::overflow_error("muse_glimmer: byte sum overflow");
+  }
+  return a + b;
+}
+
+inline size_t CheckedMulBytes(size_t a, size_t b) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    throw std::overflow_error("muse_glimmer: byte size overflow");
+  }
+  return a * b;
+}
+
+inline size_t CheckedMul3(size_t a, size_t b, size_t c) { return CheckedMulBytes(CheckedMulBytes(a, b), c); }
+
+inline size_t CheckedAlignUp(size_t n, size_t align) {
+  if (align == 0 || (align & (align - 1)) != 0) {
+    throw std::invalid_argument("muse_glimmer: alignment must be a power of two");
+  }
+  return CheckedAddBytes(n, align - 1) & ~(align - 1);
+}
+
+inline size_t Align256(size_t n) { return CheckedAlignUp(n, 256u); }
+
+inline int CheckedIntSize(size_t n) {
+  if (n > size_t(std::numeric_limits<int>::max())) {
+    throw std::overflow_error("muse_glimmer: dimension exceeds int32 range");
+  }
+  return int(n);
 }
 
 // ---- Host + device numeric helpers ----------------------------------------------------------------
@@ -243,7 +282,10 @@ inline MuseGlimmerDFlashGeometry ParseDFlashConfigText(const std::string& text, 
   g.final_logit_softcap = 0.0f;
   std::set<std::string> seen;
   bool arch_ok = false, causal_false = false, swa_on = false, act_silu = false, no_bias = false, untied = false;
-  bool rope_default = false, layer_types_ok = false;
+  bool saw_rope_params = false, saw_rope_type = false, rope_type_ok = false;
+  bool saw_param_rope_theta = false, saw_top_rope_theta = false;
+  float param_rope_theta = 0.0f, top_rope_theta = 0.0f;
+  bool layer_types_ok = false;
   int num_target_layers = -1;
   int n_layer_types = 0;
 
@@ -282,6 +324,7 @@ inline MuseGlimmerDFlashGeometry ParseDFlashConfigText(const std::string& text, 
   };
 
   auto parse_rope = [&](st::Scanner& sc) {
+    saw_rope_params = true;
     sc.Expect('{');
     while (!sc.Peek('}')) {
       const std::string key = sc.Str();
@@ -289,9 +332,15 @@ inline MuseGlimmerDFlashGeometry ParseDFlashConfigText(const std::string& text, 
       if (!seen.insert("rope_parameters." + key).second) {
         throw std::runtime_error("muse_glimmer dflash: duplicate " + key);
       }
-      if (key == "rope_theta") g.rope_theta = float(sc.Real());
-      else if (key == "rope_type") rope_default = (sc.Str() == "default");
-      else throw std::runtime_error("muse_glimmer dflash: unsupported rope_parameters field " + key);
+      if (key == "rope_theta") {
+        saw_param_rope_theta = true;
+        param_rope_theta = float(sc.Real());
+      } else if (key == "rope_type") {
+        saw_rope_type = true;
+        rope_type_ok = (sc.Str() == "default");
+      } else {
+        throw std::runtime_error("muse_glimmer dflash: unsupported rope_parameters field " + key);
+      }
       sc.Separator('}');
     }
     sc.Expect('}');
@@ -331,8 +380,8 @@ inline MuseGlimmerDFlashGeometry ParseDFlashConfigText(const std::string& text, 
     else if (key == "max_position_embeddings") g.max_context = DFlashJsonInt(s, "max_position_embeddings");
     else if (key == "rms_norm_eps") g.rms_norm_eps = float(s.Real());
     else if (key == "rope_theta") {
-      g.rope_theta = float(s.Real());
-      rope_default = true;
+      saw_top_rope_theta = true;
+      top_rope_theta = float(s.Real());
     } else if (key == "sliding_window") g.sliding_window = DFlashJsonInt(s, "sliding_window");
     else if (key == "num_target_layers") num_target_layers = DFlashJsonInt(s, "num_target_layers");
     else if (key == "is_causal") causal_false = !DFlashJsonBool(s);
@@ -355,7 +404,18 @@ inline MuseGlimmerDFlashGeometry ParseDFlashConfigText(const std::string& text, 
   require(act_silu, "hidden_act must be silu");
   require(no_bias, "attention_bias must be false");
   require(untied, "tie_word_embeddings must be false");
-  require(rope_default, "rope_parameters.rope_type must be default");
+  require(saw_rope_params || saw_top_rope_theta, "rope_parameters or rope_theta is required");
+  if (saw_rope_params) {
+    require(saw_rope_type && rope_type_ok, "rope_parameters.rope_type must be default");
+  }
+  if (saw_param_rope_theta && saw_top_rope_theta) {
+    require(param_rope_theta == top_rope_theta, "conflicting rope_theta values");
+  }
+  if (saw_param_rope_theta) {
+    g.rope_theta = param_rope_theta;
+  } else if (saw_top_rope_theta) {
+    g.rope_theta = top_rope_theta;
+  }
   require(num_target_layers == target.layers, "num_target_layers must match target layer count");
   require(g.IsValid(), "geometry failed validation");
   require(ValidateDFlashAgainstTarget(g, target), "geometry does not match target");
@@ -363,19 +423,7 @@ inline MuseGlimmerDFlashGeometry ParseDFlashConfigText(const std::string& text, 
 }
 
 inline MuseGlimmerDFlashGeometry ParseDFlashConfigJson(const std::string& path, const MuseGlimmerGeometry& target) {
-  constexpr size_t kMaxConfigBytes = 1ULL << 20;
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("muse_glimmer dflash: cannot open " + path);
-  std::string text;
-  char buf[4096];
-  while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
-    const size_t got = static_cast<size_t>(f.gcount());
-    if (text.size() + got > kMaxConfigBytes) {
-      throw std::runtime_error("muse_glimmer dflash: config.json exceeds 1 MiB limit: " + path);
-    }
-    text.append(buf, got);
-  }
-  return ParseDFlashConfigText(text, target, path);
+  return ParseDFlashConfigText(ReadConfigFileBounded(path), target, path);
 }
 
 }  // namespace crucible::muse_glimmer

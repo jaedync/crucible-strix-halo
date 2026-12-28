@@ -7,7 +7,9 @@
 #include <cassert>
 #include <cstdlib>
 #include <filesystem>
+#include <sys/inotify.h>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 namespace fs = std::filesystem;
@@ -302,6 +304,116 @@ void CheckExternal(const Fixture& f, uint64_t packed, uint64_t dense) {
   f.Maps(-1);
   Reject([&] { Hy4EngramReader(f.cfg, f.root); });
   f.Maps();
+
+  // IMH-05: pinned DirFd + openat for external_engram sidecars, while HF snapshot symlinks keep working.
+  {
+    auto count_opens = [](const fs::path& path, auto&& fn) {
+      const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+      assert(fd >= 0 && ::inotify_add_watch(fd, path.c_str(), IN_OPEN | IN_ACCESS | IN_CLOSE_NOWRITE) >= 0);
+      fn();
+      int opens = 0;
+      alignas(inotify_event) char buf[4096];
+      for (ssize_t n; (n = ::read(fd, buf, sizeof(buf))) > 0;) {
+        for (ssize_t i = 0; i < n;) {
+          const auto* e = reinterpret_cast<const inotify_event*>(buf + i);
+          assert((e->mask & IN_Q_OVERFLOW) == 0);
+          opens += (e->mask & IN_OPEN) != 0;
+          i += ssize_t(sizeof(inotify_event) + e->len);
+        }
+      }
+      ::close(fd);
+      return opens;
+    };
+
+    const fs::path outside = f.root / "outside_engram";
+    fs::create_directories(outside);
+    for (int i = 0; i < 4; ++i) fs::copy_file(f.bf16 / Official(i), outside / Official(i));
+    const fs::path outside_manifest = outside / "external_engram.json";
+    {
+      std::ofstream out(outside_manifest);
+      out << json.str();
+    }
+
+    // 1. Symlink root/external_engram -> outside fails closed.
+    write(json.str());
+    fs::create_directory_symlink(outside, f.root / "external_engram");
+    Reject([&] { Hy4EngramReader(f.cfg, f.root); });
+    fs::remove(f.root / "external_engram");
+
+    // 2. Symlink root/external_engram.json -> outside fails closed.
+    fs::remove(f.manifest);
+    fs::create_symlink(outside_manifest, f.manifest);
+    Reject([&] { Hy4EngramReader(f.cfg, f.root); });
+    fs::remove(f.manifest);
+
+    // 3. Resolve opens manifest shards immediately via pinned DirFd + openat (0 deferred path reopens)
+    //    and preserves Layout::files as std::filesystem::path entries for SpillIdentity.
+    write(json.str());
+    fs::rename(f.bf16, f.root / "external_engram");
+    const fs::path nested_shard0 = f.root / "external_engram" / Official(0);
+    assert(count_opens(nested_shard0, [&] {
+             const auto layout = engram_ssd::Resolve(f.root, {});
+             static_assert(std::is_same_v<std::decay_t<decltype(layout.files[0])>, fs::path>);
+             assert(layout.manifest && !layout.packed);
+             assert(layout.opened_files.size() == 4);
+             for (int i = 0; i < 4; ++i) {
+               assert(layout.files[i] == f.root / "external_engram" / Official(i));
+               assert(layout.opened_files[layout.layer_file[i]].fd >= 0);
+             }
+           }) == 1);
+    assert(count_opens(nested_shard0, [&] { assert(Hy4EngramReader(f.cfg, f.root).Hash() == dense); }) == 1);
+    // Shared nested shard filename opens once via pinned nested_fd without redundant root_fd lookup.
+    {
+      std::ostringstream shared_json;
+      shared_json << R"({"weight_map":{)";
+      for (int i = 0; i < 4; ++i)
+        shared_json << (i ? "," : "") << '"' << Table(i) << "weight\":\"" << Official(0) << '"';
+      shared_json << "}}";
+      write(shared_json.str());
+      assert(count_opens(nested_shard0, [&] {
+               const auto layout = engram_ssd::Resolve(f.root, {});
+               assert(layout.opened_files.size() == 1);
+               for (int i = 0; i < 4; ++i) {
+                 assert(layout.files[i] == nested_shard0);
+                 assert(layout.layer_file[i] == 0);
+               }
+             }) == 1);
+    }
+    fs::rename(f.root / "external_engram", f.bf16);
+    fs::remove(f.manifest);
+    fs::remove_all(outside);
+
+    // 4. HF snapshot symlinks for root/ngram_embedding.safetensors and explicit bf16/Official(i) succeed.
+    const fs::path blobs = f.root / "hf_blobs";
+    const fs::path snap_root = f.root / "hf_snapshots" / "rev1";
+    const fs::path snap_bf16 = f.root / "hf_snapshots" / "bf16_rev1";
+    fs::create_directories(blobs);
+    fs::create_directories(snap_root);
+    fs::create_directories(snap_bf16);
+    fs::copy_file(f.k4, blobs / "k4_sha");
+    fs::copy_file(f.root / "maps.safetensors", snap_root / "maps.safetensors");
+    fs::copy_file(f.root / "model.safetensors.index.json", snap_root / "model.safetensors.index.json");
+    fs::create_symlink("../../hf_blobs/k4_sha", snap_root / "ngram_embedding.safetensors");
+    {
+      const auto layout = engram_ssd::Resolve(snap_root, {});
+      assert(layout.packed && layout.opened_files.size() == 1);
+      for (int i = 0; i < 4; ++i) assert(layout.files[i] == snap_root / "ngram_embedding.safetensors");
+    }
+    assert(Hy4EngramReader(f.cfg, snap_root).Hash() == packed);
+    for (int i = 0; i < 4; ++i) {
+      const std::string blob_name = "bf16_sha_" + std::to_string(i);
+      fs::copy_file(f.bf16 / Official(i), blobs / blob_name);
+      fs::create_symlink("../../hf_blobs/" + blob_name, snap_bf16 / Official(i));
+    }
+    {
+      const auto layout = engram_ssd::Resolve(snap_root, snap_bf16);
+      assert(!layout.packed && !layout.manifest && layout.opened_files.size() == 4);
+      for (int i = 0; i < 4; ++i) assert(layout.files[i] == snap_bf16 / Official(i));
+    }
+    assert(Hy4EngramReader(f.cfg, snap_root, snap_bf16).Hash() == dense);
+    fs::remove_all(blobs);
+    fs::remove_all(f.root / "hf_snapshots");
+  }
 }
 
 void CheckPackedErrors(const Fixture& f) {
