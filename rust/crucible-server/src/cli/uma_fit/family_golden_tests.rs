@@ -21,6 +21,19 @@ const HY4FLASH_PLAN: &str = "slots,draft_bytes,weights_bytes,slab_bytes,table_by
 16,1704230480,84036866248,16106127360,49344,17860352,442368,15728640,983040,100452598152,2322809088,109694242440,27744711032";
 
 #[test]
+fn glm_vision_admission_matches_the_cpp_scratch_plan() {
+    let cfg = formats::Glm5NextConfig::flash_53(true);
+    let fit = |budget, vision| {
+        let run = memory_fit::GlmRun { vision, ..Default::default() };
+        memory_fit::glm5next_layout_fits_uma(budget, 48 * GIB, 0, &cfg, 4, 262_144, 0, 0, 0, run)
+    };
+    // Glm5NextVisionScratch at the limit of 5,349 merge tiles.
+    let need = fit(u64::MAX, false).unwrap() + 1_139_294_208;
+    assert_eq!(fit(need, true), Ok(need));
+    assert_eq!(fit(need - 1, true), Err(need));
+}
+
+#[test]
 fn hy4flash_matches_every_cpp_plan_column() {
     use memory_fit::hy4flash::{Arena, EXL3_DRAFT, HONKWARE, VISION};
     let rows: Vec<_> = HY4FLASH_PLAN.lines().skip(1).collect();
@@ -382,7 +395,8 @@ fn damage_config(dir: &Path, family: FamilyId) {
 const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 11] = [
     (FamilyId::NemoChonk, ["256152105d57eb07", "88131631cec27b67"]),
     (FamilyId::DeepseekV41, ["3876581e6472546f", "4982a0f1918f9f49"]),
-    (FamilyId::Glm, ["0005942cabf8698e", "a19dbd138b905296"]),
+    // The fallback uses the stock vision plan when it cannot read the checkpoint geometry.
+    (FamilyId::Glm, ["0005942cabf8698e", "fa70149ea40a9e9c"]),
     (FamilyId::Inkling, ["33d221d109ba3642", "e907ccda9559d7b5"]),
     (FamilyId::MuseGlimmer, ["b40c19d96dec108e", "a8b5b3dde39b07ab"]),
     (FamilyId::Hy4Flash, ["5a766195c16ba9ca", "6fd965c46334a820"]),
