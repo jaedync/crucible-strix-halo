@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,12 @@ pub const SPOOL_MAGIC: &[u8; 4] = b"DCT1";
 pub const SPOOL_V2_MAGIC: &[u8; 4] = b"DCT2";
 pub const RECORD_HEADER_SIZE: usize = 9; // <BII: u8 class, u32 n_prompt, u32 n_output
 pub const CLASSES: [&str; 4] = ["chat", "chat+think", "tool", "tool+think"];
+
+// One turn can use up to 4 MiB of encoded IDs, independently of the daily spool budget.
+const MAX_RECORD_TOKENS: usize = 1 << 20;
+// Allow four classes, including full token and miss tables with 19-digit counters.
+const MAX_COUNTS_BYTES: u64 = 256 << 10;
+const MAX_STATS_BYTES: u64 = 256 << 20;
 
 pub fn spool_header() -> Vec<u8> {
     let mut h = Vec::with_capacity(4 + canary_bytes().len());
@@ -171,28 +177,80 @@ fn check_ids(ids: &[i64]) -> Result<(), CaptureErr> {
 }
 
 fn check_private_dir(dir: &Path, expected_uid: u32) -> Result<(), CaptureErr> {
-    if fs::symlink_metadata(dir).is_err() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir).map_err(CaptureErr::io)?;
-        // Explicit chmod on leaf directory so process umask cannot loosen 0700 or fail on existing parents.
-        let cp = canary::c_path(dir)?;
-        // SAFETY: valid NUL-terminated path.
-        if unsafe { libc::chmod(cp.as_ptr(), 0o700) } != 0 {
-            return Err(CaptureErr::io(io::Error::last_os_error()));
+    // A trailing slash or dot would make the kernel follow the leaf link despite O_NOFOLLOW.
+    let dir = dir.components().as_path();
+    let created = match fs::symlink_metadata(dir) {
+        Ok(_) => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(CaptureErr::io)?;
+            }
+            // Only change permissions if this call created the leaf, not if another creator won the race.
+            fs::DirBuilder::new().mode(0o700).create(dir).map_err(CaptureErr::io)?;
+            true
         }
-    }
-    let meta = fs::symlink_metadata(dir).map_err(CaptureErr::io)?;
-    if !meta.file_type().is_dir() {
-        return Err(CaptureErr::value("the draft capture directory must be a directory, not a symlink"));
-    }
+        Err(e) => return Err(CaptureErr::io(e)),
+    };
+    let folder = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOTDIR | libc::ELOOP) => {
+                CaptureErr::value("the draft capture directory must be a directory, not a symlink")
+            }
+            _ => CaptureErr::io(e),
+        })?;
+    let meta = folder.metadata().map_err(CaptureErr::io)?;
     if meta.uid() != expected_uid {
         return Err(CaptureErr::value("the draft capture directory must belong to the server user"));
     }
     if (meta.mode() & 0o077) != 0 {
         return Err(CaptureErr::value("the draft capture directory must be closed to group and other (0700)"));
     }
+    if created {
+        folder.set_permissions(fs::Permissions::from_mode(0o700)).map_err(CaptureErr::io)?;
+    }
     Ok(())
+}
+
+fn open_regular(path: &Path) -> io::Result<File> {
+    let file =
+        File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "draft capture requires a regular file"));
+    }
+    Ok(file)
+}
+
+fn read_document(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = open_regular(path)?;
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "draft capture document exceeds the size limit");
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    // The file can grow after fstat. One extra byte distinguishes overflow from an exact fit.
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(data)
+}
+
+fn load_day<T>(path: &Path, limit: u64, parse: impl FnOnce(&str) -> Option<T>) -> Result<Option<T>, CaptureErr> {
+    let data = match read_document(path, limit) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CaptureErr::io(e)),
+    };
+    let parsed = std::str::from_utf8(&data).ok().and_then(parse);
+    if parsed.is_none() {
+        // Only quarantine malformed regular files, never links, special files or failed reads.
+        let bad = path.with_file_name(format!("{}.bad", path.file_name().unwrap_or_default().to_string_lossy()));
+        fs::rename(path, bad).map_err(CaptureErr::io)?;
+    }
+    Ok(parsed)
 }
 
 fn release_lock_fd(fd: RawFd) {
@@ -442,19 +500,11 @@ impl DraftCapture {
 
     fn load_counts(&self, day: &str) -> Result<CountsDoc, CaptureErr> {
         let path = self.dir.join(format!("draft-counts-{day}.json"));
-        if path.exists() {
-            let loaded = fs::read_to_string(&path)
-                .ok()
-                .and_then(|t| pyjson::loads(&t).ok())
-                .map(|v| without_canary(&v))
-                .and_then(|v| CountsDoc::from_validated(&v, day));
-            if let Some(doc) = loaded {
-                return Ok(doc);
-            }
-            let bad = path.with_file_name(format!("{}.bad", path.file_name().unwrap_or_default().to_string_lossy()));
-            fs::rename(&path, &bad).map_err(CaptureErr::io)?;
-        }
-        Ok(CountsDoc::empty(day.to_string()))
+        let doc = load_day(&path, MAX_COUNTS_BYTES, |text| {
+            let parsed = pyjson::loads(text).ok()?;
+            CountsDoc::from_validated(&without_canary(&parsed), day)
+        })?;
+        Ok(doc.unwrap_or_else(|| CountsDoc::empty(day.to_string())))
     }
 
     fn spool_bytes(&self) -> Result<u64, CaptureErr> {
@@ -473,34 +523,17 @@ impl DraftCapture {
     }
 
     fn upgrade_spool(&self, path: &Path, day: &str) -> Result<(), CaptureErr> {
-        let meta = fs::symlink_metadata(path).map_err(CaptureErr::io)?;
-        if meta.file_type().is_symlink() {
-            return Err(CaptureErr::io(io::Error::from_raw_os_error(libc::ELOOP)));
-        }
+        let mut f = open_regular(path).map_err(CaptureErr::io)?;
         let mut head = [0u8; 4];
-        let mut f = File::open(path).map_err(CaptureErr::io)?;
-        if f.read(&mut head).map_err(CaptureErr::io)? != 4 || &head != SPOOL_MAGIC {
+        f.read_exact(&mut head).map_err(CaptureErr::io)?;
+        if &head != SPOOL_MAGIC {
             return Ok(());
         }
-        let mut old = Vec::new();
-        f.seek(SeekFrom::Start(0)).map_err(CaptureErr::io)?;
-        f.read_to_end(&mut old).map_err(CaptureErr::io)?;
-        drop(f);
-
-        let (mut tmp, tmp_path) = create_temp_private(&self.dir)?;
-        let res = (|| -> Result<(), CaptureErr> {
-            tmp.write_all(&spool_header()).map_err(CaptureErr::io)?;
-            tmp.write_all(&old[SPOOL_MAGIC.len()..]).map_err(CaptureErr::io)?;
-            tmp.flush().map_err(CaptureErr::io)?;
-            tmp.sync_all().map_err(CaptureErr::io)?;
-            drop(tmp);
-            fs::rename(&tmp_path, path).map_err(CaptureErr::io)?;
+        rewrite_preserving_times(&self.dir, path, |out| {
+            out.write_all(&spool_header()).map_err(CaptureErr::io)?;
+            io::copy(&mut f, out).map_err(CaptureErr::io)?;
             Ok(())
-        })();
-        if let Err(err) = res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        })?;
         let start = day_start_epoch(day)?;
         utime_ns_nofollow(path, start, 0, start, 0)?;
         Ok(())
@@ -521,8 +554,8 @@ impl DraftCapture {
         let path = self.dir.join(format!("draft-tokens-{day}.bin"));
         let is_new = match fs::symlink_metadata(&path) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CaptureErr::io(io::Error::from_raw_os_error(libc::ELOOP)));
+                if !meta.is_file() {
+                    return Err(CaptureErr::value("the draft token spool must be a regular file"));
                 }
                 meta.len() == 0
             }
@@ -533,9 +566,8 @@ impl DraftCapture {
             self.upgrade_spool(&path, day)?;
         }
         let header = spool_header();
-        let rec_bytes = (if is_new { header.len() } else { 0 })
-            + RECORD_HEADER_SIZE
-            + 4 * (prompt_ids.len() + output_ids.len());
+        let body_len = record_bytes(prompt_ids.len(), output_ids.len())?;
+        let rec_bytes = (if is_new { header.len() } else { 0 }) + RECORD_HEADER_SIZE + body_len;
         if self.spool_bytes()?.saturating_add(rec_bytes as u64) > self.max_bytes {
             st.dropped += 1;
             return Ok(());
@@ -550,7 +582,7 @@ impl DraftCapture {
         for &id in prompt_ids.iter().chain(output_ids.iter()) {
             buf.extend_from_slice(&(id as u32).to_le_bytes());
         }
-        let fd = open_nofollow(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o600)?;
+        let fd = open_nofollow(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NONBLOCK, 0o600)?;
         // SAFETY: fd ownership transfers to File.
         let mut file = unsafe { File::from_raw_fd(fd) };
         file.write_all(&buf).map_err(CaptureErr::io)?;
@@ -724,11 +756,9 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
             continue;
         }
         if name.starts_with("draft-tokens-") && name.ends_with(".bin") {
-            let mut f = File::open(&path).map_err(CaptureErr::io)?;
-            let mut head = vec![0u8; header.len()];
-            let n = f.read(&mut head).map_err(CaptureErr::io)?;
-            head.truncate(n);
-            drop(f);
+            let mut f = open_regular(&path).map_err(CaptureErr::io)?;
+            let mut head = Vec::with_capacity(header.len());
+            Read::by_ref(&mut f).take(header.len() as u64).read_to_end(&mut head).map_err(CaptureErr::io)?;
             // A first write can stop after file creation. A bare canary trailer is not a spool header.
             if head.is_empty() {
                 rewrite_preserving_times(dir, &path, |out| out.write_all(&header).map_err(CaptureErr::io))?;
@@ -736,21 +766,21 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
             }
             if head.get(..SPOOL_MAGIC.len()) != Some(SPOOL_MAGIC.as_slice()) {
                 if !bytes_contain(&head, cb) {
-                    let data = fs::read(&path).map_err(CaptureErr::io)?;
+                    let data = read_document(&path, MAX_STATS_BYTES).map_err(CaptureErr::io)?;
                     append_canary_trailer(dir, &path, &data)?;
                 }
                 continue;
             }
             rewrite_preserving_times(dir, &path, |out| {
                 out.write_all(&header).map_err(CaptureErr::io)?;
-                let mut src = File::open(&path).map_err(CaptureErr::io)?;
-                src.seek(SeekFrom::Start(SPOOL_MAGIC.len() as u64)).map_err(CaptureErr::io)?;
-                io::copy(&mut src, out).map_err(CaptureErr::io)?;
+                f.seek(SeekFrom::Start(SPOOL_MAGIC.len() as u64)).map_err(CaptureErr::io)?;
+                io::copy(&mut f, out).map_err(CaptureErr::io)?;
                 Ok(())
             })?;
             continue;
         }
-        let data = fs::read(&path).map_err(CaptureErr::io)?;
+        let limit = if name.starts_with("draft-counts-") { MAX_COUNTS_BYTES } else { MAX_STATS_BYTES };
+        let data = read_document(&path, limit).map_err(CaptureErr::io)?;
         if bytes_contain(&data, cb) {
             continue;
         }
@@ -767,19 +797,29 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
     Ok(())
 }
 
+fn record_bytes(prompt: usize, output: usize) -> Result<usize, CaptureErr> {
+    prompt
+        .checked_add(output)
+        .filter(|&tokens| tokens <= MAX_RECORD_TOKENS)
+        .and_then(|tokens| tokens.checked_mul(4))
+        .ok_or_else(|| CaptureErr::value(format!("draft token record exceeds {MAX_RECORD_TOKENS} tokens")))
+}
+
 pub type SpoolRecord = (String, Vec<i64>, Vec<i64>);
 
 /// Read all `(class, prompt_ids, output_ids)` records from a binary token spool (`DCT1` or `DCT2` + canary).
 pub fn read_spool(path: &Path) -> Result<Vec<SpoolRecord>, CaptureErr> {
-    let mut f = File::open(path).map_err(CaptureErr::io)?;
+    let file = open_regular(path).map_err(CaptureErr::io)?;
+    let size = file.metadata().map_err(CaptureErr::io)?.len();
+    let mut f = file.take(size);
     let mut head = [0u8; 4];
-    if f.read(&mut head).map_err(CaptureErr::io)? != 4 {
+    if f.read_exact(&mut head).is_err() {
         return Err(CaptureErr::value("not a draft token spool"));
     }
     if &head == SPOOL_V2_MAGIC {
         let cb = canary_bytes();
         let mut got = vec![0u8; cb.len()];
-        if f.read(&mut got).map_err(CaptureErr::io)? != cb.len() || got.as_slice() != cb {
+        if f.read_exact(&mut got).is_err() || got.as_slice() != cb {
             return Err(CaptureErr::value("not a draft token spool of this version (the canary is missing)"));
         }
     } else if &head != SPOOL_MAGIC {
@@ -787,32 +827,25 @@ pub fn read_spool(path: &Path) -> Result<Vec<SpoolRecord>, CaptureErr> {
     }
     let mut out = Vec::new();
     let mut rec = [0u8; RECORD_HEADER_SIZE];
-    loop {
-        let n = f.read(&mut rec).map_err(CaptureErr::io)?;
-        if n == 0 {
-            break;
-        }
-        if n != RECORD_HEADER_SIZE {
+    while f.limit() != 0 {
+        if f.read_exact(&mut rec).is_err() {
             return Err(CaptureErr::value("truncated draft token spool"));
         }
         let cls = rec[0] as usize;
         let n_prompt = u32::from_le_bytes([rec[1], rec[2], rec[3], rec[4]]) as usize;
         let n_output = u32::from_le_bytes([rec[5], rec[6], rec[7], rec[8]]) as usize;
-        if cls >= CLASSES.len() {
+        let body_len = record_bytes(n_prompt, n_output)?;
+        if cls >= CLASSES.len() || body_len as u64 > f.limit() {
             return Err(CaptureErr::value("truncated draft token spool"));
         }
-        let body_len = (n_prompt + n_output).checked_mul(4).ok_or_else(|| CaptureErr::value("truncated draft token spool"))?;
         let mut body = vec![0u8; body_len];
         if f.read_exact(&mut body).is_err() {
             return Err(CaptureErr::value("truncated draft token spool"));
         }
-        let mut ids = Vec::with_capacity(n_prompt + n_output);
         let (chunks, _) = body.as_chunks::<4>();
-        for chunk in chunks {
-            ids.push(u32::from_le_bytes(*chunk) as i64);
-        }
-        let output = ids.split_off(n_prompt);
-        out.push((CLASSES[cls].to_string(), ids, output));
+        let (prompt, output) = chunks.split_at(n_prompt);
+        let decode = |ids: &[[u8; 4]]| ids.iter().map(|id| i64::from(u32::from_le_bytes(*id))).collect();
+        out.push((CLASSES[cls].to_string(), decode(prompt), decode(output)));
     }
     Ok(out)
 }

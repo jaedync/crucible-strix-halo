@@ -3,10 +3,13 @@
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 use ureq::config::RedirectAuthHeaders;
-use ureq::Agent;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
+use ureq::{Agent, Timeout};
 
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 const RECV_RESPONSE_TIMEOUT_SECS: u64 = 60;
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const METADATA_BODY_TIMEOUT_SECS: u64 = 180;
 const MAX_REDIRECTS: u32 = 10;
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
@@ -141,32 +144,78 @@ pub fn percent_encode_segment(s: &str) -> String {
     out
 }
 
-/// Build a streaming download `ureq::Agent` (no total-body transfer cap so multi-GB downloads do not time out).
-/// Disables redirects when `allow_insecure_local` is true so local HTTP tests cannot redirect to non-local HTTP.
-pub fn build_agent(allow_insecure_local: bool) -> Agent {
-    let config = Agent::config_builder()
-        .https_only(!allow_insecure_local)
-        .max_redirects(if allow_insecure_local { 0 } else { MAX_REDIRECTS })
-        .redirect_auth_headers(RedirectAuthHeaders::SameHost)
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)))
-        .timeout_recv_response(Some(Duration::from_secs(RECV_RESPONSE_TIMEOUT_SECS)))
-        .build();
-    Agent::new_with_config(config)
+// ureq 3.4.2 measures timeout_recv_body from the response headers. Limit each blocking
+// read instead, leaving shorter request deadlines and the default TLS/proxy chain intact.
+#[derive(Debug)]
+struct IdleLimit(Duration);
+
+impl Connector<Box<dyn Transport>> for IdleLimit {
+    type Out = IdleTransport;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails<'_>,
+        transport: Option<Box<dyn Transport>>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(transport.map(|inner| IdleTransport { inner, idle: self.0 }))
+    }
 }
 
-/// Build an `ureq::Agent` with a 180 s total body timeout suitable for small metadata/header fetches.
-pub fn build_metadata_agent(allow_insecure_local: bool) -> Agent {
+#[derive(Debug)]
+struct IdleTransport {
+    inner: Box<dyn Transport>,
+    idle: Duration,
+}
+
+impl Transport for IdleTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, mut timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        if timeout.after.is_not_happening() || (timeout.reason == Timeout::RecvBody && timeout.after > self.idle.into())
+        {
+            timeout = NextTimeout { after: self.idle.into(), reason: Timeout::RecvBody };
+        }
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+fn download_agent(allow_insecure_local: bool, idle: Duration, body_limit: Option<Duration>) -> Agent {
     let config = Agent::config_builder()
         .https_only(!allow_insecure_local)
         .max_redirects(if allow_insecure_local { 0 } else { MAX_REDIRECTS })
         .redirect_auth_headers(RedirectAuthHeaders::SameHost)
         .http_status_as_error(false)
+        .timeout_resolve(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)))
         .timeout_connect(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)))
+        .timeout_send_request(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)))
         .timeout_recv_response(Some(Duration::from_secs(RECV_RESPONSE_TIMEOUT_SECS)))
-        .timeout_recv_body(Some(Duration::from_secs(METADATA_BODY_TIMEOUT_SECS)))
+        .timeout_recv_body(body_limit)
         .build();
-    Agent::new_with_config(config)
+    Agent::with_parts(config, DefaultConnector::new().chain(IdleLimit(idle)), DefaultResolver::default())
+}
+
+/// Large downloads can continue indefinitely while data arrives.
+pub fn build_agent(allow_insecure_local: bool) -> Agent {
+    download_agent(allow_insecure_local, READ_IDLE_TIMEOUT, None)
+}
+
+/// Metadata also has a total body deadline.
+pub fn build_metadata_agent(allow_insecure_local: bool) -> Agent {
+    download_agent(allow_insecure_local, READ_IDLE_TIMEOUT, Some(Duration::from_secs(METADATA_BODY_TIMEOUT_SECS)))
 }
 
 /// Download a bounded response body (optionally using an inclusive HTTP byte range `start..=end`).
@@ -183,26 +232,94 @@ pub fn get_bytes(
     Ok(out)
 }
 
-fn verify_content_range_start(resp: &ureq::http::Response<ureq::Body>, expected_start: u64, url: &str) -> Result<(), String> {
-    let header = resp
-        .headers()
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| format!("HTTP 206 missing Content-Range header for {url}"))?;
-    let rest = header
-        .trim()
-        .split_once(' ')
-        .filter(|(unit, _)| unit.eq_ignore_ascii_case("bytes"))
-        .map(|(_, range)| range)
-        .ok_or_else(|| format!("unsupported Content-Range {header:?} for {url}"))?;
-    let start_str = rest.split('-').next().unwrap_or("");
-    let got_start: u64 = start_str
-        .parse()
-        .map_err(|_| format!("invalid Content-Range {header:?} for {url}"))?;
-    if got_start != expected_start {
-        return Err(format!("Content-Range start mismatch for {url}: expected {expected_start}, got {got_start}"));
+type Response = ureq::http::Response<ureq::Body>;
+
+fn get_response(
+    agent: &Agent,
+    url: &str,
+    range: Option<(u64, u64)>,
+    bearer_token: Option<&str>,
+    allow_insecure_local: bool,
+) -> Result<Response, String> {
+    validate_url(url, allow_insecure_local)?;
+    let mut req = agent.get(url).header("User-Agent", USER_AGENT);
+    if let Some((start, end)) = range {
+        range_len(start, end, url)?;
+        req = req.header("Range", &format!("bytes={start}-{end}"));
     }
-    Ok(())
+    if let Some(tok) = bearer_token.filter(|t| !t.is_empty() && url.starts_with("https://")) {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    req.call().map_err(|e| format!("download failed for {url}: {e}"))
+}
+
+fn range_len(start: u64, end: u64, url: &str) -> Result<u64, String> {
+    end.checked_sub(start)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| format!("invalid byte range {start}-{end} for {url}"))
+}
+
+fn verify_content_range(
+    resp: &Response,
+    (start, end): (u64, u64),
+    expected_size: Option<u64>,
+    url: &str,
+) -> Result<u64, String> {
+    let len = range_len(start, end, url)?;
+    let invalid = || format!("invalid Content-Range for {url}: expected bytes {start}-{end}");
+    let mut fields = resp.headers().get_all("content-range").iter();
+    let header = fields.next().ok_or_else(|| format!("HTTP 206 missing Content-Range header for {url}"))?;
+    let (unit, rest) = header.to_str().map_err(|_| invalid())?.trim().split_once(' ').ok_or_else(invalid)?;
+    let (bounds, size) = rest.split_once('/').ok_or_else(invalid)?;
+    let (first, last) = bounds.split_once('-').ok_or_else(invalid)?;
+    let decimal = |s: &str| {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        s.parse::<u64>().map_err(|_| invalid())
+    };
+    if fields.next().is_some()
+        || !unit.eq_ignore_ascii_case("bytes")
+        || decimal(first)? != start
+        || decimal(last)? != end
+    {
+        return Err(invalid());
+    }
+    if size != "*" || expected_size.is_some() {
+        let size = decimal(size)?;
+        if size <= end || expected_size.is_some_and(|n| n != size) {
+            return Err(invalid());
+        }
+    }
+    if let Some(value) = resp.headers().get("content-length") {
+        if decimal(value.to_str().map_err(|_| invalid())?.trim())? != len {
+            return Err(invalid());
+        }
+    }
+    Ok(len)
+}
+
+fn copy_response<W: Write>(
+    mut resp: Response,
+    max_bytes: u64,
+    range_bytes: Option<u64>,
+    url: &str,
+    writer: &mut W,
+    mut hooks: TransferHooks<'_>,
+) -> Result<u64, String> {
+    if let Some(cb) = hooks.on_content_length.as_deref_mut() {
+        if let Some(len) =
+            resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse().ok())
+        {
+            cb(len);
+        }
+    }
+    let limit = range_bytes.map_or(max_bytes, |len| len.min(max_bytes));
+    let written = copy_bounded_with(resp.body_mut().as_reader(), limit, url, writer, hooks)?;
+    if range_bytes.is_some_and(|len| len != written) {
+        return Err(format!("body length does not match Content-Range for {url}"));
+    }
+    Ok(written)
 }
 
 /// Stream a strict response body into `writer`, returning `(http_status, bytes_written)`.
@@ -228,59 +345,6 @@ pub fn stream_to_writer<W: Write>(
     )
 }
 
-/// Same as [`stream_to_writer`], with optional rate limiting and byte-progress callback.
-#[allow(clippy::too_many_arguments)]
-pub fn stream_to_writer_with<W: Write>(
-    agent: &Agent,
-    url: &str,
-    max_bytes: u64,
-    byte_range: Option<(u64, u64)>,
-    bearer_token: Option<&str>,
-    allow_insecure_local: bool,
-    writer: &mut W,
-    hooks: TransferHooks<'_>,
-) -> Result<(u16, u64), String> {
-    validate_url(url, allow_insecure_local)?;
-    let mut req = agent.get(url).header("User-Agent", USER_AGENT);
-    if let Some((start, end)) = byte_range {
-        if end < start {
-            return Err(format!("invalid byte range {start}-{end} for {url}"));
-        }
-        req = req.header("Range", &format!("bytes={start}-{end}"));
-    }
-    if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
-        if url.starts_with("https://") {
-            req = req.header("Authorization", &format!("Bearer {tok}"));
-        }
-    }
-    let mut resp = req.call().map_err(|e| format!("download failed for {url}: {e}"))?;
-    let status = resp.status().as_u16();
-    if let Some((start, end)) = byte_range {
-        if status != 206 {
-            let note = if status == 200 { " (server ignored HTTP Range)" } else { "" };
-            return Err(format!("HTTP Range {start}-{end} failed for {url}: HTTP {status}{note}"));
-        }
-        if resp.headers().contains_key("content-range") {
-            verify_content_range_start(&resp, start, url)?;
-        }
-    } else if status != 200 {
-        return Err(format!("download failed for {url}: HTTP {status}"));
-    }
-    let mut hooks = hooks;
-    if let Some(cb) = hooks.on_content_length.as_deref_mut() {
-        if let Some(len) = resp
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-        {
-            cb(len);
-        }
-    }
-    let total = copy_bounded_with(resp.body_mut().as_reader(), max_bytes, url, writer, hooks)?;
-    Ok((status, total))
-}
-
 /// Start a resumable download at `resume_from` (0 for full download), calling `open_writer(ResumeStatus)` once the
 /// HTTP response status is known (HTTP 206 with verified `Content-Range` -> `Partial206`, HTTP 200 -> `Full200`).
 pub fn stream_resumable<W: Write, F: FnOnce(ResumeStatus) -> Result<W, String>>(
@@ -304,45 +368,68 @@ pub fn stream_resumable<W: Write, F: FnOnce(ResumeStatus) -> Result<W, String>>(
     )
 }
 
-/// Same as [`stream_resumable`], with optional bandwidth throttling and live progress callback.
+pub use with_hooks::{stream_resumable_with, stream_to_writer_with};
+
+// Keep the two public signatures compatible with the download callers.
 #[allow(clippy::too_many_arguments)]
-pub fn stream_resumable_with<W: Write, F: FnOnce(ResumeStatus) -> Result<W, String>>(
-    agent: &Agent,
-    url: &str,
-    expected_total_size: u64,
-    resume_from: u64,
-    bearer_token: Option<&str>,
-    allow_insecure_local: bool,
-    hooks: TransferHooks<'_>,
-    open_writer: F,
-) -> Result<(ResumeStatus, u64), String> {
-    validate_url(url, allow_insecure_local)?;
-    let mut req = agent.get(url).header("User-Agent", USER_AGENT);
-    if resume_from > 0 {
-        if resume_from >= expected_total_size {
+mod with_hooks {
+    use super::*;
+
+    /// Same as [`stream_to_writer`], with optional throttling and progress callbacks.
+    pub fn stream_to_writer_with<W: Write>(
+        agent: &Agent,
+        url: &str,
+        max_bytes: u64,
+        byte_range: Option<(u64, u64)>,
+        bearer_token: Option<&str>,
+        allow_insecure_local: bool,
+        writer: &mut W,
+        hooks: TransferHooks<'_>,
+    ) -> Result<(u16, u64), String> {
+        let resp = get_response(agent, url, byte_range, bearer_token, allow_insecure_local)?;
+        let status = resp.status().as_u16();
+        let range_bytes = match (byte_range, status) {
+            (Some(range), 206) => Some(verify_content_range(&resp, range, None, url)?),
+            (Some((start, end)), _) => {
+                let note = if status == 200 { " (server ignored HTTP Range)" } else { "" };
+                return Err(format!("HTTP Range {start}-{end} failed for {url}: HTTP {status}{note}"));
+            }
+            (None, 200) => None,
+            _ => return Err(format!("download failed for {url}: HTTP {status}")),
+        };
+        let written = copy_response(resp, max_bytes, range_bytes, url, writer, hooks)?;
+        Ok((status, written))
+    }
+
+    /// Same as [`stream_resumable`], with optional throttling and progress callbacks.
+    pub fn stream_resumable_with<W: Write, F: FnOnce(ResumeStatus) -> Result<W, String>>(
+        agent: &Agent,
+        url: &str,
+        expected_total_size: u64,
+        resume_from: u64,
+        bearer_token: Option<&str>,
+        allow_insecure_local: bool,
+        hooks: TransferHooks<'_>,
+        open_writer: F,
+    ) -> Result<(ResumeStatus, u64), String> {
+        if resume_from > 0 && resume_from >= expected_total_size {
             return Err(format!("invalid resume offset {resume_from} for size {expected_total_size}"));
         }
-        req = req.header("Range", &format!("bytes={resume_from}-{}", expected_total_size - 1));
+        let range = (resume_from > 0).then(|| (resume_from, expected_total_size - 1));
+        let resp = get_response(agent, url, range, bearer_token, allow_insecure_local)?;
+        let (status, range_bytes) = match (range, resp.status().as_u16()) {
+            (Some(range), 206) => {
+                let len = verify_content_range(&resp, range, Some(expected_total_size), url)?;
+                (ResumeStatus::Partial206, Some(len))
+            }
+            (_, 200) => (ResumeStatus::Full200, None),
+            (_, status) => return Err(format!("download failed for {url}: HTTP {status}")),
+        };
+        let mut writer = open_writer(status)?;
+        let written = copy_response(resp, expected_total_size, range_bytes, url, &mut writer, hooks)?;
+        writer.flush().map_err(|e| format!("flush failed for {url}: {e}"))?;
+        Ok((status, written))
     }
-    if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
-        if url.starts_with("https://") {
-            req = req.header("Authorization", &format!("Bearer {tok}"));
-        }
-    }
-    let mut resp = req.call().map_err(|e| format!("download failed for {url}: {e}"))?;
-    let status = resp.status().as_u16();
-    let (resume_status, max_bytes) = if resume_from > 0 && status == 206 {
-        verify_content_range_start(&resp, resume_from, url)?;
-        (ResumeStatus::Partial206, expected_total_size - resume_from)
-    } else if status == 200 {
-        (ResumeStatus::Full200, expected_total_size)
-    } else {
-        return Err(format!("download failed for {url}: HTTP {status}"));
-    };
-    let mut writer = open_writer(resume_status)?;
-    let written = copy_bounded_with(resp.body_mut().as_reader(), max_bytes, url, &mut writer, hooks)?;
-    writer.flush().map_err(|e| format!("flush failed for {url}: {e}"))?;
-    Ok((resume_status, written))
 }
 
 fn copy_bounded_with<R: Read, W: Write>(
@@ -392,6 +479,12 @@ fn copy_bounded_with<R: Read, W: Write>(
     Ok(total)
 }
 
+/// Compare SHA-256 digests without branching on the position of the first mismatch.
+#[expect(deprecated, reason = "ring 0.17 exposes its fixed-length comparison only through this deprecated API")]
+pub(super) fn same_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
 /// Format a 32-byte SHA-256 digest as lowercase hex.
 pub fn hex_digest(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -424,6 +517,122 @@ mod tests {
         }
     }
 
+    fn serve_once(reply: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut request = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            reply(stream);
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn io_hardening_request_timeouts_cover_both_agents() {
+        for agent in [build_agent(false), build_metadata_agent(false)] {
+            let timeouts = agent.config().timeouts();
+            assert!(timeouts.resolve.is_some());
+            assert!(timeouts.send_request.is_some());
+        }
+        assert!(build_agent(false).config().timeouts().recv_body.is_none());
+        assert!(build_metadata_agent(false).config().timeouts().recv_body.is_some());
+    }
+
+    #[test]
+    fn io_hardening_stalled_body_times_out_after_one_byte() {
+        let (url, server) = serve_once(|mut stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na").unwrap();
+            // A finite peer wait also lets the test finish if the client loses its timeout.
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            if stream.read(&mut [0]).is_err() {
+                stream.write_all(b"b").unwrap();
+            }
+        });
+        let mut out = Vec::new();
+        let agent = download_agent(true, Duration::from_millis(250), None);
+        let result = stream_to_writer(&agent, &url, 2, None, None, true, &mut out);
+        server.join().unwrap();
+        assert_eq!(out, b"a");
+        let error = result.unwrap_err();
+        assert!(error.contains("timeout") || error.contains("timed out"), "{error}");
+    }
+
+    #[test]
+    fn io_hardening_stream_can_outlast_one_idle_period() {
+        let (url, server) = serve_once(|mut stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na").unwrap();
+            stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            for byte in b"bcdef" {
+                // Send the next byte at each interval unless the client closed the connection.
+                match stream.read(&mut [0]) {
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                        stream.write_all(&[*byte]).unwrap();
+                    }
+                    _ => return,
+                }
+            }
+        });
+        let agent = download_agent(true, Duration::from_millis(350), None);
+        let result = get_bytes(&agent, &url, 6, None, None, true);
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn io_hardening_206_needs_exact_range_before_writing() {
+        for header in ["", "bytes 4-8/9", "bytes 4-7/7", "bytes 4-3/9", "bytes 4-7", "bytes 4-7/+9"] {
+            let (url, server) = serve_once(move |mut stream| {
+                let field = if header.is_empty() { String::new() } else { format!("Content-Range: {header}\r\n") };
+                write!(stream, "HTTP/1.1 206 Partial Content\r\n{field}Content-Length: 4\r\n\r\ndata").unwrap();
+            });
+            let mut out = Vec::new();
+            let result = stream_to_writer(&build_agent(true), &url, 10, Some((4, 7)), None, true, &mut out);
+            server.join().unwrap();
+            assert!(result.unwrap_err().contains("Content-Range"), "{header}");
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn io_hardening_range_body_must_fit_even_without_content_length() {
+        for body in ["abc", "abcd", "abcde"] {
+            let (url, server) = serve_once(move |mut stream| {
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            });
+            let mut out = Vec::new();
+            let result = stream_to_writer(&build_agent(true), &url, 10, Some((4, 7)), None, true, &mut out);
+            server.join().unwrap();
+            assert_eq!(result.is_ok(), body.len() == 4);
+            assert!(out.len() <= 4);
+        }
+    }
+
+    #[test]
+    fn io_hardening_resume_checks_the_total_before_opening_the_writer() {
+        let (url, server) = serve_once(|mut stream| {
+            stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/9\r\nContent-Length: 4\r\n\r\ndata",
+                )
+                .unwrap();
+        });
+        let result = stream_resumable(&build_agent(true), &url, 8, 4, None, true, |_| -> Result<Vec<u8>, String> {
+            panic!("an invalid range must not open the writer")
+        });
+        server.join().unwrap();
+        assert!(result.unwrap_err().contains("Content-Range"));
+    }
+
     #[test]
     fn regression_range_unit_is_case_insensitive() {
         let response = ureq::http::Response::builder()
@@ -431,8 +640,8 @@ mod tests {
             .header("Content-Range", "Bytes 4-7/8")
             .body(ureq::Body::builder().data(Vec::new()))
             .unwrap();
-        assert!(verify_content_range_start(&response, 4, "test").is_ok());
-        assert!(verify_content_range_start(&response, 3, "test").is_err());
+        assert!(verify_content_range(&response, (4, 7), None, "test").is_ok());
+        assert!(verify_content_range(&response, (3, 7), None, "test").is_err());
     }
 
     proptest! {
