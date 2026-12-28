@@ -920,8 +920,7 @@ __device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3Gem
 // Down items of 192 rows x 128 columns (PrefillDownItems with tile_rows 192), 8 waves. MUT: bench only.
 template <int KMAX, int MUT = 0>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(8))))
-PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count,
-                         int live_only = 1) {
+PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count, int live_only = 1) {
   constexpr int kDownLdsWords = (MUT == 0) ? kTileCleanTotalWords : TileLoopWords(1);
   __shared__ __attribute__((aligned(16))) uint32_t lds[kDownLdsWords];
   const int n = PrefillUniform(*count);
