@@ -713,53 +713,127 @@ impl Batch {
         prefix
     }
 
-    pub fn job_session_key(job: &SchedJob) -> u64 {
-        // FNV-1a over tenant, model overrides and the first 64 tokens (image-aware when images are present).
-        // Keep the stock hash unchanged for text-only requests.
-        let mut h: u64 = 0xcbf29ce484222325;
-        let mix = |h: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= u64::from(b);
-                *h = h.wrapping_mul(0x100000001b3);
-            }
-        };
-        if let Some(tenant) = job.payload.fields.get("tenant").and_then(Value::as_str) {
-            mix(&mut h, b"T:");
-            mix(&mut h, tenant.as_bytes());
+    fn fnv_mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
         }
-        if let Some(ablate) = job.payload.fields.get("ablate").and_then(|v| int_of(Some(v))) {
-            mix(&mut h, b"A:");
-            mix(&mut h, &ablate.to_le_bytes());
+    }
+
+    fn fnv_mix_len_bytes(h: &mut u64, tag: u8, bytes: &[u8]) {
+        Self::fnv_mix(h, &[tag]);
+        Self::fnv_mix(h, &(bytes.len() as u64).to_le_bytes());
+        Self::fnv_mix(h, bytes);
+    }
+
+    fn fnv_mix_value(h: &mut u64, value: &Value) {
+        match value {
+            Value::Null => Self::fnv_mix(h, b"n"),
+            Value::Bool(b) => Self::fnv_mix(h, &[b'b', u8::from(*b)]),
+            Value::Int(i) => {
+                Self::fnv_mix(h, b"i");
+                Self::fnv_mix(h, &i.to_le_bytes());
+            }
+            Value::Float(f) => {
+                Self::fnv_mix(h, b"f");
+                Self::fnv_mix(h, &f.to_bits().to_le_bytes());
+            }
+            Value::Str(s) => Self::fnv_mix_len_bytes(h, b's', s.as_bytes()),
+            Value::List(items) => {
+                Self::fnv_mix(h, b"l");
+                Self::fnv_mix(h, &(items.len() as u64).to_le_bytes());
+                for item in items {
+                    Self::fnv_mix_value(h, item);
+                }
+            }
+            Value::Dict(map) => {
+                Self::fnv_mix(h, b"d");
+                Self::fnv_mix(h, &(map.len() as u64).to_le_bytes());
+                for (k, v) in map {
+                    Self::fnv_mix_len_bytes(h, b'k', k.as_bytes());
+                    Self::fnv_mix_value(h, v);
+                }
+            }
+            Value::Big(_) => {
+                let encoded = crucible_chat::pyjson::dumps(value);
+                Self::fnv_mix_len_bytes(h, b'g', encoded.as_bytes());
+            }
+        }
+    }
+
+    pub fn job_session_key(job: &SchedJob) -> u64 {
+        // FNV-1a with domain tags, length framing, and SplitMix64 finalization over tenant,
+        // mode overrides, and the first 64 tokens (image-aware when images are present).
+        let mut h: u64 = 0xcbf29ce484222325;
+        let fields = &job.payload.fields;
+        if let Some(tenant) = fields.get("tenant").and_then(Value::as_str) {
+            Self::fnv_mix_len_bytes(&mut h, 1, tenant.as_bytes());
+        }
+        if let Some(ablate) = int_of(fields.get("ablate")).filter(|&v| v != 0) {
+            Self::fnv_mix(&mut h, &[2]);
+            Self::fnv_mix(&mut h, &ablate.to_le_bytes());
         }
         if let Some(route) = job.thinking_routes() {
-            mix(&mut h, b"R:");
+            Self::fnv_mix(&mut h, &[3]);
             for value in route {
-                mix(&mut h, &value.to_le_bytes());
+                Self::fnv_mix(&mut h, &value.to_le_bytes());
             }
         }
+        let loop_passes = job.loop_passes();
+        if loop_passes != 0 {
+            Self::fnv_mix(&mut h, &[4]);
+            Self::fnv_mix(&mut h, &loop_passes.to_le_bytes());
+        }
+        if let Some(rope) = fields.get("rope").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Self::fnv_mix_len_bytes(&mut h, 5, rope.as_bytes());
+        }
+        if let Some(lora) = fields.get("lora_ids").filter(|v| v.truthy()) {
+            Self::fnv_mix(&mut h, &[6]);
+            Self::fnv_mix_value(&mut h, lora);
+        }
+        if let Some(steer) = fields.get("steer_ids").filter(|v| v.truthy()) {
+            Self::fnv_mix(&mut h, &[7]);
+            Self::fnv_mix_value(&mut h, steer);
+        }
+        if let Some(mtp_prefix) = int_of(fields.get("mtp_prefix")) {
+            Self::fnv_mix(&mut h, &[8]);
+            Self::fnv_mix(&mut h, &mtp_prefix.to_le_bytes());
+        }
+        if let Some(model) = fields.get("model").filter(|v| v.truthy()) {
+            Self::fnv_mix(&mut h, &[9]);
+            Self::fnv_mix_value(&mut h, model);
+        }
+        if fields.get("exact").is_some_and(Value::truthy) {
+            Self::fnv_mix(&mut h, &[10, 1]);
+        }
+        Self::fnv_mix(&mut h, &[0]);
         let mut hashed_tokens = 0usize;
-        let has_images = job.payload.fields.get("images").is_some_and(Value::truthy);
+        let has_images = fields.get("images").is_some_and(Value::truthy);
         if has_images {
             for tok in Self::job_prefix_tokens(job).into_iter().take(64) {
-                mix(&mut h, &tok.to_le_bytes());
+                Self::fnv_mix(&mut h, &tok.to_le_bytes());
                 hashed_tokens += 1;
             }
         } else if let Some(prompt) = &job.payload.prompt {
             for &tok in prompt.ids().iter().take(64) {
-                mix(&mut h, &tok.to_le_bytes());
+                Self::fnv_mix(&mut h, &tok.to_le_bytes());
                 hashed_tokens += 1;
             }
-        } else if let Some(Value::List(ids)) = job.payload.fields.get("ids") {
+        } else if let Some(Value::List(ids)) = fields.get("ids") {
             for v in ids.iter().take(64) {
                 if let Some(tok) = int_of(Some(v)) {
-                    mix(&mut h, &tok.to_le_bytes());
+                    Self::fnv_mix(&mut h, &tok.to_le_bytes());
                     hashed_tokens += 1;
                 }
             }
         }
         if hashed_tokens == 0 {
-            mix(&mut h, &(job as *const SchedJob as usize).to_le_bytes());
+            Self::fnv_mix(&mut h, &[255]);
+            Self::fnv_mix(&mut h, &(job as *const SchedJob as usize).to_le_bytes());
         }
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 32;
         if h == 0 { 1 } else { h }
     }
 
@@ -890,3 +964,213 @@ impl Batch {
 #[cfg(test)]
 #[path = "batch_pd_tests.rs"]
 mod pd_tests;
+
+#[cfg(test)]
+mod session_key_tests {
+    use super::super::slot_lru::SlotFinishReason;
+    use super::super::testkit::scripted;
+    use super::*;
+    use proptest::prelude::*;
+    use std::sync::Mutex;
+
+    fn job_with_overrides(ids: &[i64], overrides: &[(&str, Value)]) -> Arc<SchedJob> {
+        let mut fields = crate::dict! {"ids" => crate::pyval::ints(ids), "max_tokens" => 64i64};
+        for (k, v) in overrides {
+            fields.insert((*k).into(), v.clone());
+        }
+        SchedJob::new(fields)
+    }
+
+    #[test]
+    fn mode_overrides_produce_distinct_session_keys_and_cannot_bypass_hot_large_protection() {
+        let mut ids: Vec<i64> = (1..=260).collect();
+        ids.resize(120_000, 7);
+        let pfx: Vec<i64> = ids[..256].to_vec();
+        let stock = job_with_overrides(&ids, &[]);
+        let stock_key = Batch::job_session_key(&stock);
+
+        let variants: Vec<(&str, Vec<(&str, Value)>)> = vec![
+            ("loop_passes=2", vec![("loop_passes", Value::Int(2))]),
+            ("loop_passes=1", vec![("loop_passes", Value::Int(1))]),
+            ("rope=yarn2", vec![("rope", Value::str("yarn2"))]),
+            ("rope=yarn4", vec![("rope", Value::str("yarn4"))]),
+            ("lora_ids=[math]", vec![("lora_ids", Value::List(vec![Value::str("math")]))]),
+            ("lora_ids=[1]", vec![("lora_ids", Value::List(vec![Value::Int(1)]))]),
+            ("steer_ids=[concise]", vec![("steer_ids", Value::List(vec![Value::str("concise")]))]),
+            ("steer_ids=[2]", vec![("steer_ids", Value::List(vec![Value::Int(2)]))]),
+            ("mtp_prefix=0", vec![("mtp_prefix", Value::Int(0))]),
+            ("mtp_prefix=4096", vec![("mtp_prefix", Value::Int(4096))]),
+            ("model=other", vec![("model", Value::str("other"))]),
+            ("exact=true", vec![("exact", Value::Bool(true))]),
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(stock_key);
+
+        for (label, overrides) in &variants {
+            let mode_job = job_with_overrides(&ids, overrides);
+            let mode_key = Batch::job_session_key(&mode_job);
+            assert_ne!(mode_key, stock_key, "{label} must not collide with stock session_key");
+            assert!(seen.insert(mode_key), "{label} collided with another mode session_key");
+
+            // Seed a hot >=100K-token stock slot and verify this mode request cannot bypass would_evict_hot_large
+            // or jump ahead of a returning hot stock turn during admit().
+            let mut s = scripted();
+            s.batch.free_contexts = vec![262_144];
+            s.batch.expected_contexts = vec![262_144];
+            s.batch.slot_lru.configure_slots(&[262_144], 0.0);
+            let s0 = s
+                .batch
+                .slot_lru
+                .acquire_in_class_with_prefix(262_144, 1, stock_key, 120_000, &pfx, 1.0)
+                .unwrap();
+            assert_eq!(s0, 0);
+            s.batch.slot_lru.finish_request(1, SlotFinishReason::Stop, Some(120_100), 2.0);
+            s.batch.shared.push_slot_outcome(stock_key, SlotFinishReason::ToolCalls);
+            s.batch.apply_pending_slot_outcomes();
+            assert_eq!(s.batch.slot_lru.slots()[0].heat, 1);
+
+            assert!(
+                s.batch.slot_lru.would_evict_hot_large(262_144, 120_000, mode_key, &pfx, 3.0),
+                "{label} must trigger would_evict_hot_large on hot stock slot"
+            );
+
+            let returning_stock = job_with_overrides(&ids, &[]);
+            s.batch.waiting.push_back(mode_job.clone());
+            s.batch.waiting.push_back(returning_stock.clone());
+            let opened = Arc::new(Mutex::new(Vec::<usize>::new()));
+            let rec = opened.clone();
+            s.batch.open_stub = Some(Box::new(move |job, _| {
+                lock(&rec).push(job.key());
+                true
+            }));
+            s.clock.set(3.0);
+            assert!(s.batch.admit().expect("admit"), "{label}");
+            assert_eq!(
+                lock(&opened).as_slice(),
+                &[returning_stock.key()],
+                "{label} must not evict hot stock slot when returning stock turn is queued"
+            );
+        }
+    }
+
+    #[test]
+    fn session_key_length_framing_prevents_cross_field_and_list_collisions() {
+        let ids: Vec<i64> = (1..=64).collect();
+        let stock = job_with_overrides(&ids, &[]);
+        // Stock-equivalent defaults keep stock key.
+        assert_eq!(Batch::job_session_key(&stock), Batch::job_session_key(&job_with_overrides(&ids, &[("loop_passes", Value::Int(0))])));
+        assert_eq!(Batch::job_session_key(&stock), Batch::job_session_key(&job_with_overrides(&ids, &[("exact", Value::Bool(false))])));
+        assert_eq!(Batch::job_session_key(&stock), Batch::job_session_key(&job_with_overrides(&ids, &[("lora_ids", Value::List(vec![]))])));
+        assert_eq!(Batch::job_session_key(&stock), Batch::job_session_key(&job_with_overrides(&ids, &[("steer_ids", Value::List(vec![]))])));
+
+        // Cross-field framing collisions must not happen.
+        let a = job_with_overrides(&ids, &[("tenant", Value::str("ab")), ("model", Value::str("cd"))]);
+        let b = job_with_overrides(&ids, &[("tenant", Value::str("a")), ("model", Value::str("bcd"))]);
+        let c = job_with_overrides(&ids, &[("tenant", Value::str("abM:cd"))]);
+        assert_ne!(Batch::job_session_key(&a), Batch::job_session_key(&b));
+        assert_ne!(Batch::job_session_key(&a), Batch::job_session_key(&c));
+
+        // List element framing and type separation must not collide.
+        let l_split = job_with_overrides(&ids, &[("lora_ids", Value::List(vec![Value::str("a"), Value::str("b")]))]);
+        let l_joined = job_with_overrides(&ids, &[("lora_ids", Value::List(vec![Value::str("ab")]))]);
+        let l_int = job_with_overrides(&ids, &[("lora_ids", Value::List(vec![Value::Int(1)]))]);
+        let l_str = job_with_overrides(&ids, &[("lora_ids", Value::List(vec![Value::str("1")]))]);
+        let s_same = job_with_overrides(&ids, &[("steer_ids", Value::List(vec![Value::str("ab")]))]);
+        assert_ne!(Batch::job_session_key(&l_split), Batch::job_session_key(&l_joined));
+        assert_ne!(Batch::job_session_key(&l_int), Batch::job_session_key(&l_str));
+        assert_ne!(Batch::job_session_key(&l_joined), Batch::job_session_key(&s_same));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ModeConfig {
+        tenant: Option<String>,
+        ablate: i64,
+        loop_passes: i64,
+        rope: Option<String>,
+        lora_ids: Vec<String>,
+        steer_ids: Vec<String>,
+        mtp_prefix: Option<i64>,
+        model: Option<String>,
+        exact: bool,
+    }
+
+    impl ModeConfig {
+        fn to_job(&self, ids: &[i64]) -> Arc<SchedJob> {
+            let mut fields = crate::dict! {"ids" => crate::pyval::ints(ids), "max_tokens" => 64i64};
+            if let Some(t) = &self.tenant {
+                fields.insert("tenant".into(), Value::str(t));
+            }
+            if self.ablate != 0 {
+                fields.insert("ablate".into(), Value::Int(self.ablate));
+            }
+            if self.loop_passes != 0 {
+                fields.insert("loop_passes".into(), Value::Int(self.loop_passes));
+            }
+            if let Some(r) = &self.rope {
+                fields.insert("rope".into(), Value::str(r));
+            }
+            if !self.lora_ids.is_empty() {
+                fields.insert("lora_ids".into(), Value::List(self.lora_ids.iter().map(Value::str).collect()));
+            }
+            if !self.steer_ids.is_empty() {
+                fields.insert("steer_ids".into(), Value::List(self.steer_ids.iter().map(Value::str).collect()));
+            }
+            if let Some(m) = self.mtp_prefix {
+                fields.insert("mtp_prefix".into(), Value::Int(m));
+            }
+            if let Some(m) = &self.model {
+                fields.insert("model".into(), Value::str(m));
+            }
+            if self.exact {
+                fields.insert("exact".into(), Value::Bool(true));
+            }
+            SchedJob::new(fields)
+        }
+    }
+
+    fn mode_strategy() -> impl Strategy<Value = ModeConfig> {
+        let tag = prop::sample::select(vec!["a", "b", "ab", "yarn2", "yarn4", "plain", "M:", "L:"]);
+        (
+            prop::option::of(tag.clone().prop_map(str::to_string)),
+            prop::sample::select(vec![0i64, 1]),
+            prop::sample::select(vec![0i64, 1, 2, 4]),
+            prop::option::of(prop::sample::select(vec!["plain", "yarn2", "yarn4"]).prop_map(str::to_string)),
+            prop::collection::vec(tag.clone().prop_map(str::to_string), 0..3),
+            prop::collection::vec(tag.clone().prop_map(str::to_string), 0..3),
+            prop::option::of(prop::sample::select(vec![0i64, 32, 4096])),
+            prop::option::of(tag.prop_map(str::to_string)),
+            any::<bool>(),
+        )
+            .prop_map(|(tenant, ablate, loop_passes, rope, lora_ids, steer_ids, mtp_prefix, model, exact)| ModeConfig {
+                tenant,
+                ablate,
+                loop_passes,
+                rope,
+                lora_ids,
+                steer_ids,
+                mtp_prefix,
+                model,
+                exact,
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn distinct_mode_configurations_produce_distinct_keys_and_identical_produce_equal(
+            a in mode_strategy(),
+            b in mode_strategy(),
+        ) {
+            let ids: Vec<i64> = (1..=64).collect();
+            let ja1 = a.to_job(&ids);
+            let ja2 = a.to_job(&ids);
+            let jb = b.to_job(&ids);
+            prop_assert_eq!(Batch::job_session_key(&ja1), Batch::job_session_key(&ja2));
+            if a == b {
+                prop_assert_eq!(Batch::job_session_key(&ja1), Batch::job_session_key(&jb));
+            } else {
+                prop_assert_ne!(Batch::job_session_key(&ja1), Batch::job_session_key(&jb));
+            }
+        }
+    }
+}

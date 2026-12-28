@@ -1,7 +1,7 @@
 use super::*;
 use crate::vision::{self, GLM5NEXT_VISION};
 
-fn glm(tag: &str) -> NativeTokenizer {
+pub(super) fn glm(tag: &str) -> NativeTokenizer {
     let mut added = GLM5NEXT_REQUIRED.to_vec();
     added.push((crucible_chat::glm5next::IMAGE_PLACEHOLDER, 154854));
     let dir = make_temp_ckpt(tag, r#"{"model_type":"glm5_next"}"#, &synthetic_hf_tokenizer_json(&added));

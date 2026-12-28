@@ -2,6 +2,7 @@
 use super::http_fetch;
 use crucible_chat::pyjson;
 use crucible_chat::{Dict, Value};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -167,7 +168,11 @@ fn sanitize_release_url(raw: Option<&str>, tag: &str) -> String {
 }
 
 fn read_cache(path: &Path, now_secs: u64, ttl_secs: u64) -> Option<ReleaseInfo> {
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
     let meta = f.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > 16 * 1024 {
         return None;
@@ -217,21 +222,30 @@ fn write_cache(path: &Path, info: &ReleaseInfo, now_secs: u64) {
     doc.insert("html_url".into(), Value::str(&info.html_url));
     let body = pyjson::dumps(&Value::Dict(doc));
 
-    let tmp = parent.join(format!(".update-check.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let mut raw = [0u8; 8];
+    if SystemRandom::new().fill(&mut raw).is_err() {
+        return;
+    }
+    let suffix: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = parent.join(format!(".update-check.{suffix}.tmp"));
     let Ok(mut f) = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .mode(0o600)
         .open(&tmp)
     else {
         return;
     };
-    if f.write_all(body.as_bytes()).is_ok() && f.write_all(b"\n").is_ok() && f.flush().is_ok() {
-        drop(f);
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        let _ = fs::rename(&tmp, path);
+    let ok = f.write_all(body.as_bytes()).is_ok()
+        && f.write_all(b"\n").is_ok()
+        && f.flush().is_ok()
+        && f.set_permissions(fs::Permissions::from_mode(0o600)).is_ok();
+    drop(f);
+    if ok {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     } else {
         let _ = fs::remove_file(&tmp);
     }
@@ -777,5 +791,43 @@ mod tests {
         assert!(reacquired);
         assert_eq!(res, PromptOutcome::Updated { latest_tag: "v0.45.2".into() });
         let _ = fs::remove_dir_all(cache.parent().unwrap());
+    }
+
+    #[test]
+    fn sec_l7_read_cache_nonblocking_on_fifo_and_write_cache_random_temp() {
+        let cache = temp_cache("l7");
+        let dir = cache.parent().unwrap();
+
+        // 1. Pre-existing symlink at predictable `.update-check.<pid>.tmp` must not be touched by write_cache.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"KEEP").unwrap();
+        let pred = dir.join(format!(".update-check.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &pred).unwrap();
+        let info = parse_github_release_json(br#"{"tag_name":"v1.2.3"}"#).unwrap();
+        write_cache(&cache, &info, 1_800_000_000);
+        assert!(fs::symlink_metadata(&pred).is_ok(), "write_cache must use random temp name, not predictable PID");
+        assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
+        assert_eq!(fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // 2. read_cache must not block on a FIFO (requires O_NONBLOCK).
+        let fifo = dir.join("cache.fifo");
+        let cfifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: cfifo is a valid NUL-terminated path for creating a test FIFO.
+        let rc = unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let res = read_cache(&fifo_clone, 1_800_000_000, CACHE_TTL_SECS);
+            let _ = tx.send(res);
+        });
+        let got = rx.recv_timeout(Duration::from_millis(250));
+        if got.is_err() {
+            // Unblock the reader thread before failing so the test exits cleanly.
+            let _ = OpenOptions::new().write(true).open(&fifo);
+        }
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(got.expect("read_cache hung on FIFO (missing O_NONBLOCK)"), None);
     }
 }

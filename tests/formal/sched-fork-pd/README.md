@@ -1,12 +1,14 @@
 # Batch scheduler: forks, appends, pauses and PD retry
 
+Parent: [tests/formal/README.md](../README.md).
+
 This folder holds a checked model of the batch scheduler of `crucible-server`. The model is `schedForkPd.qnt` (Quint). TLC
 checks each order of events inside the bounds of a check. A Rust test replays runs of the model on the real scheduler.
 
-**State:** the model follows `syncCommit` in `fv.json` (2026-12-26). It covers the API cancel with its reserved IDs (#480), the output
-timeout and the close after a command (#415), prefill chunks that end before the prompt (#384), and the implicit grammar (#482). The first
-version followed v0.57.0 (`8cb5bf2`) and found six defects. Two more came later: finding 7 from an audit and finding 8 from a review. All
-eight are fixed. The choice between a decode round and a prefill chunk (#394) has its own record in `../sched-fairness`.
+**State:** the model follows `syncCommit` in `fv.json` (2026-12-28). It covers API cancel with reserved IDs (#480), output
+timeout, and close after a command (#415). It also covers prefill chunks ending before the prompt (#384), implicit grammars (#482), and implicit dead
+ends (#506). The first version followed v0.57.0 (`8cb5bf2`) and found six defects. Three more came later: finding 7 from an audit, finding 8
+from a review and finding 9 from [tool-loop-retry](../tool-loop-retry/README.md). All nine are fixed. The choice between a decode round and a prefill chunk (#394) has its own record in [sched-fairness](../sched-fairness/README.md).
 
 ## Promise
 
@@ -15,16 +17,17 @@ A client that sends a request gets each token once and exactly one end. This sta
 - forks from another choice of the same prompt (`n > 1`),
 - takes the slot of a held thought (`enqueue_append`),
 - is paused by a full KV pool and resumes later,
-- waits for its grammar, or loses a grammar that the server added (an implicit grammar),
+- waits for its grammar, or loses a grammar that the server added (an implicit grammar), also in the middle of its reply,
 - goes to the remote prefill helper and comes back (PD retry), or
 - has a client that reads too slowly (output timeout).
 
-An operator who cancels a request with `POST /v1/requests/{id}/cancel` and gets status 200 stops each of its jobs. The ID that
-`GET /v1/requests` shows is the ID in the log lines of its first job, also after a pause, a second open or an append. The other choices
-have their own IDs, as `docs/SERVER.md` says. Each one keeps the ID of its first open.
+An operator who cancels a request with `POST /v1/requests/{id}/cancel` and gets status 200 stops each of its jobs.
+The ID shown by `GET /v1/requests` matches the log lines of its first job.
+That ID stays the same after a pause, a second open, or an append.
+Other choices have their own IDs, as [docs/SERVER.md](../../../docs/SERVER.md) describes. Each one keeps the ID of its first open.
 
-A broken promise shows itself as a reply that stops in the middle, a request that never ends, a slot that nobody can use, or
-rows of one tenant in the answer of another. A broken cancel shows itself as a reply that goes on after status 200, or as the cancel of
+A broken promise stops a reply in the middle, hangs a request, or leaks a slot.
+It can also serve one tenant's rows to another. A broken cancel shows itself as a reply that goes on after status 200, or as the cancel of
 another request.
 
 ## Why this target and this tool
@@ -52,7 +55,7 @@ shortest event order for each broken property.
 | `backoffKept` | No open while the grammar backoff runs. |
 | `pausedFirst` | A new request does not take a slot that a paused job can use. |
 | `noThrash` | A paused job resumes only when a lease ended after its pause, or when no lease runs. |
-| `resumesInTime` | A paused job that can resume does resume in the same pass. |
+| `resumesInTime` | A paused job that can resume does resume in the same pass, also after a lease ended while the pool stops new requests. A job whose resume the engine refused in this pass can wait for the next pass. |
 | `noStuckJob` | When the engine takes each open and each timer ran out, the next pass makes progress. |
 | `compileBudget` | `COMPILE_TIMEOUT` comes only after a grammar wait of 120 s. |
 | `siblingsWait` | Siblings wait for a leader that pauses before its first token. |
@@ -61,12 +64,13 @@ shortest event order for each broken property.
 | `shownIdStays` | The log lines, the list and the order of the paused jobs use one ID for each job: the reserved ID, or else the ID of its first open. A second open, a pause or an append does not change it. |
 | `oneWinner` | A cancel with status 200 and a complete reply exclude each other. |
 | `cancelReachesAll` | After the 200, each job that the handler added to the request is stopped: the choices, the answer, and a job that came during the cancel. |
-| `implicitGoesOn` | No refusal of an open and no slow compile of an implicit grammar ends a turn. |
+| `implicitGoesOn` | No refusal of an open, no slow compile and no dead end of an implicit grammar ends a turn. |
+| `grammarStaysOff` | A job that lost its implicit grammar has no lease with a grammar any more. So it has one dead end at most. |
 | `implicitKeepsPlace` | A later request does not take the slot of a job that waits for its implicit grammar. |
 | `implicitWaitIsShort` | A job loses its implicit grammar at the first refusal that comes more than `IMPLICIT_WAIT_SECONDS` (1 s) after the first one. |
 | `continuationGoesOn` | A continuation does not wait behind the pool block of other jobs while a slot for it is free. |
 
-All checks on the code have the first 27 properties. One property has a smaller scope:
+All checks on the code have the first 28 properties. One property has a smaller scope:
 
 - `continuationGoesOn` is in `kept`, `kept-slot`, `kept-slot-timeout`, `classes`, `classes-no-hold` and `groups`. In the
   configurations `pool` and `append` a pause can take the held slot of the first job. Its answer then queues as an ordinary
@@ -77,10 +81,10 @@ fairness rule and no temporal property.
 
 ## Findings
 
-Each finding is a promise that the code of v0.57.0 broke. Findings 1 to 6 have a `FIX_` constant in the model. The value 0 is
-the code of v0.57.0, and the default is the code of now. A `defect-*` check sets the old value and expects the violation. The check
+Each finding is a promise that an earlier version of the code broke. Findings 1 to 6 and 9 have a `FIX_` constant in the model. The value 0
+is the code before the fix, and the default is the code of now. A `defect-*` check sets the old value and expects the violation. The check
 of finding 8 puts the old expression back. A check with the fix has the same jobs and at least the same budgets, and it passes. The
-tests of findings 1 to 6 are in `sched/batch_tests/state_order_tests.rs`. The tests of findings 7 and 8 are in
+tests of findings 1 to 6 are in `sched/batch_tests/state_order_tests.rs`. The tests of findings 7 to 9 are in
 `sched/request_id_tests.rs` and `sched/batch_tests/implicit_constraint_tests.rs`.
 
 | Finding | Severity | State | Checks that pass now | Direct test |
@@ -93,6 +97,7 @@ tests of findings 1 to 6 are in `sched/batch_tests/state_order_tests.rs`. The te
 | 6: the admission limit ends a reply after its thought | medium | fixed in `#400` (`685494e`) | `append`, `append-timeout`, `append-cancel`, `early-resume-append` | `a_refused_append_continuation_passes_the_admission_limit`, `an_unheld_continuation_passes_the_admission_limit`, `a_continuation_releases_its_over_limit_reservation_on_every_exit` |
 | 7: an engine error line shows the ID of the engine | low | fixed in `#484` (`5a01147`) | outside the model | `a_refused_append_shows_the_id_of_the_request`, `a_failed_step_shows_the_ids_of_its_requests` |
 | 8: a second open changes the ID of a job with no reserved ID | low | fixed in `#484` (`5a01147`) | each check with a second open, for example `pool` and `implicit-answer` | `a_job_without_a_reservation_keeps_its_first_id_when_it_opens_again`, `the_line_of_a_dropped_grammar_has_the_id_of_the_request` |
+| 9: a dead end of an implicit grammar ends the turn | high | fixed in `#506` (`8fbe702`) | `dead-end` and the six `dead-end-*` checks after it | `an_implicit_dead_end_reopens_once` |
 
 ### Finding 1: an old grammar wait ends a resumed request at once
 
@@ -130,8 +135,7 @@ leader. A sibling that got `constraint_busy` ended with the 503, and one failed 
 1. A thought ends. Its slot is kept for the answer, which has a grammar.
 2. The answer opens on the kept slot. The engine answers `constraint_pending`. The slot was now an ordinary free slot.
 3. Another request gets `kv_pool_busy`, so `kv_pool_blocked` is set.
-4. The grammar is ready and a slot is free. `admit_waiting` returned before it looked at the continuation, and the answer
-   waited until another lease ended.
+4. The grammar finishes and a slot is free. `Batch::admit` returned at `kv_pool_blocked` before checking the waiting queue. The answer then waited until another lease ended.
 
 Now `keep_while_compiling` puts the slot back in `kept`, and `admit_successor` respects the backoff. The limit of the compile
 ends this wait, not `KEEP_SECONDS`. Without the backoff the worker opens again and again (check `half-fix-kept-slot`).
@@ -177,15 +181,14 @@ keeps the old behavior (`FIX_ANSWER_LIMIT = 0`).
 
 ### Finding 7: an engine error line shows the ID of the engine
 
-The model shows that a request can have two IDs: a request that the pool refused opens again with a new engine ID. `docs/SERVER.md`
+The model shows that a request can have two IDs: a request that the pool refused opens again with a new engine ID. [docs/SERVER.md](../../../docs/SERVER.md)
 promises that the log lines of a request have the ID of the list. Two lines broke this:
 
 - `append.rs` `append_command`: the line for a refused append had the engine ID,
 - `command.rs` `ingest_error_event`: the line for a failed decode command or a prefill of several requests had the engine IDs.
 
 An operator who searched the log for the ID of the list did not find the error. Both lines now use `Batch::logged_id`. The log lines are
-outside the model. The silence line of a command that runs too long keeps the ID of the engine (`ActiveSlotDiag`), with the
-ID of the client next to it.
+outside the model. The silence line of a command that runs too long keeps the engine ID (`ActiveSlotDiag`). It prints the client ID next to it.
 
 ### Finding 8: a second open changes the ID of a job with no reserved ID
 
@@ -198,6 +201,28 @@ The other choices of a reply and the continuations reserve no ID. `open_with` ga
 A review of #484 found this. The model had the same rule as the code, and `shownIdStays` looked only at reserved IDs. Now the code and the
 model keep the ID of the first open, and the property looks at each job. The check `defect-unreserved-id-changes` has the old rule. Paused
 jobs resume in the order of their shown IDs, so a choice that opened two times keeps its earlier place.
+
+### Finding 9: a dead end of an implicit grammar ends the turn
+
+The first versions of this model had this error as a stated limit. The record [tool-loop-retry](../tool-loop-retry/README.md) showed that a valid request can reach it.
+
+1. The server adds a grammar to a request. The request decodes and gives tokens.
+2. The grammar has no legal token for the next draw. The engine ends the lease with `constraint_dead_end`.
+3. `publish` sent the error with status 503 and released the job, although the client did not ask for a grammar.
+
+Now `publish` takes the grammar away and pauses the job with its tokens. The end of the lease freed a slot and pages. So `lease_ended` adds 1
+to the epoch after the pause, and the job can resume in the next admission phase, also while other leases run. A job at its think cap and a job
+behind an earlier paused job still wait, as after each pause. The new open has the tokens
+and no grammar. These rules carry the result, and a mutant takes each one away:
+
+- the pause does not count the end of its own lease (`mutant-dead-end-waits-for-a-peer`), and that end opens the pool again
+  (`mutant-dead-end-keeps-epoch`),
+- the job stays in the scheduler (`mutant-dead-end-releases-the-job`) with each token that it gave (`mutant-dead-end-loses-tokens`),
+- `drop_implicit_constraint` reads the mark of the job itself. A sibling can still hold the grammar that its leader lost, and its own dead end
+  must not end the reply (`mutant-dead-end-reads-the-leader`),
+- the resume sends no grammar (`mutant-dead-end-keeps-the-grammar`).
+
+A dead end of a grammar that the client asked for still ends the turn with one error (check `dead-end-explicit`).
 
 ### Audit of the implicit grammar (#482)
 
@@ -216,9 +241,10 @@ A continuation and a sibling go without the grammar that their first job lost. T
 
 ### Audit of the API cancel (#480)
 
-The checks `api-cancel*` have each order of the cancel, the handler and the worker: a cancel before the submit, in the queue, in the prefill,
-in a pause, during the append of an answer, during the PD retry, and at the same time as the end of the reply. The code keeps all
-properties. Two rules carry the result, and a mutant takes away the second half of each one:
+The checks `api-cancel*` test every interleaving of cancel, handler, and worker.
+They cover cancel before submit, in the queue, in prefill, in a pause, and during an append.
+They also cover cancel during a PD retry and concurrent with reply completion.
+The code keeps all properties. Two rules carry the result, and a mutant takes away the second half of each one:
 
 - `Entry::add` stores the job and then reads the flag under the lock of the job list. The cancel sets the flag first and then reads the list. So a
   job that comes late sees the flag (`mutant-late-job-runs-on`).
@@ -227,14 +253,17 @@ properties. Two rules carry the result, and a mutant takes away the second half 
 
 ### Precondition: loop banks and a pool that pauses
 
-`admit_paused` does not count loop banks. The check `precondition-loop-banks` shows an open that the engine refuses for
-good. As of v0.57.0 this needs an engine with loop banks and pauses together, and each engine has one of them at most. Add a
-bank check to `admit_paused` before an engine gets both.
+`admit_paused` does not count loop banks.
+The check `precondition-loop-banks` shows an open that the engine refuses permanently.
+Reaching this requires an engine that combines loop banks with KV-pool pauses.
+No shipped engine enables both features together.
+Add a bank check to `admit_paused` before an engine combines both.
 
 ## Results
 
-All 100 checks gave the expected result (TLC, Quint 0.33.1, 2026-12-26): 47 checks of the code, 14 checks that must break,
-38 mutants and 1 survivor. The checks visited 6,421,281 distinct states.
+All 116 checks gave the expected result (TLC, Quint 0.33.1, 2026-12-28).
+They include 56 checks of the code, 15 checks that must break, 44 mutants, and 1 survivor.
+The checks visited 8,140,277 distinct states.
 The number of states is the same in each run. A check that passes uses all CPU threads, so its depth can change by some steps.
 
 | Check on the code | Distinct states | Depth | What it covers |
@@ -244,7 +273,7 @@ The number of states is the same in each run. A check that passes uses all CPU t
 | `pool-cancel` | 8,959 | 63 | The same jobs. A client can leave at any phase. |
 | `append` | 3,588 | 56 | Two continuations of one held job, with an admission limit that the fallback passes, and one pause. |
 | `append-timeout` | 15,709 | 64 | The same jobs with one pause. The answer can come later than the output timeout. |
-| `append-cancel` | 5,090 | 49 | The same jobs. A client can leave at any phase, and the thought can close early. |
+| `append-cancel` | 5,090 | 48 | The same jobs. A client can leave at any phase, and the thought can close early. |
 | `kept` | 32,961 | 64 | Four jobs on three slots: a slot is kept for an answer while others decode. |
 | `classes` | 22,453 | 84 | An engine without a pool: two slot classes, one loop bank, and an answer that does not fit the small slot. |
 | `classes-no-hold` | 60,840 | 88 | The same jobs on an engine without holds: each answer takes a kept slot. |
@@ -252,19 +281,19 @@ The number of states is the same in each run. A check that passes uses all CPU t
 | `pd` | 267,277 | 57 | A wrong warm estimate: close, remote helper, disk read, second open. |
 | `pdslot` | 86,671 | 51 | The same retry when both requests want the only slot. |
 | `prefix` | 334,238 | 67 | Four requests with one prompt, two tenants and two modes, with the prefix wait. |
-| `resume` | 26,262 | 59 | Two long decodes with grammars and two pauses. |
+| `resume` | 26,262 | 53 | Two long decodes with grammars and two pauses. |
 | `resume-cancel` | 105,776 | 54 | The same jobs. A client can leave at any phase. |
 | `three` | 81,493 | 60 | Three decodes with two pauses and one early stop. |
 | `three-busy` | 172,630 | 64 | Three decodes with one refused resume, so a job waits for pages after a pause and an end in one pass. |
 | `compile-clock` | 11,396 | 51 | F1: two grammar waits of one reply, with a long decode between them. |
 | `full-queue` | 4,956 | 50 | F2: a paused reply meets a full compile queue. |
 | `full-queue-answer` | 2,291 | 62 | F2: an answer meets a full compile queue two times. |
-| `full-queue-choices` | 13,644 | 62 | F2: the second choice of a reply that has output meets a full compile queue two times, with one pause. |
-| `kept-slot` | 315,218 | 74 | F3: an answer has a kept slot while its grammar compiles and the pool is blocked. |
+| `full-queue-choices` | 13,644 | 59 | F2: the second choice of a reply that has output meets a full compile queue two times, with one pause. |
+| `kept-slot` | 315,218 | 70 | F3: an answer has a kept slot while its grammar compiles and the pool is blocked. |
 | `kept-slot-timeout` | 315,218 | 70 | F3: the same jobs with a grammar limit of 0 s in place of 120 s, so the wait of the answer ends with an error. |
 | `paused-leader` | 8,076 | 64 | F4: a leader with one sibling pauses in its prompt. |
 | `early-resume` | 14,083 | 58 | F5: a lease ends in the pass that pauses another one. |
-| `early-resume-cap` | 51,669 | 76 | F5: the same pass, and the paused job waits at its think cap until the output timeout. |
+| `early-resume-cap` | 51,669 | 71 | F5: the same pass, and the paused job waits at its think cap until the output timeout. |
 | `early-resume-append` | 9,332 | 61 | F5: two continuations and the output timeout. |
 | `reserved-ids` | 10,176 | 51 | Requests reserve their IDs early, so a younger one can open first. The pool refuses one open and pauses one lease. |
 | `reserved-ids-group` | 155,262 | 72 | The same for a group (n = 2), its answer and another tenant. |
@@ -272,7 +301,7 @@ The number of states is the same in each run. A check that passes uses all CPU t
 | `api-cancel-pool` | 369,286 | 58 | The same cancel for two choices of one reply and another request, when the pool pauses a lease. |
 | `api-cancel-resume` | 137,946 | 55 | The same cancel for two decodes, when the pool refuses an open and pauses a lease. |
 | `api-cancel-answer` | 388,500 | 64 | An API cancel of a held thought with two continuations. |
-| `api-cancel-reserved` | 131,050 | 56 | An API cancel between the reserved ID and the submit, with one pause. |
+| `api-cancel-reserved` | 131,050 | 50 | An API cancel between the reserved ID and the submit, with one pause. |
 | `api-cancel-leave` | 132,250 | 49 | An API cancel and a client that leaves, with one pause. |
 | `api-cancel-pd` | 55,364 | 38 | An API cancel during the PD retry: close, remote helper, disk read, second open. |
 | `slow-client` | 38,467 | 65 | A client keeps a full output queue until the output timeout: a lease, a held thought or a paused job. |
@@ -286,6 +315,15 @@ The number of states is the same in each run. A check that passes uses all CPU t
 | `implicit-answer` | 19,575 | 65 | A group with a think cap and its answer. The server added their grammar, and the first job can lose it. |
 | `implicit-answer-refused` | 23,228 | 64 | The same requests. The engine refuses the grammar at any open. |
 | `implicit-pair` | 260,567 | 70 | Three requests with implicit grammars on three slots and two pauses: one paused job waits for its grammar, and the other one must not pass it. |
+| `implicit-pair-full-queue` | 184,608 | 63 | The same requests. The resume after an end and a pause in one pass meets a full compile queue. The job loses its grammar and resumes in the next pass. |
+| `dead-end` | 85,367 | 74 | F9: two requests with an implicit grammar and one without a grammar. Each grammar can reach a dead end at any token, with one pause and one refusal of a compiling grammar. |
+| `dead-end-busy` | 275,476 | 80 | F9: the resume after a dead end meets a full pool, with one pause. |
+| `dead-end-cancel` | 469,180 | 75 | F9: a client leaves before, during or after the dead end of its request. |
+| `dead-end-slow-client` | 158,370 | 66 | F9: the output timeout ends a request that paused at its dead end. |
+| `dead-end-pair` | 521,467 | 74 | F9: two dead ends and a pause of the pool can come in one pass. |
+| `dead-end-answer` | 7,217 | 69 | F9: a group with a think cap and its answer. A dead end can come before the first token of the leader, in a sibling or in the answer. |
+| `dead-end-answer-timeout` | 9,215 | 68 | F9: the same requests. The answer can come later than the output timeout. |
+| `dead-end-explicit` | 6,016 | 44 | A dead end of a grammar that the client asked for ends the turn one time, with one pause and a client that leaves. |
 
 | Check that must break | Broken property | Event order (steps) | What it shows |
 |---|---|---|---|
@@ -303,6 +341,7 @@ The number of states is the same in each run. A check that passes uses all CPU t
 | `defect-answer-limit` | `replyGoesOn` | 20 | F6. The fallback of a refused append or an unheld continuation needs room under the admission limit. |
 | `precondition-loop-banks` | `openFits` | 29 | admit_paused has no loop bank check. An engine with loop banks must not pause leases. No engine of v0.57.0 has both. |
 | `defect-unreserved-id-changes` | `shownIdStays` | 37 | A further choice that a full pool refuses opens again. Before commit 5a01147 it got the engine ID of the second open. |
+| `defect-dead-end` | `implicitGoesOn` | 9 | F9. A dead end of an implicit grammar ends the turn with status 503. This is the code before commit 8fbe702. |
 
 | Mutant | Broken property | The code mistake that it copies |
 |---|---|---|
@@ -326,7 +365,7 @@ The number of states is the same in each run. A check that passes uses all CPU t
 | `mutant-resume-ignores-backoff` | `backoffKept` | admit.rs:352 admit_paused does not read compile_waits |
 | `mutant-ignores-paused-blocks` | `pausedFirst` | admit.rs:70 try_select_slot does not ask paused_blocks_slot |
 | `mutant-no-epoch-gate` | `noThrash` | admit.rs:362 admit_paused does not compare completion_epoch with paused_epoch |
-| `mutant-release-keeps-epoch` | `resumesInTime` | events.rs:678 release does not add 1 to completion_epoch |
+| `mutant-release-keeps-epoch` | `resumesInTime` | events.rs:697 release does not add 1 to completion_epoch |
 | `mutant-hold-has-no-timeout` | `noStuckJob` | append.rs:93-95 serve_held does not lift a hold after output_timeout |
 | `mutant-block-without-lease` | `noStuckJob` | admit.rs:243-245 the pool block also stops admission when no lease runs |
 | `mutant-late-job-runs-on` | `cancelReachesAll` | active_requests.rs Entry::add does not read the flag after it stores the job |
@@ -344,8 +383,14 @@ The number of states is the same in each run. A check that passes uses all CPU t
 | `mutant-implicit-waits-on` | `implicitWaitIsShort` | admit.rs compile_pending does not compare with IMPLICIT_WAIT_SECONDS |
 | `mutant-dropped-grammar-times-out` | `implicitGoesOn` | admit.rs:502 compile_pending does not look at constraint_dropped |
 | `mutant-paused-implicit-lets-others-pass` | `implicitKeepsPlace` | admit.rs admit_paused ignores each job in its backoff |
+| `mutant-dead-end-waits-for-a-peer` | `resumesInTime` | events.rs:671 publish gives 1 to publish_paused, so the end of the lease itself does not count |
+| `mutant-dead-end-keeps-epoch` | `resumesInTime` | events.rs:672 publish does not call lease_ended after a dead end |
+| `mutant-dead-end-releases-the-job` | `oneEnd` | events.rs:668 publish releases each lease that ended, also the one that goes on |
+| `mutant-dead-end-reads-the-leader` | `implicitGoesOn` | events.rs:659 publish asks has_implicit_constraint, which is false after a dead end of the leader |
+| `mutant-dead-end-keeps-the-grammar` | `grammarStaysOff` | admit.rs:421 admit_paused sends the grammar again |
+| `mutant-dead-end-loses-tokens` | `noLostToken` | events.rs:535 publish_paused keeps no generated tokens after a dead end |
 
-The mutants and the `defect-*` checks together break each of the 28 properties.
+The mutants and the `defect-*` checks together break each of the 29 properties.
 
 ## Bounds
 
@@ -368,10 +413,11 @@ Each check covers one row of jobs and the budgets in `fv.json`.
 | `three` | three decodes | 8, 8, 8 |
 | `banks` | three requests, two slot classes, one loop bank and a pool | 8, 16 |
 
-In each check there are at most two pauses, one `kv_pool_busy` refusal, one client that leaves, one early stop, one disk
-read and one clock step. There are at most two `constraint_pending` refusals (three in `implicit-slow-mark`) and two `constraint_busy` refusals. Prompts and answers
-have 2 to 12 tokens. There are at most two IDs that a request reserves early, one API cancel, one output timeout and two prefill chunks
-that end before the prompt. A check has only some of these budgets, so that it stays small. `fv.json` names them.
+Each check allows at most two pauses, one `kv_pool_busy` refusal, one client disconnect, one early stop, one disk read, and one clock step.
+It allows at most two `constraint_pending` refusals (three in `implicit-slow-mark`) and two `constraint_busy` refusals.
+Prompts and answers have 2 to 12 tokens.
+Each check also caps reserved IDs at two, API cancels at one, output timeouts at one, and partial prefill chunks at two.
+There are at most three dead ends, and two of them can come in one pass. A check has only some of these budgets, so that it stays small. `fv.json` names them.
 
 These bounds leave out:
 
@@ -386,8 +432,8 @@ These bounds leave out:
 - a reply that the server ends early, for example at a stop string (`end_early`). The handler then settles while the engine job still runs,
   and cancels the job after that. In the model the handler settles after the last job ended,
 - an implicit grammar together with a grammar that the client asked for, or with a PD retry, in one configuration,
-- a grammar that leaves no legal token during decode (`constraint_dead_end`). It ends the job with an error and status 503, also when the
-  grammar is implicit,
+- a `kv_pool_busy:` error during decode. It ends the job with status 503. [tool-loop-retry](../tool-loop-retry/README.md) has this case,
+- when a real grammar reaches a dead end. In the model each lease with a grammar can reach one at each token,
 - implicit grammars with two slot classes or loop banks. There a job that waits for its grammar can hold back a later request that needs a
   smaller slot,
 - a sibling with a continuation. `constraint_dropped` in `job.rs` looks at each earlier job, and the model looks one step back,
@@ -401,15 +447,15 @@ These bounds leave out:
 - a client that meets the output timeout inside `schedule`. In the model the timeout comes at the start of a pass or after the admissions,
 - the slot preference of `hot_slot_waiter_ready`. The replay runs the real slot records, but the model has none,
 - a prefix wait that ends in the middle of a prompt. In the model it ends at the end of the prompt,
-- the size of the chunks that `CRUCIBLE_PREFILL_ADAPT` sends, and the time of each command (`../sched-fairness` has both),
+- the size of the chunks that `CRUCIBLE_PREFILL_ADAPT` sends, and the time of each command ([sched-fairness](../sched-fairness/README.md) has both),
 - a tenant change between a request and its fork or its answer. All choices and answers of a request have its tenant, so
   `isolation` has a real test only in the prefix wait. The engine makes its own check (see "Engine rules"),
 - engine failures and restarts, final refusals of a request that is too large for the pool, and the stall bounds,
 - the choice of the next command by time (`scheduler.rs`). The model tries each legal choice, except that a continuation
   goes first,
 - a second refusal in one admission phase of a pass,
-- the wait order of a PD retry together with a grammar. `pd.rs` sends no request with a grammar to the helper as of
-  v0.57.0. The model allows this order, so the `pd` checks cover more than the code can do.
+- the wait order of a PD retry together with a grammar. `pd.rs` keeps constrained requests local and sends no request with a grammar to the helper.
+  The model allows this order, so the `pd` checks cover more than the code can do.
 
 Handler steps (submit, append, the end of a thought) run only just before a phase that reads what they write. At another
 time they give the same result. A second continuation of one held job is tried only while the first one waits in
@@ -417,7 +463,7 @@ time they give the same result. A second continuation of one held job is tried o
 
 ## Engine rules
 
-The model assumes these rules of the C++ engine. `engine_rules_probe.cpp` checks them on the real `BatchSession` and the
+The model assumes these rules of the C++ engine. `engine_rules_probe.cpp` checks them, except the last one, on the real `BatchSession` and the
 real KV pool, with a fake model and no GPU. All 6 groups hold on `5a01147`. The code of `BatchSession` is in
 `engine/serve/batch_session*.h`.
 
@@ -429,9 +475,11 @@ real KV pool, with a fake model and no GPU. All 6 groups hold on `5a01147`. The 
 | A lease stops at `pause_at`. A refused append keeps the hold. An append keeps the lease and its generation. | `batch_session.h` |
 | A full pool pauses the newest lease and never the only one. The pause has no token. | `qwen4_kv_pool.h` |
 | `kv_pool_busy` leaves the other leases as they are. | `batch_session.h` |
+| A dead end gives one error in place of the token and ends only its lease. The leases that end come before a pause. | `batch_session_publish.h` |
 
 `tests/constraint_guard_test.cpp` and `tests/constraint_session_test.cpp` check `constraint_pending` and
-`constraint_busy` on the real compile queue.
+`constraint_busy` on the real compile queue. `DeadEnd` in `constraint_session_test.cpp` checks the dead end on the real `BatchSession`
+without a KV pool. The order of a dead end and a pause in one step comes from the code (`batch_session_publish.h:14-32`).
 
 ## Survivor
 
@@ -443,21 +491,19 @@ real KV pool, with a fake model and no GPU. All 6 groups hold on `5a01147`. The 
 
 `rust/crucible-server/src/sched/batch_pd_tests/fork_pd_model.rs` replays `traces.itf.jsonl.gz` on the real
 `batch_submit`, `batch_submit_choices`, `batch_continue`, `enqueue_append`, `serve_held`, `cancelled`, `fork_siblings`,
-`admit` and `schedule`. A fake engine gives the answers that the trace chose, with its own slot choice. After each step the
-test compares the queues, the leases, the paused and kept records, the reservation, the compile and prefix waits, the PD
-retry, the disk state, the dropped grammars, the mark of a slow compiler, the shown IDs, the list of active requests, the prompt rows, and the tokens and ends of each client. The replay
-sets the start time of a full output queue itself, so the tests in `batch_tests.rs` cover the start of that clock.
+`admit` and `schedule`. A fake engine gives the answers that the trace chose, with its own slot choice. After each step, the test compares queues, leases, paused and kept records, reservations, compile and prefix waits, PD retries, and disk state.
+It also compares each lease's implicit grammar, dropped grammars, slow-compiler marks, shown IDs, active requests, prompt rows, and client tokens and ends.
+The replay sets the start time of a full output queue itself, so the tests in `batch_tests.rs` cover the start of that clock.
 
-The file has 361 traces in 13 configurations, with up to 100 steps: random runs, and runs to a rare state (a fork, an append,
-a lift, a pause before the first token, a second continuation, an answer that passes the admission limit, a kept slot, an
-answer that waits for its grammar in its kept slot, a full compile queue at a resume, an answer and a sibling, a pause and
-an end in one pass, an API cancel of a group, of a queued job, before the submit and after the last end, an output timeout of a paused job, a pause and a fork
-between two prefill chunks, a paused job and a resume that wait for an implicit grammar, an answer after a dropped grammar, and
-others). The model and the real worker agree after each step of all 361 traces.
+The archive holds 415 traces across 13 configurations of up to 100 steps.
+They mix random runs with rare-state witnesses: forks, appends, lifts, early pauses, second continuations, over-limit answers, kept slots, full compile queues, and pause-with-end passes.
+Witnesses also cover API cancels (groups, queued jobs, pre-submit, and post-end), paused output timeouts, mid-prefill pauses and forks, and implicit-grammar waits and drops.
+Of the 415 traces, 47 include dead ends (leaders before the first token, siblings, answers, client grammars, and two dead ends in a pause pass).
+The model and the real worker agree after each step of all 415 traces.
 
-`code_mutants.py` makes 44 changes of the scheduler in a copy of the tree, one at a time. 16 of them take away a part of the
-fixes of findings 1 to 8, and 11 take away a rule of the implicit grammar. The replay finds 38 changes. Direct tests find the other
-six:
+`code_mutants.py` makes 49 changes of the scheduler in a copy of the tree, one at a time.
+Of those, 16 remove fixes for findings 1 to 8, 11 remove implicit-grammar rules, and 5 remove dead-end rules (finding 9).
+The replay finds 43 changes. Direct tests find the other six:
 
 - `f1-busy-pool-keeps-compile-wait`: no trace has a grammar wait that a full pool ends.
 - `fork-ignores-stepped`: this is the survivor of the model.
@@ -468,13 +514,9 @@ six:
 
 ## Commands
 
-`fv.mjs` is the script of the `formal-verification` skill. It installs Quint and Java on the first run.
+Run the Rust replay test, code mutants, and engine rules probe from the repository root:
 
 ```sh
-node <skill>/scripts/fv.mjs check tests/formal/sched-fork-pd                            # all checks
-node <skill>/scripts/fv.mjs check tests/formal/sched-fork-pd --only defect-kept-slot --trace
-node <skill>/scripts/fv.mjs drift tests/formal/sched-fork-pd                            # did the covered code change after syncCommit?
-FV_MJS=<skill>/scripts/fv.mjs node tests/formal/sched-fork-pd/make_traces.mjs           # write the traces again
 (cd rust && cargo test --offline -p crucible-server --lib the_worker_follows_the_fork_pd_model)
 python3 tests/formal/sched-fork-pd/code_mutants.py
 
@@ -485,8 +527,7 @@ g++ -std=c++20 -O1 -UNDEBUG -DMODULAR_BUILD=1 -I engine tests/formal/sched-fork-
   -o build/engine_rules_probe && build/engine_rules_probe
 ```
 
-- The line numbers in the comments of the model and in the "mirrors" lines are the ones of `syncCommit`.
-- A pass check that finds a violation then runs each property alone, to name the broken one. This takes some minutes: do not
-  read a long run as a large state space.
-- When you change the scheduler, run `drift`, compare the change with the model, set `syncCommit`, run all checks and make the
-  traces again.
+- Run `quint verify --backend=tlc` (Quint 0.33.1) on `schedForkPd.qnt` using the variants and invariants in `fv.json`. See [tests/formal/README.md](../README.md#how-to-run-checks).
+- `make_traces.mjs` records the 30 trace plans used to build `traces.itf.jsonl.gz` with `quint run --mbt`.
+- The line numbers in the model comments and `mirrors` fields match `syncCommit`.
+- After a scheduler change, list modified covered files with `git diff --name-only` against `syncCommit` in `fv.json`. Compare each change with `schedForkPd.qnt`. Update `syncCommit` after review. Rerun the TLC checks in `fv.json`. Regenerate `traces.itf.jsonl.gz` after any model change.

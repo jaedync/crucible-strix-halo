@@ -1428,6 +1428,30 @@ void StopFinishesState() {
   Restores(disk, *s);
 }
 
+// Security review H-3: an exception after the new blocks have their names, or on the thread that writes one,
+// refuses the spill and leaves no file and no pin. The next spill of the same state writes all of it.
+void FaultLeavesNoBlock() {
+  using Hook = std::function<void(StateDiskOptions&, std::function<void()>)>;
+  const std::vector<Hook> hooks = {
+      [](StateDiskOptions& options, std::function<void()> fault) { options.after_blocks = std::move(fault); },
+      [](StateDiskOptions& options, std::function<void()> fault) { options.after_ledger = std::move(fault); },
+      [](StateDiskOptions& options, std::function<void()> fault) { options.before_chunk = std::move(fault); }};
+  for (const auto& hook : hooks) {
+    auto options = Options('9', "fault-blocks");
+    std::atomic<bool> armed = true;
+    hook(options, [&] { if (armed.exchange(false)) throw std::runtime_error("broken"); });
+    Disk disk(options);
+    const auto s = Make(Tokens(3 * kRows), kRows, 50);
+    SpillOk(disk, s);
+    assert(!armed && disk.Entries() == 0 && disk.Blocks() == 0 && disk.Bytes() == 0 && disk.Stats().refused == 1);
+    assert(DiskBytes(disk.Directory()) == 0 && Files(disk.Directory(), "").size() == 1);  // .lock
+    SpillOk(disk, s);
+    assert(disk.Entries() == 1 && disk.Blocks() == 4 && disk.Bytes() == DiskBytes(disk.Directory()));
+    Restores(disk, *s);
+    for (const auto& file : Files(disk.Directory(), "")) if (file.filename() != ".lock") fs::remove(file);
+  }
+}
+
 // The ledger counts each block at its rename: an I/O error in the third of 3 new blocks leaves the
 // first 2 in the ledger, and no file.
 void LedgerPerBlock() {
@@ -1610,6 +1634,7 @@ int main() {
   DerivedRefusals();
   StateFileLimit();
   StopFinishesState();
+  FaultLeavesNoBlock();
   LedgerPerBlock();
   QueueEstimate();
   ChargeOrder();

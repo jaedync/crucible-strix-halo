@@ -113,7 +113,7 @@ def parse(argv):
     p.add_argument("--nano-max-kl", type=threshold)
     p.add_argument("--nano-manifest-sha256", help="trusted SHA-256 from the corpus builder")
     p.add_argument("--dual-oracle", "--vs-bf16", action="store_true")
-    p.add_argument("--qwen-bin", type=Path, default=Path("build-qwen4/bin/crucible-qwen4"))
+    p.add_argument("--qwen-bin", type=Path, default=Path("build/engine/crucible-qwen4"))
     p.add_argument("--qwen-ref", type=Path)
     p.add_argument("--qwen-cand", type=Path)
     p.add_argument("--qwen-ids", type=Path, help="at least 4096 comma-separated prompt IDs")

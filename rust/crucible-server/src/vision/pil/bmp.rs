@@ -202,7 +202,7 @@ impl<'a> BmpFile<'a> {
             }
             Kind::Rle { rle4 } => {
                 super::check_extents(&im, 0, 0, xsize, ysize)?;
-                let data = rle_decode(&mut fp, rle4, self.width, self.height);
+                let data = rle_decode(&mut fp, rle4, self.width, self.height)?;
                 let rawmode = if self.mode == Mode::L { "L" } else { "P" };
                 let (bits, unpacker) = unpack::find(self.mode, rawmode)?;
                 let mut decoder = RawDecoder::new(bits, unpacker, 0, self.direction, self.width, self.height);
@@ -219,12 +219,20 @@ impl<'a> BmpFile<'a> {
     }
 }
 
+fn try_reserve_capped(buf: &mut Vec<u8>, additional: usize, limit: usize) -> Res<()> {
+    if buf.capacity().saturating_sub(buf.len()) >= additional {
+        return Ok(());
+    }
+    let needed = buf.len().saturating_add(additional);
+    let target = needed.max(buf.capacity().saturating_mul(2)).min(limit.max(needed));
+    buf.try_reserve_exact(target - buf.len()).map_err(|_| super::PilError::Fail("out of memory".into()))
+}
+
 /// BmpRleDecoder.decode: the 8-bit pixel rows that set_as_raw decodes.
-fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8> {
+fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Res<Vec<u8>> {
     let mut data: Vec<u8> = vec![];
     let mut x: usize = 0;
-    // Im::new has already checked the pixel count. The raw decoder reads exactly these rows.
-    let dest_length = xsize * ysize;
+    let dest_length = xsize.checked_mul(ysize).ok_or_else(|| super::PilError::Fail("image too large".into()))?;
     while data.len() < dest_length {
         let pixels = fd.read(1);
         let value = fd.read(1);
@@ -235,6 +243,7 @@ fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8
         let remaining = dest_length - data.len();
         if pixels[0] != 0 {
             let num_pixels = usize::from(pixels[0]).min(xsize.saturating_sub(x)).min(remaining);
+            try_reserve_capped(&mut data, num_pixels, dest_length)?;
             if rle4 {
                 for index in 0..num_pixels {
                     data.push(if index % 2 == 0 { byte >> 4 } else { byte & 0x0F });
@@ -244,9 +253,9 @@ fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8
             }
             x += num_pixels;
         } else if byte == 0 {
-            while !data.len().is_multiple_of(xsize) {
-                data.push(0);
-            }
+            let pad = ((xsize - data.len() % xsize) % xsize).min(remaining);
+            try_reserve_capped(&mut data, pad, dest_length)?;
+            data.resize(data.len() + pad, 0);
             x = 0;
         } else if byte == 1 {
             break;
@@ -257,18 +266,23 @@ fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8
             }
             let (right, up) = (usize::from(moved[0]), usize::from(moved[1]));
             let fill = right.saturating_add(up.saturating_mul(xsize)).min(remaining);
+            try_reserve_capped(&mut data, fill, dest_length)?;
             data.resize(data.len() + fill, 0);
             x = data.len() % xsize;
         } else {
             let (byte_count, bytes_read) = if rle4 {
                 let count = usize::from(byte) / 2;
                 let read = fd.read(count);
+                let out_len = read.len().saturating_mul(2).min(remaining);
+                try_reserve_capped(&mut data, out_len, dest_length)?;
                 data.extend(read.iter().flat_map(|&b| [b >> 4, b & 0x0F]).take(remaining));
                 (count, read.len())
             } else {
                 let count = usize::from(byte);
                 let read = fd.read(count);
-                data.extend_from_slice(&read[..read.len().min(remaining)]);
+                let out_len = read.len().min(remaining);
+                try_reserve_capped(&mut data, out_len, dest_length)?;
+                data.extend_from_slice(&read[..out_len]);
                 (count, read.len())
             };
             if bytes_read < byte_count {
@@ -280,7 +294,7 @@ fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8
             }
         }
     }
-    data
+    Ok(data)
 }
 
 const CODEC_CONFIG: i32 = -8;
@@ -384,7 +398,7 @@ mod tests {
         assert_eq!(bmp.len(), 62);
         let file = super::super::open(&bmp, u64::from(width) / 2).expect("BMP header");
         // Check the same command on a small row before exercising the full image size.
-        assert_eq!(rle_decode(&mut Reader::new(&delta), false, 8, 1).len(), 8);
+        assert_eq!(rle_decode(&mut Reader::new(&delta), false, 8, 1).expect("rle").len(), 8);
         let image = file.load().expect("RLE8").im;
         assert_eq!(image.data.len(), width as usize);
         assert!(image.data.iter().all(|&pixel| pixel == 0));
@@ -406,7 +420,7 @@ mod tests {
     #[test]
     fn rle_literals_keep_only_the_remaining_pixels() {
         for (rle4, literal) in [(false, &[0, 4, 1, 2, 3, 4][..]), (true, &[0, 4, 0x12, 0x34][..])] {
-            assert_eq!(rle_decode(&mut Reader::new(literal), rle4, 3, 1), [1, 2, 3]);
+            assert_eq!(rle_decode(&mut Reader::new(literal), rle4, 3, 1).expect("rle"), [1, 2, 3]);
         }
     }
 
@@ -423,7 +437,7 @@ mod tests {
                 _ => [n, a, n, b],
             }).collect();
             for rle4 in [false, true] {
-                let data = rle_decode(&mut Reader::new(&pixels), rle4, width, height);
+                let data = rle_decode(&mut Reader::new(&pixels), rle4, width, height).expect("rle");
                 prop_assert!(data.len() <= width * height);
             }
         }

@@ -19,6 +19,7 @@ use crucible_chat::pyjson;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -613,6 +614,7 @@ fn defaults_of(v: &Value) -> Result<crate::api::ServerDefaults, String> {
         spec: i("spec", 7),
         max_spec: i("max_spec", 7),
         sampled_spec_cap: crate::pyval::as_int(d.get("sampled_spec_cap")),
+        refuses_logprobs: matches!(d.get("refuses_logprobs"), Some(Value::Bool(true))),
         presence_penalty: f("presence_penalty", 0.0),
         frequency_penalty: f("frequency_penalty", 0.0),
         repetition_penalty: f("repetition_penalty", 1.0),
@@ -725,7 +727,14 @@ struct State {
 pub fn serve(rpc_path: &str, control_path: &str) -> ! {
     RPC_PATH.set(rpc_path.to_string()).expect("set once");
     let _ = std::fs::remove_file(control_path);
-    let listener = UnixListener::bind(control_path).unwrap_or_else(|e| fatal(&format!("bind {control_path}: {e}")));
+    // Both --test-rpc entry points call serve before starting threads. Restore the process mask
+    // before dispatch, even if bind fails. A chmod after bind would leave a public socket briefly.
+    // SAFETY: umask has no pointer arguments and the process is still single-threaded.
+    let previous = unsafe { libc::umask(0o177) };
+    let bound = UnixListener::bind(control_path);
+    // SAFETY: restore the mask returned above before any other file creation.
+    unsafe { libc::umask(previous) };
+    let listener = bound.unwrap_or_else(|e| fatal(&format!("bind {control_path}: {e}")));
     let state = Arc::new(Mutex::new(State { services: HashMap::new(), servers: HashMap::new(), next: 1 }));
     // The test process watches for this line before it connects.
     println!("crucible-server test-rpc ready");
@@ -738,8 +747,30 @@ pub fn serve(rpc_path: &str, control_path: &str) -> ! {
     std::process::exit(0)
 }
 
+fn peer_matches(stream: &UnixStream, uid: libc::uid_t) -> bool {
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    let mut len = size;
+    // SAFETY: stream owns the descriptor. The output buffer matches the supplied size and type.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut peer).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && len == size && peer.uid == uid
+}
+
 fn control(stream: UnixStream, state: Arc<Mutex<State>>) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    // SAFETY: geteuid has no preconditions.
+    if !peer_matches(&stream, unsafe { libc::geteuid() }) {
+        return;
+    }
+    let Ok(input) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(input);
     let mut writer = stream;
     loop {
         let Ok(line) = read_frame(&mut reader, MAX_FRAME_BYTES) else { return };
@@ -978,6 +1009,15 @@ mod tests {
             parsed.allowed_hosts,
             Some(vec![("a".into(), None), ("b".into(), None), ("c".into(), Some("8000".into()))])
         );
+    }
+
+    #[test]
+    fn io_hardening_control_verifies_peer_uid_on_the_socket() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        assert!(peer_matches(&server, uid));
+        assert!(!peer_matches(&server, uid.wrapping_add(1)));
     }
 
     #[test]

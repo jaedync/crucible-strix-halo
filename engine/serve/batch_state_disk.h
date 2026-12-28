@@ -8,7 +8,6 @@
 #include "../runtime/rope_policy.h"
 #include <cerrno>
 #include <cstdio>
-#include <fstream>
 #include <string_view>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -363,19 +362,14 @@ class BatchDiskTier {
     // The file, its rename and the folder fsync go through the fd of the checked folder, never by path again: a folder
     // that takes the path after the check gets nothing.
     const int dir = opened.fd.Get();
-    const std::string temporary = std::string(kLedgerFile) + ".tmp";
+    RemoveStagedLedgers(dir);
     // The bytes reach the disk before the rename, and the rename before the return, so a power loss keeps the old list
-    // or the new one, never a short one. No link is followed at the temporary name.
-    const int fd = ::openat(dir, temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    bool written = fd >= 0;
-    for (size_t at = 0; written && at < bytes.size();) {
-      const ssize_t n = ::write(fd, bytes.data() + at, bytes.size() - at);
-      if (n < 0 && errno == EINTR) continue;
-      written = n > 0;
-      if (written) at += size_t(n);
-    }
-    written = written && ::fsync(fd) == 0;
-    if (fd >= 0 && ::close(fd) != 0) written = false;
+    // or the new one, never a short one.
+    std::string temporary;
+    StateFd file = StageLedger(dir, temporary);
+    const int fd = file.Get();
+    bool written = fd >= 0 && StateWriteAll(fd, bytes.data(), bytes.size(), 0) == 0 && ::fsync(fd) == 0;
+    if (fd >= 0 && ::close(file.Release()) != 0) written = false;
     if (!written) {
       // A full disk: the old list stays, and no partial file stays beside it.
       if (fd >= 0) ::unlinkat(dir, temporary.c_str(), 0);
@@ -400,28 +394,37 @@ class BatchDiskTier {
         std::fprintf(stderr, "state_disk ledger_load result=refused reason=folder error=%s\n", side.message.c_str());
       return 0;
     }
-    std::error_code error;
-    std::filesystem::path from = ledger_ / directory_ / kLedgerFile;
-    bool switched = false;
-    if (!std::filesystem::is_regular_file(from, error)) {
-      from.clear();
-      std::filesystem::file_time_type newest{};
-      for (const auto& item : std::filesystem::directory_iterator(ledger_, error)) {
-        const auto file = item.path() / kLedgerFile;
-        if (item.path().filename() == directory_ || !std::filesystem::is_regular_file(file, error)) continue;
-        const auto time = std::filesystem::last_write_time(file, error);
-        if (!error && (from.empty() || time > newest)) from = file, newest = time;
+    // Every open goes below the fd of the checked folder, and each list must be a regular file of this user.
+    StateFd file = OpenLedger(side.fd.Get(), directory_);
+    const bool switched = !file.Valid();
+    if (switched) {
+      std::vector<std::string> folders;
+      if (const int error = StateFolderNames(side.fd.Get(), folders))
+        std::fprintf(stderr, "state_disk ledger_load walk_error errno=%d\n", error);
+      std::pair<time_t, long> newest{};
+      struct stat info{};
+      for (const auto& folder : folders) {
+        StateFd other = folder == directory_ ? StateFd() : OpenLedger(side.fd.Get(), folder);
+        if (!other.Valid() || ::fstat(other.Get(), &info) != 0) continue;
+        const std::pair<time_t, long> time{info.st_mtim.tv_sec, info.st_mtim.tv_nsec};
+        if (!file.Valid() || time > newest) file = std::move(other), newest = time;
       }
-      switched = !from.empty();
     }
-    if (from.empty()) return 0;
-    std::ifstream in(from, std::ios::binary);
-    std::vector<uint8_t> bytes;
-    char chunk[65536];
-    while (in && bytes.size() <= kLedgerFileLimit) {
-      in.read(chunk, sizeof chunk);
-      bytes.insert(bytes.end(), chunk, chunk + in.gcount());
+    if (!file.Valid()) return 0;
+    // At most one byte more than the limit, which says that the list is too long.
+    std::vector<uint8_t> bytes(kLedgerFileLimit + 1);
+    size_t size = 0;
+    while (size < bytes.size()) {
+      const ssize_t n = ::read(file.Get(), bytes.data() + size, bytes.size() - size);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) {  // the part up to the error is not the list
+        std::fprintf(stderr, "state_disk ledger_load result=refused reason=read errno=%d\n", errno);
+        return 0;
+      }
+      if (n == 0) break;
+      size += size_t(n);
     }
+    bytes.resize(size);
     const size_t read = bytes.size() <= kLedgerFileLimit ? cache.LoadLedgerBytes(bytes, switched) : 0;
     std::fprintf(stderr, "state_disk ledger_load records=%zu switched=%d bytes=%zu\n", read, int(switched), bytes.size());
     return read;
@@ -534,6 +537,36 @@ class BatchDiskTier {
  private:
   static constexpr const char* kLedgerFile = "lost.ledger";
   static constexpr size_t kLedgerFileLimit = size_t(2) << 20;
+  static constexpr std::string_view kStagedLedger = "lost.ledger.tmp";  // the start of each temporary name
+  // The lost list in `folder` of the side folder `side`. Invalid for a link at either name, and for a pipe or another
+  // user's file: the open never waits for a writer.
+  static StateFd OpenLedger(int side, const std::string& folder) {
+    const StateFd at = OpenOwnedFolderAt(side, folder);
+    return at.Valid() ? StateOpenAt(at.Get(), kLedgerFile, O_RDONLY) : StateFd();
+  }
+  // A new file for the next lost list, at a name that nothing has: a link or a pipe there is never opened.
+  static StateFd StageLedger(int dir, std::string& name) {
+    constexpr int kTries = 100;
+    const std::string start = std::string(kStagedLedger) + "." + std::to_string(::getpid()) + ".";
+    StateFd file;
+    for (int serial = 0; serial < kTries; ++serial) {
+      name = start + std::to_string(serial);
+      file = StateOpenAt(dir, name, O_WRONLY | O_CREAT | O_EXCL);
+      if (file.Valid() || errno != EEXIST) break;
+    }
+    return file;
+  }
+  // The temporary files that a stopped engine left. Only the engine of this identity folder calls this (Enabled: it has
+  // the hold on the folder).
+  static void RemoveStagedLedgers(int dir) {
+    std::vector<std::string> names;
+    if (StateFolderNames(dir, names)) return;  // they stay for the next stop
+    struct stat info{};
+    for (const auto& name : names)
+      if (name.starts_with(kStagedLedger) && ::fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISREG(info.st_mode) && info.st_uid == ::geteuid())
+        ::unlinkat(dir, name.c_str(), 0);
+  }
   static std::filesystem::path LedgerFolder(const std::filesystem::path& root) {
     std::error_code error;
     auto path = std::filesystem::weakly_canonical(root, error);

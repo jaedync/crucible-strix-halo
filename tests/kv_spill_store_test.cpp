@@ -21,6 +21,8 @@
 std::function<int(std::string_view name, int flags)> before_openat;
 std::function<void(std::string_view name, int flags)> after_openat;
 std::function<int()> before_read;
+// The bytes that the next write of `bytes` takes (a short write), or a negative errno.
+std::function<ssize_t(size_t bytes)> before_write;
 std::function<void(std::string_view name)> after_renameat;
 extern "C" int openat(int dir, const char* name, int flags, ...) {
   mode_t mode = 0;
@@ -42,6 +44,14 @@ extern "C" ssize_t read(int fd, void* data, size_t bytes) {
   if (before_read)
     if (const int fault = before_read()) { errno = fault; return -1; }
   return ::syscall(SYS_read, fd, data, bytes);
+}
+extern "C" ssize_t write(int fd, const void* data, size_t bytes) {
+  if (before_write) {
+    const ssize_t takes = before_write(bytes);
+    if (takes < 0) { errno = int(-takes); return -1; }
+    bytes = size_t(takes);
+  }
+  return ::syscall(SYS_write, fd, data, bytes);
 }
 extern "C" int renameat(int from, const char* old_name, int to, const char* name) noexcept {
   const int result = int(::syscall(SYS_renameat, from, old_name, to, name));
@@ -435,6 +445,36 @@ void LedgerReadErrorKeepsTheCount() {
   assert(kPage.Write(b, 4, 1) && Ledger(root) == Line(1, 4));
 }
 
+// Security review L-4: a signal (EINTR) or a short write does not end the write of the ledger line. A write that takes
+// nothing, or fails, keeps the old line.
+void LedgerWriteFinishes() {
+  const fs::path root = NewRoot("ledger-short-write");
+  StateFd folder;
+  {
+    KvPageSpillStore store(Config(root, "a", 10));
+    folder = StateFd(::open((root / "kv_pages_v1").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  }
+  assert(folder.Valid());
+  KvWriteLedger ledger(folder.Get(), [](const std::string&) {});
+  assert(ledger.Start(1) == 0);
+  size_t calls = 0;
+  before_write = [&](size_t bytes) -> ssize_t {
+    ++calls;
+    return calls == 1 || calls == 3 ? -EINTR : ssize_t(std::min<size_t>(bytes, 2));  // two bytes at a time
+  };
+  ledger.Charge(1, 3 * kPayload);
+  before_write = nullptr;
+  assert(calls > 3 && Ledger(root) == Line(1, 3) && LedgerStaging(root) == 0);
+  for (const ssize_t result : {ssize_t(0), ssize_t(-EIO)}) {
+    before_write = [&](size_t) { return result; };
+    ledger.Charge(1, kPayload);
+    before_write = nullptr;
+    assert(Ledger(root) == Line(1, 3) && LedgerStaging(root) == 0);
+  }
+  ledger.Charge(1, kPayload);  // the pages that a failed charge left wait for this one
+  assert(Ledger(root) == Line(1, 6));
+}
+
 // Midnight: an engine that already writes on the new day keeps its count when a late write of the old day ends.
 void LedgerFollowsTheNewestDay() {
   const fs::path root = NewRoot("ledger-day");
@@ -523,7 +563,7 @@ int main(int argc, char** argv) {
       TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
-      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
+      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
       TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable)};
 #undef TEST
   bool found = false;

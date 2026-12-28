@@ -52,7 +52,7 @@ fn clip8(v: i32) -> u8 {
 pub fn convert(im: &Im, to: Mode) -> Res<Im> {
     debug_assert!(matches!(to, Mode::Rgb | Mode::Rgba));
     if im.mode == to {
-        return Ok(im.clone());
+        return im.try_clone();
     }
     let mut out = Im::new(to, im.xsize, im.ysize)?;
     if im.mode == Mode::P {
@@ -142,7 +142,7 @@ pub fn to_rgba(im: &Im, mode: Mode, transparency: Option<&Transparency>) -> Res<
             return convert_transparent(im, t);
         }
         if mode == Mode::P {
-            let mut copy = im.clone();
+            let mut copy = im.try_clone()?;
             match t {
                 Transparency::Bytes(values) => copy.putpalettealphas(values)?,
                 Transparency::Int(index) => copy.putpalettealpha(*index, 0)?,
@@ -157,10 +157,16 @@ pub fn to_rgba(im: &Im, mode: Mode, transparency: Option<&Transparency>) -> Res<
 }
 
 /// tobytes() of an RGB image: three bytes per pixel.
-pub fn rgb_bytes(im: &Im) -> Vec<u8> {
-    let mut out = Vec::with_capacity(im.xsize * im.ysize * 3);
+pub fn rgb_bytes(im: &Im) -> Res<Vec<u8>> {
+    let size = im
+        .xsize
+        .checked_mul(im.ysize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| super::PilError::Fail("image too large".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).map_err(|_| super::PilError::Fail("out of memory".into()))?;
     for pixel in im.data.as_chunks::<4>().0 {
         out.extend_from_slice(&pixel[..3]);
     }
-    out
+    Ok(out)
 }

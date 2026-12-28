@@ -25,10 +25,12 @@ inline StateTenant AblatedTenant(const StateTenant& tenant) {
 }
 // FP16 prefill residuals stay enabled whenever the pass itself executes no ablation write-backs:
 // stock passes under --ablate-mode request, and MTP warm-up passes (li >= kLayers) under both
-// request-mode and process-wide --ablate. Ablated trunk passes always use FP32 pf_H_.
-inline constexpr bool PrefillFp16ResidualAllowed(bool abl_loaded, bool abl_request, bool pass_ablated) {
-  (void)abl_request;
-  return !abl_loaded || !pass_ablated;
+// request-mode and process-wide --ablate. An ablated trunk pass keeps them only under process-wide --ablate, when
+// fp16_write says that every write-back of the sidecar has an FP16 kernel (Engine::AblateFp16Sites); request mode
+// splits the plans by residual type, so its ablated passes use FP32 pf_H_.
+inline constexpr bool PrefillFp16ResidualAllowed(bool abl_loaded, bool abl_request, bool pass_ablated,
+                                                 bool fp16_write = false) {
+  return !abl_loaded || !pass_ablated || (fp16_write && !abl_request);
 }
 // Homogeneous prompt bursts can use PrefillBatch under both request-mode and process-wide ablation
 // (PrefillBlockBatch mirrors PrefillBlock's ablation write guards). Process-wide loop adapters stay

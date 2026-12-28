@@ -9,7 +9,7 @@ module admission {
                  build: str, retries: int, free: int, retained: bool }
   var s: State
 
-  // batch_backend.rs:854-876, backend/shared.rs:573-579. One short slot and one long slot.
+  // batch_backend.rs:893-915, backend/shared.rs:575-581. One short slot and one long slot.
   action init = s' = { phase: "queued", pending: COST, peer: 0, probe: 0, follow: false,
                        build: "idle", retries: 0, free: 2, retained: false }
 
@@ -19,14 +19,14 @@ module admission {
     s' = { ...s, build: "building" },
   }
 
-  // admission.rs:52-73, backend/shared.rs:573-579. Publish or drop the reservation under the lock.
+  // admission.rs:52-73, backend/shared.rs:575-581. Publish or drop the reservation under the lock.
   action finishBuild(publish: bool): bool = all {
     s.build == "building", s.phase != "opening",
     s' = { ...s, build: if (publish) "published" else "dropped",
            pending: if (publish) s.pending + 1 else s.pending },
   }
 
-  // batch/admit.rs:38-45,249-267,539-546,613-662; batch/command.rs:531-606; link.rs:52-56.
+  // batch/admit.rs:38-45,249-267,539-546,613-662; batch/command.rs:531-606; link.rs:54-58.
   action beginOpen = all {
     s.phase == "queued",
     s' = { ...s, phase: "opening", free: s.free - 1, probe: 0,
@@ -34,7 +34,7 @@ module admission {
   }
 
   val reserved = if (s.build == "building") 1 else 0
-  // batch_backend.rs:862-875, admission.rs:32-49,59-65. A third handler can submit in the gap.
+  // batch_backend.rs:901-914, admission.rs:32-49,59-65. A third handler can submit in the gap.
   // No other handler moves between its reservation and publication in this bounded race.
   action submit(n: int, continuation: bool): bool = all {
     s.phase == "opening", s.probe == 0, s.peer == 0,
@@ -58,13 +58,13 @@ module admission {
            free: if (ok) s.free else s.free + 1, retained: not(ok) and KEEP_RELEASED },
   }
 
-  // batch/admit.rs:680-723,522-535; batch/events.rs:683-698; backend/shared.rs:400-411. No successor.
+  // batch/admit.rs:680-723,522-535; batch/events.rs:683-698; backend/shared.rs:402-413. No successor.
   action cancelActive = all {
     s.phase == "active",
     s' = { ...s, phase: "closed", free: s.free + 1, retained: KEEP_RELEASED },
   }
 
-  // batch.rs:819-855; batch_backend.rs:920-940. Stop at the first client's end after the build settles.
+  // batch.rs:893-929; batch_backend.rs:959-979. Stop at the first client's end after the build settles.
   action step = any {
     reserve,
     nondet publish = Set(true, false).oneOf()

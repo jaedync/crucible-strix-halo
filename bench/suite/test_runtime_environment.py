@@ -13,6 +13,14 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(state['unknown_crucible_keys'], [])
         policy.require_known(state)
 
+    def test_server_only_variables_are_allowed_without_unknown_error(self):
+        env = {'CRUCIBLE_NO_UPDATE_CHECK': '1', 'CRUCIBLE_NO_BANNER': '1'}
+        state = policy.snapshot(env)
+        self.assertEqual(state['unknown_crucible_keys'], [])
+        self.assertNotIn('CRUCIBLE_NO_UPDATE_CHECK', state['environment'])
+        self.assertNotIn('CRUCIBLE_NO_BANNER', state['environment'])
+        policy.require_known(state)
+
     def test_unrelated_secret_is_not_collected(self):
         state = policy.snapshot({'OPENAI_API_KEY': 'fake-private-value'})
         self.assertNotIn('OPENAI_API_KEY', state['environment'])

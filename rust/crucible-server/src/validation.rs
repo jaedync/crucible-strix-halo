@@ -1,7 +1,7 @@
 //! Request value checks: server/tool_requests.py validate_tools (with tool_schema.check_schema and the schema limits
 //! of server/schema_limits.py) and server/json_values.py (json_value, history_arguments, json_arguments).
 use crate::error::ApiError;
-use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
+use crucible_chat::pyjson::{self, Duplicates, LoadBudget, LoadOptions};
 use crucible_chat::tools::schema::{self, check_schema, is_schema_limit, WorkBudget};
 use crucible_chat::tools::{ToolError, ToolResult};
 use crucible_chat::{Dict, Value};
@@ -21,11 +21,23 @@ fn tool_api_error(error: ToolError, field: &str) -> ApiError {
 
 /// json_values.json_arguments: the arguments (JSON text or a value) as a JSON object.
 pub fn json_arguments(value: &Value, field: &str) -> Result<Value, ApiError> {
+    let mut budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
+    json_arguments_with_budget(value, field, &mut budget)
+}
+
+/// Same as [json_arguments], enforcing a shared request-wide [LoadBudget].
+pub fn json_arguments_with_budget(value: &Value, field: &str, budget: &mut LoadBudget) -> Result<Value, ApiError> {
     let (parsed, tainted) = match value {
         Value::Str(text) => {
             let options = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: true };
-            match pyjson::loads_report(text, options) {
+            match pyjson::loads_report_with_budget(text, options, budget) {
                 Ok(result) => result,
+                Err(error) if error.is_too_many_nodes() => {
+                    return Err(
+                        ApiError::param("The tool arguments exceed the maximum JSON node limit.", field)
+                            .with_code("json_node_limit"),
+                    );
+                }
                 // Python reads the deeper text (its C scanner goes much deeper), and json_value refuses the value.
                 Err(error) if error.is_too_deep() => {
                     (schema::nested_past_limit(text.trim_start().starts_with('{')), false)
@@ -51,22 +63,40 @@ pub fn json_arguments(value: &Value, field: &str) -> Result<Value, ApiError> {
 /// a call that a token limit cut, and sends null or "" for a call without arguments. This closes a cut JSON object at
 /// any depth and drops its last member if that has no value yet. All other text needs valid JSON.
 pub fn history_arguments(value: &Value, field: &str) -> Result<Value, ApiError> {
+    let mut budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
+    history_arguments_with_budget(value, field, &mut budget)
+}
+
+/// Same as [history_arguments], debiting every parse attempt against one shared request-wide [LoadBudget].
+pub fn history_arguments_with_budget(value: &Value, field: &str, budget: &mut LoadBudget) -> Result<Value, ApiError> {
     let text = match value {
         Value::Null => return Ok(Value::Dict(Dict::new())),
         Value::Str(text) if crate::api::py_strip(text).is_empty() => return Ok(Value::Dict(Dict::new())),
         Value::Str(text) => text,
-        _ => return json_arguments(value, field),
+        _ => return json_arguments_with_budget(value, field, budget),
     };
-    let error = match json_arguments(value, field) {
+    let error = match json_arguments_with_budget(value, field, budget) {
         Ok(parsed) => return Ok(parsed),
+        Err(error) if error.code.as_deref() == Some("json_node_limit") => return Err(error),
         Err(error) => error,
     };
     let Some(closed) = close_json_prefix(text) else { return Err(error) };
     // A name that the object already has is a duplicate field, also when its value is cut.
-    if closed.probe.is_some_and(|probe| json_arguments(&Value::Str(probe), field).is_err()) {
-        return Err(error);
+    if let Some(probe) = closed.probe {
+        if let Err(probe_err) = json_arguments_with_budget(&Value::Str(probe), field, budget) {
+            if probe_err.code.as_deref() == Some("json_node_limit") {
+                return Err(probe_err);
+            }
+            return Err(error);
+        }
     }
-    json_arguments(&Value::Str(closed.text), field).map_err(|_| error)
+    json_arguments_with_budget(&Value::Str(closed.text), field, budget).map_err(|close_err| {
+        if close_err.code.as_deref() == Some("json_node_limit") {
+            close_err
+        } else {
+            error
+        }
+    })
 }
 
 struct ClosedPrefix {

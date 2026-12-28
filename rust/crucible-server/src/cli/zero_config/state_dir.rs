@@ -1,7 +1,7 @@
 //! SSD KV-cache state directory validation, local block-device probing, and auto-cap policy.
 use crate::cli::family::FAMILY_CAPABILITIES;
-use crate::cli::hf_hub;
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -287,8 +287,100 @@ fn validate_state_dir_ancestors(path: &Path, my_uid: u32, my_gid: u32) -> Result
     nearest_existing.ok_or_else(|| format!("no existing ancestor for {}", path.display()))
 }
 
+fn effective_supplementary_groups() -> Vec<u32> {
+    // SAFETY: getgroups(0, null) queries the supplementary group count without writing to a buffer.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    // SAFETY: groups has capacity for `count` gid_t entries.
+    let got = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    if got < 0 {
+        return Vec::new();
+    }
+    groups.truncate(got as usize);
+    groups
+}
+
+/// Evaluate Unix directory `W_OK | X_OK` permissions against the effective UID, effective GID,
+/// and supplementary groups (matching kernel DAC checks without real-UID `libc::access`).
+fn dir_writable_by_effective_id(
+    st_uid: u32,
+    st_gid: u32,
+    st_mode: u32,
+    euid: u32,
+    egid: u32,
+    supp_gids: &[u32],
+) -> bool {
+    if euid == 0 {
+        return true;
+    }
+    if st_uid == euid {
+        return (st_mode & 0o300) == 0o300;
+    }
+    if st_gid == egid || supp_gids.contains(&st_gid) {
+        return (st_mode & 0o030) == 0o030;
+    }
+    (st_mode & 0o003) == 0o003
+}
+
+fn open_probe_dir(probe: &Path) -> Result<(OwnedFd, libc::stat), String> {
+    let cpath = CString::new(probe.as_os_str().as_bytes()).map_err(|_| format!("invalid path {}", probe.display()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: cpath is a valid NUL-terminated path; returned fd is checked before ownership transfer.
+    let raw_fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+    if raw_fd < 0 {
+        return Err(format!("cannot open {}: {}", probe.display(), std::io::Error::last_os_error()));
+    }
+    // SAFETY: raw_fd is a newly opened descriptor owned solely by this function.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: st is zero-initialized POD memory and fd is an open directory descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is open and st points to valid writable memory.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!("fstat {} failed: {}", probe.display(), std::io::Error::last_os_error()));
+    }
+    Ok((fd, st))
+}
+
+fn verify_probe_fd_stat(probe: &Path, is_leaf: bool, st: &libc::stat, my_uid: u32, my_gid: u32) -> Result<(), String> {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(format!("{} is not a directory", probe.display()));
+    }
+    if is_leaf {
+        if st.st_uid != my_uid {
+            return Err(format!("{} is owned by another user", probe.display()));
+        }
+        if (st.st_mode & 0o1022) != 0 {
+            return Err(format!(
+                "{} has unsafe mode {:04o} (must not be sticky or writable by other users)",
+                probe.display(),
+                st.st_mode & 0o7777
+            ));
+        }
+    } else {
+        if st.st_uid != my_uid && st.st_uid != 0 {
+            return Err(format!("parent {} is owned by another user", probe.display()));
+        }
+        let open_to_others = (st.st_mode & 0o002) != 0 || ((st.st_mode & 0o020) != 0 && st.st_gid != my_gid);
+        if open_to_others && (st.st_mode & 0o1000) == 0 {
+            return Err(format!(
+                "parent {} is writable by other users without sticky bit (mode {:04o})",
+                probe.display(),
+                st.st_mode & 0o7777
+            ));
+        }
+    }
+    let groups = effective_supplementary_groups();
+    if !dir_writable_by_effective_id(st.st_uid, st.st_gid, st.st_mode, my_uid, my_gid, &groups) {
+        return Err(format!("{} is not writable", probe.display()));
+    }
+    Ok(())
+}
+
 /// Inspect `path` against `engine/runtime/state_root.h` rules (ownership, permissions, no symlink ancestors,
-/// non-system path, `statfs` local FS, `statvfs` free space) for the setup suggestion.
+/// non-system path, `fstatfs` local FS, `fstatvfs` free space) for the setup suggestion.
 pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
     if !path.is_absolute() {
         return Err("state directory path is not absolute".into());
@@ -302,24 +394,31 @@ pub fn probe_live_state_dir(path: &Path) -> Result<StateDirProbe, String> {
     // SAFETY: geteuid and getegid have no preconditions.
     let (my_uid, my_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let probe = validate_state_dir_ancestors(path, my_uid, my_gid)?;
-    let cpath = CString::new(probe.as_os_str().as_bytes()).map_err(|_| format!("invalid path {}", probe.display()))?;
-    // SAFETY: cpath is a valid NUL-terminated path.
-    if unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
-        return Err(format!("{} is not writable", probe.display()));
-    }
+    let (fd, st) = open_probe_dir(probe)?;
+    verify_probe_fd_stat(probe, probe == path, &st, my_uid, my_gid)?;
+
+    // SAFETY: sfs is zero-initialized POD memory and fd is an open directory descriptor.
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: cpath is valid and sfs is valid writable memory.
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut sfs) } != 0 {
-        return Err(format!("statfs {} failed: {}", probe.display(), std::io::Error::last_os_error()));
+    // SAFETY: fd is open and sfs is valid writable memory.
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut sfs) } != 0 {
+        return Err(format!("fstatfs {} failed: {}", probe.display(), std::io::Error::last_os_error()));
     }
     if let Some(fs_name) = unsuitable_state_fs_name(sfs.f_type) {
         return Err(format!("filesystem on {} is {fs_name}", probe.display()));
     }
-    let dev = std::fs::metadata(probe).map_err(|e| e.to_string())?.dev();
-    if !local_ssd(Path::new("/sys"), Path::new("/proc"), dev, sfs.f_type) {
+    // SAFETY: svfs is zero-initialized POD memory and fd is an open directory descriptor.
+    let mut svfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is open and svfs is valid writable memory.
+    if unsafe { libc::fstatvfs(fd.as_raw_fd(), &mut svfs) } != 0 {
+        return Err(format!("fstatvfs {} failed: {}", probe.display(), std::io::Error::last_os_error()));
+    }
+    if (svfs.f_flag & libc::ST_RDONLY) != 0 {
+        return Err(format!("{} is not writable (read-only filesystem)", probe.display()));
+    }
+    if !local_ssd(Path::new("/sys"), Path::new("/proc"), st.st_dev, sfs.f_type) {
         return Err("cannot confirm a local SSD".into());
     }
-    let free_bytes = hf_hub::available_disk_bytes(probe)?;
+    let free_bytes = (svfs.f_bavail as u64).saturating_mul(svfs.f_frsize as u64);
     Ok(StateDirProbe { path: path.to_path_buf(), free_bytes })
 }
 
@@ -337,4 +436,63 @@ pub fn decide_auto_state_dir(probe: Result<StateDirProbe, String>) -> Result<(Pa
     let quarter_gib = (info.free_bytes / 4) >> 30;
     let cap_gib = quarter_gib.clamp(1, AUTO_STATE_DIR_MAX_CAP_GIB);
     Ok((info.path, cap_gib))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn sec_l10_effective_id_writability_and_single_fd_probe_checks() {
+        // Effective UID/GID DAC matrix (no real-UID libc::access mismatch).
+        assert!(dir_writable_by_effective_id(1000, 1000, 0o700, 1000, 1000, &[]));
+        assert!(!dir_writable_by_effective_id(1000, 1000, 0o500, 1000, 1000, &[]));
+        assert!(!dir_writable_by_effective_id(1000, 1000, 0o600, 1000, 1000, &[]));
+        assert!(dir_writable_by_effective_id(0, 1000, 0o775, 1000, 1000, &[]));
+        assert!(dir_writable_by_effective_id(0, 42, 0o770, 1000, 1000, &[42]));
+        assert!(!dir_writable_by_effective_id(0, 42, 0o770, 1000, 1000, &[99]));
+        assert!(!dir_writable_by_effective_id(0, 0, 0o755, 1000, 1000, &[]));
+        assert!(dir_writable_by_effective_id(0, 0, 0o1777, 1000, 1000, &[]));
+        assert!(dir_writable_by_effective_id(1000, 1000, 0o500, 0, 0, &[]));
+
+        let dir = std::env::temp_dir().join(format!("crucible-state-dir-l10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // open_probe_dir rejects symlinks via O_NOFOLLOW.
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(open_probe_dir(&link).is_err());
+
+        // Non-writable (0o500) owned directory is rejected via single-fd fstat effective-UID check,
+        // while a writable (0o700) owned directory passes both parent and leaf checks.
+        // SAFETY: geteuid and getegid have no preconditions.
+        let (my_uid, my_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let ro = dir.join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let (_ro_fd, ro_st) = open_probe_dir(&ro).unwrap();
+        let err = verify_probe_fd_stat(&ro, false, &ro_st, my_uid, my_gid).unwrap_err();
+        assert!(err.contains("not writable"), "expected not writable error, got: {err}");
+
+        let rw = dir.join("rw");
+        std::fs::create_dir(&rw).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_rw_fd, rw_st) = open_probe_dir(&rw).unwrap();
+        assert_eq!(verify_probe_fd_stat(&rw, true, &rw_st, my_uid, my_gid), Ok(()));
+        assert_eq!(verify_probe_fd_stat(&rw, false, &rw_st, my_uid, my_gid), Ok(()));
+
+        // Sticky leaf (0o1700) is rejected via fstat check even if opened directly.
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o1700)).unwrap();
+        let (_sticky_fd, sticky_st) = open_probe_dir(&rw).unwrap();
+        assert!(verify_probe_fd_stat(&rw, true, &sticky_st, my_uid, my_gid).unwrap_err().contains("unsafe mode"));
+
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

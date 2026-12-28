@@ -45,6 +45,7 @@ constexpr unsigned N = kNone, S = kServe, R = kRecord, SR = kServe | kRecord;
 inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_ABLATE", K::kProfile, "unset", "model", 0, 0, SR, "abliterated profile: direction file (read only)"},
   {"CRUCIBLE_ABLATE_ANY_CHECKPOINT", K::kDiagnostic, "off", "model", 0, 0, R, "measurement-only bypass of the ablation geometry check"},
+  {"CRUCIBLE_ABLATE_FP16", K::kNumerics, "1", "runtime", 0, 0, SR, "1 (default): a process-wide ablation with rank-1 sites on y only (abl_attn, abl_mlp) keeps the fp16 residual stream of bulk prefill, as a stock run does; 0: its bulk prefill uses the fp32 stream (the rollback; CRUCIBLE_EXACT=1 gives it too)"},
   {"CRUCIBLE_ABLATE_MODE", K::kProfile, "unset", "model", 0, 0, SR, "request: one process serves stock and ablated requests, selected per request; unset: the CRUCIBLE_ABLATE file applies to every request"},
   {"CRUCIBLE_COMPACT_STATE", K::kLayout, "1", "runtime", 0, 20, SR, "1: compact sequence storage (default on; 0: full)"},
   {"CRUCIBLE_DEBUG_NONFINITE", K::kBuild, "unset", "runtime", 116, 0, N, "compile-time mask (debug build): 1 non-finite probes, 2 NaN poison of scratch, 4 inject probe, 8 FLIP control, 16 NaN poison of the KV tail"},
@@ -73,7 +74,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_MOE_WINDOW_PROBE", K::kBuild, "1", "exl3", 0, 0, N, "compile-time macro (moe_window_policy.h)"},
   {"CRUCIBLE_MTP_SIDECAR", K::kExactSpeed, "unset", "model", 0, 20, SR, "tuned MTP draft head file (read only; drafts only)"},
   {"CRUCIBLE_NEMO_REUSE_REPLY", K::kNumerics, "1", "model", 268, 0, SR, "1 (default): reuse committed Nano decode state directly across turns (skips FinishTail rebase, 512-token multi-slot cap, and per-slot prompt rebase banks; separate spill identity |reply=decode); 0: rollback to FinishTail prompt-reduction rebase (512-token multi-slot cap); CRUCIBLE_EXACT=1 ignores it and reuses exact state directly"},
-  {"CRUCIBLE_NEMO_TRUNK", K::kProfile, "unset", "model", 0, 0, SR, "Nano full-k54 EXL3 trunk directory (read only; non-exact inference); lossless native_prefill=all is ON by default in non-exact mode, override with ,native_prefill[=all|mx8|bf16|fp32_gdp|off]"},
+  {"CRUCIBLE_NEMO_TRUNK", K::kProfile, "unset", "model", 0, 0, SR, "Nano full-k54 EXL3 trunk directory (read only; non-exact inference); native_prefill=all (exact MXFP8 plus 4-to-6-bit compact GDP) is ON by default in non-exact mode, override with ,native_prefill[=all|mx8|bf16|fp32_gdp|off]"},
   {"CRUCIBLE_PACKED_ROWS", K::kExactSpeed, "auto", "serve", 0, 20, SR, "packed verify rows: unset auto (up to 32 from 4 decoders), else 8; 8..32 fixed"},
   {"CRUCIBLE_PERSISTENT_DECODE", K::kExactSpeed, "0", "layers", 0, 20, SR, "1: fuse Qwen4 int8 HC dots+mix (R=1..16) into a 36/40-WG resident persistent kernel (layers/persistent_decode.h); bitwise equal to unfused HcQ8Dots+HcQ8Mix; 0 (default) unfused"},
   {"CRUCIBLE_PERSISTENT_GDN", K::kNumerics, "off", "layers", 0, 0, SR, "1: persistent GDN kernel"},

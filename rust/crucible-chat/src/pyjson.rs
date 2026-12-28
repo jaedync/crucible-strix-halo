@@ -16,6 +16,17 @@ impl std::fmt::Display for JsonError {
 impl std::error::Error for JsonError {}
 
 const TOO_DEEP: &str = "maximum recursion depth exceeded while decoding a JSON document";
+const TOO_MANY_NODES: &str = "JSON document exceeds the maximum node limit";
+const DUPLICATE_FIELD: &str = "duplicate JSON field";
+
+/// Structural heap weight (bytes) charged per parsed JSON value when `max_structural_bytes` is set.
+pub const VALUE_STRUCTURAL_BYTES: usize = std::mem::size_of::<Value>();
+/// Extra structural weight charged when a JSON array becomes non-empty (initial `Vec<Value>` capacity 4).
+pub const NONEMPTY_ARRAY_OVERHEAD_BYTES: usize = 3 * VALUE_STRUCTURAL_BYTES;
+/// Extra structural weight charged when a JSON object becomes non-empty (`IndexMap` and key-set tables).
+pub const NONEMPTY_OBJECT_OVERHEAD_BYTES: usize = 256;
+/// Extra structural weight charged per JSON object entry (bucket metadata, key string, and duplicate check).
+pub const OBJECT_ENTRY_OVERHEAD_BYTES: usize = 160;
 
 impl JsonError {
     /// The text nests deeper than MAX_DEPTH. Python 3.14 reads about 52000 levels (a C stack check), so for the
@@ -23,6 +34,82 @@ impl JsonError {
     /// this error to that failure (review M1 finding M1).
     pub fn is_too_deep(&self) -> bool {
         self.0 == TOO_DEEP
+    }
+
+    /// The text exceeded `LoadLimits::max_nodes` or `LoadLimits::max_structural_bytes`.
+    pub fn is_too_many_nodes(&self) -> bool {
+        self.0 == TOO_MANY_NODES
+    }
+
+    /// An object contained a repeated key under `Duplicates::Refuse`.
+    pub fn is_duplicate_field(&self) -> bool {
+        self.0 == DUPLICATE_FIELD
+    }
+}
+
+/// Resource limits enforced while decoding JSON (`None`: unlimited, for trusted local files).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadLimits {
+    /// Maximum JSON nodes (each parsed value plus each object entry key).
+    pub max_nodes: Option<usize>,
+    /// Maximum estimated structural heap bytes (container tables, `Vec` slots, and object entries;
+    /// excludes string text already bounded by input length).
+    pub max_structural_bytes: Option<usize>,
+}
+
+impl LoadLimits {
+    /// No node or structural byte ceiling (for trusted local config and tokenizer files).
+    pub const UNLIMITED: Self = LoadLimits { max_nodes: None, max_structural_bytes: None };
+
+    /// Limit only the exact JSON node count (values plus object keys).
+    pub const fn nodes(max_nodes: usize) -> Self {
+        LoadLimits { max_nodes: Some(max_nodes), max_structural_bytes: None }
+    }
+
+    /// Limit both exact JSON node count and estimated structural heap bytes.
+    pub const fn bounded(max_nodes: usize, max_structural_bytes: usize) -> Self {
+        LoadLimits { max_nodes: Some(max_nodes), max_structural_bytes: Some(max_structural_bytes) }
+    }
+}
+
+/// Shared mutable accounting state enforcing one [LoadLimits] across one or more JSON parses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadBudget {
+    limits: LoadLimits,
+    nodes: usize,
+    structural_bytes: usize,
+}
+
+impl LoadBudget {
+    pub const fn new(limits: LoadLimits) -> Self {
+        LoadBudget { limits, nodes: 0, structural_bytes: 0 }
+    }
+
+    pub const fn nodes_used(&self) -> usize {
+        self.nodes
+    }
+
+    pub const fn structural_bytes_used(&self) -> usize {
+        self.structural_bytes
+    }
+
+    #[inline]
+    fn try_charge(&mut self, nodes: usize, structural_bytes: usize) -> bool {
+        if let Some(max_nodes) = self.limits.max_nodes {
+            let Some(next) = self.nodes.checked_add(nodes) else { return false };
+            self.nodes = next;
+            if next > max_nodes {
+                return false;
+            }
+        }
+        if let Some(max_bytes) = self.limits.max_structural_bytes {
+            let Some(next) = self.structural_bytes.checked_add(structural_bytes) else { return false };
+            self.structural_bytes = next;
+            if next > max_bytes {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -62,13 +149,41 @@ pub fn loads(text: &str) -> Result<Value, JsonError> {
 }
 
 pub fn loads_with(text: &str, options: LoadOptions) -> Result<Value, JsonError> {
-    loads_report(text, options).map(|(value, _)| value)
+    loads_with_limits(text, options, LoadLimits::UNLIMITED)
+}
+
+pub fn loads_with_limits(text: &str, options: LoadOptions, limits: LoadLimits) -> Result<Value, JsonError> {
+    loads_report_with_limits(text, options, limits).map(|(value, _)| value)
+}
+
+pub fn loads_with_budget(text: &str, options: LoadOptions, budget: &mut LoadBudget) -> Result<Value, JsonError> {
+    loads_report_with_budget(text, options, budget).map(|(value, _)| value)
 }
 
 /// json.loads, and true when the value holds a lone surrogate (only with replace_surrogates): Python's value then
 /// fails a later UTF-8 check (json_values.json_value).
 pub fn loads_report(text: &str, options: LoadOptions) -> Result<(Value, bool), JsonError> {
-    load(Parser::new(text, options, surrogates::active())).map(|(value, p)| (value, p.tainted))
+    loads_report_with_limits(text, options, LoadLimits::UNLIMITED)
+}
+
+pub fn loads_report_with_limits(
+    text: &str,
+    options: LoadOptions,
+    limits: LoadLimits,
+) -> Result<(Value, bool), JsonError> {
+    let mut budget = LoadBudget::new(limits);
+    loads_report_with_budget(text, options, &mut budget)
+}
+
+/// Same as [loads_report_with_limits], debiting a shared [LoadBudget] across multiple parses (including failed ones).
+pub fn loads_report_with_budget(
+    text: &str,
+    options: LoadOptions,
+    budget: &mut LoadBudget,
+) -> Result<(Value, bool), JsonError> {
+    let (result, p) = load(Parser::new(text, options, *budget, surrogates::active()));
+    *budget = p.budget;
+    result.map(|value| (value, p.tainted))
 }
 
 /// What [loads_lone] found in the text.
@@ -84,31 +199,68 @@ pub struct LoneReport {
 /// base (crate::surrogates). The report names the blocks that escapes use, so the caller can check that base is free.
 /// The characters of the text itself are the caller's to check (it decoded them).
 pub fn loads_lone(text: &str, options: LoadOptions, base: u32) -> Result<(Value, LoneReport), JsonError> {
-    let mut parser = Parser::new(text, options, Some(base));
-    parser.report = Some(LoneReport::default());
-    load(parser).map(|(value, p)| (value, p.report.unwrap_or_default()))
+    loads_lone_with_limits(text, options, LoadLimits::UNLIMITED, base)
 }
 
-fn load(mut p: Parser<'_>) -> Result<(Value, Parser<'_>), JsonError> {
+pub fn loads_lone_with_limits(
+    text: &str,
+    options: LoadOptions,
+    limits: LoadLimits,
+    base: u32,
+) -> Result<(Value, LoneReport), JsonError> {
+    let mut parser = Parser::new(text, options, LoadBudget::new(limits), Some(base));
+    parser.report = Some(LoneReport::default());
+    let (result, p) = load(parser);
+    result.map(|value| (value, p.report.unwrap_or_default()))
+}
+
+enum DeepCheck {
+    Valid,
+    SyntaxError,
+    TooManyNodes,
+}
+
+fn load(mut p: Parser<'_>) -> (Result<Value, JsonError>, Parser<'_>) {
     p.ws();
+    let before = p.budget;
     let value = match p.value() {
         // Too deep for this parser: Python reads it when the whole text is JSON, else it is a syntax error there.
-        Err(error) if error.is_too_deep() && !valid_without_depth_limit(p.text, p.options, p.lone_base) => {
-            return Err(JsonError("Expecting value (a syntax error past the nesting that this parser reads)".into()));
+        Err(error) if error.is_too_deep() => {
+            let (check, deep_budget) = valid_without_depth_limit(p.text, p.options, before, p.lone_base);
+            p.budget = deep_budget;
+            match check {
+                DeepCheck::Valid => return (Err(error), p),
+                DeepCheck::TooManyNodes => return (Err(JsonError(TOO_MANY_NODES.into())), p),
+                DeepCheck::SyntaxError => {
+                    return (
+                        Err(JsonError(
+                            "Expecting value (a syntax error past the nesting that this parser reads)".into(),
+                        )),
+                        p,
+                    );
+                }
+            }
         }
-        other => other?,
+        Ok(value) => value,
+        Err(error) => return (Err(error), p),
     };
     p.ws();
     if p.i != p.s.len() {
-        return Err(JsonError("Extra data".into()));
+        return (Err(JsonError("Extra data".into())), p);
     }
-    Ok((value, p))
+    (Ok(value), p)
 }
 
-/// Whether text is one JSON value under options (the duplicate and finite rules too), checked with a stack in place of
-/// recursion, so any depth fits. Only for text deeper than MAX_DEPTH (round 2 of the M1 review, finding M-B).
-fn valid_without_depth_limit(text: &str, options: LoadOptions, lone_base: Option<u32>) -> bool {
-    let mut p = Parser::new(text, options, lone_base);
+/// Whether text is one JSON value under options (the duplicate, finite and resource-limit rules too), checked with a
+/// stack in place of recursion, so any depth fits. Only for text deeper than MAX_DEPTH (round 2 of the M1 review,
+/// finding M-B).
+fn valid_without_depth_limit(
+    text: &str,
+    options: LoadOptions,
+    budget: LoadBudget,
+    lone_base: Option<u32>,
+) -> (DeepCheck, LoadBudget) {
+    let mut p = Parser::new(text, options, budget, lone_base);
     // One entry per open container: the keys of an object, or None for an array.
     let mut open: Vec<Option<ObjectKeys>> = Vec::new();
     p.ws();
@@ -116,44 +268,62 @@ fn valid_without_depth_limit(text: &str, options: LoadOptions, lone_base: Option
         // A value starts at p.i.
         match p.s.get(p.i) {
             Some(b'{') => {
+                if !p.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return (DeepCheck::TooManyNodes, p.budget);
+                }
                 p.i += 1;
                 p.ws();
                 if p.s.get(p.i) == Some(&b'}') {
                     p.i += 1;
                 } else {
-                    open.push(Some(ObjectKeys::default()));
-                    if !p.object_key(open.last_mut().and_then(Option::as_mut)) {
-                        return false;
+                    if !p.try_charge(0, NONEMPTY_OBJECT_OVERHEAD_BYTES) {
+                        return (DeepCheck::TooManyNodes, p.budget);
                     }
-                    continue;
+                    open.push(Some(ObjectKeys::default()));
+                    match p.object_key(open.last_mut().and_then(Option::as_mut)) {
+                        DeepCheck::Valid => continue,
+                        other => return (other, p.budget),
+                    }
                 }
             }
             Some(b'[') => {
+                if !p.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return (DeepCheck::TooManyNodes, p.budget);
+                }
                 p.i += 1;
                 p.ws();
                 if p.s.get(p.i) == Some(&b']') {
                     p.i += 1;
                 } else {
+                    if !p.try_charge(0, NONEMPTY_ARRAY_OVERHEAD_BYTES) {
+                        return (DeepCheck::TooManyNodes, p.budget);
+                    }
                     open.push(None);
                     continue;
                 }
             }
-            _ => {
-                if p.value().is_err() {
-                    return false;
-                }
-            }
+            _ => match p.value() {
+                Ok(_) => {}
+                Err(error) if error.is_too_many_nodes() => return (DeepCheck::TooManyNodes, p.budget),
+                Err(_) => return (DeepCheck::SyntaxError, p.budget),
+            },
         }
         // After a value: close containers, or go on to the next item.
         loop {
             p.ws();
-            let Some(top) = open.last_mut() else { return p.i == p.s.len() };
+            let Some(top) = open.last_mut() else {
+                let status = if p.i == p.s.len() { DeepCheck::Valid } else { DeepCheck::SyntaxError };
+                return (status, p.budget);
+            };
             match (p.s.get(p.i), top.is_some()) {
                 (Some(b','), is_object) => {
                     p.i += 1;
                     p.ws();
-                    if is_object && !p.object_key(top.as_mut()) {
-                        return false;
+                    if is_object {
+                        match p.object_key(top.as_mut()) {
+                            DeepCheck::Valid => {}
+                            other => return (other, p.budget),
+                        }
                     }
                     break;
                 }
@@ -161,7 +331,7 @@ fn valid_without_depth_limit(text: &str, options: LoadOptions, lone_base: Option
                     p.i += 1;
                     open.pop();
                 }
-                _ => return false,
+                _ => return (DeepCheck::SyntaxError, p.budget),
             }
         }
     }
@@ -217,6 +387,7 @@ struct Parser<'a> {
     text: &'a str,
     i: usize,
     options: LoadOptions,
+    budget: LoadBudget,
     depth: usize,
     tainted: bool,
     /// The block of the stand-ins of lone surrogate escapes (crate::surrogates); None: such an escape is an error
@@ -226,8 +397,29 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: &'a str, options: LoadOptions, lone_base: Option<u32>) -> Parser<'a> {
-        Parser { s: text.as_bytes(), text, i: 0, options, depth: 0, tainted: false, lone_base, report: None }
+    fn new(text: &'a str, options: LoadOptions, budget: LoadBudget, lone_base: Option<u32>) -> Parser<'a> {
+        Parser {
+            s: text.as_bytes(),
+            text,
+            i: 0,
+            options,
+            budget,
+            depth: 0,
+            tainted: false,
+            lone_base,
+            report: None,
+        }
+    }
+
+    #[inline]
+    fn try_charge(&mut self, nodes: usize, structural_bytes: usize) -> bool {
+        self.budget.try_charge(nodes, structural_bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn too_many_nodes<T>() -> Result<T, JsonError> {
+        Err(JsonError(TOO_MANY_NODES.into()))
     }
 
     fn ws(&mut self) {
@@ -252,18 +444,68 @@ impl<'a> Parser<'a> {
     fn value(&mut self) -> Result<Value, JsonError> {
         let Some(&c) = self.s.get(self.i) else { return self.err("Expecting value") };
         match c {
+            b'{' => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
+                self.object()
+            }
+            b'[' => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
+                self.array()
+            }
+            _ => self.scalar(c),
+        }
+    }
+
+    /// Non-recursive JSON scalars kept out of `value()` so debug builds stay well within the 2 MiB thread stack
+    /// at `MAX_DEPTH` recursion levels.
+    #[inline(never)]
+    fn scalar(&mut self, c: u8) -> Result<Value, JsonError> {
+        match c {
             b'"' => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
                 self.i += 1;
                 Ok(Value::Str(self.string()?))
             }
-            b'{' => self.object(),
-            b'[' => self.array(),
-            b'n' if self.lit("null") => Ok(Value::Null),
-            b't' if self.lit("true") => Ok(Value::Bool(true)),
-            b'f' if self.lit("false") => Ok(Value::Bool(false)),
-            b'N' if self.lit("NaN") => self.constant(f64::NAN),
-            b'I' if self.lit("Infinity") => self.constant(f64::INFINITY),
+            b'n' if self.lit("null") => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
+                Ok(Value::Null)
+            }
+            b't' if self.lit("true") => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
+                Ok(Value::Bool(true))
+            }
+            b'f' if self.lit("false") => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
+                Ok(Value::Bool(false))
+            }
+            b'N' if self.lit("NaN") => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
+                self.constant(f64::NAN)
+            }
+            b'I' if self.lit("Infinity") => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
+                self.constant(f64::INFINITY)
+            }
             b'-' if self.s[self.i..].starts_with(b"-Infinity") => {
+                if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+                    return Self::too_many_nodes();
+                }
                 self.i += 9;
                 self.constant(f64::NEG_INFINITY)
             }
@@ -328,6 +570,9 @@ impl<'a> Parser<'a> {
             }
         }
         let text = &self.text[start..self.i];
+        if !self.try_charge(1, VALUE_STRUCTURAL_BYTES) {
+            return Self::too_many_nodes();
+        }
         if float {
             return Ok(Value::Float(text.parse::<f64>().map_err(|e| JsonError(e.to_string()))?));
         }
@@ -410,22 +655,29 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A key, its ':' and the white space after it (valid_without_depth_limit); false on a syntax error or on a
-    /// key that repeats when the options refuse duplicates.
-    fn object_key(&mut self, keys: Option<&mut ObjectKeys>) -> bool {
+    /// A key, its ':' and the white space after it (valid_without_depth_limit); reports syntax errors and resource
+    /// limits separately so deep invalid text never masquerades as a node-limit error.
+    fn object_key(&mut self, keys: Option<&mut ObjectKeys>) -> DeepCheck {
         if self.s.get(self.i) != Some(&b'"') {
-            return false;
+            return DeepCheck::SyntaxError;
+        }
+        if !self.try_charge(1, OBJECT_ENTRY_OVERHEAD_BYTES) {
+            return DeepCheck::TooManyNodes;
         }
         self.i += 1;
-        let Some(keys) = keys else { return false };
-        let Ok((_, repeated)) = self.key(keys) else { return false };
+        let Some(keys) = keys else { return DeepCheck::SyntaxError };
+        let Ok((_, repeated)) = self.key(keys) else { return DeepCheck::SyntaxError };
         self.ws();
         if self.s.get(self.i) != Some(&b':') {
-            return false;
+            return DeepCheck::SyntaxError;
         }
         self.i += 1;
         self.ws();
-        !repeated || self.options.duplicates != Duplicates::Refuse
+        if !repeated || self.options.duplicates != Duplicates::Refuse {
+            DeepCheck::Valid
+        } else {
+            DeepCheck::SyntaxError
+        }
     }
 
     /// The key whose body starts at self.i, and whether it repeats a key of keys (as Python compares them).
@@ -464,9 +716,15 @@ impl<'a> Parser<'a> {
             self.depth -= 1;
             return Ok(Value::Dict(map));
         }
+        if !self.try_charge(0, NONEMPTY_OBJECT_OVERHEAD_BYTES) {
+            return Self::too_many_nodes();
+        }
         loop {
             if self.s.get(self.i) != Some(&b'"') {
                 return self.err("Expecting property name enclosed in double quotes");
+            }
+            if !self.try_charge(1, OBJECT_ENTRY_OVERHEAD_BYTES) {
+                return Self::too_many_nodes();
             }
             self.i += 1;
             let (key, repeated) = match keys.as_mut() {
@@ -481,7 +739,7 @@ impl<'a> Parser<'a> {
             self.ws();
             let value = self.value()?;
             if repeated {
-                return Err(JsonError("duplicate JSON field".into()));
+                return Err(JsonError(DUPLICATE_FIELD.into()));
             }
             // Two keys with different lone surrogates share one entry here; the value is tainted, so json_value
             // refuses it as Python does (Python checks a key before its value, so the dropped value never counts).
@@ -511,6 +769,9 @@ impl<'a> Parser<'a> {
             self.i += 1;
             self.depth -= 1;
             return Ok(Value::List(items));
+        }
+        if !self.try_charge(0, NONEMPTY_ARRAY_OVERHEAD_BYTES) {
+            return Self::too_many_nodes();
         }
         loop {
             items.push(self.value()?);
@@ -844,5 +1105,81 @@ mod tests {
         let _scope = crate::surrogates::Scope::request();
         assert!(loads(r#""\ud800""#).is_err());
         assert!(loads_with(r#""\ud800""#, BODY).is_err());
+    }
+
+    #[test]
+    fn node_limit_enforces_exact_counts_and_syntax_precedence() {
+        let cases = [
+            ("0", 1usize),
+            ("null", 1),
+            ("true", 1),
+            ("\"abc\"", 1),
+            ("[]", 1),
+            ("{}", 1),
+            ("[0]", 2),
+            ("{\"\":0}", 3),
+            ("{\"a\":[1,2]}", 5),
+            ("{\"a\":1,\"a\":2}", 5),
+        ];
+        for (text, exact) in cases {
+            assert!(loads_with_limits(text, LoadOptions::default(), LoadLimits::nodes(exact)).is_ok(), "{text}");
+            let err = loads_with_limits(text, LoadOptions::default(), LoadLimits::nodes(exact - 1)).unwrap_err();
+            assert!(err.is_too_many_nodes(), "{text}: {err}");
+        }
+        for bad in ["", "   ", "-x", "@"] {
+            let err = loads_with_limits(bad, LoadOptions::default(), LoadLimits::nodes(0)).unwrap_err();
+            assert!(!err.is_too_many_nodes(), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn structural_byte_limit_stops_container_amplification_while_allowing_large_strings() {
+        let big_str = format!(r#"{{"text":"{}"}}"#, "a".repeat(256 * 1024));
+        // 1 dict + nonempty overhead + 1 entry + 1 string = 72 + 256 + 160 + 72 = 560 structural bytes.
+        let limits = LoadLimits::bounded(100, 1024);
+        assert!(loads_with_limits(&big_str, BODY, limits).is_ok());
+
+        let one_key_item = r#"{"":0}"#;
+        let flood = format!("[{}]", [one_key_item; 10].join(","));
+        // 10 items x 560 B + array overhead (72 + 216) = 5,888 structural bytes, 31 nodes.
+        let err = loads_with_limits(&flood, BODY, LoadLimits::bounded(1000, 2048)).unwrap_err();
+        assert!(err.is_too_many_nodes(), "{err}");
+    }
+
+    #[test]
+    fn deep_nesting_enforces_node_limits_in_iterative_validator() {
+        let depth = 905usize;
+        let deep = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        // 906 nodes total: within 1,000 nodes -> too deep; below 906 -> too many nodes.
+        let err_deep = loads_with_limits(&deep, BODY, LoadLimits::nodes(1000)).unwrap_err();
+        assert!(err_deep.is_too_deep(), "{err_deep}");
+        let err_nodes = loads_with_limits(&deep, BODY, LoadLimits::nodes(905)).unwrap_err();
+        assert!(err_nodes.is_too_many_nodes(), "{err_nodes}");
+    }
+
+    #[test]
+    fn shared_load_budget_accumulates_across_parses_and_fails_closed_on_overflow() {
+        let mut budget = LoadBudget::new(LoadLimits::nodes(6));
+        assert!(loads_with_budget(r#"{"a":1}"#, BODY, &mut budget).is_ok());
+        assert_eq!(budget.nodes_used(), 3);
+        // Failed truncated parse still debits the shared budget.
+        assert!(loads_with_budget(r#"{"b":2"#, BODY, &mut budget).is_err());
+        assert_eq!(budget.nodes_used(), 6);
+        let err = loads_with_budget("0", BODY, &mut budget).unwrap_err();
+        assert!(err.is_too_many_nodes(), "{err}");
+
+        // L-1: checked_add fails closed when counters would overflow usize::MAX.
+        let mut max_nodes_budget =
+            LoadBudget { limits: LoadLimits::nodes(usize::MAX), nodes: usize::MAX, structural_bytes: 0 };
+        let err = loads_with_budget("0", BODY, &mut max_nodes_budget).unwrap_err();
+        assert!(err.is_too_many_nodes(), "{err}");
+
+        let mut max_bytes_budget = LoadBudget {
+            limits: LoadLimits::bounded(usize::MAX, usize::MAX),
+            nodes: 0,
+            structural_bytes: usize::MAX,
+        };
+        let err = loads_with_budget("0", BODY, &mut max_bytes_budget).unwrap_err();
+        assert!(err.is_too_many_nodes(), "{err}");
     }
 }

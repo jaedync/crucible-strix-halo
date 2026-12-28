@@ -23,11 +23,11 @@ module pdLease {
 
   // ---- Fix switches. The values are the code at syncCommit. false for the first two is the code before the fix. ----
   // The lease has three states, Partial, Drained and Committed. Only Partial fences. Drained starts after the
-  // digest check (pd_wire.h:775-779), not after the last read: a damaged leaf must still fence.
-  // Lines: pd_usb4.h:21-25 and 91, pd_wire.h:573, 597 and 749.
+  // digest check (pd_wire.h:848-852), not after the last read: a damaged leaf must still fence.
+  // Lines: pd_usb4.h:21-25 and 91, pd_wire.h:646, 670 and 822.
   pure val FIX_DRAINED = true
-  // A refused commit sends an authenticated refusal in frame 7 (pd_wire.h:579-588). The producer then knows that its
-  // lanes are empty (pd_wire.h:596-599).
+  // A refused commit sends an authenticated refusal in frame 7 (pd_wire.h:652-661). The producer then knows that its
+  // lanes are empty (pd_wire.h:669-672).
   pure val FIX_REFUSAL = true
   // A side that ends a transfer with no final frame, or that starts new, asks the other side before new work.
   // The code has no such question: finding F3 is open.
@@ -40,10 +40,10 @@ module pdLease {
   // ready (the lease is on the job), open, done, local (ordinary prefill), gone (the client left).
   type Dec = {
     sub: str -> str,
-    owed: str -> bool,           // Lease::outstanding (pd.rs:489)
-    ctl: List[Cmd],              // Queue::control (pd.rs:468)
-    route: bool,                 // Admission::fenced (pd.rs:443)
-    permit: str,                 // the front of Queue::tickets (pd.rs:465)
+    owed: str -> bool,           // Lease::outstanding (pd.rs:437)
+    ctl: List[Cmd],              // Queue::control (pd.rs:416)
+    route: bool,                 // Admission::fenced (pd.rs:391)
+    permit: str,                 // the front of Queue::tickets (pd.rs:413)
   }
   type Promise = { gen: int, charge: int, exp: int }         // pd_native.h:244; gen 0 is no entry
   type Item = { a: int, gen: int, exp: int }                 // Ready (pd_native.h:174-181); a is the allocation, 0 is none
@@ -138,11 +138,11 @@ module pdLease {
   pure def pAlone(x: State): bool = receiverLeft(x) or lost(x, x.p.x)
 
   // ---- Code helpers, State to State ----
-  // The submitter stops and its permit goes (pd.rs:594-597, 684-685). The lease goes later, in dropLease: another
-  // submitter can push its Reserve between the two (pd.rs:1128-1148).
+  // The submitter stops and its permit goes (pd.rs:542-545, 632-633). The lease goes later, in dropLease: another
+  // submitter can push its Reserve between the two (pd.rs:1097-1117).
   pure def leaveTo(x: State, t: str, end: str): State =
     { ...x, d: { ...x.d, sub: x.d.sub.set(t, end), permit: if (x.d.permit == t) "" else x.d.permit } }
-  // The signed status of the producer (pd.rs:1386-1395) at the submitter (pd.rs:771-802, 671-683, 1145-1148).
+  // The signed status of the producer (pd.rs:1363-1377) at the submitter (pd.rs:739-771, 619-631, 1114-1117).
   pure def status(x: State, t: str, v: str): State =
     if (x.d.sub.get(t) != "remote") x                         // the submitter left, and the frame has no reader
     else if (v == "ready")
@@ -157,7 +157,7 @@ module pdLease {
 
   pure def fencedClean(x: Gho, side: str): Gho = { ...x, knownClean: x.knownClean.union(Set(side)) }
   // A throw in the receiver: ~Lease (pd_usb4.h:89-93), then the catch in Loop (pd_native.h:416-425). The loop locals
-  // go at the end of the iteration, and the control link closes (pd_wire.h:163-167).
+  // go at the end of the iteration, and the control link closes (pd_wire.h:195-199).
   pure def rThrow(x: State): State = {
     val leased = R_LEASED.contains(x.q.pc)
     val drained = Set("commit", "ack").contains(x.q.pc)
@@ -182,7 +182,7 @@ module pdLease {
   }
 
   // ---- The decoder: submitter threads (pd.rs) ----
-  // dispatch and submit_reserved (pd.rs:1036-1038, 600-623, 661-666), then Lease::wait pushes a Reserve (pd.rs:510-525).
+  // dispatch and submit_reserved (pd.rs:1005-1007, 548-571, 609-614), then Lease::wait pushes a Reserve (pd.rs:458-473).
   action submit(t: str): bool = all {
     d.sub.get(t) == "idle",
     d.permit == "",
@@ -191,38 +191,38 @@ module pdLease {
     else become({ ...s, d: { ...d, sub: d.sub.set(t, "wait"), permit: t, owed: d.owed.set(t, true),
                           ctl: d.ctl.append({ op: "reserve", t: t }) } }),
   }
-  // pd.rs:539-547: no room, so the submitter asks again after 50 ms.
+  // pd.rs:487-495: no room, so the submitter asks again after 50 ms.
   action retry(t: str): bool = all {
     d.sub.get(t) == "backoff",
     become({ ...s, d: { ...d, sub: d.sub.set(t, "wait"), owed: d.owed.set(t, true), ctl: d.ctl.append({ op: "reserve", t: t }) } }),
   }
-  // Drop of pd::Lease (pd.rs:577-587): an outstanding ticket gives a Cancel, always after its Reserve.
+  // Drop of pd::Lease (pd.rs:525-535): an outstanding ticket gives a Cancel, always after its Reserve.
   action dropLease(t: str): bool = all {
     d.owed.get(t), Set("gone", "local").contains(d.sub.get(t)),
     become({ ...s, d: { ...d, owed: d.owed.set(t, false), ctl: d.ctl.append({ op: "cancel", t: t }) } }),
   }
-  // The client leaves or a budget of the submitter ends (pd.rs:625-630, 1159-1162, 564-571; forget_job admit.rs:522-526).
+  // The client leaves or a budget of the submitter ends (pd.rs:573-578, 1128-1131, 512-519; forget_job admit.rs:522-526).
   action leave(t: str): bool = all {
     CLIENT_LEAVES,
     Set("wait", "backoff", "granted", "remote", "ready").contains(d.sub.get(t)),
     become(s.leaveTo(t, "gone")),
   }
-  // Not in pd.rs: each attempt has a new random ticket (pd.rs:1129-1131). ReserveTicket accepts the name again after a
+  // Not in pd.rs: each attempt has a new random ticket (pd.rs:1098-1100). ReserveTicket accepts the name again after a
   // cancel, and the generation guards that case (pd_native.h:263-269). tests/pd_native_test.cpp:538-557 does it.
   action reuse(t: str): bool = all {
     g.reuse < MAX_REUSE,
     Set("gone", "local").contains(d.sub.get(t)),
     r.gen > 0, not(d.owed.get(t)),
-    d.ctl.select(c => c.t == t) == [],                       // each Reserve has its own reply channel (pd.rs:509)
+    d.ctl.select(c => c.t == t) == [],                       // each Reserve has its own reply channel (pd.rs:457)
     become({ ...s, d: { ...d, sub: d.sub.set(t, "idle") }, g: { ...g, reuse: g.reuse + 1 } }),
   }
 
-  // ---- The decoder worker: one engine command at a time (batch.rs:766-815, batch_serve_loop.h:251-261) ----
-  // ReserveTicket (pd_native.h:493-518) and the reply to the submitter (pd.rs:527-546, 965-970).
+  // ---- The decoder worker: one engine command at a time (batch.rs:840-889, batch_serve_loop.h:251-261) ----
+  // ReserveTicket (pd_native.h:493-518) and the reply to the submitter (pd.rs:475-494, 934-939).
   pure def reserve(x: State, t: str): State = {
     val waits = x.d.sub.get(t) == "wait"
     val refused = if (waits) x.leaveTo(t, "local") else x
-    // pd.rs:532-538: None ends the wait, and outstanding is false.
+    // pd.rs:480-486: None ends the wait, and outstanding is false.
     val none = if (waits) { ...refused, d: { ...refused.d, owed: x.d.owed.set(t, false) } } else x
     val held = used(x)
     val baseIsFree = x.r.base.a != 0 and not(x.r.base.a.in(Set(x.q.held, x.q.next)
@@ -255,7 +255,7 @@ module pdLease {
     val x = { ...s, d: { ...d, ctl: d.ctl.tail() } }
     become(if (c.op == "reserve") x.reserve(c.t) else x.cancel(c.t)),
   }
-  // Open: Claim (pd_native.h:541-565, batch_session_open.h:79-111), then Lease::claim (admit.rs:556-561, pd.rs:573-575).
+  // Open: Claim (pd_native.h:541-565, batch_session_open.h:79-111), then Lease::claim (admit.rs:556-561, pd.rs:521-523).
   // A ticket that expired gives an ordinary local open (batch_session_open.h:101-108).
   pure def claim(x: State, t: str): State = {
     val ready = x.r.staged.get(t)
@@ -266,7 +266,7 @@ module pdLease {
       g: { ...x.g, claimed: x.g.claimed.union(Set(t)), twice: x.g.twice or x.g.claimed.contains(t) } }
   }
   action open(t: str): bool = all {
-    d.sub.get(t) == "ready",                                 // controls of other tickets can still wait (batch.rs:812, 834-839)
+    d.sub.get(t) == "ready",                                 // controls of other tickets can still wait (batch.rs:886, 908-913)
     val y = s.claim(t)
     become({ ...y, d: { ...d, sub: d.sub.set(t, "open"), owed: d.owed.set(t, false) } }),
   }
@@ -290,7 +290,7 @@ module pdLease {
   }
 
   // ---- The producer host: pd-prefill and its engine ----
-  // exchange, prepare_mode and Open (pd.rs:804-837, 1338-1347; batch_session_open.h:10-11). One request at a time.
+  // exchange, prepare_authenticated and Open (pd.rs:773-806, 1313-1322; pd/control_link.rs:22-75, 136-163; batch_session_open.h:10-11). One request at a time.
   action exchange(t: str): bool = all {
     d.sub.get(t) == "granted", p.pc == "idle",
     not(p.suspect), not(p.boot),
@@ -305,29 +305,29 @@ module pdLease {
     not(p.poisoned), not(p.suspect), not(p.boot),
     become({ ...s, p: { ...p, pc: "prefill", t: t }, g: { ...g, replays: g.replays + 1 } }),
   }
-  // pd.rs:1352-1357: between two chunks the producer sees that the submitter left.
+  // pd.rs:1327-1332: between two chunks the producer sees that the submitter left.
   action pQuit = all {
     p.pc == "prefill", d.sub.get(p.t) != "remote",
     become({ ...s, p: { ...p, pc: "idle", t: "" } }),
   }
-  // The last chunk: Publish and Send up to Get(6) (pd_native.h:138-167, pd_wire.h:830-844, 611-615).
+  // The last chunk: Publish and Send up to Get(6) (pd_native.h:138-167, pd_wire.h:904-919, 684-688).
   action pSend = all {
     p.pc == "prefill", g.sends < MAX_SENDS,
     become({ ...s, p: { ...p, pc: "geo", x: g.sends + 1 }, g: { ...g, sends: g.sends + 1 } }),
   }
-  // Get(6), then Lease and the fence check of BindStreams (pd_wire.h:614-617, 715-716, 300).
+  // Get(6), then Lease and the fence check of BindStreams (pd_wire.h:687-690, 788-789, 373).
   action pLease = all {
     p.pc == "geo", n.f6 == p.x,
     val x = { ...s, p: { ...p, pc: "bindW" }, n: { ...n, f6: 0 } }
     if (p.poisoned) become(x.pThrow()) else become(x),
   }
-  // BindStreams writes each proof first (pd_wire.h:317-320).
+  // BindStreams writes each proof first (pd_wire.h:390-393).
   action pProofW = all {
     p.pc == "bindW",
     become({ ...s, p: { ...p, w: p.w + 1, pc: if (p.w + 1 == LANES) "bindR" else "bindW" },
                 n: { ...n, toR: n.toR.setBy(p.w, l => l.append({ x: p.x, k: "proof" })) } }),
   }
-  // Then it reads and checks each proof (pd_wire.h:321-329).
+  // Then it reads and checks each proof (pd_wire.h:394-402).
   action pProofR = all {
     p.pc == "bindR", n.toP.get(p.rd).length() > 0,
     val u = n.toP.get(p.rd).head()
@@ -336,8 +336,8 @@ module pdLease {
     if (pOwn) become({ ...x, p: { ...p, rd: p.rd + 1, pc: if (p.rd + 1 == LANES) "move" else "bindR" } })
     else become(x.pThrow()),
   }
-  // One thread for each lane writes the payload (pd_wire.h:657-668). After the last lane come frame 9 (pd_wire.h:737-742)
-  // and Get(7) (pd_wire.h:595).
+  // One thread for each lane writes the payload (pd_wire.h:730-741). After the last lane come frame 9 (pd_wire.h:810-815)
+  // and Get(7) (pd_wire.h:668).
   action pData(l: int): bool = all {
     p.pc == "move", not(p.wrote.contains(l)),
     val all_ = p.wrote.union(Set(l))
@@ -346,8 +346,8 @@ module pdLease {
                 n: { ...n, f9: if (last and not(pAlone(s))) p.x else n.f9,
                            toR: n.toR.setBy(l, v => v.append({ x: p.x, k: "data" })) } }),
   }
-  // Frame 7 is there: the lease ends as Committed or Drained (pd_wire.h:594-602). The prompt closes, and the status is
-  // READY or REFUSED (pd.rs:1381-1395).
+  // Frame 7 is there: the lease ends as Committed or Drained (pd_wire.h:667-675). The prompt closes, and the status is
+  // READY, TRANSFER_FAILED, or REFUSED (pd.rs:1358-1377).
   action pDone = all {
     p.pc == "await", n.f7.x == p.x,
     val x = { ...s, n: { ...n, f7: NO_FRAME } }
@@ -357,27 +357,27 @@ module pdLease {
     become(y.status(p.t, if (n.f7.v == "ok") "ready" else "refused")),
   }
   // The other host left and the frame or the lane byte that this side needs is not there (P2, P4; pd_usb4.h:113-120,
-  // pd_wire.h:244). In move a write can also find a full buffer and see the closed control link.
+  // pd_wire.h:294). In move a write can also find a full buffer and see the closed control link.
   action pSeesEnd = all {
     P_ACTIVE.contains(p.pc), pAlone(s),
     or { p.pc == "geo" and n.f6 != p.x, p.pc == "bindR" and n.toP.get(p.rd).length() == 0,
          p.pc == "move", p.pc == "await" and n.f7.x != p.x },
     become(s.pThrow()),
   }
-  // The listener is busy with an old transfer for longer than the handshake time (pd_wire.h:153-157, 251-260). The
+  // The listener is busy with an old transfer for longer than the handshake time (pd_wire.h:186-189, 318-333). The
   // producer took no lane.
   action pNoAccept = all {
     p.pc == "geo", n.acc < p.x,
     become(s.pThrow()),
   }
-  // A lane error, the deadline or another local error of the producer (pd_usb4.h:102-121, pd_wire.h:168-172, 303-304).
+  // A lane error, the deadline or another local error of the producer (pd_usb4.h:102-121, pd_wire.h:200-204, 376-377).
   action pFault = all {
     P_ACTIVE.contains(p.pc), g.faults < MAX_FAULTS,
     become({ ...s, g: { ...g, faults: g.faults + 1 } }.pThrow()),
   }
 
   // ---- The decoder engine: Receiver::Loop (pd_native.h:348-427) ----
-  // Accept, Authenticate and frame 8 (pd_wire.h:812-824). A link in the backlog waits for the loop.
+  // Accept, Authenticate and frame 8 (pd_wire.h:885-898). A link in the backlog waits for the loop.
   action rAccept = all {
     q.pc == "idle", p.pc == "geo", p.x > n.acc, not(lost(s, p.x)),
     become({ ...s, q: { ...RX0, pc: "lookup", t: p.t, x: p.x }, n: { ...n, acc: p.x } }),
@@ -398,7 +398,7 @@ module pdLease {
                   r: { ...r, credits: r.credits.union(Set(q.x)), promised: r.promised.setBy(q.t, c => { ...c, charge: 0 }) } })
     else become({ ...s, g: { ...g, lateCredit: g.lateCredit or r.promised.get(q.t).gen != 0 } }.rThrow()),
   }
-  // Get(5) and Put(6), then Lease and the fence check (pd_wire.h:619-631, 715-716, 300). A send on a link that the
+  // Get(5) and Put(6), then Lease and the fence check (pd_wire.h:692-704, 788-789, 373). A send on a link that the
   // other host closed can pass or fail (P1).
   action rLease(sent: bool): bool = all {
     q.pc == "ready", sent or rAlone(s),
@@ -421,7 +421,7 @@ module pdLease {
     if (rOwn) become({ ...x, q: { ...q, rd: q.rd + 1, pc: if (q.rd + 1 == LANES) "move" else "bindR" } })
     else become(x.rThrow()),
   }
-  // One thread for each lane reads the payload (pd_wire.h:657-668). A damaged leaf shows only at the digest check.
+  // One thread for each lane reads the payload (pd_wire.h:730-741). A damaged leaf shows only at the digest check.
   action rData(l: int, damaged: bool): bool = all {
     q.pc == "move", not(q.got.contains(l)), n.toR.get(l).length() > 0,
     damaged implies g.faults < MAX_FAULTS,
@@ -432,7 +432,7 @@ module pdLease {
                 n: { ...n, toR: n.toR.setBy(l, v => v.tail()) },
                 g: if (damaged) { ...g, faults: g.faults + 1 } else g }),
   }
-  // Get(9) and the digest check of each block (pd_wire.h:743-746, 775-780)
+  // Get(9) and the digest check of each block (pd_wire.h:816-819, 848-853)
   action rHash = all {
     q.pc == "hash", n.f9 == q.x,
     val x = { ...s, n: { ...n, f9: 0 } }
@@ -440,7 +440,7 @@ module pdLease {
     if (passes) become({ ...x, q: { ...q, pc: "commit" }, r: { ...r, last: { ...r.last, ok: FIX_SETTLE } } })
     else become({ ...x, g: { ...g, damaged: true } }.rThrow()),
   }
-  // The commit callback under mutex_ (pd_native.h:399-413, called at pd_wire.h:576-578)
+  // The commit callback under mutex_ (pd_native.h:399-413, called at pd_wire.h:649-651)
   action rCommit = all {
     q.pc == "commit",
     val sameCommit = r.promised.get(q.t).gen == q.gen
@@ -452,12 +452,12 @@ module pdLease {
         g: { ...g, committed: g.committed.union(Set(q.gen)), twice: g.twice or g.committed.contains(q.gen),
                    badStage: g.badStage or q.bad } })
     } else {
-      // "PD credit cancelled" (pd_native.h:409). FIX_REFUSAL sends the refusal before the throw (pd_wire.h:579-588).
+      // "PD credit cancelled" (pd_native.h:409). FIX_REFUSAL sends the refusal before the throw (pd_wire.h:652-661).
       val refusal = if (FIX_REFUSAL and not(rAlone(s))) { x: q.x, v: "no" } else n.f7
       become({ ...s, n: { ...n, f7: refusal }, g: { ...g, lateCommit: g.lateCommit or r.promised.get(q.t).gen != 0 } }.rThrow())
     },
   }
-  // Put(7), then Committed (pd_wire.h:589-591). The send can pass although the producer left (P1).
+  // Put(7), then Committed (pd_wire.h:662-664). The send can pass although the producer left (P1).
   action rAck(sent: bool): bool = all {
     q.pc == "ack", sent or rAlone(s),
     if (sent) become({ ...s, q: RX0, n: { ...n, f7: if (rAlone(s)) n.f7 else { x: q.x, v: "ok" } } })
@@ -471,7 +471,7 @@ module pdLease {
          q.pc == "hash" and n.f9 != q.x },
     become(s.rThrow()),
   }
-  // A lane error, the deadline or another local error of the receiver. At commit it is Check (pd_wire.h:574).
+  // A lane error, the deadline or another local error of the receiver. At commit it is Check (pd_wire.h:647).
   action rFault = all {
     R_LEASED.union(Set("ready")).contains(q.pc), g.faults < MAX_FAULTS,
     become({ ...s, g: { ...g, faults: g.faults + 1 } }.rThrow()),

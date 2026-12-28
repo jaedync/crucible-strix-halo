@@ -6,16 +6,18 @@ FFI layer: [crucible-ffi](../crucible-ffi/README.md).
 
 ## Role and modules
 
-`crucible-gen` depends on `crucible-ffi` with the `engine` feature enabled, so it links statically against `libcrucible_engine.a` and `libamdhip64.so`.
-`rust/Cargo.toml` excludes it from `default-members` so offline `cargo test` runs without a ROCm engine build.
+`crucible-gen` depends on `crucible-ffi` with the `engine` feature enabled.
+It links statically against `libcrucible_engine.a` and dynamically against `libamdhip64.so`.
+`rust/Cargo.toml` excludes it from `default-members`, so offline `cargo test` runs without a ROCm engine build.
 
 | File | Role |
 | --- | --- |
 | `src/main.rs` | CLI parser, `Engine::load` and `Session` driver, batched or sequential greedy loop, and `ids: ...` output |
 | `src/checkpoint_policy.rs` | Inspects `<checkpoint>/config.json` and rejects `--moe-top-k` and `--moe-alpha-norm` on dense checkpoints (`qwen4`, `qwen4_text`, or `num_experts: 0`) |
 
-Generation flags include `--ids a,b,c`, `--prompts FILE`, `--n`, `--ctx`, `--spec`, `--prefill auto|0|R`, and `--batch` (up to 8 prompts).
-Diagnostic and routing flags include `--fail-load-first BAD_CKPT`, `--mem` (prints `hipMemGetInfo` readings), `--moe-top-k N`, and `--moe-alpha-norm`.
+Prompt flags include `--ids a,b,c`, `--prompts FILE`, and `--batch` (up to `8` prompts).
+Decode flags include `--n` (default `64`), `--ctx` (default `4096`), `--spec` (default `0`), and `--prefill auto|0|R` (default `auto`).
+Diagnostic and routing flags include `--fail-load-first BAD_CKPT`, `--mem` (prints `hipMemGetInfo` readings), `--moe-top-k N` (`1..=32`), and `--moe-alpha-norm`.
 
 ## Build and run
 

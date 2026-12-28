@@ -42,7 +42,10 @@ class StateDisk {
       throw std::invalid_argument("state disk ladder widths must nest");
     PrepareRoot();
     dir_ = options_.root / options_.directory;
-    siblings_.emplace(MakePrivateDirectory(options_.root), options_.directory, options_.log, options_.other_scan_seconds);
+    // Every file of the tier opens, moves and leaves below one of these two folders: a link that takes the place of a
+    // name in the path later does not change them.
+    root_fd_ = MakePrivateDirectory(options_.root);
+    siblings_.emplace(OpenAgain(root_fd_), options_.directory, options_.log, options_.other_scan_seconds);
     auto hold = siblings_->Hold(options_.budget);
     if (!hold.Ok()) {
       // A folder that can never open (a link, another user's folder) stops the start: this call throws the reason.
@@ -51,6 +54,7 @@ class StateDisk {
       return;
     }
     lock_ = std::move(hold.lock);
+    dir_fd_ = std::move(hold.folder);
     const size_t aged = PruneOtherIdentities();
     const double start = Now();
     const auto rebuilt = Rebuild();
@@ -72,19 +76,15 @@ class StateDisk {
         " kept_dirs=" + std::to_string(pruned.kept) + " kept_bytes=" + std::to_string(pruned.kept_bytes) +
         " day_written=" + std::to_string(day_written_) + " write_per_day=" + std::to_string(options_.write_per_day) +
         (options_.write_delay_ms ? " write_delay_ms=" + std::to_string(options_.write_delay_ms) : std::string()));
-    writer_ = std::thread([this] { WriterLoop(); });
-    reader_ = std::thread([this] { ReaderLoop(); });
-  }
-  ~StateDisk() {
-    stopping_ = true;  // a block write in progress ends at its next chunk; its temporary file leaves
-    {
-      std::lock_guard lock(mutex_);
-      stop_ = true;
+    try {
+      writer_ = std::thread([this] { WriterLoop(); });
+      reader_ = std::thread([this] { ReaderLoop(); });
+    } catch (...) {
+      StopThreads();  // no destructor runs for this object, and a joinable thread ends the process
+      throw;
     }
-    work_.notify_all();
-    if (writer_.joinable()) writer_.join();
-    if (reader_.joinable()) reader_.join();
   }
+  ~StateDisk() { StopThreads(); }
   StateDisk(const StateDisk&) = delete;
   StateDisk& operator=(const StateDisk&) = delete;
 
@@ -518,6 +518,32 @@ class StateDisk {
   static bool IdentityDirectory(const std::string& name) { return StateIdentityDirectoryName(name); }
   static double Now() { return StateNow(); }
   void Log(const std::string& line) const { options_.log(line); }
+  void StopThreads() {
+    stopping_ = true;  // a block write in progress ends at its next chunk; its temporary file leaves
+    {
+      std::lock_guard lock(mutex_);
+      stop_ = true;
+    }
+    work_.notify_all();
+    if (writer_.joinable()) writer_.join();
+    if (reader_.joinable()) reader_.join();
+  }
+  // Runs the last steps of an operation (its log line, for example) on a thread of the tier. An exception must not leave
+  // the thread, so stderr gets its reason word.
+  template<class Step>
+  static void Contain(Step step) noexcept {
+    try {
+      step();
+    } catch (...) {
+      std::fprintf(stderr, "state_disk fault reason=%s\n", StateFaultReason().c_str());
+    }
+  }
+  // A new open file description of the folder `fd`: it has its own flock.
+  static StateFd OpenAgain(const StateFd& fd) {
+    StateFd again(::openat(fd.Get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!again.Valid()) throw std::system_error(errno, std::generic_category(), "cannot open the state directory");
+    return again;
+  }
   BlockPlan Plan(const Snapshot& snapshot) const {
     SnapshotGeometry geometry;
     geometry.layout = snapshot.qsa_layout;
@@ -572,12 +598,13 @@ class StateDisk {
     day_written_ = day_read_ = 0;
   }
   // Adds `bytes` to today's line of the ledger that all engines on this root share, and returns today's total. The
-  // ledger holds one line "YYYY-MM-DD BYTES", mode 0600. An I/O error keeps this process's own count.
+  // ledger holds one line "YYYY-MM-DD BYTES", mode 0600. An I/O error keeps this process's own count, and so does a
+  // link, a pipe or a folder at its name (OpenStateLock opens only a regular file of this user, and never waits).
   uint64_t LedgerAdd(uint64_t bytes) {
     const std::string today = options_.today();
-    const int fd = ::open((options_.root / "write-ledger").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return bytes;
-    struct Close { int fd; ~Close() { ::close(fd); } } closer{fd};
+    const StateFd ledger = OpenStateLock(root_fd_.Get(), /*make=*/true, "write-ledger");
+    if (!ledger.Valid()) return bytes;
+    const int fd = ledger.Get();
     if (::flock(fd, LOCK_EX) != 0) return bytes;
     char text[64] = {};
     const ssize_t got = ::pread(fd, text, sizeof text - 1, 0);
@@ -666,12 +693,6 @@ class StateDisk {
     struct stat info{};
     return ::fstat(fd, &info) == 0 ? uint64_t(info.st_size) : UINT64_MAX;
   }
-  struct Fd {
-    int fd = -1;
-    explicit Fd(int f) : fd(f) {}
-    Fd(Fd&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
-    ~Fd() { if (fd >= 0) ::close(fd); }
-  };
   // A block file's header: it must name this identity, its own tenant, digest and size, and fill the file.
   BlockHeader OpenBlock(const std::string& name, int fd) const {
     const auto [bytes, size] = ReadFront(fd, false);
@@ -690,7 +711,7 @@ class StateDisk {
   RebuildCounts Rebuild();
   uint64_t FreeSpace() const {
     struct statvfs info{};
-    if (::statvfs(dir_.c_str(), &info) != 0) return 0;
+    if (::fstatvfs(dir_fd_.Get(), &info) != 0) return 0;
     return uint64_t(info.f_bavail) * info.f_frsize;
   }
   // Holds mutex_ (it counts the check).
@@ -711,15 +732,21 @@ class StateDisk {
   // The bytes that MakeRoom would free for a write of `file_bytes` (0 when the budget has room).
   uint64_t EvictableBytes(uint64_t file_bytes, const StateMeta& incoming) {
     std::lock_guard lock(mutex_);
-    if (bytes_ + siblings_->Bytes() + file_bytes <= options_.budget) return 0;
-    return std::min(Evictable(incoming), bytes_ + siblings_->Bytes() + file_bytes - options_.budget);
+    const uint64_t others = siblings_->Bytes();
+    if (!StateBytesOver(options_.budget, bytes_, others, file_bytes)) return 0;
+    return std::min(Evictable(incoming), StateBytesAdd(StateBytesAdd(bytes_, others), file_bytes) - options_.budget);
   }
   bool MakeRoom(uint64_t need, const StateMeta* incoming);
   // Holds mutex_. The unlink of a large file can take tens of milliseconds, so a rename (metadata only) takes the
-  // file out of the index's name space now, and Unlink removes it later without the lock.
+  // file out of the index's name space now, and Unlink removes it later without the lock. With no memory for the new
+  // name the file leaves here: Doom also runs in a destructor (Write), so it never throws.
   void Doom(const std::string& name) {
-    const auto dead = dir_ / (name + ".dead." + std::to_string(++dead_serial_));
-    if (::rename((dir_ / name).c_str(), dead.c_str()) == 0) doomed_.push_back(dead);
+    try {
+      const std::string dead = name + ".dead." + std::to_string(++dead_serial_);
+      if (::renameat(dir_fd_.Get(), name.c_str(), dir_fd_.Get(), dead.c_str()) == 0) doomed_.push_back(dead);
+    } catch (const std::bad_alloc&) {
+      RemoveFile(name);
+    }
   }
   // Holds mutex_. A block leaves when no state lists it and no read or write pins it.
   void DropIfUnused(const std::string& name) {
@@ -756,22 +783,25 @@ class StateDisk {
   std::pair<size_t, size_t> LadderBucket(size_t rows, size_t distance) const;
   std::vector<bool> MarkRungs(const StateMeta& tip, const std::vector<StateMeta*>& older, bool clear);
   void Unlink() {
-    std::vector<std::filesystem::path> doomed;
+    std::vector<std::string> doomed;
     {
       std::lock_guard lock(mutex_);
       doomed.swap(doomed_);
     }
-    std::error_code error;
-    for (const auto& path : doomed) std::filesystem::remove(path, error);
+    for (const auto& name : doomed) RemoveFile(name);
   }
+  void RemoveFile(const std::string& name) const { ::unlinkat(dir_fd_.Get(), name.c_str(), 0); }
+  // Holds mutex_. A finished read that no turn asked for in stage_seconds leaves: a ready state gives its memory back, and
+  // a failed read whose turn never came again does not stay for the life of the process.
   void Expire() {
     const auto now = std::chrono::steady_clock::now();
     for (auto it = staged_.begin(); it != staged_.end();)
-      if (it->second.state == StageState::Ready &&
+      if (it->second.state != StageState::Reading &&
           std::chrono::duration<double>(now - it->second.since).count() > options_.stage_seconds) {
         // A read that no turn used (the checker counts these).
         Log("state_disk expire tokens=" + std::to_string(it->second.meta.key.size()) +
-            " bytes=" + std::to_string(it->second.meta.payload) + " result=unused");
+            " bytes=" + std::to_string(it->second.meta.payload) +
+            (it->second.state == StageState::Ready ? " result=unused" : " result=failed"));
         it = Unstage(it);
       } else ++it;
   }
@@ -790,10 +820,29 @@ class StateDisk {
 
   // state_disk_io.h: writer loop, block/state I/O, thermal check, reader loop, and verified reads.
   void WriterLoop();
+  // How a write ended: the result words of Write, or the reason word of the exception that stopped it (`fault`).
+  struct WriteEnd { std::string result, fault; };
+  WriteEnd RunWrite(const Job& job) noexcept;
+  void FinishWrite(Job& job, const WriteEnd& end) noexcept;
+  // The names of a write's new block files. They leave with this object unless Keep gave them to the index, so a write
+  // that ends early, also with an exception, leaves no file that no state lists.
+  class NewFiles {
+   public:
+    explicit NewFiles(const StateDisk& disk) : disk_(disk) {}
+    NewFiles(const NewFiles&) = delete;
+    NewFiles& operator=(const NewFiles&) = delete;
+    ~NewFiles() { for (const auto& name : names_) disk_.RemoveFile(name); }
+    void Add(const std::string& name) { std::lock_guard lock(mutex_); names_.push_back(name); }  // I/O threads call it
+    void Keep() { names_.clear(); }
+
+   private:
+    const StateDisk& disk_;
+    std::mutex mutex_;
+    std::vector<std::string> names_;
+  };
   uint64_t BlockFileBytes(const StateTenant& tenant, const StateDigest& digest, uint64_t bytes) const;
   std::string WriteBlock(const Snapshot& snapshot, const StateTenant& tenant, const StateBlockEntry& entry,
-                         const std::string& name, StateBounce& bounce, std::vector<std::filesystem::path>& written,
-                         std::mutex& written_mutex);
+                         const std::string& name, StateBounce& bounce, NewFiles& written);
   std::string WriteStateFile(const Snapshot& snapshot, const StateMeta& meta, const std::vector<StateBlockEntry>& entries,
                              std::span<const StreamRange> rest, bool stoppable);
   void SyncDirectory() const;
@@ -804,9 +853,13 @@ class StateDisk {
                                  uint64_t& write_bytes, double& hash_ms);
   std::string AdmitWriteSpace(const StateMeta& meta, uint64_t write_bytes, StateFd& admission);
   bool CommitWriteIndex(StateMeta& meta, const std::vector<StateBlockEntry>& entries, const std::vector<size_t>& fresh,
-                        std::vector<std::string>& held, size_t& pruned);
+                        std::vector<std::string>& held, size_t& pruned, NewFiles& written);
   std::string Write(const Job& job);
   void ReaderLoop();
+  void RunRead(const std::string& name);
+  std::array<char, 64> FinishRead(const std::string& name, const StateMeta& meta, std::shared_ptr<Snapshot> snapshot,
+                                  const std::string& reason, const std::string& bad);
+  void FailRead(const std::string& name, const std::string& reason);
   // One chunk of a read: from file `fd` at `offset`, checked against `sum`, to the stream bytes [from, from + length)
   // of `ranges`. `block`: the block file's name ("" for the state file).
   struct ReadJob {
@@ -819,6 +872,7 @@ class StateDisk {
 
   StateDiskOptions options_;
   std::filesystem::path dir_;
+  StateFd root_fd_, dir_fd_;  // options_.root and dir_
   StateFd lock_;  // the hold on dir_ until the threads end
   std::optional<StateSiblings> siblings_;  // set when lock_ is held
   bool enabled_ = false;
@@ -830,7 +884,7 @@ class StateDisk {
   std::map<std::string, StateMeta> index_;
   std::map<std::string, BlockMeta> blocks_;
   uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0, revision_ = 0;
-  std::vector<std::filesystem::path> doomed_;
+  std::vector<std::string> doomed_;
   std::deque<Job> jobs_;
   std::set<std::string> queued_names_;
   std::set<std::string> lazy_names_;  // files of this process that were written from device rows (read counter)

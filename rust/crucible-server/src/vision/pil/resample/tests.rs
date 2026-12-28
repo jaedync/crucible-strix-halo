@@ -54,7 +54,7 @@ fn blocks_match_pillow_on_strips_and_on_both_axes() {
         for (filter, digest) in [(BICUBIC, bicubic), (LANCZOS, lanczos)] {
             for budget in [1, 97, COEFFICIENT_BUDGET, usize::MAX] {
                 let out = resize(&im, width, height, filter, budget).expect("resize");
-                let actual = image_digest(height as i64, width as i64, &rgb_bytes(&out));
+                let actual = image_digest(height as i64, width as i64, &rgb_bytes(&out).expect("rgb"));
                 assert_eq!(actual, digest, "{xsize}x{ysize} to {width}x{height}, budget {budget}");
             }
         }

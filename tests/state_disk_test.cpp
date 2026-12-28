@@ -9,11 +9,44 @@
 #include <regex>
 #include <set>
 #include <vector>
+#include <atomic>
+#include <new>
+#include <utility>
+
+// A process with no memory left: while allocations_left is not negative, that many allocations succeed and each later one
+// fails, until the test sets it back. A thread with allocations_spared set (the test's own) never sees a failure.
+std::atomic<long> allocations_left = -1, allocations_failed = 0;
+thread_local bool allocations_spared = false;
+struct SpareAllocations {
+  const bool before = std::exchange(allocations_spared, true);
+  ~SpareAllocations() { allocations_spared = before; }
+};
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (!allocations_spared) {
+    long left = allocations_left;
+    while (left > 0 && !allocations_left.compare_exchange_weak(left, left - 1)) continue;
+    if (left == 0) { ++allocations_failed; return nullptr; }
+  }
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (void* p = ::operator new(bytes, std::nothrow)) return p;
+  throw std::bad_alloc();
+}
+void* operator new[](size_t bytes) { return ::operator new(bytes); }
+void* operator new[](size_t bytes, const std::nothrow_t&) noexcept { return ::operator new(bytes, std::nothrow); }
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete[](void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 std::mutex pinned_mutex;
 std::map<uintptr_t, size_t> pinned;
 // Page-aligned, as hipHostMalloc gives: so the payload chunks can take direct I/O in place, as on the test machine.
 template<class T> int hipHostMalloc(T** out, size_t n) {
+  const SpareAllocations spare;  // the table is this mock's own
   std::lock_guard lock(pinned_mutex);
   *out = static_cast<T*>(std::aligned_alloc(4096, (n + 4095) / 4096 * 4096));
   pinned[uintptr_t(*out)] = n;
@@ -74,6 +107,19 @@ extern "C" int closedir(DIR* dir) {
     walk_fault_seen.erase(dir);
   }
   return real(dir);
+}
+#include <pthread.h>
+// A system with no room for more threads: while threads_left is not negative, that many pthread_create calls succeed and
+// each later call fails with EAGAIN (std::thread then throws std::system_error).
+std::atomic<int> threads_left = -1;
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) {
+  static const auto real = reinterpret_cast<int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*)>(
+      ::dlsym(RTLD_NEXT, "pthread_create"));
+  if (threads_left >= 0 && threads_left.fetch_sub(1) == 0) {
+    threads_left = 0;
+    return EAGAIN;
+  }
+  return real(thread, attr, start, arg);
 }
 #include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/state_disk.h"
@@ -2333,6 +2379,402 @@ void ThermalGuard() {
   }
 }
 
+// Security review H-3: the reader thread cannot start (EAGAIN). The writer runs already, and a joinable thread in a
+// member ends the process, so the constructor stops it before the exception leaves.
+void ThreadLaunchFails() {
+  Logs logs;
+  const auto options = Options("a", logs, "thread-launch");
+  for (const int started : {0, 1}) {  // the writer cannot start; the reader cannot start
+    bool refused = false;
+    threads_left = started;
+    try {
+      Disk disk(options);
+    } catch (const std::system_error& error) {
+      refused = error.code() == std::errc::resource_unavailable_try_again;
+    }
+    threads_left = -1;
+    assert(refused);
+  }
+  // The failed starts hold nothing: the next one takes the folder and works.
+  Disk disk(options);
+  const auto state = Make(Tokens(10), 4096, 1);
+  Spill(disk, state);
+  assert(disk.Enabled() && disk.Drain(kDrainS) && disk.Present(state->hist, Policy(), false));
+}
+
+// Security review H-3: StateParallel does all the work with the threads that it has, and turns each exception
+// of the work into its reason. Before, both ended the process.
+void ParallelContainsFaults() {
+  constexpr int kThreads = 4;
+  constexpr size_t kCount = 64;
+  for (const int started : {0, 1, 2}) {
+    std::atomic<size_t> done = 0;
+    threads_left = started;
+    const std::string error = StateParallel(kCount, kThreads, [&](size_t, StateBounce&) -> std::string {
+      ++done;
+      return "";
+    });
+    threads_left = -1;
+    assert(error.empty() && done == kCount);
+  }
+  const std::vector<std::pair<std::string, std::function<void()>>> faults = {
+      {"memory", [] { throw std::bad_alloc(); }},
+      {"lost", [] { throw SnapshotLost(); }},
+      {"fault", [] { throw std::runtime_error("broken"); }},
+      {"fault", [] { throw 7; }},
+      {"io errno=5", [] { throw std::system_error(EIO, std::generic_category()); }}};
+  for (const auto& [reason, fault] : faults)
+    for (const int threads : {1, kThreads}) {
+      const std::string error = StateParallel(kCount, threads, [&, fault = fault](size_t index, StateBounce&) -> std::string {
+        if (index == 5) fault();
+        return "";
+      });
+      assert(error == reason);
+    }
+}
+
+// Review of the H-3 fix: with no memory for more threads (each allocation from the nth on fails), StateParallel does the
+// work on the threads that it has. The copy of its worker for a thread took memory outside of the guarded start.
+void ParallelNeedsNoMemory() {
+  constexpr size_t kCount = 64;
+  std::atomic<size_t> done = 0;
+  const std::function<std::string(size_t, StateBounce&)> work = [&](size_t, StateBounce&) -> std::string {
+    ++done;
+    return "";
+  };
+  for (long after = 0;; ++after) {
+    done = 0, allocations_failed = 0, allocations_left = after;
+    const std::string error = StateParallel(kCount, 4, work);
+    allocations_left = -1;
+    assert(error.empty() && done == kCount);
+    if (!allocations_failed) break;
+  }
+}
+
+// The reason word of an exception takes no heap memory, whatever number its error code holds: a catch block of a thread asks
+// for it when there is none.
+void FaultReasonNeedsNoMemory() {
+  const std::vector<std::pair<int, std::string>> codes = {
+      {EIO, "io errno=5"}, {ENOSPC, "full"}, {4095, "io errno=4095"}, {0, "fault"}, {-5, "fault"}, {INT_MAX, "fault"},
+      {INT_MIN, "fault"}};
+  for (const auto& [code, reason] : codes) {
+    std::string got;
+    try {
+      throw std::system_error(code, std::generic_category());
+    } catch (...) {
+      allocations_failed = 0, allocations_left = 0;
+      got = StateFaultReason();
+      allocations_left = -1;
+    }
+    assert(got == reason && !allocations_failed);
+  }
+}
+
+// The names in the state folder besides the lock.
+std::set<std::string> TierNames(const fs::path& dir) {
+  std::set<std::string> names;
+  for (const auto& item : fs::directory_iterator(dir)) names.insert(item.path().filename());
+  names.erase(".lock");
+  return names;
+}
+
+// Security review H-3: an exception in a write refuses that write alone. No file stays, and the next write of
+// the same state works.
+void WriterContainsFaults() {
+  const std::vector<std::function<void()>> faults = {[] { throw std::runtime_error("broken"); }, [] { throw 7; }};
+  using Hook = std::function<void(StateDiskOptions&, std::function<void()>)>;
+  const std::vector<Hook> hooks = {
+      [](StateDiskOptions& options, std::function<void()> fault) { options.before_write = std::move(fault); },
+      [](StateDiskOptions& options, std::function<void()> fault) { options.before_chunk = std::move(fault); },
+      [](StateDiskOptions& options, std::function<void()> fault) { options.after_blocks = std::move(fault); },
+      [](StateDiskOptions& options, std::function<void()> fault) {
+        options.io_fault = [fault = std::move(fault)](const void*) { fault(); return 0; };
+      }};
+  for (const auto& hook : hooks)
+    for (const auto& fault : faults) {
+      Logs logs;
+      auto options = Options("b", logs, "writer-faults");
+      std::atomic<bool> armed = true;
+      hook(options, [&] { if (armed.exchange(false)) fault(); });
+      Disk disk(options);
+      const auto state = Make(Tokens(10), 4096, 1);
+      Spill(disk, state);
+      assert(disk.Drain(kDrainS) && !armed && logs.Has("result=refused reason=fault"));
+      assert(disk.Entries() == 0 && disk.QueuedBytes() == 0 && TierNames(disk.Directory()).empty());
+      Spill(disk, state);
+      assert(disk.Drain(kDrainS) && disk.Entries() == 1 && disk.Stats().written == 1 && disk.Stats().refused == 1);
+      const auto meta = disk.Best(Tokens(11), Policy(), false, Any);
+      assert(StageWait(disk, *meta).state == StageState::Ready);
+      Equal(*disk.Ready(Tokens(11), Policy(), false, Any).snapshot, *state);
+      fs::remove(disk.Directory() / meta->name);
+    }
+}
+
+// A log function that throws on a thread of the tier: the operation ends as it did, and the process goes on.
+void ThreadsContainLogFaults() {
+  Logs logs;
+  auto options = Options("c", logs, "log-faults");
+  std::atomic<bool> armed = false;
+  options.log = [&](const std::string&) { if (armed) throw std::runtime_error("log"); };
+  Disk disk(options);
+  armed = true;
+  const auto state = Make(Tokens(10), 4096, 1);
+  Spill(disk, state);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 1 && disk.QueuedBytes() == 0);
+  assert(StageWait(disk, *disk.Best(Tokens(11), Policy(), false, Any)).state == StageState::Ready);
+  armed = false;
+}
+
+// Security review H-3: an exception in a read fails that read alone. It says nothing about the files, so the
+// state stays and the next read of it works.
+void ReaderContainsFaults() {
+  const std::vector<std::function<void()>> faults = {[] { throw std::runtime_error("broken"); }, [] { throw 7; }};
+  for (const bool inside : {false, true})  // before the read; on an I/O thread of the read
+    for (const auto& fault : faults) {
+      Logs logs;
+      auto options = Options("d", logs, "reader-faults");
+      std::atomic<bool> armed = false;
+      const auto once = [&] { if (armed.exchange(false)) fault(); };
+      if (inside) options.io_fault = [&](const void*) { once(); return 0; };
+      else options.before_read = once;
+      Disk disk(options);
+      const auto state = Make(Tokens(10), 4096, 1);
+      if (!disk.Present(state->hist, Policy(), false)) Spill(disk, state);
+      assert(disk.Drain(kDrainS));
+      const auto meta = disk.Best(Tokens(11), Policy(), false, Any);
+      armed = true;
+      const auto failed = StageWait(disk, *meta);
+      assert(failed.state == StageState::Failed && failed.reason == "fault");
+      assert(disk.StagedBytes() == 0 && disk.Entries() == 1);
+      assert(StageWait(disk, *meta).state == StageState::Ready);
+      Equal(*disk.Ready(Tokens(11), Policy(), false, Any).snapshot, *state);
+    }
+}
+
+// A turn takes the ready read of `state`, so the next Stage reads the files again.
+void Restore(Disk& disk, const TestSnapshot& state) {
+  const auto ready = disk.Ready(state.hist, Policy(), false, Any);
+  assert(ready.snapshot);
+  Equal(*ready.snapshot, state);
+  disk.Consume(ready);
+  assert(disk.StagedBytes() == 0);
+}
+
+// Review of the H-3 fix: from its nth allocation on, a write has no memory, up to its log line. For each n the write ends as
+// one refusal or one written state, the writer goes on, and the state can be written and read after it. The text
+// "result=refused reason=..." took heap memory in the catch block, and that second exception ended the process.
+void WriterOutlivesNoMemory() {
+  const SpareAllocations spare;
+  Logs logs;
+  Disk disk(Options("5", logs, "writer-memory"));
+  size_t refused = 0;
+  for (long after = 0;; ++after) {
+    auto hist = Tokens(10);
+    hist[0] = int(after);
+    const auto state = Make(hist, 4096, 1);
+    const auto before = disk.Stats();
+    allocations_failed = 0, allocations_left = after;
+    Spill(disk, state);
+    const bool drained = disk.Drain(kDrainS);
+    allocations_left = -1;
+    const auto stats = disk.Stats();
+    assert(drained && disk.QueuedBytes() == 0);
+    assert(stats.written + stats.refused == before.written + before.refused + 1);
+    refused += stats.refused - before.refused;
+    if (!disk.Present(hist, Policy(), false)) Spill(disk, state);
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(hist, Policy(), false, Any);
+    assert(meta && StageWait(disk, *meta).state == StageState::Ready);
+    Restore(disk, *state);
+    if (!allocations_failed) break;
+  }
+  assert(refused > 0);
+}
+
+// The same for a read: for each n it ends as one read or one failure with the reason "memory", and the state stays. The
+// "day_read" text of a good read took heap memory before the staged entry had its snapshot, so one read counted as both.
+void ReaderOutlivesNoMemory() {
+  const SpareAllocations spare;
+  Logs logs;
+  Disk disk(Options("6", logs, "reader-memory"));
+  const auto state = Make(Tokens(10), 128 << 10, 1);
+  Spill(disk, state);
+  assert(disk.Drain(kDrainS));
+  const auto meta = disk.Best(Tokens(11), Policy(), false, Any).value();
+  size_t failed = 0;
+  for (long after = 0;; ++after) {
+    const auto before = disk.Stats();
+    allocations_failed = 0, allocations_left = after;
+    const auto status = StageWait(disk, meta);
+    allocations_left = -1;
+    const auto stats = disk.Stats();
+    const bool ready = status.state == StageState::Ready;
+    assert(stats.reads == before.reads + ready && stats.failed == before.failed + !ready);
+    assert(disk.Entries() == 1 && (ready || (status.reason == "memory" && disk.StagedBytes() == 0)));
+    if (ready) Restore(disk, *state);
+    failed += !ready;
+    if (ready && !allocations_failed) break;
+  }
+  assert(failed > 0);
+}
+
+// Ends the process when an open waits for the other end of a pipe (the fault of security review M-1), so that the test
+// run stops and names the signal.
+struct HangGuard {
+  explicit HangGuard(unsigned seconds = 60) { ::alarm(seconds); }
+  ~HangGuard() { ::alarm(0); }
+};
+// A name of a tier file that no state has.
+std::string FreeName(char digit, const char* suffix) { return std::string(64, digit) + suffix; }
+
+// Security review M-1: the start takes only regular files of this user from the folder. A link at the name of a state is
+// not the state, also when its target is one; the target and the pipe stay as they are.
+void RebuildSkipsLinksAndPipes() {
+  const HangGuard guard;
+  Logs logs;
+  const auto options = Options("e", logs, "rebuild-links");
+  const auto state = Make(Tokens(10), 4096, 1);
+  fs::path dir;
+  std::string name;
+  {
+    Disk disk(options);
+    Spill(disk, state);
+    assert(disk.Drain(kDrainS));
+    dir = disk.Directory();
+    name = disk.Best(Tokens(11), Policy(), false, Any)->name;
+  }
+  const fs::path target = Root() / "moved.state";
+  fs::rename(dir / name, target);
+  const auto size = fs::file_size(target);
+  fs::create_symlink(target, dir / name);
+  fs::create_symlink(target, dir / FreeName('1', ".block"));
+  assert(::mkfifo((dir / FreeName('2', ".state")).c_str(), 0600) == 0);
+  assert(::mkfifo((dir / FreeName('3', ".block")).c_str(), 0600) == 0);
+  Disk disk(options);
+  assert(disk.Enabled() && disk.Entries() == 0 && disk.Blocks() == 0 && disk.Bytes() == 0);
+  assert(fs::file_size(target) == size && TierNames(dir).size() == 4);
+  // The state is written again: its rename replaces the link, not the target.
+  Spill(disk, state);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 1 && fs::is_regular_file(fs::symlink_status(dir / name)));
+  assert(fs::file_size(target) == size);
+}
+
+// Security review M-1: a link or a pipe takes the place of an indexed state. The read follows no link and waits for
+// nothing: it fails, the state leaves the index, and the next spill writes it again.
+void ReadRefusesLinksAndPipes() {
+  const HangGuard guard;
+  Logs logs;
+  const auto options = Options("f", logs, "read-links");
+  const auto state = Make(Tokens(10), 4096, 1);
+  const fs::path target = Root() / "read-target.state";
+  Disk disk(options);
+  for (const bool pipe : {false, true}) {
+    Spill(disk, state);
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(Tokens(11), Policy(), false, Any).value();
+    const fs::path file = disk.Directory() / meta.name;
+    fs::rename(file, target);
+    const auto size = fs::file_size(target);
+    if (pipe) assert(::mkfifo(file.c_str(), 0600) == 0);
+    else fs::create_symlink(target, file);
+    const auto status = StageWait(disk, meta);
+    assert(status.state == StageState::Failed && status.reason == "header");
+    assert(disk.Entries() == 0 && fs::file_size(target) == size && TierNames(disk.Directory()).empty());
+  }
+}
+
+// Security review M-1: the shared write ledger is a regular file. Another kind of file at its name stops a start. When it
+// comes later, the engine keeps its own count, waits for nothing and does not touch it.
+void WriteLedgerIsARegularFile() {
+  const HangGuard guard;
+  Logs logs;
+  const auto options = Options("1", logs, "ledger-kind");
+  const fs::path ledger = options.root / "write-ledger", target = Root() / "ledger-target";
+  std::ofstream(target) << "keep";
+  const std::vector<std::function<void()>> plant = {
+      [&] { assert(::mkfifo(ledger.c_str(), 0600) == 0); }, [&] { fs::create_symlink(target, ledger); },
+      [&] { fs::create_directory(ledger); }};
+  { Disk disk(options); }
+  for (const auto& make : plant) {
+    fs::remove(ledger);
+    make();
+    const auto kind = fs::symlink_status(ledger).type();
+    bool refused = false;
+    try {
+      Disk disk(options);
+    } catch (const std::invalid_argument& error) {
+      refused = std::string(error.what()).find("write-ledger") != std::string::npos;
+    }
+    assert(refused && fs::symlink_status(ledger).type() == kind);
+    fs::remove(ledger);
+    Disk disk(options);
+    const auto before = disk.DayWritten();
+    fs::remove(ledger);
+    make();
+    Spill(disk, Make(Tokens(10, int(kind) + 100), 4096, 1));
+    assert(disk.Drain(kDrainS) && disk.Stats().written == 1 && disk.DayWritten() > before);
+    assert(fs::symlink_status(ledger).type() == kind);
+  }
+  std::string text;
+  std::ifstream in(target);
+  std::getline(in, text);
+  assert(text == "keep");
+}
+
+// Security review L-1: the space checks do not wrap. A reserve of the whole range refused nothing, and a free space of
+// the whole range refused each write that had something to evict.
+void SpaceChecksSaturate() {
+  static_assert(StateBytesAdd(1, 2) == 3 && StateBytesAdd(UINT64_MAX, 0) == UINT64_MAX);
+  static_assert(StateBytesAdd(UINT64_MAX, 1) == UINT64_MAX && StateBytesAdd(1, UINT64_MAX) == UINT64_MAX);
+  static_assert(StateBytesAdd(UINT64_MAX - 3, 3) == UINT64_MAX && StateBytesAdd(uint64_t(1) << 63, uint64_t(1) << 63) == UINT64_MAX);
+  Logs logs;
+  auto reserve = Options("2", logs, "reserve-range");
+  reserve.free_reserve = UINT64_MAX;
+  {
+    Disk disk(reserve);
+    Spill(disk, Make(Tokens(10), 4096, 1));
+    assert(disk.Drain(kDrainS) && disk.Entries() == 0 && logs.Has("result=refused reason=full"));
+  }
+  auto range = Options("3", logs, "free-range");
+  range.free_space = [] { return UINT64_MAX; };
+  range.budget = 3 * 4096;  // one state
+  Disk disk(range);
+  for (const int salt : {0, 500}) {
+    Spill(disk, Make(Tokens(10, salt), 4096, 1));
+    assert(disk.Drain(kDrainS) && disk.Present(Tokens(10, salt), Policy(), false));
+  }
+  assert(disk.Entries() == 1 && disk.Stats().evicted == 1 && disk.Stats().refused == 0);
+}
+
+// Security review L-3: a failed read whose turn never asks again leaves after stage_seconds, as a ready one does. Before,
+// it stayed for the life of the process.
+void FailedReadsExpire() {
+  Logs logs;
+  auto options = Options("4", logs, "failed-expire");
+  options.stage_seconds = 0.2;
+  std::atomic<int> faults = 0;
+  options.io_fault = [&](const void*) { return faults ? EIO : 0; };
+  Disk disk(options);
+  Spill(disk, Make(Tokens(10), 4096, 1));
+  assert(disk.Drain(kDrainS));
+  const auto meta = disk.Best(Tokens(11), Policy(), false, Any).value();
+  faults = 1;
+  const auto fail = [&] {
+    const auto before = disk.Stats().failed;
+    assert(disk.Stage(meta, UINT64_MAX).state == StageState::Reading);
+    while (disk.Stats().failed == before) std::this_thread::yield();
+  };
+  fail();  // asked again in time: the turn sees the failure once
+  const auto seen = disk.PollStaged(Tokens(11), Policy(), false, 0, Any);
+  assert(seen && seen->state == StageState::Failed && seen->reason == "io errno=5");
+  assert(!disk.PollStaged(Tokens(11), Policy(), false, 0, Any));
+  fail();  // never asked again
+  std::this_thread::sleep_for(std::chrono::duration<double>(3 * options.stage_seconds));
+  assert(!disk.PollStaged(Tokens(11), Policy(), false, 0, Any) && logs.Has("result=failed"));
+  faults = 0;
+  assert(disk.Entries() == 1 && StageWait(disk, meta).state == StageState::Ready);  // an I/O error keeps the file
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
@@ -2348,6 +2790,20 @@ int main(int argc, char** argv) {
     else if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
     else if (name == "UnremovableFoldersLogOnce") UnremovableFoldersLogOnce();
     else if (name == "ScopedChmodRestoresOnAbort") ScopedChmodRestoresOnAbort();
+    else if (name == "ThreadLaunchFails") ThreadLaunchFails();
+    else if (name == "ParallelContainsFaults") ParallelContainsFaults();
+    else if (name == "ParallelNeedsNoMemory") ParallelNeedsNoMemory();
+    else if (name == "FaultReasonNeedsNoMemory") FaultReasonNeedsNoMemory();
+    else if (name == "WriterOutlivesNoMemory") WriterOutlivesNoMemory();
+    else if (name == "ReaderOutlivesNoMemory") ReaderOutlivesNoMemory();
+    else if (name == "WriterContainsFaults") WriterContainsFaults();
+    else if (name == "ReaderContainsFaults") ReaderContainsFaults();
+    else if (name == "ThreadsContainLogFaults") ThreadsContainLogFaults();
+    else if (name == "RebuildSkipsLinksAndPipes") RebuildSkipsLinksAndPipes();
+    else if (name == "ReadRefusesLinksAndPipes") ReadRefusesLinksAndPipes();
+    else if (name == "WriteLedgerIsARegularFile") WriteLedgerIsARegularFile();
+    else if (name == "SpaceChecksSaturate") SpaceChecksSaturate();
+    else if (name == "FailedReadsExpire") FailedReadsExpire();
     else return 2;
     fs::remove_all(Root().parent_path());
     std::printf("%s passed\n", name.c_str());
@@ -2356,6 +2812,20 @@ int main(int argc, char** argv) {
   StageAcrossReplacement();
   InterruptedStateFiles();
   ScopedChmodRestoresOnAbort();
+  ThreadLaunchFails();
+  ParallelContainsFaults();
+  ParallelNeedsNoMemory();
+  FaultReasonNeedsNoMemory();
+  WriterOutlivesNoMemory();
+  ReaderOutlivesNoMemory();
+  WriterContainsFaults();
+  ReaderContainsFaults();
+  ThreadsContainLogFaults();
+  RebuildSkipsLinksAndPipes();
+  ReadRefusesLinksAndPipes();
+  WriteLedgerIsARegularFile();
+  SpaceChecksSaturate();
+  FailedReadsExpire();
   DigestIgnoresIdentity();
   OtherIdentitiesStay();
   OtherIdentitiesCountAgainstCap();

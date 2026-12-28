@@ -53,7 +53,7 @@ fn lanczos_downsample_matches_pillow_on_both_axes() {
     }
     let out = pil::resample::resize_lanczos(&im, 84, 56).unwrap();
     assert_eq!(
-        image_digest(56, 84, &pil::convert::rgb_bytes(&out)),
+        image_digest(56, 84, &pil::convert::rgb_bytes(&out).expect("rgb")),
         "c30a1639727c45054dcc2bc7a3dd5d96553fe988c154ae7bce64e3e6bbc42c6b"
     );
 }

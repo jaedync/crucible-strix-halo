@@ -49,10 +49,11 @@ class BatchPrefixCacheT {
         checkpoint_bytes_(session_replay && checkpoints ? CheckpointBytes(engine, streams, budget) : 0),
         cut_bytes_(CutBytes(engine, budget - checkpoint_bytes_)),
         pd_(pd), pd_reserve_(PdReserve(engine, budget - checkpoint_bytes_ - cut_bytes_, pd)),
-        cache_(budget - checkpoint_bytes_ - cut_bytes_ - pd_reserve_.bytes, {}, size_t(std::max(streams, 1)), host_reserve, probation, 60.0 * idle_minutes),
-        rows_(engine.PrefillRows() > 0 ? engine.PrefillRows() : kMaxRows),
         // The snapshot format carries request stacks. spec=0 never reads them, so one zeroed pair serves all slots.
-        stk_(Zeros<float>(size_t(kMaxRows + 1) * kWide)), carry_(Zeros<float>(kWide)) {
+        stk_memory_(Zeros<float>(size_t(kMaxRows + 1) * kWide)), carry_memory_(Zeros<float>(kWide)),
+        stk_(stk_memory_.get()), carry_(carry_memory_.get()),
+        cache_(budget - checkpoint_bytes_ - cut_bytes_ - pd_reserve_.bytes, {}, size_t(std::max(streams, 1)), host_reserve, probation, 60.0 * idle_minutes),
+        rows_(engine.PrefillRows() > 0 ? engine.PrefillRows() : kMaxRows) {
     // Admission reserved the whole budget, so evicted snapshot chunks stay pinned for the next save, up to the cache's
     // own budget in all (the slot checkpoints are separate device memory).
     crucible::SnapshotChunkPool::Instance().SetPinnedLimit(cache_.Budget() + pd_reserve_.pinned);
@@ -391,6 +392,11 @@ class BatchPrefixCacheT {
   const size_t cut_bytes_;  // x4-tail: the cut buffer, 0 without joins
   const crucible::pd::Options pd_;
   const crucible::pd::Reserve pd_reserve_;
+  // The zeroed pair and its owners. They free it also when the constructor throws, and after the tiers below end.
+  struct FreeDevice { void operator()(float* buffer) const noexcept { HIP_OK_CLEANUP(hipFree(buffer)); } };
+  const std::unique_ptr<float, FreeDevice> stk_memory_, carry_memory_;
+  float* const stk_;
+  float* const carry_;
   std::vector<std::unique_ptr<SlotCheckpointIO::Buffer>> buffers_;
   std::unique_ptr<SlotCheckpointIO::Buffer> cut_;
   std::array<std::optional<Held>, kMaxStreams> held_;
@@ -409,8 +415,6 @@ class BatchPrefixCacheT {
   crucible::DurableMemo<crucible::StateTenant> durable_;  // the miss ledger's disk probes (hooks.durable)
   double drained_ = -1;   // the miss ledger: seconds that releases waited for the writer since the last open (hooks.drained)
   const int rows_;
-  float* const stk_;
-  float* const carry_;
   // Per-tier counters: Lookup counts the host and disk tiers, BatchSession the slot tier (slot_served).
   crucible::BatchCacheCounters counters_;
 };

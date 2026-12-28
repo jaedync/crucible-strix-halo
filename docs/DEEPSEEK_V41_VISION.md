@@ -28,7 +28,7 @@ Verified from `config.json` (`vision_config`) across all three repositories:
 | `downsample_ratio` | `3` | `config.json` `vision_config.downsample_ratio` |
 | `max_image_tokens` | `1024` | `config.json` `vision_config.max_image_tokens` |
 | `min_pixels` | `295936` (`544 * 544`) | `config.json` `vision_config.min_pixels`, `model.py:125` |
-| `max_wh_ratio` | `null` | `config.json` `vision_config.max_wh_ratio` |
+| `max_wh_ratio` | `null` (upstream; Crucible enforces `200:1`) | `config.json` `vision_config.max_wh_ratio`, `rust/crucible-server/src/vision/mod.rs` |
 | `image_token_id` | `129264` (`<｜deepseek_image｜>`) | `config.json` `image_token_id`, `encoding.py:41` |
 | Text `hidden_size` | `5120` | `config.json` `text_config.hidden_size` |
 | Vision RMSNorm `eps` | `1e-6` | `vision.py:25` (`class RMSNorm(dim, eps=1e-6)`) |
@@ -64,6 +64,12 @@ Given original image size `(width, height)` in pixels, `p = patch_size = 14`, `r
        - `best_height = floor(height * beta / p) * p`
        - `best_width = floor(width * beta / p) * p`
      - Recompute `n_llm_h, n_llm_w = llm_grid(best_height, best_width, p, r)`. The resulting count satisfies `num_image_tokens(n_llm_h, n_llm_w) <= max_n_token`.
+
+Crucible enforces three server-side limits in `rust/crucible-server/src/vision/mod.rs` on top of upstream `image_processor.py`:
+
+- **Aspect ratio (`200:1`):** `check_dimensions` rejects images whose aspect ratio exceeds `200:1` with HTTP 400 before resize. Consequently, the upstream `max_w_float < 1.0` and `max_h_float < 1.0` extreme-aspect branches are unreachable in Crucible.
+- **Pre-resize decode cap (`4 * max_pixels`):** `decode_bytes` rejects raw images exceeding `4 * max_pixels` (`16,777,216` pixels at the default `2048 * 2048` limit) with HTTP 400 before resize.
+- **Resized area clamp (`--vision-max-pixels`):** After `solve_resize_ratio`, Crucible shrinks `(best_height, best_width)` by multiples of `patch_size` (`14`) until `best_height * best_width <= max_pixels` (default `2048 * 2048`, overridable via `--vision-max-pixels`).
 
 ### 3.2 Pixel Resize, Padding, and Normalization (`load_image`, `image_processor.py:115-129`)
 

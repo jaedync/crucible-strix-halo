@@ -319,3 +319,106 @@ fn glm5next_tower_fault_accepts_bf16_vision_and_rejects_text_only() {
     assert_eq!(tower_fault(&text_only), Some(GLM5NEXT_TOWER_MISSING));
     assert_eq!(crate::cli::formats::tower_fault(&text_only), Some(GLM5NEXT_TOWER_MISSING));
 }
+
+fn png_header_only_invalid_idat(width: u32, height: u32) -> Vec<u8> {
+    fn chunk(cid: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(cid);
+        out.extend_from_slice(data);
+        let mut crc = 0xffff_ffffu32;
+        for &b in cid.iter().chain(data) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
+        out
+    }
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    [&b"\x89PNG\r\n\x1a\n"[..], &chunk(b"IHDR", &ihdr), &chunk(b"IDAT", b"not-zlib"), &chunk(b"IEND", b"")].concat()
+}
+
+#[test]
+fn cumulative_decoded_rgb_cap_rejects_before_loading() {
+    // Qwen: 2560x1440 = 3,600 tokens and 11,059,200 RGB bytes (~10.55 MiB).
+    // 24 images = 86,400 tokens (~253.1 MiB) fits; the 25th (~263.7 MiB) must reject before load().
+    let qwen = VisionSettings::default();
+    let bogus_2560 = png_header_only_invalid_idat(2560, 1440);
+    // At 24 prior images (86,400 tokens), the 25th hits the cumulative RGB cap before load() sees bad IDAT.
+    let err = decode_bytes(&bogus_2560, &qwen, 24 * 3600).expect_err("over 256 MiB RGB cap");
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("decoded RGB memory limit"), "{}", err.message);
+
+    // Through vision_input::decode_url (the request accumulation path), 24 prior images + 25th rejects with 400.
+    let prior_img = VisionImage {
+        height: 1440,
+        width: 2560,
+        rgb: Arc::from([]),
+        digest: String::new(),
+        unit: QWEN_VISION.unit,
+        row_end: QWEN_VISION.row_end,
+        downsample_ratio: QWEN_VISION.downsample_ratio,
+    };
+    let prior = vec![prior_img; 24];
+    let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bogus_2560));
+    let err = crate::vision_input::decode_url(&url, &qwen.to_value(), &prior).expect_err("25th image over cap");
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("decoded RGB memory limit"), "{}", err.message);
+
+    // Normal multi-image request (e.g. 24 x 1920x1080 = ~143.4 MiB) stays well under the cap and decodes normally.
+    let small_url = png_rgb_url();
+    let ok = decode_url(&small_url, &qwen, 24 * 2040).expect("normal 24 HD photos + 1 small fits");
+    assert_eq!(ok.tokens(), 70);
+
+    // DeepSeek-V4.1: 1302x1302 = 994 tokens (~4.85 MiB actual, <= 5.02 MiB upper bound).
+    // 51 prior images (~255 MiB) + 52nd (~260 MiB) must reject before load(), well below 256 images / 1.3 GiB.
+    let deepseek = VisionSettings {
+        family: DEEPSEEKV41_VISION,
+        max_pixels: DEEPSEEKV41_VISION.max_pixels,
+        ..VisionSettings::default()
+    };
+    let bogus_ds = png_header_only_invalid_idat(1302, 1302);
+    let err = decode_bytes(&bogus_ds, &deepseek, 51 * 994).expect_err("deepseek over 256 MiB RGB cap");
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("decoded RGB memory limit"), "{}", err.message);
+}
+
+#[test]
+fn webp_vp8x_bomb_returns_too_large_error_in_decode_bytes() {
+    const VP8L_1X1: [u8; 15] =
+        [0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0xfd, 0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01];
+    let mut anmf = vec![0u8; 16];
+    anmf[15] = 0x02;
+    anmf.extend_from_slice(b"VP8L");
+    anmf.extend_from_slice(&(VP8L_1X1.len() as u32).to_le_bytes());
+    anmf.extend_from_slice(&VP8L_1X1);
+    anmf.push(0);
+    let mut vp8x = [0u8; 10];
+    vp8x[0] = 0x02;
+    // 65,535 x 65,535 (max valid < 2^32 WebP canvas = 32 GiB in WebPAnimDecoderNew).
+    vp8x[4..7].copy_from_slice(&65_534u32.to_le_bytes()[..3]);
+    vp8x[7..10].copy_from_slice(&65_534u32.to_le_bytes()[..3]);
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WEBP");
+    body.extend_from_slice(b"VP8X");
+    body.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
+    body.extend_from_slice(&vp8x);
+    body.extend_from_slice(b"ANIM");
+    body.extend_from_slice(&6u32.to_le_bytes());
+    body.extend_from_slice(&[0u8; 6]);
+    body.extend_from_slice(b"ANMF");
+    body.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+    body.extend_from_slice(&anmf);
+    let mut bomb = Vec::with_capacity(8 + body.len());
+    bomb.extend_from_slice(b"RIFF");
+    bomb.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    bomb.extend_from_slice(&body);
+
+    let err = decode_bytes(&bomb, &VisionSettings::default(), 0).expect_err("bomb rejected");
+    assert_eq!(err.status, 400);
+    assert!(err.message.contains("too large"), "{}", err.message);
+}

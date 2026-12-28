@@ -141,6 +141,14 @@ static_assert(kWide == 10240 && kGdnQkvWidth == 10240 && kGdnValueWidth == 6144)
 static_assert(kQsaQWidth == 12288 && kQsaKvWidth == 512 && kQsaIdxWidth == 640 && kQsaOutWidth == 6144);
 static_assert(kPleRowDim == 160 && kPleKvWidth == 12800 && kGdnVPerK == 3 && kQsaGqa == 12);
 #endif
+// True when no layer has an ablation write-back that only the fp32 residual kernels do: an extended site, or a rank
+// above 1 (Engine::AblateFp16Sites). Each pointer has kLayers values.
+constexpr bool AblateSitesRank1(const bool* attn_in, const bool* moe_ext, const int* attn_rank, const int* mlp_rank) {
+  for (int l = 0; l < kLayers; ++l)
+    if (attn_in[l] || moe_ext[l] || attn_rank[l] > 1 || mlp_rank[l] > 1) return false;
+  return true;
+}
+
 static_assert(kLayers % kQsaPeriod == 0 && IsQsa(kLayers - 1) && IsQsa(kMtpLayer) && !IsQsa(0) &&
               !PleBefore(0) && PleBefore(1));
 

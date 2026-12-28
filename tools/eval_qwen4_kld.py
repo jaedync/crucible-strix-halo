@@ -6,7 +6,7 @@ reference checkpoint (for example Qwen4-35B-A3B-FP8) and one or more candidate E
 computes per-position forward KL(P_ref || P_cand) in FP64 (mean, median, p95) and top-1 token agreement.
 
 Use:
-  python3 tools/eval_qwen4_kld.py --bin ./build-qwen4/bin/crucible-qwen4 \\
+  python3 tools/eval_qwen4_kld.py --bin ./build/engine/crucible-qwen4 \\
       --ref ~/models/hf/Qwen4-35B-A3B-FP8 \\
       --cand ~/models/exl3/Qwen4-35B-A3B-EXL3-5.05bpw \\
       --ids-file /tmp/q4_256.ids --steps 64

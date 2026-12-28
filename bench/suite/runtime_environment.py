@@ -16,8 +16,8 @@ def policy_hashes():
             for path in (Path(__file__).resolve(), CENTRAL)}
 
 
-# Read by the server only (server/update_check.py). It cannot change a measurement, so it is no unknown switch.
-SERVER_ONLY_VARIABLES = frozenset({'CRUCIBLE_NO_UPDATE_CHECK'})
+# Read by the server/CLI only (update check and interactive terminal banner). They cannot change a measurement.
+SERVER_ONLY_VARIABLES = frozenset({'CRUCIBLE_NO_UPDATE_CHECK', 'CRUCIBLE_NO_BANNER'})
 
 
 def snapshot(env):

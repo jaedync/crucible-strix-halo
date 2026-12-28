@@ -190,7 +190,10 @@ inline StateRootVerdict ContentProblem(const std::filesystem::path& real, uid_t 
       if (errno != ENOENT) foreign.push_back(name);  // ENOENT: another engine just removed this unused folder
       continue;
     }
-    if (name != "write-ledger" && !((name == "kv_pages_v1" || StateIdentityDirectoryName(name)) && S_ISDIR(info.st_mode)))
+    // The engine opens the ledger for writing, so a link, a pipe or a folder at its name is not the engine's.
+    const bool ledger = name == "write-ledger" && S_ISREG(info.st_mode);
+    const bool folder = (name == "kv_pages_v1" || StateIdentityDirectoryName(name)) && S_ISDIR(info.st_mode);
+    if (!ledger && !folder)
       foreign.push_back(name);
     else if (info.st_uid != uid) other_owner.push_back(name);
   }

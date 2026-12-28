@@ -86,6 +86,15 @@ MUTANTS = {
     'dropped-grammar-waits-for-its-backoff': (ADMIT, 'let again = if dropped { now }', 'let again = if false { now }'),
     'resume-gets-the-dropped-grammar': (ADMIT, 'let resumed_payload = if dropped {', 'let resumed_payload = if false {'),
     'answer-gets-the-dropped-grammar': (JOB, '[self.after.clone(), self.leader()].iter().flatten().any(|first| first.constraint_dropped())', 'false'),
+    # A grammar with no legal token during decode (finding 9).
+    'dead-end-ends-the-turn': (EVENTS, '&& self.entry(id)?.job.drop_implicit_constraint() =>', '&& false =>'),
+    'dead-end-waits-for-a-later-end': (EVENTS, 'self.publish_paused(id, self.mono(), 0)?;', 'self.publish_paused(id, self.mono(), 1)?;'),
+    'dead-end-keeps-the-pool-closed': (EVENTS, 'self.publish_paused(id, self.mono(), 0)?;\n                self.lease_ended();',
+                                       'self.publish_paused(id, self.mono(), 0)?;'),
+    'dead-end-releases-the-job': (EVENTS, 'if resume.contains(&id) {', 'if false {'),
+    'dead-end-reads-the-leader': (EVENTS, '&& self.entry(id)?.job.drop_implicit_constraint() =>',
+                                  '&& self.entry(id)?.job.has_implicit_constraint()\n'
+                                  '                        && self.entry(id)?.job.drop_implicit_constraint() =>'),
     'append-error-shows-engine-id': (APPEND, '&self.logged_id(id), "append"', '&id_value(id), "append"'),
     'step-error-shows-engine-ids': (COMMAND, 'ids.iter().map(|id| self.logged_id(*id))', 'ids.iter().map(|id| id_value(*id))'),
 }

@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 /// responses_api.PATH
 pub const PATH: &str = "/v1/responses";
+/// Maximum flattened function tools in one request (matches `validation::validate_tools`).
+pub(crate) const MAX_TOOLS: usize = 128;
 /// responses_api.FORMAT_FIELD: text.format maps to the chat field response_format; its errors name this place.
 pub const FORMAT_FIELD: &str = "text.format";
 /// responses_api.RENDER_STRICT: on an engine with no structured output, the template renders a function tool's strict
@@ -522,10 +524,21 @@ impl ToolNames {
     fn new(body: &Dict) -> Self {
         let mut names = Self::default();
         let list = |key: &str| body.get(key).and_then(Value::as_list).unwrap_or_default();
-        for item in list("tools").iter().chain(list("input")) {
-            if matches!(item.get("type").and_then(Value::as_str), Some("function" | "function_call"))
-                && absent(item.get("namespace"))
-            {
+        // Bound reservation on `tools` to MAX_TOOLS so oversized payloads fail in chat_tools without huge sets.
+        let mut tool_functions = 0usize;
+        for item in list("tools") {
+            if item.get("type").and_then(Value::as_str) == Some("function") && absent(item.get("namespace")) {
+                tool_functions += 1;
+                if tool_functions > MAX_TOOLS {
+                    break;
+                }
+                if let Some(Value::Str(name)) = item.get("name") {
+                    names.used.insert(name.clone());
+                }
+            }
+        }
+        for item in list("input") {
+            if item.get("type").and_then(Value::as_str) == Some("function_call") && absent(item.get("namespace")) {
                 if let Some(Value::Str(name)) = item.get("name") {
                     names.used.insert(name.clone());
                 }
@@ -623,11 +636,15 @@ pub(crate) fn cached_web_search(tool: &Value) -> bool {
         && tool.as_dict().is_some_and(|fields| fields.len() == 2)
 }
 
+fn too_many_tools() -> ApiError {
+    fail(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools")
+}
+
 fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> Result<Vec<Value>, ApiError> {
     let Value::List(items) = value else {
         return Err(fail("tools must be a list.", "tools"));
     };
-    let mut tools = Vec::with_capacity(items.len());
+    let mut tools = Vec::with_capacity(items.len().min(MAX_TOOLS));
     for (i, tool) in items.iter().enumerate() {
         let place = format!("tools[{i}]");
         if tool.get("type").and_then(Value::as_str) == Some("web_search") {
@@ -644,6 +661,9 @@ fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> R
             ));
         }
         let Some(group) = tool.as_dict().filter(|t| t.get("type").and_then(Value::as_str) == Some("namespace")) else {
+            if tools.len() >= MAX_TOOLS {
+                return Err(too_many_tools());
+            }
             tools.push(chat_function(tool, &place, None, None, names)?);
             continue;
         };
@@ -659,6 +679,9 @@ fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> R
             let at = format!("{place}.tools");
             return Err(fail(format!("{at} must be a nonempty list of function tools."), &at));
         };
+        if members.len() > MAX_TOOLS - tools.len() {
+            return Err(too_many_tools());
+        }
         // Keep the group description in the prompt once, without copying it into every member.
         let mut intro = group.get("description").and_then(Value::as_str).filter(|s| !s.is_empty());
         for (j, member) in members.iter().enumerate() {
@@ -865,9 +888,30 @@ pub struct ResponsesSink {
     started: bool,
 }
 
+/// Only these fields of the original Responses request are echoed by `ResponsesSink`; omitting `input` avoids
+/// retaining large prompt histories and base64 vision payloads during generation.
+const RESPONSE_ECHO_FIELDS: [&str; 8] = [
+    "instructions",
+    "max_output_tokens",
+    "metadata",
+    "reasoning",
+    "reasoning_effort",
+    "text",
+    "tool_choice",
+    "tools",
+];
+
 impl ResponsesSink {
     pub fn new(request: &Request, body: &Value, sequence: Arc<AtomicI64>) -> ResponsesSink {
-        let mut body = body.as_dict().cloned().unwrap_or_default();
+        let mut body = body
+            .as_dict()
+            .map(|d| {
+                RESPONSE_ECHO_FIELDS
+                    .iter()
+                    .filter_map(|&k| d.get(k).map(|v| (k.to_string(), v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
         let aliases = prepare_tools(&mut body, request);
         ResponsesSink {
             request: request.clone(),
@@ -2329,5 +2373,44 @@ mod tests {
         assert_eq!(err.status, 400);
         assert_eq!(err.param.as_deref(), Some("tool_choice.namespace"));
         assert!(!err.message.contains("canary"));
+    }
+
+    #[test]
+    fn chat_tools_enforces_max_tools_for_direct_and_namespaced_tools() {
+        let make_fn = |i: usize| format!(r#"{{"type":"function","name":"f{i}"}}"#);
+        let direct_128 = (0..128).map(make_fn).collect::<Vec<_>>().join(",");
+        let ok_direct = body(&format!(r#"{{"tools":[{direct_128}]}}"#));
+        assert_eq!(flat_tools(&ok_direct).len(), 128);
+
+        // Omitted cached web_search does not consume one of the 128 tool slots.
+        let ok_with_search = body(&format!(
+            r#"{{"tools":[{{"type":"web_search","external_web_access":false}},{direct_128}]}}"#
+        ));
+        assert_eq!(flat_tools(&ok_with_search).len(), 128);
+
+        // 129 direct tools fail fast in chat_tools with HTTP 400.
+        let direct_129 = (0..129).map(make_fn).collect::<Vec<_>>().join(",");
+        let err = refused(&format!(r#"{{"tools":[{direct_129}]}}"#));
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
+        assert!(err.message.contains("128"), "{}", err.message);
+
+        // Flattened namespace members count toward the 128 limit as they accumulate.
+        let ns_129 = format!(r#"{{"tools":[{{"type":"namespace","name":"ns","tools":[{direct_129}]}}]}}"#);
+        let err = refused(&ns_129);
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
+        assert!(err.message.contains("128"), "{}", err.message);
+
+        // Mixed direct + namespace: 100 + 28 passes, 100 + 29 fails with HTTP 400.
+        let direct_100 = (0..100).map(make_fn).collect::<Vec<_>>().join(",");
+        let members_28 = (0..28).map(|i| format!(r#"{{"type":"function","name":"m{i}"}}"#)).collect::<Vec<_>>().join(",");
+        let members_29 = (0..29).map(|i| format!(r#"{{"type":"function","name":"m{i}"}}"#)).collect::<Vec<_>>().join(",");
+        let ok_mixed = body(&format!(
+            r#"{{"tools":[{direct_100},{{"type":"namespace","name":"ns","tools":[{members_28}]}}]}}"#
+        ));
+        assert_eq!(flat_tools(&ok_mixed).len(), 128);
+        let err = refused(&format!(
+            r#"{{"tools":[{direct_100},{{"type":"namespace","name":"ns","tools":[{members_29}]}}]}}"#
+        ));
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
     }
 }

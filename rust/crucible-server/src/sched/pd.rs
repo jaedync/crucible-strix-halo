@@ -2,7 +2,9 @@
 //! never the decoder's batch worker. No --pd-config means no routing or prefix bookkeeping.
 use super::{backend::SubmitOptions, error::SchedResult, job::SchedJob, payload::Payload, sync::lock};
 use crate::request::Request;
+mod control_link;
 mod mtp_bounds;
+use control_link::{connect_bound, ControlGate};
 use mtp_bounds::{mtp_warmup_fits, producer_mtp_rows, router_mtp_rows};
 use crucible_chat::{pyjson, Value};
 use ring::{
@@ -44,11 +46,14 @@ impl Execution {
 }
 
 // The engine may still own a chunk when the submitter gives up. Reserve
-// time for authentication, upload, the last chunk and the close boundary.
+// time for the upload, the last chunk, its send and the close boundary. The
+// send has its own shorter limits in pd_wire.h: past this budget the producer
+// must stop, because it cannot know the state of the engine.
 fn engine_budget(rows: usize) -> Duration {
-    prefill_budget(rows) + Duration::from_secs(30)
+    prefill_budget(rows) + Duration::from_secs(35)
 }
 
+const UPLOAD: Duration = Duration::from_secs(5);
 const HANDSHAKE: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(100);
 
@@ -285,6 +290,11 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
         {
             return Err(bad("PD bind and peer each need two comma-separated IPv4 addresses"));
         }
+        // The payload is plaintext, so no path may leave the isolated link.
+        if !rail.split(',').all(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_private() || a.is_loopback()))
+        {
+            return Err(bad("PD bind and peer accept only private or loopback IPv4 addresses"));
+        }
     }
     let producer = if sender { bind } else { peer };
     if !matches!(addr.ip(),std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback())
@@ -361,68 +371,6 @@ fn parse_config(text: &str, sender: bool) -> io::Result<(Config, Vec<String>)> {
         wire,
     ))
 }
-// The address selected by the kernel for an unbound TCP connection need
-// not be the configured first rail. Bind before connecting so an otherwise
-// valid link is not rejected by the producer's source-address check.
-fn connect_bound(addr: SocketAddr, bind: std::net::Ipv4Addr, timeout: Duration) -> io::Result<TcpStream> {
-    use std::os::fd::FromRawFd;
-    fn endpoint(ip: std::net::Ipv4Addr, port: u16) -> libc::sockaddr_in {
-        libc::sockaddr_in {
-            sin_family: libc::AF_INET as _,
-            sin_port: port.to_be(),
-            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(ip.octets()) },
-            sin_zero: [0; 8],
-        }
-    }
-    let SocketAddr::V4(target) = addr else { return Err(bad("PD control needs IPv4")) };
-    let start = Instant::now();
-    // SAFETY: socket returns a fresh descriptor or -1. The stream takes
-    // sole ownership immediately so all error paths close it.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is a newly owned TCP socket as checked above.
-    let stream = unsafe { TcpStream::from_raw_fd(fd) };
-    let local = endpoint(bind, 0);
-    let remote = endpoint(*target.ip(), target.port());
-    let size = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    // SAFETY: both initialized IPv4 addresses and the socket live through each call.
-    if unsafe { libc::bind(fd, std::ptr::from_ref(&local).cast(), size) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: remote has exactly size bytes of sockaddr_in storage.
-    if unsafe { libc::connect(fd, std::ptr::from_ref(&remote).cast(), size) } < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EINPROGRESS) {
-            return Err(err);
-        }
-        let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-        loop {
-            let remain = timeout.checked_sub(start.elapsed()).ok_or(io::ErrorKind::TimedOut)?;
-            let millis = remain.as_millis().clamp(1, i32::MAX as u128) as i32;
-            // SAFETY: one initialized pollfd is borrowed for the duration of poll.
-            match unsafe { libc::poll(&mut poll, 1, millis) } {
-                -1 => {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::Interrupted {
-                        return Err(e);
-                    }
-                }
-                0 => return Err(io::ErrorKind::TimedOut.into()),
-                _ => {
-                    if let Some(e) = stream.take_error()? {
-                        return Err(e);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    stream.set_nonblocking(false)?;
-    Ok(stream)
-}
-
 fn random() -> io::Result<[u8; 32]> {
     let mut nonce = [0; 32];
     SystemRandom::new().fill(&mut nonce).map_err(|_| invalid())?;
@@ -741,7 +689,11 @@ fn dispatch_payload(
 const READY: u32 = 0;
 const REFUSED: u32 = u32::MAX;
 const FENCED: u32 = u32::MAX - 1;
+// An older decoder reads this value as invalid progress, which starts the same cooldown.
+const TRANSFER_FAILED: u32 = u32::MAX - 2;
+// The engine reports both texts in batch_session_prefill.h.
 const FENCED_MESSAGE: &str = "USB4 group fenced";
+const TRANSFER_FAILED_MESSAGE: &str = "PD transfer failed";
 
 // Distinguish an authenticated terminal status from transient control
 // errors. A TCP disconnect by itself must not disable remote routing.
@@ -758,6 +710,22 @@ fn fenced() -> io::Error {
 }
 fn is_fenced(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Fenced>())
+}
+// The prompt is complete on the producer, but the snapshot did not arrive. The
+// link or the receiver has a fault, so the next prompt must not try it at once.
+#[derive(Debug)]
+struct TransferFailed;
+impl std::fmt::Display for TransferFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(TRANSFER_FAILED_MESSAGE)
+    }
+}
+impl std::error::Error for TransferFailed {}
+fn transfer_failed() -> io::Error {
+    io::Error::other(TransferFailed)
+}
+fn is_transfer_failed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<TransferFailed>())
 }
 
 fn status_frame(key: &hmac::Key, nonce: &[u8], tag: &[u8], cursor: u32) -> [u8; 36] {
@@ -794,6 +762,7 @@ fn await_status(
         match u32::from_be_bytes(frame[..4].try_into().unwrap()) {
             READY => return Ok(()),
             FENCED => return Err(fenced()),
+            TRANSFER_FAILED => return Err(transfer_failed()),
             REFUSED => return Err(io::Error::new(io::ErrorKind::WouldBlock, "PD preparation refused")),
             n if n > last && n <= 262144 => last = n,
             _ => return Err(bad("PD invalid producer progress")),
@@ -829,7 +798,7 @@ fn exchange(
     }
     send(&mut s, &proof(key, transport.consumer_label(), &nonce, &challenge), handshake, gone)?;
     let tag = proof(key, b"prepare", &nonce, payload);
-    let upload = Instant::now() + Duration::from_secs(5);
+    let upload = Instant::now() + UPLOAD;
     send(&mut s, &(payload.len() as u32).to_be_bytes(), upload, gone)?;
     send(&mut s, &tag, upload, gone)?;
     send(&mut s, payload, upload, gone)?;
@@ -1191,11 +1160,14 @@ enum Reply {
     Cursor(usize),
     // FailRequest removed this ID before emitting its request-scoped error.
     Released,
+    // As Released, and the error is a snapshot that did not arrive.
+    TransferFailed,
 }
 fn command(input: &mut impl Write, output: &mut impl BufRead, op: &str, line: &str) -> io::Result<Reply> {
     writeln!(input, "{line}").and_then(|()| input.flush()).map_err(|_| broken())?;
     let mut failed = false;
     let mut group_fenced = false;
+    let mut transfer_failed = false;
     let mut released = false;
     let mut opened = false;
     loop {
@@ -1209,7 +1181,7 @@ fn command(input: &mut impl Write, output: &mut impl BufRead, op: &str, line: &s
                     return Err(fenced());
                 }
                 if released {
-                    return Ok(Reply::Released);
+                    return Ok(if transfer_failed { Reply::TransferFailed } else { Reply::Released });
                 }
                 if failed {
                     return Err(if op == "close" { broken() } else { invalid() });
@@ -1232,7 +1204,9 @@ fn command(input: &mut impl Write, output: &mut impl BufRead, op: &str, line: &s
             }
             Some("error") if !opened && !failed => {
                 failed = true;
-                group_fenced = response.get("error").and_then(Value::as_str) == Some(FENCED_MESSAGE)
+                let text = response.get("error").and_then(Value::as_str);
+                transfer_failed = text == Some(TRANSFER_FAILED_MESSAGE);
+                group_fenced = text == Some(FENCED_MESSAGE)
                     && (op == "open" || (op == "prefill" && response.get("request_id").is_some()));
                 if let Some(id) = response.get("request_id") {
                     if op != "prefill"
@@ -1299,29 +1273,30 @@ fn prepare_mode(
     prepare_mode_with_mtp(s, (key, transport), (mtp, None), limit, input, output)
 }
 
+#[cfg(test)]
 fn prepare_mode_with_mtp(
     s: &mut TcpStream,
+    link: (&hmac::Key, Transport),
+    mtp: (bool, Option<usize>),
+    limit: usize,
+    input: &mut impl Write,
+    output: &mut impl BufRead,
+) -> io::Result<()> {
+    let nonce = control_link::authenticate(s, link, || false)?;
+    prepare_authenticated(s, &nonce, link, mtp, limit, input, output)
+}
+
+fn prepare_authenticated(
+    s: &mut TcpStream,
+    nonce: &[u8; 32],
     (key, transport): (&hmac::Key, Transport),
     (mtp, mtp_rows): (bool, Option<usize>),
     limit: usize,
     input: &mut impl Write,
     output: &mut impl BufRead,
 ) -> io::Result<()> {
-    s.set_nodelay(true)?;
     let start = Instant::now();
-    let handshake = start + Duration::from_millis(500);
-    let mut challenge = [0; 32];
-    receive(s, &mut challenge, handshake, &mut || false)?;
-    let nonce = random()?;
-    send(s, &[nonce.as_slice(), &proof(key, transport.label(), &nonce, &challenge)].concat(), handshake, &mut || {
-        false
-    })?;
-    let mut client_proof = [0; 32];
-    receive(s, &mut client_proof, handshake, &mut || false)?;
-    if !verify(key, transport.consumer_label(), &nonce, &challenge, &client_proof) {
-        return Err(bad("PD consumer authentication failed"));
-    }
-    let upload = start + Duration::from_secs(5);
+    let upload = start + UPLOAD;
     let mut size = [0; 4];
     receive(s, &mut size, upload, &mut || false)?;
     let n = u32::from_be_bytes(size) as usize;
@@ -1332,7 +1307,7 @@ fn prepare_mode_with_mtp(
     let mut bytes = vec![0; n];
     receive(s, &mut tag, upload, &mut || false)?;
     receive(s, &mut bytes, upload, &mut || false)?;
-    if !verify(key, b"prepare", &nonce, &bytes, &tag) {
+    if !verify(key, b"prepare", nonce, &bytes, &tag) {
         return Err(bad("PD invalid preparation signature"));
     }
     let prepared: io::Result<()> = (|| {
@@ -1361,6 +1336,10 @@ fn prepare_mode_with_mtp(
                         released = true;
                         return Err(invalid());
                     }
+                    Reply::TransferFailed => {
+                        released = true;
+                        return Err(transfer_failed());
+                    }
                     Reply::Complete => return Err(broken()),
                 };
                 if next <= cursor || next > rows {
@@ -1368,9 +1347,7 @@ fn prepare_mode_with_mtp(
                 }
                 cursor = next;
                 if cursor < rows {
-                    send(s, &status_frame(key, &nonce, &tag, cursor as u32), Instant::now() + HANDSHAKE, &mut || {
-                        false
-                    })?;
+                    send(s, &status_frame(key, nonce, &tag, cursor as u32), Instant::now() + HANDSHAKE, &mut || false)?;
                 }
             }
             Ok(())
@@ -1386,13 +1363,18 @@ fn prepare_mode_with_mtp(
     if let Err(error) = prepared {
         if !fatal(&error) {
             // A refused commit leaves the lanes open and empty. The engine then reports a failed transfer and no fence,
-            // so the decoder keeps remote prefill on.
-            let status = if transport == Transport::Usb && is_fenced(&error) { FENCED } else { REFUSED };
-            let _ = send(s, &status_frame(key, &nonce, &tag, status), Instant::now() + HANDSHAKE, &mut || false);
+            // so the decoder keeps remote prefill on. The receiver refuses a commit only after the submitter left, so
+            // nobody waits for this status and no cooldown starts.
+            let status = match &error {
+                e if transport == Transport::Usb && is_fenced(e) => FENCED,
+                e if is_transfer_failed(e) => TRANSFER_FAILED,
+                _ => REFUSED,
+            };
+            let _ = send(s, &status_frame(key, nonce, &tag, status), Instant::now() + HANDSHAKE, &mut || false);
         }
         return Err(error);
     }
-    send(s, &status_frame(key, &nonce, &tag, READY), Instant::now() + HANDSHAKE, &mut || false)
+    send(s, &status_frame(key, nonce, &tag, READY), Instant::now() + HANDSHAKE, &mut || false)
 }
 
 // A socket pair gives *both* directions a deadline, including a blocked write
@@ -1483,14 +1465,16 @@ fn next_peer(listener: &TcpListener, child: &mut Engine) -> io::Result<(TcpStrea
 }
 fn serve_request(
     stream: &mut TcpStream,
+    nonce: &[u8; 32],
     config: &Config,
     input: &mut EngineIo,
     output: &mut BufReader<EngineIo>,
 ) -> io::Result<()> {
     input.until = Instant::now() + engine_budget(config.limit);
     output.get_mut().until = input.until;
-    prepare_mode_with_mtp(
+    prepare_authenticated(
         stream,
+        nonce,
         (&config.key, config.transport),
         (config.mtp, config.mtp_rows),
         config.limit,
@@ -1531,19 +1515,11 @@ pub fn producer(args: Vec<std::ffi::OsString>) -> io::Result<()> {
     let default_window = crate::request::default_mtp_window(number("layers") == 40) as usize;
     config.mtp_rows = producer_mtp_rows(ready_ctx, &args[1..], default_window);
     eprintln!("pd_producer ready {addr}");
+    let mut gate = ControlGate::default();
     loop {
-        // accept already supplied the address. A reset in the accept queue
-        // can make getpeername fail before the first read.
         let (mut stream, peer) = next_peer(&listener, &mut child)?;
-        if peer.ip() != std::net::IpAddr::V4(config.peer) {
-            eprintln!("pd_producer rejected control peer {peer}");
-            continue;
-        }
-        if let Err(e) = stream.set_nonblocking(false) {
-            eprintln!("pd_producer control setup failed for {peer}: {e}");
-            continue;
-        }
-        if let Err(e) = serve_request(&mut stream, &config, &mut input, &mut output) {
+        let Some(nonce) = gate.admit(&listener, (&mut stream, peer), &config) else { continue };
+        if let Err(e) = serve_request(&mut stream, &nonce, &config, &mut input, &mut output) {
             eprintln!("pd_producer error: {e}");
             if fatal(&e) {
                 return Err(e);
@@ -1577,9 +1553,9 @@ mod resume_tests;
 mod tests {
     use super::*;
 
-    fn loopback_producer(peer: &str, reset: bool) {
+    fn loopback_producer(peer: &str, reset: bool, silent: usize) {
         use std::fs;
-        let root = std::env::temp_dir().join(format!("pd-loop-{}-{reset}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("pd-loop-{}-{reset}-{silent}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let key = root.join("key");
         fs::write(&key, [1; 32]).unwrap();
@@ -1661,7 +1637,10 @@ echo '{"event":"batch_end","op":"close"}'
                 result => panic!("unexpected wrong-rail reply: {result:?}"),
             }
         }
+        // Connections from the address of the consumer that send nothing wait in front of the real one.
+        let silent: Vec<_> = (0..silent).map(|_| connect_bound(addr, config.bind, HANDSHAKE).unwrap()).collect();
         let result = remote(VALID, &config, &mut || start.elapsed() > Duration::from_secs(6));
+        drop(silent);
         fs::remove_dir_all(&root).unwrap();
         result.unwrap();
         assert!(server.join().unwrap().is_err()); // fake engine exits after one transaction
@@ -1669,12 +1648,17 @@ echo '{"event":"batch_end","op":"close"}'
 
     #[test]
     fn producer_accepts_documented_loopback_source() {
-        loopback_producer("127.0.0.3,127.0.0.4", false);
+        loopback_producer("127.0.0.3,127.0.0.4", false, 0);
+    }
+
+    #[test]
+    fn producer_serves_the_consumer_behind_silent_connections() {
+        loopback_producer("127.0.0.3,127.0.0.4", false, 5);
     }
 
     #[test]
     fn producer_survives_reset_queued_before_ready() {
-        loopback_producer("127.0.0.1,127.0.0.4", true);
+        loopback_producer("127.0.0.1,127.0.0.4", true, 0);
     }
 
     #[test]
@@ -1805,10 +1789,11 @@ echo '{"event":"batch_end","op":"close"}'
         assert!(!job.payload.fields.contains_key("pd_ticket"));
     }
 
-    // The commit refusal of the receiver reaches this side as a failed transfer. It must cost only one request, also
-    // when the client left and caused it.
+    // The commit refusal of the receiver reaches this side as a failed transfer. The client that left caused it, so it
+    // costs only that request. With a client that still waits, the transfer has a fault, and the cooldown starts. No
+    // case fences the route.
     #[test]
-    fn usb4_refused_commit_keeps_remote_prefill() {
+    fn usb4_failed_transfer_keeps_remote_prefill() {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct Commands(Arc<AtomicBool>);
         impl Write for Commands {
@@ -1881,8 +1866,9 @@ echo '{"event":"batch_end","op":"close"}'
             assert!(router.control().is_none() && lock(&job.pd_lease).is_none());
             assert!(!cfg.admission.fenced.load(Ordering::Acquire), "a refusal is not a fence");
             {
-                let queue = lock(&cfg.admission.queue);
-                assert!(queue.grants.is_empty() && queue.tickets.is_empty() && queue.retry_after.is_none());
+                let mut queue = lock(&cfg.admission.queue);
+                assert!(queue.grants.is_empty() && queue.tickets.is_empty());
+                assert_eq!(queue.retry_after.take().is_some(), !client_leaves);
             }
             let next = new_job();
             let (prepared, grant) = attempt(&next, &mut || false);
@@ -2098,6 +2084,30 @@ open(sys.argv[0]+".received","w").write(str(fds))
         ] {
             let error = parse_config(text, false).err().unwrap().to_string();
             assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn pd_rails_accept_only_private_and_loopback_addresses() {
+        use std::net::Ipv4Addr;
+        let result = |rails: &[Ipv4Addr; 4]| {
+            let [first, second, third, fourth] = rails;
+            let text = format!(
+                r#"{{"role":"send","control":"{first}:7770","port":7771,"bind":"{first},{second}","peer":"{third},{fourth}","key-file":"/dev/null/missing","identity":"x"}}"#
+            );
+            parse_config(&text, true).err().unwrap().to_string()
+        };
+        let private = [[10, 9, 0, 1], [172, 16, 0, 1], [192, 168, 4, 2], [10, 9, 0, 2]].map(Ipv4Addr::from);
+        let loopback = [1, 2, 3, 4].map(|host| Ipv4Addr::new(127, 0, 0, host));
+        for rails in [private, loopback] {
+            // An accepted address set goes on to the key file, which is missing.
+            assert!(result(&rails).contains("key-file"));
+            for public in 0..4 {
+                let mut rails = rails;
+                rails[public] = Ipv4Addr::new(203, 0, 113, 7);
+                let error = result(&rails);
+                assert!(error.contains("private"), "address {public}: {error}");
+            }
         }
     }
 
@@ -2492,6 +2502,32 @@ open(sys.argv[0]+".received","w").write(str(fds))
         assert_eq!(Execution::for_rows(262144).total, Duration::from_secs(283));
     }
 
+    // A send that outlives the engine watchdog ends the producer, also when only the receiver is slow.
+    #[test]
+    fn wire_limits_end_a_stalled_send_inside_the_engine_budget() {
+        let header = include_str!("../../../../engine/serve/pd_wire.h");
+        let limit = |name: &str| {
+            let (_, value) = header.split_once(&format!("constexpr int {name} = ")).expect(name);
+            Duration::from_millis(value.split_once(';').unwrap().0.parse().unwrap())
+        };
+        assert_eq!(limit("kPayloadMs"), CHUNK_IDLE);
+        assert!(header.contains("int timeout_ms = kPayloadMs;"));
+        let send = limit("kConnectMs") + limit("kHandshakeMs") + limit("kPayloadMs");
+        for rows in [1, 23552, 262144] {
+            // The last chunk can start just before the decoder gives up, so it needs its full time too.
+            assert!(engine_budget(rows) > UPLOAD + prefill_budget(rows) + CHUNK_IDLE + send);
+        }
+    }
+
+    // The two sides of the engine protocol keep the same texts.
+    #[test]
+    fn engine_reports_the_terminal_texts_that_this_side_reads() {
+        let engine = include_str!("../../../../engine/serve/batch_session_prefill.h");
+        for text in [FENCED_MESSAGE, TRANSFER_FAILED_MESSAGE] {
+            assert!(engine.contains(&format!("FailRequest(id, \"{text}\")")), "{text}");
+        }
+    }
+
     #[test]
     fn producer_progress_reaches_the_authenticated_client_before_ready() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2580,7 +2616,8 @@ open(sys.argv[0]+".received","w").write(str(fds))
                 let client = scope.spawn(|| remote(VALID, &cfg, &mut || false));
                 let (mut stream, _) = listener.accept().unwrap();
                 let before = Instant::now();
-                serve_request(&mut stream, &cfg, &mut input, &mut output).unwrap();
+                let nonce = control_link::authenticate(&mut stream, (&cfg.key, cfg.transport), || false).unwrap();
+                serve_request(&mut stream, &nonce, &cfg, &mut input, &mut output).unwrap();
                 assert!(input.until >= before + engine_budget(cfg.limit));
                 assert_eq!(input.until, output.get_ref().until);
                 client.join().unwrap().unwrap();
@@ -2646,6 +2683,32 @@ open(sys.argv[0]+".received","w").write(str(fds))
         });
         assert!(lock(&cfg.admission.queue).retry_after.is_none());
     }
+    // The link or the receiver failed, so the next prompt would spend its prefill on the same fault.
+    #[test]
+    fn failed_transfer_starts_the_cooldown_and_a_refusal_does_not() {
+        for (error, cooldown) in [("PD transfer failed", true), ("an image file could not be opened", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let cfg = loopback_config(&listener);
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let events = format!(
+                        r#"{{"event":"opened","request_id":1}}
+{{"event":"batch_end","op":"open"}}
+{{"event":"error","request_id":1,"recoverable":true,"error":"{error}"}}
+{{"event":"batch_end","op":"prefill"}}
+"#
+                    );
+                    let result = prepare(&mut stream, &cfg.key, false, 6, &mut Vec::new(), &mut events.as_bytes());
+                    assert!(!fatal(&result.unwrap_err()));
+                });
+                assert!(!is_fenced(&remote(VALID, &cfg, &mut || false).unwrap_err()));
+                server.join().unwrap();
+            });
+            assert_eq!(lock(&cfg.admission.queue).retry_after.is_some(), cooldown, "{error}");
+        }
+    }
+
     #[test]
     fn authenticated_progress_covers_long_prefills_but_not_hung_chunks() {
         assert!(prefill_budget(262144) > Duration::from_secs(110));

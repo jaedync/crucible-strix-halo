@@ -2,12 +2,17 @@
 //!
 //! The key lives in a file that only the server user can read. The server reads it once at start, keeps only its
 //! sha256 digest and drops the text. Errors name the file or the rule, never a key or a header value.
+use super::http_fetch::same_digest as same;
 use super::ip::{ip_address, Ip};
 use crate::conn::Headers;
 use crate::error::ApiError;
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 
 pub const MAX_FILE_BYTES: usize = 1024;
 /// EXIT_BAD_KEY_FILE: EX_CONFIG, a setting is wrong. The service unit does not restart on it.
@@ -26,8 +31,24 @@ pub const PRIVATE_NETWORKS: [&str; 6] =
 
 /// os.strerror
 pub fn strerror(errno: i32) -> String {
-    // SAFETY: strerror returns a pointer to a static or thread-local NUL-terminated string.
-    unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) }.to_string_lossy().into_owned()
+    let text = io::Error::from_raw_os_error(errno).to_string();
+    text.strip_suffix(&format!(" (os error {errno})")).unwrap_or(&text).to_owned()
+}
+
+fn read_error(shown: &str, error: io::Error) -> String {
+    let reason = error.raw_os_error().map(strerror).unwrap_or_else(|| error.to_string());
+    format!("Cannot read the API key file {shown}: {reason}.")
+}
+
+struct Scrub<'a>(&'a mut Vec<u8>);
+
+impl Drop for Scrub<'_> {
+    fn drop(&mut self) {
+        for byte in self.0.iter_mut() {
+            // SAFETY: each byte is exclusively borrowed. Volatile writes survive dead-store elimination.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
 }
 
 /// KEY_PATTERN [A-Za-z0-9._~+/=-]{32,256}
@@ -62,51 +83,41 @@ pub fn read_key_at(
         }
         return Err(format!("Cannot open the API key file {shown}: {}.", strerror(errno)));
     }
-    let raw = (|| {
-        // SAFETY: a zeroed stat buffer for fstat on an open descriptor.
-        let mut info: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: fd is open; info is a valid out pointer.
-        if unsafe { libc::fstat(fd, &mut info) } != 0 {
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return Err(format!("Cannot read the API key file {shown}: {}.", strerror(errno)));
-        }
-        if info.st_mode & libc::S_IFMT != libc::S_IFREG {
-            return Err(format!("The API key file {shown} is not a regular file."));
-        }
-        if info.st_uid != uid {
-            return Err(format!(
-                "The owner of the API key file {shown} is not the user that runs the server. Make the file again as that user."
-            ));
-        }
-        if info.st_mode & 0o077 != 0 {
-            return Err(format!("The API key file {shown} can be read by other users. Run: chmod 600 {shown}"));
-        }
-        if info.st_size as usize > MAX_FILE_BYTES {
-            return Err(format!("The API key file {shown} is larger than {MAX_FILE_BYTES} bytes. {KEY_RULE}"));
-        }
-        let mut buf = vec![0u8; MAX_FILE_BYTES + 1];
-        // SAFETY: buf has MAX_FILE_BYTES + 1 bytes.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return Err(format!("Cannot read the API key file {shown}: {}.", strerror(errno)));
-        }
-        buf.truncate(n as usize);
-        Ok(buf)
-    })();
-    // SAFETY: fd is open and owned here.
-    unsafe { libc::close(fd) };
-    let raw = raw?;
-    let text = if raw.is_ascii() {
-        let s = String::from_utf8(raw.clone()).unwrap_or_default();
-        s.trim_matches(|c: char| c.is_ascii_whitespace() || ('\x1c'..='\x1f').contains(&c) || c == '\x0b').to_string()
-    } else {
-        String::new()
-    };
-    if raw.len() > MAX_FILE_BYTES || !key_ok(&text) {
+    // SAFETY: openat returned a fresh descriptor. File closes it on all return paths.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let info = file.metadata().map_err(|e| read_error(&shown, e))?;
+    if !info.is_file() {
+        return Err(format!("The API key file {shown} is not a regular file."));
+    }
+    if info.uid() != uid {
+        return Err(format!(
+            "The owner of the API key file {shown} is not the user that runs the server. Make the file again as that user."
+        ));
+    }
+    if info.mode() & 0o077 != 0 {
+        return Err(format!("The API key file {shown} can be read by other users. Run: chmod 600 {shown}"));
+    }
+    if info.len() > MAX_FILE_BYTES as u64 {
+        return Err(format!("The API key file {shown} is larger than {MAX_FILE_BYTES} bytes. {KEY_RULE}"));
+    }
+    read_key_text(file, &shown)
+}
+
+fn read_key_text(reader: impl Read, shown: &str) -> Result<String, String> {
+    // Reserve the full bound so the allocation never moves while it contains key material.
+    let mut buf = Vec::with_capacity(MAX_FILE_BYTES + 1);
+    let raw = Scrub(&mut buf);
+    reader.take(MAX_FILE_BYTES as u64 + 1).read_to_end(raw.0).map_err(|e| read_error(shown, e))?;
+    if raw.0.len() > MAX_FILE_BYTES {
+        return Err(format!("The API key file {shown} is larger than {MAX_FILE_BYTES} bytes. {KEY_RULE}"));
+    }
+    let text = std::str::from_utf8(raw.0)
+        .unwrap_or_default()
+        .trim_matches(|c: char| c.is_ascii_whitespace() || ('\x1c'..='\x1f').contains(&c) || c == '\x0b');
+    if !key_ok(text) {
         return Err(format!("The API key file {shown} does not hold a valid key. {KEY_RULE}"));
     }
-    Ok(text)
+    Ok(text.to_owned())
 }
 
 /// digest_of: sha256 of a key or a header value (UTF-8).
@@ -116,11 +127,9 @@ pub fn digest_of(text: &str) -> [u8; 32] {
 
 /// load_digest: the sha256 digest of the key in the file. The key text is not kept.
 pub fn load_digest(path: &std::path::Path, uid: u32) -> Result<[u8; 32], String> {
-    read_key(path, uid).map(|t| digest_of(&t))
-}
-
-fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let mut text = read_key(path, uid)?.into_bytes();
+    let key = Scrub(&mut text);
+    Ok(Sha256::digest(key.0.as_slice()).into())
 }
 
 fn auth_error(message: &str, status: u16) -> ApiError {
@@ -257,6 +266,56 @@ mod tests {
             let expected = matches!((a, b), (10 | 127, _) | (169, 254) | (172, 16..=31) | (192, 168));
             prop_assert_eq!(is_private_bind(Ip::V4(raw)), expected);
             prop_assert!(!is_private_bind(Ip::V6((0xffffu128 << 32) | u128::from(raw))));
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn io_hardening_key_reads_the_suffix_after_a_valid_prefix(split in 32usize..64) {
+            use std::io::Read;
+            let key = "z".repeat(64);
+            let (head, tail) = key.as_bytes().split_at(split);
+            prop_assert_eq!(read_key_text(head.chain(tail), "test").unwrap(), key);
+        }
+    }
+
+    #[test]
+    fn io_hardening_key_retries_interrupts_and_checks_late_errors() {
+        use std::io::Read;
+        struct Once(Option<i32>);
+        impl Read for Once {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.take().map_or(Ok(0), |errno| Err(std::io::Error::from_raw_os_error(errno)))
+            }
+        }
+        let head = [b'a'; 32];
+        let tail = [b'b'; 32];
+        let reader = head.as_slice().chain(Once(Some(libc::EINTR))).chain(tail.as_slice());
+        assert_eq!(read_key_text(reader, "test").unwrap(), "a".repeat(32) + &"b".repeat(32));
+        let reader = head.as_slice().chain(Once(Some(libc::EACCES)));
+        assert_eq!(read_key_text(reader, "test").unwrap_err(), "Cannot read the API key file test: Permission denied.");
+        let mut oversized = head.as_slice().chain(std::io::repeat(b' '));
+        assert!(read_key_text(&mut oversized, "test").unwrap_err().contains("larger than 1024 bytes"));
+    }
+
+    #[test]
+    fn io_hardening_key_guard_scrubs_bytes_on_drop() {
+        let mut bytes = key_value().into_bytes();
+        let len = bytes.len();
+        drop(Scrub(&mut bytes));
+        assert_eq!(bytes, vec![0; len]);
+    }
+
+    #[test]
+    fn io_hardening_digest_compares_every_position_and_errno_keeps_its_text() {
+        assert_eq!(strerror(libc::ENOENT), "No such file or directory");
+        assert_eq!(strerror(libc::EACCES), "Permission denied");
+        let expected = digest_of(&key_value());
+        assert!(same(&expected, &expected));
+        for idx in 0..expected.len() {
+            let mut different = expected;
+            different[idx] ^= 1;
+            assert!(!same(&expected, &different));
         }
     }
 

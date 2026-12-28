@@ -407,7 +407,13 @@ impl Watchdog {
                 self.notifier.enabled(),
             );
             (self.log)(&line);
-            self.notifier.send(&format!("STATUS=engine stopped: {}", fatal.text));
+            let status = sanitize_sd_notify_value(&fatal.text);
+            let payload = if status.is_empty() {
+                "STATUS=engine stopped".to_string()
+            } else {
+                format!("STATUS=engine stopped: {status}")
+            };
+            self.notifier.send(&payload);
             self.fatal_exit.store(true, Ordering::SeqCst);
             self.target.shutdown()?;
             return Ok(false);
@@ -438,6 +444,8 @@ impl Watchdog {
                 } else {
                     format!("engine answered {} s ago", py_int(silent))
                 };
+                let busy = sanitize_sd_notify_value(&busy);
+                let total = sanitize_sd_notify_value(&total);
                 self.notifier.send(&format!("STATUS=ready: {busy} of {total} sessions busy; {engine}"));
             }
         } else {
@@ -451,7 +459,7 @@ impl Watchdog {
                 } else {
                     format!("HTTP loop silent for {} s", py_int(http_silent))
                 };
-                self.notifier.send(&format!("STATUS={what}"));
+                self.notifier.send(&format!("STATUS={}", sanitize_sd_notify_value(&what)));
                 let detail = if silent > self.stall_seconds {
                     self.target.silence_detail().filter(|d| !d.is_empty())
                 } else {
@@ -488,11 +496,18 @@ impl Watchdog {
         cv.notify_all();
     }
 
-    pub fn start(self: &Arc<Self>) {
+    pub fn start(self: &Arc<Self>) -> std::io::Result<()> {
+        self.start_with(|f| std::thread::Builder::new().name("watchdog".into()).spawn(f))
+    }
+
+    fn start_with<F>(self: &Arc<Self>, spawn: F) -> std::io::Result<()>
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    {
         let me = self.clone();
-        let handle =
-            std::thread::Builder::new().name("watchdog".into()).spawn(move || me.run()).expect("a watchdog thread");
+        let handle = spawn(Box::new(move || me.run()))?;
         *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        Ok(())
     }
 
     /// stop: set the flag, then wait at most STOP_JOIN_SECONDS for the thread.
@@ -523,6 +538,36 @@ impl Watchdog {
         !*self.done.0.lock().unwrap_or_else(|e| e.into_inner())
             && self.thread.lock().map(|t| t.is_some()).unwrap_or(false)
     }
+}
+
+const MAX_SD_NOTIFY_VALUE_BYTES: usize = 512;
+
+/// Strip control bytes, fold line breaks/tabs to single spaces, and cap to MAX_SD_NOTIFY_VALUE_BYTES
+/// on a UTF-8 char boundary so untrusted text cannot inject extra sd_notify keys or hit EMSGSIZE.
+fn sanitize_sd_notify_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_SD_NOTIFY_VALUE_BYTES));
+    let mut pending_space = false;
+    for c in text.chars() {
+        if matches!(c, '\r' | '\n' | '\t') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else if c.is_control() {
+            // Drop NUL and all other C0/DEL/C1 control characters.
+        } else {
+            let need_space = pending_space && !out.ends_with(' ') && c != ' ';
+            let need_bytes = usize::from(need_space) + c.len_utf8();
+            if out.len() + need_bytes > MAX_SD_NOTIFY_VALUE_BYTES {
+                break;
+            }
+            if need_space {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// int(x) of a float, as text (truncation toward zero).
@@ -965,7 +1010,7 @@ mod tests {
         let mut o = WatchdogOptions::new(10.0, quiet());
         o.check_seconds = 0.01;
         let dog = Watchdog::new(notes.clone(), fake, o);
-        dog.start();
+        dog.start().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         dog.stop();
         assert!(notes.feeds() >= 1);
@@ -1057,5 +1102,127 @@ mod tests {
             "got: {}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn fatal_status_sanitizes_control_bytes_and_blocks_key_injection() {
+        let r = build(false, Some("S"));
+        *r.fake.fatal.lock().unwrap() = Some("engine died\nREADY=1\r\nMAINPID=1\0\x07\x1b[31m".into());
+        assert!(!r.dog.tick().unwrap());
+        let sent = r.notes.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let msg = &sent[0];
+        assert!(msg.starts_with("STATUS=engine stopped: "), "got: {msg:?}");
+        assert!(!msg.chars().any(char::is_control), "control char leaked into sd_notify payload: {msg:?}");
+        assert_eq!(msg.lines().count(), 1, "injected extra sd_notify key line: {msg:?}");
+        assert!(msg.contains("engine died READY=1 MAINPID=1"), "got: {msg:?}");
+    }
+
+    #[test]
+    fn ready_status_sanitizes_control_bytes_in_session_counts() {
+        struct DirtyCountsFake {
+            base: Fake,
+        }
+        impl WatchTarget for DirtyCountsFake {
+            fn fatal(&self) -> Result<Fatal, Fault> { self.base.fatal() }
+            fn ping_op(&self) -> Result<bool, Fault> { self.base.ping_op() }
+            fn awaiting(&self) -> Result<bool, Fault> { self.base.awaiting() }
+            fn process_state(&self) -> Result<Option<String>, Fault> { self.base.process_state() }
+            fn last_event_at(&self) -> Result<f64, Fault> { self.base.last_event_at() }
+            fn session_counts(&self) -> Result<(String, String), Fault> {
+                Ok(("1\nREADY=1".into(), "4\r\nWATCHDOG=0\0".into()))
+            }
+            fn exit_code(&self, s: f64) -> Option<i64> { self.base.exit_code(s) }
+            fn server_port(&self) -> Option<String> { self.base.server_port() }
+            fn http_alive_at(&self) -> Result<Option<f64>, Fault> { self.base.http_alive_at() }
+            fn shutdown(&self) -> Result<(), Fault> { self.base.shutdown() }
+        }
+        let clock = Arc::new(Mutex::new(1000.0));
+        let notes = Arc::new(Notes::default());
+        *notes.watchdog_seconds.lock().unwrap() = Some(30.0);
+        let target = Arc::new(DirtyCountsFake {
+            base: Fake {
+                fatal: Mutex::new(None),
+                last_event_at: Mutex::new(1000.0),
+                disk_progress_at: Mutex::new(0.0),
+                awaiting: AtomicBool::new(false),
+                ping_op: true,
+                http_alive_at: Mutex::new(1000.0),
+                shut: Mutex::new(0),
+            },
+        });
+        let c = clock.clone();
+        let dog = Watchdog::new(
+            notes.clone(),
+            target,
+            WatchdogOptions {
+                stall_seconds: 50.0,
+                clock: Arc::new(move || *c.lock().unwrap()),
+                proc_state: Arc::new(|_| Ok(Some("S".into()))),
+                check_seconds: CHECK_SECONDS,
+                log: quiet(),
+            },
+        );
+        dog.tick().unwrap();
+        let status: Vec<String> =
+            notes.sent.lock().unwrap().iter().filter(|t| t.starts_with("STATUS=")).cloned().collect();
+        assert_eq!(status.len(), 1);
+        assert!(!status[0].chars().any(char::is_control), "control char leaked: {:?}", status[0]);
+        assert_eq!(status[0].lines().count(), 1);
+    }
+
+    #[test]
+    fn fatal_status_with_only_control_bytes_sends_clean_fallback() {
+        let r = build(false, Some("S"));
+        *r.fake.fatal.lock().unwrap() = Some("\n\r\0\x1b".into());
+        assert!(!r.dog.tick().unwrap());
+        let sent = r.notes.sent.lock().unwrap();
+        assert_eq!(sent.as_slice(), ["STATUS=engine stopped"]);
+    }
+
+    #[test]
+    fn start_propagates_spawn_error_without_panicking() {
+        let r = build(false, Some("S"));
+        let err = r
+            .dog
+            .start_with(|_| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)))
+            .expect_err("spawn failure must return Err instead of panicking");
+        assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
+        assert!(!r.dog.thread_alive());
+        r.dog.stop();
+    }
+
+    #[test]
+    fn fatal_status_truncates_oversized_payload_utf8_safely() {
+        // ASCII payload exceeding the 512-byte cap.
+        let r = build(false, Some("S"));
+        *r.fake.fatal.lock().unwrap() = Some("a".repeat(2000));
+        assert!(!r.dog.tick().unwrap());
+        let sent = r.notes.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let suffix = sent[0].strip_prefix("STATUS=engine stopped: ").expect("expected status prefix");
+        assert_eq!(suffix.len(), 512);
+        assert!(suffix.bytes().all(|b| b == b'a'));
+
+        // Multi-byte UTF-8 payloads (4-byte emoji, 3-byte euro straddling cap, 2-byte exact boundary,
+        // and folded newline right before the cap).
+        let emojis = sanitize_sd_notify_value(&"🚀".repeat(200));
+        assert_eq!(emojis.len(), 512);
+        assert_eq!(emojis, "🚀".repeat(128));
+
+        let mut straddle = "a".repeat(510);
+        straddle.push('€'); // 3 bytes: 510 + 3 = 513 > 512
+        let cut = sanitize_sd_notify_value(&straddle);
+        assert_eq!(cut.len(), 510);
+        assert_eq!(cut, "a".repeat(510));
+
+        let mut exact = "a".repeat(510);
+        exact.push('é'); // 2 bytes: 510 + 2 = 512
+        assert_eq!(sanitize_sd_notify_value(&exact).len(), 512);
+
+        let mut trailing_break = "a".repeat(511);
+        trailing_break.push_str("\nb"); // 511 + ' ' + 'b' = 513 > 512; must not leave trailing space
+        let cut_break = sanitize_sd_notify_value(&trailing_break);
+        assert_eq!(cut_break, "a".repeat(511));
     }
 }

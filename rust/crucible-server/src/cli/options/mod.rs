@@ -375,6 +375,39 @@ mod tests {
         assert_eq!(parsed.int("mtp_window"), None);
     }
 
+    fn help_of(dest: &str) -> String {
+        let actions = parser("crucible", "0", 100).actions;
+        actions.into_iter().find(|a| a.dest == dest).and_then(|a| a.help).unwrap_or_else(|| panic!("{dest} has no help"))
+    }
+
+    #[test]
+    fn the_vision_max_pixels_help_gives_the_default_of_each_family() {
+        use crate::cli::family::{FamilyId, VisionTemplate};
+        use std::collections::BTreeSet;
+        let help = help_of("vision_max_pixels");
+        let named: BTreeSet<i64> = help
+            .split(|c: char| !c.is_ascii_digit() && c != '*')
+            .filter_map(|word| word.split_once('*'))
+            .map(|(w, h)| w.parse::<i64>().unwrap() * h.parse::<i64>().unwrap())
+            .collect();
+        let templates = FamilyId::ALL.map(|id| id.caps().vision_template);
+        let defaults: BTreeSet<i64> = templates
+            .into_iter()
+            .filter(|template| *template != VisionTemplate::None)
+            .map(|template| template.vision_family().max_pixels)
+            .collect();
+        assert_eq!(named, defaults, "{help}");
+    }
+
+    #[test]
+    fn the_allowed_host_help_gives_the_default_list_of_a_server_without_a_key() {
+        let help = help_of("allowed_host");
+        let (_, default) = help.split_once("Default").expect("the help names the default");
+        for name in ["localhost", "127.0.0.1", "[::1]", "--host", "--api-key-file"] {
+            assert!(default.contains(name), "{name}: {help}");
+        }
+    }
+
     #[test]
     fn kv_cache_dtype_parses_fp16_q8_and_rejects_invalid() {
         let p = parser("crucible-server", "0.44.13", 80);

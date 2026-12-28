@@ -1,7 +1,7 @@
 // One disk cap for the identity folders of one state folder: hold, scan, trim and removal between engine processes.
-// Code at 4ea1f8d: engine/runtime/state_siblings.h (SS) and the constructor and worker of engine/runtime/kv_spill_io.h (IO).
-// StateDisk uses the same hold and trim (state_disk.h:45-66,633-635). Rebuild counts local files (state_disk_index.h:69-130).
-// AdmitWriteSpace trims before MakeRoom (state_disk_io.h:291-303). The slot eviction policy is outside this model.
+// Code at f437a2a: engine/runtime/state_siblings.h (SS) and the constructor and worker of engine/runtime/kv_spill_io.h (IO).
+// StateDisk uses the same hold and trim (state_disk.h:47-70,660-662). Rebuild counts local files (state_disk_index.h:69-141).
+// AdmitWriteSpace trims before MakeRoom (state_disk_io.h:288-303). The slot eviction policy is outside this model.
 // One action is one system call that another process can see. Two calls are one action only where a comment gives the
 // reason: no other process can tell the two orders apart.
 // Each platform rule has a tag [P1] to [P12]: platform_probe.py checks it on a live Linux kernel. README.md lists the sources.

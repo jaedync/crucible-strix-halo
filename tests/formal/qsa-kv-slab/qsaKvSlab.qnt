@@ -1,7 +1,7 @@
 // Model of the Qwen4 paged KV pool: page tables, reference counts, prefix sharing, eviction, segments, recurrent
 // checkpoints, and the ring and fold rules of the recurrent state that a checkpoint saves.
 //
-// The model and line numbers refer to 1b4fcaa, including the CK1 fix in #474.
+// The model and line numbers refer to 7810208, including the CK1 fix in #474.
 //
 //   engine/runtime/qwen4_kv_pool.h             QsaUnifiedKvController: each public step of a slot, the checkpoint store
 //   engine/runtime/kv_page_pool.h              KvPagePool: leases, prefix tree, eviction, relocation
@@ -36,7 +36,7 @@ module qsaKvSlab {
   pure val FIX_GROW_PREEMPT_CHECK = true
   // F4: an FP32 engine unpacks a state with an unknown tag before the materialize kernel (fixed in #417, before d0c65b3).
   pure val FIX_GDN_BF16_RESTORE_ORDER = true
-  // A rule of the router, not a fix: at the native width the gate normalization changes nothing (engine.hip:1214). So a
+  // A rule of the router, not a fix: at the native width the gate normalization changes nothing (engine.hip:1206). So a
   // pass can cross the end of a thought whose route differs only in think_moe_alpha_norm.
   pure val NATIVE_WIDTH_IGNORES_ALPHA = true
   // F7e: ForkSlot refuses before the fork marks the prefix as proven.
@@ -1331,7 +1331,7 @@ module qsaKvSlab {
             (tokenPos - sl.retCommitted) <= sl.retPending
           { ...s1, wit: noteWit(s1.wit, "foldRefusePle", pleRefused) }
         } else {
-          // F4 (engine.hip:404-416,901-907): before #417 EnsureGdnFp32 looked at an unknown tag only on a BF16 engine.
+          // F4 (engine.hip:396-408,893-899): before #417 EnsureGdnFp32 looked at an unknown tag only on a BF16 engine.
           val unpackRuns =
             if (FIX_GDN_BF16_RESTORE_ORDER) sl.gdnBf16Flag or sl.gdnBf16Unknown
             else sl.gdnBf16Flag or (sl.engineUsesBf16 and sl.gdnBf16Unknown)
@@ -1551,7 +1551,7 @@ module qsaKvSlab {
                         hitCkpt.gstateLen != matched or hitCkpt.tokenPos != matched or
                         not(branchesAgreePrefix(hitCkpt.branch, branch, matched)) or
                         hitCkpt.tenant != poolTenant)
-          // BatchSession::Open calls Engine::Reset() (engine.hip:641-650) before RestorePagedPrefixState.
+          // BatchSession::Open calls Engine::Reset() (engine.hip:633-642) before RestorePagedPrefixState.
           val nextSide =
             if (FIX_RESET_SIDE_SCOPE) {
               if (sTailSet.side.stream == slot) EMPTY_SIDE else sTailSet.side
@@ -1931,7 +1931,7 @@ module qsaKvSlab {
     }
   }
 
-  // 4. ForkSlot (qwen4_kv_pool.h:410-458, kv_page_pool.h:423-445,450-475, engine.hip:445-471)
+  // 4. ForkSlot (qwen4_kv_pool.h:410-458, kv_page_pool.h:423-445,450-475, engine.hip:437-463)
   action forkSlot(srcSlot: int, dstSlot: int, expandFail: bool): bool = all {
     ALLOW_FORK,
     st.forksDone < 1,
@@ -2161,7 +2161,7 @@ module qsaKvSlab {
     }
   }
 
-  // 9. EngineReset (F2: engine.hip:641-650, batch_spec_forward.h:446,465-468)
+  // 9. EngineReset (F2: engine.hip:633-642, batch_spec_forward.h:446,465-468)
   action engineReset(slot: int): bool = all {
     ALLOW_ENGINE_RESET,
     st.resetsDone < 1,
@@ -2178,7 +2178,7 @@ module qsaKvSlab {
     }
   }
 
-  // 10. RestorePagedSnapshot (F4: conversation_snapshot.h:406, engine.hip:404-416,886-900,901-907)
+  // 10. RestorePagedSnapshot (F4: conversation_snapshot.h:406, engine.hip:396-408,878-892,893-899)
   action restorePagedSnapshot(slot: int, snapLen: int, snapIsBf16: bool, engineUsesBf16: bool): bool = all {
     ALLOW_PD_RESTORE,
     st.nextReqId < MAX_OPENS,

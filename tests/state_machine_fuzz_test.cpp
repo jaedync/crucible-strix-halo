@@ -319,8 +319,8 @@ class Fuzz {
         const auto nobody = [&](std::span<const int> point) {
           return queue.MayTakeFor(point, prompt, 0, InSlot(point), tier_->Disk().MinTokens());
         };
-        const auto taken = [&](std::span<const int> point, size_t, bool spilled) {
-          return spilled || tier_->Holds(point, Policy());
+        const auto taken = [&](std::span<const int> point, const ConversationPolicy& policy, size_t, bool spilled) {
+          return spilled || tier_->Holds(point, policy);
         };
         if (!cache_->MakeRoom(meta.payload, Available() + tier_->Disk().QueuedBytes(), nobody, taken, kFloor))
           return StageAdmit{0, cache_->LastRefusal() == std::string_view("protected") ? "protected" : "room"};

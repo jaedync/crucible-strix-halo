@@ -2,7 +2,7 @@
 pub const ALLOWED_HOSTS_ENV: &str = "CRUCIBLE_ALLOWED_HOSTS";
 pub const MAX_PORT: u32 = 65535;
 pub const REFUSED: &str = "The Host header is not allowed. For the service or a server that ./crucible start made, run \
-`./crucible setup --allowed-host NAME` (it restarts the server). For a server that you start by hand with python -m server, \
+`./crucible setup --allowed-host NAME` (it restarts the server). For a server that you start by hand with crucible serve, \
 add the name to CRUCIBLE_ALLOWED_HOSTS (comma-separated) or give it to --allowed-host.";
 
 pub type Allowed = Vec<(String, Option<String>)>;

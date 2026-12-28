@@ -44,6 +44,10 @@ const plans = [
 	{ name: "implicit", n: 12, witnesses: ["noPausedCompile", "noBareResume"], budgets: { MAX_CANCELS: 0, MAX_PEND: 3, MAX_BUSY: 0, MAX_FULL: 1, MAX_PAUSES: 2 } },
 	{ name: "implicitpair", n: 10, witnesses: ["noPausedOrder"], budgets: { MAX_CANCELS: 0, MAX_PEND: 2, MAX_BUSY: 0, MAX_PAUSES: 2 } },
 	{ name: "softanswer", n: 14, witnesses: ["noBareAppend", "noBareSibling"], budgets: { ...answers, MAX_PEND: 2, MAX_FULL: 1 } },
+	{ name: "implicit", n: 16, witnesses: ["noDeadResume"], budgets: { MAX_CANCELS: 0, MAX_DEAD: 2 } },
+	{ name: "implicitpair", n: 10, witnesses: ["noDeadPair"], budgets: { MAX_CANCELS: 0, MAX_PEND: 0, MAX_BUSY: 0, MAX_DEAD: 2 } },
+	{ name: "softanswer", n: 14, witnesses: ["noDeadLeader", "noDeadSibling", "noDeadAnswer"], budgets: { ...answers, MAX_PEND: 0, MAX_BUSY: 0, MAX_DEAD: 3 } },
+	{ name: "resume", n: 8, witnesses: ["noDeadTurn"], budgets: { MAX_CANCELS: 0, MAX_DEAD: 2 } },
 ].map((plan) => ({ ...plan, budgets: { MAX_TICKS: 3, ...plan.budgets } }));
 const spec = readFileSync(join(here, "schedForkPd.qnt"), "utf8");
 const { quint, syncCommit, covers } = JSON.parse(readFileSync(join(here, "fv.json"), "utf8"));
