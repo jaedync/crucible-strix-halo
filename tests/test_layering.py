@@ -223,12 +223,20 @@ class OwnershipTest(unittest.TestCase):
         self.assertEqual(stale, [], f'delete rows of removed files from {layout.MAP_PATH}')
 
 
+def _unwrap_cell(cell):
+    cell = cell.strip()
+    match = re.fullmatch(r'\[([^\]]+)\]\([^)]+\)', cell)
+    if match:
+        cell = match.group(1).strip()
+    return cell.strip('`')
+
+
 def ownership_table(text):
     """Rows of the table under '## Code ownership' in docs/ARCHITECTURE.md."""
     section = text.split('## Code ownership', 1)[1].split('\n## ', 1)[0]
     rows = []
     for line in section.splitlines():
-        cells = [c.strip().strip('`') for c in line.strip().strip('|').split('|')]
+        cells = [_unwrap_cell(c) for c in line.strip().strip('|').split('|')]
         if line.startswith('| `') and len(cells) == 5:
             rows.append(cells)
     return rows
