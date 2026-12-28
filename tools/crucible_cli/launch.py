@@ -95,7 +95,7 @@ def _state_flags(s):
 
 
 def server_command(s, python=None, is_plugin_bundle=None):
-    """Unified server launch builder for all seven model families.
+    """Unified server launch builder for all eight model families.
 
     Delegates UMA auto-fit (--streams, --ctx, --prefill, --conversation-cache-mib, --host-reserve-mib),
     auto-vision, --clamp-max-tokens (default on), and --max-body-mib (256 MiB vision / >=16 MiB text)
