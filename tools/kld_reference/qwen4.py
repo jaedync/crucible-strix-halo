@@ -8,7 +8,7 @@ The caller must pin the snapshot and upstream versions and check prefix parity.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass
 import errno
@@ -381,12 +381,39 @@ class Shards:
         self.files = weight_map
         self._headers: dict[str, tuple[int, dict[str, Any]]] = {}
         self._file_sizes: dict[str, int] = {}
+        self._handle_scopes: list[tuple[frozenset[str] | None, dict[str, Any], ExitStack]] = []
 
     def _open(self, name):
         from safetensors import safe_open
 
         path = _local(self.root, self.files[name])
         return safe_open(path, framework="pt", device="cpu")
+
+    @contextmanager
+    def cached_shards(self, filenames: frozenset[str] | None = None):
+        """Reuse open safetensors handles for selected shards only inside this block."""
+        handles: dict[str, Any] = {}
+        with ExitStack() as stack:
+            scope = (filenames, handles, stack)
+            self._handle_scopes.append(scope)
+            try:
+                yield handles
+            finally:
+                self._handle_scopes.remove(scope)
+
+    @contextmanager
+    def _handle(self, name: str):
+        filename = self.files[name]
+        for allowed, handles, stack in reversed(self._handle_scopes):
+            if allowed is None or filename in allowed:
+                source = handles.get(filename)
+                if source is None:
+                    source = stack.enter_context(self._open(name))
+                    handles[filename] = source
+                yield source
+                return
+        with self._open(name) as source:
+            yield source
 
     def _header(self, filename: str) -> tuple[int, dict[str, Any]]:
         if filename not in self._headers:
@@ -511,11 +538,11 @@ class Shards:
         return digest_obj.hexdigest()
 
     def shape(self, name):
-        with self._open(name) as source:
+        with self._handle(name) as source:
             return tuple(source.get_slice(name).get_shape())
 
     def get(self, name, selection=None):
-        with self._open(name) as source:
+        with self._handle(name) as source:
             if selection is None:
                 return source.get_tensor(name)
             return source.get_slice(name)[selection]
@@ -612,6 +639,26 @@ class Qwen4:
         for name in (_TEXT + "embed_tokens.weight", _HEAD):
             if store.shape(name) != (self.vocab_size, config.hidden_size):
                 raise ValueError("wrong Qwen4 vocabulary or embedding width")
+        self._in_execution = False
+        self._embed_cache_stack: ExitStack | None = None
+
+    def _ensure_embed_cache(self) -> None:
+        if not self._in_execution or self._embed_cache_stack is not None:
+            return
+        embed_file = self.store.files[_TEXT + "embed_tokens.weight"]
+        stack = ExitStack()
+        try:
+            stack.enter_context(self.store.cached_shards(frozenset({embed_file})))
+        except BaseException:
+            stack.close()
+            raise
+        self._embed_cache_stack = stack
+
+    def _close_embed_cache(self) -> None:
+        stack = self._embed_cache_stack
+        self._embed_cache_stack = None
+        if stack is not None:
+            stack.close()
 
     def ple_table_bytes(self, *, arm: str = "native") -> int:
         if arm not in ("native", "fp32"):
@@ -762,7 +809,7 @@ class Qwen4:
         """Run layer-outer capture with measured spool budgets and optional SHA-256 checkpoints."""
         cases = tuple(cases)
         budget = self.memory_budget(cases, arm=arm, host_limit_bytes=host_limit_bytes)
-        chosen_block = block_size if block_size is not None else min(MAX_QUERIES, budget.spool.recommended_block_size)
+        chosen_block = block_size if block_size is not None else budget.spool.recommended_block_size
         fp = self.fingerprint(arm, shard_digests=shard_digests) if checkpoint_dir is not None else None
         return stream_capture(
             self,
@@ -791,7 +838,7 @@ class Qwen4:
         """Run native, bit-identical native repeat, and promoted FP32 with cached shard digests."""
         cases = tuple(cases)
         budget = self.memory_budget(cases, arm="fp32", host_limit_bytes=host_limit_bytes)
-        chosen_block = block_size if block_size is not None else min(MAX_QUERIES, budget.spool.recommended_block_size)
+        chosen_block = block_size if block_size is not None else budget.spool.recommended_block_size
         fp_fn = None
         if checkpoint_dir is not None:
             cached = dict(shard_digests) if shard_digests is not None else self.store.shard_digests()
@@ -820,12 +867,21 @@ class Qwen4:
         self.dtype = {"native": torch.bfloat16, "fp32": torch.float32}[arm]
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        prev_in_execution = self._in_execution
+        prev_embed_stack = self._embed_cache_stack
+        self._in_execution = True
+        self._embed_cache_stack = None
         try:
             torch.use_deterministic_algorithms(True)
             with torch.inference_mode(), torch.autocast(self.device.type, enabled=False), self.device:
                 yield
         finally:
-            torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+            try:
+                self._close_embed_cache()
+            finally:
+                self._in_execution = prev_in_execution
+                self._embed_cache_stack = prev_embed_stack
+                torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
 
     def _tensor(self, name, selection=None, *, integer=None):
         tensor = self.store.get(name, selection)
@@ -904,6 +960,7 @@ class Qwen4:
             encoded = self._encode_vision_images(images)
 
         def embed(block):
+            self._ensure_embed_cache()
             ids, inverse = torch.unique(torch.tensor(block.ids), return_inverse=True)
             x = self._tensor(_TEXT + "embed_tokens.weight", ids.tolist())[inverse]
             slots = set()
@@ -962,53 +1019,59 @@ class Qwen4:
     @contextmanager
     def layer(self, index):
         torch = self.torch
+        self._close_embed_cache()
         with torch.device("meta"):
             layer = self.upstream.Qwen4MoeTextDecoderLayer(self.cfg, index)
         if (layer.ple is not None) != (index == _PLE):
             raise ValueError("incorrect upstream PLE placement")
-        if layer.ple is not None:
-            layer.ple.ple_embedding.ngram_embedding = self._lookup()
-        self._load(layer, f"{_TEXT}layers.{index}.")
-        if layer.layer_type == "indexed_attention":
-            from .qwen4_attention import BlockedAttention
-            layer.self_attn = BlockedAttention(layer.self_attn, self.upstream).eval()
-        rotary = self.upstream.Qwen4MoeTextRotaryEmbedding(config=self.cfg).eval()
-        traces = []
+        with ExitStack() as stack:
+            if layer.ple is not None:
+                ple_files = frozenset(
+                    self.store.files[name]
+                    for name in self.store.names_with_prefix(_NGRAM + "shard_")
+                )
+                stack.enter_context(self.store.cached_shards(ple_files))
+                layer.ple.ple_embedding.ngram_embedding = self._lookup()
+            self._load(layer, f"{_TEXT}layers.{index}.")
+            if layer.layer_type == "indexed_attention":
+                from .qwen4_attention import BlockedAttention
+                layer.self_attn = BlockedAttention(layer.self_attn, self.upstream).eval()
+            rotary = self.upstream.Qwen4MoeTextRotaryEmbedding(config=self.cfg).eval()
+            traces = []
 
-        def record_gate(module, args, output):
-            # Observe the real gate decision. Never infer routes from output logits.
-            _, _, selected = output
-            k = self.cfg.num_experts_per_tok
-            scores = self.route_scores(module, args, output)
-            if selected.shape[-1] != k or scores.shape != (*selected.shape[:-1], self.cfg.num_experts):
-                raise ValueError("unexpected upstream route width")
-            traces.append((selected, scores))
+            def record_gate(module, args, output):
+                # Observe the real gate decision. Never infer routes from output logits.
+                _, _, selected = output
+                k = self.cfg.num_experts_per_tok
+                scores = self.route_scores(module, args, output)
+                if selected.shape[-1] != k or scores.shape != (*selected.shape[:-1], self.cfg.num_experts):
+                    raise ValueError("unexpected upstream route width")
+                traces.append((selected, scores))
 
-        def forward(block, hidden, cache):
-            if cache is not None or block.start:
-                raise ValueError("Qwen4 requires a complete sequence without a cache")
-            axes = torch.tensor(coordinates(block.start, block.stop, block.axes), dtype=torch.long).T
-            x = torch.tensor(hidden, dtype=self.dtype)[None]
-            output = layer(hidden_states=x, position_embeddings=rotary(x, axes[:, None]), **self._inputs(block, x))
-            if len(traces) != 1:
-                raise ValueError("missing or duplicate upstream gate decision")
-            result = output[0] if isinstance(output, tuple) else output
-            if result.shape != x.shape or result.dtype != self.dtype:
-                raise ValueError("incorrect decoder output shape or precision")
-            selected, scores = traces.pop()
-            ids = selected.reshape(block.stop, self.cfg.num_experts_per_tok)[-block.scored:].tolist()
-            ranks = scores.reshape(block.stop, self.cfg.num_experts)[-block.scored:].float().cpu().numpy()
-            decisions = tuple(route(tuple(row), rank) for row, rank in zip(ids, ranks, strict=True))
-            return Step(result[0].float().cpu().numpy(), None, decisions)
+            def forward(block, hidden, cache):
+                if cache is not None or block.start:
+                    raise ValueError("Qwen4 requires a complete sequence without a cache")
+                axes = torch.tensor(coordinates(block.start, block.stop, block.axes), dtype=torch.long).T
+                x = torch.tensor(hidden, dtype=self.dtype)[None]
+                output = layer(hidden_states=x, position_embeddings=rotary(x, axes[:, None]), **self._inputs(block, x))
+                if len(traces) != 1:
+                    raise ValueError("missing or duplicate upstream gate decision")
+                result = output[0] if isinstance(output, tuple) else output
+                if result.shape != x.shape or result.dtype != self.dtype:
+                    raise ValueError("incorrect decoder output shape or precision")
+                selected, scores = traces.pop()
+                ids = selected.reshape(block.stop, self.cfg.num_experts_per_tok)[-block.scored:].tolist()
+                ranks = scores.reshape(block.stop, self.cfg.num_experts)[-block.scored:].float().cpu().numpy()
+                decisions = tuple(route(tuple(row), rank) for row, rank in zip(ids, ranks, strict=True))
+                return Step(result[0].float().cpu().numpy(), None, decisions)
 
-        hook = layer.mlp.gate.register_forward_hook(record_gate)
-        try:
+            hook = layer.mlp.gate.register_forward_hook(record_gate)
+            stack.callback(hook.remove)
             yield forward
-        finally:
-            hook.remove()
 
     def project(self, selected):
         torch = self.torch
+        self._close_embed_cache()
         with torch.device("meta"):
             mixer = self.upstream.Qwen4MoeTextGatedResidual(self.cfg, use_combine=False)
         self._load(mixer, _TEXT + "hyper_connection_mixer.")
