@@ -8,7 +8,7 @@ User guides: [docs/models/flash-next.md](../../../docs/models/flash-next.md) and
 
 - Named geometry and compile-time model config (`geometry.h`, a leaf: any module may include it; it includes nothing).
 - Weights, tensor names, and load orchestration (`model.h`), pure load decisions (`load_plan.h`), metadata checks (`weight_validation.h`), and metadata-only weight sizing (`static_layout.h`).
-- Host-gathered PLE rows (`ple_host.h`, `ple_stage.h`), opt-in MTP draft sidecars (`mtp_sidecar.h`, `draft_chain_switch.h`), and startup switch logging (`active_config.h`).
+- Host-gathered PLE rows (`ple_host.h`, `ple_stage.h`), opt-in MTP draft sidecars (`mtp_sidecar.h`), MTP draft-chain switch parsing (`draft_chain_switch.h`), and startup switch logging (`active_config.h`).
 - Vision encoder (`vision.h`, `bf16_half.h`) and image request validation with mRoPE positions (`multimodal.h`).
 - State layout (`fixed_state.h`), prefill row schedules (`prefill_launch.h`, `prefill_wide.h`), and Qwen4-27B dense validation (`qwen4_dense.h`, documented in [engine/model/qwen4/README.md](../qwen4/README.md)).
 
@@ -49,4 +49,4 @@ In [engine/switches.h](../../switches.h), `MTP_SIDECAR`, `PLE_FETCH`, and `PLE_H
 
 | Lever | Result | Evidence |
 |---|---|---|
-| Opt-in MTP draft sidecar (`MTP_SIDECAR`) | Landed (speed only, about 1.14x live decode on 3.05; drafts only) | `mtp_sidecar.h`, [training/README.md](../../../training/README.md), [CHANGELOG.md](../../../CHANGELOG.md) |
+| Opt-in MTP draft sidecar (`MTP_SIDECAR`) | Landed (drafts only; verify pass stays exact) | `mtp_sidecar.h`, [training/README.md](../../../training/README.md), [CHANGELOG.md](../../../CHANGELOG.md) |

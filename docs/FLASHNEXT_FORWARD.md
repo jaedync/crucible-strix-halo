@@ -598,7 +598,7 @@ Sum all four EXL3 component tensors (`trellis`, `suh`, `svh`, `mul1`), and inclu
 
 Minimum acceptance tests for a `gfx1151` kernel implementation:
 
-- PLE hash vectors around BOS/EOS (current EOS and history crossing one or two prior EOS tokens) verified against all 16 stored constants.
+- PLE hash vectors around BOS/EOS (current EOS and history crossing one or two prior EOS tokens). Compare all 16 head row IDs computed with the 35 stored constants.
 - HC read/write on four unequal streams, centered gamma near zero, and grouped norm versus full-width MTP norm.
 - GDN heads 0, 1, 2, 3, and 47, first four causal-conv tokens, fp32 recurrence against scalar math, and every accepted multi-row prefix.
 - QSA positions 2047..2055 and block boundaries, zero/tied scores, incomplete tails, a low-score newest **completed** block, and rollback that un-completes a pooled block.
