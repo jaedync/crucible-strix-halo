@@ -194,14 +194,16 @@ fn vision(c: &Glm5NextConfig, ctx: u128) -> (u128, u128) {
     let out = v.out_hidden_size as u128;
     // Each accepted image occupies one token per complete merge tile, including rectangles.
     let tile_pixels = (v.patch_size as u128 * v.spatial_merge_size as u128).pow(2);
-    let merged = width * (v.spatial_merge_size as u128).pow(2);
-    let io = (3 * width).max(inter).max(merged).max(out).max(v.projection_intermediate_size as u128);
-    let down = ctx.min(MAX_IMAGE_PIXELS / tile_pixels);
-    let patches = down * (v.spatial_merge_size as u128).pow(2);
-    let pixels = down * tile_pixels * v.temporal_patch_size as u128 * v.in_channels as u128;
-    let mlp = (patches * inter).max(down * v.projection_intermediate_size as u128);
-    let merger = down * (merged + merged.max(out) + 3 * out);
-    (io, (pixels + 10 * patches * width + 3 * mlp + merger) * 4)
+    let patches_per_tile = (v.spatial_merge_size as u128).pow(2);
+    let projection = v.projection_intermediate_size as u128;
+    let io = (3 * width).max(inter).max(width * patches_per_tile).max(out).max(projection);
+    // Glm5NextVisionScratch keeps one residual and reuses three independently aligned panels.
+    let merged = ctx.min(MAX_IMAGE_PIXELS / tile_pixels);
+    let patches = merged * patches_per_tile;
+    let pixels = merged * tile_pixels * v.temporal_patch_size as u128 * v.in_channels as u128;
+    let hidden = patches * width;
+    let panel = pixels.max(3 * hidden).max(patches * inter).max(merged * out).max(merged * projection);
+    (io, align(hidden * 4) + 3 * align(panel * 4))
 }
 
 fn moe(c: &Glm5NextConfig, rows: u128, inter: u128) -> u128 {
@@ -415,6 +417,16 @@ mod tests {
     }
 
     #[test]
+    fn vision_rounds_each_allocation_to_256_bytes() {
+        let mut cfg = Glm5NextConfig::flash_53(true);
+        let v = cfg.vision.as_mut().unwrap();
+        v.num_heads = 1;
+        v.hidden_size = 1028;
+        v.intermediate_size = 4097;
+        assert_eq!(vision(&cfg, 1).1, 16_640 + 3 * 65_792);
+    }
+
+    #[test]
     fn different_rank_and_vision_cost_use_the_selected_grid() {
         let mut cfg = Glm5NextConfig::flash_53(false);
         let run = GlmRun { prefill: 0, mtp: false, exact: false, vision: true, head_screen: true };
@@ -422,10 +434,10 @@ mod tests {
         cfg.max_kda_rank = 256;
         assert_eq!(scratch(&cfg, 262_144, 4, run) - base, 2 * 2048 * 128 * 4);
         let vision_cfg = Glm5NextConfig::flash_53(true);
-        assert_eq!(
-            scratch(&vision_cfg, 262_144, 4, run) - base,
-            5349 * 4 * (6 * 28 * 28 + 10 * 4 * 1024 + 3 * 4 * 4096 + 5 * 4096)
-        );
+        assert_eq!(scratch(&vision_cfg, 262_144, 4, run) - base, 1_139_294_208);
+        for ctx in [0, 1, 64, 5349, 5350] {
+            assert_eq!(vision(&vision_cfg, ctx).1, ctx.min(5349) * 13 * 4096 * 4);
+        }
         assert_eq!(scratch(&vision_cfg, 262_144, 4, GlmRun { vision: false, ..run }), base);
         assert_eq!(scratch(&vision_cfg, 64, 2, run), scratch(&vision_cfg, 64, 2, GlmRun { prefill: 64, ..run }));
     }

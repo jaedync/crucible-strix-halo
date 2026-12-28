@@ -4,7 +4,7 @@ from statistics import median
 
 from tools.qualification.meter import Meter
 from tools.qualification.perf import record
-from tools.qualification.runtime import GUARD, TEXT_ONLY
+from tools.qualification.runtime import GUARD, NO_THINKING_CLOSE_IDS
 from tools.qualification.wire import CHAT, bounded, require
 
 QUESTION = "Reply with the word OK only."
@@ -32,7 +32,7 @@ def guard(run, switch):
 
 
 def guard_check(run):
-    if run.family in TEXT_ONLY:
+    if run.family in NO_THINKING_CLOSE_IDS:
         run.note(GUARD, "Switch control only: the tokenizer supplies no thinking close IDs.")
     for switch in ("off", "on"):
         with run.test("thinking guard " + switch, GUARD):

@@ -120,9 +120,14 @@ def packed(client, batch, spec):
         return {"error": str(exc)}
 
 
+def inkling_plain(run, width, spec, *, exact):
+    # Only non-exact DFlash can verify an unphased Inkling wave at these widths.
+    return run.family == "inkling2" and width >= 4 and spec > 0 and (exact or not run.pack.get("drafter"))
+
+
 def decode(run, width, spec, reference):
     rows, sensors, rates, seconds, proofs = [], [], [], [], []
-    fallback = run.family == "inkling2" and width >= 4 and spec > 0
+    fallback = inkling_plain(run, width, spec, exact=not run.separate_exact)
     serial = run.family == "muse_glimmer" and not run.separate_exact and width > 1 and spec > 0
     for i in range(run.args.runs):
         with Meter(run.pid) as meter:
@@ -145,7 +150,7 @@ def decode(run, width, spec, reference):
     run.row["samples"][label]["proofs"] = proofs
     if fallback:
         for key in run.selected(EXACT, PERF):
-            run.note(key, f"Inkling uses plain decode for unphased exact requests at C={width}. The rate includes tail drafts.")
+            run.note(key, f"Inkling uses plain decode for this wave at C={width}. The rate includes tail drafts.")
     elif spec:
         proposals, accepted, rounds = map(sum, zip(*(drafts(r, spec) for r in rows)))
         run.metrics[label + ".acceptance"] = accepted / proposals
@@ -206,7 +211,8 @@ def exact_matrix(run):
             with run.test(f"exact C={width} spec={spec}", *(keys if width == 1 else [EXACT])):
                 batch = wave(run, width, spec, 0)
                 serial = run.family == "muse_glimmer" and width > 1 and spec > 0
-                proof = packed(run.client, batch, 0 if serial else spec)
+                fallback = inkling_plain(run, width, spec, exact=True)
+                proof = packed(run.client, batch, 0 if serial or fallback else spec)
                 if serial and "error" not in proof:
                     proof = {"serial_slots": width}
                 run.row["samples"][f"exact.c{width}.spec{spec}"] = dict(
@@ -214,7 +220,8 @@ def exact_matrix(run):
                     ids_match=all(r["ids"] == reference["ids"] for r in batch))
                 for row in batch:
                     parity(row, reference)
-                    drafts(row, spec)
+                    if not fallback:
+                        drafts(row, spec)
                 require("error" not in proof, proof.get("error"))
 
 

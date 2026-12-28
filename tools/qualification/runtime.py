@@ -12,7 +12,9 @@ from pathlib import Path
 from tools.qualification.wire import Client, WIRE_ERRORS, require, wait_for
 from tools.release_perf_canary import MODELS, sanitize_text
 
-TEXT_ONLY = {"inkling2", "muse_glimmer"}
+TEXT_ONLY = {"inkling2"}
+NO_DISK_STATE = {"inkling2", "muse_glimmer"}
+NO_THINKING_CLOSE_IDS = {"inkling2", "muse_glimmer"}
 ARCH = {"qwen4": "qwen4_moe", "flashnext": "qwen4_exp", "glm5next": "glm5_next",
         "deepseekv41": "deepseek_v41", "inkling2": "inkling2_loop"}
 CACHE = "cache_restart"
@@ -87,12 +89,11 @@ class Run:
         self.model = MODELS[family]
         self.row["config"]["sidecars"] = sidecars(pack)
         self.spec = spec_limit(family, pack.get("drafter"))
-        # Exact GEMV on long prompts can exhaust the lease before any parity wave runs.
-        slow_prefill = family in ("deepseekv41", "muse_glimmer", "hy4flash")
-        self.separate_exact = bool(pack.get("trunk")) or (slow_prefill and args.mode != "full")
+        # Measure the default kernels outside full mode. The Nano trunk cannot run in exact mode.
+        self.separate_exact = args.mode != "full" or bool(pack.get("trunk"))
         self.deep = 65536 if args.mode == "full" else 16384
         self.ctx = self.deep + 2048
-        self.disk = family not in TEXT_ONLY and CACHE in args.batteries
+        self.disk = family not in NO_DISK_STATE and CACHE in args.batteries
         self.state = folder / "state"
         self.state.mkdir(mode=0o700)
         self.metrics = row["metrics"]

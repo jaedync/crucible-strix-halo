@@ -24,8 +24,10 @@ Use a complete checkpoint from the [install guide](../README.md#install-and-serv
 crucible serve "$CKPT" --ctx 32768
 ```
 
-Without `--ctx`, the default context depends on the model family: `1,048,576` tokens on NemoChonk, `32,768` tokens on Hy4, and `262,144` tokens on all other families.
-The `262,144`-token non-YaRN native RoPE ceiling applies to Flash-Next and Hy4; the other six families support `1,048,576` native positions without YaRN.
+Without `--ctx`, NemoChonk and Hy4.1-flash default to `1,048,576` tokens.
+The older Hy4-flash defaults to `32,768` tokens. All other families default to `262,144` tokens.
+Without YaRN, Flash-Next and the older Hy4-flash support `262,144` native RoPE positions.
+All other families support `1,048,576` native positions.
 Qwen4 and Flash-Next share prefixes in the paged KV pool. The separate host cache defaults to 0 MiB.
 With `--serial`, fixed short slots or `CRUCIBLE_LOOP_ADAPTER`, the default is 2048 MiB instead.
 Use `--conversation-cache-mib N` to set the budget explicitly.
@@ -631,9 +633,19 @@ On NemoChonk (Mistral 5 Nano) and under zero-config `crucible serve`, omitting `
 `--serial` selects the serial worker. Do not use `--serial` with `--streams`. The serial worker has a FIFO queue with a limit of 64 waiting requests.
 The batch worker refuses `draft_head` `full`, `draft_adapt` 1 and `draft_q` 0 with HTTP 400. Only `--serial` accepts them.
 A full queue returns HTTP 503.
-A streamed request gets its HTTP 200 headers when the server accepts it, before the prefill starts.
-A request that waits for a tool-tail extension (`--extend-tool-tails`, at most 120 seconds) gets them after that wait.
-After the headers, the server sends the SSE comment `: keepalive` every 10 seconds without a body write.
+
+For most streams, the server sends HTTP 200 headers when it accepts the request, before prefill.
+With `--extend-tool-tails`, the server first waits up to 120 seconds for a tool-tail extension.
+If `response_format`, a strict tool or a forced tool call requires a grammar, the server sends headers with the first event.
+The server sends no keepalive before that event.
+
+A non-streaming HTTP 200 reply has the header `X-Crucible-Queue-Wait-Ms`.
+It gives the time in the queue as a whole number of milliseconds.
+With `n` above 1, it gives the longest wait of all choices.
+Streamed replies and error replies do not have this header.
+The server omits it when it has no valid time.
+
+After the stream headers, the server sends the SSE comment `: keepalive` every 10 seconds without a body write.
 This includes prefill and the time that the parser waits for complete tool arguments.
 SSE clients ignore comments, and the comments keep body timers (for example undici's 300 s timer) from firing.
 An error after the headers ends the stream with an error chunk and `data: [DONE]`.
@@ -845,7 +857,7 @@ MTP and lookup can run at all thinking widths. A change of route or sampling set
 
 ## Image input
 
-For Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano, the server checks the vision tower at startup.
+The server checks the vision tower at startup for Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, Mistral 5 Nano and Hy4.1-flash.
 It enables image input by default if the tower can run and fits in UMA memory.
 
 Muse-Glimmer starts in text mode by default. Use `--vision --streams 1` or more streams for still images.
@@ -856,7 +868,7 @@ It uses Lanczos to resize the RGB8 image on a 28-pixel grid.
 Each grid cell uses one patch token. The limits are 4,096 patch tokens per image and 16,384 per prompt.
 The full prompt and output must fit the session context.
 
-Text-only checkpoints such as Inkling-2-Mini and Hy4-flash start silently in text-only mode.
+Inkling-2-Mini and the older Hy4-flash accept text only. Hy4.1-flash also accepts images.
 If UMA memory cannot fit the vision tower during automatic startup, the server logs one line and degrades to text-only mode.
 Use `--no-vision` to disable image input and reclaim RAM.
 Use `--vision` to require image input and fail at startup if the checkpoint lacks a runnable vision tower or cannot fit in memory.
@@ -886,8 +898,10 @@ Send each image as an OpenAI `image_url` part with a base64 `data:` URL:
   A 1280x800 screenshot uses 1,000 tokens.
 - The server returns HTTP 400 for invalid base64, a decode error, or more than four times the pixel limit before resize.
   Qwen4 and Flash-Next also reject an aspect ratio above 200:1.
-- The conversation cache keys each image by a SHA-256 of its resized pixels.
-  Two different images never share a cache entry. A cached image is not encoded again.
+- The conversation cache uses a SHA-256 digest of each resized image.
+  The engine skips image encoding when it reuses a prefix that includes the image.
+  Muse-Glimmer requires the same images in the same order at the same token offsets.
+  If you add a screenshot, Muse-Glimmer computes the full prefix again, including the earlier images.
 - Text-only requests give the same tokens with vision on or off (`--no-vision`).
 - Video parts are not supported.
 
@@ -966,8 +980,11 @@ no tool is strict. This call syntax needs no setting:
 - The model selects the arguments. The schema of a tool that is not strict has no effect here, and cannot fail the request.
 - A `"` without an escape ends a JSON string. If the model writes one inside code, the call stays valid JSON, but the
   string can end too early.
-- The request runs without the syntax if it has `ignore_eos`, or if the engine cannot open the grammar (a full compile
-  queue, a compile limit, or a compile of more than 1 second). A fault of this grammar thus never fails the request.
+- The server skips this grammar with `ignore_eos` or if the engine cannot open it.
+  Causes include a full compile queue, a compile limit or a compile time above 1 second.
+- If this automatic grammar permits no next token, the batch worker reopens the request once without the grammar.
+  It keeps the tokens already generated and continues the reply.
+  This retry does not apply to a grammar that the client requested.
 - The first request with a new set of tools waits until the grammar is compiled, and a free slot stays reserved for it.
   After a compile of more than 1 second, new requests do not wait until a grammar opens again. The engine keeps the last
   64 grammars.

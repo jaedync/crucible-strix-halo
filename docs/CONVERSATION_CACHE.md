@@ -28,10 +28,10 @@ Memory pressure can still cause immediate eviction. Check `stats.pressure_shrink
 
 ## What the server writes to `--state-dir`
 
-**Unified paged KV pool.** In paged mode, NemoChonk, Qwen4, Flash-Next, GLM-5.3 and DeepSeek-V4.1 write to
+**Unified paged KV pool.** In paged mode, NemoChonk, Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1 and Hy4.1-flash write to
 `kv_pages_v1/<identity>/` under `--state-dir`. Each `.kvp` file holds 64 tokens (411,904 payload bytes for NemoChonk).
 A `.gdp` file holds a checkpoint: GDP for NemoChonk, KDA for GLM-5.3, GDN for Qwen4 and Flash-Next,
-or the DeepSeek-V4.1 state.
+or the state for DeepSeek-V4.1 or Hy4.1-flash.
 
 On prefix reuse, the pool writes proven cold pages without eviction. It can also write pages on eviction.
 At a clean stop, the server finishes queued writes and tries to save more cold pages in small batches.
@@ -127,7 +127,10 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
 ## Where the state folder can be
 
 `serve` uses memory only unless you specify `--state-dir`.
-`./crucible setup` defaults `--state-dir` to `~/.cache/crucible/states` on a confirmed local SSD for all five paged-KV families (`nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`), and keeps static-slot families (`inkling2`, `muse-glimmer`) in memory unless you pass `--state-dir`.
+When `./crucible setup` detects a local SSD, it sets `--state-dir` to `~/.cache/crucible/states` by default for six paged KV families:
+`nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek` and `hy4flash`.
+Use `--no-state-dir` to keep the cache in memory.
+The static-slot families (`inkling2` and `muse-glimmer`) use memory only.
 `./crucible doctor` measures disk speed whenever `--state-dir` is enabled or a DeepSeek-V4.1 NVMe Engram model is selected.
 The state folder can be on any disk, also outside your home folder (for example a second, faster SSD).
 Set it with `./crucible setup --state-dir DIR`, or start the server with `--state-dir DIR`.
