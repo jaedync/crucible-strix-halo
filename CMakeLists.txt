@@ -203,6 +203,11 @@ target_link_libraries(inkling2_prefix_cache_test PRIVATE crucible_host Threads::
 target_compile_options(inkling2_prefix_cache_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_prefix_cache_test COMMAND inkling2_prefix_cache_test)
 
+add_executable(inkling2_prefix_cache_idle_test tests/inkling2/test_inkling2_prefix_cache_idle.cc)
+target_link_libraries(inkling2_prefix_cache_idle_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_prefix_cache_idle_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_prefix_cache_idle_test COMMAND inkling2_prefix_cache_idle_test)
+
 add_executable(inkling2_graph_cache_test tests/inkling2/test_inkling2_graph_cache.cc)
 target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_compile_options(inkling2_graph_cache_test PRIVATE -O2 -UNDEBUG)

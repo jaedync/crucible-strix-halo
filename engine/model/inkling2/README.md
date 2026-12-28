@@ -10,7 +10,7 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `tensors.h`: canonical tensor naming, strict-FP32 table, `+1` attention-residual query offset, `w13` de-interleave, cross-pass query merge, and NVFP4/MXFP8 expert dequantization.
 - `pack_reader.h`: fail-closed validation of `kExl3Mul1`, `kUpstreamBlockFp`, and `kDenseBf16` checkpoints plus `F16`/`BF16`/`F32` host loading.
 - `state.h`: `48`-application KV cache, `48 x 4` short-convolution ring buffers, and memory sizing helpers.
-- `prefix_cache.h`: LRU cache of whole turns, keyed by tenant, tokens and expert route, and the packed host snapshot. See [conversation cache](#conversation-cache).
+- `prefix_cache.h`: cache of whole turns, keyed by tenant, tokens and expert route, and the packed host snapshot. See [conversation cache](#conversation-cache).
 - `gpu_prefix_snapshot.h`: packed device snapshot of the target KV, the short-convolution rings, and the MTP or DFlash 2 context. It copies only and has no kernels.
 - `cpu_forward.h`: exact host `FP32`/`BF16` reference forward pass matching upstream `transformers` `Inkling2LoopForCausalLM`.
 - `arena_plan.h`: pure-host 3-arena byte planner (Arena 0 per-layer MoE, Arena 1 attention + unembed, Arena 2 embed + small FP32) and EXL3 tile repack helper.
@@ -54,7 +54,14 @@ Only the last pass produces logits. The reported prefill time adds the pass time
 - **Key.** The tenant, the token IDs and the expert route of each row. Stock and ablated requests have different tenants.
 - **Drafts.** The snapshot includes the MTP or DFlash 2 context when the request has one. A snapshot without it leaves the
   draft context empty, and the next pass warms it from the new tokens.
-- **Size.** About 165 MiB for each snapshot plus 32 KiB for each token (BF16 target KV). The oldest snapshot goes first.
+- **Size.** About 165 MiB for each snapshot plus 32 KiB for each token (BF16 target KV).
+- **Eviction.** A full cache first drops a snapshot that its client went past: a longer prompt continues all its rows, or the
+  next prompt came without its reply. Then it drops a reply whose prompt has its own snapshot, because a miss computes only
+  the reply again. The ends of other conversations, and a start that two conversations share, leave last. In each group, the
+  least recently used snapshot goes first. A prompt that continues a stored reply shows that the client sends replies back.
+  Its next reply then replaces the snapshot of its prompt, so such a conversation needs one snapshot, and any other needs two.
+  Two requests with the same text can be two conversations or a retry. When only one of them goes on, the snapshot of that text
+  leaves after the replies and before the ends of other conversations.
 
 ## Target head screening
 
