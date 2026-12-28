@@ -94,6 +94,9 @@ def test_snapshot_uses_top_level_image_token(snapshot):
     path.write_text(json.dumps(config))
     adapter = qwen4.Qwen4.from_snapshot(store.root)
     assert adapter.image_token_id == 29
+    assert qwen4.Qwen4.from_snapshot(store.root, image_token_id=29).image_token_id == 29
+    with pytest.raises(ValueError, match='image token'):
+        qwen4.Qwen4.from_snapshot(store.root, image_token_id=28)
 
 
 def test_local_snapshot_precision_pair_and_spill(snapshot, tmp_path):

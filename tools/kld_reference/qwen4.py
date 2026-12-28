@@ -115,6 +115,8 @@ class Qwen4:
         if config.get("model_type") != "qwen4_moe":
             raise ValueError("not a Qwen4 MoE snapshot")
         model = Qwen4MoeConfig(**config)
+        if options.pop("image_token_id", model.image_token_id) != model.image_token_id:
+            raise ValueError("image token differs from the snapshot")
         return cls(model.text_config, store, image_token_id=model.image_token_id, **options)
 
     def __init__(self, config, store: Shards, *, upstream=None, device="cpu",
