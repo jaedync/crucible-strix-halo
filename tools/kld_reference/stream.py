@@ -265,7 +265,9 @@ def _selected(source, cases, rows, width):
 
 def _capture_checkpointed(model, cases, keys, *, arm, block_size, checkpoint_dir,
                           model_fingerprint=None, on_progress=None) -> Capture:
-    if model_fingerprint is None and callable(getattr(model, "fingerprint", None)):
+    if callable(model_fingerprint):
+        model_fingerprint = model_fingerprint(arm)
+    elif model_fingerprint is None and callable(getattr(model, "fingerprint", None)):
         model_fingerprint = model.fingerprint(arm)
     identity, identity_sha = run_identity(
         arm=arm,
@@ -360,7 +362,7 @@ def _capture_checkpointed(model, cases, keys, *, arm, block_size, checkpoint_dir
 
 def capture(model: Adapter, cases, *, arm="native", block_size=MAX_QUERIES,
             max_block_size=MAX_QUERIES, memory_bytes=RESIDENT_BYTES, scratch: Path | None = None,
-            checkpoint_dir: Path | None = None, model_fingerprint: str | None = None,
+            checkpoint_dir: Path | None = None, model_fingerprint: str | Callable[[str], str] | None = None,
             on_progress: Callable[[dict], None] | None = None) -> Capture:
     """Load each logical visit once for the whole queue, never once per prefix."""
     cases = tuple(cases)

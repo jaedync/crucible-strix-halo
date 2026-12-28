@@ -93,6 +93,29 @@ def _read_safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
     return 8 + header_len, header
 
 
+def _json_safe(value: Any) -> Any:
+    if value is None or type(value) in (bool, int, str):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    return str(value)
+
+
+def _config_payload(cfg: Any) -> dict[str, Any] | None:
+    if cfg is None:
+        return None
+    raw = cfg.to_dict() if callable(getattr(cfg, "to_dict", None)) else dict(vars(cfg))
+    return _json_safe(raw)
+
+
+def _is_ple_shard(name: str) -> bool:
+    return name.startswith(_NGRAM + "shard_")
+
+
 @dataclass(frozen=True)
 class MemoryBudget:
     """Measured snapshot, layer, vision, indexer, head, and residual spool budgets."""
@@ -102,6 +125,8 @@ class MemoryBudget:
     total_snapshot_bytes: int
     peak_layer_bytes: int
     peak_layer_index: int
+    ple_table_bytes: int
+    ple_working_bytes: int
     vision_tower_bytes: int
     head_tile_bytes: int
     index_block_bytes: int
@@ -114,6 +139,8 @@ class MemoryBudget:
             total_snapshot_bytes=self.total_snapshot_bytes,
             peak_layer_bytes=self.peak_layer_bytes,
             peak_layer_index=self.peak_layer_index,
+            ple_table_bytes=self.ple_table_bytes,
+            ple_working_bytes=self.ple_working_bytes,
             vision_tower_bytes=self.vision_tower_bytes,
             head_tile_bytes=self.head_tile_bytes,
             index_block_bytes=self.index_block_bytes,
@@ -121,31 +148,43 @@ class MemoryBudget:
         )
 
 
+def _finite_number(value: Any, name: str, *, positive: bool = False) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"invalid vision processor {name}")
+    if positive and value <= 0:
+        raise ValueError(f"non-positive vision processor {name}")
+    return float(value)
+
+
 def vision_processor_config(root: Path, vision_config=None) -> dict[str, Any]:
     """Validate optional preprocessor_config.json against pinned Qwen4 vision rules."""
     cfg = dict(
         rescale_factor=_DEFAULT_RESCALE,
-        image_mean=_DEFAULT_MEAN,
-        image_std=_DEFAULT_STD,
+        image_mean=list(_DEFAULT_MEAN),
+        image_std=list(_DEFAULT_STD),
         patch_size=getattr(vision_config, "patch_size", 16),
         spatial_merge_size=getattr(vision_config, "spatial_merge_size", 2),
         temporal_patch_size=getattr(vision_config, "temporal_patch_size", 2),
         source_sha256=None,
     )
     path = root / "preprocessor_config.json"
-    if not path.exists():
+    if not os.path.lexists(path):
         return cfg
+    if path.is_symlink():
+        raise ValueError("vision processor config must not be a symlink")
     raw_path = _local(root, "preprocessor_config.json")
     data = _metadata(root, "preprocessor_config.json")
     if data.get("do_rescale", True) is not True or data.get("do_normalize", True) is not True:
         raise ValueError("unsupported vision processor rescale or normalize flag")
-    rescale = float(data.get("rescale_factor", _DEFAULT_RESCALE))
-    mean = tuple(float(v) for v in data.get("image_mean", _DEFAULT_MEAN))
-    std = tuple(float(v) for v in data.get("image_std", _DEFAULT_STD))
-    if len(mean) != 3 or len(std) != 3 or any(v <= 0 or not math.isfinite(v) for v in std):
+    rescale = _finite_number(data.get("rescale_factor", _DEFAULT_RESCALE), "rescale_factor", positive=True)
+    raw_mean = data.get("image_mean", list(_DEFAULT_MEAN))
+    raw_std = data.get("image_std", list(_DEFAULT_STD))
+    if not isinstance(raw_mean, (list, tuple)) or not isinstance(raw_std, (list, tuple)):
         raise ValueError("invalid vision processor normalization parameters")
-    if not math.isfinite(rescale) or rescale <= 0:
-        raise ValueError("invalid vision processor rescale factor")
+    if len(raw_mean) != 3 or len(raw_std) != 3:
+        raise ValueError("invalid vision processor normalization parameters")
+    mean = [_finite_number(v, "image_mean") for v in raw_mean]
+    std = [_finite_number(v, "image_std", positive=True) for v in raw_std]
     for field, alias in (("patch_size", "patch_size"), ("spatial_merge_size", "merge_size"),
                          ("temporal_patch_size", "temporal_patch_size")):
         if alias in data:
@@ -363,14 +402,15 @@ class Qwen4:
         return cls(model.text_config, store, image_token_id=model.image_token_id, **options)
 
     def __init__(self, config, store: Shards, *, upstream=None, device="cpu",
-                 head_tile=4096, image_encoder=None, image_token_id=None,
-                 vision_config=None, processor_config=None, route_scores=route_scores):
+                 head_tile=4096, image_encoder=None, image_encoder_fingerprint: str | None = None,
+                 image_token_id=None, vision_config=None, processor_config=None, route_scores=route_scores):
         import torch
         if upstream is None:
             from transformers.models.qwen4_moe import modeling_qwen4_moe as upstream
         self.torch, self.upstream, self.store = torch, upstream, store
         self.device = torch.device(device)
         self.image_encoder = image_encoder
+        self.image_encoder_fingerprint = image_encoder_fingerprint
         self.vision_cfg = copy(vision_config) if vision_config is not None else None
         if self.vision_cfg is not None:
             self.vision_cfg._attn_implementation = "eager"
@@ -402,13 +442,45 @@ class Qwen4:
             if store.shape(name) != (self.vocab_size, config.hidden_size):
                 raise ValueError("wrong Qwen4 vocabulary or embedding width")
 
-    def layer_bytes(self, index: int, *, arm: str = "native") -> int:
+    def ple_table_bytes(self, *, arm: str = "native") -> int:
+        if arm not in ("native", "fp32"):
+            raise ValueError("invalid precision arm")
+        float_bytes = 2 if arm == "native" else 4
+        return sum(
+            self.store.tensor_bytes(name, float_bytes=float_bytes)
+            for name in self.store.names_with_prefix(_NGRAM + "shard_")
+        )
+
+    def ple_working_bytes(self, cases, *, arm: str = "native") -> int:
+        """Bound resident unique-row PLE lookup memory for one sequence."""
+        if arm not in ("native", "fp32"):
+            raise ValueError("invalid precision arm")
+        shard_names = self.store.names_with_prefix(_NGRAM + "shard_")
+        if not shard_names:
+            return 0
+        total_rows = 0
+        width = 0
+        for name in shard_names:
+            _, shape, _ = self.store.tensor_meta(name)
+            total_rows += shape[0]
+            width = shape[1]
+        max_seq = max(len(c.ids) - 1 for c in cases)
+        heads = max(1, int(getattr(self.cfg, "heads_per_ngram", 8)))
+        unique_rows = min(total_rows, max_seq * heads)
+        float_bytes = 2 if arm == "native" else 4
+        return unique_rows * width * float_bytes
+
+    def layer_bytes(self, index: int, *, arm: str = "native", include_ple_shards: bool = False) -> int:
+        """Resident weight bytes for decoder layer `index` (excludes on-disk PLE shards by default)."""
         if arm not in ("native", "fp32"):
             raise ValueError("invalid precision arm")
         float_bytes = 2 if arm == "native" else 4
         prefix = f"{_TEXT}layers.{index}."
-        return sum(self.store.tensor_bytes(name, float_bytes=float_bytes)
-                   for name in self.store.names_with_prefix(prefix))
+        return sum(
+            self.store.tensor_bytes(name, float_bytes=float_bytes)
+            for name in self.store.names_with_prefix(prefix)
+            if include_ple_shards or not _is_ple_shard(name)
+        )
 
     def vision_bytes(self, *, arm: str = "native") -> int:
         if arm not in ("native", "fp32"):
@@ -426,14 +498,19 @@ class Qwen4:
         resident_limit_bytes: int | None = None,
         max_block_size: int = 1024,
     ) -> MemoryBudget:
-        """Report exact measured layer, vision, indexer, head, and residual spool budgets."""
+        """Report exact measured layer, PLE working-set, vision, indexer, head, and spool budgets."""
         if arm not in ("native", "fp32"):
             raise ValueError("invalid precision arm")
         cases = tuple(cases)
         if not cases:
             raise ValueError("empty case queue")
         total_snapshot = sum(self.store.tensor_bytes(name) for name in self.store.files)
-        layer_sizes = [(self.layer_bytes(idx, arm=arm), idx) for idx in self.visits]
+        ple_table = self.ple_table_bytes(arm=arm)
+        ple_working = self.ple_working_bytes(cases, arm=arm)
+        layer_sizes = [
+            (self.layer_bytes(idx, arm=arm) + (ple_working if idx == _PLE else 0), idx)
+            for idx in self.visits
+        ]
         peak_layer_bytes, peak_layer_index = max(layer_sizes, key=lambda pair: (pair[0], -pair[1]))
         vis_bytes = self.vision_bytes(arm=arm) if self.vision_cfg is not None else 0
         head_rows = min(self.vocab_size, self.head_tile)
@@ -458,19 +535,31 @@ class Qwen4:
             total_snapshot_bytes=total_snapshot,
             peak_layer_bytes=peak_layer_bytes,
             peak_layer_index=peak_layer_index,
+            ple_table_bytes=ple_table,
+            ple_working_bytes=ple_working,
             vision_tower_bytes=vis_bytes,
             head_tile_bytes=head_bytes,
             index_block_bytes=index_block,
             spool=spool,
         )
 
-    def fingerprint(self, arm: str, *, shard_digests: dict[str, str] | None = None) -> str:
-        """Bind resumable checkpoints to exact weights, precision arm, device, and config."""
+    def fingerprint(
+        self,
+        arm: str,
+        *,
+        shard_digests: dict[str, str] | None = None,
+        image_encoder_fingerprint: str | None = None,
+    ) -> str:
+        """Bind resumable checkpoints to weights, full text/vision/processor configs, arm, and device."""
         if arm not in ("native", "fp32"):
             raise ValueError("invalid precision arm")
+        enc_fp = image_encoder_fingerprint or self.image_encoder_fingerprint
+        if self.image_encoder is not None:
+            if not isinstance(enc_fp, str) or not enc_fp:
+                raise ValueError("custom image_encoder requires an explicit image_encoder_fingerprint")
         shards = dict(shard_digests) if shard_digests is not None else self.store.shard_digests()
         payload = dict(
-            schema=1,
+            schema=2,
             arm=arm,
             device=self.device.type,
             head_tile=self.head_tile,
@@ -478,7 +567,10 @@ class Qwen4:
             width=self.width,
             vocab_size=self.vocab_size,
             visits=list(self.visits),
-            has_vision=self.vision_cfg is not None,
+            text_config=_config_payload(self.cfg),
+            vision_config=_config_payload(self.vision_cfg),
+            processor_config=_json_safe(self.processor_cfg),
+            image_encoder_fingerprint=enc_fp,
             weight_map=self.store.files,
             shards=shards,
         )
@@ -500,6 +592,7 @@ class Qwen4:
         cases = tuple(cases)
         budget = self.memory_budget(cases, arm=arm, host_limit_bytes=host_limit_bytes)
         chosen_block = block_size if block_size is not None else min(MAX_QUERIES, budget.spool.recommended_block_size)
+        fp = self.fingerprint(arm, shard_digests=shard_digests) if checkpoint_dir is not None else None
         return stream_capture(
             self,
             cases,
@@ -509,7 +602,7 @@ class Qwen4:
             memory_bytes=max(1, budget.spool.resident_limit_bytes),
             scratch=scratch,
             checkpoint_dir=checkpoint_dir,
-            model_fingerprint=self.fingerprint(arm, shard_digests=shard_digests),
+            model_fingerprint=fp,
             on_progress=on_progress,
         )
 
@@ -521,12 +614,17 @@ class Qwen4:
         host_limit_bytes: int = DEFAULT_HOST_LIMIT_BYTES,
         block_size: int | None = None,
         scratch: Path | None = None,
+        shard_digests: dict[str, str] | None = None,
         on_progress=None,
     ):
-        """Run native, bit-identical native repeat, and promoted FP32 with optional resume."""
+        """Run native, bit-identical native repeat, and promoted FP32 with cached shard digests."""
         cases = tuple(cases)
         budget = self.memory_budget(cases, arm="fp32", host_limit_bytes=host_limit_bytes)
         chosen_block = block_size if block_size is not None else min(MAX_QUERIES, budget.spool.recommended_block_size)
+        fp_fn = None
+        if checkpoint_dir is not None:
+            cached = dict(shard_digests) if shard_digests is not None else self.store.shard_digests()
+            fp_fn = lambda target_arm: self.fingerprint(target_arm, shard_digests=cached)
         return stream_pair(
             self,
             cases,
@@ -535,6 +633,7 @@ class Qwen4:
             memory_bytes=max(1, budget.spool.resident_limit_bytes),
             scratch=scratch,
             checkpoint_dir=checkpoint_dir,
+            model_fingerprint=fp_fn,
             on_progress=on_progress,
         )
 

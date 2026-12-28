@@ -719,6 +719,16 @@ def test_freeze_verified_ed25519_compact_replay_and_d3_fail_closed(tmp_path, mon
     verified = kld_replay.verify(bundle_obj, "compact_audit")
     assert verified["passed"] is True and verified["anchors"] == 96 and verified["rows"] == 1024
 
+    # Verified Ed25519 bundle stages cleanly with derived calibration_status="verified" and release_eligible=True.
+    staged_ok = freeze_real.stage_hf_release(
+        bundle_dir, lock_path, tmp_path / "stage_verified",
+        dataset_id="sample-user/crucible-reference",
+        regime_summary=packaged["regime_summary"],
+    )
+    assert staged_ok["calibration_status"] == "verified"
+    assert staged_ok["calibration_sha256"] == excl_receipt["calibration_sha256"]
+    assert staged_ok["release_eligible"] is True and staged_ok["dry_run"] is True
+
     # Verify UNVERIFIED_CALIBRATION fails closed under kld_replay.verify (owner D3).
     unverified_dir = tmp_path / "unverified_bundle"
     unverified_excl = freeze_real.build_exclusion_metadata(
@@ -1050,3 +1060,309 @@ def test_torch_qwen4_q10_real_upstream_fault_controls(tmp_path, monkeypatch):
     assert len(digests) == 5 and sha(ref_bytes) not in digests
     for name, expected in expected_reasons.items():
         assert receipt["failures"][name]["observed"] == expected
+
+
+# ---- R1 Review Regression Tests (H1-H4, M1-M5, L1-L4) -----------------------
+
+def test_r1_h2_build_positions_rejects_mismatched_keys_and_noise():
+    cases, raw_ids, pair, *_ = _mini_release_inputs(260)
+    # Wrong case_id in pair.native.keys must fail closed.
+    bad_keys = (replace(pair.native.keys[0], case_id="WRONG_CASE"), *pair.native.keys[1:])
+    bad_pair = replace(
+        pair,
+        native=replace(pair.native, keys=bad_keys),
+        fp32=replace(pair.fp32, keys=bad_keys),
+    )
+    with pytest.raises(ValueError, match="key|alignment|mismatch"):
+        freeze_real.build_positions_and_rows(cases, raw_ids, bad_pair, "qwen4")
+
+    # Reversed logits with stale noise metrics must fail closed.
+    reversed_logits = pair.native.logits[::-1].copy()
+    stale_noise_pair = replace(pair, native=replace(pair.native, logits=reversed_logits))
+    with pytest.raises(ValueError, match="noise|mismatch"):
+        freeze_real.build_positions_and_rows(cases, raw_ids, stale_noise_pair, "qwen4")
+
+
+def test_r1_h3_stage_hf_release_verifies_bundle_and_derives_calibration(tmp_path, monkeypatch):
+    vocab = 260
+    monkeypatch.setitem(kld_manifest.VOCAB, "qwen4", vocab)
+    monkeypatch.setitem(kld_manifest.TEXT_RANKS, "qwen4", range(2))
+    cases, raw_ids, pair, beh_records, beh_bytes = _mini_release_inputs(vocab)
+    source = dict(
+        upstream="Qwen/Qwen4-35B-A3B", upstream_commit="1" * 40, code_commit="4" * 40,
+        weights={"model.safetensors": "7" * 64}, licenses=["Apache-2.0"],
+        config_sha256="8" * 64, tokenizer_sha256="8" * 64, template_sha256="8" * 64,
+        processor_sha256="8" * 64, environment_sha256="8" * 64, vocabulary_sha256="8" * 64,
+    )
+    cid = sha(b"".join(bytes.fromhex(sha(x)) for x in (
+        b"".join(canonical(c) + b"\n" for c in cases), raw_ids
+    )))
+    unv_excl = freeze_real.build_exclusion_metadata(
+        cases, raw_ids, corpus_id=cid, tokenizer_sha256="8" * 64, pack_sha256="2" * 64
+    )
+
+    def stub_faults(*, corpus_id, producer_sha256, reference_sha256, reference_path=None):
+        reasons = dict(scale="scale changed the logit distribution", expert="selected expert changed",
+                       position="position ID changed", image_span="image span missing",
+                       byte="reference SHA-256 mismatch")
+        return dict(
+            schema=1, implementation="upstream", family="qwen4", corpus_id=corpus_id,
+            source_sha256=sha(canonical(source)), producer_sha256=producer_sha256,
+            reference_sha256=reference_sha256,
+            failures={k: dict(observed=v, mutant_sha256=sha(k.encode())) for k, v in reasons.items()},
+            signature="0" * 128,
+        )
+
+    bundle_dir = tmp_path / "bundle"
+    pkg = freeze_real.package_bundle(
+        bundle_dir, family="qwen4", vocab=vocab, source=source, case_records=cases,
+        ids_bytes=raw_ids, behavior_records=beh_records, behavior_bytes=beh_bytes,
+        pair=pair, build_sha256="9" * 64, pack_sha256="2" * 64, tower="3" * 64,
+        kv_profile="pool-bf16.kv-fp16", exclusion_receipt=unv_excl, faults_builder=stub_faults,
+    )
+    lock_path = tmp_path / "reference.lock.json"
+    entry = freeze_real.build_lock_entry(
+        dataset_id="sample-user/crucible-reference", hf_commit="4" * 40,
+        manifest=pkg["manifest"], manifest_bytes=pkg["manifest_bytes"],
+        calibration_sha256="6" * 64, exclusion_key_hex="5" * 64, producer_key_hex="7" * 64,
+    )
+    freeze_real.write_lock(lock_path, [entry], bundle_root=bundle_dir)
+
+    # Caller cannot spoof calibration_status="verified" on an UNVERIFIED_CALIBRATION bundle.
+    with pytest.raises(ValueError, match="calibration"):
+        freeze_real.stage_hf_release(
+            bundle_dir, lock_path, tmp_path / "stage_spoof",
+            dataset_id="sample-user/crucible-reference", manifest=pkg["manifest"],
+            manifest_sha256=pkg["manifest_sha256"], calibration_status="verified",
+            calibration_sha256="6" * 64, regime_summary=pkg["regime_summary"],
+        )
+
+    # XOR-corrupting compact/anchors.f32 must fail closed during stage_hf_release.
+    anchors = bundle_dir / "compact/anchors.f32"
+    raw = bytearray(anchors.read_bytes())
+    raw[0] ^= 0xFF
+    anchors.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="digest"):
+        freeze_real.stage_hf_release(
+            bundle_dir, lock_path, tmp_path / "stage_corrupt",
+            dataset_id="sample-user/crucible-reference", manifest=pkg["manifest"],
+            manifest_sha256=pkg["manifest_sha256"], calibration_status=freeze_real.UNVERIFIED,
+            calibration_sha256=None, regime_summary=pkg["regime_summary"],
+        )
+
+
+def test_r1_m1_initial_embed_crash_recovery_without_bricking_resume(tmp_path, monkeypatch):
+    case = freeze.control_case()
+    baseline = stream.capture(freeze.TinyModel(), [case], block_size=2)
+    ckpt = tmp_path / "embed_crash"
+
+    orig_atomic = checkpoint._atomic_write_bytes
+
+    def crash_on_state(root, name, data):
+        if name == "state.json":
+            raise KeyboardInterrupt("simulated kill before state.json commit")
+        return orig_atomic(root, name, data)
+
+    monkeypatch.setattr(checkpoint, "_atomic_write_bytes", crash_on_state)
+    with pytest.raises(KeyboardInterrupt, match="state.json"):
+        stream.capture(freeze.TinyModel(), [case], block_size=2, checkpoint_dir=ckpt)
+    assert not (ckpt / "state.json").exists()
+
+    # Recovery must succeed cleanly and produce bit-identical logits.
+    monkeypatch.setattr(checkpoint, "_atomic_write_bytes", orig_atomic)
+    recovered = stream.capture(freeze.TinyModel(), [case], block_size=2, checkpoint_dir=ckpt)
+    np.testing.assert_array_equal(recovered.logits.view(np.uint32), baseline.logits.view(np.uint32))
+
+
+def test_r1_m3_git_blob_sha1_verification_and_complete_part_no_416(tmp_path):
+    rev = "a" * 40
+    cfg_bytes = b'{"model_type":"qwen4_moe"}\n'
+    git_oid = hashlib.sha1(f"blob {len(cfg_bytes)}\0".encode() + cfg_bytes).hexdigest()
+    tree = [dict(type="file", path="config.json", size=len(cfg_bytes), oid=git_oid)]
+    dest = tmp_path / "weights"
+
+    plan = freeze_real.plan_weight_fetch(
+        tree, dest, repo="Qwen/Qwen4-35B-A3B", revision=rev, min_free_bytes=1024
+    )
+    assert plan.items[0].git_blob_sha1 == git_oid
+
+    # Corrupt non-LFS download must fail Git blob SHA-1 verification.
+    def bad_curl(cmd):
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(b"X" * len(cfg_bytes))
+
+    with pytest.raises(ValueError, match="SHA-1|blob"):
+        freeze_real.fetch_source_weights(plan, dry_run=False, runner=bad_curl, free_bytes_fn=lambda _: 10**9)
+    assert not (dest / "config.json").exists()
+
+    # Pre-existing complete .part file must be verified & renamed WITHOUT invoking curl (no HTTP 416).
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "config.json.part").write_bytes(cfg_bytes)
+    calls = []
+    res = freeze_real.fetch_source_weights(
+        plan, dry_run=False, runner=lambda cmd: calls.append(cmd), free_bytes_fn=lambda _: 10**9
+    )
+    assert not calls and res["downloaded"] == 1 and (dest / "config.json").read_bytes() == cfg_bytes
+
+
+def test_r1_m4_m5_l1_builtin_chat_parity_and_in_memory_loader(tmp_path):
+    tok = SyntheticQwen4Tokenizer()
+    chat = qwen4_encoder._BuiltinQwen4ChatEncoder(tok)
+
+    # M4(1): Outer whitespace strip on historical assistant content.
+    segs = chat.encode([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "  hello world  \n"},
+        {"role": "user", "content": "next"},
+    ])
+    asst_content = [s.text for s in segs if s.tag == "asst/content"]
+    assert asst_content == ["hello world"]
+
+    # M4(2) & M4(5): preserve_thinking=False strips reasoning only before last user turn;
+    # supports `reasoning` alias and list-of-parts reasoning_content.
+    segs2 = chat.encode(
+        [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "reasoning": "old thought", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "reasoning_content": [{"type": "text", "text": " kept thought "}], "content": "a2"},
+        ],
+        preserve_thinking=False,
+    )
+    think_texts = [s.text for s in segs2 if s.tag == "asst/think" and not s.allow_special]
+    assert think_texts == ["kept thought"]
+
+    # M4(3): role="developer" maps to system.
+    dev_segs = chat.encode([{"role": "developer", "content": "be concise"}, {"role": "user", "content": "go"}])
+    assert any(s.tag == "sys/content" and s.text == "be concise" for s in dev_segs)
+
+    # M4(4): Conflicting enable_thinking and reasoning_effort must fail closed.
+    with pytest.raises(ValueError, match="conflict"):
+        chat.encode([{"role": "user", "content": "hi"}], enable_thinking=False, reasoning_effort="high")
+
+    # M5: load_pinned_encoding_module compiles hashed bytes directly with no __pycache__ mutation.
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    mod_file = snap / "encoding_qwen4.py"
+    mod_file.write_text("class Qwen4ChatEncoder:\n    pass\n")
+    loaded = qwen4_encoder.load_pinned_encoding_module(mod_file, file_sha(mod_file))
+    assert hasattr(loaded, "Qwen4ChatEncoder")
+    assert not (snap / "__pycache__").exists()
+
+    # M5 error path cleans up sys.modules.
+    bad_file = snap / "bad_enc.py"
+    bad_file.write_text("raise RuntimeError('boom')\n")
+    bad_sha = file_sha(bad_file)
+    with pytest.raises(RuntimeError, match="boom"):
+        qwen4_encoder.load_pinned_encoding_module(bad_file, bad_sha)
+    assert f"_pinned_encoding_qwen4_{bad_sha[:16]}" not in __import__("sys").modules
+
+    # L1: Reasoning continuation must not duplicate "The result is ...".
+    enc = qwen4_encoder.Qwen4Encoder(tok)
+    rcase = next(
+        c for c in corpus.generate("qwen4", pilot=True, repo=None)
+        if c["category"] == "math_and_reasoning_cot" and c["fixture"]["branch"] == "continue"
+    )
+    _, raw_labels, trans = enc._encode_reasoning_case(rcase, [])
+    thought = f"Checking the correction gives {rcase['fixture']['worked']}."
+    expected_tail = tok.tokenize_segment(rcase["continuation"][len(thought):], allow_special=False)
+    assert raw_labels[trans:] == expected_tail
+
+
+def test_r1_l4_pyproject_declares_tiktoken():
+    import tomllib
+
+    path = Path(__file__).resolve().parents[1] / "tools/reference/pyproject.toml"
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    deps = data["project"]["optional-dependencies"]["producer"]
+    assert any(dep.startswith("tiktoken") for dep in deps)
+
+
+def test_r1_torch_h1_h4_m2_l2_l3_regressions(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    snap, *_ = _multimodal_torch_snapshot(tmp_path, monkeypatch)
+    adapter = qwen4.Qwen4.from_snapshot(snap, device="cpu")
+    case = stream.Case("r1", tuple(i % 28 for i in range(20)), 12)
+
+    # H1: Changing rope_theta or rms_norm_eps must change fingerprint and fail resume!
+    fp_base = adapter.fingerprint("native")
+    h1_ckpt = tmp_path / "h1_ckpt"
+    orig_layer = adapter.layer
+
+    @contextmanager
+    def stop_l2(index):
+        if index == 2:
+            def boom(*args):
+                raise KeyboardInterrupt("stop before layer 2")
+            yield boom
+            return
+        with orig_layer(index) as fwd:
+            yield fwd
+
+    monkeypatch.setattr(adapter, "layer", stop_l2)
+    with pytest.raises(KeyboardInterrupt):
+        adapter.capture([case], arm="native", checkpoint_dir=h1_ckpt)
+    monkeypatch.setattr(adapter, "layer", orig_layer)
+
+    cfg_path = snap / "config.json"
+    cfg_data = json.loads(cfg_path.read_text())
+    cfg_data["text_config"]["rms_norm_eps"] = 1e-4
+    cfg_data["text_config"]["rope_parameters"]["rope_theta"] = 50000.0
+    cfg_path.write_text(json.dumps(cfg_data))
+    adapter_changed = qwen4.Qwen4.from_snapshot(snap, device="cpu")
+    assert adapter_changed.fingerprint("native") != fp_base
+    with pytest.raises(ValueError, match="identity"):
+        adapter_changed.capture([case], arm="native", checkpoint_dir=h1_ckpt)
+
+    # H1: Unpinned custom image_encoder must be rejected when fingerprinting for checkpoints.
+    adapter_custom = qwen4.Qwen4.from_snapshot(
+        snap, device="cpu", image_encoder=lambda span, dtype: None
+    )
+    with pytest.raises(ValueError, match="image_encoder_fingerprint"):
+        adapter_custom.fingerprint("native")
+
+    # H4: layer_bytes(1) must exclude on-disk PLE shards and report ple_table_bytes separately.
+    ple_bytes = adapter.ple_table_bytes(arm="native")
+    assert ple_bytes > 0
+    assert adapter.layer_bytes(1, arm="native") < adapter.layer_bytes(1, arm="native", include_ple_shards=True)
+    budget = adapter.memory_budget([case], arm="native")
+    assert budget.ple_table_bytes == ple_bytes
+    assert budget.ple_working_bytes > 0
+
+    # L3: Dangling symlink and bool values in preprocessor_config.json must fail closed.
+    proc_path = snap / "preprocessor_config.json"
+    proc_path.write_text(json.dumps(dict(rescale_factor=True, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])))
+    with pytest.raises(ValueError, match="rescale"):
+        qwen4.vision_processor_config(snap, adapter.vision_cfg)
+    proc_path.unlink()
+    proc_path.symlink_to(tmp_path / "does_not_exist.json")
+    with pytest.raises(ValueError):
+        qwen4.vision_processor_config(snap, adapter.vision_cfg)
+    proc_path.unlink()
+
+    # L3: precision_pair caches shard_digests across arms (called once, not three times).
+    hash_calls = []
+    orig_digests = adapter.store.shard_digests
+
+    def count_digests():
+        hash_calls.append(1)
+        return orig_digests()
+
+    monkeypatch.setattr(adapter.store, "shard_digests", count_digests)
+    adapter.precision_pair([case], checkpoint_dir=tmp_path / "pair_cached")
+    assert len(hash_calls) == 1
+
+    # M2 + L2: run_upstream_fault_controls accepts Path reference_path and block_size > 32.
+    ref_file = tmp_path / "reference.kld"
+    ref_file.write_bytes(b"KLDGT001-streamed-reference-payload")
+    rng = np.random.default_rng(11)
+    rgb = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8).tobytes()
+    vis_ids = (1, 2) + (29,) * 16 + (3, 4, 5) + (6, 7, 8, 9, 10, 11, 12, 13)
+    vis_axes = qwen4.mrope_axes(vis_ids[:-1], [(2, 18)], [(4, 4)], image_token_id=29)
+    vis_case = stream.Case("v", vis_ids, 21, images=(stream.Span(2, 18, rgb),), axes=vis_axes)
+    receipt = freeze_real.run_upstream_fault_controls(
+        adapter, case, ref_file, family="qwen4",
+        source=dict(upstream="Qwen/Qwen4-35B-A3B", upstream_commit="1" * 40),
+        corpus_id="a" * 64, producer_sha256="b" * 64, reference_sha256=file_sha(ref_file),
+        image_sentinel_case=vis_case, block_size=64,
+    )
+    assert len(receipt["failures"]) == 5

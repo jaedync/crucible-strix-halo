@@ -24,7 +24,9 @@ DEFAULT_HOST_LIMIT_BYTES = 48 * 1024**3  # Blueprint process MemoryMax=48G
 DEFAULT_RESIDENT_BYTES = 256 * 1024**2
 _STATE_FILE = "state.json"
 _LOGITS_FILE = "logits.f32"
+_INIT_JOURNAL = ".init_commit.tmp"
 _ROUTES_LIMIT = 64 * 1024**2
+_LOGITS_CHUNK_ROWS = 16
 
 
 @dataclass(frozen=True)
@@ -312,6 +314,18 @@ class LayerCheckpoint:
             if item.name.startswith(".") and item.name.endswith(".tmp") and not item.is_symlink() and item.is_file():
                 item.unlink()
 
+    def _cleanup_incomplete_init(self) -> None:
+        journal = _safe_child(self.root, _INIT_JOURNAL)
+        if not journal.exists():
+            return
+        allowed = {"slot_0.f32", "routes_0.json"}
+        for item in list(self.root.iterdir()):
+            if item.name.startswith(".") and item.name.endswith(".tmp") and not item.is_symlink() and item.is_file():
+                item.unlink()
+            elif item.name in allowed and not item.is_symlink() and item.is_file():
+                item.unlink()
+        _fsync_dir(self.root)
+
     def _verify_file(self, name: str, expected_sha: str, expected_size: int | None = None) -> Path:
         path = _safe_child(self.root, name)
         require(path.is_file(), f"missing checkpoint file {name}")
@@ -324,12 +338,14 @@ class LayerCheckpoint:
 
     def load(self, route_cls) -> dict[str, Any] | None:
         """Load and verify an existing checkpoint, or return None for a fresh directory."""
-        self._cleanup_temps()
         state_path = _safe_child(self.root, _STATE_FILE)
         if not state_path.exists():
+            self._cleanup_incomplete_init()
+            self._cleanup_temps()
             leftovers = [p.name for p in self.root.iterdir()]
             require(not leftovers, "unindexed files in checkpoint directory without state.json")
             return None
+        self._cleanup_temps()
         require(state_path.is_file(), "invalid checkpoint state file")
         raw = bounded(state_path)
         state = parse(raw, strict=True)
@@ -382,10 +398,12 @@ class LayerCheckpoint:
         if stage == "done":
             require(done == self.total_visits, "completed checkpoint missing visits")
             logits_path = self._verify_file(state["logits_file"], state["logits_sha256"], self.logits_bytes)
-            logits = np.frombuffer(logits_path.read_bytes(), dtype="<f4").reshape(
+            logits = np.fromfile(logits_path, dtype="<f4").reshape(
                 self.row_count, self.identity["vocab_size"]
-            ).copy()
-            require(bool(np.isfinite(logits).all()), "nonfinite logits in checkpoint")
+            )
+            for start in range(0, len(logits), _LOGITS_CHUNK_ROWS):
+                require(bool(np.isfinite(logits[start : start + _LOGITS_CHUNK_ROWS]).all()),
+                        "nonfinite logits in checkpoint")
             return dict(stage="done", completed_visits=done, slot=slot, routes=routes, logits=logits)
 
         hidden_path = self._verify_file(state["hidden_file"], state["hidden_sha256"], self.payload_bytes)
@@ -415,6 +433,10 @@ class LayerCheckpoint:
         routes,
     ) -> Path:
         require(written_bytes == self.payload_bytes, "checkpoint hidden payload byte count differs")
+        initial_commit = completed_visits == 0 and not _safe_child(self.root, _STATE_FILE).exists()
+        journal = _safe_child(self.root, _INIT_JOURNAL)
+        if initial_commit:
+            _atomic_write_bytes(self.root, _INIT_JOURNAL, b"1")
         os.replace(temp_path, target_path)
         _fsync_dir(self.root)
         routes_name = f"routes_{slot}.json"
@@ -434,6 +456,9 @@ class LayerCheckpoint:
             logits_sha256=None,
         )
         _atomic_write_bytes(self.root, _STATE_FILE, canonical(state))
+        if initial_commit and journal.exists() and not journal.is_symlink():
+            journal.unlink()
+            _fsync_dir(self.root)
         # Remove the previous slot only after state.json durably references the new slot.
         old_slot = 1 - slot
         for stale in (f"slot_{old_slot}.f32", f"routes_{old_slot}.json"):
@@ -443,9 +468,20 @@ class LayerCheckpoint:
         return target_path
 
     def commit_done(self, *, slot: int, routes, logits: np.ndarray) -> None:
-        raw = np.ascontiguousarray(logits, dtype="<f4").tobytes()
-        require(len(raw) == self.logits_bytes, "checkpoint logits byte count differs")
-        logits_sha = _atomic_write_bytes(self.root, _LOGITS_FILE, raw)
+        target = _safe_child(self.root, _LOGITS_FILE)
+        temp = _safe_child(self.root, f".{_LOGITS_FILE}.tmp")
+        writer = HashingWriter(temp)
+        try:
+            for start in range(0, len(logits), _LOGITS_CHUNK_ROWS):
+                chunk = np.ascontiguousarray(logits[start : start + _LOGITS_CHUNK_ROWS], dtype="<f4")
+                writer.write(chunk)
+            logits_sha = writer.finish()
+        except BaseException:
+            writer.abort()
+            raise
+        require(writer.written == self.logits_bytes, "checkpoint logits byte count differs")
+        os.replace(temp, target)
+        _fsync_dir(self.root)
         routes_name = f"routes_{slot}.json"
         routes_sha = _atomic_write_bytes(self.root, routes_name, serialize_routes(routes))
         state = dict(

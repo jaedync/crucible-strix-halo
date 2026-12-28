@@ -9,13 +9,14 @@ any TokenizerProtocol implementation for isolated CPU tests.
 from __future__ import annotations
 
 import base64
+import copy
 from dataclasses import dataclass
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import struct
 import sys
+import types
 from typing import Any, Protocol, runtime_checkable
 
 from .corpus import Encoded, LABELS
@@ -55,13 +56,80 @@ class _Segment:
 class _BuiltinQwen4ChatEncoder:
     """Offline fallback mirroring pinned encoding_qwen4.py when no external module is loaded."""
 
+    SUPPORTED_ROLES = ("system", "user", "assistant", "tool")
+    SUPPORTED_REASONING_EFFORTS = ("xhigh", "high", "low", "off")
     REASONING = {
         level: f"Reasoning effort is set to {level}."
-        for level in ("xhigh", "high", "low", "off")
+        for level in SUPPORTED_REASONING_EFFORTS
+    }
+    THINKING_MAPPING = {
+        (None, None): "high",
+        (None, "off"): "off",
+        (None, "low"): "low",
+        (None, "high"): "high",
+        (None, "xhigh"): "xhigh",
+        (False, None): "off",
+        (False, "off"): "off",
+        (False, "low"): None,
+        (False, "high"): None,
+        (False, "xhigh"): None,
+        (True, None): "high",
+        (True, "off"): None,
+        (True, "low"): "low",
+        (True, "high"): "high",
+        (True, "xhigh"): "xhigh",
     }
 
     def __init__(self, tokenizer: TokenizerProtocol):
         self.tok = tokenizer
+
+    @classmethod
+    def _normalize_thinking(cls, enable_thinking: bool | None, reasoning_effort: str | None) -> str:
+        if enable_thinking is not None and type(enable_thinking) is not bool:
+            raise ValueError(f"unsupported enable_thinking value: {enable_thinking!r}")
+        if reasoning_effort is not None and reasoning_effort not in cls.SUPPORTED_REASONING_EFFORTS:
+            raise ValueError(f"unsupported reasoning_effort value: {reasoning_effort!r}")
+        effective = cls.THINKING_MAPPING.get((enable_thinking, reasoning_effort))
+        if effective is None:
+            raise ValueError(f"conflict thinking settings: {enable_thinking=} {reasoning_effort=}")
+        return effective
+
+    @staticmethod
+    def _reasoning_to_text(reasoning: Any) -> str:
+        if reasoning is None:
+            return ""
+        if isinstance(reasoning, str):
+            return reasoning
+        if isinstance(reasoning, list):
+            parts: list[str] = []
+            for part in reasoning:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict) and part.get("type") in (None, "text"):
+                    parts.append(str(part.get("text", "")))
+                else:
+                    parts.append(json.dumps(part, ensure_ascii=False))
+            return "".join(parts)
+        return json.dumps(reasoning, ensure_ascii=False)
+
+    @staticmethod
+    def _strip_outer_whitespace(content_block: list[_Segment]) -> None:
+        for segment in content_block:
+            if not segment.text:
+                continue
+            if segment.allow_special:
+                break
+            segment.text = segment.text.lstrip()
+            if segment.text:
+                break
+        for segment in reversed(content_block):
+            if not segment.text:
+                continue
+            if segment.allow_special:
+                break
+            segment.text = segment.text.rstrip()
+            if segment.text:
+                break
 
     @staticmethod
     def _reorder_tool_results(messages: list[dict]) -> list[dict]:
@@ -101,6 +169,28 @@ class _BuiltinQwen4ChatEncoder:
                 out.extend(item[2] for item in run)
         return out
 
+    def _normalize_messages(self, messages: list[dict], *, preserve_thinking: bool | None) -> list[dict]:
+        if preserve_thinking is not None and type(preserve_thinking) is not bool:
+            raise ValueError(f"unsupported preserve_thinking value: {preserve_thinking!r}")
+        keep = True if preserve_thinking is None else preserve_thinking
+        msgs = copy.deepcopy(messages)
+        for msg in msgs:
+            if msg.get("role") == "developer":
+                msg["role"] = "system"
+            if msg.get("role") not in self.SUPPORTED_ROLES:
+                raise ValueError(f"unsupported Qwen4 role: {msg.get('role')!r}")
+            if "reasoning_content" not in msg and "reasoning" in msg:
+                msg["reasoning_content"] = msg.pop("reasoning")
+        if not keep:
+            last_user = next(
+                (i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "user"),
+                -1,
+            )
+            for i, msg in enumerate(msgs):
+                if i < last_user and msg.get("role") == "assistant":
+                    msg["reasoning_content"] = []
+        return self._reorder_tool_results(msgs)
+
     def encode(
         self,
         messages: list[dict],
@@ -111,10 +201,8 @@ class _BuiltinQwen4ChatEncoder:
         reasoning_effort: str | None = None,
         preserve_thinking: bool | None = True,
     ) -> list[_Segment]:
-        effort = reasoning_effort
-        if effort is None:
-            effort = "off" if enable_thinking is False else "high"
-        msgs = self._reorder_tool_results([dict(m) for m in messages])
+        effort = self._normalize_thinking(enable_thinking, reasoning_effort)
+        msgs = self._normalize_messages(messages, preserve_thinking=preserve_thinking)
         if effort in self.REASONING:
             msgs.insert(0, {"role": "system", "content": self.REASONING[effort]})
         tools_norm = self._normalize_tools(tools)
@@ -148,12 +236,15 @@ class _BuiltinQwen4ChatEncoder:
                 segs.append(_Segment(f"\n{IM_END}\n", True, False, "tool/role"))
             elif role == "assistant":
                 segs.append(_Segment(f"{IM_START}assistant\n", True, False, "asst/role"))
+                content_block: list[_Segment] = []
+                self._render_content(content_block, msg.get("content"), "asst/content")
+                self._strip_outer_whitespace(content_block)
+                reasoning_text = self._reasoning_to_text(msg.get("reasoning_content")).strip()
                 segs.append(_Segment(THINK_O, True, False, "asst/think"))
-                reasoning = (msg.get("reasoning_content") or "").strip() if preserve_thinking else ""
-                if reasoning:
-                    segs.append(_Segment(reasoning, False, True, "asst/think"))
+                if reasoning_text:
+                    segs.append(_Segment(reasoning_text, False, True, "asst/think"))
                 segs.append(_Segment(THINK_C, True, False, "asst/think"))
-                self._render_content(segs, msg.get("content"), "asst/content")
+                segs.extend(content_block)
                 for tc in msg.get("tool_calls") or ():
                     segs.extend(self._tool_call_segments(tc, trainable=True))
                 segs.append(_Segment(IM_END, True, True, "asst/role"))
@@ -238,19 +329,23 @@ class _BuiltinQwen4ChatEncoder:
 
 
 def load_pinned_encoding_module(path: Path, expected_sha256: str):
-    """Verify encoding_qwen4.py against an explicit SHA-256 pin before loading it."""
+    """Verify encoding_qwen4.py against an explicit SHA-256 pin and execute in memory without TOCTOU."""
     path = Path(path)
     require(not path.is_symlink() and path.is_file(), "missing encoding_qwen4.py")
     require(path.stat().st_size <= _ENCODING_LIMIT, "oversized encoding_qwen4.py")
     raw = path.read_bytes()
     require(sha(raw) == digest(expected_sha256), "encoding_qwen4.py SHA-256 differs from pinned digest")
     mod_name = f"_pinned_encoding_qwen4_{expected_sha256[:16]}"
-    spec = importlib.util.spec_from_file_location(mod_name, path)
-    require(spec is not None and spec.loader is not None, "cannot load encoding_qwen4.py")
-    module = importlib.util.module_from_spec(spec)
+    code = compile(raw, str(path), "exec")
+    module = types.ModuleType(mod_name)
+    module.__file__ = str(path)
     sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
-    require(hasattr(module, "Qwen4ChatEncoder"), "encoding_qwen4.py missing Qwen4ChatEncoder")
+    try:
+        exec(code, module.__dict__)
+        require(hasattr(module, "Qwen4ChatEncoder"), "encoding_qwen4.py missing Qwen4ChatEncoder")
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
     return module
 
 
@@ -472,9 +567,9 @@ class Qwen4Encoder:
         shared_tail = thought_tokens[-transition:]
         branch = fixture["branch"]
         if branch == "continue":
-            rest = self.tok.tokenize_segment(
-                f" The result is {fixture['result']}. {case['continuation']}", allow_special=False
-            )
+            cont = case["continuation"]
+            tail_text = cont[len(thought):] if cont.startswith(thought) else f" {cont}"
+            rest = self.tok.tokenize_segment(tail_text, allow_special=False)
         elif branch == "close_answer":
             close = self.tok.tokenize_segment(THINK_C, allow_special=True)
             rest = close + self.tok.tokenize_segment(case["continuation"], allow_special=False)

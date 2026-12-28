@@ -8,6 +8,7 @@ any source-weight download plan at 60 MB/s (60,000,000 bytes/s).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -15,7 +16,7 @@ import shutil
 import subprocess
 from typing import Any, Callable
 
-from .schema import canonical, digest, file_sha, require, sha
+from .schema import bounded, canonical, digest, file_sha, parse, require, sha
 
 UNVERIFIED = "UNVERIFIED_CALIBRATION"
 MAX_DOWNLOAD_RATE_BYTES_PER_SEC = 60_000_000  # Strict <= 60 MB/s cap.
@@ -65,12 +66,14 @@ class FetchItem:
     lfs_sha256: str | None
     url: str
     command: tuple[str, ...]
+    git_blob_sha1: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dict(
             path=self.rel_path,
             size=self.size,
             lfs_sha256=self.lfs_sha256,
+            git_blob_sha1=self.git_blob_sha1,
             url=self.url,
             command=list(self.command),
         )
@@ -140,6 +143,9 @@ def plan_weight_fetch(
         if lfs is not None:
             require(isinstance(lfs, dict) and "oid" in lfs, f"invalid LFS metadata for {rel}")
             oid = digest(lfs["oid"])
+        git_oid = None
+        if entry.get("oid") is not None:
+            git_oid = digest(entry["oid"], 40)
         url = f"https://huggingface.co/{repo}/resolve/{revision}/{rel}"
         part = dest / f"{rel}.part"
         cmd = (
@@ -157,7 +163,7 @@ def plan_weight_fetch(
             str(part),
             url,
         )
-        items.append(FetchItem(rel, size, oid, url, cmd))
+        items.append(FetchItem(rel, size, oid, url, cmd, git_blob_sha1=git_oid))
 
     total = sum(item.size for item in items)
     return FetchPlan(repo, revision, dest, rate, min_free_bytes, total, tuple(items))
@@ -172,6 +178,34 @@ def _assert_throttled_command(cmd: tuple[str, ...]) -> None:
     validate_download_rate(int(value))
 
 
+def _git_blob_sha1(path: Path, size: int) -> str:
+    h = hashlib.sha1()
+    h.update(f"blob {size}\0".encode("ascii"))
+    with path.open("rb") as source:
+        while True:
+            chunk = source.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_file_digest(path: Path, item: FetchItem, *, unlink_on_error: bool) -> str:
+    actual_sha256 = file_sha(path)
+    if item.lfs_sha256 is not None:
+        if actual_sha256 != item.lfs_sha256:
+            if unlink_on_error:
+                path.unlink()
+            raise ValueError(f"downloaded SHA-256 differs from LFS OID for {item.rel_path}")
+    elif item.git_blob_sha1 is not None:
+        actual_blob = _git_blob_sha1(path, item.size)
+        if actual_blob != item.git_blob_sha1:
+            if unlink_on_error:
+                path.unlink()
+            raise ValueError(f"downloaded Git blob SHA-1 differs for {item.rel_path}")
+    return actual_sha256
+
+
 def fetch_source_weights(
     plan: FetchPlan,
     *,
@@ -179,7 +213,7 @@ def fetch_source_weights(
     runner: Callable[[tuple[str, ...]], Any] | None = None,
     free_bytes_fn: Callable[[Path], int] | None = None,
 ) -> dict[str, Any]:
-    """Execute or dry-run a throttled fetch plan with exact size and SHA-256 verification."""
+    """Execute or dry-run a throttled fetch plan with exact size and SHA-256/SHA-1 verification."""
     validate_download_rate(plan.rate_bytes_per_sec)
     if dry_run:
         return dict(
@@ -209,32 +243,30 @@ def fetch_source_weights(
         require(not target.is_symlink(), "target must not be a symlink")
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file() and target.stat().st_size == item.size:
-            actual = file_sha(target)
-            if item.lfs_sha256 is None or actual == item.lfs_sha256:
-                verified[item.rel_path] = actual
-                reused += 1
-                continue
-            raise ValueError(f"existing file digest mismatch for {item.rel_path}")
+            verified[item.rel_path] = _verify_file_digest(target, item, unlink_on_error=False)
+            reused += 1
+            continue
 
         part = target.with_name(target.name + ".part")
         require(not part.is_symlink(), "partial download file must not be a symlink")
         have = part.stat().st_size if part.is_file() else 0
-        need = max(0, item.size - have)
-        avail = int(disk_free(resolved_dest))
-        require(
-            avail - need >= plan.min_free_bytes,
-            f"insufficient disk space before {item.rel_path}: {avail} bytes free",
-        )
-        _assert_throttled_command(item.command)
-        exec_fn(item.command)
-        require(part.is_file() and not part.is_symlink(), f"missing downloaded part for {item.rel_path}")
-        if part.stat().st_size != item.size:
+        if have > item.size:
             part.unlink()
-            raise ValueError(f"downloaded size differs for {item.rel_path}")
-        actual = file_sha(part)
-        if item.lfs_sha256 is not None and actual != item.lfs_sha256:
-            part.unlink()
-            raise ValueError(f"downloaded SHA-256 differs from LFS OID for {item.rel_path}")
+            raise ValueError(f"oversized partial download for {item.rel_path}")
+        if have < item.size:
+            need = item.size - have
+            avail = int(disk_free(resolved_dest))
+            require(
+                avail - need >= plan.min_free_bytes,
+                f"insufficient disk space before {item.rel_path}: {avail} bytes free",
+            )
+            _assert_throttled_command(item.command)
+            exec_fn(item.command)
+            require(part.is_file() and not part.is_symlink(), f"missing downloaded part for {item.rel_path}")
+            if part.stat().st_size != item.size:
+                part.unlink()
+                raise ValueError(f"downloaded size differs for {item.rel_path}")
+        actual = _verify_file_digest(part, item, unlink_on_error=True)
         os.replace(part, target)
         verified[item.rel_path] = actual
         downloaded += 1
@@ -340,21 +372,63 @@ def stage_hf_release(
     staging_dir: Path,
     *,
     dataset_id: str,
-    manifest: dict[str, Any],
-    manifest_sha256: str,
-    calibration_status: str,
-    calibration_sha256: str | None,
+    manifest: dict[str, Any] | None = None,
+    manifest_sha256: str | None = None,
+    calibration_status: str | None = None,
+    calibration_sha256: str | None = None,
     regime_summary: dict[str, Any],
     anchor_count: int = 96,
+    family: str | None = None,
 ) -> dict[str, Any]:
-    """Stage compact public files, dataset card, and dry-run upload manifest locally.
+    """Verify bundle against external lock, derive calibration status, and stage locally.
 
     Never uploads to Hugging Face. Keeps staging completely separate from bundle_root.
     """
+    from tools.qualification import kld_manifest
+
     validate_dataset_id(dataset_id)
     bundle = Path(bundle_root).resolve(strict=True)
     lock = Path(lock_path).resolve(strict=True)
     require(not lock.is_relative_to(bundle), "external lock must stay outside bundle root")
+
+    manifest_raw = bounded(bundle / "manifest.json")
+    parsed_manifest = parse(manifest_raw, strict=True)
+    bundle_family = family or parsed_manifest.get("family")
+    require(isinstance(bundle_family, str) and bool(bundle_family), "missing family in manifest")
+    loaded = kld_manifest.load(bundle, lock, bundle_family, "compact_audit")
+    verified_manifest = loaded.manifest
+    verified_sha = loaded.entry["manifest_sha256"]
+    require(loaded.entry["dataset_id"] == dataset_id, "dataset_id differs from external lock")
+    if manifest_sha256 is not None:
+        require(manifest_sha256 == verified_sha, "manifest_sha256 differs from verified bundle")
+    if manifest is not None:
+        require(canonical(manifest) == canonical(verified_manifest), "manifest differs from verified bundle")
+
+    excl_doc = loaded.document("controls/exclusion.json")
+    raw_status = excl_doc.get("status")
+    if raw_status == "verified":
+        from tools.qualification import kld_replay
+
+        replay_result = kld_replay.verify(loaded, "compact_audit")
+        require(replay_result.get("passed") is True, "compact audit verification failed")
+        derived_status = "verified"
+        derived_cal_sha = excl_doc["calibration_sha256"]
+    else:
+        require(raw_status == UNVERIFIED, "unknown calibration status in controls/exclusion.json")
+        derived_status = UNVERIFIED
+        derived_cal_sha = None
+
+    if calibration_status is not None:
+        require(
+            calibration_status == derived_status,
+            "calibration_status contradicts verified controls/exclusion.json",
+        )
+    if calibration_sha256 is not None:
+        require(
+            calibration_sha256 == derived_cal_sha,
+            "calibration_sha256 contradicts verified controls/exclusion.json",
+        )
+
     stage = Path(staging_dir)
     require(not stage.is_symlink(), "staging directory must not be a symlink")
     stage.mkdir(parents=True, exist_ok=True)
@@ -385,11 +459,11 @@ def stage_hf_release(
 
     card_text = render_dataset_card(
         dataset_id=dataset_id,
-        family=manifest["family"],
-        manifest=manifest,
-        manifest_sha256=manifest_sha256,
-        calibration_status=calibration_status,
-        calibration_sha256=calibration_sha256,
+        family=verified_manifest["family"],
+        manifest=verified_manifest,
+        manifest_sha256=verified_sha,
+        calibration_status=derived_status,
+        calibration_sha256=derived_cal_sha,
         regime_summary=regime_summary,
         anchor_count=anchor_count,
         compact_total_bytes=compact_total,
@@ -404,13 +478,13 @@ def stage_hf_release(
         dry_run=True,
         upload_executed=False,
         dataset_id=dataset_id,
-        family=manifest["family"],
-        corpus_id=manifest["corpus_id"],
-        manifest_sha256=manifest_sha256,
+        family=verified_manifest["family"],
+        corpus_id=verified_manifest["corpus_id"],
+        manifest_sha256=verified_sha,
         lock_sha256=file_sha(lock),
-        calibration_status=calibration_status,
-        calibration_sha256=calibration_sha256,
-        release_eligible=calibration_status == "verified",
+        calibration_status=derived_status,
+        calibration_sha256=derived_cal_sha,
+        release_eligible=derived_status == "verified",
         anchor_count=anchor_count,
         compact_total_bytes=compact_total,
         total_staged_bytes=sum(item["size"] for item in staged_files),

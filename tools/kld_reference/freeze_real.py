@@ -11,6 +11,7 @@ Hugging Face staging, and <= 60 MB/s throttled weight fetch planning.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -158,6 +159,37 @@ def summarize_regimes(
     return entropy, bits, summary
 
 
+def _verify_pair_alignment(base_positions: list[dict[str, Any]], pair: stream.Pair) -> None:
+    expected = len(base_positions)
+    require(len(pair.native.keys) == expected and pair.native.keys == pair.fp32.keys,
+            "pair keys differ from corpus positions")
+    require(pair.native.logits.shape == pair.fp32.logits.shape and len(pair.native.logits) == expected,
+            "pair logits shape differs from corpus rows")
+    require(len(pair.noise) == expected, "pair noise row count differs from corpus rows")
+    for idx, (key, pos) in enumerate(zip(pair.native.keys, base_positions, strict=True)):
+        actual_tuple = (key.case_id, key.visible, key.label, key.position_map_sha256)
+        expected_tuple = (str(pos["case_id"]), pos["visible"], pos["label"], pos["position_map_sha256"])
+        require(actual_tuple == expected_tuple, f"pair key alignment mismatch at row {idx}")
+        measured = stream.compare(
+            pair.native.logits[idx],
+            pair.fp32.logits[idx],
+            pair.native.routes[idx],
+            pair.fp32.routes[idx],
+        )
+        recorded = pair.noise[idx]
+        require(
+            recorded.repeatable is True
+            and recorded.native_top1 == measured.native_top1
+            and recorded.fp32_top1 == measured.fp32_top1
+            and recorded.top1_flip == measured.top1_flip
+            and recorded.route_changes == measured.route_changes
+            and abs(recorded.kl_native_fp32 - measured.kl_native_fp32) <= 1e-12
+            and abs(recorded.kl_fp32_native - measured.kl_fp32_native) <= 1e-12
+            and abs(recorded.max_error - measured.max_error) <= 1e-12,
+            f"pair noise metrics mismatch at row {idx}",
+        )
+
+
 def build_positions_and_rows(
     case_records: list[dict[str, Any]],
     ids_bytes: bytes,
@@ -183,6 +215,7 @@ def build_positions_and_rows(
             categories.append(case["category"])
             clusters.append(case["cluster_id"])
 
+    _verify_pair_alignment(base_positions, pair)
     boundaries = pair.native.boundaries
     entropy, bits, regime_summary = summarize_regimes(
         pair.native.logits, categories, clusters, boundaries, family=family
@@ -482,12 +515,12 @@ def package_bundle(
         ref_path = root / "full/reference.kld"
         ref_path.parent.mkdir(parents=True, exist_ok=True)
         kld_rows.write_rows(ref_path, kld_rows.NATIVE, header_hashes, ordered, pair.native.logits, vocab=vocab)
-        ref_bytes = ref_path.read_bytes()
-        ref_sha = sha(ref_bytes)
+        ref_sha = file_sha(ref_path)
+        ref_size = ref_path.stat().st_size
         ref_spec = specs["full/reference.kld"]
         files_meta["full/reference.kld"] = dict(
             sha256=ref_sha,
-            size=len(ref_bytes),
+            size=ref_size,
             role=ref_spec.role,
             scope=ref_spec.scope,
             dtype=ref_spec.dtype,
@@ -495,12 +528,17 @@ def package_bundle(
         )
 
         if faults_builder is not None:
-            faults_receipt = faults_builder(
+            params = inspect.signature(faults_builder).parameters
+            builder_kwargs: dict[str, Any] = dict(
                 corpus_id=cid,
                 producer_sha256=producer_sha,
                 reference_sha256=ref_sha,
-                reference_bytes=ref_bytes,
             )
+            if "reference_path" in params:
+                builder_kwargs["reference_path"] = ref_path
+            if "reference_bytes" in params:
+                builder_kwargs["reference_bytes"] = ref_path.read_bytes()
+            faults_receipt = faults_builder(**builder_kwargs)
         require(faults_receipt is not None, "missing upstream faults receipt")
         put_bytes("controls/faults.json", canonical(faults_receipt))
 
