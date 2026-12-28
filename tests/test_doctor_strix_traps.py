@@ -217,6 +217,7 @@ class StrixHaloHostTrapsTest(unittest.TestCase):
         self.assertIn("64 MiB", res.detail)
         self.assertIn("container", res.detail)
         self.assertIn("--shm-size=4g", res.fix)
+        self.assertNotIn("--ipc=host", res.fix)
 
     def test_dev_shm_passes_at_or_above_2_gib(self):
         host = wire(self.t)
