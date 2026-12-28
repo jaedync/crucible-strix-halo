@@ -116,7 +116,12 @@ def compact_grouped(native, candidate):
         return np.r_[logp[common], math.log(tail)]
 
     p, q = collapse(native, left), collapse(candidate, right)
-    return dict(scope='compact_audit', common=len(ids), lower_bound=float(kl(p, q)))
+    # Removing a shared normalizer only translates the logit differences.
+    # The largest absolute logit change is at least half their observed range.
+    shift = p[:-1]-q[:-1]
+    drift = max(np.ptp(shift), np.max(np.abs(shift)))/2 if len(shift) else 0.
+    return dict(scope='compact_audit', common=len(ids), lower_bound=float(kl(p, q)),
+                reverse_lower_bound=float(kl(q, p)), min_max_error=float(drift))
 
 
 def route_gap(visits, k):

@@ -53,6 +53,27 @@ def test_common_lists_are_never_full(width):
     assert external.map_tokens([(b'x', 1)]) == {b'x': 1}
 
 
+@pytest.mark.parametrize('bad', ['kl_native_fp32', 'kl_fp32_native', 'max_error'])
+def test_per_row_precision_proof_even_when_mean_passes(monkeypatch, bad):
+    from types import SimpleNamespace
+    from tools.qualification import kld_replay as replay, kld_rows, kld_metrics as m
+    a = np.linspace(1, 0, 260)
+    b = a[::-1]
+    native = np.array([kld_rows.compact_row(a)]*2, dtype=kld_rows.COMPACT)
+    promoted = np.array([kld_rows.compact_row(b), kld_rows.compact_row(a)], dtype=kld_rows.COMPACT)
+    item = dict(native_top1=0, fp32_top1=259, top1_flip=True, repeatable=True, max_error=1.,
+                route_changes=0, kl_native_fp32=.5, kl_fp32_native=.5, row_id=0)
+    records = [item, dict(item, row_id=1, fp32_top1=0, top1_flip=False)]
+    item[bad] = 0.
+    monkeypatch.setattr(replay.rows, 'read_compact', lambda *args: (native, promoted, native))
+    monkeypatch.setattr(replay.inputs, 'lines', lambda *args: records)
+    logp = m.log_softmax(a)
+    meta = dict(categories=['prose_factual']*2, gaps=None)
+    positions = [dict(regime_bits=2, H_nats=float(-np.sum(np.exp(logp)*logp)))]*2
+    with pytest.raises(ValueError, match='precision'):
+        replay._compact(SimpleNamespace(vocab=260, root=None), meta, positions)
+
+
 def test_public_compact_and_full_replay(tmp_path, monkeypatch, capsys):
     from kld_test_pack import replay_pack
     from tools.qualification import kld_replay

@@ -25,7 +25,7 @@ def _controls(bundle):
     return dict(producer='upstream', faults=True, exclusion='verified')
 
 
-def _noise(bundle, native_ids, fp32_ids=None):
+def _noise(bundle, native_ids, fp32_ids=None, bounds=None):
     records = inputs.lines(bundle, 'controls/noise.jsonl')
     numeric = ('kl_native_fp32', 'kl_fp32_native', 'max_error')
     for i, item in enumerate(records):
@@ -36,6 +36,13 @@ def _noise(bundle, native_ids, fp32_ids=None):
                 and (fp32_ids is None or b == fp32_ids[i]), 'Precision control top IDs differ')
         require(all(type(item[k]) in (float, int) and math.isfinite(item[k]) and item[k] >= 0 for k in numeric)
                 and type(item['route_changes']) is int and item['route_changes'] >= 0, 'Invalid precision metrics')
+        drift = item['max_error']
+        require((drift > 0 or a == b) and max(item['kl_native_fp32'], item['kl_fp32_native']) <= 2*drift+1e-10,
+                'Impossible precision drift')
+        if bounds is not None:
+            for key, bound in [('kl_native_fp32', 'lower_bound'), ('kl_fp32_native', 'reverse_lower_bound'),
+                               ('max_error', 'min_max_error')]:
+                require(item[key]+1e-10 >= bounds[i][bound], f'Invalid precision bound at row {i}')
     return dict(flips=sum(item['top1_flip'] for item in records),
                 mean_native_fp32=math.fsum(item['kl_native_fp32'] for item in records)/len(records))
 
@@ -52,16 +59,15 @@ def _regimes(meta, positions, entropy):
 
 def _compact(bundle, meta, positions):
     native, fp32, anchors = rows.read_compact(bundle.root, meta['categories'], bundle.vocab)
-    noise = _noise(bundle, native['ids'][:, 0], fp32['ids'][:, 0])
+    bounds = [metrics.compact_grouped(a, b) for a, b in zip(native, fp32)]
+    noise = _noise(bundle, native['ids'][:, 0], fp32['ids'][:, 0], bounds)
     # H(full) = H(head plus one tail bucket) + mass * H(tail conditional).
     logp, mass = native['logp'], native['tail_mass']
     entropy = -np.sum(np.exp(logp)*logp, axis=1) + mass*native['tail_entropy_conditional']
     positive = mass > 0
     entropy[positive] -= mass[positive]*np.log(mass[positive])
     _regimes(meta, positions, entropy)
-    bounds = [metrics.compact_grouped(a, b)['lower_bound'] for a, b in zip(native, fp32)]
-    lower_bound = math.fsum(bounds)/len(bounds)
-    require(lower_bound <= noise['mean_native_fp32']+1e-10, 'Impossible precision receipt')
+    lower_bound = math.fsum(row['lower_bound'] for row in bounds)/len(bounds)
     return dict(scope='compact_audit', rows=len(native), anchors=len(anchors), release=False,
                 passed=True, noise=noise, precision_lower_bound=lower_bound)
 
