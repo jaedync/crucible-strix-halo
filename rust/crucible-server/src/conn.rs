@@ -51,84 +51,77 @@ impl Headers {
     }
 }
 
-/// Python str.isspace() for the request line split (str.split() with no argument).
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+fn strip_line_ending(raw: &[u8]) -> &[u8] {
+    raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw)
 }
 
-/// The header block parse of the email feedparser: a line that is not a header and not a continuation ends the
-/// headers (the rest would be the message body, which HTTP ignores here).
-pub fn parse_header_lines(lines: &[Vec<u8>]) -> Headers {
-    // bytes -> iso-8859-1 text, then the feedparser's line split on \r\n, \r or \n.
-    let text: String = lines.iter().flatten().map(|&b| b as char).collect();
-    let mut split: Vec<String> = vec![];
-    let mut cur = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-                cur.push_str("\r\n");
-            } else {
-                cur.push('\r');
-            }
-            split.push(std::mem::take(&mut cur));
-        } else if c == '\n' {
-            cur.push('\n');
-            split.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(c);
+/// Request lines allow ASCII SP (0x20) as separator; reject other whitespace and ASCII control bytes.
+fn is_forbidden_request_line_byte(b: u8) -> bool {
+    b != b' ' && (b < 0x20 || b == 0x7f || (b as char).is_whitespace())
+}
+
+/// RFC 9110 Section 5.6.2 token character (`tchar`) for HTTP header field names.
+fn is_header_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+/// Parse HTTP/1.1 header lines strictly: reject bare CR/LF, obs-fold continuations,
+/// empty or invalid header names, missing colons, and disallowed control bytes.
+pub fn parse_header_lines(lines: &[Vec<u8>]) -> Result<Headers, &'static str> {
+    let mut items: Vec<(String, String)> = Vec::with_capacity(lines.len());
+    for raw in lines {
+        if raw.is_empty() || raw == b"\r\n" || raw == b"\n" {
+            break;
         }
-    }
-    if !cur.is_empty() {
-        split.push(cur);
-    }
-    let mut items: Vec<(String, Vec<String>)> = vec![];
-    for (index, line) in split.iter().enumerate() {
-        let bare = line.trim_end_matches(['\r', '\n']);
-        if bare.is_empty() && line != bare {
-            break; // the blank line ends the headers
-        }
+        let line = strip_line_ending(raw);
         if line.is_empty() {
             break;
         }
-        let first = line.chars().next().unwrap();
-        if first == ' ' || first == '\t' {
-            // A continuation line; one before any header is a defect and is dropped.
-            if let Some(last) = items.last_mut() {
-                last.1.push(line.clone());
-            }
-            continue;
+        if line.contains(&b'\r') || line.contains(&b'\n') {
+            return Err("bare CR or LF in header line");
         }
-        if index == 0 && line.starts_with("From ") {
-            continue; // the unix-from line of a mailbox
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            return Err("obsolete line folding is not allowed");
         }
-        // headerRE: ^(From |[\041-\071\073-\176]*:|[\t ])
-        let name_end = line.find(|c: char| !(('\x21'..='\x39').contains(&c) || ('\x3b'..='\x7e').contains(&c)));
-        let is_header = match name_end {
-            Some(i) => line[i..].starts_with(':'),
-            None => false,
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err("malformed header line");
         };
-        if !is_header {
-            break; // MissingHeaderBodySeparatorDefect: the rest is the body
+        let name_bytes = &line[..colon];
+        if name_bytes.is_empty() || !name_bytes.iter().all(|&b| is_header_name_byte(b)) {
+            return Err("invalid header name");
         }
-        let colon = line.find(':').unwrap();
-        if colon == 0 {
-            continue; // InvalidHeaderDefect
+        let value_bytes = &line[colon + 1..];
+        if value_bytes.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err("invalid control byte in header value");
         }
-        items.push((line[..colon].to_string(), vec![line.clone()]));
+        let name: String = name_bytes.iter().map(|&b| b as char).collect();
+        let trimmed_start =
+            value_bytes.iter().position(|&b| !matches!(b, b' ' | b'\t')).unwrap_or(value_bytes.len());
+        let value: String = value_bytes[trimmed_start..].iter().map(|&b| b as char).collect();
+        items.push((name, value));
     }
-    let items = items
-        .into_iter()
-        .map(|(name, source)| {
-            // compat32 header_source_parse
-            let first = &source[0];
-            let value = first[first.find(':').unwrap() + 1..].trim_start_matches([' ', '\t']).to_string();
-            let joined = value + &source[1..].concat();
-            (name, joined.trim_end_matches(['\r', '\n']).to_string())
-        })
-        .collect();
-    Headers { items }
+    Ok(Headers { items })
+}
+
+/// Parse all `Connection` headers as comma-separated case-insensitive tokens (`close` wins over `keep-alive`).
+fn connection_close_override(headers: &Headers) -> Option<bool> {
+    let mut saw_keep_alive = false;
+    for value in headers.get_all("Connection") {
+        for token in value.split(',') {
+            let token = token.trim_matches([' ', '\t']);
+            if token.eq_ignore_ascii_case("close") {
+                return Some(true);
+            }
+            if token.eq_ignore_ascii_case("keep-alive") {
+                saw_keep_alive = true;
+            }
+        }
+    }
+    saw_keep_alive.then_some(false)
 }
 
 /// The parsed request head: the result of parse_request.
@@ -201,9 +194,12 @@ pub fn read_head<R: BufRead>(reader: &mut R) -> io::Result<HeadRead> {
     if raw.is_empty() {
         return Ok(HeadRead::Closed);
     }
-    let line: String = raw.iter().map(|&b| b as char).collect();
-    let line = line.trim_end_matches(['\r', '\n']);
-    let words: Vec<&str> = line.split(py_space).filter(|w| !w.is_empty()).collect();
+    let bare = strip_line_ending(&raw);
+    if bare.iter().any(|&b| is_forbidden_request_line_byte(b)) {
+        return Ok(HeadRead::Error(ProtocolError { status: 400, version: String::new(), command: None }));
+    }
+    let line: String = bare.iter().map(|&b| b as char).collect();
+    let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
     if words.is_empty() {
         return Ok(HeadRead::Blank);
     }
@@ -259,6 +255,9 @@ pub fn read_head<R: BufRead>(reader: &mut R) -> io::Result<HeadRead> {
             return Ok(HeadRead::Error(ProtocolError { status: 431, version, command: Some(command) }));
         }
         let end = l.is_empty() || l == b"\r\n" || l == b"\n";
+        if !end && strip_line_ending(&l).contains(&b'\r') {
+            return Ok(HeadRead::Error(ProtocolError { status: 400, version, command: Some(command) }));
+        }
         lines.push(l);
         if lines.len() > MAX_HEADERS {
             return Ok(HeadRead::Error(ProtocolError { status: 431, version, command: Some(command) }));
@@ -267,12 +266,11 @@ pub fn read_head<R: BufRead>(reader: &mut R) -> io::Result<HeadRead> {
             break;
         }
     }
-    let headers = parse_header_lines(&lines);
-    let conntype = headers.get("Connection").unwrap_or("").to_lowercase();
-    if conntype == "close" {
-        close = true;
-    } else if conntype == "keep-alive" {
-        close = false;
+    let Ok(headers) = parse_header_lines(&lines) else {
+        return Ok(HeadRead::Error(ProtocolError { status: 400, version, command: Some(command) }));
+    };
+    if let Some(override_close) = connection_close_override(&headers) {
+        close = override_close;
     }
     Ok(HeadRead::Ok(Head { command, path, version, headers: Some(headers), close }))
 }
@@ -356,6 +354,19 @@ pub trait Conn: Send {
     fn client_gone(&mut self) -> bool;
     /// rfile.read(n): up to n bytes (fewer at the end of the stream).
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail>;
+    /// Read and discard up to `limit` bytes of a refused request body within `timeout`.
+    fn drain_body(&mut self, mut limit: usize, timeout: Duration) {
+        let deadline = crate::pyval::monotonic() + timeout.as_secs_f64();
+        while limit > 0 {
+            if crate::pyval::monotonic() >= deadline {
+                return;
+            }
+            match self.read_body(limit.min(1 << 16)) {
+                Ok(chunk) if !chunk.is_empty() => limit = limit.saturating_sub(chunk.len()),
+                _ => return,
+            }
+        }
+    }
     /// The client address (client_address[0]), or None.
     fn client_address(&self) -> Option<String>;
     /// A stderr write of the server (log_message), in this process or the test process.
@@ -539,6 +550,28 @@ impl Conn for TcpConn {
         Ok(out)
     }
 
+    fn drain_body(&mut self, mut limit: usize, timeout: Duration) {
+        let prev_timeout = self.stream.read_timeout().ok().flatten();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut buf = [0u8; 8192];
+        while limit > 0 {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() || self.stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
+            }
+            let want = limit.min(buf.len());
+            match self.reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => limit -= n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = self.stream.set_read_timeout(prev_timeout);
+    }
+
     fn client_address(&self) -> Option<String> {
         self.peer.clone()
     }
@@ -648,16 +681,20 @@ mod tests {
     }
 
     #[test]
-    fn header_rules_follow_the_email_parser() {
-        let h = parse_header_lines(&[
+    fn header_rules_enforce_strict_http11_framing() {
+        let h = parse_header_lines(&[b"Host: a\r\n".to_vec(), b"X:  b \r\n".to_vec(), b"\r\n".to_vec()]).unwrap();
+        assert_eq!(h.items, vec![("Host".into(), "a".into()), ("X".into(), "b ".into())]);
+        assert!(parse_header_lines(&[
             b"Host: a\r\n".to_vec(),
             b"X:  b \r\n".to_vec(),
             b" c\r\n".to_vec(),
             b"\r\n".to_vec(),
-        ]);
-        assert_eq!(h.items, vec![("Host".into(), "a".into()), ("X".into(), "b \r\n c".into())]);
-        let h = parse_header_lines(&[b"Host : a\r\n".to_vec(), b"X: b\r\n".to_vec(), b"\r\n".to_vec()]);
-        assert!(h.items.is_empty(), "a name with a space ends the headers");
+        ])
+        .is_err());
+        assert!(
+            parse_header_lines(&[b"Host : a\r\n".to_vec(), b"X: b\r\n".to_vec(), b"\r\n".to_vec()]).is_err(),
+            "a name with a space must be rejected"
+        );
     }
 
     #[test]
@@ -679,5 +716,99 @@ mod tests {
         assert_eq!(h.content_type(), "application/json");
         let h = Headers::new(vec![("Content-Type".into(), "json".into())]);
         assert_eq!(h.content_type(), "text/plain");
+    }
+
+    #[test]
+    fn h1_rejects_bare_cr_header_amplification_with_400() {
+        // Single bare CR inside a header line must be rejected with HTTP 400.
+        assert!(matches!(
+            head(b"GET / HTTP/1.1\r\nX-A: a\rb\r\n\r\n"),
+            HeadRead::Error(ProtocolError { status: 400, .. })
+        ));
+        // Double CR before LF must also be rejected with HTTP 400.
+        assert!(matches!(
+            head(b"GET / HTTP/1.1\r\nHost: localhost\r\r\n\r\n"),
+            HeadRead::Error(ProtocolError { status: 400, .. })
+        ));
+        // Amplification payload: many `a:b\r` entries packed onto one line before `\n`.
+        let mut amp = b"GET / HTTP/1.1\r\n".to_vec();
+        amp.extend_from_slice(&b"a:b\r".repeat(4000));
+        amp.extend_from_slice(b"\n\r\n");
+        assert!(matches!(head(&amp), HeadRead::Error(ProtocolError { status: 400, .. })));
+    }
+
+    #[test]
+    fn h1_rejects_obs_fold_and_malformed_headers_with_400() {
+        for raw in [
+            &b"GET / HTTP/1.1\r\nX-A: one\r\n two\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nX-A: one\r\n\tthree\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\n continued\r\nHost: localhost\r\n\r\n"[..],
+            &b"POST /v1/chat/completions HTTP/1.1\r\nnot-a-header\r\nHost: evil.example\r\nContent-Length: 5\r\n\r\n"[..],
+            &b"POST /v1/chat/completions HTTP/1.1\r\n: empty\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"POST /v1/chat/completions HTTP/1.1\r\nHost : localhost\r\nContent-Length: 5\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nFrom me\r\nHost: localhost\r\n\r\n"[..],
+        ] {
+            assert!(
+                matches!(head(raw), HeadRead::Error(ProtocolError { status: 400, .. })),
+                "expected 400 for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn l3_request_line_requires_strict_ascii_sp_and_connection_parses_tokens() {
+        // Non-SP whitespace in request line must return HTTP 400 (never accepted as HTTP/1.1, HTTP/0.9, or Blank).
+        for raw in [
+            &b"GET\t/\tHTTP/1.1\r\n\r\n"[..],
+            &b"GET /\x1cHTTP/1.1\r\n\r\n"[..],
+            &b"GET /\x0bHTTP/1.1\r\n\r\n"[..],
+            &b"GET /\xa0HTTP/1.1\r\n\r\n"[..],
+            &b"GET /foo\rbar HTTP/1.1\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\r\n\r\n"[..],
+            &b"  \t \r\n"[..],
+        ] {
+            assert!(
+                matches!(head(raw), HeadRead::Error(ProtocolError { status: 400, .. })),
+                "expected 400 for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        // Connection header parses comma-separated case-insensitive tokens across all Connection headers.
+        let HeadRead::Ok(h1) = head(b"GET / HTTP/1.1\r\nConnection: upgrade, close\r\n\r\n") else {
+            panic!("valid head");
+        };
+        assert!(h1.close, "comma-separated close token must close HTTP/1.1");
+
+        let HeadRead::Ok(h2) =
+            head(b"GET / HTTP/1.1\r\nConnection: keep-alive\r\nConnection: foo, CLOSE\r\n\r\n")
+        else {
+            panic!("valid head");
+        };
+        assert!(h2.close, "close token in second Connection header must win over keep-alive");
+
+        let HeadRead::Ok(h3) = head(b"GET / HTTP/1.0\r\nConnection: upgrade, Keep-Alive\r\n\r\n") else {
+            panic!("valid head");
+        };
+        assert!(!h3.close, "keep-alive token in comma list must keep HTTP/1.0 alive");
+
+        let HeadRead::Ok(h4) =
+            head(b"GET / HTTP/1.0\r\nConnection: Keep-Alive\r\nConnection: close\r\n\r\n")
+        else {
+            panic!("valid head");
+        };
+        assert!(h4.close, "close must win over keep-alive on HTTP/1.0");
+    }
+
+    #[test]
+    fn drain_body_restores_previous_socket_read_timeout() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut conn = TcpConn::new(listener.accept().unwrap().0, Box::new(|_| {})).unwrap();
+        let expected = Duration::from_secs(30);
+        assert_eq!(conn.stream.read_timeout().unwrap(), Some(expected));
+        client.write_all(b"abcd").unwrap();
+        conn.drain_body(4, Duration::from_millis(50));
+        assert_eq!(conn.stream.read_timeout().unwrap(), Some(expected));
     }
 }

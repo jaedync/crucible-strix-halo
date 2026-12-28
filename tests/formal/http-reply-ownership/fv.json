@@ -56,7 +56,7 @@
     },
     {
       "path": "rust/crucible-server/src/service.rs",
-      "what": "admit_client and release_client"
+      "what": "admit_client, ClientPermit, and release_key"
     },
     {
       "path": "rust/crucible-server/src/listener.rs",
@@ -98,23 +98,7 @@
   "checks": [
     {
       "name": "code",
-      "why": "The code with two requests of one client. The three properties that a finding breaks have their own checks.",
-      "invariants": [
-        "oneHead",
-        "oneEnd",
-        "headFirst",
-        "endLast",
-        "answered",
-        "noFalse200",
-        "only400ForGrammar",
-        "implicitGoesOn",
-        "cancelHolds",
-        "cancelAnswer",
-        "cancelReachesAll",
-        "noStrand",
-        "siblingsStop",
-        "unlisted"
-      ],
+      "why": "The code with two requests of one client. All 17 properties hold after the fixes for Findings 1, 2, and 3.",
       "expect": "pass"
     },
     {
@@ -126,22 +110,17 @@
           "to": "pure val REQS = Set(1)"
         }
       ],
-      "invariants": [
-        "oneHead",
-        "oneEnd",
-        "headFirst",
-        "endLast",
-        "answered",
-        "noFalse200",
-        "only400ForGrammar",
-        "implicitGoesOn",
-        "cancelHolds",
-        "cancelAnswer",
-        "cancelReachesAll",
-        "noStrand",
-        "siblingsStop",
-        "unlisted",
-        "fair429"
+      "expect": "pass"
+    },
+    {
+      "name": "code-head-fails",
+      "why": "Finding 3 fixed: a reset between the status line and end_headers does not emit a second status line.",
+      "base": "code-one",
+      "replace": [
+        {
+          "from": "pure val HEAD_FAILS = false",
+          "to": "pure val HEAD_FAILS = true"
+        }
       ],
       "expect": "pass"
     },
@@ -169,78 +148,75 @@
           "to": "pure val PANICS = false"
         }
       ],
-      "invariants": [
-        "oneHead",
-        "oneEnd",
-        "headFirst",
-        "endLast",
-        "answered",
-        "noFalse200",
-        "only400ForGrammar",
-        "implicitGoesOn",
-        "cancelHolds",
-        "cancelAnswer",
-        "cancelReachesAll",
-        "noStrand",
-        "siblingsStop",
-        "unlisted",
-        "noOrphanJob",
-        "placeReturned"
-      ],
       "expect": "pass"
     },
     {
-      "name": "finding-place-lost-on-panic",
-      "why": "Finding F1. A panic keeps the place of the client.",
+      "name": "defect-place-lost-on-panic",
+      "why": "Pre-fix Finding F1: without Tracked::drop permit guard, a panic keeps the place of the client.",
       "base": "code-one",
+      "replace": [
+        {
+          "from": "pure val PLACE_GUARD = true",
+          "to": "pure val PLACE_GUARD = false"
+        },
+        {
+          "from": "pure val EARLY_RELEASE = true",
+          "to": "pure val EARLY_RELEASE = false"
+        }
+      ],
       "expect": {
         "violates": "placeReturned"
       }
     },
     {
-      "name": "finding-job-outlives-panic",
-      "why": "Finding F1. A panic after settle() stops no job.",
+      "name": "defect-job-outlives-panic",
+      "why": "Pre-fix Finding F1: without Tracked::drop job cancellation, a panic after settle() stops no job.",
       "base": "code-one",
+      "replace": [
+        {
+          "from": "pure val PLACE_GUARD = true",
+          "to": "pure val PLACE_GUARD = false"
+        },
+        {
+          "from": "pure val EARLY_RELEASE = true",
+          "to": "pure val EARLY_RELEASE = false"
+        }
+      ],
       "expect": {
         "violates": "noOrphanJob"
       }
     },
     {
-      "name": "finding-429-after-complete-reply",
-      "why": "Finding F2. The end of the reply goes out before the place goes back.",
+      "name": "defect-429-after-complete-reply",
+      "why": "Pre-fix Finding F2: releasing the client permit after the final write causes spurious 429s.",
       "base": "code-without-panic",
+      "replace": [
+        {
+          "from": "pure val EARLY_RELEASE = true",
+          "to": "pure val EARLY_RELEASE = false"
+        }
+      ],
       "expect": {
         "violates": "fair429"
       }
     },
     {
-      "name": "finding-second-status-after-reset",
+      "name": "defect-second-status-after-reset",
       "base": "code-one",
-      "why": "The connection breaks between the status line and the end of the headers, and an API cancel came before. The cancel answer is then a second status line.",
+      "why": "Pre-fix Finding F3: without the response_started guard in end_cancelled, a reset during headers emits a second status line.",
       "replace": [
         {
           "from": "pure val HEAD_FAILS = false",
           "to": "pure val HEAD_FAILS = true"
+        },
+        {
+          "from": "pure val GUARD_RESPONSE_STARTED = true",
+          "to": "pure val GUARD_RESPONSE_STARTED = false"
         }
       ],
       "expect": {
         "violates": "oneHead"
       }
-    },
-    {
-      "name": "assume-fixes",
-      "why": "Assume a drop guard for the place and the jobs, and a release before the last write. Then all properties hold.",
-      "replace": [
-        {
-          "from": "pure val PLACE_GUARD = false",
-          "to": "pure val PLACE_GUARD = true"
-        },
-        {
-          "from": "pure val EARLY_RELEASE = false",
-          "to": "pure val EARLY_RELEASE = true"
-        }
-      ],
-      "expect": "pass"
     },
     {
       "name": "today-silent",
@@ -254,12 +230,8 @@
     {
       "name": "design-early-200",
       "why": "The design for issue 379: the head goes out when the engine accepts the grammar.",
-      "base": "assume-fixes",
+      "base": "code-one",
       "replace": [
-        {
-          "from": "pure val REQS = Set(1, 2)",
-          "to": "pure val REQS = Set(1)"
-        },
         {
           "from": "pure val GATE = \"event\"",
           "to": "pure val GATE = \"accepted\""
@@ -326,7 +298,7 @@
         }
       ],
       "expect": {
-        "violates": "oneHead"
+        "violates": "answered"
       }
     },
     {
@@ -377,8 +349,8 @@
       "mirrors": "rust/crucible-server/src/handler.rs:1163 without the `?` that ends a cancelled request",
       "replace": [
         {
-          "from": "become(r, if (seen(x)) fails(x, \"gone\") else { ...x, pc: \"deliver\"",
-          "to": "become(r, { ...x, pc: \"deliver\""
+          "from": "become(r, if (seen(x)) fails(released, \"gone\") else { ...released, pc: \"deliver\"",
+          "to": "become(r, { ...released, pc: \"deliver\""
         }
       ],
       "expect": {
@@ -518,8 +490,12 @@
     {
       "name": "mutant-place-kept",
       "base": "code-without-panic",
-      "mirrors": "rust/crucible-server/src/handler.rs:839-841 without `release_client`",
+      "mirrors": "rust/crucible-server/src/service.rs ClientPermit::drop without release_key",
       "replace": [
+        {
+          "from": "pure val EARLY_RELEASE = true",
+          "to": "pure val EARLY_RELEASE = false"
+        },
         {
           "from": "{ ...x, place: false, pc:",
           "to": "{ ...x, pc:"
@@ -621,8 +597,8 @@
       "witnessStop",
       "witnessShutdownQueued",
       "witnessShutdownStream",
-      "witnessPanicPlace",
-      "witnessUnfair",
+      "witnessPanicCleanup",
+      "witnessBackToBack",
       "witnessQueue",
       "witnessCancelLive",
       "witnessLeaveLive",

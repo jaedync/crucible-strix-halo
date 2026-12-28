@@ -5,7 +5,7 @@ This folder holds a checked model of one HTTP request in `crucible-server`, from
 model on the real `Handler`.
 Parent: [tests/formal/README.md](../README.md).
 
-**State:** the model follows `syncCommit` in `fv.json` (`fd379af`, 2026-12-28). It found three defects of low severity. All three are open.
+**State:** all three findings below are fixed in `crucible-server`. All 17 properties pass in TLC (`code`: 5,022,428 distinct states) and replay. Update `syncCommit` in `fv.json` after merge.
 
 ## Promise
 
@@ -56,11 +56,11 @@ A request goes through these segments. The names are the values of `pc`.
 
 | Property | Meaning | Changes that break it |
 | --- | --- | --- |
-| `oneHead` | The connection gets at most one status line. | `head-twice`, `json-in-stream`, `last-resort-json`, `choice-writes-head`, finding 3 |
+| `oneHead` | The connection gets at most one status line. | `head-twice`, `last-resort-json`, `choice-writes-head`, `defect-second-status-after-reset` |
 | `oneEnd` | The reply has at most one end: `[DONE]` or one JSON body. | `choice-writes-done` |
 | `headFirst` | No body byte goes out before the status line. | `early-keepalive` |
 | `endLast` | No byte goes out after the end. | `frame-after-done` |
-| `answered` | A client that stays gets one status line and one end, unless its thread had a panic. | `no-done` |
+| `answered` | A client that stays gets one status line and one end, unless its thread had a panic. | `no-done`, `json-in-stream` |
 | `noFalse200` | An invalid grammar of the client never gives a 200. | `head-before-grammar`, `design-mark-on-pending` |
 | `only400ForGrammar` | Only an invalid grammar of the client gives a 400. | `implicit-refusal` |
 | `implicitGoesOn` | No refusal of an open ends a job with an implicit grammar before its first token. | `implicit-busy` |
@@ -77,68 +77,44 @@ A request goes through these segments. The names are the values of `pc`.
 `noStrand` is a safety property. It says that a waiting handler has a live job, an event, or a cancel. The model has no fairness rule
 and no temporal property.
 
-## Findings
+## Findings (fixed)
 
-Each finding is a promise that the code at `syncCommit` breaks. The option `--max-requests-per-client`, which is off by default, is
-necessary for finding 2 and for the first part of finding 1. `fv.json` keeps each one as a check that expects the violation. A fix
-changes a file in `covers`, and the replay fails until the model has the fix.
+Each finding below broke a promise in the pre-fix code at `fd379af`. `fv.json` keeps each pre-fix behavior as a `defect-*` check that expects the violation when reverted.
 
-Two ignored tests show the findings on the real code. Findings 1 and 2 use the real listener:
+All three regression tests run in the default suite:
 
 ```sh
-cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model -- --ignored --nocapture
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model
 ```
 
-### Finding 1: a panic keeps the place of the client
+### Finding 1: a panic keeps the place of the client (fixed)
 
-Severity: low. It needs a panic in a handler thread, and the suite knows no request that causes one.
-Checks: `finding-place-lost-on-panic`, `finding-job-outlives-panic`.
+Severity: low (historical). Regression checks: `defect-place-lost-on-panic`, `defect-job-outlives-panic`.
 
-1. The server runs with `--max-requests-per-client 1`. A request takes the place (`handler.rs:929`).
-2. The handler thread has a panic while it waits for an event. The thread unwinds.
-3. The connection slot goes back (`SlotPermit`, `listener.rs:277-304`), and the list entry goes too (`active_requests.rs:191-196`).
-4. The code that returns the place is after the unwound call (`handler.rs:839-841`), so it does not run.
-5. The next request of this client gets a 429, and each one after it, until the server starts again.
+1. The server runs with `--max-requests-per-client 1`. A request takes a `ClientPermit`.
+2. In pre-fix code, a panic skipped the manual `release_client` call and kept the client slot until restart.
+3. A panic after `settle()` also found no entry in `ActiveRequests`, so no code cancelled the job.
 
-In the ignored test, all 1,000 requests after the panic get a 429, and `client_requests()` still counts one open request.
+Fix: `Service::admit_client` returns an RAII `ClientPermit` stored in `Tracked`. `Tracked::drop` releases the permit and cancels unsettled or unstopped jobs on unwind. Both `placeReturned` and `noOrphanJob` hold in `code`.
 
-The second check shows the same gap for a job. A stop string ends the reply before the engine does. The entry leaves the list at
-`handler.rs:1210`. A panic after that point finds no entry, so nothing cancels the job. It keeps its slot
-until its own end, or until its full event queue reaches the output timeout (30 s by default).
+### Finding 2: a client gets a 429 after a complete reply (fixed)
 
-Proposed fix: one drop guard in `do_post` that cancels `wire.jobs` and calls `release_client`. The check `assume-fixes` has this guard,
-and both properties then hold.
+Severity: low (historical). Regression check: `defect-429-after-complete-reply`.
 
-### Finding 2: a client gets a 429 after a complete reply
+1. In pre-fix code, a stream sent `[DONE]` before `release_client` ran.
+2. A client sending its next request immediately after `[DONE]` hit a 429 under `--max-requests-per-client 1`.
 
-Severity: low. The window is short, and a client that obeys `Retry-After` recovers.
-Check: `finding-429-after-complete-reply`.
+Fix: `Tracked::settle()` releases the `ClientPermit` before final reply bytes go out, and utility POST routes release it before `send_json`. `fair429` holds in `code`, and 500 back-to-back loopback requests return 200 with zero 429s.
 
-1. The server runs with `--max-requests-per-client 1`. A stream sends `[DONE]` (`response.rs:1144`).
-2. The client reads the end and sends its next request on a new connection.
-3. The first handler thread still cancels its jobs and drops its entry (`handler.rs:835-838`).
-4. The new request reads the counter before `release_client` runs (`handler.rs:839-841`). It gets a 429.
+### Finding 3: a second status line after a reset (fixed)
 
-The ignored test (debug build, loopback) sends 5,000 requests. Each one waits for the end of the last reply. In three runs, 297, 372 and 471
-of them got a 429.
+Severity: low (historical). Regression check: `defect-second-status-after-reset`.
 
-Proposed fix: give the place back before the last write. The entry already leaves the list before that write. The check `assume-fixes`
-returns the place at that point, and `fair429` then holds.
+1. A stream with no grammar has its job, and an API cancel arrives.
+2. The client resets the connection between `send_response(200)` and `end_headers()`, leaving `headers_sent` false while `wire.response_started` is true.
+3. In pre-fix code, `end_cancelled` wrote a second 499 status line.
 
-### Finding 3: a second status line after a reset
-
-Severity: low. The client is gone, so only the access log shows it.
-Check: `finding-second-status-after-reset`.
-
-1. A stream with no grammar has its job. An operator cancels the request with the API.
-2. The client resets the connection. The handler sends the 200 (`response.rs:428`), and the end of the headers fails (`response.rs:435`).
-3. `headers_sent` stays false, although `wire.response_started` is true.
-4. The handler reads the cancel. It takes the branch for a reply with no status line (`handler/requests.rs:153-157`).
-5. The connection gets a second status line, 499. The access log then has two statuses for one request.
-
-The ignored test prints `[200, 499]` for one request on the real `Handler`.
-
-Proposed fix: in `end_cancelled`, send no JSON when `wire.response_started` is true. `last_resort` already has this rule (`handler.rs:371`).
+Fix: `end_cancelled` and `send_api_error` skip JSON output when `wire.response_started` is true. `oneHead` holds in `code-head-fails`, and `a_reset_in_the_head_of_a_cancelled_stream` records `[200]`.
 
 ## The early 200 (#379)
 
@@ -160,16 +136,15 @@ The design depends on two rules:
 
 ## Bounds and results
 
-Quint 0.33.1 and TLC, 2026-12-28. All 35 checks gave the expected result.
+Quint 0.33.1 and TLC, 2026-12-28.
 
 | Check | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
-| `code` | two requests, the code | 3,617,432 | 34 |
-| `code-one` | one request, the code | 129,908 | 22 |
-| `code-choices` | one request with two choices, the code | 4,118,272 | 36 |
-| `code-without-panic` | two requests, no panic, also `noOrphanJob` and `placeReturned` | 2,952,888 | 34 |
-| `assume-fixes` | two requests, the fixes of findings 1 and 2, all properties | 4,401,060 | 34 |
-| `today-silent` | one request, the fact `silentUntilEvent` | 129,908 | 22 |
+| `code` | two requests, fixed code, all 17 properties | 5,022,428 | 34 |
+| `code-one` | one request, fixed code, all 17 properties | 127,916 | 22 |
+| `code-head-fails` | one request with broken headers (`HEAD_FAILS = true`), all 17 properties | 132,830 | 22 |
+| `code-choices` | one request with two choices, fixed code | 4,118,272 | 36 |
+| `today-silent` | one request, the fact `silentUntilEvent` | 127,916 | 22 |
 | `design-early-200` | one request, the early-200 design | 140,262 | 22 |
 | `design-early-200-choices` | two choices, the early-200 design | 5,055,770 | 36 |
 
@@ -203,13 +178,13 @@ all its orders.
 | Change | What the replay sees |
 | --- | --- |
 | `head-before-grammar` | a 200 before the first event of a request with a grammar |
-| `head-twice`, `json-in-stream`, `last-resort-json` | a second status line |
+| `head-twice`, `last-resort-json` | a second status line |
+| `json-in-stream`, `silent-stream-error` | an open stream that ends with no error event |
 | `early-keepalive` | a comment before the status line |
 | `no-done` | a stream without its end |
 | `no-settle`, `entry-stays`, `entry-outlives-panic` | an entry that stays in the list |
 | `settle-ignores-cancel`, `cancel-forgotten` | a cancelled request without its 499 |
 | `deaf-to-cancel`, `deaf-to-leave` | a handler that waits on after a cancel, or after the client left |
-| `silent-stream-error` | an open stream that ends with no error event |
 | `late-job-runs-on`, `jobs-run-on` | a job that nobody stops |
 | `place-kept`, `one-place-more` | a wrong counter of the client, or no 429 |
 
@@ -219,8 +194,7 @@ The 20 witnesses make sure that the traces contain the rare cases:
 - a cancel or a lost client while the job still runs,
 - a cancel before the job joins, and a cancel after the last event,
 - a timeout, and a shutdown in the queue or in the stream,
-- a broken last write, and a panic, and
-- findings 1 and 2.
+- a broken last write, a panic with cleanup, and back-to-back replies with one client permit.
 
 ## What the suite covers by model only
 
@@ -245,7 +219,7 @@ The model depends on three platform rules:
 
 - A panic unwinds the thread. The Cargo profiles set no other panic strategy.
 - `client_gone` and a failed write are the only signs of a client that left. Either can come late, and the model lets both do so.
-- A client that sees the last bytes can act at once. The ignored test shows this on loopback.
+- A client that sees the last bytes can act at once. The loopback test `the_place_of_a_client_on_the_real_listener` exercises this directly.
 
 ## Run it
 

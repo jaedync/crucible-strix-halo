@@ -141,6 +141,28 @@ pub struct Service {
     pub canary_header: bool,
 }
 
+/// RAII permit holding one open request slot for a normalized client address (`--max-requests-per-client`).
+pub struct ClientPermit<'s> {
+    service: &'s Service,
+    key: Option<String>,
+}
+
+impl std::fmt::Debug for ClientPermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientPermit").field("key", &self.key).finish()
+    }
+}
+
+impl Drop for ClientPermit<'_> {
+    fn drop(&mut self) {
+        self.service.release_key(&self.key);
+    }
+}
+
+fn client_key(address: &Option<String>) -> Option<String> {
+    address.as_deref().map(|a| crate::listener::address_key(Some(a)))
+}
+
 /// The Python type name of a failure, for the lines that name only the type.
 pub fn fail_kind(fail: &Fail) -> String {
     match fail {
@@ -346,30 +368,32 @@ impl Service {
         self.backend.model_vocab()
     }
 
-    /// Service.admit_client: count one open request of this address, or 429.
-    pub fn admit_client(&self, address: &Option<String>) -> Result<bool, ApiError> {
+    /// Service.admit_client: count one open request of this normalized address, or 429.
+    /// Returns an RAII `ClientPermit` when `--max-requests-per-client` is enabled, or `None` when disabled.
+    pub fn admit_client(&self, address: &Option<String>) -> Result<Option<ClientPermit<'_>>, ApiError> {
         if self.opt.max_requests_per_client == 0 {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut map = self.client_requests.lock().unwrap();
-        let open = map.get(address).copied().unwrap_or(0);
+        let key = client_key(address);
+        let mut map = self.client_requests.lock().unwrap_or_else(|e| e.into_inner());
+        let open = map.get(&key).copied().unwrap_or(0);
         if open >= self.opt.max_requests_per_client {
             let mut err = ApiError::status("This client has too many open requests. Try again later.", 429)
                 .with_code("rate_limit_exceeded");
             err.headers.push(("Retry-After".into(), "1".into()));
             return Err(err);
         }
-        map.insert(address.clone(), open + 1);
-        Ok(true)
+        map.insert(key.clone(), open + 1);
+        Ok(Some(ClientPermit { service: self, key }))
     }
 
-    pub fn release_client(&self, address: &Option<String>) {
-        let mut map = self.client_requests.lock().unwrap();
-        let left = map.get(address).copied().unwrap_or(1) - 1;
+    fn release_key(&self, key: &Option<String>) {
+        let mut map = self.client_requests.lock().unwrap_or_else(|e| e.into_inner());
+        let left = map.get(key).copied().unwrap_or(1) - 1;
         if left > 0 {
-            map.insert(address.clone(), left);
+            map.insert(key.clone(), left);
         } else {
-            map.remove(address);
+            map.remove(key);
         }
     }
 

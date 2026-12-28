@@ -34,7 +34,11 @@ CHANGES = {
         RESPONSE, 'if !self.request.stream || self.headers_sent {', 'self.headers_sent', '(self.headers_sent && !ON)'),
     'json-in-stream': (HANDLER, 'let started = started || self.output', 'started ||', '!ON &&'),
     'last-resort-json': (
-        HANDLER, 'if !self.wire.response_started {\n            let body', 'if !', 'if ON || !'),
+        HANDLER,
+        'let failure = ApiError::status("The server could not process the request.", 500);\n        if !self.wire.response_started {\n            let body',
+        'if !',
+        'if ON || !',
+    ),
     'early-keepalive': (
         HANDLER, '|o| o.headers_sent && !o.is_choice()', 'o.headers_sent', '(ON || o.headers_sent)'),
     'deaf-to-cancel': (HANDLER, f'fn idle(&mut self) -> Res<()> {{\n        {CHECK}', CHECK, f'if !ON {{ {CHECK} }}'),
@@ -48,9 +52,14 @@ CHANGES = {
     'cancel-forgotten': (HANDLER, 'Err(fail) if cancelled =>', 'cancelled', 'cancelled && !ON'),
     'late-job-runs-on': (REGISTRY, 'if self.is_cancelled() {\n            job.cancel();', CANCEL, STOP_JOB),
     'jobs-run-on': (
-        HANDLER, CANCEL + '\n        }\n        self.tracked = Default::default();', CANCEL, STOP_JOB),
+        HANDLER, CANCEL + '\n        }\n        self.tracked.finish();', CANCEL, STOP_JOB),
     'entry-outlives-panic': (REGISTRY, DROP, DROP, f'if !ON {{ {DROP} }}'),
-    'place-kept': (HANDLER, 'if admitted {\n            self.service.release_client', 'admitted', 'admitted && !ON'),
+    'place-kept': (
+        SERVICE,
+        'impl Drop for ClientPermit<\'_> {\n    fn drop(&mut self) {\n        self.service.release_key(&self.key);',
+        'self.service.release_key(&self.key);',
+        'if !ON { self.service.release_key(&self.key); }',
+    ),
     'one-place-more': (
         SERVICE, 'if open >= self.opt.max_requests_per_client {', 'client {', 'client + i64::from(ON) {'),
 }

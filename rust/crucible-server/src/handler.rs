@@ -33,7 +33,8 @@ pub use retry::RETRY_ROOM_FLOOR;
 
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
-pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+pub const DRAIN_LIMIT_BYTES: u64 = 64 * 1024;
+pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
 pub const LOGGED_PATHS: [&str; 16] = [
@@ -115,7 +116,7 @@ pub fn error_body(error: &ApiError) -> Value {
 pub fn declared_length(headers: Option<&Headers>) -> Option<u64> {
     let headers = headers?;
     let lengths = headers.get_all("Content-Length");
-    if headers.get("Transfer-Encoding").is_some_and(|v| !v.is_empty()) || lengths.len() != 1 {
+    if !headers.get_all("Transfer-Encoding").is_empty() || lengths.len() != 1 {
         return None;
     }
     let l = lengths[0];
@@ -221,6 +222,8 @@ pub fn next_event(
 
 pub struct Handler<'s> {
     pub service: &'s Service,
+    /// Declared before `wire` so `Tracked::drop` cancels jobs while `wire.jobs` still owns strong `JobRef`s.
+    tracked: requests::Tracked<'s>,
     pub wire: Wire,
     pub req: Incoming,
     pub output: Option<CompletionResponse>,
@@ -237,7 +240,6 @@ pub struct Handler<'s> {
     choice_tokens: usize,
     /// The request of this choice (n > 1).
     group: Option<Arc<choices::Group>>,
-    tracked: requests::Tracked<'s>,
     pro_ready: Option<crate::pro::recipe::Ready>,
     pro_worker: bool,
     /// The thoughts that the server closed.
@@ -259,6 +261,7 @@ impl<'s> Handler<'s> {
     pub fn new(service: &'s Service, wire: Wire, req: Incoming) -> Handler<'s> {
         let handler = Handler {
             service,
+            tracked: Default::default(),
             wire,
             req,
             output: None,
@@ -270,7 +273,6 @@ impl<'s> Handler<'s> {
             client_checked: monotonic(),
             choice_tokens: 0,
             group: None,
-            tracked: Default::default(),
             pro_ready: None,
             pro_worker: false,
             closed_thoughts: 0,
@@ -397,6 +399,13 @@ impl<'s> Handler<'s> {
         Ok(())
     }
 
+    fn reject_transfer_encoding(&self) -> Result<(), ApiError> {
+        if !self.headers().get_all("Transfer-Encoding").is_empty() {
+            return Err(ApiError::new("Use Content-Length. Chunked request bodies are not supported."));
+        }
+        Ok(())
+    }
+
     fn error_body(&self, error: &ApiError) -> Value {
         match &self.adapter {
             Some(a) => a.error_body(error),
@@ -428,17 +437,19 @@ impl<'s> Handler<'s> {
         }
         let result = if started {
             self.stream_error(&error)
-        } else {
+        } else if !self.wire.response_started {
             let body = self.error_body(&error);
             let mut headers = error.headers;
             if error.status == 429 && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("retry-after")) {
                 headers.push(("Retry-After".into(), "1".into()));
             }
             let r = self.wire.send_json(error.status, &body, &headers);
-            if r.is_ok() {
+            if r.is_ok() && !matches!(error.status, 401 | 403) {
                 self.discard_sent_body();
             }
             r
+        } else {
+            Ok(())
         };
         // Error output has the same disconnect semantics as successful output.
         let _ = result;
@@ -464,6 +475,7 @@ impl<'s> Handler<'s> {
         if path != "/health" {
             self.authorize()?;
         }
+        self.reject_transfer_encoding()?;
         let service = self.service;
         if path == "/v1/crucible/trace" {
             let since = trace_since(query)?;
@@ -560,31 +572,24 @@ impl<'s> Handler<'s> {
         }
     }
 
-    /// SH-2: read the rest of a refused body before the close.
+    /// SH-2: read the rest of a refused body before the close, bounded by size and time.
     fn discard_body(&mut self) {
         if self.body_read {
             return;
         }
         self.body_read = true;
-        let Some(mut length) = declared_length(self.req.headers.as_ref()) else { return };
+        let Some(length) = declared_length(self.req.headers.as_ref()) else { return };
         if length > DRAIN_LIMIT_BYTES {
             return;
         }
-        while length > 0 {
-            match self.wire.conn.read_body(length.min(1 << 16) as usize) {
-                Ok(chunk) if !chunk.is_empty() => length -= chunk.len() as u64,
-                _ => return,
-            }
-        }
+        self.wire.conn.drain_body(length as usize, DRAIN_TIMEOUT);
     }
 
     fn read_body(&mut self) -> Res<Value> {
         self.local_host()?;
         self.authorize()?;
+        self.reject_transfer_encoding()?;
         let headers = self.headers();
-        if headers.get("Transfer-Encoding").is_some_and(|v| !v.is_empty()) {
-            return Err(ApiError::new("Use Content-Length. Chunked request bodies are not supported.").into());
-        }
         let lengths = headers.get_all("Content-Length");
         if lengths.len() != 1 || !lengths[0].is_ascii() || !crate::api::py_isdecimal(lengths[0]) {
             return Err(ApiError::status("A valid ASCII Content-Length is required.", 411).into());
@@ -664,6 +669,7 @@ impl<'s> Handler<'s> {
         let chat = crate::anthropic::chat_body(&body)?;
         let request = self.chat_request(chat, Some(crate::anthropic::FORMAT_FIELD), crate::anthropic::RENDER_STRICT)?;
         let (ids, _) = self.service.prompt_ids(&request)?;
+        self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(dict! {"input_tokens" => ids.len()}), &[])
     }
 
@@ -725,6 +731,7 @@ impl<'s> Handler<'s> {
         reply.insert("schema_version".into(), Value::Int(1));
         reply.insert("supported".into(), Value::Bool(supported));
         reply.insert("model".into(), Value::str(&self.service.opt.model));
+        self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(reply), &[])
     }
 
@@ -782,6 +789,7 @@ impl<'s> Handler<'s> {
         } else {
             return Err(ApiError::param("Send content (text or token IDs) or messages.", "content").into());
         }
+        self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(dict! {"tokens" => ints(&ids)}), &[])
     }
 
@@ -795,6 +803,7 @@ impl<'s> Handler<'s> {
         let request = self.chat_request(body, None, true)?;
         let (request, _, _) = self.service.plan(&request)?;
         let text = self.service.prompt_text(&request)?;
+        self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(dict! {"prompt" => text}), &[])
     }
 
@@ -807,10 +816,9 @@ impl<'s> Handler<'s> {
         let address = self.wire.conn.client_address();
         let route = self.req.path.split('?').next().unwrap_or("").to_string();
         self.adapter = adapter_for(&route);
-        let mut admitted = false;
         let mut started = false;
         let mut finished: Option<(Request, Vec<i64>)> = None;
-        let result = self.post_body(&address, &route, &mut admitted, &mut started, &mut finished);
+        let result = self.post_body(&address, &route, &mut started, &mut finished);
         let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
         let cancelled = result.is_err() && self.tracked.settle().is_err();
         let outcome = match result {
@@ -835,10 +843,7 @@ impl<'s> Handler<'s> {
         for job in &self.wire.jobs {
             job.cancel();
         }
-        self.tracked = Default::default();
-        if admitted {
-            self.service.release_client(&address);
-        }
+        self.tracked.finish();
         if let Some((request, prompt_ids)) = finished {
             self.capture(&request, &prompt_ids);
         }
@@ -874,15 +879,15 @@ impl<'s> Handler<'s> {
         &mut self,
         address: &Option<String>,
         route: &str,
-        admitted: &mut bool,
         started: &mut bool,
         finished: &mut Option<(Request, Vec<i64>)>,
     ) -> Res<()> {
         let service = self.service;
-        if service.api_key.is_some() {
-            self.local_host()?;
-            self.authorize()?;
-        }
+        self.local_host()?;
+        self.authorize()?;
+        self.reject_transfer_encoding()?;
+        let permit = service.admit_client(address)?;
+        self.tracked.set_permit(permit);
         match route {
             COUNT_TOKENS_PATH => return self.count_tokens(),
             "/tokenize" | "/v1/tokenize" => return self.tokenize(),
@@ -926,7 +931,6 @@ impl<'s> Handler<'s> {
             request = adapter.prompt_request(request, &self.api_body)?;
         }
         let pro = self.pro_recipe(&request, &body, &options)?;
-        *admitted = service.admit_client(address)?;
         self.track(route, &request);
         if let Some(recipe) = pro {
             return self.serve_pro(&request, recipe, adapted);

@@ -76,7 +76,7 @@ impl Entry {
         lock(&self.jobs).iter().filter_map(Weak::upgrade).collect()
     }
 
-    fn cancel_jobs(&self) {
+    pub(crate) fn cancel_jobs(&self) {
         self.live_jobs().iter().for_each(|job| job.cancel());
     }
 

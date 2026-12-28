@@ -3,6 +3,7 @@ use crate::api::text_content;
 use crate::dict;
 use crate::error::ApiError;
 use crucible_chat::{Dict, Value};
+use std::collections::HashSet;
 
 fn name_ok(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -311,7 +312,7 @@ pub fn chat_messages(
     }
     let mut messages = vec![];
     let mut pending: Vec<(String, String)> = vec![];
-    let mut seen: Vec<String> = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
     let order_images =
         vision.is_some_and(|v| crate::vision::VisionSettings::from_value(v).is_ok_and(|s| s.reorder_tool_results));
     let mut replies = Vec::new();
@@ -339,10 +340,9 @@ pub fn chat_messages(
         if let Some(Value::List(calls)) = message.get("tool_calls") {
             for call in calls {
                 let id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                if seen.contains(&id) {
+                if !seen.insert(id.clone()) {
                     return Err(ApiError::param("Tool call IDs must be unique in the conversation.", "messages"));
                 }
-                seen.push(id.clone());
                 let name =
                     call.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
                 if let Some(entry) = pending.iter_mut().find(|(k, _)| *k == id) {
@@ -463,5 +463,60 @@ mod tests {
             })]
         })]);
         assert!(chat_messages(Some(&bad_calls), None, &mut vec![]).is_err());
+    }
+
+    #[test]
+    fn m2_large_tool_call_history_validates_and_rejects_tail_duplicate() {
+        // 100 assistant turns x 128 calls = 12,800 unique tool calls + 12,800 tool results.
+        let turns = 100usize;
+        let per_turn = 128usize;
+        let mut items = Vec::with_capacity(1 + turns * (1 + per_turn) + 2);
+        items.push(Value::Dict(dict! {"role" => "user", "content" => "run batch"}));
+        let mut seq = 0usize;
+        for _ in 0..turns {
+            let mut calls = Vec::with_capacity(per_turn);
+            let mut ids = Vec::with_capacity(per_turn);
+            for _ in 0..per_turn {
+                let id = format!("call_{seq}");
+                seq += 1;
+                calls.push(Value::Dict(dict! {
+                    "id" => id.as_str(),
+                    "type" => "function",
+                    "function" => dict! {"name" => "ping", "arguments" => "{}"}
+                }));
+                ids.push(id);
+            }
+            items.push(Value::Dict(dict! {"role" => "assistant", "content" => "", "tool_calls" => calls}));
+            for id in ids {
+                items.push(Value::Dict(dict! {
+                    "role" => "tool",
+                    "tool_call_id" => id.as_str(),
+                    "name" => "ping",
+                    "content" => "ok"
+                }));
+            }
+        }
+        let valid = chat_messages(Some(&Value::List(items.clone())), None, &mut vec![]).expect("12,800 unique calls");
+        assert_eq!(valid.len(), items.len());
+
+        // Appending a duplicate of the very first call ID at the tail must be rejected with HTTP 400.
+        items.push(Value::Dict(dict! {
+            "role" => "assistant",
+            "content" => "",
+            "tool_calls" => vec![Value::Dict(dict! {
+                "id" => "call_0",
+                "type" => "function",
+                "function" => dict! {"name" => "ping", "arguments" => "{}"}
+            })]
+        }));
+        items.push(Value::Dict(dict! {
+            "role" => "tool",
+            "tool_call_id" => "call_0",
+            "name" => "ping",
+            "content" => "dup"
+        }));
+        let err = chat_messages(Some(&Value::List(items)), None, &mut vec![]).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.message, "Tool call IDs must be unique in the conversation.");
     }
 }

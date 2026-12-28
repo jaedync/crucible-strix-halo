@@ -9,8 +9,9 @@ module httpReplyOwnership {
   pure val GATE = "event" // "event": the code. "accepted": the early-200 design of issue 379.
   pure val PANICS = true // listener.rs:277-278. A handler thread can unwind.
   pure val HEAD_FAILS = false // true: the connection can break between the status line and the end of the headers.
-  pure val PLACE_GUARD = false // true: assume a drop guard for the client place and the jobs.
-  pure val EARLY_RELEASE = false // true: assume that the client place goes back before the last write.
+  pure val PLACE_GUARD = true // true: Tracked::drop cancels jobs and releases ClientPermit on unwind.
+  pure val EARLY_RELEASE = true // true: Tracked::settle releases ClientPermit before final reply bytes.
+  pure val GUARD_RESPONSE_STARTED = true // true: end_cancelled and send_api_error skip JSON when response_started is true.
 
   // st: none, queued, compiling (refused open, waits), leased (holds a slot), over (the scheduler forgot it).
   type Job = { st: str, grammar: bool, joined: bool, cancelled: bool, accepted: bool, sent: int, events: List[str] }
@@ -204,12 +205,14 @@ module httpReplyOwnership {
     all { x.pc == "fanin", CHOICES.forall(i => x.threads.get(i) == "over"), become(r, { ...x, pc: "fail" }) }
   }
 
-  // handler.rs:1163,1210; handler/choices.rs:242; active_requests.rs:185-188. The entry goes before the end of the reply.
+  // handler.rs:1163,1210; handler/choices.rs:242; handler/requests.rs; active_requests.rs:185-188.
+  // The entry and the client permit leave before the end of the reply.
   action settle(r: int): bool = {
     val x = q.get(r)
+    val released = { ...x, place: x.place and not(EARLY_RELEASE) }
     all {
       x.pc == "concluded",
-      become(r, if (seen(x)) fails(x, "gone") else { ...x, pc: "deliver", reg: "settled" }),
+      become(r, if (seen(x)) fails(released, "gone") else { ...released, pc: "deliver", reg: "settled" }),
     }
   }
 
@@ -225,26 +228,28 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:814-834; handler/requests.rs:110-115,139-149. The error is in hand. A cancel that came first decides the reply.
+  // handler.rs:814-834; handler/requests.rs. The error is in hand. A cancel that came first decides the reply.
   action failSettle(r: int): bool = {
     val x = q.get(r)
     val fault = x.err == "fault"
     all {
       x.pc == "fail",
       become(r, { ...x, reg: if (x.reg == "listed") "settled" else x.reg,
+        place: x.place and not(EARLY_RELEASE),
         err: if (seen(x) and not(fault)) "e499" else x.err, pc: if (fault and not(seen(x))) "closing" else "reply" }),
     }
   }
 
   pure val CODES = Map("e400" -> 400, "e429" -> 429, "e499" -> 499, "e500" -> 500, "e503" -> 503)
-  // handler.rs:415-446,814; handler/requests.rs:150-158. JSON with a status, or an error in the open stream.
+  // handler.rs:415-446,814; handler/requests.rs. JSON with a status, or an error in the open stream.
   action reply(r: int): bool = {
     val x = q.get(r)
     val started = x.head
+    val replyFresh = x.heads == 0 or not(GUARD_RESPONSE_STARTED)
     all {
       x.pc == "reply",
       become(r, { ...(if (not(CODES.keys().contains(x.err))) x else if (started) finishReply(x)
-        else finishReply(status(x, CODES.get(x.err)))), pc: "closing" }),
+        else if (replyFresh) finishReply(status(x, CODES.get(x.err))) else x), pc: "closing" }),
     }
   }
 
@@ -446,8 +451,8 @@ module httpReplyOwnership {
   val witnessStop = never(x => over(x) and x.full and x.jobs.get(0).st == "leased")
   val witnessShutdownQueued = not(sys.down) or never(x => over(x) and x.status == 503 and x.jobs.get(0).joined and x.jobs.get(0).sent == 0)
   val witnessShutdownStream = not(sys.down) or never(x => over(x) and x.err == "e503" and x.head and x.grammar != "explicit")
-  val witnessPanicPlace = never(x => over(x) and x.crashed and x.place)
-  val witnessUnfair = never(x => over(x) and x.unfair)
+  val witnessPanicCleanup = never(x => over(x) and x.crashed and not(x.place))
+  val witnessBackToBack = not(q.get(1).full and q.get(2).full and sys.places == 1)
   def idles(x: Req): bool = x.pc == "fail" and x.jobs.get(0).joined and live(x.jobs.get(0))
   val witnessCancelLive = never(x => idles(x) and x.err == "gone" and x.here)
   val witnessLeaveLive = never(x => idles(x) and x.err == "gone" and not(x.here) and x.reg == "listed")

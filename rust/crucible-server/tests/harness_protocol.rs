@@ -251,8 +251,7 @@ fn disconnect_cancels_the_job_and_releases_admission() {
         assert!(!reply.output.contains("[DONE]"));
         assert!(job.is_cancelled());
         let address = Some("local".to_owned());
-        assert!(svc.admit_client(&address).unwrap());
-        svc.release_client(&address);
+        assert!(svc.admit_client(&address).unwrap().is_some());
     }
 }
 
@@ -362,8 +361,7 @@ proptest::proptest! {
         assert_eq!(reply.status, 200, "{}", reply.output);
         assert!(job.is_cancelled());
         let address = Some("local".to_owned());
-        assert!(svc.admit_client(&address).unwrap());
-        svc.release_client(&address);
+        assert!(svc.admit_client(&address).unwrap().is_some());
         let mut saw_error = false;
         for (i, frame) in reply.output.split_terminator("\n\n").enumerate() {
             assert!(!saw_error);
