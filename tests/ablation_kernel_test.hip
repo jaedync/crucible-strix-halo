@@ -122,9 +122,60 @@ void CheckRank2(int R, int ldh, uint32_t stock = 0, bool zero_b = false) {
   for (float* p : {dy, dab, dpost, dH}) HIP_OK(hipFree(p));
 }
 
+// The fp16 residual stream of a bulk prefill: the same y - dot(y, a) b, added in fp32 to the stored half and stored
+// back clamped and rounded to nearest even (Fp16ResidualAdd4).
+void CheckFp16(int R, int ldh) {
+  std::vector<float> a = Values(kHidden, 1.f, 501);
+  double n = 0;
+  for (float v : a) n += double(v) * v;
+  for (float& v : a) v = float(v / std::sqrt(n));
+  std::vector<float> ab(a);
+  for (float v : a) ab.push_back(1.5f * v);
+  std::vector<float> y = Values((size_t)R * kHidden, 4.f, 502 + R);
+  for (int i = 0; i < kHidden; i += 97) y[i] = 7e4f;  // row 0 overflows fp16 in places: the store must clamp
+  const std::vector<float> post = Values((size_t)R * kStreams, 3.f, 503 + R), h0 = Values((size_t)R * ldh, 50.f, 504 + R);
+  std::vector<uint16_t> H(h0.size());
+  for (size_t i = 0; i < H.size(); ++i) { const _Float16 h = (_Float16)h0[i]; std::memcpy(&H[i], &h, 2); }
+  std::vector<uint16_t> want(H);
+  for (int r = 0; r < R; ++r) {
+    const float* yr = y.data() + (size_t)r * kHidden;
+    const float c = AblationDotRef(yr, ab.data());
+    for (int d = 0; d < kHidden; ++d) {
+      const float v = std::fmaf(-c, ab[kHidden + d], yr[d]);
+      for (int s = 0; s < kStreams; ++s) {
+        uint16_t* w = &want[(size_t)r * ldh + s * kHidden + d];
+        _Float16 h;
+        std::memcpy(&h, w, 2);
+        h = (_Float16)ClampFp16Range(std::fmaf(post[r * kStreams + s], v, (float)h));
+        std::memcpy(w, &h, 2);
+      }
+    }
+  }
+  float *dy = Device(y), *dab = Device(ab), *dpost = Device(post);
+  uint16_t* dH = Device(H);
+  LaunchAblateWriteFp16(R, dy, dab, dpost, dH, ldh);
+  HIP_OK(hipGetLastError());
+  std::vector<uint16_t> got(H.size());
+  HIP_OK(hipMemcpy(got.data(), dH, got.size() * 2, hipMemcpyDeviceToHost));
+  if (std::memcmp(got.data(), want.data(), got.size() * 2)) {
+    size_t bad = 0, first = got.size();
+    for (size_t i = 0; i < got.size(); ++i)
+      if (got[i] != want[i]) { ++bad; first = std::min(first, i); }
+    std::fprintf(stderr, "FAIL: fp16 R=%d ldh=%d: %zu of %zu differ, first %zu: %04x, not %04x\n", R, ldh, bad, got.size(),
+                 first, got[first], want[first]);
+    std::exit(1);
+  }
+  for (float* p : {dy, dab, dpost}) HIP_OK(hipFree(p));
+  HIP_OK(hipFree(dH));
+}
+
 }  // namespace
 
 int main() {
+  for (int R : {1, 9, 64, 1000}) {
+    CheckFp16(R, kWide);
+    CheckFp16(R, kWide + 64);
+  }
   for (int R : {1, 3, 8, 37}) {
     Check(R, kWide);
     Check(R, kWide + 64);  // padded prefill stride; the padding must stay unchanged
@@ -143,5 +194,5 @@ int main() {
     CheckRank2(R, kWide, 0x5555u & ((1u << R) - 1), false);
     CheckRank2(R, kWide, ((1u << R) - 1) & ~2u, false);
   }
-  std::puts("ablation_kernel_test: ok (rank-1 + rank-2 0-ULP + FP64 parity)");
+  std::puts("ablation_kernel_test: ok (rank-1 + rank-2 + rank-1 fp16 0-ULP + FP64 parity)");
 }

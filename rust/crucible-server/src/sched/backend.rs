@@ -62,8 +62,9 @@ pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
 /// server/backend.py: ENGINE_KEEP_SWITCHES (RA-15: the only CRUCIBLE_* engine switches that serve passes on)
-pub const ENGINE_KEEP_SWITCHES: [&str; 57] = [
+pub const ENGINE_KEEP_SWITCHES: [&str; 58] = [
     "CRUCIBLE_ABLATE",
+    "CRUCIBLE_ABLATE_FP16",
     "CRUCIBLE_ABLATE_MODE",
     "CRUCIBLE_COMPACT_STATE",
     "CRUCIBLE_DECODE_RING",
