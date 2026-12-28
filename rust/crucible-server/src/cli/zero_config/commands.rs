@@ -643,14 +643,8 @@ pub fn run_setup(args: &[String]) -> i32 {
     let dest_base = cfg.dest.clone().or_else(rocm_setup::default_user_runtime_dir);
     let repo_root = crate::version::root();
     let exe_path = std::env::current_exe().ok();
-    let mut private_bases = Vec::new();
-    if let Some(ref db) = dest_base {
-        private_bases.push(db.clone());
-    }
-    private_bases.push(repo_root.join(".crucible").join(rocm_setup::PRIVATE_DIR_NAME));
-    if let Some(parent) = exe_path.as_deref().and_then(Path::parent).and_then(Path::parent) {
-        private_bases.push(parent.join("share/crucible").join(rocm_setup::PRIVATE_DIR_NAME));
-    }
+    let private_bases =
+        rocm_setup::private_runtime_base_candidates(&repo_root, exe_path.as_deref(), cfg.dest.as_deref());
     let ld_env = std::env::var_os("LD_LIBRARY_PATH");
     let rt = rocm_setup::detect_rocm_os(Path::new("/opt/rocm"), ld_env.as_deref(), &private_bases);
     let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));

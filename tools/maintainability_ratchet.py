@@ -99,8 +99,6 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('rust/crucible-chat/src/template.rs', 'environment'): 195,
     ('rust/crucible-server/src/cli/memory_fit.rs', 'deepseekv41_live_workspace_bytes'): 208,
     ('rust/crucible-server/src/cli/native_tokenizer.rs', 'load'): 221,
-    ('rust/crucible-server/src/cli/self_update.rs', 'execute_update'): 157,
-    ('rust/crucible-server/src/cli/self_update.rs', 'stage_and_swap'): 202,
     ('rust/crucible-server/src/response.rs', 'conclude'): 157,
     ('rust/crucible-server/src/rpc.rs', 'control_op'): 163,
     ('rust/crucible-server/src/sched/batch_backend.rs', 'start_inner'): 167,
