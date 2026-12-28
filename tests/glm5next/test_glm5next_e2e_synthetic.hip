@@ -1289,6 +1289,10 @@ std::string Sha256Image(int h, int w, const std::vector<uint8_t>& rgb) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Set runtime memory defaults before any HIP call spawns ROCr threads so plugin serve_start passes its guard.
+  CHECK(setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0) == 0);
+  CHECK(setenv("HSA_USE_SVM", "0", 0) == 0);
+  CHECK(setenv("GPU_PINNED_MIN_XFER_SIZE", "65536", 0) == 0);
   const fs::path tmp = fs::temp_directory_path() / ("crucible_glm5next_e2e_" + std::to_string(::getpid()));
   fs::remove_all(tmp);
   const fs::path ckpt_dir = tmp / "ckpt";
@@ -1837,8 +1841,19 @@ int main(int argc, char** argv) {
       CHECK(srv == nullptr && exit_code == 2);
       CHECK((had_screen ? setenv("CRUCIBLE_HEAD_SCREEN", prior.c_str(), 1) : unsetenv("CRUCIBLE_HEAD_SCREEN")) == 0);
       lines.clear();
-      CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
-      CHECK(srv != nullptr && !lines.empty() && lines[0].find("\"event\":\"ready\"") != std::string::npos);
+      [&]() {
+      const int32_t start_rc = p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code);
+      if (start_rc != CRUCIBLE_OK || srv == nullptr) {
+        std::fprintf(stderr, "FAIL serve_start rc=%d exit=%d\n", start_rc, exit_code);
+        ++g_failures;
+        return;
+      }
+      if (lines.empty()) {
+        std::fprintf(stderr, "FAIL serve_start emitted no ready event\n");
+        ++g_failures;
+      } else {
+        CHECK(lines[0].find("\"event\":\"ready\"") != std::string::npos);
+      }
 
       const std::string open_cmd =
           std::string(R"({"op":"open","request_id":1,"request":{"ids":[3,7,125,11,17,23,29,31,37,41,43,47,53,59,61,67,71,73],"max_tokens":4,"spec":1,"temperature":0.0,"images":[{"offset":2,"height":8,"width":8,"digest":")") +
@@ -1848,11 +1863,21 @@ int main(int argc, char** argv) {
       CHECK(p.serve_command(srv, open2.data(), open2.size()) == CRUCIBLE_OK);
       const std::string pf_cmd = R"({"op":"prefill","request_id":1})";
       CHECK(p.serve_command(srv, pf_cmd.data(), pf_cmd.size()) == CRUCIBLE_OK);
-      CHECK(lines.back().find(R"("cursor":16,)") != std::string::npos);
+      if (!lines.empty()) {
+        CHECK(lines.back().find(R"("cursor":16,)") != std::string::npos);
+      } else {
+        std::fprintf(stderr, "FAIL prefill emitted no progress event for cursor 16\n");
+        ++g_failures;
+      }
       const std::string pf2_cmd = R"({"op":"prefill","request_id":2})";
       CHECK(p.serve_command(srv, pf2_cmd.data(), pf2_cmd.size()) == CRUCIBLE_OK);
       CHECK(p.serve_command(srv, pf_cmd.data(), pf_cmd.size()) == CRUCIBLE_OK);
-      CHECK(lines.back().find(R"("cursor":18,)") != std::string::npos);
+      if (!lines.empty()) {
+        CHECK(lines.back().find(R"("cursor":18,)") != std::string::npos);
+      } else {
+        std::fprintf(stderr, "FAIL prefill emitted no progress event for cursor 18\n");
+        ++g_failures;
+      }
       // Exercise live batched multi-slot concurrent decode (request_ids: [1, 2]) + verify_step!
       const std::string st_batch = R"({"op":"step","request_ids":[1,2]})";
       CHECK(p.serve_command(srv, st_batch.data(), st_batch.size()) == CRUCIBLE_OK);
@@ -2119,6 +2144,7 @@ int main(int argc, char** argv) {
 
       int32_t stop_code = -1;
       CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK && stop_code == 0);
+      }();
 
       // Phase 6 Review M5 plugin regression: 8-stream VerifyStep (max supported streams) completes cleanly!
       {
@@ -2131,20 +2157,25 @@ int main(int argc, char** argv) {
         std::vector<std::string> lines_m5;
         crucible_serve_t* srv_m5 = nullptr;
         int32_t ec_m5 = -1;
-        CHECK(p.serve_start(&scfg_m5, &CollectLine, &lines_m5, &srv_m5, &ec_m5) == CRUCIBLE_OK);
-        for (int b = 1; b <= 8; ++b) {
-          const std::string op = std::string(R"({"op":"open","request_id":)") + std::to_string(b) +
-                                 R"(,"request":{"ids":[5,13,19,23,29],"max_tokens":4,"spec":1,"temperature":0.0}})";
-          CHECK(p.serve_command(srv_m5, op.data(), op.size()) == CRUCIBLE_OK);
-          const std::string pf = std::string(R"({"op":"prefill","request_id":)") + std::to_string(b) + "}";
-          CHECK(p.serve_command(srv_m5, pf.data(), pf.size()) == CRUCIBLE_OK);
+        const int32_t rc_m5 = p.serve_start(&scfg_m5, &CollectLine, &lines_m5, &srv_m5, &ec_m5);
+        if (rc_m5 != CRUCIBLE_OK || srv_m5 == nullptr) {
+          std::fprintf(stderr, "FAIL 8-stream serve_start rc=%d exit=%d\n", rc_m5, ec_m5);
+          ++g_failures;
+        } else {
+          for (int b = 1; b <= 8; ++b) {
+            const std::string op = std::string(R"({"op":"open","request_id":)") + std::to_string(b) +
+                                   R"(,"request":{"ids":[5,13,19,23,29],"max_tokens":4,"spec":1,"temperature":0.0}})";
+            CHECK(p.serve_command(srv_m5, op.data(), op.size()) == CRUCIBLE_OK);
+            const std::string pf = std::string(R"({"op":"prefill","request_id":)") + std::to_string(b) + "}";
+            CHECK(p.serve_command(srv_m5, pf.data(), pf.size()) == CRUCIBLE_OK);
+          }
+          const std::string vs8 = R"({"op":"verify_step","request_ids":[1,2,3,4,5,6,7,8]})";
+          CHECK(p.serve_command(srv_m5, vs8.data(), vs8.size()) == CRUCIBLE_OK);
+          const std::string shut_m5 = R"({"op":"shutdown"})";
+          CHECK(p.serve_command(srv_m5, shut_m5.data(), shut_m5.size()) == CRUCIBLE_OK);
+          int32_t sc_m5 = -1;
+          CHECK(p.serve_stop(srv_m5, &sc_m5) == CRUCIBLE_OK && sc_m5 == 0);
         }
-        const std::string vs8 = R"({"op":"verify_step","request_ids":[1,2,3,4,5,6,7,8]})";
-        CHECK(p.serve_command(srv_m5, vs8.data(), vs8.size()) == CRUCIBLE_OK);
-        const std::string shut_m5 = R"({"op":"shutdown"})";
-        CHECK(p.serve_command(srv_m5, shut_m5.data(), shut_m5.size()) == CRUCIBLE_OK);
-        int32_t sc_m5 = -1;
-        CHECK(p.serve_stop(srv_m5, &sc_m5) == CRUCIBLE_OK && sc_m5 == 0);
       }
 
       ::dlclose(handle);

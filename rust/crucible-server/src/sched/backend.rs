@@ -215,6 +215,13 @@ pub fn engine_environment(environ: &Environ, checkpoint: Option<&Path>) -> (Envi
         for (name, value) in RUNTIME_MEMORY_DEFAULTS_ENV {
             kept.entry(name.to_string()).or_insert_with(|| value.to_string());
         }
+        // Align TMPDIR with pixel_files::temp_dir so C++ temp_directory_path resolves the same staging directory.
+        if crate::vision::pixel_files::TEMP_ENV_NAMES.iter().any(|name| environ.contains_key(*name)) {
+            let resolved = crate::vision::pixel_files::temp_dir_from(environ).to_string_lossy().into_owned();
+            if kept.get("TMPDIR").map(String::as_str) != Some(resolved.as_str()) {
+                kept.insert("TMPDIR".into(), resolved);
+            }
+        }
     }
     if checkpoint.is_some_and(is_hy4) {
         for (name, value) in HY4_ALLOCATOR_ENV {
@@ -524,6 +531,57 @@ mod tests {
         assert_eq!(kept.get("HSA_USERPTR_FOR_PAGED_MEM").map(String::as_str), Some("0"));
         assert_eq!(kept.get("HSA_USE_SVM").map(String::as_str), Some("1"), "explicit override preserved");
         assert_eq!(kept.get("GPU_PINNED_MIN_XFER_SIZE").map(String::as_str), Some("65536"));
+        assert!(!kept.contains_key("TMPDIR"), "bare environment must stay unchanged");
+    }
+
+    #[test]
+    fn engine_environment_aligns_tmpdir_with_pixel_files_temp_dir() {
+        let base = std::env::temp_dir().join(format!("crucible-tmpdir-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("temp_a");
+        let dir_b = base.join("tmp_b");
+        let dir_c = base.join("tempdir_c");
+        let missing = base.join("does_not_exist");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let s_a = dir_a.to_string_lossy().into_owned();
+        let s_b = dir_b.to_string_lossy().into_owned();
+        let s_c = dir_c.to_string_lossy().into_owned();
+        let s_missing = missing.to_string_lossy().into_owned();
+        let make_env = |pairs: &[(&str, &str)]| -> Environ {
+            pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+        };
+
+        // (a) TMPDIR unset with TEMP and TMP set exports TEMP as TMPDIR.
+        let (kept_a, _) = engine_environment(&make_env(&[("TEMP", &s_a), ("TMP", &s_b)]), Some(&base));
+        assert_eq!(kept_a.get("TMPDIR").map(String::as_str), Some(s_a.as_str()));
+
+        // (b) Invalid TMPDIR with valid TEMP exports TEMP as TMPDIR.
+        let (kept_b, _) = engine_environment(&make_env(&[("TMPDIR", &s_missing), ("TEMP", &s_a)]), Some(&base));
+        assert_eq!(kept_b.get("TMPDIR").map(String::as_str), Some(s_a.as_str()));
+
+        // (b2) Only TEMPDIR set exports /tmp so C++ temp_directory_path matches pixel_files.
+        let (kept_b2, _) = engine_environment(&make_env(&[("TEMPDIR", &s_c)]), Some(&base));
+        assert_eq!(kept_b2.get("TMPDIR").map(String::as_str), Some("/tmp"));
+
+        // (b3) Only invalid TMPDIR set exports /tmp.
+        let (kept_b3, _) = engine_environment(&make_env(&[("TMPDIR", &s_missing)]), Some(&base));
+        assert_eq!(kept_b3.get("TMPDIR").map(String::as_str), Some("/tmp"));
+
+        // (c) Valid TMPDIR is preserved.
+        let (kept_c, _) = engine_environment(&make_env(&[("TMPDIR", &s_a), ("TEMP", &s_b)]), Some(&base));
+        assert_eq!(kept_c.get("TMPDIR").map(String::as_str), Some(s_a.as_str()));
+
+        // (d) No temp vars set leaves TMPDIR unset.
+        let (kept_d, _) = engine_environment(&make_env(&[("PATH", "/bin")]), Some(&base));
+        assert!(!kept_d.contains_key("TMPDIR"));
+
+        // (e) Without a checkpoint, TMPDIR is not added.
+        let (kept_e, _) = engine_environment(&make_env(&[("TEMP", &s_a)]), None);
+        assert!(!kept_e.contains_key("TMPDIR"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

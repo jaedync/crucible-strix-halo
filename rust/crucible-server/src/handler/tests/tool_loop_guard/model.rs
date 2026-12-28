@@ -39,8 +39,15 @@ struct Observed {
 
 impl Observed {
     fn sample(&self) {
-        let n = self.record.upgrade().unwrap().0.lock().unwrap().writes.len();
-        self.writes.lock().unwrap()[self.index].push(n);
+        // Stack unwinding cancels active jobs, so recover dropped recorders and poisoned locks without aborting.
+        let Some(record) = self.record.upgrade() else {
+            return;
+        };
+        let n = record.0.lock().unwrap_or_else(|e| e.into_inner()).writes.len();
+        let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = writes.get_mut(self.index) {
+            slot.push(n);
+        }
     }
 }
 
@@ -66,9 +73,12 @@ impl Backend for Engine {
         true
     }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
-        let mut writes = self.writes.lock().unwrap();
-        let index = writes.len();
-        writes.push(Vec::new());
+        let index = {
+            let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+            let index = writes.len();
+            writes.push(Vec::new());
+            index
+        };
         let inner = self.jobs.submit(ids, request, options)?;
         Ok(Arc::new(Observed { inner, index, record: self.record.clone(), writes: self.writes.clone() }))
     }
@@ -309,4 +319,45 @@ fn replay_tool_loop_traces() {
     }
     assert_eq!(total, 272);
     assert!(ran > 0);
+}
+
+#[test]
+fn observed_sample_and_engine_submit_survive_unwind_and_poison() {
+    let seen = Submissions::default();
+    let jobs = Arc::new(Jobs::new("qwen4", &[turn(&["ok"], "stop")], &[], true, seen));
+    let record = Arc::new(Recorder::default());
+    let writes = Writes::default();
+    let engine = Engine { jobs, record: Arc::downgrade(&record), writes: writes.clone() };
+    let req = Request::new("chat", "crucible", 4, 0);
+    let opts = Dict::new();
+
+    // First submit succeeds; second submit panics inside jobs.submit without poisoning writes.
+    let first = engine.submit(&[], &req, &opts).expect("first submit");
+    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = engine.submit(&[], &req, &opts);
+    }));
+    assert!(panic_result.is_err());
+    assert!(!writes.is_poisoned());
+    first.cancel();
+    assert_eq!(writes.lock().unwrap()[0], vec![0]);
+
+    // Poison both locks and drop the recorder; sample() must still return without panicking.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = record.0.lock().unwrap();
+        panic!("poison record");
+    }));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = writes.lock().unwrap();
+        panic!("poison writes");
+    }));
+    let out_of_bounds = Observed {
+        inner: first.clone(),
+        index: 99,
+        record: Arc::downgrade(&record),
+        writes: writes.clone(),
+    };
+    first.cancel();
+    out_of_bounds.sample();
+    drop(record);
+    first.cancel();
 }

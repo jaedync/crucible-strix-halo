@@ -127,13 +127,13 @@
   "512805ec3d9c": "Only movable memory can use CMA memory. GPU memory and the conversation cache cannot use it. With --fit auto (the default), Crucible starts a smaller layout. With --fit off, the start stops. Add kho=off to the kernel command line, then restart.\n  sudo rpm-ostree kargs --append-if-missing=kho=off\n  systemctl reboot\nKeep every parameter that is already there. After the restart, grep CmaFree /proc/meminfo shows 0 kB. If it does not, look for a cma= parameter in /proc/cmdline: it also keeps CMA memory.",
   "5b49642e8bc2": "Use a Linux system on a Strix Halo machine.",
   "5cbd255b255a": "Free about 110 GB, or choose another folder: ./crucible setup --models-dir DIR",
+  "626f262dbc85": "Start the container with --shm-size=4g, or remount /dev/shm with at least 2 GiB:\n  sudo mount -o remount,size=4G /dev/shm",
   "686cd6127486": "flash-next needs a 128 GB machine. On a 64 GB machine, use another model: ./crucible setup --model qwen4 (./crucible models lists the models that fit). If the BIOS gives the GPU a large dedicated memory (UMA frame buffer), set it to the smallest value (512 MB): the GPU uses the system memory through the GTT.",
   "6a000c2d91a2": "The server loads the qwen4 engine from <T>/repo/build/lib/libcrucible_qwen4.so. Choose one path:\n  1. Release files (recommended): install a release with install.sh, then run ./crucible setup --private-runtime yes for the isolated ROCm runtime.\n  2. Local source build: run ./crucible setup (or make crucible build/lib/libcrucible_qwen4.so with hipcc and cmake).",
   "7b5519cc6f63": "Move model files to a local ext4, xfs, or btrfs NVMe mount (./crucible setup --models-dir DIR), or disable ZFS data caching on this dataset:\n  sudo zfs set primarycache=metadata tank/m",
   "7f8d58bc4a66": "Add these two parameters to the kernel command line, then restart: amdgpu.gttsize=126976 ttm.pages_limit=32505856\nOn Fedora Linux (immutable OSTree), use rpm-ostree kargs instead of editing /etc/default/grub:\n  sudo rpm-ostree kargs --append-if-missing=amdgpu.gttsize=126976 --append-if-missing=ttm.pages_limit=32505856\n  systemctl reboot\nOn AMD DKMS kernels, use amdttm.pages_limit instead of ttm.pages_limit if ttm.pages_limit has no effect.\nThis tool never restarts the machine.",
   "7fee057da6f5": "Only movable memory can use CMA memory. GPU memory and the conversation cache cannot use it. With --fit auto (the default), Crucible starts a smaller layout. With --fit off, the start stops. Add kho=off to the kernel command line, then restart.\n  - systemd-boot with entry files: the options line of your entry in /boot/loader/entries/\n  - GRUB: GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, then: sudo grub-mkconfig -o /boot/grub/grub.cfg\n  - a unified kernel image: usually /etc/kernel/cmdline, then build the image again (for example: sudo mkinitcpio -P)\n  - another boot loader: see its documentation\nKeep every parameter that is already there. After the restart, grep CmaFree /proc/meminfo shows 0 kB. If it does not, look for a cma= parameter in /proc/cmdline: it also keeps CMA memory.",
   "84a8f2f04dc4": "Install Python 3.12 or newer, then run the command with it: python3.12 ./crucible setup\nOn Ubuntu: install Python 3.12 (with python3-venv) or use uv below.\nOr let uv install Python 3.12 without root:\n  curl -LsSf https://astral.sh/uv/install.sh | sh\n  uv python install 3.12 && uv run --python 3.12 ./crucible setup",
-  "87244b77346c": "Start the container with --shm-size=4g (or --ipc=host), or remount /dev/shm with at least 2 GiB:\n  sudo mount -o remount,size=4G /dev/shm",
   "8f9d968a9f8d": "On Fedora Linux (immutable OSTree), make sure render and video exist in /etc/group first, then add your user:\n  grep -E '^(render|video):' /usr/lib/group | sudo tee -a /etc/group\n  sudo usermod -aG render,video \"$USER\"\nThen log out and log in again (or reboot). This tool does not use sudo.",
   "8fefe27c0411": "Run ./crucible setup again: it repairs what is missing.",
   "8fff5cb07f14": "Use a Ryzen AI Max+ 395 machine (Radeon 8060S). Other machines are not supported.",
@@ -725,7 +725,7 @@
     "{\"id\": \"ple-zfs\", \"title\": \"PLE weight files filesystem\", \"status\": \"warn\", \"detail\": \"<T>/pool/models/ngram_embedding.safetensors resolves to ZFS mount <T>/pool (tank/m); ZFS double-caches model weights with ARC\", \"blocks\": [], \"fix\": \"7b5519cc6f63\"}",
     "{\"id\": \"tmpfs-tmp\", \"title\": \"/tmp tmpfs memory usage\", \"status\": \"warn\", \"detail\": \"/tmp tmpfs uses 6.0 GiB of RAM (limit 4.0 GiB)\", \"blocks\": [], \"fix\": \"14653c5eb8e5\"}",
     "{\"id\": \"uma-gtt\", \"title\": \"BIOS UMA size and GTT kernel parameters\", \"status\": \"warn\", \"detail\": \"BIOS UMA is 32768 MiB (limit 1024 MiB); kernel command line lacks amdgpu.gttsize and ttm.pages_limit\", \"blocks\": [], \"fix\": \"a8c6377a77af\"}",
-    "{\"id\": \"dev-shm\", \"title\": \"Shared memory /dev/shm size\", \"status\": \"warn\", \"detail\": \"/dev/shm is 64 MiB in a container (below 2.0 GiB minimum for multi-image vision)\", \"blocks\": [], \"fix\": \"87244b77346c\"}",
+    "{\"id\": \"dev-shm\", \"title\": \"Shared memory /dev/shm size\", \"status\": \"warn\", \"detail\": \"/dev/shm is 64 MiB in a container (below 2.0 GiB minimum for multi-image vision)\", \"blocks\": [], \"fix\": \"626f262dbc85\"}",
     "{\"id\": \"acpi-profile\", \"title\": \"ACPI platform power profile\", \"status\": \"warn\", \"detail\": \"ACPI platform profile is balanced (expected performance)\", \"blocks\": [], \"fix\": \"3065631499c2\"}",
     "{\"id\": \"disk-models\", \"title\": \"Disk space for the model\", \"status\": \"pass\", \"detail\": \"2000.0 GB free; flash-next needs about 110 GB\", \"blocks\": [], \"fix\": \"\"}",
     "{\"id\": \"disk-state\", \"title\": \"Disk space for the conversation cache\", \"status\": \"pass\", \"detail\": \"2000.0 GB free; limit 200 GiB\", \"blocks\": [], \"fix\": \"\"}",
@@ -758,7 +758,7 @@
     },
     "out": "cf0613b3fd6d"
    },
-   "text": "76cb679d4ff2"
+   "text": "8c110a3702b6"
   },
   "nvme_cli": {
    "checks": [
