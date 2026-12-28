@@ -49,6 +49,12 @@ int main() {
   // Invalid inputs fail closed to one grid chunk.
   assert(PrefillLaunchRows(0, 32768, 4096, 0, kNone) == 4096);
   assert(PrefillLaunchRows(0, 32768, 4096, -1, kNone) == 4096);
+  // The read hint: two launches where chunks merge, else two grid chunks, and none without a bulk grid.
+  assert(PrefillHintRows(4096, 16384, true) == 32768);
+  assert(PrefillHintRows(4096, 16384, false) == 8192);
+  assert(PrefillHintRows(4096, 4096, true) == 8192);
+  assert(PrefillHintRows(4096, 0, true) == 8192);
+  assert(PrefillHintRows(0, 16384, true) == 0 && PrefillHintRows(-1, 16384, false) == 0);
   // Launch row settings.
   assert(PrefillLaunchSetting(nullptr, 4096) == kDefaultPrefillLaunchRows);  // prefill-rows: unset merges four grid chunks
   assert(kDefaultPrefillLaunchRows == 16384);

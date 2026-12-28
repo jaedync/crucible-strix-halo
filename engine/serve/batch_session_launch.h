@@ -18,6 +18,7 @@ typename BatchSession<E>::LaunchPlan BatchSession<E>::PlanLaunch(const Request& 
   const bool head = state.replay || (state.from_tail && !state.append_bulk && state.cursor == state.cached &&
                                      !state.grid_point && !state.core_point);
   launch.bulk = prefill > 0 && !head;
+  launch.merged = MergesChunks(state, launch, alone);
   launch.rows = int(std::min<size_t>(head ? std::min(launch.step, kMaxRows) : launch.step, left));
   if (launch.bulk && state.core_point) launch.rows = CorePointRows(state, launch.step, launch.rows);
   PlanSavePoints(state, alone, launch);
@@ -100,6 +101,16 @@ int BatchSession<E>::CorePointRows(const Request& state, int step, int rows) con
   return rows - cut > kMaxRows ? rows - cut : rows;  // chunks of 16 rows or fewer (test engines) keep their plan
 }
 
+// Whole grid chunks merge into one launch when no capture point falls between them and the launch ends before
+// the MTP warm-up rows; a replayed turn keeps the grid (it saves a slot checkpoint at each chunk end). With
+// decoders waiting the grid stays: a merged layer is longer, so the decode gap grows (3 x 32K, interleave 10:
+// 0.75 s against 0.65 s) and the extra passes cancel the launch gain (TTFT 27.1 s against 27.0 s).
+template <class E>
+bool BatchSession<E>::MergesChunks(const Request& state, const LaunchPlan& launch, bool alone) const {
+  return launch.bulk && (!state.from_tail || state.append_bulk) && alone && EngineLaunchRows(engine_) > launch.step &&
+         (!cache_.capture || cache_.next_capture || state.append_bulk);
+}
+
 // The rows of the launch, and its joins, with point as a stop (0: none).
 // capture_cut: false when the launch ends at its capture point (SplitAtCapture).
 template <class E>
@@ -109,12 +120,7 @@ std::pair<int, std::optional<typename BatchSession<E>::JoinedLaunch>> BatchSessi
   const int step = launch.step;
   int planned = launch.rows;
   std::optional<JoinedLaunch> join_plan;
-  // Whole grid chunks merge into one launch when no capture point falls between them and the launch ends before
-  // the MTP warm-up rows; a replayed turn keeps the grid (it saves a slot checkpoint at each chunk end). With
-  // decoders waiting the grid stays: a merged layer is longer, so the decode gap grows (3 x 32K, interleave 10:
-  // 0.75 s against 0.65 s) and the extra passes cancel the launch gain (TTFT 27.1 s against 27.0 s).
-  if (launch.bulk && (!state.from_tail || state.append_bulk) && alone && EngineLaunchRows(engine_) > step &&
-      (!cache_.capture || cache_.next_capture || state.append_bulk)) {
+  if (MergesChunks(state, launch, alone)) {
     size_t stop = (cache_.capture && !state.from_tail) ? cache_.next_capture(state.options, state.cursor) : SIZE_MAX;
     if (state.spec) {
       const size_t warm = DraftWarmupStart(length, state.options.mtp_prefix);
@@ -217,6 +223,9 @@ void BatchSession<E>::LimitPhaseRows(const Request& state, LaunchPlan& launch) c
   if (start > int64_t(state.cursor)) limit = std::min(limit, int(start) - int(state.cursor));
   if ((width != kTopK || start >= 0) && end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
   launch.Limit(limit);
+  // The launches of a route with its own cap never reach the merged size, so the read hint stays at two grid chunks.
+  // A phase boundary alone makes only this launch short.
+  if (width && width != kTopK && PhaseRows(width) < EngineLaunchRows(engine_)) launch.merged = false;
 }
 
 // Fix B: the Pre point of a prompt, or 0. It is the existing core cut of the final chunk (`core_rows_` past the

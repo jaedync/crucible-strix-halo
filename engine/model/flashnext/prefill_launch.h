@@ -70,6 +70,14 @@ inline int PrefillLaunchRows(size_t at, size_t end, int step, int launch, size_t
   return rows;
 }
 
+// The prompt rows after a launch whose PLE table reads start with it (HintPle): the next two launches where whole grid
+// chunks can merge, else the next two grid chunks. `launch` is the engine's setting (EngineLaunchRows), not the rows of
+// the current launch: a cut can make that one short, and the launch after it is long again.
+inline size_t PrefillHintRows(int step, int launch, bool merged) {
+  if (step <= 0) return 0;  // no bulk launches
+  return 2 * size_t(merged ? std::max(step, launch) : step);
+}
+
 // An engine's launch rows; engines without merged launches take one grid chunk.
 template <class E> int EngineLaunchRows(const E& engine) {
   if constexpr (requires { engine.PrefillLaunchRows(); }) return engine.PrefillLaunchRows();
