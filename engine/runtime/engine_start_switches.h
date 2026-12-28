@@ -19,6 +19,14 @@
 
 namespace crucible {
 
+// CRUCIBLE_PAGED_CUT: on unless 0 (Engine::PagedCutBytes); any other word fails the load.
+inline bool PagedCutSwitchOn() {
+  const char* v = SwitchText("CRUCIBLE_PAGED_CUT");
+  if (!v || !*v || std::string(v) == "1") return true;
+  if (std::string(v) == "0") return false;
+  throw std::invalid_argument("CRUCIBLE_PAGED_CUT must be 0 or 1");
+}
+
 struct EngineStartSwitches {
   RowPolicy explicit_policy;
   bool hc_mix_hi = false;
@@ -49,6 +57,7 @@ inline EngineStartSwitches ReadEngineStartSwitches(bool hc_wmma, int context) {
   }
   try {
     (void)PersistentDecodeSwitchOn();
+    (void)PagedCutSwitchOn();
   } catch (const std::invalid_argument& error) {
     SwitchFatal(error.what());
   }

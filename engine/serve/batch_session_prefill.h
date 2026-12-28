@@ -127,12 +127,13 @@ std::vector<BatchEvent> BatchSession<E>::PrefillOnDevice(uint64_t id, PrefillBet
     else if (launch.joined->spec.pre) SaveCutPre(state, launch.joined->cut);
     else SaveCut(state, launch.joined->cut);
   }
-  // x4-tail with paged KV: the page boundary inside the launch gets its checkpoint from the engine's cut buffer, before
-  // any other pass of the engine and before the first token can end the request.
-  if (launch.paged_cut) SavePagedCut(state, launch);
   // A final chunk samples before the speculative hook: MTP pairing reuses the logits buffer, and serial
   // RunPrompt also reads the prompt logits before it pairs the MTP rows.
   if (final && output.empty()) throw std::runtime_error("engine returned no prompt prediction");
+  // x4-tail with paged KV: the page boundary inside the launch gets its checkpoint from the engine's cut buffer, before
+  // any other pass of the engine and before the first token can end the request. A launch that gave no prediction (above)
+  // changes no page and no checkpoint.
+  if (launch.paged_cut) SavePagedCut(state, launch);
   if (!final) {
     if (state.spec) spec_.chunk(id, state.cursor, rows, bulk);
     AdvancePrompt(state, rows, !NumericsExact());

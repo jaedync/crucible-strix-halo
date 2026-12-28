@@ -1577,6 +1577,7 @@ class Engine {
   bool PagedCutAvailable() const;
   std::vector<crucible::PrefillCutCopy> PagedCutCopies(size_t token_pos);
   bool SavePagedCut(int slot, uint8_t* host_buf, size_t token_pos);
+  size_t PagedCutBytes() const;  // the device bytes of that copy, for the memory plan (0: the engine holds none)
   void AllocatePagedCut();
   // PrefillRows() trunk stacks for MTP prompt pairing (nullptr without prefill).
   float* PromptStacks() const { return pf_prompt_stacks_; }

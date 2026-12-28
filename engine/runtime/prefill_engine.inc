@@ -770,7 +770,7 @@ void Engine::BeginPrefillJoin(int R, int pos0) {
   const size_t at=size_t(pos0)+size_t(std::max(join.cut,0));
   if (join.cut && at%128)
     for (const auto& [layer,cache] : sequence_->qc)
-      if (layer!=kLayers)
+      if (layer!=kLayers && cache.ik_pool)  // null with paged KV: the pages hold the pool blocks
         spans.emplace_back(QsaPoolTilePtr(cache.ik_pool, at/128, cache.pool_bf16), QsaPoolTileBytes(cache.pool_bf16));
   if (!crucible::PrefillJoinValid(join,R,prefill_rows_,spans,NumericsExact()) || (join.pre && join.start!=size_t(pos0))) {
     std::fprintf(stderr,"prefill join plan fault (x4-tail): rows %d, ledger %d, cut %d, %zu copies\n",R,join.ledger,
@@ -836,6 +836,7 @@ const void* Engine::PrefillCutPool(int li, int pos0) const {
   const size_t at=size_t(pos0)+size_t(pf_cut_.cut);
   if (!pf_cut_.cut || at%128==0) return nullptr;
   const auto& cache = sequence_->qc.at(li);
+  if (!cache.ik_pool) return nullptr;  // paged KV
   return QsaPoolTilePtr(cache.ik_pool, at/128, cache.pool_bf16);
 }
 

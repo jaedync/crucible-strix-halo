@@ -257,7 +257,10 @@ class BatchedServeLoop {
     const uint64_t page_bytes =
         crucible::QsaPagedPagePayloadBytes(kQsaTrunkLayers, engine.QsaKvLayout(), engine.QsaPoolBf16());
     const uint64_t seg_bytes = uint64_t(crucible::kQsaPagesPerSegment) * page_bytes;
-    const uint64_t host_avail = crucible::AvailableHostMemoryForStart().value_or(0);
+    // ConfigurePagedKvPool allocates the paged cut buffer after this measure, so it is not free for segments. The live
+    // checks of the pool measure again later and see it.
+    const uint64_t host_free = crucible::AvailableHostMemoryForStart().value_or(0), cut_bytes = engine.PagedCutBytes();
+    const uint64_t host_avail = host_free > cut_bytes ? host_free - cut_bytes : 0;
     const uint64_t pd_reserve_bytes =
         !settings.pd.role.empty()
             ? uint64_t(crucible::pd::Reserve::For(engine.ActiveSequence(), layout.cache_budget,

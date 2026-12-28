@@ -36,17 +36,24 @@ bool Engine::CopyPagedSlotState(int dst_slot, int src_slot) {
 // seals it with the stream and the position, and SavePagedCut takes the seal.
 // CRUCIBLE_PAGED_CUT=0 and exact numerics never cut there, so they hold no buffer, and without one the plan ends the
 // launch at the boundary (PagedCutAvailable).
+size_t Engine::PagedCutBytes() const {
+  if (!PagedCutSwitchOn() || NumericsExact() || pf_join_rows_ <= 0 || sequences_.empty()) return 0;
+  return sequences_[0]->FixedSlabBytes();
+}
+
 void Engine::AllocatePagedCut() {
+  std::erase_if(buffers_, [&](const DeviceSpan& span) { return paged_cut_.ptr && span.pointer == paged_cut_.ptr; });
   paged_cut_ = {};
   paged_cut_owner_ = nullptr;
   paged_cut_pos_ = 0;
-  const char* cut = crucible::SwitchText("CRUCIBLE_PAGED_CUT");
-  if ((cut && std::string(cut) == "0") || NumericsExact()) return;
-  if (pf_join_rows_ <= 0 || sequences_.empty() || !sequences_[0]->FixedSlabBytes()) return;
-  // Zeros: no copy writes the alignment gaps of the slab, and a stream's own slab holds zeros there. The slab owns the
-  // buffer, so it stays out of buffers_.
-  const size_t bytes = sequences_[0]->FixedSlabBytes();
+  const size_t bytes = PagedCutBytes();
+  if (!bytes) return;
+  // Zeros: no copy writes the alignment gaps of the slab, and a stream's own slab holds zeros there. paged_cut_ owns the
+  // buffer; buffers_ lists its span, as it lists the slabs of the streams.
   paged_cut_ = crucible::ScopedFixedSlab(crucible::Zeros<uint8_t>(bytes), bytes, &SequenceState::ReleaseFixedSlab);
+  buffers_.push_back({paged_cut_.ptr, bytes});
+  std::fprintf(stderr, "paged cut buffer: %zu bytes (CRUCIBLE_PAGED_CUT)\n", bytes);
+  ReportMemory("paged cut");
 }
 
 // Without side effects: the plan asks before it keeps a launch whole.

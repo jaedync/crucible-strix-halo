@@ -3070,7 +3070,7 @@ static void TestPagedCutInsideTheLaunch() {
     MockQsaKvSlab* slab = nullptr;
     std::vector<uint8_t> cut = std::vector<uint8_t>(32);
     size_t used = 0;
-    bool available = true, copies = true;
+    bool available = true, copies = true, predicts = true;
     void RestorePagedPrefixState(int slot, std::span<const int> prefix) { histories[slot].assign(prefix.begin(), prefix.end()); }
     bool PagedCutAvailable() const { return available; }
     std::vector<PrefillCutCopy> PagedCutCopies(size_t token_pos) {
@@ -3086,7 +3086,8 @@ static void TestPagedCutInsideTheLaunch() {
         if (row + 1 != spec.cut) continue;
         for (const auto& copy : spec.copies) std::memcpy(copy.target, copy.source, copy.bytes);
       }
-      return MockEngine::Prefill(ids, rows, dump, predict, between, keep);
+      const std::vector<int> out = MockEngine::Prefill(ids, rows, dump, predict, between, keep);
+      return predicts ? out : std::vector<int>{};
     }
   };
   QsaKvPoolOptions opts;
@@ -3270,6 +3271,27 @@ static void TestPagedCutInsideTheLaunch() {
       CHECK(session.Open(id, sibling, true).at(0).cached_tokens == point);
       session.Close(id);
     }
+  }
+  {
+    // A last launch that gives no prediction is a fault: it saves no checkpoint and shares no page.
+    MockQsaKvSlab slab(64, 32, 4);
+    QsaUnifiedKvController ctrl(slab, opts);
+    CutEngine engine;
+    engine.slab = &slab;
+    engine.context = 8192;
+    engine.prefill_rows = 4096;
+    engine.join_rows = 256;
+    engine.predicts = false;
+    slab.cut = engine.cut.data();
+    BatchSession<CutEngine> session(engine, 4);
+    session.SetUnifiedKvPool(&ctrl);
+    const ServeRequest req = request(10, 1100);
+    session.Open(1, req, true);
+    bool threw = false;
+    try { session.Prefill(1); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw && engine.joins.back().cut == 1088);
+    CHECK(slab.save_cut_calls == 0 && ctrl.CheckpointStoreSizeForTest() == 0);
+    CHECK(ctrl.Pool().PlanPrefix(kLocalTenant, req.ids, {}, req.ids.size()).matched_page_ids.empty());
   }
   std::printf("PASS TestPagedCutInsideTheLaunch\n");
 }
