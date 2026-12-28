@@ -1119,6 +1119,35 @@ __global__ void __launch_bounds__(256) MuseDenseF32LinearKernel(
   if (lane == 0) out[size_t(r) * out_stride + o] = RoundBf16Out ? DFlashRoundBf16(s) : s;
 }
 
+// Each wave reuses four filters across eight patches. Retain the scalar FP32 reduction order.
+// Both supported vision towers have a multiple of 32 output channels.
+__global__ void __launch_bounds__(256) VisionPatchLinearKernel(
+    const float* __restrict__ x, const float* __restrict__ weight, int rows, int hidden, float* __restrict__ out) {
+  constexpr int width = VisionGeometry::patch_dim;
+  const int lane = threadIdx.x & 31, row = blockIdx.y * 8, col = blockIdx.x * 32 + (threadIdx.x >> 5) * 4;
+  float sums[8][4] = {};
+#pragma unroll 2
+  for (int k = lane; k < width; k += 32) {
+    float w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = weight[(col + j) * width + k];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float value = x[min(row + i, rows - 1) * width + k];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) sums[i][j] = fmaf(value, w[j], sums[i][j]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float result = crucible::WaveSum(sums[i][j]);
+      if (!lane && row + i < rows) out[(row + i) * hidden + col + j] = result;
+    }
+  }
+}
+
 // ---- Host launch helpers ----------------------------------------------------------------------
 
 template <int K, bool RoundBf16Out>
@@ -1214,6 +1243,10 @@ inline void LaunchMuseExl3Batch(const MuseExl3Batch& batch, int rows, __half* xh
       }
       return;
     }
+    // Count only complete panels when chunking the vision MLP. A single 128-row panel is
+    // below the 192-row threshold, so keep the entire scratch area for smaller launches.
+    const size_t panel = size_t(batch.count) * batch.in_dim * 128;
+    if (xh_cap_halves >= 2 * panel) xh_cap_halves -= xh_cap_halves % panel;
   }
 
   // Chunk along rows if xh_scratch cannot hold all rows at once.
