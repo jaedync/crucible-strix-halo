@@ -70,7 +70,9 @@ python3 corpus.py > corpus.txt
 ## Measure speed
 
 Start an isolated server per stage using one build, model ID, performance profile, full-k54 trunk, `--no-vision`, and `--lookup 7`.
-Set `TRUNK_SHA` (when using a trunk), `URL` (without `/v1`), `MODEL`, and `GTT` (`mem_info_gtt_used` in bytes).
+Before starting the model server, save the idle GPU GTT byte counter to a file (for example `cat /sys/class/drm/card*/device/mem_info_gtt_used > idle_gtt.txt`).
+Set `TRUNK_SHA` (when using a trunk), `URL` (without `/v1`), `MODEL`, and `GTT` to that file path (for example `GTT=idle_gtt.txt`).
+`--gtt` reads a file path, not a literal byte count.
 
 | Stage | Streams | Context | Conversation cache (MiB) | Additional setting |
 | --- | ---: | ---: | ---: | --- |

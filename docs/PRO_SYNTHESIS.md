@@ -25,7 +25,10 @@ The first experiment excludes images, tool definitions and requests that ignore 
 The host calls `Handler::with_pro_ready` with the engine event, the calibrated high-confidence threshold and the exact-mode flag.
 Supply the original engine event only. The HTTP body cannot set those values.
 The controller looks up the architecture in the engine identity. It checks the sampling limits against that architecture.
-The two experimental entries are `qwen4_moe` and `nemochonk`. Each needs a prime recipe and routing through 16 experts.
+Only `qwen4_moe` runs live `-pro` requests, because its engine emits `fork_route_jitter: true` and `confidence: 1`.
+The controller registers an experimental `nemochonk` entry, while the NemoChonk plugin omits those two fields.
+Live `-pro` requests on NemoChonk therefore return HTTP 400.
+Each entry needs a prime recipe and routing through 16 experts.
 
 The seven checks are:
 
@@ -145,7 +148,8 @@ python3 tools/pro_eval.py --ids hard60_ids.json check
 
 Use an isolated evaluation server with the host pro integration (`Handler::with_pro_ready` and `CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF`). Set `ENDPOINT` to its full Chat Completions URL.
 Set `MODEL` to the base ID. Use `PRIME_API_KEY` for an authenticated server.
-Run Qwen4 first. Use a different output path for NemoChonk.
+Run live evaluations against Qwen4 (`qwen4_moe`).
+The controller registers an experimental `nemochonk` entry, while the NemoChonk plugin omits `fork_route_jitter` and `confidence`, so NemoChonk `-pro` requests return HTTP 400.
 
 ```sh
 python3 tools/pro_eval.py --ids hard60_ids.json live --endpoint "$ENDPOINT" --model "$MODEL" --width 16 pairs.jsonl

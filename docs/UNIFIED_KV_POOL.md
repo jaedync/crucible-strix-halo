@@ -420,7 +420,7 @@ Sliding-window rings, DSpark windows, compressor partial groups, and the 3-token
 | KV source with ratio 1 (`1` source) | 64 | 22,784 |
 | Page payload total | | 56,960 |
 
-- **Segments and fixed state**: `4,096` pages (`262,144` tokens, `233,308,160` bytes, `222.50 MiB`) per segment; startup floor is `2` segments (`445.00 MiB`), up to `256` segments. Fixed slot state is `2,930,688` bytes plus `305,152` bytes verify rollback (`3,235,840` bytes combined with DSpark). Full turn checkpoint is `2,930,700` bytes (encoder-only: `1,376,268` bytes).
+- **Segments and fixed state**: `4,096` pages (`262,144` tokens, `233,308,160` bytes, `222.50 MiB`) per segment; startup floor is `2` segments (`445.00 MiB`), up to `256` segments. Fixed slot state is `2,930,688` bytes plus `305,152` bytes verify rollback (`3,235,840` bytes combined with DSpark). Full turn checkpoint payload is `2,930,700` bytes (`2,930,704` bytes including the 4-byte `kCkptTrailerBytes` trailer; encoder-only payload: `1,376,268` bytes).
 - **Transfers and clocks**: `CopyTokens` uses `hipMemcpyAsync`; `ExtractPage`, `RestorePage`, and `TransferTail` use `hipMemcpyWithStream` ([gpu_state.h](../engine/model/deepseekv41/gpu_state.h)). Decode uses `CheapClock()` (one steady-clock read and one atomic thermal read). Maintenance and spill paths call `NowClock()` to refresh the wall calendar day (`cached_day_id_`); temperature reads come from the background sampler's atomic reading (`CachedCelsius()`).
 - **Flags and spill scoping**: `crucible serve` exposes `--kv-min-segments`, `--kv-idle-shrink-seconds`, and `--kv-cold-max-idle-seconds`.
   `crucible serve` restricts `--kv-pages-per-segment` to Hy4.1-flash; `--kv-pool-pages` and `--kv-max-segments` are internal plugin serve flags only.

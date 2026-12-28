@@ -54,6 +54,7 @@ docker run --rm --name crucible \
 - With Docker, pass numeric `--group-add` IDs for the host `video` and `render` groups.
 - Add `--user "$(id -u):$(id -g)"` with Docker to run as your non-root host user.
 - All files under `/opt/crucible` are world-readable, and the binary and plugins are world-executable. Non-root runs need no write access to `/opt/crucible`.
+- On SELinux-enforcing hosts (Fedora, Fedora Atomic, Bazzite, RHEL), append `,z` to every bind mount (for example `-v "$CKPT":/models:ro,z` and `-v ~/.config/crucible/api-key:/run/crucible-api-key:ro,z`).
 - For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.62.0` with `ghcr.io/jaedync/crucible-strix-halo:v0.62.0`.
 
 ## Tested setup
@@ -81,11 +82,11 @@ The runtime image contains native C++/HIP and Rust code: the `crucible` server a
 CMake and Ninja build the plugins:
 
 - [Flash-Next](models/flash-next.md): `libcrucible_flashnext.so`
-- [Qwen4](QWEN4.md): `libcrucible_qwen4.so`
-- [GLM-5.3-Flash](GLM5.md): `libcrucible_glm5next.so`
+- [Qwen4](models/qwen4.md) ([design](QWEN4.md)): `libcrucible_qwen4.so`
+- [GLM-5.3-Flash](models/glm5.md) ([design](GLM5.md)): `libcrucible_glm5next.so`
 - [Inkling-2-Mini](models/inkling2.md): `libcrucible_inkling2.so`
-- [DeepSeek-V4.1-Flash](DEEPSEEK_V41_DESIGN.md): `libcrucible_deepseekv41.so`
-- [NemoChonk-Nano-95B-A7B](NEMOCHONK_DESIGN.md): `libcrucible_nemochonk.so`
+- [DeepSeek-V4.1-Flash](models/deepseek.md) ([design](DEEPSEEK_V41_DESIGN.md)): `libcrucible_deepseekv41.so`
+- [NemoChonk-Nano-95B-A7B](models/nemochonk.md) ([design](NEMOCHONK_DESIGN.md)): `libcrucible_nemochonk.so`
 - [Muse-Glimmer-1.5-30B](models/muse-glimmer.md): `libcrucible_muse_glimmer.so`
 - [Hy4.1-flash](models/hy4flash.md): `libcrucible_hy4flash.so`
 
@@ -125,6 +126,7 @@ docker run --rm --name crucible \
   --device /dev/kfd --device /dev/dri \
   --group-add "$(getent group video | cut -d: -f3)" \
   --group-add "$(getent group render | cut -d: -f3)" \
+  --ipc=host --ulimit memlock=-1:-1 \
   --security-opt seccomp=unconfined \
   -e CRUCIBLE_PLE_HOST=1 -e CRUCIBLE_COMPACT_STATE=1 -e CRUCIBLE_PLE_FETCH=1 \
   -e CRUCIBLE_DRAFT_HEAD=q2 -e CRUCIBLE_DRAFT_CHAIN=hc8,lead -e CRUCIBLE_PF_LAUNCH_ROWS=16384+128 \
@@ -147,8 +149,7 @@ docker run --rm --name crucible \
 - `--device /dev/kfd --device /dev/dri` give the container access to the GPU.
 - `--group-add` adds the numeric IDs of the host groups `video` and `render`. The names in the image can have other IDs.
 - `--security-opt seccomp=unconfined` is the setting that we tested. The ROCm container documentation uses it.
-- With vision on, the server writes the pixels of each request to `/dev/shm`: 11.1 MB for each 2560x1440 image. The
-  default 64 MB holds 4 such images and `--shm-size=1g` holds 95; a larger request uses the temp folder of the container.
+- With vision on, the server writes image pixels to `/dev/shm` (`11.1 MB` per `2560x1440` image; the default 64 MB holds 4 images). Pass `--ipc=host` or `--shm-size=4g` (matching `./crucible doctor`, which warns below `2.0 GiB`). Larger requests spill to the container temp folder.
 - The arguments after the image name go to `crucible serve`. The first argument is the pack directory in the container.
 - `--host 0.0.0.0` is necessary in the container, because Docker forwards the port to the container address.
 - `-p 127.0.0.1:8790:8790` publishes the port to your own machine only. Keep this form.
@@ -195,11 +196,13 @@ Use the full run line above for the measured configuration. Add the key mount an
 
 ```sh
 mkdir -p -m 700 ~/.config/crucible
-( umask 077; python3 -c 'import secrets; print("crucible-" + secrets.token_urlsafe(32))' > ~/.config/crucible/api-key )
+( umask 077; printf 'crucible-%s\n' "$(openssl rand -base64 32)" > ~/.config/crucible/api-key )
+chmod 600 ~/.config/crucible/api-key
 docker run --rm \
   --device /dev/kfd --device /dev/dri \
   --group-add "$(getent group video | cut -d: -f3)" \
   --group-add "$(getent group render | cut -d: -f3)" \
+  --ipc=host --ulimit memlock=-1:-1 \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models/pack:ro \
   -v ~/.config/crucible/api-key:/run/crucible-api-key:ro \
@@ -209,6 +212,7 @@ docker run --rm \
   /models/pack --host 0.0.0.0 --port 8790 --ctx 32768 --api-key-file /run/crucible-api-key
 ```
 
+- Run `chmod 600 ~/.config/crucible/api-key` after writing so an existing file with looser permissions does not fail startup (exit code 78).
 - With `--api-key-file`, every request but `GET /health` needs the key, also when the switch is set.
 - The server refuses a key file that belongs to another user than the one that runs it (exit code 78). `--user` makes
   the container user the owner of the mounted file. With rootless podman the container user root is your user,
@@ -216,10 +220,12 @@ docker run --rm \
 - The server has no TLS. Put a reverse proxy in front of it (see [Remote access](REMOTE_ACCESS.md)).
 
 The server binds its port only after the engine is ready. Then `GET /health` answers `200`.
-Test a request:
+Test a request (omit the `Authorization` header when running without `--api-key-file`):
 
 ```sh
-curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
+curl -sS http://127.0.0.1:8790/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $(cat ~/.config/crucible/api-key)" \
   -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":32}'
 ```
 
@@ -230,11 +236,16 @@ checkpoint directory in place of the pack. The server finds Qwen4 in its `config
 `libcrucible_qwen4.so` in-process, and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
 n-gram table stays on the host.
 
+Fresh Qwen4 EXL3 checkpoints need `mtp_fc_hidden_bf16.safetensors` inside the checkpoint folder.
+By default, `crucible serve` writes that file on first start, which fails with `Read-only file system` on a `:ro` mount.
+Before mounting `:ro`, either run `./crucible fetch-mtp "$QWEN4_CKPT"` (or `build/crucible fetch-mtp "$QWEN4_CKPT"`) on the host, mount `:rw` on the first start only, or pass `--no-auto-mtp` (or `--dflash`).
+
 ```sh
 docker run --rm --name crucible \
   --device /dev/kfd --device /dev/dri \
   --group-add "$(getent group video | cut -d: -f3)" \
   --group-add "$(getent group render | cut -d: -f3)" \
+  --ipc=host --ulimit memlock=-1:-1 \
   --security-opt seccomp=unconfined \
   -v "$QWEN4_CKPT":/models/qwen4:ro \
   -p 127.0.0.1:8790:8790 \

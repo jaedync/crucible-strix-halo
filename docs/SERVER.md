@@ -29,7 +29,8 @@ Qwen4 and Flash-Next share prefixes in the paged KV pool. Their separate host ca
 Under `--serial`, fixed short slots, or `CRUCIBLE_LOOP_ADAPTER`, the default host cache is `2,048 MiB`.
 Use `--conversation-cache-mib N` to set the budget explicitly.
 Under `--fit auto` (default), if the layout exceeds free memory, the server steps down in order.
-It shrinks the conversation cache first, then reduces `--streams` at the same `--ctx`, and lowers `--ctx` only at one slot.
+Most families shrink the conversation cache first, then reduce `--streams` at the same `--ctx`, and lower `--ctx` only at one slot.
+GLM-5.3-Flash reduces `--streams` before shrinking conversation cache.
 The server prints one line explaining the fit. Pass `--fit off` to exit with code 4 instead.
 
 These commands assume exclusive GPU use. On a shared GPU, run through `tools/gpu-run` with a timeout.
@@ -62,7 +63,8 @@ Append mode suffixes to any accepted base ID in strict order:
 - Standard modes: `<id>[-prime][-loop[-tN]][-ablit]`
 - Experimental synthesis: `<id>[-prime][-ablit]-pro[-n4|-n8|-n16]` (`-loop` and `-pro` are mutually exclusive; see [Pro synthesis](PRO_SYNTHESIS.md))
 
-All four HTTP APIs accept the same IDs. Legacy suffixes (`-canon`, `-abliterated`, `-looped`, `-looped-tN`, `-abliterated-looped`) remain valid.
+All four HTTP APIs accept the same IDs. Legacy suffixes (`-canon`, `-abliterated`, `-looped`, `-looped-tN`, `-abliterated-looped`) work standalone, and `-abliterated` also works before `-looped[-tN]` (`-canon` works before `-loop[-tN]` and `-ablit`).
+Use canonical `-prime` and `-ablit` when combining with `-pro` or with each other (`-canon-pro`, `-abliterated-pro`, `-prime-abliterated`, and `-abliterated-prime` return HTTP 400).
 The default loop count is `2`. Pass `1` to disable looping while keeping other modifiers.
 Request fields `crucible_ablate`, `crucible_loop`, and `crucible_loop_passes` also select adapters.
 A pass count in the body overrides the ID; bare `"crucible_loop": true` selects `2` passes.
@@ -79,12 +81,13 @@ Unavailable modes, wrong suffix orders, or conflicting `false` flags return HTTP
 | `active_modifiers` | Ordered active suffixes for this entry, for example `["loop", "ablit"]`. |
 
 A `-prime` recipe applies after API conversion.
-It can lock base, output, and tool sampling (on nonempty `tools` lists) and select a verified reasoning route.
+It can lock base, output, and tool sampling (`qwen4_moe` locks `tool_sampling` unconditionally, even when `tools` is empty) and select a verified reasoning route.
 `X-Crucible-Adapted` and `crucible_adapted` report active rules.
 
 Each entry reports fitted slot context in `max_model_len` and `context_length`, plus `crucible_version`.
 Looped IDs report the lower of the slot limit and the loop limit.
 `GET /v1/crucible/version` returns the version and git commit.
+`GET /v1/crucible/trace` (`?since=<monotonic_s>`, enforces `Host` and API-key checks) returns scheduler trace events since that monotonic timestamp.
 `GET /v1/identity` returns build, target, runtime-flag, and checkpoint digest metadata (`object: "crucible.identity"`, `schema_version: 1`).
 At startup, the server computes `weights.manifest_sha256` from metadata JSON files and safetensors headers without reading tensor payloads.
 Full `weights.sha256` is cached in `$XDG_CACHE_HOME/crucible/weights-digest-v1.json` (fallback `~/.cache/crucible/weights-digest-v1.json`, mode `0600`).
@@ -109,6 +112,11 @@ Override them separately with `--admission-reserve-mib N` (`1,024..1,048,576`, b
 `POST /v1/completions` accepts a `prompt` string or one token-ID list (no batches).
 Request next-token log-probabilities with `logprobs: true` or `top_logprobs` in `0..20`, `max_tokens: 1`, `temperature: 0`, and `stream: false`.
 The response returns raw values in `choices[0].logprobs.content`. A penalized token outside the raw top list gets `logprob: null`.
+
+| Family group | Structured output (`response_format`) | `strict: true` tool grammar | `logprobs` / `top_logprobs` |
+| --- | --- | --- | --- |
+| Qwen4, Flash-Next, NemoChonk, DeepSeek-V4.1, Hy4.1-flash | Supported | Enforced | Supported |
+| GLM-5.3-Flash, Inkling-2-Mini, Muse-Glimmer | HTTP 400 (`constraint_unsupported`) | Silent non-strict fallback | Plugin fails (HTTP 503) |
 
 ### List and cancel requests (`GET /v1/requests`, `POST /v1/requests/{id}/cancel`)
 
@@ -208,7 +216,7 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | `tool_choice` (`auto`, `none`, `any`, named `tool`) | `auto`, `none`, `required`, or named function |
 | `disable_parallel_tool_use: true` | `parallel_tool_calls: false` |
 | `thinking` (`disabled`, `enabled`, `adaptive`) | `enable_thinking` (`budget_tokens` maps to `max_thinking_tokens` when `enabled`) |
-| `output_config.effort` (`low`, `medium`, `high`, `max`) | `reasoning_effort` (`low`, `medium`, `xhigh`, `xhigh`) |
+| `output_config.effort` | Forwards all eight effort words (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) directly to `reasoning_effort` |
 | `output_config.format` (`json_schema`) | `response_format` `json_schema` |
 | `enable_thinking`, `reasoning_effort`, `chat_template_kwargs` | Same as Chat Completions (including inside `extra_body`) |
 | `cache_control: {"type":"ephemeral"}` on blocks or tools | Up to 16 64-token-aligned breakpoints on `/v1/messages` (ignored by `count_tokens`) |
@@ -219,7 +227,8 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | Protection | Rule and behavior |
 | --- | --- |
 | Concurrent connections | Up to `256` active connections. Unkeyed servers return HTTP 503 immediately above `256`. Keyed servers admit up to `64` waiters and can evict idle unauthenticated connections (see [Security](../SECURITY.md#limits-on-connections)). |
-| Request timeouts | `10 s` for the request line and headers (`head_deadline_seconds`), then `60 s` for the body (`read_deadline_seconds`). Under `--serial`, stalled stream writes abort after `30 s`. |
+| Request timeouts | `10 s` for the request line and headers (`head_deadline_seconds`), then `60 s` for the body (`read_deadline_seconds`). Stalled stream writes abort after `30 s` on both batched and `--serial` connections. |
+| Request framing | Refuses `Transfer-Encoding: chunked` (HTTP 400). Requires a single ASCII decimal `Content-Length` (HTTP 411) and `Content-Type: application/json` (HTTP 415). |
 | Line and body limits | Exceeding `ready.line_bytes` (`max(2 MiB, 8 * ctx + 1 MiB)` on `engine/serve` and NemoChonk; `16 MiB` on hosted plugins) or `--max-body-mib` returns HTTP 413. |
 | Per-client cap | `--max-requests-per-client N` (`0..64`, default `0`) limits open requests per peer IP (HTTP 429). |
 | Engine errors and switches | Unknown engine errors log as `other` with length and SHA-256 prefix unless `--log-engine-errors` is set. Only `kServe` switches in `engine/switches.h` (`ENGINE_KEEP_SWITCHES` in `rust/crucible-server/src/sched/backend.rs`) pass to plugins; others are stripped and logged once. |
@@ -231,7 +240,7 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | Field | Range, default, and rules |
 | --- | --- |
 | `temperature` | Finite `0..2`. Flag `--temperature` overrides family default. |
-| `top_k` | Integer `0..262144` on Mistral 5 Nano (NemoChonk), `0..248320` on other families; `0` disables. Flag `--top-k`. |
+| `top_k` | Per-request integer `0..=vocab` (`0` disables; values above the model vocabulary return HTTP 400). Startup CLI `--top-k` accepts `0..262144` on NemoChonk and `0..248320` on other families, clamped to `vocab`. |
 | `top_p`, `min_p` | Finite `0..1`. Flags `--top-p`, `--min-p`. |
 | `seed` | Unsigned 64-bit integer; omitted or `null` uses system entropy. Every reply reports `seed`. |
 | `presence_penalty`, `frequency_penalty` | Finite `-2..2`. Applies to reply tokens only (`c > 0` occurrences). |
@@ -243,7 +252,7 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | `draft_q`, `draft_head`, `draft_adapt` | `draft_q`: `0..1`, default `0.3` (`0` disables). `draft_head`: `64k` (default) or `full`. `draft_adapt`: `0` or `1` (`1` requires `64k`). Batch mode rejects `draft_head: "full"`, `draft_adapt: 1`, and `draft_q: 0` (HTTP 400; serial only). |
 | `mtp_prefix` | `0..262144`; defaults to `--mtp-window`. |
 | `enable_thinking` | Boolean; defaults to `--default-thinking` (`on` for Qwen4, NemoChonk, DeepSeek-V4.1, GLM-5.3, Inkling-2, Muse-Glimmer, and Hy4.1-flash; `off` for Flash-Next and legacy Hy4). On NemoChonk, `false` appends `[THINK][/THINK]` and strips it from `cache_prefix_tokens`. |
-| `reasoning_effort` | `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Maps `off`/`none` to thinking off, `minimal` to `low`, and `high`/`max` to `xhigh`. |
+| `reasoning_effort` | `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Rendered per family: Flash-Next uses the generic level (`off`/`none` -> thinking off, `minimal`/`low` -> `low`, `medium` -> `medium`, `high`/`xhigh`/`max` -> `xhigh`). Qwen4 maps thinking off to `off`, `minimal`/`low` to `low`, `medium`/`high` to `high`, and `xhigh`/`max` to `xhigh`. NemoChonk and GLM-5.3-Flash map `off`/`none`/`minimal`/`low` to `low` (NemoChonk also sets `enable_thinking: false` and prefills `[THINK][/THINK]` on `off`/`none`), `medium`/`high` to `high`, and `xhigh`/`max` to `max`. DeepSeek-V4.1 maps `off`/`none` to thinking off, `minimal`/`low` to `50`, `medium`/`high`/`xhigh` to `75`, and `max` to `100`, plus numeric `1..=100` (integers or digit strings). Inkling-2-Mini maps `off`/`none` to `0.0`, `minimal` to `0.1`, `low` to `0.2`, `medium` to `0.7`, `high` to `0.9`, and `xhigh`/`max` to `0.99`. Muse-Glimmer maps `off`/`none`/`minimal`/`low` to `low` (`8`), `medium` to `medium` (`32`), `high` to `high` (`256`), and `xhigh`/`max` to `xhigh` (`512`). Hy4.1-flash maps thinking off to `no_think` and all enabled words (`minimal`..`max`) to `high` (legacy Hy4 maps `minimal`..`high` to `high` and `xhigh`/`max` to `max`). |
 | `chat_template_kwargs` | Accepts `enable_thinking`, `preserve_thinking` (`false` keeps only post-last-user reasoning), `reasoning_effort`, and thinking budget fields. |
 | `ignore_eos` | Boolean (default `false`), accepted top-level or in `extra_body` on all four APIs. Sends empty `stop_ids`; incompatible with structured output or enforced tool grammars (HTTP 400). |
 | `n` | Integer `1..min(--streams, 16)`. See [Several choices](#several-choices-n). |
@@ -278,7 +287,7 @@ See [Thinking guards](THINKING_GUARDS.md) for formulas, per-family close text ru
 - **Headers and keepalives:** Streams send HTTP 200 headers before prefill (deferred during `--extend-tool-tails` wait or grammar compilation) and emit `: keepalive` every `10 s`. Non-streaming HTTP 200 replies include `X-Crucible-Queue-Wait-Ms` (integer milliseconds in queue, or maximum across choices for `n > 1`; omitted on streams, errors, or unavailable timings).
 - **Wait limits and disconnects:** Wait caps are `3,600 s` to first token and `360 s` between tokens (reset up to `1,800 s` while disk reads sustain `>= 256 KiB/s`). Disconnect polling runs every `0.25 s`.
 - **Clamping and YaRN:** Oversized prompts return HTTP 400 (`exceeds the context window`). `--clamp-max-tokens` (default) clamps `max_tokens` to fit (`--no-clamp-max-tokens` returns HTTP 400). YaRN activates when `--ctx` exceeds native RoPE positions (`262,144` on Flash-Next and legacy Hy4; `1,048,576` on other families) or `CRUCIBLE_ROPE_MODE=auto:2|auto:4` is set. On a YaRN server, `--yarn-reply-reserve N` (default `32,768`) keeps short requests on plain RoPE and routes longer ones through YaRN (`crucible_rope` logs events).
-- **Fields and body caps:** `--lenient-fields on` (default) ignores safe non-semantic fields and rejects all other unknown fields. Pass `--lenient-fields off` or `CRUCIBLE_LENIENT_FIELDS=0` to reject every unknown field (see [OpenAI and Pi connections](OPENAI_CLIENTS.md)). Default body limit is `256 MiB` with vision (`--max-body-mib 1..1024`) and `max(16 MiB, min(64 MiB, 16 * ctx bytes))` text-only (`--max-body-mib 1..64`).
+- **Fields and body caps:** `--lenient-fields on` (default) ignores safe non-semantic fields and rejects all other unknown fields. Pass `--lenient-fields off` or `CRUCIBLE_LENIENT_FIELDS=0` to reject every unknown field (see [OpenAI and Pi connections](OPENAI_CLIENTS.md)). Default body limit is `256 MiB` with vision (`--max-body-mib 1..1024`) and `16 MiB` text-only (16 bytes per `--ctx` token yields `16 MiB` at the `1,048,576`-token cap; `--max-body-mib 1..64`).
 - **Caches:** With a paged KV pool or positive `--conversation-cache-mib`, the server caches tokenized chat segments (`<= 16,384` segments, `64 MiB` cap, `cache_control: "auto"`). This cache covers Qwen4, DeepSeek-V4.1, Mistral 5 Nano, Flash-Next, GLM-5.3-Flash, Muse-Glimmer, Inkling-2-Mini, and Hy4.1-flash. Only legacy Hy4 has no prefix or segment cache. See [Conversation cache](CONVERSATION_CACHE.md), [Unified KV pool](UNIFIED_KV_POOL.md), and [Session replay](SESSION_REPLAY.md).
 
 ### Mid-prefill cache checkpoints
@@ -298,7 +307,7 @@ A full host checkpoint store evicts the least valuable checkpoint first. Startup
 | Qwen4-35B-A3B (`span-16` / `span-8`) | `95,026,688 B` (`90.62 MiB`) / `83.07 MiB` | `1,351,680 B` (`1,320 KiB`) | `2,048 MiB` (22 / 24 ckpts) | `2,900.0 / 1,450.0 / 725.0 / 362.5 MiB` (`span-16`) |
 | Flash-Next (`span-16` / `span-8`) | `166,036,480 B` (`158.34 MiB`) / `144.74 MiB` | `1,622,016 B` (`1,584 KiB`) | `2,048 MiB` (12 / 14 ckpts) | `5,067.0 / 2,533.5 / 1,266.8 / 633.4 MiB` (`span-16`) |
 | GLM-5.3-Flash | `81,391,616 B` (`77.62 MiB`) | `441,344 B` (`431.00 KiB`) | `512 MiB` (6 ckpts) | `2,483.9 / 1,241.9 / 621.0 / 310.5 MiB` |
-| DeepSeek-V4.1-Flash (MTP / no MTP) | `2,930,704 B` (`2.79 MiB`) / `2.60 MiB` | `56,960 B` (`55.625 KiB`) | `512 MiB` (183 MTP ckpts) | `89.4 / 44.7 / 22.4 / 11.2 MiB` |
+| DeepSeek-V4.1-Flash (MTP / no MTP) | `2,930,704 B` (`2.79 MiB`, includes `4 B` trailer) / `2.60 MiB` | `56,960 B` (`55.625 KiB`) | `512 MiB` (183 MTP ckpts) | `89.4 / 44.7 / 22.4 / 11.2 MiB` |
 | Hy4.1-flash (draft / no draft) | `17,766,424 B` (`16.94 MiB`) / `16.89 MiB` | `983,040 B` (`960.00 KiB`, BF16) / `516.75 KiB` (FP8/Q8) | `67.77 MiB` (4 draft ckpts) | `542.2 / 271.1 / 135.5 / 67.8 MiB` (draft) |
 
 ### Several choices (`n`)
@@ -334,7 +343,7 @@ Precedence order:
 3. Startup CLI flags (applied in both modes): `--temperature` (`0..2`), `--top-k` (`0..262144` NemoChonk, `0..248320` others; clamped to vocab), `--top-p`, and `--min-p` (`0..1`). Also `--presence-penalty` / `--frequency-penalty` (`-2..2`), `--repetition-penalty` (`0.01..2`), `--output-sampling-preset` (`none`, `vendor-non-thinking`), and `--default-max-tokens` (`1..262144`, `max`).
 4. Non-null request fields.
 
-At `temperature: 0`, probability filters and checkpoint or family penalties turn off; explicit penalty flags and request fields remain active.
+At `temperature: 0`, probability filters turn off. At `temperature <= 0.05`, implicit checkpoint and family penalties turn off while explicit penalty flags and request fields remain active.
 Scoring requests default to `temperature: 0` and require `max_tokens: 1`.
 `GET /health` and `GET /v1/models` expose active defaults in `sampling_defaults`.
 Set `CRUCIBLE_EXACT=1` for byte-exact greedy runs across speculation widths, batch sizes, and cache states (for Qwen4 limits, see [QWEN4.md](QWEN4.md#batch-exactness)).
@@ -373,9 +382,10 @@ If memory is too tight, the server logs one line and runs text-only.
 Muse-Glimmer starts text-only by default and requires `--vision` for still images (`--streams 1` or more).
 Inkling-2-Mini and legacy Hy4 accept text only.
 Pass `--no-vision` to reclaim RAM, or `--vision` to require vision at startup.
+Passing `--vision-max-pixels`, `--vision-max-images`, `--vision-max-image-mib`, or `--max-body-mib > 64` also requires vision and disables automatic fallback to text-only on tight memory.
 Without vision, image requests return HTTP 400. Active vision raises the default body limit to `256 MiB` (`--max-body-mib` up to `1,024 MiB`).
 
-Send OpenAI `image_url` parts with base64 `data:` URLs on `/v1/chat/completions`, or Anthropic base64 `image` blocks on `/v1/messages`:
+Send OpenAI `image_url` parts (base64 `data:` URLs or bare base64) on `/v1/chat/completions`, `input_image` parts on `/v1/responses`, or Anthropic base64 `image` blocks on `/v1/messages`:
 
 ```json
 {"role": "user", "content": [
@@ -383,8 +393,19 @@ Send OpenAI `image_url` parts with base64 `data:` URLs on `/v1/chat/completions`
   {"type": "text", "text": "What does the red button say?"}]}
 ```
 
-- **Muse-Glimmer:** Accepts still images only (animated images return HTTP 400). Discards alpha, applies EXIF orientation, and resizes with Lanczos on a `28`-pixel grid (`<= 4,096` patches per image, `<= 16,384` per prompt). For aspect ratios above `200:1`, Muse-Glimmer shrinks the image if needed and centers it on a gray (`[128, 128, 128]`) canvas of at most `200:1`.
-- **Other vision families:** Ignore EXIF orientation, composite transparent pixels onto opaque white, resize with bicubic interpolation, and use family grids. Qwen4 and Flash-Next snap sides to multiples of `32` (`256x256` min, `2560x1440` default max via `--vision-max-pixels` in `65,536..4,194,304`). They use `(H/32) * (W/32)` tokens and reject aspect ratios above `200:1`.
+Supported formats are `PNG`, `JPEG`, `WebP`, `GIF`, and `BMP`.
+Muse-Glimmer rejects animated `GIF` and `WebP` files with HTTP 400; other vision families decode frame `0`.
+
+| Vision family | Default `max_pixels` | Grid and resize | Padding and token formula |
+| --- | ---: | --- | --- |
+| Qwen4, Flash-Next | `2560x1440` (`3,686,400`) | Unit `32`, bicubic, min `256x256` | No pad; `(H/32) * (W/32)` |
+| GLM-5.3-Flash | `1792x1792` (`3,211,264`) | Unit `28`, bicubic, min `16 * 28^2` | Right/bottom `[0,0,0]` pad; `(H/28) * (W/28)` |
+| DeepSeek-V4.1-Flash | `2048x2048` (`4,194,304`) | Patch `14`, `3x3` downsample, bicubic, min `544x544` | Centered `[127,127,127]` pad; `<= 1,024` tokens |
+| NemoChonk (Mistral 5 Nano) | `1540x1540` (`2,371,600`) | Unit `28`, longest side `<= 1540`, bicubic | No pad; `(H/28) * (W/28 + 1)` |
+| Hy4.1-flash | `2048x2048` (`4,194,304`) | Unit `32`, bicubic, min `512x512` | No pad; `(H/32) * (W/32 + 1)` |
+| Muse-Glimmer | `4096 * 28^2` (`3,211,264`) | Unit `28`, Lanczos, EXIF orientation, still only | `> 200:1` centered `[128,128,128]` pad; `<= 4,096` patches/image, `16,384`/prompt |
+
+- **Preprocessing:** Muse-Glimmer discards alpha and applies EXIF orientation. Other vision families ignore EXIF orientation, composite alpha onto white, and reject aspect ratios above `200:1`. `--vision-max-pixels` (`65,536..4,194,304`) overrides the family pixel cap.
 - **Limits:** Only `user` and `tool` messages accept images. Limits are `256` images per request (`--vision-max-images`), `16 MiB` encoded per image (`--vision-max-image-mib`), and `4x` the pixel cap before resize. HTTP/HTTPS URLs and video parts return HTTP 400. Prompts whose image tokens exceed `--ctx` fail before decoding further images.
 - **Caching:** Resized RGB8 images stage through private `/dev/shm` files (`0700` dir, `0600` files, deleted after completion) and key prefix reuse by SHA-256 digest. Muse-Glimmer requires identical images in the same order and token offsets. Text-only prompts produce identical tokens with vision on or off.
 
@@ -437,7 +458,7 @@ A call grammar activates for `strict: true` tools, `tool_choice: "required"` or 
 
 ### Tool guards and retries
 
-- **`--tool-call-retry` (default off):** Triggers when a reply starts with a malformed call and ends cleanly (or hits the tool loop guard). With `>= 64` `max_tokens` left after reasoning, the server runs one fresh grammar-constrained retry job after kept reasoning. Requires no `return_token_ids`, no `logprobs`, and `tool_choice != "none"`. Supported on Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1, Mistral 5 Nano, Hy4.1-flash, and legacy Hy4; Inkling-2-Mini and Muse-Glimmer keep the fallback. Reports `tool_call_retried: true` and `tool_call_discarded_tokens` and logs `crucible_tool_call_retry`.
+- **`--tool-call-retry` (default off):** Triggers when a reply starts with a malformed call and ends cleanly (or hits the tool loop guard). With `>= 64` `max_tokens` left after reasoning, the server runs one fresh grammar-constrained retry job after kept reasoning. Requires no `return_token_ids`, no `logprobs`, and `tool_choice != "none"`. Supported on Qwen4, Flash-Next, DeepSeek-V4.1, Mistral 5 Nano, Hy4.1-flash, and legacy Hy4; GLM-5.3-Flash, Inkling-2-Mini, and Muse-Glimmer keep the fallback. Reports `tool_call_retried: true` and `tool_call_discarded_tokens` and logs `crucible_tool_call_retry`.
 - **`--end-of-turn-guard on|off` (default `on`):** Keeps premature end-of-turn tokens inside reasoning (up to `16`) or open calls (up to `4`) as text. It also extracts complete calls at the end of unclosed reasoning (`tool_call_from_reasoning`), and stops on consecutive end tokens.
 - **`--tool-loop-guard on|off` (default `on`):** Disabled under `CRUCIBLE_EXACT=1` or `ignore_eos`. Aborts held calls repeating a `1..256`-token cycle at least `16` times over `>= 2,048` tokens (`8,192` with `< 8` distinct tokens). It sets `tool_call_invalid: "tool_call_loop"` and logs `crucible_tool_loop_guard`.
 

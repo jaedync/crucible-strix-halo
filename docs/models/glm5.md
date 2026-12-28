@@ -12,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 cd ~/crucible
 ```
 
-If your host has no system ROCm 10.2 runtime, install the private runtime (`134 MB`) first:
+If the host lacks system ROCm 10.2, install the private runtime (`134 MiB`, `434 MB` unpacked) first:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes
@@ -32,6 +32,7 @@ Start the server in a terminal. The first run downloads the pack once:
 ```
 
 Run `./crucible serve glm5` to use the `2.60 bpw` pack.
+Pass `--ablate <sidecar.safetensors>` to serve optional per-request abliterated mode (`-ablit`) alongside stock in one process ([ABLITERATED.md](../ABLITERATED.md)).
 To install a persistent systemd user service with saved settings, run:
 
 ```sh
@@ -53,6 +54,7 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 ## Technical details
 
 - [GLM5.md](../GLM5.md): plugin architecture, paged KV cache, build commands, and measured speeds.
+- [ABLITERATED.md](../ABLITERATED.md): optional `--ablate` sidecar format, prefix-cache isolation, and responsibility note.
 - [BENCHMARKS.md](../BENCHMARKS.md): measured `v0.58.2` prefill (`762.49 tok/s` at 16K), single-stream decode (`30.65 / 29.91 tok/s`), and 4-stream decode (`48.74 / 47.35 tok/s`).
 - [UNIFIED_KV_POOL.md](../UNIFIED_KV_POOL.md): dynamic paged KV segments, prefix sharing, and SSD spill.
 - [QUICKSTART.md](../QUICKSTART.md): full setup, ROCm runtime, and kernel parameter guide.

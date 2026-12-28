@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 cd ~/crucible
 ```
 
-If the host has no system ROCm 10.2 runtime, install Crucible's private runtime (`134 MB`) first:
+If the host lacks system ROCm 10.2, install the private runtime (`134 MiB`, `434 MB` unpacked) first:
 
 ```sh
 ./crucible setup --yes --model none --private-runtime yes
@@ -51,16 +51,16 @@ To install a persistent systemd user service with saved settings instead, run:
 
 ## 3. Measured performance on Radeon 8060S (`gfx1151`)
 
-Decode throughput with the Honkware `4.10 bpw` pack and K4 Engram table (paired A/B/B/A runs, ROCm 10.2, `performance` profile):
+Decode throughput with the Honkware `4.10 bpw` pack and K4 Engram table (greedy `T=0`, paired A/B/B/A runs, ROCm 10.2, `performance` profile):
 
-| Streams | Decode mode | Throughput |
+| Streams | Decode mode | Throughput (`T=0`) |
 | ---: | --- | ---: |
 | `1` | Plain decode (`--mtp-window 0`) | `19.25 tok/s` |
 | `1` | Speculative, embedded EXL3 DFly2-LC | `47.60 tok/s` |
 | `1` | Speculative, official BF16 DFly2-LC (`--mtp`) | `55.13 tok/s` |
 | `4` | Speculative, embedded EXL3 DFly2-LC (total) | `67.21 tok/s` |
 
-<sub>Decode measurements: v0.62.0 on Radeon 8060S, ROCm 10.2, 4.10 bpw EXL3, K4 Engram, 15 GiB KV cache.</sub>
+<sub>Decode measurements: v0.62.0 on Radeon 8060S, ROCm 10.2, 4.10 bpw EXL3, K4 Engram, 15 GiB KV cache, greedy (`T=0`).</sub>
 
 Cold prompt prefill throughput on the same hardware and pack:
 

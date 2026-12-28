@@ -26,7 +26,7 @@ For another checkpoint or a custom sidecar, pass `--ablate <file>` to `crucible 
 build/crucible serve <checkpoint> --ablate <sidecar.safetensors>
 ```
 
-By default (`--ablate-mode request`), one server process serves both `<model>` (stock) and `<model>-ablit` (with `<model>-abliterated` accepted as an alias and `"crucible_ablate": true` accepted on the stock model ID). Stock requests receive zero changes and use a separate prefix cache tenant. Pass `--ablate-mode all` to apply the sidecar to every request. `CRUCIBLE_ABLATE` and `CRUCIBLE_ABLATE_MODE` also work with `crucible serve` and `crucible gen`.
+By default (`--ablate-mode request`), one server process serves both `<model>` (stock) and `<model>-ablit` (with `"crucible_ablate": true` accepted on the stock model ID). Legacy `<model>-abliterated` works standalone or before `-looped[-tN]`; use `-ablit` when combining with `-prime` or `-pro` (`-prime-abliterated`, `-abliterated-prime`, and `-abliterated-pro` return HTTP 400). Stock requests receive zero changes and use a separate prefix cache tenant. Pass `--ablate-mode all` to apply the sidecar to every request. `CRUCIBLE_ABLATE` and `CRUCIBLE_ABLATE_MODE` also work with `crucible serve` and `crucible gen`.
 
 | Model | Sidecar source (pinned revision) | Prep step | Pinned SHA-256 |
 |---|---|---|---|
@@ -402,7 +402,7 @@ The CLI rejects `--ablate` before engine startup when:
 - `--ablate-mode` is set without `--ablate` (or `CRUCIBLE_ABLATE`), or is not `request` or `all`;
 - the checkpoint belongs to a model family without runtime abliteration support.
 
-The engine exits with code 2 when:
+The standalone engine exits with code 2 (and `crucible serve` exits with code 1 when the plugin fails to load) when:
 
 - a Mistral 5 Nano sidecar (`kNemoAblationPins` in `engine/model/nemochonk/ablation.h`) or Flash-Next/Qwen4 sidecar (`kAblationPins` in `engine/layers/ablation.h`) is not in the reviewed pin table, except:
   - unpinned zero-expert-touch `crucible.ablate.3` or rank-2 sidecars on Flash-Next/Qwen4 (geometry-validated);
