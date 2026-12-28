@@ -2298,16 +2298,18 @@ class Engine {
     }
   }
 
-  // y is in abl_y_; post_ holds the inject gates of the current HC read.
-  void AblateWrite(const float* ab, int rank, float* H, int ldh, int R) {
+  // y is in abl_y_; post_ holds the inject gates of the current HC read. h_fp16: H is the fp16 stream of a bulk prefill.
+  void AblateWrite(const float* ab, int rank, float* H, int ldh, int R, bool h_fp16 = false) {
     CheckAblRows(R);
-    if (rank == 2) LaunchAblateWriteRank2(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
+    if (h_fp16) AblateWriteFp16(ab, rank, H, ldh, R);
+    else if (rank == 2) LaunchAblateWriteRank2(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
     else LaunchAblateWrite(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
   }
+  void AblateWriteFp16(const float* ab, int rank, float* H, int ldh, int R);
 
   // The attention site of layer li; x is the output projection's input (F16 rows of kMixerOutWidth), which only
   // abl_attn_in reads.
-  void AblateWriteAttn(int li, const float* ab, const __half* x, float* H, int ldh, int R) {
+  void AblateWriteAttn(int li, const float* ab, const __half* x, float* H, int ldh, int R, bool h_fp16 = false) {
     const int rank = abl_attn_rank_[li];
 #ifdef QWEN4_ABLATE_EXT_WRITE
     if (AblAttnIn(li)) {
@@ -2318,12 +2320,12 @@ class Engine {
     }
 #endif
     (void)x;
-    AblateWrite(ab, rank, H, ldh, R);
+    AblateWrite(ab, rank, H, ldh, R, h_fp16);
   }
 
   // The MoE site of layer li; ys is the shared expert output before its gate (rows of ldys), which only
   // abl_routed and abl_shexp read.
-  void AblateWriteMoe(int li, const float* ab, const float* ys, int ldys, float* H, int ldh, int R) {
+  void AblateWriteMoe(int li, const float* ab, const float* ys, int ldys, float* H, int ldh, int R, bool h_fp16 = false) {
     const int rank = abl_mlp_rank_[li];
 #ifdef QWEN4_ABLATE_EXT_WRITE
     if (AblMoeExt(li)) {
@@ -2340,7 +2342,7 @@ class Engine {
 #endif
     (void)ys;
     (void)ldys;
-    AblateWrite(ab, rank, H, ldh, R);
+    AblateWrite(ab, rank, H, ldh, R, h_fp16);
   }
 
   // Opt-in (CRUCIBLE_PERSISTENT_GDN=1): one persistent kernel runs the R=1
@@ -4416,10 +4418,8 @@ class Engine {
   bool last_prefill_h_fp16_ = false;
   float* PrefillH(int R) const { return R > kMaxRows && pf_H_ ? pf_H_ : H_; }
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
-  bool CanUseFp16PrefillH(int R, bool pass_ablated) const {
-    return pf_h_fp16_ && crucible::PrefillFp16ResidualAllowed(abl_y_ != nullptr, abl_request_, pass_ablated) &&
-           R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
-  }
+  bool CanUseFp16PrefillH(int R, bool pass_ablated) const;
+  bool AblateFp16Sites() const;
   bool UseFp16PrefillH(int R) const {
     return pf_pass_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
   }
@@ -4528,6 +4528,7 @@ class Engine {
   int abl_rows_ = 0;
   // CRUCIBLE_ABLATE_MODE=request: the mode of each stream's request, and the rows of the current pass.
   bool abl_request_ = false;
+  bool abl_fp16_ = false;  // ablated bulk prefill passes keep the fp16 residual stream (InitPrefill)
   std::vector<uint8_t> stream_ablate_;
   AblPassRows abl_now_;
   std::vector<AddonSet> stream_addons_;

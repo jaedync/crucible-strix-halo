@@ -2389,12 +2389,15 @@ int main() {
     {
       // Pure policy checks across all (abl_loaded, abl_request, pass_ablated, loop_loaded, loop_request) combos.
       // Process-wide --ablate (abl_request=false) allows FP16 residuals on non-ablated passes (MtpWarm)
-      // and homogeneous ablated PrefillBatch, while ablated passes stay FP32.
+      // and homogeneous ablated PrefillBatch, while ablated passes stay FP32 without an FP16 write-back.
       assert(crucible::PrefillFp16ResidualAllowed(false, false, false));
       assert(crucible::PrefillFp16ResidualAllowed(true, true, false));
       assert(!crucible::PrefillFp16ResidualAllowed(true, true, true));
       assert(crucible::PrefillFp16ResidualAllowed(true, false, false));
       assert(!crucible::PrefillFp16ResidualAllowed(true, false, true));
+      // With an FP16 write-back for every site, process-wide ablated passes keep FP16 too; request mode does not.
+      assert(crucible::PrefillFp16ResidualAllowed(true, false, true, true));
+      assert(!crucible::PrefillFp16ResidualAllowed(true, true, true, true));
       assert(crucible::PrefillBatchAllowedByAddons(false, false, false, false));
       assert(crucible::PrefillBatchAllowedByAddons(true, true, false, false));
       assert(crucible::PrefillBatchAllowedByAddons(true, true, true, true));
