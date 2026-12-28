@@ -29,6 +29,7 @@ SCENARIOS = {
     'idle-close-unmaps': ('fake.so', 0, 'ok'),
     'pass-throws': ('probe.so', 3, 'ok'),
     'two-closes': ('probe.so', 0, 'ok'),
+    'close-with-full-queue': ('probe.so', 0, 'ok'),
     'close-in-pass': ('probe.so', 7, 'pixel files read after their removal: 1'),
 }
 

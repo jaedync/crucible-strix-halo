@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -17,6 +17,8 @@ extern "C" {
     fn gate_live(gate: *mut c_void) -> c_int;
     fn gate_pixel_misses(gate: *mut c_void) -> c_int;
     fn gate_finishes(gate: *mut c_void) -> c_int;
+    fn join_mark_thread();
+    fn join_await_call() -> c_int;
 }
 
 #[derive(Clone, Copy)]
@@ -103,7 +105,46 @@ mod sched {
     }
 }
 
-/// The parts of sched/shared.rs that the link and the closer use.
+/// A counter that a thread can wait for.
+#[derive(Default)]
+struct Count {
+    value: Mutex<usize>,
+    changed: Condvar,
+}
+impl Count {
+    fn add(&self) {
+        *self.value.lock().unwrap() += 1;
+        self.changed.notify_all();
+    }
+    fn wait_for(&self, least: usize, what: &str) {
+        let limit = Duration::from_secs(30);
+        let value = self.value.lock().unwrap();
+        let (value, _) = self.changed.wait_timeout_while(value, limit, |v| *v < least).unwrap();
+        assert!(*value >= least, "{what}: {} of {least}", *value);
+    }
+}
+
+/// The count of unjoined threads that the last code of the owner thread saw.
+static COUNT_AT_THREAD_END: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// A thread_local value of the owner thread. Its destructor runs after the thread reported its end, and it waits until
+/// the server is inside the join. The thread still runs there, so exit_now_if_pass_runs must still count it.
+struct ThreadEnd;
+impl ThreadEnd {
+    fn mark_this_thread() -> ThreadEnd {
+        unsafe { join_mark_thread() };
+        ThreadEnd
+    }
+}
+impl Drop for ThreadEnd {
+    fn drop(&mut self) {
+        assert_eq!(unsafe { join_await_call() }, 1, "no thread joins the owner thread");
+        COUNT_AT_THREAD_END.store(plugin_link::unjoined(), Ordering::SeqCst);
+    }
+}
+thread_local!(static THREAD_END: ThreadEnd = ThreadEnd::mark_this_thread());
+
+/// The parts of sched/backend/shared.rs that the link and the closer use.
 pub struct Config {
     flush_seconds: f64,
 }
@@ -115,6 +156,8 @@ impl Pixels {
 }
 pub struct Shared {
     closed: AtomicBool,
+    closes: Count,
+    lines: Count,
     fatal: Mutex<Option<String>>,
     config: Config,
     sink: Arc<dyn sched::link::LineSink>,
@@ -126,6 +169,7 @@ impl Shared {
     }
     fn close_jobs(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.closes.add();
     }
     fn set_fatal(&self, text: &str) {
         *self.fatal.lock().unwrap() = Some(text.into());
@@ -133,7 +177,11 @@ impl Shared {
     fn set_fatal_if_unset(&self, text: &str) {
         self.fatal.lock().unwrap().get_or_insert(text.into());
     }
-    fn note_event(&self) {}
+    /// The sink calls this on the owner thread for each line, before it puts the line into the queue.
+    fn note_event(&self) {
+        THREAD_END.with(|_| ());
+        self.lines.add();
+    }
     fn config(&self) -> &Config {
         &self.config
     }
@@ -184,6 +232,8 @@ fn start(plugin: &str) -> Server {
     let gate = Gate(unsafe { gate_new() });
     let shared = Arc::new(Shared {
         closed: AtomicBool::new(false),
+        closes: Count::default(),
+        lines: Count::default(),
         fatal: Mutex::new(None),
         config: Config { flush_seconds: 10.0 },
         sink: Arc::new(sched::link::NoSink),
@@ -216,6 +266,8 @@ impl Server {
     fn check_left(&self) {
         assert_eq!(self.gate.live(), 0, "objects of the plugin are left");
         assert_eq!(plugin_link::unjoined(), 0, "the owner thread is not joined");
+        let seen = COUNT_AT_THREAD_END.load(Ordering::SeqCst);
+        assert_eq!(seen, 1, "the count of unjoined threads while the owner thread still ran");
     }
 }
 
@@ -227,13 +279,26 @@ fn mapped(plugin: &str) -> bool {
 fn idle_close(plugin: &str, resident: bool) -> i32 {
     let server = start(plugin);
     server.gate.go_free();
-    let began = Instant::now();
     server.closer.close().unwrap();
-    assert!(began.elapsed() < Duration::from_secs(8));
-    server.check_left();
+    server.check_left(); // a close that runs into its deadline leaves the thread unjoined
     assert_eq!(server.gate.finishes(), 1);
     assert_eq!(server.link.poll(), Some(0));
     assert_eq!(mapped(plugin), resident, "the mapping of the library");
+    plugin_link::exit_now_if_pass_runs(0)
+}
+
+/// Nothing reads the event queue, so the owner thread stands in the sink with one line more than the queue can hold.
+fn close_with_full_queue(plugin: &str) -> i32 {
+    let server = start(plugin);
+    server.gate.go_free();
+    for _ in 0..sched::link::ENGINE_EVENTS {
+        server.link.send(r#"{"op":"ping"}"#).unwrap();
+    }
+    server.shared.lines.wait_for(sched::link::ENGINE_EVENTS + 1, "the lines of the engine");
+    server.closer.close().unwrap();
+    server.check_left();
+    assert_eq!(server.gate.finishes(), 1);
+    assert_eq!(server.link.poll(), Some(0));
     plugin_link::exit_now_if_pass_runs(0)
 }
 
@@ -277,7 +342,7 @@ fn two_closes(plugin: &str) -> i32 {
             std::thread::spawn(move || closer.close().unwrap())
         })
         .collect();
-    std::thread::sleep(Duration::from_millis(500));
+    server.shared.closes.wait_for(2, "the threads inside the close");
     server.gate.go_free();
     threads.into_iter().for_each(|t| t.join().unwrap());
     server.check_left();
@@ -291,6 +356,7 @@ fn main() {
     let code = match args[1].as_str() {
         "idle-close" => idle_close(&args[2], true),
         "idle-close-unmaps" => idle_close(&args[2], false),
+        "close-with-full-queue" => close_with_full_queue(&args[2]),
         "close-in-pass" => close_in_pass(&args[2]),
         "pass-throws" => pass_throws(&args[2]),
         "two-closes" => two_closes(&args[2]),

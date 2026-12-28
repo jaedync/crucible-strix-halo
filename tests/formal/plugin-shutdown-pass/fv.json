@@ -89,6 +89,14 @@
     {
       "path": "rust/crucible-server/src/vision/pixel_files.rs",
       "what": "the pixel files of a job, PixelStore::close and remove_stale"
+    },
+    {
+      "path": "engine/ffi/engine_ffi.hip",
+      "what": "RealServe: the claim is the first member, so it goes after the loop"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/shared.rs",
+      "what": "Shared::close_jobs, note_event and is_closed"
     }
   ],
   "checks": [

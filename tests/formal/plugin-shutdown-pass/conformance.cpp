@@ -123,6 +123,8 @@ class Link {
     Expect(done, "the owner thread ended without its done event");
     CheckFaults();
     if (resident_) {
+      // The server never closes a resident library (plugin.rs:80, 227). This close checks the rule of the platform.
+      Expect(dlclose(library_) == 0, "dlclose failed");
       Expect(LibraryMapped(path_), "RTLD_NODELETE did not keep the library");
       return;
     }

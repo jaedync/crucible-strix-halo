@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Changes one step of the code at a time in a copy of the tree. The replay must fail for each change.
+"""Changes one step of the code at a time in a copy of the tree. The program that runs this code must fail.
 
 Usage: python3 code_mutants.py [--jobs N] [NAME ...]
 
-The unchanged control must pass. A change that does not compile is an error. Exit 0: each change was caught.
+replay.py runs the changes of the C++ engine, and link_probe.py runs the changes of the Rust link. Both compile the changed
+code. The unchanged control must pass both. A change that does not compile is an error. Exit 0: each change was caught.
 """
 import argparse
 import shutil
@@ -58,36 +59,54 @@ MUTANTS = {
         LINK,
         '        let _ = self.0.join();\n        UNJOINED_OWNER_THREADS.fetch_sub(1, Ordering::SeqCst);\n',
         '        UNJOINED_OWNER_THREADS.fetch_sub(1, Ordering::SeqCst);\n        let _ = self.0.join();\n'),
+    'link-exit-ignores-pass': (
+        LINK, 'if UNJOINED_OWNER_THREADS.load(Ordering::SeqCst) == 0 {', 'if true {'),
 }
+SIGNS = ('FAIL', 'ERROR: AddressSanitizer', 'runtime error', 'assertion', 'panicked', 'agree', 'as expected')
+
+
+def copy_tree(root):
+    """The files that replay.py and link_probe.py build."""
+    shutil.copytree(REPO / 'engine', root / 'engine')
+    shutil.copytree(REPO / 'rust/crucible-ffi/src', root / 'rust/crucible-ffi/src')
+    (root / SUITE).mkdir(parents=True)
+    for file in (REPO / 'tests').glob('*.h'):
+        shutil.copy(file, root / 'tests')
+    for file in HERE.iterdir():
+        if file.suffix in ('.h', '.cc', '.cpp', '.rs'):
+            shutil.copy(file, root / SUITE)
+    for path in (LINK, CLOSER, 'rust/crucible-server/src/sched/sync.rs'):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / path, root / path)
+
+
+def run_program(program, root):
+    """(exit code, the lines that tell why); the exit code is None when the changed code does not compile."""
+    result = subprocess.run([sys.executable, '-B', str(HERE / program), '--root', str(root)], capture_output=True, text=True)
+    out = (result.stdout + result.stderr).replace(f'{root}/', '')
+    if 'FAIL build' in out:
+        return None, 'it does not compile\n' + out[-2000:]
+    signs = [line.strip() for line in out.splitlines() if any(sign in line for sign in SIGNS)]
+    if program == 'link_probe.py' and result.returncode:  # the scenario that failed, and its assertion
+        first = next(i for i, line in enumerate(signs) if line.startswith('FAIL'))
+        signs = [': '.join([signs[first], *[s for s in signs[first + 1:first + 4] if s.startswith('assertion')][:1]])]
+    return result.returncode, signs[0] if signs else out.strip()[:200]
 
 
 def run_one(name):
     with tempfile.TemporaryDirectory(prefix='code-mutant-') as scratch:
         root = Path(scratch)
-        shutil.copytree(REPO / 'engine', root / 'engine')
-        (root / SUITE).mkdir(parents=True)
-        for file in (REPO / 'tests').glob('*.h'):
-            shutil.copy(file, root / 'tests')
-        for file in HERE.iterdir():
-            if file.suffix in ('.h', '.cc', '.cpp'):
-                shutil.copy(file, root / SUITE)
-        for path in (LINK, CLOSER, 'rust/crucible-ffi/src/plugin.rs'):
-            (root / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(REPO / path, root / path)
-        if name != 'control':
-            path, old, new = MUTANTS[name]
-            source = (root / path).read_text()
-            if source.count(old) != 1:
-                return name, None, f'the text occurs {source.count(old)} times in {path}'
-            (root / path).write_text(source.replace(old, new))
-        result = subprocess.run([sys.executable, '-B', str(HERE / 'replay.py'), '--root', str(root)],
-                                capture_output=True, text=True)
-        out = result.stdout + result.stderr
-        if 'FAIL build' in out:
-            return name, None, 'it does not compile\n' + out[-2000:]
-        signs = [line for line in out.splitlines() if line.startswith('FAIL') or 'ERROR: AddressSanitizer' in line or
-                 'runtime error' in line]
-        return name, result.returncode, signs[0].replace(scratch + '/', '') if signs else next((line for line in out.splitlines() if 'agree' in line), out.strip()[:200])
+        copy_tree(root)
+        if name == 'control':
+            results = [run_program(program, root) for program in ('replay.py', 'link_probe.py')]
+            code = next((code for code, _ in results if code != 0), 0)
+            return name, code, '; '.join(sign for _, sign in results)
+        path, old, new = MUTANTS[name]
+        source = (root / path).read_text()
+        if source.count(old) != 1:
+            return name, None, f'the text occurs {source.count(old)} times in {path}'
+        (root / path).write_text(source.replace(old, new))
+        return name, *run_program('link_probe.py' if path == LINK else 'replay.py', root)
 
 
 def main():

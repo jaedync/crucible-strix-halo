@@ -1,8 +1,9 @@
 # Formal record: plugin shutdown and interleaved passes
 
-A Quint model of the life of an in-process engine plugin. It has the load, the owner thread, the prefill passes with decode passes
-between their layers, the pauses of the paged KV pool, the watchdog and the close of the server. TLC checks each order of events
-inside the bounds. A replay runs the same orders against the real C++ code, and a second program runs the server's own Rust link.
+This folder holds a Quint model of the life of an in-process engine plugin. It covers the load, the owner thread, the watchdog and the
+close of the server. It also covers prefill passes that have decode passes between their layers, and the pauses of the paged KV pool.
+TLC checks each order of events inside the bounds. A replay runs the same orders against the real C++ code. A second program runs
+the server's own Rust link.
 Parent: [tests/formal/README.md](../README.md).
 
 - Base: commit `fd379af`. Checked on 2026-12-28 with Quint 0.33.1 and TLC, on Linux 7.3.5 with GCC 16.2.1.
@@ -14,8 +15,8 @@ Parent: [tests/formal/README.md](../README.md).
 | `pluginShutdownPass.qnt`, `fv.json` | The model, and the record of its checks, mutants and trace settings |
 | `replay.py`, `conformance.cpp` | The replay of the traces against a real plugin library, with ASan, UBSan and the leak check |
 | `probe_plugin.cc`, `probe_gate.h` | The serve backend of the probe plugin, and the points where the owner thread stops |
-| `code_mutants.py` | Changes one step of the code at a time in a copy. The replay must fail for each change |
-| `link_probe.py`, `link_probe.rs`, `link_probe_gate.cc`, `link_probe_libc.rs` | Five scenarios on the server's own Rust link. `close-in-pass` is the repro of F1 |
+| `code_mutants.py` | Changes one step of the C++ or Rust code at a time in a copy. The program that runs this code must fail |
+| `link_probe.py`, `link_probe.rs`, `link_probe_gate.cc`, `link_probe_libc.rs` | Six scenarios on the server's own Rust link. `close-in-pass` is the repro of F1 |
 
 ## The promise
 
@@ -127,27 +128,39 @@ The model leaves these out:
 
 ## Conformance
 
-`replay.py` builds a plugin from `plugin_v1.cc`, `crucible_c_api.cc`, `BatchCommandLoop`, `BatchSession` and `QsaUnifiedKvController`. The device is host
-memory. Two texts are cut out of the engine at each build and compiled as they are: the layer loop with its abort checks, and the body of
-`~BatchedServeLoop`. The driver loads the library with `dlopen`, runs the owner thread and stops it at each step of the trace.
+`replay.py` builds a plugin from `plugin_v1.cc`, `crucible_c_api.cc`, `BatchCommandLoop`, `BatchSession` and `QsaUnifiedKvController`.
+The device is host memory. Each build cuts two texts out of the engine and compiles them as they are. They are the layer loop with its
+abort checks, and the body of `~BatchedServeLoop`. The driver loads the library with `dlopen`, runs the owner thread and stops it at each step of the trace.
 
-After each step the driver compares the place of the thread, the active requests in admission order, their page counts, the paused requests, the token
-lines, the poisoned state, the flush count, the thread count and the mapping of the library. At the end it checks that nothing is left.
+After each step the driver compares these values with the model:
 
-- Traces: 409 (400 random, 9 that reach a rare state), 13,875 steps. All agree. 10 pauses take the prompt that runs, and 23 take a decoder.
-- One run is written by hand: one commit pauses a peer that comes later in the same step. The first set of generated
-  traces did not reach this order, and one code mutant then survived.
-- Code mutants: the replay fails for all 11, and the unchanged control passes.
-- `link_probe.py`: all 5 scenarios give the expected result. `crucible-ffi` and `sched/sync.rs` compile whole. The texts of
+- the place of the thread, the count of unjoined threads and the mapping of the library
+- the active requests in admission order, and their page counts
+- the paused requests, the token lines, the poisoned state and the flush count
+
+At the end it checks that nothing is left.
+
+- Traces: 409 (400 random, 9 that reach a rare state), 13,875 steps. All agree. 371 of the 409 are different from each other.
+  The traces have 33 pauses, and each one takes a prompt.
+  10 pauses take the prompt that runs, in a decode pass between its layers. 23 pauses take a prompt that waits, in a step command.
+- One run is written by hand, and it is the only run that pauses a decoder. One commit pauses a peer that comes later in the same step.
+- `link_probe.py`: all 6 scenarios give the expected result. `crucible-ffi` and `sched/sync.rs` compile whole. The texts of
   `PluginServeLineLink` and `Closer` are cut out of the server at each build.
+- `close-with-full-queue` holds the owner thread in the sink with a full event queue, and the close frees it.
+- In each scenario that joins the owner thread, the last destructor of the thread runs while the server is inside the join. It reads the
+  count of unjoined threads, and the count must still be 1.
+- Code mutants: all 12 are caught by code that ran. `replay.py` catches the 9 in C++, and `link_probe.py` catches the 3 in Rust.
+  The unchanged control passes both programs.
+- `replay.py` also searches the Rust text for 40 steps in their order. This is a text check. It keeps the driver in line with the link.
 
 The first replay corrected the model. The model said that glibc always keeps the library until the thread ends. The code showed that a
 thread with no error text unmaps it at `dlclose`, which is also safe.
 
-The replay does not check these parts. For them, the evidence is the model and the reading of the code:
+For these parts, the evidence is the model and the reading of the code:
 
 - The NemoChonk family. Its layer loop needs the device.
-- The watchdog and the full event queue. The replay checks that their steps are in place in the Rust text.
+- The watchdog and the silence limit (`sd_notify.rs`, `engine_wait.rs`). The text check covers only the call of `note_event` for each line
+  in `plugin_link.rs`.
 - The member order of the real backends (`RealServe`, `PluginBatchServe`). The probe backend copies the order of `RealServe`.
 
 ## Results
@@ -185,20 +198,26 @@ The replay does not check these parts. For them, the evidence is the model and t
 | Rule | Used by | Evidence |
 |---|---|---|
 | `dlclose` keeps a library that has a `thread_local` destructor to run on a live thread | `codeStaysMapped` | `conformance.cpp` checks the mapping after `dlclose` in each trace that ends the thread |
-| `RTLD_NODELETE` keeps a library after the last `dlclose` | `loadPlugin` | `conformance.cpp` and the scenario `idle-close` |
-| `_exit` runs no finalizer | `exitProcess` | Not checked here. POSIX states it |
+| `RTLD_NODELETE` keeps a library after the last `dlclose` | `loadPlugin` | `conformance.cpp` closes the last handle at the end of each trace with a resident library, and the library stays mapped |
+| `_exit` runs no finalizer | `exitProcess` | Specified by POSIX. The scenario `close-in-pass` verifies the exit status 7 of `_exit` |
+
+`RTLD_NODELETE` is a second guard in the server. `load_resident` also sets `close_on_drop` to false, so the link never calls `dlclose` for a real
+plugin. The scenario `idle-close` shows that such a library is still mapped after the close of the server.
 
 ## Commands
 
-Set `FV` to the `fv.mjs` script of the formal verification skill, and run from the repository root:
+- Run `quint verify --backend=tlc` (Quint 0.33.1) on `pluginShutdownPass.qnt` using the checks and invariants in `fv.json`. See
+  [tests/formal/README.md](../README.md#how-to-run-checks).
+- The check `passes` uses the specification as it is. For each other check, first apply the `replace` edits of its `base` and then its own.
+- Run one `quint verify` command at a time on a machine, because Quint binds a local port.
+- After a model change, regenerate `traces.itf.jsonl.gz` with `quint run --mbt`, using the `traces` settings in `fv.json`.
+- List the covered files that changed with `git diff --name-only` against `syncCommit` in `fv.json`. Compare each change with the model, and then
+  update `syncCommit`.
+
+Run the conformance programs from the repository root. They use the CPU only:
 
 ```sh
-node "$FV" check tests/formal/plugin-shutdown-pass/fv.json
-node "$FV" drift tests/formal/plugin-shutdown-pass/fv.json
-node "$FV" traces tests/formal/plugin-shutdown-pass/fv.json
 python3 tests/formal/plugin-shutdown-pass/replay.py
-python3 tests/formal/plugin-shutdown-pass/code_mutants.py --jobs 4
 python3 tests/formal/plugin-shutdown-pass/link_probe.py
+python3 tests/formal/plugin-shutdown-pass/code_mutants.py --jobs 4
 ```
-
-All programs run on the CPU. After a change to a covered file, run `drift` first. It names the files that changed since the base commit.
