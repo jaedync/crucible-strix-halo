@@ -1,0 +1,4 @@
+# Deny all context files by default; allow only release assets for Dockerfile.ghcr builds.
+*
+!SHA256SUMS
+!crucible-v*-linux-x86_64-gfx1151.tar.gz

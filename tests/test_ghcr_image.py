@@ -375,6 +375,25 @@ class GhcrWorkflowTests(unittest.TestCase):
         for timeout in timeouts:
             self.assertLessEqual(timeout, 15)
 
+    def test_checkout_disables_credentials_and_smoke_runs_disable_network(self):
+        import yaml
+
+        wf = WORKFLOW_GHCR.read_text(encoding="utf-8")
+        doc = yaml.safe_load(wf)
+        checkouts = [
+            step
+            for job in doc["jobs"].values()
+            for step in job.get("steps", [])
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        self.assertEqual(len(checkouts), 1)
+        self.assertIs(checkouts[0].get("with", {}).get("persist-credentials"), False)
+
+        smoke_lines = [line.strip() for line in wf.splitlines() if "docker run " in line]
+        self.assertEqual(len(smoke_lines), 5, f"Expected 5 docker run smoke commands, found {len(smoke_lines)}")
+        for line in smoke_lines:
+            self.assertIn("docker run --rm --network none ", line, f"Smoke docker run lacks --network none: {line}")
+
     def test_no_expression_injection_in_run_blocks(self):
         wf = WORKFLOW_GHCR.read_text(encoding="utf-8")
         lines = wf.splitlines()
@@ -517,7 +536,10 @@ class DockerDocsGhcrTests(unittest.TestCase):
             "docker run",
             "--device /dev/kfd --device /dev/dri",
             "--group-add keep-groups",
-            "--ipc=host",
+            "--shm-size=4g",
+            "--cap-drop=ALL",
+            "--security-opt no-new-privileges",
+            '--user "$(id -u):$(id -g)"',
             ":/models:ro",
             "Dockerfile.ghcr",
             "amdrocm-runtime10.2",
@@ -527,6 +549,35 @@ class DockerDocsGhcrTests(unittest.TestCase):
 
         self.assertNotIn("\u2014", section, "No em dashes in ASD-STE100 docs")
         self.assertNotIn("\u2013", section, "No en dashes in ASD-STE100 docs")
+
+    def test_docs_docker_md_hardens_all_run_commands_and_documents_default_host_allowlist(self):
+        doc = DOCKER_DOC.read_text(encoding="utf-8")
+        blocks = re.findall(r"```sh\n(.*?)```", doc, flags=re.S)
+        run_blocks = [b for b in blocks if re.search(r"\b(?:docker|podman) run\b", b)]
+        self.assertEqual(len(run_blocks), 5, f"Expected 5 container run blocks, found {len(run_blocks)}")
+
+        docker_blocks = 0
+        podman_blocks = 0
+        for block in run_blocks:
+            self.assertNotIn("--ipc=host", block, f"Container run block still uses --ipc=host:\n{block}")
+            self.assertIn("--shm-size=4g", block, f"Missing --shm-size=4g:\n{block}")
+            self.assertIn("--cap-drop=ALL", block, f"Missing --cap-drop=ALL:\n{block}")
+            self.assertIn("--security-opt no-new-privileges", block, f"Missing no-new-privileges:\n{block}")
+            self.assertIn("--security-opt seccomp=unconfined", block, f"Keep ROCm seccomp option:\n{block}")
+            if "podman run" in block:
+                podman_blocks += 1
+                self.assertNotIn("--user", block, f"Rootless Podman block must omit --user:\n{block}")
+            else:
+                docker_blocks += 1
+                self.assertIn('--user "$(id -u):$(id -g)"', block, f"Docker block missing --user:\n{block}")
+        self.assertEqual(podman_blocks, 1)
+        self.assertEqual(docker_blocks, 4)
+
+        dns_start = doc.index("### DNS rebinding with no key")
+        dns_section = doc[dns_start : doc.index("```sh", dns_start)]
+        self.assertNotIn("The image has no Host list by default", dns_section)
+        for token in ("localhost", "127.0.0.1", "[::1]", "403", "CRUCIBLE_ALLOWED_HOSTS", "--api-key-file"):
+            self.assertIn(token, dns_section, f"Missing {token!r} in DNS rebinding docs")
 
 
 if __name__ == "__main__":

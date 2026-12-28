@@ -216,6 +216,12 @@ class VendoredAndWorkflowTests(unittest.TestCase):
         wf = (ROOT / ".github/workflows/hygiene.yml").read_text()
         self.assertIn("hygiene-ok:", wf)
         self.assertIn("fetch-depth: 0", wf)
+        checkout_block = re.search(
+            r"-\s+uses:\s+actions/checkout@[0-9a-f]{40}[^\n]*\n((?:[ \t]{8,}[^\n]*\n)*)",
+            wf,
+        )
+        self.assertIsNotNone(checkout_block)
+        self.assertRegex(checkout_block.group(1), r"(?m)^[ \t]+persist-credentials:\s*false\b")
         self.assertIn("tools/ci/hygiene_scan.py --check-ancestry", wf)
         self.assertIn("tools/ci/check_links.py", wf)
         self.assertIn("tools/ci/check_docs_guide.py --strict", wf)

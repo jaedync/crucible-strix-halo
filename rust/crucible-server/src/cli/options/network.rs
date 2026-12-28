@@ -93,7 +93,7 @@ pub(super) fn request_actions() -> Vec<Action> {
             default: Arg::List(vec![]),
             default_is_str: false,
             metavar: Some("HOST[:PORT]".into()),
-            help: Some("Refuse (HTTP 403) every request whose Host header is not listed. Repeat the flag or use commas; HOST without a port matches any port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default without --api-key-file: only localhost, 127.0.0.1, [::1] and the --host address, as the defence against DNS rebinding. Behind a reverse proxy, list each name that clients use, for example --allowed-host ai.example.org,localhost,127.0.0.1,[::1]. Default with --api-key-file, or with CRUCIBLE_CONTAINER_OPEN_BIND=1 in a container that binds 0.0.0.0 or ::, is any Host.".into()),
+            help: Some("Refuse (HTTP 403) every request whose Host header is not listed. Repeat the flag or use commas; HOST without a port matches any port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default without --api-key-file: only localhost, 127.0.0.1, [::1] and the --host address (excluding 0.0.0.0 and ::), as the defence against DNS rebinding. Behind a reverse proxy, list each name that clients use, for example --allowed-host ai.example.org,localhost,127.0.0.1,[::1]. Default with --api-key-file is any Host.".into()),
             required: false,
         },
         Action {

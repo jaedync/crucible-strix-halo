@@ -23,7 +23,8 @@ It also updates `ghcr.io/jaedync/crucible-strix-halo:latest` for the newest non-
 podman run --rm --name crucible \
   --device /dev/kfd --device /dev/dri \
   --group-add keep-groups \
-  --ipc=host --ulimit memlock=-1:-1 \
+  --shm-size=4g --ulimit memlock=-1:-1 \
+  --cap-drop=ALL --security-opt no-new-privileges \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models:ro \
   -p 127.0.0.1:8790:8790 \
@@ -38,7 +39,9 @@ docker run --rm --name crucible \
   --device /dev/kfd --device /dev/dri \
   --group-add "$(getent group video | cut -d: -f3)" \
   --group-add "$(getent group render | cut -d: -f3)" \
-  --ipc=host --ulimit memlock=-1:-1 \
+  --user "$(id -u):$(id -g)" \
+  --shm-size=4g --ulimit memlock=-1:-1 \
+  --cap-drop=ALL --security-opt no-new-privileges \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models:ro \
   -p 127.0.0.1:8790:8790 \
@@ -98,8 +101,8 @@ These build arguments change the defaults:
 |---|---|---|
 | `CRUCIBLE_VERSION` | `v0.62.0` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
-| `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | The base image of the engine build; its AMD apt repository also serves the runtime stage |
-| `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | The base image of the run, plus only the HIP runtime (`amdrocm-runtime10.2`) |
+| `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | Digest-pinned base image for the engine build stage |
+| `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | Digest-pinned runtime base image; verifies AMD's HTTPS signing key before installing `amdrocm-runtime10.2` |
 
 Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.62.0 .`
 
@@ -126,7 +129,9 @@ docker run --rm --name crucible \
   --device /dev/kfd --device /dev/dri \
   --group-add "$(getent group video | cut -d: -f3)" \
   --group-add "$(getent group render | cut -d: -f3)" \
-  --ipc=host --ulimit memlock=-1:-1 \
+  --user "$(id -u):$(id -g)" \
+  --shm-size=4g --ulimit memlock=-1:-1 \
+  --cap-drop=ALL --security-opt no-new-privileges \
   --security-opt seccomp=unconfined \
   -e CRUCIBLE_PLE_HOST=1 -e CRUCIBLE_COMPACT_STATE=1 -e CRUCIBLE_PLE_FETCH=1 \
   -e CRUCIBLE_DRAFT_HEAD=q2 -e CRUCIBLE_DRAFT_CHAIN=hc8,lead -e CRUCIBLE_PF_LAUNCH_ROWS=16384+128 \
@@ -148,8 +153,8 @@ docker run --rm --name crucible \
   and the others copy its state. Each session gets the tokens of the prompt alone.
 - `--device /dev/kfd --device /dev/dri` give the container access to the GPU.
 - `--group-add` adds the numeric IDs of the host groups `video` and `render`. The names in the image can have other IDs.
-- `--security-opt seccomp=unconfined` is the setting that we tested. The ROCm container documentation uses it.
-- With vision on, the server writes image pixels to `/dev/shm` (`11.1 MB` per `2560x1440` image; the default 64 MB holds 4 images). Pass `--ipc=host` or `--shm-size=4g` (matching `./crucible doctor`, which warns below `2.0 GiB`). Larger requests spill to the container temp folder.
+- `--cap-drop=ALL` and `--security-opt no-new-privileges` drop Linux capabilities and block privilege escalation. Keep `--security-opt seccomp=unconfined` only for ROCm seccomp compatibility.
+- With vision on, the server writes image pixels to `/dev/shm` (`11.1 MB` per `2560x1440` image; the default 64 MB holds 4 images). Use `--shm-size=4g` (matching `./crucible doctor`, which warns below `2.0 GiB`). Do not use `--ipc=host`, because it shares the host IPC namespace. Larger requests spill to the container temp folder.
 - The arguments after the image name go to `crucible serve`. The first argument is the pack directory in the container.
 - `--host 0.0.0.0` is necessary in the container, because Docker forwards the port to the container address.
 - `-p 127.0.0.1:8790:8790` publishes the port to your own machine only. Keep this form.
@@ -182,14 +187,13 @@ Do not use `-p 8790:8790` with no key. Use `-p 127.0.0.1:8790:8790`, or use a ke
 
 ### DNS rebinding with no key
 
-**The image has no Host list by default.** With no key, a web page in your browser can reach a published port
-through DNS rebinding. This is also true for `-p 127.0.0.1:8790:8790`. Choose one of these two fixes:
+Without `--api-key-file`, the server allows only `localhost`, `127.0.0.1`, and `[::1]` by default, even when bound to `0.0.0.0` or `::`.
+The server refuses any other `Host` header with HTTP `403`, which blocks browser DNS rebinding.
 
-- Use a key. Mount a key file and pass `--api-key-file` (see below). A web page does not have the key.
-- Set the Host list. Add `-e CRUCIBLE_ALLOWED_HOSTS=localhost,127.0.0.1,[::1]` to the `docker run` line, before the
-  image name. The server then refuses a request with any other `Host` name. Add the name of a reverse proxy to the list.
+- Behind a reverse proxy or container DNS name, set `-e CRUCIBLE_ALLOWED_HOSTS=<proxy>,localhost,127.0.0.1,[::1]` before the image name (or pass `--allowed-host`).
+- For keyed access from any `Host` name, mount a key file and pass `--api-key-file` (see below).
 
-A Host list stops browser DNS rebinding, not a client that sends an allowed Host header.
+A Host list blocks browser DNS rebinding, not a client that sends an allowed `Host` header.
 
 A key is optional in the container. To reach the port from another machine, make a key file and mount it.
 Use the full run line above for the measured configuration. Add the key mount and options shown below:
@@ -202,11 +206,12 @@ docker run --rm \
   --device /dev/kfd --device /dev/dri \
   --group-add "$(getent group video | cut -d: -f3)" \
   --group-add "$(getent group render | cut -d: -f3)" \
-  --ipc=host --ulimit memlock=-1:-1 \
+  --user "$(id -u):$(id -g)" \
+  --shm-size=4g --ulimit memlock=-1:-1 \
+  --cap-drop=ALL --security-opt no-new-privileges \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models/pack:ro \
   -v ~/.config/crucible/api-key:/run/crucible-api-key:ro \
-  --user "$(id -u):$(id -g)" \
   -p 8790:8790 \
   crucible:v0.62.0 \
   /models/pack --host 0.0.0.0 --port 8790 --ctx 32768 --api-key-file /run/crucible-api-key
@@ -245,7 +250,9 @@ docker run --rm --name crucible \
   --device /dev/kfd --device /dev/dri \
   --group-add "$(getent group video | cut -d: -f3)" \
   --group-add "$(getent group render | cut -d: -f3)" \
-  --ipc=host --ulimit memlock=-1:-1 \
+  --user "$(id -u):$(id -g)" \
+  --shm-size=4g --ulimit memlock=-1:-1 \
+  --cap-drop=ALL --security-opt no-new-privileges \
   --security-opt seccomp=unconfined \
   -v "$QWEN4_CKPT":/models/qwen4:ro \
   -p 127.0.0.1:8790:8790 \
