@@ -16,7 +16,7 @@ The host cache uses pressure and capacity limits by default (`--cache-idle-minut
 Set a positive value to make idle sessions eligible for eviction after that many minutes.
 
 With normal memory headroom, idle contraction keeps cached prefixes in RAM, even without `--state-dir`.
-The paged KV pool can release unused capacity after 45 seconds.
+The paged KV pool can release unused capacity after 45 seconds. It moves the cached prefixes out of the way first.
 Use `--kv-cold-max-idle-seconds N` to let idle contraction also evict prefixes that no request used for N seconds.
 The default, `0`, keeps them. A later turn of an evicted conversation computes its prompt again,
 unless `--state-dir` has a copy.
@@ -33,16 +33,19 @@ Memory pressure can still cause immediate eviction. Check `stats.pressure_shrink
 A `.gdp` file holds a checkpoint: GDP for NemoChonk, KDA for GLM-5.3, GDN for Qwen4 and Flash-Next,
 or the state for DeepSeek-V4.1 or Hy4.1-flash.
 
-On prefix reuse, the pool writes proven cold pages without eviction. It can also write pages on eviction.
-At a clean stop, the server finishes queued writes and tries to save more cold pages in small batches.
-The temperature, daily write budget, queue size and write rate limit all three paths.
-A restart needs both the prefix pages and a matching checkpoint. For example, a 200-token prompt can reuse
-192 tokens after a restart and all 200 while the partial page and its state remain in RAM.
-See [Unified KV pool](UNIFIED_KV_POOL.md) for the shutdown limits and drop counters.
+On prefix reuse, eviction, and clean shutdown, the pool writes eligible cold pages and checkpoints under the
+temperature, daily write, queue, and rate limits.
+A restart needs both the prefix pages and a matching checkpoint.
+For example, a 200-token prompt reuses 192 tokens after a restart and all 200 while the partial tail stays in RAM.
+See [Unified KV pool](UNIFIED_KV_POOL.md#disk-layout-and-restart) for the write paths, retry rules, shutdown limits, and drop counters.
 
-**Legacy host cache.** Non-paged families and configurations that select the legacy path with `--exact` use a different layout.
-Each state has a small file and shared 4,096-token block files. The server writes eligible states of at least
-16,384 tokens on eviction from the host cache or a slot, and at shutdown.
+**Legacy host cache.** Qwen4 and Flash-Next use the legacy host and disk cache layout only in unpaged static-slot
+batched mode (`--short-streams` above 0 or `CRUCIBLE_LOOP_ADAPTER`).
+Each saved state uses a small metadata file and shared 4,096-token block files.
+The server writes eligible states of at least 16,384 tokens on eviction from the host cache or a slot, and at shutdown.
+`CRUCIBLE_EXACT=1` keeps paged families on the unified paged KV pool rather than switching to the legacy layout.
+Non-paged families (`inkling2` and `muse-glimmer`) keep conversation state in memory only and do not support `--state-dir`.
+`--serial` also runs without `--state-dir`.
 
 The queue sizes, speed estimates and shared blocks in the next three sections apply to the legacy layout. The disk limit
 applies to both layouts.
@@ -131,7 +134,7 @@ When `./crucible setup` detects a local SSD, it sets `--state-dir` to `~/.cache/
 `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek` and `hy4flash`.
 Use `--no-state-dir` to keep the cache in memory.
 The static-slot families (`inkling2` and `muse-glimmer`) use memory only.
-`./crucible doctor` measures disk speed whenever `--state-dir` is enabled or a DeepSeek-V4.1 NVMe Engram model is selected.
+`./crucible doctor` measures disk speed whenever `--state-dir` is enabled or an NVMe Engram model (`deepseek` or `hy4flash`) is selected.
 The state folder can be on any disk, also outside your home folder (for example a second, faster SSD).
 Set it with `./crucible setup --state-dir DIR`, or start the server with `--state-dir DIR`.
 The engine, setup, doctor and uninstall use the same rule:
@@ -171,8 +174,9 @@ and it holds only Crucible state. It never removes the parent folder.
 
 ## Limits
 
-- With more than 262,144 tokens a session (YaRN), setup starts the server with no state folder in this version.
-  Setup, `./crucible doctor` and install.sh refuse an explicit `--state-dir` with such a context before they change
-  anything on the disk.
+- Above a model's native context, YaRN mode keeps conversation states in memory only.
+  The native context is 262,144 tokens for Flash-Next and 1,048,576 tokens for Qwen4 and the other catalog families.
+  Setup starts a YaRN layout with no state folder. Setup, `./crucible doctor`, `install.sh`, and `crucible serve` refuse
+  an explicit `--state-dir` above that model's native context before changing anything on disk.
 - A state is read only by an engine with the same state identity (state epoch, pack and state settings). After an
   update that changes it, the first turn of an old conversation computes again one time.
