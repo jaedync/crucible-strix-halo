@@ -492,7 +492,7 @@ int main() {
 
   // The PLE read hint of a launch (HintPle) covers the next two launches where chunks merge: 2 x 16 rows here. It keeps
   // the launch setting behind a launch that a capture point made short. It stays at two grid chunks (2 x 4) while a
-  // decoder interleaves, without merged launches, and in a replayed turn.
+  // decoder interleaves, without merged launches, in a replayed turn, and on an expert route with a lower launch cap.
   {
     struct HintEngine : MockEngine {
       std::vector<std::pair<size_t, size_t>> hints;
@@ -560,6 +560,33 @@ int main() {
       prefill(session, 94);
       assert(engine.chunks.at(0) == 4 && engine.chunks.at(1) == -4);  // the small-row head sends no hint
       assert((engine.hints.at(0) == std::pair<size_t, size_t>{11, 19}));
+    }
+    struct RouteHintEngine : HintEngine {
+      int cap = 8;
+      void SetPhaseRouting(int, bool) {}
+      int PhaseMoePrefillRows(int) const { return cap; }
+    };
+    for (const int cap : {8, 16}) {  // under and at the launch rows
+      RouteHintEngine engine; engine.prefill_rows = 4; engine.launch_rows = 16; engine.cap = cap;
+      crucible::BatchSession<RouteHintEngine> session(engine, 1);
+      auto routed = prompt;
+      routed.in_thinking = true; routed.think_end_id = 2; routed.think_moe_top_k = 12;
+      session.Open(95, routed, true);
+      while (session.Prefill(95).empty()) {}
+      assert(engine.chunks.at(0) == -cap && engine.chunks.at(1) == -cap);
+      const size_t ahead = cap < 16 ? 8 : 32;
+      assert((engine.hints.at(0) == std::pair<size_t, size_t>{size_t(cap), size_t(cap) + ahead}));
+    }
+    {  // The routed part ends at row 6: that launch is short, and the hint behind it is capped with it; the next is not.
+      RouteHintEngine engine; engine.prefill_rows = 4; engine.launch_rows = 16;
+      crucible::BatchSession<RouteHintEngine> session(engine, 1);
+      auto routed = prompt;
+      routed.think_end_id = 2; routed.think_moe_top_k = 12; routed.think_moe_end = 6;
+      session.Open(96, routed, true);
+      while (session.Prefill(96).empty()) {}
+      assert(engine.chunks.at(0) == -6 && engine.chunks.at(1) == -16);
+      assert((engine.hints.at(0) == std::pair<size_t, size_t>{6, 14}));
+      assert((engine.hints.at(1) == std::pair<size_t, size_t>{22, 54}));
     }
   }
 
