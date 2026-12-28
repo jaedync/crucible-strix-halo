@@ -51,7 +51,7 @@ Pass `--engram-dir DIR` and `--mtp FILE` for the official BF16 sidecars.
 Build `test_hy4flash_e2e_gpu` to test the linked library from the repository root.
 Set `BUILD` to the CMake build directory and `SCRATCH` to a private directory on a sparse-file filesystem.
 The synthetic checkpoint uses full model dimensions and requires the same GPU memory class as a real pack.
-Run both tests with default settings, then run both with `CRUCIBLE_EXACT=1`.
+Run both tests with default settings, then run both with `EXACT=1`.
 
 ```sh
 plugin="$BUILD/lib/libcrucible_hy4flash.so"

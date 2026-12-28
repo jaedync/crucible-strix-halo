@@ -98,7 +98,7 @@ The plugin uses linear verification when penalties, phase changes, ablation, hea
 | Prose | 0 | 35.14 | 23.77 | 1.172 | 1.583 |
 | Prose | 0.8 | 34.77 | 25.79 | 1.250 | 1.864 |
 
-<sub>Medians on gfx1151, ROCm 7.2.4, Mini EXL3 target, BF16 draft, 64 output tokens, seed 371, `CRUCIBLE_EXACT=1`, `CRUCIBLE_HEAD_SCREEN=0`. All 2,304 tree and 2,304 linear tokens matched serial decoding. Accepted counts exclude the bonus token.</sub>
+<sub>Medians on gfx1151, ROCm 7.2.4, Mini EXL3 target, BF16 draft, 64 output tokens, seed 371, `EXACT=1`, `HEAD_SCREEN=0`. All 2,304 tree and 2,304 linear tokens matched serial decoding. Accepted counts exclude the bonus token.</sub>
 
 ## KV storage and exact decode
 
