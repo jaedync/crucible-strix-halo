@@ -30,7 +30,7 @@ impl Plan {
         let env_i64 = |name: &str| {
             env(name).and_then(|v| v.trim().parse::<i64>().ok()).map(Value::Int).unwrap_or(Value::Null)
         };
-        let kv_dtype = env("CRUCIBLE_KV_CACHE_DTYPE")
+        let kv_dtype = env("CRUCIBLE_QSA_KV_QUANT")
             .map(|v| v.trim().to_string())
             .filter(|v| {
                 !v.is_empty()

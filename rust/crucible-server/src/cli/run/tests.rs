@@ -466,6 +466,7 @@ struct SpyStartup {
     host_memory: Option<super::super::uma_fit::HostMemory>,
     home: Option<String>,
     env_extra: std::collections::HashMap<String, String>,
+    identity_flags: Option<Value>,
     serve_error: Option<crate::cli::startup::Raised>,
     closed_objs: Vec<&'static str>,
 }
@@ -496,6 +497,7 @@ impl SpyStartup {
             host_memory: None,
             home: None,
             env_extra: std::collections::HashMap::new(),
+            identity_flags: None,
             serve_error: None,
             closed_objs: Vec::new(),
         }
@@ -533,7 +535,7 @@ impl Startup for SpyStartup {
         if name == "HOME" { self.home.clone() } else { None }
     }
     fn env_pop(&mut self, _name: &str) -> Option<String> { None }
-    fn env_set(&mut self, _name: &str, _value: &str) {}
+    fn env_set(&mut self, name: &str, value: &str) { self.env_extra.insert(name.into(), value.into()); }
     fn write(&mut self, _stream: Stream, text: &str) { self.stderr.push_str(text); }
     fn log(&self) -> super::super::sd_notify::LogFn { Arc::new(|_| {}) }
     fn host_memory(&self) -> Option<super::super::uma_fit::HostMemory> { self.host_memory.clone() }
@@ -607,6 +609,10 @@ impl Startup for SpyStartup {
             self.service_extend_tool_tails = Some(*v);
         }
         Ok("service")
+    }
+    fn set_identity(&mut self, _service: &Self::Obj, _checkpoint: &str, _load_seconds: f64, flags: Value) -> R<()> {
+        self.identity_flags = Some(flags);
+        Ok(())
     }
     fn handler_for(&mut self, _service: &Self::Obj) -> R<Self::Obj> { Ok("handler") }
     fn bind_server(&mut self, _host: Ip, _port: i64, _handler: &Self::Obj) -> R<Self::Obj> { Ok("server") }
@@ -691,6 +697,20 @@ fn tool_loop_guard_defaults_and_exact_bypass() {
     assert_eq!(guard(&["--thinking-loop-guard", "off"], &[]), Some(true));
     assert_eq!(guard(&[], &exact), Some(false));
     assert_eq!(guard(&["--tool-loop-guard", "on"], &exact), Some(false));
+}
+
+#[test]
+fn identity_reports_the_kv_cache_dtype_that_the_engine_reads() {
+    let reported = |args: &[&str], env: &[(&str, &str)]| {
+        let flags = startup_options(args, env).identity_flags.expect("the start gives the identity flags");
+        flags.get("crucible_kv_cache_dtype").and_then(Value::as_str).map(str::to_string)
+    };
+    assert_eq!(reported(&[], &[]), None);
+    for dtype in ["fp16", "q8", "q8-q4_1"] {
+        assert_eq!(reported(&["--kv-cache-dtype", dtype], &[]).as_deref(), Some(dtype));
+        assert_eq!(reported(&[], &[("CRUCIBLE_QSA_KV_QUANT", dtype)]).as_deref(), Some(dtype));
+    }
+    assert_eq!(reported(&["--kv-cache-dtype", "q8"], &[("CRUCIBLE_QSA_KV_QUANT", "fp16")]).as_deref(), Some("q8"));
 }
 
 #[test]
@@ -2194,7 +2214,7 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
         "CRUCIBLE_EXACT" => Some("1".into()),
         "CRUCIBLE_MOE_TOP_K" => Some("12".into()),
         "CRUCIBLE_MOE_ALPHA_NORM" => Some("1".into()),
-        "CRUCIBLE_KV_CACHE_DTYPE" => Some("bf16".into()),
+        "CRUCIBLE_QSA_KV_QUANT" => Some("q8-q4_1".into()),
         "CRUCIBLE_PLE_HOST" => Some("1".into()),
         "CRUCIBLE_ABLATE" => Some("/secret/ablate.bin".into()),
         "CRUCIBLE_NEMO_TRUNK" => Some("/secret/trunk/dir".into()),
@@ -2224,7 +2244,7 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
     assert!(matches!(flags.get("crucible_exact"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("tool_loop_guard"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_moe_top_k"), Some(Value::Int(12))));
-    assert!(matches!(flags.get("crucible_kv_cache_dtype"), Some(Value::Str(s)) if s == "bf16"));
+    assert!(matches!(flags.get("crucible_kv_cache_dtype"), Some(Value::Str(s)) if s == "q8-q4_1"));
     assert!(matches!(flags.get("crucible_ablate_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_nemo_trunk_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_pd_config_enabled"), Some(Value::Bool(true))));
