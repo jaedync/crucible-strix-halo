@@ -123,7 +123,8 @@ inline h::Hy4ArenaPlan Arena(const Options& o, const SessionConfig& sc, uint64_t
   r.text_bytes = text;
   r.vision_bytes = vision;
   r.draft_bytes = draft;
-  r.reserve_bytes = (uint64_t(sc.host_reserve_mib) + sc.cache_mib) << 20;
+  r.reserve_bytes = (uint64_t(sc.host_reserve_mib) << 20) +
+                    h::Hy4CheckpointPeakBytes(uint64_t(sc.cache_mib) << 20, draft != 0);
   auto p = h::PlanArena(r);
   if (p.fits() && sc.kv_min_segments > p.segments) p.refusal = "--kv-min-segments exceeds the resident KV pool";
   return p;

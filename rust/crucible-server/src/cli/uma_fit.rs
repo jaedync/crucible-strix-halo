@@ -1242,7 +1242,7 @@ impl QsaLayout {
         let paged = !self.static_backend && self.short_streams == 0;
         let cache = qsa_cache_bytes(self.cache_mib, paged);
         let mut state = fp.head_screen_bytes
-            .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4) })
+            .saturating_add(if is_qwen4_dense { 0 } else { moe.stage_bytes(is_qwen4).saturating_add(moe.score_growth_bytes(ctx)) })
             .saturating_add(self.auxiliary(fp, moe, hidden));
         let (kv, kv_label) = if !paged {
             let short = self.short_streams.clamp(0, self.streams.max(1)) as u64;
@@ -2439,7 +2439,8 @@ mod tests {
                 streams: 3, ctx: 524_288, short_streams: 1, short_ctx: 32_768, ..Default::default()
             }.budget(&dir, &fp, storage, moe).total();
             let is_qwen4 = fp.family.is_qwen4();
-            assert_eq!(mixed, moe.stage_bytes(is_qwen4) + 2 * storage.serve_slot_bytes(is_qwen4, 524_288, 524_288)
+            // The block scores of a 2048-row pass grow with the context. The reserve covers 256K.
+            assert_eq!(mixed, moe.stage_bytes(is_qwen4) + 2048 * 262_144 + 2 * storage.serve_slot_bytes(is_qwen4, 524_288, 524_288)
                 + storage.serve_slot_bytes(is_qwen4, 32_768 + crate::sched::batch::PASS_ROWS, 524_288));
             assert!(need(3, 524_288, 0) < mixed);
         }

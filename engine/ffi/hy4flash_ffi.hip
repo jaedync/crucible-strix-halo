@@ -73,7 +73,8 @@ void Admit(const h::Hy4ArenaPlan& plan, const Hy4FlashPagedKvOptions& pool, uint
   // The segment controller probes actual headroom again before each expansion.
   const auto fixed = plan.resident_bytes - plan.slab_bytes - plan.weights_bytes + new_weights;
   const auto device = fixed + plan.workspace.total_bytes + plan.screen_bytes + plan.segment_bytes * pool.initial_segments;
-  const auto host = device + plan.staging_bytes + plan.cache_bytes + pool.reserve_bytes + pool.cache_budget_bytes;
+  const auto host = device + plan.staging_bytes + plan.cache_bytes + pool.reserve_bytes +
+                    h::Hy4CheckpointPeakBytes(pool.cache_budget_bytes, pool.draft_enabled);
   const auto available = AvailableHostMemoryForStart();
   if (available && host > *available) throw Failure(CRUCIBLE_E_REFUSED, "hy4flash: insufficient available UMA at startup");
   size_t free = 0, total = 0;

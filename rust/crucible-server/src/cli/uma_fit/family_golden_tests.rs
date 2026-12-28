@@ -67,8 +67,16 @@ fn hy4flash_matches_every_cpp_plan_column() {
 fn hy4flash_defaults_count_vision_once_at_the_one_million_token_boundary() {
     use memory_fit::hy4flash::Arena;
     let arena = Arena::default();
-    let budget = 108_146_067_334_u64;
-    assert_eq!(arena.plan().unwrap().uma, budget);
+    assert_eq!(arena.plan().unwrap().uma, 108_146_067_334);
+    // An empty conversation cache still keeps four turn checkpoints. A capture allocates the fifth.
+    let budget = 108_146_067_334 + 5 * 17_766_424_u64;
+    let layout = |draft, cache_mib| {
+        Arena { draft, ..arena }.layout(1, 1 << 20, memory_fit::hy4flash::RESERVE_MIB, cache_mib, u64::MAX).plan().unwrap().uma
+    };
+    assert_eq!(layout(arena.draft, 0), budget);
+    assert_eq!(layout(arena.draft, 1024) - budget, (1 << 30) - 4 * 17_766_424);
+    let text_only = Arena { draft: 0, ..arena }.plan().unwrap().uma;
+    assert_eq!(layout(0, 0) - text_only, 5 * 17_713_176);
     let (fp, ..) = measure_hy4flash(FamilyId::Hy4Flash, arena, 4096);
     // Host caps are in KiB. Test the two representable values around the exact byte cost.
     let mut host = HostMemory {
@@ -311,9 +319,9 @@ const GOLDEN: [(FamilyId, [&str; 3]); 11] = [
     (FamilyId::Hy4Flash, ["4dc49825bcbde706", "fc24ca012392fcc4", "b143fda4e94047e5"]),
     (FamilyId::Hy4, ["7fe59263a18f3e46", "ae82cf96541da5b8", "ccdb3f822834e838"]),
     (FamilyId::Qwen4Dense, ["dfcd1dcccf936580", "976fdc55a227d2f8", "11c41aa61d0b5474"]),
-    (FamilyId::Qwen4Moe, ["894b47be8017c0c0", "46a6a1f56dcc43fa", "78c5e7e01bb24ae1"]),
-    (FamilyId::FlashNext, ["a49c1873646f319d", "2294db207a62296c", "eaeec8d96058bc1a"]),
-    (FamilyId::Unknown, ["993c33ca8fdb3aaa", "2294db207a62296c", "0a52a6f8efd3bfac"]),
+    (FamilyId::Qwen4Moe, ["894b47be8017c0c0", "46a6a1f56dcc43fa", "068d1b5e51c90f24"]),
+    (FamilyId::FlashNext, ["a49c1873646f319d", "2294db207a62296c", "4d4f961815a72f74"]),
+    (FamilyId::Unknown, ["993c33ca8fdb3aaa", "2294db207a62296c", "10dafea41ee77b0d"]),
 ];
 
 #[test]
@@ -402,9 +410,9 @@ const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 11] = [
     (FamilyId::Hy4Flash, ["5a766195c16ba9ca", "6fd965c46334a820"]),
     (FamilyId::Hy4, ["787292856641f55b", "6e201fed4b59c56f"]),
     (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "b2a233abea451acc"]),
-    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "7aa046d949537e11"]),
-    (FamilyId::FlashNext, ["0fcdd7488abc5726", "05df8b0b954d3cc1"]),
-    (FamilyId::Unknown, ["be0bf26ab0d88811", "5ed8e447edfbbd1f"]),
+    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "fba3459eb56ca6c5"]),
+    (FamilyId::FlashNext, ["0fcdd7488abc5726", "86ef0eb2f1baef36"]),
+    (FamilyId::Unknown, ["be0bf26ab0d88811", "886fe99ca527880d"]),
 ];
 
 #[test]

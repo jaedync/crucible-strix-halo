@@ -230,8 +230,8 @@ fn colocated_qwen_keeps_vision_cache_and_ple_reserve() {
     raised.extend(["--host-reserve-mib=8192".into(), "--prompt-cache-ram-margin-gib=16".into()]);
     let notes = prepare(&raised).unwrap().notes;
     assert!(notes.iter().any(|n| n.contains("--host-reserve-mib 16384")), "{notes:?}");
-    let tight = HostMemory { mem_available_kb: Some(54 << 20), ..host.clone() };
-    let below = HostMemory { mem_available_kb: Some(53 << 20), ..host.clone() };
+    let tight = HostMemory { mem_available_kb: Some(55 << 20), ..host.clone() };
+    let below = HostMemory { mem_available_kb: Some(54 << 20), ..host.clone() };
     let prepare_reserved = |args: &[String]| {
         prepare_serve_with(args, Some("1"), &tight, &HfOptions::default(), &MtpFetchOptions::default())
     };
