@@ -7,14 +7,14 @@ is unchanged.
 
 ## CLI options
 
-- `--dsv41-expert-cache MIB` — UMA cache size in MiB. Omitted or `0` disables streaming.
+- `--dsv41-expert-cache MIB`: UMA cache size in MiB. Omitted or `0` disables streaming.
   Values below `512` are rejected, and admission also requires room for one full layer of
   routed experts so any MoE/prefill pass fits without changing its kernel dispatch or row
   partition. `88064` (86 GiB) leaves ~20 GiB available on a 128 GiB desktop while the server
   is loaded.
-- `--dsv41-expert-store DIR` — optional sidecar directory. Default:
+- `--dsv41-expert-store DIR`: optional sidecar directory. Default:
   `<checkpoint>-expert-sidecar` (requires `--dsv41-expert-cache`).
-- `--dsv41-expert-trace` — one stderr line per MoE layer (hits, misses, evictions, load time).
+- `--dsv41-expert-trace`: one stderr line per MoE layer (hits, misses, evictions, load time).
 
 The server forwards these options to the DeepSeek-V4.1 plugin through its engine options. The
 Rust memory-fit accounting validates the sidecar manifest and replaces the counted routed
