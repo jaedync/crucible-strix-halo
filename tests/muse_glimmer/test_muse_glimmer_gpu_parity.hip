@@ -482,6 +482,51 @@ static int ArgMaxRow(const float* p, int n) {
   return best;
 }
 
+// Compare the complete fused MLP with separate up, bias, GELU, packing and down launches.
+static void CheckVisionMlp(const MuseLinearRef& up, const MuseLinearRef& down, const float* x, const float* bias,
+                           int rows, hipStream_t stream) {
+  auto v = kTinyVision;
+  v.hidden = up.in_dim;
+  v.intermediate = up.out_dim;
+  VisionWorkspace buf(v, (rows + 3) / 4);
+  MuseDeviceWorkspace ws(kMuseGlimmerTiny, rows, 1, 256);
+  GpuVisionWeights::Layer layer{};
+  layer.up = up;
+  layer.down = down;
+  layer.ub = bias;
+  CHECK(!TryVisionMlpPanel(layer, buf, ws, rows, false, stream));
+  auto* tile = ws.EnsureExl3Fp16Tile(size_t(up.in_dim) * up.out_dim);
+  CHECK(!TryVisionMlpPanel(layer, buf, ws, rows, true, stream));
+  auto linear = [&](const MuseLinearRef& lin, const float* input, float* dst) {
+    LaunchMuseLinear(lin, input, rows, dst, 0, ws.exl3_xh, ws.exl3_xh_cap_halves, ws.exl3_partial,
+                     ws.exl3_partial_cap_floats, stream, false, ws.exl3_done, ws.exl3_done_cap, tile);
+  };
+  linear(up, x, buf.tmp);
+  const int count = rows * up.out_dim;
+  VisionEpilogueKernel<<<(count + 255) / 256, 256, 0, stream>>>(buf.tmp, bias, up.out_dim, count, nullptr);
+  HIP_OK(hipGetLastError());
+  linear(down, buf.tmp, buf.norm);
+  const size_t panel = size_t(MusePanelRows(rows)) * up.out_dim;
+  std::vector<uint16_t> expected(panel), actual(panel);
+  std::vector<float> ref(size_t(rows) * up.in_dim), out(ref.size());
+  const size_t bytes = ref.size() * sizeof(float);
+  HIP_OK(hipMemcpyAsync(expected.data(), ws.exl3_xh, panel * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipMemcpyAsync(ref.data(), buf.norm, bytes, hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipMemcpyAsync(buf.norm, x, bytes, hipMemcpyDeviceToDevice, stream));
+  CHECK(TryVisionMlpPanel(layer, buf, ws, rows, false, stream));
+  HIP_OK(hipMemcpyAsync(actual.data(), buf.tmp, panel * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipMemcpyAsync(out.data(), buf.norm, bytes, hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  // The sign of transformed zero padding depends on the scale. Check all live halves bit for bit.
+  bool matches = true;
+  for (size_t i = 0; i < panel; ++i) {
+    const size_t row = i / (128 * up.out_dim) * 128 + i / 8 % 128;
+    matches &= row < size_t(rows) ? actual[i] == expected[i] : (actual[i] & 0x7fff) == 0;
+  }
+  CHECK(matches);
+  CHECK(out == ref);
+}
+
 static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bool force_exact) {
   const char* tag = exl3_target ? (force_exact ? "EXL3-EXACT" : "EXL3-FAST")
                                 : (force_exact ? "DENSE-EXACT" : "DENSE-FAST");
@@ -890,6 +935,21 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
           std::fprintf(stderr, "Check 10 K=%d R=%d max_abs_diff=%.6f\n", K, R, d);
         }
         CHECK(d < 5e-3f);
+        if (K == 6 && R == 257 && !crucible::NumericsExact()) {
+          // A 257-row scratch area fits the input but not its padded panel. The first 256 rows
+          // must still use the expansion tile, just like a full chunk of the vision MLP.
+          HIP_OK(hipMemsetAsync(d_fp16, 0, size_t(in_d) * out_d * sizeof(uint16_t), stream));
+          HIP_OK(hipMemsetAsync(d_y_fast, 0xff, yf.size() * sizeof(float), stream));
+          LaunchMuseLinear(lin, d_x, R, d_y_fast, out_d, d_xh, size_t(R) * in_d, d_part, part_cap, stream,
+                           false, d_done, 64u, d_fp16);
+          std::vector<uint16_t> tile(in_d * out_d);
+          HIP_OK(hipMemcpyAsync(tile.data(), d_fp16, tile.size() * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+          HIP_OK(hipMemcpyAsync(yf.data(), d_y_fast, yf.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+          HIP_OK(hipStreamSynchronize(stream));
+          CHECK(std::ranges::any_of(tile, [](uint16_t x) { return x != 0; }));
+          CHECK(std::ranges::all_of(yf, [](float x) { return std::isfinite(x); }));
+          CHECK(MaxAbsDiff(ye, yf) < 5e-3f);
+        }
         if (R == 5 || R == 17 || R == 32 || R == 64) {
           // A one-float shortfall must still use packed WMMA, even below 33 rows.
           const size_t short_cap = size_t(front_s) * R * out_d - 1;
@@ -901,6 +961,12 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
           CHECK(std::all_of(yf.begin(), yf.end(), [](float v) { return std::isfinite(v); }));
           CHECK(MaxAbsDiff(ye, yf) < 5e-3f);
         }
+      }
+
+      if (K == 6 && !crucible::NumericsExact()) {
+        DeviceArena down_arena(Exl3MatrixBytes(out_d, in_d, K) + 4096u);
+        const auto down = UploadExl3Linear(down_arena, raw_t.data(), svh.data(), suh.data(), out_d, in_d, K, front_s);
+        CheckVisionMlp(lin, down, d_x, d_u, max_r, stream);
       }
 
       // Fused MuseSiluMulPackPanelKernel + LaunchMuseExpandTileProduct vs exact SiluMul + GEMV at R=257 (non-multiple).
@@ -1675,7 +1741,7 @@ static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugi
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, true, exact);
     }
     WriteTinyTarget(tdir, false, true);
-    RunImageServe(vt, tdir.string(), ddir.string());
+    for (bool exact : {false, true}) RunImageServe(vt, tdir.string(), ddir.string(), exact);
     unsetenv("CRUCIBLE_EXACT");
   }
   dlclose(handle);
@@ -1714,7 +1780,11 @@ int main(int argc, char** argv) {
 
   hipStream_t stream = nullptr;
   HIP_OK(hipStreamCreate(&stream));
+  TestVisionPatchLinear(stream);
   TestVisionHeads(stream);
+  TestVisionWideHeads(stream);
+  TestVisionScoreOffset(stream);
+  TestVisionMaxGrid(stream);
   TestVisionGpu(tmp, false, stream);
   TestVisionGpu(tmp, true, stream);
   TestVerifyFront(stream);

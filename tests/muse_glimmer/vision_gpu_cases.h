@@ -2,6 +2,27 @@
 // Included by the parity executable so these cases share the synthetic pack and ABI harness.
 #pragma once
 
+// The patch tile changes reuse, not the order of the FP32 dot products or the wave reduction.
+static void TestVisionPatchLinear(hipStream_t stream) {
+  constexpr int n = 20, d = 128, width = VisionGeometry::patch_dim;
+  std::vector<float> x(n * width), w(d * width), expected(n * d), actual(n * d);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i * 17 % 233) - 116) / 117.f;
+  for (size_t i = 0; i < w.size(); ++i) w[i] = float(int(i * 31 % 307) - 153) / 251.f;
+  const size_t bytes = actual.size() * sizeof(float);
+  DeviceArena arena(Align256(x.size() * sizeof(float)) + Align256(w.size() * sizeof(float)) + bytes);
+  auto *dx = arena.UploadVector(x), *dw = arena.UploadVector(w);
+  auto* out = reinterpret_cast<float*>(arena.AllocBytes(bytes));
+  MuseDenseF32LinearKernel<false><<<dim3(d / 8, n), 256, 0, stream>>>(dx, n, dw, d, width, out, d);
+  HIP_OK(hipGetLastError());
+  HIP_OK(hipMemcpyAsync(expected.data(), out, bytes, hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipMemsetAsync(out, 0xff, bytes, stream));
+  VisionPatchLinearKernel<<<dim3(d / 32, (n + 7) / 8), 256, 0, stream>>>(dx, dw, n, d, out);
+  HIP_OK(hipGetLastError());
+  HIP_OK(hipMemcpyAsync(actual.data(), out, bytes, hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  CHECK(actual == expected);
+}
+
 // Exercise the production 96-channel head and the short window at the right edge without a 30B pack.
 static void TestVisionHeads(hipStream_t stream) {
   const auto& v = kMuseVision;
@@ -15,7 +36,10 @@ static void TestVisionHeads(hipStream_t stream) {
     values[i] = float(int((i * 89) % 167) - 83) / 48.0f;
   }
   const size_t bytes = q.size() * sizeof(float);
-  DeviceArena arena(4 * bytes + Align256(order.size() * sizeof(VisionPatch)) + Align256(d * sizeof(float)));
+  const size_t scratch = vision::PackedBytes(n, v.q_heads) + v.q_heads * sizeof(int);
+  DeviceArena arena(4 * bytes + Align256(order.size() * sizeof(VisionPatch)) + Align256(d * sizeof(float)) +
+                    Align256(scratch));
+  auto* spare = arena.AllocBytes(scratch);
   auto* dq = arena.UploadVector(q);
   auto* dk = arena.UploadVector(k);
   auto* dv = arena.UploadVector(values);
@@ -27,16 +51,143 @@ static void TestVisionHeads(hipStream_t stream) {
   cpu_ops::VisionRotate(q, v, grid, order);
   cpu_ops::VisionRotate(k, v, grid, order);
   for (bool full : {false, true}) {
-    VisionAttentionKernel<3><<<n * v.q_heads / 4, 128, 0, stream>>>(dq, dk, dv, map, n, v.q_heads, full, dst);
-    HIP_OK(hipGetLastError());
-    HIP_OK(hipMemcpyAsync(gpu.data(), dst, bytes, hipMemcpyDeviceToHost, stream));
-    HIP_OK(hipStreamSynchronize(stream));
     const auto cpu = cpu_ops::VisionAttention(v, order, full, q, k, values);
-    CHECK(std::ranges::all_of(gpu, [](float value) { return std::isfinite(value); }));
-    const float error = MaxAbsDiff(cpu, gpu);
-    std::printf("[vision] dim=96 full=%d max_abs=%.8g\n", full, error);
-    CHECK(error < 1e-5f);
+    auto run = [&](bool exact, size_t cap) {
+      HIP_OK(hipMemsetAsync(dst, 0xff, bytes, stream));
+      vision::LaunchAttention(dq, dk, dv, map, n, v.q_heads, full, spare, cap, dst, exact, stream);
+      HIP_OK(hipMemcpyAsync(gpu.data(), dst, bytes, hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::ranges::all_of(gpu, [](float x) { return std::isfinite(x); }));
+      return gpu;
+    };
+    const auto fp32 = run(true, scratch);
+    CHECK(MaxAbsDiff(cpu, fp32) < 1e-5f);
+    CHECK(run(false, scratch - 1) == fp32);
+    const auto fast = run(false, scratch);
+    CHECK((fast == fp32) == crucible::NumericsExact());
+    double diff = 0, norm = 0;
+    for (size_t i = 0; i < cpu.size(); ++i) {
+      diff += std::pow(double(cpu[i]) - fast[i], 2);
+      norm += double(cpu[i]) * cpu[i];
+    }
+    std::printf("[vision] dim=96 full=%d relative=%.8g fp32_max_abs=%.8g\n", full, std::sqrt(diff / norm),
+                MaxAbsDiff(cpu, fp32));
+    CHECK(std::sqrt(diff / norm) < 0.001);
   }
+}
+
+// Each of Q, K and V can independently overflow FP16. Only the affected heads must use FP32.
+static void TestVisionWideHeads(hipStream_t stream) {
+  constexpr int heads = 4, dim = vision::kDim, width = heads * dim;
+  const VisionGrid grid(28, 1820);  // Four windows of 64 keys, then four keys in a partial tile.
+  const auto order = VisionWindows(grid, kMuseVision);
+  const int n = grid.patches;
+  std::vector<float> x(n * width), exact(x.size()), actual(x.size());
+  for (size_t i = 0; i < x.size(); ++i) x[i] = float(int((i * 19) % 101) - 50) / 51.f;
+  const size_t bytes = x.size() * sizeof(float);
+  const size_t cap = vision::PackedBytes(n, heads) + heads * sizeof(int);
+  DeviceArena arena(4 * bytes + Align256(cap) + Align256(order.size() * sizeof(VisionPatch)));
+  auto *q = arena.UploadVector(x), *k = arena.UploadVector(x), *v = arena.UploadVector(x);
+  auto* dst = reinterpret_cast<float*>(arena.AllocBytes(bytes));
+  auto* map = arena.UploadVector(order);
+  auto* spare = arena.AllocBytes(cap);
+  const float wide = -70000.f;
+  for (int h = 0; h < 3; ++h) {
+    float* p = h == 0 ? q : h == 1 ? k : v;
+    HIP_OK(hipMemcpyAsync(p + x.size() - width + h * dim, &wide, sizeof(float), hipMemcpyHostToDevice, stream));
+  }
+  for (bool full : {true, false}) {
+    for (bool force : {true, false}) {
+      HIP_OK(hipMemsetAsync(dst, 0xff, bytes, stream));
+      vision::LaunchAttention(q, k, v, map, n, heads, full, spare, cap, dst, force, stream);
+      HIP_OK(hipMemcpyAsync((force ? exact : actual).data(), dst, bytes, hipMemcpyDeviceToHost, stream));
+    }
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(std::ranges::all_of(actual, [](float a) { return std::isfinite(a); }));
+    bool same = true;
+    float max_error = 0;
+    for (size_t i = 0; i < x.size(); ++i) {
+      if (i % width < 3 * dim) same &= actual[i] == exact[i];
+      else max_error = std::max(max_error, std::abs(actual[i] - exact[i]));
+    }
+    CHECK(same);
+    CHECK(max_error < 0.001f);
+    CHECK((max_error == 0) == crucible::NumericsExact());
+  }
+  // A leading tile of invalid scores is visible, not padding. The encoder must reject its output.
+  HIP_OK(hipMemsetAsync(k, 0xff, 32 * width * sizeof(float), stream));
+  HIP_OK(hipMemsetAsync(dst, 0, bytes, stream));
+  vision::LaunchAttention(q, k, v, map, n, heads, true, spare, cap, dst, false, stream);
+  HIP_OK(hipMemcpyAsync(actual.data(), dst, bytes, hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  CHECK(std::ranges::all_of(actual, [](float a) { return std::isnan(a); }));
+}
+
+// The two groups differ by one in the raw dot product. Scaling before peak subtraction loses precision.
+static void TestVisionScoreOffset(hipStream_t stream) {
+  constexpr int n = 8, dim = vision::kDim;
+  std::vector<float> q(n * dim), k(q.size()), v(q.size()), y(q.size());
+  for (int t = 0; t < n; ++t) {
+    q[t * dim] = k[t * dim] = 1024.f;
+    q[t * dim + 1] = 1.f;
+    k[t * dim + 1] = t < n / 2 ? 1.f : 0.f;
+    std::fill_n(v.data() + t * dim, dim, t < n / 2 ? 1.f : -1.f);
+  }
+  const size_t bytes = q.size() * sizeof(float), cap = vision::PackedBytes(n, 1) + sizeof(int);
+  DeviceArena arena(4 * bytes + Align256(cap));
+  auto *dq = arena.UploadVector(q), *dk = arena.UploadVector(k), *dv = arena.UploadVector(v);
+  auto* dst = reinterpret_cast<float*>(arena.AllocBytes(bytes));
+  auto* spare = arena.AllocBytes(cap);
+  const float expected = std::tanh(0.5f / std::sqrt(float(dim)));
+  for (bool force : {true, false}) {
+    vision::LaunchAttention(dq, dk, dv, nullptr, n, 1, true, spare, cap, dst, force, stream);
+    HIP_OK(hipMemcpyAsync(y.data(), dst, bytes, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    const float tolerance = force || crucible::NumericsExact() ? 1e-6f : 3e-4f;
+    CHECK(std::ranges::all_of(y, [&](float a) { return std::abs(a - expected) < tolerance; }));
+  }
+}
+
+// An analytic mean checks every row at the image limit without a quadratic CPU reference.
+static void TestVisionMaxGrid(hipStream_t stream) {
+  const VisionGrid grid(1792, 1792);
+  const auto order = VisionWindows(grid, kMuseVision);
+  const int n = grid.patches, dim = vision::kDim;
+  std::vector<float> x(n * dim);
+  const size_t bytes = x.size() * sizeof(float), cap = vision::PackedBytes(n, 1) + sizeof(int);
+  DeviceArena arena(3 * bytes + Align256(cap) + Align256(order.size() * sizeof(VisionPatch)));
+  auto* q = arena.UploadVector(x);
+  auto* map = arena.UploadVector(order);
+  auto* spare = arena.AllocBytes(cap);
+  auto* dst = reinterpret_cast<float*>(arena.AllocBytes(bytes));
+  // Opposite signs cancel. Each window retains a distinct offset.
+  for (int t = 0; t < n; ++t) std::fill_n(x.data() + t * dim, dim, float(t / 1024 + (t % 2 ? 512 : -512)));
+  auto* v = arena.UploadVector(x);
+  for (bool full : {true, false}) {
+    HIP_OK(hipMemsetAsync(dst, 0xff, bytes, stream));
+    vision::LaunchAttention(q, q, v, map, n, 1, full, spare, cap, dst, false, stream);
+    HIP_OK(hipMemcpyAsync(x.data(), dst, bytes, hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    // WMMA rounds partial sums of opposite signs. Use an absolute bound, including at zero.
+    float error = 0;
+    CHECK(std::ranges::all_of(x, [](float a) { return std::isfinite(a); }));
+    for (size_t i = 0; i < x.size(); ++i) {
+      const float mean = full ? 7.5f : float(i / dim / 1024);
+      error = std::max(error, std::abs(x[i] - mean));
+    }
+    std::printf("[vision] patches=%d full=%d cancellation_max_abs=%.8g\n", n, full, error);
+    CHECK(error <= (crucible::NumericsExact() ? 0.f : 1e-5f));
+  }
+  // The mass of each 32-key tail tile is below half an ULP of the first key. A constant
+  // value must survive normalization even when the first key dominates the full image.
+  std::fill(x.begin(), x.end(), 1.f);
+  HIP_OK(hipMemcpy(q, x.data(), bytes, hipMemcpyHostToDevice));
+  std::fill(x.begin() + dim, x.end(), -1.0625f);
+  HIP_OK(hipMemcpy(v, x.data(), bytes, hipMemcpyHostToDevice));
+  vision::LaunchAttention(q, v, q, map, n, 1, true, spare, cap, dst, true, stream);
+  HIP_OK(hipMemcpyAsync(x.data(), dst, bytes, hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  CHECK(std::ranges::all_of(x, [](float a) { return std::abs(a - 1.f) < 1e-6f; }));
 }
 
 // The arbitrary scale of a synthetic lm_head can make relative logit error misleading.
@@ -131,8 +282,8 @@ static void TestVisionGpu(const fs::path& root, bool quant, hipStream_t stream) 
   }
 }
 
-static void RunImageServe(const crucible_plugin_v1_t& vt, const std::string& target, const std::string& draft) {
-  setenv("CRUCIBLE_EXACT", "1", 1);
+static void RunImageServe(const crucible_plugin_v1_t& vt, const std::string& target, const std::string& draft, bool exact) {
+  setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1);
   const auto a = WriteImage(target, 1), b = WriteImage(target, 103);
   const std::vector<const char*> args{"--streams", "1", "--ctx", "64", "--vision", "1", "--prefill", "3", "--cache-mib", "64",
                                       "--dflash", draft.c_str()};
@@ -173,6 +324,14 @@ static void RunImageServe(const crucible_plugin_v1_t& vt, const std::string& tar
     }
     return CollectEventTokensFor(lines, start, id);
   };
+  // Close while the image spans the next chunk. The next open must see a free slot and a cold prefix.
+  const size_t start = lines.size();
+  send(R"({"op":"open","request_id":90,"request":{"ids":[1,248,248,248,248,248,248,12],"images":[)" + a +
+       R"(],"temperature":0,"stop_ids":[],"spec":0,"max_tokens":1}})");
+  CHECK(FindCachedTokensLine(lines, start) == 0);
+  send(R"({"op":"prefill","request_id":90})");
+  CHECK(!SawDoneFor(lines, start, 90));
+  send(R"({"op":"close","request_id":90})");
   auto forged = a;
   const size_t first = forged.find(R"("digest":")") + 10;
   forged[first] = forged[first] == 'a' ? 'b' : 'a';

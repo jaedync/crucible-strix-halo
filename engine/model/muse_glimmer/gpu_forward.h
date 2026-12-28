@@ -7,6 +7,7 @@
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
 #include "gpu_spec_attn_gqa4.h"
+#include "gpu_vision_attention.h"
 
 #include <algorithm>
 #include <array>
@@ -1329,6 +1330,43 @@ __global__ void __launch_bounds__(256) VisionShuffleKernel(const float* x, const
   for (int j = int(threadIdx.x); j < d; j += 256) y[start + j * 4] = x[i * d + j];
 }
 
+// Fuse the vision MLP when the target has room for the up input and either weight matrix.
+// The down panel fits in the MLP buffer: rounding 192 or more rows to 128 needs less than twice the rows.
+inline void LaunchVisionGeluPanel(const MuseLinearRef& up, const float* x, int rows, const float* bias,
+                                  const __half* down_scale, __half* scratch, uint16_t* tile,
+                                  uint16_t* panel, hipStream_t stream) {
+  MusePanelInScales4 scales{};
+  scales.count = 1;
+  scales.in_scales[0] = up.suh;
+  MusePackPanelBatchKernel<<<dim3(up.in_dim / 128, MusePanelRows(rows) / 16), 256, 0, stream>>>(
+      x, scales, reinterpret_cast<crucible::U32x4*>(scratch), up.in_dim, rows);
+  HIP_OK(hipGetLastError());
+  LaunchMuseExpand(up.tiles, up.k, up.front_s, up.in_dim, up.out_dim, tile, stream);
+  const int blocks = ((rows + 255) / 256) * (up.out_dim / 128);
+  VisionGeluPanelKernel<<<blocks, 256, 0, stream>>>(reinterpret_cast<const uint16_t*>(scratch), tile, up.svh,
+      panel, up.out_dim, up.in_dim, rows, bias, down_scale);
+  HIP_OK(hipGetLastError());
+}
+
+inline bool TryVisionMlpPanel(const GpuVisionWeights::Layer& l, VisionWorkspace& buf, MuseDeviceWorkspace& ws,
+                              int rows, bool exact, hipStream_t stream) {
+  if (exact || rows < 192 || crucible::NumericsExact()) return false;
+  auto fits = [&](const MuseLinearRef& p) {
+    return p.IsExl3() && IsMuseFrontExl3K(p.k) && p.front_s > 0 &&
+           size_t(p.in_dim) * p.out_dim * sizeof(uint16_t) <= ws.exl3_fp16_arena.capacity;
+  };
+  const auto& down = l.down;
+  if (!fits(l.up) || !fits(down) || size_t(MusePanelRows(rows)) * l.up.in_dim > ws.exl3_xh_cap_halves) {
+    return false;
+  }
+  auto* tile = reinterpret_cast<uint16_t*>(ws.exl3_fp16_arena.base);
+  auto* panel = reinterpret_cast<uint16_t*>(buf.tmp);
+  LaunchVisionGeluPanel(l.up, buf.norm, rows, l.ub, down.suh, ws.exl3_xh, tile, panel, stream);
+  LaunchMuseExpandTileProduct(down.tiles, down.svh, down.k, down.front_s, down.in_dim, down.out_dim,
+                              down.out_dim, rows, panel, tile, buf.norm, stream);
+  return true;
+}
+
 inline std::vector<float> EncodeVisionGpu(const VisionDeviceWeights& device, VisionWorkspace& buf,
     MuseDeviceWorkspace& ws, int height, int width, std::span<const uint8_t> rgb, hipStream_t stream,
     bool exact = false) {
@@ -1361,7 +1399,12 @@ inline std::vector<float> EncodeVisionGpu(const VisionDeviceWeights& device, Vis
   };
   VisionPatchKernel<<<n, 256, 0, stream>>>(buf.rgb, buf.order, grid.cols, buf.tmp);
   HIP_OK(hipGetLastError());
-  linear(w.patch, buf.tmp, n, buf.x);
+  if (w.patch.dense_w && d % 32 == 0) {
+    VisionPatchLinearKernel<<<dim3(d / 32, (n + 7) / 8), 256, 0, stream>>>(buf.tmp, w.patch.dense_w, n, d, buf.x);
+    HIP_OK(hipGetLastError());
+  } else {
+    linear(w.patch, buf.tmp, n, buf.x);
+  }
   VisionPositionKernel<<<n, 256, 0, stream>>>(buf.x, w.positions, d, buf.order);
   HIP_OK(hipGetLastError());
   norm(w.pre, buf.x);
@@ -1376,19 +1419,24 @@ inline std::vector<float> EncodeVisionGpu(const VisionDeviceWeights& device, Vis
     linear(l.v, buf.norm, n, values);
     VisionQkvKernel<<<n, 256, 0, stream>>>(q, k, values, l.qb, l.kb, l.vb, buf.order, grid.cols, d, v.HeadDim());
     HIP_OK(hipGetLastError());
-    auto attend = [&]<int Parts>() {
-      VisionAttentionKernel<Parts><<<(n * v.q_heads + 3) / 4, 128, 0, stream>>>(
+    if (v.HeadDim() == vision::kDim) {
+      // QKV stay live until attention finishes. Reuse the unused tail of the MLP buffer for packed KV.
+      const size_t used = size_t(3) * n * d;
+      vision::LaunchAttention(q, k, values, buf.order, n, v.q_heads, v.Full(i), buf.tmp + used,
+                              buf.tmp_bytes - used * sizeof(float), buf.norm, exact, stream);
+    } else {
+      VisionAttentionKernel<1><<<(n * v.q_heads + 3) / 4, 128, 0, stream>>>(
           q, k, values, buf.order, n, v.q_heads, v.Full(i), buf.norm);
-    };
-    if (v.HeadDim() == 96) attend.template operator()<3>();
-    else attend.template operator()<1>();
-    HIP_OK(hipGetLastError());
+      HIP_OK(hipGetLastError());
+    }
     linear(l.output, buf.norm, n, buf.tmp);
     finish(buf.tmp, l.ob, n, d, buf.x);
     norm(l.norm2, buf.norm);
-    linear(l.up, buf.norm, n, buf.tmp);
-    finish(buf.tmp, l.ub, n, v.intermediate);
-    linear(l.down, buf.tmp, n, buf.norm);
+    if (!TryVisionMlpPanel(l, buf, ws, n, exact, stream)) {
+      linear(l.up, buf.norm, n, buf.tmp);
+      finish(buf.tmp, l.ub, n, v.intermediate);
+      linear(l.down, buf.tmp, n, buf.norm);
+    }
     finish(buf.norm, l.db, n, d, buf.x);
   }
   norm(w.post, buf.norm);

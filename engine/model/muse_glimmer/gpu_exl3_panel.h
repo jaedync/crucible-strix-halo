@@ -256,11 +256,11 @@ __global__ void __launch_bounds__(256) MuseSiluMulHalfPackPanelKernel(
 // 64x64-per-wave FP16 WMMA GEMM with fused WHT-128 output transform (Rows = 128 or 256).
 // When HalfOut == true, stores FP16 (__half) outputs directly into `y` (halving MLP gate/up bandwidth).
 // Grid: ceil(rows / Rows) * (out_dim / 128), Block: Rows (4 or 8 waves).
-template <int Rows, bool RoundBf16Out = false, bool HalfOut = false>
-__global__ void __launch_bounds__(Rows) MuseTileProductKernel(
+template <int Rows, bool RoundBf16Out, bool HalfOut, bool GeluPanel>
+__device__ __forceinline__ void MuseTileProductBody(
     const uint16_t* __restrict__ x_panel, const uint16_t* __restrict__ w_tile,
     const __half* __restrict__ svh, void* __restrict__ y,
-    int out_dim, int in_dim, int rows, int out_stride) {
+    int out_dim, int in_dim, int rows, int out_stride, const float* bias, const __half* down_scale) {
   static_assert(Rows == 128 || Rows == 256);
   constexpr int group = 512 / Rows;
   __shared__ crucible::U32x4 a[Rows / 128][4][128];
@@ -327,6 +327,8 @@ __global__ void __launch_bounds__(Rows) MuseTileProductKernel(
   const int col = cx * 128;
   __half sv_h[4];
   crucible::LinScaleLane(svh, col + lane * 4, sv_h);
+  __half down[4];
+  if constexpr (GeluPanel) crucible::LinScaleLane(down_scale, col + lane * 4, down);
 
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -343,10 +345,28 @@ __global__ void __launch_bounds__(Rows) MuseTileProductKernel(
 #pragma unroll
     for (int r = 0; r < 8; r += 2) {
       const int row = first + i * 8 + r + side;
-      if (row >= rows) continue;
+      if (!GeluPanel && row >= rows) continue;
       float v[4];
       crucible::LinOutLaneAt(stage + (r + side) * 128 + ((lane * 4) ^ (side << 4)), sv_h, v, lane);
-      if constexpr (HalfOut) {
+      if constexpr (GeluPanel) {
+        // The weight tile is dead. Reuse its LDS to transpose eight GELU rows into the down panel.
+        float activated[4], packed[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          // Preserve the FP32 projection round before bias addition, as in the separate kernels.
+          asm volatile("" : "+v"(v[j]));
+          const float x = v[j] + bias[col + lane * 4 + j];
+          activated[j] = x * (0.5f * (1.f + erff(x * 0.7071067811865475f)));
+          // Round GELU in FP32 before the FP16 transform instead of using a mixed-precision FMA.
+          asm volatile("" : "+v"(activated[j]));
+        }
+        crucible::LinInLaneAt(activated, down, packed, lane);
+        using H4 = _Float16 __attribute__((ext_vector_type(4)));
+        H4 val = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) val[j] = row < rows ? _Float16(packed[j] * crucible::kHadNorm) : 0;
+        reinterpret_cast<H4*>(b[t >> 6])[(r + side) * 32 + lane] = val;
+      } else if constexpr (HalfOut) {
         typedef _Float16 H4 __attribute__((ext_vector_type(4)));
         // Clamp to the FP16 range so extreme MLP outliers never overflow to -inf and produce NaN in SiLU. A NaN input
         // stays NaN: fminf/fmaxf return the other operand, which hid a numerical fault as a finite -65504.
@@ -359,13 +379,39 @@ __global__ void __launch_bounds__(Rows) MuseTileProductKernel(
         for (int h = 0; h < 4; ++h) out[h] = RoundBf16Out ? DFlashRoundBf16(v[h]) : v[h];
       }
     }
+    if constexpr (GeluPanel) {
+      MusePanelLocalSync();
+      const int row = first + i * 8 + (t & 7);
+      if (row < ((rows + 127) & ~127)) {
+        const int group_col = (t & 63) >> 3;
+        const size_t base = (size_t(row >> 7) * (out_dim >> 3) + (col >> 3) + group_col) * 128 + (row & 127);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          static_cast<crucible::U32x4*>(y)[base + j * 8 * 128] = b[t >> 6][(t & 7) * 16 + group_col + j * 8];
+        }
+      }
+    }
   }
 }
 
-template <bool RoundBf16Out = false, bool HalfOut = false>
-inline void LaunchMuseExpandTileProduct(
-    const uint32_t* tiles, const __half* svh, int k, int front_s, int in_dim, int out_dim, int out_stride,
-    int rows, const uint16_t* x_panel, uint16_t* fp16_tile, void* dst, hipStream_t stream) {
+template <int Rows, bool RoundBf16Out = false, bool HalfOut = false>
+__global__ void __launch_bounds__(Rows) MuseTileProductKernel(
+    const uint16_t* __restrict__ x_panel, const uint16_t* __restrict__ w_tile,
+    const __half* __restrict__ svh, void* __restrict__ y,
+    int out_dim, int in_dim, int rows, int out_stride) {
+  MuseTileProductBody<Rows, RoundBf16Out, HalfOut, false>(
+      x_panel, w_tile, svh, y, out_dim, in_dim, rows, out_stride, nullptr, nullptr);
+}
+
+__global__ void __launch_bounds__(256) VisionGeluPanelKernel(
+    const uint16_t* x_panel, const uint16_t* w_tile, const __half* svh, uint16_t* y,
+    int out_dim, int in_dim, int rows, const float* bias, const __half* down_scale) {
+  MuseTileProductBody<256, false, false, true>(
+      x_panel, w_tile, svh, y, out_dim, in_dim, rows, out_dim, bias, down_scale);
+}
+
+inline void LaunchMuseExpand(const uint32_t* tiles, int k, int front_s, int in_dim, int out_dim,
+                             uint16_t* fp16_tile, hipStream_t stream) {
   const int exp_blocks = (out_dim >> 7) * (in_dim >> 4);
   auto* dst_u4 = reinterpret_cast<crucible::U32x4*>(fp16_tile);
   if (k == 4) MuseExpandExl3Fp16Kernel<4><<<exp_blocks, 256, 0, stream>>>(tiles, dst_u4, in_dim, out_dim, front_s);
@@ -374,7 +420,13 @@ inline void LaunchMuseExpandTileProduct(
   else if (k == 3) MuseExpandExl3Fp16Kernel<3><<<exp_blocks, 256, 0, stream>>>(tiles, dst_u4, in_dim, out_dim, front_s);
   else if (k == 6) MuseExpandExl3Fp16Kernel<6><<<exp_blocks, 256, 0, stream>>>(tiles, dst_u4, in_dim, out_dim, front_s);
   HIP_OK(hipGetLastError());
+}
 
+template <bool RoundBf16Out = false, bool HalfOut = false>
+inline void LaunchMuseExpandTileProduct(
+    const uint32_t* tiles, const __half* svh, int k, int front_s, int in_dim, int out_dim, int out_stride,
+    int rows, const uint16_t* x_panel, uint16_t* fp16_tile, void* dst, hipStream_t stream) {
+  LaunchMuseExpand(tiles, k, front_s, in_dim, out_dim, fp16_tile, stream);
   // Very narrow output matrices (k_proj/v_proj: O <= 1024) use 128-row blocks to keep 40 CUs filled;
   // wider projections (q/gate/o/mlp: O >= 2048) use 256-row blocks to halve weight reload traffic!
   if (out_dim <= 1024 && rows <= 2048) {

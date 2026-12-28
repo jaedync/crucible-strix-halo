@@ -679,6 +679,7 @@ struct VisionWorkspace {
   uint8_t* rgb = nullptr;
   VisionPatch* order = nullptr;
   float *x = nullptr, *norm = nullptr, *tmp = nullptr;
+  size_t tmp_bytes = 0;
 
   VisionWorkspace(const VisionGeometry& v, int context, const std::function<void(size_t)>& check = {})
       : geom(v), patches(4 * std::min(context, v.max_tokens)) {
@@ -694,7 +695,8 @@ struct VisionWorkspace {
     order = reinterpret_cast<VisionPatch*>(arena.AllocBytes(indices));
     x = reinterpret_cast<float*>(arena.AllocBytes(bytes(residual)));
     norm = reinterpret_cast<float*>(arena.AllocBytes(bytes(v.hidden)));
-    tmp = reinterpret_cast<float*>(arena.AllocBytes(bytes(wide)));
+    tmp_bytes = bytes(wide);
+    tmp = reinterpret_cast<float*>(arena.AllocBytes(tmp_bytes));
   }
 };
 
