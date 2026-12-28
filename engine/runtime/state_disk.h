@@ -60,8 +60,9 @@ class StateDisk {
     const auto rebuilt = Rebuild();
     Unlink();
     enabled_ = true;
-    day_ = options_.today();
-    day_written_ = LedgerAdd(0);
+    const auto init_ledger = LedgerUpdate(0);
+    day_ = init_ledger.day;
+    day_written_ = init_ledger.total;
     char ms[32];
     std::snprintf(ms, sizeof ms, "%.1f", (Now() - start) * 1e3);
     const auto pruned = TrimOthers(0, true);  // after Rebuild: the cap needs the own bytes
@@ -595,38 +596,109 @@ class StateDisk {
     const std::string today = options_.today();
     if (today == day_) return;
     day_ = today;
-    day_written_ = day_read_ = 0;
+    day_written_ = day_read_ = day_local_written_ = 0;
   }
-  // Adds `bytes` to today's line of the ledger that all engines on this root share, and returns today's total. The
-  // ledger holds one line "YYYY-MM-DD BYTES", mode 0600. An I/O error keeps this process's own count, and so does a
-  // link, a pipe or a folder at its name (OpenStateLock opens only a regular file of this user, and never waits).
-  uint64_t LedgerAdd(uint64_t bytes) {
-    const std::string today = options_.today();
-    const StateFd ledger = OpenStateLock(root_fd_.Get(), /*make=*/true, "write-ledger");
-    if (!ledger.Valid()) return bytes;
-    const int fd = ledger.Get();
-    if (::flock(fd, LOCK_EX) != 0) return bytes;
-    char text[64] = {};
-    const ssize_t got = ::pread(fd, text, sizeof text - 1, 0);
+  struct LedgerResult {
+    bool ok = false;
+    std::string day;
     uint64_t total = 0;
-    char day[16] = {};
-    unsigned long long stored = 0;
-    if (got > 0 && std::sscanf(text, "%15s %llu", day, &stored) == 2 && today == day) total = stored;
-    total += bytes;
-    const std::string line = today + " " + std::to_string(total) + "\n";
-    if (::ftruncate(fd, 0) != 0 || ::pwrite(fd, line.data(), line.size(), 0) != ssize_t(line.size())) return total;
-    return total;
+  };
+  // Adds `bytes` to today's line of the shared ledger and returns today's day and total.
+  // Uses bounded non-blocking flock, inode identity verification, saturating arithmetic, and atomic
+  // renameat from dir_fd_ using a `.state.tmp.` name cleaned by Rebuild() and StateSiblings on crash.
+  LedgerResult LedgerUpdate(uint64_t bytes) {
+    const std::string today = options_.today();
+    for (int tries = 0; tries < kStateLockTries; ++tries) {
+      if (stopping_.load(std::memory_order_relaxed)) return {false, today, bytes};
+      StateFd ledger = OpenStateLock(root_fd_.Get(), /*make=*/true, "write-ledger");
+      if (!ledger.Valid()) return {false, today, bytes};
+      const int fd = ledger.Get();
+      int locked = -1;
+      do {
+        locked = ::flock(fd, LOCK_EX | LOCK_NB);
+      } while (locked != 0 && errno == EINTR);
+      if (locked != 0) {
+        if (errno != EWOULDBLOCK || tries + 1 >= kStateLockTries || stopping_.load(std::memory_order_relaxed))
+          return {false, today, bytes};
+        WaitForStateLock();
+        continue;
+      }
+      struct stat fd_st{}, path_st{};
+      if (::fstat(fd, &fd_st) != 0 ||
+          ::fstatat(root_fd_.Get(), "write-ledger", &path_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+          fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino) {
+        if (tries + 1 >= kStateLockTries || stopping_.load(std::memory_order_relaxed)) return {false, today, bytes};
+        WaitForStateLock();
+        continue;
+      }
+      char text[64] = {};
+      size_t got = 0;
+      while (got < sizeof(text) - 1) {
+        const ssize_t n = ::pread(fd, text + got, sizeof(text) - 1 - got, off_t(got));
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          return {false, today, bytes};
+        }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+      }
+      uint64_t total = 0;
+      std::string_view sv(text, got);
+      const auto take_tok = [&] {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+          sv.remove_prefix(1);
+        size_t len = 0;
+        while (len < sv.size() && sv[len] != ' ' && sv[len] != '\t' && sv[len] != '\r' && sv[len] != '\n') ++len;
+        const std::string_view tok = sv.substr(0, len);
+        sv.remove_prefix(len);
+        return tok;
+      };
+      const std::string_view day_tok = take_tok();
+      const std::string_view num_tok = take_tok();
+      if (day_tok == today && !num_tok.empty()) {
+        uint64_t stored = 0;
+        const auto [ptr, ec] = std::from_chars(num_tok.data(), num_tok.data() + num_tok.size(), stored);
+        if (ec == std::errc{} && ptr == num_tok.data() + num_tok.size()) total = stored;
+        else if (ec == std::errc::result_out_of_range && ptr == num_tok.data() + num_tok.size()) total = UINT64_MAX;
+      }
+      total = StateBytesAdd(total, bytes);
+      if (bytes == 0) return {true, today, total};
+      const std::string line = today + " " + std::to_string(total) + "\n";
+      const std::string tmp = "write-ledger.state.tmp." + std::to_string(::getpid()) + "." +
+                              std::to_string(ledger_tmp_seq_.fetch_add(1, std::memory_order_relaxed));
+      StateFd tmp_fd(::openat(dir_fd_.Get(), tmp.c_str(),
+                              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+      if (!tmp_fd.Valid()) return {false, today, total};
+      struct TmpGuard {
+        int dir;
+        const std::string* name;
+        bool active = true;
+        ~TmpGuard() { if (active) ::unlinkat(dir, name->c_str(), 0); }
+      } guard{dir_fd_.Get(), &tmp, true};
+      if (StateWriteAll(tmp_fd.Get(), reinterpret_cast<const uint8_t*>(line.data()), line.size(), 0) != 0)
+        return {false, today, total};
+      if (::fsync(tmp_fd.Get()) != 0) return {false, today, total};
+      if (::close(tmp_fd.Release()) != 0) return {false, today, total};
+      if (::renameat(dir_fd_.Get(), tmp.c_str(), root_fd_.Get(), "write-ledger") != 0) return {false, today, total};
+      guard.active = false;
+      return {true, today, total};
+    }
+    return {false, today, bytes};
   }
+  uint64_t LedgerAdd(uint64_t bytes) { return LedgerUpdate(bytes).total; }
   // Charges `bytes` that this process wrote: the shared ledger at once (a crash later does not lose them,
   // a review L2) and today's count.
   void Charge(uint64_t bytes) {
-    std::lock_guard charge(charge_mutex_);  // ledger line and day count in one order: a later line is never added to twice
-    const uint64_t day = LedgerAdd(bytes);
+    const auto res = LedgerUpdate(bytes);
     if (options_.after_ledger) options_.after_ledger();
     std::lock_guard lock(mutex_);
     RollDay();
-    day_written_ = std::max(day, day_written_ + bytes);
-    stats_.written_bytes += bytes;
+    if (res.day == day_) {
+      day_local_written_ = StateBytesAdd(day_local_written_, bytes);
+      day_written_ = res.ok ? std::max({day_written_, res.total, day_local_written_})
+                            : StateBytesAdd(day_written_, bytes);
+    }
+    stats_.written_bytes = StateBytesAdd(stats_.written_bytes, bytes);
   }
   // The policy holds the tenant: a state matches only inside its tenant.
   static bool Matches(const StateMeta& meta, std::span<const int> key, const ConversationPolicy& policy, bool compact) {
@@ -877,10 +949,10 @@ class StateDisk {
   std::optional<StateSiblings> siblings_;  // set when lock_ is held
   bool enabled_ = false;
   mutable std::mutex mutex_;
-  std::mutex charge_mutex_;  // Charge only; taken before mutex_
   std::condition_variable work_, idle_;
   bool stop_ = false, writing_ = false;
   std::atomic<bool> stopping_ = false;
+  std::atomic<uint64_t> ledger_tmp_seq_{0};
   std::map<std::string, StateMeta> index_;
   std::map<std::string, BlockMeta> blocks_;
   uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0, revision_ = 0;
@@ -893,7 +965,7 @@ class StateDisk {
   std::optional<StateMeta> writing_meta_;  // the state that the writer writes now (Pending)
   double writing_at_ = 0;
   std::string day_;
-  uint64_t day_written_ = 0, day_read_ = 0;
+  uint64_t day_written_ = 0, day_read_ = 0, day_local_written_ = 0;
   std::map<std::string, Staged> staged_;
   std::deque<std::string> reads_;
   uint64_t staged_bytes_ = 0;

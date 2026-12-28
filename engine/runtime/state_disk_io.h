@@ -272,11 +272,11 @@ std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t
     std::unique_lock lock(mutex_);
     if (work_.wait_for(lock, retry, [this] { return stop_; })) return "result=refused reason=stopped";
   }
-  const uint64_t shared = LedgerAdd(0);
+  const auto shared = LedgerUpdate(0);
   {
     std::lock_guard lock(mutex_);
     RollDay();
-    day_written_ = std::max(day_written_, shared);
+    if (shared.ok && shared.day == day_) day_written_ = std::max(day_written_, shared.total);
     if (ExceedsDailyLimit(day_written_, 0, write_bytes, options_.write_per_day)) {
       ++stats_.refused_daily;
       return "result=refused reason=daily";

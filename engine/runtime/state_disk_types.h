@@ -19,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
@@ -63,12 +64,24 @@ inline StateDiskIdentity StateDiskIdentityFor(const std::string& epoch, const st
   const std::string text = "binary=" + epoch + "\ncheckpoint=" + checkpoint_sha + "\nsettings=" + settings_sha + "\n";
   return {StateSha(text), epoch.substr(0, 16) + "-" + checkpoint_sha.substr(0, 16) + "-" + settings_sha.substr(0, 16)};
 }
-// "" when the file cannot be read.
+// "" when the file cannot be read (allows symlinks for /proc/self/exe and HF snapshots; rejects FIFOs/dirs).
 inline std::string FileSha256(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return {};
-  std::vector<char> data((std::istreambuf_iterator<char>(in)), {});
-  return StateSha256(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+  const StateFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (!fd.Valid()) return {};
+  struct stat st{};
+  if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
+  Sha256 hash;
+  std::array<uint8_t, 65536> buf{};
+  for (;;) {
+    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return {};
+    }
+    if (n == 0) break;
+    hash.Update(buf.data(), static_cast<size_t>(n));
+  }
+  return hash.HexDigest();
 }
 // The checkpoint identity of the gate records (tools/gates.py checkpoint_identity).
 inline std::string CheckpointSha256(const std::filesystem::path& checkpoint) {
@@ -231,9 +244,29 @@ inline std::optional<int> ReadNvmeTempFromSysfs(const std::filesystem::path& sys
            !hec && it != std::filesystem::directory_iterator(); it.increment(hec)) {
         const std::string name = it->path().filename().string();
         if (!name.starts_with("temp") || !name.ends_with("_input")) continue;
-        std::ifstream in(it->path());
+        const StateFd fd(::open(it->path().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        if (!fd.Valid()) continue;
+        struct stat st{};
+        if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        char buf[64]{};
+        size_t got = 0;
+        bool read_ok = true;
+        while (got < sizeof(buf)) {
+          const ssize_t n = ::read(fd.Get(), buf + got, sizeof(buf) - got);
+          if (n < 0) {
+            if (errno == EINTR) continue;
+            read_ok = false;
+            break;
+          }
+          if (n == 0) break;
+          got += static_cast<size_t>(n);
+        }
+        if (!read_ok || got == 0) continue;
+        size_t i = 0;
+        while (i < got && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r')) ++i;
         long long millic = 0;
-        if (!(in >> millic) || millic <= 0 || millic >= 200000) continue;
+        const auto [ptr, ec_num] = std::from_chars(buf + i, buf + got, millic);
+        if (ec_num != std::errc{} || ptr == buf + i || millic <= 0 || millic >= 200000) continue;
         const int c = int(millic / 1000);
         if (!max_c || c > *max_c) max_c = c;
       }
