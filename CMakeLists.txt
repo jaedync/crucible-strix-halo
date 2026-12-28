@@ -771,6 +771,26 @@ if(NOT QWEN4_MODEL_TARGET)
     COMMAND_EXPAND_LISTS
   )
   add_custom_target(crucible_plugin_qwen4 DEPENDS "${CRUCIBLE_PLUGIN_QWEN4_SO}")
+
+  # Offline reference drivers use custom targets without ALL. They are separate from the plugins.
+  add_hip_tu_in(crucible_kld_qwen4_obj tests/qualification/kld_qwen4.hip KLD_QWEN4_OBJ "hip_objs_qwen4" "${CRUCIBLE_QWEN4_MODEL_DEFS}")
+  set(KLD_QWEN4 "${CMAKE_BINARY_DIR}/bin/crucible-kld-qwen4")
+  add_custom_command(OUTPUT "${KLD_QWEN4}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+            "${KLD_QWEN4_OBJ}" ${CRUCIBLE_QWEN4_KERNEL_TU_OBJS}
+            -Wl,--start-group
+            "$<TARGET_FILE:crucible_host>"
+            "$<TARGET_FILE:crucible_constraint>"
+            "$<TARGET_FILE:crucible_xgr_core>"
+            -Wl,--end-group
+            ${CRUCIBLE_LINK_RPATH} -pthread -o "${KLD_QWEN4}"
+    DEPENDS "${KLD_QWEN4_OBJ}" ${CRUCIBLE_QWEN4_KERNEL_TU_OBJS}
+            crucible_host crucible_constraint crucible_xgr_core
+    COMMENT "LINK bin/crucible-kld-qwen4"
+    COMMAND_EXPAND_LISTS)
+  add_custom_target(crucible_kld_qwen4 DEPENDS "${KLD_QWEN4}")
+  set_property(TARGET crucible_kld_qwen4 PROPERTY EXCLUDE_FROM_ALL TRUE)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1306,6 +1326,16 @@ add_custom_command(OUTPUT "${NEMO_KLD_LONG}"
           "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" ${CRUCIBLE_LINK_RPATH} -o "${NEMO_KLD_LONG}"
   DEPENDS "${NEMO_KLD_LONG_OBJ}" "${NEMO_DFLASH2}" VERBATIM)
 add_custom_target(nemochonk_kld_long_gpu DEPENDS "${NEMO_KLD_LONG}")
+# Offline reference driver. Only build it on request.
+add_hip_tu(crucible_kld_nemochonk_obj tests/qualification/kld_nemochonk.hip KLD_NEMOCHONK_OBJ)
+set(KLD_NEMOCHONK "${CMAKE_BINARY_DIR}/bin/crucible-kld-nemochonk")
+add_custom_command(OUTPUT "${KLD_NEMOCHONK}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${KLD_NEMOCHONK_OBJ}" "${NEMO_DFLASH2}" ${CRUCIBLE_LINK_RPATH} -pthread -o "${KLD_NEMOCHONK}"
+  DEPENDS "${KLD_NEMOCHONK_OBJ}" "${NEMO_DFLASH2}" VERBATIM)
+add_custom_target(crucible_kld_nemochonk DEPENDS "${KLD_NEMOCHONK}")
+set_property(TARGET crucible_kld_nemochonk PROPERTY EXCLUDE_FROM_ALL TRUE)
 add_executable(nemochonk_kld_long_test tests/nemochonk/test_kld_long.cc)
 target_compile_options(nemochonk_kld_long_test PRIVATE -UNDEBUG)
 add_test(NAME nemochonk_kld_long_test COMMAND nemochonk_kld_long_test)
