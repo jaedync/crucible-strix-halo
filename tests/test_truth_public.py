@@ -62,6 +62,11 @@ def test_public_compact_and_full_replay(tmp_path, monkeypatch, capsys):
     compact = json.loads(capsys.readouterr().out)
     assert compact['scope'] == 'compact_audit' and compact['anchors'] == 96
     assert compact['rows'] == 1024 and compact['release'] is False
+    assert compact['precision_lower_bound'] == 0
+    from tools.qualification import kld_manifest
+    compact_only = kld_manifest.load(root, lock, 'qwen4', 'compact_audit')
+    with pytest.raises(ValueError, match='scope'):
+        kld_replay.verify(compact_only, 'full')
     assert cli.main([*args, '--full', '--published']) == 1
     # CI can disable namespaces. The behavior suite separately checks the real sandbox.
     seen = []

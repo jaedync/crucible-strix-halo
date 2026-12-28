@@ -139,6 +139,8 @@ class Bundle:
     entry: dict
     manifest: dict
     approved: bool
+    scope: str
+    capture: bool
 
     def hashes(self, role):
         producer = (self.manifest['files']['controls/producer.json']['sha256'] if role == kld_rows.NATIVE
@@ -181,4 +183,4 @@ def load(root, lock, family, scope, pack=None, *, capture=False):
     kld_policy.validate_policy(entry['policy'], identity)
     _check_files(root, data, scope, capture)
     require(corpus_id(data['files']) == data['corpus_id'] == entry['corpus_id'], 'Corpus digest differs')
-    return Bundle(root, data['V'], identity, entry, data, file_sha(lock) == file_sha(LOCK))
+    return Bundle(root, data['V'], identity, entry, data, file_sha(lock) == file_sha(LOCK), scope, capture)

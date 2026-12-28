@@ -9,15 +9,15 @@ from tools.kld_reference.schema import canonical, sha
 from tools.qualification import kld_manifest as manifest
 
 
-def seal(root, lock, data):
+def seal(root, lock, data, pack='2'*64):
     raw = canonical(data)
     (root/'manifest.json').write_bytes(raw)
     policy = dict(identity=dict(manifest_sha256=sha(raw), family=data['family'], upstream_commit='1'*40,
-                                pack_sha256='2'*64, trunk=None, kv_profile='bf16', tower='3'*64,
+                                pack_sha256=pack, trunk=None, kv_profile='bf16', tower='3'*64,
                                 protocol_version='1'), sealed=True, mean=.125, top1=.85, top5=.95, delta=.006)
     entry = dict(dataset_id='jaedync/crucible-truth', hf_commit='4'*40, manifest_sha256=sha(raw),
                  family=data['family'], upstream_commit='1'*40, corpus_id=data['corpus_id'], protocol_version='1',
-                 pack_sha256='2'*64, policy_sha256=sha(canonical(policy)), policy=policy,
+                 pack_sha256=pack, policy_sha256=sha(canonical(policy)), policy=policy,
                  exclusion_key='5'*64, calibration_sha256='6'*64)
     lock.write_bytes(canonical(dict(schema=1, entries=[entry])))
 

@@ -59,8 +59,11 @@ def _compact(bundle, meta, positions):
     positive = mass > 0
     entropy[positive] -= mass[positive]*np.log(mass[positive])
     _regimes(meta, positions, entropy)
+    bounds = [metrics.compact_grouped(a, b)['lower_bound'] for a, b in zip(native, fp32)]
+    lower_bound = math.fsum(bounds)/len(bounds)
+    require(lower_bound <= noise['mean_native_fp32']+1e-10, 'Impossible precision receipt')
     return dict(scope='compact_audit', rows=len(native), anchors=len(anchors), release=False,
-                passed=True, noise=noise)
+                passed=True, noise=noise, precision_lower_bound=lower_bound)
 
 
 def _identities(bundle):
@@ -127,6 +130,7 @@ def _full(bundle, scope, ordered, meta, positions, capture, evidence):
 
 def verify(bundle, scope, capture=None):
     require(scope in ('full', 'smoke_only', 'compact_audit'), 'Unknown replay scope')
+    require(bundle.scope == scope and bundle.capture == (capture is not None), 'Unverified scope')
     evidence = _controls(bundle)
     ordered, meta, positions = inputs.read(bundle)
     if scope == 'compact_audit':

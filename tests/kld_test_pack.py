@@ -61,8 +61,9 @@ def _controls(data, key):
             'controls/exclusion.json': canonical(dict(receipt, signature=key.sign(canonical(receipt)).hex()))}
 
 
-def replay_pack(tmp_path, monkeypatch):
+def replay_pack(tmp_path, monkeypatch, *, pack='2'*64, build='9'*64):
     root, lock, data = bundle(tmp_path, monkeypatch)
+    data.update(pack_sha256=pack, build_sha256=build)
     files = data['files']
     def put(name, raw):
         (root/name).write_bytes(raw)
@@ -96,7 +97,7 @@ def replay_pack(tmp_path, monkeypatch):
     put('results/behavior.json', canonical(example_records('full')))
     put('results/receipt.json', canonical(dict(identity, build_sha256=data['build_sha256'], scope='full',
                                               rows=1024, passed=True, means=dict.fromkeys(metrics.DIRECTIONS, 0.))))
-    seal(root, lock, data)
+    seal(root, lock, data, pack)
     reviewed = parse(lock.read_bytes())
     reviewed['entries'][0]['exclusion_key'] = key.public_key().public_bytes_raw().hex()
     lock.write_bytes(canonical(reviewed))

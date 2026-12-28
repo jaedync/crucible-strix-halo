@@ -126,3 +126,35 @@ def test_cache_requires_private_directory(tmp_path):
     tmp_path.chmod(0o755)
     with pytest.raises(ValueError):
         capture.Cache(tmp_path, rows.SHIP, HASHES, 9)
+
+
+def test_quick_fake_driver_and_report(tmp_path, monkeypatch):
+    import json
+    import shutil
+    from pathlib import Path
+    from kld_test_pack import replay_pack
+    from tools import family_qualification as suite
+    from tools.kld_reference.schema import file_sha
+    from tools.qualification import kld_gt, kld_replay
+    driver = tmp_path/'crucible-kld-qwen4'
+    shutil.copyfile(Path(__file__).with_name('kld_fake_driver.py'), driver)
+    driver.chmod(0o700)
+    checkpoint = tmp_path/'checkpoint'
+    checkpoint.mkdir()
+    (checkpoint/'weights.bin').write_bytes(bytes(8))
+    root, lock = replay_pack(tmp_path, monkeypatch, pack=kld_gt.pack_digest(checkpoint), build=file_sha(driver))
+    monkeypatch.setenv('CRUCIBLE_TEST_OVERRIDE', 'unexpected')
+    monkeypatch.setenv('CRUCIBLE_EXACT', '1')
+    monkeypatch.setattr(kld_replay, 'grade_suite', lambda records, scope: len(records))
+    out = tmp_path/'result'
+    args = ['--family', 'qwen4', '--mode', 'quick', '--batteries', 'kld_ground_truth',
+            '--kld-lock', str(lock), '--kld-ground-truth-dir', str(root), '--checkpoint', str(checkpoint),
+            '--kld-driver-dir', str(tmp_path), '--out-dir', str(out)]
+    code = suite.main(args)
+    report = json.loads((out/'report.json').read_bytes())
+    row = report['families']['qwen4']
+    assert code == 0, row['batteries']
+    assert row['servers'] == [] and row['kld']['scope'] == 'smoke_only' and not row['kld']['release']
+    assert row['kld']['rows'] == 512 and row['metrics']['kld.3p_ship.overall.mean_nats'] == 0
+    assert '| smoke_only | 512 | 18432 |' in (out/'report.md').read_text()
+    assert str(tmp_path) not in str(row)

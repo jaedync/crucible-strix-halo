@@ -82,12 +82,16 @@ def test_bad_control_and_p99_only_regression():
     data['scores']['3p_ship'][:] = np.nextafter(.125, 1)
     assert '3p_ship:mean' in p.evaluate(**data)['errors']
     data = cohort()
-    # Move mass just below the worst 1%. The mean and the worst 1% stay fixed.
+    # Every draw has ten unchanged outliers (four prose, six long) and three
+    # changed rows immediately below them. Only the p99 check must fail.
+    data['meta']['clusters'][:128] = np.repeat(np.arange(4), 32)
+    data['meta']['clusters'][256:448] = np.repeat(np.arange(32, 35), 64)
     for values in (data['scores'], data['baseline']):
-        values['3p_ship'][1::80] = .2
-    data['scores']['3p_ship'][3::80] = .1
+        values['3p_ship'][1:128:32] = .2
+        values['3p_ship'][641:688:8] = .2
+    data['scores']['3p_ship'][259:448:64] = .08
     result = p.evaluate(**data)
-    assert '3p_ship:p99' in result['errors'] and '3p_ship:paired_mean' not in result['errors']
+    assert result['errors'] == ['3p_ship:p99']
     assert result['intervals']['3p_ship']['p99'][1] > .06
 
 

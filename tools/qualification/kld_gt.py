@@ -92,7 +92,7 @@ def _capture(run, bundle, scope, keys):
         if not exact and run.pack.get('trunk'):
             cmd += ['--trunk', run.pack['trunk']]
         expected = dict(role=role, family=run.family, scope=scope, exact=exact, context=context, spec=0,
-                        full_head=True, teacher_forced=True, cold=True, tokenizer_match=True,
+                        full_head=True, teacher_forced=True, cold=True, tokenizer_match=True, behavior_complete=True,
                         pack_sha256=bundle.identity['pack_sha256'], build_sha256=bundle.manifest['build_sha256'],
                         trunk=None if exact else bundle.identity['trunk'], kv_profile=bundle.identity['kv_profile'],
                         tower=bundle.identity['tower'])
