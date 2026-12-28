@@ -817,6 +817,59 @@ fn acquire_update_lock<W: Write>(bin_dir: &Path, writer: &mut W) -> Result<Flock
     Ok(lock_guard)
 }
 
+fn run_check_only<W: Write>(
+    cfg: &UpdateConfig,
+    installed_ver: Option<SemVer>,
+    installed_tag: &str,
+    writer: &mut W,
+) -> i32 {
+    if cfg.target_tag.is_some() {
+        say_line(writer, "crucible update: --tag cannot be combined with --check");
+        return EXIT_USAGE;
+    }
+    let latest = match update_check::fetch_latest_release(
+        &cfg.api_url,
+        Duration::from_secs(10),
+        cfg.allow_insecure_local,
+    ) {
+        Ok(info) => info,
+        Err(err) => {
+            say_line(writer, &format!("crucible update: {err}"));
+            return EXIT_FAILED;
+        }
+    };
+    let mismatch = match detect_install_layout(&cfg.exe_path) {
+        Ok(InstallLayout::Bundle { release_record, .. }) => {
+            mismatched_release_tag(release_record.as_deref(), installed_tag)
+        }
+        _ => None,
+    };
+    let status = if mismatch.is_some() {
+        "partial update; repair needed"
+    } else {
+        match installed_ver {
+            Some(cur) if latest.version > cur => "update available",
+            Some(_) => "up to date",
+            None => "unknown installed version",
+        }
+    };
+    say_line(writer, &format!("Installed: {installed_tag}"));
+    say_line(writer, &format!("Latest:    {} ({status})", latest.tag));
+    say_line(writer, &format!("Release:   {}", latest.html_url));
+    if let Some(rec_tag) = mismatch {
+        let repair = repair_tag_for_mismatch(installed_tag, installed_ver, &rec_tag, &latest.tag);
+        let safe_rec = hf_hub::sanitize_terminal_str(&rec_tag);
+        say_line(
+            writer,
+            &format!(
+                "Warning:   release.json records {safe_rec} (binary is {installed_tag}). Run 'crucible update --tag {repair} --yes' to repair."
+            ),
+        );
+        return EXIT_FAILED;
+    }
+    EXIT_OK
+}
+
 /// Execute `crucible update` with injectable reader/writer for tests.
 pub fn execute_update<R: BufRead, W: Write>(
     cfg: &UpdateConfig,
@@ -837,30 +890,7 @@ pub fn execute_update<R: BufRead, W: Write>(
     }
 
     if cfg.check_only {
-        if cfg.target_tag.is_some() {
-            say_line(writer, "crucible update: --tag cannot be combined with --check");
-            return EXIT_USAGE;
-        }
-        let latest = match update_check::fetch_latest_release(
-            &cfg.api_url,
-            Duration::from_secs(10),
-            cfg.allow_insecure_local,
-        ) {
-            Ok(info) => info,
-            Err(err) => {
-                say_line(writer, &format!("crucible update: {err}"));
-                return EXIT_FAILED;
-            }
-        };
-        let status = match installed_ver {
-            Some(cur) if latest.version > cur => "update available",
-            Some(_) => "up to date",
-            None => "unknown installed version",
-        };
-        say_line(writer, &format!("Installed: {installed_tag}"));
-        say_line(writer, &format!("Latest:    {} ({status})", latest.tag));
-        say_line(writer, &format!("Release:   {}", latest.html_url));
-        return EXIT_OK;
+        return run_check_only(cfg, installed_ver, &installed_tag, writer);
     }
 
     let layout = match detect_install_layout(&cfg.exe_path) {
@@ -927,12 +957,15 @@ pub fn execute_update<R: BufRead, W: Write>(
         return EXIT_FAILED;
     };
 
+    let adopt_existing_prev =
+        installed_tag != target_tag || mismatched_release_tag(release_record.as_deref(), &installed_tag).is_some();
     let targets = StageTargets {
         target_tag: &target_tag,
         stage_dir: &stage_dir,
         bin_path: &bin_path,
         plugin_dir: &plugin_dir,
         release_record: release_record.as_deref(),
+        adopt_existing_prev,
     };
     let mut say = |line: &str| say_line(writer, line);
     let res = stage_and_swap(cfg, &targets, &mut say);
@@ -972,6 +1005,7 @@ struct StageTargets<'a> {
     bin_path: &'a Path,
     plugin_dir: &'a Path,
     release_record: Option<&'a Path>,
+    adopt_existing_prev: bool,
 }
 
 fn write_staged_release_record(
@@ -1004,6 +1038,7 @@ fn swap_one_file(
     dst: &Path,
     mode: u32,
     expected_sha: &str,
+    adopt_existing_prev: bool,
     backups: &mut Vec<(PathBuf, PathBuf, u32)>,
     created: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
@@ -1014,9 +1049,10 @@ fn swap_one_file(
     if bak.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("refusing to overwrite symlinked backup {}", bak.display()));
     }
-    // Crash+retry safety: keep already-matching targets and preserve their existing `.prev` for rollback.
+    // Skip already-matching targets; adopt existing `.prev` only during crash/mismatch recovery so
+    // a clean same-version reinstall never downgrades a healthy install to an N-2 `.prev`.
     if is_regular_non_symlink_file(dst) && sha256_file(dst).is_ok_and(|got| got == expected_sha) {
-        if is_regular_non_symlink_file(&bak) {
+        if adopt_existing_prev && is_regular_non_symlink_file(&bak) {
             backups.push((dst.to_path_buf(), bak, mode));
         }
         return Ok(());
@@ -1031,6 +1067,17 @@ fn swap_one_file(
     replace_file_atomic(src, dst, mode)
 }
 
+fn any_bundle_member_differs(manifest: &VerifiedManifest, targets: &StageTargets<'_>) -> bool {
+    manifest.members.iter().any(|(name, (_, sha))| {
+        let dst = if name == "crucible" {
+            targets.bin_path.to_path_buf()
+        } else {
+            targets.plugin_dir.join(name)
+        };
+        !(is_regular_non_symlink_file(&dst) && sha256_file(&dst).is_ok_and(|got| got == *sha))
+    })
+}
+
 fn swap_bundle_files(
     manifest: &VerifiedManifest,
     extract_dir: &Path,
@@ -1039,23 +1086,25 @@ fn swap_bundle_files(
     backups: &mut Vec<(PathBuf, PathBuf, u32)>,
     created: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    let adopt_prev =
+        targets.adopt_existing_prev || (targets.release_record.is_none() && any_bundle_member_differs(manifest, targets));
     // Swap plugins first, release.json second, and the crucible binary LAST so an interrupted update
     // never leaves a newer binary claiming "up to date" over stale plugins.
     for (name, (_, sha)) in &manifest.members {
         if name == "crucible" {
             continue;
         }
-        swap_one_file(&extract_dir.join(name), &targets.plugin_dir.join(name), 0o755, sha, backups, created)?;
+        swap_one_file(&extract_dir.join(name), &targets.plugin_dir.join(name), 0o755, sha, adopt_prev, backups, created)?;
     }
     if let Some(rec_path) = targets.release_record {
         let (rec_stage, rec_sha) = write_staged_release_record(targets.stage_dir, manifest, archive_name)?;
-        swap_one_file(&rec_stage, rec_path, 0o644, &rec_sha, backups, created)?;
+        swap_one_file(&rec_stage, rec_path, 0o644, &rec_sha, adopt_prev, backups, created)?;
     }
     let (_, bin_sha) = manifest
         .members
         .get("crucible")
         .ok_or_else(|| "release manifest missing crucible binary".to_string())?;
-    swap_one_file(&extract_dir.join("crucible"), targets.bin_path, 0o755, bin_sha, backups, created)
+    swap_one_file(&extract_dir.join("crucible"), targets.bin_path, 0o755, bin_sha, adopt_prev, backups, created)
 }
 
 fn stage_and_swap(cfg: &UpdateConfig, targets: &StageTargets<'_>, say: &mut dyn FnMut(&str)) -> i32 {
@@ -1924,6 +1973,7 @@ mod tests {
             bin_path: &bin,
             plugin_dir: &lib,
             release_record: Some(&rec_path),
+            adopt_existing_prev: true,
         };
         let mut backups = Vec::new();
         let mut created = Vec::new();
@@ -1958,6 +2008,7 @@ mod tests {
             bin_path: &bin,
             plugin_dir: &lib,
             release_record: Some(&rec_path),
+            adopt_existing_prev: true,
         };
         let mut backups2 = Vec::new();
         let mut created2 = Vec::new();
@@ -1974,6 +2025,118 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(prev_path(&rec_path)).unwrap(), r#"{"tag":"v0.44.33"}"#);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_m2_clean_reinstall_keeps_healthy_version_and_l2_check_reports_mismatch() {
+        let dir = temp_dir("r1-m2-l2");
+        let build = dir.join("build");
+        let lib = build.join("lib");
+        let engine = build.join("engine");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&engine).unwrap();
+
+        let v58_script = "#!/bin/sh\necho 'crucible 0.58.0'\n";
+        let v59_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'crucible 0.59.0'; exit 0; fi\nexit 0\n";
+        let bin = build.join("crucible");
+
+        // Install a healthy v0.59.0 bundle with stale N-2 (v0.58.0) .prev files on disk.
+        let (gz, sums) = make_fake_bundle("v0.59.0", v59_script, "0");
+        write_exec(&bin, v59_script);
+        write_exec(&prev_path(&bin), v58_script);
+        for fam in CORE_FAMILIES {
+            write_exec(&lib.join(format!("libcrucible_{fam}.so")), &format!("plugin-{fam}-v0.59.0\n"));
+            write_exec(&lib.join(format!("libcrucible_{fam}.so.prev")), &format!("old-v58-{fam}\n"));
+        }
+        let rec_path = engine.join("release.json");
+        fs::write(&rec_path, r#"{"tag":"v0.59.0"}"#).unwrap();
+        fs::write(prev_path(&rec_path), r#"{"tag":"v0.58.0"}"#).unwrap();
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/api/latest".into(),
+            br#"{"tag_name":"v0.59.0","html_url":"https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.59.0"}"#
+                .to_vec(),
+        );
+        routes.insert("/dl/v0.59.0/SHA256SUMS".into(), sums.as_bytes().to_vec());
+        routes.insert(format!("/dl/v0.59.0/{}", asset_name("v0.59.0")), gz);
+
+        // M2: Clean same-version reinstall whose post-swap verification fails must NOT downgrade v0.59.0 to stale v0.58.0 .prev!
+        let (base, h) = spawn_mock_http(routes.clone(), 2);
+        let cfg_reinstall = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.59.0".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: true,
+            target_tag: Some("v0.59.0".into()),
+            post_swap_hook: Some(Box::new(|_, _| Err("simulated reinstall check failure".into()))),
+        };
+        let mut out = Vec::new();
+        assert_eq!(execute_update(&cfg_reinstall, false, &mut Cursor::new(b"".as_slice()), &mut out), EXIT_ROLLED_BACK);
+        let _ = h.join();
+        assert_eq!(fs::read_to_string(&bin).unwrap(), v59_script, "clean reinstall must not downgrade binary to N-2 .prev");
+        assert_eq!(
+            fs::read_to_string(lib.join("libcrucible_qwen4.so")).unwrap(),
+            "plugin-qwen4-v0.59.0\n",
+            "clean reinstall must not downgrade plugins to N-2 .prev"
+        );
+        assert!(fs::read_to_string(&rec_path).unwrap().contains("v0.59.0"));
+
+        // Also test clean reinstall without release.json (flat/FHS layout) with stale v0.58.0 .prev.
+        fs::remove_file(&rec_path).unwrap();
+        let (base, h) = spawn_mock_http(routes.clone(), 2);
+        let cfg_no_rec = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.59.0".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: true,
+            target_tag: Some("v0.59.0".into()),
+            post_swap_hook: Some(Box::new(|_, _| Err("simulated reinstall check failure".into()))),
+        };
+        let mut out = Vec::new();
+        assert_eq!(execute_update(&cfg_no_rec, false, &mut Cursor::new(b"".as_slice()), &mut out), EXIT_ROLLED_BACK);
+        let _ = h.join();
+        assert_eq!(fs::read_to_string(&bin).unwrap(), v59_script);
+        assert_eq!(fs::read_to_string(lib.join("libcrucible_qwen4.so")).unwrap(), "plugin-qwen4-v0.59.0\n");
+
+        // L2: `crucible update --check` with mismatched release.json must report repair command, not "(up to date)".
+        fs::write(&rec_path, r#"{"tag":"v0.58.0"}"#).unwrap();
+        let (base, h) = spawn_mock_http(routes, 1);
+        let cfg_chk = UpdateConfig {
+            api_url: format!("{base}/api/latest"),
+            release_base: format!("{base}/dl"),
+            installed_version: "0.59.0".into(),
+            exe_path: bin.clone(),
+            allow_insecure_local: true,
+            free_space_override: Some(10u64 << 30),
+            progress_tty_override: Some(false),
+            check_only: true,
+            yes: false,
+            target_tag: None,
+            post_swap_hook: None,
+        };
+        let mut out = Vec::new();
+        let rc = execute_update(&cfg_chk, false, &mut Cursor::new(b"".as_slice()), &mut out);
+        let _ = h.join();
+        let txt = String::from_utf8(out).unwrap();
+        assert_ne!(rc, EXIT_OK, "--check must not exit EXIT_OK on mismatched release.json: {txt}");
+        assert!(!txt.contains("up to date"), "--check must not report up to date on mismatched release.json: {txt}");
+        assert!(
+            txt.contains("crucible update --tag v0.59.0 --yes"),
+            "--check must print repair command, got: {txt}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

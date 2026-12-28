@@ -5,8 +5,11 @@ use super::http_fetch::{
     self, build_agent, build_metadata_agent, get_bytes, hex_digest, percent_encode_segment, stream_resumable_with,
     url_matches_hf_host, ResumeStatus, TransferHooks,
 };
-use super::stage_swap::{self, ensure_owned_dir, verify_owned_dir};
-use crucible_chat::pyjson;
+use super::stage_swap::{
+    self, best_effort_promote_pending_ref, collect_external_engram_shards, ensure_owned_dir, has_dir_candidates,
+    materialize_blob_file, promote_pending_ref, verify_owned_dir, verify_ref_target, write_ref_atomic,
+};
+use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::Value;
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use sha2::{Digest, Sha256};
@@ -15,7 +18,7 @@ use std::ffi::{CString, OsStr};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -504,60 +507,6 @@ fn read_ref_file(ref_path: &Path) -> Result<Option<String>, String> {
     Ok(Some(text.trim().to_string()))
 }
 
-fn verify_ref_target(ref_file: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(ref_file) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(format!("refusing symlinked or non-regular ref file {}", ref_file.display()));
-        }
-        if meta.uid() != stage_swap::my_euid() {
-            return Err(format!("refusing ref file {} owned by another user", ref_file.display()));
-        }
-    }
-    Ok(())
-}
-
-fn write_ref_atomic(refs_dir: &Path, revision: &str, commit: &str) -> Result<(), String> {
-    let mut cur = refs_dir.to_path_buf();
-    let parts: Vec<&str> = revision.split('/').collect();
-    for seg in &parts[..parts.len().saturating_sub(1)] {
-        cur.push(seg);
-        if fs::symlink_metadata(&cur).is_err() {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&cur)
-                .map_err(|e| format!("mkdir {} failed: {e}", cur.display()))?;
-        }
-        verify_owned_dir(&cur)?;
-    }
-    let ref_file = refs_dir.join(revision);
-    verify_ref_target(&ref_file)?;
-    let ref_parent = ref_file.parent().ok_or_else(|| format!("ref {} has no parent", ref_file.display()))?;
-    verify_owned_dir(ref_parent)?;
-    let ref_tmp = ref_parent.join(format!(".ref.{}.tmp", stage_swap::random_hex_suffix()?));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o600)
-        .open(&ref_tmp)
-        .map_err(|e| format!("create {} failed: {e}", ref_tmp.display()))?;
-    let res = (|| -> Result<(), String> {
-        f.write_all(commit.as_bytes())
-            .and_then(|()| f.set_permissions(fs::Permissions::from_mode(0o600)))
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("write {} failed: {e}", ref_tmp.display()))?;
-        drop(f);
-        fs::rename(&ref_tmp, &ref_file)
-            .map_err(|e| format!("rename {} -> {} failed: {e}", ref_tmp.display(), ref_file.display()))?;
-        stage_swap::sync_dir(ref_parent);
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&ref_tmp);
-    }
-    res
-}
-
 fn valid_segment(s: &str) -> bool {
     !s.is_empty()
         && s != "."
@@ -626,7 +575,8 @@ pub(super) fn check_external_engram_manifest(dir: &Path, expected_keys: &HashSet
         .read_file_bounded("external_engram.json", MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES)
         .map_err(|_| "invalid external_engram.json size or type")?;
     let text = std::str::from_utf8(&raw).map_err(|_| "invalid external_engram.json")?;
-    let doc = pyjson::loads(text).map_err(|_| "invalid external_engram.json")?;
+    let load_opts = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
+    let doc = pyjson::loads_with(text, load_opts).map_err(|_| "invalid external_engram.json")?;
     let map = doc
         .get("weight_map")
         .and_then(Value::as_dict)
@@ -875,11 +825,10 @@ fn recover_cached_snapshot(spec: &RepoSpec, cache_dir: &Path) -> Result<Option<P
         return Ok(None);
     }
     verify_owned_dir(&model_dir)?;
-    let _lock = RepoLockGuard::acquire(&model_dir, &spec.repo_id())?;
-    let Some((commit, from_pending)) = resolve_cached_commit(&model_dir, spec)? else {
+    let Some((pre_commit, _)) = resolve_cached_commit(&model_dir, spec)? else {
         return Ok(None);
     };
-    if !valid_segment(&commit) {
+    if !valid_segment(&pre_commit) {
         return Ok(None);
     }
     let snaps_dir = model_dir.join("snapshots");
@@ -887,16 +836,30 @@ fn recover_cached_snapshot(spec: &RepoSpec, cache_dir: &Path) -> Result<Option<P
         return Ok(None);
     }
     verify_owned_dir(&snaps_dir)?;
+    if !has_dir_candidates(&snaps_dir, &format!(".{pre_commit}.old."), &format!(".{pre_commit}.tmp.")) {
+        return Ok(None);
+    }
+    let _lock = RepoLockGuard::acquire(&model_dir, &spec.repo_id())?;
+    let Some((commit, from_pending)) = resolve_cached_commit(&model_dir, spec)? else {
+        return Ok(None);
+    };
+    if !valid_segment(&commit) {
+        return Ok(None);
+    }
+    verify_owned_dir(&snaps_dir)?;
     let snap_dir = snaps_dir.join(&commit);
-    let recovered = stage_swap::recover_or_clean_dir(
+    stage_swap::recover_or_clean_dir(
         &snaps_dir,
         &snap_dir,
         &format!(".{commit}.old."),
         &format!(".{commit}.tmp."),
         snapshot_complete,
     )?;
-    if recovered && (!from_pending || snapshot_complete(&snap_dir)) {
-        return Ok(Some(snap_dir));
+    if fs::symlink_metadata(&snap_dir).is_ok() {
+        verify_owned_dir(&snap_dir)?;
+        if !from_pending || snapshot_complete(&snap_dir) {
+            return Ok(Some(snap_dir));
+        }
     }
     Ok(None)
 }
@@ -1337,9 +1300,28 @@ fn stage_and_activate_snapshot(
         .create(&snap_stage)
         .map_err(|e| format!("mkdir {} failed: {e}", snap_stage.display()))?;
     let stage_res = (|| -> Result<(), String> {
+        let engram_shards = files
+            .iter()
+            .find(|f| f.path == "external_engram.json")
+            .map(|f| {
+                collect_external_engram_shards(
+                    &blobs_dir.join(&f.oid),
+                    MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES,
+                    valid_external_engram_shard,
+                )
+            })
+            .unwrap_or_default();
         for file in files {
             let blob_path = blobs_dir.join(&file.oid);
-            link_snapshot_file(&blob_path, &snap_stage.join(&file.path), &file.path)?;
+            let snap_file = snap_stage.join(&file.path);
+            let needs_regular = file.path == "external_engram.json"
+                || file.path.strip_prefix("external_engram/").is_some_and(valid_external_engram_shard)
+                || engram_shards.contains(file.path.as_str());
+            if needs_regular {
+                materialize_blob_file(&blob_path, &snap_file)?;
+            } else {
+                link_snapshot_file(&blob_path, &snap_file, &file.path)?;
+            }
         }
         check_snapshot(&snap_stage)
             .map_err(|problem| format!("incomplete snapshot {}@{commit}: {problem}", spec.repo_id()))?;
@@ -1366,6 +1348,10 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
     if let Some(existing) = existing {
         match check_snapshot(&existing) {
             Ok(()) => {
+                if !opts.offline && !is_commit_sha(&spec.revision) {
+                    let model_dir = opts.cache_dir.join(spec.cache_folder_name());
+                    best_effort_promote_pending_ref(&model_dir, &spec.repo_id(), &spec.revision);
+                }
                 log(&format!("crucible: using cached HF snapshot {} -> {}", spec.repo_id(), existing.display()));
                 return Ok(existing);
             }
@@ -1470,14 +1456,8 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
         }
         return Err(err);
     }
-    if let Some(ref pend) = pending_rev {
-        let src = refs_dir.join(pend);
-        let dst = refs_dir.join(&spec.revision);
-        verify_ref_target(&dst)?;
-        fs::rename(&src, &dst).map_err(|e| format!("rename {} -> {} failed: {e}", src.display(), dst.display()))?;
-        if let Some(parent) = dst.parent() {
-            stage_swap::sync_dir(parent);
-        }
+    if pending_rev.is_some() {
+        promote_pending_ref(&refs_dir, &spec.revision)?;
     }
     Ok(snap_dir)
 }
@@ -2724,6 +2704,196 @@ mod tests {
             }
         };
         assert!(res.is_err(), "FIFO shard must fail closed without falling back");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_h1_pull_external_engram_materializes_non_symlink_manifest_and_shards() {
+        let base = std::env::temp_dir().join(format!("crucible-hf-r1-h1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let commit = "a".repeat(40);
+        let cfg = br#"{"model_type":"deepseek_v41","engram_layer_ids":[1,14]}"#.to_vec();
+        let tok = b"{}".to_vec();
+        let wt = b"MAIN_WEIGHTS".to_vec();
+        let idx = br#"{"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}}"#.to_vec();
+        let ext_manifest = br#"{"source":"DeepSeek-V4.1-Flash","weight_map":{
+            "layers.1.engram.embed.weight":"model-00001-of-00002.safetensors",
+            "layers.1.engram.embed.scale":"model-00001-of-00002.safetensors",
+            "layers.14.engram.embed.weight":"root-engram-02.safetensors",
+            "layers.14.engram.embed.scale":"root-engram-02.safetensors"
+        }}"#
+        .to_vec();
+        let nested_shard = b"NESTED_ENGRAM_SHARD".to_vec();
+        let root_shard = b"ROOT_ENGRAM_SHARD".to_vec();
+
+        let cfg_oid = test_git_oid_bytes(&cfg);
+        let tok_oid = test_git_oid_bytes(&tok);
+        let idx_oid = test_git_oid_bytes(&idx);
+        let man_oid = test_git_oid_bytes(&ext_manifest);
+        let wt_sha = hex_digest(&Sha256::digest(&wt));
+        let nested_sha = hex_digest(&Sha256::digest(&nested_shard));
+        let root_sha = hex_digest(&Sha256::digest(&root_shard));
+        let ptr_oid = test_git_oid_bytes(b"lfs-ptr");
+
+        let tree_json = format!(
+            r#"[
+              {{"type":"file","path":"config.json","size":{},"oid":"{cfg_oid}"}},
+              {{"type":"file","path":"tokenizer.json","size":{},"oid":"{tok_oid}"}},
+              {{"type":"file","path":"model.safetensors.index.json","size":{},"oid":"{idx_oid}"}},
+              {{"type":"file","path":"model-00001-of-00001.safetensors","size":{},"oid":"{ptr_oid}","lfs":{{"oid":"{wt_sha}","size":{}}}}},
+              {{"type":"file","path":"external_engram.json","size":{},"oid":"{man_oid}"}},
+              {{"type":"file","path":"external_engram/model-00001-of-00002.safetensors","size":{},"oid":"{ptr_oid}","lfs":{{"oid":"{nested_sha}","size":{}}}}},
+              {{"type":"file","path":"root-engram-02.safetensors","size":{},"oid":"{ptr_oid}","lfs":{{"oid":"{root_sha}","size":{}}}}}
+            ]"#,
+            cfg.len(),
+            tok.len(),
+            idx.len(),
+            wt.len(),
+            wt.len(),
+            ext_manifest.len(),
+            nested_shard.len(),
+            nested_shard.len(),
+            root_shard.len(),
+            root_shard.len(),
+        );
+        let routes = HashMap::from([
+            (format!("/api/models/org/dsv41-ext/tree/{commit}?recursive=1"), tree_json.into_bytes()),
+            (format!("/org/dsv41-ext/resolve/{commit}/config.json"), cfg),
+            (format!("/org/dsv41-ext/resolve/{commit}/tokenizer.json"), tok),
+            (format!("/org/dsv41-ext/resolve/{commit}/model.safetensors.index.json"), idx),
+            (format!("/org/dsv41-ext/resolve/{commit}/model-00001-of-00001.safetensors"), wt),
+            (format!("/org/dsv41-ext/resolve/{commit}/external_engram.json"), ext_manifest),
+            (
+                format!("/org/dsv41-ext/resolve/{commit}/external_engram/model-00001-of-00002.safetensors"),
+                nested_shard,
+            ),
+            (format!("/org/dsv41-ext/resolve/{commit}/root-engram-02.safetensors"), root_shard),
+        ]);
+        let (endpoint, handle) = spawn_mock_hf(routes, 8, true);
+        let spec = parse_repo_spec_unconditional(&format!("org/dsv41-ext@{commit}")).unwrap();
+        let opts = HfOptions {
+            endpoint,
+            cache_dir: cache_dir.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            free_space_override: Some(100 << 30),
+            progress_tty_override: Some(false),
+            ..HfOptions::default()
+        };
+        let snap = resolve_or_pull(&spec, &opts, &mut |_| {}).expect("pull with external_engram.json must succeed");
+        handle.join().unwrap();
+
+        // External Engram manifest and shards must be regular non-symlink files (hard-linked to blobs).
+        for rel in [
+            "external_engram.json",
+            "external_engram/model-00001-of-00002.safetensors",
+            "root-engram-02.safetensors",
+        ] {
+            let meta = fs::symlink_metadata(snap.join(rel)).unwrap();
+            assert!(!meta.file_type().is_symlink(), "{rel} must not be a symlink");
+            assert!(meta.file_type().is_file(), "{rel} must be a regular file");
+        }
+        // Standard model files keep HF blob symlinks.
+        assert!(fs::symlink_metadata(snap.join("config.json")).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(snap.join("model-00001-of-00001.safetensors")).unwrap().file_type().is_symlink());
+        assert_eq!(check_snapshot(&snap), Ok(()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_m1_readonly_offline_cache_miss_and_concurrent_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crucible-hf-r1-m1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let commit = "b".repeat(40);
+        let spec = parse_repo_spec_unconditional("org/ro-offline").unwrap();
+
+        // (a) Read-only (0o555) model_dir with no recovery candidates must return cache-miss error, not lock error.
+        let c_ro = base.join("cache-ro");
+        let m_ro = c_ro.join(spec.cache_folder_name());
+        fs::create_dir_all(m_ro.join("refs")).unwrap();
+        fs::create_dir_all(m_ro.join("snapshots")).unwrap();
+        fs::write(m_ro.join("refs/main"), &commit).unwrap();
+        fs::set_permissions(&m_ro, fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_opts = HfOptions { cache_dir: c_ro, offline: true, ..HfOptions::default() };
+        let err = resolve_or_pull(&spec, &ro_opts, &mut |_| {}).unwrap_err();
+        fs::set_permissions(&m_ro, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            err.contains("not in the local Hugging Face cache"),
+            "read-only offline cache miss must report cache miss instead of lock failure, got: {err}"
+        );
+
+        // (b) Concurrent recovery: if snap_dir already exists when recover_cached_snapshot runs under lock
+        // alongside a leftover .tmp dir, it must still return Ok(Some(snap_dir)) and clean the stale dir.
+        let c_conc = base.join("cache-conc");
+        let m_conc = c_conc.join(spec.cache_folder_name());
+        let snaps = m_conc.join("snapshots");
+        let snap_live = snaps.join(&commit);
+        let stale_tmp = snaps.join(format!(".{commit}.tmp.leftover"));
+        fs::create_dir_all(&snap_live).unwrap();
+        fs::create_dir_all(&stale_tmp).unwrap();
+        fs::create_dir_all(m_conc.join("refs")).unwrap();
+        fs::write(m_conc.join("refs/main"), &commit).unwrap();
+        fs::write(snap_live.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(snap_live.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap_live.join("model.safetensors"), b"weights").unwrap();
+        let got = recover_cached_snapshot(&spec, &c_conc).unwrap();
+        assert_eq!(got, Some(snap_live), "concurrent recovery must return existing snap_dir");
+        assert!(!stale_tmp.exists(), "leftover .tmp dir must be cleaned");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_l1_online_pending_ref_promotes_and_l3_duplicate_engram_keys_rejected() {
+        let base = std::env::temp_dir().join(format!("crucible-hf-r1-l1l3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // L1: online resolve_or_pull hitting refs/main.pending promotes it to refs/main.
+        let commit = "c".repeat(40);
+        let spec = parse_repo_spec_unconditional("org/promote-ref").unwrap();
+        let cache = base.join("cache");
+        let model_dir = cache.join(spec.cache_folder_name());
+        let snap = model_dir.join("snapshots").join(&commit);
+        fs::create_dir_all(&snap).unwrap();
+        fs::create_dir_all(model_dir.join("refs")).unwrap();
+        fs::write(model_dir.join("refs/main.pending"), &commit).unwrap();
+        fs::write(snap.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(snap.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(snap.join("model.safetensors"), b"weights").unwrap();
+        let opts = HfOptions {
+            endpoint: "https://127.0.0.1:1".into(),
+            cache_dir: cache,
+            offline: false,
+            ..HfOptions::default()
+        };
+        assert_eq!(resolve_or_pull(&spec, &opts, &mut |_| {}).unwrap(), snap);
+        assert_eq!(fs::read_to_string(model_dir.join("refs/main")).unwrap(), commit);
+        assert!(!model_dir.join("refs/main.pending").exists());
+
+        // L3: duplicate keys in external_engram.json must be rejected.
+        let dup_dir = base.join("dup-engram");
+        fs::create_dir_all(&dup_dir).unwrap();
+        fs::write(dup_dir.join("engram-01.safetensors"), b"SHARD").unwrap();
+        let expected = HashSet::from(["layers.1.engram.embed.weight".to_string()]);
+        for bad in [
+            r#"{"weight_map":{"layers.1.engram.embed.weight":"engram-01.safetensors","layers.1.engram.embed.weight":"engram-01.safetensors"}}"#,
+            r#"{"weight_map":{"layers.1.engram.embed.weight":"engram-01.safetensors"},"weight_map":{"layers.1.engram.embed.weight":"engram-01.safetensors"}}"#,
+        ] {
+            fs::write(dup_dir.join("external_engram.json"), bad).unwrap();
+            assert!(
+                check_external_engram_manifest(&dup_dir, &expected).is_err(),
+                "duplicate JSON key must be rejected: {bad}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

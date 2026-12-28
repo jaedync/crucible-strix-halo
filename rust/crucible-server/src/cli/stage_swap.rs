@@ -1,11 +1,14 @@
 //! Crash-safe atomic directory activation, stale stage cleanup, and `openat`/`O_NOFOLLOW` sidecar helpers.
+use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
+use crucible_chat::Value;
 use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) fn my_euid() -> u32 {
@@ -81,13 +84,204 @@ pub(super) fn random_hex_suffix() -> Result<String, String> {
 }
 
 pub(super) fn sync_dir(dir: &Path) {
+    let target = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     if let Ok(f) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(dir)
+        .open(target)
     {
         let _ = f.sync_all();
     }
+}
+
+/// Unlocked pre-check for `euid`-owned non-symlink stage/backup directories matching `old_prefix` or `new_prefix`.
+pub(super) fn has_dir_candidates(parent: &Path, old_prefix: &str, new_prefix: &str) -> bool {
+    let Ok(entries) = fs::read_dir(parent) else { return false };
+    let euid = my_euid();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else { continue };
+        if !name_str.starts_with(old_prefix) && !name_str.starts_with(new_prefix) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+        if !meta.file_type().is_symlink() && meta.file_type().is_dir() && meta.uid() == euid {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn verify_ref_target(ref_file: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(ref_file) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!("refusing symlinked or non-regular ref file {}", ref_file.display()));
+        }
+        if meta.uid() != my_euid() {
+            return Err(format!("refusing ref file {} owned by another user", ref_file.display()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_ref_atomic(refs_dir: &Path, revision: &str, commit: &str) -> Result<(), String> {
+    let mut cur = refs_dir.to_path_buf();
+    let parts: Vec<&str> = revision.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(seg);
+        if fs::symlink_metadata(&cur).is_err() {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&cur)
+                .map_err(|e| format!("mkdir {} failed: {e}", cur.display()))?;
+        }
+        verify_owned_dir(&cur)?;
+    }
+    let ref_file = refs_dir.join(revision);
+    verify_ref_target(&ref_file)?;
+    let ref_parent = ref_file.parent().ok_or_else(|| format!("ref {} has no parent", ref_file.display()))?;
+    verify_owned_dir(ref_parent)?;
+    let ref_tmp = ref_parent.join(format!(".ref.{}.tmp", random_hex_suffix()?));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(&ref_tmp)
+        .map_err(|e| format!("create {} failed: {e}", ref_tmp.display()))?;
+    let res = (|| -> Result<(), String> {
+        f.write_all(commit.as_bytes())
+            .and_then(|()| f.set_permissions(fs::Permissions::from_mode(0o600)))
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("write {} failed: {e}", ref_tmp.display()))?;
+        drop(f);
+        fs::rename(&ref_tmp, &ref_file)
+            .map_err(|e| format!("rename {} -> {} failed: {e}", ref_tmp.display(), ref_file.display()))?;
+        sync_dir(ref_parent);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&ref_tmp);
+    }
+    res
+}
+
+pub(super) fn promote_pending_ref(refs_dir: &Path, revision: &str) -> Result<(), String> {
+    let src = refs_dir.join(format!("{revision}.pending"));
+    let dst = refs_dir.join(revision);
+    verify_ref_target(&dst)?;
+    fs::rename(&src, &dst).map_err(|e| format!("rename {} -> {} failed: {e}", src.display(), dst.display()))?;
+    if let Some(parent) = dst.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Best-effort promotion of `refs/<rev>.pending` -> `refs/<rev>` under repo lock when `refs/<rev>` is absent.
+/// Ignores lock/rename failures so read-only mounts remain non-fatal.
+pub(super) fn best_effort_promote_pending_ref(model_dir: &Path, repo_id: &str, revision: &str) {
+    let refs_dir = model_dir.join("refs");
+    let dst = refs_dir.join(revision);
+    let src = refs_dir.join(format!("{revision}.pending"));
+    if !matches!(fs::symlink_metadata(&dst), Err(ref e) if e.kind() == ErrorKind::NotFound)
+        || fs::symlink_metadata(&src).is_err()
+    {
+        return;
+    }
+    let Ok(_lock) = FlockFile::acquire(
+        &model_dir.join(".pull.lock"),
+        "repo lock",
+        &format!("another download is already in progress for {repo_id}"),
+    ) else {
+        return;
+    };
+    if !matches!(fs::symlink_metadata(&dst), Err(ref e) if e.kind() == ErrorKind::NotFound)
+        || verify_ref_target(&src).is_err()
+    {
+        return;
+    }
+    if fs::rename(&src, &dst).is_ok() {
+        if let Some(parent) = dst.parent() {
+            sync_dir(parent);
+        }
+    }
+}
+
+/// Materialize a blob into a snapshot as a regular non-symlink file via `hard_link`, falling back to a
+/// regular file copy only on `EXDEV`/`EMLINK` (required for `O_NOFOLLOW` external Engram files).
+pub(super) fn materialize_blob_file(blob_path: &Path, snap_file: &Path) -> Result<(), String> {
+    if let Some(parent) = snap_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+    }
+    if fs::symlink_metadata(snap_file).is_ok() {
+        let _ = fs::remove_file(snap_file);
+    }
+    match fs::hard_link(blob_path, snap_file) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::EMLINK)) => {
+            let mut src = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(blob_path)
+                .map_err(|err| format!("open {} failed: {err}", blob_path.display()))?;
+            let meta = src.metadata().map_err(|err| format!("stat {} failed: {err}", blob_path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!("refusing non-regular blob {}", blob_path.display()));
+            }
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .mode(0o644)
+                .open(snap_file)
+                .map_err(|err| format!("create {} failed: {err}", snap_file.display()))?;
+            let copy_res = io::copy(&mut src, &mut dst)
+                .and_then(|_| dst.sync_all())
+                .map_err(|err| format!("copy {} -> {} failed: {err}", blob_path.display(), snap_file.display()));
+            if copy_res.is_err() {
+                let _ = fs::remove_file(snap_file);
+            }
+            copy_res
+        }
+        Err(e) => Err(format!("hard_link {} -> {} failed: {e}", blob_path.display(), snap_file.display())),
+    }
+}
+
+/// Read shard basenames declared in a staged `external_engram.json` blob so root-level shards are also
+/// materialized as regular non-symlink files (returns an empty set on malformed JSON for later validation).
+pub(super) fn collect_external_engram_shards(
+    manifest_blob: &Path,
+    max_bytes: u64,
+    is_valid_shard: impl Fn(&str) -> bool,
+) -> HashSet<String> {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(manifest_blob)
+    else {
+        return HashSet::new();
+    };
+    let Ok(meta) = file.metadata() else { return HashSet::new() };
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return HashSet::new();
+    }
+    let mut buf = Vec::new();
+    if file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf).is_err()
+        || buf.is_empty()
+        || buf.len() as u64 > max_bytes
+    {
+        return HashSet::new();
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else { return HashSet::new() };
+    let opts = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
+    let Ok(doc) = pyjson::loads_with(text, opts) else { return HashSet::new() };
+    let Some(map) = doc.get("weight_map").and_then(Value::as_dict) else { return HashSet::new() };
+    map.values()
+        .filter_map(Value::as_str)
+        .filter(|s| is_valid_shard(s))
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -450,6 +644,18 @@ mod tests {
         assert!(!stale.exists());
         assert!(keep.exists());
         assert!(victim.join("f").is_file());
+
+        // L3: sync_dir accepts empty path without panicking and maps it to ".".
+        sync_dir(Path::new(""));
+        // H1: materialize_blob_file creates a non-symlink regular file sharing blob content.
+        let blob = dir.join("blob.bin");
+        let snap_f = dir.join("sub/external_engram.json");
+        fs::write(&blob, b"manifest").unwrap();
+        materialize_blob_file(&blob, &snap_f).unwrap();
+        let meta = fs::symlink_metadata(&snap_f).unwrap();
+        assert!(!meta.file_type().is_symlink() && meta.file_type().is_file());
+        assert_eq!(fs::read(&snap_f).unwrap(), b"manifest");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
