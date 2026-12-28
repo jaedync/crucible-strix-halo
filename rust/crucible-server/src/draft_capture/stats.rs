@@ -3,11 +3,10 @@
 use crucible_chat::pyjson;
 use crucible_chat::{Dict, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::canary::{day_start_epoch, write_day_file};
-use super::{CaptureErr, BLOCK, CLASSES, VOCAB, WRITE_SECONDS};
+use super::{load_day, CaptureErr, BLOCK, CLASSES, MAX_STATS_BYTES, VOCAB, WRITE_SECONDS};
 
 pub const VERSION: i64 = 1;
 pub const K: usize = 7;
@@ -292,16 +291,7 @@ impl DraftStats {
 
     fn load(dir: &Path, day: &str) -> Result<BTreeMap<String, ClassStats>, CaptureErr> {
         let p = Self::path(dir, day);
-        if !p.exists() {
-            return Ok(BTreeMap::new());
-        }
-        let parsed = fs::read_to_string(&p).ok().and_then(|t| read_doc(&t, day));
-        if let Some(classes) = parsed {
-            return Ok(classes);
-        }
-        let bad = p.with_file_name(format!("{}.bad", p.file_name().unwrap_or_default().to_string_lossy()));
-        fs::rename(&p, &bad).map_err(CaptureErr::io)?;
-        Ok(BTreeMap::new())
+        Ok(load_day(&p, MAX_STATS_BYTES, |text| read_doc(text, day))?.unwrap_or_default())
     }
 
     pub fn record(
