@@ -13,7 +13,7 @@ module toolLoopRetry {
   }
   var s: State
 
-  // response.rs:250-281,345-355; handler.rs:221-241. No attempt or lease yet.
+  // response.rs:250-281,345-355; handler.rs:222-242. No attempt or lease yet.
   action init = s' = { phase: "new", mode: "", guard: "", retry: false, room: 0,
     slot: 0, closing: false, opens: 0, releases: 0, attempts: 0,
     prefix: 0, dropped: false, status: 0, prior: false, answered: false,
@@ -41,7 +41,7 @@ module toolLoopRetry {
 
   // sched/batch/command.rs:228-246,524; sched/batch/events.rs:548-558,628-679; sched/job.rs:199-213.
   // The engine ended this lease. Only a server-added grammar may be discarded.
-  // Status 503 is the job error, not a second HTTP status after stream headers (handler.rs:402-431).
+  // Status 503 is the job error, not a second HTTP status after stream headers (handler.rs:403-432).
   action deadEnd = all {
     s.phase == "decode",
     val soft = FIXED and s.mode == "implicit"
@@ -61,13 +61,13 @@ module toolLoopRetry {
     s' = { ...s, phase: "terminal", result: "gone" },
   }
 
-  // response.rs:554-577; chat/tools/stream.rs:124-141. A complete earlier tool has gone out.
+  // response.rs:560-583; chat/tools/stream.rs:124-141. A complete earlier tool has gone out.
   action priorCall = all {
     s.phase == "ready", s.mode == "buffered", not(s.prior),
     s' = { ...s, prior: true, answered: true },
   }
 
-  // messages_api.rs:438; response.rs:434-446,563-575; chat/tools/stream.rs:124-141,186-188.
+  // messages_api.rs:438; response.rs:440-452,569-581; chat/tools/stream.rs:124-141,186-188.
   // Include the start of the string argument. Eager deltas advance call_parts at every piece.
   action startCall = all {
     s.phase == "ready",
@@ -82,7 +82,7 @@ module toolLoopRetry {
   }
 
   val guardActive = s.guard != "off" and s.guard != "exact"
-  // handler.rs:1146-1154; handler/tool_loop.rs:13-27. Cancel sets a flag, not a synchronous close.
+  // handler.rs:1147-1155; handler/tool_loop.rs:13-27. Cancel sets a flag, not a synchronous close.
   action lastToken = all {
     s.phase == "near",
     val hit = guardActive and not(s.exposed) and s.span + 1 >= SPAN
@@ -90,7 +90,7 @@ module toolLoopRetry {
            first: if (hit) "loop" else "", closing: hit },
   }
 
-  // chat/tools/stream.rs:132-141; response.rs:562-577,899-913; sched/batch/events.rs:560-610,667-676.
+  // chat/tools/stream.rs:132-141; response.rs:568-583,905-919; sched/batch/events.rs:560-610,667-676.
   // The final token and done arrive together. A broken call may stop or run out of room.
   action finish(reason: str): bool = all {
     Set("argument", "near", "passed").contains(s.phase),
@@ -101,7 +101,7 @@ module toolLoopRetry {
   }
 
   val retryable = s.retry and not(s.answered) and s.room >= ROOM and Set("stop", "loop").contains(s.first)
-  // handler.rs:1155-1161; response/retry.rs:50-79; handler/retry.rs:24-51,97-100.
+  // handler.rs:1156-1162; response/retry.rs:50-79; handler/retry.rs:24-51,97-100.
   // Submission may fail, or queue before the worker processes the first cancellation.
   action decide = all {
     s.phase == "decide",
@@ -141,14 +141,14 @@ module toolLoopRetry {
     s' = { ...s, closing: false, slot: 0, releases: s.releases + 1 },
   }
 
-  // handler/retry.rs:61-77; handler.rs:1162-1168; response/tool_loop.rs:54-68.
+  // handler/retry.rs:61-77; handler.rs:1163-1169; response/tool_loop.rs:54-68.
   action deliver = all {
     s.phase == "send",
     val selected = if (s.second == "valid") "rescued" else if (s.first == "valid") "first" else "fallback"
     s' = { ...s, phase: "terminal", status: 200, result: selected },
   }
 
-  // handler.rs:1146-1168 and sched/batch.rs:819-855. Both workers have stopped at a terminal stutter.
+  // handler.rs:1147-1169 and sched/batch.rs:819-855. Both workers have stopped at a terminal stutter.
   action step = any {
     nondet mode = MODES.oneOf()
     nondet guard = GUARDS.oneOf()

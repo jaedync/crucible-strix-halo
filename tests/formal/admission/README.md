@@ -6,15 +6,17 @@ A cancellation or refusal must also return the slot and release the job without 
 
 ## Source review
 
-This record follows the admission rules at `15c729e`. The sync commit also contains the decoder repair in `dd54c8d`.
+This record follows the code at `syncCommit` in `fv.json` (2026-12-28). It contains the decoder repair of #506 (`8fbe702`).
 That repair moved the release code in `batch/events.rs`. The four original files changed since `c2ff412e`.
+#504 (`01bc6fa`) added a refusal in `backend/submit.rs` and changed no admission rule.
 All paths below start at `rust/crucible-server/src/sched/`.
 
 | File | Effect on this model |
 | --- | --- |
-| `backend.rs` | The shared state moved to `backend/shared.rs`. The lock now covers pending tokens, builders and their reservations. A terminal event removes the job from `owned`. `forget_job` clears any remaining ownership, decrements `outstanding` and removes pixel files (lines 400-424). |
-| `batch_backend.rs` | Lines 854-876 reserve tokens before payload construction. Lines 862-866 allow an accepted continuation past the limit. Its tokens still count against new work. |
+| `backend.rs` | The shared state moved to `backend/shared.rs`. The lock now covers pending tokens, builders and their reservations. A terminal event removes the job from `owned`. `forget_job` clears any remaining ownership, decrements `outstanding` and removes pixel files (lines 402-426). |
+| `batch_backend.rs` | Lines 877-899 reserve tokens before payload construction. Lines 885-889 allow an accepted continuation past the limit. Its tokens still count against new work. |
 | `batch.rs` | Admission moved to `batch/admit.rs`. The worker keeps the charge across the open and returns the slot on a compile wait. A release now clears ownership immediately. The new per-pass cap does not change one open. |
+| `backend/submit.rs` | `validate_job_bounds` refuses Muse-Glimmer images when the engine did not confirm `--vision` (lines 404-413). The build fails and returns its reservation, as `finishBuild(false)` does in the model. |
 | `link.rs` | The owned send, token parser and shutdown changes preserve the gap between a send and a reply. See lines 52-56 and 442-455. |
 
 The model now covers the split files, `admission.rs`, `job.rs` and the queue order in `fork.rs`.

@@ -1,7 +1,7 @@
 {
   "spec": "toolLoopRetry.qnt",
   "quint": "0.33.1",
-  "syncCommit": "dd54c8d7a65133dd22aead6de623f836ce8fd116",
+  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
   "invariants": [
     "leaseBalance",
     "noLeak",
@@ -192,7 +192,7 @@
     },
     {
       "name": "mutant-guard-eager",
-      "mirrors": "response.rs:564 omits the call_parts increment",
+      "mirrors": "response.rs:570 omits the call_parts increment",
       "replace": [
         {
           "from": "guardActive and not(s.exposed)",
@@ -348,7 +348,7 @@
     },
     {
       "name": "mutant-retry-again",
-      "mirrors": "handler.rs:1156-1161 calls retry_tool_call again after a failed probe",
+      "mirrors": "handler.rs:1157-1162 calls retry_tool_call again after a failed probe",
       "replace": [
         {
           "from": "phase: \"send\", second: reason",

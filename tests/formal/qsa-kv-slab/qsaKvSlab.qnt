@@ -1,7 +1,7 @@
 // Model of the Qwen4 paged KV pool: page tables, reference counts, prefix sharing, eviction, segments, recurrent
 // checkpoints, and the ring and fold rules of the recurrent state that a checkpoint saves.
 //
-// The model and line numbers refer to 1b4fcaa, including the CK1 fix in #474.
+// The model and line numbers refer to 7810208, including the CK1 fix in #474.
 //
 //   engine/runtime/qwen4_kv_pool.h             QsaUnifiedKvController: each public step of a slot, the checkpoint store
 //   engine/runtime/kv_page_pool.h              KvPagePool: leases, prefix tree, eviction, relocation

@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "1b4fcaa",
+  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -171,6 +171,17 @@
       "replace": [
         { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"idle-shrink\"" },
         { "from": "pure val MAX_OPENS_OVR = 0 ", "to": "pure val MAX_OPENS_OVR = 2 " }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "idle-shrink-tenants",
+      "why": "idle-shrink-two with one text of two tenants in place of two texts that share a block. The pages are two trees, so an idle contraction can meet a usable page in the tail and only expired pages before it.",
+      "replace": [
+        { "from": "pure val CONFIG = \"core\"", "to": "pure val CONFIG = \"idle-shrink\"" },
+        { "from": "pure val MAX_OPENS_OVR = 0 ", "to": "pure val MAX_OPENS_OVR = 2 " },
+        { "from": "CONFIG == \"ckpt-cost\" or CONFIG == \"idle-shrink\" or (CONFIG", "to": "CONFIG == \"ckpt-cost\" or (CONFIG" },
+        { "from": "CONFIG == \"ckpt-cap\") Set(0, 1)", "to": "CONFIG == \"ckpt-cap\" or CONFIG == \"idle-shrink\") Set(0, 1)" }
       ],
       "expect": "pass"
     },
@@ -620,12 +631,12 @@
     },
     {
       "name": "mutant-expired-pages-last",
-      "base": "idle-shrink",
-      "mirrors": "kv_page_pool_segments.h:125-126 evicts the least recently used leaf before the expired pages",
+      "base": "idle-shrink-tenants",
+      "mirrors": "kv_page_pool_segments.h:125-126 does not take the expired pages before the least recently used leaf. An idle contraction then drops the usable page of the tail",
       "replace": [
         { "from": "        if (expired >= 0) { ...acc, ev", "to": "        if (false and expired >= 0) { ...acc, ev" }
       ],
-      "expect": { "violates": "pressureEvictsDeficit" }
+      "expect": { "violates": "idleKeepsUsablePages" }
     },
     {
       "name": "mutant-contraction-unproven-first",
