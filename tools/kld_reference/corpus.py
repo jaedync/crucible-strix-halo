@@ -150,20 +150,22 @@ def _fit_block(fixture, section, target, measure):
     count = bisect_left(range(high), target, key=size)
     if size(count) == target:
         return block(count)
-    base = block(count - 1)
-    gap = target - measure(base)
-    # The native tokenizer can merge a separator with its neighbor. Try two
-    # different neutral fields, then fail rather than pad or crop integer IDs.
+    # The native tokenizer can merge a separator with its neighbor (for example
+    # " \n" splitting into 3 tokens on a leading digit). Try two neutral fields
+    # at count - 1 first, then step back to count - 2 before failing closed.
     neutral = "".join(sha256(f"{fixture['tag']}:{section}:{i}".encode()).hexdigest() for i in range(6))
-    for pad in (" ".join(neutral), neutral):
-        def padded(n, field=pad):
-            return block(count - 1, field[:n])
+    for base_count in range(count - 1, max(count - 3, -1), -1):
+        base = block(base_count)
+        gap = target - measure(base)
+        for pad in (" ".join(neutral), neutral):
+            def padded(n, field=pad, b=base_count):
+                return block(b, field[:n])
 
-        if gap <= len(pad) and measure(padded(gap)) == target:
-            return padded(gap)
-        length = bisect_left(range(len(pad)), target, key=lambda n: measure(padded(n)))
-        if measure(padded(length)) == target:
-            return padded(length)
+            if 0 <= gap <= len(pad) and measure(padded(gap)) == target:
+                return padded(gap)
+            length = bisect_left(range(len(pad)), target, key=lambda n: measure(padded(n)))
+            if measure(padded(length)) == target:
+                return padded(length)
     raise ValueError("cannot fit the exact long target with this encoder")
 
 

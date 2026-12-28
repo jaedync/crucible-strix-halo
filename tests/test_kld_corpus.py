@@ -338,3 +338,42 @@ def test_inkling_padding_is_not_a_valid_near_boundary_label():
     case = corpus.generate("inkling2", repo=None)[0]
     with pytest.raises(ValueError, match="ID"):
         corpus.encode_case(case, lambda _: corpus.Encoded([1], [200058] * 8))
+
+
+def test_fit_block_count_minus_two_fallback_for_merged_whitespace_digit_split(release):
+    # Simulate Qwen4 tiktoken merging " \n" into 1 token while " 0\n" splits into 3 tokens.
+    merged_re = re.compile(r" \n|[A-Za-z]{1,4}|\d|\s|[^\w\s]")
+
+    def measure(text: str) -> int:
+        return len(merged_re.findall(text))
+
+    case91 = next(c for c in release if c["cluster_id"] == "release/long_context_64k/16384/history/05")
+    fixture = case91["fixture"]
+    assert sha256(f"{fixture['tag']}:B:0".encode()).hexdigest()[0].isdigit()
+
+    prefix5 = "".join(corpus.fixtures.background(fixture, "B", i) for i in range(5))
+    base_gap1 = prefix5 + "Index B: \n"
+    target = measure(base_gap1) + 1
+    assert measure(prefix5 + "Index B: 0\n") == target + 1
+
+    fitted = corpus._fit_block(fixture, "B", target, measure)
+    assert measure(fitted) == target
+    assert fitted.startswith("".join(corpus.fixtures.background(fixture, "B", i) for i in range(4)))
+    assert corpus.fixtures.background(fixture, "B", 4) not in fitted
+
+    # Non-failing targets must keep the exact unmodified count-1 path.
+    normal_target = measure(base_gap1) + 5
+    normal = corpus._fit_block(fixture, "B", normal_target, measure)
+    assert measure(normal) == normal_target
+    assert normal.startswith(prefix5 + "Index B: ")
+
+    # When count == 1 (count - 2 would be negative) and gap=1 jumps +2, fail closed cleanly.
+    empty_base = "Index B: \n"
+    one_record = corpus.fixtures.background(fixture, "B", 0) + empty_base
+    assert measure(one_record) > measure(empty_base) + 1
+    with pytest.raises(ValueError, match="exact long"):
+        corpus._fit_block(fixture, "B", measure(empty_base) + 1, measure)
+
+    # An impossible odd target under an always-even measure still fails closed.
+    with pytest.raises(ValueError, match="exact long"):
+        corpus._fit_block(fixture, "B", target | 1, lambda text: 2 * measure(text))

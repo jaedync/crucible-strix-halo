@@ -1367,3 +1367,159 @@ def test_r1_torch_h1_h4_m2_l2_l3_regressions(tmp_path, monkeypatch):
         image_sentinel_case=vis_case, block_size=64,
     )
     assert len(receipt["failures"]) == 5
+
+
+def test_torch_qwen4_recommended_block_and_scoped_shard_caches_without_transformers(tmp_path, monkeypatch):
+    """Transformers-free torch+safetensors regression for Bugs 2 & 3 (runs in hy4-ref venv)."""
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    safe = pytest.importorskip("safetensors.torch")
+    import safetensors
+
+    for name in tuple(os.environ):
+        if name.startswith("CRUCIBLE_"):
+            monkeypatch.delenv(name)
+
+    cfg = SimpleNamespace(
+        hidden_size=4, hc_count=2, vocab_size=16, num_hidden_layers=2,
+        ple_layer_ids=[2], split_ngram_parts=4, heads_per_ngram=2,
+        num_experts_per_tok=1, num_experts=2,
+    )
+    nn = torch.nn
+
+    class Gate(nn.Module):
+        def forward(self, x):
+            scores = x[:, :2]
+            ranking = scores + scores.new_tensor([2.0, 0.0])
+            self.ranking = ranking
+            return scores, ranking.max(dim=-1).values, ranking.argmax(dim=-1, keepdim=True)
+
+    class Decoder(nn.Module):
+        def __init__(self, c, index):
+            super().__init__()
+            self.layer_type = "linear_attention"
+            self.ple = None
+            if index == 1:
+                self.ple = nn.Module()
+                self.ple.ple_embedding = nn.Module()
+                self.ple.ple_embedding.ngram_embedding = nn.Embedding(16, 4)
+            self.mlp = nn.Module()
+            self.mlp.gate = Gate()
+            self.factor = nn.Parameter(torch.empty(1))
+
+        def forward(self, hidden_states, position_embeddings, ple_input_ids, cache, conv_mask, attention_mask):
+            x = hidden_states
+            if self.ple is not None:
+                x = x + self.ple.ple_embedding.ngram_embedding(ple_input_ids).repeat(1, 1, 2)
+            self.mlp.gate(x[0])
+            return x * self.factor
+
+    class Mixer(nn.Module):
+        def __init__(self, c, use_combine):
+            super().__init__()
+            self.weight = nn.Parameter(torch.empty(4))
+
+        def forward(self, x):
+            return x[..., :4] * self.weight
+
+    class Rotary(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+
+        def forward(self, x, positions):
+            return positions
+
+    prefix = "model.language_model."
+    ple = prefix + "layers.1.ple.ple_embedding.ngram_embedding."
+    table = (torch.arange(64).view(16, 4) / 31.0).bfloat16()
+    head = (torch.arange(64).view(16, 4) / 29.0).bfloat16()
+    embed_t = {prefix + "embed_tokens.weight": table.clone()}
+    ple0_t = {ple + "shard_0.weight": table[0:4].clone(), ple + "shard_1.weight": table[4:8].clone()}
+    ple1_t = {ple + "shard_2.weight": table[8:12].clone(), ple + "shard_3.weight": table[12:16].clone()}
+    main_t = {
+        prefix + "layers.0.factor": torch.tensor([0.9]).bfloat16(),
+        prefix + "layers.1.factor": torch.tensor([1.1]).bfloat16(),
+        prefix + "hyper_connection_mixer.weight": torch.tensor([1.0, 0.8, 0.6, 0.4]).bfloat16(),
+        "lm_head.weight": head,
+    }
+    snap = tmp_path / "stub_multi"
+    snap.mkdir()
+    safe.save_file(embed_t, snap / "embed.safetensors")
+    safe.save_file(ple0_t, snap / "ple_0.safetensors")
+    safe.save_file(ple1_t, snap / "ple_1.safetensors")
+    safe.save_file(main_t, snap / "model.safetensors")
+    wm = {}
+    wm.update(dict.fromkeys(embed_t, "embed.safetensors"))
+    wm.update(dict.fromkeys(ple0_t, "ple_0.safetensors"))
+    wm.update(dict.fromkeys(ple1_t, "ple_1.safetensors"))
+    wm.update(dict.fromkeys(main_t, "model.safetensors"))
+    (snap / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=wm)))
+
+    bindings = SimpleNamespace(
+        Qwen4MoeTextDecoderLayer=Decoder,
+        Qwen4MoeTextGatedResidual=Mixer,
+        Qwen4MoeTextRotaryEmbedding=Rotary,
+        create_compression_mask=lambda inputs_embeds, **kw: torch.arange(inputs_embeds.shape[1] + 1)[None],
+        create_recurrent_attention_mask=lambda **kw: None,
+    )
+    adapter = qwen4.Qwen4(
+        cfg, qwen4.Shards(snap), upstream=bindings, head_tile=8,
+        route_scores=lambda gate, args, output: gate.ranking,
+    )
+    cases = (
+        stream.Case("s0", tuple(i % 16 for i in range(72)), 64),
+        stream.Case("s1", tuple((15 - i) % 16 for i in range(72)), 64),
+    )
+
+    # Track safe_open calls and live open handles.
+    orig_open = safetensors.safe_open
+    opened: dict[str, int] = {}
+    closed: dict[str, int] = {}
+    active: dict[str, int] = {}
+
+    class Tracked:
+        def __init__(self, path, *args, **kwargs):
+            self._name = os.path.basename(os.fspath(path))
+            self._inner = orig_open(path, *args, **kwargs)
+            opened[self._name] = opened.get(self._name, 0) + 1
+
+        def __enter__(self):
+            res = self._inner.__enter__()
+            active[self._name] = active.get(self._name, 0) + 1
+            return res
+
+        def __exit__(self, *exc):
+            try:
+                return self._inner.__exit__(*exc)
+            finally:
+                active[self._name] -= 1
+                if active[self._name] == 0:
+                    del active[self._name]
+                closed[self._name] = closed.get(self._name, 0) + 1
+
+    monkeypatch.setattr(safetensors, "safe_open", Tracked)
+    baseline = adapter.capture(cases, arm="native", block_size=stream.MAX_QUERIES)
+    opened.clear()
+    closed.clear()
+
+    ckpt = tmp_path / "ckpt_rec"
+    out = adapter.capture(cases, arm="native", checkpoint_dir=ckpt)
+    state = json.loads((ckpt / "state.json").read_text())
+    assert state["identity"]["block_size"] == 1024
+    assert opened.get("embed.safetensors") == 1 and closed.get("embed.safetensors") == 1
+    assert opened.get("ple_0.safetensors") == 1 and closed.get("ple_0.safetensors") == 1
+    assert opened.get("ple_1.safetensors") == 1 and closed.get("ple_1.safetensors") == 1
+    assert active == {}
+    np.testing.assert_array_equal(out.logits.view(np.uint32), baseline.logits.view(np.uint32))
+    assert out.decisions == baseline.decisions
+
+    # Exception inside layer 1 closes every cached PLE handle.
+    opened.clear()
+    closed.clear()
+    with pytest.raises(RuntimeError, match="abort"):
+        with adapter.execution("native"), adapter.layer(1):
+            assert active == {"ple_0.safetensors": 1, "ple_1.safetensors": 1}
+            raise RuntimeError("abort")
+    assert closed.get("ple_0.safetensors") == 1 and closed.get("ple_1.safetensors") == 1
+    assert active == {}
