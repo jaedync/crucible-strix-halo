@@ -533,6 +533,20 @@ fn calibrated_host(env: &Environ, ready: &Value) -> Option<(Dict, f64, bool)> {
     Some((ready.as_dict()?.clone(), high, exact))
 }
 
+/// Spawns a backend worker thread, closing the engine link cleanly if thread creation fails.
+pub(super) fn spawn_worker_or_close<F>(closer: &Closer, spawn: F) -> SchedResult<JoinHandle<()>>
+where
+    F: FnOnce() -> std::io::Result<JoinHandle<()>>,
+{
+    match spawn() {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            let _ = closer.close();
+            Err(error.into())
+        }
+    }
+}
+
 /// server/batch_backend.py: BatchedEngineBackend
 pub struct BatchedEngineBackend {
     pro: Option<(Dict, f64, bool)>,
@@ -718,9 +732,11 @@ impl BatchedEngineBackend {
             engine_arguments: arguments,
             worker_done: worker_done.clone(),
         });
-        let handle = std::thread::Builder::new().name("batch-worker".into()).spawn(move || {
-            work(&shared, &state, &closer);
-            worker_done.set();
+        let handle = spawn_worker_or_close(&backend.closer, || {
+            std::thread::Builder::new().name("batch-worker".into()).spawn(move || {
+                work(&shared, &state, &closer);
+                worker_done.set();
+            })
         })?;
         *lock(&backend.closer.worker) = Some(handle);
         Ok(backend)
@@ -1401,5 +1417,80 @@ mod tests {
             check.validate(&mut config, &ready).unwrap();
             assert_eq!(config.cache_breakpoints_op, expect_cap);
         }
+    }
+
+    #[test]
+    fn worker_spawn_error_closes_link_and_reaps_subprocess() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpyLink {
+            shutdowns: AtomicUsize,
+            joins: AtomicUsize,
+        }
+
+        impl EngineLink for SpyLink {
+            fn send(&self, _line: &str) -> SchedResult<()> {
+                Ok(())
+            }
+            fn recv(&self, _timeout: f64) -> Option<Value> {
+                None
+            }
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn poll(&self) -> Option<i64> {
+                Some(0)
+            }
+            fn wait(&self, _timeout: f64) -> Option<i64> {
+                Some(0)
+            }
+            fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+                self.shutdowns.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn join_reader(&self, _timeout: f64) -> bool {
+                self.joins.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let shared = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(super::lines::CaptureSink::default()),
+        ));
+        let spy = Arc::new(SpyLink { shutdowns: AtomicUsize::new(0), joins: AtomicUsize::new(0) });
+        let closer = Closer::new(shared.clone(), spy.clone());
+        let err = spawn_worker_or_close(&closer, || Err(std::io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert!(err.is_err());
+        assert!(shared.closed.is_set());
+        assert_eq!(spy.shutdowns.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.joins.load(Ordering::SeqCst), 1);
+
+        // Also verify with a live SubprocessLink that worker spawn failure terminates and reaps the child.
+        let shared2 = Arc::new(Shared::new(
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+            Arc::new(super::lines::CaptureSink::default()),
+        ));
+        let process = SubprocessLink::spawn(
+            &["/bin/sh".into(), "-c".into(), r#"printf '{"event":"ready"}\n'; exec sleep 60"#.into()],
+            &os_environ(),
+            shared2.clone(),
+        )
+        .expect("spawn");
+        assert!(shared2.next_event(process.as_ref()).is_ok());
+        process.set_term_seconds(0.2);
+        let pid = process.pid().expect("pid") as libc::pid_t;
+        let closer2 = Closer::new(shared2.clone(), process.clone());
+        let err2 = spawn_worker_or_close(&closer2, || Err(std::io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert!(err2.is_err());
+        assert!(shared2.closed.is_set());
+        assert!(process.poll().is_some());
+        assert!(process.stdin_closed());
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid(WNOHANG) checks whether the child is already reaped.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     }
 }
