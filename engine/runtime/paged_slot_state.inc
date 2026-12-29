@@ -17,6 +17,8 @@ bool Engine::CopyPagedSlotState(int dst_slot, int src_slot) {
     if (found == dst.qc.end() || cache.raw_slots != kQsaRawSlots || found->second.raw_slots != kQsaRawSlots) return false;
     rings.emplace_back(found->second.ik_raw, cache.ik_raw);
   }
+  // Pre-allocate host history before any device write so host OOM leaves dst untouched.
+  std::vector<int> hist(src.hist);
   HIP_OK(hipMemcpyAsync(const_cast<uint8_t*>(dst.FixedSlabBase()), src.FixedSlabBase(), src.FixedSlabBytes(),
                         hipMemcpyDeviceToDevice, 0));
   for (const auto& [to, from] : rings)
@@ -24,7 +26,7 @@ bool Engine::CopyPagedSlotState(int dst_slot, int src_slot) {
   dst.gdn_lazy = src.gdn_lazy;
   dst.gdn_bf16 = src.gdn_bf16;
   dst.gdn_bf16_unknown = src.gdn_bf16_unknown;
-  dst.hist = src.hist;
+  dst.hist = std::move(hist);
   dst.retained = src.retained;
   return true;
 }
