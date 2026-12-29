@@ -100,6 +100,10 @@ impl Profile {
         xs.iter().map(|x| self.piece(x)).collect()
     }
 
+    fn needs_tail(&self) -> bool {
+        matches!(self.kind.as_str(), "tail" | "deferred")
+    }
+
     fn token(&self) -> Option<u32> {
         match (self.f.as_str(), self.kind.as_str()) {
             ("G", "id") => Some(154829),
@@ -293,6 +297,7 @@ impl State {
 struct Wire {
     out: Output,
     ids: Vec<String>,
+    xml_message: Option<String>,
 }
 impl Wire {
     fn accept(&mut self, reasoning: &str, text: &str, deltas: &[Value], at: &str) {
@@ -377,11 +382,14 @@ impl Parser {
                 assert_eq!(t.pending(), if phase == "reason" { &hold } else { "" }, "{at} pending thought");
                 let parts = &s.p.parts[..s.pos.n()];
                 let has = |x: &str| parts.iter().any(|k| k == x);
-                // The public transcript shows the gap. The private control also checks the cursor before lstrip.
                 if phase == "between" {
+                    // Only the cursor advances. Final validation still needs the original whitespace.
                     let text = p.calls_text.as_deref().unwrap();
                     let suffix = text.rsplit_once('>').unwrap().1;
-                    assert_eq!(suffix, format!("{}{hold}", " ".repeat(s.a.gap.n())), "{at} between calls");
+                    let blanks = parts.iter().filter(|x| *x == "blank").count();
+                    let padding = if has("between2") { String::new() } else { s.p.piece("blank").repeat(blanks) };
+                    assert_eq!(suffix, format!("{padding}{hold}"), "{at} between calls");
+                    assert_eq!(s.a.gap.n(), 0, "{at} unconsumed spaces");
                 }
                 let open = if s.p.f == "H" {
                     has("op") && !has("blockEnd") && phase != "closed"
@@ -428,7 +436,7 @@ fn check_tail(text: &str, reason: &str, phase: &str, hold: &str, at: &str) {
 impl Parser {
     fn tail(&mut self, w: &mut Wire, profile: &Profile, at: &str) {
         let Self::Xml(p, _) = self else { panic!("Unexpected decoder tail") };
-        let mut suffix = profile.piece("c2");
+        let mut suffix = if profile.kind == "deferred" { format!("f{}", hy4::CALL_END) } else { profile.piece("c2") };
         if profile.f == "H" {
             suffix.push_str(hy4::CALLS_END);
         }
@@ -447,6 +455,7 @@ impl Parser {
                 w.accept("", "", &deltas, at);
                 w.out.why = why;
                 w.out.bad = p.invalid.iter().cloned().collect();
+                w.xml_message = Some(pyjson::dumps_compact(&message).unwrap());
                 let content = message.get("content").unwrap();
                 if p.fallback {
                     assert_eq!(content.as_str(), Some(t.answer.as_str()), "{at} fallback text");
@@ -484,26 +493,13 @@ impl Parser {
         match self {
             Self::Xml(p, t) => {
                 assert_eq!(t.flush(), (String::new(), String::new()), "{at} thought tail");
-                let (message, deltas, why) = p.finish(reason).unwrap();
+                let (message, deltas, why) = p.finish("length").unwrap();
                 assert_eq!(why, w.out.why, "{at} repeated reason");
-                assert_eq!(deltas.len(), s.extra.n(), "{at} repeated calls");
-                if deltas.is_empty() {
-                    if !p.fallback {
-                        w.reconcile(items(&message), at);
-                    }
-                } else if s.p.kind == "tail" {
+                assert_eq!(s.extra.n(), 0, "{at} model repeated calls");
+                assert!(deltas.is_empty(), "{at} repeated calls");
+                assert_eq!(Some(pyjson::dumps_compact(&message).unwrap()), w.xml_message, "{at} repeated message");
+                if !p.fallback {
                     w.reconcile(items(&message), at);
-                    let [one] = items(&deltas[0]) else { panic!("{at} tail cardinality") };
-                    assert!(matches!(one.get("index"), Some(Value::Int(0))), "{at} tail index");
-                    assert!(one.get("id").is_none(), "{at} repeated name");
-                    let suffix = if s.p.f == "Q" { "{}" } else { "}" };
-                    assert_eq!(field(one.get("function").unwrap(), "arguments"), suffix, "{at} repeated tail");
-                } else {
-                    let mut repeated = Wire::default();
-                    repeated.accept("", "", &deltas, at);
-                    repeated.reconcile(items(&message), at);
-                    assert_eq!(repeated.out.args, w.out.args, "{at} repeated arguments");
-                    assert_ne!(repeated.ids, w.ids, "{at} deferred call got a new ID");
                 }
             }
             Self::Glm(p) => {
@@ -545,7 +541,39 @@ impl Parser {
         assert_eq!(probe.ids, w.ids, "{at} late call");
         assert_eq!(probe.out.args.concat(), if s.late_arg { "!" } else { "" }, "{at} late argument");
         assert_eq!(probe.out.eos, w.out.eos, "{at} late stop");
+        if let Self::Xml(p, t) = self {
+            assert_eq!(t.reasoning, w.out.thought, "{at} late reasoning buffer");
+            let raw = s.p.expand(&s.p.parts);
+            let answer = match s.p.kind.as_str() {
+                "mix" => raw.split_once(&t.end).unwrap().1,
+                "thought" => "",
+                _ => &raw,
+            };
+            assert_eq!(t.answer, answer, "{at} late answer buffer");
+            check_closed_xml(p, w, s, at);
+        }
     }
+}
+
+// A closed splitter can mask a live parser. Probe each public entry point separately.
+fn check_closed_xml(p: &mut ToolOutput, w: &Wire, s: &State, at: &str) {
+    let state =
+        |p: &ToolOutput| (p.content.clone(), p.calls_text.clone(), p.pending.clone(), p.invalid.clone(), p.fallback);
+    let before = state(p);
+    assert!(p.feed("!").unwrap().is_empty(), "{at} late direct feed");
+    p.feed_tail("!").unwrap();
+    assert!(p.take_deltas().is_empty(), "{at} late direct deltas");
+    assert_eq!(state(p), before, "{at} late parser state");
+    let stream = p.stream.as_mut().unwrap();
+    assert_eq!(stream.stopped, w.out.stopped, "{at} late tail changed cursor status");
+    if s.a.phase == "string" {
+        let extended = format!("{}!", p.calls_text.as_ref().unwrap());
+        assert!(stream.advance(&extended).unwrap().is_empty(), "{at} late argument cursor");
+    }
+    let (message, tail, reason) = p.finish("length").unwrap();
+    assert!(tail.is_empty(), "{at} late finish");
+    assert_eq!(Some(pyjson::dumps_compact(&message).unwrap()), w.xml_message, "{at} late message");
+    assert_eq!(reason, w.out.why, "{at} late reason");
 }
 
 fn replay(index: usize, steps: &[Step]) -> Profile {
@@ -575,13 +603,13 @@ fn replay(index: usize, steps: &[Step]) -> Profile {
                 "feed"
             }
             ("feed", "feedTail") => {
-                assert_eq!(p.kind, "tail");
+                assert!(p.needs_tail());
                 assert_eq!(pos, p.parts.len());
                 parser.tail(&mut w, &p, &at);
                 "tail"
             }
             ("feed" | "tail", "eof") => {
-                assert_eq!(pc == "tail", p.kind == "tail");
+                assert_eq!(pc == "tail", p.needs_tail());
                 assert_eq!(pos, p.parts.len());
                 parser.finish(&mut w, reason, &at);
                 "probe"
@@ -618,7 +646,7 @@ fn concrete<'a>(p: &Profile, pieces: impl Iterator<Item = &'a str>, at: &str) ->
     for piece in pieces {
         parser.feed(&mut w, None, piece, at);
     }
-    if p.kind == "tail" {
+    if p.needs_tail() {
         parser.tail(&mut w, p, at);
     }
     parser.finish(&mut w, if p.kind == "length" { "length" } else { "stop" }, at);
@@ -649,28 +677,21 @@ fn all_cuts(index: usize, p: &Profile) -> usize {
         assert_eq!(complete.tool_calls.len(), 1);
         assert_eq!(live.finish("stop").content, "");
     }
-    let gap = matches!(p.kind.as_str(), "gap" | "gapCut");
-    if gap {
-        // hy4_stream.rs:89-99: f plus 24 spaces exceeds 1 + LONGEST.
-        assert!(!whole.stopped && by_char.stopped);
+    assert_eq!(by_char, whole, "{at}");
+    if matches!(p.kind.as_str(), "gap" | "gapCut") {
+        assert!(!whole.stopped, "{at} padded name");
         if p.kind == "gapCut" {
-            assert_eq!((whole.why.as_str(), by_char.why.as_str()), ("length", "stop"));
+            assert_eq!(whole.why, "length");
             assert_eq!(whole.args, [r#"{"x":"雪"#]);
-            assert!(by_char.args.is_empty());
         } else {
-            assert_eq!(whole.args, by_char.args);
-            assert_eq!((whole.why.as_str(), by_char.why.as_str()), ("tool_calls", "tool_calls"));
+            assert_eq!(whole.why, "tool_calls");
+            assert_eq!(whole.args, [r#"{"x":"雪"}"#]);
         }
-    } else {
-        assert_eq!(by_char, whole, "{at}");
     }
-    let name_start = hy4::CALLS.len() + hy4::CALL.len();
-    let divergent = name_start + 1 + 24..name_start + 1 + GAP.len() + hy4::ARG_KEY.len();
     let mut cuts = 0;
     for (i, _) in raw.char_indices().skip(1) {
         let result = concrete(p, [&raw[..i], &raw[i..]].into_iter(), &at);
-        let expected = if gap && divergent.contains(&i) { &by_char } else { &whole };
-        assert_eq!(&result, expected, "{at}, byte {i}");
+        assert_eq!(result, whole, "{at}, byte {i}");
         cuts += 1;
     }
     cuts
@@ -711,7 +732,7 @@ fn replay_chat_tool_stream() {
         BTreeSet::from(["init", "open", "feed", "feedTail", "eof", "again", "after", "idle"].map(str::to_owned))
     );
     assert_eq!(named, serde_json::from_value(traces["witnesses"].clone()).unwrap());
-    assert_eq!(profiles.len(), 68);
+    assert_eq!(profiles.len(), 69);
     let cuts: usize = profiles.values().map(|(index, p)| all_cuts(*index, p)).sum();
     println!(
         "{walks} walks and {} witnesses, {states} states, {} profiles and {cuts} single cuts",

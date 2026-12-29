@@ -1,7 +1,7 @@
 {
   "spec": "responseStream.qnt",
   "quint": "0.33.1",
-  "syncCommit": "986eb9d1169e7678dc3c3526ae8622f01deb7b13",
+  "syncCommit": "b1abe01961f1f36f135912f39fd9aaa515bd56d3",
   "covers": [
     {
       "path": "rust/crucible-server/src/response.rs",
@@ -17,7 +17,7 @@
     },
     {
       "path": "rust/crucible-chat/src/thinking.rs",
-      "what": "22-122,135-174,185-201: ID and text boundaries, holdback, flush, ThinkCap and close_ids"
+      "what": "23-127,140-179,190-206: ID and text boundaries, holdback, flush, ThinkCap and close_ids"
     },
     {
       "path": "rust/crucible-server/src/thinking_loop.rs",
@@ -57,7 +57,7 @@
     },
     {
       "path": "rust/crucible-chat/src/tools/output.rs",
-      "what": "806-845: valid calls, message and tool_calls reason"
+      "what": "812-868: valid calls, message and tool_calls reason"
     },
     {
       "path": "rust/crucible-chat/src/tools/lenient.rs",
@@ -99,7 +99,7 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "One or two successful chat choices at 986eb9d.",
+      "why": "One or two successful chat choices at b1abe01.",
       "expect": "pass"
     },
     {
@@ -169,7 +169,7 @@
     },
     {
       "name": "mutant-release-tag",
-      "mirrors": "thinking.rs:70 skips the prefix hold",
+      "mirrors": "thinking.rs:75 skips the prefix hold",
       "replace": [
         {
           "from": "val keep = c == \"pre\"",
@@ -182,7 +182,7 @@
     },
     {
       "name": "mutant-lose-tag",
-      "mirrors": "thinking.rs:85-86 discards the unmatched prefix",
+      "mirrors": "thinking.rs:90-91 discards the unmatched prefix",
       "replace": [
         {
           "from": "t.reasoning.concat(t.pending), pending: []",

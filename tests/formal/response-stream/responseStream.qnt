@@ -1,4 +1,4 @@
-// At 986eb9d. Server paths start at rust/crucible-server/src. Chat paths start at rust/crucible-chat/src.
+// At b1abe01. Server paths start at rust/crucible-server/src. Chat paths start at rust/crucible-chat/src.
 module responseStream {
   pure val PROFILES = Set("kmp", "tag", "pair", "ignore", "budget", "room", "tight", "cycle", "collision", "full", "narrow", "drift", "dual")
   pure val PAIRS = Set("pair", "ignore", "budget", "dual")
@@ -17,7 +17,7 @@ module responseStream {
     else if (p == "collision" or p == "dual") WINDOW + 3
     else if (Set("budget", "kmp", "tag").contains(p)) MAX_SHORT else 3
   pure def armed(p: str): bool = LOOPS.contains(p) or Set("budget", "tight", "room").contains(p)
-  // service.rs:666-676,753-764; chat/thinking.rs:144-173. Room is auto for room and budget, zero otherwise.
+  // service.rs:666-676,753-764; chat/thinking.rs:149-178. Room is auto for room and budget, zero otherwise.
   pure def cap(p: str): int = if (p == "room") limit(p) - 2
     else if (p == "collision") WINDOW else if (p == "dual") WINDOW + 1
     else if (p == "budget" or p == "tight") 2 else 0
@@ -79,7 +79,7 @@ module responseStream {
   pure def feed(f: Filter, text: List[str]): Filter = text.foldl(f, (a, c) => advance(a, c))
   pure def flush(f: Filter): Filter = { ...empty, shown: f.shown.concat(f.held), matched: f.matched }
 
-  // chat/thinking.rs:43-87,111-122. In ID mode only end emits END here; literal is ordinary prose.
+  // chat/thinking.rs:45-92,116-127. In ID mode only end emits END here; literal is ordinary prose.
   pure def splitChar(t: Split, c: str): Split =
     if (not(t.inside)) { ...t, answer: t.answer.append(c) }
     else if (t.pending == ["pre"] and c == "post") { ...t, inside: false, pending: [] }
@@ -98,7 +98,7 @@ module responseStream {
       reasoningTokens: q.reasoningTokens + (if (q.split.inside) weight(k) else 0),
       by: if (closed) "natural" else q.by, at: if (closed) n else q.at, guard: q.guard and t.inside }
   }
-  // handler.rs:1121-1166,1385-1462; cli/native_tokenizer.rs:1252-1260; chat/thinking.rs:185-201.
+  // handler.rs:1121-1166,1385-1462; cli/native_tokenizer.rs:1252-1260; chat/thinking.rs:190-206.
   // The two synthetic cue IDs precede the forced end only when the whole close fits in half the room.
   pure def force(q: Row, why: str, max: int): Row = {
     val room = q.tokens < max
@@ -121,7 +121,7 @@ module responseStream {
     if (q.split.inside and budget) force(r, if (p == "room") "answer_room" else "max_thinking_tokens", limit(p))
     else if (fire) force(r, "loop_guard", limit(p)) else r
   }
-  // response.rs:784-787,877-908,933-950,1055-1082,1112-1135; chat/tools/output.rs:806-845; chat/tools/lenient.rs:854-869.
+  // response.rs:784-787,877-908,933-950,1055-1082,1112-1135; chat/tools/output.rs:812-868; chat/tools/lenient.rs:854-869.
   // A valid call has no visible prose. Its marker in the pre-parser text has no stop prefix.
   pure def finish(q: Row): Row = {
     val t = q.split

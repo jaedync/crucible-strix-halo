@@ -1,7 +1,7 @@
 {
   "spec": "toolLoopRetry.qnt",
   "quint": "0.33.1",
-  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
+  "syncCommit": "b1abe01961f1f36f135912f39fd9aaa515bd56d3",
   "invariants": [
     "leaseBalance",
     "noLeak",
@@ -166,7 +166,7 @@
     },
     {
       "name": "mutant-ignore-buffer",
-      "mirrors": "chat/tools/stream.rs:127 ignores the buffer list",
+      "mirrors": "chat/tools/stream.rs:128 ignores the buffer list",
       "replace": [
         {
           "from": "val live = s.mode == \"eager\"",
@@ -179,7 +179,7 @@
     },
     {
       "name": "mutant-no-close-delta",
-      "mirrors": "chat/tools/stream.rs:140 loses the complete call",
+      "mirrors": "chat/tools/stream.rs:141 loses the complete call",
       "replace": [
         {
           "from": "Set(\"buffered\", \"eager\").contains(s.mode)",

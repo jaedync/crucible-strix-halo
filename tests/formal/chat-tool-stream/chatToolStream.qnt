@@ -1,6 +1,10 @@
 // Paths start at rust/crucible-chat/src. One transition is one public API call.
 module chatToolStream {
-  pure val FIXED = false
+  pure val FIXED = true
+  pure val BOUND_NAME = FIXED
+  pure val CONSUME_SPACES = FIXED
+  pure val DRAIN_PREFIX = FIXED
+  pure val CLOSE_XML = FIXED
   pure val XML = Set("Q", "H")
   pure val NATIVE = Set("G", "M")
   pure val FAMILIES = XML.union(NATIVE)
@@ -49,6 +53,7 @@ module chatToolStream {
     .union(eosCases("M", false)).union(eosCases("M", true))
     .union(Set(
       sample("Q", "chars", ["<", "t", "o", "o", "l", "_", "c", "a", "l", "l", ">", "empty"]),
+      sample("H", "deferred", ["p", "op", "next"]),
       sample("H", "gap", ["p", "op", "padded", "key", "x", "V", "v1", "v2", "c1", "c2", "blockEnd"]),
       sample("H", "gapCut", ["p", "op", "padded", "key", "x", "V"]),
       sample("G", "mix", ["A", "think1", "think2", "R", "r1", "r2", "p", "op", "empty", "Z", "p", "op", "empty"]),
@@ -89,7 +94,7 @@ module chatToolStream {
   pure def emit(a: Parser, x: str): Parser =
     if (a.phase == "reason") { ...a, thought: a.thought.append(x) }
     else { ...a, phase: "text", text: a.text.append(x) }
-  // tools/stream.rs:499-532,648-661; tools/hy4_stream.rs:277-293;
+  // tools/stream.rs:505-538,654-667; tools/hy4_stream.rs:283-299;
   // glm5next.rs:1433-1458; muse_glimmer.rs:1070-1090.
   pure def publish(a: Parser, arg: str): Parser = { ...a, calls: a.calls.append(arg),
     indices: a.indices.append(a.calls.length()), partial: [], value: "" }
@@ -143,19 +148,18 @@ module chatToolStream {
     else b.calls.foldl(out, (z, arg) => publish(z, arg))
   }
 
-  // tools/stream.rs:202-257,287-340,360-447,469-532; tools/hy4_stream.rs:
-  // 46-76,89-186,191-246,250-293. Split names and values stay provisional.
+  // tools/stream.rs:209-263,293-346,366-453,475-538; tools/hy4_stream.rs:
+  // 46-76,89-192,197-252,256-299. Split names and values stay provisional.
   // The structural reader still runs when the delta stream stops (tools/
-  // frame.rs:329-368,397-405; tools/hy4_frame.rs:58-123; tools/output.rs:812-829).
+  // frame.rs:329-368,397-405; tools/hy4_frame.rs:58-123; tools/output.rs:833-852).
   pure def piece(a: Parser, x: str): Parser =
     if (a.stopped) a else { ...a, partial: a.partial.append(x) }
   pure def xmlStep(a: Parser, x: str): Parser = {
     if (a.phase == "malformed") a
     else if (x == "blockEnd") { ...a, phase: "closed" }
-    // tools/stream.rs:202-217; tools/hy4_stream.rs:58-76. A whitespace-only
-    // suffix leaves pos at the last call. gap counts bytes subject to rescan,
-    // not the full calls_text retained independently for final validation.
-    else if (x == "blank") { ...a, gap: if (FIXED) 0 else a.gap + SPACE_RUN }
+    // tools/stream.rs:209-223; tools/hy4_stream.rs:56-76. gap counts unconsumed
+    // spaces. The final parser still reads every byte of calls_text.
+    else if (x == "blank") { ...a, gap: if (CONSUME_SPACES) 0 else a.gap + SPACE_RUN }
     else if (x == "next" or x == "between2") { ...a, phase: "function", gap: 0 }
     else if (x == "padded") { ...a, phase: "padded" }
     else if (x == "fn" or x == "key") piece({ ...a, phase: "params" }, "name")
@@ -223,8 +227,8 @@ module chatToolStream {
     else xmlStep(a, x)
   }
 
-  // tools/mod.rs:99-113, tools/output.rs:536-550,686-723, tools/hy4.rs:204-243,
-  // thinking.rs:43-76,111-122; glm5next.rs:1337-1379; muse_glimmer.rs:886-967,999-1010.
+  // tools/mod.rs:99-113, tools/output.rs:539-555,689-726, tools/hy4.rs:204-207,
+  // thinking.rs:45-78,116-127; glm5next.rs:1337-1379; muse_glimmer.rs:886-967,999-1010.
   pure val TAG = ["<", "t", "o", "o", "l", "_", "c", "a", "l", "l", ">"]
   pure val HEADS = Set("lt", "p", "v1", "c1", "r1", "a1", "think1", "obs1", "start1", "h1", "between1")
   pure val TAILS = Set("op", "r2", "c2", "v2", "a2", "think2", "start2", "h2", "obs2", "between2")
@@ -248,17 +252,17 @@ module chatToolStream {
       else if (TAILS.contains(x)) emit(released, x) else scan(released, x, p)
     }
   }
-  // tools/hy4_stream.rs:89-99. At the end of a feed without a complete
-  // argument tag, lstrip still counts all spaces AFTER the name. The fix
-  // counts the name separately from the gap and a proper tag prefix.
+  // tools/hy4_stream.rs:89-115; tools/hy4.rs:115-121. The live parser and the
+  // final parser trim the same name. A partial tag is separate from the name.
   pure def pump(a: Parser, xs: List[str], p: Input): Parser = {
     val b = xs.foldl(a, (z, x) => atom(z, x, p))
-    val width = 1 + (if (FIXED) 0 else GAP)
-    if (b.phase == "padded" and width > 1 + LONGEST) { ...b, stopped: true }
+    val width = if (BOUND_NAME) 1 else 1 + GAP
+    val limit = if (BOUND_NAME) 1 else 1 + LONGEST
+    if (b.phase == "padded" and width > limit) { ...b, stopped: true }
     else b
   }
 
-  // tools/output.rs:808-829,851-887,996-1036, tools/hy4.rs:161-190,256-262.
+  // tools/output.rs:814-852,874-910,1019-1059, tools/hy4.rs:161-190,220-226.
   // On malformed input the message is the original text, not another text
   // delta. The test compares both the fallback message and streamed prefix.
   pure def xmlFinish(a: Parser, p: Input): Parser = {
@@ -266,7 +270,7 @@ module chatToolStream {
     val prefix = p.f == "Q" and a.hold == ["p"]
     val err = if (prefix or cut) "incomplete_call" else if (a.phase == "malformed") a.value else ""
     val started = a.calls != [] or a.partial != []
-    val held = if (prefix and not(FIXED)) a.hold else []
+    val held = if (prefix and not(DRAIN_PREFIX)) a.hold else []
     if (err != "") { ...reject(a, err), why: if (started) "length" else "stop", hold: held }
     else {
       val b = if (a.hold == []) a else emit({ ...a, hold: [] }, a.hold[0])
@@ -274,7 +278,7 @@ module chatToolStream {
       { ...final, why: if (final.calls == []) "stop" else "tool_calls" }
     }
   }
-  // thinking.rs:81-87; glm5next.rs:1261-1300; muse_glimmer.rs:776-842.
+  // thinking.rs:85-92; glm5next.rs:1261-1300; muse_glimmer.rs:776-842.
   pure def finish(a: Parser, p: Input): Parser = {
     val truncated = p.kind == "length"
     if (XML.contains(p.f)) xmlFinish(a, p)
@@ -290,56 +294,60 @@ module chatToolStream {
 
   // Ghost: pc, pos and stable describe the driver and prefix relation.
   // extra and late are deltas, never the cached final assistant message.
-  type State = { pc: str, p: Input, pos: int, a: Parser, stable: bool, rescanned: bool, splitJson: bool,
+  type State = { pc: str, p: Input, pos: int, a: Parser, stable: bool, splitGap: bool, wholeGap: bool, splitJson: bool,
     extra: int, late: List[str], lateReason: bool, lateArg: bool }
   var s: State
-  pure def initial(p: Input): State = { pc: "feed", p: p, pos: 0, a: fresh(p), stable: true, rescanned: false, splitJson: false,
+  pure def initial(p: Input): State = { pc: "feed", p: p, pos: 0, a: fresh(p), stable: true,
+    splitGap: false, wholeGap: false, splitJson: false,
     extra: 0, late: [], lateReason: false, lateArg: false }
-  // tools/output.rs:500-525; glm5next.rs:1213-1232; muse_glimmer.rs:687-717.
+  // tools/output.rs:502-528; glm5next.rs:1213-1232; muse_glimmer.rs:687-717.
   action init = s' = { ...initial(sample("", "", [])), pc: "new" }
   action open(profile: Input): bool = s' = initial(profile)
-  // tools/output.rs:686-723; tools/hy4.rs:220-243; thinking.rs:43-76;
+  // tools/output.rs:689-726; thinking.rs:45-78;
   // glm5next.rs:1242-1258; muse_glimmer.rs:738-758. Every nonempty slice.
   pure def update(t: State, b: Parser): State = {
     val n = t.a.calls.length()
     { ...t, a: b, splitJson: t.splitJson or b.phase == "quoted",
-      rescanned: t.rescanned or (b.gap == 24 and b.hold == []),
       stable: t.stable and b.calls.length() >= n and b.calls.slice(0, n) == t.a.calls }
   }
   action feed(limit: int): bool = {
     val b = pump(s.a, s.p.parts.slice(s.pos, limit), s.p)
-    s' = { ...update(s, b), pos: limit }
+    // Witnesses select feed boundaries independently of the outcome under test.
+    val spaces = limit >= 2 and s.p.parts[limit-1] == "blank" and s.p.parts[limit-2] == "blank"
+    s' = { ...update(s, b), pos: limit, splitGap: s.splitGap or b.phase == "padded" or spaces,
+      wholeGap: s.p.kind == "gap" and s.pos == 0 and limit == s.p.parts.length() }
   }
-  // tools/output.rs:788-793,851-887; crucible-server/src/response.rs:934-936.
+  // tools/output.rs:791-800,874-910; crucible-server/src/response.rs:934-936.
   // The decoder tail completes the syntax but cannot emit more live deltas.
+  pure def needsTail(kind: str): bool = Set("tail", "deferred").contains(kind)
   pure def withTail(b: Parser, p: Input): Parser =
     { ...b, phase: if (p.f == "H") "closed" else "between", hold: [], stopped: true,
-      value: if (p.f == "H") "string" else "empty" }
+      value: if (p.f == "H" and p.kind == "tail") "string" else "empty" }
   action feedTail = all {
-    s.pc == "feed", s.p.kind == "tail", s.pos == s.p.parts.length(),
+    s.pc == "feed", needsTail(s.p.kind), s.pos == s.p.parts.length(),
     s' = { ...s, pc: "tail", a: withTail(s.a, s.p) },
   }
-  // tools/output.rs:808-829; glm5next.rs:1261-1300; muse_glimmer.rs:776-842.
+  // tools/output.rs:814-852; glm5next.rs:1261-1300; muse_glimmer.rs:776-842.
   action eof = all {
-    s.pc == (if (s.p.kind == "tail") "tail" else "feed"), s.pos == s.p.parts.length(),
+    s.pc == (if (needsTail(s.p.kind)) "tail" else "feed"), s.pos == s.p.parts.length(),
     s' = { ...update(s, finish(s.a, s.p)), pc: "probe" },
   }
-  // tools/output.rs:851-887. A deferred call is absent from sent_calls even
-  // after the first finish. Native parsers cache the result and empty tails
+  // tools/output.rs:814-827. The first result includes the final IDs. Repeat
+  // calls return that result with empty deltas, as in the native parsers
   // (glm5next.rs:1262-1265, muse_glimmer.rs:778-784).
   action again = all {
     s.pc == "probe",
     val deferred = if (s.a.stopped or s.p.kind == "eof") s.a.calls.length() else 0
-    val cached = FIXED or NATIVE.contains(s.p.f)
+    val cached = CLOSE_XML or NATIVE.contains(s.p.f)
     s' = { ...s, pc: "late", extra: if (cached) 0 else deferred },
   }
-  // tools/output.rs:686-722, tools/hy4.rs:220-243; glm5next.rs:1244-1246;
-  // muse_glimmer.rs:740-742; thinking.rs:43-76,81-87; tools/hy4_stream.rs:230-248.
-  // A late feed can extend an unclosed thought or a streamed argument.
+  // tools/output.rs:689-692,791-800,814-827; glm5next.rs:1244-1246;
+  // muse_glimmer.rs:740-742; thinking.rs:45-78,85-92; tools/stream.rs:145-168.
+  // Probe both layers, including an open thought and a streamed argument.
   // This is a direct API probe, not a second generation.
   action after = all {
     s.pc == "late",
-    val live = XML.contains(s.p.f) and not(FIXED)
+    val live = XML.contains(s.p.f) and not(CLOSE_XML)
     val prose = Set("plain", "prefix").contains(s.p.kind)
     val nativeClosed = s.a.phase == "halt"
     val delta = if (live and prose) s.a.hold.append("Z")
@@ -347,7 +355,7 @@ module chatToolStream {
     s' = { ...s, pc: "done", late: delta, lateReason: live and s.a.phase == "reason",
       lateArg: live and s.a.phase == "string" and not(s.a.stopped) },
   }
-  // Dispatch only at public method boundaries (tools/stream.rs:144-199,
+  // Dispatch only at public method boundaries (tools/stream.rs:145-206,
   // glm5next.rs:1238-1265, muse_glimmer.rs:729-784). No concurrent writer.
   action work = any {
     all { s.pc == "new", nondet profile = CASES.oneOf() open(profile) },
@@ -370,7 +378,7 @@ module chatToolStream {
   // Separate specifications below pin the results even for shared mistakes.
   val chunkInvariance = {
     val whole = pump(fresh(s.p), s.p.parts.slice(0, s.pos), s.p)
-    val last = if (k == "tail" and s.pc != "feed") withTail(whole, s.p) else whole
+    val last = if (needsTail(k) and s.pc != "feed") withTail(whole, s.p) else whole
     a == (if (done) finish(last, s.p) else last)
   }
   val noTagLeakage = a.text.concat(a.thought).indices().forall(i => {
@@ -426,6 +434,7 @@ module chatToolStream {
     a.thought == ["R"], a.text == (if (XML.contains(f)) ["A"] else ["A", "Z"]),
   }
   val valueFraming = and {
+    k == "deferred" implies a.calls == (if (done) ["empty"] else []),
     k == "tail" implies a.calls == (if (not(done)) [] else if (f == "H") ["string"] else ["empty"]),
     k == "defer" implies (a.calls == (if (done) ["left"] else []) and a.bad == []),
     Set("json", "reverse").contains(k) and s.pos == s.p.parts.length() implies (a.calls == ["object"] and a.bad == []),
@@ -450,16 +459,17 @@ module chatToolStream {
   val finishDrainsAndSilences = done implies (s.late == [] and not(s.lateReason) and not(s.lateArg) and a.why != "" and a.body == [])
 
   // Witnesses end after the late feed, so the replay tests silence too.
-  val witnessQSpaces = not(f == "Q" and s.pc == "done" and s.rescanned)
-  val witnessHSpaces = not(f == "H" and s.pc == "done" and s.rescanned)
+  val witnessQSpaces = not(f == "Q" and k == "spaces" and s.pc == "done" and s.splitGap)
+  val witnessHSpaces = not(f == "H" and k == "spaces" and s.pc == "done" and s.splitGap)
   val witnessQMix = not(s.pc == "done" and f == "Q" and k == "mix")
   val witnessHMix = not(s.pc == "done" and f == "H" and k == "mix")
   val witnessGMix = not(s.pc == "done" and f == "G" and k == "mix")
   val witnessMMix = not(s.pc == "done" and f == "M" and k == "mix")
   val witnessQChars = not(s.pc == "done" and f == "Q" and k == "chars")
-  val witnessHGap = not(s.pc == "done" and f == "H" and k == "gap" and a.stopped)
-  val witnessHGapCut = not(s.pc == "done" and f == "H" and k == "gapCut" and a.stopped)
-  val witnessHGapWhole = not(s.pc == "done" and f == "H" and k == "gap" and not(a.stopped))
+  val witnessHGap = not(s.pc == "done" and f == "H" and k == "gap" and s.splitGap)
+  val witnessHGapCut = not(s.pc == "done" and f == "H" and k == "gapCut" and s.splitGap)
+  val witnessHGapWhole = not(s.pc == "done" and f == "H" and k == "gap" and s.wholeGap)
+  val witnessHDeferred = not(s.pc == "done" and f == "H" and k == "deferred")
   val witnessQTail = not(s.pc == "done" and f == "Q" and k == "tail")
   val witnessHTail = not(s.pc == "done" and f == "H" and k == "tail")
   val witnessQPrefix = not(s.pc == "done" and f == "Q" and k == "prefix")
@@ -484,8 +494,8 @@ module chatToolStream {
   val witnessMSibling = not(s.pc == "done" and f == "M" and k == "sibling")
   val witnessMCross = not(s.pc == "done" and f == "M" and k == "cross")
   val witnessMOuter = not(s.pc == "done" and k == "outer")
-  val witnessLateThought = not(s.pc == "done" and s.lateReason)
-  val witnessLateArgument = not(s.pc == "done" and s.lateArg)
+  val witnessLateThought = not(s.pc == "done" and k == "thought" and a.phase == "reason")
+  val witnessLateArgument = not(s.pc == "done" and k == "gapCut" and a.phase == "string" and not(s.splitGap))
   val witnessMBuried = not(s.pc == "done" and f == "M" and k == "buried")
   val witnessMGarbage = not(s.pc == "done" and f == "M" and k == "garbage")
   val witnessMAttr = not(s.pc == "done" and f == "M" and k == "attr")

@@ -26,8 +26,8 @@ pub enum Flavor {
     Checkpoint,
     /// Qwen4: "<tool_call>" only, CRLF normalization and schema-aware typing (Qwen4ToolOutput).
     Qwen4,
-    /// Hy4-flash: the "<tool_calls:opensource>" tag form (hy4_format.Hy4ToolOutput, tools/hy4.rs). Its feed,
-    /// open_call and parse_calls and its stream states are its own; the other methods are shared.
+    /// Hy4-flash: the "<tool_calls:opensource>" tag form (hy4_format.Hy4ToolOutput, tools/hy4.rs). Its
+    /// open_call, parse_calls and stream states are specific to this flavor.
     Hy4,
     /// GLM-5.3-Flash: `<tool_call>{name}<arg_key>{k}</arg_key><arg_value>{v}</arg_value></tool_call>`.
     Glm5Next,
@@ -484,6 +484,8 @@ pub struct ToolOutput {
     /// A stop string cut the output: a call without its end tags is not complete.
     pub stopped: bool,
     lenient: lenient::Lenient,
+    /// Cache the result, not the deltas. A second parse could allocate new call IDs.
+    finished: Option<Box<ToolResult<(Value, String)>>>,
 }
 
 /// RECHECK: prose that starts with "<invoke" is checked again while it is at most this long, then each time it
@@ -521,6 +523,7 @@ impl ToolOutput {
             free_calls: 0,
             stopped: false,
             lenient: lenient::Lenient::default(),
+            finished: None,
         })
     }
 
@@ -684,11 +687,11 @@ impl ToolOutput {
 
     /// One piece of model text: the content delta that is ready to send.
     pub fn feed(&mut self, text: &str) -> ToolResult<String> {
+        if self.finished.is_some() {
+            return Ok(String::new());
+        }
         if self.is_lenient() {
             return self.lenient_feed(text);
-        }
-        if self.flavor == Flavor::Hy4 {
-            return self.hy4_feed(text);
         }
         if self.flavor == Flavor::DeepseekV41 {
             return self.deepseekv41_feed(text);
@@ -786,6 +789,9 @@ impl ToolOutput {
     /// The stop filter can release the end of a call just before final validation. No live delta can go out
     /// then. Let the final parse finish any open call, so a failed parse still returns its unsent text.
     pub fn feed_tail(&mut self, tail: &str) -> ToolResult<()> {
+        if self.finished.is_some() {
+            return Ok(());
+        }
         if let Some(stream) = &mut self.stream {
             stream.stopped = true;
         }
@@ -806,6 +812,21 @@ impl ToolOutput {
     /// The message, its tool-call deltas and the finish reason. Output that does not parse as valid calls under the
     /// request's tool policy is the answer text. Err: an error that the original does not catch.
     pub fn finish(&mut self, reason: &str) -> ToolResult<(Value, Vec<Value>, String)> {
+        if let Some(done) = self.finished.as_deref() {
+            return done.clone().map(|(message, why)| (message, Vec::new(), why));
+        }
+        let result = self.finish_once(reason);
+        if let Some(stream) = &mut self.stream {
+            stream.close();
+        }
+        self.finished = Some(Box::new(match &result {
+            Ok((message, _, why)) => Ok((message.clone(), why.clone())),
+            Err(error) => Err(error.clone()),
+        }));
+        result
+    }
+
+    fn finish_once(&mut self, reason: &str) -> ToolResult<(Value, Vec<Value>, String)> {
         if self.is_lenient() {
             return self.lenient_finish(reason);
         }
@@ -816,6 +837,8 @@ impl ToolOutput {
             Err(ToolError::Malformed { code, .. }) => {
                 self.fallback = true;
                 self.invalid = Some(code.to_string());
+                // The fallback text already contains any incomplete opener.
+                self.pending.clear();
                 // Deltas of a call already went out: the reason is "length", so clients do not run a cut call.
                 let started = self.streamed_calls_started();
                 let mut message = Dict::new();

@@ -1,7 +1,7 @@
 // Model of the Qwen4 paged KV pool: page tables, reference counts, prefix sharing, eviction, segments, recurrent
 // checkpoints, and the ring and fold rules of the recurrent state that a checkpoint saves.
 //
-// The model and line numbers refer to e4dc421, including the CK1 fix in #474.
+// The model and line numbers refer to 8dd7a77, including the CK1 fix in #474.
 //
 //   engine/runtime/qwen4_kv_pool.h             QsaUnifiedKvController: each public step of a slot, the checkpoint store
 //   engine/runtime/kv_page_pool.h              KvPagePool: leases, prefix tree, eviction, relocation
@@ -2136,7 +2136,7 @@ module qsaKvSlab {
   }
 
   // 8c. StopSharing (qwen4_kv_pool.h:551-554, batch_session_publish.h:46,104, batch_session_open.h:607) and
-  // PromotePdRestoredSlot (qwen4_kv_pool.h:545-548, conversation_snapshot.h:577).
+  // PromotePdRestoredSlot (qwen4_kv_pool.h:545-548, conversation_snapshot.h:664-665).
   action stopSharing(slot: int): bool = all {
     ALLOW_SHARING_OPS,
     st.slots.get(slot).active,
@@ -2178,7 +2178,8 @@ module qsaKvSlab {
     }
   }
 
-  // 10. RestorePagedSnapshot (F4: conversation_snapshot.h:406, engine.hip:392-404,850-864,865-871)
+  // 10. RestorePagedSnapshot (F4: conversation_snapshot.h:621, engine.hip:392-404,850-864,865-871)
+  // ApplyRestoredState publishes the staged history (conversation_snapshot.h:500-511).
   action restorePagedSnapshot(slot: int, snapLen: int, snapIsBf16: bool, engineUsesBf16: bool): bool = all {
     ALLOW_PD_RESTORE,
     st.nextReqId < MAX_OPENS,

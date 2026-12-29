@@ -1,5 +1,5 @@
 //! Hy4-flash and Hy4.1-flash share the `hy_v4_flash` tags and tool-call parser
-//! (Hy4ToolOutput, a [Flavor::Hy4] ToolOutput). The checkpoint template selects the effort levels.
+//! (Hy4ToolOutput, a [super::output::Flavor::Hy4] ToolOutput). The checkpoint template selects the effort levels.
 //!
 //! Each structural tag is one added token with the checkpoint suffix ":opensource". A tool block is <tool_calls>,
 //! then for each call <tool_call>NAME, then pairs <arg_key>K</arg_key><arg_value>V</arg_value>, then </tool_call>,
@@ -8,7 +8,7 @@
 //! Positions are byte offsets. Every tool tag is ASCII, so each position falls on a character boundary.
 use super::frame::{raw_string, Definitions, Scan};
 use super::hy4_frame::{block_end, call_end, value_close};
-use super::output::{argument_value, call_value, pass_name, unchecked, Flavor, Soft, ToolOutput};
+use super::output::{argument_value, call_value, pass_name, unchecked, Soft, ToolOutput};
 use super::schema::{matches, resolve, WorkBudget};
 use super::{dict_get, held_suffix, malformed, new_call_id, ToolError, ToolResult, EMPTY_DICT};
 use crate::pystr;
@@ -216,50 +216,14 @@ impl ToolOutput {
         Ok(block_end(text, &self.definitions, &mut WorkBudget::new())? == Scan::Open)
     }
 
-    /// Hy4ToolOutput.feed.
-    pub(super) fn hy4_feed(&mut self, text: &str) -> ToolResult<String> {
-        debug_assert_eq!(self.flavor, Flavor::Hy4);
-        if let Some(calls) = &mut self.calls_text {
-            calls.push_str(text);
-            self.hy4_advance()?;
-            return Ok(String::new());
-        }
-        let combined = format!("{}{}", self.pending, text);
-        let delta = match combined.find(CALLS) {
-            None => {
-                let keep = held(&combined);
-                self.pending = combined[combined.len() - keep..].to_string();
-                combined[..combined.len() - keep].to_string()
-            }
-            Some(marker) => {
-                self.calls_text = Some(combined[marker..].to_string());
-                self.pending.clear();
-                self.hy4_advance()?;
-                combined[..marker].to_string()
-            }
-        };
-        self.content.push_str(&delta);
-        Ok(delta)
-    }
-
-    /// Hy4ToolOutput.advance.
-    fn hy4_advance(&mut self) -> ToolResult<()> {
-        let text = self.calls_text.as_deref().expect("advance runs with calls text");
-        if let Some(stream) = &mut self.stream {
-            let deltas = stream.advance(text)?;
-            self.deltas.extend(deltas);
-        }
-        Ok(())
-    }
-
     /// Hy4ToolOutput.parse_calls.
     pub(super) fn hy4_parse_calls(&mut self) -> ToolResult<Vec<Value>> {
-        let Some(text) = self.calls_text.clone() else {
+        let Some(text) = self.calls_text.as_deref() else {
             let pending = std::mem::take(&mut self.pending);
             self.content.push_str(&pending);
             return Ok(Vec::new());
         };
-        parse_block(&text, &self.definitions, &mut WorkBudget::new(), Some(&mut self.unchecked), self.whole)
+        parse_block(text, &self.definitions, &mut WorkBudget::new(), Some(&mut self.unchecked), self.whole)
     }
 }
 
@@ -270,7 +234,7 @@ mod tests {
     use crate::pyjson;
     use crate::thinking::{ThinkSplitter, END};
     use crate::tools::frame::{Definitions, FUNCTION};
-    use crate::tools::output::{parse_function, ToolRequest, CHECKPOINT};
+    use crate::tools::output::{parse_function, Flavor, ToolRequest, CHECKPOINT};
 
     const TOOLS: &str = r#"[
       {"name": "read", "parameters": {"type": "object", "properties": {

@@ -42,7 +42,7 @@ def check(root, source, lost):
 
 def main():
     source = (HERE / 'chatToolStream.qnt').read_text(encoding='utf-8')
-    # Lose the EOF transition when it still owns a proper prefix (thinking.rs:81-87).
+    # Lose the EOF transition when it still owns a proper prefix (thinking.rs:85-92).
     finish = "s' = { ...update(s, finish(s.a, s.p)), pc: \"probe\" }"
     idle = 'action idle = all { s.pc == "done",'
     if source.count(finish) != 1 or source.count(idle) != 1:

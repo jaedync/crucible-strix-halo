@@ -17,6 +17,7 @@ pub struct ThinkSplitter {
     pub answer: String,
     started: bool,
     answer_started: bool,
+    closed: bool,
 }
 
 impl ThinkSplitter {
@@ -32,6 +33,7 @@ impl ThinkSplitter {
             answer: String::new(),
             started: false,
             answer_started: false,
+            closed: false,
         }
     }
 
@@ -42,6 +44,9 @@ impl ThinkSplitter {
 
     /// (reasoning_delta, content_delta) for one piece of decoded text, the text of token if one is given.
     pub fn feed(&mut self, text: &str, token: Option<u32>) -> (String, String) {
+        if self.closed {
+            return (String::new(), String::new());
+        }
         if !self.thinking {
             return (String::new(), self.answer_part(text));
         }
@@ -79,7 +84,7 @@ impl ThinkSplitter {
 
     /// Text held at the end of generation: reasoning that never reached the end tag.
     pub fn flush(&mut self) -> (String, String) {
-        if !self.thinking {
+        if std::mem::replace(&mut self.closed, true) || !self.thinking {
             return (String::new(), String::new());
         }
         let text = std::mem::take(&mut self.pending);
