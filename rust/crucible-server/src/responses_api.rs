@@ -872,12 +872,99 @@ enum Kind {
     FunctionCall,
 }
 
-/// One open output item of the stream (the dict(kind, index, item, text) of ResponsesSink.open).
+/// When an output item may emit its terminal events. A pending close waits for all lower `output_index`
+/// items so `response.output_item.done` events stay in order while parallel calls remain open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Open,
+    Pending(&'static str),
+    Closed,
+}
+
+/// One output item of the stream (the dict(kind, index, item, text) of ResponsesSink.states).
 struct State {
     kind: Kind,
     index: usize,
     item: Dict,
     text: String,
+    stage: Stage,
+}
+
+impl State {
+    fn is_open(&self) -> bool {
+        self.stage == Stage::Open
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StartStage {
+    NotStarted,
+    Created,
+    InProgress,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IncompleteReason {
+    MaxOutputTokens,
+    ContentFilter,
+}
+
+impl IncompleteReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            IncompleteReason::MaxOutputTokens => "max_output_tokens",
+            IncompleteReason::ContentFilter => "content_filter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TerminalOutcome {
+    reason: Option<IncompleteReason>,
+    status: &'static str,
+    event: &'static str,
+}
+
+impl TerminalOutcome {
+    fn is_incomplete(self) -> bool {
+        self.reason.is_some()
+    }
+}
+
+/// The top-level terminal status, event name and incomplete reason shared by streaming and non-streaming replies.
+fn terminal_outcome(finish_reason: Option<&str>, out: &OutView) -> TerminalOutcome {
+    let length = finish_reason == Some("length");
+    let max_tokens = out.max_tokens_truncated.unwrap_or(length);
+    let reason = if max_tokens {
+        Some(IncompleteReason::MaxOutputTokens)
+    } else if out.streamed_tool_fallback || length || finish_reason == Some("content_filter") {
+        Some(IncompleteReason::ContentFilter)
+    } else {
+        None
+    };
+    if reason.is_some() {
+        TerminalOutcome { reason, status: "incomplete", event: "response.incomplete" }
+    } else {
+        TerminalOutcome { reason: None, status: "completed", event: "response.completed" }
+    }
+}
+
+fn is_malformed_call(arguments: &str) -> bool {
+    crucible_chat::pyjson::loads(arguments).is_err()
+}
+
+/// The final status of one output item, shared by streaming `done()` and non-streaming `reply()`.
+fn item_done_status(kind: Kind, arguments: Option<&str>, is_last: bool, outcome: TerminalOutcome) -> &'static str {
+    let malformed = kind == Kind::FunctionCall && arguments.is_some_and(is_malformed_call);
+    if malformed || (is_last && outcome.is_incomplete()) { "incomplete" } else { "completed" }
+}
+
+/// Write one SSE event at the next sequence number, advancing only after a successful write.
+fn emit_sequenced(sequence: &AtomicI64, write: impl FnOnce(i64) -> Res<()>) -> Res<()> {
+    let number = sequence.load(Ordering::SeqCst);
+    write(number)?;
+    sequence.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 /// responses_api.ResponsesSink: the Responses shapes of the chat chunks and the chat reply.
@@ -890,13 +977,14 @@ pub struct ResponsesSink {
     /// The sequence number of the next event; shared with the adapter for stream_error.
     sequence: Arc<AtomicI64>,
     items: Vec<Value>,
-    /// Every state that the stream opened; open and calls index it (Python shares the dicts).
+    /// Every state that the stream opened; active slots and calls index it (Python shares the dicts).
     states: Vec<State>,
-    open: Option<usize>,
+    reasoning: Option<usize>,
+    message: Option<usize>,
     calls: HashMap<String, usize>,
     reason: Value,
     counts: Value,
-    started: bool,
+    start_stage: StartStage,
 }
 
 /// Only these fields of the original Responses request are echoed by `ResponsesSink`; omitting `input` avoids
@@ -933,11 +1021,12 @@ impl ResponsesSink {
             sequence,
             items: vec![],
             states: vec![],
-            open: None,
+            reasoning: None,
+            message: None,
             calls: HashMap::new(),
             reason: Value::Null,
             counts: Value::Dict(Dict::new()),
-            started: false,
+            start_stage: StartStage::NotStarted,
         }
     }
 
@@ -977,12 +1066,17 @@ impl ResponsesSink {
     }
 
     /// ResponsesSink.response
-    fn response(&self, status: &str, output: Vec<Value>, counts: Option<&Value>, max_tokens_truncated: bool) -> Value {
+    fn response(
+        &self,
+        status: &str,
+        output: Vec<Value>,
+        counts: Option<&Value>,
+        incomplete_reason: Option<IncompleteReason>,
+    ) -> Value {
         let (request, body) = (&self.request, &self.body);
-        let incomplete = if max_tokens_truncated {
-            Value::Dict(dict! {"reason" => "max_output_tokens"})
-        } else {
-            Value::Null
+        let incomplete = match incomplete_reason {
+            Some(reason) => Value::Dict(dict! {"reason" => Value::str(reason.as_str())}),
+            None => Value::Null,
         };
         let effort = body
             .get("reasoning")
@@ -1024,40 +1118,40 @@ impl ResponsesSink {
 
     /// ResponsesSink.emit
     fn emit(&mut self, wire: &mut Wire, event_type: &str, fields: Dict) -> Res<()> {
-        let mut data = dict! {"type" => event_type, "sequence_number" => self.sequence.load(Ordering::SeqCst)};
-        data.extend(fields);
-        wire.event(event_type, &Value::Dict(data))?;
-        self.sequence.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        emit_sequenced(&self.sequence, |sequence_number| {
+            let mut data = dict! {"type" => event_type, "sequence_number" => sequence_number};
+            data.extend(fields);
+            wire.event(event_type, &Value::Dict(data))
+        })
     }
 
     /// ResponsesSink.start
     fn start(&mut self, wire: &mut Wire) -> Res<()> {
-        if self.started {
-            return Ok(());
+        if self.start_stage == StartStage::NotStarted {
+            let created = self.response("in_progress", vec![], None, None);
+            self.emit(wire, "response.created", dict! {"response" => created})?;
+            self.start_stage = StartStage::Created;
         }
-        self.started = true;
-        let created = self.response("in_progress", vec![], None, false);
-        self.emit(wire, "response.created", dict! {"response" => created})?;
-        let progress = self.response("in_progress", vec![], None, false);
-        self.emit(wire, "response.in_progress", dict! {"response" => progress})
+        if self.start_stage == StartStage::Created {
+            let progress = self.response("in_progress", vec![], None, None);
+            self.emit(wire, "response.in_progress", dict! {"response" => progress})?;
+            self.start_stage = StartStage::InProgress;
+        }
+        Ok(())
     }
 
     /// ResponsesSink.open_item: the index of the new state.
     fn open_item(&mut self, wire: &mut Wire, kind: Kind, item: Dict) -> Res<usize> {
-        // Text after a call with partial arguments is the parser's fallback for a malformed or cut call.
-        let fallback = kind == Kind::Message
-            && self.open.is_some_and(|i| {
-                let state = &self.states[i];
-                state.kind == Kind::FunctionCall && crucible_chat::pyjson::loads(&state.text).is_err()
-            });
-        self.close_item(wire, fallback)?;
         let index = self.items.len();
         let item_id = or_null(item.get("id"));
         self.items.push(Value::Dict(item.clone()));
-        self.states.push(State { kind, index, item: item.clone(), text: String::new() });
+        self.states.push(State { kind, index, item: item.clone(), text: String::new(), stage: Stage::Open });
         let state = self.states.len() - 1;
-        self.open = Some(state);
+        match kind {
+            Kind::Reasoning => self.reasoning = Some(state),
+            Kind::Message => self.message = Some(state),
+            Kind::FunctionCall => {}
+        }
         self.emit(wire, "response.output_item.added", dict! {"output_index" => index, "item" => item})?;
         let part = match kind {
             Kind::Reasoning => Some(dict! {"type" => "reasoning_text", "text" => ""}),
@@ -1074,14 +1168,53 @@ impl ResponsesSink {
         Ok(state)
     }
 
-    /// ResponsesSink.close_item
-    fn close_item(&mut self, wire: &mut Wire, incomplete: bool) -> Res<()> {
-        let status = if incomplete { "incomplete" } else { "completed" };
-        let Some(state) = self.open.take() else {
-            return Ok(());
+    /// Close open non-call items (reasoning or message) before switching to a new item.
+    fn close_non_call(&mut self, wire: &mut Wire) -> Res<()> {
+        let mut active = [self.reasoning.take(), self.message.take()];
+        active.sort_unstable();
+        for state in active.into_iter().flatten() {
+            if self.states.get(state).is_some_and(State::is_open) {
+                self.close_item(wire, state, "completed")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Mark an item ready to close and emit terminal events once all lower `output_index` items close.
+    fn close_item(&mut self, wire: &mut Wire, state: usize, status: &'static str) -> Res<()> {
+        if let Some(entry) = self.states.get_mut(state) {
+            if entry.is_open() {
+                entry.stage = Stage::Pending(status);
+            }
+        }
+        self.flush_closed(wire)
+    }
+
+    /// Emit pending closes strictly in `output_index` order, stopping at the first open item.
+    fn flush_closed(&mut self, wire: &mut Wire) -> Res<()> {
+        loop {
+            let Some(state) = self.states.iter().position(|s| s.stage != Stage::Closed) else {
+                return Ok(());
+            };
+            let Stage::Pending(status) = self.states[state].stage else {
+                return Ok(());
+            };
+            self.emit_closed(wire, state, status)?;
+        }
+    }
+
+    /// Emit the done events for one item state at its `output_index`.
+    fn emit_closed(&mut self, wire: &mut Wire, state: usize, status: &'static str) -> Res<()> {
+        let (kind, index, item, text) = {
+            let entry = &mut self.states[state];
+            entry.stage = Stage::Closed;
+            (entry.kind, entry.index, entry.item.clone(), entry.text.clone())
         };
-        let State { kind, index, ref item, ref text } = self.states[state];
-        let (item, text) = (item.clone(), text.clone());
+        match kind {
+            Kind::Reasoning if self.reasoning == Some(state) => self.reasoning = None,
+            Kind::Message if self.message == Some(state) => self.message = None,
+            _ => {}
+        }
         let item_id = or_null(item.get("id"));
         let first_part = |done: &Dict| done.get("content").and_then(|c| c.as_list()?.first().cloned());
         let done = match kind {
@@ -1140,10 +1273,16 @@ impl ResponsesSink {
 
     /// ResponsesSink.current: the open state of this kind, or a new one.
     fn current(&mut self, wire: &mut Wire, kind: Kind, make: impl FnOnce() -> Dict) -> Res<usize> {
-        match self.open {
-            Some(state) if self.states[state].kind == kind => Ok(state),
-            _ => self.open_item(wire, kind, make()),
+        let active = match kind {
+            Kind::Reasoning => self.reasoning,
+            Kind::Message => self.message,
+            Kind::FunctionCall => None,
+        };
+        if let Some(state) = active.filter(|&s| self.states.get(s).is_some_and(State::is_open)) {
+            return Ok(state);
         }
+        self.close_non_call(wire)?;
+        self.open_item(wire, kind, make())
     }
 
     /// Add a delta to a state's text and emit its delta event.
@@ -1195,18 +1334,34 @@ impl Sink for ResponsesSink {
                 let function = call.get("function").filter(|v| v.truthy()).unwrap_or(&empty);
                 let key = dumps_ascii(&or_null(call.get("index")));
                 if let Some(call_id) = call.get("id") {
-                    let item =
-                        self.call_item(call_id.clone(), or_null(function.get("name")), Value::str(""), "in_progress");
-                    let state = self.open_item(wire, Kind::FunctionCall, item)?;
-                    self.calls.insert(key.clone(), state);
+                    let same_open = self.calls.get(&key).is_some_and(|&state| {
+                        self.states[state].is_open()
+                            && self.states[state]
+                                .item
+                                .get("call_id")
+                                .is_some_and(|existing| py_eq(existing, call_id))
+                    });
+                    if !same_open {
+                        self.close_non_call(wire)?;
+                        let item =
+                            self.call_item(call_id.clone(), or_null(function.get("name")), Value::str(""), "in_progress");
+                        let state = self.open_item(wire, Kind::FunctionCall, item)?;
+                        if let Some(previous) = self.calls.insert(key.clone(), state) {
+                            if previous != state && self.states[previous].is_open() {
+                                let status = if is_malformed_call(&self.states[previous].text) {
+                                    "incomplete"
+                                } else {
+                                    "completed"
+                                };
+                                self.close_item(wire, previous, status)?;
+                            }
+                        }
+                    }
                 }
                 if let (Some(arguments), Some(&state)) = (text_of(function, "arguments"), self.calls.get(&key)) {
-                    if self.open != Some(state) {
-                        return Err(
-                            ApiError::status("The server received arguments for a closed tool call.", 500).into()
-                        );
+                    if self.states[state].is_open() {
+                        self.delta(wire, state, "response.function_call_arguments.delta", arguments, false)?;
                     }
-                    self.delta(wire, state, "response.function_call_arguments.delta", arguments, false)?;
                 }
             }
         }
@@ -1219,13 +1374,23 @@ impl Sink for ResponsesSink {
     /// ResponsesSink.done
     fn done(&mut self, wire: &mut Wire, out: &OutView) -> Res<()> {
         self.start(wire)?;
-        let max_tokens_truncated = out.max_tokens_truncated.unwrap_or(self.reason.as_str() == Some("length"));
-        let incomplete = max_tokens_truncated || out.streamed_tool_fallback || self.reason.as_str() == Some("length");
-        self.close_item(wire, incomplete)?;
-        let (status, event) =
-            if incomplete { ("incomplete", "response.incomplete") } else { ("completed", "response.completed") };
-        let response = self.response(status, self.items.clone(), Some(&self.counts), max_tokens_truncated);
-        self.emit(wire, event, dict! {"response" => response})
+        let outcome = terminal_outcome(self.reason.as_str(), out);
+        let last_index = self.items.len().saturating_sub(1);
+        for state in 0..self.states.len() {
+            if !self.states[state].is_open() {
+                continue;
+            }
+            let (kind, index, text) = {
+                let entry = &self.states[state];
+                (entry.kind, entry.index, entry.text.clone())
+            };
+            let arguments = (kind == Kind::FunctionCall).then_some(text.as_str());
+            let status = item_done_status(kind, arguments, index == last_index, outcome);
+            self.close_item(wire, state, status)?;
+        }
+        self.flush_closed(wire)?;
+        let response = self.response(outcome.status, self.items.clone(), Some(&self.counts), outcome.reason);
+        self.emit(wire, outcome.event, dict! {"response" => response})
     }
 
     /// ResponsesSink.reply
@@ -1248,29 +1413,39 @@ impl Sink for ResponsesSink {
             }));
         }
         let reason = or_null(choice.get("finish_reason"));
-        let max_tokens_truncated = out.max_tokens_truncated.unwrap_or(reason.as_str() == Some("length"));
-        let status = if max_tokens_truncated || reason.as_str() == Some("length") { "incomplete" } else { "completed" };
-        if status == "incomplete" {
-            if let Some(Value::Dict(last)) = output.last_mut() {
-                last.insert("status".into(), Value::str(status));
+        let outcome = terminal_outcome(reason.as_str(), out);
+        let last_index = output.len().saturating_sub(1);
+        for (i, item) in output.iter_mut().enumerate() {
+            if let Value::Dict(dict) = item {
+                let kind = match dict.get("type").and_then(Value::as_str) {
+                    Some("reasoning") => Kind::Reasoning,
+                    Some("function_call") => Kind::FunctionCall,
+                    _ => Kind::Message,
+                };
+                let arguments = (kind == Kind::FunctionCall)
+                    .then(|| dict.get("arguments").and_then(Value::as_str).unwrap_or(""));
+                let status = item_done_status(kind, arguments, i == last_index, outcome);
+                dict.insert("status".into(), Value::str(status));
             }
         }
-        self.response(status, output, Some(&or_null(body.get("usage"))), max_tokens_truncated)
+        self.response(outcome.status, output, Some(&or_null(body.get("usage"))), outcome.reason)
     }
 }
 
-/// responses_api.stream_error: an error event after the stream started, at the sink's sequence number.
-fn stream_error(wire: &mut Wire, error: &ApiError, sequence: i64) -> Res<()> {
+/// responses_api.stream_error: an error event after the stream started, at the sink's next sequence number.
+fn stream_error(wire: &mut Wire, error: &ApiError, sequence: &AtomicI64) -> Res<()> {
     let fallback = if error.status >= 500 { "server_error" } else { "invalid_request" };
     let code = crate::handler::openai_error_code(error).unwrap_or(fallback);
-    let data = dict! {
-        "type" => "error",
-        "code" => code,
-        "message" => error.message.as_str(),
-        "param" => error.param.clone(),
-        "sequence_number" => sequence,
-    };
-    wire.event("error", &Value::Dict(data))
+    emit_sequenced(sequence, |sequence_number| {
+        let data = dict! {
+            "type" => "error",
+            "code" => code,
+            "message" => error.message.as_str(),
+            "param" => error.param.clone(),
+            "sequence_number" => sequence_number,
+        };
+        wire.event("error", &Value::Dict(data))
+    })
 }
 
 /// The responses_api module as the handler's adapter (http.py ADAPTERS). One adapter serves one request: it shares
@@ -1303,7 +1478,7 @@ impl Adapter for Responses {
         error_body(error)
     }
     fn stream_error(&self, wire: &mut Wire, error: &ApiError) -> Res<()> {
-        stream_error(wire, error, self.sequence.load(Ordering::SeqCst))
+        stream_error(wire, error, &self.sequence)
     }
 }
 
@@ -2418,9 +2593,10 @@ mod tests {
             Some("rate_limit_exceeded")
         );
         let (mut wire, out) = wire();
-        stream_error(&mut wire, &ctx, 3).expect("stream error");
+        stream_error(&mut wire, &ctx, &AtomicI64::new(3)).expect("stream error");
         let pairs = events(&out);
         assert_eq!(pairs[0].1.get("code").and_then(Value::as_str), Some("context_length_exceeded"));
+        assert!(matches!(pairs[0].1.get("sequence_number"), Some(Value::Int(3))));
     }
 
     #[test]
@@ -2602,4 +2778,443 @@ mod tests {
             }
         }
     }
+
+    fn int_of(value: &Value) -> Option<i64> {
+        match value {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn stream_sequence(pairs: &[(String, Value)]) {
+        for (i, (name, data)) in pairs.iter().enumerate() {
+            assert_eq!(
+                data.get("sequence_number").and_then(int_of),
+                Some(i as i64),
+                "event {i} ({name})"
+            );
+        }
+    }
+
+    #[test]
+    fn interleaved_content_reasoning_and_parallel_tool_call_deltas_are_balanced() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"reasoning_content":"plan "}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"add","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"b\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"between "}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":" 1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"more "}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":" 2}"}}],"finish_reason":"tool_calls"}}]}"#,
+        ] {
+            sink.chunk(&mut wire, &chunk(text), &view()).expect("interleaved chunk must not fail");
+        }
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        let added: Vec<i64> = pairs
+            .iter()
+            .filter(|(name, _)| name == "response.output_item.added")
+            .map(|(_, data)| data.get("output_index").and_then(int_of).expect("output_index"))
+            .collect();
+        let done_indexes: Vec<i64> = pairs
+            .iter()
+            .filter(|(name, _)| name == "response.output_item.done")
+            .map(|(_, data)| data.get("output_index").and_then(int_of).expect("output_index"))
+            .collect();
+        assert_eq!(added, (0..added.len() as i64).collect::<Vec<_>>());
+        assert_eq!(done_indexes, added);
+        let mut deltas: HashMap<i64, String> = HashMap::new();
+        for (name, data) in &pairs {
+            if name == "response.function_call_arguments.delta" {
+                let index = data.get("output_index").and_then(int_of).expect("output_index");
+                deltas
+                    .entry(index)
+                    .or_default()
+                    .push_str(data.get("delta").and_then(Value::as_str).expect("delta"));
+            }
+        }
+        let mut values: Vec<String> = deltas.into_values().collect();
+        values.sort();
+        assert_eq!(values, [r#"{"a": 1}"#, r#"{"b": 2}"#]);
+        let terminal = pairs.last().expect("terminal").1.get("response").expect("response");
+        assert_eq!(terminal.get("status").and_then(Value::as_str), Some("completed"));
+        let output = terminal.get("output").and_then(Value::as_list).expect("output");
+        let calls: Vec<&Value> = output
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+            .collect();
+        assert_eq!(calls.len(), 2);
+        let mut arguments: Vec<String> = calls
+            .iter()
+            .map(|call| call.get("arguments").and_then(Value::as_str).expect("arguments").to_string())
+            .collect();
+        arguments.sort();
+        assert_eq!(arguments, [r#"{"a": 1}"#, r#"{"b": 2}"#]);
+        for call in calls {
+            assert_eq!(call.get("status").and_then(Value::as_str), Some("completed"));
+        }
+    }
+
+    #[test]
+    fn partial_function_call_followed_by_reasoning_is_incomplete() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"add","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"thought"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ] {
+            sink.chunk(&mut wire, &chunk(text), &view()).expect("chunk");
+        }
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        let call = pairs
+            .iter()
+            .find(|(name, data)| {
+                name == "response.output_item.done"
+                    && data.get("item").and_then(|item| item.get("type")).and_then(Value::as_str)
+                        == Some("function_call")
+            })
+            .expect("function call done")
+            .1
+            .get("item")
+            .expect("item");
+        assert_eq!(call.get("status").and_then(Value::as_str), Some("incomplete"));
+        let terminal = pairs.last().expect("terminal").1.get("response").expect("response");
+        let output = terminal.get("output").and_then(Value::as_list).expect("output");
+        assert!(py_eq(&output[0], call));
+    }
+
+    #[test]
+    fn streaming_and_reply_outcome_match_for_the_same_out_view() {
+        for (max_tokens, fallback) in [(Some(false), true), (Some(true), false), (Some(false), false)] {
+            let out_view = OutView {
+                prompt_count: 1,
+                max_tokens_truncated: max_tokens,
+                streamed_tool_fallback: fallback,
+                ..Default::default()
+            };
+            let message = r#"{"role":"assistant","content":"fallback"}"#;
+            let mut reply_sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+            let chat = json(&format!(
+                r#"{{"choices":[{{"index":0,"message":{message},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":1,"completion_tokens":1}}}}"#
+            ));
+            let reply = reply_sink.reply(&chat, &out_view);
+            let (mut wire, out) = wire();
+            let mut stream_sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+            stream_sink
+                .chunk(
+                    &mut wire,
+                    &chunk(r#"{"choices":[{"delta":{"content":"fallback"},"finish_reason":"stop"}]}"#),
+                    &out_view,
+                )
+                .expect("chunk");
+            stream_sink.done(&mut wire, &out_view).expect("done");
+            let pairs = events(&out);
+            stream_sequence(&pairs);
+            let terminal = pairs.last().expect("terminal").1.get("response").expect("response");
+            let reply_status = reply.get("status").and_then(Value::as_str);
+            let stream_status = terminal.get("status").and_then(Value::as_str);
+            assert_eq!(reply_status, stream_status, "max_tokens={max_tokens:?} fallback={fallback}");
+            assert!(
+                py_eq(
+                    reply.get("incomplete_details").expect("reply details"),
+                    terminal.get("incomplete_details").expect("stream details")
+                ),
+                "max_tokens={max_tokens:?} fallback={fallback}"
+            );
+            let statuses = |response: &Value| -> Vec<Option<String>> {
+                response
+                    .get("output")
+                    .and_then(Value::as_list)
+                    .expect("output")
+                    .iter()
+                    .map(|item| item.get("status").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            };
+            assert_eq!(statuses(&reply), statuses(terminal), "max_tokens={max_tokens:?} fallback={fallback}");
+            if stream_status == Some("incomplete") {
+                let reason = terminal
+                    .get("incomplete_details")
+                    .and_then(|details| details.get("reason"))
+                    .and_then(Value::as_str)
+                    .expect("incomplete_details.reason");
+                assert!(
+                    matches!(reason, "max_output_tokens" | "content_filter"),
+                    "unexpected reason {reason}"
+                );
+                assert_eq!(statuses(terminal).last(), Some(&Some("incomplete".to_string())));
+            }
+        }
+    }
+
+    struct FlakyConn {
+        out: Arc<Mutex<Vec<u8>>>,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: usize,
+    }
+
+    impl Conn for FlakyConn {
+        fn send_response(&mut self, _code: u16) {}
+        fn send_header(&mut self, _name: &str, _value: &str) {}
+        fn end_headers(&mut self) -> Result<(), Fail> {
+            Ok(())
+        }
+        fn write(&mut self, data: &[u8]) -> Result<(), Fail> {
+            let count = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == self.fail_at {
+                return Err(Fail::Gone("test"));
+            }
+            self.out.lock().expect("test lock").extend_from_slice(data);
+            Ok(())
+        }
+        fn client_gone(&mut self) -> bool {
+            false
+        }
+        fn read_body(&mut self, _n: usize) -> Result<Vec<u8>, Fail> {
+            Ok(vec![])
+        }
+        fn client_address(&self) -> Option<String> {
+            None
+        }
+        fn log(&self, _text: &str) {}
+        fn local_port(&self) -> u16 {
+            0
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            Box::new(())
+        }
+    }
+
+    fn wire_with(conn: Box<dyn Conn>) -> (Wire, Arc<Mutex<Vec<u8>>>) {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let wire = Wire {
+            conn,
+            response_started: false,
+            close_connection: false,
+            last_write: 0.0,
+            jobs: vec![],
+            client_request_id: None,
+            log: Arc::new(NoLog),
+            canary: false,
+        };
+        (wire, out)
+    }
+
+    #[test]
+    fn partial_start_retries_missing_initial_events_in_order() {
+        for fail_at in [1usize, 2] {
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let conn = Box::new(FlakyConn {
+                out: out.clone(),
+                writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_at,
+            });
+            let (mut wire, _) = wire_with(conn);
+            let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+            let first = sink.chunk(
+                &mut wire,
+                &chunk(r#"{"choices":[{"delta":{"content":"a"}}]}"#),
+                &view(),
+            );
+            assert!(first.is_err(), "fail_at={fail_at}");
+            sink.chunk(
+                &mut wire,
+                &chunk(r#"{"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}"#),
+                &view(),
+            )
+            .expect("retry");
+            sink.done(&mut wire, &view()).expect("done");
+            let pairs = events(&out);
+            stream_sequence(&pairs);
+            let names: Vec<&str> = pairs.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names[0], "response.created", "fail_at={fail_at}: {names:?}");
+            assert_eq!(names[1], "response.in_progress", "fail_at={fail_at}: {names:?}");
+            assert_eq!(names.iter().filter(|name| **name == "response.created").count(), 1);
+            assert_eq!(names.iter().filter(|name| **name == "response.in_progress").count(), 1);
+        }
+    }
+
+    #[test]
+    fn stream_error_sequence_number_advances_for_later_events() {
+        let adapter = adapter();
+        let (mut wire, out) = wire();
+        let mut sink = adapter.sink(&request(&[]), &body(r#"{"stream": true}"#));
+        sink.chunk(
+            &mut wire,
+            &chunk(r#"{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}]}"#),
+            &view(),
+        )
+        .expect("chunk");
+        let error = ApiError::status("The engine request failed.", 503);
+        adapter.stream_error(&mut wire, &error).expect("error");
+        sink.chunk(
+            &mut wire,
+            &chunk(r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}]}"#),
+            &view(),
+        )
+        .expect("after error");
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        assert_eq!(pairs.iter().filter(|(name, _)| name == "error").count(), 1);
+    }
+
+    #[test]
+    fn malformed_function_call_is_incomplete_in_stream_and_reply_across_positions() {
+        // 1. Lone malformed call with finish_reason "stop": both stream and reply mark the item incomplete.
+        let (mut wire_lone, out_lone) = wire();
+        let mut sink_lone = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        sink_lone
+            .chunk(
+                &mut wire_lone,
+                &chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]},"finish_reason":"stop"}]}"#),
+                &view(),
+            )
+            .expect("chunk");
+        sink_lone.done(&mut wire_lone, &view()).expect("done");
+        let lone_pairs = events(&out_lone);
+        stream_sequence(&lone_pairs);
+        let lone_stream_resp = lone_pairs.last().expect("terminal").1.get("response").expect("response");
+        let lone_reply = reply_of(
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]}"#,
+            "stop",
+            &[],
+            &body("{}"),
+        );
+        for resp in [lone_stream_resp, &lone_reply] {
+            assert_eq!(resp.get("status").and_then(Value::as_str), Some("completed"));
+            assert!(resp.get("incomplete_details").is_some_and(Value::is_null));
+            let output = resp.get("output").and_then(Value::as_list).expect("output");
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].get("type").and_then(Value::as_str), Some("function_call"));
+            assert_eq!(output[0].get("status").and_then(Value::as_str), Some("incomplete"));
+        }
+
+        // 2. Malformed call after Reasoning with finish_reason "stop": Reasoning completed, call incomplete.
+        let (mut wire_after, out_after) = wire();
+        let mut sink_after = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"reasoning_content":"plan"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]},"finish_reason":"stop"}]}"#,
+        ] {
+            sink_after.chunk(&mut wire_after, &chunk(text), &view()).expect("chunk");
+        }
+        sink_after.done(&mut wire_after, &view()).expect("done");
+        let after_pairs = events(&out_after);
+        stream_sequence(&after_pairs);
+        let after_stream_resp = after_pairs.last().expect("terminal").1.get("response").expect("response");
+        let after_reply = reply_of(
+            r#"{"role":"assistant","reasoning_content":"plan","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]}"#,
+            "stop",
+            &[],
+            &body("{}"),
+        );
+        for resp in [after_stream_resp, &after_reply] {
+            assert_eq!(resp.get("status").and_then(Value::as_str), Some("completed"));
+            assert!(resp.get("incomplete_details").is_some_and(Value::is_null));
+            let statuses: Vec<Option<&str>> = resp
+                .get("output")
+                .and_then(Value::as_list)
+                .expect("output")
+                .iter()
+                .map(|item| item.get("status").and_then(Value::as_str))
+                .collect();
+            assert_eq!(statuses, [Some("completed"), Some("incomplete")]);
+        }
+    }
+
+    #[test]
+    fn content_filter_finish_reason_maps_to_incomplete_in_stream_and_reply() {
+        let out_view = view();
+        let (mut wire_cf, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        sink.chunk(
+            &mut wire_cf,
+            &chunk(r#"{"choices":[{"delta":{"content":"filtered"},"finish_reason":"content_filter"}]}"#),
+            &out_view,
+        )
+        .expect("chunk");
+        sink.done(&mut wire_cf, &out_view).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        let (event_name, event_data) = pairs.last().expect("terminal");
+        assert_eq!(event_name, "response.incomplete");
+        let stream_resp = event_data.get("response").expect("response");
+        let reply = reply_of(r#"{"role":"assistant","content":"filtered"}"#, "content_filter", &[], &body("{}"));
+        for resp in [stream_resp, &reply] {
+            assert_eq!(resp.get("status").and_then(Value::as_str), Some("incomplete"));
+            assert_eq!(
+                dumps(resp.get("incomplete_details").expect("details")),
+                r#"{"reason": "content_filter"}"#
+            );
+            let output = resp.get("output").and_then(Value::as_list).expect("output");
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].get("status").and_then(Value::as_str), Some("incomplete"));
+        }
+        // Clean EOS fallback with finish_reason="length" and max_tokens_truncated=Some(false) must not claim max_output_tokens.
+        let eos_fallback = OutView {
+            prompt_count: 1,
+            max_tokens_truncated: Some(false),
+            streamed_tool_fallback: true,
+            ..Default::default()
+        };
+        let (mut wire_eos, out_eos) = wire();
+        let mut sink_eos = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        sink_eos
+            .chunk(
+                &mut wire_eos,
+                &chunk(r#"{"choices":[{"delta":{"content":"filtered"},"finish_reason":"length"}]}"#),
+                &eos_fallback,
+            )
+            .expect("chunk");
+        sink_eos.done(&mut wire_eos, &eos_fallback).expect("done");
+        let eos_pairs = events(&out_eos);
+        stream_sequence(&eos_pairs);
+        let eos_stream_resp = eos_pairs.last().expect("terminal").1.get("response").expect("response");
+        let mut eos_reply_sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        let eos_chat = json(
+            r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"filtered"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        );
+        let eos_reply_resp = eos_reply_sink.reply(&eos_chat, &eos_fallback);
+        for resp in [eos_stream_resp, &eos_reply_resp] {
+            assert_eq!(resp.get("status").and_then(Value::as_str), Some("incomplete"));
+            assert_eq!(
+                dumps(resp.get("incomplete_details").expect("details")),
+                r#"{"reason": "content_filter"}"#
+            );
+        }
+    }
+
+    #[test]
+    fn completed_non_call_items_close_incrementally_in_output_index_order() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"reasoning_content":"plan"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"answer"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"a\":1}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            sink.chunk(&mut wire, &chunk(text), &view()).expect("chunk");
+        }
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        stream_sequence(&pairs);
+        let pos = |kind: &str, idx: i64| {
+            pairs
+                .iter()
+                .position(|(name, data)| {
+                    name == kind && data.get("output_index").and_then(int_of) == Some(idx)
+                })
+                .unwrap_or_else(|| panic!("missing {kind} for output_index {idx}"))
+        };
+        assert!(pos("response.output_item.done", 0) < pos("response.output_item.added", 1));
+        assert!(pos("response.output_item.done", 1) < pos("response.output_item.added", 2));
+        assert!(pos("response.output_item.added", 2) < pos("response.output_item.done", 2));
+    }
+
 }

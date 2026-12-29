@@ -138,70 +138,10 @@ impl<'a> Events<'a> {
         event
     }
 
-    fn response_item(&mut self, index: usize, expected: &Block, incomplete: bool) -> Value {
-        let added = self.indexed("response.output_item.added", index).get("item").unwrap();
-        let item_id = string(added, "id");
-        assert_eq!(string(added, "status"), "in_progress");
-        let (kind, channel, text) = match expected {
-            Block::Reasoning(s) => ("reasoning", "reasoning_text", s),
-            Block::Text(s) => ("message", "output_text", s),
-            Block::Call { id, arguments, .. } => {
-                assert_eq!(string(added, "call_id"), id);
-                assert_eq!(string(added, "name"), "read");
-                ("function_call", "function_call_arguments", arguments)
-            }
-        };
-        assert_eq!(string(added, "type"), kind);
-        let is_call = kind == "function_call";
-        let part = self.response_deltas(index, item_id, channel, text, is_call);
-        let item = self.indexed("response.output_item.done", index).get("item").unwrap();
-        assert_eq!(string(item, "type"), kind);
-        assert_eq!(string(item, "id"), item_id);
-        assert_eq!(string(item, "status"), if incomplete { "incomplete" } else { "completed" });
-        if let Some(part) = part {
-            assert_eq!(string(part, "type"), channel);
-            assert_eq!(string(part, "text"), text);
-            assert_py_eq(item.get("content").unwrap(), &Value::List(vec![part.clone()]));
-        } else {
-            assert_eq!(string(item, "name"), "read");
-            assert_eq!(string(item, "arguments"), text);
-            assert_eq!(string(item, "call_id"), string(added, "call_id"));
-        }
-        item.clone()
-    }
-
-    fn response_deltas(
-        &mut self,
-        index: usize,
-        item_id: &str,
-        channel: &str,
-        text: &str,
-        is_call: bool,
-    ) -> Option<&'a Value> {
-        let mut part_event = |name: &str| {
-            let event = self.indexed(name, index);
-            assert_eq!(string(event, "item_id"), item_id);
-            if !is_call {
-                assert_eq!(number(event, "content_index"), 0);
-            }
-            event
-        };
-        if !is_call {
-            let part = part_event("response.content_part.added").get("part").unwrap();
-            assert_eq!(string(part, "type"), channel);
-            assert_eq!(string(part, "text"), "");
-        }
-        let mut joined = String::new();
-        let delta = format!("response.{channel}.delta");
-        while joined.len() < text.len() {
-            let piece = string(part_event(&delta), "delta");
-            assert!(!piece.is_empty());
-            joined.push_str(piece);
-        }
-        assert_eq!(joined, text);
-        let done = part_event(&format!("response.{channel}.done"));
-        assert_eq!(string(done, if is_call { "arguments" } else { "text" }), joined);
-        (!is_call).then(|| part_event("response.content_part.done").get("part").unwrap())
+    fn next_event(&mut self) -> &'a Value {
+        let (event, rest) = self.0.split_first().expect("unexpected end of stream");
+        self.0 = rest;
+        event
     }
 
     fn message_block(&mut self, index: usize, block: &Block, omitted: bool, buffered: bool) {
@@ -264,8 +204,26 @@ fn check_late_arguments(adapter: &dyn Adapter, buffered: bool) {
 }
 
 #[test]
-fn responses_reject_late_arguments() {
-    check_late_arguments(responses_api::adapter().as_ref(), false);
+fn responses_accept_late_arguments_while_parallel_calls_stay_open() {
+    let body = Value::Dict(dict! {"tools" => vec![Value::Dict(dict! {
+        "name" => "read", "eager_input_streaming" => true
+    })]});
+    let mut sink = responses_api::adapter().sink(&Request::new("chat", "test", 128, 7), &body);
+    let (mut w, buf) = wire();
+    let view = OutView { prompt_count: 1, matched: None, ..Default::default() };
+    let mut turn = Turn::new(1, 0, false, false);
+    turn.call(0, "a", 1, false);
+    turn.call(1, "b", 1, false);
+    for i in [0, 2] {
+        sink.chunk(&mut w, &turn.chunks[i], &view).unwrap();
+    }
+    let before = buf.lock().unwrap().len();
+    sink.chunk(&mut w, &turn.chunks[1], &view).expect("late arguments for an open call");
+    let added = String::from_utf8(buf.lock().unwrap()[before..].to_vec()).unwrap();
+    assert!(added.contains("event: response.function_call_arguments.delta"), "{added}");
+    sink.done(&mut w, &view).unwrap();
+    let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert_eq!(raw.matches("event: response.output_item.done").count(), 2, "{raw}");
 }
 
 #[test]
@@ -278,6 +236,14 @@ fn messages_do_not_buffer_a_closed_calls_arguments_into_the_next_call() {
     check_late_arguments(messages_api::adapter().as_ref(), true);
 }
 
+fn response_block_fields(block: &Block) -> (&'static str, &'static str, &str, bool) {
+    match block {
+        Block::Reasoning(text) => ("reasoning", "reasoning_text", text, false),
+        Block::Text(text) => ("message", "output_text", text, false),
+        Block::Call { arguments, .. } => ("function_call", "function_call_arguments", arguments, true),
+    }
+}
+
 fn check_responses(turn: &Turn) {
     let frames = turn.stream(responses_api::adapter().as_ref(), &j("{}"));
     for (seq, event) in frames.iter().enumerate() {
@@ -287,11 +253,112 @@ fn check_responses(turn: &Turn) {
     let created = events.next("response.created").get("response").unwrap();
     assert_py_eq(created, events.next("response.in_progress").get("response").unwrap());
     let incomplete = turn.reason == "length";
-    let mut items = vec![];
-    for (i, block) in turn.blocks.iter().enumerate() {
-        let cut_call = matches!(block, Block::Call { truncated: true, .. });
-        items.push(events.response_item(i, block, cut_call || (incomplete && i + 1 == turn.blocks.len())));
+    let mut ids: Vec<Option<String>> = vec![None; turn.blocks.len()];
+    let mut joined: Vec<String> = vec![String::new(); turn.blocks.len()];
+    let mut done_text: Vec<Option<String>> = vec![None; turn.blocks.len()];
+    let mut parts: Vec<Option<Value>> = vec![None; turn.blocks.len()];
+    let mut items: Vec<Option<Value>> = vec![None; turn.blocks.len()];
+    let (mut added, mut done_items) = (0usize, 0usize);
+    loop {
+        let kind = events.peek().to_string();
+        if kind == "response.completed" || kind == "response.incomplete" {
+            break;
+        }
+        let event = events.next_event();
+        let index = number(event, "output_index") as usize;
+        let block = turn.blocks.get(index).expect("event output_index within blocks");
+        let (item_kind, channel, text, is_call) = response_block_fields(block);
+        match kind.as_str() {
+            "response.output_item.added" => {
+                assert_eq!(index, added, "output items must be added in block order");
+                if index > 0 && turn.blocks[..index].iter().all(|b| !matches!(b, Block::Call { .. })) {
+                    assert_eq!(done_items, index, "completed non-call items must close incrementally");
+                }
+                added += 1;
+                let item = event.get("item").unwrap();
+                let id = string(item, "id").to_string();
+                assert_eq!(string(item, "status"), "in_progress");
+                assert_eq!(string(item, "type"), item_kind);
+                if let Block::Call { id: call_id, .. } = block {
+                    assert_eq!(string(item, "call_id"), call_id);
+                    assert_eq!(string(item, "name"), "read");
+                }
+                ids[index] = Some(id);
+                if !is_call {
+                    let part_event = events.next_event();
+                    assert_eq!(string(part_event, "type"), "response.content_part.added");
+                    assert_eq!(number(part_event, "output_index") as usize, index);
+                    assert_eq!(number(part_event, "content_index"), 0);
+                    assert_eq!(string(part_event, "item_id"), ids[index].as_deref().unwrap());
+                    let part = part_event.get("part").unwrap();
+                    assert_eq!(string(part, "type"), channel);
+                    assert_eq!(string(part, "text"), "");
+                }
+            }
+            "response.content_part.done" | "response.content_part.added" => panic!("unexpected {kind}"),
+            _ if kind.starts_with("response.") && kind.ends_with(".delta") => {
+                assert_eq!(kind, format!("response.{channel}.delta"));
+                assert_eq!(string(event, "item_id"), ids[index].as_deref().unwrap());
+                if !is_call {
+                    assert_eq!(number(event, "content_index"), 0);
+                }
+                let delta = string(event, "delta");
+                assert!(!delta.is_empty());
+                joined[index].push_str(delta);
+            }
+            _ if kind != "response.output_item.done"
+                && kind.starts_with("response.")
+                && kind.ends_with(".done") =>
+            {
+                assert_eq!(kind, format!("response.{channel}.done"));
+                assert_eq!(string(event, "item_id"), ids[index].as_deref().unwrap());
+                if !is_call {
+                    assert_eq!(number(event, "content_index"), 0);
+                }
+                let value = string(event, if is_call { "arguments" } else { "text" });
+                assert_eq!(value, text);
+                assert_eq!(joined[index], value);
+                done_text[index] = Some(value.to_string());
+                if !is_call {
+                    let part_event = events.next_event();
+                    assert_eq!(string(part_event, "type"), "response.content_part.done");
+                    assert_eq!(number(part_event, "output_index") as usize, index);
+                    assert_eq!(number(part_event, "content_index"), 0);
+                    assert_eq!(string(part_event, "item_id"), ids[index].as_deref().unwrap());
+                    let part = part_event.get("part").unwrap();
+                    assert_eq!(string(part, "type"), channel);
+                    assert_eq!(string(part, "text"), value);
+                    parts[index] = Some(part.clone());
+                }
+            }
+            "response.output_item.done" => {
+                assert_eq!(index, done_items, "items must finish in block order");
+                let cut_call = matches!(block, Block::Call { truncated: true, .. });
+                let item = event.get("item").unwrap().clone();
+                let item_incomplete = cut_call || (incomplete && index + 1 == turn.blocks.len());
+                assert_eq!(string(&item, "type"), item_kind);
+                assert_eq!(string(&item, "id"), ids[index].as_deref().unwrap());
+                assert_eq!(string(&item, "status"), if item_incomplete { "incomplete" } else { "completed" });
+                assert_eq!(joined[index], text);
+                assert_eq!(done_text[index].as_deref(), Some(text));
+                if is_call {
+                    assert_eq!(string(&item, "name"), "read");
+                    assert_eq!(string(&item, "arguments"), text);
+                    if let Block::Call { id, .. } = block {
+                        assert_eq!(string(&item, "call_id"), id);
+                    }
+                } else {
+                    let part = parts[index].as_ref().expect("content part done");
+                    assert_py_eq(item.get("content").unwrap(), &Value::List(vec![part.clone()]));
+                }
+                items[index] = Some(item);
+                done_items += 1;
+            }
+            other => panic!("unexpected event {other}"),
+        }
     }
+    assert_eq!(done_items, turn.blocks.len());
+    let items: Vec<Value> = items.into_iter().map(Option::unwrap).collect();
     let status = if incomplete { "incomplete" } else { "completed" };
     let reply = events.next(&format!("response.{status}")).get("response").unwrap();
     assert!(events.0.is_empty());

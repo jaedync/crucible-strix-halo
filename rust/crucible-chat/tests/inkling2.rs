@@ -766,7 +766,7 @@ fn length_discards_every_partial_header_between_inkling_calls() {
             parser.feed(&header[split..end]);
             let result = parser.finish("length");
             assert_eq!(result.content, "ok", "cut {end} split {split}");
-            assert!(result.tail_content.is_empty());
+            assert!(result.tail_content.is_empty(), "cut {end} split {split}");
             assert_eq!(result.finish_reason, "length");
             assert_eq!(parser.finish("stop").finish_reason, "length");
         }
@@ -983,4 +983,125 @@ proptest! {
             prop_assert_eq!(one.finish_reason, other.finish_reason);
         }
     }
+}
+
+#[test]
+fn length_flushes_ordinary_prose_between_headers_and_holds_partial_tags() {
+    let prose = "ordinary prose after the model header";
+    let text = format!("{MESSAGE_MODEL}{prose}");
+    let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+    for split in bounds {
+        let mut parser = Inkling2StreamParser::new();
+        let first = parser.feed(&text[..split]);
+        let second = parser.feed(&text[split..]);
+        let mut streamed = String::new();
+        streamed.push_str(&first.content);
+        streamed.push_str(&second.content);
+        let done = parser.finish("length");
+        assert_eq!(done.content, prose, "split {split}");
+        assert_eq!(done.finish_reason, "length", "split {split}");
+        streamed.push_str(&done.tail_content);
+        assert_eq!(streamed, prose, "split {split}");
+    }
+    for tag in [
+        "<",
+        "<|",
+        "<|content_",
+        "<|content_invoke_tool_jso",
+        "<|content_thinking",
+        "<|content_tool_err",
+        "<|content_model_end_sam",
+        "<|end_mess",
+        "<|message_mod",
+    ] {
+        let text = format!("{MESSAGE_MODEL}plain words{tag}");
+        let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+        for split in bounds {
+            let mut parser = Inkling2StreamParser::new();
+            let first = parser.feed(&text[..split]);
+            let second = parser.feed(&text[split..]);
+            let mut streamed = String::new();
+            streamed.push_str(&first.content);
+            streamed.push_str(&second.content);
+            let done = parser.finish("length");
+            streamed.push_str(&done.tail_content);
+            assert_eq!(done.content, "plain words", "tag {tag} split {split}");
+            assert_eq!(streamed, "plain words", "tag {tag} split {split}");
+            assert!(!done.content.contains("<|"), "leaked a partial tag: {}", done.content);
+        }
+    }
+    for tag in ["<", "<|", "<|content_", "<|message_mod", "<|end_mess"] {
+        let mut parser = Inkling2StreamParser::new();
+        let _ = parser.feed(&format!("<|content_text|>ok<|end_message|>{tag}"));
+        let done = parser.finish("length");
+        assert_eq!(done.content, "ok", "tag {tag}");
+    }
+    let mut marker = Inkling2StreamParser::new();
+    let _ = marker.feed(MESSAGE_MODEL);
+    let done = marker.finish("length");
+    assert!(done.content.is_empty());
+    assert!(done.tail_content.is_empty());
+
+    let prose = "plain words é😀";
+    for suffix in ["", "<", "<|content_", "<|end_mess", "<|content_model_end_sam"] {
+        let text = format!("{MESSAGE_MODEL}{prose}{suffix}");
+        for width in [1usize, 2, 3, 5, 11] {
+            let mut parser = Inkling2StreamParser::new();
+            let chars: Vec<char> = text.chars().collect();
+            let mut streamed = String::new();
+            for chunk in chars.chunks(width) {
+                let piece: String = chunk.iter().collect();
+                streamed.push_str(&parser.feed(&piece).content);
+            }
+            let done = parser.finish("length");
+            assert_eq!(done.content, prose, "suffix {suffix:?} width {width}");
+            streamed.push_str(&done.tail_content);
+            assert_eq!(streamed, prose, "suffix {suffix:?} width {width}");
+            let again = parser.finish("length");
+            assert_eq!(again.content, prose);
+            assert!(again.tail_content.is_empty());
+        }
+    }
+}
+
+#[test]
+fn message_model_ordinary_lt_prose_strips_marker_while_fake_header_keeps_parity() {
+    // Ordinary prose with `<` after `<|message_model|>` strips the marker across all chunk splits.
+    for (input, expected) in [
+        (format!("{CONTENT_TEXT}ok{END_MESSAGE}{MESSAGE_MODEL}x < y and z"), "okx < y and z"),
+        (format!("{CONTENT_TEXT}ok{END_MESSAGE}{MESSAGE_MODEL}x < y <|content_th"), "okx < y "),
+    ] {
+        let bounds: Vec<usize> = input.char_indices().map(|(i, _)| i).chain([input.len()]).collect();
+        for split in bounds {
+            let mut parser = Inkling2StreamParser::new();
+            let mut streamed = parser.feed(&input[..split]).content;
+            streamed.push_str(&parser.feed(&input[split..]).content);
+            let done = parser.finish("length");
+            streamed.push_str(&done.tail_content);
+            assert_eq!(done.content, expected, "input={input:?} split={split}");
+            assert_eq!(streamed, expected, "input={input:?} split={split}");
+            assert!(!done.content.contains(MESSAGE_MODEL), "leaked marker: {:?}", done.content);
+        }
+        for width in [1usize, 2, 3, 5, 13] {
+            let mut parser = Inkling2StreamParser::new();
+            let chars: Vec<char> = input.chars().collect();
+            let mut streamed = String::new();
+            for chunk in chars.chunks(width) {
+                let piece: String = chunk.iter().collect();
+                streamed.push_str(&parser.feed(&piece).content);
+            }
+            let done = parser.finish("length");
+            streamed.push_str(&done.tail_content);
+            assert_eq!(done.content, expected, "input={input:?} width={width}");
+            assert_eq!(streamed, expected, "input={input:?} width={width}");
+        }
+    }
+
+    // Malformed header name followed by `<not_a_tag>` preserves raw fallback and chunk-split parity.
+    let fake = "<|message_model|>fake_hdr<not_a_tag><|content_text|>after<|end_message|>";
+    let one = run_stream(&[fake.to_string()]);
+    let chars: Vec<String> = fake.chars().map(|c| c.to_string()).collect();
+    let many = run_stream(&chars);
+    assert_eq!(one, many);
+    assert_eq!(one.final_content, "<|message_model|>fake_hdr<not_a_tag>after");
 }
