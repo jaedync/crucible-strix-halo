@@ -1,0 +1,551 @@
+{
+  "spec": "convCacheDiskStage.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5",
+  "invariants": [
+    "byteConservation",
+    "budgetCeiling",
+    "hostReserveOnSave",
+    "sharedChunkSafety",
+    "retentionProtected",
+    "evictionOrderSound",
+    "speculativeFrontiers",
+    "tenantIsolation",
+    "consumerCompatAgreement",
+    "mtpStateSound",
+    "stageRoomSound",
+    "noStagedOrQueueLeak",
+    "stageWaitCauseSound",
+    "readQueueFifoFairness",
+    "directSpillPreflight",
+    "oversizedReadMonotonic",
+    "memAvailableFloor",
+    "makeRoomUnallocEvict",
+    "readAheadNoDrop"
+  ],
+  "covers": [
+    {
+      "path": "engine/serve/batch_conversation_cache.h",
+      "what": "BatchCacheFrontiers, BatchFrontierResume, BatchCacheMtpState, BatchCacheConsumerCompatible, BatchCacheRejectWord, SlotFrontierFits, HostReserve, SpillBudgetRoom, DirectRoom, Find, FindTail, FindLongestPrefix, Capture, CaptureTail, KeepInSlot, Touch, SetResident, MakeRoom, Hold, Plan, Admit, SpillVictims, HandVictims, Freed, and InstallOutside."
+    },
+    {
+      "path": "engine/serve/batch_state_disk.h",
+      "what": "DiskStateFits, StageWaitCause, StageRoom, ReadRoom, BatchReadQueue, DiskKeepsRope, and BatchDiskTier (Spill, Holds, StageWith, Take, Consume, SpillDirect, DirectRefusal, Skip)."
+    },
+    {
+      "path": "engine/runtime/conversation_cache.h",
+      "what": "PrefixCache Insert, FindEntry, ReserveHost, Reinsert, and Evict."
+    },
+    {
+      "path": "engine/runtime/snapshot_bytes.h",
+      "what": "SnapshotBytes::OwnBytes shared-chunk ownership and kept-owner exclusion."
+    },
+    {
+      "path": "engine/serve/batch_prefix_disk.h",
+      "what": "OpenDisk wiring (HostFloor, SpillSlack, DirectMargin, SetOutside, SetQueued) and Stage MakeRoom/ReadRoom admission."
+    },
+    {
+      "path": "engine/serve/batch_prefix_save.h",
+      "what": "Release, Handover, Capture, and Tail calls passing HostAvailable to BatchConversationCache."
+    },
+    {
+      "path": "engine/runtime/conversation_admission.h",
+      "what": "ConversationAdmission::ForPrompt grid alignment."
+    },
+    {
+      "path": "engine/runtime/conversation_resume.h",
+      "what": "ConversationPolicy tenant equality and ConversationPromptCompatible."
+    },
+    {
+      "path": "engine/runtime/rope_policy.h",
+      "what": "RopeTenant and RopeTenantMode for YaRN tenant isolation."
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "Verify the 16 header contract invariants at commit 8dd7a77. Test the three unallocated-read and read-ahead findings separately.",
+      "invariants": [
+        "byteConservation",
+        "budgetCeiling",
+        "hostReserveOnSave",
+        "sharedChunkSafety",
+        "retentionProtected",
+        "evictionOrderSound",
+        "speculativeFrontiers",
+        "tenantIsolation",
+        "consumerCompatAgreement",
+        "mtpStateSound",
+        "stageRoomSound",
+        "noStagedOrQueueLeak",
+        "stageWaitCauseSound",
+        "readQueueFifoFairness",
+        "directSpillPreflight",
+        "oversizedReadMonotonic"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "sync-unalloc-save",
+      "why": "Finding 1: Capture/CaptureTail receives raw HostAvailable without subtracting UnallocatedReadBytes, so a concurrent host save plus reader allocation drives MemAvailable below kStageKeepFree.",
+      "expect": {
+        "violates": "memAvailableFloor"
+      }
+    },
+    {
+      "name": "sync-unalloc-read",
+      "why": "Finding 2: Stage calls MakeRoom with HostAvailable + QueuedBytes without subtracting UnallocatedReadBytes, so MakeRoom evicts nothing and ReadRoom spuriously refuses.",
+      "expect": {
+        "violates": "makeRoomUnallocEvict"
+      }
+    },
+    {
+      "name": "sync-readahead-nospill",
+      "why": "Finding 3: OnEvicted returns early when spill_ is unset, skipping read_ahead_evicted_ and dropping the live resume point without reinsertion.",
+      "expect": {
+        "violates": "readAheadNoDrop"
+      }
+    },
+    {
+      "name": "fixed",
+      "why": "Subtract UnallocatedReadBytes in save and MakeRoom admission and invoke read_ahead_evicted_ even without spill_. All 19 safety invariants hold.",
+      "replace": [
+        {
+          "from": "pure val FIX_UNALLOC_SAVE = false",
+          "to": "pure val FIX_UNALLOC_SAVE = true"
+        },
+        {
+          "from": "pure val FIX_UNALLOC_READ = false",
+          "to": "pure val FIX_UNALLOC_READ = true"
+        },
+        {
+          "from": "pure val FIX_READAHEAD_NOSPILL = false",
+          "to": "pure val FIX_READAHEAD_NOSPILL = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-ledger-writer-leak",
+      "mirrors": "state_disk_io.h:53 omits job.keep.reset() on writer completion, leaking SnapshotMemoryLedger bytes.",
+      "replace": [
+        {
+          "from": "ledgerNet: w.ledgerNet - done.bytes,",
+          "to": "ledgerNet: w.ledgerNet,"
+        }
+      ],
+      "expect": {
+        "violates": "byteConservation"
+      }
+    },
+    {
+      "name": "mutant-oom-lease-leak",
+      "mirrors": "batch_conversation_cache.h:337,384 leaks MemoryLease when create() throws bad_alloc.",
+      "replace": [
+        {
+          "from": "val oomLeaseDelta = 0",
+          "to": "val oomLeaseDelta = bytes"
+        }
+      ],
+      "expect": {
+        "violates": "byteConservation"
+      }
+    },
+    {
+      "name": "mutant-budget-ignore",
+      "mirrors": "conversation_cache.h:158 skips budget overage calculation in ReserveHost.",
+      "replace": [
+        {
+          "from": "val over = if (checkBudget and curBytes + outBytes + bytes > w.budget)",
+          "to": "val over = if (false and checkBudget and curBytes + outBytes + bytes > w.budget)"
+        }
+      ],
+      "expect": {
+        "violates": "budgetCeiling"
+      }
+    },
+    {
+      "name": "mutant-slack-ignore",
+      "mirrors": "batch_conversation_cache.h:183 ignores spill_slack ceiling in SpillBudgetRoom.",
+      "replace": [
+        {
+          "from": "if (ceiling > held) ceiling - held else 0",
+          "to": "999"
+        }
+      ],
+      "expect": {
+        "violates": "budgetCeiling"
+      }
+    },
+    {
+      "name": "mutant-host-floor-drop",
+      "mirrors": "batch_conversation_cache.h:172 returns host_reserve_ instead of max(host_reserve_, host_floor_).",
+      "replace": [
+        {
+          "from": "pure def hostReserveEff(w: World): int = max2(w.hostReserve, w.hostFloor)",
+          "to": "pure def hostReserveEff(w: World): int = w.hostReserve"
+        }
+      ],
+      "expect": {
+        "violates": "hostReserveOnSave"
+      }
+    },
+    {
+      "name": "mutant-direct-margin-drop",
+      "mirrors": "batch_conversation_cache.h:191 omits direct_margin_ in DirectRoom.",
+      "replace": [
+        {
+          "from": "val keep = hostReserveEff(w) + w.directMargin",
+          "to": "val keep = hostReserveEff(w)"
+        }
+      ],
+      "expect": {
+        "violates": "hostReserveOnSave"
+      }
+    },
+    {
+      "name": "mutant-kept-chunks-freed",
+      "mirrors": "batch_conversation_cache.h:1325 ignores share.kept when computing Freed bytes.",
+      "replace": [
+        {
+          "from": "val ownChunks = e.chunks.filter(c =>\n      chunkRefCount(w.entries, w.writerQueue, w.pdLeaseChunks, c) <= 1 and not(kept.contains(c))",
+          "to": "val ownChunks = e.chunks.filter(c =>\n      chunkRefCount(w.entries, w.writerQueue, w.pdLeaseChunks, c) <= 1"
+        }
+      ],
+      "expect": {
+        "violates": "sharedChunkSafety"
+      }
+    },
+    {
+      "name": "mutant-shared-early-free",
+      "mirrors": "snapshot_bytes.h:581 releases shared chunk bytes even while another live owner still holds them.",
+      "replace": [
+        {
+          "from": "// Non-spilled victim leaves cache: release only chunks with no remaining owner.\n              val liveAfter = allLiveChunks(st.entries, st.q, w.pdLeaseChunks)\n              val releasedChunks = v.chunks.filter(c => not(liveAfter.contains(c)))",
+          "to": "// Non-spilled victim leaves cache: release only chunks with no remaining owner.\n              val liveAfter = allLiveChunks(st.entries, st.q, w.pdLeaseChunks)\n              val releasedChunks = v.chunks"
+        }
+      ],
+      "expect": {
+        "violates": "sharedChunkSafety"
+      }
+    },
+    {
+      "name": "mutant-evict-held",
+      "mirrors": "batch_conversation_cache.h:1280 drops Held(item) protection in Admit.",
+      "replace": [
+        {
+          "from": "if (isHeld(w, e)) T_KEPT",
+          "to": "if (false and isHeld(w, e)) T_KEPT"
+        }
+      ],
+      "expect": {
+        "violates": "retentionProtected"
+      }
+    },
+    {
+      "name": "mutant-evict-pd-leased",
+      "mirrors": "batch_conversation_cache.h:1004,1280 drops PdLeased protection in Admit and Insert.",
+      "replace": [
+        {
+          "from": "else if (isPdLeased(w, e)) T_KEPT",
+          "to": "else if (false and isPdLeased(w, e)) T_KEPT"
+        },
+        {
+          "from": "acc or (isPdLeased(adm.w, e) and (e.key == k or (adm.deferredTier >= 0 and e.key == adm.deferredKey)))",
+          "to": "acc or false"
+        }
+      ],
+      "expect": {
+        "violates": "retentionProtected"
+      }
+    },
+    {
+      "name": "mutant-downgrade-shared",
+      "mirrors": "batch_conversation_cache.h:313,353 drops HasSharedKey refusal on Session overwrite.",
+      "replace": [
+        {
+          "from": "else if (not(shared) and hasSharedKey(w.entries, k))",
+          "to": "else if (false and not(shared) and hasSharedKey(w.entries, k))"
+        }
+      ],
+      "expect": {
+        "violates": "retentionProtected"
+      }
+    },
+    {
+      "name": "mutant-resident-evicts-live",
+      "mirrors": "batch_conversation_cache.h:1288 allows a resident save to evict non-superseded entries.",
+      "replace": [
+        {
+          "from": "else if (resident and baseTier > T_SUPERSEDED) T_KEPT",
+          "to": "else if (false and resident and baseTier > T_SUPERSEDED) T_KEPT"
+        }
+      ],
+      "expect": {
+        "violates": "retentionProtected"
+      }
+    },
+    {
+      "name": "mutant-spill-superseded",
+      "mirrors": "batch_conversation_cache.h:927 sends kSuperseded and kCopy victims to the spill hook.",
+      "replace": [
+        {
+          "from": "val spillRuns = w.spillEnabled and eligibleSpill",
+          "to": "val spillRuns = w.spillEnabled"
+        }
+      ],
+      "expect": {
+        "violates": "evictionOrderSound"
+      }
+    },
+    {
+      "name": "mutant-spec-takes-waiting",
+      "mirrors": "batch_conversation_cache.h:1289 allows speculative saves to evict kWaiting and kProbation.",
+      "replace": [
+        {
+          "from": "else if (speculative and (baseTier == T_WAITING or baseTier == T_PROBATION or e.key == floorKey)) T_KEPT",
+          "to": "else if (false and speculative and (baseTier == T_WAITING or baseTier == T_PROBATION or e.key == floorKey)) T_KEPT"
+        }
+      ],
+      "expect": {
+        "violates": "evictionOrderSound"
+      }
+    },
+    {
+      "name": "mutant-oom-no-unmark",
+      "mirrors": "batch_conversation_cache.h:337,384 skips Unmark on bad_alloc, leaving older entries superseded.",
+      "replace": [
+        {
+          "from": "val restored = unmarkSuperseded(adm.w.entries, sup.newlyMarked)\n        val fbLost",
+          "to": "val restored = adm.w.entries\n        val fbLost"
+        }
+      ],
+      "expect": {
+        "violates": "evictionOrderSound"
+      }
+    },
+    {
+      "name": "mutant-frontier-loses-shared",
+      "mirrors": "batch_conversation_cache.h:47 downgrades own == common frontier from Shared to Session.",
+      "replace": [
+        {
+          "from": "val ownIsShared = common == own",
+          "to": "val ownIsShared = false"
+        }
+      ],
+      "expect": {
+        "violates": "speculativeFrontiers"
+      }
+    },
+    {
+      "name": "mutant-spec-supersedes",
+      "mirrors": "batch_conversation_cache.h:359 lets speculative saves supersede older Session entries.",
+      "replace": [
+        {
+          "from": "val doSup = not(speculative)",
+          "to": "val doSup = true"
+        }
+      ],
+      "expect": {
+        "violates": "speculativeFrontiers"
+      }
+    },
+    {
+      "name": "mutant-cross-tenant-find",
+      "mirrors": "conversation_cache.h:47 omits policy/tenant equality in FindEntry.",
+      "replace": [
+        {
+          "from": "val sameTenant = keyTenant(e.key) == qTenant",
+          "to": "val sameTenant = true"
+        }
+      ],
+      "expect": {
+        "violates": "tenantIsolation"
+      }
+    },
+    {
+      "name": "mutant-yarn-to-disk",
+      "mirrors": "batch_state_disk.h:215 skips DiskKeepsRope check, admitting YaRN tenants to disk.",
+      "replace": [
+        {
+          "from": "pure def diskKeepsRope(k: int): bool = keyTenant(k) != 2",
+          "to": "pure def diskKeepsRope(k: int): bool = true"
+        }
+      ],
+      "expect": {
+        "violates": "tenantIsolation"
+      }
+    },
+    {
+      "name": "mutant-reject-word-mismatch",
+      "mirrors": "batch_conversation_cache.h:99 skips above_limit in BatchCacheRejectWord.",
+      "replace": [
+        {
+          "from": "else if (resLen > min2(stable, warmup)) \"above_limit\"",
+          "to": "else if (false and resLen > min2(stable, warmup)) \"above_limit\""
+        }
+      ],
+      "expect": {
+        "violates": "consumerCompatAgreement"
+      }
+    },
+    {
+      "name": "mutant-disk-tail-no-replay",
+      "mirrors": "batch_state_disk.h:41 omits query.replay check for generated tails in DiskStateFits.",
+      "replace": [
+        {
+          "from": "if (not(promptOnly)) replay and keyLength + 1 <= prompt",
+          "to": "if (not(promptOnly)) keyLength + 1 <= prompt"
+        }
+      ],
+      "expect": {
+        "violates": "consumerCompatAgreement"
+      }
+    },
+    {
+      "name": "mutant-mtp-partial-accept",
+      "mirrors": "batch_conversation_cache.h:78 accepts partial mpos without mpos == length - 1 in BatchCacheMtpState.",
+      "replace": [
+        {
+          "from": "val held = resLen > 0 and haveCarry and mpos == resLen - 1 and pending == 0",
+          "to": "val held = resLen > 0 and pending == 0"
+        }
+      ],
+      "expect": {
+        "violates": "mtpStateSound"
+      }
+    },
+    {
+      "name": "mutant-stage-cap-drop",
+      "mirrors": "batch_state_disk.h:100 drops kStageCap ceiling in StageRoom.",
+      "replace": [
+        {
+          "from": "min2(STAGE_CAP, staged + extra)",
+          "to": "staged + extra"
+        }
+      ],
+      "expect": {
+        "violates": "stageRoomSound"
+      }
+    },
+    {
+      "name": "mutant-readroom-no-wait",
+      "mirrors": "batch_state_disk.h:116 returns Refuse instead of Wait when pending writer bytes make room.",
+      "replace": [
+        {
+          "from": "else if (pending > 0 and staged + bytes <= stageRoom(staged, available + pending, reserve, unallocated)) \"wait\"",
+          "to": "else if (false and pending > 0) \"wait\""
+        }
+      ],
+      "expect": {
+        "violates": "stageRoomSound"
+      }
+    },
+    {
+      "name": "mutant-fail-leaks-staged",
+      "mirrors": "state_disk_io.h:497 omits removing failed read from stagedReads, leaking staged bytes.",
+      "replace": [
+        {
+          "from": "val nextReads = w.stagedReads.select(x => x.key != k)\n        val refund = if (r.allocated) r.bytes else 0",
+          "to": "val nextReads = w.stagedReads\n        val refund = if (r.allocated) r.bytes else 0"
+        }
+      ],
+      "expect": {
+        "violates": "noStagedOrQueueLeak"
+      }
+    },
+    {
+      "name": "mutant-wait-cause-freeing",
+      "mirrors": "batch_state_disk.h:73 classifies Reading/freeing as reader instead of room.",
+      "replace": [
+        {
+          "from": "if (state == \"reading\") (if (reason == \"writing\") \"writer\" else if (reason == \"freeing\") \"room\" else \"reader\")",
+          "to": "if (state == \"reading\") (if (reason == \"writing\") \"writer\" else \"reader\")"
+        }
+      ],
+      "expect": {
+        "violates": "stageWaitCauseSound"
+      }
+    },
+    {
+      "name": "mutant-queue-nonhead-takes",
+      "mirrors": "batch_state_disk.h:157 drops position == 0 guard in BatchReadQueue::MayTake.",
+      "replace": [
+        {
+          "from": "pos == 0 and not(tokenPrefix(pointKey, readerKey)) and (not(inSlot) or keyLen(pointKey) >= MIN_TOKENS)",
+          "to": "not(tokenPrefix(pointKey, readerKey)) and (not(inSlot) or keyLen(pointKey) >= MIN_TOKENS)"
+        }
+      ],
+      "expect": {
+        "violates": "readQueueFifoFairness"
+      }
+    },
+    {
+      "name": "mutant-direct-on-policy",
+      "mirrors": "batch_state_disk.h:526 admits policy refusals in BatchDiskTier::DirectRefusal.",
+      "replace": [
+        {
+          "from": "Set(\"protected\", \"host\", \"memory\", \"budget\").contains(refused)",
+          "to": "Set(\"protected\", \"host\", \"memory\", \"budget\", \"policy\").contains(refused)"
+        }
+      ],
+      "expect": {
+        "violates": "directSpillPreflight"
+      }
+    },
+    {
+      "name": "mutant-oversized-bypasses-normal",
+      "mirrors": "batch_conversation_cache.h:496 drops staged <= room check, letting two normal reads bypass budget.",
+      "replace": [
+        {
+          "from": "val checkBudget = bytes <= room and staged <= room",
+          "to": "val checkBudget = bytes <= room and staged == 0"
+        }
+      ],
+      "expect": {
+        "violates": "oversizedReadMonotonic"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 210,
+    "steps": 12,
+    "seed": "0xcafe",
+    "witnesses": [
+      "witnessSharedChunkSave",
+      "witnessOomDeferredFallback",
+      "witnessPdLeaseBlocks",
+      "witnessSpillSlackWriter",
+      "witnessDirectRoom",
+      "witnessTightSaveRefused",
+      "witnessSharedDowngradeRefused",
+      "witnessSpecHeaderSaved",
+      "witnessResidentCopy",
+      "witnessHoldProtects",
+      "witnessKeepInSlot",
+      "witnessStaleEvicted",
+      "witnessTouchProves",
+      "witnessFrontiersSameCell",
+      "witnessFrontiersHeader",
+      "witnessCompatRejectAll",
+      "witnessCompatTailFits",
+      "witnessCompatTailExact",
+      "witnessMtpReject",
+      "witnessMtpValid",
+      "witnessWaitCauseFreeing",
+      "witnessOversizedCheck",
+      "witnessTenantIsolation",
+      "witnessYarnRefusedDisk",
+      "witnessStageReadConsume",
+      "witnessStageReadFail",
+      "witnessStageCapProbe",
+      "witnessDirectSpillQueued",
+      "witnessDirectSpillWriting",
+      "witnessFinding1MemFloor",
+      "witnessFinding2SpuriousRefuse",
+      "witnessFinding3ReadAheadDrop"
+    ]
+  }
+}
