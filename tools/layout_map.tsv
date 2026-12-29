@@ -84,6 +84,7 @@ engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2
 engine/runtime/confidence.h	engine/runtime/confidence.h	runtime	Per-trace confidence and early stopping.	Tests: tests/confidence_test.cpp.
 engine/runtime/deepconf_readout.h	engine/runtime/deepconf_readout.h	runtime	Mapped target scores and lazy exact retries.	Tests: tests/runtime/deepconf_gpu_test.hip.
 engine/runtime/deepconf_device.h	engine/runtime/deepconf_device.h	runtime/device	Shared HIP and CPU confidence reductions.	Tests: tests/runtime/deepconf_gpu_test.hip.
+engine/runtime/pixel_staging.h	engine/runtime/pixel_staging.h	runtime/device	Shared FN-09 staging-root confinement and openat helper for multimodal pixel files.	Tests: tests/pixel_staging_test.cpp, tests/multimodal_test.cpp.
 engine/runtime/dflash_accept.h	engine/runtime/dflash_accept.h	runtime	Shared linear and tree target verification and sparse rejection sampling.	Tests: tests/dflash_tree_test.cpp.
 engine/runtime/pass_wait.h	engine/runtime/pass_wait.h	runtime	Shared host sleep-wait for long prompt passes across all model plugins.	Leaf (tools/layout.py LEAVES); tests: tests/runtime/pass_wait_test.cc, tests/nemochonk/test_prompt_pass.cc.
 engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.

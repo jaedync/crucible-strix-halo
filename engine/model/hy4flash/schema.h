@@ -30,13 +30,10 @@ inline void Require(bool ok, const std::string& field) {
 }
 
 inline std::string ReadConfig(const std::string& path) {
-  std::ifstream file(path, std::ios::binary | std::ios::ate);
-  const auto length = file.tellg();
-  Require(length > 0 && length <= (1 << 20), "config.json size");
-  std::string data(static_cast<size_t>(length), char{});
-  file.seekg(0);
-  Require(bool(file.read(data.data(), length)), "config.json");
-  return data;
+  constexpr size_t kMaxConfigBytes = size_t(1) << 20;
+  auto data = st::ReadRegularFileBounded(path, kMaxConfigBytes);
+  Require(data.has_value() && !data->empty(), "config.json");
+  return std::move(*data);
 }
 
 namespace config {

@@ -4,6 +4,7 @@
 
 #include "schema.h"
 #include "../../exl3/safetensors.h"
+#include "../../runtime/pixel_staging.h"
 #include "../../runtime/sha256.h"
 
 #include <fcntl.h>
@@ -147,17 +148,16 @@ inline std::string ComputeImageDigest(int height, int width, const uint8_t* rgb,
   return hash.HexDigest();
 }
 
-// O_NONBLOCK prevents a FIFO from blocking open() before S_ISREG rejects it.
+// OpenBelowStaging confines reads to staging roots without following intermediate symlinks or blocking on FIFOs.
 // Error messages omit host paths so private paths never leak into client responses.
 inline int OpenImageFile(const ImageInput& img) {
-  const int fd = ::open(img.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  if (fd < 0) throw std::runtime_error("NemoChonk: an image file could not be opened");
   struct stat info {};
-  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 || size_t(info.st_size) != img.Bytes()) {
-    ::close(fd);
+  st::FdGuard file = crucible::OpenBelowStaging(img.path, &info);
+  if (file.Get() < 0) throw std::runtime_error("NemoChonk: an image file could not be opened");
+  if (info.st_size < 0 || size_t(info.st_size) != img.Bytes()) {
     throw std::runtime_error("NemoChonk: an image file is not a regular file of height * width * 3 bytes");
   }
-  return fd;
+  return file.Release();
 }
 
 inline std::vector<uint8_t> ReadImageFdAndVerify(int fd, const ImageInput& img) {
@@ -258,6 +258,8 @@ inline void ValidateImages(const std::vector<ImageInput>& images, std::span<cons
     if (img.path.empty() || img.path.size() > kVisionMaxImagePath || img.path.front() != '/' ||
         img.path.find('\0') != std::string::npos)
       throw std::runtime_error("NemoChonk: image path must be a valid absolute path");
+    if (!crucible::SplitStagingPath(img.path))
+      throw std::runtime_error("NemoChonk: an image file could not be opened");
     if (!IsValidHex64(img.digest))
       throw std::runtime_error("NemoChonk: image digest must be 64 hex characters");
     const int span = img.SpanTokens();

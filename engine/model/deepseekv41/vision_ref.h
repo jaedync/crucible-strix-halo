@@ -24,6 +24,7 @@
 
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
+#include "../../runtime/pixel_staging.h"
 #include "../../runtime/sha256.h"
 #include "config.h"
 #include "pack_reader.h"
@@ -97,16 +98,15 @@ inline std::string ComputeDsv41ImageDigest(int height, int width, const uint8_t*
 }
 
 // Error messages omit filesystem paths so internal paths never leak to clients or logs.
-// O_NONBLOCK prevents a FIFO (named pipe) from blocking the serve loop before S_ISREG rejects it.
+// OpenBelowStaging confines reads to staging roots without following intermediate symlinks or blocking on FIFOs.
 inline int OpenDsv41ImageFile(const Dsv41ImageInput& image) {
-  const int fd = ::open(image.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  if (fd < 0) throw std::runtime_error("deepseekv41 vision: an image file could not be opened");
   struct stat info {};
-  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || static_cast<size_t>(info.st_size) != image.Bytes()) {
-    ::close(fd);
+  st::FdGuard file = crucible::OpenBelowStaging(image.path, &info);
+  if (file.Get() < 0) throw std::runtime_error("deepseekv41 vision: an image file could not be opened");
+  if (info.st_size < 0 || static_cast<size_t>(info.st_size) != image.Bytes()) {
     throw std::runtime_error("deepseekv41 vision: an image file is not a regular file of height * width * 3 bytes");
   }
-  return fd;
+  return file.Release();
 }
 
 inline void CheckDsv41ImageFile(const Dsv41ImageInput& image) { ::close(OpenDsv41ImageFile(image)); }
@@ -277,6 +277,9 @@ inline void CheckDsv41Images(std::span<const Dsv41ImageInput> images, std::span<
     if (img.path.empty() || img.path.front() != '/' || img.path.size() > kDsv41MaxImagePath ||
         img.path.find('\0') != std::string::npos) {
       throw std::runtime_error("deepseekv41 vision: image path must be absolute and at most 4096 bytes");
+    }
+    if (!crucible::SplitStagingPath(img.path)) {
+      throw std::runtime_error("deepseekv41 vision: an image file could not be opened");
     }
     if (!IsHex64(img.digest)) {
       throw std::runtime_error("deepseekv41 vision: image digest must be 64 hex characters");

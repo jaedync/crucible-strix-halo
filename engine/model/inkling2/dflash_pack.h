@@ -212,20 +212,27 @@ inline void PreadExact(int fd, uint64_t offset, void* dst, size_t bytes, const s
   }
 }
 
-}  // namespace dflash_detail
-
-inline DFlashSafetensorsHeader OpenAndReadDFlashHeader(const std::string& path, dflash_detail::ScopedFd& fd_out) {
-  dflash_detail::ScopedFd f(path);
+inline DFlashSafetensorsHeader ReadHeaderFromFd(const ScopedFd& f, const std::string& origin) {
+  if (f.size < 8) {
+    throw std::runtime_error("inkling2 dflash: bad header length");
+  }
   uint8_t len8[8];
-  dflash_detail::PreadExact(f.fd, 0, len8, sizeof(len8), st::BaseName(path));
+  PreadExact(f.fd, 0, len8, sizeof(len8), st::BaseName(origin));
   uint64_t n = 0;
   for (int i = 7; i >= 0; --i) n = (n << 8) | len8[i];
   if (n == 0 || n > (64ULL << 20) || n > f.size - 8) {
     throw std::runtime_error("inkling2 dflash: bad header length");
   }
   std::string json(size_t(n), '\0');
-  dflash_detail::PreadExact(f.fd, 8, json.data(), size_t(n), st::BaseName(path));
-  DFlashSafetensorsHeader h = ParseDFlashSafetensorsHeader(json, n, f.size, path);
+  PreadExact(f.fd, 8, json.data(), size_t(n), st::BaseName(origin));
+  return ParseDFlashSafetensorsHeader(json, n, f.size, origin);
+}
+
+}  // namespace dflash_detail
+
+inline DFlashSafetensorsHeader OpenAndReadDFlashHeader(const std::string& path, dflash_detail::ScopedFd& fd_out) {
+  dflash_detail::ScopedFd f(path);
+  DFlashSafetensorsHeader h = dflash_detail::ReadHeaderFromFd(f, path);
   fd_out = std::move(f);
   return h;
 }

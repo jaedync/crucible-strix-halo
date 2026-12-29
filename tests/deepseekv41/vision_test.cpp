@@ -35,7 +35,7 @@ std::vector<uint8_t> MakeDeterministicRgb(int height, int width, uint32_t seed) 
 
 std::filesystem::path MakeTempDir(const std::string& tag) {
   const std::filesystem::path p =
-      std::filesystem::current_path() / ".tmp" / ("dsv41_vis_test_" + tag + "_" + std::to_string(::getpid()));
+      std::filesystem::temp_directory_path() / ("dsv41_vis_test_" + tag + "_" + std::to_string(::getpid()));
   std::filesystem::remove_all(p);
   std::filesystem::create_directories(p);
   return p;
