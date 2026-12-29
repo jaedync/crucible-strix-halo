@@ -145,6 +145,7 @@ pub struct CompletionResponse {
     place: Option<choices::Place>,
     /// True when the engine ended generation due to max_tokens (distinct from streamed tool fallback).
     upstream_truncated: bool,
+    pub(crate) capture_finish: u8,
     /// The parts of the output that are complete or went out. A new part starts the tool loop guard again.
     call_parts: usize,
     /// The tool loop guard ended the generation inside a held call.
@@ -370,6 +371,7 @@ impl CompletionResponse {
             retried: None,
             place: None,
             upstream_truncated: false,
+            capture_finish: 0,
             call_parts: 0,
             looped: false,
         })
@@ -1063,6 +1065,14 @@ impl CompletionResponse {
         if let Some(session_key) = wire.jobs.last().and_then(|j| j.session_key()) {
             service.backend.record_finish_outcome(session_key, &reason);
         }
+        // Capture the client-visible result after stop filtering, tool parsing and retries.
+        self.capture_finish = match reason.as_str() {
+            "stop" => 1,
+            "length" => 2,
+            "tool_calls" => 3,
+            "content_filter" => 4,
+            _ => 0,
+        };
         let draft = crate::timings::draft_counters(&wire.jobs, event, n);
         let timing = crate::timings::timings(&wire.jobs, self.prompt_count, n, cached.as_ref(), None, draft.as_ref());
         let mut timing = timing.map(|t| dict! {"timings" => Value::Dict(t)});

@@ -1,6 +1,11 @@
 //! Native draft vocabulary capture (`--draft-capture DIR`, `--draft-capture-mode`, `--draft-stats`).
-//! Mirrors v0.42.13 `server/draft_capture.py` (counts mode, tokens spool mode, leak canary, flock, migration).
+//! Counts and per-token acceptance are separate from opt-in private token spools.
 pub mod canary;
+mod spool;
+pub use spool::{
+    read_spool, spool_header, CaptureModel, SpoolRecord, TurnMetadata, RECORD_HEADER_SIZE, SPOOL_MAGIC, SPOOL_V2_MAGIC,
+    SPOOL_V3_MAGIC,
+};
 pub mod stats;
 
 use crucible_chat::pyjson;
@@ -10,39 +15,39 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Fail, Res};
 use crate::service::Capture;
+use crate::traits::LEGACY_VOCAB;
 use canary::{
     canary as canary_str, canary_bytes, create_temp_private, day_start_epoch, format_utc_day, open_nofollow,
     refuse_inside_git_tree, shield_folder, utime_ns_nofollow, write_day_file,
 };
 use stats::DraftStats;
 
-pub const VOCAB: i64 = 248_320;
 pub const BLOCK: i64 = 128;
-pub const BLOCKS: usize = (VOCAB / BLOCK) as usize;
+pub const BLOCKS: usize = (LEGACY_VOCAB / BLOCK) as usize;
 pub const WRITE_SECONDS: f64 = 600.0;
-pub const SPOOL_MAGIC: &[u8; 4] = b"DCT1";
-pub const SPOOL_V2_MAGIC: &[u8; 4] = b"DCT2";
-pub const RECORD_HEADER_SIZE: usize = 9; // <BII: u8 class, u32 n_prompt, u32 n_output
 pub const CLASSES: [&str; 4] = ["chat", "chat+think", "tool", "tool+think"];
 
-// One turn can use up to 4 MiB of encoded IDs, independently of the daily spool budget.
-const MAX_RECORD_TOKENS: usize = 1 << 20;
-// Allow four classes, including full token and miss tables with 19-digit counters.
-const MAX_COUNTS_BYTES: u64 = 256 << 10;
+// Four classes of block counters, with room for 19-digit totals.
+const MAX_COUNTS_VOCAB: u32 = 1 << 20;
+const MAX_COUNTS_BYTES: u64 = 1 << 20;
 const MAX_STATS_BYTES: u64 = 256 << 20;
 
-pub fn spool_header() -> Vec<u8> {
-    let mut h = Vec::with_capacity(4 + canary_bytes().len());
-    h.extend_from_slice(SPOOL_V2_MAGIC);
-    h.extend_from_slice(canary_bytes());
-    h
+fn blocks(vocab: u32) -> usize {
+    vocab.div_ceil(BLOCK as u32) as usize
+}
+
+// Preserve the original file names for legacy consumers. A second vocabulary
+// on the same day must neither overwrite nor quarantine the first model's data.
+fn day_file(dir: &Path, kind: &str, day: &str, vocab: u32) -> PathBuf {
+    let suffix = if i64::from(vocab) == LEGACY_VOCAB { String::new() } else { format!("-v{vocab}") };
+    dir.join(format!("draft-{kind}-{day}{suffix}.json"))
 }
 
 pub fn turn_class(tools: bool, thinking: bool) -> &'static str {
@@ -139,13 +144,13 @@ fn nonneg_int(v: Option<&Value>) -> Option<i64> {
 /// True when `doc` is a valid counts document for `day` (numbers only, no `"canary"` key).
 pub fn valid_counts(doc: &Value, day: &str) -> bool {
     let Value::Dict(map) = doc else { return false };
+    let Some(vocab) = counts_vocab(map) else { return false };
     let expected = ["day", "granularity", "vocab", "block", "categories"];
     if map.len() != expected.len() || !expected.iter().all(|k| map.contains_key(*k)) {
         return false;
     }
     if map.get("day").and_then(Value::as_str) != Some(day)
         || map.get("granularity").and_then(Value::as_str) != Some("block")
-        || nonneg_int(map.get("vocab")) != Some(VOCAB)
         || nonneg_int(map.get("block")) != Some(BLOCK)
     {
         return false;
@@ -163,15 +168,18 @@ pub fn valid_counts(doc: &Value, day: &str) -> bool {
             return false;
         }
         let Some(Value::List(counts)) = e.get("counts") else { return false };
-        counts.len() == BLOCKS && counts.iter().all(|c| nonneg_int(Some(c)).is_some())
+        counts.len() == blocks(vocab) && counts.iter().all(|c| nonneg_int(Some(c)).is_some())
     })
 }
 
-fn check_ids(ids: &[i64]) -> Result<(), CaptureErr> {
-    for &tok in ids {
-        if !(0..VOCAB).contains(&tok) {
-            return Err(CaptureErr::value("draft capture needs token IDs in [0, 248320)"));
-        }
+fn counts_vocab(map: &Dict) -> Option<u32> {
+    let vocab = u32::try_from(nonneg_int(map.get("vocab"))?).ok()?;
+    (1..=MAX_COUNTS_VOCAB).contains(&vocab).then_some(vocab)
+}
+
+fn check_ids(ids: &[i64], vocab: u32) -> Result<(), CaptureErr> {
+    if vocab == 0 || ids.iter().any(|id| !(0..i64::from(vocab)).contains(id)) {
+        return Err(CaptureErr::value(format!("draft capture needs token IDs in [0, {vocab})")));
     }
     Ok(())
 }
@@ -287,8 +295,8 @@ struct CountsEntry {
 }
 
 impl CountsEntry {
-    fn empty() -> Self {
-        Self { sequences: 0, tokens: 0, counts: vec![0; BLOCKS] }
+    fn empty(vocab: u32) -> Self {
+        Self { sequences: 0, tokens: 0, counts: vec![0; blocks(vocab)] }
     }
 
     fn to_value(&self) -> Value {
@@ -302,19 +310,23 @@ impl CountsEntry {
 
 struct CountsDoc {
     day: String,
+    vocab: u32,
     categories: BTreeMap<String, CountsEntry>,
 }
 
 impl CountsDoc {
-    fn empty(day: String) -> Self {
-        Self { day, categories: BTreeMap::new() }
+    fn empty(day: String, vocab: u32) -> Self {
+        Self { day, vocab, categories: BTreeMap::new() }
     }
 
-    fn from_validated(doc: &Value, day: &str) -> Option<Self> {
+    fn from_validated(doc: &Value, day: &str, vocab: u32) -> Option<Self> {
         if !valid_counts(doc, day) {
             return None;
         }
         let Value::Dict(map) = doc else { return None };
+        if counts_vocab(map)? != vocab {
+            return None;
+        }
         let Value::Dict(cats) = map.get("categories")? else { return None };
         let mut out = BTreeMap::new();
         for (name, val) in cats {
@@ -322,13 +334,13 @@ impl CountsDoc {
             let sequences = nonneg_int(e.get("sequences"))?;
             let tokens = nonneg_int(e.get("tokens"))?;
             let Value::List(raw_counts) = e.get("counts")? else { return None };
-            let mut counts = Vec::with_capacity(BLOCKS);
+            let mut counts = Vec::with_capacity(blocks(vocab));
             for c in raw_counts {
                 counts.push(nonneg_int(Some(c))?);
             }
             out.insert(name.clone(), CountsEntry { sequences, tokens, counts });
         }
-        Some(Self { day: day.to_string(), categories: out })
+        Some(Self { day: day.to_string(), vocab, categories: out })
     }
 
     fn to_dict(&self) -> Dict {
@@ -339,7 +351,7 @@ impl CountsDoc {
         let mut d = Dict::new();
         d.insert("day".into(), Value::Str(self.day.clone()));
         d.insert("granularity".into(), Value::Str("block".into()));
-        d.insert("vocab".into(), Value::Int(VOCAB));
+        d.insert("vocab".into(), Value::Int(i64::from(self.vocab)));
         d.insert("block".into(), Value::Int(BLOCK));
         d.insert("categories".into(), Value::Dict(cats));
         d
@@ -348,7 +360,6 @@ impl CountsDoc {
 
 struct CaptureState {
     lock_fd: Option<RawFd>,
-    day: Option<String>,
     doc: Option<CountsDoc>,
     last_write: f64,
     dropped: usize,
@@ -360,6 +371,7 @@ pub struct DraftCapture {
     mode: CaptureMode,
     max_bytes: u64,
     has_stats: bool,
+    model: OnceLock<CaptureModel>,
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
     state: Mutex<CaptureState>,
 }
@@ -454,16 +466,33 @@ impl DraftCapture {
             mode,
             max_bytes,
             has_stats: draft_stats,
+            model: OnceLock::new(),
             clock,
             state: Mutex::new(CaptureState {
                 lock_fd: Some(lock_fd),
-                day: None,
                 doc: None,
                 last_write: 0.0,
                 dropped: 0,
                 stats,
             }),
         })
+    }
+
+    /// Bind one writer to one engine. Concurrent first completions must agree.
+    pub fn bind_model(&self, model: CaptureModel) -> Result<(), CaptureErr> {
+        let needs_counts = self.mode == CaptureMode::Counts || self.has_stats;
+        if model.vocab_size == 0 || (needs_counts && model.vocab_size > MAX_COUNTS_VOCAB) {
+            return Err(CaptureErr::value("invalid vocabulary size for draft capture"));
+        }
+        if self.model.get_or_init(|| model) != &model {
+            return Err(CaptureErr::value("draft capture model changed"));
+        }
+        Ok(())
+    }
+
+    fn model(&self) -> CaptureModel {
+        // Early calls may use the legacy fallback, but only bind_model may commit the engine identity.
+        self.model.get().copied().unwrap_or_default()
     }
 
     pub fn mode(&self) -> &'static str {
@@ -491,20 +520,20 @@ impl DraftCapture {
 
     fn flush_counts(&self, st: &mut CaptureState) -> Result<(), CaptureErr> {
         let Some(doc) = st.doc.as_ref() else { return Ok(()) };
-        let path = self.dir.join(format!("draft-counts-{}.json", doc.day));
+        let path = day_file(&self.dir, "counts", &doc.day, doc.vocab);
         let day_start = day_start_epoch(&doc.day)?;
         write_day_file(&self.dir, &path, doc.to_dict(), day_start)?;
         st.last_write = (self.clock)();
         Ok(())
     }
 
-    fn load_counts(&self, day: &str) -> Result<CountsDoc, CaptureErr> {
-        let path = self.dir.join(format!("draft-counts-{day}.json"));
+    fn load_counts(&self, day: &str, vocab: u32) -> Result<CountsDoc, CaptureErr> {
+        let path = day_file(&self.dir, "counts", day, vocab);
         let doc = load_day(&path, MAX_COUNTS_BYTES, |text| {
             let parsed = pyjson::loads(text).ok()?;
-            CountsDoc::from_validated(&without_canary(&parsed), day)
+            CountsDoc::from_validated(&without_canary(&parsed), day, vocab)
         })?;
-        Ok(doc.unwrap_or_else(|| CountsDoc::empty(day.to_string())))
+        Ok(doc.unwrap_or_else(|| CountsDoc::empty(day.to_string(), vocab)))
     }
 
     fn spool_bytes(&self) -> Result<u64, CaptureErr> {
@@ -514,9 +543,7 @@ impl DraftCapture {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with("draft-tokens-") && name.ends_with(".bin") {
-                if let Ok(meta) = entry.metadata() {
-                    total = total.saturating_add(meta.len());
-                }
+                total = total.saturating_add(entry.metadata().map_err(CaptureErr::io)?.len());
             }
         }
         Ok(total)
@@ -530,67 +557,12 @@ impl DraftCapture {
             return Ok(());
         }
         rewrite_preserving_times(&self.dir, path, |out| {
-            out.write_all(&spool_header()).map_err(CaptureErr::io)?;
+            out.write_all(&spool::legacy_header()).map_err(CaptureErr::io)?;
             io::copy(&mut f, out).map_err(CaptureErr::io)?;
             Ok(())
         })?;
         let start = day_start_epoch(day)?;
         utime_ns_nofollow(path, start, 0, start, 0)?;
-        Ok(())
-    }
-
-    fn write_spool(
-        &self,
-        st: &mut CaptureState,
-        day: &str,
-        cls: u8,
-        prompt_ids: &[i64],
-        output_ids: &[i64],
-    ) -> Result<(), CaptureErr> {
-        if self.mode != CaptureMode::Tokens {
-            return Err(CaptureErr::runtime("only the tokens mode writes token IDs"));
-        }
-        shield_folder(&self.dir)?;
-        let path = self.dir.join(format!("draft-tokens-{day}.bin"));
-        let is_new = match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if !meta.is_file() {
-                    return Err(CaptureErr::value("the draft token spool must be a regular file"));
-                }
-                meta.len() == 0
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-            Err(err) => return Err(CaptureErr::io(err)),
-        };
-        if !is_new {
-            self.upgrade_spool(&path, day)?;
-        }
-        let header = spool_header();
-        let body_len = record_bytes(prompt_ids.len(), output_ids.len())?;
-        let rec_bytes = (if is_new { header.len() } else { 0 }) + RECORD_HEADER_SIZE + body_len;
-        if self.spool_bytes()?.saturating_add(rec_bytes as u64) > self.max_bytes {
-            st.dropped += 1;
-            return Ok(());
-        }
-        let mut buf = Vec::with_capacity(rec_bytes);
-        if is_new {
-            buf.extend_from_slice(&header);
-        }
-        buf.push(cls);
-        buf.extend_from_slice(&(prompt_ids.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(output_ids.len() as u32).to_le_bytes());
-        for &id in prompt_ids.iter().chain(output_ids.iter()) {
-            buf.extend_from_slice(&(id as u32).to_le_bytes());
-        }
-        let fd = open_nofollow(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NONBLOCK, 0o600)?;
-        // SAFETY: fd ownership transfers to File.
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        file.write_all(&buf).map_err(CaptureErr::io)?;
-        file.flush().map_err(CaptureErr::io)?;
-        file.sync_all().map_err(CaptureErr::io)?;
-        drop(file);
-        let start = day_start_epoch(day)?;
-        utime_ns_nofollow(&path, start, 0, start, 0)?;
         Ok(())
     }
 
@@ -601,11 +573,23 @@ impl DraftCapture {
         prompt_ids: &[i64],
         output_ids: &[i64],
     ) -> Result<(), CaptureErr> {
-        check_ids(output_ids)?;
-        if self.mode == CaptureMode::Tokens {
-            check_ids(prompt_ids)?;
-        }
+        self.record_with_metadata(tools, thinking, prompt_ids, output_ids, TurnMetadata::default())
+    }
+
+    pub fn record_with_metadata(
+        &self,
+        tools: bool,
+        thinking: bool,
+        prompt_ids: &[i64],
+        output_ids: &[i64],
+        meta: TurnMetadata,
+    ) -> Result<(), CaptureErr> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let model = self.model();
+        check_ids(output_ids, model.vocab_size)?;
+        if self.mode == CaptureMode::Tokens {
+            check_ids(prompt_ids, model.vocab_size)?;
+        }
         if st.lock_fd.is_none() {
             return Ok(());
         }
@@ -613,15 +597,15 @@ impl DraftCapture {
         let day = format_utc_day(now);
         let cls = turn_class(tools, thinking);
         if self.mode == CaptureMode::Tokens {
-            return self.write_spool(&mut st, &day, class_index(cls), prompt_ids, output_ids);
+            let record = spool::Record { model, meta, class: class_index(cls), prompt: prompt_ids, output: output_ids };
+            return self.write_spool(&mut st, &day, record);
         }
-        if st.day.as_deref() != Some(day.as_str()) {
+        if st.doc.as_ref().is_none_or(|doc| doc.day != day || doc.vocab != model.vocab_size) {
             self.flush_counts(&mut st)?;
-            st.doc = Some(self.load_counts(&day)?);
-            st.day = Some(day);
+            st.doc = Some(self.load_counts(&day, model.vocab_size)?);
         }
         let doc = st.doc.as_mut().expect("loaded above");
-        let entry = doc.categories.entry(cls.to_string()).or_insert_with(CountsEntry::empty);
+        let entry = doc.categories.entry(cls.to_string()).or_insert_with(|| CountsEntry::empty(model.vocab_size));
         entry.sequences += 1;
         entry.tokens += output_ids.len() as i64;
         for &tok in output_ids {
@@ -645,6 +629,7 @@ impl DraftCapture {
         let day = format_utc_day(now);
         let cls = turn_class(tools, thinking);
         if let Some(s) = st.stats.as_mut() {
+            s.set_vocab(&self.dir, now, self.model().vocab_size)?;
             s.record(&self.dir, &day, now, cls, events)?;
         }
         Ok(())
@@ -677,7 +662,6 @@ impl DraftCapture {
         };
         let counts_res = self.flush_counts(&mut st);
         st.doc = None;
-        st.day = None;
         release_lock_fd(fd);
         stats_res?;
         counts_res
@@ -693,6 +677,12 @@ impl Drop for DraftCapture {
 impl Capture for DraftCapture {
     fn record(&self, tools: bool, thinking: bool, prompt_ids: &[i64], output_ids: &[i64]) -> Res<()> {
         self.record_turn(tools, thinking, prompt_ids, output_ids).map_err(Fail::from)
+    }
+
+    fn record_trace(&self, turn: crate::service::CaptureTurn<'_>) -> Res<()> {
+        self.bind_model(CaptureModel::for_service(turn.service)?)?;
+        self.record_with_metadata(turn.tools, turn.thinking, turn.prompt_ids, turn.output_ids, turn.meta)?;
+        Ok(())
     }
 
     fn has_stats(&self) -> bool {
@@ -772,7 +762,7 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
                 continue;
             }
             rewrite_preserving_times(dir, &path, |out| {
-                out.write_all(&header).map_err(CaptureErr::io)?;
+                out.write_all(&spool::legacy_header()).map_err(CaptureErr::io)?;
                 f.seek(SeekFrom::Start(SPOOL_MAGIC.len() as u64)).map_err(CaptureErr::io)?;
                 io::copy(&mut f, out).map_err(CaptureErr::io)?;
                 Ok(())
@@ -795,57 +785,4 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
         }
     }
     Ok(())
-}
-
-fn record_bytes(prompt: usize, output: usize) -> Result<usize, CaptureErr> {
-    prompt
-        .checked_add(output)
-        .filter(|&tokens| tokens <= MAX_RECORD_TOKENS)
-        .and_then(|tokens| tokens.checked_mul(4))
-        .ok_or_else(|| CaptureErr::value(format!("draft token record exceeds {MAX_RECORD_TOKENS} tokens")))
-}
-
-pub type SpoolRecord = (String, Vec<i64>, Vec<i64>);
-
-/// Read all `(class, prompt_ids, output_ids)` records from a binary token spool (`DCT1` or `DCT2` + canary).
-pub fn read_spool(path: &Path) -> Result<Vec<SpoolRecord>, CaptureErr> {
-    let file = open_regular(path).map_err(CaptureErr::io)?;
-    let size = file.metadata().map_err(CaptureErr::io)?.len();
-    let mut f = file.take(size);
-    let mut head = [0u8; 4];
-    if f.read_exact(&mut head).is_err() {
-        return Err(CaptureErr::value("not a draft token spool"));
-    }
-    if &head == SPOOL_V2_MAGIC {
-        let cb = canary_bytes();
-        let mut got = vec![0u8; cb.len()];
-        if f.read_exact(&mut got).is_err() || got.as_slice() != cb {
-            return Err(CaptureErr::value("not a draft token spool of this version (the canary is missing)"));
-        }
-    } else if &head != SPOOL_MAGIC {
-        return Err(CaptureErr::value("not a draft token spool"));
-    }
-    let mut out = Vec::new();
-    let mut rec = [0u8; RECORD_HEADER_SIZE];
-    while f.limit() != 0 {
-        if f.read_exact(&mut rec).is_err() {
-            return Err(CaptureErr::value("truncated draft token spool"));
-        }
-        let cls = rec[0] as usize;
-        let n_prompt = u32::from_le_bytes([rec[1], rec[2], rec[3], rec[4]]) as usize;
-        let n_output = u32::from_le_bytes([rec[5], rec[6], rec[7], rec[8]]) as usize;
-        let body_len = record_bytes(n_prompt, n_output)?;
-        if cls >= CLASSES.len() || body_len as u64 > f.limit() {
-            return Err(CaptureErr::value("truncated draft token spool"));
-        }
-        let mut body = vec![0u8; body_len];
-        if f.read_exact(&mut body).is_err() {
-            return Err(CaptureErr::value("truncated draft token spool"));
-        }
-        let (chunks, _) = body.as_chunks::<4>();
-        let (prompt, output) = chunks.split_at(n_prompt);
-        let decode = |ids: &[[u8; 4]]| ids.iter().map(|id| i64::from(u32::from_le_bytes(*id))).collect();
-        out.push((CLASSES[cls].to_string(), decode(prompt), decode(output)));
-    }
-    Ok(out)
 }

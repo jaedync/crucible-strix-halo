@@ -51,6 +51,11 @@ pub trait Job: Send + Sync {
     fn session_key(&self) -> Option<u64> {
         None
     }
+    /// Only a logical conversation ID can override zero. Neither a lease nor a
+    /// shared KV prefix establishes that two turns belong to the same conversation.
+    fn capture_session(&self) -> u64 {
+        0
+    }
     /// The progress of the job, without a lock of the scheduler. None: the backend does not report it.
     fn progress(&self) -> Option<JobProgress> {
         None

@@ -4,6 +4,7 @@
 mod admit;
 mod command;
 mod dispatch;
+mod draft_tally;
 mod events;
 mod stage;
 
@@ -128,6 +129,7 @@ pub struct LiveRequest {
     pub resumed_prompt_len: Option<i64>,
     pub resumed_max_tokens: Option<i64>,
     pub generated_tokens: Vec<i64>,
+    tally: Option<Box<draft_tally::DraftTally>>,
     pub paused_count: u32,
     pub original_request_id: Option<u64>,
     resumed_cached: i64,
@@ -194,6 +196,7 @@ impl LiveRequest {
             resumed_prompt_len: None,
             resumed_max_tokens: None,
             generated_tokens: Vec::new(),
+            tally: None,
             paused_count: 0,
             original_request_id: None,
             resumed_cached: 0,

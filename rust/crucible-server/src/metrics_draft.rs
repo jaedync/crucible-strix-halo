@@ -57,8 +57,8 @@ fn column_sums(events: &[&Dict], name: &str, size: usize) -> Py<Value> {
     Ok(Value::List(columns))
 }
 
-/// draft_position_fields(events): the position counters of the engine's done events, summed; {} unless every event
-/// has all six, well formed.
+/// Sum one complete set of fields across all jobs: either the full engine counters
+/// or the verified acceptance positions and histogram. Never mix partial totals.
 pub fn draft_position_fields(events: &[&Dict]) -> Dict {
     // A counter must never fail a request.
     position_fields(events).unwrap_or_default()
@@ -74,8 +74,19 @@ fn position_fields(events: &[&Dict]) -> Py<Dict> {
                 _ => false,
             }
     };
-    if events.is_empty() || !events.iter().all(well_formed) {
+    if events.is_empty() {
         return Ok(Dict::new());
+    }
+    if !events.iter().all(well_formed) {
+        // DSpark does not report rejected draft IDs, proposal depths or draft time.
+        let mut fields = Dict::new();
+        let accepted = [("draft_pos_accepted", DRAFT_POSITIONS), ("draft_accepted_hist", DRAFT_POSITIONS + 1)];
+        if events.iter().all(|e| accepted.iter().all(|(key, n)| count_list(e.get(*key), *n))) {
+            for (key, size) in accepted {
+                fields.insert(key.into(), column_sums(events, key, size)?);
+            }
+        }
+        return Ok(fields);
     }
     let mut fields = Dict::new();
     for (name, size) in DRAFT_LIST_FIELDS {

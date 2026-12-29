@@ -55,9 +55,21 @@ pub trait KeyGate: Send + Sync {
     fn check(&self, headers: &Headers) -> Result<(), ApiError>;
 }
 
+pub struct CaptureTurn<'a> {
+    pub service: &'a Service,
+    pub meta: crate::draft_capture::TurnMetadata,
+    pub tools: bool,
+    pub thinking: bool,
+    pub prompt_ids: &'a [i64],
+    pub output_ids: &'a [i64],
+}
+
 /// draft_capture.DraftCapture as the handler uses it.
 pub trait Capture: Send + Sync {
     fn record(&self, tools: bool, thinking: bool, prompt_ids: &[i64], output_ids: &[i64]) -> Res<()>;
+    fn record_trace(&self, turn: CaptureTurn<'_>) -> Res<()> {
+        self.record(turn.tools, turn.thinking, turn.prompt_ids, turn.output_ids)
+    }
     fn has_stats(&self) -> bool;
     fn record_draft(&self, tools: bool, thinking: bool, events: &[Value]) -> Res<()>;
 }
@@ -296,7 +308,20 @@ impl Service {
     /// its line names only the exception type.
     pub fn capture_turn(&self, tools: bool, thinking: bool, prompt_ids: &[i64], output_ids: &[i64]) {
         let Some(capture) = &self.capture else { return };
-        if let Err(fail) = capture.record(tools, thinking, prompt_ids, output_ids) {
+        self.capture_trace(capture.as_ref(), tools, thinking, prompt_ids, output_ids, Default::default());
+    }
+
+    pub(crate) fn capture_trace(
+        &self,
+        capture: &dyn Capture,
+        tools: bool,
+        thinking: bool,
+        prompt_ids: &[i64],
+        output_ids: &[i64],
+        meta: crate::draft_capture::TurnMetadata,
+    ) {
+        let turn = CaptureTurn { service: self, meta, tools, thinking, prompt_ids, output_ids };
+        if let Err(fail) = capture.record_trace(turn) {
             self.log.stderr(&format!("draft capture: turn not recorded ({})\n", fail_kind(&fail)));
         }
     }
