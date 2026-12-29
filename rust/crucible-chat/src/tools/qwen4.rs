@@ -777,7 +777,7 @@ impl Qwen4ToolParser {
             if rest.starts_with(TOOL_CALL_CLOSE) {
                 let end = pos + FUNCTION_CLOSE.len() + nl + TOOL_CALL_CLOSE.len();
                 if !joined {
-                    self.emit_call(&self.buffer[..end].to_string(), tools, calls)?;
+                    self.emit_call(end, tools, calls)?;
                 }
                 self.buffer.drain(..end);
                 self.scan = Qwen4ScanState::SeekHead { scan: 0 };
@@ -841,17 +841,16 @@ impl Qwen4ToolParser {
         Ok(true)
     }
 
-    fn emit_call(&mut self, block: &str, tools: &[Value], calls: &mut Vec<ToolCallItem>) -> ToolResult<()> {
-        if let Some(caps) = TOOLCALL_FULL.captures(block) {
-            let (name, body) = capture_pair(&caps, "name", "body");
-            if let Some((name, arguments)) = decode_detector_call(name, body, tools)? {
-                self.current_tool_id += 1;
-                let parameters = pyjson::dumps(&Value::Dict(arguments.clone()));
-                self.streamed_args_for_tool.push(parameters.clone());
-                self.prev_tool_call_arr.push((name.clone(), arguments));
-                let tool_index = usize::try_from(self.current_tool_id).expect("non-negative");
-                calls.push(ToolCallItem { tool_index, name, parameters });
-            }
+    fn emit_call(&mut self, end: usize, tools: &[Value], calls: &mut Vec<ToolCallItem>) -> ToolResult<()> {
+        let Some(caps) = TOOLCALL_FULL.captures(&self.buffer[..end]) else { return Ok(()) };
+        let (name, body) = capture_pair(&caps, "name", "body");
+        if let Some((name, arguments)) = decode_detector_call(name, body, tools)? {
+            self.current_tool_id += 1;
+            let parameters = pyjson::dumps(&Value::Dict(arguments.clone()));
+            self.streamed_args_for_tool.push(parameters.clone());
+            self.prev_tool_call_arr.push((name.clone(), arguments));
+            let tool_index = usize::try_from(self.current_tool_id).expect("non-negative");
+            calls.push(ToolCallItem { tool_index, name, parameters });
         }
         Ok(())
     }
