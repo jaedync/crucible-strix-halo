@@ -847,6 +847,9 @@ impl DeepseekV41Tokenizer {
         let mut added: Vec<(u32, String)> =
             pair.full.get_added_tokens_decoder().into_iter().map(|(id, t)| (id, t.content)).collect();
         added.sort();
+        if added.iter().any(|(_, content)| content.is_empty()) {
+            return Err(Error::Tokenizer("The DeepSeek-V4.1 checkpoint tokenizer contains an empty added token.".into()));
+        }
         let mut control_ids: IndexMap<String, u32> = added.into_iter().map(|(id, content)| (content, id)).collect();
         for token in REQUIRED_CONTROL_TOKENS {
             if !control_ids.contains_key(token) {
@@ -865,7 +868,7 @@ impl DeepseekV41Tokenizer {
             }
         }
         let mut names: Vec<&String> = control_ids.keys().collect();
-        names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
+        names.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
         let control_re = if names.is_empty() {
             None
         } else {
@@ -878,7 +881,8 @@ impl DeepseekV41Tokenizer {
 
     /// Load from a `tokenizer.json` file path.
     pub fn from_hf(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        let text = crate::fs_bounded::read_regular_utf8_bounded(path, crate::fs_bounded::MAX_TOKENIZER_JSON_BYTES)
+            .map_err(|e| Error::io(path, e))?;
         Self::from_json_with_path(&text, Some(path.to_path_buf()))
     }
 
@@ -1033,7 +1037,7 @@ pub fn marker_ids(checkpoint: &Path) -> [i64; 3] {
     let Some(path) = find_tokenizer_json(checkpoint) else {
         return [-1, -1, -1];
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = crate::fs_bounded::read_regular_utf8_bounded(&path, crate::fs_bounded::MAX_TOKENIZER_JSON_BYTES) else {
         return [-1, -1, -1];
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -1067,4 +1071,32 @@ pub fn marker_ids(checkpoint: &Path) -> [i64; 3] {
         }
     }
     [think_end, dsml, -1]
+}
+
+/// Read the `<｜deepseek_image｜>` token ID directly from a checkpoint's `tokenizer.json` via a bounded
+/// regular-file read without initializing the full BPE tokenizer.
+pub fn image_token_id_from_checkpoint(checkpoint: &Path) -> Option<u32> {
+    let path = find_tokenizer_json(checkpoint)?;
+    let text = crate::fs_bounded::read_regular_utf8_bounded(&path, crate::fs_bounded::MAX_TOKENIZER_JSON_BYTES).ok()?;
+    let doc = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let mut from_added: Option<u32> = None;
+    if let Some(added) = doc.get("added_tokens").and_then(|v| v.as_array()) {
+        for entry in added {
+            if entry.get("content").and_then(|v| v.as_str()) == Some(IMAGE) {
+                if let Some(id) = entry.get("id").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()) {
+                    // Match DeepseekV41Tokenizer's sorted (id, content) map insertion where higher ID wins on ties.
+                    from_added = Some(from_added.map_or(id, |prev| prev.max(id)));
+                }
+            }
+        }
+    }
+    if from_added.is_some() {
+        return from_added;
+    }
+    doc.get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(|v| v.as_object())
+        .and_then(|vocab| vocab.get(IMAGE))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
 }

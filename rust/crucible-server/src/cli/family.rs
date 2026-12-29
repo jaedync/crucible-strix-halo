@@ -1240,10 +1240,17 @@ pub fn detect_family(checkpoint: &Path) -> FamilyId {
         return FamilyId::NemoChonk;
     }
     let cfg_path = formats::config_path(checkpoint, None);
-    let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+    let Ok(raw) = crucible_chat::fs_bounded::read_regular_utf8_bounded(
+        &cfg_path,
+        crucible_chat::fs_bounded::MAX_CONFIG_BYTES,
+    ) else {
         return FamilyId::Unknown;
     };
-    let Ok(Value::Dict(config)) = pyjson::loads(&raw) else {
+    let Ok(Value::Dict(config)) = pyjson::loads_with_limits(
+        &raw,
+        pyjson::LoadOptions::default(),
+        crucible_chat::fs_bounded::CONFIG_JSON_LIMITS,
+    ) else {
         return FamilyId::Unknown;
     };
     let model_type = config.get("model_type").and_then(Value::as_str);

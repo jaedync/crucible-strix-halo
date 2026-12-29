@@ -7,14 +7,14 @@ mod system_prompt;
 pub(super) mod pieces;
 mod replies;
 use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start, BREAKPOINT_SENTINEL};
-use super::mtp_fetch::{read_bounded_utf8, MAX_TOKENIZER_JSON_BYTES};
+use super::mtp_fetch::MAX_TOKENIZER_JSON_BYTES;
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
 use crate::request::{CacheBreakpoint, Request, MAX_CACHE_BREAKPOINTS};
 use crate::sched::prefix_marks::PrefixMarks;
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
-use crate::vision::{expand_pads, VisionFamily, DEEPSEEKV41_VISION, NEMOCHONK_VISION, QWEN_VISION};
+use crate::vision::{expand_pads, VisionFamily, VisionLayout, DEEPSEEKV41_VISION, NEMOCHONK_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
 use crucible_chat::reply_marks::ReplyMemory;
 use crucible_chat::{inkling2, muse_glimmer, nemochonk};
@@ -325,7 +325,7 @@ impl NativeTokenizer {
             });
         }
         let path = checkpoint.join("tokenizer.json");
-        let tokenizer_json = read_bounded_utf8(&path, MAX_TOKENIZER_JSON_BYTES)
+        let tokenizer_json = crucible_chat::fs_bounded::read_regular_utf8_bounded(&path, MAX_TOKENIZER_JSON_BYTES)
             .map_err(|e| Raised::native("FileNotFoundError", format!("{}: {e}", path.display())))?;
         let tokenizer: HfTokenizer =
             tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
@@ -984,49 +984,52 @@ fn find_image_spans(
     }
     let mut spans = Vec::with_capacity(images.len());
     let mut cursor = 0usize;
-    if vision.pad == NEMOCHONK_VISION.pad {
-        let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
-        for img in images {
-            let h_tok = (img.height / crate::vision::NEMOCHONK_UNIT).max(1) as usize;
-            let w_tok = (img.width / crate::vision::NEMOCHONK_UNIT).max(1) as usize;
-            let len = h_tok * (w_tok + 1);
-            let Some(rel) = ids[cursor..].iter().position(|&id| id == img_id) else {
-                break;
-            };
-            let start = cursor + rel;
-            let end = (start + len).min(ids.len());
-            spans.push((start, end));
-            cursor = end;
-        }
-    } else if vision.start == vision.pad && vision.end == vision.pad {
-        for img in images {
-            let len = img.tokens().max(0) as usize;
-            let Some(rel) = ids[cursor..].iter().position(|&id| id == vision.pad) else {
-                break;
-            };
-            let start = cursor + rel;
-            let end = (start + len).min(ids.len());
-            spans.push((start, end));
-            cursor = end;
-        }
-    } else {
-        for img in images {
-            let len = img.tokens().max(0) as usize;
-            let mut found = None;
-            let mut i = cursor.max(1);
-            while i + len < ids.len() {
-                if ids[i - 1] == vision.start && ids[i] == vision.pad && ids[i + len] == vision.end {
-                    found = Some(i);
+    match vision.layout {
+        VisionLayout::NemoChonk => {
+            let img_id = i64::from(crucible_chat::nemochonk::IMAGE);
+            for img in images {
+                let len = (img.height / crate::vision::NEMOCHONK_UNIT).max(1) as usize
+                    * ((img.width / crate::vision::NEMOCHONK_UNIT).max(1) as usize + 1);
+                let Some(rel) = ids[cursor..].iter().position(|&id| id == img_id) else {
                     break;
-                }
-                i += 1;
+                };
+                let start = cursor + rel;
+                let end = (start + len).min(ids.len());
+                spans.push((start, end));
+                cursor = end;
             }
-            let Some(start) = found else {
-                break;
-            };
-            let end = start + len;
-            spans.push((start, end));
-            cursor = end + 1;
+        }
+        VisionLayout::DeepseekV41 => {
+            for img in images {
+                let len = img.tokens().max(0) as usize;
+                let Some(rel) = ids[cursor..].iter().position(|&id| id == vision.pad) else {
+                    break;
+                };
+                let start = cursor + rel;
+                let end = (start + len).min(ids.len());
+                spans.push((start, end));
+                cursor = end;
+            }
+        }
+        VisionLayout::Qwen | VisionLayout::Glm5Next | VisionLayout::MuseGlimmer => {
+            for img in images {
+                let len = img.tokens().max(0) as usize;
+                let mut found = None;
+                let mut i = cursor.max(1);
+                while i + len < ids.len() {
+                    if ids[i - 1] == vision.start && ids[i] == vision.pad && ids[i + len] == vision.end {
+                        found = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                let Some(start) = found else {
+                    break;
+                };
+                let end = start + len;
+                spans.push((start, end));
+                cursor = end + 1;
+            }
         }
     }
     spans
@@ -1463,7 +1466,7 @@ impl Tokenizer for NativeTokenizer {
             let Ok(segs) = self.qwen4_segments(request, false, Some(&probe)) else {
                 return Ok(Value::Int(0));
             };
-            let Some(sentinel_idx) = segs.iter().position(|s| s.text.contains(SHARED_SENTINEL)) else {
+            let Some(sentinel_idx) = segs.iter().rposition(|s| s.text.contains(SHARED_SENTINEL)) else {
                 return Ok(Value::Int(0));
             };
             if sentinel_idx == 0 {
@@ -1486,7 +1489,9 @@ impl Tokenizer for NativeTokenizer {
         let Ok((text, restore)) = self.render_prompt_parts(request, false, Some(&probe)) else {
             return Ok(Value::Int(0));
         };
-        let pos = text.find(SHARED_SENTINEL).unwrap_or(0);
+        let Some(pos) = text.rfind(SHARED_SENTINEL) else {
+            return Ok(Value::Int(0));
+        };
         let Some(end) = text[..pos].rfind(self.turn_start) else {
             return Ok(Value::Int(0));
         };
@@ -2696,5 +2701,83 @@ pub(crate) mod tests {
         };
         assert_eq!(err.kind, "FileNotFoundError", "expected bounded read I/O error before parse, got {err:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cru_m8_find_image_spans_does_not_collide_for_deepseek_id_10() {
+        let img = crate::vision::VisionImage {
+            height: 546,
+            width: 546,
+            rgb: Arc::from(vec![0u8; 546 * 546 * 3]),
+            digest: "deadbeef".into(),
+            unit: DEEPSEEKV41_VISION.unit,
+            row_end: DEEPSEEKV41_VISION.row_end,
+            downsample_ratio: DEEPSEEKV41_VISION.downsample_ratio,
+        };
+        let expected_len = img.tokens() as usize; // 184 (vs NemoChonk 19*(19+1) = 380)
+        let dsv_10 = VisionFamily {
+            start: NEMOCHONK_VISION.pad,
+            pad: NEMOCHONK_VISION.pad,
+            end: NEMOCHONK_VISION.pad,
+            ..DEEPSEEKV41_VISION
+        };
+        let mut ids = vec![100, 101];
+        ids.extend(std::iter::repeat_n(10i64, expected_len));
+        ids.extend([200, 201, 202, 203]);
+        let spans = find_image_spans(&ids, &[img], &dsv_10);
+        assert_eq!(spans, vec![(2, 2 + expected_len)], "DeepSeek pad=10 must use DeepSeek token span, not NemoChonk");
+    }
+
+    #[test]
+    fn cru_l2_shared_prefix_tokens_not_spoofed_by_sentinel_in_system_message() {
+        let qwen_dir = make_temp_ckpt(
+            "cru-l2-qwen4-sentinel",
+            r#"{"model_type":"qwen4_moe","hidden_size":2048}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        let qwen_tok = NativeTokenizer::load(&qwen_dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&qwen_dir);
+
+        let hf_dir = make_temp_ckpt(
+            "cru-l2-hf-sentinel",
+            r#"{"model_type":"qwen3_next"}"#,
+            &synthetic_hf_tokenizer_json(&flash_added()),
+        );
+        std::fs::write(
+            hf_dir.join("chat_template.jinja"),
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        )
+        .unwrap();
+        let hf_tok = NativeTokenizer::load(&hf_dir, "text").unwrap();
+        let _ = std::fs::remove_dir_all(&hf_dir);
+
+        for (label, tok) in [("qwen4", &qwen_tok), ("hf", &hf_tok)] {
+            let mut req = Request::new("chat", label, 16, 0);
+            req.messages = vec![
+                Value::Dict(crate::dict! {
+                    "role" => "system",
+                    "content" => format!("System instructions containing {SHARED_SENTINEL} literal.")
+                }),
+                Value::Dict(crate::dict! {"role" => "user", "content" => "hello"}),
+            ];
+            let ids = tok.encode(&req).unwrap();
+            let Value::Int(shared) = tok.shared_prefix_tokens(&req, &ids).unwrap() else {
+                panic!("{label}: expected int");
+            };
+            assert!(
+                shared > 0,
+                "{label}: system message containing SHARED_SENTINEL must not spoof shared_prefix_tokens to 0"
+            );
+            let decoded_prefix = tok.decode(&ids[..shared as usize]).unwrap();
+            assert!(
+                decoded_prefix.contains(SHARED_SENTINEL),
+                "{label}: shared prefix must cover the full system message including literal sentinel, got {decoded_prefix:?}"
+            );
+            // A different user message with the same spoofed system message must share exact prefix.
+            let mut req2 = req.clone();
+            req2.messages[1] = Value::Dict(crate::dict! {"role" => "user", "content" => "different user"});
+            let ids2 = tok.encode(&req2).unwrap();
+            assert_eq!(&ids[..shared as usize], &ids2[..shared as usize], "{label}: shared prefix must match");
+        }
     }
 }

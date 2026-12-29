@@ -188,6 +188,8 @@ pub struct NativeStartup {
     pub backend_factory: Option<BackendFactory>,
     engine_explicit: bool,
     log_engine_text: bool,
+    #[cfg(test)]
+    cwd_override: Option<PathBuf>,
 }
 
 impl NativeStartup {
@@ -211,6 +213,8 @@ impl NativeStartup {
             backend_factory: None,
             engine_explicit: false,
             log_engine_text: false,
+            #[cfg(test)]
+            cwd_override: None,
         }
     }
 
@@ -223,6 +227,11 @@ impl NativeStartup {
     pub(crate) fn set_env_for_test(&mut self, name: &str, value: &str) {
         self.env.insert(name.into(), value.into());
         self.env_os.insert(name.into(), value.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cwd_for_test(&mut self, cwd: PathBuf) {
+        self.cwd_override = Some(cwd);
     }
 }
 
@@ -266,13 +275,16 @@ fn kw_str(call: &Call<NativeObj>, name: &str) -> Option<String> {
 }
 
 /// The DeepSeek-V4.1 limits of the checkpoint config, with the image token ID of its tokenizer.
-fn deepseekv41_vision_family(checkpoint: Option<&str>) -> VisionFamily {
-    let checkpoint = checkpoint.map(Path::new);
-    let mut family = checkpoint
+fn deepseekv41_vision_family(checkpoint: Option<&str>, cwd: &Path) -> VisionFamily {
+    let resolved = checkpoint.map(|raw| {
+        let path = Path::new(raw);
+        if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
+    });
+    let mut family = resolved
+        .as_deref()
         .and_then(|dir| super::formats::deepseekv41_config(dir).ok())
         .map_or(crate::vision::DEEPSEEKV41_VISION, |config| config.vision_family());
-    let tokenizer = checkpoint.and_then(|dir| crucible_chat::deepseekv41::DeepseekV41Tokenizer::load(dir).ok());
-    if let Some(id) = tokenizer.and_then(|t| t.image_token_id()) {
+    if let Some(id) = resolved.as_deref().and_then(crucible_chat::deepseekv41::image_token_id_from_checkpoint) {
         let id = i64::from(id);
         (family.start, family.pad, family.end) = (id, id, id);
     }
@@ -312,6 +324,10 @@ impl Startup for NativeStartup {
         std::process::id() as i64
     }
     fn cwd(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(cwd) = &self.cwd_override {
+            return cwd.clone();
+        }
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
     }
     fn uid(&self) -> u32 {
@@ -458,7 +474,8 @@ impl Startup for NativeStartup {
         // dataclasses.asdict(VisionSettings(...)): the value that ServiceOptions.vision holds.
         let template = VisionTemplate::from_name(family);
         let vision_family = if template == VisionTemplate::DeepseekV41 {
-            deepseekv41_vision_family(kw_str(&call, "checkpoint").as_deref())
+            let cwd = self.cwd();
+            deepseekv41_vision_family(kw_str(&call, "checkpoint").as_deref(), &cwd)
         } else {
             template.vision_family()
         };
@@ -1360,5 +1377,74 @@ mod tests {
         assert_eq!(err.class, Class::Exception);
         assert_eq!(err.kind, "RuntimeError");
         assert!(err.text.contains("panicked"), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cru_l2_deepseekv41_vision_family_rejects_fifo_and_reads_lightweight_image_token_id() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+
+        let base = std::env::temp_dir().join(format!("crucible-cru2-native-dsv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. FIFO tokenizer.json must not block deepseekv41_vision_family.
+        let d_fifo = base.join("fifo-ckpt");
+        std::fs::create_dir_all(&d_fifo).unwrap();
+        let fifo = d_fifo.join("tokenizer.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let d_fifo_s = d_fifo.to_string_lossy().into_owned();
+        let base_c = base.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(deepseekv41_vision_family(Some(&d_fifo_s), &base_c));
+        });
+        let fam = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("deepseekv41_vision_family blocked on FIFO tokenizer.json");
+            }
+        };
+        assert_eq!(fam, crate::vision::DEEPSEEKV41_VISION);
+
+        // 2. Relative checkpoint path resolves against self.cwd() and extracts image_token_id without full BPE load.
+        let d_light = base.join("rel-ckpt");
+        std::fs::create_dir_all(&d_light).unwrap();
+        std::fs::write(
+            d_light.join("config.json"),
+            r#"{"model_type":"deepseek_v41","image_token_id":10,"text_config":{"model_type":"deepseek_v41_text","vocab_size":129280},"vision_config":{"model_type":"deepseek_v41_vision","patch_size":14,"downsample_ratio":3,"max_image_tokens":512}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d_light.join("tokenizer.json"),
+            format!(
+                r#"{{"added_tokens":[{{"id":10,"content":"{}"}}]}}"#,
+                crucible_chat::deepseekv41::IMAGE
+            ),
+        )
+        .unwrap();
+        let mut s = NativeStartup::new(vec!["crucible-server".into()]);
+        s.set_cwd_for_test(base.clone());
+        let mut call = Call::new(vec![]);
+        call.kwargs.push(("checkpoint".into(), A::V(Value::str("rel-ckpt"))));
+        let NativeObj::Vision(val) = s.vision_settings(call, "deepseekv41").expect("vision_settings") else {
+            panic!("expected NativeObj::Vision");
+        };
+        let parsed = crate::vision::VisionSettings::from_value(&val).expect("parse vision settings");
+        assert_eq!(parsed.family.layout, crate::vision::VisionLayout::DeepseekV41);
+        assert_eq!(parsed.family.pad, 10);
+        assert_eq!(parsed.family.per_image_max_tokens, 512);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

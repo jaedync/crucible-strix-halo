@@ -123,6 +123,9 @@ impl ContentEncoder {
         let pair = HfPair::from_json(tokenizer_json)?;
         let added = pair.full.get_added_tokens_decoder();
         for token in added.values() {
+            if token.content.is_empty() {
+                return Err(Error::Value("The tokenizer contains an empty added token.".into()));
+            }
             // The split below is plain leftmost-longest matching, which is what the tokenizer does for these flags.
             if token.normalized || token.lstrip || token.rstrip || token.single_word {
                 return Err(Error::Value(format!(

@@ -42,10 +42,49 @@ pub const MUSE_GLIMMER_TOWER_MISSING: &str = "Muse-Glimmer-1.5 image input requi
 pub const MIN_PIXELS: i64 = 256 * 256;
 pub const MAX_PIXELS: i64 = 2560 * 1440;
 
+/// Explicit vision layout for placeholder expansion, span extraction, and image resizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionLayout {
+    /// Bracketed `<|vision_start|><|image_pad|><|vision_end|>` with `smart_resize` (Qwen4 / Flash-Next / Hy4).
+    Qwen,
+    /// Bracketed `<|begin_of_image|>...<|end_of_image|>` with `glm_resize` (GLM-5.3-Flash).
+    Glm5Next,
+    /// Single-delimiter `<｜deepseek_image｜>` with aligner downsampling (DeepSeek-V4.1).
+    DeepseekV41,
+    /// Tekken v15 `[IMG]` -> `([IMG]*w + [IMG_BREAK]/[IMG_END])` with `nemochonk_resize` (NemoChonk).
+    NemoChonk,
+    /// Bare `<|patch|>` wrapped in `<|start|>`/`<|end|>` with `muse::canvas` (Muse-Glimmer).
+    MuseGlimmer,
+}
+
+impl VisionLayout {
+    const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Qwen => "qwen_grid",
+            Self::Glm5Next => "glm_canvas",
+            Self::DeepseekV41 => "deepseek_aligner",
+            Self::NemoChonk => "pixtral_rows",
+            Self::MuseGlimmer => "muse_patches",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Result<Self, String> {
+        match raw {
+            "qwen_grid" => Ok(Self::Qwen),
+            "glm_canvas" => Ok(Self::Glm5Next),
+            "deepseek_aligner" => Ok(Self::DeepseekV41),
+            "pixtral_rows" => Ok(Self::NemoChonk),
+            "muse_patches" => Ok(Self::MuseGlimmer),
+            _ => Err(format!("vision: unknown family layout {raw:?}")),
+        }
+    }
+}
+
 /// The image placeholder of a model family. row_end: each merged row has one more pad.
 /// downsample_ratio > 0 selects the DeepSeek-V4.1 patch + aligner grid formula (`ceil((h/u)/r) * (ceil((w/u)/r) + 1) + 2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisionFamily {
+    pub layout: VisionLayout,
     pub start: i64,
     pub pad: i64,
     pub end: i64,
@@ -59,11 +98,13 @@ pub struct VisionFamily {
 
 impl VisionFamily {
     pub(crate) fn bare_placeholder(self) -> bool {
-        self.pad == MUSE_GLIMMER_VISION.pad || (self.start == self.pad && self.end == self.pad)
+        matches!(self.layout, VisionLayout::MuseGlimmer | VisionLayout::DeepseekV41 | VisionLayout::NemoChonk)
+            || (self.start == self.pad && self.end == self.pad)
     }
 }
 
 pub const QWEN_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::Qwen,
     start: VISION_START,
     pad: IMAGE_PAD,
     end: VISION_END,
@@ -76,6 +117,7 @@ pub const QWEN_VISION: VisionFamily = VisionFamily {
 };
 /// Hy4-flash: patch 16, merge 2, 512 x 512 to 2048 x 2048 pixels, one more pad per merged row.
 pub const HY4_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::Qwen,
     start: 120118,
     pad: 120120,
     end: 120119,
@@ -89,6 +131,7 @@ pub const HY4_VISION: VisionFamily = VisionFamily {
 /// GLM-5.3-Flash (`glm5_next_vision`): patch 14, merge 2, 448 x 448 native grid, `<|begin_of_image|>` (154830),
 /// image pad (154854), `<|end_of_image|>` (154831).
 pub const GLM5NEXT_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::Glm5Next,
     start: crucible_chat::glm5next::IMAGE_START_TOKEN_ID as i64,
     pad: crucible_chat::glm5next::IMAGE_TOKEN_ID as i64,
     end: crucible_chat::glm5next::IMAGE_END_TOKEN_ID as i64,
@@ -101,6 +144,7 @@ pub const GLM5NEXT_VISION: VisionFamily = VisionFamily {
 };
 /// DeepSeek-V4.1-Flash (`deepseek_v41_vision`): patch 14, 3x3 aligner downsample, `<｜deepseek_image｜>` (129264).
 pub const DEEPSEEKV41_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::DeepseekV41,
     start: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
     pad: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
     end: crucible_chat::deepseekv41::IMAGE_TOKEN_ID as i64,
@@ -113,6 +157,7 @@ pub const DEEPSEEKV41_VISION: VisionFamily = VisionFamily {
 };
 /// NemoChonk Nano (Mistral 5 Nano Pixtral): patch 14, merge 2, max 1540x1540, `[IMG]` (10) / `[IMG_BREAK]` (12) / `[IMG_END]` (13).
 pub const NEMOCHONK_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::NemoChonk,
     start: crucible_chat::nemochonk::IMAGE as i64,
     pad: crucible_chat::nemochonk::IMAGE as i64,
     end: crucible_chat::nemochonk::IMAGE as i64,
@@ -146,7 +191,7 @@ pub const TOWER_MISSING: &str = concat!(
 pub const DECODE_ERROR: &str = "The image could not be decoded.";
 
 fn read_json(path: &Path) -> Option<Value> {
-    let text = crate::cli::mtp_fetch::read_bounded_utf8(path, crate::cli::mtp_fetch::MAX_INDEX_BYTES).ok()?;
+    let text = crucible_chat::fs_bounded::read_regular_utf8_bounded(path, crate::cli::mtp_fetch::MAX_INDEX_BYTES).ok()?;
     crucible_chat::pyjson::loads(&text).ok()
 }
 
@@ -309,6 +354,7 @@ impl VisionSettings {
         if let Some(family) = d.get("family") {
             let f = family.as_dict().ok_or("vision: family must be a dict")?;
             let known_family = [
+                "layout",
                 "start",
                 "pad",
                 "end",
@@ -322,6 +368,11 @@ impl VisionSettings {
             if let Some(key) = f.keys().find(|k| !known_family.contains(&k.as_str())) {
                 return Err(format!("vision: unknown family field {key}"));
             }
+            let explicit_layout = match f.get("layout") {
+                None => None,
+                Some(Value::Str(s)) => Some(VisionLayout::from_wire(s)?),
+                Some(_) => return Err("vision: family.layout must be a string".into()),
+            };
             let pad = int(f, "pad", IMAGE_PAD)?;
             let explicit_ds = match f.get("downsample_ratio") {
                 None => None,
@@ -330,16 +381,17 @@ impl VisionSettings {
             if explicit_ds.is_some_and(|ds| ds < 0) {
                 return Err("vision: family downsample_ratio and per_image_max_tokens must be nonnegative".into());
             }
-            let base = if explicit_ds.is_some_and(|ds| ds > 0) || pad == DEEPSEEKV41_VISION.pad {
-                DEEPSEEKV41_VISION
-            } else if pad == NEMOCHONK_VISION.pad {
-                NEMOCHONK_VISION
-            } else if pad == MUSE_GLIMMER_VISION.pad {
-                MUSE_GLIMMER_VISION
-            } else if pad == GLM5NEXT_VISION.pad {
-                GLM5NEXT_VISION
-            } else {
-                QWEN_VISION
+            let base = match explicit_layout {
+                Some(VisionLayout::Qwen) => QWEN_VISION,
+                Some(VisionLayout::Glm5Next) => GLM5NEXT_VISION,
+                Some(VisionLayout::DeepseekV41) => DEEPSEEKV41_VISION,
+                Some(VisionLayout::NemoChonk) => NEMOCHONK_VISION,
+                Some(VisionLayout::MuseGlimmer) => MUSE_GLIMMER_VISION,
+                None if explicit_ds.is_some_and(|ds| ds > 0) || pad == DEEPSEEKV41_VISION.pad => DEEPSEEKV41_VISION,
+                None if pad == NEMOCHONK_VISION.pad => NEMOCHONK_VISION,
+                None if pad == MUSE_GLIMMER_VISION.pad => MUSE_GLIMMER_VISION,
+                None if pad == GLM5NEXT_VISION.pad => GLM5NEXT_VISION,
+                None => QWEN_VISION,
             };
             let downsample_ratio = explicit_ds.unwrap_or(base.downsample_ratio);
             let per_image_max_tokens = int(f, "per_image_max_tokens", base.per_image_max_tokens)?;
@@ -355,6 +407,7 @@ impl VisionSettings {
                 return Err("vision: deepseekv41 family requires positive unit and per_image_max_tokens >= 4".into());
             }
             settings.family = VisionFamily {
+                layout: base.layout,
                 start: int(f, "start", base.start)?,
                 pad,
                 end: int(f, "end", base.end)?,
@@ -374,7 +427,7 @@ impl VisionSettings {
     }
 
     fn bounded(mut self) -> Self {
-        if self.family.pad == MUSE_GLIMMER_VISION.pad {
+        if self.family.layout == VisionLayout::MuseGlimmer {
             self.max_images = self.max_images.min(MAX_IMAGES);
             self.max_image_tokens = self.max_image_tokens.min(MUSE_MAX_PROMPT_PATCHES);
             self.max_pixels = self.max_pixels.min(MUSE_GLIMMER_VISION.max_pixels);
@@ -386,11 +439,11 @@ impl VisionSettings {
     pub fn to_value(&self) -> Value {
         let f = &self.family;
         let mut family = Dict::new();
+        family.insert("layout".into(), Value::str(f.layout.as_wire()));
         family.insert("start".into(), Value::Int(f.start));
         family.insert("pad".into(), Value::Int(f.pad));
         family.insert("end".into(), Value::Int(f.end));
-        // The deserializer defaults to the DeepSeek grid for its pad or a positive ratio.
-        let deepseek = f.pad == DEEPSEEKV41_VISION.pad || f.downsample_ratio > 0;
+        let deepseek = f.layout == VisionLayout::DeepseekV41 || f.downsample_ratio > 0;
         if f.unit != UNIT || deepseek {
             family.insert("unit".into(), Value::Int(f.unit));
         }
@@ -809,7 +862,7 @@ pub fn decode_bytes_with_png_budget(
     };
     let opened = pil::open_with_text_budget(raw, limit.max(0) as u64, png_text_budget).map_err(failed)?;
     let family = settings.family;
-    let muse = family.pad == MUSE_GLIMMER_VISION.pad;
+    let muse = family.layout == VisionLayout::MuseGlimmer;
     let orientation = if muse { opened.orientation(raw) } else { Default::default() };
     let (width, height) = orientation.size(opened.width, opened.height);
     let (width0, height0) = (width as i64, height as i64);
@@ -819,8 +872,8 @@ pub fn decode_bytes_with_png_budget(
     if muse && opened.is_animated(raw) {
         return Err(error("Muse-Glimmer accepts still images only."));
     }
-    let ResizedCanvas { height, width, content_h, content_w, pad_color, offset_x, offset_y } =
-        if family.downsample_ratio > 0 {
+    let ResizedCanvas { height, width, content_h, content_w, pad_color, offset_x, offset_y } = match family.layout {
+        VisionLayout::DeepseekV41 if family.downsample_ratio > 0 => {
             let per_image_cap = if family.per_image_max_tokens > 0 {
                 family.per_image_max_tokens
             } else {
@@ -835,15 +888,14 @@ pub fn decode_bytes_with_png_budget(
                 family.downsample_ratio,
                 per_image_cap,
             )?
-        } else if muse {
-            muse::canvas(height0, width0, settings.max_pixels)?
-        } else if family.pad == NEMOCHONK_VISION.pad {
-            ResizedCanvas::full(nemochonk_resize(height0, width0, settings.max_pixels)?)
-        } else if family.unit == GLM_UNIT {
-            glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
-        } else {
+        }
+        VisionLayout::MuseGlimmer => muse::canvas(height0, width0, settings.max_pixels)?,
+        VisionLayout::NemoChonk => ResizedCanvas::full(nemochonk_resize(height0, width0, settings.max_pixels)?),
+        VisionLayout::Glm5Next => glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?,
+        VisionLayout::Qwen | VisionLayout::DeepseekV41 => {
             ResizedCanvas::full(smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?)
-        };
+        }
+    };
     let tokens =
         used_tokens.saturating_add(image_tokens(height, width, family.unit, family.row_end, family.downsample_ratio));
     if tokens > settings.max_image_tokens {
@@ -939,7 +991,7 @@ pub fn expand_pads_tokens(
     if tokens.is_empty() {
         return Ok((ids.to_vec(), vec![]));
     }
-    let muse = family.pad == MUSE_GLIMMER_VISION.pad;
+    let muse = family.layout == VisionLayout::MuseGlimmer;
     if muse {
         muse::check_counts(tokens)?;
     }
@@ -983,7 +1035,7 @@ pub fn expand_pads(
     images: &[VisionImage],
     family: &VisionFamily,
 ) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
-    if family.pad == NEMOCHONK_VISION.pad {
+    if family.layout == VisionLayout::NemoChonk {
         return expand_nemochonk_pads(ids, images);
     }
     let tokens: Vec<i64> = images.iter().map(VisionImage::tokens).collect();
