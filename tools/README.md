@@ -30,6 +30,7 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 | [`reference/`](reference/README.md) | Local causal verification and sandboxed patch grader (`crucible-reference`) |
 | [`repro/`](repro/README.md) | Public commands to reproduce README benchmark and quality tables |
 | [`rival/`](rival/README.md) | NemoChonk Nano rival scoreboard, benchmarks, and Weka trace replay |
+| `spec_train/` | Offline TorchSpec v2 trace deduplication, `TSV2` segment store, and Qwen4 DFlash2 QAT replay trainer |
 | `tests/` | Unit tests for CLI, prime eval, ISA diff, and Colab tooling |
 | [`update_selftest/`](update_selftest/README.md) | Self-test harness for `make update` (`tools/update.sh`) |
 | `yarn/` | YaRN RoPE reference parameters and header generator |
