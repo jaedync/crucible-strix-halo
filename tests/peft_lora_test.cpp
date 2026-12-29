@@ -1079,6 +1079,39 @@ void TestRandomizedSparseSkipProperty() {
   }
 }
 
+void TestEmptyLayersToTransformAndHadamardOverflow() {
+  // M1: explicit empty layers_to_transform array must fail closed instead of matching all layers.
+  bool empty_layers_rejected = false;
+  try {
+    (void)crucible::ParsePeftLoraConfig(
+        R"({"peft_type":"LORA","r":4,"lora_alpha":8,"target_modules":["o_proj"],"layers_to_transform":[]})");
+  } catch (const std::invalid_argument&) {
+    empty_layers_rejected = true;
+  }
+  assert(empty_layers_rejected);
+
+  // M2: RotatePeftLoraAForExl3F16Scale must reject finite inputs that overflow the WHT butterfly to Inf/NaN.
+  crucible::PeftLoraModule mod;
+  mod.layer = 3;
+  mod.target = crucible::PeftLoraTarget::kQsaO;
+  mod.rank = 1;
+  mod.in_dim = 128;
+  mod.out_dim = 16;
+  mod.registered = true;
+  mod.active = true;
+  mod.a_f32.assign(128, 2.0e38f);
+  mod.b_is_bf16 = true;
+  mod.b_bf16_t.assign(16, 0x3F80u);
+  const std::vector<uint16_t> suh_one(128, 0x3C00u);  // +1.0 in F16
+  bool overflow_rejected = false;
+  try {
+    (void)crucible::RotatePeftLoraAForExl3F16Scale(mod, suh_one.data());
+  } catch (const std::invalid_argument&) {
+    overflow_rejected = true;
+  }
+  assert(overflow_rejected);
+}
+
 }  // namespace
 
 int main() {
@@ -1090,6 +1123,7 @@ int main() {
   TestHadamardPreRotationIdentity();
   TestDirectoryLoadingSecurityAndSha256();
   TestRandomizedSparseSkipProperty();
+  TestEmptyLayersToTransformAndHadamardOverflow();
   std::printf("peft_lora_test: OK\n");
   return 0;
 }

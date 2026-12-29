@@ -382,6 +382,7 @@ inline std::vector<int> ParseLayersToTransform(st::Scanner& sc, std::string_view
   };
   if (sc.Peek('[')) {
     for (int64_t v : sc.IntArray(kPeftLoraMaxLayers)) out.push_back(check_layer(v));
+    if (out.empty()) Reject("adapter_config.json layers_to_transform array cannot be empty");
   } else {
     out.push_back(check_layer(sc.Int()));
   }
@@ -939,7 +940,11 @@ inline PeftLoraHost LoadPeftLora(const std::string& dir_path,
 // Pre-rotates an active module's A matrix [rank, in_dim] for EXL3 xh inputs using F16 scale vector suh_f16.
 inline std::vector<float> RotatePeftLoraAForExl3F16Scale(const PeftLoraModule& mod, const uint16_t* suh_f16) {
   if (!mod.Active()) return {};
-  return RotateLoraAForExl3F16Scale(mod.a_f32, mod.rank, mod.in_dim, suh_f16);
+  std::vector<float> rotated = RotateLoraAForExl3F16Scale(mod.a_f32, mod.rank, mod.in_dim, suh_f16);
+  for (float v : rotated) {
+    if (!std::isfinite(v)) peft_lora_detail::Reject("EXL3 Hadamard pre-rotation produced non-finite weight");
+  }
+  return rotated;
 }
 
 // Exact FP32-accumulated out[t, o] += (scale * (x[t] @ A^T)) @ B^T.
