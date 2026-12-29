@@ -1,6 +1,6 @@
 // Formal specification of Crucible's host conversation cache, retention/eviction
 // accounting, shared chunk ownership, and disk-tier staging protocol.
-// All file:line citations refer to commit 6c5a28f1ae5026c2e9aaf634a1a64b252b1706a5:
+// All file:line citations refer to commit 1b73316106ffbbd78a0feb08565e4d0b84495ac0:
 //   - engine/serve/batch_conversation_cache.h (BCC)
 //   - engine/serve/batch_state_disk.h (BSD)
 //   - engine/runtime/conversation_cache.h (CC)
@@ -8,7 +8,7 @@
 //   - engine/serve/batch_prefix_disk.h (BPD)
 //   - engine/serve/batch_prefix_save.h (BPS)
 module convCacheDiskStage {
-  // Variant toggles: all three fixes are live at commit 6c5a28f; regression mutants flip each to false.
+  // Variant toggles: all three fixes are live at commit 1b73316; regression mutants flip each to false.
   pure val FIX_UNALLOC_SAVE = true       // BPS:23,132,181,241 + BSD:121 SaveHostAvailable
   pure val FIX_UNALLOC_READ = true       // BPD:88 + BSD:126 StageMakeRoomAvailable
   pure val FIX_READAHEAD_NOSPILL = true  // BCC:934-938,1234-1246 invoke read_ahead_evicted_ even if !spill_
@@ -804,7 +804,7 @@ module convCacheDiskStage {
     reply({ ...w, entries: updated }, "ok", longest)
   }
 
-  // Writer completes oldest queued spill (state_disk_io.h:53-70: release memory BEFORE queue count drops).
+  // Writer completes oldest queued spill (state_disk_io.h:55-74: release memory BEFORE queue count drops).
   pure def doWriterFinish(w: World): Result = {
     if (w.writerQueue.length() == 0) reply(w, "empty", 0)
     else {
@@ -911,7 +911,7 @@ module convCacheDiskStage {
     }
   }
 
-  // Reader thread allocates staged snapshot (state_disk_io.h:557-561).
+  // Reader thread allocates staged snapshot (state_disk_io.h:643-647).
   pure def doReaderAlloc(w: World, k: int): Result = {
     val target = w.stagedReads.select(r => r.key == k and not(r.allocated))
     if (target.length() == 0) reply(w, "none", 0)

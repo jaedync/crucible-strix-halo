@@ -7,15 +7,15 @@ An accounting or eviction defect frees shared chunks early, breaches the host fr
 This model covers two server headers: `engine/serve/batch_conversation_cache.h` and `engine/serve/batch_state_disk.h`.
 It also covers the runtime prefix cache, shared chunk accounting, RoPE tenant rules, and disk wiring listed in [the check record](fv.json).
 
-[The Quint specification](convCacheDiskStage.qnt) models commit `6c5a28f1ae5026c2e9aaf634a1a64b252b1706a5` (`at-sync`).
+[The Quint specification](convCacheDiskStage.qnt) models commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0` (`at-sync`).
 All three previously proven findings (`FIX_UNALLOC_SAVE`, `FIX_UNALLOC_READ`, and `FIX_READAHEAD_NOSPILL`) are live at sync.
 Single-subtraction `BatchDiskTier::Spill` and tenant-scoped `Hold` and `BatchReadQueue` are also live at sync.
-Quint 0.33.1 cites exact header lines at commit `6c5a28f` for each modeled rule.
+Quint 0.33.1 cites exact header lines at commit `1b73316` for each modeled rule.
 TLC explores every reachable state inside the finite bounds and produces a shortest trace for each failing invariant.
 
 ## Properties and mutants
 
-All 36 TLC checks in [fv.json](fv.json) produce their expected outcome with one TLC worker at commit `6c5a28f1ae5026c2e9aaf634a1a64b252b1706a5`.
+All 36 TLC checks in [fv.json](fv.json) produce their expected outcome with one TLC worker at commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0`.
 All 19 safety invariants hold at `at-sync`.
 Every safety invariant fails under at least one model mutant.
 Zero model mutants survive.
@@ -59,9 +59,9 @@ The budget, reserve, and retention mutants are `mutant-ledger-writer-leak`, `mut
 The compatibility, staging, and tenant mutants are `mutant-cross-tenant-find`, `mutant-yarn-to-disk`, `mutant-hold-cross-tenant`, `mutant-readqueue-cross-tenant`, `mutant-reject-word-mismatch`, `mutant-disk-tail-no-replay`, `mutant-mtp-partial-accept`, `mutant-stage-cap-drop`, `mutant-readroom-no-wait`, `mutant-fail-leaks-staged`, `mutant-wait-cause-freeing`, `mutant-queue-nonhead-takes`, `mutant-direct-on-policy`, and `mutant-oversized-bypasses-normal`.
 The regression mutants for the promoted fixes are `mutant-unalloc-save`, `mutant-unalloc-read`, `mutant-double-unalloc-spill`, and `mutant-readahead-nospill`.
 
-## Resolved findings promoted at `6c5a28f`
+## Resolved findings promoted at `1b73316`
 
-Commit `6c5a28f1ae5026c2e9aaf634a1a64b252b1706a5` resolves all three findings from commit `8dd7a77` and enforces single-subtraction unallocated-read accounting.
+Commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0` resolves all three findings from commit `8dd7a77` and enforces single-subtraction unallocated-read accounting.
 It also closes cross-tenant interference in `Hold`, `BatchReadQueue`, and `BatchStageQueue::in_slot`.
 Each fix stays guarded by a TLC regression mutant or a real-header code mutant.
 
@@ -83,7 +83,7 @@ Each fix stays guarded by a TLC regression mutant or a real-header code mutant.
 At every step, the driver verifies return status, integer outputs, cached keys, entry flags, shared chunk lifetimes, and `SnapshotMemoryLedger` totals.
 It also verifies `MemAvailable`, writer queue bytes, staged and unallocated bytes, tenant-scoped `BatchReadQueue` tags, compatibility verdicts, and frontier lists.
 
-At commit `6c5a28f1ae5026c2e9aaf634a1a64b252b1706a5` on Linux x86_64:
+At commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0` on Linux x86_64:
 
 - **ASan + UBSan replay:** All 245 traces (2,972 states, 2,727 steps) pass with 0 leaked allocations and 0 sanitizer errors.
 - **Real-header code mutants ([code_mutants.py](code_mutants.py)):** 42 of 42 mutants applied to temporary header copies fail replay with explicit `MISMATCH` errors (exit code `42`).

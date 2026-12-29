@@ -1019,7 +1019,7 @@ struct Fixture {
         done.direct_snap.reset();
         ledger->Update(SnapshotMemoryAction::Free, done.bytes);
       } else {
-        // Release memory FIRST (state_disk_io.h:57), then mark durable.
+        // Release memory FIRST (state_disk_io.h:59), then mark durable.
         done.keep.reset();
       }
       on_disk.insert(done.key);

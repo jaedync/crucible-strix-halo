@@ -1,7 +1,7 @@
 {
   "spec": "convCacheDiskStage.qnt",
   "quint": "0.33.1",
-  "syncCommit": "6c5a28f1ae5026c2e9aaf634a1a64b252b1706a5",
+  "syncCommit": "1b73316106ffbbd78a0feb08565e4d0b84495ac0",
   "invariants": [
     "byteConservation",
     "budgetCeiling",
@@ -64,7 +64,7 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "Verify all 19 safety invariants at commit 6c5a28f with single-subtraction unallocated-read admission, read-ahead without spill, and tenant-scoped Hold/BatchReadQueue promoted.",
+      "why": "Verify all 19 safety invariants at commit 1b73316 with single-subtraction unallocated-read admission, read-ahead without spill, and tenant-scoped Hold/BatchReadQueue promoted.",
       "expect": "pass"
     },
     {
@@ -147,7 +147,7 @@
     },
     {
       "name": "mutant-ledger-writer-leak",
-      "mirrors": "state_disk_io.h:57 omits job.keep.reset() on writer completion, leaking SnapshotMemoryLedger bytes.",
+      "mirrors": "state_disk_io.h:59 omits job.keep.reset() on writer completion, leaking SnapshotMemoryLedger bytes.",
       "replace": [
         {
           "from": "ledgerNet: w.ledgerNet - done.bytes,",
@@ -463,7 +463,7 @@
     },
     {
       "name": "mutant-fail-leaks-staged",
-      "mirrors": "state_disk_io.h:497 omits removing failed read from stagedReads, leaking staged bytes.",
+      "mirrors": "state_disk_io.h:583 omits removing failed read from stagedReads, leaking staged bytes.",
       "replace": [
         {
           "from": "val nextReads = w.stagedReads.select(x => x.key != k)\n        val refund = if (r.allocated) r.bytes else 0",
