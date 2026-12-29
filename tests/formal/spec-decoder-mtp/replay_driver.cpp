@@ -954,7 +954,7 @@ struct Harness {
 
   void DoForkOpen(int dst_slot, int donor_slot) {
     const auto& dm = meta[size_t(donor_slot)];
-    // Exact BatchSession::OpenFork sequence (batch_session_open.h:543,549,568-569):
+    // BatchSession::OpenFork sequence without cache_.overwrite wired (batch_session_open.h:543,554,572-573):
     engine->SelectStream(dst_slot);
     engine->Reset();
     engine->slots_[size_t(dst_slot)].trunk_len = size_t(dm.req.ids.size());

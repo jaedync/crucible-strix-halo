@@ -1,7 +1,7 @@
 {
   "spec": "specDecoderMtp.qnt",
   "quint": "0.33.1",
-  "syncCommit": "8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5",
+  "syncCommit": "327e4594f18ea9eae5df24245640b79d274e2cd3",
   "invariants": [
     "mtpContiguous",
     "acceptedBounds",
