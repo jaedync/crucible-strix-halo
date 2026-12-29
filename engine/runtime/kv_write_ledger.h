@@ -7,12 +7,12 @@
 #include "state_siblings.h"
 
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/file.h>
@@ -127,15 +127,32 @@ class KvWriteLedger {
     if (!fd.Valid()) return errno == ENOENT || errno == ELOOP ? 0 : errno;
     struct stat info{};
     if (::fstat(fd.Get(), &info) != 0) return errno;
-    if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_size > off_t(kMaxFileBytes)) return 0;
-    char text[kMaxFileBytes];
-    ssize_t got;
-    do got = ::read(fd.Get(), text, sizeof text);
-    while (got < 0 && errno == EINTR);
-    if (got < 0) return errno;
-    std::istringstream line(std::string(text, size_t(got)));
+    if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_size < 0 ||
+        info.st_size > off_t(kMaxFileBytes))
+      return 0;
+    char text[kMaxFileBytes + 1];
+    size_t total = 0;
+    while (total < sizeof text) {
+      const ssize_t got = ::read(fd.Get(), text + total, sizeof text - total);
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        return errno;
+      }
+      if (got == 0) break;
+      total += size_t(got);
+    }
+    if (total == 0 || total > kMaxFileBytes || text[total - 1] != '\n') return 0;
+    const std::string_view line(text, total - 1);
+    const size_t space = line.find(' ');
+    if (space == std::string_view::npos || space == 0 || space + 1 >= line.size()) return 0;
+    const std::string_view day_sv = line.substr(0, space);
+    const std::string_view bytes_sv = line.substr(space + 1);
     KvDayWrites read;
-    if (line >> read.day >> read.bytes) out = read;
+    const auto [dptr, dec] = std::from_chars(day_sv.data(), day_sv.data() + day_sv.size(), read.day);
+    const auto [bptr, bec] = std::from_chars(bytes_sv.data(), bytes_sv.data() + bytes_sv.size(), read.bytes);
+    if (dec != std::errc{} || dptr != day_sv.data() + day_sv.size()) return 0;
+    if (bec != std::errc{} || bptr != bytes_sv.data() + bytes_sv.size()) return 0;
+    out = read;
     return 0;
   }
 
@@ -150,6 +167,13 @@ class KvWriteLedger {
     return 0;
   }
 
+  static int SyncFd(int fd) {
+    for (;;) {
+      if (::fsync(fd) == 0) return 0;
+      if (errno != EINTR) return errno;
+    }
+  }
+
   // Replaces the file with a rename, so a reader sees the old line or the new one. Returns 0 or the errno.
   int Write(const KvDayWrites& count) {
     const std::string line = std::to_string(count.day) + " " + std::to_string(count.bytes) + "\n";
@@ -157,10 +181,23 @@ class KvWriteLedger {
     StateFd fd(::openat(folder_, staging.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (!fd.Valid()) return errno;
     int error = WriteAll(fd.Get(), line);
+    if (!error) error = SyncFd(fd.Get());
     if (::close(fd.Release()) != 0 && !error) error = errno;
     if (!error && ::renameat(folder_, staging.c_str(), folder_, kName) != 0) error = errno;
-    if (error) ::unlinkat(folder_, staging.c_str(), 0);
-    return error;
+    if (error) {
+      ::unlinkat(folder_, staging.c_str(), 0);
+      return error;
+    }
+    // Sync the directory entry after the atomic rename. Do not return or throw a dir-sync error after
+    // renameat succeeded, or Charge() would retain pending_.bytes and double-count on retry.
+    if (const int dir_err = SyncFd(folder_); dir_err != 0) {
+      try {
+        Report(dir_err);
+      } catch (...) {
+        failing_ = true;
+      }
+    }
+    return 0;
   }
 
   // One line for each run of failures.

@@ -24,8 +24,11 @@
 std::function<int(std::string_view name, int flags)> before_openat;
 std::function<void(std::string_view name, int flags)> after_openat;
 std::function<int()> before_read;
+// The bytes that the next read of `bytes` takes (a short read), or a negative errno.
+std::function<ssize_t(size_t bytes)> before_read_bytes;
 // The bytes that the next write of `bytes` takes (a short write), or a negative errno.
 std::function<ssize_t(size_t bytes)> before_write;
+std::function<int(int fd)> before_fsync;
 std::function<void(std::string_view name)> after_renameat;
 extern "C" int openat(int dir, const char* name, int flags, ...) {
   mode_t mode = 0;
@@ -46,7 +49,17 @@ extern "C" int openat(int dir, const char* name, int flags, ...) {
 extern "C" ssize_t read(int fd, void* data, size_t bytes) {
   if (before_read)
     if (const int fault = before_read()) { errno = fault; return -1; }
+  if (before_read_bytes) {
+    const ssize_t takes = before_read_bytes(bytes);
+    if (takes < 0) { errno = int(-takes); return -1; }
+    bytes = size_t(takes);
+  }
   return ::syscall(SYS_read, fd, data, bytes);
+}
+extern "C" int fsync(int fd) {
+  if (before_fsync)
+    if (const int fault = before_fsync(fd)) { errno = fault; return -1; }
+  return int(::syscall(SYS_fsync, fd));
 }
 extern "C" ssize_t write(int fd, const void* data, size_t bytes) {
   if (before_write) {
@@ -516,6 +529,68 @@ void LedgerWriteFinishes() {
   assert(Ledger(root) == Line(1, 6));
 }
 
+// CRU-M8: KvWriteLedger::Read loops across EINTR and short reads to EOF, rejects truncated lines without a
+// trailing newline or trailing garbage, and Write fsyncs the staging file before renameat and the parent dir after.
+void LedgerPartialReadTruncatedAndFsync() {
+  const fs::path root = NewRoot("ledger-m8-durability");
+  StateFd folder;
+  {
+    KvPageSpillStore store(Config(root, "a", 10));
+    folder = StateFd(::open((root / "kv_pages_v1").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  }
+  assert(folder.Valid());
+  KvWriteLedger ledger(folder.Get(), [](const std::string&) {});
+
+  // 1. Short reads + EINTR loop to EOF.
+  Put(root / "kv_pages_v1/write-ledger", "20261229 4096\n");
+  size_t read_calls = 0;
+  before_read_bytes = [&](size_t bytes) -> ssize_t {
+    ++read_calls;
+    if (read_calls == 1 || read_calls == 3) return -EINTR;
+    return ssize_t(std::min<size_t>(bytes, 2));
+  };
+  const uint64_t read_val = ledger.Start(20261229);
+  before_read_bytes = nullptr;
+  assert(read_calls > 4 && read_val == 4096);
+
+  // 2. Truncated line without trailing newline and malformed/extra-token lines must be rejected.
+  for (const char* bad : {"20261229 4096", "20261229 4096 extra\n", "20261229 4096\n20261229 9999\n",
+                          "-1 4096\n", "20261229 -4096\n", "20261229  4096\n", " 20261229 4096\n"}) {
+    Put(root / "kv_pages_v1/write-ledger", bad);
+    assert(ledger.Start(20261229) == 0);
+  }
+
+  // 3. Write must fsync the temp fd before renameat and fsync folder_ after renameat.
+  Put(root / "kv_pages_v1/write-ledger", "20261229 0\n");
+  std::vector<std::string> events;
+  before_fsync = [&](int fd) {
+    events.push_back(fd == folder.Get() ? "fsync_dir" : "fsync_file");
+    return 0;
+  };
+  after_renameat = [&](std::string_view name) {
+    if (name == "write-ledger") events.push_back("rename");
+  };
+  const KvDayWrites charged = ledger.Charge(20261229, kPayload);
+  before_fsync = nullptr;
+  after_renameat = nullptr;
+  assert(charged.day == 20261229 && charged.bytes == kPayload);
+  assert((events == std::vector<std::string>{"fsync_file", "rename", "fsync_dir"}));
+
+  // 4. An EIO from temp-file fsync aborts renameat, removes the staging file, keeps old ledger, and retries later.
+  bool renamed_on_eio = false;
+  before_fsync = [&](int fd) { return fd == folder.Get() ? 0 : EIO; };
+  after_renameat = [&](std::string_view name) {
+    if (name == "write-ledger") renamed_on_eio = true;
+  };
+  const KvDayWrites failed = ledger.Charge(20261229, kPayload);
+  before_fsync = nullptr;
+  after_renameat = nullptr;
+  assert(failed.day == 0 && !renamed_on_eio && Ledger(root) == Line(20261229, 1) && LedgerStaging(root) == 0);
+
+  const KvDayWrites retried = ledger.Charge(20261229, kPayload);
+  assert(retried.day == 20261229 && retried.bytes == 3 * kPayload && Ledger(root) == Line(20261229, 3));
+}
+
 // Midnight: an engine that already writes on the new day keeps its count when a late write of the old day ends.
 void LedgerFollowsTheNewestDay() {
   const fs::path root = NewRoot("ledger-day");
@@ -935,7 +1010,7 @@ int main(int argc, char** argv) {
       TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
-      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
+      TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerPartialReadTruncatedAndFsync), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
       TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable),
       TEST(Sec14RootGuardRejectsUnsafeRoots), TEST(Rsc06FifoDoesNotHangSpillStore),
       TEST(Rsc08GpuMemHasRoomSaturatesOverflow), TEST(TouchAndDemoteSurviveOomWithoutUaf),

@@ -208,6 +208,50 @@ int main() {
     WriteFile(abl, "ablate-direction-v2");
     const std::string key_abl_v2 = BuildPagedSpillIdentityKey(with_abl);
     assert(key_abl_v2 != key_abl_v1);
+
+    // CRU-M9: symlink, FIFO, oversized, and unreadable sidecars must never follow links, hang, or collide onto "".
+    const fs::path abl_link = tmp.path / "ablate_link.bin";
+    fs::create_symlink(abl, abl_link);
+    EnvList link_env({"CRUCIBLE_ABLATE=" + abl_link.string()});
+    auto with_link = base;
+    with_link.environ_list = link_env.data();
+    const std::string key_link = BuildPagedSpillIdentityKey(with_link);
+    assert(key_link != key_abl_v2 && key_link != restored_base);
+    // Also verify StateDiskSettings directly does not follow the symlink or emit empty ablate_sha256=.
+    const auto link_settings = crucible::StateDiskSettings(link_env.data(), base.prefill_rows, base.vision);
+    const std::string abl_sha = crucible::FileSha256(abl);
+    bool saw_ablate_tag = false;
+    for (const auto& s : link_settings) {
+      if (s.rfind("ablate_sha256=", 0) == 0) {
+        saw_ablate_tag = true;
+        assert(s != "ablate_sha256=" && s != "ablate_sha256=" + abl_sha);
+      }
+    }
+    assert(saw_ablate_tag);
+
+    const fs::path abl_fifo = tmp.path / "ablate_pipe.bin";
+    assert(::mkfifo(abl_fifo.c_str(), 0600) == 0);
+    ::alarm(5);
+    EnvList fifo_env({"CRUCIBLE_ABLATE=" + abl_fifo.string()});
+    auto with_fifo = base;
+    with_fifo.environ_list = fifo_env.data();
+    const std::string key_fifo = BuildPagedSpillIdentityKey(with_fifo);
+    ::alarm(0);
+    assert(key_fifo != key_link && key_fifo != key_abl_v2 && key_fifo != restored_base);
+
+    const fs::path big_bias = tmp.path / "oversized_bias.safetensors";
+    WriteFile(big_bias, std::string((256u << 10) + 1u, 'R'));
+    EnvList bias_env({"CRUCIBLE_ROUTER_BIAS=" + big_bias.string()});
+    const auto bias_settings = crucible::StateDiskSettings(bias_env.data(), base.prefill_rows, base.vision);
+    const std::string raw_big_sha = crucible::FileSha256(big_bias);
+    bool saw_bias_tag = false;
+    for (const auto& s : bias_settings) {
+      if (s.rfind("router_bias_sha256=", 0) == 0) {
+        saw_bias_tag = true;
+        assert(s != "router_bias_sha256=" && s != "router_bias_sha256=" + raw_big_sha);
+      }
+    }
+    assert(saw_bias_tag);
   }
 
   // 6. Neutral switches (StateSwitchInIdentity == false) keep the key unchanged.

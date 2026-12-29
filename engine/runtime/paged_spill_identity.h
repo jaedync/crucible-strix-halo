@@ -48,31 +48,9 @@ struct PagedSpillIdentityInput {
 };
 
 // Computes SHA-256 of a regular file using a fixed 64 KiB streaming buffer (avoids loading large HIP .so files into RAM).
-// Returns an empty string if the file cannot be opened, is not a regular file, or hits a read error.
+// Allows symlinks for /proc/self/exe and shared library aliases; rejects FIFOs/dirs and enforces kFileShaMaxBytes.
 inline std::string StreamFileSha256(const std::filesystem::path& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-  if (fd < 0) return {};
-  struct FdGuard {
-    int fd;
-    ~FdGuard() {
-      if (fd >= 0) ::close(fd);
-    }
-  } guard{fd};
-  struct stat st{};
-  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return {};
-  Sha256 sha;
-  std::array<uint8_t, 65536> buf{};
-  for (;;) {
-    const ssize_t n = ::read(fd, buf.data(), buf.size());
-    if (n > 0) {
-      sha.Update(buf.data(), static_cast<size_t>(n));
-      continue;
-    }
-    if (n == 0) break;
-    if (errno == EINTR) continue;
-    return {};
-  }
-  return sha.HexDigest();
+  return FileSha256(path, kFileShaMaxBytes, /*follow_symlinks=*/true);
 }
 
 namespace detail {

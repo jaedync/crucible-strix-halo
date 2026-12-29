@@ -1463,6 +1463,165 @@ void DerivedRefusals() {
   assert(disk.Entries() == 1);
 }
 
+// CRU-M2: When a full queue drops superseded prefix P (40K) for a derived fork point F (60K) whose base tail T (100K)
+// sits behind P in the queue, F must never be placed ahead of T. T writes first, then F derives its trunk blocks from
+// T and restores bit-for-bit, ahead of unrelated job U queued behind T.
+void DerivedSupersessionKeepsBaseFirst() {
+  struct CompactKvlSnapshot {
+    std::vector<int> hist;
+    RetainedPrefix retained;
+    ConversationResume resume;
+    SnapshotBytes bytes;
+    std::vector<std::pair<int, int>> qsa_layout;
+    bool qsa_pool_bf16 = true;
+    int kv_layout = kQsaKvLayoutQ8Q4_1;
+  };
+  constexpr size_t kBlockRows = 4096;
+  constexpr size_t kPTokens = 40000;
+  constexpr size_t kFTokens = 60000;
+  constexpr size_t kTTokens = 100000;
+  constexpr size_t kUTokens = 5000;
+  constexpr uint64_t kDerivedBlocks = kFTokens / kBlockRows;  // 14 full blocks (57,344 rows)
+  const Layout layout = {{3, kQsaRawSlots}};
+  const auto span_bytes = [&](size_t rows) {
+    uint64_t b = 0;
+    for (const auto& sp : QsaSnapshotSpans(kQsaKvLayoutQ8Q4_1, kQsaRawSlots, rows, true)) b += sp.bytes;
+    return b;
+  };
+  const auto make_fast = [&](const std::vector<int>& hist, uint8_t rest_seed, uint64_t hollow_blocks) {
+    auto s = std::make_shared<CompactKvlSnapshot>();
+    s->hist = hist;
+    RetainedPrefix::FromFields({hist.size(), hist.size() - 1, hist.size() - 2, 1}, s->retained);
+    s->resume.length = hist.size();
+    s->resume.prompt_only = true;
+    s->resume.next_id = -1;
+    s->qsa_layout = layout;
+    const uint64_t total = kHead + span_bytes(hist.size()) + kTail;
+    s->bytes = SnapshotBytes(size_t(total));
+    const BlockPlan plan = PlanBlocks(SnapshotGeometry{layout, kQsaKvLayoutQ8Q4_1, hist.size(), 0, kHead, kTail, total,
+                                                       kLayers, true},
+                                      kBlockRows);
+    assert(!plan.whole && plan.blocks.size() == hist.size() / kBlockRows);
+    for (const auto& blk : plan.blocks) {
+      const uint8_t val = blk.index < hollow_blocks ? uint8_t(0) : uint8_t(0x30 + (blk.index * 11) % 199);
+      ForEachStreamPiece(blk.ranges, 0, RangeBytes(blk.ranges), [&](uint64_t off, uint64_t, uint64_t count) {
+        s->bytes.ForEachPiece(size_t(off), size_t(count), [&](const SnapshotChunk& c, size_t in, size_t n, size_t) {
+          std::memset(c.host + in, val, n);
+        });
+      });
+    }
+    ForEachStreamPiece(plan.rest, 0, RangeBytes(plan.rest), [&](uint64_t off, uint64_t, uint64_t count) {
+      s->bytes.ForEachPiece(size_t(off), size_t(count), [&](const SnapshotChunk& c, size_t in, size_t n, size_t) {
+        std::memset(c.host + in, rest_seed, n);
+      });
+    });
+    return s;
+  };
+
+  const auto branch = Tokens(kTTokens, 17);
+  const auto snap_w = make_fast(Tokens(kUTokens, 301), 1, 0);
+  const auto snap_p = make_fast(Prefix(branch, kPTokens), 2, 0);
+  const auto snap_t = make_fast(branch, 3, 0);
+  const auto snap_u = make_fast(Tokens(kUTokens, 401), 4, 0);
+  const auto snap_f_full = make_fast(Prefix(branch, kFTokens), 5, 0);
+  const auto snap_f_hollow = make_fast(Prefix(branch, kFTokens), 5, kDerivedBlocks);
+
+  const uint64_t p_bytes = snap_p->bytes.size();
+  const uint64_t t_bytes = snap_t->bytes.size();
+  const uint64_t u_bytes = snap_u->bytes.size();
+  const uint64_t f_bytes = snap_f_hollow->bytes.size();
+  // Queue fits P + T + U, overflows on P + T + U + F, and fits T + U + F once P is dropped.
+  assert(f_bytes > p_bytes);
+  const uint64_t queue_cap = t_bytes + u_bytes + f_bytes + 4096;
+  assert(p_bytes + t_bytes + u_bytes <= queue_cap);
+  assert(p_bytes + t_bytes + u_bytes + f_bytes > queue_cap);
+
+  auto options = Options('F', "derived-supersession-m2");
+  options.block_rows = kBlockRows;
+  options.qsa_pool_bf16 = true;
+  options.kv_layout = kQsaKvLayoutQ8Q4_1;
+  options.queue_bytes = queue_cap;
+  options.budget = uint64_t(1) << 30;
+  std::promise<void> release;
+  std::shared_future<void> gate = release.get_future().share();
+  std::atomic<int> waiting = 0;
+  options.before_write = [&] {
+    if (++waiting == 1) gate.wait();
+  };
+
+  size_t log_start = 0;
+  {
+    std::lock_guard lock(logs.mutex);
+    log_start = logs.lines.size();
+  }
+  StateDisk<CompactKvlSnapshot> disk(options);
+  assert(disk.Spill(snap_w->hist, Policy(), false, false, false, snap_w, *snap_w).empty());
+  while (waiting == 0) std::this_thread::yield();  // writer holds W
+
+  // Waiting queue order: [P (40K), T (100K), U (5K)].
+  assert(disk.Spill(snap_p->hist, Policy(), false, false, false, snap_p, *snap_p).empty());
+  assert(disk.Spill(snap_t->hist, Policy(), false, false, false, snap_t, *snap_t).empty());
+  assert(disk.Spill(snap_u->hist, Policy(), false, false, false, snap_u, *snap_u).empty());
+  assert(disk.QueueFull(f_bytes));
+
+  // F (60K, derived from base T) supersedes P (40K) and drops P, but MUST stay behind its base T (and ahead of U).
+  assert(disk.SpillDerived(snap_f_hollow->hist, Policy(), false, false, snap_f_hollow, *snap_f_hollow, snap_t->hist,
+                           kDerivedBlocks)
+             .empty());
+  assert(!disk.Waiting(snap_p->hist, Policy(), false));
+  assert(disk.Waiting(snap_t->hist, Policy(), false));
+  assert(disk.Waiting(snap_f_hollow->hist, Policy(), false));
+  assert(disk.Waiting(snap_u->hist, Policy(), false));
+
+  release.set_value();
+  assert(disk.Drain(kDrainS));
+  assert(disk.Present(snap_t->hist, Policy(), false));
+  assert(disk.Present(snap_f_hollow->hist, Policy(), false));
+  assert(disk.Present(snap_u->hist, Policy(), false));
+  assert(!disk.Present(snap_p->hist, Policy(), false));
+
+  const auto write_pos = [&](size_t tokens) {
+    std::lock_guard lock(logs.mutex);
+    const std::string needle = "state_disk spill tokens=" + std::to_string(tokens) + " ";
+    for (size_t i = log_start; i < logs.lines.size(); ++i) {
+      if (logs.lines[i].rfind(needle, 0) == 0 && logs.lines[i].find("result=written") != std::string::npos) return i;
+    }
+    assert(false);
+    return size_t(0);
+  };
+  const size_t pos_t = write_pos(kTTokens);
+  const size_t pos_f = write_pos(kFTokens);
+  // U shares kUTokens with W, so locate U as the second written 5000-token line.
+  size_t pos_u = 0;
+  {
+    std::lock_guard lock(logs.mutex);
+    const std::string needle = "state_disk spill tokens=" + std::to_string(kUTokens) + " ";
+    int seen = 0;
+    for (size_t i = log_start; i < logs.lines.size(); ++i) {
+      if (logs.lines[i].rfind(needle, 0) == 0 && logs.lines[i].find("result=written") != std::string::npos) {
+        if (++seen == 2) { pos_u = i; break; }
+      }
+    }
+  }
+  assert(pos_t < pos_f && pos_f < pos_u);
+
+  // Restore F and confirm its 14 trunk blocks were derived bit-for-bit from T.
+  const auto meta_f = disk.Best(snap_f_full->hist, Policy(), false, Any);
+  assert(meta_f && meta_f->key.size() == kFTokens);
+  for (int i = 0; i < 4000; ++i) {
+    const auto st = disk.Stage(*meta_f, UINT64_MAX);
+    if (st.state != StageState::Reading) {
+      assert(st.state == StageState::Ready);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  const auto ready = disk.Ready(snap_f_full->hist, Policy(), false, Any);
+  assert(ready.snapshot && ready.snapshot->bytes == snap_f_full->bytes);
+  disk.Consume(ready);
+  fs::remove_all(options.root);
+}
+
 // The state file limit (max_states): the least recently used leaves.
 void StateFileLimit() {
   auto options = Options('s', "limit");
@@ -1657,7 +1816,13 @@ void IndexScale() {
   fs::remove_all(options.root);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "DerivedSupersessionKeepsBaseFirst") {
+    DerivedSupersessionKeepsBaseFirst();
+    fs::remove_all(Root().parent_path());
+    std::puts("DerivedSupersessionKeepsBaseFirst passed");
+    return 0;
+  }
   GeneratedHeaders();
   MissingResumeSection();
   PlanCover();
@@ -1698,6 +1863,7 @@ int main() {
   LadderRestart();
   DerivedSharesBase();
   DerivedRefusals();
+  DerivedSupersessionKeepsBaseFirst();
   StateFileLimit();
   StopFinishesState();
   FaultLeavesNoBlock();
