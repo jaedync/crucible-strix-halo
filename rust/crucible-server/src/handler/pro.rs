@@ -135,8 +135,8 @@ impl Handler<'_> {
                 return Ok((None, 0));
             }
         }
-        // Never insert a strategy into answer content. A short direct response can close its thought immediately.
-        if !h.out().thinking() {
+        // Never insert a strategy into answer content or an open tool call.
+        if !h.out().thinking() || h.out().held_call().is_some() {
             job.clear_think_cap();
             return Ok((Some(h.wait_event(&job, false)?), 0));
         }

@@ -22,8 +22,8 @@ impl CompletionResponse {
     /// thinking and raw: the state and the raw text length before the token.
     pub(super) fn mark_answer(&mut self, token: i64, thinking: bool, raw: usize) {
         let n = self.ids.len();
+        let in_thought = self.thinking() && self.nemochonk.as_ref().is_none_or(|p| p.held_call().is_none());
         let closed = match &self.nemochonk {
-            // [TOOL_CALLS] also leaves the thought. Only the end marker completes it.
             Some(parser) => token == i64::from(END_THINK) && parser.answering(),
             None => thinking,
         };
@@ -33,7 +33,7 @@ impl CompletionResponse {
             Some(parser) => parser.answering() && !self.answered,
             None => !text.is_empty() && text.trim().is_empty(),
         };
-        if self.thinking() || closed || (blank && self.answer_from + 1 == n) {
+        if in_thought || closed || (blank && self.answer_from + 1 == n) {
             self.answer_from = n;
         }
     }

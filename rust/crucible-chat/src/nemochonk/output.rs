@@ -186,12 +186,12 @@ impl Parser {
         self.state == State::Done
     }
 
-    /// The next ordinary token is reasoning. A call that opened in the thought is not: it is a real call unless
-    /// [/THINK] follows. Without calls, its text is reasoning when the thought closes.
+    /// The next ordinary token is reasoning. An open call inside an unclosed `[THINK]` remains under
+    /// the thinking budget and loop guard until `[/THINK]` or `EOS`.
     pub fn reasoning(&self) -> bool {
         match self.state {
             State::Reasoning => true,
-            State::Call => self.in_thought && !self.parse_tools,
+            State::Call => self.in_thought,
             State::Answer | State::Done => false,
         }
     }
@@ -345,6 +345,7 @@ impl Parser {
             // The model still thought: the group was a rehearsal, whether or not it parses.
             END_THINK if self.in_thought => {
                 self.state = State::Answer;
+                self.in_thought = false;
                 self.error = None;
                 self.calls.clear();
                 self.prose.clear();
@@ -393,5 +394,34 @@ impl Parser {
     /// The text of the call group, for a reply that cannot use its calls. Without calls: the held end of the answer.
     pub fn take_held(&mut self) -> String {
         std::mem::take(&mut self.held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_stays_true_for_call_inside_open_thought() {
+        let mut p = Parser::with_tools(true);
+        let _ = p.feed(THINK, "[THINK]");
+        assert!(p.reasoning());
+        let _ = p.feed(SPECIALS, "plan");
+        let _ = p.feed(TOOL_CALLS, "[TOOL_CALLS]");
+        assert!(p.reasoning(), "open [TOOL_CALLS] inside [THINK] must remain in reasoning");
+        assert!(p.held_call().is_some());
+        let _ = p.feed(SPECIALS + 1, "ping");
+        let _ = p.feed(ARGS, "[ARGS]");
+        let _ = p.feed(SPECIALS + 2, "{}");
+        assert!(p.reasoning());
+        let closed = p.feed(END_THINK, "[/THINK]");
+        assert!(!p.reasoning());
+        assert!(p.answering());
+        assert_eq!(closed.reasoning.as_ref(), "[TOOL_CALLS]ping[ARGS]{}");
+        assert_eq!(closed.reasoning_tokens, 2);
+        // After [/THINK] resets in_thought, a later [TOOL_CALLS] in the answer is not reasoning.
+        let _ = p.feed(TOOL_CALLS, "[TOOL_CALLS]");
+        assert!(!p.reasoning(), "call opened after [/THINK] must not report reasoning");
+        assert!(p.held_call().is_some());
     }
 }

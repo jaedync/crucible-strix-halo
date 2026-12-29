@@ -10,11 +10,13 @@ impl CompletionResponse {
     /// The open tool call, when no part of it can go out now. A thought, answer text and an argument that goes out as it
     /// comes give None or a new value for each token, so the guard never counts them.
     pub(crate) fn held_call(&self) -> Option<HeldCall> {
-        if self.thinking() || self.stopped() {
+        if self.stopped() {
             return None;
         }
         let call = if let Some(parser) = &self.nemochonk {
             parser.held_call()
+        } else if self.thinking() {
+            return None;
         } else if let Some(parser) = &self.inkling {
             parser.held_call()
         } else if let Some(parser) = &self.muse_glimmer {
