@@ -1,6 +1,7 @@
 // Retain selected EXL3 blocks and optionally add blocks observed in the exact prefix.
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "../exl3/front_order.h"
@@ -12,21 +13,34 @@ class BlockDraftHead {
   BlockDraftHead(const Lin& source, const std::vector<int>& blocks, bool adaptive, bool build_front = true)
       : source_(source), head_(source), adaptive_(adaptive), seen_(source.O / 128, false) {
     head_.front_s = 0;
+    head_.tiles = nullptr;
+    head_.svh = nullptr;
+    front_.tiles = nullptr;
+    mapping_ = nullptr;
     const int capacity = adaptive ? source.O : (int)blocks.size() * 128;
-    HIP_OK(hipMalloc(&head_.tiles, (size_t)capacity * source.I * source.K / 8));
-    if (build_front) HIP_OK(hipMalloc(&front_.tiles, (size_t)capacity * source.I * source.K / 8));
-    HIP_OK(hipMalloc(&head_.svh, (size_t)capacity * sizeof(__half)));
-    HIP_OK(hipMalloc(&mapping_, (size_t)capacity / 128 * sizeof(int)));
-    head_.O = 0;
-    for (int block : blocks) Append(block);
-    UploadMapping();
+    try {
+      HIP_OK(hipMalloc(&head_.tiles, (size_t)capacity * source.I * source.K / 8));
+      if (build_front) HIP_OK(hipMalloc(&front_.tiles, (size_t)capacity * source.I * source.K / 8));
+      HIP_OK(hipMalloc(&head_.svh, (size_t)capacity * sizeof(__half)));
+      HIP_OK(hipMalloc(&mapping_, (size_t)capacity / 128 * sizeof(int)));
+      head_.O = 0;
+      for (int block : blocks) Append(block);
+      UploadMapping();
+    } catch (...) {
+      Release();
+      throw;
+    }
   }
 
-  ~BlockDraftHead() {
-    HIP_OK_CLEANUP(hipFree(head_.tiles));
-    if (front_.tiles) HIP_OK_CLEANUP(hipFree(front_.tiles));
-    HIP_OK_CLEANUP(hipFree(head_.svh));
-    HIP_OK_CLEANUP(hipFree(mapping_));
+  BlockDraftHead(const BlockDraftHead&) = delete;
+  BlockDraftHead& operator=(const BlockDraftHead&) = delete;
+  ~BlockDraftHead() { Release(); }
+
+  void Release() noexcept {
+    if (uint32_t* p = std::exchange(head_.tiles, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (uint32_t* p = std::exchange(front_.tiles, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (__half* p = std::exchange(head_.svh, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(mapping_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
   }
 
   bool Observe(const int* tokens, int count) {
@@ -86,7 +100,7 @@ class BlockDraftHead {
   bool adaptive_;
   std::vector<int> blocks_;
   std::vector<bool> seen_;
-  int* mapping_;
+  int* mapping_ = nullptr;
 };
 
 }  // namespace crucible

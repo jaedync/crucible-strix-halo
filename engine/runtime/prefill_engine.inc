@@ -1256,11 +1256,13 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
         i=mtp_prefill_plans_.erase(i);
       } else ++i;
   }
-  auto& slot=mtp_prefill_plans_[R];
   const auto& mtp=m_.mtp;
   const auto& qsa=mtp.L.qsa;
   for (const Lin* lin : {&mtp.fe,&mtp.fh,&qsa.k,&qsa.v,&qsa.idx})
-    if (!lin->IsBf16() && !PrefillWidthSupported(lin->K)) return nullptr;
+    if (!lin->IsBf16() && !PrefillWidthSupported(lin->K)) {
+      mtp_prefill_plans_[R] = nullptr;
+      return nullptr;
+    }
   // E (eple_), N (qkv_), fc_embedding (z_) and fc_hidden (kv_): attention scratch that the cache-only MTP block
   // never reads. Each holds R rows of its width (AllocateStageArena).
   std::vector<LinJob> jobs;
@@ -1279,7 +1281,10 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
   const auto groups=jobs.empty() ? std::vector<std::vector<LinJob>>{} :
       crucible::PackJobs(jobs,xh_capacity_,partial_plan_floats_,
                          [](const LinJob& a,const LinJob& b) { return a.R==b.R && (a.S>0)==(b.S>0); });
-  if (!jobs.empty() && groups.empty()) return nullptr;
+  if (!jobs.empty() && groups.empty()) {
+    mtp_prefill_plans_[R] = nullptr;
+    return nullptr;
+  }
   auto p=std::make_unique<MtpPrefillPlan>();
   for (const auto& group : groups) {
     std::vector<int> fs;
@@ -1298,6 +1303,7 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
                          pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,
                          {qsa.k.front_s,qsa.v.front_s,qsa.idx.front_s},pf_wcopy_,pf_wcopy_cap_);
   }
+  auto& slot=mtp_prefill_plans_[R];
   slot=std::move(p);
   return slot.get();
 }

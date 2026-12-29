@@ -12,6 +12,8 @@
 //   - CRUCIBLE_EXACT=1 keeps GdnVerifyKernel / GdnKernel for 0-ULP reference parity.
 #pragma once
 
+#include <utility>
+
 #include "../exl3/plans.h"
 #include "gdn_verify.h"
 
@@ -24,11 +26,24 @@ struct GdnSplitScratch {
   __half* xh_base = nullptr; // base of current forward's xh_out to compute packed span row0
 };
 
+inline void GdnSplitFree(GdnSplitScratch& sc) noexcept {
+  if (float* p = std::exchange(sc.y, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+  if (float* p = std::exchange(sc.yy, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+  if (unsigned* p = std::exchange(sc.cnt, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+  sc.xh_base = nullptr;
+}
+
 inline GdnSplitScratch GdnSplitAlloc() {
   GdnSplitScratch sc;
+  struct Guard {
+    GdnSplitScratch& sc;
+    bool armed = true;
+    ~Guard() { if (armed) GdnSplitFree(sc); }
+  } guard{sc};
   sc.y = Scratch<float>((size_t)kPackedRows * kGdnValueWidth);
   sc.yy = Scratch<float>((size_t)kPackedRows * kGdnHeads * 4);
   sc.cnt = Zeros<unsigned>((size_t)kMaxStreams * kGdnHeads);
+  guard.armed = false;
   return sc;
 }
 

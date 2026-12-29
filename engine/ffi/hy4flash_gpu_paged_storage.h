@@ -9,6 +9,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace crucible::ffi::hy4flash {
 
@@ -35,8 +36,7 @@ class Hy4FlashGpuPagedStorage final : public Hy4FlashPagedStorage {
   void FreeSegment(uint32_t id) override {
     if (id >= h4::kHy4FlashKvMaxSegments || !HasSegment(id)) return;
     SetSegment(id, nullptr);
-    HIP_OK(hipFree(memory_[id].get()));
-    (void)memory_[id].release();
+    if (uint8_t* ptr = memory_[id].release()) HIP_OK_CLEANUP(hipFree(ptr));
   }
   void Synchronize() override { HIP_OK(hipStreamSynchronize(stream_)); }
 
@@ -51,9 +51,10 @@ class Hy4FlashGpuPagedStorage final : public Hy4FlashPagedStorage {
     }
     HIP_OK(status);
     if (!base) return false;
-    memory_[id].reset(base);
+    std::unique_ptr<uint8_t, Free> owned(base);
     HIP_OK(hipMemsetAsync(base, 0, size, stream_));
     SetSegment(id, base);
+    memory_[id] = std::move(owned);
     return true;
   }
 

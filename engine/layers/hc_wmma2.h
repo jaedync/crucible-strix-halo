@@ -27,6 +27,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #include "hc_frag.h"
 #include "hc_wmma.h"
@@ -1109,8 +1110,31 @@ __global__ void __launch_bounds__(256) HcQ8WmmaMixKernel(
 }
 #endif
 
+inline void HcW2Free(HcWScratch& sc) noexcept {
+  auto release = [](auto*& ptr) noexcept {
+    if (auto* p = std::exchange(ptr, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+  };
+  release(sc.part);
+  release(sc.pss);
+  release(sc.inv);
+  release(sc.thi);
+  release(sc.tlo);
+  release(sc.count);
+  release(sc.flag);
+  release(sc.part32);
+  release(sc.pss32);
+  release(sc.inv32);
+  release(sc.thi32);
+  sc.hi_only = false;
+}
+
 inline HcWScratch HcW2Alloc() {
-  HcWScratch sc;
+  HcWScratch sc{};
+  struct Guard {
+    HcWScratch& sc;
+    bool armed = true;
+    ~Guard() { if (armed) HcW2Free(sc); }
+  } guard{sc};
   sc.part = Scratch<float>(HcWPartFloats<kHcWKs>());
   sc.pss = Scratch<float>(HcW2PssFloats<kHcWKs, kHcW2GtMax>());
   sc.inv = Scratch<float>(kHcWRows * kStreams);
@@ -1127,6 +1151,7 @@ inline HcWScratch HcW2Alloc() {
 #endif
   sc.inv32 = Scratch<float>(32 * kStreams);
   sc.thi32 = Scratch<__half>((size_t)32 * kRank);
+  guard.armed = false;
   return sc;
 }
 

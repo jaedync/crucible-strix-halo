@@ -9,6 +9,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <utility>
 #ifdef __HIPCC__
 #include "../../gfx1151/common.h"
 #include "kernels/gdp.h"
@@ -51,23 +52,16 @@ class Buffer {
     return ptr_ != nullptr;
 #endif
   }
-  void Reset() {
-    if (!ptr_) return;
+  void Reset() noexcept {
+    uint8_t* p = std::exchange(ptr_, nullptr);
+    if (!p) return;
 #ifdef __HIPCC__
-    HIP_OK(hipFree(ptr_));
+    HIP_OK_CLEANUP(hipFree(p));
 #else
-    ::operator delete(ptr_, std::align_val_t{256});
-#endif
-    ptr_ = nullptr;
-  }
-  ~Buffer() {
-    if (!ptr_) return;
-#ifdef __HIPCC__
-    HIP_OK_CLEANUP(hipFree(ptr_));
-#else
-    ::operator delete(ptr_,std::align_val_t{256});
+    ::operator delete(p, std::align_val_t{256});
 #endif
   }
+  ~Buffer() { Reset(); }
   uint8_t* Data() const { return ptr_; }
   static void Upload(void* dst, const void* src, size_t bytes) {
 #ifdef __HIPCC__

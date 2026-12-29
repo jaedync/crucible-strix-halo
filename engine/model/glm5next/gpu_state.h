@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace crucible::glm5next {
@@ -259,7 +260,7 @@ struct Glm5NextUnifiedKvSlab {
     }
     if (hipMemset(ptr, 0, segment_alloc_bytes) != hipSuccess) {
       (void)hipGetLastError();
-      (void)hipFree(ptr);
+      HIP_OK_CLEANUP(hipFree(ptr));
       return false;
     }
     const SegmentOffsets o = ComputeSegmentOffsets(pages_per_segment);
@@ -267,7 +268,7 @@ struct Glm5NextUnifiedKvSlab {
     if (hipMemcpy(dev_tables, &host_tables, sizeof(Glm5NextKvSegTables), hipMemcpyHostToDevice) != hipSuccess) {
       (void)hipGetLastError();
       BindSlotPointers(seg_id, nullptr, o);
-      (void)hipFree(ptr);
+      HIP_OK_CLEANUP(hipFree(ptr));
       return false;
     }
     segment_bases[static_cast<size_t>(seg_id)] = ptr;
@@ -277,14 +278,14 @@ struct Glm5NextUnifiedKvSlab {
   // Synchronizes all device work before clearing segment slot pointers and calling hipFree.
   void FreeSegment(int seg_id) {
     if (seg_id < 0 || seg_id >= max_segments) return;
-    uint8_t* ptr = segment_bases[static_cast<size_t>(seg_id)];
-    if (!ptr) return;
+    if (!segment_bases[static_cast<size_t>(seg_id)]) return;
     HIP_OK(hipDeviceSynchronize());
     const SegmentOffsets o = ComputeSegmentOffsets(pages_per_segment);
     BindSlotPointers(seg_id, nullptr, o);
     HIP_OK(hipMemcpy(dev_tables, &host_tables, sizeof(Glm5NextKvSegTables), hipMemcpyHostToDevice));
-    HIP_OK(hipFree(ptr));
-    segment_bases[static_cast<size_t>(seg_id)] = nullptr;
+    if (uint8_t* ptr = std::exchange(segment_bases[static_cast<size_t>(seg_id)], nullptr)) {
+      HIP_OK_CLEANUP(hipFree(ptr));
+    }
   }
 
   uint16_t* HostResolveMlaKpoolBlockPtr(int mla_idx, int32_t gpu_pid, int blk_in_page) const noexcept {
@@ -314,24 +315,12 @@ struct Glm5NextUnifiedKvSlab {
   }
 
   void Release() noexcept {
-    for (uint8_t*& p : segment_bases) {
-      if (p) {
-        (void)hipFree(p);
-        p = nullptr;
-      }
+    for (uint8_t*& slot : segment_bases) {
+      if (uint8_t* p = std::exchange(slot, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     }
-    if (stage_page_dev) {
-      (void)hipFree(stage_page_dev);
-      stage_page_dev = nullptr;
-    }
-    if (overflow_base) {
-      (void)hipFree(overflow_base);
-      overflow_base = nullptr;
-    }
-    if (dev_tables) {
-      (void)hipFree(dev_tables);
-      dev_tables = nullptr;
-    }
+    if (uint8_t* p = std::exchange(stage_page_dev, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (uint8_t* p = std::exchange(overflow_base, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (Glm5NextKvSegTables* p = std::exchange(dev_tables, nullptr)) HIP_OK_CLEANUP(hipFree(p));
   }
 };
 

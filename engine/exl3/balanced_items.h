@@ -4,6 +4,7 @@
 // every block within one chain of the mean, where strided items gave the
 // low blocks every remainder item.
 #pragma once
+#include <utility>
 #include <vector>
 
 #include "plans.h"
@@ -45,16 +46,27 @@ inline std::vector<GemvItem> BalancedItemList(const std::vector<LinJob>& jobs, i
   return items;
 }
 
+inline void FreeBalancedItems(BalancedItems& b) noexcept {
+  if (GemvItem* items = std::exchange(b.items, nullptr)) HIP_OK_CLEANUP(hipFree(items));
+  if (int* offsets = std::exchange(b.offsets, nullptr)) HIP_OK_CLEANUP(hipFree(offsets));
+  b.blocks = 0;
+  b.n = 0;
+}
+
 inline BalancedItems BuildBalancedItems(const std::vector<LinJob>& jobs, int blocks, bool front = false) {
   std::vector<int> offsets;
   const std::vector<GemvItem> items = BalancedItemList(jobs, blocks, offsets, front);
-  return {Upload(items), Upload(offsets), blocks, (int)items.size()};
-}
-
-inline void FreeBalancedItems(BalancedItems& b) {
-  if (b.items) HIP_OK(hipFree(b.items));
-  if (b.offsets) HIP_OK(hipFree(b.offsets));
-  b = {};
+  BalancedItems out{};
+  out.blocks = blocks;
+  out.n = (int)items.size();
+  out.items = Upload(items);
+  try {
+    out.offsets = Upload(offsets);
+  } catch (...) {
+    FreeBalancedItems(out);
+    throw;
+  }
+  return out;
 }
 
 }  // namespace crucible

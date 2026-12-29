@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace crucible {
@@ -22,9 +23,14 @@ inline bool PrefillWidthSupported(int K) { return (K >= 3 && K <= kPrefillMaxK) 
 inline int ParseRows(int n) { return n == 4 || n == 8 || n == 16 ? n : 2; }
 template<class T> inline T* PrefillUpload(const std::vector<T>& values) {
   if (values.empty()) return nullptr;
-  T* dst;
+  T* dst = nullptr;
   HIP_OK(hipMalloc(&dst, values.size()*sizeof(T)));
-  HIP_OK(hipMemcpy(dst, values.data(), values.size()*sizeof(T), hipMemcpyHostToDevice));
+  try {
+    HIP_OK(hipMemcpy(dst, values.data(), values.size()*sizeof(T), hipMemcpyHostToDevice));
+  } catch (...) {
+    HIP_OK_CLEANUP(hipFree(std::exchange(dst, nullptr)));
+    throw;
+  }
   return dst;
 }
 
@@ -981,11 +987,26 @@ struct PrefillLinear {
   }
 
   // Releases the device plan arrays (the engine's plan cache evicts with it).
-  void Free() {
-    for (void* p : {(void*)linear, (void*)gemm, (void*)items, (void*)input, (void*)output, (void*)hjobs, (void*)hitems})
-      if (p) HIP_OK(hipFree(p));
-    linear = nullptr; gemm = nullptr; items = nullptr; input = nullptr; output = nullptr;
-    hjobs = nullptr; hitems = nullptr;
+  // Detaches every pointer before HIP_OK_CLEANUP so destructors never throw and retries never double-free.
+  void Free() noexcept {
+    auto release = [](auto*& ptr) noexcept {
+      if (auto* p = std::exchange(ptr, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    };
+    release(linear);
+    release(gemm);
+    release(items);
+    release(input);
+    release(output);
+    release(hjobs);
+    release(hitems);
+    count = 0;
+    nin = 0;
+    nout = 0;
+    count6 = 0;
+    nruns = 0;
+    half = false;
+    wcopy = nullptr;
+    hcount = 0;
   }
   __half* repack = nullptr;  // packed copy of an input written row-major elsewhere
 
@@ -1074,10 +1095,20 @@ struct PrefillLinear {
     if (po > partial_cap || xo > xh_cap || (repack && (source.size() != 1 || source[0].I % 128))) {
       std::fprintf(stderr,"prefill linear workspace is too small\n"); std::exit(1);
     }
-    linear=PrefillUpload(jobs); gemm=PrefillUpload(gj); items=PrefillUpload(gi);
-    input=PrefillUpload(in); output=PrefillUpload(out);
-    count=gi.size(); nout=out.size();
-    BuildHalf(gj, front_s, wcopy_dst, wcopy_cap);
+    Free();
+    try {
+      linear = PrefillUpload(jobs);
+      gemm = PrefillUpload(gj);
+      items = PrefillUpload(gi);
+      input = PrefillUpload(in);
+      output = PrefillUpload(out);
+      count = (int)gi.size();
+      nout = (int)out.size();
+      BuildHalf(gj, front_s, wcopy_dst, wcopy_cap);
+    } catch (...) {
+      Free();
+      throw;
+    }
   }
   // The half path takes fused groups of supported widths (K3..8 on Qwen4, K3..6 on Flash-Next)
   // with at least kHalfMinRows rows whose decode copy fits.
@@ -1096,10 +1127,13 @@ struct PrefillLinear {
     int columns = 0;
     for (const auto& e : gj) columns += e.O;
     const std::vector<Exl3GemmItem> hi = HalfItems(hj, HalfGroupFor(columns));
-    half = true; wcopy = dst; hcount = (int)hi.size();
     hfront.assign(gj.size(), 0);
     for (size_t j = 0; j < gj.size() && j < front_s.size(); ++j) hfront[j] = front_s[j];
-    hjobs = PrefillUpload(hj); hitems = PrefillUpload(hi);
+    hjobs = PrefillUpload(hj);
+    hitems = PrefillUpload(hi);
+    half = true;
+    wcopy = dst;
+    hcount = (int)hi.size();
   }
   // Every job reads the fp16 source with one stride and has the same R and I.
   bool SharedSource() const {

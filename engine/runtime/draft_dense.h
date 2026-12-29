@@ -2,6 +2,7 @@
 // keep the original activation-side input transform and scales.
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "../exl3/exl3.h"
@@ -81,19 +82,26 @@ inline __half* PackDraftDense(const Linear& head, const std::vector<int>& tokens
     const int block = tokens[i] / 128;
     if (blocks.empty() || blocks.back() != block) blocks.push_back(block);
   }
-  int *dm, *db;
-  __half* weights;
-  HIP_OK(hipMalloc(&dm, mapping.size() * sizeof(int)));
-  HIP_OK(hipMalloc(&db, blocks.size() * sizeof(int)));
-  HIP_OK(hipMalloc(&weights, tokens.size() * kHidden * sizeof(__half)));
-  HIP_OK(hipMemcpy(dm, mapping.data(), mapping.size() * sizeof(int), hipMemcpyHostToDevice));
-  HIP_OK(hipMemcpy(db, blocks.data(), blocks.size() * sizeof(int), hipMemcpyHostToDevice));
-  DraftDensePackKernel<<<dim3(kHidden / 16, blocks.size()), 256>>>(head.tiles, head.svh, dm, db, kHidden, weights,
-                                                                   head.O, head.front_s);
+  struct PackGuard {
+    int* dm = nullptr;
+    int* db = nullptr;
+    __half* weights = nullptr;
+    ~PackGuard() {
+      if (int* p = std::exchange(dm, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (int* p = std::exchange(db, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      if (__half* p = std::exchange(weights, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    }
+  } guard;
+  HIP_OK(hipMalloc(&guard.dm, mapping.size() * sizeof(int)));
+  HIP_OK(hipMalloc(&guard.db, blocks.size() * sizeof(int)));
+  HIP_OK(hipMalloc(&guard.weights, tokens.size() * kHidden * sizeof(__half)));
+  HIP_OK(hipMemcpy(guard.dm, mapping.data(), mapping.size() * sizeof(int), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(guard.db, blocks.data(), blocks.size() * sizeof(int), hipMemcpyHostToDevice));
+  DraftDensePackKernel<<<dim3(kHidden / 16, blocks.size()), 256>>>(head.tiles, head.svh, guard.dm, guard.db, kHidden,
+                                                                   guard.weights, head.O, head.front_s);
+  HIP_OK(hipGetLastError());
   HIP_OK(hipStreamSynchronize(0));
-  HIP_OK(hipFree(dm));
-  HIP_OK(hipFree(db));
-  return weights;
+  return std::exchange(guard.weights, nullptr);
 }
 
 }  // namespace crucible
