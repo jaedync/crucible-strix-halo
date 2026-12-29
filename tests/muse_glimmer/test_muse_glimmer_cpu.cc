@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <random>
 #include <string>
 #include <sys/inotify.h>
@@ -893,6 +894,110 @@ void TestSecurityPr9(const fs::path& root) {
   }
 }
 
+void TestDraftWidth() {
+  MuseDraftCosts costs;
+  auto width = [&](std::initializer_list<const MuseDraftHistory*> histories, int limit = 15) {
+    MuseDraftWidth plan;
+    for (auto h : histories) plan.Include(*h, limit);
+    return plan.Cap(costs);
+  };
+  assert(width({}) == crucible::ffi::muse_glimmer::kMuseMaxSpecDrafts);
+  MuseDraftHistory low, code, high;
+  for (int n : {10, 2, 6, 2}) {
+    assert(width({&low}) == 15);
+    low.Observe(1, 0);
+    code.Observe(n, 0);
+    high.Observe(12, 0);
+  }
+
+  // Learn each eligible width once. Don't probe through sustained full accepts.
+  assert(width({&low}) == 15);
+  costs.Observe(15, 0.108);
+  assert(width({&high}) == 15);
+  assert(width({&low}) == 7);
+  costs.Observe(7, 0.101);
+  assert(width({&low}) == 3);
+  costs.Observe(3, 0.100);
+  assert(width({&low}) == 15);  // An 8% gain is within the noise margin.
+  assert(width({&code}) == 15);
+  assert(width({&code, &code, &code, &code}) == 15);
+  costs.Observe(15, 0.144);
+  assert(width({&low}) == 3);
+  assert(width({&code}) == 15);  // One slow pass does not replace the running estimate.
+
+  // Same prefixes, different costs. Seven retains 21 of 24 tokens,
+  // including one target token per pass. Three retains only 14.
+  costs = {};
+  costs.Observe(15, 0.207);
+  costs.Observe(7, 0.155);
+  costs.Observe(3, 0.132);
+  assert(width({&code}) == 7);
+  assert(width({&code, &code, &code, &code}) == 7);
+  assert(width({&low, &low, &low, &high}) == 15);
+  assert(width({&low}, 7) == 3);
+  assert(width({&low}, 3) == 3);
+  assert(width({&low}, -1) == 1);
+  assert(width({&high}, 99) == kMaxSpecDrafts);
+  MuseDraftHistory fresh;
+  assert(width({&low, &fresh}) == 15);
+
+  for (int i = 0; i < 8; ++i) {
+    assert(width({&low}) == 3);
+    low.Observe(0, 3);
+  }
+  assert(width({&low}) == 15);
+  low.Observe(0, 0);
+  assert(width({&low}) == 3);
+  low.Observe(3, 3);
+  low.Observe(3, 3);
+  assert(width({&low}) == 7);
+  low.Observe(7, 7);
+  low.Observe(7, 7);
+  assert(width({&low}) == 15);
+
+  // One 15/15 probe amid three 7/7 samples used to send three copying
+  // lanes and one prose lane straight back to 7 for eight more passes.
+  MuseDraftHistory copy, prose, limited;
+  for (int i = 0; i < 8; ++i) {
+    copy.Observe(7, 7);
+    prose.Observe(1, 7);
+    limited.Observe(3, 0);
+  }
+  assert(width({&copy, &copy, &copy, &prose}) == 15);
+  for (int i = 0; i < 4; ++i) {
+    copy.Observe(15, 0);
+    prose.Observe(1, 0);
+    assert(width({&copy, &copy, &copy, &prose}) == 15);
+  }
+
+  // A slot at its own spec=3 limit must not prevent a peer from widening.
+  for (int i = 0; i < 4; ++i) copy.Observe(7, 7);
+  MuseDraftWidth mixed;
+  mixed.Include(copy, 15);
+  mixed.Include(limited, 3);
+  assert(mixed.Cap(costs) == 15);
+
+  costs = {};
+  costs.Observe(-1, 1);
+  costs.Observe(kMaxSpecDrafts + 1, 1);
+  for (double dt : {0.0, -1.0, double(NAN), double(INFINITY)}) costs.Observe(7, dt);
+  assert(costs.seconds[7] == 0);
+
+  // A new short request warms only the wide graph. Re-probe both widths
+  // even when neither wins with the old long-context timings.
+  costs.Observe(15, 0.500);
+  costs.Observe(7, 0.400);
+  costs.Observe(3, 0.350);
+  for (int i = 0; i < 4; ++i) costs.Observe(15, 0.207);
+  assert(width({&prose}) == 15);
+  for (int i = 0; i < 64; ++i) costs.Observe(15, 0.207);
+  assert(width({&prose}) == 7);
+  costs.Observe(7, 0.155);
+  assert(width({&prose}) == 3);
+  costs.Observe(3, 0.132);
+  assert(width({&prose}) == 3);
+}
+
 void TestVerifyDispatch() {
   constexpr auto g = kMuseGlimmer15_30B;
   constexpr size_t cap = 32u * 2 * 2 * g.intermediate;
@@ -1377,6 +1482,7 @@ int main(int argc, char** argv) {
   TestVisionPack(root);
   TestReviewRegressionsH6M3();
   TestSecurityPr9(root);
+  TestDraftWidth();
   TestVerifyDispatch();
   TestFrontSplitsAndGraphCache();
   TestTargetMathAndPrefillVsDecode(root);

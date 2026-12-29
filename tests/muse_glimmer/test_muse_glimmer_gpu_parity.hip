@@ -15,6 +15,7 @@
 
 #include "../../engine/exl3/host_exl3.h"
 #include "../../engine/ffi/crucible_plugin_v1.h"
+#include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "../../engine/model/muse_glimmer/cpu_forward.h"
 #include "../../engine/model/muse_glimmer/dflash_cpu_forward.h"
 #include "../../engine/model/muse_glimmer/family.h"
@@ -1409,15 +1410,18 @@ static bool SawDoneFor(const std::vector<std::string>& lines, size_t from, int r
 }
 
 static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::string& tdir,
-                                 const std::string& ddir, bool use_dflash, bool use_tree, bool exact) {
+                                 const std::string& ddir, bool use_dflash, bool use_tree, bool exact,
+                                 bool adaptive = false) {
   setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1);
-  const char* mode_tag = use_dflash ? (use_tree ? "TREE" : "LINEAR") : "AR";
+  const char* mode_tag = adaptive ? "ADAPTIVE" : use_dflash ? (use_tree ? "TREE" : "LINEAR") : "AR";
   std::vector<std::string> lines;
-  std::vector<const char*> args = {"--streams", "2", "--ctx", "64", "--cache-mib", "64", "--prefill", "4"};
+  std::vector<const char*> args = {"--streams", use_dflash && !use_tree ? "4" : "2", "--ctx", "64",
+                                   "--cache-mib", "64", "--prefill", "4"};
   if (use_dflash) {
     args.push_back("--dflash");
     args.push_back(ddir.c_str());
     if (use_tree) args.push_back("--dflash-tree");
+    if (adaptive) args.push_back("--dflash-adaptive");
   }
   crucible_serve_cfg_t cfg{};
   cfg.struct_size = sizeof(cfg);
@@ -1684,29 +1688,42 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
 
   // Identical histories and keyed draws must agree within a batch, even when fast and exact logits differ.
   if (use_dflash && !use_tree) {
-    const size_t start = lines.size();
-    for (int id : {40, 41}) {
-      send(R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":)" + FmtIntList(p1) +
-           R"(,"max_tokens":12,"spec":4,"temperature":0.8,"top_k":16,"top_p":0.95,"seed":42,)"
-           R"("stop_ids":[],"cache_control":"bypass"}})");
-      prefill_all(id, p1.size());
+    for (const std::vector<int>& ids : {std::vector<int>{39}, {40, 41}, {42, 43, 44, 45}}) {
+      const size_t start = lines.size();
+      for (int id : ids) {
+        send(R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":)" + FmtIntList(p1) +
+             R"(,"max_tokens":20,"spec":7,"temperature":0.8,"top_k":16,"top_p":0.95,"seed":42,)"
+             R"("stop_ids":[],"cache_control":"bypass"}})");
+        prefill_all(id, p1.size());
+      }
+      // Account for the length tail separately so it cannot masquerade as narrowing.
+      int fixed = 0;
+      for (int it = 0; it < 20 && !SawDoneFor(lines, start, ids.front()); ++it) {
+        const int generated = int(CollectEventTokensFor(lines, start, ids.front()).size());
+        fixed += std::min(7, 20 - generated - 1);
+        const size_t before = lines.size();
+        send(R"({"op":"verify_step","request_ids":)" + FmtIntList(ids) + "}");
+        const auto tokens = CollectEventTokensFor(lines, before, ids.front());
+        for (int id : ids) {
+          CHECK(CollectEventTokensFor(lines, before, id) == tokens);
+          CHECK(SawDoneFor(lines, before, id) == SawDoneFor(lines, before, ids.front()));
+        }
+      }
+      CHECK(SawDoneFor(lines, start, ids.front()));
+      CHECK(CollectEventTokensFor(lines, start, ids.front()).size() == 20);
+      int verified = 0;
+      for (size_t i = start; i < lines.size(); ++i) {
+        int steps = 0, proposed = 0;
+        if (!ParseJsonIntField(lines[i], "\"spec_steps\":", steps)) continue;
+        CHECK(steps > 0);
+        CHECK(ParseJsonIntField(lines[i], "\"draft_proposed\":", proposed));
+        // The tiny drafter has only 7 and 3. One cold 3-wide probe saves
+        // at most four proposals. Require a replay after graph capture.
+        CHECK(adaptive && !exact ? fixed - proposed >= 8 : proposed == fixed);
+        ++verified;
+      }
+      CHECK(verified == int(ids.size()));
     }
-    for (int it = 0; it < 12 && !SawDoneFor(lines, start, 40); ++it) {
-      const size_t before = lines.size();
-      send(R"({"op":"verify_step","request_ids":[40,41]})");
-      CHECK(CollectEventTokensFor(lines, before, 40) == CollectEventTokensFor(lines, before, 41));
-      CHECK(SawDoneFor(lines, before, 40) == SawDoneFor(lines, before, 41));
-    }
-    const auto tokens = CollectEventTokensFor(lines, start, 40);
-    CHECK(tokens.size() == 12 && tokens == CollectEventTokensFor(lines, start, 41));
-    CHECK(SawDoneFor(lines, start, 40) && SawDoneFor(lines, start, 41));
-    // A plain AR fallback would also produce matching tokens.
-    int verified = 0;
-    for (size_t i = start; i < lines.size(); ++i) {
-      int steps = 0;
-      if (ParseJsonIntField(lines[i], "\"spec_steps\":", steps) && steps > 0) ++verified;
-    }
-    CHECK(verified == 2);
   }
 
   send(R"({"op":"shutdown"})");
@@ -1738,6 +1755,7 @@ static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugi
     for (bool exact : {true, false}) {
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), false, false, exact);
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, false, exact);
+      RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, false, exact, /*adaptive=*/true);
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, true, exact);
     }
     WriteTinyTarget(tdir, false, true);
@@ -1771,6 +1789,8 @@ static void TestStartupFp16Tile() {
 }
 
 int main(int argc, char** argv) {
+  // The plugin cannot initialize the memory policy after HIP starts worker threads.
+  CHECK(crucible::SetRuntimeMemoryDefaults());
   TestStartupFp16Tile();
   const fs::path tmp = fs::temp_directory_path() / ("muse_glimmer_gpu_parity_" + std::to_string(getpid()));
   RunSuite(tmp, /*exl3_target=*/false, /*exl3_draft=*/false, /*force_exact=*/true);

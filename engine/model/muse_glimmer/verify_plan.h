@@ -3,9 +3,98 @@
 
 #include "geometry.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 
 namespace crucible::muse_glimmer {
+
+// Count matching drafts only. The anchor and bonus token carry no evidence
+// about how far the drafter predicted the target's continuation.
+struct MuseDraftHistory {
+  int prefix[4]{};
+  int samples = 0;
+  static constexpr int kProbeAfter = 8;
+  int narrow_steps = 0;
+  int last_narrow_cap = 0;
+
+  bool ProbeDue() const noexcept { return samples < 4 || narrow_steps >= kProbeAfter; }
+
+  void Observe(int accepted, int narrow_cap) noexcept {
+    // If a wide probe exceeds the old cap, refill the window at full width.
+    // A shorter pass could not have exposed that continuation.
+    if (!narrow_cap && last_narrow_cap && accepted > last_narrow_cap) samples = 0;
+    last_narrow_cap = narrow_cap;
+    prefix[3] = prefix[2];
+    prefix[2] = prefix[1];
+    prefix[1] = prefix[0];
+    prefix[0] = accepted;
+    samples = std::min(samples + 1, 4);
+    narrow_steps = narrow_cap ? std::min(narrow_steps + 1, kProbeAfter) : 0;
+  }
+};
+
+// One table per active batch size. Measure the entire pass, including the
+// fixed-cost draft block, once at the actual padded verification width.
+struct MuseDraftCosts {
+  double seconds[kMaxSpecDrafts + 1]{};
+  int age[kMaxSpecDrafts + 1]{};
+
+  void Observe(int cap, double elapsed) noexcept {
+    if (cap < 0 || cap > kMaxSpecDrafts || !(elapsed > 0.0) || !std::isfinite(elapsed)) return;
+    // Re-measure idle candidates after a context shift. Wide already gets
+    // a periodic probe from each request's history.
+    age[cap] = 0;
+    for (int k : {7, 3}) {
+      if (k != cap && seconds[k] && ++age[k] >= 64) seconds[k] = 0;
+    }
+    double& cost = seconds[cap];
+    cost = cost == 0 ? elapsed : cost + (elapsed - cost) / 4;
+  }
+};
+
+// Linear verification pads every slot to the widest proposal. Estimate
+// committed tokens for each shared cap on the same recent anchors.
+struct MuseDraftWidth {
+  int wide = 0;
+  int tokens = 0, tokens7 = 0, tokens3 = 0;
+  int sustained = kMaxSpecDrafts;
+  bool probe = false;
+
+  void Include(const MuseDraftHistory& h, int limit) noexcept {
+    limit = std::clamp(limit, 1, kMaxSpecDrafts);
+    wide = std::max(wide, limit);
+    probe |= h.ProbeDue();
+    for (int n : h.prefix) {
+      tokens += 1 + n;
+      tokens7 += 1 + std::min(n, 7);
+      tokens3 += 1 + std::min(n, 3);
+    }
+    // A slot already at its own limit cannot benefit from a wider cap.
+    const int recent = std::min(h.prefix[0], h.prefix[1]);
+    if (recent < limit) sustained = std::min(sustained, recent);
+  }
+
+  int Cap(const MuseDraftCosts& costs) const noexcept {
+    if (wide == 0) return kMaxSpecDrafts;
+    if (probe || !costs.seconds[wide]) return wide;
+
+    // Try an unmeasured width. Favor wide within 10% to tolerate timer
+    // noise and the unknown continuation after a fully accepted short draft.
+    int best = wide;
+    double rate = 1.10 * tokens / costs.seconds[wide];
+    for (int k : {7, 3}) {
+      if (k >= wide || sustained >= k) continue;
+      if (!costs.seconds[k]) return k;
+      const double candidate = (k == 7 ? tokens7 : tokens3) / costs.seconds[k];
+      if (candidate > rate) {
+        rate = candidate;
+        best = k;
+      }
+    }
+    return best;
+  }
+};
 
 // Two workgroups consume whole ranges of physical FrontTile splits. Reserve
 // the full packed layout, as for smaller verify passes, even when a pair

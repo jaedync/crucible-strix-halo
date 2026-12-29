@@ -117,6 +117,18 @@ pub(super) fn draft_actions() -> Vec<Action> {
             help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).".into()),
             required: false,
         },
+        Action {
+            option_strings: vec!["--dflash-adaptive".into()],
+            dest: "dflash_adaptive".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Adapt the verification width for filtered Muse-Glimmer requests in fast mode. Requires --dflash without --dflash-tree.".into()),
+            required: false,
+        },
     ]
 }
 

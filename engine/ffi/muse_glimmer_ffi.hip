@@ -14,6 +14,7 @@
 #include "../layers/numerics.h"
 #include "../model/muse_glimmer/gpu_arena.h"
 #include "../model/muse_glimmer/gpu_state.h"
+#include "../model/muse_glimmer/verify_plan.h"
 #include "../runtime/batch_admission.h"
 #include "muse_glimmer_backend.h"
 
@@ -46,6 +47,7 @@ struct MuseDFlashTapBuffer {
 
 struct MuseForwardGraphs;
 struct MuseDFlashGraphs;
+size_t MuseGraphCapturesTu(const MuseForwardGraphs& forward, const MuseDFlashGraphs& draft);
 
 MuseForwardGraphs* CreateMuseForwardGraphsTu();
 void DestroyMuseForwardGraphsTu(MuseForwardGraphs* g);
@@ -113,6 +115,8 @@ std::vector<std::vector<int>> ProposeMuseDFlashBatchTu(
 namespace crucible::ffi {
 namespace {
 
+using muse_glimmer::DraftMode;
+
 struct ForwardStream {
   hipStream_t handle = nullptr;
   ForwardStream() { HIP_OK(hipStreamCreate(&handle)); }
@@ -125,6 +129,18 @@ constexpr auto kTargetKvFormat = crucible::muse_glimmer::KvFormat::kBf16;
 
 struct MuseGpuRequest : muse_glimmer::MuseRequest<crucible::muse_glimmer::MuseDeviceState> {
   std::optional<crucible::muse_glimmer::MuseDFlashDeviceState> dflash_state;
+
+  crucible::muse_glimmer::MuseDraftHistory draft_history;
+
+  int DraftLimit() const noexcept { return std::min(req.spec, dflash_state->geom.Proposals()); }
+
+  void ObserveDraft(const muse_glimmer::SpecVerifyResult& res, int cap) {
+    const int limit = DraftLimit();
+    // Ignore terminal and truncated proposals, including stop and length tails.
+    if (!res.done && res.proposed == std::min(cap, limit)) {
+      draft_history.Observe(res.accepted_drafts, cap < limit ? cap : 0);
+    }
+  }
 
   bool HasDraft() const noexcept { return bool(dflash_state); }
 
@@ -182,11 +198,12 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
  public:
   MuseGlimmerGpuSession(const crucible::muse_glimmer::MuseDeviceWeights& dw, int slots, int context,
                         int prefill_rows, int cache_mib, MuseGpuLogitView* logit_view,
-                        const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash, bool tree, uint64_t reserve,
+                        const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash, DraftMode mode, uint64_t reserve,
                         const crucible::muse_glimmer::VisionDeviceWeights* vision)
       : vision_(vision), dw_(dw),
         dflash_(dflash),
-        tree_enabled_(tree && dflash != nullptr),
+        tree_enabled_(mode == DraftMode::Tree && dflash != nullptr),
+        adaptive_width_(mode == DraftMode::Adaptive && dflash != nullptr && !crucible::NumericsExact()),
         ws_(dw.geom,
             std::max({prefill_rows, VerifyCapacity(),
                       (dflash ? std::min(std::max(1, slots), crucible::muse_glimmer::kMaxSlotBatch) : 1) *
@@ -484,6 +501,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
         // A linear batch can use the same host sampler as a solo step. Keep mixed
         // CPU/GPU sampling, penalties and host-sampled trees on the serial path.
         const bool gpu_sample = CanGpuSample(requests_.at(ids.front()).sampling_opts);
+        crucible::muse_glimmer::MuseDraftWidth width;
         for (uint64_t id : ids) {
           const auto& r = requests_.at(id);
           const int remaining = r.req.max_tokens - r.generated;
@@ -498,9 +516,10 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
           }
           if (room_ctx < dflash::kTreeRows) all_tree = false;
           if (room_ctx < block) all_lin = false;
+          if (adaptive_width_ && !gpu_sample) width.Include(r.draft_history, r.DraftLimit());
         }
         if (all_tree) return BatchedDFlashTreeStep(ids);
-        if (all_lin) return BatchedDFlashLinearStep(ids, gpu_sample);
+        if (all_lin) return BatchedDFlashLinearStep(ids, gpu_sample, width.Cap(draft_costs_[B]));
       }
     }
 
@@ -509,7 +528,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
     std::vector<float> agg_logits;
     const size_t vocab = size_t(dw_.geom.vocab);
     for (uint64_t id : ids) {
-      Events sub = requests_.at(id).HasDraft() ? SpecStep(id) : Step({id});
+      Events sub = requests_.at(id).HasDraft() ? SpecStepImpl(id, false) : Step({id});
       if (!logit_view_->host_logits.empty()) {
         agg_logits.insert(agg_logits.end(), logit_view_->host_logits.begin(), logit_view_->host_logits.end());
       } else if (logit_view_->gpu_logits && !logit_view_->gpu_row_indices.empty()) {
@@ -528,7 +547,9 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
     return out;
   }
 
-  Events SpecStep(uint64_t id) override {
+  Events SpecStep(uint64_t id) override { return SpecStepImpl(id, adaptive_width_); }
+
+  Events SpecStepImpl(uint64_t id, bool adapt) {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer GPU session: session is poisoned");
     auto it = requests_.find(id);
     if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer GPU session: unknown request");
@@ -542,8 +563,12 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
     const int draft_room = dflash_->geom.max_context - r.state.pos;
     if (remaining <= 1 || room_ctx <= 1 || block > draft_room) return Step({id});
 
-    const int max_drafts = std::min({r.req.spec, muse_glimmer::kMuseMaxSpecDrafts, remaining - 1,
-                                     room_ctx - 1, block - 1});
+    adapt = adapt && !CanGpuSample(r.sampling_opts) && !r.sampling_opts.Penalized();
+    crucible::muse_glimmer::MuseDraftWidth width;
+    const int limit = r.DraftLimit();
+    if (adapt) width.Include(r.draft_history, limit);
+    const int cap = width.Cap(draft_costs_[1]);
+    const int max_drafts = std::min({limit, cap, remaining - 1, room_ctx - 1});
     if (max_drafts <= 0) return Step({id});
 
     auto is_stop = [&](int tok) { return r.IsStop(dw_.geom, tok); };
@@ -552,6 +577,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
     try {
       if (r.dflash_state->pending_count > 0) mutated = true;
       FlushPendingDraft(r);
+      const auto timer = adapt ? StartDraftTimer() : DraftTimer{};
 
       const bool use_tree = tree_enabled_ && room_ctx >= dflash::kTreeRows && !r.penalties.Active();
       std::vector<int> candidates;
@@ -605,7 +631,12 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
               forward_graphs_.get());
           res = r.VerifyHostDraftRows(drafts, verify_logits.data(), vocab, remaining, is_stop);
           CommitLinearVerify(r, verify_tokens, res);
-          r.decode_seconds += std::max(0.0, muse_glimmer::SteadyNowSeconds() - t0);
+          const double dt = std::max(0.0, muse_glimmer::SteadyNowSeconds() - t0);
+          if (adapt) {
+            r.ObserveDraft(res, cap);
+            if (res.proposed == cap) RecordDraftCost(1, cap, timer);
+          }
+          r.decode_seconds += dt;
           const float* tail = verify_logits.data() + size_t(res.committed_rows - 1) * size_t(vocab);
           logit_view_->SetHost(std::vector<float>(tail, tail + vocab));
         }
@@ -687,6 +718,24 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
   crucible::muse_glimmer::MuseDFlashTapBuffer Capture(const MuseGpuRequest& r) const noexcept {
     if (!r.dflash_state) return {};
     return {&dflash_->geom, reinterpret_cast<float*>(draft_taps_.base), ws_.max_tokens};
+  }
+
+  struct DraftTimer {
+    size_t captures;
+    double start;
+  };
+
+  DraftTimer StartDraftTimer() {
+    // Keep pending prefill/commit work out of the controller's sample.
+    HIP_OK(hipStreamSynchronize(stream_.handle));
+    return {crucible::muse_glimmer::MuseGraphCapturesTu(*forward_graphs_, *dflash_graphs_),
+            muse_glimmer::SteadyNowSeconds()};
+  }
+
+  void RecordDraftCost(int batch, int cap, DraftTimer timer) {
+    if (timer.captures == crucible::muse_glimmer::MuseGraphCapturesTu(*forward_graphs_, *dflash_graphs_)) {
+      draft_costs_[batch].Observe(cap, muse_glimmer::SteadyNowSeconds() - timer.start);
+    }
   }
 
   void FlushPendingDraft(MuseGpuRequest& r) {
@@ -789,7 +838,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
     return res;
   }
 
-  Events BatchedDFlashLinearStep(const std::vector<uint64_t>& ids, bool gpu_sample) {
+  Events BatchedDFlashLinearStep(const std::vector<uint64_t>& ids, bool gpu_sample, int cap) {
     const int B = int(ids.size());
     const int vocab = dw_.geom.vocab;
     const int stride = dw_.lm_head.out_dim;
@@ -807,11 +856,12 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
         FlushPendingDraft(r);
         const int remaining = r.req.max_tokens - r.generated;
         const int room_ctx = r.state.max_ctx - r.state.pos;
-        max_drafts[size_t(b)] = std::min({r.req.spec, muse_glimmer::kMuseMaxSpecDrafts,
-                                          remaining - 1, room_ctx - 1, block - 1});
+        max_drafts[size_t(b)] = std::min({r.DraftLimit(), cap, remaining - 1, room_ctx - 1});
         dreqs[size_t(b)] = {&(*r.dflash_state), r.last_token, r.state.pos, max_drafts[size_t(b)],
                             float(r.sampling_opts.temperature), r.sampling_opts.seed};
       }
+      const bool adapt = adaptive_width_ && !gpu_sample;
+      const auto timer = adapt ? StartDraftTimer() : DraftTimer{};
       const auto proposals = crucible::muse_glimmer::ProposeMuseDFlashBatchTu(
           *dflash_, dw_, &ws_, dreqs, *draft_ws_, stream_.handle, nullptr, nullptr, dflash_graphs_.get());
       std::vector<std::vector<int>> drafts(static_cast<size_t>(B));
@@ -881,6 +931,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
         } else {
           const float* logits = host_verify_logits_.data() + size_t(base) * vocab;
           res = r.VerifyHostDraftRows(drafts[b], logits, vocab, remaining, is_stop);
+          if (adapt) r.ObserveDraft(res, cap);
         }
         tail_rows[size_t(b)] = base + res.committed_rows - 1;
         if (!res.done || ShouldCaptureTurnEnd(r)) {
@@ -898,6 +949,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
             *dflash_, batch_cap.rows, commit_reqs, *draft_ws_, stream_.handle);
       }
       const double dt = std::max(0.0, muse_glimmer::SteadyNowSeconds() - t0);
+      if (adapt && max_d == cap) RecordDraftCost(B, cap, timer);
       logit_view_->SetDevice(ws_.logits, stride, std::move(tail_rows));
       return EmitBatchSpecResults(reqs, results, dt);
     } catch (...) {
@@ -912,7 +964,6 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
     const int B = int(ids.size());
     const int vocab = dw_.geom.vocab;
     const int stride = dw_.lm_head.out_dim;
-    const int block = dflash_->geom.block_size;
     const double t0 = muse_glimmer::SteadyNowSeconds();
     bool mutated = false;
     try {
@@ -926,8 +977,8 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
         FlushPendingDraft(r);
         const int remaining = r.req.max_tokens - r.generated;
         const int room_ctx = r.state.max_ctx - r.state.pos;
-        max_drafts[size_t(b)] = std::min({r.req.spec, muse_glimmer::kMuseMaxSpecDrafts,
-                                          remaining - 1, room_ctx - 1, block - 1});
+        max_drafts[size_t(b)] = std::min({r.DraftLimit(), muse_glimmer::kMuseMaxSpecDrafts,
+                                          remaining - 1, room_ctx - 1});
         dreqs[size_t(b)] = {&(*r.dflash_state), r.last_token, r.state.pos, max_drafts[size_t(b)],
                             float(r.sampling_opts.temperature), r.sampling_opts.seed};
       }
@@ -1189,7 +1240,9 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
   const crucible::muse_glimmer::MuseDeviceWeights& dw_;
   const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash_ = nullptr;
   const bool tree_enabled_;
+  const bool adaptive_width_;
   crucible::muse_glimmer::MuseDeviceWorkspace ws_;
+  crucible::muse_glimmer::MuseDraftCosts draft_costs_[crucible::muse_glimmer::kMaxSlotBatch + 1]{};
   std::vector<float> host_verify_logits_;
   std::unique_ptr<crucible::muse_glimmer::MuseDFlashDeviceWorkspace> draft_ws_;
   crucible::muse_glimmer::DeviceArena draft_taps_;
@@ -1211,8 +1264,9 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
 
 class MuseGlimmerGpuEngine final : public EngineBackend {
  public:
-  explicit MuseGlimmerGpuEngine(const LoadConfig& config, const std::string& draft_path = {}, bool tree = false)
-      : tree_(tree), reserve_(uint64_t(std::max(0, config.host_reserve_mib)) << 20) {
+  explicit MuseGlimmerGpuEngine(const LoadConfig& config, const std::string& draft_path = {},
+                                DraftMode mode = DraftMode::Linear)
+      : mode_(mode), reserve_(uint64_t(std::max(0, config.host_reserve_mib)) << 20) {
     geom_ = muse_glimmer::ResolveMuseGeometry(config.checkpoint);
     if (config.context < 0) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
@@ -1277,7 +1331,7 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<MuseGlimmerGpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
-                                                   config.cache_mib, &logit_view_, dflash_.get(), tree_, reserve_,
+                                                   config.cache_mib, &logit_view_, dflash_.get(), mode_, reserve_,
                                                    vision_.get());
   }
 
@@ -1308,7 +1362,7 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
   }
 
  private:
-  const bool tree_;
+  const DraftMode mode_;
   const uint64_t reserve_;
   crucible::muse_glimmer::MuseGlimmerGeometry geom_;
   std::unique_ptr<crucible::muse_glimmer::VisionDeviceWeights> vision_;
@@ -1332,8 +1386,8 @@ std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineS
     throw Failure(CRUCIBLE_E_ENGINE, "cannot set the HIP host allocation policy");
   }
   return std::make_unique<muse_glimmer::MuseGlimmerHostServe>(
-      config, std::move(sink), [](const LoadConfig& lc, const std::string& draft_path, bool tree) {
-        return std::make_unique<MuseGlimmerGpuEngine>(lc, draft_path, tree);
+      config, std::move(sink), [](const LoadConfig& lc, const std::string& draft_path, DraftMode mode) {
+        return std::make_unique<MuseGlimmerGpuEngine>(lc, draft_path, mode);
       });
 }
 

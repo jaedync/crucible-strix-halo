@@ -570,7 +570,9 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
   } else if (family == Family::kMuse) {
     run->serve = std::make_unique<ffi::muse_glimmer::MuseGlimmerHostServe>(
         config, sink,
-        [](const ffi::LoadConfig&, const std::string&, bool) { return std::make_unique<MockEngine<Family::kMuse>>(); });
+        [](const ffi::LoadConfig&, const std::string&, ffi::muse_glimmer::DraftMode) {
+          return std::make_unique<MockEngine<Family::kMuse>>();
+        });
   } else if (family == Family::kGlm) {
     run->serve = std::make_unique<ffi::glm5next::Glm5NextHostServe>(
         config, sink, [](const ffi::LoadConfig&) { return std::make_unique<MockEngine<Family::kGlm>>(); });
@@ -582,6 +584,26 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
   }
   CHECK(run->lines.size() == 1 && run->lines[0].starts_with(R"({"event":"ready","protocol":"batch-v1","family":")"));
   return run;
+}
+
+void TestMuseDraftFlags() {
+  using namespace ffi::muse_glimmer;
+  auto parse = [](std::vector<std::string> args) {
+    DraftMode mode = DraftMode::Linear;
+    MuseGlimmerHostServe serve({"model", args}, [](std::string_view) {},
+        [&](const ffi::LoadConfig&, const std::string& dir, DraftMode selected) {
+          CHECK_TEXT(dir, "draft");
+          mode = selected;
+          return std::make_unique<MockEngine<Family::kMuse>>();
+        });
+    return mode;
+  };
+  CHECK(parse({"--dflash", "draft"}) == DraftMode::Linear);
+  CHECK(parse({"--dflash-adaptive", "--dflash", "draft"}) == DraftMode::Adaptive);
+  CHECK(parse({"--dflash", "draft", "--dflash-tree"}) == DraftMode::Tree);
+  const char* error = "muse_glimmer serve: --dflash-adaptive requires --dflash without --dflash-tree";
+  CHECK_TEXT(ErrorOf([&] { parse({"--dflash-adaptive"}); }), error);
+  CHECK_TEXT(ErrorOf([&] { parse({"--dflash", "draft", "--dflash-tree", "--dflash-adaptive"}); }), error);
 }
 
 struct Checkpoints {
@@ -826,6 +848,7 @@ int main() {
   TestLineFormats();
   TestEventLines();
   TestServeFlags();
+  TestMuseDraftFlags();
   TestSlotTable();
   const Checkpoints checkpoints;
   TestTenantBoundary(checkpoints);

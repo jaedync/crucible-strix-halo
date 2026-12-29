@@ -17,6 +17,11 @@ pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Re
             }
         }
     }
+    if args.flag("dflash_adaptive")
+        && (!family.supports_dflash_adaptive() || args.str("dflash").is_none() || args.flag("dflash_tree"))
+    {
+        return Err("--dflash-adaptive requires Muse-Glimmer with --dflash and without --dflash-tree".into());
+    }
     if args.get("dflash").str().is_some() {
         if !caps.supports_dflash {
             let supported = format_family_list(|c| c.supports_dflash);
