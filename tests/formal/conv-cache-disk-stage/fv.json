@@ -1,7 +1,7 @@
 {
   "spec": "convCacheDiskStage.qnt",
   "quint": "0.33.1",
-  "syncCommit": "8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5",
+  "syncCommit": "6c5a28f1ae5026c2e9aaf634a1a64b252b1706a5",
   "invariants": [
     "byteConservation",
     "budgetCeiling",
@@ -30,7 +30,7 @@
     },
     {
       "path": "engine/serve/batch_state_disk.h",
-      "what": "DiskStateFits, StageWaitCause, StageRoom, ReadRoom, BatchReadQueue, DiskKeepsRope, and BatchDiskTier (Spill, Holds, StageWith, Take, Consume, SpillDirect, DirectRefusal, Skip)."
+      "what": "DiskStateFits, StageWaitCause, StageRoom, ReadRoom, SaveHostAvailable, StageMakeRoomAvailable, tenant-scoped BatchReadQueue, DiskKeepsRope, and BatchDiskTier (Spill, Holds, StageWith, Take, Consume, SpillDirect, DirectRefusal, Skip)."
     },
     {
       "path": "engine/runtime/conversation_cache.h",
@@ -42,11 +42,11 @@
     },
     {
       "path": "engine/serve/batch_prefix_disk.h",
-      "what": "OpenDisk wiring (HostFloor, SpillSlack, DirectMargin, SetOutside, SetQueued) and Stage MakeRoom/ReadRoom admission."
+      "what": "OpenDisk wiring (HostFloor, SpillSlack, DirectMargin, SetOutside, SetQueued), tenant-scoped BatchReadQueue calls, and Stage StageMakeRoomAvailable / ReadRoom admission."
     },
     {
       "path": "engine/serve/batch_prefix_save.h",
-      "what": "Release, Handover, Capture, and Tail calls passing HostAvailable to BatchConversationCache."
+      "what": "Release, Handover, Capture, and Tail calls passing SaveAvailable (HostAvailable minus UnallocatedReadBytes) to BatchConversationCache."
     },
     {
       "path": "engine/runtime/conversation_admission.h",
@@ -64,70 +64,90 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "Verify the 16 header contract invariants at commit 8dd7a77. Test the three unallocated-read and read-ahead findings separately.",
-      "invariants": [
-        "byteConservation",
-        "budgetCeiling",
-        "hostReserveOnSave",
-        "sharedChunkSafety",
-        "retentionProtected",
-        "evictionOrderSound",
-        "speculativeFrontiers",
-        "tenantIsolation",
-        "consumerCompatAgreement",
-        "mtpStateSound",
-        "stageRoomSound",
-        "noStagedOrQueueLeak",
-        "stageWaitCauseSound",
-        "readQueueFifoFairness",
-        "directSpillPreflight",
-        "oversizedReadMonotonic"
-      ],
+      "why": "Verify all 19 safety invariants at commit 6c5a28f with single-subtraction unallocated-read admission, read-ahead without spill, and tenant-scoped Hold/BatchReadQueue promoted.",
       "expect": "pass"
     },
     {
-      "name": "sync-unalloc-save",
-      "why": "Finding 1: Capture/CaptureTail receives raw HostAvailable without subtracting UnallocatedReadBytes, so a concurrent host save plus reader allocation drives MemAvailable below kStageKeepFree.",
+      "name": "mutant-unalloc-save",
+      "mirrors": "batch_prefix_save.h:23,132,181,241 and batch_state_disk.h:121 omit subtracting UnallocatedReadBytes before host save admission, driving MemAvailable below kStageKeepFree.",
+      "replace": [
+        {
+          "from": "pure val FIX_UNALLOC_SAVE = true",
+          "to": "pure val FIX_UNALLOC_SAVE = false"
+        }
+      ],
       "expect": {
         "violates": "memAvailableFloor"
       }
     },
     {
-      "name": "sync-unalloc-read",
-      "why": "Finding 2: Stage calls MakeRoom with HostAvailable + QueuedBytes without subtracting UnallocatedReadBytes, so MakeRoom evicts nothing and ReadRoom spuriously refuses.",
+      "name": "mutant-unalloc-read",
+      "mirrors": "batch_prefix_disk.h:88 and batch_state_disk.h:126 omit subtracting UnallocatedReadBytes before MakeRoom, so MakeRoom evicts nothing and ReadRoom spuriously refuses.",
+      "replace": [
+        {
+          "from": "pure val FIX_UNALLOC_READ = true",
+          "to": "pure val FIX_UNALLOC_READ = false"
+        }
+      ],
       "expect": {
         "violates": "makeRoomUnallocEvict"
       }
     },
     {
-      "name": "sync-readahead-nospill",
-      "why": "Finding 3: OnEvicted returns early when spill_ is unset, skipping read_ahead_evicted_ and dropping the live resume point without reinsertion.",
+      "name": "mutant-double-unalloc-spill",
+      "mirrors": "batch_state_disk.h:249-250 subtracts UnallocatedReadBytes a second time in BatchDiskTier::Spill after StageMakeRoomAvailable already subtracted it, dropping probation victims or spuriously refusing live kReadAhead spills.",
+      "replace": [
+        {
+          "from": "val diskRoom = effRoom",
+          "to": "val diskRoom = if (effRoom > unallocatedBytes(w.stagedReads)) effRoom - unallocatedBytes(w.stagedReads) else 0"
+        }
+      ],
+      "expect": {
+        "violates": "makeRoomUnallocEvict"
+      }
+    },
+    {
+      "name": "mutant-readahead-nospill",
+      "mirrors": "batch_conversation_cache.h:934-938 returns early in OnEvicted when spill_ is unset, skipping read_ahead_evicted_ and dropping live kReadAhead resume points.",
+      "replace": [
+        {
+          "from": "pure val FIX_READAHEAD_NOSPILL = true",
+          "to": "pure val FIX_READAHEAD_NOSPILL = false"
+        }
+      ],
       "expect": {
         "violates": "readAheadNoDrop"
       }
     },
     {
-      "name": "fixed",
-      "why": "Subtract UnallocatedReadBytes in save and MakeRoom admission and invoke read_ahead_evicted_ even without spill_. All 19 safety invariants hold.",
+      "name": "mutant-hold-cross-tenant",
+      "mirrors": "batch_conversation_cache.h:1093 drops item.policy.tenant == held_tenant_ in Held, letting another tenant's open pin a different tenant's waiting entry.",
       "replace": [
         {
-          "from": "pure val FIX_UNALLOC_SAVE = false",
-          "to": "pure val FIX_UNALLOC_SAVE = true"
-        },
-        {
-          "from": "pure val FIX_UNALLOC_READ = false",
-          "to": "pure val FIX_UNALLOC_READ = true"
-        },
-        {
-          "from": "pure val FIX_READAHEAD_NOSPILL = false",
-          "to": "pure val FIX_READAHEAD_NOSPILL = true"
+          "from": "w.heldKey >= 0 and keyTenant(e.key) == keyTenant(w.heldKey) and tokenPrefix(e.key, w.heldKey)",
+          "to": "w.heldKey >= 0 and tokenPrefix(e.key, w.heldKey)"
         }
       ],
-      "expect": "pass"
+      "expect": {
+        "violates": "tenantIsolation"
+      }
+    },
+    {
+      "name": "mutant-readqueue-cross-tenant",
+      "mirrors": "batch_state_disk.h:169 drops point_tenant == reader_tenant in BatchReadQueue::MayTake, causing cross-tenant protected refusals on shared token prefixes.",
+      "replace": [
+        {
+          "from": "pos == 0 and not(keyTenant(pointKey) == keyTenant(readerKey) and tokenPrefix(pointKey, readerKey)) and",
+          "to": "pos == 0 and not(tokenPrefix(pointKey, readerKey)) and"
+        }
+      ],
+      "expect": {
+        "violates": "tenantIsolation"
+      }
     },
     {
       "name": "mutant-ledger-writer-leak",
-      "mirrors": "state_disk_io.h:53 omits job.keep.reset() on writer completion, leaking SnapshotMemoryLedger bytes.",
+      "mirrors": "state_disk_io.h:57 omits job.keep.reset() on writer completion, leaking SnapshotMemoryLedger bytes.",
       "replace": [
         {
           "from": "ledgerNet: w.ledgerNet - done.bytes,",
@@ -153,7 +173,7 @@
     },
     {
       "name": "mutant-budget-ignore",
-      "mirrors": "conversation_cache.h:158 skips budget overage calculation in ReserveHost.",
+      "mirrors": "conversation_cache.h:155 skips budget overage calculation in ReserveHost.",
       "replace": [
         {
           "from": "val over = if (checkBudget and curBytes + outBytes + bytes > w.budget)",
@@ -205,7 +225,7 @@
     },
     {
       "name": "mutant-kept-chunks-freed",
-      "mirrors": "batch_conversation_cache.h:1325 ignores share.kept when computing Freed bytes.",
+      "mirrors": "batch_conversation_cache.h:1336 ignores share.kept when computing Freed bytes.",
       "replace": [
         {
           "from": "val ownChunks = e.chunks.filter(c =>\n      chunkRefCount(w.entries, w.writerQueue, w.pdLeaseChunks, c) <= 1 and not(kept.contains(c))",
@@ -231,7 +251,7 @@
     },
     {
       "name": "mutant-evict-held",
-      "mirrors": "batch_conversation_cache.h:1280 drops Held(item) protection in Admit.",
+      "mirrors": "batch_conversation_cache.h:1291 drops Held(item) protection in Admit.",
       "replace": [
         {
           "from": "if (isHeld(w, e)) T_KEPT",
@@ -244,7 +264,7 @@
     },
     {
       "name": "mutant-evict-pd-leased",
-      "mirrors": "batch_conversation_cache.h:1004,1280 drops PdLeased protection in Admit and Insert.",
+      "mirrors": "batch_conversation_cache.h:1013,1291 drops PdLeased protection in Admit and Insert.",
       "replace": [
         {
           "from": "else if (isPdLeased(w, e)) T_KEPT",
@@ -274,7 +294,7 @@
     },
     {
       "name": "mutant-resident-evicts-live",
-      "mirrors": "batch_conversation_cache.h:1288 allows a resident save to evict non-superseded entries.",
+      "mirrors": "batch_conversation_cache.h:1302 allows a resident save to evict non-superseded entries.",
       "replace": [
         {
           "from": "else if (resident and baseTier > T_SUPERSEDED) T_KEPT",
@@ -287,7 +307,7 @@
     },
     {
       "name": "mutant-spill-superseded",
-      "mirrors": "batch_conversation_cache.h:927 sends kSuperseded and kCopy victims to the spill hook.",
+      "mirrors": "batch_conversation_cache.h:935 sends kSuperseded and kCopy victims to the spill hook.",
       "replace": [
         {
           "from": "val spillRuns = w.spillEnabled and eligibleSpill",
@@ -300,7 +320,7 @@
     },
     {
       "name": "mutant-spec-takes-waiting",
-      "mirrors": "batch_conversation_cache.h:1289 allows speculative saves to evict kWaiting and kProbation.",
+      "mirrors": "batch_conversation_cache.h:1303 allows speculative saves to evict kWaiting and kProbation.",
       "replace": [
         {
           "from": "else if (speculative and (baseTier == T_WAITING or baseTier == T_PROBATION or e.key == floorKey)) T_KEPT",
@@ -326,7 +346,7 @@
     },
     {
       "name": "mutant-frontier-loses-shared",
-      "mirrors": "batch_conversation_cache.h:47 downgrades own == common frontier from Shared to Session.",
+      "mirrors": "batch_conversation_cache.h:48 downgrades own == common frontier from Shared to Session.",
       "replace": [
         {
           "from": "val ownIsShared = common == own",
@@ -352,7 +372,7 @@
     },
     {
       "name": "mutant-cross-tenant-find",
-      "mirrors": "conversation_cache.h:47 omits policy/tenant equality in FindEntry.",
+      "mirrors": "conversation_cache.h:50 omits policy/tenant equality in FindEntry.",
       "replace": [
         {
           "from": "val sameTenant = keyTenant(e.key) == qTenant",
@@ -365,7 +385,7 @@
     },
     {
       "name": "mutant-yarn-to-disk",
-      "mirrors": "batch_state_disk.h:215 skips DiskKeepsRope check, admitting YaRN tenants to disk.",
+      "mirrors": "batch_state_disk.h:224 skips DiskKeepsRope check, admitting YaRN tenants to disk.",
       "replace": [
         {
           "from": "pure def diskKeepsRope(k: int): bool = keyTenant(k) != 2",
@@ -378,7 +398,7 @@
     },
     {
       "name": "mutant-reject-word-mismatch",
-      "mirrors": "batch_conversation_cache.h:99 skips above_limit in BatchCacheRejectWord.",
+      "mirrors": "batch_conversation_cache.h:100 skips above_limit in BatchCacheRejectWord.",
       "replace": [
         {
           "from": "else if (resLen > min2(stable, warmup)) \"above_limit\"",
@@ -404,7 +424,7 @@
     },
     {
       "name": "mutant-mtp-partial-accept",
-      "mirrors": "batch_conversation_cache.h:78 accepts partial mpos without mpos == length - 1 in BatchCacheMtpState.",
+      "mirrors": "batch_conversation_cache.h:79 accepts partial mpos without mpos == length - 1 in BatchCacheMtpState.",
       "replace": [
         {
           "from": "val held = resLen > 0 and haveCarry and mpos == resLen - 1 and pending == 0",
@@ -469,11 +489,11 @@
     },
     {
       "name": "mutant-queue-nonhead-takes",
-      "mirrors": "batch_state_disk.h:157 drops position == 0 guard in BatchReadQueue::MayTake.",
+      "mirrors": "batch_state_disk.h:169 drops position == 0 guard in BatchReadQueue::MayTake.",
       "replace": [
         {
-          "from": "pos == 0 and not(tokenPrefix(pointKey, readerKey)) and (not(inSlot) or keyLen(pointKey) >= MIN_TOKENS)",
-          "to": "not(tokenPrefix(pointKey, readerKey)) and (not(inSlot) or keyLen(pointKey) >= MIN_TOKENS)"
+          "from": "pos == 0 and not(keyTenant(pointKey) == keyTenant(readerKey) and tokenPrefix(pointKey, readerKey)) and",
+          "to": "not(keyTenant(pointKey) == keyTenant(readerKey) and tokenPrefix(pointKey, readerKey)) and"
         }
       ],
       "expect": {
@@ -482,7 +502,7 @@
     },
     {
       "name": "mutant-direct-on-policy",
-      "mirrors": "batch_state_disk.h:526 admits policy refusals in BatchDiskTier::DirectRefusal.",
+      "mirrors": "batch_state_disk.h:533 admits policy refusals in BatchDiskTier::DirectRefusal.",
       "replace": [
         {
           "from": "Set(\"protected\", \"host\", \"memory\", \"budget\").contains(refused)",
@@ -495,7 +515,7 @@
     },
     {
       "name": "mutant-oversized-bypasses-normal",
-      "mirrors": "batch_conversation_cache.h:496 drops staged <= room check, letting two normal reads bypass budget.",
+      "mirrors": "batch_conversation_cache.h:497 drops staged <= room check, letting two normal reads bypass budget.",
       "replace": [
         {
           "from": "val checkBudget = bytes <= room and staged <= room",
@@ -543,9 +563,12 @@
       "witnessStageCapProbe",
       "witnessDirectSpillQueued",
       "witnessDirectSpillWriting",
-      "witnessFinding1MemFloor",
-      "witnessFinding2SpuriousRefuse",
-      "witnessFinding3ReadAheadDrop"
+      "witnessUnallocSaveGuarded",
+      "witnessUnallocReadEvicts",
+      "witnessReadAheadNoSpillReinsert",
+      "witnessCrossTenantHold",
+      "witnessCrossTenantStageEvict",
+      "witnessNonHeadRefused"
     ]
   }
 }

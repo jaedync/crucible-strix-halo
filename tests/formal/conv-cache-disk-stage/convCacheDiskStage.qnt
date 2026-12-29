@@ -1,6 +1,6 @@
 // Formal specification of Crucible's host conversation cache, retention/eviction
 // accounting, shared chunk ownership, and disk-tier staging protocol.
-// All file:line citations refer to commit 8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5:
+// All file:line citations refer to commit 6c5a28f1ae5026c2e9aaf634a1a64b252b1706a5:
 //   - engine/serve/batch_conversation_cache.h (BCC)
 //   - engine/serve/batch_state_disk.h (BSD)
 //   - engine/runtime/conversation_cache.h (CC)
@@ -8,10 +8,10 @@
 //   - engine/serve/batch_prefix_disk.h (BPD)
 //   - engine/serve/batch_prefix_save.h (BPS)
 module convCacheDiskStage {
-  // Variant toggles: false matches unmodified commit 8dd7a77; true models the fix.
-  pure val FIX_UNALLOC_SAVE = false      // BPS:23,132,181,241 subtract UnallocatedReadBytes
-  pure val FIX_UNALLOC_READ = false      // BPD:87 subtract UnallocatedReadBytes in MakeRoom
-  pure val FIX_READAHEAD_NOSPILL = false // BCC:927 invoke read_ahead_evicted_ even if !spill_
+  // Variant toggles: all three fixes are live at commit 6c5a28f; regression mutants flip each to false.
+  pure val FIX_UNALLOC_SAVE = true       // BPS:23,132,181,241 + BSD:121 SaveHostAvailable
+  pure val FIX_UNALLOC_READ = true       // BPD:88 + BSD:126 StageMakeRoomAvailable
+  pure val FIX_READAHEAD_NOSPILL = true  // BCC:934-938,1234-1246 invoke read_ahead_evicted_ even if !spill_
 
   // Finite bounds (1 host-memory unit = 1 GiB in budget/stage; 1 entry unit in retention).
   pure val MODES = Set("budget", "retention", "compat", "stage", "handoff")
@@ -20,12 +20,12 @@ module convCacheDiskStage {
   pure val STAGE_CAP = 16                // BSD:84 kStageCap = 16 GiB
   pure val SPILL_SLACK = 2               // BSD:88 kSpillSlack = 2 GiB
   pure val DIRECT_MARGIN = 1             // scaled direct margin (BSD:93 kDirectMargin tested in compat)
-  pure val WAIT_SECONDS = 25             // BSD:127 BatchReadQueue::kWaitSeconds
+  pure val WAIT_SECONDS = 25             // BSD:138 BatchReadQueue::kWaitSeconds
   pure val MIN_TOKENS = 16               // disk minimum token length in model
   pure val ROWS = 8                      // prefill grid width
   pure val MAX_OPS = 4                   // bounded operation depth per scenario
 
-  // Eviction tiers (BCC:1051-1076).
+  // Eviction tiers (BCC:1058-1086).
   pure val T_KEPT = -1
   pure val T_SUPERSEDED = 0
   pure val T_COPY = 1
@@ -59,10 +59,10 @@ module convCacheDiskStage {
   pure def keyTenant(k: int): int =
     if (k == 5) 1 else if (k == 6) 2 else 0
 
-  // BSD:215 DiskKeepsRope: YaRN tenant (2) never goes to or comes from disk.
+  // BSD:224 DiskKeepsRope: YaRN tenant (2) never goes to or comes from disk.
   pure def diskKeepsRope(k: int): bool = keyTenant(k) != 2
 
-  // Token-only prefix check (for BCC:1082 Held and BSD:196 BatchReadQueue::Prefix).
+  // Token-only prefix check (for BCC:1092 Held and BSD:205 BatchReadQueue::Prefix).
   pure def tokenPrefix(a: int, b: int): bool =
     if (a == b) true
     else if (a == 0) Set(0, 1, 2, 3, 5, 6, 8).contains(b)
@@ -70,7 +70,7 @@ module convCacheDiskStage {
     else if (a == 2 or a == 6) Set(2, 6, 8).contains(b)
     else false
 
-  // BCC:1025-1031 Extends: same policy/tenant, strict length, token prefix.
+  // BCC:1034-1040 Extends: same policy/tenant, strict length, token prefix.
   pure def strictExtends(longer: int, prefix: int): bool =
     keyTenant(longer) == keyTenant(prefix) and keyLen(prefix) < keyLen(longer) and tokenPrefix(prefix, longer)
 
@@ -209,7 +209,7 @@ module convCacheDiskStage {
     else if (mode == "compat")
       baseWorld(6, 2, DEFAULT_HOST_RESERVE, 0, -1, 0, false, false, 24, Set())
     else if (mode == "stage")
-      baseWorld(6, 1, DEFAULT_HOST_RESERVE, STAGE_KEEP_FREE, SPILL_SLACK, DIRECT_MARGIN, true, true, 14, Set(3, 4))
+      baseWorld(6, 1, DEFAULT_HOST_RESERVE, STAGE_KEEP_FREE, SPILL_SLACK, DIRECT_MARGIN, true, true, 14, Set(3, 4, 5))
     else // "handoff"
       baseWorld(4, 1, DEFAULT_HOST_RESERVE, STAGE_KEEP_FREE, SPILL_SLACK, DIRECT_MARGIN, false, true, 16, Set())
 
@@ -255,7 +255,7 @@ module convCacheDiskStage {
     qc + (if (pdChunks.contains(c)) 1 else 0)
   }
 
-  // SB:569-585 OwnBytes(kept) and BCC:1322-1330 Freed(item, kept).
+  // SB:569-585 OwnBytes(kept) and BCC:1333-1341 Freed(item, kept).
   pure def ownBytes(w: World, e: CacheEntry, kept: Set[int]): int = {
     val ownChunks = e.chunks.filter(c =>
       chunkRefCount(w.entries, w.writerQueue, w.pdLeaseChunks, c) <= 1 and not(kept.contains(c))
@@ -263,7 +263,7 @@ module convCacheDiskStage {
     ownChunks.size()
   }
 
-  // BCC:1331-1337 InstallOutside: staged + (slack unlimited ? queued : max(0, queued - slack)).
+  // BCC:1342-1348 InstallOutside: staged + (slack unlimited ? queued : max(0, queued - slack)).
   pure def outsideBytes(w: World, reading: bool): int = {
     val q = if (reading) 0 else queuedBytes(w.writerQueue)
     val counted = if (w.spillSlack < 0) q else if (q > w.spillSlack) q - w.spillSlack else 0
@@ -302,7 +302,7 @@ module convCacheDiskStage {
     else if (Set("room", "protected", "spill", "memory", "host").contains(reason)) "room"
     else "none"
 
-  // BSD:525-527 BatchDiskTier::DirectRefusal.
+  // BSD:532-534 BatchDiskTier::DirectRefusal.
   pure def directRefusal(refused: str): bool =
     Set("protected", "host", "memory", "budget").contains(refused)
 
@@ -331,14 +331,14 @@ module convCacheDiskStage {
     { pos: p3, sh: s3, sp: f3 }
   }
 
-  // BCC:77-81 BatchCacheMtpState(length, mpos, haveCarry, pending).
+  // BCC:77-82 BatchCacheMtpState(length, mpos, haveCarry, pending).
   pure def mtpStateValid(resLen: int, mpos: int, haveCarry: bool, pending: int): bool = {
     val empty = mpos == 0 and not(haveCarry) and pending == 0
     val held = resLen > 0 and haveCarry and mpos == resLen - 1 and pending == 0
     empty or held
   }
 
-  // BCC:83-101 BatchCacheConsumerCompatible and BatchCacheRejectWord.
+  // BCC:83-103 BatchCacheConsumerCompatible and BatchCacheRejectWord.
   pure def consumerCompatible(promptOnly: bool, resLen: int, promptLen: int, boundary: int,
                               warmup: int, rows: int): bool = {
     val stable = if (boundary > 0) boundary else promptLen
@@ -369,12 +369,13 @@ module convCacheDiskStage {
       keyLength <= min2(stable, limit) and consumerCompatible(true, keyLength, prompt, boundary, limit, rows)
     }
 
-  // --- BatchConversationCache::Plan and Admit (BCC:1090-1318) ---
+  // --- BatchConversationCache::Plan and Admit (BCC:1100-1330) ---
   pure def isCopy(w: World, e: CacheEntry): bool =
     not(e.promptOnly) and w.residentKey >= 0 and e.key == w.residentKey
 
+  // BCC:1092-1095 Held: same tenant and token prefix.
   pure def isHeld(w: World, e: CacheEntry): bool =
-    w.heldKey >= 0 and tokenPrefix(e.key, w.heldKey)
+    w.heldKey >= 0 and keyTenant(e.key) == keyTenant(w.heldKey) and tokenPrefix(e.key, w.heldKey)
 
   pure def isPdLeased(w: World, e: CacheEntry): bool =
     w.pdLeaseKey >= 0 and e.key == w.pdLeaseKey
@@ -385,7 +386,7 @@ module convCacheDiskStage {
   pure def hasSharedKey(entries: List[CacheEntry], k: int): bool =
     entries.foldl(false, (acc, e) => acc or (e.shared and e.key == k))
 
-  // Compute Plan() base tier, newest_ membership, and shared_floor_ key (BCC:1090-1198).
+  // Compute Plan() base tier, newest_ membership, and shared_floor_ key (BCC:1100-1211).
   pure def computePlan(w: World): {
     tiers: int -> int,
     newestKeys: Set[int],
@@ -421,7 +422,7 @@ module convCacheDiskStage {
       else T_EXTRA
     })
 
-    // BCC:1143-1174 newest_ set (deepest non-idle entry per lineage; at most live unproven).
+    // BCC:1154-1185 newest_ set (deepest non-idle entry per lineage; at most live unproven).
     val unprovenDeep = es.select(e => {
       val lv = baseTiers.get(e.key)
       val own = ownerOf(e)
@@ -442,7 +443,7 @@ module convCacheDiskStage {
       .map(i => unprovenDeep.nth(i).key)
     val newestKeys = provenDeep.foldl(keptUnproven, (s, e) => s.union(Set(e.key)))
 
-    // BCC:1181-1198 shared_floor_ (Shared prefix extended by >= 2 non-superseded branches).
+    // BCC:1191-1209 shared_floor_ (Shared prefix extended by >= 2 non-superseded branches).
     val branches = es.select(e =>
       not(e.superseded) and es.foldl(true, (ok, o) => ok and (o.superseded or not(strictExtends(o.key, e.key))))
     )
@@ -458,7 +459,7 @@ module convCacheDiskStage {
     })
     val floorKey = floorPick.k
 
-    // BCC:1271-1277 alone: kWaiting entries not extending shared_floor_ and not disk_keeps_.
+    // BCC:1283-1288 alone: kWaiting entries not extending shared_floor_ and not disk_keeps_.
     val aloneKeys = if (floorKey < 0) Set()
       else keySet.filter(k =>
         baseTiers.get(k) == T_WAITING and not(strictExtends(k, floorKey)) and
@@ -468,7 +469,7 @@ module convCacheDiskStage {
     { tiers: baseTiers, newestKeys: newestKeys, floorKey: floorKey, aloneKeys: aloneKeys }
   }
 
-  // BCC:1278-1305 effective victim rank inside Admit (-1 = protected / never evicted).
+  // BCC:1289-1317 effective victim rank inside Admit (-1 = protected / never evicted).
   pure def admitRank(w: World, e: CacheEntry, baseTier: int, newestKeys: Set[int],
                      floorKey: int, aloneKeys: Set[int], incomingShared: bool,
                      resident: bool, speculative: bool, reading: bool,
@@ -487,8 +488,8 @@ module convCacheDiskStage {
     else if (not(incomingShared) and e.shared and baseTier >= T_TRIAL and baseTier < T_WAITING) T_WAITING
     else baseTier
 
-  // Stable LRU-first selection of victims ordered by ascending rank (CC:160-173).
-  // `lruList` is entries reversed (LRU first, matching CC:161 backward iteration).
+  // Stable LRU-first selection of victims ordered by ascending rank (CC:158-173).
+  // `lruList` is entries reversed (LRU first, matching CC:158-162 backward iteration).
   pure def reverseEntries(es: List[CacheEntry]): List[CacheEntry] =
     es.foldl(List(), (acc, e) => List(e).concat(acc))
 
@@ -498,7 +499,7 @@ module convCacheDiskStage {
     ranks.foldl(List(), (acc, r) => acc.concat(items.select(x => x.rank == r)))
   }
 
-  // CC:154-181 ReserveHost + BCC:1205-1236 SpillVictims + HandVictims.
+  // CC:149-182 ReserveHost + BCC:1215-1249 SpillVictims + HandVictims.
   pure def admitAndSpill(w: World, bytes: int, hostBytes: int, available: int, reserve: int,
                          incomingShared: bool, resident: bool, speculative: bool, reading: bool,
                          checkBudget: bool, incomingKey: int, kept: Set[int],
@@ -541,7 +542,7 @@ module convCacheDiskStage {
         { ok: false, refusal: why, w: { ...w, lastRefusal: why },
           deferredKey: -1, deferredTier: -1, freedSum: 0, expectedFreed: 0 }
       } else {
-        // CC:174 keep_fallback: sole victim == deferred fallback and !shortBy.
+        // CC:175 keep_fallback: sole victim == deferred fallback and !shortBy.
         val sole = picked.vs.length() == 1 and shortBy == 0 and
                    fallbackKey >= 0 and picked.vs.head().e.key == fallbackKey
         if (sole) {
@@ -560,7 +561,7 @@ module convCacheDiskStage {
           })
           val newCacheBytes = cacheBytes(remainingEntries)
 
-          // BCC:1205-1236 SpillVictims + HandVictims.
+          // BCC:1215-1249 SpillVictims + HandVictims.
           val spillHostNeed = hostReserveEff(w) + (if (reading) 0 else hostBytes)
           val spillHostRoom0 = if (available + freedTotal > spillHostNeed) available + freedTotal - spillHostNeed else 0
           val spillBudRoom0 = if (reading) 999 else spillBudgetRoom(w, newCacheBytes, hostBytes)
@@ -585,9 +586,8 @@ module convCacheDiskStage {
             val eligibleSpill = tier >= T_STALE
             val vFreed = ownBytes(w, v, kept)
             val effRoom = min2(st.hRoom, st.bRoom)
-            val unalloc = unallocatedBytes(w.stagedReads)
-            // BSD:240 BatchDiskTier::Spill subtracts UnallocatedReadBytes from room.
-            val diskRoom = if (effRoom > unalloc) effRoom - unalloc else 0
+            // BSD:243-252 BatchDiskTier::Spill uses caller-adjusted room without subtracting UnallocatedReadBytes again.
+            val diskRoom = effRoom
             val spillRuns = w.spillEnabled and eligibleSpill
             val tookSpill = spillRuns and spillAccept and diskKeepsRope(v.key) and v.bytes <= diskRoom
             val badSpill = st.badSpill or (spillRuns and not(eligibleSpill))
@@ -602,7 +602,7 @@ module convCacheDiskStage {
               { ...st, q: newQ, hRoom: nextHR, bRoom: nextBR, spilled: st.spilled + 1,
                 badSpill: badSpill, tags: newTags, nextTag: tagAdded }
             } else if (tier == T_READ_AHEAD) {
-              // Finding 3 (BCC:927): when !spill_, OnEvicted skips victims_, so read_ahead_evicted_ never runs!
+              // Finding 3 (BCC:934-938): when !spill_, OnEvicted records kReadAhead only if FIX_READAHEAD_NOSPILL.
               val callbackRuns = w.spillEnabled or FIX_READAHEAD_NOSPILL
               val stayOut = readAheadAcceptDisk and w.onDisk.contains(v.key)
               if (callbackRuns and not(stayOut)) {
@@ -653,7 +653,7 @@ module convCacheDiskStage {
     }
   }
 
-  // BCC:970-988 Supersede and Unmark.
+  // BCC:979-997 Supersede and Unmark.
   pure def markSuperseded(entries: List[CacheEntry], incomingKey: int, onlyPrompt: bool):
       { entries: List[CacheEntry], newlyMarked: Set[int], fallbackKey: int } = {
     val init = { entries: List(), newlyMarked: Set(), fallbackKey: -1, fbLen: 0 }
@@ -685,7 +685,7 @@ module convCacheDiskStage {
     else if (not(shared) and hasSharedKey(w.entries, k))
       reply({ ...w, lastRefusal: "present" }, "refused", 0)
     else {
-      // BCC:950-955 ExtendsProven before Admit.
+      // BCC:959-966 ExtendsProven before Admit.
       val extendsProven = w.entries.foldl(false, (acc, e) => acc or (e.proven and strictExtends(k, e.key)))
       val doSup = not(speculative)
       val sup = if (doSup) markSuperseded(w.entries, k, promptOnly)
@@ -713,7 +713,7 @@ module convCacheDiskStage {
                 oomFallbackLost: adm.w.oomFallbackLost or fbLost,
                 lastFreedSum: adm.freedSum, lastExpectedFreed: adm.expectedFreed }, "oom", 0)
       } else {
-        // BCC:999-1020 Insert: check PdLeased on exact key or deferred fallback.
+        // BCC:1008-1030 Insert: check PdLeased on exact key or deferred fallback.
         val blockedByPd = adm.w.entries.foldl(false, (acc, e) =>
           acc or (isPdLeased(adm.w, e) and (e.key == k or (adm.deferredTier >= 0 and e.key == adm.deferredKey)))
         )
@@ -722,7 +722,7 @@ module convCacheDiskStage {
           reply({ ...adm.w, entries: restored, lastRefusal: "protected",
                   lastFreedSum: adm.freedSum, lastExpectedFreed: adm.expectedFreed }, "refused", 0)
         } else {
-          // Exact-key replacement (CC:97-104) and deferred eviction (CC:107-112).
+          // Exact-key replacement (CC:97-105) and deferred eviction (CC:107-113).
           val exactOld = adm.w.entries.select(e => e.key == k)
           val defOld = if (adm.deferredTier >= 0) adm.w.entries.select(e => e.key == adm.deferredKey and e.key != k)
                        else List()
@@ -758,7 +758,7 @@ module convCacheDiskStage {
     }
   }
 
-  // BCC:195-210 Find / FindTail + Confirm (BCC:1034-1044).
+  // BCC:195-210 Find / FindTail + Confirm (BCC:1043-1054).
   pure def doFind(w: World, queryKey: int, wantTail: bool, requireCarry: bool): Result = {
     val qTenant = keyTenant(queryKey)
     val best = w.entries.foldl({ found: false, k: -1, len: 0 }, (acc, e) => {
@@ -804,7 +804,7 @@ module convCacheDiskStage {
     reply({ ...w, entries: updated }, "ok", longest)
   }
 
-  // Writer completes oldest queued spill (state_disk_io.h:50-65: release memory BEFORE queue count drops).
+  // Writer completes oldest queued spill (state_disk_io.h:53-70: release memory BEFORE queue count drops).
   pure def doWriterFinish(w: World): Result = {
     if (w.writerQueue.length() == 0) reply(w, "empty", 0)
     else {
@@ -824,7 +824,7 @@ module convCacheDiskStage {
     }
   }
 
-  // BSD:129-189 BatchReadQueue operations.
+  // BSD:135-201 BatchReadQueue operations.
   pure def doQueueSaw(w: World, k: int, pos: int, advanceTime: bool): Result = {
     val baseQ = if (advanceTime) List() else w.waitQueue.select(x => not(x.stale))
     val foundInQ = baseQ.select(x => x.key == k).length() > 0
@@ -834,10 +834,12 @@ module convCacheDiskStage {
     reply({ ...w, waitQueue: nextQ }, "ok", nextQ.length())
   }
 
+  // BSD:167-175 BatchReadQueue::MayTake / MayTakeFor: same-tenant prefix protection only.
   pure def queueMayTakeFor(pointKey: int, readerKey: int, pos: int, inSlot: bool): bool =
-    pos == 0 and not(tokenPrefix(pointKey, readerKey)) and (not(inSlot) or keyLen(pointKey) >= MIN_TOKENS)
+    pos == 0 and not(keyTenant(pointKey) == keyTenant(readerKey) and tokenPrefix(pointKey, readerKey)) and
+    (not(inSlot) or keyLen(pointKey) >= MIN_TOKENS)
 
-  // BPD:51-101 Stage + BCC:478-509 MakeRoom + BSD:97-117 StageRoom/ReadRoom.
+  // BPD:50-102 Stage + BCC:478-510 MakeRoom + BSD:97-117 StageRoom/ReadRoom.
   pure def doStageRead(w: World, readKey: int, pos: int, inSlot: bool, payload: int,
                        incomingShared: bool, spillAccept: bool, raDiskOk: bool): Result = {
     if (not(diskKeepsRope(readKey))) {
@@ -859,7 +861,7 @@ module convCacheDiskStage {
               lastWaitCause: stageWaitCause("none", "nostate"),
               lastReadRoom: "", lastSpuriousRefuse: false }, "nostate", 0)
     } else {
-      // BCC:488-496 MakeRoom check_budget rule.
+      // BCC:489-497 MakeRoom check_budget rule.
       val sharedBytes = if (not(incomingShared))
                           w.entries.select(e => e.shared).foldl(0, (a, e) => a + e.bytes)
                         else 0
@@ -871,7 +873,7 @@ module convCacheDiskStage {
       )
       val unalloc = unallocatedBytes(w.stagedReads)
       val qBytes = queuedBytes(w.writerQueue)
-      // BPD:87 passes HostAvailable() + QueuedBytes() (missing - unalloc when FIX_UNALLOC_READ == false).
+      // BPD:87-90 passes StageMakeRoomAvailable (missing - unalloc when FIX_UNALLOC_READ == false).
       val mrAvail = (if (FIX_UNALLOC_READ) (if (w.avail > unalloc) w.avail - unalloc else 0) else w.avail) + qBytes
       val mr = admitAndSpill(w, payload, payload, mrAvail, max2(hostReserveEff(w), STAGE_KEEP_FREE),
                              incomingShared, false, false, true, checkBudget, -1, Set(), -1,
@@ -909,7 +911,7 @@ module convCacheDiskStage {
     }
   }
 
-  // Reader thread allocates staged snapshot (state_disk_io.h:554-557).
+  // Reader thread allocates staged snapshot (state_disk_io.h:557-561).
   pure def doReaderAlloc(w: World, k: int): Result = {
     val target = w.stagedReads.select(r => r.key == k and not(r.allocated))
     if (target.length() == 0) reply(w, "none", 0)
@@ -945,16 +947,16 @@ module convCacheDiskStage {
     }
   }
 
-  // BSD:301 Consume(ready) + BSD:178 BatchReadQueue::Restored(key).
+  // BSD:308 Consume(ready) + BSD:183 BatchReadQueue::Restored(key).
   pure def doConsumeRead(w: World, k: int): Result = {
     val target = w.stagedReads.select(r => r.key == k and r.ready)
     if (target.length() == 0) reply(w, "none", 0)
     else {
       val r = target.head()
       val nextReads = w.stagedReads.select(x => x.key != k)
-      // Remove first taken tag that prefixes k (BSD:178,200).
+      // Remove first taken tag of the same tenant that prefixes k (BSD:183,205).
       val tagRes = w.takenTags.foldl({ kept: List(), matched: 0 }, (acc, t) =>
-        if (acc.matched == 0 and tokenPrefix(t.key, k)) { ...acc, matched: t.tag }
+        if (acc.matched == 0 and keyTenant(t.key) == keyTenant(k) and tokenPrefix(t.key, k)) { ...acc, matched: t.tag }
         else { ...acc, kept: acc.kept.append(t) }
       )
       reply({ ...w, stagedReads: nextReads, avail: w.avail + r.bytes, takenTags: tagRes.kept },
@@ -962,7 +964,7 @@ module convCacheDiskStage {
     }
   }
 
-  // BSD:462-483 BatchDiskTier::SpillDirect preflight + save() gating.
+  // BSD:469-491 BatchDiskTier::SpillDirect preflight + save() gating.
   pure def doDirectSpill(w: World, k: int, refusedArg: str, need: int, dailyOver: bool, queueFull: bool): Result = {
     val onDiskNow = w.onDisk.contains(k)
     val waitingNow = w.writerQueue.select(q => q.key == k).length() > 0
@@ -1058,7 +1060,7 @@ module convCacheDiskStage {
       }
       reply({ ...w, lastStageState: st, lastStageReason: rsn, lastWaitCause: cause, compat: co }, cause, 0)
     } else if (c.op == "oversized_check") {
-      // BCC:488-496 MakeRoom oversized vs two normal reads + writer queue non-bypass.
+      // BCC:489-497 MakeRoom oversized vs two normal reads + writer queue non-bypass.
       // p=0: budget=4, shared=1 (room=3), staged=0, bytes=4 (oversized > room, tight host RAM evicts session, keeps shared)
       // p=1: budget=4, shared=0 (room=4), protected=2, staged=2, bytes=2 (two normal reads -> MUST refuse "protected")
       // p=2: budget=4, shared=0 (room=4), protected=2, staged=0, queued=6, bytes=2 (writer queue > room -> MUST NOT bypass!)
@@ -1216,7 +1218,9 @@ module convCacheDiskStage {
       val core = Set(cmd("save", 3, 0, -1), cmd("save", 8, 2, -1), cmd("save", 2, 5, -1))
       val extra =
         if (hasKey(w, 2) and w.residentKey < 0) Set(cmd("set_resident", 2, 0, 0), cmd("find", 2, 1, 0))
-        else if (hasKey(w, 4) and w.heldKey < 0) Set(cmd("hold", 4, 0, 0), cmd("disk_keeps", 0, 1, 0))
+        else if (hasKey(w, 4) and w.heldKey < 0)
+          Set(cmd("hold", 4, 0, 0), cmd("disk_keeps", 0, 1, 0))
+            .union(if (hasKey(w, 1)) Set(cmd("hold", 5, 0, 0)) else Set())
         else if (hasKey(w, 1)) Set(cmd("keep_in_slot", 2, 0, 0), cmd("touch", 2, 0, 0))
         else Set()
       core.union(extra)
@@ -1285,7 +1289,8 @@ module convCacheDiskStage {
         s.union(Set(cmd("reader_finish", r.key, 1, 0), cmd("reader_finish", r.key, 0, 0)))
       )
       val raOps = if (w.avail == STAGE_KEEP_FREE and w.writerQueue.length() == 0 and hasKey(w, 1))
-                    Set(cmd("stage_read", 4, 1, 0), cmd("stage_read", 4, 0, 2), cmd("stage_read", 4, 0, 0))
+                    Set(cmd("stage_read", 4, 1, 0), cmd("stage_read", 4, 0, 2), cmd("stage_read", 4, 0, 0),
+                        cmd("stage_read", 5, 0, 0))
                   else Set()
       val wrOps = if (w.writerQueue.length() > 0)
                     Set(cmd("writer_finish", 0, 0, 0), cmd("stage_read", 4, 0, 2))
@@ -1403,9 +1408,9 @@ module convCacheDiskStage {
 
   // 5. Protected entries (Held, PdLeased, Shared downgrade, resident) never improperly evicted.
   val retentionProtected = and {
-    // Held prompt prefix entries stay in cache across saves.
+    // Held prompt prefix entries of the held tenant stay in cache across saves.
     (op == "save" and prior.heldKey >= 0) implies (
-      prior.entries.select(e => tokenPrefix(e.key, prior.heldKey)).foldl(true, (ok, e) =>
+      prior.entries.select(e => keyTenant(e.key) == keyTenant(prior.heldKey) and tokenPrefix(e.key, prior.heldKey)).foldl(true, (ok, e) =>
         ok and hasKey(now, e.key)
       )
     ),
@@ -1483,6 +1488,17 @@ module convCacheDiskStage {
     // Tenant 1 touch/keep_in_slot never modifies tenant 0 entries.
     ((op == "touch" or op == "keep_in_slot") and keyTenant(event.k) == 1) implies (
       now.entries.select(e => keyTenant(e.key) == 0) == prior.entries.select(e => keyTenant(e.key) == 0)
+    ),
+    // CRU-H4: Tenant 1 Hold on shared tokens [1..16] never pins Tenant 0's waiting entry 1.
+    (op == "save" and event.k == 7 and prior.heldKey == 5 and hasKey(prior, 1) and hasKey(prior, 4) and
+     not(hasKey(prior, 5)) and cacheBytes(prior.entries) == prior.budget) implies (
+      status == "saved" and not(hasKey(now, 1))
+    ),
+    // CRU-H4: Tenant 1 Stage on key 5 [1..16] may evict Tenant 0's live head key 1 (never "protected").
+    (op == "stage_read" and event.k == 5 and event.a == 0 and event.b == 0 and
+     prior.avail == STAGE_KEEP_FREE and prior.writerQueue.length() == 0 and
+     unallocatedBytes(prior.stagedReads) == 0 and hasKey(prior, 1)) implies (
+      status == "wait" and not(hasKey(now, 1))
     ),
     // YaRN tenant (key 6) never appears on disk, in writer queue, or in staged reads.
     not(now.onDisk.contains(6)),
@@ -1570,9 +1586,10 @@ module convCacheDiskStage {
   val readQueueFifoFairness = and {
     // Non-head reader (pos > 0) never takes any live resume point (no new tag added).
     (op == "stage_read" and event.a > 0) implies (now.nextTag == prior.nextTag),
-    // Reader never takes its own prefix.
+    // Reader never takes a same-tenant prefix of its own prompt.
     (op == "stage_read" and now.nextTag > prior.nextTag) implies (
-      not(tokenPrefix(now.takenTags.nth(now.takenTags.length() - 1).key, event.k))
+      not(keyTenant(now.takenTags.nth(now.takenTags.length() - 1).key) == keyTenant(event.k) and
+          tokenPrefix(now.takenTags.nth(now.takenTags.length() - 1).key, event.k))
     ),
     // Tags are strictly monotonic positive integers.
     now.takenTags.indices().forall(i =>
@@ -1619,8 +1636,16 @@ module convCacheDiskStage {
   // 17. Finding 1: MemAvailable stays >= kStageKeepFree across concurrent save + unallocated read.
   val memAvailableFloor = (family == "stage" and op != "makeroom_nospill") implies (now.avail >= STAGE_KEEP_FREE)
 
-  // 18. Finding 2: MakeRoom evicts when unallocated reads push effective available below kStageKeepFree.
-  val makeRoomUnallocEvict = not(now.lastSpuriousRefuse)
+  // 18. Finding 2 + H1: MakeRoom accounts for UnallocatedReadBytes once (never skipping eviction
+  //     and never double-subtracting in BatchDiskTier::Spill to drop or refuse a spillable victim).
+  val makeRoomUnallocEvict = and {
+    not(now.lastSpuriousRefuse),
+    (family == "stage" and op == "stage_read" and event.k == 4 and event.a == 0 and event.b == 0 and
+     unallocatedBytes(prior.stagedReads) > 0 and prior.avail == STAGE_KEEP_FREE + unallocatedBytes(prior.stagedReads) and
+     prior.writerQueue.length() == 0 and hasKey(prior, 1)) implies (
+      status == "wait" and not(hasKey(now, 1)) and now.writerQueue.length() == 1
+    ),
+  }
 
   // 19. Finding 3: MakeRoom without spill_ still reports kReadAhead victim to evicted and reinserts on false.
   val readAheadNoDrop = not(now.lastReadAheadLost)
@@ -1657,7 +1682,10 @@ module convCacheDiskStage {
   val witnessStageCapProbe = not(family == "stage" and op == "stage_room_probe" and status == "refuse")
   val witnessDirectSpillQueued = not(family == "handoff" and op == "direct_spill" and status == "queued")
   val witnessDirectSpillWriting = not(family == "handoff" and op == "stage_read" and status == "writing")
-  val witnessFinding1MemFloor = memAvailableFloor
-  val witnessFinding2SpuriousRefuse = makeRoomUnallocEvict
-  val witnessFinding3ReadAheadDrop = readAheadNoDrop
+  val witnessUnallocSaveGuarded = not(family == "stage" and op == "save" and event.k == 4 and unallocatedBytes(prior.stagedReads) > 0 and now.avail >= STAGE_KEEP_FREE)
+  val witnessUnallocReadEvicts = not(family == "stage" and op == "stage_read" and event.k == 4 and unallocatedBytes(prior.stagedReads) > 0 and status == "wait")
+  val witnessReadAheadNoSpillReinsert = not(family == "stage" and op == "makeroom_nospill" and status == "spill" and result.valOut == 2)
+  val witnessCrossTenantHold = not(family == "retention" and op == "save" and event.k == 7 and prior.heldKey == 5 and hasKey(prior, 1) and not(hasKey(now, 1)) and status == "saved")
+  val witnessCrossTenantStageEvict = not(family == "stage" and op == "stage_read" and event.k == 5 and prior.entries.select(e => e.key == 1 and e.proven).length() > 0 and not(hasKey(now, 1)) and status == "wait")
+  val witnessNonHeadRefused = not(family == "stage" and op == "stage_read" and event.k == 4 and event.a == 1 and prior.entries.select(e => e.key == 1 and e.proven).length() > 0 and status == "refused")
 }
