@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 413] = [
+pub const KNOWN: [&str; 416] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "--kv-cold-max-idle-seconds must be finite and nonnegative",
     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)",
@@ -148,8 +148,11 @@ pub const KNOWN: [&str; 413] = [
     "constraint_vocab: no model vocabulary",
     "constraint_vocab: reasoning requires </think> token",
     "constraint_vocab: the library refused the vocabulary",
+    "constraint_vocab: the tokenizer file could not be read",
     "constraint_vocab: the tokenizer file does not open",
+    "constraint_vocab: the tokenizer file exceeds 64 MiB",
     "constraint_vocab: the tokenizer file is not JSON",
+    "constraint_vocab: the tokenizer file is not a regular file",
     "conversation-cache-exact-retry must be 0 or 1",
     "core parts need more than 8 rows",
     "crucible_confidence must be 1",
@@ -477,7 +480,7 @@ mod tests {
 
     #[test]
     fn test_known_messages_are_sorted() {
-        assert_eq!(KNOWN.len(), 413);
+        assert_eq!(KNOWN.len(), 416);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 
