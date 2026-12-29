@@ -19,6 +19,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | [`pro-waves/`](pro-waves/README.md) | `proWaves.qnt` | Pro wave budgets, direct answers, escalation, fallback, cancellation, and slot recycling | Rust `Handler` and `Planner` (`replay_pro_waves`) |
 | [`psi-contraction/`](psi-contraction/README.md) | `psiContraction.qnt` | PSI memory-pressure segment release, 10-second cooldown, reserve-deficit override, and spill protection | C++ headers via `replay.py` (ASan/UBSan) |
 | [`qsa-kv-slab/`](qsa-kv-slab/README.md) | `qsaKvSlab.qnt` | Qwen 4 and Flash Next unified QSA paged KV pool, dynamic GPU segments, and recurrent checkpoints | C++ headers via `replay.py` (ASan/UBSan) |
+| [`response-stream/`](response-stream/README.md) | `responseStream.qnt` | Stop prefixes, thinking limits, loop detection, EOS, choice isolation and shared usage | Rust `Handler` and `CompletionResponse` (`replay_response_stream`) |
 | [`sched-fairness/`](sched-fairness/README.md) | `schedFairness.qnt` | Scheduler choice between decode rounds and prefill chunks under contention | Rust `Batch::schedule` (`the_scheduler_follows_the_fairness_model`) |
 | [`sched-fork-pd/`](sched-fork-pd/README.md) | `schedForkPd.qnt` | Batch scheduler forks, appends, pauses, API cancels, implicit grammars, and PD retries | Rust batch worker (`the_worker_follows_the_fork_pd_model`) |
 | [`slot-checkpoints/`](slot-checkpoints/README.md) | `slotCheckpoints.qnt` | In-slot checkpoints, bank eviction, cross-slot copy, prefill cut planning, and rollback | C++ headers via `replay.py` (ASan/UBSan) |
@@ -39,6 +40,7 @@ cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- 
   the_worker_follows_the_fork_pd_model replay_tool_loop_traces
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test pro_waves_model
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test response_stream_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test slot_lru_model
 ```
 
