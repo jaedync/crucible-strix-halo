@@ -6,20 +6,29 @@ use crucible_chat::tools::qwen4::Qwen4ToolParser;
 use crucible_chat::tools::stream::ToolCallStream;
 use crucible_chat::value::Value;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 struct CountingAlloc;
 
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_alloc(size: usize) {
+    let _ = TRACKING.try_with(|tracking| {
+        if tracking.get() {
+            let _ = THREAD_ALLOC_BYTES.try_with(|bytes| bytes.set(bytes.get().saturating_add(size)));
+        }
+    });
+}
 
 // SAFETY: Every GlobalAlloc method delegates directly to `std::alloc::System` with identical
-// arguments and preconditions, and updates only a lock-free AtomicUsize counter.
+// arguments and preconditions, and updates only const-initialized thread-local Cell counters.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        record_alloc(layout.size());
         // SAFETY: Preconditions match GlobalAlloc::alloc and forward unchanged to System.
         unsafe { System.alloc(layout) }
     }
@@ -30,13 +39,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        record_alloc(layout.size());
         // SAFETY: Preconditions match GlobalAlloc::alloc_zeroed and forward unchanged to System.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        record_alloc(new_size);
         // SAFETY: Preconditions match GlobalAlloc::realloc and forward unchanged to System.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -45,11 +54,21 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+struct TrackGuard;
+
+impl Drop for TrackGuard {
+    fn drop(&mut self) {
+        let _ = TRACKING.try_with(|tracking| tracking.set(false));
+    }
+}
+
 fn measure_alloc<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    THREAD_ALLOC_BYTES.with(|bytes| bytes.set(0));
+    TRACKING.with(|tracking| tracking.set(true));
+    let _guard = TrackGuard;
     let out = f();
-    let bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+    TRACKING.with(|tracking| tracking.set(false));
+    let bytes = THREAD_ALLOC_BYTES.with(Cell::get);
     (out, bytes)
 }
 
