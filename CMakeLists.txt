@@ -312,6 +312,12 @@ target_link_libraries(deepseekv41_dspark_test PRIVATE crucible_host crucible_con
 target_compile_options(deepseekv41_dspark_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME deepseekv41_dspark_test COMMAND deepseekv41_dspark_test)
 
+add_executable(deepseekv41_draft_overlay_test tests/deepseekv41/test_deepseekv41_draft_overlay.cc)
+target_include_directories(deepseekv41_draft_overlay_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(deepseekv41_draft_overlay_test PRIVATE crucible_host crucible_constraint Threads::Threads)
+target_compile_options(deepseekv41_draft_overlay_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME deepseekv41_draft_overlay_test COMMAND deepseekv41_draft_overlay_test)
+
 add_executable(deepseekv41_batched_test tests/deepseekv41/test_deepseekv41_batched.cc)
 target_include_directories(deepseekv41_batched_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(deepseekv41_batched_test PRIVATE crucible_host crucible_constraint Threads::Threads)

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -173,9 +174,9 @@ struct DeepseekV41HostWeights {
 
 namespace pack_detail {
 
-inline bool HasTensor(const Dsv41TensorReader& ck, const std::string& name) { return ck.Has(name); }
+inline bool HasTensor(const auto& ck, const std::string& name) { return ck.Has(name); }
 
-inline std::vector<float> LoadTensorF32(Dsv41TensorReader& ck, const std::string& name,
+inline std::vector<float> LoadTensorF32(auto& ck, const std::string& name,
                                         const std::vector<int64_t>& expected_shape) {
   if (!ck.Has(name)) {
     throw std::runtime_error("deepseek_v41 pack: missing tensor " + name);
@@ -211,7 +212,7 @@ inline std::vector<float> LoadTensorF32(Dsv41TensorReader& ck, const std::string
   return out;
 }
 
-inline std::vector<float> LoadDenseLinear(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
+inline std::vector<float> LoadDenseLinear(auto& ck, const std::string& prefix, int in_dim, int out_dim) {
   if (!Dsv41BlockFp8(ck, prefix, in_dim, out_dim))
     return LoadTensorF32(ck, prefix + ".weight", {out_dim, in_dim});
   const size_t elems = static_cast<size_t>(in_dim) * out_dim;
@@ -233,7 +234,7 @@ inline std::vector<float> LoadDenseLinear(Dsv41TensorReader& ck, const std::stri
   return dense;
 }
 
-inline std::vector<uint16_t> LoadScaleF16(Dsv41TensorReader& ck, const std::string& name, int expected_len) {
+inline std::vector<uint16_t> LoadScaleF16(auto& ck, const std::string& name, int expected_len) {
   if (!ck.Has(name)) {
     throw std::runtime_error("deepseek_v41 pack: missing EXL3 scale tensor " + name);
   }
@@ -246,13 +247,15 @@ inline std::vector<uint16_t> LoadScaleF16(Dsv41TensorReader& ck, const std::stri
   return out;
 }
 
-inline std::string PickName(const Dsv41TensorReader& ck, const std::string& a, const std::string& b) {
+inline std::string PickName(const auto& ck, const std::string& a, const std::string& b) {
   if (ck.Has(a)) return a;
   if (ck.Has(b)) return b;
   return a;
 }
 
-inline HostLinear LoadLinear(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
+template <class Reader>
+  requires (!std::is_same_v<std::remove_cvref_t<Reader>, st::Checkpoint>)
+inline HostLinear LoadLinear(Reader& ck, const std::string& prefix, int in_dim, int out_dim) {
   HostLinear lin;
   lin.in_dim = in_dim;
   lin.out_dim = out_dim;
@@ -297,13 +300,13 @@ inline HostLinear LoadLinear(st::Checkpoint& index, const std::string& prefix, i
   return LoadLinear(ck, prefix, in_dim, out_dim);
 }
 
-inline HostLinear LoadLinearAlt(Dsv41TensorReader& ck, const std::string& p1, const std::string& p2, int in_dim,
+inline HostLinear LoadLinearAlt(auto& ck, const std::string& p1, const std::string& p2, int in_dim,
                                 int out_dim) {
   if (ck.Has(p1 + ".trellis") || ck.Has(p1 + ".weight")) return LoadLinear(ck, p1, in_dim, out_dim);
   return LoadLinear(ck, p2, in_dim, out_dim);
 }
 
-inline HostExpert LoadExpert(Dsv41TensorReader& ck, const std::string& prefix, int dim, int inter_dim) {
+inline HostExpert LoadExpert(auto& ck, const std::string& prefix, int dim, int inter_dim) {
   HostExpert ex;
   ex.w1 = LoadLinear(ck, prefix + ".w1", dim, inter_dim);
   ex.w2 = LoadLinear(ck, prefix + ".w2", inter_dim, dim);

@@ -163,7 +163,7 @@ class Dsv41TensorReader {
   std::vector<uint8_t> scratch_;
 };
 
-inline bool Dsv41BlockFp8(Dsv41TensorReader& ck, const std::string& prefix, int in_dim, int out_dim) {
+inline bool Dsv41BlockFp8(auto& ck, const std::string& prefix, int in_dim, int out_dim) {
   const auto& weight = ck.Info(prefix + ".weight");
   if (weight.dtype != "F8_E4M3") {
     if (ck.Has(prefix + ".scale")) throw std::runtime_error("deepseek_v41: unexpected scale on " + prefix);

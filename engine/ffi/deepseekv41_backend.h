@@ -24,6 +24,7 @@
 #include "../model/deepseekv41/arena_plan.h"
 #include "../model/deepseekv41/config.h"
 #include "../model/deepseekv41/cpu_ref.h"
+#include "../model/deepseekv41/draft_overlay.h"
 #include "../model/deepseekv41/dspark.h"
 #include "../model/deepseekv41/geometry.h"
 #include "../model/deepseekv41/prefix_snapshot.h"
@@ -353,7 +354,8 @@ inline uint64_t HashDsv41EngramTokenMap(std::span<const int> token_map) {
 // tokenizer. The Engram rows, and so every KV row above them, depend on the token map that the server builds from
 // tokenizer.json. The map itself is not known yet when the session opens the folder, so the key holds the file's hash.
 // The map also enters the policy tenant of each page (Dsv41PolicyTenant).
-inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers, bool dspark) {
+inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers, bool dspark,
+                                      std::string_view draft_overlay_sha256 = {}) {
   const std::string tokenizer = Dsv41FindTokenizerJson(checkpoint);
   std::string sha = "none";
   if (!tokenizer.empty()) {
@@ -364,8 +366,10 @@ inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers,
     if (!text->empty()) hash.Update(reinterpret_cast<const uint8_t*>(text->data()), text->size());
     sha = hash.HexDigest();
   }
-  return "deepseekv41-kv-v3|ckpt=" + checkpoint + "|layers=" + std::to_string(layers) + "|mtp=" + (dspark ? "1" : "0") +
-         "|tokenizer_sha256=" + sha;
+  std::string key = "deepseekv41-kv-v3|ckpt=" + checkpoint + "|layers=" + std::to_string(layers) + "|mtp=" +
+                    (dspark ? "1" : "0") + "|tokenizer_sha256=" + sha;
+  if (dspark && !draft_overlay_sha256.empty()) key += "|draft_overlay_sha256=" + std::string(draft_overlay_sha256);
+  return key;
 }
 
 // Refuses a request on a checkpoint with Engram layers before the server installs the token map: the forward would
@@ -377,22 +381,25 @@ inline void CheckDsv41EngramReady(const crucible::deepseekv41::EngramHashState& 
 }
 
 inline crucible::StateTenant Dsv41PolicyTenant(const crucible::StateTenant& tenant,
-                                               const crucible::sampling::Phases& phases, uint64_t engram_map_gen) {
-  const crucible::StateTenant base = crucible::PhaseTenant(tenant, phases);
-  if (engram_map_gen == 0) return base;
-  const std::string tag = "dsv41-engram-map-v1:" + std::to_string(engram_map_gen);
-  crucible::Sha256 sha;
-  sha.Update(reinterpret_cast<const uint8_t*>(tag.data()), tag.size());
-  sha.Update(base.data(), base.size());
-  return sha.Digest();
+                                               const crucible::sampling::Phases& phases, uint64_t engram_map_gen,
+                                               std::string_view draft_overlay_sha256 = {}) {
+  crucible::StateTenant out = crucible::PhaseTenant(tenant, phases);
+  const auto fold = [&](std::string_view tag) {
+    crucible::Sha256 sha;
+    sha.Update(reinterpret_cast<const uint8_t*>(tag.data()), tag.size());
+    sha.Update(out.data(), out.size());
+    out = sha.Digest();
+  };
+  if (engram_map_gen != 0) fold("dsv41-engram-map-v1:" + std::to_string(engram_map_gen));
+  if (!draft_overlay_sha256.empty()) fold("dsv41-draft-overlay-v1:" + std::string(draft_overlay_sha256));
+  return out;
 }
 
 inline crucible::ConversationPolicy Dsv41ConversationPolicy(const OpenRequest& req, bool exact_mode,
-                                                            uint64_t engram_map_gen) {
-  crucible::ConversationPolicy p;
-  p.prefill_rows = 1;
-  p.dense = exact_mode;
-  p.tenant = Dsv41PolicyTenant(req.tenant, req.phases, engram_map_gen);
+                                                            uint64_t engram_map_gen,
+                                                            std::string_view draft_overlay_sha256 = {}) {
+  crucible::ConversationPolicy p{}; p.prefill_rows = 1; p.dense = exact_mode;
+  p.tenant = Dsv41PolicyTenant(req.tenant, req.phases, engram_map_gen, draft_overlay_sha256);
   return p;
 }
 
@@ -911,7 +918,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     if (model_ && !slots_.empty()) CheckDsv41EngramReady(slots_.front().cpu_state.engram_hash);
     const bool exact_mode = crucible::NumericsExact();
     const bool needs_mtp = (dspark_ != nullptr && request.spec > 0);
-    const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_);
+    const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_, dspark_ ? dspark_->Weights().draft_overlay_sha256 : std::string_view{});
     const bool reuse = (model_ != nullptr && cache_ && cache_->Budget() > 0 && request.cache_control == "auto" &&
                         request.ids.size() > 1);
     std::vector<int> req_cache_key = crucible::deepseekv41::BuildDsv41CacheKey(request.ids, images, cfg_.vision);
@@ -1823,15 +1830,12 @@ class DeepseekV41HostEngine final : public EngineBackend {
   explicit DeepseekV41HostEngine(const LoadConfig& config, bool enable_vision = false)
       : cfg_(LoadValidatedConfig(config.checkpoint)) {
     const int req_ctx = config.context > 0 ? config.context : std::min(262144, cfg_.geom.max_position_embeddings);
-    if (req_ctx <= 0 || req_ctx > cfg_.geom.max_position_embeddings) {
+    if (req_ctx <= 0 || req_ctx > cfg_.geom.max_position_embeddings)
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 engine: context exceeds max_position_embeddings");
-    }
-    if (enable_vision && (!cfg_.has_vision || !cfg_.vision.IsValid())) {
+    if (enable_vision && (!cfg_.has_vision || !cfg_.vision.IsValid()))
       throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 engine: --vision 1 requested but checkpoint has no vision_config");
-    }
-    if (config.dsv41_expert_cache_mib != 0) {
+    if (config.dsv41_expert_cache_mib != 0)
       throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 expert streaming needs the GPU engine");
-    }
     info_.vocab = cfg_.geom.vocab_size;
     info_.context = req_ctx;
     info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows
@@ -1841,7 +1845,15 @@ class DeepseekV41HostEngine final : public EngineBackend {
     info_.hidden = cfg_.geom.hidden_size;
     info_.fake = false;
 
-    // Load weights into host reference model when small synthetic sharded weights exist alongside config.json.
+    // Validate optional DSpark draft overlay fail-closed on every host engine load (even config-only dirs).
+    crucible::deepseekv41::Dsv41DraftOverlay overlay;
+    if (!config.draft_overlay.empty() || !config.draft_overlay_sha256.empty()) {
+      try {
+        overlay = crucible::deepseekv41::Dsv41DraftOverlay(cfg_, config.mtp_window != 0,
+                                                           config.draft_overlay, config.draft_overlay_sha256);
+      } catch (const std::invalid_argument& e) { throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what()); }
+      catch (const std::exception& e) { throw Failure(CRUCIBLE_E_CONFIG, e.what()); }
+    }
     const std::filesystem::path root(config.checkpoint);
     const bool has_weights = std::filesystem::exists(root / "model.safetensors.index.json");
     if (has_weights && cfg_.geom.num_hidden_layers <= kDsv41MaxHostSimLayers &&
@@ -1850,17 +1862,14 @@ class DeepseekV41HostEngine final : public EngineBackend {
         auto weights = crucible::deepseekv41::LoadDeepseekV41HostCheckpoint(config.checkpoint, enable_vision);
         model_ = std::make_shared<crucible::deepseekv41::DeepseekV41CpuModel>(std::move(weights), req_ctx);
         if (config.mtp_window != 0 && cfg_.geom.num_nextn_predict_layers > 0) {
-          auto dspark_w = crucible::deepseekv41::LoadHostDsparkWeightsFromDir(config.checkpoint, cfg_);
+          auto dspark_w = overlay.Loaded()
+                              ? crucible::deepseekv41::LoadHostDsparkWeightsFromOverlay(overlay, cfg_)
+                              : crucible::deepseekv41::LoadHostDsparkWeightsFromDir(config.checkpoint, cfg_);
           if (dspark_w.loaded) {
-            dspark_ = std::make_shared<crucible::deepseekv41::DeepseekV41DsparkCpuModel>(
-                *model_, std::move(dspark_w));
+            dspark_ = std::make_shared<crucible::deepseekv41::DeepseekV41DsparkCpuModel>(*model_, std::move(dspark_w));
           }
         }
-      } catch (const Failure&) {
-        throw;
-      } catch (const std::exception& e) {
-        throw Failure(CRUCIBLE_E_CONFIG, e.what());
-      }
+      } catch (const Failure&) { throw; } catch (const std::exception& e) { throw Failure(CRUCIBLE_E_CONFIG, e.what()); }
     }
     constraints_ = MakeDsv41ConstraintBundle(config.checkpoint, cfg_);
   }
@@ -1997,12 +2006,15 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
       lc.dsv41_expert_trace = true;
     } else if (args.Is("--dsv41-expert-fingerprint")) {
       auto& digest = lc.dsv41_expert_fingerprint = std::string(args.Value());
-      if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos) {
+      if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos)
         args.Refuse("--dsv41-expert-fingerprint must be 64 lowercase hex characters");
-      }
-    } else {
-      return false;
-    }
+    } else if (args.Is("--draft-overlay")) {
+      lc.draft_overlay = std::string(args.Value());
+      if (lc.draft_overlay.empty()) args.Refuse("empty --draft-overlay path");
+    } else if (args.Is("--draft-overlay-sha256")) {
+      try { lc.draft_overlay_sha256 = crucible::deepseekv41::NormalizeDsv41OverlaySha256(args.Value()); }
+      catch (const std::exception& e) { args.Refuse(e.what()); }
+    } else { return false; }
     return true;
   }
 
@@ -2010,19 +2022,19 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
     const auto& [lc, sc] = std::tie(start.load, start.session);
     const auto refuse = [](const char* text) { RefuseServeStart(kCaps.family, text); };
     if (lc.dsv41_expert_cache_mib == 0 &&
-        (!lc.dsv41_expert_store.empty() || lc.dsv41_expert_trace || !lc.dsv41_expert_fingerprint.empty())) {
+        (!lc.dsv41_expert_store.empty() || lc.dsv41_expert_trace || !lc.dsv41_expert_fingerprint.empty()))
       refuse("--dsv41-expert-store/--dsv41-expert-trace/--dsv41-expert-fingerprint need --dsv41-expert-cache > 0");
-    }
+    if (!lc.draft_overlay_sha256.empty() && lc.draft_overlay.empty())
+      refuse("--draft-overlay-sha256 requires --draft-overlay");
+    if (!lc.draft_overlay.empty() && lc.mtp_window == 0)
+      refuse("--draft-overlay cannot be combined with --mtp-window 0 or --no-mtp");
     CheckPagedServeStart(kCaps.family, sc);
-    if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0) {
+    if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0)
       refuse("cannot specify both --kv-pool-pages and --kv-pages-per-segment");
-    }
-    if (sc.kv_pool_pages > 0 && (sc.kv_min_segments > 0 || sc.kv_max_segments > 0)) {
+    if (sc.kv_pool_pages > 0 && (sc.kv_min_segments > 0 || sc.kv_max_segments > 0))
       refuse("--kv-min-segments/--kv-max-segments cannot be combined with --kv-pool-pages");
-    }
-    if (sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments) {
+    if (sc.kv_max_segments > 0 && sc.kv_min_segments > sc.kv_max_segments)
       refuse("--kv-min-segments cannot exceed --kv-max-segments");
-    }
   }
 
   static PluginServeStart ParseFlags(const ServeConfig& config, int max_context) {
@@ -2041,21 +2053,15 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
       if (ParseCommonServeFlag(args, limits, start) || ParsePagedServeFlag(args, start) ||
           ParsePoolFlag(args, start.session) || ParseExpertFlag(args, lc)) {
         if (args.Is("--state-dir") && start.session.state_dir.empty()) args.Refuse("--state-dir cannot be empty");
-      } else if (args.Is("--fit")) {
-        (void)args.Value();
-      } else if (args.Is("--no-mtp")) {
-        no_mtp = true;
-      } else if (!args.Is("--batch")) {
-        args.Refuse("unsupported flag " + args.Flag());
-      }
+      } else if (args.Is("--fit")) { (void)args.Value(); }
+      else if (args.Is("--no-mtp")) { no_mtp = true; }
+      else if (!args.Is("--batch")) { args.Refuse("unsupported flag " + args.Flag()); }
     }
+    if (no_mtp) lc.mtp_window = 0;
     CheckPoolFlags(start);
     CheckShortStreams(kCaps.family, start, "< --streams");
     CheckShortContext(kCaps.family, start, lc.context, "in 1..ctx-1");
-    if (lc.prefill_rows <= 0) {
-      lc.prefill_rows = std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, lc.context);
-    }
-    if (no_mtp) lc.mtp_window = 0;
+    if (lc.prefill_rows <= 0) lc.prefill_rows = std::min(crucible::deepseekv41::kDsv41DefaultPrefillRows, lc.context);
     start.session.slots = start.streams;
     return start;
   }

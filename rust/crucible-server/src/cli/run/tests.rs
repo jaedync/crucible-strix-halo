@@ -2852,3 +2852,101 @@ fn container_open_bind_without_key_keeps_loopback_host_allowlist() {
     assert_eq!(keyed.service_allowed_hosts, Some(None));
     assert!(keyed.stderr.contains("Host check: off (any Host)"), "{}", keyed.stderr);
 }
+
+#[test]
+fn dsv41_draft_overlay_forwards_options_and_enforces_preflight() {
+    let s = Scratch::new("spy-dsv41-overlay");
+    std::fs::write(
+        s.0.join("config.json"),
+        r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128,"num_nextn_predict_layers":3}}"#,
+    )
+    .unwrap();
+    std::fs::write(s.0.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+    let overlay = s.0.join("dspark_overlay.safetensors");
+    std::fs::write(&overlay, b"placeholder").unwrap();
+    let ckpt = s.0.to_string_lossy().into_owned();
+    let sha_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    let sha_lower = sha_upper.to_ascii_lowercase();
+
+    let mut spy = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--draft-overlay".into(),
+        "~/dspark_overlay.safetensors".into(),
+        "--draft-overlay-sha256".into(),
+        sha_upper.into(),
+        "--no-update-check".into(),
+    ])
+    .with_home(ckpt.clone());
+    assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+    let expected_path = overlay.to_string_lossy().into_owned();
+    assert!(
+        spy.engine_options.windows(2).any(|w| w[0] == "--draft-overlay" && w[1] == expected_path),
+        "{:?}",
+        spy.engine_options
+    );
+    assert!(
+        spy.engine_options.windows(2).any(|w| w[0] == "--draft-overlay-sha256" && w[1] == sha_lower),
+        "{:?}",
+        spy.engine_options
+    );
+
+    // Exact mode permits --draft-overlay for DeepSeek-V4.1 and forwards both overlay flags.
+    let mut spy_exact = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt.clone(),
+        "--draft-overlay".into(),
+        expected_path.clone(),
+        "--draft-overlay-sha256".into(),
+        sha_upper.into(),
+        "--no-update-check".into(),
+    ])
+    .with_env("CRUCIBLE_EXACT", "1");
+    assert_eq!(main(&mut spy_exact), Flow::Return(0), "{}", spy_exact.stderr);
+    assert!(
+        spy_exact.engine_options.windows(2).any(|w| w[0] == "--draft-overlay" && w[1] == expected_path),
+        "{:?}",
+        spy_exact.engine_options
+    );
+    assert!(
+        spy_exact.engine_options.windows(2).any(|w| w[0] == "--draft-overlay-sha256" && w[1] == sha_lower),
+        "{:?}",
+        spy_exact.engine_options
+    );
+
+    // NemoChonk keeps exact-mode refusal for --draft-overlay.
+    let nemo = Scratch::new("spy-nemo-overlay-exact");
+    std::fs::write(
+        nemo.0.join("params.json"),
+        r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},"moe":{"num_experts":512},"converted":{"PackMxfp4RoutedExperts":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nemo.0.join("tekken.json"),
+        r#"{"config":{"default_vocab_size":262144},"vocab":[],"special_tokens":[]}"#,
+    )
+    .unwrap();
+    let mut spy_nemo_exact = SpyStartup::new(vec![
+        "crucible".into(),
+        nemo.0.to_string_lossy().into_owned(),
+        "--draft-overlay".into(),
+        expected_path.clone(),
+        "--no-update-check".into(),
+    ])
+    .with_env("CRUCIBLE_EXACT", "1");
+    assert_eq!(main(&mut spy_nemo_exact), Flow::Exit(2));
+    assert!(spy_nemo_exact.stderr.contains("exact"), "{}", spy_nemo_exact.stderr);
+
+    // --mtp-window 0 disables --draft-overlay.
+    let mut spy_mtp0 = SpyStartup::new(vec![
+        "crucible".into(),
+        ckpt,
+        "--mtp-window".into(),
+        "0".into(),
+        "--draft-overlay".into(),
+        expected_path,
+        "--no-update-check".into(),
+    ]);
+    assert_eq!(main(&mut spy_mtp0), Flow::Exit(2));
+    assert!(spy_mtp0.stderr.contains("--mtp-window 0"), "{}", spy_mtp0.stderr);
+}

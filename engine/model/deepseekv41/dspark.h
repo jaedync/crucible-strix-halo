@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cpu_ref.h"
+#include "draft_overlay.h"
 #include "pack_reader.h"
 
 namespace crucible::deepseekv41 {
@@ -56,10 +57,11 @@ struct HostDsparkWeights {
   HostLinear markov_w2;          // [dspark_markov_rank -> vocab_size]
   HostLinear confidence_proj;    // [hidden_size + dspark_markov_rank -> 1]
   bool has_confidence = false;
+  std::string draft_overlay_sha256;
 };
 
-inline HostDsparkWeights TryLoadHostDsparkWeights(st::Checkpoint& index, const DeepseekV41Config& cfg) {
-  Dsv41TensorReader ck(index);
+template <class Reader>
+inline HostDsparkWeights TryLoadHostDsparkWeightsFromReader(Reader& ck, const DeepseekV41Config& cfg) {
   HostDsparkWeights out;
   const DeepseekV41Geometry& g = cfg.geom;
   if (g.num_nextn_predict_layers <= 0) return out;
@@ -150,7 +152,26 @@ inline HostDsparkWeights TryLoadHostDsparkWeights(st::Checkpoint& index, const D
   return out;
 }
 
-inline HostDsparkWeights LoadHostDsparkWeightsFromDir(const std::string& dir, const DeepseekV41Config& cfg) {
+inline HostDsparkWeights TryLoadHostDsparkWeights(st::Checkpoint& index, const DeepseekV41Config& cfg) {
+  Dsv41TensorReader ck(index);
+  return TryLoadHostDsparkWeightsFromReader(ck, cfg);
+}
+
+inline HostDsparkWeights LoadHostDsparkWeightsFromOverlay(Dsv41DraftOverlay& overlay, const DeepseekV41Config& cfg) {
+  if (!overlay.Loaded()) return {};
+  HostDsparkWeights out = TryLoadHostDsparkWeightsFromReader(overlay, cfg);
+  overlay.VerifyUnmodified();
+  out.draft_overlay_sha256 = overlay.Sha256Hex();
+  return out;
+}
+
+inline HostDsparkWeights LoadHostDsparkWeightsFromDir(const std::string& dir, const DeepseekV41Config& cfg,
+                                                      const std::string& draft_overlay = {},
+                                                      const std::string& draft_overlay_sha256 = {}) {
+  if (!draft_overlay.empty() || !draft_overlay_sha256.empty()) {
+    Dsv41DraftOverlay overlay(cfg, /*mtp_enabled=*/true, draft_overlay, draft_overlay_sha256);
+    return LoadHostDsparkWeightsFromOverlay(overlay, cfg);
+  }
   st::Checkpoint ck(dir);
   return TryLoadHostDsparkWeights(ck, cfg);
 }

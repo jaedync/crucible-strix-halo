@@ -72,6 +72,7 @@ fn check_non_nano_uma_fit<S: Startup>(
         }
     }
     let ple_host_active = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1");
+    let draft_overlay_path = args.str("draft_overlay").map(|p| m.fs(&p));
     let check = uma_fit::ServeVisionCheck {
         checkpoint: &ckpt_path,
         host: &host,
@@ -88,6 +89,7 @@ fn check_non_nano_uma_fit<S: Startup>(
         reserve_override_mib: mem.uma_reserve_override,
         kv_min_segments,
         expert_stream,
+        draft_overlay: draft_overlay_path.as_deref(),
     };
     if *vision_on {
         let vision_required = vision_mode == options::VisionMode::On || options::vision_required_by_flags(args);

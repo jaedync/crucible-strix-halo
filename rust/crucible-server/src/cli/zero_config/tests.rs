@@ -1358,3 +1358,70 @@ fn glm_tight_memory_steps_down_streams_without_kv_delta() {
     assert!(s256 < 8, "expected streams stepped down below 8, got {:?} (argv={:?})", s256, prep_256.argv);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn deepseek_v41_prepare_serve_validates_draft_overlay_preflight() {
+    let dir = std::env::temp_dir().join(format!("crucible-zc-dsv41-overlay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text","max_position_embeddings":1048576,"num_nextn_predict_layers":3}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":21474836480},"weight_map":{}}"#)
+        .unwrap();
+    let overlay = dir.join("dspark_overlay.safetensors");
+    std::fs::write(&overlay, b"placeholder").unwrap();
+    let host = HostMemory {
+        mem_total_kb: Some(125 << 20),
+        mem_available_kb: Some(120 << 20),
+        hard_cap_kb: None,
+        kfd_gfx: vec![],
+        class: MemoryClass::Full128G,
+    };
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let ok_argv = [
+        "crucible", "--offline", "--no-auto-mtp", dir.to_str().unwrap(),
+        "--draft-overlay", overlay.to_str().unwrap(),
+        "--draft-overlay-sha256", sha,
+    ]
+    .map(String::from);
+    let prep = prepare_serve_with(&ok_argv, None, &host, &Default::default(), &Default::default())
+        .expect("valid DeepSeek-V4.1 overlay must pass zero_config preflight");
+    assert!(prep.argv.iter().any(|a| a == "--draft-overlay"), "{:?}", prep.argv);
+
+    let mtp0_argv = [
+        "crucible", "--offline", "--no-auto-mtp", dir.to_str().unwrap(),
+        "--mtp-window", "0", "--draft-overlay", overlay.to_str().unwrap(),
+    ]
+    .map(String::from);
+    let mtp0_err = prepare_serve_with(&mtp0_argv, None, &host, &Default::default(), &Default::default())
+        .expect_err("--mtp-window 0 with --draft-overlay must fail in zero_config");
+    assert!(mtp0_err.contains("--mtp-window 0"), "{mtp0_err}");
+
+    // Exact mode allows DeepSeek-V4.1 overlay preflight while keeping NemoChonk exact refusal.
+    let dsv41_exact = crate::cli::run::validate_draft_overlay_preflight(
+        crate::cli::family::FamilyId::DeepseekV41,
+        &dir,
+        Some(&overlay),
+        true,
+        Some(sha),
+        Some(4096),
+        true,
+    );
+    assert!(dsv41_exact.is_ok(), "{dsv41_exact:?}");
+    let nemo_exact = crate::cli::run::validate_draft_overlay_preflight(
+        crate::cli::family::FamilyId::NemoChonk,
+        &dir,
+        Some(&overlay),
+        true,
+        Some(sha),
+        Some(4096),
+        true,
+    )
+    .expect_err("NemoChonk must keep exact-mode refusal");
+    assert!(nemo_exact.contains("exact"), "{nemo_exact}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

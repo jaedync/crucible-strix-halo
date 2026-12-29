@@ -139,7 +139,7 @@ struct Dsv41StreamStats {
 
 // The reader took the identity when it read the header. A plain checkpoint keeps none, so take the current file.
 inline Dsv41ShardIdentity PlannedDsv41Shard(const auto& ck, const std::string& file) {
-  if constexpr (std::is_same_v<std::remove_cvref_t<decltype(ck)>, Dsv41TensorReader>) return ck.ShardIdentity(file);
+  if constexpr (requires { ck.ShardIdentity(file); }) return ck.ShardIdentity(file);
   else return StatDsv41Shard(ck.PathOf(file));
 }
 
@@ -441,7 +441,7 @@ struct DefaultStageProvider {
   }
 };
 
-inline std::string PickExistingName(const Dsv41TensorReader& ck, const std::string& a, const std::string& b) {
+inline std::string PickExistingName(const auto& ck, const std::string& a, const std::string& b) {
   if (ck.Has(a)) return a;
   if (ck.Has(b)) return b;
   return a;

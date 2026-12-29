@@ -290,7 +290,7 @@ pub(super) fn overlay_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("PATH".into()),
-            help: Some("Optional NemoChonk BF16 MTP draft overlay safetensors file (17 BF16 draft-layer tensors, plus optional FP32 router_biases). Disabled in exact mode.".into()),
+            help: Some("Optional draft overlay safetensors file for NemoChonk (17 BF16 draft-layer tensors, plus optional FP32 router_biases; disabled in exact mode) or DeepSeek-V4.1 (DSpark EXL3/dense overlay; allowed in exact mode). Disabled with --mtp-window 0.".into()),
             required: false,
         },
         Action {

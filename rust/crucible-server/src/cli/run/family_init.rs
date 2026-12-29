@@ -1,7 +1,7 @@
 //! Family detection, checkpoint config inspection, and family-gated CLI flag validation for `cli::run`.
 use super::{Early, Family, Main};
 use crate::cli::argparse::Arg;
-use crate::cli::family::{detect_family, format_family_list, FamilyId, StartupSetup};
+use crate::cli::family::{detect_family, format_family_list, FamilyId, StartupSetup, UmaSizing};
 use crate::cli::formats;
 use crate::cli::options::{normalize_path, Args};
 use crate::cli::startup::{Flow, Startup};
@@ -76,39 +76,104 @@ fn check_trunk<S: Startup>(m: &mut Main<S>, raw: &str, is_nemo: bool) -> Result<
     Ok(normalize_path(&dir.to_string_lossy()))
 }
 
+/// Validate `--draft-overlay` and `--draft-overlay-sha256` against family support, exact mode,
+/// MTP window, DSpark config, symlink refusal, and digest format.
+pub(in crate::cli) fn validate_draft_overlay_preflight(
+    family: FamilyId,
+    ckpt: &Path,
+    overlay_path: Option<&Path>,
+    overlay_raw_valid: bool,
+    sha_raw: Option<&str>,
+    mtp_window: Option<i64>,
+    exact: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    let caps = family.caps();
+    let is_dsv41 = family.uma_policy().sizing == UmaSizing::DeepseekV41;
+    let overlay = if let Some(path) = overlay_path {
+        if !caps.supports_draft_overlay {
+            let supported = format_family_list(|c| c.supports_draft_overlay);
+            return Err(format!("--draft-overlay is only supported for {supported} checkpoints"));
+        }
+        if exact && !is_dsv41 {
+            return Err("--draft-overlay is disabled in exact mode (CRUCIBLE_EXACT=1)".into());
+        }
+        if is_dsv41 {
+            let cfg = formats::deepseekv41_config(ckpt)?;
+            if cfg.num_nextn_predict_layers <= 0 {
+                return Err(
+                    "--draft-overlay requires a DeepSeek-V4.1 checkpoint with num_nextn_predict_layers > 0".into(),
+                );
+            }
+        }
+        if mtp_window == Some(0) {
+            return Err("--draft-overlay cannot be combined with --mtp-window 0".into());
+        }
+        if !overlay_raw_valid {
+            return Err("--draft-overlay must be a valid file path".into());
+        }
+        if is_dsv41 && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!("--draft-overlay must be a regular file, not a symbolic link: {}", path.display()));
+        }
+        if !path.is_file() {
+            return Err(format!("--draft-overlay must be an existing file: {}", path.display()));
+        }
+        Some(normalize_path(&path.to_string_lossy()))
+    } else {
+        None
+    };
+    let sha = if let Some(raw) = sha_raw {
+        if !caps.supports_draft_overlay {
+            let supported = format_family_list(|c| c.supports_draft_overlay);
+            return Err(format!("--draft-overlay-sha256 is only supported for {supported} checkpoints"));
+        }
+        if overlay.is_none() {
+            return Err("--draft-overlay-sha256 requires --draft-overlay PATH".into());
+        }
+        if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("--draft-overlay-sha256 must be 64 hexadecimal characters".into());
+        }
+        Some(raw.to_ascii_lowercase())
+    } else {
+        None
+    };
+    Ok((overlay, sha))
+}
+
 fn validate_nemo_overlay_and_trunk<S: Startup>(
     m: &mut Main<S>,
     args: &mut Args,
-    is_nemo: bool,
+    family_id: FamilyId,
+    ckpt: &Path,
 ) -> Result<(), Early> {
-    if let Some(overlay_raw) = args.str("draft_overlay") {
-        if !is_nemo {
-            return Err(m.error("--draft-overlay is only supported for NemoChonk checkpoints"));
+    let caps = family_id.caps();
+    let (overlay_fs, overlay_valid) = match args.str("draft_overlay") {
+        Some(overlay_raw) if caps.supports_draft_overlay => {
+            let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
+            let valid = !overlay.is_empty() && overlay.len() <= 4096 && !overlay.chars().any(char::is_control);
+            (Some(m.fs(&overlay)), valid)
         }
-        let overlay = m.expanduser(&overlay_raw).map_err(Flow::Raise)?;
-        if overlay.is_empty() || overlay.len() > 4096 || overlay.chars().any(char::is_control) {
-            return Err(m.error("--draft-overlay must be a valid file path"));
-        }
-        let overlay_fs = m.fs(&overlay);
-        if !overlay_fs.is_file() {
-            return Err(m.error(&format!("--draft-overlay must be an existing file: {}", overlay_fs.display())));
-        }
-        args.set("draft_overlay", Arg::Str(normalize_path(&overlay_fs.to_string_lossy())));
+        Some(overlay_raw) => (Some(PathBuf::from(overlay_raw)), true),
+        None => (None, true),
+    };
+    let exact = m.s.env("CRUCIBLE_EXACT").as_deref().map(str::trim) == Some("1");
+    let (overlay_norm, sha_norm) = validate_draft_overlay_preflight(
+        family_id,
+        ckpt,
+        overlay_fs.as_deref(),
+        overlay_valid,
+        args.str("draft_overlay_sha256").as_deref(),
+        args.int("mtp_window"),
+        exact,
+    )
+    .map_err(|msg| m.error(&msg))?;
+    if let Some(norm) = overlay_norm {
+        args.set("draft_overlay", Arg::Str(norm));
     }
-    if let Some(sha_raw) = args.str("draft_overlay_sha256") {
-        if !is_nemo {
-            return Err(m.error("--draft-overlay-sha256 is only supported for NemoChonk checkpoints"));
-        }
-        if args.str("draft_overlay").is_none() {
-            return Err(m.error("--draft-overlay-sha256 requires --draft-overlay PATH"));
-        }
-        if sha_raw.len() != 64 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(m.error("--draft-overlay-sha256 must be 64 hexadecimal characters"));
-        }
-        args.set("draft_overlay_sha256", Arg::Str(sha_raw.to_ascii_lowercase()));
+    if let Some(norm) = sha_norm {
+        args.set("draft_overlay_sha256", Arg::Str(norm));
     }
     if let Some(raw) = args.str("trunk") {
-        let trunk = check_trunk(m, &raw, is_nemo)?;
+        let trunk = check_trunk(m, &raw, family_id.startup_policy().accepts_trunk_options)?;
         args.set("trunk", Arg::Str(trunk));
     }
     Ok(())
@@ -254,7 +319,7 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
             m.error("--hy4-engram and --hy4-view are for a K4-MC pack (crucible_pack.json format hy4-exl3-mc) only")
         );
     }
-    validate_nemo_overlay_and_trunk(m, args, policy.accepts_trunk_options)?;
+    validate_nemo_overlay_and_trunk(m, args, family_id, &ckpt)?;
     // Parse family-specific config.json before applying engine/name defaults.
     let native_positions = family_id.read_max_positions(&ckpt).map_err(|msg| m.error(&msg))?;
     validate_family_flags(family_id, args).map_err(|msg| m.error(&msg))?;
