@@ -24,7 +24,9 @@ from .corpus_diffs import REPO, TASKS, extract_diffs
 from .corpus_fixtures import canonical
 from .schema import rotary_axes
 
-GENERATOR = "kld-corpus-v1"
+GENERATOR = "kld-corpus-v2"
+# Keep the underlying records, image bytes and holdout assignments stable across prompt revisions.
+_SOURCE_NAMESPACE = "kld-corpus-v1"
 SEED = 20261227
 LABELS = 8
 LENGTHS = (4096, 16384, 32768, 65536)
@@ -35,7 +37,7 @@ VOCAB = {"qwen4": 248320, "nemochonk": 262144, "glm5next": 154880, "deepseekv41"
 def _source(seed, pilot, category, kind, index):
     split = "pilot" if pilot else "release"
     key = f"{split}/{category}/{kind}/{index:02d}"
-    digest = sha256(f"{GENERATOR}:{seed}:{key}".encode()).hexdigest()
+    digest = sha256(f"{_SOURCE_NAMESPACE}:{seed}:{key}".encode()).hexdigest()
     return key, split[0].upper() + digest[:8].upper(), int(digest[8:24], 16)
 
 
@@ -64,7 +66,9 @@ def _sources(seed, pilot, structured, repo):
     for kind in fixtures.TOOLS:
         for i in range(1 if pilot else 6):
             key, tag, n = _source(seed, pilot, category, kind, i)
-            yield category, key, i < 3, fixtures.tool(kind, tag, n)
+            # Each half scores six recommendations, five argument keys and one opener.
+            post_result = i % 3 >= {"parallel": 0, "single": 1, "retry": 2, "nested": 3}[kind]
+            yield category, key, i < 3, fixtures.tool(kind, tag, n, post_result=post_result)
 
     category = "long_context_64k"
     for tier, length in enumerate(LENGTHS):

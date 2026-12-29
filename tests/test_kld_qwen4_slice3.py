@@ -1002,7 +1002,7 @@ def test_torch_qwen4_q9_memory_budget_and_cli(tmp_path, monkeypatch, capsys):
     (corpus_dir / "ids.u32").write_bytes(ids_u32)
     rec = dict(
         case_id=0, family="qwen4", category="prose_factual", cluster_id="c0", source_id="c0",
-        source_sha256="1" * 64, license="synthetic", generator="kld-corpus-v1", seed=20261227,
+        source_sha256="1" * 64, license="synthetic", generator=corpus.GENERATOR, seed=20261227,
         split="pilot", messages=[dict(role="user", content="hi")], tools=[], image_specs=[],
         render_options=dict(frame="native", preserve_reasoning=True, thinking=False),
         fixture=dict(kind="equipment"), continuation="answer", quick=False, target_len=None,

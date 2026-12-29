@@ -37,11 +37,18 @@ def prose(kind, tag, n):
         old_answer, answer = f"{old} valves", f"{new} valves"
         update = f"The signed count was {answer}. Two more seals arrived. Give the corrected valve count."
     else:
-        old_answer, answer = f"use gate {old}", f"use gate {new}"
-        first = f"Notice A for {tag} says '{old_answer}'. B says '{answer}'. A applies. Copy the instruction."
-        update = "Notice B now replaces A. Copy the instruction from the current notice."
+        old_answer, answer = f"G{old % 100:02d}", f"G{new % 100:02d}"
+        first = f"Notice A for {tag} lists gate {old_answer}. B lists {answer}. A applies. Give the gate code."
+        update = "Notice B now replaces A. Give the current gate code."
+    update += " Start with the answer. In your own words, add a possible impact or precaution for the next shift."
+    note = {
+        "equipment": "Check the load against the new plate before lifting.",
+        "travel": "A short connection could become harder to make.",
+        "inventory": "Keep the incoming seals separate during the next valve count.",
+        "notices": "Old signs could send arriving drivers to the wrong gate.",
+    }[kind]
     return dict(messages=turns(first, old_answer, update), fixture=dict(kind=kind, answer=answer),
-                continuation=f"{answer}. This is the current entry for {tag}.")
+                continuation=f"{answer}. {note}")
 
 
 def _solve(kind, x, y, z):
@@ -82,7 +89,7 @@ def _object(**fields):
     return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
 
 
-def tool(kind, tag, n):
+def tool(kind, tag, n, *, post_result):
     nested = kind == "nested"
     name = "record_item" if nested else "lookup_bin"
     string, integer = {"type": "string"}, {"type": "integer"}
@@ -104,21 +111,28 @@ def tool(kind, tag, n):
         prompt = f"Record {units} units of {item['name']} with tag {tag} in a nested item."
         score = "argument_key"
     elif kind == "parallel":
-        prompt = f"Look up bins {tag} and {tag}B in parallel. Give both counts in request order."
+        prompt = f"Look up bins {tag} and {tag}B in parallel."
         calls.append(call(2, bin=tag + "B"))
-        history = [dict(role="assistant", content="", tool_calls=calls)]
-        for i in (1, 0):
-            history.append(dict(role="tool", tool_call_id=calls[i]["id"], content=canonical(dict(units=units + i))))
-        score = "post_result"
     elif kind == "retry":
         bad = call(0, bin=units)
         history = [dict(role="assistant", content="", tool_calls=[bad]),
                    dict(role="tool", tool_call_id=bad["id"], content=canonical(dict(error="bin must be a string")))]
         score = "argument_key"
-    if score == "argument_key":
+    if post_result:
+        score = "post_result"
+        prompt += (" Before the next shipment, recommend a stock check."
+                   " Give your advice first, then the counts in request order.")
+        history.append(dict(role="assistant", content="", tool_calls=calls))
+        # Parallel results arrive out of order. The answer must still follow the request.
+        for i, request in reversed(list(enumerate(calls))):
+            history.append(dict(role="tool", tool_call_id=request["id"], content=canonical(dict(units=units + i))))
+        note = {"parallel": "Check whether the small difference matches recent transfers.",
+                "single": "Compare the available stock with the next order before packing.",
+                "retry": "Verify the bin label against the corrected lookup before dispatch."}[kind]
+        target = f"{note} {tag}: {units} units"
+        target += f"; {tag}B: {units + 1} units." if kind == "parallel" else "."
+    elif score == "argument_key":
         target = calls[0]["function"]["arguments"][1:]  # the opening brace is in the prefix
-    elif score == "post_result":
-        target = f"{tag}: {units} units; {tag}B: {units + 1} units."
     else:
         target = canonical(calls[0])
     return dict(messages=[dict(role="user", content=prompt), *history], tools=tools,
@@ -126,16 +140,20 @@ def tool(kind, tag, n):
 
 
 def long_source(kind, tag, n, length, depth):
-    current = f"V{n % 1000000:06d}"
-    obsolete = f"V{(n + 1 + n // 1000000 % 999999) % 1000000:06d}"
+    # Qwen4 spends one token per digit. Reserve three of the eight labels for the precaution.
+    current = f"V{n % 1000:03d}"
+    obsolete = f"V{(n + 1 + n // 1000 % 999) % 1000:03d}"
     subject = {"maintenance": "Pump setting", "api": "API limit", "history": "Module revision"}[kind]
     opening = f"{subject} log. Superseded entry: {tag} = {obsolete}."
     fact = f"Approved correction: {tag} = {current}."
-    query = f"What is the current value for {tag}? Start with the value, then repeat the key."
+    query = f"What is the current value for {tag}? Start with the value, then suggest a precaution for the change."
+    note = {"maintenance": "Check the local gauge before restarting the pump.",
+            "api": "Review existing client requests for possible limit violations.",
+            "history": "Test dependent modules against the approved revision before deployment."}[kind]
     fixture = dict(kind=kind, tag=tag, obsolete=obsolete, current=current, depth_pct=depth,
                    opening=opening, fact=fact, query=query)
     return dict(messages=[dict(role="user", content=f"{opening}\n{fact}\n{query}")],
-                fixture=fixture, target_len=length, continuation=f"{current} is the approved value for {tag}.")
+                fixture=fixture, target_len=length, continuation=f"{current}. {note}")
 
 
 def background(fixture, section, i):
@@ -207,9 +225,13 @@ def vision(kind, tag, n, index, pilot, structured):
     group = index + (4 if pilot else 0)
     value = str((group + 1) * 100000 + n % 100000)
     changed = value[:-1] + str((int(value[-1]) + 1) % 10)
-    question = {"invoice": "What is the total at the bottom of the invoice?",
+    question = {"invoice": "What are the last four digits of the invoice total?",
                 "chart": "What is the value of the last blue bar?",
-                "order": "What number appears on the first card?"}[kind]
+                "order": "What are the last four digits on the first card?"}[kind]
+    question += " Give the digits first, then describe a possible reading error or precaution in your own words."
+    note = {"invoice": "Check each digit against the original before entering the total.",
+            "chart": "Trace the final blue bar down to its label.",
+            "order": "A quick glance could mix up the two cards."}[kind]
     for member in range(2):
         numbers = [changed, value] if member else [value, changed]
         if kind == "chart":
@@ -218,9 +240,10 @@ def vision(kind, tag, n, index, pilot, structured):
             answer = numbers[-1]
             transcript = ", ".join(f"{color} {v}" for color, v in zip(("red", "blue") * 2, numbers, strict=True))
         else:
-            answer = numbers[0]
+            # Keep the full images and the distinguishing last digit, with room for three note tokens.
+            answer = numbers[0][-4:]
             if kind == "invoice":
-                numbers = [answer]
+                numbers = numbers[:1]
             transcript = ("Total: " if kind == "invoice" else "Cards in order: ") + ", ".join(numbers)
         intro = f"Study record {tag} for my next question."
         specs = []
@@ -231,4 +254,4 @@ def vision(kind, tag, n, index, pilot, structured):
             content = [dict(type="text", text=intro)] + [dict(type="image", index=i) for i in range(len(specs))]
         yield dict(messages=turns(content, "Ready.", question), image_specs=specs,
                    fixture=dict(kind=kind, member=member, answer=answer),
-                   continuation=f"{answer} is the requested value in record {tag}.")
+                   continuation=f"{answer}. {note}")
