@@ -242,7 +242,7 @@ pub(super) fn overlay_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and adapter_model.safetensors, or a peft/ subdirectory).".into()),
+            help: Some("Load a PEFT LoRA adapter for transformer layers or lm_head on Qwen4 MoE or Flash-Next. Put adapter_config.json and adapter_model.safetensors in DIR or DIR/peft.".into()),
             required: false,
         },
         Action {

@@ -16,6 +16,7 @@ mod guard_torture;
 mod held;
 mod jobs;
 mod lenient_calls;
+mod lora;
 mod models;
 mod muse_vision;
 mod native_calls;
@@ -1336,6 +1337,7 @@ fn identity_endpoint_returns_engine_weights_triggers_full_digest_and_leaks_no_pa
                 append_op: true,
                 constraint_ready: true,
                 state_disk: false,
+                lora: None,
                 load_seconds: Some(2.345),
             })
         }
@@ -1404,6 +1406,7 @@ fn identity_endpoint_returns_engine_weights_triggers_full_digest_and_leaks_no_pa
     assert_eq!(body.get("object").and_then(Value::as_str), Some("crucible.identity"));
     assert_eq!(body.get("model").and_then(|m| m.get("arch")).and_then(Value::as_str), Some("nemochonk"));
     assert!(matches!(body.get("model").and_then(|m| m.get("streams")), Some(Value::Int(4))));
+    assert!(!raw.contains("lora_"));
     let weights = body.get("weights").unwrap();
     assert_eq!(weights.get("format").and_then(Value::as_str), Some("safetensors"));
     assert_eq!(weights.get("sha256_status").and_then(Value::as_str), Some("not_computed"));

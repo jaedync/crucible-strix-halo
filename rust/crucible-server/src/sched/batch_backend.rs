@@ -1154,6 +1154,7 @@ impl Backend for BatchedEngineBackend {
             streams: self.streams,
             prefill_rows: self.prefill_rows,
             engine_id: cfg.engine_id.clone(),
+            lora: cfg.lora.clone(),
             kv_pool_op: cfg.kv_pool_op,
             append_op: cfg.append_op,
             constraint_ready: cfg.constraint_ready,

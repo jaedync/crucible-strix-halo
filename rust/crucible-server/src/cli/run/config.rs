@@ -367,19 +367,9 @@ fn validate_addon_paths<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
         }
     }
     if let Some(lora_raw) = args.str("lora") {
-        if lora_raw.is_empty() {
-            return Err(m.error("--lora requires a directory path"));
-        }
-        if lora_raw.len() > 4096
-            || lora_raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-            || lora_raw.split('/').any(|c| c == "..")
-        {
-            return Err(m.error("--lora must be a valid directory path without '..' traversal components"));
-        }
+        uma_fit::lora::validate_path(&lora_raw).map_err(|msg| m.error(msg))?;
         let expanded = m.expanduser(&lora_raw).map_err(Flow::Raise)?;
-        if expanded.split('/').any(|c| c == "..") {
-            return Err(m.error("--lora must be a valid directory path without '..' traversal components"));
-        }
+        uma_fit::lora::validate_path(&expanded).map_err(|msg| m.error(msg))?;
         let absolute = if expanded.starts_with('/') {
             normalize_path(&expanded)
         } else {

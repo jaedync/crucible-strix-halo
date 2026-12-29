@@ -26,12 +26,13 @@ fn draft_bytes(streams: u64, room: u64) -> u64 {
 impl QsaLayout {
     pub(super) fn auxiliary(self, fp: &CheckpointFootprint, moe: MoeFit, hidden: u64) -> u64 {
         let draft = moe.dflash && fp.family.caps().supports_dflash && fp.family.is_qwen4();
-        if !self.vision && !draft {
+        if !self.vision && !draft && moe.lora.is_none() {
             return 0;
         }
         let streams = self.streams.max(1) as u64;
         let room = launch_room(moe.prefill);
-        let bytes = if draft { draft_bytes(streams, room) } else { 0 };
+        let lora = moe.lora.map_or(0, |fit| fit.lora_estimate_bytes(moe.pack.native_fp8, room));
+        let bytes = if draft { lora.saturating_add(draft_bytes(streams, room)) } else { lora };
         if !self.vision {
             return bytes;
         }

@@ -4,7 +4,8 @@ use crucible_server::cli::native::NativeStartup;
 use crucible_server::cli::options::parser;
 use crucible_server::cli::run;
 use crucible_server::cli::startup::Flow;
-use crucible_server::cli::zero_config::scan_serve_argv;
+use crucible_server::cli::uma_fit::{HostMemory, MemoryClass};
+use crucible_server::cli::zero_config::{prepare_serve_with, scan_serve_argv};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,77 @@ fn write_minimal_tokenizer(dir: &Path) {
         r#"{"eos_token":"<|endoftext|>","chat_template":"{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}"}"#,
     )
     .unwrap();
+}
+
+fn adapter(dir: &Path, target: &str, input: u64, output: u64) {
+    use std::io::Write;
+    fs::create_dir_all(dir).unwrap();
+    let module = target.rsplit('.').next().unwrap();
+    fs::write(
+        dir.join("adapter_config.json"),
+        format!(r#"{{"peft_type":"LORA","r":2,"lora_alpha":4,"target_modules":["{module}"]}}"#),
+    )
+    .unwrap();
+    let a = 4 * input;
+    let end = a + 4 * output;
+    let header = format!(
+        r#"{{
+        "base_model.model.{target}.lora_A.default.weight":{{"dtype":"BF16","shape":[2,{input}],"data_offsets":[0,{a}]}},
+        "base_model.model.{target}.lora_B.default.weight":{{"dtype":"BF16","shape":[{output},2],"data_offsets":[{a},{end}]}}
+    }}"#
+    );
+    let mut file = fs::File::create(dir.join("adapter_model.safetensors")).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + end).unwrap();
+}
+
+#[test]
+fn lora_preflight_rejects_bad_adapters_before_launch_even_without_auto_fit() {
+    let s = Scratch::new("preflight");
+    let ckpt = s.0.join("flash");
+    let dir = s.0.join("adapter");
+    fs::create_dir_all(&ckpt).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(ckpt.join("config.json"), r#"{"model_type":"qwen4_exp"}"#).unwrap();
+    write_minimal_tokenizer(&ckpt);
+    let marker = s.0.join("launched");
+    let engine = s.0.join("engine");
+    fs::write(&engine, format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display())).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = HostMemory {
+        mem_total_kb: None,
+        mem_available_kb: None,
+        hard_cap_kb: None,
+        kfd_gfx: vec![],
+        class: MemoryClass::Unknown,
+    };
+    let check = || {
+        let mut argv = vec![
+            "crucible".into(),
+            ckpt.display().to_string(),
+            "--no-update-check".into(),
+            "--engine".into(),
+            engine.display().to_string(),
+            format!("--lora={}", dir.display()),
+        ];
+        assert_eq!(run::main(&mut NativeStartup::new(argv.clone())), Flow::Exit(2));
+        assert!(!marker.exists());
+        for flag in ["--no-auto-fit", "--serial"] {
+            argv.push(flag.into());
+            let err = prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default()).unwrap_err();
+            assert!(err.contains("--lora"), "{err}");
+            argv.pop();
+        }
+    };
+    check();
+    adapter(&dir, "model.layers.0.self_attn.o_proj", 6144, 2560); // GDN layer
+    check();
+    adapter(&dir, "model.layers.3.self_attn.o_proj", 4096, 2048); // wrong family
+    check();
+    adapter(&dir.join("peft"), "lm_head", 2560, 248320);
+    fs::write(dir.join("adapter_config.json"), "{}").unwrap();
+    check(); // Do not fall back to peft/ when root files are present.
 }
 
 #[test]
@@ -166,7 +238,7 @@ fn cli_rejects_bad_lora_paths_and_unsupported_families() {
 fn cli_forwards_lora_argument_to_engine_in_batched_and_serial_modes() {
     let s = Scratch::new("forward");
     let lora_dir = s.0.join("lora_adapter");
-    fs::create_dir_all(&lora_dir).unwrap();
+    adapter(&lora_dir.join("peft"), "model.language_model.layers.47.self_attn.o_proj", 6144, 2560);
 
     let ckpt = s.0.join("flash_ckpt");
     fs::create_dir_all(&ckpt).unwrap();
@@ -211,6 +283,7 @@ fn cli_forwards_lora_argument_to_engine_in_batched_and_serial_modes() {
     // The same engine transport must forward a DFlash2 checkpoint with a target-only cache.
     fs::write(ckpt.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
     let recorder = s.0.join("fake_engine_batched.sh");
+    adapter(&lora_dir, "model.layers.0.mlp.shared_expert.down_proj", 512, 2048);
     let argv = [
         "crucible-server",
         ckpt.to_str().unwrap(),
@@ -219,6 +292,8 @@ fn cli_forwards_lora_argument_to_engine_in_batched_and_serial_modes() {
         recorder.to_str().unwrap(),
         "--streams",
         "4",
+        "--lora",
+        lora_dir.to_str().unwrap(),
         "--dflash",
         ckpt.to_str().unwrap(),
         "--conversation-cache-mib",
@@ -232,6 +307,7 @@ fn cli_forwards_lora_argument_to_engine_in_batched_and_serial_modes() {
     let lines: Vec<_> = recorded.lines().collect();
     assert!(lines.windows(2).any(|w| w == ["--dflash", ckpt.to_str().unwrap()]));
     assert!(lines.windows(2).any(|w| w == ["--streams", "4"]));
+    assert!(lines.windows(2).any(|w| w == ["--lora", lora_dir.to_str().unwrap()]));
     fs::write(ckpt.join("config.json"), r#"{"model_type":"qwen4_exp"}"#).unwrap();
 
     // Without --lora, engine argv must not contain --lora at all.
