@@ -2,12 +2,15 @@
 #pragma once
 #include "pd_handoff.h"
 #include "pd_wire.h"
+#include <cerrno>
 #include <charconv>
 #include <chrono>
-#include <filesystem>
-#include <thread>
-#include <fstream>
+#include <cstring>
+#include <fcntl.h>
 #include <map>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 
 namespace crucible::pd {
 // At most one export, or one immutable delta base plus one import. The pinned
@@ -49,13 +52,53 @@ inline Config LoadConfig(const Options& options) {
   c.port = options.port;
   c.identity = options.identity;
   c.mtp = options.mtp;
-  namespace fs = std::filesystem;
-  std::error_code error;
-  const auto mode = fs::status(options.key_file, error).permissions();
-  if (!error && (mode & (fs::perms::group_all | fs::perms::others_all)) != fs::perms::none)
+  struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) : fd(f) {}
+    ~ScopedFd() {
+      if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+  };
+  if (options.key_file.empty() || options.key_file.find('\0') != std::string::npos)
+    throw std::invalid_argument("--pd-key-file must be a private regular file");
+  int raw_fd = -1;
+  do {
+    raw_fd = ::open(options.key_file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  } while (raw_fd < 0 && errno == EINTR);
+  if (raw_fd < 0) {
+    if (errno == ELOOP)
+      throw std::invalid_argument("--pd-key-file must be a regular file, not a symbolic link");
+    throw std::invalid_argument("--pd-key-file cannot be opened as a regular file");
+  }
+  ScopedFd file{raw_fd};
+  struct stat st{};
+  if (::fstat(file.fd, &st) != 0)
+    throw std::invalid_argument("--pd-key-file cannot be inspected");
+  if (!S_ISREG(st.st_mode))
+    throw std::invalid_argument("--pd-key-file must be a regular file");
+  if (st.st_uid != ::geteuid())
+    throw std::invalid_argument("--pd-key-file must be owned by the current user");
+  if ((st.st_mode & (S_IRWXG | S_IRWXO | S_ISUID | S_ISGID | S_ISVTX)) != 0)
     throw std::invalid_argument("--pd-key-file must not be accessible by group or others; use chmod 600");
-  std::ifstream key(options.key_file, std::ios::binary);
-  if (!key.read(reinterpret_cast<char*>(c.key.data()), c.key.size()) || key.get() != EOF || c.key == wire::Hash{})
+  if (st.st_size != static_cast<off_t>(c.key.size()))
+    throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");
+  std::array<uint8_t, sizeof(c.key) + 1> buf{};
+  size_t total = 0;
+  while (total < buf.size()) {
+    const ssize_t n = ::read(file.fd, buf.data() + total, buf.size() - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw std::invalid_argument("--pd-key-file read failed");
+    }
+    if (n == 0) break;
+    total += static_cast<size_t>(n);
+  }
+  if (total != c.key.size())
+    throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");
+  std::memcpy(c.key.data(), buf.data(), c.key.size());
+  if (c.key == wire::Hash{})
     throw std::invalid_argument("--pd-key-file must contain exactly 32 bytes of nonzero key material");
   return c;
 }
@@ -595,11 +638,15 @@ class BaseCache {
     std::vector<std::shared_ptr<const ConversationSnapshot>> garbage;
     {
       std::lock_guard lock(mutex_);
+      // Pre-allocate before mutating state so std::bad_alloc preserves entries_ and total_bytes_.
+      garbage.reserve(entries_.size());
+      entries_.reserve(entries_.size() + 1);
       for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         if (it->tenant == tenant && (it->snapshot.get() == snapshot.get() || it->snapshot->hist == snapshot->hist)) {
-          total_bytes_ -= it->bytes;
+          const size_t removed_bytes = it->bytes;
           garbage.push_back(std::move(it->snapshot));
           entries_.erase(it);
+          total_bytes_ -= removed_bytes;
           break;
         }
       }
@@ -642,9 +689,10 @@ class BaseCache {
       if (entries_.empty()) return false;
       auto oldest = std::min_element(entries_.begin(), entries_.end(),
                                      [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
-      total_bytes_ -= oldest->bytes;
+      const size_t removed_bytes = oldest->bytes;
       evicted = std::move(oldest->snapshot);
       entries_.erase(oldest);
+      total_bytes_ -= removed_bytes;
     }
     return true;
   }
@@ -681,9 +729,10 @@ class BaseCache {
     while (total_bytes_ > max_bytes_ - incoming_bytes && !entries_.empty()) {
       auto oldest = std::min_element(entries_.begin(), entries_.end(),
                                      [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
-      total_bytes_ -= oldest->bytes;
+      const size_t removed_bytes = oldest->bytes;
       garbage.push_back(std::move(oldest->snapshot));
       entries_.erase(oldest);
+      total_bytes_ -= removed_bytes;
     }
   }
 

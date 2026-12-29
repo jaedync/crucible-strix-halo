@@ -114,6 +114,9 @@ class BatchPrefixCacheT {
   static uint64_t HostAvailable() {
     return crucible::AvailableHostMemory().value_or(0) + crucible::SnapshotChunkPool::Instance().IdleBytes();
   }
+  uint64_t UnallocatedReadBytes() const { return disk_ ? disk_->Disk().UnallocatedReadBytes() : 0; }
+  // Effective host memory for save admission after reserving pending unallocated disk reads.
+  uint64_t SaveAvailable() const { return crucible::SaveHostAvailable(HostAvailable(), UnallocatedReadBytes()); }
   // W1: every cache, slot and disk match takes the policy of one tenant. Each caller names its tenant source:
   // the request (r.tenant), the held tail (held->tenant) or the slot point (point.tenant).
   crucible::ConversationPolicy Policy(const crucible::StateTenant& tenant) const {
@@ -266,10 +269,11 @@ class BatchPrefixCacheT {
     if (spill == "daily") return "daily";
     return "spill";
   }
-  // An open of `key` that did not restore its read-ahead point from disk (`restored`: what it restored). Counts only.
-  crucible::BatchRestore MissedReadAhead(std::span<const int> key, size_t restored) {
+  // An open of `(key, tenant)` that did not restore its read-ahead point from disk (`restored`: what it restored). Counts only.
+  crucible::BatchRestore MissedReadAhead(std::span<const int> key, const crucible::StateTenant& tenant,
+                                         size_t restored) {
     if (!disk_) return 0;
-    if (const auto [tag, tokens] = read_queue_.Missed(key); tag)
+    if (const auto [tag, tokens] = read_queue_.Missed(key, tenant); tag)
       std::fprintf(stderr, "state_disk read_ahead_miss tag=%llu tokens=%zu restored=%zu\n",
                    static_cast<unsigned long long>(tag), tokens, restored);
     return 0;

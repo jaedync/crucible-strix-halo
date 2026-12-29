@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -55,25 +56,41 @@ constexpr int kPend = 258;
 constexpr size_t QsaPoolFloats(int n) { return size_t((n + 127) / 128) * 4096; }
 struct DeviceSpan { const void* pointer; size_t bytes; };
 constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
+std::mutex pinned_mutex;
 std::map<uintptr_t, size_t> pinned;
 bool fail_pinned_alloc = false;
 int copies = 0;
 size_t copied = 0;
 bool IsPinned(const void* pointer, size_t count) {
+  std::lock_guard lock(pinned_mutex);
   const auto address = uintptr_t(pointer);
   for (const auto& [base, bytes] : pinned)
     if (address >= base && address - base <= bytes && count <= bytes - (address - base)) return true;
   return false;
+}
+size_t PinnedBytesTotal() {
+  std::lock_guard lock(pinned_mutex);
+  size_t total = 0;
+  for (const auto& [base, bytes] : pinned) total += bytes;
+  return total;
 }
 template<class T> int hipHostMalloc(T** output, size_t bytes) {
   const SpareAllocations spare;
   if (fail_pinned_alloc) return 1;
   *output = static_cast<T*>(std::malloc(bytes));
   if (!*output) return 1;
+  std::lock_guard lock(pinned_mutex);
   pinned[uintptr_t(*output)] = bytes;
   return 0;
 }
-int hipHostFree(void* pointer) { assert(pinned.erase(uintptr_t(pointer)) == 1); std::free(pointer); return 0; }
+int hipHostFree(void* pointer) {
+  {
+    std::lock_guard lock(pinned_mutex);
+    assert(pinned.erase(uintptr_t(pointer)) == 1);
+  }
+  std::free(pointer);
+  return 0;
+}
 int hipMemcpy(void* output, const void* input, size_t bytes, int direction) {
   assert(IsPinned(direction == hipMemcpyDeviceToHost ? output : input, bytes));
   std::memcpy(output, input, bytes);

@@ -25,16 +25,19 @@ BatchStage BatchSession<E>::Stage(const ServeRequest& request, size_t position, 
     if (cache_.checkpoint_load)
       if (const auto best = BestPoint(slot, request, key)) floor = std::max(floor, checkpoints_.At(slot, *best).hist.size());
   }
-  // The slots' keys, made only when a read must evict: the held states and the running requests' prompts.
-  std::optional<std::vector<std::vector<int>>> slot_keys;
-  const auto in_slot = [&](std::span<const int> prefix) {
+  // The slots' (tenant, key) pairs, made only when a read must evict: the held states and the running requests' prompts.
+  std::optional<std::vector<std::pair<StateTenant, std::vector<int>>>> slot_keys;
+  const auto in_slot = [&](std::span<const int> prefix, const StateTenant& tenant) {
     if (!slot_keys) {
       slot_keys.emplace();
-      for (const auto& held : resident_) if (held) slot_keys->push_back(held->key);
-      for (const auto& [id, state] : active_) slot_keys->push_back(Key(state->options, state->options.ids));
+      for (const auto& held : resident_)
+        if (held) slot_keys->emplace_back(held->tenant, held->key);
+      for (const auto& [id, state] : active_)
+        slot_keys->emplace_back(state->options.tenant, Key(state->options, state->options.ids));
     }
-    return std::any_of(slot_keys->begin(), slot_keys->end(), [&](const std::vector<int>& held) {
-      return prefix.size() <= held.size() && std::equal(prefix.begin(), prefix.end(), held.begin());
+    return std::any_of(slot_keys->begin(), slot_keys->end(), [&](const auto& held) {
+      return held.first == tenant && prefix.size() <= held.second.size() &&
+             std::equal(prefix.begin(), prefix.end(), held.second.begin());
     });
   };
   return cache_.stage(request, floor, BatchStageQueue{position, read, in_slot, job});

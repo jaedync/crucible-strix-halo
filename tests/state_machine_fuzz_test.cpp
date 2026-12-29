@@ -216,10 +216,10 @@ class Fuzz {
       Stage(prompt);
       // batched_serve.h Open: the open holds its prompt while it releases the slot (Fix 2 item 6, Hold), so the
       // release capture never takes an entry that its restore may use.
-      cache_->Hold(prompt);
+      cache_->Hold(prompt, kLocalTenant);
       if (slot_[size_t(slot)] >= 0) Release(size_t(slot));
       resumed = Lookup(prompt);
-      cache_->Hold({});
+      cache_->Hold();
     }
     if (resumed + 4 < newest_[s].size() && Prefix(newest_[s], prompt)) {
       const auto ledger = cache_->LedgerOf(prompt, Policy());
@@ -289,7 +289,9 @@ class Fuzz {
   void Release(size_t slot) {
     const auto& tail = resident_[slot];
     const size_t bytes = tail.size() * kTokenBytes;
-    const bool saved = cache_->CaptureTail(tail, Policy(), bytes, Available(), [&] { return Make(tail); }, true);
+    const bool saved = cache_->CaptureTail(
+        tail, Policy(), bytes, SaveHostAvailable(Available(), tier_->Disk().UnallocatedReadBytes()),
+        [&] { return Make(tail); }, true);
     if (!saved) cache_->NoteRefused(tail, Policy(), tail.size());
     if (!saved) {
       const size_t host = bytes / 16;  // the lazy plan pins the head and the tail of the state only
@@ -316,13 +318,16 @@ class Fuzz {
       const auto status = tier_->StageWith(query, floor, [&](const StateMeta& meta) {
         // batched_serve.h Stage `behind`: a point that the read queue lets go (MayTakeFor: start plan B3 and b3-fix).
         BatchReadQueue queue;
-        const auto nobody = [&](std::span<const int> point) {
-          return queue.MayTakeFor(point, prompt, 0, InSlot(point), tier_->Disk().MinTokens());
+        const auto nobody = [&](std::span<const int> point, const ConversationPolicy& policy) {
+          return queue.MayTakeFor(point, policy.tenant, prompt, kLocalTenant, 0, InSlot(point), tier_->Disk().MinTokens());
         };
         const auto taken = [&](std::span<const int> point, const ConversationPolicy& policy, size_t, bool spilled) {
           return spilled || tier_->Holds(point, policy);
         };
-        if (!cache_->MakeRoom(meta.payload, Available() + tier_->Disk().QueuedBytes(), nobody, taken, kFloor))
+        if (!cache_->MakeRoom(meta.payload,
+                              StageMakeRoomAvailable(Available(), tier_->Disk().QueuedBytes(),
+                                                     tier_->Disk().UnallocatedReadBytes()),
+                              nobody, taken, kFloor))
           return StageAdmit{0, cache_->LastRefusal() == std::string_view("protected") ? "protected" : "room"};
         auto& disk = tier_->Disk();
         switch (ReadRoom(disk.StagedBytes(), Available(), cache_->HostReserve(), disk.UnallocatedReadBytes(),

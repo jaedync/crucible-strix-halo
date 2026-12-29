@@ -464,7 +464,7 @@ class BatchConversationCache {
   // `evicted(key, policy, bytes, spilled)` then reports it, with whether the spill hook took it, and returns whether the
   // point may stay out (its state is on disk or queued). Fix 2 (cause.md item 8): a point that may not stay out goes back
   // into the cache with its marks, and MakeRoom returns false with LastRefusal "spill" (x6h request 19 lost its point).
-  using ReadAhead = std::function<bool(std::span<const int> key)>;
+  using ReadAhead = std::function<bool(std::span<const int> key, const ConversationPolicy& policy)>;
   using ReadAheadEvicted =
       std::function<bool(std::span<const int> key, const ConversationPolicy& policy, size_t bytes, bool spilled)>;
   void SetOutside(std::function<size_t()> outside) { staged_ = std::move(outside), InstallOutside(); }
@@ -511,9 +511,16 @@ class BatchConversationCache {
   // The spill hook runs for a victim of MakeRoom (a read's eviction), not of a save.
   bool Reading() const { return reading_; }
   // Fix 2 (cause.md item 6): while an open guards its slot's Frontier points and releases its slot's tail, the entries
-  // that its own restore may use (every entry whose key starts the prompt key `prompt`) never leave for those saves.
-  // Test 217: the handover copy of another session's point evicted the cold session's 49,152-token entry. Empty: off.
-  void Hold(std::span<const int> prompt) { held_.assign(prompt.begin(), prompt.end()); }
+  // that its own restore may use (every entry of the same tenant whose key starts the prompt key `prompt`) never leave
+  // for those saves. Empty / no-arg clears the hold.
+  void Hold() {
+    held_.clear();
+    held_tenant_ = kLocalTenant;
+  }
+  void Hold(std::span<const int> prompt, const StateTenant& tenant) {
+    held_.assign(prompt.begin(), prompt.end());
+    held_tenant_ = prompt.empty() ? kLocalTenant : tenant;
+  }
   // The word of the latest refusal, whatever the caller: "policy", "budget", "memory" or "present" from a save's
   // checks before Admit, "host", "protected" or "resident" from Admit, "spill" from MakeRoom. Each site writes both
   // `refusal_` and `last_.refused`, so the latest event wins (L10, review 2: a refused save shadowed a later read's
@@ -924,7 +931,9 @@ class BatchConversationCache {
     if (tier >= kStale && tier != kReadAhead)
       lost = RememberLost(item.ids, item.policy, item.snapshot->prompt, item.active_at, false,
                           tier == kStale || tier == kIdle ? "idle" : "evict", item.snapshot->lineage);
-    if (!spill_ || tier < kStale) return;  // a superseded entry or a copy is not a state that the disk tier keeps
+    const bool record_read_ahead = tier == kReadAhead && bool(read_ahead_evicted_);
+    if (tier < kStale || (!spill_ && !record_read_ahead))
+      return;  // a superseded entry or a copy is not a state that the disk tier keeps
     victims_->push_back({item.ids, item.policy, item.snapshot, tier, Freed(item, *kept_), item.bytes,
                          tier == kReadAhead ? std::optional<Item>(item) : std::nullopt, lost});
   }
@@ -1081,7 +1090,8 @@ class BatchConversationCache {
   // Reads only (MakeRoom); a save never takes it. The disk probe runs for live points only, in a read's eviction plan.
   bool OnDisk(const Item& item) const { return reading_ && durable_ && durable_(item.ids, item.policy) == 1; }
   bool Held(const Item& item) const {
-    return !held_.empty() && item.ids.size() <= held_.size() && std::equal(item.ids.begin(), item.ids.end(), held_.begin());
+    return !held_.empty() && item.policy.tenant == held_tenant_ && item.ids.size() <= held_.size() &&
+           std::equal(item.ids.begin(), item.ids.end(), held_.begin());
   }
   double Now() const {
     return clock_now_ ? clock_now_()
@@ -1221,8 +1231,9 @@ class BatchConversationCache {
     const auto victims = std::move(*victims_);
     victims_->clear();
     for (const auto& victim : victims) {
-      const bool spilled = spill_(victim.key, victim.policy, victim.entry, victim.tier, std::min(room, budget_room));
-      if (victim.lost)
+      const bool spilled =
+          spill_ && spill_(victim.key, victim.policy, victim.entry, victim.tier, std::min(room, budget_room));
+      if (spill_ && victim.lost)
         if (Lost* record = FindLost(victim.lost))
           ApplySpill(*record, victim.key, victim.policy, spilled ? "queued" : spill_word_ ? spill_word_() : "spill");
       if (spilled) {
@@ -1291,7 +1302,7 @@ class BatchConversationCache {
           if ((resident && tier > kSuperseded) ||
               (speculative && (tier == kWaiting || tier == kProbation || &item == shared_floor_)))
             return int(kKept);
-          if (tier == kKept && read_ahead_ && (read_ahead_(item.ids) || OnDisk(item))) return int(kReadAhead);
+          if (tier == kKept && read_ahead_ && (read_ahead_(item.ids, item.policy) || OnDisk(item))) return int(kReadAhead);
           // An earlier change: the newest state of a recent conversation leaves after every older or idle entry. The guards
           // above keep their meaning, so this is the order of the victims only.
           if (newest_.contains(&item)) return int(kNewest);
@@ -1369,6 +1380,7 @@ class BatchConversationCache {
   uint64_t keep_free_ = 0;  // set only inside MakeRoom
   bool reading_ = false, read_ahead_kept_ = false;  // set only inside MakeRoom
   std::vector<int> held_;  // Hold
+  StateTenant held_tenant_ = kLocalTenant;
   // Evicted in the current Admit, waiting for SpillVictims (shared with the eviction hook, so no `this` capture).
   std::shared_ptr<std::vector<Victim>> victims_ = std::make_shared<std::vector<Victim>>();
   // The chunks that the save of the current Admit keeps (for the eviction hook; empty outside Admit).
