@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <random>
 #include <string>
 #include <sys/inotify.h>
@@ -893,6 +894,66 @@ void TestSecurityPr9(const fs::path& root) {
   }
 }
 
+void TestDraftWidth() {
+  MuseDraftCosts costs;
+  auto width = [&](std::initializer_list<const MuseDraftHistory*> histories, int limit = 15) {
+    MuseDraftWidth plan;
+    for (auto h : histories) plan.Include(*h, limit);
+    return plan.Cap(costs);
+  };
+  assert(width({}) == crucible::ffi::muse_glimmer::kMuseMaxSpecDrafts);
+  MuseDraftHistory low, code, high;
+  for (int n : {10, 2, 6, 2}) {
+    assert(width({&low}) == 15);
+    low.Observe(1, false);
+    code.Observe(n, false);
+    high.Observe(12, false);
+  }
+
+  // Learn each eligible width once. Don't probe through sustained full accepts.
+  assert(width({&low}) == 15);
+  costs.Observe(15, 0.104);
+  assert(width({&high}) == 15);
+  assert(width({&low}) == 7);
+  costs.Observe(7, 0.101);
+  assert(width({&low}) == 3);
+  costs.Observe(3, 0.100);
+  assert(width({&low}) == 15);  // Four percent is within the noise margin.
+  assert(width({&code}) == 15);
+  assert(width({&code, &code, &code, &code}) == 15);
+  costs.Observe(15, 0.144);
+  assert(width({&low}) == 3);
+  assert(width({&code}) == 15);  // One slow pass does not replace the running estimate.
+
+  // Same prefixes, different costs. Seven retains 21 of 24 tokens,
+  // including one target token per pass. Three retains only 14.
+  costs = {};
+  costs.Observe(15, 0.207);
+  costs.Observe(7, 0.155);
+  costs.Observe(3, 0.132);
+  assert(width({&code}) == 7);
+  assert(width({&code, &code, &code, &code}) == 7);
+  assert(width({&low, &low, &low, &high}) == 15);
+  assert(width({&low}, 7) == 3);
+  assert(width({&low}, 3) == 3);
+  MuseDraftHistory fresh;
+  assert(width({&low, &fresh}) == 15);
+
+  for (int i = 0; i < 8; ++i) {
+    assert(width({&low}) == 3);
+    low.Observe(0, true);
+  }
+  assert(width({&low}) == 15);
+  low.Observe(0, false);
+  assert(width({&low}) == 3);
+  low.Observe(3, true);
+  low.Observe(3, true);
+  assert(width({&low}) == 7);
+  low.Observe(7, true);
+  low.Observe(7, true);
+  assert(width({&low}) == 15);
+}
+
 void TestVerifyDispatch() {
   constexpr auto g = kMuseGlimmer15_30B;
   constexpr size_t cap = 32u * 2 * 2 * g.intermediate;
@@ -1377,6 +1438,7 @@ int main(int argc, char** argv) {
   TestVisionPack(root);
   TestReviewRegressionsH6M3();
   TestSecurityPr9(root);
+  TestDraftWidth();
   TestVerifyDispatch();
   TestFrontSplitsAndGraphCache();
   TestTargetMathAndPrefillVsDecode(root);

@@ -914,8 +914,12 @@ target_link_libraries(muse_glimmer_plugin_abi_test PRIVATE ${CMAKE_DL_LIBS})
 add_test(NAME muse_glimmer_plugin_abi_test
          COMMAND muse_glimmer_plugin_abi_test "$<TARGET_FILE:crucible_plugin_muse_glimmer_host>")
 
+option(MUSE_GLIMMER_ADAPTIVE_WIDTH "Adapt filtered Muse-Glimmer DFlash2 verification width at runtime" OFF)
+if(MUSE_GLIMMER_ADAPTIVE_WIDTH)
+  set(MUSE_WIDTH_FLAG -DMUSE_GLIMMER_ADAPTIVE_WIDTH=1)
+endif()
 add_hip_tu(crucible_muse_glimmer_kernels engine/model/muse_glimmer/muse_glimmer_kernels_tu.hip MUSE_GLIMMER_KERNELS_OBJ)
-add_hip_tu(crucible_muse_glimmer_ffi     engine/ffi/muse_glimmer_ffi.hip              MUSE_GLIMMER_FFI_OBJ)
+add_hip_tu(crucible_muse_glimmer_ffi     engine/ffi/muse_glimmer_ffi.hip              MUSE_GLIMMER_FFI_OBJ ${MUSE_WIDTH_FLAG})
 
 set(CRUCIBLE_PLUGIN_MUSE_GLIMMER_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_muse_glimmer.so")
 add_custom_command(
@@ -941,7 +945,7 @@ add_custom_command(
 )
 add_custom_target(crucible_plugin_muse_glimmer DEPENDS "${CRUCIBLE_PLUGIN_MUSE_GLIMMER_SO}")
 
-add_hip_tu(test_muse_glimmer_gpu_parity_obj tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip TEST_MUSE_GLIMMER_GPU_PARITY_OBJ)
+add_hip_tu(test_muse_glimmer_gpu_parity_obj tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip TEST_MUSE_GLIMMER_GPU_PARITY_OBJ ${MUSE_WIDTH_FLAG})
 set(TEST_MUSE_GLIMMER_GPU_PARITY_BIN "${CMAKE_BINARY_DIR}/bin/test_muse_glimmer_gpu_parity")
 add_custom_command(
   OUTPUT "${TEST_MUSE_GLIMMER_GPU_PARITY_BIN}"
