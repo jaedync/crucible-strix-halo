@@ -506,3 +506,343 @@ fn r1_h1_pyjson_dumps_with_limit_enforces_bytes_and_depth() {
     let too_deep = pyjson::dumps_with_limit(&deep, &opts, 1024, 16).expect_err("depth 20 > 16 must fail");
     assert!(too_deep.is_too_deep(), "{too_deep:?}");
 }
+
+#[test]
+fn r2_h1_pycompat_methods_bounded_and_fueled() {
+    let opts = RenderOptions::default();
+
+    // 1. str.format width > 65,536 must be rejected before padding allocation.
+    let fmt_width = ChatTemplate::from_source(r#"{{ "{:70000}".format("a") | length }}"#, false, Dict::new())
+        .expect("compile");
+    assert!(fmt_width.render(&[], &opts).is_err(), "str.format width 70000 must be rejected");
+
+    // 2. str.join output exceeding 32 MiB must fail closed before allocating the full buffer.
+    let join_big = ChatTemplate::from_source(
+        "{% set s = 'a' * 10000 %}{{ ''.join([s] * 4000) | length }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert!(join_big.render(&[], &opts).is_err(), "str.join > 32 MiB must fail");
+
+    // 3. str.join and str.format on an 18-doubling DAG must hit fuel exhaustion.
+    for tail in ["{{ ','.join([ns.a]) | length }}", "{{ '{}'.format(ns.a) | length }}"] {
+        let src = format!(
+            "{{% set ns = namespace(a=[1, 1]) %}}{{% for _ in range(18) %}}{{% set ns.a = [ns.a, ns.a] %}}{{% endfor %}}{tail}"
+        );
+        let tpl = ChatTemplate::from_source(&src, false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("DAG must exhaust fuel in {tail}"));
+        match err {
+            Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got: {msg}"),
+            other => panic!("expected Error::Template, got: {other:?}"),
+        }
+    }
+
+    // 4. list.count, str.startswith(tuple), and str.endswith(tuple) must charge fuel per item.
+    // First burn ~9.6M of the 10M default fuel budget, leaving ~400K fuel.
+    let burn = "{% for _ in range(1600) %}{% for _ in range(2000) %}{% endfor %}{% endfor %}";
+    let check_burn = ChatTemplate::from_source(&format!("{burn}ok"), false, Dict::new()).expect("compile");
+    assert_eq!(check_burn.render(&[], &opts).expect("burn alone must succeed"), "ok");
+
+    for tail in [
+        "{% set ns = namespace(a=[1]) %}{% for _ in range(20) %}{% set ns.a = ns.a | chain(ns.a) %}{% endfor %}{{ ns.a.count(2) }}",
+        r#"{{ "a".startswith(["b"] * 600000) }}"#,
+        r#"{{ "a".endswith(["b"] * 600000) }}"#,
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{burn}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("{tail} must exhaust remaining fuel"));
+        match err {
+            Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got: {msg}"),
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn r2_h2_builtin_filters_and_tests_meter_dag_and_bounds() {
+    let opts = RenderOptions::default();
+
+    // 1. All built-in stringifying filters/tests/debug must meter 18-doubling DAG expansion.
+    for tail in [
+        "{{ [ns.a] | join(',') | length }}",
+        "{{ ns.a | pprint | length }}",
+        "{{ ns.a | e | length }}",
+        "{{ ns.a | escape | length }}",
+        "{{ ns.a | safe | length }}",
+        r#"{{ "%s" | format(ns.a) | length }}"#,
+        "{{ ns.a | lower | length }}",
+        "{{ ns.a | upper | length }}",
+        "{{ ns.a | title | length }}",
+        "{{ ns.a | capitalize | length }}",
+        "{{ ns.a | replace('x', 'y') | length }}",
+        "{{ ns.a | indent(2) | length }}",
+        "{{ ns.a | split(',') | length }}",
+        "{{ ns.a | lines | length }}",
+        "{{ ns.a is startingwith('x') }}",
+        "{{ ns.a is endingwith('x') }}",
+        "{{ debug(ns.a) | length }}",
+    ] {
+        let src = format!(
+            "{{% set ns = namespace(a=[1, 1]) %}}{{% for _ in range(18) %}}{{% set ns.a = [ns.a, ns.a] %}}{{% endfor %}}{tail}"
+        );
+        let tpl = ChatTemplate::from_source(&src, false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("DAG must fail in {tail}"));
+        match err {
+            Error::Template(msg) => {
+                assert!(msg.to_lowercase().contains("fuel"), "expected fuel error for {tail}, got: {msg}");
+            }
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+
+    // 2. Printf format width > 65,536 and indent width > 65,536 must be rejected before allocation.
+    for src in [
+        r#"{{ "%70000s" | format("a") | length }}"#,
+        r#"{{ "a" | indent(70000, first=true) | length }}"#,
+    ] {
+        let tpl = ChatTemplate::from_source(src, false, Dict::new()).expect("compile");
+        assert!(tpl.render(&[], &opts).is_err(), "oversized width must fail: {src}");
+    }
+}
+
+#[test]
+fn r2_h3_sameas_uses_builtin_object_identity() {
+    let opts = RenderOptions::default();
+    let tpl = ChatTemplate::from_source(
+        "{% set a = [1] %}{% set b = [1] %}{{ a is sameas b }}|{{ a is sameas a }}|{{ false is sameas false }}|{{ 0 is sameas false }}|{{ 1 is sameas 1.0 }}|{{ none is sameas none }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(tpl.render(&[], &opts).expect("render sameas"), "False|True|True|False|False|True");
+}
+
+#[test]
+fn r2_h4_py_text_streaming_enforces_repr_byte_limit() {
+    // 100 references to a 100 KB NUL string expand 4x under py_repr (~40 MB > 32 MiB cap).
+    let mut msg = Dict::new();
+    msg.insert("role".into(), Value::str("user"));
+    msg.insert("content".into(), Value::str("\0".repeat(100_000)));
+    let msgs = vec![Value::Dict(msg)];
+    let opts = RenderOptions::default();
+
+    let sanity = ChatTemplate::from_source("{{ messages[0].content | length }}", false, Dict::new()).expect("compile");
+    assert_eq!(sanity.render(&msgs, &opts).expect("sanity check"), "100000");
+
+    let tpl = ChatTemplate::from_source("{{ ([messages[0].content] * 100) | string | length }}", false, Dict::new())
+        .expect("compile");
+    let err = tpl.render(&msgs, &opts).expect_err("40 MB py_repr must fail closed at 32 MiB ceiling");
+    match err {
+        Error::Template(msg) => {
+            assert!(msg.contains("byte limit"), "expected byte limit error, got: {msg}");
+        }
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+}
+
+#[test]
+fn r2_m1_sort_meters_comparisons_and_prefolds_keys() {
+    let opts = RenderOptions::default();
+
+    // 1. Verify case-insensitive and case-sensitive sort semantics.
+    let sem_tpl = ChatTemplate::from_source(
+        r#"{{ ["b", "A", "c", "B"] | sort | tojson }}|{{ ["b", "A", "c", "B"] | sort(case_sensitive=true) | tojson }}"#,
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(sem_tpl.render(&[], &opts).expect("sort semantics"), r#"["A", "b", "B", "c"]|["A", "B", "b", "c"]"#);
+
+    // 2. Burn ~9.6M fuel so ~400K remains: enough for from_jinja_fueled on 20,000 ints (~320K),
+    // but NOT enough once stable_merge_sort meters ~280K comparisons.
+    let burn = "{% for _ in range(1600) %}{% for _ in range(2000) %}{% endfor %}{% endfor %}";
+    let check_burn = ChatTemplate::from_source(&format!("{burn}ok"), false, Dict::new()).expect("compile");
+    assert_eq!(check_burn.render(&[], &opts).expect("burn alone must succeed"), "ok");
+
+    let tpl = ChatTemplate::from_source(&format!("{burn}{{{{ ([1] * 20000) | sort | length }}}}"), false, Dict::new())
+        .expect("compile");
+    let err = tpl.render(&[], &opts).expect_err("sort comparisons must consume fuel");
+    match err {
+        Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got: {msg}"),
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+
+    // 3. Large repeated string sort must exhaust fuel cleanly instead of allocating gigabytes of folded keys.
+    let big_str_sort = ChatTemplate::from_source(
+        "{% set s = 'A' * 100000 %}{{ ([s] * 4000) | sort | length }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    let big_err = big_str_sort.render(&[], &opts).expect_err("4000x 100KB string sort must exhaust fuel");
+    match big_err {
+        Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got: {msg}"),
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+}
+
+#[test]
+fn r2_h1_h2_h3_h4_adversarial_cycles_huge_repros_and_unit_bounds() {
+    let opts = RenderOptions::default();
+
+    // 1. Full R2 H1/H2 huge-width and 10 GB join repros fail closed without allocating.
+    for src in [
+        r#"{{ "{:10000000000}".format("a") | length }}"#,
+        r#"{{ "{:0>10000000000}".format("a") | length }}"#,
+        r#"{{ "{:.10000000000f}".format(1.0) | length }}"#,
+        r#"{{ "%10000000000s" | format("a") | length }}"#,
+        r#"{{ "a" | indent(10000000000, first=true) | length }}"#,
+        "{% set s = 'a' * 1000000 %}{{ ''.join([s] * 10000) | length }}",
+        "{% set s = 'a' * 1000000 %}{{ ([s] * 10000) | join('') | length }}",
+        "{% set s = 'a' * 100000 %}{{ s.replace('', 'b' * 1000) | length }}",
+        "{% set s = 'a' * 100000 %}{{ s | replace('', 'b' * 1000) | length }}",
+    ] {
+        let tpl = ChatTemplate::from_source(src, false, Dict::new()).expect("compile");
+        assert!(tpl.render(&[], &opts).is_err(), "adversarial huge allocation must fail: {src}");
+    }
+
+    // 2. Cyclic Namespace graphs must fail cleanly (nesting depth) on every guarded method, filter, test, and debug,
+    // while `is sameas` resolves in O(1) via object identity without recursing.
+    let cycle_setup = "{% set ns = namespace() %}{% set ns.a = ns %}";
+    let sameas_tpl = ChatTemplate::from_source(
+        &format!("{cycle_setup}{{% set ns2 = namespace() %}}{{% set ns2.a = ns2 %}}{{{{ ns is sameas ns }}}}|{{{{ ns is sameas ns2 }}}}"),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(sameas_tpl.render(&[], &opts).expect("cyclic sameas"), "True|False");
+
+    for tail in [
+        "{{ ','.join([ns]) }}",
+        "{{ '{}'.format(ns) }}",
+        "{{ [ns].count(ns) }}",
+        "{{ {'k': 1}.get(ns) }}",
+        "{{ [ns] | join(',') }}",
+        "{{ [1, 2] | join(ns) }}",
+        "{{ ns | pprint }}",
+        "{{ ns | e }}",
+        "{{ ns | escape }}",
+        "{{ ns | safe }}",
+        r#"{{ "%s" | format(ns) }}"#,
+        "{{ ns | lower }}",
+        "{{ ns | upper }}",
+        "{{ ns | title }}",
+        "{{ ns | capitalize }}",
+        "{{ ns | replace('a', 'b') }}",
+        "{{ 'abc' | replace(ns, 'b') }}",
+        "{{ ns | indent(2) }}",
+        "{{ ns | split(',') }}",
+        "{{ 'a,b' | split(ns) }}",
+        "{{ ns | lines }}",
+        "{{ [ns, ns] | min }}",
+        "{{ [ns, ns] | max }}",
+        "{{ [{'k': ns}] | groupby('k') | length }}",
+        "{{ ns is startingwith('x') }}",
+        "{{ ns is endingwith('x') }}",
+        "{{ ns is eq(ns) }}",
+        "{{ ns is ne(ns) }}",
+        "{{ debug(ns) }}",
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{cycle_setup}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("cyclic Namespace must fail closed in {tail}"));
+        match err {
+            Error::Template(msg) => {
+                assert!(
+                    msg.contains("nesting depth") || msg.to_lowercase().contains("fuel"),
+                    "unexpected error for cyclic {tail}: {msg}"
+                );
+            }
+            other => panic!("expected Error::Template for cyclic {tail}, got: {other:?}"),
+        }
+    }
+
+    // debug() with no arguments must not traverse cyclic Namespace in scope.
+    let debug_zero = ChatTemplate::from_source(&format!("{cycle_setup}{{{{ debug() }}}}"), false, Dict::new())
+        .expect("compile");
+    assert_eq!(debug_zero.render(&[], &opts).expect("debug() with cyclic scope"), "<template state>");
+
+    // 3. 28-doubling DAG (~536M leaves) fails via fuel exhaustion on all guarded methods/filters/tests,
+    // and resolves O(1) on `sameas`.
+    let dag28 = "{% set ns = namespace(a=[1, 1]) %}{% for _ in range(28) %}{% set ns.a = [ns.a, ns.a] %}{% endfor %}";
+    let dag_sameas = ChatTemplate::from_source(&format!("{dag28}{{{{ ns.a is sameas ns.a }}}}"), false, Dict::new())
+        .expect("compile");
+    assert_eq!(dag_sameas.render(&[], &opts).expect("DAG sameas"), "True");
+
+    for tail in [
+        "{{ ','.join([ns.a]) | length }}",
+        "{{ '{}'.format(ns.a) | length }}",
+        "{{ [ns.a].count(ns.a) }}",
+        "{{ [ns.a] | join(',') | length }}",
+        "{{ ns.a | pprint | length }}",
+        "{{ ns.a | e | length }}",
+        r#"{{ "%s" | format(ns.a) | length }}"#,
+        "{{ ns.a | lower | length }}",
+        "{{ ns.a | replace('x', 'y') | length }}",
+        "{{ ns.a is startingwith('x') }}",
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{dag28}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("28-doubling DAG must hit fuel in {tail}"));
+        match err {
+            Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got for {tail}: {msg}"),
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+
+    // 4. Huge lazy sequence (134M elements via chain doubling) and 100M repeated list hit fuel in count/startswith.
+    for src in [
+        "{% set ns = namespace(a=[1]) %}{% for _ in range(27) %}{% set ns.a = ns.a | chain(ns.a) %}{% endfor %}{{ ns.a.count(2) }}",
+        r#"{% set ns = namespace(a=['b']) %}{% for _ in range(27) %}{% set ns.a = ns.a | chain(ns.a) %}{% endfor %}{{ "a".startswith(ns.a) }}"#,
+        r#"{{ "a".startswith(["b"] * 100000000) }}"#,
+        r#"{{ "a".endswith(["b"] * 100000000) }}"#,
+    ] {
+        let tpl = ChatTemplate::from_source(src, false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("huge sequence must fail: {src}"));
+        match err {
+            Error::Template(msg) => {
+                assert!(
+                    msg.to_lowercase().contains("fuel") || msg.contains("too large"),
+                    "unexpected error for {src}: {msg}"
+                );
+            }
+            other => panic!("expected Error::Template for {src}, got: {other:?}"),
+        }
+    }
+
+    // 5. Legitimate formatting, join, replace, indent, split, min/max, and groupby continue working faithfully.
+    let valid_tpl = ChatTemplate::from_source(
+        concat!(
+            r#"{{ "{0}:{name}:{1:04d}".format("k", 7, name="v") }}|"#,
+            r#"{{ "%04d:%s" | format(7, "ok") }}|"#,
+            r#"{{ "%(k)s" | format({"k": "v"}) }}|"#,
+            r#"{{ ", ".join(["a", "b"]) }}|"#,
+            r#"{{ [{"n": "x"}, {"n": "y"}] | join("-", attribute="n") }}|"#,
+            r#"{{ "a\nb" | indent(2) }}|"#,
+            r#"{{ [3, 1, 2] | min }}-{{ [3, 1, 2] | max }}|"#,
+            r#"{{ [{"c": "a", "v": 1}, {"c": "A", "v": 2}] | groupby("c") | length }}"#
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(
+        valid_tpl.render(&[], &opts).expect("valid template features"),
+        "k:v:0007|0007:ok|v|a, b|x-y|a\n  b|1-3|1"
+    );
+
+    // 6. Direct unit tests for streaming qwen4::py_repr_with_limit and py_str_with_limit.
+    let val = pyjson::loads(r#"{"a": ["\u0000\u0000", 1, true]}"#).expect("parse");
+    let exact = crucible_chat::qwen4::py_repr(&val);
+    assert_eq!(crucible_chat::qwen4::py_repr_with_limit(&val, exact.len(), 16).expect("at exact cap"), exact);
+    let too_big = crucible_chat::qwen4::py_repr_with_limit(&val, exact.len() - 1, 16).expect_err("cap - 1 must fail");
+    assert!(too_big.is_output_too_large(), "{too_big:?}");
+    let str_val = Value::str("abcd");
+    assert_eq!(crucible_chat::qwen4::py_str_with_limit(&str_val, 4, 16).expect("str exact"), "abcd");
+    assert!(crucible_chat::qwen4::py_str_with_limit(&str_val, 3, 16).expect_err("str cap - 1").is_output_too_large());
+
+    let mut deep = Value::Int(1);
+    for _ in 0..20 {
+        deep = Value::List(vec![deep]);
+    }
+    let too_deep = crucible_chat::qwen4::py_repr_with_limit(&deep, 4096, 16).expect_err("depth 20 > 16 must fail");
+    assert!(too_deep.is_too_deep(), "{too_deep:?}");
+}

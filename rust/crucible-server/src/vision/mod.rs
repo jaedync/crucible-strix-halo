@@ -405,6 +405,9 @@ impl VisionSettings {
                 return Err("vision: family downsample_ratio and per_image_max_tokens must be nonnegative".into());
             }
             if downsample_ratio == 0 {
+                if base.layout == VisionLayout::DeepseekV41 {
+                    return Err("vision: deepseekv41 layout requires positive downsample_ratio".into());
+                }
                 if unit != base.unit {
                     return Err("vision: family.unit does not match the image token".into());
                 }

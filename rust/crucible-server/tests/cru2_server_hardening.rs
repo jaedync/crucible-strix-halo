@@ -225,3 +225,12 @@ fn r1_m2_vision_read_json_enforces_structural_node_limits() {
     );
     let _ = std::fs::remove_dir_all(&idx_dir);
 }
+
+#[test]
+fn r2_l1_vision_settings_rejects_zero_downsample_ratio_for_deepseek_layout() {
+    let raw = r#"{"family": {"layout": "deepseek_aligner", "downsample_ratio": 0, "per_image_max_tokens": 0}}"#;
+    let val = crucible_chat::pyjson::loads(raw).expect("parse json");
+    let err = VisionSettings::from_value(&val)
+        .expect_err("deepseek_aligner layout with downsample_ratio=0 must be rejected");
+    assert!(err.contains("downsample_ratio"), "unexpected error: {err}");
+}

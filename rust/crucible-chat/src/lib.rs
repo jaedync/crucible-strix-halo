@@ -19,6 +19,7 @@ pub mod qwen4;
 pub mod reply_marks;
 pub mod surrogates;
 pub mod template;
+mod template_guards;
 pub mod thinking;
 pub mod tiktoken;
 pub mod tokenizer;

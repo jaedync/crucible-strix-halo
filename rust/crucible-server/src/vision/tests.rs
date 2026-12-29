@@ -10,13 +10,17 @@ mod properties;
 
 #[test]
 fn explicit_deepseek_grid_settings_survive_serialization() {
-    for family in [
-        VisionFamily { unit: UNIT, ..DEEPSEEKV41_VISION },
-        VisionFamily { downsample_ratio: 0, per_image_max_tokens: 0, ..DEEPSEEKV41_VISION },
-    ] {
-        let settings = VisionSettings { family, ..VisionSettings::default() };
-        assert_eq!(VisionSettings::from_value(&settings.to_value()), Ok(settings));
-    }
+    let settings = VisionSettings {
+        family: VisionFamily { unit: UNIT, ..DEEPSEEKV41_VISION },
+        ..VisionSettings::default()
+    };
+    assert_eq!(VisionSettings::from_value(&settings.to_value()), Ok(settings));
+
+    let zero_ds = VisionSettings {
+        family: VisionFamily { downsample_ratio: 0, per_image_max_tokens: 0, ..DEEPSEEKV41_VISION },
+        ..VisionSettings::default()
+    };
+    assert!(VisionSettings::from_value(&zero_ds.to_value()).is_err());
 }
 
 #[test]

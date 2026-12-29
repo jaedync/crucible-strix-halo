@@ -10,7 +10,7 @@ use crate::inkling2;
 use crate::muse_glimmer;
 use crate::pyjson::{self, DumpOptions, LoadOptions};
 use crate::pystr;
-use crate::qwen4::{prepare_chat_inputs, py_str, template_effort};
+use crate::qwen4::{prepare_chat_inputs, py_repr_with_limit, py_str_with_limit, template_effort, PyReprLimitError};
 use crate::surrogates;
 use crate::tools::hy4;
 use crate::value::{py_cmp_num, Dict, Value};
@@ -26,8 +26,8 @@ use std::sync::LazyLock;
 const RAISE_MARKER: &str = "\u{0}crucible-raise\u{0}";
 const MAX_TOJSON_INDENT: i64 = 16;
 const MAX_TOJSON_SEPARATOR_BYTES: usize = 16;
-const MAX_TOJSON_OUTPUT_BYTES: usize = 32 << 20;
-const MAX_JINJA_DEPTH: usize = 128;
+pub(crate) const MAX_TOJSON_OUTPUT_BYTES: usize = 32 << 20;
+pub(crate) const MAX_JINJA_DEPTH: usize = 128;
 /// Fuel charged per converted Jinja node to stop shared-Arc DAG expansion before heap exhaustion.
 const FROM_JINJA_NODE_FUEL: u64 = 16;
 /// Generous fuel budget for legitimate multi-hundred-kilotoken prompts while stopping tight adversarial loops.
@@ -159,7 +159,7 @@ pub fn from_jinja(value: &JValue) -> std::result::Result<Value, minijinja::Error
     from_jinja_inner(None, value, 0)
 }
 
-fn from_jinja_fueled(state: &State, value: &JValue) -> std::result::Result<Value, minijinja::Error> {
+pub(crate) fn from_jinja_fueled(state: &State, value: &JValue) -> std::result::Result<Value, minijinja::Error> {
     from_jinja_inner(Some(state), value, 0)
 }
 
@@ -213,14 +213,12 @@ fn from_jinja_inner(state: Option<&State>, value: &JValue, depth: usize) -> std:
                         k.to_string()
                     }
                     None => {
-                        let text = py_str(&from_jinja_inner(state, &key, depth + 1)?);
-                        if let Some(state) = state {
-                            let extra = (text.len() as u64) / 64;
-                            if extra > 0 {
-                                state.consume_fuel(extra)?;
-                            }
+                        let key_val = from_jinja_inner(state, &key, depth + 1)?;
+                        match state {
+                            Some(st) => py_str_fueled(st, &key_val)?,
+                            None => py_str_with_limit(&key_val, MAX_TOJSON_OUTPUT_BYTES, MAX_JINJA_DEPTH)
+                                .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?,
                         }
-                        text
                     }
                 };
                 d.insert(key, from_jinja_inner(state, &item, depth + 1)?);
@@ -236,19 +234,81 @@ fn from_jinja_inner(state: Option<&State>, value: &JValue, depth: usize) -> std:
     })
 }
 
-/// Python str() of a template value, metered against template fuel and nesting depth.
-fn py_text(state: &State, value: &JValue) -> std::result::Result<String, minijinja::Error> {
+/// Compute the remaining output byte ceiling (`min(remaining_fuel * 64, MAX_TOJSON_OUTPUT_BYTES)`).
+pub(crate) fn output_byte_budget(state: &State) -> (Option<u64>, usize, usize) {
+    let remaining_fuel = state.fuel_levels().map(|(_, rem)| rem);
+    let remaining_bytes =
+        remaining_fuel.map_or(MAX_TOJSON_OUTPUT_BYTES, |rem| usize::try_from(rem.saturating_mul(64)).unwrap_or(usize::MAX));
+    let max_bytes = remaining_bytes.min(MAX_TOJSON_OUTPUT_BYTES);
+    (remaining_fuel, remaining_bytes, max_bytes)
+}
+
+/// Map a byte-limit overflow to `OutOfFuel` when fuel-limited, otherwise `InvalidOperation`.
+pub(crate) fn byte_limit_error(state: &State, detail: &str) -> minijinja::Error {
+    let (remaining_fuel, remaining_bytes, _) = output_byte_budget(state);
+    if remaining_bytes <= MAX_TOJSON_OUTPUT_BYTES {
+        if let Some(rem) = remaining_fuel {
+            let _ = state.consume_fuel(rem.max(1));
+        }
+        minijinja::Error::new(ErrorKind::OutOfFuel, detail.to_string())
+    } else {
+        minijinja::Error::new(ErrorKind::InvalidOperation, detail.to_string())
+    }
+}
+
+fn map_py_repr_error(state: &State, err: PyReprLimitError) -> minijinja::Error {
+    if err.is_output_too_large() {
+        byte_limit_error(state, &err.to_string())
+    } else {
+        minijinja::Error::new(ErrorKind::InvalidOperation, err.to_string())
+    }
+}
+
+/// Streaming bounded `py_str` metered against template fuel and byte ceiling.
+pub(crate) fn py_str_fueled(state: &State, val: &Value) -> std::result::Result<String, minijinja::Error> {
+    let (_, _, max_bytes) = output_byte_budget(state);
+    let text = py_str_with_limit(val, max_bytes, MAX_JINJA_DEPTH).map_err(|e| map_py_repr_error(state, e))?;
+    state.consume_fuel((text.len() as u64 / 64).max(1))?;
+    Ok(text)
+}
+
+/// Streaming bounded `py_repr` metered against template fuel and byte ceiling.
+pub(crate) fn py_repr_fueled(state: &State, val: &Value) -> std::result::Result<String, minijinja::Error> {
+    let (_, _, max_bytes) = output_byte_budget(state);
+    let text = py_repr_with_limit(val, max_bytes, MAX_JINJA_DEPTH).map_err(|e| map_py_repr_error(state, e))?;
+    state.consume_fuel((text.len() as u64 / 64).max(1))?;
+    Ok(text)
+}
+
+/// Python str() of a template value bounded by `min(cap_bytes, remaining byte budget)`.
+pub(crate) fn py_text_bounded(
+    state: &State,
+    value: &JValue,
+    cap_bytes: usize,
+) -> std::result::Result<String, minijinja::Error> {
     if value.is_undefined() {
         return Ok(String::new());
     }
+    let (_, _, budget_bytes) = output_byte_budget(state);
+    let max_bytes = budget_bytes.min(cap_bytes);
     if let Some(s) = value.as_str() {
+        if s.len() > max_bytes {
+            return Err(byte_limit_error(state, "string output exceeds byte limit"));
+        }
         state.consume_fuel((s.len() as u64 / 64).max(1))?;
         return Ok(s.to_string());
     }
     let val = from_jinja_fueled(state, value)?;
-    let text = py_str(&val);
+    let (_, _, after_budget) = output_byte_budget(state);
+    let limit = after_budget.min(cap_bytes);
+    let text = py_str_with_limit(&val, limit, MAX_JINJA_DEPTH).map_err(|e| map_py_repr_error(state, e))?;
     state.consume_fuel((text.len() as u64 / 64).max(1))?;
     Ok(text)
+}
+
+/// Python str() of a template value, metered against template fuel, byte ceiling, and nesting depth.
+pub(crate) fn py_text(state: &State, value: &JValue) -> std::result::Result<String, minijinja::Error> {
+    py_text_bounded(state, value, MAX_TOJSON_OUTPUT_BYTES)
 }
 
 fn strip_chars<'a>(text: &'a str, chars: Option<&str>) -> &'a str {
@@ -267,7 +327,7 @@ fn environment() -> Environment<'static> {
         .build()
         .expect("the default delimiters");
     env.set_syntax(syntax);
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    crate::template_guards::install(&mut env);
     env.set_formatter(|out, state, value| {
         let text = py_text(state, value)?;
         out.write_str(&text).map_err(|e| minijinja::Error::new(ErrorKind::WriteFailure, e.to_string()))
@@ -419,7 +479,6 @@ fn environment() -> Environment<'static> {
     env.add_filter("string", |state: &State, value: JValue| -> std::result::Result<String, minijinja::Error> {
         py_text(state, &value)
     });
-    env.add_test("sameas", |a: JValue, b: JValue| a.kind() == b.kind() && a == b);
     env.add_filter("unique", unique_filter);
     env.add_filter(
         "sort",
@@ -430,35 +489,30 @@ fn environment() -> Environment<'static> {
             kwargs.assert_all_used()?;
             let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
             for item in value.try_iter()? {
+                state.consume_fuel(1)?;
                 let key_j = match attribute.as_deref() {
                     Some(attr) => item.get_attr(attr)?,
                     None => item.clone(),
                 };
-                let key_v = from_jinja_fueled(state, &key_j)?;
+                let key_v = fold_sort_key(state, from_jinja_fueled(state, &key_j)?, case_sensitive)?;
                 entries.push((item, JValue::from(()), key_v));
             }
-            let sorted = stable_merge_sort(entries, case_sensitive, reverse)?;
+            let sorted = stable_merge_sort(state, entries, reverse)?;
             Ok(JValue::from(sorted.into_iter().map(|(item, _, _)| item).collect::<Vec<_>>()))
         },
     );
     env
 }
 
-fn dumps_tojson_fueled(
+pub(crate) fn dumps_tojson_fueled(
     state: &State,
     value: &Value,
     options: &DumpOptions,
 ) -> std::result::Result<String, minijinja::Error> {
-    let remaining_fuel = state.fuel_levels().map(|(_, rem)| rem);
-    let remaining_bytes =
-        remaining_fuel.map_or(MAX_TOJSON_OUTPUT_BYTES, |rem| usize::try_from(rem.saturating_mul(64)).unwrap_or(usize::MAX));
-    let max_bytes = remaining_bytes.min(MAX_TOJSON_OUTPUT_BYTES);
+    let (_, _, max_bytes) = output_byte_budget(state);
     let rendered = pyjson::dumps_with_limit(value, options, max_bytes, MAX_JINJA_DEPTH).map_err(|e| {
-        if e.is_output_too_large() && remaining_bytes <= MAX_TOJSON_OUTPUT_BYTES {
-            if let Some(rem) = remaining_fuel {
-                let _ = state.consume_fuel(rem.max(1));
-            }
-            minijinja::Error::new(ErrorKind::OutOfFuel, e.to_string())
+        if e.is_output_too_large() {
+            byte_limit_error(state, &e.to_string())
         } else {
             minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string())
         }
@@ -655,36 +709,71 @@ fn dictsort_filter(
     };
     let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
     for k in value.try_iter()? {
+        state.consume_fuel(1)?;
         let v = value.get_item(&k)?;
-        let sort_val = from_jinja_fueled(state, if by_key { &k } else { &v })?;
+        let raw_val = from_jinja_fueled(state, if by_key { &k } else { &v })?;
+        let sort_val = fold_sort_key(state, raw_val, case_sensitive)?;
         entries.push((k, v, sort_val));
     }
-    let sorted = stable_merge_sort(entries, case_sensitive, reverse)?;
+    let sorted = stable_merge_sort(state, entries, reverse)?;
     Ok(JValue::from(sorted.into_iter().map(|(k, v, _)| JValue::from(vec![k, v])).collect::<Vec<_>>()))
 }
 
-fn py_cmp_value(
+/// Pre-fold a top-level string sort key once (matching Jinja2 `sort`/`dictsort` case-insensitivity) with fuel/byte caps.
+pub(crate) fn fold_sort_key(
+    state: &State,
+    key: Value,
+    case_sensitive: bool,
+) -> std::result::Result<Value, minijinja::Error> {
+    if case_sensitive {
+        return Ok(key);
+    }
+    match key {
+        Value::Str(s) => {
+            let (_, _, max_bytes) = output_byte_budget(state);
+            if s.len() > max_bytes {
+                return Err(byte_limit_error(state, "sort key exceeds byte limit"));
+            }
+            let folded = s.to_lowercase();
+            if folded.len() > max_bytes {
+                return Err(byte_limit_error(state, "sort key exceeds byte limit"));
+            }
+            state.consume_fuel((folded.len() as u64 / 64).max(1))?;
+            Ok(Value::Str(folded))
+        }
+        other => Ok(other),
+    }
+}
+
+pub(crate) fn py_cmp_value(
+    state: &State,
     a: &Value,
     b: &Value,
-    case_sensitive: bool,
+    depth: usize,
 ) -> std::result::Result<std::cmp::Ordering, minijinja::Error> {
     use std::cmp::Ordering;
+    if depth > MAX_JINJA_DEPTH {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("sort value exceeds maximum nesting depth of {MAX_JINJA_DEPTH}"),
+        ));
+    }
+    state.consume_fuel(1)?;
     let is_num = |v: &Value| matches!(v, Value::Bool(_) | Value::Int(_) | Value::Big(_) | Value::Float(_));
     if is_num(a) && is_num(b) {
         return Ok(py_cmp_num(a, b).unwrap_or(Ordering::Equal));
     }
     match (a, b) {
         (Value::Str(x), Value::Str(y)) => {
-            if case_sensitive {
-                Ok(surrogates::py_cmp(x, y))
-            } else {
-                Ok(surrogates::py_cmp(&x.to_lowercase(), &y.to_lowercase()))
+            let extra = (x.len().min(y.len()) as u64) / 64;
+            if extra > 0 {
+                state.consume_fuel(extra)?;
             }
+            Ok(surrogates::py_cmp(x, y))
         }
         (Value::List(xs), Value::List(ys)) => {
             for (x, y) in xs.iter().zip(ys.iter()) {
-                // Jinja2 do_dictsort only lowercases top-level str values, not nested list elements.
-                let ord = py_cmp_value(x, y, true)?;
+                let ord = py_cmp_value(state, x, y, depth + 1)?;
                 if ord != Ordering::Equal {
                     return Ok(ord);
                 }
@@ -698,9 +787,9 @@ fn py_cmp_value(
     }
 }
 
-fn stable_merge_sort(
+pub(crate) fn stable_merge_sort(
+    state: &State,
     mut entries: Vec<(JValue, JValue, Value)>,
-    case_sensitive: bool,
     reverse: bool,
 ) -> std::result::Result<Vec<(JValue, JValue, Value)>, minijinja::Error> {
     use std::cmp::Ordering;
@@ -709,13 +798,13 @@ fn stable_merge_sort(
         return Ok(entries);
     }
     let right_half = entries.split_off(len / 2);
-    let left = stable_merge_sort(entries, case_sensitive, reverse)?;
-    let right = stable_merge_sort(right_half, case_sensitive, reverse)?;
+    let left = stable_merge_sort(state, entries, reverse)?;
+    let right = stable_merge_sort(state, right_half, reverse)?;
     let mut out = Vec::with_capacity(len);
     let mut li = left.into_iter().peekable();
     let mut ri = right.into_iter().peekable();
     while let (Some(l), Some(r)) = (li.peek(), ri.peek()) {
-        let ord = py_cmp_value(&l.2, &r.2, case_sensitive)?;
+        let ord = py_cmp_value(state, &l.2, &r.2, 0)?;
         let take_left = if reverse { ord != Ordering::Less } else { ord != Ordering::Greater };
         if take_left {
             out.push(li.next().expect("peeked"));
