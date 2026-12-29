@@ -65,7 +65,7 @@ class Trace:
         object.__setattr__(self, 'prompt', tuple(self.prompt))
         object.__setattr__(self, 'completion', tuple(self.completion))
         object.__setattr__(self, 'tokens', self.prompt + self.completion)
-        if any(not isinstance(i, int) or not 0 <= i < self.vocab_size for i in self.tokens):
+        if any(isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < self.vocab_size for i in self.tokens):
             raise ValueError("Invalid token ID")
         if self.mask is None:
             object.__setattr__(self, 'mask', bytes(len(self.prompt)) + b'\1' * len(self.completion))
@@ -79,6 +79,9 @@ class Trace:
     @property
     def full_hash64(self):
         return _digest(struct.pack(f"<{len(self.tokens)}I", *self.tokens))
+
+    def has_targets(self):
+        return self.mask.find(1, 1) >= 0
 
     def require_public(self):
         if self.public is not True:

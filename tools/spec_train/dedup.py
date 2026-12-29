@@ -7,8 +7,8 @@ from itertools import groupby
 THINK = (248068, 248069)
 
 
-def _visible(tokens, markers):
-    """Indices outside complete think spans. Keep an unmatched opener literal."""
+def _visible(tokens, markers, *, keep_unclosed=True):
+    """Keep unfinished reasoning for supervision, but not for root matching."""
     if not markers or markers[0] not in tokens:
         return range(len(tokens))
     kept = []
@@ -20,7 +20,7 @@ def _visible(tokens, markers):
             kept.append(i)
         elif token == markers[1]:
             start = None
-    if start is not None:
+    if keep_unclosed and start is not None:
         kept.extend(range(start, len(tokens)))
     return kept
 
@@ -81,21 +81,25 @@ def deduplicate(traces, *, markers=THINK):
     rows = sorted(traces, key=_session)
     for row in rows:
         row.require_public()
+    # Position zero has no seed. A seed-only retry must not transfer its
+    # mask to a longer turn. Stripping can also remove the last target.
+    eligible = (row for row in rows if row.has_targets())
     result = []
-    for _, grouped in groupby(rows, key=_session):
+    for _, grouped in groupby(eligible, key=_session):
         # Claim raw prefixes first: a hidden span also belongs to just one
         # child when several continuations copy their parent's full mask.
         raw = _claim_visible(grouped, None)
-        result.extend(_merge_prefixes(_claim_visible(raw, markers)))
+        merged = _merge_prefixes(_claim_visible(raw, markers))
+        result.extend(row for row in merged if row.has_targets())
     return result
 
 
 def _root(trace, markers, width):
-    # Include the completion when the prompt ends inside a think span.
-    positions = _visible(trace.tokens, markers)
+    # Root identity must not depend on whether generation reached </think>.
     first = trace.mask.find(1)
-    end = min(first, len(trace.prompt)) if first > 0 else len(trace.prompt)
-    return tuple(trace.tokens[i] for i in positions[:width] if i < end)
+    prompt = trace.prompt[:first] if first > 0 else trace.prompt
+    positions = _visible(prompt, markers, keep_unclosed=False)
+    return tuple(prompt[i] for i in positions[:width])
 
 
 def _groups(rows, markers, width):
@@ -113,9 +117,12 @@ def _groups(rows, markers, width):
     sessions = {}
     first = None
     for i in sorted(parents, key=roots.__getitem__):
-        if first is None or not _prefix(roots[first], roots[i]):
-            first = i
-        parents[find(i)] = find(first)
+        # An empty root gives no evidence of a shared prompt. An explicit
+        # session can still link it to a related turn.
+        if roots[i]:
+            if first is None or not _prefix(roots[first], roots[i]):
+                first = i
+            parents[find(i)] = find(first)
         if rows[i].session:
             other = sessions.setdefault(_session(rows[i]), i)
             parents[find(i)] = find(other)

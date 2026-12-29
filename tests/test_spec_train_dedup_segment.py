@@ -2,8 +2,10 @@
 import os
 import random
 import struct
+import sys
 from concurrent.futures import CancelledError
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -23,6 +25,108 @@ GOLDEN_FRAME = bytes.fromhex(
 
 def turn(prompt=(1,), output=(2,), **kwargs):
     return dct.Trace(tuple(prompt), tuple(output), public=True, **kwargs)
+
+
+def test_unfinished_think_prompt_stays_with_stripped_continuation():
+    stopped = turn([8, 20, 248068], [99, 100])
+    later = turn([8, 20, 248068, 248069, 30, 248068], [88, 248069, 40])
+    for pair in ([stopped, later], [later, stopped]):
+        assert sorted(map(len, dedup.split(pair))) == [0, 2]
+    assert stopped in dedup.deduplicate([stopped, later])
+
+
+@pytest.mark.parametrize('prompt', [(), (248068, 77, 248069)])
+def test_empty_root_cannot_join_unrelated_sessions(prompt):
+    rows = [turn([i, 20], [42]) for i in range(1, 200)]
+    train, held = dedup.split(rows)
+    assert train and held
+    extra = turn(prompt, [99])
+    mixed = dedup.split([extra, *rows])
+    assert [[r for r in group if r != extra] for group in mixed] == [train, held]
+
+
+def test_stripped_retry_fuzz_only_emits_supervised_targets():
+    rng = random.Random(31415)
+    for _ in range(100):
+        root = [rng.randrange(100)]
+        answer = [rng.randrange(100) for _ in range(rng.randint(1, 8))]
+        original = turn(root + [248068], [17, 248069, *answer])
+        rows = [original, turn(root, answer), turn([150], []), turn([], [31])]
+        rng.shuffle(rows)
+        assert dedup.deduplicate(rows) == [original]
+
+
+@pytest.mark.parametrize('mask', [bytes(2), bytes([1, 0])])
+def test_store_requires_seed_and_target(tmp_path, mask):
+    with pytest.raises(ValueError, match='supervised target'):
+        segment.Store(tmp_path).append(turn(mask=mask), np.zeros((1, 1, 1, 2, 1), dtype='<u2'))
+
+
+@pytest.mark.parametrize('prompt,output', [([True], [1]), ([1], [False])])
+def test_boolean_is_not_a_token(prompt, output):
+    with pytest.raises(ValueError, match='token ID'):
+        turn(prompt, output)
+
+
+def test_recover_final_tail_respects_newer_commit(tmp_path, monkeypatch):
+    stale = segment.Store(tmp_path)
+    store = segment.Store(tmp_path)
+    taps = np.zeros((1, 1, 1, 2, 1), dtype='<u2')
+    store.append(turn(), taps)
+    path, = tmp_path.glob('*.tsv2')
+    committed = path.read_bytes()
+    with path.open('ab') as stream:
+        stream.write(committed[:72])
+    with pytest.raises(ValueError, match='length'):
+        store.snapshot()
+    syncs = []
+    sync = os.fdatasync
+    monkeypatch.setattr(os, 'fdatasync', lambda fd: syncs.append(sync(fd)))
+    stale.recover()
+    assert stale.snapshot() == store.snapshot() and path.read_bytes() == committed
+    stale.recover()
+    assert len(syncs) == 1
+    path.write_bytes(committed[:-1])
+    with pytest.raises(ValueError, match='Truncated'):
+        stale.recover()
+
+
+def test_trace_only_reader_checks_header_tail_and_padding(tmp_path):
+    store = segment.Store(tmp_path)
+    store.append(turn(), np.zeros((1, 1, 1, 2, 64), dtype='<u2'))
+    path, = tmp_path.glob('*.tsv2')
+    raw = path.read_bytes()
+    for offset in [0, 8, 16, 44, 60, 320, -1]:
+        damaged = bytearray(raw)
+        damaged[offset] ^= 1
+        path.write_bytes(damaged)
+        with pytest.raises(ValueError):
+            list(store.iter_traces())
+    path.write_bytes(raw[:320] + CANARY_BYTES + raw[320+len(CANARY_BYTES):])
+    with pytest.raises(ValueError, match='canary'):
+        list(store.iter_traces())
+
+
+def test_crc32c_backend_selection_and_incremental_order(monkeypatch):
+    calls = []
+
+    def extend(prefix, data):
+        calls.append((prefix, data))
+        return 0xE3069283
+
+    monkeypatch.setitem(sys.modules, 'google_crc32c', None)
+    monkeypatch.setitem(sys.modules, 'crc32c', None)
+    assert segment._crc_backend() is None
+    monkeypatch.setattr(segment, '_accelerated', None)
+    prefix = segment.crc32c(b'1234')
+    assert segment.crc32c(b'56789', prefix) == 0xE3069283
+    monkeypatch.setitem(sys.modules, 'crc32c', SimpleNamespace(crc32c=lambda data, crc: extend(crc, data)))
+    monkeypatch.setattr(segment, '_accelerated', segment._crc_backend())
+    assert segment.crc32c(b'56789', prefix) == 0xE3069283
+    monkeypatch.setitem(sys.modules, 'google_crc32c', SimpleNamespace(extend=extend))
+    monkeypatch.setattr(segment, '_accelerated', segment._crc_backend())
+    assert segment.crc32c(b'56789', prefix) == 0xE3069283
+    assert calls == [(prefix, b'56789')] * 2
 
 
 def test_rust_spool_is_inspectable_but_always_private(tmp_path):

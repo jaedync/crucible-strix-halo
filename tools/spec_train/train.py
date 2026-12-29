@@ -11,7 +11,7 @@ import argparse
 import math
 import signal
 from concurrent.futures import CancelledError
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -59,8 +59,10 @@ def _termination():
 
 
 class Trainer:
-    def __init__(self, model, store, checkpoint, schedule=Schedule(), *, indices=None):
-        self.model = model
+    def __init__(self, model, store, checkpoint, schedule=Schedule(), *, indices=None, device=None):
+        # Hash the frozen target before moving it to avoid a full device round trip.
+        target = artifacts.target_digest(model)
+        self.model = model.to(device) if device is not None else model
         self.store = store
         self.checkpoint = Path(checkpoint)
         self.schedule = schedule
@@ -70,12 +72,12 @@ class Trainer:
         self.steps = 0
         self.total = schedule.epochs * len(self.order)
         self.fingerprint = None
-        self.optimizer = torch.optim.AdamW(model.parameters(), lr=schedule.lr, foreach=False)
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=schedule.lr, foreach=False)
         self.public = model.public is True
         self.run = {
             'version': 1, 'schedule': asdict(schedule), 'geometry': asdict(model.geometry),
             'order': self.order, 'dataset': store.identity, 'snapshot': store.snapshot(),
-            'target': artifacts.target_digest(model),
+            'target': target,
         }
 
     def _check(self):
@@ -128,6 +130,18 @@ class Trainer:
             group['lr'] = self.schedule.lr * (1 - self.steps / self.total)
         return loss
 
+    def _epoch(self, stopped, losses):
+        epoch, offset = divmod(self.steps, len(self.order))
+        order = self.order[offset:]
+        # Release staged tensors and join the prefetch worker before saving.
+        with closing(examples(self.store, order, self.model, stopped=stopped)) as stream:
+            for index, example in zip(order, stream, strict=True):
+                loss = self._step(example, epoch, index, stopped)
+                if loss is not None:
+                    losses.append(loss)
+                if stopped():
+                    break
+
     def fit(self):
         self._check()
         self.model.train()
@@ -135,16 +149,7 @@ class Trainer:
         with _termination() as stopped:
             try:
                 while self.steps < self.total and not stopped():
-                    epoch, offset = divmod(self.steps, len(self.order))
-                    order = self.order[offset:]
-                    stream = examples(self.store, order, self.model, stopped=stopped)
-                    for index, example in zip(order, stream, strict=True):
-                        loss = self._step(example, epoch, index, stopped)
-                        if loss is not None:
-                            losses.append(loss)
-                        if stopped():
-                            self.save()
-                            return losses
+                    self._epoch(stopped, losses)
             except CancelledError:
                 if not stopped():
                     raise
@@ -178,7 +183,7 @@ class Trainer:
 
 
 def partitions(store):
-    traces = [frame.trace for frame in store.prefetch(range(len(store.entries)))]
+    traces = list(store.iter_traces())
     train, held = dedup.split(traces)
     positions = {id(trace): i for i, trace in enumerate(traces)}
     return [positions[id(t)] for t in train], [positions[id(t)] for t in held]
@@ -202,7 +207,7 @@ def main(argv=None, *, geometry=None):
     model = DFlash2(geometry or Geometry(), target['model.embed_tokens.weight'], target['lm_head.weight'], public=True)
     del target
     model.load_state_dict(artifacts.load_weights(args.draft), strict=True)
-    trainer = Trainer(model.to(args.device), store, args.output / 'checkpoint.pt', schedule, indices=train)
+    trainer = Trainer(model, store, args.output / 'checkpoint.pt', schedule, indices=train, device=args.device)
     if args.resume:
         trainer.resume()
     losses = trainer.fit()

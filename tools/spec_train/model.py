@@ -6,7 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .qat import Q4_64, Q8_64
+from .qat import Q4_64, Q8_64, _Stage
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,7 @@ class Geometry:
 
 
 def bf(x):
-    return x.bfloat16().float()
+    return _Stage.apply(x, torch.bfloat16)
 
 
 class RMS(nn.Module):

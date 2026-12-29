@@ -22,8 +22,8 @@ def load_weights(path):
         if not 0 < length <= min(size - 8, MAX_HEADER):
             raise ValueError("Invalid safetensors header size")
         header = json.loads(exact(stream, length))
-        meta = header.get('__metadata__', {})
-        if taint.META_KEY in meta or meta.get(taint.PUBLIC_META_KEY) != 'public':
+        meta = header.get('__metadata__') if isinstance(header, dict) else None
+        if not isinstance(meta, dict) or taint.META_KEY in meta or meta.get(taint.PUBLIC_META_KEY) != 'public':
             raise ValueError("Tainted or unknown weight provenance")
         stream.seek(0)
         data = exact(stream, size)

@@ -31,12 +31,12 @@ def directory(path, *, create=False):
 
 
 @contextmanager
-def regular(path, *, update=False):
+def regular(path, *, update=False, buffering=-1):
     path = Path(path)
     flags = os.O_RDWR | os.O_CREAT if update else os.O_RDONLY
     with directory(path.parent, create=update) as parent:
         fd = os.open(path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
-        with os.fdopen(fd, "r+b" if update else "rb") as stream:
+        with os.fdopen(fd, "r+b" if update else "rb", buffering=buffering) as stream:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or (update and info.st_nlink != 1):
                 raise ValueError("Expected a regular file")

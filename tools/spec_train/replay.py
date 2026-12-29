@@ -1,5 +1,6 @@
 """Bounded sampling, staging and supervision of independent DFlash2 blocks."""
 from collections import deque
+from contextlib import closing
 from dataclasses import dataclass
 
 import numpy as np
@@ -54,11 +55,15 @@ def _prepare(frame, geometry, device):
 
 def examples(store, order, model, *, stopped=None):
     device = model.head.device
-    frames = store.prefetch(order, stopped=stopped)
-    if device.type != 'cuda':
-        for frame in frames:
-            yield _prepare(frame, model.geometry, device)
-        return
+    with closing(store.prefetch(order, stopped=stopped)) as frames:
+        if device.type == 'cuda':
+            yield from _staged(frames, model.geometry, device)
+        else:
+            for frame in frames:
+                yield _prepare(frame, model.geometry, device)
+
+
+def _staged(frames, geometry, device):
     # HIP uses the CUDA stream API. An event fences each copy, not the entire
     # producer stream: the next transfer may overlap the current optimizer step.
     stream = torch.cuda.Stream(device=device)
@@ -66,7 +71,7 @@ def examples(store, order, model, *, stopped=None):
     queue = deque()
     for frame in frames:
         with torch.cuda.stream(stream):
-            item = _prepare(frame, model.geometry, device)
+            item = _prepare(frame, geometry, device)
             queue.append((item, stream.record_event()))
         if len(queue) == 2:
             yield _ready(queue, consumer)
@@ -85,7 +90,7 @@ def _ready(queue, consumer):
 def batches(example, block, *, seed, epoch):
     anchors, padded = sample_anchors(example.mask, seed=seed, epoch=epoch)
     if not len(anchors):
-        raise ValueError("No eligible replay anchors")
+        raise ValueError("Replay needs a supervised target after the seed")
     # Stop each block at its first unsupervised token, even between two turns.
     mask = np.frombuffer(example.mask + bytes(block), dtype='u1')
     positions = anchors[:, None] + np.arange(1, block)

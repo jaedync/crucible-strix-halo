@@ -36,11 +36,6 @@ import numpy as np
 from . import dct
 from .files import atomic, directory, exact, regular, reject_canary
 
-try:
-    from google_crc32c import extend as _accelerated
-except ImportError:
-    _accelerated = None
-
 CAP = 4 << 30
 MAX_INDEX = 64 << 20
 HEADER = struct.Struct("<4s4sQ9I8sI")
@@ -48,6 +43,22 @@ ROW = struct.Struct("<IQQI")
 INDEX = b"TSI2PUB1"
 CRC = struct.Struct("<I")
 DEPTH = 4
+
+
+def _crc_backend():
+    try:
+        from google_crc32c import extend
+    except ImportError:
+        try:
+            from crc32c import crc32c as update
+        except ImportError:
+            return None
+        # crc32c takes the running checksum second; google_crc32c takes it first.
+        return lambda crc, data: update(data, crc)
+    return extend
+
+
+_accelerated = _crc_backend()
 
 
 def _entry(value):
@@ -106,6 +117,8 @@ def _parts(trace, taps, window, cap):
     trace.require_public()
     if taps.dtype != np.dtype('<u2') or taps.ndim != 5:
         raise ValueError("Expected LBHNC BF16 bits as little-endian uint16")
+    if not trace.has_targets():
+        raise ValueError("TSV2 needs a supervised target after the seed")
     first = trace.mask.index(1)
     seq = len(trace.tokens)
     start = max(0, first - window)
@@ -134,24 +147,30 @@ def _verify_crc(head, body, tail, stopped):
     return crc32c(tail, crc)
 
 
-def _frame(stream, entry, stopped):
+def _frame(stream, entry, stopped, *, trace_only=False):
     head = exact(stream, HEADER.size)
     magic, provenance, size, *dims, reserved, expected = HEADER.unpack(head)
     payload, dct_size, total = _layout(*dims)
     if (magic != b'TSV2' or provenance != b'PUB1' or reserved != bytes(8)
             or size != total or size != entry.size or expected != entry.crc):
         raise ValueError("Invalid TSV2 header")
-    body = exact(stream, payload)
+    if trace_only:
+        stream.seek(payload, os.SEEK_CUR)
+    else:
+        body = exact(stream, payload)
+        reject_canary(body)
     tail = exact(stream, size - HEADER.size - payload)
-    reject_canary(body)
     reject_canary(tail)
-    crc = _verify_crc(head, body, tail, stopped)
-    if crc != expected or any(tail[dct_size:]):
-        raise ValueError("Invalid TSV2 CRC32C or padding")
+    if not trace_only and _verify_crc(head, body, tail, stopped) != expected:
+        raise ValueError("Invalid TSV2 CRC32C")
+    if any(tail[dct_size:]):
+        raise ValueError("Invalid TSV2 padding")
     trace = dct.decode(tail[:dct_size])
     seq, first, start, window, *shape = dims
-    if len(trace.tokens) != seq or trace.mask.find(1) != first:
+    if len(trace.tokens) != seq or trace.mask.find(1) != first or not trace.has_targets():
         raise ValueError("TSV2 span differs from trace")
+    if trace_only:
+        return trace
     taps = np.frombuffer(body, dtype='<u2').reshape(shape)
     return Frame(trace, taps, start, window)
 
@@ -222,6 +241,15 @@ class Store:
                 stamps.append((st.st_dev, st.st_ino, st.st_ctime_ns, end))
         return tuple(stamps)
 
+    def recover(self):
+        """Discard the final uncommitted tail without appending another record."""
+        with directory(self.folder) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # A different writer can publish a new commit after this store opens.
+            self._refresh()
+            if self.entries:
+                self._seal_previous()
+
     def _publish(self, data):
         with atomic(self.index) as stream:
             stream.write(data + CRC.pack(crc32c(data)))
@@ -274,6 +302,15 @@ class Store:
             self._publish(data + ROW.pack(entry.number, entry.offset, entry.size, crc))
             self._refresh()
         return entry
+
+    def iter_traces(self):
+        """Read split metadata only. Replay always verifies the complete record."""
+        for entry in self.entries:
+            # Disable buffered read-ahead into taps and the next record.
+            with regular(self._path(entry.number), buffering=0) as stream:
+                stream.seek(entry.offset)
+                trace = _frame(stream, entry, None, trace_only=True)
+            yield trace
 
     def __getitem__(self, index):
         return self._read(index, None)

@@ -140,6 +140,87 @@ def tiny_run(tmp_path):
     return Trainer(model, store, tmp_path / 'resume.pt', Schedule(lr=0.003, epochs=5))
 
 
+def test_replay_requires_seed_and_target():
+    pytest.importorskip('torch')
+    from tools.spec_train.replay import batches
+
+    for mask in (bytes(2), bytes([1, 0])):
+        trace = dct.Trace((1,), (2,), mask=mask, public=True)
+        with pytest.raises(ValueError, match='supervised target'):
+            next(batches(trace, 4, seed=0, epoch=0))
+
+
+def test_partition_reader_skips_taps_but_prefetch_checks_crc(tmp_path, monkeypatch):
+    pytest.importorskip('torch')
+    from tools.spec_train import dedup, train
+
+    store = segment.Store(tmp_path)
+    taps = np.zeros((2, 1, 1, 5, 512), dtype='<u2')
+    for root in (1, 22, 3):
+        store.append(dct.Trace((root, 3, 4), (7, 8), public=True), taps, window=8)
+    rows = [frame.trace for frame in store.prefetch(range(3))]
+    expected = tuple([rows.index(row) for row in group] for group in dedup.split(rows))
+    assert all(expected)
+    reads = []
+    exact = segment.exact
+
+    def record_read(stream, size):
+        reads.append((stream.tell(), size))
+        return exact(stream, size)
+
+    path, = tmp_path.glob('*.tsv2')
+    with path.open('r+b') as stream:
+        stream.seek(64)
+        stream.write(b'x')
+    monkeypatch.setattr(segment, 'exact', record_read)
+    assert train.partitions(store) == expected
+    assert reads and sum(n for _, n in reads) == path.stat().st_size - 3 * taps.nbytes
+    with pytest.raises(ValueError, match='CRC32C'):
+        next(store.prefetch([0]))
+
+
+def test_bf_preserves_fp32_gradient_bits():
+    torch = pytest.importorskip('torch')
+    from tools.spec_train.model import bf
+
+    x = torch.tensor([1.001, -0.9999], requires_grad=True)
+    grad = torch.tensor([1.0001, 0.30001])
+    y = bf(x)
+    assert torch.equal(y, x.bfloat16().float())
+    y.backward(grad)
+    assert torch.equal(x.grad, grad)
+
+
+@pytest.mark.parametrize('header', [[], {'__metadata__': None}])
+def test_invalid_header_objects_raise_value_error(tmp_path, header):
+    pytest.importorskip('safetensors.torch')
+    from tools.spec_train.artifacts import load_weights
+
+    data = json.dumps(header).encode()
+    path = tmp_path / 'weights'
+    path.write_bytes(struct.pack('<Q', len(data)) + data)
+    with pytest.raises(ValueError):
+        load_weights(path)
+
+
+def test_close_prefetch_before_checkpoint(tmp_path, monkeypatch):
+    run = tiny_run(tmp_path)
+    events = []
+    prefetch = run.store.prefetch
+
+    def watched(*args, **kwargs):
+        try:
+            yield from prefetch(*args, **kwargs)
+        finally:
+            events.append('closed')
+
+    monkeypatch.setattr(run.store, 'prefetch', watched)
+    monkeypatch.setattr(run, 'save', lambda: events.append('saved'))
+    run.optimizer.register_step_post_hook(lambda *_: os.kill(os.getpid(), signal.SIGTERM))
+    run.fit()
+    assert events == ['closed', 'saved']
+
+
 def test_no_future_tap_or_token_leakage():
     torch = pytest.importorskip('torch')
     model = small_model(torch)
@@ -251,12 +332,17 @@ def test_production_geometry_and_ce_budget():
         assert 2 * max(slabs) == 485 * 1024**2 < 1 << 29
 
 
-def test_tiny_cli_with_public_safetensors(tmp_path, capsys):
+def test_tiny_cli_with_public_safetensors(tmp_path, capsys, monkeypatch):
     pytest.importorskip('torch')
     safe = pytest.importorskip('safetensors.torch')
+    from tools.spec_train import artifacts
     from tools.spec_train.train import main
 
     run = tiny_run(tmp_path)
+    events = []
+    digest, move = artifacts.target_digest, type(run.model).to
+    monkeypatch.setattr(artifacts, 'target_digest', lambda m: events.append('hash') or digest(m))
+    monkeypatch.setattr(type(run.model), 'to', lambda m, d: events.append('move') or move(m, d))
     trace = dct.Trace((22, 3, 4), (7, 8, 9), public=True, vocab_size=48)
     run.store.append(trace, np.zeros((2, 1, 1, 6, 64), dtype='<u2'), window=8)
     draft, target = tmp_path / 'draft', tmp_path / 'target'
@@ -268,6 +354,7 @@ def test_tiny_cli_with_public_safetensors(tmp_path, capsys):
     args = ['--store', str(run.store.folder), '--draft', str(draft), '--target', str(target),
             '--output', str(out), '--continual', '--evaluate']
     assert main(args, geometry=run.model.geometry) == 0
+    assert events == ['hash', 'move']
     assert 'Held-out acceptance length:' in capsys.readouterr().out
     assert json.loads((out / 'manifest.json').read_text())['steps'] == 6
     safe.save_file(matrices, target)
