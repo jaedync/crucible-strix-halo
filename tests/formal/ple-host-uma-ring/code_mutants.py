@@ -62,12 +62,12 @@ def mutations():
         ),
         'ple-pause-no-inc': (
             PLE_HOST,
-            'explicit HintPause(PleHostTable& table) : table_(table) { table_.gathers_.fetch_add(1); }',
-            'explicit HintPause(PleHostTable& table) : table_(table) {}',
+            'table_.gathers_.fetch_add(1);',
+            '(void)table_;',
         ),
         'ple-pause-no-notify': (
             PLE_HOST,
-            'if (table_.gathers_.fetch_sub(1) == 1) table_.gathers_.notify_all();',
+            'if (table_.gathers_.fetch_sub(1) == 1) table_.pause_cv_.notify_all();',
             'table_.gathers_.fetch_sub(1);',
         ),
         'ple-drain-skip-wait': (
@@ -87,18 +87,48 @@ def mutations():
         ),
         'ple-hint-skip-stop': (
             PLE_HOST,
-            '      if (hint_stop_) return;\n      if (const int running = gathers_.load()) {',
-            '      (void)hint_stop_;\n      if (const int running = gathers_.load()) {',
+            'if (hint_stop_) return;\n      if (gathers_.load()) {',
+            '(void)hint_stop_;\n      if (gathers_.load()) {',
         ),
         'ple-hint-skip-pause-check': (
             PLE_HOST,
-            'if (const int running = gathers_.load()) {',
-            'if (const int running = 0) {',
+            'if (gathers_.load()) {',
+            'if (false) {',
         ),
-        'ple-hint-skip-clear': (
+        'ple-hint-unlock-issue': (
             PLE_HOST,
-            'if (hint_pos_ >= hints_.size()) sent.clear();',
-            '(void)hint_pos_;',
+            'HintRow(rows[i++]);',
+            'lock.unlock(); HintRow(rows[i++]);',
+        ),
+        'ple-hint-unlock-drain': (
+            PLE_HOST,
+            'DrainOneSent(sent);',
+            'lock.unlock(); DrainOneSent(sent);',
+        ),
+        'ple-hint-clear-idle': (
+            PLE_HOST,
+            'hint_wake_.wait(lock,',
+            'if (hint_pos_ >= hints_.size()) sent.clear();\n          hint_wake_.wait(lock,',
+        ),
+        'ple-hint-pop-newest': (
+            PLE_HOST,
+            'sent.pop_front();',
+            'sent.pop_back();',
+        ),
+        'ple-hint-no-reservation': (
+            PLE_HOST,
+            'sent.push_back(rows[i]);',
+            '(void)sent;',
+        ),
+        'ple-stop-no-pause-wake': (
+            PLE_HOST,
+            '    pause_cv_.notify_all();',
+            '    (void)pause_cv_;',
+        ),
+        'ple-pause-ignore-stop': (
+            PLE_HOST,
+            'return hint_stop_ || !gathers_.load();',
+            'return !gathers_.load();',
         ),
     }
 
