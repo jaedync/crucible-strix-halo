@@ -311,6 +311,219 @@ struct Fixture {
     Require(Get(pass.accepted_hidden, kHidden) == hidden, "immutable accepted hidden");
     std::cout << (packed ? "EXL3 K3..K8" : "BF16") << ": five causal blocks, seven corrected proposals OK\n";
   }
+
+  void RunBatchParity() {
+    constexpr int kMaxS = 4;
+    const std::array<int, kMaxS> phys_ids{3, 1, 0, 2};
+    const std::array<int, kMaxS> seed_ids{3, 11, 19, 27};
+    const std::array<int, kMaxS> pos_vals{67, 65, 70, 66};
+    const std::array<int, kMaxS> rot_times{40, 52, 70, 33};
+    auto* embed_mut = const_cast<uint16_t*>(target.embedding_bf16);
+    struct SlotFixture {
+      int physical = 0, seed_id = 0;
+      Vec hidden_host;
+      float* hidden_dev = nullptr;
+      int32_t* seed_dev = nullptr;
+      int32_t* pos_dev = nullptr;
+      Hy4RotaryState* rotary_dev = nullptr;
+      std::vector<int> selection_host;
+      int32_t* selection_dev = nullptr;
+      int32_t* page_ids_dev = nullptr;
+      Hy4KvRow* serial_kv = nullptr;
+      Hy4KvRow* batch_kv = nullptr;
+    };
+    std::array<SlotFixture, kMaxS> sf;
+    for (int s = 0; s < kMaxS; ++s) {
+      auto& f = sf[s];
+      f.physical = phys_ids[s];
+      f.seed_id = seed_ids[s];
+      auto srow = Values(kHidden);
+      srow[0] = 16.f + float(s);
+      Check(hipMemcpy(embed_mut + size_t(f.seed_id) * kHidden, Bits(srow, true).data(),
+                      kHidden * sizeof(uint16_t), hipMemcpyHostToDevice));
+      f.hidden_host = Values(kHidden);
+      f.hidden_dev = dev.Put(f.hidden_host);
+      f.seed_dev = dev.One(f.seed_id);
+      f.pos_dev = dev.One(pos_vals[s]);
+      // Leave slot 2 with null rotary to verify textual pos_dev fallback inside the batch kernel.
+      f.rotary_dev = s == 2 ? nullptr : dev.One(Hy4RotaryState{{21 + s, 4, 5}, rot_times[s]});
+      f.page_ids_dev = dev.Put(std::vector<int>{EncodeHy4FlashGpuPageId(3, 2), 0});
+      f.selection_host.assign(kDflyLayers * kIdxTokens, -1);
+      for (int l = 0; l < kDflyLayers; ++l) {
+        for (int i = 0; i < 3; ++i) {
+          const int token = selection[l * kIdxTokens + (i + s) % 3];
+          f.selection_host[l * kIdxTokens + i] = token < pos_vals[s] ? token : -1;
+        }
+      }
+      f.selection_dev = dev.Put(f.selection_host);
+      f.serial_kv = dev.Alloc<Hy4KvRow>(kDflyLayers * kDflyMaxDraft);
+      f.batch_kv = dev.Alloc<Hy4KvRow>(kDflyLayers * kDflyMaxDraft);
+    }
+
+    const Hy4Workspace batch_ws = dev.Workspace(kMaxS);
+    const auto& bw = batch_ws.layout;
+    const int b_logits_stride = int(bw.logits.stride_bytes / sizeof(float));
+    auto* batch_props = dev.Alloc<int32_t>(kMaxS * kDflyMaxDraft);
+    auto* batch_conf = dev.Alloc<float>(kMaxS * kDflyMaxDraft);
+    auto* serial_props = dev.Alloc<int32_t>(kDflyMaxDraft);
+    auto* serial_conf = dev.Alloc<float>(kDflyMaxDraft);
+
+    for (const int depth : {3, kDflyMaxDraft}) {
+      for (int S = 1; S <= kMaxS; ++S) {
+        const size_t slots_n = static_cast<size_t>(S);
+        std::vector<std::vector<int32_t>> ref_ids(slots_n);
+        std::vector<Vec> ref_conf(slots_n), ref_logits(slots_n), ref_hidden(slots_n), ref_low(slots_n);
+        std::vector<std::vector<uint16_t>> ref_kv(slots_n);
+
+        for (int s = 0; s < S; ++s) {
+          Check(hipMemset(sf[s].serial_kv, 0xff, kDraftKvBytes));
+          Check(hipMemset(pass.logits, 0xff, pass.workspace.layout.logits.bytes));
+          const Vec init_conf(kDflyMaxDraft, -100.f);
+          Check(hipMemcpy(serial_conf, init_conf.data(), init_conf.size() * sizeof(float), hipMemcpyHostToDevice));
+          Hy4DflyPass sp = pass;
+          sp.seed_ids = sf[s].seed_dev;
+          sp.history_indices = sf[s].selection_dev;
+          sp.accepted_hidden = sf[s].hidden_dev;
+          sp.page_ids = sf[s].page_ids_dev;
+          sp.pos_dev = sf[s].pos_dev;
+          sp.rotary = sf[s].rotary_dev;
+          sp.draft_kv = sf[s].serial_kv;
+          sp.proposals = serial_props;
+          sp.confidence = serial_conf;
+          sp.rows = depth;
+          sp.use_confidence = true;
+          RunHy4DflyProposeTu(target, weights, sp);
+          ref_ids[s] = Get(serial_props, size_t(depth));
+          ref_conf[s] = Get(serial_conf, size_t(depth));
+          const auto& sw = pass.workspace.layout;
+          ref_logits[s].resize(size_t(depth) * kVocab);
+          ref_hidden[s].resize(size_t(depth) * kHidden);
+          ref_low[s].resize(size_t(depth) * kRank);
+          for (int r = 0; r < depth; ++r) {
+            const auto lr = Get(sp.logits + size_t(r) * (sw.logits.stride_bytes / 4), kVocab);
+            std::copy(lr.begin(), lr.end(), ref_logits[s].begin() + size_t(r) * kVocab);
+            const auto hr = Get(Row(pass.workspace, sw.draft_hidden, r), kHidden);
+            std::copy(hr.begin(), hr.end(), ref_hidden[s].begin() + size_t(r) * kHidden);
+            const auto rr = Get(Row(pass.workspace, sw.draft_low, r), kRank);
+            std::copy(rr.begin(), rr.end(), ref_low[s].begin() + size_t(r) * kRank);
+          }
+          ref_kv[s] = Get(reinterpret_cast<const uint16_t*>(sf[s].serial_kv), kDflyLayers * kDflyMaxDraft * (kKvLora + kRope));
+        }
+
+        Check(hipMemset(Row(batch_ws, bw.logits), 0xff, bw.logits.bytes));
+        const Vec init_bconf(size_t(kMaxS * kDflyMaxDraft), -100.f);
+        Check(hipMemcpy(batch_conf, init_bconf.data(), init_bconf.size() * sizeof(float), hipMemcpyHostToDevice));
+        Hy4DflyBatchPass bp{};
+        bp.slots = S;
+        bp.rows = depth;
+        bp.paging = pass.paging;
+        bp.proposals = batch_props;
+        bp.confidence = batch_conf;
+        bp.logits = Row(batch_ws, bw.logits);
+        bp.exact_mode = pass.exact_mode;
+        bp.use_confidence = true;
+        bp.workspace = batch_ws;
+        for (int s = 0; s < S; ++s) {
+          Check(hipMemset(sf[s].batch_kv, 0xff, kDraftKvBytes));
+          bp.slot[s] = {.physical = sf[s].physical, .seed_id = sf[s].seed_id,
+              .history_indices = sf[s].selection_dev, .accepted_hidden = sf[s].hidden_dev,
+              .page_ids = sf[s].page_ids_dev, .pos_dev = sf[s].pos_dev, .rotary = sf[s].rotary_dev,
+              .tables = pass.tables, .draft_kv = sf[s].batch_kv};
+        }
+        RunHy4DflyProposeBatchTu(target, weights, bp);
+
+        const auto got_ids = Get(batch_props, size_t(S * depth));
+        const auto got_conf = Get(batch_conf, size_t(S * depth));
+        constexpr float kKeep = 0.5f;
+        for (int s = 0; s < S; ++s) {
+          const int base = s * depth;
+          Require(std::equal(ref_ids[s].begin(), ref_ids[s].end(), got_ids.begin() + base),
+                  "bitwise greedy proposal parity S=" + std::to_string(S) + " d=" + std::to_string(depth));
+          Require(std::memcmp(ref_conf[s].data(), got_conf.data() + base, size_t(depth) * sizeof(float)) == 0,
+                  "bitwise confidence parity S=" + std::to_string(S));
+          auto cutoff = [&](const float* p) {
+            int k = depth;
+            for (int i = 0; i < depth; ++i) {
+              if (p[i] < kKeep) { k = std::max(1, i); break; }
+            }
+            return k;
+          };
+          Require(cutoff(ref_conf[s].data()) == cutoff(got_conf.data() + base), "confidence cutoff parity");
+          for (int r = 0; r < depth; ++r) {
+            const int row = base + r;
+            const auto lr = Get(bp.logits + size_t(row) * size_t(b_logits_stride), kVocab + 1);
+            Require(std::memcmp(ref_logits[s].data() + size_t(r) * kVocab, lr.data(), kVocab * sizeof(float)) == 0,
+                    "bitwise corrected logits parity");
+            Require(std::isnan(lr.back()), "batched padded logits guard");
+            const auto hr = Get(Row(batch_ws, bw.draft_hidden, row), kHidden);
+            Require(std::memcmp(ref_hidden[s].data() + size_t(r) * kHidden, hr.data(), kHidden * sizeof(float)) == 0,
+                    "bitwise draft_hidden parity");
+            const auto rr = Get(Row(batch_ws, bw.draft_low, row), kRank);
+            Require(std::memcmp(ref_low[s].data() + size_t(r) * kRank, rr.data(), kRank * sizeof(float)) == 0,
+                    "bitwise draft_low parity");
+          }
+          const auto got_kv = Get(reinterpret_cast<const uint16_t*>(sf[s].batch_kv),
+                                  kDflyLayers * kDflyMaxDraft * (kKvLora + kRope));
+          Require(got_kv == ref_kv[s], "bitwise local draft KV parity");
+          Require(Get(sf[s].selection_dev, sf[s].selection_host.size()) == sf[s].selection_host, "immutable batch indices");
+          Require(Get(sf[s].hidden_dev, kHidden) == sf[s].hidden_host, "immutable batch hidden");
+        }
+        Require(Get(device_pages, pages.size()) == pages, "immutable target KV after batch");
+      }
+    }
+
+    // Exercise NaN-last tie rule across all 4 slots simultaneously at depth 2 (zero slot_scale[2]).
+    Hy4DflyBatchPass tie_bp{};
+    tie_bp.slots = kMaxS;
+    tie_bp.rows = 3;
+    tie_bp.paging = pass.paging;
+    tie_bp.proposals = batch_props;
+    tie_bp.confidence = batch_conf;
+    tie_bp.logits = Row(batch_ws, bw.logits);
+    tie_bp.exact_mode = pass.exact_mode;
+    tie_bp.use_confidence = false;
+    tie_bp.workspace = batch_ws;
+    const std::array<int, kMaxS> winners{79, 13, 511, 1024};
+    for (int s = 0; s < kMaxS; ++s) {
+      tie_bp.slot[s] = {.physical = sf[s].physical, .seed_id = sf[s].seed_id,
+          .history_indices = sf[s].selection_dev, .accepted_hidden = sf[s].hidden_dev,
+          .page_ids = sf[s].page_ids_dev, .pos_dev = sf[s].pos_dev, .rotary = sf[s].rotary_dev,
+          .tables = pass.tables, .draft_kv = sf[s].batch_kv};
+      Vec ties(kVocab, -1.f);
+      ties[0] = NAN;
+      ties[size_t(winners[s])] = ties.back() = 8.f;
+      Check(hipMemcpy(tie_bp.logits + size_t(s * 3 + 2) * size_t(b_logits_stride),
+                      ties.data(), ties.size() * sizeof(float), hipMemcpyHostToDevice));
+    }
+    RunHy4DflyLogitCorrectionBatchTu(target, weights, 2, tie_bp);
+    const auto tie_ids = Get(batch_props, size_t(kMaxS * 3));
+    for (int s = 0; s < kMaxS; ++s) Require(tie_ids[size_t(s * 3 + 2)] == winners[s], "batched NaN-last argmax");
+
+    // Verify invalid batch arguments fail closed.
+    auto expect_invalid = [&](const Hy4DflyBatchPass& bad) {
+      bool threw = false;
+      try {
+        RunHy4DflyProposeBatchTu(target, weights, bad);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      Require(threw, "invalid batch rejection");
+    };
+    auto bad_slots = tie_bp;
+    bad_slots.slots = 0;
+    expect_invalid(bad_slots);
+    auto bad_rows = tie_bp;
+    bad_rows.rows = kDflyMaxDraft + 1;
+    expect_invalid(bad_rows);
+    auto bad_dup = tie_bp;
+    bad_dup.slot[1].draft_kv = bad_dup.slot[0].draft_kv;
+    expect_invalid(bad_dup);
+    auto bad_seed = tie_bp;
+    bad_seed.slot[0].seed_id = kVocab;
+    expect_invalid(bad_seed);
+
+    std::cout << (packed ? "EXL3 K3..K8" : "BF16") << ": batched DFly2 S=1..4 d=3,7 0-ULP parity OK\n";
+  }
 };
 
 // Two packed slots use different row counts, physical IDs and page tables. Only the second page is overflow.
@@ -508,8 +721,11 @@ int main() try {
   History();
   Rollback(Hy4KvTier::kBf16);
   Rollback(Hy4KvTier::kQ8Latent);
-  Fixture(false).Run();
-  Fixture(true).Run();
+  for (bool exl3 : {false, true}) {
+    Fixture f(exl3);
+    f.Run();
+    f.RunBatchParity();
+  }
   Check(hipDeviceSynchronize());
   return 0;
 } catch (const std::exception& e) {

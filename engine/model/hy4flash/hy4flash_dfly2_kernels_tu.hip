@@ -9,23 +9,38 @@ namespace {
 
 constexpr int kThreads = 256, kWaves = kThreads / 32;
 constexpr int kKvWidth = kKvLora + kRope;
+constexpr int kDflyKvbBatchTile = 16;
+constexpr int kDflyLcBatchSlots = 4;
+// Keep batched DFly2 projections below the 16-row WMMA prefill threshold in
+// hy4flash_kernels_tu.hip so every row matches serial Propose bit-for-bit.
+constexpr int kMaxDflyGemvRows = 2 * kVerifyRows - 1;
 
 struct DflyRows {
   float* data;
   int stride;
-  __host__ __device__ float* operator[](int row) const { return data + row * stride; }
+  __host__ __device__ float* operator[](int row) const { return data + size_t(row) * stride; }
 };
 
 DflyRows MatrixAt(const Hy4Workspace& ws, Hy4Region region) {
   return {reinterpret_cast<float*>(ws.base + region.offset), int(region.stride_bytes / sizeof(float))};
 }
 
-void Project(const Hy4DflyPass& p, const Hy4DeviceLinear& linear, DflyRows src, int rows, DflyRows dst) {
-  const auto& w = p.workspace.layout;
-  const Hy4LinearScratch scratch{reinterpret_cast<uint16_t*>(p.workspace.base + w.linear_in.offset),
-                                 MatrixAt(p.workspace, w.linear_partial).data, w.linear_in.bytes,
+void ProjectRows(const Hy4Workspace& ws, bool exact_mode, Hy4Stream stream, const Hy4DeviceLinear& linear,
+                 DflyRows src, int rows, DflyRows dst) {
+  const auto& w = ws.layout;
+  const Hy4LinearScratch scratch{reinterpret_cast<uint16_t*>(ws.base + w.linear_in.offset),
+                                 MatrixAt(ws, w.linear_partial).data, w.linear_in.bytes,
                                  std::max(w.linear_partial.bytes, w.head_partial.bytes)};
-  RunHy4DeviceLinearTu(linear, src.data, rows, src.stride, dst.data, dst.stride, scratch, p.exact_mode, p.stream);
+  const int chunks = (rows + kMaxDflyGemvRows - 1) / kMaxDflyGemvRows;
+  const int tile = (rows + chunks - 1) / chunks;
+  for (int first = 0; first < rows; first += tile) {
+    const int n = std::min(tile, rows - first);
+    RunHy4DeviceLinearTu(linear, src[first], n, src.stride, dst[first], dst.stride, scratch, exact_mode, stream);
+  }
+}
+
+void Project(const Hy4DflyPass& p, const Hy4DeviceLinear& linear, DflyRows src, int rows, DflyRows dst) {
+  ProjectRows(p.workspace, p.exact_mode, p.stream, linear, src, rows, dst);
 }
 
 Hy4DeviceVector Dense(const Hy4DeviceLinear& w) {
@@ -98,9 +113,14 @@ Hy4DflyNormKernel(DflyRows src, const uint16_t* gain, DflyRows dst, bool residua
 }
 
 template<int Width = kHidden>
-void Normalize(const Hy4DflyPass& p, DflyRows src, const uint16_t* norm, DflyRows dst, bool residual = false) {
-  Hy4DflyNormKernel<Width><<<p.rows, kThreads, 0, p.stream>>>(src, norm, dst, residual);
+void NormalizeRows(Hy4Stream stream, int rows, DflyRows src, const uint16_t* norm, DflyRows dst, bool residual = false) {
+  Hy4DflyNormKernel<Width><<<rows, kThreads, 0, stream>>>(src, norm, dst, residual);
   HIP_OK(hipGetLastError());
+}
+
+template<int Width = kHidden>
+void Normalize(const Hy4DflyPass& p, DflyRows src, const uint16_t* norm, DflyRows dst, bool residual = false) {
+  NormalizeRows<Width>(p.stream, p.rows, src, norm, dst, residual);
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -109,16 +129,21 @@ Hy4DflySwiGluKernel(DflyRows gate, DflyRows up, int width) {
   if (d < width) gate[r][d] = Silu(gate[r][d]) * up[r][d];
 }
 
-void FeedForward(const Hy4DflyPass& p, const Hy4DeviceMlp& mlp, DflyRows src, int rows, DflyRows dst) {
+void FeedForwardRows(const Hy4Workspace& ws, bool exact_mode, Hy4Stream stream, const Hy4DeviceMlp& mlp,
+                     DflyRows src, int rows, DflyRows dst) {
   // This phase aliases attention scratch. Finish o_proj before writing either half.
-  const auto gate = MatrixAt(p.workspace, p.workspace.layout.draft_mlp);
+  const auto gate = MatrixAt(ws, ws.layout.draft_mlp);
   const DflyRows up{gate[rows], gate.stride};
-  Project(p, mlp.gate, src, rows, gate);
-  Project(p, mlp.up, src, rows, up);
+  ProjectRows(ws, exact_mode, stream, mlp.gate, src, rows, gate);
+  ProjectRows(ws, exact_mode, stream, mlp.up, src, rows, up);
   const int width = mlp.gate.logical_out;
-  Hy4DflySwiGluKernel<<<dim3((width + kThreads - 1) / kThreads, rows), kThreads, 0, p.stream>>>(gate, up, width);
+  Hy4DflySwiGluKernel<<<dim3((width + kThreads - 1) / kThreads, rows), kThreads, 0, stream>>>(gate, up, width);
   HIP_OK(hipGetLastError());
-  Project(p, mlp.down, gate, rows, dst);
+  ProjectRows(ws, exact_mode, stream, mlp.down, gate, rows, dst);
+}
+
+void FeedForward(const Hy4DflyPass& p, const Hy4DeviceMlp& mlp, DflyRows src, int rows, DflyRows dst) {
+  FeedForwardRows(p.workspace, p.exact_mode, p.stream, mlp, src, rows, dst);
 }
 
 __global__ void __launch_bounds__(kThreads) Hy4DflyResidualKernel(DflyRows x, DflyRows branch) {
@@ -210,15 +235,15 @@ __device__ __forceinline__ void ReadLatent(const uint8_t* row, int d, bool local
 // Each of eight waves streams a disjoint set of selected keys. A lane keeps
 // 16 latent values. Reduce two halves through the same 8 KiB LDS tile.
 template<Hy4KvTier Tier>
-__global__ void __launch_bounds__(kThreads)
-Hy4DflyCausalMlaKernel(DflyPrefix cache, DflyRows query, DflyRows absorbed, Hy4DeviceVector sinks) {
-  const int head = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+__device__ __forceinline__ void CausalMlaCore(DflyPrefix cache, DflyRows query, DflyRows absorbed,
+                                              Hy4DeviceVector sinks, int head, int r, int row) {
+  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const int first = *cache.pos, past = min(first, kIdxTokens);
-  float* state = absorbed[r] + head * kKvLora;
+  float* state = absorbed[row] + head * kKvLora;
   float q[16], acc[16]{};
 #pragma unroll
   for (int i = 0; i < 16; ++i) q[i] = state[(i / 8) * 256 + lane * 8 + i % 8];
-  const float* rope = query[r] + head * kQkHead + kNope + lane * 2;
+  const float* rope = query[row] + head * kQkHead + kNope + lane * 2;
   const float q0 = rope[0], q1 = rope[1];
   float peak = -INFINITY, mass = 0.f;
   for (int col = wave; col < past + r + 1; col += kWaves) {
@@ -276,6 +301,12 @@ Hy4DflyCausalMlaKernel(DflyPrefix cache, DflyRows query, DflyRows absorbed, Hy4D
     for (int w = 0; w < kWaves; ++w) y += tile[w][tid];
     state[part * kThreads + tid] = y;
   }
+}
+
+template<Hy4KvTier Tier>
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyCausalMlaKernel(DflyPrefix cache, DflyRows query, DflyRows absorbed, Hy4DeviceVector sinks) {
+  CausalMlaCore<Tier>(cache, query, absorbed, sinks, blockIdx.x, blockIdx.y, blockIdx.y);
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -393,6 +424,300 @@ Hy4DflyConfidenceKernel(Hy4DeviceVector w, Hy4DeviceVector bias, const float* h,
   if (threadIdx.x == 0) *result = Sigmoid(score);
 }
 
+struct DflyBatchSeeds {
+  int32_t seed_id[kMaxBatchSlots];
+};
+
+struct DflyBatchFusionArgs {
+  int32_t seed_id[kMaxBatchSlots];
+  const float* accepted_hidden[kMaxBatchSlots];
+};
+
+struct DflyBatchRotateArgs {
+  const int32_t* pos[kMaxBatchSlots];
+  const Hy4RotaryState* rotary[kMaxBatchSlots];
+  Hy4KvRow* draft_rows[kMaxBatchSlots];
+};
+
+struct DflyBatchPrefix {
+  const Hy4FlashKvSegTables* tables[kMaxBatchSlots];
+  const int32_t* pages[kMaxBatchSlots];
+  const int32_t* selection[kMaxBatchSlots];
+  const int32_t* pos[kMaxBatchSlots];
+  const Hy4KvRow* draft_rows[kMaxBatchSlots];
+  Hy4FlashKvPaging paging;
+  int source;
+};
+
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyConcatNormFusionBatchKernel(const uint16_t* embedding, DflyBatchFusionArgs args,
+                                   const uint16_t* en, const uint16_t* hn, DflyRows dst) {
+  const int s = blockIdx.y;
+  const bool embed = blockIdx.x == 0;
+  const auto* row = embedding + size_t(args.seed_id[s]) * kHidden;
+  const float* hidden = args.accepted_hidden[s];
+  const auto* gain = embed ? en : hn;
+  float values[kHidden / kThreads];
+  float sum = 0.f;
+#pragma unroll
+  for (int j = 0; j < kHidden / kThreads; ++j) {
+    const int d = threadIdx.x + j * kThreads;
+    const float x = embed ? Bf16(row[d]) : hidden[d];
+    values[j] = x;
+    sum += x * x;
+  }
+  const float inv = InvRms(sum, kHidden);
+  float* out = dst[s] + blockIdx.x * kHidden;
+#pragma unroll
+  for (int j = 0; j < kHidden / kThreads; ++j) {
+    const int d = threadIdx.x + j * kThreads;
+    out[d] = values[j] * inv * Bf16(gain[d]);
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyConcatNormLcBatchKernel(const uint16_t* embedding, DflyBatchSeeds seeds, const int32_t* proposals,
+                               DflyRows draft_hidden, int depth, int depth_stride,
+                               const uint16_t* en, const uint16_t* hn, DflyRows dst) {
+  const int s = blockIdx.y;
+  const bool embed = blockIdx.x == 1;
+  const int token = depth ? proposals[s * depth_stride + depth - 1] : seeds.seed_id[s];
+  const auto* row = embedding + size_t(token) * kHidden;
+  const float* hidden = draft_hidden[s * depth_stride + depth];
+  const auto* gain = embed ? en : hn;
+  float values[kHidden / kThreads];
+  float sum = 0.f;
+#pragma unroll
+  for (int j = 0; j < kHidden / kThreads; ++j) {
+    const int d = threadIdx.x + j * kThreads;
+    const float x = embed ? Bf16(row[d]) : hidden[d];
+    values[j] = x;
+    sum += x * x;
+  }
+  const float inv = InvRms(sum, kHidden);
+  float* out = dst[s] + blockIdx.x * kHidden;
+#pragma unroll
+  for (int j = 0; j < kHidden / kThreads; ++j) {
+    const int d = threadIdx.x + j * kThreads;
+    out[d] = values[j] * inv * Bf16(gain[d]);
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyFuse012BatchKernel(const uint16_t* embedding, DflyBatchSeeds seeds, DflyRows projected,
+                          Hy4DeviceVector gate0, Hy4DeviceVector gate1, Hy4DeviceVector gate2,
+                          int depth_stride, DflyRows dst) {
+  const int d = blockIdx.x * kThreads + threadIdx.x, r = blockIdx.y, s = blockIdx.z;
+  const int token = r == 0 ? seeds.seed_id[s] : kMask;
+  float x = Bf16(embedding[size_t(token) * kHidden + d]);
+  if (r < 3) x += Read(r == 0 ? gate0 : r == 1 ? gate1 : gate2, d) * projected[s][d];
+  dst[s * depth_stride + r][d] = x;
+}
+
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyRotateBatchKernel(DflyRows query, int heads, DflyRows kv, const uint16_t* norm, const double* inv_freq,
+                         DflyBatchRotateArgs args, int depth_stride) {
+  static_assert(kKvLora == 2 * kThreads && kRope == 64);
+  const int r = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, pair = tid % 32;
+  const int row = s * depth_stride + r;
+  Hy4KvRow* local = args.draft_rows[s];
+  const float a = kv[row][tid], b = kv[row][tid + kThreads];
+  const float inv = InvRms(a * a + b * b, kKvLora);
+  local[r][tid] = qwen4::F32ToBf16(a * inv * Bf16(norm[tid]));
+  local[r][tid + kThreads] = qwen4::F32ToBf16(b * inv * Bf16(norm[tid + kThreads]));
+  const int time = (args.rotary[s] ? args.rotary[s]->next_time : *args.pos[s]) + r;
+  constexpr double two_pi = 6.283185307179586476925286766559;
+  const double raw = double(time) * inv_freq[pair];
+  float sin_v, cos_v;
+  sincosf(float(raw - rint(raw / two_pi) * two_pi), &sin_v, &cos_v);
+  if (tid < 32) {
+    const int i = kKvLora + 2 * pair;
+    const float x = kv[row][i], y = kv[row][i + 1];
+    local[r][i] = qwen4::F32ToBf16(cos_v * x - sin_v * y);
+    local[r][i + 1] = qwen4::F32ToBf16(sin_v * x + cos_v * y);
+  }
+  for (int h = tid / 32; h < heads; h += kWaves) {
+    float* q = query[row] + h * kQkHead + kNope + 2 * pair;
+    const float x = q[0], y = q[1];
+    q[0] = cos_v * x - sin_v * y;
+    q[1] = sin_v * x + cos_v * y;
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyAbsorbBatchKernel(Hy4DeviceVector kvb, DflyRows query, int total_rows, DflyRows absorbed) {
+  const int head = blockIdx.y, d = blockIdx.x * kThreads + threadIdx.x;
+  const int first = blockIdx.z * kDflyKvbBatchTile;
+  const int n = min(kDflyKvbBatchTile, total_rows - first);
+  __shared__ float q[kDflyKvbBatchTile][kNope];
+  for (int r = 0; r < n; ++r)
+    if (threadIdx.x < kNope) q[r][threadIdx.x] = query[first + r][head * kQkHead + threadIdx.x];
+  __syncthreads();
+  float sum[kDflyKvbBatchTile]{};
+#pragma unroll 4
+  for (int i = 0; i < kNope; ++i) {
+    const float w = Read(kvb, (head * (kNope + kVHead) + i) * kKvLora + d);
+#pragma unroll
+    for (int r = 0; r < kDflyKvbBatchTile; ++r)
+      if (r < n) sum[r] += q[r][i] * w;
+  }
+#pragma unroll
+  for (int r = 0; r < kDflyKvbBatchTile; ++r)
+    if (r < n) absorbed[first + r][head * kKvLora + d] = sum[r];
+}
+
+template<Hy4KvTier Tier>
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyCausalMlaBatchKernel(DflyBatchPrefix batch, DflyRows query, DflyRows absorbed,
+                            Hy4DeviceVector sinks, int depth_stride) {
+  const int head = blockIdx.x, r = blockIdx.y, s = blockIdx.z;
+  const DflyPrefix cache{batch.tables[s], batch.pages[s], batch.selection[s], batch.pos[s],
+                         batch.draft_rows[s], batch.paging, batch.source};
+  CausalMlaCore<Tier>(cache, query, absorbed, sinks, head, r, s * depth_stride + r);
+}
+
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyValueBatchKernel(Hy4DeviceVector kvb, DflyRows state, DflyRows gate, int total_rows, DflyRows out) {
+  const int lane = threadIdx.x % 32, head = blockIdx.y;
+  const int v = blockIdx.x * kWaves + threadIdx.x / 32;
+  const int first = blockIdx.z * kDflyKvbBatchTile;
+  const int n = min(kDflyKvbBatchTile, total_rows - first);
+  const int base = (head * (kNope + kVHead) + kNope + v) * kKvLora;
+  float sum[kDflyKvbBatchTile]{};
+#pragma unroll 2
+  for (int i = lane; i < kKvLora; i += 32) {
+    const float w = Read(kvb, base + i);
+#pragma unroll
+    for (int r = 0; r < kDflyKvbBatchTile; ++r)
+      if (r < n) sum[r] += w * state[first + r][head * kKvLora + i];
+  }
+  const int d = head * kVHead + v;
+#pragma unroll
+  for (int r = 0; r < kDflyKvbBatchTile; ++r)
+    if (r < n) {
+      const float y = WaveSum(sum[r]);
+      if (!lane) out[first + r][d] = y * Sigmoid(gate[first + r][d]);
+    }
+}
+
+void CausalMlaBatch(const Hy4DflyBatchPass& p, const Hy4DeviceAttention& a, int layer, const double* inv_freq) {
+  const auto& w = p.workspace.layout;
+  const auto q = MatrixAt(p.workspace, w.query), state = MatrixAt(p.workspace, w.absorbed);
+  const int heads = a.qb.logical_out / kQkHead;
+  const int total_rows = p.slots * p.rows;
+  DflyBatchRotateArgs rot{};
+  DflyBatchPrefix prefix{};
+  prefix.paging = p.paging;
+  prefix.source = kSparseSource[kDraftSources[layer]];
+  for (int s = 0; s < p.slots; ++s) {
+    const auto& sl = p.slot[s];
+    auto* local = sl.draft_kv + layer * kDflyMaxDraft;
+    rot.pos[s] = sl.pos_dev;
+    rot.rotary[s] = sl.rotary;
+    rot.draft_rows[s] = local;
+    prefix.tables[s] = sl.tables;
+    prefix.pages[s] = sl.page_ids;
+    prefix.selection[s] = sl.history_indices + layer * kIdxTokens;
+    prefix.pos[s] = sl.pos_dev;
+    prefix.draft_rows[s] = local;
+  }
+  Hy4DflyRotateBatchKernel<<<dim3(p.rows, p.slots), kThreads, 0, p.stream>>>(
+      q, heads, MatrixAt(p.workspace, w.kv), a.kv_norm_bf16, inv_freq, rot, p.rows);
+  HIP_OK(hipGetLastError());
+  const int kvb_tiles = (total_rows + kDflyKvbBatchTile - 1) / kDflyKvbBatchTile;
+  Hy4DflyAbsorbBatchKernel<<<dim3(kKvLora / kThreads, heads, kvb_tiles), kThreads, 0, p.stream>>>(
+      Dense(a.kvb), q, total_rows, state);
+  HIP_OK(hipGetLastError());
+  const auto attend = [&]<Hy4KvTier Tier>() {
+    Hy4DflyCausalMlaBatchKernel<Tier><<<dim3(heads, p.rows, p.slots), kThreads, 0, p.stream>>>(
+        prefix, q, state, a.sinks, p.rows);
+  };
+  switch (p.paging.tier) {
+    case Hy4KvTier::kBf16: attend.template operator()<Hy4KvTier::kBf16>(); break;
+    case Hy4KvTier::kFp8Latent: attend.template operator()<Hy4KvTier::kFp8Latent>(); break;
+    case Hy4KvTier::kQ8Latent: attend.template operator()<Hy4KvTier::kQ8Latent>(); break;
+    default: throw std::invalid_argument("Hy4.1: invalid draft KV tier");
+  }
+  HIP_OK(hipGetLastError());
+  Hy4DflyValueBatchKernel<<<dim3(kVHead / kWaves, heads, kvb_tiles), kThreads, 0, p.stream>>>(
+      Dense(a.kvb), state, MatrixAt(p.workspace, w.gate), total_rows, MatrixAt(p.workspace, w.attention));
+  HIP_OK(hipGetLastError());
+}
+
+// Sixteen lanes own one vocabulary row and add rank-128 corrections across up
+// to four slots per pass using 4 x 128-float LDS rank vectors (2048 B).
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyOutProjAddBatchKernel(const uint16_t* weights, bool bf16, DflyRows low, Hy4DeviceVector scales,
+                             int depth, int depth_stride, int slot_base, int count,
+                             DflyRows draft_low, float* logits, int logits_stride) {
+  static_assert(kDflyLcRank == 128 && kVocab % (kThreads / 16) == 0);
+  __shared__ float r[kDflyLcBatchSlots][kDflyLcRank];
+  const int tid = threadIdx.x, id = (blockIdx.x * kThreads + tid) / 16, d = (tid % 16) * 8;
+  const float scale = Read(scales, depth);
+  if (tid < kDflyLcRank) {
+    for (int s = 0; s < count; ++s) {
+      const float x = low[slot_base + s][tid] * scale;
+      r[s][tid] = x;
+      if (blockIdx.x == 0) draft_low[(slot_base + s) * depth_stride + depth][tid] = x;
+    }
+  }
+  const auto w = *reinterpret_cast<const Words8*>(weights + size_t(id) * kDflyLcRank + d);
+  __syncthreads();
+  float sum[kDflyLcBatchSlots]{};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float wv = bf16 ? Bf16(w[i]) : Fp16ToFloat(w[i]);
+#pragma unroll
+    for (int s = 0; s < kDflyLcBatchSlots; ++s)
+      if (s < count) sum[s] += wv * r[s][d + i];
+  }
+#pragma unroll
+  for (int s = 0; s < kDflyLcBatchSlots; ++s) {
+    if (s < count) {
+      float v = sum[s];
+#pragma unroll
+      for (int i = 1; i < 16; i <<= 1) v += __shfl_xor(v, i);
+      if (tid % 16 == 0) logits[size_t((slot_base + s) * depth_stride + depth) * logits_stride + id] += v;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyArgmaxBatchKernel(const float* logits, int logits_stride, int depth, int depth_stride, int32_t* proposals) {
+  __shared__ Best wave[kWaves];
+  const int row = blockIdx.x * depth_stride + depth;
+  const float* src = logits + size_t(row) * logits_stride;
+  Best best{-INFINITY, kVocab};
+  for (int i = 4 * threadIdx.x; i < kVocab; i += 4 * kThreads) {
+    const auto x = *reinterpret_cast<const float4*>(src + i);
+    best.Update(x.x, i);
+    best.Update(x.y, i + 1);
+    best.Update(x.z, i + 2);
+    best.Update(x.w, i + 3);
+  }
+  best.Reduce();
+  if (threadIdx.x % 32 == 0) wave[threadIdx.x / 32] = best;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (int i = 1; i < kWaves; ++i) best.Update(wave[i].value, wave[i].token);
+    proposals[row] = best.token == kVocab ? 0 : best.token;
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+Hy4DflyConfidenceBatchKernel(Hy4DeviceVector w, Hy4DeviceVector bias, DflyRows draft_hidden, DflyRows draft_low,
+                             int depth, int depth_stride, float* results) {
+  __shared__ float red[kWaves];
+  const int row = blockIdx.x * depth_stride + depth;
+  const float* h = draft_hidden[row];
+  const float* rank = draft_low[row];
+  float sum = 0.f;
+  for (int i = threadIdx.x; i < kHidden; i += kThreads) sum += h[i] * Read(w, i);
+  if (threadIdx.x < kDflyLcRank) sum += rank[threadIdx.x] * Read(w, kHidden + threadIdx.x);
+  const float score = BlockSum<kThreads>(sum, red) + Read(bias, 0);
+  if (threadIdx.x == 0) results[row] = Sigmoid(score);
+}
+
 // A packed slot gets one grid row. The first tasks copy the overwritten SWA
 // rows and the twelve group tails. W1 records the post-input tail at each step.
 constexpr int kRingTasks = kSwaLayers * kVerifyRows;
@@ -486,6 +811,29 @@ void CheckRows(const Hy4DflyPass& p) {
     throw std::invalid_argument("Hy4.1: invalid draft block");
 }
 
+void CheckBatch(const Hy4DflyBatchPass& p, bool need_head = false) {
+  const auto& w = p.workspace.layout;
+  if (p.slots < 1 || p.slots > kMaxBatchSlots || p.rows < 1 || p.rows > kDflyMaxDraft || !p.workspace.base ||
+      !w.draft_hidden.bytes || !w.draft_low.bytes || !w.draft_mlp.bytes || !w.draft_hidden.stride_bytes ||
+      !w.draft_low.stride_bytes || !w.draft_mlp.stride_bytes)
+    throw std::invalid_argument("Hy4.1: invalid draft batch");
+  const int total = p.slots * p.rows;
+  if (total > w.rows || total > w.output_rows || uint64_t(total) > w.draft_hidden.bytes / w.draft_hidden.stride_bytes ||
+      uint64_t(total) > w.draft_low.bytes / w.draft_low.stride_bytes ||
+      uint64_t(2 * total) > w.draft_mlp.bytes / w.draft_mlp.stride_bytes)
+    throw std::invalid_argument("Hy4.1: draft batch exceeds workspace");
+  if (need_head && (!p.proposals || !p.logits || (p.use_confidence && !p.confidence)))
+    throw std::invalid_argument("Hy4.1: missing draft batch output buffers");
+  for (int s = 0; s < p.slots; ++s) {
+    const auto& sl = p.slot[s];
+    if (sl.seed_id < 0 || sl.seed_id >= kVocab || !sl.accepted_hidden || !sl.history_indices || !sl.page_ids ||
+        !sl.pos_dev || !sl.tables || !sl.draft_kv)
+      throw std::invalid_argument("Hy4.1: invalid draft batch slot");
+    for (int j = 0; j < s; ++j)
+      if (sl.draft_kv == p.slot[j].draft_kv) throw std::invalid_argument("Hy4.1: duplicate draft_kv in batch");
+  }
+}
+
 void CheckVerify(const Hy4Pass& p) {
   const auto& b = p.batch;
   if (b.slots < 1 || b.slots > kMaxBatchSlots || b.rows < 1 || b.rows > kMaxBatchRows)
@@ -572,6 +920,98 @@ void RunHy4DflyProposeTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeig
   // The correction can promote any token. Compute the full head once, without a shortlist.
   Project(p, target.lm_head, hidden, p.rows, {p.logits, int(p.workspace.layout.logits.stride_bytes / sizeof(float))});
   for (int i = 0; i < p.rows; ++i) RunHy4DflyLogitCorrectionTu(target, draft, i, p);
+}
+
+void RunHy4DflyFuse012BatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                              const Hy4DflyBatchPass& p) {
+  CheckBatch(p);
+  const auto& w = p.workspace.layout;
+  const auto pair = MatrixAt(p.workspace, w.streams), projection = MatrixAt(p.workspace, w.branch);
+  DflyBatchFusionArgs fusion{};
+  DflyBatchSeeds seeds{};
+  for (int s = 0; s < p.slots; ++s) {
+    fusion.seed_id[s] = p.slot[s].seed_id;
+    fusion.accepted_hidden[s] = p.slot[s].accepted_hidden;
+    seeds.seed_id[s] = p.slot[s].seed_id;
+  }
+  Hy4DflyConcatNormFusionBatchKernel<<<dim3(2, p.slots), kThreads, 0, p.stream>>>(
+      target.embedding_bf16, fusion, draft.enorm_bf16, draft.hnorm_bf16, pair);
+  HIP_OK(hipGetLastError());
+  ProjectRows(p.workspace, p.exact_mode, p.stream, draft.eh_proj, pair, p.slots, projection);
+  Hy4DflyFuse012BatchKernel<<<dim3(kHidden / kThreads, p.rows, p.slots), kThreads, 0, p.stream>>>(
+      target.embedding_bf16, seeds, projection, draft.fusion_gate[0], draft.fusion_gate[1], draft.fusion_gate[2],
+      p.rows, MatrixAt(p.workspace, w.draft_hidden));
+  HIP_OK(hipGetLastError());
+}
+
+void RunHy4DflyLayerBatchTu(const Hy4DeviceDflyLayer& weights, int layer, const double* inv_freq,
+                            const Hy4DflyBatchPass& p) {
+  CheckBatch(p);
+  if (layer < 0 || layer >= kDflyLayers) throw std::invalid_argument("Hy4.1: invalid draft layer");
+  const auto& w = p.workspace.layout;
+  const int total = p.slots * p.rows;
+  const auto hidden = MatrixAt(p.workspace, w.draft_hidden), x = MatrixAt(p.workspace, w.normalized);
+  const auto branch = MatrixAt(p.workspace, w.branch), q = MatrixAt(p.workspace, w.q_latent);
+  const auto& a = weights.attention;
+  NormalizeRows(p.stream, total, hidden, a.input_norm_bf16, x);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.qa, x, total, q);
+  NormalizeRows<kQLora>(p.stream, total, q, a.q_norm_bf16, q);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.qb, q, total, MatrixAt(p.workspace, w.query));
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.kva, x, total, MatrixAt(p.workspace, w.kv));
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.gate, x, total, MatrixAt(p.workspace, w.gate));
+  CausalMlaBatch(p, a, layer, inv_freq);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.output, MatrixAt(p.workspace, w.attention), total, branch);
+  NormalizeRows(p.stream, total, branch, a.post_norm_bf16, hidden, true);
+  NormalizeRows(p.stream, total, hidden, weights.mlp_norm_bf16, x);
+  FeedForwardRows(p.workspace, p.exact_mode, p.stream, weights.mlp, x, total, branch);
+  Hy4DflyResidualKernel<<<dim3(kHidden / kThreads, total), kThreads, 0, p.stream>>>(hidden, branch);
+  HIP_OK(hipGetLastError());
+}
+
+void RunHy4DflyLogitCorrectionBatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                                      int depth, const Hy4DflyBatchPass& p) {
+  CheckBatch(p, true);
+  if (depth < 0 || depth >= p.rows) throw std::invalid_argument("Hy4.1: invalid correction depth");
+  const auto& w = p.workspace.layout;
+  const auto pair = MatrixAt(p.workspace, w.streams), low = MatrixAt(p.workspace, w.branch);
+  const auto hidden = MatrixAt(p.workspace, w.draft_hidden), draft_low = MatrixAt(p.workspace, w.draft_low);
+  DflyBatchSeeds seeds{};
+  for (int s = 0; s < p.slots; ++s) seeds.seed_id[s] = p.slot[s].seed_id;
+  Hy4DflyConcatNormLcBatchKernel<<<dim3(2, p.slots), kThreads, 0, p.stream>>>(
+      target.embedding_bf16, seeds, p.proposals, hidden, depth, p.rows,
+      draft.embed_norm_bf16, draft.hidden_norm_bf16, pair);
+  HIP_OK(hipGetLastError());
+  FeedForwardRows(p.workspace, p.exact_mode, p.stream, draft.correction, pair, p.slots, low);
+  const auto& out = draft.out_proj;
+  const int logits_stride = int(w.logits.stride_bytes / sizeof(float));
+  for (int s0 = 0; s0 < p.slots; s0 += kDflyLcBatchSlots) {
+    const int count = std::min(kDflyLcBatchSlots, p.slots - s0);
+    Hy4DflyOutProjAddBatchKernel<<<kVocab / (kThreads / 16), kThreads, 0, p.stream>>>(
+        out.weight_bf16 ? out.weight_bf16 : out.weight_f16, bool(out.weight_bf16), low,
+        draft.slot_scale, depth, p.rows, s0, count, draft_low, p.logits, logits_stride);
+    HIP_OK(hipGetLastError());
+  }
+  Hy4DflyArgmaxBatchKernel<<<p.slots, kThreads, 0, p.stream>>>(p.logits, logits_stride, depth, p.rows, p.proposals);
+  HIP_OK(hipGetLastError());
+  if (p.use_confidence && !p.exact_mode && !NumericsExact()) {
+    Hy4DflyConfidenceBatchKernel<<<p.slots, kThreads, 0, p.stream>>>(
+        Dense(draft.confidence), draft.confidence_bias, hidden, draft_low, depth, p.rows, p.confidence);
+    HIP_OK(hipGetLastError());
+  }
+}
+
+void RunHy4DflyProposeBatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDflyWeights& draft,
+                              const Hy4DflyBatchPass& p) {
+  CheckBatch(p, true);
+  RunHy4DflyFuse012BatchTu(target, draft, p);
+  for (int layer = 0; layer < kDflyLayers; ++layer)
+    RunHy4DflyLayerBatchTu(draft.layers[layer], layer, target.inv_freq_sparse, p);
+  const int total = p.slots * p.rows;
+  const auto hidden = MatrixAt(p.workspace, p.workspace.layout.draft_hidden);
+  NormalizeRows(p.stream, total, hidden, draft.final_norm_bf16, hidden);
+  const int logits_stride = int(p.workspace.layout.logits.stride_bytes / sizeof(float));
+  ProjectRows(p.workspace, p.exact_mode, p.stream, target.lm_head, hidden, total, {p.logits, logits_stride});
+  for (int depth = 0; depth < p.rows; ++depth) RunHy4DflyLogitCorrectionBatchTu(target, draft, depth, p);
 }
 
 void RunHy4VerifySnapshotTu(const Hy4Pass& p) {

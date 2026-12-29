@@ -516,9 +516,10 @@ void TestSpill() {
   changed = o;
   changed.spill_identity = "fixture|engram=bf16|map=7|draft=embedded";
   reload(changed, false);
+  Scratch backup;
   for (auto ext : {".kvp", ".gdp"}) {
     const auto path = file.string() + ext;
-    const auto copy = scratch.root / "clean";
+    const auto copy = backup.root / "clean";
     fs::copy_file(path, copy);
     ToggleByte(path);
     reload(o, false);  // Same size and header. Only the SHA-256 check detects this change.
@@ -541,18 +542,43 @@ struct SequenceTarget {
     int pos = 0;
     void Reset(int) { pos = 0; history = {}; rotary = {}; }
   };
-  State a, b;
+  std::vector<std::unique_ptr<State>> slots;
+  State& a;
+  State& b;
   Ids commits, image_offsets;
   bool sampled = false;
   int expected_screen = 0;
-  explicit SequenceTarget(HostStorage& device) : a(device, 0), b(device, 1) {}
-  State& Slot(int index) { return index ? b : a; }
+  int propose_calls = 0;
+  int propose_batch_calls = 0;
+  std::vector<hy::Hy4DflyBatchSlotReq> last_batch_reqs;
+  explicit SequenceTarget(HostStorage& device, int count = 2)
+      : slots([&] {
+          std::vector<std::unique_ptr<State>> out;
+          out.reserve(size_t(count));
+          for (int i = 0; i < count; ++i) out.push_back(std::make_unique<State>(device, i));
+          return out;
+        }()),
+        a(*slots.at(0)),
+        b(*slots.at(1)) {}
+  State& Slot(int index) { return *slots.at(size_t(index)); }
   int Stream() const { return 0; }
-  Ids Propose(int physical, int anchor, int limit) {
+  Ids MakeDrafts(int physical, int anchor, int limit) const {
     Ids ids(limit);
     std::iota(ids.begin(), ids.end(), anchor + 1);
-    if (physical && limit > 2) ids[2] += 1;
+    if ((physical & 1) && limit > 2) ids[2] += 1;
     return ids;
+  }
+  Ids Propose(int physical, int anchor, int limit) {
+    ++propose_calls;
+    return MakeDrafts(physical, anchor, limit);
+  }
+  std::vector<Ids> ProposeBatch(std::span<const hy::Hy4DflyBatchSlotReq> reqs) {
+    ++propose_batch_calls;
+    last_batch_reqs.assign(reqs.begin(), reqs.end());
+    std::vector<Ids> out;
+    out.reserve(reqs.size());
+    for (const auto& req : reqs) out.push_back(MakeDrafts(req.physical, req.anchor, req.limit));
+    return out;
   }
   std::vector<float> Forward(std::span<const Input> batch, crucible::engram::PassKind kind, bool score, int top) {
     CHECK(top == (score && kind != crucible::engram::PassKind::kVerify ? expected_screen : 0));
@@ -1132,9 +1158,227 @@ void TestAdmitPartialPrefixEvictionAndRestoreFalse() {
   }
 }
 
+struct RejectTokenGrammar : crucible::GrammarState {
+  int blocked;
+  explicit RejectTokenGrammar(int token) : blocked(token) {}
+  bool Accept(int token) override { return token != blocked; }
+  void Rollback(int) override {}
+  void FillMask(std::span<uint32_t> mask) override {
+    std::ranges::fill(mask, UINT32_MAX);
+    if (blocked >= 0 && blocked < hy::kVocab) mask[size_t(blocked / 32)] &= ~(uint32_t{1} << (blocked % 32));
+  }
+  bool Terminated() const override { return false; }
+};
+
+void TestProposeBatch() {
+  // Pure eligibility predicate: requires >= 2 active slots with equal positive limit and !exact_mode.
+  CHECK(!f::CanBatchDflyPropose({}, false));
+  CHECK(!f::CanBatchDflyPropose(std::array{3}, false));
+  CHECK(!f::CanBatchDflyPropose(std::array{0, 0}, false));
+  CHECK(!f::CanBatchDflyPropose(std::array{3, 0}, false));
+  CHECK(!f::CanBatchDflyPropose(std::array{0, 3, 0}, false));
+  CHECK(f::CanBatchDflyPropose(std::array{3, 3}, false));
+  CHECK(f::CanBatchDflyPropose(std::array{3, 0, 3}, false));
+  CHECK(f::CanBatchDflyPropose(std::array{3, 3, 3, 3}, false));
+  CHECK(f::CanBatchDflyPropose(std::array{7, 7}, false));
+  CHECK(!f::CanBatchDflyPropose(std::array{3, 2}, false));
+  CHECK(!f::CanBatchDflyPropose(std::array{7, 3}, false));
+  CHECK(!f::CanBatchDflyPropose(std::array{3, 0, 2}, false));
+  CHECK(!f::CanBatchDflyPropose(std::array{3, 3, 3, 3}, true));
+
+  const auto make_session = [](bool exact, uint32_t pages_per_seg, uint32_t max_segs,
+                               crucible::ConstraintFactory grammar,
+                               SequenceTarget*& target_out, std::vector<float>& last) {
+    auto config = f::ParseFlags({"test", {"--streams", "4", "--ctx", "256", "--prefill", "128"}});
+    config.numerics.exact_mode = exact;
+    config.numerics.head_screen = false;
+    auto options = Options();
+    options.max_slots = 4;
+    options.pages_per_segment = pages_per_seg;
+    options.initial_segments = 1;
+    options.max_segments = max_segs;
+    options.exact_mode = exact;
+    auto storage = std::make_unique<HostStorage>(options);
+    auto compute = std::make_unique<SequenceTarget>(*storage, 4);
+    target_out = compute.get();
+    return f::RuntimeSession<SequenceTarget>(config, f::ModelInfo(config, false, true), config.session,
+        std::move(compute), std::move(storage), options, std::move(grammar), last, 6);
+  };
+
+  // 1. Equal limits across S=4 slots in shuffled order dispatch ONE ProposeBatch preserving request order.
+  {
+    SequenceTarget* target = nullptr;
+    std::vector<float> last;
+    auto session = make_session(false, 16, 1, {}, target, last);
+    for (int id = 1; id <= 4; ++id) {
+      crucible::ffi::OpenRequest r;
+      r.ids = {10 * id, 10 * id + 1};
+      r.max_tokens = 20;
+      r.spec = 7;
+      r.cache_control = "bypass";
+      size_t cursor = 0;
+      CHECK(session.Open(id, r).size() == 1);
+      CHECK(session.Chunk(id, cursor).at(0).token == 10 * id + 2);
+    }
+    const auto events = session.VerifyStep({4, 2, 1, 3});
+    CHECK(target->propose_batch_calls == 1 && target->propose_calls == 0);
+    CHECK(target->last_batch_reqs.size() == 4);
+    // Physical slots were assigned 0,1,2,3 to requests 1,2,3,4 -> order {4,2,1,3} is physical {3,1,0,2}, limit 3 each.
+    const std::array<int, 4> expected_phys{3, 1, 0, 2};
+    const std::array<int, 4> expected_anchor{42, 22, 12, 32};
+    for (size_t i = 0; i < 4; ++i) {
+      CHECK(target->last_batch_reqs[i].physical == expected_phys[i]);
+      CHECK(target->last_batch_reqs[i].anchor == expected_anchor[i]);
+      CHECK(target->last_batch_reqs[i].limit == 3);
+    }
+    // Odd physical slots (3, 1) mismatch at draft index 2 (commit 3); even (0, 2) accept all 3 (commit 4).
+    CHECK(target->commits == Ids({3, 3, 4, 4}));
+    CHECK(events.size() == 14);
+
+    // Single-slot SpecStep falls back to serial Propose.
+    target->propose_batch_calls = target->propose_calls = 0;
+    (void)session.SpecStep(1);
+    CHECK(target->propose_batch_calls == 0 && target->propose_calls == 1);
+    for (int id = 1; id <= 4; ++id) session.Close(id);
+  }
+
+  // 2. Mixed spec>0 and spec=0: 2 active equal slots batch ONLY the active slots; 1 active falls back to serial.
+  {
+    SequenceTarget* target = nullptr;
+    std::vector<float> last;
+    auto session = make_session(false, 16, 1, {}, target, last);
+    for (int id = 1; id <= 3; ++id) {
+      crucible::ffi::OpenRequest r;
+      r.ids = {20 * id};
+      r.max_tokens = 20;
+      r.spec = id == 2 ? 0 : 7;
+      r.cache_control = "bypass";
+      size_t cursor = 0;
+      CHECK(session.Open(id, r).size() == 1);
+      CHECK(session.Chunk(id, cursor).at(0).token == 20 * id + 1);
+    }
+    (void)session.VerifyStep({1, 2, 3});
+    CHECK(target->propose_batch_calls == 1 && target->propose_calls == 0);
+    CHECK(target->last_batch_reqs.size() == 2);
+    CHECK(target->last_batch_reqs[0].physical == 0 && target->last_batch_reqs[0].limit == 3);
+    CHECK(target->last_batch_reqs[1].physical == 2 && target->last_batch_reqs[1].limit == 3);
+    CHECK(target->commits == Ids({4, 1, 4}));
+    target->propose_batch_calls = target->propose_calls = 0;
+    (void)session.VerifyStep({1, 2});
+    CHECK(target->propose_batch_calls == 0 && target->propose_calls == 1);
+    for (int id = 1; id <= 3; ++id) session.Close(id);
+  }
+
+  // 3. Uneven limits fall back to serial Propose WITHOUT double-debiting KV extra pages.
+  {
+    SequenceTarget* target = nullptr;
+    std::vector<float> last;
+    // 1 segment of 4 pages (256 tokens): 3 slots hold 3 pages, leaving extra == 1 page.
+    // Slot 1 (63 tokens, spec=7 -> limit=3) needs 1 extra page for drafts; Slot 2 (60 tokens, spec=2 -> limit=2)
+    // needs 0 extra pages; Slot 3 (1 token, spec=0 -> limit=0) holds the 3rd page.
+    // Uneven limits {3, 2, 0} trigger serial fallback. If ClampSpeculativeDraftsToCapacity ran twice,
+    // extra would drop 1 -> 0 and Slot 1 would wrongly clamp to 0 drafts.
+    auto session = make_session(false, 4, 1, {}, target, last);
+    const auto open_prefill = [&](int id, int len, int spec) {
+      crucible::ffi::OpenRequest r;
+      r.ids.assign(size_t(len), id);
+      r.max_tokens = 12;
+      r.spec = spec;
+      r.cache_control = "bypass";
+      size_t cursor = 0;
+      CHECK(session.Open(id, r).size() == 1);
+      CHECK(session.Chunk(id, cursor).at(0).token == id + 1);
+    };
+    open_prefill(1, 63, 7);
+    open_prefill(2, 60, 2);
+    open_prefill(3, 1, 0);
+    (void)session.VerifyStep({1, 2, 3});
+    CHECK(target->propose_batch_calls == 0 && target->propose_calls == 2);
+    // Slot 1 kept all 3 drafts (4 committed); Slot 2 kept 2 drafts (3 committed); Slot 3 had 0 drafts (1 committed).
+    CHECK(target->commits == Ids({4, 3, 1}));
+    for (int id = 1; id <= 3; ++id) session.Close(id);
+  }
+
+  // 4. Exact mode disables ProposeBatch even with equal limits across 4 slots.
+  {
+    SequenceTarget* target = nullptr;
+    std::vector<float> last;
+    auto session = make_session(true, 16, 1, {}, target, last);
+    for (int id = 1; id <= 4; ++id) {
+      crucible::ffi::OpenRequest r;
+      r.ids = {5 * id};
+      r.max_tokens = 12;
+      r.spec = 7;
+      r.cache_control = "bypass";
+      size_t cursor = 0;
+      CHECK(session.Open(id, r).size() == 1);
+      CHECK(session.Chunk(id, cursor).at(0).token == 5 * id + 1);
+    }
+    (void)session.VerifyStep({1, 2, 3, 4});
+    CHECK(target->propose_batch_calls == 0 && target->propose_calls == 4);
+    for (int id = 1; id <= 4; ++id) session.Close(id);
+  }
+
+  // 5. Grammar CutDrafts trims batched proposals per slot (partial cut and cut-to-zero) and counts steps/proposed.
+  {
+    int created = 0;
+    crucible::ConstraintFactory factory = [&](const crucible::ConstraintSpec&) {
+      // Slot 1 (anchor=31, drafts={32,33,34}) blocks 33 -> cuts 2 drafts, leaves {32}.
+      // Slot 2 (anchor=61, drafts={62,63,64}) blocks 62 -> cuts all 3 drafts, leaves {}.
+      const int blocked = (created++ == 0) ? 33 : 62;
+      return std::make_shared<crucible::Constraint>(
+          std::make_unique<RejectTokenGrammar>(blocked), hy::kVocab, f::kEos, false);
+    };
+    SequenceTarget* target = nullptr;
+    std::vector<float> last;
+    auto session = make_session(false, 16, 1, factory, target, last);
+    for (int id = 1; id <= 3; ++id) {
+      crucible::ffi::OpenRequest r;
+      r.ids = {30 * id};
+      // Equal max_tokens=5 leaves remaining=3 for every slot so DraftLimit={3,3,3} enters ProposeBatch.
+      r.max_tokens = 5;
+      r.spec = 7;
+      r.cache_control = "bypass";
+      if (id <= 2) r.constraint = crucible::ConstraintSpec{.kind = "json_object"};
+      size_t cursor = 0;
+      CHECK(session.Open(id, r).size() == 1);
+      CHECK(session.Chunk(id, cursor).at(0).token == 30 * id + 1);
+    }
+    auto events = session.VerifyStep({1, 2, 3});
+    CHECK(target->propose_batch_calls == 1 && target->propose_calls == 0);
+    CHECK(target->commits == Ids({2, 1, 4}));
+    // Finish slots 1 and 2 via plain Step (spec=false) so draft_steps/draft_proposed stay from the single VerifyStep.
+    for (int step = 0; step < 4; ++step) {
+      for (int id : {1, 2}) {
+        const bool already_done = std::ranges::any_of(events, [&](const auto& e) {
+          return e.kind == CRUCIBLE_EVENT_DONE && e.request_id == uint64_t(id);
+        });
+        if (already_done) continue;
+        auto more = session.Step({uint64_t(id)});
+        events.insert(events.end(), more.begin(), more.end());
+      }
+    }
+    int done_count = 0;
+    for (const auto& e : events) {
+      if (e.kind != CRUCIBLE_EVENT_DONE) continue;
+      ++done_count;
+      CHECK(e.draft_steps == 1);
+      if (e.request_id == 1) {
+        CHECK(e.draft_proposed == 1 && e.constraint_counts.has_value() && e.constraint_counts->cut_drafts == 2);
+      } else if (e.request_id == 2) {
+        CHECK(e.draft_proposed == 0 && e.constraint_counts.has_value() && e.constraint_counts->cut_drafts == 3);
+      } else if (e.request_id == 3) {
+        CHECK(e.draft_proposed == 3);
+      }
+    }
+    CHECK(done_count == 3);
+  }
+}
+
 int main() try {
   TestDraftLimit();
   TestScreenPolicy();
+  TestProposeBatch();
   TestDraftGrowth(false);
   TestDraftGrowth(true);
   TestSession();
