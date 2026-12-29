@@ -88,6 +88,42 @@ class PeftLoraPathsTest(unittest.TestCase):
         proj_b = _slice(dev, "void LaunchPeftLoraProjBAdd(", "// Two-stage convenience wrappers")
         self.assertIn("epilogue == PeftLoraEpilogue::kAddF32 && w_gate != nullptr", proj_b)
 
+    def test_shared_down_fast_decode_uses_host_capacity_and_device_topk_offsets(self):
+        batch_fwd = (ROOT / "engine/runtime/batch_forward.h").read_text()
+        fn = _slice(batch_fwd, "void PeftApplySharedDownFastDecode(", "void PeftApplySharedDownFastPrefill(")
+        self.assertIn("MoeSharedDeviceJobOffset(R, moe_top_k_)", fn)
+        self.assertIn("MoeSharedHostJobOffset(R, moe_capacity_)", fn)
+        self.assertIn("PeftMaterializeSharedXhKernel<<<", fn)
+        self.assertIn("dev_first_u", _slice(fn, "PeftMaterializeSharedXhKernel<<<", ");"))
+        self.assertIn("G.dn.jobs[static_cast<size_t>(host_first_u + c)].xh", fn)
+
+    def test_shared_fallback_plans_reload_without_uaf_or_owned_leak(self):
+        batch_fwd = (ROOT / "engine/runtime/batch_forward.h").read_text()
+        build_fn = _slice(batch_fwd, "void BuildSharedFallbackGroups(", "void PeftAddF32If(")
+        self.assertIn("/*tracked=*/false", build_fn)
+        load_fn = _slice(batch_fwd, "void LoadPeftLora(const crucible::PeftLoraHost& host)", "void LoadPeftLora(const std::string& dir)")
+        self.assertIn("ClearPeftSharedFallbackPlans()", load_fn)
+        self.assertLess(load_fn.index("ClearPeftSharedFallbackPlans()"), load_fn.index("FreePeftScratch()"))
+        self.assertIn("if (had_exl3_sh_fallback) FreePrefillPlans(false);", load_fn)
+        self.assertIn("if (!loop_loaded_ || plan->L[li].sh_gu.jobs.empty())", load_fn)
+        spec_fwd = (ROOT / "engine/runtime/batch_spec_forward.h").read_text()
+        rel = _slice(spec_fwd, "void ReleaseOwnedResources() noexcept", "#ifndef BATCH_SPEC_CLEANUP_ONLY_TEST")
+        self.assertIn("ReleaseSharedFallbackPlans()", rel)
+        self.assertLess(rel.index("hipDeviceSynchronize()"), rel.index("ReleaseSharedFallbackPlans()"))
+        engine_hip = (ROOT / "engine/engine.hip").read_text()
+        plans_dtor = _slice(engine_hip, "~Plans()", "RowPolicy policy;")
+        self.assertIn("FreeGroupBuffers(layer.sh_gu)", plans_dtor)
+        self.assertIn("FreeGroupBuffers(layer.sh_dn)", plans_dtor)
+
+    def test_load_peft_lora_validates_geometry_and_gdn_ab_delta_has_no_const_cast(self):
+        batch_fwd = (ROOT / "engine/runtime/batch_forward.h").read_text()
+        load_fn = _slice(batch_fwd, "void LoadPeftLora(const crucible::PeftLoraHost& host)", "void LoadPeftLora(const std::string& dir)")
+        self.assertIn("PeftLoraGeometry::FromCompileTarget()", load_fn)
+        self.assertIn("host.geom == expected", load_fn)
+        self.assertNotIn("const_cast<float*>(gdn_ab_delta_)", batch_fwd)
+        self.assertIn("float* gdn_ab_delta_ = nullptr;", batch_fwd)
+        self.assertNotIn("const float* gdn_ab_delta_", batch_fwd)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1857,6 +1857,17 @@ class Engine {
       return bytes;
     }
   };
+  static void FreeGroupBuffers(Group& g) noexcept {
+    if (LinJob* p = std::exchange(g.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    g.d_front = nullptr;
+    if (GemvItem* p = std::exchange(g.d_items, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (XfItem* p = std::exchange(g.d_in, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (XfItem* p = std::exchange(g.d_out, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    g.nitems = 0;
+    g.nin = 0;
+    g.nout = 0;
+    g.jobs.clear();
+  }
   struct Plans {
     int moe_width = 0;
     LayerGroups L[kLayers + 1];  // index kLayers: the MTP block
@@ -1869,7 +1880,11 @@ class Engine {
     ~Plans() {
       const FatalMode mode = CurrentFatalMode();
       const FatalScope scope(mode == FatalMode::kExit ? mode : FatalMode::kRecord);
-      for (auto& layer : L) layer.a_in_wmma.Free();
+      for (auto& layer : L) {
+        layer.a_in_wmma.Free();
+        FreeGroupBuffers(layer.sh_gu);
+        FreeGroupBuffers(layer.sh_dn);
+      }
       head_wmma.Free();
     }
     RowPolicy policy;

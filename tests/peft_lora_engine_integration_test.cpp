@@ -20,6 +20,7 @@
 #include "batch_snapshot_fixture.h"
 #include "../engine/layers/peft_lora.h"
 #include "../engine/runtime/paged_spill_identity.h"
+#include "../engine/runtime/phase_routing.h"
 #include "../engine/serve/batch_serve_loop.h"
 #include "../engine/serve/batch_state_disk.h"
 #include "../engine/serve/pd_handoff.h"
@@ -363,12 +364,71 @@ void TestSharedDownFastPathVsGeneralFallbackParity() {
   assert(max_abs < 5e-4f);
 }
 
+void TestPhaseRoutingSharedExpertHostVsDeviceOffsets() {
+  // Under serve phase_routing_, capacity (32) exceeds active top_k (8).
+  // Device d_jobs is shifted by window.first = R * (capacity - top_k), while host G.dn.jobs is unshifted.
+  const int capacities[] = {8, 32};
+  const int top_ks[] = {8, 12, 16};
+  const int rows_list[] = {1, 2, 4, 8, 9, 16, 32};
+  for (int cap : capacities) {
+    for (int top_k : top_ks) {
+      if (top_k > cap) continue;
+      for (int R : rows_list) {
+        const auto win = crucible::MoeJobWindowFor(R, top_k, cap);
+        const int dev_first_u = crucible::MoeSharedDeviceJobOffset(R, top_k);
+        const int host_first_u = crucible::MoeSharedHostJobOffset(R, cap);
+        const int chunks = crucible::MoeSharedChunks(R);
+        assert(win.first + dev_first_u == host_first_u);
+        assert(dev_first_u + chunks == win.count);
+        if (cap > top_k) {
+          // Indexing host G.dn.jobs by dev_first_u would hit a routed expert slot, never the shared slot.
+          assert(dev_first_u < host_first_u);
+        }
+        // Simulate host G.dn.jobs layout [0..host_first_u) routed, [host_first_u..host_first_u+chunks) shared.
+        std::vector<int> host_jobs(static_cast<size_t>(host_first_u + chunks), 0);
+        for (int c = 0; c < chunks; ++c) host_jobs[static_cast<size_t>(host_first_u + c)] = 1000 + c;
+        const int* dev_jobs = host_jobs.data() + win.first;
+        for (int c = 0; c < chunks; ++c) {
+          assert(dev_jobs[dev_first_u + c] == 1000 + c);
+          assert(host_jobs[static_cast<size_t>(host_first_u + c)] == 1000 + c);
+          assert(&dev_jobs[dev_first_u + c] == &host_jobs[static_cast<size_t>(host_first_u + c)]);
+        }
+      }
+    }
+  }
+}
+
+void TestPeftLoraGeometryEqualityAndMismatch() {
+  const crucible::PeftLoraGeometry base = crucible::PeftLoraGeometry::FromCompileTarget();
+  assert(base.Valid());
+  assert(base == crucible::PeftLoraGeometry::FromCompileTarget());
+  auto check_diff = [&](auto mutator) {
+    crucible::PeftLoraGeometry other = base;
+    mutator(other);
+    assert(!(other == base));
+  };
+  check_diff([](auto& g) { g.num_layers += 1; });
+  check_diff([](auto& g) { g.qsa_period += 1; });
+  check_diff([](auto& g) { g.hidden += 128; });
+  check_diff([](auto& g) { g.gdn_qkv_width += 128; });
+  check_diff([](auto& g) { g.gdn_value_width += 128; });
+  check_diff([](auto& g) { g.gdn_heads += 4; });
+  check_diff([](auto& g) { g.qsa_q_width += 128; });
+  check_diff([](auto& g) { g.qsa_kv_width += 128; });
+  check_diff([](auto& g) { g.qsa_out_width += 128; });
+  check_diff([](auto& g) { g.experts += 8; });
+  check_diff([](auto& g) { g.moe_inter += 128; });
+  check_diff([](auto& g) { g.vocab += 128; });
+}
+
 }  // namespace
 
 int main() {
   TestSpillStateDiskPdAndReadyIdentityIsolation();
   TestZeroDeltaAdapterBitExactParityAndZeroGpuBytes();
   TestSharedDownFastPathVsGeneralFallbackParity();
+  TestPhaseRoutingSharedExpertHostVsDeviceOffsets();
+  TestPeftLoraGeometryEqualityAndMismatch();
   std::puts("peft_lora_engine_integration_test: ok");
   return 0;
 }

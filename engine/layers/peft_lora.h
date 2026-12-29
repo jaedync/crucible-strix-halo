@@ -87,6 +87,8 @@ struct PeftLoraGeometry {
   int moe_inter = 0;
   int vocab = 0;
 
+  bool operator==(const PeftLoraGeometry&) const = default;
+
   bool Valid() const {
     return num_layers > 0 && num_layers <= kPeftLoraMaxLayers && qsa_period > 0 && hidden > 0 &&
            gdn_qkv_width > 0 && gdn_value_width > 0 && gdn_heads > 0 && qsa_q_width > 0 &&

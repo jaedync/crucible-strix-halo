@@ -41,4 +41,7 @@ struct MoeJobWindow { int first, count; };
 constexpr MoeJobWindow MoeJobWindowFor(int rows, int top_k, int capacity) {
   return {rows * (capacity - top_k), MoeExpertJobs(rows, top_k)};
 }
+// Shared expert job start indices for device d_jobs (window-shifted) and host G.dn.jobs (unshifted).
+constexpr int MoeSharedDeviceJobOffset(int rows, int top_k) { return rows * top_k; }
+constexpr int MoeSharedHostJobOffset(int rows, int capacity) { return rows * capacity; }
 }  // namespace crucible

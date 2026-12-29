@@ -148,6 +148,14 @@ size_t LiveDevCount() {
   std::lock_guard<std::mutex> lk(mu);
   return live_dev.size();
 }
+bool IsLiveDev(const void* ptr) {
+  std::lock_guard<std::mutex> lk(mu);
+  for (const auto& [p, bytes] : live_dev) {
+    (void)bytes;
+    if (p == ptr) return true;
+  }
+  return false;
+}
 size_t LiveDevBytes() {
   std::lock_guard<std::mutex> lk(mu);
   size_t total = 0;
@@ -1281,10 +1289,39 @@ struct EngineCleanupHarness {
   }
   void BuildExpertTable(ExpertTable&, Group&, const std::vector<GemvItem>&, int, int, int) {}
 
+  struct MockLayerPlan {
+    Group sh_gu;
+    Group sh_dn;
+  };
+  struct MockPlans {
+    std::array<MockLayerPlan, 2> L;
+    ~MockPlans() {
+      for (auto& layer : L) {
+        if (LinJob* p = std::exchange(layer.sh_gu.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (GemvItem* p = std::exchange(layer.sh_gu.d_items, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (XfItem* p = std::exchange(layer.sh_gu.d_in, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (XfItem* p = std::exchange(layer.sh_gu.d_out, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (LinJob* p = std::exchange(layer.sh_dn.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (GemvItem* p = std::exchange(layer.sh_dn.d_items, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (XfItem* p = std::exchange(layer.sh_dn.d_in, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (XfItem* p = std::exchange(layer.sh_dn.d_out, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      }
+    }
+  };
+  void ReleaseSharedFallbackPlans() noexcept {
+    for (auto& [r, plan] : plans_) {
+      if (!plan) continue;
+      for (auto& layer : plan->L) {
+        FreeDraftGroup(layer.sh_gu);
+        FreeDraftGroup(layer.sh_dn);
+      }
+    }
+  }
+
   MockModel m_;
   std::vector<void*> owned_allocs_;
   std::vector<DeviceSpan> buffers_;
-  std::map<int, int> plans_;
+  std::map<int, std::unique_ptr<MockPlans>> plans_;
   std::map<int, int> prefill_plans_;
   size_t prefill_plan_bytes_ = 0;
   std::map<int, int> mtp_prefill_plans_;
@@ -1586,6 +1623,86 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
 
 }  // namespace
 
+// R1-H1: Reloading PEFT LoRA with EXL3 shared-expert fallback must free old sh_gu/sh_dn before
+// FreePeftScratch() and rebuild untracked sh_gu/sh_dn pointing to live peft_sh_* with zero UAF
+// and zero owned_allocs_ leak across reload, unload, and teardown.
+void TestPeftSharedFallbackReloadNoUafOrLeak() {
+  mock_hip::ResetFaults();
+  const FatalScope scope(FatalMode::kThrow);
+  {
+    EngineCleanupHarness eng;
+    eng.plans_[1] = std::make_unique<EngineCleanupHarness::MockPlans>();
+
+    auto build_fallback = [&]() {
+      eng.peft_sh_x_ = crucible::Zeros<float>(kHidden);
+      eng.peft_sh_g_ = crucible::Zeros<float>(kMoeInter);
+      eng.peft_sh_u_ = crucible::Zeros<float>(kMoeInter);
+      eng.peft_sh_mid_ = crucible::Zeros<float>(kMoeInter);
+      eng.peft_sh_y_ = crucible::Zeros<float>(kHidden);
+      eng.peft_sh_w_ = crucible::Zeros<float>(1);
+
+      LinJob sg{}, su{}, sd{};
+      sg.I = kHidden; sg.O = kMoeInter; sg.K = 5; sg.R = 1; sg.S = 1;
+      sg.src = eng.peft_sh_x_; sg.dst = eng.peft_sh_g_; sg.lds = kHidden; sg.ldd = kMoeInter;
+      su = sg; su.dst = eng.peft_sh_u_;
+      sd.I = kMoeInter; sd.O = kHidden; sd.K = 5; sd.R = 1; sd.S = 1;
+      sd.src = eng.peft_sh_mid_; sd.dst = eng.peft_sh_y_; sd.lds = kMoeInter; sd.ldd = kHidden;
+
+      std::vector<GemvItem> items = {{0, 0, 0, 8}};
+      std::vector<XfItem> xf = {{0, 0, 0}};
+      auto& layer = eng.plans_[1]->L[0];
+      eng.CommitBuiltGroup(layer.sh_gu, {sg, su}, items, xf, xf, 1, kHidden / 16, false, true, 8, -1, nullptr, 0, 0,
+                           /*tracked=*/false);
+      eng.CommitBuiltGroup(layer.sh_dn, {sd}, items, xf, xf, 1, kMoeInter / 16, false, true, 8, -1, nullptr, 0, 0,
+                           /*tracked=*/false);
+    };
+
+    // Load adapter A with shared fallback.
+    build_fallback();
+    const float* old_x = eng.peft_sh_x_;
+    const float* old_y = eng.peft_sh_y_;
+    const size_t live_after_a = mock_hip::LiveDevCount();
+    CHECK(eng.owned_allocs_.empty());
+    CHECK(mock_hip::IsLiveDev(old_x) && mock_hip::IsLiveDev(old_y));
+    CHECK(eng.plans_[1]->L[0].sh_gu.d_jobs != nullptr && eng.plans_[1]->L[0].sh_dn.d_jobs != nullptr);
+
+    // Reload adapter B: sync -> clear sh_gu/sh_dn -> free old scratch -> rebuild untracked sh_gu/sh_dn.
+    HIP_OK(hipDeviceSynchronize());
+    eng.ReleaseSharedFallbackPlans();
+    eng.FreePeftScratch();
+    CHECK(!mock_hip::IsLiveDev(old_x) && !mock_hip::IsLiveDev(old_y));
+    CHECK(eng.plans_[1]->L[0].sh_gu.d_jobs == nullptr && eng.plans_[1]->L[0].sh_gu.jobs.empty());
+    CHECK(mock_hip::LiveDevCount() == 0);
+
+    build_fallback();
+    CHECK(eng.owned_allocs_.empty());
+    CHECK(mock_hip::LiveDevCount() == live_after_a);
+    // Verify uploaded device LinJob pointers reference LIVE adapter B scratch, never freed adapter A scratch.
+    LinJob dev_gu[2]{};
+    LinJob dev_dn{};
+    HIP_OK(hipMemcpy(dev_gu, eng.plans_[1]->L[0].sh_gu.d_jobs, sizeof(dev_gu), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(&dev_dn, eng.plans_[1]->L[0].sh_dn.d_jobs, sizeof(dev_dn), hipMemcpyDeviceToHost));
+    CHECK(dev_gu[0].src == eng.peft_sh_x_ && mock_hip::IsLiveDev(dev_gu[0].src));
+    CHECK(dev_gu[0].dst == eng.peft_sh_g_ && mock_hip::IsLiveDev(dev_gu[0].dst));
+    CHECK(dev_gu[1].dst == eng.peft_sh_u_ && mock_hip::IsLiveDev(dev_gu[1].dst));
+    CHECK(dev_dn.src == eng.peft_sh_mid_ && mock_hip::IsLiveDev(dev_dn.src));
+    CHECK(dev_dn.dst == eng.peft_sh_y_ && mock_hip::IsLiveDev(dev_dn.dst));
+
+    // Unload adapter: ReleaseOwnedResources() must sync BEFORE freeing sh_gu/sh_dn and peft_sh_*.
+    mock_hip::ClearCallLog(true);
+  }
+  const auto log = mock_hip::SnapshotCallLog();
+  mock_hip::ClearCallLog(false);
+  int idx_dev_sync = -1, idx_first_free = -1;
+  for (int i = 0; i < (int)log.size(); ++i) {
+    if (log[size_t(i)] == "hipDeviceSynchronize" && idx_dev_sync < 0) idx_dev_sync = i;
+    if (log[size_t(i)] == "hipFree" && idx_first_free < 0) idx_first_free = i;
+  }
+  CHECK(idx_dev_sync >= 0 && idx_first_free > idx_dev_sync);
+  CHECK(mock_hip::LiveDevCount() == 0);
+  CHECK(mock_hip::double_frees.load() == 0);
+}
+
 int main() {
   TestModelDestructorFreesWeightArenas();
 #ifndef QWEN4_MODEL_TARGET
@@ -1599,6 +1716,7 @@ int main() {
 #endif
   TestAsyncHeadReleaseSyncsBeforeDestroyAndFree();
   TestEngineBuildUntrackedPreservesJobsAndRollback();
+  TestPeftSharedFallbackReloadNoUafOrLeak();
   TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll();
   TestSecondaryCleanupEdges();
   if (g_failures != 0) {

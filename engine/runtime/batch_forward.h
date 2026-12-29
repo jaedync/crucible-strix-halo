@@ -467,9 +467,21 @@
 
  public:
   void LoadPeftLora(const crucible::PeftLoraHost& host) {
-    if (HasPeftGpuResources()) HIP_OK(hipDeviceSynchronize());
+    if (host.Valid()) {
+      const crucible::PeftLoraGeometry expected = crucible::PeftLoraGeometry::FromCompileTarget();
+      if (!(host.geom == expected)) {
+        throw std::invalid_argument("peft lora: adapter geometry does not match compiled engine target");
+      }
+      if (host.trunk.size() != static_cast<size_t>(kLayers) * crucible::kPeftLoraTrunkTargetCount) {
+        throw std::invalid_argument("peft lora: trunk slot count does not match compiled engine layer count");
+      }
+    }
+    const bool had_exl3_sh_fallback = peft_any_exl3_sh_fallback_;
+    if (HasPeftGpuResources() || HasPeftSharedFallbackPlans()) HIP_OK(hipDeviceSynchronize());
+    ClearPeftSharedFallbackPlans();
     peft_lora_.Free();
     FreePeftScratch();
+    if (had_exl3_sh_fallback) FreePrefillPlans(false);
 #ifdef QWEN4_MODEL_TARGET
     draft_graph_.Clear();
 #endif
@@ -483,6 +495,9 @@
       const auto& mod = host.trunk[i];
       if (!mod.Active()) continue;
       const int li = mod.layer;
+      if (li < 0 || li >= kLayers) {
+        throw std::invalid_argument("peft lora: trunk module layer index out of range");
+      }
       const Layer& L = m_.L[li];
       const __half* suh_dev = nullptr;
       if (mod.target == crucible::PeftLoraTarget::kGdnA || mod.target == crucible::PeftLoraTarget::kGdnB) {
@@ -521,7 +536,18 @@
         peft_sh_y_ = crucible::Zeros<float>(static_cast<size_t>(kPackedRows) * kHidden);
         peft_sh_w_ = crucible::Zeros<float>(static_cast<size_t>(max_mid_rows));
       }
+      if (any_exl3_sh_fallback) {
+        for (auto& [r, plan] : plans_) {
+          const int N = StaticRows(r);
+          for (int li : sh_fallback_layers) {
+            if (!loop_loaded_ || plan->L[li].sh_gu.jobs.empty()) {
+              BuildSharedFallbackGroups(plan->L[li], m_.L[li], N);
+            }
+          }
+        }
+      }
     } catch (...) {
+      ClearPeftSharedFallbackPlans();
       peft_lora_.Free();
       FreePeftScratch();
       throw;
@@ -529,15 +555,7 @@
     peft_sh_fast_layer_ = std::move(sh_fast);
     peft_sh_fallback_layers_ = std::move(sh_fallback_layers);
     peft_any_exl3_sh_fallback_ = any_exl3_sh_fallback;
-    if (peft_any_exl3_sh_fallback_) {
-      for (auto& [r, plan] : plans_) {
-        const int N = StaticRows(r);
-        for (int li : peft_sh_fallback_layers_) {
-          if (plan->L[li].sh_gu.jobs.empty()) BuildSharedFallbackGroups(plan->L[li], m_.L[li], N);
-        }
-      }
-      FreePrefillPlans(false);
-    }
+    if (peft_any_exl3_sh_fallback_) FreePrefillPlans(false);
     std::fprintf(stderr, "peft lora: r=%d alpha=%.6g scale=%.6g registered=%d active=%d skipped_zero=%d sha256=%.16s\n",
                  host.cfg.r, host.cfg.lora_alpha, host.cfg.scale, host.registered_modules, host.active_modules,
                  host.skipped_zero_modules, host.sha256.c_str());
@@ -586,13 +604,36 @@
   float* SharedFallbackY() const noexcept { return loop_sh_y_ ? loop_sh_y_ : peft_sh_y_; }
   float* SharedFallbackW() const noexcept { return loop_sh_w_ ? loop_sh_w_ : peft_sh_w_; }
 
+  bool HasPeftSharedFallbackPlans() const noexcept {
+    if (loop_loaded_) return false;
+    for (const auto& [r, plan] : plans_) {
+      if (!plan) continue;
+      for (const auto& layer : plan->L) {
+        if (layer.sh_gu.d_jobs != nullptr || layer.sh_dn.d_jobs != nullptr) return true;
+      }
+    }
+    return false;
+  }
+  void ReleaseSharedFallbackPlans() noexcept {
+    for (auto& [r, plan] : plans_) {
+      if (!plan) continue;
+      for (auto& layer : plan->L) {
+        FreeGroupBuffers(layer.sh_gu);
+        FreeGroupBuffers(layer.sh_dn);
+      }
+    }
+  }
+  void ClearPeftSharedFallbackPlans() noexcept {
+    if (!loop_loaded_) ReleaseSharedFallbackPlans();
+  }
   void BuildSharedFallbackGroups(LayerGroups& G, const Layer& L, int N) {
+    // Untracked so LoadPeftLora reloads free old sh_gu/sh_dn cleanly without accumulating in owned_allocs_.
     Build(G.sh_gu,
           {Job(L.moe.sg, SharedFallbackX(), kHidden, SharedFallbackG(), kMoeInter, kEpiStore, nullptr, N),
            Job(L.moe.su, SharedFallbackX(), kHidden, SharedFallbackU(), kMoeInter, kEpiStore, nullptr, N)},
-          N, true);
+          N, true, 0, {}, 8, -1, 0, false, nullptr, 0, 0, /*tracked=*/false);
     Build(G.sh_dn, {Job(L.moe.sd, SharedFallbackMid(), kMoeInter, SharedFallbackY(), kHidden, kEpiStore, nullptr, N)},
-          N, true);
+          N, true, 0, {}, 8, -1, 0, false, nullptr, 0, 0, /*tracked=*/false);
   }
   void PeftAddF32If(int li, crucible::PeftLoraTarget target, const float* x, int x_ld, float* y, int y_ld, int R) {
     if (const auto* dev = peft_lora_.Find(li, target)) {
@@ -620,7 +661,7 @@
     PeftAddF32If(li, crucible::PeftLoraTarget::kGdnZ, x_, kHidden, z_, kGdnValueWidth, R);
     if (peft_lora_.HasTarget(li, crucible::PeftLoraTarget::kGdnA) ||
         peft_lora_.HasTarget(li, crucible::PeftLoraTarget::kGdnB)) {
-      float* dst = const_cast<float*>(gdn_ab_delta_);
+      float* dst = gdn_ab_delta_;
       if (!dst) {
         dst = peft_ab_delta_;
         HIP_OK(hipMemsetAsync(dst, 0, sizeof(float) * static_cast<size_t>(R) * (2 * kGdnHeads), 0));
@@ -722,16 +763,20 @@
     const auto* dev = peft_lora_.Find(li, crucible::PeftLoraTarget::kShDown);
     if (!dev) return;
     const int chunks = MoeSharedChunks(R);
-    const int first_u = R * moe_top_k_;
+    // Device G.gu.d_jobs / G.dn.d_jobs are shifted by MoeJobWindowFor(R, moe_top_k_, moe_capacity_).first;
+    // host G.dn.jobs keeps the full capacity layout, so shared chunks start at R * moe_capacity_.
+    const int dev_first_u = crucible::MoeSharedDeviceJobOffset(R, moe_top_k_);
+    const int host_first_u = crucible::MoeSharedHostJobOffset(R, moe_capacity_);
     if (!xh_materialized) {
       constexpr int kMidBlocks = kMoeInter / 128;
-      PeftMaterializeSharedXhKernel<<<(chunks * kMidBlocks + 7) / 8, 256>>>(G.gu.d_jobs, G.dn.d_jobs, first_u, chunks);
+      PeftMaterializeSharedXhKernel<<<(chunks * kMidBlocks + 7) / 8, 256>>>(G.gu.d_jobs, G.dn.d_jobs, dev_first_u,
+                                                                            chunks);
     }
     const int w_stride = moe_top_k_ + 1, w_off = moe_top_k_;
     for (int c = 0; c < chunks; ++c) {
       const int r0 = c * kMaxRows;
       const int nr = std::min(kMaxRows, R - r0);
-      const __half* sh_xh = G.dn.jobs[static_cast<size_t>(first_u + c)].xh;
+      const __half* sh_xh = G.dn.jobs[static_cast<size_t>(host_first_u + c)].xh;
       crucible::LaunchPeftLoraProjAF16(*dev, sh_xh, kMoeInter, peft_lora_.Mid(), nr, 0, NumericsExact());
       if (ablated) {
         crucible::LaunchPeftLoraProjBAdd(*dev, peft_lora_.Mid(), abl_y_ + static_cast<size_t>(r0) * kHidden, kHidden,
@@ -858,6 +903,6 @@
   std::vector<uint8_t> peft_sh_fast_layer_;
   std::vector<int> peft_sh_fallback_layers_;
   bool peft_any_exl3_sh_fallback_ = false;
-  const float* gdn_ab_delta_ = nullptr;
+  float* gdn_ab_delta_ = nullptr;
   float *peft_ab_delta_ = nullptr, *peft_sh_x_ = nullptr, *peft_sh_g_ = nullptr, *peft_sh_u_ = nullptr;
   float *peft_sh_mid_ = nullptr, *peft_sh_y_ = nullptr, *peft_sh_w_ = nullptr;

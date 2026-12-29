@@ -798,6 +798,7 @@
     paged_kv_slab_.reset();
     head_screen_.reset();
     ReleaseDraftAndSideResources();
+    ReleaseSharedFallbackPlans();
     for (void* p : std::exchange(owned_allocs_, {})) {
       if (p) HIP_OK_CLEANUP(hipFree(p));
     }
