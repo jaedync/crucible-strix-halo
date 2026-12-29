@@ -301,6 +301,8 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
   uint64_t VisionImagesEncoded() const noexcept override { return vision_images_encoded_; }
   const std::vector<float>& LastCompletedLogits() const noexcept { return last_completed_logits_; }
   void SetStagedRgbBudgetForTest(size_t bytes) noexcept { staged_rgb_budget_ = bytes; }
+  size_t ActiveRequestsForTest() const noexcept { return requests_.size(); }
+  size_t DeviceBytesForTest() const noexcept { return reserved_.DeviceBytes(); }
 
   Events Open(uint64_t id, const OpenRequest& request) override { return OpenWithImages(id, request, {}); }
 
@@ -388,6 +390,8 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
     auto owner = reserved_.Acquire(slot_ctx, reuse ? cache_key : std::span<const int>{}, policy, needs_mtp,
                                    host_hit_len, req_image_meta);
     if (hit && !owner->state->pos) hit->snapshot->state.Restore(*owner->state);
+    Events out;
+    out.reserve(1);
     auto& r = requests_.try_emplace(id, id, gen, request, cfg_, std::move(owner)).first->second;
     r.cached_tokens = r.State().pos;
     if (r.cached_tokens) r.restore_seconds = SteadyNowSeconds() - start;
@@ -400,7 +404,8 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
       r.encoded_image_flags = std::move(encoded_image_flags);
     }
 
-    return {OpenedEvent(id, gen, slot_ctx, uint64_t(r.cached_tokens))};
+    out.push_back(OpenedEvent(id, gen, slot_ctx, uint64_t(r.cached_tokens)));
+    return out;
   }
 
   // Legacy two-step multimodal attachment; production serve uses OpenWithImages atomically to preserve
@@ -477,13 +482,16 @@ class Glm5NextCachedHostSession final : public Glm5NextSessionBase {
     const double start = SteadyNowSeconds();
     try {
       r.slot.reset();
-      r.slot = reserved_.Acquire(slot_ctx, reuse ? cache_key : std::span<const int>{}, policy, needs_mtp, host_hit_len,
-                                 req_image_meta);
-      if (hit && !r.slot->state->pos) hit->snapshot->state.Restore(*r.slot->state);
+      auto acquired = reserved_.Acquire(slot_ctx, reuse ? cache_key : std::span<const int>{}, policy, needs_mtp,
+                                        host_hit_len, req_image_meta);
+      if (hit && !acquired->state->pos) hit->snapshot->state.Restore(*acquired->state);
+      r.slot = std::move(acquired);
       r.cache_policy = r.slot->policy;
       r.cached_tokens = r.State().pos;
       r.restore_seconds = r.cached_tokens ? (SteadyNowSeconds() - start) : 0.0;
     } catch (...) {
+      // Remove the request once its slot lease has been dropped so no zombie entry with a null lease survives.
+      requests_.erase(it);
       poisoned_ = true;
       throw;
     }

@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -27,6 +28,23 @@ using namespace crucible;
 using namespace crucible::glm5next;
 using namespace crucible::ffi;
 using namespace crucible::ffi::glm5next;
+
+static thread_local size_t g_fail_alloc_min_bytes = 0;
+
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (g_fail_alloc_min_bytes && bytes >= g_fail_alloc_min_bytes) {
+    g_fail_alloc_min_bytes = 0;
+    throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 namespace {
 
@@ -1333,6 +1351,43 @@ void TestReviewRegressions() {
     }
     CHECK(threw_dup);
     sess.Close(2);
+  }
+
+  // 6. CRU-H11: If reserved_.Acquire throws during AttachImages after r.slot.reset(), the request
+  //    entry must be erased so no zombie request with a null slot lease remains in requests_.
+  {
+    SessionConfig sc;
+    sc.slots = 1;
+    sc.cache_mib = 32;
+    sc.host_reserve_mib = 0;
+    sc.slot_checkpoints = false;
+    sc.cache_probation = false;
+    auto runner = MakeDeterministicHostRunner(cfg);
+    Glm5NextCachedHostSession sess(cfg, 1, 64, 8, false, sc, runner);
+    const auto imgA = WriteImageFile(dir.path, "cru_h11_oom.rgb", 2, 16, 16, 903);
+    const std::vector<Glm5NextImageInput> imgs{imgA};
+    OpenRequest req;
+    req.ids = make_prompt({{2, 4}}, 18);
+    req.max_tokens = 1;
+    req.default_stop = false;
+
+    (void)sess.Open(1, req);
+    CHECK(sess.ActiveRequestsForTest() == 1u);
+    const size_t slot_alloc = ComputeGlm5NextDeviceStateAllocBytes(cfg, 64);
+    CHECK(slot_alloc > 0u);
+
+    bool threw_oom = false;
+    g_fail_alloc_min_bytes = slot_alloc;
+    try {
+      sess.AttachImages(1, imgs);
+    } catch (const std::bad_alloc&) {
+      threw_oom = true;
+    }
+    g_fail_alloc_min_bytes = 0;
+    CHECK(threw_oom);
+    CHECK(sess.Poisoned());
+    CHECK(sess.ActiveRequestsForTest() == 0u);
+    CHECK(sess.DeviceBytesForTest() == 0u);
   }
 
   std::printf("[PASS] TestReviewRegressions\n");

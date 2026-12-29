@@ -537,15 +537,20 @@ bool BatchSession<E>::OpenFork(uint64_t id, const ServeRequest& request, int slo
   if (generations_[size_t(slot)] == std::numeric_limits<uint64_t>::max()) return false;
   auto state = std::make_unique<Request>(id, slot, generations_[size_t(slot)] + 1, request, grammar);
   const Request* const donor = ForkDonor(from, *state);
-  if (!donor) return false;
+  if (!donor || !kv_pool_->CanForkSlot(donor->slot, slot)) return false;
   return DeviceUpdate([&] {
     const double start = Clock();
     engine_.SelectStream(slot);
+    const bool held = resident_[size_t(slot)].has_value();
+    resident_[size_t(slot)].reset();
+    if (held && cache_.release) cache_.release(slot, false);
     if (loop_pool_) {
       const auto bound = loop_pool_->BindSlot(slot, 0, false);
       if constexpr (requires { engine_.BindSlotLoopBanks(slot, bound.attached); })
         engine_.BindSlotLoopBanks(slot, bound.attached);
     }
+    checkpoints_.Keep(slot, 0);
+    if (cache_.overwrite) cache_.overwrite(slot);
     engine_.Reset();
     BindSlotModes(slot, addons, request.rope);
     if (!kv_pool_->ForkSlot(id, donor->slot, slot, state->generation)) {
@@ -553,7 +558,6 @@ bool BatchSession<E>::OpenFork(uint64_t id, const ServeRequest& request, int slo
       return false;
     }
     ++generations_[size_t(slot)];
-    resident_[size_t(slot)].reset();
     if (request.rope != RopeMode::Plain) ++rope_counters_.yarn_opens;
     Request& owned = *state;
     active_.emplace(id, std::move(state));

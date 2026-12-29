@@ -16,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -39,6 +40,7 @@ namespace {
 int g_fail_memcpy_call = 0;
 int g_memcpy_calls = 0;
 int g_async_copies = 0;
+int g_fail_async_call = 0;
 bool g_fail_host_malloc = false;
 bool g_fail_host_get_device_pointer = false;
 int g_host_register_calls = 0;
@@ -47,6 +49,25 @@ bool g_integrated = true;
 hipError_t g_last_error = hipSuccess;
 
 }  // namespace
+
+static thread_local int g_fail_alloc_countdown = 0;
+static thread_local int g_alloc_events = 0;
+static thread_local bool g_count_allocs = false;
+
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (g_count_allocs) ++g_alloc_events;
+  if (g_fail_alloc_countdown > 0 && --g_fail_alloc_countdown == 0) {
+    throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 const char* hipGetErrorString(hipError_t error) { return error == hipSuccess ? "hipSuccess" : "hipError"; }
 
@@ -129,6 +150,7 @@ hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind) {
 
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind, hipStream_t) {
   ++g_async_copies;
+  if (g_fail_async_call > 0 && g_async_copies == g_fail_async_call) return 1;
   std::memcpy(dst, src, bytes);
   return hipSuccess;
 }
@@ -817,6 +839,179 @@ void TestGeometryAndSizeOverflow() {
   CHECK(rejects(std::numeric_limits<uint64_t>::max(), 1, 1, "overflow"));
 }
 
+// CRU-H12: Touch(idx) must not leave a dangling LRU iterator on bad_alloc; partial miss commit or
+// mid-pass failure must roll back misses and keep host/device tables synchronized; LoadVerified
+// must honor O_DIRECT buffered fallback ahead of fatal with acquire/release ordering.
+void TestCruH12LruUafPartialCommitAndDirectFallback() {
+  // 1. Dangling LRU iterator UAF on std::bad_alloc inside Touch(idx) on a resident hit.
+  {
+    TempDir dir("cru-h12-touch-oom");
+    WriteCheckpoint(dir.path / "ckpt");
+    const auto data = MakeSidecar(dir.path / "ckpt", 2, 2, 128, 128, {1, 1, 1, 1});
+    WriteSidecar(dir.path / "sidecar", data);
+    const uint64_t rec_len = std::stoull(data.rows[0][3]);
+    Dsv41ExpertStore store(Settings(dir, 2ull * rec_len), 2, 2, 128, 128);
+    hipStream_t stream = nullptr;
+    CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+    const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+
+    store.PrepareLayer(0, {0, 1}, stream);
+    g_alloc_events = 0;
+    g_count_allocs = true;
+    store.PrepareLayer(0, {0, 1}, stream);
+    g_count_allocs = false;
+    const int hit_allocs = g_alloc_events;
+
+    for (int k = 1; k <= hit_allocs + 2; ++k) {
+      g_fail_alloc_countdown = k;
+      try {
+        store.PrepareLayer(0, {0, 1}, stream);
+      } catch (const std::bad_alloc&) {
+      }
+      g_fail_alloc_countdown = 0;
+      // Immediately re-touching and evicting layer 0 must not UAF a dangling LRU iterator.
+      store.PrepareLayer(0, {0, 1}, stream);
+      CheckResidentDescriptorPattern(store, data, 0, 0, 2);
+      CheckResidentDescriptorPattern(store, data, 0, 1, 2);
+      store.PrepareLayer(1, {0, 1}, stream);
+      store.PrepareLayer(0, {0, 1}, stream);
+    }
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+  }
+
+  // 2. Partial commit / eviction rollback must keep host and device tables synchronized on bad_alloc,
+  //    digest failure after eviction, and UploadDirtyTables HIP failure.
+  {
+    TempDir dir("cru-h12-partial-commit");
+    WriteCheckpoint(dir.path / "ckpt");
+    auto data = MakeSidecar(dir.path / "ckpt", 2, 2, 128, 128, {1, 1, 1, 1});
+    WriteSidecar(dir.path / "sidecar", data);
+    const uint64_t rec_len = std::stoull(data.rows[0][3]);
+    hipStream_t stream = nullptr;
+    CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+    const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+
+    // 2a. Inject bad_alloc across every allocation in PrepareLayer(1, {0, 1}) while layer 0 is
+    //     resident (forcing eviction + multi-miss commit).
+    {
+      Dsv41ExpertStore store(Settings(dir, 2ull * rec_len), 2, 2, 128, 128);
+      store.PrepareLayer(0, {0, 1}, stream);
+      g_alloc_events = 0;
+      g_count_allocs = true;
+      store.PrepareLayer(1, {0, 1}, stream);
+      g_count_allocs = false;
+      const int miss_allocs = g_alloc_events;
+
+      for (int k = 1; k <= miss_allocs + 4; ++k) {
+        store.PrepareLayer(0, {0, 1}, stream);
+        bool threw = false;
+        g_fail_alloc_countdown = k;
+        try {
+          store.PrepareLayer(1, {0, 1}, stream);
+        } catch (const std::bad_alloc&) {
+          threw = true;
+        }
+        g_fail_alloc_countdown = 0;
+        if (threw) {
+          // Neither layer 1 miss may remain half-committed in DeviceTable(1), and every non-null
+          // device descriptor across both layers must still match valid resident bytes.
+          CHECK(store.DeviceTable(1)[0].w1.tiles == nullptr);
+          CHECK(store.DeviceTable(1)[1].w1.tiles == nullptr);
+          for (int l = 0; l < 2; ++l) {
+            for (int e = 0; e < 2; ++e) CheckResidentDescriptorPattern(store, data, l, e, 2);
+          }
+        }
+        store.PrepareLayer(1, {0, 1}, stream);
+        CHECK(store.DeviceTable(1)[0].w1.tiles != nullptr);
+        CHECK(store.DeviceTable(1)[1].w1.tiles != nullptr);
+        CheckResidentDescriptorPattern(store, data, 1, 0, 2);
+        CheckResidentDescriptorPattern(store, data, 1, 1, 2);
+      }
+    }
+
+    // 2b. Digest failure after evicting layer 0 must clear stale layer 0 pointers in DeviceTable(0).
+    {
+      auto bad = data;
+      const size_t flip = std::stoull(bad.rows[3][2]) + 1;
+      bad.bin[flip] ^= 0x3cu;
+      WriteSidecar(dir.path / "sidecar", bad);
+      Dsv41ExpertStore store(Settings(dir, 2ull * rec_len), 2, 2, 128, 128);
+      store.PrepareLayer(0, {0, 1}, stream);
+      CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
+      CHECK(ThrowsContaining([&] { store.PrepareLayer(1, {0, 1}, stream); }, "record digest mismatch"));
+      // Layer 0 was evicted to allocate layer 1's misses; DeviceTable(0) must not keep stale pointers.
+      CHECK(store.DeviceTable(0)[0].w1.tiles == nullptr);
+      CHECK(store.DeviceTable(0)[1].w1.tiles == nullptr);
+      CHECK(store.DeviceTable(1)[0].w1.tiles == nullptr);
+      CHECK(store.DeviceTable(1)[1].w1.tiles == nullptr);
+      WriteSidecar(dir.path / "sidecar", data);
+    }
+
+    // 2c. HIP failure on the 2nd dirty-table upload rolls back layer 1's newly committed misses
+    //     and keeps host/device tables synchronized cleanly.
+    {
+      Dsv41ExpertStore store(Settings(dir, 2ull * rec_len), 2, 2, 128, 128);
+      store.PrepareLayer(0, {0, 1}, stream);
+      g_async_copies = 0;
+      g_fail_async_call = 2;  // 1st copy uploads cleared layer 0; 2nd copy fails uploading layer 1.
+      CHECK(ThrowsContaining([&] { store.PrepareLayer(1, {0, 1}, stream); }, "HIP error"));
+      g_fail_async_call = 0;
+      CHECK(store.DeviceTable(0)[0].w1.tiles == nullptr);
+      CHECK(store.DeviceTable(1)[0].w1.tiles == nullptr);
+      CHECK(store.DeviceTable(1)[1].w1.tiles == nullptr);
+      // Recover cleanly on the next call (verifying misses were rolled back and blocks freed).
+      store.PrepareLayer(1, {0, 1}, stream);
+      CHECK(store.DeviceTable(1)[0].w1.tiles != nullptr);
+      CHECK(store.DeviceTable(1)[1].w1.tiles != nullptr);
+      CheckResidentDescriptorPattern(store, data, 1, 0, 2);
+      CheckResidentDescriptorPattern(store, data, 1, 1, 2);
+    }
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+  }
+
+  // 3. LoadVerified must prefer O_DIRECT buffered fallback when one worker sets retry_buffered
+  //    concurrently with another worker reporting fatal on the direct pass.
+  {
+    TempDir dir("cru-h12-direct-fallback");
+    WriteCheckpoint(dir.path / "ckpt");
+    const auto data = MakeSidecar(dir.path / "ckpt", 1, 2, 128, 128, {1, 1});
+    WriteSidecar(dir.path / "sidecar", data);
+    const uint64_t rec_len = std::stoull(data.rows[0][3]);
+    g_integrated = false;
+    Dsv41ExpertStore store(Settings(dir, 2ull * rec_len), 1, 2, 128, 128);
+    g_integrated = true;
+
+    std::atomic<int> direct_arrivals{0};
+    std::atomic<int> buffered_reads{0};
+    store.SetRawReadHookForTest(
+        [&](bool direct, uint8_t* dst, size_t n, uint64_t off, std::string& err) -> Dsv41ExpertStore::RawRead {
+          if (direct) {
+            const int ticket = direct_arrivals.fetch_add(1, std::memory_order_acq_rel);
+            while (direct_arrivals.load(std::memory_order_acquire) < 2) {
+              std::this_thread::yield();
+            }
+            if (ticket == 0) return Dsv41ExpertStore::RawRead::kRetryBuffered;
+            err = "simulated transient O_DIRECT failure";
+            return Dsv41ExpertStore::RawRead::kFailed;
+          }
+          buffered_reads.fetch_add(1, std::memory_order_relaxed);
+          std::memcpy(dst, data.bin.data() + off, n);
+          return Dsv41ExpertStore::RawRead::kOk;
+        },
+        /*force_direct=*/true);
+
+    hipStream_t stream = nullptr;
+    CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+    const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+    store.PrepareLayer(0, {0, 1}, stream);
+    CHECK(!store.IsDirectForTest());
+    CHECK(buffered_reads.load(std::memory_order_acquire) == 2);
+    CheckResidentDescriptorPattern(store, data, 0, 0, 2);
+    CheckResidentDescriptorPattern(store, data, 0, 1, 2);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+  }
+}
+
 int main() {
   TestFingerprintReadErrors();
   TestGeometryAndSizeOverflow();
@@ -829,6 +1024,7 @@ int main() {
   TestWorkerPoolDigestFailure();
   TestStagedPairVerification();
   TestLayerWorkingSetAdmission();
+  TestCruH12LruUafPartialCommitAndDirectFallback();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d expert_store test(s) failed\n", g_failures);
     return 1;

@@ -2966,5 +2966,117 @@ int main() {
       assert((e.calls_log[2] == std::tuple{false, 12, true, 32}));
       assert((e.calls_log[3] == std::tuple{false, 12, false, 32}));
     }
+
+    // CRU-H14: Exception-safe deferred PromptEnd settlement in SettlePromptInsideDevice and TrySettlePrompt.
+    // 1. Mid-settlement throw in SettlePromptInsideDevice must not duplicate already-settled or failed
+    //    entries and must preserve remaining unsettled entries in order.
+    {
+      MockEngine e; e.context = 256; e.prefill_rows = 256; e.launch_rows = 1024;
+      crucible::BatchSession<MockEngine> s(e, 4);
+      std::vector<uint64_t> settled;
+      bool fail_id2 = true;
+      crucible::BatchSpecHooks h;
+      h.check = [](const crucible::ServeRequest&) { return std::string(); };
+      h.open = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+      h.chunk = [](uint64_t, size_t, int, bool) {};
+      h.chunk_stacks = [&](uint64_t id, size_t, int, int, bool) {
+        if (id == 2 && fail_id2) throw std::runtime_error("chunk_stacks fault on id 2");
+        settled.push_back(id);
+      };
+      h.first = [](uint64_t, int) {};
+      h.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last}; };
+      h.close = [](uint64_t) {};
+      h.propose = [](uint64_t, int last, size_t, uint64_t, int) { return crucible::VerifySpan{-1, {last}, 0, 1}; };
+      h.accept = [](uint64_t, int, std::span<const int> greedy) { return std::vector<int>(greedy.begin(), greedy.end()); };
+      h.settle = [] {};
+      s.SetSpecHooks(h);
+
+      for (uint64_t id : {1ULL, 2ULL, 3ULL}) {
+        auto r = Request(int(id), 4);
+        r.spec = 7;
+        r.ids.assign(16, int(id));
+        s.Open(id, r, true);
+      }
+      const auto evs = s.PrefillBatch({1, 2, 3});
+      assert(evs.size() == 3);
+      assert(settled.empty());
+
+      bool threw = false;
+      try {
+        s.SettlePromptInsideDevice();
+      } catch (const std::runtime_error& err) {
+        threw = std::string(err.what()) == "chunk_stacks fault on id 2";
+      }
+      assert(threw);
+      assert((settled == std::vector<uint64_t>{1}));
+
+      // Retrying settlement must settle the remaining entry (3) without duplicating 1 or replaying 2.
+      fail_id2 = false;
+      s.SettlePromptInsideDevice();
+      assert((settled == std::vector<uint64_t>{1, 3}));
+      // A further call is a no-op.
+      s.SettlePromptInsideDevice();
+      assert((settled == std::vector<uint64_t>{1, 3}));
+    }
+
+    // 2. When a PrefillBatch bucket throws midway after an earlier entry pushed to prompt_ends_,
+    //    the session is poisoned and TrySettlePrompt() must return nullopt (no spurious second error).
+    {
+      MockEngine e; e.context = 256; e.prefill_rows = 256; e.launch_rows = 1024;
+      crucible::BatchSession<MockEngine> s(e, 4);
+      crucible::BatchSpecHooks h;
+      h.check = [](const crucible::ServeRequest&) { return std::string(); };
+      h.open = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+      h.chunk = [](uint64_t, size_t, int, bool) {};
+      h.chunk_stacks = [&](uint64_t id, size_t, int, int, bool) {
+        if (id == 2) throw std::runtime_error("bucket mid-throw on id 2");
+      };
+      h.first = [](uint64_t, int) {};
+      h.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last}; };
+      h.close = [](uint64_t) {};
+      h.propose = [](uint64_t, int last, size_t, uint64_t, int) { return crucible::VerifySpan{-1, {last}, 0, 1}; };
+      h.accept = [](uint64_t, int, std::span<const int> greedy) { return std::vector<int>(greedy.begin(), greedy.end()); };
+      h.settle = [] {};
+      s.SetSpecHooks(h);
+
+      auto r1 = Request(1, 4); r1.spec = 7; r1.ids.assign(16, 1);  // !Ends -> queued into prompt_ends_
+      auto r2 = Request(2, 4); r2.spec = 7; r2.ids.assign(16, 2); r2.stop_ids = {3};  // Ends -> settles id 1 then throws on id 2
+      auto r3 = Request(3, 4); r3.spec = 7; r3.ids.assign(16, 3);
+      s.Open(1, r1, true);
+      s.Open(2, r2, true);
+      s.Open(3, r3, true);
+      // Force id 1 into prompt_ends_, then throw on id 2's FinishPrompt/chunk_stacks while id 3 is pending:
+      // even better, test a non-spec bucket throw after id 1 is pushed into prompt_ends_.
+      bool threw = false;
+      try {
+        (void)s.PrefillBatch({1, 2});
+      } catch (const std::runtime_error& err) {
+        threw = std::string(err.what()) == "bucket mid-throw on id 2";
+      }
+      assert(threw && s.Poisoned());
+      assert(!s.TrySettlePrompt());
+
+      // Also test when a bucket throws AFTER pushing id 1 to prompt_ends_ without settling id 1 first
+      // (non-spec span 2 throws during FinishPrompt / SaveCheckpoint).
+      MockEngine e2; e2.context = 256; e2.prefill_rows = 256; e2.launch_rows = 1024;
+      crucible::BatchSession<MockEngine> s2(e2, 4);
+      crucible::BatchCacheHooks ch;
+      ch.checkpoint_save = [](int, int) {
+        throw std::runtime_error("checkpoint save fault on span 2");
+      };
+      s2.SetCacheHooks(ch);
+      auto b1 = Request(1, 4); b1.ids.assign(16, 1);  // !Ends -> pushed into prompt_ends_
+      auto b2 = Request(2, 1); b2.ids.assign(16, 2);  // Ends on token 0 -> FinishPrompt -> checkpoint_save throws!
+      s2.Open(1, b1, true);
+      s2.Open(2, b2, true);
+      bool threw2 = false;
+      try {
+        (void)s2.PrefillBatch({1, 2});
+      } catch (const std::runtime_error& err) {
+        threw2 = std::string(err.what()) == "checkpoint save fault on span 2";
+      }
+      assert(threw2 && s2.Poisoned());
+      assert(!s2.TrySettlePrompt());
+    }
   }
 }

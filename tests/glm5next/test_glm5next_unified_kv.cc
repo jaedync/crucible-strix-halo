@@ -22,6 +22,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <new>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -2674,6 +2675,210 @@ static void TestGlm5NextOpenRollbackAndGuardContract() {
   }
 }
 
+// CRU-H11: FindPagedMatch must store/pin before attaching so tight host-cache reloads neither
+// evict best.off_grid nor attach dangling pool checkpoint IDs; ReopenSequence must not destroy
+// old_seq_id on double-counted matched pages, segment contraction, or invalid reopen inputs.
+static void TestCruH11ReloadOrderingAndReopenAtomicity() {
+  // 1. Tight host-cache reload in FindPagedMatch preserves best.off_grid and leaves zero dangling
+  //    pool checkpoint IDs when the reloaded grid checkpoint cannot fit beside best.off_grid.
+  {
+    Glm5NextConfig wide_kv = MakeTinyConfig();
+    wide_kv.geom.kv_lora_rank = 512;
+    const auto geom = ComputeGlm5NextPagedKvGeometry(wide_kv);
+    const size_t tail_bytes = geom.PartialTailBytes(1, 63, /*include_mtp=*/false);
+    const size_t off_charge =
+        geom.kda_checkpoint_bytes + tail_bytes + 127 * sizeof(int) + sizeof(Glm5NextOffGridCheckpoint);
+    CHECK(off_charge > 3 * geom.kda_checkpoint_bytes);
+
+    const auto dir = fs::temp_directory_path() / ("glm-cru-h11-reload-" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 8;
+    opts.min_segments = opts.initial_segments = opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.cache_budget_bytes = 1;  // StoreGrid cap = 4 * kda_checkpoint_bytes < off_charge + kda_checkpoint_bytes
+    opts.mtp_enabled = false;
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    opts.spill_identity = "glm-cru-h11-reload";
+
+    {
+      FakePagedStorage storage(wide_kv, 8, 1, 1, 2);
+      Glm5NextPagedKvManager mgr(wide_kv, storage, opts);
+      mgr.SetNvmeTempOverrideForTest(40);
+
+      // Build a 192-token prefix (3 full blocks) and spill block 2's checkpoint to disk.
+      std::vector<int> p192(192);
+      for (int i = 0; i < 192; ++i) p192[size_t(i)] = 500 + i;
+      CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p192, {}, 16, "auto", false).admitted);
+      mgr.MarkWrittenTokens(1, 192);
+      mgr.CanonicalizeCompletedBlocks(0, 1, 3);
+      mgr.CaptureCheckpoint(0, 1, kLocalTenant, p192, {}, false);
+      mgr.ReleaseSequence(0, 1, true);
+      const auto& budget = mgr.Pool().GetSpillBudget();
+      SpillTicket held;
+      CHECK(mgr.Pool().TryReserveAuxiliarySpill(budget.Config().max_pending_aux_bytes,
+                                               PoolClock{0, budget.CurrentDayId(), 40}, held) ==
+            SpillDecision::Enqueue);
+      mgr.SpillColdPages(1);
+      CHECK(mgr.Pool().CompleteAuxiliarySpill(held, false));
+      mgr.FlushSpills();
+
+      const auto key_b2 = spill_test::BlockKey(p192, 3);
+      CHECK(mgr.SpillStore()->HasPage(key_b2) && mgr.SpillStore()->HasGdpCheckpoint(key_b2));
+
+      // Evict block 2's host grid checkpoint with 4 unrelated grid snapshots while keeping block 2's
+      // page resident in the pool, then capture an off-grid checkpoint at 127 tokens whose charge
+      // exceeds 3 * kda_checkpoint_bytes.
+      for (int id = 10; id < 14; ++id) {
+        std::vector<int> other(64, 1000 + id);
+        CHECK(mgr.OpenSequence(0, uint64_t(id), uint64_t(id), kLocalTenant, other, {}, 1, "auto", false).admitted);
+        mgr.MarkWrittenTokens(uint64_t(id), 64);
+        mgr.CanonicalizeCompletedBlocks(0, uint64_t(id), 1);
+        mgr.CaptureCheckpoint(0, uint64_t(id), kLocalTenant, other, {}, false);
+        mgr.ReleaseSequence(0, uint64_t(id), true);
+      }
+      std::vector<int> p193 = p192;
+      p193.push_back(999);
+      CHECK(mgr.OpenSequence(0, 2, 2, kLocalTenant, p193, {}, 16, "auto", false).admitted);
+      mgr.MarkWrittenTokens(2, 193);
+      mgr.CanonicalizeCompletedBlocks(0, 2, 3);
+      mgr.CaptureCheckpoint(0, 2, kLocalTenant, std::span<const int>(p192).first(127), {}, false);
+      mgr.ReleaseSequence(0, 2, true);
+
+      // Block 2's page is still resident in pool_, its host grid payload was evicted, and its disk
+      // checkpoint exists. best.off_grid is at 127 tokens and cannot coexist with a reloaded grid entry.
+      CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+      CHECK(mgr.Pool().HasPrefixKey(key_b2));
+      const uint32_t b2_node = mgr.Pool().FindNode(key_b2);
+      const auto meta_before = mgr.Pool().GetNodeGdpCheckpoint(b2_node);
+      CHECK(!meta_before || !mgr.Checkpoints().FindGrid(meta_before->checkpoint_id));
+
+      auto opened = mgr.OpenSequence(0, 3, 3, kLocalTenant, p193, {}, 16, "auto", true);
+      CHECK(opened.admitted);
+      // Reload must not evict best.off_grid when optional StoreGrid rejects the reload over budget,
+      // and must not attach a dangling pool checkpoint ID to block 2.
+      CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+      CHECK(opened.matched_tokens == 127u);
+      const auto meta_after = mgr.Pool().GetNodeGdpCheckpoint(b2_node);
+      if (meta_after && (!meta_before || meta_after->checkpoint_id != meta_before->checkpoint_id)) {
+        CHECK(mgr.Checkpoints().FindGrid(meta_after->checkpoint_id) != nullptr);
+      }
+      mgr.ReleaseSequence(0, 3, false);
+      mgr.Pool().CheckInvariants();
+    }
+    fs::remove_all(dir);
+  }
+
+  // 2. ReopenSequence must not double-count a matched canonical page held by old_seq_id, must not
+  //    destroy old_seq_id on invalid reopen inputs, and must preserve prefix matches across reopen.
+  {
+    const auto tiny = MakeTinyConfig();
+    FakePagedStorage storage(tiny, /*pps=*/3, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 3;
+    opts.min_segments = opts.initial_segments = opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.mtp_enabled = false;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+
+    // Seed canonical block 0 (64 tokens) + KDA checkpoint into the prefix tree.
+    std::vector<int> p64(64, 17);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p64, {}, 16, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, 64);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+    mgr.CaptureCheckpoint(0, 1, kLocalTenant, p64, {}, false);
+    mgr.ReleaseSequence(0, 1, true);
+
+    // Open seq 2 on slot 0 matching block 0 (active_ref=1) + 1 private page (2 pages total),
+    // and seq 3 on slot 1 holding the 3rd page (0 free, 0 cold pages left).
+    std::vector<int> p128 = p64;
+    p128.resize(128, 23);
+    auto r2 = mgr.OpenSequence(0, 2, 2, kLocalTenant, p128, {}, 16, "auto", true);
+    CHECK(r2.admitted && r2.matched_tokens == 64u);
+    std::vector<int> p60(60, 41);
+    CHECK(mgr.OpenSequence(1, 3, 3, kLocalTenant, p60, {}, 16, "auto", false).admitted);
+    CHECK(mgr.AllocatableAndEvictablePages() == 0u);
+
+    // Reopen seq 2 with 192 tokens matching block 0 (needs 2 new pages, only 1 non-matched page
+    // is returned by seq 2). Must refuse WITHOUT releasing seq 2!
+    std::vector<int> p192 = p64;
+    p192.resize(192, 29);
+    bool reset_called = false;
+    auto ref = mgr.ReopenSequence(0, 2, 2, 4, kLocalTenant, p192, {}, 16, "auto", true,
+                                  [&]() { reset_called = true; });
+    CHECK(!ref.admitted);
+    CHECK(!ref.old_released);
+    CHECK(!reset_called);
+    CHECK(mgr.IsSequenceActive(2));
+    CHECK(mgr.PageSpan(2).size() == 2u);
+
+    // Invalid new_seq_id == 0 must also refuse BEFORE releasing seq 2.
+    auto bad_id = mgr.ReopenSequence(0, 2, 2, 0, kLocalTenant, p128, {}, 16, "auto", true,
+                                     [&]() { reset_called = true; });
+    CHECK(!bad_id.admitted);
+    CHECK(!bad_id.old_released);
+    CHECK(!reset_called);
+    CHECK(mgr.IsSequenceActive(2));
+
+    // Reopening seq 2 with a 128-token prompt that still shares block 0 fits (1 non-matched page
+    // returned, 1 new page needed) and MUST preserve the 64-token prefix match!
+    std::vector<int> p128_b = p64;
+    p128_b.resize(128, 31);
+    auto ok = mgr.ReopenSequence(0, 2, 2, 5, kLocalTenant, p128_b, {}, 16, "auto", true,
+                                 [&]() { reset_called = true; });
+    CHECK(ok.admitted);
+    CHECK(ok.old_released);
+    CHECK(reset_called);
+    CHECK(ok.matched_tokens == 64u);
+    CHECK(mgr.IsSequenceActive(5));
+    mgr.ReleaseSequence(0, 5, false);
+    mgr.ReleaseSequence(1, 3, false);
+    mgr.Pool().CheckInvariants();
+  }
+
+  // 3. ReopenSequence must not lose expanded segments to MaybeContractSegments() between
+  //    releasing old_seq_id and admitting new_seq_id under host pressure / idle shrink.
+  {
+    const auto tiny = MakeTinyConfig();
+    FakePagedStorage storage(tiny, /*pps=*/2, /*init_segs=*/1, /*max_segs=*/2, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 2;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 2;
+    opts.max_slots = 2;
+    opts.reserve_bytes = 1ULL << 30;
+    opts.idle_shrink_seconds = 1.0;
+    opts.mtp_enabled = false;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.1, true});
+
+    // Open seq 1 with 128 tokens (2 pages -> expands 1 -> 2 segments = 4 pages).
+    std::vector<int> p128(128, 12);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p128, {}, 16, "auto", false).admitted);
+    CHECK(mgr.Pool().AllocatedSegments() == 2u);
+
+    // Now drop host headroom below reserve and block new segment allocations so a premature shrink
+    // inside ReleaseSequence would permanently drop capacity from 4 pages to 2 pages.
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{256ULL << 20, 0.9, true});
+    storage.force_oom = true;
+
+    std::vector<int> p192(192, 13);
+    bool reset_called = false;
+    auto ok = mgr.ReopenSequence(0, 1, 1, 2, kLocalTenant, p192, {}, 16, "auto", false,
+                                 [&]() { reset_called = true; });
+    CHECK(ok.admitted);
+    CHECK(ok.old_released);
+    CHECK(reset_called);
+    CHECK(mgr.IsSequenceActive(2));
+    CHECK(mgr.PageSpan(2).size() == 3u);
+    mgr.ReleaseSequence(0, 2, false);
+    mgr.Pool().CheckInvariants();
+  }
+}
+
 int main() {
   TestIsm01SessionHardeningAndOlatGuard();
   TestRoutedThoughtSharesNoAnswerRows();
@@ -2706,6 +2911,7 @@ int main() {
   TestIdleTimerResetsAboveShrinkCap();
   TestBackoffZeroColdAndSharedCheckpointBudget();
   TestGlm5NextOpenRollbackAndGuardContract();
+  TestCruH11ReloadOrderingAndReopenAtomicity();
   if (g_failures == 0) {
     std::printf("PASS glm5next_unified_kv_test\n");
     return 0;
