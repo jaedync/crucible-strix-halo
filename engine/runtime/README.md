@@ -14,7 +14,7 @@ For Qwen4 greedy batches, run `build/engine/crucible-qwen4 gen CKPT --streams 1 
   Use `Walk` with depth-keyed target draws, use `RejectSample` only with an independent primary draw from the sparse distribution, match residual draws against all children on rejection, and keep the next anchor outside the committed prefix.
 - Sequence state, addons, RoPE, and request rules: `sequence_state.h`, `retained_prefix.h`, `bounds.h`, `prompt.h`, `decode_policy.h`, `tenant.h`, `addon_pipeline.{h,cc}`, `ablate_request.h`, `loop_request.h`, `rope_mode.h`, `rope_policy.h`, `phase_routing.h`, `pixel_staging.h`, `dump_io.h`, `device_zero.h`.
 - Decode, verification, sampling, and structured output: `generation.h`, `spec_steps.h`, `sampling*.h`, `constraint*.{h,cc}`.
-- Drafts and options: `draft_*.h`, `mtp_bulk.h`, `qwen4_dflash2*.h`, `gen_options.h` (`GenOptions`, `CliGenOptions`, draft rules).
+- Drafts and options: `draft_*.h`, `mtp_bulk.h`, `qwen4_dflash2*.h`, `tap_segment_writer.h`, `gen_options.h` (`GenOptions`, `CliGenOptions`, draft rules).
 - Prefill and batch contracts: `prefill_*.h`, `stage_arena.h`, `batch_*.h`, `packed_rows_option.h`, `pass_rows.h`, `spec_span.h`.
 - State caches and paged KV pool: `conversation_*.h`, `slot_checkpoints.h`, `snapshot_bytes.h`, `state_*.h`, `kv_*.h`, `qwen4_kv_pool.h`, `paged_kv_coordinator.h`.
 

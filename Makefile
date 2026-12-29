@@ -202,8 +202,8 @@ $(CONSTRAINT_TESTS): LDLIBS += $(CONSTRAINT_LDLIBS)
 # The stub trees of the build-recipe tests (tests/test_hipcc_series.py, test_hipcc_checked.py, test_sec_server.py) hold
 # no constraint source, so they build no library. A real tree always holds it: engine.hip does not link without it.
 ifneq ($(wildcard engine/runtime/constraint_xgr.cc),)
-build/engine/crucible build/engine/crucible.mono build/engine/crucible-qwen4: $(CONSTRAINT_LIB)
-build/engine/crucible build/engine/crucible.mono build/engine/crucible-qwen4: LDLIBS += $(CONSTRAINT_LDLIBS)
+build/engine/crucible build/engine/crucible.mono build/engine/crucible-qwen4 build/bench/qwen4_tap_dump: $(CONSTRAINT_LIB)
+build/engine/crucible build/engine/crucible.mono build/engine/crucible-qwen4 build/bench/qwen4_tap_dump: LDLIBS += $(CONSTRAINT_LDLIBS)
 endif
 
 # The Qwen4-35B-A3B engine: compiled with Qwen4 geometry and native FP8/BF16 kernels (-DQWEN4_MODEL_TARGET=1).
