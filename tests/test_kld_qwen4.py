@@ -170,6 +170,116 @@ def test_one_causal_pass_and_eight_prefixes(snapshot, monkeypatch, arm):
     assert calls[4:] == [(4096+i, None) for i in range(8) for _ in range(4)]
 
 
+@pytest.mark.parametrize('kv_heads', [1, 2])
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_blocked_attention_bounds_every_prefix_tile(snapshot, monkeypatch, kv_heads, dtype):
+    from tools.kld_reference import qwen4_attention as qa
+
+    model, _ = snapshot
+    cfg = model.config
+    cfg.num_key_value_heads = kv_heads
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(47)
+        layer = m.Qwen4MoeTextAttention(cfg, 3).to(dtype).eval()
+        x = torch.randn(1, 4103, cfg.hidden_size).to(dtype)
+    attention = qa.BlockedAttention(layer, m).eval()
+    eager = m.eager_attention_forward
+    tiles = []
+
+    def record(module, q, k, v, mask, **kwargs):
+        rows, keys = q.shape[2], k.shape[2]
+        assert k.shape == v.shape == (1, kv_heads, keys, cfg.head_dim)
+        assert mask.shape == (1, 1, rows, keys)
+        tiles.append((rows, keys))
+        return eager(module, q, k, v, mask, **kwargs)
+
+    def run(length):
+        tiles.clear()
+        pos = torch.arange(length).view(1, 1, -1).expand(3, 1, -1)
+        hidden = x[:, :length]
+        return attention(hidden, model.rotary_emb(hidden, pos), torch.arange(length+1)[None])[0]
+
+    monkeypatch.setattr(m, 'eager_attention_forward', record)
+    # A masked zero times NaN still contaminates the sum if a future value reaches eager attention.
+    x[:, 4099:] = float('nan')
+    extended = run(4103)
+    assert torch.isnan(extended[:, 4099:]).all()
+    assert torch.isfinite(extended[:, :4099]).all()
+    assert tiles == ([(128, stop) for stop in range(128, 4097, 128)] +
+                     [(1, stop) for stop in range(4097, 4104)])
+    for length in (4096, 4099):
+        assert torch.equal(run(length), extended[:, :length])
+
+
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_prefix_invariant_linear_all_tail_sizes(monkeypatch, dtype):
+    # Small integers give an exact, independent dense oracle in both precisions.
+    rng = torch.Generator().manual_seed(80)
+    x = torch.randint(-2, 3, (515, 17), generator=rng).to(dtype)
+    weight = torch.randint(-2, 3, (11, 17), generator=rng).to(dtype)
+    linear = torch.nn.functional.linear
+    expected = linear(x, weight)
+    calls = []
+
+    def record(rows, matrix):
+        assert rows.shape == (64, 17)
+        calls.append(rows)
+        return linear(rows, matrix)
+
+    monkeypatch.setattr(torch.nn.functional, 'linear', record)
+    for n in range(516):
+        calls.clear()
+        out = qwen4._prefix_invariant_linear(x[:n], weight)
+        assert out.dtype == dtype and out.device == x.device and not out.requires_grad
+        assert torch.equal(out, expected[:n])
+        assert len(calls) == (n+63)//64
+        if n % 64:
+            assert not calls[-1][n % 64:].count_nonzero()
+
+
+@pytest.mark.parametrize('arm', ['native', 'fp32'])
+def test_routed_expert_prefix_across_reduction_boundary(snapshot, monkeypatch, arm):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store)
+    layer = model.layers[3]
+    monkeypatch.setattr(m, 'Qwen4MoeTextDecoderLayer', lambda config, index: layer)
+    calls = []
+
+    class ShapeSensitiveLinear(torch.overrides.TorchFunctionMode):
+        # Model a backend that changes arithmetic at M=384, even on a CPU with stable GEMMs.
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if func is torch.nn.functional.linear:
+                rows, width = args[0].shape
+                calls.append((rows, width))
+                if rows >= 384:
+                    return result + 1
+            return result
+
+    with adapter.execution(arm), adapter.layer(3):
+        x = torch.randn(386, 16, generator=torch.Generator().manual_seed(155)).to(adapter.dtype)
+        ids = torch.zeros(386, 1, dtype=torch.long)
+        weights = x.new_ones(386, 1)
+        with ShapeSensitiveLinear():
+            prefix = layer.mlp.experts(x[:383], ids[:383], weights[:383])
+            extended = layer.mlp.experts(x, ids, weights)
+        assert torch.equal(prefix, extended[:383])
+        assert calls == [(64, width) for chunks in (6, 7) for width in (16, 8) for _ in range(chunks)]
+
+
+def test_expert_tile_change_rejects_stale_checkpoint(snapshot, monkeypatch, tmp_path):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store)
+    case = stream.Case('checkpoint', tuple(range(13)), 12)
+    checkpoint = tmp_path / 'capture'
+    adapter.capture([case], checkpoint_dir=checkpoint)
+    monkeypatch.setattr(qwen4, '_EXPERT_ROWS', 32, raising=False)
+    with pytest.raises(ValueError, match='checkpoint identity mismatch'):
+        adapter.capture([case], checkpoint_dir=checkpoint)
+
+
 @pytest.mark.parametrize('arm,tied', [('native', False), ('fp32', False), ('native', True)])
 def test_blocked_indexer_matches_dense_at_partial_group(snapshot, monkeypatch, arm, tied):
     model, store = snapshot

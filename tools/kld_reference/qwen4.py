@@ -41,6 +41,7 @@ _VISION = "model.visual."
 _PLE = 1  # Zero-based; the upstream configuration uses one-based layer IDs.
 _NGRAM = f"{_TEXT}layers.{_PLE}.ple.ple_embedding.ngram_embedding."
 _HEAD = "lm_head.weight"
+_EXPERT_ROWS = 64
 _IMAGE_PAD = 248056  # Expanded Qwen4 image placeholder, not either wrapper token.
 _JSON_LIMIT = 16 * 1024**2  # Metadata only, never checkpoint payloads.
 _HEADER_LIMIT = 100 * 1024**2
@@ -561,6 +562,52 @@ class Shards:
             offset += size
 
 
+def _tiled_projection(inputs, project, out_features, tile_rows):
+    """Keep the GEMM shape fixed when more tokens follow the prefix."""
+    import torch
+
+    output = inputs.new_empty((*inputs.shape[:-1], out_features))
+    for start in range(0, inputs.shape[-2], tile_rows):
+        tile = inputs[..., start:start + tile_rows, :]
+        rows = tile.shape[-2]
+        if rows < tile_rows:
+            tile = torch.nn.functional.pad(tile, (0, 0, 0, tile_rows - rows))
+        output[..., start:start + rows, :] = project(tile)[..., :rows, :]
+    return output
+
+
+def _prefix_invariant_linear(inputs, weight):
+    import torch
+
+    def project(tile):
+        return torch.nn.functional.linear(tile, weight)
+
+    return _tiled_projection(inputs, project, weight.shape[0], _EXPERT_ROWS)
+
+
+def _prefix_invariant_experts(experts):
+    """Keep the upstream routing, activation, weighting and accumulation order."""
+    import torch
+
+    class ExpertLinears(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            # Only the eager experts' gate/up and down projections use this mode.
+            if func is torch.nn.functional.linear:
+                return _prefix_invariant_linear(*args, **(kwargs or {}))
+            return func(*args, **(kwargs or {}))
+
+    class TiledExperts(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, *args, **kwargs):
+            with ExpertLinears():
+                return self.inner(*args, **kwargs)
+
+    return TiledExperts(experts).eval()
+
+
 def route_scores(gate, args, output):
     """The Qwen4 gate returns raw logits, renormalized top-k weights and selected IDs."""
     import torch
@@ -777,7 +824,9 @@ class Qwen4:
                 raise ValueError("custom image_encoder requires an explicit image_encoder_fingerprint")
         shards = dict(shard_digests) if shard_digests is not None else self.store.shard_digests()
         payload = dict(
-            schema=2,
+            # Captures with full-length attention and untiled experts cannot resume here.
+            schema=3,
+            expert_rows=_EXPERT_ROWS,
             arm=arm,
             device=self.device.type,
             head_tile=self.head_tile,
@@ -1033,6 +1082,8 @@ class Qwen4:
                 stack.enter_context(self.store.cached_shards(ple_files))
                 layer.ple.ple_embedding.ngram_embedding = self._lookup()
             self._load(layer, f"{_TEXT}layers.{index}.")
+            if hasattr(layer.mlp, "experts"):
+                layer.mlp.experts = _prefix_invariant_experts(layer.mlp.experts)
             if layer.layer_type == "indexed_attention":
                 from .qwen4_attention import BlockedAttention
                 layer.self_attn = BlockedAttention(layer.self_attn, self.upstream).eval()
