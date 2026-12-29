@@ -1,7 +1,27 @@
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <cstdlib>
+#include <filesystem>
+#include <new>
 #include <numeric>
 #include <random>
 #include <set>
+#include <utility>
+
+// ASan-safe std::malloc-forwarding OOM injector (same pattern as tail_incr_test.cpp).
+static thread_local long g_pd_fail_after = -1;
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (g_pd_fail_after >= 0 && g_pd_fail_after-- == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (g_pd_fail_after >= 0 && g_pd_fail_after-- == 0) return nullptr;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+[[gnu::noinline]] void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 #include "pd_loopback.h"
 #include "batch_snapshot_fixture.h"
 #include "batch_mock_engine.h"
@@ -396,6 +416,159 @@ void TestKeyFileMustBePrivate() {
   fs::remove(path);
 }
 
+// CRU-M7: pd::LoadConfig must reject FIFOs without hanging, symlinks, dangling symlinks,
+// directories, non-existent files, wrong-sized files, and all-zero keys.
+void TestKeyFileHardening() {
+  namespace fs = std::filesystem;
+  char dir_tmpl[] = "/tmp/pd-key-hardening-XXXXXX";
+  assert(mkdtemp(dir_tmpl) != nullptr);
+  const fs::path dir(dir_tmpl);
+  fs::permissions(dir, fs::perms::owner_all);
+
+  const auto expect_refused = [](const std::string& path) {
+    crucible::pd::Options options;
+    options.key_file = path;
+    bool refused = false;
+    try {
+      (void)crucible::pd::LoadConfig(options);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    assert(refused);
+  };
+
+  // Valid regular file (mode 0600, 32 nonzero bytes).
+  const fs::path regular = dir / "valid.key";
+  {
+    const int fd = ::open(regular.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    const std::string key(32, 'K');
+    assert(::write(fd, key.data(), key.size()) == 32);
+    ::close(fd);
+  }
+  {
+    crucible::pd::Options ok_opts;
+    ok_opts.key_file = regular.string();
+    assert(crucible::pd::LoadConfig(ok_opts).key[0] == 'K');
+  }
+
+  // 1. Mode-0600 FIFO with no writer: must refuse immediately without hanging!
+  const fs::path fifo = dir / "fifo.key";
+  assert(::mkfifo(fifo.c_str(), 0600) == 0);
+  expect_refused(fifo.string());
+
+  // 2. Symlink to valid mode-0600 regular file: must refuse (O_NOFOLLOW).
+  const fs::path link = dir / "link.key";
+  fs::create_symlink(regular, link);
+  expect_refused(link.string());
+
+  // 3. Dangling symlink: must refuse.
+  const fs::path dangling = dir / "dangling.key";
+  fs::create_symlink(dir / "missing.target", dangling);
+  expect_refused(dangling.string());
+
+  // 4. Non-existent file, empty path, and embedded NUL byte: must refuse.
+  expect_refused((dir / "does-not-exist.key").string());
+  expect_refused("");
+  expect_refused(regular.string() + std::string("\0ignored", 8));
+
+  // 5. Directory (mode 0700): must refuse.
+  const fs::path subdir = dir / "subdir.key";
+  fs::create_directory(subdir);
+  fs::permissions(subdir, fs::perms::owner_all);
+  expect_refused(subdir.string());
+
+  // 6. World-readable (0644) regular file: must refuse.
+  fs::permissions(regular, fs::perms(0644));
+  expect_refused(regular.string());
+  fs::permissions(regular, fs::perms(0600));
+
+  // 7. Wrong lengths (0, 31, 33 bytes) and 32 all-zero bytes: must refuse.
+  for (const auto& [name, content] : std::vector<std::pair<std::string, std::string>>{
+           {"empty.key", ""},
+           {"short.key", std::string(31, 'x')},
+           {"long.key", std::string(33, 'x')},
+           {"zero.key", std::string(32, '\0')},
+       }) {
+    const fs::path p = dir / name;
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    if (!content.empty()) assert(::write(fd, content.data(), content.size()) == ssize_t(content.size()));
+    ::close(fd);
+    expect_refused(p.string());
+  }
+
+  fs::remove_all(dir);
+}
+
+// CRU-L2: BaseCache::Insert replacement and EvictForLocked must not underflow or drift total_bytes_
+// when std::bad_alloc is thrown inside Insert.
+void TestBaseCacheOomNoUnderflow() {
+  const auto make_snap = [](int seed) {
+    auto s = std::make_shared<ConversationSnapshot>();
+    s->hist.resize(kStateBlockRows);
+    std::iota(s->hist.begin(), s->hist.end(), seed);
+    s->bytes = SnapshotBytes(4096);
+    return std::shared_ptr<const ConversationSnapshot>(std::move(s));
+  };
+  StateTenant tenant{};
+  tenant[0] = 0x55;
+  const auto snap_a = make_snap(100);
+  const auto snap_b = make_snap(200);
+  const auto snap_b_replacement = make_snap(200);
+  const auto snap_c = make_snap(300);
+  const size_t charge = pd::BaseCache::EntryCharge(*snap_a);
+  assert(charge == pd::BaseCache::EntryCharge(*snap_b));
+  assert(charge == pd::BaseCache::EntryCharge(*snap_b_replacement));
+  assert(charge == pd::BaseCache::EntryCharge(*snap_c));
+
+  // Case 1: OOM during replacement path (garbage.push_back throws on first alloc).
+  for (long fail_at = 0; fail_at < 8; ++fail_at) {
+    pd::BaseCache cache(charge * 2);
+    cache.Insert(tenant, snap_a);
+    cache.Insert(tenant, snap_b);
+    assert(cache.Size() == 2 && cache.Bytes() == charge * 2);
+    bool threw = false;
+    g_pd_fail_after = fail_at;
+    try {
+      cache.Insert(tenant, snap_b_replacement);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    g_pd_fail_after = -1;
+    // Invariant: Bytes() MUST always equal Size() * charge (never decremented without erase!).
+    assert(cache.Bytes() == cache.Size() * charge);
+    // Draining all entries must reach exactly 0 bytes with zero size_t underflow.
+    while (cache.EvictOldest()) {
+      assert(cache.Bytes() == cache.Size() * charge);
+    }
+    assert(cache.Size() == 0 && cache.Bytes() == 0);
+    if (!threw) break;
+  }
+
+  // Case 2: OOM during EvictForLocked path (budget full, inserting C evicts oldest A).
+  for (long fail_at = 0; fail_at < 8; ++fail_at) {
+    pd::BaseCache cache(charge * 2);
+    cache.Insert(tenant, snap_a);
+    cache.Insert(tenant, snap_b);
+    assert(cache.Size() == 2 && cache.Bytes() == charge * 2);
+    bool threw = false;
+    g_pd_fail_after = fail_at;
+    try {
+      cache.Insert(tenant, snap_c);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    g_pd_fail_after = -1;
+    assert(cache.Bytes() == cache.Size() * charge);
+    while (cache.EvictOldest()) {
+      assert(cache.Bytes() == cache.Size() * charge);
+    }
+    assert(cache.Size() == 0 && cache.Bytes() == 0);
+    if (!threw) break;
+  }
+}
+
 static void TestPoisonedProducerRefusesBeforeAnyPrefill() {
   MockEngine engine;
   engine.context = 16384;
@@ -403,14 +576,16 @@ static void TestPoisonedProducerRefusesBeforeAnyPrefill() {
   pd::Options opts;
   opts.usb4 = std::array<int,4>{3,4,5,6};
   opts.streams = std::make_shared<pd::wire::HostStreams>(*opts.usb4);
-  int key = memfd_create("usb4-key", MFD_CLOEXEC);
+  char key_path[] = "/tmp/usb4-key-XXXXXX";
+  const int key = mkstemp(key_path);
   assert(key >= 0);
   std::string bytes(32, 'a');
   assert(fchmod(key, 0600) == 0);
   assert(write(key, bytes.data(), bytes.size()) == 32);
-  opts.key_file = "/proc/self/fd/" + std::to_string(key);
-  auto config = pd::LoadConfig(opts);
   close(key);
+  opts.key_file = key_path;
+  auto config = pd::LoadConfig(opts);
+  std::filesystem::remove(key_path);
   assert(config.streams == opts.streams);
   opts.streams->poisoned = true;
   BatchCacheHooks cache;
@@ -1070,6 +1245,8 @@ int main() {
   TestPagedPdBridgeCtorOomFreesStk();
   TestCacheBaseBudget();
   TestKeyFileMustBePrivate();
+  TestKeyFileHardening();
+  TestBaseCacheOomNoUnderflow();
   TestTransferFenceReleasesRequest();
   TestPoisonedProducerRefusesBeforeAnyPrefill();
   pd::Config cfg{};

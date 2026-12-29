@@ -7,18 +7,20 @@ An accounting or eviction defect frees shared chunks early, breaches the host fr
 This model covers two server headers: `engine/serve/batch_conversation_cache.h` and `engine/serve/batch_state_disk.h`.
 It also covers the runtime prefix cache, shared chunk accounting, RoPE tenant rules, and disk wiring listed in [the check record](fv.json).
 
-[The Quint specification](convCacheDiskStage.qnt) models commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` with all three fix toggles set to `false` (`at-sync`).
-A second configuration sets all three toggles to `true` (`fixed`) to verify the proposed fixes.
-Quint 0.33.1 cites exact header lines at commit `8dd7a77` for each modeled rule.
+[The Quint specification](convCacheDiskStage.qnt) models commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0` (`at-sync`).
+All three previously proven findings (`FIX_UNALLOC_SAVE`, `FIX_UNALLOC_READ`, and `FIX_READAHEAD_NOSPILL`) are live at sync.
+Single-subtraction `BatchDiskTier::Spill` and tenant-scoped `Hold` and `BatchReadQueue` are also live at sync.
+Quint 0.33.1 cites exact header lines at commit `1b73316` for each modeled rule.
 TLC explores every reachable state inside the finite bounds and produces a shortest trace for each failing invariant.
 
 ## Properties and mutants
 
-All 34 TLC checks in [fv.json](fv.json) produce their expected outcome with one TLC worker at commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5`.
-Every safety invariant fails under at least one model mutant or finding check.
+All 36 TLC checks in [fv.json](fv.json) produce their expected outcome with one TLC worker at commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0`.
+All 19 safety invariants hold at `at-sync`.
+Every safety invariant fails under at least one model mutant.
 Zero model mutants survive.
 
-| Property | Required behavior | Breaking check or mutant |
+| Property | Required behavior | Breaking mutant |
 | --- | --- | --- |
 | `byteConservation` | `SnapshotMemoryLedger` net bytes equal cached plus queued spill bytes, and physical RAM stays conserved across saves, evictions, and staged reads. | `mutant-ledger-writer-leak`, `mutant-oom-lease-leak` |
 | `budgetCeiling` | Cached bytes stay within the host budget, and live plus staged bytes stay within `budget + spill_slack` on accepted saves. | `mutant-budget-ignore`, `mutant-slack-ignore` |
@@ -27,74 +29,46 @@ Zero model mutants survive.
 | `retentionProtected` | Held prefixes, PD-leased keys, existing `Shared` keys, and non-superseded entries during resident saves stay protected from eviction or downgrade. | `mutant-evict-held`, `mutant-evict-pd-leased`, `mutant-downgrade-shared`, `mutant-resident-evicts-live` |
 | `evictionOrderSound` | Only `kStale` and higher tiers spill, speculative saves preserve waiting and probation entries, and OOM unmarks superseded fallbacks. | `mutant-spill-superseded`, `mutant-spec-takes-waiting`, `mutant-oom-no-unmark` |
 | `speculativeFrontiers` | `BatchCacheFrontiers` keeps grid alignment, preserves `Shared` class when `common == own`, and stops speculative saves from superseding prior entries. | `mutant-frontier-loses-shared`, `mutant-spec-supersedes` |
-| `tenantIsolation` | Lookups, touches, and slot holds never cross tenants, and YaRN RoPE tenants never enter disk, the writer queue, or staged reads. | `mutant-cross-tenant-find`, `mutant-yarn-to-disk` |
+| `tenantIsolation` | Lookups, touches, open holds, and read-ahead queue checks never cross tenants, and YaRN RoPE tenants never enter disk, the writer queue, or staged reads. | `mutant-cross-tenant-find`, `mutant-yarn-to-disk`, `mutant-hold-cross-tenant`, `mutant-readqueue-cross-tenant` |
 | `consumerCompatAgreement` | `BatchCacheConsumerCompatible`, `BatchCacheRejectWord`, and `DiskStateFits` agree on every prompt profile, and tails require `replay` plus one remaining token. | `mutant-reject-word-mismatch`, `mutant-disk-tail-no-replay` |
 | `mtpStateSound` | `BatchCacheMtpState` accepts only empty or full-prefix carry states with zero pending tokens, and `Find` enforces `require_mtp_carry`. | `mutant-mtp-partial-accept` |
 | `stageRoomSound` | `StageRoom` obeys `kStageCap` and `kStageKeepFree`, and `ReadRoom` chooses `Start`, `Wait`, or `Refuse` from available, unallocated, and pending bytes. | `mutant-stage-cap-drop`, `mutant-readroom-no-wait` |
 | `noStagedOrQueueLeak` | Staged, unallocated, and queued bytes stay non-negative within `kStageCap`, and failed or consumed reads release their staged bytes. | `mutant-fail-leaks-staged` |
 | `stageWaitCauseSound` | `StageWaitCause` maps every `(StageState, reason)` pair to `none`, `room`, `reader`, or `writer` without misclassification. | `mutant-wait-cause-freeing` |
-| `readQueueFifoFairness` | Only queue head (`position == 0`) takes a live resume point, never its own prefix, and `BatchReadQueue::Took` issues strictly increasing tags. | `mutant-queue-nonhead-takes` |
+| `readQueueFifoFairness` | Only queue head (`position == 0`) takes a live resume point, never its own same-tenant prefix, and `BatchReadQueue::Took` issues strictly increasing tags. | `mutant-queue-nonhead-takes` |
 | `directSpillPreflight` | `BatchDiskTier::SpillDirect` calls `save()` if and only if refusal class, RoPE policy, minimum length, disk absence, queue, daily cap, and room all pass. | `mutant-direct-on-policy` |
 | `oversizedReadMonotonic` | Oversized single reads may bypass the host budget only when `staged <= room`, never for two normal reads or while the writer holds room. | `mutant-oversized-bypasses-normal` |
-| `memAvailableFloor` | Physical `MemAvailable` stays at or above `kStageKeepFree` across concurrent host saves and unallocated disk reads. | `sync-unalloc-save` (Finding 1) |
-| `makeRoomUnallocEvict` | `MakeRoom` accounts for `UnallocatedReadBytes` so `ReadRoom` does not spuriously refuse while evictable RAM entries exist. | `sync-unalloc-read` (Finding 2) |
-| `readAheadNoDrop` | `MakeRoom` invokes `read_ahead_evicted_` even without a spill hook and reinserts the live resume point when the callback returns `false`. | `sync-readahead-nospill` (Finding 3) |
+| `memAvailableFloor` | Physical `MemAvailable` stays at or above `kStageKeepFree` across concurrent host saves and unallocated disk reads. | `mutant-unalloc-save` |
+| `makeRoomUnallocEvict` | `MakeRoom` accounts for `UnallocatedReadBytes` once so `ReadRoom` does not spuriously refuse and `BatchDiskTier::Spill` does not double-subtract unallocated reads. | `mutant-unalloc-read`, `mutant-double-unalloc-spill` |
+| `readAheadNoDrop` | `MakeRoom` invokes `read_ahead_evicted_` even without a spill hook and reinserts the live resume point when the callback returns `false`. | `mutant-readahead-nospill` |
 
 ## TLC check results
 
 | Check | Distinct states | Depth | Result |
 | --- | ---: | ---: | --- |
-| `at-sync` | 517 | 7 | All 16 header contract invariants hold |
-| `sync-unalloc-save` | 347 | 5 | Violates `memAvailableFloor` (Finding 1) |
-| `sync-unalloc-read` | 185 | 4 | Violates `makeRoomUnallocEvict` (Finding 2) |
-| `sync-readahead-nospill` | 45 | 2 | Violates `readAheadNoDrop` (Finding 3) |
-| `fixed` | 509 | 7 | All 19 safety invariants hold |
+| `at-sync` | 524 | 7 | All 19 safety invariants hold |
+| `mutant-unalloc-save` | 352 | 5 | Violates `memAvailableFloor` |
+| `mutant-unalloc-read` | 186 | 4 | Violates `makeRoomUnallocEvict` |
+| `mutant-double-unalloc-spill` | 186 | 4 | Violates `makeRoomUnallocEvict` |
+| `mutant-readahead-nospill` | 45 | 2 | Violates `readAheadNoDrop` |
+| `mutant-hold-cross-tenant` | 312 | 5 | Violates `tenantIsolation` |
+| `mutant-readqueue-cross-tenant` | 366 | 5 | Violates `tenantIsolation` |
 
-All 29 model mutants in [fv.json](fv.json) break their target invariants with zero survivors.
+All 35 model mutants in [fv.json](fv.json) break their target invariants with zero survivors.
 The budget, reserve, and retention mutants are `mutant-ledger-writer-leak`, `mutant-oom-lease-leak`, `mutant-budget-ignore`, `mutant-slack-ignore`, `mutant-host-floor-drop`, `mutant-direct-margin-drop`, `mutant-kept-chunks-freed`, `mutant-shared-early-free`, `mutant-evict-held`, `mutant-evict-pd-leased`, `mutant-downgrade-shared`, `mutant-resident-evicts-live`, `mutant-spill-superseded`, `mutant-spec-takes-waiting`, `mutant-oom-no-unmark`, `mutant-frontier-loses-shared`, and `mutant-spec-supersedes`.
-The compatibility, staging, and handoff mutants are `mutant-cross-tenant-find`, `mutant-yarn-to-disk`, `mutant-reject-word-mismatch`, `mutant-disk-tail-no-replay`, `mutant-mtp-partial-accept`, `mutant-stage-cap-drop`, `mutant-readroom-no-wait`, `mutant-fail-leaks-staged`, `mutant-wait-cause-freeing`, `mutant-queue-nonhead-takes`, `mutant-direct-on-policy`, and `mutant-oversized-bypasses-normal`.
+The compatibility, staging, and tenant mutants are `mutant-cross-tenant-find`, `mutant-yarn-to-disk`, `mutant-hold-cross-tenant`, `mutant-readqueue-cross-tenant`, `mutant-reject-word-mismatch`, `mutant-disk-tail-no-replay`, `mutant-mtp-partial-accept`, `mutant-stage-cap-drop`, `mutant-readroom-no-wait`, `mutant-fail-leaks-staged`, `mutant-wait-cause-freeing`, `mutant-queue-nonhead-takes`, `mutant-direct-on-policy`, and `mutant-oversized-bypasses-normal`.
+The regression mutants for the promoted fixes are `mutant-unalloc-save`, `mutant-unalloc-read`, `mutant-double-unalloc-spill`, and `mutant-readahead-nospill`.
 
-## Proven findings at `8dd7a77`
+## Resolved findings promoted at `1b73316`
 
-TLC proves three defects at commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5`.
-The C++ conformance harness reproduces all three defects live against the unmodified headers in `engine/serve/`.
+Commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0` resolves all three findings from commit `8dd7a77` and enforces single-subtraction unallocated-read accounting.
+It also closes cross-tenant interference in `Hold`, `BatchReadQueue`, and `BatchStageQueue::in_slot`.
+Each fix stays guarded by a TLC regression mutant or a real-header code mutant.
 
-### 1. `sync-unalloc-save`: host saves ignore `UnallocatedReadBytes` and breach `kStageKeepFree`
-
-1. Start in `stage` mode with `avail = 14 GiB`, `budget = 6 GiB`, `host_floor = 10 GiB` (`kStageKeepFree`), and key 3 on disk.
-2. Save key 1 (2 GiB) into the host cache. `MemAvailable` drops to 12 GiB.
-3. Stage a disk read for key 3 (2 GiB). `ReadRoom` returns `Start` and reserves 2 GiB as `unallocated` while `MemAvailable` stays 12 GiB before the reader allocates (`engine/runtime/state_disk_io.h:554`).
-4. Before the reader allocates, save key 4 (2 GiB) via `Capture` (`engine/serve/batch_prefix_save.h:23,132,181,241`). Because the caller passes raw `HostAvailable()` (12 GiB), `Capture` admits key 4 without eviction and lowers `MemAvailable` to 10 GiB.
-5. The reader thread allocates 2 GiB for key 3. Real `MemAvailable` drops to 8 GiB, which is below `kStageKeepFree` (10 GiB).
-
-- **Harm:** Concurrent host saves and unallocated disk reads double-spend the same host headroom and push the host below its 10 GiB free-memory floor.
-- **Live repro:** Conformance replay reproduces the 8 GiB floor breach live on unmodified `BatchConversationCache::Capture` and `ReadRoom` in `witnessFinding1MemFloor` inside [traces.itf.jsonl.gz](traces.itf.jsonl.gz).
-- **Proposed fix:** Subtract `StateDisk::UnallocatedReadBytes()` from `available` before host save admission (`FIX_UNALLOC_SAVE = true` in `fixed`).
-
-### 2. `sync-unalloc-read`: `Stage` passes raw `HostAvailable` to `MakeRoom` and spuriously refuses a second read
-
-1. Start in `stage` mode with `avail = 14 GiB`, `budget = 6 GiB`, `host_floor = 10 GiB`, and keys 3 and 4 on disk.
-2. Save unproven, evictable key 1 (2 GiB) into the host cache. `MemAvailable` drops to 12 GiB.
-3. Stage disk read key 3 (2 GiB). `ReadRoom` returns `Start`, leaving `staged = 2 GiB`, `unallocated = 2 GiB`, and `MemAvailable = 12 GiB`.
-4. Stage disk read key 4 (2 GiB) before key 3 allocates. `engine/serve/batch_prefix_disk.h:87` calls `cache_.MakeRoom(2 GiB, HostAvailable() + QueuedBytes(), ...)` with `available = 12 GiB`.
-5. `MakeRoom` sees zero budget excess (`2 + 2 + 2 <= 6`) and zero host shortfall (`12 >= 10 + 2`). It evicts zero entries and returns `true`.
-6. `engine/serve/batch_prefix_disk.h:93` then calls `ReadRoom` with `unallocated = 2 GiB`. `StageRoom` returns `2 GiB < 4 GiB` with zero pending bytes, so `ReadRoom` returns `Refuse` (`"room"`).
-
-- **Harm:** Disk staging refuses a read even though an evictable 2 GiB cache entry sits in RAM and could free the needed headroom.
-- **Live repro:** Conformance replay reproduces the spurious refusal live on unmodified `BatchConversationCache::MakeRoom` and `ReadRoom` in `witnessFinding2SpuriousRefuse` inside [traces.itf.jsonl.gz](traces.itf.jsonl.gz).
-- **Proposed fix:** Subtract `disk.UnallocatedReadBytes()` from `available` before calling `cache_.MakeRoom` (`FIX_UNALLOC_READ = true` in `fixed`).
-
-### 3. `sync-readahead-nospill`: `MakeRoom` without a spill hook drops live `kReadAhead` victims
-
-1. Construct `BatchConversationCache` with budget 4 GiB, `live = 2`, and no spill hook (`SetSpill` unset).
-2. Save two proven live heads, key 1 (2 GiB) and key 3 (2 GiB).
-3. Call `MakeRoom(2 GiB, avail, only_key_3, reject_evicted)` where `reject_evicted` returns `false` (key 3 is not on disk).
-4. `ReserveHost` evicts key 3 as `kReadAhead`. `OnEvicted` (`engine/serve/batch_conversation_cache.h:927`) returns early because `!spill_`, skipping `victims_->push_back(...)` and `read_ahead_evicted_` (`engine/serve/batch_conversation_cache.h:1229-1234`).
-5. `reject_evicted` runs zero times, key 3 disappears permanently without reinsertion, and `MakeRoom` returns `true` instead of `false` (`"spill"`).
-
-- **Harm:** Any caller of `MakeRoom` without an attached spill hook loses a live resume point silently and bypasses the reinsertion guard.
-- **Live repro:** Conformance replay reproduces the silent drop live on unmodified `BatchConversationCache::MakeRoom` in `witnessFinding3ReadAheadDrop` inside [traces.itf.jsonl.gz](traces.itf.jsonl.gz).
-- **Proposed fix:** Record `kReadAhead` victims in `OnEvicted` whenever `read_ahead_evicted_` is set, even if `!spill_`, and guard `spill_(...)` inside `HandVictims` (`FIX_READAHEAD_NOSPILL = true` in `fixed`).
+1. **`SaveHostAvailable` (`mutant-unalloc-save`, `save-host-avail-drop-unalloc`):** `Release`, `Handover`, `Capture`, and `Tail` in `engine/serve/batch_prefix_save.h` subtract `StateDisk::UnallocatedReadBytes()` before save admission. Concurrent saves preserve `kStageKeepFree` when a reader thread allocates later.
+2. **`StageMakeRoomAvailable` and single-subtraction `BatchDiskTier::Spill` (`mutant-unalloc-read`, `mutant-double-unalloc-spill`, `stage-makeroom-drop-unalloc`):** `Stage` in `engine/serve/batch_prefix_disk.h` subtracts `UnallocatedReadBytes()` once before calling `cache_.MakeRoom`. `BatchDiskTier::Spill` uses that caller-adjusted room without subtracting `UnallocatedReadBytes()` again. Evicted probation and read-ahead entries spill cleanly, and `ReadRoom` waits instead of refusing.
+3. **Read-ahead without spill hook (`mutant-readahead-nospill`, `readahead-nospill-drop`):** `BatchConversationCache::OnEvicted` records `kReadAhead` victims whenever `read_ahead_evicted_` is set, even without `spill_`. `HandVictims` guards `spill_` and reinserts any live point whose callback returns `false`.
+4. **Tenant-scoped `Hold` and `BatchReadQueue`:** `Hold` and `BatchReadQueue` match `(StateTenant, tokens)`. Distinct tenants share token prefixes without cross-tenant `"protected"` refusals, open-hold collisions, or tag leaks. Mutants `mutant-hold-cross-tenant`, `mutant-readqueue-cross-tenant`, `hold-drop-tenant`, `readqueue-maytake-drop-tenant`, and `readqueue-tag-drop-tenant` guard this rule.
 
 ## Bounds and assumptions
 
@@ -104,15 +78,15 @@ The C++ conformance harness reproduces all three defects live against the unmodi
 
 ## Conformance replay and code mutants
 
-[traces.itf.jsonl.gz](traces.itf.jsonl.gz) stores 242 traces of `at-sync` (210 random walks and 32 named witnesses, 2,958 states, 2,716 steps, up to 12 steps, seed `0xcafe`).
+[traces.itf.jsonl.gz](traces.itf.jsonl.gz) stores 245 traces of `at-sync` (210 random walks and 35 named witnesses, 2,972 states, 2,727 steps, up to 12 steps, seed `0xcafe`).
 [replay.py](replay.py) compiles [replay_driver.cpp](replay_driver.cpp) against the unmodified production headers with AddressSanitizer and UndefinedBehaviorSanitizer enabled.
 At every step, the driver verifies return status, integer outputs, cached keys, entry flags, shared chunk lifetimes, and `SnapshotMemoryLedger` totals.
-It also verifies `MemAvailable`, writer queue bytes, staged and unallocated bytes, `BatchReadQueue` tags, compatibility verdicts, and frontier lists.
+It also verifies `MemAvailable`, writer queue bytes, staged and unallocated bytes, tenant-scoped `BatchReadQueue` tags, compatibility verdicts, and frontier lists.
 
-At commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` on Linux x86_64:
+At commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0` on Linux x86_64:
 
-- **ASan + UBSan replay:** All 242 traces (2,958 states, 2,716 steps) pass with 0 leaked allocations and 0 sanitizer errors.
-- **Real-header code mutants ([code_mutants.py](code_mutants.py)):** 36 of 36 mutants applied to temporary header copies fail replay with explicit `MISMATCH` errors (exit code `42`).
+- **ASan + UBSan replay:** All 245 traces (2,972 states, 2,727 steps) pass with 0 leaked allocations and 0 sanitizer errors.
+- **Real-header code mutants ([code_mutants.py](code_mutants.py)):** 42 of 42 mutants applied to temporary header copies fail replay with explicit `MISMATCH` errors (exit code `42`).
 
 | Mutant | Header | Change tested |
 | --- | --- | --- |
@@ -134,9 +108,11 @@ At commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` on Linux x86_64:
 | `makeroom-skip-staged-bound` | `batch_conversation_cache.h` | Require `staged == 0` instead of `staged <= room` in `MakeRoom` |
 | `pd-leased-insert-drop` | `batch_conversation_cache.h` | Skip `leased` refusal on exact-key `Insert` |
 | `admit-drop-held` | `batch_conversation_cache.h` | Drop `Held(item)` protection in `Admit` |
+| `hold-drop-tenant` | `batch_conversation_cache.h` | Omit `item.policy.tenant == held_tenant_` in `Held` |
 | `admit-drop-resident-guard` | `batch_conversation_cache.h` | Let resident saves evict non-superseded entries in `Admit` |
 | `freed-ignore-kept` | `batch_conversation_cache.h` | Ignore `kept` owners when computing `Freed` |
 | `spill-superseded-victims` | `batch_conversation_cache.h` | Pass `kSuperseded` and `kCopy` victims to the spill hook |
+| `readahead-nospill-drop` | `batch_conversation_cache.h` | Drop `record_read_ahead` in `OnEvicted` when `spill_` is unset |
 | `admit-spec-takes-waiting` | `batch_conversation_cache.h` | Let speculative saves evict `kWaiting` and `kProbation` entries |
 | `disk-fits-tail-no-replay` | `batch_state_disk.h` | Omit `query.replay` check for generated tails in `DiskStateFits` |
 | `disk-fits-tail-exact-prompt` | `batch_state_disk.h` | Allow exact-length tail match without one trailing token |
@@ -146,7 +122,11 @@ At commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` on Linux x86_64:
 | `stageroom-drop-cap` | `batch_state_disk.h` | Drop `kStageCap` bound in `StageRoom` |
 | `stageroom-drop-unalloc` | `batch_state_disk.h` | Ignore `unallocated` bytes in `StageRoom` |
 | `readroom-no-wait` | `batch_state_disk.h` | Return `Refuse` instead of `Wait` when pending spill bytes help |
+| `save-host-avail-drop-unalloc` | `batch_state_disk.h` | Ignore `unallocated` bytes in `SaveHostAvailable` |
+| `stage-makeroom-drop-unalloc` | `batch_state_disk.h` | Ignore `unallocated` bytes in `StageMakeRoomAvailable` |
 | `queue-nonhead-takes` | `batch_state_disk.h` | Drop `position == 0` check in `BatchReadQueue::MayTake` |
+| `readqueue-maytake-drop-tenant` | `batch_state_disk.h` | Drop `point_tenant == reader_tenant` check in `BatchReadQueue::MayTake` |
+| `readqueue-tag-drop-tenant` | `batch_state_disk.h` | Drop `t.tenant == tenant` check in `BatchReadQueue::TagOf` |
 | `disk-keeps-rope-drop` | `batch_state_disk.h` | Allow YaRN tenants through `DiskKeepsRope` |
 | `direct-refusal-policy` | `batch_state_disk.h` | Admit `"policy"` refusals in `BatchDiskTier::DirectRefusal` |
 | `direct-skip-short-check` | `batch_state_disk.h` | Skip `MinTokens()` check in `BatchDiskTier::SpillDirect` |

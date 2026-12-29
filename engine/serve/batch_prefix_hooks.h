@@ -51,8 +51,8 @@ crucible::BatchCacheHooks BatchPrefixCacheT<E>::Hooks() {
       return Stage(r, floor, queue);
     };
   hooks.hold = [this](const crucible::ServeRequest* r) {
-    if (!r || r->cache_control != "auto" || r->ids.size() < 2) cache_.Hold({});
-    else cache_.Hold(Key(*r, r->ids));
+    if (!r || r->cache_control != "auto" || r->ids.size() < 2) cache_.Hold();
+    else cache_.Hold(Key(*r, r->ids), r->tenant);
   };
   hooks.request = [this](uint64_t id) { request_ = id; };
   InstallLedgerHooks(hooks);

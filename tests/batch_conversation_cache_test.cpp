@@ -1877,18 +1877,18 @@ int main() {
     cache.SetQueued([&] { return queued; });
     assert(cache.Capture(ids, policy, {16, CacheRetention::Session}, 64, memory, [&] { return snapshot(16); }));
     staged = 64;
-    assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }));
+    assert(!cache.MakeRoom(64, memory, [](std::span<const int>, const ConversationPolicy&) { return false; }));
     assert(std::string_view(cache.LastRefusal()) == "protected");
-    assert(!cache.MakeRoom(65, memory, [](std::span<const int>) { return false; }));
+    assert(!cache.MakeRoom(65, memory, [](std::span<const int>, const ConversationPolicy&) { return false; }));
     assert(std::string_view(cache.LastRefusal()) == "protected");
     // Writer queue exceeding budget must not bypass budget enforcement for a normal read.
     staged = 0;
     queued = 256;
-    assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }));
+    assert(!cache.MakeRoom(64, memory, [](std::span<const int>, const ConversationPolicy&) { return false; }));
     assert(std::string_view(cache.LastRefusal()) == "protected");
     queued = 0;
     // Also verify UINT64_MAX available does not wrap unsigned addition in refusal classification.
-    assert(!cache.MakeRoom(96, UINT64_MAX, [](std::span<const int>) { return false; }));
+    assert(!cache.MakeRoom(96, UINT64_MAX, [](std::span<const int>, const ConversationPolicy&) { return false; }));
     assert(std::string_view(cache.LastRefusal()) == "protected");
 
     // Shared frontier (100 B) + evictable Session tail (200 B) under budget=400 B (room=300 B).

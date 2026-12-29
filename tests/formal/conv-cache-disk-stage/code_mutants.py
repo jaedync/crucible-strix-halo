@@ -126,8 +126,18 @@ MUTANTS = {
     ),
     'spill-superseded-victims': (
         BCC,
-        ('if (!spill_ || tier < kStale) return;',
-         'if (!spill_) return;'),
+        ('if (tier < kStale || (!spill_ && !record_read_ahead))',
+         'if (!spill_ && !record_read_ahead)'),
+    ),
+    'readahead-nospill-drop': (
+        BCC,
+        ('const bool record_read_ahead = tier == kReadAhead && bool(read_ahead_evicted_);',
+         'const bool record_read_ahead = false;'),
+    ),
+    'hold-drop-tenant': (
+        BCC,
+        ('return !held_.empty() && item.policy.tenant == held_tenant_ && item.ids.size() <= held_.size() &&',
+         'return !held_.empty() && item.ids.size() <= held_.size() &&'),
     ),
     'admit-spec-takes-waiting': (
         BCC,
@@ -175,10 +185,37 @@ MUTANTS = {
         ('return pending && staged + bytes <= StageRoom(staged, available + pending, reserve, unallocated) ? ReadRoomStep::Wait',
          'return false && pending && staged + bytes <= StageRoom(staged, available + pending, reserve, unallocated) ? ReadRoomStep::Wait'),
     ),
+    'save-host-avail-drop-unalloc': (
+        BSD,
+        ('inline uint64_t SaveHostAvailable(uint64_t available, uint64_t unallocated) {\n'
+         '  return available > unallocated ? available - unallocated : 0;\n'
+         '}',
+         'inline uint64_t SaveHostAvailable(uint64_t available, uint64_t unallocated) {\n'
+         '  (void)unallocated;\n'
+         '  return available;\n'
+         '}'),
+    ),
+    'stage-makeroom-drop-unalloc': (
+        BSD,
+        ('inline uint64_t StageMakeRoomAvailable(uint64_t available, uint64_t queued, uint64_t unallocated) {\n'
+         '  const uint64_t effective = available > unallocated ? available - unallocated : 0;',
+         'inline uint64_t StageMakeRoomAvailable(uint64_t available, uint64_t queued, uint64_t unallocated) {\n'
+         '  const uint64_t effective = ((void)unallocated, available);'),
+    ),
     'queue-nonhead-takes': (
         BSD,
-        ('return position == 0 && !Prefix(point, reader);',
-         'return (void(position), true) && !Prefix(point, reader);'),
+        ('return position == 0 && !(point_tenant == reader_tenant && Prefix(point, reader));',
+         'return (void(position), true) && !(point_tenant == reader_tenant && Prefix(point, reader));'),
+    ),
+    'readqueue-maytake-drop-tenant': (
+        BSD,
+        ('return position == 0 && !(point_tenant == reader_tenant && Prefix(point, reader));',
+         'return position == 0 && !(((void)point_tenant, (void)reader_tenant, true) && Prefix(point, reader));'),
+    ),
+    'readqueue-tag-drop-tenant': (
+        BSD,
+        ('[&](const Taken& t) { return t.tenant == tenant && Prefix(t.key, prompt); });',
+         '[&](const Taken& t) { (void)tenant; return Prefix(t.key, prompt); });'),
     ),
     'disk-keeps-rope-drop': (
         BSD,

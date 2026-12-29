@@ -36,17 +36,17 @@ crucible::BatchRestore BatchPrefixCacheT<E>::Restore(const crucible::ServeReques
     return miss;
   }
   const auto key = Key(r, r.ids);
-  if (disk_) read_queue_.Opened(key);
+  if (disk_) read_queue_.Opened(key, r.tenant);
   if (r.cache_control != "auto") {
     // The client asked for no cache (`cache_control` bypass or guard); the read-ahead queue still notes the open.
-    crucible::BatchRestore skipped = MissedReadAhead(key, 0);
+    crucible::BatchRestore skipped = MissedReadAhead(key, r.tenant, 0);
     skipped.tier = crucible::BatchCacheTier::Host;
     skipped.diag.miss = "bypass";
     return skipped;
   }
   std::shared_ptr<const Entry> entry;
   const crucible::BatchRestore restored = Lookup(r, key, entry);
-  MissedReadAhead(key, restored.tokens);
+  MissedReadAhead(key, r.tenant, restored.tokens);
   // A replay miss by the prompt's own tokens: counts only, so the line is safe on user traffic.
   if (session_replay_)
     if (const auto missed = cache_.MissedTail(key, Policy(r.tenant), entry.get()))
@@ -78,7 +78,8 @@ crucible::BatchRestore BatchPrefixCacheT<E>::Lookup(const crucible::ServeRequest
       const auto& meta = ready.meta;
       std::fprintf(stderr, "state_disk restore tokens=%zu tail=%d bytes=%llu seconds=%.6f tag=%llu request=%llu\n",
                    meta.key.size(), int(!meta.resume.prompt_only), static_cast<unsigned long long>(meta.payload),
-                   crucible::GenerationNow() - start, static_cast<unsigned long long>(read_queue_.Restored(meta.key)),
+                   crucible::GenerationNow() - start,
+                   static_cast<unsigned long long>(read_queue_.Restored(meta.key, r.tenant)),
                    static_cast<unsigned long long>(request_));
       counters_.Count(crucible::BatchCacheTier::Disk, meta.key.size());
       crucible::BatchRestore hit = meta.resume.prompt_only

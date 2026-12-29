@@ -74,12 +74,12 @@ struct BatchStage {
 };
 // An earlier change: where a staging turn waits. `position`: its place among the server's waiting long turns (0: next in
 // line); `read`: false for a turn behind the first, which only says that it waits and reports a read that it holds.
-// `in_slot(key)`: `key` is a prefix of a state that a slot holds or runs (that session's points leave for a read only
-// through the disk, BatchReadQueue::MayTakeFor).
+// `in_slot(key, tenant)`: `key` is a prefix of a state of `tenant` that a slot holds or runs (that session's points
+// leave for a read only through the disk, BatchReadQueue::MayTakeFor).
 struct BatchStageQueue {
   size_t position = 0;
   bool read = true;
-  std::function<bool(std::span<const int> key)> in_slot;
+  std::function<bool(std::span<const int> key, const StateTenant& tenant)> in_slot;
   uint64_t job = 0;  // the server's tag of the turn (log lines only, fix 2 item 10)
 };
 // How a finished request started: from a previous tail (`replayed`), and whether that tail was guarded. `slot`: the

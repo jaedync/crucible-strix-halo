@@ -427,7 +427,7 @@ struct Fixture {
     } else if (fam == "stage") {
       budget_u = 6; live = 1; reserve_u = 8; floor_u = 10; slack_u = 2; margin_u = 1;
       probation = true; spill = true; ram_u = 14;
-      on_disk = {3, 4};
+      on_disk = {3, 4, 5};
     } else if (fam == "handoff") {
       budget_u = 4; live = 1; reserve_u = 8; floor_u = 10; slack_u = 2; margin_u = 1;
       probation = false; spill = true; ram_u = 16;
@@ -454,8 +454,9 @@ struct Fixture {
         Check(tier >= 2, "superseded or copy victim reached spill hook");
         const int k = KeyOfTokens(key, policy);
         if (!DiskKeepsRope(policy)) return false;
-        const uint64_t reading = UnallocTotal();
-        const uint64_t disk_room = room == UINT64_MAX ? room : (room > reading ? room - reading : 0);
+        // Single-subtraction contract (H1): callers subtract UnallocatedReadBytes once at admission,
+        // so BatchDiskTier::Spill does not subtract it a second time.
+        const uint64_t disk_room = room;
         if (!spill_accept || entry->memory->bytes > disk_room) return false;
         writer_queue.push_back({k, entry->memory->bytes, entry, {}});
         ++spilled_count;
@@ -546,7 +547,8 @@ struct Fixture {
     const bool carry = (a == 8);
     const size_t n_units = (family == "retention" || family == "compat") ? 1 : 2;
     const size_t bytes = n_units * kUnit;
-    const uint64_t available = (b >= 0) ? uint64_t(b) * kUnit : ram.avail;
+    const uint64_t raw_avail = (b >= 0) ? uint64_t(b) * kUnit : ram.avail;
+    const uint64_t available = SaveHostAvailable(raw_avail, UnallocTotal());
 
     // Look up base snapshot for SharedSave (k == 2 sharing chunk 10 with k == 1).
     SharedSave share;
@@ -663,19 +665,19 @@ struct Fixture {
     const size_t payload = 2 * kUnit;
     const auto reader_tokens = KeyTokens(k);
 
-    const auto behind = [&](std::span<const int> point) {
-      return read_queue.MayTakeFor(point, reader_tokens, size_t(pos), in_slot, 16);
+    const auto behind = [&](std::span<const int> point, const ConversationPolicy& pol) {
+      return read_queue.MayTakeFor(point, pol.tenant, reader_tokens, policy.tenant, size_t(pos), in_slot, 16);
     };
     const auto taken = [&](std::span<const int> point, const ConversationPolicy& pol, size_t, bool spilled) {
       const int pk = KeyOfTokens(point, pol);
       const bool out = spilled || (ra_disk && on_disk.contains(pk));
-      if (out) read_queue.Took(point);
+      if (out) read_queue.Took(point, pol.tenant);
       return out;
     };
 
-    // Exact production wiring from engine/serve/batch_prefix_disk.h:87-98.
-    const bool room_ok = cache->MakeRoom(payload, ram.avail + QueuedTotal(), behind, taken,
-                                         kStageKeepFree, CacheRetention::Session);
+    // Exact production wiring from engine/serve/batch_prefix_disk.h:61-95.
+    const bool room_ok = cache->MakeRoom(payload, StageMakeRoomAvailable(ram.avail, QueuedTotal(), UnallocTotal()),
+                                         behind, taken, kStageKeepFree, CacheRetention::Session);
     spill_accept = true;
     if (!room_ok) {
       const std::string_view ref = cache->LastRefusal();
@@ -685,6 +687,13 @@ struct Fixture {
       last_read_room.clear();
       return {"refused", 0};
     }
+
+    const uint64_t expected_keep = std::max(cache->HostReserve(), kStageKeepFree);
+    const uint64_t expected_eff = ram.avail > UnallocTotal() ? ram.avail - UnallocTotal() : 0;
+    const uint64_t expected_room =
+        std::min(kStageCap, StagedTotal() + (expected_eff > expected_keep ? expected_eff - expected_keep : 0));
+    Check(StageRoom(StagedTotal(), ram.avail, cache->HostReserve(), UnallocTotal()) == expected_room,
+          "StageRoom unallocated accounting mismatch");
 
     const auto step = ReadRoom(StagedTotal(), ram.avail, cache->HostReserve(),
                                UnallocTotal(), QueuedTotal(), payload);
@@ -922,7 +931,7 @@ struct Fixture {
         Check(c.Capture(PromptForKey(1), KeyPolicy(1), {16, CacheRetention::Session}, 2 * kUnit, 20 * kUnit,
                         [&] { return make_s(1, true); }), "seed protected");
         st = 2 * kUnit;
-        const bool ok = c.MakeRoom(2 * kUnit, 20 * kUnit, [](std::span<const int>) { return false; });
+        const bool ok = c.MakeRoom(2 * kUnit, 20 * kUnit, [](std::span<const int>, const ConversationPolicy&) { return false; });
         Check(!ok && std::string_view(c.LastRefusal()) == "protected", "two normal reads must enforce budget");
         return {"protected", 0};
       }
@@ -933,10 +942,10 @@ struct Fixture {
       Check(c.Capture(PromptForKey(1), KeyPolicy(1), {16, CacheRetention::Session}, 2 * kUnit, 20 * kUnit,
                       [&] { return make_s(1, true); }), "seed protected q");
       q = 6 * kUnit;
-      const bool ok = c.MakeRoom(2 * kUnit, 20 * kUnit, [](std::span<const int>) { return false; });
+      const bool ok = c.MakeRoom(2 * kUnit, 20 * kUnit, [](std::span<const int>, const ConversationPolicy&) { return false; });
       Check(!ok && std::string_view(c.LastRefusal()) == "protected", "writer queue must not bypass budget");
       // Also check UINT64_MAX available does not wrap refusal classification.
-      Check(!c.MakeRoom(3 * kUnit, UINT64_MAX, [](std::span<const int>) { return false; }) &&
+      Check(!c.MakeRoom(3 * kUnit, UINT64_MAX, [](std::span<const int>, const ConversationPolicy&) { return false; }) &&
             std::string_view(c.LastRefusal()) == "protected", "UINT64_MAX refusal");
       return {"protected", 0};
     }
@@ -959,11 +968,11 @@ struct Fixture {
       return {"ok", 0};
     }
     if (op == "hold") {
-      cache->Hold(KeyTokens(k));
+      cache->Hold(KeyTokens(k), KeyPolicy(k).tenant);
       return {"ok", k};
     }
     if (op == "unhold") {
-      cache->Hold({});
+      cache->Hold();
       return {"ok", 0};
     }
     if (op == "keep_in_slot") {
@@ -1010,7 +1019,7 @@ struct Fixture {
         done.direct_snap.reset();
         ledger->Update(SnapshotMemoryAction::Free, done.bytes);
       } else {
-        // Release memory FIRST (state_disk_io.h:53), then mark durable.
+        // Release memory FIRST (state_disk_io.h:59), then mark durable.
         done.keep.reset();
       }
       on_disk.insert(done.key);
@@ -1018,12 +1027,12 @@ struct Fixture {
     }
     if (op == "queue_saw") {
       if (b == 1) queue_now += BatchReadQueue::kWaitSeconds + 1.0;
-      read_queue.Saw(KeyTokens(k), size_t(a), queue_now);
+      read_queue.Saw(KeyTokens(k), KeyPolicy(k).tenant, size_t(a), queue_now);
       return {"ok", int(read_queue.Waiting())};
     }
     if (op == "stage_read") return DoStageRead(k, a, b);
     if (op == "makeroom_nospill") {
-      // Live repro of Finding 3 on unmodified BatchConversationCache::MakeRoom with spill_ unset!
+      // Verify Finding 3 fix on real BatchConversationCache::MakeRoom with spill_ unset!
       writer_queue.clear();
       staged_reads.clear();
       on_disk.clear();
@@ -1048,15 +1057,17 @@ struct Fixture {
       cap_one(1);
       cap_one(3);
       int evicted_cb_calls = 0;
-      const auto only_3 = [&](std::span<const int> key) { return std::ranges::equal(key, KeyTokens(3)); };
+      const auto only_3 = [&](std::span<const int> key, const ConversationPolicy&) {
+        return std::ranges::equal(key, KeyTokens(3));
+      };
       const auto reject = [&](std::span<const int>, const ConversationPolicy&, size_t, bool) {
         ++evicted_cb_calls;
         return false;
       };
       const bool ok = cache->MakeRoom(2 * kUnit, ram.avail, only_3, reject);
-      // Confirm unmodified header dropped key 3 without calling reject!
-      Check(ok && evicted_cb_calls == 0 && !cache->Find(PromptForKey(3), KeyPolicy(3), 39, 40, 8),
-            "Finding 3 live repro mismatch");
+      Check(!ok && std::string_view(cache->LastRefusal()) == "spill" && evicted_cb_calls == 1 &&
+                cache->Find(PromptForKey(3), KeyPolicy(3), 39, 40, 8) != nullptr,
+            "Finding 3 fix mismatch");
       return {ok ? "ok" : std::string(cache->LastRefusal()), int(cache->Status().entries)};
     }
     if (op == "reader_alloc") {
@@ -1114,7 +1125,7 @@ struct Fixture {
           }
           ram.avail += it->bytes;
           staged_reads.erase(it);
-          const uint64_t tag = read_queue.Restored(KeyTokens(k));
+          const uint64_t tag = read_queue.Restored(KeyTokens(k), KeyPolicy(k).tenant);
           return {"consumed", int(tag)};
         }
       }
@@ -1223,7 +1234,17 @@ struct Fixture {
       Check(compat_wait_cause == e.compatWaitCause, "wait_cause mismatch");
     }
     for (const auto& t : e.taken) {
-      Check(read_queue.TagOf(KeyTokens(t.key)) == uint64_t(t.tag), "BatchReadQueue TagOf mismatch");
+      Check(read_queue.TagOf(KeyTokens(t.key), KeyPolicy(t.key).tenant) == uint64_t(t.tag),
+            "BatchReadQueue TagOf mismatch");
+      // CRU-H4: verify distinct tenant with identical prefix tokens never observes this tag.
+      if (t.key == 1) {
+        Check(read_queue.TagOf(KeyTokens(5), KeyPolicy(5).tenant) == 0,
+              "BatchReadQueue TagOf leaked across tenants");
+        Check(read_queue.Missed(KeyTokens(5), KeyPolicy(5).tenant) == std::make_pair(uint64_t(0), size_t(0)),
+              "BatchReadQueue Missed erased other tenant tag");
+        Check(read_queue.TagOf(KeyTokens(t.key), KeyPolicy(t.key).tenant) == uint64_t(t.tag),
+              "BatchReadQueue tag lost after other tenant Missed");
+      }
     }
   }
 };

@@ -152,7 +152,8 @@ void YarnStatesStayOffDisk() {
 }
 
 // Stage reserves a read before the reader allocates it, so MemAvailable does not show those bytes
-// yet. A spill's room leaves them out until the read state holds its memory.
+// yet. Callers subtract UnallocatedReadBytes once at admission (SaveHostAvailable / StageMakeRoomAvailable)
+// before SpillVictims computes room for BatchDiskTier::Spill, so Spill must not subtract it a second time.
 void SpillRoomLeavesUnallocatedReads() {
   auto options = Options();
   options.root = Home() / "states-room";
@@ -171,10 +172,15 @@ void SpillRoomLeavesUnallocatedReads() {
   const auto ys = Make(std::span<const int>(y).first(16), false, y.size() - 1);
   const auto entry = std::make_shared<const Cache::Entry>(Cache::Entry{{}, ys, CacheRetention::Session});
   const uint64_t need = ys->bytes.size();
-  assert(!tier.Spill(std::span<const int>(y).first(16), Policy(), entry, pending + need - 1));  // refused: memory
+  // One subtraction at admission: pending + need - 1 leaves need - 1 (< need) -> refused "memory".
+  assert(!tier.Spill(std::span<const int>(y).first(16), Policy(), entry,
+                     SaveHostAvailable(pending + need - 1, tier.Disk().UnallocatedReadBytes())));
+  // One subtraction at admission: pending + need leaves exact `need` -> admitted without double subtraction!
+  assert(tier.Spill(std::span<const int>(y).first(16), Policy(), entry,
+                    SaveHostAvailable(pending + need, tier.Disk().UnallocatedReadBytes())) &&
+         tier.Drain(kDrainS));
   release.set_value();
   assert(StageWait(tier, Query(x), 0).state == StageState::Ready && tier.Disk().UnallocatedReadBytes() == 0);
-  assert(tier.Spill(std::span<const int>(y).first(16), Policy(), entry, need) && tier.Drain(kDrainS));
 }
 
 // the writer's queue is pinned memory beside the cache. It counts in the budget (Outside) for the next save,
@@ -394,7 +400,9 @@ void MakeRoomForRead() {
   assert(!cache.MakeRoom(64, memory) && std::string_view(cache.LastRefusal()) == "protected" && spilled.empty());
   // The rule allows only b's point: b leaves to disk and is reported; a stays.
   std::vector<std::pair<size_t, bool>> taken;
-  const auto only_b = [&](std::span<const int> key) { return std::equal(key.begin(), key.end(), b.begin()); };
+  const auto only_b = [&](std::span<const int> key, const ConversationPolicy&) {
+    return std::equal(key.begin(), key.end(), b.begin());
+  };
   assert(cache.MakeRoom(64, memory, only_b, [&](std::span<const int> key, const ConversationPolicy& policy, size_t bytes,
                                                 bool held) {
     assert(bytes == 64 && policy == Policy());
@@ -407,7 +415,8 @@ void MakeRoomForRead() {
   // is refused), and a second read cannot take the first one's bytes or a's protected point.
   outside = 64;
   assert(!Capture(cache, c, 16) && cache.Find(a, Policy(), 19, 19, 8));
-  assert(!cache.MakeRoom(64, memory, [](std::span<const int>) { return false; }) && cache.Find(a, Policy(), 19, 19, 8));
+  assert(!cache.MakeRoom(64, memory, [](std::span<const int>, const ConversationPolicy&) { return false; }) &&
+         cache.Find(a, Policy(), 19, 19, 8));
   // The rule is gone after MakeRoom: a later save never takes a live point by it.
   outside = 0;
   assert(Capture(cache, c, 16) && cache.Find(a, Policy(), 19, 19, 8) && spilled.size() == 1);
@@ -423,7 +432,9 @@ void MakeRoomKeepsFree() {
   assert(Capture(cache, a, 16) && Capture(cache, b, 16));
   const uint64_t keep = uint64_t(1) << 30;
   size_t taken = 0;
-  const auto only_b = [&](std::span<const int> key) { return std::equal(key.begin(), key.end(), b.begin()); };
+  const auto only_b = [&](std::span<const int> key, const ConversationPolicy&) {
+    return std::equal(key.begin(), key.end(), b.begin());
+  };
   const auto count = [&](std::span<const int>, const ConversationPolicy&, size_t, bool) { ++taken; return true; };
   // Host reserve 0: the memory holds the read, nothing leaves.
   assert(cache.MakeRoom(64, keep + 32, only_b, count) && taken == 0 && cache.Find(b, Policy(), 19, 19, 8));
@@ -442,32 +453,63 @@ void ReadQueueRule() {
   const auto reader = with(100), behind = with(200), ahead = with(300), idle = with(400), slot = with(500);
   const auto point = [](const std::vector<int>& key) { return std::span<const int>(key).first(16); };
   // Review MEDIUM-3: only the next turn (position 0) may take a point, and the places are fresh (kWaitSeconds 25).
-  queue.Saw(reader, 0, 10);
-  queue.Saw(ahead, 1, 10);
-  queue.Saw(behind, 2, 10);
+  queue.Saw(reader, kLocalTenant, 0, 10);
+  queue.Saw(ahead, kLocalTenant, 1, 10);
+  queue.Saw(behind, kLocalTenant, 2, 10);
   assert(BatchReadQueue::kWaitSeconds == 25);
-  assert(queue.Behind(point(behind), reader, 0, 20));     // a session behind the reader: its point may leave
-  assert(queue.Behind(point(ahead), reader, 0, 20));      // (place 1 is behind place 0 too)
-  assert(!queue.Behind(point(behind), reader, 1, 20));    // a reader that is not next takes nothing
-  assert(!queue.Behind(point(reader), reader, 0, 20));    // the reader's own state
-  assert(!queue.Behind(shared, reader, 0, 20));           // a prefix that the reader shares
-  assert(!queue.Behind(point(idle), reader, 0, 20));      // an idle session: no queued turn
-  assert(!queue.Behind(point(slot), reader, 0, 20));      // a session in a slot has no queued turn either
-  assert(!queue.Behind(point(behind), reader, 0, 10 + BatchReadQueue::kWaitSeconds + 1));  // a turn that left
-  queue.Saw(behind, 0, 30);                               // it is next now: the old reader's place is old
-  queue.Saw(reader, 1, 30);
-  assert(!queue.Behind(point(behind), reader, 1, 31) && queue.Behind(point(reader), behind, 0, 31));
-  queue.Saw(behind, 2, 32);
-  queue.Saw(reader, 0, 32);
-  queue.Opened(behind);                                   // it opened: no longer waits
-  assert(!queue.Behind(point(behind), reader, 0, 33) && queue.Waiting() == 2);
+  assert(queue.Behind(point(behind), kLocalTenant, reader, kLocalTenant, 0, 20));     // a session behind the reader: its point may leave
+  assert(queue.Behind(point(ahead), kLocalTenant, reader, kLocalTenant, 0, 20));      // (place 1 is behind place 0 too)
+  assert(!queue.Behind(point(behind), kLocalTenant, reader, kLocalTenant, 1, 20));    // a reader that is not next takes nothing
+  assert(!queue.Behind(point(reader), kLocalTenant, reader, kLocalTenant, 0, 20));    // the reader's own state
+  assert(!queue.Behind(shared, kLocalTenant, reader, kLocalTenant, 0, 20));           // a prefix that the reader shares
+  assert(!queue.Behind(point(idle), kLocalTenant, reader, kLocalTenant, 0, 20));      // an idle session: no queued turn
+  assert(!queue.Behind(point(slot), kLocalTenant, reader, kLocalTenant, 0, 20));      // a session in a slot has no queued turn either
+  assert(!queue.Behind(point(behind), kLocalTenant, reader, kLocalTenant, 0, 10 + BatchReadQueue::kWaitSeconds + 1));  // a turn that left
+  queue.Saw(behind, kLocalTenant, 0, 30);                               // it is next now: the old reader's place is old
+  queue.Saw(reader, kLocalTenant, 1, 30);
+  assert(!queue.Behind(point(behind), kLocalTenant, reader, kLocalTenant, 1, 31) &&
+         queue.Behind(point(reader), kLocalTenant, behind, kLocalTenant, 0, 31));
+  queue.Saw(behind, kLocalTenant, 2, 32);
+  queue.Saw(reader, kLocalTenant, 0, 32);
+  queue.Opened(behind, kLocalTenant);                                   // it opened: no longer waits
+  assert(!queue.Behind(point(behind), kLocalTenant, reader, kLocalTenant, 0, 33) && queue.Waiting() == 2);
   // Tags: a restore of the taken point names it; an open without that restore is a miss; others are 0.
-  const uint64_t one = queue.Took(point(behind)), two = queue.Took(point(idle));
-  assert(one == 1 && two == 2 && queue.TagOf(behind) == 1 && queue.TagOf(reader) == 0 && queue.TagOf(point(idle)) == 2);
+  const uint64_t one = queue.Took(point(behind), kLocalTenant), two = queue.Took(point(idle), kLocalTenant);
+  assert(one == 1 && two == 2 && queue.TagOf(behind, kLocalTenant) == 1 && queue.TagOf(reader, kLocalTenant) == 0 &&
+         queue.TagOf(point(idle), kLocalTenant) == 2);
   // Review MEDIUM-5 (c): a restore of a longer state of the same session also names the taken point.
-  assert(queue.Restored(point(reader)) == 0 && queue.Restored(behind) == 1 && queue.Restored(point(behind)) == 0);
-  assert(queue.Missed(reader) == std::make_pair(uint64_t(0), size_t(0)));
-  assert(queue.Missed(idle) == std::make_pair(uint64_t(2), size_t(16)) && queue.Missed(idle).first == 0);
+  assert(queue.Restored(point(reader), kLocalTenant) == 0 && queue.Restored(behind, kLocalTenant) == 1 &&
+         queue.Restored(point(behind), kLocalTenant) == 0);
+  assert(queue.Missed(reader, kLocalTenant) == std::make_pair(uint64_t(0), size_t(0)));
+  assert(queue.Missed(idle, kLocalTenant) == std::make_pair(uint64_t(2), size_t(16)) &&
+         queue.Missed(idle, kLocalTenant).first == 0);
+
+  // CRU-H4: distinct tenants sharing identical token prefixes must never collide in BatchReadQueue.
+  StateTenant tenant_a = kLocalTenant, tenant_b = kLocalTenant;
+  tenant_a.fill(0x11);
+  tenant_b.fill(0x22);
+  BatchReadQueue tq;
+  tq.Saw(reader, tenant_a, 1, 10);
+  tq.Saw(reader, tenant_b, 0, 10);
+  assert(tq.Waiting() == 2);
+  // Tenant B opening does not remove Tenant A's waiting record.
+  tq.Opened(reader, tenant_b);
+  assert(tq.Waiting() == 1);
+  // Tenant B reading at position 0 CAN take Tenant A's point with the exact same prefix tokens!
+  assert(tq.Behind(point(reader), tenant_a, reader, tenant_b, 0, 12));
+  assert(tq.MayTake(point(reader), tenant_a, reader, tenant_b, 0));
+  assert(tq.MayTakeFor(point(reader), tenant_a, reader, tenant_b, 0, true, 16));
+  // Tenant A's own read still protects Tenant A's prefix.
+  assert(!tq.MayTake(point(reader), tenant_a, reader, tenant_a, 0));
+  // Tags are strictly isolated by tenant: Tenant B cannot observe, restore, or erase Tenant A's tag.
+  const uint64_t tag_a = tq.Took(point(reader), tenant_a);
+  assert(tag_a == 1);
+  assert(tq.TagOf(reader, tenant_b) == 0);
+  assert(tq.Restored(reader, tenant_b) == 0);
+  assert(tq.Missed(reader, tenant_b) == std::make_pair(uint64_t(0), size_t(0)));
+  assert(tq.TagOf(reader, tenant_a) == tag_a);
+  assert(tq.Restored(reader, tenant_a) == tag_a);
+  assert(tq.TagOf(reader, tenant_a) == 0);
 }
 
 // Start plan B3 (L4; the fuzz seed L4 of tests/state_machine_fuzz_test.cpp): with the disk tier, the next turn's read may
@@ -481,12 +523,12 @@ void ReadMayTakeAnIdlePoint() {
   auto with = [&](int first) { auto key = shared; for (int i = 0; i < 12; ++i) key.push_back(first + i); return key; };
   const auto reader = with(100), idle = with(400);
   const auto point = [](const std::vector<int>& key) { return std::span<const int>(key).first(16); };
-  queue.Saw(reader, 0, 10);
-  assert(!queue.Behind(point(idle), reader, 0, 20));      // the old rule: an idle session's point stays
-  assert(queue.MayTake(point(idle), reader, 0));          // B3: it may go to the disk for the read
-  assert(!queue.MayTake(point(idle), reader, 1));         // a reader that is not next takes nothing
-  assert(!queue.MayTake(point(reader), reader, 0));       // the reader's own state
-  assert(!queue.MayTake(shared, reader, 0));              // a prefix that the reader shares
+  queue.Saw(reader, kLocalTenant, 0, 10);
+  assert(!queue.Behind(point(idle), kLocalTenant, reader, kLocalTenant, 0, 20));      // the old rule: an idle session's point stays
+  assert(queue.MayTake(point(idle), kLocalTenant, reader, kLocalTenant, 0));          // B3: it may go to the disk for the read
+  assert(!queue.MayTake(point(idle), kLocalTenant, reader, kLocalTenant, 1));         // a reader that is not next takes nothing
+  assert(!queue.MayTake(point(reader), kLocalTenant, reader, kLocalTenant, 0));       // the reader's own state
+  assert(!queue.MayTake(shared, kLocalTenant, reader, kLocalTenant, 0));              // a prefix that the reader shares
 }
 
 // b3-fix (soak spb3d-n6b, Nov 10: 5 lost turns): the host point of a session in a slot (the restore source of a
@@ -497,11 +539,11 @@ void ReadTakesAPointInASlotThroughTheDisk() {
   constexpr size_t kMin = 16384;
   const std::vector<int> reader = Tokens(1, kMin + 64), slot = Tokens(5000000, kMin + 64);
   const std::span<const int> point(slot);
-  assert(queue.MayTakeFor(point.first(kMin), reader, 0, true, kMin));       // in a slot, long enough: it may leave
-  assert(!queue.MayTakeFor(point.first(kMin - 1), reader, 0, true, kMin));  // below the disk minimum: it stays
-  assert(queue.MayTakeFor(point.first(kMin - 1), reader, 0, false, kMin));  // not in a slot: MayTake decides
-  assert(!queue.MayTakeFor(std::span<const int>(reader).first(kMin), reader, 0, true, kMin));  // the reader's prefix
-  assert(!queue.MayTakeFor(point.first(kMin), reader, 1, true, kMin));      // a reader that is not next takes nothing
+  assert(queue.MayTakeFor(point.first(kMin), kLocalTenant, reader, kLocalTenant, 0, true, kMin));       // in a slot, long enough: it may leave
+  assert(!queue.MayTakeFor(point.first(kMin - 1), kLocalTenant, reader, kLocalTenant, 0, true, kMin));  // below the disk minimum: it stays
+  assert(queue.MayTakeFor(point.first(kMin - 1), kLocalTenant, reader, kLocalTenant, 0, false, kMin));  // not in a slot: MayTake decides
+  assert(!queue.MayTakeFor(std::span<const int>(reader).first(kMin), kLocalTenant, reader, kLocalTenant, 0, true, kMin));  // the reader's prefix
+  assert(!queue.MayTakeFor(point.first(kMin), kLocalTenant, reader, kLocalTenant, 1, true, kMin));      // a reader that is not next takes nothing
 }
 
 // Fix 2 (cause.md items 1, 2, 5): the turn of a session whose slot state went straight to disk a moment before (the
@@ -595,7 +637,9 @@ void ReadAheadKeptOnRefusal() {
                      uint64_t) { return accept; });
   assert(Capture(cache, a, 16) && Capture(cache, b, 16));
   const uint64_t memory = uint64_t(64) << 30;
-  const auto only_b = [&](std::span<const int> key) { return std::equal(key.begin(), key.end(), b.begin()); };
+  const auto only_b = [&](std::span<const int> key, const ConversationPolicy&) {
+    return std::equal(key.begin(), key.end(), b.begin());
+  };
   std::vector<std::pair<size_t, bool>> taken;
   bool on_disk = false;
   const auto report = [&](std::span<const int> key, const ConversationPolicy&, size_t, bool spilled) {
@@ -611,6 +655,34 @@ void ReadAheadKeptOnRefusal() {
   on_disk = true;
   assert(cache.MakeRoom(64, memory, only_b, report) && !cache.Find(b, Policy(), 19, 19, 8));
   assert(cache.Find(a, Policy(), 19, 19, 8));
+}
+
+// Finding 3 (sync-readahead-nospill): MakeRoom without a spill hook must still report kReadAhead
+// victims to read_ahead_evicted_, reinsert on false with LastRefusal() == "spill", and keep them
+// evicted when the callback returns true.
+void MakeRoomWithoutSpillStillProtectsReadAhead() {
+  const auto a = Tokens(2651, 20), b = Tokens(2681, 20);
+  Cache cache(64 * 2, {}, 2, 0, false);  // no SetSpill attached
+  assert(Capture(cache, a, 16) && Capture(cache, b, 16));
+  const uint64_t memory = uint64_t(64) << 30;
+  const auto only_b = [&](std::span<const int> key, const ConversationPolicy&) {
+    return std::equal(key.begin(), key.end(), b.begin());
+  };
+  size_t calls = 0;
+  bool allow_evict = false;
+  const auto report = [&](std::span<const int> key, const ConversationPolicy& policy, size_t bytes, bool spilled) {
+    ++calls;
+    assert(key.size() == 16 && policy == Policy() && bytes == 64 && !spilled);
+    return allow_evict;
+  };
+  const size_t bytes_before = cache.Bytes();
+  assert(!cache.MakeRoom(64, memory, only_b, report) && std::string_view(cache.LastRefusal()) == "spill");
+  assert(calls == 1 && cache.Find(b, Policy(), 19, 19, 8) && cache.Find(a, Policy(), 19, 19, 8));
+  assert(cache.Bytes() == bytes_before);
+  // When the callback confirms the state is already durable on disk, it stays evicted and MakeRoom succeeds.
+  allow_evict = true;
+  assert(cache.MakeRoom(64, memory, only_b, report));
+  assert(calls == 2 && !cache.Find(b, Policy(), 19, 19, 8) && cache.Find(a, Policy(), 19, 19, 8));
 }
 
 // Security review L-2: two tenants have a state of the same tokens. The disk holds the state of the local tenant only, and
@@ -631,7 +703,9 @@ void ReadAheadAsksForTheVictimsTenant() {
   const auto state = Make(key, false, b.size() - 1);
   assert(tier.Disk().Spill(key, Policy(), false, false, false, state, *state).empty() && tier.Drain(kDrainS));
   assert(tier.Holds(key, Policy()) && !tier.Holds(key, other));
-  const auto only_b = [&](std::span<const int> at) { return std::equal(at.begin(), at.end(), b.begin()); };
+  const auto only_b = [&](std::span<const int> at, const ConversationPolicy&) {
+    return std::equal(at.begin(), at.end(), b.begin());
+  };
   for (const auto& tenant : {other, Policy()}) {
     Cache cache(64 * 2, {}, 2, 0, false);
     cache.SetSpill([](std::span<const int>, const ConversationPolicy&, const std::shared_ptr<const Cache::Entry>&, int,
@@ -695,7 +769,9 @@ void ReadVictimRoomLeavesOutTheRead() {
     return room >= 64;  // the disk rule (StateDisk::Spill): the held bytes must fit the room
   });
   assert(Capture(cache, a, 16) && Capture(cache, b, 16));
-  const auto only_b = [&](std::span<const int> key) { return std::equal(key.begin(), key.end(), b.begin()); };
+  const auto only_b = [&](std::span<const int> key, const ConversationPolicy&) {
+    return std::equal(key.begin(), key.end(), b.begin());
+  };
   const auto report = [](std::span<const int>, const ConversationPolicy&, size_t, bool spilled) { return spilled; };
   // MemAvailable is 32 bytes above the reserve: the read of 64 needs b's 64 bytes, which the writer frees.
   assert(cache.MakeRoom(64, reserve + 32, only_b, report));
@@ -725,7 +801,7 @@ void ReadTakesAProtectedPointOnDisk() {
   cache.SetDurable([&](std::span<const int> key, const ConversationPolicy&) { return is_b(key) && b_on_disk ? 1 : -1; });
   assert(Capture(cache, a, 16) && Capture(cache, b, 16));
   const uint64_t memory = uint64_t(64) << 30;
-  const auto nobody = [](std::span<const int>) { return false; };  // no session waits behind the reader
+  const auto nobody = [](std::span<const int>, const ConversationPolicy&) { return false; };  // no session waits behind the reader
   std::vector<std::pair<size_t, bool>> taken;
   const auto report = [&](std::span<const int> key, const ConversationPolicy&, size_t, bool queued) {
     taken.emplace_back(key.size(), queued);
@@ -784,16 +860,26 @@ void FloorOrderReadsDiskTier() {
 // leave for another save (the handover copy of another session's Frontier point, or the release of its slot's tail).
 void HoldKeepsPromptEntries() {
   const auto a = Tokens(2701, 20), b = Tokens(2801, 20), c = Tokens(2901, 20);
-  const auto run = [&](bool hold) {
+  const auto run = [&](bool hold, const StateTenant& hold_tenant) {
     Cache cache(64 * 2, {}, 1, 0, false);  // one live session: b is kept, a waits (tier kWaiting)
     assert(Capture(cache, a, 16) && Capture(cache, b, 16));
-    if (hold) cache.Hold(a);
+    if (hold) cache.Hold(a, hold_tenant);
     const bool saved = Capture(cache, c, 16);
-    cache.Hold({});
+    cache.Hold();
     return std::make_pair(saved, bool(cache.Find(a, Policy(), 19, 19, 8)));
   };
-  assert(run(false) == std::make_pair(true, false));  // without the hold, the save takes a's entry
-  assert(run(true) == std::make_pair(false, true));   // with the hold, the save is refused and a's entry stays
+  StateTenant other = kLocalTenant;
+  other.fill(0x44);
+  assert(run(false, kLocalTenant) == std::make_pair(true, false));  // without the hold, the save takes a's entry
+  assert(run(true, kLocalTenant) == std::make_pair(false, true));   // same-tenant hold protects a's entry
+  assert(run(true, other) == std::make_pair(true, false));          // CRU-H4: another tenant's hold does not pin a's entry
+
+  // SaveHostAvailable / StageMakeRoomAvailable saturating subtraction and addition edge cases.
+  assert(SaveHostAvailable(100, 30) == 70);
+  assert(SaveHostAvailable(30, 100) == 0);
+  assert(StageMakeRoomAvailable(100, 20, 30) == 90);
+  assert(StageMakeRoomAvailable(30, 20, 100) == 20);
+  assert(StageMakeRoomAvailable(UINT64_MAX, 50, 0) == UINT64_MAX);
 }
 
 // The side effect of the hold (review question): while an open holds its prompt, the release capture of the slot's old
@@ -806,11 +892,11 @@ void HoldSendsReleasedTailToDisk() {
   const auto a = Tokens(3701, 40), b = Tokens(3801, 40);
   Cache cache(64 * 1, {}, 1, 0, false);  // room for one entry: a's entry, which the open of a's turn holds
   assert(Capture(cache, a, 16));
-  cache.Hold(a);
+  cache.Hold(a, kLocalTenant);
   assert(!Tail(cache, b, 30));
   const std::string refused = cache.Status().last.refused;
   assert(refused == "protected" || refused == "host");
-  cache.Hold({});
+  cache.Hold();
   assert(cache.Find(a, Policy(), 19, 19, 8));
   const std::span<const int> tail(b.data(), 30);
   std::shared_ptr<const Snapshot> saved;
@@ -1166,6 +1252,7 @@ int main() {
   StageWaitsForWriter();
   WriteDelay();
   ReadAheadKeptOnRefusal();
+  MakeRoomWithoutSpillStillProtectsReadAhead();
   ReadAheadAsksForTheVictimsTenant();
   ReadVictimSkipsQueueLimit();
   ReadVictimRoomLeavesOutTheRead();

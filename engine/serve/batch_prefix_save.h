@@ -20,7 +20,7 @@ void BatchPrefixCacheT<E>::Release(int slot, bool resumed) {
   const size_t evictions = cache_.Evictions();
   const auto base = Base(slot);
   const auto share = Share(sequence, held->state, bytes, base);
-  const bool saved = cache_.CaptureTail(held->key, Policy(held->tenant), bytes, HostAvailable(),
+  const bool saved = cache_.CaptureTail(held->key, Policy(held->tenant), bytes, SaveAvailable(),
                                         [&] { return SaveSlot(sequence, held->state, stk, carry, base); },
                                         held->trusted || resumed, held->guarded, false, held->hist, share);
   if (!saved) cache_.NoteRefused(held->key, Policy(held->tenant), held->state.length);  // the tail's prompt is its turn's start
@@ -129,7 +129,7 @@ void BatchPrefixCacheT<E>::Handover(int slot, int index, const crucible::SlotChe
     if (!base.snapshot || base.rows <= length) bases_.Hold(slot, snapshot);
     return snapshot;
   };
-  const bool saved = cache_.Capture(point.key, Policy(point.tenant), frontier, bytes, HostAvailable(), save, point.hist,
+  const bool saved = cache_.Capture(point.key, Policy(point.tenant), frontier, bytes, SaveAvailable(), save, point.hist,
                                     share, point.frontier.proven);
   if (!saved) cache_.NoteRefused(point.key, Policy(point.tenant), point.hist.size());
   // Numeric fields only (a test script sums them). copy_bytes: the bytes that the device copied (not the cache's copy class).
@@ -178,7 +178,7 @@ void BatchPrefixCacheT<E>::Capture(const crucible::ServeRequest& r, size_t curso
     };
     const auto key = Key(r, r.ids);
     const auto share = Share(sequence, state, bytes, base);
-    const bool saved = cache_.Capture(key, Policy(r.tenant), frontier, bytes, HostAvailable(), save, r.ids, share);
+    const bool saved = cache_.Capture(key, Policy(r.tenant), frontier, bytes, SaveAvailable(), save, r.ids, share);
     if (!saved) {
       const auto prefix = std::span<const int>(key).first(cursor);
       cache_.NoteRefused(prefix, Policy(r.tenant));
@@ -238,7 +238,7 @@ std::optional<crucible::BatchResident> BatchPrefixCacheT<E>::Tail(const crucible
   auto key = Key(r, hist);
   const auto base = Base(slot);
   const auto share = Share(sequence, state, bytes, base);
-  const bool saved = cache_.CaptureTail(key, Policy(r.tenant), bytes, HostAvailable(),
+  const bool saved = cache_.CaptureTail(key, Policy(r.tenant), bytes, SaveAvailable(),
                                         [&] { return SaveSlot(sequence, state, stk, carry, base); },
                                         trusted, guarded, resident, hist, share, r.ids.size());
   if (!saved) cache_.NoteRefused(key, Policy(r.tenant), r.ids.size());

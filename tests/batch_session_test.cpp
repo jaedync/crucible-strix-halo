@@ -2187,11 +2187,15 @@ int main() {
     };
     crucible::BatchStageQueue seen;
     std::vector<bool> slot_prefix;  // an earlier change: in_slot of the held tail's first 5 tokens and of a foreign key
+    crucible::StateTenant other_tenant = crucible::kLocalTenant;
+    other_tenant.fill(0x5a);
     hooks.stage = [&](const crucible::ServeRequest& r, size_t floor, const crucible::BatchStageQueue& queue) {
       staged.emplace_back(r.ids.size(), floor);
       seen = queue;
-      const std::vector<int> head = {1, 2, 3, 4, 5}, other = {9, 9};
-      slot_prefix = {queue.in_slot(head), queue.in_slot(other)};
+      const std::vector<int> head = {1, 2, 3, 4, 5}, other = {9, 9}, active_prefix = {1, 2, 3, 4, 5, 90};
+      slot_prefix = {queue.in_slot(head, crucible::kLocalTenant), queue.in_slot(head, other_tenant),
+                     queue.in_slot(other, crucible::kLocalTenant), queue.in_slot(active_prefix, other_tenant),
+                     queue.in_slot(active_prefix, crucible::kLocalTenant)};
       return crucible::BatchStage{"reading", 7};
     };
     session.SetCacheHooks(hooks);
@@ -2211,10 +2215,18 @@ int main() {
     const int calls = engine.calls;
     const auto status = session.Stage(next, 2, false);
     assert(status.state == "reading" && status.tokens == 7 && session.Active() == 0 && engine.calls == calls);
-    // The queue place reaches the hook; the slot's held tail starts with the prompt's tokens.
-    assert(seen.position == 2 && !seen.read && slot_prefix == (std::vector<bool>{true, false}) && seen.job == 0);
+    // The queue place reaches the hook; the slot's held tail matches only its own tenant (M1).
+    assert(seen.position == 2 && !seen.read &&
+           slot_prefix == (std::vector<bool>{true, false, false, false, false}) && seen.job == 0);
+    // M1: an active request of other_tenant on slot 1 must match only other_tenant in in_slot, never kLocalTenant.
+    auto active_other = Request(2, 3);
+    active_other.tenant = other_tenant;
+    active_other.ids = {1, 2, 3, 4, 5, 90, 91, 92};
+    session.Open(2, active_other);
     session.Stage(next, 0, true, 77);
     assert(seen.job == 77);  // fix 2 (item 10): the server's tag reaches the hook
+    assert(slot_prefix == (std::vector<bool>{true, true, false, true, false}));
+    session.Close(2);
     assert(staged.back() == std::make_pair(next.ids.size(), size_t(12)));  // slot 0 holds the 12-token tail
     auto bypass = next; bypass.cache_control = "bypass";
     assert(session.Stage(bypass).state == "none" && staged.size() == 3);
