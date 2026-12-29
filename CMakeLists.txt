@@ -1541,6 +1541,12 @@ add_executable(stride_mall_v0452_test tests/stride_mall_v0452_test.cpp)
 target_include_directories(stride_mall_v0452_test PRIVATE "${CMAKE_SOURCE_DIR}")
 add_test(NAME stride_mall_v0452_test COMMAND stride_mall_v0452_test)
 
+add_executable(peft_lora_test tests/peft_lora_test.cpp)
+target_compile_options(peft_lora_test PRIVATE -O2 -UNDEBUG)
+target_include_directories(peft_lora_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(peft_lora_test PRIVATE Threads::Threads)
+add_test(NAME peft_lora_test COMMAND peft_lora_test)
+
 add_hip_tu(test_huffman_silicon_v0452_gpu_obj tests/test_huffman_silicon_v0452_gpu.hip TEST_HUFFMAN_SILICON_V0452_OBJ)
 set(TEST_HUFFMAN_SILICON_V0452_BIN "${CMAKE_BINARY_DIR}/bin/test_huffman_silicon_v0452_gpu")
 add_custom_command(
