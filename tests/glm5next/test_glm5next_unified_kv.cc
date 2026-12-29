@@ -3,8 +3,12 @@
 // strict FIFO admission, live LIFO pause/resume, single-session ceiling, and kv-pool telemetry API.
 #include "../../engine/ffi/glm5next_backend.h"
 #include "../../engine/ffi/glm5next_drafting.h"
+#include "../../engine/ffi/glm5next_mtp_state.h"
 #include "../../engine/ffi/glm5next_paged_kv.h"
 #include "../../engine/model/glm5next/kv_pool_layout.h"
+#define GLM5NEXT_SPLITK_SCRATCH_ONLY 1
+#include "../../engine/model/glm5next/gpu_model.h"
+#undef GLM5NEXT_SPLITK_SCRATCH_ONLY
 
 #include "../spill_test_helpers.h"
 
@@ -69,12 +73,14 @@ struct FakePagedStorage final : public Glm5NextPagedStorage {
   bool force_oom = false;
   bool throw_on_bind_nonempty = false;
   bool throw_on_restore_kda = false;
+  bool throw_on_extract_kda = false;
   int alloc_calls = 0;
   int free_calls = 0;
   int sync_calls = 0;
   int copy_calls = 0;
   int extract_calls = 0;
   int restore_calls = 0;
+  int extract_kda_calls = 0;
   bool sync_before_free_ok = true;
   int last_sync_seq = 0;
   int op_seq = 0;
@@ -176,6 +182,10 @@ struct FakePagedStorage final : public Glm5NextPagedStorage {
   }
 
   void ExtractKdaCheckpoint(int slot_idx, uint8_t* dst_host) override {
+    ++extract_kda_calls;
+    if (throw_on_extract_kda) {
+      throw std::runtime_error("injected ExtractKdaCheckpoint failure");
+    }
     std::memcpy(dst_host, slot_kda[size_t(slot_idx)].data(), geom.kda_checkpoint_bytes);
   }
 
@@ -2240,7 +2250,380 @@ static void TestPrefillCheckpointsAndOrphanReleasePrune() {
   fs::remove_all(ckpt_dir);
 }
 
+static void TestIsm01SessionHardeningAndOlatGuard() {
+  const auto tiny = MakeTinyConfig();
+
+  // 1. Poisoned Close() must perform 0 cache canonicalizations and 0 checkpoint writes.
+  {
+    FakePagedStorage storage(tiny, /*pps=*/8, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvManager mgr(tiny, storage, HostCacheOpts(8, 32ULL << 20));
+    const auto ids = Tokens(64, 15);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, ids, {}, 16, "auto", true).admitted);
+    mgr.MarkWrittenTokens(1, ids.size());
+    int canonicalize_calls = 0;
+    int capture_calls = 0;
+    bool slot_released = false;
+    const auto policy = ResolveCloseCachePolicy(/*poisoned=*/true, /*can_cache=*/true);
+    CHECK(!policy.keep_in_cache && !policy.capture_ckpt);
+    ExecuteFinishRequest(
+        /*poisoned=*/true, policy.keep_in_cache, policy.capture_ckpt, /*has_written_tokens=*/true,
+        /*can_capture_ckpt=*/true,
+        [&]() {
+          ++canonicalize_calls;
+          mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+        },
+        [&]() {
+          ++capture_calls;
+          mgr.CaptureCheckpoint(0, 1, kLocalTenant, ids, {}, false);
+        },
+        []() {},
+        [&](bool keep) { mgr.ReleaseSequence(0, 1, keep); },
+        [&]() { slot_released = true; });
+    CHECK(canonicalize_calls == 0);
+    CHECK(capture_calls == 0);
+    CHECK(storage.extract_kda_calls == 0);
+    CHECK(mgr.Pool().Counts().cold_cached_pages == 0u);
+    CHECK(mgr.KdaStoreSizeForTest() == 0u);
+    CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+    CHECK(slot_released);
+    mgr.Pool().CheckInvariants();
+  }
+
+  // 2. PrepareDecodeSlots throw during victim pause or KV op must poison the session and clear logits.
+  {
+    FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvManager mgr(tiny, storage, HostCacheOpts(4, 32ULL << 20));
+    const auto a = Tokens(128, 10);
+    const auto b = Tokens(128, 20);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, a, {}, 64, "auto", false).admitted);
+    CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, b, {}, 64, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, a.size());
+    mgr.MarkWrittenTokens(2, b.size());
+    storage.throw_on_extract_kda = true;
+
+    bool poisoned = false;
+    bool logits_cleared = false;
+    bool threw = false;
+    try {
+      GuardPrepareDecodeSlots(
+          poisoned, [&]() { logits_cleared = true; },
+          [&]() {
+            (void)mgr.EnsureCapacityForStep(
+                1, 1, /*allow_preempt=*/true,
+                [&](uint64_t victim_seq) {
+                  mgr.CaptureCheckpoint(1, victim_seq, kLocalTenant, b, {}, true);
+                },
+                0);
+          });
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(poisoned);
+    CHECK(logits_cleared);
+    storage.throw_on_extract_kda = false;
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.ReleaseSequence(0, 1, false);
+    mgr.Pool().CheckInvariants();
+  }
+
+  // 3. Mixed spec=0 / spec>0 batches isolate warm_mask per slot and enforce MtpState transitions.
+  {
+    std::map<uint64_t, SlotMtpState> mtp_slots;
+    mtp_slots.emplace(10, SlotMtpState(false));  // spec=0 -> Disabled
+    mtp_slots.emplace(20, SlotMtpState(true));   // spec>0 -> Synced
+    mtp_slots.emplace(30, SlotMtpState(false));  // spec=0 -> Disabled
+    const std::vector<uint64_t> ids{10, 20, 30};
+    const auto mask = BuildMtpWarmMask(ids, [&](uint64_t id) -> const SlotMtpState& { return mtp_slots.at(id); });
+    CHECK((mask == std::vector<uint8_t>{0u, 1u, 0u}));
+    const auto summary = SummarizeWarmMask(mask);
+    CHECK(summary.any && !summary.all);
+
+    auto& s20 = mtp_slots.at(20);
+    CHECK(s20.State() == MtpState::Synced && s20.IsSyncedForCache(10, 9));
+    s20.BeginDraft();
+    CHECK(s20.State() == MtpState::DraftDirty && !s20.IsSyncedForCache(10, 9) && s20.ShareableWrittenTokens(10, 9) == 0);
+    s20.CancelDraft();
+    CHECK(s20.State() == MtpState::Synced && s20.IsSyncedForCache(10, 9));
+    s20.BeginDraft();
+    s20.BeginReconcile();
+    CHECK(s20.State() == MtpState::Reconciling && !s20.IsSyncedForCache(10, 9));
+    s20.MarkSynced();
+    CHECK(s20.State() == MtpState::Synced && s20.ShareableWrittenTokens(10, 9) == 10);
+  }
+
+  // 4. Pre-token LIFO preemption commits surviving tokens before emitting CRUCIBLE_EVENT_TOKEN
+  //    (zero token-before-pause mismatch for both peer-preempted and self-paused slots, while
+  //    preserving C1 token-before-done on SingleSessionCeiling).
+  {
+    FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvManager mgr(tiny, storage, HostCacheOpts(4, 32ULL << 20));
+    const auto a = Tokens(128, 10);
+    const auto b = Tokens(128, 20);
+    CHECK(mgr.OpenSequence(0, 100, 1, kLocalTenant, a, {}, 64, "auto", false).admitted);
+    CHECK(mgr.OpenSequence(1, 200, 2, kLocalTenant, b, {}, 64, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, a.size());
+    mgr.MarkWrittenTokens(2, b.size());
+
+    std::map<uint64_t, std::pair<int, uint64_t>> live{{100, {0, 1}}, {200, {1, 2}}};
+    Events out;
+    auto pause_victim = [&](uint64_t victim_seq) {
+      for (auto it = live.begin(); it != live.end(); ++it) {
+        if (it->second.second == victim_seq) {
+          mgr.PauseSequence(it->second.first, victim_seq, true);
+          Event pev;
+          pev.kind = kEventPaused;
+          pev.request_id = it->first;
+          pev.message = "kv_pool_lifo";
+          out.push_back(std::move(pev));
+          live.erase(it);
+          break;
+        }
+      }
+    };
+
+    std::vector<SurvivingCommitItem> items;
+    for (size_t idx = 0; idx < 2; ++idx) {
+      const uint64_t rid = (idx == 0) ? 100 : 200;
+      Event tev;
+      tev.kind = CRUCIBLE_EVENT_TOKEN;
+      tev.request_id = rid;
+      tev.token = 42 + int(idx);
+      items.push_back({rid, idx, {7 + int(idx)}, {tev}});
+    }
+    CommitSurvivingTokensOrdered(
+        items, out, [&](uint64_t rid) { return live.contains(rid); },
+        [&](uint64_t rid) { return mgr.SequenceAdmitOrder(live.at(rid).second); },
+        [&](uint64_t rid, std::span<const int> toks) {
+          const auto [slot, seq] = live.at(rid);
+          return mgr.CommitDecodeTokens(slot, seq, toks, true, /*allow_preempt=*/true, pause_victim);
+        },
+        [&](uint64_t rid, Events& evs) {
+          const auto [slot, seq] = live.at(rid);
+          mgr.ReleaseSequence(slot, seq, true);
+          Event dev;
+          dev.kind = CRUCIBLE_EVENT_DONE;
+          dev.request_id = rid;
+          dev.pool_limit = true;
+          evs.push_back(dev);
+          live.erase(rid);
+        },
+        [](uint64_t, size_t) {});
+
+    int req100_tokens = 0, req200_tokens = 0, req200_pauses = 0;
+    for (const auto& ev : out) {
+      if (ev.request_id == 100 && ev.kind == CRUCIBLE_EVENT_TOKEN) ++req100_tokens;
+      if (ev.request_id == 200 && ev.kind == CRUCIBLE_EVENT_TOKEN) ++req200_tokens;
+      if (ev.request_id == 200 && ev.kind == kEventPaused) ++req200_pauses;
+    }
+    CHECK(req100_tokens == 1);
+    CHECK(req200_pauses == 1);
+    CHECK(req200_tokens == 0);
+
+    // Grow sole remaining req 100 to the 4-page ceiling, then trigger SingleSessionCeiling:
+    // Batch-v1 C1 requires TOKEN immediately before DONE(pool_limit:true).
+    CHECK(mgr.CommitDecodeTokens(0, 1, Tokens(63, 30), true, true, [](uint64_t) {}) ==
+          Glm5NextPagedKvManager::CommitOutcome::Ok);
+    CHECK(mgr.CommitDecodeTokens(0, 1, Tokens(64, 40), true, true, [](uint64_t) {}) ==
+          Glm5NextPagedKvManager::CommitOutcome::Ok);
+    out.clear();
+    Event last_tok;
+    last_tok.kind = CRUCIBLE_EVENT_TOKEN;
+    last_tok.request_id = 100;
+    last_tok.token = 99;
+    std::vector<SurvivingCommitItem> ceil_items{{100, 0, {99}, {last_tok}}};
+    CommitSurvivingTokensOrdered(
+        ceil_items, out, [&](uint64_t rid) { return live.contains(rid); },
+        [&](uint64_t rid) { return mgr.SequenceAdmitOrder(live.at(rid).second); },
+        [&](uint64_t rid, std::span<const int> toks) {
+          const auto [slot, seq] = live.at(rid);
+          return mgr.CommitDecodeTokens(slot, seq, toks, true, /*allow_preempt=*/true, pause_victim);
+        },
+        [&](uint64_t rid, Events& evs) {
+          const auto [slot, seq] = live.at(rid);
+          mgr.ReleaseSequence(slot, seq, true);
+          Event dev;
+          dev.kind = CRUCIBLE_EVENT_DONE;
+          dev.request_id = rid;
+          dev.pool_limit = true;
+          evs.push_back(dev);
+          live.erase(rid);
+        },
+        [](uint64_t, size_t) {});
+    CHECK(out.size() == 2u && out[0].kind == CRUCIBLE_EVENT_TOKEN && out[1].kind == CRUCIBLE_EVENT_DONE &&
+          out[1].pool_limit);
+    mgr.Pool().CheckInvariants();
+
+    // SelfPaused case: newest seq (2) alone commits crossing a page boundary while seq (1) holds pages;
+    // seq (2) self-pauses and MUST emit ONLY kEventPaused (0 CRUCIBLE_EVENT_TOKEN!).
+    FakePagedStorage storage2(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvManager mgr2(tiny, storage2, HostCacheOpts(4, 32ULL << 20));
+    CHECK(mgr2.OpenSequence(0, 10, 1, kLocalTenant, a, {}, 64, "auto", false).admitted);
+    CHECK(mgr2.OpenSequence(1, 20, 2, kLocalTenant, b, {}, 64, "auto", false).admitted);
+    mgr2.MarkWrittenTokens(1, a.size());
+    mgr2.MarkWrittenTokens(2, b.size());
+    std::map<uint64_t, std::pair<int, uint64_t>> live2{{10, {0, 1}}, {20, {1, 2}}};
+    Events out2;
+    auto pause2 = [&](uint64_t victim_seq) {
+      for (auto it = live2.begin(); it != live2.end(); ++it) {
+        if (it->second.second == victim_seq) {
+          mgr2.PauseSequence(it->second.first, victim_seq, true);
+          Event pev;
+          pev.kind = kEventPaused;
+          pev.request_id = it->first;
+          pev.message = "kv_pool_lifo";
+          out2.push_back(std::move(pev));
+          live2.erase(it);
+          break;
+        }
+      }
+    };
+    Event self_tok;
+    self_tok.kind = CRUCIBLE_EVENT_TOKEN;
+    self_tok.request_id = 20;
+    self_tok.token = 55;
+    std::vector<SurvivingCommitItem> self_items{{20, 0, {55}, {self_tok}}};
+    CommitSurvivingTokensOrdered(
+        self_items, out2, [&](uint64_t rid) { return live2.contains(rid); },
+        [&](uint64_t rid) { return mgr2.SequenceAdmitOrder(live2.at(rid).second); },
+        [&](uint64_t rid, std::span<const int> toks) {
+          const auto [slot, seq] = live2.at(rid);
+          return mgr2.CommitDecodeTokens(slot, seq, toks, true, /*allow_preempt=*/true, pause2);
+        },
+        [](uint64_t, Events&) {}, [](uint64_t, size_t) {});
+    CHECK(out2.size() == 1u && out2[0].kind == kEventPaused && out2[0].request_id == 20u);
+    mgr2.ReleaseSequence(0, 1, false);
+    mgr2.Pool().CheckInvariants();
+  }
+
+  // 5. olat_f16 offset guard fails closed on overflow and undersized scratch, and computes checked offsets.
+  {
+    // Valid Flash configuration: chunk=16, s_k=2, nh=64, R=512, mla_prefill_chunk=64, half_io=true (4 MiB buffers).
+    const auto ok16 = PlanGlm5NextMlaSplitKScratch(16, 2, 64, 512, 64, true);
+    CHECK(ok16.has_value());
+    if (ok16.has_value()) {
+      CHECK(ok16->olat_offset == size_t(16) * 64u * 512u * sizeof(uint16_t));
+      CHECK(ok16->m_offset >= ok16->olat_offset + size_t(16) * 64u * 512u * sizeof(uint16_t));
+      CHECK(ok16->l_offset >= ok16->m_offset + size_t(16) * 2u * 64u * sizeof(float));
+    }
+    // Larger chunk=20 on mla_prefill_chunk=128: olat_offset must scale past 1 MiB (never overlap qabs_bf16!).
+    const auto ok20 = PlanGlm5NextMlaSplitKScratch(20, 2, 64, 512, 128, true);
+    CHECK(ok20.has_value());
+    if (ok20.has_value()) {
+      CHECK(ok20->olat_offset == size_t(20) * 64u * 512u * sizeof(uint16_t));
+    }
+    // Undersized scratch: chunk=16, s_k=4 needs 64*64*512*4 = 8 MiB o_part > 4 MiB molat at mla_prefill_chunk=64.
+    CHECK(!PlanGlm5NextMlaSplitKScratch(16, 4, 64, 512, 64, true).has_value());
+    // Integer overflow in chunk * nh * 512 * sizeof(uint16_t) must fail closed without UB!
+    CHECK(!PlanGlm5NextMlaSplitKScratch(std::numeric_limits<int>::max(), 2, 64, 512, 1024, true).has_value());
+    CHECK(!PlanGlm5NextMlaSplitKScratch(16, std::numeric_limits<int>::max(), 64, 512, 1024, true).has_value());
+    CHECK(!PlanGlm5NextMlaSplitKScratch(0, 2, 64, 512, 64, true).has_value());
+    CHECK(!PlanGlm5NextMlaSplitKScratch(16, 0, 64, 512, 64, true).has_value());
+  }
+
+  // 6. Property/fuzz check over SlotMtpState transitions, draft pruning, and randomized commit-ordering batches.
+  {
+    std::mt19937 rng(0x51a7e123u);
+    SlotMtpState disabled(false);
+    SlotMtpState enabled(true);
+    for (int step = 0; step < 256; ++step) {
+      const int ev = int(rng() % 4u);
+      auto apply = [&](SlotMtpState& st) {
+        if (ev == 0) st.BeginDraft();
+        else if (ev == 1) st.CancelDraft();
+        else if (ev == 2) st.BeginReconcile();
+        else st.MarkSynced();
+      };
+      apply(disabled);
+      apply(enabled);
+      CHECK(disabled.State() == MtpState::Disabled && disabled.IsSyncedForCache(10, 0) &&
+            disabled.ShareableWrittenTokens(10, 0) == 10 && !disabled.Enabled());
+      const bool dirty = (enabled.State() == MtpState::DraftDirty || enabled.State() == MtpState::Reconciling);
+      CHECK(enabled.Enabled());
+      CHECK(enabled.IsSyncedForCache(10, 9) == !dirty);
+      CHECK(enabled.ShareableWrittenTokens(10, 9) == (dirty ? 0 : 10));
+    }
+
+    const auto caps = ComputeSlotDraftCaps(/*req_spec=*/5, /*req_lookup=*/4, /*remaining=*/4, /*max_ctx=*/64,
+                                           /*pos=*/60, /*can_cache=*/false, /*has_spill_store=*/false,
+                                           /*pool_tight=*/false, /*page_remaining=*/64, /*per_slot_ws=*/7,
+                                           /*max_copy_ws=*/7);
+    CHECK(caps.eff_room == 4 && caps.k_cap == 3 && caps.k_copy_cap == 3);
+    DraftFeedback fb;
+    Glm5NextAdaptiveDraftState adaptive;
+    const std::vector<int> chain_toks{11, 22, 33, 44};
+    std::vector<float> chain_probs{0.9f, 0.8f, 0.7f, 0.6f};
+    const auto pruned1 = PruneDraftChain(chain_toks, chain_probs, 3, 1, 128, /*exact_mode=*/true, fb, adaptive,
+                                         [](int t) { return t == 22; });
+    CHECK((pruned1 == std::vector<int>{11}));
+    const auto pruned0 = PruneDraftChain(chain_toks, chain_probs, 3, 1, 128, /*exact_mode=*/true, fb, adaptive,
+                                         [](int t) { return t == 11; });
+    CHECK(pruned0.empty());
+
+    // Fuzz CommitSurvivingTokensOrdered across 64 randomized 4-slot batches:
+    // invariant: a paused request NEVER emits CRUCIBLE_EVENT_TOKEN; surviving Ok slots preserve batch order.
+    for (int trial = 0; trial < 64; ++trial) {
+      std::vector<uint64_t> rids{1, 2, 3, 4};
+      std::shuffle(rids.begin(), rids.end(), rng);
+      std::map<uint64_t, uint64_t> admit_order;
+      std::map<uint64_t, bool> alive;
+      for (size_t i = 0; i < rids.size(); ++i) {
+        admit_order[rids[i]] = uint64_t(i + 1);
+        alive[rids[i]] = true;
+      }
+      const uint64_t preempt_victim = rids[3];  // newest admitted
+      const bool trigger_peer_preempt = (trial & 1) != 0;
+      const bool trigger_self_pause = (trial & 2) != 0;
+      std::vector<SurvivingCommitItem> items;
+      for (size_t i = 0; i < 4; ++i) {
+        Event tev;
+        tev.kind = CRUCIBLE_EVENT_TOKEN;
+        tev.request_id = uint64_t(i + 1);
+        tev.token = int(100 + i);
+        items.push_back({uint64_t(i + 1), i, {int(100 + i)}, {tev}});
+      }
+      Events out;
+      CommitSurvivingTokensOrdered(
+          items, out, [&](uint64_t rid) { return alive[rid]; }, [&](uint64_t rid) { return admit_order[rid]; },
+          [&](uint64_t rid, std::span<const int>) {
+            if (trigger_peer_preempt && rid == rids[0] && alive[preempt_victim]) {
+              alive[preempt_victim] = false;
+              Event pev;
+              pev.kind = kEventPaused;
+              pev.request_id = preempt_victim;
+              out.push_back(pev);
+            }
+            if (trigger_self_pause && rid == rids[2] && alive[rid]) {
+              alive[rid] = false;
+              Event pev;
+              pev.kind = kEventPaused;
+              pev.request_id = rid;
+              out.push_back(pev);
+              return Glm5NextPagedKvManager::CommitOutcome::SelfPaused;
+            }
+            return Glm5NextPagedKvManager::CommitOutcome::Ok;
+          },
+          [](uint64_t, Events&) {}, [](uint64_t, size_t) {});
+      std::map<uint64_t, int> tok_cnt, pause_cnt;
+      uint64_t last_tok_rid = 0;
+      for (const auto& ev : out) {
+        if (ev.kind == CRUCIBLE_EVENT_TOKEN) {
+          ++tok_cnt[ev.request_id];
+          CHECK(ev.request_id > last_tok_rid);
+          last_tok_rid = ev.request_id;
+        } else if (ev.kind == kEventPaused) {
+          ++pause_cnt[ev.request_id];
+        }
+      }
+      for (uint64_t rid = 1; rid <= 4; ++rid) {
+        CHECK(!(pause_cnt[rid] > 0 && tok_cnt[rid] > 0));
+      }
+    }
+  }
+}
+
 int main() {
+  TestIsm01SessionHardeningAndOlatGuard();
   TestRoutedThoughtSharesNoAnswerRows();
   TestSharedPrefixCheckpointSurvivesBurst();
   TestOrphanedOffGridCheckpointPruning();

@@ -71,11 +71,11 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepKernel(
 // Optional snap0 captures post-step-0 conv_state and raw_qkv_dst captures raw inputs x[1..T-2] so partial rejection
 // at any step n in 1..14 reconstructs conv_state bit-identically with ZERO extra DRAM reads!
 // Grid: ceil(channels / 256) blocks, Block: 256 threads (SCRATCH=0).
-__global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
+__device__ __forceinline__ void Glm5NextKdaShortConvBody(
     const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
     const float* __restrict__ conv_bias_c, int T, int channels, int kernel_size, int apply_silu,
     float* __restrict__ conv_state_k1xc, float* __restrict__ out_txc,
-    float* __restrict__ snap0 = nullptr, float* __restrict__ raw_qkv_dst = nullptr, size_t raw_qkv_stride_f = 0) {
+    float* __restrict__ snap0, float* __restrict__ raw_qkv_dst, size_t raw_qkv_stride_f) {
   const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (c >= channels || T <= 0 || kernel_size <= 0) return;
 
@@ -135,6 +135,15 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
       }
     }
   }
+}
+
+__global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
+    const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
+    const float* __restrict__ conv_bias_c, int T, int channels, int kernel_size, int apply_silu,
+    float* __restrict__ conv_state_k1xc, float* __restrict__ out_txc,
+    float* __restrict__ snap0 = nullptr, float* __restrict__ raw_qkv_dst = nullptr, size_t raw_qkv_stride_f = 0) {
+  Glm5NextKdaShortConvBody(x_txc, conv_weight_cxk, conv_bias_c, T, channels, kernel_size, apply_silu, conv_state_k1xc,
+                           out_txc, snap0, raw_qkv_dst, raw_qkv_stride_f);
 }
 
 // Parallel 16-token-tiled fused ShortConv4 + SiLU + per-head Q/K L2-norm + sigmoid(beta) for KDA prefill (T >= 16)!
@@ -1096,55 +1105,6 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillKernel(
       out_txhxd[row_off + j] = scale * out_acc;
     }
     __syncthreads();
-  }
-}
-
-// BF16-backed single-step KDA decode recurrence (halves KDA state footprint to 68 MiB/slot; SCRATCH=0).
-// Keeps LDS tiny (3 KiB) so 8 WGs/CU (32 waves/CU) hide DRAM latency while RDNA3.5 L1 caches S between passes.
-// Grid: n_heads blocks, Block: 128 threads.
-__global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
-    const float* __restrict__ q_hxd, const float* __restrict__ k_hxd,
-    const float* __restrict__ v_hxd, const float* __restrict__ log_decay_hxd,
-    const float* __restrict__ beta_h, int n_heads, int head_dim, float scale,
-    uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_hxd) {
-  const int h = static_cast<int>(blockIdx.x);
-  if (h >= n_heads || head_dim <= 0 || head_dim > kKdaMaxHeadDim) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
-  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
-
-  __shared__ float s_q[kKdaMaxHeadDim];
-  __shared__ float s_k[kKdaMaxHeadDim];
-  __shared__ float s_decay[kKdaMaxHeadDim];
-
-  for (int i = tid; i < head_dim; i += 128) {
-    s_q[i] = q_hxd[h_off + i];
-    s_k[i] = k_hxd[h_off + i];
-    s_decay[i] = expf(log_decay_hxd[h_off + i]);
-  }
-  __syncthreads();
-
-  const float beta = beta_h[h];
-  uint16_t* S = state_bf16_hxdxd + s_off;
-
-  for (int j = tid; j < head_dim; j += 128) {
-    float v_pred = 0.0f;
-    for (int i = 0; i < head_dim; ++i) {
-      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
-      v_pred = fmaf(s_k[i], decayed, v_pred);
-    }
-    const float delta = beta * (v_hxd[h_off + j] - v_pred);
-    float out_acc = 0.0f;
-    for (int i = 0; i < head_dim; ++i) {
-      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
-      const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
-      S[pos] = upd_b;
-      out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
-    }
-    out_hxd[h_off + j] = scale * out_acc;
   }
 }
 
@@ -2614,6 +2574,10 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
 
 constexpr int kGlm5NextKdaMaxBatchSlots = 8;
 struct Glm5NextKdaBatchSlotArgs {
+  float* conv_state[kGlm5NextKdaMaxBatchSlots];
+  float* conv_snap0[kGlm5NextKdaMaxBatchSlots];
+  float* raw_qkv_base[kGlm5NextKdaMaxBatchSlots];
+  size_t raw_qkv_stride_f[kGlm5NextKdaMaxBatchSlots];
   uint16_t* state_bf16[kGlm5NextKdaMaxBatchSlots];
   uint16_t* snap0[kGlm5NextKdaMaxBatchSlots];
   uint8_t* replay_base[kGlm5NextKdaMaxBatchSlots];
@@ -2622,6 +2586,20 @@ struct Glm5NextKdaBatchSlotArgs {
   int off[kGlm5NextKdaMaxBatchSlots];
   int tc[kGlm5NextKdaMaxBatchSlots];
 };
+
+// Batched causal depthwise short conv1d step/verify across B slots in ONE launch (grid (ceil(3*kw/256), B)).
+// Eliminates 34*(B-1) per-slot launches per batched step (0-ULP bit-exact). SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepBatchKernel(
+    const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
+    const float* __restrict__ conv_bias_c, Glm5NextKdaBatchSlotArgs args, int B, int channels, int kernel_size,
+    int apply_silu, float* __restrict__ out_txc) {
+  const int b = static_cast<int>(blockIdx.y);
+  if (b >= B || b >= kGlm5NextKdaMaxBatchSlots) return;
+  const size_t row_off = static_cast<size_t>(args.off[b]) * static_cast<size_t>(channels);
+  Glm5NextKdaShortConvBody(x_txc + row_off, conv_weight_cxk, conv_bias_c, args.tc[b], channels, kernel_size,
+                           apply_silu, args.conv_state[b], out_txc + row_off, args.conv_snap0[b],
+                           args.raw_qkv_base[b], args.raw_qkv_stride_f[b]);
+}
 
 __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBatchBf16Kernel(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
