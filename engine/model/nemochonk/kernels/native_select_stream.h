@@ -5,20 +5,23 @@
 #pragma once
 
 #include "dsa.h"
+#include "native_select_fp8.h"
+#if defined(__HIPCC__) || defined(__HIP__)
 #include "native_select.h"
+#endif
 
 #include <array>
 
 namespace crucible::nemochonk::kernels::native_select_stream {
 
-using dsa_detail::DsaU32x4;
-using dsa_detail::F16x16;
-using dsa_detail::F8;
-using dsa_detail::IndexPanelF16;
 using dsa_detail::kStreamMaxQueries;
 using dsa_detail::kStreamWindowF16;
 using dsa_detail::RadixCut;
 using dsa_detail::StreamSelectMeta;
+using native_select_fp8::FilteredCand;
+using native_select_fp8::kCandCap;
+using native_select_fp8::kFilterQueryTiles;
+using native_select_fp8::kKStripTiles;
 
 // Window score slice cap (512 * 16384 * 4 B = 32 MiB, reused across 512-query slices for Window 0
 // and rare overflow fallback). Filtered streaming batches process up to 1024 queries at once inside
@@ -26,15 +29,59 @@ using dsa_detail::StreamSelectMeta;
 inline constexpr int kWinScoreMaxQueries = kStreamMaxQueries;
 inline constexpr int kFilteredMaxQueries = 1024;
 inline constexpr int kFilteredWindowF16 = kStreamWindowF16;
-inline constexpr int kCandCap = 4096;
-inline constexpr int kFilterQueryTiles = dsa_detail::kQueryTilesF16;
-inline constexpr int kKStripTiles = 16;  // 16 K-tiles = 256 keys per WG (8 steps of 32 keys).
 
-struct alignas(8) FilteredCand {
-  uint32_t key;
-  uint32_t local_id;
-};
-static_assert(sizeof(FilteredCand) == 8);
+// Direct-FP8 streaming batching places kept_keys/kept_ids/meta inside freed a->retained (48.25 MiB)
+// and win_scores/cand_buf/cand_counts/any_overflow inside kDsaFrontBytes (84 MiB).
+inline constexpr int kFilteredFp8MaxQueries = 2048;
+inline constexpr int kFilteredFp8ContextCrossover = 49152;
+inline constexpr int kFilteredFp8SinglePassMaxQ = kWinScoreMaxQueries + 128;
+inline constexpr size_t kFilteredFp8OverflowBytes = 16u;
+
+inline constexpr int FilteredFp8BatchQueries(int context) noexcept {
+  return context > kFilteredFp8ContextCrossover ? kFilteredFp8MaxQueries : kFilteredMaxQueries;
+}
+
+inline constexpr size_t FilteredFp8RetainedBytes(int queries, int k = kDsaTopK) noexcept {
+  if (queries <= 0 || k <= 0) return 0;
+  return size_t(queries) * size_t(k) * sizeof(uint32_t) +
+         size_t(queries) * size_t(k) * sizeof(int) +
+         size_t(queries) * sizeof(StreamSelectMeta);
+}
+
+inline constexpr size_t FilteredFp8FixedScratchBytes(int queries) noexcept {
+  if (queries <= 0) return 0;
+  const size_t cand_bytes = size_t(queries) * size_t(kCandCap) * sizeof(FilteredCand);
+  const size_t count_bytes = (size_t(queries) * sizeof(uint32_t) + 15u) & ~size_t(15u);
+  return kFilteredFp8OverflowBytes + cand_bytes + count_bytes;
+}
+
+inline constexpr int FilteredFp8WinQueries(int queries, int window, size_t scratch_bytes) noexcept {
+  if (queries <= 0 || window <= 0) return 0;
+  const size_t fixed = FilteredFp8FixedScratchBytes(queries);
+  if (scratch_bytes <= fixed) return 0;
+  const size_t fit = (scratch_bytes - fixed) / (size_t(window) * sizeof(float));
+  if (fit == 0) return 0;
+  if (fit >= size_t(queries)) return queries;
+  const int max_fit = int(fit);
+  const int cap = max_fit >= 32 ? (max_fit & ~31) : (max_fit & ~3);
+  if (cap < 4) return 0;
+  const int slices = (queries + cap - 1) / cap;
+  const int balanced = (queries + slices - 1) / slices;
+  if (cap >= 32) {
+    const int aligned32 = (balanced + 31) & ~31;
+    if (aligned32 <= cap) return aligned32;
+  }
+  const int aligned4 = (balanced + 3) & ~3;
+  return aligned4 <= cap ? aligned4 : cap;
+}
+
+inline constexpr size_t FilteredFp8ScratchBytes(int queries, int window = kStreamWindowF16) noexcept {
+  if (queries <= 0 || window <= 0) return 0;
+  const int win_q = queries <= kFilteredFp8SinglePassMaxQ
+                        ? queries
+                        : (queries <= kFilteredMaxQueries ? kWinScoreMaxQueries : 256);
+  return FilteredFp8FixedScratchBytes(queries) + size_t(win_q) * size_t(window) * sizeof(float);
+}
 
 // Scratch layout inside Tiles() front (kDsaFrontBytes = 84 MiB):
 //   [win_scores: min(queries, 512) * window * 4 B] (32 MiB at 512 x 16384)
@@ -58,6 +105,11 @@ inline constexpr size_t FilteredStreamScratchBytes(int queries, int k = kDsaTopK
 }
 
 #if defined(__HIPCC__) || defined(__HIP__)
+using dsa_detail::DsaU32x4;
+using dsa_detail::F16x16;
+using dsa_detail::F8;
+using dsa_detail::IndexPanelF16;
+
 namespace detail {
 
 __device__ __forceinline__ unsigned WaveMinU32(unsigned x) {
@@ -84,10 +136,15 @@ template <int Blocks>
 __global__ void __launch_bounds__(256)
     SelectWindow0Init(const float* __restrict__ win_scores, int win_stride, int win_start, int win_end,
                       DsaBatch batch, int k, uint32_t* __restrict__ kept_keys0, int* __restrict__ kept_ids0,
-                      StreamSelectMeta* __restrict__ meta, uint32_t* __restrict__ cand_counts) {
+                      StreamSelectMeta* __restrict__ meta, uint32_t* __restrict__ cand_counts,
+                      uint32_t* __restrict__ any_overflow = nullptr) {
   __shared__ unsigned bins[256], tails[8];
   __shared__ RadixCut cut;
   const int tid = threadIdx.x, r = blockIdx.x;
+  if (any_overflow && r == 0 && !tid) {
+    any_overflow[0] = 0u;
+    any_overflow[1] = 0u;
+  }
   const int n = max(0, min(batch.visible(r), win_end) - win_start);
   const float* row_scores = win_scores + size_t(r) * size_t(win_stride);
   uint32_t* dst_keys = kept_keys0 + size_t(r) * size_t(k);
@@ -178,8 +235,9 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-using DsaU32x12 = unsigned __attribute__((ext_vector_type(12)));
-using DsaU32x32 = unsigned __attribute__((ext_vector_type(32)));
+using native_select_fp8::detail::DsaU32x12;
+using native_select_fp8::detail::DsaU32x32;
+using native_select_fp8::detail::ZeroDotShift;
 
 struct KeyTilePrefetch {
   DsaU32x4 lo, hi;
@@ -214,14 +272,6 @@ __device__ __forceinline__ void StoreTwoKeyTilesLds(
   s_k[kt][jj][0][ll] = p.lo;
   s_k[kt][jj][1][ll] = p.hi;
   if (tid < 32) s_scale[tid >> 4][tid & 15] = p.scale;
-}
-
-// Pin zero accumulators at +1 mod 4 (VReg_384) and both K fragments together at +2 mod 4 (VReg_1024)
-// so Q (bank 0), dot (bank 1), and both K0/K1 (bank 2) hit three distinct VGPR banks on gfx1151.
-__device__ __forceinline__ F8 ZeroDotShift() {
-  DsaU32x12 z{};
-  asm volatile("" : "+v"(z));
-  return __builtin_bit_cast(F8, __builtin_shufflevector(z, z, 1, 2, 3, 4, 5, 6, 7, 8));
 }
 
 struct KeyPairOps {
@@ -901,11 +951,13 @@ __global__ void __launch_bounds__(256)
     MergeFilteredWindow(const float* __restrict__ win_scores, int win_stride, int win_start, int win_end,
                         DsaBatch batch, int k, uint32_t* __restrict__ kept_keys_base,
                         int* __restrict__ kept_ids_base, StreamSelectMeta* __restrict__ meta,
-                        const FilteredCand* __restrict__ cand_buf, uint32_t* __restrict__ cand_counts) {
+                        const FilteredCand* __restrict__ cand_buf, uint32_t* __restrict__ cand_counts,
+                        uint32_t* __restrict__ next_overflow = nullptr) {
   __shared__ unsigned bins[256], tails[8], lid_mask[Words], word_off[Words];
   __shared__ RadixCut cut;
 
   const int tid = threadIdx.x, r = blockIdx.x;
+  if (next_overflow && r == 0 && !tid) *next_overflow = 0u;
   const uint32_t raw_cnt = cand_counts[r];
   if (raw_cnt == 0u) return;
   if constexpr (!InlineOverflow) {
@@ -949,6 +1001,120 @@ __global__ void __launch_bounds__(256)
     meta[r] = {min_key, int(res.emitted), 0, 0};
     cand_counts[r] = 0u;
   }
+}
+
+// Overflow-only pass 2 merge with 1-scalar-load fast-exit when *any_overflow == 0u.
+template <bool ReverseOrder = false>
+__global__ void __launch_bounds__(256)
+    MergeOverflowOnly(const float* __restrict__ win_scores, int win_stride, int win_start, int win_end,
+                      DsaBatch batch, int k, uint32_t* __restrict__ kept_keys_base,
+                      int* __restrict__ kept_ids_base, StreamSelectMeta* __restrict__ meta,
+                      uint32_t* __restrict__ cand_counts, const uint32_t* __restrict__ any_overflow) {
+  if (!__builtin_amdgcn_readfirstlane(*any_overflow)) return;
+  const int tid = threadIdx.x, r = blockIdx.x;
+  if (cand_counts[r] <= unsigned(kCandCap)) return;
+
+  __shared__ unsigned bins[256], tails[8];
+  __shared__ RadixCut cut;
+  const StreamSelectMeta m = meta[r];
+  uint32_t* dst_keys = kept_keys_base + size_t(r) * size_t(k);
+  int* dst_ids = kept_ids_base + size_t(r) * size_t(k);
+  uint32_t old_keys[8];
+  int old_ids[8];
+#pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    const int idx = b * 256 + tid;
+    old_keys[b] = idx < m.count ? dst_keys[idx] : 0u;
+    old_ids[b] = idx < m.count ? dst_ids[idx] : -1;
+  }
+  const int local_n = min(batch.visible(r), win_end) - win_start;
+  const float* row_scores = win_scores + size_t(r) * size_t(win_stride);
+  const MergeResult res = MergeOverflowFromScores<ReverseOrder>(
+      row_scores, local_n, win_start, k, m.count, m.cutoff, old_keys, old_ids,
+      dst_keys, dst_ids, bins, tails, cut);
+  for (int i = int(res.emitted) + tid; i < k; i += 256) dst_ids[i] = -1;
+  const unsigned min_key = (res.emitted == unsigned(k)) ? BlockMinU32(res.local_min, tails) : 0u;
+  if (!tid) {
+    meta[r] = {min_key, int(res.emitted), 0, 0};
+    cand_counts[r] = 0u;
+  }
+}
+
+inline hipError_t LaunchWindow0InitFp8(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                       const IndexPanelF16* packed_queries, float* win_scores, int width,
+                                       int win_q, int win_start, int win_end, DsaBatch batch, int k,
+                                       uint32_t* kept_keys, int* kept_ids, StreamSelectMeta* meta,
+                                       uint32_t* cand_counts, uint32_t* any_overflow, hipStream_t stream) {
+  const int key_tiles = (win_end - win_start + 15) / 16;
+  for (int q_off = 0; q_off < batch.queries; q_off += win_q) {
+    const int sub_q = std::min(win_q, batch.queries - q_off);
+    DsaBatch sub = batch;
+    sub.queries = sub_q;
+    sub.first = batch.first + q_off;
+    const int sub_q_tiles = (sub_q + 3) / 4;
+    const dim3 init_grid((sub_q_tiles + 7) / 8, (key_tiles + kKStripTiles - 1) / kKStripTiles);
+    native_select_fp8::PanelIndexScoresFp8Tiled<true><<<init_grid, 256, 0, stream>>>(
+        query + q_off, pages, packed_queries + q_off / 4, win_scores, sub, win_start, win_end, width);
+    auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    uint32_t* ov_init = (q_off == 0) ? any_overflow : nullptr;
+    if (win_end - win_start <= 8192) {
+      SelectWindow0Init<8><<<sub_q, 256, 0, stream>>>(
+          win_scores, width, win_start, win_end, sub, k, kept_keys + size_t(q_off) * k,
+          kept_ids + size_t(q_off) * k, meta + q_off, cand_counts + q_off, ov_init);
+    } else {
+      SelectWindow0Init<16><<<sub_q, 256, 0, stream>>>(
+          win_scores, width, win_start, win_end, sub, k, kept_keys + size_t(q_off) * k,
+          kept_ids + size_t(q_off) * k, meta + q_off, cand_counts + q_off, ov_init);
+    }
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+  return hipSuccess;
+}
+
+template <bool ReverseOrder>
+inline hipError_t LaunchFilteredStepFp8(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                        const IndexPanelF16* packed_queries, float* win_scores, int width,
+                                        int win_q, int start, int score_end, DsaBatch batch, int k,
+                                        uint32_t* kept_keys, int* kept_ids, StreamSelectMeta* meta,
+                                        FilteredCand* cand_buf, uint32_t* cand_counts,
+                                        uint32_t* cur_overflow, uint32_t* next_overflow, hipStream_t stream) {
+  const int queries = (batch.queries + 3) / 4;
+  constexpr int tiles = dsa_detail::kQueryTilesF16;
+  const int score_keys_tiles = (score_end - start + 15) / 16;
+  const dim3 tiled_grid((queries + 7) / 8, (score_keys_tiles + kKStripTiles - 1) / kKStripTiles);
+  native_select_fp8::PanelIndexScoresFp8Filtered<ReverseOrder><<<tiled_grid, 256, 0, stream>>>(
+      query, pages, packed_queries, batch, k, start, score_end, meta, cand_buf, cand_counts, cur_overflow);
+  auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+
+  // Pass 1: merge all non-overflow queries in one launch and clear the ping-pong flag for the next window.
+  MergeFilteredWindow<512, false, ReverseOrder><<<batch.queries, 256, 0, stream>>>(
+      nullptr, 0, start, score_end, batch, k, kept_keys, kept_ids, meta, cand_buf, cand_counts, next_overflow);
+  status = hipGetLastError();
+  if (status != hipSuccess) return status;
+
+  // Pass 2: overflow fallback per win_q slice; exits in 1 scalar load when *cur_overflow == 0u.
+  for (int q_off = 0; q_off < batch.queries; q_off += win_q) {
+    const int sub_q = std::min(win_q, batch.queries - q_off);
+    DsaBatch sub = batch;
+    sub.queries = sub_q;
+    sub.first = batch.first + q_off;
+    const int sub_q_tiles = (sub_q + 3) / 4;
+    const dim3 ov_grid((sub_q_tiles + tiles - 1) / tiles, (score_keys_tiles + 7) / 8);
+    native_select_fp8::PanelIndexScoresFp8Overflow<<<ov_grid, 256, 0, stream>>>(
+        query + q_off, pages, packed_queries + q_off / 4, win_scores, sub, start, score_end, width,
+        cand_counts + q_off, cur_overflow);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    MergeOverflowOnly<ReverseOrder><<<sub_q, 256, 0, stream>>>(
+        win_scores, width, start, score_end, sub, k, kept_keys + size_t(q_off) * k,
+        kept_ids + size_t(q_off) * k, meta + q_off, cand_counts + q_off, cur_overflow);
+    status = hipGetLastError();
+    if (status != hipSuccess) return status;
+  }
+  return hipSuccess;
 }
 
 inline hipError_t LaunchWindow0Init(const DsaIndexQuery* query, const IndexPanelF16* packed_keys,
@@ -1187,5 +1353,121 @@ inline hipError_t LaunchCausalScoresTiled(const DsaIndexQuery* query, const DsaI
   return hipGetLastError();
 }
 
+// Direct-FP8 cutoff-filtered streaming selection with recent-first ordering to 1,048,576 context,
+// zero key packing, adaptive win_q, and scalar overflow fast-skip.
+// Stores kept_keys/kept_ids/meta in retained_storage (a->retained) and win_scores/cand_buf/cand_counts/
+// any_overflow in select_scratch (kDsaFrontBytes). packed_queries requires ceil(batch.queries/4) panels.
+inline hipError_t LaunchPanelSelectFilteredFp8(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                               DsaBatch batch, int k, IndexPanelF16* packed_queries,
+                                               void* select_scratch, size_t select_scratch_bytes,
+                                               void* retained_storage, size_t retained_storage_bytes,
+                                               int** out_ids, hipStream_t stream,
+                                               int key_window = kStreamWindowF16) {
+  if (!batch.valid() || k <= 0 || k > kDsaTopK) return hipErrorInvalidValue;
+  if (key_window <= 0 || key_window > kStreamWindowF16 || (key_window & 31)) return hipErrorInvalidValue;
+  if (!out_ids) return hipErrorInvalidValue;
+  if (!batch.queries) { *out_ids = nullptr; return hipSuccess; }
+  if (!select_scratch || (reinterpret_cast<uintptr_t>(select_scratch) & 15u)) return hipErrorInvalidValue;
+  if (!retained_storage || (reinterpret_cast<uintptr_t>(retained_storage) & 15u)) return hipErrorInvalidValue;
+  if (!batch.context) {
+    const size_t need_ids = size_t(batch.queries) * size_t(k) * sizeof(int);
+    if (retained_storage_bytes < need_ids) return hipErrorInvalidValue;
+    auto* ids0 = static_cast<int*>(retained_storage);
+    *out_ids = ids0;
+    dsa_detail::select_ids<><<<batch.queries, 256, 0, stream>>>(nullptr, ids0, batch, k);
+    return hipGetLastError();
+  }
+  if (!query || (!pages && (!batch.idx_segs || !batch.page_ids)) || !packed_queries) return hipErrorInvalidValue;
+  if (retained_storage_bytes < FilteredFp8RetainedBytes(batch.queries, k)) return hipErrorInvalidValue;
+  const int width = key_window < batch.context ? key_window : batch.context;
+  const int win_q = FilteredFp8WinQueries(batch.queries, width, select_scratch_bytes);
+  if (win_q <= 0) return hipErrorInvalidValue;
+
+  auto* kept_keys = static_cast<uint32_t*>(retained_storage);
+  const size_t kept_count = size_t(batch.queries) * size_t(k);
+  auto* kept_ids = reinterpret_cast<int*>(kept_keys + kept_count);
+  auto* meta = reinterpret_cast<StreamSelectMeta*>(kept_ids + kept_count);
+  *out_ids = kept_ids;
+
+  auto* scratch_u8 = static_cast<uint8_t*>(select_scratch);
+  auto* any_overflow = reinterpret_cast<uint32_t*>(scratch_u8);
+  auto* cand_buf = reinterpret_cast<FilteredCand*>(scratch_u8 + kFilteredFp8OverflowBytes);
+  const size_t cand_bytes = size_t(batch.queries) * size_t(kCandCap) * sizeof(FilteredCand);
+  auto* cand_counts = reinterpret_cast<uint32_t*>(scratch_u8 + kFilteredFp8OverflowBytes + cand_bytes);
+  const size_t count_bytes = (size_t(batch.queries) * sizeof(uint32_t) + 15u) & ~size_t(15u);
+  auto* win_scores = reinterpret_cast<float*>(scratch_u8 + kFilteredFp8OverflowBytes + cand_bytes + count_bytes);
+
+  const int max_visible = batch.visible(batch.queries - 1);
+  const int scan_end = max_visible < batch.context ? max_visible : batch.context;
+  if (scan_end <= 0) {
+    detail::SelectWindow0Init<8><<<batch.queries, 256, 0, stream>>>(
+        win_scores, width, 0, 0, batch, k, kept_keys, kept_ids, meta, cand_counts, any_overflow);
+    return hipGetLastError();
+  }
+
+  const int query_tiles = (batch.queries + 3) / 4;
+  dsa_detail::PackIndexPanelsF16<<<query_tiles, 128, 0, stream>>>(
+      query, nullptr, nullptr, packed_queries, batch, 0, 0, 0);
+  auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+
+  if (scan_end <= width) {
+    return detail::LaunchWindow0InitFp8(query, pages, packed_queries, win_scores, width, win_q, 0, scan_end,
+                                        batch, k, kept_keys, kept_ids, meta, cand_counts, any_overflow, stream);
+  }
+
+  // Recent-first window order across the entire 1,048,576-token context range.
+  const int vis0 = std::min(batch.visible(0), scan_end);
+  int init_start = ((std::max(1, vis0) - 1) / width) * width;
+  if (init_start > 0 && (vis0 - init_start) < k) init_start -= width;
+  const int init_end = std::min(init_start + width, scan_end);
+  status = detail::LaunchWindow0InitFp8(query, pages, packed_queries, win_scores, width, win_q, init_start,
+                                        init_end, batch, k, kept_keys, kept_ids, meta, cand_counts, any_overflow,
+                                        stream);
+  if (status != hipSuccess) return status;
+
+  int step_idx = 0;
+  for (int s = init_end; s < scan_end; s += width) {
+    const int e = std::min(s + width, scan_end);
+    status = detail::LaunchFilteredStepFp8<false>(
+        query, pages, packed_queries, win_scores, width, win_q, s, e, batch, k, kept_keys, kept_ids, meta,
+        cand_buf, cand_counts, any_overflow + (step_idx & 1), any_overflow + ((step_idx + 1) & 1), stream);
+    if (status != hipSuccess) return status;
+    ++step_idx;
+  }
+  for (int e = init_start; e > 0;) {
+    const int s = std::max(0, e - width);
+    status = detail::LaunchFilteredStepFp8<true>(
+        query, pages, packed_queries, win_scores, width, win_q, s, e, batch, k, kept_keys, kept_ids, meta,
+        cand_buf, cand_counts, any_overflow + (step_idx & 1), any_overflow + ((step_idx + 1) & 1), stream);
+    if (status != hipSuccess) return status;
+    ++step_idx;
+    e = s;
+  }
+  return hipSuccess;
+}
+
+// Direct-FP8 causal score launcher for context <= 16K (packs queries only, zero key packing).
+inline hipError_t LaunchCausalScoresTiledFp8(const DsaIndexQuery* query, const DsaIndexPage* pages,
+                                             float* scores, DsaBatch batch, IndexPanelF16* packed_queries,
+                                             hipStream_t stream) {
+  if (!batch.valid() || batch.first < 0 || batch.queries <= 0 || batch.context <= 0) return hipErrorInvalidValue;
+  if (!query || !scores || !packed_queries || (!pages && (!batch.idx_segs || !batch.page_ids)))
+    return hipErrorInvalidValue;
+  const int query_tiles = (batch.queries + 3) / 4;
+  dsa_detail::PackIndexPanelsF16<<<query_tiles, 128, 0, stream>>>(
+      query, nullptr, nullptr, packed_queries, batch, 0, 0, 0);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  const DsaBatch seen = native_select::CausalBatch(batch);
+  const int seen_tiles = (seen.context + 15) / 16;
+  const dim3 grid((query_tiles + 7) / 8, (seen_tiles + kKStripTiles - 1) / kKStripTiles);
+  native_select_fp8::PanelIndexScoresFp8Tiled<false><<<grid, 256, 0, stream>>>(
+      query, pages, packed_queries, scores, seen, 0, seen.context);
+  return hipGetLastError();
+}
+
+}  // namespace crucible::nemochonk::kernels::native_select_stream
+#else
 }  // namespace crucible::nemochonk::kernels::native_select_stream
 #endif

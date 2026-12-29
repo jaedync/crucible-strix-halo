@@ -705,3 +705,4 @@ engine/model/hy4flash/prefill_policy.h	engine/model/hy4flash/prefill_policy.h	mo
 engine/model/hy4flash/schema.h	engine/model/hy4flash/schema.h	model/hy4flash	Target, vision and DFly geometry plus the exact hash moduli.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	Tensor manifest and packed weight checks.	Hy4.1 Flash; tests/hy4flash/.
 engine/runtime/paged_spill_identity.h	engine/runtime/paged_spill_identity.h	runtime	Runtime identity key builder for the unified paged KV SSD spill store.	New file; tests/paged_spill_identity_test.cpp.
+engine/model/nemochonk/kernels/native_select_fp8.h	engine/model/nemochonk/kernels/native_select_fp8.h	model/nemochonk/kernels	Direct FP8 E4M3FN-to-LDS WMMA DSA index scorers for long-context prefill.	Tests: tests/nemochonk/test_native_select.hip.

@@ -40,10 +40,31 @@ constexpr bool UseGdpWidePanel(int m, bool bf16_ok, bool panel_ok, bool use_nati
 }
 
 inline constexpr int kHuffmanBriefMax = 64;
+inline constexpr int kNativeQ5BriefMax = 64;
 
 // Single-pass fused Huffman-to-WMMA short-prompt path avoids expanding full BF16 weights into DRAM for m = 5..64.
 constexpr bool UseHuffmanBrief(int m, int brief_max = kHuffmanBriefMax) noexcept {
   return m > 4 && m <= std::min(kHuffmanBriefMax, brief_max);
+}
+
+// Default Q5/Q4/Q6 GDP mode routes un-paneled short passes through brief::LaunchDense (separate IO,
+// zero DRAM weight expansion) up to min(dense_max, tile_min - 1) = 64 rows.
+constexpr bool UseNativeQ5Brief(int m, bool input_panel, int skipped, int tile_min,
+                                int dense_max = kNativeQ5BriefMax) noexcept {
+  if (m <= 0 || input_panel || skipped != 0) return false;
+  if (m <= 8) return true;
+  return m <= std::min(dense_max, tile_min - 1);
+}
+
+// Direct FP8 windowed selection runs in AttendNative whenever scratch is present and context exceeds one window.
+constexpr bool UseAttendNativeWide(bool has_scratch, int context, int window = 16384) noexcept {
+  return has_scratch && window > 0 && context > window;
+}
+
+// Direct FP8 windowed selection runs in Cache::Attend for non-draft panel passes once pos reaches one window.
+constexpr bool UseAttendWide(bool panel, bool draft, bool has_scratch, int pos, int context,
+                             int window = 16384) noexcept {
+  return panel && !draft && has_scratch && window > 0 && pos >= window && context > window;
 }
 
 // Fuse a trailing 64-token page-grid checkpoint inside one prefill pass when grid lies strictly inside
