@@ -22,6 +22,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | [`sched-fairness/`](sched-fairness/README.md) | `schedFairness.qnt` | Scheduler choice between decode rounds and prefill chunks under contention | Rust `Batch::schedule` (`the_scheduler_follows_the_fairness_model`) |
 | [`sched-fork-pd/`](sched-fork-pd/README.md) | `schedForkPd.qnt` | Batch scheduler forks, appends, pauses, API cancels, implicit grammars, and PD retries | Rust batch worker (`the_worker_follows_the_fork_pd_model`) |
 | [`slot-checkpoints/`](slot-checkpoints/README.md) | `slotCheckpoints.qnt` | In-slot checkpoints, bank eviction, cross-slot copy, prefill cut planning, and rollback | C++ headers via `replay.py` (ASan/UBSan) |
+| [`slot-lru/`](slot-lru/README.md) | `slotLru.qnt` | Slot selection, heat, prefix marks, admission waits, and cancellation | Rust `crucible-server` (`replay_slot_lru`) |
 | [`stage-swap/`](stage-swap/README.md) | `stageSwap.qnt` | Bundle update, crash recovery, rollback, snapshot activation and pending ref promotion | Quint and TLC model with ITF traces |
 | [`state-spill/`](state-spill/README.md) | `store.qnt`, `siblings.qnt`, `ledger.qnt` | `--state-dir` disk cap, sibling folder locks, and daily SSD write ledger | C++ headers via `replay.py` (ASan/UBSan) |
 | [`tool-loop-retry/`](tool-loop-retry/README.md) | `toolLoopRetry.qnt` | Held tool calls, loop-guard cancellation, single-retry transitions, and implicit grammar recovery | Rust `crucible-server` (`replay_tool_loop_traces`) |
@@ -38,6 +39,7 @@ cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- 
   the_worker_follows_the_fork_pd_model replay_tool_loop_traces
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test pro_waves_model
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test slot_lru_model
 ```
 
 Run `python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission` for `admission` mutants.
