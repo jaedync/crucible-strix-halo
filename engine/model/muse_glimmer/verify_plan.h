@@ -18,6 +18,8 @@ struct MuseDraftHistory {
   int narrow_steps = 0;
   int last_narrow_cap = 0;
 
+  bool ProbeDue() const noexcept { return samples < 4 || narrow_steps >= kProbeAfter; }
+
   void Observe(int accepted, int narrow_cap) noexcept {
     // If a wide probe exceeds the old cap, refill the window at full width.
     // A shorter pass could not have exposed that continuation.
@@ -54,7 +56,6 @@ struct MuseDraftCosts {
 // Linear verification pads every slot to the widest proposal. Estimate
 // committed tokens for each shared cap on the same recent anchors.
 struct MuseDraftWidth {
-  int slots = 0;
   int wide = 0;
   int tokens = 0, tokens7 = 0, tokens3 = 0;
   int sustained = kMaxSpecDrafts;
@@ -62,9 +63,8 @@ struct MuseDraftWidth {
 
   void Include(const MuseDraftHistory& h, int limit) noexcept {
     limit = std::clamp(limit, 1, kMaxSpecDrafts);
-    ++slots;
     wide = std::max(wide, limit);
-    probe |= h.samples < 4 || h.narrow_steps >= MuseDraftHistory::kProbeAfter;
+    probe |= h.ProbeDue();
     for (int n : h.prefix) {
       tokens += 1 + n;
       tokens7 += 1 + std::min(n, 7);
@@ -76,7 +76,7 @@ struct MuseDraftWidth {
   }
 
   int Cap(const MuseDraftCosts& costs) const noexcept {
-    if (!slots) return kMaxSpecDrafts;
+    if (wide == 0) return kMaxSpecDrafts;
     if (probe || !costs.seconds[wide]) return wide;
 
     // Try an unmeasured width. Favor wide within 10% to tolerate timer
