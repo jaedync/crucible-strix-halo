@@ -49,8 +49,16 @@ Use `--dflash --dflash-tree` for single-stream latency (`--streams 1`), where tr
 Use linear `--dflash` without `--dflash-tree` for multi-stream batches (`--streams 2` to `8`), where `4 x 16 = 64` rows reach the compute knee on Radeon 8060S (`gfx1151`).
 
 Linear DFlash2 batches requests with `top_k` or `top_p` filtering in one GPU pass, and the host samples each request with its own settings and seed.
-Changing the batch size can change logits and sampled tokens in fast mode even with a fixed seed. Set `CRUCIBLE_EXACT=1` to keep verification serial.
+Changing the batch size or verification width can change logits and sampled tokens in fast mode even with a fixed seed. Set `CRUCIBLE_EXACT=1` to keep verification serial.
 Requests with penalties, mixed host and GPU sampling batches, and filtered tree verification run in separate passes.
+
+For filtered linear DFlash2 on Radeon 8060S, the default build uses each request's `spec` value as a fixed cap.
+Start with `spec=15` for a single stream. With four active requests generating mostly prose or code, consider `spec=7`.
+
+For mixed content, copying or varying concurrency, try adaptive width with `spec=15`.
+Configure CMake with `-DMUSE_GLIMMER_ADAPTIVE_WIDTH=ON` and rebuild the Muse-Glimmer plugin.
+The plugin uses recent accepted prefix lengths and measured pass times to choose a shared cap of 3, 7 or 15 drafts.
+Each request keeps its own `spec` limit. Exact mode disables adaptation.
 
 ## 3. Measured performance on Radeon 8060S (`gfx1151`)
 
