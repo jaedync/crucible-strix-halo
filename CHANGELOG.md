@@ -3,6 +3,87 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.63.0 (2026-12-29)
+
+### Performance and GPU kernels
+
+- Automatic `PackedPassRowCap` scaling covers `C=2..3` on Flash-Next (`16` rows) and Qwen 4 (`8` rows at `C=2`, `24` rows at `C=3`) (#572, thanks @AGrunewald).
+- Hy4.1-flash batches uniform-depth DFly2-LC drafting across active slots in `Hy4DflyBatchPass` (#592).
+  The engine also clears pending `PassWait` state on short decode steps (#592).
+- GLM-5.3-Flash batches KDA short convolution across slots in `Glm5NextKdaShortConvStepBatchKernel` (#595).
+  Per-slot MTP state moves into `engine/ffi/glm5next_mtp_state.h`.
+  Split-K scratch offsets check bounds, and vision encoding runs under `PassWait` (#595).
+- NemoChonk adds a direct FP8 DSA index scorer and widens Q5 short-tail GDP dispatch (#596).
+- Flash-Next enables `auto` BF16 GDN state, narrow `VerifyWmma` (`R=9..16`), and split output projections (#603).
+  Qwen 4 and Flash-Next add 32-row `HeadScreen` with shared Q2 weights, while 48-head Flash-Next keeps unsplit BF16 GDN verification (#603).
+- Flash-Next prefill skips empty row tiles in 192-row MoE down items (`CRUCIBLE_MOE_DOWN_LIVE`, #543, thanks @Strix-Notes).
+- Unified paged-KV prefill on Qwen 4 and Flash-Next saves the final page checkpoint inside the last launch (`CRUCIBLE_PAGED_CUT`, #544, thanks @Strix-Notes).
+- Process-wide ablation keeps the FP16 residual stream during bulk prefill with `CRUCIBLE_ABLATE_FP16=1` (#545, thanks @Strix-Notes).
+- Host PLE prefill hints cover the next two merged launches (#575, thanks @Strix-Notes).
+  `CRUCIBLE_PLE_FETCH=1,inflight=N` limits the host n-gram table reads in flight (#576, thanks @Strix-Notes).
+- Explicit `CRUCIBLE_SPEC_SPAN` values from `9` to `16` apply to solo neural MTP and DFlash2 (#570, thanks @AGrunewald).
+- The prefix store reserves up to one quarter of its budget for the checkpoint at the end of `shared_prefix_tokens` (#584, thanks @Strix-Notes).
+- KV pool shrink relocates usable cold pages instead of evicting them (#523).
+  Inkling-2 keeps idle conversations in the snapshot cache, and C++ and Rust memory plans match (#523).
+
+### Coding-agent API and structured output parity
+
+- Non-strict MCP limits rise to `MAX_TOOLS = 256`, `65,536` schema nodes, `MAX_SCHEMA_WORK = 262,144`, and `512 KiB` schema bytes (#610).
+  Function names accept up to 128 bytes with dots (`[A-Za-z0-9_.-]`).
+- Strict grammar compilation enforces a `1 MiB` cumulative `MAX_SPEC_BYTES` budget and cumulative regex limits (#559, #588, #610).
+  The compiler prunes unreachable `$defs`, hashes cached specs with SHA-256, and stops unpolled failures from blocking new compiles (#562, #588).
+- Strict tool schemas support raw-string `minLength`, `maxLength`, `pattern`, built-in `format`, root `anyOf` object unions, and canonical `allOf` and disjoint `oneOf` lowering (#610).
+- `/v1/chat/completions` and `/v1/responses` accept mid-conversation `system` and `developer` messages, and `/v1/messages` accepts mid-conversation `system` messages (#610).
+  `/v1/responses` adds `text.verbosity`, `defer_loading`, and `allowed_tools` tool choice.
+  `/v1/messages` accepts `system: null`, `allowed_callers` with `"direct"`, and up to `64` `stop_sequences` (#610).
+- `/v1/messages` accepts `context_management` (up to `16` edits), `defer_loading`, and `tool_reference` tool results (#571).
+- `--system-prompt-file` loads a default chat system prompt from a local UTF-8 file (#515, thanks @DravenRayne).
+- Chat tool parsers, Anthropic cache-breakpoint scans, and Responses history assembly run in linear time (#601, #602).
+  Muse-Glimmer parses ATEM XML iteratively, rejects duplicate parameters, and pads images above 200:1 onto a neutral canvas (#520, #601).
+  NemoChonk keeps thinking caps and loop guards active on tool calls inside `[THINK]`, and `-pro` reserves opening slot classes for cue length (#601).
+- `ignore_eos: true` skips implicit thinking caps and adds stream-parser parity for GLM-5.3, Inkling-2, DeepSeek-V4.1, and Muse-Glimmer (#593, #602, #604, #607).
+  This completes `ignore_eos` parity across all eight model families.
+- CLI `--help` and switch descriptions match current defaults, including the existing paged KV default of `0` for `--extend-tool-tails` (#540).
+- Unsupported `logprobs` and `top_logprobs` return HTTP 400 on families without logprob support, and `/v1/identity` reports `crucible_kv_cache_dtype` (#554).
+
+### Formal verification and reliability
+
+- Five new Quint formal suites raise the total to 14: `plugin-shutdown-pass` (#553), `http-reply-ownership` (#556, #561), `stage-swap` (#600), `ple-host-uma-ring` (#608), and `pro-waves` (#611).
+- Formal manifests, line citations, and code-slop and maintainability ratchets match the `v0.63.0` codebase (#524, #541, #568, #613).
+- UMA ring host gathers halt on producer errors and wait timeouts with system-scope compare-exchange traps (#599).
+- Native `crucible update` and cache swaps follow the crash-safe stage-swap protocol (#587, #606).
+  Directory swaps in `stage_swap.rs` use `renameat2` (`RENAME_EXCHANGE`) (#587, #606).
+  `crucible update` journals new plugins, refreshes locked versions, and verifies rollback (#606).
+- `kv_spill_io.h`, `sha256.h`, `kv_spill_policy.h`, `slot_checkpoint_io.h`, and `StateDisk` fix LRU use-after-free, SHA-256 races, OOM reservation leaks, and destructor allocations (#565, #597).
+- Subprocess shutdown bounds stdin writes and drains closers (#563, #590).
+  Worker exits signal completion on unwind, session teardown follows reverse dependency order, and failed paged-KV upgrades retry while resident (#564, #590).
+- Remote prefill-decode (PD) transfers cap stalled sends at `12 s`, drain idle rail connections, and require private or loopback rail addresses (#566).
+- `tools/gpu-run` waits with event-driven `flock` and defaults to a private `$XDG_STATE_HOME/crucible/gpu.lock` lock file (#594).
+- Offline KLD reference tools add `crucible-reference`, Qwen 4 and NemoChonk PyTorch producers, and replay drivers (#518, #526, #548, #550).
+  The Qwen 4 KLD reference enforces exact prefix slicing and tiled decoder projections (#580, #605).
+- CI workflows speed up Rust ASan, Cargo, and ccache pipelines (#598).
+
+### Security, runtime hardening, and documentation
+
+- Shared `engine/runtime/pixel_staging.h` confines vision pixel reads to staging roots with no-symlink `openat` traversal and `O_NONBLOCK` across all six vision loaders (#609).
+- Sidecars, nested `external_engram/` directories, and adapters enforce single-descriptor `O_NOFOLLOW` and `O_NONBLOCK` regular-file checks (#573, #582, #583, #589).
+  API keys, state-disk and KLD checkpoints, and write targets enforce the same `O_NOFOLLOW` and `O_NONBLOCK` checks (#557, #558, #574, #586).
+  Model shards, `config.json`, and chat templates use single-descriptor `O_NONBLOCK` (`S_ISREG`) reads without `O_NOFOLLOW` so Hugging Face symlinks stay readable (#577, #579, #582, #583, #589, #607).
+  All eight model families verify tensor geometry, shard descriptors, and header bounds during loading (#579, #582, #583, #589, #607, #609).
+- Safetensors index (`MAX_INDEX_BYTES = 64 MiB`) and header (`MAX_SAFETENSORS_HEADER_BYTES = 100 MiB`) limits align across C++, Rust, and Python tools (#607).
+- HTTP parsing rejects any `Transfer-Encoding` header, bare CR, and malformed headers (#561).
+  Request bodies enforce `500,000`-node and `48 MiB` JSON limits, a concurrent upload byte budget, and split control-string escaping (#560, #567).
+  Vision decoding caps RGB output at `256 MiB` and JPEG scans at `128` (#555).
+  It also caps PNG metadata at `16 MiB` and resample blocks at `4 MiB` (#520, #577).
+- Containers keep the loopback `Host` allowlist active without `--api-key-file` (#585).
+  Container images digest-pin base layers and verify the AMD ROCm signing key over HTTPS (#585).
+  Container run guides in `docs/DOCKER.md` and checks in `doctor_traps.py` replace `--ipc=host` with `--shm-size=4g` (#585, #591).
+- Plugin loading canonicalizes paths, promotes `RTLD_NODELETE` after a valid ABI handshake, calls `dlclose` on failure, and guards Rust FFI callbacks (#581).
+- The CLI and README display the Crucible Blueprint plate banner (`CRUCIBLE_NO_BANNER=1` disables CLI output, #569).
+- We pinned the SHA-256 digest of `SHA256SUMS` for `v0.62.0` in `install.sh` (#517).
+  The installer adds OSTree guidance (#554) and hardens download and release pin tools (#578).
+- All repository guides pass `check_docs_guide.py --strict` (#519, #521, #522, #525, #527 to #539, #542, #547, #549, #551, #613).
+
 ## v0.62.0 (2026-12-27)
 
 ### Muse-Glimmer still images

@@ -53,7 +53,7 @@ For standalone binary-only release bundles without a `.git` checkout, the unifie
 build/crucible update            # prompt and install the latest verified release
 build/crucible update --check    # check GitHub Releases without changing files
 build/crucible update --yes      # install without a confirmation prompt
-build/crucible update --tag v0.62.0
+build/crucible update --tag v0.63.0
 ```
 
 Do not run `build/crucible update` inside an `install.sh` (`~/crucible`) checkout.
