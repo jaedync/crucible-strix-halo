@@ -911,4 +911,59 @@ mod tests {
         let (nemo_seq, _) = run_responses_default(&build_nemo_api(26, 0, false), Some("nemochonk"));
         assert_eq!(strict_flags(&nemo_seq), ["true"], "nemochonk sequential fit");
     }
+
+    #[test]
+    fn strict_default_falls_back_on_open_dictionary_typeless_root_and_dag_limits() {
+        let open_dict = json(r#"{"type":"object","additionalProperties":{"type":"string"}}"#);
+        let open_bool = json(r#"{"type":"object","additionalProperties":true}"#);
+        let props_plus_open =
+            json(r#"{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":{"type":"string"}}"#);
+        let typeless = json(r#"{"minimum":3}"#);
+        let length_dag = json(r##"{
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/l0"}},
+            "required": ["x"],
+            "additionalProperties": false,
+            "$defs": {
+                "l0": {"anyOf": [{"$ref": "#/$defs/l1"},{"$ref": "#/$defs/l1"},{"$ref": "#/$defs/l1"},{"$ref": "#/$defs/l1"},{"$ref": "#/$defs/l1"}]},
+                "l1": {"anyOf": [{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"},{"$ref": "#/$defs/l2"}]},
+                "l2": {"anyOf": [{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"},{"$ref": "#/$defs/leaf"}]},
+                "leaf": {"type": "string", "minLength": 1, "maxLength": 1000}
+            }
+        }"##);
+
+        for form in [None, Some("hy4"), Some("deepseekv41")] {
+            for (name, params) in [
+                ("open_dict", &open_dict),
+                ("open_bool", &open_bool),
+                ("props_plus_open", &props_plus_open),
+                ("typeless", &typeless),
+                ("length_dag", &length_dag),
+            ] {
+                let api = Value::Dict(crate::dict! {
+                    "input" => "hi",
+                    "tools" => vec![responses_fn_tool("f", params.clone(), None)],
+                });
+                let (body, req) = run_responses_default(&api, form);
+                assert_eq!(strict_flags(&body), ["false"], "{name} {form:?}");
+                assert!(req.constraint.is_none(), "{name} {form:?} must not compile a broken strict grammar");
+            }
+        }
+
+        // NemoChonk uses native JSON schema for tool arguments, so open-dictionary schemas stay strict while typeless roots fall back.
+        let nemo_open = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "tools" => vec![responses_fn_tool("f", open_dict, None)],
+        });
+        let (body, req) = run_responses_default(&nemo_open, Some("nemochonk"));
+        assert_eq!(strict_flags(&body), ["true"]);
+        assert!(req.constraint.is_some());
+
+        let nemo_typeless = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "tools" => vec![responses_fn_tool("f", typeless, None)],
+        });
+        let (body, _) = run_responses_default(&nemo_typeless, Some("nemochonk"));
+        assert_eq!(strict_flags(&body), ["false"]);
+    }
 }

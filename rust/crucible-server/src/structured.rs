@@ -34,7 +34,7 @@ use format_grammar::{grammar_schema, raw_format_regex, raw_length_regex, raw_pat
 use grammar_limits::GrammarBudget;
 use schema_exact::check_exact;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The longest run of JSON whitespace inside a tool call value.
 pub const MAX_WHITESPACE: i64 = 16;
@@ -197,33 +197,54 @@ pub fn const_string(value: &str) -> Value {
 
 // engine/runtime/constraint_helper.h: kMaxSpecBytes applies to compact UTF-8, including tag syntax.
 pub(crate) const MAX_SPEC_BYTES: usize = 1 << 20;
+/// Exact compact JSON wrapper bytes of `{"type":"const_string","value":...}`.
+const CONST_STRING_OVERHEAD_BYTES: usize = 32;
+/// Exact compact JSON wrapper bytes of `{"type":"regex","pattern":...}`.
+const REGEX_OVERHEAD_BYTES: usize = 27;
+/// Exact compact JSON wrapper bytes of `{"type":"or","elements":[]}`.
+const OR_OVERHEAD_BYTES: usize = 27;
 
 fn spec_limit(field: &str) -> ApiError {
     grammar_limits::over("kMaxSpecBytes", MAX_SPEC_BYTES, field, "bytes of compact grammar JSON")
+}
+
+/// Exact compact UTF-8 byte length of `pyjson::write_string(..., s, false)` without allocating.
+fn quoted_utf8_bytes(s: &str) -> usize {
+    let mut len = 2usize;
+    for &b in s.as_bytes() {
+        len += match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..0x20 => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn const_string_bytes(value: &str) -> usize {
+    CONST_STRING_OVERHEAD_BYTES + quoted_utf8_bytes(value)
+}
+
+fn regex_bytes(pattern: &str) -> usize {
+    REGEX_OVERHEAD_BYTES + quoted_utf8_bytes(pattern)
 }
 
 // Measure before serializing the full spec. Use the wire encoder for escapes, numbers and Unicode.
 pub(crate) fn compact_bytes(value: &Value) -> Result<usize, ApiError> {
     let mut pending = vec![value];
     let mut bytes = 0;
-    let mut quoted = String::new();
-    let mut string_bytes = |s: &str| {
-        quoted.clear();
-        pyjson::write_string(&mut quoted, s, false);
-        quoted.len()
-    };
     while let Some(node) = pending.pop() {
         bytes += match node {
             Value::Dict(d) => {
                 pending.extend(d.values());
-                let keys = d.keys().map(|k| string_bytes(k) + 1).sum::<usize>();
+                let keys = d.keys().map(|k| quoted_utf8_bytes(k) + 1).sum::<usize>();
                 2 + keys + d.len().saturating_sub(1)
             }
             Value::List(items) => {
                 pending.extend(items);
                 2 + items.len().saturating_sub(1)
             }
-            Value::Str(text) => string_bytes(text),
+            Value::Str(text) => quoted_utf8_bytes(text),
             scalar => compact(scalar)?.len(),
         };
     }
@@ -243,17 +264,53 @@ fn compact_spec(value: &Value, field: &str) -> Result<String, ApiError> {
 pub(crate) struct TagBudget {
     pub(crate) grammar: GrammarBudget,
     bytes: usize,
+    pending_bytes: usize,
+    raw_work: i64,
     pub(crate) repeat: bool,
 }
 
 impl TagBudget {
     pub(crate) fn new(repeat: bool, grammar: GrammarBudget) -> Self {
-        Self { grammar, bytes: 0, repeat }
+        Self { grammar, bytes: 0, pending_bytes: 0, raw_work: 0, repeat }
+    }
+
+    fn copies(&self) -> usize {
+        if self.repeat { 2 } else { 1 }
+    }
+
+    fn begin_item(&mut self) {
+        self.pending_bytes = 0;
+    }
+
+    fn reserve_bytes(&mut self, bytes: usize, field: &str) -> Result<(), ApiError> {
+        let add = bytes.saturating_mul(self.copies());
+        self.pending_bytes = self.pending_bytes.saturating_add(add);
+        if self.bytes.saturating_add(self.pending_bytes) > MAX_SPEC_BYTES {
+            return Err(spec_limit(field));
+        }
+        Ok(())
+    }
+
+    fn charge_raw_work(&mut self, steps: i64, field: &str) -> Result<(), ApiError> {
+        self.raw_work = self.raw_work.saturating_add(steps);
+        if self.raw_work > MAX_GRAMMAR_SCHEMA_WORK {
+            return Err(grammar_limits::over(
+                "MAX_GRAMMAR_SCHEMA_WORK",
+                MAX_GRAMMAR_SCHEMA_WORK,
+                field,
+                "raw-text schema expansion steps",
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_item(&mut self, item: &Value) -> Result<(), ApiError> {
+        self.pending_bytes = 0;
+        self.charge(item)
     }
 
     fn charge(&mut self, item: &Value) -> Result<(), ApiError> {
-        let copies = if self.repeat { 2 } else { 1 };
-        self.bytes += compact_bytes(item)? * copies;
+        self.bytes = self.bytes.saturating_add(compact_bytes(item)?.saturating_mul(self.copies()));
         if self.bytes > MAX_SPEC_BYTES {
             return Err(spec_limit("tools"));
         }
@@ -594,6 +651,63 @@ pub fn parameter_value(
     parameter_value_with(schema, root, field, budget, end_tag, &mut TagBudget::default())
 }
 
+struct RawTextCtx<'a> {
+    root: &'a Value,
+    field: &'a str,
+    end_tag: &'a str,
+    budget: &'a mut WorkBudget,
+    tags: &'a mut TagBudget,
+    expanded_branches: usize,
+}
+
+fn invalid_string_enum_error(field: &str) -> ApiError {
+    ApiError::param("A string tool parameter enum must hold text without a parameter end tag.", field)
+        .with_code("constraint_keyword")
+}
+
+fn raw_string_choices(
+    choices: &[Value],
+    field: &str,
+    end_tag: &str,
+    tags: &mut TagBudget,
+) -> Result<Option<Value>, ApiError> {
+    if choices.is_empty() {
+        return Err(
+            ApiError::param("A string tool parameter enum must be nonempty.", field)
+                .with_code("constraint_impossible"),
+        );
+    }
+    if choices.len() == 1 {
+        tags.charge_raw_work(1, field)?;
+        return match &choices[0] {
+            Value::Str(text) if !text.contains(end_tag) => {
+                tags.reserve_bytes(const_string_bytes(text), field)?;
+                Ok(Some(const_string(text)))
+            }
+            // The call form cannot hold the value; the other values can still match (not constraint_impossible).
+            _ => Err(invalid_string_enum_error(field)),
+        };
+    }
+    tags.reserve_bytes(OR_OVERHEAD_BYTES, field)?;
+    let mut seen: HashSet<&str> = HashSet::with_capacity(choices.len());
+    let mut elements: Vec<Value> = Vec::new();
+    for item in choices {
+        tags.charge_raw_work(1, field)?;
+        let Value::Str(text) = item else {
+            return Err(invalid_string_enum_error(field));
+        };
+        if !seen.insert(text.as_str()) {
+            continue;
+        }
+        if text.contains(end_tag) {
+            return Err(invalid_string_enum_error(field));
+        }
+        tags.reserve_bytes(const_string_bytes(text) + usize::from(!elements.is_empty()), field)?;
+        elements.push(const_string(text));
+    }
+    Ok(Some(Value::Dict(dict! {"type" => "or", "elements" => elements})))
+}
+
 fn parameter_value_with(
     schema: &Value,
     root: &Value,
@@ -602,6 +716,18 @@ fn parameter_value_with(
     end_tag: &str,
     tags: &mut TagBudget,
 ) -> Result<Option<Value>, ApiError> {
+    tags.begin_item();
+    let mut ctx = RawTextCtx { root, field, end_tag, budget, tags, expanded_branches: 1 };
+    parameter_value_inner(schema, false, 0, &mut ctx)
+}
+
+fn parameter_value_inner(
+    schema: &Value,
+    via_ref: bool,
+    depth: usize,
+    ctx: &mut RawTextCtx<'_>,
+) -> Result<Option<Value>, ApiError> {
+    ctx.budget.visit(depth).map_err(limit_only(ctx.field))?;
     let fresh;
     let schema = if matches!(schema, Value::Bool(true)) || matches!(schema, Value::Dict(d) if d.is_empty()) {
         fresh = Value::Dict(Dict::new());
@@ -609,52 +735,29 @@ fn parameter_value_with(
     } else {
         schema
     };
-    let resolved = resolve(schema, root, 0, budget).map_err(limit_only(field))?;
-    if raw_string(schema, root, budget).map_err(limit_only(field))? {
-        let choices: Option<Vec<Value>> = match resolved {
-            Value::Dict(d) if d.contains_key("const") => Some(vec![d["const"].clone()]),
+    let via_ref = via_ref || schema.get("$ref").is_some();
+    let resolved = resolve(schema, ctx.root, 0, ctx.budget).map_err(limit_only(ctx.field))?;
+    if raw_string(schema, ctx.root, ctx.budget).map_err(limit_only(ctx.field))? {
+        let choices: Option<Cow<'_, [Value]>> = match resolved {
+            Value::Dict(d) if d.contains_key("const") => Some(Cow::Borrowed(std::slice::from_ref(&d["const"]))),
             Value::Dict(d) if d.contains_key("enum") => Some(match &d["enum"] {
-                Value::List(items) => items.clone(),
-                other => crucible_chat::tools::py_items(other).map_err(limit_only(field))?.into_owned(),
+                Value::List(items) => Cow::Borrowed(items.as_slice()),
+                other => crucible_chat::tools::py_items(other).map_err(limit_only(ctx.field))?,
             }),
             _ => None,
         };
         let Some(choices) = choices else {
             let Value::Dict(node) = resolved else { return Ok(None) };
-            return raw_text_format(node, schema, root, field, budget, end_tag, tags);
+            return raw_text_format(node, via_ref, depth, ctx);
         };
-        let mut texts: Vec<&str> = vec![];
-        for item in &choices {
-            match item {
-                Value::Str(text) if !text.contains(end_tag) => texts.push(text),
-                // The call form cannot hold the value; the other values can still match (not constraint_impossible).
-                _ => {
-                    return Err(ApiError::param(
-                        "A string tool parameter enum must hold text without a parameter end tag.",
-                        field,
-                    )
-                    .with_code("constraint_keyword"))
-                }
-            }
-        }
-        if choices.len() > 1 {
-            let mut unique: Vec<&str> = vec![];
-            for text in texts {
-                if !unique.contains(&text) {
-                    unique.push(text);
-                }
-            }
-            let elements: Vec<Value> = unique.into_iter().map(const_string).collect();
-            return Ok(Some(Value::Dict(dict! {"type" => "or", "elements" => elements})));
-        }
-        return Ok(Some(const_string(texts[0])));
+        return raw_string_choices(choices.as_ref(), ctx.field, ctx.end_tag, ctx.tags);
     }
-    let sub = parameter_schema(schema, root);
-    tags.grammar.check(&sub, field)?;
+    let sub = parameter_schema(schema, ctx.root);
+    ctx.tags.grammar.check(&sub, ctx.field)?;
     // Inline arguments consume one schema slot each. For a reference expansion, also
     // count the separate copy in the parallel Qwen star.
-    if tags.repeat && (sub.get("$defs").is_some() || sub.get("definitions").is_some()) {
-        tags.grammar.check(&sub, field)?;
+    if ctx.tags.repeat && (sub.get("$defs").is_some() || sub.get("definitions").is_some()) {
+        ctx.tags.grammar.check(&sub, ctx.field)?;
     }
     Ok(Some(Value::Dict(dict! {
         "type" => "json_schema",
@@ -667,40 +770,56 @@ fn parameter_value_with(
 /// `schema` after its references. check_exact refuses a node with two of a length, a pattern and a builtin format.
 fn raw_text_format(
     node: &Dict,
-    schema: &Value,
-    root: &Value,
-    field: &str,
-    budget: &mut WorkBudget,
-    end_tag: &str,
-    tags: &mut TagBudget,
+    via_ref: bool,
+    depth: usize,
+    ctx: &mut RawTextCtx<'_>,
 ) -> Result<Option<Value>, ApiError> {
     if let Some(Value::List(branches)) = node.get("anyOf") {
+        ctx.expanded_branches = ctx.expanded_branches.saturating_add(branches.len().saturating_sub(1));
+        if ctx.expanded_branches > grammar_limits::MAX_ANYOF_BRANCHES {
+            return Err(grammar_limits::over(
+                "MAX_ANYOF_BRANCHES",
+                grammar_limits::MAX_ANYOF_BRANCHES,
+                ctx.field,
+                "expanded anyOf branches in one parameter",
+            ));
+        }
+        if branches.len() > 1 {
+            ctx.tags.reserve_bytes(OR_OVERHEAD_BYTES + branches.len() - 1, ctx.field)?;
+        }
         // Read every branch, so an error does not depend on the others. A branch for any text is the whole union.
-        let formats: Vec<Option<Value>> = branches
-            .iter()
-            .map(|branch| parameter_value_with(branch, root, field, budget, end_tag, tags))
-            .collect::<Result<_, _>>()?;
+        let mut formats = Vec::with_capacity(branches.len());
+        for branch in branches {
+            ctx.tags.charge_raw_work(1, ctx.field)?;
+            formats.push(parameter_value_inner(branch, via_ref, depth + 1, ctx)?);
+        }
         return Ok(formats.into_iter().collect::<Option<Vec<_>>>().map(one_of));
     }
     // The regex is in the spec once for each use of the node, and twice when the call form repeats an argument.
     let keywords = RAW_TEXT_KEYWORDS.iter().filter_map(|key| node.get(*key).map(|v| (key.to_string(), v.clone())));
     let keywords = Value::Dict(keywords.collect());
-    tags.grammar.check(&keywords, field)?;
-    if tags.repeat && schema.get("$ref").is_some() {
-        tags.grammar.check(&keywords, field)?;
+    ctx.tags.grammar.check(&keywords, ctx.field)?;
+    if ctx.tags.repeat && via_ref {
+        ctx.tags.grammar.check(&keywords, ctx.field)?;
     }
     let text = |key: &str| node.get(key).and_then(Value::as_str);
     let bound = |key: &str| crate::pyval::as_int(node.get(key));
     let regex = if let Some(regex) = text("format").and_then(raw_format_regex) {
         regex.to_string()
     } else if let Some(pattern) = text("pattern") {
-        raw_pattern_regex(pattern).map_err(|why| refuse(&format!("pattern ({why})"), field))?
+        raw_pattern_regex(pattern).map_err(|why| refuse(&format!("pattern ({why})"), ctx.field))?
     } else {
         match (bound("minLength").unwrap_or(0), bound("maxLength")) {
             (0, None) => return Ok(None),
-            (low, high) => raw_length_regex(low, high),
+            (low, high) => {
+                // Length bounds emit a regex branch in the structural tag; charge MAX_PATTERNS per copy.
+                let copies = if ctx.tags.repeat && via_ref { 2 } else { 1 };
+                ctx.tags.grammar.charge_patterns(copies, ctx.field)?;
+                raw_length_regex(low, high)
+            }
         }
     };
+    ctx.tags.reserve_bytes(regex_bytes(&regex), ctx.field)?;
     Ok(Some(Value::Dict(dict! {"type" => "regex", "pattern" => regex})))
 }
 
@@ -787,7 +906,8 @@ pub fn tool_root<'a>(parameters: &'a Value, budget: &mut WorkBudget) -> Result<C
         }
     }
     let declared = types(resolved.as_ref(), parameters, 0, budget).map_err(limit_only("tools"))?;
-    if !declared.is_empty() && !declared.has("object") {
+    let object_only = TypeSet::of("object").expect("object type");
+    if !declared.is_empty() && declared != object_only {
         return Err(not_an_object());
     }
     Ok(resolved)
@@ -823,7 +943,8 @@ pub(crate) fn strict_call_content(
     let resolved = tool_root(root, &mut budget)?;
     let mut objects = vec![];
     if resolved.get("anyOf").is_some() {
-        union_objects(&resolved, root, 0, &mut budget, &mut objects)?;
+        let mut expanded_branches = 1usize;
+        union_objects(&resolved, root, 0, &mut budget, &mut objects, &mut expanded_branches)?;
         one_reading_per_name(&objects, root, &mut budget)?;
     } else {
         objects.push(resolved.as_ref());
@@ -836,7 +957,9 @@ pub(crate) fn strict_call_content(
     for object in objects {
         let elements = strict_object_elements(object, root, &mut budget, tags, &mut element)?;
         branches.push(if elements.is_empty() {
-            const_string("")
+            let empty = const_string("");
+            tags.charge(&empty)?;
+            empty
         } else {
             Value::Dict(dict! {"type" => "sequence", "elements" => elements})
         });
@@ -851,6 +974,7 @@ fn union_objects<'a>(
     depth: usize,
     budget: &mut WorkBudget,
     objects: &mut Vec<&'a Value>,
+    expanded_branches: &mut usize,
 ) -> Result<(), ApiError> {
     let resolved = resolve(schema, root, depth, budget).map_err(limit_only("tools"))?;
     let node = match resolved {
@@ -862,9 +986,21 @@ fn union_objects<'a>(
         return Err(refuse(&format!("{keyword} (branch of the strict tool parameters root)"), "tools"));
     }
     if let Some(Value::List(branches)) = node.get("anyOf") {
-        return branches.iter().try_for_each(|branch| union_objects(branch, root, depth + 1, budget, objects));
+        *expanded_branches = expanded_branches.saturating_add(branches.len().saturating_sub(1));
+        if *expanded_branches > grammar_limits::MAX_ANYOF_BRANCHES {
+            return Err(grammar_limits::over(
+                "MAX_ANYOF_BRANCHES",
+                grammar_limits::MAX_ANYOF_BRANCHES,
+                "tools",
+                "expanded anyOf branches in strict tool root",
+            ));
+        }
+        return branches
+            .iter()
+            .try_for_each(|branch| union_objects(branch, root, depth + 1, budget, objects, expanded_branches));
     }
-    if !types(resolved, root, 0, budget).map_err(limit_only("tools"))?.has("object") {
+    let object_only = TypeSet::of("object").expect("object type");
+    if types(resolved, root, 0, budget).map_err(limit_only("tools"))? != object_only {
         return Err(not_an_object());
     }
     objects.push(resolved);
@@ -900,6 +1036,12 @@ fn strict_object_elements(
     tags: &mut TagBudget,
     element: &mut impl FnMut(&str, &Value, &Value, &mut WorkBudget, &mut TagBudget) -> Result<Value, ApiError>,
 ) -> Result<Vec<Value>, ApiError> {
+    if let Some(extra) = resolved.get("additionalProperties") {
+        let extra = resolve(extra, parameters, 0, budget).map_err(limit_only("tools"))?;
+        if !matches!(extra, Value::Bool(false)) {
+            return Err(refuse("additionalProperties (strict tool parameters root)", "tools"));
+        }
+    }
     let empty = Dict::new();
     let properties = resolved.get("properties").and_then(Value::as_dict).unwrap_or(&empty);
     let required: Vec<String> = match resolved.get("required") {
@@ -934,7 +1076,7 @@ fn strict_object_elements(
             optional.insert(key.clone(), Value::Bool(true));
             Value::Dict(dict! {"type" => "optional", "content" => item})
         };
-        tags.charge(&item)?;
+        tags.commit_item(&item)?;
         elements.push(item);
     }
     if !optional.is_empty() {
@@ -2339,5 +2481,249 @@ mod raw_string_tests {
         {"type": "object", "properties": {"op": {"const": "list"}}, "required": ["op"]}]}"#;
         let constraint = |text: &str| dumps(&spec(&tool_request(&v(text)).unwrap_or_else(|e| panic!("{}", e.message))));
         assert_eq!(constraint(one), constraint(&one.replace("oneOf", "anyOf")));
+    }
+
+    fn string_anyof_dag(levels: &[usize], leaf: Value) -> Value {
+        let mut defs = Dict::new();
+        for (i, &fanout) in levels.iter().enumerate() {
+            let next = if i + 1 < levels.len() { format!("#/$defs/l{}", i + 1) } else { "#/$defs/leaf".to_string() };
+            let branches: Vec<Value> = (0..fanout).map(|_| Value::Dict(dict! {"$ref" => next.clone()})).collect();
+            defs.insert(format!("l{i}"), Value::Dict(dict! {"anyOf" => branches}));
+        }
+        defs.insert("leaf".into(), leaf);
+        Value::Dict(dict! {
+            "type" => "object",
+            "properties" => dict! {"x" => Value::Dict(dict! {"$ref" => "#/$defs/l0"})},
+            "required" => vec![Value::str("x")],
+            "additionalProperties" => false,
+            "$defs" => defs,
+        })
+    }
+
+    #[test]
+    fn raw_text_anyof_dag_charges_tag_budget_before_building_tree() {
+        // First check incremental TagBudget enforcement directly on a modest 4x10 DAG (40 * 64 KiB = 2.5 MiB)
+        // so the test fails fast without gigabyte allocation when unfixed.
+        let modest = string_anyof_dag(&[4, 10], Value::Dict(dict! {"type" => "string", "const" => "a".repeat(64 * 1024)}));
+        let prop = modest.get("properties").unwrap().get("x").unwrap();
+        let mut budget = grammar_work_budget();
+        let mut tags = TagBudget::default();
+        let err = parameter_value_with(prop, &modest, "tools", &mut budget, "</parameter>", &mut tags)
+            .expect_err("raw_text_format must enforce kMaxSpecBytes during recursion");
+        assert_eq!((err.status, err.code.as_deref(), err.param.as_deref()), (400, Some("constraint_limit"), Some("tools")));
+        assert!(err.message.contains("kMaxSpecBytes"), "{}", err.message);
+
+        // Even when paired with a plain string branch that collapses the union to None, the oversized branch must fail.
+        let mut collapsed = modest.clone();
+        if let Value::Dict(root) = &mut collapsed {
+            if let Some(Value::Dict(props)) = root.get_mut("properties") {
+                props.insert(
+                    "x".into(),
+                    v(r##"{"anyOf": [{"$ref": "#/$defs/l0"}, {"type": "string"}]}"##),
+                );
+            }
+        }
+        for form in TAG_FORMS {
+            let err = call(&collapsed, form).expect_err("oversized branch beside plain string must fail");
+            assert_eq!((err.status, err.code.as_deref(), err.param.as_deref()), (400, Some("constraint_limit"), Some("tools")));
+            assert!(err.message.contains("kMaxSpecBytes"), "{form:?}: {}", err.message);
+        }
+
+        // Full 3-level 5x20x20 DAG with a 490 KiB const (would allocate > 1 GiB without incremental byte capping).
+        let huge = string_anyof_dag(&[5, 20, 20], Value::Dict(dict! {"type" => "string", "const" => "a".repeat(490 * 1024)}));
+        for form in TAG_FORMS {
+            let err = call(&huge, form).expect_err("490 KiB 5x20x20 const DAG must hit kMaxSpecBytes");
+            assert_eq!((err.status, err.code.as_deref(), err.param.as_deref()), (400, Some("constraint_limit"), Some("tools")));
+            assert!(err.message.contains("kMaxSpecBytes"), "{form:?}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn raw_text_anyof_dag_bounds_enum_work_and_preserves_order() {
+        // Deduplication must preserve insertion order deterministically.
+        let ordered = wrap(&v(r#"{"type": "string", "enum": ["z", "a", "z", "m", "a"]}"#));
+        let mut budget = grammar_work_budget();
+        let mut tags = TagBudget::default();
+        let prop = ordered.get("properties").unwrap().get("x").unwrap();
+        let built = parameter_value_with(prop, &ordered, "tools", &mut budget, "</parameter>", &mut tags)
+            .unwrap()
+            .unwrap();
+        let values: Vec<&str> = built
+            .get("elements")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|e| e.get("value").unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(values, ["z", "a", "m"]);
+
+        // 1,000-item enum in a 4x10 DAG must fail inside parameter_value_with before building the full tree.
+        let items: Vec<Value> = (0..1000).map(|i| Value::str(format!("v{i:04}"))).collect();
+        let modest = string_anyof_dag(&[4, 10], Value::Dict(dict! {"type" => "string", "enum" => items.clone()}));
+        let prop = modest.get("properties").unwrap().get("x").unwrap();
+        let mut budget = grammar_work_budget();
+        let mut tags = TagBudget::default();
+        let err = parameter_value_with(prop, &modest, "tools", &mut budget, "</parameter>", &mut tags)
+            .expect_err("4x10 1000-item enum DAG must hit constraint_limit inside parameter_value_with");
+        assert_eq!((err.status, err.code.as_deref(), err.param.as_deref()), (400, Some("constraint_limit"), Some("tools")));
+
+        // Full 5x20x20 1,000-item enum DAG (both unique and duplicate strings) must fail fast with constraint_limit.
+        let full_unique = string_anyof_dag(&[5, 20, 20], Value::Dict(dict! {"type" => "string", "enum" => items}));
+        let dup_items = vec![Value::str("a".repeat(200)); 1000];
+        let full_dups = string_anyof_dag(&[5, 20, 20], Value::Dict(dict! {"type" => "string", "enum" => dup_items}));
+        for (name, params) in [("unique", &full_unique), ("duplicates", &full_dups)] {
+            for form in TAG_FORMS {
+                let err = call(params, form).expect_err(name);
+                assert_eq!(
+                    (err.status, err.code.as_deref(), err.param.as_deref()),
+                    (400, Some("constraint_limit"), Some("tools")),
+                    "{name} {form:?}: {}",
+                    err.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_text_anyof_dag_counts_length_regexes_and_expanded_branches() {
+        // Repro: 5x20x20 DAG with {type: "string", minLength: 1, maxLength: 1000} must hit MAX_PATTERNS.
+        let length_dag = string_anyof_dag(&[5, 20, 20], v(r#"{"type": "string", "minLength": 1, "maxLength": 1000}"#));
+        for form in TAG_FORMS {
+            let err = call(&length_dag, form).expect_err("length regex DAG must hit MAX_PATTERNS");
+            assert_eq!(
+                (err.status, err.code.as_deref(), err.param.as_deref()),
+                (400, Some("constraint_limit"), Some("tools")),
+                "{form:?}: {}",
+                err.message
+            );
+            assert!(err.message.contains("MAX_PATTERNS"), "{form:?}: {}", err.message);
+        }
+
+        // 64 inline length-bounded raw string properties still fit MAX_PATTERNS; 65 exceed it.
+        let make_inline_lengths = |n: usize| {
+            let props: Dict = (0..n)
+                .map(|i| (format!("p{i}"), v(r#"{"type": "string", "minLength": 1, "maxLength": 10}"#)))
+                .collect();
+            Value::Dict(dict! {"type" => "object", "properties" => props, "additionalProperties" => false})
+        };
+        for form in TAG_FORMS {
+            assert!(call(&make_inline_lengths(64), form).is_ok(), "{form:?}: 64 inline length props");
+            let err = call(&make_inline_lengths(65), form).expect_err("65 inline length props");
+            assert_eq!((err.status, err.code.as_deref()), (400, Some("constraint_limit")));
+            assert!(err.message.contains("MAX_PATTERNS"), "{form:?}: {}", err.message);
+        }
+
+        // Parallel Qwen duplicates referenced anyOf subtrees; count both copies for inline length leaves behind a $ref.
+        let ref_lengths = Value::Dict(dict! {
+            "type" => "object",
+            "properties" => dict! {"x" => v(r##"{"$ref": "#/$defs/u"}"##)},
+            "required" => vec![Value::str("x")],
+            "additionalProperties" => false,
+            "$defs" => dict! {
+                "u" => Value::Dict(dict! {
+                    "anyOf" => vec![v(r#"{"type": "string", "minLength": 1, "maxLength": 10}"#); 33],
+                }),
+            },
+        });
+        let parallel_req = Value::Dict(dict! {
+            "tools" => strict_tool(&ref_lengths),
+            "tool_choice" => "required",
+            "parallel_tool_calls" => true,
+        });
+        let err = chat_form(&parallel_req, None).expect_err("parallel Qwen 2 * 33 length regexes must hit MAX_PATTERNS");
+        assert_eq!((err.status, err.code.as_deref()), (400, Some("constraint_limit")));
+        assert!(err.message.contains("MAX_PATTERNS"), "{}", err.message);
+        for form in [Some("hy4"), Some("deepseekv41")] {
+            assert!(chat_form(&parallel_req, form).is_ok(), "{form:?}: 33 length regexes fit without duplication");
+        }
+
+        // Tiny const and plain string 5x20x20 DAGs must hit MAX_ANYOF_BRANCHES rather than expanding 2,000 leaves.
+        for leaf in [v(r#"{"type": "string", "const": "a"}"#), v(r#"{"type": "string"}"#)] {
+            let dag = string_anyof_dag(&[5, 20, 20], leaf);
+            for form in TAG_FORMS {
+                let err = call(&dag, form).expect_err("5x20x20 DAG must hit MAX_ANYOF_BRANCHES");
+                assert_eq!((err.status, err.code.as_deref()), (400, Some("constraint_limit")));
+                assert!(err.message.contains("MAX_ANYOF_BRANCHES"), "{form:?}: {}", err.message);
+            }
+        }
+
+        // Root anyOf DAG of empty objects (5x20x20) must also hit MAX_ANYOF_BRANCHES.
+        let mut root_defs = Dict::new();
+        root_defs.insert("leaf".into(), v(r#"{"type": "object", "properties": {}, "additionalProperties": false}"#));
+        root_defs.insert("l2".into(), Value::Dict(dict! {"anyOf" => vec![v(r##"{"$ref": "#/$defs/leaf"}"##); 20]}));
+        root_defs.insert("l1".into(), Value::Dict(dict! {"anyOf" => vec![v(r##"{"$ref": "#/$defs/l2"}"##); 20]}));
+        let root_dag = Value::Dict(dict! {
+            "anyOf" => vec![v(r##"{"$ref": "#/$defs/l1"}"##); 5],
+            "$defs" => root_defs,
+        });
+        for form in TAG_FORMS {
+            let err = call(&root_dag, form).expect_err("root anyOf DAG must hit MAX_ANYOF_BRANCHES");
+            assert_eq!((err.status, err.code.as_deref()), (400, Some("constraint_limit")));
+            assert!(err.message.contains("MAX_ANYOF_BRANCHES"), "{form:?}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn strict_tool_root_rejects_open_additional_properties_and_typeless_constraints() {
+        let refused_cases = [
+            (r#"{"type": "object", "additionalProperties": {"type": "string"}}"#, "constraint_keyword", "additionalProperties"),
+            (r#"{"type": "object", "additionalProperties": true}"#, "constraint_keyword", "additionalProperties"),
+            (r#"{"type": "object", "additionalProperties": {}}"#, "constraint_keyword", "additionalProperties"),
+            (
+                r#"{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}"#,
+                "constraint_keyword",
+                "additionalProperties",
+            ),
+            (
+                r#"{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": {"type": "integer"}}"#,
+                "constraint_keyword",
+                "additionalProperties",
+            ),
+            (
+                r##"{"$ref": "#/$defs/Open", "$defs": {"Open": {"type": "object", "additionalProperties": {"type": "string"}}}}"##,
+                "constraint_keyword",
+                "additionalProperties",
+            ),
+            (
+                r#"{"anyOf": [{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}, {"type": "object", "additionalProperties": {"type": "string"}}]}"#,
+                "constraint_keyword",
+                "additionalProperties",
+            ),
+            (r#"{"minimum": 3}"#, "constraint_keyword", "minimum"),
+            (r#"{"minLength": 3}"#, "constraint_keyword", "minLength"),
+            (r#"{"items": {"type": "integer"}}"#, "constraint_keyword", "items"),
+            (r#"{"additionalProperties": false}"#, "constraint_keyword", "additionalProperties"),
+            (
+                r##"{"$ref": "#/$defs/U", "$defs": {"U": {"type": ["object", "string"], "properties": {"a": {"type": "integer"}}}}}"##,
+                "constraint_impossible",
+                "object",
+            ),
+        ];
+        for (schema_text, code, keyword) in refused_cases {
+            let schema = v(schema_text);
+            for form in TAG_FORMS {
+                let err = call(&schema, form).expect_err(schema_text);
+                assert_eq!(
+                    (err.status, err.code.as_deref(), err.param.as_deref()),
+                    (400, Some(code), Some("tools")),
+                    "{schema_text} {form:?}: {}",
+                    err.message
+                );
+                assert!(err.message.contains(keyword), "{schema_text} {form:?}: {}", err.message);
+            }
+        }
+
+        // Closed roots, $ref-to-false additionalProperties, and nested open-dictionary properties remain allowed.
+        for allowed in [
+            r#"{"type": "object", "additionalProperties": false}"#,
+            r##"{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": {"$ref": "#/$defs/No"}, "$defs": {"No": false}}"##,
+            r#"{"type": "object", "properties": {"meta": {"type": "object", "additionalProperties": {"type": "string"}}}, "required": ["meta"], "additionalProperties": false}"#,
+        ] {
+            let schema = v(allowed);
+            for form in TAG_FORMS {
+                assert!(call(&schema, form).is_ok(), "{allowed} {form:?}");
+            }
+        }
     }
 }
