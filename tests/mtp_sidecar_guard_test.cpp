@@ -132,6 +132,12 @@ int main() {
 
     MtpSidecarFd bad_gone = OpenMtpSidecar(gone, &reason);
     assert(bad_gone.Get() == -1 && !reason.empty());
+
+    const std::string oversize_err = MtpSidecarUnreadableFromReason(ok, "exceeds size limit or failed read");
+    assert(oversize_err.rfind("mtp sidecar error: ", 0) == 0);
+    assert(oversize_err.find("ok.safetensors") != std::string::npos);
+    assert(oversize_err.find("exceeds size limit") != std::string::npos);
+    assert(oversize_err.find(dir) == std::string::npos);
   }
   assert(open_fds() == fds_before);
 

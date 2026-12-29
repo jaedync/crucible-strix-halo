@@ -217,19 +217,18 @@ class Loader {
     std::string side_reason;
     std::optional<uint64_t> hashed_bytes;
     std::optional<std::string> side_id;
-    if (side && *side) {
-      side_fd = OpenMtpSidecar(side, &side_reason);
-      side_id = SidecarIdFd(side_fd.Get(), &hashed_bytes);
-    }
+    if (side && *side) { side_fd = OpenMtpSidecar(side, &side_reason); side_id = SidecarIdFd(side_fd.Get(), &hashed_bytes); }
     std::fprintf(stderr, "%s\n", ActiveConfig(side_id).c_str());
     // The start stops (exit 2) when the sidecar cannot be read or lacks a tensor of the head: exact verify hides a
     // broken drafter from every token gate, and only the speed shows it.
     if (side && *side) {
       if (side_fd.Get() < 0) crucible::SwitchFatal(MtpSidecarUnreadableFromReason(side, side_reason));
+      if (!hashed_bytes)
+        crucible::SwitchFatal(MtpSidecarUnreadableFromReason(side, "exceeds size limit or failed read"));
       std::vector<std::string> names;
       size_t mapped_bytes = 0;
       const size_t replaced = ck_.OverrideFd(side_fd.Get(), side, "mtp.", /*allow_empty=*/true, &names, &mapped_bytes);
-      if (hashed_bytes && mapped_bytes != *hashed_bytes)
+      if (mapped_bytes != *hashed_bytes)
         crucible::SwitchFatal("mtp sidecar error: " + st::BaseName(side) + " changed while loading; start stopped");
       const std::string label = MtpSidecarLabelFromBytes(side, uint64_t(mapped_bytes));
       const auto has = [&](const std::string& name) { return ck_.Has(name); };
@@ -333,6 +332,7 @@ class Loader {
     const std::string P = "model.visual.";
     if (!ck_.Has(P + "patch_embed.proj.weight")) Die("this checkpoint has no vision tower");
     ValidateVision(P);
+    const QueueGuard qguard{*this};
     Arena arena(size_t(32) << 20);
     const ArenaScope scope(active_, &arena);
     v.patch_w = Concat16({P + "patch_embed.proj.weight"});
@@ -372,6 +372,7 @@ class Loader {
     // EXL3 static-arena streaming lookahead applies to EXL3 packs only.
     if (native_fp8_bf16_) streaming = false;
     streaming_ = streaming;
+    const QueueGuard qguard{*this};
     const std::string P = "model.language_model.";
     auto t0 = std::chrono::steady_clock::now();
     const size_t planned = streaming ? ExpectedStaticBytes(ck_, kLayers, hc8_, mtp_hc8_) : 0;
@@ -1194,17 +1195,17 @@ class Loader {
     ArenaScope(const ArenaScope&) = delete;
     ArenaScope& operator=(const ArenaScope&) = delete;
   };
+  struct QueueGuard {
+    Loader& self;
+    ~QueueGuard() { self.tasks_.clear(); self.huff_jobs_.clear(); self.hc8_site_ = self.hc8_; }
+  };
   struct WorkerResources {
     Loader* self;
     uint8_t* stage = nullptr;
     size_t capacity = 0;
     hipStream_t st = nullptr;
     void Init(size_t bytes) {
-      uint8_t* p = nullptr;
-      HIP_OK(hipHostMalloc(&p, bytes));
-      stage = p;
-      capacity = bytes;
-      self->StageAdded(bytes);
+      EnsureStage(bytes);
       hipStream_t created = nullptr;
       HIP_OK(hipStreamCreateWithFlags(&created, hipStreamNonBlocking));
       st = created;
@@ -1212,14 +1213,10 @@ class Loader {
     void EnsureStage(size_t bytes) {
       if (bytes <= capacity) return;
       const size_t old_cap = std::exchange(capacity, 0);
-      if (uint8_t* old = std::exchange(stage, nullptr)) {
-        self->stage_live_.fetch_sub(old_cap);
-        HIP_OK(hipHostFree(old));
-      }
+      if (uint8_t* old = std::exchange(stage, nullptr)) { self->stage_live_.fetch_sub(old_cap); HIP_OK(hipHostFree(old)); }
       uint8_t* p = nullptr;
       HIP_OK(hipHostMalloc(&p, bytes));
-      stage = p;
-      capacity = bytes;
+      stage = p; capacity = bytes;
       self->StageAdded(bytes);
     }
     ~WorkerResources() {

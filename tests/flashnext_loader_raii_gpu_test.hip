@@ -31,6 +31,14 @@
 #include "../engine/model/flashnext/model.h"
 #include "../engine/model/flashnext/vision.h"
 
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define CRUCIBLE_SANITIZER_BUILD 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define CRUCIBLE_SANITIZER_BUILD 1
+#endif
+#endif
+
 namespace {
 
 std::mutex g_hip_mu;
@@ -86,10 +94,23 @@ size_t LiveStreams() {
   return g_streams.size();
 }
 
+void AssertLiveDevSpan(const void* ptr, size_t bytes, const char* op) {
+  if (bytes == 0) return;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  std::lock_guard<std::mutex> lk(g_hip_mu);
+  for (const auto& [base_ptr, cap] : g_dev_allocs) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(base_ptr);
+    if (addr >= base && addr - base <= cap && bytes <= cap - (addr - base)) return;
+  }
+  std::fprintf(stderr, "%s: device span %p (+%zu) is not inside any live hipMalloc allocation\n", op, ptr, bytes);
+  std::abort();
+}
+
 }  // namespace
 
 extern "C" {
 
+#ifndef CRUCIBLE_SANITIZER_BUILD
 int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) noexcept {
   using CreateFn = int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
   static const CreateFn next = reinterpret_cast<CreateFn>(dlsym(RTLD_NEXT, "pthread_create"));
@@ -100,6 +121,7 @@ int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)
   }
   return next(thread, attr, start, arg);
 }
+#endif
 
 hipError_t hipMalloc(void** ptr, size_t size) {
   if (!ptr) return hipErrorInvalidValue;
@@ -228,25 +250,31 @@ hipError_t hipStreamDestroy(hipStream_t stream) {
 }
 
 hipError_t hipMemcpy(void* dst, const void* src, size_t sizeBytes, hipMemcpyKind kind) {
+  if (kind == hipMemcpyHostToDevice || kind == hipMemcpyDeviceToDevice)
+    AssertLiveDevSpan(dst, sizeBytes, "hipMemcpy(dst)");
+  if (kind == hipMemcpyDeviceToHost || kind == hipMemcpyDeviceToDevice)
+    AssertLiveDevSpan(src, sizeBytes, "hipMemcpy(src)");
   if (ShouldFail(g_fail_memcpy_after)) return hipErrorOutOfMemory;
   if (UseRealHip()) {
     using Fn = hipError_t (*)(void*, const void*, size_t, hipMemcpyKind);
     static const Fn next = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "hipMemcpy"));
     return next(dst, src, sizeBytes, kind);
   }
-  (void)kind;
   if (sizeBytes) std::memcpy(dst, src, sizeBytes);
   return hipSuccess;
 }
 
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t sizeBytes, hipMemcpyKind kind, hipStream_t stream) {
+  if (kind == hipMemcpyHostToDevice || kind == hipMemcpyDeviceToDevice)
+    AssertLiveDevSpan(dst, sizeBytes, "hipMemcpyAsync(dst)");
+  if (kind == hipMemcpyDeviceToHost || kind == hipMemcpyDeviceToDevice)
+    AssertLiveDevSpan(src, sizeBytes, "hipMemcpyAsync(src)");
   if (ShouldFail(g_fail_memcpy_after)) return hipErrorOutOfMemory;
   if (UseRealHip()) {
     using Fn = hipError_t (*)(void*, const void*, size_t, hipMemcpyKind, hipStream_t);
     static const Fn next = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "hipMemcpyAsync"));
     return next(dst, src, sizeBytes, kind, stream);
   }
-  (void)kind;
   (void)stream;
   if (sizeBytes) std::memcpy(dst, src, sizeBytes);
   return hipSuccess;
@@ -291,7 +319,11 @@ bool EndsCleanly(const std::function<void()>& fn, unsigned timeout_sec = 60) {
   const pid_t pid = fork();
   CHECK(pid >= 0);
   if (pid == 0) {
+#ifdef CRUCIBLE_SANITIZER_BUILD
+    alarm(timeout_sec * 4);
+#else
     alarm(timeout_sec);
+#endif
     fn();
     _exit(0);
   }
@@ -310,8 +342,9 @@ bool EndsCleanly(const std::function<void()>& fn, unsigned timeout_sec = 60) {
 struct SyntheticPack {
   fs::path root;
   SyntheticPack() {
-    char tmpl[] = "/tmp/crucible-raii-pack-XXXXXX";
-    CHECK(mkdtemp(tmpl) != nullptr);
+    const char* tmp_env = std::getenv("TMPDIR");
+    std::string tmpl = std::string(tmp_env && *tmp_env ? tmp_env : "/tmp") + "/crucible-raii-pack-XXXXXX";
+    CHECK(mkdtemp(tmpl.data()) != nullptr);
     root = tmpl;
 
     std::ostringstream hdr;
@@ -562,31 +595,33 @@ void TestArenaOverflowAndOomRaii() {
 
 // 2. Loader::Upload(Moe&) frees dev allocation on hipMemcpy failure without leaking.
 void TestUploadMoeOomCleanup() {
-  ResetFaults();
-  const FatalScope scope(FatalMode::kThrow);
-  for (const bool fp8 : {false, true}) {
-    Moe mo;
-    mo.is_fp8 = fp8;
-    if (fp8) mo.fp8_experts.resize(kExperts);
-    else mo.experts.resize(kExperts);
-    g_fail_memcpy_after.store(0, std::memory_order_relaxed);
-    bool threw = false;
-    try {
-      (void)Loader::Upload(mo);
-    } catch (const FatalError& e) {
-      threw = (e.Kind() == FatalKind::kDevice);
-    }
+  CHECK(EndsCleanly([] {
     ResetFaults();
-    CHECK(threw);
-    CHECK(LiveDevAllocs() == 0);
-    CHECK(fp8 ? mo.d_fp8_experts == nullptr : mo.d_experts == nullptr);
-    CHECK(g_double_frees.load() == 0);
-  }
+    const FatalScope scope(FatalMode::kThrow);
+    for (const bool fp8 : {false, true}) {
+      Moe mo;
+      mo.is_fp8 = fp8;
+      if (fp8) mo.fp8_experts.resize(kExperts);
+      else mo.experts.resize(kExperts);
+      g_fail_memcpy_after.store(0, std::memory_order_relaxed);
+      bool threw = false;
+      try {
+        (void)Loader::Upload(mo);
+      } catch (const FatalError& e) {
+        threw = (e.Kind() == FatalKind::kDevice);
+      }
+      ResetFaults();
+      CHECK(threw);
+      CHECK(LiveDevAllocs() == 0);
+      CHECK(fp8 ? mo.d_fp8_experts == nullptr : mo.d_experts == nullptr);
+      CHECK(g_double_frees.load() == 0);
+    }
+  }));
 }
 
-// 3. Loader::LoadVision RAII + ArenaScope + Run JoinGuard / WorkerResources cleanup under fault injection.
+// 3. Loader::LoadVision RAII + ArenaScope + QueueGuard + Run JoinGuard / WorkerResources cleanup under fault injection.
 void TestLoaderVisionAndRunRaii(const SyntheticPack& pack) {
-  // 3a: LoadVision mid-load hipMalloc OOM frees chunks and restores active_ via ArenaScope.
+  // 3a: LoadVision mid-load hipMalloc OOM clears stale tasks_, frees chunks, and restores active_ via ArenaScope.
   CHECK(EndsCleanly([&] {
     ResetFaults();
     const FatalScope scope(FatalMode::kThrow);
@@ -605,17 +640,80 @@ void TestLoaderVisionAndRunRaii(const SyntheticPack& pack) {
     }
     CHECK(LiveDevAllocs() == 0 && LiveHostAllocs() == 0 && LiveStreams() == 0);
 
-    // Retry on the same Loader verifies active_ was restored to &arena_ and does not dangle.
+    // Hold an intervening 64 MiB allocation live across retry so freed chunks cannot silently match.
+    void* pad = nullptr;
+    HIP_OK(hipMalloc(&pad, size_t(64) << 20));
     {
       VisionW ok;
       loader.LoadVision(ok);
       CHECK(ok.bytes > 0);
-      CHECK(LiveDevAllocs() > 0);
+      CHECK(LiveDevAllocs() > 1);
       CHECK(LiveHostAllocs() == 0 && LiveStreams() == 0);
     }
+    HIP_OK(hipFree(pad));
     CHECK(LiveDevAllocs() == 0 && g_double_frees.load() == 0);
   }));
 
+  // 3a2: Failed LoadVision followed by mid-Load OOM and subsequent Load/LoadVision retries leave zero stale tasks/jobs.
+  CHECK(EndsCleanly([&] {
+    ResetFaults();
+    const FatalScope scope(FatalMode::kThrow);
+    {
+      Loader loader(pack.root.string(), /*vision=*/true);
+      {
+        VisionW bad;
+        g_fail_dev_malloc_after.store(2, std::memory_order_relaxed);
+        bool threw = false;
+        try {
+          loader.LoadVision(bad);
+        } catch (const FatalError& e) {
+          threw = (e.Kind() == FatalKind::kDevice);
+        }
+        ResetFaults();
+        CHECK(threw);
+      }
+      CHECK(LiveDevAllocs() == 0);
+
+      void* pad = nullptr;
+      HIP_OK(hipMalloc(&pad, size_t(64) << 20));
+      // Fail Loader::Load mid-queueing (after embed_tokens + first layer queue tasks_ and huff_jobs_).
+      {
+        Model m_bad;
+        g_fail_dev_malloc_after.store(2, std::memory_order_relaxed);
+        bool threw = false;
+        try {
+          loader.Load(m_bad, /*streaming=*/false);
+        } catch (const FatalError& e) {
+          threw = (e.Kind() == FatalKind::kDevice);
+        }
+        ResetFaults();
+        CHECK(threw);
+      }
+      // Retry Loader::Load (OOM on 2nd alloc) and then LoadVision(ok) (executes Run()) with pad still live:
+      // any stale task from bad LoadVision or bad Load would hit AssertLiveDevSpan / ASan UAF.
+      {
+        Model m_retry;
+        g_fail_dev_malloc_after.store(1, std::memory_order_relaxed);
+        bool threw = false;
+        try {
+          loader.Load(m_retry, /*streaming=*/false);
+        } catch (const FatalError& e) {
+          threw = (e.Kind() == FatalKind::kDevice);
+        }
+        ResetFaults();
+        CHECK(threw);
+      }
+      {
+        VisionW ok;
+        loader.LoadVision(ok);
+        CHECK(ok.bytes > 0);
+      }
+      HIP_OK(hipFree(pad));
+    }
+    CHECK(LiveDevAllocs() == 0 && LiveHostAllocs() == 0 && LiveStreams() == 0 && g_double_frees.load() == 0);
+  }, 120));
+
+#ifndef CRUCIBLE_SANITIZER_BUILD
   // 3b: Loader::Run with pthread_create EAGAIN on worker 3 joins workers 0..2 via JoinGuard (zero std::terminate).
   CHECK(EndsCleanly([&] {
     ResetFaults();
@@ -633,6 +731,7 @@ void TestLoaderVisionAndRunRaii(const SyntheticPack& pack) {
     CHECK(threw_sys);
     CHECK(LiveDevAllocs() == 0 && LiveHostAllocs() == 0 && LiveStreams() == 0 && g_double_frees.load() == 0);
   }));
+#endif
 
   // 3c: Loader::Run with hipStreamCreateWithFlags failure frees all pinned buffers and streams.
   CHECK(EndsCleanly([&] {
@@ -775,6 +874,7 @@ void TestLoaderSidecarSingleOpenRace(const SyntheticPack& pack) {
         fs::remove(side_tmp, ec);
         fs::create_hard_link((i % 2 == 0) ? side_a : side_b, side_tmp, ec);
         if (!ec) fs::rename(side_tmp, side_live, ec);
+        std::this_thread::yield();
       }
     });
 
@@ -783,7 +883,12 @@ void TestLoaderSidecarSingleOpenRace(const SyntheticPack& pack) {
     const int saved_err = dup(STDERR_FILENO);
     CHECK(saved_err >= 0);
 
-    for (int round = 0; round < 12; ++round) {
+#ifdef CRUCIBLE_SANITIZER_BUILD
+    constexpr int kRounds = 4;
+#else
+    constexpr int kRounds = 12;
+#endif
+    for (int round = 0; round < kRounds; ++round) {
       const int log_fd = open(log_file.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
       CHECK(log_fd >= 0);
       CHECK(dup2(log_fd, STDERR_FILENO) >= 0);
@@ -812,15 +917,61 @@ void TestLoaderSidecarSingleOpenRace(const SyntheticPack& pack) {
   }, 180));
 }
 
+// 6. Loader rejects an oversized regular sidecar where OpenMtpSidecar succeeds but SidecarIdFd returns unreadable.
+void TestLoaderRejectsUnreadableSidecarId(const SyntheticPack& pack) {
+  CHECK(EndsCleanly([&] {
+    ResetFaults();
+    const fs::path big_side = pack.root / "oversized_sidecar.safetensors";
+    const uint64_t tbytes = uint64_t(kHidden) * 2;
+    const std::string hdr = "{\"mtp.pre_fc_norm_embedding.weight\":{\"dtype\":\"BF16\",\"shape\":[" +
+                            std::to_string(kHidden) + "],\"data_offsets\":[0," + std::to_string(tbytes) + "]}}";
+    const uint64_t hlen = hdr.size();
+    const int fd = open(big_side.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK(fd >= 0);
+    CHECK(write(fd, &hlen, 8) == 8);
+    CHECK(write(fd, hdr.data(), hdr.size()) == ssize_t(hdr.size()));
+    CHECK(ftruncate(fd, off_t((uint64_t(4) << 30) + 4096)) == 0);
+    close(fd);
+
+    std::string reason;
+    const MtpSidecarFd opened = OpenMtpSidecar(big_side.string(), &reason);
+    CHECK(opened.Get() >= 0 && opened.Bytes() > kMaxSidecarIdBytes);
+    std::optional<uint64_t> hashed_bytes;
+    CHECK(SidecarIdFd(opened.Get(), &hashed_bytes) == "unreadable" && !hashed_bytes.has_value());
+
+    setenv("CRUCIBLE_MTP_SIDECAR", big_side.c_str(), 1);
+    const FatalScope scope(FatalMode::kThrow);
+    bool threw_switch = false;
+    std::string msg;
+    try {
+      Loader loader(pack.root.string(), /*vision=*/false);
+    } catch (const FatalError& e) {
+      threw_switch = (e.Kind() == FatalKind::kSwitch && e.ExitCode() == 2);
+      msg = e.what();
+    }
+    unsetenv("CRUCIBLE_MTP_SIDECAR");
+    CHECK(threw_switch);
+    CHECK(msg.find("oversized_sidecar.safetensors") != std::string::npos);
+    CHECK(msg.find("is not a readable file") != std::string::npos);
+    CHECK(msg.find(pack.root.filename().string()) == std::string::npos);
+  }));
+}
+
 }  // namespace
 
 int main() {
+  // Strix Halo memory policy defaults (never overwrite caller values); set before any child initializes HIP.
+  CHECK(setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0) == 0);
+  CHECK(setenv("HSA_USE_SVM", "0", 0) == 0);
+  CHECK(setenv("GPU_PINNED_MIN_XFER_SIZE", "65536", 0) == 0);
+
   TestArenaOverflowAndOomRaii();
   TestUploadMoeOomCleanup();
   const SyntheticPack pack;
   TestLoaderVisionAndRunRaii(pack);
   TestVisionEncoderDestructorAndReserveOom(pack);
   TestLoaderSidecarSingleOpenRace(pack);
+  TestLoaderRejectsUnreadableSidecarId(pack);
   std::puts("PASS: flashnext_loader_raii_gpu_test");
   return 0;
 }

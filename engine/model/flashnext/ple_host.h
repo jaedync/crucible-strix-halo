@@ -250,13 +250,14 @@ class PleHostTable {
       const size_t pages = fsize / kPage + (fsize % kPage != 0);
       if (pages > std::numeric_limits<size_t>::max() - 63 - total_pages)
         throw std::invalid_argument("PLE host table has too many pages");
+      std::string key = path;  // copy before mmap so a string allocation throw cannot leak the mapping
       // Read-only private pages are the page-cache pages; nothing is copied.
       void* p = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, file.Get(), 0);
       if (p == MAP_FAILED) {
         const int err = errno;
         throw std::runtime_error("cannot map PLE table " + name + ": " + std::strerror(err));
       }
-      files_.emplace_back(path, static_cast<const uint8_t*>(p), fsize, total_pages);
+      files_.emplace_back(std::move(key), static_cast<const uint8_t*>(p), fsize, total_pages);
       // Fault readahead (read_ahead_kb is 4096 on the test host) would read megabytes per row.
       madvise(p, fsize, MADV_RANDOM);
       total_pages += pages;
