@@ -22,7 +22,7 @@ struct ServeSettings {
   bool vision = false;       // load the vision tower and accept request images
   bool draft_q_set = false;  // true when --draft-q was explicitly passed on the CLI
   std::string dflash;        // optional Qwen4 DFlash2 drafter directory
-  std::string lora;          // optional startup lm_head-only PEFT LoRA directory
+  std::string lora;          // optional startup PEFT LoRA adapter directory
 };
 
 inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) {

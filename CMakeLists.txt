@@ -1547,6 +1547,12 @@ target_include_directories(peft_lora_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(peft_lora_test PRIVATE Threads::Threads)
 add_test(NAME peft_lora_test COMMAND peft_lora_test)
 
+add_executable(peft_lora_engine_integration_test tests/peft_lora_engine_integration_test.cpp)
+target_compile_options(peft_lora_engine_integration_test PRIVATE -O2 -UNDEBUG)
+target_include_directories(peft_lora_engine_integration_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(peft_lora_engine_integration_test PRIVATE Threads::Threads)
+add_test(NAME peft_lora_engine_integration_test COMMAND peft_lora_engine_integration_test)
+
 add_hip_tu(peft_lora_gpu_test_obj tests/peft_lora_gpu_test.hip PEFT_LORA_GPU_TEST_OBJ)
 set(PEFT_LORA_GPU_TEST_BIN "${CMAKE_BINARY_DIR}/bin/peft_lora_gpu_test")
 add_custom_command(

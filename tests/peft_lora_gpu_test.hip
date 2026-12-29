@@ -777,6 +777,8 @@ void RunDevValidationAndFailClosedTests() {
   expect_throw([&] { LaunchPeftLoraProjBAdd(ok_dev, &buf, &buf, 256, 4, PeftLoraEpilogue::kHcResidualF32, nullptr); });
   expect_throw(
       [&] { LaunchPeftLoraProjBAdd(ok_dev, &buf, &buf, 64, 4, PeftLoraEpilogue::kWeightedAddF32, nullptr, nullptr); });
+  expect_throw(
+      [&] { LaunchPeftLoraProjBAdd(ok_dev, &buf, &buf, 64, 4, PeftLoraEpilogue::kAddF32, nullptr, &buf, 1, 0); });
   expect_throw([&] { LaunchPeftLoraProjBAdd(ok_dev, &buf, &buf, 64, 4, PeftLoraEpilogue::kHcResidualF32, &buf); });
   std::printf("PASS %-34s dev validation and fail-closed launchers\n", "dev_validation_fail_closed");
 }
@@ -885,6 +887,24 @@ void RunRaiiOomAndCleanupTests() {
     gpu.Load(zero_host, 0, nullptr, nullptr, MakeMockOps());
     assert(!gpu.HasGpuAllocations() && st.alloc_calls == 0 && gpu.RegisteredModules() == 4 &&
            gpu.ActiveModules() == 0 && gpu.Sha256() == zero_host.sha256);
+  }
+
+  // 5. Fail-closed on mismatched rotated_trunk_a length (must reject before allocating).
+  {
+    MockAllocState st;
+    g_mock = &st;
+    PeftLoraGpuStorage gpu;
+    std::vector<std::vector<float>> short_rot(1);
+    bool threw = false;
+    {
+      FatalScope scope(FatalMode::kThrow);
+      try {
+        gpu.Load(host, 32, &short_rot, nullptr, MakeMockOps());
+      } catch (const FatalError& e) {
+        threw = (e.Kind() == FatalKind::kDevice);
+      }
+    }
+    assert(threw && st.alloc_calls == 0 && st.live.empty() && !gpu.HasGpuAllocations());
   }
 
   g_mock = nullptr;

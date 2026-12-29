@@ -75,10 +75,10 @@ inline int BatchCommand(int argc, char** argv) {
     return 2;
   }
   if (const int result = PrepareBatchDump(options)) return result;
-  std::optional<crucible::LmHeadLoraHost> lora_host;
+  std::optional<crucible::PeftLoraHost> lora_host;
   if (!options.lora.empty()) {
     try {
-      lora_host = crucible::LoadLmHeadLora(options.lora, kHidden, kVocab);
+      lora_host = crucible::LoadPeftLora(options.lora);
     } catch (const std::exception& error) {
       std::fprintf(stderr, "batch error: --lora: %s\n", error.what());
       return 2;
@@ -88,7 +88,7 @@ inline int BatchCommand(int argc, char** argv) {
   std::vector<ConfidenceTracker> traces(scores ? options.streams : 0);
   for (auto& trace : traces) trace.Reset(true);
   Engine eng(argv[2], options.ctx, options.prefill_rows, 0, false, false, scores.get());
-  if (lora_host) eng.LoadLmHeadLora(*lora_host);
+  if (lora_host) eng.LoadPeftLora(*lora_host);
   eng.ConfigureStreams(options.streams);
   eng.WarmPlans();
   std::vector<int> streams(options.streams), tokens(options.streams);

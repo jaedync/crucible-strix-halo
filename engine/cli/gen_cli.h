@@ -755,10 +755,10 @@ inline int GenJobsCommand(int argc, char** argv) {
   if (const int rc = CheckGenCheckpointOptions(argv[2], load)) return rc;
   if (load.moe_top_k_set) setenv("CRUCIBLE_MOE_TOP_K", std::to_string(load.moe_top_k).c_str(), 1);
   if (load.moe_alpha_norm_set) setenv("CRUCIBLE_MOE_ALPHA_NORM", load.moe_alpha_norm ? "1" : "0", 1);
-  std::optional<crucible::LmHeadLoraHost> lora_host;
+  std::optional<crucible::PeftLoraHost> lora_host;
   if (!load.lora.empty()) {
     try {
-      lora_host = crucible::LoadLmHeadLora(load.lora, kHidden, kVocab);
+      lora_host = crucible::LoadPeftLora(load.lora);
     } catch (const std::exception& error) {
       std::fprintf(stderr, "gen jobs error: --lora: %s\n", error.what());
       return 2;
@@ -767,7 +767,7 @@ inline int GenJobsCommand(int argc, char** argv) {
   std::fprintf(stderr, "gen jobs: %zu jobs after one load (--ctx %d --prefill %s)\n", jobs.size(), load.ctx,
                PrefillText(load.prefill_rows).c_str());
   Engine eng(argv[2], load.ctx, load.prefill_rows);
-  if (lora_host) eng.LoadLmHeadLora(*lora_host);
+  if (lora_host) eng.LoadPeftLora(*lora_host);
   try {
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
     if (!load.dflash.empty()) eng.LoadDFlash2(load.dflash);
@@ -869,17 +869,17 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
   if (const int rc = CheckGenCheckpointOptions(argv[2], o)) return rc;
   if (o.moe_top_k_set) setenv("CRUCIBLE_MOE_TOP_K", std::to_string(o.moe_top_k).c_str(), 1);
   if (o.moe_alpha_norm_set) setenv("CRUCIBLE_MOE_ALPHA_NORM", o.moe_alpha_norm ? "1" : "0", 1);
-  std::optional<crucible::LmHeadLoraHost> lora_host;
+  std::optional<crucible::PeftLoraHost> lora_host;
   if (!o.lora.empty()) {
     try {
-      lora_host = crucible::LoadLmHeadLora(o.lora, kHidden, kVocab);
+      lora_host = crucible::LoadPeftLora(o.lora);
     } catch (const std::exception& error) {
       std::fprintf(stderr, "gen error: --lora: %s\n", error.what());
       return 2;
     }
   }
   Engine eng(argv[2], o.ctx, o.prefill_rows);
-  if (lora_host) eng.LoadLmHeadLora(*lora_host);
+  if (lora_host) eng.LoadPeftLora(*lora_host);
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   if (!o.dflash.empty()) eng.LoadDFlash2(o.dflash);
 #endif

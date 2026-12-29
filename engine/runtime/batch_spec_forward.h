@@ -308,7 +308,7 @@
 #else
       if (!gdn_sc_override && grid.y >= 4u) gdn_sc = 6;
 #endif
-      if (!NumericsExact() && !loop_ab_delta_active_) {
+      if (!NumericsExact() && !gdn_ab_delta_) {
         int max_r = 0, max_kr = 0;
         for (const auto& span : verify_spans_) {
           max_r = std::max(max_r, span.rows);
@@ -325,7 +325,7 @@
         }
       }
       if (wide_pend) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,gdn_sc,0,gdn_state_bf16_);
-      else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,gdn_sc,0,gdn_state_bf16_);
+      else if (!gdn_ab_delta_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,gdn_sc,0,gdn_state_bf16_);
       else if (gdn_state_bf16_) {
         if (G.state_cache==6) GdnKernel<4,true,PackedStateArgs<GdnArgs,kMaxStreams>,uint16_t><<<grid,256>>>(args);
         else if (G.state_cache==4) GdnKernel<4,false,PackedStateArgs<GdnArgs,kMaxStreams>,uint16_t><<<grid,256>>>(args);
@@ -768,9 +768,7 @@
     lookahead_.StopAndUnpublish();
     const bool has_draft_groups =
         std::any_of(draft_groups_.begin(), draft_groups_.end(), [](const auto& g) { return g != nullptr; });
-    const bool has_lm_head_lora =
-        lm_head_lora_.a != nullptr || lm_head_lora_.b_bf16_t != nullptr ||
-        lm_head_lora_.b_f32_t != nullptr || lm_head_lora_.mid != nullptr;
+    const bool has_peft_lora = HasPeftGpuResources();
     const bool has_gpu_resources =
         !m_.buffers.empty() || !owned_allocs_.empty() || !plans_.empty() || !prefill_plans_.empty() ||
         !mtp_prefill_plans_.empty() || !pgdn_items_.empty() || !sequences_.empty() || !loop_banks_.empty() ||
@@ -778,7 +776,7 @@
         draft_dense_blocks_ != nullptr || draft_group_.d_jobs != nullptr || has_draft_groups ||
         gdn_side_ != nullptr || qsa_raw_side_ != nullptr || dump_pack_ != nullptr || hcw_.part != nullptr ||
         gdn_split_.y != nullptr || lead_ready_ != nullptr || choice_lead_ != nullptr || !marks_.empty() ||
-        has_lm_head_lora || overlap_ != nullptr || draft_q_ != nullptr || block_head_ != nullptr ||
+        has_peft_lora || overlap_ != nullptr || draft_q_ != nullptr || block_head_ != nullptr ||
         vision_ != nullptr || paged_kv_ctrl_ != nullptr || paged_kv_slab_ != nullptr || head_screen_ != nullptr ||
         lookahead_.State() != nullptr
 #ifdef QWEN4_MODEL_TARGET
@@ -805,7 +803,8 @@
     }
     buffers_.clear();
     expert_items_.clear();
-    lm_head_lora_.Free();
+    peft_lora_.Free();
+    FreePeftScratch();
     sequence_ = nullptr;
     sequences_.clear();
     loop_banks_.clear();

@@ -59,7 +59,7 @@ struct BatchedServeSettings {
   // serve --draft-blocks FILE: the block IDs of the served draft head; empty keeps the embedded 64K head.
   // The head changes only drafts, never an output.
   std::string draft_blocks;
-  // serve --lora DIR: optional startup lm_head-only PEFT LoRA adapter directory.
+  // serve --lora DIR: optional startup PEFT LoRA adapter directory.
   std::string lora;
   std::string dflash;
   // Memory stage 2 (batch_admission.h FitServeLayout): a layout that does not fit the free memory at start becomes the

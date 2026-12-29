@@ -274,6 +274,9 @@ class PeftLoraGpuStorage {
             PeftLoraHipAllocOps ops = PeftLoraHipAllocOps::Default()) {
     Free();
     if (!host.Valid()) return;
+    if (rotated_trunk_a != nullptr && rotated_trunk_a->size() != host.trunk.size()) {
+      Fatal(FatalKind::kDevice, 1, "peft lora: rotated_trunk_a size mismatch with host.trunk");
+    }
     if (host.active_modules > 0 && max_mid_rows <= 0) {
       Fatal(FatalKind::kDevice, 1, "peft lora: max_mid_rows must be positive when adapter has active modules");
     }
@@ -919,6 +922,9 @@ void LaunchPeftLoraProjBAdd(const PeftLoraDev& lora, const float* mid, void* out
   }
   if (epilogue == PeftLoraEpilogue::kWeightedAddF32 && w_gate == nullptr) {
     Fatal(FatalKind::kDevice, 1, "peft lora: weighted epilogue requires non-null w_gate");
+  }
+  if (epilogue == PeftLoraEpilogue::kAddF32 && w_gate != nullptr) {
+    Fatal(FatalKind::kDevice, 1, "peft lora: kAddF32 epilogue rejects non-null w_gate");
   }
   if (w_gate != nullptr && (w_stride < 1 || w_offset < 0 || w_offset >= w_stride)) {
     Fatal(FatalKind::kDevice, 1, "peft lora: invalid w_stride or w_offset");

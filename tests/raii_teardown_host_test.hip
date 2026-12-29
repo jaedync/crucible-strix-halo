@@ -399,7 +399,7 @@ static double Now() { return 1.0; }
 #include "../engine/exl3/head_screen.h"
 #include "../engine/layers/hc_wmma2.h"
 #include "../engine/layers/gdn_verify_split.h"
-#include "../engine/layers/lm_head_lora_device.h"
+#include "../engine/layers/peft_lora_device.h"
 #include "../engine/layers/head_argmax.h"
 #include "../engine/layers/moe_shared_first.h"
 #include "../engine/runtime/deepconf_readout.h"
@@ -1249,18 +1249,23 @@ struct EngineCleanupHarness {
   struct MockPagedCut {
     uint8_t* ptr = nullptr;
   };
-  struct MockLmHeadLora {
-    float* a = nullptr;
-    uint16_t* b_bf16_t = nullptr;
-    float* b_f32_t = nullptr;
-    float* mid = nullptr;
-    void Free() noexcept {
-      if (float* p = std::exchange(a, nullptr)) HIP_OK_CLEANUP(hipFree(p));
-      if (uint16_t* p = std::exchange(b_bf16_t, nullptr)) HIP_OK_CLEANUP(hipFree(p));
-      if (float* p = std::exchange(b_f32_t, nullptr)) HIP_OK_CLEANUP(hipFree(p));
-      if (float* p = std::exchange(mid, nullptr)) HIP_OK_CLEANUP(hipFree(p));
-    }
-  };
+  bool HasPeftGpuResources() const noexcept {
+    return peft_lora_.HasGpuAllocations() || peft_ab_delta_ != nullptr || peft_sh_x_ != nullptr ||
+           peft_sh_g_ != nullptr || peft_sh_u_ != nullptr || peft_sh_mid_ != nullptr ||
+           peft_sh_y_ != nullptr || peft_sh_w_ != nullptr;
+  }
+  void FreePeftScratch() noexcept {
+    auto release = [](float*& slot) {
+      if (float* p = std::exchange(slot, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    };
+    release(peft_ab_delta_);
+    release(peft_sh_x_);
+    release(peft_sh_g_);
+    release(peft_sh_u_);
+    release(peft_sh_mid_);
+    release(peft_sh_y_);
+    release(peft_sh_w_);
+  }
 
   template <class T>
   T* Upload(const std::vector<T>& v) {
@@ -1305,7 +1310,14 @@ struct EngineCleanupHarness {
   std::vector<std::pair<hipEvent_t, std::string>> marks_;
   hipEvent_t lead_ready_ = nullptr;
   DraftChoice* choice_lead_ = nullptr;
-  MockLmHeadLora lm_head_lora_{};
+  crucible::PeftLoraGpuStorage peft_lora_{};
+  float* peft_ab_delta_ = nullptr;
+  float* peft_sh_x_ = nullptr;
+  float* peft_sh_g_ = nullptr;
+  float* peft_sh_u_ = nullptr;
+  float* peft_sh_mid_ = nullptr;
+  float* peft_sh_y_ = nullptr;
+  float* peft_sh_w_ = nullptr;
   std::unique_ptr<AsyncHead> overlap_;
   std::unique_ptr<MockDevHandle> draft_q_;
   std::unique_ptr<MockDevHandle> block_head_;
@@ -1400,9 +1412,38 @@ void TestEngineBuildUntrackedPreservesJobsAndRollback() {
 }
 
 // R1-H1 + R1-M1: Real Engine::ReleaseOwnedResources() must sync the device BEFORE destroying graphs,
-// streams, events, or GPU buffers, must detect non-buffer GPU handles (lead_ready_, marks_, lm_head_lora_,
+// streams, events, or GPU buffers, must detect non-buffer GPU handles (lead_ready_, marks_, peft_lora_,
 // draft_groups_), and must catch non-std::exception errors from m_.ple.host->Drain() without std::terminate().
+static crucible::PeftLoraHost MakeTinyActivePeftHost() {
+  crucible::PeftLoraHost host;
+  host.cfg.r = 4;
+  host.cfg.scale = 1.f;
+  host.geom = {2, 2, 16, 32, 16, 2, 32, 16, 16, 4, 16, 32};
+  host.sha256 = std::string(64, 'a');
+  host.trunk.resize(static_cast<size_t>(host.geom.num_layers) * crucible::kPeftLoraTrunkTargetCount);
+  host.layer_active_mask.assign(2, 0u);
+  auto& mod = host.trunk[static_cast<size_t>(crucible::PeftLoraTarget::kGdnOut)];
+  mod.layer = 0;
+  mod.target = crucible::PeftLoraTarget::kGdnOut;
+  mod.rank = 4;
+  mod.in_dim = 16;
+  mod.out_dim = 16;
+  mod.scale = 1.f;
+  mod.registered = true;
+  mod.active = true;
+  mod.a_is_bf16 = false;
+  mod.b_is_bf16 = false;
+  mod.a_f32.assign(64, 0.25f);
+  mod.b_f32_t.assign(64, 0.25f);
+  host.registered_modules = 1;
+  host.active_modules = 1;
+  host.has_trunk_targets = true;
+  host.layer_active_mask[0] = 1u << static_cast<unsigned>(crucible::PeftLoraTarget::kGdnOut);
+  return host;
+}
+
 void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
+  const crucible::PeftLoraHost active_peft = MakeTinyActivePeftHost();
   // Case 1: Full active subcomponents -> hipDeviceSynchronize strictly precedes every destroy/free.
   mock_hip::ResetFaults();
   const FatalScope scope(FatalMode::kThrow);
@@ -1417,7 +1458,8 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
     eng.dflash2_ = std::make_unique<EngineCleanupHarness::MockDevHandle>(64);
     eng.bf16_draft_q_ = std::make_unique<EngineCleanupHarness::MockDevHandle>(64);
 #endif
-    HIP_OK(hipMalloc(&eng.lm_head_lora_.a, 64));
+    eng.peft_lora_.Load(active_peft, 8);
+    HIP_OK(hipMalloc(&eng.peft_ab_delta_, 64));
     HIP_OK(hipEventCreateWithFlags(&eng.lead_ready_, hipEventDisableTiming));
     HIP_OK(hipHostMalloc(reinterpret_cast<void**>(&eng.choice_lead_), sizeof(DraftChoice), 0));
     hipEvent_t mark = nullptr;
@@ -1448,12 +1490,12 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
     CHECK(mock_hip::double_frees.load() == 0);
   }
 
-  // Case 2: Only lead_ready_, marks_, lm_head_lora_, and draft_groups_[2] present (no m_.buffers / owned_allocs_)
+  // Case 2: Only lead_ready_, marks_, peft_lora_, and draft_groups_[2] present (no m_.buffers / owned_allocs_)
   // -> must STILL trigger hipDeviceSynchronize before destroying/freeing them.
   mock_hip::ResetFaults();
   {
     EngineCleanupHarness eng;
-    HIP_OK(hipMalloc(&eng.lm_head_lora_.mid, 64));
+    eng.peft_lora_.Load(active_peft, 8);
     HIP_OK(hipEventCreateWithFlags(&eng.lead_ready_, hipEventDisableTiming));
     eng.draft_groups_[2] = std::make_unique<Group>();
     HIP_OK(hipMalloc(&eng.draft_groups_[2]->d_jobs, 64));
@@ -1476,6 +1518,57 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
     CHECK(mock_hip::LiveEventCount() == 0);
   }
 
+  // Case 2b: Only peft_lora_ present (no other GPU resources) -> still syncs before freeing peft_lora_.
+  mock_hip::ResetFaults();
+  {
+    EngineCleanupHarness eng;
+    eng.peft_lora_.Load(active_peft, 8);
+    CHECK(eng.peft_lora_.HasGpuAllocations());
+    mock_hip::ClearCallLog(true);
+  }
+  {
+    const auto log = mock_hip::SnapshotCallLog();
+    mock_hip::ClearCallLog(false);
+    int idx_dev_sync = -1, idx_first_free = -1;
+    for (int i = 0; i < (int)log.size(); ++i) {
+      if (log[size_t(i)] == "hipDeviceSynchronize" && idx_dev_sync < 0) idx_dev_sync = i;
+      if (log[size_t(i)] == "hipFree" && idx_first_free < 0) idx_first_free = i;
+    }
+    CHECK(idx_dev_sync >= 0 && idx_first_free > idx_dev_sync);
+    CHECK(mock_hip::LiveDevCount() == 0 && mock_hip::double_frees.load() == 0);
+  }
+
+  // Case 2c: Fail-closed guards on PeftLoraGpuStorage::Load (mismatched rotated_trunk_a size)
+  // and LaunchPeftLoraProjBAdd (kAddF32 with non-null w_gate).
+  mock_hip::ResetFaults();
+  {
+    crucible::PeftLoraGpuStorage gpu;
+    std::vector<std::vector<float>> bad_rot(1);  // host.trunk.size() is 26, not 1
+    bool threw_rot = false;
+    try {
+      gpu.Load(active_peft, 8, &bad_rot);
+    } catch (const FatalError& err) {
+      threw_rot = (err.Kind() == FatalKind::kDevice);
+    }
+    CHECK(threw_rot && !gpu.HasGpuAllocations() && mock_hip::LiveDevCount() == 0);
+
+    gpu.Load(active_peft, 8);
+    const crucible::PeftLoraDev* dev = gpu.Find(0, crucible::PeftLoraTarget::kGdnOut);
+    CHECK(dev != nullptr);
+    float dummy_buf[64] = {};
+    float gate_w[4] = {1.f, 1.f, 1.f, 1.f};
+    bool threw_gate = false;
+    try {
+      crucible::LaunchPeftLoraProjBAdd(*dev, dummy_buf, dummy_buf, 16, 4, crucible::PeftLoraEpilogue::kAddF32,
+                                       nullptr, gate_w, 1, 0);
+    } catch (const FatalError& err) {
+      threw_gate = (err.Kind() == FatalKind::kDevice);
+    }
+    CHECK(threw_gate);
+    gpu.Free();
+    CHECK(mock_hip::LiveDevCount() == 0);
+  }
+
   // Case 3 (R1-M1): Non-std::exception from m_.ple.host->Drain() must be caught by catch (...) in noexcept teardown.
   CHECK(EndsCleanly([] {
     mock_hip::ResetFaults();
@@ -1484,7 +1577,7 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
       EngineCleanupHarness eng;
       eng.m_.ple.host = std::make_shared<EngineCleanupHarness::MockPleHost>();
       eng.m_.ple.host->err = std::make_exception_ptr(42);
-      HIP_OK(hipMalloc(&eng.lm_head_lora_.a, 64));
+      eng.peft_lora_.Load(MakeTinyActivePeftHost(), 8);
     }
     CHECK(mock_hip::LiveDevCount() == 0);
     CHECK(mock_hip::double_frees.load() == 0);

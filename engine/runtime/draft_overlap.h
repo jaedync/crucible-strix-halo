@@ -76,7 +76,7 @@ class AsyncHead {
   }
 
   void Begin(const Group& source, const float* x, const float* stacks, int R,
-             const crucible::LmHeadLoraDev* lora = nullptr,
+             const crucible::PeftLoraDev* lora = nullptr,
              const crucible::HeadScreenWeights* screen = nullptr,
              crucible::HeadScreenHint hint = crucible::HeadScreenHint::kExact) {
     screen_ws_.active = false;
@@ -116,7 +116,7 @@ class AsyncHead {
 #ifdef QWEN4_MODEL_TARGET
   void BeginBf16(const uint16_t* head_bf16, const crucible::huff_bf16::Bf16HuffmanDeviceView& head_huff,
                  const float* x, const float* stacks, int R,
-                 const crucible::LmHeadLoraDev* lora = nullptr) {
+                 const crucible::PeftLoraDev* lora = nullptr) {
     screen_ws_.active = false;
     last_R_ = R;
     HIP_OK(hipMemcpyAsync(x_, x, sizeof(float) * R * kHidden, hipMemcpyDeviceToDevice, 0));
@@ -127,7 +127,8 @@ class AsyncHead {
                                 false, false, stream_);
     if (lora && lora->Valid()) {
       EnsureLoraMid(lora->rank);
-      crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
+      crucible::LaunchPeftLoraAddF32(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R,
+                                     crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, stream_, true);
     }
     LaunchHeadArgmax(logits_, R, ids_, partial_, Scores(R), stream_);
   }
@@ -138,7 +139,7 @@ class AsyncHead {
   bool IsScreened() const { return screen_ws_.active; }
   const crucible::HeadScreenWorkspace& ScreenWs() const { return screen_ws_; }
 
-  void EnsureFullLogits(const crucible::LmHeadLoraDev* lora = nullptr) {
+  void EnsureFullLogits(const crucible::PeftLoraDev* lora = nullptr) {
     if (!screen_ws_.active) return;
     RunExact(groups_.at(last_R_), last_R_, lora, false);
     HIP_OK(hipStreamSynchronize(stream_));
@@ -162,7 +163,7 @@ class AsyncHead {
   }
 
  private:
-  void RunExact(const Group& g, int R, const crucible::LmHeadLoraDev* lora, bool run_argmax) {
+  void RunExact(const Group& g, int R, const crucible::PeftLoraDev* lora, bool run_argmax) {
     LinInKernel<<<(g.nin + 7) / 8, 256, 0, stream_>>>(g.d_jobs, g.d_in, g.nin);
     const bool ring_rows = R > 1 && g.d_front != nullptr && g.jobs[0].dst != nullptr && g.aligned_chunk
 #ifndef QWEN4_MODEL_TARGET
@@ -198,7 +199,8 @@ class AsyncHead {
     }
     if (lora && lora->Valid()) {
       EnsureLoraMid(lora->rank);
-      crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
+      crucible::LaunchPeftLoraAddF32(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R,
+                                     crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, stream_, true);
     }
     if (run_argmax) LaunchHeadArgmax(logits_, R, ids_, partial_, Scores(R), stream_);
   }

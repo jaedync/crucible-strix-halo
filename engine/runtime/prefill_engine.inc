@@ -95,7 +95,7 @@ bool Engine::AblateFp16Sites() const {
 }
 
 bool Engine::CanUseFp16PrefillH(int R, bool pass_ablated) const {
-  return pf_h_fp16_ &&
+  return pf_h_fp16_ && !peft_any_exl3_sh_fallback_ &&
          crucible::PrefillFp16ResidualAllowed(abl_y_ != nullptr, abl_request_, pass_ablated, abl_fp16_) &&
          R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
 }
@@ -276,15 +276,23 @@ const Engine::PrefillPlans& Engine::PrefillPlansFor(int R, bool h_fp16) {
         std::exit(2);
       }
     }
-    if (loop_loaded_ && l >= loop_cfg_.core_start && l < loop_cfg_.core_end + loop_cfg_.coda_lora_layers &&
-        PrefillWidthSupported(w.moe.sg.K) && PrefillWidthSupported(w.moe.su.K) && PrefillWidthSupported(w.moe.sd.K)) {
-      g.sh_gu.Build({Job(w.moe.sg, x_, kHidden, qkv_, kMoeInter, kEpiStore, nullptr, R),
-                     Job(w.moe.su, x_, kHidden, z_, kMoeInter, kEpiStore, nullptr, R)},
-                    pf_tiles_.In(R), nullptr, partial_, partial_capacity_, xh_, xh_capacity_,
-                    {w.moe.sg.front_s, w.moe.su.front_s}, pf_wcopy_, pf_wcopy_cap_);
-      g.sh_dn.Build({Job(w.moe.sd, kv_, kMoeInter, qkv_, kHidden, kEpiStore, nullptr, R)},
-                    pf_tiles_.Out(R), nullptr, partial_, partial_capacity_, xh_, xh_capacity_,
-                    {w.moe.sd.front_s}, pf_wcopy_, pf_wcopy_cap_);
+    const bool want_sh_pf =
+        (loop_loaded_ && l >= loop_cfg_.core_start && l < loop_cfg_.core_end + loop_cfg_.coda_lora_layers) ||
+        NeedsPeftSharedFallback(l);
+    if (want_sh_pf && PrefillWidthSupported(w.moe.sg.K) && PrefillWidthSupported(w.moe.su.K) &&
+        PrefillWidthSupported(w.moe.sd.K)) {
+      const int gu_os[2] = {w.moe.sg.O, w.moe.su.O}, dn_os[1] = {w.moe.sd.O};
+      const bool gu_ok = std::max(w.moe.sg.K, w.moe.su.K) < 7 || PrefillGroupFusable(pf_tiles_.In(R).packed, gu_os, 2);
+      const bool dn_ok = w.moe.sd.K < 7 || PrefillGroupFusable(pf_tiles_.Out(R).packed, dn_os, 1);
+      if (gu_ok && dn_ok) {
+        g.sh_gu.Build({Job(w.moe.sg, x_, kHidden, qkv_, kMoeInter, kEpiStore, nullptr, R),
+                       Job(w.moe.su, x_, kHidden, z_, kMoeInter, kEpiStore, nullptr, R)},
+                      pf_tiles_.In(R), nullptr, partial_, partial_capacity_, xh_, xh_capacity_,
+                      {w.moe.sg.front_s, w.moe.su.front_s}, pf_wcopy_, pf_wcopy_cap_);
+        g.sh_dn.Build({Job(w.moe.sd, kv_, kMoeInter, qkv_, kHidden, kEpiStore, nullptr, R)},
+                      pf_tiles_.Out(R), nullptr, partial_, partial_capacity_, xh_, xh_capacity_,
+                      {w.moe.sd.front_s}, pf_wcopy_, pf_wcopy_cap_);
+      }
     }
   }
   const size_t bytes=p->DeviceBytes();
@@ -396,7 +404,8 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
       pf_gdn_prog_ && prefill::GdnWyWmmaFits();
   // GDN q/k prep in the input GEMM epilogue, on the vscan path (not micro, not eager).
   const bool gdn_epi=!bf16_attn && !L.attn && !cache_only && !pf_gdn_micro_ && !prefill::GdnEager() &&
-                     P.input.fused && !loop_qkv_lora;
+                     P.input.fused && !loop_qkv_lora &&
+                     !(li < kLayers && peft_lora_.HasTarget(li, crucible::PeftLoraTarget::kGdnQkv));
 #ifdef QWEN4_MODEL_TARGET
   if (bf16_attn) {
     const void* xin = half_x ? static_cast<const void*>(pf_x_) : static_cast<const void*>(x_);
@@ -431,6 +440,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
       add_in(z_, kGdnValueWidth, LoopTarget::kGdnZ);
     }
   }
+  PeftApplyPrefillAttnIn(li, L.attn, half_x, cache_only, R);
   Mark(L.attn ? "qsa_proj" : "gdn_proj");
   // a Pre cut inside a core part runs that part as two pieces (crucible::PrefillPieces).
   const auto pieces=crucible::PrefillPieces(R,pf_cut_.cut);
@@ -510,6 +520,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
         LoopLoraAddF32(x_, kHidden, pf_ab_ + kGdnHeads, 2*kGdnHeads, loop_pass_, li, LoopTarget::kGdnB, R);
       }
     }
+    PeftApplyPrefillGdnAb(li, half_x, R);
     Mark("gdn_ab");
     const bool lazy=!use_wy_wmma && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_.anchor>0;
     if (!lazy && sequence_->gdn_lazy) prefill::LaunchGdnMaterialize({sequence_->gstate.at(sli)});
@@ -583,9 +594,48 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     if (abl_attn) LoopLoraAddF16(P.output.jobs[0].xh, out_in, abl_y_, kHidden, loop_pass_, li, out_t, R);
     else LoopLoraAddF16Residual(P.output.jobs[0].xh, out_in, PrefillH(R), PrefillHStride(R), loop_pass_, li, out_t, R);
   }
+  PeftApplyPrefillAttnOut(li, L.attn, out, direct, abl_attn != nullptr, h_fp16, R, first);
   if (abl_attn) AblateWriteAttn(li,abl_attn,P.output.jobs[0].xh,PrefillH(R),PrefillHStride(R),R,h_fp16);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   PrefillMoeHalf(li, L, P, R, first, half_x);
+}
+
+void Engine::LaunchPrefillMoeCombineStep(bool half_pd, bool ablated, bool h_fp16, int R, const PrefillMoe& a,
+                                         float* H, int ldh) {
+#ifdef MODULAR_BUILD
+  LaunchPrefillMoeCombineModular(half_pd, ablated, R, a, wts_, ablated ? nullptr : post_, ablated ? abl_y_ : H,
+                                 ablated ? kHidden : ldh, ablated ? false : h_fp16);
+#else
+  const bool moe_override = MoeOverrideActive();
+  const int blocks = (R * (kHidden / 128) + 7) / 8;
+  if (ablated) {
+    if (!moe_override) {
+      if (half_pd) PrefillMoeCombineKernel<true, true><<<blocks, 256>>>(a, wts_, nullptr, abl_y_, kHidden);
+      else PrefillMoeCombineKernel<false, true><<<blocks, 256>>>(a, wts_, nullptr, abl_y_, kHidden);
+    } else {
+      if (half_pd) PrefillMoeCombineDynKernel<true, true><<<blocks, 256>>>(a, wts_, nullptr, abl_y_, kHidden);
+      else PrefillMoeCombineDynKernel<false, true><<<blocks, 256>>>(a, wts_, nullptr, abl_y_, kHidden);
+    }
+    return;
+  }
+  if (!moe_override) {
+    if (h_fp16) {
+      if (half_pd) PrefillMoeCombineKernel<true, false, true><<<blocks, 256>>>(a, wts_, post_, H, ldh);
+      else PrefillMoeCombineKernel<false, false, true><<<blocks, 256>>>(a, wts_, post_, H, ldh);
+    } else {
+      if (half_pd) PrefillMoeCombineKernel<true><<<blocks, 256>>>(a, wts_, post_, H, ldh);
+      else PrefillMoeCombineKernel<false><<<blocks, 256>>>(a, wts_, post_, H, ldh);
+    }
+  } else {
+    if (h_fp16) {
+      if (half_pd) PrefillMoeCombineDynKernel<true, false, true><<<blocks, 256>>>(a, wts_, post_, H, ldh);
+      else PrefillMoeCombineDynKernel<false, false, true><<<blocks, 256>>>(a, wts_, post_, H, ldh);
+    } else {
+      if (half_pd) PrefillMoeCombineDynKernel<true><<<blocks, 256>>>(a, wts_, post_, H, ldh);
+      else PrefillMoeCombineDynKernel<false><<<blocks, 256>>>(a, wts_, post_, H, ldh);
+    }
+  }
+#endif
 }
 
 void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x) {
@@ -598,8 +648,10 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   const int ldh=PrefillHStride(shape_rows);
   R-=first;
   const bool moe_gate_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopLora(loop_pass_, li, LoopTarget::kMoeGate);
-  const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
-  const bool router_half_only = !L.moe.is_fp8 && half_x && moe.packed && !moe_gate_lora && !sh_lora;
+  const bool peft_moe_gate = li < kLayers && peft_lora_.HasMoeGate(li);
+  const bool sh_lora =
+      (loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li)) || NeedsPeftSharedFallback(li);
+  const bool router_half_only = !L.moe.is_fp8 && half_x && moe.packed && !moe_gate_lora && !peft_moe_gate && !sh_lora;
   HcRead(L.hcm,R,true,xh_,router_half_only,H,ldh,shape_rows,h_fp16); Mark("hc_mix");
   if (!NumericsExact() && L.moe.router_huff.Valid() && R <= kPackedRows) {
     const bool router_in_xh =
@@ -612,6 +664,7 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   }
   if (moe_gate_lora)
     LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
+  if (peft_moe_gate) PeftAddF32If(li, crucible::PeftLoraTarget::kMoeGate, x_, kHidden, rlog_, kExperts + 1, R);
 #ifdef MODULAR_BUILD
   LaunchPrefillMoeRouteWaveModular(rlog_,sel_moe_,wts_,R,moe_top_k_,moe_alpha_norm_); Mark("moe_router");
 #else
@@ -619,7 +672,7 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   else PrefillMoeRouteWaveDynKernel<<<(R+7)/8,256>>>(rlog_,sel_moe_,wts_,R,moe_top_k_,moe_alpha_norm_ ? 1 : 0);
   Mark("moe_router");
 #endif
-  if (sh_lora) LoopZeroSharedWeightKernel<<<(R + 255) / 256, 256>>>(wts_, loop_sh_w_, R, moe_top_k_);
+  if (sh_lora) LoopZeroSharedWeightKernel<<<(R + 255) / 256, 256>>>(wts_, SharedFallbackW(), R, moe_top_k_);
   // prefill-rows: CRUCIBLE_ROUTE_DUMP also records the bulk launches (the MoE bench replays them).
   if (route_dump_ && li<kLayers) DumpRoutes(li,R);
 #ifdef QWEN4_MODEL_TARGET
@@ -655,8 +708,10 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
     const size_t moe_wcap = pf_moe_bf16_scratch_ ? static_cast<size_t>(kHidden) * kHidden : 0;
     qwen4::LaunchBf16LinearView(L.moe.sg.bf16,L.moe.sg.huff,kMoeInter,kHidden,x_,kHidden,shared_g,kMoeInter,nullptr,R,false,false,nullptr,false,false,pf_moe_bf16_scratch_,moe_wcap,true);
     qwen4::LaunchBf16LinearView(L.moe.su.bf16,L.moe.su.huff,kMoeInter,kHidden,x_,kHidden,shared_u,kMoeInter,nullptr,R,false,false,nullptr,false,false,pf_moe_bf16_scratch_,moe_wcap,true);
+    if (li < kLayers && peft_lora_.HasSharedGateUp(li)) PeftApplyFp8SharedGu(li, x_, shared_g, shared_u, R);
     qwen4::SwigluKernel<<<((size_t)R*kMoeInter+255)/256,256>>>(shared_g,shared_u,shared_g,(size_t)R*kMoeInter);
     qwen4::LaunchBf16LinearView(L.moe.sd.bf16,L.moe.sd.huff,kHidden,kMoeInter,shared_g,kMoeInter,shared_dn,kHidden,nullptr,R,false,false,nullptr,false,false,pf_moe_bf16_scratch_,moe_wcap,true);
+    if (li < kLayers && peft_lora_.HasSharedDown(li)) PeftAddF32If(li, crucible::PeftLoraTarget::kShDown, shared_g, kMoeInter, shared_dn, kHidden, R);
     Mark("moe_down");
     if (const float* ab=AblMlp(li)) {
       if (!MoeOverrideActive())
@@ -754,46 +809,22 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   else if (tile) LaunchPrefillMoeTileDown(kmax,a.g_down,a.i_down,a.item_counts+1);
   else LaunchPrefillMoeGemmK(moe,a.g_down,a.i_down,a.item_counts+1,kmax,half_pd);
   Mark("moe_down");
+  const bool peft_sh_fast = !sh_lora && li < kLayers && PeftUsesSharedFastPath(li);
   if (const float* ab=AblMlp(li)) {
-#ifdef MODULAR_BUILD
-    LaunchPrefillMoeCombineModular(half_pd,true,R,a,wts_,nullptr,abl_y_,kHidden);
-#else
-    if (!moe_override) {
-      if (half_pd) PrefillMoeCombineKernel<true,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
-      else PrefillMoeCombineKernel<false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
-    } else {
-      if (half_pd) PrefillMoeCombineDynKernel<true,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
-      else PrefillMoeCombineDynKernel<false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
-    }
-#endif
-    if (sh_lora) LoopRunSharedExpertPrefill(loop_pass_, li, P, R, abl_y_, kHidden, false, first == 0);
+    const bool ab_ext = AblMoeExt(li);
+    LaunchPrefillMoeCombineStep(half_pd, true, h_fp16, R, a, H, ldh);
+    if (sh_lora) RunSharedExpertFallbackPrefill(li, P, R, abl_y_, kHidden, false, first == 0, ab_ext ? abl_ys_ : nullptr);
+    else {
 #ifdef QWEN4_ABLATE_EXT_WRITE
-    if (AblMoeExt(li)) LaunchPrefillMoeSharedY(half_pd,a,abl_ys_,R);
+      if (ab_ext) LaunchPrefillMoeSharedY(half_pd,a,abl_ys_,R);
 #endif
+      if (peft_sh_fast) PeftApplySharedDownFastPrefill(li, a, H, ldh, h_fp16, true, ab_ext, R);
+    }
     AblateWriteMoe(li,ab,abl_ys_,kHidden,H,ldh,R,h_fp16);
   } else {
-#ifdef MODULAR_BUILD
-    LaunchPrefillMoeCombineModular(half_pd,false,R,a,wts_,post_,H,ldh,h_fp16);
-#else
-    if (!moe_override) {
-      if (h_fp16) {
-        if (half_pd) PrefillMoeCombineKernel<true,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-        else PrefillMoeCombineKernel<false,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-      } else {
-        if (half_pd) PrefillMoeCombineKernel<true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-        else PrefillMoeCombineKernel<false><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-      }
-    } else {
-      if (h_fp16) {
-        if (half_pd) PrefillMoeCombineDynKernel<true,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-        else PrefillMoeCombineDynKernel<false,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-      } else {
-        if (half_pd) PrefillMoeCombineDynKernel<true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-        else PrefillMoeCombineDynKernel<false><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-      }
-    }
-#endif
-    if (sh_lora) LoopRunSharedExpertPrefill(loop_pass_, li, P, R, H, ldh, true, first == 0);
+    LaunchPrefillMoeCombineStep(half_pd, false, h_fp16, R, a, H, ldh);
+    if (sh_lora) RunSharedExpertFallbackPrefill(li, P, R, H, ldh, true, first == 0);
+    else if (peft_sh_fast) PeftApplySharedDownFastPrefill(li, a, H, ldh, h_fp16, false, false, R);
   }
   Mark("moe_combine");
 }
@@ -1002,8 +1033,9 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   else
 #endif
   RunGroup(pf_head_,true,true);
-  if (lm_head_lora_.dev.Valid())
-    crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
+  if (const auto* lm_lora = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead))
+    crucible::LaunchPeftLoraAddF32(*lm_lora, x_, kHidden, logits_, kVocab, peft_lora_.Mid(), 1,
+                                   crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0, NumericsExact());
   LaunchHeadArgmax(logits_, 1, ids_, partial_, confidence_ ? confidence_->Begin(1) : nullptr);
   Mark("head"); SleepForDevice(); Collect();
   CheckChunk(pos0,R,true);
@@ -1082,6 +1114,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
 #endif
   // gdn_epi is disabled in multi-slot prefill so GDN depthwise conv never crosses span boundaries (bit-exact).
   P.input.Run(true, true, lin, false, pf_x_);
+  PeftApplyPrefillAttnIn(li, L.attn, true, false, R);
   Mark(L.attn ? "qsa_proj" : "gdn_proj");
   const bool direct = P.output.repack && !pf_gdn_micro_ && !(abl_attn && AblAttnIn(li));
   __half* const out = direct ? P.output.repack : P.output.jobs[0].xh;
@@ -1105,6 +1138,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
     Mark("qsa_gate");
   } else {
     LaunchDenseHalf(L.gdn.ab, 2 * kGdnHeads, pf_x_, pf_ab_, 2 * kGdnHeads, R);
+    PeftApplyPrefillGdnAb(li, true, R);
     Mark("gdn_ab");
     const bool use_wy_wmma =
         !NumericsExact() && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_prog_ && prefill::GdnWyWmmaFits();
@@ -1142,6 +1176,7 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   } else
 #endif
   (abl_attn && abl_request_ ? P.output_abl : P.output).Run(false, true, lin, direct);
+  PeftApplyPrefillAttnOut(li, L.attn, out, direct, abl_attn != nullptr, h_fp16, R, 0);
   if (abl_attn) AblateWriteAttn(li, abl_attn, P.output.jobs[0].xh, PrefillH(R), PrefillHStride(R), R, h_fp16);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   PrefillMoeHalf(li, L, P, R, 0, half_x);
@@ -1236,8 +1271,9 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
     else
 #endif
     RunGroup(pf_head_, true, true);
-    if (lm_head_lora_.dev.Valid())
-      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
+    if (const auto* lm_lora = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead))
+      crucible::LaunchPeftLoraAddF32(*lm_lora, x_, kHidden, logits_, kVocab, peft_lora_.Mid(), 1,
+                                     crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0, NumericsExact());
     LaunchHeadArgmax(logits_, 1, ids_ + i, partial_, scores ? scores + i : nullptr);
     if (i > 0)
       HIP_OK(hipMemcpyAsync(logits_ + (size_t)i * kVocab, logits_, kVocab * sizeof(float), hipMemcpyDeviceToDevice, 0));

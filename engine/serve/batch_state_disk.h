@@ -26,6 +26,10 @@ inline std::vector<std::string> BatchStateDiskSettings(const std::string& checkp
   settings.push_back("mtp_rows=" + std::to_string(mtp_rows));
   return settings;
 }
+inline std::string LoraStateDiskSetting(std::string_view lora_sha256, bool peft_trunk_lora) {
+  if (lora_sha256.empty()) return {};
+  return std::string(peft_trunk_lora ? "peft_lora=" : "lm_head_lora=") + std::string(lora_sha256);
+}
 // What a request can restore, as BatchPrefixCache::Lookup decides for the host cache.
 struct DiskQuery {
   std::span<const int> key;  // the prompt's cache key
