@@ -1,7 +1,7 @@
 {
   "spec": "pleHostUmaRing.qnt",
   "quint": "0.33.1",
-  "syncCommit": "d4130c290ff6f8881651b3c8cb9732e95fb86d5b",
+  "syncCommit": "48537f99b411397d26d372d742e13a6232ffb2cc",
   "invariants": [
     "noUmaSlotDataRace",
     "noCorruptPleConsumed",
