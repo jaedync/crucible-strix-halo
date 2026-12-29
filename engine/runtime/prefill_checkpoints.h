@@ -192,24 +192,30 @@ inline void ValidateCacheBreakpoints(std::span<const int> breakpoints, size_t pr
 inline std::string FormatPrefillCheckpointBudgetWarning(std::string_view family, int ctx, int interval,
                                                         uint64_t checkpoint_bytes, uint64_t cache_budget_bytes) {
   if (interval <= 0 || ctx <= 0 || checkpoint_bytes == 0) return {};
-  const uint64_t count = static_cast<uint64_t>(ctx) / static_cast<uint64_t>(interval);
-  if (count == 0) return {};
-  const uint64_t needed_bytes =
-      count > std::numeric_limits<uint64_t>::max() / checkpoint_bytes
-          ? std::numeric_limits<uint64_t>::max()
-          : count * checkpoint_bytes;
-  if (needed_bytes <= cache_budget_bytes) return {};
-  const double needed_mib = static_cast<double>(needed_bytes) / double(1ULL << 20);
-  const double budget_mib = static_cast<double>(cache_budget_bytes) / double(1ULL << 20);
+  // The planner only cuts strictly before the prompt end. Turn checkpoints share this budget.
+  const uint64_t last = static_cast<uint64_t>(ctx - 1);
+  const uint64_t count = last / interval;
   const uint64_t fits = cache_budget_bytes / checkpoint_bytes;
+  if (count <= fits) return {};
+  const double needed_mib = double(count) * double(checkpoint_bytes) / double(1ULL << 20);
+  const double budget_mib = double(cache_budget_bytes) / double(1ULL << 20);
+
+  // Doubling a valid interval preserves the page grid. Avoid suggesting an interval that saves nothing.
+  int step = interval;
+  while (step < kMaxPrefillCheckpointInterval && last / step > fits) {
+    step = std::min(step * 2, kMaxPrefillCheckpointInterval);
+  }
+  const bool suggest = step <= ctx - 1 && last / step <= fits && ValidatePrefillCheckpointInterval(step);
+  const std::string advice = suggest ? "try --prefill-checkpoint-interval " + std::to_string(step)
+                                    : "disable periodic checkpoints";
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "warning: %.*s --prefill-checkpoint-interval %d at --ctx %d needs up to %llu checkpoints "
-                "(%.1f MiB), exceeding the %.1f MiB host checkpoint budget (holds %llu checkpoints); "
-                "oldest checkpoints will evict LRU unless --conversation-cache-mib is increased",
+                "warning: %.*s --prefill-checkpoint-interval %d at --ctx %d needs up to %llu periodic checkpoints "
+                "(%.1f MiB), exceeding the %.1f MiB host checkpoint budget (holds %llu full checkpoints). "
+                "To reduce evictions, %s or increase --conversation-cache-mib",
                 static_cast<int>(family.size()), family.data(), interval, ctx,
                 static_cast<unsigned long long>(count), needed_mib, budget_mib,
-                static_cast<unsigned long long>(fits));
+                static_cast<unsigned long long>(fits), advice.c_str());
   return std::string(buf);
 }
 
