@@ -1,7 +1,7 @@
 {
   "spec": "pleHostUmaRing.qnt",
   "quint": "0.33.1",
-  "syncCommit": "386e49e078cdb3e2318d79b5fe7be4c422d3e1f7",
+  "syncCommit": "3758776beaa3263efc5b846b213f52a6fff1b948",
   "invariants": [
     "noUmaSlotDataRace",
     "noCorruptPleConsumed",
@@ -18,22 +18,22 @@
     },
     {
       "path": "engine/model/flashnext/ple_host.h",
-      "what": "Lines 21-26,94-153,228-243,270-282,300-355,382-406,452-475,526-578,598-643: pool, front, hints, stop and drain."
+      "what": "Lines 21-26,96-178,286-298,326-338,365-420,467-491,545-564,616-693,715-764: pool, front, hints, stop and drain."
     },
     {
       "path": "engine/engine.hip",
-      "what": "Lines 239-242,914-923,956,1519-1527,1618-1624,3167-3170,3872-3923,3967-3996,4947-4951,4972-4976: scheduling, stream 0, error checks and member order."
+      "what": "Lines 237-240,910-919,952,1515-1523,1614-1620,3159-3162,3864-3915,3959-3988,4937-4941,4962-4966: scheduling, stream 0, error checks and member order."
     }
   ],
   "checks": [
     {
       "name": "fixed",
-      "why": "Hold run_mu_ through the join and rethrow. Preserve sent across idle. Serialize pause and hint operations.",
+      "why": "Keep PR #589 run_mu_ join-on-throw. Preserve sent across idle. Serialize pause and hint operations.",
       "expect": "pass"
     },
     {
       "name": "sync-ring",
-      "why": "Check the merged UMA protocol and Start guard with the original host behavior.",
+      "why": "Check the merged PR #599 UMA protocol, PR #589 GatherPool join-on-throw, and Start guard at sync.",
       "replace": [
         {
           "from": "pure val AT_SYNC = false",
@@ -43,6 +43,7 @@
       "invariants": [
         "noUmaSlotDataRace",
         "noCorruptPleConsumed",
+        "noHostBufferUaf",
         "singleFrontJob",
         "wrapSafeSequence",
         "casPreservesError"
@@ -50,17 +51,9 @@
       "expect": "pass"
     },
     {
-      "name": "sync-throw",
-      "base": "sync-ring",
-      "why": "ple_host.h:123 lets a throwing part 0 return before the worker invokes the borrowed function.",
-      "expect": {
-        "violates": "noHostBufferUaf"
-      }
-    },
-    {
       "name": "sync-pause",
       "base": "sync-ring",
-      "why": "ple_host.h:458-468 permits a pause between the load and HintRow. Limit this check to the first batch.",
+      "why": "ple_host.h:548-558 permits a pause between the load and HintRow. Limit this check to the first batch.",
       "replace": [
         {
           "from": "h.batch < BATCHES",
@@ -74,7 +67,7 @@
     {
       "name": "sync-clear",
       "base": "sync-ring",
-      "why": "ple_host.h:561 forgets outstanding work. Isolate the prefix before the first gather.",
+      "why": "ple_host.h:668 forgets outstanding work. Isolate the prefix before the first gather.",
       "replace": [
         {
           "from": "open, not(active), f.jobs < FORWARDS",
@@ -143,7 +136,7 @@
     },
     {
       "name": "mutant-unguarded-rows",
-      "mirrors": "ple_host.h:630 skips Drain before engine.hip:4972 releases the row vector.",
+      "mirrors": "ple_host.h:751 skips Drain before engine.hip:4962 releases the row vector.",
       "replace": [
         {
           "from": "f.closing == \"guard\", not(active),",
@@ -156,10 +149,10 @@
     },
     {
       "name": "mutant-no-join",
-      "mirrors": "ple_host.h:123 skips the proposed wait on a caller exception.",
+      "mirrors": "ple_host.h:125-134 reverts PR #589 RunPart catch and done_.wait before rethrow.",
       "replace": [
         {
-          "from": "pure val joinOnThrow = not(AT_SYNC)",
+          "from": "pure val joinOnThrow = true",
           "to": "pure val joinOnThrow = false"
         }
       ],
@@ -169,7 +162,7 @@
     },
     {
       "name": "mutant-double-start",
-      "mirrors": "ple_host.h:306 accepts another Start while front_job_ is set.",
+      "mirrors": "ple_host.h:368 accepts another Start while front_job_ is set.",
       "replace": [
         {
           "from": "val reject = active",
@@ -195,7 +188,7 @@
     },
     {
       "name": "mutant-unlock-before-issue",
-      "mirrors": "ple_host.h:458-468 releases the proposed pause lock after the load.",
+      "mirrors": "ple_host.h:548-558 releases the proposed pause lock after the load.",
       "replace": [
         {
           "from": "pure val serializePause = not(AT_SYNC)",
@@ -208,7 +201,7 @@
     },
     {
       "name": "mutant-forget-sent",
-      "mirrors": "ple_host.h:561 clears the proposed retained queue without waiting.",
+      "mirrors": "ple_host.h:668 clears the proposed retained queue without waiting.",
       "replace": [
         {
           "from": "pure val forgetSent = AT_SYNC",
@@ -240,7 +233,7 @@
       "witnessIssuedDuringPause",
       "witnessForgotten",
       "witnessRetired",
-      "witnessEscaped",
+      "witnessWaitingJoin",
       "witnessWorkerReturned",
       "witnessJoined"
     ]

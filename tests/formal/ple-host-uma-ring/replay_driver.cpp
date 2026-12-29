@@ -48,9 +48,9 @@ constexpr size_t kRowBytes = 64;
 constexpr size_t kGatherRows = PleHostTable::kFetchParMin;  // 160 -> 2 parts with limit=2
 constexpr int64_t kTotalRows = 512;
 constexpr int kExitMismatch = 42;
-constexpr auto kWakeTimeout = std::chrono::seconds(2);
+constexpr auto kWakeTimeout = std::chrono::seconds(15);
 
-enum class ThreadRole { Other, Front, Worker, Hint, Drainer };
+enum class ThreadRole { Other, Front, Worker, Hint, Drainer, DirectCaller };
 
 enum class HookKind : uint8_t {
   None = 0,
@@ -109,7 +109,7 @@ struct LiveCounts {
   int states = 0;
   int pause_conflicts = 0;
   int clear_overlimit = 0;
-  int pool_escaped = 0;
+  int pool_joined = 0;
 };
 
 [[noreturn]] NOINST void FailMismatch(const std::string& label, int step, const std::string& action,
@@ -200,6 +200,7 @@ struct TraceController {
   const void* pool_done_cv = nullptr;
   const void* hint_wake_cv = nullptr;
   const void* front_finished_cv = nullptr;
+  const void* direct_done_cv = nullptr;
   PleHostTable* table_ptr = nullptr;
 
   // FrontLoop / GatherPool gates.
@@ -244,9 +245,11 @@ struct TraceController {
   int real_out = 0;
   bool real_conflict = false;
 
-  // Drainer probe state.
+  // Drainer and direct GatherPool::Run probe state.
   bool drainer_waiting_finished = false;
   bool drainer_returned = false;
+  bool direct_waiting_done = false;
+  bool direct_caught = false;
 
   NOINST void ResetFrontForJob() {
     std::lock_guard<std::mutex> lk(mu);
@@ -459,6 +462,9 @@ struct TraceController {
     } else if (tls_role == ThreadRole::Drainer && cv_addr == front_finished_cv) {
       drainer_waiting_finished = true;
       cv.notify_all();
+    } else if (tls_role == ThreadRole::DirectCaller && cv_addr == direct_done_cv) {
+      direct_waiting_done = true;
+      cv.notify_all();
     }
   }
 };
@@ -665,8 +671,9 @@ struct GpuConsumer {
   NOINST ~GpuConsumer() { Stop(); }
 };
 
-// Direct GatherPool::Run(callback) harness for pool != "off" traces.
+// Direct GatherPool::Run(callback) harness for pool != "off" traces (post-PR #589 join-on-throw).
 struct DirectPoolRunner {
+  TraceController ctrl;
   std::unique_ptr<GatherPool> pool;
   std::thread caller_thr;
   std::mutex mu;
@@ -675,14 +682,16 @@ struct DirectPoolRunner {
   bool worker_entered = false;
   bool go_caller_throw = false;
   bool go_worker_run = false;
-  bool caller_caught = false;
   bool worker_finished = false;
   std::atomic<bool> caller_alive{true};
   std::atomic<bool> worker_saw_expired{false};
   std::function<void(int)> callback;
   std::string state = "new";
 
-  NOINST DirectPoolRunner() : pool(std::make_unique<GatherPool>(1)) {}
+  NOINST DirectPoolRunner() : pool(std::make_unique<GatherPool>(1)) {
+    ctrl.direct_done_cv = &pool->done_;
+    StoreCtrl(&ctrl);
+  }
 
   NOINST void Step(const StepRow& row, LiveCounts& counts) {
     if (row.action == "init" || row.action == "idle") {
@@ -712,14 +721,16 @@ struct DirectPoolRunner {
         cv.notify_all();
       };
       caller_thr = std::thread([this]() NOINST {
+        tls_role = ThreadRole::DirectCaller;
         try {
           pool->Run(callback);
         } catch (const std::runtime_error&) {
           caller_alive.store(false, std::memory_order_release);
-          std::lock_guard<std::mutex> lk(mu);
-          caller_caught = true;
-          cv.notify_all();
+          std::lock_guard<std::mutex> lk(ctrl.mu);
+          ctrl.direct_caught = true;
+          ctrl.cv.notify_all();
         }
+        tls_role = ThreadRole::Other;
       });
       std::unique_lock<std::mutex> lk(mu);
       cv.wait(lk, [this]() NOINST { return caller_entered && worker_entered; });
@@ -728,31 +739,44 @@ struct DirectPoolRunner {
       return;
     }
     if (row.action == "throwCaller") {
+      bool was_worker_done = false;
       {
         std::lock_guard<std::mutex> lk(mu);
+        was_worker_done = worker_finished;
         go_caller_throw = true;
       }
       cv.notify_all();
-      {
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [this]() NOINST { return caller_caught; });
-      }
-      int pending = 0;
-      {
-        std::lock_guard<std::mutex> plk(pool->mu_);
-        pending = pool->pending_;
-      }
-      if (worker_finished && pending == 0) {
+      if (was_worker_done) {
+        std::unique_lock<std::mutex> clk(ctrl.mu);
+        ctrl.cv.wait(clk, [this]() NOINST { return ctrl.direct_caught; });
         state = "returned";
-      } else if (pending > 0) {
-        state = "escaped";
       } else {
-        FailMismatch(row.label, row.step, row.action, "unexpected GatherPool pending state after throw");
+        bool waited_done = false;
+        bool caught_early = false;
+        {
+          std::unique_lock<std::mutex> clk(ctrl.mu);
+          ctrl.cv.wait(clk, [this]() NOINST { return ctrl.direct_waiting_done || ctrl.direct_caught; });
+          waited_done = ctrl.direct_waiting_done;
+          caught_early = ctrl.direct_caught;
+        }
+        int pending = 0;
+        {
+          std::lock_guard<std::mutex> plk(pool->mu_);
+          pending = pool->pending_;
+        }
+        if (caught_early) {
+          state = "escaped";
+        } else if (waited_done && pending > 0) {
+          state = "waiting";
+        } else {
+          FailMismatch(row.label, row.step, row.action, "unexpected GatherPool wait state after throw");
+        }
       }
       CheckState(row);
       return;
     }
     if (row.action == "invokeWorker") {
+      const bool was_waiting = (state == "waiting");
       const bool was_escaped = (state == "escaped");
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -763,19 +787,22 @@ struct DirectPoolRunner {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [this]() NOINST { return worker_finished; });
       }
-      // Wait for GatherPool::Loop to decrement pending_ to 0.
-      {
-        std::unique_lock<std::mutex> plk(pool->mu_);
-        pool->done_.wait(plk, [this]() NOINST { return pool->pending_ == 0; });
-      }
-      if (was_escaped) {
-        if (!worker_saw_expired.load(std::memory_order_acquire)) {
-          FailMismatch(row.label, row.step, row.action, "worker did not observe expired caller frame");
+      if (was_waiting) {
+        // Do not wait on pool->done_ here: GatherPool::Loop calls done_.notify_one(),
+        // so caller_thr must be the sole waiter on pool->done_.
+        std::unique_lock<std::mutex> clk(ctrl.mu);
+        ctrl.cv.wait(clk, [this]() NOINST { return ctrl.direct_caught; });
+        if (worker_saw_expired.load(std::memory_order_acquire)) {
+          FailMismatch(row.label, row.step, row.action, "worker observed expired caller frame after join-on-throw");
         }
-        state = "expired";
-        ++counts.pool_escaped;
+        state = "returned";
+        ++counts.pool_joined;
       } else {
-        state = "workerDone";
+        {
+          std::unique_lock<std::mutex> plk(pool->mu_);
+          pool->done_.wait(plk, [this]() NOINST { return pool->pending_ == 0; });
+        }
+        state = was_escaped ? "expired" : "workerDone";
       }
       CheckState(row);
       return;
@@ -797,6 +824,7 @@ struct DirectPoolRunner {
     }
     cv.notify_all();
     if (caller_thr.joinable()) caller_thr.join();
+    StoreCtrl(nullptr);
     pool.reset();
   }
 };
@@ -1403,21 +1431,37 @@ NOINST void RunExtraHeaderChecks(const std::string& file_path) {
       FailMismatch("extra", 2, "drainGuard", "PleDrainGuard::Drain returned before front_done_");
     }
   }
+  // Exercise ~PleHostTable() directly while both front_ and hint_ threads are joinable (ple_host.h:286-298).
+  {
+    auto table = std::make_shared<PleHostTable>(file_path, kRowBytes, std::vector<PleSegment>{{0, kTotalRows, 0, 0}});
+    table->SetFetch(2, 2);
+    table->Hint({0, 1, 2, 3});
+    std::vector<int64_t> rows(16, 0);
+    std::vector<uint8_t> out(16 * kRowBytes, 0);
+    table->Start(rows.data(), rows.size(), out.data());
+    table->Wait();
+    if (!table->front_.joinable() || !table->hint_.joinable()) {
+      FailMismatch("extra", 3, "dtorJoin", "front_ and hint_ must be joinable before ~PleHostTable()");
+    }
+    table.reset();
+  }
 }
 
-// Live ASan reproduction of GatherPool::Run throw-before-join UAF (ple_host.h:123-126).
-NOINST int RunLiveUafRepro() {
+// Verify post-PR #589 GatherPool::Run joins worker before rethrowing caller exception (ple_host.h:117-134).
+NOINST int RunJoinOnThrowCheck() {
+  TraceController ctrl;
   std::mutex mu;
   std::condition_variable cv;
   bool worker_ready = false;
   bool go_worker = false;
+  int observed_val = 0;
   std::unique_ptr<int> captured_payload = std::make_unique<int>(0x1357);
   int* raw_payload = captured_payload.get();
   std::function<void(int)> job = [&](int part) NOINST {
     if (part == 0) {
       std::unique_lock<std::mutex> lk(mu);
       cv.wait(lk, [&]() NOINST { return worker_ready; });
-      throw std::runtime_error("repro_part0_throw");
+      throw std::runtime_error("join_on_throw_part0");
     }
     {
       std::unique_lock<std::mutex> lk(mu);
@@ -1425,25 +1469,43 @@ NOINST int RunLiveUafRepro() {
       cv.notify_all();
       cv.wait(lk, [&]() NOINST { return go_worker; });
     }
-    // Dereference caller-owned payload freed immediately after Run() unwound.
-    volatile int read_val = *raw_payload;
-    (void)read_val;
+    observed_val = *raw_payload;
   };
-  // Declare pool after locals so ~GatherPool() joins the worker while mu, cv, and job stay alive.
   GatherPool pool(1);
+  ctrl.direct_done_cv = &pool.done_;
+  StoreCtrl(&ctrl);
+  std::thread releaser([&]() NOINST {
+    {
+      std::unique_lock<std::mutex> clk(ctrl.mu);
+      ctrl.cv.wait(clk, [&]() NOINST { return ctrl.direct_waiting_done || ctrl.direct_caught; });
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      go_worker = true;
+    }
+    cv.notify_all();
+  });
   bool caught = false;
+  tls_role = ThreadRole::DirectCaller;
   try {
     pool.Run(job);
   } catch (const std::runtime_error&) {
     caught = true;
     captured_payload.reset();
+    std::lock_guard<std::mutex> clk(ctrl.mu);
+    ctrl.direct_caught = true;
+    ctrl.cv.notify_all();
   }
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    go_worker = true;
+  tls_role = ThreadRole::Other;
+  releaser.join();
+  StoreCtrl(nullptr);
+  if (!caught || !ctrl.direct_waiting_done || observed_val != 0x1357) {
+    std::fprintf(stderr, "FAIL join_on_throw: caught=%d waited=%d observed=0x%x\n",
+                 int(caught), int(ctrl.direct_waiting_done), observed_val);
+    return 1;
   }
-  cv.notify_all();
-  return caught ? 0 : 1;
+  std::printf("PASS join_on_throw: GatherPool::Run joined worker before unwinding (payload=0x%x)\n", observed_val);
+  return 0;
 }
 
 NOINST bool ParseRow(const std::string& line, StepRow& out) {
@@ -1457,11 +1519,11 @@ NOINST bool ParseRow(const std::string& line, StepRow& out) {
 }  // namespace
 
 NOINST int main(int argc, char** argv) {
-  if (argc >= 2 && std::string(argv[1]) == "--repro-uaf") {
-    return RunLiveUafRepro();
+  if (argc >= 2 && std::string(argv[1]) == "--verify-join-on-throw") {
+    return RunJoinOnThrowCheck();
   }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: %s <scratch-dir> | --repro-uaf\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <scratch-dir> | --verify-join-on-throw\n", argv[0]);
     return 2;
   }
   const std::string file_path = std::string(argv[1]) + "/ple_backing.bin";
@@ -1511,7 +1573,7 @@ NOINST int main(int argc, char** argv) {
   RunExtraHeaderChecks(file_path);
   ::unlink(file_path.c_str());
 
-  std::printf("PASS traces=%d states=%d live_repro(pool_escaped=%d pause_conflicts=%d clear_overlimit=%d)\n",
-              counts.traces, counts.states, counts.pool_escaped, counts.pause_conflicts, counts.clear_overlimit);
+  std::printf("PASS traces=%d states=%d live_repro(pool_joined=%d pause_conflicts=%d clear_overlimit=%d)\n",
+              counts.traces, counts.states, counts.pool_joined, counts.pause_conflicts, counts.clear_overlimit);
   return 0;
 }

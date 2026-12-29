@@ -6,7 +6,7 @@ module pleHostUmaRing {
   pure val BATCHES = 2
   pure val PARTS = Set(0, 1)
   pure val AT_SYNC = false
-  pure val joinOnThrow = not(AT_SYNC)
+  pure val joinOnThrow = true
   pure val serializePause = not(AT_SYNC)
   pure val forgetSent = AT_SYNC
   pure val oldWait = false
@@ -36,9 +36,9 @@ module pleHostUmaRing {
   var h: Hints
   var pool: str
 
-  // uma_ring.h:86-110,188-208,230-233; ple_host.h:115-126,303-313,552-562.
+  // uma_ring.h:86-110,188-208,230-233; ple_host.h:117-134,365-375,642-670.
   // Enter mid-stream with two pending events. Also test the public Run(callback)
-  // contract directly: invalid PLE rows throw *before* dispatch (ple_host.h:348-349).
+  // contract directly: invalid PLE rows throw *before* dispatch (ple_host.h:411-412).
   action init = {
     nondet direct = 0.to(7).oneOf()
     all {
@@ -56,11 +56,11 @@ module pleHostUmaRing {
   val open = f.closing == "open"
   val gpuEnd = Set("consumed", "trap", "rejected").contains(g.pc)
 
-  // uma_ring.h:201-204,230-233; engine.hip:3994-3996. Prior stream events
+  // uma_ring.h:201-204,230-233; engine.hip:3986-3989. Prior stream events
   // complete in order. BeginSlot waits for this slot, not for the entire stream.
   action priorConsumed = all { g.old > 0, g' = { ...g, old: g.old - 1 } }
 
-  // engine.hip:3872-3887,3894-3912; uma_ring.h:188-208; ple_host.h:303-313.
+  // engine.hip:3864-3880,3886-3904; uma_ring.h:188-208; ple_host.h:365-375.
   action start = all {
     open, not(active), f.jobs < FORWARDS, g.err == OK,
     g.old < SLOTS - f.jobs,
@@ -68,7 +68,7 @@ module pleHostUmaRing {
     g' = { ...g, pc: "off" },
   }
 
-  // ple_host.h:305-306,338-343. A second public caller probes the guard once.
+  // ple_host.h:367-368,401-407. A second public caller probes the guard once.
   // A completed but undrained job still owns the front slot.
   action tryAgain = all {
     open, active, f.duplicate == "none",
@@ -76,31 +76,31 @@ module pleHostUmaRing {
     f' = { ...f, duplicate: if (reject) "refused" else "accepted" },
   }
 
-  // ple_host.h:526-538,347-354,382-396,115-123. The proposed pause_mu_
+  // ple_host.h:616-628,410-418,467-482,117-134. The proposed pause_mu_
   // excludes pause entry while HintLimited holds permission to touch a row.
   action enterParts = all {
     f.pc == "started", not(serializePause and h.pc == "grant"),
     f' = { ...f, pc: "parts", parts: PARTS },
   }
-  // ple_host.h:123,130-143,393-395. Only the first two parts have rows.
+  // ple_host.h:125,156-168,478-481. Only the first two parts have rows.
   action copyPart(k: int): bool = all {
     f.parts.contains(k), f' = { ...f, parts: f.parts.exclude(Set(k)) },
   }
-  // ple_host.h:124-126,273-276,353-355. Last pause release notifies waiters.
+  // ple_host.h:126-133,329-332,416-418. Last pause release notifies waiters.
   action leaveParts = all {
     paused, f.parts == Set(), f' = { ...f, pc: "publishing" },
   }
-  // ple_host.h:348-349,539-541. The error store can follow a timeout CAS.
+  // ple_host.h:411-412,629-631. The error store can follow a timeout CAS.
   action failRows = all {
     f.pc == "started", f' = { ...f, pc: "failed" }, g' = { ...g, err: PRODUCER },
   }
-  // ple_host.h:543-548. Both paths release the ready sequence, even on failure.
+  // ple_host.h:632-638. Both paths release the ready sequence, even on failure.
   action publish = all {
     Set("publishing", "failed").contains(f.pc),
     g' = { ...g, ready: g.ready.set(slot, target) }, f' = { ...f, pc: "done" },
   }
 
-  // engine.hip:3915-3923,3967-3996; uma_ring.h:222-233,242-248. Model an
+  // engine.hip:3907-3915,3959-3988; uma_ring.h:222-233,242-248. Model an
   // abort as a rejected launch. A successful launch records the final event.
   action enqueue = all {
     open, active, g.pc == "off",
@@ -127,19 +127,19 @@ module pleHostUmaRing {
     g' = { ...g, pc: if (oldWait) "read" else "trap", err: winner, raced: g.err == PRODUCER,
            result: if (oldWait) OK else winner },
   }
-  // engine.hip:3967-3996; uma_ring.h:230-233. The event follows the read.
+  // engine.hip:3959-3988; uma_ring.h:230-233. The event follows the read.
   action consume = all { g.pc == "read", g' = { ...g, pc: "consumed" } }
 
-  // engine.hip:1519-1527,3167-3170,3894-3912; ple_host.h:331-344,625-637.
+  // engine.hip:1515-1523,3159-3162,3886-3904; ple_host.h:395-407,746-764.
   // Guard destruction can drain before the stream ends or without a launch.
   action finish = all {
     f.pc == "done", gpuEnd or f.closing == "guard", f' = { ...f, pc: "idle" },
   }
-  // engine.hip:914-923,4947,4972-4975. An exception may skip Ple entirely.
+  // engine.hip:910-919,4937,4962-4965. An exception may skip Ple entirely.
   action shutdown = all {
     open, f.jobs > 0, f' = { ...f, closing: "guard" },
   }
-  // ple_host.h:622-637; engine.hip:4972-4975. Reverse declaration order.
+  // ple_host.h:746-764; engine.hip:4962-4965. Reverse declaration order.
   action freeRows = all {
     f.closing == "guard", not(active), f' = { ...f, closing: "rows" },
   }
@@ -148,69 +148,69 @@ module pleHostUmaRing {
     f.closing == "rows", g.old == 0, gpuEnd or g.pc == "off",
     f' = { ...f, closing: "ring" },
   }
-  // ple_host.h:228-239. Join front_ before setting hint_stop_.
+  // ple_host.h:286-297. Join front_ before setting hint_stop_.
   action stopHint = all {
     f.closing == "ring", f' = { ...f, closing: "stop" },
   }
-  // ple_host.h:239-242,457,562-563. A grant past the stop check may still run.
+  // ple_host.h:293-297,547,669-670. A grant past the stop check may still run.
   // In the proposal pause_cv_ also wakes on stop. lostWake drops both notifications.
   action joinHint = all {
     f.closing == "stop", h.pc != "grant", not(lostWake and h.pc == "wait"),
     f' = { ...f, closing: "hint" },
   }
-  // ple_host.h:102-109,618. Member destruction follows the destructor body.
+  // ple_host.h:110,137-145,739. Member destruction follows the destructor body.
   action joinPool = all {
     f.closing == "hint", f' = { ...f, closing: "joined" },
   }
 
-  // engine.hip:1618-1623; ple_host.h:320-329,556-574. One valid piece per
+  // engine.hip:1614-1620; ple_host.h:382-392,642-685. One valid piece per
   // batch. A replacement during a piece is visible at the next queue check.
   action hint = all {
     open, h.batch < BATCHES, Set("idle", "boundary").contains(h.pc),
     h' = { ...h, pc: "check", batch: h.batch + 1, left: LIMIT },
   }
-  // ple_host.h:561-562. Clearing the local deque is not a completion fence.
+  // ple_host.h:649,668-669. Clearing the local deque is not a completion fence.
   action emptyQueue = all {
     h.pc == "boundary", h' = { ...h, pc: "idle", sent: if (forgetSent) 0 else h.sent },
   }
-  // ple_host.h:457-461. Separate permission from issue. In the proposal the
+  // ple_host.h:547-550. Separate permission from issue. In the proposal the
   // same lock covers this check, DrainOneSent or HintRow, and pause entry.
   action checkPause = all {
     h.pc == "check", f.closing != "stop",
     h' = { ...h, pc: if (paused) "wait" else "grant" },
   }
-  // ple_host.h:275,460. atomic::wait returns on a changed value, then recheck.
+  // ple_host.h:331,550. atomic::wait returns on a changed value, then recheck.
   action wake = all {
     h.pc == "wait", not(paused), not(lostWake), h' = { ...h, pc: "check" },
   }
-  // ple_host.h:461-466. Touch both ends of the oldest row before retirement.
+  // ple_host.h:551-556. Touch both ends of the oldest row before retirement.
   action drainOneSent = all {
     h.pc == "grant", h.sent >= LIMIT,
     h' = { ...h, pc: "check", sent: h.sent - 1, out: h.out - 1 },
   }
-  // ple_host.h:467-474,400-405. Count actual issues separately from sent.
+  // ple_host.h:557-562,486-491. Count actual issues separately from sent.
   action hintRow = all {
     h.pc == "grant", h.sent < LIMIT,
     h' = { ...h, pc: if (h.left == 1) "boundary" else "check", left: h.left - 1,
            sent: h.sent + 1, out: h.out + 1, conflict: h.conflict or paused },
   }
 
-  // ple_host.h:115-123,130-141. Isolate the public callback contract. The
-  // proposal holds run_mu_ from dispatch through pending_ == 0 and rethrow.
+  // ple_host.h:117-134,147-170. Isolate the public callback contract. PR #589
+  // holds run_mu_ from dispatch through pending_ == 0 and rethrow.
   action runPool = all { pool == "new", pool' = "pending" }
-  // ple_host.h:123-126. Throwing skips done_.wait at the sync commit.
+  // ple_host.h:125-134,147-154. RunPart catches and Run waits on done_.wait.
   action throwCaller = all {
     Set("pending", "workerDone").contains(pool),
     pool' = if (pool == "workerDone") "returned" else if (joinOnThrow) "waiting" else "escaped",
   }
-  // ple_host.h:139-143. A worker can load the borrowed pointer before the
-  // caller unwinds, but invoke it only after the temporary has expired.
+  // ple_host.h:164-169. Without joinOnThrow, a worker can invoke an expired
+  // temporary after caller stack unwinding.
   action invokeWorker = all {
     Set("pending", "waiting", "escaped").contains(pool),
     pool' = if (pool == "escaped") "expired" else if (pool == "waiting") "returned" else "workerDone",
   }
 
-  // engine.hip:3872-3996; ple_host.h:115-145,526-577. No ordering between
+  // engine.hip:3864-3988; ple_host.h:117-170,616-693. No ordering between
   // actors except the guards above. Neither an idle wait nor a retry is work.
   action advance(fault: bool): bool = any {
     all { pool != "off", f' = f, g' = g, h' = h, any { runPool, throwCaller, invokeWorker } },
@@ -231,9 +231,9 @@ module pleHostUmaRing {
     } },
   }
   val terminal = f.closing == "joined" or Set("returned", "expired").contains(pool)
-  // ple_host.h:108,240. ITF traces may stutter after the last join.
+  // ple_host.h:143,297. ITF traces may stutter after the last join.
   action idle = all { terminal, f' = f, g' = g, h' = h, pool' = pool }
-  // engine.hip:914-923; uma_ring.h:60-70. The draw biases sampling toward
+  // engine.hip:910-919; uma_ring.h:60-70. The draw biases sampling toward
   // complete forwards. Zero enables every edge, including early shutdown,
   // producer failure and expiry of the poll budget before publication.
   action progress = advance(true)
@@ -271,7 +271,7 @@ module pleHostUmaRing {
   val witnessIssuedDuringPause = not(h.conflict)
   val witnessForgotten = h.out <= LIMIT
   val witnessRetired = not(h.batch == 2 and h.left == 2 and h.out == 1 and h.sent == 1)
-  val witnessEscaped = pool != "expired"
+  val witnessWaitingJoin = pool != "waiting"
   val witnessWorkerReturned = pool != "workerDone"
   val witnessJoined = f.closing != "joined"
 }

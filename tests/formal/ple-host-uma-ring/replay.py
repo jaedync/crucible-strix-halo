@@ -103,16 +103,16 @@ def run(program, wire):
         )
 
 
-def run_live_uaf_repro(program):
+def run_join_on_throw_check(program):
     result = subprocess.run(
-        [str(program), '--repro-uaf'],
+        [str(program), '--verify-join-on-throw'],
         text=True,
         capture_output=True,
         timeout=30,
         check=False,
     )
-    ok = result.returncode != 0 and 'heap-use-after-free' in result.stderr
-    return ok, result.returncode, result.stderr
+    ok = result.returncode == 0 and 'PASS join_on_throw:' in result.stdout
+    return ok, result.returncode, result.stdout, result.stderr
 
 
 def main():
@@ -121,7 +121,8 @@ def main():
     parser.add_argument('--traces', type=Path, default=HERE / 'traces.itf.jsonl.gz')
     parser.add_argument('--build', type=Path, help='Keep the compiled executable in this folder.')
     parser.add_argument('--sanitizer', choices=('asan', 'tsan', 'none'), default='asan')
-    parser.add_argument('--repro-uaf', action='store_true', help='Also run live ASan UAF repro for GatherPool::Run.')
+    parser.add_argument('--verify-join-on-throw', action='store_true',
+                        help='Also run live GatherPool::Run join-on-throw check.')
     args = parser.parse_args()
     if args.engine.resolve().name != 'engine':
         parser.error('--engine must name the engine folder in a source tree.')
@@ -136,14 +137,12 @@ def main():
         if result.returncode:
             sys.stderr.write(result.stderr[-5000:])
             return result.returncode
-        if args.repro_uaf:
-            if args.sanitizer != 'asan':
-                parser.error('--repro-uaf requires --sanitizer=asan')
-            ok, rc, err = run_live_uaf_repro(program)
+        if args.verify_join_on_throw:
+            ok, rc, out, err = run_join_on_throw_check(program)
+            sys.stdout.write(out)
             if not ok:
-                sys.stderr.write(f'FAIL live UAF repro did not trigger ASan heap-use-after-free (rc={rc})\n{err[-2000:]}\n')
+                sys.stderr.write(f'FAIL join-on-throw check failed (rc={rc})\n{err[-2000:]}\n')
                 return 1
-            print('PASS live_uaf_repro: GatherPool::Run triggered AddressSanitizer heap-use-after-free', flush=True)
     return 0
 
 

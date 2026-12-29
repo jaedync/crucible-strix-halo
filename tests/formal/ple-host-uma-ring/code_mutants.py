@@ -80,6 +80,11 @@ def mutations():
             'done_.wait(lock, [&] { return pending_ == 0; });',
             '(void)pending_;',
         ),
+        'ple-pool-no-join-on-throw': (
+            PLE_HOST,
+            'RunPart(job, 0);',
+            'job(0);',
+        ),
         'ple-hint-skip-stop': (
             PLE_HOST,
             '      if (hint_stop_) return;\n      if (const int running = gathers_.load()) {',
