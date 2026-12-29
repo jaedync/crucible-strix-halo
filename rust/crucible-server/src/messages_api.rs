@@ -425,7 +425,7 @@ impl Adapter for Messages {
     }
     fn prompt_request(&self, mut request: Request, api_body: &Value) -> Result<Request, ApiError> {
         request.cache_breakpoints =
-            anthropic::extract_cache_breakpoints_with_messages(api_body, &request.messages);
+            anthropic::try_extract_cache_breakpoints_with_messages(api_body, &request.messages)?;
         Ok(request)
     }
     /// output(handler, service, request, prompt_ids): the sink of the request's CompletionResponse.
@@ -1048,5 +1048,37 @@ event: message_stop\ndata: {{\"type\": \"message_stop\"}}\n\n"
                 crate::request::CacheBreakpoint::Message(2),
             ]
         );
+    }
+
+    #[test]
+    fn prompt_request_handles_large_reordered_tool_results_and_rejects_overflow() {
+        use crate::request::CacheBreakpoint::Message;
+        const RESULTS: usize = 4_096;
+        let body = |marked: &[usize]| {
+            let mut blocks: Vec<Value> = (0..RESULTS)
+                .map(|i| Value::Dict(dict! {"type" => "tool_result", "tool_use_id" => format!("call_{i}")}))
+                .collect();
+            for &at in marked {
+                let Value::Dict(block) = &mut blocks[at] else { unreachable!("a block is a dict") };
+                block.insert("cache_control".into(), Value::Dict(dict! {"type" => "ephemeral"}));
+            }
+            let turn = |content: Value| Value::Dict(dict! {"role" => "user", "content" => content});
+            Value::Dict(dict! {"messages" => vec![turn(Value::str("start")), turn(Value::List(blocks))]})
+        };
+        let mut request = Request::new("chat", "m", 16, 0);
+        request.messages.push(Value::Dict(dict! {"role" => "user", "content" => "start"}));
+        request.messages.extend(
+            (0..RESULTS)
+                .rev()
+                .map(|i| Value::Dict(dict! {"role" => "tool", "tool_call_id" => format!("call_{i}"), "content" => ""})),
+        );
+        let run = |marked: &[usize]| adapter().prompt_request(request.clone(), &body(marked));
+
+        let marked = run(&[0, RESULTS / 2, RESULTS - 1]).expect("three marks");
+        assert_eq!(marked.cache_breakpoints, [Message(0), Message(0), Message(1)]);
+        let sixteen: Vec<usize> = (RESULTS - 16..RESULTS).collect();
+        assert_eq!(run(&sixteen).expect("sixteen marks").cache_breakpoints.len(), 16);
+        let Err(error) = run(&[&[0], &sixteen[..]].concat()) else { panic!("the seventeenth mark must fail") };
+        assert_eq!((error.status, error.param.as_deref()), (400, Some("cache_control")));
     }
 }
