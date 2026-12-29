@@ -218,8 +218,11 @@ inline constexpr size_t kGlm5NextMaxImagePixels = 4194304;
 
 enum class Glm5NextHeadMode { kOff, kAuto, kOn };
 
+// Glm5NextHeadQ2WmmaKernel stages one tile, independent of the shared EXL3 screen.
+inline constexpr int kGlm5HeadScreenMaxRows = 16;
+
 inline constexpr bool UseGlm5NextTargetHead(Glm5NextHeadMode mode, HeadScreenHint hint, int rows) {
-  if (mode == Glm5NextHeadMode::kOff || hint == HeadScreenHint::kExact || rows < 1 || rows > kHeadScreenMaxRows) {
+  if (mode == Glm5NextHeadMode::kOff || hint == HeadScreenHint::kExact || rows < 1 || rows > kGlm5HeadScreenMaxRows) {
     return false;
   }
   // With a shared full projection, sparse K6 reads cost more at wide batches. The crossover depends on B.

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../engine/exl3/head_screen_policy.h"
+#include "../engine/model/glm5next/arena_plan.h"
 
 using namespace crucible;
 
@@ -43,6 +44,11 @@ static void TestSwitchResolution() {
 }
 
 static void TestGeometryAndMemoryBudget() {
+  static_assert(kHeadScreenMaxRows == 32);
+  // GLM's separate WMMA kernel has only one 16-row tile.
+  for (int r = 1; r <= kHeadScreenMaxRows; ++r) {
+    assert(glm5next::UseGlm5NextTargetHead(glm5next::Glm5NextHeadMode::kOn, HeadScreenHint::kTopK, r) == (r <= 16));
+  }
   // Qwen4 (H=2048, V=248320, K=6/8) and Flash-Next (H=2560, V=248320, K=5/6/8) with front_s=1.
   assert(HeadScreenSupportsLinear(2048, 248320, 8, 1));
   assert(HeadScreenSupportsLinear(2048, 248320, 6, 1));
@@ -51,7 +57,7 @@ static void TestGeometryAndMemoryBudget() {
 
   // Inkling keeps engine-order K6 tiles. The physical stride includes padding after the last token.
   assert(HeadScreenWeightBytes(2304, 201088) == 130305024ull);
-  assert(HeadScreenTotalBytes(2304, 201088) == 133182656ull);
+  assert(HeadScreenTotalBytes(2304, 201088) == 136060288ull);
 
   // Rejects unsupported K, non-front order, unsupported H, and oversized vocab.
   assert(!HeadScreenSupportsLinear(2048, 248320, 4, 1));

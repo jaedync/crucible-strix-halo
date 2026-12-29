@@ -353,25 +353,29 @@ __device__ __forceinline__ prefill::H16 HeadScreenUnpackQ2_16(uint32_t w, _Float
   return out;
 }
 
-// Single-pass R = 3..16 FP16 WMMA front-ordered 2-bit screen (16 KiB LDS -> 4 WGs/CU). SCRATCH=0.
-template <int H, bool Conf = false, class... Extra>
+// A second 16-row tile shares the weight loads and Q2 unpack for wide passes.
+template <int H, int RM = 1, bool Conf = false, class... Extra>
 __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
     const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima, Extra... extra) {
+  static_assert(RM == 1 || RM == 2);
   static_assert(sizeof...(Extra) == int(Conf));
   HeadScreenStats stats{extra...};
   constexpr int L = H / 64;
   // The final Inkling chunk contains four groups. Never read past the last input row or weight pair.
   constexpr int kChunks = (L + 7) / 8;
   static_assert(L % 4 == 0);
-  __shared__ __align__(16) _Float16 xs[16][512];  // exact 16 KiB LDS
+  constexpr int kStride = RM * 16;
+  __shared__ __align__(16) _Float16 xs[kStride][512];  // 16 or 32 KiB per block
 
   const int t = static_cast<int>(threadIdx.x);
   const int wave = t >> 5, lane = t & 31, half = lane >> 4, row = lane & 15;
   const int tile = static_cast<int>(blockIdx.x) * 8 + wave;
   const size_t n_tiles = static_cast<size_t>(V >> 4);
   const int r_sw = row & 7;
-  const bool live_a = row < n;
+  bool live_a[RM];
+#pragma unroll
+  for (int rm = 0; rm < RM; ++rm) live_a[rm] = rm * 16 + row < n;
   typedef unsigned U4 __attribute__((ext_vector_type(4)));
 
   auto split_pair = [&](uint4 qpair, uint4& qa, uint4& qb) {
@@ -388,7 +392,7 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
     sb = half ? s : peer;
   };
 
-  prefill::F8 acc = {};
+  prefill::F8 acc[RM] = {};
 #pragma unroll 1
   for (int ch = 0; ch < kChunks; ++ch) {
     const int gp0 = ch * 4;
@@ -427,15 +431,18 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
         const int gl = p * 2 + (idx >> 2);
         const int wi = idx & 3;
         const prefill::H16 bw = HeadScreenUnpackQ2_16(words8[idx], idx < 4 ? sa : sb);
-        prefill::H16 af = {};
-        if (live_a) {
-          const int c0 = gl * 8 + wi * 2;
-          U4* ap = reinterpret_cast<U4*>(&af);
-          ap[0] = *reinterpret_cast<const U4*>(&xs[row][(c0 ^ r_sw) * 8]);
-          ap[1] = *reinterpret_cast<const U4*>(&xs[row][((c0 + 1) ^ r_sw) * 8]);
+        const int c0 = gl * 8 + wi * 2;
+#pragma unroll
+        for (int rm = 0; rm < RM; ++rm) {
+          prefill::H16 af = {};
+          if (live_a[rm]) {
+            U4* ap = reinterpret_cast<U4*>(&af);
+            ap[0] = *reinterpret_cast<const U4*>(&xs[rm * 16 + row][(c0 ^ r_sw) * 8]);
+            ap[1] = *reinterpret_cast<const U4*>(&xs[rm * 16 + row][((c0 + 1) ^ r_sw) * 8]);
+          }
+          acc[rm] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bw, acc[rm]);
+          __builtin_amdgcn_sched_barrier(0);
         }
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bw, acc);
-        __builtin_amdgcn_sched_barrier(0);
       }
       q_cur = q_nxt;
       s_cur = s_nxt;
@@ -443,35 +450,36 @@ __global__ void __launch_bounds__(256) HeadScreenQ2WmmaKernel(
   }
 
   __syncthreads();
-  if constexpr (Conf) {
-    auto* waves = reinterpret_cast<deepconf::Moments<float>*>(&xs[0][0]);
+  float* wave_max = reinterpret_cast<float*>(&xs[0][0]);
+  auto* waves = reinterpret_cast<deepconf::Moments<float>*>(&xs[0][0]);
+#pragma unroll
+  for (int rm = 0; rm < RM; ++rm) {
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
-      const int r = prefill::FragmentRow(z);
-      if (r < n) HeadScreenHalfStats(acc[z], r, waves);
+      const int r = rm * 16 + prefill::FragmentRow(z);
+      if (r >= n) continue;
+      if constexpr (Conf) {
+        HeadScreenHalfStats(acc[rm][z], r, waves);
+      } else {
+        float mx = acc[rm][z];
+        if constexpr (H == kHeadScreenDimInkling2) {
+          if (tile * 16 + row >= kHeadScreenInkling2Tokens) mx = -INFINITY;
+        }
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
+        if (row == 0) wave_max[wave * kStride + r] = mx;
+      }
     }
+  }
+  if constexpr (Conf) {
     HeadScreenBlockStats(waves, n, V >> 7, maxima, stats);
     return;
-  }
-  float* wave_max = reinterpret_cast<float*>(&xs[0][0]);
-#pragma unroll
-  for (int z = 0; z < 8; ++z) {
-    const int r = prefill::FragmentRow(z);
-    if (r < n) {
-      float mx = acc[z];
-      if constexpr (H == kHeadScreenDimInkling2) {
-        if (tile * 16 + row >= kHeadScreenInkling2Tokens) mx = -INFINITY;
-      }
-#pragma unroll
-      for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
-      if (row == 0) wave_max[wave * 16 + r] = mx;
-    }
   }
   __syncthreads();
   if (t < n) {
     float m = -INFINITY;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) m = fmaxf(m, wave_max[w * 16 + t]);
+    for (int w = 0; w < 8; ++w) m = fmaxf(m, wave_max[w * kStride + t]);
     maxima[static_cast<size_t>(t) * static_cast<size_t>(V >> 7) + blockIdx.x] = m;
   }
 }
@@ -718,6 +726,16 @@ void LaunchHeadScreenLinIn(const float* src, const __half* suh, __half* xh, int 
   HeadScreenLinInKernel<false><<<(waves + 7) / 8, 256, 0, stream>>>(src, suh, xh, I, R);
 }
 
+template <int H, bool Conf = false, class... Extra>
+inline void LaunchHeadScreenQ2Tiles(const uint4* words, const __half* scales, const __half* xh,
+                                    int R, int O, float* maxima, hipStream_t stream, Extra... extra) {
+  const int blocks = O >> 7;
+  if (R == 1) HeadScreenQ2TileVecKernel<H, 1, Conf><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, extra...);
+  else if (R == 2) HeadScreenQ2TileVecKernel<H, 2, Conf><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, extra...);
+  else if (R <= 16) HeadScreenQ2WmmaKernel<H, 1, Conf><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, extra...);
+  else HeadScreenQ2WmmaKernel<H, 2, Conf><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, extra...);
+}
+
 #ifndef MODULAR_BUILD
 inline
 #endif
@@ -726,10 +744,7 @@ void LaunchHeadScreenConfidence(const float* src, const __half* suh, __half* xh,
                                 hipStream_t stream) {
   constexpr int H = kHeadScreenDimQwen4;
   HeadScreenLinInKernel<true><<<R, 512, 0, stream>>>(src, suh, xh, H, R, stats.x_norm_sq);
-  const int blocks = O >> 7;
-  if (R == 1) HeadScreenQ2TileVecKernel<H, 1, true><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, stats);
-  else if (R == 2) HeadScreenQ2TileVecKernel<H, 2, true><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, stats);
-  else HeadScreenQ2WmmaKernel<H, true><<<blocks, 256, 0, stream>>>(words, scales, xh, R, O, maxima, stats);
+  LaunchHeadScreenQ2Tiles<H, true>(words, scales, xh, R, O, maxima, stream, stats);
 }
 
 #ifndef MODULAR_BUILD
@@ -761,26 +776,12 @@ inline
 #endif
 void LaunchHeadScreenQ2Coarse(int I, const uint4* words_t, const __half* scales_t, const __half* xh,
                               int R, int O, float* maxima, hipStream_t stream) {
-  const int n_blocks = O >> 7;
-  if (I == kHeadScreenDimQwen4) {
-    if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimQwen4, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-    else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimQwen4, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-    else HeadScreenQ2WmmaKernel<kHeadScreenDimQwen4><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-  } else if (I == kHeadScreenDimHy4Flash) {
-    constexpr int H = kHeadScreenDimHy4Flash;
-    if (R == 1) HeadScreenQ2TileVecKernel<H, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-    else if (R == 2) HeadScreenQ2TileVecKernel<H, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-    else HeadScreenQ2WmmaKernel<H><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-  } else if (I == kHeadScreenDimInkling2) {
-    if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimInkling2, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-    else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimInkling2, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-    else HeadScreenQ2WmmaKernel<kHeadScreenDimInkling2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-  } else if (I == kHeadScreenDimFlashNext) {
-    if (R == 1) HeadScreenQ2TileVecKernel<kHeadScreenDimFlashNext, 1><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-    else if (R == 2) HeadScreenQ2TileVecKernel<kHeadScreenDimFlashNext, 2><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-    else HeadScreenQ2WmmaKernel<kHeadScreenDimFlashNext><<<n_blocks, 256, 0, stream>>>(words_t, scales_t, xh, R, O, maxima);
-  } else {
-    std::abort();
+  switch (I) {
+    case kHeadScreenDimQwen4: return LaunchHeadScreenQ2Tiles<kHeadScreenDimQwen4>(words_t, scales_t, xh, R, O, maxima, stream);
+    case kHeadScreenDimHy4Flash: return LaunchHeadScreenQ2Tiles<kHeadScreenDimHy4Flash>(words_t, scales_t, xh, R, O, maxima, stream);
+    case kHeadScreenDimInkling2: return LaunchHeadScreenQ2Tiles<kHeadScreenDimInkling2>(words_t, scales_t, xh, R, O, maxima, stream);
+    case kHeadScreenDimFlashNext: return LaunchHeadScreenQ2Tiles<kHeadScreenDimFlashNext>(words_t, scales_t, xh, R, O, maxima, stream);
+    default: std::abort();
   }
 }
 
@@ -829,8 +830,7 @@ void LaunchHeadScreenArgmax(const float* rescored, const int* chosen, int top_b,
 }
 #endif
 
-// Per-stream scratch workspace (~2.8 MB) so Engine::Head (stream 0) and AsyncHead (overlap stream)
-// share read-only HeadScreenWeights without stream contention.
+// Separate workspaces let Engine::Head and AsyncHead share the read-only weights across streams.
 struct HeadScreenWorkspace {
   int I = 0;
   int O = 0;

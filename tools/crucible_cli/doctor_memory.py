@@ -40,7 +40,8 @@ def _hy4flash_memory(pack, total, add):
     fixed = 18_302_720 + 2 * 983_040 + 49_344
     gib = 1 << 30
     resident = text + draft + 422_755_464 + 15 * gib + fixed
-    uma = resident + 2_261_991_168 + 107_285_504 + ((256 + 96) << 20) + 6 * gib
+    screen = 104_398_848 + 32 * 180_416  # Q2 weights plus HeadScreenScratchBytes for 32 rows.
+    uma = resident + 2_261_991_168 + screen + ((256 + 96) << 20) + 6 * gib
     detail = f"1 × 1M reference with vision and {kind} draft: 0 B GPU Engram, 256 MiB host cache; {uma/gib:.3f} GiB UMA."
     if total is None:
         add("memory", "Hy4.1 UMA", "warn", detail + " MemTotal is unavailable.")

@@ -66,7 +66,7 @@ pub const fn head_screen_total_bytes(hidden: u64, vocab: u64) -> u64 {
     let groups = hidden / 64;
     let weights = vocab * groups * (16 + 2);
     let n_blocks = vocab / 128;
-    let scratch = 16 * (n_blocks * 4 + 64 * 4 + 64 * 128 * 4 + 64 * 4 * 128 * 4 + 64 * 4 + hidden * 4);
+    let scratch = 32 * (n_blocks * 4 + 64 * 4 + 64 * 128 * 4 + 64 * 4 * 128 * 4 + 64 * 4 + hidden * 4);
     weights + scratch
 }
 
@@ -2033,7 +2033,7 @@ mod tests {
         fs::write(&index, r#"{"weight_map":{"model.llm.unembed.weight":"dense.safetensors"}}"#).unwrap();
         assert_eq!(measure(false, "1"), 0);
         fs::write(&index, r#"{"weight_map":{"model.llm.unembed.trellis":"head.safetensors"}}"#).unwrap();
-        assert_eq!(measure(false, "auto"), 133_182_656);
+        assert_eq!(measure(false, "auto"), 136_060_288);
         assert_eq!(measure(false, "1"), head_screen_total_bytes(2304, 201_088));
         assert_eq!(measure(false, "0"), 0);
         assert_eq!(measure(true, "1"), 0);

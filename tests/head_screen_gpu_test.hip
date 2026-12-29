@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -175,15 +176,21 @@ void TestShape(int I, int O, int K) {
   HeadScreenWorkspace ws;
   ws.Init(I, O);
 
-  const int rows_to_test[] = {1, 2, 3, 4, 8, 16};
-  for (int R : rows_to_test) {
-    std::vector<float> h_x(static_cast<size_t>(R) * I);
-    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = RandUniform(rng, -0.25f, 0.25f);
-    float* d_x = DevAlloc<float>(h_x.size());
-    __half* d_xh = DevAlloc<__half>(h_x.size());
-    int* d_ids = DevAlloc<int>(R);
-    HIP_OK(hipMemcpy(d_x, h_x.data(), sizeof(float) * h_x.size(), hipMemcpyHostToDevice));
+  static_assert(kHeadScreenMaxRows == 32);
+  std::vector<float> h_x(size_t(kHeadScreenMaxRows) * I);
+  for (float& v : h_x) v = RandUniform(rng, -0.25f, 0.25f);
+  float* d_x = DevAlloc<float>(h_x.size());
+  __half* d_xh = DevAlloc<__half>(h_x.size());
+  int* d_ids = DevAlloc<int>(kHeadScreenMaxRows);
+  HIP_OK(hipMemcpy(d_x, h_x.data(), sizeof(float) * h_x.size(), hipMemcpyHostToDevice));
 
+  // Both halves of a wide pass must match independent single-tile launches, even for a partial tail.
+  std::vector<float> ref_max(size_t(kHeadScreenMaxRows) * n_blocks);
+  for (int off : {0, 16}) {
+    weights.Score(d_x + off * I, d_xh, 16, 64, d_ids, ws);
+    HIP_OK(hipMemcpy(ref_max.data() + off * n_blocks, ws.maxima, 16 * n_blocks * sizeof(float), hipMemcpyDeviceToHost));
+  }
+  for (int R : {1, 2, 3, 4, 8, 16, 17, 24, 31, 32}) {
     const int top_b = (R <= 2) ? 32 : 64;
     weights.Score(d_x, d_xh, R, top_b, d_ids, ws, nullptr);
     HIP_OK(hipGetLastError());
@@ -199,6 +206,10 @@ void TestShape(int I, int O, int K) {
     HIP_OK(hipMemcpy(h_rescored.data(), ws.rescored, sizeof(float) * h_rescored.size(), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(h_ids.data(), d_ids, sizeof(int) * R, hipMemcpyDeviceToHost));
 
+    if (R > 16 && std::memcmp(h_max.data(), ref_max.data(), h_max.size() * sizeof(float)) != 0) {
+      std::fprintf(stderr, "FAIL Q2 maxima differ from 16-row tiles H=%d K=%d R=%d\n", I, K, R);
+      std::exit(1);
+    }
     // Verify SelectTopB matches CPU reference exactly.
     for (int r = 0; r < R; ++r) {
       for (int g = (valid + 127) / 128; g < n_blocks; ++g) {
@@ -262,12 +273,11 @@ void TestShape(int I, int O, int K) {
         std::exit(1);
       }
     }
-
-    HIP_OK(hipFree(d_ids));
-    HIP_OK(hipFree(d_xh));
-    HIP_OK(hipFree(d_x));
   }
 
+  HIP_OK(hipFree(d_ids));
+  HIP_OK(hipFree(d_xh));
+  HIP_OK(hipFree(d_x));
   HIP_OK(hipFree(d_svh));
   HIP_OK(hipFree(d_suh));
   HIP_OK(hipFree(d_tiles));
@@ -472,6 +482,7 @@ int main() {
   TestShape(2048, 16384, 6);
   TestShape(2048, 16384, 5);
   TestShape(2560, 16384, 6);
+  TestShape(3072, 120832, 6);
   static_assert(HeadScreenSupportsEngineOrder(2304, 201088, 6));
   static_assert(!HeadScreenSupportsEngineOrder(2304, 201024, 6));
   static_assert(!HeadScreenSupportsEngineOrder(2304, 201088, 8));

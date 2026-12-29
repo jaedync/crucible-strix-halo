@@ -1,6 +1,7 @@
 //! Pins the UMA sizing of every [`FamilyId`]: measured footprints, budgets, default ladders and startup checks.
 //!
-//! The digests come from the code before the family policy table (980af4f). To find a changed value, set
+//! The baseline predates the family policy table (980af4f). The EXL3 screen now reserves 32 rows.
+//! To find a changed value, set
 //! `CRUCIBLE_UMA_GOLDEN_DIR` to a folder, run this test before and after the change, and compare the files.
 use super::dsv41_sidecar::hex_digest;
 use super::*;
@@ -11,14 +12,14 @@ const GIB: u64 = BYTES_PER_GIB;
 
 // PlanArena (arena_plan.h): Honkware, vision, 4096 prefill rows, 1M resident tokens.
 const HY4FLASH_PLAN: &str = "slots,draft_bytes,weights_bytes,slab_bytes,table_bytes,slot_bytes,rollback_bytes,overflow_bytes,page_staging_bytes,resident_bytes,workspace_bytes,uma_bytes,headroom_bytes
-1,506159694,82838795462,16106127360,49344,17860352,442368,983040,983040,98965240966,2261991168,108146067334,29292886138
-1,1704230480,84036866248,16106127360,49344,17860352,442368,983040,983040,100163311752,2261991168,109344138120,28094815352
-4,506159694,82838795462,16106127360,49344,17860352,442368,3932160,983040,99023098246,2274154752,108216088198,29222865274
-4,1704230480,84036866248,16106127360,49344,17860352,442368,3932160,983040,100221169032,2274154752,109414158984,28024794488
-8,506159694,82838795462,16106127360,49344,17860352,442368,7864320,983040,99100241286,2290372864,108309449350,29129504122
-8,1704230480,84036866248,16106127360,49344,17860352,442368,7864320,983040,100298312072,2290372864,109507520136,27931433336
-16,506159694,82838795462,16106127360,49344,17860352,442368,15728640,983040,99254527366,2322809088,108496171654,28942781818
-16,1704230480,84036866248,16106127360,49344,17860352,442368,15728640,983040,100452598152,2322809088,109694242440,27744711032";
+1,506159694,82838795462,16106127360,49344,17860352,442368,983040,983040,98965240966,2261991168,108148953990,29289999482
+1,1704230480,84036866248,16106127360,49344,17860352,442368,983040,983040,100163311752,2261991168,109347024776,28091928696
+4,506159694,82838795462,16106127360,49344,17860352,442368,3932160,983040,99023098246,2274154752,108218974854,29219978618
+4,1704230480,84036866248,16106127360,49344,17860352,442368,3932160,983040,100221169032,2274154752,109417045640,28021907832
+8,506159694,82838795462,16106127360,49344,17860352,442368,7864320,983040,99100241286,2290372864,108312336006,29126617466
+8,1704230480,84036866248,16106127360,49344,17860352,442368,7864320,983040,100298312072,2290372864,109510406792,27928546680
+16,506159694,82838795462,16106127360,49344,17860352,442368,15728640,983040,99254527366,2322809088,108499058310,28939895162
+16,1704230480,84036866248,16106127360,49344,17860352,442368,15728640,983040,100452598152,2322809088,109697129096,27741824376";
 
 #[test]
 fn glm_vision_admission_matches_the_cpp_scratch_plan() {
@@ -50,7 +51,7 @@ fn hy4flash_matches_every_cpp_plan_column() {
         assert_eq!(actual.as_slice(), expected, "{row}");
         assert_eq!(plan.segments, 64);
         assert_eq!(plan.segment, 251_658_240);
-        assert_eq!(plan.screen, 107_285_504);
+        assert_eq!(plan.screen, 110_172_160);
         assert_eq!(plan.staging, 96 << 20);
         assert_eq!(plan.engram_gpu, 0);
         let pooled = Arena { context: 1 << 20, pooled: 1 << 20, ..req };
@@ -67,9 +68,9 @@ fn hy4flash_matches_every_cpp_plan_column() {
 fn hy4flash_defaults_count_vision_once_at_the_one_million_token_boundary() {
     use memory_fit::hy4flash::Arena;
     let arena = Arena::default();
-    assert_eq!(arena.plan().unwrap().uma, 108_146_067_334);
+    assert_eq!(arena.plan().unwrap().uma, 108_148_953_990);
     // An empty conversation cache still keeps four turn checkpoints. A capture allocates the fifth.
-    let budget = 108_146_067_334 + 5 * 17_766_424_u64;
+    let budget = 108_148_953_990 + 5 * 17_766_424_u64;
     let layout = |draft, cache_mib| {
         Arena { draft, ..arena }.layout(1, 1 << 20, memory_fit::hy4flash::RESERVE_MIB, cache_mib, u64::MAX).plan().unwrap().uma
     };
@@ -314,13 +315,13 @@ const GOLDEN: [(FamilyId, [&str; 3]); 11] = [
     (FamilyId::NemoChonk, ["78f810c0ed764c52", "c64dc107195a4035", "ccdb3f822834e838"]),
     (FamilyId::DeepseekV41, ["f2cca0b7388d8022", "c59af824fbfbf7a5", "6f21ea415e839dad"]),
     (FamilyId::Glm, ["4a7f6c7e0f5203e3", "cc5d04f92b2343c2", "1ed7f245755e8825"]),
-    (FamilyId::Inkling, ["ba17e5e8c71e3826", "dfa70583453b9751", "c797a942a127d188"]),
+    (FamilyId::Inkling, ["ff3289a756f613e0", "dfa70583453b9751", "c797a942a127d188"]),
     (FamilyId::MuseGlimmer, ["8391d121da0aab4f", "365d8ef682084c97", "73c877ce01ea5c2f"]),
-    (FamilyId::Hy4Flash, ["4dc49825bcbde706", "fc24ca012392fcc4", "b143fda4e94047e5"]),
+    (FamilyId::Hy4Flash, ["0b80666e782890e5", "fc24ca012392fcc4", "b143fda4e94047e5"]),
     (FamilyId::Hy4, ["7fe59263a18f3e46", "ae82cf96541da5b8", "ccdb3f822834e838"]),
     (FamilyId::Qwen4Dense, ["dfcd1dcccf936580", "976fdc55a227d2f8", "11c41aa61d0b5474"]),
-    (FamilyId::Qwen4Moe, ["894b47be8017c0c0", "46a6a1f56dcc43fa", "068d1b5e51c90f24"]),
-    (FamilyId::FlashNext, ["a49c1873646f319d", "2294db207a62296c", "4d4f961815a72f74"]),
+    (FamilyId::Qwen4Moe, ["5b04a2e4b9f6fc3c", "46a6a1f56dcc43fa", "068d1b5e51c90f24"]),
+    (FamilyId::FlashNext, ["240cd8e17d92024c", "2294db207a62296c", "4d4f961815a72f74"]),
     (FamilyId::Unknown, ["993c33ca8fdb3aaa", "2294db207a62296c", "10dafea41ee77b0d"]),
 ];
 
@@ -405,13 +406,13 @@ const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 11] = [
     (FamilyId::DeepseekV41, ["3876581e6472546f", "4982a0f1918f9f49"]),
     // The fallback uses the stock vision plan when it cannot read the checkpoint geometry.
     (FamilyId::Glm, ["0005942cabf8698e", "fa70149ea40a9e9c"]),
-    (FamilyId::Inkling, ["33d221d109ba3642", "e907ccda9559d7b5"]),
+    (FamilyId::Inkling, ["8eeafc11a5606169", "f434f132274764ae"]),
     (FamilyId::MuseGlimmer, ["b40c19d96dec108e", "a8b5b3dde39b07ab"]),
-    (FamilyId::Hy4Flash, ["5a766195c16ba9ca", "6fd965c46334a820"]),
+    (FamilyId::Hy4Flash, ["4370134d0d90dbca", "ac5770d2159be081"]),
     (FamilyId::Hy4, ["787292856641f55b", "6e201fed4b59c56f"]),
     (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "b2a233abea451acc"]),
-    (FamilyId::Qwen4Moe, ["6745ede80de197bd", "fba3459eb56ca6c5"]),
-    (FamilyId::FlashNext, ["0fcdd7488abc5726", "86ef0eb2f1baef36"]),
+    (FamilyId::Qwen4Moe, ["365f741eba554d1d", "9bf345a92bd17c39"]),
+    (FamilyId::FlashNext, ["ca248179f7dcf85b", "5d2544fa1d077972"]),
     (FamilyId::Unknown, ["be0bf26ab0d88811", "886fe99ca527880d"]),
 ];
 
