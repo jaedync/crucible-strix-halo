@@ -273,6 +273,12 @@ fn build_response_dict(service: &Service, load_seconds: Option<f64>, runtime_fla
         model.insert("append_op".into(), Value::Bool(ei.append_op));
         model.insert("constraint_ready".into(), Value::Bool(ei.constraint_ready));
         model.insert("state_disk".into(), Value::Bool(ei.state_disk));
+        if let Some(lora) = ei.lora {
+            model.insert("lora_sha256".into(), Value::Str(hex_lower(&lora.sha256)));
+            model.insert("lora_rank".into(), Value::Int(lora.rank));
+            model.insert("lora_registered_modules".into(), Value::Int(lora.registered_modules));
+            model.insert("lora_active_modules".into(), Value::Int(lora.active_modules));
+        }
         if let Some(s) = ei.load_seconds {
             model.insert("engine_load_seconds".into(), Value::Float(round_ms(s)));
         }

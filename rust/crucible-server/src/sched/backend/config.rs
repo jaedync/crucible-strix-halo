@@ -4,6 +4,7 @@ use crate::request::MAX_THINK_MOE_TOP_K;
 use crate::sched::error::{SchedError, SchedResult};
 use crate::sched::family_policy::SchedFamilyPolicy;
 use crate::sched::lines::{self, int_of};
+use crate::traits::LoraIdentity;
 use crucible_chat::Value;
 
 /// server/api.py: ModelInfo (the model fields of the engine's ready event)
@@ -46,6 +47,7 @@ pub struct EngineConfig {
     pub stop_ids: Vec<i64>,
     pub markers: [i64; 3],
     pub engine_id: Option<String>,
+    pub lora: Option<LoraIdentity>,
     pub lookup: i64,
     /// Batch mode with serve --draft-stats (#122)
     pub draft_detail: bool,
@@ -104,6 +106,7 @@ impl Default for EngineConfig {
             stop_ids: STOP_IDS.to_vec(),
             markers: lines::MARKERS,
             engine_id: None,
+            lora: None,
             lookup: LOOKUP_DEPTH,
             draft_detail: false,
             log_prefix_cache: false,
@@ -168,6 +171,29 @@ impl EngineConfig {
     }
 }
 
+fn ready_lora(ready: &Value) -> SchedResult<Option<LoraIdentity>> {
+    let fields = ["lora_sha256", "lora_rank", "lora_registered_modules", "lora_active_modules"];
+    let [sha, rank, registered, active] = fields.map(|key| ready.get(key));
+    let bad = || SchedError::protocol("The engine did not return valid LoRA metadata.");
+    match (sha, rank, registered, active) {
+        (None, None, None, None) => Ok(None),
+        (Some(Value::Str(sha)), Some(Value::Int(rank)), Some(Value::Int(registered)), Some(Value::Int(active)))
+            if sha.len() == 64
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && (1..=256).contains(rank)
+                && (1..=i64::from(i32::MAX)).contains(registered)
+                && (0..=*registered).contains(active) =>
+        {
+            let mut sha256 = [0; 32];
+            for (i, byte) in sha256.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&sha[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+            }
+            Ok(Some(LoraIdentity { sha256, rank: *rank, registered_modules: *registered, active_modules: *active }))
+        }
+        _ => Err(bad()),
+    }
+}
+
 /// server/backend.py: EngineBackend._validate_ready (the checks that every worker makes).
 pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedResult<()> {
     if ready.get("event").and_then(Value::as_str) == Some("admission_refused") {
@@ -179,6 +205,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     if !matches!(ready, Value::Dict(_)) || ready.get("event").and_then(Value::as_str) != Some("ready") || !context_ok {
         return Err(SchedError::protocol("The engine did not return a valid ready event."));
     }
+    config.lora = ready_lora(ready)?;
     config.cache_tail = matches!(ready.get("cache_tail"), Some(Value::Bool(true)));
     if let Some(value) = ready.get("line_bytes") {
         let (low, high) = ENGINE_LINE_BYTES_RANGE;

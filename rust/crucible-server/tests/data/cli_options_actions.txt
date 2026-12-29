@@ -669,7 +669,7 @@
   default: None, default_is_str: false
   metavar: Some("DIR"), choices: None
   convert: None
-  help: Some("Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and adapter_model.safetensors, or a peft/ subdirectory).")
+  help: Some("Load a PEFT LoRA adapter for transformer layers or lm_head on Qwen4 MoE or Flash-Next. Put adapter_config.json and adapter_model.safetensors in DIR or DIR/peft.")
 [96] ablate
   options: ["--ablate"]
   kind: Store, required: false

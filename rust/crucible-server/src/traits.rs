@@ -80,6 +80,15 @@ pub struct Load {
     pub sessions: Option<i64>,
 }
 
+/// A validated, path-free snapshot of the adapter the engine actually loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoraIdentity {
+    pub sha256: [u8; 32],
+    pub rank: i64,
+    pub registered_modules: i64,
+    pub active_modules: i64,
+}
+
 /// Static engine identity reported for `GET /v1/identity` without acquiring scheduler locks.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EngineIdentity {
@@ -95,6 +104,7 @@ pub struct EngineIdentity {
     pub append_op: bool,
     pub constraint_ready: bool,
     pub state_disk: bool,
+    pub lora: Option<LoraIdentity>,
     pub load_seconds: Option<f64>,
 }
 

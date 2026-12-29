@@ -1269,6 +1269,41 @@ fn qsa_checkpoint(tag: &str, model: &str, weights_gib: u64) -> Scratch {
 }
 
 #[test]
+fn lora_direct_start_checks_the_same_memory_boundary_and_requires_valid_files_without_a_probe() {
+    use crate::cli::moe_fit::MoeFit;
+    use crate::cli::uma_fit::{self, HostMemory, MemoryClass, QsaLayout};
+    let dir = crate::testkit::TestDir::checkpoint("lora-direct", FamilyId::FlashNext);
+    dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":21474836480}}"#);
+    let adapter = dir.0.join("adapter");
+    std::fs::create_dir(&adapter).unwrap();
+    let flag = format!("--lora={}", adapter.display());
+    let args = ["crucible-server", dir.0.to_str().unwrap(), "--no-update-check", "--no-vision", "--ctx=8192",
+        "--mtp-window=0", "--prefill=0", "--conversation-cache-mib=2048", "--host-reserve-mib=8192"].map(String::from);
+    let mut invalid = SpyStartup::new(args.to_vec());
+    invalid.argv.push(flag.clone());
+    assert_eq!(main(&mut invalid), Flow::Exit(2));
+    assert!(invalid.stderr.contains("--lora"));
+    uma_fit::lora_tests::write_gate(&adapter, false);
+    let base = MoeFit::resolve(None, Some(0), false);
+    let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run(&dir.0, 0, None, base, false, None).unwrap();
+    for serial in [false, true] {
+        let layout = QsaLayout { streams: 1, ctx: 8192, reserve_mib: 8192, cache_mib: 2048,
+            static_backend: serial, ..Default::default() };
+        let bytes = layout.budget(&dir.0, &fp, storage, moe).total();
+        let host = HostMemory { mem_total_kb: Some(128 << 20), mem_available_kb: Some(120 << 20),
+            hard_cap_kb: Some(bytes.div_ceil(1024)), kfd_gfx: vec![], class: MemoryClass::Full128G };
+        let mut argv = args.to_vec();
+        if serial { argv.push("--serial".into()); }
+        let mut stock = SpyStartup::new(argv.clone()).with_host_memory(host.clone());
+        assert_eq!(main(&mut stock), Flow::Return(0), "{}", stock.stderr);
+        argv.push(flag.clone());
+        let mut adapted = SpyStartup::new(argv).with_host_memory(host);
+        assert_eq!(main(&mut adapted), Flow::Exit(2), "{}", adapted.stderr);
+        assert!(adapted.stderr.contains("UMA memory fit"), "{}", adapted.stderr);
+    }
+}
+
+#[test]
 fn opt_in_unknown_family_keeps_a_valid_preflight_layout() {
     use super::super::uma_fit::{HostMemory, MemoryClass};
     let dir = qsa_checkpoint("fallback", "qwen3_next", 20);

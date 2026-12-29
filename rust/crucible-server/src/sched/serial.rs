@@ -387,6 +387,7 @@ impl Backend for EngineBackend {
             streams: 1,
             prefill_rows: None,
             engine_id: cfg.engine_id.clone(),
+            lora: cfg.lora.clone(),
             kv_pool_op: false,
             append_op: false,
             constraint_ready: cfg.constraint_ready,

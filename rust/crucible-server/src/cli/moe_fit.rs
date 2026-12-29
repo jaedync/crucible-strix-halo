@@ -13,6 +13,7 @@ pub(super) struct MoeFit {
     pub dflash_tree: bool,
     pub serial: bool,
     pub pack: MoePack,
+    pub lora: Option<super::uma_fit::lora::LoraFit>,
     pub muse: Option<super::muse_fit::Draft>,
     pub hy4flash: Option<super::memory_fit::hy4flash::Arena>,
 }

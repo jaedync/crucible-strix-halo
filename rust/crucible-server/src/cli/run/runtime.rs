@@ -53,6 +53,11 @@ fn check_non_nano_uma_fit<S: Startup>(
     expert_stream: Option<&Dsv41ExpertStream>,
     kv_min_segments: u64,
 ) -> Result<(), Flow> {
+    // A missing host memory probe disables sizing, not adapter validation.
+    let lora = args.str("lora")
+        .map(|path| uma_fit::lora::inspect(&m.fs(&path), family.model))
+        .transpose()
+        .map_err(|msg| m.error(&msg))?;
     let Some(host) = m.s.host_memory() else { return Ok(()) };
     let ckpt_path = m.fs(checkpoint);
     let kv_dtype = args.str("kv_cache_dtype");
@@ -62,6 +67,7 @@ fn check_non_nano_uma_fit<S: Startup>(
         args.str("dflash").is_some(),
     )
     .with_tree(args.flag("dflash_tree"));
+    moe_base.lora = lora;
     moe_base.serial = mode.serial;
     moe_base.hy4flash = family.hy4flash;
     if family.model.uma_policy().sizing == crate::cli::family::UmaSizing::MuseGlimmer {

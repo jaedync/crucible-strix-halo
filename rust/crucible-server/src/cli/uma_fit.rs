@@ -19,6 +19,7 @@ use std::path::Path;
 
 mod dsv41_sidecar;
 mod ladders;
+pub(super) mod lora;
 mod qsa;
 pub(super) use qsa::cache_bytes as qsa_cache_bytes;
 mod startup_check;
@@ -1481,6 +1482,8 @@ pub(super) fn glm5next_head_bytes(cfg: &formats::Glm5NextConfig, run: memory_fit
 mod admission_tests;
 #[cfg(test)]
 mod family_golden_tests;
+#[cfg(test)]
+pub(super) mod lora_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1634,7 +1637,11 @@ mod tests {
                 options::Args(options::parser("crucible", "", 80).parse_args(&p.argv[1..]).unwrap())
             };
             let base = prepare(&args);
-            if lora { args.push("--lora=adapter".into()); }
+            if lora {
+                let adapter = dir.join("adapter");
+                lora_tests::write_gate(&adapter, qwen4);
+                args.push(format!("--lora={}", adapter.display()));
+            }
             if ablate { args.push("--ablate=sidecar".into()); }
             let extra = prepare(&args);
             prop_assert_eq!(extra.flag("serial"), serial);

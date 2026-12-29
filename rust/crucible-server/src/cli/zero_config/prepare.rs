@@ -80,6 +80,7 @@ struct ParsedPreFlight {
     prefill_checkpoint_interval: i64,
     dsv41_expert_stream: Option<Dsv41ExpertStream>,
     draft_overlay: Option<PathBuf>,
+    lora: Option<uma_fit::lora::LoraFit>,
     window: i64,
     explicit_window: Option<i64>,
     explicit_margin: Option<i64>,
@@ -149,6 +150,12 @@ fn validate_parsed_preflight(
         Some(window),
         exact,
     )?;
+    let lora = if let Some(raw) = parsed.str("lora") {
+        uma_fit::lora::validate_path(&raw)?;
+        Some(uma_fit::lora::inspect(Path::new(&resolve_cli_path(&raw)?), family)?)
+    } else {
+        None
+    };
     let explicit_margin = parsed.int("prompt_cache_ram_margin_gib");
     if explicit_margin.is_some_and(|g| !(0..=crate::sched::slot_lru::MAX_PROMPT_CACHE_RAM_MARGIN_GIB).contains(&g)) {
         return Err(format!(
@@ -183,6 +190,7 @@ fn validate_parsed_preflight(
         prefill_checkpoint_interval,
         dsv41_expert_stream,
         draft_overlay: draft_overlay.map(PathBuf::from),
+        lora,
         window,
         explicit_window,
         explicit_margin,
@@ -400,6 +408,7 @@ fn resolve_auto_fit_layout(
 ) -> Result<Option<ResolvedAutoFit>, String> {
     let mut moe_base = MoeFit::resolve(parsed.int("moe_top_k"), parsed.int("prefill"), flags.has_dflash)
         .with_tree(parsed.flag("dflash_tree"));
+    moe_base.lora = pf.lora;
     if caps.id.startup_policy().setup == StartupSetup::Dfly {
         moe_base.hy4flash = Some(formats::hy4flash_arena(ckpt, parsed, pf.window)?);
     }
@@ -589,8 +598,9 @@ pub(super) fn prepare_for_backend(
         return Ok(PreparedServe { argv: out, set_ple_host, notes });
     };
     let mut parsed = options::Args(parsed);
-    if family.startup_policy().setup == StartupSetup::Dfly || ["mtp", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier"]
-        .iter().any(|key| !parsed.get(key).is_none())
+    if family.startup_policy().setup == StartupSetup::Dfly
+        || ["mtp", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier", "lora"]
+            .iter().any(|key| !parsed.get(key).is_none())
     {
         crate::cli::run::validate_family_flags(family, &parsed)?;
         for key in ["mtp", "engram_dir"] {
