@@ -1,5 +1,8 @@
 // an incremental save (ConversationStateIO::Save with a base) gives the same bytes as a full save, and a
 // restore of it writes the same device bytes. Fake device memory, as compact_snapshot_cache_test.
+#ifndef CRUCIBLE_DEBUG_NONFINITE
+#define CRUCIBLE_DEBUG_NONFINITE 2
+#endif
 #include "../engine/gfx1151/limits.h"
 #include "../engine/model/flashnext/geometry.h"
 #include "../engine/runtime/draft_policy.h"
@@ -15,8 +18,37 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <new>
 #include <stdexcept>
+#include <utility>
 #include <vector>
+
+// ASan-safe std::malloc-forwarding OOM injector (same pattern as snapshot_bytes_test.cpp).
+thread_local long allocations_left = -1, allocations_failed = 0;
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (allocations_left == 0) {
+    ++allocations_failed;
+    throw std::bad_alloc();
+  }
+  if (allocations_left > 0) --allocations_left;
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (allocations_left == 0) {
+    ++allocations_failed;
+    return nullptr;
+  }
+  if (allocations_left > 0) --allocations_left;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+struct SpareAllocations {
+  const long left = std::exchange(allocations_left, -1);
+  ~SpareAllocations() { allocations_left = left; }
+};
 using namespace crucible;
 using __half = uint16_t;
 constexpr int kPend = 258;
@@ -33,6 +65,7 @@ bool IsPinned(const void* pointer, size_t count) {
   return false;
 }
 template<class T> int hipHostMalloc(T** output, size_t bytes) {
+  const SpareAllocations spare;
   *output = static_cast<T*>(std::malloc(bytes));
   if (!*output) return 1;
   pinned[uintptr_t(*output)] = bytes;
@@ -49,8 +82,24 @@ int hipMemcpy(void* output, const void* input, size_t bytes, int direction) {
 int hipStreamSynchronize(int stream) { assert(stream == 0); return 0; }
 // Slot checkpoint buffers (slot_checkpoint_io.h): fake device memory.
 constexpr int hipMemcpyDeviceToDevice = 2;
-int hipMalloc(uint8_t** output, size_t bytes) { *output = static_cast<uint8_t*>(std::malloc(bytes)); return *output ? 0 : 1; }
-int hipFree(void* pointer) { std::free(pointer); return 0; }
+int live_device_allocs = 0;
+bool fail_memset = false;
+int hipMalloc(uint8_t** output, size_t bytes) {
+  *output = static_cast<uint8_t*>(std::malloc(bytes));
+  if (!*output) return 1;
+  ++live_device_allocs;
+  return 0;
+}
+int hipFree(void* pointer) {
+  if (pointer) --live_device_allocs;
+  std::free(pointer);
+  return 0;
+}
+int hipMemset(void* pointer, int value, size_t bytes) {
+  if (fail_memset) throw std::runtime_error("injected checkpoint memset failure");
+  std::memset(pointer, value, bytes);
+  return 0;
+}
 int fail_after = -1;
 int hipMemcpyAsync(void* output, const void* input, size_t bytes, int direction, int stream) {
   if (fail_after >= 0 && fail_after-- == 0) throw std::runtime_error("injected checkpoint transfer failure");
@@ -698,8 +747,85 @@ void CheckpointPublication() {
   assert(target.hist == point.hist && SlotBytes(target).SameGdn(SlotBytes(donor)));
 }
 
+// PR-T1a: Buffer constructor must free hipMalloc memory if hipMemset throws, and CopyPointTo/Restore
+// must perform every host allocation before mutating target device state or history.
+void TestSlotCheckpointBufferMemsetLeakAndCopyPointToOom() {
+  const int before_allocs = live_device_allocs;
+  fail_memset = true;
+  bool threw_memset = false;
+  try {
+    SlotCheckpointIO::Buffer leaked(4096);
+  } catch (const std::runtime_error&) {
+    threw_memset = true;
+  }
+  fail_memset = false;
+  assert(threw_memset && live_device_allocs == before_allocs);
+
+  Engine e;
+  e.sequences_.push_back(std::make_unique<SequenceState>(512, false, false));
+  e.sequences_.push_back(std::make_unique<SequenceState>(512, false, false));
+  auto& donor = *e.sequences_[0];
+  auto& target = *e.sequences_[1];
+  constexpr size_t kPoint = 236;
+  Forward(donor, 0, kPoint, 1);
+  SlotCheckpointIO::Buffer buf(SlotCheckpointIO::Bytes(donor));
+  SlotCheckpointIO::Save(donor, buf);
+  const SlotCheckpoint point{donor.hist, {}, 0, false, CheckpointKind::Pre, 1, {}};
+  Forward(donor, kPoint, 400, 3);
+
+  // Shorter target history forces target.hist = point.hist to allocate on copy.
+  Forward(target, 0, 64, 7);
+  target.hist.shrink_to_fit();
+  const SlotBytes before_target(target);
+  size_t copy_ooms = 0;
+  for (long after = 0;; ++after) {
+    bool ok = false;
+    allocations_failed = 0;
+    allocations_left = after;
+    try {
+      SlotCheckpointIO::CopyPointTo(donor, buf, point, target);
+      ok = true;
+    } catch (const std::bad_alloc&) {
+      ++copy_ooms;
+    }
+    allocations_left = -1;
+    if (!ok) {
+      assert(SlotBytes(target) == before_target);
+    } else {
+      assert(target.hist == point.hist);
+      break;
+    }
+  }
+  assert(copy_ooms > 0);
+
+  // Restore OOM sweep: every bad_alloc must leave donor unchanged; final unthrottled call succeeds.
+  const SlotBytes before_donor(donor);
+  size_t restore_ooms = 0;
+  for (long after = 0;; ++after) {
+    bool ok = false;
+    allocations_failed = 0;
+    allocations_left = after;
+    try {
+      SlotCheckpointIO::Restore(donor, buf, point);
+      ok = true;
+    } catch (const std::bad_alloc&) {
+      ++restore_ooms;
+    }
+    allocations_left = -1;
+    if (!ok) {
+      assert(SlotBytes(donor) == before_donor);
+    } else {
+      assert(donor.hist == point.hist);
+      break;
+    }
+  }
+  assert(restore_ooms > 0);
+  assert(SlotBytes(target).SameGdn(SlotBytes(donor)));
+}
+
 #ifndef TAIL_INCR_TEST_NO_MAIN
 int main() {
+  TestSlotCheckpointBufferMemsetLeakAndCopyPointToOom();
   CheckpointPublication();
   SaveKeepsTheTail();
   for (bool compact : {false, true})
