@@ -115,15 +115,30 @@ fn a_thought_that_opens_above_the_cap_closes_at_once() {
     }
 }
 
-/// An open call in a thought is not a thought that the server can close (native_close.rs).
+/// An open call inside an unclosed thought obeys think_cap and ThinkingLoopGuard until [/THINK].
 #[test]
-fn an_open_call_in_a_thought_runs_to_its_end() {
+fn an_open_call_in_a_thought_obeys_think_cap_and_loop_guard() {
     let tools = r#","tools":[{"type":"function","function":{"name":"ping"}}]"#;
     let head = ["[THINK]", "a", "[TOOL_CALLS]", "ping", "[ARGS]", "{}"];
     for stream in [false, true] {
-        let run = run_jobs(stream, 200, 180, tools, &[job(&head, &looped(200), "length")]);
-        assert_eq!(run.seen.lock().unwrap().len(), 1);
-        assert_eq!(run.reason, "length");
+        // Explicit max_thinking_tokens cap closes the open call inside [THINK] and flushes rehearsal.
+        let run = run_with(
+            stream,
+            200,
+            ServiceOptions::default(),
+            &format!(r#"{tools},"max_thinking_tokens":20"#),
+            &[job(&head, &words(200), "length"), answer()],
+        );
+        check(&run, 2, "Done.", "stop", "max_thinking_tokens closes call in thought");
+        assert_eq!(int(&run, "reasoning_closed_at"), Some(20));
+        assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("max_thinking_tokens"));
+        assert!(run.reasoning.contains("[TOOL_CALLS]ping[ARGS]{}") && run.reasoning.ends_with(CLOSED));
+
+        // ThinkingLoopGuard closes a looping call inside [THINK] when no cap is set.
+        let run = run_jobs(stream, 700, 0, tools, &[job(&head, &looped(700), "length"), answer()]);
+        check(&run, 2, "Done.", "stop", "loop guard closes looping call in thought");
+        assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("loop_guard"));
+        assert!(run.reasoning.contains("[TOOL_CALLS]ping[ARGS]{}") && run.reasoning.ends_with(CLOSED));
     }
 }
 
@@ -209,7 +224,7 @@ fn permitted(jobs: &[Vec<String>], limits: &Limits) -> (Vec<String>, usize) {
             }
             let was = channel;
             channel = channel_after(was, piece, limits.tools);
-            let thinking = |c| matches!(c, Channel::Thought | Channel::PendingText);
+            let thinking = |c| matches!(c, Channel::Thought | Channel::PendingText | Channel::Call { in_thought: true });
             if thinking(was) && thinking(channel) && (was, channel) != (Channel::PendingText, Channel::Thought) {
                 thought.push(piece.as_str());
             } else {

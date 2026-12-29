@@ -1,7 +1,10 @@
 //! The Qwen4 tool-call parsers of server/qwen4_format.py: schema-aware parameter typing (_schema_type,
 //! decode_parameter_value), the final parser of Qwen4ToolOutput (parse_qwen4_function), the standalone detector
 //! (Qwen4ToolParser) and parse_assistant_response_ids.
-use super::frame::{match_at, Definitions, FUNCTION, PARAMETER, PARAMETER_CLOSE, PARAMETER_OPEN};
+use super::frame::{
+    count_scan, find_counted, match_at, Definitions, FUNCTION, FUNCTION_CLOSE, FUNCTION_OPEN, PARAMETER,
+    PARAMETER_CLOSE, PARAMETER_OPEN,
+};
 use super::output::{checked_value, parse_parameters_loop, strict_json, unchecked, Soft, CHECKPOINT};
 use super::schema::{nested_past_limit, resolve, types, WorkBudget};
 use super::{malformed, ToolError, ToolResult};
@@ -491,11 +494,62 @@ fn partial_open_suffix(text: &str) -> usize {
     super::held_suffix(text, &[TOOL_CALL_OPEN])
 }
 
+const NL_PARAM_CLOSE: &str = "\n</parameter>";
+const CALL_TAGS: [&str; 3] = [PARAMETER_OPEN, FUNCTION_CLOSE, TOOL_CALL_OPEN];
+
+#[derive(Clone, Debug)]
+struct OpenParam {
+    value: usize,
+    lines: Option<bool>,
+    scan: usize,
+}
+
+#[derive(Clone, Debug)]
+enum Qwen4ScanState {
+    SeekHead {
+        scan: usize,
+    },
+    InCall {
+        tag_scan: usize,
+        pending_scan: usize,
+        joined: bool,
+        param: Option<OpenParam>,
+    },
+}
+
+impl Default for Qwen4ScanState {
+    fn default() -> Self {
+        Self::SeekHead { scan: 0 }
+    }
+}
+
+/// Find the first byte in `['<', '>', '\r', '\n']` in `text[from..]`, counting scanned bytes.
+fn find_name_delim(text: &str, from: usize) -> Option<(usize, u8)> {
+    let slice = &text.as_bytes()[from..];
+    for (i, &b) in slice.iter().enumerate() {
+        if matches!(b, b'<' | b'>' | b'\r' | b'\n') {
+            count_scan(i + 1);
+            return Some((from + i, b));
+        }
+    }
+    count_scan(slice.len());
+    None
+}
+
+/// Optional `\r?\n` length at the start of `text`, or `None` when a partial CRLF must wait.
+fn opt_newline(text: &str, finished: bool) -> Option<usize> {
+    if (text.is_empty() || text == "\r") && !finished {
+        return None;
+    }
+    Some(if text.starts_with("\r\n") { 2 } else if text.starts_with('\n') { 1 } else { 0 })
+}
+
 /// Qwen4ToolParser: the standalone batch and streaming Qwen4 XML tool parser (qwen4_detector.py without SGLang).
 #[derive(Clone, Debug, Default)]
 pub struct Qwen4ToolParser {
     buffer: String,
-    normal_pos: usize,
+    seen_open: bool,
+    scan: Qwen4ScanState,
     /// The index of the last call sent (-1: none).
     pub current_tool_id: i64,
     pub prev_tool_call_arr: Vec<(String, Dict)>,
@@ -509,6 +563,10 @@ impl Qwen4ToolParser {
 
     pub fn has_tool_call(text: &str) -> bool {
         text.contains(TOOL_CALL_OPEN)
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffer.len()
     }
 
     pub fn detect_and_parse(text: &str, tools: &[Value]) -> ToolResult<StreamingParseResult> {
@@ -527,30 +585,266 @@ impl Qwen4ToolParser {
         Ok(StreamingParseResult { normal_text: text[..open].to_string(), calls })
     }
 
-    fn emit_normal(&mut self, limit: Option<usize>) -> String {
-        let limit = limit.unwrap_or_else(|| self.buffer.len() - partial_open_suffix(&self.buffer));
-        if limit <= self.normal_pos {
-            return String::new();
-        }
-        let text = self.buffer[self.normal_pos..limit].to_string();
-        self.normal_pos = limit;
-        text
-    }
-
     pub fn parse_streaming_increment(&mut self, new_text: &str, tools: &[Value]) -> ToolResult<StreamingParseResult> {
         self.buffer.push_str(new_text);
         self.read(tools, false)
     }
 
     fn read(&mut self, tools: &[Value], finished: bool) -> ToolResult<StreamingParseResult> {
-        let Some(open) = self.buffer.find(TOOL_CALL_OPEN) else {
-            return Ok(StreamingParseResult { normal_text: self.emit_normal(None), calls: Vec::new() });
-        };
-        let normal_text = self.emit_normal(Some(open));
+        let mut normal_text = String::new();
+        if !self.seen_open {
+            if let Some(open) = find_counted(&self.buffer, TOOL_CALL_OPEN) {
+                normal_text = self.buffer[..open].to_string();
+                self.buffer.drain(..open);
+                self.seen_open = true;
+                self.scan = Qwen4ScanState::SeekHead { scan: 0 };
+            } else {
+                let emit = if finished { self.buffer.len() } else { self.buffer.len() - partial_open_suffix(&self.buffer) };
+                if emit > 0 {
+                    normal_text = self.buffer[..emit].to_string();
+                    self.buffer.drain(..emit);
+                }
+                return Ok(StreamingParseResult { normal_text, calls: Vec::new() });
+            }
+        }
         let mut calls = Vec::new();
-        let parsed = detector_calls(&self.buffer[open..], tools, finished)?;
-        let skip = usize::try_from(self.current_tool_id + 1).expect("at least -1");
-        for (name, arguments) in parsed.into_iter().skip(skip) {
+        while self.step_calls(tools, finished, &mut calls)? {}
+        Ok(StreamingParseResult { normal_text, calls })
+    }
+
+    fn step_calls(&mut self, tools: &[Value], finished: bool, calls: &mut Vec<ToolCallItem>) -> ToolResult<bool> {
+        match &self.scan {
+            Qwen4ScanState::SeekHead { .. } => Ok(self.seek_head(finished)),
+            Qwen4ScanState::InCall { param: Some(_), .. } => Ok(self.step_open_param(finished)),
+            Qwen4ScanState::InCall { param: None, .. } => self.step_in_call(tools, finished, calls),
+        }
+    }
+
+    fn seek_head(&mut self, finished: bool) -> bool {
+        let Qwen4ScanState::SeekHead { mut scan } = self.scan else { unreachable!() };
+        if !self.buffer.starts_with(TOOL_CALL_OPEN) {
+            if let Some(open) = find_counted(&self.buffer, TOOL_CALL_OPEN) {
+                self.buffer.drain(..open);
+                scan = 0;
+            } else {
+                let drop_len =
+                    if finished { self.buffer.len() } else { self.buffer.len() - partial_open_suffix(&self.buffer) };
+                self.buffer.drain(..drop_len);
+                self.scan = Qwen4ScanState::SeekHead { scan: 0 };
+                return false;
+            }
+        }
+        let after = &self.buffer[TOOL_CALL_OPEN.len()..];
+        let Some(nl) = opt_newline(after, finished) else {
+            self.scan = Qwen4ScanState::SeekHead { scan };
+            return false;
+        };
+        let tail = &after[nl..];
+        if !tail.starts_with(FUNCTION_OPEN) {
+            if !finished && FUNCTION_OPEN.starts_with(tail) {
+                self.scan = Qwen4ScanState::SeekHead { scan };
+                return false;
+            }
+            self.buffer.drain(..TOOL_CALL_OPEN.len());
+            self.scan = Qwen4ScanState::SeekHead { scan: 0 };
+            return true;
+        }
+        let name_start = TOOL_CALL_OPEN.len() + nl + FUNCTION_OPEN.len();
+        match find_name_delim(&self.buffer, scan.max(name_start)) {
+            Some((gt, b'>')) => {
+                self.scan = Qwen4ScanState::InCall { tag_scan: gt + 1, pending_scan: 0, joined: false, param: None };
+                true
+            }
+            Some((bad, _)) => {
+                self.buffer.drain(..bad);
+                self.scan = Qwen4ScanState::SeekHead { scan: 0 };
+                true
+            }
+            None => {
+                if finished {
+                    self.buffer.clear();
+                    self.scan = Qwen4ScanState::SeekHead { scan: 0 };
+                } else {
+                    self.scan = Qwen4ScanState::SeekHead { scan: self.buffer.len() };
+                }
+                false
+            }
+        }
+    }
+
+    fn step_open_param(&mut self, finished: bool) -> bool {
+        let Qwen4ScanState::InCall { tag_scan, pending_scan, joined, param } = &mut self.scan else {
+            unreachable!()
+        };
+        let open = param.as_mut().expect("open parameter");
+        if open.lines.is_none() {
+            if open.value < self.buffer.len() {
+                open.lines = Some(self.buffer[open.value..].starts_with(['\r', '\n']));
+            } else if finished {
+                open.lines = Some(true);
+            } else {
+                return false;
+            }
+        }
+        let lines = open.lines.expect("resolved");
+        if lines {
+            let from = self.buffer.floor_char_boundary(open.scan.saturating_sub(NL_PARAM_CLOSE.len() - 1)).max(open.value);
+            if let Some(rel) = find_counted(&self.buffer[from..], NL_PARAM_CLOSE) {
+                let nl_end = from + rel;
+                if !CALL_IN_VALUE.is_match(&self.buffer[open.value..nl_end]) {
+                    *tag_scan = nl_end + NL_PARAM_CLOSE.len();
+                    *pending_scan = 0;
+                    *param = None;
+                    return true;
+                }
+                let Some(rel_close) = find_counted(&self.buffer[open.value..], PARAMETER_CLOSE) else { return false };
+                let end = open.value + rel_close;
+                *joined |= CALL_IN_VALUE.is_match(&self.buffer[open.value..end]);
+                *tag_scan = end + PARAMETER_CLOSE.len();
+                *pending_scan = 0;
+                *param = None;
+                return true;
+            }
+            open.scan = self.buffer.len();
+            if !finished {
+                return false;
+            }
+            let Some(rel_close) = find_counted(&self.buffer[open.value..], PARAMETER_CLOSE) else { return false };
+            let end = open.value + rel_close;
+            *joined |= CALL_IN_VALUE.is_match(&self.buffer[open.value..end]);
+            *tag_scan = end + PARAMETER_CLOSE.len();
+            *pending_scan = 0;
+            *param = None;
+            return true;
+        }
+        let from = self.buffer.floor_char_boundary(open.scan.saturating_sub(PARAMETER_CLOSE.len() - 1)).max(open.value);
+        let Some(rel_close) = find_counted(&self.buffer[from..], PARAMETER_CLOSE) else {
+            open.scan = self.buffer.len();
+            return false;
+        };
+        let end = from + rel_close;
+        *joined |= CALL_IN_VALUE.is_match(&self.buffer[open.value..end]);
+        *tag_scan = end + PARAMETER_CLOSE.len();
+        *pending_scan = 0;
+        *param = None;
+        true
+    }
+
+    fn step_in_call(&mut self, tools: &[Value], finished: bool, calls: &mut Vec<ToolCallItem>) -> ToolResult<bool> {
+        let Qwen4ScanState::InCall { mut tag_scan, mut pending_scan, joined, .. } = self.scan else {
+            unreachable!()
+        };
+        let Some(rel) = find_counted(&self.buffer[tag_scan..], "<") else {
+            self.scan = Qwen4ScanState::InCall { tag_scan: self.buffer.len(), pending_scan: 0, joined, param: None };
+            return Ok(false);
+        };
+        let pos = tag_scan + rel;
+        let tail = &self.buffer[pos..];
+        if tail.starts_with(PARAMETER_OPEN) {
+            let start = pos + PARAMETER_OPEN.len();
+            match find_name_delim(&self.buffer, pending_scan.max(start)) {
+                Some((gt, b'>')) if gt > start => {
+                    let value = gt + 1;
+                    self.scan = Qwen4ScanState::InCall {
+                        tag_scan: value,
+                        pending_scan: 0,
+                        joined,
+                        param: Some(OpenParam { value, lines: None, scan: value }),
+                    };
+                    return Ok(true);
+                }
+                Some((bad, _)) => {
+                    tag_scan = if bad > start { bad } else { start };
+                    pending_scan = 0;
+                }
+                None if finished => {
+                    tag_scan = start;
+                    pending_scan = 0;
+                }
+                None => {
+                    self.scan =
+                        Qwen4ScanState::InCall { tag_scan: pos, pending_scan: self.buffer.len(), joined, param: None };
+                    return Ok(false);
+                }
+            }
+        } else if tail.starts_with(FUNCTION_CLOSE) {
+            let after = &self.buffer[pos + FUNCTION_CLOSE.len()..];
+            let Some(nl) = opt_newline(after, finished) else {
+                self.scan = Qwen4ScanState::InCall { tag_scan: pos, pending_scan: 0, joined, param: None };
+                return Ok(false);
+            };
+            let rest = &after[nl..];
+            if rest.starts_with(TOOL_CALL_CLOSE) {
+                let end = pos + FUNCTION_CLOSE.len() + nl + TOOL_CALL_CLOSE.len();
+                if !joined {
+                    self.emit_call(end, tools, calls)?;
+                }
+                self.buffer.drain(..end);
+                self.scan = Qwen4ScanState::SeekHead { scan: 0 };
+                return Ok(true);
+            }
+            if !finished && TOOL_CALL_CLOSE.starts_with(rest) {
+                self.scan = Qwen4ScanState::InCall { tag_scan: pos, pending_scan: 0, joined, param: None };
+                return Ok(false);
+            }
+            tag_scan = pos + FUNCTION_CLOSE.len();
+            pending_scan = 0;
+        } else if tail.starts_with(TOOL_CALL_OPEN) {
+            let after = &self.buffer[pos + TOOL_CALL_OPEN.len()..];
+            let Some(nl) = opt_newline(after, finished) else {
+                self.scan = Qwen4ScanState::InCall { tag_scan: pos, pending_scan: 0, joined, param: None };
+                return Ok(false);
+            };
+            let rest = &after[nl..];
+            if !rest.starts_with(FUNCTION_OPEN) {
+                if !finished && FUNCTION_OPEN.starts_with(rest) {
+                    self.scan = Qwen4ScanState::InCall { tag_scan: pos, pending_scan: 0, joined, param: None };
+                    return Ok(false);
+                }
+                tag_scan = pos + TOOL_CALL_OPEN.len();
+                pending_scan = 0;
+            } else {
+                let name_start = pos + TOOL_CALL_OPEN.len() + nl + FUNCTION_OPEN.len();
+                match find_name_delim(&self.buffer, pending_scan.max(name_start)) {
+                    Some((_, b'>')) => {
+                        self.buffer.drain(..pos);
+                        self.scan = Qwen4ScanState::SeekHead { scan: 0 };
+                        return Ok(true);
+                    }
+                    Some((bad, _)) => {
+                        tag_scan = bad;
+                        pending_scan = 0;
+                    }
+                    None if finished => {
+                        tag_scan = pos + TOOL_CALL_OPEN.len();
+                        pending_scan = 0;
+                    }
+                    None => {
+                        self.scan = Qwen4ScanState::InCall {
+                            tag_scan: pos,
+                            pending_scan: self.buffer.len(),
+                            joined,
+                            param: None,
+                        };
+                        return Ok(false);
+                    }
+                }
+            }
+        } else if !finished && CALL_TAGS.iter().any(|t| t.starts_with(tail)) {
+            self.scan = Qwen4ScanState::InCall { tag_scan: pos, pending_scan: 0, joined, param: None };
+            return Ok(false);
+        } else {
+            tag_scan = pos + 1;
+            pending_scan = 0;
+        }
+        self.scan = Qwen4ScanState::InCall { tag_scan, pending_scan, joined, param: None };
+        Ok(true)
+    }
+
+    fn emit_call(&mut self, end: usize, tools: &[Value], calls: &mut Vec<ToolCallItem>) -> ToolResult<()> {
+        let Some(caps) = TOOLCALL_FULL.captures(&self.buffer[..end]) else { return Ok(()) };
+        let (name, body) = capture_pair(&caps, "name", "body");
+        if let Some((name, arguments)) = decode_detector_call(name, body, tools)? {
             self.current_tool_id += 1;
             let parameters = pyjson::dumps(&Value::Dict(arguments.clone()));
             self.streamed_args_for_tool.push(parameters.clone());
@@ -558,16 +852,11 @@ impl Qwen4ToolParser {
             let tool_index = usize::try_from(self.current_tool_id).expect("non-negative");
             calls.push(ToolCallItem { tool_index, name, parameters });
         }
-        Ok(StreamingParseResult { normal_text, calls })
+        Ok(())
     }
 
     pub fn finish(&mut self, tools: &[Value]) -> ToolResult<StreamingParseResult> {
-        let mut result = self.read(tools, true)?;
-        if !self.buffer.contains(TOOL_CALL_OPEN) {
-            result.normal_text.push_str(&self.buffer[self.normal_pos..]);
-            self.normal_pos = self.buffer.len();
-        }
-        Ok(result)
+        self.read(tools, true)
     }
 }
 

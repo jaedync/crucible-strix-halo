@@ -53,9 +53,21 @@ pub(crate) struct Wave {
 pub(crate) struct Batch {
     pub ids: Vec<i64>,
     pub requests: Vec<Request>,
+    pub extra: usize,
     pub cues: Vec<Vec<i64>>,
     pub cap: ThinkCap,
     pub options: Dict,
+}
+
+impl Batch {
+    /// Opening requests reserve `max_tokens + extra` so heterogeneous slot classes fit the cue append in-place.
+    pub fn opening_requests(&self) -> Vec<Request> {
+        if self.extra == 0 {
+            return self.requests.clone();
+        }
+        let extra = i64::try_from(self.extra).unwrap_or(i64::MAX);
+        self.requests.iter().map(|r| Request { max_tokens: r.max_tokens.saturating_add(extra), ..r.clone() }).collect()
+    }
 }
 
 fn no_room() -> ApiError {
@@ -139,7 +151,7 @@ impl Wave {
         let mut options = crate::dict! {"log_turn" => false, "crucible_confidence" => true};
         service.phase_options(&requests[0], &mut options);
         options.shift_remove("thinking_dry");
-        Ok(Batch { ids, requests, cues, cap, options })
+        Ok(Batch { ids, requests, extra, cues, cap, options })
     }
 
     fn rows(&self, request: &Request, sampling: Sampling) -> Vec<Request> {

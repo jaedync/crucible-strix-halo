@@ -347,3 +347,39 @@ fn no_streamed_prefix_can_make_the_next_request_fail() {
     }
     assert!(checked > 0);
 }
+
+#[test]
+fn hy4_stream_long_key_and_embedded_arg_value_end_scan_linearly() {
+    // (a) 32 KiB key fed in 16-byte chunks into hy4_key.
+    let long_key = "k".repeat(32_768);
+    let key_input = block(&[call("free", &[(&long_key, "42")])], "");
+    let key_chunks: Vec<String> = key_input
+        .as_bytes()
+        .chunks(16)
+        .map(|b| std::str::from_utf8(b).unwrap().to_string())
+        .collect();
+    let r_key = run(&key_chunks, &[]);
+    assert_eq!(r_key.reason, "tool_calls");
+    let joined_key = joined_calls(&r_key.deltas);
+    let expected_key = r_key.message.get("tool_calls").and_then(Value::as_list).unwrap()[0].clone();
+    assert_eq!(joined_key.len(), 1);
+    assert_eq!(joined_key[0].1, "free");
+    assert_eq!(joined_key[0].2, field(&expected_key, "arguments"));
+
+    // (b) Strict JSON object containing 2,000 literal `</arg_value:opensource>` tokens.
+    let embedded = ARG_VALUE_END.repeat(2_000);
+    let obj_val = format!(r#"{{"s":"{embedded}"}}"#);
+    let obj_input = block(&[call("put", &[("text", "ok"), ("obj", &obj_val)])], "");
+    let obj_chunks: Vec<String> = obj_input
+        .as_bytes()
+        .chunks(ARG_VALUE_END.len())
+        .map(|b| std::str::from_utf8(b).unwrap().to_string())
+        .collect();
+    let r_obj = run(&obj_chunks, &[]);
+    assert_eq!(r_obj.reason, "tool_calls");
+    let joined_obj = joined_calls(&r_obj.deltas);
+    let expected_obj = r_obj.message.get("tool_calls").and_then(Value::as_list).unwrap()[0].clone();
+    assert_eq!(joined_obj.len(), 1);
+    assert_eq!(joined_obj[0].1, "put");
+    assert_eq!(joined_obj[0].2, field(&expected_obj, "arguments"));
+}

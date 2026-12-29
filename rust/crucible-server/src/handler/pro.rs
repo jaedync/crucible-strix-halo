@@ -35,6 +35,7 @@ struct Worker<'s> {
     group: Arc<choices::Group>,
     request: Request,
     prompt: &'s [i64],
+    extra: usize,
     cap: ThinkCap,
     options: &'s Dict,
     cue: Vec<i64>,
@@ -61,7 +62,11 @@ impl Worker<'_> {
             tx.send(Progress::GrammarReady).map_err(|_| Fail::Gone("BrokenPipeError"))?;
         }
         if let Some(event) = first {
-            h.complete(&request, self.prompt, event, self.options, Some(cap))?;
+            if injected == 0 && self.extra > 0 {
+                h.complete_pro_direct(&request, self.prompt, event, self.options, cap)?;
+            } else {
+                h.complete(&request, self.prompt, event, self.options, Some(cap))?;
+            }
         } else {
             h.end_early("stop", Some(&cap), true, self.prompt)?;
         }
@@ -135,8 +140,8 @@ impl Handler<'_> {
                 return Ok((None, 0));
             }
         }
-        // Never insert a strategy into answer content. A short direct response can close its thought immediately.
-        if !h.out().thinking() {
+        // Never insert a strategy into answer content or an open tool call.
+        if !h.out().thinking() || h.out().held_call().is_some() {
             job.clear_think_cap();
             return Ok((Some(h.wait_event(&job, false)?), 0));
         }
@@ -152,6 +157,133 @@ impl Handler<'_> {
         request.max_tokens += cue.len() as i64;
         cap.tokens += cue.len() as i64;
         Ok((Some(h.wait_event(&next, true)?), cue.len()))
+    }
+
+    fn complete_pro_direct(
+        &mut self,
+        request: &Request,
+        prompt_ids: &[i64],
+        first: Dict,
+        options: &Dict,
+        cap: ThinkCap,
+    ) -> Res<()> {
+        self.with_output(|o, w, _| o.start(w))?;
+        let mut job = self.wire.jobs.last().expect("pro opening job").clone();
+        let mut first_id = if self.wire.jobs.len() > 1 { self.out().ids.len() } else { 0 };
+        let mut prompt_count = prompt_ids.len() + first_id;
+        let mut event = first;
+        let loop_guard_armed = self.guard_active(request);
+        let mut loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
+        let mut tool_guard = self.tool_loop_guard(request);
+        loop {
+            let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
+            let Some(token) = token else {
+                let Some(prompt) = self.resume_bounded(request, prompt_ids, &job, first_id, &event, options)? else {
+                    break;
+                };
+                job = self.wire.jobs.last().expect("resumed job").clone();
+                prompt_count = prompt.len();
+                first_id = self.out().ids.len();
+                event = self.wait_event(&job, true)?;
+                continue;
+            };
+            let is_stop = !request.ignore_eos && self.service.tokenizer.is_stop(token)?;
+            if is_stop {
+                match self.keep_end_of_turn(
+                    request,
+                    prompt_ids,
+                    prompt_count,
+                    &job,
+                    token,
+                    first_id,
+                    options,
+                    Some(&cap),
+                )? {
+                    Some(Outcome::Ended) => return self.end_early("stop", Some(&cap), loop_guard_armed, prompt_ids),
+                    Some(Outcome::Continued) => {
+                        job = self.wire.jobs.last().expect("continued job").clone();
+                        prompt_count = prompt_ids.len() + self.out().ids.len();
+                        first_id = self.out().ids.len();
+                        event = self.wait_event(&job, true)?;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            let was_thinking = self.out().continues_thought(token);
+            let crucible_t = event.get("crucible_t").cloned().unwrap_or(Value::Null);
+            self.with_output(|o, w, s| o.token(w, s, token, crucible_t))?;
+            let now_thinking = self.out().thinking();
+            if now_thinking && !was_thinking {
+                loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
+            }
+            if !now_thinking && !job.think_cap().is_null() {
+                job.clear_think_cap();
+            }
+            if self.out().stopped() {
+                return self.end_early("stop", Some(&cap), loop_guard_armed, prompt_ids);
+            }
+            if !is_stop && now_thinking && self.can_close_thought(request) {
+                let n = self.out().ids.len() as i64;
+                let close = if n >= cap.tokens {
+                    Some((ThinkCap { tokens: n, by: cap.by }, options.clone()))
+                } else if was_thinking {
+                    loop_guard.as_mut().and_then(|g| g.observe(token)).map(|t| {
+                        let req_id = self.wire.request_id();
+                        self.service.emit(&metrics::thinking_loop_guard_line(
+                            &req_id,
+                            n,
+                            t.period,
+                            t.repeats,
+                            t.window_dup,
+                        ));
+                        if !job.think_cap().is_null() {
+                            job.clear_think_cap();
+                        }
+                        let mut opts = options.clone();
+                        opts.insert("log_turn".into(), Value::Bool(false));
+                        (ThinkCap { tokens: n, by: "loop_guard" }, opts)
+                    })
+                } else {
+                    None
+                };
+                if let Some((close_cap, close_opts)) = close {
+                    let Some(prompt) = self.close_thinking(request, prompt_ids, &close_cap, &close_opts)? else {
+                        return self.end_early("length", Some(&cap), loop_guard_armed, prompt_ids);
+                    };
+                    prompt_count = prompt.len();
+                    job = self.wire.jobs.last().expect("closed thought job").clone();
+                    first_id = self.out().ids.len();
+                }
+            }
+            if !is_stop {
+                if let Some(done) = self.end_tool_loop(&mut tool_guard, request, &job, token) {
+                    event = done;
+                    break;
+                }
+                // Path B kept the opening engine job sized for `budget + extra`; stop at exact `request.max_tokens`.
+                if self.wire.jobs.len() == 1 && self.out().ids.len() as i64 >= request.max_tokens {
+                    job.cancel();
+                    return self.end_early("length", Some(&cap), loop_guard_armed, prompt_ids);
+                }
+            }
+            let first_wait = first_id != 0 && self.out().ids.len() == first_id;
+            event = self.wait_event(&job, first_wait)?;
+        }
+        let mut end = self.with_output(|o, _, s| o.conclude(s, &event));
+        if let Ok(first) = &end {
+            if let Some((done, retried)) = self.retry_tool_call(request, prompt_ids, options, &event, first)? {
+                (event, end) = (done, Ok(retried));
+                first_id = self.out().ids.len();
+            }
+        }
+        self.tracked.settle()?;
+        self.log_turn(Some(&cap), loop_guard_armed, prompt_ids, &event);
+        let end = end?;
+        if first_id != 0 || self.out().looped {
+            event = self.opened_count(event, prompt_ids);
+        }
+        self.with_output(|o, w, s| o.deliver(w, s, &event, end))
     }
 }
 
@@ -260,7 +392,8 @@ impl Handler<'_> {
             self.tracked.start(&mut options)?;
         }
         let service = self.service;
-        let jobs = service.backend.submit_choices(&batch.ids, &batch.requests, &options, &mut || self.caller_gone())?;
+        let opening = batch.opening_requests();
+        let jobs = service.backend.submit_choices(&batch.ids, &opening, &options, &mut || self.caller_gone())?;
         let guard = Jobs::default();
         for job in &jobs {
             guard.group.add(job);
@@ -315,6 +448,7 @@ impl Handler<'_> {
             group: guard.group.clone(),
             request: batch.requests[index].clone(),
             prompt: &batch.ids,
+            extra: batch.extra,
             cap: batch.cap.clone(),
             options: &batch.options,
             cue: batch.cues[index].clone(),

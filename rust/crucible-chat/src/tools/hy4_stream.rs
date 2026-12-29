@@ -7,17 +7,16 @@
 //! text that the final parser can read in another way, the stream stops; finish then decides the response.
 //!
 //! As vLLM hy_v4_tool_parser, the stream reads the tags as text, and it holds a partial tag.
-use super::super::frame::{raw_string, Scan};
-use super::super::hy4::{
-    parse_call, ARG_KEY, ARG_KEY_END, ARG_VALUE, ARG_VALUE_END, CALL, CALLS, CALLS_END, CALL_END, TAGS,
-};
-use super::super::hy4_frame::value_close;
+use super::super::frame::{find_counted, raw_string, Scan};
+use super::super::hy4::{parse_call, ARG_KEY, ARG_VALUE_END, CALL, CALLS, CALLS_END, CALL_END, TAGS};
 use super::super::output::{argument_value, tool_calls_delta, SentCall};
 use super::super::schema::resolve;
 use super::super::{dict_get, held_suffix, new_call_id, ToolError, ToolResult, EMPTY_DICT};
 use super::{dumps, dumps_str, State, ToolCallStream};
 use crate::pystr;
 use crate::value::{Dict, Value};
+
+const KEY_VALUE_SEP: &str = "</arg_key:opensource><arg_value:opensource>";
 
 /// LONGEST: a value that is not a strict one ends at its first </arg_value>; a </tool_call> before it ends the call
 /// there in the final parser (hy4_frame.call_end), so the stream stops at it.
@@ -82,6 +81,7 @@ impl ToolCallStream {
         if !pystr::strip(&text[self.pos..]).is_empty() {
             return Err(ToolError::Stopped);
         }
+        self.pos = text.len();
         Ok(false)
     }
 
@@ -139,6 +139,7 @@ impl ToolCallStream {
             return Ok(true);
         }
         self.pos += skip + tag.len();
+        self.cursor.reset();
         self.state = State::Key;
         Ok(true)
     }
@@ -146,10 +147,14 @@ impl ToolCallStream {
     /// Hy4CallStream._key.
     fn hy4_key(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
         let rest = &text[self.pos..];
-        let Some(index) = rest.find('<') else { return Ok(false) };
-        let opener = format!("{ARG_KEY_END}{ARG_VALUE}");
-        if !rest[index..].starts_with(&opener) {
-            if opener.starts_with(&rest[index..]) {
+        let Some(rel) = find_counted(&rest[self.cursor.scan..], "<") else {
+            self.cursor.scan = rest.len();
+            return Ok(false);
+        };
+        let index = self.cursor.scan + rel;
+        if !rest[index..].starts_with(KEY_VALUE_SEP) {
+            if KEY_VALUE_SEP.starts_with(&rest[index..]) {
+                self.cursor.scan = index;
                 return Ok(false);
             }
             return Err(ToolError::Stopped);
@@ -160,10 +165,10 @@ impl ToolCallStream {
         }
         let key = key.to_string();
         self.keys.insert(key.clone());
-        self.pos += index + opener.len();
+        self.pos += index + KEY_VALUE_SEP.len();
         self.value_start = self.pos;
         self.value_sent = 0;
-        self.scan = 0;
+        self.cursor.reset();
         let definitions = self.definitions.clone();
         let schema = dict_get(&definitions[self.name.as_str()], "parameters", &EMPTY_DICT)?;
         let properties = Self::properties(&definitions, &self.name)?;
@@ -182,27 +187,34 @@ impl ToolCallStream {
     }
 
     /// Hy4CallStream.value_end: where the value ends, or None while open. A strict value ends where the final parser
-    /// ends it, and it is read again only when a new "</arg_value>" arrives. Another value ends at its first
-    /// "</arg_value>".
+    /// ends it, advancing monotonically over new bytes. Another value ends at its first "</arg_value>".
     fn hy4_value_end(&mut self, raw: &str) -> ToolResult<Option<usize>> {
-        if let Some(raw_mode) = self.raw {
-            if !self.has_new_tag(raw, ARG_VALUE_END) {
-                return Ok(None);
+        match self.raw {
+            Some(true) => {
+                let start = raw.floor_char_boundary(self.cursor.scan.saturating_sub(ARG_VALUE_END.len() - 1));
+                let found = find_counted(&raw[start..], ARG_VALUE_END).map(|rel| start + rel);
+                if found.is_none() {
+                    self.cursor.scan = raw.len();
+                }
+                return Ok(found);
             }
-            return match value_close(raw, 0, raw_mode) {
-                Scan::At(close) => Ok(Some(close)),
-                Scan::Off => Err(ToolError::Stopped), // off the grammar's form: finish decides
-                _ => Ok(None),
-            };
+            Some(false) => {
+                return match self.cursor.json.advance(raw, ARG_VALUE_END) {
+                    Scan::At(close) => Ok(Some(close)),
+                    Scan::Off => Err(ToolError::Stopped), // off the grammar's form: finish decides
+                    _ => Ok(None),
+                };
+            }
+            None => {}
         }
         // Python counts LONGEST characters back; no tag lies before scan, so a start of LONGEST bytes back (at a
         // character boundary) finds the same tags.
-        let start = raw.floor_char_boundary(self.scan.saturating_sub(LONGEST));
-        let close = raw[start..].find(ARG_VALUE_END).map(|i| start + i);
-        if raw[start..close.unwrap_or(raw.len())].contains(CALL_END) {
+        let start = raw.floor_char_boundary(self.cursor.scan.saturating_sub(LONGEST));
+        let close = find_counted(&raw[start..], ARG_VALUE_END).map(|i| start + i);
+        if find_counted(&raw[start..close.unwrap_or(raw.len())], CALL_END).is_some() {
             return Err(ToolError::Stopped);
         }
-        self.scan = raw.len();
+        self.cursor.scan = raw.len();
         Ok(close)
     }
 
@@ -279,5 +291,16 @@ impl ToolCallStream {
         self.pos = end + CALL_END.len();
         self.state = State::Between;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::hy4::{ARG_KEY_END, ARG_VALUE};
+
+    #[test]
+    fn key_value_sep_matches_hy4_constants() {
+        assert_eq!(KEY_VALUE_SEP, format!("{ARG_KEY_END}{ARG_VALUE}"));
     }
 }

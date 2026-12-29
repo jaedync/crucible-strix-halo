@@ -141,11 +141,22 @@ fn a_nano_reply_that_ends_its_thought_itself_keeps_one_job() {
 }
 
 #[test]
-fn an_open_nano_call_in_the_thought_is_not_closed() {
+fn an_open_nano_call_in_the_thought_obeys_the_think_cap() {
     let tools = r#","tools":[{"type":"function","function":{"name":"ping"}}]"#;
     let call = ["[THINK]", "a", "[TOOL_CALLS]", "ping", "[ARGS]", "{}", ""];
-    let run = run_jobs(false, 12, 8, tools, &[turn(&call, "stop")]);
+    // A call inside [THINK] that finishes with EOS before the cap still emits tool_calls in one job.
+    let run = run_jobs(false, 16, 8, tools, &[turn(&call, "stop")]);
     assert_eq!((run.reason.as_str(), run.seen.lock().unwrap().len()), ("tool_calls", 1));
+    // A call inside [THINK] that exceeds the cap (12 - 8 = 4) closes at cap and flushes rehearsal to reasoning.
+    for stream in [false, true] {
+        let jobs = [turn(&call, "stop"), turn(&["Done.", ""], "stop")];
+        let run = run_jobs(stream, 12, 8, tools, &jobs);
+        assert_eq!((run.content.as_str(), run.reason.as_str()), ("Done.", "stop"));
+        assert_eq!(run.seen.lock().unwrap().len(), 2);
+        assert_eq!(run.reasoning, "a[TOOL_CALLS]ping\n\nTime is up.");
+        assert!(matches!(detail(&run, "reasoning_closed_at"), Some(Value::Int(4))), "{:?}", run.usage);
+        assert_eq!(detail(&run, "reasoning_closed_by").unwrap().as_str(), Some("answer_room"));
+    }
     // Without tools the same marker is thought text, so the thought closes.
     let jobs = [turn(&call, "stop"), turn(&["Done.", ""], "stop")];
     let run = run_jobs(false, 12, 8, "", &jobs);
