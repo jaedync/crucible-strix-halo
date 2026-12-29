@@ -1,0 +1,470 @@
+{
+  "spec": "slotLru.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "8e4a4114bbf59c26e28694a539a9f5834003f755",
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/sched/slot_lru.rs",
+      "what": "44-80,152-224,238-372,387-441,457-571: slot selection, lease, heat and late outcomes"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/prefix_marks.rs",
+      "what": "19-23,90-201,204-298: head cache, candidate validation and boundaries"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/prefix_admission.rs",
+      "what": "10-155: text, common rows, plan and peer wait"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/family_policy.rs",
+      "what": "61-78: family grid and minimum cut"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch_backend.rs",
+      "what": "402-468,506-524,601-605,675-734,838-845,982-1006: ready configuration and exclusive access"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/admit.rs",
+      "what": "195-271,522-547,603-676,680-724: admission, wire request and close"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/events.rs",
+      "what": "448-474,683-698: open and release a slot"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/dispatch.rs",
+      "what": "113-134,146-180,192-212,306-374: prefill progress and packing eligibility"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/command.rs",
+      "what": "482-524: close and prefill boundaries"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/payload.rs",
+      "what": "138-142: shared prefix upgrade"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/job.rs",
+      "what": "129-165,221-227,258-264,320-326,350-357,364-396: raw requests, cancellation and routing"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/link.rs",
+      "what": "565-638: deterministic command and event transport"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch.rs",
+      "what": "636-693,764-838: text prefix, image spans and session identity"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/fork.rs",
+      "what": "62-75: queue arrival order"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/shared.rs",
+      "what": "324-330: pending prompt count"
+    }
+  ],
+  "invariants": [
+    "pins",
+    "capacity",
+    "resident",
+    "reuse",
+    "priority",
+    "counts",
+    "noLeak",
+    "heat",
+    "marksLru",
+    "exactMarks",
+    "privateTail",
+    "sharing",
+    "waiting",
+    "continuity"
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "Check leases, cache boundaries and admission at 8e4a411.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-busy-hit",
+      "mirrors": "slot_lru.rs:250,290 admit a matching busy slot",
+      "replace": [
+        {
+          "from": "not(x.busy) and\n    (if (e.exact)",
+          "to": "(not(x.busy) or matches(x, e)) and\n    (if (e.exact)"
+        }
+      ],
+      "expect": {
+        "violates": "pins"
+      }
+    },
+    {
+      "name": "mutant-spill-class",
+      "mirrors": "slot_lru.rs:290,299,306 permit a larger class",
+      "replace": [
+        {
+          "from": "if (e.exact) x.cap == e.need",
+          "to": "if (e.exact) x.cap >= e.need"
+        }
+      ],
+      "expect": {
+        "violates": "capacity"
+      }
+    },
+    {
+      "name": "mutant-tiny-hit",
+      "mirrors": "slot_lru.rs:214 omit the short prompt guard",
+      "replace": [
+        {
+          "from": "2 * e.size >= x.size",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "resident"
+      }
+    },
+    {
+      "name": "mutant-ignore-head",
+      "mirrors": "slot_lru.rs:219 ignore a mismatch",
+      "replace": [
+        {
+          "from": "x.head == 1 or e.head == 1 or x.head == e.head",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "resident"
+      }
+    },
+    {
+      "name": "mutant-small-hit",
+      "mirrors": "slot_lru.rs:251,291 prefer a shorter match",
+      "replace": [
+        {
+          "from": "or x.size >= y.size",
+          "to": "or x.size <= y.size"
+        }
+      ],
+      "expect": {
+        "violates": "reuse"
+      }
+    },
+    {
+      "name": "mutant-largest-empty",
+      "mirrors": "slot_lru.rs:260 prefer the largest empty slot",
+      "replace": [
+        {
+          "from": "or x.cap <= y.cap",
+          "to": "or x.cap >= y.cap"
+        }
+      ],
+      "expect": {
+        "violates": "reuse"
+      }
+    },
+    {
+      "name": "mutant-lose-shield",
+      "mirrors": "slot_lru.rs:347 turn off hot protection",
+      "replace": [
+        {
+          "from": "hot(x) and score(x, t) < 0",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "priority"
+      }
+    },
+    {
+      "name": "mutant-newest-hot",
+      "mirrors": "slot_lru.rs:360 reverse protected recency",
+      "replace": [
+        {
+          "from": "x.at != y.at) x.at < y.at",
+          "to": "x.at != y.at) x.at > y.at"
+        }
+      ],
+      "expect": {
+        "violates": "priority"
+      }
+    },
+    {
+      "name": "mutant-lost-eviction",
+      "mirrors": "slot_lru.rs:414 skip the eviction count",
+      "replace": [
+        {
+          "from": "p.evictions + bit(evicted)",
+          "to": "p.evictions"
+        }
+      ],
+      "expect": {
+        "violates": "counts"
+      }
+    },
+    {
+      "name": "mutant-leaked-id",
+      "mirrors": "slot_lru.rs:494 keep the active request ID",
+      "replace": [
+        {
+          "from": "busy: false, active: 0, heat: heat",
+          "to": "busy: false, active: x.active, heat: heat"
+        }
+      ],
+      "expect": {
+        "violates": "noLeak"
+      }
+    },
+    {
+      "name": "mutant-late-cancel",
+      "mirrors": "slot_lru.rs:545 accept a late outcome on a cancelled slot",
+      "replace": [
+        {
+          "from": "if (late and (if (i == 0)",
+          "to": "if (false and (if (i == 0)"
+        }
+      ],
+      "expect": {
+        "violates": "heat"
+      }
+    },
+    {
+      "name": "mutant-lose-upgrade",
+      "mirrors": "slot_lru.rs:551-552 drop saved heat",
+      "replace": [
+        {
+          "from": "x.reason == \"stop\") x.prev",
+          "to": "x.reason == \"stop\") 0"
+        }
+      ],
+      "expect": {
+        "violates": "heat"
+      }
+    },
+    {
+      "name": "mutant-stale-head",
+      "mirrors": "prefix_marks.rs:169 do not promote a cache hit",
+      "replace": [
+        {
+          "from": "val touched = rest.append(key)",
+          "to": "val touched = if (cached) m.order else rest.append(key)"
+        }
+      ],
+      "expect": {
+        "violates": "marksLru"
+      }
+    },
+    {
+      "name": "mutant-oversize-cache",
+      "mirrors": "prefix_marks.rs:182 allow one extra entry",
+      "replace": [
+        {
+          "from": "touched.length() > LIMIT",
+          "to": "touched.length() > LIMIT + 1"
+        }
+      ],
+      "expect": {
+        "violates": "marksLru"
+      }
+    },
+    {
+      "name": "mutant-digest-length",
+      "mirrors": "prefix_marks.rs:271 accept a head by length",
+      "replace": [
+        {
+          "from": "kind == \"changed\" or kind == \"short\"",
+          "to": "kind == \"short\""
+        }
+      ],
+      "expect": {
+        "violates": "exactMarks"
+      }
+    },
+    {
+      "name": "mutant-post-boundary",
+      "mirrors": "prefix_marks.rs:193 use token candidates for post-system tools",
+      "replace": [
+        {
+          "from": "if (key == 65) system",
+          "to": "if (key == 65) 0"
+        }
+      ],
+      "expect": {
+        "violates": "exactMarks"
+      }
+    },
+    {
+      "name": "mutant-private-token",
+      "mirrors": "prefix_admission.rs:51 include the last raw token",
+      "replace": [
+        {
+          "from": "lo(p.left - 1, p.right - 1)",
+          "to": "lo(p.left, p.right)"
+        }
+      ],
+      "expect": {
+        "violates": "sharing"
+      }
+    },
+    {
+      "name": "mutant-tenant",
+      "mirrors": "prefix_admission.rs:60 ignore tenant separation",
+      "replace": [
+        {
+          "from": "Set(\"tenant\", \"marked\", \"route\", \"refresh\", \"image\")",
+          "to": "Set(\"route\", \"refresh\", \"image\")"
+        }
+      ],
+      "expect": {
+        "violates": "sharing"
+      }
+    },
+    {
+      "name": "mutant-short-tail",
+      "mirrors": "prefix_admission.rs:102 omit the small row reserve",
+      "replace": [
+        {
+          "from": "LAST_CHUNK = 8",
+          "to": "LAST_CHUNK = 0"
+        }
+      ],
+      "expect": {
+        "violates": "privateTail"
+      }
+    },
+    {
+      "name": "mutant-exact-cut",
+      "mirrors": "prefix_admission.rs:96 infer a cut in exact mode",
+      "replace": [
+        {
+          "from": "best < floor or (paged and p.kind == \"exact\")",
+          "to": "best < floor"
+        }
+      ],
+      "expect": {
+        "violates": "privateTail"
+      }
+    },
+    {
+      "name": "mutant-host-floor",
+      "mirrors": "prefix_admission.rs:91 accept a short host boundary",
+      "replace": [
+        {
+          "from": "if (p.family == \"glm5_next\") 0 else FLOOR",
+          "to": "if (paged) FLOOR else 0"
+        }
+      ],
+      "expect": {
+        "violates": "privateTail"
+      }
+    },
+    {
+      "name": "mutant-drop-mark",
+      "mirrors": "prefix_admission.rs:126 require a matching peer even for an explicit mark",
+      "replace": [
+        {
+          "from": "else hi(common, marked)",
+          "to": "else if (common == 0) 0 else hi(common, marked)"
+        }
+      ],
+      "expect": {
+        "violates": "sharing"
+      }
+    },
+    {
+      "name": "mutant-early-peer",
+      "mirrors": "prefix_admission.rs:149 skip the first wait",
+      "replace": [
+        {
+          "from": "val matched = a.waits > 0 or commonRows(a.pair, a.cut) == a.cut",
+          "to": "val matched = a.waits > 0"
+        }
+      ],
+      "expect": {
+        "violates": "waiting"
+      }
+    },
+    {
+      "name": "mutant-late-peer",
+      "mirrors": "prefix_admission.rs:145 wait again at the completed cut",
+      "replace": [
+        {
+          "from": "a.rows < a.cut and matched",
+          "to": "a.rows <= a.cut and matched"
+        }
+      ],
+      "expect": {
+        "violates": "waiting"
+      }
+    },
+    {
+      "name": "mutant-forget-peak",
+      "mirrors": "slot_lru.rs:407 overwrite a longer watermark on a hit",
+      "replace": [
+        {
+          "from": "if (hit) hi(a.pair.left, a.pair.right) else a.pair.right",
+          "to": "a.pair.right"
+        },
+        {
+          "from": "size: hi(base.size, e.size)",
+          "to": "size: e.size"
+        }
+      ],
+      "expect": {
+        "violates": "continuity"
+      }
+    }
+  ],
+  "traces": {
+    "check": "code",
+    "out": "traces.itf.jsonl.gz",
+    "n": 256,
+    "steps": 15,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessBusy",
+      "witnessProtected",
+      "witnessExpired",
+      "witnessCold",
+      "witnessMismatch",
+      "witnessTiny",
+      "witnessBigHit",
+      "witnessMixed",
+      "witnessExtend",
+      "witnessUpgrade",
+      "witnessLength",
+      "witnessCancelled",
+      "witnessEvictHead",
+      "witnessDirty",
+      "witnessFull",
+      "witnessError",
+      "witnessPost",
+      "witnessNone",
+      "witnessBroken",
+      "witnessPeerCancel",
+      "witnessWait",
+      "witnessMark",
+      "witnessHost",
+      "witnessGrid",
+      "witnessTail",
+      "witnessPrivate",
+      "witnessBound",
+      "witnessExact",
+      "witnessTenant",
+      "witnessRoute",
+      "witnessReuse",
+      "witnessSplitHead",
+      "witnessShort",
+      "witnessHostShort",
+      "witnessHostOver",
+      "witnessHostNone",
+      "witnessGlmPrivate",
+      "witnessEqual",
+      "witnessPromote",
+      "witnessImage",
+      "witnessRefresh",
+      "witnessUneven"
+    ]
+  }
+}
