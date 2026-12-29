@@ -34,7 +34,7 @@ def load_weights(path):
 def target_digest(model):
     digest = hashlib.sha256()
     for tensor in (model.embedding, model.head):
-        digest.update(tensor.cpu().contiguous().numpy())
+        digest.update(tensor.cpu().contiguous().view(torch.uint8).numpy())
     return digest.hexdigest()
 
 
@@ -43,10 +43,16 @@ def save_checkpoint(path, state):
         torch.save(taint.tag_checkpoint(state, False), stream)
 
 
-def load_checkpoint(path):
+def load_checkpoint(path, *, limit=MAX_STATE):
     with regular(path) as stream:
-        scan(stream, MAX_STATE)
-        state = torch.load(stream, weights_only=True, map_location='cpu')
+        size = scan(stream, limit)
+        if size > MAX_STATE:
+            # Map the verified descriptor, not a second lookup of the path. A
+            # full-rank DSpark checkpoint exceeds the resident copy budget.
+            state = torch.load(f'/proc/self/fd/{stream.fileno()}', weights_only=True,
+                               map_location='cpu', mmap=True)
+        else:
+            state = torch.load(stream, weights_only=True, map_location='cpu')
     if not isinstance(state, dict) or taint.state_tainted(state):
         raise ValueError("Refuse tainted checkpoint")
     return state
