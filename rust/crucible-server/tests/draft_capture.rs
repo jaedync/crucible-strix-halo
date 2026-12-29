@@ -49,6 +49,63 @@ fn fixed_clock(ts: f64) -> Arc<dyn Fn() -> f64 + Send + Sync> {
 }
 
 #[test]
+fn dct3_private_spool_matches_python_and_refuses_corruption() {
+    let s = Scratch::new("dct3-python");
+    let path = s.0.join("draft-tokens-2025-10-14.bin");
+    let capture = DraftCapture::with_clock(s.0.clone(), "tokens", 4096, false, fixed_clock(DAY)).unwrap();
+    use crucible_server::draft_capture::{CaptureModel, TurnMetadata};
+    let model = CaptureModel { vocab_size: 262_144, model_fingerprint: [42; 16] };
+    capture.bind_model(model).unwrap();
+    let meta = TurnMetadata { finish_reason: 3, flags: 0x1234, session: 0xfedc_ba98_7654_3210 };
+    capture.record_with_metadata(true, true, &[1, 257], &[2, 262_143], meta).unwrap();
+    assert!(capture.record_turn(false, false, &[262_144], &[]).is_err());
+    assert!(capture.bind_model(CaptureModel::default()).is_err());
+    capture.close().unwrap();
+    let data = fs::read(&path).unwrap();
+    let python = std::process::Command::new("python3")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["-B", "-c", r#"
+import sys
+from pathlib import Path
+from tools.leak_canary import CANARY_BYTES
+from tools.spec_train import dct
+private = Path(sys.argv[1]).read_bytes()
+try:
+    dct.decode(private)
+except ValueError:
+    pass
+else:
+    raise AssertionError('public decoder accepted a private spool')
+trace = dct.Trace([1, 257], [2, 262143], kind=3, public=True, model_fingerprint=bytes([42])*16,
+                  vocab_size=262144, finish_reason=3, flags=0x1234, session=0xfedcba9876543210)
+assert private == b'DCT3' + CANARY_BYTES + dct.encode(trace)[len(dct.MAGIC):]
+"#])
+        .arg(&path)
+        .status().unwrap();
+    assert!(python.success());
+    assert_eq!(read_spool(&path).unwrap(), vec![("tool+think".into(), vec![1, 257], vec![2, 262_143])]);
+    let start = 4 + canary_bytes().len();
+    for offset in [4, start + 20, start + 24, start + 32, start + 40, start + 56, data.len() - 1] {
+        let mut corrupt = data.clone();
+        corrupt[offset] ^= 0x80;
+        fs::write(&path, corrupt).unwrap();
+        assert!(read_spool(&path).is_err(), "accepted corruption at {offset}");
+    }
+}
+
+#[test]
+fn dct3_never_appends_private_ids_to_an_unmarked_or_public_spool() {
+    let s = Scratch::new("dct3-unmarked");
+    let path = s.0.join("draft-tokens-2025-10-14.bin");
+    let capture = DraftCapture::with_clock(s.0.clone(), "tokens", 4096, false, fixed_clock(DAY)).unwrap();
+    for header in [b"DCT3PUB1".as_slice(), b"DCT3", b"DCT2bad", b"other"] {
+        fs::write(&path, header).unwrap();
+        assert!(capture.record_turn(false, false, &[1], &[2]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), header);
+    }
+}
+
+#[test]
 fn io_hardening_spool_checks_counts_and_remaining_bytes_before_allocation() {
     let scratch = Scratch::new("record-limit");
     let path = scratch.0.join("records.bin");
@@ -64,7 +121,9 @@ fn io_hardening_spool_checks_counts_and_remaining_bytes_before_allocation() {
         assert!(read_spool(&path).is_err_and(|e| e.message.contains("record")));
     }
     for mut data in [SPOOL_MAGIC.to_vec(), spool_header()] {
-        data.extend_from_slice(&[0; RECORD_HEADER_SIZE]);
+        if data == SPOOL_MAGIC {
+            data.extend_from_slice(&[0; 9]);
+        }
         data.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0]);
         fs::write(&path, data).unwrap();
         assert_eq!(read_spool(&path).unwrap_err().message, "truncated draft token spool");
@@ -98,11 +157,13 @@ fn io_hardening_live_upgrade_preserves_the_entire_dct1_body() {
     fs::write(&path, &legacy).unwrap();
     capture.record_turn(true, false, &[5], &[6]).unwrap();
     capture.close().unwrap();
-    let mut expected = spool_header();
+    let mut expected = b"DCT2".to_vec();
+    expected.extend_from_slice(canary_bytes());
     expected.extend_from_slice(&legacy[4..]);
-    expected.extend_from_slice(&record);
     assert!(fs::read(&path).unwrap() == expected);
-    assert_eq!(read_spool(&path).unwrap().len(), 8193);
+    assert_eq!(read_spool(&path).unwrap().len(), 8192);
+    let new = s.0.join("draft-tokens-2025-10-14-v3.bin");
+    assert_eq!(read_spool(&new).unwrap(), vec![("tool".into(), vec![5], vec![6])]);
 }
 
 fn reject_unsafe_day_files(stats: bool) {
@@ -161,7 +222,7 @@ fn empty_spool_recovers_with_one_header_within_budget() {
     let scratch = Scratch::new("empty-spool");
     let path = scratch.0.join(format!("draft-tokens-{}.bin", format_utc_day(DAY)));
     fs::write(&path, b"").unwrap();
-    let budget = (spool_header().len() + RECORD_HEADER_SIZE + 8) as u64;
+    let budget = (spool_header().len() + RECORD_HEADER_SIZE + 10) as u64;
     let cap = DraftCapture::with_clock(scratch.0.clone(), "tokens", budget, false, fixed_clock(DAY)).unwrap();
     cap.record_turn(false, false, &[1], &[2]).unwrap();
     cap.record_turn(true, true, &[3], &[4]).unwrap();
@@ -251,6 +312,41 @@ fn canary_matches_pinned_sha256_and_utc_day_math() {
     assert_eq!(format_utc_day(DAY + 86_400.0 + 10.0), "2025-10-15");
     assert_eq!(day_start_epoch("2025-10-14").unwrap(), DAY as i64);
     assert_eq!(day_start_epoch("2025-10-15").unwrap(), (DAY as i64) + 86_400);
+}
+
+#[test]
+fn dct3_counts_and_stats_follow_the_bound_model_across_restarts() {
+    use crucible_server::draft_capture::CaptureModel;
+    let s = Scratch::new("model-counts");
+    for vocab_size in [129_281, 262_144, 129_281] {
+        let cap = DraftCapture::with_clock(s.0.clone(), "counts", 0, true, fixed_clock(DAY)).unwrap();
+        cap.bind_model(CaptureModel { vocab_size, model_fingerprint: [1; 16] }).unwrap();
+        let last = i64::from(vocab_size) - 1;
+        cap.record_turn(false, false, &[-1], &[last]).unwrap();
+        assert!(cap.record_turn(false, false, &[], &[last + 1]).is_err());
+        let events = [make_event(&[[last, 1, 3, 2]], &[[last, 1, last - 1, 1]], 3, 0, 0),
+                      make_event(&[[last + 1, 1, 1, 0]], &[], 4, 0, 0),
+                      make_event(&[], &[[last, 1, last + 1, 1]], 5, 0, 0)];
+        cap.record_draft_events(false, false, &events).unwrap();
+        cap.close().unwrap();
+    }
+    for (vocab, turns) in [(129_281_i64, 2), (262_144, 1)] {
+        let doc = |kind| {
+            let path = s.0.join(format!("draft-{kind}-2025-10-14-v{vocab}.json"));
+            let doc = pyjson::loads(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(as_int(doc.get("vocab")), Some(vocab));
+            assert_eq!(doc.get("canary").and_then(Value::as_str), Some(canary()));
+            doc
+        };
+        let counts = doc("counts");
+        let blocks = counts.get("categories").unwrap().get("chat").unwrap().get("counts").unwrap().as_list().unwrap();
+        assert_eq!(blocks.len(), ((vocab + 127) / 128) as usize);
+        assert_eq!(as_int(blocks.last()), Some(turns));
+        let stats = doc("stats");
+        let chat = stats.get("classes").unwrap().get("chat").unwrap();
+        assert_eq!(as_int(chat.get("tokens")), Some(turns * 3));
+        assert!(chat.get("tok").unwrap().get(&(vocab - 1).to_string()).is_some());
+    }
 }
 
 #[test]
@@ -439,7 +535,7 @@ fn tokens_spool_cap_counts_all_files_and_upgrades_old_dct1() {
     let sp = root.join("draft-tokens-2025-10-14.bin");
     assert_eq!(fs::metadata(&sp).unwrap().permissions().mode() & 0o777, 0o600);
     let data = fs::read(&sp).unwrap();
-    assert_eq!(data.len(), spool_header().len() + RECORD_HEADER_SIZE + 4 * 8);
+    assert_eq!(data.len(), spool_header().len() + RECORD_HEADER_SIZE + 5 * 8);
     assert_eq!(read_spool(&sp).unwrap(), vec![("tool+think".to_string(), SECRET.to_vec(), vec![1, 2])]);
 
     // Multi-file cap check
@@ -469,10 +565,9 @@ fn tokens_spool_cap_counts_all_files_and_upgrades_old_dct1() {
     cap3.close().unwrap();
     let upgraded = fs::read(&old_sp).unwrap();
     assert!(upgraded.windows(canary_bytes().len()).any(|w| w == canary_bytes()));
-    assert_eq!(
-        read_spool(&old_sp).unwrap(),
-        vec![("chat".to_string(), vec![7], vec![8]), ("chat".to_string(), vec![9], vec![10])]
-    );
+    assert_eq!(read_spool(&old_sp).unwrap(), vec![("chat".into(), vec![7], vec![8])]);
+    let new = s3.0.join("draft-tokens-2025-10-14-v3.bin");
+    assert_eq!(read_spool(&new).unwrap(), vec![("chat".into(), vec![9], vec![10])]);
 
     // Wrong canary in DCT2 is refused
     let bad_sp = s3.0.join("wrong.bin");
@@ -527,6 +622,35 @@ fn canary_present_in_every_file_and_git_worktree_refused() {
     let link = s.0.join("link");
     symlink(&repo, &link).unwrap();
     assert!(DraftCapture::new(link.join("cap"), "counts", 8 << 30, false).is_err());
+}
+
+#[test]
+fn dspark_tally_stays_separate_from_tested_counts_and_survives_restart() {
+    use crucible_server::draft_capture::CaptureModel;
+    let s = Scratch::new("dspark-stats");
+    let event = |id: i64| pyjson::loads(&format!(r#"{{"draft_accepted_tally":[[1,1,2],[{id},2,1]],
+        "draft_accepted_hist":[1,1,1,0,0,0,0,0],"draft_detail_cut":0,"completion_tokens":7,
+        "spec_steps":3,"draft_accepted":3,"draft_proposed":9}}"#)).unwrap();
+    for _ in 0..2 {
+        let cap = DraftCapture::with_clock(s.0.clone(), "counts", 0, true, fixed_clock(DAY)).unwrap();
+        cap.bind_model(CaptureModel { vocab_size: 129_280, model_fingerprint: [2; 16] }).unwrap();
+        cap.set_stats_limits_for_test(1, 1);
+        cap.record_draft_events(false, true, &[event(129_279), event(129_280)]).unwrap();
+        cap.close().unwrap();
+    }
+    let path = s.0.join("draft-stats-2025-10-14-v129280.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let classes = read_doc(&text, "2025-10-14").unwrap();
+    let row = &classes["chat+think"];
+    assert_eq!((row.turns, row.rounds, row.tokens, row.detail_cut), (2, 6, 14, 2));
+    assert!(row.tok.is_empty() && row.miss.is_empty());
+    let doc = pyjson::loads(&text).unwrap();
+    assert!(stats_numbers_only(&doc, None));
+    let totals = doc.get("classes").unwrap().get("chat+think").unwrap().get("acceptance_only").unwrap();
+    assert_eq!(as_int(totals.get("proposed")), Some(18));
+    assert_eq!(as_int(totals.get("accepted")), Some(6));
+    assert_eq!(int_list(totals.get("accepted_hist")), [2, 2, 2, 0, 0, 0, 0, 0]);
+    assert_eq!(int_list(totals.get("tok").unwrap().get("1")), [4, 0, 0, 0, 0, 0, 0]);
 }
 
 #[test]
@@ -924,7 +1048,7 @@ fn close_releases_flock_while_spawned_child_is_alive() {
 fn empty_spool_recovers_during_live_append() {
     let s = Scratch::new("empty-spool-live");
     let path = s.0.join(format!("draft-tokens-{}.bin", format_utc_day(DAY)));
-    let budget = (spool_header().len() + RECORD_HEADER_SIZE + 8) as u64;
+    let budget = (spool_header().len() + RECORD_HEADER_SIZE + 10) as u64;
     let cap = DraftCapture::with_clock(s.0.clone(), "tokens", budget, false, fixed_clock(DAY)).unwrap();
     // Simulate a 0-byte spool file left after O_CREAT + failed write_all on a live server.
     fs::write(&path, b"").unwrap();

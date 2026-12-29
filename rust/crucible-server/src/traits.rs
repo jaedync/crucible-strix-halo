@@ -51,6 +51,10 @@ pub trait Job: Send + Sync {
     fn session_key(&self) -> Option<u64> {
         None
     }
+    /// A logical session group for prefix deduplication, independent of the lease number.
+    fn capture_session(&self) -> u64 {
+        0
+    }
     /// The progress of the job, without a lock of the scheduler. None: the backend does not report it.
     fn progress(&self) -> Option<JobProgress> {
         None

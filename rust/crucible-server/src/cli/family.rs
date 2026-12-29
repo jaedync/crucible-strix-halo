@@ -243,6 +243,8 @@ pub struct SchedFamilyPolicy {
     pub think_end_closes_tool: bool,
     /// Require the engine's `engram_token_map` handshake after `ready`.
     pub requires_engram_map: bool,
+    /// The plugin reports draft totals and emits a verified prefix per speculative step.
+    pub tally_accepted_prefix: bool,
     /// Validate NemoChonk Nano fixed ready layout invariants.
     pub validates_nano_ready_layout: bool,
     /// Trust engine-reported decode row counts on speculative verify passes.
@@ -1003,6 +1005,7 @@ impl FamilyId {
             tool_start_closes_thinking: false,
             think_end_closes_tool: false,
             requires_engram_map: false,
+            tally_accepted_prefix: false,
             validates_nano_ready_layout: false,
             uses_reported_decode_rows: false,
             single_pass_interleave_cap: None,
@@ -1038,6 +1041,7 @@ impl FamilyId {
                 supports_think_moe_override: true,
                 tool_start_closes_thinking: true,
                 requires_engram_map: true,
+                tally_accepted_prefix: true,
                 default_prefill: DefaultPrefill::ContextCap(4096),
                 ..base
             },

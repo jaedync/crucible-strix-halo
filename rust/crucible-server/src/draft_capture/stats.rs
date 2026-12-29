@@ -1,12 +1,15 @@
 //! Per-token draft acceptance counters (`--draft-stats`).
-//! Mirrors v0.42.13 `server/draft_stats.py` byte for byte in schema, validation, caps, and flush rules.
+//! Fully observed and acceptance-only counters use separate tables.
+mod acceptance;
 use crucible_chat::pyjson;
 use crucible_chat::{Dict, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::canary::{day_start_epoch, write_day_file};
-use super::{load_day, CaptureErr, BLOCK, CLASSES, MAX_STATS_BYTES, VOCAB, WRITE_SECONDS};
+use super::{
+    counts_vocab, day_file, load_day, CaptureErr, BLOCK, CLASSES, LEGACY_VOCAB, MAX_STATS_BYTES, WRITE_SECONDS,
+};
 
 pub const VERSION: i64 = 1;
 pub const K: usize = 7;
@@ -38,6 +41,7 @@ pub struct ClassStats {
     pub miss: BTreeMap<(i64, i64), [i64; K]>,
     pub overflow: [i64; K],
     pub detail_cut: i64,
+    acceptance_only: Option<acceptance::Acceptance>,
 }
 
 impl ClassStats {
@@ -53,6 +57,7 @@ impl ClassStats {
             miss: BTreeMap::new(),
             overflow: [0; K],
             detail_cut: 0,
+            acceptance_only: None,
         }
     }
 
@@ -90,6 +95,9 @@ impl ClassStats {
         d.insert("miss".into(), Value::List(miss_list));
         d.insert("overflow".into(), Value::List(self.overflow.iter().copied().map(Value::Int).collect()));
         d.insert("detail_cut".into(), Value::Int(self.detail_cut));
+        if let Some(counts) = &self.acceptance_only {
+            d.insert("acceptance_only".into(), counts.to_value());
+        }
         Value::Dict(d)
     }
 }
@@ -122,6 +130,10 @@ fn exact_int(v: &Value) -> Option<i64> {
 
 /// Validate one `done` event's per-token draft counters; any bad or missing field returns `None`.
 pub fn parse_detail(event: &Value) -> Option<ParsedDetail> {
+    parse_detail_for(event, LEGACY_VOCAB)
+}
+
+fn parse_detail_for(event: &Value, vocab: i64) -> Option<ParsedDetail> {
     let Value::Dict(map) = event else { return None };
     let Value::List(raw_rows) = map.get("draft_tally")? else { return None };
     let Value::List(raw_misses) = map.get("draft_miss")? else { return None };
@@ -135,7 +147,7 @@ pub fn parse_detail(event: &Value) -> Option<ParsedDetail> {
             return None;
         }
         let (d, i, p, a) = (exact_int(&r[0])?, exact_int(&r[1])?, exact_int(&r[2])?, exact_int(&r[3])?);
-        if !(0..VOCAB).contains(&d) || !(1..=(K as i64)).contains(&i) || a < 0 || a > p {
+        if !(0..vocab).contains(&d) || !(1..=(K as i64)).contains(&i) || a < 0 || a > p {
             return None;
         }
         rows.push([d, i, p, a]);
@@ -147,7 +159,7 @@ pub fn parse_detail(event: &Value) -> Option<ParsedDetail> {
             return None;
         }
         let (d, i, t, c) = (exact_int(&m[0])?, exact_int(&m[1])?, exact_int(&m[2])?, exact_int(&m[3])?);
-        if !(0..VOCAB).contains(&d) || !(0..VOCAB).contains(&t) || !(1..=(K as i64)).contains(&i) || c < 1 {
+        if !(0..vocab).contains(&d) || !(0..vocab).contains(&t) || !(1..=(K as i64)).contains(&i) || c < 1 {
             return None;
         }
         misses.push([d, i, t, c]);
@@ -164,21 +176,17 @@ pub fn parse_detail(event: &Value) -> Option<ParsedDetail> {
     Some(ParsedDetail { rows, misses, pos, len_hist, cut, lookup_rounds, tokens })
 }
 
-fn parse_valid_class(val: &Value) -> Option<ClassStats> {
+fn parse_valid_class(val: &Value, vocab: i64) -> Option<ClassStats> {
     let Value::Dict(entry) = val else { return None };
-    let expected = [
-        "turns",
-        "rounds",
-        "lookup_rounds",
-        "tokens",
-        "pos",
-        "len_hist",
-        "tok",
-        "miss",
-        "overflow",
-        "detail_cut",
-    ];
-    if entry.len() != expected.len() || !expected.iter().all(|k| entry.contains_key(*k)) {
+    let expected =
+        ["turns", "rounds", "lookup_rounds", "tokens", "pos", "len_hist", "tok", "miss", "overflow", "detail_cut"];
+    let acceptance_only = match entry.get("acceptance_only") {
+        Some(v) => Some(acceptance::Acceptance::load(v, vocab)?),
+        None => None,
+    };
+    if entry.len() != expected.len() + usize::from(acceptance_only.is_some())
+        || !expected.iter().all(|k| entry.contains_key(*k))
+    {
         return None;
     }
     let turns = nonneg_int(entry.get("turns"))?;
@@ -209,7 +217,7 @@ fn parse_valid_class(val: &Value) -> Option<ClassStats> {
             return None;
         }
         let id: i64 = k.parse().ok()?;
-        if !(0..VOCAB).contains(&id) {
+        if !(0..vocab).contains(&id) {
             return None;
         }
         tok.insert(k.clone(), int_vec::<{ 2 * K }>(Some(v))?);
@@ -222,7 +230,7 @@ fn parse_valid_class(val: &Value) -> Option<ClassStats> {
     let mut miss = BTreeMap::new();
     for item in miss_list {
         let row = int_vec::<{ 2 + K }>(Some(item))?;
-        if row[0] >= VOCAB || row[1] >= VOCAB {
+        if row[0] >= vocab || row[1] >= vocab {
             return None;
         }
         let mut counts = [0i64; K];
@@ -230,12 +238,29 @@ fn parse_valid_class(val: &Value) -> Option<ClassStats> {
         miss.insert((row[0], row[1]), counts);
     }
 
-    Some(ClassStats { turns, rounds, lookup_rounds, tokens, pos, len_hist, tok, miss, overflow, detail_cut })
+    Some(ClassStats {
+        turns,
+        rounds,
+        lookup_rounds,
+        tokens,
+        pos,
+        len_hist,
+        tok,
+        miss,
+        overflow,
+        detail_cut,
+        acceptance_only,
+    })
 }
 
 /// Validate a day file's text and return its per-class tables, or `None` if invalid.
 pub fn read_doc(text: &str, day: &str) -> Option<BTreeMap<String, ClassStats>> {
+    read_for(text, day, None)
+}
+
+fn read_for(text: &str, day: &str, expected_vocab: Option<u32>) -> Option<BTreeMap<String, ClassStats>> {
     let Value::Dict(mut doc) = pyjson::loads(text).ok()? else { return None };
+    let vocab = counts_vocab(&doc)?;
     doc.shift_remove("canary");
     let expected = ["version", "day", "vocab", "block", "k", "classes"];
     if doc.len() != expected.len() || !expected.iter().all(|k| doc.contains_key(*k)) {
@@ -243,7 +268,7 @@ pub fn read_doc(text: &str, day: &str) -> Option<BTreeMap<String, ClassStats>> {
     }
     if nonneg_int(doc.get("version")) != Some(VERSION)
         || doc.get("day").and_then(Value::as_str) != Some(day)
-        || nonneg_int(doc.get("vocab")) != Some(VOCAB)
+        || expected_vocab.is_some_and(|v| v != vocab)
         || nonneg_int(doc.get("block")) != Some(BLOCK)
         || nonneg_int(doc.get("k")) != Some(K as i64)
     {
@@ -255,12 +280,13 @@ pub fn read_doc(text: &str, day: &str) -> Option<BTreeMap<String, ClassStats>> {
         if !CLASSES.contains(&name.as_str()) {
             return None;
         }
-        out.insert(name.clone(), parse_valid_class(entry)?);
+        out.insert(name.clone(), parse_valid_class(entry, i64::from(vocab))?);
     }
     Some(out)
 }
 
 pub struct DraftStats {
+    pub(super) vocab: u32,
     day: Option<String>,
     classes: BTreeMap<String, ClassStats>,
     pub last_write: f64,
@@ -278,6 +304,7 @@ impl DraftStats {
     pub fn new() -> Self {
         Self {
             day: None,
+            vocab: LEGACY_VOCAB as u32,
             classes: BTreeMap::new(),
             last_write: 0.0,
             token_ids_max: TOKEN_IDS_MAX,
@@ -285,30 +312,25 @@ impl DraftStats {
         }
     }
 
-    fn path(dir: &Path, day: &str) -> PathBuf {
-        dir.join(format!("draft-stats-{day}.json"))
+    fn load(&self, dir: &Path, day: &str) -> Result<BTreeMap<String, ClassStats>, CaptureErr> {
+        let p = day_file(dir, "stats", day, self.vocab);
+        Ok(load_day(&p, MAX_STATS_BYTES, |text| read_for(text, day, Some(self.vocab)))?.unwrap_or_default())
     }
 
-    fn load(dir: &Path, day: &str) -> Result<BTreeMap<String, ClassStats>, CaptureErr> {
-        let p = Self::path(dir, day);
-        Ok(load_day(&p, MAX_STATS_BYTES, |text| read_doc(text, day))?.unwrap_or_default())
-    }
-
-    pub fn record(
-        &mut self,
-        dir: &Path,
-        day: &str,
-        now: f64,
-        cls: &str,
-        events: &[Value],
-    ) -> Result<(), CaptureErr> {
-        let details: Vec<ParsedDetail> = events.iter().filter_map(parse_detail).collect();
-        if details.is_empty() {
+    pub fn record(&mut self, dir: &Path, day: &str, now: f64, cls: &str, events: &[Value]) -> Result<(), CaptureErr> {
+        let vocab = i64::from(self.vocab);
+        let details: Vec<_> = events.iter().filter_map(|e| parse_detail_for(e, vocab)).collect();
+        let partial: Vec<_> = events
+            .iter()
+            .filter(|e| e.get("draft_tally").is_none())
+            .filter_map(|e| acceptance::parse(e, vocab))
+            .collect();
+        if details.is_empty() && partial.is_empty() {
             return Ok(());
         }
         if self.day.as_deref() != Some(day) {
             self.flush(dir, now)?;
-            self.classes = Self::load(dir, day)?;
+            self.classes = self.load(dir, day)?;
             self.day = Some(day.to_string());
         }
         let tok_max = self.token_ids_max;
@@ -317,6 +339,12 @@ impl DraftStats {
         entry.turns += 1;
         for d in &details {
             Self::add_detail(entry, d, tok_max, miss_max);
+        }
+        for d in partial {
+            entry.rounds = entry.rounds.saturating_add(d.rounds);
+            entry.tokens = entry.tokens.saturating_add(d.tokens);
+            let counts = entry.acceptance_only.get_or_insert_default();
+            entry.detail_cut = entry.detail_cut.saturating_add(d.cut).saturating_add(counts.merge(&d.counts, tok_max));
         }
         if now - self.last_write >= WRITE_SECONDS {
             self.flush(dir, now)?;
@@ -378,12 +406,12 @@ impl DraftStats {
         let mut doc = Dict::new();
         doc.insert("version".into(), Value::Int(VERSION));
         doc.insert("day".into(), Value::Str(day.clone()));
-        doc.insert("vocab".into(), Value::Int(VOCAB));
+        doc.insert("vocab".into(), Value::Int(i64::from(self.vocab)));
         doc.insert("block".into(), Value::Int(BLOCK));
         doc.insert("k".into(), Value::Int(K as i64));
         doc.insert("classes".into(), Value::Dict(classes_dict));
         let start = day_start_epoch(&day)?;
-        write_day_file(dir, &Self::path(dir, &day), doc, start)?;
+        write_day_file(dir, &day_file(dir, "stats", &day, self.vocab), doc, start)?;
         self.last_write = now;
         Ok(())
     }

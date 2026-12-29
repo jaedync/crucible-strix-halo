@@ -206,6 +206,9 @@ impl Job for Events {
 }
 
 impl Backend for Script {
+    fn model_vocab(&self) -> Res<i64> {
+        Ok(if self.family == "small_vocab" { 129_280 } else { crate::traits::LEGACY_VOCAB })
+    }
     fn constraint_ready(&self) -> bool {
         self.family == "structured"
     }
@@ -324,28 +327,81 @@ fn serve_pair(
 ) -> Trace {
     {
         let service = Service::new(backend, tokenizer, opt, None, None, record.clone());
-        let raw = pyjson::dumps(body).into_bytes();
-        let incoming = Incoming {
-            command: if body.is_null() { "GET" } else { "POST" }.into(),
-            path: path.into(),
-            headers: Some(Headers::new(vec![
-                ("Content-Type".into(), "application/json".into()),
-                ("Content-Length".into(), raw.len().to_string()),
-            ])),
-        };
-        let wire = Wire {
-            conn: Box::new(MemoryConn { record: record.clone(), body: raw }),
-            response_started: false,
-            close_connection: false,
-            last_write: 0.0,
-            jobs: vec![],
-            client_request_id: None,
-            log: record.clone(),
-            canary: false,
-        };
-        Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
+        dispatch(&service, &record, path, body);
     }
     Arc::into_inner(record).unwrap().0.into_inner().unwrap()
+}
+
+fn dispatch(service: &Service, record: &Arc<Recorder>, path: &str, body: &Value) {
+    let raw = pyjson::dumps(body).into_bytes();
+    let incoming = Incoming {
+        command: if body.is_null() { "GET" } else { "POST" }.into(),
+        path: path.into(),
+        headers: Some(Headers::new(vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), raw.len().to_string()),
+        ])),
+    };
+    let wire = Wire {
+        conn: Box::new(MemoryConn { record: record.clone(), body: raw }),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: record.clone(),
+        canary: false,
+    };
+    Handler::new(service, wire, incoming).dispatch_raising().unwrap();
+}
+
+#[test]
+fn dct3_handler_records_engine_vocabulary_and_final_reason_for_stream_and_choices() {
+    use crate::draft_capture::{canary::canary_bytes, DraftCapture};
+    use jobs::{turn, Jobs};
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("crucible-handler-dct3-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let cap = Arc::new(DraftCapture::with_clock(dir.clone(), "tokens", 4096, false, Arc::new(|| 0.0)).unwrap());
+    let record = Arc::new(Recorder::default());
+    let engine = Arc::new(Script {
+        record: record.clone(),
+        pieces: vec!["out".into()],
+        family: "small_vocab",
+        empty_polls: 0,
+        mask: 0,
+    });
+    let service = Service::new(engine.clone(), engine, ServiceOptions::default(), None, Some(cap.clone()), record.clone());
+    dispatch(&service, &record, "/v1/completions", &json(r#"{"prompt":"a","stream":true,"spec":0}"#));
+    let spool = dir.join("draft-tokens-1970-01-01.bin");
+    let data = std::fs::read(&spool).unwrap();
+    let body = &data[4 + canary_bytes().len()..];
+    assert_eq!(body.len(), 56 + 2 * 5);
+    assert_ne!(&body[..16], &[0; 16]);
+    assert_eq!(&body[16..20], &129_280_u32.to_le_bytes());
+    assert_eq!(&body[21..24], &[1, 1, 0]); // stop, streamed
+    assert_eq!(&body[64..], &[0, 1]);
+    service.capture_turn(false, false, &[1], &[129_280]);
+    assert_eq!(std::fs::read(&spool).unwrap(), data);
+    cap.close().unwrap();
+
+    let cap = Arc::new(DraftCapture::with_clock(dir.clone(), "tokens", 4096, false, Arc::new(|| 0.0)).unwrap());
+    let mut jobs = Jobs::new("qwen4", &[turn(&["a"], "stop"), turn(&["b"], "length")], &[], false, Default::default());
+    jobs.streams = 2;
+    let jobs = Arc::new(jobs);
+    let service = Service::new(jobs.clone(), jobs, ServiceOptions::default(), None, Some(cap.clone()), record.clone());
+    dispatch(&service, &record, CHAT, &json(r#"{"messages":[{"role":"user","content":"hi"}],"n":2}"#));
+    cap.close().unwrap();
+    let all = std::fs::read(&spool).unwrap();
+    let records = &all[data.len()..];
+    assert_eq!(records.len(), 2 * 66);
+    let mut reasons = [records[21], records[66 + 21]];
+    reasons.sort();
+    assert_eq!(reasons, [1, 2]);
+    assert_ne!(&records[..16], &body[..16]);
+    assert_eq!(&records[16..20], &248_320_u32.to_le_bytes());
+    assert_eq!(record.0.lock().unwrap().status, [200, 200]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn timed(path: &str, body: &Value, pieces: &[&str], empty_polls: usize) -> Trace {

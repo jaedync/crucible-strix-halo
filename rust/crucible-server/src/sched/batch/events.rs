@@ -296,18 +296,19 @@ impl Batch {
 
     /// server/batch_backend.py: _count_rounds. One decode round per request that a step or pass served.
     pub(in crate::sched) fn count_rounds(
-        &self,
+        &mut self,
         tokens: &IndexMap<u64, Vec<i64>>,
         op: &str,
         reported_rows: Option<&Value>,
     ) -> SchedResult<Vec<(u64, Arc<SchedJob>)>> {
-        let (reported, dfly, nano_dflash, nano_dflash_max_spec) = {
+        let (reported, dfly, nano_dflash, nano_dflash_max_spec, tally) = {
             let cfg = self.shared.config();
             let policy = cfg.policy();
             let nr = reported_rows.is_some() && policy.uses_reported_decode_rows;
             let dfly = policy.packed_row_cap == crate::sched::family_policy::PackedRowCapPolicy::Dfly;
             let max_spec = if cfg.max_spec > 0 { cfg.max_spec } else { SPEC_SPAN_MAX as i64 - 1 };
-            (nr, dfly, nr && !dfly && cfg.has_dflash, max_spec)
+            let tally = policy.tally_accepted_prefix.then_some(cfg.draft_detail);
+            (nr, dfly, nr && !dfly && cfg.has_dflash, max_spec, tally)
         };
         // Mirror the native per-slot split of the 32-row target buffer.
         const NANO_ROWS: i64 = 32;
@@ -359,7 +360,11 @@ impl Batch {
         };
         let mut stepped = Vec::new();
         for (id, seen) in tokens {
-            let job = &self.entry(*id)?.job;
+            let entry = self.entry_mut(*id)?;
+            if let Some(detail) = tally.filter(|_| Self::speculative(entry) && op != "step") {
+                entry.tally.get_or_insert_with(|| Box::new(super::draft_tally::DraftTally::new(detail))).round(seen);
+            }
+            let job = &entry.job;
             let log_decode = job.with_turn(|turn| {
                 for (key, increment) in [("spec_rounds", 1), ("round_tokens", seen.len() as i64)] {
                     if let Some(value) = turn.get_mut(key) {
@@ -558,6 +563,7 @@ impl Batch {
     }
 
     fn publish_done(&mut self, id: u64, event: Value, mono: f64) -> SchedResult<()> {
+        let tally = self.entry_mut(id)?.tally.take();
         let entry = self.entry(id)?;
         let job = entry.job.clone();
         let slot_context = entry.slot_context;
@@ -571,6 +577,10 @@ impl Batch {
         let Value::Dict(mut done) = event else {
             return protocol("The engine returned a non-object batch event.");
         };
+        // Save the private rows only on the job, never in a client event or turn log.
+        if let Some(private) = tally.and_then(|t| t.finish(&mut done, job.spec())) {
+            job.turn_set("draft_event", private);
+        }
         if resumed {
             let engine_comp = int_of(done.get("completion_tokens")).unwrap_or(count);
             done.insert("prompt_tokens".into(), Value::Int(original_prompt_len));
