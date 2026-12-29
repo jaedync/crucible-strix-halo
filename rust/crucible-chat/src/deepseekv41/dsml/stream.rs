@@ -66,6 +66,7 @@ enum StreamPhase {
 pub struct DeepseekV41StreamParser {
     tools: DsmlTools,
     tool_choice_none: bool,
+    ignore_eos: bool,
     phase: StreamPhase,
     eos_seen: bool,
     finish_reason: Option<String>,
@@ -90,6 +91,7 @@ impl DeepseekV41StreamParser {
         DeepseekV41StreamParser {
             tools,
             tool_choice_none: false,
+            ignore_eos: false,
             phase: if thinking { StreamPhase::Thinking } else { StreamPhase::Content },
             eos_seen: false,
             finish_reason: None,
@@ -111,6 +113,13 @@ impl DeepseekV41StreamParser {
     /// Disable tool-call extraction (e.g. `tool_choice: "none"`), routing any DSML markup to content.
     pub fn with_tool_choice_none(mut self, none: bool) -> Self {
         self.tool_choice_none = none;
+        self
+    }
+
+    /// Keep the reply open after the end marker, which is then part of the output like any other text.
+    pub fn with_ignore_eos(mut self, ignore_eos: bool) -> Self {
+        self.ignore_eos = ignore_eos;
+        self.prose.set_ignore_eos(ignore_eos);
         self
     }
 
@@ -198,6 +207,11 @@ impl DeepseekV41StreamParser {
         }
     }
 
+    /// The end marker in the pending text, unless the parser ignores it.
+    fn find_eos(&self) -> Option<usize> {
+        (!self.ignore_eos).then(|| self.buf.find(EOS)).flatten()
+    }
+
     fn pump(&mut self, delta: &mut DeepseekV41Delta, finished: bool) {
         let offered = self.tools_enabled();
         loop {
@@ -237,7 +251,7 @@ impl DeepseekV41StreamParser {
                     }
                 }
                 StreamPhase::InCalls => {
-                    if !self.eos_seen {
+                    if !self.ignore_eos && !self.eos_seen {
                         let start = floor_char_boundary(&self.buf, self.eos_scan_from.saturating_sub(EOS.len()));
                         if let Some(rel) = self.buf[start..].find(EOS) {
                             self.buf.truncate(start + rel);
@@ -280,7 +294,7 @@ impl DeepseekV41StreamParser {
                         self.phase = StreamPhase::Done;
                         return;
                     }
-                    if let Some(ep) = self.buf.find(EOS) {
+                    if let Some(ep) = self.find_eos() {
                         if ep > 0 {
                             let piece = self.buf[..ep].to_string();
                             self.content.push_str(&piece);
@@ -291,7 +305,7 @@ impl DeepseekV41StreamParser {
                         self.phase = StreamPhase::Done;
                         return;
                     }
-                    let hold = if finished { 0 } else { partial_suffix(&self.buf, EOS) };
+                    let hold = if finished || self.ignore_eos { 0 } else { partial_suffix(&self.buf, EOS) };
                     let emit = self.buf.len() - hold;
                     if emit > 0 {
                         let piece = self.buf[..emit].to_string();
@@ -310,7 +324,7 @@ impl DeepseekV41StreamParser {
                         self.phase = StreamPhase::Done;
                         return;
                     }
-                    if self.buf.contains(EOS) {
+                    if self.find_eos().is_some() {
                         self.eos_seen = true;
                         self.buf.clear();
                         self.phase = StreamPhase::Done;

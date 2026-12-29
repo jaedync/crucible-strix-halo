@@ -73,6 +73,7 @@ struct ScriptEngine {
     think_close: Option<Vec<i64>>,
     think_end: Option<i64>,
     repeat: bool,
+    decoded_stops: bool,
     constraint_ready: bool,
     sessions: i64,
     force_stop_reason: bool,
@@ -96,6 +97,7 @@ impl ScriptEngine {
             think_close: None,
             think_end: None,
             repeat: false,
+            decoded_stops: false,
             constraint_ready: false,
             sessions: 1,
             force_stop_reason: false,
@@ -123,6 +125,12 @@ impl ScriptEngine {
         self
     }
 
+    /// Decode a stop token to its text, as a tokenizer that keeps special tokens does.
+    fn with_decoded_stops(mut self) -> Self {
+        self.decoded_stops = true;
+        self
+    }
+
     fn with_constraints(mut self) -> Self {
         self.constraint_ready = true;
         self
@@ -139,7 +147,7 @@ impl ScriptEngine {
     }
 
     fn piece(&self, id: i64) -> String {
-        if self.stop_ids.contains(&id) {
+        if self.stop_ids.contains(&id) && !self.decoded_stops {
             return String::new();
         }
         self.vocab.get(&id).cloned().unwrap_or_default()
@@ -548,6 +556,36 @@ fn ignore_eos_continues_past_eos_across_families_and_respects_caller_stop() {
             assert_eq!(finish_stop.as_deref(), Some("stop"), "caller stop {family}: {raw_stop}");
         }
     }
+}
+
+/// The text of an Inkling 2 end token does not show and does not end the reply. The same text from another token is
+/// part of the answer.
+#[test]
+fn ignore_eos_keeps_an_inkling_reply_open_after_a_decoded_end_marker() {
+    use crucible_chat::inkling2::{EOS_TOKEN, EOS_TOKEN_ID};
+    let eos = i64::from(EOS_TOKEN_ID);
+    let pieces = [
+        ("<|message_model|><|content_text|>", 1000),
+        ("Hello", 1001),
+        (EOS_TOKEN, eos),
+        (" world ", 1002),
+        (EOS_TOKEN, 1003),
+        ("!", 1004),
+    ];
+    let engine = Arc::new(ScriptEngine::new("inkling2", eos, &pieces).with_decoded_stops());
+    let opt = ServiceOptions { model: "crucible".into(), default_thinking: false, ..ServiceOptions::default() };
+    let service = Service::new(engine.clone(), engine, opt, None, None, Arc::new(Lines::default()));
+    let (status, raw, _) = post(
+        &service,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"Say hello"}],"max_tokens":6,"ignore_eos":true}"#,
+    );
+    assert_eq!(status, 200, "{raw}");
+    let reply = j(&raw);
+    let choice = &reply.get("choices").and_then(Value::as_list).expect("choices")[0];
+    let content = choice.get("message").and_then(|m| m.get("content")).and_then(Value::as_str);
+    assert_eq!(content, Some(format!("Hello world {EOS_TOKEN}!").as_str()));
+    assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"));
 }
 
 #[test]

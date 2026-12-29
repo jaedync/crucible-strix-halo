@@ -471,6 +471,87 @@ fn stream_parser_handles_token_id_eos_and_malformed_tool_json() {
 }
 
 #[test]
+fn stream_parser_with_ignore_eos_continues_past_eos_tokens_and_literal_markers() {
+    const EOS: Option<u32> = Some(EOS_TOKEN_ID);
+    for (id, end) in [(EOS, ""), (EOS, EOS_TOKEN), (None, EOS_TOKEN)] {
+        let mut normal = Inkling2StreamParser::new();
+        assert_eq!(normal.feed("<|message_model|><|content_text|>hi").content, "hi");
+        let _ = normal.feed_token(id, end);
+        assert!(normal.stopped(), "{id:?} {end:?}");
+        assert!(normal.feed(" dropped").content.is_empty(), "{id:?} {end:?}");
+    }
+
+    let lossy = format!("\u{FFFD}{EOS_TOKEN}");
+    let pieces = [
+        // An end token shows no text. The same text from another token is part of the output.
+        (EOS, ""),
+        (EOS, EOS_TOKEN),
+        (None, MESSAGE_MODEL),
+        (EOS, EOS_TOKEN),
+        (None, CONTENT_THINKING),
+        (None, "plan"),
+        (EOS, EOS_TOKEN),
+        (None, " more "),
+        (EOS, lossy.as_str()),
+        (None, EOS_TOKEN),
+        (None, END_MESSAGE),
+        (None, EOS_TOKEN),
+        (None, MESSAGE_MODEL),
+        (None, EOS_TOKEN),
+        (None, MESSAGE_MODEL),
+        (None, CONTENT_TEXT),
+        (None, "Hello"),
+        (EOS, ""),
+        (None, EOS_TOKEN),
+        (None, " world"),
+        (None, END_MESSAGE),
+        (None, MESSAGE_MODEL),
+        (None, CONTENT_INVOKE_TOOL_JSON),
+        (None, r#"{"name":"read","args":{"path":"a"#),
+        (EOS, EOS_TOKEN),
+        (EOS, ""),
+        (None, EOS_TOKEN),
+        (None, r#".txt"}}"#),
+        (None, END_MESSAGE),
+        (None, MESSAGE_MODEL),
+        (None, CONTENT_TEXT),
+        (None, "done"),
+    ];
+    for by_char in [false, true] {
+        let mut parser = Inkling2StreamParser::new().with_ignore_eos(true);
+        let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), vec![]);
+        let mut feed = |id: Option<u32>, text: &str| {
+            let delta = parser.feed_token(id, text);
+            reasoning.push_str(&delta.reasoning_content);
+            content.push_str(&delta.content);
+            calls.extend(delta.tool_calls);
+        };
+        for (id, text) in pieces {
+            if by_char && id.is_none() {
+                text.split_inclusive(|_: char| true).for_each(|c| feed(id, c));
+            } else {
+                feed(id, text);
+            }
+        }
+        assert!(!parser.stopped(), "by_char {by_char}");
+        let done = parser.finish("length");
+        assert_eq!(done.finish_reason, "length");
+        assert!(done.malformed.is_empty(), "{:?}", done.malformed);
+        assert_eq!(reasoning + &done.tail_reasoning_content, format!("plan more \u{FFFD}{EOS_TOKEN}"));
+        let expected = format!("{EOS_TOKEN}{MESSAGE_MODEL}{EOS_TOKEN}Hello{EOS_TOKEN} worlddone");
+        assert_eq!(content + &done.tail_content, expected, "by_char {by_char}");
+        assert_eq!((calls.len(), done.tool_calls.len()), (1, 1));
+        let arguments = done.tool_calls[0].get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str);
+        assert_eq!(arguments, Some(format!(r#"{{"path":"a{EOS_TOKEN}.txt"}}"#).as_str()));
+    }
+
+    // Marker text as the last text of a reply goes out at once: a token limit would drop a held partial tag.
+    let mut last = Inkling2StreamParser::new().with_ignore_eos(true);
+    assert_eq!(last.feed(&format!("{CONTENT_TEXT}hi{END_MESSAGE}{EOS_TOKEN}")).content, format!("hi{EOS_TOKEN}"));
+    assert_eq!(last.finish("length").content, format!("hi{EOS_TOKEN}"));
+}
+
+#[test]
 fn tool_choice_none_and_required_work_with_inkling2_template() {
     let t = inkling2_template();
     let tools = json_list(r#"[{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]"#);
@@ -790,7 +871,11 @@ fn normalize_ids(text: &str) -> String {
 }
 
 fn run_stream(pieces: &[String]) -> StreamRun {
-    let mut parser = Inkling2StreamParser::new();
+    run_stream_with(pieces, false)
+}
+
+fn run_stream_with(pieces: &[String], ignore_eos: bool) -> StreamRun {
+    let mut parser = Inkling2StreamParser::new().with_ignore_eos(ignore_eos);
     let mut streamed_reasoning = String::new();
     let mut streamed_content = String::new();
     let mut streamed_deltas: Vec<Value> = Vec::new();
@@ -880,10 +965,22 @@ proptest! {
     fn inkling2_stream_parser_is_chunk_split_invariant(
         text in stream_text(),
         cuts in prop::collection::vec(0.0f64..1.0, 0..16),
+        ignore_eos in any::<bool>(),
     ) {
         let pieces = split_chars(&text, &cuts);
-        let one = run_stream(std::slice::from_ref(&text));
-        let many = run_stream(&pieces);
-        prop_assert_eq!(one, many);
+        let one = run_stream_with(std::slice::from_ref(&text), ignore_eos);
+        let many = run_stream_with(&pieces, ignore_eos);
+        prop_assert_eq!(&one, &many);
+        if ignore_eos {
+            // The end marker is then text like any other unknown tag.
+            let plain = |text: &str| text.replace(EOS_TOKEN, "<|other|>");
+            let other = run_stream(&[plain(&text)]);
+            prop_assert!(!one.stopped);
+            prop_assert_eq!(plain(&one.final_reasoning), other.final_reasoning);
+            prop_assert_eq!(plain(&one.final_content), other.final_content);
+            prop_assert_eq!(plain(&one.final_tool_calls), other.final_tool_calls);
+            prop_assert_eq!(one.malformed.len(), other.malformed.len());
+            prop_assert_eq!(one.finish_reason, other.finish_reason);
+        }
     }
 }

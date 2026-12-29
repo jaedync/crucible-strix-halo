@@ -1040,6 +1040,55 @@ fn regression_h5_empty_block_fallback_and_trailing_eos_stopped_invariance() {
     assert!(p_bytes.stopped());
 }
 
+/// The reasoning, the content, the calls, and whether the parser stopped.
+type Streamed = (String, String, Vec<(String, String)>, bool);
+
+/// Feed one reply in one piece or in single bytes.
+fn stream_reply(mut parser: DeepseekV41StreamParser, text: &str, by_byte: bool) -> Streamed {
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), vec![]);
+    for piece in text.as_bytes().chunks(if by_byte { 1 } else { text.len().max(1) }) {
+        let delta = parser.feed_bytes(piece);
+        reasoning.push_str(&delta.reasoning_content);
+        content.push_str(&delta.content);
+        calls.extend(delta.tool_calls);
+    }
+    let stopped = parser.stopped();
+    let done = parser.finish("length");
+    assert_eq!(done.finish_reason, "length");
+    reasoning.push_str(&done.tail_reasoning_content);
+    content.push_str(&done.tail_content);
+    calls.extend(done.tail_tool_calls);
+    assert_eq!((&reasoning, &content), (&done.reasoning_content, &done.content));
+    assert_eq!(join_stream_deltas(&calls), call_pairs(&done.tool_calls));
+    (reasoning, content, call_pairs(&done.tool_calls), stopped)
+}
+
+#[test]
+fn deepseek_stream_parser_with_ignore_eos_continues_past_eos_in_all_phases() {
+    let catalog = DsmlTools::from_tools(&sample_tools());
+    let call = format!(
+        "{CALLS_OPEN}\n<{DSML} invoke name=\"edit_file\">\n\
+         <{DSML} parameter name=\"path\" string=\"true\">a{EOS}b.rs</{DSML} parameter>\n\
+         </{DSML} invoke>\n{CALLS_CLOSE}"
+    );
+    let fallback = format!("Before.\n\n{CALLS_OPEN}\njust{EOS} explaining\n{CALLS_CLOSE}\nAfter{EOS} more");
+    let edit = vec![("edit_file".to_string(), format!(r#"{{"path":"a{EOS}b.rs"}}"#))];
+    for (text, reasoning, content, calls) in [
+        (format!("plan{EOS} more"), format!("plan{EOS} more"), String::new(), vec![]),
+        (format!("{THINK_END}Hello{EOS} world"), String::new(), format!("Hello{EOS} world"), vec![]),
+        (format!("plan{THINK_END}{call}"), "plan".into(), String::new(), edit.clone()),
+        (format!("plan{THINK_END}{call}{EOS} tail"), "plan".into(), String::new(), edit),
+        (format!("{THINK_END}{fallback}"), String::new(), fallback, vec![]),
+    ] {
+        for by_byte in [false, true] {
+            let parser = DeepseekV41StreamParser::new(true, catalog.clone());
+            assert!(stream_reply(parser.clone(), &text, by_byte).3, "{text}");
+            let result = stream_reply(parser.with_ignore_eos(true), &text, by_byte);
+            assert_eq!(result, (reasoning.clone(), content.clone(), calls.clone(), false), "by_byte {by_byte}");
+        }
+    }
+}
+
 #[test]
 fn regression_h6_ref_inside_anyof_and_strict_string_false_coercion() {
     let tools = msg_list(
@@ -1665,6 +1714,21 @@ fn split_bytes(bytes: &[u8], cuts: &[f64]) -> Vec<Vec<u8>> {
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+    /// With ignore_eos, the end marker is text like any other unknown tag, for each split.
+    #[test]
+    fn ignored_eos_is_plain_text_for_the_stream_parser(text in dsml_strategy(), thinking in any::<bool>()) {
+        let plain = |text: &str| text.replace(EOS, "<｜other｜>");
+        let parser = DeepseekV41StreamParser::new(thinking, DsmlTools::from_tools(&sample_tools()));
+        let other = stream_reply(parser.clone(), &plain(&text), false);
+        prop_assert!(!other.3);
+        for by_byte in [false, true] {
+            let (reasoning, content, calls, stopped) =
+                stream_reply(parser.clone().with_ignore_eos(true), &text, by_byte);
+            let calls: Vec<_> = calls.into_iter().map(|(name, args)| (plain(&name), plain(&args))).collect();
+            prop_assert_eq!(&(plain(&reasoning), plain(&content), calls, stopped), &other);
+        }
+    }
 
     #[test]
     fn proptest_deepseekv41_stream_parser_chunk_invariance(

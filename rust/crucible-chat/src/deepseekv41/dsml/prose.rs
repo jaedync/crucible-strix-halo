@@ -38,11 +38,16 @@ pub(crate) struct DsmlProse {
     consumed: usize,
     /// The opening tag of a block can hold more white space.
     spaced: bool,
+    ignore_eos: bool,
 }
 
 impl DsmlProse {
     pub(crate) fn new(spaced: bool) -> Self {
         Self { spaced, ..Self::default() }
+    }
+
+    pub(super) fn set_ignore_eos(&mut self, ignore_eos: bool) {
+        self.ignore_eos = ignore_eos;
     }
 
     pub(crate) fn markers(&self) -> Markers<'_> {
@@ -90,7 +95,7 @@ impl DsmlProse {
     }
 
     pub(super) fn split(&mut self, text: &str, mode: ProseMode, offered: bool, finished: bool) -> ProsePiece {
-        let check_eos = mode != ProseMode::AnswerOnly && self.controls.is_none();
+        let check_eos = !self.ignore_eos && mode != ProseMode::AnswerOnly && self.controls.is_none();
         let mut ready = String::new();
         let mut begin = 0;
         let mut end = text.len();

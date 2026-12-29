@@ -286,7 +286,8 @@ impl CompletionResponse {
             _ => None,
         };
         let inkling = (chat && service.tokenizer.flag("inkling2"))
-            .then(|| Box::new(crucible_chat::inkling2::Inkling2StreamParser::new().with_forms(call_forms(request))));
+            .then(|| crucible_chat::inkling2::Inkling2StreamParser::new().with_ignore_eos(request.ignore_eos))
+            .map(|parser| Box::new(parser.with_forms(call_forms(request))));
         let muse_glimmer = (chat && service.tokenizer.flag("muse_glimmer")).then(|| {
             let parser = crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new();
             Box::new(match &tools {
@@ -840,7 +841,7 @@ impl CompletionResponse {
             self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
-            } else if upstream == "length" && !native.eos_seen && !self.looped {
+            } else if upstream == "length" && (self.request.ignore_eos || !native.eos_seen) && !self.looped {
                 // Text can follow a call, so a group that the token limit cuts is not the end of the content. It stays
                 // out. The end of a looped call is known: nothing follows it.
                 native.held.clear();
@@ -861,7 +862,7 @@ impl CompletionResponse {
             self.held_stop.feed(&last);
             if self.stopped() {
                 upstream = "stop";
-            } else if upstream == "length" && !native.eos_seen && !self.looped {
+            } else if upstream == "length" && (self.request.ignore_eos || !native.eos_seen) && !self.looped {
                 native.held.clear();
             }
             native.plain = std::mem::take(&mut self.held_prose);
@@ -1551,5 +1552,46 @@ mod tests {
             choice(&qwen_whole[0]).get("message").unwrap().get("reasoning_content").and_then(Value::as_str),
             Some("plan step 1")
         );
+    }
+
+    #[test]
+    fn conclude_clears_held_group_when_ignore_eos_hits_length_limit() {
+        let mut request = Request::new("chat", "m", 2, 0);
+        request.ignore_eos = true;
+        request.tools = vec![Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => "lookup"}})];
+        let eos = crucible_chat::inkling2::EOS_TOKEN;
+        let answer = format!("<|message_model|><|content_text|>Hello{eos} world<|end_message|><|message_model|>");
+        let open = format!("{answer}<|content_invoke_tool_json|>{{\"name\":\"lookup\",\"args\":{{");
+        let muse = " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke>\
+                    </atem:function_calls><|eot|>";
+        let hello = format!("Hello{eos} world");
+        for (family, text, content) in [
+            ("inkling2", open.clone(), hello.as_str()),
+            ("inkling2", format!("{open}}}}}<|end_message|>"), &hello),
+            ("muse_glimmer", muse.into(), ""),
+        ] {
+            for stream in [false, true] {
+                request.stream = stream;
+                request.include_usage = stream;
+                for offset in (0..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                    let output = frames(&request, family, &text, [offset, text.len()], 1);
+                    let last = pyjson::dumps(output.last().unwrap());
+                    let note = format!("{family} stream {stream} cut {offset}: {last}");
+                    let choices: Vec<_> = output
+                        .iter()
+                        .filter_map(|frame| frame.get("choices").and_then(Value::as_list)?.first())
+                        .collect();
+                    let reason = choices.last().and_then(|c| c.get("finish_reason")).and_then(Value::as_str);
+                    assert_eq!(reason, Some("length"), "{note}");
+                    let shown: String = choices
+                        .iter()
+                        .filter_map(|c| c.get(if stream { "delta" } else { "message" })?.get("content")?.as_str())
+                        .collect();
+                    assert_eq!(shown, content, "{note}");
+                    let usage = output.last().and_then(|frame| frame.get("usage")).expect("usage");
+                    assert!(usage.get("tool_call_fallback").is_none(), "{note}");
+                }
+            }
+        }
     }
 }
