@@ -1,0 +1,503 @@
+{
+  "spec": "specDecoderMtp.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5",
+  "invariants": [
+    "mtpContiguous",
+    "acceptedBounds",
+    "exactTruncate",
+    "emittedParity",
+    "pendingConservation",
+    "overlapConsistency",
+    "mtpOffBypass",
+    "warmupStartBounds",
+    "tallyMonotonic",
+    "dflashCommitBounds",
+    "forkIsolation",
+    "closedSettleFidelity",
+    "cacheResumeCompat",
+    "slotSeparation",
+    "resetRecovery",
+    "stopAndGrammarDraftBounds"
+  ],
+  "covers": [
+    {
+      "path": "engine/serve/batch_spec_decoder.h",
+      "what": "BatchSpecDecoderT lifecycle hooks, Fork, First, FitMtp, Pending, Commit, EnsureMtpReady, Emit, ProposeDFlash, PackDFlash, Close, Settle, Live, Paired, HasCarry, Restored, RestoredCarry, and CanPairPd."
+    },
+    {
+      "path": "engine/serve/batch_spec_accept.h",
+      "what": "Accept, Solo (overlapped and non-overlapped MTP), Packed, Flush, and Trim."
+    },
+    {
+      "path": "engine/serve/batch_spec_propose.h",
+      "what": "Propose, ProposeAll, SkipDrafts, OpenChain, ChainCatchUp, FirstDraft, KeepDraft, ChainLevel, GreedyDrafts, SampledDrafts, and Lead."
+    },
+    {
+      "path": "engine/serve/batch_spec_warmup.h",
+      "what": "Extend, Open (kept, PD resume, MtpContinues, restored_carry, fresh/target-only, DFlash), Chunk, ChunkRows, and ChunkFromPromptStacks."
+    },
+    {
+      "path": "engine/serve/batch_mtp_history.h",
+      "what": "BatchMtpHistory, MtpHeld, PdPromptHistory, PdMtpWarmupFits, MtpResumeHeld, MtpResumeEmpty, MtpTailFlush, and MtpContinues."
+    },
+    {
+      "path": "engine/serve/batch_mtp_slots.h",
+      "what": "BatchMtpSlots interface contract."
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "Check the 15 header invariants that hold at commit 8dd7a77. Test the Fork stale-held MTP gap finding separately.",
+      "invariants": [
+        "acceptedBounds",
+        "exactTruncate",
+        "emittedParity",
+        "pendingConservation",
+        "overlapConsistency",
+        "mtpOffBypass",
+        "warmupStartBounds",
+        "tallyMonotonic",
+        "dflashCommitBounds",
+        "forkIsolation",
+        "closedSettleFidelity",
+        "cacheResumeCompat",
+        "slotSeparation",
+        "resetRecovery",
+        "stopAndGrammarDraftBounds"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "sync-fork-held",
+      "why": "Finding 1: Fork leaves Open's stale MtpContinues state (mpos=L-1, origin=0, continued=true) active on an empty device MTP cache.",
+      "expect": {
+        "violates": "mtpContiguous"
+      }
+    },
+    {
+      "name": "fixed",
+      "why": "Assume Fork clears mpos, origin, continued, and resets device MTP when needed. All 16 safety invariants hold.",
+      "replace": [
+        {
+          "from": "pure val AT_SYNC = true",
+          "to": "pure val AT_SYNC = false"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-extend-no-clamp",
+      "base": "fixed",
+      "mirrors": "engine/serve/batch_spec_warmup.h:68 omits std::min(state.mtp_start, cached) on Extend.",
+      "replace": [
+        {
+          "from": "val clampedStart = min2(mStart, cached)",
+          "to": "val clampedStart = mStart"
+        }
+      ],
+      "expect": {
+        "violates": "mtpContiguous"
+      }
+    },
+    {
+      "name": "mutant-chunk-skip-carry",
+      "base": "fixed",
+      "mirrors": "engine/serve/batch_spec_warmup.h:124 drops + int(s.have_carry) when computing warm-up pairs.",
+      "replace": [
+        {
+          "from": "val pairs = warmRows - 1 + (if (s.haveCarry) 1 else 0)",
+          "to": "val pairs = warmRows - 1"
+        }
+      ],
+      "expect": {
+        "violates": "mtpContiguous"
+      }
+    },
+    {
+      "name": "mutant-overlap-skip-mpos",
+      "base": "fixed",
+      "mirrors": "engine/serve/batch_spec_accept.h:99 omits s.mpos += accepted on overlapped MTP Accept.",
+      "replace": [
+        {
+          "from": "{ ...fedOv, mpos: fedOv.mpos + acc, ctoks: [ver[acc]], stkRows: [base + acc] }",
+          "to": "{ ...fedOv, mpos: fedOv.mpos, ctoks: [ver[acc]], stkRows: [base + acc] }"
+        }
+      ],
+      "expect": {
+        "violates": "mtpContiguous"
+      }
+    },
+    {
+      "name": "mutant-accept-exceeds-depth",
+      "mirrors": "engine/serve/batch_spec_accept.h:71 computes accepted without subtracting 1 from verified.size().",
+      "replace": [
+        {
+          "from": "val acc = ver.length() - 1\n        val truncTarget = base + acc + 1",
+          "to": "val acc = ver.length()\n        val truncTarget = base + acc + 1"
+        }
+      ],
+      "expect": {
+        "violates": "acceptedBounds"
+      }
+    },
+    {
+      "name": "mutant-replay-stale",
+      "mirrors": "engine/serve/batch_spec_accept.h:79 omits s.replay = accepted in Accept.",
+      "replace": [
+        {
+          "from": "replay: acc, proposed: sPostMtp.proposed + depth, accepted: sPostMtp.accepted + acc,",
+          "to": "replay: sPostMtp.replay, proposed: sPostMtp.proposed + depth, accepted: sPostMtp.accepted + acc,"
+        }
+      ],
+      "expect": {
+        "violates": "acceptedBounds"
+      }
+    },
+    {
+      "name": "mutant-truncate-off-by-one",
+      "mirrors": "engine/serve/batch_spec_accept.h:73 calls Truncate(p.base + accepted) instead of p.base + accepted + 1.",
+      "replace": [
+        {
+          "from": "val truncTarget = base + acc + 1",
+          "to": "val truncTarget = base + acc"
+        }
+      ],
+      "expect": {
+        "violates": "exactTruncate"
+      }
+    },
+    {
+      "name": "mutant-truncate-zero-depth",
+      "mirrors": "engine/serve/batch_spec_accept.h:73 calls Truncate unconditionally even when depth == 0.",
+      "replace": [
+        {
+          "from": "val didTruncDf = depth > 0",
+          "to": "val didTruncDf = true"
+        }
+      ],
+      "expect": {
+        "violates": "exactTruncate"
+      }
+    },
+    {
+      "name": "mutant-emit-draft-on-miss",
+      "mirrors": "engine/serve/batch_spec_accept.h:63-69 emits the rejected draft token instead of the target draw on mismatch.",
+      "replace": [
+        {
+          "from": "val missTok = targetMissTok(base, acceptMode)",
+          "to": "val missTok = if (d > 0) drafts[acc] else targetMissTok(base, acceptMode)"
+        }
+      ],
+      "expect": {
+        "violates": "emittedParity"
+      }
+    },
+    {
+      "name": "mutant-flush-drop-newest",
+      "mirrors": "engine/serve/batch_spec_accept.h:205 clears s.ctoks instead of keeping {s.ctoks.back()} in Flush.",
+      "replace": [
+        {
+          "from": "val keepTok = [s2.ctoks[s2.ctoks.length() - 1]]",
+          "to": "val keepTok = []"
+        }
+      ],
+      "expect": {
+        "violates": "pendingConservation"
+      }
+    },
+    {
+      "name": "mutant-pending-wrong-row",
+      "mirrors": "engine/serve/batch_spec_accept.h:118 writes stk[0] instead of stk[ctoks.size()] on !p.consumed Accept.",
+      "replace": [
+        {
+          "from": "val nextStkRows = s4.stkRows.append(base)",
+          "to": "val nextStkRows = [base]"
+        }
+      ],
+      "expect": {
+        "violates": "pendingConservation"
+      }
+    },
+    {
+      "name": "mutant-overlap-copy-row0",
+      "mirrors": "engine/serve/batch_spec_accept.h:100 copies trunk row first instead of first + accepted on overlap.",
+      "replace": [
+        {
+          "from": "{ ...fedOv, mpos: fedOv.mpos + acc, ctoks: [ver[acc]], stkRows: [base + acc] }",
+          "to": "{ ...fedOv, mpos: fedOv.mpos + acc, ctoks: [ver[acc]], stkRows: [base] }"
+        }
+      ],
+      "expect": {
+        "violates": "overlapConsistency"
+      }
+    },
+    {
+      "name": "mutant-overlap-with-grammar",
+      "mirrors": "engine/serve/batch_spec_accept.h:139 omits !s.grammar when checking overlapped MTP eligibility.",
+      "replace": [
+        {
+          "from": "val overlap = wantOverlap and inputLen > 1 and not(s5.grammar) and not(s5.mtpOff) and",
+          "to": "val overlap = wantOverlap and inputLen > 1 and not(s5.mtpOff) and"
+        }
+      ],
+      "expect": {
+        "violates": "overlapConsistency"
+      }
+    },
+    {
+      "name": "mutant-mtp-off-accept-bypass",
+      "mirrors": "engine/serve/batch_spec_accept.h:96 omits if (s.mtp_off) return verified on solo Accept.",
+      "replace": [
+        {
+          "from": "val mtpOffCtoks = s3.ctoks",
+          "to": "val mtpOffCtoks = s3.ctoks.append(ver[0])"
+        }
+      ],
+      "expect": {
+        "violates": "mtpOffBypass"
+      }
+    },
+    {
+      "name": "mutant-mtp-off-packed-bypass",
+      "mirrors": "engine/serve/batch_spec_accept.h:165 omits if (s.mtp_off) bypass in Packed.",
+      "replace": [
+        {
+          "from": "    if (s1.mtpOff) {\n      val sOut = { ...s1, trunkLen: base + 1,",
+          "to": "    if (false and s1.mtpOff) {\n      val sOut = { ...s1, trunkLen: base + 1,"
+        }
+      ],
+      "expect": {
+        "violates": "mtpOffBypass"
+      }
+    },
+    {
+      "name": "mutant-mtp-off-extend-keeps",
+      "base": "fixed",
+      "mirrors": "engine/serve/batch_spec_warmup.h:12 omits !s.mtp_off guard in Extend.",
+      "replace": [
+        {
+          "from": "val keepOk = not(s0.dflash) and not(s0.mtpOff) and not(s0.needsReset)",
+          "to": "val keepOk = not(s0.dflash) and not(s0.needsReset)"
+        }
+      ],
+      "expect": {
+        "violates": "mtpContiguous"
+      }
+    },
+    {
+      "name": "mutant-fit-no-restart",
+      "mirrors": "engine/serve/batch_spec_decoder.h:317 skips MtpRestart reset in FitMtp.",
+      "replace": [
+        {
+          "from": "if (not(mtpRestart(s.mpos, catchup, requested, MTP_CAP))) s",
+          "to": "if (true) s"
+        }
+      ],
+      "expect": {
+        "violates": "warmupStartBounds"
+      }
+    },
+    {
+      "name": "mutant-tally-skip-proposed",
+      "mirrors": "engine/serve/batch_spec_accept.h:80 omits s.proposed += depth in Accept.",
+      "replace": [
+        {
+          "from": "replay: acc, proposed: sPostMtp.proposed + depth, accepted: sPostMtp.accepted + acc,",
+          "to": "replay: acc, proposed: sPostMtp.proposed, accepted: sPostMtp.accepted + acc,"
+        }
+      ],
+      "expect": {
+        "violates": "tallyMonotonic"
+      }
+    },
+    {
+      "name": "mutant-dflash-solo-queues",
+      "mirrors": "engine/serve/batch_spec_accept.h:76-77 queues solo DFlash commit into draft_commits_ instead of calling DFlashCommit.",
+      "replace": [
+        {
+          "from": "val soloQueued = 0",
+          "to": "val soloQueued = 1"
+        }
+      ],
+      "expect": {
+        "violates": "dflashCommitBounds"
+      }
+    },
+    {
+      "name": "mutant-dflash-settle-no-clear",
+      "mirrors": "engine/serve/batch_spec_decoder.h:134 omits draft_commits_.clear() in hooks.settle.",
+      "replace": [
+        {
+          "from": "val wOut = { ...withSlot(withSlot(w, 0, f0), 1, f1), draftCommits: 0 }",
+          "to": "val wOut = { ...withSlot(withSlot(w, 0, f0), 1, f1), draftCommits: commitsQueued }"
+        }
+      ],
+      "expect": {
+        "violates": "dflashCommitBounds"
+      }
+    },
+    {
+      "name": "mutant-dflash-extend-cross-tenant",
+      "mirrors": "engine/serve/batch_spec_warmup.h:45 omits !same_tenant guard before DFlashExtend.",
+      "replace": [
+        {
+          "from": "val canExt = extending and sameTenant and prev.dflashValid > 0 and prev.dflashEnd == cached",
+          "to": "val canExt = extending and prev.dflashValid > 0 and prev.dflashEnd == cached"
+        }
+      ],
+      "expect": {
+        "violates": "dflashCommitBounds"
+      }
+    },
+    {
+      "name": "mutant-fork-mutates-donor",
+      "mirrors": "engine/serve/batch_spec_decoder.h:285-289 mutates donor.have_carry during Fork.",
+      "replace": [
+        {
+          "from": "val donorAfter = dNow",
+          "to": "val donorAfter = { ...dNow, haveCarry: false }"
+        }
+      ],
+      "expect": {
+        "violates": "forkIsolation"
+      }
+    },
+    {
+      "name": "mutant-settle-reuses-closed",
+      "mirrors": "engine/serve/batch_spec_decoder.h:186 reads closed_[slot] without std::exchange reset in Settle.",
+      "replace": [
+        {
+          "from": "val s1 = { ...s0, closed: NO_CLOSED, held: NO_HELD }",
+          "to": "val s1 = { ...s0, held: NO_HELD }"
+        }
+      ],
+      "expect": {
+        "violates": "closedSettleFidelity"
+      }
+    },
+    {
+      "name": "mutant-close-skips-snapshot",
+      "mirrors": "engine/serve/batch_spec_decoder.h:89 omits saving closed_[slot] in hooks.close.",
+      "replace": [
+        {
+          "from": "stkRows: s0.stkRows, carryRow: -1, held: s0.held, closed: snap, restoredCarry: false,",
+          "to": "stkRows: s0.stkRows, carryRow: -1, held: s0.held, closed: NO_CLOSED, restoredCarry: false,"
+        }
+      ],
+      "expect": {
+        "violates": "closedSettleFidelity"
+      }
+    },
+    {
+      "name": "mutant-continues-ignores-prefix",
+      "mirrors": "engine/serve/batch_mtp_history.h:16,86-87 omits r.mtp_prefix == 0 check in MtpContinues.",
+      "replace": [
+        {
+          "from": "cached > 0 and batchMtpHistory(spec, maxTokens, mtpPrefix) and h.valid and h.length == cached and h.origin == 0",
+          "to": "cached > 0 and spec > 0 and maxTokens > 1 and h.valid and h.length == cached and h.origin == 0"
+        }
+      ],
+      "expect": {
+        "violates": "cacheResumeCompat"
+      }
+    },
+    {
+      "name": "mutant-close-cross-slot",
+      "mirrors": "engine/serve/batch_spec_decoder.h:89 writes closed_[1 - slot] instead of closed_[slot].",
+      "replace": [
+        {
+          "from": "reply(withSlot(w, slotId, sClosed), EMPTY_REPORT)",
+          "to": "reply(withSlot(withSlot(w, slotId, sClosed), 1 - slotId, { ...w.slots.get(1 - slotId), closed: snap }), EMPTY_REPORT)"
+        }
+      ],
+      "expect": {
+        "violates": "slotSeparation"
+      }
+    },
+    {
+      "name": "mutant-reset-skip-ensure",
+      "mirrors": "engine/serve/batch_spec_propose.h:11 omits EnsureMtpReady(s) when cap > 0.",
+      "replace": [
+        {
+          "from": "    val s2 = if (cap > 0) ensureMtpReady(s1) else s1\n    val s3 = if (not(s2.needsReset)) trimSlot(s2, MAX_ROWS) else s2",
+          "to": "    val s2 = s1\n    val s3 = if (not(s2.needsReset)) trimSlot(s2, MAX_ROWS) else s2"
+        }
+      ],
+      "expect": {
+        "violates": "resetRecovery"
+      }
+    },
+    {
+      "name": "mutant-trim-past-stop",
+      "mirrors": "engine/serve/batch_spec_propose.h:46,346 omits TrimDrafts stop-token truncation.",
+      "replace": [
+        {
+          "from": "if (stopAt >= 0) safeSlice(capped, 0, stopAt + 1) else capped",
+          "to": "capped"
+        }
+      ],
+      "expect": {
+        "violates": "stopAndGrammarDraftBounds"
+      }
+    },
+    {
+      "name": "mutant-grammar-no-cut",
+      "mirrors": "engine/serve/batch_spec_propose.h:52 omits CutConstrained before verification.",
+      "replace": [
+        {
+          "from": "if (badAt >= 0) safeSlice(drafts, 0, badAt) else drafts",
+          "to": "drafts"
+        }
+      ],
+      "expect": {
+        "violates": "stopAndGrammarDraftBounds"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 200,
+    "steps": 14,
+    "seed": "0x5ec7",
+    "witnesses": [
+      "witnessLifecycleSettle",
+      "witnessLifecycleSettleTwice",
+      "witnessLifecycleExtend",
+      "witnessLifecycleEndResume",
+      "witnessLifecyclePdReject",
+      "witnessLifecycleSkipWarm",
+      "witnessVerifyOverlap",
+      "witnessVerifySampled",
+      "witnessVerifyGrammar",
+      "witnessVerifyLookup",
+      "witnessVerifyPostLookup",
+      "witnessVerifyStopTrim",
+      "witnessVerifyPacked",
+      "witnessVerifyMixedCap",
+      "witnessVerifySkipDrafts",
+      "witnessVerifyFlush",
+      "witnessVerifyMtpOff",
+      "witnessVerifyPostMtpOff",
+      "witnessVerifyMtpOffPacked",
+      "witnessVerifyMtpOffExtend",
+      "witnessVerifyLead",
+      "witnessVerifyResetRecover",
+      "witnessWarmupGridSplit",
+      "witnessWarmupBounded",
+      "witnessWarmupContinues",
+      "witnessWarmupPdPaired",
+      "witnessWarmupPdResume",
+      "witnessDFlashSoloCommit",
+      "witnessDFlashZeroDepth",
+      "witnessDFlashPacked",
+      "witnessDFlashExtendSame",
+      "witnessDFlashExtendDiff",
+      "witnessForkClean",
+      "witnessForkStaleHeld",
+      "witnessForkStaleGap"
+    ]
+  }
+}
