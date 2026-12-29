@@ -264,28 +264,24 @@ fn compact_spec(value: &Value, field: &str) -> Result<String, ApiError> {
 pub(crate) struct TagBudget {
     pub(crate) grammar: GrammarBudget,
     bytes: usize,
-    pending_bytes: usize,
+    raw_bytes: usize,
     raw_work: i64,
     pub(crate) repeat: bool,
 }
 
 impl TagBudget {
     pub(crate) fn new(repeat: bool, grammar: GrammarBudget) -> Self {
-        Self { grammar, bytes: 0, pending_bytes: 0, raw_work: 0, repeat }
+        Self { grammar, bytes: 0, raw_bytes: 0, raw_work: 0, repeat }
     }
 
     fn copies(&self) -> usize {
         if self.repeat { 2 } else { 1 }
     }
 
-    fn begin_item(&mut self) {
-        self.pending_bytes = 0;
-    }
-
     fn reserve_bytes(&mut self, bytes: usize, field: &str) -> Result<(), ApiError> {
         let add = bytes.saturating_mul(self.copies());
-        self.pending_bytes = self.pending_bytes.saturating_add(add);
-        if self.bytes.saturating_add(self.pending_bytes) > MAX_SPEC_BYTES {
+        self.raw_bytes = self.raw_bytes.saturating_add(add);
+        if self.raw_bytes > MAX_SPEC_BYTES {
             return Err(spec_limit(field));
         }
         Ok(())
@@ -302,11 +298,6 @@ impl TagBudget {
             ));
         }
         Ok(())
-    }
-
-    fn commit_item(&mut self, item: &Value) -> Result<(), ApiError> {
-        self.pending_bytes = 0;
-        self.charge(item)
     }
 
     fn charge(&mut self, item: &Value) -> Result<(), ApiError> {
@@ -648,7 +639,7 @@ pub fn parameter_value(
     budget: &mut WorkBudget,
     end_tag: &str,
 ) -> Result<Option<Value>, ApiError> {
-    parameter_value_with(schema, root, field, budget, end_tag, &mut TagBudget::default())
+    parameter_value_with(schema, root, field, budget, end_tag, &mut TagBudget::default(), false)
 }
 
 struct RawTextCtx<'a> {
@@ -715,10 +706,10 @@ fn parameter_value_with(
     budget: &mut WorkBudget,
     end_tag: &str,
     tags: &mut TagBudget,
+    via_ref: bool,
 ) -> Result<Option<Value>, ApiError> {
-    tags.begin_item();
     let mut ctx = RawTextCtx { root, field, end_tag, budget, tags, expanded_branches: 1 };
-    parameter_value_inner(schema, false, 0, &mut ctx)
+    parameter_value_inner(schema, via_ref, 0, &mut ctx)
 }
 
 fn parameter_value_inner(
@@ -756,7 +747,7 @@ fn parameter_value_inner(
     ctx.tags.grammar.check(&sub, ctx.field)?;
     // Inline arguments consume one schema slot each. For a reference expansion, also
     // count the separate copy in the parallel Qwen star.
-    if ctx.tags.repeat && (sub.get("$defs").is_some() || sub.get("definitions").is_some()) {
+    if ctx.tags.repeat && (via_ref || sub.get("$defs").is_some() || sub.get("definitions").is_some()) {
         ctx.tags.grammar.check(&sub, ctx.field)?;
     }
     Ok(Some(Value::Dict(dict! {
@@ -935,27 +926,28 @@ fn not_an_object() -> ApiError {
 pub(crate) fn strict_call_content(
     parameters: &Value,
     tags: &mut TagBudget,
-    mut element: impl FnMut(&str, &Value, &Value, &mut WorkBudget, &mut TagBudget) -> Result<Value, ApiError>,
+    mut element: impl FnMut(&str, &Value, &Value, &mut WorkBudget, &mut TagBudget, bool) -> Result<Value, ApiError>,
 ) -> Result<Value, ApiError> {
     let parameters = canonicalize(parameters, "tools")?;
     let root = parameters.as_ref();
     let mut budget = grammar_work_budget();
+    let root_via_ref = root.get("$ref").is_some();
     let resolved = tool_root(root, &mut budget)?;
     let mut objects = vec![];
     if resolved.get("anyOf").is_some() {
         let mut expanded_branches = 1usize;
-        union_objects(&resolved, root, 0, &mut budget, &mut objects, &mut expanded_branches)?;
+        union_objects(&resolved, root, 0, root_via_ref, &mut budget, &mut objects, &mut expanded_branches)?;
         one_reading_per_name(&objects, root, &mut budget)?;
     } else {
-        objects.push(resolved.as_ref());
+        objects.push((resolved.as_ref(), root_via_ref));
     }
     if objects.is_empty() {
         return Err(ApiError::param("Each branch of a strict tool's parameters schema is false: no call matches it.", "tools")
             .with_code("constraint_impossible"));
     }
     let mut branches = Vec::with_capacity(objects.len());
-    for object in objects {
-        let elements = strict_object_elements(object, root, &mut budget, tags, &mut element)?;
+    for (object, via_ref) in objects {
+        let elements = strict_object_elements(object, root, via_ref, &mut budget, tags, &mut element)?;
         branches.push(if elements.is_empty() {
             let empty = const_string("");
             tags.charge(&empty)?;
@@ -967,15 +959,17 @@ pub(crate) fn strict_call_content(
     Ok(one_of(branches))
 }
 
-/// The object schemas of a root anyOf, in order. A false branch takes no call.
+/// The object schemas of a root anyOf, in order, with whether each branch was reached via `$ref`. A false branch takes no call.
 fn union_objects<'a>(
     schema: &'a Value,
     root: &'a Value,
     depth: usize,
+    via_ref: bool,
     budget: &mut WorkBudget,
-    objects: &mut Vec<&'a Value>,
+    objects: &mut Vec<(&'a Value, bool)>,
     expanded_branches: &mut usize,
 ) -> Result<(), ApiError> {
+    let via_ref = via_ref || schema.get("$ref").is_some();
     let resolved = resolve(schema, root, depth, budget).map_err(limit_only("tools"))?;
     let node = match resolved {
         Value::Bool(false) => return Ok(()),
@@ -997,20 +991,20 @@ fn union_objects<'a>(
         }
         return branches
             .iter()
-            .try_for_each(|branch| union_objects(branch, root, depth + 1, budget, objects, expanded_branches));
+            .try_for_each(|branch| union_objects(branch, root, depth + 1, via_ref, budget, objects, expanded_branches));
     }
     let object_only = TypeSet::of("object").expect("object type");
     if types(resolved, root, 0, budget).map_err(limit_only("tools"))? != object_only {
         return Err(not_an_object());
     }
-    objects.push(resolved);
+    objects.push((resolved, via_ref));
     Ok(())
 }
 
 /// Refuse a parameter that is raw text in one branch and JSON in another: the parser reads one type for each name.
-fn one_reading_per_name(objects: &[&Value], root: &Value, budget: &mut WorkBudget) -> Result<(), ApiError> {
+fn one_reading_per_name(objects: &[(&Value, bool)], root: &Value, budget: &mut WorkBudget) -> Result<(), ApiError> {
     let mut readings: HashMap<&str, bool> = HashMap::new();
-    for properties in objects.iter().filter_map(|object| object.get("properties").and_then(Value::as_dict)) {
+    for properties in objects.iter().filter_map(|(object, _)| object.get("properties").and_then(Value::as_dict)) {
         for (key, schema) in properties {
             if matches!(resolve(schema, root, 0, budget).map_err(limit_only("tools"))?, Value::Bool(false)) {
                 continue;
@@ -1032,9 +1026,10 @@ fn one_reading_per_name(objects: &[&Value], root: &Value, budget: &mut WorkBudge
 fn strict_object_elements(
     resolved: &Value,
     parameters: &Value,
+    via_ref: bool,
     budget: &mut WorkBudget,
     tags: &mut TagBudget,
-    element: &mut impl FnMut(&str, &Value, &Value, &mut WorkBudget, &mut TagBudget) -> Result<Value, ApiError>,
+    element: &mut impl FnMut(&str, &Value, &Value, &mut WorkBudget, &mut TagBudget, bool) -> Result<Value, ApiError>,
 ) -> Result<Vec<Value>, ApiError> {
     if let Some(extra) = resolved.get("additionalProperties") {
         let extra = resolve(extra, parameters, 0, budget).map_err(limit_only("tools"))?;
@@ -1068,7 +1063,7 @@ fn strict_object_elements(
             }
             continue;
         }
-        let item = element(key, schema, parameters, budget, tags)?;
+        let item = element(key, schema, parameters, budget, tags, via_ref)?;
         let item = if required.contains(key) {
             item
         } else {
@@ -1076,11 +1071,15 @@ fn strict_object_elements(
             optional.insert(key.clone(), Value::Bool(true));
             Value::Dict(dict! {"type" => "optional", "content" => item})
         };
-        tags.commit_item(&item)?;
+        tags.charge(&item)?;
         elements.push(item);
     }
     if !optional.is_empty() {
-        tags.grammar.check(&Value::Dict(dict! {"properties" => optional}), "tools")?;
+        let wrappers = Value::Dict(dict! {"properties" => optional});
+        tags.grammar.check(&wrappers, "tools")?;
+        if tags.repeat && via_ref {
+            tags.grammar.check(&wrappers, "tools")?;
+        }
     }
     Ok(elements)
 }
@@ -1103,8 +1102,8 @@ pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget)
     }
     let default = default_parameters();
     let parameters = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
-    let content = strict_call_content(parameters, tags, |key, schema, root, budget, tags| {
-        Ok(parameter_tag(key, parameter_value_with(schema, root, "tools", budget, "</parameter>", tags)?))
+    let content = strict_call_content(parameters, tags, |key, schema, root, budget, tags, via_ref| {
+        Ok(parameter_tag(key, parameter_value_with(schema, root, "tools", budget, "</parameter>", tags, via_ref)?))
     })?;
     Ok(Value::Dict(dict! {"type" => "tag", "begin" => begin, "content" => content, "end" => end}))
 }
@@ -2508,7 +2507,7 @@ mod raw_string_tests {
         let prop = modest.get("properties").unwrap().get("x").unwrap();
         let mut budget = grammar_work_budget();
         let mut tags = TagBudget::default();
-        let err = parameter_value_with(prop, &modest, "tools", &mut budget, "</parameter>", &mut tags)
+        let err = parameter_value_with(prop, &modest, "tools", &mut budget, "</parameter>", &mut tags, false)
             .expect_err("raw_text_format must enforce kMaxSpecBytes during recursion");
         assert_eq!((err.status, err.code.as_deref(), err.param.as_deref()), (400, Some("constraint_limit"), Some("tools")));
         assert!(err.message.contains("kMaxSpecBytes"), "{}", err.message);
@@ -2545,7 +2544,7 @@ mod raw_string_tests {
         let mut budget = grammar_work_budget();
         let mut tags = TagBudget::default();
         let prop = ordered.get("properties").unwrap().get("x").unwrap();
-        let built = parameter_value_with(prop, &ordered, "tools", &mut budget, "</parameter>", &mut tags)
+        let built = parameter_value_with(prop, &ordered, "tools", &mut budget, "</parameter>", &mut tags, false)
             .unwrap()
             .unwrap();
         let values: Vec<&str> = built
@@ -2564,7 +2563,7 @@ mod raw_string_tests {
         let prop = modest.get("properties").unwrap().get("x").unwrap();
         let mut budget = grammar_work_budget();
         let mut tags = TagBudget::default();
-        let err = parameter_value_with(prop, &modest, "tools", &mut budget, "</parameter>", &mut tags)
+        let err = parameter_value_with(prop, &modest, "tools", &mut budget, "</parameter>", &mut tags, false)
             .expect_err("4x10 1000-item enum DAG must hit constraint_limit inside parameter_value_with");
         assert_eq!((err.status, err.code.as_deref(), err.param.as_deref()), (400, Some("constraint_limit"), Some("tools")));
 
@@ -2723,6 +2722,131 @@ mod raw_string_tests {
             let schema = v(allowed);
             for form in TAG_FORMS {
                 assert!(call(&schema, form).is_ok(), "{allowed} {form:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_raw_anyof_charges_monotonic_raw_bytes_across_properties_and_branches() {
+        let collapsed_union = |half_bytes: usize, props_count: usize, root_copies: usize| {
+            let mut props = Dict::new();
+            let mut req = Vec::with_capacity(props_count);
+            for i in 0..props_count {
+                let name = format!("p{i}");
+                props.insert(name.clone(), v(r##"{"$ref": "#/$defs/u"}"##));
+                req.push(Value::Str(name));
+            }
+            let obj = Value::Dict(dict! {
+                "type" => "object",
+                "properties" => props,
+                "required" => req,
+                "additionalProperties" => false,
+            });
+            let mut defs = dict! {
+                "c" => Value::Dict(dict! {"type" => "string", "const" => "a".repeat(half_bytes)}),
+                "u" => v(r##"{"anyOf": [{"$ref": "#/$defs/c"}, {"$ref": "#/$defs/c"}, {"type": "string"}]}"##),
+            };
+            if root_copies == 1 {
+                let mut root = obj.as_dict().unwrap().clone();
+                root.insert("$defs".into(), Value::Dict(defs));
+                Value::Dict(root)
+            } else {
+                defs.insert("obj".into(), obj);
+                Value::Dict(dict! {
+                    "anyOf" => vec![v(r##"{"$ref": "#/$defs/obj"}"##); root_copies],
+                    "$defs" => defs,
+                })
+            }
+        };
+
+        // Check modest 2-property collapsed union first so RED fails fast without hundreds of MiB of transient churn.
+        let two_props = collapsed_union(490 * 1024, 2, 1);
+        for form in TAG_FORMS {
+            let err = call(&two_props, form).expect_err("2 x 980 KiB collapsed raw unions must hit kMaxSpecBytes");
+            assert_eq!((err.status, err.code.as_deref(), err.param.as_deref()), (400, Some("constraint_limit"), Some("tools")));
+            assert!(err.message.contains("kMaxSpecBytes"), "{form:?}: {}", err.message);
+        }
+
+        // Full R1 H1 Repro B: 12 required props referencing a 980 KiB collapsed union across 35 root anyOf $ref copies.
+        let churn = collapsed_union(490 * 1024, 12, 35);
+        for form in TAG_FORMS {
+            let err = call(&churn, form).expect_err("35 x 12 x 980 KiB collapsed union must fail early with kMaxSpecBytes");
+            assert_eq!((err.status, err.code.as_deref(), err.param.as_deref()), (400, Some("constraint_limit"), Some("tools")));
+            assert!(err.message.contains("kMaxSpecBytes"), "{form:?}: {}", err.message);
+        }
+
+        // A single valid non-collapsed union under 1 MiB (2 x 450 KiB = 900 KiB) still succeeds.
+        let valid_union = Value::Dict(dict! {
+            "type" => "object",
+            "properties" => dict! {"x" => v(r##"{"anyOf": [{"$ref": "#/$defs/c"}, {"$ref": "#/$defs/c"}]}"##)},
+            "required" => vec![Value::str("x")],
+            "additionalProperties" => false,
+            "$defs" => dict! {"c" => Value::Dict(dict! {"type" => "string", "const" => "a".repeat(450 * 1024)})},
+        });
+        for form in TAG_FORMS {
+            assert!(call(&valid_union, form).is_ok(), "{form:?}: single 900 KiB non-collapsed union must pass");
+        }
+    }
+
+    #[test]
+    fn parallel_qwen_root_anyof_ref_branches_charge_both_copies_for_all_grammar_limits() {
+        let root_ref_union = |count: usize, branch: Value| {
+            Value::Dict(dict! {
+                "anyOf" => vec![v(r##"{"$ref": "#/$defs/b"}"##); count],
+                "$defs" => dict! {"b" => branch},
+            })
+        };
+        let run_req = |params: &Value, form: Option<&str>, parallel: bool| {
+            let req = Value::Dict(dict! {
+                "tools" => strict_tool(params),
+                "tool_choice" => "required",
+                "parallel_tool_calls" => parallel,
+            });
+            chat_form(&req, form)
+        };
+
+        let cases: [(&str, usize, Value); 5] = [
+            (
+                "MAX_PATTERNS",
+                64,
+                v(r#"{"type": "object", "properties": {"x": {"type": "string", "minLength": 1, "maxLength": 1000}}, "required": ["x"], "additionalProperties": false}"#),
+            ),
+            (
+                "MAX_FORMATS",
+                32,
+                v(r#"{"type": "object", "properties": {"x": {"type": "string", "format": "ipv6"}}, "required": ["x"], "additionalProperties": false}"#),
+            ),
+            (
+                "MAX_FORMATS",
+                17,
+                v(r#"{"type": "object", "properties": {"x": {"type": "array", "items": {"type": "string", "format": "ipv6"}}}, "required": ["x"], "additionalProperties": false}"#),
+            ),
+            (
+                "MAX_PATTERN_TOTAL_EXPANSION",
+                4,
+                v(r#"{"type": "object", "properties": {"x": {"type": "string", "pattern": "(abcdefghijklmnop){128}"}}, "required": ["x"], "additionalProperties": false}"#),
+            ),
+            (
+                "MAX_OPTIONAL_PROPERTIES_TOTAL",
+                256,
+                v(r#"{"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "additionalProperties": false}"#),
+            ),
+        ];
+
+        for (limit, count, branch) in cases {
+            let params = root_ref_union(count, branch);
+            let err = run_req(&params, None, true).expect_err(limit);
+            assert_eq!(
+                (err.status, err.code.as_deref(), err.param.as_deref()),
+                (400, Some("constraint_limit"), Some("tools")),
+                "{limit}: {}",
+                err.message
+            );
+            assert!(err.message.contains(limit), "{limit}: {}", err.message);
+            // Sequential Qwen and non-duplicating tag families fit the single-copy limit.
+            assert!(run_req(&params, None, false).is_ok(), "{limit}: sequential Qwen must pass");
+            for form in [Some("hy4"), Some("deepseekv41")] {
+                assert!(run_req(&params, form, true).is_ok(), "{limit} {form:?}: parallel non-duplicating form must pass");
             }
         }
     }

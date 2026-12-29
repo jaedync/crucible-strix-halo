@@ -161,7 +161,7 @@ The graph depth is the longest shortest path, not the longest partition.
 This suite checks the parser APIs directly.
 Server paths below start at `rust/crucible-server/src`.
 The strict Hy4 grammar puts arguments directly after the name and uses an empty separator (`structured/hy4.rs:38-48,74-82`).
-Qwen4 uses newline framing (`structured.rs:952-968,1016-1022`).
+Qwen4 uses newline framing (`structured.rs:1093-1109,1158-1163`).
 The server uses `ToolOutput` for GLM tools.
 It can supply Muse definitions and a thinking end ID (`response.rs:268-303,639-662`).
 The XML completion path calls `feed_tail` before one `finish` (`response.rs:875-936`).

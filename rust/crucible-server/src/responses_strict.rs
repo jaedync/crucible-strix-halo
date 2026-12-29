@@ -966,4 +966,74 @@ mod tests {
         let (body, _) = run_responses_default(&nemo_typeless, Some("nemochonk"));
         assert_eq!(strict_flags(&body), ["false"]);
     }
+
+    #[test]
+    fn strict_default_is_order_invariant_with_collapsed_raw_unions_and_parallel_root_refs() {
+        // R1 H1 Repro A: tools[0] unset (~200.5 KiB strict tag) + tools[1] explicit strict (~900 KiB collapsed anyOf).
+        // Keep combined source schema bytes well below MAX_SCHEMA_BYTES (512 KiB) via $defs references.
+        // strict_default evaluates explicit strict tools first while structured::constraint evaluates list order.
+        let mut collapsed_branches: Vec<Value> = (0..9).map(|_| json(r##"{"$ref":"#/$defs/c"}"##)).collect();
+        collapsed_branches.push(json(r#"{"type":"string"}"#));
+        let collapsed_900k = Value::Dict(crate::dict! {
+            "type" => "object",
+            "properties" => crate::dict! {"x" => Value::Dict(crate::dict! {"anyOf" => collapsed_branches})},
+            "required" => vec![Value::str("x")],
+            "additionalProperties" => false,
+            "$defs" => crate::dict! {"c" => Value::Dict(crate::dict! {"type" => "string", "const" => "a".repeat(100 * 1024)})},
+        });
+        let unset_json_200k = referenced_params(
+            4,
+            Value::Dict(crate::dict! {"type" => "integer", "description" => "x".repeat(52 * 1024)}),
+        );
+        let unset_raw_200k = referenced_params(
+            4,
+            Value::Dict(crate::dict! {"type" => "string", "const" => "b".repeat(52 * 1024)}),
+        );
+        for form in [None, Some("hy4"), Some("deepseekv41")] {
+            // Non-raw tools[0] (~200.5 KiB bytes) + collapsed raw tools[1] (~900 KiB raw_bytes): both stay strict and pass validation.
+            let api_json = Value::Dict(crate::dict! {
+                "input" => "hi",
+                "parallel_tool_calls" => false,
+                "tools" => vec![
+                    responses_fn_tool("first", unset_json_200k.clone(), None),
+                    responses_fn_tool("second", collapsed_900k.clone(), Some(true)),
+                ],
+            });
+            let (body, _) = run_responses_default(&api_json, form);
+            assert_eq!(strict_flags(&body), ["true", "true"], "json+collapsed {form:?}");
+
+            // Raw tools[0] (~200.5 KiB raw_bytes) + collapsed raw tools[1] (~900 KiB raw_bytes): > 1 MiB raw_bytes -> first falls back cleanly.
+            let api_raw = Value::Dict(crate::dict! {
+                "input" => "hi",
+                "parallel_tool_calls" => false,
+                "tools" => vec![
+                    responses_fn_tool("first", unset_raw_200k.clone(), None),
+                    responses_fn_tool("second", collapsed_900k.clone(), Some(true)),
+                ],
+            });
+            let (body, _) = run_responses_default(&api_raw, form);
+            assert_eq!(strict_flags(&body), ["false", "true"], "raw+collapsed {form:?}");
+        }
+
+        // R1 H2: parallel Qwen root anyOf $ref branches over 2x limit fall back cleanly in strict_default.
+        let root_ref_formats = Value::Dict(crate::dict! {
+            "anyOf" => vec![json(r##"{"$ref":"#/$defs/b"}"##); 32],
+            "$defs" => crate::dict! {
+                "b" => json(r#"{"type":"object","properties":{"x":{"type":"string","format":"ipv6"}},"required":["x"],"additionalProperties":false}"#),
+            },
+        });
+        let parallel_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "tools" => vec![responses_fn_tool("f", root_ref_formats.clone(), None)],
+        });
+        let (body, _) = run_responses_default(&parallel_api, None);
+        assert_eq!(strict_flags(&body), ["false"], "parallel Qwen root anyOf $ref formats must fall back");
+        let seq_api = Value::Dict(crate::dict! {
+            "input" => "hi",
+            "parallel_tool_calls" => false,
+            "tools" => vec![responses_fn_tool("f", root_ref_formats, None)],
+        });
+        let (body, _) = run_responses_default(&seq_api, None);
+        assert_eq!(strict_flags(&body), ["true"], "sequential Qwen root anyOf $ref formats fits");
+    }
 }

@@ -89,7 +89,7 @@ pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget)
     let root = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
     let close_prefix = mark_close();
     let p_end_nl = param_end_nl();
-    let content = strict_call_content(root, tags, |key, schema, root, budget, tags| {
+    let content = strict_call_content(root, tags, |key, schema, root, budget, tags, via_ref| {
         if !is_safe_dsml_attr(key) {
             return Err(ApiError::param(
                 "A strict DSML tool parameter name contains invalid attribute characters.",
@@ -98,7 +98,7 @@ pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget)
             .with_code("constraint_keyword"));
         }
         let is_str = raw_string(schema, root, budget).map_err(limit_only("tools"))?;
-        let val = parameter_value_with(schema, root, "tools", budget, &close_prefix, tags)?;
+        let val = parameter_value_with(schema, root, "tools", budget, &close_prefix, tags, via_ref)?;
         Ok(argument_tag(key, is_str, val, &close_prefix, &p_end_nl))
     })?;
     Ok(tag(&begin, content, &end))

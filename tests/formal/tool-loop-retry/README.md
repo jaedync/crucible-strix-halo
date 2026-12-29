@@ -14,7 +14,7 @@ The Rust tests replay the traces against the implementation.
 ## Finding: an implicit grammar ended the request
 
 1. The server adds a lazy grammar for a non-strict NemoChonk tool in auto mode.
-   See `structured.rs:1099-1108,1197-1209` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
+   See `structured.rs:1240-1249,1338-1350` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
 2. After `[TOOL_CALLS]read`, only `[ARGS]` can follow. A negative infinity masks that token in the test row.
    The sampler excludes masked logits. Other tokens still have finite logits.
 3. The CPU probe uses the production Tekken loader, XGrammar compiler and `ChooseKeyed`.
