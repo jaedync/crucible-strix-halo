@@ -1,9 +1,9 @@
-// Parallel 128-block column+key-split GDN verify kernel for Qwen4 (R = 1..13 per span).
+// Column and key splits for Qwen4 and Flash-Next GDN verification (R = 1..16 per span).
 //
-// GdnVerifyKernel runs only 32 blocks (1/head) on 40 CUs with 4 state waves holding 128 VGPRs each
+// On Qwen4, GdnVerifyKernel runs 32 blocks (1/head) on 40 CUs with 4 state waves holding 128 VGPRs each
 // (2 waves/SIMD), reaching only ~25 GB/s on the 2.1 MB/layer BF16 state (90.6 us/layer at R=8).
-// GdnVerifySplitKernel launches 4 column-blocks per head (128 blocks = 3.2 blocks/CU for solo) where
-// each of the 8 waves owns 16 key rows x 32 value columns:
+// Four column blocks per head give 128 blocks on Qwen4 and 192 on Flash-Next (48 heads,
+// KH=10, kGdnVPerK=3). Each of the 8 waves owns 16 key rows x 32 value columns:
 //   - Only 2 coalesced 512 B raw_buffer_load_b128 state loads per thread (issued before prep).
 //   - Only 16 state VGPRs/thread (~64 VGPRs total -> 4 blocks/CU, all 128 blocks resident at once for R <= 8).
 //   - Pipelined 1-LDS-barrier-per-row recurrence over KR = replay + R rows (up to 31 LDS rows).
@@ -18,8 +18,8 @@
 namespace crucible {
 
 struct GdnSplitScratch {
-  float* y = nullptr;        // [kPackedRows][kGdnValueWidth] (512 KB, L2-resident)
-  float* yy = nullptr;       // [kPackedRows][kGdnHeads][4] per-col-block y^2 wave sums (16 KB)
+  float* y = nullptr;        // [kPackedRows][kGdnValueWidth] (512 or 768 KiB)
+  float* yy = nullptr;       // [kPackedRows][kGdnHeads][4] per-col-block y^2 wave sums (16 or 24 KiB)
   unsigned* cnt = nullptr;   // [kMaxStreams][kGdnHeads] arrival counters (zeroed on exit)
   __half* xh_base = nullptr; // base of current forward's xh_out to compute packed span row0
 };
@@ -47,7 +47,7 @@ struct alignas(16) GdnSplitLds {
     float red[8][32];           // wave partial reduction scratch (shared for m then y)
   } u;
 };
-// For MAX_R=8: 15*512 + 8*512 + 15*128 + 15*8 + 1152 = 14,968 B <= 16,384 B (4 blocks/CU -> all 128 blocks in 1 wave!).
+// Both families use 128 columns per head, so the LDS limits are independent of the head count.
 static_assert(sizeof(GdnSplitLds<8>) <= 16384, "GdnSplitLds<8> must fit 16 KiB for 4 blocks/CU");
 static_assert(sizeof(GdnSplitLds<16>) <= 32768, "GdnSplitLds<16> must fit 32 KiB for 2 blocks/CU");
 
@@ -358,7 +358,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
 #else
     LinInLane(o4, sv, v);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
+    for (int i = 0; i < 4; ++i) d[i] = GdnVerifyScaleHalf(v[i], kHadNorm);
 #endif
   }
 }

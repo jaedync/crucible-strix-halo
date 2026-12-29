@@ -450,9 +450,7 @@
         ga.hist_side = gdn_side_ + slot * layer_stride;
         side_gdn_sli_.push_back(StateLayer(li));
       }
-#ifdef QWEN4_MODEL_TARGET
-      // Gate GdnVerifySplit to R >= 2: at R == 1 (Solo AR), 32-block GdnVerifyKernel leaves 8 CUs
-      // open for concurrent Lookahead MALL prefetching; at R >= 2, 128-block split cuts GDN ~31%.
+      // Single-row decode keeps the unsplit core to avoid the cross-block reduction.
       if (!NumericsExact() && !ga.ab_delta && ga.R >= 2 && ga.R <= kSpecSpanMax && (ga.replay + ga.R) <= 31) {
         GdnSplitScratch sc = gdn_split_;
         sc.xh_base = ga.xh_out;
@@ -462,7 +460,6 @@
           LaunchGdnVerifySplit(ga, 1, ga.R, ga.replay + ga.R, G.state_cache, sc, 0, gdn_state_bf16_);
         return;
       }
-#endif
       LaunchGdnCore(ga, G.state_cache, 0, gdn_state_bf16_);
     }
   }

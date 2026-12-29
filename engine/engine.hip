@@ -71,9 +71,7 @@
 #include "runtime/verify_dispatch.h"
 
 #include "layers/gdn_rows.h"
-#ifdef QWEN4_MODEL_TARGET
 #include "layers/gdn_verify_split.h"
-#endif
 #include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
@@ -297,9 +295,7 @@ class Engine {
     qsa_sync_ = Zeros<unsigned>(4);
     hcw_ = HcW2Alloc();
     hcw_.hi_only = hc_mix_hi_;
-#ifdef QWEN4_MODEL_TARGET
     gdn_split_ = GdnSplitAlloc();
-#endif
     LoadAblation(capacity);
     if (prefill_rows_) InitPrefill();
     InitHeadScreen();
@@ -2629,7 +2625,6 @@ class Engine {
                                     post_, R, true, true);
     } else
 #endif
-#ifdef QWEN4_MODEL_TARGET
     {
       const Group& aout = abl_attn && abl_request_ ? G.a_out_abl : G.a_out;
       if (!NumericsExact() && R > ring_rows::kRingChunkRows && R <= kPackedRows && ReadsFront(aout) &&
@@ -2644,9 +2639,6 @@ class Engine {
         RunGroup(aout, false, true);
       }
     }
-#else
-    RunGroup(abl_attn && abl_request_ ? G.a_out_abl : G.a_out, false, true);
-#endif
     if (loop_active_passes_ > 0 && li < kLayers) {
       const LoopTarget out_t = L.attn ? LoopTarget::kQsaO : LoopTarget::kGdnOut;
       const int out_in = L.attn ? kQsaOutWidth : kGdnValueWidth;
@@ -3184,7 +3176,7 @@ class Engine {
   // True when an EXL3 dense group in wide verify fits the fused packed WMMA path:
   // Qwen4 uses R > 16 (RM=2); Flash-Next uses R > 8 (RM=1 for R=9..16, RM=2 for R=17..32).
   static bool CanUseVerifyWmma(const std::vector<LinJob>& jobs, const std::vector<int>& front_s) {
-    constexpr int kMinWmmaRows = ring_rows::kRingChunkRows;
+    constexpr int kMinWmmaRows = VerifyWmmaMinRows(ring_rows::kRingChunkRows);
     if (NumericsExact() || jobs.empty() || jobs[0].R <= kMinWmmaRows) return false;
     std::vector<int> widths;
     widths.reserve(jobs.size());
@@ -4457,8 +4449,8 @@ class Engine {
   // CRUCIBLE_GDN_VERIFY (gdn_verify_switch.h): resolved here so a bad value stops the engine at start, not at the first
   // GDN launch. The launch paths read the same value through GdnVerifyOn.
   [[maybe_unused]] const int gdn_verify_ = GdnVerifyMinRows();
-  // CRUCIBLE_GDN_STATE_BF16 (layers/gdn_state_bf16.h): BF16 recurrent state storage (100% FP32 arithmetic;
-  // default on for Qwen4 in numerics B, opt-in on Flash-Next, off under CRUCIBLE_EXACT=1).
+  // CRUCIBLE_GDN_STATE_BF16=auto selects BF16 state on Qwen4 and Flash-Next in numerics B.
+  // CRUCIBLE_EXACT=1 or CRUCIBLE_PERSISTENT_GDN=1 keeps auto on FP32.
   const bool gdn_state_bf16_ = [this] {
     const bool on = GdnStateBf16On(use_pgdn_);
     if (on && use_pgdn_) {
@@ -4491,9 +4483,7 @@ class Engine {
   bool hc_mix_hi_ = false;
   HcWScratch hcw_{};
   unsigned hcw_epoch_ = 0;
-#ifdef QWEN4_MODEL_TARGET
   GdnSplitScratch gdn_split_{};
-#endif
   float *H_, *x_, *dots_, *ss_, *post_, *qkv_, *z_, *q_, *k_, *v_, *idx_, *rlog_, *wts_;
   // CRUCIBLE_ABLATE: per layer [a; b] (or Rank-2 [a0; b0; a1; b1]) on the device, or null; y scratch [rows][kHidden].
   std::array<const float*, kLayers> abl_attn_{}, abl_mlp_{};

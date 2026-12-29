@@ -156,14 +156,8 @@ __global__ void __launch_bounds__(320) F16RouterSplit5Kernel(const __half* __res
                 (R_MAX == 1 || R_MAX == 2 || R_MAX == 3 || R_MAX == 4 || R_MAX == 5 || R_MAX == 6 || R_MAX == 8));
   constexpr bool kExact = (R_MAX <= 6);
   PublishWeights(W);
-  if constexpr (!kExact) {
-    const int first = int(blockIdx.x) * R_MAX;
-    x += size_t(first) * ldx;
-    y += size_t(first) * ldy;
-    R = min(R_MAX, R - first);
-  }
   // R = 1..6 use exact 1-pass LDS <= 30,720 B (<= 32 KiB -> 2+ blocks/CU, 0.696/0.702 ms at R=5/6);
-  // R >= 7 use 1-pass R_MAX=8 (40,960 B, 0.979/1.064 ms at R=7/8, beating 2-pass 20 KiB by 0.11 ms).
+  // R >= 7 reuse the same weights across chunks of up to eight rows (40,960 B of LDS).
   __shared__ union {
     uint4 xs[R_MAX][320];
     float partial[2][5][R_MAX];
@@ -173,7 +167,7 @@ __global__ void __launch_bounds__(320) F16RouterSplit5Kernel(const __half* __res
   const int lane = threadIdx.x & 31;
   const int row_in_blk = wave >= 5 ? 1 : 0;
   const int q_id = wave - row_in_blk * 5;
-  const int o = (kExact ? int(blockIdx.x) : int(blockIdx.y)) * 2 + row_in_blk;
+  const int o = int(blockIdx.x) * 2 + row_in_blk;
   const bool active = (o < O);
   const int k_base = q_id * 512;
 
@@ -184,69 +178,78 @@ __global__ void __launch_bounds__(320) F16RouterSplit5Kernel(const __half* __res
     w1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
   }
 
-  if constexpr (kExact) {
-#pragma unroll
-    for (int r = 0; r < R_MAX; ++r)
-      smem.xs[r][threadIdx.x] = RouterFloat8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
-  } else {
-    for (int r = 0; r < R; ++r)
-      smem.xs[r][threadIdx.x] = RouterFloat8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
-  }
-  __syncthreads();
-
-  float acc[R_MAX];
-#pragma unroll
-  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
-
-  auto accum = [&](const uint4 w4, int local_k) {
-    const __half2* wh = reinterpret_cast<const __half2*>(&w4);
-#pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
-      }
-      asm volatile("" ::: "memory");
-      const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
-      const __half2* xh = reinterpret_cast<const __half2*>(&x4);
-      float a = acc[r];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) a = Dot2(wh[i], xh[i], a);
-      acc[r] = a;
+  for (int first = 0; first < (kExact ? 1 : R); first += R_MAX) {
+    if constexpr (!kExact) {
+      // The next activation tile overwrites the previous chunk's partial sums.
+      if (first > 0) __syncthreads();
     }
-  };
+    const int n_rows = kExact ? R_MAX : min(R_MAX, R - first);
+    const float* x_chunk = x + size_t(first) * ldx;
+    float* y_chunk = y + size_t(first) * ldy;
+    if constexpr (kExact) {
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r)
+        smem.xs[r][threadIdx.x] = RouterFloat8ToHalfU4(x_chunk + (size_t)r * ldx + threadIdx.x * 8);
+    } else {
+      for (int r = 0; r < n_rows; ++r)
+        smem.xs[r][threadIdx.x] = RouterFloat8ToHalfU4(x_chunk + (size_t)r * ldx + threadIdx.x * 8);
+    }
+    __syncthreads();
 
-  if (active) {
-    accum(w0, k_base);
-    accum(w1, k_base + 256);
+    float acc[R_MAX];
 #pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
+    for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+    auto accum = [&](const uint4 w4, int local_k) {
+      const __half2* wh = reinterpret_cast<const __half2*>(&w4);
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= n_rows) break;
+        }
+        asm volatile("" ::: "memory");
+        const uint4 x4 = smem.xs[r][(local_k >> 3) + lane];
+        const __half2* xh = reinterpret_cast<const __half2*>(&x4);
+        float a = acc[r];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a = Dot2(wh[i], xh[i], a);
+        acc[r] = a;
       }
-      acc[r] = WaveSum(acc[r]);
+    };
+
+    if (active) {
+      accum(w0, k_base);
+      accum(w1, k_base + 256);
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= n_rows) break;
+        }
+        acc[r] = WaveSum(acc[r]);
+      }
     }
-  }
-  __syncthreads();
-  if (active && lane == 0) {
+    __syncthreads();
+    if (active && lane == 0) {
 #pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= n_rows) break;
+        }
+        smem.partial[row_in_blk][q_id][r] = acc[r];
       }
-      smem.partial[row_in_blk][q_id][r] = acc[r];
     }
-  }
-  __syncthreads();
-  if (active && q_id == 0 && lane == 0) {
+    __syncthreads();
+    if (active && q_id == 0 && lane == 0) {
 #pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if constexpr (!kExact) {
-        if (r >= R) break;
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= n_rows) break;
+        }
+        const float v = ((smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
+                         (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r])) +
+                        smem.partial[row_in_blk][4][r];
+        y_chunk[(size_t)r * ldy + o] = v;
       }
-      const float v = ((smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
-                       (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r])) +
-                      smem.partial[row_in_blk][4][r];
-      y[(size_t)r * ldy + o] = v;
     }
   }
 }
@@ -261,7 +264,7 @@ inline void LaunchF16RouterSplit5(const __half* W, int O, const float* x, int ld
   else if (R == 4) F16RouterSplit5Kernel<4><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else if (R == 5) F16RouterSplit5Kernel<5><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
   else if (R == 6) F16RouterSplit5Kernel<6><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
-  else F16RouterSplit5Kernel<8><<<dim3((R + 7) / 8, blocks), 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else F16RouterSplit5Kernel<8><<<blocks, 320, 0, stream>>>(W, O, x, ldx, y, ldy, R);
 }
 #endif
 }  // namespace crucible
