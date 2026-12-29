@@ -268,18 +268,52 @@ int main() {
     CHECK(wait_for([&] { return stats.hint_rows.load() == queued; }));
     CHECK(stats.hint_peak.load() <= 64 && stats.gather_peak.load() <= 64);
   }
-  // 9. Hints that come after an idle time do not read the last rows of the hints before them: those pages can be evicted by
-  // then, and each read would be one synchronous fault.
+  // 9. The peak of a one-row batch counts earlier rows that still need a completion fence.
+  {
+    PleHostTable t(path, kRow, {{0, kRows, kHeader}});
+    auto& stats = t.stats();
+    size_t sent = 0;
+    uint64_t total = 0;
+    std::mt19937 limits(19);
+    auto batch = [&](int limit, size_t n) {
+      t.SetFetch(1, limit);
+      stats.hint_peak = 0;
+      t.Hint(make_rows(n));
+      total += n;
+      // fresh_pages advances after the final peak update, including in unlimited mode.
+      CHECK(wait_for([&] { return stats.fresh_pages == total; }));
+      sent = std::min(sent + n, size_t(limit));
+      if (stats.hint_peak != sent)
+        std::fprintf(stderr, "limit=%d expected=%zu actual=%llu\n", limit, sent,
+                     static_cast<unsigned long long>(stats.hint_peak.load()));
+      return stats.hint_peak == sent;
+    };
+    CHECK(batch(8, 8));
+    const bool retained = batch(8, 1);
+    const bool lowered = batch(3, 1);
+    CHECK(retained && lowered);
+    CHECK(batch(0, 1));
+    CHECK(batch(4, 1));
+    for (int i = 0; i < 64; ++i) CHECK(batch(int(limits() % 9), 1));
+  }
+
+  // 10. An unlimited batch discards the old queue. A later limit must not fault those evicted rows.
   {
     PleHostTable t(path, kRow, {{0, kRows, kHeader}});
     t.SetFetch(1, 64);
     auto& stats = t.stats();
     long faults = -1;
-    // More than one try: the hint thread can be late to see its empty queue.
+    auto hint = [&](std::vector<int64_t> rows) {
+      const uint64_t pages = stats.fresh_pages.load() + rows.size();
+      t.Hint(std::move(rows));
+      CHECK(wait_for([&] { return stats.fresh_pages == pages; }));
+    };
+    // A read still in flight can keep a page resident.
     for (int i = 0; i < 5 && (faults < 0 || faults >= 16); ++i) {
-      const uint64_t before = stats.hint_rows.load();
-      t.Hint(make_rows(1000));
-      CHECK(wait_for([&] { return stats.hint_rows.load() == before + 1000; }));
+      hint(make_rows(1000));
+      t.SetFetch(1);
+      hint({0});
+      t.SetFetch(1, 64);
       const auto evicted = [&] {
         t.EvictForTest();
         return ResidentPages(path) <= 100;
@@ -287,8 +321,7 @@ int main() {
       if (!evicted()) std::this_thread::yield();  // a read in flight keeps its page
       if (!evicted()) continue;
       const long f0 = MajorFaults();
-      t.Hint(make_rows(64));
-      CHECK(wait_for([&] { return stats.hint_rows.load() == before + 1064; }));
+      hint(make_rows(64));
       faults = MajorFaults() - f0;
     }
     if (faults < 0) std::puts("ple_fetch_test: SKIP stale hint check (this file system keeps the pages)");

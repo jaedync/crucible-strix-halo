@@ -5,10 +5,11 @@ module pleHostUmaRing {
   pure val LIMIT = 2
   pure val BATCHES = 2
   pure val PARTS = Set(0, 1)
+  // temporal.py toggles AT_SYNC. The synced code and fixed design now share every guard.
   pure val AT_SYNC = false
   pure val joinOnThrow = true
-  pure val serializePause = not(AT_SYNC)
-  pure val forgetSent = AT_SYNC
+  pure val serializePause = true
+  pure val forgetSent = false
   pure val oldWait = false
   pure val lostWake = false
 
@@ -29,16 +30,16 @@ module pleHostUmaRing {
   type Front = { pc: str, jobs: int, parts: Set[int], closing: str, duplicate: str }
   type Ring = { pc: str, old: int, ready: int -> int, sample: int, err: str, result: str, raced: bool }
   // out counts issued hints with no completion fence, even after sent.clear().
-  // conflict and expired are audit facts. Neither affects scheduling.
+  // conflict records an issue or retirement during a pause. It never affects scheduling.
   type Hints = { pc: str, batch: int, left: int, sent: int, out: int, conflict: bool }
   var f: Front
   var g: Ring
   var h: Hints
   var pool: str
 
-  // uma_ring.h:86-110,188-208,230-233; ple_host.h:117-134,365-375,642-670.
+  // uma_ring.h:86-110,188-208,230-233; ple_host.h:117-135,365-375,657-686.
   // Enter mid-stream with two pending events. Also test the public Run(callback)
-  // contract directly: invalid PLE rows throw *before* dispatch (ple_host.h:411-412).
+  // contract directly: invalid PLE rows throw *before* dispatch (ple_host.h:409-410).
   action init = {
     nondet direct = 0.to(7).oneOf()
     all {
@@ -68,7 +69,7 @@ module pleHostUmaRing {
     g' = { ...g, pc: "off" },
   }
 
-  // ple_host.h:367-368,401-407. A second public caller probes the guard once.
+  // ple_host.h:367-368,399-405. A second public caller probes the guard once.
   // A completed but undrained job still owns the front slot.
   action tryAgain = all {
     open, active, f.duplicate == "none",
@@ -76,25 +77,25 @@ module pleHostUmaRing {
     f' = { ...f, duplicate: if (reject) "refused" else "accepted" },
   }
 
-  // ple_host.h:616-628,410-418,467-482,117-134. The proposed pause_mu_
-  // excludes pause entry while HintLimited holds permission to touch a row.
+  // ple_host.h:631-643,408-416,470-487,117-135,325-327. HintLimited holds
+  // pause_mu_ from check through retirement or issue. No pause can enter then.
   action enterParts = all {
     f.pc == "started", not(serializePause and h.pc == "grant"),
     f' = { ...f, pc: "parts", parts: PARTS },
   }
-  // ple_host.h:125,156-168,478-481. Only the first two parts have rows.
+  // ple_host.h:126,157-170,481-484. Only the first two parts have rows.
   action copyPart(k: int): bool = all {
     f.parts.contains(k), f' = { ...f, parts: f.parts.exclude(Set(k)) },
   }
-  // ple_host.h:126-133,329-332,416-418. Last pause release notifies waiters.
+  // ple_host.h:126-134,329-332,414-416. Last pause release notifies waiters.
   action leaveParts = all {
     paused, f.parts == Set(), f' = { ...f, pc: "publishing" },
   }
-  // ple_host.h:411-412,629-631. The error store can follow a timeout CAS.
+  // ple_host.h:409-410,644-647. The error store can follow a timeout CAS.
   action failRows = all {
     f.pc == "started", f' = { ...f, pc: "failed" }, g' = { ...g, err: PRODUCER },
   }
-  // ple_host.h:632-638. Both paths release the ready sequence, even on failure.
+  // ple_host.h:648-653. Both paths release the ready sequence, even on failure.
   action publish = all {
     Set("publishing", "failed").contains(f.pc),
     g' = { ...g, ready: g.ready.set(slot, target) }, f' = { ...f, pc: "done" },
@@ -130,7 +131,7 @@ module pleHostUmaRing {
   // engine.hip:3959-3988; uma_ring.h:230-233. The event follows the read.
   action consume = all { g.pc == "read", g' = { ...g, pc: "consumed" } }
 
-  // engine.hip:1515-1523,3159-3162,3886-3904; ple_host.h:395-407,746-764.
+  // engine.hip:1515-1523,3159-3162,3886-3904; ple_host.h:393-405,760-778.
   // Guard destruction can drain before the stream ends or without a launch.
   action finish = all {
     f.pc == "done", gpuEnd or f.closing == "guard", f' = { ...f, pc: "idle" },
@@ -139,7 +140,7 @@ module pleHostUmaRing {
   action shutdown = all {
     open, f.jobs > 0, f' = { ...f, closing: "guard" },
   }
-  // ple_host.h:746-764; engine.hip:4962-4965. Reverse declaration order.
+  // ple_host.h:760-778; engine.hip:4962-4965. Reverse declaration order.
   action freeRows = all {
     f.closing == "guard", not(active), f' = { ...f, closing: "rows" },
   }
@@ -148,57 +149,57 @@ module pleHostUmaRing {
     f.closing == "rows", g.old == 0, gpuEnd or g.pc == "off",
     f' = { ...f, closing: "ring" },
   }
-  // ple_host.h:286-297. Join front_ before setting hint_stop_.
+  // ple_host.h:286-294,542-551. Join front_ first. StopHints takes pause_mu_
+  // before publishing stop, so any granted operation must finish first.
   action stopHint = all {
-    f.closing == "ring", f' = { ...f, closing: "stop" },
+    f.closing == "ring", h.pc != "grant", f' = { ...f, closing: "stop" },
   }
-  // ple_host.h:293-297,547,669-670. A grant past the stop check may still run.
-  // In the proposal pause_cv_ also wakes on stop. lostWake drops both notifications.
+  // ple_host.h:293-294,547-550,566-569,681-682. Stop wakes both wait sites.
+  // lostWake suppresses the pause notifications on last release and stop.
   action joinHint = all {
     f.closing == "stop", h.pc != "grant", not(lostWake and h.pc == "wait"),
     f' = { ...f, closing: "hint" },
   }
-  // ple_host.h:110,137-145,739. Member destruction follows the destructor body.
+  // ple_host.h:110,138-146,753. Member destruction follows the destructor body.
   action joinPool = all {
     f.closing == "hint", f' = { ...f, closing: "joined" },
   }
 
-  // engine.hip:1614-1620; ple_host.h:382-392,642-685. One valid piece per
+  // engine.hip:1614-1620; ple_host.h:380-390,657-696. One valid piece per
   // batch. A replacement during a piece is visible at the next queue check.
   action hint = all {
     open, h.batch < BATCHES, Set("idle", "boundary").contains(h.pc),
     h' = { ...h, pc: "check", batch: h.batch + 1, left: LIMIT },
   }
-  // ple_host.h:649,668-669. Clearing the local deque is not a completion fence.
+  // ple_host.h:659,681-686. Idle preserves sent. Only the mutant clears it here.
   action emptyQueue = all {
     h.pc == "boundary", h' = { ...h, pc: "idle", sent: if (forgetSent) 0 else h.sent },
   }
-  // ple_host.h:547-550. Separate permission from issue. In the proposal the
-  // same lock covers this check, DrainOneSent or HintRow, and pause entry.
+  // ple_host.h:565-570. The wait releases pause_mu_; a grant retains it.
   action checkPause = all {
     h.pc == "check", f.closing != "stop",
     h' = { ...h, pc: if (paused) "wait" else "grant" },
   }
-  // ple_host.h:331,550. atomic::wait returns on a changed value, then recheck.
+  // ple_host.h:331,547,569. After the predicate holds, release the lock and retry.
   action wake = all {
     h.pc == "wait", not(paused), not(lostWake), h' = { ...h, pc: "check" },
   }
-  // ple_host.h:551-556. Touch both ends of the oldest row before retirement.
+  // ple_host.h:553-560,570-571. Touch both ends of the oldest row before retirement.
   action drainOneSent = all {
     h.pc == "grant", h.sent >= LIMIT,
-    h' = { ...h, pc: "check", sent: h.sent - 1, out: h.out - 1 },
+    h' = { ...h, pc: "check", sent: h.sent - 1, out: h.out - 1, conflict: h.conflict or paused },
   }
-  // ple_host.h:557-562,486-491. Count actual issues separately from sent.
+  // ple_host.h:573-576,489-494. Count actual issues separately from sent.
   action hintRow = all {
     h.pc == "grant", h.sent < LIMIT,
     h' = { ...h, pc: if (h.left == 1) "boundary" else "check", left: h.left - 1,
            sent: h.sent + 1, out: h.out + 1, conflict: h.conflict or paused },
   }
 
-  // ple_host.h:117-134,147-170. Isolate the public callback contract. PR #589
+  // ple_host.h:117-135,148-170. Isolate the public callback contract. PR #589
   // holds run_mu_ from dispatch through pending_ == 0 and rethrow.
   action runPool = all { pool == "new", pool' = "pending" }
-  // ple_host.h:125-134,147-154. RunPart catches and Run waits on done_.wait.
+  // ple_host.h:126-134,148-155. RunPart catches and Run waits on done_.wait.
   action throwCaller = all {
     Set("pending", "workerDone").contains(pool),
     pool' = if (pool == "workerDone") "returned" else if (joinOnThrow) "waiting" else "escaped",
@@ -210,7 +211,7 @@ module pleHostUmaRing {
     pool' = if (pool == "escaped") "expired" else if (pool == "waiting") "returned" else "workerDone",
   }
 
-  // engine.hip:3864-3988; ple_host.h:117-170,616-693. No ordering between
+  // engine.hip:3864-3988; ple_host.h:117-170,631-703. No ordering between
   // actors except the guards above. Neither an idle wait nor a retry is work.
   action advance(fault: bool): bool = any {
     all { pool != "off", f' = f, g' = g, h' = h, any { runPool, throwCaller, invokeWorker } },
@@ -231,7 +232,7 @@ module pleHostUmaRing {
     } },
   }
   val terminal = f.closing == "joined" or Set("returned", "expired").contains(pool)
-  // ple_host.h:143,297. ITF traces may stutter after the last join.
+  // ple_host.h:144,294. ITF traces may stutter after the last join.
   action idle = all { terminal, f' = f, g' = g, h' = h, pool' = pool }
   // engine.hip:910-919; uma_ring.h:60-70. The draw biases sampling toward
   // complete forwards. Zero enables every edge, including early shutdown,
@@ -268,8 +269,8 @@ module pleHostUmaRing {
   val witnessCheckError = g.pc != "rejected"
   val witnessEarlyGuard = not(f.closing == "guard" and active and g.pc == "off")
   val witnessParked = not(f.closing == "guard" and h.pc == "wait")
-  val witnessIssuedDuringPause = not(h.conflict)
-  val witnessForgotten = h.out <= LIMIT
+  val witnessGrantedWithFront = not(f.pc == "started" and h.pc == "grant")
+  val witnessRetainedIdle = not(h.pc == "idle" and h.sent == LIMIT)
   val witnessRetired = not(h.batch == 2 and h.left == 2 and h.out == 1 and h.sent == 1)
   val witnessWaitingJoin = pool != "waiting"
   val witnessWorkerReturned = pool != "workerDone"

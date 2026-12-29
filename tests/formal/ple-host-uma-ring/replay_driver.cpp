@@ -48,7 +48,7 @@ constexpr size_t kRowBytes = 64;
 constexpr size_t kGatherRows = PleHostTable::kFetchParMin;  // 160 -> 2 parts with limit=2
 constexpr int64_t kTotalRows = 512;
 constexpr int kExitMismatch = 42;
-constexpr auto kWakeTimeout = std::chrono::seconds(15);
+constexpr auto kWakeTimeout = std::chrono::seconds(5);
 
 enum class ThreadRole { Other, Front, Worker, Hint, Drainer, DirectCaller };
 
@@ -60,16 +60,18 @@ enum class HookKind : uint8_t {
   Gather,
   FetchPart,
   HintLimited,
+  DrainOneSent,
   HintRow,
-  Locate,
   RaiseTo,
+  UniqueLockCtor,
+  DequePushBack,
   DequePopFront,
   DequeClear,
-  AtomicWait,
 };
 
 thread_local ThreadRole tls_role = ThreadRole::Other;
 thread_local bool tls_in_hook = false;
+thread_local bool tls_in_hint_limited = false;
 thread_local bool tls_in_hintrow = false;
 
 struct HookGuard {
@@ -140,18 +142,17 @@ NOINST HookKind ClassifySymbol(const char* sym) {
   }
   if (std::strncmp(sym, "_ZNK8crucible12PleHostTable", 27) == 0) {
     const char* tail = sym + 27;
+    if (std::strncmp(tail, "12DrainOneSentE", 15) == 0) return HookKind::DrainOneSent;
     if (std::strncmp(tail, "7HintRowE", 9) == 0) return HookKind::HintRow;
-    if (std::strncmp(tail, "6LocateE", 8) == 0) return HookKind::Locate;
     return HookKind::None;
   }
   if (std::strcmp(sym, "_ZN8crucible10GatherPool4LoopEi") == 0) return HookKind::GatherPoolLoop;
+  if (std::strncmp(sym, "_ZNSt11unique_lockISt5mutexEC", 29) == 0) return HookKind::UniqueLockCtor;
   if (std::strncmp(sym, "_ZNSt5dequeIlSaIlEE", 19) == 0) {
     const char* tail = sym + 19;
+    if (std::strncmp(tail, "9push_backE", 11) == 0) return HookKind::DequePushBack;
     if (std::strcmp(tail, "9pop_frontEv") == 0) return HookKind::DequePopFront;
     if (std::strcmp(tail, "5clearEv") == 0) return HookKind::DequeClear;
-  }
-  if (std::strcmp(sym, "_ZNKSt13__atomic_baseIiE4waitEiSt12memory_order") == 0) {
-    return HookKind::AtomicWait;
   }
   return HookKind::None;
 }
@@ -198,6 +199,7 @@ struct TraceController {
 
   // Target object addresses for surgical CV matching.
   const void* pool_done_cv = nullptr;
+  const void* pause_cv = nullptr;
   const void* hint_wake_cv = nullptr;
   const void* front_finished_cv = nullptr;
   const void* direct_done_cv = nullptr;
@@ -219,22 +221,18 @@ struct TraceController {
   bool part_go_exit[2] = {false, false};
 
   // HintLoop / HintLimited gates.
-  bool hint_at_limited_enter = false;
-  bool hint_go_limited_enter = false;
+  bool hint_step_mode = false;
+  bool hint_at_check = false;
+  bool hint_go_check = false;
   bool hint_at_limited_exit = false;
   bool hint_go_limited_exit = false;
   bool hint_at_hintrow_enter = false;
   bool hint_go_hintrow_enter = false;
-  bool hint_at_locate_enter = false;
-  bool hint_go_locate_enter = false;
-  bool hint_at_wait_enter = false;
-  bool hint_at_wait_exit = false;
-  bool hint_go_wait_exit = false;
-  bool hint_at_raiseto_exit = false;
-  bool hint_go_raiseto_exit = false;
-  bool hint_pause_after_raiseto = false;
-  bool hint_at_popfront_exit = false;
-  bool hint_go_popfront_exit = false;
+  bool hint_at_drain_enter = false;
+  bool hint_go_drain_enter = false;
+  bool hint_at_pause_wait = false;
+  bool hint_reserved_row = false;
+  bool hint_saw_pop_front = false;
   bool hint_idle_waiting = false;
   bool hint_loop_exited = false;
   bool hint_stopping = false;
@@ -280,13 +278,10 @@ struct TraceController {
       part_go_enter[k] = true;
       part_go_exit[k] = true;
     }
-    hint_go_limited_enter = true;
+    hint_go_check = true;
     hint_go_limited_exit = true;
     hint_go_hintrow_enter = true;
-    hint_go_locate_enter = true;
-    hint_go_wait_exit = true;
-    hint_go_raiseto_exit = true;
-    hint_go_popfront_exit = true;
+    hint_go_drain_enter = true;
     cv.notify_all();
   }
 
@@ -340,22 +335,30 @@ struct TraceController {
     part_go_exit[k] = false;
   }
 
-  NOINST void OnHintLimitedEnter() {
+  NOINST void OnHintCheckBoundary() {
     std::unique_lock<std::mutex> lk(mu);
-    if (aborting) return;
-    hint_at_limited_enter = true;
+    if (aborting || hint_stopping || !hint_step_mode) return;
+    hint_at_check = true;
     cv.notify_all();
-    cv.wait(lk, [this]() NOINST { return aborting || hint_go_limited_enter; });
-    hint_go_limited_enter = false;
+    cv.wait(lk, [this]() NOINST { return aborting || hint_stopping || hint_go_check; });
+    hint_at_check = false;
+    hint_go_check = false;
   }
 
   NOINST void OnHintLimitedExit() {
     std::unique_lock<std::mutex> lk(mu);
-    if (aborting || hint_stopping) return;
+    if (aborting || hint_stopping || !hint_step_mode) return;
     hint_at_limited_exit = true;
     cv.notify_all();
-    cv.wait(lk, [this]() NOINST { return aborting || hint_go_limited_exit; });
+    cv.wait(lk, [this]() NOINST { return aborting || hint_stopping || hint_go_limited_exit; });
+    hint_at_limited_exit = false;
     hint_go_limited_exit = false;
+  }
+
+  NOINST void OnDequePushBackExit() {
+    std::lock_guard<std::mutex> lk(mu);
+    if (aborting || hint_stopping) return;
+    hint_reserved_row = true;
   }
 
   NOINST void OnHintRowEnter() {
@@ -366,9 +369,11 @@ struct TraceController {
       cv.notify_all();
       return;
     }
+    if (!hint_step_mode) return;
     hint_at_hintrow_enter = true;
     cv.notify_all();
-    cv.wait(lk, [this]() NOINST { return aborting || hint_go_hintrow_enter; });
+    cv.wait(lk, [this]() NOINST { return aborting || hint_stopping || hint_go_hintrow_enter; });
+    hint_at_hintrow_enter = false;
     hint_go_hintrow_enter = false;
   }
 
@@ -381,7 +386,7 @@ struct TraceController {
     ++real_out;
   }
 
-  NOINST void OnLocateEnter() {
+  NOINST void OnDrainOneSentEnter() {
     std::unique_lock<std::mutex> lk(mu);
     if (aborting) return;
     if (hint_stopping) {
@@ -389,35 +394,33 @@ struct TraceController {
       cv.notify_all();
       return;
     }
-    hint_at_locate_enter = true;
+    if (!hint_step_mode) return;
+    hint_saw_pop_front = false;
+    hint_at_drain_enter = true;
     cv.notify_all();
-    cv.wait(lk, [this]() NOINST { return aborting || hint_go_locate_enter; });
-    hint_go_locate_enter = false;
+    cv.wait(lk, [this]() NOINST { return aborting || hint_stopping || hint_go_drain_enter; });
+    hint_at_drain_enter = false;
+    hint_go_drain_enter = false;
+    if (!aborting && !hint_stopping && table_ptr && table_ptr->gathers_.load(std::memory_order_acquire) > 0) {
+      real_conflict = true;
+    }
   }
 
   NOINST void OnHintRaiseToExit() {
-    std::unique_lock<std::mutex> lk(mu);
+    std::lock_guard<std::mutex> lk(mu);
     if (aborting || hint_stopping) return;
-    ++real_sent;
-    if (!hint_pause_after_raiseto) {
-      cv.notify_all();
-      return;
+    if (hint_reserved_row) {
+      ++real_sent;
+      hint_reserved_row = false;
     }
-    hint_at_raiseto_exit = true;
-    cv.notify_all();
-    cv.wait(lk, [this]() NOINST { return aborting || hint_go_raiseto_exit; });
-    hint_go_raiseto_exit = false;
   }
 
   NOINST void OnDequePopFrontExit() {
-    std::unique_lock<std::mutex> lk(mu);
+    std::lock_guard<std::mutex> lk(mu);
     if (aborting || hint_stopping) return;
+    hint_saw_pop_front = true;
     --real_sent;
     --real_out;
-    hint_at_popfront_exit = true;
-    cv.notify_all();
-    cv.wait(lk, [this]() NOINST { return aborting || hint_go_popfront_exit; });
-    hint_go_popfront_exit = false;
   }
 
   NOINST void OnDequeClearEnter() {
@@ -425,23 +428,6 @@ struct TraceController {
     if (aborting || hint_stopping) return;
     real_sent = 0;
     cv.notify_all();
-  }
-
-  NOINST void OnHintAtomicWaitEnter() {
-    std::lock_guard<std::mutex> lk(mu);
-    if (aborting) return;
-    hint_at_wait_enter = true;
-    cv.notify_all();
-  }
-
-  NOINST void OnHintAtomicWaitExit() {
-    std::unique_lock<std::mutex> lk(mu);
-    if (aborting) return;
-    hint_at_wait_enter = false;
-    hint_at_wait_exit = true;
-    cv.notify_all();
-    cv.wait(lk, [this]() NOINST { return aborting || hint_go_wait_exit; });
-    hint_go_wait_exit = false;
   }
 
   NOINST void OnHintLoopExit() {
@@ -453,7 +439,10 @@ struct TraceController {
   NOINST void OnCvWait(const void* cv_addr) {
     std::lock_guard<std::mutex> lk(mu);
     if (aborting) return;
-    if (tls_role == ThreadRole::Hint && cv_addr == hint_wake_cv) {
+    if (tls_role == ThreadRole::Hint && cv_addr == pause_cv) {
+      hint_at_pause_wait = true;
+      cv.notify_all();
+    } else if (tls_role == ThreadRole::Hint && cv_addr == hint_wake_cv) {
       hint_idle_waiting = true;
       cv.notify_all();
     } else if (tls_role == ThreadRole::Front && cv_addr == pool_done_cv) {
@@ -496,16 +485,17 @@ extern "C" NOINST void __cyg_profile_func_enter(void* fn, void*) {
   } else if (tls_role == ThreadRole::Worker) {
     if (kind == HookKind::FetchPart) ctrl->OnFetchPartEnter(1);
   } else if (tls_role == ThreadRole::Hint) {
-    if (kind == HookKind::HintLimited) ctrl->OnHintLimitedEnter();
-    else if (kind == HookKind::HintRow) {
+    if (kind == HookKind::HintLimited) {
+      tls_in_hint_limited = true;
+    } else if (kind == HookKind::UniqueLockCtor && tls_in_hint_limited) {
+      ctrl->OnHintCheckBoundary();
+    } else if (kind == HookKind::HintRow) {
       tls_in_hintrow = true;
       ctrl->OnHintRowEnter();
-    } else if (kind == HookKind::Locate && !tls_in_hintrow) {
-      ctrl->OnLocateEnter();
+    } else if (kind == HookKind::DrainOneSent) {
+      ctrl->OnDrainOneSentEnter();
     } else if (kind == HookKind::DequeClear) {
       ctrl->OnDequeClearEnter();
-    } else if (kind == HookKind::AtomicWait) {
-      ctrl->OnHintAtomicWaitEnter();
     }
   }
 }
@@ -529,10 +519,16 @@ extern "C" NOINST void __cyg_profile_func_exit(void* fn, void*) {
     if (kind == HookKind::FetchPart) ctrl->OnFetchPartExit(1);
   } else if (tls_role == ThreadRole::Hint) {
     if (kind == HookKind::HintRow) tls_in_hintrow = false;
-    else if (kind == HookKind::HintLimited) ctrl->OnHintLimitedExit();
-    else if (kind == HookKind::RaiseTo) ctrl->OnHintRaiseToExit();
-    else if (kind == HookKind::DequePopFront) ctrl->OnDequePopFrontExit();
-    else if (kind == HookKind::AtomicWait) ctrl->OnHintAtomicWaitExit();
+    else if (kind == HookKind::HintLimited) {
+      tls_in_hint_limited = false;
+      ctrl->OnHintLimitedExit();
+    } else if (kind == HookKind::DequePushBack && tls_in_hint_limited) {
+      ctrl->OnDequePushBackExit();
+    } else if (kind == HookKind::RaiseTo && tls_in_hint_limited) {
+      ctrl->OnHintRaiseToExit();
+    } else if (kind == HookKind::DequePopFront) {
+      ctrl->OnDequePopFrontExit();
+    }
   }
 }
 
@@ -878,8 +874,10 @@ struct FullSubsystemRunner {
     table = std::make_shared<PleHostTable>(file_path, kRowBytes, std::vector<PleSegment>{{0, kTotalRows, 0, 0}});
     table->SetFetch(2, 2);
     ctrl.table_ptr = table.get();
+    ctrl.pause_cv = &table->pause_cv_;
     ctrl.hint_wake_cv = &table->hint_wake_;
     ctrl.front_finished_cv = &table->front_finished_;
+    ctrl.hint_step_mode = true;
     // Publish controller before spawning GatherPool workers so Loop() sets tls_role = Worker.
     StoreCtrl(&ctrl);
     table->pool_ = std::make_unique<GatherPool>(1);
@@ -904,11 +902,7 @@ struct FullSubsystemRunner {
       }
       table->front_wake_.notify_all();
       if (table->front_.joinable()) table->front_.join();
-      {
-        std::lock_guard<std::mutex> lk(table->hint_mu_);
-        table->hint_stop_ = true;
-      }
-      table->hint_wake_.notify_all();
+      table->StopHints();
       if (table->hint_.joinable()) table->hint_.join();
       table.reset();
     }
@@ -1224,21 +1218,16 @@ struct FullSubsystemRunner {
       }
       table->front_wake_.notify_all();
       if (table->front_.joinable()) table->front_.join();
-      {
-        std::lock_guard<std::mutex> lk(table->hint_mu_);
-        table->hint_stop_ = true;
-      }
-      table->hint_wake_.notify_all();
+      table->StopHints();
       closing = "stop";
     } else if (act == "joinHint") {
       {
         std::lock_guard<std::mutex> lk(ctrl.mu);
         ctrl.hint_stopping = true;
-        ctrl.hint_go_limited_enter = true;
+        ctrl.hint_go_check = true;
         ctrl.hint_go_limited_exit = true;
-        ctrl.hint_go_raiseto_exit = true;
-        ctrl.hint_go_popfront_exit = true;
-        ctrl.hint_go_wait_exit = true;
+        ctrl.hint_go_hintrow_enter = true;
+        ctrl.hint_go_drain_enter = true;
       }
       ctrl.cv.notify_all();
       if (table->hint_.joinable()) table->hint_.join();
@@ -1265,19 +1254,17 @@ struct FullSubsystemRunner {
       if (hint_pc == "boundary") {
         {
           std::lock_guard<std::mutex> lk(ctrl.mu);
-          ctrl.hint_at_limited_exit = false;
           ctrl.hint_go_limited_exit = true;
         }
         ctrl.cv.notify_all();
       }
       std::unique_lock<std::mutex> lk(ctrl.mu);
-      ctrl.cv.wait(lk, [this]() NOINST { return ctrl.hint_at_limited_enter; });
+      ctrl.cv.wait(lk, [this]() NOINST { return ctrl.hint_at_check; });
       hint_pc = "check";
     } else if (act == "emptyQueue") {
       {
         std::lock_guard<std::mutex> lk(ctrl.mu);
         ctrl.hint_idle_waiting = false;
-        ctrl.hint_at_limited_exit = false;
         ctrl.hint_go_limited_exit = true;
       }
       ctrl.cv.notify_all();
@@ -1288,56 +1275,60 @@ struct FullSubsystemRunner {
       const uint64_t waits_before = table->stats_.hint_waits.load(std::memory_order_acquire);
       {
         std::lock_guard<std::mutex> lk(ctrl.mu);
-        if (ctrl.hint_at_limited_enter) {
-          ctrl.hint_at_limited_enter = false;
-          ctrl.hint_go_limited_enter = true;
-        } else if (ctrl.hint_at_raiseto_exit) {
-          ctrl.hint_at_raiseto_exit = false;
-          ctrl.hint_go_raiseto_exit = true;
-        } else if (ctrl.hint_at_popfront_exit) {
-          ctrl.hint_at_popfront_exit = false;
-          ctrl.hint_go_popfront_exit = true;
-        } else if (ctrl.hint_at_wait_exit) {
-          ctrl.hint_at_wait_exit = false;
-          ctrl.hint_go_wait_exit = true;
-        } else {
+        if (!ctrl.hint_at_check) {
           FailMismatch(row.label, row.step, act, "hint thread not paused at check boundary");
         }
+        ctrl.hint_at_pause_wait = false;
+        ctrl.hint_reserved_row = false;
+        ctrl.hint_go_check = true;
       }
       ctrl.cv.notify_all();
       std::unique_lock<std::mutex> lk(ctrl.mu);
       ctrl.cv.wait(lk, [this]() NOINST {
-        return ctrl.hint_at_wait_enter || ctrl.hint_at_wait_exit || ctrl.hint_at_hintrow_enter ||
-               ctrl.hint_at_locate_enter;
+        return ctrl.hint_at_pause_wait || ctrl.hint_at_hintrow_enter || ctrl.hint_at_drain_enter;
       });
-      if (ctrl.hint_at_wait_enter || ctrl.hint_at_wait_exit) {
+      if (ctrl.hint_at_pause_wait) {
         const uint64_t waits_after = table->stats_.hint_waits.load(std::memory_order_acquire);
         if (waits_after != waits_before + 1) {
           FailMismatch(row.label, row.step, act, "hint_waits did not increment on pause");
         }
         hint_pc = "wait";
       } else {
+        const bool is_hintrow = ctrl.hint_at_hintrow_enter;
+        const bool reserved = ctrl.hint_reserved_row;
+        lk.unlock();
+        if (table->pause_mu_.try_lock()) {
+          table->pause_mu_.unlock();
+          FailMismatch(row.label, row.step, act,
+                       is_hintrow ? "pause_mu_ unlocked before HintRow" : "pause_mu_ unlocked before DrainOneSent");
+        }
+        if (is_hintrow && !reserved) {
+          FailMismatch(row.label, row.step, act, "HintRow entered without prior sent.push_back");
+        }
         hint_pc = "grant";
       }
     } else if (act == "wake") {
       std::unique_lock<std::mutex> lk(ctrl.mu);
-      const bool woke = ctrl.cv.wait_for(lk, kWakeTimeout, [this]() NOINST { return ctrl.hint_at_wait_exit; });
+      const bool woke = ctrl.cv.wait_for(lk, kWakeTimeout, [this]() NOINST { return ctrl.hint_at_check; });
       if (!woke) {
-        FailMismatch(row.label, row.step, act, "HintLimited stayed blocked in gathers_.wait after HintPause exit");
+        FailMismatch(row.label, row.step, act, "HintLimited stayed blocked in pause_cv_.wait after HintPause exit");
       }
+      ctrl.hint_at_pause_wait = false;
       hint_pc = "check";
     } else if (act == "drainOneSent") {
       {
         std::lock_guard<std::mutex> lk(ctrl.mu);
-        if (!ctrl.hint_at_locate_enter) {
-          FailMismatch(row.label, row.step, act, "hint thread did not enter drainOneSent branch");
+        if (!ctrl.hint_at_drain_enter) {
+          FailMismatch(row.label, row.step, act, "hint thread did not enter DrainOneSent branch");
         }
-        ctrl.hint_at_locate_enter = false;
-        ctrl.hint_go_locate_enter = true;
+        ctrl.hint_go_drain_enter = true;
       }
       ctrl.cv.notify_all();
       std::unique_lock<std::mutex> lk(ctrl.mu);
-      ctrl.cv.wait(lk, [this]() NOINST { return ctrl.hint_at_popfront_exit; });
+      ctrl.cv.wait(lk, [this]() NOINST { return ctrl.hint_at_check; });
+      if (!ctrl.hint_saw_pop_front) {
+        FailMismatch(row.label, row.step, act, "DrainOneSent did not pop_front oldest sent row");
+      }
       hint_pc = "check";
     } else if (act == "hintRow") {
       const uint64_t rows_before = table->stats_.hint_rows.load(std::memory_order_acquire);
@@ -1347,8 +1338,6 @@ struct FullSubsystemRunner {
         if (!ctrl.hint_at_hintrow_enter) {
           FailMismatch(row.label, row.step, act, "hint thread did not enter HintRow branch");
         }
-        ctrl.hint_pause_after_raiseto = !last_in_batch;
-        ctrl.hint_at_hintrow_enter = false;
         ctrl.hint_go_hintrow_enter = true;
       }
       ctrl.cv.notify_all();
@@ -1357,7 +1346,7 @@ struct FullSubsystemRunner {
         ctrl.cv.wait(lk, [this]() NOINST { return ctrl.hint_at_limited_exit; });
         hint_pc = "boundary";
       } else {
-        ctrl.cv.wait(lk, [this]() NOINST { return ctrl.hint_at_raiseto_exit; });
+        ctrl.cv.wait(lk, [this]() NOINST { return ctrl.hint_at_check; });
         hint_pc = "check";
       }
       --hint_left;
@@ -1431,7 +1420,7 @@ NOINST void RunExtraHeaderChecks(const std::string& file_path) {
       FailMismatch("extra", 2, "drainGuard", "PleDrainGuard::Drain returned before front_done_");
     }
   }
-  // Exercise ~PleHostTable() directly while both front_ and hint_ threads are joinable (ple_host.h:286-298).
+  // Exercise ~PleHostTable() directly while both front_ and hint_ threads are joinable (ple_host.h:286-295).
   {
     auto table = std::make_shared<PleHostTable>(file_path, kRowBytes, std::vector<PleSegment>{{0, kTotalRows, 0, 0}});
     table->SetFetch(2, 2);
@@ -1444,6 +1433,38 @@ NOINST void RunExtraHeaderChecks(const std::string& file_path) {
       FailMismatch("extra", 3, "dtorJoin", "front_ and hint_ must be joinable before ~PleHostTable()");
     }
     table.reset();
+  }
+  // Exercise StopHints() while HintLimited is blocked in pause_cv_.wait with an active HintPause.
+  {
+    TraceController ctrl;
+    auto table = std::make_shared<PleHostTable>(file_path, kRowBytes, std::vector<PleSegment>{{0, kTotalRows, 0, 0}});
+    table->SetFetch(2, 2);
+    ctrl.table_ptr = table.get();
+    ctrl.pause_cv = &table->pause_cv_;
+    ctrl.hint_wake_cv = &table->hint_wake_;
+    StoreCtrl(&ctrl);
+    {
+      PleHostTable::HintPause pause(*table);
+      table->Hint({0, 1});
+      {
+        std::unique_lock<std::mutex> lk(ctrl.mu);
+        const bool paused = ctrl.cv.wait_for(lk, kWakeTimeout, [&ctrl]() NOINST { return ctrl.hint_at_pause_wait; });
+        if (!paused) {
+          FailMismatch("extra", 4, "stopWhilePaused", "HintLimited did not enter pause_cv_.wait");
+        }
+      }
+      table->StopHints();
+      bool exited = false;
+      {
+        std::unique_lock<std::mutex> lk(ctrl.mu);
+        exited = ctrl.cv.wait_for(lk, std::chrono::seconds(3), [&ctrl]() NOINST { return ctrl.hint_loop_exited; });
+      }
+      if (!exited) {
+        FailMismatch("extra", 4, "stopWhilePaused", "StopHints did not wake HintLimited from pause_cv_.wait");
+      }
+    }
+    table.reset();
+    StoreCtrl(nullptr);
   }
 }
 

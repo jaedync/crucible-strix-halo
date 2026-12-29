@@ -21,9 +21,9 @@
 // CRUCIBLE_PLE_FETCH=MODE,inflight=N (mode 1 or 2, N in 1..2048, default off): at most N reads in flight, for a drive
 // that gets slower with a deep queue. One read is the hint of one row (1 or 2 adjacent pages). A gather shares N over
 // its parts. The hint thread waits for the read N rows back before it sends the next one, and it sends none while a
-// gather runs. The reads that it sent before the gather started still finish: at most N more at that moment. The hint
-// thread forgets its sent rows when its queue is empty, so the same holds for a Hint right after the last one ended. The
-// best N depends on the drive; a low one leaves its queue half empty (bench/ple_cold_probe.cpp measures it: f1:N).
+// gather runs. At most N earlier hints can still finish during the gather. An empty queue does not mean that those
+// reads finished. The next limited batch still counts them, even if it must fault a page back in after a long idle.
+// The best N depends on the drive (bench/ple_cold_probe.cpp measures it: f1:N).
 #pragma once
 #include <fcntl.h>
 #include <pthread.h>
@@ -290,11 +290,7 @@ class PleHostTable {
     }
     front_wake_.notify_all();
     if (front_.joinable()) front_.join();
-    {
-      std::lock_guard<std::mutex> lock(hint_mu_);
-      hint_stop_ = true;
-    }
-    hint_wake_.notify_all();
+    StopHints();
     if (hint_.joinable()) hint_.join();
   }
   PleHostTable(const PleHostTable&) = delete;
@@ -326,9 +322,13 @@ class PleHostTable {
   // While one lives, the hint thread sends no read (only with an inflight limit). Each Gather holds one.
   class HintPause {
    public:
-    explicit HintPause(PleHostTable& table) : table_(table) { table_.gathers_.fetch_add(1); }
+    explicit HintPause(PleHostTable& table) : table_(table) {
+      std::lock_guard lock(table_.pause_mu_);
+      table_.gathers_.fetch_add(1);
+    }
     ~HintPause() {
-      if (table_.gathers_.fetch_sub(1) == 1) table_.gathers_.notify_all();
+      std::lock_guard lock(table_.pause_mu_);
+      if (table_.gathers_.fetch_sub(1) == 1) table_.pause_cv_.notify_all();
     }
     HintPause(const HintPause&) = delete;
     HintPause& operator=(const HintPause&) = delete;
@@ -375,10 +375,8 @@ class PleHostTable {
   }
 
   // Queues read hints for rows that a later step needs (the next prefill
-  // chunks), so their disk reads finish before that step. One thread at nice
-  // 19 sends them, so the hints never delay a gather or the thread that
-  // queues device work. A new call replaces the hints not yet sent. Invalid
-  // rows are skipped: a hint changes no result.
+  // chunks). One thread at nice 19 sends them. A new call replaces the hints
+  // not yet sent. Invalid rows are skipped: a hint changes no result.
   void Hint(std::vector<int64_t> rows) {
     std::lock_guard<std::mutex> lock(hint_mu_);
     if (!hint_.joinable()) {
@@ -541,24 +539,39 @@ class PleHostTable {
     while (value > seen && !peak.compare_exchange_weak(seen, value)) {}
   }
 
-  // The hint thread with an inflight limit: sent holds the rows whose reads it has not waited for, the oldest first.
-  // With `limit` of them, it reads the bytes of the oldest one before it sends the next: the fault waits for that read.
-  // Each step first looks for the stop of the table and for a gather: while one runs, it sends and reads no row.
+  void StopHints() {
+    {
+      std::lock_guard lock(pause_mu_);
+      hint_stop_ = true;
+    }
+    pause_cv_.notify_all();
+    // The idle waiter uses a different mutex. Close its check-to-wait gap without nesting locks.
+    std::lock_guard lock(hint_mu_);
+    hint_wake_.notify_all();
+  }
+
+  void DrainOneSent(std::deque<int64_t>& sent) const {
+    const RowLoc loc = Locate(sent.front());
+    const volatile uint8_t* p = files_[size_t(loc.file_idx)].base + loc.offset;
+    // A row can cross a page boundary. Wait for both reads before freeing its place.
+    (void)p[0];
+    (void)p[row_ - 1];
+    sent.pop_front();
+  }
+
   void HintLimited(const std::vector<int64_t>& rows, size_t limit, std::deque<int64_t>& sent) {
     for (size_t i = 0; i < rows.size();) {
+      // A gather can enter between rows, but not between the check and a fault or hint.
+      std::unique_lock lock(pause_mu_);
       if (hint_stop_) return;
-      if (const int running = gathers_.load()) {
+      if (gathers_.load()) {
         ++stats_.hint_waits;
-        gathers_.wait(running);
+        pause_cv_.wait(lock, [&] { return hint_stop_ || !gathers_.load(); });
       } else if (sent.size() >= limit) {
-        const RowLoc loc = Locate(sent.front());
-        const volatile uint8_t* p = files_[size_t(loc.file_idx)].base + loc.offset;
-        (void)p[0];
-        (void)p[row_ - 1];
-        sent.pop_front();
+        DrainOneSent(sent);
       } else {
-        HintRow(rows[i]);
-        sent.push_back(rows[i++]);
+        sent.push_back(rows[i]);  // Allocate before issuing a read that we must track.
+        HintRow(rows[i++]);
         ++stats_.hint_rows;
         RaiseTo(stats_.hint_peak, sent.size());
       }
@@ -665,7 +678,6 @@ class PleHostTable {
         size_t limit = 0;
         {
           std::unique_lock<std::mutex> lock(hint_mu_);
-          if (hint_pos_ >= hints_.size()) sent.clear();  // the next hints can come much later, with these pages evicted
           hint_wake_.wait(lock, [&] { return hint_stop_ || hint_pos_ < hints_.size(); });
           if (hint_stop_) return;
           gen = hint_gen_;
@@ -715,6 +727,8 @@ class PleHostTable {
   const size_t row_;
   std::vector<MappedFile> files_;
   std::atomic<PleFetchConfig> fetch_{PleFetchConfig{}};
+  std::mutex pause_mu_;
+  std::condition_variable pause_cv_;
   std::atomic<int> gathers_{0};  // HintPause objects alive
   int64_t rows_ = 0;
   std::vector<PleSegment> segs_;
@@ -732,7 +746,7 @@ class PleHostTable {
   std::vector<int64_t> hints_;
   size_t hint_pos_ = 0;
   uint64_t hint_gen_ = 0;
-  std::atomic<bool> hint_stop_{false};  // set under hint_mu_; HintLimited reads it without the lock
+  std::atomic<bool> hint_stop_{false};  // Shared by the pause_mu_ and hint_mu_ waiters.
   std::exception_ptr front_error_;
   bool front_job_ = false, front_done_ = false, front_running_ = false, front_stop_ = false;
   std::mutex pool_mu_;  // the start of pool_

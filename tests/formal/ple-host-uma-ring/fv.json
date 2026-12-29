@@ -1,7 +1,7 @@
 {
   "spec": "pleHostUmaRing.qnt",
   "quint": "0.33.1",
-  "syncCommit": "3758776beaa3263efc5b846b213f52a6fff1b948",
+  "syncCommit": "d4130c290ff6f8881651b3c8cb9732e95fb86d5b",
   "invariants": [
     "noUmaSlotDataRace",
     "noCorruptPleConsumed",
@@ -18,7 +18,7 @@
     },
     {
       "path": "engine/model/flashnext/ple_host.h",
-      "what": "Lines 21-26,96-178,286-298,326-338,365-420,467-491,545-564,616-693,715-764: pool, front, hints, stop and drain."
+      "what": "Lines 21-26,96-181,286-295,311-338,365-416,470-494,542-580,631-703,727-778: pool, front, hints, stop and drain."
     },
     {
       "path": "engine/engine.hip",
@@ -28,33 +28,28 @@
   "checks": [
     {
       "name": "fixed",
-      "why": "Keep PR #589 run_mu_ join-on-throw. Preserve sent across idle. Serialize pause and hint operations.",
+      "why": "Check all seven invariants for the fixed protocol.",
       "expect": "pass"
     },
     {
       "name": "sync-ring",
-      "why": "Check the merged PR #599 UMA protocol, PR #589 GatherPool join-on-throw, and Start guard at sync.",
+      "why": "The synchronized implementation uses the same protocol as fixed, including the inflight bound.",
       "replace": [
         {
           "from": "pure val AT_SYNC = false",
           "to": "pure val AT_SYNC = true"
         }
       ],
-      "invariants": [
-        "noUmaSlotDataRace",
-        "noCorruptPleConsumed",
-        "noHostBufferUaf",
-        "singleFrontJob",
-        "wrapSafeSequence",
-        "casPreservesError"
-      ],
       "expect": "pass"
     },
     {
-      "name": "sync-pause",
+      "name": "mutant-sync-pause",
       "base": "sync-ring",
-      "why": "ple_host.h:548-558 permits a pause between the load and HintRow. Limit this check to the first batch.",
       "replace": [
+        {
+          "from": "pure val serializePause = true",
+          "to": "pure val serializePause = false"
+        },
         {
           "from": "h.batch < BATCHES",
           "to": "h.batch == 0"
@@ -62,13 +57,17 @@
       ],
       "expect": {
         "violates": "inflightReadBound"
-      }
+      },
+      "mirrors": "ple_host.h:325-331,565-574 restores the first-batch pause race from 31767ad:548-558."
     },
     {
-      "name": "sync-clear",
+      "name": "mutant-sync-clear",
       "base": "sync-ring",
-      "why": "ple_host.h:668 forgets outstanding work. Isolate the prefix before the first gather.",
       "replace": [
+        {
+          "from": "pure val forgetSent = false",
+          "to": "pure val forgetSent = true"
+        },
         {
           "from": "open, not(active), f.jobs < FORWARDS",
           "to": "false, not(active), f.jobs < FORWARDS"
@@ -76,7 +75,8 @@
       ],
       "expect": {
         "violates": "inflightReadBound"
-      }
+      },
+      "mirrors": "ple_host.h:680-686 restores the idle clear from 31767ad:668 before the first gather."
     },
     {
       "name": "mutant-skip-event",
@@ -136,7 +136,7 @@
     },
     {
       "name": "mutant-unguarded-rows",
-      "mirrors": "ple_host.h:751 skips Drain before engine.hip:4962 releases the row vector.",
+      "mirrors": "ple_host.h:765 skips Drain before engine.hip:4962 releases the row vector.",
       "replace": [
         {
           "from": "f.closing == \"guard\", not(active),",
@@ -188,10 +188,10 @@
     },
     {
       "name": "mutant-unlock-before-issue",
-      "mirrors": "ple_host.h:548-558 releases the proposed pause lock after the load.",
+      "mirrors": "ple_host.h:565-574 unlocks after the pause check, before the row operation.",
       "replace": [
         {
-          "from": "pure val serializePause = not(AT_SYNC)",
+          "from": "pure val serializePause = true",
           "to": "pure val serializePause = false"
         }
       ],
@@ -201,10 +201,10 @@
     },
     {
       "name": "mutant-forget-sent",
-      "mirrors": "ple_host.h:668 clears the proposed retained queue without waiting.",
+      "mirrors": "ple_host.h:681 clears outstanding hints before the queue wait.",
       "replace": [
         {
-          "from": "pure val forgetSent = AT_SYNC",
+          "from": "pure val forgetSent = false",
           "to": "pure val forgetSent = true"
         }
       ],
@@ -230,8 +230,8 @@
       "witnessCheckError",
       "witnessEarlyGuard",
       "witnessParked",
-      "witnessIssuedDuringPause",
-      "witnessForgotten",
+      "witnessGrantedWithFront",
+      "witnessRetainedIdle",
       "witnessRetired",
       "witnessWaitingJoin",
       "witnessWorkerReturned",
