@@ -3078,5 +3078,75 @@ int main() {
       assert(threw2 && s2.Poisoned());
       assert(!s2.TrySettlePrompt());
     }
+
+    // 3. R1-L2: A grammar dead-end first token in FinishLaunch or RunPrefillBatchBucket must not
+    //    append a dead PromptEnd entry to prompt_ends_.
+    {
+      struct EmptyGrammar final : crucible::GrammarState {
+        bool Accept(int) override { return false; }
+        void Rollback(int) override {}
+        void FillMask(std::span<uint32_t> words) override {
+          for (auto& w : words) w = 0;
+        }
+        bool Terminated() const override { return false; }
+      };
+      static constexpr int kDeadStop = 15;
+      auto dead_factory = [](const crucible::ConstraintSpec&) -> std::shared_ptr<crucible::Constraint> {
+        return std::make_shared<crucible::Constraint>(std::make_unique<EmptyGrammar>(), 16, kDeadStop, false);
+      };
+
+      // 3a. Single-slot FinishLaunch path (Prefill):
+      {
+        MockEngine e; e.context = 256; e.prefill_rows = 256; e.launch_rows = 1024;
+        crucible::BatchSession<MockEngine> s(e, 2);
+        s.SetConstraintFactory(dead_factory);
+
+        auto r1 = Request(1, 4);
+        r1.ids.assign(16, 1);
+        r1.stop_ids = {kDeadStop};
+        r1.constraint = crucible::ConstraintSpec{"json_schema", "{}", false};
+        auto r2 = Request(2, 4);
+        r2.ids.assign(16, 2);
+        s.Open(1, r1, true);
+        s.Open(2, r2, true);
+
+        const auto evs = s.Prefill(1);
+        assert(evs.size() == 1 && evs[0].error == crucible::kConstraintDeadEndMessage);
+        assert(s.Active() == 1 && !s.Poisoned());
+        s.SettlePrompt();
+        const auto peer = s.Prefill(2);
+        assert(peer.size() == 1 && peer[0].token.has_value());
+        s.Close(2);
+        assert(s.Active() == 0 && !s.Poisoned());
+      }
+
+      // 3b. Multi-slot RunPrefillBatchBucket path (PrefillBatch):
+      {
+        MockEngine e; e.context = 256; e.prefill_rows = 256; e.launch_rows = 1024;
+        crucible::BatchSession<MockEngine> s(e, 3);
+        s.SetConstraintFactory(dead_factory);
+
+        auto r1 = Request(1, 4);
+        r1.ids.assign(16, 1);
+        r1.stop_ids = {kDeadStop};
+        r1.constraint = crucible::ConstraintSpec{"json_schema", "{}", false};
+        auto r2 = Request(2, 1);  // max_tokens = 1 -> Ends(state, token) is true
+        r2.ids.assign(16, 2);
+        auto r3 = Request(3, 4);
+        r3.ids.assign(16, 3);
+        s.Open(1, r1, true);
+        s.Open(2, r2, true);
+        s.Open(3, r3, true);
+
+        const auto evs = s.PrefillBatch({1, 2});
+        assert(evs.size() == 3);  // 1 dead-end error + token + done for req 2
+        assert(s.Active() == 1 && !s.Poisoned());
+        s.SettlePrompt();
+        const auto peer = s.Prefill(3);
+        assert(peer.size() == 1 && peer[0].token.has_value());
+        s.Close(3);
+        assert(s.Active() == 0 && !s.Poisoned());
+      }
+    }
   }
 }

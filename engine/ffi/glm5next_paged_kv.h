@@ -327,13 +327,6 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
 
     // Release old_seq_id's pages directly (preserving canonical cached blocks so matched prefix pages survive)
     // and defer metadata cleanup + contraction until after OpenSequence binds new_seq_id's pages.
-    if (IsSequenceActive(old_seq_id)) {
-      pool_.ReleaseSequence(old_seq_id, /*keep_in_cache=*/true);
-      checkpoints_.ReclaimEvicted(pool_);
-    }
-    storage_.Detach(slot_idx, old_seq_id);
-    res.old_released = true;
-
     struct OldMetadataCleanup {
       Glm5NextPagedKvManager* mgr;
       uint64_t old_seq;
@@ -342,7 +335,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
         if (!active) return;
         try {
           // old_seq is already inactive in pool_; this clears admit_order_/written_tokens_ and runs
-          // contraction/pruning safely after new_seq_id owns its pages (or after a throw).
+          // contraction/pruning safely while unwinding from an exception.
           mgr->ReleaseSequence(-1, old_seq, /*keep_in_cache=*/false);
         } catch (const std::exception& e) {
           std::fprintf(stderr, "glm5next paged kv: reopen cleanup failed: %s\n", e.what());
@@ -350,12 +343,23 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
           std::fprintf(stderr, "glm5next paged kv: reopen cleanup failed with unknown exception\n");
         }
       }
-    } cleanup{this, old_seq_id, old_active};
+    } cleanup{this, old_seq_id, false};
+
+    if (old_active) {
+      pool_.ReleaseSequence(old_seq_id, /*keep_in_cache=*/true);
+      cleanup.active = true;
+      checkpoints_.ReclaimEvicted(pool_);
+    }
+    storage_.Detach(slot_idx, old_seq_id);
+    res.old_released = true;
 
     before_open();
     auto opened = OpenSequence(slot_idx, req_id, new_seq_id, base_tenant, prompt_ids, imgs, max_new_tokens,
                                cache_control, allow_hit);
-    if (opened.admitted && new_seq_id == old_seq_id) cleanup.active = false;
+    cleanup.active = false;
+    if (old_active && !(opened.admitted && new_seq_id == old_seq_id)) {
+      ReleaseSequence(-1, old_seq_id, /*keep_in_cache=*/false);
+    }
     res.admitted = opened.admitted;
     res.matched_tokens = opened.matched_tokens;
     res.effective_tenant = opened.effective_tenant;

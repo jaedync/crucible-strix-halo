@@ -73,6 +73,8 @@ struct FakePagedStorage final : public Glm5NextPagedStorage {
   int max_slots = 0;
   bool force_oom = false;
   bool throw_on_bind_nonempty = false;
+  int throw_on_bind_nonempty_slot = -1;
+  bool throw_on_bind_empty = false;
   bool throw_on_restore_kda = false;
   bool throw_on_extract_kda = false;
   int alloc_calls = 0;
@@ -135,8 +137,11 @@ struct FakePagedStorage final : public Glm5NextPagedStorage {
   }
 
   void BindSlotPages(int slot_idx, std::span<const int32_t> pool_pages) override {
-    if (throw_on_bind_nonempty && !pool_pages.empty()) {
+    if ((throw_on_bind_nonempty || throw_on_bind_nonempty_slot == slot_idx) && !pool_pages.empty()) {
       throw std::runtime_error("injected BindSlotPages failure");
+    }
+    if (throw_on_bind_empty && pool_pages.empty()) {
+      throw std::runtime_error("injected BindSlotPages empty detach failure");
     }
     bound_pages[size_t(slot_idx)].assign(pool_pages.begin(), pool_pages.end());
     ++op_seq;
@@ -2875,6 +2880,80 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
     CHECK(mgr.IsSequenceActive(2));
     CHECK(mgr.PageSpan(2).size() == 3u);
     mgr.ReleaseSequence(0, 2, false);
+    mgr.Pool().CheckInvariants();
+  }
+
+  // 4. R1-H1: ReopenSequence must propagate storage/FatalError exceptions thrown during
+  //    tail-segment contraction on the normal return path instead of catching them in a destructor.
+  {
+    const auto tiny = MakeTinyConfig();
+    FakePagedStorage storage(tiny, /*pps=*/2, /*init_segs=*/1, /*max_segs=*/2, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 2;
+    opts.min_segments = 1;
+    opts.initial_segments = 1;
+    opts.max_segments = 2;
+    opts.max_slots = 2;
+    opts.reserve_bytes = 1ULL << 30;
+    opts.idle_shrink_seconds = 1.0;
+    opts.mtp_enabled = false;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.1, true});
+
+    std::vector<int> p128(128, 61);
+    std::vector<int> p60(60, 62);
+    std::vector<int> p60_new(60, 63);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p128, {}, 16, "auto", false).admitted);
+    CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, p60, {}, 16, "auto", false).admitted);
+    CHECK(mgr.Pool().AllocatedSegments() == 2u);
+    CHECK(mgr.PageSpan(2).size() == 1u && mgr.PageSpan(2)[0] >= 2);
+
+    // Drop host headroom below reserve_bytes so releasing seq 1 triggers tail-segment contraction
+    // after seq 3 opens on slot 0, relocating seq 2 on slot 1 -> BindSlotPages(1, ...) throws.
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{256ULL << 20, 0.9, true});
+    storage.throw_on_bind_nonempty_slot = 1;
+    bool threw = false;
+    try {
+      (void)mgr.ReopenSequence(0, 1, 1, 3, kLocalTenant, p60_new, {}, 16, "auto", false, [] {});
+    } catch (const std::runtime_error& e) {
+      threw = std::string(e.what()).find("injected BindSlotPages failure") != std::string::npos;
+    }
+    storage.throw_on_bind_nonempty_slot = -1;
+    CHECK(threw);
+    CHECK(mgr.WrittenTokens(1) == 0u);
+    CHECK(mgr.SequenceAdmitOrder(1) == 0u);
+  }
+
+  // 5. R1-L1: If storage_.Detach(slot_idx, old_seq_id) throws during ReopenSequence after
+  //    pool_.ReleaseSequence(old_seq_id, true), unwind cleanup must still erase old_seq_id metadata.
+  {
+    const auto tiny = MakeTinyConfig();
+    FakePagedStorage storage(tiny, /*pps=*/4, /*init_segs=*/1, /*max_segs=*/1, /*slots=*/2);
+    Glm5NextPagedKvOptions opts;
+    opts.pages_per_segment = 4;
+    opts.min_segments = opts.initial_segments = opts.max_segments = 1;
+    opts.max_slots = 2;
+    opts.mtp_enabled = false;
+    Glm5NextPagedKvManager mgr(tiny, storage, opts);
+
+    std::vector<int> p60(60, 71);
+    std::vector<int> p60_new(60, 72);
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, p60, {}, 16, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, 60);
+    CHECK(mgr.WrittenTokens(1) == 60u);
+    CHECK(mgr.SequenceAdmitOrder(1) > 0u);
+
+    storage.throw_on_bind_empty = true;
+    bool threw = false;
+    try {
+      (void)mgr.ReopenSequence(0, 1, 1, 2, kLocalTenant, p60_new, {}, 16, "auto", false, [] {});
+    } catch (const std::runtime_error& e) {
+      threw = std::string(e.what()).find("injected BindSlotPages empty detach failure") != std::string::npos;
+    }
+    storage.throw_on_bind_empty = false;
+    CHECK(threw);
+    CHECK(mgr.WrittenTokens(1) == 0u);
+    CHECK(mgr.SequenceAdmitOrder(1) == 0u);
     mgr.Pool().CheckInvariants();
   }
 }

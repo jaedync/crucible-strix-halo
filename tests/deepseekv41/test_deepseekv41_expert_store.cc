@@ -41,6 +41,7 @@ int g_fail_memcpy_call = 0;
 int g_memcpy_calls = 0;
 int g_async_copies = 0;
 int g_fail_async_call = 0;
+bool g_arm_oom_on_async_fail = false;
 bool g_fail_host_malloc = false;
 bool g_fail_host_get_device_pointer = false;
 int g_host_register_calls = 0;
@@ -51,11 +52,13 @@ hipError_t g_last_error = hipSuccess;
 }  // namespace
 
 static thread_local int g_fail_alloc_countdown = 0;
+static thread_local bool g_fail_all_allocs = false;
 static thread_local int g_alloc_events = 0;
 static thread_local bool g_count_allocs = false;
 
 [[gnu::noinline]] void* operator new(size_t bytes) {
   if (g_count_allocs) ++g_alloc_events;
+  if (g_fail_all_allocs) throw std::bad_alloc();
   if (g_fail_alloc_countdown > 0 && --g_fail_alloc_countdown == 0) {
     throw std::bad_alloc();
   }
@@ -150,7 +153,10 @@ hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind) {
 
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind, hipStream_t) {
   ++g_async_copies;
-  if (g_fail_async_call > 0 && g_async_copies == g_fail_async_call) return 1;
+  if (g_fail_async_call > 0 && g_async_copies == g_fail_async_call) {
+    if (g_arm_oom_on_async_fail) g_fail_all_allocs = true;
+    return 1;
+  }
   std::memcpy(dst, src, bytes);
   return hipSuccess;
 }
@@ -1008,6 +1014,133 @@ void TestCruH12LruUafPartialCommitAndDirectFallback() {
     CHECK(buffered_reads.load(std::memory_order_acquire) == 2);
     CheckResidentDescriptorPattern(store, data, 0, 0, 2);
     CheckResidentDescriptorPattern(store, data, 0, 1, 2);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+  }
+
+  // 4. R1-H2: Multi-worker LoadVerified must fail closed if a worker returns kRetryBuffered
+  //    while direct_ is false, committing zero residents.
+  {
+    TempDir dir("cru-h12-r1-h2-unexpected-retry");
+    WriteCheckpoint(dir.path / "ckpt");
+    const auto data = MakeSidecar(dir.path / "ckpt", 1, 2, 128, 128, {1, 1});
+    WriteSidecar(dir.path / "sidecar", data);
+    const uint64_t rec_len = std::stoull(data.rows[0][3]);
+    g_integrated = false;
+    Dsv41ExpertStore store(Settings(dir, 2ull * rec_len), 1, 2, 128, 128);
+    g_integrated = true;
+
+    store.SetRawReadHookForTest(
+        [](bool, uint8_t*, size_t, uint64_t, std::string&) -> Dsv41ExpertStore::RawRead {
+          return Dsv41ExpertStore::RawRead::kRetryBuffered;
+        },
+        /*force_direct=*/false);
+
+    hipStream_t stream = nullptr;
+    CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+    const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+    CHECK(ThrowsContaining([&] { store.PrepareLayer(0, {0, 1}, stream); }, "unexpected buffered retry"));
+    CHECK(store.DeviceTable(0)[0].w1.tiles == nullptr);
+    CHECK(store.DeviceTable(0)[1].w1.tiles == nullptr);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+  }
+
+  // 5. R1-H3: PrepareLayer rollback under sustained host OOM when free_ is empty must free
+  //    all non-adjacent miss blocks without allocating and still run UploadDirtyTablesCleanup.
+  {
+    TempDir dir("cru-h12-r1-h3-oom-rollback");
+    WriteCheckpoint(dir.path / "ckpt");
+    const auto data = MakeSidecar(dir.path / "ckpt", 2, 3, 128, 128, {1, 1, 1, 1, 1, 1});
+    WriteSidecar(dir.path / "sidecar", data);
+    const uint64_t rec_len = std::stoull(data.rows[0][3]);
+    Dsv41ExpertStore store(Settings(dir, 3ull * rec_len), 2, 3, 128, 128);
+    hipStream_t stream = nullptr;
+    CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+    const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+
+    // Fill the entire 3 * rec_len arena (free_ is empty), then touch (0, 1) so eviction picks
+    // non-adjacent blocks (0, 0) at offset 0 and (0, 2) at offset 2 * rec_len.
+    store.PrepareLayer(0, {0, 1, 2}, stream);
+    store.PrepareLayer(0, {1}, stream);
+
+    // Fail the 1st dirty-table async copy (layer 0, while DeviceTable(0)[0] and [2] still hold
+    // stale pointers to evicted blocks) and engage sustained operator new failure so catch (...)
+    // runs with zero heap allocation available.
+    g_async_copies = 0;
+    g_fail_async_call = 1;
+    g_arm_oom_on_async_fail = true;
+    bool threw = false;
+    try {
+      store.PrepareLayer(1, {0, 1}, stream);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    const int copies_after = g_async_copies;
+    g_fail_all_allocs = false;
+    g_arm_oom_on_async_fail = false;
+    g_fail_async_call = 0;
+
+    CHECK(threw);
+    CHECK(copies_after >= 2);  // UploadDirtyTablesCleanup ran under sustained OOM.
+    CHECK(store.DeviceTable(0)[0].w1.tiles == nullptr);
+    CHECK(store.DeviceTable(0)[1].w1.tiles != nullptr);
+    CHECK(store.DeviceTable(0)[2].w1.tiles == nullptr);
+    CHECK(store.DeviceTable(1)[0].w1.tiles == nullptr);
+    CHECK(store.DeviceTable(1)[1].w1.tiles == nullptr);
+    CheckResidentDescriptorPattern(store, data, 0, 1, 3);
+
+    // Both freed non-adjacent blocks must be reusable without evicting (0, 1).
+    store.PrepareLayer(1, {0, 1}, stream);
+    CHECK(store.DeviceTable(0)[1].w1.tiles != nullptr);
+    CHECK(store.DeviceTable(1)[0].w1.tiles != nullptr);
+    CHECK(store.DeviceTable(1)[1].w1.tiles != nullptr);
+    CheckResidentDescriptorPattern(store, data, 0, 1, 3);
+    CheckResidentDescriptorPattern(store, data, 1, 0, 3);
+    CheckResidentDescriptorPattern(store, data, 1, 1, 3);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+  }
+
+  // 6. R1-M1: std::bad_alloc during split AllocBlock must lose zero free space.
+  {
+    TempDir dir("cru-h12-r1-m1-split-alloc-oom");
+    WriteCheckpoint(dir.path / "ckpt");
+    const auto data = MakeSidecar(dir.path / "ckpt", 1, 3, 128, 128, {1, 1, 1});
+    WriteSidecar(dir.path / "sidecar", data);
+    const uint64_t rec_len = std::stoull(data.rows[0][3]);
+    hipStream_t stream = nullptr;
+    CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
+    const crucible::FatalScope fatal_scope(crucible::FatalMode::kThrow);
+
+    int split_allocs = 0;
+    {
+      Dsv41ExpertStore probe(Settings(dir, 3ull * rec_len), 1, 3, 128, 128);
+      probe.PrepareLayer(0, {0}, stream);
+      g_alloc_events = 0;
+      g_count_allocs = true;
+      probe.PrepareLayer(0, {1}, stream);
+      g_count_allocs = false;
+      split_allocs = g_alloc_events;
+    }
+
+    bool saw_m1_oom_failure = false;
+    for (int k = 1; k <= split_allocs + 4; ++k) {
+      Dsv41ExpertStore store(Settings(dir, 3ull * rec_len), 1, 3, 128, 128);
+      // (0, 0) occupies [0, rec_len); free_ holds [rec_len, 3 * rec_len).
+      store.PrepareLayer(0, {0}, stream);
+      g_fail_alloc_countdown = k;
+      try {
+        store.PrepareLayer(0, {1}, stream);
+      } catch (const std::bad_alloc&) {
+      }
+      g_fail_alloc_countdown = 0;
+      // Loading {1, 2} must fit in the remaining 2 * rec_len free space with ZERO eviction of (0, 0).
+      store.PrepareLayer(0, {1, 2}, stream);
+      if (store.DeviceTable(0)[0].w1.tiles == nullptr) {
+        saw_m1_oom_failure = true;
+      }
+      CheckResidentDescriptorPattern(store, data, 0, 1, 3);
+      CheckResidentDescriptorPattern(store, data, 0, 2, 3);
+    }
+    CHECK(!saw_m1_oom_failure);
     CHECK(hipStreamDestroy(stream) == hipSuccess);
   }
 }

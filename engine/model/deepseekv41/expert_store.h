@@ -452,6 +452,7 @@ class Dsv41ExpertStore {
 
     std::vector<Miss> misses;
     misses.reserve(uniq.size());
+    ReserveFreeNodes(uniq.size());
     uint64_t call_hits = 0, call_misses = 0;
     const uint64_t ev_before = evictions_;
     bool compacted = false;
@@ -519,8 +520,14 @@ class Dsv41ExpertStore {
       for (int id : uniq) WriteTableEntry(Index(layer, id));
       UploadDirtyTables(compute_stream);
     } catch (...) {
+      // Always synchronize dirty device tables on rollback, even under sustained host OOM.
+      struct TableSyncGuard {
+        Dsv41ExpertStore* store;
+        hipStream_t stream;
+        ~TableSyncGuard() noexcept { store->UploadDirtyTablesCleanup(stream); }
+      } sync_guard{this, compute_stream};
       // Roll back every miss of this pass (whether uncommitted or already marked resident before a
-      // failed table upload) and synchronize any dirty device tables left by evictions/compaction.
+      // failed table upload) without allocating memory.
       if (!misses.empty()) {
         if (load_stream_) HIP_OK_CLEANUP(hipStreamSynchronize(load_stream_));
         for (const auto& m : misses) {
@@ -533,10 +540,9 @@ class Dsv41ExpertStore {
           } else if (ent.arena_off == m.off) {
             ent.arena_off = 0;
           }
-          FreeBlock(m.off, static_cast<size_t>(m.len));
+          FreeBlockNoexcept(m.off, static_cast<size_t>(m.len));
         }
       }
-      UploadDirtyTablesCleanup(compute_stream);
       throw;
     }
 
@@ -597,7 +603,7 @@ class Dsv41ExpertStore {
     }
   }
 
-  void ClearTableEntry(uint32_t idx) {
+  void ClearTableEntry(uint32_t idx) noexcept {
     const size_t layer = static_cast<size_t>(idx) / static_cast<size_t>(n_experts_);
     const size_t expert = static_cast<size_t>(idx) % static_cast<size_t>(n_experts_);
     auto& slot = table_host_[layer * static_cast<size_t>(n_experts_) + expert];
@@ -885,7 +891,27 @@ class Dsv41ExpertStore {
     return CheckedAdd(bytes, align - 1u, "expert_store_align") & ~(align - 1u);
   }
 
+  static uint64_t AlignUpNoexcept(uint64_t bytes, uint64_t align) noexcept {
+    return (bytes + (align - 1u)) & ~(align - 1u);
+  }
+
   uint64_t BlockAlign() const noexcept { return host_arena_ ? 4096ull : 256ull; }
+
+  void ReserveFreeNodes(size_t want) {
+    if (free_nodes_.size() >= want) return;
+    free_nodes_.reserve(want);
+    while (free_nodes_.size() < want) {
+      std::map<uint64_t, uint64_t> tmp;
+      auto it = tmp.emplace(0u, 0u).first;
+      free_nodes_.push_back(tmp.extract(it));
+    }
+  }
+
+  void RecycleFreeNode(std::map<uint64_t, uint64_t>::node_type&& node) noexcept {
+    if (node && free_nodes_.size() < free_nodes_.capacity()) {
+      free_nodes_.push_back(std::move(node));
+    }
+  }
 
   uint64_t AllocBlock(size_t bytes) {
     const uint64_t need = AlignUpTo(bytes, BlockAlign());
@@ -896,13 +922,18 @@ class Dsv41ExpertStore {
     if (best == free_.end()) return kNoOffset;
     const uint64_t off = best->first;
     const uint64_t sz = best->second;
-    free_.erase(best);
-    if (sz > need) free_.emplace(off + need, sz - need);
+    auto node = free_.extract(best);
+    if (sz > need) {
+      node.key() = off + need;
+      node.mapped() = sz - need;
+      free_.insert(std::move(node));
+    } else {
+      RecycleFreeNode(std::move(node));
+    }
     return off;
   }
 
-  void FreeBlock(uint64_t off, size_t bytes) {
-    uint64_t sz = AlignUpTo(bytes, BlockAlign());
+  bool MergeFreeBlockInPlace(uint64_t off, uint64_t sz) noexcept {
     auto next = free_.lower_bound(off);
     const bool merge_prev =
         (next != free_.begin()) && (std::prev(next)->first + std::prev(next)->second == off);
@@ -912,18 +943,38 @@ class Dsv41ExpertStore {
       prev->second += sz;
       if (merge_next) {
         prev->second += next->second;
-        free_.erase(next);
+        RecycleFreeNode(free_.extract(next));
       }
-      return;
+      return true;
     }
     if (merge_next) {
       auto node = free_.extract(next);
       node.key() = off;
       node.mapped() += sz;
       free_.insert(std::move(node));
+      return true;
+    }
+    return false;
+  }
+
+  void FreeBlock(uint64_t off, size_t bytes) {
+    const uint64_t sz = AlignUpTo(bytes, BlockAlign());
+    if (MergeFreeBlockInPlace(off, sz)) return;
+    free_.emplace(off, sz);
+  }
+
+  void FreeBlockNoexcept(uint64_t off, size_t bytes) noexcept {
+    const uint64_t sz = AlignUpNoexcept(bytes, BlockAlign());
+    if (MergeFreeBlockInPlace(off, sz)) return;
+    if (!free_nodes_.empty()) {
+      auto node = std::move(free_nodes_.back());
+      free_nodes_.pop_back();
+      node.key() = off;
+      node.mapped() = sz;
+      free_.insert(std::move(node));
       return;
     }
-    free_.emplace(off, sz);
+    std::fprintf(stderr, "deepseek_v41 expert_store: rollback free_nodes_ exhausted\n");
   }
 
   // Recompute the free map from the resident entries after a failed compaction. The arena can be
@@ -949,7 +1000,7 @@ class Dsv41ExpertStore {
     if (cursor < arena_cap_) free_.emplace(cursor, static_cast<uint64_t>(arena_cap_) - cursor);
   }
 
-  void DropResident(uint32_t idx) {
+  void DropResident(uint32_t idx) noexcept {
     if (in_lru_[idx]) {
       in_lru_[idx] = 0;
       lru_.erase(lru_iter_[idx]);
@@ -1039,8 +1090,18 @@ class Dsv41ExpertStore {
       }
       throw;
     }
+    std::map<uint64_t, uint64_t>::node_type tail;
+    if (cursor < arena_cap_ && !free_.empty()) tail = free_.extract(free_.begin());
     free_.clear();
-    if (cursor < arena_cap_) free_.emplace(cursor, static_cast<uint64_t>(arena_cap_) - cursor);
+    if (cursor < arena_cap_) {
+      if (tail) {
+        tail.key() = cursor;
+        tail.mapped() = static_cast<uint64_t>(arena_cap_) - cursor;
+        free_.insert(std::move(tail));
+      } else {
+        free_.emplace(cursor, static_cast<uint64_t>(arena_cap_) - cursor);
+      }
+    }
   }
 
   void EvictOne(int prefer_layer = -1) {
@@ -1312,10 +1373,17 @@ class Dsv41ExpertStore {
         StartWorkersJob(misses);
         WaitWorkersJob();
         // Check O_DIRECT fallback before fatal so a direct-I/O failure on one worker does not
-        // mask another worker's buffered-retry signal.
-        if (job_.retry_buffered.load(std::memory_order_acquire) && direct_) {
-          SwitchToBuffered();
-          continue;
+        // mask another worker's buffered-retry signal. Fail closed if direct_ is already false.
+        if (job_.retry_buffered.load(std::memory_order_acquire)) {
+          if (direct_) {
+            SwitchToBuffered();
+            continue;
+          }
+          if (job_.fatal.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(job_.err_mu);
+            throw std::runtime_error(job_.err);
+          }
+          throw std::runtime_error("deepseek_v41 expert_store: unexpected buffered retry");
         }
         if (job_.fatal.load(std::memory_order_acquire)) {
           std::lock_guard<std::mutex> lk(job_.err_mu);
@@ -1340,6 +1408,7 @@ class Dsv41ExpertStore {
   std::vector<std::list<uint32_t>::iterator> lru_iter_;
   std::list<uint32_t> lru_;
   std::map<uint64_t, uint64_t> free_;
+  std::vector<std::map<uint64_t, uint64_t>::node_type> free_nodes_;
   uint32_t epoch_ = 0;
   int fd_ = -1;
   bool direct_ = false;

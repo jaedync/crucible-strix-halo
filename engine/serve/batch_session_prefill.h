@@ -238,7 +238,7 @@ std::vector<BatchEvent> BatchSession<E>::FinishLaunch(Request& state, const Laun
   state.prefill += Clock() - start;
   if (!ends) prompt_ends_.reserve(prompt_ends_.size() + 1);
   auto events = Publish(id, token);
-  if (!ends) prompt_ends_.push_back(PromptEnd{id, start_cursor, rows, launch.bulk, token, -1});
+  if (!ends && active_.contains(id)) prompt_ends_.push_back(PromptEnd{id, start_cursor, rows, launch.bulk, token, -1});
   return events;
 }
 
@@ -414,9 +414,9 @@ void BatchSession<E>::RunPrefillBatchBucket(const PrefillBatchBucket& bucket, st
         const int token = sampled[i];
         if (entry.predict && !Ends(state, token)) {
           auto published = Publish(id, token);
-          prompt_ends_.reserve(prompt_ends_.size() + 1);
+          if (active_.contains(id)) prompt_ends_.reserve(prompt_ends_.size() + 1);
           events.reserve(events.size() + published.size());
-          prompt_ends_.push_back(PromptEnd{id, start_cursors[i], rows, true, token, offsets[i]});
+          if (active_.contains(id)) prompt_ends_.push_back(PromptEnd{id, start_cursors[i], rows, true, token, offsets[i]});
           AppendEvents(events, std::move(published));
           continue;
         }
