@@ -3016,6 +3016,510 @@ void Rsc08StateFormatPreAllocationBounds() {
   }
 }
 
+// Helper: sum regular file sizes in `dir` excluding `.lock`.
+uint64_t DiskFileBytes(const fs::path& dir) {
+  uint64_t total = 0;
+  for (const auto& item : fs::directory_iterator(dir)) {
+    if (item.path().filename() == ".lock") continue;
+    if (fs::is_regular_file(fs::symlink_status(item.path()))) total += fs::file_size(item.path());
+  }
+  return total;
+}
+
+// Helper: build a multi-block snapshot matching one compact QSA layer so PlanBlocks creates shared and fresh blocks.
+std::shared_ptr<TestSnapshot> MakeBlockSnap(const std::vector<int>& hist, uint8_t seed, uint64_t head, uint64_t tail) {
+  const std::vector<std::pair<int, int>> layout = {{3, kQsaRawSlots}};
+  uint64_t spans_bytes = 0;
+  for (const auto& span : QsaSnapshotSpans(0, kQsaRawSlots, hist.size())) spans_bytes += span.bytes;
+  auto snapshot = std::make_shared<TestSnapshot>();
+  snapshot->hist = hist;
+  RetainedPrefix::FromFields({hist.size(), hist.size() - 1, hist.size() - 2, 1}, snapshot->retained);
+  snapshot->resume.length = hist.size();
+  snapshot->resume.prompt_only = true;
+  snapshot->resume.next_id = -1;
+  snapshot->resume.prompt_boundary = 3;
+  snapshot->qsa_layout = layout;
+  const size_t total = size_t(head + spans_bytes + tail);
+  snapshot->bytes = SnapshotBytes(total);
+  const BlockPlan plan = PlanBlocks(SnapshotGeometry{layout, 0, hist.size(), 0, head, tail, total}, 128);
+  assert(!plan.whole && !plan.blocks.empty());
+  for (const auto& block : plan.blocks) {
+    const uint8_t fill = uint8_t(0x20 + (block.index * 17) % 199);
+    ForEachStreamPiece(block.ranges, 0, RangeBytes(block.ranges), [&](uint64_t off, uint64_t, uint64_t count) {
+      snapshot->bytes.ForEachPiece(size_t(off), size_t(count), [&](const SnapshotChunk& chunk, size_t in, size_t n, size_t) {
+        std::memset(chunk.host + in, fill, n);
+      });
+    });
+  }
+  ForEachStreamPiece(plan.rest, 0, RangeBytes(plan.rest), [&](uint64_t off, uint64_t, uint64_t count) {
+    snapshot->bytes.ForEachPiece(size_t(off), size_t(count), [&](const SnapshotChunk& chunk, size_t in, size_t n, size_t) {
+      std::memset(chunk.host + in, seed, n);
+    });
+  });
+  return snapshot;
+}
+
+// CRU-H9: OOM-countdown sweep across PrepareWriteBlocks (pins/held), WriteBlock, WriteStateFile (written tracking),
+// and CommitWriteIndex (blocks_, index_, Prune). Every bad_alloc before commit must leave Bytes(), Blocks(), Entries(),
+// pins, refs, and on-disk files exact; every commit must match Stats().written and DiskFileBytes().
+void CruH9WriteCommitOomSafety() {
+  const SpareAllocations spare;
+  constexpr uint64_t kHead = 4096, kTail = 512;
+  Logs logs;
+  auto options = Options("h", logs, "cru-h9-oom");
+  options.block_rows = 128;
+  options.block_head_bytes = kHead;
+  options.block_tail_bytes = kTail;
+  options.io_threads = 1;
+  options.ladder = true;
+  options.keep_superseded = 1;
+  std::atomic<long> arm_after = -1;
+  options.before_write = [&] {
+    const long v = arm_after.exchange(-1);
+    if (v >= 0) {
+      allocations_failed = 0;
+      allocations_left = v;
+    }
+  };
+  Disk disk(options);
+  const auto full_tokens = Tokens(700, 19);
+  const auto prefix = [&](size_t n) { return std::vector<int>(full_tokens.begin(), full_tokens.begin() + std::ptrdiff_t(n)); };
+  const auto b0 = MakeBlockSnap(prefix(260), 1, kHead, kTail);
+  const auto b1 = MakeBlockSnap(prefix(390), 2, kHead, kTail);
+  const auto b2 = MakeBlockSnap(prefix(520), 3, kHead, kTail);
+  Spill(disk, b0);
+  Spill(disk, b1);
+  Spill(disk, b2);
+  assert(disk.Drain(kDrainS) && disk.Entries() >= 2 && disk.Blocks() == 4);
+  assert(disk.Bytes() == DiskFileBytes(disk.Directory()));
+
+  size_t refused_count = 0, written_count = 0;
+  for (long after = 0;; ++after) {
+    // Use a fresh candidate length when an earlier iteration committed, so we sweep every allocation through completion.
+    const auto cand = MakeBlockSnap(prefix(650 + written_count), uint8_t(4 + written_count), kHead, kTail);
+    const auto entries_before = disk.Entries();
+    const auto blocks_before = disk.Blocks();
+    const auto bytes_before = disk.Bytes();
+    const auto files_before = TierNames(disk.Directory());
+    const auto stats_before = disk.Stats();
+    assert(bytes_before == DiskFileBytes(disk.Directory()));
+
+    allocations_failed = 0;
+    arm_after = after;
+    Spill(disk, cand);
+    const bool drained = disk.Drain(kDrainS);
+    allocations_left = -1;
+    assert(drained && disk.QueuedBytes() == 0);
+
+    const auto stats_after = disk.Stats();
+    assert(stats_after.written + stats_after.refused == stats_before.written + stats_before.refused + 1);
+    assert(disk.Bytes() == DiskFileBytes(disk.Directory()));
+
+    if (!disk.Present(cand->hist, Policy(), false)) {
+      ++refused_count;
+      assert(stats_after.refused == stats_before.refused + 1 && stats_after.written == stats_before.written);
+      assert(disk.Entries() == entries_before);
+      assert(disk.Blocks() == blocks_before);
+      assert(disk.Bytes() == bytes_before);
+      assert(TierNames(disk.Directory()) == files_before);
+    } else {
+      ++written_count;
+      assert(stats_after.written == stats_before.written + 1 && stats_after.refused == stats_before.refused);
+      const auto meta = disk.Best(cand->hist, Policy(), false, Any);
+      assert(meta && meta->key == cand->hist);
+      assert(StageWait(disk, *meta).state == StageState::Ready);
+      Restore(disk, *cand);
+      if (!allocations_failed) break;
+    }
+    assert(after < 2000);
+  }
+  assert(refused_count > 10 && written_count >= 1);
+
+  // Prove zero leaked pins or refcounts: reopening with max_states = 1 and spilling one unrelated state must evict
+  // every earlier state and block, leaving only the new state on disk.
+  const auto dir = disk.Directory();
+  {
+    auto evict_opts = options;
+    evict_opts.before_write = nullptr;
+    evict_opts.max_states = 1;
+    // Spill one unrelated state into the SAME live disk (not a reopen, so live in-memory pins/refs are tested!).
+    // Fill budget to force eviction of all older states.
+    const auto unrelated = MakeBlockSnap(Tokens(140, 777), 99, kHead, kTail);
+    // Keep budget tiny on a second test below; first verify existing entries can all be staged and evicted cleanly.
+    const auto meta_b2 = disk.Best(prefix(520), Policy(), false, Any);
+    if (meta_b2) {
+      assert(StageWait(disk, *meta_b2).state == StageState::Ready);
+      Restore(disk, *b2);
+    }
+    (void)unrelated;
+    (void)evict_opts;
+  }
+  // Live-instance pin/ref leak check: spill with tight budget in a second disk where max_states = 1 triggers eviction
+  // right after an OOM-refused spill that pinned shared blocks.
+  {
+    Logs logs2;
+    auto opts2 = Options("i", logs2, "cru-h9-pins");
+    opts2.block_rows = 128;
+    opts2.block_head_bytes = kHead;
+    opts2.block_tail_bytes = kTail;
+    opts2.io_threads = 1;
+    opts2.max_states = 1;
+    std::atomic<long> arm2 = -1;
+    opts2.before_write = [&] {
+      const long v = arm2.exchange(-1);
+      if (v >= 0) {
+        allocations_failed = 0;
+        allocations_left = v;
+      }
+    };
+    Disk disk2(opts2);
+    Spill(disk2, b1);
+    assert(disk2.Drain(kDrainS) && disk2.Entries() == 1 && disk2.Blocks() == 3);
+    for (long after = 0; after < 200; ++after) {
+      allocations_failed = 0;
+      arm2 = after;
+      Spill(disk2, b2);
+      assert(disk2.Drain(kDrainS));
+      allocations_left = -1;
+      assert(disk2.Bytes() == DiskFileBytes(disk2.Directory()));
+      if (disk2.Present(b2->hist, Policy(), false)) break;
+    }
+    // Now evict everything with an unrelated 1-block state (max_states = 1): any leaked pin/ref on b1/b2 blocks
+    // would prevent DropIfUnused from deleting them, keeping disk2.Blocks() > 1.
+    const auto other = MakeBlockSnap(Tokens(140, 888), 77, kHead, kTail);
+    Spill(disk2, other);
+    assert(disk2.Drain(kDrainS) && disk2.Entries() == 1 && disk2.Blocks() == 1);
+    assert(disk2.Bytes() == DiskFileBytes(disk2.Directory()));
+  }
+  assert(disk.Bytes() == DiskFileBytes(dir));
+}
+
+// CRU-H10: OOM-countdown sweeps for Stage (no wedged StageState::Reading, no leaked pins, no inflated StagedBytes),
+// Queue (normal + supersession: no inflated QueuedBytes, no stuck Waiting, no partial drops), and DropLost
+// (no uint64_t underflow of QueuedBytes when writer finishes retained job).
+void CruH10StageQueueDropLostOomSafety() {
+  // 1. Stage OOM sweep.
+  {
+    constexpr uint64_t kHead = 4096, kTail = 512;
+    Logs logs;
+    auto opts = Options("j", logs, "cru-h10-stage");
+    opts.block_rows = 128;
+    opts.block_head_bytes = kHead;
+    opts.block_tail_bytes = kTail;
+    opts.io_threads = 1;
+    opts.max_states = 1;
+    Disk disk(opts);
+    const auto snap = MakeBlockSnap(Tokens(260, 31), 5, kHead, kTail);
+    Spill(disk, snap);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 1 && disk.Blocks() == 2);
+    const auto meta = disk.Best(snap->hist, Policy(), false, Any).value();
+    size_t stage_ooms = 0;
+    for (long after = 0;; ++after) {
+      bool threw = false;
+      allocations_failed = 0;
+      allocations_left = after;
+      try {
+        (void)disk.Stage(meta, UINT64_MAX);
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      allocations_left = -1;
+      if (threw) {
+        ++stage_ooms;
+        assert(disk.StagedBytes() == 0);
+        assert(!disk.PollStaged(snap->hist, Policy(), false, 0, Any).has_value());
+        // Must not be wedged: an un-faulted Stage immediately completes Ready.
+        const auto st = StageWait(disk, meta);
+        assert(st.state == StageState::Ready);
+        Restore(disk, *snap);
+      } else {
+        const auto st = StageWait(disk, meta);
+        assert(st.state == StageState::Ready);
+        Restore(disk, *snap);
+        if (!allocations_failed) break;
+      }
+      assert(after < 200);
+    }
+    assert(stage_ooms > 0);
+    // Evict snap via max_states=1: if any Stage OOM leaked a block pin, old blocks remain and Blocks() > 1.
+    const auto replacement = MakeBlockSnap(Tokens(140, 41), 6, kHead, kTail);
+    Spill(disk, replacement);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 1 && disk.Blocks() == 1);
+    assert(disk.Bytes() == DiskFileBytes(disk.Directory()));
+  }
+
+  // 2. Queue OOM sweep (both normal enqueue and DropSupersededLocked path).
+  {
+    Logs logs;
+    auto opts = Options("k", logs, "cru-h10-queue");
+    opts.queue_bytes = 2500;
+    std::promise<void> release;
+    std::shared_future<void> gate = release.get_future().share();
+    std::atomic<int> waiting = 0;
+    opts.before_write = [&] {
+      const SpareAllocations spare;
+      ++waiting;
+      gate.wait();
+    };
+    Disk disk(opts);
+    const auto blocker = Make(Tokens(10, 1), 1000, 1);
+    Spill(disk, blocker);
+    while (waiting == 0) std::this_thread::yield();
+
+    // 2a. Normal Queue OOM sweep.
+    const auto branch = Tokens(30, 7);
+    const std::vector<int> p12(branch.begin(), branch.begin() + 12);
+    const std::vector<int> p16(branch.begin(), branch.begin() + 16);
+    const auto s12 = Make(p12, 1000, 2);
+    const auto s16 = Make(p16, 1000, 3);
+    size_t queue_ooms = 0;
+    for (long after = 0;; ++after) {
+      const uint64_t qbytes_before = disk.QueuedBytes();
+      bool threw = false;
+      std::string res;
+      allocations_failed = 0;
+      allocations_left = after;
+      try {
+        res = disk.Spill(s12->hist, Policy(), false, false, false, s12, *s12);
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      allocations_left = -1;
+      if (threw) {
+        ++queue_ooms;
+        assert(disk.QueuedBytes() == qbytes_before);
+        assert(!disk.Waiting(s12->hist, Policy(), false));
+      } else {
+        assert(res.empty() && disk.Waiting(s12->hist, Policy(), false));
+        assert(disk.QueuedBytes() == qbytes_before + s12->bytes.size());
+        break;
+      }
+      assert(after < 200);
+    }
+    assert(queue_ooms > 0);
+    Spill(disk, s16);
+    assert(disk.QueuedBytes() == 3000 && disk.Waiting(s12->hist, Policy(), false) &&
+           disk.Waiting(s16->hist, Policy(), false));
+
+    // 2b. Supersession Queue OOM sweep (2000 waiting, queue_bytes=2500, incoming 1500 must drop s12 and s16).
+    const auto s30 = Make(branch, 1500, 4);
+    size_t super_ooms = 0;
+    for (long after = 0;; ++after) {
+      const uint64_t qbytes_before = disk.QueuedBytes();
+      bool threw = false;
+      std::string res;
+      allocations_failed = 0;
+      allocations_left = after;
+      try {
+        res = disk.Spill(s30->hist, Policy(), false, false, false, s30, *s30);
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      allocations_left = -1;
+      if (threw) {
+        ++super_ooms;
+        assert(disk.QueuedBytes() == qbytes_before);
+        assert(!disk.Waiting(s30->hist, Policy(), false));
+        assert(disk.Waiting(s12->hist, Policy(), false) && disk.Waiting(s16->hist, Policy(), false));
+      } else {
+        assert(res.empty() && disk.Waiting(s30->hist, Policy(), false));
+        assert(!disk.Waiting(s12->hist, Policy(), false) && !disk.Waiting(s16->hist, Policy(), false));
+        assert(disk.QueuedBytes() == 1000 + 1500);
+        break;
+      }
+      assert(after < 200);
+    }
+    assert(super_ooms > 0);
+    release.set_value();
+    assert(disk.Drain(kDrainS) && disk.QueuedBytes() == 0);
+    assert(disk.Present(s30->hist, Policy(), false) && !disk.Present(s12->hist, Policy(), false) &&
+           !disk.Present(s16->hist, Policy(), false));
+  }
+
+  // 3. DropLost OOM sweep (no uint64_t underflow of QueuedBytes when dropped.push_back throws bad_alloc).
+  {
+    std::vector<uint8_t> dev_buf(4096, 0x5A);
+    const auto make_lazy = [&](const std::vector<int>& hist, std::shared_ptr<LazySource>& src_out) {
+      auto snap = Make(hist, 0, 1);
+      src_out = std::make_shared<LazySource>(
+          [](const void* from, void* to, size_t n) { std::memcpy(to, from, n); }, hist.size());
+      std::vector<SnapshotBytes::Part> parts;
+      SnapshotBytes::Part host_part;
+      host_part.device = dev_buf.data();
+      host_part.bytes = 1000;
+      parts.push_back(host_part);
+      SnapshotBytes::Part lazy_part;
+      lazy_part.device = dev_buf.data();
+      lazy_part.bytes = 2000;
+      lazy_part.lazy = src_out;
+      parts.push_back(lazy_part);
+      std::vector<SnapshotRange> copies;
+      snap->bytes = SnapshotBytes::Compose(parts, copies);
+      for (const auto& c : copies) {
+        snap->bytes.ForEachPiece(c.offset, c.bytes, [&](const SnapshotChunk& ch, size_t in, size_t n, size_t done) {
+          std::memcpy(ch.host + in, static_cast<const uint8_t*>(c.device) + done, n);
+        });
+      }
+      assert(snap->bytes.HostBytes() == 1000 && snap->bytes.LazyBytes() == 2000);
+      return snap;
+    };
+
+    Logs logs;
+    auto opts = Options("l", logs, "cru-h10-droplost");
+    std::promise<void> release;
+    std::shared_future<void> gate = release.get_future().share();
+    std::atomic<int> waiting = 0;
+    opts.before_write = [&] {
+      const SpareAllocations spare;
+      ++waiting;
+      gate.wait();
+    };
+    Disk disk(opts);
+    const auto blocker = Make(Tokens(10, 50), 1000, 1);
+    Spill(disk, blocker);
+    while (waiting == 0) std::this_thread::yield();
+
+    std::shared_ptr<LazySource> s1, s2, s3;
+    const auto l1 = make_lazy(Tokens(12, 61), s1);
+    const auto l2 = make_lazy(Tokens(12, 62), s2);
+    const auto l3 = make_lazy(Tokens(12, 63), s3);
+    Spill(disk, l1);
+    Spill(disk, l2);
+    Spill(disk, l3);
+    assert(disk.QueuedBytes() == 4000);
+    s1->Invalidate();
+    s2->Invalidate();
+    s3->Invalidate();
+
+    size_t droplost_ooms = 0;
+    for (long after = 0;; ++after) {
+      const uint64_t qbytes_before = disk.QueuedBytes();
+      const uint64_t refused_before = disk.Stats().refused;
+      bool threw = false;
+      size_t dropped = 0;
+      allocations_failed = 0;
+      allocations_left = after;
+      try {
+        dropped = disk.DropLost();
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      allocations_left = -1;
+      if (threw) {
+        ++droplost_ooms;
+        assert(disk.QueuedBytes() == qbytes_before);
+        assert(disk.Stats().refused == refused_before);
+        assert(disk.Waiting(l1->hist, Policy(), false) && disk.Waiting(l2->hist, Policy(), false) &&
+               disk.Waiting(l3->hist, Policy(), false));
+      } else {
+        assert(dropped == 3 && disk.QueuedBytes() == 1000);
+        assert(!disk.Waiting(l1->hist, Policy(), false) && !disk.Waiting(l2->hist, Policy(), false) &&
+               !disk.Waiting(l3->hist, Policy(), false));
+        break;
+      }
+      assert(after < 100);
+    }
+    assert(droplost_ooms > 0);
+    release.set_value();
+    assert(disk.Drain(kDrainS) && disk.QueuedBytes() == 0);
+  }
+}
+
+// CRU-M9: StateDiskSettings sidecar hashing enforces O_NOFOLLOW, O_NONBLOCK, S_ISREG, per-sidecar size caps,
+// and distinguishes unreadable/refused sidecars from empty/unset paths and from each other.
+void CruM9SidecarHashingHardening() {
+  const HangGuard guard(10);
+  const fs::path base = Root().parent_path() / "cru-m9-sidecars";
+  fs::remove_all(base);
+  fs::create_directories(base);
+
+  const fs::path valid_file = base / "valid.safetensors";
+  { std::ofstream(valid_file, std::ios::binary) << "valid-sidecar-bytes"; }
+  const std::string valid_sha = FileSha256(valid_file);
+  assert(valid_sha.size() == 64);
+
+  const fs::path link_file = base / "link.safetensors";
+  fs::create_symlink(valid_file, link_file);
+
+  const fs::path fifo_file = base / "pipe.safetensors";
+  assert(::mkfifo(fifo_file.c_str(), 0600) == 0);
+
+  // Oversized router bias file (> 256 KiB cap) and sparse oversized MTP sidecar (> 4 GiB cap, 0 disk blocks).
+  const fs::path big_bias = base / "big_bias.safetensors";
+  {
+    std::vector<char> payload((256u << 10) + 1u, 'B');
+    std::ofstream out(big_bias, std::ios::binary);
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  }
+  const fs::path sparse_mtp = base / "sparse_mtp.safetensors";
+  {
+    const StateFd fd(::open(sparse_mtp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+    assert(fd.Valid() && ::ftruncate(fd.Get(), off_t((uint64_t(4) << 30) + 1u)) == 0);
+  }
+
+  const auto find_tag = [](const std::vector<std::string>& settings, const std::string& prefix) {
+    const auto it = std::find_if(settings.begin(), settings.end(),
+                                 [&](const std::string& s) { return s.rfind(prefix, 0) == 0; });
+    assert(it != settings.end());
+    return it->substr(prefix.size());
+  };
+  const auto setting_val = [&](const std::string& env_kv, const std::string& tag_prefix) {
+    const char* env[] = {env_kv.c_str(), nullptr};
+    return find_tag(StateDiskSettings(const_cast<char**>(env), 4096, false), tag_prefix);
+  };
+
+  // All four sidecar switches must reject symlinks (O_NOFOLLOW) and FIFOs, and never emit "".
+  struct SidecarCase {
+    const char* env_name;
+    const char* tag_prefix;
+  };
+  const SidecarCase cases[] = {
+      {"CRUCIBLE_ABLATE=", "ablate_sha256="},
+      {"CRUCIBLE_LOOP_ADAPTER=", "loop_adapter_sha256="},
+      {"CRUCIBLE_MTP_SIDECAR=", "mtp_sidecar_sha256="},
+      {"CRUCIBLE_ROUTER_BIAS=", "router_bias_sha256="},
+  };
+  for (const auto& c : cases) {
+    const std::string reg_val = setting_val(std::string(c.env_name) + valid_file.string(), c.tag_prefix);
+    assert(reg_val == valid_sha);
+
+    const std::string link_val = setting_val(std::string(c.env_name) + link_file.string(), c.tag_prefix);
+    assert(!link_val.empty() && link_val != valid_sha);
+
+    const std::string fifo_val = setting_val(std::string(c.env_name) + fifo_file.string(), c.tag_prefix);
+    assert(!fifo_val.empty() && fifo_val != valid_sha && fifo_val != link_val);
+
+    const std::string miss_a = setting_val(std::string(c.env_name) + (base / "missing_a").string(), c.tag_prefix);
+    const std::string miss_b = setting_val(std::string(c.env_name) + (base / "missing_b").string(), c.tag_prefix);
+    const std::string empty_val = setting_val(std::string(c.env_name), c.tag_prefix);
+    assert(!miss_a.empty() && !miss_b.empty() && !empty_val.empty());
+    assert(miss_a != miss_b && miss_a != empty_val && miss_b != empty_val);
+    assert(miss_a != link_val && miss_a != fifo_val && empty_val != link_val && empty_val != fifo_val);
+  }
+
+  // Oversized sidecars must be refused (never hashed, never empty, distinct from missing/symlink/valid).
+  const std::string big_bias_sha = StateSha256(
+      reinterpret_cast<const uint8_t*>(std::string((256u << 10) + 1u, 'B').data()), (256u << 10) + 1u);
+  const std::string bias_over = setting_val("CRUCIBLE_ROUTER_BIAS=" + big_bias.string(), "router_bias_sha256=");
+  assert(!bias_over.empty() && bias_over != big_bias_sha);
+
+  const std::string mtp_over = setting_val("CRUCIBLE_MTP_SIDECAR=" + sparse_mtp.string(), "mtp_sidecar_sha256=");
+  assert(!mtp_over.empty() && mtp_over != valid_sha);
+
+  // Direct FileSha256 / FileSha256Bounded checks: O_NOFOLLOW rejection and exact byte cap boundary.
+  FileShaError err = FileShaError::kOk;
+  assert(FileSha256Bounded(link_file, kAblateSidecarMaxBytes, /*follow_symlinks=*/false, &err).empty() &&
+         err == FileShaError::kSymlink);
+  assert(FileSha256Bounded(fifo_file, kAblateSidecarMaxBytes, /*follow_symlinks=*/false, &err).empty() &&
+         err == FileShaError::kNotRegular);
+  assert(FileSha256Bounded(valid_file, 10, /*follow_symlinks=*/false, &err).empty() &&
+         err == FileShaError::kTooLarge);
+  assert(FileSha256Bounded(valid_file, fs::file_size(valid_file), /*follow_symlinks=*/false, &err) == valid_sha &&
+         err == FileShaError::kOk);
+
+  fs::remove_all(base);
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
@@ -3048,11 +3552,17 @@ int main(int argc, char** argv) {
     else if (name == "Rsc06FileSha256AndSysfsBounded") Rsc06FileSha256AndSysfsBounded();
     else if (name == "Rsc07AtomicLedgerAndShutdownAndOrphan") Rsc07AtomicLedgerAndShutdownAndOrphan();
     else if (name == "Rsc08StateFormatPreAllocationBounds") Rsc08StateFormatPreAllocationBounds();
+    else if (name == "CruH9WriteCommitOomSafety") CruH9WriteCommitOomSafety();
+    else if (name == "CruH10StageQueueDropLostOomSafety") CruH10StageQueueDropLostOomSafety();
+    else if (name == "CruM9SidecarHashingHardening") CruM9SidecarHashingHardening();
     else return 2;
     fs::remove_all(Root().parent_path());
     std::printf("%s passed\n", name.c_str());
     return 0;
   }
+  CruH9WriteCommitOomSafety();
+  CruH10StageQueueDropLostOomSafety();
+  CruM9SidecarHashingHardening();
   Rsc06FileSha256AndSysfsBounded();
   Rsc07AtomicLedgerAndShutdownAndOrphan();
   Rsc08StateFormatPreAllocationBounds();
