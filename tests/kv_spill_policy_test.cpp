@@ -422,6 +422,105 @@ void TestCompleteSpillsOomOnUpgradeRestoreStillCompletesBatch() {
   assert(saw_oom);
 }
 
+// PR-T1a R1 H-1: OOM inside admission.CompleteSpill (TryAdmitFront on a non-empty FIFO queue)
+// must not skip RestoreDailyWrittenBytes, leak later spilling/aux completions, or strand earlier
+// in_flight_upgrades entries; first_error must also propagate when in_flight_upgrades is null.
+void TestCompleteSpillsOomInAdmissionStillCompletesAllSpillsAndUpgrades() {
+  constexpr size_t kCkptBytes = 512;
+  constexpr uint64_t kDayWritten = 8192;
+  const PoolClock clk{1.0, 20261228, 40.0};
+
+  for (const bool with_upgrades : {true, false}) {
+    KvPagePoolConfig cfg = SmallPoolConfig();
+    cfg.total_pages = 4;
+    cfg.pages_per_segment = 4;
+    cfg.max_active_sequences = 2;
+    KvPagePool pool(cfg);
+    FifoAdmissionController admission(pool);
+    HostCheckpointStore<DummyOffGrid> store_ckpts(pool, kCkptBytes, 8 * kCkptBytes);
+
+    const StateTenant tenant{};
+    const auto cold_tokens_1 = MakePrompt(kKvPageTokens, 500);
+    const auto cold_tokens_2 = MakePrompt(kKvPageTokens, 700);
+    assert(pool.OpenSequence(1, tenant, cold_tokens_1, {}, clk, 1));
+    assert(pool.ReleaseSequence(1, /*keep_in_cache=*/true));
+    assert(pool.OpenSequence(2, tenant, cold_tokens_2, {}, clk, 2));
+    assert(pool.ReleaseSequence(2, /*keep_in_cache=*/true));
+
+    const PrefixPlan p1 = pool.PlanPrefix(tenant, cold_tokens_1);
+    const PrefixPlan p2 = pool.PlanPrefix(tenant, cold_tokens_2);
+    assert(p1.matched_nodes.size() == 1 && p2.matched_nodes.size() == 1);
+
+    const uint64_t cid1 = store_ckpts.NextGridId();
+    assert(store_ckpts.StoreGrid(cid1, std::vector<uint8_t>(kCkptBytes, 0x11), p1.matched_nodes[0], kKvPageTokens));
+    const uint64_t cid2 = store_ckpts.NextGridId();
+    assert(store_ckpts.StoreGrid(cid2, std::vector<uint8_t>(kCkptBytes, 0x22), p2.matched_nodes[0], kKvPageTokens));
+
+    SpillTicket aux1{}, aux2{};
+    assert(pool.TryReserveAuxiliarySpill(kCkptBytes, clk, aux1) == SpillDecision::Enqueue);
+    assert(pool.TryReserveAuxiliarySpill(kCkptBytes, clk, aux2) == SpillDecision::Enqueue);
+    if (with_upgrades) {
+      store_ckpts.InFlightUpgrades()[aux1.ticket_id] = cid1;
+      store_ckpts.InFlightUpgrades()[aux2.ticket_id] = cid2;
+    }
+
+    const auto ev1 = pool.EvictOneColdLeaf(clk, /*allow_spill=*/true);
+    const auto ev2 = pool.EvictOneColdLeaf(clk, /*allow_spill=*/true);
+    assert(ev1.evicted && ev1.spill_decision == SpillDecision::Enqueue);
+    assert(ev2.evicted && ev2.spill_decision == SpillDecision::Enqueue);
+    assert(pool.Counts().spilling_pages == 2);
+
+    // Occupy the remaining 2 free pages so the next submission queues in admission.
+    const auto active_tokens = MakePrompt(2 * kKvPageTokens, 900);
+    SequenceRequest req_active{};
+    req_active.request_id = 100;
+    req_active.tenant = tenant;
+    req_active.prompt_tokens = active_tokens;
+    assert(admission.Submit(req_active, clk).status == AdmitStatus::Admitted);
+    assert(pool.Counts().free_pages == 0 && pool.Counts().cold_cached_pages == 0);
+
+    // Waiting request shares active_tokens' first page so PlanPrefix allocates matched_nodes immediately.
+    SequenceRequest req_wait{};
+    req_wait.request_id = 101;
+    req_wait.tenant = tenant;
+    req_wait.prompt_tokens.assign(active_tokens.begin(), active_tokens.begin() + kKvPageTokens);
+    const auto wait_tail = MakePrompt(kKvPageTokens, 1300);
+    req_wait.prompt_tokens.insert(req_wait.prompt_tokens.end(), wait_tail.begin(), wait_tail.end());
+    assert(admission.Submit(req_wait, clk).status == AdmitStatus::Queued);
+    assert(admission.QueueSize() == 1);
+
+    std::vector<nemochonk::CompletedSpill> done;
+    done.push_back(nemochonk::CompletedSpill{kInvalidPageId, /*is_gdp=*/true, aux1, /*succeeded=*/false, 0, {}});
+    done.push_back(nemochonk::CompletedSpill{ev1.page_id, /*is_gdp=*/false, SpillTicket{}, /*succeeded=*/true,
+                                             kPagePayloadBytes, KvDayWrites{clk.day_id, kDayWritten}});
+    done.push_back(nemochonk::CompletedSpill{ev2.page_id, /*is_gdp=*/false, SpillTicket{}, /*succeeded=*/true,
+                                             kPagePayloadBytes, KvDayWrites{clk.day_id, kDayWritten + kPagePayloadBytes}});
+    done.push_back(nemochonk::CompletedSpill{kInvalidPageId, /*is_gdp=*/true, aux2, /*succeeded=*/false, 0, {}});
+
+    bool threw = false;
+    allocations_failed = 0;
+    allocations_left = 0;
+    try {
+      if (with_upgrades) {
+        CompleteSpills(pool, admission, std::move(done), clk, &store_ckpts.InFlightUpgrades(), &store_ckpts.Upgraded(),
+                       &store_ckpts.Grid());
+      } else {
+        CompleteSpills(pool, admission, std::move(done), clk);
+      }
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    allocations_left = -1;
+
+    assert(threw);
+    assert(pool.Counts().spilling_pages == 0);
+    assert(pool.GetSpillBudget().PendingBytes() == 0);
+    assert(pool.GetSpillBudget().DayWrittenBytes() >= kDayWritten);
+    assert(store_ckpts.InFlightUpgrades().empty());
+    admission.CheckInvariants();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -429,6 +528,7 @@ int main() {
   TestSegmentControllerRestoresUpgradedOnFailedWriteAndOverwritesStaleGdp();
   TestEvictedCheckpointDuringFailedUpgradeIsNotRestored();
   TestCompleteSpillsOomOnUpgradeRestoreStillCompletesBatch();
+  TestCompleteSpillsOomInAdmissionStillCompletesAllSpillsAndUpgrades();
   std::puts("kv_spill_policy_test passed");
   return 0;
 }

@@ -65,14 +65,15 @@ extern "C" int renameat(int from, const char* old_name, int to, const char* name
 }
 
 // ASan-safe std::malloc-forwarding OOM injector (same pattern as snapshot_bytes_test.cpp).
-std::atomic<bool> g_worker_oom_armed{false};
+std::atomic<uint64_t> g_worker_oom_epoch{0};
 thread_local long allocations_left = -1, allocations_failed = 0;
 thread_local bool allocations_one_shot = false;
-thread_local bool allocations_require_armed = false;
+thread_local uint64_t allocations_epoch = 0;
 [[gnu::noinline]] void* operator new(size_t bytes) {
-  if (allocations_left >= 0 && allocations_require_armed && !g_worker_oom_armed.load(std::memory_order_acquire)) {
+  if (allocations_left >= 0 && allocations_epoch != 0 &&
+      allocations_epoch != g_worker_oom_epoch.load(std::memory_order_acquire)) {
     allocations_left = -1;
-    allocations_require_armed = false;
+    allocations_epoch = 0;
   }
   if (allocations_left == 0) {
     if (allocations_one_shot) allocations_left = -1;
@@ -84,9 +85,10 @@ thread_local bool allocations_require_armed = false;
   throw std::bad_alloc();
 }
 [[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
-  if (allocations_left >= 0 && allocations_require_armed && !g_worker_oom_armed.load(std::memory_order_acquire)) {
+  if (allocations_left >= 0 && allocations_epoch != 0 &&
+      allocations_epoch != g_worker_oom_epoch.load(std::memory_order_acquire)) {
     allocations_left = -1;
-    allocations_require_armed = false;
+    allocations_epoch = 0;
   }
   if (allocations_left == 0) {
     if (allocations_one_shot) allocations_left = -1;
@@ -830,10 +832,10 @@ void WriteVerifiedFilePreallocatesBeforeRename() {
     for (long k = 0; k <= 12; ++k) {
       KvPageSpillStore store(Config(NewRoot("oom-write-cap2"), "engine", 2));
       assert(kPage.Write(store, 1) && kPage.Write(store, 2));
-      g_worker_oom_armed.store(true, std::memory_order_release);
+      const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
       before_openat = [&](std::string_view name, int) {
         if (std::this_thread::get_id() != main_tid && name.find(".tmp.") != std::string_view::npos) {
-          allocations_require_armed = true;
+          allocations_epoch = epoch;
           allocations_one_shot = true;
           allocations_left = k;
         }
@@ -843,7 +845,7 @@ void WriteVerifiedFilePreallocatesBeforeRename() {
       kPage.Enqueue(store, target);
       store.Flush();
       (void)store.DrainCompleted();
-      g_worker_oom_armed.store(false, std::memory_order_release);
+      g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
       before_openat = nullptr;
       check_books(store, 3, 2);
       assert(kPage.Write(store, target));
@@ -851,14 +853,14 @@ void WriteVerifiedFilePreallocatesBeforeRename() {
     }
   }
 
-  // Trigger disk_map_.reserve bucket allocation OOM right before renameat (0->1 and prime rehash boundaries).
-  for (const uint32_t prefill : {0u, 1u, 2u, 12u, 13u}) {
+  // Trigger disk_map_.reserve bucket allocation OOM right before renameat (0->1 and geometric growth boundaries).
+  for (const uint32_t prefill : {0u, 1u, 2u, 5u, 11u, 12u, 13u}) {
     KvPageSpillStore store(Config(NewRoot("oom-write-grow"), "engine", 20));
     for (uint32_t tag = 1; tag <= prefill; ++tag) assert(kPage.Write(store, tag));
-    g_worker_oom_armed.store(true, std::memory_order_release);
+    const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
     before_openat = [&](std::string_view name, int) {
       if (std::this_thread::get_id() != main_tid && name.find(".tmp.") != std::string_view::npos) {
-        allocations_require_armed = true;
+        allocations_epoch = epoch;
         allocations_one_shot = true;
         allocations_left = 0;
       }
@@ -867,27 +869,57 @@ void WriteVerifiedFilePreallocatesBeforeRename() {
     kPage.Enqueue(store, prefill + 1);
     store.Flush();
     (void)store.DrainCompleted();
-    g_worker_oom_armed.store(false, std::memory_order_release);
+    g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
     before_openat = nullptr;
     check_books(store, prefill + 1, 20);
     assert(kPage.Write(store, prefill + 1));
     check_books(store, prefill + 1, 20);
   }
 
+  // PR-T1a R1 M-1: after shrinking disk_map_ below existing bucket capacity, writing new entries must not
+  // shrink-rehash or allocate under disk_mu_ (even under OOM).
+  {
+    KvPageSpillStore store(Config(NewRoot("oom-no-shrink-rehash"), "engine", 30));
+    for (uint32_t tag = 1; tag <= 20; ++tag) assert(kPage.Write(store, tag));
+    assert(store.DiskFileCount() == 20);
+    // Remove 15 files on disk and reload them so disk_map_ shrinks from 20 to 5 while keeping >= 23 buckets.
+    for (uint32_t tag = 1; tag <= 15; ++tag) {
+      fs::remove(kPage.Path(store, tag));
+      assert(!kPage.Reload(store, tag));
+    }
+    assert(store.DiskFileCount() == 5);
+    for (uint32_t tag = 21; tag <= 25; ++tag) {
+      const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+      before_openat = [&](std::string_view name, int) {
+        if (std::this_thread::get_id() != main_tid && name.find(".tmp.") != std::string_view::npos) {
+          allocations_epoch = epoch;
+          allocations_one_shot = true;
+          allocations_left = 0;
+        }
+        return 0;
+      };
+      const bool ok = kPage.Write(store, tag);
+      g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
+      before_openat = nullptr;
+      assert(ok);
+    }
+    check_books(store, 25, 30);
+  }
+
   // Explicit post-renameat zero-allocation check: RecordDiskEntryLocked must not allocate after renameat.
   {
     KvPageSpillStore store(Config(NewRoot("oom-post-rename"), "engine", 2));
     assert(kPage.Write(store, 1) && kPage.Write(store, 2));
-    g_worker_oom_armed.store(true, std::memory_order_release);
+    const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
     after_renameat = [&](std::string_view) {
       if (std::this_thread::get_id() != main_tid) {
-        allocations_require_armed = true;
+        allocations_epoch = epoch;
         allocations_one_shot = true;
         allocations_left = 0;
       }
     };
     const bool ok = kPage.Write(store, 3);
-    g_worker_oom_armed.store(false, std::memory_order_release);
+    g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
     after_renameat = nullptr;
     assert(ok);
     check_books(store, 3, 2);

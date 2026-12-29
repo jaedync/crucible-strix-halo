@@ -1178,7 +1178,7 @@ class KvPageSpillStore {
     }
   }
 
-  void ForgetDiskEntryLocked(const std::string& name) {
+  void ForgetDiskEntryLocked(const std::string& name) noexcept {
     const auto it = disk_map_.find(name);
     if (it == disk_map_.end()) return;
     const uint64_t old_bytes = it->second.it->bytes;
@@ -1307,7 +1307,16 @@ class KvPageSpillStore {
     }
     std::lock_guard<std::mutex> lock(disk_mu_);
     try {
-      disk_map_.reserve(disk_map_.size() + 1);
+      const size_t need = disk_map_.size() + 1;
+      const size_t buckets = disk_map_.bucket_count();
+      const size_t cap =
+          static_cast<size_t>(static_cast<double>(buckets) * static_cast<double>(disk_map_.max_load_factor()));
+      if (buckets <= 1 || need > cap) {
+        const size_t target = buckets <= (std::numeric_limits<size_t>::max() / 2)
+                                  ? std::max<size_t>(need, buckets * 2)
+                                  : need;
+        disk_map_.reserve(target);
+      }
     } catch (...) {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
       throw;

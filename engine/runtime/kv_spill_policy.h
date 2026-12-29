@@ -223,25 +223,33 @@ void CompleteSpills(KvPagePool& pool, Admission& admission, std::vector<nemochon
                     std::unordered_map<uint64_t, uint64_t>* in_flight_upgrades = nullptr,
                     std::unordered_set<uint64_t>* upgrades = nullptr,
                     const Checkpoints* grid = nullptr) {
+  std::exception_ptr first_error;
   for (auto& spill : done) {
-    if (spill.is_gdp || spill.page_id == kInvalidPageId) pool.CompleteAuxiliarySpill(spill.aux_ticket, spill.succeeded);
-    else admission.CompleteSpill(spill.page_id, spill.succeeded, clock);
+    if (spill.is_gdp || spill.page_id == kInvalidPageId) {
+      pool.CompleteAuxiliarySpill(spill.aux_ticket, spill.succeeded);
+    } else {
+      try {
+        admission.CompleteSpill(spill.page_id, spill.succeeded, clock);
+      } catch (...) {
+        if (!first_error) first_error = std::current_exception();
+      }
+    }
     // After the completion: it adds the bytes of this write, which the ledger has too.
     if (spill.day_writes.day) pool.RestoreDailyWrittenBytes(spill.day_writes.day, spill.day_writes.bytes);
   }
-  if (!in_flight_upgrades) return;
-  std::exception_ptr first_error;
-  for (const auto& spill : done) {
-    if (!spill.is_gdp) continue;
-    const auto it = in_flight_upgrades->find(spill.aux_ticket.ticket_id);
-    if (it == in_flight_upgrades->end()) continue;
-    const uint64_t cid = it->second;
-    in_flight_upgrades->erase(it);
-    if (!spill.succeeded && upgrades && grid && grid->contains(cid)) {
-      try {
-        upgrades->insert(cid);
-      } catch (...) {
-        if (!first_error) first_error = std::current_exception();
+  if (in_flight_upgrades) {
+    for (const auto& spill : done) {
+      if (!spill.is_gdp) continue;
+      const auto it = in_flight_upgrades->find(spill.aux_ticket.ticket_id);
+      if (it == in_flight_upgrades->end()) continue;
+      const uint64_t cid = it->second;
+      in_flight_upgrades->erase(it);
+      if (!spill.succeeded && upgrades && grid && grid->contains(cid)) {
+        try {
+          upgrades->insert(cid);
+        } catch (...) {
+          if (!first_error) first_error = std::current_exception();
+        }
       }
     }
   }
