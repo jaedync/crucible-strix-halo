@@ -41,6 +41,7 @@ _VISION = "model.visual."
 _PLE = 1  # Zero-based; the upstream configuration uses one-based layer IDs.
 _NGRAM = f"{_TEXT}layers.{_PLE}.ple.ple_embedding.ngram_embedding."
 _HEAD = "lm_head.weight"
+_LINEAR_ROWS = 64
 _IMAGE_PAD = 248056  # Expanded Qwen4 image placeholder, not either wrapper token.
 _JSON_LIMIT = 16 * 1024**2  # Metadata only, never checkpoint payloads.
 _HEADER_LIMIT = 100 * 1024**2
@@ -561,6 +562,22 @@ class Shards:
             offset += size
 
 
+def _prefix_invariant_linear(input, weight, bias=None):
+    """Use one GEMM shape for dense projections and routed experts alike."""
+    import torch
+
+    rows = math.prod(input.shape[:-1])
+    flat = input.reshape(rows, input.shape[-1]).contiguous()
+    output = input.new_empty((rows, *weight.shape[:-1]))
+    for start in range(0, rows, _LINEAR_ROWS):
+        tile = flat[start:start + _LINEAR_ROWS]
+        count = tile.shape[0]
+        if count < _LINEAR_ROWS:
+            tile = torch.nn.functional.pad(tile, (0, 0, 0, _LINEAR_ROWS - count))
+        output[start:start + count] = torch.nn.functional.linear(tile, weight, bias)[:count]
+    return output.reshape(input.shape[:-1] + weight.shape[:-1])
+
+
 def route_scores(gate, args, output):
     """The Qwen4 gate returns raw logits, renormalized top-k weights and selected IDs."""
     import torch
@@ -717,6 +734,8 @@ class Qwen4:
         max_block_size: int = 1024,
     ) -> MemoryBudget:
         """Report exact measured layer, PLE working-set, vision, indexer, head, and spool budgets."""
+        from .qwen4_attention import INDEX_QUERIES
+
         if arm not in ("native", "fp32"):
             raise ValueError("invalid precision arm")
         cases = tuple(cases)
@@ -736,9 +755,8 @@ class Qwen4:
         max_seq = max(len(c.ids) - 1 for c in cases)
         compress = max(1, int(getattr(self.cfg, "indexer_compress_ratio", 4)))
         index_heads = int(getattr(self.cfg, "indexer_n_heads", 4))
-        index_queries = min(max_seq, 1024)
-        index_groups = (max_seq + compress - 1) // compress
-        index_block = index_heads * index_queries * index_groups * 4
+        index_groups = math.ceil(max_seq / INDEX_QUERIES) * INDEX_QUERIES // compress
+        index_block = index_heads * INDEX_QUERIES * index_groups * 4
         spool = estimate_spool_budget(
             cases,
             self.width,
@@ -768,7 +786,9 @@ class Qwen4:
         shard_digests: dict[str, str] | None = None,
         image_encoder_fingerprint: str | None = None,
     ) -> str:
-        """Bind resumable checkpoints to weights, full text/vision/processor configs, arm, and device."""
+        """Bind resumable checkpoints to weights, configuration and reduction shapes."""
+        from .qwen4_attention import ATTENTION_QUERIES, INDEX_QUERIES
+
         if arm not in ("native", "fp32"):
             raise ValueError("invalid precision arm")
         enc_fp = image_encoder_fingerprint or self.image_encoder_fingerprint
@@ -776,8 +796,15 @@ class Qwen4:
             if not isinstance(enc_fp, str) or not enc_fp:
                 raise ValueError("custom image_encoder requires an explicit image_encoder_fingerprint")
         shards = dict(shard_digests) if shard_digests is not None else self.store.shard_digests()
+        budget = int(getattr(self.cfg, "indexer_budget", 0))
+        ratio = int(getattr(self.cfg, "indexer_compress_ratio", 1))
+        # The selector appends the unfinished group outside the token budget.
         payload = dict(
-            schema=2,
+            schema=4,
+            linear_rows=_LINEAR_ROWS,
+            index_queries=INDEX_QUERIES,
+            attention_queries=ATTENTION_QUERIES,
+            selected_keys=budget + ratio - 1,
             arm=arm,
             device=self.device.type,
             head_tile=self.head_tile,
@@ -1018,6 +1045,8 @@ class Qwen4:
 
     @contextmanager
     def layer(self, index):
+        from .qwen4_attention import BlockedAttention, PrefixInvariantLinears
+
         torch = self.torch
         self._close_embed_cache()
         with torch.device("meta"):
@@ -1034,8 +1063,7 @@ class Qwen4:
                 layer.ple.ple_embedding.ngram_embedding = self._lookup()
             self._load(layer, f"{_TEXT}layers.{index}.")
             if layer.layer_type == "indexed_attention":
-                from .qwen4_attention import BlockedAttention
-                layer.self_attn = BlockedAttention(layer.self_attn, self.upstream).eval()
+                layer.self_attn = BlockedAttention(layer.self_attn, self.upstream, in_tiled_decoder=True).eval()
             rotary = self.upstream.Qwen4MoeTextRotaryEmbedding(config=self.cfg).eval()
             traces = []
 
@@ -1053,7 +1081,9 @@ class Qwen4:
                     raise ValueError("Qwen4 requires a complete sequence without a cache")
                 axes = torch.tensor(coordinates(block.start, block.stop, block.axes), dtype=torch.long).T
                 x = torch.tensor(hidden, dtype=self.dtype)[None]
-                output = layer(hidden_states=x, position_embeddings=rotary(x, axes[:, None]), **self._inputs(block, x))
+                with PrefixInvariantLinears():
+                    output = layer(hidden_states=x, position_embeddings=rotary(x, axes[:, None]),
+                                   **self._inputs(block, x))
                 if len(traces) != 1:
                     raise ValueError("missing or duplicate upstream gate decision")
                 result = output[0] if isinstance(output, tuple) else output

@@ -170,6 +170,197 @@ def test_one_causal_pass_and_eight_prefixes(snapshot, monkeypatch, arm):
     assert calls[4:] == [(4096+i, None) for i in range(8) for _ in range(4)]
 
 
+@pytest.mark.parametrize('prefix,total', [(1022, 1029), (990, 997), (124, 131), (4092, 4099),
+                                        (1150, 1157), (4096, 4103), (4099, 4103), (1, 3)])
+@pytest.mark.parametrize('kv_heads', [1, 2])
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_blocked_attention_bounds_every_prefix_tile(snapshot, monkeypatch, kv_heads, dtype, prefix, total):
+    from tools.kld_reference import qwen4_attention as qa
+
+    model, _ = snapshot
+    cfg = model.config
+    cfg.num_key_value_heads = kv_heads
+    cfg.indexer_budget = 2048 if prefix <= 1024 else 16
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(47)
+        layer = m.Qwen4MoeTextAttention(cfg, 3).to(dtype).eval()
+        x = torch.randn(1, total, cfg.hidden_size).to(dtype)
+    attention = qa.BlockedAttention(layer, m).eval()
+    tiles = []
+    matmul = torch.matmul
+
+    def record(left, right):
+        if left.ndim == 5 and left.shape[-1] == cfg.head_dim:
+            tiles.append(tuple(right.shape))
+        return matmul(left, right)
+
+    def run(hidden):
+        length = hidden.shape[1]
+        pos = torch.arange(length).view(1, 1, -1).expand(3, 1, -1)
+        return attention(hidden, model.rotary_emb(hidden, pos), torch.arange(length+1)[None])[0]
+
+    monkeypatch.setattr(torch, 'matmul', record)
+    short = run(x[:, :prefix])
+    extended = run(x)
+    # A masked zero times NaN still contaminates a dense value reduction.
+    x[:, prefix:] = float('nan')
+    poisoned = run(x)
+    assert torch.isnan(poisoned[:, prefix:]).all()
+    assert torch.isfinite(poisoned[:, :prefix]).all()
+    assert torch.equal(short, poisoned[:, :prefix])
+    assert torch.equal(short, extended[:, :prefix])
+    width = cfg.indexer_budget + cfg.indexer_compress_ratio - 1
+    assert set(tiles) == {(1, kv_heads, qa.ATTENTION_QUERIES, cfg.head_dim, width)}
+
+
+def test_gather_memory_at_64k():
+    from tools.kld_reference import qwen4_attention as qa
+
+    # FP32 MHA is the largest gather. GQA must keep its two KV heads unreplicated.
+    assert qa.ATTENTION_QUERIES * 16 * 2051 * 256 * 4 < 2**30
+
+
+@pytest.mark.parametrize('length', [1, 1022, 1029, 4096, 4103])
+def test_indexer_bounds_complete_groups(snapshot, monkeypatch, length):
+    from tools.kld_reference import qwen4_attention as qa
+
+    model, _ = snapshot
+    indexer = model.layers[3].self_attn.indexer
+    query = torch.ones(1, length, 4, 8)
+    keys = torch.ones(1, 1, 8, (length+3)//4)
+    monkeypatch.setattr(qa, '_index_vectors', lambda *args: (query, keys))
+    matmul = torch.matmul
+    calls = []
+
+    def record(q, k):
+        assert q.shape[1] == qa.INDEX_QUERIES
+        assert torch.isfinite(k).all()
+        calls.append(k.shape[-1])
+        return matmul(q, k)
+
+    monkeypatch.setattr(torch, 'matmul', record)
+    blocks = qa._selections(m, indexer, query, None, torch.arange(length+1)[None])
+    for start in range(0, length, qa.INDEX_QUERIES):
+        stop = min(start + qa.INDEX_QUERIES, length)
+        keys.fill_(1)
+        keys[..., stop//4:] = float('nan')
+        ids = next(blocks)
+        assert ids.shape == (1, stop-start, indexer.token_budget+3)
+        assert (ids < torch.arange(start+1, stop+1)[None, :, None]).all()
+        if stop >= 4:
+            assert calls[-1] == (start + qa.INDEX_QUERIES)//4
+
+
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_prefix_invariant_linear_all_tail_sizes(monkeypatch, dtype):
+    # Small integers give an exact, independent dense oracle in both precisions.
+    rng = torch.Generator().manual_seed(80)
+    x = torch.randint(-2, 3, (515, 17), generator=rng).to(dtype)
+    weight = torch.randint(-2, 3, (11, 17), generator=rng).to(dtype)
+    linear = torch.nn.functional.linear
+    expected = linear(x, weight)
+    calls = []
+
+    def record(rows, matrix, bias=None):
+        assert rows.shape == (64, 17)
+        calls.append(rows)
+        return linear(rows, matrix, bias)
+
+    monkeypatch.setattr(torch.nn.functional, 'linear', record)
+    for n in range(516):
+        calls.clear()
+        out = qwen4._prefix_invariant_linear(x[:n], weight)
+        assert out.dtype == dtype and out.device == x.device and not out.requires_grad
+        assert torch.equal(out, expected[:n])
+        assert len(calls) == (n+63)//64
+        if n % 64:
+            assert not calls[-1][n % 64:].count_nonzero()
+
+
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_keyword_linear_with_bias_and_leading_dims(dtype):
+    weight = torch.arange(15).reshape(3, 5).to(dtype)
+    bias = torch.tensor([3, -2, 1], dtype=dtype)
+    for shape in [(5,), (0, 5), (2, 0, 5), (2, 3, 67, 5)]:
+        x = (torch.arange(np.prod(shape)).reshape(shape) % 3).to(dtype)
+        actual = qwen4._prefix_invariant_linear(input=x, weight=weight, bias=bias)
+        assert torch.equal(actual, torch.nn.functional.linear(x, weight, bias))
+
+
+class ShapeSensitiveLinear(torch.overrides.TorchFunctionMode):
+    # Simulate a backend that changes arithmetic at M=384 on a CPU with stable GEMMs.
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        if func is torch.nn.functional.linear:
+            x = args[0] if args else kwargs['input']
+            self.calls.append(tuple(x.shape))
+            if x.numel() // x.shape[-1] >= 384:
+                return result + 1
+        return result
+
+
+@pytest.mark.parametrize('arm', ['native', 'fp32'])
+@pytest.mark.parametrize('index', [0, 3])
+def test_all_decoder_linears_have_fixed_shape(snapshot, arm, index):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store)
+    x = np.random.default_rng(43).standard_normal((4103, adapter.width)).astype(np.float32)
+    with adapter.execution(arm), adapter.layer(index) as forward:
+        for p, n in [(507, 514), (1022, 1029), (383, 386), (4096, 4103)]:
+            with ShapeSensitiveLinear() as probe:
+                short = forward(stream.Block(0, (1,)*p, None), x[:p], None)
+                long = forward(stream.Block(0, (1,)*n, None, n-p+1), x[:n], None)
+            assert probe.calls and {shape[:-1] for shape in probe.calls} == {(64,)}
+            assert short.routes[0] == long.routes[0]
+            np.testing.assert_array_equal(short.hidden, long.hidden[:p])
+
+
+@pytest.mark.parametrize('arm', ['native', 'fp32'])
+def test_routed_expert_prefix_across_reduction_boundary(snapshot, monkeypatch, arm):
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store)
+    x = np.random.default_rng(155).standard_normal((386, adapter.width)).astype(np.float32)
+
+    def top_two(gate, hidden):
+        # Expert 0 processes slot 0 before slot 1. Three new rows shift every earlier row.
+        logits = hidden.new_zeros(len(hidden), 4)
+        logits[:383, :2] = hidden.new_tensor([1, 2])
+        logits[383:, :2] = hidden.new_tensor([2, 1])
+        weights, selected = logits.softmax(-1).topk(2)
+        return logits, weights, selected
+
+    monkeypatch.setattr(m.Qwen4MoeTextTopKRouter, 'forward', top_two)
+    with adapter.execution(arm), adapter.layer(3) as forward, ShapeSensitiveLinear() as probe:
+        short = forward(stream.Block(0, (1,)*383, None), x[:383], None)
+        long = forward(stream.Block(0, (1,)*386, None, 4), x, None)
+    assert short.routes[0].experts == long.routes[0].experts == (1, 0)
+    assert long.routes[-1].experts == (0, 1)
+    np.testing.assert_array_equal(short.hidden, long.hidden[:383])
+    assert probe.calls and all(rows == 64 for rows, width in probe.calls)
+
+
+@pytest.mark.parametrize('setting', ['_LINEAR_ROWS', 'INDEX_QUERIES', 'ATTENTION_QUERIES'])
+def test_tile_change_rejects_stale_checkpoint(snapshot, monkeypatch, tmp_path, setting):
+    from tools.kld_reference import qwen4_attention as qa
+
+    model, store = snapshot
+    adapter = qwen4.Qwen4(model.config, store)
+    case = stream.Case('checkpoint', tuple(range(13)), 12)
+    checkpoint = tmp_path / 'capture'
+    adapter.capture([case], checkpoint_dir=checkpoint)
+    module = qwen4 if setting == '_LINEAR_ROWS' else qa
+    monkeypatch.setattr(module, setting, 32, raising=False)
+    with pytest.raises(ValueError, match='checkpoint identity mismatch'):
+        adapter.capture([case], checkpoint_dir=checkpoint)
+
+
 @pytest.mark.parametrize('arm,tied', [('native', False), ('fp32', False), ('native', True)])
 def test_blocked_indexer_matches_dense_at_partial_group(snapshot, monkeypatch, arm, tied):
     model, store = snapshot
@@ -221,23 +412,17 @@ def test_blocked_indexer_matches_dense_at_partial_group(snapshot, monkeypatch, a
         return project(x)
 
     monkeypatch.setattr(adapter, 'project', compare_inputs)
-    queries, masks = [], []
-    matmul, mask = torch.matmul, m.build_attention_mask_from_topk
+    queries = []
+    matmul = torch.matmul
 
     def record(x, y):
-        if x.ndim == 4 and x.shape[-2] == 4 and y.shape[-1] == (length+3)//4:
-            queries.append(x.shape[1])
+        if x.ndim == 4 and x.shape[-2] == 4:
+            queries.append((x.shape[1], y.shape[-1]))
         return matmul(x, y)
 
-    def record_mask(config, topk_indices, query_states, kv_length):
-        masks.append(query_states.shape[-2])
-        return mask(config, topk_indices, query_states, kv_length)
-
     monkeypatch.setattr(torch, 'matmul', record)
-    monkeypatch.setattr(m, 'build_attention_mask_from_topk', record_mask)
     actual = stream.capture(adapter, [case], arm=arm)
-    assert queries == [1024, 7]
-    assert max(masks) <= 1024 and sum(masks) == length
+    assert queries == [(1024, 256), (1024, 512)]
     assert torch.equal(selected[0], torch.cat(selected[1:], dim=1))
     np.testing.assert_allclose(actual.logits, expected.numpy(), rtol=0, atol=atol)
 
