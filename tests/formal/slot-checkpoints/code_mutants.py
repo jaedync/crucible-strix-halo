@@ -52,6 +52,8 @@ MUTANTS = {
                    'ApplyRestoredSpans(target, buffer, restore_spans, std::move(hist));')),
     'fork-ring': (PAGED, ('hipMemcpyAsync(to, from, size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float),',
                           'hipMemcpyAsync(to, from, size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float) - 1,')),
+    'fork-oom-late-alloc': (PAGED, ('  std::vector<int> hist(src.hist);\n', ''),
+                            ('dst.hist = std::move(hist);', 'dst.hist = src.hist;')),
     'seal-reuse': (PAGED, ('paged_cut_owner_ = nullptr;\n  paged_cut_pos_ = 0;  // one save per launch',
                            '(void)paged_cut_pos_;')),
     'strict-tail': (PLAN, ('prompt_len - min_tail_rows - 1', 'prompt_len - min_tail_rows'),

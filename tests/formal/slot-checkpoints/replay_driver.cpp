@@ -468,7 +468,7 @@ struct Fixture {
     auto out = Try(-1, [&]() -> Outcome { return {engine.CopyPagedSlotState(1 - c.id, c.id) ? "ok" : "reject"}; });
     dst.rope_mode = RopeMode::Plain;
     Check(!fail_bytes, "fork history allocation not reached");
-    Check(hip.copies == (c.arg >= 0 ? c.arg : c.arg == -3 ? 0 : 2), "fork transfer count");
+    Check(hip.copies == (c.arg >= 0 ? c.arg : c.arg == -1 ? 2 : 0), "fork transfer count");
     return out;
   }
   Outcome Run(const Command& c) {

@@ -7,13 +7,14 @@ A broken checkpoint rule returns wrong tokens silently, leaks GPU memory, or lea
 This target spans four runtime headers: `engine/runtime/slot_checkpoints.h`, `engine/runtime/slot_checkpoint_io.h`, `engine/runtime/prefill_checkpoints.h`, and `engine/runtime/paged_slot_state.inc`.
 It also depends on the fixed-slab layout, QSA cache geometry, session hooks, and fatal-error policy listed in [the check record](fv.json).
 
-[The Quint specification](slotCheckpoints.qnt) models both the code at commit `e4dc4213d5967fa1208f1eeb7396055bf7961f08` (`AT_SYNC = true`) and a staged-publish variant (`fixed`, `AT_SYNC = false`).
-Quint 0.33.1 expresses each synchronous call with line citations to commit `e4dc421`.
+[The Quint specification](slotCheckpoints.qnt) models the code at commit `2d568a3eb71d1692f39053f5de5547e0bacbe928` (`AT_SYNC = true`, `COPY_FORK_HIST_BEFORE_MEMCPY = true`).
+It also models a staged-publish variant (`fixed`, `AT_SYNC = false`).
+Quint 0.33.1 expresses each synchronous call with line citations to commit `2d568a3`.
 TLC checks every reachable state inside the model bounds and prints a shortest counterexample for each violation.
 
 ## Properties and mutants
 
-All 27 TLC checks in [fv.json](fv.json) give the expected result with one TLC worker at commit `e4dc4213d5967fa1208f1eeb7396055bf7961f08`.
+All 27 TLC checks in [fv.json](fv.json) give the expected result with one TLC worker at commit `2d568a3eb71d1692f39053f5de5547e0bacbe928`.
 Every invariant fails under at least one model mutant or finding check, with zero surviving mutants.
 
 | Property | Required behavior | Breaking check or mutant |
@@ -35,28 +36,30 @@ Every invariant fails under at least one model mutant or finding check, with zer
 | `restoreRollback` | A device failure during `Restore` leaves target slot state identical to its pre-call image. | `sync-restore` (Finding 1) |
 | `copyRollback` | A device failure during `CopyPointTo` leaves target slot state identical to its pre-call image. | `sync-copy` (Finding 2) |
 | `forkRollback` | A device failure during `CopyPagedSlotState` leaves target slot state identical to its pre-call image. | `sync-fork` (Finding 3) |
-| `forkOomRollback` | A host `std::bad_alloc` during `CopyPagedSlotState` leaves target slot state identical to its pre-call image. | `sync-fork-oom` (Finding 4) |
+| `forkOomRollback` | A host `std::bad_alloc` during `CopyPagedSlotState` leaves target slot state identical to its pre-call image. | `mutant-fork-oom-late-alloc` |
 
 ## TLC check results
 
 | Check | Distinct states | Depth | Result |
 | --- | ---: | ---: | --- |
-| `at-sync` | 2,465 | 9 | All 14 header contract invariants hold |
+| `at-sync` | 2,461 | 9 | All 15 header contract invariants hold |
 | `sync-restore` | 104 | 4 | Violates `restoreRollback` (Finding 1) |
 | `sync-copy` | 116 | 4 | Violates `copyRollback` (Finding 2) |
 | `sync-fork` | 278 | 4 | Violates `forkRollback` (Finding 3) |
-| `sync-fork-oom` | 275 | 4 | Violates `forkOomRollback` (Finding 4) |
 | `fixed` | 2,409 | 9 | All 18 safety invariants hold under private staging |
 
-All 21 model mutants in [fv.json](fv.json) violate their target invariants with zero survivors.
-Those mutants are `mutant-drop-keep`, `mutant-duplicate`, `mutant-lose-base`, `mutant-longest-evicted`, `mutant-grid-reuse`, `mutant-frontier-steal`, `mutant-no-confirm`, `mutant-tenant`, `mutant-whole`, `mutant-leak-memset`, `mutant-stale-image`, `mutant-short-span`, `mutant-trailing`, `mutant-capacity`, `mutant-source-write`, `mutant-keep-live-ring`, `mutant-fork-ring`, `mutant-seal-reuse`, `mutant-strict-tail`, `mutant-bypass`, and `mutant-periodic-image`.
+All 22 model mutants in [fv.json](fv.json) violate their target invariants with zero survivors.
+The policy and storage mutants are `mutant-drop-keep`, `mutant-duplicate`, `mutant-lose-base`, `mutant-longest-evicted`, `mutant-grid-reuse`, `mutant-frontier-steal`, `mutant-no-confirm`, `mutant-tenant`, `mutant-whole`, `mutant-leak-memset`, and `mutant-stale-image`.
+The transfer, fork, and plan mutants are `mutant-short-span`, `mutant-trailing`, `mutant-capacity`, `mutant-source-write`, `mutant-keep-live-ring`, `mutant-fork-ring`, `mutant-fork-oom-late-alloc`, `mutant-seal-reuse`, `mutant-strict-tail`, `mutant-bypass`, and `mutant-periodic-image`.
 
-## Proven rollback findings at `e4dc421`
+## Proven rollback findings at `2d568a3`
 
-TLC proves four rollback violations at commit `e4dc4213d5967fa1208f1eeb7396055bf7961f08`.
-The C++ conformance harness reproduces all four failures live on the unmodified headers.
+TLC proves three HIP-error rollback violations at commit `2d568a3eb71d1692f39053f5de5547e0bacbe928`.
+The C++ conformance harness reproduces all three failures live on the unmodified headers.
 For findings 1 through 3, `DeviceCall` in `engine/ffi/crucible_c_api.cc:243-267` poisons both the engine and session after any HIP error.
-Finding 4 occurs on host `std::bad_alloc` without a HIP failure, so device failure counters stay at zero.
+Commit `2d568a3` fixed host-OOM tearing in `Engine::CopyPagedSlotState` by pre-allocating `std::vector<int> hist(src.hist)` at `paged_slot_state.inc:21`.
+Line `29` then move-assigns `dst.hist` after the device copies succeed.
+`forkOomRollback` now holds in `at-sync` and fails under `mutant-fork-oom-late-alloc` and code mutant `fork-oom-late-alloc`.
 
 ### 1. `sync-restore`: `SlotCheckpointIO::Restore` writes device spans before a transfer fails
 
@@ -64,7 +67,7 @@ Finding 4 occurs on host `std::bad_alloc` without a HIP failure, so device failu
 2. Save bank 0 of slot 0 (`slot_checkpoint_io.h:86-100`).
 3. Advance slot 0 to 128 rows and save an `End` checkpoint in bank 1.
 4. Call `SlotCheckpointIO::Restore` on slot 0 bank 0 (`slot_checkpoint_io.h:103-111`).
-5. `ApplyRestoredSpans` (`slot_checkpoint_io.h:261-275`) copies the fixed slab from bank 0, then the compact raw-ring `hipMemcpyAsync` fails and throws `FatalError`.
+5. `ApplyRestoredSpans` (`slot_checkpoint_io.h:261-275`) copies the fixed slab. Then the raw-ring `hipMemcpyAsync` fails and throws `FatalError`.
 
 - **Harm:** Slot 0 keeps 128-row history, raw ring, and pool bytes, while its fixed slab holds 64-row bytes. A caller that does not discard the poisoned session observes torn state.
 - **Live repro:** Conformance replay reproduces this torn state live on unmodified `SlotCheckpointIO::Restore` across 6 traces in [traces.itf.jsonl.gz](traces.itf.jsonl.gz), including `witnessRestoreFailure`.
@@ -76,7 +79,7 @@ Finding 4 occurs on host `std::bad_alloc` without a HIP failure, so device failu
 2. Save bank 0 of slot 0.
 3. Advance slot 0 to 128 rows and save an `End` checkpoint in bank 1.
 4. Call `SlotCheckpointIO::CopyPointTo` from donor slot 0 to target slot 1 (`slot_checkpoint_io.h:214-257`).
-5. All preflight checks and host `hist` allocation pass. The K row copy succeeds (`slot_checkpoint_io.h:254-255`), then the V row `hipMemcpyAsync` fails and throws `FatalError`.
+5. Preflight checks and host `hist` allocation pass. The K copy succeeds (`slot_checkpoint_io.h:254-255`), then V `hipMemcpyAsync` throws `FatalError`.
 
 - **Harm:** Target slot 1 holds donor slot 0 K rows alongside its own V rows, fixed slab, raw ring, pool tiles, and history. Donor slot 0 stays intact.
 - **Live repro:** Conformance replay reproduces torn target spans live on unmodified `SlotCheckpointIO::CopyPointTo` across 16 traces in [traces.itf.jsonl.gz](traces.itf.jsonl.gz), including `witnessCopyFailure`.
@@ -87,24 +90,12 @@ Finding 4 occurs on host `std::bad_alloc` without a HIP failure, so device failu
 1. Initialize two slots at 64 rows in `paged` mode.
 2. Run `PagedCutCopies(64)` on slot 0 and advance slot 0 to 128 rows.
 3. Clear the launch seal with `SavePagedCut`.
-4. Call `Engine::CopyPagedSlotState(1, 0)` (`paged_slot_state.inc:4-30`).
-5. The fixed-slab `hipMemcpyAsync` succeeds (`paged_slot_state.inc:20-21`), then the compact raw-ring `hipMemcpyAsync` fails (`paged_slot_state.inc:22-23`) and throws `FatalError`.
+4. Call `Engine::CopyPagedSlotState(1, 0)` (`paged_slot_state.inc:4-32`).
+5. Fixed-slab `hipMemcpyAsync` succeeds (`paged_slot_state.inc:22-23`). Then raw-ring `hipMemcpyAsync` fails (`paged_slot_state.inc:24-25`) and throws `FatalError`.
 
 - **Harm:** Sibling slot 1 holds slot 0's fixed slab while keeping slot 1's compact raw ring, history, retained counters, and GDN flags.
 - **Live repro:** Conformance replay reproduces this torn sibling state live on unmodified `Engine::CopyPagedSlotState` across 13 traces in [traces.itf.jsonl.gz](traces.itf.jsonl.gz), including `witnessForkFailure`.
 - **Proposed fix:** Keep C ABI session poisoning on HIP errors, or copy into private buffers before binding them to the sibling slot (`fixed`).
-
-### 4. `sync-fork-oom`: `Engine::CopyPagedSlotState` allocates `dst.hist` after device writes
-
-1. Initialize two slots at 64 rows in `paged` mode with `dst.hist.capacity()` below 128 tokens.
-2. Run `PagedCutCopies(64)` on slot 0 and advance slot 0 to 128 rows.
-3. Clear the launch seal with `SavePagedCut`.
-4. Call `Engine::CopyPagedSlotState(1, 0)` (`paged_slot_state.inc:4-30`).
-5. Both `hipMemcpyAsync` calls overwrite slot 1's fixed slab and compact raw ring (`paged_slot_state.inc:20-23`). Lines 24 to 26 update GDN flags. Then `dst.hist = src.hist` (`paged_slot_state.inc:27`) allocates host memory and throws `std::bad_alloc`.
-
-- **Harm:** Host OOM tears slot 1 between 128-row device buffers and 64-row `hist` and `retained` metadata. Unlike a HIP failure, `RecordedDeviceFailures()` remains zero, so `DeviceCall` does not mark the engine device-poisoned.
-- **Live repro:** Conformance replay injects `std::bad_alloc` on `dst.hist` growth and reproduces the torn slot live on unmodified `Engine::CopyPagedSlotState` across 9 traces in [traces.itf.jsonl.gz](traces.itf.jsonl.gz), including `witnessForkOom`.
-- **Proposed fix:** Copy `std::vector<int> hist(src.hist);` before the first `hipMemcpyAsync` at `paged_slot_state.inc:20`, and assign `dst.hist = std::move(hist);` at line 27, matching `slot_checkpoint_io.h:109` and `slot_checkpoint_io.h:252`.
 
 ## Bounds and assumptions
 
@@ -119,10 +110,10 @@ Finding 4 occurs on host `std::bad_alloc` without a HIP failure, so device failu
 At every step, the driver verifies reply status, bank index, planned cuts, live HIP allocations, and slot metadata.
 It also checks buffer bytes, K/V/raw/pool spans, output reference lifetimes, and paged-cut seal ownership.
 
-At commit `e4dc4213d5967fa1208f1eeb7396055bf7961f08` on Linux x86_64:
+At commit `2d568a3eb71d1692f39053f5de5547e0bacbe928` on Linux x86_64:
 
-- **ASan + UBSan replay:** 220 of 220 traces (3,535 states, 3,315 steps) pass with 0 live HIP allocations and 0 sanitizer findings.
-- **Real-header code mutants ([code_mutants.py](code_mutants.py)):** 31 of 31 mutants applied to private temporary header copies fail replay with explicit `MISMATCH` errors (exit code `42`).
+- **ASan + UBSan replay:** All 220 traces (3,535 states, 3,315 steps) pass with 0 live HIP allocations and 0 sanitizer findings. Nine traces (including `witnessForkOom`) confirm zero HIP transfers and an untouched target slot on host `std::bad_alloc`.
+- **Real-header code mutants ([code_mutants.py](code_mutants.py)):** 32 of 32 mutants applied to private temporary header copies fail replay with explicit `MISMATCH` errors (exit code `42`).
 
 | Mutant | Header | Change tested |
 | --- | --- | --- |
@@ -148,6 +139,7 @@ At commit `e4dc4213d5967fa1208f1eeb7396055bf7961f08` on Linux x86_64:
 | `restore-flags` | `slot_checkpoint_io.h` | Leave `state.gdn_lazy` false in `ApplyRestoredSpans` |
 | `fence` | `slot_checkpoint_io.h` | Remove `hipStreamSynchronize(0)` in `CopyPointTo` |
 | `fork-ring` | `paged_slot_state.inc` | Shorten the compact raw-ring copy by 1 byte in `CopyPagedSlotState` |
+| `fork-oom-late-alloc` | `paged_slot_state.inc` | Move `dst.hist = src.hist` after `hipMemcpyAsync` in `CopyPagedSlotState` |
 | `seal-reuse` | `paged_slot_state.inc` | Skip clearing `paged_cut_owner_` and `paged_cut_pos_` in `SavePagedCut` |
 | `strict-tail` | `prefill_checkpoints.h` | Allow exactly `min_tail_rows` trailing rows instead of strictly more |
 | `bypass` | `prefill_checkpoints.h` | Ignore `cache_control == "bypass"` in `CollectPrefillCheckpoints` |
