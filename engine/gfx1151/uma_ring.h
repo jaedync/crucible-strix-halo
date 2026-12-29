@@ -35,6 +35,7 @@ enum class UmaRingStatus : int {
   kInvalidCapacity = 2,
   kInvalidCount = 3,
   kCapacityExceeded = 4,
+  kError = 5,
 };
 
 struct UmaRingConfig {
@@ -53,12 +54,37 @@ UMA_RING_HD bool UmaSeqReached(uint32_t current, uint32_t target) {
   return static_cast<int32_t>(current - target) >= 0;
 }
 
+// The producer publishes the sequence even on failure. Load the error after
+// the sequence acquire so a ready slot cannot hide the preceding error store.
+template <class LoadSeq, class LoadErr, class CasErr, class OnSpin>
+UMA_RING_HD uint32_t UmaWaitPoll(LoadSeq load_seq, LoadErr load_err, CasErr cas_err,
+                                  uint32_t target_seq, uint32_t max_polls, OnSpin on_spin) {
+  uint32_t polls = 0;
+  for (;;) {
+    const uint32_t seq = load_seq();
+    const uint32_t err = load_err();
+    if (err != 0u || UmaSeqReached(seq, target_seq)) return err;
+    if (++polls >= max_polls) {
+      // A strong CAS returns the competing error in expected on failure.
+      uint32_t expected = 0u;
+      return cas_err(expected, kUmaErrTimeout) ? kUmaErrTimeout : expected;
+    }
+    on_spin();
+  }
+}
+
 // Pure host state machine (unit-tested without HIP).
 class UmaRingState {
  public:
   explicit UmaRingState(UmaRingConfig cfg) : cfg_(cfg), published_(static_cast<size_t>(cfg.slots > 0 ? cfg.slots : 0), 0u) {}
 
+  void MarkError(uint32_t err) {
+    if (error_ == 0u) error_ = err;
+  }
+  uint32_t ErrorCode() const { return error_; }
+
   UmaRingStatus AcquireNext(size_t count, int* out_slot, uint32_t* out_seq) {
+    if (error_ != 0u) return UmaRingStatus::kError;
     if (cfg_.Validate() != UmaRingStatus::kOk) return cfg_.Validate();
     if (count == 0) return UmaRingStatus::kInvalidCount;
     if (count > cfg_.slot_capacity) return UmaRingStatus::kCapacityExceeded;
@@ -89,6 +115,7 @@ class UmaRingState {
   std::vector<uint32_t> published_;
   int next_slot_ = 0;
   uint32_t next_seq_ = 1u;
+  uint32_t error_ = 0u;
 };
 
 #if defined(__HIPCC__) && !defined(MODULAR_SKIP_SHARED_GLOBALS)
@@ -97,18 +124,18 @@ __global__ void __launch_bounds__(32) UmaWaitKernel(const uint32_t* __restrict__
                                                     uint32_t target_seq,
                                                     uint32_t* __restrict__ error_flag) {
   if (blockIdx.x != 0 || threadIdx.x != 0) return;
-  uint32_t polls = 0;
-  while (!UmaSeqReached(__hip_atomic_load(ready_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM), target_seq)) {
-    __builtin_amdgcn_s_sleep(1);
-    if (++polls == kUmaWaitMaxPolls) {
-      if (error_flag != nullptr) {
-        __hip_atomic_store(error_flag, kUmaErrTimeout, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-      }
-      break;
-    }
-  }
+  [[maybe_unused]] const uint32_t err = UmaWaitPoll(
+      [=] { return __hip_atomic_load(ready_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM); },
+      [=] { return error_flag ? __hip_atomic_load(error_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) : 0u; },
+      [=](uint32_t& expected, uint32_t desired) {
+        return !error_flag || __hip_atomic_compare_exchange_strong(
+            error_flag, &expected, desired, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+      },
+      target_seq, kUmaWaitMaxPolls, [] { __builtin_amdgcn_s_sleep(1); });
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
   asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+  // A normal return would let queued gathers read an incomplete slot.
+  if (err != 0u) __builtin_trap();
 #endif
 }
 
@@ -159,6 +186,7 @@ class UmaCoherentRing {
 
   // Acquires the next ring slot, waiting only for prior GPU consumption of that slot.
   T* BeginSlot(size_t count, int* out_slot, uint32_t* out_seq) {
+    CheckError();
     int slot = 0;
     uint32_t seq = 0;
     const UmaRingStatus st = state_.AcquireNext(count, &slot, &seq);
@@ -192,6 +220,7 @@ class UmaCoherentRing {
   // Enqueues non-blocking device-side coherent wait and returns zero-copy device pointer.
   // Records the slot event immediately so destructor synchronization never races with UmaWaitKernel.
   const T* EnqueueWaitAndGetDevicePtr(int slot, uint32_t seq, hipStream_t stream = 0) {
+    CheckError();
     LaunchUmaWait(ctrl_dev_ + slot, seq, ctrl_dev_ + kSlots, stream);
     HIP_OK(hipEventRecord(slots_[slot].consumed, stream));
     slots_[slot].pending = true;
@@ -210,6 +239,14 @@ class UmaCoherentRing {
   size_t Capacity() const { return cap_; }
 
  private:
+  void CheckError() {
+    const uint32_t err = ErrorFlag();
+    if (err == 0u) return;
+    state_.MarkError(err);
+    std::fprintf(stderr, "UmaCoherentRing: error=0x%x\n", state_.ErrorCode());
+    std::abort();
+  }
+
   struct Slot {
     T* host = nullptr;
     T* dev = nullptr;
