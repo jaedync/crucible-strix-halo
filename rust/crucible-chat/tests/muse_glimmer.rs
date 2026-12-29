@@ -256,6 +256,58 @@ fn atem_malformed_and_unterminated_fail_closed() {
 }
 
 #[test]
+fn atem_rejects_duplicate_parameters_and_preserves_literal_atem_tags_in_values() {
+    // (a) Duplicate parameter names must fail closed instead of silently overwriting.
+    let dup_param = "<atem:function_calls><atem:invoke name=\"f\"><atem:parameter name=\"x\">1</atem:parameter><atem:parameter name=\"x\">2</atem:parameter></atem:invoke></atem:function_calls>";
+    assert!(muse_glimmer::parse_atem_invokes(dup_param).is_err(), "duplicate parameter must fail");
+
+    // (b) Duplicate name= attributes on <atem:invoke> or <atem:parameter> must fail closed.
+    let dup_invoke_attr = "<atem:function_calls><atem:invoke name=\"a\" name=\"b\"></atem:invoke></atem:function_calls>";
+    assert!(muse_glimmer::parse_atem_invokes(dup_invoke_attr).is_err(), "duplicate invoke name= must fail");
+    let dup_param_attr = "<atem:function_calls><atem:invoke name=\"f\"><atem:parameter name=\"x\" name=\"y\">1</atem:parameter></atem:invoke></atem:function_calls>";
+    assert!(muse_glimmer::parse_atem_invokes(dup_param_attr).is_err(), "duplicate parameter name= must fail");
+
+    // (c) String values containing literal ATEM tags and JSON objects containing literal </atem:parameter>
+    // must parse verbatim.
+    let literal_tags = "<atem:parameter name=\"a\"><atem:invoke name=\"b\"></atem:invoke></atem:function_calls>";
+    let json_with_close = r#"{"close":"</atem:parameter>","nested":[1,2]}"#;
+    let payload = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:parameter name=\"code\">{literal_tags}</atem:parameter>\n<atem:parameter name=\"data\">{json_with_close}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    );
+    let parsed = muse_glimmer::parse_atem_invokes(&payload).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].0, "edit");
+    let args = json_val(&parsed[0].1);
+    assert_eq!(args.get("code").and_then(Value::as_str), Some(literal_tags));
+    assert_eq!(
+        args.get("data").and_then(|d| d.get("close")).and_then(Value::as_str),
+        Some("</atem:parameter>")
+    );
+
+    // (d) Stray junk between tags fails closed, while truncated payloads report UNTERMINATED_CALL.
+    let stray = "<atem:function_calls><atem:invoke name=\"f\">junk<atem:parameter name=\"x\">1</atem:parameter></atem:invoke></atem:function_calls>";
+    assert!(muse_glimmer::parse_atem_invokes(stray).is_err(), "stray junk between tags must fail");
+    let stray_outer = "<atem:function_calls><atem:invoke name=\"f\"></atem:invoke>junk</atem:function_calls>";
+    assert!(muse_glimmer::parse_atem_invokes(stray_outer).is_err(), "stray outer junk must fail");
+    let trunc_param = "<atem:function_calls><atem:invoke name=\"f\"><atem:parameter name=\"x\">12";
+    assert_eq!(muse_glimmer::parse_atem_invokes(trunc_param).unwrap_err(), UNTERMINATED_CALL);
+    let trunc_open = "<atem:function_calls><atem:invoke name=\"f";
+    assert_eq!(muse_glimmer::parse_atem_invokes(trunc_open).unwrap_err(), UNTERMINATED_CALL);
+
+    // (e) Iterative parser handles 10,000 sequential parameters in O(1) stack depth.
+    let mut wide = String::from("<atem:function_calls><atem:invoke name=\"bulk\">");
+    for i in 0..10_000 {
+        wide.push_str(&format!("<atem:parameter name=\"p{i}\">{i}</atem:parameter>"));
+    }
+    wide.push_str("</atem:invoke></atem:function_calls>");
+    let wide_parsed = muse_glimmer::parse_atem_invokes(&wide).unwrap();
+    assert_eq!(wide_parsed.len(), 1);
+    let wide_args = json_val(&wide_parsed[0].1);
+    assert_eq!(wide_args.as_dict().unwrap().len(), 10_000);
+    assert!(matches!(wide_args.get("p9999"), Some(Value::Int(9999))));
+}
+
+#[test]
 fn stream_parser_handles_reasoning_commentary_parallel_tools_and_user_answer() {
     let raw = concat!(
         " to=self<|message|>Plan A & B<|eom|>",

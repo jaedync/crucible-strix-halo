@@ -19,9 +19,7 @@ use crate::tools::schema::{resolve, WorkBudget};
 use crate::tools::{held_suffix, new_call_id};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
-use regex::Regex;
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
 pub const MODEL_TYPE: &str = "muse_glimmer";
 pub const TEXT_MODEL_TYPE: &str = "muse_glimmer_text";
@@ -113,13 +111,10 @@ const BETWEEN_PREFIX_TAGS: [&str; 7] =
 const SEGMENT_CLOSE_TAGS: [&str; 4] = [EOM_TOKEN, EOT_TOKEN, EOS_TOKEN, START_ASSISTANT];
 const SEGMENT_CLOSE_MAX_LEN: usize = START_ASSISTANT.len();
 
-static INVOKE_OPEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<atem:invoke\b[^>]*?\bname=(?:"([^"]*)"|'([^']*)')[^>]*>"#).expect("invoke regex"));
-
-static PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)<atem:parameter\b[^>]*?\bname=(?:"([^"]*)"|'([^']*)')[^>]*>(.*?)</atem:parameter>"#)
-        .expect("param regex")
-});
+/// Byte offset right after the earliest segment close tag in `text`, or `text.len()`.
+pub fn next_segment_end(text: &str) -> usize {
+    find_earliest(text, &SEGMENT_CLOSE_TAGS).map_or(text.len(), |(at, tag)| at + tag.len())
+}
 
 /// Return true if `model_type` identifies Muse-Glimmer.
 pub fn is_model_type(model_type: Option<&str>) -> bool {
@@ -295,6 +290,157 @@ pub fn parse_atem_invokes(payload: &str) -> std::result::Result<Vec<(String, Str
     parse_atem_with_schema(payload, None)
 }
 
+fn skip_xml_ws(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn parse_atem_open_tag(text: &str, pos: usize, tag: &str) -> std::result::Result<(usize, String), &'static str> {
+    if !text[pos..].starts_with(tag) {
+        return Err("malformed ATEM opening tag");
+    }
+    let bytes = text.as_bytes();
+    let mut i = pos + tag.len();
+    if i >= bytes.len() {
+        return Err(UNTERMINATED_CALL);
+    }
+    if !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+        return Err("malformed ATEM opening tag");
+    }
+    let mut name: Option<String> = None;
+    loop {
+        i = skip_xml_ws(text, i);
+        if i >= bytes.len() {
+            return Err(UNTERMINATED_CALL);
+        }
+        if bytes[i] == b'>' {
+            return name.map(|n| (i + 1, n)).ok_or("ATEM opening tag missing name attribute");
+        }
+        let attr_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b':')) {
+            i += 1;
+        }
+        if i == attr_start {
+            return Err("malformed ATEM attribute");
+        }
+        let attr_name = &text[attr_start..i];
+        i = skip_xml_ws(text, i);
+        if i >= bytes.len() {
+            return Err(UNTERMINATED_CALL);
+        }
+        if bytes[i] != b'=' {
+            return Err("malformed ATEM attribute");
+        }
+        i = skip_xml_ws(text, i + 1);
+        if i >= bytes.len() {
+            return Err(UNTERMINATED_CALL);
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            return Err("malformed ATEM attribute value");
+        }
+        let val_start = i + 1;
+        let Some(rel) = text[val_start..].find(quote as char) else {
+            return Err(UNTERMINATED_CALL);
+        };
+        if attr_name == "name" {
+            if name.is_some() {
+                return Err("duplicate name attribute on ATEM tag");
+            }
+            name = Some(unescape_xml_attr(&text[val_start..val_start + rel]));
+        }
+        i = val_start + rel + 1;
+        if i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            return Err("malformed ATEM attribute");
+        }
+    }
+}
+
+fn parse_atem_param(
+    text: &str,
+    pos: usize,
+    root: Option<&Value>,
+    props: Option<&Value>,
+    budget: &mut WorkBudget,
+    args: &mut Dict,
+) -> std::result::Result<usize, String> {
+    let (val_start, key) = parse_atem_open_tag(text, pos, "<atem:parameter").map_err(str::to_string)?;
+    if key.is_empty() {
+        return Err("ATEM <atem:parameter> missing non-empty name attribute".into());
+    }
+    if args.contains_key(&key) {
+        return Err(format!("duplicate ATEM parameter {key:?}"));
+    }
+    let is_string = match (root, props.and_then(|p| p.get(&key))) {
+        (Some(root), Some(schema)) => raw_string(schema, root, budget).map_err(|e| e.to_string())?,
+        _ => false,
+    };
+    let json_close = if !is_string && text[val_start..].starts_with(['{', '[', '"']) {
+        match crate::glm5next::json_end_strict(text, val_start) {
+            crate::glm5next::JsonScan::At(jend) if text[jend..].starts_with(ATEM_PARAM_CLOSE) => Some(jend),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let close = match json_close.or_else(|| text[val_start..].find(ATEM_PARAM_CLOSE).map(|r| val_start + r)) {
+        Some(c) => c,
+        None => {
+            let rem = &text[val_start..];
+            if rem.contains(ATEM_INVOKE_CLOSE) || rem.contains(ATEM_CALLS_CLOSE) {
+                return Err("malformed or unterminated <atem:parameter> block".into());
+            }
+            return Err(UNTERMINATED_CALL.into());
+        }
+    };
+    let raw_val = &text[val_start..close];
+    args.insert(key, if is_string { Value::str(raw_val) } else { decode_atem_value(raw_val) });
+    Ok(close + ATEM_PARAM_CLOSE.len())
+}
+
+fn parse_atem_invoke(
+    text: &str,
+    pos: usize,
+    definitions: Option<&Definitions>,
+    budget: &mut WorkBudget,
+) -> std::result::Result<(usize, (String, String)), String> {
+    let (mut i, name) = parse_atem_open_tag(text, pos, "<atem:invoke").map_err(str::to_string)?;
+    if name.trim().is_empty() {
+        return Err("ATEM <atem:invoke> missing non-empty name attribute".into());
+    }
+    let root = definitions.and_then(|defs| defs.get(&name)).and_then(|f| f.get("parameters"));
+    let props = root
+        .map(|schema| resolve(schema, schema, 0, budget))
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .and_then(|schema| schema.get("properties"));
+    let mut args = Dict::new();
+    loop {
+        i += text[i..].len() - text[i..].trim_start().len();
+        if i >= text.len() {
+            return Err(UNTERMINATED_CALL.into());
+        }
+        let rest = &text[i..];
+        if rest.starts_with(ATEM_INVOKE_CLOSE) {
+            let args_json =
+                pyjson::dumps_compact(&Value::Dict(args)).map_err(|e| format!("tool call args dump failed: {e}"))?;
+            return Ok((i + ATEM_INVOKE_CLOSE.len(), (name, args_json)));
+        }
+        if rest.starts_with("<atem:parameter")
+            && rest.as_bytes().get("<atem:parameter".len()).is_none_or(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            i = parse_atem_param(text, i, root, props, budget, &mut args)?;
+        } else if "<atem:parameter".starts_with(rest) || ATEM_INVOKE_CLOSE.starts_with(rest) {
+            return Err(UNTERMINATED_CALL.into());
+        } else {
+            return Err("unexpected text inside <atem:invoke> block".into());
+        }
+    }
+}
+
 fn parse_atem_with_schema(
     payload: &str,
     definitions: Option<&Definitions>,
@@ -304,62 +450,39 @@ fn parse_atem_with_schema(
     if trimmed.is_empty() {
         return Err("empty ATEM tool call block".into());
     }
-    if let Some(open_pos) = trimmed.find(ATEM_CALLS_OPEN) {
-        if trimmed[open_pos + ATEM_CALLS_OPEN.len()..].find(ATEM_CALLS_CLOSE).is_none() {
-            return Err(UNTERMINATED_CALL.into());
-        }
-    }
-
+    let (wrapped, mut i) = if trimmed.starts_with(ATEM_CALLS_OPEN) {
+        (true, ATEM_CALLS_OPEN.len())
+    } else if ATEM_CALLS_OPEN.starts_with(trimmed) {
+        return Err(UNTERMINATED_CALL.into());
+    } else {
+        (false, 0)
+    };
     let mut calls = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(m) = INVOKE_OPEN_RE.find_at(trimmed, cursor) {
-        let caps = INVOKE_OPEN_RE
-            .captures(&trimmed[m.start()..m.end()])
-            .ok_or_else(|| "malformed <atem:invoke> opening tag".to_string())?;
-        let raw_name = caps.get(1).or_else(|| caps.get(2)).map_or("", |c| c.as_str());
-        let name = unescape_xml_attr(raw_name);
-        if name.trim().is_empty() {
-            return Err("ATEM <atem:invoke> missing non-empty name attribute".into());
-        }
-        let body_start = m.end();
-        let Some(rel_close) = trimmed[body_start..].find(ATEM_INVOKE_CLOSE) else {
-            return Err(UNTERMINATED_CALL.into());
-        };
-        let body = &trimmed[body_start..body_start + rel_close];
-        // Guard against an unclosed <atem:parameter ...> tag inside this invoke block.
-        let root = definitions.and_then(|defs| defs.get(&name))
-            .and_then(|function| function.get("parameters"));
-        let properties = root.map(|schema| resolve(schema, schema, 0, &mut budget))
-            .transpose().map_err(|e| e.to_string())?.and_then(|schema| schema.get("properties"));
-        let mut param_count = 0usize;
-        let mut args = Dict::new();
-        for pcaps in PARAM_RE.captures_iter(body) {
-            let raw_key = pcaps.get(1).or_else(|| pcaps.get(2)).map_or("", |c| c.as_str());
-            let key = unescape_xml_attr(raw_key);
-            if key.is_empty() {
-                return Err("ATEM <atem:parameter> missing non-empty name attribute".into());
+    loop {
+        i += trimmed[i..].len() - trimmed[i..].trim_start().len();
+        if i >= trimmed.len() {
+            if wrapped {
+                return Err(UNTERMINATED_CALL.into());
             }
-            let raw_val = pcaps.get(3).map_or("", |c| c.as_str());
-            // The template writes string values verbatim, including quotes and JSON-looking text.
-            let string = match (root, properties.and_then(|p| p.get(&key))) {
-                (Some(root), Some(schema)) => raw_string(schema, root, &mut budget).map_err(|e| e.to_string())?,
-                _ => false,
-            };
-            args.insert(key, if string { Value::str(raw_val) } else { decode_atem_value(raw_val) });
-            param_count += 1;
+            break;
         }
-        let open_param_tags = body.matches("<atem:parameter").count();
-        if open_param_tags != param_count {
-            return Err("malformed or unterminated <atem:parameter> block".into());
+        let rest = &trimmed[i..];
+        if wrapped && rest.starts_with(ATEM_CALLS_CLOSE) {
+            i += ATEM_CALLS_CLOSE.len();
+            if !trimmed[i..].trim().is_empty() {
+                return Err("unexpected trailing text after </atem:function_calls>".into());
+            }
+            break;
         }
-        let args_json =
-            pyjson::dumps_compact(&Value::Dict(args)).map_err(|e| format!("tool call args dump failed: {e}"))?;
-        calls.push((name, args_json));
-        cursor = body_start + rel_close + ATEM_INVOKE_CLOSE.len();
-    }
-
-    if trimmed.matches("<atem:invoke").count() != calls.len() {
-        return Err("malformed or incomplete <atem:invoke> block".into());
+        if rest.starts_with("<atem:invoke") {
+            let (next, call) = parse_atem_invoke(trimmed, i, definitions, &mut budget)?;
+            calls.push(call);
+            i = next;
+        } else if "<atem:invoke".starts_with(rest) || (wrapped && ATEM_CALLS_CLOSE.starts_with(rest)) {
+            return Err(UNTERMINATED_CALL.into());
+        } else {
+            return Err("malformed or incomplete <atem:invoke> block".into());
+        }
     }
     if calls.is_empty() {
         return Err("missing <atem:invoke> block in tool call segment".into());
