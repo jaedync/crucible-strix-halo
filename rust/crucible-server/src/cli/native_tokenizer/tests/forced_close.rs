@@ -72,14 +72,17 @@ fn nemochonk_second_turn_starts_with_ids_of_a_forced_close() {
     let mut out_ids = sampled.clone();
     out_ids.extend(tok.think_close_ids().unwrap());
 
-    // The client sees `think.reasoning` verbatim (`response.rs` preserves_reasoning_whitespace for NemoChonk).
+    // The client sees `think.reasoning` verbatim (`response.rs` preserves_reasoning_whitespace for NemoChonk), fed by
+    // the same `nemochonk::Parser` the response path uses, which consumes the [THINK] marker as a channel control.
     let state = tok.stream().unwrap();
-    let mut split = crucible_chat::thinking::ThinkSplitter::new(true, "[/THINK]", Some(nemochonk::END_THINK));
+    let mut parser = crucible_chat::nemochonk::Parser::with_tools(false);
+    let mut reasoning = String::new();
     for &id in &out_ids {
-        split.feed(&tok.step(&state, id).unwrap(), Some(id as u32));
+        let raw = tok.step(&state, id).unwrap();
+        reasoning.push_str(&parser.feed(id as u32, &raw).reasoning);
     }
-    assert!(!split.thinking, "forced close ends thinking");
-    let reasoning = split.reasoning.clone();
+    assert!(!parser.reasoning(), "forced close ends thinking");
+    assert!(!reasoning.starts_with("[THINK]"), "the parser consumes the [THINK] marker: {reasoning:?}");
 
     let mut second = request.clone();
     second.messages.push(Value::Dict(crate::dict! {

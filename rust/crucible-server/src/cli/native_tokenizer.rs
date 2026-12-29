@@ -1072,12 +1072,6 @@ fn value_to_restore(v: &Value) -> Restore {
     out
 }
 
-/// The v15 history has the end marker directly after the reasoning and the answer directly after the marker.
-/// The encoder gives ordinary IDs only, so the sentence cannot hold a control.
-fn nemochonk_close_ids(encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>) -> crucible_chat::Result<Vec<i64>> {
-    crucible_chat::thinking::close_ids(encode, "[/THINK]", Some(nemochonk::END_THINK), "", "").map(to_i64)
-}
-
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
         if self.flag("nemochonk") {
@@ -1248,7 +1242,7 @@ impl Tokenizer for NativeTokenizer {
                 .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
         }
         let res = self.think_close.get_or_init(|| match &self.kind {
-            Kind::NemoChonk { tokenizer, .. } => nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
+            Kind::NemoChonk { tokenizer, .. } => replies::nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
                 THINK_END_TAG,
@@ -1293,26 +1287,7 @@ impl Tokenizer for NativeTokenizer {
     fn closed_think_ids(&self, reasoning: &str, ids: &[i64]) -> Res<Option<Vec<i64>>> {
         let trimmed = crucible_chat::pystr::strip(reasoning);
         match &self.kind {
-            Kind::NemoChonk { tokenizer, .. } => {
-                // prompt.rs emits no think block for empty reasoning, so leave held tokens unchanged.
-                if reasoning.is_empty() {
-                    return Ok(None);
-                }
-                // prompt.rs replays reasoning_content verbatim (no strip) as
-                // Control(THINK), Text(reasoning), Control(END_THINK). With thinking enabled prompt_ids
-                // ends before THINK because the model samples THINK itself, so the held tail after
-                // prompt_ids is this whole block (same encoding as PieceCache::encode_nemochonk).
-                let segments = [
-                    nemochonk::Segment::Control(nemochonk::THINK),
-                    nemochonk::Segment::Text(reasoning.to_string()),
-                    nemochonk::Segment::Control(nemochonk::END_THINK),
-                ];
-                let out = tokenizer
-                    .encode_chat(&segments)
-                    .map(to_i64)
-                    .map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?;
-                Ok(Some(out))
-            }
+            Kind::NemoChonk { .. } => self.nemochonk_closed_think_ids(reasoning, ids),
             Kind::Qwen4 { segment, .. } => {
                 let mut out = segment
                     .tokenize_segment(trimmed, false)
@@ -1699,7 +1674,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_nemochonk_close_is_the_sentence_and_one_control_id() {
-        let ids = nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
+        let ids = replies::nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
         let (end, text) = ids.split_last().unwrap();
         assert_eq!(*end, i64::from(nemochonk::END_THINK));
         let text: String = text.iter().map(|id| char::from((id - i64::from(nemochonk::SPECIALS)) as u8)).collect();

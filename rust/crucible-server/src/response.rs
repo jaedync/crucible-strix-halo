@@ -106,6 +106,8 @@ pub struct CompletionResponse {
     inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
     muse_glimmer: Option<Box<crucible_chat::muse_glimmer::MuseGlimmerStreamParser>>,
     nemochonk: Option<Box<crucible_chat::nemochonk::Parser>>,
+    /// Whether the prompt prefilled `[THINK][/THINK]` (thinking off), so the reply memory remembers the pair.
+    thinking_off_prefill: bool,
     /// The reason code of a native call group that went out as content.
     native_invalid: Option<&'static str>,
     /// Native calls wait for validation. Retain their positions in the visible text for the two wire formats.
@@ -248,6 +250,17 @@ fn call_forms(request: &Request) -> CallForms {
     CallForms::Any { strict: request.tools.iter().filter(strict).filter_map(name).collect() }
 }
 
+/// Whether a NemoChonk generation prompt prefilled `[THINK][/THINK]` (thinking off). `append_empty_think` adds the
+/// pair only after `[/INST]` or `[/TOOL_RESULTS]`, so the actual prompt IDs decide, not the request flag alone.
+fn prefilled_empty_think(nemochonk: bool, enable_thinking: bool, prompt_ids: &[i64]) -> bool {
+    nemochonk
+        && !enable_thinking
+        && prompt_ids.ends_with(&[
+            i64::from(crucible_chat::nemochonk::THINK),
+            i64::from(crucible_chat::nemochonk::END_THINK),
+        ])
+}
+
 impl CompletionResponse {
     pub fn new(
         service: &Service,
@@ -309,6 +322,9 @@ impl CompletionResponse {
         if nemochonk.is_some() {
             think.enabled = false;
         }
+        // append_empty_think prefills [THINK][/THINK] only when the prompt ends with [/INST] or [/TOOL_RESULTS],
+        // so read the actual prompt IDs rather than the request flag alone.
+        let thinking_off_prefill = prefilled_empty_think(nemochonk.is_some(), request.enable_thinking, prompt_ids);
         Ok(CompletionResponse {
             request: request.clone(),
             prompt_count: prompt_ids.len() as i64,
@@ -327,6 +343,7 @@ impl CompletionResponse {
             inkling,
             muse_glimmer,
             nemochonk,
+            thinking_off_prefill,
             native_invalid: None,
             native_sites: vec![],
             reasoning_sites: vec![],
@@ -958,8 +975,7 @@ impl CompletionResponse {
         // A bypass leaves no state that a later prompt can match.
         let reusable = self.request.kind == "chat" && self.request.cache_control != "bypass";
         if reusable && service.tokenizer.has("remember_output") {
-            let thinking_off_prefill = service.tokenizer.flag("nemochonk") && !self.request.enable_thinking;
-            service.tokenizer.remember_output(&self.ids, &message, thinking_off_prefill)?;
+            service.tokenizer.remember_output(&self.ids, &message, self.thinking_off_prefill)?;
         }
         let n = self.ids.len() as i64;
         let mut usage = dict! {"prompt_tokens" => self.prompt_count, "completion_tokens" => n, "total_tokens" => self.prompt_count + n};
@@ -1415,6 +1431,21 @@ mod tests {
         let (r2, c2) = split.flush();
         assert_eq!(format!("{r1}{r2}"), "brief thought");
         assert_eq!(format!("{c1}{c2}"), "Final answer.");
+    }
+
+    #[test]
+    fn thinking_off_prefill_reads_the_prompt_ids() {
+        let (think, end_think) =
+            (i64::from(crucible_chat::nemochonk::THINK), i64::from(crucible_chat::nemochonk::END_THINK));
+        // The generation prompt of a thinking-off turn ends with the prefilled pair after [/INST] or [/TOOL_RESULTS].
+        assert!(prefilled_empty_think(true, false, &[4, think, end_think]));
+        assert!(prefilled_empty_think(true, false, &[8, think, end_think]));
+        // A prompt ending with another message (system, developer, assistant) never prefilled the pair.
+        assert!(!prefilled_empty_think(true, false, &[4, 100, 17, 18]));
+        assert!(!prefilled_empty_think(true, false, &[think, end_think, 100]));
+        // Thinking enabled, or a non-NemoChonk tokenizer, never prefills the pair.
+        assert!(!prefilled_empty_think(true, true, &[4, think, end_think]));
+        assert!(!prefilled_empty_think(false, false, &[4, think, end_think]));
     }
 
     #[test]
