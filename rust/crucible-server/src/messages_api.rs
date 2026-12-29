@@ -230,6 +230,31 @@ impl MessagesSink {
         }
     }
 
+    // Chat stores reasoning and text separately. The sites are byte offsets in the original, unredacted strings.
+    fn leading_blocks(&self, message: &Value, out: &OutView) -> (Vec<Value>, usize) {
+        let mut blocks = vec![];
+        let Some(thought) = message.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return (blocks, 0);
+        };
+        let thinking = |part: &str| {
+            let shown = if self.omit_thinking { "" } else { part };
+            Value::Dict(dict! {"type" => "thinking", "thinking" => shown, "signature" => ""})
+        };
+        let text = message.get("content").and_then(Value::as_str).unwrap_or("");
+        let (mut text_at, mut thought_at) = (0, 0);
+        for &(next_text, next_thought) in &out.reasoning_sites {
+            if thought_at < next_thought {
+                blocks.push(thinking(&thought[thought_at..next_thought]));
+            }
+            blocks.push(Value::Dict(dict! {"type" => "text", "text" => &text[text_at..next_text]}));
+            (text_at, thought_at) = (next_text, next_thought);
+        }
+        if thought_at < thought.len() {
+            blocks.push(thinking(&thought[thought_at..]));
+        }
+        (blocks, text_at)
+    }
+
     fn start(&mut self, wire: &mut Wire, out: &OutView) -> Res<()> {
         if self.started {
             return Ok(());
@@ -384,12 +409,8 @@ impl Sink for MessagesSink {
         let null = Value::Null;
         let choice = body.get("choices").and_then(Value::as_list).and_then(|l| l.first()).unwrap_or(&null);
         let message = choice.get("message").unwrap_or(&null);
-        let mut content = vec![];
-        if let Some(reasoning) = message.get("reasoning_content").filter(|v| v.truthy()) {
-            let text = if self.omit_thinking { Value::str("") } else { reasoning.clone() };
-            content.push(Value::Dict(dict! {"type" => "thinking", "thinking" => text, "signature" => ""}));
-        }
-        for part in out.parts(message) {
+        let (mut content, from) = self.leading_blocks(message, out);
+        for part in out.parts_from(message, from) {
             content.push(Value::Dict(match part {
                 Part::Text(text) => dict! {"type" => "text", "text" => text},
                 Part::Call(call) => {

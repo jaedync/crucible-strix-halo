@@ -168,6 +168,7 @@ impl Handler<'_> {
         output.adapted = adapted;
         let base = output.base.clone();
         self.output = Some(output);
+        self.tracked.check()?;
         if requested(request).is_none() {
             self.with_output(|o, w, _| o.headers(w))?;
         }
@@ -198,17 +199,15 @@ impl Handler<'_> {
         drop(messages);
         let result = std::thread::scope(|scope| {
             let spawned = choices.into_iter().try_for_each(|choice| {
+                self.tracked.check()?;
                 let name = format!("choice-{}", choice.index);
-                std::thread::Builder::new().name(name).spawn_scoped(scope, move || choice.serve()).map(drop)
+                let spawn = std::thread::Builder::new().name(name).spawn_scoped(scope, move || choice.serve());
+                spawn.map_err(|_| {
+                    ApiError::status("The server cannot start a thread for each choice. Try again later.", 503)
+                })?;
+                Ok(())
             });
-            let result = match spawned {
-                Ok(()) => self.relay(frames, count),
-                Err(_) => {
-                    drop(frames);
-                    Err(ApiError::status("The server cannot start a thread for each choice. Try again later.", 503)
-                        .into())
-                }
-            };
+            let result = spawned.and_then(|()| self.relay(frames, count));
             if result.is_err() {
                 // The scope waits for the threads. The receiver is closed, and idle() of each choice reads the group.
                 group.cancel();
@@ -227,6 +226,7 @@ impl Handler<'_> {
         while ends.iter().any(Option::is_none) {
             match messages.recv_timeout(poll) {
                 Ok(Message::Frame(bytes)) => {
+                    self.tracked.check()?;
                     self.with_output(|o, w, _| o.headers(w))?;
                     self.wire.write_sse(&bytes)?;
                 }

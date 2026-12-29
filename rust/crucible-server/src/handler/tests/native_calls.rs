@@ -399,6 +399,80 @@ proptest! {
     }
 }
 
+fn message_blocks(pieces: &[&str], display: &str, stream: bool) -> Vec<(String, String)> {
+    let body = json(&format!(
+        r#"{{"messages":[{{"role":"user","content":"Go"}}],"max_tokens":64,"stream":{stream},"thinking":{{"type":"adaptive","display":"{display}"}}}}"#
+    ));
+    let trace = serve(MESSAGES_PATH, &body, false, |_| Nano {
+        pieces: pieces.iter().map(|s| s.to_string()).collect(),
+        reason: "stop",
+    });
+    assert_eq!(trace.status, [200], "{:?}", trace.writes);
+    if !stream {
+        let reply = json(&trace.writes.concat());
+        return reply
+            .get("content")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|block| {
+                let kind = string(block, "type");
+                if kind == "thinking" {
+                    assert_eq!(block.get("signature").and_then(Value::as_str), Some(""));
+                }
+                (kind.into(), string(block, kind).into())
+            })
+            .collect();
+    }
+    let mut blocks: Vec<(String, String)> = vec![];
+    for event in trace.events() {
+        match string(&event, "type") {
+            "content_block_start" => {
+                blocks.push((string(event.get("content_block").unwrap(), "type").into(), String::new()))
+            }
+            "content_block_delta" => {
+                let (kind, value) = blocks.last_mut().unwrap();
+                value.push_str(string(event.get("delta").unwrap(), kind));
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+#[test]
+fn messages_interleave_thinking_and_text_like_the_stream() {
+    let pieces = [
+        "[THINK]", "水", "[/THINK]", "a", "β", "[THINK]", "two", "[/THINK]", "🚀", "[THINK]", "三", "[/THINK]", "end",
+        "",
+    ];
+    for display in ["summarized", "omitted"] {
+        for start in [0, 3] {
+            let stream = message_blocks(&pieces[start..], display, true);
+            assert_eq!(stream.len(), if start == 0 { 6 } else { 5 });
+            assert_eq!(message_blocks(&pieces[start..], display, false), stream);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn messages_interleave_arbitrary_channel_runs(thoughts in prop::collection::vec(any::<bool>(), 1..12)) {
+        let mut pieces = vec![];
+        for thought in thoughts {
+            if thought {
+                pieces.extend(["[THINK]", "水", "[/THINK]"]);
+            } else {
+                pieces.push("β");
+            }
+        }
+        pieces.push("");
+        prop_assert_eq!(message_blocks(&pieces, "summarized", false), message_blocks(&pieces, "summarized", true));
+    }
+}
+
 #[test]
 fn responses_and_messages_deliver_the_fallback_as_text() {
     let bad = ["Look: ", "[TOOL_CALLS]", "run", "[ARGS]", r#"{"x":"#, ""];

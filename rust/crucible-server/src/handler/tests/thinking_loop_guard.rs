@@ -35,6 +35,41 @@ fn detail(usage: &Value, key: &str) -> Option<Value> {
     usage.get("completion_tokens_details")?.get(key).cloned()
 }
 
+fn check_stop_in_close(limit: i64, close: &[&str], forced: i64) {
+    let turns = [turn(&["Plan"], "length"), turn(&["extra"], "stop")];
+    for stream in [false, true] {
+        let opts = if stream { r#", "stream_options":{"include_usage":true}"# } else { "" };
+        let body = json(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Go"}}],"enable_thinking":true,"max_tokens":{limit},"max_thinking_tokens":1,"stop":["\n"],"stream":{stream}{opts}}}"#
+        ));
+        let seen = Submissions::default();
+        let trace = serve(CHAT, &body, false, |_| Jobs::new("qwen4", &turns, close, false, seen.clone()));
+        assert_eq!(trace.status, [200], "{:?}", trace.writes);
+        let (content, _, reason, usage) = reply_parts(stream, &trace);
+        assert_eq!((content.as_str(), reason.as_str()), ("X", "stop"));
+        assert_eq!(seen.lock().unwrap().len(), 1, "a stop must prevent continuation");
+        let line = trace.logs.iter().find_map(|s| s.strip_prefix("crucible_turn ")).unwrap();
+        let logged = json(line);
+        assert_eq!(logged.get("finish").and_then(Value::as_str), Some(reason.as_str()));
+        assert_eq!(crate::pyval::as_int(logged.get("forced_tokens")), Some(forced));
+        for counts in [&usage, &logged] {
+            assert_eq!(crate::pyval::as_int(counts.get("completion_tokens")), Some(1 + forced));
+        }
+    }
+}
+
+#[test]
+fn stop_in_close_with_answer_room() {
+    // The splitter discards leading newlines. Keep one visible byte before the stop.
+    check_stop_in_close(10, &["</think>", "X", "\n"], 3);
+    check_stop_in_close(10, &["</think>", "X", "\n", "\n"], 3);
+}
+
+#[test]
+fn stop_in_close_on_the_last_token() {
+    check_stop_in_close(2, &["</think>X\n"], 1);
+}
+
 #[test]
 fn stage2_closes_runaway_qwen_thinking_loop_and_delivers_answer() {
     let mut first_pieces = loop_pieces(8, 600, "loop");

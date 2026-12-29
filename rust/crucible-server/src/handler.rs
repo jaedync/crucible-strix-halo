@@ -14,6 +14,7 @@ use crate::traits::JobRef;
 use crate::wire::{Adapter, Wire};
 use crucible_chat::thinking::ThinkCap;
 use crucible_chat::{Dict, Value};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 mod choices;
@@ -669,7 +670,7 @@ impl<'s> Handler<'s> {
         let body = self.read_body()?;
         let chat = crate::anthropic::chat_body(&body)?;
         let request = self.chat_request(chat, Some(crate::anthropic::FORMAT_FIELD), crate::anthropic::RENDER_STRICT)?;
-        let (ids, _) = self.service.prompt_ids(&request)?;
+        let (_, ids, _) = self.service.plan(&request)?;
         self.tracked.release_permit();
         self.wire.send_json(200, &Value::Dict(dict! {"input_tokens" => ids.len()}), &[])
     }
@@ -1015,6 +1016,8 @@ impl<'s> Handler<'s> {
         let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
         output.adapted = adapted;
         self.output = Some(output);
+        // Entry::add cancels a late job. Check again after output setup, before the stream can start.
+        self.tracked.check()?;
         if requested(&request).is_none() {
             let mut output = self.output.take().unwrap();
             let r = output.headers(&mut self.wire);
@@ -1127,8 +1130,10 @@ impl<'s> Handler<'s> {
                     closed_now = true;
                     let c = ThinkCap { tokens: n, by: c.by };
                     match self.close_thinking(request, prompt_ids, &c, options)? {
-                        None => return self.end_early("length", cap.as_ref(), loop_guard_armed, prompt_ids),
-                        Some(prompt) => {
+                        ControlFlow::Break(reason) => {
+                            return self.end_early(reason, cap.as_ref(), loop_guard_armed, prompt_ids)
+                        }
+                        ControlFlow::Continue(prompt) => {
                             prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
                             first_id = self.out().ids.len();
@@ -1155,8 +1160,10 @@ impl<'s> Handler<'s> {
                     let mut close_opts = options.clone();
                     close_opts.insert("log_turn".into(), Value::Bool(false));
                     match self.close_thinking(request, prompt_ids, &loop_cap, &close_opts)? {
-                        None => return self.end_early("length", cap.as_ref(), loop_guard_armed, prompt_ids),
-                        Some(prompt) => {
+                        ControlFlow::Break(reason) => {
+                            return self.end_early(reason, cap.as_ref(), loop_guard_armed, prompt_ids)
+                        }
+                        ControlFlow::Continue(prompt) => {
                             prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
                             first_id = self.out().ids.len();
@@ -1388,13 +1395,13 @@ impl<'s> Handler<'s> {
         prompt_ids: &[i64],
         cap: &ThinkCap,
         options: &Dict,
-    ) -> Res<Option<Vec<i64>>> {
+    ) -> Res<ControlFlow<&'static str, Vec<i64>>> {
         let service = self.service;
         let first = self.wire.jobs.last().unwrap().clone();
         if self.closed_thoughts == MAX_CLOSED_THOUGHTS {
             // Another close would start another job for a model that only thinks. End as at max_tokens.
             first.cancel();
-            return Ok(None);
+            return Ok(ControlFlow::Break("length"));
         }
         self.closed_thoughts += 1;
         let close = service.tokenizer.think_close_ids()?;
@@ -1405,13 +1412,15 @@ impl<'s> Handler<'s> {
             _ => None,
         };
         let close = shortest_close(close, keep, end_id);
-        let written: Vec<i64> = close.iter().take(keep).copied().collect();
-        for token in &written {
-            let t = *token;
-            self.with_output(|o, w, s| o.token(w, s, t, Value::Null))?;
+        for &token in close.iter().take(keep) {
+            self.with_output(|o, w, s| o.token(w, s, token, Value::Null))?;
+            self.forced_tokens += 1;
+            // Text after the end marker can match a client stop before the last forced token.
+            if self.out().stopped() {
+                break;
+            }
         }
-        self.forced_tokens += written.len();
-        if written.len() == close.len() {
+        if close.len() <= keep {
             self.output.as_mut().unwrap().closed = Some(cap.clone());
         }
         let n = self.out().ids.len() as i64;
@@ -1419,9 +1428,9 @@ impl<'s> Handler<'s> {
         if first.turn().as_dict().is_some() {
             first.set_turn("closed_count", Value::Int(n));
         }
-        if room < 1 {
+        if self.out().stopped() || room < 1 {
             first.cancel();
-            return Ok(None);
+            return Ok(ControlFlow::Break(if self.out().stopped() { "stop" } else { "length" }));
         }
         let mut continuation = concat(prompt_ids, &self.out().ids);
         // A pro worker keeps the private cue in the held prefix but not in the visible thought.
@@ -1446,7 +1455,7 @@ impl<'s> Handler<'s> {
             service.backend.submit(&continuation, &follow, &opts)?
         };
         self.push_job(next);
-        Ok(Some(continuation))
+        Ok(ControlFlow::Continue(continuation))
     }
 }
 
