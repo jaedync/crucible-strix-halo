@@ -83,6 +83,24 @@ class DoctorNvmeTest(unittest.TestCase):
         self.assertIn("0 B", checks["memory"].detail)
         self.assertIn("headroom", checks["memory"].detail)
 
+    def test_hy4flash_screen_memory_boundary(self):
+        host = wire(self.t)
+        s = settings_mod.build(self.repo, host)
+        pack = self.t / "hy41"
+        pack.mkdir()
+        s.model_path = str(pack)
+        (pack / "config.json").write_bytes((Path(__file__).parent / "hy4flash/config.json").read_bytes())
+        # PlanArena, 4.07 bpw, 32 screen rows. MemTotal can only represent whole KiB.
+        for embedded, needed in [(False, 108_721_418_120), (True, 107_523_347_334)]:
+            if embedded:
+                (pack / "mtp.safetensors").touch()
+            for total, status in [(needed // 1024, "warn"), ((needed + 1023) // 1024, "pass")]:
+                with self.subTest(embedded=embedded, total=total):
+                    (host.proc / "meminfo").write_text(f"MemTotal: {total} kB\n")
+                    checks = {r.id: r for r in doctor.run_checks(host, s)}
+                    self.assertEqual(checks["memory"].status, status)
+                    self.assertIn(f"{needed / (1 << 30):.3f} GiB UMA", checks["memory"].detail)
+
     def test_hy4flash_cli_direct_pack_and_external_engram(self):
         host = wire(self.t)
         pack = self.t / "pack"

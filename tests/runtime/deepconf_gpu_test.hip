@@ -53,6 +53,7 @@ void Compare(DeepConfRow row, std::span<const float> xs, int chosen) {
 void CheckQ2() {
   constexpr int h = kHeadScreenDimQwen4, n = 16384, k = 6, groups = n / 128, top_b = 32;
   constexpr int rows = kHeadScreenMaxRows;
+  static_assert(rows == 32);
   std::mt19937 rng(77);
   std::vector<uint32_t> packed(size_t(h) * n * k / 32);
   for (auto& word : packed) word = rng();
@@ -78,12 +79,22 @@ void CheckQ2() {
   std::vector<float> src(rows * h);
   for (int i = h; i < int(src.size()); ++i) src[i] = float(int(rng() % 1024) - 512) / 2048;
   x.Put(src);
-  for (int r : {1, 2, 3, 8, 16}) {
+  std::vector<DeepConfRow> ref_scores(rows);
+  for (int off : {0, 16}) {
+    weights.Score(x.p + off * h, xh.p, 16, top_b, ids.p, ws, nullptr, scores.Begin(16), logits.p);
+    Hip(hipDeviceSynchronize());
+    std::copy_n(scores.Rows().begin(), 16, ref_scores.begin() + off);
+  }
+  for (int r : {1, 2, 3, 4, 8, 16, 17, 24, 31, 32}) {
     weights.Score(x.p, xh.p, r, top_b, ids.p, ws);
     const auto expected = ids.Get(r);
     weights.Score(x.p, xh.p, r, top_b, ids.p, ws, nullptr, scores.Begin(r), logits.p);
     Hip(hipGetLastError());
     const auto tagged = ids.Get(r);
+    if (r > 16) {
+      Check(std::memcmp(scores.Rows().data(), ref_scores.data(), r * sizeof(DeepConfRow)) == 0,
+            "wide Q2 confidence differs from 16-row tiles");
+    }
     Check(dc::Fallback(tagged[0]), "missing flat Q2 retry");
     for (int i = 0; i < r; ++i) Check((tagged[i] & ~dc::kRetry) == expected[i], "screen draw changed");
     const auto norm = logits.Get(r);

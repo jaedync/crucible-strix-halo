@@ -305,7 +305,6 @@
 #else
       if (!gdn_sc_override && grid.y >= 4u) gdn_sc = 6;
 #endif
-#ifdef QWEN4_MODEL_TARGET
       if (!NumericsExact() && !loop_ab_delta_active_) {
         int max_r = 0, max_kr = 0;
         for (const auto& span : verify_spans_) {
@@ -322,7 +321,6 @@
           return;
         }
       }
-#endif
       if (wide_pend) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,gdn_sc,0,gdn_state_bf16_);
       else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,gdn_sc,0,gdn_state_bf16_);
       else if (gdn_state_bf16_) {

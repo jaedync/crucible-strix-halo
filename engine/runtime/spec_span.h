@@ -10,7 +10,7 @@
 // Why 16: the PLE ring reads 9 old rows, so rows from 8 on of a span go to ple_side_ and enter the ring only
 // when the host keeps them (Engine::Truncate / SettlePleSide). The GDN qkv ring and the QSA raw-key ring have
 // 16 slots and the next forward reads 3 old rows, so rows from 13 on go to gdn_side_ / qsa_raw_side_ and enter
-// their rings on settlement as well. Past 16 hits GdnVerifySplitKernel's 32 KiB LDS and kHeadScreenMaxRows=16.
+// their rings on settlement as well. The 32 KiB LDS budget of GdnVerifySplitKernel limits each span to 16 rows.
 #pragma once
 #include <cstdio>
 #include <cstdlib>

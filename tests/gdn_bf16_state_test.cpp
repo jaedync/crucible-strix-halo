@@ -1,7 +1,7 @@
 // CPU unit and numerical precision tests for BF16 GDN recurrent state (engine/layers/gdn_state_bf16.h).
 // Tests:
 //   1. Exact BF16 round-to-nearest-even (RNE) edge cases: +/-0, ties to even/odd, overflow, +/-Inf, NaN.
-//   2. Per-layer and 36-layer R+W DRAM byte savings (-113.25 MB/stream).
+//   2. Per-layer and per-stream DRAM byte savings for both head counts.
 //   3. 64-step GDN recurrent decode precision: 100% FP32 arithmetic with BF16 state load/store vs FP32 reference,
 //      confirming small, non-divergent max abs and relative L2 error on outputs and state.
 //   4. Switch semantics for CRUCIBLE_GDN_STATE_BF16 (including CRUCIBLE_EXACT=1 override and invalid input).
@@ -88,17 +88,16 @@ void TestBf16RneRounding() {
 }
 
 void TestByteSavings() {
-  // 36 GDN layers: FP32 state is 36 * 48 * 128 * 128 * 4 = 113,246,208 B (226.49 MB R+W).
-  // BF16 state is half: 56,623,104 B (113.25 MB R+W), saving 113,246,208 B R+W per stream.
+  constexpr size_t layers = kLayers - kLayers / kQsaPeriod;
   constexpr size_t fp32_matrix_bytes = size_t(kGdnStateFloats) * sizeof(float);
   constexpr size_t bf16_matrix_bytes = size_t(kGdnStateFloats) * sizeof(uint16_t);
-  static_assert(fp32_matrix_bytes == 3145728);
-  static_assert(bf16_matrix_bytes == 1572864);
+  static_assert(fp32_matrix_bytes == (kGdnHeads == 32 ? 2097152 : 3145728));
+  static_assert(bf16_matrix_bytes == (kGdnHeads == 32 ? 1048576 : 1572864));
   static_assert(bf16_matrix_bytes % 256 == 0);
   static_assert(kGdnStateBf16Bytes == bf16_matrix_bytes + size_t(kGdnScaleFloats) * sizeof(float));
   static_assert(kGdnStateBf16TagOffset == kGdnStateFloats + kGdnScaleFloats - 1);
-  constexpr size_t saved_rw_per_stream = 36ull * 2ull * (fp32_matrix_bytes - bf16_matrix_bytes);
-  static_assert(saved_rw_per_stream == 113246208ull);  // 113.25 MB R+W per stream
+  constexpr size_t saved_rw_per_stream = layers * 2 * (fp32_matrix_bytes - bf16_matrix_bytes);
+  static_assert(saved_rw_per_stream == (kGdnHeads == 32 ? 62914560ull : 113246208ull));
 }
 
 // Single-head GDN recurrent step matching engine/layers/ops.h GdnKernel arithmetic:
@@ -222,7 +221,7 @@ void Test64StepRecurrencePrecision() {
   assert(second_half_rel < 2e-2);
 }
 
-void TestInPlace48HeadRoundTripInvariant() {
+void TestInPlaceRoundTripInvariant() {
   // Verify PackBf16x2Rne / UnpackBf16x2 bit-exactness.
   {
     const float a = -0.1234567f, b = 3.1415926f;
@@ -233,9 +232,9 @@ void TestInPlace48HeadRoundTripInvariant() {
     assert(std::bit_cast<uint32_t>(ub) == std::bit_cast<uint32_t>(Bf16ToFloat(FloatToBf16Rne(b))));
   }
 
-  // Regression check for WAR aliasing and 8-row packed layout across all 48 heads (including head 2, index 33024):
+  // Regression check for WAR aliasing and 8-row packed layout across all heads (including head 2, index 33024):
   // when all waves synchronize per head, ascending FP32 -> packed BF16 and descending packed BF16 -> FP32
-  // produce a bit-exact roundtrip across all 48 * 128 * 128 elements with zero scratch.
+  // produce a bit-exact roundtrip across all state elements with zero scratch.
   Rng rng;
   std::vector<float> orig(kGdnStateFloats);
   for (int i = 0; i < kGdnStateFloats; ++i) orig[i] = rng.Uniform(-0.25f, 0.25f);
@@ -281,16 +280,24 @@ void TestInPlace48HeadRoundTripInvariant() {
 }
 
 void TestSwitchSemantics() {
+  for (const char* value : std::array<const char*, 3>{nullptr, "", "auto"}) {
+    if (value) setenv("CRUCIBLE_GDN_STATE_BF16", value, 1);
+    else unsetenv("CRUCIBLE_GDN_STATE_BF16");
+    for (const char* exact : {"0", "1"}) {
+      setenv("CRUCIBLE_EXACT", exact, 1);
+      ValidateNumericsSwitches();
+      assert(GdnStateBf16On() == (*exact == '0'));
+      assert(!GdnStateBf16On(/*use_pgdn=*/true));
+    }
+  }
   unsetenv("CRUCIBLE_EXACT");
-  unsetenv("CRUCIBLE_GDN_STATE_BF16");
-  assert(GdnStateBf16On());
-  assert(!GdnStateBf16On(/*use_pgdn=*/true));
 
   setenv("CRUCIBLE_GDN_STATE_BF16", "0", 1);
   assert(!GdnStateBf16On());
 
   setenv("CRUCIBLE_GDN_STATE_BF16", "1", 1);
   assert(GdnStateBf16On());
+  assert(GdnStateBf16On(/*use_pgdn=*/true));  // Engine rejects this explicit conflict.
 
   // CRUCIBLE_EXACT=1 forces option A (default FP32 state) even when CRUCIBLE_GDN_STATE_BF16=1.
   setenv("CRUCIBLE_EXACT", "1", 1);
@@ -298,13 +305,16 @@ void TestSwitchSemantics() {
 
   unsetenv("CRUCIBLE_EXACT");
   setenv("CRUCIBLE_GDN_STATE_BF16", "2", 1);
-  bool threw = false;
-  try {
-    (void)GdnStateBf16On();
-  } catch (const std::invalid_argument&) {
-    threw = true;
+  for (bool startup : {false, true}) {
+    bool threw = false;
+    try {
+      if (startup) ValidateNumericsSwitches();
+      else (void)GdnStateBf16On();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    assert(threw);
   }
-  assert(threw);
 
   unsetenv("CRUCIBLE_GDN_STATE_BF16");
   unsetenv("CRUCIBLE_EXACT");
@@ -440,7 +450,7 @@ void TestGdnStateTransitionPredicates() {
 int main() {
   TestBf16RneRounding();
   TestByteSavings();
-  TestInPlace48HeadRoundTripInvariant();
+  TestInPlaceRoundTripInvariant();
   Test64StepRecurrencePrecision();
   TestSwitchSemantics();
   TestSerialChunkVerifyReplayBitwiseInvariance();

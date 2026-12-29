@@ -5,6 +5,7 @@
 //   3. Scratch buffer capacity bounds hold for all R = 1..16 (kPackedRows) and reject R = 0 or R > 16.
 //   4. Decode/verify passes at R = 9..16 stay on decode kernels (HcW2, DenseRows, PleMixSpan) instead of bulk prefill.
 //   5. Multi-stream packed spans (2..8 streams, total <= 16) still route safely to ForwardVerifySpans.
+#include "../engine/layers/gdn_verify_switch.h"
 #include "../engine/runtime/verify_dispatch.h"
 
 #include <cassert>
@@ -201,6 +202,23 @@ void TestWarmPlanDeviceBytesFitAdmissionReserve() {
   assert(EstimateWarmPlanDeviceBytes(kPackedRows + 1, false) == 0);
 }
 
+void TestPackedVerifyThresholds() {
+#ifdef QWEN4_MODEL_TARGET
+  constexpr unsigned max_spans = 8;
+  static_assert(VerifyWmmaMinRows(16) == 16);
+#else
+  constexpr unsigned max_spans = 0;
+  static_assert(!PreferSplitGdnVerify(1, 2, 2));
+  static_assert(VerifyWmmaMinRows(16) == 8);
+#endif
+  for (unsigned spans = 0; spans <= kMaxStreams; ++spans) {
+    for (int r = 1; r <= kSpecSpanMax; ++r) {
+      assert(PreferSplitGdnVerify(spans, r, 31) == (spans > 0 && spans <= max_spans && r >= 2));
+      assert(!PreferSplitGdnVerify(spans, r, 32));
+    }
+  }
+}
+
 void TestStage1AndStage3aDispatchPolicies() {
   // Stage 3A: VerifyWmmaOutSplitKernel supports K in {5, 6, 7, 8} (unblocking K=8 G.a_out on ProCreations 4.5/5.05
   // and turboderp >= 4 bpw), while rejecting narrower or non-integer widths.
@@ -233,6 +251,7 @@ int main() {
   TestPrefillVsDecodeKernelSelection();
   TestOverlappingMtpWindowRejectsAboveMaxRows();
   TestWarmPlanDeviceBytesFitAdmissionReserve();
+  TestPackedVerifyThresholds();
   TestStage1AndStage3aDispatchPolicies();
   std::cout << "verify16_dispatch_test: ok\n";
   return 0;

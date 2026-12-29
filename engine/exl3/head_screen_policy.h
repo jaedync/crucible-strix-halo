@@ -17,7 +17,7 @@ inline constexpr int kHeadScreenGroupSize = 64;
 inline constexpr int kHeadScreenDimQwen4 = 32 * kHeadScreenGroupSize;
 inline constexpr int kHeadScreenDimFlashNext = 40 * kHeadScreenGroupSize;
 inline constexpr int kHeadScreenDimHy4Flash = 48 * kHeadScreenGroupSize;
-inline constexpr int kHeadScreenMaxRows = 16;
+inline constexpr int kHeadScreenMaxRows = 32;
 inline constexpr int kHeadScreenMaxBlocks = 2048;  // 2048 * 128 = 262,144 >= 248,320
 inline constexpr int kHeadScreenTopBGreedy = 32;   // 4,096 exact tokens (0/560 misses, 5.3x block-rank margin)
 inline constexpr int kHeadScreenTopBSampled = 64;  // 8,192 exact tokens (99.92% top-20 recall, 0.00e+00 vendor KLD)

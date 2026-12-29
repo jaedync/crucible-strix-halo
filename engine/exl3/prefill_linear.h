@@ -677,6 +677,9 @@ __global__ void __launch_bounds__(256) VerifyWmmaK6FrontKernel(
   }
 }
 
+#endif
+
+#if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_LINEAR_TU)
 // Split-K front-order K5..K8 WMMA output projection for row-major j.xh (G.a_out at R = 17..32):
 // launches dim3(O / 128, S) blocks of 8 waves (NB=1), streams weights with CACHE=4 and 4-tile
 // prefetch, writes j.partial, and fuses the deterministic Wht128 + residual epilogue on the last split.
@@ -876,10 +879,8 @@ void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* j
                                  const Exl3GemmItem* items, int count, bool k6, bool front);
 void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count);
-#ifdef QWEN4_MODEL_TARGET
 void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
                                      hipStream_t stream = nullptr);
-#endif
 template <class Epi>
 inline void LaunchPrefillGemmOutWithEpi(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
                                         const Exl3GemmItem* items, int count, bool k6, bool front, const Epi& epi) {
@@ -905,12 +906,10 @@ void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* l
                                      const Exl3GemmItem* items, int count) {
   LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count);
 }
-#ifdef QWEN4_MODEL_TARGET
 void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
                                      hipStream_t stream) {
   LaunchVerifyWmmaOutSplit(K, jobs, actual_R, col_blocks, splits, stream);
 }
-#endif
 #endif
 
 // Per-group GEMM shapes. By default they follow the chunk rows, as measured by

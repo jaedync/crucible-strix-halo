@@ -56,6 +56,15 @@ inline void CheckQsaKvQuantText(const char* value) {
   throw std::invalid_argument("CRUCIBLE_QSA_KV_QUANT must be fp16, q8, or q8-q4_1");
 }
 
+// Keep startup validation and runtime selection on the same set of values.
+inline bool ResolveGdnStateBf16(const char* value, bool automatic) {
+  const std::string_view v = value ? value : "";
+  if (v.empty() || v == "auto") return automatic;
+  if (v == "0") return false;
+  if (v == "1") return true;
+  throw std::invalid_argument("CRUCIBLE_GDN_STATE_BF16 must be 0, 1, or auto");
+}
+
 // Checks the text of every opt-in switch (registry kind kNumerics, default "off") once at startup. Two of them are
 // read inside function-local statics at the first long prompt, so without this a bad value would fail a request in
 // progress (and again at each later long prompt). It also checks the text in option A, where NumericsOn never
@@ -65,8 +74,8 @@ inline void ValidateNumericsSwitches() {
     if (info.kind != SwitchKind::kNumerics) continue;
     const char* v = SwitchText(info);
     if (std::string_view(info.name) == "CRUCIBLE_GDN_STATE_BF16") {
-      if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
-      throw std::invalid_argument("CRUCIBLE_GDN_STATE_BF16 needs 0 or 1");
+      (void)ResolveGdnStateBf16(v, false);
+      continue;
     }
     if (std::string_view(info.name) == "CRUCIBLE_NEMO_REUSE_REPLY") {
       if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
@@ -122,16 +131,10 @@ inline const char* QsaKvQuantText() {
   return NumericsEnv("CRUCIBLE_QSA_KV_QUANT");
 }
 
-// Runtime CRUCIBLE_GDN_STATE_BF16 resolution: unset enables BF16 on both Qwen4 and Flash-Next
-// (when not using persistent GDN); "1" forces BF16; "0" forces FP32; CRUCIBLE_EXACT=1 forces FP32 unconditionally.
-inline bool GdnStateBf16FromEnv([[maybe_unused]] bool use_pgdn = false) {
+// Both families use BF16 for unset or auto unless exact mode or persistent GDN requires FP32.
+inline bool GdnStateBf16FromEnv(bool use_pgdn = false) {
   const char* v = NumericsEnv("CRUCIBLE_GDN_STATE_BF16");
-  if (!v || !*v) {
-    return !NumericsExact() && !use_pgdn;
-  }
-  if (std::string(v) == "0") return false;
-  if (std::string(v) == "1") return true;
-  throw std::invalid_argument("CRUCIBLE_GDN_STATE_BF16 needs 0 or 1");
+  return ResolveGdnStateBf16(v, !use_pgdn && !NumericsExact());
 }
 
 // Runtime CRUCIBLE_HEAD_SCREEN resolution: auto/unset/1 enables 2-bit EXL3 lm_head screening in numerics B,

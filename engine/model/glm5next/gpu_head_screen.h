@@ -266,7 +266,7 @@ inline bool LaunchGlm5NextHeadQ2(const Glm5NextDeviceWeights& dw, const float* i
   const bool draft = blocks == kGlm5DraftQ2TopBlocks;
   if (!draft && !dw.FrontQ2()) return false;
   if (!draft && blocks != kHeadScreenTopBGreedy && blocks != kHeadScreenTopBSampled) return false;
-  if (rows < 1 || rows > (draft ? 4 : kHeadScreenMaxRows) || rows > sc.exl3_r || vocab / 128 < blocks ||
+  if (rows < 1 || rows > (draft ? 4 : kGlm5HeadScreenMaxRows) || rows > sc.exl3_r || vocab / 128 < blocks ||
       dw.draft_head_q2_vocab != vocab || !dw.draft_head_q2_words || !dw.draft_head_q2_scales ||
       !sc.xh || !sc.partial || !sc.done || NumericsExact()) return false;
   const auto& lm = dw.lm_head;

@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "../gfx1151/limits.h"
+#include "../model/flashnext/geometry.h"
 
 namespace crucible {
 inline constexpr int kGdnVerifyOff = 0;
@@ -27,10 +28,11 @@ inline constexpr bool GdnVerifySplitBoundsValid(unsigned spans, int max_span_r, 
          max_span_kr >= max_span_r && max_span_kr <= 31 && (spans == 1 || has_xh_base);
 }
 
-// Each Qwen4 span already provides 32 independent heads. At 9..16 spans the extra
-// column blocks and final reduction cost more than the parallelism saves.
+// Each Flash-Next span already supplies 48 heads (48 > 40 CUs, and 4x split = 192 blocks
+// exceeds the 160-block LDS wave cap on gfx1151). Keep unsplit BF16 GdnVerifyKernel on
+// 48-head Flash-Next; keep split verify up to eight spans on 32-head Qwen4.
 inline constexpr bool PreferSplitGdnVerify(unsigned spans, int max_span_r, int max_span_kr) {
-  constexpr unsigned kMaxSplitSpans = 8;
+  constexpr unsigned kMaxSplitSpans = kGdnHeads <= 32 ? 8u : 0u;
   return spans <= kMaxSplitSpans && max_span_r >= 2 &&
          GdnVerifySplitBoundsValid(spans, max_span_r, max_span_kr, true);
 }

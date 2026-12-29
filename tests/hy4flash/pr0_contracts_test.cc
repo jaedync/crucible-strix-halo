@@ -29,7 +29,8 @@ static_assert(!crucible::HeadScreenSupportsLinear(3072, 120832, 6, 2));
 static_assert(!crucible::HeadScreenSupportsLinear(3072, 120832, 5, 1));
 static_assert(!crucible::HeadScreenSupportsLinear(3072, 120704, 6, 1));
 static_assert(crucible::HeadScreenWeightBytes(3072, 120832) == 104398848);
-static_assert(crucible::HeadScreenScratchBytes(3072, 120832) == 2886656);
+static_assert(crucible::kHeadScreenMaxRows == 32);
+static_assert(crucible::HeadScreenScratchBytes(3072, 120832) == 5773312);
 
 static void Reject(auto fn) {
   try {
@@ -252,7 +253,7 @@ static void CheckArena() {
   assert(plan.fits() && plan.slab_bytes == 16106127360 && plan.segments == 64);
   assert(plan.slab_bytes + hy::kSwaRingBytes == 16123822080);
   assert(plan.slot_bytes == 17860352 && plan.rollback_bytes == 442368);
-  assert(plan.screen_bytes == 107285504 && plan.engram_gpu_bytes == 0);
+  assert(plan.screen_bytes == 110172160 && plan.engram_gpu_bytes == 0);
   assert(plan.staging_bytes == (96u << 20) && plan.cache_bytes == (256u << 20));
   assert(plan.uma_bytes == plan.resident_bytes + plan.screen_bytes + plan.workspace.total_bytes +
          plan.cache_bytes + plan.staging_bytes + (6ull << 30));

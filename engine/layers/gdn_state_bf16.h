@@ -1,4 +1,4 @@
-// Opt-in BF16 GDN recurrent state storage (CRUCIBLE_GDN_STATE_BF16=1, A2-F6).
+// BF16 GDN recurrent state storage (CRUCIBLE_GDN_STATE_BF16).
 // Arithmetic inside GdnKernel and GdnVerifyKernel stays 100% FP32 in registers;
 // conversion happens only at DRAM state load (bf16 -> f32) and committed state
 // store (f32 -> bf16, round-to-nearest-even). Cuts per-stream GDN R+W traffic
@@ -99,8 +99,7 @@ GDN_BF16_HD void UnpackBf16x2(uint32_t w, float& lo, float& hi) {
 #endif
 }
 
-// Reads CRUCIBLE_GDN_STATE_BF16 through GdnStateBf16FromEnv (default on for Qwen4 in numerics B,
-// off on Flash-Next and under CRUCIBLE_EXACT=1).
+// Unset and auto select BF16 on Qwen4 and Flash-Next in numerics B, except with persistent GDN.
 inline bool GdnStateBf16On(bool use_pgdn = false) { return GdnStateBf16FromEnv(use_pgdn); }
 
 // State transition predicates for SequenceState::gstate (idempotent BF16 tag check in DRAM):

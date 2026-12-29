@@ -284,13 +284,14 @@ void TestGdnHistRingNonAliasingBound() {
   // The limit applies to each span, not the packed total or the sum of replay and forward rows.
   for (int rows = 1; rows <= kSpecSpanMax; ++rows) assert(GdnVerifySplitBoundsValid(1, rows, rows, false));
   assert(GdnVerifySplitBoundsValid(1, kSpecSpanMax, kSpecSpanMax + 8, false));
-  // Wide batches supply enough independent heads without the four-way column split.
+  // 48-head Flash-Next spans already saturate 40 CUs unsplit (kMaxSplitSpans = 0); 32-head Qwen4 splits up to 8 spans.
+  constexpr unsigned kExpectedMaxSplitSpans = kGdnHeads <= 32 ? 8u : 0u;
   for (unsigned spans = 1; spans <= kMaxStreams; ++spans) {
-    assert(PreferSplitGdnVerify(spans, 2, 3) == (spans <= 8));
+    assert(PreferSplitGdnVerify(spans, 2, 3) == (spans <= kExpectedMaxSplitSpans));
     assert(!PreferSplitGdnVerify(spans, 1, 1));
     assert(!PreferSplitGdnVerify(spans, 2, 32));
   }
-  assert(PreferSplitGdnVerify(1, kSpecSpanMax, 31));
+  assert(PreferSplitGdnVerify(1, kSpecSpanMax, 31) == (kExpectedMaxSplitSpans > 0));
   assert(!PreferSplitGdnVerify(2, kSpecSpanMax + 1, 16));
   assert(GdnVerifySplitBoundsValid(2, 8, 16, true));
   assert(GdnVerifySplitBoundsValid(kMaxStreams, 1, 1, true));

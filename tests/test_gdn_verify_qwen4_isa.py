@@ -1,4 +1,4 @@
-"""CPU + gfx1151 ISA regression tests for Qwen4 GdnVerifyKernel Hadamard output rounding.
+"""CPU + gfx1151 ISA regression tests for GDN Hadamard output rounding on Qwen4 and Flash-Next.
 
 On Qwen4 (QWEN4_MODEL_TARGET=1), GdnVerifyKernel branches at runtime on `a.suh_out`:
 FP8+BF16 leaves `suh_out == nullptr`, while EXL3 sets `suh_out != nullptr` and computes
@@ -73,7 +73,7 @@ def test_khadnorm_double_rounding_differs_from_single_rounding():
     assert len(witnesses) >= 4, "expected IEEE-754 double-rounding witnesses for kHadNorm"
 
 
-def _compile_gdn_verify_asm(tmp_path: Path, qwen4: bool) -> str:
+def _compile_gdn_verify_asm(tmp_path: Path, qwen4: bool, *, split: bool = False) -> str:
     found = _find_hipcc()
     if found is None:
         pytest.skip("hipcc toolchain not installed on this host")
@@ -81,14 +81,25 @@ def _compile_gdn_verify_asm(tmp_path: Path, qwen4: bool) -> str:
     src = tmp_path / ("gdn_verify_qwen4.hip" if qwen4 else "gdn_verify_fn.hip")
     asm = tmp_path / ("gdn_verify_qwen4.s" if qwen4 else "gdn_verify_fn.s")
     define = "#define QWEN4_MODEL_TARGET 1\n" if qwen4 else ""
+    if split:
+        kernels = "".join(
+            f"template __global__ void GdnVerifySplitKernel<{rows}, 4, false, {args}, {state}>("
+            f"{args}, GdnSplitScratch);\n"
+            for rows, args in [(8, "GdnArgs"), (16, "GdnSpanArgs")]
+            for state in ["float", "uint16_t"]
+        )
+    else:
+        kernels = (
+            "template __global__ void GdnVerifyKernel<4, false, GdnArgs, 0, 2, float>(GdnArgs);\n"
+            "template __global__ void GdnVerifyKernel<4, false, PackedStateArgs<GdnArgs, kMaxStreams>, 0, 2, float>("
+            "PackedStateArgs<GdnArgs, kMaxStreams>);\n"
+            "template __global__ void GdnVerifyKernel<4, false, GdnArgs, 0, 2, uint16_t>(GdnArgs);\n"
+        )
     src.write_text(
         define
-        + '#include "engine/layers/gdn_verify.h"\n'
+        + ('#include "engine/layers/gdn_verify_split.h"\n' if split else '#include "engine/layers/gdn_verify.h"\n')
         + "namespace crucible {\n"
-        + "template __global__ void GdnVerifyKernel<4, false, GdnArgs, 0, 2, float>(GdnArgs);\n"
-        + "template __global__ void GdnVerifyKernel<4, false, PackedStateArgs<GdnArgs, kMaxStreams>, 0, 2, float>("
-        + "PackedStateArgs<GdnArgs, kMaxStreams>);\n"
-        + "template __global__ void GdnVerifyKernel<4, false, GdnArgs, 0, 2, uint16_t>(GdnArgs);\n"
+        + kernels
         + "}\n"
     )
     cmd = [
@@ -104,16 +115,16 @@ def _compile_gdn_verify_asm(tmp_path: Path, qwen4: bool) -> str:
         "-o",
         str(asm),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
     assert res.returncode == 0, f"hipcc failed:\n{res.stderr}"
     return asm.read_text()
 
 
-def _split_kernel_bodies(asm_text: str) -> dict[str, list[str]]:
+def _split_kernel_bodies(asm_text: str, kernel: str = "GdnVerifyKernel") -> dict[str, list[str]]:
     bodies: dict[str, list[str]] = {}
     current: str | None = None
     for line in asm_text.splitlines():
-        m = re.match(r"^(_ZN8crucible15GdnVerifyKernel[^:]+):", line)
+        m = re.match(rf"^(_ZN8crucible{len(kernel)}{kernel}[^:]+):", line)
         if m:
             current = m.group(1)
             bodies[current] = []
@@ -146,6 +157,20 @@ def _count_khad_muls_and_mixes(lines: list[str]) -> tuple[list[str], int]:
         ):
             mix_hits += 1
     return muls, mix_hits
+
+
+@pytest.mark.parametrize("qwen4", [False, True], ids=["flashnext", "qwen4"])
+def test_split_verify_fuses_output_without_scratch(tmp_path: Path, qwen4: bool):
+    asm = _compile_gdn_verify_asm(tmp_path, qwen4, split=True)
+    bodies = _split_kernel_bodies(asm, "GdnVerifySplitKernel")
+    assert len(bodies) == 4  # Two row limits, FP32 and BF16 state.
+    for sym, lines in bodies.items():
+        # LLVM can duplicate the query-scale multiply when it unrolls row preparation.
+        # The output loop must fuse all four stores for each copy of its body.
+        _, mixes = _count_khad_muls_and_mixes(lines)
+        assert mixes >= 4 and mixes % 4 == 0, (sym, mixes)
+        descriptor = asm.split(".amdhsa_kernel " + sym, 1)[1].split(".end_amdhsa_kernel", 1)[0]
+        assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", descriptor), sym
 
 
 def test_qwen4_gdn_verify_fuses_all_four_khadnorm_outputs(tmp_path: Path):

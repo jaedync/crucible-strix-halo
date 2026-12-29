@@ -110,6 +110,16 @@ inline bool OverlappingMtpWindowFits(int mtp_pos, int R, int mtp_capacity) {
   return R <= kMaxRows && ContextRowsFit(mtp_pos, R - 1, mtp_capacity, kMaxRows);
 }
 
+// Exclusive row threshold for narrow packed WMMA. Wide K7/K8 jobs still require two tiles.
+constexpr int VerifyWmmaMinRows(int ring_chunk_rows) {
+#ifdef QWEN4_MODEL_TARGET
+  return ring_chunk_rows;
+#else
+  (void)ring_chunk_rows;
+  return kMaxRows;
+#endif
+}
+
 // VerifyWmmaOutSplitKernel<K> covers front-order G.a_out projections for K in {5, 6, 7, 8} at R = 17..32.
 constexpr bool VerifyWmmaOutSplitWidthSupported(int K) {
   return K >= 5 && K <= 8;
