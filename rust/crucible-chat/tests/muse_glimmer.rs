@@ -284,11 +284,17 @@ fn atem_rejects_duplicate_parameters_and_preserves_literal_atem_tags_in_values()
         Some("</atem:parameter>")
     );
 
-    // (d) Stray junk between tags fails closed, while truncated payloads report UNTERMINATED_CALL.
+    // (d) Stray junk inside <atem:invoke>, orphan ATEM tags, and trailing junk before </atem:function_calls>
+    // fail closed, while non-ATEM literal text before <atem:invoke> stays allowed and truncated payloads report UNTERMINATED_CALL.
     let stray = "<atem:function_calls><atem:invoke name=\"f\">junk<atem:parameter name=\"x\">1</atem:parameter></atem:invoke></atem:function_calls>";
     assert!(muse_glimmer::parse_atem_invokes(stray).is_err(), "stray junk between tags must fail");
     let stray_outer = "<atem:function_calls><atem:invoke name=\"f\"></atem:invoke>junk</atem:function_calls>";
     assert!(muse_glimmer::parse_atem_invokes(stray_outer).is_err(), "stray outer junk must fail");
+    let orphan_param = "<atem:function_calls><atem:parameter name=\"x\">1</atem:parameter><atem:invoke name=\"f\"></atem:invoke></atem:function_calls>";
+    assert!(muse_glimmer::parse_atem_invokes(orphan_param).is_err(), "orphan parameter before invoke must fail");
+    let stray_start = "<atem:function_calls>\n<|start|>OK<atem:invoke name=\"weather\"><atem:parameter name=\"city\">Bern</atem:parameter></atem:invoke>\n</atem:function_calls>";
+    let stray_start_parsed = muse_glimmer::parse_atem_invokes(stray_start).unwrap();
+    assert_eq!(stray_start_parsed, vec![("weather".into(), r#"{"city":"Bern"}"#.into())]);
     let trunc_param = "<atem:function_calls><atem:invoke name=\"f\"><atem:parameter name=\"x\">12";
     assert_eq!(muse_glimmer::parse_atem_invokes(trunc_param).unwrap_err(), UNTERMINATED_CALL);
     let trunc_open = "<atem:function_calls><atem:invoke name=\"f";

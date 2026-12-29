@@ -480,6 +480,20 @@ fn parse_atem_with_schema(
             i = next;
         } else if "<atem:invoke".starts_with(rest) || (wrapped && ATEM_CALLS_CLOSE.starts_with(rest)) {
             return Err(UNTERMINATED_CALL.into());
+        } else if wrapped {
+            let Some(rel) = rest.find("<atem:invoke") else {
+                let err = if rest.contains(ATEM_CALLS_CLOSE) {
+                    "malformed or incomplete <atem:invoke> block"
+                } else {
+                    UNTERMINATED_CALL
+                };
+                return Err(err.into());
+            };
+            let gap = &rest[..rel];
+            if gap.contains("<atem:") || gap.contains("</atem:") {
+                return Err("malformed or incomplete <atem:invoke> block".into());
+            }
+            i += rel;
         } else {
             return Err("malformed or incomplete <atem:invoke> block".into());
         }
