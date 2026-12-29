@@ -68,8 +68,8 @@ pub fn parse_rate_limit(raw: &str) -> Result<u64, String> {
     Ok(bps.round() as u64)
 }
 
-/// Extract `(scheme, lowercase_host)` from `url`, rejecting userinfo (`@`) and malformed authorities.
-pub fn parse_scheme_host(url: &str) -> Result<(&str, String), String> {
+/// Extract `(scheme, lowercase_host, explicit_port)` from `url`, rejecting userinfo (`@`) and malformed authorities.
+fn parse_scheme_host_port(url: &str) -> Result<(&str, String, Option<u16>), String> {
     let (scheme, rest) = url.split_once("://").ok_or_else(|| format!("malformed URL: {url}"))?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
@@ -80,16 +80,18 @@ pub fn parse_scheme_host(url: &str) -> Result<(&str, String), String> {
     if host.is_empty() {
         return Err(format!("invalid URL host or port: {url}"));
     }
-    let port_ok = match authority.strip_prefix(host) {
-        Some("") => true,
-        Some(rest) => rest
-            .strip_prefix(':')
-            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()),
-        None => false,
+    let port = match authority.strip_prefix(host) {
+        Some("") => None,
+        Some(rest) => {
+            let p = rest
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| p.parse::<u16>().ok())
+                .ok_or_else(|| format!("invalid URL host or port: {url}"))?;
+            Some(p)
+        }
+        None => return Err(format!("invalid URL host or port: {url}")),
     };
-    if !port_ok {
-        return Err(format!("invalid URL host or port: {url}"));
-    }
     let host = if let Some(literal) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         literal.parse::<std::net::Ipv6Addr>().map_err(|_| format!("invalid IPv6 host: {url}"))?;
         literal
@@ -98,12 +100,35 @@ pub fn parse_scheme_host(url: &str) -> Result<(&str, String), String> {
     } else {
         host
     };
-    Ok((scheme, host.to_ascii_lowercase()))
+    Ok((scheme, host.to_ascii_lowercase(), port))
+}
+
+/// Extract `(scheme, lowercase_host)` from `url`, rejecting userinfo (`@`) and malformed authorities.
+pub fn parse_scheme_host(url: &str) -> Result<(&str, String), String> {
+    parse_scheme_host_port(url).map(|(scheme, host, _)| (scheme, host))
+}
+
+fn effective_port(scheme: &str, port: Option<u16>) -> Option<u16> {
+    port.or(match scheme {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    })
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok((sa, ha, pa)), Ok((sb, hb, pb))) = (parse_scheme_host_port(a), parse_scheme_host_port(b)) else {
+        return false;
+    };
+    let (Some(ea), Some(eb)) = (effective_port(sa, pa), effective_port(sb, pb)) else {
+        return false;
+    };
+    sa == sb && ha == hb && ea == eb
 }
 
 /// Validate that `url` uses HTTPS (or exact `127.0.0.1` / `localhost` HTTP strictly when `allow_insecure_local` is true).
 pub fn validate_url(url: &str, allow_insecure_local: bool) -> Result<(), String> {
-    let (scheme, host) = parse_scheme_host(url)?;
+    let (scheme, host, _port) = parse_scheme_host_port(url)?;
     if scheme == "https" {
         return Ok(());
     }
@@ -113,18 +138,20 @@ pub fn validate_url(url: &str, allow_insecure_local: bool) -> Result<(), String>
     Err(format!("refused non-HTTPS URL: {url}"))
 }
 
-/// True when `url` is HTTPS and targets `huggingface.co` (or the host of `hf_endpoint` when configured).
+/// True when `url` is HTTPS and matches `huggingface.co:443` / `hf.co:443` (or the exact host and
+/// effective port of `hf_endpoint` when configured).
 pub fn url_matches_hf_host(url: &str, hf_endpoint: Option<&str>) -> bool {
-    let Ok((scheme, host)) = parse_scheme_host(url) else { return false };
+    let Ok((scheme, host, port)) = parse_scheme_host_port(url) else { return false };
     if scheme != "https" {
         return false;
     }
-    if host == "huggingface.co" || host == "hf.co" {
+    let eff_port = port.unwrap_or(443);
+    if (host == "huggingface.co" || host == "hf.co") && eff_port == 443 {
         return true;
     }
     if let Some(ep) = hf_endpoint.filter(|s| !s.is_empty()) {
-        if let Ok((ep_scheme, ep_host)) = parse_scheme_host(ep) {
-            return ep_scheme == "https" && host == ep_host;
+        if let Ok((ep_scheme, ep_host, ep_port)) = parse_scheme_host_port(ep) {
+            return ep_scheme == "https" && host == ep_host && eff_port == ep_port.unwrap_or(443);
         }
     }
     false
@@ -196,8 +223,10 @@ impl Transport for IdleTransport {
 fn download_agent(allow_insecure_local: bool, idle: Duration, body_limit: Option<Duration>) -> Agent {
     let config = Agent::config_builder()
         .https_only(!allow_insecure_local)
-        .max_redirects(if allow_insecure_local { 0 } else { MAX_REDIRECTS })
-        .redirect_auth_headers(RedirectAuthHeaders::SameHost)
+        // Always handle redirects explicitly in `get_response` so redirect bodies are never drained
+        // unboundedly and `Authorization` is only forwarded on exact scheme+host+port matches.
+        .max_redirects(0)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
         .http_status_as_error(false)
         .timeout_resolve(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)))
         .timeout_connect(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)))
@@ -234,6 +263,72 @@ pub fn get_bytes(
 
 type Response = ureq::http::Response<ureq::Body>;
 
+fn normalize_url_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&stack.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("invalid redirect Location header for {base_url}"));
+    }
+    let loc = loc.split('#').next().unwrap_or("");
+    if loc.is_empty() {
+        return Err(format!("empty redirect Location header for {base_url}"));
+    }
+    let (base_scheme, base_rest) = base_url.split_once("://").ok_or_else(|| format!("malformed URL: {base_url}"))?;
+    let auth_end = base_rest.find(['/', '?', '#']).unwrap_or(base_rest.len());
+    let base_authority = &base_rest[..auth_end];
+    let after_auth = &base_rest[auth_end..];
+    let path_end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
+    let base_path = if after_auth[..path_end].is_empty() { "/" } else { &after_auth[..path_end] };
+
+    if loc.starts_with("//") {
+        return Ok(format!("{base_scheme}:{loc}"));
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{base_scheme}://{base_authority}{loc}"));
+    }
+    if loc.starts_with('?') {
+        return Ok(format!("{base_scheme}://{base_authority}{base_path}{loc}"));
+    }
+    if let Some((scheme, _)) = loc.split_once("://") {
+        if !scheme.is_empty() && !scheme.contains(['/', '?', ':']) {
+            return Ok(loc.to_string());
+        }
+    }
+    let first_delim = loc.find(['/', '?']).unwrap_or(loc.len());
+    if loc[..first_delim].contains(':') {
+        return Err(format!("refused non-HTTPS URL: {loc}"));
+    }
+    let (rel_path, rel_query) = match loc.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (loc, None),
+    };
+    let dir_end = base_path.rfind('/').map_or(0, |i| i + 1);
+    let merged = normalize_url_path(&format!("{}{rel_path}", &base_path[..dir_end]));
+    match rel_query {
+        Some(q) => Ok(format!("{base_scheme}://{base_authority}{merged}?{q}")),
+        None => Ok(format!("{base_scheme}://{base_authority}{merged}")),
+    }
+}
+
 fn get_response(
     agent: &Agent,
     url: &str,
@@ -242,15 +337,50 @@ fn get_response(
     allow_insecure_local: bool,
 ) -> Result<Response, String> {
     validate_url(url, allow_insecure_local)?;
-    let mut req = agent.get(url).header("User-Agent", USER_AGENT);
     if let Some((start, end)) = range {
         range_len(start, end, url)?;
-        req = req.header("Range", &format!("bytes={start}-{end}"));
     }
-    if let Some(tok) = bearer_token.filter(|t| !t.is_empty() && url.starts_with("https://")) {
-        req = req.header("Authorization", &format!("Bearer {tok}"));
+    let mut current_url = url.to_string();
+    let mut current_token = bearer_token.filter(|t| !t.is_empty() && current_url.starts_with("https://"));
+
+    for hop in 0..=MAX_REDIRECTS {
+        let mut req = agent.get(&current_url).header("User-Agent", USER_AGENT);
+        if let Some((start, end)) = range {
+            req = req.header("Range", &format!("bytes={start}-{end}"));
+        }
+        if let Some(tok) = current_token.filter(|_| current_url.starts_with("https://")) {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req.call().map_err(|e| format!("download failed for {current_url}: {e}"))?;
+        let status = resp.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
+        }
+        let mut locs = resp.headers().get_all("location").iter();
+        let loc_hdr = locs.next().ok_or_else(|| format!("HTTP {status} missing Location header for {current_url}"))?;
+        if locs.next().is_some() {
+            return Err(format!("HTTP {status} had multiple Location headers for {current_url}"));
+        }
+        let loc = loc_hdr
+            .to_str()
+            .map_err(|_| format!("HTTP {status} had non-UTF-8 Location header for {current_url}"))?
+            .to_string();
+        // Drop the redirect response immediately so ureq closes the socket without draining an unbounded body.
+        drop(resp);
+        if hop == MAX_REDIRECTS {
+            return Err(format!("too many redirects (>{MAX_REDIRECTS}) for {url}"));
+        }
+        let next_url = resolve_redirect_url(&current_url, &loc)?;
+        validate_url(&next_url, allow_insecure_local)?;
+        if current_url.starts_with("https://") && !next_url.starts_with("https://") {
+            return Err(format!("refused HTTPS downgrade redirect to {next_url}"));
+        }
+        if current_token.is_some() && !same_origin(&current_url, &next_url) {
+            current_token = None;
+        }
+        current_url = next_url;
     }
-    req.call().map_err(|e| format!("download failed for {url}: {e}"))
+    Err(format!("too many redirects (>{MAX_REDIRECTS}) for {url}"))
 }
 
 fn range_len(start: u64, end: u64, url: &str) -> Result<u64, String> {
@@ -738,5 +868,133 @@ mod tests {
         assert_eq!(reported, payload.len() as u64);
         assert_eq!(out, payload);
         assert!(elapsed >= Duration::from_millis(100), "expected throttle delay, got {elapsed:?}");
+    }
+
+    #[test]
+    fn w2_cru3_m1_hf_host_enforces_port_and_agent_never_auto_forwards_auth() {
+        assert!(!url_matches_hf_host("https://hub.example:9443/repo", Some("https://hub.example:8443")));
+        assert!(!url_matches_hf_host("https://huggingface.co:8443/repo", None));
+        assert!(!url_matches_hf_host("https://hub.example/repo", Some("https://hub.example:8443")));
+        assert!(!url_matches_hf_host("https://hub.example:8443/repo", Some("https://hub.example")));
+        assert!(url_matches_hf_host("https://huggingface.co:443/repo", None));
+        assert!(url_matches_hf_host("https://hub.example:443/repo", Some("https://hub.example")));
+        assert!(url_matches_hf_host("https://hub.example/repo", Some("https://hub.example:443")));
+        assert!(url_matches_hf_host("https://hub.example:8443/repo", Some("https://hub.example:8443")));
+        assert_eq!(build_agent(false).config().redirect_auth_headers(), RedirectAuthHeaders::Never);
+        assert_eq!(build_metadata_agent(false).config().redirect_auth_headers(), RedirectAuthHeaders::Never);
+    }
+
+    #[test]
+    fn w2_cru3_m2_bounded_redirect_loop_does_not_drain_unbounded_302_body() {
+        use std::io::BufRead;
+        assert_eq!(build_agent(false).config().max_redirects(), 0);
+        assert_eq!(build_metadata_agent(false).config().max_redirects(), 0);
+
+        // 1. 302 with unterminated chunked body larger than max_bytes must be dropped without draining.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                if path == "/start" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /final\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n",
+                    );
+                    let _ = stream.flush();
+                    // Wait briefly for the client to drop the socket rather than draining forever.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.read(&mut [0u8; 1]);
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
+                }
+            }
+        });
+        let start_url = format!("http://{addr}/start");
+        let got = get_bytes(&build_agent(true), &start_url, 8, None, None, true).unwrap();
+        server.join().unwrap();
+        assert_eq!(got, b"done");
+
+        // 2. Redirect to non-local HTTP target is rejected even with allow_insecure_local=true.
+        let (evil_url, evil_srv) = serve_once(|mut stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://example.com/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let err = get_bytes(&build_agent(true), &evil_url, 16, None, None, true).unwrap_err();
+        evil_srv.join().unwrap();
+        assert!(err.contains("refused non-HTTPS URL"), "{err}");
+
+        // 3. Exceeding MAX_REDIRECTS fails cleanly.
+        let loop_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let loop_addr = loop_listener.local_addr().unwrap();
+        let loop_srv = std::thread::spawn(move || {
+            for i in 0..=MAX_REDIRECTS {
+                let Ok((mut stream, _)) = loop_listener.accept() else { break };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let next = i + 1;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: /hop/{next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let loop_err =
+            get_bytes(&build_agent(true), &format!("http://{loop_addr}/hop/0"), 16, None, None, true).unwrap_err();
+        loop_srv.join().unwrap();
+        assert!(loop_err.contains("too many redirects"), "{loop_err}");
+
+        // 4. same_origin and resolve_redirect_url enforce port and scheme boundaries cleanly.
+        assert!(same_origin("https://huggingface.co/a", "https://huggingface.co:443/b"));
+        assert!(!same_origin("https://huggingface.co/a", "https://huggingface.co:8443/b"));
+        assert!(!same_origin("https://hub.example:8443/a", "https://hub.example:9443/b"));
+        assert!(!same_origin("https://huggingface.co/a", "http://huggingface.co/a"));
+        assert_eq!(
+            resolve_redirect_url("https://huggingface.co/org/repo/resolve/main/a.bin", "/api/blob?x=1#frag").unwrap(),
+            "https://huggingface.co/api/blob?x=1"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://huggingface.co/org/repo/a/b", "../c?k=v").unwrap(),
+            "https://huggingface.co/org/repo/c?k=v"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://huggingface.co/a", "//cdn.hf.co/blob").unwrap(),
+            "https://cdn.hf.co/blob"
+        );
+        assert!(resolve_redirect_url("https://huggingface.co/a", "javascript:alert(1)").is_err());
+        assert!(resolve_redirect_url("https://huggingface.co/a", "/bad\r\nheader").is_err());
+    }
+
+    #[test]
+    fn w2_cru3_r1_m3_relative_redirect_with_url_query_param_resolves_cleanly() {
+        let base = "https://huggingface.co/org/repo/resolve/main/model.bin";
+        assert_eq!(
+            resolve_redirect_url(base, "/download?next=https://cdn.example/blob").unwrap(),
+            "https://huggingface.co/download?next=https://cdn.example/blob"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "?next=https://cdn.example/blob").unwrap(),
+            "https://huggingface.co/org/repo/resolve/main/model.bin?next=https://cdn.example/blob"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "//cdn.example/dl?next=https://other.example/x").unwrap(),
+            "https://cdn.example/dl?next=https://other.example/x"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "sub/file?next=https://cdn.example/blob").unwrap(),
+            "https://huggingface.co/org/repo/resolve/main/sub/file?next=https://cdn.example/blob"
+        );
+        assert!(resolve_redirect_url(base, "http:foo://bar").is_err());
     }
 }

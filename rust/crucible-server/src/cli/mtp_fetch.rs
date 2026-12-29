@@ -4,7 +4,8 @@
 //! pinned SHA-256 verification before atomically moving the file into `<checkpoint>/mtp_fc_hidden_bf16.safetensors`.
 use super::formats;
 use super::http_fetch::{self, build_metadata_agent, get_bytes, hex_digest, percent_encode_segment, url_matches_hf_host};
-use crucible_chat::pyjson;
+use super::stage_swap::{self, SAFETENSORS_HEADER_JSON_LIMITS, WEIGHT_INDEX_JSON_LIMITS};
+use crucible_chat::pyjson::{self, LoadOptions};
 use crucible_chat::Value;
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
@@ -12,6 +13,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Duration;
+
+const ORPHAN_TMP_MIN_AGE: Duration = Duration::from_secs(600);
 
 /// Pinned pre-1207 revision of `Qwen/Qwen4-35B-A3B-FP8` whose `mtp.fc_hidden.weight` matches `EXPECTED_TENSOR_SHA256`.
 /// Never use `/resolve/main`: upstream HF updates can change `mtp.*` weights and break pre-1207 EXL3 packs.
@@ -237,7 +241,8 @@ fn open_safetensors_header(path: &Path) -> Result<(File, u64, u64, Value), Strin
     f.read_exact(&mut hdr_buf)
         .map_err(|e| format!("short header read from {}: {e}", path.display()))?;
     let hdr_str = std::str::from_utf8(&hdr_buf).map_err(|e| format!("safetensors header is not UTF-8: {e}"))?;
-    let header = pyjson::loads(hdr_str).map_err(|e| format!("invalid safetensors header JSON: {e}"))?;
+    let header = pyjson::loads_with_limits(hdr_str, LoadOptions::default(), SAFETENSORS_HEADER_JSON_LIMITS)
+        .map_err(|e| format!("invalid safetensors header JSON: {e}"))?;
     Ok((f, file_len, hdr_len, header))
 }
 
@@ -375,7 +380,7 @@ pub fn probe_mtp_revision_with(checkpoint: &Path, table: &MtpRevisionTable) -> M
     if norm_bytes.is_none() {
         if let Ok(bytes) = read_bounded_index(&checkpoint.join("model.safetensors.index.json")) {
             if let Ok(text) = std::str::from_utf8(&bytes) {
-                if let Ok(doc) = pyjson::loads(text) {
+                if let Ok(doc) = pyjson::loads_with_limits(text, LoadOptions::default(), WEIGHT_INDEX_JSON_LIMITS) {
                     if let Some(shard) = doc
                         .get("weight_map")
                         .and_then(|w| w.get(MTP_NORM_TENSOR_NAME))
@@ -427,7 +432,7 @@ pub fn has_quantized_mtp_fc_hidden(checkpoint: &Path) -> bool {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
     };
-    let Ok(doc) = pyjson::loads(text) else {
+    let Ok(doc) = pyjson::loads_with_limits(text, LoadOptions::default(), WEIGHT_INDEX_JSON_LIMITS) else {
         return false;
     };
     let Some(Value::Dict(wm)) = doc.get("weight_map") else {
@@ -473,7 +478,8 @@ pub fn needs_mtp_patch(checkpoint: &Path) -> bool {
 fn shard_name_from_index(index_bytes: &[u8]) -> Result<String, String> {
     let text = std::str::from_utf8(index_bytes)
         .map_err(|e| format!("model.safetensors.index.json is not UTF-8: {e}"))?;
-    let doc = pyjson::loads(text).map_err(|e| format!("invalid model.safetensors.index.json: {e}"))?;
+    let doc = pyjson::loads_with_limits(text, LoadOptions::default(), WEIGHT_INDEX_JSON_LIMITS)
+        .map_err(|e| format!("invalid model.safetensors.index.json: {e}"))?;
     let shard = doc
         .get("weight_map")
         .and_then(|w| w.get(TENSOR_NAME))
@@ -579,7 +585,8 @@ pub fn fetch_from_http(base_url: &str, allow_insecure_local: bool) -> Result<Vec
         return Err(format!("short header read: got {}, expected {hdr_len}", hdr_raw.len()));
     }
     let hdr_str = std::str::from_utf8(&hdr_raw).map_err(|e| format!("safetensors header is not UTF-8: {e}"))?;
-    let header = pyjson::loads(hdr_str).map_err(|e| format!("invalid safetensors header JSON: {e}"))?;
+    let header = pyjson::loads_with_limits(hdr_str, LoadOptions::default(), SAFETENSORS_HEADER_JSON_LIMITS)
+        .map_err(|e| format!("invalid safetensors header JSON: {e}"))?;
     let (start, end) = validate_tensor_meta(&header)?;
 
     let offset = 8u64.checked_add(hdr_len).and_then(|v| v.checked_add(start)).ok_or("offset overflow")?;
@@ -619,6 +626,7 @@ fn write_patch_safetensors_with_tmp(out_path: &Path, tmp_path: &Path, raw: &[u8]
         drop(f);
         fs::rename(tmp_path, out_path)
             .map_err(|e| format!("rename {} -> {} failed: {e}", tmp_path.display(), out_path.display()))?;
+        stage_swap::sync_parent_dir(out_path)?;
         Ok(())
     })();
     if write_res.is_err() {
@@ -631,7 +639,14 @@ fn write_patch_safetensors_with_tmp(out_path: &Path, tmp_path: &Path, raw: &[u8]
 pub fn write_patch_safetensors(out_path: &Path, raw: &[u8]) -> Result<(), String> {
     let tmp_name = format!(".{OUTPUT_NAME}.tmp.{}", random_hex_suffix()?);
     let tmp_path = out_path.with_file_name(tmp_name);
-    write_patch_safetensors_with_tmp(out_path, &tmp_path, raw)
+    write_patch_safetensors_with_tmp(out_path, &tmp_path, raw)?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let prefix = format!(".{OUTPUT_NAME}.tmp.");
+        stage_swap::cleanup_stale_files_older_than(parent, ORPHAN_TMP_MIN_AGE, |name| {
+            name.strip_prefix(&prefix).is_some_and(stage_swap::is_hex_suffix)
+        });
+    }
+    Ok(())
 }
 
 fn resolve_fetch_source<'a>(
@@ -742,7 +757,7 @@ pub fn fetch_or_extract_with(
         return Err(format!("target directory does not exist: {}", target_dir.display()));
     }
     let out_path = target_dir.join(OUTPUT_NAME);
-    if out_path.exists() && !opts.force {
+    if out_path.symlink_metadata().is_ok() && !opts.force {
         return Err(format!("already exists: {} (pass --force to overwrite)", out_path.display()));
     }
     let resolved_rev = match opts.revision {
@@ -809,12 +824,16 @@ mod tests {
     }
 
     fn spawn_range_server(index: Vec<u8>, shard: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        spawn_range_server_n(index, shard, 4)
+    }
+
+    fn spawn_range_server_n(index: Vec<u8>, shard: Vec<u8>, max_reqs: usize) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let index = Arc::new(index);
         let shard = Arc::new(shard);
         let handle = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..max_reqs {
                 let Ok((mut stream, _)) = listener.accept() else { break };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -1475,6 +1494,130 @@ mod tests {
         let link = dir.join("link.safetensors");
         std::os::unix::fs::symlink(&blob, &link).unwrap();
         assert!(read_safetensors_header(&link).is_some(), "HF snapshot symlink must remain readable");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_compact_array_bomb(count: usize) -> String {
+        let mut s = String::with_capacity(count * 4 + 2);
+        s.push('[');
+        for i in 0..count {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("[0]");
+        }
+        s.push(']');
+        s
+    }
+
+    #[test]
+    fn w2_cru3_h3_bounded_json_rejects_amplification_bombs() {
+        let dir = std::env::temp_dir().join(format!("crucible-w2-mtp-h3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1.72 MiB compact index bomb (~137 MiB structural bytes > 128 MiB limit) must fail at JSON node limit.
+        let idx_bomb = make_compact_array_bomb(430_000);
+        let idx_err = shard_name_from_index(idx_bomb.as_bytes()).unwrap_err();
+        assert!(idx_err.contains("node limit"), "expected JSON node limit error for index, got: {idx_err}");
+
+        // 3.4 MiB compact safetensors header bomb (~272 MiB structural bytes > 256 MiB limit).
+        let hdr_bomb = make_compact_array_bomb(850_000);
+        let mut shard = Vec::with_capacity(8 + hdr_bomb.len());
+        shard.extend_from_slice(&(hdr_bomb.len() as u64).to_le_bytes());
+        shard.extend_from_slice(hdr_bomb.as_bytes());
+        let shard_path = dir.join("bomb.safetensors");
+        fs::write(&shard_path, &shard).unwrap();
+        let hdr_err = open_safetensors_header(&shard_path).unwrap_err();
+        assert!(hdr_err.contains("node limit"), "expected JSON node limit error for local header, got: {hdr_err}");
+
+        // HTTP Range fetch must also reject the header bomb at the JSON node limit.
+        let index = br#"{"weight_map":{"mtp.fc_hidden.weight":"bomb.safetensors"}}"#.to_vec();
+        let (url, handle) = spawn_range_server_n(index, shard, 3);
+        let http_err = fetch_from_http(&url, true).unwrap_err();
+        let _ = handle.join();
+        assert!(http_err.contains("node limit"), "expected JSON node limit error for HTTP header, got: {http_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_cru3_m3_write_patch_syncs_parent_dir() {
+        let dir = std::env::temp_dir().join(format!("crucible-w2-mtp-m3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let raw = vec![0x33u8; EXPECTED_BYTES];
+        super::super::stage_swap::tests::clear_synced_dirs();
+        write_patch_safetensors(&dir.join(OUTPUT_NAME), &raw).unwrap();
+        let synced = super::super::stage_swap::tests::take_synced_dirs();
+        assert!(synced.iter().any(|p| p == &dir), "expected parent dir {} to be synced, got {synced:?}", dir.display());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_cru3_l1_dangling_symlink_not_overwritten_and_orphan_tmp_swept() {
+        let dir = std::env::temp_dir().join(format!("crucible-w2-mtp-l1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("target");
+        let src = dir.join("src");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&src).unwrap();
+
+        let raw = vec![0x5Au8; EXPECTED_BYTES];
+        let sha = hex_digest(&Sha256::digest(&raw));
+        fs::write(src.join("model.safetensors.index.json"), r#"{"weight_map":{"mtp.fc_hidden.weight":"s.safetensors"}}"#).unwrap();
+        fs::write(src.join("s.safetensors"), make_mock_shard(&raw)).unwrap();
+
+        // 1. Dangling symlink at output path must NOT be overwritten when force=false.
+        let out_path = target.join(OUTPUT_NAME);
+        std::os::unix::fs::symlink(target.join("does-not-exist"), &out_path).unwrap();
+        let opts = MtpFetchOptions {
+            expected_sha256: Some(sha),
+            force: false,
+            ..MtpFetchOptions::default()
+        };
+        let err = fetch_or_extract_with(&target, Some(&src), &opts, &MtpRevisionTable::default()).unwrap_err();
+        assert!(err.contains("already exists"), "expected already-exists refusal for dangling symlink, got: {err}");
+        assert!(fs::symlink_metadata(&out_path).unwrap().file_type().is_symlink());
+        fs::remove_file(&out_path).unwrap();
+
+        // 2. Aged orphan regular temp file is swept on write_patch_safetensors while symlink temp is untouched.
+        let orphan = target.join(format!(".{OUTPUT_NAME}.tmp.0123456789abcdef"));
+        let mut orphan_file = File::create(&orphan).unwrap();
+        orphan_file.write_all(b"orphan").unwrap();
+        orphan_file.set_modified(std::time::SystemTime::now() - Duration::from_secs(700)).unwrap();
+        drop(orphan_file);
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"KEEP").unwrap();
+        let sym_tmp = target.join(format!(".{OUTPUT_NAME}.tmp.fedcba9876543210"));
+        std::os::unix::fs::symlink(&victim, &sym_tmp).unwrap();
+        write_patch_safetensors(&out_path, &raw).unwrap();
+        assert!(!orphan.exists(), "orphan regular temp file must be swept");
+        assert!(fs::symlink_metadata(&sym_tmp).unwrap().file_type().is_symlink(), "symlink temp must not be removed");
+        assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_cru3_r1_m1_fresh_mtp_tmp_preserved_while_aged_orphan_swept() {
+        use std::time::SystemTime;
+        let dir = std::env::temp_dir().join(format!("crucible-w2-mtp-r1-m1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fresh = dir.join(format!(".{OUTPUT_NAME}.tmp.1111111111111111"));
+        fs::write(&fresh, b"active-concurrent-writer").unwrap();
+        let aged = dir.join(format!(".{OUTPUT_NAME}.tmp.2222222222222222"));
+        let aged_file = File::create(&aged).unwrap();
+        aged_file.set_modified(SystemTime::now() - Duration::from_secs(700)).unwrap();
+        drop(aged_file);
+
+        let raw = vec![0x6Bu8; EXPECTED_BYTES];
+        write_patch_safetensors(&dir.join(OUTPUT_NAME), &raw).unwrap();
+        assert!(fresh.exists(), "fresh concurrent temp file must be preserved");
+        assert!(!aged.exists(), "aged orphan temp file (>= 600s) must be swept");
 
         let _ = fs::remove_dir_all(&dir);
     }

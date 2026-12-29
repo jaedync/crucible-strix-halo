@@ -2,7 +2,10 @@
 //! flat USTAR/gzip `manifest.json` verification, pre/post self-test, `.prev` backup, and automatic rollback.
 use super::hf_hub::{self, DownloadProgress};
 use super::http_fetch::{build_agent, build_metadata_agent, get_bytes, hex_digest, stream_to_writer_with, TransferHooks};
-use super::stage_swap::{self, copy_file_atomic, replace_file_atomic, sync_parent_dir};
+use super::stage_swap::{
+    self, copy_file_atomic, ensure_trusted_dir_0755, replace_file_atomic, sha256_file, sweep_update_temp_files,
+    sync_parent_dir, verify_update_targets, MANIFEST_JSON_LIMITS,
+};
 use super::update_check::{self, is_valid_release_tag, SemVer, DEFAULT_RELEASES_API_URL};
 use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::{Dict, Value};
@@ -87,7 +90,8 @@ pub struct VerifiedManifest {
 pub fn parse_and_validate_manifest(bytes: &[u8], expected_tag: &str) -> Result<VerifiedManifest, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "manifest.json is not valid UTF-8".to_string())?;
     let load_opts = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
-    let Value::Dict(doc) = pyjson::loads_with(text, load_opts).map_err(|e| format!("invalid manifest.json: {e}"))?
+    let Value::Dict(doc) = pyjson::loads_with_limits(text, load_opts, MANIFEST_JSON_LIMITS)
+        .map_err(|e| format!("invalid manifest.json: {e}"))?
     else {
         return Err("manifest.json must be a JSON object".into());
     };
@@ -387,15 +391,23 @@ pub fn detect_install_layout(exe_path: &Path) -> Result<InstallLayout, String> {
         return Ok(InstallLayout::SourceCheckout { exe_path: exe_path.to_path_buf() });
     }
 
-    // Check bundle layouts.
-    let fhs_lib = exe_dir.parent().map(|p| p.join("lib/crucible"));
-    if let Some(ref lib) = fhs_lib {
-        if fs::symlink_metadata(lib).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir()) {
-            return Ok(InstallLayout::Bundle {
-                bin_path: exe_path.to_path_buf(),
-                plugin_dir: lib.clone(),
-                release_record: None,
-            });
+    // Check bundle layouts (verify FHS `../lib` parent and `../lib/crucible` are never symlinks).
+    if let Some(parent) = exe_dir.parent() {
+        let parent_lib = parent.join("lib");
+        let fhs_lib = parent_lib.join("crucible");
+        if fs::symlink_metadata(&parent_lib).is_ok_and(|m| m.file_type().is_symlink()) {
+            if fhs_lib.exists() {
+                return Err(format!("refusing symlinked library directory {}", parent_lib.display()));
+            }
+        } else {
+            verify_not_symlink(&fhs_lib, "plugin directory")?;
+            if fs::symlink_metadata(&fhs_lib).is_ok_and(|m| m.file_type().is_dir()) {
+                return Ok(InstallLayout::Bundle {
+                    bin_path: exe_path.to_path_buf(),
+                    plugin_dir: fhs_lib,
+                    release_record: None,
+                });
+            }
         }
     }
 
@@ -726,7 +738,8 @@ fn read_release_record(path: &Path) -> Result<Value, String> {
     if text.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(format!("release record {} exceeds limit", path.display()));
     }
-    pyjson::loads(&text).map_err(|e| format!("parse {} failed: {e}", path.display()))
+    pyjson::loads_with_limits(&text, LoadOptions::default(), MANIFEST_JSON_LIMITS)
+        .map_err(|e| format!("parse {} failed: {e}", path.display()))
 }
 
 fn read_release_record_tag(path: &Path) -> Result<Option<String>, String> {
@@ -923,15 +936,15 @@ pub fn execute_update<R: BufRead, W: Write>(
     }
 
     let bin_dir = bin_path.parent().unwrap_or_else(|| Path::new("."));
-    if plugin_dir.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-        say_line(writer, &format!("crucible update: refusing symlinked plugin folder {}", plugin_dir.display()));
-        return EXIT_FAILED;
-    }
-
     let lock_guard = match acquire_update_lock(bin_dir, writer) {
         Ok(g) => g,
         Err(code) => return code,
     };
+    if let Err(err) = verify_update_targets(&bin_path, &plugin_dir, release_record.as_deref(), false) {
+        say_line(writer, &format!("crucible update: {err}"));
+        return EXIT_FAILED;
+    }
+    sweep_update_temp_files(bin_dir, &plugin_dir, release_record.as_deref(), is_valid_member_name);
 
     // A peer can finish an upgrade during the prompt. Only an explicit reinstall requested
     // for the original version should proceed when the locked binary already matches.
@@ -1006,7 +1019,8 @@ fn load_created_journal(bin_dir: &Path, expected_from_tag: &str) -> Result<BTree
     verify_not_symlink(&path, "update journal")?;
     let Some(text) = stage_swap::read_owned_text(&path, MAX_MANIFEST_BYTES)? else { return Ok(BTreeSet::new()) };
     let opts = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
-    let doc = pyjson::loads_with(&text, opts).map_err(|e| format!("invalid update journal: {e}"))?;
+    let doc = pyjson::loads_with_limits(&text, opts, MANIFEST_JSON_LIMITS)
+        .map_err(|e| format!("invalid update journal: {e}"))?;
     if !matches!(doc.get("schema_version"), Some(Value::Int(1))) {
         return Err("unknown update journal format".into());
     }
@@ -1116,6 +1130,7 @@ fn recover_backups(targets: &StageTargets<'_>, backups: &mut Vec<BackupEntry>) -
     };
     // A tag-only record cannot establish which plugins belong to the original installation.
     let Some(members) = doc.get("members").and_then(Value::as_dict) else { return false };
+    let had_prior_record = prior_record.is_some();
     if let Some(bak) = prior_record {
         backups.push(BackupEntry {
             live: record.to_owned(), bak, mode: 0o644, role: SwapRole::ReleaseRecord, original_sha: None,
@@ -1128,9 +1143,11 @@ fn recover_backups(targets: &StageTargets<'_>, backups: &mut Vec<BackupEntry>) -
         let Some(sha) = entry.get("sha256").and_then(Value::as_str) else { continue };
         let live = targets.plugin_dir.join(name);
         let bak = prev_path(&live);
-        // A missing backup still counts as unfinished work. Only a verified live plugin or
-        // a verified backup permits rollback to restore the matching release record.
-        if !sha256_file(&live).is_ok_and(|got| got == sha) {
+        // Preserve locally modified plugins on a healthy install by only tracking missing/interrupted
+        // backups when an update was already in flight or a verified original .prev already exists.
+        if !sha256_file(&live).is_ok_and(|got| got == sha)
+            && (had_prior_record || sha256_file(&bak).is_ok_and(|got| got == sha))
+        {
             backups.push(BackupEntry {
                 live, bak, mode: 0o755, role: SwapRole::Plugin, original_sha: Some(sha.to_owned()),
             });
@@ -1272,7 +1289,7 @@ fn stage_and_swap(cfg: &UpdateConfig, targets: &StageTargets<'_>, say: &mut dyn 
     let mut archive_file = match OpenOptions::new()
         .write(true)
         .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .mode(0o600)
         .open(&archive_path)
     {
@@ -1357,8 +1374,10 @@ fn stage_and_swap(cfg: &UpdateConfig, targets: &StageTargets<'_>, say: &mut dyn 
         return EXIT_FAILED;
     }
 
-    if let Err(e) = fs::create_dir_all(targets.plugin_dir) {
-        say(&format!("crucible update: cannot create plugin directory {}: {e}", targets.plugin_dir.display()));
+    if let Err(e) = ensure_trusted_dir_0755(targets.plugin_dir, "plugin directory")
+        .and_then(|()| verify_update_targets(targets.bin_path, targets.plugin_dir, targets.release_record, true))
+    {
+        say(&format!("crucible update: {e}"));
         return EXIT_FAILED;
     }
 
@@ -1383,28 +1402,6 @@ fn stage_and_swap(cfg: &UpdateConfig, targets: &StageTargets<'_>, say: &mut dyn 
 
     say(&format!("Updated Crucible to {target_tag}. Previous binaries saved with .prev suffix."));
     EXIT_OK
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
-    let meta = f.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("refusing non-regular file {}", path.display()));
-    }
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| format!("read {} failed: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex_digest(&h.finalize()))
 }
 
 /// CLI entrypoint for `crucible update [--check] [--yes] [--tag vX.Y.Z]`.
@@ -2693,6 +2690,258 @@ mod tests {
             txt.contains("crucible update --tag v0.59.0 --yes"),
             "--check must print repair command, got: {txt}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_compact_array_bomb(count: usize) -> String {
+        let mut s = String::with_capacity(count * 4 + 2);
+        s.push('[');
+        for i in 0..count {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("[0]");
+        }
+        s.push(']');
+        s
+    }
+
+    #[test]
+    fn w2_cru3_h3_manifest_and_record_reject_amplification_bombs() {
+        let dir = temp_dir("w2-h3");
+        // 120 KiB compact array bomb (~9.6 MiB structural bytes > 8 MiB limit).
+        let bomb = make_compact_array_bomb(30_000);
+        let err_man = parse_and_validate_manifest(bomb.as_bytes(), "v0.59.0").unwrap_err();
+        assert!(err_man.contains("node limit"), "expected node limit in manifest, got: {err_man}");
+
+        let rec = dir.join("release.json");
+        fs::write(&rec, bomb.as_bytes()).unwrap();
+        let err_rec = read_release_record(&rec).unwrap_err();
+        assert!(err_rec.contains("node limit"), "expected node limit in release.json, got: {err_rec}");
+
+        fs::write(dir.join(JOURNAL), bomb.as_bytes()).unwrap();
+        let err_j = load_created_journal(&dir, "v0.58.2").unwrap_err();
+        assert!(err_j.contains("node limit"), "expected node limit in journal, got: {err_j}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_cru3_m4_plugin_dir_mode_independent_of_umask() {
+        const CHILD_DIR: &str = "CRUCIBLE_TEST_PLUGIN_UMASK_DIR";
+        if let Some(dir_os) = std::env::var_os(CHILD_DIR) {
+            let dir = PathBuf::from(dir_os);
+            let bin = dir.join("crucible");
+            let new_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'crucible 0.59.0'; exit 0; fi\nexit 0\n";
+            let (gz, sums) = make_fake_bundle("v0.59.0", new_script, "0");
+            let routes = HashMap::from([
+                ("/v0.59.0/SHA256SUMS".into(), sums.into_bytes()),
+                (format!("/v0.59.0/{}", asset_name("v0.59.0")), gz),
+            ]);
+            let (release_base, server) = spawn_mock_http(routes, 2);
+            let cfg = UpdateConfig {
+                api_url: String::new(),
+                release_base,
+                installed_version: "0.58.2".into(),
+                exe_path: bin,
+                allow_insecure_local: true,
+                free_space_override: Some(10 << 30),
+                progress_tty_override: Some(false),
+                check_only: false,
+                yes: true,
+                target_tag: Some("v0.59.0".into()),
+                post_swap_hook: None,
+            };
+            let mut out = Vec::new();
+            let code = execute_update(&cfg, false, &mut Cursor::new([]), &mut out);
+            server.join().unwrap();
+            assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&out));
+            return;
+        }
+        let dir = temp_dir("w2-m4-umask");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&dir.join("crucible"), "#!/bin/sh\necho 'crucible 0.58.2'\n");
+        let status = Command::new("sh")
+            .args(["-c", r#"umask 0000; exec "$@""#, "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD_DIR, &dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let plugin_dir = dir.join("lib");
+        let mode = fs::symlink_metadata(&plugin_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "plugin_dir created under umask 0000 must be 0o755, got {mode:04o}");
+        let (euid, egid) = crate::cli::rocm_setup::effective_ids();
+        assert!(crate::cli::rocm_setup::is_trusted_runtime_dir(&plugin_dir, euid, egid));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_cru3_m4_post_lock_symlink_checks_and_fhs_parent_symlink() {
+        // 1. FHS symlinked ../lib parent must be rejected by detect_install_layout.
+        let dir = temp_dir("w2-m4-sym");
+        let fhs = dir.join("fhs");
+        let outside = dir.join("outside");
+        fs::create_dir_all(fhs.join("bin")).unwrap();
+        fs::create_dir_all(outside.join("crucible")).unwrap();
+        let fhs_bin = fhs.join("bin/crucible");
+        write_exec(&fhs_bin, "#!/bin/sh\necho 'crucible 0.58.2'\n");
+        std::os::unix::fs::symlink(&outside, fhs.join("lib")).unwrap();
+        let err_fhs = detect_install_layout(&fhs_bin).unwrap_err();
+        assert!(err_fhs.contains("symlink"), "expected FHS symlink parent rejection, got: {err_fhs}");
+
+        // 2. plugin_dir swapped to symlink AFTER acquire_update_lock (during archive download) must fail closed.
+        let b1 = seven_plugin_install();
+        let attacker1 = dir.join("attacker1");
+        fs::create_dir_all(&attacker1).unwrap();
+        let new_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'crucible 0.59.0'; exit 0; fi\nexit 0\n";
+        let (gz, sums) = make_fake_bundle("v0.59.0", new_script, "0");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let b1_lib = b1.join("lib");
+        let att1_clone = attacker1.clone();
+        let gz_clone = gz.clone();
+        let sums_clone = sums.clone();
+        let srv = std::thread::spawn(move || {
+            for i in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body: &[u8] = if i == 0 { sums_clone.as_bytes() } else { &gz_clone };
+                if i == 1 {
+                    // Swap plugin_dir to a symlink while lock is already held and download is finishing.
+                    let _ = fs::remove_dir_all(&b1_lib);
+                    let _ = std::os::unix::fs::symlink(&att1_clone, &b1_lib);
+                }
+                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        let cfg1 = UpdateConfig {
+            api_url: String::new(),
+            release_base: format!("http://127.0.0.1:{port}"),
+            installed_version: "0.58.2".into(),
+            exe_path: b1.join("crucible"),
+            allow_insecure_local: true,
+            free_space_override: Some(10 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: true,
+            target_tag: Some("v0.59.0".into()),
+            post_swap_hook: None,
+        };
+        let mut out1 = Vec::new();
+        let code1 = execute_update(&cfg1, false, &mut Cursor::new([]), &mut out1);
+        srv.join().unwrap();
+        assert_eq!(code1, EXIT_FAILED, "swapped symlinked plugin_dir must fail closed: {}", String::from_utf8_lossy(&out1));
+        assert_eq!(fs::read_dir(&attacker1).unwrap().count(), 0, "must not write plugins into symlink target");
+
+        // 3. engine_dir swapped to symlink during interactive prompt must fail closed immediately after lock.
+        struct PromptSwapReader {
+            engine_dir: PathBuf,
+            attacker_dir: PathBuf,
+            done: bool,
+        }
+        impl Read for PromptSwapReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.done {
+                    return Ok(0);
+                }
+                self.done = true;
+                let _ = fs::remove_dir_all(&self.engine_dir);
+                let _ = std::os::unix::fs::symlink(&self.attacker_dir, &self.engine_dir);
+                let ans = b"y\n";
+                buf[..ans.len()].copy_from_slice(ans);
+                Ok(ans.len())
+            }
+        }
+        impl BufRead for PromptSwapReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if !self.done {
+                    let _ = fs::remove_dir_all(&self.engine_dir);
+                    let _ = std::os::unix::fs::symlink(&self.attacker_dir, &self.engine_dir);
+                    Ok(b"y\n")
+                } else {
+                    Ok(&[])
+                }
+            }
+            fn consume(&mut self, amt: usize) {
+                if amt > 0 {
+                    self.done = true;
+                }
+            }
+        }
+        let b2 = seven_plugin_install();
+        let attacker2 = dir.join("attacker2");
+        fs::create_dir_all(&attacker2).unwrap();
+        fs::write(attacker2.join("release.json"), r#"{"tag":"v0.58.2"}"#).unwrap();
+        let routes2 = HashMap::from([
+            ("/v0.59.0/SHA256SUMS".into(), sums.into_bytes()),
+            (format!("/v0.59.0/{}", asset_name("v0.59.0")), gz),
+        ]);
+        let (base2, h2) = spawn_mock_http(routes2, 0);
+        let cfg2 = UpdateConfig {
+            api_url: String::new(),
+            release_base: base2,
+            installed_version: "0.58.2".into(),
+            exe_path: b2.join("crucible"),
+            allow_insecure_local: true,
+            free_space_override: Some(10 << 30),
+            progress_tty_override: Some(false),
+            check_only: false,
+            yes: false,
+            target_tag: Some("v0.59.0".into()),
+            post_swap_hook: None,
+        };
+        let mut reader = PromptSwapReader { engine_dir: b2.join("engine"), attacker_dir: attacker2.clone(), done: false };
+        let mut out2 = Vec::new();
+        let code2 = execute_update(&cfg2, true, &mut reader, &mut out2);
+        h2.join().unwrap();
+        assert_eq!(code2, EXIT_FAILED, "prompt-swapped engine_dir must fail after lock: {}", String::from_utf8_lossy(&out2));
+        assert_eq!(fs::read_to_string(attacker2.join("release.json")).unwrap(), r#"{"tag":"v0.58.2"}"#);
+
+        let _ = fs::remove_dir_all(&b1);
+        let _ = fs::remove_dir_all(&b2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_cru3_l1_preserves_locally_modified_plugin_on_rollback_and_sweeps_orphan_tmps() {
+        // 1. Healthy install with locally modified plugin and no .prev must back it up and restore it on rollback.
+        let dir = seven_plugin_install();
+        let qwen4 = dir.join("lib/libcrucible_qwen4.so");
+        write_exec(&qwen4, "locally-patched-qwen4\n");
+        let hook: PostSwapHook = Box::new(|_, _| Err("reject after swap".into()));
+        assert_eq!(update_seven_plugins(&dir, "v0.59.0", Some(hook)), EXIT_ROLLED_BACK);
+        assert_eq!(fs::read_to_string(&qwen4).unwrap(), "locally-patched-qwen4\n");
+
+        // 2. SIGKILL-orphaned temp files in bin_dir, plugin_dir, and engine_dir are swept safely under update lock.
+        let orphans = [
+            dir.join(".crucible.tmp.0123456789abcdef"),
+            dir.join(".crucible-update-created.0123456789abcdef.tmp"),
+            dir.join("lib/.libcrucible_qwen4.so.tmp.0123456789abcdef"),
+            dir.join("engine/.release.json.tmp.0123456789abcdef"),
+        ];
+        for p in &orphans {
+            fs::write(p, b"orphan").unwrap();
+        }
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"KEEP").unwrap();
+        let sym_orphan = dir.join(".crucible.tmp.fedcba9876543210");
+        std::os::unix::fs::symlink(&victim, &sym_orphan).unwrap();
+        let unrelated = dir.join(".keep-user-file.tmp.0123456789abcdef");
+        fs::write(&unrelated, b"user").unwrap();
+
+        assert_eq!(update_seven_plugins(&dir, "v0.59.0", None), EXIT_OK);
+        for p in &orphans {
+            assert!(!p.exists(), "orphan temp file {} must be swept", p.display());
+        }
+        assert!(fs::symlink_metadata(&sym_orphan).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
+        assert!(unrelated.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
