@@ -363,16 +363,6 @@ fn cru_h6_template_fuel_stops_tight_loop() {
 
 #[test]
 fn cru_h6_unique_filter_preserves_python_equality() {
-    let tpl = ChatTemplate::from_source(
-        "{{ messages[0].content | unique | tojson }}|{{ messages[0].content | unique(case_sensitive=true) | tojson }}",
-        false,
-        Dict::new(),
-    )
-    .expect("compile");
-    let items = pyjson::loads(r#"[1, 1.0, true, 0, 0.0, -0.0, false, "A", "a", {"a": 1, "b": 2}, {"b": 2, "a": 1}]"#)
-        .expect("items");
-    let msg = Value::Dict([("role".to_string(), Value::str("user")), ("content".to_string(), items)].into_iter().collect());
-    // Render via template directly using chat messages would coerce content; use tools list which preserves raw JSON values.
     let tpl_tools = ChatTemplate::from_source(
         "{{ tools | unique | tojson }}|{{ tools | unique(case_sensitive=true) | tojson }}",
         false,
@@ -385,7 +375,6 @@ fn cru_h6_unique_filter_preserves_python_equality() {
     .expect("list") else {
         panic!("expected list");
     };
-    let _ = (tpl, msg);
     let opts = RenderOptions { tools: list, ..RenderOptions::default() };
     let rendered = tpl_tools.render(&[], &opts).expect("render unique");
     assert_eq!(
@@ -398,4 +387,122 @@ fn cru_h6_unique_filter_preserves_python_equality() {
     let big_list: Vec<Value> = (0..15_000).map(|i| Value::str(format!("item-{i}"))).collect();
     let big_opts = RenderOptions { tools: big_list, ..RenderOptions::default() };
     assert_eq!(big_tpl.render(&[], &big_opts).expect("large unique"), "15000");
+}
+
+#[test]
+fn r1_h1_tojson_rejects_oversized_separators_and_bounds_output() {
+    let opts = RenderOptions::default();
+
+    // 1. Separators longer than 16 bytes (including 1 MB separator repro) must be rejected before serialization.
+    for src in [
+        "{{ [1, 2] | tojson(separators=['                 ', ':']) }}",
+        "{{ [1, 2] | tojson(separators=[',', '                 ']) }}",
+        "{% set s = ' ' * 1000000 %}{{ range(100000) | tojson(separators=[s, ':']) }}",
+    ] {
+        let tpl = ChatTemplate::from_source(src, false, Dict::new()).expect("compile");
+        assert!(tpl.render(&[], &opts).is_err(), "oversized tojson separator must fail: {src}");
+    }
+
+    // 2. Separators at the exact 16-byte cap still work.
+    let ok_tpl = ChatTemplate::from_source(
+        "{{ {'a': 1, 'b': 2} | tojson(separators=[',               ', ':               ']) }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert!(ok_tpl.render(&[], &opts).is_ok(), "16-byte separators must succeed");
+
+    // 3. Passing a huge iterable as separators must fail quickly via bounded take(3).
+    let huge_iter_tpl =
+        ChatTemplate::from_source("{{ [1, 2] | tojson(separators=range(100000)) }}", false, Dict::new())
+            .expect("compile");
+    assert!(huge_iter_tpl.render(&[], &opts).is_err(), "non-2-tuple separator iterable must fail");
+
+    // 4. Valid indent=16 at depth 100 over 22,000 items (~35 MB JSON) exceeds the streaming output byte cap.
+    let big_out_src = concat!(
+        "{% set ns = namespace(a=range(22000) | list) %}",
+        "{% for _ in range(100) %}{% set ns.a = [ns.a] %}{% endfor %}",
+        "{{ ns.a | tojson(indent=16) | length }}"
+    );
+    let big_out_tpl = ChatTemplate::from_source(big_out_src, false, Dict::new()).expect("compile");
+    let big_err = big_out_tpl
+        .render(&[], &opts)
+        .expect_err("tojson output exceeding streaming byte ceiling must fail before full allocation");
+    match big_err {
+        Error::Template(msg) => {
+            assert!(msg.contains("byte limit") || msg.to_lowercase().contains("fuel"), "unexpected err: {msg}");
+        }
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+}
+
+#[test]
+fn r1_h2_from_jinja_meters_dag_expansion_and_caps_nesting_depth() {
+    let opts = RenderOptions::default();
+
+    // 1. Deep nesting (200 levels > 128 cap) must return an error instead of recursing unboundedly.
+    for tail in [
+        "{{ ns.a | tojson }}",
+        "{{ [ns.a] | unique | length }}",
+        "{{ ns.a }}",
+        "{{ {'k': ns.a} | dictsort(by='value') | length }}",
+        "{{ [ns.a] | sort | length }}",
+    ] {
+        let src = format!(
+            "{{% set ns = namespace(a=[1]) %}}{{% for _ in range(200) %}}{{% set ns.a = [ns.a] %}}{{% endfor %}}{tail}"
+        );
+        let tpl = ChatTemplate::from_source(&src, false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("depth 200 must fail closed for {tail}"));
+        match err {
+            Error::Template(msg) => {
+                assert!(msg.contains("nesting depth"), "expected nesting depth error for {tail}, got: {msg}");
+            }
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+
+    // 2. Doubling DAG (both 18 doublings and the 28-doubling ~536M-leaf repro) must exhaust fuel cleanly.
+    for doublings in [18usize, 28] {
+        for tail in [
+            "{{ ns.a | tojson | length }}",
+            "{{ [ns.a] | unique | length }}",
+            "{{ ns.a }}",
+            "{{ {'k': ns.a} | dictsort(by='value') | length }}",
+            "{{ [ns.a] | sort | length }}",
+        ] {
+            let src = format!(
+                "{{% set ns = namespace(a=[1, 1]) %}}{{% for _ in range({doublings}) %}}{{% set ns.a = [ns.a, ns.a] %}}{{% endfor %}}{tail}"
+            );
+            let tpl = ChatTemplate::from_source(&src, false, Dict::new()).expect("compile");
+            let err = tpl
+                .render(&[], &opts)
+                .expect_err(&format!("DAG ({doublings} doublings) must hit fuel limit for {tail}"));
+            match err {
+                Error::Template(msg) => {
+                    assert!(
+                        msg.to_lowercase().contains("fuel"),
+                        "expected out-of-fuel for doublings={doublings} {tail}, got: {msg}"
+                    );
+                }
+                other => panic!("expected Error::Template for doublings={doublings} {tail}, got: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn r1_h1_pyjson_dumps_with_limit_enforces_bytes_and_depth() {
+    let opts = pyjson::DumpOptions::python(false);
+    let val = pyjson::loads(r#"{"a": [1, 2, 3, 4, 5]}"#).expect("parse");
+    let exact = pyjson::dumps_with(&val, &opts).expect("dumps");
+    assert_eq!(pyjson::dumps_with_limit(&val, &opts, exact.len(), 16).expect("at exact cap"), exact);
+    let too_big = pyjson::dumps_with_limit(&val, &opts, exact.len() - 1, 16).expect_err("cap - 1 must fail");
+    assert!(too_big.is_output_too_large(), "{too_big:?}");
+
+    let mut deep = Value::Int(1);
+    for _ in 0..20 {
+        deep = Value::List(vec![deep]);
+    }
+    let too_deep = pyjson::dumps_with_limit(&deep, &opts, 1024, 16).expect_err("depth 20 > 16 must fail");
+    assert!(too_deep.is_too_deep(), "{too_deep:?}");
 }

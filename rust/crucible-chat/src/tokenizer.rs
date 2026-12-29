@@ -254,7 +254,7 @@ impl SegmentTokenizer {
 }
 
 fn is_single_normal_filename(name: &str) -> bool {
-    if name.is_empty() || name.contains('/') || name.contains('\\') {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
         return false;
     }
     let mut comps = Path::new(name).components();
@@ -406,5 +406,14 @@ mod tests {
         assert_eq!(find_tiktoken_vocab(&dir), Some(dir.join("vocab.tiktoken")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_l1_is_single_normal_filename_rejects_nul_byte() {
+        assert!(!is_single_normal_filename("vocab\0.tiktoken"));
+        assert!(!is_single_normal_filename("../escape.tiktoken"));
+        assert!(!is_single_normal_filename("sub/vocab.tiktoken"));
+        assert!(!is_single_normal_filename(r"sub\vocab.tiktoken"));
+        assert!(is_single_normal_filename("vocab.tiktoken"));
     }
 }

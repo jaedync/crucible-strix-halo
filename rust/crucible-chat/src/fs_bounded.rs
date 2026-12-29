@@ -27,8 +27,14 @@ pub const CONFIG_JSON_LIMITS: LoadLimits = LoadLimits::bounded(500_000, 64 << 20
 
 #[cfg(all(unix, target_os = "macos"))]
 const OPEN_NONBLOCK_CLOEXEC: i32 = 0x0004 | 0x0100_0000;
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 const OPEN_NONBLOCK_CLOEXEC: i32 = 0x0800 | 0x0008_0000;
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+compile_error!("fs_bounded: verify O_NONBLOCK | O_CLOEXEC constants for this Unix target");
 
 const ERRNO_EISDIR: i32 = 21;
 const ERRNO_EINVAL: i32 = 22;

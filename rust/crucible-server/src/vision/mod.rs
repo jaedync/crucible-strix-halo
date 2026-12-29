@@ -190,17 +190,22 @@ pub const TOWER_MISSING: &str = concat!(
 );
 pub const DECODE_ERROR: &str = "The image could not be decoded.";
 
-fn read_json(path: &Path) -> Option<Value> {
-    let text = crucible_chat::fs_bounded::read_regular_utf8_bounded(path, crate::cli::mtp_fetch::MAX_INDEX_BYTES).ok()?;
-    crucible_chat::pyjson::loads(&text).ok()
+const VISION_INDEX_JSON_LIMITS: crucible_chat::pyjson::LoadLimits =
+    crucible_chat::pyjson::LoadLimits::bounded(1_500_000, 192 << 20);
+
+fn read_json_with_limits(path: &Path, limits: crucible_chat::pyjson::LoadLimits) -> Option<Value> {
+    let text =
+        crucible_chat::fs_bounded::read_regular_utf8_bounded(path, crate::cli::mtp_fetch::MAX_INDEX_BYTES).ok()?;
+    crucible_chat::pyjson::loads_with_limits(&text, crucible_chat::pyjson::LoadOptions::default(), limits).ok()
 }
 
 /// hy4_format.is_hy4: the config (config.json, or config.k8.json of a K4-MC pack) names model_type hy_v4_flash.
 pub fn is_hy4(folder: &Path) -> bool {
-    let k4mc = read_json(&folder.join("crucible_pack.json"))
+    let k4mc = read_json_with_limits(&folder.join("crucible_pack.json"), crucible_chat::fs_bounded::CONFIG_JSON_LIMITS)
         .is_some_and(|pack| pack.get("format").and_then(Value::as_str) == Some("hy4-exl3-mc"));
     let config = folder.join(if k4mc { "config.k8.json" } else { "config.json" });
-    read_json(&config).is_some_and(|config| config.get("model_type").and_then(Value::as_str) == Some("hy_v4_flash"))
+    read_json_with_limits(&config, crucible_chat::fs_bounded::CONFIG_JSON_LIMITS)
+        .is_some_and(|config| config.get("model_type").and_then(Value::as_str) == Some("hy_v4_flash"))
 }
 
 /// tower_fault: TOWER_MISSING when --vision cannot run on this folder, else None. Reads the index only.
@@ -232,7 +237,7 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if checkpoint.join("vision_k6.safetensors").exists() {
         return None;
     }
-    let index = read_json(&checkpoint.join("model.safetensors.index.json"))?;
+    let index = read_json_with_limits(&checkpoint.join("model.safetensors.index.json"), VISION_INDEX_JSON_LIMITS)?;
     let names = index.get("weight_map")?.as_dict()?;
     if names.contains_key("model.visual.blocks.0.attn.qkv.weight")
         && !names.contains_key("model.visual.blocks.0.attn.q_proj.trellis")
@@ -403,6 +408,8 @@ impl VisionSettings {
                 if unit != base.unit {
                     return Err("vision: family.unit does not match the image token".into());
                 }
+            } else if base.layout != VisionLayout::DeepseekV41 {
+                return Err("vision: only deepseekv41 layout supports positive downsample_ratio".into());
             } else if unit <= 0 || per_image_max_tokens < 4 {
                 return Err("vision: deepseekv41 family requires positive unit and per_image_max_tokens >= 4".into());
             }

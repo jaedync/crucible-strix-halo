@@ -172,3 +172,56 @@ fn cru_m8_deepseekv41_image_token_id_10_and_200092_do_not_collide_with_nemochonk
         assert_eq!(restored, settings, "VisionSettings round-trip must not clamp or reclassify DeepSeek-V4.1");
     }
 }
+
+#[test]
+fn r1_m1_vision_settings_rejects_positive_downsample_ratio_for_non_deepseek_layout() {
+    for layout in ["qwen_grid", "glm_canvas", "pixtral_rows", "muse_patches"] {
+        let raw = format!(
+            r#"{{"family": {{"layout": "{layout}", "downsample_ratio": 3, "per_image_max_tokens": 16}}}}"#
+        );
+        let val = crucible_chat::pyjson::loads(&raw).expect("parse json");
+        let err = VisionSettings::from_value(&val)
+            .expect_err(&format!("positive downsample_ratio must be rejected for layout {layout}"));
+        assert!(err.contains("downsample_ratio"), "unexpected error for {layout}: {err}");
+    }
+}
+
+#[test]
+fn r1_m2_vision_read_json_enforces_structural_node_limits() {
+    // 1. Pathological dense config.json (> 500,000 nodes) must be rejected by is_hy4.
+    let cfg_dir = temp_dir("vision-dense-cfg");
+    let mut dense_cfg = String::with_capacity(1_200_000);
+    dense_cfg.push_str(r#"{"model_type":"hy_v4_flash","pad":["#);
+    for i in 0..260_000 {
+        if i > 0 {
+            dense_cfg.push(',');
+        }
+        dense_cfg.push_str("[0]");
+    }
+    dense_cfg.push_str("]}");
+    std::fs::write(cfg_dir.join("config.json"), &dense_cfg).expect("write dense cfg");
+    assert!(
+        !crucible_server::vision::is_hy4(&cfg_dir),
+        "vision::is_hy4 must fail closed on dense JSON exceeding CONFIG_JSON_LIMITS"
+    );
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+
+    // 2. Pathological dense model.safetensors.index.json (> 1,500,000 nodes) must be rejected by tower_fault.
+    let idx_dir = temp_dir("vision-dense-idx");
+    let mut dense_idx = String::with_capacity(3_400_000);
+    dense_idx.push_str(r#"{"weight_map":{"model.visual.blocks.0.attn.qkv.weight":"a"},"pad":["#);
+    for i in 0..800_000 {
+        if i > 0 {
+            dense_idx.push(',');
+        }
+        dense_idx.push_str("[0]");
+    }
+    dense_idx.push_str("]}");
+    std::fs::write(idx_dir.join("model.safetensors.index.json"), &dense_idx).expect("write dense idx");
+    assert_eq!(
+        crucible_server::vision::tower_fault(&idx_dir),
+        None,
+        "vision::tower_fault must fail closed on dense index JSON exceeding structural limits"
+    );
+    let _ = std::fs::remove_dir_all(&idx_dir);
+}
