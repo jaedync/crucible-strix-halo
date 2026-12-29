@@ -1077,7 +1077,7 @@ fn deepseek_stream_parser_with_ignore_eos_continues_past_eos_in_all_phases() {
         (format!("plan{EOS} more"), format!("plan{EOS} more"), String::new(), vec![]),
         (format!("{THINK_END}Hello{EOS} world"), String::new(), format!("Hello{EOS} world"), vec![]),
         (format!("plan{THINK_END}{call}"), "plan".into(), String::new(), edit.clone()),
-        (format!("plan{THINK_END}{call}{EOS} tail"), "plan".into(), String::new(), edit),
+        (format!("plan{THINK_END}{call}{EOS} tail"), "plan".into(), format!("{EOS} tail"), edit),
         (format!("{THINK_END}{fallback}"), String::new(), fallback, vec![]),
     ] {
         for by_byte in [false, true] {
@@ -1712,21 +1712,111 @@ fn split_bytes(bytes: &[u8], cuts: &[f64]) -> Vec<Vec<u8>> {
     out
 }
 
+/// If `text` (before EOS) enters a DSML block where a stray `<parameter>` outside any `<invoke>` hits a
+/// block-close tag before `</parameter>`, return the byte offset right after that block-close.
+/// The streaming parser terminates the stray parameter at block-close (CRU-H15.1), while whole-reply
+/// `parse_dsml_reply` scans across block-close to the next `</parameter>`.
+fn stray_param_block_close_end(text: &str, thinking: bool) -> Option<usize> {
+    use crucible_chat::deepseekv41::dsml;
+    let pre_eos = text.split(EOS).next().unwrap_or(text);
+    let mut base = 0usize;
+    if thinking {
+        if let Some(te) = pre_eos.find(THINK_END) {
+            if dsml::block_tag(pre_eos, 0, te, false).is_none() {
+                base = te + THINK_END.len();
+            }
+        }
+    }
+    let open = dsml::block_tag(pre_eos, base, pre_eos.len(), false)?;
+    let mut pos = open.end;
+    let mut in_invoke = false;
+    let open_mark = format!("<{DSML}");
+    let close_mark = format!("</{DSML}");
+    while pos < pre_eos.len() {
+        let Some(rel) = pre_eos[pos..].find('<') else { break };
+        let at = pos + rel;
+        let tail = &pre_eos[at..];
+        if dsml::block_tag(pre_eos, at, pre_eos.len(), true).is_some_and(|s| s.start == at) {
+            return None;
+        }
+        if let Some(after_mark) = tail.strip_prefix(&close_mark) {
+            let after = after_mark.strip_prefix(' ').unwrap_or(after_mark);
+            if after.starts_with("invoke>") {
+                in_invoke = false;
+                pos = at + close_mark.len();
+                continue;
+            }
+        }
+        if let Some(after_mark) = tail.strip_prefix(&open_mark) {
+            let after = after_mark.strip_prefix(' ').unwrap_or(after_mark);
+            if after.starts_with("invoke") {
+                if let Some(gt) = tail.find('>') {
+                    let header = &tail[..=gt];
+                    if !header.contains('\n')
+                        && header.contains("name=\"")
+                        && !header.contains("name=\"\"")
+                        && header.matches('"').count() >= 2
+                    {
+                        in_invoke = true;
+                        pos = at + gt + 1;
+                        continue;
+                    }
+                }
+            } else if after.starts_with("parameter") {
+                if let Some(gt) = tail.find('>') {
+                    let header = &tail[..=gt];
+                    let has_name = header.contains("name=\"") && !header.contains("name=\"\"");
+                    let has_string = header.contains("string=\"true\"") || header.contains("string=\"false\"");
+                    if !header.contains('\n') && has_name && has_string {
+                        let body_start = at + gt + 1;
+                        let pclose = dsml::param_close(pre_eos, body_start);
+                        if !in_invoke {
+                            if let Some(b) = dsml::block_tag(pre_eos, body_start, pre_eos.len(), true) {
+                                if pclose.is_none_or(|p| b.start < p.start) {
+                                    return Some(b.end);
+                                }
+                            }
+                        }
+                        if let Some(p) = pclose {
+                            pos = p.end;
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        pos = at + 1;
+    }
+    None
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
 
-    /// With ignore_eos, the end marker is text like any other unknown tag, for each split.
+    /// With ignore_eos, the end marker is text like any other unknown tag, for each split;
+    /// without ignore_eos, the stream stops at the first EOS marker.
     #[test]
     fn ignored_eos_is_plain_text_for_the_stream_parser(text in dsml_strategy(), thinking in any::<bool>()) {
         let plain = |text: &str| text.replace(EOS, "<｜other｜>");
         let parser = DeepseekV41StreamParser::new(thinking, DsmlTools::from_tools(&sample_tools()));
-        let other = stream_reply(parser.clone(), &plain(&text), false);
-        prop_assert!(!other.3);
+        let ignored_other = stream_reply(parser.clone().with_ignore_eos(true), &plain(&text), false);
+        prop_assert!(!ignored_other.3);
+        let before_eos = text.split(EOS).next().unwrap_or(&text);
+        let normal_prefix = stream_reply(parser.clone(), before_eos, false);
+        prop_assert!(!normal_prefix.3);
         for by_byte in [false, true] {
             let (reasoning, content, calls, stopped) =
                 stream_reply(parser.clone().with_ignore_eos(true), &text, by_byte);
             let calls: Vec<_> = calls.into_iter().map(|(name, args)| (plain(&name), plain(&args))).collect();
-            prop_assert_eq!(&(plain(&reasoning), plain(&content), calls, stopped), &other);
+            prop_assert_eq!(&(plain(&reasoning), plain(&content), calls, stopped), &ignored_other);
+
+            let (norm_r, norm_c, norm_calls, norm_stopped) = stream_reply(parser.clone(), &text, by_byte);
+            prop_assert_eq!(norm_stopped, text.contains(EOS));
+            prop_assert_eq!(
+                (norm_r, norm_c, norm_calls),
+                (normal_prefix.0.clone(), normal_prefix.1.clone(), normal_prefix.2.clone())
+            );
         }
     }
 
@@ -1771,15 +1861,30 @@ proptest! {
         d_char.extend(f_char.tail_tool_calls);
 
         // Also compare with batch parse_dsml_reply!
-        let batch = parse_dsml_reply(&text, thinking, &catalog);
-        let batch_calls: Vec<(String, String)> =
-            batch.calls.into_iter().map(|c| (c.name, c.arguments)).collect();
+        if let Some(cut) = stray_param_block_close_end(&text, thinking) {
+            let pre_eos = text.split(EOS).next().unwrap_or(&text);
+            let batch_prefix = parse_dsml_reply(&pre_eos[..cut], thinking, &catalog);
+            let batch_prefix_calls: Vec<(String, String)> =
+                batch_prefix.calls.into_iter().map(|c| (c.name, c.arguments)).collect();
+            prop_assert_eq!(&f_whole.reasoning_content, &batch_prefix.reasoning);
+            prop_assert_eq!(call_pairs(&f_whole.tool_calls), batch_prefix_calls);
+            if f_whole.tool_calls.is_empty() {
+                let expected = format!("{}{}", batch_prefix.content, &pre_eos[cut..]);
+                prop_assert_eq!(&f_whole.content, &expected);
+            } else {
+                prop_assert_eq!(&f_whole.content, &batch_prefix.content);
+            }
+        } else {
+            let batch = parse_dsml_reply(&text, thinking, &catalog);
+            let batch_calls: Vec<(String, String)> =
+                batch.calls.into_iter().map(|c| (c.name, c.arguments)).collect();
+            prop_assert_eq!(&f_whole.reasoning_content, &batch.reasoning);
+            prop_assert_eq!(&f_whole.content, &batch.content);
+            prop_assert_eq!(call_pairs(&f_whole.tool_calls), batch_calls);
+        }
 
         prop_assert_eq!(stopped_whole, stopped_rand);
         prop_assert_eq!(stopped_whole, stopped_char);
-        prop_assert_eq!(&f_whole.reasoning_content, &batch.reasoning);
-        prop_assert_eq!(&f_whole.content, &batch.content);
-        prop_assert_eq!(call_pairs(&f_whole.tool_calls), batch_calls);
         prop_assert_eq!(&f_whole.reasoning_content, &f_rand.reasoning_content);
         prop_assert_eq!(&f_whole.content, &f_rand.content);
         prop_assert_eq!(&r_rand, &f_rand.reasoning_content);
@@ -2017,5 +2122,111 @@ fn v41_engram_compressed_token_map_matches_upstream_rules() {
             "de40bcdd71f24430ba82752ef385093be962adbf845a1c97db39161597d5dc28",
             "Rust Engram map must match upstream Python engram.py bit-for-bit across all 129,280 tokens"
         );
+    }
+}
+
+fn collect_deepseek_bytes(
+    parser: &mut DeepseekV41StreamParser,
+    text: &str,
+    chunk_size: usize,
+) -> (String, String, Vec<(String, String)>) {
+    let (mut reasoning, mut content, mut deltas) = (String::new(), String::new(), Vec::new());
+    let chunks: Vec<&[u8]> = if chunk_size == 0 {
+        vec![text.as_bytes()]
+    } else {
+        text.as_bytes().chunks(chunk_size).collect()
+    };
+    for chunk in chunks {
+        let delta = parser.feed_bytes(chunk);
+        reasoning.push_str(&delta.reasoning_content);
+        content.push_str(&delta.content);
+        deltas.extend(delta.tool_calls);
+    }
+    let done = parser.finish("stop");
+    reasoning.push_str(&done.tail_reasoning_content);
+    content.push_str(&done.tail_content);
+    deltas.extend(done.tail_tool_calls);
+    assert_eq!(join_stream_deltas(&deltas), call_pairs(&done.tool_calls));
+    (reasoning, content, call_pairs(&done.tool_calls))
+}
+
+#[test]
+fn stray_unclosed_parameter_ends_at_block_close_and_preserves_prose() {
+    let catalog = DsmlTools::from_tools(&sample_tools());
+    let text = format!(
+        "{CALLS_OPEN}\n<{DSML} parameter name=\"path\" string=\"true\">never closed\n{CALLS_CLOSE}\nAfter prose with <and> markers."
+    );
+    for chunk_size in [0usize, 1, 2, 3, 5, 8, 13, 64] {
+        let mut parser = DeepseekV41StreamParser::new(false, catalog.clone());
+        let chunks: Vec<&[u8]> = if chunk_size == 0 {
+            vec![text.as_bytes()]
+        } else {
+            text.as_bytes().chunks(chunk_size).collect()
+        };
+        let mut streamed = String::new();
+        for chunk in chunks {
+            streamed.push_str(&parser.feed_bytes(chunk).content);
+        }
+        assert_eq!(streamed, text, "block close and trailing prose stream before finish (chunk_size {chunk_size})");
+        let done = parser.finish("stop");
+        assert_eq!(done.tail_content, "", "chunk_size {chunk_size}");
+        assert_eq!(done.content, text, "chunk_size {chunk_size}");
+        assert!(done.tool_calls.is_empty(), "chunk_size {chunk_size}");
+    }
+    for split in 0..=text.len() {
+        let mut parser = DeepseekV41StreamParser::new(false, catalog.clone());
+        let mut content = parser.feed_bytes(&text.as_bytes()[..split]).content;
+        content.push_str(&parser.feed_bytes(&text.as_bytes()[split..]).content);
+        let done = parser.finish("stop");
+        assert_eq!(content, text, "byte split {split}");
+        assert_eq!(done.content, text, "byte split {split}");
+        assert!(done.tool_calls.is_empty(), "byte split {split}");
+    }
+
+    // Stray unclosed parameter followed by block-close must not scan across block-close to a later </parameter>.
+    let post_block_tag = format!(
+        "{CALLS_OPEN}\n<{DSML} parameter name=\"path\" string=\"true\">unclosed{CALLS_CLOSE}<{DSML} parameter name=\"path\" string=\"true\">a.rs</{DSML} parameter>\n<{DSML} invoke name=\"edit_file\">\n"
+    );
+    for chunk_size in [0usize, 1, 2, 3, 7] {
+        let mut parser = DeepseekV41StreamParser::new(false, catalog.clone());
+        let (_, content, calls) = collect_deepseek_bytes(&mut parser, &post_block_tag, chunk_size);
+        assert_eq!(content, post_block_tag, "chunk_size {chunk_size}");
+        assert!(calls.is_empty(), "post-block invoke must not parse as a call (chunk_size {chunk_size})");
+    }
+
+    // Same boundary when one valid call precedes the stray unclosed parameter.
+    let one_call_stray = format!(
+        "Before.{CALLS_OPEN}\n<{DSML} invoke name=\"ping\"></{DSML} invoke>\n<{DSML} parameter name=\"x\" string=\"true\">unclosed{CALLS_CLOSE}\nAfter prose</{DSML} parameter><{DSML} invoke name=\"edit_file\">"
+    );
+    for chunk_size in [0usize, 1, 2, 3, 7] {
+        let mut parser = DeepseekV41StreamParser::new(false, catalog.clone()).with_ignore_eos(true);
+        let (_, content, calls) = collect_deepseek_bytes(&mut parser, &one_call_stray, chunk_size);
+        assert_eq!(calls, [(String::from("ping"), String::from("{}"))], "chunk_size {chunk_size}");
+        assert!(content.starts_with("Before."), "chunk_size {chunk_size}: {content:?}");
+        assert!(content.contains("After prose"), "chunk_size {chunk_size}: {content:?}");
+    }
+}
+
+#[test]
+fn ignore_eos_keeps_post_call_text_and_normal_eos_still_stops() {
+    let catalog = DsmlTools::from_tools(&sample_tools());
+    let call = format!("{CALLS_OPEN}\n<{DSML} invoke name=\"ping\"></{DSML} invoke>\n{CALLS_CLOSE}");
+    for before in ["", "Before."] {
+        let tail = format!("{EOS} tail after calls");
+        let text = format!("{before}{call}{tail}");
+        let expected_content = format!("{before}{tail}");
+        for chunk_size in [0usize, 1, 2, 3, 7, 64] {
+            let mut parser =
+                DeepseekV41StreamParser::new(false, catalog.clone()).with_ignore_eos(true);
+            let (_, content, calls) = collect_deepseek_bytes(&mut parser, &text, chunk_size);
+            assert!(!parser.stopped(), "chunk_size {chunk_size}");
+            assert_eq!(content, expected_content, "chunk_size {chunk_size}");
+            assert_eq!(calls, [(String::from("ping"), String::from("{}"))], "chunk_size {chunk_size}");
+        }
+        let mut normal = DeepseekV41StreamParser::new(false, catalog.clone());
+        let (_, normal_content, normal_calls) = collect_deepseek_bytes(&mut normal, &text, 3);
+        assert!(normal.stopped());
+        assert_eq!(normal_content, before);
+        assert_eq!(normal_calls, [(String::from("ping"), String::from("{}"))]);
     }
 }

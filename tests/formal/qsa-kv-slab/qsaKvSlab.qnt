@@ -1595,7 +1595,7 @@ module qsaKvSlab {
     }
   }
 
-  // 2. PrefillChunk (prefill_batch_plan.h:41-92, batch_session_prefill.h:244-248, CanonicalizeCompleted qwen4_kv_pool.h:557-560)
+  // 2. PrefillChunk (prefill_batch_plan.h:41-92, batch_session_prefill.h:247-251, CanonicalizeCompleted qwen4_kv_pool.h:557-560)
   action prefillChunk(slot: int): bool = all {
     st.slots.get(slot).active,
     st.slots.get(slot).phase == "prefill",
@@ -2135,7 +2135,7 @@ module qsaKvSlab {
     st' = finalizeOrFail(st, injectFreeFail),
   }
 
-  // 8c. StopSharing (qwen4_kv_pool.h:551-554, batch_session_publish.h:46,104, batch_session_open.h:607) and
+  // 8c. StopSharing (qwen4_kv_pool.h:551-554, batch_session_publish.h:46,104, batch_session_open.h:611) and
   // PromotePdRestoredSlot (qwen4_kv_pool.h:545-548, conversation_snapshot.h:664-665).
   action stopSharing(slot: int): bool = all {
     ALLOW_SHARING_OPS,

@@ -1,7 +1,7 @@
 {
   "spec": "specDecoderMtp.qnt",
   "quint": "0.33.1",
-  "syncCommit": "8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5",
+  "syncCommit": "ac99b3f8bbae44dff448ff64afdde84bf6f65d63",
   "invariants": [
     "mtpContiguous",
     "acceptedBounds",
@@ -49,7 +49,7 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "Check the 15 header invariants that hold at commit 8dd7a77. Test the Fork stale-held MTP gap finding separately.",
+      "why": "Check the 15 header invariants that hold at commit ac99b3f. Test the Fork stale-held MTP gap finding separately.",
       "invariants": [
         "acceptedBounds",
         "exactTruncate",

@@ -58,14 +58,14 @@ The defect remains a genuine `BatchSpecDecoderT` and `BatchMtpSlots` contract br
 
 1. Open donor request `id1` on slot 0 with prompt length 4, `mtp_prefix = 0`, and `have_carry = true`.
 2. Store `MtpHeld{4, 0}` on slot 1 with `Restored(1, MtpHeld{4, 0})` or a prior `Settle(1, 4)`.
-3. Open sibling `id2` on slot 1 through `BatchSession::OpenFork` (`engine/serve/batch_session_open.h:543,549,568-570`).
-4. `OpenFork` selects slot 1 and calls `engine_.Reset()`, clearing the device MTP cache without clearing `held_[1]`.
+3. Open sibling `id2` on slot 1 through `BatchSession::OpenFork` (`engine/serve/batch_session_open.h:543,553-554,572-574`) without `cache_.overwrite` wired, or invoke `BatchSpecDecoderT::Open` plus `Fork` directly after `engine_.Reset()`.
+4. `engine_.Reset()` clears the device MTP cache while `held_[1]` remains set if `cache_.overwrite` is unset.
 5. `BatchSpecDecoderT::Open` (`engine/serve/batch_spec_warmup.h:60-82`) matches `MtpContinues`, sets `mpos = 3` and `continued = true`, and skips `ResetMtp()`.
 6. `BatchSpecDecoderT::Fork` (`engine/serve/batch_spec_decoder.h:285-289`) copies `carry_[0]` to `carry_[1]` and leaves `mpos = 3` and `continued = true` active.
 
 - **Harm:** Sibling slot 1 violates `Fork`'s documented contract that the MTP cache starts empty. `Live(1, 4)` and `State::Full()` report a full prefix while device MTP rows `[0..2]` are uninitialized. The next `Propose` feeds MTP at position `3` (`devMtpGap`), and a later `Close` plus `Settle` publishes corrupted MTP history to cache.
 - **Live repro:** Conformance replay reproduces both failure modes live on unmodified `BatchSpecDecoderT`, including `witnessForkStaleHeld` and `witnessForkStaleGap`. It confirms 11 stale `Live()` reads on an empty MTP cache and 6 gap-flagged replay steps across 5 out-of-order MTP feeds.
-- **Proposed fix:** In `BatchSpecDecoderT::Fork` (`engine/serve/batch_spec_decoder.h:285-289`), check `if (s.mpos != 0 || s.continued)` and call `engine_.SelectStream(s.slot); engine_.ResetMtp();` first. Then set `s.mpos = 0`, `s.origin = std::max(s.cached, s.mtp_start)`, and `s.continued = false`, and zero `carry_[s.slot]` when `!donor.have_carry`. In `BatchSession::OpenFork`, also call `if (cache_.overwrite) cache_.overwrite(slot);` before `engine_.Reset()`, matching `LeaveSlotState` (`engine/serve/batch_session_open.h:227`). Under `fixed` (`AT_SYNC = false`), all 16 safety invariants pass exhaustively.
+- **Proposed fix:** In `BatchSpecDecoderT::Fork` (`engine/serve/batch_spec_decoder.h:285-289`), check `if (s.mpos != 0 || s.continued)` and call `engine_.SelectStream(s.slot); engine_.ResetMtp();` first. Then set `s.mpos = 0`, `s.origin = std::max(s.cached, s.mtp_start)`, and `s.continued = false`, and zero `carry_[s.slot]` when `!donor.have_carry`. `BatchSession::OpenFork` calls `if (cache_.overwrite) cache_.overwrite(slot);` before `engine_.Reset()` at `engine/serve/batch_session_open.h:553-554`, matching `LeaveSlotState` (`engine/serve/batch_session_open.h:227`). Under `fixed` (`AT_SYNC = false`), all 16 safety invariants pass exhaustively.
 
 ## Bounds and assumptions
 

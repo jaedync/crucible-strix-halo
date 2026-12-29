@@ -636,6 +636,10 @@ class Engine {
   void DFlashStart(int slot, int prompt_end) { dflash2_->Reset(slot, prompt_end); }
   bool DFlashExtend(int slot, int prompt_end, int live) { return dflash2_->ExtendWindow(slot, prompt_end, live); }
   bool HasDFlash2() const { return dflash2_ != nullptr; }
+  void SetDFlashTapSink(float* device_aux, int cap_rows, int skip_rows = 0) noexcept {
+    dflash_tap_sink_ = device_aux; dflash_tap_cap_ = cap_rows; dflash_tap_skip_ = skip_rows;
+  }
+  void ClearDFlashTapSink() noexcept { SetDFlashTapSink(nullptr, 0, 0); }
   void DFlashCommit(int pos0, int count, int row_offset = 0) {
     if (!dflash2_) return;
     const bool standalone = prof_ && marks_.empty();
@@ -2393,6 +2397,7 @@ class Engine {
         dflash2_->CaptureMixed(li - 1, x_, 1, false, false);
         if (prof_) Mark("dflash_tap");
       }
+      if (li > 0 && dflash_tap_sink_) CaptureDFlashTapSink(li - 1, x_, 1, false);
 #endif
       BlockMoe(li, L, G, R);
       return;
@@ -2575,6 +2580,7 @@ class Engine {
       dflash2_->CaptureMixed(li - 1, x_, R, false, false);
       if (prof_) Mark("dflash_tap");
     }
+    if (li > 0 && li < kLayers && dflash_tap_sink_) CaptureDFlashTapSink(li - 1, x_, R, false);
 #endif
 #ifdef QWEN4_MODEL_TARGET
     const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
@@ -4206,6 +4212,10 @@ class Engine {
   void FreePrefillPlans(bool oldest_only);
   void PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, int pos0, bool cache_only = false,
                     int first = 0);
+#ifdef QWEN4_MODEL_TARGET
+  void CaptureDFlashTapSink(int target_layer, const void* X, int R, bool x_fp16) const;
+  void CapturePrefillMixedTap(int li, int R, bool half_x);
+#endif
   void PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x);
   void PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<int>& offsets, const std::vector<int>& pos0s,
                 int R, float* H, int ldh);
@@ -4913,6 +4923,8 @@ class Engine {
   std::unique_ptr<qwen4::DFlash2Drafter> dflash2_;
   qwen4::DFlashGraphRuntime draft_graph_;
   int prefill_draft_skip_ = 0;
+  float* dflash_tap_sink_ = nullptr;
+  int dflash_tap_cap_ = 0, dflash_tap_skip_ = 0;
 #endif
   float* hc_huff_inv_ = nullptr;
   float* hc_huff_t_ = nullptr;

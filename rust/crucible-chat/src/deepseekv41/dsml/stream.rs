@@ -1,8 +1,8 @@
 //! The standalone incremental parser of a reply. Each chunk split of one text gives the same result.
 use super::catalog::DsmlTools;
 use super::markup::{
-    floor_char_boundary, next_structural_event_resume, param_close, partial_suffix, BlockEvent, Markers, ParamHead,
-    PARAM_CLOSE_LOOKBACK,
+    block_tag, floor_char_boundary, next_structural_event_resume, param_close, partial_suffix, BlockEvent, Markers,
+    ParamHead, PARAM_CLOSE_LOOKBACK,
 };
 use super::prose::{Boundary, DsmlProse, ProseMode};
 use super::values::{lenient_param_value, write_arg_fragment};
@@ -11,6 +11,9 @@ use crate::tools::new_call_id;
 use crate::tools::output::tool_calls_delta;
 use crate::value::{Dict, Value};
 use std::collections::HashSet;
+
+// Covers the longest closing block tag plus one separating space, so a split tag is rescanned on the next chunk.
+const CLOSE_LOOKBACK: usize = PARAM_CLOSE_LOOKBACK + 8;
 
 /// Incremental deltas produced by one `feed` / `feed_bytes` call on [`DeepseekV41StreamParser`].
 #[derive(Clone, Debug, Default)]
@@ -319,6 +322,17 @@ impl DeepseekV41StreamParser {
                     return;
                 }
                 StreamPhase::AfterCalls => {
+                    if self.ignore_eos {
+                        if !self.buf.is_empty() {
+                            let piece = std::mem::take(&mut self.buf);
+                            self.content.push_str(&piece);
+                            delta.content.push_str(&piece);
+                        }
+                        if finished {
+                            self.phase = StreamPhase::Done;
+                        }
+                        return;
+                    }
                     if self.eos_seen || finished {
                         self.buf.clear();
                         self.phase = StreamPhase::Done;
@@ -346,15 +360,32 @@ impl DeepseekV41StreamParser {
         loop {
             if let Some(from) = self.skip_param_from {
                 let search_from = self.param_close_scan.max(from);
-                let Some(close) = param_close(&self.buf, search_from) else {
-                    self.param_close_scan =
-                        floor_char_boundary(&self.buf, self.buf.len().saturating_sub(PARAM_CLOSE_LOOKBACK)).max(from);
-                    return false;
-                };
-                self.skip_param_from = None;
-                self.param_close_scan = close.end;
-                self.scan_pos = close.end;
-                continue;
+                match (
+                    param_close(&self.buf, search_from),
+                    block_tag(&self.buf, search_from, self.buf.len(), true),
+                ) {
+                    (Some(param), Some(block)) if block.start < param.start => {
+                        self.skip_param_from = None;
+                        self.scan_pos = block.start;
+                        continue;
+                    }
+                    (Some(param), _) => {
+                        self.skip_param_from = None;
+                        self.param_close_scan = param.end;
+                        self.scan_pos = param.end;
+                        continue;
+                    }
+                    (None, Some(block)) => {
+                        self.skip_param_from = None;
+                        self.scan_pos = block.start;
+                        continue;
+                    }
+                    (None, None) => {
+                        self.param_close_scan =
+                            floor_char_boundary(&self.buf, self.buf.len().saturating_sub(CLOSE_LOOKBACK)).max(from);
+                        return false;
+                    }
+                }
             }
             if let Some(ref mut inv) = self.active {
                 if let Some(param) = inv.pending_param.clone() {

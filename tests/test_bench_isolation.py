@@ -87,6 +87,8 @@ def scan(root=ROOT):
 # span and compares logits. It reads 2 internals, the save and the restore of the conversation state.
 # tests/qualification/kld_qwen4.hip (2026-12-27) needs Engine: it is the offline reference driver and must run the
 # production prompt and decode passes. It reads no internals.
+# bench/qwen4_tap_dump.hip (2026-12-29) needs Engine: it is the offline Qwen4 DFlash2 tap dumper (sibling of
+# bench/mtp_dump.hip) and must run the production prompt prefill pass. It reads no internals.
 # Targets: main 13 after S2, internal 0 and
 # schedule 0; engine only down.
 ALLOWED = {
@@ -119,6 +121,7 @@ ALLOWED = {
     'bench/qsa_engine_long.hip': {'main': 1, 'engine': 1, 'internal': 6, 'schedule': 1},
     'bench/qsa_spec_long.hip': {'engine': 1, 'internal': 6},
     'bench/qsa_trace.hip': {'engine': 1, 'internal': 2},
+    'bench/qwen4_tap_dump.hip': {'engine': 1},
     'bench/quality_decode.hip': {'engine': 1},
     'bench/quality_dispatch.hip': {'engine': 1, 'internal': 2},
     'bench/quality_startup.hip': {'engine': 1, 'internal': 3},

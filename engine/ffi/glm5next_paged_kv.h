@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -251,40 +253,113 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
     return out;
   }
 
-  // Replaces old_seq_id with a new sequence (for example when images arrive late). Checks the capacity before it
-  // releases old_seq_id, so a refusal leaves that sequence intact. If the open fails after the release, old_released is
-  // true and the caller must fail the request.
+  // Replaces old_seq_id with a new sequence (for example when images arrive late). Validates slot/sequence
+  // preconditions and guarantees capacity before releasing old_seq_id, without running premature contraction
+  // or spill eviction between release and open.
   template <class ResetFn>
   Glm5NextPagedReopenResult ReopenSequence(int slot_idx, uint64_t req_id, uint64_t old_seq_id, uint64_t new_seq_id,
                                            const StateTenant& base_tenant, std::span<const int> prompt_ids,
                                            const std::vector<Image>& imgs, uint32_t max_new_tokens,
                                            std::string_view cache_control, bool allow_hit, ResetFn&& before_open) {
     Glm5NextPagedReopenResult res;
+    if (slot_idx < 0 || size_t(slot_idx) >= MaxSlots() || new_seq_id == 0 || prompt_ids.empty() ||
+        prompt_ids.size() > size_t(std::numeric_limits<int32_t>::max())) {
+      res.error = "invalid or occupied KV slot or invalid sequence ID";
+      return res;
+    }
+    const bool old_active = IsSequenceActive(old_seq_id);
+    if (old_active ? storage_.FindSlot(old_seq_id) != slot_idx : !storage_.IsIdle(slot_idx)) {
+      res.error = "invalid or occupied KV slot or invalid sequence ID";
+      return res;
+    }
+    if (new_seq_id != old_seq_id && IsSequenceActive(new_seq_id)) {
+      res.error = "duplicate sequence ID";
+      return res;
+    }
     DrainSpillCompletions();
-    // A bypass matches 0 tokens, so its plan is the same for every tenant.
-    const size_t matched = allow_hit ? PeekMatchLength(base_tenant, prompt_ids, imgs, cache_control) : 0;
-    const PrefixPlan plan = pool_.PlanPrefix(base_tenant, prompt_ids, Spans(imgs), matched);
-    if (!FitsPool(plan, res.error)) return res;
-
-    // The release returns the private pages of the old sequence.
-    const uint32_t returned =
-        IsSequenceActive(old_seq_id) ? pool_.GetSequencePageBreakdown(old_seq_id).private_pages : 0u;
-    const uint32_t need = plan.new_pages_needed > returned ? plan.new_pages_needed - returned : 0u;
+    const auto spans = Spans(imgs);
+    PrefixPlan plan{};
+    uint32_t returned = 0;
+    uint32_t need = 0;
+    const auto replan = [&] {
+      // A bypass matches 0 tokens, so its plan is the same for every tenant.
+      const size_t matched = allow_hit ? PeekMatchLength(base_tenant, prompt_ids, imgs, cache_control) : 0u;
+      plan = pool_.PlanPrefix(base_tenant, prompt_ids, spans, matched);
+      if (plan.matched_nodes.size() < matched / kKvPageTokens) {
+        pool_.TruncatePrefixPlan(plan, 0, prompt_ids.size());
+      }
+      // Count only pages held exclusively by old_seq_id that plan does not reuse as matched prefix pages;
+      // otherwise a matched page with active_ref==1 would be double-counted as both matched and returned.
+      returned = 0;
+      if (IsSequenceActive(old_seq_id)) {
+        for (int32_t pid : PageSpan(old_seq_id)) {
+          if (pid < 0 || pool_.GetPageActiveRef(pid) != 1u) continue;
+          if (std::ranges::find(plan.matched_page_ids, pid) != plan.matched_page_ids.end()) continue;
+          ++returned;
+        }
+      }
+      need = plan.new_pages_needed > returned ? plan.new_pages_needed - returned : 0u;
+    };
     const auto fits = [&] {
-      if (admission_.QueueSize() > 0 && pool_.ActiveSequenceCount() > 1) return false;
+      const size_t rem_active = pool_.ActiveSequenceCount() - (IsSequenceActive(old_seq_id) ? 1u : 0u);
+      if (pool_.MaxActiveSequences() > 0 && rem_active >= pool_.MaxActiveSequences()) return false;
+      if (admission_.QueueSize() > 0 && (rem_active > 0 || pool_.Counts().spilling_pages > 0)) return false;
       return RoomForPlan(plan) + returned >= plan.new_pages_needed;
     };
-    if (need > 0) ExpandIfLow(need, plan.cold_matched_pages);
-    if (!fits() && FlushPendingPageSpills() && need > 0) EnsurePagesOrExpand(need, plan.cold_matched_pages);
+
+    replan();
+    if (!FitsPool(plan, res.error)) return res;
+    if (need > 0) {
+      ExpandIfLow(need, plan.cold_matched_pages);
+      replan();
+    }
+    if (!fits() && FlushPendingPageSpills()) {
+      replan();
+      if (need > 0) {
+        EnsurePagesOrExpand(need, plan.cold_matched_pages);
+        replan();
+      }
+    }
     if (!fits()) {
       RefuseBusy(req_id, res.error);
       return res;
     }
-    ReleaseSequence(slot_idx, old_seq_id, /*keep_in_cache=*/false);
+
+    // Release old_seq_id's pages directly (preserving canonical cached blocks so matched prefix pages survive)
+    // and defer metadata cleanup + contraction until after OpenSequence binds new_seq_id's pages.
+    struct OldMetadataCleanup {
+      Glm5NextPagedKvManager* mgr;
+      uint64_t old_seq;
+      bool active;
+      ~OldMetadataCleanup() {
+        if (!active) return;
+        try {
+          // old_seq is already inactive in pool_; this clears admit_order_/written_tokens_ and runs
+          // contraction/pruning safely while unwinding from an exception.
+          mgr->ReleaseSequence(-1, old_seq, /*keep_in_cache=*/false);
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "glm5next paged kv: reopen cleanup failed: %s\n", e.what());
+        } catch (...) {
+          std::fprintf(stderr, "glm5next paged kv: reopen cleanup failed with unknown exception\n");
+        }
+      }
+    } cleanup{this, old_seq_id, false};
+
+    if (old_active) {
+      pool_.ReleaseSequence(old_seq_id, /*keep_in_cache=*/true);
+      cleanup.active = true;
+      checkpoints_.ReclaimEvicted(pool_);
+    }
+    storage_.Detach(slot_idx, old_seq_id);
     res.old_released = true;
+
     before_open();
     auto opened = OpenSequence(slot_idx, req_id, new_seq_id, base_tenant, prompt_ids, imgs, max_new_tokens,
                                cache_control, allow_hit);
+    cleanup.active = false;
+    if (old_active && !(opened.admitted && new_seq_id == old_seq_id)) {
+      ReleaseSequence(-1, old_seq_id, /*keep_in_cache=*/false);
+    }
     res.admitted = opened.admitted;
     res.matched_tokens = opened.matched_tokens;
     res.effective_tenant = opened.effective_tenant;
@@ -343,10 +418,18 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
     if (existing && !refresh && checkpoints_.FindGrid(existing->checkpoint_id)) return;
     std::vector<uint8_t> kda(geom_.kda_checkpoint_bytes);
     device_.ExtractKdaCheckpoint(slot_idx, kda.data());
+    const uint32_t node = pool_.SequenceBlockNode(seq_id, block);
+    if (node == kInvalidTreeNode) return;
     const uint64_t id = checkpoints_.NextGridId();
-    if (!pool_.AttachGdpCheckpoint(seq_id, block, id, geom_.kda_checkpoint_bytes)) return;
-    if (existing) checkpoints_.EraseGrid(existing->checkpoint_id);
-    checkpoints_.StoreGrid(id, std::move(kda), pool_.SequenceBlockNode(seq_id, block), (block + 1) * kKvPageTokens);
+    const uint64_t prior = existing ? existing->checkpoint_id : 0;
+    const uint64_t keep_ids[1]{prior};
+    checkpoints_.StoreGrid(id, std::move(kda), node, (block + 1) * kKvPageTokens,
+                           prior ? std::span<const uint64_t>(keep_ids) : std::span<const uint64_t>{});
+    if (pool_.AttachGdpCheckpoint(seq_id, block, id, geom_.kda_checkpoint_bytes)) {
+      if (prior) checkpoints_.EraseGrid(prior);
+      return;
+    }
+    checkpoints_.EraseGrid(id);
   }
 
   void CaptureOffGridCheckpoint(int slot_idx, uint64_t seq_id, const StateTenant& tenant, std::span<const int> ids,
@@ -438,10 +521,17 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
                         ComputeBlockImageDigest(spans, b * kKvPageTokens, kKvPageTokens)};
       std::vector<uint8_t> bytes;
       if (!SpillStore()->TryReloadGdpCheckpoint(key, bytes, geom_.kda_checkpoint_bytes)) continue;
+      // Store optionally while pinning best.off_grid before attaching to pool_, so an over-budget
+      // reload or failed attach neither evicts best.off_grid nor leaves a dangling pool checkpoint ID.
       const uint64_t id = checkpoints_.NextGridId();
-      if (!pool_.AttachGdpCheckpointByKey(key, uint32_t(n), id, geom_.kda_checkpoint_bytes)) continue;
-      checkpoints_.StoreGrid(id, std::move(bytes), plan.matched_nodes[b], n);
-      return {.tokens = n, .off_grid = {}, .grid_id = id};
+      const OffGridEntry* keep = best.off_grid ? &**best.off_grid : nullptr;
+      if (!checkpoints_.StoreGrid(id, std::move(bytes), plan.matched_nodes[b], n, {}, /*optional=*/true, keep)) {
+        continue;
+      }
+      if (pool_.AttachGdpCheckpointByKey(key, uint32_t(n), id, geom_.kda_checkpoint_bytes)) {
+        return {.tokens = n, .off_grid = {}, .grid_id = id};
+      }
+      checkpoints_.EraseGrid(id);
     }
     return best;
   }
