@@ -2135,6 +2135,55 @@ mod raw_string_tests {
     }
 
     #[test]
+    fn raw_text_keeps_caret_positive_classes_from_inverting() {
+        for (pattern, expected) in [
+            (r"[\^b]+", r"[b\u{5E}]+"),
+            (r"[\^]", r"\^"),
+            (r"[\^]+", r"\^+"),
+            (r"[\^\^]", r"\^"),
+            (r"[\^-a]", r"[\u{5F}-a\u{5E}]"),
+            (r"^[\^~]?[0-9]+\.[0-9]+\.[0-9]+$", r"^[\u{7E}\u{5E}]?[0-9]+\.[0-9]+\.[0-9]+$"),
+        ] {
+            assert_eq!(
+                regex(&dumps(&Value::Dict(dict! {"type" => "string", "pattern" => pattern}))),
+                expected,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_text_refuses_non_ascii_repeats_and_reversed_ranges() {
+        for pattern in ["a{\u{0663}}", "a{1,\u{0663}}", "a{\u{0661},2}", "[a-Z]", "[^a-Z]", r"[\^-A]"] {
+            let parameters = wrap(&Value::Dict(dict! {"type" => "string", "pattern" => pattern}));
+            for form in TAG_FORMS {
+                let error = call(&parameters, form).expect_err(pattern);
+                assert_eq!(
+                    (error.status, error.code.as_deref(), error.param.as_deref()),
+                    (400, Some("constraint_keyword"), Some("tools")),
+                    "{pattern} {form:?}: {}",
+                    error.message
+                );
+                assert!(error.message.contains("pattern"), "{}", error.message);
+            }
+            // responses_strict::strict_default must not promote these to strict:true.
+            let mut chat = Value::Dict(dict! {
+                "tools" => vec![Value::Dict(dict! {
+                    "type" => "function",
+                    "function" => dict! {"name" => "f", "parameters" => parameters}
+                })]
+            });
+            crate::responses_strict::strict_default(&mut chat, true, None);
+            let strict = chat
+                .get("tools")
+                .and_then(Value::as_list)
+                .and_then(|t| t[0].get("function"))
+                .and_then(|f| f.get("strict"));
+            assert!(matches!(strict, Some(Value::Bool(false))), "strict_default promoted {pattern}: {strict:?}");
+        }
+    }
+
+    #[test]
     fn a_pattern_that_needs_an_angle_bracket_or_a_flag_is_refused() {
         for pattern in ["a<b", r"a\<b", "[a<]", "</parameter>", "(?i)abc"] {
             let parameters = wrap(&Value::Dict(dict! {"type" => "string", "pattern" => pattern}));

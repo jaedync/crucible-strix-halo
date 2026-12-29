@@ -726,8 +726,11 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
         .map(|v| chat_tools(v, body.get("tool_choice"), allowed.is_some(), &mut names))
         .transpose()?;
     if let Some(allowed) = &allowed {
+        let all = Value::List(tools.unwrap_or_default());
+        crate::validation::validate_tools(&all)?;
+        let Value::List(all) = all else { return Err(fail("tools must be a list.", "tools")) };
         let sent = body.get("tools").and_then(Value::as_list).unwrap_or_default();
-        tools = Some(allowed.filter(sent, tools.unwrap_or_default())?);
+        tools = Some(allowed.filter(sent, all)?);
     }
     let mut result = dict! {"messages" => chat_messages(body, &mut names)?};
     crate::api::sampling::copy_controls(body, &mut result)?;
@@ -1779,6 +1782,23 @@ mod tests {
         let rendered = crate::responses_strict::prompt_request(request(&tools), &api).render_tools.expect("tools");
         assert!(rendered[0].get("function").unwrap().get("strict").is_none());
         assert!(matches!(rendered[1].get("function").unwrap().get("strict"), Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn allowed_tools_validates_non_selected_functions_before_filtering() {
+        let good = r#"{"type":"function","name":"good","parameters":{"type":"object","properties":{}}}"#;
+        let choice = r#""tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"good"}]}"#;
+        for invalid in [
+            r#"{"type":"function","name":"bad>name"}"#,
+            r#"{"type":"function","name":"other","description":123}"#,
+            r#"{"type":"function","name":"other","parameters":{"type":"string"}}"#,
+            r#"{"type":"function","name":"other","strict":"yes"}"#,
+            r#"{"type":"function","name":"dup"},{"type":"function","name":"dup"}"#,
+            r#"{"type":"namespace","name":"ns","tools":[{"type":"function","name":"a"},{"type":"function","name":"b","description":123}]}"#,
+        ] {
+            let error = refused(&format!(r#"{{"tools":[{good},{invalid}],{choice}}}"#));
+            assert_eq!((error.status, error.param.as_deref()), (400, Some("tools")), "{invalid}: {}", error.message);
+        }
     }
 
     #[test]

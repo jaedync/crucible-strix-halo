@@ -124,6 +124,10 @@ fn declared_properties(schema: &Value, root: &Value, depth: usize, b: &mut WorkB
     let mut choices = Dict::new();
     for branch in branches(d, "anyOf").iter().chain(branches(d, "oneOf")) {
         for (name, own) in declared_properties(branch, root, depth + 1, b)? {
+            // Skip unreachable `false` property schemas (matches structured.rs::one_reading_per_name).
+            if matches!(resolve(&own, root, depth + 1, b)?, Value::Bool(false)) {
+                continue;
+            }
             if let Value::List(all) = choices.entry(name).or_insert_with(|| Value::List(vec![])) {
                 all.push(own);
             }
@@ -1095,6 +1099,22 @@ mod tests {
         ] {
             for flavor in FLAVORS {
                 assert_eq!(arguments(flavor, &format!("{parameters}{defs}}}"), "123"), r#"{"id": "123"}"#, "{flavor:?} {parameters}");
+            }
+        }
+    }
+
+    #[test]
+    fn false_property_branch_in_strict_root_union_keeps_raw_string() {
+        for parameters in [
+            r#"{"anyOf":[{"type":"object","properties":{"id":{"type":"string"},"other":false},"required":["id"]},
+                {"type":"object","properties":{"other":{"type":"string"},"id":false},"required":["other"]}]}"#,
+            r##"{"$defs":{"Never":false},"anyOf":[
+                {"type":"object","properties":{"id":{"type":"string"},"other":false},"required":["id"]},
+                {"type":"object","properties":{"other":{"type":"string"},"id":{"$ref":"#/$defs/Never"}},"required":["other"]}
+            ]}"##,
+        ] {
+            for flavor in FLAVORS {
+                assert_eq!(arguments(flavor, parameters, "123"), r#"{"id": "123"}"#, "{flavor:?} {parameters}");
             }
         }
     }

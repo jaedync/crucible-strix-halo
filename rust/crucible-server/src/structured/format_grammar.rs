@@ -159,7 +159,7 @@ fn class_escape(c: char) -> Option<Ranges> {
 }
 
 /// The members of a class body (between the brackets, without ^), and if one of them is the character '<' itself.
-fn class_members(body: &[char]) -> (Ranges, bool) {
+fn class_members(body: &[char]) -> Result<(Ranges, bool), &'static str> {
     // One member at `at`: a set or a character, and the index after it.
     let member = |at: usize| match (body[at], body.get(at + 1)) {
         ('\\', Some(&c)) => (class_escape(c).ok_or(c), at + 2),
@@ -178,12 +178,15 @@ fn class_members(body: &[char]) -> (Ranges, bool) {
                         (high, at) = (c, end);
                     }
                 }
+                if low > high {
+                    return Err("a reversed character range");
+                }
                 names_bracket |= low == '<' || high == '<';
                 ranges.push((low as u32, high as u32));
             }
         }
     }
-    (ranges, names_bracket)
+    Ok((ranges, names_bracket))
 }
 
 /// `ranges` without the characters that raw text cannot hold.
@@ -212,6 +215,54 @@ fn class_text(ranges: &[(u32, u32)]) -> String {
     ranges.iter().map(|&(a, b)| if a == b { code(a) } else { format!("{}-{}", code(a), code(b)) }).collect()
 }
 
+/// A positive character class in the engine's syntax. The engine decodes `\u{5E}` to literal `^` inside `[...]`, so
+/// a leading `0x5E` would invert the class into `[^...]`. Keep `0x5E` out of index 0, or emit `\^` when it stands alone.
+fn positive_class(members: Ranges) -> String {
+    const CARET: u32 = '^' as u32;
+    let mut other = Vec::with_capacity(members.len());
+    let mut has_caret = false;
+    for (low, high) in members {
+        if low == CARET {
+            has_caret = true;
+            if high > CARET {
+                other.push((CARET + 1, high));
+            }
+        } else {
+            other.push((low, high));
+        }
+    }
+    if other.is_empty() {
+        return r"\^".to_string();
+    }
+    if has_caret {
+        other.push((CARET, CARET));
+    }
+    format!("[{}]", class_text(&other))
+}
+
+/// Read `{m}`, `{m,}`, or `{m,n}` starting right after `{`, requiring ASCII digits so the engine accepts it.
+fn ascii_repeat(p: &[char], at: &mut usize) -> Result<String, &'static str> {
+    let start = *at;
+    while p.get(*at).is_some_and(char::is_ascii_digit) {
+        *at += 1;
+    }
+    let has_low = *at > start;
+    if p.get(*at) == Some(&',') {
+        *at += 1;
+        while p.get(*at).is_some_and(char::is_ascii_digit) {
+            *at += 1;
+        }
+    }
+    if !has_low || p.get(*at) != Some(&'}') {
+        return Err("a repetition count without ASCII digits");
+    }
+    *at += 1;
+    let mut text = String::with_capacity(*at - start + 1);
+    text.push('{');
+    text.extend(&p[start..*at]);
+    Ok(text)
+}
+
 /// The regex of a client `pattern` (which check_exact accepted) for raw text: the values of the pattern that hold no
 /// line end and no '<'. An error: the pattern asks for '<' by name, or raw text has no such form.
 pub(super) fn raw_pattern_regex(pattern: &str) -> Result<String, &'static str> {
@@ -227,6 +278,7 @@ pub(super) fn raw_pattern_regex(pattern: &str) -> Result<String, &'static str> {
         match c {
             '<' => return Err(BRACKET),
             '.' => out.push_str(RAW_CHAR),
+            '{' => out.push_str(&ascii_repeat(&p, &mut at)?),
             '(' if p.get(at) == Some(&'?') => {
                 // (?:P), or a group with a name, which the engine does not need.
                 let end = if p.get(at + 1) == Some(&':') { ':' } else { '>' };
@@ -240,7 +292,10 @@ pub(super) fn raw_pattern_regex(pattern: &str) -> Result<String, &'static str> {
                 while p.get(at).is_some_and(|c| *c != ']') {
                     at += if p[at] == '\\' { 2 } else { 1 };
                 }
-                let (members, names_bracket) = class_members(p.get(from..at).ok_or("an unclosed class")?);
+                if p.get(at) != Some(&']') {
+                    return Err("an unclosed class");
+                }
+                let (members, names_bracket) = class_members(p.get(from..at).ok_or("an unclosed class")?)?;
                 at += 1;
                 if negated {
                     out.push_str(&format!(r"[^\n\r<{}]", class_text(&members)));
@@ -250,7 +305,7 @@ pub(super) fn raw_pattern_regex(pattern: &str) -> Result<String, &'static str> {
                 if names_bracket || members.is_empty() {
                     return Err(BRACKET);
                 }
-                out.push_str(&format!("[{}]", class_text(&members)));
+                out.push_str(&positive_class(members));
             }
             '\\' => {
                 let escaped = *p.get(at).ok_or("a trailing backslash")?;

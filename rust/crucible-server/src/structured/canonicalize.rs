@@ -23,7 +23,7 @@ pub(crate) fn canonicalize<'a>(schema: &'a Value, field: &str) -> Result<Cow<'a,
     if !has_combinator(schema) {
         return Ok(Cow::Borrowed(schema));
     }
-    let mut rewrite = Rewrite { root: schema, field, work: 0 };
+    let mut rewrite = Rewrite { root: schema, field, work: 0, bytes: 0 };
     let out = rewrite.node(schema, &mut vec![], 0).map_err(|mut error| {
         error.param = Some(field.to_string());
         error
@@ -51,18 +51,28 @@ fn has_combinator(schema: &Value) -> bool {
     false
 }
 
-/// The number of JSON values in `value`.
-fn size(value: &Value) -> usize {
-    let (mut count, mut pending) = (0, vec![value]);
+/// The number of JSON values and estimated byte footprint of `value`.
+fn measure(value: &Value) -> (usize, usize) {
+    let (mut nodes, mut bytes, mut pending) = (0usize, 0usize, vec![value]);
     while let Some(node) = pending.pop() {
-        count += 1;
+        nodes += 1;
         match node {
-            Value::Dict(d) => pending.extend(d.values()),
-            Value::List(items) => pending.extend(items),
-            _ => {}
+            Value::Str(text) => bytes = bytes.saturating_add(text.len()).saturating_add(2),
+            Value::Dict(d) => {
+                bytes = bytes.saturating_add(2);
+                for (key, child) in d {
+                    bytes = bytes.saturating_add(key.len()).saturating_add(4);
+                    pending.push(child);
+                }
+            }
+            Value::List(items) => {
+                bytes = bytes.saturating_add(2).saturating_add(items.len());
+                pending.extend(items);
+            }
+            _ => bytes = bytes.saturating_add(8),
         }
     }
-    count
+    (nodes, bytes)
 }
 
 /// The first keyword of `d` that limits a value or binds a reference; None for annotations only.
@@ -93,14 +103,16 @@ fn same(a: &Value, b: &Value) -> bool {
 
 /// The same schema without regard to the annotations of its top level.
 fn same_schema(a: &Value, b: &Value) -> bool {
-    let bare = |schema: &Value| match schema {
-        Value::Dict(d) => {
-            let limits = |key: &&String| VALUE.contains(&key.as_str()) || REFUSED.contains(&key.as_str());
-            Value::Dict(d.iter().filter(|(key, _)| limits(key)).map(|(k, v)| (k.clone(), v.clone())).collect())
+    let limits = |key: &str| VALUE.contains(&key) || REFUSED.contains(&key);
+    match (a, b) {
+        (Value::Dict(x), Value::Dict(y)) => {
+            let x_count = x.keys().filter(|k| limits(k)).count();
+            let y_count = y.keys().filter(|k| limits(k)).count();
+            x_count == y_count
+                && x.iter().filter(|(k, _)| limits(k)).all(|(k, v)| y.get(k).is_some_and(|o| same(v, o)))
         }
-        other => other.clone(),
-    };
-    same(&bare(a), &bare(b))
+        _ => same(a, b),
+    }
 }
 
 /// One object schema that takes the values which every one of `objects` takes, or the reason why there is none.
@@ -271,6 +283,7 @@ struct Rewrite<'a> {
     root: &'a Value,
     field: &'a str,
     work: usize,
+    bytes: usize,
 }
 
 type Path = Vec<String>;
@@ -285,6 +298,22 @@ impl Rewrite<'_> {
         Ok(())
     }
 
+    /// Cap cumulative copied bytes during canonicalization so an allOf DAG cannot amplify RAM.
+    fn charge_bytes(&mut self, add: usize) -> Result<(), ApiError> {
+        self.bytes = self.bytes.saturating_add(add);
+        if self.bytes > super::MAX_SPEC_BYTES {
+            let what = "bytes to rewrite allOf and oneOf";
+            return Err(over("MAX_SPEC_BYTES", super::MAX_SPEC_BYTES, self.field, what));
+        }
+        Ok(())
+    }
+
+    fn charge_value(&mut self, value: &Value) -> Result<(), ApiError> {
+        let (nodes, bytes) = measure(value);
+        self.charge(nodes)?;
+        self.charge_bytes(bytes)
+    }
+
     fn node(&mut self, schema: &Value, path: &mut Path, depth: usize) -> Result<Value, ApiError> {
         self.charge(1)?;
         if depth > MAX_SCHEMA_DEPTH {
@@ -294,7 +323,12 @@ impl Rewrite<'_> {
             Value::Dict(d) if d.contains_key("allOf") => self.all_of(d, path, depth),
             Value::Dict(d) if d.contains_key("oneOf") => self.one_of(d, path, depth),
             Value::Dict(d) => self.fields(d, "", path, depth).map(Value::Dict),
-            other => Ok(other.clone()),
+            other => {
+                let (nodes, bytes) = measure(other);
+                self.charge(nodes.saturating_sub(1))?;
+                self.charge_bytes(bytes)?;
+                Ok(other.clone())
+            }
         }
     }
 
@@ -309,23 +343,28 @@ impl Rewrite<'_> {
 
     /// The fields of a node without `skip`, each schema in them rewritten.
     fn fields(&mut self, d: &Dict, skip: &str, path: &mut Path, depth: usize) -> Result<Dict, ApiError> {
+        self.charge_bytes(2)?;
         let mut out = Dict::with_capacity(d.len());
         for (key, value) in d.iter().filter(|(key, _)| *key != skip) {
+            self.charge_bytes(key.len().saturating_add(4))?;
             let name = key.as_str();
             let new = match value {
                 Value::Dict(children) if SCHEMA_MAPS.contains(&name) => {
+                    self.charge_bytes(2)?;
                     let mut map = Dict::with_capacity(children.len());
                     for (part, child) in children {
+                        self.charge_bytes(part.len().saturating_add(4))?;
                         map.insert(part.clone(), self.child(child, path, &[name, part], depth)?);
                     }
                     Value::Dict(map)
                 }
                 Value::List(children) if SCHEMA_LISTS.contains(&name) => {
+                    self.charge_bytes(children.len().saturating_add(2))?;
                     Value::List(self.list(children, name, path, depth)?)
                 }
                 _ if SCHEMA_ONE.contains(&name) => self.child(value, path, &[name], depth)?,
                 _ => {
-                    self.charge(size(value))?;
+                    self.charge_value(value)?;
                     value.clone()
                 }
             };
@@ -363,7 +402,14 @@ impl Rewrite<'_> {
             }
         }
         let first = d.keys().find(|key| *key == "allOf" || VALUE.contains(&key.as_str()));
-        let own: Dict = VALUE.iter().filter_map(|key| outer.get(*key).map(|v| (key.to_string(), v.clone()))).collect();
+        let mut own = Dict::new();
+        for key in VALUE {
+            if let Some(value) = outer.get(key) {
+                self.charge_bytes(key.len().saturating_add(4))?;
+                self.charge_bytes(measure(value).1)?;
+                own.insert(key.to_string(), value.clone());
+            }
+        }
         if own.is_empty() && parts.len() == 1 {
             return lone_branch("allOf", parts.remove(0), outer, path);
         }
@@ -443,7 +489,12 @@ impl Rewrite<'_> {
     fn shape(&mut self, schema: &Value, names: bool, path: &[String], depth: usize) -> Result<Shape, ApiError> {
         let Value::Dict(d) = schema else { return Ok(Shape::of(ANY, None)) };
         self.charge(1)?;
-        let d = self.referent("oneOf", d.clone(), path, depth)?;
+        let d = if d.contains_key("$ref") {
+            self.charge_bytes(measure(schema).1)?;
+            Cow::Owned(self.referent("oneOf", d.clone(), path, depth)?)
+        } else {
+            Cow::Borrowed(d)
+        };
         if let Some(value) = d.get("const") {
             return Ok(Shape::literals(std::slice::from_ref(value)));
         }
@@ -748,6 +799,23 @@ mod tests {
 
     fn branch() -> impl Strategy<Value = String> {
         prop_oneof![object(), leaf().prop_map(str::to_string)]
+    }
+
+    #[test]
+    fn all_of_dag_amplification_fails_closed_within_byte_budget() {
+        // ~515 KiB input whose 2-level allOf DAG would amplify to >600 MiB without a cumulative byte budget.
+        let blob = "x".repeat(32 * 1024);
+        let props: Vec<String> = (0..16)
+            .map(|i| format!(r#""p{i}":{{"type":"string","description":"{blob}"}}"#))
+            .collect();
+        let leaf = format!(r#"{{"type":"object","properties":{{{}}}}}"#, props.join(","));
+        let mid_refs = vec![r##"{"$ref":"#/$defs/leaf"}"##; 16].join(",");
+        let root_refs = vec![r##"{"$ref":"#/$defs/mid"}"##; 80].join(",");
+        let schema = v(&format!(
+            r#"{{"$defs":{{"leaf":{leaf},"mid":{{"allOf":[{mid_refs}]}}}},"allOf":[{root_refs}]}}"#
+        ));
+        let error = answer_request(&schema).expect_err("2-level allOf DAG must hit byte limit");
+        assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")), "{}", error.message);
     }
 
     proptest! {
