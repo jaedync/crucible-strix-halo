@@ -91,6 +91,8 @@ pub(super) fn sync_dir(dir: &Path) {
         .open(target)
     {
         let _ = f.sync_all();
+        #[cfg(test)]
+        tests::LAST_SYNCED_DIR.set(Some(target.to_owned()));
     }
 }
 
@@ -453,7 +455,11 @@ fn activate_dir_with(
 
     // Other refs can name the same immutable commit. Never expose a two-rename gap for a complete snapshot.
     if reusable(dest) {
-        return fs::remove_dir_all(stage).map_err(|e| format!("discard {} failed: {e}", stage.display()));
+        fs::remove_dir_all(stage).map_err(|e| format!("discard {} failed: {e}", stage.display()))?;
+        if let Some(parent) = dest.parent() {
+            sync_dir(parent);
+        }
+        return Ok(());
     }
     fs::rename(dest, old).map_err(|e| format!("backup {} failed: {e}", dest.display()))?;
     if let Err(e) = fs::rename(stage, dest) {
@@ -723,6 +729,40 @@ mod tests {
             assert_eq!(fs::read(target).unwrap(), b"protected");
             fs::remove_dir_all(refs).unwrap();
         }
+    }
+
+    #[test]
+    fn flock_guard_unlocks_immediately_even_when_open_file_description_is_duplicated() {
+        let dir = scratch("flock");
+        let path = dir.join(".crucible-update.lock");
+        let acquire = || FlockFile::acquire(&path, "update lock", "busy");
+        let guard = acquire().unwrap();
+        assert!(acquire().is_err());
+        // A fork can keep the open file description alive after the original guard drops.
+        let sibling = guard.0.try_clone().unwrap();
+        drop(guard);
+        let successor = acquire().expect("LOCK_UN must release the lock before the duplicate closes");
+        drop(sibling);
+        drop(successor);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    thread_local! {
+        pub(super) static LAST_SYNCED_DIR: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn r1_review_reused_snapshot_syncs_the_parent_before_return() {
+        let dir = scratch("reuse-sync");
+        let dest = dir.join("C2");
+        let stage = dir.join(".C2.tmp");
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(&stage).unwrap();
+        LAST_SYNCED_DIR.set(None);
+        activate_dir_with(&stage, &dest, &dir.join(".C2.old"), |_, _| Ok(false), |_| true).unwrap();
+        assert_eq!(LAST_SYNCED_DIR.take().as_deref(), Some(dir.as_path()));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
