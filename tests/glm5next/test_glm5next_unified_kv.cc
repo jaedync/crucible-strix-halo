@@ -2622,6 +2622,58 @@ static void TestIsm01SessionHardeningAndOlatGuard() {
   }
 }
 
+// CRU-H11: Verify Glm5NextPagedKvManager::OpenSequence rolls back cleanly if checkpoint restoration throws
+// and engine/ffi/glm5next_ffi.hip OpenSlotGuard checks IsSequenceActive(seq_id) instead of lagging seq_opened.
+static void TestGlm5NextOpenRollbackAndGuardContract() {
+  const auto cfg = MakeTinyConfig();
+  FakePagedStorage storage(cfg, 4, 1, 1, 2);
+  Glm5NextPagedKvOptions opts;
+  opts.pages_per_segment = 4;
+  opts.min_segments = opts.initial_segments = opts.max_segments = 1;
+  opts.max_slots = 2;
+  opts.cache_budget_bytes = 64 * 1024;
+  Glm5NextPagedKvManager mgr(cfg, storage, opts);
+  nemochonk::HostPressureSample ps;
+  ps.valid = true;
+  ps.host_available_bytes = 64ULL << 30;
+  mgr.SetHostPressureOverrideForTest(ps);
+
+  const std::vector<int> prompt(65, 7);
+  const auto o0 = mgr.OpenSequence(0, 1, 1, kLocalTenant, prompt, {}, 4, "auto", true);
+  CHECK(o0.admitted);
+  mgr.MarkWrittenTokens(1, prompt.size());
+  mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+  mgr.CaptureCheckpoint(0, 1, o0.effective_tenant, std::span<const int>(prompt).first(64), {}, false);
+  mgr.ReleaseSequence(0, 1, true);
+
+  storage.throw_on_restore_kda = true;
+  bool threw = false;
+  try {
+    (void)mgr.OpenSequence(0, 2, 2, kLocalTenant, prompt, {}, 4, "auto", true);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  storage.throw_on_restore_kda = false;
+  CHECK(threw);
+  CHECK(!mgr.IsSequenceActive(2));
+  CHECK(mgr.Pool().ActiveSequenceCount() == 0);
+  CHECK(storage.bound_pages[0].empty());
+
+  // Structural check on engine/ffi/glm5next_ffi.hip OpenSlotGuard when run from repo root.
+  const fs::path ffi_path = fs::path("engine/ffi/glm5next_ffi.hip");
+  if (fs::exists(ffi_path)) {
+    std::ifstream in(ffi_path);
+    CHECK(in.good());
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t g0 = src.find("struct OpenSlotGuard");
+    const size_t g1 = src.find("} open_guard", g0);
+    CHECK(g0 != std::string::npos && g1 != std::string::npos && g0 < g1);
+    const std::string guard_src = src.substr(g0, g1 - g0);
+    CHECK(guard_src.find("IsSequenceActive(seq_id)") != std::string::npos);
+    CHECK(guard_src.find("seq_opened") == std::string::npos);
+  }
+}
+
 int main() {
   TestIsm01SessionHardeningAndOlatGuard();
   TestRoutedThoughtSharesNoAnswerRows();
@@ -2653,6 +2705,7 @@ int main() {
   CheckColdMaxIdle(0.0);
   TestIdleTimerResetsAboveShrinkCap();
   TestBackoffZeroColdAndSharedCheckpointBudget();
+  TestGlm5NextOpenRollbackAndGuardContract();
   if (g_failures == 0) {
     std::printf("PASS glm5next_unified_kv_test\n");
     return 0;

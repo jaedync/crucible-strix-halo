@@ -6,10 +6,28 @@
 #include "spill_test_helpers.h"
 
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <new>
 #include <random>
 #include <unistd.h>
+
+// ASan-safe allocation-countdown OOM injector for host-OOM tests.
+static thread_local long g_fail_after = -1;
+
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (g_fail_after >= 0 && g_fail_after-- == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (g_fail_after >= 0 && g_fail_after-- == 0) return nullptr;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+[[gnu::noinline]] void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 using namespace crucible;
 
@@ -946,6 +964,103 @@ void TestPsiContractionPolicy() {
   }
 }
 
+// CRU-H6: StoreCheckpointPayload must never leave a singular std::list iterator or inconsistent links on host OOM,
+// both during SaveRecurrentCheckpointAt (including interior relinking and cap eviction) and during OpenRequest's
+// disk-checkpoint reload path (FindPrefixCheckpointMatch, which runs outside DeviceUpdate).
+void TestStoreCheckpointPayloadOomKeepsLruSound() {
+  // Part 1: SaveRecurrentCheckpointAt OOM sweep with interior link + cap eviction.
+  {
+    Rig rig(SmallPool(2, 16, 1));
+    const auto chain = MakeTokens(100, 3 * kKvPageTokens + 1);
+    // Seed endpoints at blocks 0 (pos 64) and 2 (pos 192) so saving block 1 (pos 128) relinks block 2.
+    CHECK(rig.Open(1, 0, chain).ok);
+    rig.Write(0, 64, 11);
+    rig.Write(0, 192, 13);
+    rig.ctrl.ReleaseSlot(0, chain.size(), /*keep_in_cache=*/true);
+    // Fill remaining two slots of the 4-entry checkpoint cap so the next insert triggers eviction.
+    rig.Seed(2, MakeTokens(500, kKvPageTokens), 21);
+    rig.Seed(3, MakeTokens(700, kKvPageTokens), 22);
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && rig.ctrl.CheckpointOrderSoundForTest());
+
+    CHECK(rig.Open(4, 0, chain).ok);
+    CHECK(rig.ctrl.Pool().HasSequence(rig.ctrl.Pool().NewestActiveSequence().value()));
+    rig.ctrl.CanonicalizeCompleted(0, 128);
+    rig.slab.StampGdn(0, 12);
+
+    size_t oom_hits = 0;
+    bool saved = false;
+    for (long after = 0; after < 128; ++after) {
+      g_fail_after = after;
+      try {
+        rig.ctrl.SaveRecurrentCheckpointAt(0, 128);
+        saved = true;
+      } catch (const std::bad_alloc&) {
+        ++oom_hits;
+      }
+      g_fail_after = -1;
+      CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+      if (saved) break;
+    }
+    CHECK(oom_hits > 0 && saved);
+    CHECK(rig.ctrl.CheckpointStoreSizeForTest() == 4 && rig.ctrl.CheckpointLruSizeForTest() == 4);
+    rig.ctrl.ReleaseSlot(0, chain.size(), /*keep_in_cache=*/true);
+    // Touch and evict stored checkpoints to verify every lru_it is spliceable and erasable with zero UB.
+    const auto reopened = rig.Open(5, 0, chain);
+    CHECK(reopened.ok && reopened.matched_tokens == 192);
+    rig.ctrl.RestoreSlotRecurrentCheckpoint(0);
+    rig.ctrl.ReleaseSlot(0, chain.size(), /*keep_in_cache=*/false);
+    CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+  }
+
+  // Part 2: OpenRequest -> FindPrefixCheckpointMatch disk-checkpoint reload OOM sweep.
+  {
+    DiskRig disk(SmallPool(2, 16, 1), "qwen4-ckpt-reload-oom");
+    Rig& rig = disk.rig;
+    const auto target_seed = MakeTokens(1000, kKvPageTokens);
+    const auto target = MakeTokens(1000, kKvPageTokens + 1);
+    rig.Seed(1, target_seed, 77);
+    // Flush target's page + checkpoint to disk via write-through (promote by reusing once).
+    CHECK(rig.Open(2, 0, target).ok);
+    rig.ctrl.ReleaseSlot(0, target.size(), /*keep_in_cache=*/true);
+    rig.ctrl.FlushSpills();
+    // Evict target's host checkpoint while keeping its KV page resident in the pool.
+    for (int i = 0; i < 5; ++i) rig.Seed(uint64_t(10 + i), MakeTokens(2000 + i * 200, kKvPageTokens), uint8_t(30 + i));
+    CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+
+    // Occupy the remaining 15 pages on slot 1 so OpenRequest runs FindPrefixCheckpointMatch
+    // (including disk checkpoint reload -> StoreCheckpointPayload) and returns busy before OpenSequence.
+    const auto blocker = MakeTokens(9000, 15 * kKvPageTokens);
+    CHECK(rig.Open(50, 1, blocker, "bypass").ok);
+
+    size_t oom_hits = 0;
+    QsaOpenResult probe{};
+    for (long after = 0; after < 256; ++after) {
+      g_fail_after = after;
+      try {
+        probe = rig.Open(99, 0, target);
+      } catch (const std::bad_alloc&) {
+        ++oom_hits;
+        probe = {};
+      }
+      g_fail_after = -1;
+      CHECK(rig.ctrl.CheckpointOrderSoundForTest());
+      CHECK(!rig.ctrl.SlotActive(0));
+      if (probe.busy) break;
+    }
+    CHECK(oom_hits > 0 && probe.busy);
+    rig.ctrl.ReleaseSlot(1, 0, /*keep_in_cache=*/false);
+
+    // Unthrottled open must reuse the reloaded host checkpoint cleanly with zero UB.
+    const auto opened = rig.Open(100, 0, target);
+    CHECK(opened.ok && opened.matched_tokens == kKvPageTokens);
+    rig.ctrl.RestoreSlotRecurrentCheckpoint(0);
+    CHECK(rig.slab.ReadGdn(0)[0] == 77);
+    rig.ctrl.ReleaseSlot(0, target.size(), /*keep_in_cache=*/false);
+    rig.ctrl.FlushSpills();
+    rig.ctrl.Pool().CheckInvariants();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -979,6 +1094,7 @@ int main() {
       {"RepeatedPromptWritesItsCheckpointOnce", TestRepeatedPromptWritesItsCheckpointOnce},
       {"RetainedPrefixFieldsRoundTrip", TestRetainedPrefixFieldsRoundTrip},
       {"PsiContractionPolicy", TestPsiContractionPolicy},
+      {"StoreCheckpointPayloadOomKeepsLruSound", TestStoreCheckpointPayloadOomKeepsLruSound},
   };
   // With CRUCIBLE_TEST_ONLY, one test runs: a failed CHECK ends the process, so this shows each failure of an old tree.
   const char* const only = std::getenv("CRUCIBLE_TEST_ONLY");

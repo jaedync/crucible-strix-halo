@@ -1,6 +1,7 @@
 #include <sys/mman.h>
 #include <numeric>
 #include <random>
+#include <set>
 #include "pd_loopback.h"
 #include "batch_snapshot_fixture.h"
 #include "batch_mock_engine.h"
@@ -8,6 +9,101 @@
 #include "../engine/serve/batch_conversation_cache.h"
 #include "../engine/serve/batch_mtp_history.h"
 #include "../engine/serve/pd_native.h"
+
+namespace {
+std::set<void*> g_pd_bridge_device_allocs;
+int g_pd_bridge_fail_zeros_after = -1;
+}  // namespace
+
+inline int hipFree(void* p) {
+  if (!p) return 0;
+  assert(g_pd_bridge_device_allocs.erase(p) == 1);
+  std::free(p);
+  return 0;
+}
+
+template <class T>
+T* Zeros(size_t n) {
+  if (g_pd_bridge_fail_zeros_after >= 0 && g_pd_bridge_fail_zeros_after-- == 0) {
+    throw std::runtime_error("injected device allocation OOM");
+  }
+  T* p = static_cast<T*>(std::calloc(std::max<size_t>(1, n), sizeof(T)));
+  if (!p) throw std::bad_alloc();
+  g_pd_bridge_device_allocs.insert(p);
+  return p;
+}
+
+#include "../engine/runtime/generation.h"
+#include "../engine/serve/paged_pd_bridge.h"
+
+static void TestPagedPdBridgeCtorOomFreesStk() {
+  struct BridgeSlab final : crucible::QsaKvSlabBackend {
+    void ConfigureDynamic(uint32_t, uint32_t, uint32_t, int) override {}
+    bool TryAllocateKvSegment(uint32_t) override { return true; }
+    void FreeKvSegment(uint32_t) override {}
+    void BindSlotPages(int, std::span<const int32_t>, bool) override {}
+    void CopyPageRows(int32_t, int, int32_t, int, int) override {}
+    void CopyFromOverflow(int32_t, int, int) override {}
+    void ExtractKvPage(int32_t, uint8_t*) override {}
+    void RestoreKvPage(int32_t, const uint8_t*) override {}
+    bool SaveRecurrentCheckpoint(int, uint8_t*) override { return false; }
+    void RestoreRecurrentCheckpoint(int, const uint8_t*) override {}
+    void Synchronize() override {}
+  } bridge_slab;
+
+  struct BridgeEngine : Engine {
+    int stream = 0;
+    int prefill_rows = 4096;
+    SequenceState& ActiveSequence() { return *sequences_.at(size_t(stream)); }
+    int ActiveStream() const { return stream; }
+    int PrefillRows() const { return prefill_rows; }
+    int StreamMtpRows(int) const { return 4096; }
+  } bridge_engine;
+  bridge_engine.sequences_.push_back(std::make_unique<SequenceState>(4096));
+
+  crucible::QsaKvPoolOptions pool_opts;
+  pool_opts.max_slots = 1;
+  pool_opts.pages_per_segment = 2;
+  pool_opts.min_segments = 1;
+  pool_opts.max_segments = 1;
+  pool_opts.page_payload_bytes = 256;
+  pool_opts.recurrent_checkpoint_bytes = 64;
+  pool_opts.cache_budget_bytes = 1024;
+  crucible::QsaUnifiedKvController kv_ctrl(bridge_slab, pool_opts);
+
+  crucible::pd::Options pd_opts;
+  pd_opts.role = "send";
+  constexpr size_t kBudget = size_t(64) << 20;
+
+  // Fail on stk_ allocation (0th Zeros call): zero device leaks.
+  g_pd_bridge_fail_zeros_after = 0;
+  bool threw_stk = false;
+  try {
+    PagedPdBridgeT<BridgeEngine> bridge(bridge_engine, kv_ctrl, kBudget, pd_opts);
+  } catch (const std::runtime_error&) {
+    threw_stk = true;
+  }
+  g_pd_bridge_fail_zeros_after = -1;
+  assert(threw_stk && g_pd_bridge_device_allocs.empty());
+
+  // Fail on carry_ allocation (1st Zeros call): stk_ must be freed with zero device leaks.
+  g_pd_bridge_fail_zeros_after = 1;
+  bool threw_carry = false;
+  try {
+    PagedPdBridgeT<BridgeEngine> bridge(bridge_engine, kv_ctrl, kBudget, pd_opts);
+  } catch (const std::runtime_error&) {
+    threw_carry = true;
+  }
+  g_pd_bridge_fail_zeros_after = -1;
+  assert(threw_carry && g_pd_bridge_device_allocs.empty());
+
+  // Normal construction and destruction allocates both stk_ and carry_ and frees both cleanly.
+  {
+    PagedPdBridgeT<BridgeEngine> bridge(bridge_engine, kv_ctrl, kBudget, pd_opts);
+    assert(g_pd_bridge_device_allocs.size() == 2);
+  }
+  assert(g_pd_bridge_device_allocs.empty());
+}
 
 static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config config,
                                           ServeRequest request, const ConversationSnapshot& snapshot,
@@ -971,6 +1067,7 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
 }
 
 int main() {
+  TestPagedPdBridgeCtorOomFreesStk();
   TestCacheBaseBudget();
   TestKeyFileMustBePrivate();
   TestTransferFenceReleasesRequest();
