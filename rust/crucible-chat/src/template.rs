@@ -29,7 +29,7 @@ const MAX_TOJSON_SEPARATOR_BYTES: usize = 16;
 pub(crate) const MAX_TOJSON_OUTPUT_BYTES: usize = 32 << 20;
 pub(crate) const MAX_JINJA_DEPTH: usize = 128;
 /// Fuel charged per converted Jinja node to stop shared-Arc DAG expansion before heap exhaustion.
-const FROM_JINJA_NODE_FUEL: u64 = 16;
+pub(crate) const FROM_JINJA_NODE_FUEL: u64 = 16;
 /// Generous fuel budget for legitimate multi-hundred-kilotoken prompts while stopping tight adversarial loops.
 const DEFAULT_TEMPLATE_FUEL: u64 = 10_000_000;
 
@@ -193,14 +193,15 @@ fn from_jinja_inner(state: Option<&State>, value: &JValue, depth: usize) -> std:
         }
         ValueKind::Seq | ValueKind::Iterable => {
             let mut items = Vec::new();
-            for item in value.try_iter()? {
-                items.push(from_jinja_inner(state, &item, depth + 1)?);
+            for item in value.try_iter()?.checked() {
+                items.push(from_jinja_inner(state, &item?, depth + 1)?);
             }
             Value::List(items)
         }
         ValueKind::Map => {
             let mut d = Dict::new();
-            for key in value.try_iter()? {
+            for key in value.try_iter()?.checked() {
+                let key = key?;
                 let item = value.get_item(&key)?;
                 let key = match key.as_str() {
                     Some(k) => {
@@ -311,10 +312,14 @@ pub(crate) fn py_text(state: &State, value: &JValue) -> std::result::Result<Stri
     py_text_bounded(state, value, MAX_TOJSON_OUTPUT_BYTES)
 }
 
-fn strip_chars<'a>(text: &'a str, chars: Option<&str>) -> &'a str {
+fn trim_filter(state: &State, value: JValue, chars: Option<JValue>) -> std::result::Result<String, minijinja::Error> {
+    let text = py_text(state, &value)?;
     match chars {
-        None => pystr::strip(text),
-        Some(set) => text.trim_matches(|c: char| set.contains(c)),
+        Some(v) if !v.is_none() && !v.is_undefined() => {
+            let set = py_text(state, &v)?;
+            crate::template_guards::bounded_strip(state, &text, Some(&set), crate::template_guards::StripSide::Both)
+        }
+        _ => Ok(pystr::strip(&text).to_string()),
     }
 }
 
@@ -391,7 +396,7 @@ fn environment() -> Environment<'static> {
                 ));
             }
             let kw_case_sensitive: Option<bool> = kwargs.get("case_sensitive")?;
-            let kw_by: Option<String> = kwargs.get("by")?;
+            let kw_by: Option<&str> = kwargs.get("by")?;
             let kw_reverse: Option<bool> = kwargs.get("reverse")?;
             kwargs.assert_all_used()?;
 
@@ -413,11 +418,11 @@ fn environment() -> Environment<'static> {
                         "dictsort got multiple values for argument 'by'",
                     ));
                 }
-                (Some(v), None) => v.as_str().map(str::to_string).ok_or_else(|| {
+                (Some(v), None) => v.as_str().ok_or_else(|| {
                     minijinja::Error::new(ErrorKind::InvalidOperation, "dictsort 'by' must be a string")
                 })?,
                 (None, Some(s)) => s,
-                (None, None) => "key".to_string(),
+                (None, None) => "key",
             };
             let reverse = match (args.get(2), kw_reverse) {
                 (Some(_), Some(_)) => {
@@ -430,7 +435,7 @@ fn environment() -> Environment<'static> {
                 (None, Some(b)) => b,
                 (None, None) => false,
             };
-            dictsort_filter(state, &value, case_sensitive, &by, reverse)
+            dictsort_filter(state, &value, case_sensitive, by, reverse)
         },
     );
     env.add_filter(
@@ -470,12 +475,7 @@ fn environment() -> Environment<'static> {
             Ok(JValue::from(num))
         },
     );
-    env.add_filter(
-        "trim",
-        |state: &State, value: JValue, chars: Option<String>| -> std::result::Result<String, minijinja::Error> {
-            Ok(strip_chars(&py_text(state, &value)?, chars.as_deref()).to_string())
-        },
-    );
+    env.add_filter("trim", trim_filter);
     env.add_filter("string", |state: &State, value: JValue| -> std::result::Result<String, minijinja::Error> {
         py_text(state, &value)
     });
@@ -485,13 +485,14 @@ fn environment() -> Environment<'static> {
         |state: &State, value: JValue, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
             let reverse: bool = kwargs.get::<Option<bool>>("reverse")?.unwrap_or(false);
             let case_sensitive: bool = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
-            let attribute: Option<String> = kwargs.get("attribute")?;
+            let attribute: Option<&str> = kwargs.get("attribute")?;
             kwargs.assert_all_used()?;
             let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
-            for item in value.try_iter()? {
+            for item in value.try_iter()?.checked() {
                 state.consume_fuel(1)?;
-                let key_j = match attribute.as_deref() {
-                    Some(attr) => item.get_attr(attr)?,
+                let item = item?;
+                let key_j = match attribute {
+                    Some(attr) => crate::template_collections::resolve_dotted_path(state, &item, attr)?,
                     None => item.clone(),
                 };
                 let key_v = fold_sort_key(state, from_jinja_fueled(state, &key_j)?, case_sensitive)?;
@@ -608,8 +609,9 @@ fn unique_filter(state: &State, value: JValue, kwargs: Kwargs) -> std::result::R
     kwargs.assert_all_used()?;
     let mut seen: HashSet<UniqueKey> = HashSet::new();
     let mut out: Vec<JValue> = Vec::new();
-    for item in value.try_iter()? {
+    for item in value.try_iter()?.checked() {
         state.consume_fuel(1)?;
+        let item = item?;
         let v = from_jinja_fueled(state, &item)?;
         match value_to_unique_key(&v, case_sensitive, 0)? {
             Some(key) => {
@@ -708,8 +710,9 @@ fn dictsort_filter(
         }
     };
     let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
-    for k in value.try_iter()? {
+    for k in value.try_iter()?.checked() {
         state.consume_fuel(1)?;
+        let k = k?;
         let v = value.get_item(&k)?;
         let raw_val = from_jinja_fueled(state, if by_key { &k } else { &v })?;
         let sort_val = fold_sort_key(state, raw_val, case_sensitive)?;

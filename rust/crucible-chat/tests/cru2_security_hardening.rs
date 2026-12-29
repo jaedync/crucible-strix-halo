@@ -545,7 +545,7 @@ fn r2_h1_pycompat_methods_bounded_and_fueled() {
     assert_eq!(check_burn.render(&[], &opts).expect("burn alone must succeed"), "ok");
 
     for tail in [
-        "{% set ns = namespace(a=[1]) %}{% for _ in range(20) %}{% set ns.a = ns.a | chain(ns.a) %}{% endfor %}{{ ns.a.count(2) }}",
+        "{% set xs = range(100000) | list %}{% for _ in range(5) %}{{ xs.count(999999) }}{% endfor %}",
         r#"{{ "a".startswith(["b"] * 600000) }}"#,
         r#"{{ "a".endswith(["b"] * 600000) }}"#,
     ] {
@@ -788,7 +788,7 @@ fn r2_h1_h2_h3_h4_adversarial_cycles_huge_repros_and_unit_bounds() {
         }
     }
 
-    // 4. Huge lazy sequence (134M elements via chain doubling) and 100M repeated list hit fuel in count/startswith.
+    // 4. Huge chained sequences and 100M repeated lists hit eager chain cap or fuel in count/startswith.
     for src in [
         "{% set ns = namespace(a=[1]) %}{% for _ in range(27) %}{% set ns.a = ns.a | chain(ns.a) %}{% endfor %}{{ ns.a.count(2) }}",
         r#"{% set ns = namespace(a=['b']) %}{% for _ in range(27) %}{% set ns.a = ns.a | chain(ns.a) %}{% endfor %}{{ "a".startswith(ns.a) }}"#,
@@ -800,7 +800,7 @@ fn r2_h1_h2_h3_h4_adversarial_cycles_huge_repros_and_unit_bounds() {
         match err {
             Error::Template(msg) => {
                 assert!(
-                    msg.to_lowercase().contains("fuel") || msg.contains("too large"),
+                    msg.to_lowercase().contains("fuel") || msg.contains("too large") || msg.contains("chain"),
                     "unexpected error for {src}: {msg}"
                 );
             }
@@ -845,4 +845,352 @@ fn r2_h1_h2_h3_h4_adversarial_cycles_huge_repros_and_unit_bounds() {
     }
     let too_deep = crucible_chat::qwen4::py_repr_with_limit(&deep, 4096, 16).expect_err("depth 20 > 16 must fail");
     assert!(too_deep.is_too_deep(), "{too_deep:?}");
+}
+
+#[test]
+fn r3_h1_printf_format_non_ascii_type_returns_error_without_panic() {
+    let opts = RenderOptions::default();
+    for src in [r#"{{ "%é" | format("a") }}"#, r#"{{ "%10é" | format("a") }}"#] {
+        let tpl = ChatTemplate::from_source(src, false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("non-ASCII printf spec must fail cleanly: {src}"));
+        match err {
+            Error::Template(msg) => assert!(msg.contains("invalid conversion type"), "unexpected error: {msg}"),
+            other => panic!("expected Error::Template, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn r3_h2_trim_meters_chars_arg_and_handles_dag_safely() {
+    let opts = RenderOptions::default();
+
+    // 1. Passing an 18-doubling DAG as the chars argument of `| trim(...)` must hit fuel exhaustion.
+    let dag_src = concat!(
+        "{% set ns = namespace(a=[1, 1]) %}",
+        "{% for _ in range(18) %}{% set ns.a = [ns.a, ns.a] %}{% endfor %}",
+        "{{ 'abc' | trim(ns.a) }}"
+    );
+    let dag_tpl = ChatTemplate::from_source(dag_src, false, Dict::new()).expect("compile");
+    let err = dag_tpl.render(&[], &opts).expect_err("trim(DAG) must exhaust fuel");
+    match err {
+        Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got: {msg}"),
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+
+    // 2. Large chars set in `| trim(c)` must consume fuel proportional to |chars|.
+    // Burn ~9.96M of 10M fuel so ~40K remains; trimming with 1M chars repeated 4 times consumes >60K fuel.
+    let burn = "{% for _ in range(1658) %}{% for _ in range(2000) %}{% endfor %}{% endfor %}";
+    let check_burn = ChatTemplate::from_source(&format!("{burn}ok"), false, Dict::new()).expect("compile");
+    assert_eq!(check_burn.render(&[], &opts).expect("burn alone must succeed"), "ok");
+
+    let trim_src = format!(
+        "{burn}{{% set c = 'y' * 1000000 %}}{{% for _ in range(4) %}}{{{{ 'x' | trim(c) }}}}{{% endfor %}}"
+    );
+    let trim_tpl = ChatTemplate::from_source(&trim_src, false, Dict::new()).expect("compile");
+    let trim_err = trim_tpl.render(&[], &opts).expect_err("trim(1M chars) must charge fuel for chars");
+    match trim_err {
+        Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got: {msg}"),
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+}
+
+#[test]
+fn r3_h3_chain_eagerly_materializes_and_caps_elements() {
+    let opts = RenderOptions::default();
+
+    // 20 doublings of [1] via `| chain` reaches 1,048,576 items (> 250,000 eager cap) instead of lazy MergeSeq.
+    let src = concat!(
+        "{% set ns = namespace(a=[1]) %}",
+        "{% for _ in range(20) %}{% set ns.a = ns.a | chain(ns.a) %}{% endfor %}",
+        "{{ ns.a | length }}"
+    );
+    let tpl = ChatTemplate::from_source(src, false, Dict::new()).expect("compile");
+    let err = tpl.render(&[], &opts).expect_err("doubled chain must fail closed at eager element cap");
+    match err {
+        Error::Template(msg) => {
+            assert!(
+                msg.contains("chain") || msg.to_lowercase().contains("fuel"),
+                "unexpected error for doubled chain: {msg}"
+            );
+        }
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+
+    // Valid list, iterable, and dict chain semantics (last matching dict wins).
+    let valid = ChatTemplate::from_source(
+        concat!(
+            "{{ [1, 2] | chain([3, 4]) | tojson }}|",
+            "{{ range(2) | chain([2, 3]) | tojson }}|",
+            "{{ ({'a': 1, 'b': 2} | chain({'b': 3, 'c': 4})) | dictsort | tojson }}"
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(
+        valid.render(&[], &opts).expect("valid chain"),
+        r#"[1, 2, 3, 4]|[0, 1, 2, 3]|[["a", 1], ["b", 3], ["c", 4]]"#
+    );
+}
+
+#[test]
+fn r3_h4_comparison_in_attr_map_select_and_sum_meter_dag_and_bounds() {
+    let opts = RenderOptions::default();
+    let two_dags = concat!(
+        "{% set n1 = namespace(a=[1, 1]) %}{% set n2 = namespace(a=[1, 1]) %}",
+        "{% for _ in range(18) %}{% set n1.a = [n1.a, n1.a] %}{% set n2.a = [n2.a, n2.a] %}{% endfor %}"
+    );
+    for tail in [
+        "{{ n1.a is lt n2.a }}",
+        "{{ n1.a is le n2.a }}",
+        "{{ n1.a is gt n2.a }}",
+        "{{ n1.a is ge n2.a }}",
+        "{{ [n1.a] | select('<', n2.a) | length }}",
+        "{{ n1.a is in 'abc' }}",
+        "{{ n1.a is in [n2.a] }}",
+        "{{ {'k': 1} | attr(n1.a) }}",
+        "{{ [{'k': 1}] | map(attribute=n1.a) | length }}",
+        "{{ [1] | select(n1.a) | length }}",
+        "{{ [{'a': 1}] | selectattr(n1.a) | length }}",
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{two_dags}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("18-doubling DAG must hit fuel in {tail}"));
+        match err {
+            Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got for {tail}: {msg}"),
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+
+    // String sum(start='') exceeding 32 MiB must fail closed before quadratic concatenation.
+    let sum_big = ChatTemplate::from_source(
+        "{% set s = 'a' * 40000 %}{{ ([s] * 1000) | sum(start='') | length }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert!(sum_big.render(&[], &opts).is_err(), "40 MB string sum must fail closed");
+}
+
+#[test]
+fn r3_h5_resolve_dotted_path_enforces_segment_depth_across_filters() {
+    let opts = RenderOptions::default();
+    let deep_path = "{% set p = ('a.' * 200) ~ 'end' %}";
+    for tail in [
+        "{{ [{'a': 1}] | join('', attribute=p) }}",
+        "{{ [{'a': 1}] | min(attribute=p) }}",
+        "{{ [{'a': 1}] | max(attribute=p) }}",
+        "{{ [{'a': 1}] | groupby(p) | length }}",
+        "{{ [{'a': 1}] | map(attribute=p) | length }}",
+        "{{ [{'a': 1}] | selectattr(p) | length }}",
+        "{{ [{'a': 1}] | rejectattr(p) | length }}",
+        "{{ [{'a': 1}] | sum(attribute=p) }}",
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{deep_path}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("201-segment attribute path must fail in {tail}"));
+        match err {
+            Error::Template(msg) => {
+                assert!(msg.contains("maximum depth"), "expected depth error for {tail}, got: {msg}");
+            }
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn r3_m1_str_format_handles_brace_fill_colon_in_key_and_path_depth() {
+    let opts = RenderOptions::default();
+    let ok_tpl = ChatTemplate::from_source(
+        r#"{{ "{0:}>5}".format("a") }}|{{ "{0:é>5}".format("a") }}|{{ "{0[a:b]}".format({"a:b": "ok"}) }}"#,
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(ok_tpl.render(&[], &opts).expect("brace fill and colon key"), "}}}}a|ééééa|ok");
+
+    let deep_tpl = ChatTemplate::from_source(
+        "{% set f = '{0' ~ ('.a' * 200) ~ '}' %}{{ f.format({'a': 1}) }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    let err = deep_tpl.render(&[], &opts).expect_err("200-segment str.format path must fail depth cap");
+    match err {
+        Error::Template(msg) => assert!(msg.contains("maximum depth"), "expected depth error, got: {msg}"),
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+}
+
+#[test]
+fn r3_m2_bounded_jvalue_eq_matches_minijinja_tuples_iterables_and_undef_maps() {
+    let opts = RenderOptions::default();
+    let tpl = ChatTemplate::from_source(
+        concat!(
+            "{% set pair = {'a': 1} | items | first %}",
+            "{{ pair is eq ['a', 1] }}|",
+            "{{ pair is eq pair }}|",
+            "{{ range(3) is eq [0, 1, 2] }}|",
+            "{{ [0, 1, 2] is eq range(3) }}|",
+            "{% set d1 = {'a': missing_var} %}{% set d2 = {'a': missing_var} %}{% set d3 = {'b': missing_var} %}",
+            "{{ d1 is eq d2 }}|{{ d1 is eq d3 }}"
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(tpl.render(&[], &opts).expect("bounded eq parity"), "False|True|True|True|True|False");
+}
+
+#[test]
+fn r3_l1_l2_l3_splitlines_trailing_cap_and_unicode_case_precheck() {
+    let opts = RenderOptions::default();
+
+    // L1: 250,000 newlines plus trailing 'x' = 250,001 pieces (> MAX_SPLIT_PIECES = 250,000).
+    let l1_tpl = ChatTemplate::from_source(
+        "{% set s = ('\\n' * 250000) ~ 'x' %}{{ s.splitlines(true) | length }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert!(l1_tpl.render(&[], &opts).is_err(), "splitlines(true) trailing piece past 250,000 must fail");
+
+    // L2: Non-ASCII uppercase I-dot ('\u{0130}', 2 bytes) expands to 3 bytes on lowercase/title/capitalize.
+    let l2_tpl = ChatTemplate::from_source("{{ '\u{0130}\u{0130}' | title }}|{{ '\u{0130}\u{0130}' | capitalize }}", false, Dict::new())
+        .expect("compile");
+    let l2_out = l2_tpl.render(&[], &opts).expect("unicode title/capitalize");
+    assert_eq!(l2_out, "\u{0130}i\u{0307}|\u{0130}i\u{0307}");
+}
+
+#[test]
+fn r3_adversarial_cycles_chain_zip_strip_and_parity() {
+    let opts = RenderOptions::default();
+
+    // 1. H2: Linear O(|s| + |chars|) strip/lstrip/rstrip/trim with 100K chars plus non-ASCII and cyclic trim arg.
+    let strip_tpl = ChatTemplate::from_source(
+        concat!(
+            "{% set s = 'a' * 100000 %}{% set c = ('b' * 100000) ~ 'a' %}",
+            "{{ s.strip(c) }}|{{ s.lstrip(c) }}|{{ s.rstrip(c) }}|{{ s | trim(c) }}|",
+            "{{ '\u{00e9}\u{00e9}x\u{00e9}'.strip('\u{00e9}') }}|{{ '\u{00e9}\u{00e9}x\u{00e9}' | trim('\u{00e9}') }}"
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(strip_tpl.render(&[], &opts).expect("linear strip/trim"), "||||x|x");
+
+    // 2. H3: 33-iter empty-list chain (no 206 GB MergeSeq OOM) and 28-iter dict chain (no 2^28 MergeDict hang).
+    let empty_chain = ChatTemplate::from_source(
+        "{% set ns = namespace(a=[]) %}{% for _ in range(33) %}{% set ns.a = ns.a | chain(ns.a) %}{% endfor %}{{ ns.a | length }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(empty_chain.render(&[], &opts).expect("33-iter empty chain"), "0");
+
+    let dict_chain = ChatTemplate::from_source(
+        concat!(
+            "{% set ns = namespace(d={'a': 1}) %}",
+            "{% for _ in range(28) %}{% set ns.d = ns.d | chain(ns.d) %}{% endfor %}",
+            "{{ ns.d.get('missing') }}|{{ ns.d.keys() | first }}|{{ '%(a)s' | format(ns.d) }}"
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(dict_chain.render(&[], &opts).expect("28-iter dict chain"), "None|a|1");
+
+    let dict_chain_missing = ChatTemplate::from_source(
+        "{% set ns = namespace(d={'a': 1}) %}{% for _ in range(28) %}{% set ns.d = ns.d | chain(ns.d) %}{% endfor %}{{ '%(missing)s' | format(ns.d) }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert!(dict_chain_missing.render(&[], &opts).is_err(), "missing key in chained dict must error cleanly");
+
+    // 3. Sweep (zip): 30-iter zip doubling must not build 2^30 lazy iterator tree on `| first`.
+    let zip_first_len = ChatTemplate::from_source(
+        "{% set ns = namespace(a=[1]) %}{% for _ in range(30) %}{% set ns.a = ns.a | zip(ns.a) %}{% endfor %}{{ ns.a | first | length }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(zip_first_len.render(&[], &opts).expect("30-iter zip first len"), "2");
+
+    let zip_render = ChatTemplate::from_source(
+        "{% set ns = namespace(a=[1]) %}{% for _ in range(30) %}{% set ns.a = ns.a | zip(ns.a) %}{% endfor %}{{ ns.a | first }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert!(zip_render.render(&[], &opts).is_err(), "rendering 30-iter zip DAG must hit fuel limit");
+
+    // 4. H4 + H5 + M1: All cyclic Namespace attacks fail closed (depth or fuel) with zero stack overflow.
+    let two_cycles = "{% set ns = namespace() %}{% set ns.a = ns %}{% set ns2 = namespace() %}{% set ns2.a = ns2 %}";
+    for tail in [
+        "{{ ns is lt ns2 }}",
+        "{{ ns is le ns2 }}",
+        "{{ ns is gt ns2 }}",
+        "{{ ns is ge ns2 }}",
+        "{{ [ns] | select('<', ns2) | length }}",
+        "{{ [ns] | select('<=', ns2) | length }}",
+        "{{ [ns] | select('>', ns2) | length }}",
+        "{{ [ns] | select('>=', ns2) | length }}",
+        "{{ ns is in 'abc' }}",
+        "{{ ns is in {'k': 1} }}",
+        "{{ ns is in [ns2] }}",
+        "{{ {'k': 1} | attr(ns) }}",
+        "{{ [{'k': 1}] | map(attribute=ns) | length }}",
+        "{{ [1] | select(ns) | length }}",
+        "{{ [1] | reject(ns) | length }}",
+        "{{ [{'a': 1}] | selectattr(ns) | length }}",
+        "{{ [{'a': 1}] | rejectattr(ns) | length }}",
+        "{{ [{'a': 1}] | sum(attribute=ns) }}",
+        "{{ 'abc' | trim(ns) }}",
+        "{{ {'a': 1} | dictsort(by=ns) }}",
+        "{{ [{'a': 1}] | sort(attribute=ns) }}",
+        "{% set p = ('a.' * 50000) ~ 'end' %}{{ ([ns] * 100000) | join('', attribute=p) }}",
+        "{% set p = ('a.' * 50000) ~ 'end' %}{{ ([ns] * 100000) | min(attribute=p) }}",
+        "{% set p = ('a.' * 50000) ~ 'end' %}{{ ([ns] * 100000) | max(attribute=p) }}",
+        "{% set p = ('a.' * 50000) ~ 'end' %}{{ ([ns] * 100000) | groupby(p) | length }}",
+        "{% set p = ('a.' * 50000) ~ 'end' %}{{ ([ns] * 100000) | map(attribute=p) | length }}",
+        "{% set p = ('a.' * 50000) ~ 'end' %}{{ ([ns] * 100000) | selectattr(p) | length }}",
+        "{% set p = ('a.' * 50000) ~ 'end' %}{{ ([ns] * 100000) | sum(attribute=p) }}",
+        "{% set p = ('a.' * 50000) ~ 'end' %}{{ ([ns] * 100000) | sort(attribute=p) | length }}",
+        "{% set f = '{0' ~ ('.a' * 5000) ~ '}' %}{{ f.format(ns) }}",
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{two_cycles}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("cyclic/deep attack must fail closed: {tail}"));
+        match err {
+            Error::Template(msg) => {
+                assert!(
+                    msg.contains("depth") || msg.to_lowercase().contains("fuel") || msg.contains("not a string"),
+                    "unexpected error for {tail}: {msg}"
+                );
+            }
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+
+    // 5. Positive parity for lt/le/gt/ge/in/attr/map/select/reject/selectattr/rejectattr/sum/zip/dict/namespace.
+    let parity = ChatTemplate::from_source(
+        concat!(
+            "{{ 1 is lt 2 }}|{{ 2 is le 2 }}|{{ 3 is gt 2 }}|{{ 2 is ge 2 }}|",
+            "{{ 'b' is in 'abc' }}|{{ 'k' is in {'k': 1} }}|{{ 2 is in [1, 2, 3] }}|",
+            "{{ {'k': 7} | attr('k') }}|",
+            "{{ [{'a': {'b': 1}}, {'a': {'b': 2}}] | map(attribute='a.b') | tojson }}|",
+            "{{ ['a', 'b'] | map('upper') | tojson }}|",
+            "{{ [1, 2, 3, 4] | select('>', 2) | tojson }}|",
+            "{{ [{'u': {'n': 1}}, {'u': {'n': 5}}] | selectattr('u.n', '>', 2) | map(attribute='u.n') | tojson }}|",
+            "{{ [{'p': 2}, {'p': 3}] | sum(attribute='p') }}|",
+            "{{ [[1], [2, 3]] | sum(start=[]) | tojson }}|",
+            "{{ [1, 2] | zip(['a', 'b']) | tojson }}|",
+            "{{ dict({'x': 1}, y=2) | dictsort | tojson }}"
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(
+        parity.render(&[], &opts).expect("positive parity"),
+        r#"True|True|True|True|True|True|True|7|[1, 2]|["A", "B"]|[3, 4]|[5]|5|[1, 2, 3]|[[1, "a"], [2, "b"]]|[["x", 1], ["y", 2]]"#
+    );
 }
