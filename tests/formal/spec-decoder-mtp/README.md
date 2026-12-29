@@ -15,18 +15,18 @@ TLC checks every reachable state within the model bounds and produces a shortest
 
 ## Properties and mutants
 
-With one TLC worker at commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5`, [fv.json](fv.json) passes all 29 checks.
+With one TLC worker at commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5`, [fv.json](fv.json) passes all 31 checks.
 Each of the 16 safety invariants fails under at least one model mutant or finding check, leaving zero surviving mutants.
 
 | Property | Required behavior | Breaking check or mutant |
 | --- | --- | --- |
-| `mtpContiguous` | MTP feeds stay contiguous with zero gaps, zero duplicate rows, and `mpos` equal to the device MTP length. | `sync-fork-held` (Finding 1), `mutant-extend-no-clamp`, `mutant-chunk-skip-carry`, `mutant-overlap-skip-mpos` |
+| `mtpContiguous` | MTP feeds stay contiguous with zero gaps, zero duplicate rows, and `mpos` equal to the device MTP length. | `sync-fork-held` (Finding 1), `mutant-extend-no-clamp`, `mutant-chunk-skip-carry`, `mutant-overlap-skip-mpos`, `mutant-mtp-off-extend-keeps` |
 | `acceptedBounds` | Verified steps keep `0 <= accepted <= depth <= cap`, emit `accepted + 1` tokens, and set `replay` equal to `accepted`. | `mutant-accept-exceeds-depth`, `mutant-replay-stale` |
 | `exactTruncate` | `Accept` calls `Truncate(p.base + accepted + 1)` when `depth > 0` and skips `Truncate` when `depth == 0`. | `mutant-truncate-off-by-one`, `mutant-truncate-zero-depth` |
 | `emittedParity` | Emitted tokens match the exact target draw at every step and never emit a grammar-forbidden token. | `mutant-emit-draft-on-miss` |
 | `pendingConservation` | Pending pairs stay within `kMaxRows`, match trunk row order, and end at the last emitted token. | `mutant-flush-drop-newest`, `mutant-pending-wrong-row` |
-| `overlapConsistency` | Overlapped MTP runs only on eligible non-grammar spans, advances `mpos` by `accepted`, and keeps row `first + accepted`. | `mutant-overlap-copy-row0`, `mutant-overlap-with-grammar` |
-| `mtpOffBypass` | Once `mtp_off` is set, later steps make zero MTP calls, keep `mpos` and `ctoks` unchanged, and propose zero MTP drafts. | `mutant-mtp-off-not-bypassed` |
+| `overlapConsistency` | Overlapped MTP runs only on eligible non-grammar spans, advances `mpos` by `accepted`, and keeps row `first + accepted`. | `mutant-overlap-copy-row0`, `mutant-overlap-with-grammar`, `mutant-overlap-skip-mpos` |
+| `mtpOffBypass` | After a step sets `mtp_off`, later steps make zero MTP calls, keep `mpos` and `ctoks` unchanged, and propose zero MTP drafts. | `mutant-mtp-off-accept-bypass`, `mutant-mtp-off-packed-bypass` |
 | `warmupStartBounds` | Warm-up start stays in `[0, promptLen]`, clamps to `cached` on `Extend`, and keeps `mpos` inside `MTP_CAP`. | `mutant-fit-no-restart` |
 | `tallyMonotonic` | `proposed`, `accepted`, `steps`, `restarts`, and `flushes` stay non-decreasing within each request, with `accepted <= proposed`. | `mutant-tally-skip-proposed` |
 | `dflashCommitBounds` | DFlash2 keeps `mtp_off`, clears `have_carry`, commits solo steps directly, drains packed commits in `settle`, and enforces same-tenant `Extend`. | `mutant-dflash-solo-queues`, `mutant-dflash-settle-no-clear`, `mutant-dflash-extend-cross-tenant` |
@@ -41,47 +41,53 @@ Each of the 16 safety invariants fails under at least one model mutant or findin
 
 | Check | Distinct states | Depth | Result |
 | --- | ---: | ---: | --- |
-| `at-sync` | 12,214 | 21 | All 15 header contract invariants hold |
-| `sync-fork-held` | 120 | 3 | Violates `mtpContiguous` (Finding 1) |
-| `fixed` | 12,179 | 21 | All 16 safety invariants hold with fixed `Fork` |
+| `at-sync` | 12,256 | 21 | All 15 header contract invariants hold |
+| `sync-fork-held` | 123 | 3 | Violates `mtpContiguous` (Finding 1) |
+| `fixed` | 12,221 | 21 | All 16 safety invariants hold with fixed `Fork` |
 
-All 26 model mutants in [fv.json](fv.json) violate their target invariants with zero survivors.
+All 28 model mutants in [fv.json](fv.json) violate their target invariants with zero survivors.
 
 ## Proven finding at `8dd7a77`
 
-TLC proves one MTP cache corruption defect at commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5`.
+TLC proves one MTP cache contract defect at commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5`.
 The C++ conformance harness reproduces this defect live on the unmodified headers.
+In live `BatchedServeLoop`, `BatchSession::ForksOn()` (`engine/serve/batch_session.h:288-290`) masks this defect today because it requires `!cache_.pd_claim && !cache_.pd_export && !cache_.restore && !cache_.checkpoint_save`.
+The defect remains a genuine `BatchSpecDecoderT` and `BatchMtpSlots` contract break whenever a caller enables forks with cache restoration or settlement.
 
 ### 1. `sync-fork-held`: `BatchSpecDecoderT::Fork` leaves stale `MtpContinues` state on an empty device MTP cache
 
-1. Open donor request `id1` on slot 0 at prompt length `L = 4` (`mtp_prefix = 0`, `have_carry = true`).
-2. Populate slot 1's held MTP record with `MtpHeld{length = 4, origin = 0}` via `Restored(1, MtpHeld{4, 0})` or a prior `Settle(1, 4)`.
-3. Open sibling `id2` on slot 1 through `BatchSession::OpenFork` (`engine/serve/batch_session_open.h:544,568-570`).
-4. `OpenFork` selects slot 1 and calls `engine_.Reset()`, which empties slot 1's device MTP cache (`devMtpLen = 0`) without clearing `held_[1]`.
-5. `BatchSpecDecoderT::Open(id2, 1, r, 4)` (`engine/serve/batch_spec_warmup.h:60-80`) consumes `held_[1]`, matches `MtpContinues(r, 4, held)`, sets `mpos = 3`, `origin = 0`, `continued = true`, and skips `engine_.ResetMtp()`.
-6. `BatchSpecDecoderT::Fork(id2, id1)` (`engine/serve/batch_spec_decoder.h:290-294`) copies `carry_[0]` into `carry_[1]` and sets `have_carry = true`, but leaves `mpos = 3`, `origin = 0`, and `continued = true` untouched.
+1. Open donor request `id1` on slot 0 with prompt length 4, `mtp_prefix = 0`, and `have_carry = true`.
+2. Store `MtpHeld{4, 0}` on slot 1 with `Restored(1, MtpHeld{4, 0})` or a prior `Settle(1, 4)`.
+3. Open sibling `id2` on slot 1 through `BatchSession::OpenFork` (`engine/serve/batch_session_open.h:543,549,568-570`).
+4. `OpenFork` selects slot 1 and calls `engine_.Reset()`, clearing the device MTP cache without clearing `held_[1]`.
+5. `BatchSpecDecoderT::Open` (`engine/serve/batch_spec_warmup.h:60-82`) matches `MtpContinues`, sets `mpos = 3` and `continued = true`, and skips `ResetMtp()`.
+6. `BatchSpecDecoderT::Fork` (`engine/serve/batch_spec_decoder.h:285-289`) copies `carry_[0]` to `carry_[1]` and leaves `mpos = 3` and `continued = true` active.
 
 - **Harm:** Sibling slot 1 violates `Fork`'s documented contract that the MTP cache starts empty. `Live(1, 4)` and `State::Full()` report a full prefix while device MTP rows `[0..2]` are uninitialized. The next `Propose` feeds MTP at position `3` (`devMtpGap`), and a later `Close` plus `Settle` publishes corrupted MTP history to cache.
-- **Live repro:** Conformance replay reproduces both failure modes live on unmodified `BatchSpecDecoderT`, including `witnessForkStaleHeld` and `witnessForkStaleGap`. It confirms 11 stale `Live()` reads on an empty MTP cache and 4 out-of-order MTP feeds.
-- **Proposed fix:** In `BatchSpecDecoderT::Fork` (`engine/serve/batch_spec_decoder.h:290-294`), set `s.mpos = 0`, `s.origin = std::max(s.cached, s.mtp_start)`, and `s.continued = false`. Call `engine_.SelectStream(s.slot); engine_.ResetMtp()` when `s.mpos != 0 || s.continued`, and zero `carry_[s.slot]` when `!donor.have_carry`. In `BatchSession::OpenFork`, also call `mtp_->Restored(slot, std::nullopt)` after `engine_.Reset()`. Under `fixed` (`AT_SYNC = false`), all 16 safety invariants pass exhaustively.
+- **Live repro:** Conformance replay reproduces both failure modes live on unmodified `BatchSpecDecoderT`, including `witnessForkStaleHeld` and `witnessForkStaleGap`. It confirms 11 stale `Live()` reads on an empty MTP cache and 6 out-of-order MTP feeds.
+- **Proposed fix:** In `BatchSpecDecoderT::Fork` (`engine/serve/batch_spec_decoder.h:285-289`), check `if (s.mpos != 0 || s.continued)` and call `engine_.SelectStream(s.slot); engine_.ResetMtp();` first. Then set `s.mpos = 0`, `s.origin = std::max(s.cached, s.mtp_start)`, and `s.continued = false`, and zero `carry_[s.slot]` when `!donor.have_carry`. In `BatchSession::OpenFork`, also call `if (cache_.overwrite) cache_.overwrite(slot);` before `engine_.Reset()`, matching `LeaveSlotState` (`engine/serve/batch_session_open.h:227`). Under `fixed` (`AT_SYNC = false`), all 16 safety invariants pass exhaustively.
 
 ## Bounds and assumptions
 
 - **Finite bounds:** The model bounds `SLOTS` to 2, `MAX_ROWS` to 8, `CTX` to 14, and `MTP_CAP` to 10. It sets `PREFILL_ROWS` to 4, `PROMPT_SHORT` to 4, and `PROMPT_LONG` to 6. It explores five scenario families (`lifecycle`, `verify`, `warmup`, `dflash`, `fork`).
 - **Excluded scope:** Larger slot counts beyond auxiliary concurrency scaffolding, value-chain calibration (`DraftValue`), and DRY or repetition penalty arithmetic. It also excludes asynchronous GPU stream races and temporal liveness properties.
-- **Platform rules:** [replay_driver.cpp](replay_driver.cpp) compiles the six unmodified serve headers under `-DQWEN4_MODEL_TARGET` on Linux x86_64. Only `engine/runtime/sampling_shortlist.h` is shimmed to remove one HIP kernel launch; all other runtime headers compile unmodified alongside a counted host-backed HIP stub and deterministic `MockEngine`.
+- **Platform rules:** [replay_driver.cpp](replay_driver.cpp) compiles the six unmodified serve headers under `-DQWEN4_MODEL_TARGET` on Linux x86_64. The harness shims only `engine/runtime/sampling_shortlist.h` to remove one HIP kernel launch. All other runtime headers compile unmodified with a counted host-backed HIP stub and deterministic `MockEngine`.
 
 ## Conformance replay and code mutants
 
-[traces.itf.jsonl.gz](traces.itf.jsonl.gz) stores 230 traces of `at-sync` (200 random walks and 30 named witnesses, 1,978 states, 1,748 steps, up to 14 steps, seed `0x5ec7`).
+[traces.itf.jsonl.gz](traces.itf.jsonl.gz) stores 235 traces of `at-sync` (200 random walks and 35 named witnesses, 2,020 states, 1,785 steps, up to 14 steps, seed `0x5ec7`).
+The witnesses include `witnessLifecycleSettleTwice`, `witnessVerifyPostLookup`, and three non-DFlash post-`mtpOff` witnesses (`solo`, `commit_packed`, and `extend`).
 [replay.py](replay.py) builds [replay_driver.cpp](replay_driver.cpp) against the unmodified headers in `engine/serve/` with ASan and UBSan enabled.
 At every step, the driver verifies reply status, proposed and accepted counts, `Truncate` length, and overlapped MTP flags.
 It also checks DFlash2 commits, lookup rounds, `Lead` epochs, `HasCarry`, `carry_` and `stk_` tags, MTP feed order, and `Live`, `Paired`, and `Settle` outputs.
+After trace replay, [replay_driver.cpp](replay_driver.cpp) also runs direct boundary checks on pure helpers in `batch_mtp_history.h` and `BatchMtpSlots::kCarryFloats` in `batch_mtp_slots.h`.
+For `mtp_off` enforcement, removing only `if (!s.mtp_off)` at `engine/serve/batch_spec_propose.h:22` is a redundant fast-path mutant because `Pending` (`batch_spec_decoder.h:324`) and `BoundedDraftDepth` (`engine/runtime/bounds.h:24-27`) already keep `bound <= 0`.
+The suite therefore tests all five state-affecting `mtp_off` guards individually (`batch_spec_propose.h:32,83`, `batch_spec_accept.h:96,165`, and `batch_spec_warmup.h:12`).
 
 At commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` on Linux x86_64:
 
-- **ASan + UBSan replay:** All 230 traces (1,978 states, 1,748 steps) pass with 0 live HIP allocations and 0 sanitizer findings.
-- **Real-header code mutants ([code_mutants.py](code_mutants.py)):** 39 of 39 mutants applied to private temporary header copies fail replay with explicit `MISMATCH` errors (exit code `42`).
+- **ASan + UBSan replay:** All 235 traces (2,020 states, 1,785 steps) pass with 0 live HIP allocations and 0 sanitizer findings.
+- **Real-header code mutants ([code_mutants.py](code_mutants.py)):** 43 of 43 mutants applied to private temporary header copies fail replay with explicit `MISMATCH` errors (exit code `42`).
 
 | Mutant | Header | Change tested |
 | --- | --- | --- |
@@ -92,6 +98,7 @@ At commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` on Linux x86_64:
 | `chunk-skip-carry` | `batch_spec_warmup.h` | Drop `+ int(s.have_carry)` in `ChunkRows` warm-up pairs |
 | `chunk-stacks-skip-reset` | `batch_spec_warmup.h` | Leave `mtp_needs_reset` false on `skip_warm` in `ChunkFromPromptStacks` |
 | `dflash-extend-cross-tenant` | `batch_spec_warmup.h` | Drop `!same_tenant` guard before `DFlashExtend` |
+| `mtp-off-extend-bypass` | `batch_spec_warmup.h` | Drop `!s.mtp_off` guard before keeping MTP history in `Extend` |
 | `fresh-open-no-zero-carry` | `batch_spec_warmup.h` | Omit `Zero(carry_[slot], kWide)` on target-only `Open` |
 | `truncate-off-by-one` | `batch_spec_accept.h` | Call `Truncate(p.base + accepted)` instead of `p.base + accepted + 1` |
 | `truncate-zero-depth` | `batch_spec_accept.h` | Call `Truncate` unconditionally when `depth == 0` |
@@ -103,9 +110,12 @@ At commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` on Linux x86_64:
 | `overlap-with-grammar` | `batch_spec_accept.h` | Drop `!s.grammar` guard on overlapped MTP eligibility |
 | `pending-wrong-row` | `batch_spec_accept.h` | Copy into `stk_[slot][0]` instead of `ctoks.size()` on unconsumed `Accept` |
 | `flush-drop-newest` | `batch_spec_accept.h` | Clear `s.ctoks` instead of keeping `s.ctoks.back()` in `Flush` |
+| `mtp-off-accept-bypass` | `batch_spec_accept.h` | Drop `if (s.mtp_off) return verified` early exit in `Accept` |
+| `mtp-off-packed-bypass` | `batch_spec_accept.h` | Drop `if (s.mtp_off)` bypass in `Packed` |
 | `packed-skip-flush-off` | `batch_spec_accept.h` | Disable high-concurrency `skip_flush` in `Packed` |
 | `reset-skip-ensure` | `batch_spec_propose.h` | Omit `EnsureMtpReady(s)` when `cap > 0` in `Propose` |
-| `mtp-off-not-bypassed` | `batch_spec_propose.h` | Drop `s.mtp_off` bypass guard in `ProposeAll` |
+| `mtp-off-not-set` | `batch_spec_propose.h` | Leave `s.mtp_off` false when `bound <= 0` in `Propose` |
+| `mtp-off-propose-all-bypass` | `batch_spec_propose.h` | Drop `s.mtp_off` bypass guard in `ProposeAll` |
 | `stop-chain-past-stop` | `batch_spec_propose.h` | Ignore `IsStopToken` when chaining in `GreedyDrafts` |
 | `grammar-no-cut` | `batch_spec_propose.h` | Omit `CutConstrained` before adding drafts in `Propose` |
 | `skip-drafts-off` | `batch_spec_propose.h` | Disable high-concurrency `SkipDrafts` in `ProposeAll` |

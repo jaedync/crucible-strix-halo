@@ -684,6 +684,7 @@ struct Harness {
   std::array<LiveSlotMeta, 2> meta{};
   std::array<ExpectedClosed, 2> prev_closed{};
   std::array<int, 2> prev_ctoks_len{};
+  std::array<std::array<int, kMaxRows>, 2> pre_stk_tags{};
   uint64_t next_id = 1;
   uint64_t next_dummy_id = 10000;
   std::string last_status = "ok";
@@ -953,7 +954,7 @@ struct Harness {
 
   void DoForkOpen(int dst_slot, int donor_slot) {
     const auto& dm = meta[size_t(donor_slot)];
-    // Exact BatchSession::OpenFork sequence (batch_session_open.h:537,544,568-569):
+    // Exact BatchSession::OpenFork sequence (batch_session_open.h:543,549,568-569):
     engine->SelectStream(dst_slot);
     engine->Reset();
     engine->slots_[size_t(dst_slot)].trunk_len = size_t(dm.req.ids.size());
@@ -1058,6 +1059,11 @@ struct Harness {
       Reset(e.family);
       return;
     }
+    for (int i = 0; i < 2; ++i) {
+      for (int k = 0; k < kMaxRows; ++k) {
+        pre_stk_tags[size_t(i)][size_t(k)] = DecodeRowTag(decoder->Stacks(i)[size_t(k) * kWide]);
+      }
+    }
     engine->ResetStepFlags();
     if (e.op == "finish") return;
 
@@ -1082,6 +1088,11 @@ struct Harness {
     } else if (e.op == "open_lookup") {
       if (meta[size_t(e.slot)].active) DoClose(e.slot);
       OpenReady(e.slot, kPromptLong, 2, 2, 0, false, false);
+      engine->mtp_called_this_step_ = false;
+      last_emitted = 0;
+    } else if (e.op == "open_nospec") {
+      if (meta[size_t(e.slot)].active) DoClose(e.slot);
+      OpenReady(e.slot, kPromptShort, 0, 0, 0, false, false);
       engine->mtp_called_this_step_ = false;
       last_emitted = 0;
     } else if (e.op == "chunk") {
@@ -1229,13 +1240,21 @@ struct Harness {
         Check(st.steps == es.steps,
               "slot " + std::to_string(i) + " steps expected " + std::to_string(es.steps) + " got " +
                   std::to_string(st.steps));
-        // Verify pending stack rows on device buffer stk_[i].
+        // Verify pending stack rows on device buffer stk_[i], and immutability once mtp_off is set.
         if (!es.dflash && !es.mtp_off) {
           for (size_t k = 0; k < es.stk_rows.size(); ++k) {
             const int actual_stk = DecodeRowTag(decoder->Stacks(i)[k * kWide]);
             Check(actual_stk == es.stk_rows[k],
                   "slot " + std::to_string(i) + " stkRow[" + std::to_string(k) + "] expected " +
                       std::to_string(es.stk_rows[k]) + " got " + std::to_string(actual_stk));
+          }
+        } else if (!es.dflash && es.mtp_off &&
+                   (e.op == "solo" || e.op == "commit_packed" || e.op == "packed_verify" || e.op == "saturate_ctx")) {
+          for (int k = 0; k < kMaxRows; ++k) {
+            const int actual_stk = DecodeRowTag(decoder->Stacks(i)[size_t(k) * kWide]);
+            Check(actual_stk == pre_stk_tags[size_t(i)][size_t(k)],
+                  "slot " + std::to_string(i) + " mtp_off stkRow[" + std::to_string(k) + "] mutated from " +
+                      std::to_string(pre_stk_tags[size_t(i)][size_t(k)]) + " to " + std::to_string(actual_stk));
           }
         }
         // Verify Live() matches expected full/mpos state (including live reproduction of Finding 1!).

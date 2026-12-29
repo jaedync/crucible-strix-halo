@@ -2,7 +2,7 @@
 // Paths refer to engine/serve/ and engine/runtime/ at commit 8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5.
 module specDecoderMtp {
   // AT_SYNC = true models commit 8dd7a77 verbatim (Fork leaves Open's MtpContinues state intact).
-  // AT_SYNC = false models the proposed fix in Fork (batch_spec_decoder.h:290-294).
+  // AT_SYNC = false models the proposed fix in Fork (batch_spec_decoder.h:285-289).
   pure val AT_SYNC = true
 
   pure val SLOTS = Set(0, 1)
@@ -37,7 +37,7 @@ module specDecoderMtp {
     grammar: bool,
     dflash: bool,
     tenant: int,
-    // Core MTP state (batch_spec_decoder.h:209-262)
+    // Core MTP state (batch_spec_decoder.h:209-263)
     mpos: int,
     origin: int,
     mtpStart: int,
@@ -53,7 +53,7 @@ module specDecoderMtp {
     carryRow: int,
     ctoks: List[int],
     stkRows: List[int],
-    // Tallies (batch_spec_decoder.h:225-232)
+    // Tallies (batch_spec_decoder.h:225-228)
     proposed: int,
     accepted: int,
     steps: int,
@@ -148,10 +148,10 @@ module specDecoderMtp {
   pure def draftWarmupRow(offset: int, rows: int, first: int): int =
     if (first > offset) min2(rows, first - offset) else 0
 
-  // engine/runtime/draft_stop.h:18-20
+  // engine/runtime/draft_stop.h:17-19
   pure def draftRoom(rem: int): int = if (rem > 1) rem - 1 else 0
 
-  // engine/runtime/bounds.h:14-16,24-35
+  // engine/runtime/bounds.h:14-16,24-37
   pure def contextRowsFit(pos: int, rows: int, ctx: int, maxR: int): bool =
     pos >= 0 and rows > 0 and rows <= maxR and rows <= ctx and pos <= ctx - rows
   pure def boundedDraftDepth(req: int, ctx: int, trunk: int, mtp: int, catchup: int, mtpCtx: int): int =
@@ -164,7 +164,7 @@ module specDecoderMtp {
   pure def overlappingMtpWindowFits(mtpPos: int, rows: int, mtpCap: int): bool =
     rows <= MAX_ROWS and contextRowsFit(mtpPos, rows - 1, mtpCap, MAX_ROWS)
 
-  // engine/serve/batch_mtp_history.h:15-17,37-55,76-88
+  // engine/serve/batch_mtp_history.h:15-17,33-55,77-88
   pure def batchMtpHistory(spec: int, maxTokens: int, mtpPrefix: int): bool =
     spec > 0 and maxTokens > 1 and mtpPrefix == 0
   pure def heldMpos(h: MtpHeld): int = h.length - h.origin - 1
@@ -182,7 +182,7 @@ module specDecoderMtp {
       if (carry > maxRows) -1 else carry
     }
 
-  // BatchSpecDecoderT::State::Full (batch_spec_decoder.h:261)
+  // BatchSpecDecoderT::State::Full (batch_spec_decoder.h:259)
   pure def stateFull(s: Slot): bool =
     s.origin == 0 and not(s.mtpOff) and s.restarts == 0 and not(s.needsReset)
 
@@ -204,7 +204,7 @@ module specDecoderMtp {
   pure def resetDeviceMtp(s: Slot): Slot =
     { ...s, devMtpLen: 0, devMtpLastRow: -1 }
 
-  // BatchSpecDecoderT::FitMtp (batch_spec_decoder.h:317-323)
+  // BatchSpecDecoderT::FitMtp (batch_spec_decoder.h:316-322)
   pure def fitMtp(s: Slot, catchup: int, requested: int): Slot =
     if (not(mtpRestart(s.mpos, catchup, requested, MTP_CAP))) s
     else {
@@ -212,7 +212,7 @@ module specDecoderMtp {
       { ...r, mpos: 0, restarts: r.restarts + 1 }
     }
 
-  // BatchSpecDecoderT::EnsureMtpReady (batch_spec_decoder.h:341-346)
+  // BatchSpecDecoderT::EnsureMtpReady (batch_spec_decoder.h:342-348)
   pure def ensureMtpReady(s: Slot): Slot =
     if (not(s.needsReset)) s
     else {
@@ -220,7 +220,7 @@ module specDecoderMtp {
       { ...r, mpos: 0, needsReset: false }
     }
 
-  // BatchSpecDecoderT::Trim (batch_spec_accept.h:209-224)
+  // BatchSpecDecoderT::Trim (batch_spec_accept.h:211-225)
   pure def trimSlot(s: Slot, keep: int): Slot =
     if (s.mtpOff or keep < 1 or s.ctoks.length() <= keep) s
     else {
@@ -232,7 +232,7 @@ module specDecoderMtp {
         stkRows: safeSlice(s2.stkRows, n, s2.stkRows.length()) }
     }
 
-  // BatchSpecDecoderT::Flush (batch_spec_accept.h:186-205)
+  // BatchSpecDecoderT::Flush (batch_spec_accept.h:187-206)
   pure def flushSlot(s: Slot): Slot =
     if (s.mtpOff or s.ctoks.length() <= MAX_ROWS) s
     else if (s.needsReset) {
@@ -249,20 +249,20 @@ module specDecoderMtp {
         ctoks: keepTok, stkRows: keepRow }
     }
 
-  // BatchSpecDecoderT::Pending (batch_spec_decoder.h:324-329)
+  // BatchSpecDecoderT::Pending (batch_spec_decoder.h:323-328)
   pure def pendingSlot(s: Slot, last: int): Slot =
     if (s.mtpOff) s
     else if (s.ctoks.length() == 0) { ...s, ctoks: [last] }
     else s
 
-  // ---- Open / Extend / Fork (batch_spec_warmup.h:7-96, batch_spec_decoder.h:290-294) -------
+  // ---- Open / Extend / Fork (batch_spec_warmup.h:7-96, batch_spec_decoder.h:285-289) -------
   pure def openCore(w: World, slotId: int, promptLen: int, cached: int, spec: int, lookup: int,
                     mtpPrefix: int, sampled: bool, grammar: bool, tenant: int, pdTicket: bool,
                     extending: bool, sameTenant: bool, keptValid: bool, keptMpos: int,
                     keptOrigin: int, keptRestarts: int): Result = {
     val prev = w.slots.get(slotId)
-    val reqId = if (extending) (prev.reqId + 10) else if (grammar) (20 + slotId) else if (lookup > 0) (30 + slotId) else (slotId + 1)
-    // BatchSession::LeaveSlotState (batch_session_open.h:228-231): cold open resets device stream.
+    val reqId = if (extending) (prev.reqId + 10) else if (grammar) (20 + slotId) else if (lookup > 0) (30 + slotId) else if (spec == 0) (40 + slotId) else (slotId + 1)
+    // BatchSession::LeaveSlotState (batch_session_open.h:226-229): cold open resets device stream.
     val preDev = if (not(extending) and cached == 0) resetDeviceMtp(prev) else prev
     val baseSlot = {
       ...EMPTY_SLOT,
@@ -274,7 +274,7 @@ module specDecoderMtp {
       devMtpLen: preDev.devMtpLen, devMtpLastRow: preDev.devMtpLastRow,
     }
     if (w.dflashEngine) {
-      // batch_spec_warmup.h:42-57
+      // batch_spec_warmup.h:42-58
       val canExt = extending and sameTenant and prev.dflashValid > 0 and prev.dflashEnd == cached
       val dfSlot = {
         ...baseSlot, dflash: true, mtpOff: true, mtpStart: promptLen,
@@ -294,7 +294,7 @@ module specDecoderMtp {
                    haveCarry: true, continued: true, mtpStart: clampedStart }
         reply(withSlot(w, slotId, st), EMPTY_REPORT)
       } else if (pdTicket and cached == promptLen) {
-        // batch_spec_warmup.h:69-76
+        // batch_spec_warmup.h:69-77
         if (not(held.valid) or held.length != cached or held.origin < mStart or held.origin >= cached) {
           val cleared = { ...prev, held: NO_HELD, closed: NO_CLOSED, restoredCarry: false }
           reply(withSlot(w, slotId, cleared), { ...EMPTY_REPORT, status: "throw" })
@@ -304,17 +304,17 @@ module specDecoderMtp {
           reply(withSlot(w, slotId, st), EMPTY_REPORT)
         }
       } else if (mtpContinues(spec, CTX - promptLen, mtpPrefix, cached, held)) {
-        // batch_spec_warmup.h:77-80
+        // batch_spec_warmup.h:78-82
         val st = { ...baseSlot, mpos: heldMpos(held), origin: 0, mtpStart: mStart,
                    haveCarry: true, continued: true }
         reply(withSlot(w, slotId, st), EMPTY_REPORT)
       } else if (rc and cached == promptLen) {
-        // batch_spec_warmup.h:81-85
+        // batch_spec_warmup.h:83-87
         val r0 = if (cached > 0) resetDeviceMtp(baseSlot) else baseSlot
         val st = { ...r0, mpos: 0, origin: max2(cached, mStart), mtpStart: mStart, haveCarry: true }
         reply(withSlot(w, slotId, st), EMPTY_REPORT)
       } else {
-        // batch_spec_warmup.h:86-92
+        // batch_spec_warmup.h:88-93
         val r0 = if (cached > 0) resetDeviceMtp(baseSlot) else baseSlot
         val st = { ...r0, mpos: 0, origin: max2(cached, mStart), mtpStart: mStart, carryRow: -1 }
         reply(withSlot(w, slotId, st), EMPTY_REPORT)
@@ -342,7 +342,7 @@ module specDecoderMtp {
     reply(res.w, { ...res.r, mtpCalled: s1.flushes > s0.flushes })
   }
 
-  // BatchSession::OpenFork + BatchSpecDecoderT::Open + Fork (batch_session_open.h:544,568-570; batch_spec_decoder.h:290-294)
+  // BatchSession::OpenFork + BatchSpecDecoderT::Open + Fork (batch_session_open.h:543,549,568-570; batch_spec_decoder.h:285-289)
   pure def doForkOpen(w: World, dstSlot: int, donorSlot: int): Result = {
     val donor = w.slots.get(donorSlot)
     val w0 = withSlot(w, dstSlot, resetDeviceMtp(w.slots.get(dstSlot)))
@@ -355,7 +355,7 @@ module specDecoderMtp {
     val wBase = withSlot(opened.w, donorSlot, donorAfter)
     if (s.dflash) reply(wBase, EMPTY_REPORT)
     else if (AT_SYNC) {
-      // batch_spec_decoder.h:290-294 verbatim: copies carry only; does NOT clear stale mpos/origin/continued!
+      // batch_spec_decoder.h:285-289 verbatim: copies carry only; does NOT clear stale mpos/origin/continued!
       if (not(dNow.haveCarry)) reply(wBase, EMPTY_REPORT)
       else {
         val stale = s.mpos != 0 or s.continued
@@ -372,7 +372,7 @@ module specDecoderMtp {
     }
   }
 
-  // ---- Chunk / ChunkFromPromptStacks / First (batch_spec_warmup.h:101-189, batch_spec_decoder.h:304-312)
+  // ---- Chunk / ChunkFromPromptStacks / First (batch_spec_warmup.h:101-189, batch_spec_decoder.h:300-308)
   pure def chunkOnePiece(s: Slot, start: int, rows: int): (Slot, bool) = {
     val startRow = draftWarmupRow(start, rows, s.mtpStart)
     if (startRow >= rows) {
@@ -456,7 +456,7 @@ module specDecoderMtp {
     if (stopAt >= 0) safeSlice(capped, 0, stopAt + 1) else capped
   }
 
-  // constraint.h:572-578, batch_spec_decoder.h:470-473
+  // constraint.h:570-576, batch_spec_decoder.h:475-478
   pure def cutGrammarList(drafts: List[int], gram: bool): List[int] =
     if (not(gram)) drafts
     else {
@@ -527,17 +527,19 @@ module specDecoderMtp {
         dflashEnd: newLen,
         dflashValid: (if (s3.dflashEnd == base) s3.dflashValid else 0) + acc + 1,
       }
-      val dfMtpCalled = not(s3.mtpOff)
       reply({ ...withSlot(w, slotId, sOut), draftCommits: w.draftCommits + soloQueued }, {
         ...EMPTY_REPORT, depth: depth, cap: cap, accepted: acc, base: base,
         truncLen: if (didTruncDf) newLen else -1, emittedLen: ver.length(),
         parityOk: ver == exp, draftsOk: draftsValid(trimmed, s3.remaining, s3.grammar),
-        dfSoloCommit: didCommit, lookupUsed: useLookup, mtpCalled: dfMtpCalled,
+        dfSoloCommit: didCommit, lookupUsed: useLookup,
       })
     } else if (s3.mtpOff) {
       val ver = verifiedTokens([], base, acceptMode)
+      val mtpOffCtoks = s3.ctoks
+      val mtpOffStk = s3.stkRows
       val sOut = { ...s3, trunkLen: base + 1, remaining: max2(0, s3.remaining - 1),
-                   lastToken: ver[0], replay: 0, steps: s3.steps + 1, lead: false }
+                   lastToken: ver[0], replay: 0, steps: s3.steps + 1, lead: false,
+                   ctoks: mtpOffCtoks, stkRows: mtpOffStk }
       reply(withSlot(w, slotId, sOut), { ...EMPTY_REPORT, cap: cap, base: base, emittedLen: 1 })
     } else {
       val s4 = fitMtp(s3, s3.ctoks.length(), max2(s3.spec, s3.lookup))
@@ -560,7 +562,7 @@ module specDecoderMtp {
         val trimmed = cutGrammarList(trimDraftsList(raw, if (useLookup) copyDepth else room), s5.grammar)
         val depth = trimmed.length()
         val inputLen = depth + 1
-        // batch_spec_accept.h:136-138
+        // batch_spec_accept.h:139-140
         val overlap = wantOverlap and inputLen > 1 and not(s5.grammar) and not(s5.mtpOff) and
                       not(s5.needsReset) and overlappingMtpWindowFits(s5.mpos, inputLen, MTP_CAP)
         val ver = verifiedTokens(trimmed, base, acceptMode)
@@ -720,7 +722,7 @@ module specDecoderMtp {
     })
   }
 
-  // BatchSpecDecoderT::Commit + Packed (batch_spec_decoder.h:333-339, batch_spec_accept.h:159-184)
+  // BatchSpecDecoderT::Commit + Packed (batch_spec_decoder.h:333-339, batch_spec_accept.h:159-185)
   pure def doCommitPacked(w: World, slotId: int, highConcSkip: bool): Result = {
     val s0 = w.slots.get(slotId)
     val s1 = pendingSlot(s0, s0.lastToken)
@@ -749,7 +751,7 @@ module specDecoderMtp {
     }
   }
 
-  // ---- Close / Settle / Restored / RestoredCarry / Queries (batch_spec_decoder.h:113-194) --
+  // ---- Close / Settle / Restored / RestoredCarry / Queries (batch_spec_decoder.h:86-197) --
   pure def doClose(w: World, slotId: int): Result = {
     val s0 = w.slots.get(slotId)
     val snap: ClosedSnap = { valid: true, mpos: s0.mpos, ctoks: s0.ctoks, full: stateFull(s0) }
@@ -874,6 +876,9 @@ module specDecoderMtp {
     } else if (c.op == "open_lookup") {
       val closed = if (w.slots.get(c.slot).active) doClose(w, c.slot).w else w
       reply(openReady(closed, c.slot, PROMPT_LONG, 2, 2, 0, false, false), EMPTY_REPORT)
+    } else if (c.op == "open_nospec") {
+      val closed = if (w.slots.get(c.slot).active) doClose(w, c.slot).w else w
+      reply(openReady(closed, c.slot, PROMPT_SHORT, 0, 0, 0, false, false), EMPTY_REPORT)
     } else if (c.op == "chunk") {
       val s = w.slots.get(c.slot)
       val left = s.promptLen - s.cursor
@@ -975,7 +980,12 @@ module specDecoderMtp {
     else if (s0.cursor < s0.promptLen) Set(cmd("chunk", 0, 1))
     else if (not(s0.firstDone)) Set(cmd("first", 0, 0))
     else if (s0.steps >= 2 or s1.steps >= 2 or s0.flushes > 0 or s0.trunkLen >= CTX or s1.trunkLen >= CTX) Set(cmd("finish", 0, 0))
-    else if (s0.mtpOff) Set(cmd("solo", 0, 0), cmd("commit_packed", 0, 0), cmd("finish", 0, 0))
+    else if (s0.mtpOff) {
+      val b0 = Set(cmd("solo", 0, 0), cmd("finish", 0, 0))
+      val b1 = if (s0.trunkLen < 7) b0.union(Set(cmd("commit_packed", 0, 0))) else b0
+      if (s0.reqId < 50 and s0.trunkLen <= CTX - 4) b1.union(Set(cmd("extend", 0, 0))) else b1
+    }
+    else if (s0.spec == 0) Set(cmd("solo", 0, 0), cmd("finish", 0, 0))
     else if (s0.grammar) Set(cmd("solo", 0, 4), cmd("finish", 0, 0))
     else if (s0.lookup > 0) (if (s0.steps == 0) Set(cmd("solo", 0, 5), cmd("solo", 0, 6)) else Set(cmd("solo", 0, 0), cmd("finish", 0, 0)))
     else if (s0.needsReset) {
@@ -987,7 +997,8 @@ module specDecoderMtp {
           cmd("solo", 1, 0),
           cmd("packed_verify", 0, 0), cmd("packed_verify", 0, 1), cmd("packed_verify", 0, 2),
           cmd("commit_packed", 0, 1), cmd("flush_overflow", 0, 0),
-          cmd("saturate_ctx", 0, 0), cmd("open_grammar", 0, 0), cmd("open_lookup", 0, 0))
+          cmd("saturate_ctx", 0, 0), cmd("open_grammar", 0, 0), cmd("open_lookup", 0, 0),
+          cmd("open_nospec", 0, 0))
     } else {
       val base = Set(cmd("solo", 0, 0), cmd("solo", 0, 1), cmd("commit_packed", 0, 0), cmd("finish", 0, 0))
       if (s0.trunkLen < CTX - 2 and s1.trunkLen < CTX - 2) base.union(Set(cmd("packed_verify", 0, 0))) else base
@@ -1173,11 +1184,18 @@ module specDecoderMtp {
     val r = result.r
     val pre = prior.slots.get(event.slot)
     val post = result.w.slots.get(event.slot)
+    val preRc = max2(1, pre.ctoks.length())
+    val preMpos = if (pre.needsReset) 0 else pre.mpos
+    val startMpos = if (mtpRestart(preMpos, preRc, max2(pre.spec, pre.lookup), MTP_CAP)) 0 else preMpos
+    val postOvMpos = startMpos + preRc + r.accepted
+    val expMpos = if (prior.draftLead and not(pre.sampled) and pre.spec > 0 and
+                      mtpRestart(postOvMpos, 1, max2(pre.spec, pre.lookup), MTP_CAP)) 0 else postOvMpos
     not(event.op == "solo" and r.overlapped) or and {
       r.depth > 0,
       not(pre.grammar),
       not(pre.mtpOff),
       r.consumed,
+      post.mpos == expMpos,
       post.ctoks.length() == 1,
       post.stkRows.length() == 1,
       post.stkRows[0] == r.base + r.accepted,
@@ -1353,6 +1371,8 @@ module specDecoderMtp {
 
   // ---- Witnesses (each invariant must be broken to generate a named trace) -----------------
   val witnessLifecycleSettle = not(family == "lifecycle" and event.op == "settle" and result.r.status == "ok")
+  val witnessLifecycleSettleTwice = not(family == "lifecycle" and event.op == "settle" and
+    prior.slots.get(0).held.valid and prior.slots.get(0).held.length > PROMPT_SHORT and result.r.status == "none")
   val witnessLifecycleExtend = not(family == "lifecycle" and event.op == "extend" and event.arg == 1 and result.w.slots.get(0).continued)
   val witnessLifecycleEndResume = not(family == "lifecycle" and event.op == "open" and event.arg == 3 and result.w.slots.get(0).haveCarry and not(result.w.slots.get(0).continued))
   val witnessLifecyclePdReject = not(family == "lifecycle" and event.op == "open" and event.arg == 4 and result.r.status == "throw")
@@ -1361,12 +1381,16 @@ module specDecoderMtp {
   val witnessVerifySampled = not(family == "verify" and event.op == "solo" and event.slot == 1 and result.r.accepted > 0)
   val witnessVerifyGrammar = not(family == "verify" and event.op == "solo" and event.arg == 4 and prior.slots.get(0).grammar)
   val witnessVerifyLookup = not(family == "verify" and event.op == "solo" and result.r.lookupUsed and result.r.accepted > 0)
+  val witnessVerifyPostLookup = not(family == "verify" and event.op == "solo" and prior.slots.get(0).lookupProposed > 0)
   val witnessVerifyStopTrim = not(family == "verify" and event.op == "solo" and event.arg == 3 and result.r.depth == 1)
   val witnessVerifyPacked = not(family == "verify" and event.op == "packed_verify" and event.arg == 0)
   val witnessVerifyMixedCap = not(family == "verify" and event.op == "packed_verify" and event.arg == 1)
   val witnessVerifySkipDrafts = not(family == "verify" and event.op == "packed_verify" and event.arg == 2)
   val witnessVerifyFlush = not(family == "verify" and event.op == "flush_overflow" and result.w.slots.get(0).flushes > 0)
   val witnessVerifyMtpOff = not(family == "verify" and event.op == "saturate_ctx" and result.w.slots.get(0).mtpOff)
+  val witnessVerifyPostMtpOff = not(family == "verify" and event.op == "solo" and prior.slots.get(0).mtpOff and not(prior.slots.get(0).dflash))
+  val witnessVerifyMtpOffPacked = not(family == "verify" and event.op == "commit_packed" and prior.slots.get(0).mtpOff and not(prior.slots.get(0).dflash))
+  val witnessVerifyMtpOffExtend = not(family == "verify" and event.op == "extend" and prior.slots.get(0).mtpOff and not(prior.slots.get(0).dflash))
   val witnessVerifyLead = not(family == "verify" and event.op == "solo" and result.r.didLead)
   val witnessVerifyResetRecover = not(family == "verify" and event.op == "solo" and prior.slots.get(0).needsReset and not(result.w.slots.get(0).needsReset))
   val witnessWarmupGridSplit = not(family == "warmup" and event.op == "chunk" and event.arg == 1 and result.w.slots.get(0).cursor == PROMPT_LONG)

@@ -67,6 +67,10 @@ MUTANTS = {
             'if (!extending || !engine_.DFlashExtend(slot, int(r.ids.size()), int(cached)))',
         ),
     ),
+    'mtp-off-extend-bypass': (
+        WARMUP,
+        ('if (!s.dflash && !s.mtp_off && !s.mtp_needs_reset) {', 'if (!s.dflash && !s.mtp_needs_reset) {'),
+    ),
     'fresh-open-no-zero-carry': (
         WARMUP,
         (
@@ -122,6 +126,17 @@ MUTANTS = {
         ACCEPT,
         ('Copy(stk, stk + size_t(kMaxRows) * kWide, kWide);\n  s.ctoks = {s.ctoks.back()};', 's.ctoks.clear();'),
     ),
+    'mtp-off-accept-bypass': (
+        ACCEPT,
+        ('if (s.mtp_off) return verified;', '(void)verified;'),
+    ),
+    'mtp-off-packed-bypass': (
+        ACCEPT,
+        (
+            'if (s.mtp_off) { Emit(s, std::span<const int>(&tokens[i], 1)); continue; }',
+            'if (false && s.mtp_off) { Emit(s, std::span<const int>(&tokens[i], 1)); continue; }',
+        ),
+    ),
     'packed-skip-flush-off': (
         ACCEPT,
         ('const bool skip_flush = ids.size() >= size_t(crucible::kArDecoders);', 'const bool skip_flush = false;'),
@@ -131,7 +146,11 @@ MUTANTS = {
         PROPOSE,
         ('if (cap > 0) EnsureMtpReady(s);', '(void)cap;'),
     ),
-    'mtp-off-not-bypassed': (
+    'mtp-off-not-set': (
+        PROPOSE,
+        ('if (bound <= 0) s.mtp_off = true;', 'if (bound <= 0) s.mtp_off = false;'),
+    ),
+    'mtp-off-propose-all-bypass': (
         PROPOSE,
         (
             'if ((!group_draws && !s.ActiveSampling().GreedyProposal()) || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1)',
