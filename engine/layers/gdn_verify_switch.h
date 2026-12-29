@@ -28,10 +28,11 @@ inline constexpr bool GdnVerifySplitBoundsValid(unsigned spans, int max_span_r, 
          max_span_kr >= max_span_r && max_span_kr <= 31 && (spans == 1 || has_xh_base);
 }
 
-// Each Flash-Next span already supplies 48 heads. Limit the extra reduction to four spans
-// (192 unsplit blocks). Qwen4 keeps its eight-span limit at 32 heads per span.
+// Each Flash-Next span already supplies 48 heads (48 > 40 CUs, and 4x split = 192 blocks
+// exceeds the 160-block LDS wave cap on gfx1151). Keep unsplit BF16 GdnVerifyKernel on
+// 48-head Flash-Next; keep split verify up to eight spans on 32-head Qwen4.
 inline constexpr bool PreferSplitGdnVerify(unsigned spans, int max_span_r, int max_span_kr) {
-  constexpr unsigned kMaxSplitSpans = kGdnHeads <= 32 ? 8u : 4u;
+  constexpr unsigned kMaxSplitSpans = kGdnHeads <= 32 ? 8u : 0u;
   return spans <= kMaxSplitSpans && max_span_r >= 2 &&
          GdnVerifySplitBoundsValid(spans, max_span_r, max_span_kr, true);
 }

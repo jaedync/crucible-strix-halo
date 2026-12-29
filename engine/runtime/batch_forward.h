@@ -450,8 +450,9 @@
         ga.hist_side = gdn_side_ + slot * layer_stride;
         side_gdn_sli_.push_back(StateLayer(li));
       }
-      // Single-row decode keeps the unsplit core to avoid the cross-block reduction.
-      if (!NumericsExact() && !ga.ab_delta && ga.R >= 2 && ga.R <= kSpecSpanMax && (ga.replay + ga.R) <= 31) {
+      // Single-row decode and 48-head Flash-Next spans keep the unsplit core to avoid
+      // cross-block reduction and LDS wave-cap overflow; 32-head Qwen4 spans split verify.
+      if (!NumericsExact() && !ga.ab_delta && PreferSplitGdnVerify(1, ga.R, ga.replay + ga.R)) {
         GdnSplitScratch sc = gdn_split_;
         sc.xh_base = ga.xh_out;
         if (WidePend(ga.R, ga.replay))

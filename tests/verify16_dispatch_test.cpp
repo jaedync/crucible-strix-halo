@@ -207,8 +207,8 @@ void TestPackedVerifyThresholds() {
   constexpr unsigned max_spans = 8;
   static_assert(VerifyWmmaMinRows(16) == 16);
 #else
-  constexpr unsigned max_spans = 4;
-  static_assert(!PreferSplitGdnVerify(5, 2, 2));
+  constexpr unsigned max_spans = 0;
+  static_assert(!PreferSplitGdnVerify(1, 2, 2));
   static_assert(VerifyWmmaMinRows(16) == 8);
 #endif
   for (unsigned spans = 0; spans <= kMaxStreams; ++spans) {
