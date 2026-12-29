@@ -207,6 +207,29 @@ void TestParseCacheBreakpointsAndBudgetWarning() {
     assert(threw);
   }
   {
+    // Compare the warning with the actual text planner at and just past a page boundary.
+    constexpr int interval = 4096;
+    constexpr uint64_t bytes = kNemoGdpCheckpointBytes;
+    for (const int ctx : {20479, 20480, 20481}) {
+      const auto cuts = CollectPrefillCheckpoints({.range_end = size_t(ctx), .prompt_len = size_t(ctx),
+                                                 .periodic_interval = interval, .allow_range_end = true});
+      const auto warn = FormatPrefillCheckpointBudgetWarning("nemochonk", ctx, interval, bytes, 4 * bytes);
+      assert(warn.empty() == (cuts.size() <= 4));
+    }
+    const auto full = FormatPrefillCheckpointBudgetWarning("nemochonk", 1048576, interval, bytes, 2048ULL << 20);
+    assert(full.find("255 periodic checkpoints") != std::string::npos);
+    assert(full.find("LRU") == std::string::npos);
+    assert(full.find("try --prefill-checkpoint-interval 16384") != std::string::npos);
+    assert(FormatPrefillCheckpointBudgetWarning("nemochonk", 1048576, 16384, bytes, 2048ULL << 20).empty());
+    const auto tiny = FormatPrefillCheckpointBudgetWarning("nemochonk", 65536, interval, bytes, bytes - 1);
+    assert(!tiny.empty() && tiny.find("try --prefill-checkpoint-interval") == std::string::npos);
+    assert(tiny.find("disable periodic checkpoints") != std::string::npos);
+    const auto near_cap = FormatPrefillCheckpointBudgetWarning("nemochonk", 2621760, 524352, bytes, 3 * bytes);
+    assert(near_cap.find("try --prefill-checkpoint-interval 1048576") != std::string::npos);
+    const auto at_cap = FormatPrefillCheckpointBudgetWarning("nemochonk", 4194304, 1048576, bytes, 2 * bytes);
+    assert(at_cap.find("disable periodic checkpoints") != std::string::npos);
+  }
+  {
     // Budget warning emitted only when worst-case periodic count * ckpt_bytes > budget.
     const uint64_t ckpt = 80ULL << 20;
     const uint64_t budget = 512ULL << 20;
