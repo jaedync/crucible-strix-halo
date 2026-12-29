@@ -34,7 +34,7 @@ inline constexpr int kFilteredWindowF16 = kStreamWindowF16;
 // and win_scores/cand_buf/cand_counts/any_overflow inside kDsaFrontBytes (84 MiB).
 inline constexpr int kFilteredFp8MaxQueries = 2048;
 inline constexpr int kFilteredFp8ContextCrossover = 49152;
-inline constexpr int kFilteredFp8SinglePassMaxQ = 640;
+inline constexpr int kFilteredFp8SinglePassMaxQ = kWinScoreMaxQueries + 128;
 inline constexpr size_t kFilteredFp8OverflowBytes = 16u;
 
 inline constexpr int FilteredFp8BatchQueries(int context) noexcept {
