@@ -58,6 +58,7 @@ fn measure(value: &Value) -> (usize, usize) {
         nodes += 1;
         match node {
             Value::Str(text) => bytes = bytes.saturating_add(text.len()).saturating_add(2),
+            Value::Big(text) => bytes = bytes.saturating_add(text.len()),
             Value::Dict(d) => {
                 bytes = bytes.saturating_add(2);
                 for (key, child) in d {
@@ -69,7 +70,9 @@ fn measure(value: &Value) -> (usize, usize) {
                 bytes = bytes.saturating_add(2).saturating_add(items.len());
                 pending.extend(items);
             }
-            _ => bytes = bytes.saturating_add(8),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {
+                bytes = bytes.saturating_add(8);
+            }
         }
     }
     (nodes, bytes)
@@ -520,6 +523,9 @@ impl Rewrite<'_> {
             let properties = d.get("properties").and_then(Value::as_dict);
             for name in d.get("required").and_then(Value::as_list).unwrap_or_default().iter().filter_map(Value::as_str)
             {
+                if shape.required.contains_key(name) {
+                    continue;
+                }
                 let own = match properties.and_then(|all| all.get(name)) {
                     Some(property) => self.shape(property, false, path, depth + 1)?,
                     None => Shape::of(ANY, None),
@@ -816,6 +822,35 @@ mod tests {
         ));
         let error = answer_request(&schema).expect_err("2-level allOf DAG must hit byte limit");
         assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")), "{}", error.message);
+    }
+
+    #[test]
+    fn all_of_dag_with_big_integers_fails_closed_within_byte_budget() {
+        let big = "9".repeat(4300);
+        let examples = vec![big.as_str(); 40].join(",");
+        let leaf = format!(r#"{{"type":"object","properties":{{"a":{{"type":"string"}}}},"examples":[{examples}]}}"#);
+        let mid_refs = vec![r##"{"$ref":"#/$defs/leaf"}"##; 16].join(",");
+        let root_refs = vec![r##"{"$ref":"#/$defs/mid"}"##; 16].join(",");
+        let schema = v(&format!(
+            r#"{{"$defs":{{"leaf":{leaf},"mid":{{"allOf":[{mid_refs}]}}}},"allOf":[{root_refs}]}}"#
+        ));
+        let error = answer_request(&schema).expect_err("2-level allOf DAG with Value::Big must hit byte limit");
+        assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")), "{}", error.message);
+        assert!(error.message.contains("MAX_SPEC_BYTES"), "{}", error.message);
+    }
+
+    #[test]
+    fn one_of_shape_skips_duplicate_required_names() {
+        let desc = "x".repeat(4000);
+        let dup_req = vec![r#""k""#; 300].join(",");
+        let schema = v(&format!(
+            r##"{{"$defs":{{"a":{{"const":"a","description":"{desc}"}}}},
+            "oneOf":[
+                {{"type":"object","properties":{{"k":{{"$ref":"#/$defs/a"}}}},"required":[{dup_req}]}},
+                {{"type":"object","properties":{{"k":{{"const":"b"}}}},"required":["k"]}}
+            ]}}"##
+        ));
+        assert!(answer_request(&schema).is_ok(), "duplicate required names must not re-evaluate $ref shape");
     }
 
     proptest! {

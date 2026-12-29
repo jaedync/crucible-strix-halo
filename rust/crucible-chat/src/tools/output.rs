@@ -12,7 +12,7 @@ use crate::pyjson::{self, Duplicates, LoadOptions};
 use crate::pystr;
 use crate::value::{Dict, Value};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -108,6 +108,53 @@ fn branches<'a>(d: &'a Dict, key: &str) -> &'a [Value] {
     d.get(key).and_then(Value::as_list).unwrap_or_default()
 }
 
+/// True when `schema` accepts no value: `false`, a `$ref` to it, an `allOf` with an unsatisfiable branch,
+/// or a nonempty `anyOf` or `oneOf` whose branches are all unsatisfiable.
+fn unsatisfiable(
+    schema: &Value,
+    root: &Value,
+    depth: usize,
+    b: &mut WorkBudget,
+    seen: &mut HashSet<usize>,
+) -> ToolResult<bool> {
+    let resolved = resolve(schema, root, depth, b)?;
+    if matches!(resolved, Value::Bool(false)) {
+        return Ok(true);
+    }
+    let Some(d) = resolved.as_dict() else {
+        return Ok(false);
+    };
+    let key = resolved as *const Value as usize;
+    if !seen.insert(key) {
+        return Ok(false);
+    }
+    let result = (|| -> ToolResult<bool> {
+        for branch in branches(d, "allOf") {
+            if unsatisfiable(branch, root, depth + 1, b, seen)? {
+                return Ok(true);
+            }
+        }
+        for combinator in ["anyOf", "oneOf"] {
+            let list = branches(d, combinator);
+            if !list.is_empty() {
+                let mut all_dead = true;
+                for branch in list {
+                    if !unsatisfiable(branch, root, depth + 1, b, seen)? {
+                        all_dead = false;
+                        break;
+                    }
+                }
+                if all_dead {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })();
+    seen.remove(&key);
+    result
+}
+
 /// The properties of an object schema and of the branches of its combinators.
 fn declared_properties(schema: &Value, root: &Value, depth: usize, b: &mut WorkBudget) -> ToolResult<Dict> {
     let Some(d) = resolve(schema, root, depth, b)?.as_dict() else { return Ok(Dict::new()) };
@@ -122,10 +169,11 @@ fn declared_properties(schema: &Value, root: &Value, depth: usize, b: &mut WorkB
         }
     }
     let mut choices = Dict::new();
+    let mut seen = HashSet::new();
     for branch in branches(d, "anyOf").iter().chain(branches(d, "oneOf")) {
         for (name, own) in declared_properties(branch, root, depth + 1, b)? {
-            // Skip unreachable `false` property schemas (matches structured.rs::one_reading_per_name).
-            if matches!(resolve(&own, root, depth + 1, b)?, Value::Bool(false)) {
+            // Skip unreachable property schemas (matches structured.rs::one_reading_per_name).
+            if unsatisfiable(&own, root, depth + 1, b, &mut seen)? {
                 continue;
             }
             if let Value::List(all) = choices.entry(name).or_insert_with(|| Value::List(vec![])) {
@@ -1115,6 +1163,26 @@ mod tests {
         ] {
             for flavor in FLAVORS {
                 assert_eq!(arguments(flavor, parameters, "123"), r#"{"id": "123"}"#, "{flavor:?} {parameters}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsatisfiable_combinator_property_branch_keeps_raw_string() {
+        for dead in [
+            r#"{"allOf":[false]}"#,
+            r#"{"allOf":[{"type":"integer"},false]}"#,
+            r#"{"oneOf":[false]}"#,
+            r##"{"anyOf":[false,{"$ref":"#/$defs/Never"}]}"##,
+        ] {
+            let parameters = format!(
+                r##"{{"$defs":{{"Never":false}},"anyOf":[
+                    {{"type":"object","properties":{{"id":{{"type":"string"}},"other":false}},"required":["id"]}},
+                    {{"type":"object","properties":{{"other":{{"type":"string"}},"id":{dead}}},"required":["other"]}}
+                ]}}"##
+            );
+            for flavor in FLAVORS {
+                assert_eq!(arguments(flavor, &parameters, "123"), r#"{"id": "123"}"#, "{flavor:?} {dead}");
             }
         }
     }
