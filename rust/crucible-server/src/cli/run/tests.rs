@@ -2050,6 +2050,31 @@ fn the_tokenizer_reuses_pieces_where_the_engine_can_continue_a_conversation() {
 }
 
 #[test]
+fn dflash_adaptive_requires_linear_muse_glimmer_and_reaches_plugin() {
+    let dir = Scratch::new("mg-dflash-adaptive");
+    let ckpt = dir.0.to_str().unwrap();
+    let run = |extra: &[&str], expected| {
+        let mut argv = vec!["crucible".into(), ckpt.into(), "--no-update-check".into(), "--streams".into(), "4".into()];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let mut spy = SpyStartup::new(argv);
+        assert_eq!(main(&mut spy), expected, "{}", spy.stderr);
+        if expected == Flow::Exit(2) {
+            assert!(spy.stderr.contains("--dflash-adaptive"), "{}", spy.stderr);
+        }
+        spy.engine_options.iter().any(|o| o == "--dflash-adaptive")
+    };
+    let config = dir.0.join("config.json");
+    std::fs::write(&config, r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#).unwrap();
+    assert!(!run(&["--dflash", ckpt], Flow::Return(0)));
+    let adaptive = ["--dflash", ckpt, "--dflash-adaptive"];
+    assert!(run(&adaptive, Flow::Return(0)));
+    run(&["--dflash-adaptive"], Flow::Exit(2));
+    run(&["--dflash", ckpt, "--dflash-tree", "--dflash-adaptive"], Flow::Exit(2));
+    std::fs::write(&config, r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
+    run(&adaptive, Flow::Exit(2));
+}
+
+#[test]
 fn muse_glimmer_dflash_tree_caps_streams_at_8() {
     let dir = Scratch::new("mg-dflash-tree-cap");
     std::fs::write(
@@ -2293,7 +2318,7 @@ fn system_prompt_file_rejects_bad_files_before_start() {
 
 #[test]
 fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
-    let plan = Plan {
+    let mut plan = Plan {
         serial: false,
         systemd: false,
         stall: 50,
@@ -2401,6 +2426,12 @@ fn identity_flags_emits_safe_scalars_only_and_never_leaks_paths_or_secrets() {
     assert!(matches!(flags.get("crucible_nemo_trunk_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("crucible_pd_config_enabled"), Some(Value::Bool(true))));
     assert!(matches!(flags.get("prefill_checkpoint_interval"), Some(Value::Int(4096))));
+
+    plan.engine_options = vec!["--dflash".into(), "/draft".into(), "--dflash-adaptive".into()];
+    let fast = plan.identity_flags(false, false, false, |_| None);
+    let exact = plan.identity_flags(false, false, false, env);
+    assert!(matches!(fast.get("dflash_adaptive"), Some(Value::Bool(true))));
+    assert!(matches!(exact.get("dflash_adaptive"), Some(Value::Bool(false))));
 }
 
 #[test]

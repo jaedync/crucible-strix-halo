@@ -26,6 +26,7 @@ impl Plan {
             self.engine_options.iter().any(|arg| arg == flag || arg.starts_with(&prefix))
         };
         let env_bool = |name: &str| env(name).is_some_and(|v| v.trim() == "1");
+        let exact = env_bool("CRUCIBLE_EXACT");
         let env_present = |name: &str| env(name).is_some_and(|v| !v.trim().is_empty());
         let env_i64 = |name: &str| {
             env(name).and_then(|v| v.trim().parse::<i64>().ok()).map(Value::Int).unwrap_or(Value::Null)
@@ -82,8 +83,9 @@ impl Plan {
             "system_prompt_enabled" => self.system_prompt.is_some(),
             "dflash_enabled" => has_opt("--dflash"),
             "dflash_tree" => has_opt("--dflash-tree"),
+            "dflash_adaptive" => has_opt("--dflash-adaptive") && !exact,
             "lora_enabled" => has_opt("--lora"),
-            "crucible_exact" => env_bool("CRUCIBLE_EXACT"),
+            "crucible_exact" => exact,
             "crucible_moe_top_k" => env_i64("CRUCIBLE_MOE_TOP_K"),
             "crucible_moe_alpha_norm" => env_bool("CRUCIBLE_MOE_ALPHA_NORM"),
             "crucible_kv_cache_dtype" => kv_dtype,

@@ -1410,9 +1410,10 @@ static bool SawDoneFor(const std::vector<std::string>& lines, size_t from, int r
 }
 
 static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::string& tdir,
-                                 const std::string& ddir, bool use_dflash, bool use_tree, bool exact) {
+                                 const std::string& ddir, bool use_dflash, bool use_tree, bool exact,
+                                 bool adaptive = false) {
   setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1);
-  const char* mode_tag = use_dflash ? (use_tree ? "TREE" : "LINEAR") : "AR";
+  const char* mode_tag = adaptive ? "ADAPTIVE" : use_dflash ? (use_tree ? "TREE" : "LINEAR") : "AR";
   std::vector<std::string> lines;
   std::vector<const char*> args = {"--streams", use_dflash && !use_tree ? "4" : "2", "--ctx", "64",
                                    "--cache-mib", "64", "--prefill", "4"};
@@ -1420,6 +1421,7 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
     args.push_back("--dflash");
     args.push_back(ddir.c_str());
     if (use_tree) args.push_back("--dflash-tree");
+    if (adaptive) args.push_back("--dflash-adaptive");
   }
   crucible_serve_cfg_t cfg{};
   cfg.struct_size = sizeof(cfg);
@@ -1715,11 +1717,7 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
         if (!ParseJsonIntField(lines[i], "\"spec_steps\":", steps)) continue;
         CHECK(steps > 0);
         CHECK(ParseJsonIntField(lines[i], "\"draft_proposed\":", proposed));
-#ifdef MUSE_GLIMMER_ADAPTIVE_WIDTH
-        CHECK(exact ? proposed == fixed : proposed < fixed);
-#else
-        CHECK(proposed == fixed);
-#endif
+        CHECK(adaptive && !exact ? proposed < fixed : proposed == fixed);
         ++verified;
       }
       CHECK(verified == int(ids.size()));
@@ -1755,6 +1753,7 @@ static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugi
     for (bool exact : {true, false}) {
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), false, false, exact);
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, false, exact);
+      RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, false, exact, /*adaptive=*/true);
       RunPluginTurnEndMode(vt, tdir.string(), ddir.string(), true, true, exact);
     }
     WriteTinyTarget(tdir, false, true);

@@ -1171,6 +1171,10 @@ impl FamilyId {
         }
     }
 
+    pub const fn supports_dflash_adaptive(self) -> bool {
+        matches!(self, Self::MuseGlimmer)
+    }
+
     /// True for Qwen4 MoE and Qwen4 dense checkpoints.
     pub const fn is_qwen4(self) -> bool {
         matches!(self, Self::Qwen4Moe | Self::Qwen4Dense)

@@ -570,7 +570,9 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
   } else if (family == Family::kMuse) {
     run->serve = std::make_unique<ffi::muse_glimmer::MuseGlimmerHostServe>(
         config, sink,
-        [](const ffi::LoadConfig&, const std::string&, bool) { return std::make_unique<MockEngine<Family::kMuse>>(); });
+        [](const ffi::LoadConfig&, const std::string&, ffi::muse_glimmer::DraftMode) {
+          return std::make_unique<MockEngine<Family::kMuse>>();
+        });
   } else if (family == Family::kGlm) {
     run->serve = std::make_unique<ffi::glm5next::Glm5NextHostServe>(
         config, sink, [](const ffi::LoadConfig&) { return std::make_unique<MockEngine<Family::kGlm>>(); });

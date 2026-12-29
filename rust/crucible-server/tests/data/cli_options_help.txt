@@ -33,10 +33,11 @@ usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine 
                 [--log-engine-errors] [--log-prefix-cache] [--content-special-tokens {text,parse}]
                 [--lookup 0..7] [--mtp FILE] [--mtp-window 0..262144] [--draft-capture DIR]
                 [--draft-capture-mode {counts,tokens}] [--draft-capture-max-gib 1..1024]
-                [--draft-blocks FILE] [--dflash DIR] [--dflash-tree] [--lora DIR] [--ablate PATH]
-                [--ablate-mode request|all] [--trunk DIR] [--draft-overlay PATH]
-                [--draft-overlay-sha256 HEX] [--draft-stats] [--default-thinking {on,off}]
-                [--systemd] [--watchdog-stall-seconds 10..600] [--pd-config FILE]
+                [--draft-blocks FILE] [--dflash DIR] [--dflash-tree] [--dflash-adaptive]
+                [--lora DIR] [--ablate PATH] [--ablate-mode request|all] [--trunk DIR]
+                [--draft-overlay PATH] [--draft-overlay-sha256 HEX] [--draft-stats]
+                [--default-thinking {on,off}] [--systemd] [--watchdog-stall-seconds 10..600]
+                [--pd-config FILE]
                 checkpoint
 
 Temporary local Crucible server (default 127.0.0.1:8790)
@@ -372,6 +373,8 @@ options:
                         Glimmer-1.5-30B, and Qwen4-35B-A3B.
   --dflash-tree         Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams
                         1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).
+  --dflash-adaptive     Adapt the verification width for filtered Muse-Glimmer requests in fast
+                        mode. Requires --dflash without --dflash-tree.
   --lora DIR            Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and
                         adapter_model.safetensors, or a peft/ subdirectory).
   --ablate PATH         Opt-in runtime abliteration sidecar file (maps to CRUCIBLE_ABLATE). Serves

@@ -52,11 +52,11 @@ Linear DFlash2 batches requests with `top_k` or `top_p` filtering in one GPU pas
 Changing the batch size or verification width can change logits and sampled tokens in fast mode even with a fixed seed. Set `CRUCIBLE_EXACT=1` to keep verification serial.
 Requests with penalties, mixed host and GPU sampling batches, and filtered tree verification run in separate passes.
 
-For filtered linear DFlash2 on Radeon 8060S, the default build uses each request's `spec` value as a fixed cap.
+For filtered linear DFlash2 on Radeon 8060S, the server normally uses each request's `spec` value as a fixed cap.
 Start with `spec=15` for a single stream. With four active requests generating mostly prose or code, consider `spec=7`.
 
-For mixed content, copying or varying concurrency, try adaptive width with `spec=15`.
-Configure CMake with `-DMUSE_GLIMMER_ADAPTIVE_WIDTH=ON` and rebuild the Muse-Glimmer plugin.
+For mixed content, copying or varying concurrency, start the server with `--dflash <drafter_dir> --dflash-adaptive` and use `spec=15`.
+Adaptive width is off by default and cannot be combined with `--dflash-tree`.
 The plugin uses recent accepted prefix lengths and measured pass times to choose a shared cap of 3, 7 or 15 drafts.
 Each request keeps its own `spec` limit. Exact mode disables adaptation.
 

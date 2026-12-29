@@ -114,6 +114,8 @@ std::vector<std::vector<int>> ProposeMuseDFlashBatchTu(
 namespace crucible::ffi {
 namespace {
 
+using muse_glimmer::DraftMode;
+
 struct ForwardStream {
   hipStream_t handle = nullptr;
   ForwardStream() { HIP_OK(hipStreamCreate(&handle)); }
@@ -192,11 +194,12 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
  public:
   MuseGlimmerGpuSession(const crucible::muse_glimmer::MuseDeviceWeights& dw, int slots, int context,
                         int prefill_rows, int cache_mib, MuseGpuLogitView* logit_view,
-                        const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash, bool tree, uint64_t reserve,
+                        const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash, DraftMode mode, uint64_t reserve,
                         const crucible::muse_glimmer::VisionDeviceWeights* vision)
       : vision_(vision), dw_(dw),
         dflash_(dflash),
-        tree_enabled_(tree && dflash != nullptr),
+        tree_enabled_(mode == DraftMode::Tree),
+        adaptive_width_(mode == DraftMode::Adaptive && !crucible::NumericsExact()),
         ws_(dw.geom,
             std::max({prefill_rows, VerifyCapacity(),
                       (dflash ? std::min(std::max(1, slots), crucible::muse_glimmer::kMaxSlotBatch) : 1) *
@@ -1214,11 +1217,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
   const crucible::muse_glimmer::MuseDeviceWeights& dw_;
   const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash_ = nullptr;
   const bool tree_enabled_;
-#ifdef MUSE_GLIMMER_ADAPTIVE_WIDTH
-  const bool adaptive_width_ = !tree_enabled_ && !crucible::NumericsExact();
-#else
-  static constexpr bool adaptive_width_ = false;
-#endif
+  const bool adaptive_width_;
   crucible::muse_glimmer::MuseDeviceWorkspace ws_;
   crucible::muse_glimmer::MuseDraftCosts draft_costs_[crucible::muse_glimmer::kMaxSlotBatch + 1]{};
   std::vector<float> host_verify_logits_;
@@ -1242,8 +1241,9 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MuseSessionBase {
 
 class MuseGlimmerGpuEngine final : public EngineBackend {
  public:
-  explicit MuseGlimmerGpuEngine(const LoadConfig& config, const std::string& draft_path = {}, bool tree = false)
-      : tree_(tree), reserve_(uint64_t(std::max(0, config.host_reserve_mib)) << 20) {
+  explicit MuseGlimmerGpuEngine(const LoadConfig& config, const std::string& draft_path = {},
+                                DraftMode mode = DraftMode::Linear)
+      : mode_(mode), reserve_(uint64_t(std::max(0, config.host_reserve_mib)) << 20) {
     geom_ = muse_glimmer::ResolveMuseGeometry(config.checkpoint);
     if (config.context < 0) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
@@ -1308,7 +1308,7 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<MuseGlimmerGpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
-                                                   config.cache_mib, &logit_view_, dflash_.get(), tree_, reserve_,
+                                                   config.cache_mib, &logit_view_, dflash_.get(), mode_, reserve_,
                                                    vision_.get());
   }
 
@@ -1339,7 +1339,7 @@ class MuseGlimmerGpuEngine final : public EngineBackend {
   }
 
  private:
-  const bool tree_;
+  const DraftMode mode_;
   const uint64_t reserve_;
   crucible::muse_glimmer::MuseGlimmerGeometry geom_;
   std::unique_ptr<crucible::muse_glimmer::VisionDeviceWeights> vision_;
@@ -1363,8 +1363,8 @@ std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineS
     throw Failure(CRUCIBLE_E_ENGINE, "cannot set the HIP host allocation policy");
   }
   return std::make_unique<muse_glimmer::MuseGlimmerHostServe>(
-      config, std::move(sink), [](const LoadConfig& lc, const std::string& draft_path, bool tree) {
-        return std::make_unique<MuseGlimmerGpuEngine>(lc, draft_path, tree);
+      config, std::move(sink), [](const LoadConfig& lc, const std::string& draft_path, DraftMode mode) {
+        return std::make_unique<MuseGlimmerGpuEngine>(lc, draft_path, mode);
       });
 }
 

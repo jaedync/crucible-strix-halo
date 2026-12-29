@@ -656,77 +656,84 @@
   metavar: None, choices: None
   convert: None
   help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).")
-[94] lora
+[94] dflash_adaptive
+  options: ["--dflash-adaptive"]
+  kind: StoreTrue, required: false
+  default: Bool(false), default_is_str: false
+  metavar: None, choices: None
+  convert: None
+  help: Some("Adapt the verification width for filtered Muse-Glimmer requests in fast mode. Requires --dflash without --dflash-tree.")
+[95] lora
   options: ["--lora"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: Some("DIR"), choices: None
   convert: None
   help: Some("Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and adapter_model.safetensors, or a peft/ subdirectory).")
-[95] ablate
+[96] ablate
   options: ["--ablate"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: Some("PATH"), choices: None
   convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
   help: Some("Opt-in runtime abliteration sidecar file (maps to CRUCIBLE_ABLATE). Serves both the stock model and <model>-ablit (alias <model>-abliterated) in one process by default (--ablate-mode request). Off by default; never downloads sidecars.")
-[96] ablate_mode
+[97] ablate_mode
   options: ["--ablate-mode"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: Some("request|all"), choices: Some(["request", "all"])
   convert: None
   help: Some("Abliteration mode with --ablate: request (default; serves both stock and <model>-ablit per request via CRUCIBLE_ABLATE_MODE=request) or all (process-wide abliteration for every request).")
-[97] trunk
+[98] trunk
   options: ["--trunk"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: Some("DIR"), choices: None
   convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
   help: Some("NemoChonk full-k54 trunk directory with trunk.safetensors and trunk.safetensors.index.json (sets CRUCIBLE_NEMO_TRUNK).")
-[98] draft_overlay
+[99] draft_overlay
   options: ["--draft-overlay"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: Some("PATH"), choices: None
   convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
   help: Some("Optional NemoChonk BF16 MTP draft overlay safetensors file (17 BF16 draft-layer tensors, plus optional FP32 router_biases). Disabled in exact mode.")
-[99] draft_overlay_sha256
+[100] draft_overlay_sha256
   options: ["--draft-overlay-sha256"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: Some("HEX"), choices: None
   convert: None
   help: Some("Expected 64-hex SHA-256 digest for --draft-overlay (requires --draft-overlay).")
-[100] draft_stats
+[101] draft_stats
   options: ["--draft-stats"]
   kind: StoreTrue, required: false
   default: Bool(false), default_is_str: false
   metavar: None, choices: None
   convert: None
   help: Some("Batch mode, default off (#122; needs --draft-capture in counts mode): also write counts of draft tokens by position, turn class and rejected target token to DIR/draft-stats-DAY.json. Counts of single token IDs only; the engine merges each request before it reports.")
-[101] default_thinking
+[102] default_thinking
   options: ["--default-thinking"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: None, choices: Some(["on", "off"])
   convert: None
   help: Some("Thinking for chat requests that omit the switch and effort. Default on for NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, Inkling 2 Mini, Muse-Glimmer-1.5-30B, Hy4.1-flash, Qwen4-27B, and Qwen4-35B-A3B. Default off for HY4 and Flash-Next.")
-[102] systemd
+[103] systemd
   options: ["--systemd"]
   kind: StoreTrue, required: false
   default: Bool(false), default_is_str: false
   metavar: None, choices: None
   convert: None
   help: Some("Run as a systemd Type=notify service (the unit that ./crucible service install writes sets it): tell systemd when the engine is loaded and the port listens, feed the watchdog while the engine makes progress, and exit with code 3 when the engine stops. Needs NOTIFY_SOCKET.")
-[103] watchdog_stall_seconds
+[104] watchdog_stall_seconds
   options: ["--watchdog-stall-seconds"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: Some("10..600"), choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
   help: Some("With --systemd: stop feeding the systemd watchdog when the engine sent no line and made no disk progress for this long (default 50). A hung engine is found within this time plus WatchdogSec.")
-[104] pd_config
+[105] pd_config
   options: ["--pd-config"]
   kind: Store, required: false
   default: None, default_is_str: false

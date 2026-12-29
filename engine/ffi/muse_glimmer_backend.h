@@ -720,9 +720,11 @@ inline constexpr PluginServeCaps kMuseServeCaps{
                 .unsupported = kMuseUnsupportedFields},
     .unnamed_op = ""};
 
+enum class DraftMode { Linear, Tree, Adaptive };
+
 class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe> {
  public:
-  using EngineFactory = std::function<std::unique_ptr<EngineBackend>(const LoadConfig&, const std::string&, bool)>;
+  using EngineFactory = std::function<std::unique_ptr<EngineBackend>(const LoadConfig&, const std::string&, DraftMode)>;
   static constexpr const PluginServeCaps& kCaps = kMuseServeCaps;
 
   MuseGlimmerHostServe(const ServeConfig& config, LineSink sink, EngineFactory factory = nullptr)
@@ -733,12 +735,15 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
                                         .max_short_streams = kMuseMaxServeStreams,
                                         .max_prefill = kMuseMaxPrefillRows};
     PluginServeStart start;
+    bool adaptive = false;
     start.load.checkpoint = config.checkpoint;
     start.load.prefill_rows = 0;
     start.session.cache_mib = 2048;  // The default GPU prefix cache is 2 GiB.
     ServeArgs args(kCaps.family, config.args);
     while (args.Next()) {
       if (ParseCommonServeFlag(args, kLimits, start) || ParseDraftServeFlag(args, kCaps.family, bool(factory), start)) {
+      } else if (args.Is("--dflash-adaptive")) {
+        adaptive = true;
       } else if (args.Is("--vision")) {
         start.load.vision = args.Switch();
       } else if (args.Is("--cache-mib") || args.Is("--conversation-cache-mib")) {
@@ -751,6 +756,9 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
         args.Refuse("unknown argument: " + args.Flag());
       }
     }
+    if (adaptive && (start.draft_dir.empty() || start.draft_tree)) {
+      args.Refuse("--dflash-adaptive requires --dflash without --dflash-tree");
+    }
     if (start.draft_tree && start.draft_dir.empty()) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "muse_glimmer: --dflash-tree requires --dflash");
     }
@@ -758,7 +766,8 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     start.session.slots = start.streams;
     StartEngine(
         [&]() -> std::unique_ptr<EngineBackend> {
-          if (factory) return factory(start.load, start.draft_dir, start.draft_tree);
+          const auto mode = adaptive ? DraftMode::Adaptive : start.draft_tree ? DraftMode::Tree : DraftMode::Linear;
+          if (factory) return factory(start.load, start.draft_dir, mode);
           return std::make_unique<MuseGlimmerHostEngine>(start.load);
         },
         start.session, [](const EngineInfo&) {});
