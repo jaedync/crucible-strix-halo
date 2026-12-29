@@ -352,7 +352,7 @@ pub trait Tokenizer: Send + Sync {
         Err(crate::error::Fail::unexpected("AttributeError", "tokenizer.render_prompt"))
     }
     /// getattr(tokenizer, "remember_output", None)(ids, message)
-    fn remember_output(&self, _ids: &[i64], _message: &Value) -> Res<()> {
+    fn remember_output(&self, _ids: &[i64], _message: &Value, _thinking_off_prefill: bool) -> Res<()> {
         Ok(())
     }
 }

@@ -1072,12 +1072,6 @@ fn value_to_restore(v: &Value) -> Restore {
     out
 }
 
-/// The v15 history has the end marker directly after the reasoning and the answer directly after the marker.
-/// The encoder gives ordinary IDs only, so the sentence cannot hold a control.
-fn nemochonk_close_ids(encode: impl Fn(&str) -> crucible_chat::Result<Vec<u32>>) -> crucible_chat::Result<Vec<i64>> {
-    crucible_chat::thinking::close_ids(encode, "[/THINK]", Some(nemochonk::END_THINK), "", "").map(to_i64)
-}
-
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
         if self.flag("nemochonk") {
@@ -1248,7 +1242,7 @@ impl Tokenizer for NativeTokenizer {
                 .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
         }
         let res = self.think_close.get_or_init(|| match &self.kind {
-            Kind::NemoChonk { tokenizer, .. } => nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
+            Kind::NemoChonk { tokenizer, .. } => replies::nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
                 THINK_END_TAG,
@@ -1293,7 +1287,7 @@ impl Tokenizer for NativeTokenizer {
     fn closed_think_ids(&self, reasoning: &str, ids: &[i64]) -> Res<Option<Vec<i64>>> {
         let trimmed = crucible_chat::pystr::strip(reasoning);
         match &self.kind {
-            Kind::NemoChonk { .. } => Ok(None),
+            Kind::NemoChonk { .. } => self.nemochonk_closed_think_ids(reasoning, ids),
             Kind::Qwen4 { segment, .. } => {
                 let mut out = segment
                     .tokenize_segment(trimmed, false)
@@ -1591,10 +1585,10 @@ impl Tokenizer for NativeTokenizer {
         self.encode_chat_ids(request, false, None)
     }
 
-    fn remember_output(&self, ids: &[i64], message: &Value) -> Res<()> {
+    fn remember_output(&self, ids: &[i64], message: &Value, thinking_off_prefill: bool) -> Res<()> {
         let Some(map) = message.as_dict() else { return Ok(()) };
         let u32_ids = to_u32(ids);
-        self.remember_marks(&u32_ids, message);
+        self.remember_marks(&u32_ids, message, thinking_off_prefill);
         let Kind::Hf { tokenizer, content: Some(c), .. } = &self.kind else {
             return Ok(());
         };
@@ -1680,7 +1674,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_nemochonk_close_is_the_sentence_and_one_control_id() {
-        let ids = nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
+        let ids = replies::nemochonk_close_ids(|s| Ok(s.bytes().map(|b| nemochonk::SPECIALS + u32::from(b)).collect())).unwrap();
         let (end, text) = ids.split_last().unwrap();
         assert_eq!(*end, i64::from(nemochonk::END_THINK));
         let text: String = text.iter().map(|id| char::from((id - i64::from(nemochonk::SPECIALS)) as u8)).collect();
@@ -2057,7 +2051,7 @@ pub(crate) mod tests {
         ids.push(248046);
         let content_str = "ok <|im_start|>";
         let msg = Value::Dict(crate::dict! {"role" => "assistant", "content" => content_str});
-        tok.remember_output(&ids, &msg).unwrap();
+        tok.remember_output(&ids, &msg, false).unwrap();
         // When the same assistant message comes back in history, ContentEncoder::escape must NOT escape <|im_start|>,
         // whereas an unremembered message containing <|im_start|> IS escaped to a sentinel.
         let unremembered = Value::Dict(crate::dict! {"role" => "assistant", "content" => "no <|im_start|>"});

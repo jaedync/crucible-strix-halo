@@ -105,6 +105,30 @@ fn a_split_reply_cannot_inherit_the_controls_of_a_shorter_reply() {
     assert_eq!(prompt_with_replies(&messages, &[], None, true, Some(&replies)).unwrap(), expected);
 }
 
+/// A thinking-off turn remembers a leading [THINK][/THINK] pair for its short reply. A later message with the same
+/// content but its own reasoning must not render a second, empty thought before the reply.
+#[test]
+fn a_remembered_think_pair_does_not_duplicate_a_reasoned_reply() {
+    let replies = ReplyMemory::new("");
+    replies.remember("Yes.", vec![(0, THINK), (0, END_THINK)]);
+    let reasoned = list(
+        r#"[{"role":"user","content":"Begin"},
+        {"role":"assistant","reasoning_content":"Because.","content":"Yes."},
+        {"role":"user","content":"Next"}]"#,
+    );
+    let all = render(&prompt_with_replies(&reasoned, &[], None, true, Some(&replies)).unwrap());
+    assert_eq!(all.matches("[THINK]").count(), 1, "{all}");
+    assert!(all.contains("[THINK]Because.[/THINK]Yes.</s>"), "{all}");
+    // Without reasoning on the message the remembered pair still renders before the reply.
+    let plain = list(
+        r#"[{"role":"user","content":"Begin"},
+        {"role":"assistant","content":"Yes."},
+        {"role":"user","content":"Next"}]"#,
+    );
+    let all = render(&prompt_with_replies(&plain, &[], None, true, Some(&replies)).unwrap());
+    assert!(all.contains("[THINK][/THINK]Yes.</s>"), "{all}");
+}
+
 #[test]
 fn parallel_results_follow_the_call_order_without_serialized_ids() {
     let segments = prompt(&list(CALLS), &[], Some("max"), true).unwrap();

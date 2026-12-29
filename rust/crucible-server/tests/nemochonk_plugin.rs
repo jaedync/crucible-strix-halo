@@ -461,7 +461,7 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     let t = NativeTokenizer::load(&root, "text").unwrap();
     assert!(t.flag("nemochonk"));
     assert_eq!(t.stop_ids().unwrap(), [2]);
-    assert!(!t.has("closed_think_ids"));
+    assert!(t.has("closed_think_ids"));
     assert_eq!(
         t.encode(&chat("").unwrap()).unwrap(),
         [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 21424, 4]
@@ -510,7 +510,7 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
     let reply = message("assistant", &content);
     // The response calls remember_output only for a tokenizer that has it.
     assert!(t.has("remember_output"));
-    t.remember_output(&ids, &reply).unwrap();
+    t.remember_output(&ids, &reply, false).unwrap();
     state.extend(&ids[..5]);
     request.messages.extend([reply, message("user", "Continue.")]);
     request.cache_breakpoints = vec![crucible_server::request::CacheBreakpoint::Message(1)];
@@ -539,10 +539,10 @@ fn stopped_plain_reply_cancels_ambiguous_tool_controls() {
     request.messages.push(reply.clone());
     request.messages.push(crucible_chat::Value::Dict(crucible_server::dict! {"role" => "user", "content" => "Next"}));
     let plain = tok.encode(&request).unwrap();
-    tok.remember_output(&first, &reply).unwrap();
+    tok.remember_output(&first, &reply, false).unwrap();
     assert_ne!(tok.encode(&request).unwrap(), plain);
     // The client stop string removes the last character of an ordinary reply with the same visible bytes.
-    tok.remember_output(&text("f{}!"), &reply).unwrap();
+    tok.remember_output(&text("f{}!"), &reply, false).unwrap();
     assert_eq!(tok.encode(&request).unwrap(), plain);
 }
 

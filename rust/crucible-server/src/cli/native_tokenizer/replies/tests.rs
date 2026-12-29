@@ -28,7 +28,7 @@ fn turn(tok: &NativeTokenizer, generated: &str, content: &str) -> (Vec<i64>, Req
     let Kind::Hf { tokenizer, .. } = &tok.kind else { unreachable!() };
     let ids = to_i64(tokenizer.encode(generated, false).unwrap().get_ids().to_vec());
     let reply = Value::Dict(crate::dict! {"role" => "assistant", "content" => content});
-    tok.remember_output(&ids, &reply).unwrap();
+    tok.remember_output(&ids, &reply, false).unwrap();
     state.extend(&ids[..ids.len() - 1]);
     request.messages.extend([reply, user("Continue.")]);
     (state, request)
@@ -407,4 +407,45 @@ fn nemochonk_empty_think_covers_effort_words_adapters_count_tokens_breakpoints_a
     assert!(matches!(on_wire.get("reasoning"), Some(Value::Int(1))));
     let json_on_segs = NativeTokenizer::nemochonk_segments(&replies, &json_on_req, true, None, None).unwrap();
     assert_eq!(json_on_segs.last(), Some(&Segment::Control(4)));
+}
+
+#[test]
+fn nemochonk_closed_think_guard_accepts_only_one_leading_thought() {
+    use crucible_chat::nemochonk;
+    let (think, end_think, eos) =
+        (i64::from(nemochonk::THINK), i64::from(nemochonk::END_THINK), i64::from(nemochonk::EOS));
+    // One leading thought with ordinary tokens inside: the forced-close case.
+    assert!(is_single_leading_thought(&[think, 100, 101, end_think]));
+    assert!(is_single_leading_thought(&[think, end_think]));
+    // A thought that opens after answer text keeps its raw sampled IDs.
+    assert!(!is_single_leading_thought(&[100, think, 101, end_think]));
+    // A second thought keeps its raw sampled IDs.
+    assert!(!is_single_leading_thought(&[think, 100, end_think, 101, think, 102, end_think]));
+    // An EOS or a stray think control inside the thought keeps its raw sampled IDs.
+    assert!(!is_single_leading_thought(&[think, 100, eos, end_think]));
+    assert!(!is_single_leading_thought(&[think, 100, think, end_think]));
+    // No thought at all.
+    assert!(!is_single_leading_thought(&[100, 101]));
+    assert!(!is_single_leading_thought(&[think]));
+    assert!(!is_single_leading_thought(&[]));
+}
+
+#[test]
+fn nemochonk_remember_marks_prefill_pair_only_for_a_clean_thinking_off_reply() {
+    use crucible_chat::nemochonk;
+    let (think, end_think) = (nemochonk::THINK, nemochonk::END_THINK);
+    let dropped = || Some(vec![(3, nemochonk::TOOL_CALLS)]);
+    // Thinking-off prefill with no thought of its own: the pair goes before the dropped controls.
+    assert_eq!(
+        nemo_remember_marks(dropped(), &[100, 101], false, true),
+        vec![(0, think), (0, end_think), (3, nemochonk::TOOL_CALLS)]
+    );
+    // A thought in the IDs or reasoning on the message: empty marks clear any earlier pair for the text.
+    assert_eq!(nemo_remember_marks(dropped(), &[think, 100, end_think], false, true), vec![]);
+    assert_eq!(nemo_remember_marks(dropped(), &[100], true, true), vec![]);
+    // IDs that do not decode to the content invalidate earlier marks instead of fabricating positions.
+    assert_eq!(nemo_remember_marks(None, &[100], false, true), vec![]);
+    // Without the prefill flag the dropped controls are remembered unchanged.
+    assert_eq!(nemo_remember_marks(dropped(), &[100], false, false), vec![(3, nemochonk::TOOL_CALLS)]);
+    assert_eq!(nemo_remember_marks(None, &[100], false, false), vec![]);
 }
