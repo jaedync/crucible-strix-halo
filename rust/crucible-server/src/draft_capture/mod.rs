@@ -360,7 +360,6 @@ impl CountsDoc {
 
 struct CaptureState {
     lock_fd: Option<RawFd>,
-    day: Option<String>,
     doc: Option<CountsDoc>,
     last_write: f64,
     dropped: usize,
@@ -471,7 +470,6 @@ impl DraftCapture {
             clock,
             state: Mutex::new(CaptureState {
                 lock_fd: Some(lock_fd),
-                day: None,
                 doc: None,
                 last_write: 0.0,
                 dropped: 0,
@@ -482,7 +480,8 @@ impl DraftCapture {
 
     /// Bind one writer to one engine. Concurrent first completions must agree.
     pub fn bind_model(&self, model: CaptureModel) -> Result<(), CaptureErr> {
-        if model.vocab_size == 0 || (self.mode == CaptureMode::Counts && model.vocab_size > MAX_COUNTS_VOCAB) {
+        let needs_counts = self.mode == CaptureMode::Counts || self.has_stats;
+        if model.vocab_size == 0 || (needs_counts && model.vocab_size > MAX_COUNTS_VOCAB) {
             return Err(CaptureErr::value("invalid vocabulary size for draft capture"));
         }
         if self.model.get_or_init(|| model) != &model {
@@ -492,7 +491,8 @@ impl DraftCapture {
     }
 
     fn model(&self) -> CaptureModel {
-        *self.model.get_or_init(CaptureModel::default)
+        // Early calls may use the legacy fallback, but only bind_model may commit the engine identity.
+        self.model.get().copied().unwrap_or_default()
     }
 
     pub fn mode(&self) -> &'static str {
@@ -527,8 +527,7 @@ impl DraftCapture {
         Ok(())
     }
 
-    fn load_counts(&self, day: &str) -> Result<CountsDoc, CaptureErr> {
-        let vocab = self.model().vocab_size;
+    fn load_counts(&self, day: &str, vocab: u32) -> Result<CountsDoc, CaptureErr> {
         let path = day_file(&self.dir, "counts", day, vocab);
         let doc = load_day(&path, MAX_COUNTS_BYTES, |text| {
             let parsed = pyjson::loads(text).ok()?;
@@ -585,12 +584,12 @@ impl DraftCapture {
         output_ids: &[i64],
         meta: TurnMetadata,
     ) -> Result<(), CaptureErr> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let model = self.model();
         check_ids(output_ids, model.vocab_size)?;
         if self.mode == CaptureMode::Tokens {
             check_ids(prompt_ids, model.vocab_size)?;
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.lock_fd.is_none() {
             return Ok(());
         }
@@ -601,10 +600,9 @@ impl DraftCapture {
             let record = spool::Record { model, meta, class: class_index(cls), prompt: prompt_ids, output: output_ids };
             return self.write_spool(&mut st, &day, record);
         }
-        if st.day.as_deref() != Some(day.as_str()) {
+        if st.doc.as_ref().is_none_or(|doc| doc.day != day || doc.vocab != model.vocab_size) {
             self.flush_counts(&mut st)?;
-            st.doc = Some(self.load_counts(&day)?);
-            st.day = Some(day);
+            st.doc = Some(self.load_counts(&day, model.vocab_size)?);
         }
         let doc = st.doc.as_mut().expect("loaded above");
         let entry = doc.categories.entry(cls.to_string()).or_insert_with(|| CountsEntry::empty(model.vocab_size));
@@ -631,7 +629,7 @@ impl DraftCapture {
         let day = format_utc_day(now);
         let cls = turn_class(tools, thinking);
         if let Some(s) = st.stats.as_mut() {
-            s.vocab = self.model().vocab_size;
+            s.set_vocab(&self.dir, now, self.model().vocab_size)?;
             s.record(&self.dir, &day, now, cls, events)?;
         }
         Ok(())
@@ -664,7 +662,6 @@ impl DraftCapture {
         };
         let counts_res = self.flush_counts(&mut st);
         st.doc = None;
-        st.day = None;
         release_lock_fd(fd);
         stats_res?;
         counts_res

@@ -49,7 +49,7 @@ impl Acceptance {
         let mut cut = 0;
         for (&id, row) in &other.tok {
             if self.tok.len() >= limit && !self.tok.contains_key(&id) {
-                cut += row.iter().sum::<i64>();
+                cut = row.iter().copied().fold(cut, i64::saturating_add);
                 continue;
             }
             let dst = self.tok.entry(id).or_insert([0; K]);
@@ -111,4 +111,17 @@ pub(super) fn parse(event: &Value, vocab: i64) -> Option<AcceptedDetail> {
         rounds,
         tokens,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r1_dspark_detail_cut_saturates_within_and_across_rows() {
+        let mut other = Acceptance::default();
+        other.tok.insert(1, [i64::MAX; K]);
+        other.tok.insert(2, [1; K]);
+        assert_eq!(Acceptance::default().merge(&other, 0), i64::MAX);
+    }
 }

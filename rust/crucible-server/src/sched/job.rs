@@ -458,13 +458,6 @@ impl crate::traits::Job for SchedJob {
     fn session_key(&self) -> Option<u64> {
         self.get_session_key()
     }
-    fn capture_session(&self) -> u64 {
-        if self.ids_len() == 0 {
-            0
-        } else {
-            super::batch::Batch::job_session_key(self)
-        }
-    }
     fn progress(&self) -> Option<JobProgress> {
         const PHASES: [JobPhase; 4] = [JobPhase::Waiting, JobPhase::Prefilling, JobPhase::Decoding, JobPhase::Ended];
         let phase = PHASES[usize::from(self.phase.load(Ordering::Relaxed))];

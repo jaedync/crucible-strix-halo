@@ -1,16 +1,56 @@
 use super::*;
+use crate::traits::Job;
 
 #[test]
-fn dct3_session_groups_prefixes_across_distinct_engine_leases() {
-    use crate::traits::Job;
+fn r1_dct3_unknown_session_is_not_a_lease_or_prefix_hash() {
     let first = job(&format!(r#"{{"ids":{}}}"#, range_ids(65)));
     let second = job(&format!(r#"{{"ids":{}}}"#, range_ids(128)));
     first.set_session_key(10);
     second.set_session_key(20);
-    assert_ne!(first.capture_session(), 0);
-    assert_eq!(first.capture_session(), second.capture_session());
-    assert_ne!(first.capture_session(), job(r#"{"ids":[123]}"#).capture_session());
+    assert_eq!(Batch::job_session_key(&first), Batch::job_session_key(&second));
+    assert_eq!((first.capture_session(), second.capture_session()), (0, 0));
+    assert_eq!(job(r#"{"ids":[123]}"#).capture_session(), 0);
     assert_eq!(job("{}").capture_session(), 0);
+}
+
+#[test]
+fn r1_dct3_python_dedup_preserves_split_and_short_turn_ownership() {
+    // Only synthetic public fixtures enter Python. No private spool is reclassified.
+    let session =
+        |ids: &[i64]| job_with(crate::dict! {"ids" => crate::pyval::ints(ids)}, 1).capture_session().to_string();
+    let shared = (0..128).map(|i| {
+        let ids: Vec<i64> = (0..64).chain([1000 + i]).collect();
+        session(&ids)
+    });
+    let result = std::process::Command::new(python())
+        .current_dir(repo())
+        .args([
+            "-B",
+            "-c",
+            r#"
+from sys import argv
+from dataclasses import replace
+from tools.spec_train.dct import Trace
+from tools.spec_train.dedup import split, deduplicate
+
+first, follow, *sessions = map(int, argv[1:])
+rows = [Trace((*range(64), 1000+i), [2000], session=s, public=True) for i, s in enumerate(sessions)]
+expected = split([replace(row, session=0) for row in rows])
+actual = split(rows)
+short = [Trace([1, 2], [3], session=first, public=True),
+         Trace([1, 2, 3, 4], [5], session=follow, public=True)]
+merged = deduplicate(short)
+print('train/held', list(map(len, actual)), 'expected', list(map(len, expected)), 'short turns', len(merged))
+assert all(expected)
+assert [[r.prompt for r in group] for group in actual] == [[r.prompt for r in group] for group in expected]
+assert len(merged) == 1 and merged[0].mask == bytes([0, 0, 1, 0, 1])
+"#,
+        ])
+        .args([session(&[1, 2]), session(&[1, 2, 3, 4])])
+        .args(shared)
+        .status()
+        .unwrap();
+    assert!(result.success());
 }
 
 #[test]

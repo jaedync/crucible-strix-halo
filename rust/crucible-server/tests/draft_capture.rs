@@ -315,6 +315,43 @@ fn canary_matches_pinned_sha256_and_utc_day_math() {
 }
 
 #[test]
+fn r1_dct3_stats_enforce_counts_limit_even_in_token_mode() {
+    use crucible_server::draft_capture::CaptureModel;
+    let s = Scratch::new("stats-limit");
+    let large = CaptureModel { vocab_size: (1 << 20) + 1, model_fingerprint: [3; 16] };
+    for (mode, stats) in [("tokens", true), ("counts", false), ("counts", true), ("tokens", false)] {
+        let cap = DraftCapture::new(s.0.clone(), mode, 4096, stats).unwrap();
+        assert_eq!(cap.bind_model(large).is_ok(), mode == "tokens" && !stats);
+        cap.close().unwrap();
+    }
+}
+
+#[test]
+fn r1_dct3_unbound_stats_do_not_pin_the_legacy_model_or_mix_vocabs() {
+    use crucible_server::draft_capture::CaptureModel;
+    let s = Scratch::new("early-stats");
+    let cap = DraftCapture::with_clock(s.0.clone(), "counts", 0, true, fixed_clock(DAY)).unwrap();
+    cap.record_draft_events(false, false, &[]).unwrap();
+    cap.record_turn(false, false, &[], &[42]).unwrap();
+    cap.record_draft_events(false, false, &[make_event(&[[42, 1, 1, 1]], &[], 2, 0, 0)]).unwrap();
+    let model = CaptureModel { vocab_size: 262_144, model_fingerprint: [4; 16] };
+    cap.bind_model(model).unwrap();
+    cap.bind_model(model).unwrap();
+    assert!(cap.bind_model(CaptureModel::default()).is_err());
+    cap.record_turn(false, false, &[], &[262_143]).unwrap();
+    cap.record_draft_events(false, false, &[make_event(&[[262_143, 1, 1, 1]], &[], 3, 0, 0)]).unwrap();
+    cap.close().unwrap();
+    for (suffix, id) in [("", "42"), ("-v262144", "262143")] {
+        let path = |kind| s.0.join(format!("draft-{kind}-2025-10-14{suffix}.json"));
+        let stats = read_doc(&fs::read_to_string(path("stats")).unwrap(), "2025-10-14").unwrap();
+        assert_eq!(stats["chat"].tok.len(), 1);
+        assert!(stats["chat"].tok.contains_key(id));
+        let counts = pyjson::loads(&fs::read_to_string(path("counts")).unwrap()).unwrap();
+        assert_eq!(as_int(counts.get("categories").unwrap().get("chat").unwrap().get("tokens")), Some(1));
+    }
+}
+
+#[test]
 fn dct3_counts_and_stats_follow_the_bound_model_across_restarts() {
     use crucible_server::draft_capture::CaptureModel;
     let s = Scratch::new("model-counts");

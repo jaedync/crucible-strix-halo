@@ -68,7 +68,7 @@ pub struct TurnMetadata {
     pub finish_reason: u8,
     /// Bits 0..3: streaming, speculation requested, images, forced tokens.
     pub flags: u16,
-    /// Logical prefix group, never the per-request lease ID. Zero means unknown.
+    /// Logical conversation ID. Zero means unknown, so replay groups by prompt roots.
     pub session: u64,
 }
 

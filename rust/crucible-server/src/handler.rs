@@ -872,12 +872,13 @@ impl<'s> Handler<'s> {
         let Some(capture) = &service.capture else { return };
         let output_ids = self.output.as_ref().map(|o| o.ids.as_slice()).unwrap_or_default();
         let (tools, thinking) = (!request.tools.is_empty(), request.enable_thinking);
+        let kept_end = self.output.as_ref().is_some_and(|o| o.end_of_turn_kept.iter().any(|&n| n > 0));
         let meta = crate::draft_capture::TurnMetadata {
             finish_reason: self.output.as_ref().map_or(0, |o| o.capture_finish),
             flags: u16::from(request.stream)
                 | (u16::from(request.spec > 0) << 1)
                 | (u16::from(!request.images.is_empty()) << 2)
-                | (u16::from(self.forced_tokens > 0) << 3),
+                | (u16::from(self.forced_tokens > 0 || kept_end) << 3),
             session: self.wire.jobs.first().map_or(0, |job| job.capture_session()),
         };
         service.capture_trace(capture.as_ref(), tools, thinking, prompt_ids, output_ids, meta);

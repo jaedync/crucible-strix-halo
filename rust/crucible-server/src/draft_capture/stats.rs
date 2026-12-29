@@ -286,7 +286,7 @@ fn read_for(text: &str, day: &str, expected_vocab: Option<u32>) -> Option<BTreeM
 }
 
 pub struct DraftStats {
-    pub(super) vocab: u32,
+    vocab: u32,
     day: Option<String>,
     classes: BTreeMap<String, ClassStats>,
     pub last_write: f64,
@@ -310,6 +310,17 @@ impl DraftStats {
             token_ids_max: TOKEN_IDS_MAX,
             miss_pairs_max: MISS_PAIRS_MAX,
         }
+    }
+
+    pub(super) fn set_vocab(&mut self, dir: &Path, now: f64, vocab: u32) -> Result<(), CaptureErr> {
+        if self.vocab != vocab {
+            // Preserve any early records in their original file before switching vocabulary.
+            self.flush(dir, now)?;
+            self.day = None;
+            self.classes.clear();
+            self.vocab = vocab;
+        }
+        Ok(())
     }
 
     fn load(&self, dir: &Path, day: &str) -> Result<BTreeMap<String, ClassStats>, CaptureErr> {

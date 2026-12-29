@@ -356,6 +356,31 @@ fn dispatch(service: &Service, record: &Arc<Recorder>, path: &str, body: &Value)
 }
 
 #[test]
+fn r1_dct3_guard_marks_replaced_end_of_turn_tokens_as_forced() {
+    use crate::draft_capture::{spool_header, DraftCapture};
+    use jobs::{turn, Jobs};
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("crucible-guard-dct3-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let cap = Arc::new(DraftCapture::with_clock(dir.clone(), "tokens", 4096, false, Arc::new(|| 0.0)).unwrap());
+    let record = Arc::new(Recorder::default());
+    let turns = [turn(&["Plan.", EOS], "stop"), turn(&["</think>", "OK", EOS], "stop")];
+    let jobs = Arc::new(Jobs::new("qwen4", &turns, &[], false, Default::default()).with_think_end("</think>"));
+    let service = Service::new(jobs.clone(), jobs, ServiceOptions::default(), None, Some(cap.clone()), record.clone());
+    let body = json(r#"{"messages":[{"role":"user","content":"Go"}],"enable_thinking":true,"max_tokens":100}"#);
+    dispatch(&service, &record, CHAT, &body);
+    cap.close().unwrap();
+    let data = std::fs::read(dir.join("draft-tokens-1970-01-01.bin")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let trace = record.0.lock().unwrap();
+    assert_eq!(trace.status, [200]);
+    let reply = json(&trace.writes.concat());
+    let details = reply.get("usage").unwrap().get("completion_tokens_details").unwrap();
+    assert!(matches!(details.get("end_of_turn_kept"), Some(Value::Int(1))));
+    assert_ne!(data[spool_header().len() + 22] & (1 << 3), 0);
+}
+
+#[test]
 fn dct3_handler_records_engine_vocabulary_and_final_reason_for_stream_and_choices() {
     use crate::draft_capture::{canary::canary_bytes, DraftCapture};
     use jobs::{turn, Jobs};

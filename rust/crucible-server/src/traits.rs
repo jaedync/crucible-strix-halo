@@ -51,7 +51,8 @@ pub trait Job: Send + Sync {
     fn session_key(&self) -> Option<u64> {
         None
     }
-    /// A logical session group for prefix deduplication, independent of the lease number.
+    /// Only a logical conversation ID can override zero. Neither a lease nor a
+    /// shared KV prefix establishes that two turns belong to the same conversation.
     fn capture_session(&self) -> u64 {
         0
     }

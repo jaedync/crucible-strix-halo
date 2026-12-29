@@ -84,7 +84,7 @@ impl DraftTally {
         }
         // A root-only step emits one token but is absent from spec_steps.
         self.hist[0] -= self.rounds - steps;
-        if self.hist[0] < 0 || total + self.hist[0] > proposals {
+        if self.hist[0] < 0 || total.checked_add(self.hist[0])? > proposals {
             return None;
         }
         let positions: [i64; K] = std::array::from_fn(|i| self.hist[i + 1..].iter().sum());
@@ -147,6 +147,16 @@ mod tests {
                 prop_assert!(!done.contains_key("draft_pos_accepted"));
             }
         }
+    }
+
+    #[test]
+    fn r1_dspark_tally_rejects_a_total_that_overflows_with_misses() {
+        let mut tally = DraftTally { rounds: i64::MAX, accepted: i64::MAX, last: Some((1, 0)), ..Default::default() };
+        tally.hist[0] = 1;
+        let mut done =
+            crate::dict! {"spec_steps" => i64::MAX, "draft_proposed" => i64::MAX, "draft_accepted" => i64::MAX};
+        assert!(tally.finish(&mut done, 1).is_none());
+        assert!(!done.contains_key("draft_pos_accepted"));
     }
 
     #[test]
