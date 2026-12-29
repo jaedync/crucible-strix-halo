@@ -34,7 +34,7 @@
 
 #if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
 #include <immintrin.h>
-#define CRUCIBLE_CRC32C_X86_SSE42 1
+#define TSV2_CRC32C_X86_SSE42 1
 #endif
 
 namespace crucible::spec_train {
@@ -136,7 +136,7 @@ inline uint32_t Crc32cTable(const uint8_t* p, size_t n, uint32_t init) noexcept 
   return ~crc;
 }
 
-#ifdef CRUCIBLE_CRC32C_X86_SSE42
+#ifdef TSV2_CRC32C_X86_SSE42
 struct Crc32cSse42Impl {
   [[gnu::target("sse4.2")]] static uint32_t Update(const uint8_t* p, size_t n, uint32_t init) noexcept {
     uint64_t crc = static_cast<uint64_t>(~init);
@@ -173,7 +173,7 @@ inline std::atomic<bool>& Crc32cUseHardware() noexcept {
 }
 
 inline bool Crc32cHardwareActive() noexcept {
-#ifdef CRUCIBLE_CRC32C_X86_SSE42
+#ifdef TSV2_CRC32C_X86_SSE42
   static const bool supported = __builtin_cpu_supports("sse4.2") != 0;
   return supported && Crc32cUseHardware().load(std::memory_order_relaxed);
 #else
@@ -184,7 +184,7 @@ inline bool Crc32cHardwareActive() noexcept {
 inline uint32_t Crc32c(const void* data, size_t size, uint32_t init = 0u) noexcept {
   const auto* p = static_cast<const uint8_t*>(data);
   if (size == 0) return init;
-#ifdef CRUCIBLE_CRC32C_X86_SSE42
+#ifdef TSV2_CRC32C_X86_SSE42
   if (Crc32cHardwareActive()) return detail::Crc32cSse42Impl::Update(p, size, init);
 #endif
   return detail::Crc32cTable(p, size, init);
