@@ -31,7 +31,7 @@
       }
     },
     "cpp-direct-exit": {
-      "count": 52,
+      "count": 50,
       "files": {
         "engine/engine.hip": 21,
         "engine/exl3/prefill_linear.h": 4,
@@ -39,7 +39,6 @@
         "engine/layers/moe_sg_stage.h": 1,
         "engine/layers/persistent_gdn.h": 2,
         "engine/layers/qsa_capture.h": 5,
-        "engine/model/flashnext/model.h": 2,
         "engine/runtime/batch_forward.h": 5,
         "engine/runtime/draft_dense.h": 1,
         "engine/runtime/draft_quant.h": 1,
@@ -49,10 +48,10 @@
       }
     },
     "cpp-elapsed-time-bound": {
-      "count": 6,
+      "count": 5,
       "files": {
         "tests/batch_state_disk_test.cpp": 1,
-        "tests/constraint_guard_test.cpp": 3,
+        "tests/constraint_guard_test.cpp": 2,
         "tests/constraint_session_test.cpp": 2
       }
     },
@@ -71,9 +70,8 @@
       }
     },
     "cpp-sleep-wait": {
-      "count": 20,
+      "count": 19,
       "files": {
-        "engine/engine.hip": 1,
         "engine/gfx1151/warmup.h": 1,
         "engine/runtime/state_siblings.h": 1,
         "tests/deepseekv41/test_deepseekv41_unified_kv.cc": 1,
@@ -86,16 +84,14 @@
       }
     },
     "cpp-unchecked-hip-call": {
-      "count": 65,
+      "count": 56,
       "files": {
         "engine/ffi/inkling2_ffi.hip": 4,
         "engine/ffi/muse_glimmer_ffi.hip": 3,
         "engine/layers/ablation_inplace_device.h": 1,
         "engine/model/deepseekv41/expert_store.h": 2,
-        "engine/model/flashnext/model.h": 2,
-        "engine/model/glm5next/gpu_model.h": 15,
+        "engine/model/glm5next/gpu_model.h": 14,
         "engine/model/glm5next/gpu_state.h": 12,
-        "engine/model/glm5next/gpu_weights.h": 6,
         "engine/model/inkling2/gpu_arena.h": 1,
         "engine/model/inkling2/gpu_dflash_runtime.h": 2,
         "engine/model/inkling2/gpu_forward_graph.h": 2,
@@ -193,12 +189,11 @@
       }
     },
     "rs-allow-attr": {
-      "count": 41,
+      "count": 39,
       "files": {
         "rust/crucible-chat/src/deepseekv41/dsml/call_stream.rs": 1,
         "rust/crucible-chat/src/deepseekv41/dsml/values.rs": 1,
         "rust/crucible-chat/src/tools/output.rs": 2,
-        "rust/crucible-chat/src/tools/schema.rs": 1,
         "rust/crucible-ffi/src/sys.rs": 1,
         "rust/crucible-server/src/cli/hf_hub.rs": 1,
         "rust/crucible-server/src/cli/http_fetch.rs": 2,
@@ -206,7 +201,6 @@
         "rust/crucible-server/src/cli/run/config.rs": 1,
         "rust/crucible-server/src/cli/run/launch.rs": 3,
         "rust/crucible-server/src/cli/run/runtime.rs": 2,
-        "rust/crucible-server/src/cli/self_update.rs": 1,
         "rust/crucible-server/src/cli/update_check.rs": 1,
         "rust/crucible-server/src/cli/zero_config/prepare.rs": 3,
         "rust/crucible-server/src/cli/zero_config/uma_policy.rs": 4,
@@ -247,16 +241,14 @@
       }
     },
     "rs-prod-unwrap": {
-      "count": 48,
+      "count": 36,
       "files": {
         "rust/crucible-server/src/api.rs": 3,
-        "rust/crucible-server/src/conn.rs": 3,
         "rust/crucible-server/src/handler.rs": 14,
         "rust/crucible-server/src/hosts.rs": 1,
-        "rust/crucible-server/src/listener.rs": 10,
-        "rust/crucible-server/src/rpc.rs": 11,
+        "rust/crucible-server/src/listener.rs": 4,
+        "rust/crucible-server/src/rpc.rs": 10,
         "rust/crucible-server/src/sched/pd.rs": 1,
-        "rust/crucible-server/src/service.rs": 2,
         "rust/crucible-server/src/tool_requests.rs": 3
       }
     },
@@ -274,12 +266,10 @@
       }
     },
     "rs-unsafe-without-safety": {
-      "count": 16,
+      "count": 14,
       "files": {
         "rust/crucible-server/src/cli/hf_hub.rs": 1,
         "rust/crucible-server/src/cli/native.rs": 1,
-        "rust/crucible-server/src/cli/uma_fit/dsv41_sidecar.rs": 1,
-        "rust/crucible-server/src/cli/zero_config/state_dir.rs": 1,
         "rust/crucible-server/src/conn.rs": 2,
         "rust/crucible-server/src/draft_capture/canary.rs": 4,
         "rust/crucible-server/src/draft_capture/mod.rs": 6
