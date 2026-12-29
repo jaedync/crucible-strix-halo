@@ -81,11 +81,17 @@ fn arenas(path: &Path) -> Option<(u64, u64)> {
 impl Draft {
     pub fn inspect(dir: &Path, tree: bool) -> Result<Self, String> {
         let path = dir.join("config.json");
-        if !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
-            return Err("Muse-Glimmer --dflash needs a config.json of at most 1 MiB".into());
-        }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read --dflash config.json: {e}"))?;
-        let cfg = pyjson::loads(&text).map_err(|e| format!("Invalid --dflash config.json: {e}"))?;
+        let text = crucible_chat::fs_bounded::read_regular_utf8_bounded(
+            &path,
+            crucible_chat::fs_bounded::MAX_PARAMS_BYTES,
+        )
+        .map_err(|e| format!("Muse-Glimmer --dflash needs a regular config.json of at most 1 MiB: {e}"))?;
+        let cfg = pyjson::loads_with_limits(
+            &text,
+            pyjson::LoadOptions::default(),
+            crucible_chat::fs_bounded::CONFIG_JSON_LIMITS,
+        )
+        .map_err(|e| format!("Invalid --dflash config.json: {e}"))?;
         let (weights, upload) = arenas(&dir.join("model.safetensors"))
             .ok_or("Invalid Muse-Glimmer --dflash model.safetensors header or payload")?;
         let mut draft = Self::geometry(&cfg).ok_or("Invalid Muse-Glimmer --dflash geometry")?;
@@ -397,5 +403,49 @@ mod tests {
             let expected: u64 = [588, 44, 6656, 6144, 35840].map(|n| (p * n).div_ceil(256) * 256).iter().sum();
             prop_assert_eq!(vision_workspace(ctx), expected);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cru_h2_draft_inspect_rejects_fifo_and_oversized_config() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("crucible-cru2-muse-draft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("config.json");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: cpath is a valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let dir_clone = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(Draft::inspect(&dir_clone, true).is_err());
+        });
+        let rejected = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(v) => {
+                let _ = handle.join();
+                v
+            }
+            Err(_) => {
+                drop(std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo));
+                let _ = handle.join();
+                panic!("muse_fit::Draft::inspect blocked on FIFO");
+            }
+        };
+        assert!(rejected, "Draft::inspect must reject FIFO config.json");
+        std::fs::remove_file(&fifo).unwrap();
+
+        let big = std::fs::File::create(&fifo).unwrap();
+        big.set_len((1 << 20) + 1).unwrap();
+        drop(big);
+        assert!(Draft::inspect(&dir, true).is_err(), "Draft::inspect must reject > 1 MiB config.json");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

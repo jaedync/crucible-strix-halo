@@ -53,13 +53,16 @@ impl Tiktoken {
         specials: HashMap<String, Rank>,
         pattern: &str,
     ) -> Result<Self, TiktokenError> {
+        if specials.keys().any(|s| s.is_empty()) {
+            return Err(TiktokenError("special token string must not be empty".into()));
+        }
         let pattern = Regex::new(pattern).map_err(|e| TiktokenError(format!("bad pattern: {e}")))?;
         let special_pattern = if specials.is_empty() {
             None
         } else {
             let mut names: Vec<&String> = specials.keys().collect();
-            // tiktoken joins the names in hash order; sort for a fixed order (no name is a prefix of another here).
-            names.sort();
+            // Longest first (with lexicographic tie-breaking) so shorter prefixes never intercept longer control tokens.
+            names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
             let joined = names.iter().map(|s| fancy_regex::escape(s).into_owned()).collect::<Vec<_>>().join("|");
             Some(Regex::new(&joined).map_err(|e| TiktokenError(format!("bad special pattern: {e}")))?)
         };
@@ -90,7 +93,15 @@ impl Tiktoken {
             self.encode_ordinary(&text[start..end], &mut out, false)?;
             match next {
                 Some(m) => {
-                    out.push(self.specials[m.as_str()]);
+                    if m.end() <= start || m.end() <= m.start() {
+                        return Err(TiktokenError(format!(
+                            "special token match made no forward progress at byte offset {start}"
+                        )));
+                    }
+                    let id = *self.specials.get(m.as_str()).ok_or_else(|| {
+                        TiktokenError(format!("matched unknown special token {:?}", m.as_str()))
+                    })?;
+                    out.push(id);
                     start = m.end();
                 }
                 None => return Ok(out),
@@ -317,5 +328,21 @@ mod tests {
         assert_eq!((bounds[0], bounds[bounds.len() - 1]), (0, piece.len()));
         assert!(bounds.windows(2).all(|w| w[0] < w[1] && ranks.contains_key(&piece[w[0]..w[1]])));
         assert!(bounds.len() < piece.len() / 32, "{} parts: the merge stopped early", bounds.len());
+    }
+
+    #[test]
+    fn encode_progress_guard_errors_on_zero_width_special_match() {
+        let mut specials = HashMap::new();
+        specials.insert(String::new(), 999);
+        let tok = Tiktoken {
+            encoder: vocab(),
+            decoder: HashMap::new(),
+            specials,
+            special_decoder: HashMap::new(),
+            pattern: Regex::new(r".").unwrap(),
+            special_pattern: Some(Regex::new("").unwrap()),
+        };
+        let err = tok.encode("abc", true).expect_err("zero-width match must fail instead of looping");
+        assert!(err.0.contains("forward progress"), "{err}");
     }
 }

@@ -163,6 +163,7 @@ impl DeepseekV41Config {
             return crate::vision::DEEPSEEKV41_VISION;
         };
         crate::vision::VisionFamily {
+            layout: crate::vision::VisionLayout::DeepseekV41,
             start: self.image_token_id,
             pad: self.image_token_id,
             end: self.image_token_id,

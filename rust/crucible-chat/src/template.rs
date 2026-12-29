@@ -2,84 +2,49 @@
 //! as the Python server sets up jinja2: trim_blocks, lstrip_blocks, the {% generation %} tag as a pass-through,
 //! raise_exception, and a tojson that is json.dumps(value, ensure_ascii=False). Output and the trim and string
 //! filters follow Python's str() and str.strip().
+use crate::fs_bounded::{
+    read_regular_utf8_bounded, CONFIG_JSON_LIMITS, MAX_CONFIG_BYTES, MAX_TEMPLATE_BYTES, MAX_TOKENIZER_CONFIG_BYTES,
+};
 use crate::glm5next;
 use crate::inkling2;
 use crate::muse_glimmer;
-use crate::pyjson::{self, DumpOptions};
+use crate::pyjson::{self, DumpOptions, LoadOptions};
 use crate::pystr;
-use crate::qwen4::{prepare_chat_inputs, py_str, template_effort};
+use crate::qwen4::{prepare_chat_inputs, py_repr_with_limit, py_str_with_limit, template_effort, PyReprLimitError};
 use crate::surrogates;
 use crate::tools::hy4;
 use crate::value::{py_cmp_num, Dict, Value};
 use crate::{Error, Result};
 use minijinja::value::{Kwargs, Rest, Value as JValue, ValueKind};
-use minijinja::{Environment, ErrorKind};
+use minijinja::{Environment, ErrorKind, State};
 use regex::Regex;
-use std::fs::OpenOptions;
-use std::io::{self, Read};
+use std::collections::HashSet;
+use std::io;
 use std::path::Path;
 use std::sync::LazyLock;
 
 const RAISE_MARKER: &str = "\u{0}crucible-raise\u{0}";
-const MAX_TOKENIZER_CONFIG_BYTES: u64 = 16 << 20;
-const MAX_TEMPLATE_FILE_BYTES: u64 = 4 << 20;
-const MAX_CONFIG_FILE_BYTES: u64 = 4 << 20;
-
-#[cfg(all(unix, target_os = "macos"))]
-const OPEN_NONBLOCK_CLOEXEC: i32 = 0x0004 | 0x0100_0000;
-#[cfg(all(unix, not(target_os = "macos")))]
-const OPEN_NONBLOCK_CLOEXEC: i32 = 0x0800 | 0x0008_0000;
-
-#[cfg(unix)]
-fn os_err(code: i32, _fallback: &str) -> io::Error {
-    io::Error::from_raw_os_error(code)
-}
-
-#[cfg(not(unix))]
-fn os_err(_code: i32, fallback: &str) -> io::Error {
-    io::Error::other(fallback)
-}
-
-/// Read at most `max_bytes` of UTF-8 text from a regular file without blocking on FIFOs or device nodes.
-/// Omits `O_NOFOLLOW` so Hugging Face snapshot symlinks to `../../blobs/<oid>` remain readable.
-fn read_regular_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(OPEN_NONBLOCK_CLOEXEC);
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if meta.is_dir() {
-        return Err(os_err(21, "is a directory"));
-    }
-    if !meta.file_type().is_file() {
-        return Err(os_err(22, "not a regular file"));
-    }
-    if meta.len() > max_bytes {
-        return Err(os_err(27, "file exceeds size limit"));
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(os_err(27, "file exceeds size limit"));
-    }
-    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
+const MAX_TOJSON_INDENT: i64 = 16;
+const MAX_TOJSON_SEPARATOR_BYTES: usize = 16;
+pub(crate) const MAX_TOJSON_OUTPUT_BYTES: usize = 32 << 20;
+pub(crate) const MAX_JINJA_DEPTH: usize = 128;
+/// Fuel charged per converted Jinja node to stop shared-Arc DAG expansion before heap exhaustion.
+pub(crate) const FROM_JINJA_NODE_FUEL: u64 = 16;
+/// Generous fuel budget for legitimate multi-hundred-kilotoken prompts while stopping tight adversarial loops.
+const DEFAULT_TEMPLATE_FUEL: u64 = 10_000_000;
 
 /// The template source and config of a checkpoint (template._read_template_sources).
 pub fn read_template_sources(root: &Path) -> Result<(Value, String)> {
     let read_opt = |path: &Path, limit: u64| -> Result<Option<String>> {
-        match read_regular_utf8(path, limit) {
+        match read_regular_utf8_bounded(path, limit) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(Error::io(path, e)),
         }
     };
     let parse_json = |path: &Path, text: &str| -> Result<Value> {
-        pyjson::loads(text).map_err(|e| Error::Value(format!("{}: {e}", path.display())))
+        pyjson::loads_with_limits(text, LoadOptions::default(), CONFIG_JSON_LIMITS)
+            .map_err(|e| Error::Value(format!("{}: {e}", path.display())))
     };
     for folder in [root.to_path_buf(), root.join("tokenizer-compat")] {
         let cfg_path = folder.join("tokenizer_config.json");
@@ -89,7 +54,7 @@ pub fn read_template_sources(root: &Path) -> Result<(Value, String)> {
             Some(text) => Some(parse_json(&cfg_path, text)?),
             None => None,
         };
-        let jinja_text = read_opt(&jinja_path, MAX_TEMPLATE_FILE_BYTES)?;
+        let jinja_text = read_opt(&jinja_path, MAX_TEMPLATE_BYTES)?;
         if config.is_some() || jinja_text.is_some() {
             let config = config.unwrap_or_else(|| Value::Dict(Dict::new()));
             let template = jinja_text.or_else(|| config.get("chat_template").and_then(Value::as_str).map(str::to_string));
@@ -99,7 +64,7 @@ pub fn read_template_sources(root: &Path) -> Result<(Value, String)> {
         }
     }
     let root_cfg = root.join("tokenizer_config.json");
-    let text = read_regular_utf8(&root_cfg, MAX_TOKENIZER_CONFIG_BYTES).map_err(|e| Error::io(&root_cfg, e))?;
+    let text = read_regular_utf8_bounded(&root_cfg, MAX_TOKENIZER_CONFIG_BYTES).map_err(|e| Error::io(&root_cfg, e))?;
     let config = parse_json(&root_cfg, &text)?;
     match config.get("chat_template").and_then(Value::as_str) {
         Some(t) if !t.is_empty() => {
@@ -115,12 +80,15 @@ pub fn model_family(root: &Path) -> &'static str {
     if crate::nemochonk::is_nano(root) {
         return "nemochonk";
     }
-    let k4mc = read_regular_utf8(&root.join("crucible_pack.json"), MAX_CONFIG_FILE_BYTES)
+    let k4mc = read_regular_utf8_bounded(&root.join("crucible_pack.json"), MAX_CONFIG_BYTES)
         .ok()
-        .and_then(|t| pyjson::loads(&t).ok())
+        .and_then(|t| pyjson::loads_with_limits(&t, LoadOptions::default(), CONFIG_JSON_LIMITS).ok())
         .is_some_and(|pack| pack.get("format").and_then(Value::as_str) == Some("hy4-exl3-mc"));
     let cfg_path = root.join(if k4mc { "config.k8.json" } else { "config.json" });
-    let Some(config) = read_regular_utf8(&cfg_path, MAX_CONFIG_FILE_BYTES).ok().and_then(|t| pyjson::loads(&t).ok()) else {
+    let Some(config) = read_regular_utf8_bounded(&cfg_path, MAX_CONFIG_BYTES)
+        .ok()
+        .and_then(|t| pyjson::loads_with_limits(&t, LoadOptions::default(), CONFIG_JSON_LIMITS).ok())
+    else {
         return "other";
     };
     let model_type = config.get("model_type").and_then(Value::as_str);
@@ -188,6 +156,23 @@ pub fn to_jinja(value: &Value) -> JValue {
 
 /// A template value back to a JSON-like value (for tojson and Python's str()).
 pub fn from_jinja(value: &JValue) -> std::result::Result<Value, minijinja::Error> {
+    from_jinja_inner(None, value, 0)
+}
+
+pub(crate) fn from_jinja_fueled(state: &State, value: &JValue) -> std::result::Result<Value, minijinja::Error> {
+    from_jinja_inner(Some(state), value, 0)
+}
+
+fn from_jinja_inner(state: Option<&State>, value: &JValue, depth: usize) -> std::result::Result<Value, minijinja::Error> {
+    if depth > MAX_JINJA_DEPTH {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("template value exceeds maximum nesting depth of {MAX_JINJA_DEPTH}"),
+        ));
+    }
+    if let Some(state) = state {
+        state.consume_fuel(FROM_JINJA_NODE_FUEL)?;
+    }
     Ok(match value.kind() {
         ValueKind::Undefined | ValueKind::None => Value::Null,
         ValueKind::Bool => Value::Bool(value.is_true()),
@@ -196,19 +181,48 @@ pub fn from_jinja(value: &JValue) -> std::result::Result<Value, minijinja::Error
             None => Value::Big(value.to_string()),
         },
         ValueKind::Number => Value::Float(f64::try_from(value.clone())?),
-        ValueKind::String => Value::str(value.as_str().unwrap_or_default()),
+        ValueKind::String => {
+            let s = value.as_str().unwrap_or_default();
+            if let Some(state) = state {
+                let extra = (s.len() as u64) / 64;
+                if extra > 0 {
+                    state.consume_fuel(extra)?;
+                }
+            }
+            Value::str(s)
+        }
         ValueKind::Seq | ValueKind::Iterable => {
-            Value::List(value.try_iter()?.map(|item| from_jinja(&item)).collect::<std::result::Result<_, _>>()?)
+            let mut items = Vec::new();
+            for item in value.try_iter()?.checked() {
+                items.push(from_jinja_inner(state, &item?, depth + 1)?);
+            }
+            Value::List(items)
         }
         ValueKind::Map => {
             let mut d = Dict::new();
-            for key in value.try_iter()? {
+            for key in value.try_iter()?.checked() {
+                let key = key?;
                 let item = value.get_item(&key)?;
                 let key = match key.as_str() {
-                    Some(k) => k.to_string(),
-                    None => py_str(&from_jinja(&key)?),
+                    Some(k) => {
+                        if let Some(state) = state {
+                            let extra = (k.len() as u64) / 64;
+                            if extra > 0 {
+                                state.consume_fuel(extra)?;
+                            }
+                        }
+                        k.to_string()
+                    }
+                    None => {
+                        let key_val = from_jinja_inner(state, &key, depth + 1)?;
+                        match state {
+                            Some(st) => py_str_fueled(st, &key_val)?,
+                            None => py_str_with_limit(&key_val, MAX_TOJSON_OUTPUT_BYTES, MAX_JINJA_DEPTH)
+                                .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?,
+                        }
+                    }
                 };
-                d.insert(key, from_jinja(&item)?);
+                d.insert(key, from_jinja_inner(state, &item, depth + 1)?);
             }
             Value::Dict(d)
         }
@@ -221,43 +235,114 @@ pub fn from_jinja(value: &JValue) -> std::result::Result<Value, minijinja::Error
     })
 }
 
-/// Python str() of a template value.
-fn py_text(value: &JValue) -> std::result::Result<String, minijinja::Error> {
+/// Compute the remaining output byte ceiling (`min(remaining_fuel * 64, MAX_TOJSON_OUTPUT_BYTES)`).
+pub(crate) fn output_byte_budget(state: &State) -> (Option<u64>, usize, usize) {
+    let remaining_fuel = state.fuel_levels().map(|(_, rem)| rem);
+    let remaining_bytes =
+        remaining_fuel.map_or(MAX_TOJSON_OUTPUT_BYTES, |rem| usize::try_from(rem.saturating_mul(64)).unwrap_or(usize::MAX));
+    let max_bytes = remaining_bytes.min(MAX_TOJSON_OUTPUT_BYTES);
+    (remaining_fuel, remaining_bytes, max_bytes)
+}
+
+/// Map a byte-limit overflow to `OutOfFuel` when fuel-limited, otherwise `InvalidOperation`.
+pub(crate) fn byte_limit_error(state: &State, detail: &str) -> minijinja::Error {
+    let (remaining_fuel, remaining_bytes, _) = output_byte_budget(state);
+    if remaining_bytes <= MAX_TOJSON_OUTPUT_BYTES {
+        if let Some(rem) = remaining_fuel {
+            let _ = state.consume_fuel(rem.max(1));
+        }
+        minijinja::Error::new(ErrorKind::OutOfFuel, detail.to_string())
+    } else {
+        minijinja::Error::new(ErrorKind::InvalidOperation, detail.to_string())
+    }
+}
+
+fn map_py_repr_error(state: &State, err: PyReprLimitError) -> minijinja::Error {
+    if err.is_output_too_large() {
+        byte_limit_error(state, &err.to_string())
+    } else {
+        minijinja::Error::new(ErrorKind::InvalidOperation, err.to_string())
+    }
+}
+
+/// Streaming bounded `py_str` metered against template fuel and byte ceiling.
+pub(crate) fn py_str_fueled(state: &State, val: &Value) -> std::result::Result<String, minijinja::Error> {
+    let (_, _, max_bytes) = output_byte_budget(state);
+    let text = py_str_with_limit(val, max_bytes, MAX_JINJA_DEPTH).map_err(|e| map_py_repr_error(state, e))?;
+    state.consume_fuel((text.len() as u64 / 64).max(1))?;
+    Ok(text)
+}
+
+/// Streaming bounded `py_repr` metered against template fuel and byte ceiling.
+pub(crate) fn py_repr_fueled(state: &State, val: &Value) -> std::result::Result<String, minijinja::Error> {
+    let (_, _, max_bytes) = output_byte_budget(state);
+    let text = py_repr_with_limit(val, max_bytes, MAX_JINJA_DEPTH).map_err(|e| map_py_repr_error(state, e))?;
+    state.consume_fuel((text.len() as u64 / 64).max(1))?;
+    Ok(text)
+}
+
+/// Python str() of a template value bounded by `min(cap_bytes, remaining byte budget)`.
+pub(crate) fn py_text_bounded(
+    state: &State,
+    value: &JValue,
+    cap_bytes: usize,
+) -> std::result::Result<String, minijinja::Error> {
     if value.is_undefined() {
         return Ok(String::new());
     }
+    let (_, _, budget_bytes) = output_byte_budget(state);
+    let max_bytes = budget_bytes.min(cap_bytes);
     if let Some(s) = value.as_str() {
+        if s.len() > max_bytes {
+            return Err(byte_limit_error(state, "string output exceeds byte limit"));
+        }
+        state.consume_fuel((s.len() as u64 / 64).max(1))?;
         return Ok(s.to_string());
     }
-    Ok(py_str(&from_jinja(value)?))
+    let val = from_jinja_fueled(state, value)?;
+    let (_, _, after_budget) = output_byte_budget(state);
+    let limit = after_budget.min(cap_bytes);
+    let text = py_str_with_limit(&val, limit, MAX_JINJA_DEPTH).map_err(|e| map_py_repr_error(state, e))?;
+    state.consume_fuel((text.len() as u64 / 64).max(1))?;
+    Ok(text)
 }
 
-fn strip_chars<'a>(text: &'a str, chars: Option<&str>) -> &'a str {
+/// Python str() of a template value, metered against template fuel, byte ceiling, and nesting depth.
+pub(crate) fn py_text(state: &State, value: &JValue) -> std::result::Result<String, minijinja::Error> {
+    py_text_bounded(state, value, MAX_TOJSON_OUTPUT_BYTES)
+}
+
+fn trim_filter(state: &State, value: JValue, chars: Option<JValue>) -> std::result::Result<String, minijinja::Error> {
+    let text = py_text(state, &value)?;
     match chars {
-        None => pystr::strip(text),
-        Some(set) => text.trim_matches(|c: char| set.contains(c)),
+        Some(v) if !v.is_none() && !v.is_undefined() => {
+            let set = py_text(state, &v)?;
+            crate::template_guards::bounded_strip(state, &text, Some(&set), crate::template_guards::StripSide::Both)
+        }
+        _ => Ok(pystr::strip(&text).to_string()),
     }
 }
 
 fn environment() -> Environment<'static> {
     let mut env = Environment::new();
+    env.set_fuel(Some(DEFAULT_TEMPLATE_FUEL));
     let syntax = minijinja::syntax::SyntaxConfig::builder()
         .trim_blocks(true)
         .lstrip_blocks(true)
         .build()
         .expect("the default delimiters");
     env.set_syntax(syntax);
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-    env.set_formatter(|out, _state, value| {
-        let text = py_text(value)?;
+    crate::template_guards::install(&mut env);
+    env.set_formatter(|out, state, value| {
+        let text = py_text(state, value)?;
         out.write_str(&text).map_err(|e| minijinja::Error::new(ErrorKind::WriteFailure, e.to_string()))
     });
-    env.add_function("raise_exception", |message: JValue| -> std::result::Result<JValue, minijinja::Error> {
-        Err(minijinja::Error::new(ErrorKind::InvalidOperation, format!("{RAISE_MARKER}{}", py_text(&message)?)))
+    env.add_function("raise_exception", |state: &State, message: JValue| -> std::result::Result<JValue, minijinja::Error> {
+        Err(minijinja::Error::new(ErrorKind::InvalidOperation, format!("{RAISE_MARKER}{}", py_text(state, &message)?)))
     });
     env.add_filter(
         "tojson",
-        |value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<String, minijinja::Error> {
+        |state: &State, value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<String, minijinja::Error> {
             if args.len() > 1 {
                 return Err(minijinja::Error::new(
                     ErrorKind::TooManyArguments,
@@ -282,7 +367,13 @@ fn environment() -> Environment<'static> {
             };
             let mut options = DumpOptions::python(ensure_ascii);
             if let Some(n) = indent {
-                options.indent = Some(" ".repeat(usize::try_from(n).unwrap_or(0)));
+                if !(0..=MAX_TOJSON_INDENT).contains(&n) {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        format!("tojson indent must be in 0..={MAX_TOJSON_INDENT}"),
+                    ));
+                }
+                options.indent = Some(" ".repeat(n as usize));
                 options.item_separator = ",".into();
             }
             if let Some(seps) = separators {
@@ -291,13 +382,13 @@ fn environment() -> Environment<'static> {
                 options.key_separator = key_sep;
             }
             options.sort_keys = sort_keys.unwrap_or(false);
-            pyjson::dumps_with(&from_jinja(&value)?, &options)
-                .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))
+            let converted = from_jinja_fueled(state, &value)?;
+            dumps_tojson_fueled(state, &converted, &options)
         },
     );
     env.add_filter(
         "dictsort",
-        |value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+        |state: &State, value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
             if args.len() > 3 {
                 return Err(minijinja::Error::new(
                     ErrorKind::TooManyArguments,
@@ -305,7 +396,7 @@ fn environment() -> Environment<'static> {
                 ));
             }
             let kw_case_sensitive: Option<bool> = kwargs.get("case_sensitive")?;
-            let kw_by: Option<String> = kwargs.get("by")?;
+            let kw_by: Option<&str> = kwargs.get("by")?;
             let kw_reverse: Option<bool> = kwargs.get("reverse")?;
             kwargs.assert_all_used()?;
 
@@ -327,11 +418,11 @@ fn environment() -> Environment<'static> {
                         "dictsort got multiple values for argument 'by'",
                     ));
                 }
-                (Some(v), None) => v.as_str().map(str::to_string).ok_or_else(|| {
+                (Some(v), None) => v.as_str().ok_or_else(|| {
                     minijinja::Error::new(ErrorKind::InvalidOperation, "dictsort 'by' must be a string")
                 })?,
                 (None, Some(s)) => s,
-                (None, None) => "key".to_string(),
+                (None, None) => "key",
             };
             let reverse = match (args.get(2), kw_reverse) {
                 (Some(_), Some(_)) => {
@@ -344,7 +435,7 @@ fn environment() -> Environment<'static> {
                 (None, Some(b)) => b,
                 (None, None) => false,
             };
-            dictsort_filter(&value, case_sensitive, &by, reverse)
+            dictsort_filter(state, &value, case_sensitive, by, reverse)
         },
     );
     env.add_filter(
@@ -384,55 +475,51 @@ fn environment() -> Environment<'static> {
             Ok(JValue::from(num))
         },
     );
-    env.add_filter("trim", |value: JValue, chars: Option<String>| -> std::result::Result<String, minijinja::Error> {
-        Ok(strip_chars(&py_text(&value)?, chars.as_deref()).to_string())
+    env.add_filter("trim", trim_filter);
+    env.add_filter("string", |state: &State, value: JValue| -> std::result::Result<String, minijinja::Error> {
+        py_text(state, &value)
     });
-    env.add_filter("string", |value: JValue| -> std::result::Result<String, minijinja::Error> { py_text(&value) });
-    env.add_test("sameas", |a: JValue, b: JValue| a.kind() == b.kind() && a == b);
-    env.add_filter(
-        "unique",
-        |value: JValue, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
-            let case_sensitive: bool = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
-            kwargs.assert_all_used()?;
-            let mut seen: Vec<(Value, Option<String>)> = Vec::new();
-            let mut out: Vec<JValue> = Vec::new();
-            for item in value.try_iter()? {
-                let v = from_jinja(&item)?;
-                let lower = if case_sensitive { None } else { v.as_str().map(str::to_lowercase) };
-                let dup = seen.iter().any(|(sv, sl)| match (&lower, sl) {
-                    (Some(a), Some(b)) => a == b,
-                    (None, None) => crate::value::py_eq(sv, &v),
-                    _ => false,
-                });
-                if !dup {
-                    seen.push((v, lower));
-                    out.push(item);
-                }
-            }
-            Ok(JValue::from(out))
-        },
-    );
+    env.add_filter("unique", unique_filter);
     env.add_filter(
         "sort",
-        |value: JValue, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+        |state: &State, value: JValue, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
             let reverse: bool = kwargs.get::<Option<bool>>("reverse")?.unwrap_or(false);
             let case_sensitive: bool = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
-            let attribute: Option<String> = kwargs.get("attribute")?;
+            let attribute: Option<&str> = kwargs.get("attribute")?;
             kwargs.assert_all_used()?;
             let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
-            for item in value.try_iter()? {
-                let key_j = match attribute.as_deref() {
-                    Some(attr) => item.get_attr(attr)?,
+            for item in value.try_iter()?.checked() {
+                state.consume_fuel(1)?;
+                let item = item?;
+                let key_j = match attribute {
+                    Some(attr) => crate::template_collections::resolve_dotted_path(state, &item, attr)?,
                     None => item.clone(),
                 };
-                let key_v = from_jinja(&key_j)?;
+                let key_v = fold_sort_key(state, from_jinja_fueled(state, &key_j)?, case_sensitive)?;
                 entries.push((item, JValue::from(()), key_v));
             }
-            let sorted = stable_merge_sort(entries, case_sensitive, reverse)?;
+            let sorted = stable_merge_sort(state, entries, reverse)?;
             Ok(JValue::from(sorted.into_iter().map(|(item, _, _)| item).collect::<Vec<_>>()))
         },
     );
     env
+}
+
+pub(crate) fn dumps_tojson_fueled(
+    state: &State,
+    value: &Value,
+    options: &DumpOptions,
+) -> std::result::Result<String, minijinja::Error> {
+    let (_, _, max_bytes) = output_byte_budget(state);
+    let rendered = pyjson::dumps_with_limit(value, options, max_bytes, MAX_JINJA_DEPTH).map_err(|e| {
+        if e.is_output_too_large() {
+            byte_limit_error(state, &e.to_string())
+        } else {
+            minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string())
+        }
+    })?;
+    state.consume_fuel((rendered.len() as u64 / 64).max(1))?;
+    Ok(rendered)
 }
 
 fn jvalue_to_f64(v: &JValue) -> std::result::Result<f64, minijinja::Error> {
@@ -441,6 +528,101 @@ fn jvalue_to_f64(v: &JValue) -> std::result::Result<f64, minijinja::Error> {
         ValueKind::Number => f64::try_from(v.clone()),
         _ => Err(minijinja::Error::new(ErrorKind::InvalidOperation, format!("cannot convert {} to f64", v.kind()))),
     }
+}
+
+/// Canonical hash key matching `crate::value::py_eq` (`1 == 1.0 == True`, `-0.0 == 0 == False`, order-independent dicts).
+/// Returns `None` if any nested value is `NaN`, because `NaN != NaN` under Python equality.
+#[derive(Hash, PartialEq, Eq)]
+enum UniqueKey {
+    Null,
+    I64(i64),
+    BigInt(String),
+    FloatBits(u64),
+    Str(String),
+    List(Vec<UniqueKey>),
+    Dict(Vec<(String, UniqueKey)>),
+}
+
+fn value_to_unique_key(
+    value: &Value,
+    case_sensitive: bool,
+    depth: usize,
+) -> std::result::Result<Option<UniqueKey>, minijinja::Error> {
+    if depth > MAX_JINJA_DEPTH {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("unique filter exceeds maximum nesting depth of {MAX_JINJA_DEPTH}"),
+        ));
+    }
+    Ok(match value {
+        Value::Null => Some(UniqueKey::Null),
+        Value::Bool(b) => Some(UniqueKey::I64(i64::from(*b))),
+        Value::Int(i) => Some(UniqueKey::I64(*i)),
+        Value::Big(s) => match s.parse::<i64>() {
+            Ok(i) => Some(UniqueKey::I64(i)),
+            Err(_) => Some(UniqueKey::BigInt(s.clone())),
+        },
+        Value::Float(f) => {
+            if f.is_nan() {
+                return Ok(None);
+            }
+            if f.is_finite() && f.fract() == 0.0 {
+                if *f == 0.0 {
+                    Some(UniqueKey::I64(0))
+                } else if *f >= (i64::MIN as f64) && *f < 9_223_372_036_854_775_808.0 {
+                    Some(UniqueKey::I64(*f as i64))
+                } else {
+                    Some(UniqueKey::BigInt(format!("{f:.0}")))
+                }
+            } else {
+                Some(UniqueKey::FloatBits(f.to_bits()))
+            }
+        }
+        Value::Str(s) => Some(UniqueKey::Str(if case_sensitive { s.clone() } else { s.to_lowercase() })),
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                // Match Jinja2 `unique`: case-folding applies only to top-level string items, not nested elements.
+                let Some(k) = value_to_unique_key(item, true, depth + 1)? else {
+                    return Ok(None);
+                };
+                out.push(k);
+            }
+            Some(UniqueKey::List(out))
+        }
+        Value::Dict(d) => {
+            let mut entries = Vec::with_capacity(d.len());
+            for (k, v) in d {
+                let Some(vk) = value_to_unique_key(v, true, depth + 1)? else {
+                    return Ok(None);
+                };
+                entries.push((k.clone(), vk));
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Some(UniqueKey::Dict(entries))
+        }
+    })
+}
+
+fn unique_filter(state: &State, value: JValue, kwargs: Kwargs) -> std::result::Result<JValue, minijinja::Error> {
+    let case_sensitive: bool = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
+    kwargs.assert_all_used()?;
+    let mut seen: HashSet<UniqueKey> = HashSet::new();
+    let mut out: Vec<JValue> = Vec::new();
+    for item in value.try_iter()?.checked() {
+        state.consume_fuel(1)?;
+        let item = item?;
+        let v = from_jinja_fueled(state, &item)?;
+        match value_to_unique_key(&v, case_sensitive, 0)? {
+            Some(key) => {
+                if seen.insert(key) {
+                    out.push(item);
+                }
+            }
+            None => out.push(item),
+        }
+    }
+    Ok(JValue::from(out))
 }
 
 /// Parse a Python `float(s)` string, including Python 3.6+ digit underscores (`1_000.5`) and `inf`/`nan`.
@@ -488,20 +670,33 @@ fn parse_json_separators(seps: &JValue) -> std::result::Result<(String, String),
             "tojson separators must be a 2-tuple of strings",
         ));
     }
-    let items: Vec<JValue> = seps.try_iter()?.collect();
+    let mut items = Vec::with_capacity(3);
+    for item in seps.try_iter()?.checked().take(3) {
+        items.push(item?);
+    }
     if items.len() != 2 {
         return Err(minijinja::Error::new(
             ErrorKind::InvalidOperation,
             "tojson separators must have exactly 2 elements",
         ));
     }
+    if items[0].kind() != ValueKind::String || items[1].kind() != ValueKind::String {
+        return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson separators must be strings"));
+    }
     let (Some(item_sep), Some(key_sep)) = (items[0].as_str(), items[1].as_str()) else {
         return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson separators must be strings"));
     };
+    if item_sep.len() > MAX_TOJSON_SEPARATOR_BYTES || key_sep.len() > MAX_TOJSON_SEPARATOR_BYTES {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("tojson separators must be at most {MAX_TOJSON_SEPARATOR_BYTES} bytes each"),
+        ));
+    }
     Ok((item_sep.to_string(), key_sep.to_string()))
 }
 
 fn dictsort_filter(
+    state: &State,
     value: &JValue,
     case_sensitive: bool,
     by: &str,
@@ -521,37 +716,73 @@ fn dictsort_filter(
         }
     };
     let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
-    for k in value.try_iter()? {
+    for k in value.try_iter()?.checked() {
+        state.consume_fuel(1)?;
+        let k = k?;
         let v = value.get_item(&k)?;
-        let sort_val = from_jinja(if by_key { &k } else { &v })?;
+        let raw_val = from_jinja_fueled(state, if by_key { &k } else { &v })?;
+        let sort_val = fold_sort_key(state, raw_val, case_sensitive)?;
         entries.push((k, v, sort_val));
     }
-    let sorted = stable_merge_sort(entries, case_sensitive, reverse)?;
+    let sorted = stable_merge_sort(state, entries, reverse)?;
     Ok(JValue::from(sorted.into_iter().map(|(k, v, _)| JValue::from(vec![k, v])).collect::<Vec<_>>()))
 }
 
-fn py_cmp_value(
+/// Pre-fold a top-level string sort key once (matching Jinja2 `sort`/`dictsort` case-insensitivity) with fuel/byte caps.
+pub(crate) fn fold_sort_key(
+    state: &State,
+    key: Value,
+    case_sensitive: bool,
+) -> std::result::Result<Value, minijinja::Error> {
+    if case_sensitive {
+        return Ok(key);
+    }
+    match key {
+        Value::Str(s) => {
+            let (_, _, max_bytes) = output_byte_budget(state);
+            if s.len() > max_bytes {
+                return Err(byte_limit_error(state, "sort key exceeds byte limit"));
+            }
+            let folded = s.to_lowercase();
+            if folded.len() > max_bytes {
+                return Err(byte_limit_error(state, "sort key exceeds byte limit"));
+            }
+            state.consume_fuel((folded.len() as u64 / 64).max(1))?;
+            Ok(Value::Str(folded))
+        }
+        other => Ok(other),
+    }
+}
+
+pub(crate) fn py_cmp_value(
+    state: &State,
     a: &Value,
     b: &Value,
-    case_sensitive: bool,
+    depth: usize,
 ) -> std::result::Result<std::cmp::Ordering, minijinja::Error> {
     use std::cmp::Ordering;
+    if depth > MAX_JINJA_DEPTH {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("sort value exceeds maximum nesting depth of {MAX_JINJA_DEPTH}"),
+        ));
+    }
+    state.consume_fuel(1)?;
     let is_num = |v: &Value| matches!(v, Value::Bool(_) | Value::Int(_) | Value::Big(_) | Value::Float(_));
     if is_num(a) && is_num(b) {
         return Ok(py_cmp_num(a, b).unwrap_or(Ordering::Equal));
     }
     match (a, b) {
         (Value::Str(x), Value::Str(y)) => {
-            if case_sensitive {
-                Ok(surrogates::py_cmp(x, y))
-            } else {
-                Ok(surrogates::py_cmp(&x.to_lowercase(), &y.to_lowercase()))
+            let extra = (x.len().min(y.len()) as u64) / 64;
+            if extra > 0 {
+                state.consume_fuel(extra)?;
             }
+            Ok(surrogates::py_cmp(x, y))
         }
         (Value::List(xs), Value::List(ys)) => {
             for (x, y) in xs.iter().zip(ys.iter()) {
-                // Jinja2 do_dictsort only lowercases top-level str values, not nested list elements.
-                let ord = py_cmp_value(x, y, true)?;
+                let ord = py_cmp_value(state, x, y, depth + 1)?;
                 if ord != Ordering::Equal {
                     return Ok(ord);
                 }
@@ -565,9 +796,9 @@ fn py_cmp_value(
     }
 }
 
-fn stable_merge_sort(
+pub(crate) fn stable_merge_sort(
+    state: &State,
     mut entries: Vec<(JValue, JValue, Value)>,
-    case_sensitive: bool,
     reverse: bool,
 ) -> std::result::Result<Vec<(JValue, JValue, Value)>, minijinja::Error> {
     use std::cmp::Ordering;
@@ -576,13 +807,13 @@ fn stable_merge_sort(
         return Ok(entries);
     }
     let right_half = entries.split_off(len / 2);
-    let left = stable_merge_sort(entries, case_sensitive, reverse)?;
-    let right = stable_merge_sort(right_half, case_sensitive, reverse)?;
+    let left = stable_merge_sort(state, entries, reverse)?;
+    let right = stable_merge_sort(state, right_half, reverse)?;
     let mut out = Vec::with_capacity(len);
     let mut li = left.into_iter().peekable();
     let mut ri = right.into_iter().peekable();
     while let (Some(l), Some(r)) = (li.peek(), ri.peek()) {
-        let ord = py_cmp_value(&l.2, &r.2, case_sensitive)?;
+        let ord = py_cmp_value(state, &l.2, &r.2, 0)?;
         let take_left = if reverse { ord != Ordering::Less } else { ord != Ordering::Greater };
         if take_left {
             out.push(li.next().expect("peeked"));
@@ -759,6 +990,7 @@ impl ChatTemplate {
         if self.muse_glimmer && !context.contains_key("bos_token") {
             context.insert("bos_token".into(), Value::str(muse_glimmer::BOS_TOKEN));
         }
+        let _ns_guard = crate::template_guards::NamespaceCleanupGuard::enter();
         let template = self.env.get_template("chat").map_err(|e| Error::Template(e.to_string()))?;
         template.render(to_jinja(&Value::Dict(context))).map_err(map_error)
     }
@@ -785,6 +1017,7 @@ mod tests {
     fn render(source: &str, context: Value) -> String {
         let t = ChatTemplate::from_source(source, false, Dict::new()).unwrap();
         let ctx = to_jinja(&context);
+        let _ns_guard = crate::template_guards::NamespaceCleanupGuard::enter();
         t.env.get_template("chat").unwrap().render(ctx).unwrap()
     }
 
@@ -957,5 +1190,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r4_l3_bytes_not_equal_to_string_and_checked_separators() {
+        let mut env = environment();
+        env.add_template("t", "{{ b is eq s }}|{{ b is ne s }}|{{ b is lt s }}|{{ b is sameas s }}").unwrap();
+        let ctx = JValue::from_pairs([
+            (JValue::from("b"), JValue::from_bytes(b"a".to_vec())),
+            (JValue::from("s"), JValue::from("a")),
+        ]);
+        let rendered = env.get_template("t").unwrap().render(ctx).unwrap();
+        assert_eq!(rendered, "False|True|False|False");
+
+        let bad_iter = JValue::make_iterable(|| {
+            std::iter::once(JValue::from(minijinja::Error::new(ErrorKind::InvalidOperation, "boom_sep_iter")))
+        });
+        let err = parse_json_separators(&bad_iter).expect_err("lazy iterator error must propagate");
+        assert!(err.to_string().contains("boom_sep_iter"), "expected propagated error, got: {err}");
+    }
+
+    #[test]
+    fn r4_m1_unsized_iterables_differing_by_one_and_error_propagation() {
+        let mut env = environment();
+        env.add_template("eq", "{{ a is eq b }}|{{ b is eq a }}|{{ a is eq a }}").unwrap();
+        let a = JValue::make_iterable(|| [1i64].into_iter().filter(|_| true));
+        let b = JValue::make_iterable(|| [1i64, 2].into_iter().filter(|_| true));
+        assert_eq!(a.len(), None);
+        assert_eq!(b.len(), None);
+        let ctx = JValue::from_pairs([(JValue::from("a"), a.clone()), (JValue::from("b"), b)]);
+        assert_eq!(env.get_template("eq").unwrap().render(ctx).unwrap(), "False|False|True");
+
+        let bad = JValue::make_iterable(|| {
+            [
+                JValue::from(1i64),
+                JValue::from(minijinja::Error::new(ErrorKind::InvalidOperation, "boom_unsized_eq")),
+            ]
+            .into_iter()
+            .filter(|_| true)
+        });
+        env.add_template("err", "{{ a is eq bad }}").unwrap();
+        let err_ctx = JValue::from_pairs([(JValue::from("a"), a), (JValue::from("bad"), bad)]);
+        let err = env.get_template("err").unwrap().render(err_ctx).expect_err("trailing iterator error must propagate");
+        assert!(err.to_string().contains("boom_unsized_eq"), "unexpected error: {err}");
     }
 }

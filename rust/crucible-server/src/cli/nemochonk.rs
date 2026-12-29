@@ -80,20 +80,23 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
         return Err(format!("NemoChonk --dflash must be an existing directory: {}", dir.display()));
     }
     let cfg_path = dir.join("config.json");
-    let cfg_meta = std::fs::metadata(&cfg_path)
-        .map_err(|_| format!("NemoChonk --dflash {} has no config.json", dir.display()))?;
-    if !cfg_meta.is_file() || cfg_meta.len() == 0 || cfg_meta.len() > DFLASH_MAX_CONFIG_BYTES {
+    let text = crucible_chat::fs_bounded::read_regular_utf8_bounded(&cfg_path, DFLASH_MAX_CONFIG_BYTES)
+        .map_err(|e| format!("NemoChonk --dflash cannot read regular config.json: {e}"))?;
+    if text.is_empty() {
         return Err(format!("NemoChonk --dflash {} has an invalid config.json", dir.display()));
     }
     let st_path = dir.join("model.safetensors");
-    let st_meta = std::fs::metadata(&st_path)
-        .map_err(|_| format!("NemoChonk --dflash {} has no model.safetensors", dir.display()))?;
-    if !st_meta.is_file() || st_meta.len() == 0 {
+    let (_st_file, st_len) = crucible_chat::fs_bounded::open_regular_file(&st_path)
+        .map_err(|_| format!("NemoChonk --dflash {} has no regular model.safetensors", dir.display()))?;
+    if st_len == 0 {
         return Err(format!("NemoChonk --dflash {} has an empty model.safetensors", dir.display()));
     }
-    let text = std::fs::read_to_string(&cfg_path)
-        .map_err(|e| format!("NemoChonk --dflash cannot read config.json: {e}"))?;
-    let Value::Dict(root) = pyjson::loads(&text).map_err(|e| format!("NemoChonk --dflash invalid config.json: {e}"))? else {
+    let Value::Dict(root) = pyjson::loads_with_limits(
+        &text,
+        pyjson::LoadOptions::default(),
+        crucible_chat::fs_bounded::CONFIG_JSON_LIMITS,
+    )
+    .map_err(|e| format!("NemoChonk --dflash invalid config.json: {e}"))? else {
         return Err("NemoChonk --dflash config.json root must be a JSON object".into());
     };
     let arch_ok = root
@@ -179,7 +182,7 @@ pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
         inter: int_in(&root, "intermediate_size")?, block: block_size, rank, kernel,
         conv: 2 * kernel * (hidden / group), feature: taps * hidden,
     };
-    Ok(geometry.budget(kv_bytes_per_slot, st_meta.len(), exact_mode()?))
+    Ok(geometry.budget(kv_bytes_per_slot, st_len, exact_mode()?))
 }
 
 // Header size without length, payload size, and digest of the length and header.
@@ -192,9 +195,8 @@ const SHARDS: [(u64, u64, &str); 4] = [
 
 fn check_prefix(root: &Path, name: &str, length: u64, prefix: u64, digest: &str) -> Result<(), String> {
     let invalid = || format!("NemoChonk: missing, incomplete, or unsupported {name} (expected Nano Preview)");
-    let file = std::fs::File::open(root.join(name)).map_err(|_| invalid())?;
-    let metadata = file.metadata().map_err(|_| invalid())?;
-    if !metadata.is_file() || metadata.len() != length {
+    let (file, file_len) = crucible_chat::fs_bounded::open_regular_file(&root.join(name)).map_err(|_| invalid())?;
+    if file_len != length {
         return Err(invalid());
     }
     let mut hash = Sha256::new();

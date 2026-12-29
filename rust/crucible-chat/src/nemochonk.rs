@@ -6,13 +6,15 @@ mod prompt;
 pub use output::{dropped_controls, Delta, Parser};
 pub use prompt::{append_empty_think, prompt, prompt_with_replies, render, Segment};
 
+use crate::fs_bounded::{
+    is_file_too_large, read_regular_file_bounded, MAX_PARAMS_BYTES, MAX_TOKENIZER_JSON_BYTES,
+};
 use crate::tiktoken::Tiktoken;
 use crate::{Error, Result};
 use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 pub const VOCAB: u32 = 262_144;
@@ -60,8 +62,8 @@ pub fn is_nano(root: &Path) -> bool {
     if !root.join("tekken.json").is_file() {
         return false;
     }
-    let Ok(f) = std::fs::File::open(root.join("params.json")) else { return false };
-    let Ok(p) = serde_json::from_reader::<_, serde_json::Value>(f.take(1 << 20)) else { return false };
+    let Ok(bytes) = read_regular_file_bounded(&root.join("params.json"), MAX_PARAMS_BYTES) else { return false };
+    let Ok(p) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
     p["dim"] == 3072
         && p["n_layers"] == 72
         && p["vocab_size"] == VOCAB
@@ -100,13 +102,13 @@ pub struct Tekken {
 impl Tekken {
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join("tekken.json");
-        let mut bytes = Vec::new();
-        std::fs::File::open(&path)
-            .and_then(|f| f.take((64 << 20) + 1).read_to_end(&mut bytes))
-            .map_err(|e| Error::io(&path, e))?;
-        if bytes.len() > 64 << 20 {
-            return Err(Error::Tokenizer("tekken.json exceeds 64 MiB".into()));
-        }
+        let bytes = read_regular_file_bounded(&path, MAX_TOKENIZER_JSON_BYTES).map_err(|e| {
+            if is_file_too_large(&e) {
+                Error::Tokenizer("tekken.json exceeds 64 MiB".into())
+            } else {
+                Error::io(&path, e)
+            }
+        })?;
         let data: File = serde_json::from_slice(&bytes).map_err(|e| Error::Tokenizer(format!("tekken.json: {e}")))?;
         let cfg = &data.config;
         let effort = &data.model_settings_builder["reasoning_effort"];

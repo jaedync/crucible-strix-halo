@@ -18,6 +18,7 @@ impl std::error::Error for JsonError {}
 const TOO_DEEP: &str = "maximum recursion depth exceeded while decoding a JSON document";
 const TOO_MANY_NODES: &str = "JSON document exceeds the maximum node limit";
 const DUPLICATE_FIELD: &str = "duplicate JSON field";
+const OUTPUT_TOO_LARGE: &str = "JSON output exceeds the maximum byte limit";
 
 /// Structural heap weight (bytes) charged per parsed JSON value when `max_structural_bytes` is set.
 pub const VALUE_STRUCTURAL_BYTES: usize = std::mem::size_of::<Value>();
@@ -44,6 +45,11 @@ impl JsonError {
     /// An object contained a repeated key under `Duplicates::Refuse`.
     pub fn is_duplicate_field(&self) -> bool {
         self.0 == DUPLICATE_FIELD
+    }
+
+    /// Serialized JSON output exceeded `max_bytes` in [`dumps_with_limit`].
+    pub fn is_output_too_large(&self) -> bool {
+        self.0 == OUTPUT_TOO_LARGE
     }
 }
 
@@ -853,29 +859,83 @@ pub fn dumps_compact(value: &Value) -> Result<String, JsonError> {
 }
 
 pub fn dumps_with(value: &Value, options: &DumpOptions) -> Result<String, JsonError> {
-    let mut out = String::new();
-    write_value(&mut out, value, options, 0)?;
-    Ok(out)
+    dumps_with_limit(value, options, usize::MAX, usize::MAX)
 }
 
-fn newline(out: &mut String, options: &DumpOptions, level: usize) {
-    if let Some(indent) = &options.indent {
-        out.push('\n');
-        for _ in 0..level {
-            out.push_str(indent);
+/// Serialize `value` as JSON while enforcing a pre-allocation byte ceiling and maximum nesting depth.
+pub fn dumps_with_limit(
+    value: &Value,
+    options: &DumpOptions,
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<String, JsonError> {
+    let mut writer = BoundedJsonWriter { out: String::new(), max_bytes };
+    write_value_bounded(&mut writer, value, options, 0, max_depth)?;
+    Ok(writer.out)
+}
+
+struct BoundedJsonWriter {
+    out: String,
+    max_bytes: usize,
+}
+
+impl BoundedJsonWriter {
+    #[inline]
+    fn check_grow(&self, add: usize) -> Result<(), JsonError> {
+        if self.out.len().checked_add(add).is_none_or(|n| n > self.max_bytes) {
+            return Err(JsonError(OUTPUT_TOO_LARGE.into()));
         }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> Result<(), JsonError> {
+        self.check_grow(s.len())?;
+        self.out.push_str(s);
+        Ok(())
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) -> Result<(), JsonError> {
+        self.check_grow(c.len_utf8())?;
+        self.out.push(c);
+        Ok(())
     }
 }
 
-fn write_value(out: &mut String, value: &Value, options: &DumpOptions, level: usize) -> Result<(), JsonError> {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(i) => {
-            let _ = write!(out, "{i}");
+fn newline_bounded(out: &mut BoundedJsonWriter, options: &DumpOptions, level: usize) -> Result<(), JsonError> {
+    if let Some(indent) = &options.indent {
+        let total = indent.len().checked_mul(level).and_then(|n| n.checked_add(1)).ok_or_else(|| {
+            JsonError(OUTPUT_TOO_LARGE.into())
+        })?;
+        out.check_grow(total)?;
+        out.out.push('\n');
+        for _ in 0..level {
+            out.out.push_str(indent);
         }
-        Value::Big(s) => out.push_str(s),
+    }
+    Ok(())
+}
+
+fn write_value_bounded(
+    out: &mut BoundedJsonWriter,
+    value: &Value,
+    options: &DumpOptions,
+    level: usize,
+    max_depth: usize,
+) -> Result<(), JsonError> {
+    if level > max_depth {
+        return Err(JsonError(TOO_DEEP.into()));
+    }
+    match value {
+        Value::Null => out.push_str("null")?,
+        Value::Bool(true) => out.push_str("true")?,
+        Value::Bool(false) => out.push_str("false")?,
+        Value::Int(i) => {
+            let text = i.to_string();
+            out.push_str(&text)?;
+        }
+        Value::Big(s) => out.push_str(s)?,
         Value::Float(f) => {
             if !f.is_finite() {
                 if !options.allow_nan {
@@ -890,54 +950,96 @@ fn write_value(out: &mut String, value: &Value, options: &DumpOptions, level: us
                     "Infinity"
                 } else {
                     "-Infinity"
-                });
+                })?;
             } else {
-                out.push_str(&float_repr(*f));
+                let text = float_repr(*f);
+                out.push_str(&text)?;
             }
         }
-        Value::Str(s) => write_string(out, s, options.ensure_ascii),
+        Value::Str(s) => write_string_bounded(out, s, options.ensure_ascii)?,
         Value::List(items) => {
             if items.is_empty() {
-                out.push_str("[]");
+                out.push_str("[]")?;
                 return Ok(());
             }
-            out.push('[');
-            newline(out, options, level + 1);
+            out.push_char('[')?;
+            newline_bounded(out, options, level + 1)?;
             for (k, item) in items.iter().enumerate() {
                 if k > 0 {
-                    out.push_str(&options.item_separator);
-                    newline(out, options, level + 1);
+                    out.push_str(&options.item_separator)?;
+                    newline_bounded(out, options, level + 1)?;
                 }
-                write_value(out, item, options, level + 1)?;
+                write_value_bounded(out, item, options, level + 1, max_depth)?;
             }
-            newline(out, options, level);
-            out.push(']');
+            newline_bounded(out, options, level)?;
+            out.push_char(']')?;
         }
         Value::Dict(map) => {
             if map.is_empty() {
-                out.push_str("{}");
+                out.push_str("{}")?;
                 return Ok(());
             }
-            out.push('{');
-            newline(out, options, level + 1);
+            out.push_char('{')?;
+            newline_bounded(out, options, level + 1)?;
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             if options.sort_keys {
                 entries.sort_by(|a, b| surrogates::py_cmp(a.0, b.0));
             }
             for (k, (key, item)) in entries.into_iter().enumerate() {
                 if k > 0 {
-                    out.push_str(&options.item_separator);
-                    newline(out, options, level + 1);
+                    out.push_str(&options.item_separator)?;
+                    newline_bounded(out, options, level + 1)?;
                 }
-                write_string(out, key, options.ensure_ascii);
-                out.push_str(&options.key_separator);
-                write_value(out, item, options, level + 1)?;
+                write_string_bounded(out, key, options.ensure_ascii)?;
+                out.push_str(&options.key_separator)?;
+                write_value_bounded(out, item, options, level + 1, max_depth)?;
             }
-            newline(out, options, level);
-            out.push('}');
+            newline_bounded(out, options, level)?;
+            out.push_char('}')?;
         }
     }
     Ok(())
+}
+
+fn write_string_bounded(out: &mut BoundedJsonWriter, s: &str, ensure_ascii: bool) -> Result<(), JsonError> {
+    out.push_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\"")?,
+            '\\' => out.push_str("\\\\")?,
+            '\n' => out.push_str("\\n")?,
+            '\r' => out.push_str("\\r")?,
+            '\t' => out.push_str("\\t")?,
+            '\u{8}' => out.push_str("\\b")?,
+            '\u{c}' => out.push_str("\\f")?,
+            c if (c as u32) < 0x20 => {
+                out.check_grow(6)?;
+                let _ = write!(out.out, "\\u{:04x}", c as u32);
+            }
+            c if ensure_ascii && (c as u32) > 0x7e => {
+                let code = c as u32;
+                if code > 0xffff {
+                    match surrogates::unit(c) {
+                        // A stand-in of a lone surrogate (crate::surrogates): Python writes the surrogate.
+                        Some(unit) => {
+                            out.check_grow(6)?;
+                            let _ = write!(out.out, "\\u{unit:04x}");
+                        }
+                        None => {
+                            let v = code - 0x10000;
+                            out.check_grow(12)?;
+                            let _ = write!(out.out, "\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
+                        }
+                    }
+                } else {
+                    out.check_grow(6)?;
+                    let _ = write!(out.out, "\\u{code:04x}");
+                }
+            }
+            c => out.push_char(c)?,
+        }
+    }
+    out.push_char('"')
 }
 
 /// A JSON string as Python writes it: ensure_ascii escapes every non-ASCII character as \uXXXX (lowercase hex, a

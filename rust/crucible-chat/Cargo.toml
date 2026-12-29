@@ -11,7 +11,7 @@ publish.workspace = true
 base64 = "0.22"
 fancy-regex = "0.14"
 indexmap = "2"
-minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "std_collections", "preserve_order", "loop_controls"] }
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "fuel", "macros", "multi_template", "adjacent_loop_items", "std_collections", "preserve_order", "loop_controls"] }
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

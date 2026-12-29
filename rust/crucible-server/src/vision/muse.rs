@@ -1,5 +1,5 @@
 //! Muse-Glimmer uses the merged grid to select the resize, before the encoder sees RGB8.
-use super::{error, ApiError, ResizedCanvas, VisionFamily, MAX_ASPECT, MAX_IMAGES};
+use super::{error, ApiError, ResizedCanvas, VisionFamily, VisionLayout, MAX_ASPECT, MAX_IMAGES};
 use crucible_chat::muse_glimmer as tokens;
 
 const UNIT: i64 = 28;
@@ -7,6 +7,7 @@ const UNIT: i64 = 28;
 const PAD_COLOR: [u8; 3] = [128; 3];
 pub const MAX_PROMPT_PATCHES: i64 = 16_384;
 pub const MUSE_GLIMMER_VISION: VisionFamily = VisionFamily {
+    layout: VisionLayout::MuseGlimmer,
     start: tokens::IMAGE_START_TOKEN_ID as i64,
     pad: tokens::PATCH_TOKEN_ID as i64,
     end: tokens::IMAGE_END_TOKEN_ID as i64,

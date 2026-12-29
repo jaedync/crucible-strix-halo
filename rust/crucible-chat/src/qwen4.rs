@@ -55,6 +55,154 @@ fn value_err<T>(what: impl Into<String>) -> Result<T> {
     Err(Error::Value(what.into()))
 }
 
+/// Error returned by [py_repr_with_limit] and [py_str_with_limit] when output exceeds size or nesting bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PyReprLimitError {
+    OutputTooLarge,
+    TooDeep,
+}
+
+impl PyReprLimitError {
+    pub const fn is_output_too_large(self) -> bool {
+        matches!(self, Self::OutputTooLarge)
+    }
+
+    pub const fn is_too_deep(self) -> bool {
+        matches!(self, Self::TooDeep)
+    }
+}
+
+impl std::fmt::Display for PyReprLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutputTooLarge => f.write_str("repr output exceeds byte limit"),
+            Self::TooDeep => f.write_str("repr value exceeds maximum nesting depth"),
+        }
+    }
+}
+
+impl std::error::Error for PyReprLimitError {}
+
+struct BoundedReprWriter {
+    out: String,
+    max_bytes: usize,
+}
+
+impl BoundedReprWriter {
+    fn check_grow(&self, add: usize) -> std::result::Result<(), PyReprLimitError> {
+        match self.out.len().checked_add(add) {
+            Some(total) if total <= self.max_bytes => Ok(()),
+            _ => Err(PyReprLimitError::OutputTooLarge),
+        }
+    }
+
+    fn push_str(&mut self, s: &str) -> std::result::Result<(), PyReprLimitError> {
+        self.check_grow(s.len())?;
+        self.out.push_str(s);
+        Ok(())
+    }
+
+    fn push_char(&mut self, c: char) -> std::result::Result<(), PyReprLimitError> {
+        self.check_grow(c.len_utf8())?;
+        self.out.push(c);
+        Ok(())
+    }
+
+    fn write_py_string(&mut self, s: &str) -> std::result::Result<(), PyReprLimitError> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+        self.push_char(quote)?;
+        for c in s.chars() {
+            match c {
+                '\\' => self.push_str("\\\\")?,
+                '\n' => self.push_str("\\n")?,
+                '\r' => self.push_str("\\r")?,
+                '\t' => self.push_str("\\t")?,
+                c if c == quote => {
+                    self.check_grow(2)?;
+                    self.out.push('\\');
+                    self.out.push(c);
+                }
+                c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                    let b = c as u32 as u8;
+                    self.check_grow(4)?;
+                    self.out.push_str("\\x");
+                    self.out.push(HEX[(b >> 4) as usize] as char);
+                    self.out.push(HEX[(b & 0x0f) as usize] as char);
+                }
+                c => self.push_char(c)?,
+            }
+        }
+        self.push_char(quote)
+    }
+
+    fn write_value(&mut self, v: &Value, depth: usize, max_depth: usize) -> std::result::Result<(), PyReprLimitError> {
+        if depth > max_depth {
+            return Err(PyReprLimitError::TooDeep);
+        }
+        match v {
+            Value::Null => self.push_str("None"),
+            Value::Bool(true) => self.push_str("True"),
+            Value::Bool(false) => self.push_str("False"),
+            Value::Int(i) => self.push_str(&i.to_string()),
+            Value::Big(s) => self.push_str(s),
+            Value::Float(f) => self.push_str(&pyjson::float_repr(*f)),
+            Value::Str(s) => self.write_py_string(s),
+            Value::List(items) => {
+                self.push_char('[')?;
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        self.push_str(", ")?;
+                    }
+                    self.write_value(item, depth + 1, max_depth)?;
+                }
+                self.push_char(']')
+            }
+            Value::Dict(d) => {
+                self.push_char('{')?;
+                for (idx, (k, item)) in d.iter().enumerate() {
+                    if idx > 0 {
+                        self.push_str(", ")?;
+                    }
+                    self.write_py_string(k)?;
+                    self.push_str(": ")?;
+                    self.write_value(item, depth + 1, max_depth)?;
+                }
+                self.push_char('}')
+            }
+        }
+    }
+}
+
+/// Streaming single-buffer Python repr bounded by `max_bytes` (checked before every push) and `max_depth`.
+pub fn py_repr_with_limit(
+    v: &Value,
+    max_bytes: usize,
+    max_depth: usize,
+) -> std::result::Result<String, PyReprLimitError> {
+    let mut writer = BoundedReprWriter { out: String::new(), max_bytes };
+    writer.write_value(v, 0, max_depth)?;
+    Ok(writer.out)
+}
+
+/// Streaming single-buffer Python str bounded by `max_bytes` and `max_depth`.
+pub fn py_str_with_limit(
+    v: &Value,
+    max_bytes: usize,
+    max_depth: usize,
+) -> std::result::Result<String, PyReprLimitError> {
+    match v {
+        Value::Str(s) => {
+            if s.len() > max_bytes {
+                Err(PyReprLimitError::OutputTooLarge)
+            } else {
+                Ok(s.clone())
+            }
+        }
+        _ => py_repr_with_limit(v, max_bytes, max_depth),
+    }
+}
+
 /// Python str(value): the text of a scalar; containers as repr (only compared with each other, see
 /// _tool_call_id_index).
 pub fn py_str(v: &Value) -> String {
@@ -66,45 +214,7 @@ pub fn py_str(v: &Value) -> String {
 
 /// Python repr of a JSON-like value (str repr: single quotes unless the text holds one and no double quote).
 pub fn py_repr(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Int(i) => i.to_string(),
-        Value::Big(s) => s.clone(),
-        Value::Float(f) => pyjson::float_repr(*f),
-        Value::Str(s) => {
-            let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-            let mut out = String::new();
-            out.push(quote);
-            for c in s.chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if c == quote => {
-                        out.push('\\');
-                        out.push(c);
-                    }
-                    c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
-                        let _ = write!(out, "\\x{:02x}", c as u32);
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push(quote);
-            out
-        }
-        Value::List(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
-        Value::Dict(d) => format!(
-            "{{{}}}",
-            d.iter()
-                .map(|(k, v)| format!("{}: {}", py_repr(&Value::Str(k.clone())), py_repr(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
+    py_repr_with_limit(v, usize::MAX, usize::MAX).expect("unbounded py_repr cannot hit limit")
 }
 
 /// template_effort: Crucible's thinking switch and the client's effort word to Qwen4's word.
