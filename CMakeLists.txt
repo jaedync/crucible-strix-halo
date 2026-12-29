@@ -1554,13 +1554,30 @@ target_include_directories(tap_segment_writer_test PRIVATE "${CMAKE_SOURCE_DIR}"
 target_link_libraries(tap_segment_writer_test PRIVATE Threads::Threads)
 add_test(NAME tap_segment_writer_test COMMAND tap_segment_writer_test)
 
+set(QWEN4_TAP_DUMP_OBJ "${CMAKE_BINARY_DIR}/hip_objs/qwen4_tap_dump.hip.o")
+set(QWEN4_TAP_DUMP_DEP "${CMAKE_BINARY_DIR}/hip_objs/qwen4_tap_dump.hip.o.d")
+add_custom_command(
+  OUTPUT "${QWEN4_TAP_DUMP_OBJ}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/hip_objs"
+  COMMAND "${HIPCC}" -DQWEN4_MODEL_TARGET=1 ${HIP_EXTRA_FLAGS} -fPIC ${CRUCIBLE_PREFIX_MAP_FLAGS} -std=c++20
+          --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH} -I${ROCM_PATH}/include
+          -MMD -MP -MF "${QWEN4_TAP_DUMP_DEP}"
+          -c "${CMAKE_SOURCE_DIR}/bench/qwen4_tap_dump.hip" -o "${QWEN4_TAP_DUMP_OBJ}"
+  DEPFILE "${QWEN4_TAP_DUMP_DEP}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/bench/qwen4_tap_dump.hip" "${CMAKE_SOURCE_DIR}/bench/tap_dump_common.h"
+          "${CMAKE_SOURCE_DIR}/engine/runtime/tap_segment_writer.h"
+          "${CMAKE_SOURCE_DIR}/engine/engine.hip" "${CMAKE_SOURCE_DIR}/engine/runtime/prefill_engine.inc"
+  COMMENT "HIP (${GPU_ARCH}) bench/qwen4_tap_dump.hip"
+)
+add_custom_target(qwen4_tap_dump_obj DEPENDS "${QWEN4_TAP_DUMP_OBJ}")
+set_property(TARGET qwen4_tap_dump_obj PROPERTY EXCLUDE_FROM_ALL TRUE)
+
 set(QWEN4_TAP_DUMP_BIN "${CMAKE_BINARY_DIR}/bin/qwen4_tap_dump")
 add_custom_command(
   OUTPUT "${QWEN4_TAP_DUMP_BIN}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
-  COMMAND "${HIPCC}" -DQWEN4_MODEL_TARGET=1 ${HIP_EXTRA_FLAGS} ${CRUCIBLE_PREFIX_MAP_FLAGS} -std=c++20
-          --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH} -I${ROCM_PATH}/include
-          "${CMAKE_SOURCE_DIR}/bench/qwen4_tap_dump.hip"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${QWEN4_TAP_DUMP_OBJ}"
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
           "$<TARGET_FILE:crucible_constraint>"
@@ -1568,10 +1585,8 @@ add_custom_command(
           -Wl,--end-group
           ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${QWEN4_TAP_DUMP_BIN}"
-  DEPENDS "${CMAKE_SOURCE_DIR}/bench/qwen4_tap_dump.hip" "${CMAKE_SOURCE_DIR}/bench/tap_dump_common.h"
-          "${CMAKE_SOURCE_DIR}/engine/runtime/tap_segment_writer.h"
-          crucible_host crucible_constraint crucible_xgr_core
-  COMMENT "HIP (${GPU_ARCH}) bench/qwen4_tap_dump.hip"
+  DEPENDS qwen4_tap_dump_obj "${QWEN4_TAP_DUMP_OBJ}" crucible_host crucible_constraint crucible_xgr_core
+  COMMENT "LINK ${QWEN4_TAP_DUMP_BIN}"
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(qwen4_tap_dump DEPENDS "${QWEN4_TAP_DUMP_BIN}")

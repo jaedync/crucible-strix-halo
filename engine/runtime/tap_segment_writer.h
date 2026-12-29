@@ -3,6 +3,7 @@
 // Pure host C++20 (zero HIP dependency).
 #pragma once
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/random.h>
@@ -694,6 +695,17 @@ struct Tsv2IndexEntry {
   bool operator==(const Tsv2IndexEntry&) const = default;
 };
 
+struct Tsv2RecordMeta {
+  uint32_t layers = 0;
+  uint32_t batch = 1;
+  uint32_t streams = 0;
+  uint32_t length = 0;
+  uint32_t channels = 0;
+  uint32_t start = 0;
+  uint32_t window = 0;
+  bool operator==(const Tsv2RecordMeta&) const = default;
+};
+
 struct Tsv2Frame {
   Dct3Trace trace;
   std::vector<uint16_t> taps_bf16;  // row-major [L, 1, H, N, C] LE BF16 bits
@@ -720,6 +732,7 @@ inline Tsv2Layout ComputeTsv2Layout(uint32_t seq, uint32_t first_sup, uint32_t s
   const uint64_t dct_bytes = kDct3Magic.size() + kDct3HeaderBytes + uint64_t{5} * seq;
   const uint64_t raw = io_detail::CheckedAddU64(kTsv2HeaderBytes, taps_bytes, "record size");
   const uint64_t unaligned = io_detail::CheckedAddU64(raw, dct_bytes, "record size");
+  if (unaligned > kDefaultSegmentCapBytes) throw std::invalid_argument("TSV2 record exceeds 4 GiB");
   const uint64_t total = Align64(unaligned);
   if (total > kDefaultSegmentCapBytes) throw std::invalid_argument("TSV2 record exceeds 4 GiB");
   return {taps_bytes, dct_bytes, total};
@@ -832,11 +845,28 @@ inline std::string Sha256BytesHex(std::span<const uint8_t> data) {
   return sha.HexDigest();
 }
 
-inline bool HasAnyTsv2Segment(const std::filesystem::path& folder) {
-  for (const auto& entry : std::filesystem::directory_iterator(folder)) {
-    if (entry.path().extension() == ".tsv2") return true;
+inline bool HasAnyTsv2Segment(int dir_fd) {
+  io_detail::ScopedFd scan_fd(::openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (!scan_fd) io_detail::ThrowErrno("openat(.)");
+  DIR* dir = ::fdopendir(scan_fd.fd);
+  if (!dir) io_detail::ThrowErrno("fdopendir");
+  scan_fd.fd = -1;  // ownership transferred to DIR*
+  struct DirGuard {
+    DIR* d;
+    ~DirGuard() {
+      if (d) ::closedir(d);
+    }
+  } guard{dir};
+  for (;;) {
+    errno = 0;
+    const struct dirent* ent = ::readdir(dir);
+    if (!ent) {
+      if (errno != 0) io_detail::ThrowErrno("readdir");
+      return false;
+    }
+    const std::string_view name(ent->d_name);
+    if (name.size() > 5u && name.ends_with(".tsv2")) return true;
   }
-  return false;
 }
 
 inline bool ExistsAtNoFollow(int dir_fd, const std::string& name, struct stat* out_st = nullptr) {
@@ -862,7 +892,8 @@ inline std::vector<Tsv2IndexEntry> ReadTsi2Index(const std::filesystem::path& fo
   return UnpackTsi2Index(data);
 }
 
-inline Dct3Trace ReadTsv2TraceOnly(const std::filesystem::path& folder, const Tsv2IndexEntry& entry) {
+inline Dct3Trace ReadTsv2TraceOnly(const std::filesystem::path& folder, const Tsv2IndexEntry& entry,
+                                   Tsv2RecordMeta* out_meta = nullptr) {
   auto dir = io_detail::OpenDirNoFollow(folder, /*create=*/false);
   auto fd = io_detail::OpenRegularAt(dir.fd, io_detail::SegmentFileName(entry.file_num), /*writable=*/false);
   if (io_detail::FileSize(fd.fd) < io_detail::CheckedAddU64(entry.offset, entry.size, "entry end")) {
@@ -882,6 +913,7 @@ inline Dct3Trace ReadTsv2TraceOnly(const std::filesystem::path& folder, const Ts
   if (trace.TokenCount() != h.seq || !trace.HasTargets() || trace.FirstSupervised() != h.first_sup) {
     throw std::invalid_argument("TSV2 span differs from trace");
   }
+  if (out_meta) *out_meta = Tsv2RecordMeta{h.L, h.B, h.H, h.N, h.C, h.start, h.window};
   return trace;
 }
 
@@ -926,6 +958,7 @@ inline Tsv2Frame ReadTsv2Record(const std::filesystem::path& folder, const Tsv2I
 struct TapSegmentWriterOptions {
   uint64_t max_segment_bytes = kDefaultSegmentCapBytes;  // (0, 4 GiB]
   uint64_t max_store_bytes = 0;                          // 0 = unlimited
+  size_t max_index_bytes = kMaxIndexBytes;               // [12, 64 MiB]
   size_t sync_group_records = 1;                         // >= 1 (1 = sync every record)
   uint64_t sync_group_bytes = uint64_t{64} << 20;        // flush when pending bytes reach threshold
   bool advise_dontneed = true;
@@ -947,13 +980,16 @@ class TapSegmentWriter {
     if (options_.max_segment_bytes == 0 || options_.max_segment_bytes > kDefaultSegmentCapBytes) {
       throw std::invalid_argument("Invalid segment size limit");
     }
+    if (options_.max_index_bytes < kTsi2Magic.size() + 4u || options_.max_index_bytes > kMaxIndexBytes) {
+      throw std::invalid_argument("Invalid TSV2 index size limit");
+    }
     if (options_.sync_group_records == 0) {
       throw std::invalid_argument("sync_group_records must be >= 1");
     }
     dir_fd_ = io_detail::OpenDirNoFollow(folder_, /*create=*/true);
     io_detail::ScopedFlock lock(dir_fd_.fd);
     if (!tsv2_detail::ExistsAtNoFollow(dir_fd_.fd, "index.tsi2")) {
-      if (tsv2_detail::HasAnyTsv2Segment(folder_)) {
+      if (tsv2_detail::HasAnyTsv2Segment(dir_fd_.fd)) {
         throw std::runtime_error("Missing TSV2 commit index");
       }
       PublishIndexLocked({});
@@ -1014,7 +1050,8 @@ class TapSegmentWriter {
       throw StoreBudgetExceededError("TSV2 store exceeds max_store_bytes budget");
     }
     const size_t next_count = committed_.size() + pending_.size() + 1u;
-    if (kTsi2Magic.size() + next_count * kTsi2RowBytes + 4u > kMaxIndexBytes) {
+    if (kTsi2Magic.size() + next_count * kTsi2RowBytes + 4u > options_.max_index_bytes) {
+      if (!pending_.empty()) FlushLocked();
       throw std::runtime_error("Full TSV2 index");
     }
     const auto [seg_num, offset] = NextSlotLocked(rec.total_bytes);

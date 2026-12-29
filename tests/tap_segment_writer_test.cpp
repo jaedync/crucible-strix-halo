@@ -339,6 +339,20 @@ void TestGroupedFdatasyncAndBudgetCap() {
   CHECK(Throws<StoreBudgetExceededError>([&] { bwriter.Append(trace, taps, Tsv2Geometry{1, 1, 1, 2, 1}, 2); }));
   CHECK(bwriter.CommittedEntries().size() == 2);
   CHECK(fs::file_size(btmp.path / "00000000.tsv2") == 384);
+
+  // L2: Full TSV2 index must flush pending_ buffered records before throwing.
+  TempDir itmp;
+  TapSegmentWriterOptions iopts;
+  iopts.max_index_bytes = kTsi2Magic.size() + 2 * kTsi2RowBytes + 4u;  // room for 2 rows only
+  iopts.sync_group_records = 4;  // keep first 2 records buffered in pending_
+  TapSegmentWriter iwriter(itmp.path, iopts);
+  iwriter.Append(trace, taps, Tsv2Geometry{1, 1, 1, 2, 1}, 2);
+  iwriter.Append(trace, taps, Tsv2Geometry{1, 1, 1, 2, 1}, 2);
+  CHECK(iwriter.PendingCount() == 2 && iwriter.CommittedEntries().empty());
+  CHECK(Throws<std::runtime_error>([&] { iwriter.Append(trace, taps, Tsv2Geometry{1, 1, 1, 2, 1}, 2); },
+                                   "Full TSV2 index"));
+  CHECK(iwriter.PendingCount() == 0 && iwriter.CommittedEntries().size() == 2);
+  CHECK(ReadTsi2Index(itmp.path).size() == 2);
 }
 
 void TestCrashRecoveryAndFailClosedBoundaries() {
@@ -370,11 +384,24 @@ void TestCrashRecoveryAndFailClosedBoundaries() {
     WriteFileBytes(tmp.path / "00000000.tsv2", committed);
   }
 
-  // Missing index.tsi2 with existing *.tsv2 must be refused.
+  // H2: ComputeTsv2Layout must reject unaligned values in [UINT64_MAX - 62, UINT64_MAX] before Align64 wrap.
+  CHECK(Throws<std::invalid_argument>(
+      [] { (void)ComputeTsv2Layout(2, 1, 0, 2, 2147483642u, 1u, 2147483654u, 2u, 1u); }, "exceeds 4 GiB"));
+  CHECK(Throws<std::invalid_argument>(
+      [] { (void)ComputeTsv2Layout(2, 1, 0, 2, 1024u, 1u, 1024u, 2u, 1024u); }, "exceeds 4 GiB"));
+
+  // Missing index.tsi2 with existing *.tsv2 must be refused (via fdopendir walk on dir_fd_).
   {
     TempDir noidx;
     WriteFileBytes(noidx.path / "00000000.tsv2", committed);
     CHECK(Throws<std::runtime_error>([&] { TapSegmentWriter w(noidx.path); }, "Missing TSV2 commit index"));
+  }
+  // A dotfile literally named ".tsv2" is not a segment file and must not block empty store init.
+  {
+    TempDir dotonly;
+    WriteFileBytes(dotonly.path / ".tsv2", std::vector<uint8_t>{1, 2, 3});
+    TapSegmentWriter w(dotonly.path);
+    CHECK(w.CommittedEntries().empty());
   }
 
   // Public provenance, seed+target mask, canary refusal (contiguous, sliced, tiny-slice seam, spool seam, index).
@@ -532,7 +559,27 @@ void TestTapDumpCommonHelpers() {
     CHECK(dopts.prefill_rows == 512 && dopts.exact && dopts.no_skip);
   }
 
-  // Resume verification and LBHNC BF16 transpose + finiteness rejection.
+  // L1: ParsePositiveInt and ParseNonNegativeDouble must guard null/empty/overflow before strtol/strtod.
+  {
+    int iv = 42;
+    double dv = 42.0;
+    CHECK(!ParsePositiveInt(nullptr, &iv) && iv == 42);
+    CHECK(!ParsePositiveInt("", &iv) && iv == 42);
+    CHECK(!ParsePositiveInt("123", nullptr));
+    CHECK(!ParsePositiveInt("999999999999999999999999999999", &iv));
+    CHECK(!ParsePositiveInt("0", &iv) && !ParsePositiveInt("-5", &iv) && !ParsePositiveInt("12x", &iv));
+    CHECK(ParsePositiveInt("128", &iv) && iv == 128);
+
+    CHECK(!ParseNonNegativeDouble(nullptr, &dv) && dv == 42.0);
+    CHECK(!ParseNonNegativeDouble("", &dv) && dv == 42.0);
+    CHECK(!ParseNonNegativeDouble("1.5", nullptr));
+    CHECK(!ParseNonNegativeDouble("1e5000", &dv));
+    CHECK(!ParseNonNegativeDouble("-0.1", &dv) && !ParseNonNegativeDouble("nan", &dv) && !ParseNonNegativeDouble("inf", &dv));
+    CHECK(ParseNonNegativeDouble("0", &dv) && dv == 0.0);
+    CHECK(ParseNonNegativeDouble("3.5", &dv) && std::fabs(dv - 3.5) < 1e-12);
+  }
+
+  // Resume verification (trace + window/L/H/C) and LBHNC BF16 transpose + finiteness rejection.
   {
     TempDir tmp;
     const Dct3Trace t0 = MakePublicTrace({1, 2}, {3}, 16);
@@ -543,13 +590,23 @@ void TestTapDumpCommonHelpers() {
 
     TapSegmentWriter writer(tmp.path);
     writer.Append(t0, std::vector<uint16_t>(2 * 3 * 4, 0x3F80u), Tsv2Geometry{2, 1, 1, 3, 4}, 2);
+    const ExpectedTapShape match{2u, 1u, 4u, 2u};
     // Without --resume on non-empty store: fail closed.
-    CHECK(Throws<std::runtime_error>([&] { (void)PrepareResumeStartIndex(writer, traces, false); }, "--resume"));
-    // With --resume and matching prefix: skips record 0.
-    CHECK(PrepareResumeStartIndex(writer, traces, true) == 1);
+    CHECK(Throws<std::runtime_error>([&] { (void)PrepareResumeStartIndex(writer, traces, false, match); }, "--resume"));
+    // With --resume and matching prefix + (L, H, C, window): skips record 0.
+    CHECK(PrepareResumeStartIndex(writer, traces, true, match) == 1);
+    // M1: With --resume and changed window, L, H, or C: fail closed.
+    CHECK(Throws<std::runtime_error>(
+        [&] { (void)PrepareResumeStartIndex(writer, traces, true, ExpectedTapShape{2u, 1u, 4u, 4u}); }, "metadata mismatch"));
+    CHECK(Throws<std::runtime_error>(
+        [&] { (void)PrepareResumeStartIndex(writer, traces, true, ExpectedTapShape{3u, 1u, 4u, 2u}); }, "metadata mismatch"));
+    CHECK(Throws<std::runtime_error>(
+        [&] { (void)PrepareResumeStartIndex(writer, traces, true, ExpectedTapShape{2u, 2u, 4u, 2u}); }, "metadata mismatch"));
+    CHECK(Throws<std::runtime_error>(
+        [&] { (void)PrepareResumeStartIndex(writer, traces, true, ExpectedTapShape{2u, 1u, 8u, 2u}); }, "metadata mismatch"));
     // With --resume and altered spool: fail closed.
     const std::vector<Dct3Trace> wrong = {t1, t0};
-    CHECK(Throws<std::runtime_error>([&] { (void)PrepareResumeStartIndex(writer, wrong, true); }, "mismatch"));
+    CHECK(Throws<std::runtime_error>([&] { (void)PrepareResumeStartIndex(writer, wrong, true, match); }, "mismatch"));
 
     // PackInterleavedFloatChunkToLbhncBf16: [rows=2, L=3, C=2] -> [L=3, 1, 1, total_N=3, C=2] at dst_row0=1.
     std::vector<float> chunk = {

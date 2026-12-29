@@ -73,8 +73,11 @@ int main(int argc, char** argv) {
     if (opts.limit > 0 && traces.size() > opts.limit) traces.resize(opts.limit);
     crucible::tap_dump::ValidateTracesForModel(traces, static_cast<uint32_t>(kVocab), opts.ctx);
 
+    constexpr uint32_t kL = static_cast<uint32_t>(crucible::qwen4::kDFlashAuxCount);
+    constexpr uint32_t kC = static_cast<uint32_t>(crucible::qwen4::kDFlashHidden);
     crucible::spec_train::TapSegmentWriter writer(opts.out_dir, crucible::tap_dump::BuildWriterOptions(opts));
-    const size_t start_idx = crucible::tap_dump::PrepareResumeStartIndex(writer, traces, opts.resume);
+    const crucible::tap_dump::ExpectedTapShape expected{kL, 1u, kC, opts.window};
+    const size_t start_idx = crucible::tap_dump::PrepareResumeStartIndex(writer, traces, opts.resume, expected);
     if (start_idx == traces.size()) {
       std::fprintf(stderr, "qwen4_tap_dump: all %zu traces are already committed\n", traces.size());
       return 0;
@@ -83,8 +86,6 @@ int main(int argc, char** argv) {
     Engine eng(opts.ckpt_dir, opts.ctx, kPrefillAuto);
     TapSinkGuard sink_guard{eng};
     const int step = eng.PrefillRows() > 0 ? eng.PrefillRows() : kMaxRows;
-    constexpr uint32_t kL = static_cast<uint32_t>(crucible::qwen4::kDFlashAuxCount);
-    constexpr uint32_t kC = static_cast<uint32_t>(crucible::qwen4::kDFlashHidden);
     ScopedDeviceFloats d_taps(static_cast<size_t>(step) * crucible::qwen4::kDFlashAuxWidth);
     std::vector<float> host_chunk(static_cast<size_t>(step) * crucible::qwen4::kDFlashAuxWidth);
 

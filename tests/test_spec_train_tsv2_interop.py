@@ -159,3 +159,22 @@ def test_python_written_store_verifies_and_interleaves_with_cpp(driver, tmp_path
         check=False,
     )
     assert verify2.returncode == 0, verify2.stdout + verify2.stderr
+
+
+def test_cmake_qwen4_tap_dump_splits_hip_compile_and_link():
+    cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    start = cmake.index("# TorchSpec v2 PR 3:")
+    end = cmake.index("add_hip_tu(dsv41_tap_dump_obj")
+    block = cmake[start:end]
+    assert "-c" in block and "-MMD" in block and "DEPFILE" in block
+    assert "engine/engine.hip" in block
+    assert "engine/runtime/prefill_engine.inc" in block
+    assert "QWEN4_TAP_DUMP_OBJ" in block
+    # Compile step and link step must be separate add_custom_command calls so bare .a archives
+    # never share a hipcc invocation with a .hip source file.
+    commands = block.split("add_custom_command(")[1:]
+    assert len(commands) == 2
+    assert "bench/qwen4_tap_dump.hip" in commands[0]
+    assert "-Wl,--start-group" not in commands[0]
+    assert "bench/qwen4_tap_dump.hip" not in commands[1]
+    assert "QWEN4_TAP_DUMP_OBJ" in commands[1] and "-Wl,--start-group" in commands[1]

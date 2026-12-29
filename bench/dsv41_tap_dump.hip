@@ -99,7 +99,13 @@ int main(int argc, char** argv) {
     crucible::tap_dump::ValidateTracesForModel(traces, static_cast<uint32_t>(cfg_pre.geom.vocab_size), opts.ctx);
 
     crucible::spec_train::TapSegmentWriter writer(opts.out_dir, crucible::tap_dump::BuildWriterOptions(opts));
-    const size_t start_idx = crucible::tap_dump::PrepareResumeStartIndex(writer, traces, opts.resume);
+    const crucible::tap_dump::ExpectedTapShape expected{
+        static_cast<uint32_t>(cfg_pre.dspark_target_layer_ids.size()),
+        1u,
+        static_cast<uint32_t>(cfg_pre.geom.hidden_size),
+        opts.window,
+    };
+    const size_t start_idx = crucible::tap_dump::PrepareResumeStartIndex(writer, traces, opts.resume, expected);
     if (start_idx == traces.size()) {
       std::fprintf(stderr, "dsv41_tap_dump: all %zu traces are already committed\n", traces.size());
       return 0;

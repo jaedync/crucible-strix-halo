@@ -5,6 +5,7 @@
 #include "../engine/runtime/tap_segment_writer.h"
 #include "mtp_taint.h"
 
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -63,17 +64,21 @@ inline int StopSignalRequested() noexcept {
 }
 
 inline bool ParsePositiveInt(const char* s, int* out) {
+  if (!s || *s == '\0' || !out) return false;
+  errno = 0;
   char* end = nullptr;
   const long v = std::strtol(s, &end, 10);
-  if (!s || *s == '\0' || !end || *end != '\0' || v <= 0 || v > std::numeric_limits<int>::max()) return false;
+  if (errno == ERANGE || !end || *end != '\0' || v <= 0 || v > std::numeric_limits<int>::max()) return false;
   *out = static_cast<int>(v);
   return true;
 }
 
 inline bool ParseNonNegativeDouble(const char* s, double* out) {
+  if (!s || *s == '\0' || !out) return false;
+  errno = 0;
   char* end = nullptr;
   const double v = std::strtod(s, &end);
-  if (!s || *s == '\0' || !end || *end != '\0' || !std::isfinite(v) || v < 0.0) return false;
+  if (errno == ERANGE || !end || *end != '\0' || !std::isfinite(v) || v < 0.0) return false;
   *out = v;
   return true;
 }
@@ -202,9 +207,17 @@ inline void ValidateTracesForModel(std::span<const spec_train::Dct3Trace> traces
   }
 }
 
-// Recovers uncommitted tail bytes and validates committed prefix on --resume. Returns next trace index.
+struct ExpectedTapShape {
+  uint32_t layers = 0;
+  uint32_t streams = 1;
+  uint32_t channels = 0;
+  uint32_t window = 0;
+};
+
+// Recovers uncommitted tail bytes and validates committed prefix (trace, window, L, H, C) on --resume.
 inline size_t PrepareResumeStartIndex(spec_train::TapSegmentWriter& writer,
-                                      std::span<const spec_train::Dct3Trace> traces, bool resume) {
+                                      std::span<const spec_train::Dct3Trace> traces, bool resume,
+                                      const ExpectedTapShape& expected) {
   writer.Recover();
   const auto& committed = writer.CommittedEntries();
   if (committed.empty()) return 0;
@@ -217,10 +230,18 @@ inline size_t PrepareResumeStartIndex(spec_train::TapSegmentWriter& writer,
                              ") than input spool (" + std::to_string(traces.size()) + ")");
   }
   for (size_t i = 0; i < committed.size(); ++i) {
-    const spec_train::Dct3Trace existing = spec_train::ReadTsv2TraceOnly(writer.Folder(), committed[i]);
+    spec_train::Tsv2RecordMeta meta{};
+    const spec_train::Dct3Trace existing = spec_train::ReadTsv2TraceOnly(writer.Folder(), committed[i], &meta);
     if (!(existing == traces[i])) {
       throw std::runtime_error("resume mismatch at record " + std::to_string(i) +
                                ": input spool differs from committed store");
+    }
+    if (meta.window != expected.window || meta.layers != expected.layers || meta.batch != 1u ||
+        meta.streams != expected.streams || meta.channels != expected.channels) {
+      throw std::runtime_error("resume metadata mismatch at record " + std::to_string(i) +
+                               ": committed (window=" + std::to_string(meta.window) +
+                               ", L=" + std::to_string(meta.layers) + ", H=" + std::to_string(meta.streams) +
+                               ", C=" + std::to_string(meta.channels) + ") differs from current run");
     }
   }
   return committed.size();
