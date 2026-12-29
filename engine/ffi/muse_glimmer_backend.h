@@ -36,6 +36,7 @@
 #include "../model/muse_glimmer/state.h"
 #include "../runtime/dflash_tree.h"
 #include "../runtime/fatal.h"
+#include "../runtime/pixel_staging.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/sha256.h"
@@ -207,7 +208,7 @@ inline void CheckImages(const MuseOpen& open, int hidden) {
       if (ids[i] != v.image_id) RefuseOpen(kMuseSessionLabel, "image span must contain patch tokens");
     }
     if (image.path.empty() || image.path.front() != '/' || image.path.size() > 4096 ||
-        image.path.find('\0') != std::string::npos || !ParseTenantHex(image.digest)) {
+        image.path.find('\0') != std::string::npos || !SplitStagingPath(image.path) || !ParseTenantHex(image.digest)) {
       RefuseOpen(kMuseSessionLabel, "expected an absolute image path and a SHA-256 digest");
     }
   }
@@ -223,18 +224,15 @@ inline void HashImageInt(Sha256& hash, int value) {
 
 inline void StageImage(MuseImage& image, Sha256& key) {
   // Read once from the checked descriptor. A rename after open must not change the encoder input.
-  struct File {
-    int fd;
-    ~File() { if (fd >= 0) ::close(fd); }
-  } file{::open(image.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
   struct stat st{};
+  st::FdGuard file = OpenBelowStaging(image.path, &st);
   const size_t bytes = crucible::muse_glimmer::VisionGrid(image.height, image.width).Bytes();
-  if (file.fd < 0 || ::fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != off_t(bytes)) {
+  if (file.Get() < 0 || st.st_size < 0 || size_t(st.st_size) != bytes) {
     RefuseOpen(kMuseSessionLabel, "expected a regular RGB image file with height * width * 3 bytes");
   }
   image.rgb.resize(bytes);
   for (size_t i = 0; i < bytes;) {
-    const auto n = ::read(file.fd, image.rgb.data() + i, bytes - i);
+    const auto n = ::read(file.Get(), image.rgb.data() + i, bytes - i);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) RefuseOpen(kMuseSessionLabel, "cannot read complete RGB image");
     i += size_t(n);

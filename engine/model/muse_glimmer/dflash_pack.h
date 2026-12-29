@@ -195,6 +195,9 @@ inline void PreadExact(int fd, uint64_t offset, void* dst, size_t bytes, const s
 }
 
 inline DFlashSafetensorsHeader ReadHeaderFromFd(const ScopedFd& f, const std::string& origin) {
+  if (f.size < 8) {
+    throw std::runtime_error("muse_glimmer dflash: bad header length");
+  }
   uint8_t len8[8];
   PreadExact(f.fd, 0, len8, sizeof(len8), st::BaseName(origin));
   uint64_t n = 0;

@@ -1829,7 +1829,7 @@ static void TestH3_TwoStreamTwoPagePoolLifoPause() {
 
 // H4: StageDsv41MissedImages stages [actual_matched, planned_restored) and fails cleanly on invalid files.
 static void TestH4_StageMissedImagesRange() {
-  const fs::path img_dir = fs::current_path() / ("dsv41-h4-img-" + std::to_string(::getpid()));
+  const fs::path img_dir = fs::temp_directory_path() / ("dsv41-h4-img-" + std::to_string(::getpid()));
   fs::remove_all(img_dir);
   fs::create_directories(img_dir);
   const DeepseekV41VisionGeometry vg = kDeepseekV41TinyVision;

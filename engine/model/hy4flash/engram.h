@@ -159,6 +159,7 @@ inline void PreadExact(int fd, uint64_t offset, void* dst, size_t bytes, const c
 }
 
 inline std::string ReadHeaderJson(const ScopedFd& f, uint64_t max_header) {
+  Require(f.size >= 8, "Engram header");
   uint8_t len8[8];
   PreadExact(f.fd, 0, len8, sizeof(len8), "Engram header");
   uint64_t size = 0;

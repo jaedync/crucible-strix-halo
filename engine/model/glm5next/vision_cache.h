@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../../exl3/safetensors.h"
+#include "../../runtime/pixel_staging.h"
 #include "../../runtime/sha256.h"
 #include "arena_plan.h"
 #include "config.h"
@@ -131,16 +132,15 @@ inline std::string Glm5NextImageDigest(int height, int width, const uint8_t* rgb
 }
 
 // Error messages omit paths so host paths never leak into client errors or logs.
-// O_NONBLOCK prevents a FIFO (named pipe) from blocking open() before S_ISREG rejects it.
+// OpenBelowStaging confines reads to staging roots without following intermediate symlinks or blocking on FIFOs.
 inline int OpenGlm5NextImageFile(const Glm5NextImageInput& img) {
-  const int fd = ::open(img.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  if (fd < 0) throw std::runtime_error("glm5next serve: an image file could not be opened");
   struct stat info {};
-  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 || size_t(info.st_size) != img.Bytes()) {
-    ::close(fd);
+  st::FdGuard file = crucible::OpenBelowStaging(img.path, &info);
+  if (file.Get() < 0) throw std::runtime_error("glm5next serve: an image file could not be opened");
+  if (info.st_size < 0 || size_t(info.st_size) != img.Bytes()) {
     throw std::runtime_error("glm5next serve: an image file is not a regular file of height * width * 3 bytes");
   }
-  return fd;
+  return file.Release();
 }
 
 inline void CheckGlm5NextImageFile(const Glm5NextImageInput& img) { ::close(OpenGlm5NextImageFile(img)); }
@@ -321,6 +321,9 @@ inline void ValidateGlm5NextImages(const std::vector<Glm5NextImageInput>& images
     if (img.path.empty() || img.path.front() != '/' || img.path.size() > kGlm5NextMaxImagePath ||
         img.path.find('\0') != std::string::npos) {
       throw std::runtime_error("glm5next serve: image path must be absolute and at most 4096 bytes");
+    }
+    if (!crucible::SplitStagingPath(img.path)) {
+      throw std::runtime_error("glm5next serve: an image file could not be opened");
     }
     if (!IsValidGlm5NextHex64(img.digest)) {
       throw std::runtime_error("glm5next serve: image digest must be 64 hex characters");

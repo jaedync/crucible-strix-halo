@@ -138,7 +138,7 @@ void WriteTinyVisionConfigJson(const fs::path& dir) {
 struct ScopedDir {
   fs::path path;
   explicit ScopedDir(const std::string& tag) {
-    path = fs::current_path() / ".tmp" / ("glm5_vis_cache_" + tag + "_" + std::to_string(::getpid()));
+    path = fs::temp_directory_path() / ("glm5_vis_cache_" + tag + "_" + std::to_string(::getpid()));
     std::error_code ec;
     fs::remove_all(path, ec);
     fs::create_directories(path);

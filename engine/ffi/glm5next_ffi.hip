@@ -31,7 +31,6 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -149,6 +148,50 @@ const void* Glm5NextKernelTableAnchor() noexcept;
 }  // namespace crucible::glm5next
 
 namespace crucible::ffi {
+
+std::string BuildGlm5NextSpillIdentity(const std::string& checkpoint_dir,
+                                       const crucible::glm5next::Glm5NextConfig& cfg, bool mtp_enabled,
+                                       bool vision_enabled, const std::optional<crucible::FamilyDeviceAblation>& abl) {
+  crucible::Sha256 sha;
+  auto feed = [&](std::string_view sv) {
+    sha.Update(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+    const uint8_t sep = 0x1Fu;
+    sha.Update(&sep, 1);
+  };
+  feed("glm5next-spill-v2");
+  namespace fs = std::filesystem;
+  const fs::path ckpt(checkpoint_dir);
+  feed(crucible::glm5next::detail::ReadConfigJsonBounded((ckpt / "config.json").string()));
+  std::error_code ec;
+  const auto idx_path = ckpt / "model.safetensors.index.json";
+  const auto idx_sz = fs::file_size(idx_path, ec);
+  if (!ec) {
+    feed(std::to_string(idx_sz));
+    const auto mtime = fs::last_write_time(idx_path, ec).time_since_epoch().count();
+    if (!ec) feed(std::to_string(mtime));
+  }
+  feed(crucible::NumericsExact() ? "exact=1" : "exact=0");
+  feed(mtp_enabled ? "mtp=1" : "mtp=0");
+  feed(vision_enabled ? "vision=1" : "vision=0");
+  feed("topk=" + std::to_string(cfg.geom.num_experts_per_tok));
+  feed(cfg.geom.moe_alpha_norm ? "alpha=1" : "alpha=0");
+  if (abl.has_value()) {
+    feed(abl->request_mode ? "abl=request" : "abl=global");
+    feed(abl->sha256);
+  } else {
+    feed("abl=none");
+  }
+  const auto digest = sha.Digest();
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(64);
+  for (uint8_t b : digest) {
+    hex.push_back(kHex[b >> 4]);
+    hex.push_back(kHex[b & 0x0Fu]);
+  }
+  return hex;
+}
+
 namespace {
 
 struct Glm5NextGpuLogitView {
@@ -198,55 +241,6 @@ struct Glm5NextGpuLogitView {
     }
   }
 };
-
-std::string BuildGlm5NextSpillIdentity(const std::string& checkpoint_dir,
-                                       const crucible::glm5next::Glm5NextConfig& cfg, bool mtp_enabled,
-                                       bool vision_enabled, const std::optional<crucible::FamilyDeviceAblation>& abl) {
-  crucible::Sha256 sha;
-  auto feed = [&](std::string_view sv) {
-    sha.Update(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
-    const uint8_t sep = 0x1Fu;
-    sha.Update(&sep, 1);
-  };
-  feed("glm5next-spill-v2");
-  namespace fs = std::filesystem;
-  const fs::path ckpt(checkpoint_dir);
-  std::ifstream cfg_in(ckpt / "config.json", std::ios::binary);
-  if (cfg_in) {
-    std::string cfg_bytes((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
-    feed(cfg_bytes);
-  } else {
-    feed(ckpt.filename().string());
-  }
-  std::error_code ec;
-  const auto idx_path = ckpt / "model.safetensors.index.json";
-  const auto idx_sz = fs::file_size(idx_path, ec);
-  if (!ec) {
-    feed(std::to_string(idx_sz));
-    const auto mtime = fs::last_write_time(idx_path, ec).time_since_epoch().count();
-    if (!ec) feed(std::to_string(mtime));
-  }
-  feed(crucible::NumericsExact() ? "exact=1" : "exact=0");
-  feed(mtp_enabled ? "mtp=1" : "mtp=0");
-  feed(vision_enabled ? "vision=1" : "vision=0");
-  feed("topk=" + std::to_string(cfg.geom.num_experts_per_tok));
-  feed(cfg.geom.moe_alpha_norm ? "alpha=1" : "alpha=0");
-  if (abl.has_value()) {
-    feed(abl->request_mode ? "abl=request" : "abl=global");
-    feed(abl->sha256);
-  } else {
-    feed("abl=none");
-  }
-  const auto digest = sha.Digest();
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string hex;
-  hex.reserve(64);
-  for (uint8_t b : digest) {
-    hex.push_back(kHex[b >> 4]);
-    hex.push_back(kHex[b & 0x0Fu]);
-  }
-  return hex;
-}
 
 StateTenant EffectiveGlm5NextTenant(const OpenRequest& req, bool mtp_enabled) {
   StateTenant t = crucible::PhaseTenant(req.tenant, req.phases);

@@ -17,6 +17,7 @@
 #include "../model/hy4flash/hy4flash_tu_api.h"
 #include "../model/hy4flash/schema.h"
 #include "../runtime/dflash_accept.h"
+#include "../runtime/pixel_staging.h"
 #include "../runtime/sha256.h"
 #include "crucible_plugin_v1.h"
 #include "hy4flash_paged_kv.h"
@@ -209,7 +210,8 @@ inline std::vector<ImageSpanDesc> ImageSpans(const OpenRequest& req, bool vision
   if (!req.images.empty() && (!vision || req.images.size() > 256)) RefuseOpen(kCaps.request.label, "invalid image count");
   for (const auto& im : req.images) {
     const auto digest = ParseTenantHex(im.digest);
-    if (!digest || im.path.empty() || im.path.front() != '/' || im.path.size() > 4096 || im.path.find('\0') != std::string::npos)
+    if (!digest || im.path.empty() || im.path.front() != '/' || im.path.size() > 4096 ||
+        im.path.find('\0') != std::string::npos || !SplitStagingPath(im.path))
       RefuseOpen(kCaps.request.label, "invalid image digest or path");
     if (im.height < 32 || im.width < 32 || im.height % 32 || im.width % 32 ||
         int64_t(im.height) * im.width > 2048 * 2048) RefuseOpen(kCaps.request.label, "invalid image dimensions");
@@ -266,24 +268,24 @@ class Hy4Session : public SessionBackend {
 // Rust can unlink the private file after open. Keep the descriptor, not a
 // pathname or several gigabytes of decoded pixels, until the first use.
 class ImageFile {
-  int fd_;
+  st::FdGuard fd_;
  public:
-  explicit ImageFile(const std::string& path) : fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) {
-    if (fd_ < 0) RefuseOpen(kCaps.request.label, "cannot open image");
+  explicit ImageFile(const std::string& path) : fd_(OpenBelowStaging(path)) {
+    if (fd_.Get() < 0) RefuseOpen(kCaps.request.label, "cannot open image");
   }
   ImageFile(const ImageFile&) = delete;
   ImageFile& operator=(const ImageFile&) = delete;
-  ImageFile(ImageFile&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-  ~ImageFile() { Release(); }
-  void Release() noexcept { if (fd_ >= 0) ::close(std::exchange(fd_, -1)); }
+  ImageFile(ImageFile&& other) noexcept = default;
+  ~ImageFile() = default;
+  void Release() noexcept { fd_ = st::FdGuard(); }
   std::vector<uint8_t> Read(const ImageSpanDesc& im) const {
     struct stat status{};
     const size_t bytes = size_t(im.height) * im.width * 3;
-    if (::fstat(fd_, &status) || !S_ISREG(status.st_mode) || size_t(status.st_size) != bytes)
+    if (::fstat(fd_.Get(), &status) || !S_ISREG(status.st_mode) || status.st_size < 0 || size_t(status.st_size) != bytes)
       RefuseOpen(kCaps.request.label, "image file must hold exactly height * width RGB triples");
     std::vector<uint8_t> pixels(bytes);
     for (size_t at = 0; at < bytes;) {
-      const auto got = ::pread(fd_, pixels.data() + at, bytes - at, off_t(at));
+      const auto got = ::pread(fd_.Get(), pixels.data() + at, bytes - at, off_t(at));
       if (got < 0 && errno == EINTR) continue;
       if (got <= 0) RefuseOpen(kCaps.request.label, "cannot read image");
       at += size_t(got);

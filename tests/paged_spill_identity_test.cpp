@@ -429,6 +429,16 @@ int main() {
     bool threw_dir = false;
     try { (void)CurrentStateEpoch(tmp.path); } catch (const std::runtime_error&) { threw_dir = true; }
     assert(threw_dir);
+
+    // FIFO (named pipe) must fail fast without blocking in StreamFileSha256 (O_NONBLOCK + S_ISREG).
+    const fs::path fifo = tmp.path / "engine_pipe.so";
+    assert(::mkfifo(fifo.c_str(), 0600) == 0);
+    ::alarm(5);
+    assert(crucible::StreamFileSha256(fifo).empty());
+    bool threw_fifo = false;
+    try { (void)CurrentStateEpoch(fifo); } catch (const std::runtime_error&) { threw_fifo = true; }
+    assert(threw_fifo);
+    ::alarm(0);
   }
 
   std::puts("paged_spill_identity_test: ok");
