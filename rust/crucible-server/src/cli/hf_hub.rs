@@ -30,7 +30,7 @@ pub const MISSING_CACHE_DIR_ERR: &str =
 /// Safety headroom kept free on the target filesystem before starting a download (16 GiB).
 pub const DEFAULT_PULL_SPACE_RESERVE_BYTES: u64 = 16u64 << 30;
 const MAX_API_BYTES: u64 = 16 << 20;
-const MAX_WEIGHT_INDEX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_WEIGHT_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES: u64 = 64u64 << 30;
 const MAX_ENGRAM_FILE_BYTES: u64 = 256u64 << 30;
 const MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -647,7 +647,7 @@ fn check_weights(dir: &Path) -> Result<(), String> {
     if index.symlink_metadata().is_ok() {
         let raw = super::mtp_fetch::read_bounded_file(&index, MAX_WEIGHT_INDEX_BYTES).map_err(|e| {
             match e.raw_os_error() {
-                Some(libc::EFBIG) => "weight index exceeds 8 MiB limit",
+                Some(libc::EFBIG) => "weight index exceeds 64 MiB limit",
                 Some(libc::EISDIR | libc::EINVAL) => "invalid weight index size or type",
                 _ => "unreadable weight index",
             }
@@ -2345,19 +2345,26 @@ mod tests {
         let snap_opts = HfOptions { cache_dir: cache_snap, offline: true, ..HfOptions::default() };
         assert!(resolve_or_pull(&commit_spec, &snap_opts, &mut |_| {}).is_err());
 
-        // 5. L-9: oversized model.safetensors.index.json (> 8 MiB) must be rejected.
+        // 5. L-9 + H-2: 9 MiB model.safetensors.index.json succeeds; > 64 MiB fails closed.
         let big_dir = base.join("big-idx");
         fs::create_dir_all(&big_dir).unwrap();
         fs::write(big_dir.join("config.json"), &cfg).unwrap();
         fs::write(big_dir.join("tokenizer.json"), b"{}").unwrap();
         fs::write(big_dir.join("model.safetensors"), &weight).unwrap();
         let prefix = r#"{"weight_map":{"w":"model.safetensors"}}"#;
-        let pad_len = (8 * 1024 * 1024 + 1) - prefix.len();
-        let mut big_json = Vec::with_capacity(8 * 1024 * 1024 + 1);
-        big_json.extend_from_slice(prefix.as_bytes());
-        big_json.extend(std::iter::repeat_n(b' ', pad_len));
-        fs::write(big_dir.join("model.safetensors.index.json"), &big_json).unwrap();
-        assert!(check_snapshot(&big_dir).is_err(), "oversized index.json (> 8 MiB) must fail");
+        let nine_len = 9 * 1024 * 1024;
+        let mut nine_json = Vec::with_capacity(nine_len);
+        nine_json.extend_from_slice(prefix.as_bytes());
+        nine_json.resize(nine_len, b' ');
+        fs::write(big_dir.join("model.safetensors.index.json"), &nine_json).unwrap();
+        assert!(check_snapshot(&big_dir).is_ok(), "9 MiB index.json (<= 64 MiB) must succeed");
+        let big_idx = big_dir.join("model.safetensors.index.json");
+        let mut big_f = File::create(&big_idx).unwrap();
+        big_f.write_all(prefix.as_bytes()).unwrap();
+        big_f.set_len((64 * 1024 * 1024) + 1).unwrap();
+        drop(big_f);
+        let big_err = check_snapshot(&big_dir).expect_err("oversized index.json (> 64 MiB) must fail");
+        assert!(big_err.contains("64 MiB"), "big_err={big_err}");
 
         // 6. default_hub_cache_from fails closed on unset, empty, or relative HF_HUB_CACHE / HF_HOME / HOME.
         assert_eq!(default_hub_cache_from(None, None, None), None);

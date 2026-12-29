@@ -15,33 +15,92 @@ use crate::{Error, Result};
 use minijinja::value::{Kwargs, Rest, Value as JValue, ValueKind};
 use minijinja::{Environment, ErrorKind};
 use regex::Regex;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::LazyLock;
 
 const RAISE_MARKER: &str = "\u{0}crucible-raise\u{0}";
+const MAX_TOKENIZER_CONFIG_BYTES: u64 = 16 << 20;
+const MAX_TEMPLATE_FILE_BYTES: u64 = 4 << 20;
+const MAX_CONFIG_FILE_BYTES: u64 = 4 << 20;
+
+#[cfg(all(unix, target_os = "macos"))]
+const OPEN_NONBLOCK_CLOEXEC: i32 = 0x0004 | 0x0100_0000;
+#[cfg(all(unix, not(target_os = "macos")))]
+const OPEN_NONBLOCK_CLOEXEC: i32 = 0x0800 | 0x0008_0000;
+
+#[cfg(unix)]
+fn os_err(code: i32, _fallback: &str) -> io::Error {
+    io::Error::from_raw_os_error(code)
+}
+
+#[cfg(not(unix))]
+fn os_err(_code: i32, fallback: &str) -> io::Error {
+    io::Error::other(fallback)
+}
+
+/// Read at most `max_bytes` of UTF-8 text from a regular file without blocking on FIFOs or device nodes.
+/// Omits `O_NOFOLLOW` so Hugging Face snapshot symlinks to `../../blobs/<oid>` remain readable.
+fn read_regular_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(OPEN_NONBLOCK_CLOEXEC);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(os_err(21, "is a directory"));
+    }
+    if !meta.file_type().is_file() {
+        return Err(os_err(22, "not a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(os_err(27, "file exceeds size limit"));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(os_err(27, "file exceeds size limit"));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
 
 /// The template source and config of a checkpoint (template._read_template_sources).
 pub fn read_template_sources(root: &Path) -> Result<(Value, String)> {
-    let read_json = |path: &Path| -> Result<Value> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        pyjson::loads(&text).map_err(|e| Error::Value(format!("{}: {e}", path.display())))
+    let read_opt = |path: &Path, limit: u64| -> Result<Option<String>> {
+        match read_regular_utf8(path, limit) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io(path, e)),
+        }
+    };
+    let parse_json = |path: &Path, text: &str| -> Result<Value> {
+        pyjson::loads(text).map_err(|e| Error::Value(format!("{}: {e}", path.display())))
     };
     for folder in [root.to_path_buf(), root.join("tokenizer-compat")] {
         let cfg_path = folder.join("tokenizer_config.json");
         let jinja_path = folder.join("chat_template.jinja");
-        if cfg_path.exists() || jinja_path.exists() {
-            let config = if cfg_path.exists() { read_json(&cfg_path)? } else { Value::Dict(Dict::new()) };
-            let template = if jinja_path.exists() {
-                Some(std::fs::read_to_string(&jinja_path).map_err(|e| Error::io(&jinja_path, e))?)
-            } else {
-                config.get("chat_template").and_then(Value::as_str).map(str::to_string)
-            };
+        let cfg_text = read_opt(&cfg_path, MAX_TOKENIZER_CONFIG_BYTES)?;
+        let config = match cfg_text.as_deref() {
+            Some(text) => Some(parse_json(&cfg_path, text)?),
+            None => None,
+        };
+        let jinja_text = read_opt(&jinja_path, MAX_TEMPLATE_FILE_BYTES)?;
+        if config.is_some() || jinja_text.is_some() {
+            let config = config.unwrap_or_else(|| Value::Dict(Dict::new()));
+            let template = jinja_text.or_else(|| config.get("chat_template").and_then(Value::as_str).map(str::to_string));
             if let Some(template) = template.filter(|t| !t.is_empty()) {
                 return Ok((config, template));
             }
         }
     }
-    let config = read_json(&root.join("tokenizer_config.json"))?;
+    let root_cfg = root.join("tokenizer_config.json");
+    let text = read_regular_utf8(&root_cfg, MAX_TOKENIZER_CONFIG_BYTES).map_err(|e| Error::io(&root_cfg, e))?;
+    let config = parse_json(&root_cfg, &text)?;
     match config.get("chat_template").and_then(Value::as_str) {
         Some(t) if !t.is_empty() => {
             let t = t.to_string();
@@ -56,12 +115,12 @@ pub fn model_family(root: &Path) -> &'static str {
     if crate::nemochonk::is_nano(root) {
         return "nemochonk";
     }
-    let k4mc = std::fs::read_to_string(root.join("crucible_pack.json"))
+    let k4mc = read_regular_utf8(&root.join("crucible_pack.json"), MAX_CONFIG_FILE_BYTES)
         .ok()
         .and_then(|t| pyjson::loads(&t).ok())
         .is_some_and(|pack| pack.get("format").and_then(Value::as_str) == Some("hy4-exl3-mc"));
     let cfg_path = root.join(if k4mc { "config.k8.json" } else { "config.json" });
-    let Some(config) = std::fs::read_to_string(cfg_path).ok().and_then(|t| pyjson::loads(&t).ok()) else {
+    let Some(config) = read_regular_utf8(&cfg_path, MAX_CONFIG_FILE_BYTES).ok().and_then(|t| pyjson::loads(&t).ok()) else {
         return "other";
     };
     let model_type = config.get("model_type").and_then(Value::as_str);
@@ -759,5 +818,144 @@ mod tests {
         let fam = model_family(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(fam, "hy4");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn template_and_config_readers_reject_fifo_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        #[cfg(target_os = "macos")]
+        const NONBLOCK: i32 = 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const NONBLOCK: i32 = 0x0800;
+
+        let base = std::env::temp_dir().join(format!("crucible-chat-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let assert_no_block = |label: &str, fifo: std::path::PathBuf, run: Box<dyn FnOnce() -> bool + Send>| {
+            let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+            assert!(status.success(), "mkfifo failed for {label}");
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(run());
+            });
+            let rejected = match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(v) => {
+                    let _ = handle.join();
+                    v
+                }
+                Err(_) => {
+                    drop(std::fs::OpenOptions::new().write(true).custom_flags(NONBLOCK).open(&fifo));
+                    let _ = handle.join();
+                    panic!("{label} blocked on FIFO");
+                }
+            };
+            assert!(rejected, "{label} must reject FIFO");
+        };
+
+        let d1 = base.join("tok-cfg");
+        std::fs::create_dir_all(&d1).unwrap();
+        let d1c = d1.clone();
+        assert_no_block(
+            "read_template_sources(tokenizer_config.json)",
+            d1.join("tokenizer_config.json"),
+            Box::new(move || read_template_sources(&d1c).is_err()),
+        );
+
+        let d2 = base.join("jinja");
+        std::fs::create_dir_all(&d2).unwrap();
+        let d2c = d2.clone();
+        assert_no_block(
+            "read_template_sources(chat_template.jinja)",
+            d2.join("chat_template.jinja"),
+            Box::new(move || read_template_sources(&d2c).is_err()),
+        );
+
+        let d3 = base.join("pack");
+        std::fs::create_dir_all(&d3).unwrap();
+        let d3c = d3.clone();
+        assert_no_block(
+            "model_family(crucible_pack.json)",
+            d3.join("crucible_pack.json"),
+            Box::new(move || model_family(&d3c) == "other"),
+        );
+
+        let d4 = base.join("cfg");
+        std::fs::create_dir_all(&d4).unwrap();
+        let d4c = d4.clone();
+        assert_no_block(
+            "model_family(config.json)",
+            d4.join("config.json"),
+            Box::new(move || model_family(&d4c) == "other"),
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn template_and_config_readers_reject_oversized_files_and_follow_symlinks() {
+        let base = std::env::temp_dir().join(format!("crucible-chat-oversize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Oversized tokenizer_config.json (> 16 MiB) fails closed.
+        let d1 = base.join("big-tok-cfg");
+        std::fs::create_dir_all(&d1).unwrap();
+        let mut big_tok = Vec::with_capacity((16 << 20) + 1);
+        big_tok.extend_from_slice(br#"{"chat_template":"ok"}"#);
+        big_tok.resize((16 << 20) + 1, b' ');
+        std::fs::write(d1.join("tokenizer_config.json"), &big_tok).unwrap();
+        assert!(read_template_sources(&d1).is_err(), "tokenizer_config.json > 16 MiB must fail");
+
+        // 2. Oversized chat_template.jinja (> 4 MiB) fails closed.
+        let d2 = base.join("big-jinja");
+        std::fs::create_dir_all(&d2).unwrap();
+        let mut big_tpl = Vec::with_capacity((4 << 20) + 1);
+        big_tpl.extend_from_slice(b"ok");
+        big_tpl.resize((4 << 20) + 1, b' ');
+        std::fs::write(d2.join("chat_template.jinja"), &big_tpl).unwrap();
+        assert!(read_template_sources(&d2).is_err(), "chat_template.jinja > 4 MiB must fail");
+
+        // 3. Oversized crucible_pack.json (> 4 MiB) is ignored (does not trigger k4mc).
+        let d3 = base.join("big-pack");
+        std::fs::create_dir_all(&d3).unwrap();
+        let mut big_pack = Vec::with_capacity((4 << 20) + 1);
+        big_pack.extend_from_slice(br#"{"format":"hy4-exl3-mc"}"#);
+        big_pack.resize((4 << 20) + 1, b' ');
+        std::fs::write(d3.join("crucible_pack.json"), &big_pack).unwrap();
+        std::fs::write(d3.join("config.k8.json"), r#"{"model_type":"hy_v4_flash"}"#).unwrap();
+        assert_eq!(model_family(&d3), "other", "crucible_pack.json > 4 MiB must fail closed");
+
+        // 4. Oversized config.json (> 4 MiB) returns "other".
+        let d4 = base.join("big-cfg");
+        std::fs::create_dir_all(&d4).unwrap();
+        let mut big_cfg = Vec::with_capacity((4 << 20) + 1);
+        big_cfg.extend_from_slice(br#"{"model_type":"hy_v4_flash"}"#);
+        big_cfg.resize((4 << 20) + 1, b' ');
+        std::fs::write(d4.join("config.json"), &big_cfg).unwrap();
+        assert_eq!(model_family(&d4), "other", "config.json > 4 MiB must fail closed");
+
+        // 5. Symlinks to regular files (HF snapshot layout) remain readable.
+        #[cfg(unix)]
+        {
+            let blobs = base.join("blobs");
+            let snap = base.join("snap");
+            std::fs::create_dir_all(&blobs).unwrap();
+            std::fs::create_dir_all(&snap).unwrap();
+            std::fs::write(blobs.join("cfg"), r#"{"model_type":"qwen4"}"#).unwrap();
+            std::fs::write(blobs.join("tok"), r#"{"chat_template":"hello"}"#).unwrap();
+            std::os::unix::fs::symlink(blobs.join("cfg"), snap.join("config.json")).unwrap();
+            std::os::unix::fs::symlink(blobs.join("tok"), snap.join("tokenizer_config.json")).unwrap();
+            assert_eq!(model_family(&snap), "qwen4");
+            let (_, tpl) = read_template_sources(&snap).expect("HF snapshot symlink must load");
+            assert_eq!(tpl, "hello");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

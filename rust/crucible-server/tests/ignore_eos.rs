@@ -588,6 +588,99 @@ fn ignore_eos_keeps_an_inkling_reply_open_after_a_decoded_end_marker() {
     assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"));
 }
 
+/// Decoded `<|eot|>` and `<|end_of_text|>` tokens do not stop a Muse-Glimmer reply or drop subsequent tokens
+/// when `ignore_eos: true`, while literal stop markers from non-stop tokens stay part of the answer.
+#[test]
+fn ignore_eos_keeps_a_muse_glimmer_reply_open_after_decoded_eot_and_eos() {
+    use crucible_chat::muse_glimmer::{EOS_TOKEN, EOS_TOKEN_ID, EOT_TOKEN, EOT_TOKEN_ID};
+    let eos = i64::from(EOS_TOKEN_ID);
+    let eot = i64::from(EOT_TOKEN_ID);
+    let pieces = [
+        (" to=user<|message|>", 1000),
+        ("Hello", 1001),
+        (EOT_TOKEN, eot),
+        (" mid ", 1002),
+        (EOS_TOKEN, eos),
+        (" tail ", 1003),
+        (EOT_TOKEN, 1004),
+        (" ", 1005),
+        (EOS_TOKEN, 1006),
+        ("!", 1007),
+    ];
+    let expected = format!("Hello mid  tail {EOT_TOKEN} {EOS_TOKEN}!");
+    let max_tokens = pieces.len();
+    for stream in [false, true] {
+        let engine = Arc::new(
+            ScriptEngine::new("muse_glimmer", eos, &pieces)
+                .with_stop_ids(vec![eos, eot])
+                .with_decoded_stops(),
+        );
+        let opt = ServiceOptions { model: "crucible".into(), default_thinking: false, ..ServiceOptions::default() };
+        let service = Service::new(engine.clone(), engine, opt, None, None, Arc::new(Lines::default()));
+        let stream_opts = if stream { r#","stream_options":{"include_usage":true}"# } else { "" };
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"Say hello"}}],"max_tokens":{max_tokens},"ignore_eos":true,"stream":{stream}{stream_opts}}}"#
+        );
+        let (status, raw, events) = post(&service, "/v1/chat/completions", &body);
+        assert_eq!(status, 200, "stream={stream}: {raw}");
+        if !stream {
+            let reply = j(&raw);
+            let choice = &reply.get("choices").and_then(Value::as_list).expect("choices")[0];
+            let content = choice.get("message").and_then(|m| m.get("content")).and_then(Value::as_str);
+            assert_eq!(content, Some(expected.as_str()), "non-stream: {raw}");
+            assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"), "{raw}");
+            assert_py_eq(
+                reply.get("usage").and_then(|u| u.get("completion_tokens")).unwrap(),
+                &Value::Int(max_tokens as i64),
+            );
+        } else {
+            let mut content = String::new();
+            let mut finish = None;
+            let mut completion = None;
+            for ev in &events {
+                if let Some(c) = ev.get("choices").and_then(Value::as_list).and_then(|l| l.first()) {
+                    if let Some(s) = c.get("delta").and_then(|d| d.get("content")).and_then(Value::as_str) {
+                        content.push_str(s);
+                    }
+                    if let Some(r) = c.get("finish_reason").and_then(Value::as_str) {
+                        finish = Some(r.to_string());
+                    }
+                }
+                if let Some(u) = ev.get("usage").and_then(|u| u.get("completion_tokens")) {
+                    completion = Some(u.clone());
+                }
+            }
+            assert_eq!(content, expected, "stream: {raw}");
+            assert_eq!(finish.as_deref(), Some("length"), "stream: {raw}");
+            assert_py_eq(completion.as_ref().unwrap(), &Value::Int(max_tokens as i64));
+        }
+
+        // Control check: ignore_eos: false still stops on the first <|eot|> token.
+        let off_body = format!(
+            r#"{{"messages":[{{"role":"user","content":"Say hello"}}],"max_tokens":{max_tokens},"ignore_eos":false,"stream":{stream}{stream_opts}}}"#
+        );
+        let (status_off, raw_off, events_off) = post(&service, "/v1/chat/completions", &off_body);
+        assert_eq!(status_off, 200, "off stream={stream}: {raw_off}");
+        if !stream {
+            let reply = j(&raw_off);
+            let choice = &reply.get("choices").and_then(Value::as_list).expect("choices")[0];
+            assert_eq!(choice.get("message").and_then(|m| m.get("content")).and_then(Value::as_str), Some("Hello"));
+            assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("stop"));
+        } else {
+            let content_off: String = events_off
+                .iter()
+                .filter_map(|ev| ev.get("choices")?.as_list()?.first()?.get("delta")?.get("content")?.as_str())
+                .collect();
+            let finish_off = events_off
+                .iter()
+                .filter_map(|ev| ev.get("choices")?.as_list()?.first()?.get("finish_reason")?.as_str())
+                .next_back();
+            assert_eq!(content_off, "Hello", "off stream: {raw_off}");
+            assert_eq!(finish_off, Some("stop"), "off stream: {raw_off}");
+        }
+    }
+}
+
 #[test]
 fn ignore_eos_with_default_thinking_and_auto_room_reaches_exact_max_tokens_without_forced_close() {
     let extract = |stream: bool, raw: &str, events: &[Value]| -> (Option<String>, Value) {

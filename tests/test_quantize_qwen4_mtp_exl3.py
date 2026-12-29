@@ -779,6 +779,50 @@ class HttpRangeFetchHardeningTests(unittest.TestCase):
                 )
             self.assertFalse(out.exists())
 
+    def test_safetensors_index_and_header_byte_caps(self) -> None:
+        self.assertEqual(qmtp.MAX_INDEX_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(qmtp.MAX_HEADER_BYTES, 100 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard = root / "model-00001-of-00001.safetensors"
+            _write_safetensors(shard, {"mtp.w": ("BF16", [2], b"\x00\x00\x00\x00")})
+
+            # 1. > 16 MiB (17 MiB) index succeeds; > 64 MiB fails closed.
+            prefix = json.dumps({"weight_map": {"mtp.w": shard.name}}).encode("utf-8")
+            (root / "model.safetensors.index.json").write_bytes(
+                prefix + b" " * ((17 * 1024 * 1024) - len(prefix))
+            )
+            reader = qmtp.SafetensorsReader.from_checkpoint_dir(root)
+            self.assertTrue(reader.has("mtp.w"))
+
+            with open(root / "model.safetensors.index.json", "wb") as f:
+                f.write(prefix)
+                f.truncate((64 * 1024 * 1024) + 1)
+            with self.assertRaises(qmtp.QuantizeError):
+                qmtp.SafetensorsReader.from_checkpoint_dir(root)
+
+            # 2. 65 MiB safetensors header succeeds; > 100 MiB fails closed.
+            hdr_len = 65 * 1024 * 1024
+            hdr_prefix = b'{"mtp.w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}'
+            hdr_bytes = hdr_prefix + b" " * (hdr_len - len(hdr_prefix) - 1) + b"}"
+            ok_st = root / "hdr_65mib.safetensors"
+            with open(ok_st, "wb") as f:
+                f.write(struct.pack("<Q", hdr_len))
+                f.write(hdr_bytes)
+                f.write(b"\x00\x00\x00\x00")
+            parsed_len, parsed_hdr = qmtp.SafetensorsReader._parse_file_header(ok_st)
+            self.assertEqual(parsed_len, hdr_len)
+            self.assertIn("mtp.w", parsed_hdr)
+
+            over_st = root / "hdr_over_100mib.safetensors"
+            over_len = (100 * 1024 * 1024) + 1
+            with open(over_st, "wb") as f:
+                f.write(struct.pack("<Q", over_len))
+                f.truncate(8 + over_len)
+            with self.assertRaises(qmtp.QuantizeError):
+                qmtp.SafetensorsReader._parse_file_header(over_st)
+
 
 if __name__ == "__main__":
     unittest.main()

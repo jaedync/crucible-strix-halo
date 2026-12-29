@@ -38,8 +38,8 @@ pub const PRE_1207_NORM_SHA256: &str = "e7c52316fffec91d620987adaf10916646ff87b3
 /// Pinned SHA-256 of the raw 4,096-byte BF16 `mtp.pre_fc_norm_embedding.weight` tensor from `1207` `Qwen/Qwen4-35B-A3B-FP8`.
 pub const MTP_1207_NORM_SHA256: &str = "3ec9e57faf8f7a2a61e0f0e3a02f10ef7586d09f1b7e68a1c4a36e92825a36c5";
 
-pub(crate) const MAX_INDEX_BYTES: u64 = 8 << 20;
-const MAX_HEADER_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_INDEX_BYTES: u64 = 64 << 20;
+const MAX_HEADER_BYTES: u64 = 100 << 20;
 pub(crate) const MAX_TOKENIZER_JSON_BYTES: u64 = 64 << 20;
 
 /// Open an existing regular file without blocking on FIFOs or device nodes.
@@ -1377,19 +1377,37 @@ mod tests {
         assert!(fs::symlink_metadata(&pred_link).is_ok(), "failed create must not unlink pre-existing symlink");
         assert_eq!(fs::read(&victim).unwrap(), b"UNTOUCHED_VICTIM");
 
-        // 2. L-9: oversized model.safetensors.index.json (> 8 MiB) must be rejected by all local index readers.
+        // 2. L-9 + H-2: 9 MiB index succeeds (<= 64 MiB cap); > 64 MiB fails closed with EFBIG.
+        let nine_dir = dir.join("nine-mib-idx");
+        fs::create_dir_all(&nine_dir).unwrap();
+        let prefix = r#"{"weight_map":{"mtp.fc_hidden.weight":"s.safetensors","mtp.fc_hidden.trellis":"s.safetensors"}}"#;
+        let nine_len = 9 * 1024 * 1024;
+        let mut nine = Vec::with_capacity(nine_len);
+        nine.extend_from_slice(prefix.as_bytes());
+        nine.resize(nine_len, b' ');
+        fs::write(nine_dir.join("model.safetensors.index.json"), &nine).unwrap();
+        let shard_bytes = make_mock_shard(&raw);
+        fs::write(nine_dir.join("s.safetensors"), &shard_bytes).unwrap();
+        assert_eq!(extract_from_local(&nine_dir).unwrap().len(), EXPECTED_BYTES);
+
         let big_dir = dir.join("big-idx");
         fs::create_dir_all(&big_dir).unwrap();
-        let prefix = r#"{"weight_map":{"mtp.fc_hidden.weight":"s.safetensors","mtp.fc_hidden.trellis":"s.safetensors"}}"#;
-        let pad_len = (8 * 1024 * 1024 + 1) - prefix.len();
-        let mut big = Vec::with_capacity(8 * 1024 * 1024 + 1);
-        big.extend_from_slice(prefix.as_bytes());
-        big.extend(std::iter::repeat_n(b' ', pad_len));
-        fs::write(big_dir.join("model.safetensors.index.json"), &big).unwrap();
+        let big_idx_path = big_dir.join("model.safetensors.index.json");
+        let mut big_f = File::create(&big_idx_path).unwrap();
+        big_f.write_all(prefix.as_bytes()).unwrap();
+        big_f.set_len((64 << 20) + 1).unwrap();
+        drop(big_f);
         let err = extract_from_local(&big_dir).unwrap_err();
         assert!(err.contains("limit"), "expected index size limit error, got: {err}");
+        let efbig = read_bounded_file(&big_idx_path, MAX_INDEX_BYTES).unwrap_err();
+        assert_eq!(efbig.raw_os_error(), Some(libc::EFBIG));
         assert!(!has_quantized_mtp_fc_hidden(&big_dir));
         assert_eq!(probe_mtp_revision(&big_dir), MtpRevisionProbe::Missing);
+
+        // 3. H-2: safetensors header cap accepts 65..=100 MiB and rejects > 100 MiB.
+        assert_eq!(parse_header_len(&(65u64 << 20).to_le_bytes()).unwrap(), 65u64 << 20);
+        assert_eq!(parse_header_len(&(100u64 << 20).to_le_bytes()).unwrap(), 100u64 << 20);
+        assert!(parse_header_len(&((100u64 << 20) + 1).to_le_bytes()).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1430,7 +1448,7 @@ mod tests {
         assert!(got.is_none(), "FIFO must return None");
         fs::remove_file(&fifo).unwrap();
 
-        // 2. Tiny file claiming hdr_len = 16 MiB must fail via pre-alloc file-size guard, not short-read after alloc.
+        // 2. Tiny file claiming hdr_len = 100 MiB must fail via pre-alloc file-size guard, not short-read after alloc.
         let tiny_dir = dir.join("tiny");
         fs::create_dir_all(&tiny_dir).unwrap();
         fs::write(

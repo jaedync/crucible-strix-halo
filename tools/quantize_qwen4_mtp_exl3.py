@@ -58,8 +58,8 @@ HAD_SCALE = np.float32(0.088388347648)
 MUL1_MARKER = 0x83DCD12D
 MUL1_MARKER_I32 = np.int32(MUL1_MARKER - (1 << 32))  # -2082680531
 CODEBOOK_SCALE = np.float32(1.24371088)
-MAX_INDEX_BYTES = 16 << 20
-MAX_HEADER_BYTES = 32 << 20
+MAX_INDEX_BYTES = 64 * 1024 * 1024
+MAX_HEADER_BYTES = 100 * 1024 * 1024
 MAX_RANGE_BYTES = 2 << 30
 MAX_BEAM_WIDTH = 32767
 
@@ -354,6 +354,8 @@ class SafetensorsReader:
         if not index_path.is_file():
             raise QuantizeError(f"Directory {ckpt_dir} has neither mtp4.safetensors nor model.safetensors.index.json.")
         try:
+            if index_path.stat().st_size > MAX_INDEX_BYTES:
+                raise QuantizeError(f"{index_path} exceeds {MAX_INDEX_BYTES} byte limit.")
             doc = json.loads(index_path.read_text(encoding="utf-8"))
             wm = doc["weight_map"]
         except (OSError, ValueError, KeyError, TypeError) as exc:
