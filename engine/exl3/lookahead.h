@@ -136,7 +136,7 @@ class LookaheadRunner {
   LookaheadRunner(const LookaheadRunner&) = delete;
   LookaheadRunner& operator=(const LookaheadRunner&) = delete;
   ~LookaheadRunner() { Release(); }
-  void Release() noexcept {
+  void StopAndUnpublish() noexcept {
     if (running_) {  // Stop() with the destructor form: a destructor must not throw (HIP_OK_CLEANUP)
       LookaheadStopKernel<<<1,1>>>(state_);
       if (stream_) HIP_OK_CLEANUP(hipStreamSynchronize(stream_));
@@ -151,6 +151,9 @@ class LookaheadRunner {
       HIP_OK_CLEANUP(hipStreamSynchronize(0));
       published_ = false;
     }
+  }
+  void Release() noexcept {
+    StopAndUnpublish();
     if (hipStream_t s = std::exchange(stream_, nullptr)) HIP_OK_CLEANUP(hipStreamDestroy(s));
     if (hipEvent_t ev = std::exchange(ready_, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
     if (LookaheadState* st = std::exchange(state_, nullptr)) HIP_OK_CLEANUP(hipFree(st));
@@ -171,11 +174,11 @@ class LookaheadRunner {
       HIP_OK(hipMemcpy(state_, &state, sizeof(state), hipMemcpyHostToDevice));
       HIP_OK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
       HIP_OK(hipEventCreateWithFlags(&ready_, hipEventDisableTiming));
+      published_ = true;
       LookaheadInitKernel<<<1,1>>>(state_);
 #ifdef MODULAR_BUILD
       for (int i = 0; i < num_hooks_; ++i) hooks_[i](state_);
 #endif
-      published_ = true;
     } catch (...) {
       Release();
       throw;

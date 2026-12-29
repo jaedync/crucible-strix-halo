@@ -439,6 +439,7 @@ class Engine {
   void DraftHead(const std::vector<int>& blocks, bool last_only, bool dense = false, bool adapt = false) {
     // A resident harness reconfigures the head between requests. Dense mode
     // owns its uploaded selection; block mode's mapping belongs to block_head_.
+    ClearDraftGroups();
     if (__half* p = std::exchange(draft_dense_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     if (int* p = std::exchange(draft_dense_blocks_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
 #ifdef QWEN4_MODEL_TARGET
@@ -1281,6 +1282,52 @@ class Engine {
   }
   bool HasVision() const { return vision_ != nullptr; }
 
+  // Frees the embeddings of encoded images that end at or before prompt row `cursor`: no later chunk reads them.
+  void ReleaseImageRows(SequenceState& state, size_t cursor) {
+    bool synced = false;
+    for (size_t i = 0; i < state.vision_next; ++i) {
+      auto& bound = state.vision_images[i];
+      if (!bound.embeds || size_t(bound.image.End()) > cursor) continue;
+      if (!synced) { HIP_OK(hipDeviceSynchronize()); synced = true; }
+      uint16_t* ptr = std::exchange(bound.embeds, nullptr);
+      state.image_spans[i].embeds = nullptr;
+      HIP_OK_CLEANUP(hipFree(ptr));
+    }
+  }
+  void ClearImages(SequenceState& state) {
+    const bool held = state.vision_x || std::any_of(state.vision_images.begin(), state.vision_images.end(),
+                                                    [](const auto& bound) { return bound.embeds != nullptr; });
+    if (held) HIP_OK(hipDeviceSynchronize());
+    for (size_t i = 0; i < state.vision_images.size(); ++i) {
+      if (uint16_t* p = std::exchange(state.vision_images[i].embeds, nullptr)) {
+        if (i < state.image_spans.size()) state.image_spans[i].embeds = nullptr;
+        HIP_OK_CLEANUP(hipFree(p));
+      }
+    }
+    if (float* p = std::exchange(state.vision_x, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    state.vision_images.clear();
+    std::vector<uint8_t>().swap(state.vision_rgb);
+    state.image_spans.clear();
+    state.vision_next = 0;
+    state.vision_slice = 0;
+    state.mrope_on = false;
+  }
+  // Test hook: encoder output of one image, bf16 rows copied to the host.
+  std::vector<uint16_t> EncodeImage(const ImageInput& image, const std::vector<uint8_t>& rgb) {
+    if (!vision_) throw std::runtime_error("vision is not enabled");
+    struct OutGuard {
+      uint16_t* ptr = nullptr;
+      ~OutGuard() {
+        if (uint16_t* p = std::exchange(ptr, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      }
+    } out;
+    HIP_OK(hipMalloc(&out.ptr, size_t(image.Tokens()) * kHidden * sizeof(uint16_t)));
+    vision_->Encode(image, rgb.data(), out.ptr);
+    std::vector<uint16_t> host(size_t(image.Tokens()) * kHidden);
+    HIP_OK(hipMemcpy(host.data(), out.ptr, host.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    return host;
+  }
+
   // Binds a request's images to state before its prompt runs. Images that end inside the first
   // `cached` prompt tokens come from a restored snapshot: they need no encoder pass and no pixels.
   // Deferred binding leaves the encoder work to EncodeVisionSlice (batch serve runs it between other
@@ -1830,11 +1877,7 @@ class Engine {
       return;
     }
 #endif
-    FreeDraftGroup(draft_group_);
-    for (auto& group : draft_groups_) {
-      if (group) FreeDraftGroup(*group);
-      group.reset();
-    }
+    ClearDraftGroups();
     draft_head_ = block_head_->Front();
     draft_blocks_ = block_head_->Mapping();
     Build(draft_group_, {Job(draft_head_, x_, kHidden, logits_, draft_head_.O,
@@ -1915,36 +1958,14 @@ class Engine {
       std::fprintf(stderr, "scratch overflow\n");
       std::exit(1);
     }
-    g.jobs = jobs;
-    g.has_k6 = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return j.K == 6; });
-    g.wide = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return WideDecodeK(j.K); });
     const bool loaded_front = !front_s.empty() && front_s[0] > 0;
     for (size_t i = 0; loaded_front && i < jobs.size(); ++i)
       if (front_s[i] != jobs[i].S) {
         std::fprintf(stderr, "front tile order split %d differs from decode split %d\n", front_s[i], jobs[i].S);
         std::exit(1);
       }
-    auto upload_vec = [&](const auto& vec) { return tracked ? Upload(vec) : crucible::Upload(vec); };
-    if (!tracked) FreeDraftGroup(g);
-    try {
-      g.d_jobs = upload_vec(jobs);
-      if (loaded_front) g.d_front = g.d_jobs;
-      if (experts && phase_routing_) BuildExpertTable(*experts, g, items, item_blocks, pass_rows, stride);
-      else g.d_items = shared_job < 0 ? upload_vec(items) : upload_vec(MoeSharedFirstItems(items, shared_job));
-      g.d_in = need_xf ? upload_vec(in) : nullptr;
-      g.d_out = need_xf ? upload_vec(out) : nullptr;
-    } catch (...) {
-      if (!tracked) FreeDraftGroup(g);
-      throw;
-    }
-    if (!experts || !phase_routing_) g.nitems = (int)items.size();
-    g.nin = (int)in.size();
-    g.nout = (int)out.size();
-    g.R = R;
-    g.lds = (size_t)R * maxspan * 32;
-    g.aligned = std::all_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return (j.I / 16 / j.S) % kPrefetch == 0; });
-    g.aligned_chunk = std::all_of(jobs.begin(), jobs.end(),
-                                  [](const LinJob& j) { return (j.I / 16 / j.S) % lin_ring::kChunk == 0; });
+    CommitBuiltGroup(g, jobs, items, in, out, R, maxspan, loaded_front, need_xf, item_blocks, shared_job, experts,
+                     pass_rows, stride, tracked);
   }
 
   static_assert(kHcWRows == kHcWRowsMax);
@@ -4911,6 +4932,9 @@ class Engine {
     float* mid = nullptr;
     std::string sha256;
 
+    LmHeadLoraGpuStorage() = default;
+    LmHeadLoraGpuStorage(const LmHeadLoraGpuStorage&) = delete;
+    LmHeadLoraGpuStorage& operator=(const LmHeadLoraGpuStorage&) = delete;
     ~LmHeadLoraGpuStorage() { Free(); }
     void Free() noexcept {
       if (float* p = std::exchange(a, nullptr)) HIP_OK_CLEANUP(hipFree(p));

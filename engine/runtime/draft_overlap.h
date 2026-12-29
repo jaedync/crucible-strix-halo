@@ -55,7 +55,10 @@ class AsyncHead {
   ~AsyncHead() { Release(); }
 
   void Release() noexcept {
-    if (hipStream_t s = std::exchange(stream_, nullptr)) HIP_OK_CLEANUP(hipStreamDestroy(s));
+    if (hipStream_t s = std::exchange(stream_, nullptr)) {
+      HIP_OK_CLEANUP(hipStreamSynchronize(s));
+      HIP_OK_CLEANUP(hipStreamDestroy(s));
+    }
     if (hipEvent_t ev = std::exchange(ready_, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
     for (auto& [r, group] : groups_) {
       if (LinJob* p = std::exchange(group.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));

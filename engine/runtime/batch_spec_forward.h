@@ -1,4 +1,5 @@
 // Included inside Engine. Packed verification (G6d): one pass over independent spans.
+#ifndef CRUCIBLE_BATCH_SPEC_CLEANUP_ONLY
  private:
   bool VerificationSpansActive() const { return !verify_spans_.empty(); }
   struct ActiveVerifySpan { int stream,row,pos,rows,replay,commit; };
@@ -540,51 +541,6 @@
       }
     }
   }
-  // Frees the embeddings of encoded images that end at or before prompt row `cursor`: no later chunk reads them.
-  void ReleaseImageRows(SequenceState& state, size_t cursor) {
-    bool synced = false;
-    for (size_t i = 0; i < state.vision_next; ++i) {
-      auto& bound = state.vision_images[i];
-      if (!bound.embeds || size_t(bound.image.End()) > cursor) continue;
-      if (!synced) { HIP_OK(hipDeviceSynchronize()); synced = true; }
-      uint16_t* ptr = std::exchange(bound.embeds, nullptr);
-      state.image_spans[i].embeds = nullptr;
-      HIP_OK_CLEANUP(hipFree(ptr));
-    }
-  }
-  void ClearImages(SequenceState& state) {
-    const bool held = state.vision_x || std::any_of(state.vision_images.begin(), state.vision_images.end(),
-                                                    [](const auto& bound) { return bound.embeds != nullptr; });
-    if (held) HIP_OK(hipDeviceSynchronize());
-    for (size_t i = 0; i < state.vision_images.size(); ++i) {
-      if (uint16_t* p = std::exchange(state.vision_images[i].embeds, nullptr)) {
-        if (i < state.image_spans.size()) state.image_spans[i].embeds = nullptr;
-        HIP_OK_CLEANUP(hipFree(p));
-      }
-    }
-    if (float* p = std::exchange(state.vision_x, nullptr)) HIP_OK_CLEANUP(hipFree(p));
-    state.vision_images.clear();
-    std::vector<uint8_t>().swap(state.vision_rgb);
-    state.image_spans.clear();
-    state.vision_next = 0;
-    state.vision_slice = 0;
-    state.mrope_on = false;
-  }
-  // Test hook: encoder output of one image, bf16 rows copied to the host.
-  std::vector<uint16_t> EncodeImage(const ImageInput& image, const std::vector<uint8_t>& rgb) {
-    if (!vision_) throw std::runtime_error("vision is not enabled");
-    struct OutGuard {
-      uint16_t* ptr = nullptr;
-      ~OutGuard() {
-        if (uint16_t* p = std::exchange(ptr, nullptr)) HIP_OK_CLEANUP(hipFree(p));
-      }
-    } out;
-    HIP_OK(hipMalloc(&out.ptr, size_t(image.Tokens()) * kHidden * sizeof(uint16_t)));
-    vision_->Encode(image, rgb.data(), out.ptr);
-    std::vector<uint16_t> host(size_t(image.Tokens()) * kHidden);
-    HIP_OK(hipMemcpy(host.data(), out.ptr, host.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
-    return host;
-  }
  private:
   void TrackOwned(void* pointer, size_t bytes) {
     if (!pointer) return;
@@ -598,6 +554,7 @@
     owned_allocs_.push_back(pointer);
     buffers_.push_back({pointer, bytes});
   }
+#endif
   static void FreeDraftGroup(Group& g) noexcept {
     if (LinJob* p = std::exchange(g.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     g.d_front = nullptr;
@@ -609,6 +566,43 @@
     g.nout = 0;
     g.jobs.clear();
   }
+  void ClearDraftGroups() noexcept {
+    FreeDraftGroup(draft_group_);
+    for (auto& group : draft_groups_) {
+      if (group) FreeDraftGroup(*group);
+      group.reset();
+    }
+  }
+  void CommitBuiltGroup(Group& g, const std::vector<LinJob>& jobs, const std::vector<GemvItem>& items,
+                        const std::vector<XfItem>& in, const std::vector<XfItem>& out, int R, int maxspan,
+                        bool loaded_front, bool need_xf, int item_blocks, int shared_job, ExpertTable* experts,
+                        int pass_rows, int stride, bool tracked) {
+    auto upload_vec = [&](const auto& vec) { return tracked ? Upload(vec) : crucible::Upload(vec); };
+    if (!tracked) FreeDraftGroup(g);
+    g.jobs = jobs;
+    g.has_k6 = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return j.K == 6; });
+    g.wide = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return WideDecodeK(j.K); });
+    try {
+      g.d_jobs = upload_vec(jobs);
+      if (loaded_front) g.d_front = g.d_jobs;
+      if (experts && phase_routing_) BuildExpertTable(*experts, g, items, item_blocks, pass_rows, stride);
+      else g.d_items = shared_job < 0 ? upload_vec(items) : upload_vec(MoeSharedFirstItems(items, shared_job));
+      g.d_in = need_xf ? upload_vec(in) : nullptr;
+      g.d_out = need_xf ? upload_vec(out) : nullptr;
+    } catch (...) {
+      if (!tracked) FreeDraftGroup(g);
+      throw;
+    }
+    if (!experts || !phase_routing_) g.nitems = (int)items.size();
+    g.nin = (int)in.size();
+    g.nout = (int)out.size();
+    g.R = R;
+    g.lds = (size_t)R * maxspan * 32;
+    g.aligned = std::all_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return (j.I / 16 / j.S) % kPrefetch == 0; });
+    g.aligned_chunk = std::all_of(jobs.begin(), jobs.end(),
+                                  [](const LinJob& j) { return (j.I / 16 / j.S) % lin_ring::kChunk == 0; });
+  }
+#ifndef CRUCIBLE_BATCH_SPEC_CLEANUP_ONLY
   // R rows of stride ldh as one tight device block: H itself, or a copy in the debug staging buffer.
   const float* TightRows(const float* H, int ldh, int R, bool h_fp16 = false) {
     if (ldh == kWide && !h_fp16) return H;
@@ -725,6 +719,7 @@
     else if (warmup && std::string(warmup) == "0") std::fprintf(stderr, "warmup disabled by CRUCIBLE_WARMUP=0\n");
     ReportMemory("ready");
   }
+#endif
   void ReleaseDraftAndSideResources() noexcept {
     prefill_plans_.clear();
     prefill_plan_bytes_ = 0;
@@ -735,11 +730,7 @@
       FreeBalancedItems(pair[1]);
     }
     pgdn_items_.clear();
-    FreeDraftGroup(draft_group_);
-    for (auto& group : draft_groups_) {
-      if (group) FreeDraftGroup(*group);
-      group.reset();
-    }
+    ClearDraftGroups();
     if (__half* p = std::exchange(draft_dense_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     if (int* p = std::exchange(draft_dense_blocks_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
 #ifdef QWEN4_MODEL_TARGET
@@ -769,9 +760,33 @@
           std::rethrow_exception(error);
         } catch (const std::exception& e) {
           std::fprintf(stderr, "PLE host gather failed during shutdown: %s\n", e.what());
+        } catch (...) {
+          std::fprintf(stderr, "PLE host gather failed during shutdown: unknown exception\n");
         }
       }
     }
+    lookahead_.StopAndUnpublish();
+    const bool has_draft_groups =
+        std::any_of(draft_groups_.begin(), draft_groups_.end(), [](const auto& g) { return g != nullptr; });
+    const bool has_lm_head_lora =
+        lm_head_lora_.a != nullptr || lm_head_lora_.b_bf16_t != nullptr ||
+        lm_head_lora_.b_f32_t != nullptr || lm_head_lora_.mid != nullptr;
+    const bool has_gpu_resources =
+        !m_.buffers.empty() || !owned_allocs_.empty() || !plans_.empty() || !prefill_plans_.empty() ||
+        !mtp_prefill_plans_.empty() || !pgdn_items_.empty() || !sequences_.empty() || !loop_banks_.empty() ||
+        !expert_items_.empty() || paged_cut_.ptr != nullptr || draft_dense_ != nullptr ||
+        draft_dense_blocks_ != nullptr || draft_group_.d_jobs != nullptr || has_draft_groups ||
+        gdn_side_ != nullptr || qsa_raw_side_ != nullptr || dump_pack_ != nullptr || hcw_.part != nullptr ||
+        gdn_split_.y != nullptr || lead_ready_ != nullptr || choice_lead_ != nullptr || !marks_.empty() ||
+        has_lm_head_lora || overlap_ != nullptr || draft_q_ != nullptr || block_head_ != nullptr ||
+        vision_ != nullptr || paged_kv_ctrl_ != nullptr || paged_kv_slab_ != nullptr || head_screen_ != nullptr ||
+        lookahead_.State() != nullptr
+#ifdef QWEN4_MODEL_TARGET
+        || bf16_draft_blocks_dev_ != nullptr || bf16_draft_q_ != nullptr || dflash2_ != nullptr
+#endif
+        ;
+    if (has_gpu_resources) HIP_OK_CLEANUP(hipDeviceSynchronize());
+    lookahead_.Release();
 #ifdef QWEN4_MODEL_TARGET
     draft_graph_.Clear();
     dflash2_.reset();
@@ -784,18 +799,6 @@
     paged_kv_ctrl_.reset();
     paged_kv_slab_.reset();
     head_screen_.reset();
-    lookahead_.Release();
-    const bool has_gpu_resources =
-        !m_.buffers.empty() || !owned_allocs_.empty() || !plans_.empty() || !prefill_plans_.empty() ||
-        !mtp_prefill_plans_.empty() || !pgdn_items_.empty() || !sequences_.empty() || !loop_banks_.empty() ||
-        draft_dense_ != nullptr || draft_dense_blocks_ != nullptr || draft_group_.d_jobs != nullptr ||
-        gdn_side_ != nullptr || qsa_raw_side_ != nullptr || dump_pack_ != nullptr ||
-        hcw_.part != nullptr || gdn_split_.y != nullptr
-#ifdef QWEN4_MODEL_TARGET
-        || bf16_draft_blocks_dev_ != nullptr
-#endif
-        ;
-    if (has_gpu_resources) HIP_OK_CLEANUP(hipDeviceSynchronize());
     ReleaseDraftAndSideResources();
     for (void* p : std::exchange(owned_allocs_, {})) {
       if (p) HIP_OK_CLEANUP(hipFree(p));
@@ -810,4 +813,6 @@
     m_.Release();
     if (FILE* f = std::exchange(route_dump_, nullptr)) std::fclose(f);
   }
+#ifndef CRUCIBLE_BATCH_SPEC_CLEANUP_ONLY
  private:
+#endif

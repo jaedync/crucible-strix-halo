@@ -372,6 +372,7 @@ class Loader {
   void ValidateVision(const std::string& P) { crucible::ValidateVision(ck_, P); }
 
   void Load(Model& m, bool streaming = false) {
+    m.Release();
     m.native_fp8_bf16 = native_fp8_bf16_;
     m.mtp_native_fp8_bf16 = mtp_native_fp8_bf16_;
     // EXL3 static-arena streaming lookahead applies to EXL3 packs only.
@@ -423,7 +424,6 @@ class Loader {
     uploaded.spans.reserve(size_t(kLayers) + 1);
     for (int l = 0; l < kLayers; ++l) uploaded.spans.push_back(Upload(m.L[l].moe));
     uploaded.spans.push_back(Upload(m.mtp.L.moe));
-    m.Release();
     m.bytes = arena_.total() + static_arena.total();
     m.buffers.reserve(arena_.buffers().size() + static_arena.buffers().size() + uploaded.spans.size());
     auto take = [&](std::vector<DeviceSpan> src) { m.buffers.insert(m.buffers.end(), src.begin(), src.end()); };
