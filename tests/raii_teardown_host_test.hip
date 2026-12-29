@@ -1327,9 +1327,9 @@ struct EngineCleanupHarness {
   int* bf16_draft_blocks_dev_ = nullptr;
 #endif
 
-#define CRUCIBLE_BATCH_SPEC_CLEANUP_ONLY 1
+#define BATCH_SPEC_CLEANUP_ONLY_TEST 1
 #include "../engine/runtime/batch_spec_forward.h"
-#undef CRUCIBLE_BATCH_SPEC_CLEANUP_ONLY
+#undef BATCH_SPEC_CLEANUP_ONLY_TEST
 
   ~EngineCleanupHarness() { ReleaseOwnedResources(); }
 };

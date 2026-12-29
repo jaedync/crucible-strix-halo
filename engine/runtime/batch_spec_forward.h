@@ -1,5 +1,5 @@
 // Included inside Engine. Packed verification (G6d): one pass over independent spans.
-#ifndef CRUCIBLE_BATCH_SPEC_CLEANUP_ONLY
+#ifndef BATCH_SPEC_CLEANUP_ONLY_TEST
  private:
   bool VerificationSpansActive() const { return !verify_spans_.empty(); }
   struct ActiveVerifySpan { int stream,row,pos,rows,replay,commit; };
@@ -602,7 +602,7 @@
     g.aligned_chunk = std::all_of(jobs.begin(), jobs.end(),
                                   [](const LinJob& j) { return (j.I / 16 / j.S) % lin_ring::kChunk == 0; });
   }
-#ifndef CRUCIBLE_BATCH_SPEC_CLEANUP_ONLY
+#ifndef BATCH_SPEC_CLEANUP_ONLY_TEST
   // R rows of stride ldh as one tight device block: H itself, or a copy in the debug staging buffer.
   const float* TightRows(const float* H, int ldh, int R, bool h_fp16 = false) {
     if (ldh == kWide && !h_fp16) return H;
@@ -813,6 +813,6 @@
     m_.Release();
     if (FILE* f = std::exchange(route_dump_, nullptr)) std::fclose(f);
   }
-#ifndef CRUCIBLE_BATCH_SPEC_CLEANUP_ONLY
+#ifndef BATCH_SPEC_CLEANUP_ONLY_TEST
  private:
 #endif

@@ -61,14 +61,14 @@ struct SpecSteps {
 
   void ReleaseEvents() noexcept {
     for (auto& e : events_)
-      if (hipEvent_t ev = std::exchange(e, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
+      if (hipEvent_t ev = std::exchange(e, hipEvent_t{})) HIP_OK_CLEANUP(hipEventDestroy(ev));
     events_.clear();
   }
 
   void Enable(bool on) {
     on_ = on;
     if (!on_ || !events_.empty()) return;
-    events_.assign(2, nullptr);
+    events_.assign(2, hipEvent_t{});
     try {
       for (auto& e : events_) HIP_OK(hipEventCreate(&e));
     } catch (...) {

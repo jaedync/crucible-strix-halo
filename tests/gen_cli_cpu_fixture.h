@@ -28,6 +28,7 @@ constexpr int hipMemcpyDeviceToDevice = 0;
 struct DeviceSpan { const void* pointer; size_t bytes; };
 int hipMemset(void* pointer, int value, size_t bytes) { std::memset(pointer, value, bytes); return 0; }
 int hipEventCreate(int* value) { *value = 1; return 0; }
+int hipEventDestroy(int) { return 0; }
 int hipEventRecord(int, int) { return 0; }
 int hipEventSynchronize(int) { return 0; }
 int hipEventElapsedTime(float* value, int, int) { *value = 0; return 0; }
