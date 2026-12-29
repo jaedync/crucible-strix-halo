@@ -1,0 +1,686 @@
+{
+  "spec": "anthropicMessagesStream.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "972c4cfdeb0c9628d8197881989d1c20a38aba57",
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/anthropic.rs",
+      "what": "94-122,148-153,211-320,322-459,786-874: assistant history, user and system turns, tools, thinking, stops and both conversions"
+    },
+    {
+      "path": "rust/crucible-server/src/messages_api.rs",
+      "what": "58-78,102-184,195-477: request, adapter, MessagesSink, stop fields, usage and errors"
+    },
+    {
+      "path": "rust/crucible-server/src/wire.rs",
+      "what": "26-63,87-102,119-169: HTTP, SSE framing, OutView sites and Sink"
+    },
+    {
+      "path": "rust/crucible-server/src/conn.rs",
+      "what": "129-158,185-276,346-356,405-425,477-539: connection interface, request head, loopback writes and EOF detection"
+    },
+    {
+      "path": "rust/crucible-server/src/handler.rs",
+      "what": "177-221,342-354,417-453,622-667,813-855,892-1034,1048-1197,1236-1241,1327-1337,1392-1434,1464-1472: submit, read, stop, forced close and settlement"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/requests.rs",
+      "what": "103-109,129-153,157-209: job registration and cancellation response"
+    },
+    {
+      "path": "rust/crucible-server/src/active_requests.rs",
+      "what": "135-170: request registration, cancellation and job cleanup"
+    },
+    {
+      "path": "rust/crucible-server/src/response.rs",
+      "what": "39-56,265-327,382-475,521-683,742-748,820-965,972-1025,1072-1164: chunk, usage, final message and reasoning whitespace"
+    },
+    {
+      "path": "rust/crucible-server/src/stop.rs",
+      "what": "14-42,89-148: validation, match and suppression"
+    },
+    {
+      "path": "rust/crucible-server/src/service.rs",
+      "what": "265-293,753-766: event validation and budget"
+    },
+    {
+      "path": "rust/crucible-server/src/traits.rs",
+      "what": "29-58,96-114,277-347: job, backend and tokenizer contracts"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/events.rs",
+      "what": "149-175: simultaneous EOS and limit"
+    },
+    {
+      "path": "rust/crucible-chat/src/thinking.rs",
+      "what": "46-114,166-180: splitter, end token and cap"
+    },
+    {
+      "path": "rust/crucible-chat/src/nemochonk/output.rs",
+      "what": "294-319,362-375: text and repeated reasoning channels"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/output.rs",
+      "what": "636-650,689-702,814-870,940-954: deltas, call sites and finish"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/lenient.rs",
+      "what": "370-401,830-869: complete calls and finish precedence"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/stream.rs",
+      "what": "111-141,226-260,344-351,446-450,505-535,654-667: delayed and eager arguments"
+    },
+    {
+      "path": "rust/crucible-chat/src/nemochonk.rs",
+      "what": "18-27: control IDs and ordinary token boundary"
+    },
+    {
+      "path": "docs/OPENAI_CLIENTS.md",
+      "what": "232: omitted display retains an empty thinking block"
+    },
+    {
+      "path": "docs/SERVER.md",
+      "what": "466: buffered calls delay the tool_use block until close"
+    }
+  ],
+  "invariants": [
+    "startOnce",
+    "headerBoundary",
+    "contiguousIndices",
+    "exclusiveBlocks",
+    "matchingDeltas",
+    "signedThoughts",
+    "closedAtDelta",
+    "thinkingOmitted",
+    "toolFragments",
+    "terminalOrder",
+    "errorTerminal",
+    "dropSilent",
+    "startAccounting",
+    "finalAccounting",
+    "toolPriority",
+    "matchPriority",
+    "limitOrEos",
+    "forcedCloseStops",
+    "resultParity",
+    "blockParity",
+    "omittedShape",
+    "toolTiming"
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "F1. JSON strips outer whitespace from Qwen4 thoughts. SSE keeps it.",
+      "expect": {
+        "violates": "blockParity"
+      }
+    },
+    {
+      "name": "at-sync-omitted",
+      "why": "F1 also removes the empty JSON block that omitted thinking requires.",
+      "expect": {
+        "violates": "omittedShape"
+      }
+    },
+    {
+      "name": "at-sync-rest",
+      "why": "Check all other properties at sync without assuming the proposed fix.",
+      "invariants": [
+        "startOnce",
+        "headerBoundary",
+        "contiguousIndices",
+        "exclusiveBlocks",
+        "matchingDeltas",
+        "signedThoughts",
+        "closedAtDelta",
+        "thinkingOmitted",
+        "toolFragments",
+        "terminalOrder",
+        "errorTerminal",
+        "dropSilent",
+        "startAccounting",
+        "finalAccounting",
+        "toolPriority",
+        "matchPriority",
+        "limitOrEos",
+        "forcedCloseStops",
+        "resultParity",
+        "toolTiming"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "fixed",
+      "why": "Preserve reasoning whitespace for Messages before leading_blocks, as on the SSE path.",
+      "replace": [
+        {
+          "from": "pure val FIXED = false",
+          "to": "pure val FIXED = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-no-ping",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:273 Omit the ping after message_start.",
+      "replace": [
+        {
+          "from": "sendFrame(sendFrame(h, plain(\"message_start\")), plain(\"ping\"))",
+          "to": "sendFrame(h, plain(\"message_start\"))"
+        }
+      ],
+      "expect": {
+        "violates": "startOnce"
+      }
+    },
+    {
+      "name": "mutant-restart",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:259 Remove the started guard.",
+      "replace": [
+        {
+          "from": "if (q.started) q else",
+          "to": "if (false) q else"
+        }
+      ],
+      "expect": {
+        "violates": "startOnce"
+      }
+    },
+    {
+      "name": "mutant-early-headers",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler.rs:1021 Send headers before a strict call can fail.",
+      "replace": [
+        {
+          "from": "headers: not(Set(\"eager\", \"buffer\").contains(s.p.profile))",
+          "to": "headers: true"
+        }
+      ],
+      "expect": {
+        "violates": "headerBoundary"
+      }
+    },
+    {
+      "name": "mutant-skip-index",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:280 Advance the content block counter by two.",
+      "replace": [
+        {
+          "from": "count: q.count + 1",
+          "to": "count: q.count + 2"
+        }
+      ],
+      "expect": {
+        "violates": "contiguousIndices"
+      }
+    },
+    {
+      "name": "mutant-overlap",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:277 Open a block without closing the previous block.",
+      "replace": [
+        {
+          "from": "if (fresh) closeBlock(q) else q",
+          "to": "q"
+        }
+      ],
+      "expect": {
+        "violates": "exclusiveBlocks"
+      }
+    },
+    {
+      "name": "mutant-wrong-index",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:301 Send each delta to the next index.",
+      "replace": [
+        {
+          "from": "frame(d, opened.count - 1,",
+          "to": "frame(d, opened.count,"
+        }
+      ],
+      "expect": {
+        "violates": "matchingDeltas"
+      }
+    },
+    {
+      "name": "mutant-no-signature",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:288 Skip the empty signature at thinking close.",
+      "replace": [
+        {
+          "from": "if (q.current == \"thinking\")",
+          "to": "if (false)"
+        }
+      ],
+      "expect": {
+        "violates": "signedThoughts"
+      }
+    },
+    {
+      "name": "mutant-open-at-delta",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:400 Leave the last block open at message_delta.",
+      "replace": [
+        {
+          "from": "val shut = closeBlock(q)",
+          "to": "val shut = q"
+        }
+      ],
+      "expect": {
+        "violates": "closedAtDelta"
+      }
+    },
+    {
+      "name": "mutant-reveal-stream",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:344 Expose reasoning in an omitted stream.",
+      "replace": [
+        {
+          "from": "if (omit) \"\" else x",
+          "to": "x"
+        }
+      ],
+      "expect": {
+        "violates": "thinkingOmitted"
+      }
+    },
+    {
+      "name": "mutant-reveal-json",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:240 Expose reasoning in an omitted JSON block.",
+      "replace": [
+        {
+          "from": "if (p == \"omit\") \"\" else x",
+          "to": "x"
+        }
+      ],
+      "expect": {
+        "violates": "thinkingOmitted"
+      }
+    },
+    {
+      "name": "mutant-lose-arg",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:382 Drop the tool argument value fragment.",
+      "replace": [
+        {
+          "from": "fragment(q, \"arg\")",
+          "to": "q"
+        }
+      ],
+      "expect": {
+        "violates": "toolFragments"
+      }
+    },
+    {
+      "name": "mutant-early-input",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:316 Skip delegation of the buffered tool names.",
+      "replace": [
+        {
+          "from": "val eager = q.p.profile == \"eager\"",
+          "to": "val eager = true"
+        }
+      ],
+      "expect": {
+        "violates": "toolFragments"
+      }
+    },
+    {
+      "name": "mutant-no-stop",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:405 Return after message_delta without message_stop.",
+      "replace": [
+        {
+          "from": "sendFrame(sendFrame(shut, plain(\"message_delta\")), plain(\"message_stop\"))",
+          "to": "sendFrame(shut, plain(\"message_delta\"))"
+        }
+      ],
+      "expect": {
+        "violates": "terminalOrder"
+      }
+    },
+    {
+      "name": "mutant-error-type",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:75 Use the default API error type for 503.",
+      "replace": [
+        {
+          "from": "if (code == 503) \"overloaded_error\"",
+          "to": "if (code == 503) \"api_error\""
+        }
+      ],
+      "expect": {
+        "violates": "errorTerminal"
+      }
+    },
+    {
+      "name": "mutant-cancel-status",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler/requests.rs:198 Return 503 for an API cancellation.",
+      "replace": [
+        {
+          "from": "how == \"cancel\") 499",
+          "to": "how == \"cancel\") 503"
+        }
+      ],
+      "expect": {
+        "violates": "errorTerminal"
+      }
+    },
+    {
+      "name": "mutant-drop-error",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler.rs:834 Report a server error on a dropped connection.",
+      "replace": [
+        {
+          "from": "if (how == \"drop\") 0",
+          "to": "if (how == \"drop\") 503"
+        },
+        {
+          "from": "s.headers and how != \"drop\"",
+          "to": "s.headers"
+        }
+      ],
+      "expect": {
+        "violates": "dropSilent"
+      }
+    },
+    {
+      "name": "mutant-start-cache",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:265 Read the wrong cache key in the first turn.",
+      "replace": [
+        {
+          "from": "counts(cached(q.p.profile), 0)",
+          "to": "counts(0, 0)"
+        }
+      ],
+      "expect": {
+        "violates": "startAccounting"
+      }
+    },
+    {
+      "name": "mutant-start-output",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:271 Report one output token at message_start.",
+      "replace": [
+        {
+          "from": "counts(cached(q.p.profile), 0)",
+          "to": "counts(cached(q.p.profile), 1)"
+        }
+      ],
+      "expect": {
+        "violates": "startAccounting"
+      }
+    },
+    {
+      "name": "mutant-drop-usage",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:328 Ignore the final empty choices usage chunk.",
+      "replace": [
+        {
+          "from": "val stream = stopFields(chat, why == \"match\", u)",
+          "to": "val stream = stopFields(chat, why == \"match\", zero)"
+        }
+      ],
+      "expect": {
+        "violates": "finalAccounting"
+      }
+    },
+    {
+      "name": "mutant-double-cache",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:167 Include cached input in the uncached count.",
+      "replace": [
+        {
+          "from": "uncached: PROMPT - c",
+          "to": "uncached: PROMPT"
+        }
+      ],
+      "expect": {
+        "violates": "finalAccounting"
+      }
+    },
+    {
+      "name": "mutant-tool-reason",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:62 Map tool_calls to end_turn.",
+      "replace": [
+        {
+          "from": "\"tool_calls\") \"tool_use\"",
+          "to": "\"tool_calls\") \"end_turn\""
+        }
+      ],
+      "expect": {
+        "violates": "toolPriority"
+      }
+    },
+    {
+      "name": "mutant-leak-match",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:174 Use the matched stop even with tool_calls.",
+      "replace": [
+        {
+          "from": "val seq = matched and reason == \"stop\"",
+          "to": "val seq = matched"
+        }
+      ],
+      "expect": {
+        "violates": "matchPriority"
+      }
+    },
+    {
+      "name": "mutant-no-match",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:174 Drop the matched stop string.",
+      "replace": [
+        {
+          "from": "sequence: if (seq) \"STOP\" else \"\"",
+          "to": "sequence: \"\""
+        }
+      ],
+      "expect": {
+        "violates": "matchPriority"
+      }
+    },
+    {
+      "name": "mutant-limit-reason",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:61 Map length to end_turn.",
+      "replace": [
+        {
+          "from": "reason == \"length\") \"max_tokens\"",
+          "to": "reason == \"length\") \"end_turn\""
+        }
+      ],
+      "expect": {
+        "violates": "limitOrEos"
+      }
+    },
+    {
+      "name": "mutant-eos-reason",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:63 Map the default stop to max_tokens.",
+      "replace": [
+        {
+          "from": "\"tool_use\" else \"end_turn\"",
+          "to": "\"tool_use\" else \"max_tokens\""
+        }
+      ],
+      "expect": {
+        "violates": "limitOrEos"
+      }
+    },
+    {
+      "name": "mutant-late-forced",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler.rs:1419 Decode the remaining close IDs after a stop.",
+      "replace": [
+        {
+          "from": "if (stopped(r.tokens)) r else feed(r, y)",
+          "to": "if (stopped(r.tokens)) { ...r, tokens: r.tokens.append(y) } else feed(r, y)"
+        },
+        {
+          "from": "blocks: reply(q.p.profile, q.tokens)",
+          "to": "blocks: reply(q.p.profile, if (q.p.profile == \"forced\") q.tokens.slice(0, 4) else q.tokens)"
+        }
+      ],
+      "expect": {
+        "violates": "forcedCloseStops"
+      }
+    },
+    {
+      "name": "mutant-json-reason",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:426 Ignore the JSON choice finish reason.",
+      "replace": [
+        {
+          "from": "val whole = stopFields(chat,",
+          "to": "val whole = stopFields(\"\","
+        }
+      ],
+      "expect": {
+        "violates": "resultParity"
+      }
+    },
+    {
+      "name": "mutant-json-text",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:415 Skip Part::Text during JSON assembly.",
+      "replace": [
+        {
+          "from": "add(bs, \"text\", \"text\")",
+          "to": "bs"
+        }
+      ],
+      "expect": {
+        "violates": "blockParity"
+      }
+    },
+    {
+      "name": "mutant-early-block",
+      "base": "fixed",
+      "mirrors": "rust/crucible-chat/src/tools/stream.rs:125-142 Send a buffered call ID before its input is ready.",
+      "replace": [
+        {
+          "from": "else if (x == \"head\" and eager)",
+          "to": "else if (x == \"head\" and not(eager)) {\n      val z = closeBlock(q)\n      sendFrame({ ...z, count: z.count + 1, current: \"tool_use\" }, frame(\"content_block_start\", z.count, \"tool_use\"))\n    } else if (x == \"head\" and eager)"
+        },
+        {
+          "from": "else if (x == \"tail\") emit(q, \"tool_use\", \"call\")",
+          "to": "else if (x == \"tail\") fragment(q, \"call\")"
+        }
+      ],
+      "expect": {
+        "violates": "toolTiming"
+      }
+    },
+    {
+      "name": "mutant-omit-block",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/messages_api.rs:236,335 Suppress both projections of an omitted block.",
+      "replace": [
+        {
+          "from": "if (THOUGHT.contains(x)) emit(q, \"thinking\", x)",
+          "to": "if (THOUGHT.contains(x)) { if (q.p.profile == \"omit\") q else emit(q, \"thinking\", x) }"
+        },
+        {
+          "from": "if (p == \"omit\" and bs.length() > 0) bs",
+          "to": "if (p == \"omit\") bs"
+        }
+      ],
+      "expect": {
+        "violates": "omittedShape"
+      }
+    },
+    {
+      "name": "mutant-close-on-drop",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler.rs:834 Close an open block after the client drops.",
+      "replace": [
+        {
+          "from": "frame(\"error\", -1, kind)) else s",
+          "to": "frame(\"error\", -1, kind)) else if (how == \"drop\") closeBlock(s) else s"
+        }
+      ],
+      "expect": {
+        "violates": "dropSilent"
+      }
+    },
+    {
+      "name": "mutant-close-on-error",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler.rs:827 Close an open block before the error frame.",
+      "replace": [
+        {
+          "from": "sendFrame(s, frame(\"error\", -1, kind))",
+          "to": "sendFrame(closeBlock(s), frame(\"error\", -1, kind))"
+        }
+      ],
+      "expect": {
+        "violates": "errorTerminal"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 256,
+    "steps": 13,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessShortest",
+      "witnessShortestOmit",
+      "witnessEagerInterrupt",
+      "witnessBufferInterrupt",
+      "witnessStrictCancel",
+      "witnessStrictDrop",
+      "witnessSpace",
+      "witnessTrimLeft",
+      "witnessTrimRight",
+      "witnessEmpty",
+      "witnessOmitted",
+      "witnessHiddenSpace",
+      "witnessMergeText",
+      "witnessMixed",
+      "witnessConsecutiveCalls",
+      "witnessBetweenCalls",
+      "witnessCallMatch",
+      "witnessPlainMatch",
+      "witnessCallLimit",
+      "witnessEosLimit",
+      "witnessTextLimit",
+      "witnessThoughtLimit",
+      "witnessMatchLimit",
+      "witnessForce",
+      "witnessLast",
+      "witnessReopen",
+      "witnessAfterText",
+      "witnessEarlyArgs",
+      "witnessDelayedArgs",
+      "witnessStrictError",
+      "witnessCancelBefore",
+      "witnessCancelHeaders",
+      "witnessCancelThinking",
+      "witnessCancelText",
+      "witnessCancelTool",
+      "witnessCancelBeforeFinish",
+      "witnessDropBefore",
+      "witnessDropHeaders",
+      "witnessDropThinking",
+      "witnessDropText",
+      "witnessDropTool",
+      "witnessDropBeforeFinish",
+      "witnessFailBefore",
+      "witnessFailHeaders",
+      "witnessFailThinking",
+      "witnessFailText",
+      "witnessFailTool",
+      "witnessFailBeforeFinish"
+    ]
+  }
+}
