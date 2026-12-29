@@ -299,21 +299,23 @@ fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, String
     let path_end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
     let base_path = if after_auth[..path_end].is_empty() { "/" } else { &after_auth[..path_end] };
 
-    if loc.contains("://") {
-        return Ok(loc.to_string());
-    }
     if loc.starts_with("//") {
         return Ok(format!("{base_scheme}:{loc}"));
-    }
-    let first_delim = loc.find(['/', '?']).unwrap_or(loc.len());
-    if loc[..first_delim].contains(':') {
-        return Err(format!("refused non-HTTPS URL: {loc}"));
     }
     if loc.starts_with('/') {
         return Ok(format!("{base_scheme}://{base_authority}{loc}"));
     }
     if loc.starts_with('?') {
         return Ok(format!("{base_scheme}://{base_authority}{base_path}{loc}"));
+    }
+    if let Some((scheme, _)) = loc.split_once("://") {
+        if !scheme.is_empty() && !scheme.contains(['/', '?', ':']) {
+            return Ok(loc.to_string());
+        }
+    }
+    let first_delim = loc.find(['/', '?']).unwrap_or(loc.len());
+    if loc[..first_delim].contains(':') {
+        return Err(format!("refused non-HTTPS URL: {loc}"));
     }
     let (rel_path, rel_query) = match loc.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -972,5 +974,27 @@ mod tests {
         );
         assert!(resolve_redirect_url("https://huggingface.co/a", "javascript:alert(1)").is_err());
         assert!(resolve_redirect_url("https://huggingface.co/a", "/bad\r\nheader").is_err());
+    }
+
+    #[test]
+    fn w2_cru3_r1_m3_relative_redirect_with_url_query_param_resolves_cleanly() {
+        let base = "https://huggingface.co/org/repo/resolve/main/model.bin";
+        assert_eq!(
+            resolve_redirect_url(base, "/download?next=https://cdn.example/blob").unwrap(),
+            "https://huggingface.co/download?next=https://cdn.example/blob"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "?next=https://cdn.example/blob").unwrap(),
+            "https://huggingface.co/org/repo/resolve/main/model.bin?next=https://cdn.example/blob"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "//cdn.example/dl?next=https://other.example/x").unwrap(),
+            "https://cdn.example/dl?next=https://other.example/x"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "sub/file?next=https://cdn.example/blob").unwrap(),
+            "https://huggingface.co/org/repo/resolve/main/sub/file?next=https://cdn.example/blob"
+        );
+        assert!(resolve_redirect_url(base, "http:foo://bar").is_err());
     }
 }

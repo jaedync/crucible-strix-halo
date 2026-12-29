@@ -12,6 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 pub(super) const EXTERNAL_ENGRAM_JSON_LIMITS: LoadLimits = LoadLimits::bounded(8_192, 1 << 20);
 pub(super) const MANIFEST_JSON_LIMITS: LoadLimits = LoadLimits::bounded(32_768, 8 << 20);
@@ -395,8 +396,19 @@ pub(super) fn is_hex_suffix(s: &str) -> bool {
 
 /// Remove stale regular non-symlink `euid`-owned files in `parent` whose name matches `matches`.
 pub(super) fn cleanup_stale_files(parent: &Path, matches: impl Fn(&str) -> bool) {
+    cleanup_stale_files_inner(parent, None, matches);
+}
+
+/// Remove stale regular non-symlink `euid`-owned files in `parent` whose name matches `matches`
+/// and whose `mtime` is at least `min_age` old (preserves active concurrent writers' fresh temp files).
+pub(super) fn cleanup_stale_files_older_than(parent: &Path, min_age: Duration, matches: impl Fn(&str) -> bool) {
+    cleanup_stale_files_inner(parent, Some(min_age), matches);
+}
+
+fn cleanup_stale_files_inner(parent: &Path, min_age: Option<Duration>, matches: impl Fn(&str) -> bool) {
     let Ok(entries) = fs::read_dir(parent) else { return };
     let euid = my_euid();
+    let now = min_age.map(|_| SystemTime::now());
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let fname = entry.file_name();
@@ -406,9 +418,17 @@ pub(super) fn cleanup_stale_files(parent: &Path, matches: impl Fn(&str) -> bool)
         }
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.uid() == euid {
-            let _ = fs::remove_file(&path);
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != euid {
+            continue;
         }
+        if let (Some(req_age), Some(now_ts)) = (min_age, now) {
+            let old_enough =
+                meta.modified().ok().and_then(|mtime| now_ts.duration_since(mtime).ok()).is_some_and(|a| a >= req_age);
+            if !old_enough {
+                continue;
+            }
+        }
+        let _ = fs::remove_file(&path);
     }
 }
 
@@ -550,7 +570,7 @@ pub(super) fn open_owned_rel_file(root: &Path, rel_path: &str) -> io::Result<(Ow
     // SAFETY: fd >= 0 was just returned by openat and is uniquely owned here.
     let file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() || meta.uid() != euid || meta.nlink() != 1 {
+    if !meta.file_type().is_file() || meta.uid() != euid || meta.nlink() != 1 || (meta.mode() & 0o022) != 0 {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
     Ok((dir_fd, leaf.to_string(), file, meta))
@@ -748,6 +768,7 @@ pub(super) fn linkat_verified_blob(
         && st.st_ino as u64 == src_meta.ino()
         && st.st_uid == my_euid()
         && st.st_nlink as u64 == 2
+        && (st.st_mode & 0o022) == 0
         && st.st_size >= 0
         && st.st_size as u64 == src_meta.len();
     if !stat_ok {
@@ -1308,6 +1329,26 @@ pub(super) mod tests {
         assert!(!meta.file_type().is_symlink() && meta.file_type().is_file());
         assert_eq!(fs::read(&snap_f).unwrap(), b"manifest");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_cru3_r1_l1_rejects_group_or_world_writable_snapshot_file_reuse() {
+        let dir = scratch("r1-l1-mode");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let safe = dir.join("safe.bin");
+        let grp = dir.join("grp.bin");
+        let world = dir.join("world.bin");
+        for (p, mode) in [(&safe, 0o644), (&grp, 0o664), (&world, 0o646)] {
+            fs::write(p, b"payload").unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert!(open_owned_rel_file(&dir, "safe.bin").is_ok());
+        assert!(is_reusable_snapshot_file(&dir, "safe.bin", 7));
+        assert!(open_owned_rel_file(&dir, "grp.bin").is_err(), "group-writable file must be rejected");
+        assert!(!is_reusable_snapshot_file(&dir, "grp.bin", 7));
+        assert!(open_owned_rel_file(&dir, "world.bin").is_err(), "world-writable file must be rejected");
+        assert!(!is_reusable_snapshot_file(&dir, "world.bin", 7));
         let _ = fs::remove_dir_all(&dir);
     }
 }

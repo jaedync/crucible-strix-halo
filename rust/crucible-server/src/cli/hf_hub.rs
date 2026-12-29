@@ -1067,15 +1067,19 @@ fn estimate_remaining_bytes(files: &[RemoteFile], blobs_dir: &Path, snap_dir: &P
             continue;
         }
         let blob_path = blobs_dir.join(&file.oid);
-        if fs::symlink_metadata(&blob_path)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() == file.size)
-        {
-            have = have.saturating_add(file.size);
-            continue;
-        }
-        if file.lfs_sha256.is_some() && is_reusable_snapshot_file(snap_dir, &file.path, file.size) {
-            have = have.saturating_add(file.size);
-            continue;
+        match fs::symlink_metadata(&blob_path) {
+            Ok(m) => {
+                if !m.file_type().is_symlink() && m.file_type().is_file() && m.len() == file.size {
+                    have = have.saturating_add(file.size);
+                    continue;
+                }
+            }
+            Err(_) => {
+                if file.lfs_sha256.is_some() && is_reusable_snapshot_file(snap_dir, &file.path, file.size) {
+                    have = have.saturating_add(file.size);
+                    continue;
+                }
+            }
         }
         let tmp = blobs_dir.join(format!("{}.incomplete", file.oid));
         let partial = fs::symlink_metadata(&tmp)
@@ -3415,5 +3419,33 @@ mod tests {
             Some("test-token-value")
         );
         assert_eq!(effective_hf_token("https://huggingface.co:8443", opts.token.as_deref(), None), None);
+    }
+
+    #[test]
+    fn w2_cru3_r1_m2_wrong_sized_blob_does_not_credit_snapshot_file_in_estimate() {
+        let base = std::env::temp_dir().join(format!("crucible-w2-hf-r1-m2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let blobs = base.join("blobs");
+        let snap = base.join("snap");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        let payload = vec![0x42u8; 128];
+        let oid = hex_digest(&Sha256::digest(&payload));
+        // Wrong-sized blob coexists with a size-matching local snapshot file.
+        fs::write(blobs.join(&oid), b"short").unwrap();
+        fs::write(snap.join("model.safetensors"), &payload).unwrap();
+
+        let file = RemoteFile {
+            path: "model.safetensors".into(),
+            size: payload.len() as u64,
+            oid: oid.clone(),
+            lfs_sha256: Some(oid),
+            git_sha1: None,
+        };
+        let (have, remaining) = estimate_remaining_bytes(&[file], &blobs, &snap);
+        assert_eq!((have, remaining), (0, payload.len() as u64));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

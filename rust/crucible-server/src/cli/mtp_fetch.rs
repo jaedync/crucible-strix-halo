@@ -13,6 +13,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Duration;
+
+const ORPHAN_TMP_MIN_AGE: Duration = Duration::from_secs(600);
 
 /// Pinned pre-1207 revision of `Qwen/Qwen4-35B-A3B-FP8` whose `mtp.fc_hidden.weight` matches `EXPECTED_TENSOR_SHA256`.
 /// Never use `/resolve/main`: upstream HF updates can change `mtp.*` weights and break pre-1207 EXL3 packs.
@@ -639,7 +642,7 @@ pub fn write_patch_safetensors(out_path: &Path, raw: &[u8]) -> Result<(), String
     write_patch_safetensors_with_tmp(out_path, &tmp_path, raw)?;
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let prefix = format!(".{OUTPUT_NAME}.tmp.");
-        stage_swap::cleanup_stale_files(parent, |name| {
+        stage_swap::cleanup_stale_files_older_than(parent, ORPHAN_TMP_MIN_AGE, |name| {
             name.strip_prefix(&prefix).is_some_and(stage_swap::is_hex_suffix)
         });
     }
@@ -1579,9 +1582,12 @@ mod tests {
         assert!(fs::symlink_metadata(&out_path).unwrap().file_type().is_symlink());
         fs::remove_file(&out_path).unwrap();
 
-        // 2. Orphan regular temp file is swept on write_patch_safetensors while symlink temp is untouched.
+        // 2. Aged orphan regular temp file is swept on write_patch_safetensors while symlink temp is untouched.
         let orphan = target.join(format!(".{OUTPUT_NAME}.tmp.0123456789abcdef"));
-        fs::write(&orphan, b"orphan").unwrap();
+        let mut orphan_file = File::create(&orphan).unwrap();
+        orphan_file.write_all(b"orphan").unwrap();
+        orphan_file.set_modified(std::time::SystemTime::now() - Duration::from_secs(700)).unwrap();
+        drop(orphan_file);
         let victim = dir.join("victim.txt");
         fs::write(&victim, b"KEEP").unwrap();
         let sym_tmp = target.join(format!(".{OUTPUT_NAME}.tmp.fedcba9876543210"));
@@ -1590,6 +1596,28 @@ mod tests {
         assert!(!orphan.exists(), "orphan regular temp file must be swept");
         assert!(fs::symlink_metadata(&sym_tmp).unwrap().file_type().is_symlink(), "symlink temp must not be removed");
         assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_cru3_r1_m1_fresh_mtp_tmp_preserved_while_aged_orphan_swept() {
+        use std::time::SystemTime;
+        let dir = std::env::temp_dir().join(format!("crucible-w2-mtp-r1-m1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fresh = dir.join(format!(".{OUTPUT_NAME}.tmp.1111111111111111"));
+        fs::write(&fresh, b"active-concurrent-writer").unwrap();
+        let aged = dir.join(format!(".{OUTPUT_NAME}.tmp.2222222222222222"));
+        let aged_file = File::create(&aged).unwrap();
+        aged_file.set_modified(SystemTime::now() - Duration::from_secs(700)).unwrap();
+        drop(aged_file);
+
+        let raw = vec![0x6Bu8; EXPECTED_BYTES];
+        write_patch_safetensors(&dir.join(OUTPUT_NAME), &raw).unwrap();
+        assert!(fresh.exists(), "fresh concurrent temp file must be preserved");
+        assert!(!aged.exists(), "aged orphan temp file (>= 600s) must be swept");
 
         let _ = fs::remove_dir_all(&dir);
     }
