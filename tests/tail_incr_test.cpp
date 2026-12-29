@@ -56,6 +56,7 @@ constexpr size_t QsaPoolFloats(int n) { return size_t((n + 127) / 128) * 4096; }
 struct DeviceSpan { const void* pointer; size_t bytes; };
 constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
 std::map<uintptr_t, size_t> pinned;
+bool fail_pinned_alloc = false;
 int copies = 0;
 size_t copied = 0;
 bool IsPinned(const void* pointer, size_t count) {
@@ -66,6 +67,7 @@ bool IsPinned(const void* pointer, size_t count) {
 }
 template<class T> int hipHostMalloc(T** output, size_t bytes) {
   const SpareAllocations spare;
+  if (fail_pinned_alloc) return 1;
   *output = static_cast<T*>(std::malloc(bytes));
   if (!*output) return 1;
   pinned[uintptr_t(*output)] = bytes;
@@ -143,6 +145,7 @@ struct SequenceState {
   std::vector<float> gdn_hist = std::vector<float>(kGdnHistBytes / sizeof(float));
   std::vector<float> gdn_pend = std::vector<float>(size_t(48) * kMaxRows * kPend);
   std::map<int, Layer> layers;
+  int reset_count = 0;
   SequenceState(int cap, bool compact, bool mtp) : capacity(cap), compact_state(compact) {
     for (int l : {3, 7}) qc[l] = layers[l].Allocate(cap, compact);
     if (mtp) qc[kLayers] = layers[kLayers].Allocate(cap, compact);
@@ -152,6 +155,7 @@ struct SequenceState {
   }
   // As the engine's Reset: the GDN state and history and the PLE ring go to zero; the pending rows stay.
   void Reset() {
+    ++reset_count;
     hist.clear();
     retained.Reset();
     std::fill(ple.begin(), ple.end(), 0);
@@ -166,7 +170,26 @@ struct Engine {
   OverlapLogitsState overlap_logits_;
   struct { bool active = false; } head_screen_ws_;
   const void* head_screen_plan_ = nullptr;
-  void EnsureMtpCache(SequenceState& state, int) { state.qc[kLayers] = state.layers[kLayers].Allocate(state.capacity, state.compact_state); }
+  bool fail_mtp = false;
+  void EnsureMtpCache(SequenceState& state, int) {
+    if (fail_mtp) throw std::runtime_error("injected MTP allocation failure");
+    Layer tmp;
+    QsaCache desc = tmp.Allocate(state.capacity, state.compact_state);
+    auto [it, inserted] = state.layers.try_emplace(kLayers);
+    try {
+      auto [qit, qinserted] = state.qc.try_emplace(kLayers);
+      (void)qinserted;
+      it->second = std::move(tmp);
+      desc.k = it->second.k.data();
+      desc.v = it->second.v.data();
+      desc.ik_raw = it->second.raw.data();
+      desc.ik_pool = it->second.pool.data();
+      qit->second = desc;
+    } catch (...) {
+      if (inserted) state.layers.erase(it);
+      throw;
+    }
+  }
 };
 #include "../engine/runtime/conversation_snapshot.h"
 #include "../engine/serve/batch_conversation_cache.h"
@@ -823,8 +846,360 @@ void TestSlotCheckpointBufferMemsetLeakAndCopyPointToOom() {
   assert(SlotBytes(target).SameGdn(SlotBytes(donor)));
 }
 
+// Host-OOM safety for ConversationStateIO::Restore, RestorePaged, Save, and SavePaged:
+// every host bad_alloc or pinned-allocation failure must fire before state.Reset(),
+// hipMemcpy, EnsureMtpCache, or kv_pool mutations, leaving target state byte-identical.
+void TestConversationSnapshotRestoreOom() {
+  constexpr int kRows = 512;
+  constexpr size_t kSnapLen = 192;
+  for (const bool dst_has_mtp : {true, false}) {
+    Engine e;
+    e.sequences_.push_back(std::make_unique<SequenceState>(kRows, /*compact=*/true, /*mtp=*/true));
+    e.sequences_.push_back(std::make_unique<SequenceState>(kRows, /*compact=*/true, dst_has_mtp));
+    auto& src = *e.sequences_[0];
+    auto& dst = *e.sequences_[1];
+    Forward(src, 0, kSnapLen, 11);
+    std::vector<float> src_stk((kMaxRows + 1) * kWide, 13.0f), src_carry(kWide, 17.0f);
+    ConversationResume r = Resume(kSnapLen, /*mtp=*/true, /*replay=*/3);
+    r.pending_tokens = {101, 102, 103, 104, 105, 106, 107, 108};
+    r.have_carry = true;
+    std::fill(r.logits.begin(), r.logits.end(), 2.5f);
+    const auto snapshot = ConversationStateIO::Save(e, src, r, src_stk.data(), src_carry.data());
+
+    // Keep dst.hist much smaller than snapshot->hist so dst.hist = snapshot.hist would allocate.
+    Forward(dst, 0, 16, 29);
+    dst.hist.shrink_to_fit();
+    assert(dst.hist.capacity() < snapshot->hist.size());
+    std::vector<float> dst_stk(src_stk.size(), -3.0f), dst_carry(src_carry.size(), -4.0f);
+    std::fill(e.logits.begin(), e.logits.end(), -7.0f);
+    e.overlap_logits_.Set(&dst, dst.hist.size());
+    e.head_screen_ws_.active = true;
+    e.head_screen_plan_ = &dst;
+
+    const SlotBytes before_dst(dst);
+    const auto before_stk = dst_stk, before_carry = dst_carry, before_logits = e.logits;
+    const size_t pinned_before = pinned.size();
+
+    // PinnedVector<float> hipHostMalloc failure must fire before Reset or hipMemcpy.
+    {
+      const int resets_before = dst.reset_count;
+      const int copies_before = copies;
+      fail_pinned_alloc = true;
+      bool threw = false;
+      try {
+        (void)ConversationStateIO::Restore(e, dst, *snapshot, dst_stk.data(), dst_carry.data());
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      fail_pinned_alloc = false;
+      assert(threw);
+      assert(dst.reset_count == resets_before && copies == copies_before);
+      assert(SlotBytes(dst) == before_dst && dst_stk == before_stk && dst_carry == before_carry);
+      assert(e.logits == before_logits && e.overlap_logits_.sequence == &dst);
+      assert(e.head_screen_ws_.active && e.head_screen_plan_ == &dst);
+      assert(pinned.size() == pinned_before);
+    }
+
+    // Allocation-countdown sweep across every host operator new inside Restore.
+    size_t restore_ooms = 0;
+    for (long after = 0;; ++after) {
+      const int resets_before = dst.reset_count;
+      const int copies_before = copies;
+      bool ok = false;
+      ConversationResume got;
+      allocations_failed = 0;
+      allocations_left = after;
+      try {
+        got = ConversationStateIO::Restore(e, dst, *snapshot, dst_stk.data(), dst_carry.data());
+        ok = true;
+      } catch (const std::bad_alloc&) {
+        ++restore_ooms;
+      }
+      allocations_left = -1;
+      assert(pinned.size() == pinned_before);
+      if (!ok) {
+        assert(dst.reset_count == resets_before && copies == copies_before);
+        assert(SlotBytes(dst) == before_dst && dst_stk == before_stk && dst_carry == before_carry);
+        assert(e.logits == before_logits && e.overlap_logits_.sequence == &dst);
+        assert(e.head_screen_ws_.active && e.head_screen_plan_ == &dst);
+        assert(dst.qc.contains(kLayers) == dst_has_mtp);
+      } else {
+        assert(dst.reset_count == resets_before + 1 && copies > copies_before);
+        assert(dst.hist == snapshot->hist && dst.qc.contains(kLayers));
+        assert(dst_stk == src_stk && dst_carry == src_carry && e.logits == r.logits);
+        assert(!e.overlap_logits_.sequence && !e.head_screen_ws_.active && !e.head_screen_plan_);
+        assert(got.length == r.length && got.mpos == r.mpos && got.pending_tokens == r.pending_tokens);
+        assert(got.logits == r.logits);
+        break;
+      }
+    }
+    assert(restore_ooms > 0);
+  }
+
+  // Save OOM sweep: read-only on state and zero pinned/host leaks on every bad_alloc.
+  {
+    Engine e;
+    e.sequences_.push_back(std::make_unique<SequenceState>(kRows, /*compact=*/true, /*mtp=*/true));
+    auto& src = *e.sequences_[0];
+    Forward(src, 0, kSnapLen, 31);
+    std::vector<float> stk((kMaxRows + 1) * kWide, 5.0f), carry(kWide, 6.0f);
+    const auto r = Resume(kSnapLen, /*mtp=*/true, 0);
+    const SlotBytes before_src(src);
+    const size_t pinned_before = pinned.size();
+    size_t save_ooms = 0;
+    for (long after = 0;; ++after) {
+      bool ok = false;
+      std::shared_ptr<const ConversationSnapshot> snap;
+      allocations_failed = 0;
+      allocations_left = after;
+      try {
+        snap = ConversationStateIO::Save(e, src, r, stk.data(), carry.data());
+        ok = true;
+      } catch (const std::bad_alloc&) {
+        ++save_ooms;
+      }
+      allocations_left = -1;
+      assert(SlotBytes(src) == before_src);
+      if (!ok) {
+        assert(pinned.size() == pinned_before);
+      } else {
+        assert(snap && snap->hist == src.hist);
+        snap.reset();
+        assert(pinned.size() == pinned_before);
+        break;
+      }
+    }
+    assert(save_ooms > 0);
+  }
+}
+
+void TestConversationSnapshotRestorePagedOom() {
+  struct MockPagedKvPool {
+    size_t payload_bytes = 0;
+    std::vector<int32_t> pages;
+    std::vector<std::vector<uint8_t>> storage;
+    int restore_calls = 0;
+    int sync_calls = 0;
+    int promote_calls = 0;
+    int canonicalize_calls = 0;
+    int prepare_calls = 0;
+    int checkpoint_calls = 0;
+    size_t canonicalized_n = 0;
+    size_t checkpoint_n = 0;
+    const SequenceState* expect_state = nullptr;
+    const Engine* expect_engine = nullptr;
+    const std::vector<int>* expect_hist = nullptr;
+    float expect_logit0 = 0.0f;
+
+    std::vector<int32_t> SlotPages(int) const { return pages; }
+    size_t PagePayloadBytes() const noexcept { return payload_bytes; }
+    void ExtractPage(int32_t pid, uint8_t* dst) const {
+      std::memcpy(dst, storage.at(size_t(pid)).data(), payload_bytes);
+    }
+    void RestorePage(int32_t pid, const uint8_t* src) {
+      ++restore_calls;
+      std::memcpy(storage.at(size_t(pid)).data(), src, payload_bytes);
+    }
+    void Synchronize() { ++sync_calls; }
+    void PromotePdRestoredSlot(int) { ++promote_calls; }
+    void CanonicalizeCompleted(int, size_t n) {
+      ++canonicalize_calls;
+      canonicalized_n = n;
+    }
+    void PrepareSlotForDecode(int) { ++prepare_calls; }
+    void SaveRecurrentCheckpointAt(int, size_t n) {
+      ++checkpoint_calls;
+      checkpoint_n = n;
+      if (expect_state && expect_hist) assert(expect_state->hist == *expect_hist);
+      if (expect_engine) assert(expect_engine->logits[0] == expect_logit0);
+    }
+  };
+
+  constexpr int kRows = 512;
+  constexpr size_t kSnapLen = 192;  // 3 pages (multiple of 64: also exercises SaveRecurrentCheckpointAt)
+  constexpr size_t kNumPages = 3;
+  const auto layout = crucible::PagedQsaLayout::Make(/*trunk_layers=*/2, kQsaKvLayoutFp16, kQsaPoolBf16, kIdxDim);
+
+  for (const bool dst_has_mtp : {true, false}) {
+    Engine e;
+    e.sequences_.push_back(std::make_unique<SequenceState>(kRows, /*compact=*/true, /*mtp=*/true));
+    e.sequences_.push_back(std::make_unique<SequenceState>(kRows, /*compact=*/true, dst_has_mtp));
+    auto& src = *e.sequences_[0];
+    auto& dst = *e.sequences_[1];
+    for (int l : {3, 7}) {
+      src.qc[l].k = nullptr;
+      src.qc[l].v = nullptr;
+      src.qc[l].ik_pool = nullptr;
+      dst.qc[l].k = nullptr;
+      dst.qc[l].v = nullptr;
+      dst.qc[l].ik_pool = nullptr;
+    }
+    Forward(src, 0, kSnapLen, 41);
+    std::vector<float> src_stk((kMaxRows + 1) * kWide, 21.0f), src_carry(kWide, 23.0f);
+    ConversationResume r = Resume(kSnapLen, /*mtp=*/true, /*replay=*/0);
+    r.pending_tokens = {201, 202, 203, 204, 205, 206};
+    r.have_carry = true;
+    r.prompt_only = true;
+    std::fill(r.logits.begin(), r.logits.end(), 3.25f);
+
+    MockPagedKvPool src_pool;
+    src_pool.payload_bytes = layout.page_payload_bytes;
+    src_pool.pages = {0, 1, 2};
+    src_pool.storage.assign(kNumPages, std::vector<uint8_t>(layout.page_payload_bytes, 0));
+    for (size_t p = 0; p < kNumPages; ++p)
+      for (size_t i = 0; i < layout.page_payload_bytes; ++i)
+        src_pool.storage[p][i] = static_cast<uint8_t>((p * 53 + i * 7 + 19) & 0xFF);
+
+    const auto snapshot = ConversationStateIO::SavePaged(e, src, src_pool, 0, r, src_stk.data(), src_carry.data());
+
+    // SavePaged OOM sweep: read-only on state/pool and zero pinned leaks on bad_alloc.
+    if (dst_has_mtp) {
+      const SlotBytes before_src(src);
+      const auto before_src_storage = src_pool.storage;
+      const size_t pinned_before_save = pinned.size();
+      size_t save_paged_ooms = 0;
+      for (long after = 0;; ++after) {
+        bool ok = false;
+        std::shared_ptr<const ConversationSnapshot> again;
+        allocations_failed = 0;
+        allocations_left = after;
+        try {
+          again = ConversationStateIO::SavePaged(e, src, src_pool, 0, r, src_stk.data(), src_carry.data());
+          ok = true;
+        } catch (const std::bad_alloc&) {
+          ++save_paged_ooms;
+        }
+        allocations_left = -1;
+        assert(SlotBytes(src) == before_src && src_pool.storage == before_src_storage);
+        if (!ok) {
+          assert(pinned.size() == pinned_before_save);
+        } else {
+          assert(again && again->bytes == snapshot->bytes);
+          again.reset();
+          assert(pinned.size() == pinned_before_save);
+          break;
+        }
+      }
+      assert(save_paged_ooms > 0);
+    }
+
+    Forward(dst, 0, 16, 59);
+    dst.hist.shrink_to_fit();
+    assert(dst.hist.capacity() < snapshot->hist.size());
+    std::vector<float> dst_stk(src_stk.size(), -5.0f), dst_carry(src_carry.size(), -6.0f);
+    std::fill(e.logits.begin(), e.logits.end(), -9.0f);
+    e.overlap_logits_.Set(&dst, dst.hist.size());
+    e.head_screen_ws_.active = true;
+    e.head_screen_plan_ = &dst;
+
+    MockPagedKvPool dst_pool;
+    dst_pool.payload_bytes = layout.page_payload_bytes;
+    dst_pool.pages = {0, 1, 2};
+    dst_pool.storage.assign(kNumPages, std::vector<uint8_t>(layout.page_payload_bytes, 0xA5));
+    dst_pool.expect_state = &dst;
+    dst_pool.expect_engine = &e;
+    dst_pool.expect_hist = &snapshot->hist;
+    dst_pool.expect_logit0 = 3.25f;
+
+    const SlotBytes before_dst(dst);
+    const auto before_stk = dst_stk, before_carry = dst_carry, before_logits = e.logits;
+    const auto before_pool_storage = dst_pool.storage;
+    const size_t pinned_before = pinned.size();
+
+    const auto assert_untouched = [&](int resets_before, int copies_before) {
+      assert(dst.reset_count == resets_before && copies == copies_before);
+      assert(SlotBytes(dst) == before_dst && dst_stk == before_stk && dst_carry == before_carry);
+      assert(e.logits == before_logits && e.overlap_logits_.sequence == &dst);
+      assert(e.head_screen_ws_.active && e.head_screen_plan_ == &dst);
+      assert(dst.qc.contains(kLayers) == dst_has_mtp);
+      assert(dst_pool.restore_calls == 0 && dst_pool.sync_calls == 0 && dst_pool.promote_calls == 0);
+      assert(dst_pool.canonicalize_calls == 0 && dst_pool.prepare_calls == 0 && dst_pool.checkpoint_calls == 0);
+      assert(dst_pool.storage == before_pool_storage);
+      assert(pinned.size() == pinned_before);
+    };
+
+    // Invalid page table, mismatched page payload, and truncated bytes must fail before EnsureMtpCache or Reset.
+    {
+      const int resets_before = dst.reset_count, copies_before = copies;
+      dst_pool.pages = {0, 1};
+      bool threw = false;
+      try { (void)ConversationStateIO::RestorePaged(e, dst, dst_pool, 0, *snapshot, dst_stk.data(), dst_carry.data()); }
+      catch (const std::runtime_error&) { threw = true; }
+      dst_pool.pages = {0, 1, 2};
+      assert(threw);
+      assert_untouched(resets_before, copies_before);
+
+      dst_pool.payload_bytes = layout.page_payload_bytes - 16;
+      threw = false;
+      try { (void)ConversationStateIO::RestorePaged(e, dst, dst_pool, 0, *snapshot, dst_stk.data(), dst_carry.data()); }
+      catch (const std::runtime_error&) { threw = true; }
+      dst_pool.payload_bytes = layout.page_payload_bytes;
+      assert(threw);
+      assert_untouched(resets_before, copies_before);
+
+      auto truncated = *snapshot;
+      truncated.bytes.pop_back();
+      threw = false;
+      try { (void)ConversationStateIO::RestorePaged(e, dst, dst_pool, 0, truncated, dst_stk.data(), dst_carry.data()); }
+      catch (const std::runtime_error&) { threw = true; }
+      assert(threw);
+      // Drop temporary copy before checking pinned_before.
+      truncated = {};
+      assert_untouched(resets_before, copies_before);
+    }
+
+    // PinnedVector<float> hipHostMalloc failure must fire before Reset, hipMemcpy, or kv_pool writes.
+    {
+      const int resets_before = dst.reset_count, copies_before = copies;
+      fail_pinned_alloc = true;
+      bool threw = false;
+      try { (void)ConversationStateIO::RestorePaged(e, dst, dst_pool, 0, *snapshot, dst_stk.data(), dst_carry.data()); }
+      catch (const std::bad_alloc&) { threw = true; }
+      fail_pinned_alloc = false;
+      assert(threw);
+      assert_untouched(resets_before, copies_before);
+    }
+
+    // Allocation-countdown sweep across every host operator new inside RestorePaged.
+    size_t restore_paged_ooms = 0;
+    for (long after = 0;; ++after) {
+      const int resets_before = dst.reset_count, copies_before = copies;
+      bool ok = false;
+      ConversationResume got;
+      allocations_failed = 0;
+      allocations_left = after;
+      try {
+        got = ConversationStateIO::RestorePaged(e, dst, dst_pool, 0, *snapshot, dst_stk.data(), dst_carry.data());
+        ok = true;
+      } catch (const std::bad_alloc&) {
+        ++restore_paged_ooms;
+      }
+      allocations_left = -1;
+      if (!ok) {
+        assert_untouched(resets_before, copies_before);
+      } else {
+        assert(pinned.size() == pinned_before);
+        assert(dst.reset_count == resets_before + 1 && copies > copies_before);
+        assert(dst.hist == snapshot->hist && dst.qc.contains(kLayers));
+        assert(dst_stk == src_stk && dst_carry == src_carry && e.logits == r.logits);
+        assert(!e.overlap_logits_.sequence && !e.head_screen_ws_.active && !e.head_screen_plan_);
+        assert(dst_pool.restore_calls == int(kNumPages) && dst_pool.sync_calls == 1);
+        assert(dst_pool.promote_calls == 1 && dst_pool.canonicalize_calls == 1 && dst_pool.canonicalized_n == kSnapLen);
+        assert(dst_pool.prepare_calls == 1 && dst_pool.checkpoint_calls == 1 && dst_pool.checkpoint_n == kSnapLen);
+        assert(dst_pool.storage == src_pool.storage);
+        assert(got.length == r.length && got.mpos == r.mpos && got.pending_tokens == r.pending_tokens);
+        assert(got.logits == r.logits);
+        break;
+      }
+    }
+    assert(restore_paged_ooms > 0);
+  }
+}
+
 #ifndef TAIL_INCR_TEST_NO_MAIN
 int main() {
+  TestConversationSnapshotRestoreOom();
+  TestConversationSnapshotRestorePagedOom();
   TestSlotCheckpointBufferMemsetLeakAndCopyPointToOom();
   CheckpointPublication();
   SaveKeepsTheTail();

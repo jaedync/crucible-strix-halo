@@ -675,41 +675,78 @@ __global__ void SnapshotCopyKernel(const SnapshotPiece* pieces, int first) {
   }
 }
 #endif
-// Copies each range to (save) or from (restore) its logical bytes in the snapshot chunks and waits for the copy. One
-// kernel on the null stream moves every piece: on gfx1151 it reached 86 GB/s where one hipMemcpy per span reached
-// 58 GB/s (bench/snapshot_copy_bench.hip). Null-stream order matches the hipMemcpy calls it replaces.
-inline void CopySnapshotRanges(const std::vector<SnapshotRange>& ranges, const SnapshotBytes& bytes, bool to_host) {
+// Builds the host/device piece list for `ranges` without modifying device state.
+inline std::vector<SnapshotPiece> PlanSnapshotRanges(std::span<const SnapshotRange> ranges, const SnapshotBytes& bytes,
+                                                     bool to_host) {
   std::vector<SnapshotPiece> pieces;
   for (const auto& range : ranges)
-    bytes.ForEachPiece(range.offset, range.bytes, [&](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
-      auto* device = static_cast<uint8_t*>(const_cast<void*>(range.device)) + at;
-      if (to_host) pieces.push_back({device, chunk.device + inside, count});
-      else pieces.push_back({chunk.device + inside, device, count});
-    });
+    bytes.ForEachPiece(range.offset, range.bytes,
+                       [&](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
+                         auto* device = static_cast<uint8_t*>(const_cast<void*>(range.device)) + at;
+                         if (to_host) pieces.push_back({device, chunk.device + inside, count});
+                         else pieces.push_back({chunk.device + inside, device, count});
+                       });
+  return pieces;
+}
+
 #ifdef __HIPCC__
-  // The piece table lives in pinned memory that the kernel reads; the wait below frees it for the next copy.
-  static std::mutex mutex;
-  static SnapshotPiece* table = nullptr;
-  static SnapshotPiece* device_table = nullptr;
-  static size_t capacity = 0;
-  std::lock_guard lock(mutex);
-  if (pieces.size() > capacity) {
-    if (table) HIP_OK(hipHostFree(table));
-    table = device_table = nullptr;
-    capacity = 0;
-    const size_t wanted = std::max<size_t>(pieces.size(), 4096);
-    if (hipHostMalloc(&table, wanted * sizeof(SnapshotPiece)) != hipSuccess) throw std::bad_alloc();
+namespace detail {
+struct SnapshotPieceTable {
+  std::mutex mutex;
+  SnapshotPiece* table = nullptr;
+  SnapshotPiece* device_table = nullptr;
+  size_t capacity = 0;
+
+  void EnsureLocked(size_t count) {
+    if (count <= capacity) return;
+    const size_t wanted = std::max<size_t>(count, 4096);
+    SnapshotPiece* next_table = nullptr;
+    if (hipHostMalloc(&next_table, wanted * sizeof(SnapshotPiece)) != hipSuccess) throw std::bad_alloc();
     void* mapped = nullptr;
-    HIP_OK(hipHostGetDevicePointer(&mapped, table, 0));
+    if (hipHostGetDevicePointer(&mapped, next_table, 0) != hipSuccess) {
+      HIP_OK_CLEANUP(hipHostFree(next_table));
+      throw std::bad_alloc();
+    }
+    SnapshotPiece* const old_table = table;
+    table = next_table;
     device_table = static_cast<SnapshotPiece*>(mapped);
     capacity = wanted;
+    if (old_table) HIP_OK_CLEANUP(hipHostFree(old_table));
   }
-  std::copy(pieces.begin(), pieces.end(), table);
-  constexpr int kMaxGridY = 65535;
-  for (size_t first = 0; first < pieces.size(); first += kMaxGridY) {
-    const unsigned count = unsigned(std::min<size_t>(kMaxGridY, pieces.size() - first));
-    hipLaunchKernelGGL(SnapshotCopyKernel, dim3(16, count), dim3(256), 0, 0, device_table, int(first));
-    HIP_OK(hipGetLastError());
+};
+inline SnapshotPieceTable& SharedSnapshotPieceTable() {
+  static SnapshotPieceTable state;
+  return state;
+}
+}  // namespace detail
+#endif
+
+// Pre-grows the monotonic pinned piece table before any device mutation so CopySnapshotPieces cannot throw bad_alloc.
+inline void ReserveSnapshotPieceTable(size_t piece_count) {
+#ifdef __HIPCC__
+  auto& state = detail::SharedSnapshotPieceTable();
+  std::lock_guard lock(state.mutex);
+  state.EnsureLocked(piece_count);
+#else
+  (void)piece_count;
+#endif
+}
+
+// Copies pre-planned pieces to (save) or from (restore) snapshot chunks and waits for the null stream.
+inline void CopySnapshotPieces(std::span<const SnapshotPiece> pieces, bool to_host) {
+#ifdef __HIPCC__
+  // The piece table lives in pinned memory that the kernel reads; the wait below frees it for the next copy.
+  auto& state = detail::SharedSnapshotPieceTable();
+  std::lock_guard lock(state.mutex);
+  if (!pieces.empty()) {
+    state.EnsureLocked(pieces.size());
+    std::copy(pieces.begin(), pieces.end(), state.table);
+    constexpr int kMaxGridY = 65535;
+    for (size_t first = 0; first < pieces.size(); first += kMaxGridY) {
+      const unsigned count = unsigned(std::min<size_t>(kMaxGridY, pieces.size() - first));
+      hipLaunchKernelGGL(SnapshotCopyKernel, dim3(16, count), dim3(256), 0, 0, state.device_table, int(first));
+      HIP_OK(hipGetLastError());
+    }
   }
 #else
   for (const auto& piece : pieces)
@@ -717,10 +754,20 @@ inline void CopySnapshotRanges(const std::vector<SnapshotRange>& ranges, const S
 #endif
   HIP_OK(hipStreamSynchronize(0));
 }
+
+// Copies each range to (save) or from (restore) its logical bytes in the snapshot chunks and waits for the copy. One
+// kernel on the null stream moves every piece: on gfx1151 it reached 86 GB/s where one hipMemcpy per span reached
+// 58 GB/s (bench/snapshot_copy_bench.hip). Null-stream order matches the hipMemcpy calls it replaces.
+inline void CopySnapshotRanges(const std::vector<SnapshotRange>& ranges, const SnapshotBytes& bytes, bool to_host) {
+  const auto pieces = PlanSnapshotRanges(ranges, bytes, to_host);
+  CopySnapshotPieces(pieces, to_host);
+}
+
 // Copies the spans, in order, to (save) or from (restore) the whole snapshot.
 template<class Span>
 void CopySnapshotSpans(const std::vector<Span>& spans, const SnapshotBytes& bytes, bool to_host) {
   std::vector<SnapshotRange> ranges;
+  ranges.reserve(spans.size());
   size_t offset = 0;
   for (const auto& span : spans) {
     ranges.push_back({span.pointer, span.bytes, offset});

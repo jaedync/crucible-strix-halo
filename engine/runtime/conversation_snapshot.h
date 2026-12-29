@@ -9,6 +9,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 
 struct ConversationSnapshot {
   std::vector<int> hist;
@@ -372,11 +373,22 @@ struct ConversationStateIO {
     CopySnapshotRanges(copies, snapshot->bytes, true);
     return snapshot;
   }
-  static ConversationResume Restore(Engine& e, SequenceState& state, const ConversationSnapshot& snapshot,
-                                    float* stk, float* carry) {
-    Validate(e, state, snapshot.resume, snapshot.hist.size(), stk, carry, false);
+ private:
+  struct MtpPiecePatch {
+    size_t piece_index;
+    int field;
+    size_t offset;
+  };
+  struct RestorePlan {
+    std::vector<SnapshotPiece> pieces;
+    std::vector<MtpPiecePatch> mtp_patches;
+    std::vector<crucible::PagedQsaLayerOffsets> paged_layers;
+    bool need_mtp = false;
+  };
+
+  static bool ValidateRestoreLayout(const SequenceState& state, const ConversationSnapshot& snapshot) {
     const bool mtp = std::any_of(snapshot.qsa_layout.begin(), snapshot.qsa_layout.end(),
-                               [](const auto& item) { return item.first == kLayers; });
+                                 [](const auto& item) { return item.first == kLayers; });
     auto trunk_layout = snapshot.qsa_layout;
     std::erase_if(trunk_layout, [](const auto& item) { return item.first == kLayers; });
     if (trunk_layout != Layout(state, false) || (snapshot.resume.mpos > 0 && !mtp))
@@ -387,36 +399,144 @@ struct ConversationStateIO {
       std::sort(expected.begin(), expected.end());
       if (expected != snapshot.qsa_layout) throw std::runtime_error("snapshot raw cache layout changed");
     }
-    size_t total = 0;
-    for (const auto& span : Spans(state, snapshot.hist.size(), snapshot.resume.mpos, stk, carry, mtp))
-      total += span.bytes;
-    if (mtp && !state.qc.contains(kLayers) && snapshot.resume.mpos > 0) total += MtpBytes(state, snapshot.resume.mpos);
     if (snapshot.qsa_pool_bf16 != StatePoolBf16(state))
       throw std::runtime_error("snapshot QSA pool format changed");
     if (snapshot.kv_layout != StateKvLayout(state))
       throw std::runtime_error("snapshot QSA KV layout changed");
-    if (total != snapshot.bytes.size()) throw std::runtime_error("snapshot state layout changed");
-    if (mtp && !state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
-    const auto spans = Spans(state, snapshot.hist.size(), snapshot.resume.mpos, stk, carry, mtp);
-    state.Reset();
-    CopySnapshotSpans(spans, snapshot.bytes, false);
+    return mtp;
+  }
+
+  // Plans every snapshot copy piece and verifies total byte size before EnsureMtpCache or state.Reset().
+  // When MTP is absent on `state`, records placeholder piece indices patched right after EnsureMtpCache.
+  static RestorePlan PlanRestore(const SequenceState& state, const ConversationSnapshot& snapshot,
+                                 float* stk, float* carry, bool mtp, bool paged) {
+    RestorePlan plan;
+    plan.need_mtp = mtp && !state.qc.contains(kLayers);
+    struct PlannedRange {
+      const void* device = nullptr;
+      size_t bytes = 0;
+      size_t offset = 0;
+      int mtp_field = -1;  // -1: concrete pointer in `device`; 0..3: k/v/ik_raw/ik_pool after EnsureMtpCache
+    };
+    std::vector<PlannedRange> ranges;
+    size_t offset = 0;
+    const auto add_dev = [&](const void* p, size_t bytes) {
+      if (!bytes) return;
+      ranges.push_back({p, bytes, offset, -1});
+      offset += bytes;
+    };
+    const auto add_pending_mtp = [&]() {
+      const auto sizes = QsaSnapshotSpans(StateKvLayout(state), state.compact_state ? kQsaRawSlots : 0,
+                                          size_t(snapshot.resume.mpos), StatePoolBf16(state));
+      for (int field = 0; field < 4; ++field) {
+        if (!sizes[size_t(field)].bytes) continue;
+        ranges.push_back({nullptr, sizes[size_t(field)].bytes, offset, field});
+        offset += sizes[size_t(field)].bytes;
+      }
+    };
+    for (const auto& span : state.FixedSpans()) add_dev(span.pointer, span.bytes);
+    bool mtp_emitted = !plan.need_mtp;
+    for (const auto& [l, c] : state.qc) {
+      if (!mtp_emitted && l > kLayers) {
+        add_pending_mtp();
+        mtp_emitted = true;
+      }
+      if (l == kLayers && !mtp) continue;
+      const size_t length = l == kLayers ? size_t(snapshot.resume.mpos) : snapshot.hist.size();
+      const auto sizes = QsaSnapshotSpans(CacheKvLayout(c), c.raw_slots, length, CachePoolBf16(c));
+      if (paged && l < kLayers && c.k == nullptr) {
+        crucible::PagedQsaLayerOffsets lo;
+        lo.k_off = offset;
+        offset += sizes[0].bytes;
+        lo.v_off = offset;
+        offset += sizes[1].bytes;
+        add_dev(c.ik_raw, sizes[2].bytes);
+        lo.pool_off = offset;
+        offset += sizes[3].bytes;
+        plan.paged_layers.push_back(lo);
+      } else {
+        add_dev(c.k, sizes[0].bytes);
+        add_dev(c.v, sizes[1].bytes);
+        add_dev(c.ik_raw, sizes[2].bytes);
+        add_dev(c.ik_pool, sizes[3].bytes);
+      }
+    }
+    if (!mtp_emitted) add_pending_mtp();
+    add_dev(stk, sizeof(float) * (kMaxRows + 1) * kWide);
+    add_dev(carry, sizeof(float) * kWide);
+    if (offset != snapshot.bytes.size()) throw std::runtime_error("snapshot state layout changed");
+
+    for (const auto& range : ranges) {
+      snapshot.bytes.ForEachPiece(
+          range.offset, range.bytes, [&](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
+            if (range.mtp_field >= 0) {
+              plan.mtp_patches.push_back({plan.pieces.size(), range.mtp_field, at});
+              plan.pieces.push_back({chunk.device + inside, nullptr, count});
+            } else {
+              auto* device = static_cast<uint8_t*>(const_cast<void*>(range.device)) + at;
+              plan.pieces.push_back({chunk.device + inside, device, count});
+            }
+          });
+    }
+    ReserveSnapshotPieceTable(plan.pieces.size());
+    return plan;
+  }
+
+  static void PatchMtpPieces(const SequenceState& state, std::vector<SnapshotPiece>& pieces,
+                             std::span<const MtpPiecePatch> patches) {
+    if (patches.empty()) return;
+    const auto& c = state.qc.at(kLayers);
+    void* const ptrs[4] = {c.k, c.v, c.ik_raw, c.ik_pool};
+    for (const auto& patch : patches)
+      pieces[patch.piece_index].dst = static_cast<uint8_t*>(ptrs[patch.field]) + patch.offset;
+  }
+
+  static PinnedVector<float> StageLogits(const std::vector<float>& src) {
+    PinnedVector<float> staged;
+    if (!src.empty()) staged.assign(src.begin(), src.end());
+    return staged;
+  }
+
+  static void ApplyRestoredState(Engine& e, SequenceState& state, std::vector<int> hist,
+                                 const RetainedPrefix& retained, const PinnedVector<float>& logits) {
+    static_assert(std::is_nothrow_move_assignable_v<std::vector<int>>);
     state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
     [](auto& s) {
       if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
       if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
     }(state);
-    state.hist = snapshot.hist;
-    state.retained = snapshot.retained;
+    state.hist = std::move(hist);
+    state.retained = retained;
     e.overlap_logits_.Clear();
     e.head_screen_ws_.active = false;
     e.head_screen_plan_ = nullptr;
-    if (!snapshot.resume.logits.empty()) {
-      const PinnedVector<float> logits(snapshot.resume.logits.begin(), snapshot.resume.logits.end());
+    if (!logits.empty()) {
       HIP_OK(hipMemcpy(e.logits_, logits.data(), sizeof(float) * kVocab, hipMemcpyHostToDevice));
     }
+  }
+
+ public:
+  static ConversationResume Restore(Engine& e, SequenceState& state, const ConversationSnapshot& snapshot,
+                                    float* stk, float* carry) {
+    static_assert(std::is_nothrow_move_constructible_v<ConversationResume>);
+    Validate(e, state, snapshot.resume, snapshot.hist.size(), stk, carry, false);
+    const bool mtp = ValidateRestoreLayout(state, snapshot);
+    auto plan = PlanRestore(state, snapshot, stk, carry, mtp, /*paged=*/false);
+    // Pre-allocate all host state and pinned staging before EnsureMtpCache or any device write.
+    std::vector<int> hist(snapshot.hist);
+    ConversationResume resume(snapshot.resume);
+    const PinnedVector<float> logits = StageLogits(snapshot.resume.logits);
+
+    if (plan.need_mtp) {
+      e.EnsureMtpCache(state, 0);
+      PatchMtpPieces(state, plan.pieces, plan.mtp_patches);
+    }
+    state.Reset();
+    CopySnapshotPieces(plan.pieces, /*to_host=*/false);
+    ApplyRestoredState(e, state, std::move(hist), snapshot.retained, logits);
     // RunGen rebuilds the request's proposal head before restore. Another request's
     // observed suffix must not change proposal probabilities or mapping ownership.
-    return snapshot.resume;
+    return resume;
   }
   // Restore's MTP step for a slot write with no snapshot (SlotCheckpointIO::CopyTo): Engine::EnsureMtpCache is
   // private, and this struct is its friend.
@@ -500,77 +620,44 @@ struct ConversationStateIO {
   template <class KvPool>
   static ConversationResume RestorePaged(Engine& e, SequenceState& state, KvPool& kv_pool, int slot,
                                          const ConversationSnapshot& snapshot, float* stk, float* carry) {
+    static_assert(std::is_nothrow_move_constructible_v<ConversationResume>);
     Validate(e, state, snapshot.resume, snapshot.hist.size(), stk, carry, false);
-    const bool mtp = std::any_of(snapshot.qsa_layout.begin(), snapshot.qsa_layout.end(),
-                                 [](const auto& item) { return item.first == kLayers; });
-    auto trunk_layout = snapshot.qsa_layout;
-    std::erase_if(trunk_layout, [](const auto& item) { return item.first == kLayers; });
-    if (trunk_layout != Layout(state, false) || (snapshot.resume.mpos > 0 && !mtp))
-      throw std::runtime_error("snapshot cache layout or MTP presence changed");
-    if (mtp) {
-      auto expected = Layout(state, false);
-      expected.emplace_back(kLayers, state.compact_state ? kQsaRawSlots : 0);
-      std::sort(expected.begin(), expected.end());
-      if (expected != snapshot.qsa_layout) throw std::runtime_error("snapshot raw cache layout changed");
-    }
-    if (snapshot.qsa_pool_bf16 != StatePoolBf16(state))
-      throw std::runtime_error("snapshot QSA pool format changed");
-    if (snapshot.kv_layout != StateKvLayout(state))
-      throw std::runtime_error("snapshot QSA KV layout changed");
-    if (mtp && !state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
+    const bool mtp = ValidateRestoreLayout(state, snapshot);
+    auto plan = PlanRestore(state, snapshot, stk, carry, mtp, /*paged=*/true);
 
-    std::vector<SnapshotRange> ranges;
-    std::vector<crucible::PagedQsaLayerOffsets> paged_layers;
-    size_t offset = 0;
-    const auto add_dev = [&](const void* p, size_t bytes) {
-      if (!bytes) return;
-      ranges.push_back({p, bytes, offset});
-      offset += bytes;
-    };
-    for (const auto& span : state.FixedSpans()) add_dev(span.pointer, span.bytes);
-    for (const auto& [l, c] : state.qc) {
-      if (l == kLayers && !mtp) continue;
-      const size_t length = l == kLayers ? size_t(snapshot.resume.mpos) : snapshot.hist.size();
-      const auto sizes = QsaSnapshotSpans(CacheKvLayout(c), c.raw_slots, length, CachePoolBf16(c));
-      if (l < kLayers && c.k == nullptr) {
-        crucible::PagedQsaLayerOffsets lo;
-        lo.k_off = offset;
-        offset += sizes[0].bytes;
-        lo.v_off = offset;
-        offset += sizes[1].bytes;
-        add_dev(c.ik_raw, sizes[2].bytes);
-        lo.pool_off = offset;
-        offset += sizes[3].bytes;
-        paged_layers.push_back(lo);
-      } else {
-        add_dev(c.k, sizes[0].bytes);
-        add_dev(c.v, sizes[1].bytes);
-        add_dev(c.ik_raw, sizes[2].bytes);
-        add_dev(c.ik_pool, sizes[3].bytes);
-      }
-    }
-    add_dev(stk, sizeof(float) * (kMaxRows + 1) * kWide);
-    add_dev(carry, sizeof(float) * kWide);
-    if (offset != snapshot.bytes.size()) throw std::runtime_error("snapshot state layout changed");
-
-    state.Reset();
-    CopySnapshotRanges(ranges, snapshot.bytes, /*to_host=*/false);
-
-    if (!paged_layers.empty() && !snapshot.hist.empty()) {
-      const auto pages = kv_pool.SlotPages(slot);
-      const size_t n = snapshot.hist.size();
-      const size_t num_pages = (n + 63u) / 64u;
+    const bool has_paged_rows = !plan.paged_layers.empty() && !snapshot.hist.empty();
+    const size_t n = snapshot.hist.size();
+    const size_t num_pages = has_paged_rows ? (n + 63u) / 64u : 0;
+    std::vector<int32_t> pages;
+    crucible::PagedQsaLayout layout{};
+    std::vector<uint8_t> page_buf;
+    if (has_paged_rows) {
+      pages = kv_pool.SlotPages(slot);
       if (pages.size() < num_pages) {
         throw std::runtime_error("RestorePaged: slot page table shorter than snapshot length");
       }
-      const auto layout = crucible::PagedQsaLayout::Make(static_cast<int>(paged_layers.size()), StateKvLayout(state),
-                                                         StatePoolBf16(state), kIdxDim);
+      layout = crucible::PagedQsaLayout::Make(static_cast<int>(plan.paged_layers.size()), StateKvLayout(state),
+                                              StatePoolBf16(state), kIdxDim);
       if (kv_pool.PagePayloadBytes() != layout.page_payload_bytes) {
         throw std::runtime_error("RestorePaged: KV pool page payload size mismatch");
       }
-      std::vector<uint8_t> page_buf(layout.page_payload_bytes);
+      page_buf.resize(layout.page_payload_bytes);
+    }
+    // Pre-allocate all host state and pinned staging before EnsureMtpCache, state.Reset(), or kv_pool mutations.
+    std::vector<int> hist(snapshot.hist);
+    ConversationResume resume(snapshot.resume);
+    const PinnedVector<float> logits = StageLogits(snapshot.resume.logits);
+
+    if (plan.need_mtp) {
+      e.EnsureMtpCache(state, 0);
+      PatchMtpPieces(state, plan.pieces, plan.mtp_patches);
+    }
+    state.Reset();
+    CopySnapshotPieces(plan.pieces, /*to_host=*/false);
+
+    if (has_paged_rows) {
       for (size_t p = 0; p < num_pages; ++p) {
-        crucible::GatherSnapshotToPagedQsaPage(layout, p, n, paged_layers, snapshot.bytes, page_buf.data());
+        crucible::GatherSnapshotToPagedQsaPage(layout, p, n, plan.paged_layers, snapshot.bytes, page_buf.data());
         kv_pool.RestorePage(pages[p], page_buf.data());
       }
       kv_pool.Synchronize();
@@ -581,25 +668,12 @@ struct ConversationStateIO {
       kv_pool.PrepareSlotForDecode(slot);
     }
 
-    state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
-    [](auto& s) {
-      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
-      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
-    }(state);
-    state.hist = snapshot.hist;
-    state.retained = snapshot.retained;
-    if (!paged_layers.empty() && !snapshot.hist.empty() && (snapshot.hist.size() % 64u) == 0) {
-      if constexpr (requires { kv_pool.SaveRecurrentCheckpointAt(slot, snapshot.hist.size()); }) {
-        kv_pool.SaveRecurrentCheckpointAt(slot, snapshot.hist.size());
+    ApplyRestoredState(e, state, std::move(hist), snapshot.retained, logits);
+    if (has_paged_rows && (n % 64u) == 0) {
+      if constexpr (requires { kv_pool.SaveRecurrentCheckpointAt(slot, n); }) {
+        kv_pool.SaveRecurrentCheckpointAt(slot, n);
       }
     }
-    e.overlap_logits_.Clear();
-    e.head_screen_ws_.active = false;
-    e.head_screen_plan_ = nullptr;
-    if (!snapshot.resume.logits.empty()) {
-      const PinnedVector<float> logits(snapshot.resume.logits.begin(), snapshot.resume.logits.end());
-      HIP_OK(hipMemcpy(e.logits_, logits.data(), sizeof(float) * kVocab, hipMemcpyHostToDevice));
-    }
-    return snapshot.resume;
+    return resume;
   }
 };
