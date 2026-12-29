@@ -1,0 +1,358 @@
+{
+  "spec": "proWaves.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/pro/mod.rs",
+      "what": "24-74,82-169: complete, opening_requests, Wave::prepare and seeds"
+    },
+    {
+      "path": "rust/crucible-server/src/pro/escalate.rs",
+      "what": "9-105: budgets, agreement, run, reconcile and fallback"
+    },
+    {
+      "path": "rust/crucible-server/src/pro/recipe.rs",
+      "what": "65-115: ready host and width"
+    },
+    {
+      "path": "rust/crucible-server/src/pro/strategy.rs",
+      "what": "16-55,86-111: domain, cue sizes and routes"
+    },
+    {
+      "path": "rust/crucible-server/src/pro/synthesize.rs",
+      "what": "75-104,141-164,189-210: groups, summary and evidence"
+    },
+    {
+      "path": "rust/crucible-server/src/pro/adversarial.rs",
+      "what": "6,44-90: probe budget and observations"
+    },
+    {
+      "path": "rust/crucible-server/src/pro/recycle.rs",
+      "what": "34-102: lease, observation, prune, finish and validation"
+    },
+    {
+      "path": "rust/crucible-server/src/pro/transport.rs",
+      "what": "18-45,130-148: usage and capture"
+    },
+    {
+      "path": "rust/crucible-server/src/handler.rs",
+      "what": "176-218,287-293,621-666,818-852,924-952: errors, registration, cancellation and dispatch"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/pro.rs",
+      "what": "14-96,116-299,314-485: worker paths, guard, collection and reply"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/choices.rs",
+      "what": "32-46: group cancellation"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/requests.rs",
+      "what": "103-150: registration and settlement"
+    },
+    {
+      "path": "rust/crucible-server/src/active_requests.rs",
+      "what": "134-171: register and cancel jobs"
+    },
+    {
+      "path": "rust/crucible-server/src/service.rs",
+      "what": "265-296,528-557,592-652: events and fit"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch_backend.rs",
+      "what": "871-888,943-979: continuation and batch contract"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/job.rs",
+      "what": "436-454: events and cancel flag"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/append.rs",
+      "what": "89-101,120-150: lift and transfer a held slot"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/events.rs",
+      "what": "163-175,490-503,548-580: stop IDs, pool limits and failures"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/admission.rs",
+      "what": "39-46: refuse a full queue before creating jobs"
+    }
+  ],
+  "invariants": [
+    "waveBound",
+    "fits",
+    "directBound",
+    "noLeak",
+    "certified",
+    "evidence",
+    "probeGate",
+    "selected",
+    "leaseIdentity",
+    "holdsReleased",
+    "failClosed"
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "Complete wave and independent planner transitions at e4dc421.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-deep-width",
+      "mirrors": "pro/escalate.rs:85 uses the entire width",
+      "replace": [
+        {
+          "from": "smaller(s.width, 12)",
+          "to": "s.width"
+        }
+      ],
+      "expect": {
+        "violates": "waveBound"
+      }
+    },
+    {
+      "name": "mutant-skip-reserve",
+      "mirrors": "pro/mod.rs:69 omits the cue allowance",
+      "replace": [
+        {
+          "from": "opening(b, extra, FULL)",
+          "to": "b"
+        }
+      ],
+      "expect": {
+        "violates": "fits"
+      }
+    },
+    {
+      "name": "mutant-accept-63",
+      "mirrors": "pro/mod.rs:25 lowers MIN_BUDGET",
+      "replace": [
+        {
+          "from": "MIN_BUDGET = 64",
+          "to": "MIN_BUDGET = 63"
+        }
+      ],
+      "expect": {
+        "violates": "fits"
+      }
+    },
+    {
+      "name": "mutant-probe-limit",
+      "mirrors": "pro/adversarial.rs:6 doubles the probe budget",
+      "replace": [
+        {
+          "from": "(phase == \"Probe\") 1024",
+          "to": "(phase == \"Probe\") 2048"
+        }
+      ],
+      "expect": {
+        "violates": "fits"
+      }
+    },
+    {
+      "name": "mutant-direct-overrun",
+      "mirrors": "handler/pro.rs:265 reads one extra direct token; service.rs:279-281 rejects it",
+      "replace": [
+        {
+          "from": "smaller(s.reserve, s.budget)",
+          "to": "smaller(s.reserve, s.budget + 1)"
+        }
+      ],
+      "expect": {
+        "violates": "directBound"
+      }
+    },
+    {
+      "name": "mutant-keep-jobs",
+      "mirrors": "handler/pro.rs:23 omits group cancellation. Keep the API cancel and the scout leader cleanup at handler.rs:844-846.",
+      "replace": [
+        {
+          "from": "val failed = { ...drained,",
+          "to": "val failed = { ...drained, closed: if (cancel) s.issued else s.closed + (if (s.phase == \"Scout\" and (s.pc == \"reading\" or s.lifted > 0)) 1 else 0),"
+        }
+      ],
+      "expect": {
+        "violates": "noLeak"
+      }
+    },
+    {
+      "name": "mutant-two-votes",
+      "mirrors": "pro/escalate.rs:53 accepts two high votes",
+      "replace": [
+        {
+          "from": "votes >= 3",
+          "to": "votes >= 2"
+        }
+      ],
+      "expect": {
+        "violates": "certified"
+      }
+    },
+    {
+      "name": "mutant-no-certification",
+      "mirrors": "pro/escalate.rs:52 accepts missing confidence",
+      "replace": [
+        {
+          "from": "minority > 0 and votes",
+          "to": "votes"
+        }
+      ],
+      "expect": {
+        "violates": "certified"
+      }
+    },
+    {
+      "name": "mutant-weak-weight",
+      "mirrors": "pro/escalate.rs:53 accepts half the total",
+      "replace": [
+        {
+          "from": "5 * weight >= 3 *",
+          "to": "2 * weight >= 1 *"
+        }
+      ],
+      "expect": {
+        "violates": "certified"
+      }
+    },
+    {
+      "name": "mutant-count-cut",
+      "mirrors": "pro/mod.rs:43 counts a capped answer",
+      "replace": [
+        {
+          "from": "and k != \"cut\" and",
+          "to": "and"
+        }
+      ],
+      "expect": {
+        "violates": "evidence"
+      }
+    },
+    {
+      "name": "mutant-skip-probe",
+      "mirrors": "pro/escalate.rs:90 skips the code probe",
+      "replace": [
+        {
+          "from": "x.code and g.best != 0",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "probeGate"
+      }
+    },
+    {
+      "name": "mutant-reuse-cut",
+      "mirrors": "pro/escalate.rs:66 publishes truncated synthesis",
+      "replace": [
+        {
+          "from": "fallback(y, not(complete(k)),",
+          "to": "fallback(y, false,"
+        }
+      ],
+      "expect": {
+        "violates": "selected"
+      }
+    },
+    {
+      "name": "mutant-ignore-room",
+      "mirrors": "pro/escalate.rs:67 propagates NO_ROOM despite a complete group",
+      "replace": [
+        {
+          "from": "fallback(plan, s.phase != \"Scout\",",
+          "to": "fallback(plan, false,"
+        }
+      ],
+      "expect": {
+        "violates": "selected"
+      }
+    },
+    {
+      "name": "mutant-same-generation",
+      "mirrors": "pro/recycle.rs:89 reissues the stale generation",
+      "replace": [
+        {
+          "from": "p.generation + 1",
+          "to": "p.generation"
+        }
+      ],
+      "expect": {
+        "violates": "leaseIdentity"
+      }
+    },
+    {
+      "name": "mutant-stale-finish",
+      "mirrors": "pro/recycle.rs:69 checks only the slot",
+      "replace": [
+        {
+          "from": "p.live.contains(0) and p.generation == 0",
+          "to": "p.live.contains(0)"
+        }
+      ],
+      "expect": {
+        "violates": "leaseIdentity"
+      }
+    },
+    {
+      "name": "mutant-skip-lift",
+      "mirrors": "handler/pro.rs:145 leaves the direct opener paused",
+      "replace": [
+        {
+          "from": "lifted: direct",
+          "to": "lifted: 0"
+        }
+      ],
+      "expect": {
+        "violates": "holdsReleased"
+      }
+    },
+    {
+      "name": "mutant-fallback-error",
+      "mirrors": "pro/escalate.rs:67 reuses a candidate after a worker error",
+      "replace": [
+        {
+          "from": "fallback(failed, false,",
+          "to": "fallback(failed, not(cancel),"
+        }
+      ],
+      "expect": {
+        "violates": "failClosed"
+      }
+    }
+  ],
+  "traces": {
+    "check": "code",
+    "out": "traces.itf.jsonl.gz",
+    "n": 256,
+    "steps": 14,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessAgree",
+      "witnessHeavy",
+      "witnessMissing",
+      "witnessTwo",
+      "witnessSplit",
+      "witnessPartial",
+      "witnessMin",
+      "witnessNoGroup",
+      "witnessDeep",
+      "witnessRefit",
+      "witnessFull",
+      "witnessCapped",
+      "witnessEmpty",
+      "witnessDirect",
+      "witnessBlank",
+      "witnessNoFallback",
+      "witnessBusy",
+      "witnessCancel",
+      "witnessFailure",
+      "witnessProbeError",
+      "witnessFinalCancel",
+      "witnessConsume",
+      "witnessFailed",
+      "witnessDonor",
+      "witnessNoDonor"
+    ]
+  }
+}

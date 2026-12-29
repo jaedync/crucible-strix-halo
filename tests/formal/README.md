@@ -16,6 +16,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | [`pd-usb4-lease/`](pd-usb4-lease/README.md) | `pdLease.qnt` | Remote prefill-decode (PD) ticket lifecycle and USB4 lane lease protocol | C++ headers via `replay.py` (ASan/UBSan) |
 | [`ple-host-uma-ring/`](ple-host-uma-ring/README.md) | `pleHostUmaRing.qnt` | Host PLE gather pool, background read hints, destructor drain, and zero-copy UMA ring handoff | C++ headers via `replay.py` (ASan/UBSan/TSan) |
 | [`plugin-shutdown-pass/`](plugin-shutdown-pass/README.md) | `pluginShutdownPass.qnt` | In-process plugin load, owner thread, interleaved prefill passes, last in, first out pauses, watchdog, and server close | C ABI plugin via `replay.py` (ASan/UBSan) and the Rust link via `link_probe.py` |
+| [`pro-waves/`](pro-waves/README.md) | `proWaves.qnt` | Pro wave budgets, direct answers, escalation, fallback, cancellation, and slot recycling | Rust `Handler` and `Planner` (`replay_pro_waves`) |
 | [`psi-contraction/`](psi-contraction/README.md) | `psiContraction.qnt` | PSI memory-pressure segment release, 10-second cooldown, reserve-deficit override, and spill protection | C++ headers via `replay.py` (ASan/UBSan) |
 | [`qsa-kv-slab/`](qsa-kv-slab/README.md) | `qsaKvSlab.qnt` | Qwen 4 and Flash Next unified QSA paged KV pool, dynamic GPU segments, and recurrent checkpoints | C++ headers via `replay.py` (ASan/UBSan) |
 | [`sched-fairness/`](sched-fairness/README.md) | `schedFairness.qnt` | Scheduler choice between decode rounds and prefill chunks under contention | Rust `Batch::schedule` (`the_scheduler_follows_the_fairness_model`) |
@@ -35,6 +36,7 @@ cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- 
   replay_admission_traces the_scheduler_follows_the_fairness_model \
   the_worker_follows_the_fork_pd_model replay_tool_loop_traces
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test pro_waves_model
 ```
 
 Run `python3 -I tests/formal/tool-loop-retry/code_mutants.py --admission` for `admission` mutants.
