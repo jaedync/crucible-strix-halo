@@ -4,6 +4,7 @@
 //! validates UTF-8 boundaries before slicing, and routes non-scalar arguments through `py_text_bounded`.
 
 use crate::template::{byte_limit_error, output_byte_budget, py_text_bounded, MAX_JINJA_DEPTH};
+use crate::template_collections::bounded_get_item;
 use crate::template_guards::escape_filter;
 use minijinja::formatting::{format as mj_format, FormatStyle};
 use minijinja::value::{from_args, Kwargs, Rest, Value as JValue, ValueKind, ValueOrKwargs};
@@ -185,7 +186,7 @@ fn resolve_str_format_field(
             if attr.is_empty() {
                 return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "missing attribute name after '.'"));
             }
-            curr = curr.get_attr(attr)?;
+            curr = bounded_get_item(state, &curr, &JValue::from(attr))?;
             tail = &after_dot[end..];
         } else if let Some(after_br) = tail.strip_prefix('[') {
             let close = after_br.find(']').ok_or_else(|| {
@@ -193,9 +194,9 @@ fn resolve_str_format_field(
             })?;
             let key = &after_br[..close];
             curr = if let Ok(num) = key.parse::<usize>() {
-                curr.get_item_by_index(num)?
+                bounded_get_item(state, &curr, &JValue::from(num))?
             } else {
-                curr.get_attr(key)?
+                bounded_get_item(state, &curr, &JValue::from(key))?
             };
             tail = &after_br[close + 1..];
         } else {

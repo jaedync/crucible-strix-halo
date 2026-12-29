@@ -76,6 +76,32 @@ pub(crate) fn install(env: &mut Environment<'static>) {
         });
     }
     env.add_test("in", bounded_in_test);
+    env.add_test("iterable", |state: &State, v: JValue| -> Result<bool, minijinja::Error> {
+        state.consume_fuel(1)?;
+        match v.kind() {
+            ValueKind::String | ValueKind::Undefined | ValueKind::None => Ok(true),
+            _ => Ok(minijinja::tests::is_iterable(&v)),
+        }
+    });
+    env.add_test("sameas", |state: &State, a: JValue, b: JValue| -> Result<bool, minijinja::Error> {
+        state.consume_fuel(1)?;
+        if a.kind() == b.kind() {
+            if a.kind() == ValueKind::String {
+                if let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) {
+                    if sa.len() == sb.len() && sa.len() >= 64 {
+                        state.consume_fuel((sa.len() as u64) / 64)?;
+                    }
+                }
+            } else if a.kind() == ValueKind::Bytes {
+                if let (Some(ba), Some(bb)) = (a.as_bytes(), b.as_bytes()) {
+                    if ba.len() == bb.len() && ba.len() >= 64 {
+                        state.consume_fuel((ba.len() as u64) / 64)?;
+                    }
+                }
+            }
+        }
+        Ok(minijinja::tests::is_sameas(&a, &b))
+    });
 
     env.add_function("debug", debug_function);
     env.add_function("dict", dict_function);
@@ -104,6 +130,20 @@ pub(crate) fn validate_jvalue_bounded(state: &State, v: &JValue, depth: usize) -
     }
     state.consume_fuel(if depth == 0 { 1 } else { FROM_JINJA_NODE_FUEL })?;
     match v.kind() {
+        ValueKind::String => {
+            if let Some(s) = v.as_str() {
+                if s.len() >= 64 {
+                    state.consume_fuel((s.len() as u64) / 64)?;
+                }
+            }
+        }
+        ValueKind::Bytes => {
+            if let Some(b) = v.as_bytes() {
+                if b.len() >= 64 {
+                    state.consume_fuel((b.len() as u64) / 64)?;
+                }
+            }
+        }
         ValueKind::Seq | ValueKind::Iterable => {
             for item in v.try_iter()?.checked() {
                 validate_jvalue_bounded(state, &item?, depth + 1)?;
@@ -121,6 +161,82 @@ pub(crate) fn validate_jvalue_bounded(state: &State, v: &JValue, depth: usize) -
     Ok(())
 }
 
+/// Charge lookup fuel for scalar string/bytes keys and bound-check container keys before map/item lookup.
+pub(crate) fn charge_key_lookup(state: &State, key: &JValue) -> Result<(), minijinja::Error> {
+    match key.kind() {
+        ValueKind::String => {
+            if let Some(s) = key.as_str() {
+                if s.len() >= 64 {
+                    state.consume_fuel((s.len() as u64) / 64)?;
+                }
+            }
+            Ok(())
+        }
+        ValueKind::Bytes => {
+            if let Some(b) = key.as_bytes() {
+                if b.len() >= 64 {
+                    state.consume_fuel((b.len() as u64) / 64)?;
+                }
+            }
+            Ok(())
+        }
+        _ if is_scalar_jvalue(key) => Ok(()),
+        _ => validate_jvalue_bounded(state, key, 0),
+    }
+}
+
+/// Fuel-metered item lookup matching `minijinja::Value::get_item` without unbounded `Iterable`/`String` scans.
+pub(crate) fn bounded_get_item(state: &State, container: &JValue, key: &JValue) -> Result<JValue, minijinja::Error> {
+    state.consume_fuel(1)?;
+    charge_key_lookup(state, key)?;
+    if container.is_undefined() {
+        return container.get_item(key);
+    }
+    match container.kind() {
+        ValueKind::String => {
+            let len = container.as_str().map_or(0, str::len);
+            state.consume_fuel((len as u64 / 64).max(1))?;
+            container.get_item(key)
+        }
+        ValueKind::Iterable => {
+            if let Some(rv) = container.as_object().and_then(|o| o.get_value(key)) {
+                return Ok(rv);
+            }
+            let Some(raw_i) = key.as_i64().and_then(|v| isize::try_from(v).ok()) else {
+                return Ok(JValue::UNDEFINED);
+            };
+            if let Some(len) = container.len() {
+                let target = if raw_i < 0 {
+                    let Some(idx) = len.checked_sub(raw_i.unsigned_abs()) else {
+                        return Ok(JValue::UNDEFINED);
+                    };
+                    idx
+                } else {
+                    raw_i as usize
+                };
+                let steps = target.min(len) as u64;
+                if steps > 0 {
+                    state.consume_fuel(steps)?;
+                }
+                return container.get_item(key);
+            }
+            if raw_i < 0 {
+                return Ok(JValue::UNDEFINED);
+            }
+            let target = raw_i as usize;
+            for (idx, item) in container.try_iter()?.checked().enumerate() {
+                state.consume_fuel(1)?;
+                let item = item?;
+                if idx == target {
+                    return Ok(item);
+                }
+            }
+            Ok(JValue::UNDEFINED)
+        }
+        _ => container.get_item(key),
+    }
+}
+
 /// Depth- and fuel-bounded equality matching `minijinja::Value::PartialEq` (tuples, iterables, and undefined map values).
 pub(crate) fn bounded_jvalue_eq(state: &State, a: &JValue, b: &JValue, depth: usize) -> Result<bool, minijinja::Error> {
     if depth > MAX_JINJA_DEPTH {
@@ -131,11 +247,20 @@ pub(crate) fn bounded_jvalue_eq(state: &State, a: &JValue, b: &JValue, depth: us
     }
     state.consume_fuel(if depth == 0 { 1 } else { FROM_JINJA_NODE_FUEL })?;
     if is_scalar_jvalue(a) && is_scalar_jvalue(b) {
-        if let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) {
-            if sa.len() == sb.len() && sa.len() >= 64 {
-                state.consume_fuel((sa.len() as u64) / 64)?;
+        if a.kind() == ValueKind::String && b.kind() == ValueKind::String {
+            if let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) {
+                if sa.len() == sb.len() && sa.len() >= 64 {
+                    state.consume_fuel((sa.len() as u64) / 64)?;
+                }
+                return Ok(sa == sb);
             }
-            return Ok(sa == sb);
+        } else if a.kind() == ValueKind::Bytes && b.kind() == ValueKind::Bytes {
+            if let (Some(ba), Some(bb)) = (a.as_bytes(), b.as_bytes()) {
+                if ba.len() == bb.len() && ba.len() >= 64 {
+                    state.consume_fuel((ba.len() as u64) / 64)?;
+                }
+                return Ok(ba == bb);
+            }
         }
         return Ok(a == b);
     }
@@ -151,12 +276,24 @@ pub(crate) fn bounded_jvalue_eq(state: &State, a: &JValue, b: &JValue, depth: us
             }
             let mut ia = a.try_iter()?.checked();
             let mut ib = b.try_iter()?.checked();
-            while let (Some(xa), Some(xb)) = (ia.next(), ib.next()) {
-                if !bounded_jvalue_eq(state, &xa?, &xb?, depth + 1)? {
-                    return Ok(false);
+            loop {
+                match (ia.next(), ib.next()) {
+                    (Some(xa), Some(xb)) => {
+                        if !bounded_jvalue_eq(state, &xa?, &xb?, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    (None, None) => return Ok(true),
+                    (Some(xa), None) => {
+                        let _xa = xa?;
+                        return Ok(false);
+                    }
+                    (None, Some(xb)) => {
+                        let _xb = xb?;
+                        return Ok(false);
+                    }
                 }
             }
-            Ok(ia.next().is_none() && ib.next().is_none())
         }
         (ValueKind::Map, ValueKind::Map) => {
             let mut need_len_check = true;
@@ -208,12 +345,22 @@ fn bounded_jvalue_cmp(state: &State, a: &JValue, b: &JValue, depth: usize) -> Re
     }
     state.consume_fuel(if depth == 0 { 1 } else { FROM_JINJA_NODE_FUEL })?;
     if is_scalar_jvalue(a) && is_scalar_jvalue(b) {
-        if let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) {
-            let min_len = sa.len().min(sb.len());
-            if min_len >= 64 {
-                state.consume_fuel((min_len as u64) / 64)?;
+        if a.kind() == ValueKind::String && b.kind() == ValueKind::String {
+            if let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) {
+                let min_len = sa.len().min(sb.len());
+                if min_len >= 64 {
+                    state.consume_fuel((min_len as u64) / 64)?;
+                }
+                return Ok(sa.cmp(sb));
             }
-            return Ok(sa.cmp(sb));
+        } else if a.kind() == ValueKind::Bytes && b.kind() == ValueKind::Bytes {
+            if let (Some(ba), Some(bb)) = (a.as_bytes(), b.as_bytes()) {
+                let min_len = ba.len().min(bb.len());
+                if min_len >= 64 {
+                    state.consume_fuel((min_len as u64) / 64)?;
+                }
+                return Ok(ba.cmp(bb));
+            }
         }
         return Ok(a.cmp(b));
     }
@@ -282,9 +429,7 @@ fn bounded_in_test(state: &State, value: JValue, container: JValue) -> Result<bo
         ValueKind::Plain => Ok(false),
         ValueKind::Map => {
             state.consume_fuel(1)?;
-            if !is_scalar_jvalue(&value) {
-                validate_jvalue_bounded(state, &value, 0)?;
-            }
+            charge_key_lookup(state, &value)?;
             Ok(container.as_object().is_some_and(|obj| obj.get_value(&value).is_some()))
         }
         ValueKind::Seq | ValueKind::Iterable => {
@@ -313,18 +458,22 @@ pub(crate) fn resolve_dotted_path(state: &State, item: &JValue, attr: &str) -> R
     let mut curr = item.clone();
     for seg in attr.split('.') {
         state.consume_fuel(1)?;
-        let next = if curr.kind() == ValueKind::Seq {
+        if curr.is_undefined() {
+            return Ok(JValue::UNDEFINED);
+        }
+        let next = if matches!(curr.kind(), ValueKind::Seq | ValueKind::Iterable | ValueKind::String | ValueKind::Bytes)
+        {
             match seg.parse::<usize>() {
-                Ok(idx) => curr.get_item_by_index(idx).ok(),
-                Err(_) => curr.get_attr(seg).ok(),
+                Ok(idx) => bounded_get_item(state, &curr, &JValue::from(idx))?,
+                Err(_) => bounded_get_item(state, &curr, &JValue::from(seg))?,
             }
         } else {
-            curr.get_attr(seg).ok()
+            bounded_get_item(state, &curr, &JValue::from(seg))?
         };
-        match next {
-            Some(v) if !v.is_undefined() => curr = v,
-            _ => return Ok(JValue::UNDEFINED),
+        if next.is_undefined() {
+            return Ok(JValue::UNDEFINED);
         }
+        curr = next;
     }
     Ok(curr)
 }
@@ -341,9 +490,7 @@ fn chain_filter(state: &State, value: JValue, others: Rest<JValue>) -> Result<JV
             for key in src.try_iter()?.checked() {
                 state.consume_fuel(1)?;
                 let key = key?;
-                if !is_scalar_jvalue(&key) {
-                    validate_jvalue_bounded(state, &key, 0)?;
-                }
+                charge_key_lookup(state, &key)?;
                 if !merged.contains_key(&key) && merged.len() >= MAX_COLLECTION_ITEMS {
                     return Err(minijinja::Error::new(
                         ErrorKind::InvalidOperation,
@@ -419,11 +566,7 @@ fn zip_filter(state: &State, value: JValue, others: Rest<JValue>) -> Result<JVal
 }
 
 fn attr_filter(state: &State, value: JValue, key: JValue) -> Result<JValue, minijinja::Error> {
-    state.consume_fuel(1)?;
-    if !is_scalar_jvalue(&key) {
-        validate_jvalue_bounded(state, &key, 0)?;
-    }
-    value.get_item(&key)
+    bounded_get_item(state, &value, &key)
 }
 
 fn map_filter(state: &mut State, value: JValue, args: Rest<ValueOrKwargs>) -> Result<Vec<JValue>, minijinja::Error> {
@@ -436,22 +579,20 @@ fn map_filter(state: &mut State, value: JValue, args: Rest<ValueOrKwargs>) -> Re
         let attr: JValue = kwargs.get("attribute")?;
         let default: JValue = if kwargs.has("default") { kwargs.get("default")? } else { JValue::UNDEFINED };
         kwargs.assert_all_used()?;
-        if !is_scalar_jvalue(&attr) {
-            validate_jvalue_bounded(state, &attr, 0)?;
-        }
-        let attr_path = attr.as_str().map(str::to_string);
+        charge_key_lookup(state, &attr)?;
+        let attr_path = if attr.kind() == ValueKind::String { attr.as_str().map(str::to_string) } else { None };
         let mut rv = Vec::new();
         for item in value.try_iter()?.checked() {
             state.consume_fuel(1)?;
             let item = item?;
             let sub = match attr_path.as_deref() {
                 Some(path) => Ok(resolve_dotted_path(state, &item, path)?),
-                None => item.get_item(&attr),
+                None => bounded_get_item(state, &item, &attr),
             };
             rv.push(match (sub, &default) {
                 (Ok(v), _) if !v.is_undefined() => v,
                 (Ok(_), d) => d.clone(),
-                (Err(_), d) if !d.is_undefined() => d.clone(),
+                (Err(e), d) if e.kind() == ErrorKind::UndefinedError && !d.is_undefined() => d.clone(),
                 (Err(e), _) => return Err(e),
             });
         }
@@ -508,6 +649,11 @@ fn select_or_reject_attr_filter(
         }
         return Ok(rv);
     }
+    if let Some(ref name) = test_str {
+        if !minijinja::tests::is_test(state, name) {
+            return Err(minijinja::Error::from(ErrorKind::UnknownTest));
+        }
+    }
     let mut pairs = Vec::new();
     for item in value.try_iter()?.checked() {
         state.consume_fuel(1)?;
@@ -522,6 +668,7 @@ fn select_or_reject_attr_filter(
     };
     let mut out = Vec::with_capacity(filtered.len());
     for pair in filtered {
+        state.consume_fuel(1)?;
         out.push(pair.get_item_by_index(0)?);
     }
     Ok(out)
@@ -533,6 +680,7 @@ fn sum_strings(state: &State, values: &JValue, attr: Option<&str>, start: &JValu
     if s0.len() > max_bytes {
         return Err(byte_limit_error(state, "sum output exceeds byte limit"));
     }
+    let mut all_safe = start.is_safe();
     let mut out = s0.to_string();
     for item in values.try_iter()?.checked() {
         state.consume_fuel(1)?;
@@ -557,9 +705,10 @@ fn sum_strings(state: &State, values: &JValue, attr: Option<&str>, start: &JValu
         if piece.len() >= 64 {
             state.consume_fuel((piece.len() as u64) / 64)?;
         }
+        all_safe &= val.is_safe();
         out.push_str(piece);
     }
-    Ok(if start.is_safe() { JValue::from_safe_string(out) } else { JValue::from(out) })
+    Ok(if all_safe { JValue::from_safe_string(out) } else { JValue::from(out) })
 }
 
 fn sum_seqs(state: &State, values: &JValue, attr: Option<&str>, start: &JValue) -> Result<JValue, minijinja::Error> {
@@ -811,9 +960,7 @@ fn dict_function(state: &State, value: Option<JValue>, update_with: Kwargs) -> R
             for k in v.try_iter()?.checked() {
                 state.consume_fuel(1)?;
                 let k = k?;
-                if !is_scalar_jvalue(&k) {
-                    validate_jvalue_bounded(state, &k, 0)?;
-                }
+                charge_key_lookup(state, &k)?;
             }
         }
     }

@@ -7,9 +7,7 @@ use crate::pyjson::DumpOptions;
 use crate::template::{
     byte_limit_error, dumps_tojson_fueled, from_jinja_fueled, output_byte_budget, py_text, py_text_bounded,
 };
-use crate::template_collections::{
-    self, bounded_jvalue_eq, is_scalar_jvalue, resolve_dotted_path, validate_jvalue_bounded,
-};
+use crate::template_collections::{self, bounded_jvalue_eq, charge_key_lookup, resolve_dotted_path};
 use crate::template_format::{printf_format_filter, str_format_fueled, MAX_FORMAT_WIDTH};
 use minijinja::value::{from_args, Kwargs, Rest, StringInput, Value as JValue, ValueKind, ValueOrKwargs};
 use minijinja::{AutoEscape, Environment, ErrorKind, State};
@@ -58,6 +56,22 @@ pub(crate) fn install(env: &mut Environment<'static>) {
     env.add_test("endingwith", |state: &State, v: JValue, other: JValue| -> Result<bool, minijinja::Error> {
         Ok(py_text(state, &v)?.ends_with(&py_text(state, &other)?))
     });
+    env.add_test("lower", |state: &State, v: JValue| -> Result<bool, minijinja::Error> {
+        if v.kind() == ValueKind::String {
+            if let Some(s) = v.as_str() {
+                state.consume_fuel((s.len() as u64 / 64).max(1))?;
+            }
+        }
+        Ok(minijinja::tests::is_lower(&v))
+    });
+    env.add_test("upper", |state: &State, v: JValue| -> Result<bool, minijinja::Error> {
+        if v.kind() == ValueKind::String {
+            if let Some(s) = v.as_str() {
+                state.consume_fuel((s.len() as u64 / 64).max(1))?;
+            }
+        }
+        Ok(minijinja::tests::is_upper(&v))
+    });
 
     template_collections::install(env);
 }
@@ -99,9 +113,7 @@ fn guarded_map_method(
         "get" => {
             let (key, _default): (&JValue, Option<JValue>) = from_args(args)?;
             state.consume_fuel(1)?;
-            if !is_scalar_jvalue(key) {
-                validate_jvalue_bounded(state, key, 0)?;
-            }
+            charge_key_lookup(state, key)?;
             minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
         }
         "keys" | "values" | "items" => {

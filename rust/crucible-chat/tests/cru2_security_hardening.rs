@@ -1194,3 +1194,161 @@ fn r3_adversarial_cycles_chain_zip_strip_and_parity() {
         r#"True|True|True|True|True|True|True|7|[1, 2]|["A", "B"]|[3, 4]|[5]|5|[1, 2, 3]|[[1, "a"], [2, "b"]]|[["x", 1], ["y", 2]]"#
     );
 }
+
+#[test]
+fn r4_h1_bounded_get_item_meters_iterable_and_string_indexing() {
+    let opts = RenderOptions::default();
+    // Burn ~9.78M of 10M fuel, leaving ~220K fuel.
+    let burn = "{% for _ in range(1630) %}{% for _ in range(2000) %}{% endfor %}{% endfor %}";
+    let check_burn = ChatTemplate::from_source(&format!("{burn}ok"), false, Dict::new()).expect("compile");
+    assert_eq!(check_burn.render(&[], &opts).expect("burn alone must succeed"), "ok");
+
+    for tail in [
+        "{{ ([1] * 500000) | attr(499999) }}",
+        "{% set s = 'é' * 200000 %}{% for _ in range(60) %}{{ s | attr(199999) }}{% endfor %}",
+        "{{ [[1] * 500000] | map(attribute=499999) | length }}",
+        r#"{{ "{0[499999]}".format([1] * 500000) }}"#,
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{burn}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("unmetered indexing must exhaust fuel: {tail}"));
+        match err {
+            Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got for {tail}: {msg}"),
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+
+    // Full unburned H1 100M-element and huge-string repros must hit OutOfFuel immediately without scanning.
+    for src in [
+        "{{ ([1] * 100000000) | attr(99999999) }}",
+        "{{ ([1] * 100000000) | attr(-1) }}",
+        "{{ [[1] * 100000000] | map(attribute=99999999, default='x') | length }}",
+        "{{ [[1] * 100000000] | map(attribute='99999999') | length }}",
+        r#"{{ "{0[99999999]}".format([1] * 100000000) }}"#,
+        "{% set s = 'é' * 500000 %}{% for _ in range(1000) %}{{ s | attr(499999) }}{% endfor %}",
+    ] {
+        let tpl = ChatTemplate::from_source(src, false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("huge H1 repro must hit fuel: {src}"));
+        match err {
+            Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got for {src}: {msg}"),
+            other => panic!("expected Error::Template for {src}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn r4_h2_lower_upper_iterable_and_sameas_tests_meter_strings() {
+    let opts = RenderOptions::default();
+    let burn = "{% for _ in range(1630) %}{% for _ in range(2000) %}{% endfor %}{% endfor %}";
+    let check_burn = ChatTemplate::from_source(&format!("{burn}ok"), false, Dict::new()).expect("compile");
+    assert_eq!(check_burn.render(&[], &opts).expect("burn alone must succeed"), "ok");
+
+    for tail in [
+        "{% set s = 'a' * 500000 %}{% for _ in range(40) %}{{ s is lower }}{% endfor %}",
+        "{% set s = 'A' * 500000 %}{% for _ in range(40) %}{{ s is upper }}{% endfor %}",
+        "{% set s1 = 'a' * 500000 %}{% set s2 = 'a' * 500000 %}{% for _ in range(40) %}{{ s1 is sameas s2 }}{% endfor %}",
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{burn}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("string test must exhaust fuel: {tail}"));
+        match err {
+            Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got for {tail}: {msg}"),
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+
+    // Positive parity for `iterable` test (including O(1) string/none/undefined fast path).
+    let iter_tpl = ChatTemplate::from_source(
+        "{{ 'abc' is iterable }}|{{ none is iterable }}|{{ missing is iterable }}|{{ 42 is iterable }}|{{ [1] is iterable }}|{% set s = 'é' * 500000 %}{{ s is iterable }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(iter_tpl.render(&[], &opts).expect("iterable parity"), "True|True|True|False|True|True");
+}
+
+#[test]
+fn r4_m1_bounded_jvalue_eq_handles_unsized_iterables_differing_by_one() {
+    let opts = RenderOptions::default();
+    let tpl = ChatTemplate::from_source(
+        concat!(
+            "{% set g1 = [{'k': 'a', 'v': 1}] | groupby('k') %}",
+            "{% set g2 = [{'k': 'a', 'v': 1}, {'k': 'a', 'v': 2}] | groupby('k') %}",
+            "{{ g1[0].list is eq g2[0].list }}|",
+            "{{ g2[0].list is eq g1[0].list }}|",
+            "{{ g1[0].list is eq g1[0].list }}"
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(tpl.render(&[], &opts).expect("unsized iterable eq"), "False|False|True");
+}
+
+#[test]
+fn r4_m2_resolve_dotted_path_indexes_iterables() {
+    let opts = RenderOptions::default();
+    let tpl = ChatTemplate::from_source(
+        concat!(
+            "{{ [{'g': 'a', 'v': 1}, {'g': 'b', 'v': 2}] | groupby('g') | map(attribute='list.0.v') | tojson }}|",
+            "{{ [range(3), range(4)] | map(attribute='1') | tojson }}"
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(tpl.render(&[], &opts).expect("dotted path on iterables"), "[1, 2]|[1, 1]");
+}
+
+#[test]
+fn r4_m3_sum_strings_does_not_mark_unsafe_items_safe() {
+    let opts = RenderOptions::default();
+    let tpl = ChatTemplate::from_source(
+        r#"{{ (["<script>"] | sum(start="" | safe)) | e }}|{{ (["<b>" | safe] | sum(start="" | safe)) | e }}"#,
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(tpl.render(&[], &opts).expect("sum_strings safety"), "&lt;script&gt;|<b>");
+}
+
+#[test]
+fn r4_l1_map_lookups_charge_fuel_for_large_string_keys() {
+    let opts = RenderOptions::default();
+    let burn = "{% for _ in range(1630) %}{% for _ in range(2000) %}{% endfor %}{% endfor %}";
+    let check_burn = ChatTemplate::from_source(&format!("{burn}ok"), false, Dict::new()).expect("compile");
+    assert_eq!(check_burn.render(&[], &opts).expect("burn alone must succeed"), "ok");
+
+    for tail in [
+        "{% set k = 'x' * 500000 %}{% for _ in range(50) %}{{ k is in {'a': 1} }}{% endfor %}",
+        "{% set k = 'x' * 500000 %}{% for _ in range(50) %}{{ {'a': 1} | attr(k) }}{% endfor %}",
+        "{% set k = 'x' * 500000 %}{% for _ in range(50) %}{{ {'a': 1}.get(k) }}{% endfor %}",
+    ] {
+        let tpl = ChatTemplate::from_source(&format!("{burn}{tail}"), false, Dict::new()).expect("compile");
+        let err = tpl.render(&[], &opts).expect_err(&format!("large string key lookup must exhaust fuel: {tail}"));
+        match err {
+            Error::Template(msg) => assert!(msg.to_lowercase().contains("fuel"), "got for {tail}: {msg}"),
+            other => panic!("expected Error::Template for {tail}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn r4_l2_selectattr_rejects_unknown_test_before_building_pairs() {
+    let opts = RenderOptions::default();
+    let burn = "{% for _ in range(1650) %}{% for _ in range(2000) %}{% endfor %}{% endfor %}";
+    let check_burn = ChatTemplate::from_source(&format!("{burn}ok"), false, Dict::new()).expect("compile");
+    assert_eq!(check_burn.render(&[], &opts).expect("burn alone must succeed"), "ok");
+
+    let tpl = ChatTemplate::from_source(
+        &format!("{burn}{{{{ ([{{'a': 1}}] * 150000) | selectattr('a', 'no_such_test_xyz') }}}}"),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    let err = tpl.render(&[], &opts).expect_err("unknown test must fail immediately before building pairs");
+    match err {
+        Error::Template(msg) => {
+            assert!(msg.to_lowercase().contains("unknown test"), "expected unknown test error, got: {msg}");
+        }
+        other => panic!("expected Error::Template, got: {other:?}"),
+    }
+}

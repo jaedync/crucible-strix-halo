@@ -670,12 +670,18 @@ fn parse_json_separators(seps: &JValue) -> std::result::Result<(String, String),
             "tojson separators must be a 2-tuple of strings",
         ));
     }
-    let items: Vec<JValue> = seps.try_iter()?.take(3).collect();
+    let mut items = Vec::with_capacity(3);
+    for item in seps.try_iter()?.checked().take(3) {
+        items.push(item?);
+    }
     if items.len() != 2 {
         return Err(minijinja::Error::new(
             ErrorKind::InvalidOperation,
             "tojson separators must have exactly 2 elements",
         ));
+    }
+    if items[0].kind() != ValueKind::String || items[1].kind() != ValueKind::String {
+        return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson separators must be strings"));
     }
     let (Some(item_sep), Some(key_sep)) = (items[0].as_str(), items[1].as_str()) else {
         return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson separators must be strings"));
@@ -1182,5 +1188,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r4_l3_bytes_not_equal_to_string_and_checked_separators() {
+        let mut env = environment();
+        env.add_template("t", "{{ b is eq s }}|{{ b is ne s }}|{{ b is lt s }}|{{ b is sameas s }}").unwrap();
+        let ctx = JValue::from_pairs([
+            (JValue::from("b"), JValue::from_bytes(b"a".to_vec())),
+            (JValue::from("s"), JValue::from("a")),
+        ]);
+        let rendered = env.get_template("t").unwrap().render(ctx).unwrap();
+        assert_eq!(rendered, "False|True|False|False");
+
+        let bad_iter = JValue::make_iterable(|| {
+            std::iter::once(JValue::from(minijinja::Error::new(ErrorKind::InvalidOperation, "boom_sep_iter")))
+        });
+        let err = parse_json_separators(&bad_iter).expect_err("lazy iterator error must propagate");
+        assert!(err.to_string().contains("boom_sep_iter"), "expected propagated error, got: {err}");
+    }
+
+    #[test]
+    fn r4_m1_unsized_iterables_differing_by_one_and_error_propagation() {
+        let mut env = environment();
+        env.add_template("eq", "{{ a is eq b }}|{{ b is eq a }}|{{ a is eq a }}").unwrap();
+        let a = JValue::make_iterable(|| [1i64].into_iter().filter(|_| true));
+        let b = JValue::make_iterable(|| [1i64, 2].into_iter().filter(|_| true));
+        assert_eq!(a.len(), None);
+        assert_eq!(b.len(), None);
+        let ctx = JValue::from_pairs([(JValue::from("a"), a.clone()), (JValue::from("b"), b)]);
+        assert_eq!(env.get_template("eq").unwrap().render(ctx).unwrap(), "False|False|True");
+
+        let bad = JValue::make_iterable(|| {
+            [
+                JValue::from(1i64),
+                JValue::from(minijinja::Error::new(ErrorKind::InvalidOperation, "boom_unsized_eq")),
+            ]
+            .into_iter()
+            .filter(|_| true)
+        });
+        env.add_template("err", "{{ a is eq bad }}").unwrap();
+        let err_ctx = JValue::from_pairs([(JValue::from("a"), a), (JValue::from("bad"), bad)]);
+        let err = env.get_template("err").unwrap().render(err_ctx).expect_err("trailing iterator error must propagate");
+        assert!(err.to_string().contains("boom_unsized_eq"), "unexpected error: {err}");
     }
 }
