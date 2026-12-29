@@ -1,0 +1,326 @@
+{
+  "spec": "stageSwap.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "ad6ea3a8aa3a46292ed59c295455892b8e69f36c",
+  "invariants": [
+    "noSilentVersionSkew",
+    "rollbackPreservesRepairability",
+    "createdPluginsCleanedOnRollback",
+    "createdPluginTracked",
+    "noDowngradeToStalePrev",
+    "snapshotRefNeverDangles",
+    "pendingConverges",
+    "rollbackRestoresOrigin",
+    "checkedReader",
+    "exclusiveRecovery",
+    "noStalePlugin"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/cli/self_update.rs",
+      "what": "Lines 617-699, 736-742, 880-883, 917-974, 1036-1108, 1224-1254: install, adopt .prev files and roll back."
+    },
+    {
+      "path": "rust/crucible-server/src/cli/stage_swap.rs",
+      "what": "Lines 40-95, 128-249, 287-424, 506-509: lock, publish refs, materialize files, activate directories and check shards."
+    },
+    {
+      "path": "rust/crucible-server/src/cli/hf_hub.rs",
+      "what": "Lines 571-636, 711-864, 1270-1368, 1418-1462: check the cache, recover, stage a snapshot and publish the ref."
+    }
+  ],
+  "checks": [
+    {
+      "name": "fixed",
+      "why": "Check the proposed protocol at all crash boundaries, including retries.",
+      "expect": "pass"
+    },
+    {
+      "name": "sync-forward",
+      "replace": [
+        {
+          "from": "pure val AT_SYNC = false",
+          "to": "pure val AT_SYNC = true"
+        }
+      ],
+      "why": "self_update.rs:1093-1101 changes plugins while both old tags still match.",
+      "expect": {
+        "violates": "noSilentVersionSkew"
+      }
+    },
+    {
+      "name": "sync-rollback",
+      "base": "sync-forward",
+      "why": "self_update.rs:680-698 restores the binary and record before existing plugins.",
+      "expect": {
+        "violates": "restoredBinaryIsSafe"
+      },
+      "replace": [
+        {
+          "from": "nondet tag = Set(OLD, TARGET, \"shared\", \"queued\").oneOf()",
+          "to": "nondet tag = Set(OLD).oneOf()"
+        }
+      ]
+    },
+    {
+      "name": "sync-created",
+      "base": "sync-forward",
+      "why": "self_update.rs:1052-1067,1236-1250 loses the added plugin on retry.",
+      "expect": {
+        "violates": "retriedRollbackIsClean"
+      },
+      "replace": [
+        {
+          "from": "nondet tag = Set(OLD, TARGET, \"shared\", \"queued\").oneOf()",
+          "to": "nondet tag = Set(OLD).oneOf()"
+        }
+      ]
+    },
+    {
+      "name": "sync-pending",
+      "base": "sync-forward",
+      "why": "stage_swap.rs:187-201 and hf_hub.rs:1351-1356 keep C1 after a crash with an active C2.",
+      "expect": {
+        "violates": "activatedPendingWins"
+      }
+    },
+    {
+      "name": "sync-fallback",
+      "base": "sync-forward",
+      "why": "Isolate a second pull of the same commit. stage_swap.rs:343-344 moves a referenced directory away before the next rename.",
+      "expect": {
+        "violates": "snapshotRefNeverDangles"
+      },
+      "replace": [
+        {
+          "from": "nondet scenario = SCENARIOS.oneOf()",
+          "to": "nondet scenario = Set(\"sameRef\").oneOf()"
+        }
+      ]
+    },
+    {
+      "name": "sync-promotion",
+      "base": "sync-forward",
+      "why": "stage_swap.rs:199-208 promotes a different pending target from the one that passed hf_hub.rs:815.",
+      "expect": {
+        "violates": "promotionIsSafe"
+      }
+    },
+    {
+      "name": "sync-short-copy",
+      "base": "sync-forward",
+      "why": "stage_swap.rs:239-245,407-415,506-509 and hf_hub.rs:599-601 accept a nonempty prefix of the last shard during recovery.",
+      "expect": {
+        "violates": "noShortCopyPublished"
+      }
+    },
+    {
+      "name": "sync-shared-prev",
+      "base": "sync-forward",
+      "why": "self_update.rs:1054-1058 adopts an unrelated .prev when alpha has identical bytes in two releases.",
+      "expect": {
+        "violates": "noStalePlugin"
+      }
+    },
+    {
+      "name": "sync-queued-updater",
+      "base": "sync-forward",
+      "why": "self_update.rs:880-883,943-961 uses the running version even if another update finished before the lock.",
+      "expect": {
+        "violates": "queuedBinaryPreserved"
+      }
+    },
+    {
+      "name": "sync-missing-file",
+      "base": "sync-forward",
+      "why": "hf_hub.rs:711-762,1314-1327 and stage_swap.rs:407-415 can recover a directory without the last optional file.",
+      "expect": {
+        "violates": "noMissingFilePublished"
+      }
+    },
+    {
+      "name": "sync-clean-reinstall",
+      "base": "sync-forward",
+      "why": "Check the existing guard in self_update.rs:960-961,1052-1058 on the healthy reinstall from lines 2045-2089.",
+      "replace": [
+        {
+          "from": "nondet tag = Set(OLD, TARGET, \"shared\", \"queued\").oneOf()",
+          "to": "nondet tag = Set(TARGET).oneOf()"
+        }
+      ],
+      "invariants": [
+        "noDowngradeToStalePrev"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-old-reverse-rollback",
+      "mirrors": "self_update.rs:690-696 restores release.json before the plugins.",
+      "replace": [
+        {
+          "from": "pure val mutant_old_reverse_rollback = false",
+          "to": "pure val mutant_old_reverse_rollback = true"
+        }
+      ],
+      "expect": {
+        "violates": "noSilentVersionSkew"
+      }
+    },
+    {
+      "name": "mutant-ephemeral-created-list",
+      "mirrors": "self_update.rs:1064-1067,1236-1237 records new paths only in memory.",
+      "replace": [
+        {
+          "from": "pure val mutant_ephemeral_created_list = false",
+          "to": "pure val mutant_ephemeral_created_list = true"
+        }
+      ],
+      "expect": {
+        "violates": "createdPluginsCleanedOnRollback"
+      }
+    },
+    {
+      "name": "mutant-unconditional-prev-adopt",
+      "mirrors": "Remove the clean reinstall guard in self_update.rs:960-961,1054-1058.",
+      "replace": [
+        {
+          "from": "pure val mutant_unconditional_prev_adopt = false",
+          "to": "pure val mutant_unconditional_prev_adopt = true"
+        }
+      ],
+      "expect": {
+        "violates": "noDowngradeToStalePrev"
+      }
+    },
+    {
+      "name": "mutant-publish-ref-before-fsync-swap",
+      "mirrors": "Move hf_hub.rs:1459-1461 ahead of activation at 1453 and the parent sync in stage_swap.rs:318-320.",
+      "replace": [
+        {
+          "from": "pure val mutant_publish_ref_before_fsync_swap = false",
+          "to": "pure val mutant_publish_ref_before_fsync_swap = true"
+        }
+      ],
+      "expect": {
+        "violates": "snapshotRefNeverDangles"
+      }
+    },
+    {
+      "name": "mutant-restore-after-error",
+      "mirrors": "Continue through record restoration after a plugin error as in self_update.rs:690-697.",
+      "replace": [
+        {
+          "from": "val keepRecord = not(AT_SYNC) and restoring == RECORD and u.failed",
+          "to": "val keepRecord = false"
+        }
+      ],
+      "expect": {
+        "violates": "rollbackPreservesRepairability"
+      }
+    },
+    {
+      "name": "mutant-drop-journal-on-error",
+      "mirrors": "Retire the proposed journal on EXIT_ROLLBACK_FAILED at self_update.rs:1240,1250.",
+      "replace": [
+        {
+          "from": "journal: u.failed and u.journal",
+          "to": "journal: false"
+        }
+      ],
+      "expect": {
+        "violates": "createdPluginTracked"
+      }
+    },
+    {
+      "name": "mutant-overwrite-prev",
+      "mirrors": "Overwrite an earlier backup on a different-tag retry as in self_update.rs:1060-1063.",
+      "replace": [
+        {
+          "from": "val tracked = u.backups.contains(member) or (member == ADD and u.created)",
+          "to": "val tracked = member == ADD and u.created"
+        }
+      ],
+      "expect": {
+        "violates": "rollbackRestoresOrigin"
+      }
+    },
+    {
+      "name": "mutant-skip-live-ref",
+      "mirrors": "Use the early return at stage_swap.rs:187-190 even when the reader holds the lock.",
+      "replace": [
+        {
+          "from": "val skipLive = AT_SYNC and c.live != NONE",
+          "to": "val skipLive = c.live != NONE"
+        }
+      ],
+      "expect": {
+        "violates": "pendingConverges"
+      }
+    },
+    {
+      "name": "mutant-unchecked-reader",
+      "mirrors": "Skip the pending inventory check in hf_hub.rs:815 and the check at 1349.",
+      "replace": [
+        {
+          "from": "val hit = if (complete(selected) or weakHit) selected else NONE",
+          "to": "val hit = if (selected == C2 and c.dest != NONE) C2 else if (complete(selected)) selected else NONE"
+        }
+      ],
+      "expect": {
+        "violates": "checkedReader"
+      }
+    },
+    {
+      "name": "mutant-unlocked-writer",
+      "mirrors": "Ignore the recovery lock at hf_hub.rs:1419 while a reader holds it at 842 or stage_swap.rs:192-198.",
+      "replace": [
+        {
+          "from": "not(readerOwns), c.r != \"settled\"",
+          "to": "c.r != \"settled\""
+        }
+      ],
+      "expect": {
+        "violates": "exclusiveRecovery"
+      }
+    },
+    {
+      "name": "mutant-foreign-prev",
+      "mirrors": "Use only the tag guard from self_update.rs:960-961,1054-1058 instead of checking the backup against the original bundle.",
+      "replace": [
+        {
+          "from": "val belongs = AT_SYNC or u.prev.get(member) == bundle(u.origin).get(member)",
+          "to": "val belongs = true"
+        }
+      ],
+      "expect": {
+        "violates": "noStalePlugin"
+      }
+    }
+  ],
+  "traces": {
+    "check": "fixed",
+    "out": "traces.itf.jsonl.gz",
+    "n": 128,
+    "steps": 48,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessShared",
+      "witnessInstalled",
+      "witnessRollback",
+      "witnessRepair",
+      "witnessJournal",
+      "witnessReinstall",
+      "witnessRetarget",
+      "witnessReadopted",
+      "witnessEXDEV",
+      "witnessEMLINK",
+      "witnessCopy",
+      "witnessShortCrash",
+      "witnessReadOnly",
+      "witnessBackup",
+      "witnessRecovered",
+      "witnessPromoted",
+      "witnessDiscarded"
+    ]
+  }
+}
