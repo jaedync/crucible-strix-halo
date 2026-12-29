@@ -42,8 +42,8 @@ pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget)
     }
     let default = Value::Dict(dict! {"type" => "object", "properties" => Dict::new()});
     let root = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
-    let content = strict_call_content(root, tags, |key, schema, root, budget, tags| {
-        Ok(argument_tag(key, parameter_value_with(schema, root, "tools", budget, ARG_VALUE_END, tags)?))
+    let content = strict_call_content(root, tags, |key, schema, root, budget, tags, via_ref| {
+        Ok(argument_tag(key, parameter_value_with(schema, root, "tools", budget, ARG_VALUE_END, tags, via_ref)?))
     })?;
     Ok(tag(&begin, content, CALL_END))
 }

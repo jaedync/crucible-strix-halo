@@ -302,6 +302,15 @@ impl GrammarBudget {
         Self::default()
     }
 
+    /// Charge `count` emitted regex patterns (such as raw-text length bounds) against `MAX_PATTERNS`.
+    pub(crate) fn charge_patterns(&mut self, count: usize, field: &str) -> Result<(), ApiError> {
+        self.patterns = self.patterns.saturating_add(count);
+        if self.patterns > MAX_PATTERNS {
+            return Err(over("MAX_PATTERNS", MAX_PATTERNS, field, "patterns in one request"));
+        }
+        Ok(())
+    }
+
     /// GrammarBudget.check: walk every object in `schema` (also definitions, enum values and unknown keywords: a
     /// reference can point anywhere in the document). A key with a value of the keyword's type counts.
     pub fn check(&mut self, schema: &Value, field: &str) -> Result<(), ApiError> {

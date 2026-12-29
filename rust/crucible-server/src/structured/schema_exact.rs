@@ -276,14 +276,7 @@ impl<'a> Walk<'a> {
         self.nodes.insert(path.clone(), schema);
         let Value::Dict(d) = schema else { return Ok(()) };
         self.common(d, &path)?;
-        if self.tool && path.is_empty() {
-            // The call grammar reads the root (structured.tool_root): a root $ref or anyOf holds all its value keywords.
-            if let Some(head) = ["$ref", "anyOf"].into_iter().find(|head| d.contains_key(*head)) {
-                Self::beside(d, &path, head)?;
-            }
-        } else {
-            self.branch(d, &path)?;
-        }
+        self.branch(d, &path)?;
         self.children(d, &path, depth)
     }
 
@@ -519,11 +512,10 @@ impl<'a> Walk<'a> {
         if ["$ref", "const", "enum", "anyOf"].iter().any(|k| d.contains_key(*k)) {
             return Ok(None);
         }
-        if self.tool && path.is_empty() {
-            return Ok(Some(Types::named("object")));
-        }
         let declared = match d.get("type") {
-            None if d.contains_key("properties") => return Ok(Some(Types::named("object"))),
+            None if d.contains_key("properties") || (self.tool && path.is_empty()) => {
+                return Ok(Some(Types::named("object")));
+            }
             None | Some(Value::Null) => return Ok(None),
             Some(declared) => declared,
         };
