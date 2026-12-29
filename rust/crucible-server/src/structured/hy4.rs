@@ -1,7 +1,9 @@
 //! server/hy4_structured.py: the Hy4-flash call grammar, xgrammar structural tags in the Hy4 tag form
 //! (server/hy4_format.py). The calls sit back-to-back with no separator inside <tool_calls>...</tool_calls>. A strict
 //! tool's value gets its schema's grammar: raw text for a string, JSON for another type.
-use super::{const_string, crash, function_name, is_strict, parameter_value_with, strict_arguments, TagBudget};
+use super::{
+    closed_argument, const_string, crash, function_name, is_strict, parameter_value_with, strict_call_content, TagBudget,
+};
 use crate::dict;
 use crate::error::ApiError;
 use crucible_chat::{Dict, Value};
@@ -24,9 +26,7 @@ fn argument_tag(key: &str, value: Option<Value>) -> Value {
     let begin = format!("{ARG_KEY}{key}{ARG_KEY_END}{ARG_VALUE}");
     match value {
         None => tag(&begin, any_text(ARG_VALUE_END), ARG_VALUE_END),
-        Some(value) => Value::Dict(dict! {
-            "type" => "sequence", "elements" => vec![const_string(&begin), value, const_string(ARG_VALUE_END)],
-        }),
+        Some(value) => closed_argument(&begin, value, ARG_VALUE_END),
     }
 }
 
@@ -42,14 +42,9 @@ pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget)
     }
     let default = Value::Dict(dict! {"type" => "object", "properties" => Dict::new()});
     let root = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
-    let elements = strict_arguments(root, tags, |key, schema, budget, tags| {
+    let content = strict_call_content(root, tags, |key, schema, root, budget, tags| {
         Ok(argument_tag(key, parameter_value_with(schema, root, "tools", budget, ARG_VALUE_END, tags)?))
     })?;
-    let content = if elements.is_empty() {
-        const_string("")
-    } else {
-        Value::Dict(dict! {"type" => "sequence", "elements" => elements})
-    };
     Ok(tag(&begin, content, CALL_END))
 }
 

@@ -65,10 +65,272 @@ fn exact_engine(format: &str) -> Option<&'static str> {
     EXACT_ENGINE.iter().find(|(name, _)| *name == format).map(|(_, regex)| regex.as_str())
 }
 
+/// A character of raw text beside a string keyword. Without '<' the value cannot write an end tag. The parsers read a
+/// line end at the edge of a value as a part of the tag, so without line ends they give back the same characters.
+const RAW_CHAR: &str = r"[^\n\r<]";
+
+/// The regex of each builtin format for a raw text parameter, with no anchors: the engine matches the whole value. The
+/// engine reads the regex of a structural tag with its own converter, which needs none of pattern_grammar's forms.
+static RAW_FORMATS: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
+    // xgrammar 0.2.9 JSONFormatToRegexPattern(raw_string = true), without '<'.
+    let atext = r"[\w!#$%&'*+/=?^`{|}~-]";
+    let quoted = r#""(\\[\x20-\x3B\x3D-\x7E]|[\x20\x21\x23-\x3B\x3D-\x5B\x5D-\x7E])*""#;
+    let domain = r"([A-Za-z0-9]([\-A-Za-z0-9]*[A-Za-z0-9])?)((\.[A-Za-z0-9][\-A-Za-z0-9]*[A-Za-z0-9])*)";
+    let duration = r"P((\d+D|\d+M(\d+D)?|\d+Y(\d+M(\d+D)?)?)(T(\d+S|\d+M(\d+S)?|\d+H(\d+M(\d+S)?)?))?|T(\d+S|\d+M(\d+S)?|\d+H(\d+M(\d+S)?)?)|\d+W)";
+    let hex = "[0-9A-Fa-f]";
+    let escaped = r"%[0-9A-Fa-f][0-9A-Fa-f]";
+    let pchar = format!(r"([\w\.~!$&'()*+,;=:@-]|{escaped})");
+    let tail = format!(r"([\w\.~!$&'()*+,;=:@/\?-]|{escaped})*");
+    let after = format!(r"(\?{tail})?(#{tail})?");
+    let authority =
+        format!(r"(([\w\.~!$&'()*+,;=:-]|{escaped})*@)?([\w\.~!$&'()*+,;=-]|{escaped})*(:\d*)?(/{pchar}*)*");
+    let segments = format!("{pchar}+(/{pchar}*)*");
+    let no_colon = format!(r"([\w\.~!$&'()*+,;=@-]|{escaped})+(/{pchar}*)*");
+    let pointer = r"(/([\x20-\x2E\x30-\x3B\x3D-\x7D\x7F-\u{D7FF}\u{E000}-\u{10FFFF}]|~[01])*)*";
+    let mut formats = vec![
+        ("email", format!(r"({atext}+(\.{atext}+)*|{quoted})@{domain}")),
+        ("duration", duration.to_string()),
+        ("uuid", format!("{hex}{{8}}-{hex}{{4}}-{hex}{{4}}-{hex}{{4}}-{hex}{{12}}")),
+        ("uri", format!(r"[a-zA-Z][a-zA-Z+\.-]*:(//{authority}|/?({segments})?){after}")),
+        ("uri-reference", format!(r"(//{authority}|/({segments})?|{no_colon})?{after}")),
+        ("json-pointer", pointer.to_string()),
+        ("relative-json-pointer", format!("(0|[1-9]+0?)(#|{pointer})")),
+    ];
+    let exact = EXACT.iter().filter(|(name, _)| *name != "relative-json-pointer");
+    formats.extend(exact.map(|(name, regex)| (*name, regex.clone())));
+    formats
+});
+
+/// The regex of a builtin format as raw text; None for a format that is only an annotation.
+pub(super) fn raw_format_regex(format: &str) -> Option<&'static str> {
+    RAW_FORMATS.iter().find(|(name, _)| *name == format).map(|(_, regex)| regex.as_str())
+}
+
+/// The regex of raw text of `low` to `high` characters.
+pub(super) fn raw_length_regex(low: i64, high: Option<i64>) -> String {
+    format!("{RAW_CHAR}{{{low},{}}}", high.map(|n| n.to_string()).unwrap_or_default())
+}
+
+type Ranges = Vec<(u32, u32)>;
+
+const LAST_CHAR: u32 = 0x10FFFF;
+const DIGITS: [(u32, u32); 1] = [(0x30, 0x39)];
+const WORD: [(u32, u32); 4] = [(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)];
+/// The white space of ECMA 262, as the engine reads \s.
+const SPACE: [(u32, u32); 10] = [
+    (0x09, 0x0D),
+    (0x20, 0x20),
+    (0xA0, 0xA0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200A),
+    (0x2028, 0x2029),
+    (0x202F, 0x202F),
+    (0x205F, 0x205F),
+    (0x3000, 0x3000),
+    (0xFEFF, 0xFEFF),
+];
+/// The characters that [RAW_CHAR] leaves out, in order.
+const NOT_RAW: [u32; 3] = [0x0A, 0x0D, 0x3C];
+
+/// The characters outside `ranges`, which are in order.
+fn complement(ranges: &[(u32, u32)]) -> Ranges {
+    let (mut out, mut next) = (vec![], 0);
+    for &(low, high) in ranges {
+        if low > next {
+            out.push((next, low - 1));
+        }
+        next = high + 1;
+    }
+    out.push((next, LAST_CHAR));
+    out
+}
+
+/// The set of a class escape such as \d; None for an escaped character.
+fn class_escape(c: char) -> Option<Ranges> {
+    Some(match c {
+        'd' => DIGITS.to_vec(),
+        'w' => WORD.to_vec(),
+        's' => SPACE.to_vec(),
+        'D' => complement(&DIGITS),
+        'W' => complement(&WORD),
+        'S' => complement(&SPACE),
+        _ => return None,
+    })
+}
+
+/// The members of a class body (between the brackets, without ^), and if one of them is the character '<' itself.
+fn class_members(body: &[char]) -> Result<(Ranges, bool), &'static str> {
+    // One member at `at`: a set or a character, and the index after it.
+    let member = |at: usize| match (body[at], body.get(at + 1)) {
+        ('\\', Some(&c)) => (class_escape(c).ok_or(c), at + 2),
+        (c, _) => (Err(c), at + 1),
+    };
+    let (mut ranges, mut names_bracket, mut at) = (vec![], false, 0);
+    while at < body.len() {
+        let (low, end) = member(at);
+        at = end;
+        match low {
+            Ok(set) => ranges.extend(set),
+            Err(low) => {
+                let mut high = low;
+                if body.get(at) == Some(&'-') && at + 1 < body.len() {
+                    if let (Err(c), end) = member(at + 1) {
+                        (high, at) = (c, end);
+                    }
+                }
+                if low > high {
+                    return Err("a reversed character range");
+                }
+                names_bracket |= low == '<' || high == '<';
+                ranges.push((low as u32, high as u32));
+            }
+        }
+    }
+    Ok((ranges, names_bracket))
+}
+
+/// `ranges` without the characters that raw text cannot hold.
+fn raw_ranges(ranges: Ranges) -> Ranges {
+    NOT_RAW.iter().fold(ranges, |ranges, &cut| {
+        ranges
+            .into_iter()
+            .flat_map(|(low, high)| {
+                if cut < low || cut > high {
+                    vec![(low, high)]
+                } else {
+                    let below = (cut > low).then(|| (low, cut - 1));
+                    below.into_iter().chain((cut < high).then_some((cut + 1, high))).collect()
+                }
+            })
+            .collect()
+    })
+}
+
+/// Class members in the engine's syntax, with each character that could have a meaning there as its code.
+fn class_text(ranges: &[(u32, u32)]) -> String {
+    let code = |c: u32| match char::from_u32(c) {
+        Some(c) if c.is_ascii_alphanumeric() => c.to_string(),
+        _ => format!(r"\u{{{c:X}}}"),
+    };
+    ranges.iter().map(|&(a, b)| if a == b { code(a) } else { format!("{}-{}", code(a), code(b)) }).collect()
+}
+
+/// A positive character class in the engine's syntax. The engine decodes `\u{5E}` to literal `^` inside `[...]`, so
+/// a leading `0x5E` would invert the class into `[^...]`. Keep `0x5E` out of index 0, or emit `\^` when it stands alone.
+fn positive_class(members: Ranges) -> String {
+    const CARET: u32 = '^' as u32;
+    let mut other = Vec::with_capacity(members.len());
+    let mut has_caret = false;
+    for (low, high) in members {
+        if low == CARET {
+            has_caret = true;
+            if high > CARET {
+                other.push((CARET + 1, high));
+            }
+        } else {
+            other.push((low, high));
+        }
+    }
+    if other.is_empty() {
+        return r"\^".to_string();
+    }
+    if has_caret {
+        other.push((CARET, CARET));
+    }
+    format!("[{}]", class_text(&other))
+}
+
+/// Read `{m}`, `{m,}`, or `{m,n}` starting right after `{`, requiring ASCII digits so the engine accepts it.
+fn ascii_repeat(p: &[char], at: &mut usize) -> Result<String, &'static str> {
+    let start = *at;
+    while p.get(*at).is_some_and(char::is_ascii_digit) {
+        *at += 1;
+    }
+    let has_low = *at > start;
+    if p.get(*at) == Some(&',') {
+        *at += 1;
+        while p.get(*at).is_some_and(char::is_ascii_digit) {
+            *at += 1;
+        }
+    }
+    if !has_low || p.get(*at) != Some(&'}') {
+        return Err("a repetition count without ASCII digits");
+    }
+    *at += 1;
+    let mut text = String::with_capacity(*at - start + 1);
+    text.push('{');
+    text.extend(&p[start..*at]);
+    Ok(text)
+}
+
+/// The regex of a client `pattern` (which check_exact accepted) for raw text: the values of the pattern that hold no
+/// line end and no '<'. An error: the pattern asks for '<' by name, or raw text has no such form.
+pub(super) fn raw_pattern_regex(pattern: &str) -> Result<String, &'static str> {
+    const BRACKET: &str = "'<' in raw text, where it could write an end tag";
+    if pattern.starts_with("(?i)") {
+        return Err("the flag (?i) in raw text");
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut out, mut at) = (String::with_capacity(pattern.len()), 0);
+    while at < p.len() {
+        let c = p[at];
+        at += 1;
+        match c {
+            '<' => return Err(BRACKET),
+            '.' => out.push_str(RAW_CHAR),
+            '{' => out.push_str(&ascii_repeat(&p, &mut at)?),
+            '(' if p.get(at) == Some(&'?') => {
+                // (?:P), or a group with a name, which the engine does not need.
+                let end = if p.get(at + 1) == Some(&':') { ':' } else { '>' };
+                at += p[at..].iter().position(|c| *c == end).ok_or("an unclosed group")? + 1;
+                out.push_str("(?:");
+            }
+            '[' => {
+                let negated = p.get(at) == Some(&'^');
+                let from = at + usize::from(negated);
+                at = from;
+                while p.get(at).is_some_and(|c| *c != ']') {
+                    at += if p[at] == '\\' { 2 } else { 1 };
+                }
+                if p.get(at) != Some(&']') {
+                    return Err("an unclosed class");
+                }
+                let (members, names_bracket) = class_members(p.get(from..at).ok_or("an unclosed class")?)?;
+                at += 1;
+                if negated {
+                    out.push_str(&format!(r"[^\n\r<{}]", class_text(&members)));
+                    continue;
+                }
+                let members = raw_ranges(members);
+                if names_bracket || members.is_empty() {
+                    return Err(BRACKET);
+                }
+                out.push_str(&positive_class(members));
+            }
+            '\\' => {
+                let escaped = *p.get(at).ok_or("a trailing backslash")?;
+                at += 1;
+                match escaped {
+                    '<' => return Err(BRACKET),
+                    'd' | 'w' => out.extend(['\\', escaped]),
+                    's' => out.push_str(&format!("[{}]", class_text(&raw_ranges(SPACE.to_vec())))),
+                    'S' | 'D' | 'W' => {
+                        out.push_str(&format!(r"[^\{}<\n\r]", escaped.to_ascii_lowercase()));
+                    }
+                    c if r"^$.*+?()[]{}|\/".contains(c) => out.extend(['\\', c]),
+                    c => out.push(c),
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
 /// The schema places that hold a schema (schema_exact.Walk.children): a value elsewhere is data.
-const SCHEMA_MAPS: [&str; 3] = ["properties", "$defs", "definitions"];
-const SCHEMA_LISTS: [&str; 2] = ["anyOf", "prefixItems"];
-const SCHEMA_ONE: [&str; 2] = ["items", "additionalProperties"];
+pub(super) const SCHEMA_MAPS: [&str; 3] = ["properties", "$defs", "definitions"];
+pub(super) const SCHEMA_LISTS: [&str; 2] = ["anyOf", "prefixItems"];
+pub(super) const SCHEMA_ONE: [&str; 2] = ["items", "additionalProperties"];
 
 /// format_grammar.grammar_schema: the schema for the engine. Each `format` of EXACT becomes `pattern` with its exact
 /// regex, at the same key position, and each `pattern` is in its engine form.

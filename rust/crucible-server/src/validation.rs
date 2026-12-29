@@ -274,14 +274,19 @@ fn cut_escape(string: &str) -> usize {
     high.map_or(0, |at| bytes.len() - at)
 }
 
+/// The most function tools of one request.
+pub const MAX_TOOLS: usize = 256;
+
 const TOOL_SCHEMA_INVALID: &str = "The tool schema is invalid or exceeds its size, depth, reference, or work limit.";
 
 /// tool_requests.validate_tools: the request's function tools, normalized, with their parameter schemas checked
 /// against one shared WorkBudget.
 pub fn validate_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
     let items = match value {
-        Value::List(items) if items.len() <= 128 => items,
-        _ => return Err(ApiError::param("tools must be a list of at most 128 functions.", "tools")),
+        Value::List(items) if items.len() <= MAX_TOOLS => items,
+        _ => {
+            return Err(ApiError::param(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools"))
+        }
     };
     let mut normalized: Vec<Value> = vec![];
     let mut names: Vec<String> = vec![];
@@ -529,8 +534,8 @@ mod tests {
         }
 
         #[test]
-        fn tools_require_unique_names_and_at_most_128_entries(
-            count in prop_oneof![8 => 0usize..8, 1 => 127usize..=129],
+        fn tools_require_unique_names_and_at_most_256_entries(
+            count in prop_oneof![8 => 0usize..8, 1 => 255usize..=257],
             duplicate in any::<bool>(),
         ) {
             let tools = (0..count).map(|i| {
@@ -538,7 +543,7 @@ mod tests {
                 Value::Dict(dict! { "type" => "function", "function" => dict! { "name" => format!("f{n}") } })
             }).collect();
             let input = Value::List(tools);
-            if count > 128 || duplicate && count > 1 {
+            if count > 256 || duplicate && count > 1 {
                 prop_assert!(!tools_error(&input).is_empty());
             } else {
                 let out = validate_tools(&input).unwrap();
@@ -552,7 +557,7 @@ mod tests {
 
         #[test]
         fn tool_names_count_ascii_and_parameter_names_count_characters(
-            size in select(&[0usize, 1, 63, 64, 65]),
+            size in select(&[0usize, 1, 64, 65, 127, 128, 129]),
             first in select(&['a', '_', '-', '9', '.', 'é']),
             width in select(&[0usize, 1, 255, 256, 257]),
             ch in select(&['x', 'é', '雪', '🚀', '<', '>', '\n', '\r']),
@@ -563,7 +568,7 @@ mod tests {
             let params = dict! { "properties" => dict! { key => true } };
             let function = dict! { "name" => name, "strict" => strict, "parameters" => params };
             let input = Value::List(vec![Value::Dict(dict! { "type" => "function", "function" => function })]);
-            let valid = (1..=64).contains(&size) && !matches!(first, '.' | 'é')
+            let valid = (1..=128).contains(&size) && first != 'é'
                 && (1..=256).contains(&width) && !"<>\n\r".contains(ch);
             if valid {
                 let tools = validate_tools(&input).unwrap();
@@ -661,9 +666,9 @@ mod tests {
             (Value::List(vec![read.clone(), read]), "Tool function names must be unique."),
             (
                 v(r#"[{"type": "function", "function": {"name": "bad>name"}}]"#),
-                "Function names must use 1 to 64 letters, digits, underscores, or hyphens.",
+                "Function names must use 1 to 128 letters, digits, underscores, periods, or hyphens.",
             ),
-            (v(r#"{"type": "function"}"#), "tools must be a list of at most 128 functions."),
+            (v(r#"{"type": "function"}"#), "tools must be a list of at most 256 functions."),
             (
                 v(r#"[{"type": "other", "function": {"name": "f"}}]"#),
                 "Each tool must have type function and a function object.",
@@ -695,19 +700,25 @@ mod tests {
             assert_eq!(tools_error(&value), message, "{}", dumps(&value));
         }
         let many = Value::List(
-            (0..129).map(|i| v(&format!(r#"{{"type": "function", "function": {{"name": "f{i}"}}}}"#))).collect(),
+            (0..257).map(|i| v(&format!(r#"{{"type": "function", "function": {{"name": "f{i}"}}}}"#))).collect(),
         );
-        assert_eq!(tools_error(&many), "tools must be a list of at most 128 functions.");
+        assert_eq!(tools_error(&many), "tools must be a list of at most 256 functions.");
     }
 
     /// test_tool_schema_budget.py test_limits_rejected_before_submit and test_input_budget_is_shared_across_functions.
     #[test]
     fn schema_limits_are_named_and_shared_across_functions() {
-        let bytes = v(&format!(r#"{{"type": "object", "description": "{}"}}"#, "x".repeat(131073)));
-        assert!(tools_error(&one(&bytes)).contains("MAX_SCHEMA_BYTES = 131072"));
+        let bytes = v(&format!(r#"{{"type": "object", "description": "{}"}}"#, "x".repeat(524289)));
+        assert!(tools_error(&one(&bytes)).contains("MAX_SCHEMA_BYTES = 524288"));
         let names: Vec<String> = (0..=schema::MAX_SCHEMA_NODES / 2).map(|i| format!(r#""p{i}": true"#)).collect();
         let wide = v(&format!(r#"{{"type": "object", "properties": {{{}}}}}"#, names.join(",")));
-        assert!(tools_error(&one(&wide)).contains("MAX_SCHEMA_NODES = 16384"));
+        assert!(tools_error(&one(&wide)).contains("MAX_SCHEMA_NODES = 65536"));
+        // Beside the limit a loose tool is served, and a strict tool still has the grammar limit.
+        let names: Vec<String> = (0..30_000).map(|i| format!(r#""p{i}": true"#)).collect();
+        let large = v(&format!(r#"{{"type": "object", "properties": {{{}}}}}"#, names.join(",")));
+        assert_eq!(validate_tools(&one(&large)).expect("a loose tool").len(), 1);
+        let error = crate::structured::testing::tool_request(&large).unwrap_err();
+        assert!(error.message.contains("MAX_GRAMMAR_SCHEMA_NODES = 4096"), "{}", error.message);
         let refs = vec![r##"{"$ref": "#/$defs/d"}"##; 513].join(",");
         let many_refs = v(&format!(r#"{{"type": "object", "$defs": {{"d": true}}, "allOf": [{refs}]}}"#));
         assert!(tools_error(&one(&many_refs)).contains("MAX_SCHEMA_REFERENCES = 512"));
@@ -729,8 +740,8 @@ mod tests {
                 .collect();
             v(&format!("[{}]", tools.join(",")))
         };
-        assert!(validate_tools(&shared(1)).is_ok());
-        assert!(tools_error(&shared(5)).contains("MAX_SCHEMA_NODES"));
+        assert!(validate_tools(&shared(16)).is_ok());
+        assert!(tools_error(&shared(17)).contains("MAX_SCHEMA_NODES"));
     }
 
     /// A json_value fault inside the try block is a ValueError there: the generic message.

@@ -7,7 +7,7 @@
 //! literal text spelling, so `"[TOOL_CALLS]"` inside a JSON string remains ordinary text.
 use super::format_grammar::grammar_schema;
 use super::schema_exact::check_exact;
-use super::{const_string, crash, function_name, grammar_work_budget, is_strict, limit_only, MAX_WHITESPACE};
+use super::{canonicalize, const_string, crash, function_name, grammar_work_budget, is_strict, limit_only, MAX_WHITESPACE};
 use crate::dict;
 use crate::error::ApiError;
 use crucible_chat::nemochonk::{ARGS, TOOL_CALLS};
@@ -60,6 +60,7 @@ fn any_object() -> Value {
 fn strict_arguments(tool: &Value) -> Result<Value, ApiError> {
     let default_params = Value::Dict(dict! {"type" => "object", "properties" => Dict::new()});
     let parameters = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default_params);
+    let parameters = &*canonicalize(parameters, "tools")?;
     let mut budget = grammar_work_budget();
     let resolved = resolve(parameters, parameters, 0, &mut budget).map_err(limit_only("tools"))?;
     if matches!(resolved, Value::Bool(false)) {

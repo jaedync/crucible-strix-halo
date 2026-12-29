@@ -13,6 +13,7 @@ pub mod nemochonk;
 pub mod pattern_grammar;
 pub mod retry;
 pub mod schema_exact;
+mod canonicalize;
 mod triggered_suffix;
 
 #[cfg(test)]
@@ -28,17 +29,19 @@ use crucible_chat::tools::schema::{
 };
 use crucible_chat::tools::ToolError;
 use crucible_chat::{Dict, Value};
-use format_grammar::grammar_schema;
+pub(crate) use canonicalize::canonicalize;
+use format_grammar::{grammar_schema, raw_format_regex, raw_length_regex, raw_pattern_regex};
 use grammar_limits::GrammarBudget;
 use schema_exact::check_exact;
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 /// The longest run of JSON whitespace inside a tool call value.
 pub const MAX_WHITESPACE: i64 = 16;
-/// Raw string parameters of a tool call take only these string keywords, unless the parameter is a const or an enum.
-pub const RAW_STRING_REFUSED: [&str; 5] = ["pattern", "format", "minLength", "maxLength", "anyOf"];
+/// The keywords of a raw text parameter that become a regex.
+const RAW_TEXT_KEYWORDS: [&str; 4] = ["pattern", "format", "minLength", "maxLength"];
 /// Root keywords of a strict tool's parameters that the call grammar does not encode (review H2).
-pub const TOOL_ROOT_REFUSED: [&str; 3] = ["const", "enum", "anyOf"];
+pub const TOOL_ROOT_REFUSED: [&str; 2] = ["const", "enum"];
 /// The chat field of an answer format.
 pub const FORMAT_FIELD: &str = "response_format";
 /// json_schema strict: the server enforces the schema at every value of strict.
@@ -176,9 +179,10 @@ pub fn answer_schema(spec: &Dict, field: &str) -> Result<Value, ApiError> {
             field,
         ));
     }
-    GrammarBudget::new().check(schema, field)?;
-    check_exact(schema, field, false)?;
-    Ok(schema.clone())
+    let schema = canonicalize(schema, field)?;
+    GrammarBudget::new().check(&schema, field)?;
+    check_exact(&schema, field, false)?;
+    Ok(schema.into_owned())
 }
 
 /// structured.raw_string: true when the parser keeps this parameter as raw text.
@@ -616,12 +620,8 @@ fn parameter_value_with(
             _ => None,
         };
         let Some(choices) = choices else {
-            if let Value::Dict(d) = resolved {
-                if let Some(keyword) = RAW_STRING_REFUSED.iter().find(|k| d.contains_key(**k)) {
-                    return Err(refuse(&format!("{keyword} (string tool parameter)"), field));
-                }
-            }
-            return Ok(None); // raw text: the tag's any_text content
+            let Value::Dict(node) = resolved else { return Ok(None) };
+            return raw_text_format(node, schema, root, field, budget, end_tag, tags);
         };
         let mut texts: Vec<&str> = vec![];
         for item in &choices {
@@ -663,6 +663,47 @@ fn parameter_value_with(
     })))
 }
 
+/// The grammar of a raw text parameter with no const or enum; None for any text (the tag's any_text content). `node` is
+/// `schema` after its references. check_exact refuses a node with two of a length, a pattern and a builtin format.
+fn raw_text_format(
+    node: &Dict,
+    schema: &Value,
+    root: &Value,
+    field: &str,
+    budget: &mut WorkBudget,
+    end_tag: &str,
+    tags: &mut TagBudget,
+) -> Result<Option<Value>, ApiError> {
+    if let Some(Value::List(branches)) = node.get("anyOf") {
+        // Read every branch, so an error does not depend on the others. A branch for any text is the whole union.
+        let formats: Vec<Option<Value>> = branches
+            .iter()
+            .map(|branch| parameter_value_with(branch, root, field, budget, end_tag, tags))
+            .collect::<Result<_, _>>()?;
+        return Ok(formats.into_iter().collect::<Option<Vec<_>>>().map(one_of));
+    }
+    // The regex is in the spec once for each use of the node, and twice when the call form repeats an argument.
+    let keywords = RAW_TEXT_KEYWORDS.iter().filter_map(|key| node.get(*key).map(|v| (key.to_string(), v.clone())));
+    let keywords = Value::Dict(keywords.collect());
+    tags.grammar.check(&keywords, field)?;
+    if tags.repeat && schema.get("$ref").is_some() {
+        tags.grammar.check(&keywords, field)?;
+    }
+    let text = |key: &str| node.get(key).and_then(Value::as_str);
+    let bound = |key: &str| crate::pyval::as_int(node.get(key));
+    let regex = if let Some(regex) = text("format").and_then(raw_format_regex) {
+        regex.to_string()
+    } else if let Some(pattern) = text("pattern") {
+        raw_pattern_regex(pattern).map_err(|why| refuse(&format!("pattern ({why})"), field))?
+    } else {
+        match (bound("minLength").unwrap_or(0), bound("maxLength")) {
+            (0, None) => return Ok(None),
+            (low, high) => raw_length_regex(low, high),
+        }
+    };
+    Ok(Some(Value::Dict(dict! {"type" => "regex", "pattern" => regex})))
+}
+
 /// structured.has_ref.
 pub fn has_ref(schema: &Value) -> bool {
     match schema {
@@ -677,6 +718,40 @@ fn any_text(exclude: &str) -> Value {
     Value::Dict(dict! {"type" => "any_text", "excludes" => vec![Value::str(exclude)]})
 }
 
+/// The text of `format` and then `next`; None for a format that is not text or a regex.
+fn with_next(format: &Value, next: &str) -> Option<Value> {
+    let text = |key: &str| format.get(key).and_then(Value::as_str);
+    match text("type")? {
+        "const_string" => Some(const_string(&format!("{}{next}", text("value")?))),
+        "regex" => {
+            let next = if next == "\n" { r"\n" } else { next };
+            Some(Value::Dict(dict! {"type" => "regex", "pattern" => format!("(?:{}){next}", text("pattern")?)}))
+        }
+        "or" => {
+            let elements = format.get("elements")?.as_list()?;
+            elements.iter().map(|element| with_next(element, next)).collect::<Option<Vec<_>>>().map(one_of)
+        }
+        _ => None,
+    }
+}
+
+fn has_regex(format: &Value) -> bool {
+    format.get("type").and_then(Value::as_str) == Some("regex")
+        || format.get("elements").and_then(Value::as_list).is_some_and(|elements| elements.iter().any(has_regex))
+}
+
+/// An argument whose value has a grammar, between its tags. The engine keeps a bounded repetition as one counted edge
+/// only when the same regex has the character after it. Otherwise it writes out each position, and a maxLength of 1000
+/// takes more than its compile deadline (kHelperDeadlineMs). So a regex also reads the first character of the end.
+fn closed_argument(begin: &str, value: Value, end: &str) -> Value {
+    let (next, rest) = end.split_at(1);
+    let (value, end) = match has_regex(&value).then(|| with_next(&value, next)).flatten() {
+        Some(value) => (value, rest),
+        None => (value, end),
+    };
+    Value::Dict(dict! {"type" => "sequence", "elements" => vec![const_string(begin), value, const_string(end)]})
+}
+
 /// structured.parameter_tag.
 fn parameter_tag(key: &str, value: Option<Value>) -> Value {
     let (begin, end) = (format!("<parameter={key}>\n"), "\n</parameter>\n");
@@ -686,9 +761,7 @@ fn parameter_tag(key: &str, value: Option<Value>) -> Value {
             "content" => Value::Dict(dict! {"type" => "any_text", "excludes" => vec![Value::str("</parameter>")]}),
             "end" => end,
         }),
-        Some(value) => Value::Dict(dict! {
-            "type" => "sequence", "elements" => vec![const_string(&begin), value, const_string(end)],
-        }),
+        Some(value) => closed_argument(&begin, value, end),
     }
 }
 
@@ -715,8 +788,7 @@ pub fn tool_root<'a>(parameters: &'a Value, budget: &mut WorkBudget) -> Result<C
     }
     let declared = types(resolved.as_ref(), parameters, 0, budget).map_err(limit_only("tools"))?;
     if !declared.is_empty() && !declared.has("object") {
-        return Err(ApiError::param("A strict tool's parameters schema must describe a JSON object.", "tools")
-            .with_code("constraint_impossible"));
+        return Err(not_an_object());
     }
     Ok(resolved)
 }
@@ -733,15 +805,101 @@ fn is_strict(tool: &Value) -> bool {
     matches!(tool.get("function").and_then(|f| f.get("strict")), Some(Value::Bool(true)))
 }
 
-/// The properties and the required names of a strict tool's root, as call_format reads them, with the checks of the
-/// shared part of structured.call_format and hy4_structured.call_format.
-fn strict_arguments(
+fn not_an_object() -> ApiError {
+    ApiError::param("A strict tool's parameters schema must describe a JSON object.", "tools")
+        .with_code("constraint_impossible")
+}
+
+/// The arguments of a strict call between its tags: the sequence of the parameters, or one sequence for each branch
+/// when the root is an anyOf of objects. element: the format of one argument, from its name, its schema and the root.
+pub(crate) fn strict_call_content(
     parameters: &Value,
     tags: &mut TagBudget,
-    mut element: impl FnMut(&str, &Value, &mut WorkBudget, &mut TagBudget) -> Result<Value, ApiError>,
-) -> Result<Vec<Value>, ApiError> {
+    mut element: impl FnMut(&str, &Value, &Value, &mut WorkBudget, &mut TagBudget) -> Result<Value, ApiError>,
+) -> Result<Value, ApiError> {
+    let parameters = canonicalize(parameters, "tools")?;
+    let root = parameters.as_ref();
     let mut budget = grammar_work_budget();
-    let resolved = tool_root(parameters, &mut budget)?;
+    let resolved = tool_root(root, &mut budget)?;
+    let mut objects = vec![];
+    if resolved.get("anyOf").is_some() {
+        union_objects(&resolved, root, 0, &mut budget, &mut objects)?;
+        one_reading_per_name(&objects, root, &mut budget)?;
+    } else {
+        objects.push(resolved.as_ref());
+    }
+    if objects.is_empty() {
+        return Err(ApiError::param("Each branch of a strict tool's parameters schema is false: no call matches it.", "tools")
+            .with_code("constraint_impossible"));
+    }
+    let mut branches = Vec::with_capacity(objects.len());
+    for object in objects {
+        let elements = strict_object_elements(object, root, &mut budget, tags, &mut element)?;
+        branches.push(if elements.is_empty() {
+            const_string("")
+        } else {
+            Value::Dict(dict! {"type" => "sequence", "elements" => elements})
+        });
+    }
+    Ok(one_of(branches))
+}
+
+/// The object schemas of a root anyOf, in order. A false branch takes no call.
+fn union_objects<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    depth: usize,
+    budget: &mut WorkBudget,
+    objects: &mut Vec<&'a Value>,
+) -> Result<(), ApiError> {
+    let resolved = resolve(schema, root, depth, budget).map_err(limit_only("tools"))?;
+    let node = match resolved {
+        Value::Bool(false) => return Ok(()),
+        Value::Dict(node) => node,
+        _ => return Err(not_an_object()),
+    };
+    if let Some(keyword) = TOOL_ROOT_REFUSED.iter().find(|key| node.contains_key(**key)) {
+        return Err(refuse(&format!("{keyword} (branch of the strict tool parameters root)"), "tools"));
+    }
+    if let Some(Value::List(branches)) = node.get("anyOf") {
+        return branches.iter().try_for_each(|branch| union_objects(branch, root, depth + 1, budget, objects));
+    }
+    if !types(resolved, root, 0, budget).map_err(limit_only("tools"))?.has("object") {
+        return Err(not_an_object());
+    }
+    objects.push(resolved);
+    Ok(())
+}
+
+/// Refuse a parameter that is raw text in one branch and JSON in another: the parser reads one type for each name.
+fn one_reading_per_name(objects: &[&Value], root: &Value, budget: &mut WorkBudget) -> Result<(), ApiError> {
+    let mut readings: HashMap<&str, bool> = HashMap::new();
+    for properties in objects.iter().filter_map(|object| object.get("properties").and_then(Value::as_dict)) {
+        for (key, schema) in properties {
+            if matches!(resolve(schema, root, 0, budget).map_err(limit_only("tools"))?, Value::Bool(false)) {
+                continue;
+            }
+            let text = raw_string(schema, root, budget).map_err(limit_only("tools"))?;
+            if readings.insert(key, text).is_some_and(|other| other != text) {
+                return Err(refuse(
+                    &format!("anyOf (strict tool parameters root: {key} is text in one branch and JSON in another)"),
+                    "tools",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The formats of the parameters of one object schema, as call_format reads them, with the checks of the shared part of
+/// structured.call_format and hy4_structured.call_format.
+fn strict_object_elements(
+    resolved: &Value,
+    parameters: &Value,
+    budget: &mut WorkBudget,
+    tags: &mut TagBudget,
+    element: &mut impl FnMut(&str, &Value, &Value, &mut WorkBudget, &mut TagBudget) -> Result<Value, ApiError>,
+) -> Result<Vec<Value>, ApiError> {
     let empty = Dict::new();
     let properties = resolved.get("properties").and_then(Value::as_dict).unwrap_or(&empty);
     let required: Vec<String> = match resolved.get("required") {
@@ -761,14 +919,14 @@ fn strict_arguments(
     let mut optional = Dict::new();
     for (key, schema) in properties {
         // The boolean schema false forbids the parameter: the call never holds it.
-        if matches!(resolve(schema, parameters, 0, &mut budget).map_err(limit_only("tools"))?, Value::Bool(false)) {
+        if matches!(resolve(schema, parameters, 0, budget).map_err(limit_only("tools"))?, Value::Bool(false)) {
             if required.contains(key) {
                 return Err(ApiError::param("A strict tool requires a parameter whose schema is false.", "tools")
                     .with_code("constraint_impossible"));
             }
             continue;
         }
-        let item = element(key, schema, &mut budget, tags)?;
+        let item = element(key, schema, parameters, budget, tags)?;
         let item = if required.contains(key) {
             item
         } else {
@@ -803,14 +961,9 @@ pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget)
     }
     let default = default_parameters();
     let parameters = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
-    let elements = strict_arguments(parameters, tags, |key, schema, budget, tags| {
-        Ok(parameter_tag(key, parameter_value_with(schema, parameters, "tools", budget, "</parameter>", tags)?))
+    let content = strict_call_content(parameters, tags, |key, schema, root, budget, tags| {
+        Ok(parameter_tag(key, parameter_value_with(schema, root, "tools", budget, "</parameter>", tags)?))
     })?;
-    let content = if elements.is_empty() {
-        const_string("")
-    } else {
-        Value::Dict(dict! {"type" => "sequence", "elements" => elements})
-    };
     Ok(Value::Dict(dict! {"type" => "tag", "begin" => begin, "content" => content, "end" => end}))
 }
 
@@ -971,8 +1124,9 @@ pub fn constraint(
         let selected = tools.iter().filter(|t| is_strict(t) && named.is_none_or(|n| function_name(t) == n));
         for tool in selected {
             let parameters = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&empty);
-            grammar_nodes.inspect(parameters).map_err(limit_only("tools"))?;
-            source.check(parameters, "tools")?;
+            let parameters = canonicalize(parameters, "tools")?;
+            grammar_nodes.inspect(&parameters).map_err(limit_only("tools"))?;
+            source.check(&parameters, "tools")?;
         }
     }
     enum Built {
@@ -1410,10 +1564,11 @@ mod tests {
     }
 
     #[test]
-    fn strict_string_keywords_refused() {
+    fn strict_string_keywords_have_a_grammar() {
         let tools = v(r#"[{"type": "function", "function": {"name": "f", "strict": true, "parameters": {
             "type": "object", "properties": {"a": {"type": "string", "maxLength": 4}}}}}]"#);
-        assert!(chat(&body(&[("tools", tools)])).unwrap_err().message.contains("maxLength"));
+        let grammar = spec(&chat(&body(&[("tools", tools)])).unwrap());
+        assert!(dumps(&grammar).contains(r#"{"type": "regex", "pattern": "(?:[^\\n\\r<]{0,4})\\n"}"#), "{}", dumps(&grammar));
     }
 
     const TAG_FORMS: [Option<&str>; 3] = [None, Some("hy4"), Some("deepseekv41")];
@@ -1604,8 +1759,8 @@ mod tests {
             referenced(10, Value::Dict(dict! {"type" => "integer", "description" => "x".repeat(110 * 1024)}));
         let Value::Dict(root) = &mut parameters else { unreachable!() };
         let Some(Value::Dict(props)) = root.get_mut("properties") else { unreachable!() };
-        // The raw string rule would give constraint_keyword if construction reached this argument.
-        props.insert("last".into(), v(r#"{"type":"string","pattern":"a"}"#));
+        // The raw text rule would give constraint_keyword if construction reached this argument.
+        props.insert("last".into(), v(r#"{"type":"string","pattern":"a<"}"#));
         for form in TAG_FORMS {
             let result = tag_spec(&parameters, form, "required", false);
             check_limit(result.expect_err("parameter limit"), "tools", "kMaxSpecBytes");
@@ -1808,12 +1963,6 @@ mod tests {
             "false",
         );
         strict_refused(
-            &v(r#"{"type": "object", "properties": {"x": {"anyOf": [{"type": "string", "enum": ["a"]},
-                {"type": "string", "enum": ["b"]}]}}, "required": ["x"]}"#),
-            "constraint_keyword",
-            "anyOf",
-        );
-        strict_refused(
             &v(r##"{"type": "object", "properties": {"w": {"type": "integer"}, "x": {"type": "object",
                 "properties": {"w": {"type": "string"}, "z": {"$ref": "#/properties/w"}}}}}"##),
             "constraint_keyword",
@@ -1895,5 +2044,300 @@ mod tests {
             (Some("constraint_limit"), Some("response_format"))
         );
         assert!(error.message.contains("MAX_GRAMMAR_SCHEMA_NODES = 4096"), "{}", error.message);
+    }
+}
+
+/// The string keywords of a raw text parameter and a union at the root of a strict tool.
+#[cfg(test)]
+mod raw_string_tests {
+    use super::schema_exact::BUILTIN_FORMATS;
+    use super::testing::{chat_form, spec, strict_tool, tool_request, v, wrap};
+    use super::*;
+    use crucible_chat::pyjson::dumps;
+    use crucible_chat::tools::hy4::ARG_VALUE_END;
+
+    /// The three forms that hold a string as raw text.
+    const TAG_FORMS: [Option<&str>; 3] = [None, Some("hy4"), Some("deepseekv41")];
+
+    fn call(parameters: &Value, form: Option<&str>) -> Result<Value, ApiError> {
+        let body = Value::Dict(
+            dict! {"tools" => strict_tool(parameters), "tool_choice" => "required", "parallel_tool_calls" => false},
+        );
+        chat_form(&body, form).map(|constraint| spec(&constraint))
+    }
+
+    /// Every dict of a spec whose type is `kind`.
+    fn formats<'a>(node: &'a Value, kind: &str, out: &mut Vec<&'a Value>) {
+        match node {
+            Value::Dict(d) => {
+                if d.get("type").and_then(Value::as_str) == Some(kind) {
+                    out.push(node);
+                }
+                d.values().for_each(|x| formats(x, kind, out));
+            }
+            Value::List(items) => items.iter().for_each(|x| formats(x, kind, out)),
+            _ => {}
+        }
+    }
+
+    fn regexes(parameters: &Value, form: Option<&str>) -> Vec<String> {
+        let spec = call(parameters, form).unwrap_or_else(|e| panic!("{parameters:?}: {}", e.message));
+        let mut found = vec![];
+        formats(&spec, "regex", &mut found);
+        let end = format!("){}", if form.is_none() { r"\n" } else { "<" });
+        found
+            .iter()
+            .map(|d| d.get("pattern").and_then(Value::as_str).expect("a pattern"))
+            .map(|p| {
+                p.strip_prefix("(?:").and_then(|p| p.strip_suffix(&end)).expect("a group and the next character").into()
+            })
+            .collect()
+    }
+
+    fn regex(node: &str) -> String {
+        let mut all: Vec<String> = TAG_FORMS.iter().flat_map(|form| regexes(&wrap(&v(node)), *form)).collect();
+        all.dedup();
+        assert_eq!(all.len(), 1, "one regex for the three forms: {node}: {all:?}");
+        all.remove(0)
+    }
+
+    #[test]
+    fn raw_text_takes_length_bounds() {
+        for (bounds, expected) in [
+            (r#""maxLength": 4"#, r"[^\n\r<]{0,4}"),
+            (r#""minLength": 2"#, r"[^\n\r<]{2,}"),
+            (r#""minLength": 2, "maxLength": 9"#, r"[^\n\r<]{2,9}"),
+            (r#""minLength": 1, "format": "made-up""#, r"[^\n\r<]{1,}"),
+        ] {
+            assert_eq!(regex(&format!(r#"{{"type": "string", {bounds}}}"#)), expected);
+        }
+    }
+
+    #[test]
+    fn raw_text_takes_patterns_that_cannot_write_a_tag() {
+        for (pattern, expected) in [
+            ("^[a-z]+-[0-9]{2}$", "^[a-z]+-[0-9]{2}$"),
+            (r"a.c", r"a[^\n\r<]c"),
+            (r"a\.c", r"a\.c"),
+            (r"[^/-]+", r"[^\n\r<\u{2F}\u{2D}]+"),
+            (r"[ -~]", r"[\u{20}-\u{3B}\u{3D}-\u{7E}]"),
+            (r"[\w.-]+@\S", r"[0-9A-Z\u{5F}a-z\u{2E}\u{2D}]+@[^\s<\n\r]"),
+            (r"(?:ab|cd)?", r"(?:ab|cd)?"),
+            (r"(?<year>\d{4})", r"(?:\d{4})"),
+            (r"(?P<year>\d{4})", r"(?:\d{4})"),
+        ] {
+            assert_eq!(
+                regex(&dumps(&Value::Dict(dict! {"type" => "string", "pattern" => pattern}))),
+                expected,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_text_keeps_caret_positive_classes_from_inverting() {
+        for (pattern, expected) in [
+            (r"[\^b]+", r"[b\u{5E}]+"),
+            (r"[\^]", r"\^"),
+            (r"[\^]+", r"\^+"),
+            (r"[\^\^]", r"\^"),
+            (r"[\^-a]", r"[\u{5F}-a\u{5E}]"),
+            (r"^[\^~]?[0-9]+\.[0-9]+\.[0-9]+$", r"^[\u{7E}\u{5E}]?[0-9]+\.[0-9]+\.[0-9]+$"),
+        ] {
+            assert_eq!(
+                regex(&dumps(&Value::Dict(dict! {"type" => "string", "pattern" => pattern}))),
+                expected,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_text_refuses_non_ascii_repeats_and_reversed_ranges() {
+        for pattern in ["a{\u{0663}}", "a{1,\u{0663}}", "a{\u{0661},2}", "[a-Z]", "[^a-Z]", r"[\^-A]"] {
+            let parameters = wrap(&Value::Dict(dict! {"type" => "string", "pattern" => pattern}));
+            for form in TAG_FORMS {
+                let error = call(&parameters, form).expect_err(pattern);
+                assert_eq!(
+                    (error.status, error.code.as_deref(), error.param.as_deref()),
+                    (400, Some("constraint_keyword"), Some("tools")),
+                    "{pattern} {form:?}: {}",
+                    error.message
+                );
+                assert!(error.message.contains("pattern"), "{}", error.message);
+            }
+            // responses_strict::strict_default must not promote these to strict:true.
+            let mut chat = Value::Dict(dict! {
+                "tools" => vec![Value::Dict(dict! {
+                    "type" => "function",
+                    "function" => dict! {"name" => "f", "parameters" => parameters}
+                })]
+            });
+            crate::responses_strict::strict_default(&mut chat, true, None);
+            let strict = chat
+                .get("tools")
+                .and_then(Value::as_list)
+                .and_then(|t| t[0].get("function"))
+                .and_then(|f| f.get("strict"));
+            assert!(matches!(strict, Some(Value::Bool(false))), "strict_default promoted {pattern}: {strict:?}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_needs_an_angle_bracket_or_a_flag_is_refused() {
+        for pattern in ["a<b", r"a\<b", "[a<]", "</parameter>", "(?i)abc"] {
+            let parameters = wrap(&Value::Dict(dict! {"type" => "string", "pattern" => pattern}));
+            for form in TAG_FORMS {
+                let error = call(&parameters, form).expect_err(pattern);
+                assert_eq!(
+                    (error.status, error.code.as_deref(), error.param.as_deref()),
+                    (400, Some("constraint_keyword"), Some("tools"))
+                );
+                assert!(error.message.contains("pattern"), "{}", error.message);
+            }
+        }
+    }
+
+    #[test]
+    fn raw_text_takes_every_builtin_format() {
+        for format in BUILTIN_FORMATS {
+            let pattern = regex(&format!(r#"{{"type": "string", "format": "{format}"}}"#));
+            assert!(!pattern.contains('<') && !pattern.starts_with('^') && !pattern.ends_with('$'), "{format}: {pattern}");
+        }
+        // A format that the server does not know is an annotation.
+        for form in TAG_FORMS {
+            assert!(regexes(&wrap(&v(r#"{"type": "string", "format": "made-up"}"#)), form).is_empty());
+        }
+    }
+
+    /// The engine keeps a bounded repetition as one counted edge only when the regex has the character after it.
+    #[test]
+    fn a_regex_reads_the_first_character_of_the_end_tag() {
+        let argument = |node: &str, form| {
+            let spec = call(&wrap(&v(node)), form).unwrap_or_else(|e| panic!("{node}: {}", e.message));
+            let mut all = vec![];
+            formats(&spec, "sequence", &mut all);
+            let own = |d: &&Value| {
+                let first = d.get("elements").and_then(|e| e.as_list()?.first()?.get("value")?.as_str());
+                first.is_some_and(|begin| begin.contains('x'))
+            };
+            let found = all.into_iter().find(own).expect("the argument");
+            found.get("elements").and_then(Value::as_list).expect("elements")[1..].iter().map(dumps).collect::<Vec<_>>()
+        };
+        for (form, next, rest, end) in [
+            (None, r"\\n", "</parameter>\\n", "\\n</parameter>\\n"),
+            (Some("hy4"), "<", &ARG_VALUE_END[1..], ARG_VALUE_END),
+            (Some("deepseekv41"), "<", "/｜DSML｜ parameter>\\n", "</｜DSML｜ parameter>\\n"),
+        ] {
+            let text = |value: &str| format!(r#"{{"type": "const_string", "value": "{value}"}}"#);
+            assert_eq!(
+                argument(r#"{"type": "string", "maxLength": 4}"#, form),
+                [format!(r#"{{"type": "regex", "pattern": "(?:[^\\n\\r<]{{0,4}}){next}"}}"#), text(rest)]
+            );
+            // Without a regex the end tag stays whole.
+            assert_eq!(argument(r#"{"type": "string", "enum": ["a"]}"#, form), [text("a"), text(end)]);
+        }
+    }
+
+    #[test]
+    fn raw_text_takes_a_union_of_strings() {
+        let node = v(
+            r##"{"anyOf": [{"type": "string", "enum": ["auto", "none"]}, {"$ref": "#/$defs/Id"}, {"type": "string", "format": "date"}]}"##,
+        );
+        let mut parameters = wrap(&node);
+        if let Value::Dict(d) = &mut parameters {
+            d.insert("$defs".into(), v(r#"{"Id": {"type": "string", "pattern": "id-[0-9]+"}}"#));
+        }
+        for form in TAG_FORMS {
+            assert_eq!(regexes(&parameters, form).len(), 2, "{form:?}");
+            let spec = call(&parameters, form).unwrap();
+            let (mut choices, mut texts) = (vec![], vec![]);
+            formats(&spec, "or", &mut choices);
+            formats(&spec, "const_string", &mut texts);
+            assert_eq!(choices.len(), 2, "the union and its enum");
+            for text in ["auto", "none"] {
+                let text = format!("{text}{}", if form.is_none() { "\n" } else { "<" });
+                assert!(texts.iter().any(|t| t.get("value").and_then(Value::as_str) == Some(&text)), "{text:?}");
+            }
+        }
+        // A branch that takes every text is the whole union, but the other branches keep their errors.
+        let free = wrap(&v(r#"{"anyOf": [{"type": "string", "maxLength": 3}, {"type": "string"}]}"#));
+        let plain = wrap(&v(r#"{"type": "string"}"#));
+        let hidden = wrap(&v(r#"{"anyOf": [{"type": "string"}, {"type": "string", "pattern": "<"}]}"#));
+        for form in TAG_FORMS {
+            assert_eq!(dumps(&call(&free, form).unwrap()), dumps(&call(&plain, form).unwrap()));
+            assert_eq!(call(&hidden, form).unwrap_err().code.as_deref(), Some("constraint_keyword"));
+        }
+    }
+
+    const UNION: &str = r##"{"anyOf": [
+    {"type": "object", "properties": {"path": {"type": "string"}, "line": {"type": "integer"}}, "required": ["path"]},
+    {"$ref": "#/$defs/Query"}, {"type": "object", "properties": {}}, false],
+    "$defs": {"Query": {"type": "object", "properties": {"query": {"type": "string", "maxLength": 9}}, "required": ["query"],
+                        "additionalProperties": false}}}"##;
+
+    #[test]
+    fn a_union_of_objects_at_the_root_has_one_sequence_for_each_branch() {
+        let alone = [
+            r#"{"type": "object", "properties": {"path": {"type": "string"}, "line": {"type": "integer"}}, "required": ["path"]}"#,
+            r#"{"type": "object", "properties": {"query": {"type": "string", "maxLength": 9}}, "required": ["query"]}"#,
+            r#"{"type": "object", "properties": {}}"#,
+        ];
+        for form in TAG_FORMS {
+            // The arguments sit between the constant begin and end of the one call.
+            let content = |parameters: &str| {
+                let spec = call(&v(parameters), form).unwrap_or_else(|e| panic!("{form:?}: {}", e.message));
+                let mut tags = vec![];
+                formats(&spec, "tag", &mut tags);
+                let call = tags.iter().find(|t| {
+                    let begin = t.get("begin").and_then(Value::as_str).unwrap_or("");
+                    begin.contains('f') && !begin.contains("calls") && t.get("content").is_some()
+                });
+                call.expect("a call tag").get("content").cloned().expect("content")
+            };
+            let expected: Vec<Value> = alone.iter().map(|p| content(p)).collect();
+            assert_eq!(
+                dumps(&content(UNION)),
+                dumps(&Value::Dict(dict! {"type" => "or", "elements" => expected})),
+                "{form:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_union_at_the_root_that_is_not_all_objects_is_refused() {
+        for (parameters, code, text) in [
+            (r#"{"anyOf": [{"type": "object", "properties": {}}, {"type": "string"}]}"#, "constraint_impossible", "object"),
+            (r#"{"anyOf": [false, false]}"#, "constraint_impossible", "no finite value"),
+            (r#"{"anyOf": [{"type": "object", "properties": {}}], "required": ["a"]}"#, "constraint_keyword", "anyOf"),
+            (r#"{"anyOf": [{"const": {"a": 1}}, {"type": "object", "properties": {}}]}"#, "constraint_keyword", "const"),
+            // The parser reads one type for each name: text and JSON need different readings of the same characters.
+            (
+                r#"{"anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                       {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}]}"#,
+                "constraint_keyword",
+                "anyOf",
+            ),
+        ] {
+            for form in TAG_FORMS {
+                let error = call(&v(parameters), form).expect_err(parameters);
+                assert_eq!(
+                    (error.status, error.code.as_deref(), error.param.as_deref()),
+                    (400, Some(code), Some("tools")),
+                    "{parameters}: {}",
+                    error.message
+                );
+                assert!(error.message.contains(text), "{}", error.message);
+            }
+        }
+    }
+
+    #[test]
+    fn a_disjoint_one_of_at_the_root_is_a_union() {
+        let one = r#"{"oneOf": [
+        {"type": "object", "properties": {"op": {"const": "add"}, "n": {"type": "integer"}}, "required": ["op", "n"]},
+        {"type": "object", "properties": {"op": {"const": "list"}}, "required": ["op"]}]}"#;
+        let constraint = |text: &str| dumps(&spec(&tool_request(&v(text)).unwrap_or_else(|e| panic!("{}", e.message))));
+        assert_eq!(constraint(one), constraint(&one.replace("oneOf", "anyOf")));
     }
 }

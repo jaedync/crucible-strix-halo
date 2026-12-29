@@ -6,7 +6,7 @@
 //! A pure string parameter uses `string="true"` with raw text; every other type (including unions) uses
 //! `string="false"` with JSON matching its schema.
 use super::{
-    const_string, crash, function_name, is_strict, limit_only, parameter_value_with, raw_string, strict_arguments,
+    closed_argument, const_string, crash, function_name, is_strict, limit_only, parameter_value_with, raw_string, strict_call_content,
     TagBudget,
 };
 use crate::dict;
@@ -62,9 +62,7 @@ fn argument_tag(key: &str, is_string: bool, value: Option<Value>, close_prefix: 
         // Exclude `</｜DSML｜` (covers spaced `</｜DSML｜ parameter>`, compact `</｜DSML｜parameter>`, and any other
         // DSML closing tag that dsml::marked_param_close could match early).
         None => tag(&begin, any_text_many(&[close_prefix]), end_nl),
-        Some(value) => Value::Dict(dict! {
-            "type" => "sequence", "elements" => vec![const_string(&begin), value, const_string(end_nl)],
-        }),
+        Some(value) => closed_argument(&begin, value, end_nl),
     }
 }
 
@@ -91,7 +89,7 @@ pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget)
     let root = tool.get("function").and_then(|f| f.get("parameters")).unwrap_or(&default);
     let close_prefix = mark_close();
     let p_end_nl = param_end_nl();
-    let elements = strict_arguments(root, tags, |key, schema, budget, tags| {
+    let content = strict_call_content(root, tags, |key, schema, root, budget, tags| {
         if !is_safe_dsml_attr(key) {
             return Err(ApiError::param(
                 "A strict DSML tool parameter name contains invalid attribute characters.",
@@ -103,11 +101,6 @@ pub(crate) fn call_format_with(tool: &Value, strict: bool, tags: &mut TagBudget)
         let val = parameter_value_with(schema, root, "tools", budget, &close_prefix, tags)?;
         Ok(argument_tag(key, is_str, val, &close_prefix, &p_end_nl))
     })?;
-    let content = if elements.is_empty() {
-        const_string("")
-    } else {
-        Value::Dict(dict! {"type" => "sequence", "elements" => elements})
-    };
     Ok(tag(&begin, content, &end))
 }
 

@@ -12,7 +12,7 @@ use crate::pyjson::{self, Duplicates, LoadOptions};
 use crate::pystr;
 use crate::value::{Dict, Value};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -54,7 +54,8 @@ impl ToolRequest {
             let function = tool.get("function").ok_or_else(|| ToolError::Escape("KeyError: 'function'".into()))?;
             let name = function.get("name").and_then(Value::as_str);
             let name = name.ok_or_else(|| ToolError::Escape("KeyError: 'name'".into()))?;
-            definitions.insert(name.to_string(), function.clone());
+            let stated = if self.constraint { definition_as_written(function) } else { None };
+            definitions.insert(name.to_string(), stated.unwrap_or_else(|| function.clone()));
         }
         Ok(definitions)
     }
@@ -62,6 +63,164 @@ impl ToolRequest {
     pub fn choice_name(&self) -> Option<&str> {
         self.tool_choice.get("function").and_then(|f| f.get("name")).and_then(Value::as_str)
     }
+}
+
+/// A strict function whose parameters state how the call grammar writes them: raw text for a parameter that is only a
+/// string, JSON for every other one. The parsers read the type at the root's `properties`. A type behind a root union,
+/// an `allOf`, a union with null or a literal is not there, and then "123" and 123 are the same characters. None: the
+/// function states its types, or the server has no grammar for it.
+fn definition_as_written(function: &Value) -> Option<Value> {
+    if !matches!(function.get("strict"), Some(Value::Bool(true))) {
+        return None;
+    }
+    let root = function.get("parameters")?;
+    let mut b = WorkBudget::new();
+    let resolved = resolve(root, root, 0, &mut b).ok()?.as_dict()?;
+    let mut changed = COMBINATORS.iter().any(|key| resolved.contains_key(*key));
+    let mut properties = declared_properties(root, root, 0, &mut b).ok()?;
+    for schema in properties.values_mut() {
+        if let Some(stated) = stated_type(schema, root, &mut b).ok()? {
+            *schema = stated;
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut parameters = root.as_dict()?.clone();
+    if let Some(reference) = parameters.shift_remove("$ref") {
+        // resolve does not read the fields beside a $ref.
+        parameters.insert("allOf".into(), Value::List(vec![one_field("$ref", reference)]));
+    }
+    parameters.insert("properties".into(), Value::Dict(properties));
+    let mut function = function.as_dict()?.clone();
+    function.insert("parameters".into(), Value::Dict(parameters));
+    Some(Value::Dict(function))
+}
+
+const COMBINATORS: [&str; 3] = ["allOf", "anyOf", "oneOf"];
+
+fn one_field(key: &str, value: Value) -> Value {
+    Value::Dict([(key.to_string(), value)].into_iter().collect())
+}
+
+fn branches<'a>(d: &'a Dict, key: &str) -> &'a [Value] {
+    d.get(key).and_then(Value::as_list).unwrap_or_default()
+}
+
+/// True when `schema` accepts no value: `false`, a `$ref` to it, an `allOf` with an unsatisfiable branch,
+/// or a nonempty `anyOf` or `oneOf` whose branches are all unsatisfiable.
+fn unsatisfiable(
+    schema: &Value,
+    root: &Value,
+    depth: usize,
+    b: &mut WorkBudget,
+    seen: &mut HashSet<usize>,
+) -> ToolResult<bool> {
+    let resolved = resolve(schema, root, depth, b)?;
+    if matches!(resolved, Value::Bool(false)) {
+        return Ok(true);
+    }
+    let Some(d) = resolved.as_dict() else {
+        return Ok(false);
+    };
+    let key = resolved as *const Value as usize;
+    if !seen.insert(key) {
+        return Ok(false);
+    }
+    let result = (|| -> ToolResult<bool> {
+        for branch in branches(d, "allOf") {
+            if unsatisfiable(branch, root, depth + 1, b, seen)? {
+                return Ok(true);
+            }
+        }
+        for combinator in ["anyOf", "oneOf"] {
+            let list = branches(d, combinator);
+            if !list.is_empty() {
+                let mut all_dead = true;
+                for branch in list {
+                    if !unsatisfiable(branch, root, depth + 1, b, seen)? {
+                        all_dead = false;
+                        break;
+                    }
+                }
+                if all_dead {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })();
+    seen.remove(&key);
+    result
+}
+
+/// The properties of an object schema and of the branches of its combinators.
+fn declared_properties(schema: &Value, root: &Value, depth: usize, b: &mut WorkBudget) -> ToolResult<Dict> {
+    let Some(d) = resolve(schema, root, depth, b)?.as_dict() else { return Ok(Dict::new()) };
+    let mut out = d.get("properties").and_then(Value::as_dict).cloned().unwrap_or_default();
+    let empty = |schema: &Value| matches!(schema, Value::Bool(true)) || schema.as_dict().is_some_and(Dict::is_empty);
+    for branch in branches(d, "allOf") {
+        for (name, own) in declared_properties(branch, root, depth + 1, b)? {
+            // {} beside a typed declaration of the same name adds nothing.
+            if out.get(&name).is_none_or(empty) {
+                out.insert(name, own);
+            }
+        }
+    }
+    let mut choices = Dict::new();
+    let mut seen = HashSet::new();
+    for branch in branches(d, "anyOf").iter().chain(branches(d, "oneOf")) {
+        for (name, own) in declared_properties(branch, root, depth + 1, b)? {
+            // Skip unreachable property schemas (matches structured.rs::one_reading_per_name).
+            if unsatisfiable(&own, root, depth + 1, b, &mut seen)? {
+                continue;
+            }
+            if let Value::List(all) = choices.entry(name).or_insert_with(|| Value::List(vec![])) {
+                all.push(own);
+            }
+        }
+    }
+    for (name, all) in choices {
+        out.entry(name).or_insert_with(|| one_field("anyOf", all));
+    }
+    Ok(out)
+}
+
+/// A schema for the values of `schema` that states raw text or JSON; None when `schema` states it.
+fn stated_type(schema: &Value, root: &Value, b: &mut WorkBudget) -> ToolResult<Option<Value>> {
+    let Some(d) = resolve(schema, root, 0, b)?.as_dict() else { return Ok(None) };
+    let hidden = ["const", "enum"].iter().chain(&COMBINATORS).any(|key| d.contains_key(*key));
+    if matches!(d.get("type"), Some(Value::Str(_))) || !(hidden || d.contains_key("type")) {
+        return Ok(None);
+    }
+    let mut stated = Dict::new();
+    if only_text(schema, root, 0, b)? {
+        stated.insert("type".into(), Value::str("string"));
+    }
+    stated.insert("allOf".into(), Value::List(vec![schema.clone()]));
+    Ok(Some(Value::Dict(stated)))
+}
+
+/// True when the call grammar writes a value of `schema` as raw text (crucible-server structured.raw_string). That
+/// grammar has an allOf only for one branch that limits the value, or for objects.
+fn only_text(schema: &Value, root: &Value, depth: usize, b: &mut WorkBudget) -> ToolResult<bool> {
+    let Some(d) = resolve(schema, root, depth, b)?.as_dict() else { return Ok(false) };
+    if d.contains_key("type") {
+        return Ok(types(schema, root, 0, b)? == TypeSet::STRING);
+    }
+    for branch in branches(d, "allOf") {
+        if only_text(branch, root, depth + 1, b)? {
+            return Ok(true);
+        }
+    }
+    let choices = if d.contains_key("anyOf") { branches(d, "anyOf") } else { branches(d, "oneOf") };
+    for branch in choices {
+        if !only_text(branch, root, depth + 1, b)? {
+            return Ok(false);
+        }
+    }
+    Ok(!choices.is_empty())
 }
 
 /// The schema-only failure codes of calls that may pass through (UNCHECKED).
@@ -78,7 +237,7 @@ pub fn unchecked(soft: &mut Soft<'_>, code: &'static str, message: &str) -> Tool
     }
 }
 
-static PASS_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9_-]{1,64}\z").expect("pattern"));
+static PASS_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9_.-]{1,128}\z").expect("pattern"));
 
 pub fn pass_name(name: &str) -> bool {
     PASS_NAME.is_match(name)
@@ -942,3 +1101,127 @@ pub fn tool_calls_delta(item: Dict) -> Value {
 
 /// The frame module's names that the output also uses.
 pub use frame::FUNCTION_CLOSE;
+
+#[cfg(test)]
+mod tests {
+    use super::super::hy4::{ARG_KEY, ARG_KEY_END, ARG_VALUE, ARG_VALUE_END, CALL, CALLS, CALLS_END, CALL_END};
+    use super::*;
+
+    /// The arguments of one strict call `f(id=TEXT)` with these parameters.
+    fn arguments(flavor: Flavor, parameters: &str, text: &str) -> String {
+        let tool = format!(
+            r#"{{"type":"function","function":{{"name":"f","strict":true,"parameters":{parameters}}}}}"#
+        );
+        let request = ToolRequest {
+            tools: vec![pyjson::loads(&tool).expect("a tool")],
+            tool_choice: Value::str("required"),
+            parallel_tool_calls: true,
+            constraint: true,
+        };
+        let call = if flavor == Flavor::Hy4 {
+            format!("{CALLS}{CALL}f{ARG_KEY}id{ARG_KEY_END}{ARG_VALUE}{text}{ARG_VALUE_END}{CALL_END}{CALLS_END}")
+        } else {
+            format!("<tool_call>\n<function=f>\n<parameter=id>\n{text}\n</parameter>\n</function>\n</tool_call>")
+        };
+        let mut out = ToolOutput::new(flavor, request, false, false).expect("an output");
+        out.feed(&call).expect("text");
+        let (message, _, reason) = out.finish("stop").expect("a message");
+        assert_eq!(reason, "tool_calls", "{flavor:?} {parameters}: {:?}", out.invalid);
+        let calls = message.get("tool_calls").and_then(Value::as_list).expect("calls");
+        let arguments = calls[0].get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str);
+        pyjson::dumps(&pyjson::loads(arguments.expect("arguments")).expect("JSON arguments"))
+    }
+
+    const FLAVORS: [Flavor; 3] = [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Hy4];
+
+    /// The call grammar writes these parameters as raw text, so digits stay text.
+    #[test]
+    fn text_parameters_of_a_strict_union_or_wrapper_stay_text() {
+        let defs = r##""$defs":{"Id":{"type":"string","maxLength":4},"Get":{"type":"object","properties":{"id":{"$ref":"#/$defs/Id"}},"required":["id"]}}"##;
+        for parameters in [
+            r##"{"anyOf":[{"$ref":"#/$defs/Get"},{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}],"##,
+            r##"{"oneOf":[{"$ref":"#/$defs/Get"}],"##,
+            r##"{"allOf":[{"$ref":"#/$defs/Get"},{"type":"object","properties":{"n":{"type":"integer"}}}],"##,
+            r##"{"type":"object","properties":{"id":{"allOf":[{"$ref":"#/$defs/Id"}],"description":"d"}},"required":["id"],"##,
+            r##"{"type":"object","properties":{"id":{"oneOf":[{"type":"string","enum":["123"]},{"type":"string","enum":["a"]}]}},"##,
+        ] {
+            for flavor in FLAVORS {
+                assert_eq!(arguments(flavor, &format!("{parameters}{defs}}}"), "123"), r#"{"id": "123"}"#, "{flavor:?} {parameters}");
+            }
+        }
+    }
+
+    #[test]
+    fn false_property_branch_in_strict_root_union_keeps_raw_string() {
+        for parameters in [
+            r#"{"anyOf":[{"type":"object","properties":{"id":{"type":"string"},"other":false},"required":["id"]},
+                {"type":"object","properties":{"other":{"type":"string"},"id":false},"required":["other"]}]}"#,
+            r##"{"$defs":{"Never":false},"anyOf":[
+                {"type":"object","properties":{"id":{"type":"string"},"other":false},"required":["id"]},
+                {"type":"object","properties":{"other":{"type":"string"},"id":{"$ref":"#/$defs/Never"}},"required":["other"]}
+            ]}"##,
+        ] {
+            for flavor in FLAVORS {
+                assert_eq!(arguments(flavor, parameters, "123"), r#"{"id": "123"}"#, "{flavor:?} {parameters}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsatisfiable_combinator_property_branch_keeps_raw_string() {
+        for dead in [
+            r#"{"allOf":[false]}"#,
+            r#"{"allOf":[{"type":"integer"},false]}"#,
+            r#"{"oneOf":[false]}"#,
+            r##"{"anyOf":[false,{"$ref":"#/$defs/Never"}]}"##,
+        ] {
+            let parameters = format!(
+                r##"{{"$defs":{{"Never":false}},"anyOf":[
+                    {{"type":"object","properties":{{"id":{{"type":"string"}},"other":false}},"required":["id"]}},
+                    {{"type":"object","properties":{{"other":{{"type":"string"}},"id":{dead}}},"required":["other"]}}
+                ]}}"##
+            );
+            for flavor in FLAVORS {
+                assert_eq!(arguments(flavor, &parameters, "123"), r#"{"id": "123"}"#, "{flavor:?} {dead}");
+            }
+        }
+    }
+
+    #[test]
+    fn json_parameters_of_a_strict_union_stay_json() {
+        let parameters = r#"{"anyOf":[{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]},
+            {"type":"object","properties":{"id":{"type":"boolean"}},"required":["id"]}]}"#;
+        for flavor in FLAVORS {
+            assert_eq!(arguments(flavor, parameters, "123"), r#"{"id": 123}"#, "{flavor:?}");
+        }
+    }
+
+    /// The grammar writes JSON for a string that can also be null and for a literal with no type.
+    #[test]
+    fn json_strings_of_a_strict_call_lose_their_quotes() {
+        for (schema, text, expected) in [
+            (r#"{"type":["string","null"]}"#, r#""a""#, r#"{"id": "a"}"#),
+            (r#"{"type":["string","null"]}"#, "null", r#"{"id": null}"#),
+            (r#"{"anyOf":[{"type":"string"},{"type":"null"}]}"#, r#""12""#, r#"{"id": "12"}"#),
+            (r#"{"type":["integer","null"]}"#, "null", r#"{"id": null}"#),
+            (r#"{"const":"add"}"#, r#""add""#, r#"{"id": "add"}"#),
+            (r#"{"enum":["add","list"]}"#, r#""list""#, r#"{"id": "list"}"#),
+            (r#"{"type":"string","enum":["1","2"]}"#, "1", r#"{"id": "1"}"#),
+        ] {
+            let parameters = format!(r#"{{"type":"object","properties":{{"id":{schema}}},"required":["id"]}}"#);
+            for flavor in FLAVORS {
+                assert_eq!(arguments(flavor, &parameters, text), expected, "{flavor:?} {schema}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_function_name_has_1_to_128_letters_digits_underscores_periods_or_hyphens() {
+        for name in ["a", "mcp.server-1__read_file", &"a".repeat(128)] {
+            assert!(pass_name(name), "{name}");
+        }
+        for name in ["", "a b", "a/b", "é", "a\n", &"a".repeat(129)] {
+            assert!(!pass_name(name), "{name:?}");
+        }
+    }
+}

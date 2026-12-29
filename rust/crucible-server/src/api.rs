@@ -233,6 +233,8 @@ pub struct ValidateOptions {
     pub allow_numeric_reasoning_effort: bool,
     /// The limit of n on the OpenAI routes. None: the route has one choice.
     pub choices: Option<ChoiceLimit>,
+    /// The most stop sequences of the route.
+    pub max_stop_sequences: usize,
 }
 
 impl ValidateOptions {
@@ -257,6 +259,7 @@ impl ValidateOptions {
             call_form: None,
             allow_numeric_reasoning_effort: false,
             choices: None,
+            max_stop_sequences: crate::stop::MAX_SEQUENCES,
         }
     }
 }

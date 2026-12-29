@@ -43,7 +43,7 @@ pub const CONVERTED: [&str; 7] = anthropic::CONVERTED;
 pub const BLOCKS: [&str; 6] = ["text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"];
 /// BLOCK_LIST: errors never repeat the client's value.
 pub const BLOCK_LIST: &str = "text, image, tool_use, tool_result, thinking, and redacted_thinking";
-pub const MAX_STOP_SEQUENCES: usize = 4;
+pub const MAX_STOP_SEQUENCES: usize = 64;
 
 type R<T> = Result<T, ApiError>;
 
@@ -447,6 +447,9 @@ impl Adapter for Messages {
     fn error_body(&self, error: &ApiError) -> Value {
         error_body(error)
     }
+    fn max_stop_sequences(&self) -> usize {
+        MAX_STOP_SEQUENCES
+    }
     fn stream_error(&self, wire: &mut Wire, error: &ApiError) -> Res<()> {
         stream_error(wire, error)
     }
@@ -608,10 +611,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_sequences_take_at_most_four() {
-        let error = refused(&base(r#", "stop_sequences": ["a", "b", "c", "d", "e"]"#));
-        assert_eq!(error.message, "stop_sequences takes at most four strings.");
-        assert!(chat_body(&base(r#", "stop_sequences": ["a", "b", "c", "d"]"#)).is_ok());
+    fn stop_sequences_take_at_most_64() {
+        let stops = |count: usize| {
+            let list: Vec<String> = (0..count).map(|i| format!("\"s{i}\"")).collect();
+            base(&format!(r#", "stop_sequences": [{}]"#, list.join(",")))
+        };
+        let error = refused(&stops(65));
+        assert_eq!(error.message, "stop_sequences takes at most 64 strings.");
+        assert_eq!(chat_body(&stops(64)).unwrap().get("stop").and_then(Value::as_list).map(<[Value]>::len), Some(64));
     }
 
     #[test]

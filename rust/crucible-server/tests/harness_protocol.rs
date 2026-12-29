@@ -161,7 +161,33 @@ fn developer_instructions_use_the_leading_system_slot() {
     };
     assert_py_eq(&normalize("developer"), &normalize("system"));
     let late = j(&format!(r#"[{user},{{"role":"developer","content":"late"}}]"#));
-    assert!(crucible_server::tool_requests::chat_messages(Some(&late), None, &mut vec![]).is_err());
+    let late = crucible_server::tool_requests::chat_messages(Some(&late), None, &mut vec![]).unwrap();
+    assert_py_eq(&late[1], &j(r#"{"role":"system","content":"late","reasoning_content":""}"#));
+}
+
+#[test]
+fn messages_take_64_stop_sequences_and_chat_takes_4() {
+    let stops = |count: usize| {
+        let mut all: Vec<String> = (1..count).map(|i| format!("stop {i}")).collect();
+        all.push("END".into());
+        Value::List(all.iter().map(Value::str).collect())
+    };
+    let ask = |route: &str, key: &str, count: usize| {
+        let (svc, _) = fixture(completion(), "one END two");
+        let body = crucible_chat::pyjson::dumps(&stops(count));
+        let body = format!(r#"{{"max_tokens":8,"messages":[{{"role":"user","content":"test"}}],"{key}":{body}}}"#);
+        send(&svc, route, &body, None)
+    };
+    let reply = ask("/v1/messages", "stop_sequences", 64);
+    assert_eq!(reply.status, 200, "{}", reply.output);
+    let message = j(&reply.output);
+    assert_eq!(message.get("stop_sequence").and_then(Value::as_str), Some("END"), "{}", reply.output);
+    assert_py_eq(message.get("content").unwrap(), &j(r#"[{"type":"text","text":"one "}]"#));
+    let over = ask("/v1/messages", "stop_sequences", 65);
+    assert_eq!((over.status, over.output.contains("at most 64")), (400, true), "{}", over.output);
+    for (count, status) in [(4, 200), (5, 400)] {
+        assert_eq!(ask("/v1/chat/completions", "stop", count).status, status, "{count}");
+    }
 }
 
 #[test]

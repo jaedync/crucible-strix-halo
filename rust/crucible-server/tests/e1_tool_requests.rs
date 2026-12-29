@@ -312,7 +312,7 @@ fn tools_reject_unknown_choice_or_tool() {
         r#"{"messages": [{"role": "user", "content": "Read a.py"}], "tools": [{"type": "function", "function": {"name": "bad>name"}}]}"#,
         "chat",
         &opts("crucible"),
-        Expect::Err("Function names must use 1 to 64 letters, digits, underscores, or hyphens.", Some("tools"), 400),
+        Expect::Err("Function names must use 1 to 128 letters, digits, underscores, periods, or hyphens.", Some("tools"), 400),
     );
 }
 

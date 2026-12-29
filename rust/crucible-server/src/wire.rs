@@ -177,6 +177,10 @@ pub trait Adapter: Send + Sync {
     fn strict_default(&self, _body: &mut Value, _structured: bool, _call_form: Option<&str>) -> Result<bool, ApiError> {
         Ok(false)
     }
+    /// The most stop sequences that the API takes.
+    fn max_stop_sequences(&self) -> usize {
+        crate::stop::MAX_SEQUENCES
+    }
     /// The adapter's prompt rule (responses_api.prompt_request).
     fn prompt_request(
         &self,
