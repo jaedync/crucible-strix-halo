@@ -46,6 +46,9 @@ impl EffectiveLayout {
     }
 
     fn validate_strict_bounds(&self, label: &str, max_pos: i64) -> Result<(), String> {
+        if self.ctx <= 0 {
+            return Err(format!("{label} requested --ctx {} must be positive", self.ctx));
+        }
         if self.ctx > max_pos {
             return Err(format!("{label} requested --ctx {} exceeds max_position_embeddings {max_pos}", self.ctx));
         }
@@ -308,6 +311,9 @@ fn check_inkling_uma_fit(
     };
     let label = fp.family.display_name();
     let mut eff = EffectiveLayout::from_flags(flags, rec, inject_ctx);
+    if eff.ctx <= 0 {
+        return FitCheck::HardError(format!("{label} requested --ctx {} must be positive", eff.ctx));
+    }
     if eff.ctx > cfg.max_position_embeddings {
         return FitCheck::HardError(format!(
             "{label} requested --ctx {} exceeds model_max_length {}",
@@ -559,6 +565,40 @@ mod tests {
                 .map(String::from);
             let res = prepare_serve_with(&argv, None, &host_128, &Default::default(), &Default::default());
             assert!(res.is_err(), "{tag} invalid config.json must fail closed in zero-config: {res:?}");
+        }
+    }
+
+    #[test]
+    fn r1_l2_zero_or_negative_ctx_rejected_for_inkling2_and_muse_glimmer() {
+        let host_128 = HostMemory {
+            mem_total_kb: Some(128 << 20),
+            mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        for (tag, cfg_json) in [
+            ("inkling2", r#"{"model_type":"inkling2_loop"}"#),
+            ("muse_glimmer", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
+        ] {
+            let dir = TestDir::new(&format!("r1-l2-ctx-{tag}"));
+            dir.write("config.json", cfg_json);
+            dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":10737418240}}"#);
+            for bad_ctx in ["0", "-1"] {
+                let argv = [
+                    "crucible",
+                    "--offline",
+                    "--no-state-dir",
+                    "--no-vision",
+                    "--ctx",
+                    bad_ctx,
+                    dir.0.to_str().unwrap(),
+                ]
+                .map(String::from);
+                let err = prepare_serve_with(&argv, None, &host_128, &Default::default(), &Default::default())
+                    .expect_err(&format!("{tag} --ctx {bad_ctx} must fail closed"));
+                assert!(err.contains("--ctx"), "{tag} --ctx {bad_ctx} err={err}");
+            }
         }
     }
 }

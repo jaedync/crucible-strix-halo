@@ -495,14 +495,53 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
     measure_checkpoint_for_window(checkpoint, window, None, MoeFit::resolve(None, None, false)).0
 }
 
+fn fail_closed_measurement(
+    checkpoint: &Path,
+    compact: bool,
+    window: i64,
+    kv_layout: KvCacheLayout,
+    pending_rows: u64,
+) -> (CheckpointFootprint, SlotStorage, MoePack) {
+    let family = detect_family(checkpoint);
+    let storage = SlotStorage {
+        pending_rows,
+        compact,
+        pool_bf16: false,
+        kv_layout,
+        window,
+        has_mtp: false,
+    };
+    let footprint = CheckpointFootprint {
+        weights_bytes: u64::MAX,
+        ple_bytes: 0,
+        head_screen_bytes: 0,
+        family,
+        inkling2_config: None,
+        muse_glimmer_config: None,
+        glm5next_config: None,
+        deepseekv41_config: None,
+        slot_256k_bytes: FamilyConfigs::default().slot_256k_bytes(family, checkpoint, storage),
+        mtp_window: window,
+    };
+    (footprint, storage, MoePack::default())
+}
+
 pub(super) fn measure_checkpoint_for_window(
     checkpoint: &Path,
     window: i64,
     dtype: Option<&str>,
     moe: MoeFit,
 ) -> (CheckpointFootprint, SlotStorage, MoeFit) {
-    measure_checkpoint_for_run(checkpoint, window, dtype, moe, false, None)
-        .expect("default checkpoint measurement cannot fail")
+    measure_checkpoint_for_run(checkpoint, window, dtype, moe, false, None).unwrap_or_else(|_| {
+        let compact = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
+        let exact = std::env::var("CRUCIBLE_EXACT").ok();
+        let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
+        let kv_layout = KvCacheLayout::resolve(exact.as_deref(), dtype.or(env_kv.as_deref()));
+        let span = std::env::var("CRUCIBLE_SPEC_SPAN").unwrap_or_default();
+        let (fp, storage, pack) =
+            fail_closed_measurement(checkpoint, compact, window, kv_layout, pending_rows(&span));
+        (fp, storage, MoeFit { pack, ..moe })
+    })
 }
 
 pub(super) fn measure_checkpoint_for_run(
@@ -561,7 +600,7 @@ pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: K
     let window = detect_family(checkpoint).caps().default_mtp_window;
     let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None };
     measure_storage(checkpoint, compact, window, modes, kv_layout, 8)
-        .expect("default checkpoint measurement cannot fail")
+        .unwrap_or_else(|_| fail_closed_measurement(checkpoint, compact, window, kv_layout, 8))
         .0
 }
 
@@ -859,7 +898,16 @@ impl WeightScan {
             if k.starts_with("mtp.") {
                 self.has_mtp = true;
             }
-            let Some(name) = v.as_str().filter(|name| is_plain_shard_name(name)) else { continue };
+            let Some(name) = v.as_str() else {
+                return Err(format!(
+                    "model.safetensors.index.json weight_map entry for {k:?} is not a string"
+                ));
+            };
+            if !is_plain_shard_name(name) {
+                return Err(format!(
+                    "model.safetensors.index.json weight_map shard {name:?} for {k:?} is not a plain .safetensors filename"
+                ));
+            }
             if is_deepseekv41 && memory_fit::is_engram_sidecar(name) {
                 if let Some(cfg) = &configs.deepseekv41 {
                     projections = projections.saturating_add(memory_fit::engram_projection_bytes(k, cfg));
@@ -899,10 +947,10 @@ impl WeightScan {
         }
         for (shard, keys) in shards {
             let path = checkpoint.join(shard);
+            self.add_shard(&path, &keys, configs.deepseekv41.as_ref(), window, modes)?;
             if let Some(tower) = &mut self.muse_vision {
                 tower.charge(&path);
             }
-            self.add_shard(&path, &keys, configs.deepseekv41.as_ref(), window, modes)?;
         }
         if self.weights_bytes != 0 {
             self.weights_bytes = self.weights_bytes.saturating_add(projections);
@@ -918,6 +966,23 @@ impl WeightScan {
         window: i64,
         modes: StorageModes<'_>,
     ) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                    return Err(format!(
+                        "indexed shard {} in model.safetensors.index.json is not a regular file",
+                        path.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect indexed shard {} in model.safetensors.index.json: {e}",
+                    path.display()
+                ));
+            }
+        }
         let mut device_bytes = None;
         if let Some(cfg) = deepseekv41 {
             let mtp = window != 0 && cfg.num_nextn_predict_layers > 0;
@@ -2703,27 +2768,182 @@ mod tests {
         fs::write(dir.join("model-00001.safetensors"), vec![0u8; shard_bytes as usize]).unwrap();
         fs::create_dir_all(dir.join("dir.safetensors")).unwrap();
 
-        // 1. "." shard name must not return directory size (4096 B) and bypass metadata.total_size.
+        // 1. "." shard name with metadata.total_size must fail closed rather than skip or stat the directory.
         fs::write(
             dir.join("model.safetensors.index.json"),
             r#"{"metadata":{"total_size":21474836480},"weight_map":{"w":"."}}"#,
         )
         .unwrap();
-        assert_eq!(measure_checkpoint_with(dir, true).weights_bytes, 21_474_836_480);
+        assert!(measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).is_err());
+        assert_eq!(measure_checkpoint_with(dir, true).weights_bytes, u64::MAX);
 
-        // 2. "", "config.json", directory named "dir.safetensors", hidden, and backslash names must be skipped,
-        // falling back to add_folder (only regular .safetensors files).
+        // 2. "", ".", "..", non-.safetensors, directory shard, hidden, and backslash names must all fail closed.
         for bad_shard in ["", ".", "..", "config.json", "dir.safetensors", ".hidden.safetensors", "sub\\\\a.safetensors"] {
             fs::write(
                 dir.join("model.safetensors.index.json"),
                 format!(r#"{{"weight_map":{{"w":"{bad_shard}"}}}}"#),
             )
             .unwrap();
+            assert!(
+                measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).is_err(),
+                "bad shard {bad_shard:?} must fail closed in measure_checkpoint_for_run"
+            );
             assert_eq!(
                 measure_checkpoint_with(dir, true).weights_bytes,
-                shard_bytes,
-                "bad shard {bad_shard:?} must not bypass weight accounting"
+                u64::MAX,
+                "bad shard {bad_shard:?} must fail closed to u64::MAX in measure_checkpoint_with"
             );
+        }
+    }
+
+    #[test]
+    fn r1_h1_weight_map_repros_a_b_c_fail_closed() {
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20),
+            mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        let assert_refused = |dir: &Path, case: &str| {
+            assert!(
+                measure_checkpoint_for_run(dir, 0, None, MoeFit::default(), false, None).is_err(),
+                "{case}: measure_checkpoint_for_run must return Err"
+            );
+            assert_eq!(
+                measure_checkpoint_with(dir, true).weights_bytes,
+                u64::MAX,
+                "{case}: measure_checkpoint_with must fail closed to u64::MAX"
+            );
+            assert_eq!(
+                measure_checkpoint(dir).weights_bytes,
+                u64::MAX,
+                "{case}: measure_checkpoint must fail closed to u64::MAX"
+            );
+            assert_eq!(
+                measure_checkpoint_for_window(dir, 0, None, MoeFit::default()).0.weights_bytes,
+                u64::MAX,
+                "{case}: measure_checkpoint_for_window must fail closed to u64::MAX"
+            );
+            let argv = ["crucible", "--offline", "--no-state-dir", "--no-vision", dir.to_str().unwrap()]
+                .map(String::from);
+            assert!(
+                crate::cli::zero_config::prepare_serve_with(
+                    &argv,
+                    None,
+                    &host,
+                    &Default::default(),
+                    &Default::default(),
+                )
+                .is_err(),
+                "{case}: prepare_serve_with must refuse invalid weight_map"
+            );
+            let text_uma = check_serve_text_uma(&ServeVisionCheck {
+                checkpoint: dir,
+                host: &host,
+                mtp_window: 0,
+                kv_cache_dtype: None,
+                moe_base: MoeFit::default(),
+                ple_host_active: false,
+                static_backend: false,
+                streams: 1,
+                ctx: 4096,
+                short_streams: 0,
+                short_ctx: 0,
+                cache_mib: 0,
+                reserve_override_mib: None,
+                kv_min_segments: 0,
+                expert_stream: None,
+            });
+            assert!(
+                matches!(text_uma, VisionUmaOutcome::Refuse(_)),
+                "{case}: check_serve_text_uma must return Refuse"
+            );
+        };
+
+        // Repro A: non-.safetensors shard (`weights.bin`) with no metadata.total_size must fail closed.
+        let repro_a = TempDir::new("crucible-r1-h1-repro-a");
+        fs::write(repro_a.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(repro_a.0.join("weights.bin"), vec![0u8; 4096]).unwrap();
+        fs::write(
+            repro_a.0.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"weights.bin"}}"#,
+        )
+        .unwrap();
+        assert_refused(&repro_a.0, "Repro A (weights.bin)");
+
+        // Repro B: valid tiny.safetensors paired with leading-dot (.big.safetensors) or non-safetensors (big.bin).
+        let repro_b = TempDir::new("crucible-r1-h1-repro-b");
+        fs::write(repro_b.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(repro_b.0.join("tiny.safetensors"), vec![0u8; 128]).unwrap();
+        fs::write(repro_b.0.join(".big.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(repro_b.0.join("big.bin"), vec![0u8; 4096]).unwrap();
+        for (case, hidden_name) in [
+            ("Repro B (.big.safetensors)", ".big.safetensors"),
+            ("Repro B (big.bin)", "big.bin"),
+        ] {
+            fs::write(
+                repro_b.0.join("model.safetensors.index.json"),
+                format!(
+                    r#"{{"metadata":{{"total_size":85899345920}},"weight_map":{{"a":"tiny.safetensors","b":"{hidden_name}"}}}}"#
+                ),
+            )
+            .unwrap();
+            assert_refused(&repro_b.0, case);
+        }
+
+        // Repro C: valid tiny.safetensors paired with ".", "../x.safetensors", real directory "dir.safetensors",
+        // non-string JSON value, or dangling symlink.
+        let repro_c = TempDir::new("crucible-r1-h1-repro-c");
+        fs::write(repro_c.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(repro_c.0.join("tiny.safetensors"), vec![0u8; 128]).unwrap();
+        fs::create_dir_all(repro_c.0.join("dir.safetensors")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            repro_c.0.join("nonexistent-target.safetensors"),
+            repro_c.0.join("dangling.safetensors"),
+        )
+        .unwrap();
+        let mut cases = vec![
+            ("Repro C (.)", r#"{"weight_map":{"a":"tiny.safetensors","b":"."}}"#),
+            ("Repro C (../x.safetensors)", r#"{"weight_map":{"a":"tiny.safetensors","b":"../x.safetensors"}}"#),
+            ("Repro C (dir.safetensors)", r#"{"weight_map":{"a":"tiny.safetensors","b":"dir.safetensors"}}"#),
+            ("Repro C (non-string value)", r#"{"weight_map":{"a":"tiny.safetensors","b":123}}"#),
+        ];
+        #[cfg(unix)]
+        cases.push((
+            "Repro C (dangling symlink)",
+            r#"{"weight_map":{"a":"tiny.safetensors","b":"dangling.safetensors"}}"#,
+        ));
+        for (case, index_json) in cases {
+            fs::write(repro_c.0.join("model.safetensors.index.json"), index_json).unwrap();
+            assert_refused(&repro_c.0, case);
+        }
+
+        // Valid controls: HF-style symlink to regular file and index-only absent shard must still work.
+        let control = TempDir::new("crucible-r1-h1-control");
+        fs::write(control.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(
+            control.0.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":21474836480},"weight_map":{"a":"absent.safetensors"}}"#,
+        )
+        .unwrap();
+        let (absent_fp, _, _) = measure_checkpoint_for_run(&control.0, 0, None, MoeFit::default(), false, None)
+            .expect("index-only preflight with absent plain shard must still succeed");
+        assert_eq!(absent_fp.weights_bytes, 21_474_836_480);
+
+        #[cfg(unix)]
+        {
+            fs::write(control.0.join("blob.bin"), vec![0u8; 256]).unwrap();
+            std::os::unix::fs::symlink(control.0.join("blob.bin"), control.0.join("linked.safetensors")).unwrap();
+            fs::write(
+                control.0.join("model.safetensors.index.json"),
+                r#"{"weight_map":{"a":"linked.safetensors"}}"#,
+            )
+            .unwrap();
+            let (sym_fp, _, _) = measure_checkpoint_for_run(&control.0, 0, None, MoeFit::default(), false, None)
+                .expect("symlinked plain .safetensors shard pointing to regular file must succeed");
+            assert_eq!(sym_fp.weights_bytes, 256);
         }
     }
 }
