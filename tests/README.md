@@ -18,7 +18,7 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 | `deepseekv41/` | DeepSeek V4.1 CPU, cache policy, and GPU parity tests |
 | `fixtures/` | Shared chat template fixtures |
 | `flashnext/` | Qwen 3.8 Flash Next loop and speculation tests |
-| [`formal/`](formal/README.md) | 13 Quint formal verification suites (including `stage-swap` and `ple-host-uma-ring`), TLC records, and conformance replays |
+| [`formal/`](formal/README.md) | 14 Quint formal verification suites (including `stage-swap`, `ple-host-uma-ring`, and `pro-waves`), TLC records, and conformance replays |
 | `glm5next/` | GLM 5.3 DSA, unified KV, and GPU session tests |
 | `hy4flash/` | Hy4.1-flash schema, weights, CPU oracle, and GPU parity tests |
 | [`inkling2/`](inkling2/README.md) | Inkling-2-Mini synthetic checkpoints, arena plans, prefix cache, and GPU checks |

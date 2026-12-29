@@ -171,7 +171,7 @@ have room for the 4 of the code. Slots with equal rules are interchangeable, so 
 The model leaves out these parts:
 
 - **`WaitForAdmissionSpills` and `ExtendPrompt`.** Unit tests cover them. Qwen4 uses the four-argument call
-  (`qwen4_kv_pool.h:351,521`). The wrapper sets a one-second deadline for the entire wait (`kv_spill_policy.h:186-217`).
+  (`qwen4_kv_pool.h:351,529`). The wrapper sets a one-second deadline for the entire wait (`kv_spill_policy.h:186-217`).
 - **A checkpoint that an open loads from the SSD.** It takes its place in the store with the same function as a saved one.
   `ACheckpointThatComesBackGetsItsPlace` and `LinksFollowTheTreeInEachOrder` cover it.
 - **Checkpoint cost rounding.** Integer comparisons in the model preserve the double-precision ranking within these bounds.

@@ -62,7 +62,7 @@ module httpReplyOwnership {
   def hit(r: int): bool = STRESSED.contains(r) and (sys.calm == 0 or (sys.calm == 1 and q.get(r).jobs.get(0).sent > 0))
   pure def stopJobs(x: Req): Req = { ...x, jobs: CHOICES.mapBy(i => { ...x.jobs.get(i), cancelled: true }) }
 
-  // service.rs:454-469; handler.rs:902-903,948; handler/requests.rs:158-178. 429, or a place and an entry in the list.
+  // service.rs:454-469; handler.rs:902-903,949; handler/requests.rs:158-178. 429, or a place and an entry in the list.
   action admit(r: int, stream: bool, grammar: str, valid: bool): bool = {
     val held = REQS.filter(o => q.get(o).place)
     val x = { ...q.get(r), stream: stream, grammar: grammar, valid: valid }
@@ -86,7 +86,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:287-293,1011; active_requests.rs:49-56. A cancel that came first stops the job here.
+  // handler.rs:287-293,1012; active_requests.rs:49-56. A cancel that came first stops the job here.
   action join(r: int): bool = {
     val x = q.get(r)
     all {
@@ -148,7 +148,7 @@ module httpReplyOwnership {
     all { hit(r), x.pc == "wait", x.jobs.get(0).events == [], become(r, fails(x, "e503")) }
   }
 
-  // handler.rs:204-219,654-666,1026-1174. An error event ends the wait before the client check. noticed: the write or the
+  // handler.rs:204-219,654-666,1027-1175. An error event ends the wait before the client check. noticed: the write or the
   // rate-limited check (handler.rs:630-641) finds that the client left. stop: a stop string ends the reply first (handler.rs:1118-1120).
   action take(r: int, stop: bool, noticed: bool): bool = {
     val x = q.get(r)
@@ -205,7 +205,7 @@ module httpReplyOwnership {
     all { x.pc == "fanin", CHOICES.forall(i => x.threads.get(i) == "over"), become(r, { ...x, pc: "fail" }) }
   }
 
-  // handler.rs:1183,1229; handler/choices.rs:242; handler/requests.rs; active_requests.rs:185-188.
+  // handler.rs:1183,1230; handler/choices.rs:242; handler/requests.rs; active_requests.rs:185-188.
   // The entry and the client permit leave before the end of the reply.
   action settle(r: int): bool = {
     val x = q.get(r)
@@ -216,7 +216,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:1189,1232; response.rs:955-1093,1111-1147; response/choices.rs:53-79. broken: the write fails.
+  // handler.rs:1189,1233; response.rs:955-1093,1112-1148; response/choices.rs:53-79. broken: the write fails.
   // bad: the reply cannot be made (response.rs:960-1006), a 500 after the entry has gone.
   action deliver(r: int, how: str): bool = {
     val x = q.get(r)
@@ -241,7 +241,7 @@ module httpReplyOwnership {
   }
 
   pure val CODES = Map("e400" -> 400, "e429" -> 429, "e499" -> 499, "e500" -> 500, "e503" -> 503)
-  // handler.rs:424-457,823; handler/requests.rs. JSON with a status, or an error in the open stream.
+  // handler.rs:424-457,824; handler/requests.rs. JSON with a status, or an error in the open stream.
   action reply(r: int): bool = {
     val x = q.get(r)
     val started = x.head

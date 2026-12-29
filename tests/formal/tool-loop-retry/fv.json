@@ -231,7 +231,7 @@
     },
     {
       "name": "mutant-late-trigger",
-      "mirrors": "tool_loop.rs:63 requires an extra token",
+      "mirrors": "tool_loop.rs:61 requires an extra token",
       "replace": [
         {
           "from": "s.span + 1 >= SPAN",

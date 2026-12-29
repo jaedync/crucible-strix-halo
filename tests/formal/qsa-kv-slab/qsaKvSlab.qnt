@@ -241,7 +241,7 @@ module qsaKvSlab {
     rows: int,
     ple: int -> int,
     gdn: int -> int,
-    gdnSliValid: bool,  // models side_gdn_sli_ (batch_spec_forward.h:448,465-468)
+    gdnSliValid: bool,  // models side_gdn_sli_ (batch_spec_forward.h:448,463-466)
   }
 
   type State = {
@@ -1331,7 +1331,7 @@ module qsaKvSlab {
             (tokenPos - sl.retCommitted) <= sl.retPending
           { ...s1, wit: noteWit(s1.wit, "foldRefusePle", pleRefused) }
         } else {
-          // F4 (engine.hip:392-404,893-899): before #417 EnsureGdnFp32 looked at an unknown tag only on a BF16 engine.
+          // F4 (engine.hip:392-404,865-871): before #417 EnsureGdnFp32 looked at an unknown tag only on a BF16 engine.
           val unpackRuns =
             if (FIX_GDN_BF16_RESTORE_ORDER) sl.gdnBf16Flag or sl.gdnBf16Unknown
             else sl.gdnBf16Flag or (sl.engineUsesBf16 and sl.gdnBf16Unknown)
@@ -2129,7 +2129,7 @@ module qsaKvSlab {
   }
 
   // 8b. The next maintenance tick, open or grow frees a retired segment that an exception left behind
-  // (qwen4_kv_pool.h:1246-1266,267-272).
+  // (qwen4_kv_pool.h:1246-1266,271-276).
   action finalizeRetiring(injectFreeFail: bool): bool = all {
     canFinalizeRetiring(st),
     st' = finalizeOrFail(st, injectFreeFail),
@@ -2161,7 +2161,7 @@ module qsaKvSlab {
     }
   }
 
-  // 9. EngineReset (F2: engine.hip:605-614, batch_spec_forward.h:444,465-468)
+  // 9. EngineReset (F2: engine.hip:605-614, batch_spec_forward.h:444,463-466)
   action engineReset(slot: int): bool = all {
     ALLOW_ENGINE_RESET,
     st.resetsDone < 1,
@@ -2178,7 +2178,7 @@ module qsaKvSlab {
     }
   }
 
-  // 10. RestorePagedSnapshot (F4: conversation_snapshot.h:406, engine.hip:392-404,878-892,893-899)
+  // 10. RestorePagedSnapshot (F4: conversation_snapshot.h:406, engine.hip:392-404,850-864,865-871)
   action restorePagedSnapshot(slot: int, snapLen: int, snapIsBf16: bool, engineUsesBf16: bool): bool = all {
     ALLOW_PD_RESTORE,
     st.nextReqId < MAX_OPENS,

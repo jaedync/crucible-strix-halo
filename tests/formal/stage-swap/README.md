@@ -61,10 +61,10 @@ TLC stops at the first bad state. A crash at that boundary preserves the visible
 Two pulls can both miss the cache before either takes `.pull.lock` (`hf_hub.rs:1337-1374,1389-1436`).
 The second can therefore start its locked work after the first publishes a ref.
 
-1. **`sync-pending` (fixed in `#606`).** Pre-`#606` code skipped pending ref promotion when a live ref existed. `stage_swap.rs:219-243` and `hf_hub.rs:1345-1361` now resolve pending refs under `.pull.lock` even when a live ref is present.
+1. **`sync-pending` (fixed in `#606`).** Pre-`#606` code skipped pending ref promotion when a live ref existed. `stage_swap.rs:222-248` and `hf_hub.rs:1345-1361` now resolve pending refs under `.pull.lock` even when a live ref is present.
 2. **`sync-fallback` (fixed in `#606`).** Pre-`#606` code moved a live directory to `.old` before renaming the stage when atomic exchange was unavailable. `stage_swap.rs:413-475` now reuses a complete destination directory and syncs its parent when `renameat2(RENAME_EXCHANGE)` is unavailable.
-3. **`sync-promotion` (fixed in `#606`).** Pre-`#606` code promoted a pending file without re-validating its target under the lock. `stage_swap.rs:219-243` now reads and validates the current pending target under `.pull.lock` before promotion and removes only the pending file when invalid.
-4. **`sync-short-copy` (open).** Interrupting a cross-device copy after a nonempty prefix of an Engram shard leaves a nonempty file. `stage_swap.rs:278-284,528-540,625-663` and `hf_hub.rs:599-601` check only that the shard is nonempty during recovery.
+3. **`sync-promotion` (fixed in `#606`).** Pre-`#606` code promoted a pending file without re-validating its target under the lock. `stage_swap.rs:222-248` now reads and validates the current pending target under `.pull.lock` before promotion and removes only the pending file when invalid.
+4. **`sync-short-copy` (open).** Interrupting a cross-device copy after a nonempty prefix of an Engram shard leaves a nonempty file. `stage_swap.rs:278-284,528-540,628-661` and `hf_hub.rs:599-601` check only that the shard is nonempty during recovery.
 5. **`sync-missing-file` (open).** Crashing before linking the last optional file leaves required assets complete without optional metadata such as `tokenizer_config.json` (`hf_hub.rs:711-764,1314-1327`, `stage_swap.rs:528-540`).
 
 **Remaining recovery target.** Check copied shard lengths and optional snapshot files before recovery accepts a staged directory.

@@ -51,7 +51,7 @@ module psiContraction {
   pure def first(ids: Set[int]): int = ids.fold(MAX_SEGMENTS, (a, b) => smaller(a, b))
   pure def update(p: Pool, i: int, v: int): Pool = { ...p, pages: p.pages.replaceAt(i, v) }
 
-  // kv_spill_io.h:49-102,233-283; kv_page_pool_types.h:105-125. -1 is an absent reading.
+  // kv_spill_io.h:49-102,265-311; kv_page_pool_types.h:105-125. -1 is an absent reading.
   // The recovery probe still has high PSI. GPU free counts GTT and VRAM together.
   pure def sample(k: str): Signal = {
     val avail = if (Set("deficit", "recover").contains(k)) 4
@@ -107,7 +107,7 @@ module psiContraction {
   }
 
   // kv_page_pool.h:70-75; kv_page_pool_segments.h:166-181. The device synchronizes and frees first.
-  // kv_segment_controller.h:254-268,544-551; qwen4_kv_pool.h:1246-1266.
+  // kv_segment_controller.h:254-268,547-554; qwen4_kv_pool.h:1246-1266.
   pure def finalize(p: Pool): Pool =
     if (p.pending == "none" or lastPage(p) != FREE) p
     else { ...p, pages: p.pages.slice(0, n(p) - 1), pending: "none", arm: false, idleAge: 0,
@@ -208,7 +208,7 @@ module psiContraction {
         (n(p) > MIN_SEGMENTS and occupied * 2 < n(p) or b.idleAge == 0) }
   }
 
-  // kv_segment_controller.h:124-137,198-228; qwen4_kv_pool.h:165-224,295-404,1224-1266.
+  // kv_segment_controller.h:124-137,198-228; qwen4_kv_pool.h:165-224,300-412,1268-1310.
   // At time zero both controllers have grown to the ceiling and opened three distinct full pages.
   action init = all {
     st' = { pages: [1, 2, 3], leaves: [], pending: "none", arm: false, psiAge: COOLDOWN,
@@ -254,7 +254,7 @@ module psiContraction {
       maintenance(p, settle(p), before(p), "quiet")
     }
   }
-  // host_checkpoint_store.h:118-128; qwen4_kv_pool.h:992-996,1007-1016. The page keeps the ID of the lost checkpoint.
+  // host_checkpoint_store.h:118-128; qwen4_kv_pool.h:992-996,1030-1039. The page keeps the ID of the lost checkpoint.
   action loseCheckpoint(i: int): bool = all {
     Set(COLD, EXPIRED).contains(st.pages.nth(i)),
     st' = update(st, i, if (st.pages.nth(i) == COLD) LOST else LAPSED), since' = since, audit' = OK, event' = ""
@@ -280,7 +280,7 @@ module psiContraction {
       }
     }
   }
-  // kv_pool_release.h:21-37; kv_segment_controller.h:270-303; qwen4_kv_pool.h:793-796,1268-1304.
+  // kv_pool_release.h:21-37; kv_segment_controller.h:270-303; qwen4_kv_pool.h:793-796,1312-1348.
   action release(target: int): bool = {
     val goal = larger(target, MIN_SEGMENTS)
     val b = if (n(st) > goal and canShrink(st)) retire(st, "manual") else st

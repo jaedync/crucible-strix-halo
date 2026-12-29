@@ -13,7 +13,7 @@ module toolLoopRetry {
   }
   var s: State
 
-  // response.rs:250-281,345-355; handler.rs:223-244. No attempt or lease yet.
+  // response.rs:250-281,346-356; handler.rs:223-244. No attempt or lease yet.
   action init = s' = { phase: "new", mode: "", guard: "", retry: false, room: 0,
     slot: 0, closing: false, opens: 0, releases: 0, attempts: 0,
     prefix: 0, dropped: false, status: 0, prior: false, answered: false,
@@ -67,7 +67,7 @@ module toolLoopRetry {
     s' = { ...s, prior: true, answered: true },
   }
 
-  // messages_api.rs:438; response.rs:441-453,569-581; chat/tools/stream.rs:124-141,186-188.
+  // messages_api.rs:438; response.rs:441-453,570-582; chat/tools/stream.rs:124-141,186-188.
   // Include the start of the string argument. Eager deltas advance call_parts at every piece.
   action startCall = all {
     s.phase == "ready",
@@ -75,7 +75,7 @@ module toolLoopRetry {
     s' = { ...s, phase: "argument", exposed: live, answered: s.answered or live },
   }
 
-  // tool_loop.rs:54-67,81-88; response/tool_loop.rs:12-28. The same period, one token short.
+  // tool_loop.rs:52-65,81-88; response/tool_loop.rs:12-28. The same period, one token short.
   action repeatPrefix = all {
     s.phase == "argument", s.room > SPAN,
     s' = { ...s, phase: "near", span: SPAN - 1 },
@@ -90,7 +90,7 @@ module toolLoopRetry {
            first: if (hit) "loop" else "", closing: hit },
   }
 
-  // chat/tools/stream.rs:132-141; response.rs:569-584,905-919; sched/batch/events.rs:560-610,667-676.
+  // chat/tools/stream.rs:132-141; response.rs:569-584,906-920; sched/batch/events.rs:560-610,667-676.
   // The final token and done arrive together. A broken call may stop or run out of room.
   action finish(reason: str): bool = all {
     Set("argument", "near", "passed").contains(s.phase),

@@ -48,7 +48,8 @@ The Docker image sets `CRUCIBLE_CONTAINER_OPEN_BIND=1` so the server can listen 
 
 A published port on all addresses is an open server. Publish the port only to `127.0.0.1`
 (`-p 127.0.0.1:8790:8790`), or use a key. Docker rules can bypass the firewall of the host.
-Without `--api-key-file`, the server keeps the default loopback `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`, and the bind address) even under `CRUCIBLE_CONTAINER_OPEN_BIND=1`.
+Without `--api-key-file`, the server keeps the default loopback `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`, and any non-wildcard bind address, excluding `0.0.0.0` and `::`).
+This allowlist stays active under `CRUCIBLE_CONTAINER_OPEN_BIND=1`.
 To allow another hostname without a key, pass `--allowed-host NAME` or set `-e CRUCIBLE_ALLOWED_HOSTS=...`.
 A key is optional in the container. See [docs/DOCKER.md](docs/DOCKER.md).
 
@@ -61,7 +62,7 @@ This section defines what Crucible defends against and what stays outside its sc
 
 ### In scope (defended by Crucible)
 
-- **Browser DNS rebinding against a local server:** When no API key is configured (including in Docker with `CRUCIBLE_CONTAINER_OPEN_BIND=1`), Crucible validates the `Host` header. It allows only `localhost`, `127.0.0.1`, `[::1]`, and the bind address unless you pass `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS`.
+- **Browser DNS rebinding against a local server:** When no API key is configured (including in Docker with `CRUCIBLE_CONTAINER_OPEN_BIND=1`), Crucible validates the `Host` header. It allows only `localhost`, `127.0.0.1`, `[::1]`, and any non-wildcard bind address (excluding `0.0.0.0` and `::`) unless you set `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS`.
 - **Accidental public exposure and connection floods:** Crucible refuses public or wildcard binds without `--api-key-file` (outside Docker). It enforces constant-time API key digest checks, 10-second header timeouts, a concurrent POST upload byte budget, and per-address unauthenticated slot caps.
 - **Credential leakage in logs and headers:** Crucible hashes the API key at startup and rejects credential header names for `--client-request-id-header`. Telemetry lines (`crucible_turn`, `crucible_prefill`, `crucible_decode`, `crucible_error`) never log prompt or output text.
 - **Malformed or untrusted HTTP, JSON, grammar, and checkpoint inputs:** Crucible rejects any `Transfer-Encoding` header, bare CR, and obs-fold headers. It enforces `--max-body-mib`, `500,000`-node and `48 MiB` JSON caps, and `1 MiB` cumulative grammar spec limits (`MAX_SPEC_BYTES` / `kMaxSpecBytes`). Safetensors limits are `64 MiB` for indexes (`MAX_INDEX_BYTES`) and `100 MiB` for headers (`MAX_SAFETENSORS_HEADER_BYTES`). Pinned downloads and sidecars require matching SHA-256 digests.

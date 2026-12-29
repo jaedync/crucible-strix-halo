@@ -198,7 +198,7 @@ module stageSwap {
   def complete(id: str): bool = id == C1 or (id == C2 and c.dest == VALID)
   // hf_hub.rs:769-819,1344-1357. A live ref takes precedence even if a new pull has staged a ref.
   val selected = if (c.live != NONE) c.live else c.pending
-  // hf_hub.rs:560-604,630-636 and stage_swap.rs:625-663 check that a shard is
+  // hf_hub.rs:560-604,630-636 and stage_swap.rs:628-661 check that a shard is
   // nonempty. The fixed model also requires a length check on a copied shard.
   // hf_hub.rs:711-764 checks required assets, not the entire remote tree.
   pure val INCOMPLETE = Set("short", "missingTail")
@@ -240,7 +240,7 @@ module stageSwap {
           w: if (mutant_publish_ref_before_fsync_swap) "earlyPublish" else "mkdir" } },
   }
 
-  // hf_hub.rs:1270-1333; stage_swap.rs:245-286. One normal link and one
+  // hf_hub.rs:1270-1333; stage_swap.rs:252-286. One normal link and one
   // regular shard, then one trailing tree entry. A crash before the last link can
   // leave a usable inventory without the full tree (hf_hub.rs:969-977,1045,1314).
   action materialize = any {
@@ -309,7 +309,7 @@ module stageSwap {
     c' = { ...c, r: "readOnly" },
   }
 
-  // stage_swap.rs:219-243, hf_hub.rs:1345-1361. Before #606, a live ref stopped recovery.
+  // stage_swap.rs:222-248, hf_hub.rs:1345-1361. Before #606, a live ref stopped recovery.
   // A writable online retry now resolves a pending ref under the pull lock.
   val skipLive = AT_SYNC and c.live != NONE
   val canResolve = not(AT_SYNC) or c.seen != NONE
@@ -326,7 +326,7 @@ module stageSwap {
     val result = if (promote) c.pending else c.live
     c' = { ...c, live: result, pending: NONE, seen: if (AT_SYNC) c.seen else result, r: "settled" },
   }
-  // stage_swap.rs:69-76,219-243. Check the result before another writer can run.
+  // stage_swap.rs:69-76,222-248. Check the result before another writer can run.
   action finishRead = all {
     Set("readOnly", "settled").contains(c.r),
     c' = { ...c, r: "idle", seen: NONE, due: NONE },

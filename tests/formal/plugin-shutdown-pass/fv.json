@@ -418,7 +418,7 @@
       "name": "mutant-library-before-handle",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "rust/crucible-ffi/src/plugin.rs:290-295, 346-357: the library reference goes before the handle is stopped",
+      "mirrors": "rust/crucible-ffi/src/plugin.rs:290-295, 412-431: the library reference goes before the handle is stopped",
       "replace": [
         {
           "from": "    \"handle\",   // capi",
@@ -452,7 +452,7 @@
       "name": "mutant-done-counts-as-join",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:34-37, 487-491: the count goes down at thread_done and not at the join",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:34-37, 512-516: the count goes down at thread_done and not at the join",
       "replace": [
         {
           "from": "host.join implies own.pc == \"ended\"  // link",
@@ -482,7 +482,7 @@
       "name": "mutant-handle-taken-twice",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:513, 498: the second close joins the thread again",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:513, 523: the second close joins the thread again",
       "replace": [
         {
           "from": "  val joined = { ...host, join: false,",

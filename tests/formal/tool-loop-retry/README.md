@@ -14,12 +14,12 @@ The Rust tests replay the traces against the implementation.
 ## Finding: an implicit grammar ended the request
 
 1. The server adds a lazy grammar for a non-strict NemoChonk tool in auto mode.
-   See `structured.rs:1099-1108,1043-1055` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
+   See `structured.rs:1099-1108,1197-1209` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
 2. After `[TOOL_CALLS]read`, only `[ARGS]` can follow. A negative infinity masks that token in the test row.
    The sampler excludes masked logits. Other tokens still have finite logits.
 3. The CPU probe uses the production Tekken loader, XGrammar compiler and `ChooseKeyed`.
    With finite logits it selects token 32. After rollback, the masked row produces `constraint_dead_end`.
-   See `engine/runtime/constraint_xgr.cc:959,1032-1109` and `engine/runtime/constraint.h:491-498,506-544`.
+   See `engine/runtime/constraint_xgr.cc:959,1058-1135` and `engine/runtime/constraint.h:491-498,506-544`.
 4. The NemoChonk backend reports an error for that lease (`engine/ffi/nemochonk_backend.h:1279-1313`).
    The engine removes the lease (`engine/ffi/nemochonk_serve.cc:546-619,674-678`).
    The adapter sends the generation, request ID and recoverable flag (`engine/ffi/plugin_batch_serve.h:323-348`).

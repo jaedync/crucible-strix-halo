@@ -109,7 +109,7 @@
     {
       "name": "sync-short-copy",
       "base": "sync-forward",
-      "why": "stage_swap.rs:278-284,528-540,625-663 and hf_hub.rs:599-601 accept a nonempty prefix of the last shard during recovery.",
+      "why": "stage_swap.rs:278-284,528-540,628-661 and hf_hub.rs:599-601 accept a nonempty prefix of the last shard during recovery.",
       "expect": {
         "violates": "noShortCopyPublished"
       }
@@ -246,7 +246,7 @@
     },
     {
       "name": "mutant-skip-live-ref",
-      "mirrors": "Skip pending ref promotion when a live ref exists instead of running stage_swap.rs:219-243 and hf_hub.rs:1345-1361.",
+      "mirrors": "Skip pending ref promotion when a live ref exists instead of running stage_swap.rs:222-248 and hf_hub.rs:1345-1361.",
       "replace": [
         {
           "from": "val skipLive = AT_SYNC and c.live != NONE",

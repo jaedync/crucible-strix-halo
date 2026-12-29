@@ -98,7 +98,7 @@ On `128 GB` unified memory, the auto-fit ladder tests `8`, `4`, `2`, and `1` str
 When memory is tighter, it steps down to `1 x 128K`, `1 x 64K`, and a fallback of `1 x 32K`.
 Pass `--streams 1 --ctx 1048576` for `1 x 1M` context.
 
-- **Vision:** The server loads `glm5_next_vision` (`image_token_id = 154854`) automatically when the checkpoint has a runnable vision tower and UMA memory allows it, using `PassWait` synchronization around vision encoding. Pass `--vision` to require the vision tower at startup, or pass `--no-vision` to disable image inputs and reclaim RAM.
+- **Vision:** The server loads `glm5_next_vision` (`image_token_id = 154854`) automatically when the checkpoint has a runnable vision tower and UMA memory allows it. Vision encoding uses `PassWait` synchronization. Pass `--vision` to require the vision tower at startup, or pass `--no-vision` to disable image inputs and reclaim RAM.
 - **Speculation and batched KDA:** Pass `--mtp-window 0` to disable MTP speculative decoding at startup, or send `"spec": 0` per request for autoregressive decode. `engine/ffi/glm5next_mtp_state.h` isolates per-slot MTP session state, and `Glm5NextKdaShortConvStepBatchKernel` batches KDA short-convolution steps across active slots.
 - **Reasoning and tools:** `crucible-chat` renders reasoning and `<tool_call>` tags automatically. The server separates thinking content from assistant text even when `enable_thinking` is `false`. See [SERVER.md](SERVER.md) and [THINKING_GUARDS.md](THINKING_GUARDS.md) for request options and thinking budgets.
 

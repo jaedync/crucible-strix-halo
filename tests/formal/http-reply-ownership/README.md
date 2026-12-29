@@ -42,15 +42,15 @@ A request goes through these segments. The names are the values of `pc`.
 
 | Segment | Code (`rust/crucible-server/src`) | What the handler does |
 | --- | --- | --- |
-| `new` | `service.rs:454-469`, `handler.rs:902-903,948` | Takes a place, or gives 429. Puts the request in the list. |
+| `new` | `service.rs:454-469`, `handler.rs:902-903,949` | Takes a place, or gives 429. Puts the request in the list. |
 | `track` | `handler.rs:1000-1011` | Submits the job. A cancel, a full queue or a closed engine refuses it. |
 | `submitted`, `joined` | `handler.rs:1012-1025` | Gives the job to the entry. Sends the 200 of a stream, if the client asked for no grammar. |
-| `wait` | `handler.rs:621-666`, `1026-1174` | Reads events, looks at the client, sends keepalives and tokens. |
+| `wait` | `handler.rs:621-666`, `1027-1175` | Reads events, looks at the client, sends keepalives and tokens. |
 | `relay`, `fanin` | `handler/choices.rs:167-243` | Writes the frames of all choices. After an error, waits for each choice thread. |
-| `concluded` | `handler.rs:1183`, `1229` | Takes the entry out of the list. After this, a cancel gives 404. |
+| `concluded` | `handler.rs:1183`, `1230` | Takes the entry out of the list. After this, a cancel gives 404. |
 | `deliver` | `response.rs:955-1148` | Sends the last bytes. |
-| `fail`, `reply` | `handler.rs:424-457`, `823-843` | Decides the error, then sends JSON or an error event. |
-| `closing`, `untrack`, `last` | `handler.rs:333-379`, `844-852` | Cancels the jobs, gives the place back, handles an unexpected failure (500). |
+| `fail`, `reply` | `handler.rs:424-457`, `824-844` | Decides the error, then sends JSON or an error event. |
+| `closing`, `untrack`, `last` | `handler.rs:333-379`, `845-853` | Cancels the jobs, gives the place back, handles an unexpected failure (500). |
 
 ## Properties
 

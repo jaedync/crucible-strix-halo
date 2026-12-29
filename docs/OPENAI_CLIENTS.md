@@ -183,7 +183,8 @@ Send the full conversation in `input` on every turn.
   A `reasoning` item with non-empty `reasoning_text` directly before `function_call_output` returns HTTP 400 (put reasoning before `function_call`).
   Empty or summary-only reasoning items add no pending text.
 - **`instructions`:** Merges with leading `system` and `developer` messages; consecutive and mid-conversation `system` and `developer` messages stay valid.
-- **Sampling and tools:** Accepts `max_output_tokens`, `temperature`, `top_p`, `tools` (functions, namespaces, and `defer_loading`), `tool_choice` (including `allowed_tools` with mode `auto` or `required`), `parallel_tool_calls`, and extensions `top_k`, `min_p`, `seed`, and penalties.
+- **Sampling and tools:** Accepts `max_output_tokens`, `temperature`, `top_p`, `tools` (functions, namespaces, and `defer_loading`), `tool_choice`, and `parallel_tool_calls`.
+  `tool_choice` supports `allowed_tools` (`auto` or `required`); extensions add `top_k`, `min_p`, `seed`, and penalties.
   Omitted or `null` `strict` normalizes to strict grammar when compatible and falls back to `strict: false` (`rust/crucible-server/src/responses_strict.rs`); compile errors return HTTP 400.
 - **Reasoning and format:** `reasoning.effort` matches Chat levels (`none` turns thinking off); `reasoning.summary` has no effect.
   `text.format` maps to `response_format`; `text.verbosity` accepts `low`, `medium`, and `high`; `include` accepts `reasoning.encrypted_content` only.

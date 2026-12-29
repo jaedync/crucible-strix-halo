@@ -105,7 +105,8 @@ Add the proxy name to the list and restart the server:
 Pass `--allowed-host` more than once for multiple names. A name can include a port (`ai.example.org:8443`).
 Each `setup` run replaces the previous list, so pass every required name each time.
 
-A manual `build/crucible serve` start without an API key enforces the same strict `Host` list (`localhost`, `127.0.0.1`, `[::1]`, and the bind address).
+A manual `build/crucible serve` start without an API key enforces the same strict `Host` list.
+That list allows `localhost`, `127.0.0.1`, `[::1]`, and any non-wildcard bind address (excluding `0.0.0.0` and `::`).
 This list stays active in Docker under `CRUCIBLE_CONTAINER_OPEN_BIND=1` when `--api-key-file` is unset (see [Security](../SECURITY.md)).
 A manual start accepts any `Host` name only when `--api-key-file` is set, until you pass `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS`.
 

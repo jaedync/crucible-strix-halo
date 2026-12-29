@@ -176,7 +176,8 @@ Loopback and private LAN addresses start without a key. Non-loopback private bin
 Public, wildcard (`0.0.0.0`, `::`), mapped IPv6, and reserved addresses require `--api-key-file` (exit 2 without it).
 The Docker image is the one exception (`CRUCIBLE_CONTAINER_OPEN_BIND=1` with a container marker).
 In Docker, `0.0.0.0` and `::` start without a key.
-The default loopback `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`, and the bind address) stays active unless `--api-key-file`, `--allowed-host`, or `CRUCIBLE_ALLOWED_HOSTS` is set (see [Docker](DOCKER.md)).
+The default loopback `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`, and any non-wildcard bind address, excluding `0.0.0.0` and `::`) stays active.
+Set `--api-key-file`, `--allowed-host`, or `CRUCIBLE_ALLOWED_HOSTS` to allow other hostnames (see [Docker](DOCKER.md)).
 Outside Docker, an unkeyed server enforces the same strict `Host` validation.
 See [Security](../SECURITY.md) for the full exposure and threat model.
 

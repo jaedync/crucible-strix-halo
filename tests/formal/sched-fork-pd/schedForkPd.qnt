@@ -966,7 +966,7 @@ module schedForkPd {
   // because the phases between do not read or write its data. This keeps the number of orders small. secondAppend is not
   // exact: it runs only between two steps of serve_held.
   pure def before(x: State, phases: Set[str]): bool = phases.contains(x.pc)
-  // batch_backend.rs:916-939 batch_submit_checked, 920 batch_submit_choices: one queue entry for a group.
+  // batch_backend.rs:916-939 batch_submit_checked, 943 batch_submit_choices: one queue entry for a group.
   // The queue is read by admit, the reservation also by serve_held.
   action submit(j: JobId): bool = all {
     s.before(Set("held", "admit")),
