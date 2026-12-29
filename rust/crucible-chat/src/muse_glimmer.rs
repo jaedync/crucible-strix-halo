@@ -105,8 +105,7 @@ pub const DEFAULT_REASONING_EFFORT: &str = "xhigh";
 pub const START_ASSISTANT: &str = "<|start|>assistant";
 pub const MAX_HEADER_BYTES: usize = 256;
 
-const BETWEEN_PREFIX_TAGS: [&str; 7] =
-    [EOS_TOKEN, EOT_TOKEN, EOM_TOKEN, START_ASSISTANT, " to=", "to=", ATEM_CALLS_OPEN];
+const BETWEEN_OPEN_TAGS: [&str; 3] = [" to=", "to=", ATEM_CALLS_OPEN];
 
 const SEGMENT_CLOSE_TAGS: [&str; 4] = [EOM_TOKEN, EOT_TOKEN, EOS_TOKEN, START_ASSISTANT];
 const SEGMENT_CLOSE_MAX_LEN: usize = START_ASSISTANT.len();
@@ -661,6 +660,7 @@ enum ParserState {
 pub struct MuseGlimmerStreamParser {
     definitions: Option<std::rc::Rc<Definitions>>,
     state: ParserState,
+    ignore_eos: bool,
     eos_seen: bool,
     finish_reason: Option<String>,
     buf: String,
@@ -688,6 +688,7 @@ impl MuseGlimmerStreamParser {
         MuseGlimmerStreamParser {
             definitions: None,
             state: ParserState::Between,
+            ignore_eos: false,
             eos_seen: false,
             finish_reason: None,
             buf: String::new(),
@@ -710,6 +711,12 @@ impl MuseGlimmerStreamParser {
         self
     }
 
+    /// Ignore stop IDs and keep literal stop markers as text. Message framing stays active.
+    pub fn with_ignore_eos(mut self, ignore_eos: bool) -> Self {
+        self.ignore_eos = ignore_eos;
+        self
+    }
+
     pub fn stopped(&self) -> bool {
         self.eos_seen
     }
@@ -726,18 +733,25 @@ impl MuseGlimmerStreamParser {
 
     /// Feed a decoded text piece together with its optional vocabulary token ID.
     ///
-    /// If `token_id` is `<|end_of_text|>` (`200001`) or `<|eot|>` (`200008`) and `text` does not already
-    /// include that stop marker, injects it so callers using `skip_special_tokens=true` still stop cleanly.
+    /// By default, inject missing stop markers for decoders that skip special tokens.
+    /// In ignore mode, remove only the matching suffix so any decoded prefix survives.
     pub fn feed_token(&mut self, token_id: Option<u32>, text: &str) -> MuseGlimmerDelta {
         let mut delta = MuseGlimmerDelta::default();
         if self.state == ParserState::Stopped {
             return delta;
         }
-        self.buf.push_str(text);
-        if token_id == Some(EOT_TOKEN_ID) && !text.contains(EOT_TOKEN) {
-            self.buf.push_str(EOT_TOKEN);
-        } else if token_id == Some(EOS_TOKEN_ID) && !text.contains(EOS_TOKEN) {
-            self.buf.push_str(EOS_TOKEN);
+        let stop = match token_id {
+            Some(EOS_TOKEN_ID) => Some(EOS_TOKEN),
+            Some(EOT_TOKEN_ID) => Some(EOT_TOKEN),
+            _ => None,
+        };
+        match stop {
+            Some(tag) if self.ignore_eos => self.buf.push_str(text.strip_suffix(tag).unwrap_or(text)),
+            Some(tag) if !text.contains(tag) => {
+                self.buf.push_str(text);
+                self.buf.push_str(tag);
+            }
+            _ => self.buf.push_str(text),
         }
         self.pump(&mut delta);
         delta
@@ -873,7 +887,7 @@ impl MuseGlimmerStreamParser {
         if self.buf.is_empty() {
             return false;
         }
-        if self.buf.starts_with(EOS_TOKEN) || self.buf.starts_with(EOT_TOKEN) {
+        if !self.ignore_eos && (self.buf.starts_with(EOS_TOKEN) || self.buf.starts_with(EOT_TOKEN)) {
             self.stop_on_eos();
             return false;
         }
@@ -893,7 +907,8 @@ impl MuseGlimmerStreamParser {
             self.enter_state(ParserState::ToolAtem);
             return true;
         }
-        if BETWEEN_PREFIX_TAGS.iter().any(|tag| tag.starts_with(self.buf.as_str())) {
+        let mut prefixes = self.segment_close_tags().iter().chain(&BETWEEN_OPEN_TAGS);
+        if prefixes.any(|tag| tag.starts_with(self.buf.as_str())) {
             return false;
         }
         // Not a structured framing prefix: enter plain content state so later chunks cannot hijack into a header.
@@ -952,11 +967,20 @@ impl MuseGlimmerStreamParser {
         true
     }
 
+    fn segment_close_tags(&self) -> &'static [&'static str] {
+        if self.ignore_eos {
+            &[EOM_TOKEN, START_ASSISTANT]
+        } else {
+            &SEGMENT_CLOSE_TAGS
+        }
+    }
+
     fn step_body(&mut self, delta: &mut MuseGlimmerDelta, is_reasoning: bool) -> bool {
         if self.buf.is_empty() {
             return false;
         }
-        if let Some((pos, tag)) = find_earliest(&self.buf, &SEGMENT_CLOSE_TAGS) {
+        let tags = self.segment_close_tags();
+        if let Some((pos, tag)) = find_earliest(&self.buf, tags) {
             if pos > 0 {
                 if is_reasoning {
                     self.emit_reasoning(delta, pos);
@@ -972,7 +996,7 @@ impl MuseGlimmerStreamParser {
             self.state = ParserState::Between;
             return true;
         }
-        let hold = held_suffix(&self.buf, &SEGMENT_CLOSE_TAGS);
+        let hold = held_suffix(&self.buf, tags);
         let emit_len = self.buf.len() - hold;
         if emit_len > 0 {
             if is_reasoning {
@@ -986,7 +1010,7 @@ impl MuseGlimmerStreamParser {
 
     fn step_tool_atem(&mut self, delta: &mut MuseGlimmerDelta) -> bool {
         let scan_start = self.tool_scan_from.min(self.buf.len());
-        let Some((rel_pos, tag)) = find_earliest(&self.buf[scan_start..], &SEGMENT_CLOSE_TAGS) else {
+        let Some((rel_pos, tag)) = find_earliest(&self.buf[scan_start..], self.segment_close_tags()) else {
             let mut next = self.buf.len().saturating_sub(SEGMENT_CLOSE_MAX_LEN - 1);
             while next > 0 && !self.buf.is_char_boundary(next) {
                 next -= 1;
@@ -1090,5 +1114,108 @@ fn check_finite_json(value: &Value) -> std::result::Result<(), String> {
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_stops_on_token_ids_and_literal_markers() {
+        for (id, tag) in [(EOS_TOKEN_ID, EOS_TOKEN), (EOT_TOKEN_ID, EOT_TOKEN)] {
+            for (token, text) in [(Some(id), ""), (Some(id), tag), (None, tag)] {
+                for prefix in ["", "before"] {
+                    let mut parser = MuseGlimmerStreamParser::new();
+                    parser.feed(prefix);
+                    parser.feed_token(token, text);
+                    assert!(parser.stopped());
+                    assert!(parser.feed("after").content.is_empty());
+                    let result = parser.finish("length");
+                    assert_eq!(result.content, prefix);
+                    assert_eq!(result.finish_reason, "stop");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ignored_stop_prefixes_stream_as_soon_as_they_are_unambiguous() {
+        for partial in ["<|end", "<|eot"] {
+            let mut parser = MuseGlimmerStreamParser::new().with_ignore_eos(true);
+            assert_eq!(parser.feed(partial).content, partial);
+            assert_eq!(parser.feed(partial).content, partial);
+            assert_eq!(parser.finish("length").content, partial.repeat(2));
+        }
+    }
+
+    fn check_stream(id: Option<u32>, text: &str, kept: &str, width: usize) {
+        let mut parser = MuseGlimmerStreamParser::new().with_ignore_eos(true);
+        let mut stream = MuseGlimmerDelta::default();
+        let mut feed = |token, piece: &str| {
+            let delta = parser.feed_token(token, piece);
+            assert!(!parser.stopped());
+            stream.content.push_str(&delta.content);
+            stream.reasoning_content.push_str(&delta.reasoning_content);
+            stream.tool_calls.extend(delta.tool_calls);
+        };
+        let open = r#"c<|eom|> to=f<|message|><atem:function_calls><atem:invoke name="f"><atem:parameter name="x">X"#;
+        let close = "x</atem:parameter></atem:invoke></atem:function_calls><|start|>assistant to=user<|message|>done";
+        let parts = ["B<|eom|> to=self<|message|>R", "r<|start|>assistant to=user<|message|>C", open, close];
+        // A decoded token is atomic. The literal ASCII stream can split at any byte.
+        let mut feed_part = |piece: &str| {
+            if id.is_some() {
+                feed(id, text);
+            }
+            for chunk in piece.as_bytes().chunks(width) {
+                feed(None, std::str::from_utf8(chunk).unwrap());
+            }
+        };
+        if id.is_some() {
+            parts.into_iter().for_each(feed_part);
+        } else {
+            feed_part(&format!("{text}{}", parts.join(text)));
+        }
+        let result = parser.finish("length");
+        assert!(!parser.stopped());
+        assert_eq!(result.finish_reason, "length");
+        assert!(result.malformed.is_empty(), "{:?}", result.malformed);
+        assert_eq!(result.content, format!("{kept}BC{kept}cdone"));
+        assert_eq!(result.reasoning_content, format!("R{kept}r"));
+        assert_eq!(stream.content, result.content);
+        assert_eq!(stream.reasoning_content, result.reasoning_content);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(stream.tool_calls.len(), 1);
+        let delta = &stream.tool_calls[0].get("tool_calls").unwrap().as_list().unwrap()[0];
+        for call in [&result.tool_calls[0], delta] {
+            let f = call.get("function").unwrap();
+            assert_eq!(f.get("name").unwrap().as_str(), Some("f"));
+            assert_eq!(f.get("arguments").unwrap().as_str().unwrap(), format!(r#"{{"x":"X{kept}x"}}"#));
+        }
+    }
+
+    #[test]
+    fn ignore_eos_preserves_frames_in_every_state() {
+        for width in [1, usize::MAX] {
+            for (id, tag) in [(EOS_TOKEN_ID, EOS_TOKEN), (EOT_TOKEN_ID, EOT_TOKEN)] {
+                check_stream(Some(id), "", "", width);
+                check_stream(Some(id), tag, "", width);
+                check_stream(Some(id), &format!("\u{FFFD}{tag}"), "\u{FFFD}", width);
+                check_stream(None, tag, tag, width);
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn ignore_eos_strips_only_the_matching_suffix(width in 1usize..100, eos in proptest::bool::ANY) {
+            let (id, tag, other) = if eos {
+                (EOS_TOKEN_ID, EOS_TOKEN, EOT_TOKEN)
+            } else {
+                (EOT_TOKEN_ID, EOT_TOKEN, EOS_TOKEN)
+            };
+            check_stream(Some(id), other, other, width);
+            check_stream(Some(id), &format!("{tag}{tag}"), tag, width);
+        }
     }
 }
