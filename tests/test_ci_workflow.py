@@ -36,14 +36,64 @@ class CiWorkflowTests(unittest.TestCase):
         # Gate must require all split Rust jobs, C++ shards, pytest shards, and misc.
         for req in ("CPP_CONSTRAINT", "CPP", "RUST_BUILD", "RUST_CLIPPY", "RUST_TEST", "RUST_ASAN", "TESTS", "MISC"):
             self.assertIn(f'test "${req}" = success', text, f"tests-ok missing required check {req}")
-        # Cargo caches must include github.sha (no immutable Cargo.lock-only key) and save only on main.
-        cargo_keys = re.findall(r"key:\s+(cargo-[^\n]+)", text)
-        self.assertGreaterEqual(len(cargo_keys), 8)
-        for key in cargo_keys:
-            self.assertIn("${{ github.sha }}", key, f"immutable Cargo cache key: {key}")
-        # Every cache/save step must be gated to main (never pollute cache quota from PRs).
         import yaml
         doc = yaml.safe_load(text)
+        jobs = doc["jobs"]
+        main = "github.ref == 'refs/heads/main'"
+        platform = "${{ runner.os }}-${{ runner.arch }}-"
+        registry = "cargo-registry-v1-" + platform + "${{ hashFiles('rust/Cargo.lock') }}"
+        registry_paths = ["~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db"]
+        for key in re.findall(r"key:\s+(cargo-[^\n]+)", text):
+            self.assertNotIn("${{ github.sha }}", key)
+        for kind in ("build", "clippy", "test", "asan"):
+            steps = jobs[f"rust-{kind}"]["steps"]
+            by_id = {s["id"]: s for s in steps if "id" in s}
+            install = next(s for s in steps if "bash .ci/apt_install.sh" in s.get("run", ""))
+            self.assertIn("lld", install["run"].split())
+            probe = by_id["rustc"]
+            self.assertLess(steps.index(install), steps.index(probe))
+            for part in ("rustc -vV", "ld.lld", "sha256sum", "hash=", "GITHUB_OUTPUT"):
+                self.assertIn(part, probe["run"])
+            run = next(s["run"] for s in steps if "cargo fetch" in s.get("run", ""))
+            self.assertRegex(run, r"if command -v ld\.lld[^\n]*; then\s+export RUSTFLAGS=.*-C link-arg=-fuse-ld=lld")
+            self.assertLess(run.index("-fuse-ld=lld"), run.index("cargo fetch"))
+
+            target = "rust/target-asan" if kind == "asan" else "rust/target"
+            prefix = f"cargo-target-{kind}-v4-" + platform + "${{ steps.rustc.outputs.hash }}-"
+            key = prefix + "${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}"
+            caches = (("cargo-registry", registry, registry_paths), ("cargo-cache", key, [target]))
+            for cache_id, cache_key, paths in caches:
+                restore = by_id[cache_id]
+                self.assertTrue(restore["uses"].startswith("actions/cache/restore@"))
+                self.assertEqual(restore["with"]["key"], cache_key)
+                self.assertEqual(restore["with"]["path"].splitlines(), paths)
+                saves = [s for s in steps if s.get("uses", "").startswith("actions/cache/save@")
+                         and s["with"]["path"].splitlines() == paths]
+                if cache_id == "cargo-registry" and kind != "build":
+                    self.assertEqual(saves, [])
+                    continue
+                self.assertEqual(len(saves), 1)
+                self.assertEqual(saves[0]["with"]["key"], cache_key)
+                guard = f"{main} && steps.{cache_id}.outputs.cache-hit != 'true'"
+                self.assertEqual(saves[0]["if"], guard)
+                if cache_id == "cargo-cache":
+                    self.assertEqual(restore["with"]["restore-keys"].strip(), prefix)
+                    prune = next(s for s in steps if "cargo clean" in s.get("run", ""))
+                    self.assertLess(steps.index(prune), steps.index(saves[0]))
+                    self.assertEqual(prune["if"], guard)
+                    self.assertIn("-p crucible-ffi -p crucible-chat -p crucible-server", prune["run"])
+                    if kind == "asan":
+                        self.assertIn('CARGO_TARGET_DIR="$PWD/rust/target-asan"', prune["run"])
+
+        for name in ("cpp-constraint", "cpp", "rust-test", "rust-asan"):
+            steps = jobs[name]["steps"]
+            build = next(s for s in steps if s.get("id") == "build")
+            self.assertIn("ccache --print-stats", build["run"])
+            self.assertIn('[ -n "${GITHUB_OUTPUT:-}" ]', build["run"])
+            save = next(s for s in steps if s.get("name") == "Save ccache")
+            self.assertEqual(save["if"], f"{main} && steps.ccache.outputs.cache-hit != 'true' && "
+                                         "steps.build.outputs.ccache_has_misses == 'true'")
+        # Every cache/save step must be gated to main (never pollute cache quota from PRs).
         save_steps = [
             step
             for job in doc["jobs"].values()
@@ -55,6 +105,30 @@ class CiWorkflowTests(unittest.TestCase):
             cond = str(step.get("if", ""))
             self.assertTrue(cond, f"actions/cache/save step missing if: guard: {step}")
             self.assertIn("refs/heads/main", cond, f"cache/save not restricted to main: {cond}")
+
+    def test_ccache_save_gating_emits_misses_flag(self):
+        import yaml
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["cpp"]["steps"]
+        run = next(s["run"] for s in steps if "Build and run C++ shard" in s.get("name", ""))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "make").write_text("#!/bin/sh\necho build/tests/other_test\n")
+            (root / "ccache").write_text(
+                '#!/bin/sh\nif [ "$1" = --print-stats ]; then printf "cache_miss\\t%s\\n" "$MISSES"; fi\n'
+            )
+            for tool in ("ccache", "make"):
+                (root / tool).chmod(0o755)
+            for misses, flag in (("0", "false"), ("3", "true")):
+                with self.subTest(misses=misses):
+                    output = root / f"outputs-{misses}"
+                    output.touch()
+                    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", CCACHE_DIR=str(root / "cache"),
+                               SANITIZERS="", SHARD_FILES='["build/tests/build_only"]', MISSES=misses,
+                               GITHUB_OUTPUT=str(output))
+                    subprocess.run(["bash", "-euo", "pipefail", "-c", run], cwd=ROOT, env=env,
+                                   capture_output=True, text=True, check=True)
+                    self.assertEqual(output.read_text().splitlines(),
+                                     [f"ccache_misses={misses}", f"ccache_has_misses={flag}"])
 
     def test_workflow_shell_scripts_parse_cleanly(self):
         text = WORKFLOW.read_text()
