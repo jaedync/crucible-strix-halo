@@ -31,6 +31,12 @@ pub fn schema_type(
     root: Option<&Value>,
     budget: Option<&mut WorkBudget>,
 ) -> ToolResult<Option<String>> {
+    let Some(schema) = schema.filter(|s| matches!(s, Value::Dict(_))) else { return Ok(None) };
+    let d = schema.as_dict().expect("a dict");
+    // Simple non-recursive leaves need no memo table or extra budget steps, preserving per-reply stream budgets.
+    if !d.contains_key("$ref") && !d.contains_key("anyOf") && !d.contains_key("oneOf") {
+        return schema_type_body(d, |_| Ok(None));
+    }
     let b = match budget {
         Some(b) => b,
         None => &mut WorkBudget::new(),
@@ -38,7 +44,7 @@ pub fn schema_type(
     let mut memo = HashMap::new();
     let mut active = HashSet::new();
     let mut max_depth = 0;
-    schema_type_in(schema, root, b, 0, &mut memo, &mut active, &mut max_depth)
+    schema_type_in(Some(schema), root, b, 0, &mut memo, &mut active, &mut max_depth)
 }
 
 fn schema_type_in(
@@ -993,6 +999,13 @@ mod tests {
         let value = qwen4_argument_value("7", &root, &root, &mut actual, None, false).unwrap();
         assert!(matches!(value, Value::Int(7)));
         assert_eq!(actual.counters(), expected.counters());
+
+        // Plain leaf schemas without $ref/anyOf/oneOf charge zero extra work steps.
+        let leaf = pyjson::loads(r#"{"type":"string"}"#).unwrap();
+        let mut leaf_budget = WorkBudget::new();
+        let before = leaf_budget.counters();
+        assert_eq!(schema_type(Some(&leaf), Some(&leaf), Some(&mut leaf_budget)).unwrap().as_deref(), Some("string"));
+        assert_eq!(leaf_budget.counters(), before);
     }
 
     #[test]
