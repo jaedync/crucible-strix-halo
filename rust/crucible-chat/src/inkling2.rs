@@ -117,6 +117,21 @@ const BETWEEN_TAGS: [&str; 8] = [
 const BODY_CLOSE_TAGS: [&str; 2] = [END_MESSAGE, EOS_TOKEN];
 const BODY_CLOSE_MAX_LEN: usize = if END_MESSAGE.len() > EOS_TOKEN.len() { END_MESSAGE.len() } else { EOS_TOKEN.len() };
 
+/// Start of a trailing incomplete special tag in truncated header prose, if one is at the end.
+fn partial_special_tag_start(text: &str) -> Option<usize> {
+    text.match_indices('<').find_map(|(index, _)| {
+        let suffix = &text[index..];
+        BETWEEN_TAGS.iter().any(|tag| tag.starts_with(suffix)).then_some(index)
+    })
+}
+
+/// Whether `text` could be a partial tool header name (`[A-Za-z0-9_.-]+`, up to `MAX_HEADER_NAME_BYTES`).
+fn is_plausible_header_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_HEADER_NAME_BYTES
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// Look up an Inkling 2 special token's vocabulary ID.
 pub fn special_token_id(token: &str) -> Option<u32> {
     SPECIAL_IDS.iter().find_map(|&(name, id)| (name == token).then_some(id))
@@ -390,8 +405,19 @@ impl Inkling2StreamParser {
                         self.reasoning_content.push_str(&remaining);
                         tail_reasoning.push_str(&remaining);
                     }
-                    // Between messages, pump retains only a possible header, never ordinary body text.
-                    ParserState::Between if truncated => {}
+                    // Between messages, pump retains a possible header or partial tag. On length truncation,
+                    // flush non-tag prose after a complete <|message_model|> header, hold plausible tool header
+                    // names, and never leak a partial tag.
+                    ParserState::Between if truncated => {
+                        if let Some(rest) = remaining.strip_prefix(MESSAGE_MODEL) {
+                            let end = partial_special_tag_start(rest).unwrap_or(rest.len());
+                            let prose = &rest[..end];
+                            if !prose.is_empty() && !is_plausible_header_name(prose) {
+                                self.keep_content(prose);
+                                tail_content.push_str(prose);
+                            }
+                        }
+                    }
                     ParserState::Between | ParserState::Content => {
                         self.keep_content(&remaining);
                         tail_content.push_str(&remaining);
@@ -540,13 +566,21 @@ impl Inkling2StreamParser {
             self.stop_on_eos();
             return false;
         }
-        let partial_open =
-            CONTENT_OPEN_TAGS.iter().any(|tag| tag.starts_with(after)) || (may_end && EOS_TOKEN.starts_with(after));
+        let partial_open = CONTENT_OPEN_TAGS.iter().any(|tag| tag.starts_with(after))
+            || (may_end && EOS_TOKEN.starts_with(after))
+            || BETWEEN_TAGS.iter().any(|tag| tag.len() > after.len() && tag.starts_with(after));
         if partial_open {
             return false;
         }
-        // Not a valid content tag after `<|message_model|><name>`: emit header+name as plain content and rescan at `<`.
-        self.emit_content(delta, header_len + lt_idx);
+        // Not a valid content tag after `<|message_model|><name>`: strip `<|message_model|>` when the prefix
+        // is ordinary prose (non-empty and not a plausible tool header name), otherwise keep raw fallback.
+        let prefix = &rest[..lt_idx];
+        if !prefix.is_empty() && !is_plausible_header_name(prefix) {
+            self.buf.drain(..header_len);
+            self.emit_content(delta, lt_idx);
+        } else {
+            self.emit_content(delta, header_len + lt_idx);
+        }
         true
     }
 
