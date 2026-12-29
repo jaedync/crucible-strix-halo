@@ -69,6 +69,20 @@ def block_loss(model, example, anchors, valid):
     return ce + 0.1 * F.binary_cross_entropy_with_logits(confidence, correct)
 
 
+@torch.no_grad()
+def acceptance(model, example, seed):
+    total = count = 0
+    for anchors, valid in blocks(example, model, seed, 0):
+        pre, norm = example.project(model, anchors)
+        pred, _ = model.walk(pre, norm, example.ids[anchors])
+        target = torch.zeros_like(pred)
+        row, slot = torch.where(valid)
+        target[row, slot] = example.ids[anchors[row] + slot + 1]
+        total += int((valid & (pred == target)).cumprod(1).sum()) + len(anchors)
+        count += len(anchors)
+    return total, count
+
+
 def _offsets(store, order):
     # Valid row count is independent of epoch sampling. Persist a single
     # global update number, including interruptions inside a long record.
@@ -199,14 +213,9 @@ class Trainer(train.Trainer):
         with closing(replay.examples(self.store, indices, self.model)) as stream:
             for example in stream:
                 self._verify(example)
-                for anchors, valid in blocks(example, self.model, self.schedule.seed, 0):
-                    pre, norm = example.project(self.model, anchors)
-                    pred, _ = self.model.walk(pre, norm, example.ids[anchors])
-                    target = torch.zeros_like(pred)
-                    row, slot = torch.where(valid)
-                    target[row, slot] = example.ids[anchors[row] + slot + 1]
-                    total += int((valid & (pred == target)).cumprod(1).sum()) + len(anchors)
-                    count += len(anchors)
+                tokens, anchors = acceptance(self.model, example, self.schedule.seed)
+                total += tokens
+                count += anchors
         if not count:
             raise ValueError('Empty evaluation partition')
         return total / count

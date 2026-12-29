@@ -71,7 +71,30 @@ def test_cli_export_and_loader_contract(tmp_path, source, monkeypatch):
     original = safe.load_file(draft)[prefix + 'weight'].float().T
     assert (dense(packed, device='cpu') - original).norm() < original.norm() * 0.5
     assert not taint.safetensors_tainted(path)
+    verify_screen(out, g, target, store, packed, prefix)
     corrupt(out, g, weights, prefix)
+
+
+def verify_screen(out, g, target, store, packed, prefix):
+    from tools.spec_train import drafts, offline, serving
+    from tools.spec_train.train import partitions
+    from training.mtp_tune.exl3_torch import dense
+
+    draft = offline.inspect(out, g)
+    model = offline.load(draft, target, 'cpu')
+    x = torch.randn(3, g.hidden)
+    projected = model.get_submodule(prefix[:-1])(x)
+    expected = x @ dense(packed, device='cpu')
+    torch.testing.assert_close(projected, expected.bfloat16().float(), rtol=0.01, atol=0.001)
+    assert 1 <= offline.score(draft, target, store, partitions(store)[1], 'cpu') <= g.block + 1
+    versions = drafts.Drafts('demo', out.parent / 'versions')
+    versions.initialize(draft)
+    pointer = versions.pointer()
+    assert pointer['family'] == 'dspark'
+    path = versions.root / pointer['path']
+    assert offline.inspect(path.parent, g).sha256 == draft.sha256
+    assert serving.draft_args(draft) == ['--draft-overlay', str(out / 'overlay.safetensors'),
+                                         '--draft-overlay-sha256', draft.sha256]
 
 
 def corrupt(out, g, weights, prefix):

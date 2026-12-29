@@ -214,6 +214,10 @@ def _validate_manifest(info, geometry, sha, count):
 
 
 def verify_overlay(directory, geometry):
+    return open_overlay(directory, geometry).sha256
+
+
+def open_overlay(directory, geometry):
     directory = Path(directory)
     with regular(directory / 'manifest.json') as stream:
         doc = stream.read(65537)
@@ -231,4 +235,4 @@ def verify_overlay(directory, geometry):
         tensor = source.tensor(name)
         if name.endswith('.mul1') and tensor.item() != MARKER:
             raise ValueError('Invalid EXL3 mul1 marker')
-    return source.sha256
+    return source
