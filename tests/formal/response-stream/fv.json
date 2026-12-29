@@ -1,0 +1,497 @@
+{
+  "spec": "responseStream.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "986eb9d1169e7678dc3c3526ae8622f01deb7b13",
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/response.rs",
+      "what": "205-230,251-359,448-556,587-666,784-804,877-974,1045-1147: split, filter, emit, conclude and deliver"
+    },
+    {
+      "path": "rust/crucible-server/src/response/choices.rs",
+      "what": "12-19,25-116: join, take_end, finish_choices and merged_usage"
+    },
+    {
+      "path": "rust/crucible-server/src/stop.rs",
+      "what": "43-148: prefix_table, advance, feed_owned, feed, flush and matched"
+    },
+    {
+      "path": "rust/crucible-chat/src/thinking.rs",
+      "what": "22-122,135-174,185-201: ID and text boundaries, holdback, flush, ThinkCap and close_ids"
+    },
+    {
+      "path": "rust/crucible-server/src/thinking_loop.rs",
+      "what": "30-49,83-107,121-211: exact and narrow cycles, sustained duplicates, single fire and disable"
+    },
+    {
+      "path": "rust/crucible-server/src/handler.rs",
+      "what": "137-150,946-964,1000-1189,1228-1234,1248-1269,1381-1462: choice entry, reads, EOS, loop, cap and continuation"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/choices.rs",
+      "what": "16-22,54-62,106-149,153-244: frame channel, threads, ChoiceEnd and indexed relay"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/pro.rs",
+      "what": "303-306: guard_active on ordinary requests"
+    },
+    {
+      "path": "rust/crucible-server/src/service.rs",
+      "what": "265-293,666-708,753-764: validation, guard activation and effective cap"
+    },
+    {
+      "path": "rust/crucible-server/src/api/validate.rs",
+      "what": "33-79,229-244,279-290: stream, usage, thinking, choices, seeds and ignore_eos"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend/submit.rs",
+      "what": "646-675,715-734: job payload, stop IDs and limit"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/job.rs",
+      "what": "266-272,360-363,427-454: limit, stop membership and clearing the cap"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/events.rs",
+      "what": "149-175,490-508: permitted token and done events"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/output.rs",
+      "what": "806-845: valid calls, message and tool_calls reason"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/lenient.rs",
+      "what": "261-263,854-869: unconstrained valid tool completion"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch_backend.rs",
+      "what": "616-632: batch job limits, independent of the optional think cap"
+    },
+    {
+      "path": "rust/crucible-server/src/cli/native_tokenizer.rs",
+      "what": "1243-1260: Qwen4 budget text and closing ID"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/requests.rs",
+      "what": "74-84,114-120,144-166: live per-choice counts and shared registration"
+    },
+    {
+      "path": "rust/crucible-server/src/active_requests.rs",
+      "what": "66-103,151-156: count updates and list snapshots"
+    }
+  ],
+  "invariants": [
+    "noStopSequenceLeak",
+    "stopBufferLosslessOnEof",
+    "stopMatchExact",
+    "stoppedChoiceSilent",
+    "splitterLossless",
+    "thinkingClosesAtMostOnce",
+    "loopGuardThinkingOnly",
+    "maxTokensExactBound",
+    "ignoreEosRespected",
+    "multiChoiceIsolated",
+    "finishReasonConsistent",
+    "allChoicesBeforeDone",
+    "tokenAccounting",
+    "closeDetailsExact"
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "One or two successful chat choices at 986eb9d.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-leak-stop",
+      "mirrors": "stop.rs:131 includes the complete match",
+      "replace": [
+        {
+          "from": "f.shown.concat(buf.slice(0, cut))",
+          "to": "f.shown.concat(if (hit == \"\") buf.slice(0, cut) else buf)"
+        }
+      ],
+      "expect": {
+        "violates": "noStopSequenceLeak"
+      }
+    },
+    {
+      "name": "mutant-drop-tail",
+      "mirrors": "stop.rs:147 drops the held prefix",
+      "replace": [
+        {
+          "from": "f.shown.concat(f.held)",
+          "to": "f.shown"
+        }
+      ],
+      "expect": {
+        "violates": "stopBufferLosslessOnEof"
+      }
+    },
+    {
+      "name": "mutant-short-tie",
+      "mirrors": "stop.rs:122 selects the latest simultaneous start",
+      "replace": [
+        {
+          "from": "if (aab == 3) \"AAB\"",
+          "to": "if (aab == 3) \"AB\""
+        }
+      ],
+      "expect": {
+        "violates": "stopMatchExact"
+      }
+    },
+    {
+      "name": "mutant-forget-border",
+      "mirrors": "stop.rs:60 resets the fallback count",
+      "replace": [
+        {
+          "from": "if (f.aab == 2) 2",
+          "to": "if (f.aab == 2) 1"
+        }
+      ],
+      "expect": {
+        "violates": "stopMatchExact"
+      }
+    },
+    {
+      "name": "mutant-late-feed",
+      "mirrors": "stop.rs:98-100 emits data after a stop",
+      "replace": [
+        {
+          "from": "text.foldl(f, (a, c) => advance(a, c))",
+          "to": "if (f.matched != \"\") { ...f, shown: f.shown.concat(text) } else text.foldl(f, (a, c) => advance(a, c))"
+        }
+      ],
+      "expect": {
+        "violates": "stoppedChoiceSilent"
+      }
+    },
+    {
+      "name": "mutant-release-tag",
+      "mirrors": "thinking.rs:70 skips the prefix hold",
+      "replace": [
+        {
+          "from": "val keep = c == \"pre\"",
+          "to": "val keep = false"
+        }
+      ],
+      "expect": {
+        "violates": "splitterLossless"
+      }
+    },
+    {
+      "name": "mutant-lose-tag",
+      "mirrors": "thinking.rs:85-86 discards the unmatched prefix",
+      "replace": [
+        {
+          "from": "t.reasoning.concat(t.pending), pending: []",
+          "to": "t.reasoning, pending: []"
+        }
+      ],
+      "expect": {
+        "violates": "splitterLossless"
+      }
+    },
+    {
+      "name": "mutant-overwrite-close",
+      "mirrors": "response.rs:612 advances the reported close position on later IDs",
+      "replace": [
+        {
+          "from": "at: if (closed) n else q.at",
+          "to": "at: if (closed) n else if (q.by != \"\" and q.by != \"natural\") q.at + weight(k) else q.at"
+        }
+      ],
+      "expect": {
+        "violates": "thinkingClosesAtMostOnce"
+      }
+    },
+    {
+      "name": "mutant-budget-late",
+      "mirrors": "handler.rs:1126 closes one ID too late",
+      "replace": [
+        {
+          "from": "q.tokens >= cap(p)",
+          "to": "q.tokens > cap(p)"
+        }
+      ],
+      "expect": {
+        "violates": "thinkingClosesAtMostOnce"
+      }
+    },
+    {
+      "name": "mutant-loop-early",
+      "mirrors": "thinking_loop.rs:169,174 lowers the ordinary exact span by one",
+      "replace": [
+        {
+          "from": "watch and count >= threshold(p)",
+          "to": "watch and count >= threshold(p) - (if (p == \"drift\" or p == \"narrow\") 0 else 1)"
+        }
+      ],
+      "expect": {
+        "violates": "loopGuardThinkingOnly"
+      }
+    },
+    {
+      "name": "mutant-watch-answer",
+      "mirrors": "handler.rs:1140 observes answer tokens after a natural close",
+      "replace": [
+        {
+          "from": "val watch = q.guard and q.split.inside",
+          "to": "val watch = q.guard or (armed(p) and q.by == \"natural\" and q.tokens > q.at)"
+        }
+      ],
+      "expect": {
+        "violates": "loopGuardThinkingOnly"
+      }
+    },
+    {
+      "name": "mutant-force-overrun",
+      "mirrors": "handler.rs:1402 includes an extra position at the limit",
+      "replace": [
+        {
+          "from": "val room = q.tokens < max",
+          "to": "val room = q.tokens <= max"
+        }
+      ],
+      "expect": {
+        "violates": "maxTokensExactBound"
+      }
+    },
+    {
+      "name": "mutant-use-eos",
+      "mirrors": "sched/backend/submit.rs:665 always sends the EOS stop ID",
+      "replace": [
+        {
+          "from": "k == \"eos\" and p != \"ignore\"",
+          "to": "k == \"eos\""
+        }
+      ],
+      "expect": {
+        "violates": "ignoreEosRespected"
+      }
+    },
+    {
+      "name": "mutant-wrong-index",
+      "mirrors": "response/choices.rs:29 labels both choices zero",
+      "replace": [
+        {
+          "from": "index: i, input: []",
+          "to": "index: 0, input: []"
+        }
+      ],
+      "expect": {
+        "violates": "multiChoiceIsolated"
+      }
+    },
+    {
+      "name": "mutant-stop-is-length",
+      "mirrors": "response.rs:908 reports a matched stop as truncation",
+      "replace": [
+        {
+          "from": "q.stop.matched != \"\" or q.cause == \"eos\"",
+          "to": "q.cause == \"eos\""
+        }
+      ],
+      "expect": {
+        "violates": "finishReasonConsistent"
+      }
+    },
+    {
+      "name": "mutant-lose-call",
+      "mirrors": "tools/lenient.rs:868 keeps the upstream reason for valid calls",
+      "replace": [
+        {
+          "from": "if (t.answer == [\"call\"]) \"tool_calls\"",
+          "to": "if (false) \"tool_calls\""
+        }
+      ],
+      "expect": {
+        "violates": "finishReasonConsistent"
+      }
+    },
+    {
+      "name": "mutant-early-end",
+      "mirrors": "handler/choices.rs:227 exits after the first ChoiceEnd",
+      "replace": [
+        {
+          "from": "s.pc == \"live\", active == Set()",
+          "to": "s.pc == \"live\", active.size() < s.rows.length()"
+        }
+      ],
+      "expect": {
+        "violates": "allChoicesBeforeDone"
+      }
+    },
+    {
+      "name": "mutant-drop-end",
+      "mirrors": "response/choices.rs:76 omits the shared end",
+      "replace": [
+        {
+          "from": "ends: s.ends + 1",
+          "to": "ends: if (PAIRS.contains(s.profile)) s.ends else s.ends + 1"
+        }
+      ],
+      "expect": {
+        "violates": "allChoicesBeforeDone"
+      }
+    },
+    {
+      "name": "mutant-omit-usage",
+      "mirrors": "response/choices.rs:88 skips one completion count",
+      "replace": [
+        {
+          "from": "billed: u.billed + r.tokens",
+          "to": "billed: u.billed + (if (r.index == 1) 0 else r.tokens)"
+        }
+      ],
+      "expect": {
+        "violates": "tokenAccounting"
+      }
+    },
+    {
+      "name": "mutant-double-prompt",
+      "mirrors": "response/choices.rs:90 counts a prompt for each choice",
+      "replace": [
+        {
+          "from": "total: PROMPT }, (u",
+          "to": "total: PROMPT * s.rows.length() }, (u"
+        }
+      ],
+      "expect": {
+        "violates": "tokenAccounting"
+      }
+    },
+    {
+      "name": "mutant-miss-reasoning",
+      "mirrors": "response.rs:648 omits the closing token",
+      "replace": [
+        {
+          "from": "if (q.split.inside) weight(k) else 0",
+          "to": "if (t.inside) weight(k) else 0"
+        }
+      ],
+      "expect": {
+        "violates": "tokenAccounting"
+      }
+    },
+    {
+      "name": "mutant-lose-close",
+      "mirrors": "response.rs:970 reports the wrong forced close position",
+      "replace": [
+        {
+          "from": "at: if (take) r.at else u.at",
+          "to": "at: if (take) r.at + 1 else u.at"
+        }
+      ],
+      "expect": {
+        "violates": "closeDetailsExact"
+      }
+    },
+    {
+      "name": "mutant-early-narrow",
+      "mirrors": "thinking_loop.rs:174 lowers the narrow limit by one",
+      "replace": [
+        {
+          "from": "watch and count >= threshold(p)",
+          "to": "watch and count >= threshold(p) - (if (p == \"narrow\") 1 else 0)"
+        }
+      ],
+      "expect": {
+        "violates": "loopGuardThinkingOnly"
+      }
+    },
+    {
+      "name": "mutant-early-collapse",
+      "mirrors": "thinking_loop.rs:186 drops a sustained window",
+      "replace": [
+        {
+          "from": "watch and count >= threshold(p)",
+          "to": "watch and count >= threshold(p) - (if (p == \"drift\") 1 else 0)"
+        }
+      ],
+      "expect": {
+        "violates": "loopGuardThinkingOnly"
+      }
+    },
+    {
+      "name": "mutant-shorten-cue",
+      "mirrors": "handler.rs:1456 always reduces the close to one ID",
+      "replace": [
+        {
+          "from": "val short = max - q.tokens < 2 * (CUE.length() + 1)",
+          "to": "val short = true"
+        }
+      ],
+      "expect": {
+        "violates": "tokenAccounting"
+      }
+    },
+    {
+      "name": "mutant-after-finish",
+      "mirrors": "response.rs:1131 sends content after the terminal chunk",
+      "replace": [
+        {
+          "from": "{ ...q, stop: check }",
+          "to": "{ ...q, stop: { ...check, shown: check.shown.append(\"water\") } }"
+        }
+      ],
+      "expect": {
+        "violates": "stoppedChoiceSilent"
+      }
+    },
+    {
+      "name": "mutant-last-close",
+      "mirrors": "response/choices.rs:96-97 overwrites the first available close details",
+      "replace": [
+        {
+          "from": "val take = u.by == \"\" and Set(",
+          "to": "val take = Set("
+        }
+      ],
+      "expect": {
+        "violates": "closeDetailsExact"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 256,
+    "steps": 14,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessSplitStop",
+      "witnessThreeTokens",
+      "witnessJoint",
+      "witnessLongest",
+      "witnessFallback",
+      "witnessOverlap",
+      "witnessSecondPattern",
+      "witnessNonmatch",
+      "witnessStopTail",
+      "witnessTagSplit",
+      "witnessTagMismatch",
+      "witnessTagTail",
+      "witnessBoundary",
+      "witnessBudget",
+      "witnessSiblingBudget",
+      "witnessAutoRoom",
+      "witnessLastClose",
+      "witnessLoopClose",
+      "witnessMixed",
+      "witnessMixedReverse",
+      "witnessNarrow",
+      "witnessDrift",
+      "witnessNoRoom",
+      "witnessCapWins",
+      "witnessNaturalRun",
+      "witnessTool",
+      "witnessIgnored",
+      "witnessIgnoredStop",
+      "witnessLiteral",
+      "witnessStagger",
+      "witnessReverse"
+    ]
+  }
+}
