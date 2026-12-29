@@ -10,9 +10,9 @@
  *   below the version 1 layout or above the size this library knows returns CRUCIBLE_E_ABI (fail closed). The
  *   structs have no tail padding. The library writes only struct_size bytes of an output struct.
  * - Events reach the callback synchronously, on the calling thread, during the call. Pointers inside an event are
- *   valid only during the callback. The callback must not call into this ABI (CRUCIBLE_E_REENTRANT, also for the
- *   get_info functions). The callback must not throw or unwind: if a C++ callback throws, the library still delivers
- *   every event of the call and then returns CRUCIBLE_E_UNKNOWN.
+ *   valid only during the callback. The callback must not call into this ABI (CRUCIBLE_E_REENTRANT, including
+ *   crucible_engine_load, crucible_serve_start, and the get_info functions). The callback must not throw or unwind: if
+ *   a C++ callback throws, the library still delivers every event of the call and then returns CRUCIBLE_E_UNKNOWN.
  * - An engine load has at most one session in ABI version 1 (the engine configures its serve slots once); a
  *   second crucible_session_create returns CRUCIBLE_E_BUSY. Free the session before its engine
  *   (crucible_engine_free returns CRUCIBLE_E_BUSY otherwise). After CRUCIBLE_E_POISONED, free both and load again.
@@ -211,9 +211,10 @@ int32_t crucible_session_close(crucible_session_t* session, uint64_t request_id)
  *   UTF-8 JSON and has a NUL after it; the pointer is valid only during the callback. The stderr text is the CLI's.
  * - Threads: the thread that calls crucible_serve_start owns the handle. A call from another thread returns
  *   CRUCIBLE_E_WRONG_THREAD. Stop the handle before the owner thread ends.
- * - The sink runs synchronously on the owner thread during start, command and stop. A serve-line call from inside the
- *   sink returns CRUCIBLE_E_REENTRANT. The sink must not throw or unwind: if a C++ sink throws, the library still
- *   delivers every line of the call, then returns CRUCIBLE_E_UNKNOWN, and the loop goes on.
+ * - The sink runs synchronously on the owner thread during start, command and stop. A serve-line call on the same
+ *   handle, crucible_serve_start, or crucible_engine_load from inside the sink returns CRUCIBLE_E_REENTRANT. The sink
+ *   must not throw or unwind: if a C++ sink throws, the library still delivers every line of the call, then returns
+ *   CRUCIBLE_E_UNKNOWN, and the loop goes on.
  * - Exit status: crucible_serve_start (on a failure) and crucible_serve_stop give the exit status that the CLI process
  *   would have had: 0, 1 (a poisoned session, or a device or load failure), 2 (a bad option, switch or start error),
  *   4 (admission refused: the sink got the admission_refused line, and the status is CRUCIBLE_E_REFUSED).

@@ -51,8 +51,8 @@ class FatalScope {
   FatalMode saved_;
 };
 
-inline FatalMode CurrentFatalMode() { return fatal_detail::mode; }
-inline unsigned long RecordedDeviceFailures() { return fatal_detail::recorded; }
+inline FatalMode CurrentFatalMode() noexcept { return fatal_detail::mode; }
+inline unsigned long RecordedDeviceFailures() noexcept { return fatal_detail::recorded; }
 
 // Prints message and a newline, then exits with exit_code or throws. A throw during stack unwinding would end the
 // process (std::terminate), so then it exits as before.
@@ -88,29 +88,32 @@ inline unsigned long RecordedDeviceFailures() { return fatal_detail::recorded; }
   return text;
 }
 
-// A failed HIP call (HIP_OK). kExit: print and exit(1), as before. kThrow: throw FatalError(kDevice), or record the
-// failure and return when the stack already unwinds from an earlier error (a destructor's hipFree). kRecord: record
-// and return. A return lets cleanup go on; the caller's state is uncertain after it, so the C layer poisons it.
+// A failed HIP call (HIP_OK). kExit: print and exit(1), as before. kThrow: increment recorded before any heap
+// allocation so OOM during message formatting still signals a device failure, then decrement once FatalError(kDevice)
+// is built to throw; during unwinding or in kRecord, keep the count incremented and return so cleanup completes.
 [[gnu::cold]] [[gnu::noinline]] inline void HipFailed(const char* error_text, const char* file, int line,
                                                     const char* expression) {
-  std::fprintf(stderr, "HIP error %s at %s:%d: %s\n", error_text, file, line, expression);
   const FatalMode mode = fatal_detail::mode;
+  if (mode != FatalMode::kExit) ++fatal_detail::recorded;
+  std::fprintf(stderr, "HIP error %s at %s:%d: %s\n", error_text, file, line, expression);
   if (mode == FatalMode::kExit) std::exit(1);
-  if (mode == FatalMode::kThrow && std::uncaught_exceptions() == 0)
-    throw FatalError(FatalKind::kDevice, 1,
-                     "HIP error " + std::string(error_text) + " at " + file + ":" + std::to_string(line) + ": " +
-                         expression);
-  ++fatal_detail::recorded;
+  if (mode == FatalMode::kThrow && std::uncaught_exceptions() == 0) {
+    FatalError err(FatalKind::kDevice, 1,
+                   "HIP error " + std::string(error_text) + " at " + file + ":" + std::to_string(line) + ": " +
+                       expression);
+    --fatal_detail::recorded;
+    throw err;
+  }
 }
 
 // A failed HIP call in a destructor or other cleanup (HIP_OK_CLEANUP). A destructor is noexcept, so a throw from one at
 // a normal scope exit ends the process (std::terminate): this never throws. kExit: print and exit(1), as HIP_OK.
-// kThrow and kRecord: print and count; the C layer then returns CRUCIBLE_E_DEVICE and poisons the engine.
+// kThrow and kRecord: count before printing; the C layer then returns CRUCIBLE_E_DEVICE and poisons the engine.
 [[gnu::cold]] [[gnu::noinline]] inline void HipCleanupFailed(const char* error_text, const char* file, int line,
                                                            const char* expression) noexcept {
+  if (fatal_detail::mode != FatalMode::kExit) ++fatal_detail::recorded;
   std::fprintf(stderr, "HIP error %s at %s:%d: %s\n", error_text, file, line, expression);
   if (fatal_detail::mode == FatalMode::kExit) std::exit(1);
-  ++fatal_detail::recorded;
 }
 
 }  // namespace crucible

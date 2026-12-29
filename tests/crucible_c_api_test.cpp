@@ -589,7 +589,7 @@ void TestInfoCallsInsideCallbackAreReentrant() {
   struct Probe {
     crucible_engine_t* engine;
     crucible_session_t* session;
-    int32_t engine_rc = 1, session_rc = 1;
+    int32_t engine_rc = 1, session_rc = 1, load_rc = 1, serve_rc = 1;
   };
   Probe p{engine, s};
   const auto cb = [](const crucible_event_t*, void* user) {
@@ -600,11 +600,32 @@ void TestInfoCallsInsideCallbackAreReentrant() {
     sinfo.struct_size = sizeof sinfo;
     probe->engine_rc = crucible_engine_get_info(probe->engine, &info);
     probe->session_rc = crucible_session_get_info(probe->session, &sinfo);
+    crucible_load_cfg_t lcfg{};
+    lcfg.struct_size = sizeof lcfg;
+    lcfg.checkpoint = "fake";
+    lcfg.context = 64;
+    lcfg.prefill_rows = -1;
+    lcfg.mtp_window = -1;
+    crucible_engine_t* nested_engine = nullptr;
+    probe->load_rc = crucible_engine_load(&lcfg, &nested_engine);
+    CHECK(nested_engine == nullptr);
+    const char* sargs[] = {"--streams", "1"};
+    crucible_serve_cfg_t scfg{};
+    scfg.struct_size = sizeof scfg;
+    scfg.checkpoint = "fake";
+    scfg.args = sargs;
+    scfg.n_args = 2;
+    crucible_serve_t* nested_serve = nullptr;
+    int32_t exit_status = -1;
+    auto noop_sink = [](const char*, size_t, void*) {};
+    probe->serve_rc = crucible_serve_start(&scfg, noop_sink, nullptr, &nested_serve, &exit_status);
+    CHECK(nested_serve == nullptr);
   };
   const std::vector<int> ids{1, 2};
   const auto req = Request(ids, 1);
   CHECK_RC(crucible_session_open(s, 1, &req, cb, &p), CRUCIBLE_OK);
-  CHECK(p.engine_rc == CRUCIBLE_E_REENTRANT && p.session_rc == CRUCIBLE_E_REENTRANT);
+  CHECK(p.engine_rc == CRUCIBLE_E_REENTRANT && p.session_rc == CRUCIBLE_E_REENTRANT &&
+        p.load_rc == CRUCIBLE_E_REENTRANT && p.serve_rc == CRUCIBLE_E_REENTRANT);
   CHECK_RC(crucible_session_free(s), CRUCIBLE_OK);
   CHECK_RC(crucible_engine_free(engine), CRUCIBLE_OK);
 }
