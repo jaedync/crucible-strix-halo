@@ -15,6 +15,7 @@ use crate::tokenizer::SegmentTokenizer;
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// _strip_param_newlines: CRLF to LF, then one leading and one trailing newline off.
@@ -24,34 +25,73 @@ pub fn strip_param_newlines(raw: &str) -> String {
     value.strip_suffix('\n').unwrap_or(value).to_string()
 }
 
-/// _schema_type: the JSON schema type as qwen4_detector.py infers it. budget None: a new budget for the $ref.
+/// Infer the Qwen4 parameter type with one budget for the entire schema walk.
 pub fn schema_type(
     schema: Option<&Value>,
     root: Option<&Value>,
     budget: Option<&mut WorkBudget>,
 ) -> ToolResult<Option<String>> {
-    schema_type_in(schema, root, budget)
+    let Some(schema) = schema.filter(|s| matches!(s, Value::Dict(_))) else { return Ok(None) };
+    let d = schema.as_dict().expect("a dict");
+    // Simple non-recursive leaves need no memo table or extra budget steps, preserving per-reply stream budgets.
+    if !d.contains_key("$ref") && !d.contains_key("anyOf") && !d.contains_key("oneOf") {
+        return schema_type_body(d, |_| Ok(None));
+    }
+    let b = match budget {
+        Some(b) => b,
+        None => &mut WorkBudget::new(),
+    };
+    let mut memo = HashMap::new();
+    let mut active = HashSet::new();
+    let mut max_depth = 0;
+    schema_type_in(Some(schema), root, b, 0, &mut memo, &mut active, &mut max_depth)
 }
 
-/// With no budget, each resolve takes a new WorkBudget, as the original's "budget or WorkBudget()" does.
 fn schema_type_in(
     schema: Option<&Value>,
     root: Option<&Value>,
-    mut b: Option<&mut WorkBudget>,
+    b: &mut WorkBudget,
+    depth: usize,
+    memo: &mut HashMap<usize, (Option<String>, usize)>,
+    active: &mut HashSet<usize>,
+    max_depth: &mut usize,
 ) -> ToolResult<Option<String>> {
+    b.visit(depth)?;
+    *max_depth = (*max_depth).max(depth);
     let Some(mut schema) = schema.filter(|s| matches!(s, Value::Dict(_))) else { return Ok(None) };
     if let Some(root) = root.filter(|r| matches!(r, Value::Dict(_))) {
         if schema.get("$ref").is_some() {
-            let resolved = match b.as_deref_mut() {
-                Some(b) => resolve(schema, root, 0, b)?,
-                None => resolve(schema, root, 0, &mut WorkBudget::new())?,
-            };
+            let resolved = resolve(schema, root, 0, b)?;
             if matches!(resolved, Value::Dict(_)) && !std::ptr::eq(resolved, schema) {
                 schema = resolved;
             }
         }
     }
-    let d = schema.as_dict().expect("a dict");
+    // Distinct references can reach the same node at different depths in this immutable schema.
+    let key = schema as *const Value as usize;
+    if let Some((cached, height)) = memo.get(&key) {
+        b.visit(depth + *height)?;
+        *max_depth = (*max_depth).max(depth + *height);
+        return Ok(cached.clone());
+    }
+    if !active.insert(key) {
+        return Err(ToolError::Value("cyclic schema references are not supported".into()));
+    }
+    let mut node_max = depth;
+    let result = schema_type_body(schema.as_dict().expect("a dict"), |choice| {
+        schema_type_in(Some(choice), root, b, depth + 1, memo, active, &mut node_max)
+    });
+    active.remove(&key);
+    let result = result?;
+    memo.insert(key, (result.clone(), node_max - depth));
+    *max_depth = (*max_depth).max(node_max);
+    Ok(result)
+}
+
+fn schema_type_body(
+    d: &Dict,
+    mut infer: impl FnMut(&Value) -> ToolResult<Option<String>>,
+) -> ToolResult<Option<String>> {
     match d.get("type") {
         Some(Value::Str(t)) => return Ok(Some(t.to_lowercase())),
         Some(Value::List(items)) => {
@@ -62,11 +102,15 @@ fn schema_type_in(
     }
     for union_key in ["anyOf", "oneOf"] {
         if let Some(Value::List(choices)) = d.get(union_key) {
-            let mut inferred = Vec::with_capacity(choices.len());
+            let mut first = None;
             for choice in choices {
-                inferred.push(schema_type_in(Some(choice), root, b.as_deref_mut())?);
+                // Later choices can still contain cycles or exceed the budget.
+                let kind = infer(choice)?;
+                if first.is_none() {
+                    first = kind.filter(|t| !t.is_empty() && t != "null");
+                }
             }
-            return Ok(inferred.into_iter().flatten().find(|t| !t.is_empty() && t != "null"));
+            return Ok(first);
         }
     }
     if d.contains_key("properties") {
@@ -170,24 +214,28 @@ pub fn decode_parameter_value(
     budget: Option<&mut WorkBudget>,
 ) -> ToolResult<Decoded> {
     let kind = schema_type(schema, root, budget)?;
-    if kind.as_deref() == Some("string") {
-        return Ok(Decoded::Raw);
+    Ok(decode_parameter_value_with_kind(raw, kind.as_deref()))
+}
+
+fn decode_parameter_value_with_kind(raw: &str, kind: Option<&str>) -> Decoded {
+    if kind == Some("string") {
+        return Decoded::Raw;
     }
     let (value, tainted) = match pyjson::loads_report(raw, strict_json()) {
         Ok(result) => result,
         Err(error) if error.is_too_deep() => {
             let dict = raw.trim_start().starts_with('{');
-            return Ok(match kind.as_deref() {
+            return match kind {
                 Some("object") if dict => Decoded::TooDeep { dict },
                 Some("array") if !dict => Decoded::TooDeep { dict },
                 Some("integer" | "number" | "boolean" | "null" | "object" | "array") => Decoded::Raw,
                 _ => Decoded::TooDeep { dict },
-            });
+            };
         }
-        Err(_) => return Ok(Decoded::Raw),
+        Err(_) => return Decoded::Raw,
     };
     let keep = |ok: bool, value: Value| if ok { Decoded::Value(value, tainted) } else { Decoded::Raw };
-    Ok(match kind.as_deref() {
+    match kind {
         Some("integer") => match value {
             Value::Int(_) | Value::Big(_) => Decoded::Value(value, false),
             Value::Float(f) if f.is_finite() && f.fract() == 0.0 => Decoded::Value(float_to_int(f), false),
@@ -199,7 +247,7 @@ pub fn decode_parameter_value(
         Some("array") => keep(matches!(value, Value::List(_)), value),
         Some("null") => keep(value.is_null(), value),
         _ => Decoded::Value(value, tainted),
-    })
+    }
 }
 
 /// qwen4_argument_value: one parameter with schema-aware typing and the soft or strict checks.
@@ -213,7 +261,7 @@ pub fn qwen4_argument_value(
 ) -> ToolResult<Value> {
     let value = strip_param_newlines(raw);
     let kind = schema_type(Some(schema), Some(root), Some(b))?;
-    let decoded = decode_parameter_value(&value, Some(schema), Some(root), Some(b))?;
+    let decoded = decode_parameter_value_with_kind(&value, kind.as_deref());
     let declared = types(schema, root, 0, b)?;
     let is_raw = matches!(decoded, Decoded::Raw);
     let not_json = match kind.as_deref() {
@@ -312,11 +360,12 @@ fn tool_properties<'t>(name: &str, tools: &'t [Value]) -> (Option<&'t Value>, Op
 /// _parse_parameters: the detector's arguments ({key: decoded value}; a repeated key keeps its first position).
 fn parse_parameters(body: &str, schemas: Option<&Value>, root: Option<&Value>) -> ToolResult<Dict> {
     let mut args = Dict::new();
+    let mut budget = WorkBudget::new();
+    let root = root.or(Some(&super::EMPTY_DICT));
     for caps in PARAMETER_RE.captures_iter(body) {
         let (key, value) = capture_pair(&caps, "key", "value");
         let schema = schemas.and_then(|s| s.get(key));
-        // A {} root is falsy in Python's isinstance check only by type, so it still resolves.
-        let decoded = decode_parameter_value(value, schema, root.or(Some(&super::EMPTY_DICT)), None)?;
+        let decoded = decode_parameter_value(value, schema, root, Some(&mut budget))?;
         args.insert(key.to_string(), decoded.into_value(value));
     }
     Ok(args)
@@ -864,8 +913,112 @@ impl Qwen4ToolParser {
 mod tests {
     use super::*;
     use crate::thinking::{ThinkSplitter, END as THINK_END};
-    use crate::tools::output::{Flavor, ToolOutput, ToolRequest};
     use crate::tokenizer::SegmentTokenizer;
+    use crate::tools::output::{Flavor, ToolOutput, ToolRequest};
+    use crate::tools::schema::{is_schema_limit, MAX_SCHEMA_DEPTH, MAX_SCHEMA_WORK};
+    use serde_json::json;
+
+    fn any_of(choices: Vec<Value>) -> Value {
+        Value::Dict(Dict::from([("anyOf".into(), Value::List(choices))]))
+    }
+
+    fn nested(mut schema: Value, depth: usize) -> Value {
+        for _ in 0..depth {
+            schema = any_of(vec![schema]);
+        }
+        schema
+    }
+
+    #[test]
+    fn schema_inference_shares_resolved_diamond_nodes() {
+        let mut root = json!({"$ref":"#/$defs/d0", "$defs":{"d32":{"type":"string"}}});
+        for i in 0..32 {
+            let next = json!({"$ref": format!("#/$defs/d{}", i + 1)});
+            root["$defs"][format!("d{i}")] = json!({"anyOf":[next, next]});
+        }
+        let root = pyjson::loads(&root.to_string()).unwrap();
+        let mut budget = WorkBudget::new();
+        let kind = schema_type(Some(&root), Some(&root), Some(&mut budget)).unwrap();
+        assert_eq!(kind.as_deref(), Some("string"));
+        let work = MAX_SCHEMA_WORK - budget.counters().0;
+        assert!(work < 512, "diamond used {work} steps");
+    }
+
+    #[test]
+    fn schema_inference_rejects_union_cycles_even_after_a_valid_choice() {
+        let call = "<tool_call><function=f><parameter=x>1</parameter></function></tool_call>";
+        for union in ["anyOf", "oneOf"] {
+            let link = json!({"$ref":"#/$defs/loop"});
+            let params = json!({"properties":{"x":link}, "$defs":{"loop":{(union):[{"type":"string"},link]}}});
+            let tool = json!({"type":"function", "function":{"name":"f", "parameters":params}});
+            let tool = pyjson::loads(&tool.to_string()).unwrap();
+            let root = tool.get("function").unwrap().get("parameters").unwrap();
+            let x = root.get("properties").unwrap().get("x");
+            let expected = ToolError::Value("cyclic schema references are not supported".into());
+            // Two resolutions and the string branch fit. A second trip around the cycle does not.
+            let mut budget = WorkBudget::with_limits(100, 12, "nodes", "work");
+            assert_eq!(schema_type(x, Some(root), Some(&mut budget)).unwrap_err(), expected);
+            assert_eq!(schema_type(x, Some(root), None).unwrap_err(), expected);
+            assert_eq!(Qwen4ToolParser::detect_and_parse(call, &[tool]).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn schema_inference_bounds_plain_unions_without_a_caller_budget() {
+        let deep = nested(Value::Bool(true), 70);
+        let wide = any_of(vec![Value::Bool(true); MAX_SCHEMA_WORK as usize]);
+        for (schema, limit) in [(deep, "MAX_SCHEMA_DEPTH"), (wide, "MAX_SCHEMA_WORK")] {
+            let err = schema_type(Some(&schema), None, None).unwrap_err();
+            assert!(is_schema_limit(&err) && err.to_string().contains(limit), "{err}");
+        }
+    }
+
+    #[test]
+    fn schema_inference_counts_cached_height_through_another_cache_hit() {
+        let a = pyjson::loads(r##"{"$ref":"#/a"}"##).unwrap();
+        let b = pyjson::loads(r##"{"$ref":"#/b"}"##).unwrap();
+        let root = pyjson::loads(r##"{"a":{"oneOf":[{"type":"string"}]},"b":{"anyOf":[{"$ref":"#/a"}]}}"##).unwrap();
+        // The outer union and the two cached unions add three levels to the last path.
+        let infer = |depth| {
+            let schema = any_of(vec![a.clone(), b.clone(), nested(b.clone(), depth)]);
+            schema_type(Some(&schema), Some(&root), None)
+        };
+        assert_eq!(infer(MAX_SCHEMA_DEPTH - 3).unwrap().as_deref(), Some("string"));
+        let err = infer(MAX_SCHEMA_DEPTH - 2).unwrap_err();
+        assert!(is_schema_limit(&err) && err.to_string().contains("MAX_SCHEMA_DEPTH"));
+    }
+
+    #[test]
+    fn argument_inference_charges_once_in_addition_to_validation() {
+        let root = pyjson::loads(r##"{"$ref":"#/v","v":{"type":"integer"}}"##).unwrap();
+        let mut expected = WorkBudget::new();
+        schema_type(Some(&root), Some(&root), Some(&mut expected)).unwrap();
+        crate::tools::output::argument_value("7", &root, &root, &mut expected, None, false).unwrap();
+
+        let mut actual = WorkBudget::new();
+        let value = qwen4_argument_value("7", &root, &root, &mut actual, None, false).unwrap();
+        assert!(matches!(value, Value::Int(7)));
+        assert_eq!(actual.counters(), expected.counters());
+
+        // Plain leaf schemas without $ref/anyOf/oneOf charge zero extra work steps.
+        let leaf = pyjson::loads(r#"{"type":"string"}"#).unwrap();
+        let mut leaf_budget = WorkBudget::new();
+        let before = leaf_budget.counters();
+        assert_eq!(schema_type(Some(&leaf), Some(&leaf), Some(&mut leaf_budget)).unwrap().as_deref(), Some("string"));
+        assert_eq!(leaf_budget.counters(), before);
+    }
+
+    #[test]
+    fn detector_parameters_share_work_across_one_call() {
+        let schemas = pyjson::loads(r##"{"a":{"$ref":"#/v"},"b":{"$ref":"#/v"}}"##).unwrap();
+        let choices = any_of(vec![Value::Bool(true); MAX_SCHEMA_WORK as usize / 2]);
+        let root = Value::Dict(Dict::from([("v".into(), choices)]));
+        let parse = |body: &str| parse_parameters(body, Some(&schemas), Some(&root));
+        parse("<parameter=a>1</parameter>").unwrap();
+        parse("<parameter=b>2</parameter>").unwrap();
+        let err = parse("<parameter=a>1</parameter><parameter=b>2</parameter>").unwrap_err();
+        assert!(is_schema_limit(&err) && err.to_string().contains("MAX_SCHEMA_WORK"));
+    }
 
     fn sample_tools() -> Vec<Value> {
         pyjson::loads(
