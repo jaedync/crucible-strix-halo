@@ -1,7 +1,7 @@
 {
   "spec": "psiContraction.qnt",
   "quint": "0.33.1",
-  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "invariants": [
     "floorKept",
     "activeKept",
@@ -124,7 +124,7 @@
     },
     {
       "name": "defect-pre-492-delayed",
-      "mirrors": "kv_segment_controller.h:263-266, qwen4_kv_pool.h:1217-1220. A delayed pressure free starts no cooldown.",
+      "mirrors": "kv_segment_controller.h:263-266, qwen4_kv_pool.h:1261-1264. A delayed pressure free starts no cooldown.",
       "replace": [
         {
           "from": "val q = finalize(update(st, i, FREE))",
@@ -150,7 +150,7 @@
     },
     {
       "name": "mutant-full",
-      "mirrors": "kv_spill_io.h:80. Require full above 10.",
+      "mirrors": "kv_spill_io.h:83. Require full above 10.",
       "replace": [
         {
           "from": "r.full >= 10",
@@ -163,7 +163,7 @@
     },
     {
       "name": "mutant-some",
-      "mirrors": "kv_spill_io.h:83. Require some above 10.",
+      "mirrors": "kv_spill_io.h:86. Require some above 10.",
       "replace": [
         {
           "from": "r.some >= 10",
@@ -176,7 +176,7 @@
     },
     {
       "name": "mutant-gpu",
-      "mirrors": "kv_spill_io.h:93. Use only host memory.",
+      "mirrors": "kv_spill_io.h:96. Use only host memory.",
       "replace": [
         {
           "from": "smaller(available(r), r.gpuFree)",
@@ -189,7 +189,7 @@
     },
     {
       "name": "mutant-edge",
-      "mirrors": "kv_spill_io.h:98. Include the four-segment boundary.",
+      "mirrors": "kv_spill_io.h:101. Include the four-segment boundary.",
       "replace": [
         {
           "from": "room < RESERVE + 4",
@@ -202,7 +202,7 @@
     },
     {
       "name": "mutant-no-host",
-      "mirrors": "kv_spill_io.h:86. Trust an invalid host reading.",
+      "mirrors": "kv_spill_io.h:89. Trust an invalid host reading.",
       "replace": [
         {
           "from": "not(r.valid) or r.stale",
@@ -215,7 +215,7 @@
     },
     {
       "name": "mutant-stale",
-      "mirrors": "kv_spill_io.h:86. Trust stale counters.",
+      "mirrors": "kv_spill_io.h:89. Trust stale counters.",
       "replace": [
         {
           "from": "or r.stale or",
@@ -228,7 +228,7 @@
     },
     {
       "name": "mutant-reserve",
-      "mirrors": "kv_spill_io.h:72. Treat equality as a deficit.",
+      "mirrors": "kv_spill_io.h:75. Treat equality as a deficit.",
       "replace": [
         {
           "from": "available(r) < RESERVE",
@@ -254,7 +254,7 @@
     },
     {
       "name": "mutant-cooldown",
-      "mirrors": "kv_segment_controller.h:327, qwen4_kv_pool.h:1329. Ignore the cooldown.",
+      "mirrors": "kv_segment_controller.h:327, qwen4_kv_pool.h:1373. Ignore the cooldown.",
       "replace": [
         {
           "from": "p.psiAge >= COOLDOWN",
@@ -267,7 +267,7 @@
     },
     {
       "name": "mutant-pressure-bit",
-      "mirrors": "kv_segment_controller.h:281, qwen4_kv_pool.h:1282. Forget the cause.",
+      "mirrors": "kv_segment_controller.h:281, qwen4_kv_pool.h:1326. Forget the cause.",
       "replace": [
         {
           "from": "arm: reason == \"pressure\"",
@@ -280,7 +280,7 @@
     },
     {
       "name": "mutant-manual-arms",
-      "mirrors": "kv_segment_controller.h:281, qwen4_kv_pool.h:1282. Arm every retirement.",
+      "mirrors": "kv_segment_controller.h:281, qwen4_kv_pool.h:1326. Arm every retirement.",
       "replace": [
         {
           "from": "arm: reason == \"pressure\"",
@@ -293,7 +293,7 @@
     },
     {
       "name": "mutant-no-stamp",
-      "mirrors": "kv_segment_controller.h:263, qwen4_kv_pool.h:1217. Skip the pressure timestamp.",
+      "mirrors": "kv_segment_controller.h:263, qwen4_kv_pool.h:1261. Skip the pressure timestamp.",
       "replace": [
         {
           "from": "if (p.arm) 0 else p.psiAge",
@@ -306,7 +306,7 @@
     },
     {
       "name": "mutant-stop-after-one",
-      "mirrors": "kv_segment_controller.h:322, qwen4_kv_pool.h:1324. Stop despite a second deficit.",
+      "mirrors": "kv_segment_controller.h:322, qwen4_kv_pool.h:1368. Stop despite a second deficit.",
       "replace": [
         {
           "from": "mode == \"deficit\" and again",
@@ -319,7 +319,7 @@
     },
     {
       "name": "mutant-no-reprobe",
-      "mirrors": "kv_segment_controller.h:322, qwen4_kv_pool.h:1324. Ignore recovery.",
+      "mirrors": "kv_segment_controller.h:322, qwen4_kv_pool.h:1368. Ignore recovery.",
       "replace": [
         {
           "from": "mode == \"deficit\" and again",
@@ -332,7 +332,7 @@
     },
     {
       "name": "mutant-idle-blocked",
-      "mirrors": "kv_segment_controller.h:332, qwen4_kv_pool.h:1335. Block idle during cooldown.",
+      "mirrors": "kv_segment_controller.h:332, qwen4_kv_pool.h:1379. Block idle during cooldown.",
       "replace": [
         {
           "from": "IDLE > 0 and p.idleAge >= IDLE",
@@ -345,7 +345,7 @@
     },
     {
       "name": "mutant-idle-early",
-      "mirrors": "kv_segment_controller.h:332, qwen4_kv_pool.h:1335. Ignore the idle delay.",
+      "mirrors": "kv_segment_controller.h:332, qwen4_kv_pool.h:1379. Ignore the idle delay.",
       "replace": [
         {
           "from": "p.idleAge >= IDLE",
@@ -488,7 +488,7 @@
     },
     {
       "name": "mutant-strand-never",
-      "mirrors": "kv_segment_controller.h:313-316, qwen4_kv_pool.h:1314-1316. Keep pages without a stored checkpoint.",
+      "mirrors": "kv_segment_controller.h:313-316, qwen4_kv_pool.h:1358-1360. Keep pages without a stored checkpoint.",
       "replace": [
         {
           "from": "not(DISK) and Set(LOST, LAPSED).contains(q.pages.nth(i))",
@@ -528,7 +528,7 @@
     {
       "name": "mutant-strand-disk",
       "base": "with-disk",
-      "mirrors": "kv_segment_controller.h:313, qwen4_kv_pool.h:1314. Scan with a spill store.",
+      "mirrors": "kv_segment_controller.h:313, qwen4_kv_pool.h:1358. Scan with a spill store.",
       "replace": [
         {
           "from": "not(DISK) and Set(LOST, LAPSED).contains(q.pages.nth(i))",
@@ -607,7 +607,7 @@
     },
     {
       "name": "mutant-free-pinned",
-      "mirrors": "kv_segment_controller.h:255, qwen4_kv_pool.h:1203. Free before the tail spill completes.",
+      "mirrors": "kv_segment_controller.h:255, qwen4_kv_pool.h:1247. Free before the tail spill completes.",
       "replace": [
         {
           "from": "p.pending == \"none\" or lastPage(p) != FREE",

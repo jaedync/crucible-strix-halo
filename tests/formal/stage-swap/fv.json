@@ -1,7 +1,7 @@
 {
   "spec": "stageSwap.qnt",
   "quint": "0.33.1",
-  "syncCommit": "ad6ea3a8aa3a46292ed59c295455892b8e69f36c",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "invariants": [
     "noSilentVersionSkew",
     "rollbackPreservesRepairability",
@@ -18,21 +18,21 @@
   "covers": [
     {
       "path": "rust/crucible-server/src/cli/self_update.rs",
-      "what": "Lines 617-699, 736-742, 880-883, 917-974, 1036-1108, 1224-1254: install, adopt .prev files and roll back."
+      "what": "Lines 620-696, 732-743, 868-872, 935-1237, 1365-1386: install, journal, recover .prev backups and roll back."
     },
     {
       "path": "rust/crucible-server/src/cli/stage_swap.rs",
-      "what": "Lines 40-95, 128-249, 287-424, 506-509: lock, publish refs, materialize files, activate directories and check shards."
+      "what": "Lines 40-97, 133-286, 327-546, 570-665: lock, publish and promote refs, materialize files, activate directories and check shards."
     },
     {
       "path": "rust/crucible-server/src/cli/hf_hub.rs",
-      "what": "Lines 571-636, 711-864, 1270-1368, 1418-1462: check the cache, recover, stage a snapshot and publish the ref."
+      "what": "Lines 560-642, 711-866, 1270-1374, 1425-1470: check the cache, recover, stage a snapshot and publish the ref."
     }
   ],
   "checks": [
     {
       "name": "fixed",
-      "why": "Check the proposed protocol at all crash boundaries, including retries.",
+      "why": "Check the crash-recovery protocol (landed for bundle updates and snapshot promotion/reuse in #606) at all crash boundaries, including retries.",
       "expect": "pass"
     },
     {
@@ -43,7 +43,7 @@
           "to": "pure val AT_SYNC = true"
         }
       ],
-      "why": "self_update.rs:1093-1101 changes plugins while both old tags still match.",
+      "why": "Pre-#606 (ad6ea3a self_update.rs:1093-1101) changed plugins while both old tags still matched.",
       "expect": {
         "violates": "noSilentVersionSkew"
       }
@@ -51,7 +51,7 @@
     {
       "name": "sync-rollback",
       "base": "sync-forward",
-      "why": "self_update.rs:680-698 restores the binary and record before existing plugins.",
+      "why": "Pre-#606 (ad6ea3a self_update.rs:680-698) restored the binary and record before existing plugins.",
       "expect": {
         "violates": "restoredBinaryIsSafe"
       },
@@ -65,7 +65,7 @@
     {
       "name": "sync-created",
       "base": "sync-forward",
-      "why": "self_update.rs:1052-1067,1236-1250 loses the added plugin on retry.",
+      "why": "Pre-#606 (ad6ea3a self_update.rs:1052-1067,1236-1250) lost the added plugin on retry.",
       "expect": {
         "violates": "retriedRollbackIsClean"
       },
@@ -79,7 +79,7 @@
     {
       "name": "sync-pending",
       "base": "sync-forward",
-      "why": "stage_swap.rs:187-201 and hf_hub.rs:1351-1356 keep C1 after a crash with an active C2.",
+      "why": "Pre-#606 (ad6ea3a stage_swap.rs:187-201 and hf_hub.rs:1351-1356) kept C1 after a crash with an active C2.",
       "expect": {
         "violates": "activatedPendingWins"
       }
@@ -87,7 +87,7 @@
     {
       "name": "sync-fallback",
       "base": "sync-forward",
-      "why": "Isolate a second pull of the same commit. stage_swap.rs:343-344 moves a referenced directory away before the next rename.",
+      "why": "Isolate a second pull of the same commit. Pre-#606 (ad6ea3a stage_swap.rs:343-344) moved a referenced directory away before the next rename.",
       "expect": {
         "violates": "snapshotRefNeverDangles"
       },
@@ -101,7 +101,7 @@
     {
       "name": "sync-promotion",
       "base": "sync-forward",
-      "why": "stage_swap.rs:199-208 promotes a different pending target from the one that passed hf_hub.rs:815.",
+      "why": "Pre-#606 (ad6ea3a stage_swap.rs:199-208) promoted a different pending target from the one that passed hf_hub.rs:815.",
       "expect": {
         "violates": "promotionIsSafe"
       }
@@ -109,7 +109,7 @@
     {
       "name": "sync-short-copy",
       "base": "sync-forward",
-      "why": "stage_swap.rs:239-245,407-415,506-509 and hf_hub.rs:599-601 accept a nonempty prefix of the last shard during recovery.",
+      "why": "stage_swap.rs:278-284,528-540,625-663 and hf_hub.rs:599-601 accept a nonempty prefix of the last shard during recovery.",
       "expect": {
         "violates": "noShortCopyPublished"
       }
@@ -117,7 +117,7 @@
     {
       "name": "sync-shared-prev",
       "base": "sync-forward",
-      "why": "self_update.rs:1054-1058 adopts an unrelated .prev when alpha has identical bytes in two releases.",
+      "why": "Pre-#606 (ad6ea3a self_update.rs:1054-1058) adopted an unrelated .prev when alpha had identical bytes in two releases.",
       "expect": {
         "violates": "noStalePlugin"
       }
@@ -125,7 +125,7 @@
     {
       "name": "sync-queued-updater",
       "base": "sync-forward",
-      "why": "self_update.rs:880-883,943-961 uses the running version even if another update finished before the lock.",
+      "why": "Pre-#606 (ad6ea3a self_update.rs:880-883,943-961) used the running version even if another update finished before the lock.",
       "expect": {
         "violates": "queuedBinaryPreserved"
       }
@@ -133,7 +133,7 @@
     {
       "name": "sync-missing-file",
       "base": "sync-forward",
-      "why": "hf_hub.rs:711-762,1314-1327 and stage_swap.rs:407-415 can recover a directory without the last optional file.",
+      "why": "hf_hub.rs:711-764,1314-1327 and stage_swap.rs:528-540 can recover a directory without the last optional file.",
       "expect": {
         "violates": "noMissingFilePublished"
       }
@@ -141,7 +141,7 @@
     {
       "name": "sync-clean-reinstall",
       "base": "sync-forward",
-      "why": "Check the existing guard in self_update.rs:960-961,1052-1058 on the healthy reinstall from lines 2045-2089.",
+      "why": "Check the clean reinstall guard in self_update.rs:944-945,1152-1159.",
       "replace": [
         {
           "from": "nondet tag = Set(OLD, TARGET, \"shared\", \"queued\").oneOf()",
@@ -155,7 +155,7 @@
     },
     {
       "name": "mutant-old-reverse-rollback",
-      "mirrors": "self_update.rs:690-696 restores release.json before the plugins.",
+      "mirrors": "Restore release.json before plugins instead of last in self_update.rs:677-696.",
       "replace": [
         {
           "from": "pure val mutant_old_reverse_rollback = false",
@@ -168,7 +168,7 @@
     },
     {
       "name": "mutant-ephemeral-created-list",
-      "mirrors": "self_update.rs:1064-1067,1236-1237 records new paths only in memory.",
+      "mirrors": "Record new plugin paths only in memory instead of writing the journal at self_update.rs:980-1064,1219-1225.",
       "replace": [
         {
           "from": "pure val mutant_ephemeral_created_list = false",
@@ -181,7 +181,7 @@
     },
     {
       "name": "mutant-unconditional-prev-adopt",
-      "mirrors": "Remove the clean reinstall guard in self_update.rs:960-961,1054-1058.",
+      "mirrors": "Remove the clean reinstall guard in self_update.rs:944-945,1154-1159.",
       "replace": [
         {
           "from": "pure val mutant_unconditional_prev_adopt = false",
@@ -194,7 +194,7 @@
     },
     {
       "name": "mutant-publish-ref-before-fsync-swap",
-      "mirrors": "Move hf_hub.rs:1459-1461 ahead of activation at 1453 and the parent sync in stage_swap.rs:318-320.",
+      "mirrors": "Move hf_hub.rs:1466-1468 ahead of activation at 1460 and the parent sync in stage_swap.rs:431-433.",
       "replace": [
         {
           "from": "pure val mutant_publish_ref_before_fsync_swap = false",
@@ -207,7 +207,7 @@
     },
     {
       "name": "mutant-restore-after-error",
-      "mirrors": "Continue through record restoration after a plugin error as in self_update.rs:690-697.",
+      "mirrors": "Continue through record restoration after a plugin error in self_update.rs:689-696.",
       "replace": [
         {
           "from": "val keepRecord = not(AT_SYNC) and restoring == RECORD and u.failed",
@@ -220,7 +220,7 @@
     },
     {
       "name": "mutant-drop-journal-on-error",
-      "mirrors": "Retire the proposed journal on EXIT_ROLLBACK_FAILED at self_update.rs:1240,1250.",
+      "mirrors": "Retire the update journal on EXIT_ROLLBACK_FAILED at self_update.rs:980-987,1381.",
       "replace": [
         {
           "from": "journal: u.failed and u.journal",
@@ -233,7 +233,7 @@
     },
     {
       "name": "mutant-overwrite-prev",
-      "mirrors": "Overwrite an earlier backup on a different-tag retry as in self_update.rs:1060-1063.",
+      "mirrors": "Overwrite an earlier backup on a different-tag retry instead of preserving backups in self_update.rs:1102-1140,1151-1168.",
       "replace": [
         {
           "from": "val tracked = u.backups.contains(member) or (member == ADD and u.created)",
@@ -246,7 +246,7 @@
     },
     {
       "name": "mutant-skip-live-ref",
-      "mirrors": "Use the early return at stage_swap.rs:187-190 even when the reader holds the lock.",
+      "mirrors": "Skip pending ref promotion when a live ref exists instead of running stage_swap.rs:219-243 and hf_hub.rs:1345-1361.",
       "replace": [
         {
           "from": "val skipLive = AT_SYNC and c.live != NONE",
@@ -259,7 +259,7 @@
     },
     {
       "name": "mutant-unchecked-reader",
-      "mirrors": "Skip the pending inventory check in hf_hub.rs:815 and the check at 1349.",
+      "mirrors": "Skip the pending inventory check in hf_hub.rs:815 and the locked validation at 1347-1359.",
       "replace": [
         {
           "from": "val hit = if (complete(selected) or weakHit) selected else NONE",
@@ -272,7 +272,7 @@
     },
     {
       "name": "mutant-unlocked-writer",
-      "mirrors": "Ignore the recovery lock at hf_hub.rs:1419 while a reader holds it at 842 or stage_swap.rs:192-198.",
+      "mirrors": "Ignore the recovery lock at hf_hub.rs:1426 while a reader holds it at 842 or stage_swap.rs:229-234.",
       "replace": [
         {
           "from": "not(readerOwns), c.r != \"settled\"",
@@ -285,7 +285,7 @@
     },
     {
       "name": "mutant-foreign-prev",
-      "mirrors": "Use only the tag guard from self_update.rs:960-961,1054-1058 instead of checking the backup against the original bundle.",
+      "mirrors": "Use only the tag guard from self_update.rs:944-945,1154-1159 instead of verifying backups against the original bundle in recover_backups (1102-1140).",
       "replace": [
         {
           "from": "val belongs = AT_SYNC or u.prev.get(member) == bundle(u.origin).get(member)",

@@ -19,8 +19,8 @@ module stageSwap {
   pure val PLUGINS = Set("alpha", "beta", ADD)
   pure val FILES = PLUGINS.union(Set(RECORD, BIN))
 
-  // self_update.rs:1089-1107,680-698. The proposal announces N before the first
-  // plugin change. On rollback it restores the record last, even after a retry.
+  // self_update.rs:1185-1237,677-696. Publish a new tag before the first
+  // plugin change. On rollback restore the record last, even after a retry.
   pure val installOrder = if (AT_SYNC) List("alpha", "beta", ADD, RECORD, BIN)
                           else List(RECORD, "alpha", "beta", ADD, BIN)
   pure val undoOrder = if (AT_SYNC) List(ADD, BIN, RECORD, "beta", "alpha")
@@ -34,8 +34,7 @@ module stageSwap {
                   shared: bool, adopt: bool }
   var u: Update
 
-  // self_update.rs:1829-1849,2045-2056. A reinstall has unrelated .prev files.
-  // The same alpha bytes can belong to both releases (self_update.rs:1054).
+  // self_update.rs:1154. The same alpha bytes can belong to both releases.
   pure def image(tag: str, shared: bool): str -> str = FILES.mapBy(f =>
     if (f == ADD and tag == OLD) NONE
     else if (f == "alpha" and shared and tag == TARGET) OLD else tag)
@@ -51,17 +50,17 @@ module stageSwap {
       origin: tag, target: TARGET, shared: shared, adopt: false }
   }
 
-  // self_update.rs:715-742,841-869,960-968. Every modeled layout has a release record.
+  // self_update.rs:732-743,936-951. Every modeled layout has a release record.
   val binary = u.live.get(BIN)
   val mismatched_release_tag = u.live.get(RECORD) != binary
-  // self_update.rs:880-883,917-945. A delayed process started before a peer installed N.
-  // The proposal reads the installed tag again after taking the lock.
+  // self_update.rs:868-872,936-951. A delayed process started before a peer installed N.
+  // The updater reads the installed tag again after taking the lock.
   val installedTag = if (AT_SYNC and u.pc == "queued") OLD else binary
   val prior = FILES.filter(f => u.live.get(f) != bundle(binary).get(f) and u.prev.get(f) != NONE
                                and u.prev.get(f) == bundle(binary).get(f))
 
-  // self_update.rs:794-817,943-974,1189-1229. Private extraction has no live effect.
-  // Proposal: rebuild the entire undo list before even the first fallible swap.
+  // self_update.rs:794-806,936-979,1102-1140. Private extraction has no live effect.
+  // Rebuild the undo list from original backups before the first fallible swap.
   action stageBundle(changeTag: bool): bool = all {
     Set("stage", "queued", "crashed", "repair").contains(u.pc),
     // self_update.rs:762-764. A retry before the binary swap can request a different bundle.
@@ -74,12 +73,12 @@ module stageSwap {
            created: adoptPrev and u.journal, journal: adoptPrev and u.journal },
   }
 
-  // self_update.rs:1011-1033,1093-1107. The staged record has its own sync point.
+  // self_update.rs:1075-1100,1202-1237. The staged record has its own sync point.
   action stageMember = all {
     Set("staged", "next").contains(u.pc),
     u' = { ...u, pc: if (installOrder[u.pos] == RECORD) "stageRecord" else "inspect" },
   }
-  // self_update.rs:1029-1033. Only an atomic replacement can expose these bytes.
+  // self_update.rs:1093-1097. Only an atomic replacement can expose these bytes.
   action stageRecord = all { u.pc == "stageRecord", u' = { ...u, pc: "inspect" } }
 
   val member = installOrder[u.pos]
@@ -87,8 +86,8 @@ module stageSwap {
     if (s.pos + 1 == installOrder.length()) { ...s, pc: "verify", pos: 0 }
     else { ...s, pc: "next", pos: s.pos + 1 }
 
-  // self_update.rs:1036-1067,631-667. Copy to .prev without moving the live file.
-  // For a new member, the proposed journal reaches disk before the first rename.
+  // self_update.rs:1142-1172,1219-1226; stage_swap.rs:355-392. Copy to .prev without moving the live file.
+  // For a new member, the journal reaches disk before the first rename.
   action prepareFile = all {
     u.pc == "inspect",
     val live = u.live.get(member)
@@ -105,13 +104,13 @@ module stageSwap {
          else { ...u, pc: "replace", prev: u.prev.set(member, live), backups: saved },
   }
 
-  // self_update.rs:669-678,1067. Both rename and the sibling-copy path replace one name.
+  // stage_swap.rs:394-403; self_update.rs:1171. Both rename and the sibling-copy path replace one name.
   action replaceFile = all {
     u.pc == "replace",
     u' = advance({ ...u, live: u.live.set(member, bundle(u.target).get(member)) }),
   }
 
-  // self_update.rs:1236-1254. The hook can fail even if every file already matched.
+  // self_update.rs:1365-1386. The hook can fail even if every file already matched.
   action verified = all { u.pc == "verify", u' = { ...u, pc: "updated", journal: false } }
   action swapFailed = all {
     Set("inspect", "replace", "stageRecord", "verify").contains(u.pc),
@@ -121,7 +120,7 @@ module stageSwap {
   val restoring = undoOrder[u.pos]
   val removeAdded = restoring == ADD and u.created and u.live.get(ADD) != NONE
   val restorePrev = u.backups.contains(restoring) and u.prev.get(restoring) != NONE
-  // self_update.rs:680-698. Proposed guards: if binary restore fails, stop before
+  // self_update.rs:677-696. Guards: if binary restore fails, stop before
   // changing its plugins. A plugin error must leave the mismatch visible.
   val keepRecord = not(AT_SYNC) and restoring == RECORD and u.failed
   val mustUndo = (removeAdded or restorePrev) and not(keepRecord)
@@ -129,7 +128,7 @@ module stageSwap {
     if (s.pos + 1 == undoOrder.length()) { ...s, pc: "finishUndo", pos: 0 }
     else { ...s, pos: s.pos + 1 }
 
-  // self_update.rs:682-697,669-678. A successful restore consumes exactly one .prev.
+  // self_update.rs:642-696; stage_swap.rs:394-403. A successful restore consumes exactly one .prev.
   action undoFile = all {
     u.pc == "undo",
     u' = nextUndo(if (not(mustUndo)) u
@@ -138,7 +137,7 @@ module stageSwap {
              restoredBin: u.restoredBin or (restoring == BIN and binary == u.target) }),
   }
 
-  // self_update.rs:684-695. A failed rename or unlink leaves the old name intact.
+  // self_update.rs:655-694. A failed rename or unlink leaves the old name intact.
   action undoFailed = all {
     u.pc == "undo", mustUndo,
     val errored = { ...u, failed: true }
@@ -146,13 +145,13 @@ module stageSwap {
          else nextUndo(errored),
   }
 
-  // self_update.rs:1238-1250. Only a complete rollback can retire the proposed journal.
+  // self_update.rs:980-987,1379-1382. Only a complete rollback or verified update retires the journal.
   action finishUndo = all {
     u.pc == "finishUndo",
     u' = { ...u, pc: if (u.failed) "repair" else "rolledBack", journal: u.failed and u.journal },
   }
 
-  // self_update.rs:977-999,1236-1237. Process death releases the lock and loses both vectors.
+  // stage_swap.rs:69-76; self_update.rs:1365-1366. Process death releases the lock and loses both vectors.
   // Enable this from every in-flight phase, including the last rename before cleanup.
   action crashUpdate = all {
     not(Set("stage", "crashed", "rolledBack", "updated").contains(u.pc)),
@@ -184,7 +183,7 @@ module stageSwap {
   type Cache = { w: str, r: str, live: str, pending: str, dest: str, stage: str, old: str, seen: str, due: str, moved: bool }
   var c: Cache
 
-  // hf_hub.rs:1344-1347,1382-1393,1418-1429. A second pull can pass the initial
+  // hf_hub.rs:1337-1374,1389-1436. A second pull can pass the initial
   // miss before the first acquires .pull.lock. It need not see the first publication.
   pure def startPull(scenario: str): Cache = {
     w: "waiting", r: "idle", stage: NONE, old: NONE, seen: NONE, due: NONE, moved: false,
@@ -199,15 +198,15 @@ module stageSwap {
   def complete(id: str): bool = id == C1 or (id == C2 and c.dest == VALID)
   // hf_hub.rs:769-819,1344-1357. A live ref takes precedence even if a new pull has staged a ref.
   val selected = if (c.live != NONE) c.live else c.pending
-  // hf_hub.rs:571-602,630-636 and stage_swap.rs:506-509 check that a shard is
-  // nonempty. The proposed recovery also checks the length of a copied shard.
-  // hf_hub.rs:711-762 checks required assets, not the entire remote tree.
+  // hf_hub.rs:560-604,630-636 and stage_swap.rs:625-663 check that a shard is
+  // nonempty. The fixed model also requires a length check on a copied shard.
+  // hf_hub.rs:711-764 checks required assets, not the entire remote tree.
   pure val INCOMPLETE = Set("short", "missingTail")
   val weakHit = AT_SYNC and selected == C2 and INCOMPLETE.contains(c.dest)
   val hit = if (complete(selected) or weakHit) selected else NONE
   val expected = if (complete(c.pending)) c.pending else c.live
 
-  // stage_swap.rs:357-424, hf_hub.rs:842-857,1423-1429. Recheck candidates under lock.
+  // stage_swap.rs:479-546, hf_hub.rs:842-860,1430-1436. Recheck candidates under lock.
   // The two valid candidates name the same commit. Either can have the newer timestamp.
   val goodStage = Set("complete", VALID).contains(c.stage) or (AT_SYNC and INCOMPLETE.contains(c.stage))
   pure def recover(s: Cache, useStage: bool): Cache =
@@ -220,7 +219,7 @@ module stageSwap {
     val restored = recover(c, goodStage and (useStage or c.old != VALID))
     c' = if (c.w == "recover") { ...restored, w: "trimOld" } else { ...restored, r: "trimOld" },
   }
-  // stage_swap.rs:418-422. Each directory removal has its own crash boundary.
+  // stage_swap.rs:540-544. Each directory removal has its own crash boundary.
   action pruneCandidate = any {
     all { c.w == "trimOld", c' = { ...c, old: NONE, w: "trimStage" } },
     all { c.w == "trimStage", c' = { ...c, stage: NONE, w: "blobs" } },
@@ -228,7 +227,7 @@ module stageSwap {
     all { c.r == "trimStage", c' = { ...c, stage: NONE, r: "hit", seen: hit } },
   }
 
-  // hf_hub.rs:1418-1452,1249-1267; stage_swap.rs:128-168. A retry first reclaims
+  // hf_hub.rs:1425-1459,1288-1333; stage_swap.rs:133-171. A retry first reclaims
   // an interrupted swap. The private ref file sync precedes the .pending rename.
   action beginPull = all {
     Set("waiting", "crashed").contains(c.w), not(readerOwns), c.r != "settled",
@@ -241,7 +240,7 @@ module stageSwap {
           w: if (mutant_publish_ref_before_fsync_swap) "earlyPublish" else "mkdir" } },
   }
 
-  // hf_hub.rs:1270-1286,1296-1327; stage_swap.rs:211-249. One normal link and one
+  // hf_hub.rs:1270-1333; stage_swap.rs:245-286. One normal link and one
   // regular shard, then one trailing tree entry. A crash before the last link can
   // leave a usable inventory without the full tree (hf_hub.rs:969-977,1045,1314).
   action materialize = any {
@@ -256,7 +255,7 @@ module stageSwap {
     all { c.w == "check", c' = { ...c, stage: VALID, w: "activate" } },
   }
 
-  // stage_swap.rs:287-354. A two-rename fallback has a gap. Proposal: if a
+  // stage_swap.rs:413-475. A two-rename fallback has a gap. If a
   // reader can name this complete commit, reuse it when exchange is unavailable.
   val pinned = selected == C2 and c.dest == VALID
   val needsBackup = AT_SYNC or not(pinned)
@@ -274,7 +273,7 @@ module stageSwap {
           w: if (mutant_publish_ref_before_fsync_swap) "done" else "publish" } },
   }
 
-  // stage_swap.rs:344-349, hf_hub.rs:1333-1336,1453-1457. A failed second rename
+  // stage_swap.rs:464-470, hf_hub.rs:1330-1334,1460-1465. A failed second rename
   // can also fail to restore .old. Other link errors abort instead of copying.
   action pullError = any {
     all { Set("mkdir", "symlink", "link", "copying", "tail", "check", "activate").contains(c.w),
@@ -285,13 +284,13 @@ module stageSwap {
     all { c.w == "unlink", c' = { ...c, pending: NONE, w: "done" } },
   }
 
-  // stage_swap.rs:170-179, hf_hub.rs:1459-1462. rename replaces the ref and consumes .pending.
+  // stage_swap.rs:174-184, hf_hub.rs:1466-1469. rename replaces the ref and consumes .pending.
   action publish = any {
     all { c.w == "earlyPublish", c' = { ...c, live: c.pending, pending: NONE, w: "mkdir" } },
     all { c.w == "publish", c' = { ...c, live: c.pending, pending: NONE, w: "syncRef" } },
     all { c.w == "syncRef", c' = { ...c, w: "done" } },
   }
-  // stage_swap.rs:40-76, hf_hub.rs:1419-1462. Do not run error cleanup on a crash.
+  // stage_swap.rs:40-76, hf_hub.rs:1426-1469. Do not run error cleanup on a crash.
   action crashWriter = all { writerOwns, c' = { ...c, w: "crashed" } }
 
   // hf_hub.rs:793-844,1344-1375. The precheck can race a pull. Offline hits and
@@ -310,8 +309,8 @@ module stageSwap {
     c' = { ...c, r: "readOnly" },
   }
 
-  // stage_swap.rs:181-209, hf_hub.rs:1351-1356. At sync, a live ref stops recovery.
-  // A writable online retry also sweeps a pending miss in the proposed protocol.
+  // stage_swap.rs:219-243, hf_hub.rs:1345-1361. Before #606, a live ref stopped recovery.
+  // A writable online retry now resolves a pending ref under the pull lock.
   val skipLive = AT_SYNC and c.live != NONE
   val canResolve = not(AT_SYNC) or c.seen != NONE
   action online = all {
@@ -319,15 +318,15 @@ module stageSwap {
     canResolve,
     c' = { ...c, r: if (skipLive) "settled" else "promote", due: expected },
   }
-  // stage_swap.rs:199-208. Check the CURRENT target under lock, not the earlier
-  // lookup. The proposal discards a missing target without replacing a valid ref.
+  // stage_swap.rs:229-242. Check the CURRENT target under lock, not the earlier
+  // lookup. Discard a missing target without replacing a valid ref.
   val promote = AT_SYNC or complete(c.pending)
   action resolvePending = all {
     c.r == "promote",
     val result = if (promote) c.pending else c.live
     c' = { ...c, live: result, pending: NONE, seen: if (AT_SYNC) c.seen else result, r: "settled" },
   }
-  // stage_swap.rs:69-76,183-209. Check the result before another writer can run.
+  // stage_swap.rs:69-76,219-243. Check the result before another writer can run.
   action finishRead = all {
     Set("readOnly", "settled").contains(c.r),
     c' = { ...c, r: "idle", seen: NONE, due: NONE },
@@ -351,7 +350,7 @@ module stageSwap {
   val noMissingFilePublished = (c.live == C2) implies c.dest != "missingTail"
   val noShortCopyPublished = (c.live == C2) implies c.dest != "short"
 
-  // self_update.rs:943-974 and hf_hub.rs:1418-1462 use different locks and trees.
+  // self_update.rs:936-979 and hf_hub.rs:1425-1469 use different locks and trees.
   // Choose one system per run to avoid the product of independent state spaces.
   action init = any {
     nondet tag = Set(OLD, TARGET, "shared", "queued").oneOf()
@@ -360,7 +359,7 @@ module stageSwap {
     all { u' = { ...startUpdate(OLD), pc: "off" }, c' = startPull(scenario) },
   }
 
-  // self_update.rs:1236-1254; hf_hub.rs:1344-1462. Draw before picking an action:
+  // self_update.rs:1365-1386; hf_hub.rs:1337-1469. Draw before picking an action:
   // a local nondet inside the fault branch would retry choices until it found zero.
   // Zero always permits a crash, so the draw affects sampling but not TLC reachability.
   action step = {

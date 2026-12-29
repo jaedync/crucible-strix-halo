@@ -15,7 +15,7 @@
     "removalLeavesNothing",
     "inodesLeft"
   ],
-  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "covers": [
     {
       "path": "engine/runtime/state_siblings.h",
@@ -230,7 +230,7 @@
     {
       "name": "mutant-count-before-lock",
       "base": "disk-has-room",
-      "mirrors": "kv_spill_io.h:720 (ScanExistingFiles) before the hold at kv_spill_io.h:706",
+      "mirrors": "kv_spill_io.h:771 (ScanExistingFiles) before the hold at kv_spill_io.h:757",
       "replace": [
         {
           "from": "only(p, { ...r, pc: \"flock\", l: dlock.get(r.d) })",
@@ -336,7 +336,7 @@
     {
       "name": "mutant-trim-before-own-count",
       "base": "disk-has-room",
-      "mirrors": "kv_spill_io.h:720-721: Trim before ScanExistingFiles, so own is 0",
+      "mirrors": "kv_spill_io.h:771-772: Trim before ScanExistingFiles, so own is 0",
       "replace": [
         {
           "from": "pure def ownArg(r: Proc): int = if (r.after == \"hold\") 0 else r.own",
@@ -350,7 +350,7 @@
     {
       "name": "mutant-start-keeps-own-over-cap",
       "base": "fix-f1",
-      "mirrors": "kv_spill_io.h:723 without EnforceDiskCapLocked(0)",
+      "mirrors": "kv_spill_io.h:774 without EnforceDiskCapLocked(0)",
       "replace": [
         {
           "from": "else if (r.own + total > CAP) {",
@@ -364,7 +364,7 @@
     {
       "name": "mutant-start-stays-over-cap-on-disk",
       "base": "old-files-over-cap",
-      "mirrors": "kv_spill_io.h:723 without EnforceDiskCapLocked(0): the same mistake, seen on the disk",
+      "mirrors": "kv_spill_io.h:774 without EnforceDiskCapLocked(0): the same mistake, seen on the disk",
       "replace": [
         {
           "from": "else if (r.own + total > CAP) {",

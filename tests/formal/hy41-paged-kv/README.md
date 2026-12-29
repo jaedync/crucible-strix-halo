@@ -11,7 +11,7 @@ That part checks the shared byte budget, eviction order, and links between check
 TLC checks every reachable order of events inside the bounds of each configuration.
 A C++ harness replays the model traces on the real C++ headers under ASan and UBSan.
 
-**State:** The model matches commit `7810208` (#523), with the changes of #297 and #375 to the eviction of cold pages. It includes fixes H1, H1b, M1, H2, and H3/H3b of #477 and the shared checkpoint budget of #491.
+**State:** The model is synced to commit `e4dc421` (including `#297`, `#375`, `#477`, `#491`, `#523`, `#590`, and `#597`). `#590` and `#597` added in-flight upgrade ticket tracking and exception-safe `CompleteSpills` while preserving all modeled invariants.
 Checked on 2026-12-27 and 2026-12-28 with Quint 0.33.1 and TLC (CPU-only).
 Only a part of the TLC checks ran on this model. The table in Results names the model of each run.
 #492 limits how often memory pressure shrinks the pool. The model lets a shrink occur at any time, so its rules stay the same.
@@ -182,10 +182,10 @@ Each `defect-*` check fails TLC when its `FIX_*` switch is set to `false`.
   - The order in which a shrink evicts the branches of an expired fork, or of a cold fork that goes to the disk. The code starts with the last added child (`kv_page_pool_segments.h:235-246`), and the model takes the deepest pages first. The order changes only which free page comes next.
   - The stack depth. `EvictColdSubtree` is a loop because a chain can have thousands of pages. The chains of the model have at most three.
   - A mutant for two equal uses in the two lists of cold leaves. The model has the rule of the code (`kv_page_pool.h:1086-1090`), but no check depends on it.
-  - A scan while a tail does not know its page (`host_checkpoint_store.h:153`). The model has the rule, but no configuration, no trace and no guard reaches it, and no mutant tests it.
+  - A scan while a tail does not know its page (`host_checkpoint_store.h:156`). The model has the rule, but no configuration, no trace and no guard reaches it, and no mutant tests it.
   - Wall-clock timers: the pressure backoff, the time between two pressure shrinks (#492), the idle delay, and the one second between two scans. Expand, shrink, scan and OOM transitions fire nondeterministically.
   - The seconds of the age limit. Each step of `ExpireColdPages` expires cold pages up to one use stamp. A page with an older stamp has stayed cold longer.
-  - A copy that fails while a contraction moves pages. The Hy4.1 session then refuses all later work (`hy4flash_backend.h:514`).
+  - A copy that fails while a contraction moves pages. The Hy4.1 session then refuses all later work (`hy4flash_backend.h:529`).
   - `RuntimeSession` speculative draft proposal and verification arithmetic (covered by host unit tests in `tests/hy4flash/test_hy4flash_paged_kv.cc`).
 
 ## Results
@@ -287,7 +287,7 @@ Every safety invariant was broken by at least one model mutant or defect check t
 - **Trace invariants:** All 20 invariants hold in all 11033 states of the 231 traces. The simulator checked them while it made the committed file, and each witness trace broke only its own witness. `check_traces.py` did not run on this file.
 - **Code mutants (`code_mutants.py`):** The file has 84 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_segments.h`, `kv_segment_controller.h`, and `kv_spill_policy.h`. On 2026-12-27, 19 of them ran on this harness: 18 failed as expected, and `pool-reload-keeps-use` survived. `tests/kv_eviction_property_test.cpp` catches that change. The other 65 did not run then. On 2026-12-28 `pool-shrink-expired-last` ran at `7810208` and failed as expected in trace 224. It has the pressure half of the rule that `mutant-expired-pages-last` checks for an idle contraction.
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
-- **Model drift:** In sync with commit `7810208` (all covered files in `fv.json` match `syncCommit`).
+- **Model drift:** In sync with commit `e4dc421` (all covered files in `fv.json` match `syncCommit`).
 
 ## How to run
 

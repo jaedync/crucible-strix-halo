@@ -1,7 +1,7 @@
 {
   "spec": "httpReplyOwnership.qnt",
   "quint": "0.33.1",
-  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "invariants": [
     "oneHead",
     "oneEnd",
@@ -262,7 +262,7 @@
     {
       "name": "mutant-head-before-grammar",
       "base": "code-one",
-      "mirrors": "rust/crucible-server/src/handler.rs:1017 with `true` in place of `requested(&request).is_none()`",
+      "mirrors": "rust/crucible-server/src/handler.rs:1018 with `true` in place of `requested(&request).is_none()`",
       "replace": [
         {
           "from": "val early = x.grammar != \"explicit\"",
@@ -276,7 +276,7 @@
     {
       "name": "mutant-head-twice",
       "base": "code-one",
-      "mirrors": "rust/crucible-server/src/response.rs:421 without `|| self.headers_sent`",
+      "mirrors": "rust/crucible-server/src/response.rs:422 without `|| self.headers_sent`",
       "replace": [
         {
           "from": "if (x.stream and not(x.head)) {",
@@ -290,7 +290,7 @@
     {
       "name": "mutant-json-in-stream",
       "base": "code-one",
-      "mirrors": "rust/crucible-server/src/handler.rs:823 with `false` in place of the state of the head",
+      "mirrors": "rust/crucible-server/src/handler.rs:824 with `false` in place of the state of the head",
       "replace": [
         {
           "from": "val started = x.head",
@@ -332,7 +332,7 @@
     {
       "name": "mutant-no-done",
       "base": "code-one",
-      "mirrors": "rust/crucible-server/src/response.rs:1144 without the `[DONE]` event",
+      "mirrors": "rust/crucible-server/src/response.rs:1145 without the `[DONE]` event",
       "replace": [
         {
           "from": "else { ...finishReply(if (x.stream) x else status(x, 200)), pc: \"closing\"",
@@ -346,7 +346,7 @@
     {
       "name": "mutant-no-settle",
       "base": "code-one",
-      "mirrors": "rust/crucible-server/src/handler.rs:1182 without the `?` that ends a cancelled request",
+      "mirrors": "rust/crucible-server/src/handler.rs:1183 without the `?` that ends a cancelled request",
       "replace": [
         {
           "from": "become(r, if (seen(x)) fails(released, \"gone\") else { ...released, pc: \"deliver\"",
@@ -392,7 +392,7 @@
     {
       "name": "mutant-cancel-forgotten",
       "base": "code-one",
-      "mirrors": "rust/crucible-server/src/handler.rs:827 without the `if cancelled` arm",
+      "mirrors": "rust/crucible-server/src/handler.rs:828 without the `if cancelled` arm",
       "replace": [
         {
           "from": "if (seen(x) and not(fault)) \"e499\" else x.err",
@@ -476,7 +476,7 @@
     {
       "name": "mutant-jobs-run-on",
       "base": "code-without-panic",
-      "mirrors": "rust/crucible-server/src/handler.rs:844-846 without the cancel loop",
+      "mirrors": "rust/crucible-server/src/handler.rs:845-847 without the cancel loop",
       "replace": [
         {
           "from": "cancelled: true, events: [] }",
@@ -508,7 +508,7 @@
     {
       "name": "mutant-choice-writes-head",
       "base": "code-choices",
-      "mirrors": "rust/crucible-server/src/response.rs:424-427 without the choice branch, on a ChoiceConn that forwards the head",
+      "mirrors": "rust/crucible-server/src/response.rs:425-428 without the choice branch, on a ChoiceConn that forwards the head",
       "replace": [
         {
           "from": "(m == \"frame\" or m == \"end\") show(y)",
@@ -522,7 +522,7 @@
     {
       "name": "mutant-choice-writes-done",
       "base": "code-choices",
-      "mirrors": "rust/crucible-server/src/response.rs:1131-1134 without the return of a choice",
+      "mirrors": "rust/crucible-server/src/response.rs:1132-1135 without the return of a choice",
       "replace": [
         {
           "from": "(m == \"frame\" or m == \"end\") show(y)",
@@ -536,7 +536,7 @@
     {
       "name": "mutant-frame-after-done",
       "base": "code-choices",
-      "mirrors": "rust/crucible-server/src/response.rs:1131-1134 without the return of a choice, seen by the sibling",
+      "mirrors": "rust/crucible-server/src/response.rs:1132-1135 without the return of a choice, seen by the sibling",
       "replace": [
         {
           "from": "(m == \"frame\" or m == \"end\") show(y)",

@@ -14,7 +14,7 @@
     "noOrphanTicket",
     "cancelNeverFencesRoute"
   ],
-  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "covers": [
     {
       "path": "engine/serve/pd_usb4.h",

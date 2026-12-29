@@ -6,7 +6,9 @@ Matching tags must mean that the binary and its plugins belong to the same relea
 A live cache ref must name a complete snapshot.
 A process can stop between two successful renames. A later check can then report success for a mixed installation or an incomplete download.
 
-[The model](stageSwap.qnt) separates the proposed protocol (`fixed`) from the Rust behavior at `ad6ea3a8aa3a46292ed59c295455892b8e69f36c` (`AT_SYNC`).
+[The model](stageSwap.qnt) separates the target protocol (`fixed`, synced to `e4dc421` after `#606`) from the pre-`#606` Rust behavior at `ad6ea3a8aa3a46292ed59c295455892b8e69f36c` (`AT_SYNC`).
+PR `#606` implemented all five bundle-update protocol rules and three snapshot-cache rules (`sync-pending`, `sync-fallback`, and `sync-promotion`).
+Two snapshot-recovery checks (`sync-short-copy` and `sync-missing-file`) remain modeled gaps for non-empty shard copy length and optional snapshot files.
 [The check record](fv.json) lists the source files and the exact changes for each check.
 Quint 0.33.1 describes each step. TLC explores every reachable state within the bounds and reports a short counterexample on failure.
 
@@ -40,43 +42,32 @@ The results cover process crashes in the model. Rust conformance and power loss 
 The four `mutant_` switches in Quint use underscores. Check names use hyphens, as the record format requires.
 The early publication mutant moves the ref rename ahead of directory activation and its parent sync. It tests visibility, not loss of unsynced data.
 
-## Counterexamples in the source model
+## Historical counterexamples (`AT_SYNC` at `ad6ea3a`) and status at `e4dc421`
 
 Paths below start at `rust/crucible-server/src/cli/`. The rollback and creation checks start with an ordinary upgrade. The fallback check starts with a live ref to the same commit.
 These start states separate the failures. The `fixed` check covers every start state.
 TLC stops at the first bad state. A crash at that boundary preserves the visible names.
 
-### Bundle update
+### Bundle update (implemented in `#606`)
 
-1. **`sync-forward`.** Replace the first plugin before `release.json` (`self_update.rs:1093-1101`). Both tags still say `N-1`. The plugin already contains `N`. The check at lines 736-742 sees no mismatch.
-2. **`sync-rollback`.** Fail verification after the binary swap. Remove the addition, then restore the binary and record before the existing plugins (lines 680-698, 1243-1250). Both old tags match while the plugins still contain new bytes.
-3. **`sync-created`.** Add a plugin without a backup. Crash before the binary swap. Retry the same tag. The digest matches, so the updater skips the file (lines 1052-1067). Fail the second verification. Rollback leaves the plugin on disk because the process lost its list.
-4. **`sync-shared-prev`.** Start with identical plugin bytes in two releases and a backup from `N-2`. The upgrade permits adoption (lines 960-961, 1054-1058). A later error restores the unrelated plugin.
-5. **`sync-queued-updater`.** Start a second updater before the first finishes. The second process keeps its old version through confirmation (lines 880-883, 917-945). After it acquires the lock, it adopts the first update's backups. A failed verification restores the old binary.
+1. **`sync-forward` (fixed in `#606`).** Pre-`#606` code replaced plugins before `release.json`, leaving both old tags matching. `self_update.rs:1201-1237` now publishes a new `release.json` before plugin swaps on upgrade and after plugin swaps on repair.
+2. **`sync-rollback` (fixed in `#606`).** Pre-`#606` code restored the binary and record before existing plugins. `self_update.rs:642-696` now restores the binary first, stops if that restore fails, removes created plugins, restores backed-up plugins, and restores `release.json` only if every plugin operation succeeds.
+3. **`sync-created` (fixed in `#606`).** Pre-`#606` code tracked new plugins only in memory. `self_update.rs:980-1064,1219-1230` now writes a durable `.crucible-update-created.json` journal before the first rename of a new plugin and removes omitted additions on retarget.
+4. **`sync-shared-prev` (fixed in `#606`).** Pre-`#606` code adopted an unrelated `.prev` when two releases shared identical plugin bytes. `self_update.rs:1102-1140` now verifies each recovered backup against the original bundle manifest SHA-256 before the first swap.
+5. **`sync-queued-updater` (fixed in `#606`).** Pre-`#606` code kept the pre-lock version through confirmation. `self_update.rs:936-951` now reads the live binary version again under the exclusive update lock and exits cleanly when a peer finished the update.
 
-**Proposal.** Read the installed version again under the lock. Save the adoption decision once.
-Validate each backup against the original bundle. Rebuild the rollback list before the first swap.
-Preserve those backups across a retry to another tag.
-Write `release.json` first, then the plugins, then `crucible`. Write a durable `.created` entry before the first rename of a new plugin. The `journal` bit represents that entry.
+### Snapshot cache (`#606` status and remaining recovery checks)
 
-Restore the binary first. Stop if that restore fails.
-Remove new plugins, then restore the other plugins. Restore the record only if all plugin operations succeed.
-Retain the journal after a failed rollback. Retire it after success or when the new binary establishes a complete installation on restart.
-
-### Snapshot cache
-
-Two pulls can both miss the cache before either takes `.pull.lock` (`hf_hub.rs:1344-1347,1382-1393,1418-1429`).
+Two pulls can both miss the cache before either takes `.pull.lock` (`hf_hub.rs:1337-1374,1389-1436`).
 The second can therefore start its locked work after the first publishes a ref.
 
-1. **`sync-pending`.** Keep the live ref at `C1`. Write `C2` to `.pending`, activate `C2` and crash. An online hit returns `C1`. The existing ref prevents promotion (`stage_swap.rs:187-201`, `hf_hub.rs:1351-1356`).
-2. **`sync-fallback`.** Start with a live ref to `C2`. If exchange is unavailable, move that directory to `.old` (`stage_swap.rs:343-344`). The ref points to a missing directory until the next rename.
-3. **`sync-promotion`.** Read and check pending `C1` without a live ref. A writer replaces the pending file with `C2` and crashes before activation. The reader locks and promotes the new file without checking its target (`hf_hub.rs:815`, `stage_swap.rs:199-208`).
-4. **`sync-short-copy`.** Interrupt a copy after a nonempty prefix of an Engram shard. Recovery accepts the shard and can publish the snapshot (`stage_swap.rs:239-245,407-415,506-509`, `hf_hub.rs:599-601`).
-5. **`sync-missing-file`.** Link all required assets, then crash before the last optional file. For example, the inventory check can pass without `tokenizer_config.json` (`hf_hub.rs:711-762,1314-1327`). Recovery can publish this directory.
+1. **`sync-pending` (fixed in `#606`).** Pre-`#606` code skipped pending ref promotion when a live ref existed. `stage_swap.rs:219-243` and `hf_hub.rs:1345-1361` now resolve pending refs under `.pull.lock` even when a live ref is present.
+2. **`sync-fallback` (fixed in `#606`).** Pre-`#606` code moved a live directory to `.old` before renaming the stage when atomic exchange was unavailable. `stage_swap.rs:413-475` now reuses a complete destination directory and syncs its parent when `renameat2(RENAME_EXCHANGE)` is unavailable.
+3. **`sync-promotion` (fixed in `#606`).** Pre-`#606` code promoted a pending file without re-validating its target under the lock. `stage_swap.rs:219-243` now reads and validates the current pending target under `.pull.lock` before promotion and removes only the pending file when invalid.
+4. **`sync-short-copy` (open).** Interrupting a cross-device copy after a nonempty prefix of an Engram shard leaves a nonempty file. `stage_swap.rs:278-284,528-540,625-663` and `hf_hub.rs:599-601` check only that the shard is nonempty during recovery.
+5. **`sync-missing-file` (open).** Crashing before linking the last optional file leaves required assets complete without optional metadata such as `tokenizer_config.json` (`hf_hub.rs:711-764,1314-1327`, `stage_swap.rs:528-540`).
 
-**Proposal.** Reuse a complete, referenced destination if atomic exchange is unavailable.
-Check all file names and copy lengths before recovery. Under the lock, read and validate the current pending target.
-Promote a complete target over the live ref. Otherwise remove only the pending file. Return the selected snapshot.
+**Remaining recovery target.** Check copied shard lengths and optional snapshot files before recovery accepts a staged directory.
 
 ## Bounds and assumptions
 

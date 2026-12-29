@@ -14,7 +14,7 @@
     "noOrphanStaging",
     "stopFinishesJobs"
   ],
-  "syncCommit": "4ea1f8d",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "covers": [
     {
       "path": "engine/runtime/kv_spill_io.h",
@@ -148,7 +148,7 @@
     {
       "name": "mutant-start-forgets-files",
       "base": "fix-f6",
-      "mirrors": "kv_spill_io.h:1074-1081 without the map entries: a start keeps the files and does not list them",
+      "mirrors": "kv_spill_io.h:1128-1135 without the map entries: a start keeps the files and does not list them",
       "replace": [
         {
           "from": "up' = true, lru' = { ...q, gone: Set() },",
@@ -162,7 +162,7 @@
     {
       "name": "mutant-failed-reload-keeps-entry",
       "base": "fix-f6",
-      "mirrors": "kv_spill_io.h:1186 without ForgetDiskEntryLocked on a failed reload",
+      "mirrors": "kv_spill_io.h:1242 without ForgetDiskEntryLocked on a failed reload",
       "replace": [
         {
           "from": "else if (removes) drop(lru, c.key) else lru",
@@ -176,7 +176,7 @@
     {
       "name": "mutant-no-digest-check",
       "base": "fix-f3",
-      "mirrors": "kv_spill_io.h:1278-1281 without the SHA-256 compare",
+      "mirrors": "kv_spill_io.h:1355-1358 without the SHA-256 compare",
       "replace": [
         {
           "from": "val verified = c.got == \"good\"",
@@ -190,7 +190,7 @@
     {
       "name": "mutant-success-without-write",
       "base": "fix-f3",
-      "mirrors": "kv_spill_io.h:1323 with ok = true for each job",
+      "mirrors": "kv_spill_io.h:1400 with ok = true for each job",
       "replace": [
         {
           "from": "done.append({ id: w.id, ok: w.ok })",
@@ -204,7 +204,7 @@
     {
       "name": "mutant-release-ignores-pending-spills",
       "base": "fix-f3",
-      "mirrors": "kv_spill_policy.h:213-216: the controller frees every spilling page, including pages with pending writes",
+      "mirrors": "kv_spill_policy.h:222-236: the controller frees every spilling page, including pages with pending writes",
       "replace": [
         {
           "from": "freed' = freed.union(done.indices().map(i => done[i].id))",
@@ -218,7 +218,7 @@
     {
       "name": "mutant-page-before-pending",
       "base": "fix-f3",
-      "mirrors": "kv_spill_policy.h:48 with HasPage before HasPendingPage",
+      "mirrors": "kv_spill_policy.h:50 with HasPage before HasPendingPage",
       "replace": [
         {
           "from": "pure val PENDING_FIRST = true ",
@@ -232,7 +232,7 @@
     {
       "name": "mutant-pending-ignores-write-in-progress",
       "base": "fix-f3",
-      "mirrors": "kv_spill_io.h:869-870 without the writing_ test",
+      "mirrors": "kv_spill_io.h:920-921 without the writing_ test",
       "replace": [
         {
           "from": "(x.pc != \"wait\" and x.pc != \"exit\" and x.key == k) or",
@@ -246,7 +246,7 @@
     {
       "name": "mutant-no-recheck",
       "base": "fix-f3",
-      "mirrors": "kv_spill_policy.h:49 without `prune_recheck = true`",
+      "mirrors": "kv_spill_policy.h:51 without `prune_recheck = true`",
       "replace": [
         {
           "from": "ckpt' = if (seen) \"check\" else \"none\"",
@@ -260,7 +260,7 @@
     {
       "name": "mutant-full-disk-leaves-staging",
       "base": "fix-f3",
-      "mirrors": "kv_spill_io.h:1243 without unlinkat",
+      "mirrors": "kv_spill_io.h:1305 without unlinkat",
       "replace": [
         {
           "from": "staged' = if (room) staged else staged.exclude(Set(w.key))",
@@ -274,7 +274,7 @@
     {
       "name": "mutant-restart-leaves-staging",
       "base": "fix-f3",
-      "mirrors": "kv_spill_io.h:1051-1054 without unlinkat",
+      "mirrors": "kv_spill_io.h:1108-1111 without unlinkat",
       "replace": [
         {
           "from": "staged' = Set(),\n      up' = true, lru'",
@@ -288,7 +288,7 @@
     {
       "name": "mutant-record-skips-cap",
       "base": "fix-f3",
-      "mirrors": "kv_spill_io.h:1147 without EnforceDiskCapLocked(bytes)",
+      "mirrors": "kv_spill_io.h:1204 without EnforceDiskCapLocked(bytes)",
       "replace": [
         {
           "from": "push(enforce(drop(q, k), 1), k)",
@@ -302,7 +302,7 @@
     {
       "name": "mutant-eviction-leaves-file",
       "base": "fix-f3",
-      "mirrors": "kv_spill_io.h:1121 without unlinkat",
+      "mirrors": "kv_spill_io.h:1177 without unlinkat",
       "replace": [
         {
           "from": "file' = KEYS.mapBy(k => if (q.gone.contains(k)) \"none\" else renamed.get(k))",
@@ -316,7 +316,7 @@
     {
       "name": "mutant-stop-drops-queue",
       "base": "fix-f3",
-      "mirrors": "kv_spill_io.h:1292 with `if (stop_) return`",
+      "mirrors": "kv_spill_io.h:1369 with `if (stop_) return`",
       "replace": [
         {
           "from": "    queue.length() == 0,\n",

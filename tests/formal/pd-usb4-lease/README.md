@@ -5,7 +5,7 @@ Parent: [tests/formal/README.md](../README.md).
 A Quint model of the prefill-decode (PD) ticket and of the lease of the USB4 lanes. TLC checks each order of events inside the
 bounds. A replay runs the same event orders against the real C++ code.
 
-- Base: commit `f437a2a` (synced from `5a01147` after `#566`). TLC checked the model on 2026-12-26 with Quint 0.33.1 on Linux 7.3.5. Conformance replay passed on 2026-12-28.
+- Base: commit `e4dc421` (synced from `f437a2a` after `#544`, `#575`, and `#584`). TLC checked the model on 2026-12-26 with Quint 0.33.1 on Linux 7.3.5. Conformance replay passed on 2026-12-28.
 - Result: all 31 model checks give the result that the record expects.
 - The model found three defects (F1 to F3) in commit `8cb5bf2`. Commit `5154027` closes F1, and closes F2 on the receiver. F3 is open.
 
@@ -165,7 +165,7 @@ The model leaves these out:
   prefix cache can hold a part longer. Then a reservation waits longer, and the credit stays within the budget.
 - The parts of the cleanup after a throw. The model does the fence, the close, the erase and the release in one step. A reservation that
   comes between them in the code sees more credit in use, and it waits.
-- An `Open` that fails after its claim. `CanAdmitRequest` checks for room before the claim (`batch_session_open.h:85-90`).
+- An `Open` that fails after its claim. `CanAdmitRequest` checks for room before the claim (`batch_session_open.h:86-91`).
 - A base that is claimed near the end of its 10 minutes. In the model a claimed base always expires before the other entries.
 - A `Claim` of an expired entry. The code keeps the name in `seen_` until the next sweep, so a new reservation with this name waits for
   up to 1 second (`pd_native.h:552-556`).

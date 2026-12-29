@@ -255,8 +255,8 @@ module pdLease {
     val x = { ...s, d: { ...d, ctl: d.ctl.tail() } }
     become(if (c.op == "reserve") x.reserve(c.t) else x.cancel(c.t)),
   }
-  // Open: Claim (pd_native.h:541-565, batch_session_open.h:79-111), then Lease::claim (admit.rs:556-561, pd.rs:521-523).
-  // A ticket that expired gives an ordinary local open (batch_session_open.h:101-108).
+  // Open: Claim (pd_native.h:541-565, batch_session_open.h:80-112), then Lease::claim (admit.rs:556-561, pd.rs:521-523).
+  // A ticket that expired gives an ordinary local open (batch_session_open.h:102-109).
   pure def claim(x: State, t: str): State = {
     val ready = x.r.staged.get(t)
     if (ready.a == 0) x
