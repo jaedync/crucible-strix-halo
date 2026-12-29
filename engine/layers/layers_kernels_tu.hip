@@ -7,3 +7,4 @@
 #include "prefill_ple.h"
 #include "ablation_device.h"
 #include "lm_head_lora_device.h"
+#include "peft_lora_device.h"
