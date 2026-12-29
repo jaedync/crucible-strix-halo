@@ -343,6 +343,36 @@ int Engine::PrefillFirstRow(int R, bool predict, int keep, const std::string& du
   return PruneFirstRow(R,predict,keep,kPrefillPruneAlign);
 }
 
+#ifdef QWEN4_MODEL_TARGET
+void Engine::CaptureDFlashTapSink(int target_layer, const void* X, int R, bool x_fp16) const {
+  if (!dflash_tap_sink_) return;
+  const int slot = qwen4::DFlashAuxSlot(target_layer);
+  if (slot < 0) return;
+  const int skip = std::clamp(dflash_tap_skip_, 0, R);
+  const int count = R - skip;
+  if (count <= 0) return;
+  if (count > dflash_tap_cap_) throw std::logic_error("DFlash tap sink row overflow");
+  const void* src = x_fp16
+      ? static_cast<const void*>(static_cast<const __half*>(X) + size_t(skip) * kHidden)
+      : static_cast<const void*>(static_cast<const float*>(X) + size_t(skip) * kHidden);
+  if (x_fp16) qwen4::DFlashCaptureMixedKernel<true><<<dim3(kHidden / 256, count), 256>>>(src, dflash_tap_sink_, slot, count);
+  else qwen4::DFlashCaptureMixedKernel<false><<<dim3(kHidden / 256, count), 256>>>(src, dflash_tap_sink_, slot, count);
+}
+
+void Engine::CapturePrefillMixedTap(int li, int R, bool half_x) {
+  if (li <= 0 || li >= kLayers || qwen4::DFlashAuxSlot(li - 1) < 0) return;
+  if (dflash2_ && prefill_draft_skip_ < R) {
+    const void* src = half_x
+        ? static_cast<const void*>(pf_x_ + size_t(prefill_draft_skip_) * kHidden)
+        : static_cast<const void*>(x_ + size_t(prefill_draft_skip_) * kHidden);
+    dflash2_->CaptureMixed(li - 1, src, R - prefill_draft_skip_, half_x, true);
+  }
+  if (dflash_tap_sink_) {
+    CaptureDFlashTapSink(li - 1, half_x ? static_cast<const void*>(pf_x_) : static_cast<const void*>(x_), R, half_x);
+  }
+}
+#endif
+
 void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, int pos0, bool cache_only,
                           int first) {
   const int sli = StateLayer(li);
@@ -356,12 +386,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   const bool h_fp16=UseFp16PrefillH(R);
   HcRead(L.hca,R,!cache_only,half_x ? pf_x_ : nullptr,half_x,PrefillH(R),PrefillHStride(R),0,h_fp16); Mark("hc_mix");
 #ifdef QWEN4_MODEL_TARGET
-  if (li > 0 && li < kLayers && dflash2_ && prefill_draft_skip_ < R && qwen4::DFlashAuxSlot(li - 1) >= 0) {
-    const void* src = half_x
-        ? static_cast<const void*>(pf_x_ + size_t(prefill_draft_skip_) * kHidden)
-        : static_cast<const void*>(x_ + size_t(prefill_draft_skip_) * kHidden);
-    dflash2_->CaptureMixed(li - 1, src, R - prefill_draft_skip_, half_x, true);
-  }
+  CapturePrefillMixedTap(li, R, half_x);
 #endif
   const auto lin=[&](const char* n) { Mark(n); };
   const bool bf16_attn = L.attn ? L.qsa.k.IsBf16() : L.gdn.qkv.IsBf16();
