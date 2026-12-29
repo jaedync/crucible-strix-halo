@@ -8,7 +8,7 @@ The image holds no model. Mount an EXL3 pack as a volume.
 Pull a prebuilt runtime image for gfx1151 from GitHub Container Registry instead of building from source:
 
 ```sh
-podman pull ghcr.io/jaedync/crucible-strix-halo:v0.62.0
+podman pull ghcr.io/jaedync/crucible-strix-halo:v0.63.0
 ```
 
 [Dockerfile.ghcr](../Dockerfile.ghcr) packages the verified release archive (`crucible` and all eight gfx1151 plugins) on `ubuntu:24.04` with `amdrocm-runtime10.2` (ROCm 10.2).
@@ -28,7 +28,7 @@ podman run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models:ro \
   -p 127.0.0.1:8790:8790 \
-  ghcr.io/jaedync/crucible-strix-halo:v0.62.0 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.63.0 \
   /models --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
@@ -45,7 +45,7 @@ docker run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$CKPT":/models:ro \
   -p 127.0.0.1:8790:8790 \
-  ghcr.io/jaedync/crucible-strix-halo:v0.62.0 \
+  ghcr.io/jaedync/crucible-strix-halo:v0.63.0 \
   /models --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
@@ -58,7 +58,7 @@ docker run --rm --name crucible \
 - Add `--user "$(id -u):$(id -g)"` with Docker to run as your non-root host user.
 - All files under `/opt/crucible` are world-readable, and the binary and plugins are world-executable. Non-root runs need no write access to `/opt/crucible`.
 - On SELinux-enforcing hosts (Fedora, Fedora Atomic, Bazzite, RHEL), append `,z` to every bind mount (for example `-v "$CKPT":/models:ro,z` and `-v ~/.config/crucible/api-key:/run/crucible-api-key:ro,z`).
-- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.62.0` with `ghcr.io/jaedync/crucible-strix-halo:v0.62.0`.
+- For the Flash-Next speed-table options, see [Run](#run). Replace `crucible:v0.63.0` with `ghcr.io/jaedync/crucible-strix-halo:v0.63.0`.
 
 ## Tested setup
 
@@ -69,7 +69,7 @@ docker run --rm --name crucible \
 | Host ROCm | None. ROCm is only in the image. |
 | Image ROCm | 10.2 (build: `rocm/dev-ubuntu-24.04:10.2.0-full`, run: `ubuntu:24.04` with `amdrocm-runtime10.2`) |
 | Docker | 29.1.3 |
-| Crucible | `v0.62.0` (`CRUCIBLE_VERSION` default; initial Ubuntu 26.04.1 host GPU check ran `v0.32.0`, pack `4.05bpw_h6_ng6`) |
+| Crucible | `v0.63.0` (`CRUCIBLE_VERSION` default; initial Ubuntu 26.04.1 host GPU check ran `v0.32.0`, pack `4.05bpw_h6_ng6`) |
 
 Each release image build checks `ldd` across `crucible` and all eight plugins.
 The GHCR release workflow also runs a non-root container smoke test (`crucible setup --check` on ROCm 10.2) before publishing.
@@ -77,7 +77,7 @@ The GHCR release workflow also runs a non-root container smoke test (`crucible s
 ## Build
 
 ```sh
-docker build -t crucible:v0.62.0 .
+docker build -t crucible:v0.63.0 .
 ```
 
 The Docker build uses the tag in `CRUCIBLE_VERSION`. You can build the image on a CPU.
@@ -99,12 +99,12 @@ These build arguments change the defaults:
 
 | Argument | Default | Content |
 |---|---|---|
-| `CRUCIBLE_VERSION` | `v0.62.0` | The release tag to build |
+| `CRUCIBLE_VERSION` | `v0.63.0` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
 | `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | Digest-pinned base image for the engine build stage |
 | `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | Digest-pinned runtime base image; verifies AMD's HTTPS signing key before installing `amdrocm-runtime10.2` |
 
-Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.62.0 .`
+Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.63.0 .`
 
 ## Model
 
@@ -138,7 +138,7 @@ docker run --rm --name crucible \
   -e CRUCIBLE_EXACT_RESUME=1 -e CRUCIBLE_TWIN=1 \
   -v "$CKPT":/models/pack:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.62.0 \
+  crucible:v0.63.0 \
   /models/pack --host 0.0.0.0 --port 8790 --streams 4 --ctx 262144 --prefill 4096 \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 --vision
 ```
@@ -213,7 +213,7 @@ docker run --rm \
   -v "$CKPT":/models/pack:ro \
   -v ~/.config/crucible/api-key:/run/crucible-api-key:ro \
   -p 8790:8790 \
-  crucible:v0.62.0 \
+  crucible:v0.63.0 \
   /models/pack --host 0.0.0.0 --port 8790 --ctx 32768 --api-key-file /run/crucible-api-key
 ```
 
@@ -256,7 +256,7 @@ docker run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$QWEN4_CKPT":/models/qwen4:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.62.0 \
+  crucible:v0.63.0 \
   /models/qwen4 --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 
