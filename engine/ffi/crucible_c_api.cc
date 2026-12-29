@@ -42,7 +42,8 @@ struct crucible_serve {
   bool sink_threw = false;        // during the current call
   int32_t ended = CRUCIBLE_OK;    // the status that ended the loop; CRUCIBLE_OK while it runs
   int exit_status = 0;            // the CLI's exit status once the loop ended
-  std::string ended_message;      // last_error of the end
+  std::string ended_message;      // last_error of the end (empty when ended_fallback holds a static literal)
+  const char* ended_fallback = "";
 };
 
 struct crucible_session {
@@ -65,39 +66,121 @@ constexpr int kMaxEvery = 47;                      // the layer interval limit o
 constexpr int kMaxMtpWindow = 262144;
 constexpr int kMaxSlots = 16;
 
-thread_local std::string last_error;
+struct LastErrorState {
+  std::string dynamic;
+  const char* fallback = "";  // non-owning static literal used when dynamic is empty (never allocates)
+};
 
-int32_t Fail(int32_t status, std::string message) {
-  last_error = std::move(message);
+thread_local LastErrorState last_error_state;
+
+void SetLastErrorStatic(const char* literal) noexcept {
+  last_error_state.dynamic.clear();
+  last_error_state.fallback = literal ? literal : "";
+}
+
+std::string_view LastErrorView() noexcept {
+  if (!last_error_state.dynamic.empty()) return last_error_state.dynamic;
+  return last_error_state.fallback ? std::string_view(last_error_state.fallback) : std::string_view();
+}
+
+void SetLastErrorCopy(const char* text, const char* fallback) noexcept {
+  if (!text || !*text) {
+    SetLastErrorStatic(fallback);
+    return;
+  }
+  try {
+    last_error_state.dynamic.assign(text);
+    last_error_state.fallback = "";
+  } catch (...) {
+    SetLastErrorStatic(fallback);
+  }
+}
+
+// Only for string literals (static storage duration); never allocates and never throws under OOM.
+template <size_t N>
+int32_t Fail(int32_t status, const char (&literal)[N]) noexcept {
+  SetLastErrorStatic(literal);
+  return status;
+}
+
+int32_t FailPrefixed(int32_t status, const char* prefix, std::string_view detail,
+                     const char* oom_fallback) noexcept {
+  try {
+    std::string combined;
+    combined.reserve(std::strlen(prefix) + detail.size());
+    combined.append(prefix);
+    combined.append(detail);
+    last_error_state.dynamic = std::move(combined);
+    last_error_state.fallback = "";
+  } catch (...) {
+    SetLastErrorStatic(oom_fallback);
+  }
+  return status;
+}
+
+int32_t FailSuffixed(int32_t status, std::string_view detail, const char* suffix,
+                     const char* oom_fallback) noexcept {
+  try {
+    std::string combined;
+    combined.reserve(detail.size() + std::strlen(suffix));
+    combined.append(detail);
+    combined.append(suffix);
+    last_error_state.dynamic = std::move(combined);
+    last_error_state.fallback = "";
+  } catch (...) {
+    SetLastErrorStatic(oom_fallback);
+  }
+  return status;
+}
+
+int32_t FailWithInt(int32_t status, const char* prefix, int value, const char* oom_fallback) noexcept {
+  try {
+    std::string combined(prefix);
+    combined.append(std::to_string(value));
+    last_error_state.dynamic = std::move(combined);
+    last_error_state.fallback = "";
+  } catch (...) {
+    SetLastErrorStatic(oom_fallback);
+  }
   return status;
 }
 
 // A token for each thread. Linux gives the std::thread::id of an ended thread to a new thread; a token is never reused.
-uint64_t ThreadToken() {
+uint64_t ThreadToken() noexcept {
   static std::atomic<uint64_t> next{0};
   thread_local const uint64_t token = ++next;
   return token;
 }
 
-// Status for an exception from engine work. A failed call on a session that is now poisoned reports POISONED.
-int32_t MapException(std::exception_ptr error) {
+// Status for an exception from engine work. Always overwrites TLS last_error without throwing, even under OOM.
+int32_t MapException(std::exception_ptr error) noexcept {
   try {
     std::rethrow_exception(error);
   } catch (const crucible::FatalError& fatal) {
     switch (fatal.Kind()) {
-      case crucible::FatalKind::kDevice: return Fail(CRUCIBLE_E_DEVICE, fatal.what());
-      case crucible::FatalKind::kSwitch: return Fail(CRUCIBLE_E_CONFIG, fatal.what());
-      case crucible::FatalKind::kLoad: return Fail(CRUCIBLE_E_ENGINE, fatal.what());
+      case crucible::FatalKind::kDevice:
+        SetLastErrorCopy(fatal.what(), "HIP error (see stderr)");
+        return CRUCIBLE_E_DEVICE;
+      case crucible::FatalKind::kSwitch:
+        SetLastErrorCopy(fatal.what(), "invalid CRUCIBLE_* configuration switch");
+        return CRUCIBLE_E_CONFIG;
+      case crucible::FatalKind::kLoad:
+        SetLastErrorCopy(fatal.what(), "engine load failure");
+        return CRUCIBLE_E_ENGINE;
     }
-    return Fail(CRUCIBLE_E_UNKNOWN, fatal.what());
+    SetLastErrorCopy(fatal.what(), "unknown fatal engine error");
+    return CRUCIBLE_E_UNKNOWN;
   } catch (const Failure& failure) {
-    return Fail(failure.Status(), failure.what());
+    SetLastErrorCopy(failure.what(), "engine failure");
+    return failure.Status();
   } catch (const std::invalid_argument& failure) {
-    return Fail(CRUCIBLE_E_INVALID_ARGUMENT, failure.what());
+    SetLastErrorCopy(failure.what(), "invalid argument");
+    return CRUCIBLE_E_INVALID_ARGUMENT;
   } catch (const std::bad_alloc&) {
     return Fail(CRUCIBLE_E_OUT_OF_MEMORY, "out of memory");
   } catch (const std::exception& failure) {
-    return Fail(CRUCIBLE_E_ENGINE, failure.what());
+    SetLastErrorCopy(failure.what(), "engine failure");
+    return CRUCIBLE_E_ENGINE;
   } catch (...) {
     return Fail(CRUCIBLE_E_UNKNOWN, "unknown C++ exception");
   }
@@ -111,11 +194,7 @@ int32_t Guarded(F&& body) noexcept {
   try {
     return body();
   } catch (...) {
-    try {
-      return MapException(std::current_exception());
-    } catch (...) {
-      return CRUCIBLE_E_UNKNOWN;  // the message itself could not be stored
-    }
+    return MapException(std::current_exception());
   }
 }
 
@@ -129,11 +208,7 @@ int32_t GuardedFree(F&& body) noexcept {
     return body();
   });
   if (rc == CRUCIBLE_OK && crucible::RecordedDeviceFailures() != before) {
-    try {
-      return Fail(CRUCIBLE_E_DEVICE, "HIP error during the free (see stderr); the handle is freed");
-    } catch (...) {
-      return CRUCIBLE_E_DEVICE;
-    }
+    return Fail(CRUCIBLE_E_DEVICE, "HIP error during the free (see stderr); the handle is freed");
   }
   return rc;
 }
@@ -160,14 +235,26 @@ void WriteOut(T* out, T value) {
   std::memcpy(out, &value, std::min<size_t>(out->struct_size, sizeof(T)));
 }
 
+// Nesting count of active session event callbacks on this thread: callbacks must not reenter the C ABI.
+thread_local size_t event_callback_depth = 0;
+
+class EventCallbackGuard {
+ public:
+  EventCallbackGuard() noexcept { ++event_callback_depth; }
+  ~EventCallbackGuard() { --event_callback_depth; }
+  EventCallbackGuard(const EventCallbackGuard&) = delete;
+  EventCallbackGuard& operator=(const EventCallbackGuard&) = delete;
+};
+
 // Enters an engine call: the owner thread, no nesting. Leaves on destruction.
 class Entry {
  public:
-  explicit Entry(crucible_engine* engine) : engine_(engine) {}
-  int32_t Check() {
+  explicit Entry(crucible_engine* engine) noexcept : engine_(engine) {}
+  int32_t Check() noexcept {
     if (engine_->owner != ThreadToken())
       return Fail(CRUCIBLE_E_WRONG_THREAD, "the engine belongs to the thread that loaded it");
-    if (engine_->in_call) return Fail(CRUCIBLE_E_REENTRANT, "a call from inside an event callback");
+    if (engine_->in_call || event_callback_depth > 0)
+      return Fail(CRUCIBLE_E_REENTRANT, "a call from inside an event callback");
     engine_->in_call = true;
     entered_ = true;
     return CRUCIBLE_OK;
@@ -209,21 +296,24 @@ crucible_event_t ToC(const crucible::ffi::Event& e) {
   return out;
 }
 
-// Delivers the events in order. A request that an event ends leaves the active set before its callback runs. An
-// exception from the callback does not stop the delivery (the backend state already moved on); the call then returns
-// CRUCIBLE_E_UNKNOWN at its end.
-void Deliver(crucible_session* session, const Events& events, crucible_event_cb cb, void* user_data) {
-  for (const auto& event : events) {
-    if (event.kind == CRUCIBLE_EVENT_DONE || event.kind == CRUCIBLE_EVENT_ERROR ||
-        event.kind == crucible::ffi::kEventPaused)
-      session->active.erase(event.request_id);
-    const crucible_event_t c = ToC(event);
-    try {
-      cb(&c, user_data);
-    } catch (...) {
-      session->callback_threw = true;
-    }
+// Delivers one event. A request that an event ends leaves the active set before its callback runs. An exception from
+// the callback does not stop delivery (the backend state already moved on); the call then returns CRUCIBLE_E_UNKNOWN.
+void DeliverOne(crucible_session* session, const crucible::ffi::Event& event, crucible_event_cb cb,
+                void* user_data) noexcept {
+  if (event.kind == CRUCIBLE_EVENT_DONE || event.kind == CRUCIBLE_EVENT_ERROR ||
+      event.kind == crucible::ffi::kEventPaused)
+    session->active.erase(event.request_id);
+  const crucible_event_t c = ToC(event);
+  const EventCallbackGuard guard;
+  try {
+    cb(&c, user_data);
+  } catch (...) {
+    session->callback_threw = true;
   }
+}
+
+void Deliver(crucible_session* session, const Events& events, crucible_event_cb cb, void* user_data) noexcept {
+  for (const auto& event : events) DeliverOne(session, event, cb, user_data);
 }
 
 // The request IDs of a step: 1..16, unique, positive.
@@ -236,13 +326,13 @@ int32_t CheckIds(const uint64_t* ids, size_t n, std::vector<uint64_t>& out) {
   return CRUCIBLE_OK;
 }
 
-// Runs op (inside Guarded) for an engine and, when not NULL, a session. A device failure poisons both: a HIP error that
-// throws, and one that was counted without a throw (HIP_OK_CLEANUP in a destructor, or HIP_OK while an earlier error
-// unwinds the stack). Any other fatal error poisons the session: its call stopped part way.
+// Runs op (inside Guarded) for an engine and, when not NULL, a session. A device failure poisons both before any
+// error formatting (noexcept): a HIP error that throws, one whose formatting OOMs, and one counted without a throw
+// (HIP_OK_CLEANUP in a destructor, or HIP_OK while an earlier error unwinds the stack).
 template <class F>
-int32_t DeviceCall(crucible_engine* engine, crucible_session* session, F&& op) {
+int32_t DeviceCall(crucible_engine* engine, crucible_session* session, F&& op) noexcept {
   const unsigned long recorded = crucible::RecordedDeviceFailures();
-  const auto device_failed = [&] {
+  const auto device_failed = [&]() noexcept {
     engine->poisoned = true;
     if (session) session->poisoned = true;
   };
@@ -254,22 +344,27 @@ int32_t DeviceCall(crucible_engine* engine, crucible_session* session, F&& op) {
     }
     return rc;
   } catch (const crucible::FatalError& fatal) {
+    const bool device_recorded = crucible::RecordedDeviceFailures() != recorded;
     if (session) session->poisoned = true;
+    if (fatal.Kind() == crucible::FatalKind::kDevice || device_recorded) device_failed();
     const int32_t rc = MapException(std::current_exception());
-    if (fatal.Kind() == crucible::FatalKind::kDevice) {
-      device_failed();
-    } else if (crucible::RecordedDeviceFailures() != recorded) {
-      device_failed();
-      return Fail(CRUCIBLE_E_DEVICE, last_error + "; then a HIP error during the cleanup (see stderr)");
+    if (fatal.Kind() != crucible::FatalKind::kDevice && device_recorded) {
+      return FailSuffixed(CRUCIBLE_E_DEVICE, LastErrorView(),
+                          "; then a HIP error during the cleanup (see stderr)",
+                          "HIP error during the cleanup (see stderr)");
     }
     return rc;
   } catch (...) {
+    const bool device_recorded = crucible::RecordedDeviceFailures() != recorded;
+    if (device_recorded) device_failed();
     const int32_t rc = MapException(std::current_exception());
-    if (crucible::RecordedDeviceFailures() != recorded) {
-      device_failed();
-      return Fail(CRUCIBLE_E_DEVICE, last_error + "; then a HIP error during the cleanup (see stderr)");
+    if (device_recorded) {
+      return FailSuffixed(CRUCIBLE_E_DEVICE, LastErrorView(),
+                          "; then a HIP error during the cleanup (see stderr)",
+                          "HIP error during the call (see stderr)");
     }
-    if (session && session->backend->Poisoned()) return CRUCIBLE_E_POISONED;  // keeps the cause in last_error
+    if (session && (session->poisoned || session->backend->Poisoned()))
+      return CRUCIBLE_E_POISONED;  // keeps the cause in last_error
     return rc;
   }
 }
@@ -366,16 +461,32 @@ void DeliverLine(crucible_serve* serve, std::string_view line) {
   }
 }
 
-// The owner thread and no reentrant call on the same handle from inside its sink.
-int32_t ServeEntry(const crucible_serve* serve) {
+// The owner thread and no reentrant call on the same handle from inside a callback. Never allocates so
+// crucible_serve_stop never throws OOM before marking stopped = false.
+int32_t ServeEntry(const crucible_serve* serve) noexcept {
   if (serve->owner != ThreadToken())
     return Fail(CRUCIBLE_E_WRONG_THREAD, "the serve loop belongs to the thread that started it");
-  if (serve->in_sink) return Fail(CRUCIBLE_E_REENTRANT, "a serve-line call from inside the line sink");
+  if (serve->in_sink || event_callback_depth > 0)
+    return Fail(CRUCIBLE_E_REENTRANT, "a serve-line call from inside the line sink");
   return CRUCIBLE_OK;
 }
 
+std::string_view EndedMessageView(const crucible_serve* serve) noexcept {
+  if (!serve->ended_message.empty()) return serve->ended_message;
+  return serve->ended_fallback ? std::string_view(serve->ended_fallback) : std::string_view();
+}
+
+void RestoreEndedLastError(crucible_serve* serve) noexcept {
+  if (!serve->ended_message.empty()) {
+    last_error_state.dynamic = std::move(serve->ended_message);
+    last_error_state.fallback = "";
+  } else {
+    SetLastErrorStatic(serve->ended_fallback);
+  }
+}
+
 // The CLI's exit status of a failure that left a serve backend.
-int ExitStatusOf(std::exception_ptr error) {
+int ExitStatusOf(std::exception_ptr error) noexcept {
   try {
     std::rethrow_exception(error);
   } catch (const crucible::ffi::ServeEnded& ended) {
@@ -387,16 +498,23 @@ int ExitStatusOf(std::exception_ptr error) {
   }
 }
 
-// Runs a serve-line operation of a started loop. A failure that leaves it ends the loop: the C status of a fatal
-// error (as a v1 call), CRUCIBLE_E_POISONED for every other failure, and CRUCIBLE_E_DEVICE for a HIP failure that was
-// counted without a throw. The exit status of the end is kept for crucible_serve_stop.
+// Runs a serve-line operation of a started loop. A failure that leaves it marks serve->ended noexcept before any
+// allocating error formatting: the C status of a fatal error, CRUCIBLE_E_POISONED for every other failure, and
+// CRUCIBLE_E_DEVICE for a counted HIP failure. The exit status of the end is kept for crucible_serve_stop.
 template <class F>
-int32_t ServeOperation(crucible_serve* serve, F&& op) {
+int32_t ServeOperation(crucible_serve* serve, F&& op) noexcept {
   const unsigned long recorded = crucible::RecordedDeviceFailures();
-  const auto end = [&](int32_t status, int exit_status) {
+  const auto end = [&](int32_t status, int exit_status, const char* oom_fallback = "the serve loop ended") noexcept {
     serve->ended = status;
     serve->exit_status = exit_status;
-    serve->ended_message = last_error;
+    try {
+      serve->ended_message.assign(LastErrorView());
+      serve->ended_fallback = "";
+    } catch (...) {
+      serve->ended_message.clear();
+      serve->ended_fallback = (last_error_state.fallback && *last_error_state.fallback) ? last_error_state.fallback
+                                                                                         : oom_fallback;
+    }
     return status;
   };
   int32_t rc = CRUCIBLE_OK;
@@ -404,22 +522,32 @@ int32_t ServeOperation(crucible_serve* serve, F&& op) {
     rc = op(end);
   } catch (...) {
     const std::exception_ptr error = std::current_exception();
+    const bool device_recorded = crucible::RecordedDeviceFailures() != recorded;
     const int exit_status = ExitStatusOf(error);
+    // Mark ended immediately so an allocation failure cannot leave a failed serve loop active.
+    serve->ended = device_recorded ? CRUCIBLE_E_DEVICE : CRUCIBLE_E_POISONED;
+    serve->exit_status = device_recorded ? 1 : exit_status;
     bool fatal = false;
     try {
       std::rethrow_exception(error);
     } catch (const crucible::FatalError&) {
       fatal = true;
     } catch (...) {
+      fatal = false;
     }
     int32_t status = MapException(error);
-    if (!fatal) status = Fail(CRUCIBLE_E_POISONED, "the serve loop ended: " + last_error);
-    if (crucible::RecordedDeviceFailures() != recorded && status != CRUCIBLE_E_DEVICE)
-      return end(Fail(CRUCIBLE_E_DEVICE, last_error + "; then a HIP error during the cleanup (see stderr)"), 1);
-    return end(status, exit_status);
+    if (!fatal) status = FailPrefixed(CRUCIBLE_E_POISONED, "the serve loop ended: ", LastErrorView(), "the serve loop ended");
+    if (device_recorded && status != CRUCIBLE_E_DEVICE) {
+      status = FailSuffixed(CRUCIBLE_E_DEVICE, LastErrorView(),
+                            "; then a HIP error during the cleanup (see stderr)",
+                            "HIP error during the serve-line cleanup (see stderr)");
+      return end(status, 1, "HIP error during the serve-line cleanup (see stderr)");
+    }
+    return end(status, exit_status, status == CRUCIBLE_E_DEVICE ? "HIP error (see stderr)" : "the serve loop ended");
   }
   if (crucible::RecordedDeviceFailures() != recorded && !serve->ended)
-    return end(Fail(CRUCIBLE_E_DEVICE, "HIP error during the serve-line call (see stderr)"), 1);
+    return end(Fail(CRUCIBLE_E_DEVICE, "HIP error during the serve-line call (see stderr)"), 1,
+               "HIP error during the serve-line call (see stderr)");
   return rc;
 }
 
@@ -430,7 +558,7 @@ extern "C" {
 uint32_t crucible_abi_version(void) { return CRUCIBLE_ABI_VERSION; }
 
 size_t crucible_last_error(char* buf, size_t cap) {
-  const std::string& text = last_error;
+  const std::string_view text = LastErrorView();
   if (buf && cap) {
     size_t n = std::min(text.size(), cap - 1);
     // Do not end inside a UTF-8 sequence: step back over continuation bytes to the lead byte, and drop the lead byte
@@ -446,8 +574,10 @@ size_t crucible_last_error(char* buf, size_t cap) {
 
 int32_t crucible_engine_load(const crucible_load_cfg_t* cfg, crucible_engine_t** out) {
   return Guarded([&]() -> int32_t {
+    if (out) *out = nullptr;
+    if (event_callback_depth > 0 || serve_sink_depth > 0)
+      return Fail(CRUCIBLE_E_REENTRANT, "a call from inside an event callback");
     if (!cfg || !out) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "cfg and out must not be NULL");
-    *out = nullptr;
     if (!SizeOk<crucible_load_cfg_t>(cfg->struct_size, ABI_V1_SIZE(crucible_load_cfg_t, reserved)))
       return Fail(CRUCIBLE_E_ABI, "crucible_load_cfg_t.struct_size does not match this library");
     if (cfg->reserved != 0) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "crucible_load_cfg_t.reserved must be 0");
@@ -466,7 +596,18 @@ int32_t crucible_engine_load(const crucible_load_cfg_t* cfg, crucible_engine_t**
     auto engine = std::make_unique<crucible_engine>();
     engine->owner = ThreadToken();
     const unsigned long recorded = crucible::RecordedDeviceFailures();
-    engine->backend = crucible::ffi::LoadEngineBackend(config);
+    try {
+      engine->backend = crucible::ffi::LoadEngineBackend(config);
+    } catch (...) {
+      const std::exception_ptr error = std::current_exception();
+      const int32_t status = MapException(error);
+      if (crucible::RecordedDeviceFailures() != recorded && status != CRUCIBLE_E_DEVICE) {
+        return FailSuffixed(CRUCIBLE_E_DEVICE, LastErrorView(),
+                            "; then a HIP error during the cleanup (see stderr)",
+                            "HIP error during the load cleanup (see stderr)");
+      }
+      return status;
+    }
     // A counted HIP failure (a cleanup inside the load) leaves the device state uncertain: no engine.
     if (crucible::RecordedDeviceFailures() != recorded) {
       // Free the engine in record mode: its destructors run at a normal scope exit here, where a throw would end the
@@ -486,7 +627,8 @@ int32_t crucible_engine_get_info(const crucible_engine_t* engine, crucible_engin
     if (!engine || !out) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "engine and out must not be NULL");
     if (engine->owner != ThreadToken())
       return Fail(CRUCIBLE_E_WRONG_THREAD, "the engine belongs to the thread that loaded it");
-    if (engine->in_call) return Fail(CRUCIBLE_E_REENTRANT, "a call from inside an event callback");
+    if (engine->in_call || event_callback_depth > 0)
+      return Fail(CRUCIBLE_E_REENTRANT, "a call from inside an event callback");
     if (!SizeOk<crucible_engine_info_t>(out->struct_size, ABI_V1_SIZE(crucible_engine_info_t, is_fake)))
       return Fail(CRUCIBLE_E_ABI, "crucible_engine_info_t.struct_size does not match this library");
     const auto info = engine->backend->Info();
@@ -580,7 +722,8 @@ int32_t crucible_session_get_info(const crucible_session_t* session, crucible_se
     if (!session || !out) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "session and out must not be NULL");
     if (session->engine->owner != ThreadToken())
       return Fail(CRUCIBLE_E_WRONG_THREAD, "the engine belongs to the thread that loaded it");
-    if (session->engine->in_call) return Fail(CRUCIBLE_E_REENTRANT, "a call from inside an event callback");
+    if (session->engine->in_call || event_callback_depth > 0)
+      return Fail(CRUCIBLE_E_REENTRANT, "a call from inside an event callback");
     if (!SizeOk<crucible_session_info_t>(out->struct_size, ABI_V1_SIZE(crucible_session_info_t, pass_rows)))
       return Fail(CRUCIBLE_E_ABI, "crucible_session_info_t.struct_size does not match this library");
     const auto info = session->backend->Info();
@@ -615,8 +758,29 @@ int32_t crucible_session_open(crucible_session_t* session, uint64_t request_id, 
     if (request_id == 0) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "request_id must be positive");
     crucible::ffi::OpenRequest request;
     if (const int32_t rc = CopyOpenRequest(req, session->engine->vocab, request)) return rc;
-    const Events events = session->backend->Open(request_id, request);
-    session->active.insert(request_id);
+    // Pre-allocate the std::set node before backend->Open so inserting request_id after Open cannot throw bad_alloc
+    // and leak an unclosable backend slot.
+    const bool was_active = session->active.contains(request_id);
+    std::set<uint64_t> staged;
+    auto active_node = staged.extract(staged.insert(request_id).first);
+    Events events;
+    try {
+      events = session->backend->Open(request_id, request);
+    } catch (const std::bad_alloc&) {
+      if (!was_active) {
+        // Roll back a backend slot admitted before a late OOM (for example constructing the returned Events vector).
+        try {
+          session->backend->Close(request_id);
+        } catch (const std::invalid_argument&) {
+          // Backend never admitted request_id before throwing bad_alloc; nothing to roll back.
+          (void)was_active;
+        } catch (...) {
+          session->poisoned = true;
+        }
+      }
+      throw;
+    }
+    session->active.insert(std::move(active_node));
     Deliver(session, events, cb, user_data);
     return CRUCIBLE_OK;
   });
@@ -636,13 +800,18 @@ int32_t crucible_session_prefill(crucible_session_t* session, uint64_t request_i
     } else if (decoders) {
       return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "decoders without a count");
     }
+    struct PartContext {
+      crucible_session* session;
+      crucible_event_cb cb;
+      void* user_data;
+    } part_ctx{session, cb, user_data};
     crucible::ffi::PartCallback part;
     if (!ids.empty())
-      part = [&](const Events& events) {
-        Deliver(session, events, cb, user_data);
+      part = [&part_ctx](const Events& events) {
+        Deliver(part_ctx.session, events, part_ctx.cb, part_ctx.user_data);
         crucible::ffi::Event end;
         end.kind = CRUCIBLE_EVENT_PART_END;
-        Deliver(session, {end}, cb, user_data);
+        DeliverOne(part_ctx.session, end, part_ctx.cb, part_ctx.user_data);
       };
     Deliver(session, session->backend->Prefill(request_id, ids, ids.empty() ? 0 : every, part), cb, user_data);
     return CRUCIBLE_OK;
@@ -709,7 +878,8 @@ int32_t crucible_serve_start(const crucible_serve_cfg_t* cfg, crucible_line_cb s
   int exit = 2;  // the CLI's exit status of a bad option, until the backend runs
   const int32_t rc = Guarded([&]() -> int32_t {
     if (out) *out = nullptr;
-    if (serve_sink_depth > 0) return Fail(CRUCIBLE_E_REENTRANT, "a serve-line call from inside the line sink");
+    if (serve_sink_depth > 0 || event_callback_depth > 0)
+      return Fail(CRUCIBLE_E_REENTRANT, "a serve-line call from inside the line sink");
     if (!cfg || !sink || !out) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "cfg, sink and out must not be NULL");
     if (!SizeOk<crucible_serve_cfg_t>(cfg->struct_size, ABI_V1_SIZE(crucible_serve_cfg_t, n_args)))
       return Fail(CRUCIBLE_E_ABI, "crucible_serve_cfg_t.struct_size does not match this library");
@@ -740,7 +910,9 @@ int32_t crucible_serve_start(const crucible_serve_cfg_t* cfg, crucible_line_cb s
       const int32_t status = MapException(error);
       if (crucible::RecordedDeviceFailures() != recorded && status != CRUCIBLE_E_DEVICE) {
         exit = 1;
-        return Fail(CRUCIBLE_E_DEVICE, last_error + "; then a HIP error during the cleanup (see stderr)");
+        return FailSuffixed(CRUCIBLE_E_DEVICE, LastErrorView(),
+                            "; then a HIP error during the cleanup (see stderr)",
+                            "HIP error during the serve start cleanup (see stderr)");
       }
       return status;
     }
@@ -770,7 +942,9 @@ int32_t crucible_serve_command(crucible_serve_t* serve, const char* line, size_t
     // The CLI splits its input at each newline: a newline here would be two commands in one call.
     if (length && std::memchr(line, '\n', length))
       return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "a command line must not hold a newline");
-    if (serve->ended) return Fail(CRUCIBLE_E_POISONED, "the serve loop ended: " + serve->ended_message);
+    if (serve->ended)
+      return FailPrefixed(CRUCIBLE_E_POISONED, "the serve loop ended: ", EndedMessageView(serve),
+                          "the serve loop ended");
     serve->sink_threw = false;
     return ServeOperation(serve, [&](const auto& end) -> int32_t {
       const std::optional<int> exit = serve->backend->Command(std::string_view(line ? line : "", length));
@@ -801,7 +975,8 @@ int32_t crucible_serve_stop(crucible_serve_t* serve, int32_t* exit_status) {
       status = ServeOperation(serve, [&](const auto& end) -> int32_t {
         const int finished = serve->backend->Finish();
         if (finished != 0)
-          return end(Fail(CRUCIBLE_E_POISONED, "the serve loop ended with exit status " + std::to_string(finished)),
+          return end(FailWithInt(CRUCIBLE_E_POISONED, "the serve loop ended with exit status ", finished,
+                                 "the serve loop ended with a nonzero exit status"),
                      finished);
         if (serve->sink_threw)
           return Fail(CRUCIBLE_E_UNKNOWN, "the line sink threw an exception (sinks must not throw); every line of the "
@@ -809,7 +984,7 @@ int32_t crucible_serve_stop(crucible_serve_t* serve, int32_t* exit_status) {
         return CRUCIBLE_OK;
       });
     } else {
-      last_error = serve->ended_message;
+      RestoreEndedLastError(serve);
     }
     exit = serve->exit_status;
     // Free in record mode: destructors must not throw. A counted HIP failure poisons nothing more (the handle is gone),

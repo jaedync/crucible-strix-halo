@@ -25,9 +25,8 @@ use std::fmt;
 #[cfg(any(feature = "static-fake", feature = "engine"))]
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
-use std::ptr;
-#[cfg(any(feature = "static-fake", feature = "engine"))]
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The status of a failed call (the negative crucible_status_t values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,50 +667,114 @@ impl std::error::Error for ServeExit {}
 /// The host's line sink of a serve line.
 type LineSink = Box<dyn FnMut(&[u8])>;
 
+/// Lifecycle of the raw C serve handle owned by [`ServeLine`] and [`PluginServeLine`].
+pub(crate) enum ServeHandle {
+    /// Live handle owned by this wrapper; `Drop` invokes `serve_stop` once.
+    Live(NonNull<sys::crucible_serve_t>),
+    /// C returned a status where the handle may still be live (`REENTRANT`, `WRONG_THREAD`, or `OUT_OF_MEMORY`);
+    /// do not retry `serve_stop`, and keep `LineState` (and `EnginePlugin`) retained.
+    Retained,
+    /// C freed the handle (or never returned one); safe to reclaim `LineState` via `Box::from_raw`.
+    Freed,
+}
+
+pub(crate) fn stop_keeps_handle(code: i32) -> bool {
+    code == sys::CRUCIBLE_E_REENTRANT
+        || code == sys::CRUCIBLE_E_WRONG_THREAD
+        || code == sys::CRUCIBLE_E_OUT_OF_MEMORY
+}
+
 /// The sink of a serve line, any panic that stopped at the C boundary, and any callback ABI violation.
-struct LineState {
+///
+/// Owned behind a raw pointer (`Box::into_raw`) so `&mut ServeLine` / `&mut PluginServeLine` never alias `user_data`
+/// while C invokes [`on_line`].
+pub(crate) struct LineState {
     sink: LineSink,
     panic: Option<Box<dyn Any + Send>>,
-    panicked: bool,
+    /// Atomic so `Drop` can mute a retained handle without aliasing `sink` or racing across threads.
+    panicked: AtomicBool,
     abi_error: Option<&'static str>,
 }
 
 impl LineState {
-    fn new(sink: impl FnMut(&[u8]) + 'static) -> Box<LineState> {
-        Box::new(LineState { sink: Box::new(sink), panic: None, panicked: false, abi_error: None })
+    pub(crate) fn into_raw(sink: impl FnMut(&[u8]) + 'static) -> NonNull<LineState> {
+        let boxed = Box::new(LineState {
+            sink: Box::new(sink),
+            panic: None,
+            panicked: AtomicBool::new(false),
+            abi_error: None,
+        });
+        // SAFETY: `Box::into_raw` always returns a non-null, aligned pointer to the heap allocation.
+        unsafe { NonNull::new_unchecked(Box::into_raw(boxed)) }
     }
 
-    fn noop() -> LineState {
-        LineState { sink: Box::new(|_| {}), panic: None, panicked: true, abi_error: None }
+    /// SAFETY: caller guarantees this runs on the owner thread while no C serve call is active on this handle.
+    pub(crate) unsafe fn take_panic(ptr: NonNull<LineState>) -> Option<Box<dyn Any + Send>> {
+        // SAFETY: no C callback is accessing `panic` while the handle is idle or freed.
+        unsafe { (*ptr::addr_of_mut!((*ptr.as_ptr()).panic)).take() }
+    }
+
+    /// SAFETY: caller guarantees this runs on the owner thread while no C serve call is active on this handle.
+    pub(crate) unsafe fn abi_error(ptr: NonNull<LineState>) -> Option<&'static str> {
+        // SAFETY: no C callback is mutating `abi_error` while the handle is idle or freed.
+        unsafe { *ptr::addr_of!((*ptr.as_ptr()).abi_error) }
+    }
+
+    /// Mutes future callbacks on a retained `LineState` without reclaiming the allocation.
+    /// SAFETY: `ptr` came from [`LineState::into_raw`] and remains allocated.
+    pub(crate) unsafe fn mute_retained(ptr: NonNull<LineState>) {
+        // SAFETY: atomic store to `panicked` does not alias `sink` and is race-free across threads.
+        unsafe {
+            (*ptr::addr_of!((*ptr.as_ptr()).panicked)).store(true, Ordering::Release);
+        }
     }
 }
 
-unsafe extern "C" fn on_line(line: *const c_char, length: usize, user_data: *mut c_void) {
+pub(crate) unsafe extern "C" fn on_line(line: *const c_char, length: usize, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
-    // SAFETY: user_data is the boxed LineState of the ServeLine; the C side calls the sink only during a call of that
-    // ServeLine on its own thread, while no other reference to the state exists.
-    let state = unsafe { &mut *user_data.cast::<LineState>() };
-    if state.panicked || state.panic.is_some() || state.abi_error.is_some() {
+    let ptr = user_data.cast::<LineState>();
+    // SAFETY: `user_data` is the `Box::into_raw` pointer owned by the serve wrapper; atomic load avoids aliasing `sink`.
+    if unsafe { (*ptr::addr_of!((*ptr).panicked)).load(Ordering::Acquire) } {
+        return;
+    }
+    // SAFETY: C invokes `on_line` synchronously and non-reentrantly on one handle while no Rust `&mut LineState` exists.
+    let stopped = unsafe { (*ptr::addr_of!((*ptr).panic)).is_some() || (*ptr::addr_of!((*ptr).abi_error)).is_some() };
+    if stopped {
         return;
     }
     if length > isize::MAX as usize {
-        state.abi_error = Some("line callback length exceeds isize::MAX");
+        // SAFETY: no other reference to `abi_error` exists during `on_line`.
+        unsafe {
+            *ptr::addr_of_mut!((*ptr).abi_error) = Some("line callback length exceeds isize::MAX");
+        }
         return;
     }
     let bytes: &[u8] = if length == 0 {
         &[]
     } else if line.is_null() {
-        state.abi_error = Some("line callback passed NULL line with nonzero length");
+        // SAFETY: no other reference to `abi_error` exists during `on_line`.
+        unsafe {
+            *ptr::addr_of_mut!((*ptr).abi_error) = Some("line callback passed NULL line with nonzero length");
+        }
         return;
     } else {
         // SAFETY: `line` is non-NULL and `length <= isize::MAX`; the C ABI passes `length` readable bytes during the call.
         unsafe { std::slice::from_raw_parts(line.cast::<u8>(), length) }
     };
-    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| (state.sink)(bytes))) {
-        state.panicked = true;
-        state.panic = Some(payload);
+    // Borrow only `sink` so a reentrant `Drop` muting `panicked` never aliases `&mut LineState`.
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `sink` is accessed only inside non-reentrant `on_line` calls until `Drop` reclaims `LineState`.
+        let sink = unsafe { &mut *ptr::addr_of_mut!((*ptr).sink) };
+        sink(bytes);
+    }));
+    if let Err(payload) = outcome {
+        // SAFETY: `sink` borrow has ended; `panicked` is atomic and no other reference to `panic` exists here.
+        unsafe {
+            (*ptr::addr_of!((*ptr).panicked)).store(true, Ordering::Release);
+            *ptr::addr_of_mut!((*ptr).panic) = Some(payload);
+        }
     }
 }
 
@@ -734,13 +797,27 @@ unsafe extern "C" fn on_line(line: *const c_char, length: usize, user_data: *mut
 /// ```
 #[cfg(any(feature = "static-fake", feature = "engine"))]
 pub struct ServeLine {
-    raw: Option<NonNull<sys::crucible_serve_t>>,
-    state: Box<LineState>,
+    raw: ServeHandle,
+    // Owns the heap-allocated `LineState` behind a raw pointer (`Box::into_raw`) so `&mut self` across C serve calls
+    // never aliases `user_data`; `Drop` reclaims it only after C frees `raw`.
+    state: Option<NonNull<LineState>>,
     _not_send: PhantomData<*mut ()>,
 }
 
 #[cfg(any(feature = "static-fake", feature = "engine"))]
 impl ServeLine {
+    fn take_panic(&mut self) -> Option<Box<dyn Any + Send>> {
+        let state = self.state?;
+        // SAFETY: called only on the owner thread after a C serve call has returned (no callback active).
+        unsafe { LineState::take_panic(state) }
+    }
+
+    fn abi_error(&self) -> Option<&'static str> {
+        let state = self.state?;
+        // SAFETY: called only on the owner thread after a C serve call has returned (no callback active).
+        unsafe { LineState::abi_error(state) }
+    }
+
     /// Starts the loop. Ok: the sink got the ready line. Err: the sink got the lines of the failed start (for example
     /// the admission_refused line), and the error has the CLI's exit status.
     pub fn start(config: &ServeConfig, sink: impl FnMut(&[u8]) + 'static) -> std::result::Result<ServeLine, ServeExit> {
@@ -763,20 +840,24 @@ impl ServeLine {
             args: if pointers.is_empty() { ptr::null() } else { pointers.as_ptr() },
             n_args: pointers.len(),
         };
-        let mut state = LineState::new(sink);
-        let user_data = (&mut *state as *mut LineState).cast::<c_void>();
+        let state = LineState::into_raw(sink);
+        let user_data = state.as_ptr().cast::<c_void>();
         let mut raw = ptr::null_mut();
         let mut exit_status = 0;
-        // SAFETY: cfg, checkpoint, args and pointers live across the call; state is boxed, so user_data stays valid
-        // for the life of the handle, which ServeLine owns together with it.
+        // SAFETY: cfg, checkpoint, args and pointers live across the call; `state` is owned via raw pointer
+        // (`Box::into_raw`) so moving `state` into `ServeLine` preserves `user_data` provenance for all callbacks.
         let code = unsafe { sys::crucible_serve_start(&cfg, Some(on_line), user_data, &mut raw, &mut exit_status) };
         let error = check(code).err();
-        let mut serve = ServeLine { raw: NonNull::new(raw), state, _not_send: PhantomData };
-        if let Some(payload) = serve.state.panic.take() {
+        let handle = match NonNull::new(raw) {
+            Some(ptr) => ServeHandle::Live(ptr),
+            None => ServeHandle::Freed,
+        };
+        let mut serve = ServeLine { raw: handle, state: Some(state), _not_send: PhantomData };
+        if let Some(payload) = serve.take_panic() {
             drop(serve); // stops a started loop first
             panic::resume_unwind(payload);
         }
-        if let Some(abi_err) = serve.state.abi_error {
+        if let Some(abi_err) = serve.abi_error() {
             drop(serve); // stops a started loop first
             return Err(ServeExit {
                 error: Error::local(Status::Abi, sys::CRUCIBLE_E_ABI, abi_err),
@@ -786,7 +867,7 @@ impl ServeLine {
         if let Some(error) = error {
             return Err(ServeExit { error, exit_status });
         }
-        if serve.raw.is_none() {
+        if !matches!(serve.raw, ServeHandle::Live(_)) {
             return Err(ServeExit {
                 error: Error::local(Status::Unknown, sys::CRUCIBLE_E_UNKNOWN, "serve start returned OK and no handle"),
                 exit_status: 1,
@@ -800,16 +881,17 @@ impl ServeLine {
     /// would have exited); stop it.
     pub fn command(&mut self, line: impl AsRef<[u8]>) -> Result<()> {
         let line = line.as_ref();
-        let Some(raw) = self.raw else {
+        let ServeHandle::Live(raw) = self.raw else {
             return Err(Error::local(Status::InvalidArgument, sys::CRUCIBLE_E_INVALID_ARGUMENT, "the loop is stopped"));
         };
         let ptr = if line.is_empty() { ptr::null() } else { line.as_ptr().cast::<c_char>() };
-        // SAFETY: a live handle on its own thread (ServeLine is not Send); line is valid for line.len() bytes (or NULL).
+        // SAFETY: a live handle on its own thread (`!Send`); `self.state` is a raw pointer so `&mut self` never aliases
+        // `user_data` during `on_line`; `line` is valid for `line.len()` bytes (or NULL).
         let code = unsafe { sys::crucible_serve_command(raw.as_ptr(), ptr, line.len()) };
-        if let Some(payload) = self.state.panic.take() {
+        if let Some(payload) = self.take_panic() {
             panic::resume_unwind(payload);
         }
-        if let Some(abi_err) = self.state.abi_error {
+        if let Some(abi_err) = self.abi_error() {
             return Err(Error::local(Status::Abi, sys::CRUCIBLE_E_ABI, abi_err));
         }
         check(code)
@@ -818,14 +900,16 @@ impl ServeLine {
     /// Ends the input and frees the loop. Ok: exit status 0. Err: the failure and the CLI's exit status.
     pub fn stop(mut self) -> std::result::Result<(), ServeExit> {
         let (code, exit_status) = self.stop_raw();
-        if let Some(payload) = self.state.panic.take() {
-            panic::resume_unwind(payload);
-        }
-        if let Some(abi_err) = self.state.abi_error {
-            return Err(ServeExit {
-                error: Error::local(Status::Abi, sys::CRUCIBLE_E_ABI, abi_err),
-                exit_status: if exit_status != 0 { exit_status } else { 1 },
-            });
+        if matches!(self.raw, ServeHandle::Freed) {
+            if let Some(payload) = self.take_panic() {
+                panic::resume_unwind(payload);
+            }
+            if let Some(abi_err) = self.abi_error() {
+                return Err(ServeExit {
+                    error: Error::local(Status::Abi, sys::CRUCIBLE_E_ABI, abi_err),
+                    exit_status: if exit_status != 0 { exit_status } else { 1 },
+                });
+            }
         }
         match check(code) {
             Ok(()) if exit_status == 0 => Ok(()),
@@ -842,13 +926,21 @@ impl ServeLine {
     }
 
     fn stop_raw(&mut self) -> (i32, i32) {
-        let Some(raw) = self.raw.take() else { return (sys::CRUCIBLE_OK, 0) };
+        let raw = match std::mem::replace(&mut self.raw, ServeHandle::Freed) {
+            ServeHandle::Live(raw) => raw,
+            ServeHandle::Retained => {
+                self.raw = ServeHandle::Retained;
+                return (sys::CRUCIBLE_OK, 0);
+            }
+            ServeHandle::Freed => return (sys::CRUCIBLE_OK, 0),
+        };
         let mut exit_status = 0;
-        // SAFETY: a live handle; if C refuses to free it (reentrant or wrong thread), restore `self.raw` so `Drop`
-        // preserves `LineState` instead of freeing `user_data` while the C handle stays alive.
+        // SAFETY: live handle; `self.state` is a raw pointer so `&mut self` never aliases `user_data`. If C may not
+        // have freed the handle (`REENTRANT`, `WRONG_THREAD`, or `OUT_OF_MEMORY`), mark `Retained` so `Drop` preserves
+        // `LineState` instead of freeing `user_data` while the C handle stays alive.
         let code = unsafe { sys::crucible_serve_stop(raw.as_ptr(), &mut exit_status) };
-        if code == sys::CRUCIBLE_E_REENTRANT || code == sys::CRUCIBLE_E_WRONG_THREAD {
-            self.raw = Some(raw);
+        if stop_keeps_handle(code) {
+            self.raw = ServeHandle::Retained;
         }
         (code, exit_status)
     }
@@ -860,16 +952,25 @@ impl Drop for ServeLine {
         // The same stop as ServeLine::stop. Its status is not reported here: the C layer printed the cause on stderr,
         // and a caller who needs the exit status calls stop.
         let _ = self.stop_raw();
-        if self.raw.is_some() {
-            // The C handle was not freed (reentrant or wrong thread); keep the live `LineState` allocated and muted
-            // so future C callbacks never dereference freed memory.
-            self.state.panicked = true;
-            let live = std::mem::replace(&mut self.state, Box::new(LineState::noop()));
-            std::mem::forget(live);
-        }
-        if let Some(payload) = self.state.panic.take() {
-            if !std::thread::panicking() {
-                panic::resume_unwind(payload);
+        if let Some(state) = self.state.take() {
+            if matches!(self.raw, ServeHandle::Retained) {
+                // The C handle may still be live; keep `LineState` allocated and muted so future C callbacks never
+                // dereference freed memory.
+                // SAFETY: `state` came from `LineState::into_raw` and remains allocated.
+                unsafe {
+                    LineState::mute_retained(state);
+                }
+            } else {
+                // SAFETY: `self.raw` is `Freed`, so C has freed the handle and can invoke no further callbacks.
+                // `state` came from `LineState::into_raw` and is reclaimed exactly once here.
+                let mut boxed = unsafe { Box::from_raw(state.as_ptr()) };
+                let pending = boxed.panic.take();
+                drop(boxed);
+                if let Some(payload) = pending {
+                    if !std::thread::panicking() {
+                        panic::resume_unwind(payload);
+                    }
+                }
             }
         }
     }
@@ -880,6 +981,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    #[cfg(any(feature = "static-fake", feature = "engine"))]
+    use std::sync::Mutex;
+
+    #[cfg(any(feature = "static-fake", feature = "engine"))]
+    static SERVE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     unsafe extern "C" fn huge_error_query(buf: *mut c_char, cap: usize) -> usize {
         if !buf.is_null() && cap > 0 {
@@ -921,10 +1027,10 @@ mod tests {
         }
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_cb = calls.clone();
-        let mut state = LineState::new(move |_| {
+        let state = LineState::into_raw(move |_| {
             calls_cb.fetch_add(1, Ordering::SeqCst);
         });
-        let ud = (&mut *state as *mut LineState).cast::<c_void>();
+        let ud = state.as_ptr().cast::<c_void>();
 
         // Empty slice with NULL pointer is valid and passes `&[]`.
         // SAFETY: `ud` points to `state`.
@@ -932,7 +1038,8 @@ mod tests {
             on_line(ptr::null(), 0, ud);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(state.abi_error.is_none());
+        // SAFETY: `on_line` has returned; no callback is running.
+        assert!(unsafe { LineState::abi_error(state) }.is_none());
 
         // Nonzero length with NULL pointer records ABI error and skips sink.
         // SAFETY: `ud` points to `state`.
@@ -940,17 +1047,27 @@ mod tests {
             on_line(ptr::null(), 5, ud);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(state.abi_error.is_some());
+        // SAFETY: `on_line` has returned; no callback is running.
+        assert!(unsafe { LineState::abi_error(state) }.is_some());
+        // SAFETY: `state` came from `LineState::into_raw` and is no longer used.
+        unsafe {
+            drop(Box::from_raw(state.as_ptr()));
+        }
 
         // Length > isize::MAX records ABI error and skips sink.
-        let mut state2 = LineState::new(|_| panic!("must not run"));
-        let ud2 = (&mut *state2 as *mut LineState).cast::<c_void>();
+        let state2 = LineState::into_raw(|_| panic!("must not run"));
+        let ud2 = state2.as_ptr().cast::<c_void>();
         let byte = b'x' as c_char;
         // SAFETY: `ud2` points to `state2`; `on_line` rejects the length before creating a slice.
         unsafe {
             on_line(&byte, (isize::MAX as usize) + 1, ud2);
         }
-        assert!(state2.abi_error.is_some());
+        // SAFETY: `on_line` has returned; no callback is running.
+        assert!(unsafe { LineState::abi_error(state2) }.is_some());
+        // SAFETY: `state2` came from `LineState::into_raw` and is no longer used.
+        unsafe {
+            drop(Box::from_raw(state2.as_ptr()));
+        }
     }
 
     #[cfg(any(feature = "static-fake", feature = "engine"))]
@@ -1001,6 +1118,7 @@ mod tests {
     #[cfg(any(feature = "static-fake", feature = "engine"))]
     #[test]
     fn serve_line_drop_retains_state_when_stop_returns_wrong_thread() {
+        let _env = SERVE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake_batch_engine.py");
         let script = script.canonicalize().expect("tests/fake_batch_engine.py");
         let saved = std::env::var("FAKE_SERVE_COMMAND").ok();
@@ -1018,10 +1136,10 @@ mod tests {
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_cb = calls.clone();
-        let mut state = LineState::new(move |_| {
+        let state = LineState::into_raw(move |_| {
             calls_cb.fetch_add(1, Ordering::SeqCst);
         });
-        let state_ptr: *mut LineState = &mut *state;
+        let state_ptr: *mut LineState = state.as_ptr();
         let mut raw = ptr::null_mut();
         let mut exit_status = 0;
         // SAFETY: cfg, strings, and state stay valid across the start call.
@@ -1035,12 +1153,11 @@ mod tests {
 
         // Drop the ServeLine on a non-owner thread so crucible_serve_stop returns CRUCIBLE_E_WRONG_THREAD.
         let raw_addr = raw as usize;
-        let state_addr = Box::into_raw(state) as usize;
+        let state_addr = state_ptr as usize;
         std::thread::spawn(move || {
-            // SAFETY: testing Drop when stop_raw receives CRUCIBLE_E_WRONG_THREAD; the owner thread reclaims both.
             let serve = ServeLine {
-                raw: NonNull::new(raw_addr as *mut sys::crucible_serve_t),
-                state: unsafe { Box::from_raw(state_addr as *mut LineState) },
+                raw: ServeHandle::Live(NonNull::new(raw_addr as *mut sys::crucible_serve_t).unwrap()),
+                state: NonNull::new(state_addr as *mut LineState),
                 _not_send: PhantomData,
             };
             let exit = serve.stop().expect_err("wrong-thread stop must fail");
@@ -1050,8 +1167,8 @@ mod tests {
         .unwrap();
 
         // The live LineState was retained and marked panicked, so a C callback is sound and a no-op.
-        // SAFETY: Drop forgot `state_ptr` instead of freeing it.
-        assert!(unsafe { (*state_ptr).panicked });
+        // SAFETY: Drop retained `state_ptr` instead of freeing it.
+        assert!(unsafe { (*ptr::addr_of!((*state_ptr).panicked)).load(Ordering::SeqCst) });
         let sample = b"{}\0";
         // SAFETY: `state_ptr` is still allocated and valid.
         unsafe {
@@ -1062,13 +1179,50 @@ mod tests {
         // Cleanly stop on the owner thread and reclaim `state_ptr` so LeakSanitizer reports zero leaks.
         // SAFETY: back on the owner thread that called crucible_serve_start.
         assert_eq!(unsafe { sys::crucible_serve_stop(raw, &mut exit_status) }, sys::CRUCIBLE_OK);
-        // SAFETY: C handle is now freed; reclaim the intentionally forgotten test Box.
+        // SAFETY: C handle is now freed; reclaim the intentionally retained test Box.
         unsafe {
             drop(Box::from_raw(state_ptr));
         }
         match saved {
             Some(v) => std::env::set_var("FAKE_SERVE_COMMAND", v),
             None => std::env::remove_var("FAKE_SERVE_COMMAND"),
+        }
+    }
+
+    #[cfg(any(feature = "static-fake", feature = "engine"))]
+    #[test]
+    fn serve_line_uses_raw_state_pointer_not_box() {
+        let _env = SERVE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake_batch_engine.py");
+        let script = script.canonicalize().expect("tests/fake_batch_engine.py");
+        let saved = std::env::var("FAKE_SERVE_COMMAND").ok();
+        let saved_ping = std::env::var("FAKE_PING").ok();
+        std::env::set_var("FAKE_SERVE_COMMAND", format!("python3 -I {}", script.display()));
+        std::env::set_var("FAKE_PING", "1");
+
+        let cfg = ServeConfig::new("/no/checkpoint", ["--streams", "1", "--ctx", "128"]);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_cb = seen.clone();
+        let mut serve = ServeLine::start(&cfg, move |_| {
+            seen_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        assert!(
+            !std::any::type_name_of_val(&serve.state).contains("Box<"),
+            "ServeLine.state aliases user_data via {}",
+            std::any::type_name_of_val(&serve.state)
+        );
+        serve.command(r#"{"op":"ping"}"#).unwrap();
+        assert!(seen.load(Ordering::SeqCst) >= 2);
+        serve.stop().unwrap();
+
+        match saved {
+            Some(v) => std::env::set_var("FAKE_SERVE_COMMAND", v),
+            None => std::env::remove_var("FAKE_SERVE_COMMAND"),
+        }
+        match saved_ping {
+            Some(v) => std::env::set_var("FAKE_PING", v),
+            None => std::env::remove_var("FAKE_PING"),
         }
     }
 }

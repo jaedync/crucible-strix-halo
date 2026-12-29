@@ -8,7 +8,10 @@ use crate::sys::{
     self, crucible_abi_version_fn, crucible_last_error_fn, crucible_plugin_v1_fn, crucible_plugin_v1_t,
     crucible_serve_command_fn, crucible_serve_start_fn, crucible_serve_stop_fn,
 };
-use crate::{on_line, struct_size, Error, LineState, Result, ServeConfig, ServeExit, Status};
+use crate::{
+    on_line, stop_keeps_handle, struct_size, Error, LineState, Result, ServeConfig, ServeExit, ServeHandle, Status,
+};
+use std::any::Any;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt;
@@ -288,13 +291,27 @@ impl Drop for EnginePlugin {
 /// needs_send::<crucible_ffi::PluginServeLine>();
 /// ```
 pub struct PluginServeLine {
-    raw: Option<NonNull<sys::crucible_serve_t>>,
-    state: Box<LineState>,
+    raw: ServeHandle,
+    // Owns the heap-allocated `LineState` behind a raw pointer (`Box::into_raw`) instead of `state: Box<LineState>`
+    // so `&mut self` across C serve calls never aliases `user_data`; `Drop` reclaims it only after C frees `raw`.
+    state: Option<NonNull<LineState>>,
     plugin: Arc<EnginePlugin>,
     _not_send: PhantomData<*mut ()>,
 }
 
 impl PluginServeLine {
+    fn take_panic(&mut self) -> Option<Box<dyn Any + Send>> {
+        let state = self.state?;
+        // SAFETY: called only on the owner thread after a C serve call has returned (no callback active).
+        unsafe { LineState::take_panic(state) }
+    }
+
+    fn abi_error(&self) -> Option<&'static str> {
+        let state = self.state?;
+        // SAFETY: called only on the owner thread after a C serve call has returned (no callback active).
+        unsafe { LineState::abi_error(state) }
+    }
+
     /// Start the batch-v1 serve loop inside `plugin`.
     pub fn start(
         plugin: Arc<EnginePlugin>,
@@ -320,20 +337,25 @@ impl PluginServeLine {
             args: if pointers.is_empty() { ptr::null() } else { pointers.as_ptr() },
             n_args: pointers.len(),
         };
-        let mut state = LineState::new(sink);
-        let user_data = (&mut *state as *mut LineState).cast::<c_void>();
+        let state = LineState::into_raw(sink);
+        let user_data = state.as_ptr().cast::<c_void>();
         let mut raw = ptr::null_mut();
         let mut exit_status = 0;
-        // SAFETY: cfg, checkpoint, args, and pointers live across the call; state is boxed and owned together with raw;
-        // plugin stays loaded via Arc<EnginePlugin> until after raw is stopped.
+        // SAFETY: cfg, checkpoint, args, and pointers live across the call; `state` is owned via raw pointer
+        // (`Box::into_raw`) so moving `state` into `PluginServeLine` preserves `user_data` provenance; `plugin` stays
+        // loaded via `Arc<EnginePlugin>` until after `raw` is stopped.
         let code = unsafe { (plugin.vtable.serve_start)(&cfg, Some(on_line), user_data, &mut raw, &mut exit_status) };
         let error = plugin.check(code).err();
-        let mut serve = PluginServeLine { raw: NonNull::new(raw), state, plugin, _not_send: PhantomData };
-        if let Some(payload) = serve.state.panic.take() {
+        let handle = match NonNull::new(raw) {
+            Some(ptr) => ServeHandle::Live(ptr),
+            None => ServeHandle::Freed,
+        };
+        let mut serve = PluginServeLine { raw: handle, state: Some(state), plugin, _not_send: PhantomData };
+        if let Some(payload) = serve.take_panic() {
             drop(serve);
             panic::resume_unwind(payload);
         }
-        if let Some(abi_err) = serve.state.abi_error {
+        if let Some(abi_err) = serve.abi_error() {
             drop(serve);
             return Err(ServeExit {
                 error: Error::local(Status::Abi, sys::CRUCIBLE_E_ABI, abi_err),
@@ -343,7 +365,7 @@ impl PluginServeLine {
         if let Some(error) = error {
             return Err(ServeExit { error, exit_status });
         }
-        if serve.raw.is_none() {
+        if !matches!(serve.raw, ServeHandle::Live(_)) {
             return Err(ServeExit {
                 error: Error::local(Status::Unknown, sys::CRUCIBLE_E_UNKNOWN, "serve start returned OK and no handle"),
                 exit_status: 1,
@@ -355,16 +377,17 @@ impl PluginServeLine {
     /// Send one batch-v1 command line (no trailing newline).
     pub fn command(&mut self, line: impl AsRef<[u8]>) -> Result<()> {
         let line = line.as_ref();
-        let Some(raw) = self.raw else {
+        let ServeHandle::Live(raw) = self.raw else {
             return Err(Error::local(Status::InvalidArgument, sys::CRUCIBLE_E_INVALID_ARGUMENT, "the loop is stopped"));
         };
         let ptr = if line.is_empty() { ptr::null() } else { line.as_ptr().cast::<c_char>() };
-        // SAFETY: live handle owned by this thread (`!Send`); line is valid for line.len() bytes (or NULL when empty).
+        // SAFETY: live handle owned by this thread (`!Send`); `self.state` is a raw pointer so `&mut self` never
+        // aliases `user_data` during `on_line`; `line` is valid for `line.len()` bytes (or NULL when empty).
         let code = unsafe { (self.plugin.vtable.serve_command)(raw.as_ptr(), ptr, line.len()) };
-        if let Some(payload) = self.state.panic.take() {
+        if let Some(payload) = self.take_panic() {
             panic::resume_unwind(payload);
         }
-        if let Some(abi_err) = self.state.abi_error {
+        if let Some(abi_err) = self.abi_error() {
             return Err(Error::local(Status::Abi, sys::CRUCIBLE_E_ABI, abi_err));
         }
         self.plugin.check(code)
@@ -373,14 +396,16 @@ impl PluginServeLine {
     /// End the serve loop (flushing disk state if still running) and return its exit status.
     pub fn stop(mut self) -> std::result::Result<(), ServeExit> {
         let (code, exit_status) = self.stop_raw();
-        if let Some(payload) = self.state.panic.take() {
-            panic::resume_unwind(payload);
-        }
-        if let Some(abi_err) = self.state.abi_error {
-            return Err(ServeExit {
-                error: Error::local(Status::Abi, sys::CRUCIBLE_E_ABI, abi_err),
-                exit_status: if exit_status != 0 { exit_status } else { 1 },
-            });
+        if matches!(self.raw, ServeHandle::Freed) {
+            if let Some(payload) = self.take_panic() {
+                panic::resume_unwind(payload);
+            }
+            if let Some(abi_err) = self.abi_error() {
+                return Err(ServeExit {
+                    error: Error::local(Status::Abi, sys::CRUCIBLE_E_ABI, abi_err),
+                    exit_status: if exit_status != 0 { exit_status } else { 1 },
+                });
+            }
         }
         match self.plugin.check(code) {
             Ok(()) if exit_status == 0 => Ok(()),
@@ -397,13 +422,21 @@ impl PluginServeLine {
     }
 
     fn stop_raw(&mut self) -> (i32, i32) {
-        let Some(raw) = self.raw.take() else { return (sys::CRUCIBLE_OK, 0) };
+        let raw = match std::mem::replace(&mut self.raw, ServeHandle::Freed) {
+            ServeHandle::Live(raw) => raw,
+            ServeHandle::Retained => {
+                self.raw = ServeHandle::Retained;
+                return (sys::CRUCIBLE_OK, 0);
+            }
+            ServeHandle::Freed => return (sys::CRUCIBLE_OK, 0),
+        };
         let mut exit_status = 0;
-        // SAFETY: live handle; if C refuses to free it (reentrant or wrong thread), restore `self.raw` so `Drop`
-        // preserves `LineState` and `EnginePlugin` instead of freeing them while the C handle stays alive.
+        // SAFETY: live handle; `self.state` is a raw pointer so `&mut self` never aliases `user_data`. If C may not
+        // have freed the handle (`REENTRANT`, `WRONG_THREAD`, or `OUT_OF_MEMORY`), mark `Retained` so `Drop` preserves
+        // `LineState` and `EnginePlugin` instead of freeing them while the C handle stays alive.
         let code = unsafe { (self.plugin.vtable.serve_stop)(raw.as_ptr(), &mut exit_status) };
-        if code == sys::CRUCIBLE_E_REENTRANT || code == sys::CRUCIBLE_E_WRONG_THREAD {
-            self.raw = Some(raw);
+        if stop_keeps_handle(code) {
+            self.raw = ServeHandle::Retained;
         }
         (code, exit_status)
     }
@@ -411,20 +444,29 @@ impl PluginServeLine {
 
 impl Drop for PluginServeLine {
     fn drop(&mut self) {
-        // Must stop before `self.plugin` drops (field drop order in Rust is declaration order: `raw`, `state`, `plugin`,
-        // AND we explicitly stop here before any field drops).
+        // Must stop before `self.state` is reclaimed or `self.plugin` drops (field drop order is `raw`, `state`,
+        // `plugin`, and we stop explicitly before any field drops).
         let _ = self.stop_raw();
-        if self.raw.is_some() {
-            // The C handle was not freed (reentrant or wrong thread); keep the live `LineState` muted and allocated
-            // and keep the plugin library pinned so the live C code never hits freed memory or an unmapped `.so`.
-            self.state.panicked = true;
-            let live = std::mem::replace(&mut self.state, Box::new(LineState::noop()));
-            std::mem::forget(live);
-            std::mem::forget(Arc::clone(&self.plugin));
-        }
-        if let Some(payload) = self.state.panic.take() {
-            if !std::thread::panicking() {
-                panic::resume_unwind(payload);
+        if let Some(state) = self.state.take() {
+            if matches!(self.raw, ServeHandle::Retained) {
+                // The C handle may still be live; mute and retain `LineState` and pin `EnginePlugin` so live C code
+                // never accesses freed memory or an unmapped `.so`.
+                // SAFETY: `state` came from `LineState::into_raw` and remains allocated.
+                unsafe {
+                    LineState::mute_retained(state);
+                }
+                std::mem::forget(Arc::clone(&self.plugin));
+            } else {
+                // SAFETY: `self.raw` is `Freed`, so C has freed the handle and can invoke no further callbacks.
+                // `state` came from `LineState::into_raw` and is reclaimed exactly once here.
+                let mut boxed = unsafe { Box::from_raw(state.as_ptr()) };
+                let pending = boxed.panic.take();
+                drop(boxed);
+                if let Some(payload) = pending {
+                    if !std::thread::panicking() {
+                        panic::resume_unwind(payload);
+                    }
+                }
             }
         }
     }
@@ -436,7 +478,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
     static STOP_CODE: AtomicI32 = AtomicI32::new(sys::CRUCIBLE_OK);
+    static STOP_CALLS: AtomicUsize = AtomicUsize::new(0);
     static SAW_NULL_CMD: AtomicBool = AtomicBool::new(false);
+    static EMIT_LINE_IN_CMD: AtomicBool = AtomicBool::new(false);
     static INJECT_BAD_LINE_IN_START: AtomicBool = AtomicBool::new(false);
     static INJECT_BAD_LINE_IN_CMD: AtomicBool = AtomicBool::new(false);
     static INJECT_BAD_LINE_IN_STOP: AtomicBool = AtomicBool::new(false);
@@ -489,6 +533,15 @@ mod tests {
         if len == 0 && line.is_null() {
             SAW_NULL_CMD.store(true, Ordering::SeqCst);
         }
+        if EMIT_LINE_IN_CMD.load(Ordering::SeqCst) {
+            // SAFETY: `serve` is a live `MockServe` created by `mock_serve_start`.
+            let ms = unsafe { &*serve.cast::<MockServe>() };
+            if let Some(cb) = ms.sink {
+                let sample = b"{\"event\":\"batch_end\"}\0";
+                // SAFETY: `sample` has 21 bytes before NUL; `ms.ud` is the live LineState pointer.
+                unsafe { cb(sample.as_ptr().cast::<c_char>(), 21, ms.ud) };
+            }
+        }
         if INJECT_BAD_LINE_IN_CMD.load(Ordering::SeqCst) {
             // SAFETY: `serve` is a live `MockServe` created by `mock_serve_start`.
             let ms = unsafe { &*serve.cast::<MockServe>() };
@@ -500,8 +553,12 @@ mod tests {
         sys::CRUCIBLE_OK
     }
     unsafe extern "C" fn mock_serve_stop(serve: *mut sys::crucible_serve_t, exit_status: *mut i32) -> i32 {
+        STOP_CALLS.fetch_add(1, Ordering::SeqCst);
         let code = STOP_CODE.load(Ordering::SeqCst);
-        if code == sys::CRUCIBLE_E_REENTRANT || code == sys::CRUCIBLE_E_WRONG_THREAD {
+        if code == sys::CRUCIBLE_E_REENTRANT
+            || code == sys::CRUCIBLE_E_WRONG_THREAD
+            || code == sys::CRUCIBLE_E_OUT_OF_MEMORY
+        {
             return code;
         }
         if INJECT_BAD_LINE_IN_STOP.load(Ordering::SeqCst) {
@@ -600,8 +657,9 @@ mod tests {
                 calls_cb.fetch_add(1, Ordering::SeqCst);
             })
             .unwrap();
-            let raw_ptr = serve.raw.unwrap().as_ptr();
-            let state_ptr: *mut LineState = &*serve.state as *const LineState as *mut LineState;
+            let ServeHandle::Live(raw_nn) = serve.raw else { panic!("expected live handle") };
+            let raw_ptr = raw_nn.as_ptr();
+            let state_ptr: *mut LineState = serve.state.unwrap().as_ptr();
             assert_eq!(Arc::strong_count(&plugin), 2);
 
             let err = serve.stop().unwrap_err();
@@ -609,8 +667,8 @@ mod tests {
 
             // Drop must keep both the Arc<EnginePlugin> and the live muted LineState alive.
             assert_eq!(Arc::strong_count(&plugin), 2, "Drop must pin Arc<EnginePlugin> on {want_status:?}");
-            // SAFETY: Drop intentionally forgot `state_ptr` instead of freeing it.
-            assert!(unsafe { (*state_ptr).panicked });
+            // SAFETY: Drop intentionally retained `state_ptr` instead of freeing it.
+            assert!(unsafe { (*ptr::addr_of!((*state_ptr).panicked)).load(Ordering::SeqCst) });
             let sample = b"{}\0";
             // SAFETY: `state_ptr` remains allocated and valid; panicked state makes on_line a no-op.
             unsafe {
@@ -618,14 +676,67 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-            // Reclaim intentionally forgotten test resources so LeakSanitizer reports zero leaks.
-            // SAFETY: matching the intentional mem::forget in Drop and Box::into_raw in mock_serve_start.
+            // Reclaim intentionally retained test resources so LeakSanitizer reports zero leaks.
+            // SAFETY: matching the intentional retention in Drop and Box::into_raw in mock_serve_start.
             unsafe {
                 drop(Box::from_raw(raw_ptr.cast::<MockServe>()));
                 drop(Box::from_raw(state_ptr));
                 Arc::decrement_strong_count(Arc::as_ptr(&plugin));
             }
             assert_eq!(Arc::strong_count(&plugin), 1);
+        }
+        STOP_CODE.store(sys::CRUCIBLE_OK, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn plugin_serve_line_uses_raw_state_pointer_and_retains_on_oom_stop() {
+        let _lock = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        STOP_CODE.store(sys::CRUCIBLE_OK, Ordering::SeqCst);
+        STOP_CALLS.store(0, Ordering::SeqCst);
+        EMIT_LINE_IN_CMD.store(true, Ordering::SeqCst);
+        INJECT_BAD_LINE_IN_START.store(false, Ordering::SeqCst);
+        INJECT_BAD_LINE_IN_CMD.store(false, Ordering::SeqCst);
+        INJECT_BAD_LINE_IN_STOP.store(false, Ordering::SeqCst);
+
+        let cfg = ServeConfig::new("/ckpt", ["--streams", "1"]);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_cb = seen.clone();
+        let mut serve = PluginServeLine::start(mock_plugin(), &cfg, move |_| {
+            seen_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        // CRU-H1: LineState must not be stored as Box<LineState> alongside C user_data.
+        assert!(
+            !std::any::type_name_of_val(&serve.state).contains("Box<"),
+            "PluginServeLine.state aliases user_data via {}",
+            std::any::type_name_of_val(&serve.state)
+        );
+        serve.command("{\"op\":\"ping\"}").unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        serve.stop().unwrap();
+        assert_eq!(STOP_CALLS.load(Ordering::SeqCst), 1);
+
+        // CRU-H8: if a C plugin returns CRUCIBLE_E_OUT_OF_MEMORY from serve_stop without freeing the handle,
+        // stop_raw/Drop must retain both LineState and Arc<EnginePlugin> and avoid a second serve_stop call.
+        STOP_CODE.store(sys::CRUCIBLE_E_OUT_OF_MEMORY, Ordering::SeqCst);
+        STOP_CALLS.store(0, Ordering::SeqCst);
+        EMIT_LINE_IN_CMD.store(false, Ordering::SeqCst);
+        let plugin = mock_plugin();
+        let serve = PluginServeLine::start(plugin.clone(), &cfg, |_| {}).unwrap();
+        let ServeHandle::Live(raw_nn) = serve.raw else { panic!("expected live handle") };
+        let raw_ptr = raw_nn.as_ptr();
+        let state_ptr: *mut LineState = serve.state.unwrap().as_ptr();
+        let err = serve.stop().unwrap_err();
+        assert_eq!(err.error.status, Status::OutOfMemory);
+        assert_eq!(STOP_CALLS.load(Ordering::SeqCst), 1, "Drop must not retry serve_stop after stop refused");
+        assert_eq!(Arc::strong_count(&plugin), 2, "Drop must retain Arc<EnginePlugin> when stop fails with OOM");
+        // SAFETY: Drop retained `state_ptr` and marked it panicked so further callbacks are no-ops.
+        assert!(unsafe { (*ptr::addr_of!((*state_ptr).panicked)).load(Ordering::SeqCst) });
+        // SAFETY: reclaiming intentionally retained mock resources for LeakSanitizer.
+        unsafe {
+            drop(Box::from_raw(raw_ptr.cast::<MockServe>()));
+            drop(Box::from_raw(state_ptr));
+            Arc::decrement_strong_count(Arc::as_ptr(&plugin));
         }
         STOP_CODE.store(sys::CRUCIBLE_OK, Ordering::SeqCst);
     }

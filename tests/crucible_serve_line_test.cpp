@@ -4,6 +4,7 @@
 // engine that ends, a throwing sink, and a stop during work. Needs python3 (the fake engine uses the standard library).
 #include "../engine/ffi/crucible_c_api.h"
 
+#include <dirent.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -12,10 +13,30 @@
 #include <fstream>
 #include <iterator>
 #include <latch>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+thread_local long g_serve_alloc_left = -1;
+
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (g_serve_alloc_left == 0) throw std::bad_alloc();
+  if (g_serve_alloc_left > 0) --g_serve_alloc_left;
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (g_serve_alloc_left == 0) return nullptr;
+  if (g_serve_alloc_left > 0) --g_serve_alloc_left;
+  return std::malloc(bytes ? bytes : 1);
+}
+
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 #ifndef CRUCIBLE_REPO_ROOT
 #error "the Makefile sets CRUCIBLE_REPO_ROOT"
@@ -463,9 +484,69 @@ void TestStopDuringWork() {
   CHECK(exit_status == 0);
 }
 
+int CountOpenFds() {
+  DIR* dir = opendir("/proc/self/fd");
+  CHECK(dir != nullptr);
+  int count = 0;
+  while (readdir(dir) != nullptr) ++count;
+  closedir(dir);
+  return count;
+}
+
+// CRU-L1: OOM during RelayServe::Start must close both socketpair fds without leaking fds[1].
+void TestRelayStartOomDoesNotLeakPipeFd() {
+  Env env({{"FAKE_PING", "1"}});
+  const int baseline_fds = CountOpenFds();
+  Args args({"--streams", "1", "--ctx", "128", "--extra-long-flag-name-for-heap-alloc", "value-exceeding-sso-capacity"});
+  bool saw_failure = false;
+  for (long countdown = 0; countdown <= 20; ++countdown) {
+    Lines lines;
+    crucible_serve_t* serve = nullptr;
+    int32_t exit_status = -1;
+    g_serve_alloc_left = countdown;
+    const int32_t rc = crucible_serve_start(&args.cfg, Collect, &lines, &serve, &exit_status);
+    g_serve_alloc_left = -1;
+    if (rc == CRUCIBLE_OK) {
+      CHECK(serve != nullptr);
+      CHECK_RC(crucible_serve_stop(serve, &exit_status), CRUCIBLE_OK);
+    } else {
+      saw_failure = true;
+      CHECK(serve == nullptr);
+    }
+    CHECK(CountOpenFds() == baseline_fds);
+  }
+  CHECK(saw_failure);
+}
+
+// CRU-L1: RelayServe::ReadLine must cap line length instead of growing buffer_ without bound.
+void TestRelayOversizedLineIsRejected() {
+  // Emit ready, then write a 20 MiB line followed by batch_end; without a cap, Command would return CRUCIBLE_OK.
+  CHECK(setenv("FAKE_SERVE_COMMAND",
+               "python3 -I -c \"import sys; print('{\\\"event\\\":\\\"ready\\\"}', flush=True); "
+               "sys.stdin.readline(); sys.stdout.write('x' * (20 * 1024 * 1024) + '\\n'); "
+               "print('{\\\"event\\\":\\\"batch_end\\\",\\\"op\\\":\\\"ping\\\"}', flush=True); "
+               "sys.stdin.readline()\"",
+               1) == 0);
+  Lines lines;
+  crucible_serve_t* serve = Start(lines);
+  lines.Take();
+  const int32_t rc = Command(serve, R"({"op":"ping"})");
+  CHECK_RC(rc, CRUCIBLE_E_POISONED);
+  CHECK(LastError().find("limit") != std::string::npos || LastError().find("exceeded") != std::string::npos);
+  int32_t exit_status = -1;
+  CHECK_RC(crucible_serve_stop(serve, &exit_status), CRUCIBLE_E_POISONED);
+  CHECK(exit_status != 0);
+  CHECK(unsetenv("FAKE_SERVE_COMMAND") == 0);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const std::string only = argc > 1 ? argv[1] : "";
+  if (only == "l1-cap") {
+    TestRelayOversizedLineIsRejected();
+    return 0;
+  }
   TestStartCommandStop();
   TestStartArgumentChecks();
   TestStartFailures();
@@ -478,6 +559,8 @@ int main() {
   TestThrowingSinkKeepsTheLoop();
   TestTimeoutDuringPrefill();
   TestStopDuringWork();
+  TestRelayStartOomDoesNotLeakPipeFd();
+  TestRelayOversizedLineIsRejected();
   std::puts("crucible_serve_line_test: all tests pass");
   return 0;
 }
