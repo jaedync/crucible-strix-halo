@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 #include "draft_quant.h"
@@ -253,17 +254,26 @@ class Bf16DraftQuantHead {
       std::exit(2);
     }
     const size_t max_rows = (size_t)cap_blocks_ * 128;
-    HIP_OK(hipMalloc(&words_, max_rows * DraftQWords(kHidden, bits_) * sizeof(uint32_t)));
-    HIP_OK(hipMalloc(&scales_, max_rows * DraftQScales(kHidden, bits_) * sizeof(__half)));
-    HIP_OK(hipMalloc(&maxima_, (size_t)kDraftQMaxRows * cap_blocks_ * sizeof(float)));
-    HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
-    HIP_OK(hipMalloc(&rescored_, (size_t)kDraftQMaxRows * kDraftQBlocks * 128 * sizeof(float)));
-    QuantizeRange(dev_ids, 0, blocks_);
+    try {
+      HIP_OK(hipMalloc(&words_, max_rows * DraftQWords(kHidden, bits_) * sizeof(uint32_t)));
+      HIP_OK(hipMalloc(&scales_, max_rows * DraftQScales(kHidden, bits_) * sizeof(__half)));
+      HIP_OK(hipMalloc(&maxima_, (size_t)kDraftQMaxRows * cap_blocks_ * sizeof(float)));
+      HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
+      HIP_OK(hipMalloc(&rescored_, (size_t)kDraftQMaxRows * kDraftQBlocks * 128 * sizeof(float)));
+      QuantizeRange(dev_ids, 0, blocks_);
+    } catch (...) {
+      Release();
+      throw;
+    }
   }
 
-  ~Bf16DraftQuantHead() {
-    for (void* p : {(void*)words_, (void*)scales_, (void*)maxima_, (void*)chosen_, (void*)rescored_})
-      if (p) HIP_OK_CLEANUP(hipFree(p));
+  ~Bf16DraftQuantHead() { Release(); }
+  void Release() noexcept {
+    if (uint32_t* p = std::exchange(words_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (__half* p = std::exchange(scales_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(maxima_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(chosen_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(rescored_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
   }
   Bf16DraftQuantHead(const Bf16DraftQuantHead&) = delete;
   Bf16DraftQuantHead& operator=(const Bf16DraftQuantHead&) = delete;
@@ -317,8 +327,8 @@ class Bf16DraftQuantHead {
         uint16_t* w = nullptr;
         int* ids = nullptr;
         ~TmpGuard() {
-          if (ids) (void)hipFree(ids);
-          if (w) (void)hipFree(w);
+          if (int* p = std::exchange(ids, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+          if (uint16_t* p = std::exchange(w, nullptr)) HIP_OK_CLEANUP(hipFree(p));
         }
       } tmp;
       HIP_OK(hipMalloc(&tmp.w, static_cast<size_t>(count) * 128 * kHidden * sizeof(uint16_t)));

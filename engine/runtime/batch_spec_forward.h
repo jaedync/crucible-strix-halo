@@ -1,4 +1,5 @@
 // Included inside Engine. Packed verification (G6d): one pass over independent spans.
+#ifndef BATCH_SPEC_CLEANUP_ONLY_TEST
  private:
   bool VerificationSpansActive() const { return !verify_spans_.empty(); }
   struct ActiveVerifySpan { int stream,row,pos,rows,replay,commit; };
@@ -260,8 +261,10 @@
     if (n==1) return draft_group_;
     auto& group=draft_groups_[size_t(n)];
     if (!group) {
-      group=std::make_unique<Group>();
-      Build(*group,{Job(draft_head_,x_,kHidden,logits_,draft_head_.O,kEpiStore,nullptr,n)},n,true,0,{draft_head_.front_s});
+      auto built=std::make_unique<Group>();
+      Build(*built,{Job(draft_head_,x_,kHidden,logits_,draft_head_.O,kEpiStore,nullptr,n)},n,true,0,
+            {draft_head_.front_s},8,-1,0,false,nullptr,0,0,/*tracked=*/false);
+      group=std::move(built);
     }
     return *group;
   }
@@ -469,30 +472,36 @@
     const size_t base = size_t(kLayers - kLayers / kQsaPeriod);
     const size_t cap = std::max(slots, gdn_side_slots_ ? gdn_side_slots_ * 2 : base);
     const size_t layer_elems = size_t(kGdnSideRows) * kGdnQkvWidth;
-    float* next = Zeros<float>(cap * layer_elems);
-    if (gdn_side_) {
-      if (gdn_side_slots_ > 0) {
+    float* next = crucible::Zeros<float>(cap * layer_elems);
+    try {
+      if (gdn_side_ && gdn_side_slots_ > 0) {
         HIP_OK(hipMemcpyAsync(next, gdn_side_, gdn_side_slots_ * layer_elems * sizeof(float), hipMemcpyDeviceToDevice, 0));
       }
-      HIP_OK(hipFree(gdn_side_));
+    } catch (...) {
+      HIP_OK_CLEANUP(hipFree(next));
+      throw;
     }
-    gdn_side_ = next;
+    float* old = std::exchange(gdn_side_, next);
     gdn_side_slots_ = cap;
+    if (old) HIP_OK_CLEANUP(hipFree(old));
   }
   void EnsureQsaRawSide(size_t slots) {
     if (slots <= qsa_raw_side_slots_) return;
     const size_t base = size_t(kLayers / kQsaPeriod);
     const size_t cap = std::max(slots, qsa_raw_side_slots_ ? qsa_raw_side_slots_ * 2 : base);
     const size_t layer_elems = size_t(kQsaRawSideRows) * kIdxDim;
-    float* next = Zeros<float>(cap * layer_elems);
-    if (qsa_raw_side_) {
-      if (qsa_raw_side_slots_ > 0) {
+    float* next = crucible::Zeros<float>(cap * layer_elems);
+    try {
+      if (qsa_raw_side_ && qsa_raw_side_slots_ > 0) {
         HIP_OK(hipMemcpyAsync(next, qsa_raw_side_, qsa_raw_side_slots_ * layer_elems * sizeof(float), hipMemcpyDeviceToDevice, 0));
       }
-      HIP_OK(hipFree(qsa_raw_side_));
+    } catch (...) {
+      HIP_OK_CLEANUP(hipFree(next));
+      throw;
     }
-    qsa_raw_side_ = next;
+    float* old = std::exchange(qsa_raw_side_, next);
     qsa_raw_side_slots_ = cap;
+    if (old) HIP_OK_CLEANUP(hipFree(old));
   }
  public:
   // Copies the side rows that the span's stream keeps (its history length now) into its PLE, GDN, and QSA rings.
@@ -533,3 +542,277 @@
     }
   }
  private:
+  void TrackOwned(void* pointer, size_t bytes) {
+    if (!pointer) return;
+    try {
+      owned_allocs_.reserve(owned_allocs_.size() + 1);
+      buffers_.reserve(buffers_.size() + 1);
+    } catch (...) {
+      HIP_OK_CLEANUP(hipFree(pointer));
+      throw;
+    }
+    owned_allocs_.push_back(pointer);
+    buffers_.push_back({pointer, bytes});
+  }
+#endif
+  static void FreeDraftGroup(Group& g) noexcept {
+    if (LinJob* p = std::exchange(g.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    g.d_front = nullptr;
+    if (GemvItem* p = std::exchange(g.d_items, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (XfItem* p = std::exchange(g.d_in, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (XfItem* p = std::exchange(g.d_out, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    g.nitems = 0;
+    g.nin = 0;
+    g.nout = 0;
+    g.jobs.clear();
+  }
+  void ClearDraftGroups() noexcept {
+    FreeDraftGroup(draft_group_);
+    for (auto& group : draft_groups_) {
+      if (group) FreeDraftGroup(*group);
+      group.reset();
+    }
+  }
+  void CommitBuiltGroup(Group& g, const std::vector<LinJob>& jobs, const std::vector<GemvItem>& items,
+                        const std::vector<XfItem>& in, const std::vector<XfItem>& out, int R, int maxspan,
+                        bool loaded_front, bool need_xf, int item_blocks, int shared_job, ExpertTable* experts,
+                        int pass_rows, int stride, bool tracked) {
+    auto upload_vec = [&](const auto& vec) { return tracked ? Upload(vec) : crucible::Upload(vec); };
+    if (!tracked) FreeDraftGroup(g);
+    g.jobs = jobs;
+    g.has_k6 = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return j.K == 6; });
+    g.wide = std::any_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return WideDecodeK(j.K); });
+    try {
+      g.d_jobs = upload_vec(jobs);
+      if (loaded_front) g.d_front = g.d_jobs;
+      if (experts && phase_routing_) BuildExpertTable(*experts, g, items, item_blocks, pass_rows, stride);
+      else g.d_items = shared_job < 0 ? upload_vec(items) : upload_vec(MoeSharedFirstItems(items, shared_job));
+      g.d_in = need_xf ? upload_vec(in) : nullptr;
+      g.d_out = need_xf ? upload_vec(out) : nullptr;
+    } catch (...) {
+      if (!tracked) FreeDraftGroup(g);
+      throw;
+    }
+    if (!experts || !phase_routing_) g.nitems = (int)items.size();
+    g.nin = (int)in.size();
+    g.nout = (int)out.size();
+    g.R = R;
+    g.lds = (size_t)R * maxspan * 32;
+    g.aligned = std::all_of(jobs.begin(), jobs.end(), [](const LinJob& j) { return (j.I / 16 / j.S) % kPrefetch == 0; });
+    g.aligned_chunk = std::all_of(jobs.begin(), jobs.end(),
+                                  [](const LinJob& j) { return (j.I / 16 / j.S) % lin_ring::kChunk == 0; });
+  }
+#ifndef BATCH_SPEC_CLEANUP_ONLY_TEST
+  // R rows of stride ldh as one tight device block: H itself, or a copy in the debug staging buffer.
+  const float* TightRows(const float* H, int ldh, int R, bool h_fp16 = false) {
+    if (ldh == kWide && !h_fp16) return H;
+    const size_t floats = (size_t)R * kWide;
+    if (dump_pack_floats_ < floats) {
+      if (float* old = std::exchange(dump_pack_, nullptr)) {
+        dump_pack_floats_ = 0;
+        HIP_OK_CLEANUP(hipFree(old));
+      }
+      float* next = nullptr;
+      HIP_OK(hipMalloc(&next, floats * sizeof(float)));
+      dump_pack_ = next;
+      dump_pack_floats_ = floats;
+    }
+    if (h_fp16) {
+      Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, R), 256>>>(
+          reinterpret_cast<const uint16_t*>(H), ldh, dump_pack_, kWide, R);
+      return dump_pack_;
+    }
+    HIP_OK(hipMemcpy2D(dump_pack_, kWide * sizeof(float), H, ldh * sizeof(float),
+                       kWide * sizeof(float), R, hipMemcpyDeviceToDevice));
+    return dump_pack_;
+  }
+  void Mark(const char* name) {
+#ifdef CRUCIBLE_QSA_TRACE
+    StageTrace(name);
+#endif
+    if (!prof_) return;
+    hipEvent_t e = nullptr;
+    HIP_OK(hipEventCreate(&e));
+    try {
+      HIP_OK(hipEventRecord(e, 0));
+      marks_.push_back({e, profile_scope_ + name});
+    } catch (...) {
+      HIP_OK_CLEANUP(hipEventDestroy(e));
+      throw;
+    }
+  }
+  void Collect() {
+    if (!prof_ || marks_.empty()) return;
+    auto marks = std::exchange(marks_, {});
+    struct MarkGuard {
+      std::vector<std::pair<hipEvent_t, std::string>>& events;
+      ~MarkGuard() {
+        for (auto& m : events)
+          if (hipEvent_t ev = std::exchange(m.first, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
+      }
+    } guard{marks};
+    HIP_OK(hipEventSynchronize(marks.back().first));
+    for (size_t i = 1; i < marks.size(); ++i) {
+      float ms;
+      HIP_OK(hipEventElapsedTime(&ms, marks[i - 1].first, marks[i].first));
+      ptime_[marks[i].second] += ms;
+    }
+  }
+  std::vector<DeviceSpan> EnsureLoopBankPool() {
+    std::vector<DeviceSpan> added;
+    if (!loop_loaded_ || loop_pool_banks_ <= 0 || !loop_banks_.empty()) return added;
+    const int bctx = LoopBankContext();
+    const auto kv_desc = KvqLayoutDesc(qsa_kv_layout_);
+    std::vector<LoopPassBankStorage> staged;
+    staged.reserve(size_t(loop_pool_banks_));
+    for (int b = 0; b < loop_pool_banks_; ++b) {
+      LoopPassBankStorage bank;
+      bank.bank_ctx = bctx;
+      for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l) {
+        if (IsQsa(l)) {
+          bank.qsa.push_back(QsaCache{});
+          QsaCache& c = bank.qsa.back();
+          c.raw_slots = compact_state_ ? kQsaRawSlots : 0;
+          c.pool_bf16 = qsa_pool_bf16_;
+          c.kv_layout = qsa_kv_layout_;
+          c.k = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_desc.k_pos_bytes));
+          c.v = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_desc.v_pos_bytes));
+          c.ik_raw = crucible::Zeros<float>(size_t(c.raw_slots ? c.raw_slots : bctx) * 128);
+          c.ik_pool = reinterpret_cast<QsaPoolElem*>(crucible::Zeros<uint8_t>(QsaPoolBytes(bctx, qsa_pool_bf16_)));
+        } else {
+          bank.gdn.push_back(LoopPassBankStorage::GdnBuffers{});
+          auto& g = bank.gdn.back();
+          g.state = crucible::Zeros<float>(kGdnStateBytes / sizeof(float));
+          g.hist = crucible::Zeros<float>(kGdnHistBytes / sizeof(float));
+          g.pend = crucible::Zeros<float>(SequenceState::PendBytes() / sizeof(float));
+        }
+      }
+      const auto spans = bank.Spans();
+      added.insert(added.end(), spans.begin(), spans.end());
+      staged.push_back(std::move(bank));
+    }
+    buffers_.reserve(buffers_.size() + added.size());
+    buffers_.insert(buffers_.end(), added.begin(), added.end());
+    loop_banks_ = std::move(staged);
+    return added;
+  }
+  void FinishEngineStart() {
+    std::fprintf(stderr, "weights %.2f GB, context %d, prefill rows %d\n", m_.bytes / 1e9, ctx_, prefill_rows_);
+    std::fprintf(stderr, "prefill: %s\n", prefill_path_.c_str());
+    if (compact_state_)
+      std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
+                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_, qsa_kv_layout_), SequenceState::FixedBytes());
+    if (qsa_kv_layout_ != kQsaKvLayoutFp16) {
+      const auto kvd = KvqLayoutDesc(qsa_kv_layout_);
+      const char* lbl = qsa_kv_layout_ == kQsaKvLayoutQ8Q4_1 ? "q8-q4_1" : "q8";
+      std::fprintf(stderr, "qsa kv cache: CRUCIBLE_QSA_KV_QUANT=%s layout=%d k_head=%zu v_head=%zu pos_bytes=%zu\n",
+                   lbl, qsa_kv_layout_, kvd.k_head_bytes, kvd.v_head_bytes, kvd.TotalPosBytes());
+    }
+    if (loop_loaded_)
+      std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d pooled_banks=%d loop_ctx=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
+                   SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
+                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_),
+                   SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
+    if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
+    const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
+    if (!paged_kv_ && (!warmup || std::string(warmup) != "0")) WarmUp();
+    else if (warmup && std::string(warmup) == "0") std::fprintf(stderr, "warmup disabled by CRUCIBLE_WARMUP=0\n");
+    ReportMemory("ready");
+  }
+#endif
+  void ReleaseDraftAndSideResources() noexcept {
+    prefill_plans_.clear();
+    prefill_plan_bytes_ = 0;
+    mtp_prefill_plans_.clear();
+    plans_.clear();
+    for (auto& [li, pair] : pgdn_items_) {
+      FreeBalancedItems(pair[0]);
+      FreeBalancedItems(pair[1]);
+    }
+    pgdn_items_.clear();
+    ClearDraftGroups();
+    if (__half* p = std::exchange(draft_dense_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(draft_dense_blocks_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+#ifdef QWEN4_MODEL_TARGET
+    if (int* p = std::exchange(bf16_draft_blocks_dev_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+#endif
+    draft_blocks_ = nullptr;
+    if (float* p = std::exchange(gdn_side_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    gdn_side_slots_ = 0;
+    if (float* p = std::exchange(qsa_raw_side_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    qsa_raw_side_slots_ = 0;
+    if (float* p = std::exchange(dump_pack_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    dump_pack_floats_ = 0;
+    HcW2Free(hcw_);
+    GdnSplitFree(gdn_split_);
+    for (auto& mark : marks_)
+      if (hipEvent_t ev = std::exchange(mark.first, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
+    marks_.clear();
+    if (hipEvent_t ev = std::exchange(lead_ready_, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
+    if (DraftChoice* p = std::exchange(choice_lead_, nullptr)) HIP_OK_CLEANUP(hipHostFree(p));
+  }
+  void ReleaseOwnedResources() noexcept {
+    const FatalMode mode = CurrentFatalMode();
+    const FatalScope scope(mode == FatalMode::kExit ? mode : FatalMode::kRecord);
+    if (m_.ple.host) {
+      if (auto error = m_.ple.host->Drain()) {
+        try {
+          std::rethrow_exception(error);
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "PLE host gather failed during shutdown: %s\n", e.what());
+        } catch (...) {
+          std::fprintf(stderr, "PLE host gather failed during shutdown: unknown exception\n");
+        }
+      }
+    }
+    lookahead_.StopAndUnpublish();
+    const bool has_draft_groups =
+        std::any_of(draft_groups_.begin(), draft_groups_.end(), [](const auto& g) { return g != nullptr; });
+    const bool has_lm_head_lora =
+        lm_head_lora_.a != nullptr || lm_head_lora_.b_bf16_t != nullptr ||
+        lm_head_lora_.b_f32_t != nullptr || lm_head_lora_.mid != nullptr;
+    const bool has_gpu_resources =
+        !m_.buffers.empty() || !owned_allocs_.empty() || !plans_.empty() || !prefill_plans_.empty() ||
+        !mtp_prefill_plans_.empty() || !pgdn_items_.empty() || !sequences_.empty() || !loop_banks_.empty() ||
+        !expert_items_.empty() || paged_cut_.ptr != nullptr || draft_dense_ != nullptr ||
+        draft_dense_blocks_ != nullptr || draft_group_.d_jobs != nullptr || has_draft_groups ||
+        gdn_side_ != nullptr || qsa_raw_side_ != nullptr || dump_pack_ != nullptr || hcw_.part != nullptr ||
+        gdn_split_.y != nullptr || lead_ready_ != nullptr || choice_lead_ != nullptr || !marks_.empty() ||
+        has_lm_head_lora || overlap_ != nullptr || draft_q_ != nullptr || block_head_ != nullptr ||
+        vision_ != nullptr || paged_kv_ctrl_ != nullptr || paged_kv_slab_ != nullptr || head_screen_ != nullptr ||
+        lookahead_.State() != nullptr
+#ifdef QWEN4_MODEL_TARGET
+        || bf16_draft_blocks_dev_ != nullptr || bf16_draft_q_ != nullptr || dflash2_ != nullptr
+#endif
+        ;
+    if (has_gpu_resources) HIP_OK_CLEANUP(hipDeviceSynchronize());
+    lookahead_.Release();
+#ifdef QWEN4_MODEL_TARGET
+    draft_graph_.Clear();
+    dflash2_.reset();
+    bf16_draft_q_.reset();
+#endif
+    overlap_.reset();
+    draft_q_.reset();
+    block_head_.reset();
+    vision_.reset();
+    paged_kv_ctrl_.reset();
+    paged_kv_slab_.reset();
+    head_screen_.reset();
+    ReleaseDraftAndSideResources();
+    for (void* p : std::exchange(owned_allocs_, {})) {
+      if (p) HIP_OK_CLEANUP(hipFree(p));
+    }
+    buffers_.clear();
+    expert_items_.clear();
+    lm_head_lora_.Free();
+    sequence_ = nullptr;
+    sequences_.clear();
+    loop_banks_.clear();
+    paged_cut_ = {};
+    m_.Release();
+    if (FILE* f = std::exchange(route_dump_, nullptr)) std::fclose(f);
+  }
+#ifndef BATCH_SPEC_CLEANUP_ONLY_TEST
+ private:
+#endif

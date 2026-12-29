@@ -550,8 +550,8 @@ class UnifiedKvSlab {
     // Synchronize all in-flight GPU work BEFORE clearing segment pointers to nullptr (H3).
     HIP_OK(hipStreamSynchronize(0));
     UnbindSegmentSlot(seg_id);
-    segments_[seg_id].Reset();
     --allocated_segments_;
+    segments_[seg_id].Reset();
   }
 
   bool Allocated() const noexcept { return configured_; }

@@ -124,7 +124,7 @@ struct VisionW {
   VisionW() = default;
   VisionW(const VisionW&) = delete;
   VisionW& operator=(const VisionW&) = delete;
-  ~VisionW() { for (const auto& s : buffers) if (s.pointer) HIP_OK_CLEANUP(hipFree(const_cast<void*>(s.pointer))); }
+  ~VisionW() { for (const auto& s : std::exchange(buffers, {})) if (s.pointer) HIP_OK_CLEANUP(hipFree(const_cast<void*>(s.pointer))); }
 };
 
 struct Model {
@@ -140,6 +140,11 @@ struct Model {
   std::vector<DeviceSpan> buffers;
   uint8_t* static_base = nullptr;
   size_t static_bytes = 0;
+  Model() = default;
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
+  ~Model() { Release(); }
+  void Release() noexcept { for (const auto& s : std::exchange(buffers, {})) if (s.pointer) HIP_OK_CLEANUP(hipFree(const_cast<void*>(s.pointer))); embed = nullptr; static_base = nullptr; static_bytes = 0; bytes = 0; }
   // True when ok(layer) holds for every trunk layer (the MTP block is not one). The model owns the layer walk.
   template <class Pred> bool AllLayers(Pred ok) const {
     for (int l = 0; l < kLayers; ++l)
@@ -367,6 +372,7 @@ class Loader {
   void ValidateVision(const std::string& P) { crucible::ValidateVision(ck_, P); }
 
   void Load(Model& m, bool streaming = false) {
+    m.Release();
     m.native_fp8_bf16 = native_fp8_bf16_;
     m.mtp_native_fp8_bf16 = mtp_native_fp8_bf16_;
     // EXL3 static-arena streaming lookahead applies to EXL3 packs only.
@@ -419,7 +425,6 @@ class Loader {
     for (int l = 0; l < kLayers; ++l) uploaded.spans.push_back(Upload(m.L[l].moe));
     uploaded.spans.push_back(Upload(m.mtp.L.moe));
     m.bytes = arena_.total() + static_arena.total();
-    m.buffers.clear();
     m.buffers.reserve(arena_.buffers().size() + static_arena.buffers().size() + uploaded.spans.size());
     auto take = [&](std::vector<DeviceSpan> src) { m.buffers.insert(m.buffers.end(), src.begin(), src.end()); };
     take(arena_.Release());

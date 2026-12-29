@@ -1,5 +1,6 @@
 // The helper reads only immutable static weights. It never changes model values.
 #pragma once
+#include <utility>
 #include "../gfx1151/common.h"
 #include "row_policy.h"
 
@@ -134,20 +135,28 @@ class LookaheadRunner {
   LookaheadRunner() = default;
   LookaheadRunner(const LookaheadRunner&) = delete;
   LookaheadRunner& operator=(const LookaheadRunner&) = delete;
-  ~LookaheadRunner() {
-    if (!state_) return;
+  ~LookaheadRunner() { Release(); }
+  void StopAndUnpublish() noexcept {
     if (running_) {  // Stop() with the destructor form: a destructor must not throw (HIP_OK_CLEANUP)
       LookaheadStopKernel<<<1,1>>>(state_);
-      HIP_OK_CLEANUP(hipStreamSynchronize(stream_)); running_=false;
+      if (stream_) HIP_OK_CLEANUP(hipStreamSynchronize(stream_));
+      running_ = false;
+      active_blocks_ = 0;
     }
-    LookaheadInitKernel<<<1,1>>>(nullptr);
+    if (published_) {
+      LookaheadInitKernel<<<1,1>>>(nullptr);
 #ifdef MODULAR_BUILD
-    for (int i=0;i<num_hooks_;++i) hooks_[i](nullptr);
+      for (int i = 0; i < num_hooks_; ++i) hooks_[i](nullptr);
 #endif
-    HIP_OK_CLEANUP(hipStreamSynchronize(0));
-    HIP_OK_CLEANUP(hipStreamDestroy(stream_));
-    HIP_OK_CLEANUP(hipEventDestroy(ready_));
-    HIP_OK_CLEANUP(hipFree(state_));
+      HIP_OK_CLEANUP(hipStreamSynchronize(0));
+      published_ = false;
+    }
+  }
+  void Release() noexcept {
+    StopAndUnpublish();
+    if (hipStream_t s = std::exchange(stream_, nullptr)) HIP_OK_CLEANUP(hipStreamDestroy(s));
+    if (hipEvent_t ev = std::exchange(ready_, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
+    if (LookaheadState* st = std::exchange(state_, nullptr)) HIP_OK_CLEANUP(hipFree(st));
   }
 #ifdef MODULAR_BUILD
   void AddHook(void (*fn)(LookaheadState*)) {
@@ -156,17 +165,24 @@ class LookaheadRunner {
 #endif
   // hold: run LookaheadHoldKernel (CRUCIBLE_MOE_B128=12).
   void Init(uint8_t* base,size_t bytes,bool enabled,bool hold=false) {
+    Release();
     if (!enabled) return;
-    hold_=hold;
-    LookaheadState state{}; state.base=base; state.total=bytes;
-    HIP_OK(hipMalloc(&state_,sizeof(state)));
-    HIP_OK(hipMemcpy(state_,&state,sizeof(state),hipMemcpyHostToDevice));
-    LookaheadInitKernel<<<1,1>>>(state_);
+    hold_ = hold;
+    LookaheadState state{}; state.base = base; state.total = bytes;
+    try {
+      HIP_OK(hipMalloc(&state_, sizeof(state)));
+      HIP_OK(hipMemcpy(state_, &state, sizeof(state), hipMemcpyHostToDevice));
+      HIP_OK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
+      HIP_OK(hipEventCreateWithFlags(&ready_, hipEventDisableTiming));
+      published_ = true;
+      LookaheadInitKernel<<<1,1>>>(state_);
 #ifdef MODULAR_BUILD
-    for (int i=0;i<num_hooks_;++i) hooks_[i](state_);
+      for (int i = 0; i < num_hooks_; ++i) hooks_[i](state_);
 #endif
-    HIP_OK(hipStreamCreateWithFlags(&stream_,hipStreamNonBlocking));
-    HIP_OK(hipEventCreateWithFlags(&ready_,hipEventDisableTiming));
+    } catch (...) {
+      Release();
+      throw;
+    }
   }
   void Start(RowPolicy policy) {
     running_=state_ && policy.blocks!=0;
@@ -200,6 +216,7 @@ class LookaheadRunner {
   hipStream_t stream_=nullptr;
   hipEvent_t ready_=nullptr;
   bool running_=false;
+  bool published_=false;
   bool hold_=false;
   int active_blocks_=0;
 #ifdef MODULAR_BUILD

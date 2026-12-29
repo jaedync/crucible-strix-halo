@@ -2,6 +2,8 @@
 // A separate head workspace lets known MTP catch-up rows run during verification.
 #pragma once
 
+#include <utility>
+
 #ifndef __HIPCC__
 #include "../exl3/decode_support.h"
 #endif
@@ -33,24 +35,44 @@ inline void DispatchAsyncHeadGemvModular(int R, const GroupLike& g, Launch&& lau
 class AsyncHead {
  public:
   explicit AsyncHead(crucible::DeepConfReadout* confidence = nullptr) : confidence_(confidence) {
-    x_ = Scratch<float>(kMaxRows * kHidden);
-    stacks_ = Scratch<float>(kMaxRows * kWide);
-    logits_ = Scratch<float>((size_t)kMaxRows * kVocab);
-    partial_ = Scratch<float>((size_t)kMaxRows * kVocab);
-    xh_ = Scratch<__half>(kMaxRows * kHidden);
-    ids_ = Zeros<int>(kMaxRows);
-    HIP_OK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
-    HIP_OK(hipEventCreateWithFlags(&ready_, hipEventDisableTiming));
+    try {
+      x_ = Scratch<float>(kMaxRows * kHidden);
+      stacks_ = Scratch<float>(kMaxRows * kWide);
+      logits_ = Scratch<float>((size_t)kMaxRows * kVocab);
+      partial_ = Scratch<float>((size_t)kMaxRows * kVocab);
+      xh_ = Scratch<__half>(kMaxRows * kHidden);
+      ids_ = Zeros<int>(kMaxRows);
+      HIP_OK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
+      HIP_OK(hipEventCreateWithFlags(&ready_, hipEventDisableTiming));
+    } catch (...) {
+      Release();
+      throw;
+    }
   }
 
-  ~AsyncHead() {
-    HIP_OK_CLEANUP(hipStreamDestroy(stream_));
-    HIP_OK_CLEANUP(hipEventDestroy(ready_));
-    for (const auto& [r, group] : groups_) HIP_OK_CLEANUP(hipFree(group.d_jobs));
-    for (auto* p : {x_, stacks_, logits_, partial_}) HIP_OK_CLEANUP(hipFree(p));
-    HIP_OK_CLEANUP(hipFree(xh_));
-    HIP_OK_CLEANUP(hipFree(ids_));
-    if (lora_mid_) HIP_OK_CLEANUP(hipFree(lora_mid_));
+  AsyncHead(const AsyncHead&) = delete;
+  AsyncHead& operator=(const AsyncHead&) = delete;
+  ~AsyncHead() { Release(); }
+
+  void Release() noexcept {
+    if (hipStream_t s = std::exchange(stream_, nullptr)) {
+      HIP_OK_CLEANUP(hipStreamSynchronize(s));
+      HIP_OK_CLEANUP(hipStreamDestroy(s));
+    }
+    if (hipEvent_t ev = std::exchange(ready_, nullptr)) HIP_OK_CLEANUP(hipEventDestroy(ev));
+    for (auto& [r, group] : groups_) {
+      if (LinJob* p = std::exchange(group.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      group.d_front = nullptr;
+    }
+    groups_.clear();
+    if (float* p = std::exchange(x_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(stacks_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(logits_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(partial_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (__half* p = std::exchange(xh_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(ids_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(lora_mid_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    lora_mid_rank_ = 0;
   }
 
   void Begin(const Group& source, const float* x, const float* stacks, int R,
@@ -69,7 +91,12 @@ class AsyncHead {
       g.d_jobs = Upload(g.jobs);
       // A front-loaded head (d_front == d_jobs) has only front-order tiles.
       g.d_front = source.d_front == source.d_jobs ? g.d_jobs : nullptr;
-      groups_[R] = g;
+      try {
+        groups_.emplace(R, std::move(g));
+      } catch (...) {
+        if (LinJob* p = std::exchange(g.d_jobs, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        throw;
+      }
     }
     HIP_OK(hipMemcpyAsync(x_, x, sizeof(float) * R * kHidden, hipMemcpyDeviceToDevice, 0));
     HIP_OK(hipMemcpyAsync(stacks_, stacks, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
@@ -211,10 +238,9 @@ class AsyncHead {
 
   void EnsureLoraMid(int rank) {
     if (rank <= lora_mid_rank_) return;
-    if (lora_mid_) {
-      HIP_OK(hipFree(lora_mid_));
-      lora_mid_ = nullptr;
+    if (float* old = std::exchange(lora_mid_, nullptr)) {
       lora_mid_rank_ = 0;
+      HIP_OK_CLEANUP(hipFree(old));
     }
     lora_mid_ = Scratch<float>(static_cast<size_t>(kMaxRows) * static_cast<size_t>(rank));
     lora_mid_rank_ = rank;
@@ -223,13 +249,13 @@ class AsyncHead {
   crucible::DeepConfRow* Scores(int rows) { return confidence_ ? confidence_->Begin(rows) : nullptr; }
   crucible::DeepConfReadout* confidence_;
   std::map<int, Group> groups_;
-  float *x_, *stacks_, *logits_, *partial_;
+  float *x_ = nullptr, *stacks_ = nullptr, *logits_ = nullptr, *partial_ = nullptr;
   float* lora_mid_ = nullptr;
   int lora_mid_rank_ = 0;
-  __half* xh_;
-  int* ids_;
-  hipStream_t stream_;
-  hipEvent_t ready_;
+  __half* xh_ = nullptr;
+  int* ids_ = nullptr;
+  hipStream_t stream_ = nullptr;
+  hipEvent_t ready_ = nullptr;
   crucible::HeadScreenWorkspace screen_ws_;
   int last_R_ = 0;
 };

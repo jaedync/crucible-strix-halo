@@ -145,7 +145,7 @@ class SnapshotChunkPool {
 #ifdef __HIPCC__
     void* device = nullptr;
     if (hipHostGetDevicePointer(&device, chunk.host, 0) != hipSuccess) {
-      HIP_OK(hipHostFree(chunk.host));
+      HIP_OK_CLEANUP(hipHostFree(std::exchange(chunk.host, nullptr)));
       throw std::bad_alloc();
     }
     chunk.device = static_cast<uint8_t*>(device);

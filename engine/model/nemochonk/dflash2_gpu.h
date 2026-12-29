@@ -8,6 +8,7 @@
 #include "kernels/gdp.h"
 #include "model.h"
 #include "tree.h"
+#include "../../runtime/fatal.h"
 #include "../../switches.h"
 
 #ifdef __HIPCC__
@@ -24,6 +25,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace crucible::nemochonk::dflash2_gpu {
@@ -762,16 +764,22 @@ class GpuRuntime {
     if (allocate_wide_gdp_saved) {
       wide_gdp_saved_.Alloc(kWideGdpSavedBytes);
     }
-    CheckHip(hipStreamCreateWithFlags(&draft_stream_, hipStreamNonBlocking), "hipStreamCreateWithFlags");
-    CheckHip(hipEventCreateWithFlags(&sync_event_, hipEventDisableTiming), "hipEventCreateWithFlags");
-    EnsureSlot(0);
+    try {
+      CheckHip(hipStreamCreateWithFlags(&draft_stream_, hipStreamNonBlocking), "hipStreamCreateWithFlags");
+      CheckHip(hipEventCreateWithFlags(&sync_event_, hipEventDisableTiming), "hipEventCreateWithFlags");
+      EnsureSlot(0);
+    } catch (...) {
+      DestroyGraphs();
+      throw;
+    }
   }
 
   void EnsureSlot(int slot) {
     if (slot < 0 || slot >= kMaxSlots) throw std::out_of_range("nemochonk dflash2: slot index out of range");
     if (!slots_[size_t(slot)]) {
-      slots_[size_t(slot)] = std::make_unique<OwnedGpuSlot>();
-      slots_[size_t(slot)]->Init(geom_);
+      auto owned = std::make_unique<OwnedGpuSlot>();
+      owned->Init(geom_);
+      slots_[size_t(slot)] = std::move(owned);
     }
   }
 
@@ -1016,19 +1024,36 @@ class GpuRuntime {
 
     hipGraphExec_t& exec = run_tree ? graph_tree_ : graph_linear_;
     if (!exec) {
-      hipGraph_t graph = nullptr;
+      struct GraphGuard {
+        hipGraph_t graph = nullptr;
+        ~GraphGuard() {
+          if (hipGraph_t g = std::exchange(graph, nullptr)) {
+            const hipError_t destroy_err = hipGraphDestroy(g);
+            if (destroy_err != hipSuccess) {
+              crucible::HipCleanupFailed(hipGetErrorString(destroy_err), __FILE__, __LINE__, "hipGraphDestroy(g)");
+            }
+          }
+        }
+      } captured;
       CheckHip(hipStreamBeginCapture(draft_stream_, hipStreamCaptureModeThreadLocal), "hipStreamBeginCapture");
       try {
         emit_sequence(draft_stream_);
       } catch (...) {
         hipGraph_t aborted = nullptr;
-        (void)hipStreamEndCapture(draft_stream_, &aborted);
-        if (aborted) (void)hipGraphDestroy(aborted);
+        const hipError_t end_err = hipStreamEndCapture(draft_stream_, &aborted);
+        if (end_err != hipSuccess) {
+          crucible::HipCleanupFailed(hipGetErrorString(end_err), __FILE__, __LINE__, "hipStreamEndCapture");
+        }
+        if (aborted) {
+          const hipError_t destroy_err = hipGraphDestroy(aborted);
+          if (destroy_err != hipSuccess) {
+            crucible::HipCleanupFailed(hipGetErrorString(destroy_err), __FILE__, __LINE__, "hipGraphDestroy(aborted)");
+          }
+        }
         throw;
       }
-      CheckHip(hipStreamEndCapture(draft_stream_, &graph), "hipStreamEndCapture");
-      CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "hipGraphInstantiate");
-      (void)hipGraphDestroy(graph);
+      CheckHip(hipStreamEndCapture(draft_stream_, &captured.graph), "hipStreamEndCapture");
+      CheckHip(hipGraphInstantiate(&exec, captured.graph, nullptr, nullptr, 0), "hipGraphInstantiate");
     }
 
     // Order draft_stream_ after default stream (e.g. Target() & CommitContext) via lightweight event.

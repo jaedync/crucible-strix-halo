@@ -325,11 +325,9 @@ struct Dsv41UnifiedKvSlab {
 
   void Release() noexcept {
     for (uint32_t s = 0; s < kDsv41KvTableSlots; ++s) {
-      if (seg_mem[s]) HIP_OK_CLEANUP(hipFree(seg_mem[s]));
-      seg_mem[s] = nullptr;
+      if (uint8_t* p = std::exchange(seg_mem[s], nullptr)) HIP_OK_CLEANUP(hipFree(p));
     }
-    if (device) HIP_OK_CLEANUP(hipFree(device));
-    device = nullptr;
+    if (Dsv41KvSegTables* d = std::exchange(device, nullptr)) HIP_OK_CLEANUP(hipFree(d));
     std::memset(&host, 0, sizeof(host));
   }
 
@@ -348,8 +346,7 @@ struct Dsv41UnifiedKvSlab {
       host.index[s][seg] = nullptr;
     }
     Upload();
-    HIP_OK(hipFree(seg_mem[seg]));
-    seg_mem[seg] = nullptr;
+    if (uint8_t* p = std::exchange(seg_mem[seg], nullptr)) HIP_OK_CLEANUP(hipFree(p));
   }
 
   // Host-side addresses of the compressed or indexer rows of one GPU page for source s.
@@ -431,8 +428,17 @@ struct Dsv41UnifiedKvSlab {
       host.index[s][seg] = p + off;
       off += size_t(AlignUp256(uint64_t(pages) * geom.IndexPageBytes(s)));
     }
+    try {
+      Upload();
+    } catch (...) {
+      for (int s = 0; s < geom.num_sources; ++s) {
+        host.comp[s][seg] = nullptr;
+        host.index[s][seg] = nullptr;
+      }
+      HIP_OK_CLEANUP(hipFree(p));
+      throw;
+    }
     seg_mem[seg] = p;
-    Upload();
     return true;
   }
 

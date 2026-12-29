@@ -12,7 +12,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <exception>
+#include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../exl3/exl3.h"
@@ -518,16 +522,25 @@ class DraftQuantHead {
       std::exit(2);
     }
     const int wpr = DraftQWords(kHidden, bits), ng = DraftQScales(kHidden, bits);
-    HIP_OK(hipMalloc(&words_, (size_t)cap_blocks_ * 128 * wpr * sizeof(uint32_t)));
-    HIP_OK(hipMalloc(&scales_, (size_t)cap_blocks_ * 128 * ng * sizeof(__half)));
-    HIP_OK(hipMalloc(&maxima_, (size_t)kDraftQMaxRows * cap_blocks_ * sizeof(float)));
-    HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
-    HIP_OK(hipMalloc(&partial_, (size_t)kDraftQMaxRows * kDraftQBlocks * kDraftQSplits * 128 * sizeof(float)));
-    QuantizeAndUpload(head, blocks.data(), blocks_, 0);
+    try {
+      HIP_OK(hipMalloc(&words_, (size_t)cap_blocks_ * 128 * wpr * sizeof(uint32_t)));
+      HIP_OK(hipMalloc(&scales_, (size_t)cap_blocks_ * 128 * ng * sizeof(__half)));
+      HIP_OK(hipMalloc(&maxima_, (size_t)kDraftQMaxRows * cap_blocks_ * sizeof(float)));
+      HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
+      HIP_OK(hipMalloc(&partial_, (size_t)kDraftQMaxRows * kDraftQBlocks * kDraftQSplits * 128 * sizeof(float)));
+      QuantizeAndUpload(head, blocks.data(), blocks_, 0);
+    } catch (...) {
+      Release();
+      throw;
+    }
   }
-  ~DraftQuantHead() {
-    for (void* p : {(void*)words_, (void*)scales_, (void*)maxima_, (void*)chosen_, (void*)partial_})
-      if (p) HIP_OK_CLEANUP(hipFree(p));
+  ~DraftQuantHead() { Release(); }
+  void Release() noexcept {
+    if (uint32_t* p = std::exchange(words_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (__half* p = std::exchange(scales_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(maxima_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(chosen_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (float* p = std::exchange(partial_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
   }
   DraftQuantHead(const DraftQuantHead&) = delete;
   DraftQuantHead& operator=(const DraftQuantHead&) = delete;
@@ -599,33 +612,65 @@ class DraftQuantHead {
     std::vector<_Float16> scales(n_rows * ng);
     constexpr int kChunk = 32;  // blocks per decode pass: 21 MB of fp16 rows
     const int alloc_chunk = std::min(kChunk, nblocks);
-    __half* dense;
-    int* ids;
-    HIP_OK(hipMalloc(&dense, (size_t)alloc_chunk * 128 * kHidden * sizeof(__half)));
-    HIP_OK(hipMalloc(&ids, (size_t)alloc_chunk * sizeof(int)));
+    struct TempBufs {
+      __half* dense = nullptr;
+      int* ids = nullptr;
+      ~TempBufs() { Release(); }
+      void Release() noexcept {
+        if (int* p = std::exchange(ids, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (__half* p = std::exchange(dense, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      }
+    } tmp;
+    HIP_OK(hipMalloc(&tmp.dense, (size_t)alloc_chunk * 128 * kHidden * sizeof(__half)));
+    HIP_OK(hipMalloc(&tmp.ids, (size_t)alloc_chunk * sizeof(int)));
     std::vector<_Float16> host((size_t)alloc_chunk * 128 * kHidden);
     const int threads = std::clamp((int)std::thread::hardware_concurrency(), 1, 16);
+    struct JoinGuard {
+      std::vector<std::thread>& threads;
+      std::atomic<bool>& stop;
+      bool spawned = false;
+      ~JoinGuard() {
+        if (!spawned) stop.store(true, std::memory_order_relaxed);
+        for (auto& thread : threads)
+          if (thread.joinable()) thread.join();
+      }
+    };
     for (int c0 = 0; c0 < nblocks; c0 += alloc_chunk) {
       const int count = std::min(alloc_chunk, nblocks - c0);
-      HIP_OK(hipMemcpy(ids, block_ids + c0, (size_t)count * sizeof(int), hipMemcpyHostToDevice));
-      LaunchExl3DenseRows(K_, count, head.tiles, head.svh, ids, kHidden, head.O, head.front_s, dense);
+      HIP_OK(hipMemcpy(tmp.ids, block_ids + c0, (size_t)count * sizeof(int), hipMemcpyHostToDevice));
+      LaunchExl3DenseRows(K_, count, head.tiles, head.svh, tmp.ids, kHidden, head.O, head.front_s, tmp.dense);
       HIP_OK(hipGetLastError());
-      HIP_OK(hipMemcpy(host.data(), dense, (size_t)count * 128 * kHidden * sizeof(__half), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(host.data(), tmp.dense, (size_t)count * 128 * kHidden * sizeof(__half), hipMemcpyDeviceToHost));
       const int rows = count * 128;
-      std::vector<std::thread> pool;
-      for (int t = 0; t < threads; ++t)
-        pool.emplace_back([&, t] {
-          std::vector<float> w(kHidden);
-          for (int i = t; i < rows; i += threads) {
-            for (int e = 0; e < kHidden; ++e) w[e] = float(host[(size_t)i * kHidden + e]);
-            const size_t row = (size_t)c0 * 128 + i;
-            DraftQuantRow(w.data(), kHidden, bits_, words.data() + row * wpr, scales.data() + row * ng);
-          }
-        });
-      for (auto& thread : pool) thread.join();
+      std::atomic<bool> failed{false};
+      std::mutex err_mu;
+      std::exception_ptr worker_err;
+      {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t)threads);
+        JoinGuard join_guard{pool, failed};
+        for (int t = 0; t < threads; ++t) {
+          pool.emplace_back([&, t] {
+            try {
+              std::vector<float> w(kHidden);
+              for (int i = t; i < rows; i += threads) {
+                if (failed.load(std::memory_order_relaxed)) return;
+                for (int e = 0; e < kHidden; ++e) w[e] = float(host[(size_t)i * kHidden + e]);
+                const size_t row = (size_t)c0 * 128 + i;
+                DraftQuantRow(w.data(), kHidden, bits_, words.data() + row * wpr, scales.data() + row * ng);
+              }
+            } catch (...) {
+              failed.store(true, std::memory_order_relaxed);
+              std::lock_guard<std::mutex> lk(err_mu);
+              if (!worker_err) worker_err = std::current_exception();
+            }
+          });
+        }
+        join_guard.spawned = true;
+      }
+      if (worker_err) std::rethrow_exception(worker_err);
     }
-    HIP_OK(hipFree(dense));
-    HIP_OK(hipFree(ids));
+    tmp.Release();
     const size_t dst_row = (size_t)dst_block0 * 128;
     if (wmma_q2_) {
       // Reorder into coalesced 512 B WMMA tile-pairs: [tile][gp][lane 0..15=g0, 16..31=g1].

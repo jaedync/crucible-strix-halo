@@ -10,6 +10,7 @@
 #include "spec_span.h"
 #include <array>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 struct SpecSteps {
@@ -20,11 +21,61 @@ struct SpecSteps {
     double gpu_ms = 0, wall_ms = 0;
   };
 
+  SpecSteps() = default;
+  SpecSteps(const SpecSteps&) = delete;
+  SpecSteps& operator=(const SpecSteps&) = delete;
+  SpecSteps(SpecSteps&& other) noexcept
+      : on_(std::exchange(other.on_, false)),
+        events_(std::exchange(other.events_, {})),
+        cells_(other.cells_),
+        by_depth_(other.by_depth_),
+        margin_n_(other.margin_n_),
+        margin_ok_(other.margin_ok_),
+        margins_(std::move(other.margins_)),
+        call_t0_(other.call_t0_),
+        step_t0_(other.step_t0_),
+        step_gpu_(other.step_gpu_),
+        step_wall_(other.step_wall_),
+        gap_(other.gap_),
+        steps_(other.steps_) {}
+  SpecSteps& operator=(SpecSteps&& other) noexcept {
+    if (this != &other) {
+      ReleaseEvents();
+      on_ = std::exchange(other.on_, false);
+      events_ = std::exchange(other.events_, {});
+      cells_ = other.cells_;
+      by_depth_ = other.by_depth_;
+      margin_n_ = other.margin_n_;
+      margin_ok_ = other.margin_ok_;
+      margins_ = std::move(other.margins_);
+      call_t0_ = other.call_t0_;
+      step_t0_ = other.step_t0_;
+      step_gpu_ = other.step_gpu_;
+      step_wall_ = other.step_wall_;
+      gap_ = other.gap_;
+      steps_ = other.steps_;
+    }
+    return *this;
+  }
+  ~SpecSteps() { ReleaseEvents(); }
+
+  void ReleaseEvents() noexcept {
+    for (auto& e : events_)
+      if (hipEvent_t ev = std::exchange(e, hipEvent_t{})) HIP_OK_CLEANUP(hipEventDestroy(ev));
+    events_.clear();
+  }
+
   void Enable(bool on) {
     on_ = on;
     if (!on_ || !events_.empty()) return;
-    events_.resize(2);
-    for (auto& e : events_) HIP_OK(hipEventCreate(&e));
+    events_.assign(2, hipEvent_t{});
+    try {
+      for (auto& e : events_) HIP_OK(hipEventCreate(&e));
+    } catch (...) {
+      ReleaseEvents();
+      on_ = false;
+      throw;
+    }
   }
 
   void Begin() {
