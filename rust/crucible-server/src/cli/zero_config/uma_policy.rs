@@ -38,7 +38,7 @@ impl EffectiveLayout {
     }
 
     fn reserve_bytes(&self) -> u64 {
-        (self.reserve_mib.max(0) as u64).saturating_mul(1u64 << 20)
+        u64::try_from(self.reserve_mib).unwrap_or(0).saturating_mul(1u64 << 20)
     }
 
     fn full_streams(&self) -> i64 {
@@ -46,6 +46,9 @@ impl EffectiveLayout {
     }
 
     fn validate_strict_bounds(&self, label: &str, max_pos: i64) -> Result<(), String> {
+        if self.ctx <= 0 {
+            return Err(format!("{label} requested --ctx {} must be positive", self.ctx));
+        }
         if self.ctx > max_pos {
             return Err(format!("{label} requested --ctx {} exceeds max_position_embeddings {max_pos}", self.ctx));
         }
@@ -171,7 +174,10 @@ fn check_deepseek_uma_fit(
     inject_ctx: bool,
     kv_delta: i64,
 ) -> FitCheck {
-    let (Some(budget), Some(ref cfg)) = (uma_fit::budget_for_family(host, fp.family), &fp.deepseekv41_config) else {
+    let Some(ref cfg) = fp.deepseekv41_config else {
+        return FitCheck::HardError(format!("{} needs a valid config.json", fp.family.display_name()));
+    };
+    let Some(budget) = uma_fit::budget_for_family(host, fp.family) else {
         return FitCheck::Ok;
     };
     let label = fp.family.display_name();
@@ -235,7 +241,10 @@ fn check_glm_uma_fit(
     inject_ctx: bool,
     kv_delta: i64,
 ) -> FitCheck {
-    let (Some(budget), Some(ref cfg)) = (uma_fit::budget_for_family(host, fp.family), &fp.glm5next_config) else {
+    let Some(ref cfg) = fp.glm5next_config else {
+        return FitCheck::HardError(format!("{} needs a valid config.json", fp.family.display_name()));
+    };
+    let Some(budget) = uma_fit::budget_for_family(host, fp.family) else {
         return FitCheck::Ok;
     };
     let label = fp.family.display_name();
@@ -294,22 +303,17 @@ fn check_inkling_uma_fit(
     run: memory_fit::GlmRun,
     inject_ctx: bool,
 ) -> FitCheck {
-    let needs_check = moe.dflash
-        || flags.has_streams
-        || flags.has_ctx
-        || flags.has_cache_mib
-        || flags.has_host_reserve
-        || flags.explicit_uma_reserve_mib.is_some()
-        || flags.has_short_streams
-        || flags.has_short_ctx;
-    if !needs_check {
-        return FitCheck::Ok;
-    }
-    let (Some(budget), Some(ref cfg)) = (uma_fit::budget_for_family(host, fp.family), &fp.inkling2_config) else {
+    let Some(ref cfg) = fp.inkling2_config else {
+        return FitCheck::HardError(format!("{} needs a valid config.json", fp.family.display_name()));
+    };
+    let Some(budget) = uma_fit::budget_for_family(host, fp.family) else {
         return FitCheck::Ok;
     };
     let label = fp.family.display_name();
     let mut eff = EffectiveLayout::from_flags(flags, rec, inject_ctx);
+    if eff.ctx <= 0 {
+        return FitCheck::HardError(format!("{label} requested --ctx {} must be positive", eff.ctx));
+    }
     if eff.ctx > cfg.max_position_embeddings {
         return FitCheck::HardError(format!(
             "{label} requested --ctx {} exceeds model_max_length {}",
@@ -372,7 +376,10 @@ fn check_muse_glimmer_uma_fit(
     flags: &PreFlightFlags,
     inject_ctx: bool,
 ) -> FitCheck {
-    let (Some(budget), Some(ref cfg)) = (uma_fit::budget_for_family(host, fp.family), &fp.muse_glimmer_config) else {
+    let Some(ref cfg) = fp.muse_glimmer_config else {
+        return FitCheck::HardError(format!("{} needs a valid config.json", fp.family.display_name()));
+    };
+    let Some(budget) = uma_fit::budget_for_family(host, fp.family) else {
         return FitCheck::Ok;
     };
     let label = fp.family.display_name();
@@ -489,7 +496,7 @@ pub(super) fn apply_ple_margin(
         if let (Some(available), Some(reserve)) =
             (available_for_cache_and_reserve_mib, flags.explicit_uma_reserve_mib)
         {
-            cache = cache.min(available.saturating_sub(reserve.max(0) as u64) as i64);
+            cache = cache.min(available.saturating_sub(u64::try_from(reserve).unwrap_or(0)) as i64);
         }
         rec.conversation_cache_mib = cache;
         need.cache = uma_fit::qsa_cache_bytes(cache, paged_qsa);
@@ -499,7 +506,7 @@ pub(super) fn apply_ple_margin(
     let apply_reserve = paged_qsa || cache > 0;
     if apply_reserve && (!flags.has_host_reserve || dec.raised_reserve) {
         rec.host_reserve_mib = reserve;
-        need.reserve = need.reserve.max((reserve as u64) << 20);
+        need.reserve = need.reserve.max(u64::try_from(reserve).unwrap_or(0).saturating_mul(1u64 << 20));
     }
     if !(apply_reserve && dec.raised_reserve) && cache == requested_cache_mib {
         return None;
@@ -510,5 +517,88 @@ pub(super) fn apply_ple_margin(
         ))
     } else {
         Some(format!("crucible: PLE page-cache RAM margin ({margin_gib} GiB): --conversation-cache-mib {cache}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::prepare_serve_with;
+    use crate::cli::uma_fit::{HostMemory, MemoryClass};
+    use crate::testkit::TestDir;
+
+    #[test]
+    fn cru_m7_zero_config_inkling2_fallback_and_invalid_configs_fail_closed() {
+        // 1. 20 GiB Inkling-2 checkpoint on a 16 GiB host with zero explicit layout flags must fail closed.
+        let ink = TestDir::new("cru-m7-zero-inkling");
+        ink.write("config.json", r#"{"model_type":"inkling2_loop"}"#);
+        ink.write("model.safetensors.index.json", r#"{"metadata":{"total_size":21474836480}}"#);
+        let host_16 = HostMemory {
+            mem_total_kb: Some(16 << 20),
+            mem_available_kb: Some(16 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Small,
+        };
+        let argv = ["crucible", "--offline", "--no-state-dir", ink.0.to_str().unwrap()].map(String::from);
+        let err = prepare_serve_with(&argv, None, &host_16, &Default::default(), &Default::default())
+            .expect_err("20 GiB zero-config Inkling-2 on 16 GiB host must fail closed");
+        assert!(err.contains("Inkling") && err.contains("UMA"), "err={err}");
+
+        // 2. Invalid family config.json must fail closed across zero-config admission.
+        let host_128 = HostMemory {
+            mem_total_kb: Some(128 << 20),
+            mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        for (tag, bad_cfg) in [
+            ("glm", r#"{"model_type":"glm5_next","num_hidden_layers":0}"#),
+            ("dsv41", r#"{"model_type":"deepseek_v41","num_hidden_layers":0}"#),
+            ("inkling", r#"{"model_type":"inkling2_loop","num_hidden_layers":0}"#),
+            ("muse", r#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":0}}"#),
+        ] {
+            let dir = TestDir::new(&format!("cru-m7-bad-cfg-{tag}"));
+            dir.write("config.json", bad_cfg);
+            dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":21474836480}}"#);
+            let argv = ["crucible", "--offline", "--no-state-dir", "--no-vision", dir.0.to_str().unwrap()]
+                .map(String::from);
+            let res = prepare_serve_with(&argv, None, &host_128, &Default::default(), &Default::default());
+            assert!(res.is_err(), "{tag} invalid config.json must fail closed in zero-config: {res:?}");
+        }
+    }
+
+    #[test]
+    fn r1_l2_zero_or_negative_ctx_rejected_for_inkling2_and_muse_glimmer() {
+        let host_128 = HostMemory {
+            mem_total_kb: Some(128 << 20),
+            mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        for (tag, cfg_json) in [
+            ("inkling2", r#"{"model_type":"inkling2_loop"}"#),
+            ("muse_glimmer", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
+        ] {
+            let dir = TestDir::new(&format!("r1-l2-ctx-{tag}"));
+            dir.write("config.json", cfg_json);
+            dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":10737418240}}"#);
+            for bad_ctx in ["0", "-1"] {
+                let argv = [
+                    "crucible",
+                    "--offline",
+                    "--no-state-dir",
+                    "--no-vision",
+                    "--ctx",
+                    bad_ctx,
+                    dir.0.to_str().unwrap(),
+                ]
+                .map(String::from);
+                let err = prepare_serve_with(&argv, None, &host_128, &Default::default(), &Default::default())
+                    .expect_err(&format!("{tag} --ctx {bad_ctx} must fail closed"));
+                assert!(err.contains("--ctx"), "{tag} --ctx {bad_ctx} err={err}");
+            }
+        }
     }
 }

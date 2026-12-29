@@ -188,10 +188,16 @@ fn turn_checkpoint_bytes(draft: bool) -> u64 {
 impl Arena {
     // The host conversation cache is independent of the bounded Engram row cache.
     pub fn layout(self, slots: i64, ctx: i64, reserve_mib: i64, cache_mib: i64, budget: u64) -> Self {
-        let mib = |n: i64| (n as u64).saturating_mul(1 << 20);
+        let mib = |n: i64| u64::try_from(n).unwrap_or(0).saturating_mul(1 << 20);
         let cache = super::checkpoint_peak(mib(cache_mib), turn_checkpoint_bytes(self.draft != 0));
         let reserve = mib(reserve_mib).saturating_add(cache);
-        Self { slots: slots as u64, context: ctx as u64, reserve, budget, ..self }
+        Self {
+            slots: u64::try_from(slots).unwrap_or(0),
+            context: u64::try_from(ctx).unwrap_or(0),
+            reserve,
+            budget,
+            ..self
+        }
     }
 
     fn segments(self) -> Result<u64, &'static str> {
@@ -266,5 +272,20 @@ impl Arena {
             engram_gpu: 0,
             uma,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cru_m6_hy4flash_layout_does_not_wrap_negative_mib_or_dims() {
+        let base = Arena::default();
+        assert!(base.layout(1, 1 << 20, -1, 0, 128 << 30).plan().is_ok());
+        assert!(base.layout(1, 1 << 20, RESERVE_MIB, -1, 128 << 30).plan().is_ok());
+        let neg = base.layout(-1, -1, RESERVE_MIB, 0, 128 << 30);
+        assert_eq!((neg.slots, neg.context), (0, 0));
+        assert_eq!(neg.plan(), Err("invalid slot, context or pass size"));
     }
 }

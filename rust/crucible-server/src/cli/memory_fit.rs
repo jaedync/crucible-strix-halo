@@ -112,6 +112,25 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
     if ctx <= 0 || kv_elem_bytes == 0 || mtp_kv_elem_bytes == 0 {
         return 0;
     }
+    if cfg.hidden_size <= 0
+        || cfg.kv_heads <= 0
+        || cfg.head_dim <= 0
+        || cfg.sliding_window <= 0
+        || cfg.sconv_kernel <= 0
+        || cfg.logical_apps <= 0
+        || cfg.total_full_apps < 0
+        || cfg.total_sliding_apps < 0
+        || cfg.total_full_apps.checked_add(cfg.total_sliding_apps) != Some(cfg.logical_apps)
+        || (include_mtp
+            && cfg.has_mtp
+            && (cfg.mtp_kv_heads <= 0
+                || cfg.mtp_head_dim <= 0
+                || cfg.mtp_sliding_window <= 0
+                || cfg.mtp_full_layers < 0
+                || cfg.mtp_sliding_layers < 0))
+    {
+        return u64::MAX;
+    }
     const CONV_ELEM_BYTES: u64 = 4; // FP32 short-conv ring state
     let ctx_u = ctx as u64;
     let kv_dim = (cfg.kv_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
@@ -205,6 +224,15 @@ pub const MUSE_GLIMMER_GPU_KV_ELEM_BYTES: u64 = 2;
 pub fn muse_glimmer_stream_bytes(cfg: &super::formats::MuseGlimmerConfig, ctx: i64) -> u64 {
     if ctx <= 0 {
         return 0;
+    }
+    if cfg.num_hidden_layers <= 0
+        || cfg.kv_heads <= 0
+        || cfg.head_dim <= 0
+        || cfg.sliding_window <= 0
+        || cfg.total_full_layers != cfg.num_hidden_layers / 4
+        || cfg.total_sliding_layers != cfg.num_hidden_layers - cfg.total_full_layers
+    {
+        return u64::MAX;
     }
     let ctx_u = ctx as u64;
     let kv_dim = (cfg.kv_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
@@ -1145,7 +1173,7 @@ pub fn memory_holders_now(exclude: &[i64], proc_root: &std::path::Path, uid: u32
                     }
                 }
             }
-            let gtt: i64 = clients.iter().map(|(_, v)| v).sum();
+            let gtt: i64 = clients.iter().fold(0i64, |acc, (_, v)| acc.saturating_add(*v));
             if rss != 0 || gtt != 0 {
                 let pid: i64 = name.parse().unwrap_or(0);
                 found.push((pid, process_name(&path), rss, gtt));
@@ -1473,5 +1501,42 @@ mod tests {
             assert!(crate::cli::formats::deepseekv41_config(&dir).is_err(), "{bad}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cru_h4_m5_inkling2_and_muse_glimmer_stream_bytes_fail_closed_on_invalid_counts() {
+        let mut bad_ink = crate::cli::formats::Inkling2Config::mini(false);
+        bad_ink.logical_apps = 12;
+        bad_ink.total_full_apps = i64::MIN + 2;
+        bad_ink.total_sliding_apps = i64::MIN + 10;
+        assert_eq!(inkling2_stream_bytes(&bad_ink, 262_144, false), u64::MAX);
+        assert_eq!(inkling2_layout_fits_uma(128 << 30, 0, 0, &bad_ink, 1, 262_144, 0, 0, 0, false), Err(u64::MAX));
+
+        let mut bad_mg = crate::cli::formats::MuseGlimmerConfig::model_15_30b();
+        bad_mg.total_full_layers = 0;
+        bad_mg.total_sliding_layers = bad_mg.num_hidden_layers;
+        assert_eq!(muse_glimmer_stream_bytes(&bad_mg, 262_144), u64::MAX);
+        assert_eq!(
+            muse_glimmer_layout_fits_uma(128 << 30, 0, 0, &bad_mg, 1, 262_144, 0, 0, 0, false),
+            Err(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn cru_l2_memory_holders_now_saturates_drm_gtt_sum_without_overflow() {
+        let root = std::env::temp_dir().join(format!("crs-proc-sat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let entry = root.join("42");
+        std::fs::create_dir_all(entry.join("fdinfo")).unwrap();
+        std::fs::write(entry.join("comm"), "gpu_app\n").unwrap();
+        std::fs::write(entry.join("status"), "VmRSS:\t1000 kB\n").unwrap();
+        std::fs::write(entry.join("fdinfo/5"), "drm-client-id:\t1\ndrm-memory-gtt:\t9223372036854775807 B\n").unwrap();
+        std::fs::write(entry.join("fdinfo/6"), "drm-client-id:\t2\ndrm-memory-gtt:\t9223372036854775807 B\n").unwrap();
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let found = memory_holders_now(&[], &root, uid);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].gtt, i64::MAX as f64);
     }
 }

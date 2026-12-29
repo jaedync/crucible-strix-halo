@@ -251,7 +251,7 @@ const PREFLIGHT: &[(&str, &str)] = &[
     ("NemoChonk", "350e040fd41ea67c"),
     ("DeepseekV41", "4a0ee09f0b9c0bb3"),
     ("Glm", "816006e24c064e3e"),
-    ("Inkling", "18ff7036e07eca16"),
+    ("Inkling", "a2a8cd020dd2634c"),
     ("MuseGlimmer", "feab8fe853b93caf"),
     ("Hy4Flash", "eff40cff0d030364"),
     ("Hy4", "27833f6531502543"),

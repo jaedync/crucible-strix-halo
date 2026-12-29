@@ -56,38 +56,71 @@ pub(super) fn is_kda_projection(key: &str) -> bool {
     key.ends_with(".self_attn.f_a_proj.weight") || key.ends_with(".self_attn.g_a_proj.weight")
 }
 
-// Geometry values are nonnegative int32s. Widen before multiplying and narrow only the final sum.
+// Saturating 256-byte alignment so extreme dimensions never panic in release mode or wrap.
 fn align(n: u128) -> u128 {
-    n.next_multiple_of(256)
+    if n > u128::MAX - 255 {
+        u128::MAX
+    } else {
+        (n + 255) & !255
+    }
 }
 
 fn spans(bytes: &[u128]) -> u128 {
-    bytes.iter().copied().map(align).sum()
+    bytes.iter().copied().fold(0u128, |acc, n| acc.saturating_add(align(n)))
+}
+
+fn pos_u128(n: i64) -> Option<u128> {
+    u128::try_from(n).ok().filter(|&v| v > 0)
+}
+
+fn nonneg_u128(n: i64) -> Option<u128> {
+    u128::try_from(n).ok()
 }
 
 fn kda(c: &Glm5NextConfig, state_width: u128) -> u128 {
-    let width = c.kda_num_heads as u128 * c.kda_head_dim as u128;
-    c.num_kda_layers as u128
-        * spans(&[width * state_width * c.kda_head_dim as u128, width * 3 * (c.kda_short_conv_kernel - 1) as u128 * 4])
+    let (Some(heads), Some(dim), Some(layers), Some(kernel)) = (
+        pos_u128(c.kda_num_heads),
+        pos_u128(c.kda_head_dim),
+        nonneg_u128(c.num_kda_layers),
+        pos_u128(c.kda_short_conv_kernel),
+    ) else {
+        return u128::MAX;
+    };
+    let width = heads.saturating_mul(dim);
+    let state = width.saturating_mul(state_width).saturating_mul(dim);
+    let conv = width.saturating_mul(3).saturating_mul(kernel - 1).saturating_mul(4);
+    layers.saturating_mul(spans(&[state, conv]))
 }
 
 pub fn slot_with_widths(c: &Glm5NextConfig, ctx: i64, draft_kv: bool, state: u64, kv: u64, index: u64) -> u64 {
     if ctx <= 0 || !matches!(state, 2 | 4) || !matches!(kv, 1 | 2 | 4) || !matches!(index, 1 | 2 | 4) {
         return 0;
     }
-    let n = ctx as u128;
-    let pool = c.index_kpool as u128;
-    let d = c.index_head_dim as u128;
-    let mla = c.num_mla_layers as u128;
-    let draft = if draft_kv { c.num_nextn_predict_layers as u128 } else { 0 };
-    let indices = if c.index_share_for_mtp_iteration && mla > 0 { mla } else { mla + draft };
-    let rows = |count: u128, dim: u128, width: u64| {
-        align(count * dim * width as u128) + if width == 1 { align(count * 4) } else { 0 }
+    let (Some(pool), Some(d), Some(mla), Some(draft_layers), Some(kv_rank), Some(hidden)) = (
+        pos_u128(c.index_kpool),
+        pos_u128(c.index_head_dim),
+        nonneg_u128(c.num_mla_layers),
+        nonneg_u128(c.num_nextn_predict_layers),
+        pos_u128(c.kv_lora_rank),
+        pos_u128(c.hidden_size),
+    ) else {
+        return u64::MAX;
     };
+    let n = ctx as u128;
+    let draft = if draft_kv { draft_layers } else { 0 };
+    let indices = if c.index_share_for_mtp_iteration && mla > 0 { mla } else { mla.saturating_add(draft) };
+    let rows = |count: u128, dim: u128, width: u64| {
+        let base = align(count.saturating_mul(dim).saturating_mul(width as u128));
+        let scale = if width == 1 { align(count.saturating_mul(4)) } else { 0 };
+        base.saturating_add(scale)
+    };
+    let mla_bytes = mla.saturating_add(draft).saturating_mul(rows(n, kv_rank, kv));
+    let tail_bytes = 2u128.saturating_mul(align(pool.saturating_mul(d).saturating_mul(4)));
+    let idx_bytes = indices.saturating_mul(rows(n.div_ceil(pool), d, index).saturating_add(tail_bytes));
     let bytes = kda(c, state as u128)
-        + (mla + draft) * rows(n, c.kv_lora_rank as u128, kv)
-        + indices * (rows(n.div_ceil(pool), d, index) + 2 * align(pool * d * 4))
-        + align(c.hidden_size as u128 * 4);
+        .saturating_add(mla_bytes)
+        .saturating_add(idx_bytes)
+        .saturating_add(align(hidden.saturating_mul(4)));
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
@@ -98,46 +131,65 @@ pub const KV_MIN_SEGMENTS: u64 = 2;
 /// O(1) fixed per-slot device state (KDA BF16 recurrent state + conv + MLA/MTP rolling tails + last_hidden).
 /// Mirrors `engine/model/glm5next/kv_pool_layout.h::ComputeGlm5NextPagedKvGeometry().fixed_slot_bytes` byte-for-byte.
 pub fn fixed_slot_bytes(c: &Glm5NextConfig) -> u64 {
-    let pool = c.index_kpool.max(1) as u128;
-    let d = c.index_head_dim as u128;
-    let mla = c.num_mla_layers as u128;
-    let draft = c.num_nextn_predict_layers as u128;
-    let indices = if c.index_share_for_mtp_iteration && mla > 0 { mla } else { mla + draft };
-    let bytes = kda(c, 2) + indices * (2 * align(pool * d * 4)) + align(c.hidden_size as u128 * 4);
+    let (Some(pool), Some(d), Some(mla), Some(draft), Some(hidden)) = (
+        pos_u128(c.index_kpool),
+        pos_u128(c.index_head_dim),
+        nonneg_u128(c.num_mla_layers),
+        nonneg_u128(c.num_nextn_predict_layers),
+        pos_u128(c.hidden_size),
+    ) else {
+        return u64::MAX;
+    };
+    let indices = if c.index_share_for_mtp_iteration && mla > 0 { mla } else { mla.saturating_add(draft) };
+    let tails = indices.saturating_mul(2u128.saturating_mul(align(pool.saturating_mul(d).saturating_mul(4))));
+    let bytes = kda(c, 2).saturating_add(tails).saturating_add(align(hidden.saturating_mul(4)));
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 /// Exact payload bytes of one 64-token unified paged KV page across all MLA and MTP layers.
 /// Mirrors `engine/model/glm5next/kv_pool_layout.h::ComputeGlm5NextPagedKvGeometry().page_payload_bytes` byte-for-byte.
 pub fn page_payload_bytes(c: &Glm5NextConfig) -> u64 {
+    let (Some(pool), Some(kv), Some(d), Some(mla), Some(draft)) = (
+        pos_u128(c.index_kpool),
+        pos_u128(c.kv_lora_rank),
+        pos_u128(c.index_head_dim),
+        nonneg_u128(c.num_mla_layers),
+        nonneg_u128(c.num_nextn_predict_layers),
+    ) else {
+        return u64::MAX;
+    };
     let pt = KV_PAGE_TOKENS as u128;
-    let pool = c.index_kpool.max(1) as u128;
     let kp_blks = pt.div_ceil(pool);
-    let kv = c.kv_lora_rank as u128;
-    let d = c.index_head_dim as u128;
-    let mla = c.num_mla_layers as u128;
-    let draft = c.num_nextn_predict_layers as u128;
-    let mla_b = mla * (pt * kv + pt * 4 + kp_blks * d * 2);
-    let mtp_kp = if c.index_share_for_mtp_iteration && mla > 0 { 0 } else { kp_blks * d * 2 };
-    let mtp_b = draft * (pt * kv + pt * 4 + mtp_kp);
-    u64::try_from(mla_b + mtp_b).unwrap_or(u64::MAX)
+    let kp_bytes = kp_blks.saturating_mul(d).saturating_mul(2);
+    let pt_kv = pt.saturating_mul(kv).saturating_add(pt.saturating_mul(4));
+    let mla_b = mla.saturating_mul(pt_kv.saturating_add(kp_bytes));
+    let mtp_kp = if c.index_share_for_mtp_iteration && mla > 0 { 0 } else { kp_bytes };
+    let mtp_b = draft.saturating_mul(pt_kv.saturating_add(mtp_kp));
+    u64::try_from(mla_b.saturating_add(mtp_b)).unwrap_or(u64::MAX)
 }
 
 /// Exact 256-byte-aligned allocation bytes for one dynamic GPU KV segment of `pages_per_segment` pages.
 /// Mirrors `engine/model/glm5next/kv_pool_layout.h::Glm5NextPagedKvGeometry::SegmentAllocBytes` byte-for-byte.
 pub fn segment_alloc_bytes(c: &Glm5NextConfig, pages_per_segment: u64) -> u64 {
+    let (Some(pool), Some(kv), Some(d), Some(mla), Some(draft)) = (
+        pos_u128(c.index_kpool),
+        pos_u128(c.kv_lora_rank),
+        pos_u128(c.index_head_dim),
+        nonneg_u128(c.num_mla_layers),
+        nonneg_u128(c.num_nextn_predict_layers),
+    ) else {
+        return u64::MAX;
+    };
     let pps = pages_per_segment as u128;
     let pt = KV_PAGE_TOKENS as u128;
-    let pool = c.index_kpool.max(1) as u128;
     let kp_blks = pt.div_ceil(pool);
-    let kv = c.kv_lora_rank as u128;
-    let d = c.index_head_dim as u128;
-    let mla = c.num_mla_layers as u128;
-    let draft = c.num_nextn_predict_layers as u128;
-    let mla_b = mla * (align(pps * pt * kv) + align(pps * pt * 4) + align(pps * kp_blks * d * 2));
-    let mtp_kp = if c.index_share_for_mtp_iteration && mla > 0 { 0 } else { align(pps * kp_blks * d * 2) };
-    let mtp_b = draft * (align(pps * pt * kv) + align(pps * pt * 4) + mtp_kp);
-    u64::try_from(mla_b + mtp_b).unwrap_or(u64::MAX)
+    let seg_kv = align(pps.saturating_mul(pt).saturating_mul(kv));
+    let seg_scale = align(pps.saturating_mul(pt).saturating_mul(4));
+    let seg_kp = align(pps.saturating_mul(kp_blks).saturating_mul(d).saturating_mul(2));
+    let mla_b = mla.saturating_mul(seg_kv.saturating_add(seg_scale).saturating_add(seg_kp));
+    let mtp_kp = if c.index_share_for_mtp_iteration && mla > 0 { 0 } else { seg_kp };
+    let mtp_b = draft.saturating_mul(seg_kv.saturating_add(seg_scale).saturating_add(mtp_kp));
+    u64::try_from(mla_b.saturating_add(mtp_b)).unwrap_or(u64::MAX)
 }
 
 /// Unified dynamic paged KV pool admission footprint: O(1) fixed per-slot state across `streams`,
@@ -148,12 +200,12 @@ pub fn pooled_kv_and_slots_bytes(c: &Glm5NextConfig, streams: i64, full_ctx: i64
         return 0;
     }
     let s = streams as u128;
-    let fixed = s * fixed_slot_bytes(c) as u128;
-    let overflow_and_stage = (s + 1) * page_payload_bytes(c) as u128;
+    let fixed = s.saturating_mul(fixed_slot_bytes(c) as u128);
+    let overflow_and_stage = s.saturating_add(1).saturating_mul(page_payload_bytes(c) as u128);
     let min_pages = (full_ctx as u64).div_ceil(KV_PAGE_TOKENS);
     let min_segs = min_pages.div_ceil(KV_PAGES_PER_SEGMENT).max(KV_MIN_SEGMENTS) as u128;
-    let pool_floor = min_segs * segment_alloc_bytes(c, KV_PAGES_PER_SEGMENT) as u128;
-    u64::try_from(fixed + overflow_and_stage + pool_floor).unwrap_or(u64::MAX)
+    let pool_floor = min_segs.saturating_mul(segment_alloc_bytes(c, KV_PAGES_PER_SEGMENT) as u128);
+    u64::try_from(fixed.saturating_add(overflow_and_stage).saturating_add(pool_floor)).unwrap_or(u64::MAX)
 }
 
 pub fn slot(c: &Glm5NextConfig, ctx: i64) -> u64 {
@@ -173,147 +225,230 @@ pub fn slot(c: &Glm5NextConfig, ctx: i64) -> u64 {
 
 fn rollback(c: &Glm5NextConfig) -> u128 {
     const DRAFTS: u128 = 15;
-    let pool = c.index_kpool as u128;
-    let d = c.index_head_dim as u128;
-    let index = 2 * align(pool * d * 4) + (1 + DRAFTS.div_ceil(pool)) * align(d * 2);
-    let mla = c.num_mla_layers as u128 * index;
-    let extra = if c.index_share_for_mtp_iteration && c.num_mla_layers > 0 { 0 } else { index };
+    let (Some(pool), Some(d), Some(mla_layers), Some(heads), Some(kda_dim), Some(kda_layers), Some(hidden)) = (
+        pos_u128(c.index_kpool),
+        pos_u128(c.index_head_dim),
+        nonneg_u128(c.num_mla_layers),
+        pos_u128(c.kda_num_heads),
+        pos_u128(c.kda_head_dim),
+        nonneg_u128(c.num_kda_layers),
+        pos_u128(c.hidden_size),
+    ) else {
+        return u128::MAX;
+    };
+    let index = 2u128
+        .saturating_mul(align(pool.saturating_mul(d).saturating_mul(4)))
+        .saturating_add(1u128.saturating_add(DRAFTS.div_ceil(pool)).saturating_mul(align(d.saturating_mul(2))));
+    let mla = mla_layers.saturating_mul(index);
+    let extra = if c.index_share_for_mtp_iteration && mla_layers > 0 { 0 } else { index };
     // Glm5NextRollbackLayout saves two KDA snapshots and replays the remaining steps from QKV, vectors and beta.
-    let heads = c.kda_num_heads as u128;
-    let width = heads * c.kda_head_dim as u128;
-    let step = align(3 * width * 4) + 3 * align(width * 4) + align(heads * 4);
-    let replay = (DRAFTS - 1) * c.num_kda_layers as u128 * step;
-    2 * kda(c, 2) + replay + (DRAFTS + 1) * mla + extra + align(c.hidden_size as u128 * 4)
+    let width = heads.saturating_mul(kda_dim);
+    let step = align(3u128.saturating_mul(width).saturating_mul(4))
+        .saturating_add(3u128.saturating_mul(align(width.saturating_mul(4))))
+        .saturating_add(align(heads.saturating_mul(4)));
+    let replay = (DRAFTS - 1).saturating_mul(kda_layers).saturating_mul(step);
+    2u128
+        .saturating_mul(kda(c, 2))
+        .saturating_add(replay)
+        .saturating_add((DRAFTS + 1).saturating_mul(mla))
+        .saturating_add(extra)
+        .saturating_add(align(hidden.saturating_mul(4)))
 }
 
 fn vision(c: &Glm5NextConfig, ctx: u128) -> (u128, u128) {
     const MAX_IMAGE_PIXELS: u128 = 4_194_304; // kGlm5NextMaxImagePixels in arena_plan.h
     let Some(v) = &c.vision else { return (0, 0) };
-    let width = v.hidden_size as u128;
-    let inter = v.intermediate_size as u128;
-    let out = v.out_hidden_size as u128;
+    let (Some(width), Some(inter), Some(out), Some(patch), Some(merge), Some(projection), Some(temporal), Some(ch)) = (
+        pos_u128(v.hidden_size),
+        pos_u128(v.intermediate_size),
+        pos_u128(v.out_hidden_size),
+        pos_u128(v.patch_size),
+        pos_u128(v.spatial_merge_size),
+        pos_u128(v.projection_intermediate_size),
+        pos_u128(v.temporal_patch_size),
+        pos_u128(v.in_channels),
+    ) else {
+        return (u128::MAX, u128::MAX);
+    };
     // Each accepted image occupies one token per complete merge tile, including rectangles.
-    let tile_pixels = (v.patch_size as u128 * v.spatial_merge_size as u128).pow(2);
-    let patches_per_tile = (v.spatial_merge_size as u128).pow(2);
-    let projection = v.projection_intermediate_size as u128;
-    let io = (3 * width).max(inter).max(width * patches_per_tile).max(out).max(projection);
+    let tile_side = patch.saturating_mul(merge);
+    let tile_pixels = tile_side.saturating_mul(tile_side);
+    let patches_per_tile = merge.saturating_mul(merge);
+    let io = 3u128
+        .saturating_mul(width)
+        .max(inter)
+        .max(width.saturating_mul(patches_per_tile))
+        .max(out)
+        .max(projection);
     // Glm5NextVisionScratch keeps one residual and reuses three independently aligned panels.
     let merged = ctx.min(MAX_IMAGE_PIXELS / tile_pixels);
-    let patches = merged * patches_per_tile;
-    let pixels = merged * tile_pixels * v.temporal_patch_size as u128 * v.in_channels as u128;
-    let hidden = patches * width;
-    let panel = pixels.max(3 * hidden).max(patches * inter).max(merged * out).max(merged * projection);
-    (io, align(hidden * 4) + 3 * align(panel * 4))
+    let patches = merged.saturating_mul(patches_per_tile);
+    let pixels = merged.saturating_mul(tile_pixels).saturating_mul(temporal).saturating_mul(ch);
+    let hidden = patches.saturating_mul(width);
+    let panel = pixels
+        .max(3u128.saturating_mul(hidden))
+        .max(patches.saturating_mul(inter))
+        .max(merged.saturating_mul(out))
+        .max(merged.saturating_mul(projection));
+    (io, align(hidden.saturating_mul(4)).saturating_add(3u128.saturating_mul(align(panel.saturating_mul(4)))))
 }
 
 fn moe(c: &Glm5NextConfig, rows: u128, inter: u128) -> u128 {
-    let h = c.hidden_size as u128;
+    let Some(h) = pos_u128(c.hidden_size) else { return u128::MAX };
     let phase_limit = c.n_routed_experts.min(crate::request::MAX_THINK_MOE_TOP_K);
     let experts = c.num_experts_per_tok.max(phase_limit).max(1) as u128;
     // Glm5NextWorkspaceLayout caps route scratch, but keeps the index and weight arrays at full length.
-    let tk = (rows * experts).min(4096 * 8);
-    let decode = rows.min(16) * experts;
+    let tk = rows.saturating_mul(experts).min(4096 * 8);
+    let decode = rows.min(16).saturating_mul(experts);
     let i = c.moe_intermediate_size.max(1) as u128;
-    let partial = (2 * tk).max(8 * decode);
+    let partial = 2u128.saturating_mul(tk).max(8u128.saturating_mul(decode));
     // The task table has six buckets of 36,864 five-int records. Each deduplication record has 18 ints.
     let tables = spans(&[6 * 36_864 * 5 * 4, (6 + 2 * 512) * 4, 128 * 18 * 4, 4]);
-    align(rows * c.n_routed_experts.max(1) as u128 * 4)
-        + 2 * align(rows * experts * 4)
-        + 3 * align(rows * inter * 4)
-        + 2 * align(tk * h * 2)
-        + 2 * align(partial * i)
-        + align(tk * i * 2)
-        + align(partial * h)
-        + 3 * align(tk * 4)
-        + tables
-        + spans(&[rows * h * 4, rows * 2 * h * 4])
+    let routed = c.n_routed_experts.max(1) as u128;
+    align(rows.saturating_mul(routed).saturating_mul(4))
+        .saturating_add(2u128.saturating_mul(align(rows.saturating_mul(experts).saturating_mul(4))))
+        .saturating_add(3u128.saturating_mul(align(rows.saturating_mul(inter).saturating_mul(4))))
+        .saturating_add(2u128.saturating_mul(align(tk.saturating_mul(h).saturating_mul(2))))
+        .saturating_add(2u128.saturating_mul(align(partial.saturating_mul(i))))
+        .saturating_add(align(tk.saturating_mul(i).saturating_mul(2)))
+        .saturating_add(align(partial.saturating_mul(h)))
+        .saturating_add(3u128.saturating_mul(align(tk.saturating_mul(4))))
+        .saturating_add(tables)
+        .saturating_add(spans(&[rows.saturating_mul(h).saturating_mul(4), rows.saturating_mul(2).saturating_mul(h).saturating_mul(4)]))
 }
 
 fn attention(c: &Glm5NextConfig, r: u128, ctx: u128) -> u128 {
-    let heads = c.num_attention_heads as u128;
-    let kv = c.kv_lora_rank as u128;
+    let (Some(heads), Some(kv), Some(q_lora), Some(qk_dim), Some(v_dim), Some(idx), Some(nh), Some(kpool), Some(topk)) = (
+        pos_u128(c.num_attention_heads),
+        pos_u128(c.kv_lora_rank),
+        pos_u128(c.q_lora_rank),
+        pos_u128(c.qk_head_dim),
+        pos_u128(c.v_head_dim),
+        pos_u128(c.index_head_dim),
+        pos_u128(c.index_n_heads),
+        pos_u128(c.index_kpool),
+        pos_u128(c.index_topk),
+    ) else {
+        return u128::MAX;
+    };
     let half = heads == 64 && kv == 512 && c.qk_head_dim % 16 == 0 && c.v_head_dim % 128 == 0;
-    let latent = r.min(1024) * heads * kv * if half { 2 } else { 4 };
-    let absorbed = if half { latent.max(32 * heads * kv * 4) } else { latent };
-    let idx = c.index_head_dim as u128;
-    let nh = c.index_n_heads as u128;
-    let blocks = ctx.div_ceil(c.index_kpool as u128);
-    let sel_stride = (c.index_topk as u128 + c.index_kpool as u128 - 1 + 3) & !3;
+    let latent = r.min(1024).saturating_mul(heads).saturating_mul(kv).saturating_mul(if half { 2 } else { 4 });
+    let absorbed = if half { latent.max(32u128.saturating_mul(heads).saturating_mul(kv).saturating_mul(4)) } else { latent };
+    let blocks = ctx.div_ceil(kpool);
+    let sel_stride = topk.saturating_add(kpool - 1).saturating_add(3) & !3;
     const BATCH: u128 = 64;
     spans(&[
-        r * c.q_lora_rank as u128 * 4,
-        r * heads * c.qk_head_dim as u128 * 4,
-        r * kv * 4,
+        r.saturating_mul(q_lora).saturating_mul(4),
+        r.saturating_mul(heads).saturating_mul(qk_dim).saturating_mul(4),
+        r.saturating_mul(kv).saturating_mul(4),
         absorbed,
         latent,
-        r * heads * c.v_head_dim as u128 * 4,
-        r * nh * idx * 4,
-        r * nh * 4,
-        r * idx * 4,
-        r * idx * 4,
-        idx * 4,
-        BATCH * blocks * 4,
+        r.saturating_mul(heads).saturating_mul(v_dim).saturating_mul(4),
+        r.saturating_mul(nh).saturating_mul(idx).saturating_mul(4),
+        r.saturating_mul(nh).saturating_mul(4),
+        r.saturating_mul(idx).saturating_mul(4),
+        r.saturating_mul(idx).saturating_mul(4),
+        idx.saturating_mul(4),
+        BATCH.saturating_mul(blocks).saturating_mul(4),
         4096,
-        sel_stride * 4,
+        sel_stride.saturating_mul(4),
         4,
-        BATCH * sel_stride * 4,
+        BATCH.saturating_mul(sel_stride).saturating_mul(4),
         BATCH * 4,
-        r * 4,
-        r * nh * 4,
+        r.saturating_mul(4),
+        r.saturating_mul(nh).saturating_mul(4),
     ])
 }
 
 fn workspace(c: &Glm5NextConfig, ctx: u128, r: u128, logits: u128, exact: bool, vision_io: u128) -> u128 {
-    let h = c.hidden_size as u128;
-    let m = c.hc_mult as u128;
-    let kw = c.kda_num_heads as u128 * c.kda_head_dim as u128;
-    let rank = c.max_kda_rank as u128;
-    let streams = if exact || m != 4 || !h.is_multiple_of(4) { r * 4 } else { (r * 2).max(logits.max(16) * 4) };
+    let (Some(h), Some(m), Some(kda_heads), Some(kda_dim), Some(rank), Some(inter_base), Some(attn_heads), Some(v_dim), Some(qk_dim), Some(idx_heads), Some(idx_dim), Some(vocab)) = (
+        pos_u128(c.hidden_size),
+        pos_u128(c.hc_mult),
+        pos_u128(c.kda_num_heads),
+        pos_u128(c.kda_head_dim),
+        pos_u128(c.max_kda_rank),
+        pos_u128(c.intermediate_size),
+        pos_u128(c.num_attention_heads),
+        pos_u128(c.v_head_dim),
+        pos_u128(c.qk_head_dim),
+        pos_u128(c.index_n_heads),
+        pos_u128(c.index_head_dim),
+        pos_u128(c.vocab_size),
+    ) else {
+        return u128::MAX;
+    };
+    let kw = kda_heads.saturating_mul(kda_dim);
+    let streams = if exact || m != 4 || !h.is_multiple_of(4) {
+        r.saturating_mul(4)
+    } else {
+        r.saturating_mul(2).max(logits.max(16).saturating_mul(4))
+    };
+    let m2 = m.saturating_mul(m);
     let hidden = spans(&[
-        r.max(128) * 4,
-        logits.max(128) * 4,
-        logits.max(128) * 4,
-        r * m * m * 4,
-        2 * r * (2 * m + m * m) * 4,
-        r * 4,
-        logits * h * 4,
-        h * 4,
-    ]) + 2 * align(streams * m * h)
-        + 2 * align(r * m * 4)
-        + 4 * align(r * h * 4);
-    let recurrent = 2 * align(r * 3 * kw * 4)
-        + 2 * align(r * rank * 4)
-        + 4 * align(r * kw * 4)
-        + align(r * c.kda_num_heads as u128 * 4);
-    let inter = (c.intermediate_size as u128).max(c.n_shared_experts.max(1) as u128 * c.moe_intermediate_size as u128);
-    let v = c.num_attention_heads as u128 * c.v_head_dim as u128;
-    let q = c.num_attention_heads as u128 * c.qk_head_dim as u128;
-    let index = c.index_n_heads as u128 * c.index_head_dim as u128;
-    let io = (2 * h).max(3 * kw).max(q).max(v).max(index).max(inter).max(vision_io);
-    let vocab = c.vocab_size as u128;
-    let xh = r.min(384) * io;
-    let strip =
-        if r >= 512 { spans(&[(h * (3 * kw).max(v).max(inter) * 2).min(16 << 20), 4096 + 8192 * 32]) } else { 0 };
+        r.max(128).saturating_mul(4),
+        logits.max(128).saturating_mul(4),
+        logits.max(128).saturating_mul(4),
+        r.saturating_mul(m2).saturating_mul(4),
+        2u128.saturating_mul(r).saturating_mul(2u128.saturating_mul(m).saturating_add(m2)).saturating_mul(4),
+        r.saturating_mul(4),
+        logits.saturating_mul(h).saturating_mul(4),
+        h.saturating_mul(4),
+    ])
+    .saturating_add(2u128.saturating_mul(align(streams.saturating_mul(m).saturating_mul(h))))
+    .saturating_add(2u128.saturating_mul(align(r.saturating_mul(m).saturating_mul(4))))
+    .saturating_add(4u128.saturating_mul(align(r.saturating_mul(h).saturating_mul(4))));
+    let recurrent = 2u128
+        .saturating_mul(align(r.saturating_mul(3).saturating_mul(kw).saturating_mul(4)))
+        .saturating_add(2u128.saturating_mul(align(r.saturating_mul(rank).saturating_mul(4))))
+        .saturating_add(4u128.saturating_mul(align(r.saturating_mul(kw).saturating_mul(4))))
+        .saturating_add(align(r.saturating_mul(kda_heads).saturating_mul(4)));
+    let shared_inter = (c.n_shared_experts.max(1) as u128).saturating_mul(c.moe_intermediate_size.max(0) as u128);
+    let inter = inter_base.max(shared_inter);
+    let v = attn_heads.saturating_mul(v_dim);
+    let q = attn_heads.saturating_mul(qk_dim);
+    let index = idx_heads.saturating_mul(idx_dim);
+    let io = 2u128.saturating_mul(h).max(3u128.saturating_mul(kw)).max(q).max(v).max(index).max(inter).max(vision_io);
+    let xh = r.min(384).saturating_mul(io);
+    let strip = if r >= 512 {
+        spans(&[h.saturating_mul(3u128.saturating_mul(kw).max(v).max(inter)).saturating_mul(2).min(16 << 20), 4096 + 8192 * 32])
+    } else {
+        0
+    };
     let exl3 = spans(&[
-        m * 4,
-        logits * vocab * 4,
-        xh * 2,
-        xh.max(r * h.max(v)) * 2,
-        xh.max(logits * vocab) * 4,
-        (align(io.max(vocab)) / 128 + 2) * 4,
-    ]) + strip;
-    hidden + recurrent + attention(c, r, ctx) + moe(c, r, inter) + exl3
+        m.saturating_mul(4),
+        logits.saturating_mul(vocab).saturating_mul(4),
+        xh.saturating_mul(2),
+        xh.max(r.saturating_mul(h.max(v))).saturating_mul(2),
+        xh.max(logits.saturating_mul(vocab)).saturating_mul(4),
+        (align(io.max(vocab)) / 128).saturating_add(2).saturating_mul(4),
+    ])
+    .saturating_add(strip);
+    hidden
+        .saturating_add(recurrent)
+        .saturating_add(attention(c, r, ctx))
+        .saturating_add(moe(c, r, inter))
+        .saturating_add(exl3)
 }
 
 pub fn scratch(c: &Glm5NextConfig, ctx: i64, slots: i64, run: GlmRun) -> u64 {
+    if ctx < 0 || slots < 0 {
+        return u64::MAX;
+    }
     // Match Glm5NextLogitRows for solo verify and short prefill as well as packed slots.
     let logits = (4 * slots.clamp(1, 8) as u128).max(16);
     let grid = if run.prefill > 0 { run.prefill } else { 2048.min(ctx) };
     let rows = (grid.max(16) as u128).max(logits);
     let (io, vision) = vision(c, if run.vision { ctx as u128 } else { 0 });
-    let undo = if run.mtp && c.num_nextn_predict_layers > 0 { rollback(c) * slots as u128 } else { 0 };
+    let undo = if run.mtp && c.num_nextn_predict_layers > 0 {
+        rollback(c).saturating_mul(slots as u128)
+    } else {
+        0
+    };
     let table = super::uma_fit::glm5next_head_bytes(c, run);
-    let total = workspace(c, ctx as u128, rows, logits, run.exact, io) + undo + vision + table;
+    let total = workspace(c, ctx as u128, rows, logits, run.exact, io)
+        .saturating_add(undo)
+        .saturating_add(vision)
+        .saturating_add(table);
     u64::try_from(total).unwrap_or(u64::MAX)
 }
 
@@ -440,5 +575,74 @@ mod tests {
         }
         assert_eq!(scratch(&vision_cfg, 262_144, 4, GlmRun { vision: false, ..run }), base);
         assert_eq!(scratch(&vision_cfg, 64, 2, run), scratch(&vision_cfg, 64, 2, GlmRun { prefill: 64, ..run }));
+    }
+
+    #[test]
+    fn cru_h4_extreme_glm5next_dimensions_fail_closed_without_panic_or_wrap() {
+        // 1. Exact release-mode u128::next_multiple_of panic repro: width * 3 * 1 * 4 == u128::MAX - 3.
+        let mut panic_cfg = Glm5NextConfig::flash_53(false);
+        panic_cfg.kda_num_heads = 3_074_457_345_618_258_603;
+        panic_cfg.kda_head_dim = 9_223_372_036_854_775_807;
+        panic_cfg.kda_short_conv_kernel = 2;
+        assert!(kda(&panic_cfg, 2) >= u64::MAX as u128);
+        assert_eq!(fixed_slot_bytes(&panic_cfg), u64::MAX);
+        assert_eq!(slot(&panic_cfg, 262_144), u64::MAX);
+        assert_eq!(
+            glm5next_layout_fits_uma(128 << 30, 0, 0, &panic_cfg, 1, 262_144, 0, 0, 0, true),
+            Err(u64::MAX)
+        );
+
+        // 2. Exact release-mode KDA wrap-to-zero repro: width * 2 * head_dim wraps to 0 mod 2^128.
+        let mut wrap_cfg = Glm5NextConfig::flash_53(false);
+        wrap_cfg.kda_num_heads = 4_611_686_018_427_387_904;
+        wrap_cfg.kda_head_dim = 4_611_686_018_427_387_904;
+        wrap_cfg.kda_short_conv_kernel = 1;
+        assert!(kda(&wrap_cfg, 2) >= u64::MAX as u128);
+        assert_eq!(fixed_slot_bytes(&wrap_cfg), u64::MAX);
+        assert_eq!(slot(&wrap_cfg, 262_144), u64::MAX);
+        assert_eq!(
+            glm5next_layout_fits_uma(128 << 30, 0, 0, &wrap_cfg, 1, 262_144, 0, 0, 0, true),
+            Err(u64::MAX)
+        );
+
+        // 3. Extreme vision dimensions must saturate rather than panic or wrap.
+        let mut vis_cfg = Glm5NextConfig::flash_53(true);
+        let v = vis_cfg.vision.as_mut().unwrap();
+        v.patch_size = 1;
+        v.spatial_merge_size = 1;
+        v.hidden_size = i64::MAX;
+        v.intermediate_size = i64::MAX;
+        v.temporal_patch_size = i64::MAX;
+        v.in_channels = i64::MAX;
+        assert!(vision(&vis_cfg, 4096).1 >= u64::MAX as u128);
+        assert_eq!(scratch(&vis_cfg, 4096, 1, GlmRun { vision: true, ..Default::default() }), u64::MAX);
+        assert_eq!(
+            glm5next_layout_fits_uma(
+                128 << 30,
+                0,
+                0,
+                &vis_cfg,
+                1,
+                4096,
+                0,
+                0,
+                0,
+                GlmRun { vision: true, ..Default::default() }
+            ),
+            Err(u64::MAX)
+        );
+
+        // 4. Negative or zero divisor dimensions fail closed without panicking.
+        let mut bad_cfg = Glm5NextConfig::flash_53(true);
+        bad_cfg.index_kpool = 0;
+        bad_cfg.kda_num_heads = -1;
+        bad_cfg.kda_short_conv_kernel = 0;
+        bad_cfg.vision.as_mut().unwrap().patch_size = 0;
+        assert_eq!(fixed_slot_bytes(&bad_cfg), u64::MAX);
+        assert_eq!(slot(&bad_cfg, 262_144), u64::MAX);
+        assert_eq!(
+            glm5next_layout_fits_uma(128 << 30, 0, 0, &bad_cfg, 1, 262_144, 0, 0, 0, true),
+            Err(u64::MAX)
+        );
     }
 }
