@@ -83,7 +83,8 @@ location / {
 For text-only servers, `20m` covers the 16 MiB default (`--max-body-mib` accepts 1 to 64 MiB).
 The nginx default of 1 MB refuses large prompts and images.
 
-Crucible refuses `Transfer-Encoding: chunked` request bodies (HTTP 400) and requires a single ASCII decimal `Content-Length` (HTTP 411) and `Content-Type: application/json` (HTTP 415).
+Crucible refuses any `Transfer-Encoding` header (even empty), bare CR, obs-fold, and malformed header lines with HTTP 400.
+It requires a single ASCII decimal `Content-Length` (HTTP 411) and `Content-Type: application/json` (HTTP 415).
 Keep proxy request buffering enabled so the proxy forwards a fixed `Content-Length` upstream.
 
 ## Step 3: tell the server the name of the proxy
@@ -104,8 +105,10 @@ Add the proxy name to the list and restart the server:
 Pass `--allowed-host` more than once for multiple names. A name can include a port (`ai.example.org:8443`).
 Each `setup` run replaces the previous list, so pass every required name each time.
 
-A manual `build/crucible serve` start without an API key (outside Docker) enforces the same strict `Host` list (`localhost`, `127.0.0.1`, `[::1]`, and the bind address).
-Outside Docker, a manual start accepts any `Host` name only when `--api-key-file` is set, until you pass `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS` (a Docker wildcard bind also has no default `Host` list; see [Security](../SECURITY.md)).
+A manual `build/crucible serve` start without an API key enforces the same strict `Host` list.
+That list allows `localhost`, `127.0.0.1`, `[::1]`, and any non-wildcard bind address (excluding `0.0.0.0` and `::`).
+This list stays active in Docker under `CRUCIBLE_CONTAINER_OPEN_BIND=1` when `--api-key-file` is unset (see [Security](../SECURITY.md)).
+A manual start accepts any `Host` name only when `--api-key-file` is set, until you pass `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS`.
 
 As an alternative for non-browser API clients, set the `Host` header in the proxy to `127.0.0.1:8790` (`proxy_set_header Host 127.0.0.1:8790;` in nginx, `header_up Host 127.0.0.1:8790` inside `reverse_proxy` in Caddy).
 Warning: rewriting `Host` breaks browser `POST /v1/requests/{id}/cancel` calls (HTTP 403) because Crucible requires `Origin` to match `Host`.

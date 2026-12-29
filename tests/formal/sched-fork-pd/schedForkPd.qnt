@@ -75,7 +75,7 @@ module schedForkPd {
     jobs: JobId -> Attr,
     slots: List[int],         // the class of each engine slot, ascending
     banks: int,               // engine loop banks; 0 is a stock engine
-    hold: bool,               // the engine stops at pause_at and has append (batched_serve.h:392 ready.append)
+    hold: bool,               // the engine stops at pause_at and has append (batched_serve.h:395 ready.append)
     pool: bool,               // a paged KV pool: busy refusals and LIFO pauses
     grid: bool,               // prefix_grid is set (prefix_admission.rs:83)
     disk: bool,               // state_disk (stage.rs)
@@ -256,7 +256,7 @@ module schedForkPd {
   pure def idOf(x: State, j: JobId): int = minOf(x.active.keys().filter(i => x.active.get(i).job == j), 0)
   pure def running(x: State, j: JobId): bool = x.idOf(j) != 0              // admit.rs:727
   // The per-turn state that two requests must share before one can use the rows of the other
-  // (prefix_admission.rs:58-66, batch_session_open.h:495 SamePromptRows, batch_session_validate.h:100 CheckAppend).
+  // (prefix_admission.rs:58-66, batch_session_open.h:496 SamePromptRows, batch_session_validate.h:100 CheckAppend).
   pure def sameMode(a: JobId, b: JobId): bool = attr(a).tenant == attr(b).tenant and attr(a).mode == attr(b).mode
   pure val NO_RETRY: Retry = { kind: "none", done: false, ticket: false }
   pure val NO_STAGE: Stage = { st: "none", polled: 0, slotFrom: -1 }
@@ -348,7 +348,7 @@ module schedForkPd {
       c >= n and used < total
     }), 0)
   pure def engineBanks(x: State): int = CFG.banks - x.eng.keys().fold(0, (n, i) => n + attr(x.eng.get(i).job).banks)
-  // batch_session_open.h:511-525 ForkDonor
+  // batch_session_open.h:512-526 ForkDonor
   pure def donorOk(x: State, from: int, j: JobId): bool =
     x.eng.keys().contains(from) and {
       val d = x.eng.get(from)
@@ -429,7 +429,7 @@ module schedForkPd {
 
   type Ret = { x: State, ok: bool }
 
-  // fork.rs:86-91 fork_children, batch_session_prefill.h:466 KeepForkOutputs
+  // fork.rs:86-91 fork_children, batch_session_prefill.h:493 KeepForkOutputs
   pure def forkChildren(x: State, j: JobId): bool =
     x.siblings.indices().exists(i => attr(x.siblings.nth(i)).leader == j and not(x.jobs.get(x.siblings.nth(i)).cancelled))
 
@@ -527,7 +527,7 @@ module schedForkPd {
         val e = x.active.get(id)
         e.already + e.count == attr(first).cap and need(f) <= e.class and attr(f).banks == attr(first).banks
       }
-      // batch_session_open.h:576 Append and batch_session_validate.h:100 CheckAppend: the grammar and the pages can refuse, and nothing changes.
+      // batch_session_open.h:577 Append and batch_session_validate.h:100 CheckAppend: the grammar and the pages can refuse, and nothing changes.
       val refused = fits and (((want == "pending" or want == "full") and x.hasGrammar(f)) or (want == "busy" and CFG.pool))
       if (fits and not(refused))
         x.flag(not(x.eng.get(id).held) or not(sameMode(first, f)), "crossTenant").appendTo(id, f)
@@ -888,7 +888,7 @@ module schedForkPd {
     else y.flag(attr(e.job).soft, "grammarEndsTurn").deliverEnd(e.job).release(i)
   }
   pure def runPass(x: State, ids: Set[int], victim: int, stopper: int, dead: Set[int]): State = {
-    // A growing lease pauses the victim (qwen4_kv_pool.h:612-668); the pause has no token. The server releases the leases
+    // A growing lease pauses the victim (qwen4_kv_pool.h:626-682); the pause has no token. The server releases the leases
     // that ended after all events of the pass (events.rs:622-676), and publish_paused counts these ends in paused_epoch.
     val y = if (victim != 0) x.pauseLease(victim) else x
     val z = ordered(ids.exclude(Set(victim)), x.nextId).foldl(y, (acc, i) =>
@@ -966,7 +966,7 @@ module schedForkPd {
   // because the phases between do not read or write its data. This keeps the number of orders small. secondAppend is not
   // exact: it runs only between two steps of serve_held.
   pure def before(x: State, phases: Set[str]): bool = phases.contains(x.pc)
-  // batch_backend.rs:893-916 batch_submit_checked, 920 batch_submit_choices: one queue entry for a group.
+  // batch_backend.rs:916-939 batch_submit_checked, 943 batch_submit_choices: one queue entry for a group.
   // The queue is read by admit, the reservation also by serve_held.
   action submit(j: JobId): bool = all {
     s.before(Set("held", "admit")),
@@ -1016,7 +1016,7 @@ module schedForkPd {
     s.jobs.get(j).sub, s.jobs.get(j).owned, not(s.jobs.get(j).cancelled), s.nCancels < MAX_CANCELS,
     s' = { ...s, nCancels: s.nCancels + 1 }.leaveJob(j),
   }
-  // batch_backend.rs:848-860: the handler of L got the token at the cap. It reads is_held and builds the continuation,
+  // batch_backend.rs:871-883: the handler of L got the token at the cap. It reads is_held and builds the continuation,
   // which sets the weak link (backend/submit.rs build_job).
   // is_held changes in schedule and in serve_held only, and the close phases read the link.
   action contStart = all {
@@ -1034,14 +1034,14 @@ module schedForkPd {
       .upd("L", o => { ...o, left: true })
     else s' = { ...s, cont: "done" }.flag(true, "replyCut").upd("L", o => { ...o, link: "" }).leaveJob("L"),
   }
-  // batch_backend.rs:861
+  // batch_backend.rs:884
   action contSubmit = all {
     s.cont == "submit", s.before(Set("held", "admit")),
     if (s.pending + reserved("F") <= CFG.limit or FIX_ANSWER_LIMIT > 0)
       s' = { ...s, cont: "cancel", queue: s.queue.append("F"), pending: s.pending + reserved("F") }.upd("F", o => { ...o, sub: true, owned: true, tracked: MAX_API == 0 })
     else s' = { ...s, cont: "done" }.flag(true, "replyCut").upd("L", o => { ...o, link: "" }).leaveJob("L"),
   }
-  // batch_backend.rs:862
+  // batch_backend.rs:885
   action contCancel = all { s.cont == "cancel", s' = { ...s, cont: "done" }.leaveJob("L") }
   // A second continuation of the same held job: the guard of append.rs:41-46 must refuse it while the first one waits.
   action secondAppend = all {
@@ -1082,7 +1082,7 @@ module schedForkPd {
       and (w == "pending" implies x.nPend < MAX_PEND and JOBS.exists(j => attr(j).constr))
       and (w == "full" implies x.nFull < MAX_FULL and JOBS.exists(j => attr(j).constr)))
   // A lease that the engine can pause. The real rule takes the newest lease and never the only one
-  // (qwen4_kv_pool.h:612-668); any lease with a peer covers that rule and the other backends.
+  // (qwen4_kv_pool.h:626-682); any lease with a peer covers that rule and the other backends.
   pure def victims(x: State): Set[int] =
     if (CFG.pool and x.nPauses < MAX_PAUSES and x.eng.keys().size() > 1) x.eng.keys().union(Set(0)) else Set(0)
   pure def stoppers(x: State): Set[int] = if (x.nStops < MAX_STOPS) x.eng.keys().union(Set(0)) else Set(0)

@@ -32,7 +32,8 @@ Swapped images with identical dimensions invalidate the cache at the changed ima
 
 `Glm5NextGpuSession` commits decode tokens into the paged KV pool and captures turn-end checkpoints for every cacheable request (`cache_control != "bypass"`).
 `crucible serve` defaults `--session-replay` to `1` (required for `--state-dir`), while the shipped GPU session ignores `--session-replay 0`.
-Tool-tail extension jobs (`--extend-tool-tails`) default to `0` for GLM-5.3-Flash.
+Tool-tail extension jobs (`--extend-tool-tails`) default to `0` for all paged families, including GLM-5.3-Flash.
+They default to `1` only for unpaged Qwen4 and Flash-Next (`--short-streams > 0`, `CRUCIBLE_LOOP_ADAPTER`, or `--serial`).
 Ordinary tool conversations still reuse cached prefixes.
 
 Pass `--state-dir DIR` to spill 64-token KV pages (`.kvp`) and KDA checkpoints (`.gdp`) to SSD under `kv_pages_v1/<identity>/` (spill tag `glm5next-spill-v2`).
@@ -90,14 +91,15 @@ hf download turboderp/GLM-5.3-Flash-exl3 --revision sc_2.60bpw \
 build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790
 ```
 
-`build/crucible serve` detects `glm5_next` from `config.json` and loads `build/lib/libcrucible_glm5next.so` in-process (`dlopen` with `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE`).
+`build/crucible serve` detects `glm5_next` from `config.json` and loads `build/lib/libcrucible_glm5next.so` in-process (`dlopen` with `RTLD_NOW | RTLD_LOCAL`).
+After the `crucible_plugin_v1` handshake succeeds, it promotes the handle with `RTLD_NOLOAD | RTLD_NODELETE`; if the handshake fails, it calls `dlclose`.
 The streaming loader reads one safetensors shard at a time (`1` open shard file descriptor) with bounded host staging and `POSIX_FADV_DONTNEED` eviction.
 On `128 GB` unified memory, the auto-fit ladder tests `8`, `4`, `2`, and `1` streams at `256K` context (`262,144` tokens).
 When memory is tighter, it steps down to `1 x 128K`, `1 x 64K`, and a fallback of `1 x 32K`.
 Pass `--streams 1 --ctx 1048576` for `1 x 1M` context.
 
-- **Vision:** The server loads `glm5_next_vision` (`image_token_id = 154854`) automatically when the checkpoint has a runnable vision tower and UMA memory allows it. Pass `--vision` to require the vision tower at startup, or pass `--no-vision` to disable image inputs and reclaim RAM.
-- **Speculation:** Pass `--mtp-window 0` to disable MTP speculative decoding at startup, or send `"spec": 0` per request for autoregressive decode.
+- **Vision:** The server loads `glm5_next_vision` (`image_token_id = 154854`) automatically when the checkpoint has a runnable vision tower and UMA memory allows it. Vision encoding uses `PassWait` synchronization. Pass `--vision` to require the vision tower at startup, or pass `--no-vision` to disable image inputs and reclaim RAM.
+- **Speculation and batched KDA:** Pass `--mtp-window 0` to disable MTP speculative decoding at startup, or send `"spec": 0` per request for autoregressive decode. `engine/ffi/glm5next_mtp_state.h` isolates per-slot MTP session state, and `Glm5NextKdaShortConvStepBatchKernel` batches KDA short-convolution steps across active slots.
 - **Reasoning and tools:** `crucible-chat` renders reasoning and `<tool_call>` tags automatically. The server separates thinking content from assistant text even when `enable_thinking` is `false`. See [SERVER.md](SERVER.md) and [THINKING_GUARDS.md](THINKING_GUARDS.md) for request options and thinking budgets.
 
 ## Measured performance and gates

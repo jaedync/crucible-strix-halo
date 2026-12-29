@@ -11,7 +11,7 @@ A missed clock update can empty a warm cache during one pressure spike.
 An early free can leave a page table or a spill ticket in a segment that no longer exists.
 A wrong victim makes the newest conversation compute its whole prompt again.
 
-This record covers the time and pressure rules of #492 and the cold page rules of #297 at `7810208` (#523).
+This record covers the time and pressure rules of #492 and the cold page rules of #297, synced to `e4dc421` (from `7810208` after `#544`, `#584`, `#586`, `#590`, and `#597`).
 The runs below name the code `1b4fcaa`. That is the commit of #523 on its branch, before the squash. The covered files are the same in both.
 The Hy4.1 and QSA records cover page sharing and checkpoint placement.
 They allow an arbitrary shrink, so neither one checks when contraction can start.

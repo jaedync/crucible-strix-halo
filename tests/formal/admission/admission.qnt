@@ -9,7 +9,7 @@ module admission {
                  build: str, retries: int, free: int, retained: bool }
   var s: State
 
-  // batch_backend.rs:893-915, backend/shared.rs:575-581. One short slot and one long slot.
+  // batch_backend.rs:916-938, backend/shared.rs:575-581. One short slot and one long slot.
   action init = s' = { phase: "queued", pending: COST, peer: 0, probe: 0, follow: false,
                        build: "idle", retries: 0, free: 2, retained: false }
 
@@ -26,7 +26,7 @@ module admission {
            pending: if (publish) s.pending + 1 else s.pending },
   }
 
-  // batch/admit.rs:38-45,249-267,539-546,613-662; batch/command.rs:531-606; link.rs:54-58.
+  // batch/admit.rs:38-45,249-267,539-546,613-662; batch/command.rs:531-606; link.rs:60-64.
   action beginOpen = all {
     s.phase == "queued",
     s' = { ...s, phase: "opening", free: s.free - 1, probe: 0,
@@ -34,7 +34,7 @@ module admission {
   }
 
   val reserved = if (s.build == "building") 1 else 0
-  // batch_backend.rs:901-914, admission.rs:32-49,59-65. A third handler can submit in the gap.
+  // batch_backend.rs:924-937, admission.rs:32-49,59-65. A third handler can submit in the gap.
   // No other handler moves between its reservation and publication in this bounded race.
   action submit(n: int, continuation: bool): bool = all {
     s.phase == "opening", s.probe == 0, s.peer == 0,
@@ -64,7 +64,7 @@ module admission {
     s' = { ...s, phase: "closed", free: s.free + 1, retained: KEEP_RELEASED },
   }
 
-  // batch.rs:893-929; batch_backend.rs:959-979. Stop at the first client's end after the build settles.
+  // batch.rs:893-929; batch_backend.rs:982-1003. Stop at the first client's end after the build settles.
   action step = any {
     reserve,
     nondet publish = Set(true, false).oneOf()

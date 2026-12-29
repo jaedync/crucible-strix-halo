@@ -5,7 +5,7 @@ This folder holds a checked model of one HTTP request in `crucible-server`, from
 model on the real `Handler`.
 Parent: [tests/formal/README.md](../README.md).
 
-**State:** all three findings below are fixed in `crucible-server`. All 17 properties pass in TLC (`code`: 5,022,428 distinct states) and replay. Synced to commit `f437a2a`.
+**State:** all three findings below are fixed in `crucible-server`. All 17 properties pass in TLC (`code`: 5,022,428 distinct states) and replay. Synced to commit `e4dc421`.
 
 ## Promise
 
@@ -42,15 +42,15 @@ A request goes through these segments. The names are the values of `pc`.
 
 | Segment | Code (`rust/crucible-server/src`) | What the handler does |
 | --- | --- | --- |
-| `new` | `service.rs:454-469`, `handler.rs:901-902,948` | Takes a place, or gives 429. Puts the request in the list. |
-| `track` | `handler.rs:999-1010` | Submits the job. A cancel, a full queue or a closed engine refuses it. |
-| `submitted`, `joined` | `handler.rs:1011-1024` | Gives the job to the entry. Sends the 200 of a stream, if the client asked for no grammar. |
-| `wait` | `handler.rs:621-666`, `1026-1174` | Reads events, looks at the client, sends keepalives and tokens. |
+| `new` | `service.rs:454-469`, `handler.rs:902-903,949` | Takes a place, or gives 429. Puts the request in the list. |
+| `track` | `handler.rs:1000-1011` | Submits the job. A cancel, a full queue or a closed engine refuses it. |
+| `submitted`, `joined` | `handler.rs:1012-1025` | Gives the job to the entry. Sends the 200 of a stream, if the client asked for no grammar. |
+| `wait` | `handler.rs:621-666`, `1027-1175` | Reads events, looks at the client, sends keepalives and tokens. |
 | `relay`, `fanin` | `handler/choices.rs:167-243` | Writes the frames of all choices. After an error, waits for each choice thread. |
-| `concluded` | `handler.rs:1182`, `1229` | Takes the entry out of the list. After this, a cancel gives 404. |
-| `deliver` | `response.rs:954-1147` | Sends the last bytes. |
-| `fail`, `reply` | `handler.rs:424-457`, `823-843` | Decides the error, then sends JSON or an error event. |
-| `closing`, `untrack`, `last` | `handler.rs:333-379`, `844-852` | Cancels the jobs, gives the place back, handles an unexpected failure (500). |
+| `concluded` | `handler.rs:1183`, `1230` | Takes the entry out of the list. After this, a cancel gives 404. |
+| `deliver` | `response.rs:955-1148` | Sends the last bytes. |
+| `fail`, `reply` | `handler.rs:424-457`, `824-844` | Decides the error, then sends JSON or an error event. |
+| `closing`, `untrack`, `last` | `handler.rs:333-379`, `845-853` | Cancels the jobs, gives the place back, handles an unexpected failure (500). |
 
 ## Properties
 
@@ -118,7 +118,7 @@ Fix: `end_cancelled` and `send_api_error` skip JSON output when `wire.response_s
 
 ## The early 200 (#379)
 
-At `syncCommit`, a stream with a grammar of the client sends no byte before its first event (`handler.rs:1017`). This prevents a 200 for a
+At `syncCommit`, a stream with a grammar of the client sends no byte before its first event (`handler.rs:1018`). This prevents a 200 for a
 bad grammar. It also means no status line and no keepalive while the request waits. `today-silent` checks this fact.
 
 The model also has a design that opens the stream earlier. The scheduler marks a grammar as accepted when the engine refuses the open

@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "781020805c114a6b52173073c158de377c7c0cec",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -369,7 +369,7 @@
     {
       "name": "mutant-drop-ckpt-budget-evict",
       "base": "ckpt-cap",
-      "mirrors": "host_checkpoint_store.h:139 omits EvictFor in StoreGrid",
+      "mirrors": "host_checkpoint_store.h:142 omits EvictFor in StoreGrid",
       "replace": [
         { "from": "val s1 = evictFor(s0, GRID_BYTES, budget, inc, pinned, protectedUid)", "to": "val s1 = s0" }
       ],
@@ -387,7 +387,7 @@
     {
       "name": "mutant-optional-over-budget",
       "base": "ckpt-cap",
-      "mirrors": "host_checkpoint_store.h:140 stores an optional payload that does not fit",
+      "mirrors": "host_checkpoint_store.h:143 stores an optional payload that does not fit",
       "replace": [
         { "from": "if (optional and storeTotalBytes(s1) + GRID_BYTES > budget)", "to": "if (false and storeTotalBytes(s1) + GRID_BYTES > budget)" }
       ],
@@ -431,7 +431,7 @@
     {
       "name": "mutant-half-budget",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:198 gives a save only half of the budget",
+      "mirrors": "host_checkpoint_store.h:201 gives a save only half of the budget",
       "replace": [
         { "from": "if (storeTotalBytes(s) + bytes <= budget) s", "to": "if (storeTotalBytes(s) + bytes <= budget / 2) s" }
       ],
@@ -440,7 +440,7 @@
     {
       "name": "mutant-grid-floor",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:137 without the room for four grid payloads",
+      "mirrors": "host_checkpoint_store.h:140 without the room for four grid payloads",
       "replace": [
         { "from": "val budget = maxInt(s.cacheBudget, GRID_BUDGET_FLOOR)", "to": "val budget = s.cacheBudget" }
       ],
@@ -449,7 +449,7 @@
     {
       "name": "mutant-tail-floor",
       "base": "ckpt-cap",
-      "mirrors": "host_checkpoint_store.h:172 without the room for two tails",
+      "mirrors": "host_checkpoint_store.h:175 without the room for two tails",
       "replace": [
         { "from": "val budget = maxInt(s.cacheBudget, 2 * entry.charge)", "to": "val budget = maxInt(s.cacheBudget, entry.charge)" }
       ],
@@ -458,7 +458,7 @@
     {
       "name": "mutant-pinned-ignored",
       "base": "ckpt-cap",
-      "mirrors": "host_checkpoint_store.h:203 ignores the pinned IDs",
+      "mirrors": "host_checkpoint_store.h:206 ignores the pinned IDs",
       "replace": [
         { "from": "val keeps = pinned.contains(u) or u == protectedUid", "to": "val keeps = u == protectedUid" }
       ],
@@ -467,7 +467,7 @@
     {
       "name": "mutant-protected-ignored",
       "base": "ckpt-cap",
-      "mirrors": "host_checkpoint_store.h:202 ignores protected_off",
+      "mirrors": "host_checkpoint_store.h:205 ignores protected_off",
       "replace": [
         { "from": "val keeps = pinned.contains(u) or u == protectedUid", "to": "val keeps = pinned.contains(u)" }
       ],
@@ -485,7 +485,7 @@
     {
       "name": "mutant-tie-newest",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:206 the newest use leaves when the costs are equal",
+      "mirrors": "host_checkpoint_store.h:209 the newest use leaves when the costs are equal",
       "replace": [
         { "from": "else if (best == 0 or costLess(ranked, u, best)) u", "to": "else if (best == 0 or not(costLess(ranked, best, u))) u" }
       ],
@@ -494,7 +494,7 @@
     {
       "name": "mutant-cost-ignores-age",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:248 without the saves since the last use",
+      "mirrors": "host_checkpoint_store.h:251 without the saves since the last use",
       "replace": [
         { "from": "(HALF_COST_TOKENS + cb.toEnd) * (cb.age + 2) * cb.bytes", "to": "(HALF_COST_TOKENS + cb.toEnd) * cb.bytes" },
         { "from": "(HALF_COST_TOKENS + ca.toEnd) * (ca.age + 2) * ca.bytes", "to": "(HALF_COST_TOKENS + ca.toEnd) * ca.bytes" }
@@ -504,7 +504,7 @@
     {
       "name": "mutant-cost-ignores-bytes",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:248 without the bytes",
+      "mirrors": "host_checkpoint_store.h:251 without the bytes",
       "replace": [
         { "from": "(cb.age + 2) * cb.bytes", "to": "(cb.age + 2)" },
         { "from": "(ca.age + 2) * ca.bytes", "to": "(ca.age + 2)" }
@@ -514,7 +514,7 @@
     {
       "name": "mutant-cost-ignores-end",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:247 without to_end",
+      "mirrors": "host_checkpoint_store.h:250 without to_end",
       "replace": [
         { "from": "(HALF_COST_TOKENS + cb.toEnd)", "to": "HALF_COST_TOKENS" },
         { "from": "(HALF_COST_TOKENS + ca.toEnd)", "to": "HALF_COST_TOKENS" }
@@ -524,7 +524,7 @@
     {
       "name": "mutant-cost-ignores-link",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:246 counts all tokens of a checkpoint as saved",
+      "mirrors": "host_checkpoint_store.h:249 counts all tokens of a checkpoint as saved",
       "replace": [
         { "from": "c.at.tokens - (if (c.before == 0) 0 else ranked.get(c.before).at.tokens)", "to": "c.at.tokens" }
       ],
@@ -533,7 +533,7 @@
     {
       "name": "mutant-rank-without-incoming",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:199 ranks without the incoming checkpoint",
+      "mirrors": "host_checkpoint_store.h:202 ranks without the incoming checkpoint",
       "replace": [
         { "from": "val ranked = rankCkpts(s, inc.text.uid, inc.place)", "to": "val ranked = rankCkpts(s, 0, NO_PLACE)" }
       ],
@@ -542,7 +542,7 @@
     {
       "name": "mutant-link-own-page-only",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:347-358 without the walk to the root",
+      "mirrors": "host_checkpoint_store.h:350-361 without the walk to the root",
       "replace": [
         { "from": "if (acc.found != 0 or s.nodes.get(acc.page).parent < 0) acc", "to": "if (true) acc" }
       ],
@@ -551,7 +551,7 @@
     {
       "name": "mutant-link-farthest",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:334 takes the first checkpoint in a page",
+      "mirrors": "host_checkpoint_store.h:337 takes the first checkpoint in a page",
       "replace": [
         { "from": "else if (last != 0 and len <= ranked.get(last).at.tokens % PAGE_TOKENS) last", "to": "else if (last != 0 and len >= ranked.get(last).at.tokens % PAGE_TOKENS) last" }
       ],
@@ -560,7 +560,7 @@
     {
       "name": "mutant-fork-is-no-end",
       "base": "ckpt-cost",
-      "mirrors": "host_checkpoint_store.h:383-384 a checkpoint that two texts continue counts as an early part of one",
+      "mirrors": "host_checkpoint_store.h:386-387 a checkpoint that two texts continue counts as an early part of one",
       "replace": [
         { "from": "continuedBy(ranked, u) != 1", "to": "continuedBy(ranked, u) == 0" }
       ],
@@ -587,7 +587,7 @@
     {
       "name": "mutant-save-keeps-old-links",
       "base": "ckpt-disk",
-      "mirrors": "host_checkpoint_store.h:274 does not store the new link of an older tail at a save",
+      "mirrors": "host_checkpoint_store.h:277 does not store the new link of an older tail at a save",
       "replace": [
         { "from": "val linked = { ...e, before: c.before, late: late }", "to": "val linked = { ...e, before: if (tailUid(e.id) == uid) c.before else e.before, late: late }" }
       ],
@@ -596,7 +596,7 @@
     {
       "name": "mutant-disk-link-drops-chain",
       "base": "ckpt-disk",
-      "mirrors": "host_checkpoint_store.h:279 sets the link to none in place of the one before",
+      "mirrors": "host_checkpoint_store.h:282 sets the link to none in place of the one before",
       "replace": [
         { "from": "if (FIX_PASS_LINK and e.before == gone) before else e.before", "to": "if (FIX_PASS_LINK and e.before == gone) 0 else e.before" }
       ],
@@ -605,7 +605,7 @@
     {
       "name": "mutant-spill-read-fail-leaks-page",
       "base": "faults",
-      "mirrors": "kv_spill_policy.h:121 omits pool.CompleteSpill(page_id, false) when ExtractKvPage throws",
+      "mirrors": "kv_spill_policy.h:130 omits pool.CompleteSpill(page_id, false) when ExtractKvPage throws",
       "replace": [
         { "from": "val sBack = transitionToFree(sCount, ev.pid)", "to": "val sBack = sCount" }
       ],
@@ -749,7 +749,7 @@
     {
       "name": "mutant-corrupt-kvp-accepted",
       "base": "spill-reload",
-      "mirrors": "kv_spill_io.h:887 TryReloadPage skips SHA-256 integrity check and restores corrupt page",
+      "mirrors": "kv_spill_io.h:938 TryReloadPage skips SHA-256 integrity check and restores corrupt page",
       "replace": [
         { "from": "if (dp.corrupt) {\n              // TryReloadPage SHA-256 mismatch:", "to": "if (false and dp.corrupt) {\n              // TryReloadPage SHA-256 mismatch:" }
       ],

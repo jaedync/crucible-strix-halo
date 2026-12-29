@@ -65,9 +65,8 @@ On the 4.05 pack, later turns take 1.45 to 1.56 s with replay and 2.1 to 3.9 s w
 - A turn that ends with tool calls: when `--extend-tool-tails 1` is active (with session replay and `cache_control` `auto`),
   the server prefills the reply as the next request renders it. It runs this prefill after the response while the client
   runs its tools.
-  `--extend-tool-tails` defaults to `0` (off) for every bundled family in its default mode.
-  It defaults to `1` only on Qwen4 or Flash-Next in unpaged static-slot mode (`--short-streams` above 0 or
-  `CRUCIBLE_LOOP_ADAPTER`) with session replay active.
+  `--extend-tool-tails` defaults to `0` (off) for all paged families.
+  It defaults to `1` only for unpaged Qwen4 or Flash-Next (`--short-streams > 0`, `CRUCIBLE_LOOP_ADAPTER`, or `--serial`) with session replay active.
   The job generates 2 tokens, because the engine keeps no tail for a job of 1 token. When the model writes the
   template's next-message start, the next request that sends the reply back unchanged resumes 1 row after the end
   of the reply. Else it resumes from the job's slot point 64 rows before the reply end, or from a host point on the

@@ -1,5 +1,5 @@
 // The life of an in-process engine plugin: load, the owner thread, interleaved prefill passes over the paged KV pool,
-// the watchdog, and the shutdown of the server. The code is at commit f437a2a. README.md has the scope and the results.
+// the watchdog, and the shutdown of the server. The code is at commit e4dc421. README.md has the scope and the results.
 //
 // Paths in the comments: "link" is rust/crucible-server/src/cli/plugin_link.rs, "plugin" is rust/crucible-ffi/src/plugin.rs,
 // "backend" is rust/crucible-server/src/sched/batch_backend.rs, "capi" is engine/ffi/crucible_c_api.cc,
@@ -433,7 +433,7 @@ module pluginShutdownPass {
     family' = family, eng' = eng, pass' = pass, own' = own, lib' = lib, watch' = watch, bad' = bad,
   }
 
-  // engine_wait.rs:42, batch.rs:943-961, pixel_files.rs:90-97: the close ends the wait of the scheduler worker. It drops
+  // engine_wait.rs:42, batch.rs:943-961, pixel_files.rs:107-114: the close ends the wait of the scheduler worker. It drops
   // its jobs, and a job removes its pixel files when it goes.
   val pixelsMayGo = true
   action workerDropsJobs = all {
@@ -445,7 +445,7 @@ module pluginShutdownPass {
     family' = family, eng' = eng, pass' = pass, own' = own, lib' = lib, watch' = watch, bad' = bad,
   }
 
-  // backend:510-511, pixel_files.rs:356-367: the folder goes.
+  // backend:510-511, pixel_files.rs:373-384: the folder goes.
   action closePixels(c: int): bool = all {
     closerAt(c, "pixels"),
     host' = { ...host, pixels: if (pixelsMayGo) false else host.pixels, c: host.c.set(c, "reader") },

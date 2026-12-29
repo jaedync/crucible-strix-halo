@@ -35,7 +35,7 @@ module httpReplyOwnership {
     jobs: CHOICES.mapBy(_ => NOJOB), threads: CHOICES.mapBy(_ => "none"), frames: [], left: N, gone: false
   }
 
-  // handler.rs:811-821 starts each request with no job, no output and no place. sys.places: --max-requests-per-client.
+  // handler.rs:812-822 starts each request with no job, no output and no place. sys.places: --max-requests-per-client.
   action init = {
     nondet places = Set(1, 2).oneOf()
     nondet calm = Set(0, 1, 2).oneOf()
@@ -49,10 +49,10 @@ module httpReplyOwnership {
   pure def say(x: Req): Req = { ...x, body: true, loose: x.loose or x.heads == 0, late: x.late or x.ends > 0 }
   // The end of a reply: [DONE], or a whole JSON body (wire.rs:51-64). Tracked::settle returns the place first (handler/requests.rs:147-148).
   pure def finishReply(x: Req): Req = { ...say(x), ends: x.ends + 1, place: x.place and not(EARLY_RELEASE) }
-  // response.rs:420-438: the 200 of a stream, one time.
+  // response.rs:421-439: the 200 of a stream, one time.
   pure def startStream(x: Req): Req =
     if (x.stream and not(x.head)) { ...status(x, 200), head: true } else x
-  // response.rs:447-457: start() sends the head and the role chunk. A whole reply sends nothing.
+  // response.rs:448-458: start() sends the head and the role chunk. A whole reply sends nothing.
   pure def show(x: Req): Req = if (x.stream) say(startStream(x)) else x
   pure def fails(x: Req, err: str): Req = { ...x, pc: "fail", err: err }
   // handler/requests.rs:130-135: Tracked::check.
@@ -62,7 +62,7 @@ module httpReplyOwnership {
   def hit(r: int): bool = STRESSED.contains(r) and (sys.calm == 0 or (sys.calm == 1 and q.get(r).jobs.get(0).sent > 0))
   pure def stopJobs(x: Req): Req = { ...x, jobs: CHOICES.mapBy(i => { ...x.jobs.get(i), cancelled: true }) }
 
-  // service.rs:454-469; handler.rs:901-902,948; handler/requests.rs:158-178. 429, or a place and an entry in the list.
+  // service.rs:454-469; handler.rs:902-903,949; handler/requests.rs:158-178. 429, or a place and an entry in the list.
   action admit(r: int, stream: bool, grammar: str, valid: bool): bool = {
     val held = REQS.filter(o => q.get(o).place)
     val x = { ...q.get(r), stream: stream, grammar: grammar, valid: valid }
@@ -76,7 +76,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:999-1010; handler/requests.rs:138-144; sched/backend/shared.rs:369-393. A cancel, a closed engine or a full queue refuses.
+  // handler.rs:1000-1011; handler/requests.rs:138-144; sched/backend/shared.rs:369-393. A cancel, a closed engine or a full queue refuses.
   action submit(r: int, full: bool): bool = {
     val x = q.get(r)
     all {
@@ -86,7 +86,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:287-293,1011; active_requests.rs:49-56. A cancel that came first stops the job here.
+  // handler.rs:287-293,1012; active_requests.rs:49-56. A cancel that came first stops the job here.
   action join(r: int): bool = {
     val x = q.get(r)
     all {
@@ -96,7 +96,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:1014-1024; handler/choices.rs:167-198; structured/implicit.rs:15-17. Only a grammar of the client holds the head back.
+  // handler.rs:1015-1025; handler/choices.rs:167-198; structured/implicit.rs:15-17. Only a grammar of the client holds the head back.
   action openHead(r: int): bool = {
     val x = q.get(r)
     val early = x.grammar != "explicit"
@@ -107,7 +107,7 @@ module httpReplyOwnership {
     }
   }
 
-  // response.rs:428-435. The status line went out, and the next write fails. headers_sent stays false.
+  // response.rs:429-436. The status line went out, and the next write fails. headers_sent stays false.
   action brokenHead(r: int): bool = {
     val x = q.get(r)
     all {
@@ -148,8 +148,8 @@ module httpReplyOwnership {
     all { hit(r), x.pc == "wait", x.jobs.get(0).events == [], become(r, fails(x, "e503")) }
   }
 
-  // handler.rs:204-219,654-666,1026-1174. An error event ends the wait before the client check. noticed: the write or the
-  // rate-limited check (handler.rs:630-641) finds that the client left. stop: a stop string ends the reply first (handler.rs:1117-1119).
+  // handler.rs:204-219,654-666,1027-1175. An error event ends the wait before the client check. noticed: the write or the
+  // rate-limited check (handler.rs:630-641) finds that the client left. stop: a stop string ends the reply first (handler.rs:1118-1120).
   action take(r: int, stop: bool, noticed: bool): bool = {
     val x = q.get(r)
     val j = x.jobs.get(0)
@@ -167,7 +167,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler/choices.rs:141-150; handler.rs:1026-1189. One choice thread reads its own job. Its frames go into the channel
+  // handler/choices.rs:141-150; handler.rs:1027-1190. One choice thread reads its own job. Its frames go into the channel
   // (handler/choices.rs:54-68), and its last chunk travels with its end. A closed channel or group ends it.
   action choose(r: int, i: int): bool = {
     val x = q.get(r)
@@ -205,7 +205,7 @@ module httpReplyOwnership {
     all { x.pc == "fanin", CHOICES.forall(i => x.threads.get(i) == "over"), become(r, { ...x, pc: "fail" }) }
   }
 
-  // handler.rs:1182,1229; handler/choices.rs:242; handler/requests.rs; active_requests.rs:185-188.
+  // handler.rs:1183,1230; handler/choices.rs:242; handler/requests.rs; active_requests.rs:185-188.
   // The entry and the client permit leave before the end of the reply.
   action settle(r: int): bool = {
     val x = q.get(r)
@@ -216,8 +216,8 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:1188,1232; response.rs:954-1092,1111-1147; response/choices.rs:53-79. broken: the write fails.
-  // bad: the reply cannot be made (response.rs:959-1005), a 500 after the entry has gone.
+  // handler.rs:1189,1233; response.rs:955-1093,1112-1148; response/choices.rs:53-79. broken: the write fails.
+  // bad: the reply cannot be made (response.rs:960-1006), a 500 after the entry has gone.
   action deliver(r: int, how: str): bool = {
     val x = q.get(r)
     all {
@@ -228,7 +228,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:823-843; handler/requests.rs. The error is in hand. A cancel that came first decides the reply.
+  // handler.rs:824-844; handler/requests.rs. The error is in hand. A cancel that came first decides the reply.
   action failSettle(r: int): bool = {
     val x = q.get(r)
     val fault = x.err == "fault"
@@ -241,7 +241,7 @@ module httpReplyOwnership {
   }
 
   pure val CODES = Map("e400" -> 400, "e429" -> 429, "e499" -> 499, "e500" -> 500, "e503" -> 503)
-  // handler.rs:424-457,823; handler/requests.rs. JSON with a status, or an error in the open stream.
+  // handler.rs:424-457,824; handler/requests.rs. JSON with a status, or an error in the open stream.
   action reply(r: int): bool = {
     val x = q.get(r)
     val started = x.head
@@ -253,14 +253,14 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:844-846. Nobody reads the events of the jobs any more, so the model drops them.
+  // handler.rs:845-847. Nobody reads the events of the jobs any more, so the model drops them.
   action cancelJobs(r: int): bool = {
     val x = q.get(r)
     all { x.pc == "closing", become(r, { ...x, pc: "untrack", frames: [],
       jobs: CHOICES.mapBy(i => { ...x.jobs.get(i), cancelled: true, events: [] }) }) }
   }
 
-  // handler.rs:847-852; service.rs:471-479.
+  // handler.rs:848-853; service.rs:471-479.
   action release(r: int): bool = {
     val x = q.get(r)
     all { x.pc == "untrack", become(r, { ...x, place: false, pc: if (x.err == "fault") "last" else "closed" }) }

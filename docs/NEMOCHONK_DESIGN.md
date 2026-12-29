@@ -331,7 +331,9 @@ For one stream with capacity `C`, reserve these bytes:
 Each live GDP bank uses `31,653,888` bytes; 8 rollback positions use `212.625 MiB` per slot including shared history rows.
 In default mode, complete 128-row panels write GDP inputs and expert shortcuts directly in BF16 panel layout.
 Each GDP head holds state in registers across tiles.
-Short prompts keep multiple weight reads in flight with specialized kernels that preserve wide-kernel operation order (passes above 1,024 rows use wide expert kernels only):
+Short prompts keep multiple weight reads in flight with specialized kernels that preserve wide-kernel operation order (passes above 1,024 rows use wide expert kernels only).
+Default `Q5/Q4/Q6` GDP mode widens un-paneled short-tail dispatch through `brief::LaunchDense` (`UseNativeQ5Brief`, up to 64 rows with zero DRAM weight expansion).
+For sparse attention past one 16,384-token window, `native_select_fp8.h` scores FP8 index keys directly (`UseAttendNativeWide` and `UseAttendWide`).
 
 | Kernel | Used for |
 | --- | --- |

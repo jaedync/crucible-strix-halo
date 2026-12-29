@@ -51,7 +51,7 @@ module psiContraction {
   pure def first(ids: Set[int]): int = ids.fold(MAX_SEGMENTS, (a, b) => smaller(a, b))
   pure def update(p: Pool, i: int, v: int): Pool = { ...p, pages: p.pages.replaceAt(i, v) }
 
-  // kv_spill_io.h:46-99,233-283; kv_page_pool_types.h:105-125. -1 is an absent reading.
+  // kv_spill_io.h:49-102,265-311; kv_page_pool_types.h:105-125. -1 is an absent reading.
   // The recovery probe still has high PSI. GPU free counts GTT and VRAM together.
   pure def sample(k: str): Signal = {
     val avail = if (Set("deficit", "recover").contains(k)) 4
@@ -99,7 +99,7 @@ module psiContraction {
   }
   pure def expireStranded(p: Pool): Pool = range(0, n(p)).foldl(p, (q, i) =>
     if (not(DISK) and Set(LOST, LAPSED).contains(q.pages.nth(i))) strand(q, i) else q)
-  // kv_segment_controller.h:312-317; qwen4_kv_pool.h:1313-1317. Each scan runs at most once a second
+  // kv_segment_controller.h:312-317; qwen4_kv_pool.h:1357-1361. Each scan runs at most once a second
   // (kv_page_pool_segments.h:24,68).
   pure def inspect(p: Pool): Pool = {
     val q = if (p.scanned) p else { ...expireStranded(expireOld(p)), scanned: true }
@@ -107,7 +107,7 @@ module psiContraction {
   }
 
   // kv_page_pool.h:70-75; kv_page_pool_segments.h:166-181. The device synchronizes and frees first.
-  // kv_segment_controller.h:254-268,544-551; qwen4_kv_pool.h:1202-1222.
+  // kv_segment_controller.h:254-268,547-554; qwen4_kv_pool.h:1246-1266.
   pure def finalize(p: Pool): Pool =
     if (p.pending == "none" or lastPage(p) != FREE) p
     else { ...p, pages: p.pages.slice(0, n(p) - 1), pending: "none", arm: false, idleAge: 0,
@@ -131,12 +131,12 @@ module psiContraction {
             else a
     if (moves(b) and at(b, FREE).size() > 0) relocate(b, src, first(at(b, FREE))) else b
   }
-  // kv_segment_controller.h:270-296; qwen4_kv_pool.h:1268-1304. These callers start no new spill.
+  // kv_segment_controller.h:270-296; qwen4_kv_pool.h:1312-1348. These callers start no new spill.
   pure def retire(p: Pool, reason: str): Pool = {
     val started = { ...vacate(p, reason), pending: reason, arm: reason == "pressure" }
     if (lastPage(started) == FREE) finalize(started) else started
   }
-  // kv_segment_controller.h:305-338; qwen4_kv_pool.h:1306-1341. At most two frees fit above the floor.
+  // kv_segment_controller.h:305-338; qwen4_kv_pool.h:1350-1385. At most two frees fit above the floor.
   pure def policy(p: Pool, r: Signal): str =
     if (not(canShrink(p))) "none"
     else if (below(r)) "deficit"
@@ -208,14 +208,14 @@ module psiContraction {
         (n(p) > MIN_SEGMENTS and occupied * 2 < n(p) or b.idleAge == 0) }
   }
 
-  // kv_segment_controller.h:124-137,198-228; qwen4_kv_pool.h:161-220,295-404,1224-1266.
+  // kv_segment_controller.h:124-137,198-228; qwen4_kv_pool.h:165-224,300-412,1268-1310.
   // At time zero both controllers have grown to the ceiling and opened three distinct full pages.
   action init = all {
     st' = { pages: [1, 2, 3], leaves: [], pending: "none", arm: false, psiAge: COOLDOWN,
             idleAge: 0, scanned: false },
     audit' = OK, since' = COOLDOWN, event' = ""
   }
-  // kv_segment_controller.h:528-530; qwen4_kv_pool.h:935-937. Only steady time changes these ages.
+  // kv_segment_controller.h:531-533; qwen4_kv_pool.h:949-951. Only steady time changes these ages.
   action advance(dt: int): bool = all {
     st' = { ...st, scanned: false, psiAge: smaller(COOLDOWN, st.psiAge + dt),
             idleAge: smaller(IDLE, st.idleAge + dt),
@@ -223,7 +223,7 @@ module psiContraction {
               if (leaf.age < 0) leaf else { ...leaf, age: smaller(COLD_LIMIT, leaf.age + dt) })) },
     since' = smaller(COOLDOWN, since + dt), audit' = OK, event' = ""
   }
-  // TickMaintenance drains before the probe (kv_segment_controller.h:424-431, qwen4_kv_pool.h:267-272).
+  // TickMaintenance drains before the probe (kv_segment_controller.h:427-434, qwen4_kv_pool.h:271-276).
   // A pending spill stays pending until complete. Release also calls MaybeContractSegments.
   // The settled pool b and the expectation w do not depend on the sample.
   pure def settle(p: Pool): Pool = if (p.pending == "none") inspect(p) else finalize(p)
@@ -242,9 +242,9 @@ module psiContraction {
                else if (mode != "idle" and kept(q).length() == 1 and kept(b).length() == 2) "deficitOne" else ""
     }
   }
-  // kv_segment_controller.h:305-338; qwen4_kv_pool.h:1306-1341.
+  // kv_segment_controller.h:305-338; qwen4_kv_pool.h:1350-1385.
   action tick(b: Pool, w: Before, k: str): bool = maintenance(st, b, w, k)
-  // kv_page_pool.h:827-838,1372-1380; paged_kv_coordinator.h:282-288; qwen4_kv_pool.h:728-740.
+  // kv_page_pool.h:827-838,1372-1380; paged_kv_coordinator.h:282-288; qwen4_kv_pool.h:742-754.
   // A cached page has a stored checkpoint and the newest use.
   action closePage(i: int, keep: bool): bool = all {
     live(st).contains(i), not(keep) or st.leaves.length() < 2,
@@ -254,18 +254,18 @@ module psiContraction {
       maintenance(p, settle(p), before(p), "quiet")
     }
   }
-  // host_checkpoint_store.h:115-125; qwen4_kv_pool.h:978-982,1007-1016. The page keeps the ID of the lost checkpoint.
+  // host_checkpoint_store.h:118-128; qwen4_kv_pool.h:992-996,1030-1039. The page keeps the ID of the lost checkpoint.
   action loseCheckpoint(i: int): bool = all {
     Set(COLD, EXPIRED).contains(st.pages.nth(i)),
     st' = update(st, i, if (st.pages.nth(i) == COLD) LOST else LAPSED), since' = since, audit' = OK, event' = ""
   }
-  // kv_page_pool.h:901-959; kv_spill_policy.h:112-124. At most two outstanding eviction tickets.
+  // kv_page_pool.h:901-959; kv_spill_policy.h:121-133. At most two outstanding eviction tickets.
   action spill = all {
     st.leaves.length() > 0, at(st, SPILL).size() < 2,
     st' = { ...update(st, st.leaves.head().pid, SPILL), leaves: st.leaves.tail() },
     since' = since, audit' = OK, event' = ""
   }
-  // kv_page_pool.h:1004-1025; kv_segment_controller.h:343-349; qwen4_kv_pool.h:1361-1367.
+  // kv_page_pool.h:1004-1025; kv_segment_controller.h:343-352; qwen4_kv_pool.h:1405-1411.
   // Success and failure both return the page. The controller then tries to finish the retirement.
   action complete(i: int, ok: bool): bool = all {
     st.pages.nth(i) == SPILL,
@@ -280,7 +280,7 @@ module psiContraction {
       }
     }
   }
-  // kv_pool_release.h:21-37; kv_segment_controller.h:270-303; qwen4_kv_pool.h:779-782,1268-1304.
+  // kv_pool_release.h:21-37; kv_segment_controller.h:270-303; qwen4_kv_pool.h:793-796,1312-1348.
   action release(target: int): bool = {
     val goal = larger(target, MIN_SEGMENTS)
     val b = if (n(st) > goal and canShrink(st)) retire(st, "manual") else st
@@ -291,7 +291,7 @@ module psiContraction {
       event' = if (owners(st).exists(id => at(st, id) != at(q, id))) "moved" else ""
     }
   }
-  // kv_page_pool.h:94-102; kv_segment_controller.h:198-228; qwen4_kv_pool.h:1224-1266.
+  // kv_page_pool.h:94-102; kv_segment_controller.h:198-228; qwen4_kv_pool.h:1268-1310.
   action expand = all {
     st.pending == "none", n(st) < MAX_SEGMENTS,
     st' = { ...st, pages: st.pages.append(FREE), idleAge: 0 },

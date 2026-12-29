@@ -5,7 +5,7 @@ Parent: [tests/formal/README.md](../README.md).
 Three Quint models of the code that keeps the state files on the SSD. TLC checks each order of events inside the bounds.
 A replay runs the same event orders against the real C++ code.
 
-- Base: commit `f437a2a` for `siblings.qnt` and `ledger.qnt`, and commit `4ea1f8d` for `store.qnt`.
+- Base: commit `e4dc421` for `siblings.qnt` and `store.qnt`, and commit `f437a2a` for `ledger.qnt` (unchanged through `e4dc421`).
 - The checks ran on 2026-12-27 with Quint 0.33.1 and TLC on Linux 7.3.5 and ext4. After that, only comments and line numbers of the models changed.
 - All 60 checks gave the expected results, including the violations for earlier defects and mutants.
 - The models found seven defects (F1 to F7) in commit `c257703`. This code has the fixes, and each property holds.
@@ -145,6 +145,6 @@ python3 code_mutants.py
 
 - Run `quint verify --backend=tlc` (Quint 0.33.1) on `siblings.qnt` (`fv.json`), `store.qnt` (`store.fv.json`), and `ledger.qnt` (`ledger.fv.json`). See [tests/formal/README.md](../README.md#how-to-run-checks).
 - Run one `quint verify` command at a time on a machine because Quint binds a local port.
-- The model comments and `mirrors` fields of `store.qnt` cite `4ea1f8d`, and those of `siblings.qnt` and `ledger.qnt` cite `f437a2a`. In #491, a prune gained a callback for each dropped checkpoint (`kv_spill_policy.h:52`). In #492, `kv_spill_io.h` gained memory-pressure rules outside these models. The separate record step in `store.qnt` and the old ledger paths in `ledger.qnt` cite `c257703`.
+- The model comments and `mirrors` fields of `store.qnt` and `siblings.qnt` cite `e4dc421`, and those of `ledger.qnt` cite `f437a2a`. In #491, a prune gained a callback for each dropped checkpoint (`kv_spill_policy.h:54`). In #492, `kv_spill_io.h` gained memory-pressure rules outside these models. `#586`, `#590`, and `#597` hardened root validation, in-flight upgrade tracking, and noexcept LRU operations without changing the modeled protocol. The separate record step in `store.qnt` and the old ledger paths in `ledger.qnt` cite `c257703`.
 - When a file under `covers` in a record changes, compare it with the model. Update `syncCommit` after review.
 - After a model change, regenerate the trace archives with `quint run --mbt` using the `traces` settings in each JSON record.

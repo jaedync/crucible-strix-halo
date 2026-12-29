@@ -61,10 +61,16 @@ Because `~/crucible` contains `build/engine/release.json`, `build/crucible updat
 Use `./crucible update` in `~/crucible` instead.
 
 `build/crucible update` fetches `SHA256SUMS` and `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` over HTTPS from GitHub Releases.
-It verifies the archive SHA-256 hash and validates the flat USTAR `manifest.json` (schema v2) sizes and hashes.
-Before modifying installed files, it runs staged `--version` and `setup --check` self-tests.
-It then swaps `build/crucible` and `build/lib/*` atomically with `.prev` backups and runs a post-swap self-test.
-If any check fails, it restores the `.prev` files automatically.
+It verifies the archive SHA-256 hash and validates the flat USTAR `manifest.json` (schema v2), capping archives at `64` members.
+Before modifying installed files, it takes an exclusive update lock and re-reads the installed binary version.
+A queued updater then exits cleanly if a peer finished the update.
+It runs staged `--version` and `setup --check` self-tests with a 30-second timeout per command.
+On an upgrade, it writes `release.json` first, journals newly added plugins in `.crucible-update-created.json`, swaps plugins, and swaps `build/crucible` last.
+On a same-tag repair, it updates `release.json` only after all plugins match.
+It skips targets whose SHA-256 already matches and validates recovered `.prev` backups against the original bundle manifest.
+Directory swaps for private ROCm runtimes and Hugging Face snapshots use Linux `renameat2` (`RENAME_EXCHANGE`) and reuse complete snapshots when exchange is unavailable.
+If swap or post-swap verification fails, rollback restores `build/crucible` first and stops if binary restore fails.
+It then removes created plugins, restores backed-up plugins, and restores `release.json` last only if all plugin steps succeed.
 In a source checkout without `build/engine/release.json`, `build/crucible update` directs you to `./crucible update` or `make update`.
 
 ## Release notifications

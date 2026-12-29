@@ -1,7 +1,7 @@
 {
   "spec": "pluginShutdownPass.qnt",
   "quint": "0.33.1",
-  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "invariants": [
     "noUseAfterFree",
     "noDeadRequest",
@@ -252,7 +252,7 @@
       "name": "mutant-trunk-ignores-abort",
       "base": "passes",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "engine/runtime/prefill_engine.inc:908: a layer runs after the abort flag is set",
+      "mirrors": "engine/runtime/prefill_engine.inc:929: a layer runs after the abort flag is set",
       "replace": [
         {
           "from": "    not(pass.abort),  // trunk:908\n",
@@ -305,7 +305,7 @@
       "name": "mutant-pause-oldest",
       "base": "passes",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "engine/runtime/qwen4_kv_pool.h:643-653: a full pool pauses the oldest request",
+      "mirrors": "engine/runtime/qwen4_kv_pool.h:657-667: a full pool pauses the oldest request",
       "replace": [
         {
           "from": "e.order.foldl(0, (acc, r) => if (r == pin) acc else r)",
@@ -335,7 +335,7 @@
       "name": "mutant-pause-keeps-pages",
       "base": "passes",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "engine/runtime/qwen4_kv_pool.h:959-969: a pause clears the entry and keeps the pages",
+      "mirrors": "engine/runtime/qwen4_kv_pool.h:973-983: a pause clears the entry and keeps the pages",
       "replace": [
         {
           "from": "    pages: e.pages.set(r, Set()),",
@@ -418,7 +418,7 @@
       "name": "mutant-library-before-handle",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "rust/crucible-ffi/src/plugin.rs:244-249, 346-357: the library reference goes before the handle is stopped",
+      "mirrors": "rust/crucible-ffi/src/plugin.rs:290-295, 412-431: the library reference goes before the handle is stopped",
       "replace": [
         {
           "from": "    \"handle\",   // capi",
@@ -437,7 +437,7 @@
       "name": "mutant-handle-not-stopped",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "engine/ffi/crucible_c_api.cc:787-791: the thread ends and the handle is not freed",
+      "mirrors": "engine/ffi/crucible_c_api.cc:817-821: the thread ends and the handle is not freed",
       "replace": [
         {
           "from": "    \"handle\",   // capi:787-791, ffi/engine_ffi.hip:298: the claim, then the handle\n",
@@ -452,7 +452,7 @@
       "name": "mutant-done-counts-as-join",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:34-37, 487-491: the count goes down at thread_done and not at the join",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:34-37, 512-516: the count goes down at thread_done and not at the join",
       "replace": [
         {
           "from": "host.join implies own.pc == \"ended\"  // link",
@@ -482,7 +482,7 @@
       "name": "mutant-handle-taken-twice",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:488, 498: the second close joins the thread again",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:513, 523: the second close joins the thread again",
       "replace": [
         {
           "from": "  val joined = { ...host, join: false,",
@@ -497,7 +497,7 @@
       "name": "mutant-flush-after-poison",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "engine/ffi/crucible_c_api.cc:768-783: a poisoned session writes its states at the stop",
+      "mirrors": "engine/ffi/crucible_c_api.cc:798-813: a poisoned session writes its states at the stop",
       "replace": [
         {
           "from": "val skipFinish = own.poisoned",
@@ -512,7 +512,7 @@
       "name": "mutant-sink-ignores-close",
       "base": "lifecycle",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:354: the sink waits for room after the close",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:379: the sink waits for room after the close",
       "replace": [
         {
           "from": "val loopSeesClose = host.closed",
@@ -527,7 +527,7 @@
       "name": "mutant-lines-do-not-count",
       "base": "watchdog",
       "why": "A copy of the model with one guard removed or changed.",
-      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:351: a line of the engine does not end the silence",
+      "mirrors": "rust/crucible-server/src/cli/plugin_link.rs:376: a line of the engine does not end the silence",
       "replace": [
         {
           "from": "if (w.fatal) w else { ...w, silent: 0, since: 0, total: 0 }",

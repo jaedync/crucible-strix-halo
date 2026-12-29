@@ -2,7 +2,7 @@
 // turn checkpoints (grid and off-grid partial tail), multimodal image boundaries, tenant/policy
 // isolation, SSD spill/reload with corruption handling, dynamic segments, and LIFO preemption.
 //
-// Covered headers at 7810208, with the changes of #297 and #375 to the eviction of cold pages:
+// Covered headers at e4dc421, with the changes of #297 and #375 to the eviction of cold pages:
 //   engine/ffi/hy4flash_paged_kv.h          Hy4FlashPagedStorage, Hy4FlashPagedKvPolicy, Hy4FlashPagedKvManager
 //   engine/model/hy4flash/kv_pool_layout.h  EncodeHy4FlashGpuPageId, Hy4FlashOverflowGpuPageId
 //   engine/runtime/paged_kv_coordinator.h   SlotMappedStorage, PagedKvCoordinator (AdmitAndBind, EnsureCapacityForStep,
@@ -75,7 +75,7 @@ module hy41PagedKv {
   pure val TAIL_BYTES = 3
   pure val TAIL_ENTRY_BYTES = 256                               // sizeof(Hy4FlashTailCheckpoint) (hy4flash_paged_kv.h:275-284)
   pure val MAX_TAIL_ROWS = 16                                   // the longest tail in the last page of a trace
-  pure val HALF_COST_TOKENS = 2048                              // host_checkpoint_store.h:232 kHalfCostTokens
+  pure val HALF_COST_TOKENS = 2048                              // host_checkpoint_store.h:235 kHalfCostTokens
 
   // ---- Derived bounds per CONFIG ----
   pure val STORE_CONFIG: bool = CONFIG == "ckpt-cap" or CONFIG == "ckpt-cost" or CONFIG == "ckpt-disk" or CONFIG == "ckpt-image"
@@ -109,14 +109,14 @@ module hy41PagedKv {
     else if (CONFIG == "ckpt-disk") (if (ONE_TEXT) Set(6) else Set(7))
     else if (CONFIG == "ckpt-image") Set(7)
     else Set(100)
-  // A store with a small budget still holds 4 grid payloads (host_checkpoint_store.h:137) or 2 tails (:169). ckpt-cap has a
+  // A store with a small budget still holds 4 grid payloads (host_checkpoint_store.h:140) or 2 tails (:169). ckpt-cap has a
   // smaller floor: with the floor of the code, two pinned payloads always leave room, so no optional payload is refused.
   // ckpt-disk-tail has the same floor: then a payload from the disk needs the room of a matched tail in few steps.
   pure val GRID_BUDGET_FLOOR: int = if (CONFIG == "ckpt-cap" or ONE_TEXT) 4 else 4 * GRID_BYTES
   // The saves since a use have no effect while the budget holds each checkpoint, so only these configurations count them.
   pure val TRACK_AGES: bool = STORE_CONFIG or TRACK_WITNESSES
   pure val MAX_EVICTIONS: int = if (TRACK_WITNESSES) 12 else 6
-  // KvSegmentController::ExpandLowWater (kv_segment_controller.h:532)
+  // KvSegmentController::ExpandLowWater (kv_segment_controller.h:535)
   pure val EXPAND_LOW_WATER: int = maxInt(1, PAGES_PER_SEG / 4)
 
   pure val MAX_OPENS: int =
@@ -306,7 +306,7 @@ module hy41PagedKv {
     diskCkpts: BlockKey -> DiskCkpt,
     gridCkpts: int -> GridCkpt,
     useLru: List[int],       // both kinds, the oldest use first (CheckpointUse::order, host_checkpoint_store.h:33-36)
-    cacheBudget: int,        // cache_budget_bytes_ (host_checkpoint_store.h:391)
+    cacheBudget: int,        // cache_budget_bytes_ (host_checkpoint_store.h:394)
     upgradedCkpts: Set[int],
     tailCkpts: List[TailCkpt], // most recently used first (host_checkpoint_store.h:66)
     evictedSincePrune: bool,
@@ -1093,7 +1093,7 @@ module hy41PagedKv {
     }
   }
 
-  // KvPagePool::DetachColdLeafNode + ReclaimEvicted (kv_page_pool.h:1286-1315, host_checkpoint_store.h:126-128)
+  // KvPagePool::DetachColdLeafNode + ReclaimEvicted (kv_page_pool.h:1286-1315, host_checkpoint_store.h:129-131)
   pure def detachColdLeafNode(s: State, nid: int, reclaimNow: bool): { st: State, ckptId: int } = {
     val n = s.nodes.get(nid)
     val parentId = n.parent
@@ -1208,7 +1208,7 @@ module hy41PagedKv {
     noteUseOrder(range(0, n).foldl(sUse, (cur, i) => releaseActivePage(cur, pids.nth(n - 1 - i), keepInCache)), used, true)
   }
 
-  // PruneOrphanedOffGridCheckpoints (kv_spill_policy.h:32-59)
+  // PruneOrphanedOffGridCheckpoints (kv_spill_policy.h:34-61)
   pure def hasDiskOrPendingPage(s: State, key: BlockKey): bool =
     s.diskPages.keys().contains(key) or
     s.pendingSpills.keys().exists(pid => s.pendingSpills.get(pid).key == key)
@@ -1224,7 +1224,7 @@ module hy41PagedKv {
         else acc
       )
       val kept = res.kept.foldl(Set(), (acc, e) => acc.union(Set(e.id)))
-      // on_drop passes the link of each dropped tail on (host_checkpoint_store.h:255-258)
+      // on_drop passes the link of each dropped tail on (host_checkpoint_store.h:258-261)
       val sDrop = s.tailCkpts.foldl(s, (cur, e) => if (kept.contains(e.id)) cur else eraseTailCkpt(cur, e.id))
       { ...sDrop, evictedSincePrune: false, pruneRecheck: res.recheck }
     }
@@ -1421,14 +1421,14 @@ module hy41PagedKv {
   }
 
   // ---- SSD Spill Reload (Hy4FlashPagedKvManager::Reload + RestoreSpilledPages) ----
-  // hy4flash_paged_kv.h:469-479, paged_kv_coordinator.h:324-333, kv_segment_controller.h:397-419, kv_page_pool.h:776-823
+  // hy4flash_paged_kv.h:469-479, paged_kv_coordinator.h:324-333, kv_segment_controller.h:400-422, kv_page_pool.h:776-823
   pure def reloadSpilledPrefix(s: State, tenant: int, branch: int, imgMode: int, prefixLen: int): State =
     if (not(ALLOW_SPILL) or prefixLen < PAGE_TOKENS) s
     else if (freeCount(s) == 0 and coldCachedCount(s) == 0 and not(canExpandSegment(s))) s
     else {
       val plan0 = planPrefix(s, tenant, branch, imgMode, prefixLen)
       val maxBlocks = prefixLen / PAGE_TOKENS
-      // PlanSpilledPrefix (kv_spill_policy.h:255-277): find contiguous disk suffix up to last usable checkpoint/tail
+      // PlanSpilledPrefix (kv_spill_policy.h:292-314): find contiguous disk suffix up to last usable checkpoint/tail
       val scan = range(plan0.nodes.length(), maxBlocks).foldl({ keys: [], usable: 0, stopped: false }, (acc, b) =>
         if (acc.stopped) acc
         else {
@@ -1449,7 +1449,7 @@ module hy41PagedKv {
       )
       val keysToLoad = scan.keys.slice(0, scan.usable)
       val initParent = if (plan0.nodes.length() > 0) plan0.nodes.nth(plan0.nodes.length() - 1) else -1
-      // RestoreSpilledPages loop (kv_segment_controller.h:403-418)
+      // RestoreSpilledPages loop (kv_segment_controller.h:406-421)
       range(0, keysToLoad.length()).foldl({ st: s, parent: initParent, stopped: false }, (acc, i) =>
         if (acc.stopped) acc
         else {
@@ -1624,7 +1624,7 @@ module hy41PagedKv {
       }
     }
 
-  // ---- Complete one pending spill (kv_page_pool.h:1004-1025, kv_spill_policy.h:212-220) ----
+  // ---- Complete one pending spill (kv_page_pool.h:1004-1025, kv_spill_policy.h:221-257) ----
   pure def completeOneSpill(s: State, pid: int, succeeded: bool): State =
     if (not(s.pendingSpills.keys().contains(pid))) s
     else {
@@ -1654,7 +1654,7 @@ module hy41PagedKv {
           }
         }
       val sFifo = tryAdmitFifoFront(sDisk)
-      // TryFinalizeRetiringSegment if retiring segment is now completely free (kv_segment_controller.h:348)
+      // TryFinalizeRetiringSegment if retiring segment is now completely free (kv_segment_controller.h:351)
       if (canFinalizeRetiring(sFifo)) finalizeRetiringSegment(sFifo, false, false) else sFifo
     }
 
@@ -2128,7 +2128,7 @@ module hy41PagedKv {
   }
 
   // Action 2: Prefill write + MarkWrittenTokens + CanonicalizeCompletedBlocks
-  // (paged_kv_coordinator.h:158-167, hy4flash_backend.h:472-473)
+  // (paged_kv_coordinator.h:158-167, hy4flash_backend.h:487-488)
   action prefillWrite(slot: int, targetTokens: int, doCanon: bool): bool = all {
     st.slots.get(slot).active,
     not(st.slots.get(slot).bindDirty),
@@ -2463,7 +2463,7 @@ module hy41PagedKv {
     },
   }
 
-  // Action 9: Hy4FlashPagedKvManager::SpillColdPages (paged_kv_coordinator.h:290-292, kv_segment_controller.h:369-382)
+  // Action 9: Hy4FlashPagedKvManager::SpillColdPages (paged_kv_coordinator.h:290-292, kv_segment_controller.h:372-385)
   pure def spillOneCold(s0: State, injectReadFail: bool): State = {
     val ev = evictOneColdLeaf(s0, true, false)
     if (not(ev.evicted)) s0
@@ -2471,7 +2471,7 @@ module hy41PagedKv {
       val sCount = { ...ev.st, faultsDone: ev.st.faultsDone + (if (injectReadFail) 1 else 0) }
       val hasCkpt = ev.ckptId > 0 and sCount.gridCkpts.keys().contains(ev.ckptId)
       if (injectReadFail) {
-        // KvSpillWriter::Evicted catch (kv_spill_policy.h:120-123): returns page to Free & reclaims ckpt!
+        // KvSpillWriter::Evicted catch (kv_spill_policy.h:129-132): returns page to Free & reclaims ckpt!
         val sBack = transitionToFree(sCount, ev.pid)
         val sRecl = if (ev.ckptId > 0) eraseGridCkpt(sBack, ev.ckptId) else sBack
         { ...sRecl, wit: noteWit(sRecl.wit, "spill-read-fail-recovered", true) }
@@ -2564,7 +2564,7 @@ module hy41PagedKv {
   // The cold pages without a mark expire, and they go first in the eviction order. A page that expired by age goes there too:
   // its parent can be usable by age, so the parent would get an older use than the page.
   pure def expireStranded(s: State): State = {
-    // HostCheckpointStore::OffGridNodes (host_checkpoint_store.h:147-158)
+    // HostCheckpointStore::OffGridNodes (host_checkpoint_store.h:150-161)
     val offGrid = s.tailCkpts.foldl(Set(), (acc, e) => if (e.hasParentKey) acc.union(Set(findNode(s, e.parentKey))) else acc)
     val stored = NODE_IDS.filter(nid => {
       val n = s.nodes.get(nid)

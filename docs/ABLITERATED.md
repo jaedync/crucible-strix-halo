@@ -26,7 +26,7 @@ For another checkpoint or a custom sidecar, pass `--ablate <file>` to `crucible 
 build/crucible serve <checkpoint> --ablate <sidecar.safetensors>
 ```
 
-By default (`--ablate-mode request`), one server process serves both `<model>` (stock) and `<model>-ablit` (with `"crucible_ablate": true` accepted on the stock model ID). Legacy `<model>-abliterated` works standalone or before `-looped[-tN]`; use `-ablit` when combining with `-prime` or `-pro` (`-prime-abliterated`, `-abliterated-prime`, and `-abliterated-pro` return HTTP 400). Stock requests receive zero changes and use a separate prefix cache tenant. Pass `--ablate-mode all` to apply the sidecar to every request. `CRUCIBLE_ABLATE` and `CRUCIBLE_ABLATE_MODE` also work with `crucible serve` and `crucible gen`.
+By default (`--ablate-mode request`), one server process serves both `<model>` (stock) and `<model>-ablit` (with `"crucible_ablate": true` accepted on the stock model ID). Legacy `<model>-abliterated` works standalone or before `-looped[-tN]`; use `-ablit` when combining with `-prime` or `-pro` (`-prime-abliterated`, `-abliterated-prime`, and `-abliterated-pro` return HTTP 400). Stock requests receive zero changes and use a separate prefix cache tenant. Pass `--ablate-mode all` to apply the sidecar to every request. `CRUCIBLE_ABLATE` and `CRUCIBLE_ABLATE_MODE` also work with `crucible serve` and `crucible gen`. On Qwen4 and Flash-Next, `CRUCIBLE_ABLATE_FP16=1` (default) keeps the FP16 bulk prefill stream under process-wide rank-1 ablation. Set `CRUCIBLE_ABLATE_FP16=0` or `CRUCIBLE_EXACT=1` to use the FP32 residual stream.
 
 | Model | Sidecar source (pinned revision) | Prep step | Pinned SHA-256 |
 |---|---|---|---|
@@ -176,7 +176,7 @@ Measured on 26 to 29 October 2026 against stock 4.05 on the same engine:
 - **Quality cost:** KL rose by 0.0042 (21%) and top-1 agreement fell by 0.45 points on the 896-position lower-bound next-token sample.
 - **Refusal test:** Across 41 prompts (400-character rule), all 6 stock benign refusals triggered inside reasoning. No ablated reply triggered inside reasoning.
 - **Decode speed:** Decode was 2.7% slower (`64.64` vs `66.41 tok/s`, 2 interleaved pairs, 2,887 to 2,895 MHz) due to lower draft acceptance (`2.79` vs `2.84` tokens/verify step).
-- **Prefill speed:** Cold prefill was 1.3% slower at 32K (`1,692.90` vs `1,715.75 tok/s`, 4 pairs) and 1.2% slower at 130K.
+- **Prefill speed:** Cold prefill was 1.3% slower at 32K (`1,692.90` vs `1,715.75 tok/s`, 4 pairs) and 1.2% slower at 130K. Under `--ablate-mode all` with rank-1 output sites, `CRUCIBLE_ABLATE_FP16=1` (default) keeps the FP16 residual stream in bulk prefill. Set `CRUCIBLE_ABLATE_FP16=0` or `CRUCIBLE_EXACT=1` for FP32. Request mode and higher-rank or extended sites keep the FP32 stream.
 - **Tool calls:** 2 of 2,337 ablated turns emitted a malformed `function_tag` as text; 0 of 10,721 stock turns did.
 - **Longer answers (3.05 pack, 5 October 2026):** Mean output rose from `459` to `704` tokens, and `100` of `126` replies hit the `768`-token cap against `30` for stock. One 3.05 smoke run showed `74.55` vs `73.42 tok/s`.
 

@@ -11,7 +11,7 @@ Parent: [engine/README.md](../README.md).
 - `engine_ffi.hip`: real backend for `flashnext` and `qwen4` (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`). Wraps `BatchSession<Engine>` and runs `BatchedServeLoop` (`engine/serve/batched_serve.h`) into the host line sink.
 - Standalone per-family plugin backends (link independently of `engine/engine.hip`):
   - `deepseekv41_backend.{h,cc}`, `deepseekv41_ffi.hip`, `deepseekv41_paged_kv.h`, `deepseekv41_gpu_paged_storage.h`, `deepseekv41_decode_ckpt.h`: DeepSeek-V4.1-Flash HIP and host plugins.
-  - `glm5next_backend.{h,cc}`, `glm5next_ffi.hip`, `glm5next_paged_kv.h`, `glm5next_drafting.h`, `glm5next_reserved_frontiers.h`: GLM-5.3-Flash HIP and host plugins.
+  - `glm5next_backend.{h,cc}`, `glm5next_ffi.hip`, `glm5next_paged_kv.h`, `glm5next_drafting.h`, `glm5next_mtp_state.h`, `glm5next_reserved_frontiers.h`: GLM-5.3-Flash HIP and host plugins (explicit per-slot MTP state, batched `KdaShortConv`, and vision `PassWait`).
   - `hy4flash_backend.{h,cc}`, `hy4flash_ffi.hip`, `hy4flash_paged_kv.h`, `hy4flash_gpu_paged_storage.h`: Hy4.1-flash HIP plugin.
   - `inkling2_backend.{h,cc}`, `inkling2_ffi.hip`: Inkling 2 Mini HIP and host plugins.
   - `muse_glimmer_backend.{h,cc}`, `muse_glimmer_ffi.hip`: Muse-Glimmer-1.5-30B HIP and host plugins.

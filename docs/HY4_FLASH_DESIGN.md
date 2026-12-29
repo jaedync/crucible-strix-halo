@@ -212,6 +212,9 @@ The table gives all five packed draft blocks in layer order.
 4. Apply `confidence_head.proj` `F16[1,3200]` and bias `[1]` to `[slot hidden; r]` to get a confidence logit.
    Only verified tokens enter the sequence. The oracle uses the shared [linear walk](../engine/runtime/dflash_accept.h) for greedy verification.
    A mismatch or bonus token becomes the next anchor. Draft KV never modifies the accepted prefix.
+   In non-exact multi-slot decode, `Hy4DflyBatchPass` (`Hy4GpuModel::ProposeBatch`) batches drafting when two or more active slots share an equal positive limit.
+   It uses one device-to-host transfer and a `0.5` confidence cutoff per slot.
+   Uneven limits and `CRUCIBLE_EXACT=1` use serial `Propose`.
 
 ### Vision and chat
 

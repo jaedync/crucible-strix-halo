@@ -213,7 +213,9 @@ In the batched stack:
 
 - One worker selects the prompt chunks and the packed decode steps.
 - The scheduler gives the first token first priority: the shortest remaining prefill goes first, with aging.
-- Packed verification checks the drafts of several sessions in one pass (up to 32 rows; automatic scaling reaches 32 rows from 4 active decoders, and `CRUCIBLE_PACKED_ROWS` accepts 8 to 32).
+- Packed verification checks the drafts of several sessions in one pass (up to 32 rows; `CRUCIBLE_PACKED_ROWS` accepts 8 to 32).
+  Automatic `PackedPassRowCap` scaling sets `16` rows at `C=2..3` on Flash-Next, and `8` rows (`C=2`) or `24` rows (`C=3`) on Qwen4.
+  From `4` active decoders, automatic scaling reaches up to `32` rows.
 - At one stream, the output is equal to the serial output.
 
 ## Caches

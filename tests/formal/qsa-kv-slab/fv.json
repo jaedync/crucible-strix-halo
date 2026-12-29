@@ -1,7 +1,7 @@
 {
   "spec": "qsaKvSlab.qnt",
   "quint": "0.33.1",
-  "syncCommit": "f437a2a3737bb45b783731233b7bc79e564d3184",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
   "invariants": [
     "noOverwrittenRingSlot",
     "checkpointMatchesCommittedTokens",
@@ -561,7 +561,7 @@
     {
       "name": "mutant-overflow-rows-lost",
       "base": "ring",
-      "mirrors": "qwen4_kv_pool.h:698 Grow does not copy the overflow rows to the new page, so the next pass reads rows that nobody wrote",
+      "mirrors": "qwen4_kv_pool.h:712 Grow does not copy the overflow rows to the new page, so the next pass reads rows that nobody wrote",
       "replace": [
         {
           "from": "if (overflowRows > 0 and allocRes.pids.length() > 0) {",
@@ -575,7 +575,7 @@
     {
       "name": "mutant-unwritten-prefill-canon",
       "base": "prefill-finish",
-      "mirrors": "qwen4_kv_pool.h:728-740 shares the blocks of all prompt tokens, not only of the written ones, at a cancel",
+      "mirrors": "qwen4_kv_pool.h:742-754 shares the blocks of all prompt tokens, not only of the written ones, at a cancel",
       "replace": [
         {
           "from": "canonicalizeCompletedBlocks(sUpd, slot, effWritten / PAGE_TOKENS)",
@@ -589,7 +589,7 @@
     {
       "name": "mutant-drop-alloc-seg-sync",
       "base": "pool",
-      "mirrors": "qwen4_kv_pool.h:1247 grows the pool without a new slab segment",
+      "mirrors": "qwen4_kv_pool.h:1291 grows the pool without a new slab segment",
       "replace": [
         {
           "from": "slabSegs: s.slabSegs.union(Set(segId)),",
@@ -617,7 +617,7 @@
     {
       "name": "mutant-free-seg-before-unbind",
       "base": "pool",
-      "mirrors": "qwen4_kv_pool.h:1286-1293 a shrink moves a page and does not bind it again before the segment ends",
+      "mirrors": "qwen4_kv_pool.h:1330-1337 a shrink moves a page and does not bind it again before the segment ends",
       "replace": [
         {
           "from": "if (skipGpuCopyAndRebind) updated else bindSlotIfChanged(updated, slIdx)",
@@ -631,7 +631,7 @@
     {
       "name": "mutant-ckpt-store-drops-nothing",
       "base": "ckpt-pin",
-      "mirrors": "qwen4_kv_pool.h:1072-1076 StoreCheckpointPayload drops nothing at the cap",
+      "mirrors": "qwen4_kv_pool.h:1116-1120 StoreCheckpointPayload drops nothing at the cap",
       "replace": [
         {
           "from": "val victim = if (cur.ckptStore.keys().size() > CKPT_CAP) ckptToDrop(cur, cid) else 0",
@@ -645,7 +645,7 @@
     {
       "name": "mutant-ckpt-remove-keeps-links",
       "base": "ckpt-cost-long",
-      "mirrors": "qwen4_kv_pool.h:1010-1011 RemoveCheckpoint leaves the links to the removed checkpoint",
+      "mirrors": "qwen4_kv_pool.h:1033-1034 RemoveCheckpoint leaves the links to the removed checkpoint",
       "replace": [
         {
           "from": "{ ...rest.get(k), before: removed.before }",
@@ -659,7 +659,7 @@
     {
       "name": "mutant-ckpt-remove-clears-links",
       "base": "ckpt-cost-long",
-      "mirrors": "qwen4_kv_pool.h:1010-1011 RemoveCheckpoint clears the links to the removed checkpoint",
+      "mirrors": "qwen4_kv_pool.h:1033-1034 RemoveCheckpoint clears the links to the removed checkpoint",
       "replace": [
         {
           "from": "{ ...rest.get(k), before: removed.before }",
@@ -673,7 +673,7 @@
     {
       "name": "mutant-ckpt-relink-passes-nearest",
       "base": "ckpt-cost-long",
-      "mirrors": "qwen4_kv_pool.h:995-998 LinkCheckpoint does not end a path at its first stored checkpoint",
+      "mirrors": "qwen4_kv_pool.h:1009-1012 LinkCheckpoint does not end a path at its first stored checkpoint",
       "replace": [
         {
           "from": "open: children.exclude(stored),",
@@ -687,7 +687,7 @@
     {
       "name": "mutant-ckpt-ends-pass-branch",
       "base": "ckpt-cost-long",
-      "mirrors": "qwen4_kv_pool.h:1028 MeasureCheckpointEnds does not stop at a checkpoint that two others continue",
+      "mirrors": "qwen4_kv_pool.h:1052 MeasureCheckpointEnds does not stop at a checkpoint that two others continue",
       "replace": [
         {
           "from": "if (not(ckptStored(s, acc.at)) or ckptContinued(s, acc.at) != 1) { ...acc, at: 0 }",
@@ -701,7 +701,7 @@
     {
       "name": "mutant-ckpt-drop-least-recent",
       "base": "ckpt-cost-long",
-      "mirrors": "qwen4_kv_pool.h:1049 CheckpointToDrop takes the least recently used one, as before #471",
+      "mirrors": "qwen4_kv_pool.h:1091 CheckpointToDrop takes the least recently used one, as before #471",
       "replace": [
         {
           "from": "else if (victim > 0 and not(costsLess(ckptCost(s, ends, cid), ckptCost(s, ends, victim)))) victim",
@@ -715,7 +715,7 @@
     {
       "name": "mutant-ckpt-cost-ignores-age",
       "base": "ckpt-cost-long",
-      "mirrors": "qwen4_kv_pool.h:1047-1048 CheckpointToDrop does not divide by the age",
+      "mirrors": "qwen4_kv_pool.h:1089-1090 CheckpointToDrop does not divide by the age",
       "replace": [
         {
           "from": "toEnd: ends.get(cid), age: c.age }",
@@ -729,7 +729,7 @@
     {
       "name": "mutant-ckpt-cost-ignores-ends",
       "base": "ckpt-cost-long",
-      "mirrors": "qwen4_kv_pool.h:1047 CheckpointToDrop does not use the distance to the end of the text",
+      "mirrors": "qwen4_kv_pool.h:1089 CheckpointToDrop does not use the distance to the end of the text",
       "replace": [
         {
           "from": "toEnd: ends.get(cid), age: c.age }",
@@ -743,7 +743,7 @@
     {
       "name": "mutant-ckpt-orphan-cid",
       "base": "ring",
-      "mirrors": "qwen4_kv_pool.h:571 a second save of a block takes a new id and leaves the old payload",
+      "mirrors": "qwen4_kv_pool.h:581 a second save of a block takes a new id and leaves the old payload",
       "replace": [
         {
           "from": "val cid = if (node.ckptId > 0) node.ckptId else s1.nextCkptId + 1",
@@ -757,7 +757,7 @@
     {
       "name": "mutant-drop-open-rollback",
       "base": "pool",
-      "mirrors": "qwen4_kv_pool.h:387-395 OpenRequest does not release the lease after a failed binding",
+      "mirrors": "qwen4_kv_pool.h:395-403 OpenRequest does not release the lease after a failed binding",
       "replace": [
         {
           "from": "nondet sRolled = Set(releasePagesReverse(sTailSet, allPages, true)).oneOf()",
@@ -785,7 +785,7 @@
     {
       "name": "mutant-fork-skip-make-tail-private",
       "base": "pool",
-      "mirrors": "qwen4_kv_pool.h:432 a fork shares the open tail page",
+      "mirrors": "qwen4_kv_pool.h:440 a fork shares the open tail page",
       "replace": [
         {
           "from": "val openTail = src.partialTokens > 0",
@@ -799,7 +799,7 @@
     {
       "name": "mutant-lifo-pick-oldest",
       "base": "lifo-three",
-      "mirrors": "qwen4_kv_pool.h:649 Grow pauses the oldest slot",
+      "mirrors": "qwen4_kv_pool.h:663 Grow pauses the oldest slot",
       "replace": [
         {
           "from": "else if (best < 0 or s.slots.get(i).admitOrder >= s.slots.get(best).admitOrder) i",
@@ -813,7 +813,7 @@
     {
       "name": "mutant-skip-rebind-after-grow",
       "base": "ring",
-      "mirrors": "qwen4_kv_pool.h:713 Grow does not bind the new or shared page",
+      "mirrors": "qwen4_kv_pool.h:727 Grow does not bind the new or shared page",
       "replace": [
         {
           "from": "nondet sBound = Set(bindSlotIfChanged(sCanon, slot)).oneOf()",
@@ -845,7 +845,7 @@
     {
       "name": "mutant-tail-cut-exact",
       "base": "prefill-finish",
-      "mirrors": "prefill_batch_plan.h:39 PagedPrefillCut cuts in exact mode",
+      "mirrors": "prefill_batch_plan.h:47 PagedPrefillCut cuts in exact mode",
       "replace": [
         {
           "from": "if (rows <= 0 or cursor >= promptLen or exactMode or cacheCtrl != \"auto\") rows",
@@ -859,7 +859,7 @@
     {
       "name": "mutant-tail-cut-off-by-one",
       "base": "prefill-finish",
-      "mirrors": "prefill_batch_plan.h:75 the step back needs fewer than kMaxRows rows, not kMaxRows",
+      "mirrors": "prefill_batch_plan.h:83 the step back needs fewer than kMaxRows rows, not kMaxRows",
       "replace": [
         {
           "from": "if (promptLen - rawCut <= MAX_ROWS)",
@@ -903,7 +903,7 @@
       "expect": {
         "violates": "noUnwrittenCanonicalPage"
       },
-      "mirrors": "engine.hip:1206 SetPhaseRouting keeps the gate normalization at the native width"
+      "mirrors": "engine.hip:1178 SetPhaseRouting keeps the gate normalization at the native width"
     },
     {
       "name": "mutant-grow-ends-at-current-size",
@@ -917,7 +917,7 @@
       "expect": {
         "violates": "lifoPauseOrderValid"
       },
-      "mirrors": "qwen4_kv_pool.h:657 Grow ends a slot that outgrew the pool of now, also when the pool can still grow"
+      "mirrors": "qwen4_kv_pool.h:671 Grow ends a slot that outgrew the pool of now, also when the pool can still grow"
     },
     {
       "name": "mutant-shrink-evicts-the-tail",
@@ -978,7 +978,7 @@
     {
       "name": "mutant-cold-move-loses-rows",
       "base": "contract",
-      "mirrors": "qwen4_kv_pool.h:1286-1288 the controller does not copy the rows of a moved cold page",
+      "mirrors": "qwen4_kv_pool.h:1330-1332 the controller does not copy the rows of a moved cold page",
       "replace": [
         {
           "from": "pages: popped.st.pages.set(popped.pid, desc).set(srcPid, EMPTY_PAGE_FREE),",

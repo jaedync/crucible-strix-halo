@@ -13,15 +13,12 @@ Start the server first (see [the server guide](SERVER.md)).
   Unrecognized checkpoints default to `crucible`.
   Override the base ID with `--model-id`; without it, `"model": "crucible"` also works.
 - **API key:** Send any placeholder (such as `unused`) on loopback or unkeyed LAN binds.
-  Create a key with `./crucible api-key`.
-  Enable it with `./crucible setup --api-key`, or disable it on private binds with `./crucible setup --no-api-key`.
-  With `--api-key-file`, send `Authorization: Bearer` or `x-api-key` on every route except `/health`.
-  Keep the server on loopback or behind a proxy (see [Remote access](REMOTE_ACCESS.md)).
+  Create a key with `./crucible api-key`, and toggle it with `./crucible setup --api-key` or `--no-api-key`.
+  With `--api-key-file`, send `Authorization: Bearer` or `x-api-key` on every route except `/health` (see [Remote access](REMOTE_ACCESS.md)).
 - **Vision input:** Send base64 `data:` URLs (`image_url` or `input_image`) or Anthropic base64 `image` blocks.
-  Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, NemoChonk (Mistral 5 Nano), and Hy4.1-flash enable vision automatically when the tower fits.
-  Muse-Glimmer requires `--vision`, Inkling-2-Mini accepts text only, and `--no-vision` frees RAM.
-  See [Image input](SERVER.md#image-input) for resize rules and limits.
-- **Utility routes:** `GET /health` returns `status`, `sampling_defaults`, `active`, `queued`, `sessions`, and `context` when ready and HTTP 503 when stopped.
+  Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, NemoChonk, and Hy4.1-flash enable vision automatically when the tower fits.
+  Muse-Glimmer requires `--vision`, Inkling-2-Mini is text-only, and `--no-vision` frees RAM (see [Image input](SERVER.md#image-input)).
+- **Utility routes:** `GET /health` returns server status and counts (HTTP 503 when stopped).
   `POST /v1/messages/count_tokens`, `POST /tokenize` (`/v1/tokenize`), and `POST /apply-template` run on CPU (see [the server guide](SERVER.md)).
 
 From another machine, open a foreground SSH tunnel and stop it with Ctrl-C:
@@ -56,7 +53,7 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions \
 - **Streaming:** Pass `stream=True` and `stream_options={"include_usage": True}`.
   Read `choice.delta.content` and `choice.delta.tool_calls`.
   The final usage chunk has empty `choices`; earlier chunks carry `usage: null`.
-- **Roles:** A leading `developer` message works in place of `system`.
+- **Roles:** Consecutive and mid-conversation `system` and `developer` messages work in `/v1/chat/completions` and `/v1/responses`.
 - **Function calls:** Supply `tools`, `tool_choice` (`auto`, `none`, `required`, or a named function), and `parallel_tool_calls`.
   Execute calls in the client and return results by `tool_call_id`.
   Grammar-constrained calls (`strict: true`, `tool_choice: "required"`, or a named function) stream incrementally unless `--stream-tool-calls off` is set.
@@ -79,39 +76,34 @@ When `n` is above 1, each choice carries its own `timings` object on the choice 
 
 ## Limits, sampling, and thinking
 
-- **Token limits and choices:** Send `max_tokens` or `max_completion_tokens`, not both.
-  Omitted or `null` limits use the server default (see [Server defaults](SERVER.md#server-defaults)).
-  Chat Completions and `/v1/completions` accept `n` from `1` up to the smaller of `--streams` and `16`; Responses and Messages return one choice.
+- **Token limits and choices:** Send `max_tokens` or `max_completion_tokens`, not both; omitted or `null` uses the [Server defaults](SERVER.md#server-defaults).
+  Chat and `/v1/completions` accept `n` up to `min(--streams, 16)`; Responses and Messages return one choice.
   Chat treats `null` as omitted for limits, `n`, `stream`, `parallel_tool_calls`, `stream_options`, and tool `strict`.
-- **Stop sequences:** `stop` takes one string or up to four strings (1 to 4096 UTF-8 bytes each).
-  Visible output omits matched text across token boundaries; `usage` counts accepted tokens through the matched token.
-- **Request body limit:** The default limit is 256 MiB with active vision (`--max-body-mib` accepts 1 to 1024 MiB).
-  Text-only servers default to 16 MiB (16 bytes per `--ctx` token up to the 1,048,576-token cap; `--max-body-mib` accepts 1 to 64 MiB).
-  The `./crucible` launcher passes no `--max-body-mib` flag and uses these `crucible serve` defaults.
-- **Sampling and penalties:** All three APIs accept `temperature` (`0` for greedy), `top_k`, `top_p`, `min_p`, and `seed`.
-  They also accept `presence_penalty` (`-2..2`), `frequency_penalty` (`-2..2`), and `repetition_penalty` (`0.01..2`, alias `repeat_penalty`).
-  `null` uses the [Server defaults](SERVER.md#server-defaults); nested `extra_body` accepts sampling and thinking fields.
-- **Thinking and reasoning budgets:** Control thinking with `enable_thinking`, `think` (boolean or `"low"`, `"medium"`, `"high"`), `thinking.type` (`enabled`, `adaptive`, `disabled`), `reasoning_effort` (`none` turns thinking off), or `reasoning.effort`.
+- **Stop sequences:** OpenAI `stop` takes up to 4 strings (`1..4096` UTF-8 bytes each); Anthropic `stop_sequences` takes up to `64`.
+  Visible output omits matched text; `usage` counts tokens through the matched token.
+- **Request body limit:** Default is 256 MiB with vision (`--max-body-mib 1..1024`) and 16 MiB text-only (`1..64`).
+- **Sampling and penalties:** All APIs accept `temperature` (`0` greedy), `top_k`, `top_p`, `min_p`, `seed`, `presence_penalty` (`-2..2`), `frequency_penalty` (`-2..2`), and `repetition_penalty` (`0.01..2`, alias `repeat_penalty`).
+  `null` uses [Server defaults](SERVER.md#server-defaults); `extra_body` accepts sampling and thinking fields.
+- **Thinking and budgets:** Control thinking with `enable_thinking`, `think`, `thinking.type` (`enabled`, `adaptive`, `disabled`), `reasoning_effort` (`none` off), or `reasoning.effort`.
   Only `thinking.type: "enabled"` accepts `thinking.budget_tokens` (`1..262144`).
-  Cap thinking tokens with `max_thinking_tokens` (aliases `thinking_budget_tokens`, `thinking_budget`, `thinking_token_budget`).
+  Cap thinking with `max_thinking_tokens` (aliases `thinking_budget_tokens`, `thinking_budget`, `thinking_token_budget`).
   `chat_template_kwargs` accepts `enable_thinking`, `preserve_thinking`, `reasoning_effort`, and those four budget fields.
-  An explicit effort without `enable_thinking` or `thinking.type` overrides a leaked `think: false` from Open WebUI.
-  Low output room can skip default-on thinking (`usage.completion_tokens_details.reasoning_skipped_by: "min_thinking_tokens"`; see [Thinking guards](THINKING_GUARDS.md)).
+  Explicit effort overrides a leaked `think: false`; low output room skips default-on thinking (`reasoning_skipped_by: "min_thinking_tokens"`; see [Thinking guards](THINKING_GUARDS.md)).
 - **History and metadata:** Messages accept `role`, `content`, `reasoning_content` (alias `reasoning`), `tool_calls`, `tool_call_id`, and `name`.
-  Null fields, `annotations: []`, and `tool_calls: []` count as absent; other unknown message fields return HTTP 400.
+  Null fields, `annotations: []`, and `tool_calls: []` count as absent; unknown message fields return HTTP 400.
   `stream_options` accepts `include_usage` and `include_obfuscation: false`.
   Chat and Responses accept `client_metadata` (up to 16 strings; 64-byte keys, 4096-byte values), excluded from prompts, replies, and logs.
 
 | HTTP status | Cause |
 |---|---|
-| `400` | Unsupported field, out-of-range value, refused schema, chunked `Transfer-Encoding`, or image sent to a text-only server |
+| `400` | Unsupported field, unsupported model `logprobs` or `top_logprobs`, out-of-range value, refused schema, any `Transfer-Encoding` header, bare CR, obs-fold, malformed header lines, or image sent to a text-only server |
 | `401` | Missing or invalid key when `--api-key-file` is active |
 | `404` | Unknown model ID |
 | `411` | Missing, duplicate, or non-ASCII `Content-Length` header |
 | `413` | Request body above the configured limit |
 | `415` | `Content-Type` header is not `application/json` |
 | `429` | Client address above `--max-requests-per-client` (off by default) |
-| `503` | Full queue, failed engine, unsupported plugin `top_logprobs`, or client grammar that permits no next token |
+| `503` | Full queue, failed engine, upload byte budget reached, or client grammar that permits no next token |
 
 ### Lenient request fields (`--lenient-fields`, on by default)
 
@@ -146,7 +138,7 @@ Chat Completions accepts `response_format` types `text`, `json_object`, `json_sc
 | Family group | Structured output (`response_format`) | `strict: true` tool grammar | `logprobs` / `top_logprobs` |
 |---|---|---|---|
 | Qwen4, Flash-Next, NemoChonk, DeepSeek-V4.1, Hy4.1-flash | Supported | Enforced | Supported |
-| GLM-5.3-Flash, Inkling-2-Mini, Muse-Glimmer | HTTP 400 (`constraint_unsupported`) | Silent non-strict fallback | Plugin fails (HTTP 503) |
+| GLM-5.3-Flash, Inkling-2-Mini, Muse-Glimmer | HTTP 400 (`constraint_unsupported`) | Silent non-strict fallback | HTTP 400 (unsupported by model) |
 
 | API field | Value | Chat `response_format` |
 |---|---|---|
@@ -162,6 +154,9 @@ Chat Completions accepts `response_format` types `text`, `json_object`, `json_sc
   Penalties apply before the grammar mask, and reasoning appears before JSON when thinking is on.
 - `pattern` matches the whole string with ECMAScript classes (`\d` and `\w` are ASCII only; `(?i)` folds ASCII letters only).
   Lookarounds, atomic groups, non-leading group flags, stacked quantifiers, raw `{`, and misplaced `^` or `$` return `constraint_keyword`.
+- Strict tag-based parameters support raw-string `minLength`, `maxLength`, `pattern`, built-in `format`, and `anyOf`.
+  Strict tool schemas also support root `anyOf` object unions across Qwen, Hy4, DeepSeek-V4.1, and NemoChonk.
+  Canonical `allOf` and disjoint `oneOf` lower in `rust/crucible-server/src/structured/canonicalize.rs` within the `1 MiB` cumulative `MAX_SPEC_BYTES` cap.
 - Six grammar rules are stricter than JSON Schema (`rust/crucible-server/src/structured/schema_exact.rs`).
   Objects with `properties` disallow extra keys unless `additionalProperties` allows them, and `pattern` matches full strings.
   Built-in `format` is an assertion, and some `format` grammars accept a valid subset only.
@@ -187,11 +182,12 @@ Send the full conversation in `input` on every turn.
   `reasoning_text` attaches to the next assistant message or `function_call`, or becomes a reasoning-only turn; `summary` and `encrypted_content` stay out of the prompt.
   A `reasoning` item with non-empty `reasoning_text` directly before `function_call_output` returns HTTP 400 (put reasoning before `function_call`).
   Empty or summary-only reasoning items add no pending text.
-- **`instructions`:** Merges with leading `system` and `developer` messages; later system messages return HTTP 400.
-- **Sampling and tools:** Accepts `max_output_tokens`, `temperature`, `top_p`, `tools` (functions and namespaces), `tool_choice`, `parallel_tool_calls`, and extensions `top_k`, `min_p`, `seed`, and penalties.
+- **`instructions`:** Merges with leading `system` and `developer` messages; consecutive and mid-conversation `system` and `developer` messages stay valid.
+- **Sampling and tools:** Accepts `max_output_tokens`, `temperature`, `top_p`, `tools` (functions, namespaces, and `defer_loading`), `tool_choice`, and `parallel_tool_calls`.
+  `tool_choice` supports `allowed_tools` (`auto` or `required`); extensions add `top_k`, `min_p`, `seed`, and penalties.
   Omitted or `null` `strict` normalizes to strict grammar when compatible and falls back to `strict: false` (`rust/crucible-server/src/responses_strict.rs`); compile errors return HTTP 400.
 - **Reasoning and format:** `reasoning.effort` matches Chat levels (`none` turns thinking off); `reasoning.summary` has no effect.
-  `text.format` maps to `response_format`; `text.verbosity` accepts `medium` only; `include` accepts `reasoning.encrypted_content` only.
+  `text.format` maps to `response_format`; `text.verbosity` accepts `low`, `medium`, and `high`; `include` accepts `reasoning.encrypted_content` only.
 - **Ignored hints:** `metadata`, `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `service_tier`, and `stream_options`.
 - **Refused (HTTP 400):** `previous_response_id`, `conversation`, `prompt`, `store: true`, `background: true`, `truncation: "auto"`, `top_logprobs` other than `0` (or `null`), and `max_tool_calls`.
   `response_format` (use `text.format`), unsupported items or tools, and unknown fields also return HTTP 400.
@@ -215,12 +211,12 @@ print(response.output_text)
 
 ### Codex CLI
 
-`/v1/responses` accepts function [namespaces](https://developers.openai.com/api/docs/guides/function-calling#defining-namespaces) with 1 to 64 ASCII letters, digits, underscores, or hyphens (128 functions total).
+`/v1/responses` accepts function [namespaces](https://developers.openai.com/api/docs/guides/function-calling#defining-namespaces) with 1 to 64 ASCII letters, digits, underscores, or hyphens, and up to `256` non-strict functions (`128`-byte dotted names `[A-Za-z0-9_.-]`).
 Each `function_call` returns bare `name` and separate `namespace`; reply in `function_call_output` with the matching `call_id` (required).
 
 Crucible does not search the web.
 With `tool_choice` `auto` or `none`, Crucible omits `{"type":"web_search","external_web_access":false}` and reports `responses:cached_web_search_omitted` in `X-Crucible-Adapted` and the server log.
-Other web search tools, `custom`, `tool_search`, and deferred tools return HTTP 400.
+Other web search tools, `custom`, and `tool_search` return HTTP 400. Function tools with `defer_loading` are accepted.
 Set `web_search = "disabled"` in Codex `config.toml` to disable web search requests.
 
 ## Anthropic Messages API
@@ -231,10 +227,10 @@ Query strings such as `?beta=true` work (see [the server guide](SERVER.md) for t
 - **Endpoint and auth:** Base URL `http://127.0.0.1:8790`.
   Send any dummy key or the `--api-key-file` secret in `x-api-key` or `Authorization: Bearer`.
 - **Generation options:** `max_tokens` is required.
-  Accepts `temperature`, `top_p`, `top_k`, `stop_sequences` (up to four strings), and extensions `seed`, `min_p`, and penalties.
+  Accepts `temperature`, `top_p`, `top_k`, `stop_sequences` (up to `64` strings), `"system": null` (treated as absent), and extensions `seed`, `min_p`, and penalties.
 - **Thinking:** Supports `enabled` (with `budget_tokens`), `adaptive`, and `disabled`.
   `display: "summarized"` returns reasoning text; `display: "omitted"` returns an empty thinking block.
-- **Tools:** Custom tools with `input_schema`, `tool_choice`, `tool_use`, and `tool_result` (with `tool_reference`).
+- **Tools:** Custom tools with `input_schema`, `tool_choice`, `tool_use`, `tool_result` (with `tool_reference`), and `allowed_callers` containing `"direct"`.
   Call grammars activate for `strict: true` tools, `tool_choice: "any"`, a named `tool`, `output_config.format` with `tools`, or any `tools` on NemoChonk (`caller.type` is `direct`).
   Set `eager_input_streaming: false` on a tool to receive arguments in one delta.
   Tools with `defer_loading: true` stay callable.

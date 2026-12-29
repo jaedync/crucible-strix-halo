@@ -21,7 +21,7 @@ The server has no TLS. To reach it from other machines, use a reverse proxy
 ## Limits on connections
 
 Each connection must send its request head (the first line and the headers) within 10 seconds.
-A server with a key also limits the connections that have not yet sent the key. One address can hold at most 16
+A server with a key also limits unauthenticated connections. One address can hold at most 16
 such connections for more than 2 seconds. When all 256 slots are full, the server closes the oldest
 connection of the busiest address and takes the new one. If every address holds one connection, the server closes
 only a connection older than 2 seconds. If none is that old, it refuses the new connection with HTTP 503. An IPv6 `/64`
@@ -35,7 +35,7 @@ The service that `./crucible setup` and `./crucible start` run accepts only the 
 attacker name that resolves to `127.0.0.1`. For a reverse proxy, add its name with `--allowed-host NAME`
 (see [Remote access](docs/REMOTE_ACCESS.md)). Without a key, hand starts also use this strict list.
 A keyed bind outside loopback accepts any Host unless you set `--allowed-host`.
-The Docker image has no Host list by default (see [Docker](#docker)).
+The Docker image keeps this strict `Host` list by default without an API key (see [Docker](#docker)).
 
 ## Request-ID header
 
@@ -44,17 +44,16 @@ The server can copy a request ID from a client header into its log. The names `A
 
 ## Docker
 
-The Docker image lets the server listen on all addresses of the container with no key. Docker forwards the port to
-the container address, so the server must listen there.
+The Docker image sets `CRUCIBLE_CONTAINER_OPEN_BIND=1` so the server can listen on `0.0.0.0` or `::` inside the container with no key. Docker forwards the port to the container address, so the server must listen there.
 
 A published port on all addresses is an open server. Publish the port only to `127.0.0.1`
-(`-p 127.0.0.1:8790:8790`), or use a key. Docker rules can go around the firewall of the host.
-The image has no Host list by default, so with no key a web page in your browser can reach a published port through
-DNS rebinding. To stop this, use a key (`--api-key-file`), or set
-`-e CRUCIBLE_ALLOWED_HOSTS=localhost,127.0.0.1,[::1]` on the `docker run` line.
+(`-p 127.0.0.1:8790:8790`), or use a key. Docker rules can bypass the firewall of the host.
+Without `--api-key-file`, the server keeps the default loopback `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`, and any non-wildcard bind address, excluding `0.0.0.0` and `::`).
+This allowlist stays active under `CRUCIBLE_CONTAINER_OPEN_BIND=1`.
+To allow another hostname without a key, pass `--allowed-host NAME` or set `-e CRUCIBLE_ALLOWED_HOSTS=...`.
 A key is optional in the container. See [docs/DOCKER.md](docs/DOCKER.md).
 
-The switch that allows this works only when the file `/.dockerenv` or `/run/.containerenv` exists.
+`CRUCIBLE_CONTAINER_OPEN_BIND=1` works only when `/.dockerenv` or `/run/.containerenv` exists.
 Do not use `--network host` with no key: the container then opens the network of the host.
 
 ## Threat model
@@ -63,11 +62,11 @@ This section defines what Crucible defends against and what stays outside its sc
 
 ### In scope (defended by Crucible)
 
-- **Browser DNS rebinding against a local server:** When no API key is configured, Crucible validates the `Host` header. It allows only `localhost`, `127.0.0.1`, `[::1]`, and the bind address.
-- **Accidental public exposure and connection floods:** Crucible refuses public or wildcard binds without `--api-key-file` (outside Docker). It enforces constant-time API key digest checks, 10-second header timeouts, and per-address unauthenticated slot caps.
+- **Browser DNS rebinding against a local server:** When no API key is configured (including in Docker with `CRUCIBLE_CONTAINER_OPEN_BIND=1`), Crucible validates the `Host` header. It allows only `localhost`, `127.0.0.1`, `[::1]`, and any non-wildcard bind address (excluding `0.0.0.0` and `::`) unless you set `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS`.
+- **Accidental public exposure and connection floods:** Crucible refuses public or wildcard binds without `--api-key-file` (outside Docker). It enforces constant-time API key digest checks, 10-second header timeouts, a concurrent POST upload byte budget, and per-address unauthenticated slot caps.
 - **Credential leakage in logs and headers:** Crucible hashes the API key at startup and rejects credential header names for `--client-request-id-header`. Telemetry lines (`crucible_turn`, `crucible_prefill`, `crucible_decode`, `crucible_error`) never log prompt or output text.
-- **Malformed or untrusted HTTP, JSON, tool, and sidecar inputs:** Crucible enforces `--max-body-mib` body caps, file size limits, and fail-closed JSON and safetensors parsers. Pinned downloads and sidecars require matching SHA-256 digests.
-- **Symlink traversal and cross-process corruption in managed directories:** Crucible refuses symlinks and non-directories for `--state-dir` and `--draft-capture`, and refuses symlinks and non-regular files for `--api-key-file`. `crucible pull` rejects dangling `HF_HUB_CACHE` symlinks. Sibling eviction checks `flock`-backed `.lock` ownership (`engine/runtime/state_siblings.h`), and `uninstall` leaves foreign files intact.
+- **Malformed or untrusted HTTP, JSON, grammar, and checkpoint inputs:** Crucible rejects any `Transfer-Encoding` header, bare CR, and obs-fold headers. It enforces `--max-body-mib`, `500,000`-node and `48 MiB` JSON caps, and `1 MiB` cumulative grammar spec limits (`MAX_SPEC_BYTES` / `kMaxSpecBytes`). Safetensors limits are `64 MiB` for indexes (`MAX_INDEX_BYTES`) and `100 MiB` for headers (`MAX_SAFETENSORS_HEADER_BYTES`). Pinned downloads and sidecars require matching SHA-256 digests.
+- **Symlink traversal, untrusted plugins, and crash corruption:** Crucible opens configs, templates, API keys, and sidecars through single-FD `O_NOFOLLOW` and `O_NONBLOCK` regular-file checks. All six vision loaders share staging-root confinement and no-symlink `openat` traversal (`engine/runtime/pixel_staging.h`). The plugin loader promotes `RTLD_NOLOAD | RTLD_NODELETE` only after handshake validation and calls `dlclose` on failure. Self-updates and Hugging Face cache pulls use locked atomic stage-swap recovery (`renameat2` `RENAME_EXCHANGE`, `.crucible-update-created.json`, and rollback ordering). Sibling eviction checks `flock`-backed `.lock` ownership (`engine/runtime/state_siblings.h`), and `uninstall` leaves foreign files intact.
 - **Cross-mode state leakage inside one server:** Crucible isolates prefix caches with SHA-256 `StateTenant` keys across stock, `-prime`, `--ablate`, router bias, and looped requests.
 
 ### Out of scope (operator responsibility)

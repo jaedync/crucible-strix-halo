@@ -14,12 +14,12 @@ The Rust tests replay the traces against the implementation.
 ## Finding: an implicit grammar ended the request
 
 1. The server adds a lazy grammar for a non-strict NemoChonk tool in auto mode.
-   See `structured.rs:946-955,1043-1055` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
+   See `structured.rs:1099-1108,1197-1209` and `structured/implicit.rs:1-2` under `rust/crucible-server/src/`.
 2. After `[TOOL_CALLS]read`, only `[ARGS]` can follow. A negative infinity masks that token in the test row.
    The sampler excludes masked logits. Other tokens still have finite logits.
 3. The CPU probe uses the production Tekken loader, XGrammar compiler and `ChooseKeyed`.
    With finite logits it selects token 32. After rollback, the masked row produces `constraint_dead_end`.
-   See `engine/runtime/constraint_xgr.cc:933,1032-1109` and `engine/runtime/constraint.h:491-498,506-544`.
+   See `engine/runtime/constraint_xgr.cc:959,1058-1135` and `engine/runtime/constraint.h:491-498,506-544`.
 4. The NemoChonk backend reports an error for that lease (`engine/ffi/nemochonk_backend.h:1279-1313`).
    The engine removes the lease (`engine/ffi/nemochonk_serve.cc:546-619,674-678`).
    The adapter sends the generation, request ID and recoverable flag (`engine/ffi/plugin_batch_serve.h:323-348`).
@@ -81,7 +81,7 @@ That header made a replacement unsafe. The parser now holds the header too.
 - The handler replay uses the scripted jobs in `handler/tests/jobs.rs:42-57,215-272`.
   It samples actual writes at each job read and cancel. It checks emitted blocks, the replacement prompt, cancellation, retry counts and the final reply.
   A child test process sets `CRUCIBLE_EXACT=1` to avoid changing other tests.
-- The slot replay drives `Batch` through `ScriptLink` (`sched/link.rs:530-543`).
+- The slot replay drives `Batch` through `ScriptLink` (`sched/link.rs:603-616`).
   It checks active and free slots, completion epochs and cancellation after each action. It checks the actual prompt at each recovery open.
   The scheduler projection uses a stop token for normal release. The handler projection checks the full output and finish reason.
   These projections share the trace and cancellation observations, not a live engine. The separate HTTP test exercises both layers together.
