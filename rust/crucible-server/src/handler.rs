@@ -706,6 +706,7 @@ impl<'s> Handler<'s> {
                 .adapter
                 .is_none()
                 .then(|| crate::api::ChoiceLimit { streams: s.backend.choice_slots() }),
+            max_stop_sequences: self.adapter.as_ref().map_or(crate::stop::MAX_SEQUENCES, |a| a.max_stop_sequences()),
         })
     }
 

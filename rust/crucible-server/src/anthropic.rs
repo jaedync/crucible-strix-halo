@@ -6,6 +6,7 @@
 use crate::dict;
 use crate::error::ApiError;
 use crate::request::{CacheBreakpoint, MAX_CACHE_BREAKPOINTS};
+use crate::validation::MAX_TOOLS;
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use std::collections::HashMap;
@@ -290,7 +291,7 @@ fn system_content(content: &Value) -> R<Value> {
 /// chat_messages(body)
 fn chat_messages(body: &Dict) -> R<Vec<Value>> {
     let mut messages = vec![];
-    if let Some(system) = body.get("system") {
+    if let Some(system) = body.get("system").filter(|v| !v.is_null()) {
         messages.push(Value::Dict(dict! {"role" => "system", "content" => system_content(system)?}));
     }
     let list = match body.get("messages") {
@@ -322,6 +323,9 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
     let Value::List(list) = value else {
         return fail_at("tools must be a list.", "tools");
     };
+    if list.len() > MAX_TOOLS {
+        return fail_at(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools");
+    }
     let mut tools = vec![];
     for (i, tool) in list.iter().enumerate() {
         let tool = match tool {
@@ -337,6 +341,7 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
                         "strict",
                         "eager_input_streaming",
                         "defer_loading",
+                        "allowed_callers",
                     ],
                 ) && given(tool, "type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
             {
@@ -357,6 +362,18 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
         if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(_))) {
             let at = format!("tools[{i}].defer_loading");
             return fail_at(format!("{at} must be true or false."), &at);
+        }
+        // The model is the only caller here: Crucible has no code execution that could call a tool.
+        let direct = match tool.get("allowed_callers").filter(|v| !v.is_null()) {
+            None => true,
+            Some(Value::List(callers)) => {
+                callers.iter().all(|c| c.as_str().is_some()) && callers.iter().any(|c| c.as_str() == Some("direct"))
+            }
+            Some(_) => false,
+        };
+        if !direct {
+            let at = format!("tools[{i}].allowed_callers");
+            return fail_at(format!("{at} must be a list of strings with direct in it."), &at);
         }
         // The template renders each tool as JSON, so the keys keep the usual OpenAI order: name, description,
         // parameters.
@@ -702,7 +719,7 @@ fn extract_cache_breakpoints_dict(
         }
     }
     let mut msg_idx = 0usize;
-    if let Some(system) = body.get("system") {
+    if let Some(system) = body.get("system").filter(|v| !v.is_null()) {
         if let Value::List(parts) = system {
             if !push_text_list_breakpoints(parts, msg_idx, &mut out, reject_overflow)? {
                 return Ok(out);
@@ -776,12 +793,14 @@ pub fn try_extract_cache_breakpoints_with_messages(
     extract_cache_breakpoints_dict(body, normalized_messages, true)
 }
 
-/// Validate Anthropic stop_sequences (at most 4 nonempty UTF-8 strings).
+/// Validate Anthropic stop_sequences (at most MAX_STOP_SEQUENCES nonempty UTF-8 strings).
 pub(crate) fn validate_stop_sequences(stops: &Value) -> R<()> {
-    if stops.as_list().is_some_and(|l| l.len() > crate::messages_api::MAX_STOP_SEQUENCES) {
-        return Err(ApiError::param("stop_sequences takes at most four strings.", "stop_sequences"));
+    use crate::messages_api::MAX_STOP_SEQUENCES;
+    if stops.as_list().is_some_and(|l| l.len() > MAX_STOP_SEQUENCES) {
+        let message = format!("stop_sequences takes at most {MAX_STOP_SEQUENCES} strings.");
+        return Err(ApiError::param(message, "stop_sequences"));
     }
-    if stops.as_list().is_none() || crate::stop::validate_stop(Some(stops)).is_err() {
+    if stops.as_list().is_none() || crate::stop::validate_stop_with_max(Some(stops), MAX_STOP_SEQUENCES).is_err() {
         return Err(ApiError::param(
             "stop_sequences must be a list of nonempty UTF-8 strings, each at most 4096 bytes.",
             "stop_sequences",
@@ -955,6 +974,39 @@ mod tests {
     }
 
     #[test]
+    fn a_null_system_is_absent_and_does_not_move_a_cache_mark() {
+        let request = |system: &str| {
+            format!(
+                r#"{{{system}"messages": [{{"role": "user", "content": [{{"type": "text", "text": "a", "cache_control": {{"type": "ephemeral"}}}}]}},
+                {{"role": "assistant", "content": "b"}}, {{"role": "user", "content": [{{"type": "text", "text": "c", "cache_control": {{"type": "ephemeral"}}}}]}}]}}"#
+            )
+        };
+        let (absent, null) = (request(""), request(r#""system": null, "#));
+        assert_eq!(crate::pyval::dumps_ascii(&convert(&null)), crate::pyval::dumps_ascii(&convert(&absent)));
+        assert_eq!(extract_cache_breakpoints(&j(&null)), extract_cache_breakpoints(&j(&absent)));
+        assert_eq!(extract_cache_breakpoints(&j(&null)).len(), 2);
+    }
+
+    #[test]
+    fn allowed_callers_needs_the_direct_caller() {
+        let tool = |callers: &str| {
+            format!(
+                r#"{{"messages": [{{"role": "user", "content": "Hi"}}], "tools": [{{"name": "read"}},
+                {{"name": "bash", "input_schema": {{"type": "object"}}, "allowed_callers": {callers}}}]}}"#
+            )
+        };
+        for callers in ["null", r#"["direct"]"#, r#"["direct", "code_execution_20250825"]"#] {
+            let chat = convert(&tool(callers));
+            assert!(!crate::pyval::dumps_ascii(&chat).contains("allowed_callers"));
+        }
+        for callers in ["[]", r#""direct""#, "{}", "true", r#"["direct", 1]"#, r#"["code_execution_20250825"]"#] {
+            let (message, param) = refused(&tool(callers));
+            assert_eq!(param.as_deref(), Some("tools[1].allowed_callers"), "{callers}");
+            assert!(message.contains("direct") && !message.contains("20250825"), "{message}");
+        }
+    }
+
+    #[test]
     fn a_tool_round_maps_to_tool_messages_before_the_user_text() {
         let body = convert(
             r#"{"messages": [{"role": "user", "content": "Read a.py."},
@@ -1122,6 +1174,24 @@ mod tests {
         }
     }
 
+    /// The count comes first: no entry of a list that is too long is read or converted.
+    #[test]
+    fn more_than_256_tools_are_refused_before_any_is_read() {
+        let list = |first: &str, count: usize| {
+            let rest = (1..count).map(|i| format!(r#"{{"name": "t{i}"}}"#)).collect::<Vec<_>>().join(", ");
+            request(&format!(r#", "tools": [{first}, {rest}]"#))
+        };
+        for route in ROUTES {
+            let body = route(&list(r#"{"name": "t0"}"#, 256)).expect("a chat body");
+            assert_eq!(body.get("tools").and_then(Value::as_list).map(<[Value]>::len), Some(256));
+            for first in [r#"{"name": "t0"}"#, r#"{"canary": 1}"#, "null"] {
+                let error = route(&list(first, 257)).expect_err("a 400");
+                assert_eq!((error.status, error.param.as_deref()), (400, Some("tools")), "{first}");
+                assert_eq!(error.message, "tools must be a list of at most 256 functions.", "{first}");
+            }
+        }
+    }
+
     #[test]
     fn a_deferred_tool_is_converted_like_any_other_tool() {
         let tools = |flag: &str| {
@@ -1166,7 +1236,7 @@ mod tests {
                 Some("Tool loaded: mcp__demo__ping\nTool loaded: WebFetch\n2 of 9")
             );
             let name = |name: &str| format!(r#"{{"type": "tool_reference", "tool_name": "{name}"}}"#);
-            assert!(route(&j(&search_result(&format!("[{}]", name(&"n".repeat(64)))))).is_ok());
+            assert!(route(&j(&search_result(&format!("[{}]", name(&"n".repeat(128)))))).is_ok());
             for block in [
                 r#"{"type": "tool_reference"}"#.to_string(),
                 r#"{"type": "tool_reference", "tool_name": 1}"#.into(),
@@ -1177,7 +1247,7 @@ mod tests {
                 name(r"ping\nTool loaded: other"),
                 name(r"ping\u0000"),
                 name(r"p\u00efng"),
-                name(&"n".repeat(65)),
+                name(&"n".repeat(129)),
             ] {
                 let error = route(&j(&search_result(&format!("[{block}]")))).expect_err(&block);
                 assert_eq!((error.status, error.param.as_deref()), (400, Some("messages")), "{block}");

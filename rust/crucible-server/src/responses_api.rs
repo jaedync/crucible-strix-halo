@@ -10,17 +10,21 @@ use crate::dict;
 use crate::error::{ApiError, Res};
 use crate::pyval::{dumps_ascii, uuid4_hex, wall_time};
 use crate::request::Request;
+use crate::tool_requests::{FUNCTION_NAME_RULE, MAX_FUNCTION_NAME_BYTES};
 use crate::wire::{Adapter, OutView, Part, Sink, Wire};
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use tools::{prepare_tools, AllowedTools};
+
+pub(crate) mod tools;
 
 /// responses_api.PATH
 pub const PATH: &str = "/v1/responses";
 /// Maximum flattened function tools in one request (matches `validation::validate_tools`).
-pub(crate) const MAX_TOOLS: usize = 128;
+pub(crate) const MAX_TOOLS: usize = crate::validation::MAX_TOOLS;
 /// responses_api.FORMAT_FIELD: text.format maps to the chat field response_format; its errors name this place.
 pub const FORMAT_FIELD: &str = "text.format";
 /// responses_api.RENDER_STRICT: on an engine with no structured output, the template renders a function tool's strict
@@ -76,6 +80,7 @@ const STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
 /// responses_api.INCLUDE: Crucible returns no encrypted reasoning; asking for it changes nothing.
 const INCLUDE: &str = "reasoning.encrypted_content";
 const SYSTEM_ROLES: [&str; 2] = ["system", "developer"];
+const TEXT_FIELDS: &str = "text supports format and verbosity low, medium, or high only.";
 
 /// responses_api.fail
 fn fail(message: impl Into<String>, param: &str) -> ApiError {
@@ -151,12 +156,13 @@ fn check_fields(body: &Dict) -> Result<(), ApiError> {
         None | Some(Value::Null) => {}
         Some(Value::Dict(text)) => {
             let verbosity = text.get("verbosity");
-            let verbosity_ok = absent(verbosity) || verbosity.and_then(Value::as_str) == Some("medium");
+            let verbosity_ok =
+                absent(verbosity) || matches!(verbosity.and_then(Value::as_str), Some("low" | "medium" | "high"));
             if !keys_within(text, &["format", "verbosity"]) || !verbosity_ok {
-                return Err(fail("text supports format and verbosity medium only.", "text"));
+                return Err(fail(TEXT_FIELDS, "text"));
             }
         }
-        Some(_) => return Err(fail("text supports format and verbosity medium only.", "text")),
+        Some(_) => return Err(fail(TEXT_FIELDS, "text")),
     }
     Ok(())
 }
@@ -202,6 +208,15 @@ fn text_format(value: Option<&Value>) -> Result<Option<Value>, ApiError> {
     Ok(Some(Value::Dict(dict! {"type" => "json_schema", "json_schema" => spec})))
 }
 
+/// The reply's text: the format, and the verbosity when the client sent one.
+fn echo_text(body: &Dict) -> Dict {
+    let mut text = dict! {"format" => echo_format(body)};
+    if let Some(verbosity) = body.get("text").and_then(|t| t.get("verbosity")).filter(|v| !v.is_null()) {
+        text.insert("verbosity".into(), verbosity.clone());
+    }
+    text
+}
+
 /// responses_api.echo_format: the reply's text.format, with strict at the value that the server applied.
 fn echo_format(body: &Dict) -> Value {
     let value = match body.get("text") {
@@ -230,39 +245,6 @@ fn echo_format(body: &Dict) -> Value {
         }
         _ => Value::Dict(dict! {"type" => "text"}),
     }
-}
-
-/// Walk the original definitions in the same order as chat_tools. Echo the applied strict flags on the functions,
-/// not their containers. Only advertised aliases can map back to a namespace: never split a model-generated name.
-fn prepare_tools(body: &mut Dict, request: &Request) -> HashMap<String, (String, String)> {
-    let mut aliases = HashMap::new();
-    let Some(Value::List(tools)) = body.get_mut("tools") else {
-        return aliases;
-    };
-    // The response advertises only the tools that the model could use.
-    tools.retain(|tool| !cached_web_search(tool));
-    let mut chat = request.tools.iter();
-    for tool in tools {
-        let (namespace, functions) = match tool {
-            Value::Dict(group) if group.contains_key("tools") => {
-                let name = group.get("name").and_then(Value::as_str).map(str::to_owned);
-                let Some(Value::List(members)) = group.get_mut("tools") else { continue };
-                (name, members.as_mut_slice())
-            }
-            _ => (None, std::slice::from_mut(tool)),
-        };
-        for (function, flat) in functions.iter_mut().zip(&mut chat) {
-            let (Value::Dict(function), Some(flat)) = (function, flat.get("function")) else { continue };
-            let strict = matches!(flat.get("strict"), Some(Value::Bool(true)));
-            function.insert("strict".into(), Value::Bool(strict));
-            if let (Some(ns), Some(Value::Str(name)), Some(Value::Str(alias))) =
-                (&namespace, function.get("name"), flat.get("name"))
-            {
-                aliases.insert(alias.clone(), (ns.clone(), name.clone()));
-            }
-        }
-    }
-    aliases
 }
 
 /// responses_api.text_parts: a string, or a part list of the given text kinds (and input_image) -> chat content.
@@ -396,15 +378,13 @@ impl History {
                 if system_role.is_some() || role == Some("user") {
                     self.end_reasoning();
                 }
-                if let Some(role) = system_role {
-                    if !self.messages.is_empty() {
-                        return Err(fail(
-                            format!("{place}: a {role} message must come before the conversation."),
-                            "input",
-                        ));
-                    }
+                if system_role.is_some() {
                     let content = text_parts(item.get("content"), &format!("{place}.content"), &["input_text"])?;
-                    system.push(joined(&content));
+                    if self.messages.is_empty() {
+                        system.push(joined(&content));
+                    } else {
+                        self.messages.push(dict! {"role" => "system", "content" => joined(&content)});
+                    }
                 } else if role == Some("user") {
                     let content =
                         text_parts(item.get("content"), &format!("{place}.content"), &["input_text", "input_image"])?;
@@ -522,7 +502,7 @@ fn chat_messages(body: &Dict, names: &mut ToolNames) -> Result<Vec<Value>, ApiEr
 }
 
 /// Names are local to this request. Reserve plain names first, even when they appear after a namespace or only
-/// in history. Both components may contain `__`, and their combination may exceed chat's 64-byte limit.
+/// in history. Both components may contain `__`, and their combination may exceed chat's MAX_FUNCTION_NAME_BYTES.
 #[derive(Default)]
 struct ToolNames {
     used: HashSet<String>,
@@ -563,12 +543,12 @@ impl ToolNames {
             return alias.clone();
         }
         let mut alias = format!("{namespace}__{name}");
-        while alias.len() > 64 || !self.used.insert(alias.clone()) {
+        while alias.len() > MAX_FUNCTION_NAME_BYTES || !self.used.insert(alias.clone()) {
             self.next += 1;
             let suffix = format!("__{}", self.next);
             // Both inputs passed the chat name check, so every byte is an ASCII character.
-            alias = format!("{}__{name}", &namespace[..namespace.len().min(30)]);
-            alias.truncate(64 - suffix.len());
+            alias = format!("{}__{name}", &namespace[..namespace.len().min(MAX_FUNCTION_NAME_BYTES / 2)]);
+            alias.truncate(MAX_FUNCTION_NAME_BYTES - suffix.len());
             alias.push_str(&suffix);
         }
         self.aliases.insert(key, alias.clone());
@@ -578,7 +558,7 @@ impl ToolNames {
 
 fn checked_name(value: Option<&Value>, at: &str) -> Result<String, ApiError> {
     crate::tool_requests::function_name(value, at)
-        .map_err(|_| fail(format!("{at} must use 1 to 64 letters, digits, underscores, or hyphens."), at))
+        .map_err(|_| fail(format!("{at} must use {FUNCTION_NAME_RULE}."), at))
 }
 
 /// Leave out null strict flags: strict_default applies the same grammar budget to all functions.
@@ -597,15 +577,15 @@ fn chat_function(
             return Err(fail(format!("{at} must be {types}."), &at));
         }
     };
-    if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(false))) {
+    // Crucible has no tool search that could load a deferred tool later. So the tool stays in the prompt, where the
+    // model can call it, as on /v1/messages.
+    if !matches!(tool.get("defer_loading"), None | Some(Value::Null | Value::Bool(_))) {
         let at = format!("{place}.defer_loading");
-        return Err(fail(format!("{at} must be false: Crucible does not support deferred tools."), &at));
+        return Err(fail(format!("{at} must be true or false."), &at));
     }
     if !keys_within(tool, &["type", "name", "description", "parameters", "strict", "defer_loading"]) {
         return Err(fail(
-            format!(
-                "{place}: use only name, description, parameters, strict, and defer_loading: false for a function."
-            ),
+            format!("{place}: use only name, description, parameters, strict, and defer_loading for a function."),
             place,
         ));
     }
@@ -650,7 +630,13 @@ fn too_many_tools() -> ApiError {
     fail(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools")
 }
 
-fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> Result<Vec<Value>, ApiError> {
+/// `only_functions`: the choice is allowed_tools, which names functions only.
+fn chat_tools(
+    value: &Value,
+    choice: Option<&Value>,
+    only_functions: bool,
+    names: &mut ToolNames,
+) -> Result<Vec<Value>, ApiError> {
     let Value::List(items) = value else {
         return Err(fail("tools must be a list.", "tools"));
     };
@@ -659,7 +645,7 @@ fn chat_tools(value: &Value, choice: Option<&Value>, names: &mut ToolNames) -> R
         let place = format!("tools[{i}]");
         if tool.get("type").and_then(Value::as_str) == Some("web_search") {
             if cached_web_search(tool)
-                && (absent(choice) || matches!(choice.and_then(Value::as_str), Some("auto" | "none")))
+                && (absent(choice) || only_functions || matches!(choice.and_then(Value::as_str), Some("auto" | "none")))
             {
                 // The handler reports this omission in X-Crucible-Adapted and in the server log.
                 continue;
@@ -719,7 +705,10 @@ fn chat_choice(value: &Value, names: &mut ToolNames) -> Result<Value, ApiError> 
             };
             Ok(Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => name}}))
         }
-        _ => Err(fail("tool_choice must be auto, none, required, or a function by name.", "tool_choice")),
+        _ => Err(fail(
+            "tool_choice must be auto, none, required, a function by name, or allowed_tools.",
+            "tool_choice",
+        )),
     }
 }
 
@@ -730,11 +719,16 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
     };
     check_fields(body)?;
     let mut names = ToolNames::new(body);
-    let tools = body
+    let allowed = AllowedTools::read(body.get("tool_choice"))?;
+    let mut tools = body
         .get("tools")
         .filter(|v| !v.is_null())
-        .map(|v| chat_tools(v, body.get("tool_choice"), &mut names))
+        .map(|v| chat_tools(v, body.get("tool_choice"), allowed.is_some(), &mut names))
         .transpose()?;
+    if let Some(allowed) = &allowed {
+        let sent = body.get("tools").and_then(Value::as_list).unwrap_or_default();
+        tools = Some(allowed.filter(sent, tools.unwrap_or_default())?);
+    }
     let mut result = dict! {"messages" => chat_messages(body, &mut names)?};
     crate::api::sampling::copy_controls(body, &mut result)?;
     for name in ["model", "parallel_tool_calls", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
@@ -749,7 +743,11 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
         result.insert("tools".into(), Value::List(tools));
     }
     if let Some(v) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        result.insert("tool_choice".into(), chat_choice(v, &mut names)?);
+        let choice = match &allowed {
+            Some(allowed) => Value::str(allowed.mode),
+            None => chat_choice(v, &mut names)?,
+        };
+        result.insert("tool_choice".into(), choice);
     }
     // (body.get("text") or {}).get("format"): check_fields let only a dict or None through.
     let format = body.get("text").and_then(|t| t.get("format"));
@@ -1012,7 +1010,7 @@ impl ResponsesSink {
             "tool_choice" => body.get("tool_choice").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::str("auto")),
             "tools" => body.get("tools").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::List(vec![])),
             "reasoning" => dict! {"effort" => effort, "summary" => Value::Null},
-            "text" => dict! {"format" => echo_format(body)},
+            "text" => echo_text(body),
             "store" => false,
             "previous_response_id" => Value::Null,
             "truncation" => "disabled",
@@ -1725,8 +1723,104 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_tool_stays_in_the_prompt_like_any_other_tool() {
+        for flag in ["true", "false", "null"] {
+            let api = body(&format!(
+                r#"{{"tools":[{{"type":"function","name":"list","defer_loading":{flag}}},
+                {{"type":"namespace","name":"demo","tools":[{{"type":"function","name":"read","defer_loading":{flag}}}]}}]}}"#
+            ));
+            let tools = flat_tools(&api);
+            assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["list", "demo__read"]);
+            assert!(!dumps(&Value::List(tools)).contains("defer_loading"));
+        }
+    }
+
+    const ALLOWED: &str = r#""tools":[{"type":"web_search","external_web_access":false},{"type":"function","name":"list"},
+        {"type":"namespace","name":"files","tools":[{"type":"function","name":"read","strict":true,
+            "parameters":{"type":"object","properties":{}}},{"type":"function","name":"write"}]},
+        {"type":"function","name":"stat","strict":true,"parameters":{"type":"object","properties":{}}}]"#;
+
+    #[test]
+    fn allowed_tools_filter_the_chat_tools_and_keep_the_echo() {
+        for mode in ["auto", "required"] {
+            let api = body(&format!(
+                r#"{{{ALLOWED},"tool_choice":{{"type":"allowed_tools","mode":"{mode}","tools":[
+                {{"type":"function","name":"stat"}},{{"type":"function","namespace":"files","name":"read"}}]}}}}"#
+            ));
+            let chat = chat_body(&api).expect("a chat body");
+            assert_eq!(chat.get("tool_choice").and_then(Value::as_str), Some(mode));
+            let tools = flat_tools(&api);
+            assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["files__read", "stat"], "the declared order");
+
+            let message = r#"{"tool_calls":[{"id":"call_1","function":{"name":"files__read","arguments":"{}"}}]}"#;
+            let reply = reply_of(message, "tool_calls", &tools, &api);
+            let call = &reply.get("output").unwrap().as_list().unwrap()[0];
+            assert_eq!(call.get("namespace").and_then(Value::as_str), Some("files"));
+            assert_eq!(call.get("name").and_then(Value::as_str), Some("read"));
+            assert!(py_eq(reply.get("tool_choice").unwrap(), api.get("tool_choice").unwrap()));
+            // Every function of the request comes back, each with its own flag.
+            let echoed = reply.get("tools").unwrap().as_list().unwrap();
+            let strict = |tool: &Value| matches!(tool.get("strict"), Some(Value::Bool(true)));
+            assert_eq!(echoed.len(), 3);
+            assert_eq!((strict(&echoed[0]), strict(&echoed[2])), (false, true));
+            let members = echoed[1].get("tools").unwrap().as_list().unwrap();
+            assert_eq!(members.iter().map(strict).collect::<Vec<_>>(), [true, false]);
+        }
+    }
+
+    #[test]
+    fn allowed_tools_keep_the_client_strict_flags_out_of_the_prompt() {
+        let api = body(
+            r#"{"tools":[{"type":"function","name":"a"},{"type":"function","name":"b"},{"type":"function","name":"c","strict":false}],
+            "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"b"},{"type":"function","name":"c"}]}}"#,
+        );
+        let tools = flat_tools(&api);
+        assert_eq!(tools.iter().map(flat_name).collect::<Vec<_>>(), ["b", "c"]);
+        let rendered = crate::responses_strict::prompt_request(request(&tools), &api).render_tools.expect("tools");
+        assert!(rendered[0].get("function").unwrap().get("strict").is_none());
+        assert!(matches!(rendered[1].get("function").unwrap().get("strict"), Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn malformed_allowed_tools_are_refused_by_place() {
+        for (choice, param) in [
+            (r#""mode":"none","tools":[{"type":"function","name":"list"}]"#, "tool_choice.mode"),
+            (r#""tools":[{"type":"function","name":"list"}]"#, "tool_choice.mode"),
+            (r#""mode":"auto","tools":[]"#, "tool_choice.tools"),
+            (r#""mode":"auto""#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":{"canary":1}"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":["canary"]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"function","name":"canary"}]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"function","name":"read"}]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"function","namespace":"files","name":"list"}]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"mcp","server_label":"canary"}]"#, "tool_choice.tools"),
+            (r#""mode":"auto","tools":[{"type":"function","name":"list"}],"canary":1"#, "tool_choice"),
+        ] {
+            let error = refused(&format!(r#"{{{ALLOWED},"tool_choice":{{"type":"allowed_tools",{choice}}}}}"#));
+            assert_eq!((error.status, error.param.as_deref()), (400, Some(param)), "{choice}: {}", error.message);
+            assert!(!error.message.contains("canary"), "{}", error.message);
+        }
+        let none = refused(r#"{"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"list"}]}}"#);
+        assert_eq!(none.param.as_deref(), Some("tool_choice.tools"));
+    }
+
+    #[test]
+    fn dotted_names_and_256_tools_reach_chat() {
+        let name = format!("mcp.{}", "x".repeat(124));
+        let members: Vec<String> = (0..255).map(|i| format!(r#"{{"type":"function","name":"t.{i}"}}"#)).collect();
+        let api = |extra: &str| body(&format!(
+            r#"{{"tools":[{{"type":"function","name":"{name}"}},{{"type":"namespace","name":"{name}","tools":[{}{extra}]}}]}}"#, members.join(",")
+        ));
+        let tools = flat_tools(&api(""));
+        assert_eq!(tools.len(), 256);
+        assert!(tools.iter().all(|tool| flat_name(tool).len() <= 128));
+        let error = chat_body(&api(r#",{"type":"function","name":"one-more"}"#)).unwrap_err();
+        assert_eq!(error.message, "tools must be a list of at most 256 functions.");
+    }
+
+    #[test]
     fn namespace_long_names_fit_chat_and_do_not_collide() {
-        let prefix = "m".repeat(64);
+        let prefix = "m".repeat(128);
         let api = body(&format!(
             r#"{{"tools":[{{"type":"namespace","name":"{prefix}","tools":[
             {{"type":"function","name":"read"}},{{"type":"function","name":"list"}}]}}]}}"#
@@ -1780,9 +1874,10 @@ mod tests {
                 "tools[0].tools[0].name",
             ),
             (
-                r#"{"type":"namespace","name":"demo","tools":[{"type":"function","name":"read","defer_loading":true}]}"#,
+                r#"{"type":"namespace","name":"demo","tools":[{"type":"function","name":"read","defer_loading":1}]}"#,
                 "tools[0].tools[0].defer_loading",
             ),
+            (r#"{"type":"function","name":"read","defer_loading":"true"}"#, "tools[0].defer_loading"),
             (r#"{"type":"tool_search"}"#, "tools[0].type"),
             (r#"{"type":"local_shell"}"#, "tools[0].type"),
         ] {
@@ -1990,7 +2085,7 @@ mod tests {
     fn test_unsupported_fields_are_refused_by_name() {
         for (extra, param) in [
             (r#"{"text": {"format": {"type": "grammar"}}}"#, "text.format"),
-            (r#"{"text": {"verbosity": "high"}}"#, "text"),
+            (r#"{"text": {"verbosity": "max"}}"#, "text"),
             (r#"{"truncation": "auto"}"#, "truncation"),
             (r#"{"include": ["message.output_text.logprobs"]}"#, "include"),
             (r#"{"top_logprobs": 3}"#, "top_logprobs"),
@@ -2212,19 +2307,39 @@ mod tests {
     }
 
     #[test]
-    fn test_text_verbosity_is_medium_only() {
-        assert!(chat_body(&body(r#"{"text": {"verbosity": null}}"#)).is_ok());
-        assert!(chat_body(&body(r#"{"text": {"verbosity": "medium"}}"#)).is_ok());
-        for verbosity in ["low", "high"] {
-            let error = refused(&format!(r#"{{"text": {{"verbosity": "{verbosity}"}}}}"#));
+    fn text_verbosity_is_accepted_and_echoed() {
+        let message = r#"{"content": "Hi"}"#;
+        let text = |extra: &str| {
+            let api = body(extra);
+            chat_body(&api).expect("a chat body");
+            dumps(reply_of(message, "stop", &[], &api).get("text").expect("text"))
+        };
+        for verbosity in ["low", "medium", "high"] {
+            assert_eq!(
+                text(&format!(r#"{{"text": {{"verbosity": "{verbosity}"}}}}"#)),
+                format!(r#"{{"format": {{"type": "text"}}, "verbosity": "{verbosity}"}}"#)
+            );
+        }
+        for absent in [r#"{"text": {"verbosity": null}}"#, r#"{"text": null}"#, "{}"] {
+            assert_eq!(text(absent), r#"{"format": {"type": "text"}}"#);
+        }
+        for verbosity in [r#""max""#, r#""""#, "1", "true", "[]"] {
+            let error = refused(&format!(r#"{{"text": {{"verbosity": {verbosity}}}}}"#));
             assert_eq!(error.param.as_deref(), Some("text"));
+            assert_eq!(error.message, "text supports format and verbosity low, medium, or high only.");
         }
     }
 
     #[test]
-    fn test_a_late_system_message_is_refused() {
-        let error = refused(r#"{"input": [{"role": "user", "content": "Hi"}, {"role": "developer", "content": "X"}]}"#);
-        assert_eq!(error.message, "input[1]: a developer message must come before the conversation.");
+    fn a_late_system_message_keeps_its_place() {
+        assert_eq!(
+            messages(
+                r#"{"instructions": "A.", "input": [{"role": "developer", "content": "B."}, {"role": "user", "content": "Hi"},
+                    {"role": "developer", "content": "C."}, {"role": "system", "content": [{"type": "input_text", "text": "D."}]},
+                    {"role": "user", "content": "Go"}]}"#
+            ),
+            r#"{"messages": [{"role": "system", "content": "A.\n\nB."}, {"role": "user", "content": "Hi"}, {"role": "system", "content": "C."}, {"role": "system", "content": "D."}, {"role": "user", "content": "Go"}]}"#
+        );
     }
 
     #[test]
@@ -2388,38 +2503,38 @@ mod tests {
     #[test]
     fn chat_tools_enforces_max_tools_for_direct_and_namespaced_tools() {
         let make_fn = |i: usize| format!(r#"{{"type":"function","name":"f{i}"}}"#);
-        let direct_128 = (0..128).map(make_fn).collect::<Vec<_>>().join(",");
-        let ok_direct = body(&format!(r#"{{"tools":[{direct_128}]}}"#));
-        assert_eq!(flat_tools(&ok_direct).len(), 128);
+        let direct_256 = (0..256).map(make_fn).collect::<Vec<_>>().join(",");
+        let ok_direct = body(&format!(r#"{{"tools":[{direct_256}]}}"#));
+        assert_eq!(flat_tools(&ok_direct).len(), 256);
 
-        // Omitted cached web_search does not consume one of the 128 tool slots.
+        // Omitted cached web_search does not consume one of the 256 tool slots.
         let ok_with_search = body(&format!(
-            r#"{{"tools":[{{"type":"web_search","external_web_access":false}},{direct_128}]}}"#
+            r#"{{"tools":[{{"type":"web_search","external_web_access":false}},{direct_256}]}}"#
         ));
-        assert_eq!(flat_tools(&ok_with_search).len(), 128);
+        assert_eq!(flat_tools(&ok_with_search).len(), 256);
 
-        // 129 direct tools fail fast in chat_tools with HTTP 400.
-        let direct_129 = (0..129).map(make_fn).collect::<Vec<_>>().join(",");
-        let err = refused(&format!(r#"{{"tools":[{direct_129}]}}"#));
+        // 257 direct tools fail fast in chat_tools with HTTP 400.
+        let direct_257 = (0..257).map(make_fn).collect::<Vec<_>>().join(",");
+        let err = refused(&format!(r#"{{"tools":[{direct_257}]}}"#));
         assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
-        assert!(err.message.contains("128"), "{}", err.message);
+        assert!(err.message.contains("256"), "{}", err.message);
 
-        // Flattened namespace members count toward the 128 limit as they accumulate.
-        let ns_129 = format!(r#"{{"tools":[{{"type":"namespace","name":"ns","tools":[{direct_129}]}}]}}"#);
-        let err = refused(&ns_129);
+        // Flattened namespace members count toward the 256 limit as they accumulate.
+        let ns_257 = format!(r#"{{"tools":[{{"type":"namespace","name":"ns","tools":[{direct_257}]}}]}}"#);
+        let err = refused(&ns_257);
         assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
-        assert!(err.message.contains("128"), "{}", err.message);
+        assert!(err.message.contains("256"), "{}", err.message);
 
-        // Mixed direct + namespace: 100 + 28 passes, 100 + 29 fails with HTTP 400.
-        let direct_100 = (0..100).map(make_fn).collect::<Vec<_>>().join(",");
-        let members_28 = (0..28).map(|i| format!(r#"{{"type":"function","name":"m{i}"}}"#)).collect::<Vec<_>>().join(",");
-        let members_29 = (0..29).map(|i| format!(r#"{{"type":"function","name":"m{i}"}}"#)).collect::<Vec<_>>().join(",");
+        // Mixed direct + namespace: 200 + 56 passes, 200 + 57 fails with HTTP 400.
+        let direct_200 = (0..200).map(make_fn).collect::<Vec<_>>().join(",");
+        let members_56 = (0..56).map(|i| format!(r#"{{"type":"function","name":"m{i}"}}"#)).collect::<Vec<_>>().join(",");
+        let members_57 = (0..57).map(|i| format!(r#"{{"type":"function","name":"m{i}"}}"#)).collect::<Vec<_>>().join(",");
         let ok_mixed = body(&format!(
-            r#"{{"tools":[{direct_100},{{"type":"namespace","name":"ns","tools":[{members_28}]}}]}}"#
+            r#"{{"tools":[{direct_200},{{"type":"namespace","name":"ns","tools":[{members_56}]}}]}}"#
         ));
-        assert_eq!(flat_tools(&ok_mixed).len(), 128);
+        assert_eq!(flat_tools(&ok_mixed).len(), 256);
         let err = refused(&format!(
-            r#"{{"tools":[{direct_100},{{"type":"namespace","name":"ns","tools":[{members_29}]}}]}}"#
+            r#"{{"tools":[{direct_200},{{"type":"namespace","name":"ns","tools":[{members_57}]}}]}}"#
         ));
         assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
     }

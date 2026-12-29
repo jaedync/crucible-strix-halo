@@ -7,12 +7,12 @@ use crate::value::{py_cmp_num, py_eq, Value};
 use std::collections::{HashMap, HashSet};
 
 /// schema_limits.py (v0.42.11).
-pub const MAX_SCHEMA_WORK: i64 = 65536;
+pub const MAX_SCHEMA_WORK: i64 = 262144;
 pub const MAX_SCHEMA_DEPTH: usize = 64;
-pub const MAX_SCHEMA_NODES: usize = 16384;
+pub const MAX_SCHEMA_NODES: usize = 65536;
 pub const MAX_GRAMMAR_SCHEMA_WORK: i64 = 16384;
 pub const MAX_GRAMMAR_SCHEMA_NODES: usize = 4096;
-pub const MAX_SCHEMA_BYTES: usize = 128 * 1024;
+pub const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 pub const MAX_SCHEMA_REFERENCES: usize = 512;
 pub const MAX_REFERENCE_CHAIN: usize = 32;
 const JSON_DEPTH: usize = 64;
@@ -864,16 +864,16 @@ mod tests {
     #[test]
     fn inspect_and_check_schema_count_as_python() {
         let cases = [
-            (r#"{"type":"object","properties":{"a":true,"b":true,"c":false}}"#, 65525, 65517, 11, 60, 0),
+            (r#"{"type":"object","properties":{"a":true,"b":true,"c":false}}"#, 262133, 262125, 11, 60, 0),
             (
                 r##"{"type":"object","properties":{"v":{"$ref":"#/$defs/d"}},"$defs":{"d":{"anyOf":[{"type":"integer"},{"type":"string"}]}}}"##,
-                65515,
-                65479,
+                262123,
+                262087,
                 21,
                 120,
                 1,
             ),
-            (r#"{"items":[true,{"type":"array","items":true}],"not":true}"#, 65525, 65512, 11, 57, 0),
+            (r#"{"items":[true,{"type":"array","items":true}],"not":true}"#, 262133, 262120, 11, 57, 0),
         ];
         for (text, after_inspect, after_check, nodes, bytes, refs) in cases {
             let schema = v(text);
@@ -943,7 +943,7 @@ mod tests {
         );
         let wide = v(&format!(r#"{{"description":"{}"}}"#, "x".repeat(MAX_SCHEMA_BYTES)));
         let error = WorkBudget::new().inspect(&wide).unwrap_err();
-        assert!(error.to_string().contains("MAX_SCHEMA_BYTES = 131072 (bytes of compact UTF-8 JSON)."));
+        assert!(error.to_string().contains("MAX_SCHEMA_BYTES = 524288 (bytes of compact UTF-8 JSON)."));
         let props: Vec<String> = (0..=MAX_GRAMMAR_SCHEMA_NODES / 2).map(|i| format!(r#""p{i}":true"#)).collect();
         let many = v(&format!(r#"{{"properties":{{{}}}}}"#, props.join(",")));
         let mut grammar = WorkBudget::with_limits(

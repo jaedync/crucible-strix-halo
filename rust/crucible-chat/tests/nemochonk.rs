@@ -358,7 +358,7 @@ fn checked_json_calls_rejects_non_object_and_non_finite_arguments_as_parameter_j
 #[test]
 fn checked_json_calls_maps_work_budget_exhaustion_to_malformed_parameter_json() {
     // A schema with many branches + a large array argument exhausts WorkBudget inside matches(...).
-    let items: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
+    let items: Vec<String> = (0..40_000).map(|i| i.to_string()).collect();
     let big_args = format!(r#"{{"xs":[{}]}}"#, items.join(","));
     let tools = list(
         r#"[{"type":"function","function":{"name":"bulk","strict":true,"parameters":{

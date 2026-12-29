@@ -6,7 +6,7 @@
 //! Unicode decimal digit (category Nd, Unicode 16.0 in Python 3.14) and `\s` every `str.isspace` character:
 //! [py_decimal] and [crucible_chat::pystr::is_space] give the same sets.
 use crate::error::ApiError;
-use crucible_chat::{pystr, Value};
+use crucible_chat::{pystr, Dict, Value};
 
 /// One `pattern` (a regular expression).
 pub const MAX_PATTERN_BYTES: usize = 1024;
@@ -95,6 +95,14 @@ pub fn repeat_at(text: &[char], at: usize) -> Option<Repeat> {
 pub fn over(name: &str, limit: impl std::fmt::Display, field: &str, what: &str) -> ApiError {
     ApiError::param(format!("The JSON schema exceeds the structured output limit {name} = {limit} ({what})."), field)
         .with_code("constraint_limit")
+}
+
+/// Bound the branches of one combinator before the server does work for each of them.
+pub(super) fn check_branches(d: &Dict, keyword: &str, field: &str) -> Result<(), ApiError> {
+    if matches!(d.get(keyword), Some(Value::List(items)) if items.len() > MAX_ANYOF_BRANCHES) {
+        return Err(over("MAX_ANYOF_BRANCHES", MAX_ANYOF_BRANCHES, field, &format!("branches of one {keyword}")));
+    }
+    Ok(())
 }
 
 /// grammar_limits._Pattern: a structural read of one regular expression (group depth, alternatives, counted
@@ -363,8 +371,8 @@ impl GrammarBudget {
                     ));
                 }
             }
-            if matches!(d.get("anyOf"), Some(Value::List(items)) if items.len() > MAX_ANYOF_BRANCHES) {
-                return Err(over("MAX_ANYOF_BRANCHES", MAX_ANYOF_BRANCHES, field, "branches of one anyOf"));
+            for keyword in ["anyOf", "allOf", "oneOf"] {
+                check_branches(d, keyword, field)?;
             }
             if matches!(d.get("enum"), Some(Value::List(items)) if items.len() > MAX_ENUM_VALUES) {
                 return Err(over("MAX_ENUM_VALUES", MAX_ENUM_VALUES, field, "values of one enum"));

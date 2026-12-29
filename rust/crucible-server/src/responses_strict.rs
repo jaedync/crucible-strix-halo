@@ -9,10 +9,11 @@
 //! On an engine with no structured output the template renders only the strict flags that the client sent
 //! (prompt_request), so the prompt there stays the prompt before this default.
 use crate::request::Request;
+use crate::responses_api::tools::{functions, AllowedTools};
 use crate::responses_api::MAX_TOOLS;
 use crate::structured::{
-    answer_format_bytes, call_format_for, grammar_limits::GrammarBudget, grammar_work_budget, Answer, CallForm,
-    ChoiceKind, SpecBudget, TagBudget,
+    answer_format_bytes, call_format_for, canonicalize, grammar_limits::GrammarBudget, grammar_work_budget, Answer,
+    CallForm, ChoiceKind, SpecBudget, TagBudget,
 };
 use crate::tool_requests::function_name;
 use crucible_chat::tools::schema::{
@@ -186,8 +187,9 @@ fn fits(
     let is_counted = counted(function, choice);
     let mut trial = budget.clone();
     if is_counted {
-        trial.nodes.inspect(parameters).ok()?;
-        trial.grammar.check(parameters, "tools").ok()?;
+        let counted = canonicalize(parameters, "tools").ok()?;
+        trial.nodes.inspect(&counted).ok()?;
+        trial.grammar.check(&counted, "tools").ok()?;
     }
     let tool = validate_strict_tool(function, parameters, work)?;
     if is_counted {
@@ -230,6 +232,7 @@ fn strict_budget(
             }
             Some("json_schema") => {
                 if let Some(schema) = answer_schema(answer) {
+                    let schema = canonicalize(&schema, "text.format").ok()?.into_owned();
                     nodes.inspect(&schema).ok()?;
                     grammar.check(&schema, "text.format").ok()?;
                     if kind == ChoiceKind::Auto {
@@ -254,8 +257,9 @@ fn strict_budget(
         if !unset.contains(&i) && matches!(function.get("strict"), Some(Value::Bool(true))) {
             let parameters =
                 function.get("parameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(empty_parameters);
-            nodes.inspect(&parameters).ok()?;
-            grammar.check(&parameters, "tools").ok()?;
+            let counted = canonicalize(&parameters, "tools").ok()?;
+            nodes.inspect(&counted).ok()?;
+            grammar.check(&counted, "tools").ok()?;
             let normalized = normalized_strict_tool(function, &parameters);
             let call_tag = call_format_for(form, &normalized, true, &mut tags).ok()?;
             spec.add_strict(&call_tag).ok()?;
@@ -373,12 +377,11 @@ pub fn prompt_request(mut request: Request, body: &Value) -> Request {
     if request.render_tools.is_some() || request.tools.is_empty() {
         return request;
     }
-    // Match chat_tools' flattened order. A namespace has no strict flag of its own.
-    let sent: Vec<bool> = tools
-        .iter()
-        .filter(|tool| !crate::responses_api::cached_web_search(tool))
-        .flat_map(|tool| tool.get("tools").and_then(Value::as_list).unwrap_or_else(|| std::slice::from_ref(tool)))
-        .map(|tool| !matches!(tool.get("strict"), None | Some(Value::Null)))
+    // The functions that chat_body sent, in its order. A namespace has no strict flag of its own.
+    let allowed = AllowedTools::of(body.get("tool_choice"));
+    let sent: Vec<bool> = functions(tools)
+        .filter(|(namespace, tool)| allowed.as_ref().is_none_or(|only| only.takes(*namespace, tool)))
+        .map(|(_, tool)| !matches!(tool.get("strict"), None | Some(Value::Null)))
         .collect();
     if sent.iter().all(|&s| s) || sent.len() != request.tools.len() {
         return request;
@@ -603,8 +606,8 @@ mod tests {
 
     #[test]
     fn strict_default_short_circuits_past_max_tools_and_on_tool_choice_none() {
-        // > 128 tools: returns early without probing or mutating strict flags.
-        let many: Vec<String> = (0..129)
+        // > 256 tools: returns early without probing or mutating strict flags.
+        let many: Vec<String> = (0..257)
             .map(|i| format!(r#"{{"type":"function","function":{{"name":"f{i}","parameters":{{"type":"object"}}}}}}"#))
             .collect();
         let mut body = chat(&many);
@@ -629,11 +632,11 @@ mod tests {
     fn strict_default_shares_work_budget_and_stops_when_budget_exhausted() {
         // Under a named tool_choice, other tools are uncounted by GrammarBudget/grammar_nodes, so only a shared
         // request-wide WorkBudget caps total validation nodes across all fits() calls.
-        let per_tool_examples = vec!["{}"; 3000].join(",");
+        let per_tool_examples = vec!["{}"; 3500].join(",");
         let mut tools = vec![
             r#"{"type":"function","function":{"name":"target","parameters":{"type":"object"}}}"#.to_string(),
         ];
-        for i in 0..8 {
+        for i in 0..24 {
             tools.push(format!(
                 r#"{{"type":"function","function":{{"name":"u{i}","parameters":{{"type":"object","examples":[{per_tool_examples}]}}}}}}"#
             ));
@@ -645,7 +648,7 @@ mod tests {
         strict_default(&mut body, true, None);
         let flags = strict_flags(&body);
         assert_eq!(flags[0], "true");
-        // 8 tools * ~3000 nodes = ~24,000 nodes > MAX_SCHEMA_NODES (16,384), so later tools must stop fitting.
+        // 24 tools * ~3500 nodes = ~84,000 nodes > MAX_SCHEMA_NODES (65,536), so later tools must stop fitting.
         assert!(flags.iter().any(|f| f == "false"), "shared WorkBudget must stop later tools: {flags:?}");
 
         // When the grammar node budget is completely full (4,096 nodes), remaining unset tools stop probing cleanly.

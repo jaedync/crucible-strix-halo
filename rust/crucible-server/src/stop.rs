@@ -7,11 +7,19 @@ pub const MAX_SEQUENCE_BYTES: usize = 4096;
 
 /// validate_stop: () for None, else the tuple of nonempty strings.
 pub fn validate_stop(value: Option<&Value>) -> Result<Vec<String>, ApiError> {
+    validate_stop_with_max(value, MAX_SEQUENCES)
+}
+
+/// validate_stop for an API that takes more sequences than OpenAI's four.
+pub fn validate_stop_with_max(value: Option<&Value>, max_sequences: usize) -> Result<Vec<String>, ApiError> {
     let values: Vec<Value> = match value {
         None | Some(Value::Null) => return Ok(vec![]),
         Some(Value::Str(s)) => vec![Value::Str(s.clone())],
-        Some(Value::List(l)) if l.len() <= MAX_SEQUENCES => l.clone(),
-        _ => return Err(ApiError::param("stop must be text or a list of at most four strings.", "stop")),
+        Some(Value::List(l)) if l.len() <= max_sequences => l.clone(),
+        _ => {
+            let most = if max_sequences == MAX_SEQUENCES { "four".to_string() } else { max_sequences.to_string() };
+            return Err(ApiError::param(format!("stop must be text or a list of at most {most} strings."), "stop"));
+        }
     };
     let mut out = vec![];
     for item in values {

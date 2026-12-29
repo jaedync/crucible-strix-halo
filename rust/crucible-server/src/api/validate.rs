@@ -35,7 +35,7 @@ pub(crate) fn validate_with_recipe(
 
     let mut r = Request::new(kind, requested_name, 0, 0);
     let penalties = input.explicit_penalties()?;
-    r.stop = crate::stop::validate_stop(body.get("stop"))?;
+    r.stop = crate::stop::validate_stop_with_max(body.get("stop"), o.max_stop_sequences)?;
     r.ignore_eos = boolean(controls.get("ignore_eos").or(Some(&Value::Bool(false))), "ignore_eos")?;
     r.ablate = ablation_mode(body, &mode, o)?;
     r.loop_passes = loop_passes(body, &mode, o)?;

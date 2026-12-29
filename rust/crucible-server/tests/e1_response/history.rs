@@ -91,9 +91,9 @@ proptest! {
         structured in any::<bool>(),
     ) {
         let mut tools = vec![];
-        for (i, (explicit, bounded)) in flags.iter().enumerate() {
-            // The raw XML parameter format cannot encode a string length constraint.
-            let schema = if *bounded { j(r#"{"type":"string","maxLength":5}"#) } else { j(r#"{"type":"integer"}"#) };
+        for (i, (explicit, tagged)) in flags.iter().enumerate() {
+            // A raw XML parameter cannot hold the '<' that this pattern needs.
+            let schema = if *tagged { j(r#"{"type":"string","pattern":"^<a$"}"#) } else { j(r#"{"type":"integer"}"#) };
             let params = dict! {"type" => "object", "properties" => dict! {"x" => schema}};
             tools.push(Value::Dict(dict! {"type" => "function", "name" => format!("f{i}"), "parameters" => params,
                 "strict" => explicit.map(Value::Bool).unwrap_or(Value::Null)}));
@@ -105,7 +105,7 @@ proptest! {
         options.structured = structured;
         let request = validate_request(&chat, "chat", &options);
         // ANTHROPIC-04: engines without structured output skip grammar checks on strict tools.
-        if structured && flags.iter().any(|(flag, bounded)| flag == &Some(true) && *bounded) {
+        if structured && flags.iter().any(|(flag, tagged)| flag == &Some(true) && *tagged) {
             let err = request.unwrap_err();
             prop_assert_eq!(err.param.as_deref(), Some("tools"));
             prop_assert_eq!(err.status, 400);
@@ -113,8 +113,8 @@ proptest! {
             let request = responses_strict::prompt_request(request.unwrap(), &api);
             let prompt = request.render_tools.as_ref().unwrap_or(&request.tools);
             prop_assert_eq!(prompt.len(), flags.len());
-            for (i, (flag, bounded)) in flags.iter().enumerate() {
-                prop_assert_eq!(strict(&request.tools[i]), Some(flag.unwrap_or(structured && !bounded)));
+            for (i, (flag, tagged)) in flags.iter().enumerate() {
+                prop_assert_eq!(strict(&request.tools[i]), Some(flag.unwrap_or(structured && !tagged)));
                 prop_assert_eq!(strict(&prompt[i]), if structured { None } else { *flag });
             }
         }

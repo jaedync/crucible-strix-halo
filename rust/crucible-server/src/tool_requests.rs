@@ -6,14 +6,19 @@ use crucible_chat::pyjson::LoadBudget;
 use crucible_chat::{Dict, Value};
 use std::collections::HashSet;
 
+/// The longest function name. crucible_chat::tools::output::pass_name has the same rule for the model's calls.
+pub const MAX_FUNCTION_NAME_BYTES: usize = 128;
+pub(crate) const FUNCTION_NAME_RULE: &str = "1 to 128 letters, digits, underscores, periods, or hyphens";
+
 fn name_ok(s: &str) -> bool {
-    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    (1..=MAX_FUNCTION_NAME_BYTES).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 pub fn function_name(value: Option<&Value>, field: &str) -> Result<String, ApiError> {
     match value {
         Some(Value::Str(s)) if name_ok(s) => Ok(s.clone()),
-        _ => Err(ApiError::param("Function names must use 1 to 64 letters, digits, underscores, or hyphens.", field)),
+        _ => Err(ApiError::param(format!("Function names must use {FUNCTION_NAME_RULE}."), field)),
     }
 }
 
@@ -225,7 +230,7 @@ fn normalize_message_with_budget(
             "messages",
         ));
     }
-    // These templates have one instruction slot. Keep its position check for developer messages too.
+    // The templates render a system message at its place. They have no developer role.
     let role = if role == Some("developer") { Some("system") } else { role };
     let Some(role) = role.filter(|r| ROLES.contains(r)) else {
         return Err(ApiError::param(
@@ -233,12 +238,6 @@ fn normalize_message_with_budget(
             "messages",
         ));
     };
-    if role == "system" && index != 0 {
-        return Err(ApiError::param(
-            format!("{place}: use system first, then user, assistant, or tool messages."),
-            "messages",
-        ));
-    }
     let mut texts: Vec<String> = vec![];
     for key in ["reasoning_content", "reasoning"] {
         match item.get(key) {
@@ -488,6 +487,32 @@ mod tests {
             })]
         })]);
         assert!(chat_messages(Some(&bad_calls), None, &mut vec![]).is_err());
+    }
+
+    #[test]
+    fn system_and_developer_messages_stand_anywhere_except_before_a_pending_result() {
+        let message = |role: &str| Value::Dict(dict! {"role" => role, "content" => role});
+        let roles = ["system", "developer", "user", "developer", "system", "user"];
+        let list = Value::List(roles.iter().map(|role| message(role)).collect());
+        let normalized = chat_messages(Some(&list), None, &mut vec![]).expect("a valid history");
+        let read = |key: &str| -> Vec<&str> { normalized.iter().map(|m| m.get(key).unwrap().as_str().unwrap()).collect() };
+        assert_eq!(read("role"), ["system", "system", "user", "system", "system", "user"]);
+        assert_eq!(read("content"), roles);
+
+        // A conversation still needs a user message, and a call still needs its result first.
+        let alone = Value::List(vec![message("system"), message("developer")]);
+        assert_eq!(chat_messages(Some(&alone), None, &mut vec![]).unwrap_err().status, 400);
+        let call = Value::Dict(dict! {"role" => "assistant", "content" => Value::Null, "tool_calls" => vec![Value::Dict(dict! {
+            "id" => "c1", "type" => "function", "function" => dict! {"name" => "f", "arguments" => "{}"}})]});
+        let result = Value::Dict(dict! {"role" => "tool", "tool_call_id" => "c1", "content" => "ok"});
+        let early = Value::List(vec![message("user"), call.clone(), message("system"), result.clone()]);
+        assert_eq!(chat_messages(Some(&early), None, &mut vec![]).unwrap_err().status, 400);
+        let after = Value::List(vec![message("user"), call, result, message("system")]);
+        assert_eq!(chat_messages(Some(&after), None, &mut vec![]).expect("a valid history").len(), 4);
+
+        let unknown = Value::List(vec![message("critic")]);
+        let error = chat_messages(Some(&unknown), None, &mut vec![]).unwrap_err();
+        assert_eq!(error.message, "messages[0]: use system first, then user, assistant, or tool messages.");
     }
 
     #[test]
