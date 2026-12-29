@@ -1,0 +1,666 @@
+{
+  "spec": "chatToolStream.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "801ea9471a7019d8ed0e55846e78b7a97e83ab17",
+  "covers": [
+    {
+      "path": "rust/crucible-chat/src/tools/mod.rs",
+      "what": "99-113: longest proper UTF-8 suffix"
+    },
+    {
+      "path": "rust/crucible-chat/src/thinking.rs",
+      "what": "43-122: reasoning, text-mode holdback and flush"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/output.rs",
+      "what": "500-550,554-614,625-647,686-723,788-887,996-1088: stream entry, pending, open calls, fallback and reconciliation"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/qwen4.rs",
+      "what": "253-301: Qwen4 argument and function normalization"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/frame.rs",
+      "what": "10-29,136-264,267-308,329-405: JSON cursor, strict value and outer closing boundaries"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/stream.rs",
+      "what": "82-107,144-257,287-340,359-455,469-532,648-661: phases, key checks, partial strings and indexed deltas"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/hy4.rs",
+      "what": "24-31,68-104,108-190,204-263: tags, structure, pending, error codes and final calls"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/hy4_frame.rs",
+      "what": "18-123: strict value, key, call and block termination"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/hy4_stream.rs",
+      "what": "19-108,112-186,191-294: state steps, name bound, key and value guards, reconciliation"
+    },
+    {
+      "path": "rust/crucible-chat/src/glm5next.rs",
+      "what": "38-66,99-174,821-858,962-984,1010-1185,1210-1459: JSON delimiters, segment transitions, EOS, malformed calls, finish"
+    },
+    {
+      "path": "rust/crucible-chat/src/muse_glimmer.rs",
+      "what": "33-48,76-81,105-111,276-557,574-582,649-758,776-843,871-1094: ATEM iteration, recipients, close markers, ID suffixes, EOF"
+    },
+    {
+      "path": "rust/crucible-server/src/response.rs",
+      "what": "268-303,639-662,875-936: family selection, decoder tail before XML finish and API boundaries"
+    }
+  ],
+  "invariants": [
+    "chunkInvariance",
+    "noTagLeakage",
+    "losslessPlainTextFlush",
+    "boundedHoldback",
+    "callMonotonicity",
+    "atemRejectsDuplicateParamAndAttr",
+    "atemPreservesLiteralCloseInJson",
+    "atemInterInvokeGarbageRejected",
+    "ignoreEosParity",
+    "segmentRouting",
+    "valueFraming",
+    "incompletePolicy",
+    "rejectMalformed",
+    "prefixDrained",
+    "finishIdempotence",
+    "finishDrainsAndSilences"
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "Hy4 can reject a padded name before the next tag arrives.",
+      "expect": {
+        "violates": "chunkInvariance"
+      }
+    },
+    {
+      "name": "at-sync-cut",
+      "why": "Hy4 changes the finish reason when the split suppresses partial arguments.",
+      "expect": {
+        "violates": "incompletePolicy"
+      }
+    },
+    {
+      "name": "at-sync-between",
+      "why": "Qwen4 and Hy4 rescan inter-call whitespace beyond a delimiter length.",
+      "expect": {
+        "violates": "boundedHoldback"
+      }
+    },
+    {
+      "name": "at-sync-prefix",
+      "why": "Qwen4 retains an incomplete opener on fallback.",
+      "expect": {
+        "violates": "prefixDrained"
+      }
+    },
+    {
+      "name": "at-sync-repeat",
+      "why": "A second finish repeats deferred XML arguments or a complete Hy4 call.",
+      "expect": {
+        "violates": "finishIdempotence"
+      }
+    },
+    {
+      "name": "at-sync-late",
+      "why": "The XML APIs accept more text, reasoning or argument bytes after finish.",
+      "expect": {
+        "violates": "finishDrainsAndSilences"
+      }
+    },
+    {
+      "name": "at-sync-rest",
+      "invariants": [
+        "noTagLeakage",
+        "losslessPlainTextFlush",
+        "callMonotonicity",
+        "atemRejectsDuplicateParamAndAttr",
+        "atemPreservesLiteralCloseInJson",
+        "atemInterInvokeGarbageRejected",
+        "ignoreEosParity",
+        "segmentRouting",
+        "valueFraming",
+        "rejectMalformed"
+      ],
+      "expect": "pass",
+      "why": "Check every unaffected property against the original parsers."
+    },
+    {
+      "name": "fixed",
+      "replace": [
+        {
+          "from": "pure val FIXED = false",
+          "to": "pure val FIXED = true"
+        }
+      ],
+      "why": "Advance past inter-call spaces, count only the Hy4 name, drain the fallback prefix and latch the first XML finish.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-drop-prefix",
+      "base": "fixed",
+      "mirrors": "tools/output.rs:707: drop the pending opening tag",
+      "replace": [
+        {
+          "from": "if (b.phase == \"padded\"",
+          "to": "if (p.f == \"Q\" and b.hold == [\"p\"]) { ...b, hold: [] } else if (b.phase == \"padded\""
+        }
+      ],
+      "expect": {
+        "violates": "chunkInvariance"
+      }
+    },
+    {
+      "name": "mutant-leak-open",
+      "base": "fixed",
+      "mirrors": "tools/output.rs:711: include the opening tag in text",
+      "replace": [
+        {
+          "from": "else if (x == \"op\") { ...a, phase:",
+          "to": "else if (x == \"op\") { ...a, text: if (p.f == \"Q\") a.text.append(x) else a.text, phase:"
+        }
+      ],
+      "expect": {
+        "violates": "noTagLeakage"
+      }
+    },
+    {
+      "name": "mutant-drop-tail",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:1273: omit the pending text at EOF",
+      "replace": [
+        {
+          "from": "else if (a.hold != []) emit(a, a.hold[0]) else a",
+          "to": "else if (p.f != \"G\" and a.hold != []) emit(a, a.hold[0]) else a"
+        }
+      ],
+      "expect": {
+        "violates": "losslessPlainTextFlush"
+      }
+    },
+    {
+      "name": "mutant-retain-prose",
+      "base": "fixed",
+      "mirrors": "tools/hy4.rs:230: retain a full plain chunk",
+      "replace": [
+        {
+          "from": "if (HEADS.contains(x))",
+          "to": "if (HEADS.contains(x) or (p.f == \"H\" and x == \"A\"))"
+        }
+      ],
+      "expect": {
+        "violates": "boundedHoldback"
+      }
+    },
+    {
+      "name": "mutant-wrong-index",
+      "base": "fixed",
+      "mirrors": "tools/hy4_stream.rs:126: start call indices at one",
+      "replace": [
+        {
+          "from": "a.indices.append(a.calls.length())",
+          "to": "a.indices.append(a.calls.length()+1)"
+        }
+      ],
+      "expect": {
+        "violates": "callMonotonicity"
+      }
+    },
+    {
+      "name": "mutant-one-call",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:1434: skip the second GLM call",
+      "replace": [
+        {
+          "from": "else publish(out, if (x == \"empty\")",
+          "to": "else if (out.calls != []) out else publish(out, if (x == \"empty\")"
+        }
+      ],
+      "expect": {
+        "violates": "callMonotonicity"
+      }
+    },
+    {
+      "name": "mutant-duplicate-key",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:431: overwrite a parameter",
+      "replace": [
+        {
+          "from": "if (b.arg != \"empty\")",
+          "to": "if (false)"
+        }
+      ],
+      "expect": {
+        "violates": "atemRejectsDuplicateParamAndAttr"
+      }
+    },
+    {
+      "name": "mutant-duplicate-name",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:349: accept a second name attribute",
+      "replace": [
+        {
+          "from": "else if (duplicateName) { ...b, err: \"attr\" }",
+          "to": "else if (duplicateName) { ...b, inside: true }"
+        }
+      ],
+      "expect": {
+        "violates": "atemRejectsDuplicateParamAndAttr"
+      }
+    },
+    {
+      "name": "mutant-first-close",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:392: end JSON at the first literal close",
+      "replace": [
+        {
+          "from": "val extend = not(spans)",
+          "to": "val extend = false"
+        }
+      ],
+      "expect": {
+        "violates": "atemPreservesLiteralCloseInJson"
+      }
+    },
+    {
+      "name": "mutant-merge-sibling",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:371: ignore a sibling parameter",
+      "replace": [
+        {
+          "from": "Set(\"sibling\", \"endI\", \"wrap\")",
+          "to": "Set(\"endI\", \"wrap\")"
+        }
+      ],
+      "expect": {
+        "violates": "atemPreservesLiteralCloseInJson"
+      }
+    },
+    {
+      "name": "mutant-merge-invoke",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:371: ignore the invoke boundary",
+      "replace": [
+        {
+          "from": "Set(\"sibling\", \"endI\", \"wrap\")",
+          "to": "Set(\"sibling\", \"wrap\")"
+        }
+      ],
+      "expect": {
+        "violates": "atemPreservesLiteralCloseInJson"
+      }
+    },
+    {
+      "name": "mutant-merge-wrapper",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:371: ignore the wrapper boundary",
+      "replace": [
+        {
+          "from": "Set(\"sibling\", \"endI\", \"wrap\")",
+          "to": "Set(\"sibling\", \"endI\")"
+        }
+      ],
+      "expect": {
+        "violates": "atemPreservesLiteralCloseInJson"
+      }
+    },
+    {
+      "name": "mutant-first-only",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:401: skip later boundaries in the candidate span",
+      "replace": [
+        {
+          "from": "i+1 < xs.length() and xs[i] == \"literal\"",
+          "to": "i+1 < xs.length() and xs[i] == \"literal\" and not(xs.indices().exists(j => j < i and xs[j] == \"literal\"))"
+        }
+      ],
+      "expect": {
+        "violates": "atemPreservesLiteralCloseInJson"
+      }
+    },
+    {
+      "name": "mutant-accept-gap",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:535: permit preamble after an invoke",
+      "replace": [
+        {
+          "from": "and b.calls == []) b",
+          "to": ") b"
+        }
+      ],
+      "expect": {
+        "violates": "atemInterInvokeGarbageRejected"
+      }
+    },
+    {
+      "name": "mutant-ban-preamble",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:535: reject the leading preamble",
+      "replace": [
+        {
+          "from": "x == \"junk\" and not(b.inside)",
+          "to": "false and not(b.inside)"
+        }
+      ],
+      "expect": {
+        "violates": "atemInterInvokeGarbageRejected"
+      }
+    },
+    {
+      "name": "mutant-stop-ignored",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:971: stop at ignored Muse markers",
+      "replace": [
+        {
+          "from": "if (p.ignore) {",
+          "to": "if (p.ignore and p.f != \"M\") {"
+        }
+      ],
+      "expect": {
+        "violates": "ignoreEosParity"
+      }
+    },
+    {
+      "name": "mutant-keep-id",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:1250: keep the decoded suffix of an ignored ID",
+      "replace": [
+        {
+          "from": "if (token) before",
+          "to": "if (token) (if (p.f == \"G\" and x == \"id\") emit(before, \"turn\") else before)"
+        }
+      ],
+      "expect": {
+        "violates": "ignoreEosParity"
+      }
+    },
+    {
+      "name": "mutant-no-inject",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:752: omit a missing stop marker",
+      "replace": [
+        {
+          "from": "if (p.ignore) {",
+          "to": "if (x == \"missing\" and p.f == \"M\") before else if (p.ignore) {"
+        }
+      ],
+      "expect": {
+        "violates": "ignoreEosParity"
+      }
+    },
+    {
+      "name": "mutant-stop-in-call",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:1392: ignore the setting inside a GLM call",
+      "replace": [
+        {
+          "from": "if (p.ignore) {",
+          "to": "if (p.ignore and a.phase != \"call\") {"
+        }
+      ],
+      "expect": {
+        "violates": "ignoreEosParity"
+      }
+    },
+    {
+      "name": "mutant-wrong-recipient",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:948: route self to visible text",
+      "replace": [
+        {
+          "from": "x == \"h2\" or x == \"self\" or x == \"think2\"",
+          "to": "x == \"think2\""
+        }
+      ],
+      "expect": {
+        "violates": "segmentRouting"
+      }
+    },
+    {
+      "name": "mutant-skip-thought",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:1364: stay in content at the thought marker",
+      "replace": [
+        {
+          "from": "or x == \"think2\") { ...a, phase: \"reason\" }",
+          "to": ") { ...a, phase: \"reason\" }"
+        }
+      ],
+      "expect": {
+        "violates": "segmentRouting"
+      }
+    },
+    {
+      "name": "mutant-lost-escape",
+      "base": "fixed",
+      "mirrors": "tools/frame.rs:166: misread the escaped quote in the JSON cursor",
+      "replace": [
+        {
+          "from": "{ ...a, phase: \"json\", value: \"object\" }",
+          "to": "{ ...a, phase: if (p.f == \"G\") \"json\" else \"deferred\", value: \"object\" }"
+        },
+        {
+          "from": "if (a.phase == \"malformed\") a\n",
+          "to": "if (a.phase == \"malformed\" or a.phase == \"deferred\") a\n"
+        },
+        {
+          "from": "if (b.stopped and b.value != \"\")",
+          "to": "if ((b.stopped or b.phase == \"deferred\") and b.value != \"\")"
+        }
+      ],
+      "expect": {
+        "violates": "valueFraming"
+      }
+    },
+    {
+      "name": "mutant-raw-json",
+      "base": "fixed",
+      "mirrors": "tools/hy4_frame.rs:19: take the first Hy4 value close inside JSON",
+      "replace": [
+        {
+          "from": "if (x == \"inner\" and a.phase == \"json\")",
+          "to": "if (x == \"inner\" and p.f == \"H\") { ...a, phase: \"malformed\", value: \"incomplete_call\", stopped: true } else if (x == \"inner\" and a.phase == \"json\")"
+        }
+      ],
+      "expect": {
+        "violates": "valueFraming"
+      }
+    },
+    {
+      "name": "mutant-run-truncated",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:798: execute a length-truncated ATEM segment",
+      "replace": [
+        {
+          "from": "if (truncated) reject(out, \"cut\")",
+          "to": "if (false) reject(out, \"cut\")"
+        }
+      ],
+      "expect": {
+        "violates": "valueFraming"
+      }
+    },
+    {
+      "name": "mutant-skip-eof",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:802: refuse valid ATEM at ordinary EOF",
+      "replace": [
+        {
+          "from": "closeBatch(a, truncated)",
+          "to": "closeBatch(a, true)"
+        }
+      ],
+      "expect": {
+        "violates": "valueFraming"
+      }
+    },
+    {
+      "name": "mutant-empty-open",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:1277: skip the empty open call diagnostic",
+      "replace": [
+        {
+          "from": "if (a.phase == \"call\") reject(a, \"cut\")",
+          "to": "if (a.phase == \"call\") a"
+        }
+      ],
+      "expect": {
+        "violates": "incompletePolicy"
+      }
+    },
+    {
+      "name": "mutant-cut-stop",
+      "base": "fixed",
+      "mirrors": "tools/output.rs:824: return stop after partial call deltas",
+      "replace": [
+        {
+          "from": "if (started) \"length\" else \"stop\"",
+          "to": "if (false) \"length\" else \"stop\""
+        }
+      ],
+      "expect": {
+        "violates": "incompletePolicy"
+      }
+    },
+    {
+      "name": "mutant-glm-repeat",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:977: allow repeated GLM keys",
+      "replace": [
+        {
+          "from": "if (a.value == \"duplicate\")",
+          "to": "if (false)"
+        }
+      ],
+      "expect": {
+        "violates": "rejectMalformed"
+      }
+    },
+    {
+      "name": "mutant-keep-pending",
+      "base": "fixed",
+      "mirrors": "tools/hy4.rs:258: copy instead of draining the prefix",
+      "replace": [
+        {
+          "from": "else emit({ ...a, hold: [] }, a.hold[0])",
+          "to": "else emit(a, a.hold[0])"
+        }
+      ],
+      "expect": {
+        "violates": "prefixDrained"
+      }
+    },
+    {
+      "name": "mutant-repeat-tail",
+      "base": "fixed",
+      "mirrors": "muse_glimmer.rs:780: repeat completed calls on a second finish",
+      "replace": [
+        {
+          "from": "val cached = FIXED or NATIVE.contains(s.p.f)",
+          "to": "val cached = s.p.f != \"M\""
+        }
+      ],
+      "expect": {
+        "violates": "finishIdempotence"
+      }
+    },
+    {
+      "name": "mutant-resume",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:1281: resume visible output after EOF",
+      "replace": [
+        {
+          "from": "{ ...b, phase: \"halt\", hold: [], why:",
+          "to": "{ ...b, phase: if (p.f == \"G\") \"text\" else \"halt\", hold: [], why:"
+        }
+      ],
+      "expect": {
+        "violates": "finishDrainsAndSilences"
+      }
+    },
+    {
+      "name": "mutant-drop-json",
+      "base": "fixed",
+      "mirrors": "glm5next.rs:1151: allow plain fallback before EOF while JSON remains open",
+      "replace": [
+        {
+          "from": "if (x == \"gRaw\") { ...a, phase: \"activeJson\" }",
+          "to": "if (x == \"gRaw\") publish({ ...a, phase: \"text\" }, \"left\")"
+        }
+      ],
+      "expect": {
+        "violates": "valueFraming"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 320,
+    "steps": 23,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessQMix",
+      "witnessHMix",
+      "witnessGMix",
+      "witnessMMix",
+      "witnessQChars",
+      "witnessHGap",
+      "witnessHGapCut",
+      "witnessHGapWhole",
+      "witnessQPrefix",
+      "witnessQPlain",
+      "witnessHPlain",
+      "witnessGPlain",
+      "witnessMPlain",
+      "witnessQJson",
+      "witnessHJson",
+      "witnessGJson",
+      "witnessQDuplicate",
+      "witnessHDuplicate",
+      "witnessGDuplicate",
+      "witnessMDuplicate",
+      "witnessQCut",
+      "witnessHCut",
+      "witnessGCut",
+      "witnessMCut",
+      "witnessMLiteral",
+      "witnessMSibling",
+      "witnessMCross",
+      "witnessMBuried",
+      "witnessMGarbage",
+      "witnessMAttr",
+      "witnessMParamAttr",
+      "witnessMPreamble",
+      "witnessMEof",
+      "witnessMLength",
+      "witnessGObservation",
+      "witnessMId",
+      "witnessMEos",
+      "witnessMEosIgnore",
+      "witnessMTurn",
+      "witnessGId",
+      "witnessGEos",
+      "witnessGEosIgnore",
+      "witnessGTurn",
+      "witnessMInline",
+      "witnessMInlineIgnore",
+      "witnessGInline",
+      "witnessGInlineIgnore",
+      "witnessQSpaces",
+      "witnessHSpaces",
+      "witnessMOuter",
+      "witnessLateThought",
+      "witnessLateArgument",
+      "witnessGReverse",
+      "witnessGDeferred",
+      "witnessQTail",
+      "witnessHTail"
+    ]
+  }
+}

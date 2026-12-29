@@ -1,7 +1,7 @@
 {
   "spec": "slotCheckpoints.qnt",
   "quint": "0.33.1",
-  "syncCommit": "2d568a3eb71d1692f39053f5de5547e0bacbe928",
+  "syncCommit": "239ae732ec2d8e71d10fd7687362badefe35b8b3",
   "invariants": [
     "heldPrefix",
     "noDuplicate",
