@@ -11,10 +11,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../../exl3/safetensors.h"
@@ -118,6 +120,11 @@ struct VisionW {
   Lin m1, m2;
   __half *bm1 = nullptr, *bm2 = nullptr;
   size_t bytes = 0;
+  std::vector<DeviceSpan> buffers;
+  VisionW() = default;
+  VisionW(const VisionW&) = delete;
+  VisionW& operator=(const VisionW&) = delete;
+  ~VisionW() { for (const auto& s : buffers) if (s.pointer) HIP_OK_CLEANUP(hipFree(const_cast<void*>(s.pointer))); }
 };
 
 struct Model {
@@ -147,29 +154,35 @@ class Arena {
  public:
   explicit Arena(size_t chunk = size_t(256) << 20, bool single = false)
       : chunk_(chunk), single_(single) {}
+  Arena(const Arena&) = delete;
+  Arena& operator=(const Arena&) = delete;
+  ~Arena() { for (const auto& s : buffers_) if (s.pointer) HIP_OK_CLEANUP(hipFree(const_cast<void*>(s.pointer))); }
+  std::vector<DeviceSpan> Release() noexcept { cur_ = nullptr; off_ = 0; return std::exchange(buffers_, {}); }
   uint8_t* Alloc(size_t n) {
     n = AlignWeightBytes(n);
-    if (single_ && (n > chunk_ || (cur_ && n > chunk_ - off_))) {
-      std::fprintf(stderr, "load error: static arena capacity exceeded\n");
-      std::exit(1);
-    }
+    if (single_ && (n > chunk_ || (cur_ && n > chunk_ - off_)))
+      crucible::LoadFatal("load error: static arena capacity exceeded");
     if (n > chunk_) {
-      uint8_t* p;
+      buffers_.reserve(buffers_.size() + 1);
+      uint8_t* p = nullptr;
       HIP_OK(hipMalloc(&p, n));
-      buffers_.push_back({p,n});
+      buffers_.push_back({p, n});
 #ifdef CRUCIBLE_QSA_TRACE
-      TraceBuffer(p,n);
+      TraceBuffer(p, n);
 #endif
       total_ += n;
       reserved_ += n;
       return p;
     }
     if (!cur_ || n > chunk_ - off_) {
-      HIP_OK(hipMalloc(&cur_, chunk_));
+      buffers_.reserve(buffers_.size() + 1);
+      uint8_t* next = nullptr;
+      HIP_OK(hipMalloc(&next, chunk_));
+      cur_ = next;
       reserved_ += chunk_;
-      buffers_.push_back({cur_,chunk_});
+      buffers_.push_back({cur_, chunk_});
 #ifdef CRUCIBLE_QSA_TRACE
-      TraceBuffer(cur_,chunk_);
+      TraceBuffer(cur_, chunk_);
 #endif
       off_ = 0;
     }
@@ -199,16 +212,26 @@ class Loader {
     }
     // A tuned MTP head changes only drafts; verification keeps the trunk exact.
     // What this engine runs with: the set switches and the sidecar by size and sha (never a path).
-    std::fprintf(stderr, "%s\n", ActiveConfig().c_str());
+    const char* side = crucible::SwitchText("CRUCIBLE_MTP_SIDECAR");
+    MtpSidecarFd side_fd;
+    std::string side_reason;
+    std::optional<uint64_t> hashed_bytes;
+    std::optional<std::string> side_id;
+    if (side && *side) {
+      side_fd = OpenMtpSidecar(side, &side_reason);
+      side_id = SidecarIdFd(side_fd.Get(), &hashed_bytes);
+    }
+    std::fprintf(stderr, "%s\n", ActiveConfig(side_id).c_str());
     // The start stops (exit 2) when the sidecar cannot be read or lacks a tensor of the head: exact verify hides a
     // broken drafter from every token gate, and only the speed shows it.
-    if (const char* side = crucible::SwitchText("CRUCIBLE_MTP_SIDECAR"); side && *side) {
-      if (const std::string unreadable = MtpSidecarUnreadable(side); !unreadable.empty()) {
-        crucible::SwitchFatal(unreadable);
-      }
+    if (side && *side) {
+      if (side_fd.Get() < 0) crucible::SwitchFatal(MtpSidecarUnreadableFromReason(side, side_reason));
       std::vector<std::string> names;
-      const size_t replaced = ck_.Override(side, "mtp.", /*allow_empty=*/true, &names);
-      const std::string label = MtpSidecarLabel(side);
+      size_t mapped_bytes = 0;
+      const size_t replaced = ck_.OverrideFd(side_fd.Get(), side, "mtp.", /*allow_empty=*/true, &names, &mapped_bytes);
+      if (hashed_bytes && mapped_bytes != *hashed_bytes)
+        crucible::SwitchFatal("mtp sidecar error: " + st::BaseName(side) + " changed while loading; start stopped");
+      const std::string label = MtpSidecarLabelFromBytes(side, uint64_t(mapped_bytes));
       const auto has = [&](const std::string& name) { return ck_.Has(name); };
       if (const std::string fault = MtpSidecarFault(names, has, label); !fault.empty()) crucible::SwitchFatal(fault);
       std::fprintf(stderr, "%s\n", MtpSidecarLine(replaced, label).c_str());
@@ -286,19 +309,23 @@ class Loader {
     }
   }
 
-  static void Upload(Moe& mo) {
-    if (mo.is_fp8) {
-      HIP_OK(hipMalloc(&mo.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts));
-      HIP_OK(hipMemcpy(mo.d_fp8_experts, mo.fp8_experts.data(), sizeof(qwen4::Fp8ExpertPtrs) * kExperts,
-                       hipMemcpyHostToDevice));
-      return;
-    }
-    HIP_OK(hipMalloc(&mo.d_experts, sizeof(ExpertPtrs) * kExperts));
+  template <class T>
+  static DeviceSpan UploadVec(const std::vector<T>& src, T*& dst, [[maybe_unused]] bool trace = false) {
+    const size_t bytes = sizeof(T) * kExperts;
+    HIP_OK(hipMalloc(&dst, bytes));
+    try {
 #ifdef CRUCIBLE_QSA_TRACE
-    TraceBuffer(mo.d_experts,sizeof(ExpertPtrs)*kExperts);
+      if (trace) TraceBuffer(dst, bytes);
 #endif
-    HIP_OK(hipMemcpy(mo.d_experts, mo.experts.data(), sizeof(ExpertPtrs) * kExperts,
-                     hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dst, src.data(), bytes, hipMemcpyHostToDevice));
+    } catch (...) {
+      HIP_OK_CLEANUP(hipFree(std::exchange(dst, nullptr)));
+      throw;
+    }
+    return {dst, bytes};
+  }
+  static DeviceSpan Upload(Moe& mo) {
+    return mo.is_fp8 ? UploadVec(mo.fp8_experts, mo.d_fp8_experts) : UploadVec(mo.experts, mo.d_experts, true);
   }
 
   // Separate arena, loaded only by `serve --vision 1`; text-only engines never map these tensors.
@@ -307,7 +334,7 @@ class Loader {
     if (!ck_.Has(P + "patch_embed.proj.weight")) Die("this checkpoint has no vision tower");
     ValidateVision(P);
     Arena arena(size_t(32) << 20);
-    active_ = &arena;
+    const ArenaScope scope(active_, &arena);
     v.patch_w = Concat16({P + "patch_embed.proj.weight"});
     v.patch_b = Concat16({P + "patch_embed.proj.bias"});
     v.pos = F32(P + "pos_embed.weight", 0.f);
@@ -331,8 +358,8 @@ class Loader {
     v.bm1 = bias(P + "merger.linear_fc1");
     v.bm2 = bias(P + "merger.linear_fc2");
     Run();
-    active_ = &arena_;
     v.bytes = arena.total();
+    v.buffers = arena.Release();
   }
 
   // Fixed-size vision kernels need this geometry and one EXL3 width for every tower linear
@@ -353,51 +380,50 @@ class Loader {
       m.embed = EmbedTrellisW(P + "embed_tokens");
     else
       m.embed = (uint16_t*)Raw(P + "embed_tokens.weight");
-    if (streaming) active_ = &static_arena;
-    for (int l = 0; l < kLayers; ++l) {
-      if (streaming && PleBefore(l)) PleW(P + kPleTensor, m.ple);
-      LayerW(P + "layers." + std::to_string(l) + ".", m.L[l], IsQsa(l));
+    {
+      const ArenaScope scope(active_, streaming ? &static_arena : active_);
+      for (int l = 0; l < kLayers; ++l) {
+        if (streaming && PleBefore(l)) PleW(P + kPleTensor, m.ple);
+        LayerW(P + "layers." + std::to_string(l) + ".", m.L[l], IsQsa(l));
+      }
+      if (streaming) {
+        LoadHc(P + "hyper_connection_mixer.", false, m.final_hc);
+        LoadLin("lm_head", m.head, FrontSplits({"lm_head"})[0]);
+      }
+      LoadLin("mtp.fc_embedding", m.mtp.fe, 0, mtp_native_fp8_bf16_);
+      LoadLin("mtp.fc_hidden", m.mtp.fh, 0, mtp_native_fp8_bf16_);
+      m.mtp.ne1 = F32("mtp.pre_fc_norm_embedding.weight", 1.f);
+      m.mtp.nh1 = F32("mtp.pre_fc_norm_hidden.weight", 1.f);
+      // CRUCIBLE_DRAFT_CHAIN hc8: int8 HC for the MTP layer and its mixer only (drafts only; the trunk keeps fp16).
+      hc8_site_ = hc8_ || mtp_hc8_;
+      LayerW("mtp.layers.0.", m.mtp.L, IsQsa(kMtpLayer), mtp_native_fp8_bf16_);
+      LoadHc("mtp.hyper_connection_mixer.", false, m.mtp.mixer, false);
+      hc8_site_ = hc8_;
+      if (!streaming) {
+        LoadHc(P + "hyper_connection_mixer.", false, m.final_hc);
+        LoadLin("lm_head", m.head, FrontSplits({"lm_head"})[0]);
+        PleW(P + kPleTensor, m.ple);
+      }
+      if (static_arena.total() != planned) Die("static weight layout does not match its planned size");
+      m.static_base = static_arena.base();
+      m.static_bytes = static_arena.total();
     }
-    if (streaming) {
-      LoadHc(P + "hyper_connection_mixer.", false, m.final_hc);
-      LoadLin("lm_head", m.head, FrontSplits({"lm_head"})[0]);
-    }
-    LoadLin("mtp.fc_embedding", m.mtp.fe, 0, mtp_native_fp8_bf16_);
-    LoadLin("mtp.fc_hidden", m.mtp.fh, 0, mtp_native_fp8_bf16_);
-    m.mtp.ne1 = F32("mtp.pre_fc_norm_embedding.weight", 1.f);
-    m.mtp.nh1 = F32("mtp.pre_fc_norm_hidden.weight", 1.f);
-    // CRUCIBLE_DRAFT_CHAIN hc8: int8 HC for the MTP layer and its mixer only (drafts only; the trunk keeps fp16).
-    hc8_site_ = hc8_ || mtp_hc8_;
-    LayerW("mtp.layers.0.", m.mtp.L, IsQsa(kMtpLayer), mtp_native_fp8_bf16_);
-    LoadHc("mtp.hyper_connection_mixer.", false, m.mtp.mixer, false);
-    hc8_site_ = hc8_;
-    if (!streaming) {
-      LoadHc(P + "hyper_connection_mixer.", false, m.final_hc);
-      LoadLin("lm_head", m.head, FrontSplits({"lm_head"})[0]);
-      PleW(P + kPleTensor, m.ple);
-    }
-    if (static_arena.total() != planned) Die("static weight layout does not match its planned size");
-    m.static_base = static_arena.base();
-    m.static_bytes = static_arena.total();
-    active_ = &arena_;
     Run();
     RunHuffJobs();
-    for (int l = 0; l < kLayers; ++l) Upload(m.L[l].moe);
-    Upload(m.mtp.L.moe);
+    struct UploadGuard {
+      std::vector<DeviceSpan> spans;
+      ~UploadGuard() { for (const auto& s : spans) if (s.pointer) HIP_OK_CLEANUP(hipFree(const_cast<void*>(s.pointer))); }
+    } uploaded;
+    uploaded.spans.reserve(size_t(kLayers) + 1);
+    for (int l = 0; l < kLayers; ++l) uploaded.spans.push_back(Upload(m.L[l].moe));
+    uploaded.spans.push_back(Upload(m.mtp.L.moe));
     m.bytes = arena_.total() + static_arena.total();
-    m.buffers = arena_.buffers();
-    const auto& static_buffers = static_arena.buffers();
-    m.buffers.insert(m.buffers.end(), static_buffers.begin(), static_buffers.end());
-    for (int l = 0; l < kLayers; ++l) {
-      if (m.L[l].moe.is_fp8)
-        m.buffers.push_back({m.L[l].moe.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts});
-      else
-        m.buffers.push_back({m.L[l].moe.d_experts, sizeof(ExpertPtrs) * kExperts});
-    }
-    if (m.mtp.L.moe.is_fp8)
-      m.buffers.push_back({m.mtp.L.moe.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts});
-    else
-      m.buffers.push_back({m.mtp.L.moe.d_experts, sizeof(ExpertPtrs) * kExperts});
+    m.buffers.clear();
+    m.buffers.reserve(arena_.buffers().size() + static_arena.buffers().size() + uploaded.spans.size());
+    auto take = [&](std::vector<DeviceSpan> src) { m.buffers.insert(m.buffers.end(), src.begin(), src.end()); };
+    take(arena_.Release());
+    take(static_arena.Release());
+    take(std::exchange(uploaded.spans, {}));
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "loaded %.2f GB in %.1f s (%zu tasks)\n", m.bytes / 1e9, s, ndone_.load());
     std::fprintf(stderr, "weight payload %zu bytes, arena reserved %zu bytes, staging peak %zu bytes\n",
@@ -810,35 +836,28 @@ class Loader {
   }
 
   void Fp8ExpertW(const std::string& p, qwen4::Fp8ExpertPtrs& e) {
-    Arena* previous = active_;
-    active_ = &arena_;
+    const ArenaScope scope(active_, &arena_);
     const char* projs[3] = {"gate_proj", "up_proj", "down_proj"};
     for (int i = 0; i < 3; ++i) {
       const std::string base = p + projs[i];
       e.w[i] = Raw(base + ".weight");
       e.scale[i] = F32(base + ".weight_scale_inv", 0.f);
     }
-    active_ = previous;
   }
 
   void ExpertW(const std::string& p, ExpertPtrs& e) {
-    Arena* previous = active_;
-    active_ = &arena_;
+    const ArenaScope scope(active_, &arena_);
     Lin g, u, d;
     LinGroup({p + "gate_proj", p + "up_proj", p + "down_proj"}, {&g, &u, &d});
     const Lin* ls[3] = {&g, &u, &d};
     for (int i = 0; i < 3; ++i) {
       // ExpertPtrs has no front split, and every expert reader assumes engine order.
-      if (ls[i]->front_s) {
-        std::fprintf(stderr, "%s: expert weights must be in engine order\n", p.c_str());
-        std::exit(2);
-      }
+      if (ls[i]->front_s) crucible::LoadFatal(p + ": expert weights must be in engine order", 2);
       e.tiles[i] = ls[i]->tiles;
       e.suh[i] = ls[i]->suh;
       e.svh[i] = ls[i]->svh;
       e.K[i] = ls[i]->K;
     }
-    active_ = previous;
   }
 
   Hc HcW(const std::string& p, bool inject) {
@@ -1167,77 +1186,122 @@ class Loader {
                  e.host->Segments(), file_idx.size());
   }
 
+  struct ArenaScope {
+    Arena*& slot;
+    Arena* prev;
+    ArenaScope(Arena*& s, Arena* next) noexcept : slot(s), prev(s) { slot = next; }
+    ~ArenaScope() { slot = prev; }
+    ArenaScope(const ArenaScope&) = delete;
+    ArenaScope& operator=(const ArenaScope&) = delete;
+  };
+  struct WorkerResources {
+    Loader* self;
+    uint8_t* stage = nullptr;
+    size_t capacity = 0;
+    hipStream_t st = nullptr;
+    void Init(size_t bytes) {
+      uint8_t* p = nullptr;
+      HIP_OK(hipHostMalloc(&p, bytes));
+      stage = p;
+      capacity = bytes;
+      self->StageAdded(bytes);
+      hipStream_t created = nullptr;
+      HIP_OK(hipStreamCreateWithFlags(&created, hipStreamNonBlocking));
+      st = created;
+    }
+    void EnsureStage(size_t bytes) {
+      if (bytes <= capacity) return;
+      const size_t old_cap = std::exchange(capacity, 0);
+      if (uint8_t* old = std::exchange(stage, nullptr)) {
+        self->stage_live_.fetch_sub(old_cap);
+        HIP_OK(hipHostFree(old));
+      }
+      uint8_t* p = nullptr;
+      HIP_OK(hipHostMalloc(&p, bytes));
+      stage = p;
+      capacity = bytes;
+      self->StageAdded(bytes);
+    }
+    ~WorkerResources() {
+      if (st) HIP_OK_CLEANUP(hipStreamDestroy(std::exchange(st, nullptr)));
+      if (stage) {
+        self->stage_live_.fetch_sub(std::exchange(capacity, 0));
+        HIP_OK_CLEANUP(hipHostFree(std::exchange(stage, nullptr)));
+      }
+    }
+  };
+  struct JoinGuard {
+    std::vector<std::thread>& threads;
+    std::atomic<size_t>& next;
+    size_t stop_at;
+    bool spawned = false;
+    ~JoinGuard() {
+      if (!spawned) next.store(stop_at);
+      for (auto& th : threads) if (th.joinable()) th.join();
+    }
+  };
+
   void Run() {
+    if (tasks_.empty()) return;
     constexpr int kWorkers = 12;
     constexpr size_t kStage = size_t(64) << 20;
     // Pieces of a large direct copy go to all workers (a multiple of the stage size).
     constexpr size_t kDirectPiece = 4 * kStage;
-    tasks_ = SplitDirectTasks(std::move(tasks_), kDirectPiece);
+    std::vector<Task> tasks = SplitDirectTasks(std::exchange(tasks_, {}), kDirectPiece);
     std::atomic<size_t> next{0};
     auto work = [&]() {
-      uint8_t* stage = nullptr;
-      size_t capacity = kStage;
-      HIP_OK(hipHostMalloc(&stage, capacity));
-      StageAdded(capacity);
-      hipStream_t st;
-      HIP_OK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
-      for (size_t i; (i = next++) < tasks_.size();) {
-        Task& t = tasks_[i];
+      WorkerResources res{this};
+      res.Init(kStage);
+      for (size_t i; (i = next++) < tasks.size();) {
+        Task& t = tasks[i];
         if (t.direct) {
           // Chunked through pinned staging: pageable mmap copies are slow.
           const uint8_t* s = static_cast<const uint8_t*>(t.direct);
           for (size_t o = 0; o < t.bytes; o += kStage) {
             const size_t n = std::min(kStage, t.bytes - o);
-            std::memcpy(stage, s + o, n);
-            HIP_OK(hipMemcpyAsync(t.dst + o, stage, n, hipMemcpyHostToDevice, st));
-            HIP_OK(hipStreamSynchronize(st));
+            std::memcpy(res.stage, s + o, n);
+            HIP_OK(hipMemcpyAsync(t.dst + o, res.stage, n, hipMemcpyHostToDevice, res.st));
+            HIP_OK(hipStreamSynchronize(res.st));
           }
         } else {
-          if (t.bytes > capacity) {
-            HIP_OK(hipHostFree(stage));
-            stage_live_.fetch_sub(capacity);
-            capacity = t.bytes;
-            HIP_OK(hipHostMalloc(&stage, capacity));
-            StageAdded(capacity);
-          }
-          t.fill(stage);
-          HIP_OK(hipMemcpyAsync(t.dst, stage, t.bytes, hipMemcpyHostToDevice, st));
-          HIP_OK(hipStreamSynchronize(st));
+          res.EnsureStage(t.bytes);
+          t.fill(res.stage);
+          HIP_OK(hipMemcpyAsync(t.dst, res.stage, t.bytes, hipMemcpyHostToDevice, res.st));
+          HIP_OK(hipStreamSynchronize(res.st));
         }
         ++ndone_;
       }
-      HIP_OK(hipStreamDestroy(st));
-      HIP_OK(hipHostFree(stage));
-      stage_live_.fetch_sub(capacity);
     };
-    // A C ABI load (FatalMode::kThrow): the workers throw a fatal error too, and the first one is thrown here after
-    // the joins. The CLI (kExit) runs the workers as before.
+    // Catch worker exceptions in both kThrow and kExit modes so no worker calls std::terminate.
     const crucible::FatalMode mode = crucible::CurrentFatalMode();
     std::exception_ptr failure;
     std::mutex failure_mutex;
     auto guarded = [&]() {
-      if (mode == crucible::FatalMode::kExit) return work();
       const crucible::FatalScope scope(mode);
       try {
         work();
       } catch (...) {
-        next = tasks_.size();  // the other workers stop at their next task
+        next = tasks.size();  // the other workers stop at their next task
         const std::lock_guard<std::mutex> lock(failure_mutex);
         if (!failure) failure = std::current_exception();
       }
     };
-    std::vector<std::thread> ts;
-    for (int i = 0; i < kWorkers; ++i) ts.emplace_back(guarded);
-    for (auto& t : ts) t.join();
+    {
+      std::vector<std::thread> ts;
+      ts.reserve(kWorkers);
+      JoinGuard join_guard{ts, next, tasks.size()};
+      for (int i = 0; i < kWorkers; ++i) ts.emplace_back(guarded);
+      join_guard.spawned = true;
+    }
     if (failure) std::rethrow_exception(failure);
-    tasks_.clear();
   }
 
   void RunHuffJobs() {
     if (huff_jobs_.empty()) return;
+    std::vector<HuffJob> huff_jobs = std::exchange(huff_jobs_, {});
     // LPT order: start largest matrices (e.g. lm_head) first across the 12-worker pool, with deterministic tie-break.
-    for (size_t idx = 0; idx < huff_jobs_.size(); ++idx) huff_jobs_[idx].order = idx;
-    std::sort(huff_jobs_.begin(), huff_jobs_.end(), [](const HuffJob& a, const HuffJob& b) {
+    for (size_t idx = 0; idx < huff_jobs.size(); ++idx) huff_jobs[idx].order = idx;
+    std::sort(huff_jobs.begin(), huff_jobs.end(), [](const HuffJob& a, const HuffJob& b) {
       const size_t sa = static_cast<size_t>(a.M) * static_cast<size_t>(a.K);
       const size_t sb = static_cast<size_t>(b.M) * static_cast<size_t>(b.K);
       return (sa != sb) ? (sa > sb) : (a.order < b.order);
@@ -1245,7 +1309,7 @@ class Loader {
 
     constexpr int kWorkers = 12;
     constexpr size_t kStage = size_t(64) << 20;
-    const int n_workers = std::min<int>(kWorkers, static_cast<int>(huff_jobs_.size()));
+    const int n_workers = std::min<int>(kWorkers, static_cast<int>(huff_jobs.size()));
     std::atomic<size_t> next{0};
     std::mutex arena_mu;
 
@@ -1277,24 +1341,10 @@ class Loader {
     };
 
     auto work = [&]() {
-      struct WorkerResources {
-        Loader* self = nullptr;
-        uint8_t* stage = nullptr;
-        hipStream_t st = nullptr;
-        ~WorkerResources() {
-          if (st) (void)hipStreamDestroy(st);
-          if (stage) {
-            (void)hipHostFree(stage);
-            self->stage_live_.fetch_sub(kStage);
-          }
-        }
-      } res{this, nullptr, nullptr};
-      HIP_OK(hipHostMalloc(&res.stage, kStage));
-      StageAdded(kStage);
-      HIP_OK(hipStreamCreateWithFlags(&res.st, hipStreamNonBlocking));
-
-      for (size_t i; (i = next++) < huff_jobs_.size();) {
-        const HuffJob& job = huff_jobs_[i];
+      WorkerResources res{this};
+      res.Init(kStage);
+      for (size_t i; (i = next++) < huff_jobs.size();) {
+        const HuffJob& job = huff_jobs[i];
         if (job.is_hc_pair) {
           // Evaluate fn FIRST; allocate zero GPU VRAM unless both fn and up pass 0-ULP admission.
           std::vector<uint16_t> fn_f16, fn_bf16;
@@ -1380,30 +1430,23 @@ class Loader {
     std::exception_ptr failure;
     std::mutex failure_mutex;
     auto guarded = [&]() {
-      if (mode == crucible::FatalMode::kExit) return work();
       const crucible::FatalScope scope(mode);
       try {
         work();
       } catch (...) {
-        next = huff_jobs_.size();
+        next = huff_jobs.size();
         const std::lock_guard<std::mutex> lock(failure_mutex);
         if (!failure) failure = std::current_exception();
       }
     };
-    std::vector<std::thread> ts;
-    ts.reserve(static_cast<size_t>(n_workers));
-    struct JoinGuard {
-      std::vector<std::thread>& threads;
-      ~JoinGuard() {
-        for (auto& th : threads) {
-          if (th.joinable()) th.join();
-        }
-      }
-    } join_guard{ts};
-    for (int i = 0; i < n_workers; ++i) ts.emplace_back(guarded);
-    for (auto& t : ts) t.join();
+    {
+      std::vector<std::thread> ts;
+      ts.reserve(static_cast<size_t>(n_workers));
+      JoinGuard join_guard{ts, next, huff_jobs.size()};
+      for (int i = 0; i < n_workers; ++i) ts.emplace_back(guarded);
+      join_guard.spawned = true;
+    }
     if (failure) std::rethrow_exception(failure);
-    huff_jobs_.clear();
   }
 
   struct HuffJob {

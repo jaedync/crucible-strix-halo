@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -237,16 +238,24 @@ class PleHostTable {
     files_.reserve(files.size());
     for (const PleOwnedFd& file : files) {
       const std::string& path = file.Path();
+      const std::string name = BaseName(path);
       struct stat sb{};
       if (fstat(file.Get(), &sb) != 0 || !S_ISREG(sb.st_mode))
-        throw std::runtime_error("PLE table is not a regular file: " + path);
+        throw std::runtime_error("PLE table is not a regular file: " + name);
+      if (sb.st_size <= 0)
+        throw std::runtime_error("PLE table is empty: " + name);
+      if (uint64_t(sb.st_size) > std::numeric_limits<size_t>::max())
+        throw std::runtime_error("PLE table exceeds host address space: " + name);
       const size_t fsize = size_t(sb.st_size);
       const size_t pages = fsize / kPage + (fsize % kPage != 0);
       if (pages > std::numeric_limits<size_t>::max() - 63 - total_pages)
         throw std::invalid_argument("PLE host table has too many pages");
       // Read-only private pages are the page-cache pages; nothing is copied.
       void* p = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, file.Get(), 0);
-      if (p == MAP_FAILED) throw std::runtime_error("cannot map PLE table " + path + ": " + std::strerror(errno));
+      if (p == MAP_FAILED) {
+        const int err = errno;
+        throw std::runtime_error("cannot map PLE table " + name + ": " + std::strerror(err));
+      }
       files_.emplace_back(path, static_cast<const uint8_t*>(p), fsize, total_pages);
       // Fault readahead (read_ahead_kb is 4096 on the test host) would read megabytes per row.
       madvise(p, fsize, MADV_RANDOM);
@@ -259,7 +268,7 @@ class PleHostTable {
       // rows_ is the sum of the segments so far: each one starts at the row after the last.
       if (s.first_row != rows_ || s.rows <= 0 || s.file_offset > f.size ||
           uint64_t(s.rows) > (f.size - s.file_offset) / row_)
-        throw std::invalid_argument("PLE host table segment lies outside " + f.path);
+        throw std::invalid_argument("PLE host table segment lies outside " + BaseName(f.path));
       if (s.rows > std::numeric_limits<int64_t>::max() - rows_)
         throw std::invalid_argument("PLE host table has too many rows");
       rows_ += s.rows;
@@ -298,7 +307,7 @@ class PleHostTable {
   // are the rows that it sent, and hint_waits counts its pauses for a gather.
   struct Stats {
     std::atomic<uint64_t> hint_ns{0}, copy_ns{0}, fresh_pages{0}, major_faults{0}, max_ahead_rows{0};
-    std::atomic<uint64_t> gather_peak{0}, hint_peak{0}, hint_rows{0}, hint_waits{0};
+    std::atomic<uint64_t> gather_peak{0}, hint_peak{0}, hint_rows{0}, hint_waits{0}, hint_oom{0};
   };
   Stats& stats() { return stats_; }
 
@@ -377,6 +386,7 @@ class PleHostTable {
     }
     hints_ = std::move(rows);
     hint_pos_ = 0;
+    ++hint_gen_;
     hint_wake_.notify_all();
   }
 
@@ -420,14 +430,22 @@ class PleHostTable {
   }
 
  private:
+  static std::string BaseName(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+  }
+
   // The open of a FIFO must not wait for a writer, so the constructor above gets it and refuses it.
   static std::vector<PleOwnedFd> OpenAll(const std::vector<std::string>& paths) {
     std::vector<PleOwnedFd> files;
     files.reserve(paths.size());
     for (const std::string& path : paths) {
-      files.emplace_back(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK), path);
-      if (files.back().Get() < 0)
-        throw std::runtime_error("cannot open PLE table " + path + ": " + std::strerror(errno));
+      const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+      if (fd < 0) {
+        const int err = errno;
+        throw std::runtime_error("cannot open PLE table " + BaseName(path) + ": " + std::strerror(err));
+      }
+      files.emplace_back(fd, path);
     }
     return files;
   }
@@ -454,18 +472,19 @@ class PleHostTable {
     const size_t limit = size_t(fetch.inflight);
     // One read at a time needs one part.
     const bool split = limit != 1 && (n >= kPoolRows || (fetch.mode >= 2 && n >= kFetchParMin));
-    gather_ahead_ = 0;
+    std::atomic<uint64_t> gather_ahead{0};
     if (!split) {
-      FetchPart(rows, 0, n, out, limit);
+      FetchPart(rows, 0, n, out, limit, &gather_ahead);
     } else {
       GatherPool& pool = EnsurePool();
       // A limit below the part count uses fewer parts, so each has at least one read.
       const int parts = limit ? int(std::min(size_t(pool.Parts()), limit)) : pool.Parts();
       pool.Run([&](int k) {
-        if (k < parts) FetchPart(rows, PartBegin(n, k, parts), PartBegin(n, k + 1, parts), out, limit / parts);
+        if (k < parts)
+          FetchPart(rows, PartBegin(n, k, parts), PartBegin(n, k + 1, parts), out, limit / parts, &gather_ahead);
       });
     }
-    RaiseTo(stats_.gather_peak, gather_ahead_);
+    RaiseTo(stats_.gather_peak, gather_ahead.load(std::memory_order_relaxed));
   }
 
   void HintRow(int64_t r) const {
@@ -479,7 +498,8 @@ class PleHostTable {
   // resident, or already queued, costs one cheap call; a page that was evicted is read again, in flight with the
   // others, so the copy takes minor faults on pages whose read is queued. Without out, only the hints are sent.
   // limit: the most rows that this part hints and has not yet copied (0: the kFetchAhead blocks).
-  void FetchPart(const int64_t* rows, size_t b, size_t e, uint8_t* out, size_t limit = 0) {
+  void FetchPart(const int64_t* rows, size_t b, size_t e, uint8_t* out, size_t limit = 0,
+                 std::atomic<uint64_t>* gather_ahead = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     const long major0 = out ? MajorFaults() : 0;
     std::chrono::steady_clock::duration hint_time{};
@@ -513,7 +533,7 @@ class PleHostTable {
     stats_.copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0 - hint_time).count();
     stats_.fresh_pages += e - b;
     RaiseTo(stats_.max_ahead_rows, max_ahead);
-    gather_ahead_ += max_ahead;
+    if (gather_ahead) gather_ahead->fetch_add(max_ahead, std::memory_order_relaxed);
   }
   static void RaiseTo(std::atomic<uint64_t>& peak, uint64_t value) {
     uint64_t seen = peak.load(std::memory_order_relaxed);
@@ -622,29 +642,50 @@ class PleHostTable {
 
   void HintLoop() {
     setpriority(PRIO_PROCESS, 0, 19);  // this thread only (Linux thread id 0 = caller)
-    std::deque<int64_t> sent;  // HintLimited
-    for (;;) {
-      std::vector<int64_t> piece;
-      PleFetchConfig fetch;
-      size_t limit = 0;
+    std::deque<int64_t> sent;          // HintLimited
+    std::vector<int64_t> piece;
+    auto drop_hints = [&](uint64_t gen, const char* msg) {
+      sent.clear();
+      std::vector<int64_t>().swap(piece);
       {
-        std::unique_lock<std::mutex> lock(hint_mu_);
-        if (hint_pos_ >= hints_.size()) sent.clear();  // the next hints can come much later, with these pages evicted
-        hint_wake_.wait(lock, [&] { return hint_stop_ || hint_pos_ < hints_.size(); });
-        if (hint_stop_) return;
-        fetch = fetch_.load(std::memory_order_relaxed);
-        limit = size_t(fetch.inflight);
-        if (!limit) sent.clear();
-        // Small pieces let a newer Hint replace the rest soon.
-        const size_t n = std::min(limit ? std::min(limit, kHintPiece) : kHintPiece, hints_.size() - hint_pos_);
-        piece.assign(hints_.begin() + hint_pos_, hints_.begin() + hint_pos_ + n);
-        hint_pos_ += n;
+        std::lock_guard<std::mutex> lock(hint_mu_);
+        if (hint_gen_ == gen) {
+          hints_.clear();
+          hint_pos_ = 0;
+        }
       }
-      piece.erase(std::remove_if(piece.begin(), piece.end(), [&](int64_t r) { return r < 0 || r >= rows_; }),
-                  piece.end());
-      if (limit) HintLimited(piece, limit, sent);
-      else if (fetch.mode > 0) FetchPart(piece.data(), 0, piece.size(), nullptr);
-      else Part(piece.data(), 0, piece.size(), nullptr);
+      ++stats_.hint_oom;
+      std::fprintf(stderr, "%s\n", msg);
+    };
+    for (;;) {
+      uint64_t gen = 0;
+      try {
+        PleFetchConfig fetch;
+        size_t limit = 0;
+        {
+          std::unique_lock<std::mutex> lock(hint_mu_);
+          if (hint_pos_ >= hints_.size()) sent.clear();  // the next hints can come much later, with these pages evicted
+          hint_wake_.wait(lock, [&] { return hint_stop_ || hint_pos_ < hints_.size(); });
+          if (hint_stop_) return;
+          gen = hint_gen_;
+          fetch = fetch_.load(std::memory_order_relaxed);
+          limit = size_t(fetch.inflight);
+          if (!limit) sent.clear();
+          // Small pieces let a newer Hint replace the rest soon.
+          const size_t n = std::min(limit ? std::min(limit, kHintPiece) : kHintPiece, hints_.size() - hint_pos_);
+          piece.assign(hints_.begin() + hint_pos_, hints_.begin() + hint_pos_ + n);
+          hint_pos_ += n;
+        }
+        piece.erase(std::remove_if(piece.begin(), piece.end(), [&](int64_t r) { return r < 0 || r >= rows_; }),
+                    piece.end());
+        if (limit) HintLimited(piece, limit, sent);
+        else if (fetch.mode > 0) FetchPart(piece.data(), 0, piece.size(), nullptr);
+        else Part(piece.data(), 0, piece.size(), nullptr);
+      } catch (const std::bad_alloc&) {
+        drop_hints(gen, "PLE hint dropped on out-of-memory");
+      } catch (const std::exception& e) {
+        drop_hints(gen, e.what());
+      }
     }
   }
 
@@ -674,7 +715,6 @@ class PleHostTable {
   std::vector<MappedFile> files_;
   std::atomic<PleFetchConfig> fetch_{PleFetchConfig{}};
   std::atomic<int> gathers_{0};  // HintPause objects alive
-  std::atomic<uint64_t> gather_ahead_{0};  // the sum of the part peaks of the running fetch gather
   int64_t rows_ = 0;
   std::vector<PleSegment> segs_;
   std::unique_ptr<std::atomic<uint64_t>[]> seen_;
@@ -690,6 +730,7 @@ class PleHostTable {
   std::condition_variable hint_wake_;
   std::vector<int64_t> hints_;
   size_t hint_pos_ = 0;
+  uint64_t hint_gen_ = 0;
   std::atomic<bool> hint_stop_{false};  // set under hint_mu_; HintLimited reads it without the lock
   std::exception_ptr front_error_;
   bool front_job_ = false, front_done_ = false, front_running_ = false, front_stop_ = false;

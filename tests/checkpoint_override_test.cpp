@@ -2,8 +2,11 @@
 // prefix, with the same dtype and shape, and stops on anything else. Also the scope of the extra files (AddFile,
 // ReplacePrefixWithFile), the limits of the index and of a shard header, and the state after a refused file.
 #include "../engine/exl3/safetensors.h"
+#include "../engine/model/flashnext/active_config.h"
+#include "../engine/model/flashnext/mtp_sidecar.h"
 #include <cassert>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
 #include <fstream>
 #include <sys/stat.h>
@@ -280,6 +283,77 @@ static void SkippedStringsAreChecked() {
   try { over.Str(2); assert(false); } catch (const std::runtime_error& error) { assert(Holds(error.what(), "exceeds 2 bytes")); }
 }
 
+// Hostile weight_map index with more than st::kMaxShardTensors entries must fail closed.
+static void IndexWeightMapEnforcesMaxShardTensors() {
+  const Pack pack;
+  {
+    std::ofstream out(pack.At("model.safetensors.index.json"), std::ios::binary | std::ios::trunc);
+    out << "{\"weight_map\":{";
+    for (size_t i = 0; i <= st::kMaxShardTensors; ++i) {
+      if (i) out << ',';
+      out << '"' << i << "\":\"s\"";
+    }
+    out << "}}";
+    out.close();
+    assert(out);
+  }
+  const std::string err = Fault([&] { st::Checkpoint ck(pack.root.string()); });
+  assert(Holds(err, "index holds more than " + std::to_string(st::kMaxShardTensors) + " tensors"));
+}
+
+// OverrideFd binds to the single open descriptor across an atomic path swap (zero TOCTOU).
+static void OverrideFdBindsSingleOpenAcrossPathSwap() {
+  auto open_fds = [] {
+    int count = 0;
+    DIR* dir = opendir("/proc/self/fd");
+    assert(dir);
+    while (readdir(dir)) ++count;
+    closedir(dir);
+    return count;
+  };
+  const int before_fds = open_fds();
+  {
+    const Pack pack;
+    const std::string side_a = pack.At("side_a.safetensors");
+    const std::string side_b = pack.At("side_b.safetensors");
+    const std::string side_live = pack.At("side_live.safetensors");
+    Write(side_a, {{"mtp.a", "F16", {4}, 9}});
+    Write(side_b, {{"mtp.a", "F16", {4}, 42}, {"mtp.b", "BF16", {2, 2}, 43}});
+    fs::rename(side_a, side_live);
+    const uint64_t expected_bytes = fs::file_size(side_live);
+
+    std::string reason;
+    const crucible::MtpSidecarFd fd = crucible::OpenMtpSidecar(side_live, &reason);
+    assert(fd.Get() >= 0 && fd.Bytes() == expected_bytes);
+    std::optional<uint64_t> hashed_bytes;
+    const std::string id_a = crucible::SidecarIdFd(fd.Get(), &hashed_bytes);
+    assert(hashed_bytes && *hashed_bytes == expected_bytes && id_a != "unreadable");
+
+    // Atomically replace side_live with side_b before OverrideFd maps the pinned descriptor.
+    fs::rename(side_b, side_live);
+
+    st::Checkpoint ck(pack.root.string());
+    std::vector<std::string> names;
+    size_t mapped_bytes = 0;
+    assert(ck.OverrideFd(fd.Get(), side_live, "mtp.", /*allow_empty=*/true, &names, &mapped_bytes) == 1);
+    assert(mapped_bytes == expected_bytes);
+    assert(names == std::vector<std::string>{"mtp.a"});
+    assert(ck.Data("mtp.a")[0] == 9 && First(ck, "mtp.b") == 2);
+
+    // Invalid, directory, and short (< 8 byte) FDs fail closed.
+    assert(Holds(Fault([&] { ck.OverrideFd(-1, pack.At("bad_fd"), "mtp."); }), "invalid descriptor"));
+    const st::FdGuard dir_fd(open(pack.root.c_str(), O_RDONLY | O_CLOEXEC));
+    assert(dir_fd.Get() >= 0);
+    assert(Holds(Fault([&] { ck.OverrideFd(dir_fd.Get(), pack.At("dir_fd"), "mtp."); }), "not a regular file"));
+    const std::string short_path = pack.At("short.safetensors");
+    std::ofstream(short_path, std::ios::binary) << "1234";
+    const st::FdGuard short_fd(open(short_path.c_str(), O_RDONLY | O_CLOEXEC));
+    assert(short_fd.Get() >= 0);
+    assert(Holds(Fault([&] { ck.OverrideFd(short_fd.Get(), short_path, "mtp."); }), "shorter than 8 bytes"));
+  }
+  assert(open_fds() == before_fds);
+}
+
 int main() {
   OverrideFollowsNoLink();
   ReplacedNamesDropHeldValues();
@@ -289,6 +363,8 @@ int main() {
   RefusedShardLeavesNoState();
   ReleasedShardsNameTheTensor();
   IndexIsABoundedRegularFile();
+  IndexWeightMapEnforcesMaxShardTensors();
+  OverrideFdBindsSingleOpenAcrossPathSwap();
   HeaderLimits();
   SkippedStringsAreChecked();
   char dir[] = "/tmp/crucible-override-XXXXXX";

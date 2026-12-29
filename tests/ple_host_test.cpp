@@ -1,14 +1,17 @@
 #include "../engine/model/flashnext/ple_host.h"
 #include <dirent.h>
 #include <dlfcn.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -17,6 +20,25 @@
 
 // The number of threads that may still start; below 0 there is no limit. The pool test makes a later worker fail.
 static std::atomic<int> thread_budget{-1};
+// Allocation budget for the background "ple-hint" thread; below 0 there is no limit.
+static std::atomic<int> hint_alloc_budget{-1};
+
+static bool IsHintThread() noexcept {
+  char name[16] = {};
+  return prctl(PR_GET_NAME, name, 0, 0, 0) == 0 && std::strcmp(name, "ple-hint") == 0;
+}
+
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (hint_alloc_budget.load(std::memory_order_relaxed) >= 0 && IsHintThread()) {
+    int cur = hint_alloc_budget.load(std::memory_order_relaxed);
+    while (cur > 0 && !hint_alloc_budget.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {}
+    if (cur == 0) throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
 extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) noexcept {
   using Create = int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
   static const Create next = reinterpret_cast<Create>(dlsym(RTLD_NEXT, "pthread_create"));
@@ -195,6 +217,122 @@ void FifoDoesNotBlockTheOpen() {
   unlink(fifo.c_str());
   CHECK(ends);
 }
+
+void HintLoopSurvivesOomInPieceAssignAndSentPushBack(const std::string& path, size_t row, uint64_t header,
+                                                     int64_t rows, const std::vector<uint8_t>& file) {
+  const bool ends = Ends([&] {
+    crucible::PleHostTable t(path, row, {{0, rows, header}});
+    t.SetFetch(1, 128);
+    hint_alloc_budget.store(-1, std::memory_order_relaxed);
+    t.Hint({0});
+    while (t.stats().hint_rows.load(std::memory_order_relaxed) < 1) std::this_thread::yield();
+
+    // Fail piece.assign with budget 0.
+    hint_alloc_budget.store(0, std::memory_order_relaxed);
+    t.Hint({1, 2, 3, 4});
+    while (t.stats().hint_oom.load(std::memory_order_relaxed) < 1) std::this_thread::yield();
+
+    // Trigger a second batch of 128 rows with budget 1 so piece.assign succeeds and sent.push_back throws.
+    hint_alloc_budget.store(1, std::memory_order_relaxed);
+    std::vector<int64_t> batch(128);
+    for (size_t i = 0; i < batch.size(); ++i) batch[i] = int64_t(i + 5);
+    t.Hint(std::move(batch));
+    while (t.stats().hint_oom.load(std::memory_order_relaxed) < 2) std::this_thread::yield();
+
+    // Restore allocations and verify the hint thread still serves follow-up hints and gathers stay exact.
+    hint_alloc_budget.store(-1, std::memory_order_relaxed);
+    const uint64_t before = t.stats().hint_rows.load(std::memory_order_relaxed);
+    t.Hint({200, 201, 202, 203});
+    while (t.stats().hint_rows.load(std::memory_order_relaxed) < before + 4) std::this_thread::yield();
+    const int64_t q[2] = {0, 203};
+    std::vector<uint8_t> out(2 * row, 0);
+    t.Gather(q, 2, out.data());
+    CHECK(!std::memcmp(out.data(), file.data() + header, row));
+    CHECK(!std::memcmp(out.data() + row, file.data() + header + 203 * row, row));
+  });
+  CHECK(ends);
+}
+
+void ConcurrentGatherFetchKeepsIndependentAheadCounters(const std::string& path, size_t row, uint64_t header,
+                                                        int64_t rows, const std::vector<uint8_t>& file) {
+  for (const int mode : {1, 2}) {
+    crucible::PleHostTable table(path, row, {{0, rows, header}});
+    table.SetFetch(mode, 64);
+    std::vector<std::thread> threads;
+    for (int tid = 0; tid < 4; ++tid) {
+      threads.emplace_back([&, tid] {
+        for (int round = 0; round < 200; ++round) {
+          const size_t n = ((round + tid) % 2 == 0) ? 64 : 2048;
+          std::vector<int64_t> ids(n);
+          for (size_t i = 0; i < n; ++i) ids[i] = (int64_t(tid * 131 + round * 17) + int64_t(i) * 29) % rows;
+          std::vector<uint8_t> out(n * row);
+          table.Gather(ids.data(), n, out.data());
+          CHECK(!std::memcmp(out.data(), file.data() + header + size_t(ids[0]) * row, row));
+          CHECK(!std::memcmp(out.data() + (n - 1) * row, file.data() + header + size_t(ids[n - 1]) * row, row));
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(table.stats().gather_peak.load(std::memory_order_relaxed) <= 64);
+  }
+}
+
+void EmptyRegularFileAndBaseNameAndErrnoChecks() {
+  namespace fs = std::filesystem;
+  const int before_fds = OpenFds();
+  std::string dir_tmpl = TempDir() + "/ple_priv_XXXXXX";
+  CHECK(mkdtemp(dir_tmpl.data()) != nullptr);
+  const fs::path priv_dir(dir_tmpl);
+  const std::string dir_name = priv_dir.filename().string();
+
+  auto catch_what = [](const std::function<void()>& fn) -> std::string {
+    try {
+      fn();
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+    return "";
+  };
+
+  // (1) 0-byte regular file fails before mmap with BaseName only.
+  const fs::path empty_file = priv_dir / "empty_ple.bin";
+  {
+    const int fd = open(empty_file.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(fd >= 0);
+    close(fd);
+  }
+  const std::string empty_err = catch_what([&] { crucible::PleHostTable(empty_file.string(), 8, {{0, 1, 0}}); });
+  CHECK(empty_err == "PLE table is empty: empty_ple.bin");
+  CHECK(empty_err.find(dir_name) == std::string::npos);
+
+  // (2) Missing file preserves exact ENOENT errno and never exposes parent directory.
+  const fs::path missing_file = priv_dir / "missing.bin";
+  const std::string missing_err = catch_what([&] { crucible::PleHostTable(missing_file.string(), 8, {{0, 1, 0}}); });
+  CHECK(missing_err == std::string("cannot open PLE table missing.bin: ") + std::strerror(ENOENT));
+  CHECK(missing_err.find(dir_name) == std::string::npos);
+
+  // (3) Non-regular directory and out-of-range segment emit BaseName only.
+  const fs::path sub_dir = priv_dir / "not_a_file";
+  fs::create_directory(sub_dir);
+  const std::string dir_err = catch_what([&] { crucible::PleHostTable(sub_dir.string(), 8, {{0, 1, 0}}); });
+  CHECK(dir_err == "PLE table is not a regular file: not_a_file");
+  CHECK(dir_err.find(dir_name) == std::string::npos);
+
+  const fs::path tiny_file = priv_dir / "tiny_ple.bin";
+  {
+    const int fd = open(tiny_file.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(fd >= 0);
+    const uint8_t bytes[16] = {};
+    CHECK(write(fd, bytes, sizeof(bytes)) == ssize_t(sizeof(bytes)));
+    close(fd);
+  }
+  const std::string seg_err = catch_what([&] { crucible::PleHostTable(tiny_file.string(), 8, {{0, 3, 0}}); });
+  CHECK(seg_err == "PLE host table segment lies outside tiny_ple.bin");
+  CHECK(seg_err.find(dir_name) == std::string::npos);
+
+  fs::remove_all(priv_dir);
+  CHECK(OpenFds() == before_fds);
+}
 }  // namespace
 
 int main() {
@@ -215,6 +353,9 @@ int main() {
   PartsCoverTheRows();
   TableTakesOpenFiles(path, kRow, kHeader, file);
   FifoDoesNotBlockTheOpen();
+  EmptyRegularFileAndBaseNameAndErrnoChecks();
+  ConcurrentGatherFetchKeepsIndependentAheadCounters(path, kRow, kHeader, kRows, file);
+  HintLoopSurvivesOomInPieceAssignAndSentPushBack(path, kRow, kHeader, kRows, file);
 
   // Contiguous shards merge into one segment; a gap keeps two.
   {

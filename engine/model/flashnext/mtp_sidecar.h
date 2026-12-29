@@ -16,29 +16,76 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace crucible {
+// Owns one validated sidecar descriptor and its byte size at open time.
+class MtpSidecarFd {
+ public:
+  MtpSidecarFd() noexcept = default;
+  MtpSidecarFd(int fd, uint64_t bytes) noexcept : fd_(fd), bytes_(bytes) {}
+  ~MtpSidecarFd() { if (fd_ >= 0) close(fd_); }
+  MtpSidecarFd(const MtpSidecarFd&) = delete;
+  MtpSidecarFd& operator=(const MtpSidecarFd&) = delete;
+  MtpSidecarFd(MtpSidecarFd&& other) noexcept
+      : fd_(std::exchange(other.fd_, -1)), bytes_(std::exchange(other.bytes_, 0)) {}
+  MtpSidecarFd& operator=(MtpSidecarFd&& other) noexcept {
+    if (this != &other) {
+      if (fd_ >= 0) close(fd_);
+      fd_ = std::exchange(other.fd_, -1);
+      bytes_ = std::exchange(other.bytes_, 0);
+    }
+    return *this;
+  }
+  int Get() const noexcept { return fd_; }
+  int Release() noexcept { return std::exchange(fd_, -1); }
+  uint64_t Bytes() const noexcept { return bytes_; }
+
+ private:
+  int fd_ = -1;
+  uint64_t bytes_ = 0;
+};
+
+// Opens the sidecar once without following links or blocking on FIFOs, verifying it is a regular file.
+inline MtpSidecarFd OpenMtpSidecar(const std::string& path, std::string* reason = nullptr) {
+  const auto fail = [&](const char* why) -> MtpSidecarFd {
+    if (reason) *reason = why;
+    return {};
+  };
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+  if (fd < 0) {
+    const int err = errno;
+    return fail(err == ELOOP ? "a symbolic link; name the file itself" : std::strerror(err));
+  }
+  struct stat info{};
+  if (fstat(fd, &info) != 0) {
+    const int err = errno;
+    close(fd);
+    return fail(std::strerror(err));
+  }
+  if (!S_ISREG(info.st_mode) || info.st_size < 0) {
+    close(fd);
+    return fail("not a regular file");
+  }
+  return MtpSidecarFd(fd, uint64_t(info.st_size));
+}
+
 // The size of the sidecar, or nullopt with the cause in *reason. It opens the file as st::Checkpoint::Override does: no
 // link is followed, and the open of a FIFO does not wait for a writer.
 inline std::optional<uint64_t> MtpSidecarBytes(const std::string& path, std::string* reason = nullptr) {
-  const auto fail = [&](const char* why) -> std::optional<uint64_t> {
-    if (reason) *reason = why;
-    return std::nullopt;
-  };
-  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
-  if (fd < 0) return fail(errno == ELOOP ? "a symbolic link; name the file itself" : std::strerror(errno));
-  struct stat info{};
-  const bool regular = fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
-  close(fd);
-  if (!regular) return fail("not a regular file");
-  return uint64_t(info.st_size);
+  const MtpSidecarFd file = OpenMtpSidecar(path, reason);
+  if (file.Get() < 0) return std::nullopt;
+  return file.Bytes();
+}
+
+inline std::string MtpSidecarLabelFromBytes(const std::string& path, std::optional<uint64_t> bytes) {
+  const std::string name = std::filesystem::path(path).filename().string();
+  return name + (bytes ? " (" + std::to_string(*bytes) + " bytes)" : " (size unknown)");
 }
 
 inline std::string MtpSidecarLabel(const std::string& path) {
-  const auto bytes = MtpSidecarBytes(path);
-  const std::string name = std::filesystem::path(path).filename().string();
-  return name + (bytes ? " (" + std::to_string(*bytes) + " bytes)" : " (size unknown)");
+  return MtpSidecarLabelFromBytes(path, MtpSidecarBytes(path));
 }
 
 // The plain (not EXL3) MTP tensors that a tuned head replaces: the table of training/mtp_tune/export.py (NAMES), which
@@ -100,11 +147,15 @@ inline std::string MtpSidecarFault(const std::vector<std::string>& replaced_name
          "; the draft head would run on the wrong weights; start stopped";
 }
 
+inline std::string MtpSidecarUnreadableFromReason(const std::string& path, std::string_view reason) {
+  return "mtp sidecar error: " + std::filesystem::path(path).filename().string() + " is not a readable file (" +
+         std::string(reason) + "); start stopped";
+}
+
 // Empty when the file opens for reading, else the one stderr line that explains the stop (file name only).
 inline std::string MtpSidecarUnreadable(const std::string& path) {
   std::string reason;
   if (MtpSidecarBytes(path, &reason)) return "";
-  return "mtp sidecar error: " + std::filesystem::path(path).filename().string() + " is not a readable file (" + reason +
-         "); start stopped";
+  return MtpSidecarUnreadableFromReason(path, reason);
 }
 }  // namespace crucible

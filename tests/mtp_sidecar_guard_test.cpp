@@ -4,10 +4,12 @@
 #include "../engine/model/flashnext/mtp_sidecar.h"
 #include <cassert>
 #include <cstdio>
+#include <dirent.h>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -93,6 +95,46 @@ int main() {
   alarm(10);  // an open that waits for a writer ends the test
   assert(!MtpSidecarUnreadable(fifo).empty() && MtpSidecarLabel(fifo) == "fifo.safetensors (size unknown)");
   alarm(0);
+
+  // Single-open RAII helpers: OpenMtpSidecar, MtpSidecarFd, LabelFromBytes, UnreadableFromReason.
+  static_assert(!std::is_copy_constructible_v<MtpSidecarFd> && !std::is_copy_assignable_v<MtpSidecarFd>);
+  static_assert(std::is_nothrow_move_constructible_v<MtpSidecarFd> && std::is_nothrow_move_assignable_v<MtpSidecarFd>);
+  auto open_fds = [] {
+    int count = 0;
+    DIR* d = opendir("/proc/self/fd");
+    assert(d);
+    while (readdir(d)) ++count;
+    closedir(d);
+    return count;
+  };
+  const int fds_before = open_fds();
+  {
+    std::string reason;
+    MtpSidecarFd fd = OpenMtpSidecar(ok, &reason);
+    assert(fd.Get() >= 0 && fd.Bytes() == 1);
+    MtpSidecarFd moved(std::move(fd));
+    assert(fd.Get() == -1 && moved.Get() >= 0 && moved.Bytes() == 1);
+    assert(MtpSidecarLabelFromBytes(ok, moved.Bytes()) == "ok.safetensors (1 bytes)");
+    assert(MtpSidecarLabelFromBytes(ok, std::nullopt) == "ok.safetensors (size unknown)");
+
+    MtpSidecarFd bad_link = OpenMtpSidecar(link, &reason);
+    assert(bad_link.Get() == -1 && reason.find("symbolic link") != std::string::npos);
+    const std::string link_err = MtpSidecarUnreadableFromReason(link, reason);
+    assert(link_err.find("link.safetensors") != std::string::npos && link_err.find(dir) == std::string::npos);
+
+    MtpSidecarFd bad_dir = OpenMtpSidecar(dir, &reason);
+    assert(bad_dir.Get() == -1 && reason == "not a regular file");
+
+    alarm(10);
+    MtpSidecarFd bad_fifo = OpenMtpSidecar(fifo, &reason);
+    alarm(0);
+    assert(bad_fifo.Get() == -1 && reason == "not a regular file");
+
+    MtpSidecarFd bad_gone = OpenMtpSidecar(gone, &reason);
+    assert(bad_gone.Get() == -1 && !reason.empty());
+  }
+  assert(open_fds() == fds_before);
+
   std::filesystem::remove_all(dir);
   std::puts("PASS: sidecar start guard stops on a short, empty or unreadable sidecar");
 }

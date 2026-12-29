@@ -85,7 +85,7 @@ inline std::optional<std::string> ReadRegularFileBounded(const std::string& path
   if (fd.Get() < 0 || fstat(fd.Get(), &sb) != 0) return fail(std::strerror(errno));
   if (!S_ISREG(sb.st_mode)) return fail("not a regular file");
   const std::string too_large = "larger than " + std::to_string(limit) + " bytes";
-  if (uint64_t(sb.st_size) > limit) return fail(too_large);
+  if (sb.st_size < 0 || uint64_t(sb.st_size) > limit) return fail(too_large);
   std::string text(size_t(sb.st_size) + 1, '\0');  // the extra byte shows a file that grows during the read
   size_t at = 0;
   for (;;) {
@@ -348,6 +348,8 @@ class Checkpoint {
           const std::string name = sc.Str(kMaxNameBytes);
           sc.Tensor(name);
           sc.Expect(':');
+          if (shard_of_.size() == kMaxShardTensors)
+            Fail(path, name, "index holds more than " + std::to_string(kMaxShardTensors) + " tensors");
           const std::string file = sc.Str(kMaxNameBytes);
           CheckFile(file);
           if (!shard_of_.emplace(name, file).second) Fail(path, name, "duplicate index tensor");
@@ -430,7 +432,20 @@ class Checkpoint {
     // A key with a slash cannot collide with an index shard name (CheckFile).
     const std::string key = path.find('/') == std::string::npos ? "./" + path : path;
     if (maps_.count(key)) Fail(path, "", "override file is already loaded");
-    ParsedShard parsed = ParseShard(key, path, /*nofollow=*/true);
+    const FdGuard fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+    if (fd.Get() < 0) {
+      const int err = errno;
+      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+    }
+    return OverrideFd(fd.Get(), path, prefix, allow_empty, replaced_names);
+  }
+  // Same as Override, bound to an already-open descriptor so callers inspect, hash, and map one file with zero path
+  // reopens. The caller keeps ownership of fd.
+  size_t OverrideFd(int fd, const std::string& path, const std::string& prefix, bool allow_empty = false,
+                    std::vector<std::string>* replaced_names = nullptr, size_t* mapped_bytes = nullptr) {
+    const std::string key = path.find('/') == std::string::npos ? "./" + path : path;
+    if (maps_.count(key)) Fail(path, "", "override file is already loaded");
+    ParsedShard parsed = ParseShardFd(key, path, fd);
     auto& found = parsed.tensors;
     if (found.empty() && !allow_empty) Fail(path, "", "override file has no tensors");
     for (const auto& [name, ti] : found) {
@@ -443,6 +458,7 @@ class Checkpoint {
     std::vector<std::string> names;
     for (const auto& [name, ti] : found) names.push_back(name);
     std::vector<std::string> owners(found.size(), key);
+    const size_t shard_size = parsed.shard.size();
     maps_.emplace(key, std::move(parsed.shard));
     // Every name exists (Has and Info above), so the swaps cannot fail and the file replaces all names or none.
     for (size_t i = 0; i < names.size(); ++i) {
@@ -451,6 +467,7 @@ class Checkpoint {
       small_.erase(names[i]);
     }
     if (replaced_names) replaced_names->swap(names);
+    if (mapped_bytes) *mapped_bytes = shard_size;
     return found.size();
   }
   // A new descriptor of the loaded shard `file` (TensorInfo::file): the file that the header check read, also when
@@ -664,34 +681,59 @@ class Checkpoint {
     tensors_.merge(added);
     shadowed_ += shadowed;
   }
-  // Maps path. One open decides the file: the type and size checks, the mapping and the small reads all use it.
-  // nofollow: path must not be a link.
-  static MappedShard MapShard(const std::string& path, bool nofollow) {
-    const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (nofollow ? O_NOFOLLOW : 0);
-    const FdGuard fd(open(path.c_str(), flags));
-    if (fd.Get() < 0) Fail(path, "", "cannot open shard: " + std::string(std::strerror(errno)));
+  // Maps an already-open descriptor. One open decides the file: the type and size checks, the mapping and the small
+  // reads all use it. When /proc is absent, allow_path_fallback allows reopening path; FD-bound overrides dup fd.
+  static MappedShard MapOpenShard(int fd, const std::string& path, bool allow_path_fallback, int fallback_flags) {
+    if (fd < 0) Fail(path, "", "cannot open shard: invalid descriptor");
     struct stat sb{};
-    if (fstat(fd.Get(), &sb) != 0) Fail(path, "", "fstat failed: " + std::string(std::strerror(errno)));
-    if (!S_ISREG(sb.st_mode) || sb.st_size < 8) Fail(path, "", "shard is not a regular file or is shorter than 8 bytes");
+    if (fstat(fd, &sb) != 0) {
+      const int err = errno;
+      Fail(path, "", "fstat failed: " + std::string(std::strerror(err)));
+    }
+    if (!S_ISREG(sb.st_mode) || sb.st_size < 8)
+      Fail(path, "", "shard is not a regular file or is shorter than 8 bytes");
     if (uint64_t(sb.st_size) > std::numeric_limits<size_t>::max()) Fail(path, "", "shard exceeds host address space");
     // A second open file for small reads: POSIX_FADV_RANDOM on it leaves the mapping's readahead as it is. The /proc
-    // name always opens the file of fd. Without /proc, path must still name that file.
-    FdGuard read_fd(open(("/proc/self/fd/" + std::to_string(fd.Get())).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    if (read_fd.Get() < 0) read_fd = FdGuard(open(path.c_str(), flags));
-    if (read_fd.Get() < 0) Fail(path, "", "cannot open shard: " + std::string(std::strerror(errno)));
+    // name always opens the file of fd. Without /proc, path fallback runs only for path-based opens.
+    FdGuard read_fd(open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (read_fd.Get() < 0)
+      read_fd = FdGuard(allow_path_fallback ? open(path.c_str(), fallback_flags) : fcntl(fd, F_DUPFD_CLOEXEC, 0));
+    if (read_fd.Get() < 0) {
+      const int err = errno;
+      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+    }
     struct stat again{};
     if (fstat(read_fd.Get(), &again) != 0 || !S_ISREG(again.st_mode) || again.st_dev != sb.st_dev ||
         again.st_ino != sb.st_ino || again.st_size != sb.st_size)
       Fail(path, "", "shard changed during the open");
-    void* p = mmap(nullptr, size_t(sb.st_size), PROT_READ, MAP_PRIVATE, fd.Get(), 0);
-    if (p == MAP_FAILED) Fail(path, "", "mmap failed: " + std::string(std::strerror(errno)));
+    void* p = mmap(nullptr, size_t(sb.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) {
+      const int err = errno;
+      Fail(path, "", "mmap failed: " + std::string(std::strerror(err)));
+    }
     MappedShard shard(static_cast<const uint8_t*>(p), size_t(sb.st_size), std::move(read_fd));
     posix_fadvise(shard.read_fd(), 0, 0, POSIX_FADV_RANDOM);
     return shard;
   }
+  // Maps path. nofollow: path must not be a link.
+  static MappedShard MapShard(const std::string& path, bool nofollow) {
+    const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (nofollow ? O_NOFOLLOW : 0);
+    const FdGuard fd(open(path.c_str(), flags));
+    if (fd.Get() < 0) {
+      const int err = errno;
+      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+    }
+    return MapOpenShard(fd.Get(), path, /*allow_path_fallback=*/true, flags);
+  }
   // The shard at path with its tensors, which carry the key `file`.
   static ParsedShard ParseShard(const std::string& file, const std::string& path, bool nofollow) {
-    ParsedShard out{MapShard(path, nofollow), {}};
+    return ParseMappedShard(file, path, MapShard(path, nofollow));
+  }
+  static ParsedShard ParseShardFd(const std::string& file, const std::string& path, int fd) {
+    return ParseMappedShard(file, path, MapOpenShard(fd, path, /*allow_path_fallback=*/false, 0));
+  }
+  static ParsedShard ParseMappedShard(const std::string& file, const std::string& path, MappedShard shard) {
+    ParsedShard out{std::move(shard), {}};
     const uint8_t* base = out.shard.base();
     const size_t size = out.shard.size();
     uint64_t hlen = 0;
