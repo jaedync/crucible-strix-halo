@@ -285,8 +285,9 @@ void TestGdnHistRingNonAliasingBound() {
   for (int rows = 1; rows <= kSpecSpanMax; ++rows) assert(GdnVerifySplitBoundsValid(1, rows, rows, false));
   assert(GdnVerifySplitBoundsValid(1, kSpecSpanMax, kSpecSpanMax + 8, false));
   // Wide batches supply enough independent heads without the four-way column split.
+  constexpr unsigned kExpectedMaxSplitSpans = kGdnHeads <= 32 ? 8u : 4u;
   for (unsigned spans = 1; spans <= kMaxStreams; ++spans) {
-    assert(PreferSplitGdnVerify(spans, 2, 3) == (spans <= 8));
+    assert(PreferSplitGdnVerify(spans, 2, 3) == (spans <= kExpectedMaxSplitSpans));
     assert(!PreferSplitGdnVerify(spans, 1, 1));
     assert(!PreferSplitGdnVerify(spans, 2, 32));
   }
