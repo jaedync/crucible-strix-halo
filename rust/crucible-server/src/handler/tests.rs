@@ -139,7 +139,12 @@ impl Tokenizer for Script {
         Ok(self.pieces[token as usize] == EOS)
     }
     fn has(&self, name: &str) -> bool {
-        self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id")
+        (self.family == "breakpoints" && name == "cache_breakpoint_tokens")
+            || (self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id"))
+    }
+    fn cache_breakpoint_tokens(&self, _: &Request, _: &[i64]) -> Res<Vec<i64>> {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Ok(Vec::new())
     }
     fn think_end_id(&self) -> Value {
         if self.family.starts_with("phase_") {

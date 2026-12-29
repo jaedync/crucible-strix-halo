@@ -985,11 +985,14 @@ impl<'s> Handler<'s> {
                 }
             }
         }
+        let mut cache_breakpoint_s = None;
         if !request.cache_breakpoints.is_empty()
             && request.cache_control != "bypass"
             && service.tokenizer.has("cache_breakpoint_tokens")
         {
+            let start = std::time::Instant::now();
             let bps = service.tokenizer.cache_breakpoint_tokens(&request, &prompt_ids)?;
+            cache_breakpoint_s = Some(start.elapsed().as_secs_f64());
             if !bps.is_empty() {
                 options.insert("cache_breakpoints".into(), ints(&bps));
             }
@@ -999,6 +1002,9 @@ impl<'s> Handler<'s> {
             crate::tool_tail::wait(tails.as_ref(), &prompt_ids, service.log.as_ref(), &mut || self.idle())?;
         }
         let mut first_options = options.clone();
+        if let Some(seconds) = cache_breakpoint_s {
+            first_options.insert("cache_breakpoint_s".into(), Value::Float(seconds));
+        }
         self.tracked.start(&mut first_options)?;
         if let Some(c) = &cap {
             first_options.insert("think_cap".into(), Value::Int(c.tokens));
