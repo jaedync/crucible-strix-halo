@@ -228,3 +228,62 @@ def test_alternate_dense_names_are_unambiguous(source):
     safe.save_file({**changed, original: weights[original].clone()}, draft, metadata=public)
     with pytest.raises(ValueError):
         load_model(g, draft, target, 'B', 'cpu')
+
+
+@pytest.mark.parametrize('mode', ['A', 'B'])
+def test_monolithic_wo_a(source, mode):
+    from dataclasses import replace
+
+    from tools.spec_train.dspark_io import load_model
+    from tools.spec_train.dspark_model import DSpark
+    g, draft, target, _ = source
+    # Keep the packed matrix non-square so a transposed layout is detectable.
+    g = replace(g, groups=2, layers=2, o_rank=8)
+    original = DSpark(g, *torch.randn(2, g.vocab, g.hidden))
+    weights = original.state_dict()
+    prefix = 'mtp.1.attn.wo_a.'
+    keys = [f'{prefix}slice.{j}.weight' for j in range(g.groups)]
+    full = torch.cat([weights.pop(key) for key in keys])
+    public = taint.tag_meta({}, False)
+    for matrix in (full.T.contiguous(), full.int(), full[:-1].clone()):
+        safe.save_file({**weights, prefix + 'weight': matrix}, draft, metadata=public)
+        with pytest.raises(ValueError):
+            load_model(g, draft, target, mode, 'cpu')
+    weights[prefix + 'weight'] = full
+    safe.save_file(weights, draft, metadata=public)
+    model = load_model(g, draft, target, mode, 'cpu')
+    for key in keys:
+        assert torch.equal(model.state_dict()[key], original.state_dict()[key])
+    x = torch.randn(2, 5, g.heads, g.head_dim)
+    assert torch.equal(original.mtp[1].attn.wo_a(x), model.mtp[1].attn.wo_a(x))
+    safe.save_file({**weights, keys[1]: original.state_dict()[keys[1]]}, draft, metadata=public)
+    with pytest.raises(ValueError):
+        load_model(g, draft, target, mode, 'cpu')
+
+
+def test_evict_streamed_expert_after_each_read(source, monkeypatch):
+    import errno
+
+    from tools.spec_train.dspark_io import load_model
+    from tools.spec_train.dspark_lora import configure
+    g, draft, target, _ = source
+    model = load_model(g, draft, target, 'A', 'cpu')
+    configure(model, 'A')
+    w = model.mtp[0].ffn.experts[0].w1
+    begin, end = model.source.offsets[w.key]
+    expected = model.source.start + begin, end - begin, os.POSIX_FADV_DONTNEED
+    calls = []
+
+    def advise(fd, offset, length, flag):
+        assert os.fstat(fd).st_ino == draft.stat().st_ino
+        calls.append((offset, length, flag))
+
+    monkeypatch.setattr(os, 'posix_fadvise', advise)
+    assert torch.equal(w.effective(), w.effective())
+    assert calls == [expected, expected]
+
+    def unsupported(*args):
+        raise OSError(errno.EOPNOTSUPP, 'unsupported')
+
+    monkeypatch.setattr(os, 'posix_fadvise', unsupported)
+    assert torch.isfinite(w.effective()).all()

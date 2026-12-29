@@ -289,10 +289,11 @@ def test_resampling_and_turn_boundaries():
     assert valid.sum(1).tolist() == [2, 1, 1]
 
 
-def test_factored_restore_across_sparse_dispatches():
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_factored_restore_across_sparse_dispatches(dtype):
     from tools.spec_train.adafactor import Factored
     rng = torch.Generator().manual_seed(10)
-    weights = {str(i): torch.nn.Parameter(torch.randn(5, 7, generator=rng)) for i in range(4)}
+    weights = {str(i): torch.nn.Parameter(torch.randn(5, 7, generator=rng, dtype=dtype)) for i in range(4)}
     opt = Factored(weights, lr=0.01)
     reference = {k: torch.nn.Parameter(p.detach().clone()) for k, p in weights.items()}
     continuous = Factored(reference, lr=0.01)
@@ -303,7 +304,7 @@ def test_factored_restore_across_sparse_dispatches():
             resumed.restore(opt.state, step)
             opt = resumed
         key = str(torch.randint(4, (), generator=rng).item())
-        grad = torch.randn(5, 7, generator=rng)
+        grad = torch.randn(5, 7, generator=rng, dtype=dtype)
         weights[key].backward(grad.clone())
         reference[key].backward(grad.clone())
         assert torch.equal(weights[key], reference[key])
@@ -340,3 +341,49 @@ def test_bounded_layer_recomputation(monkeypatch):
     model = draft()
     model(torch.arange(8), torch.randn(8, 192), torch.tensor([0]), 0)[0].sum().backward()
     assert calls == list(model.mtp)
+
+
+def test_fixed_lr_ratio_including_zero_bias(tmp_path):
+    trainer = run(tmp_path, 'B')
+    layer = trainer.model.mtp[0].ffn
+    routed, matrix, bias = layer.experts[0].w1.weight, layer.gate.weight, layer.gate.bias
+    with torch.no_grad():
+        routed.fill_(0.015625)
+        matrix.fill_(0.015625)
+        bias.zero_()
+    before = [p.detach().float().clone() for p in (routed, matrix, bias)]
+    for p in (routed, matrix, bias):
+        p.sum().backward()
+    trainer.optimizer.step()
+    changes = [(x - p.detach().float()).mean().item()
+               for x, p in zip(before, (routed, matrix, bias), strict=True)]
+    ratios = [changes[0] / change for change in changes[1:]]
+    print('Routed/dense ratios', ratios)
+    assert ratios == pytest.approx([10, 10], rel=0.002)
+
+
+def test_bf16_sub_ulp_rounding():
+    from tools.spec_train.adafactor import Factored
+    initial = torch.tensor([1., -1.]).bfloat16().repeat(65536, 1)
+    p = torch.nn.Parameter(initial.clone())
+    Factored({'projection': p}, lr=2 ** -11)
+    p.backward(initial)
+    moved = (p != initial).float().mean(0)
+    print('BF16 moved fractions', moved.tolist())
+    torch.testing.assert_close(moved, torch.full((2,), 0.125), atol=0.005, rtol=0)
+    assert set(p.detach().abs().unique().tolist()) == {1., 1 - 2 ** -8}
+
+
+@pytest.mark.parametrize('warm', [True, False])
+def test_square_overflow_preserves_moments(warm):
+    from tools.spec_train.adafactor import Factored
+    p = torch.nn.Parameter(torch.ones(2, 3))
+    opt = Factored({'x': p}, lr=0.02)
+    if warm:
+        p.sum().backward()
+    prior = p.detach().clone()
+    saved = {k: v.clone() if torch.is_tensor(v) else v for k, v in opt.state.get('x', {}).items()}
+    with pytest.raises(ValueError):
+        p.backward(torch.full_like(p, 1e30))
+    assert torch.equal(p, prior)
+    torch.testing.assert_close(opt.state, {'x': saved} if warm else {}, rtol=0, atol=0)

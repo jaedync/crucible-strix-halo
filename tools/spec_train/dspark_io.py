@@ -1,4 +1,5 @@
 """Bounded, public-only safetensors input for DSpark replay and overlay validation."""
+import errno
 import hashlib
 import json
 import math
@@ -37,7 +38,16 @@ def _stamp(stream):
     return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size
 
 
-def digest(stream, size):
+def _discard(stream, start, size):
+    # Clean file pages also count against the training cgroup's UMA limit.
+    try:
+        os.posix_fadvise(stream.fileno(), start, size, os.POSIX_FADV_DONTNEED)
+    except OSError as error:
+        if error.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise
+
+
+def digest(stream, size, *, discard=False):
     stream.seek(0)
     sha = hashlib.sha256()
     tail = b''
@@ -45,6 +55,8 @@ def digest(stream, size):
         data = read_exact(stream, min(size, 4 << 20))
         reject_canary(tail + data)
         sha.update(data)
+        if discard:
+            _discard(stream, stream.tell() - len(data), len(data))
         tail = data[1 - len(CANARY_BYTES):]
         size -= len(data)
     if stream.read(1):
@@ -99,7 +111,7 @@ class PublicWeights:
             if size > MAX_FILE:
                 raise ValueError('Oversized weight file')
             self.schema, self.offsets, self.start = _parse(stream, size)
-            self.sha256 = digest(stream, size)
+            self.sha256 = digest(stream, size, discard=True)
             self._verify(stream)
 
     def _verify(self, stream):
@@ -118,6 +130,7 @@ class PublicWeights:
             stream.seek(self.start + start)
             data = read_exact(stream, stop - start)
             self._verify(stream)
+            _discard(stream, self.start + start, stop - start)
         reject_canary(data)
         tensor = torch.frombuffer(data, dtype=DTYPES[tag]).view(shape)
         if tensor.is_floating_point() and not torch.isfinite(tensor).all():
@@ -129,6 +142,27 @@ def skeleton(g):
     with torch.device('meta'):
         target = torch.empty(g.vocab, g.hidden)
         return DSpark(g, target, target)
+
+
+def _split_wo_a(source, g):
+    # Dense 1214 packs concatenate the groups along the output axis. Expose
+    # byte ranges so each group loads independently, as with a sliced pack.
+    width = g.heads * g.head_dim // g.groups
+    for index in range(g.layers):
+        prefix = f'mtp.{index}.attn.wo_a.'
+        name = prefix + 'weight'
+        if name not in source.schema:
+            continue
+        if any(key.startswith(prefix + 'slice.') for key in source.schema):
+            raise ValueError('Ambiguous DSpark wo_a layout')
+        _validate(source, name, (g.groups * g.o_rank, width))
+        tag, _ = source.schema.pop(name)
+        start, end = source.offsets.pop(name)
+        stride = (end - start) // g.groups
+        for group in range(g.groups):
+            key = f'{prefix}slice.{group}.weight'
+            source.schema[key] = tag, (g.o_rank, width)
+            source.offsets[key] = (start + group * stride, start + (group + 1) * stride)
 
 
 def _canonical_names(source):
@@ -150,6 +184,7 @@ def load_model(g, draft, target, mode, device):
         raise ValueError('Invalid DSpark mode')
     source = PublicWeights(draft)
     model = skeleton(g)
+    _split_wo_a(source, g)
     names = _canonical_names(source)
     if set(names) != set(model.state_dict()):
         raise ValueError('DSpark draft keys do not match')

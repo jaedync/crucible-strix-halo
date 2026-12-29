@@ -18,7 +18,7 @@ import torch
 from torch.nn import functional as F
 
 from . import artifacts, replay, train
-from .adafactor import Factored
+from .adafactor import Factored, FixedAdafactor
 from .dspark_io import load_model
 from .dspark_lora import MAX_FRAME, configure, projections
 from .dspark_model import DSPARK_CONFIG
@@ -103,15 +103,16 @@ class Trainer(train.Trainer):
         named = {k: p for k, p in model.named_parameters() if '.experts.' in k}
         self.offsets = _offsets(store, self.order)
         self.total = self.offsets[-1] * schedule.epochs
-        self.run.update(mode=mode, routed_multiplier=routed_multiplier, version=2)
+        # Mode B's old dense optimizer used a different step rule and state layout.
+        self.run.update(mode=mode, routed_multiplier=routed_multiplier, version=3 if mode == 'B' else 2)
         self.factored = None
         if mode == 'A':
             self.run['base'] = _base_digest(model)
             groups = [{'params': dense}, {'params': list(named.values()), 'lr': schedule.lr * routed_multiplier}]
             self.optimizer = torch.optim.AdamW(groups, lr=schedule.lr, foreach=False)
         else:
-            self.optimizer = torch.optim.Adafactor(dense, lr=schedule.lr, foreach=False)
-            self.factored = Factored(named, schedule.lr * routed_multiplier)
+            self.optimizer = FixedAdafactor(dense, lr=schedule.lr)
+            self.factored = Factored(named, schedule.lr * routed_multiplier, seed=schedule.seed)
 
     def _check(self):
         super()._check()
@@ -165,7 +166,8 @@ class Trainer(train.Trainer):
         if not torch.isfinite(loss):
             raise ValueError('Non-finite DSpark loss')
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
+        if self.factored is None:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
         self.optimizer.step()
         self.steps += 1
         self._decay()
