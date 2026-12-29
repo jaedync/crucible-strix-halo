@@ -429,7 +429,7 @@ module schedForkPd {
 
   type Ret = { x: State, ok: bool }
 
-  // fork.rs:86-91 fork_children, batch_session_prefill.h:493 KeepForkOutputs
+  // fork.rs:86-91 fork_children, batch_session_prefill.h:517 KeepForkOutputs
   pure def forkChildren(x: State, j: JobId): bool =
     x.siblings.indices().exists(i => attr(x.siblings.nth(i)).leader == j and not(x.jobs.get(x.siblings.nth(i)).cancelled))
 
@@ -527,7 +527,7 @@ module schedForkPd {
         val e = x.active.get(id)
         e.already + e.count == attr(first).cap and need(f) <= e.class and attr(f).banks == attr(first).banks
       }
-      // batch_session_open.h:577 Append and batch_session_validate.h:100 CheckAppend: the grammar and the pages can refuse, and nothing changes.
+      // batch_session_open.h:581 Append and batch_session_validate.h:100 CheckAppend: the grammar and the pages can refuse, and nothing changes.
       val refused = fits and (((want == "pending" or want == "full") and x.hasGrammar(f)) or (want == "busy" and CFG.pool))
       if (fits and not(refused))
         x.flag(not(x.eng.get(id).held) or not(sameMode(first, f)), "crossTenant").appendTo(id, f)

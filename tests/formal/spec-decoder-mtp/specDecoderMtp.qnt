@@ -342,7 +342,7 @@ module specDecoderMtp {
     reply(res.w, { ...res.r, mtpCalled: s1.flushes > s0.flushes })
   }
 
-  // BatchSession::OpenFork + BatchSpecDecoderT::Open + Fork (batch_session_open.h:543,549,568-570; batch_spec_decoder.h:285-289)
+  // BatchSession::OpenFork + BatchSpecDecoderT::Open + Fork (batch_session_open.h:543,553-554,572-574; batch_spec_decoder.h:285-289)
   pure def doForkOpen(w: World, dstSlot: int, donorSlot: int): Result = {
     val donor = w.slots.get(donorSlot)
     val w0 = withSlot(w, dstSlot, resetDeviceMtp(w.slots.get(dstSlot)))

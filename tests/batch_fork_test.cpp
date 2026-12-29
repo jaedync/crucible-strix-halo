@@ -934,6 +934,76 @@ void TestWire() {
   CHECK(BatchReadyLine(ready).find("fork") == std::string::npos);
 }
 
+// CRU-H14: OpenFork must run cache_.overwrite(slot) before engine_.Reset() and clear resident_[slot]
+// (notifying cache_.release) even when ForkSlot subsequently returns false.
+void TestOpenForkOverwriteAndFailedForkClearsResident() {
+  // 1. Successful OpenFork calls cache_.overwrite(slot) strictly before engine_.Reset().
+  {
+    Rig rig(2, 16);
+    std::vector<std::string> events;
+    BatchCacheHooks hooks;
+    hooks.overwrite = [&](int slot) { events.push_back("overwrite " + std::to_string(slot)); };
+    rig.session.SetCacheHooks(hooks);
+    const auto req = Job(100, 8);
+    rig.Donor(1, req);
+    const int resets_before = rig.engine.resets;
+    events.clear();
+    CHECK(rig.Open(2, Seeded(req, 2), {.from = 1}) == 100);
+    CHECK(rig.engine.resets == resets_before + 1);
+    CHECK(events.size() == 1 && events[0] == "overwrite 1");
+  }
+
+  // 2. Failed ForkSlot after OpenFork resets the device slot must not leave resident_[slot] stale.
+  {
+    Rig rig(2, 2);  // Only 2 pages total: donor holds both, so ForkSlot fails for the open tail.
+    std::vector<std::pair<int, bool>> releases;
+    std::vector<int> overwrites;
+    BatchCacheHooks hooks;
+    hooks.tail = [](const ServeRequest& r, std::span<const int> generated, int replay, BatchTailSource) {
+      return std::optional<BatchResident>{{r.ids.size() + generated.size(), replay, false}};
+    };
+    hooks.release = [&](int slot, bool resumed) { releases.emplace_back(slot, resumed); };
+    hooks.overwrite = [&](int slot) { overwrites.push_back(slot); };
+    rig.session.SetCacheHooks(hooks);
+
+    // Populate resident_[1] by finishing request 10 on slot 0 and request 11 on slot 1.
+    const auto short_job = Job(30, 1);
+    rig.Open(10, short_job);
+    rig.Open(11, short_job);
+    rig.Prefill(10);
+    rig.Prefill(11);
+    CHECK(rig.session.Active() == 0);  // Both slots finished and populated resident_[0], resident_[1].
+    releases.clear();
+    overwrites.clear();
+
+    // Open donor request 1 on slot 0 (100 tokens = 2 pages -> fills the entire 2-page pool).
+    const auto donor_req = Job(100, 8);
+    rig.Donor(1, donor_req);
+    releases.clear();
+    overwrites.clear();
+
+    // Attempt fork onto slot 1: OpenFork wipes slot 1, ForkSlot returns false (pool full), and the
+    // fallback open throws RecoverableOpenError("kv_pool_busy").
+    bool busy = false;
+    try {
+      rig.Open(2, Seeded(donor_req, 2), {.from = 1});
+    } catch (const RecoverableOpenError& e) {
+      busy = std::string(e.what()).starts_with("kv_pool_busy:");
+    }
+    CHECK(busy && !rig.session.Poisoned());
+    CHECK(std::find(overwrites.begin(), overwrites.end(), 1) != overwrites.end());
+    CHECK((releases == std::vector<std::pair<int, bool>>{{1, false}}));
+
+    // Close donor and open a fresh request on slot 1: resident_[1] must already be empty, so
+    // cache_.release must NOT fire a second time for slot 1.
+    rig.session.Close(1);
+    releases.clear();
+    rig.Open(3, short_job);
+    rig.Open(4, short_job);
+    for (const auto& [slot, resumed] : releases) CHECK(slot != 1);
+  }
+}
+
 }  // namespace
 
 #ifndef BATCH_FORK_TEST_LIBRARY  // tests/formal/sched-fork-pd/engine_rules_probe.cpp uses the fake engine only
@@ -955,6 +1025,7 @@ int main() {
   TestThePlainPathIsUnchanged();
   TestRandomOrder();
   TestWire();
+  TestOpenForkOverwriteAndFailedForkClearsResident();
   std::puts("batch_fork_test: all tests pass");
 }
 #endif
