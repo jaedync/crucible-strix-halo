@@ -1,0 +1,241 @@
+{
+  "spec": "pleHostUmaRing.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "3758776beaa3263efc5b846b213f52a6fff1b948",
+  "invariants": [
+    "noUmaSlotDataRace",
+    "noCorruptPleConsumed",
+    "noHostBufferUaf",
+    "singleFrontJob",
+    "inflightReadBound",
+    "wrapSafeSequence",
+    "casPreservesError"
+  ],
+  "covers": [
+    {
+      "path": "engine/gfx1151/uma_ring.h",
+      "what": "Lines 27-39,52-119,123-147,159-182,187-248: slot ownership, sequence, error, poll, trap and event order."
+    },
+    {
+      "path": "engine/model/flashnext/ple_host.h",
+      "what": "Lines 21-26,96-178,286-298,326-338,365-420,467-491,545-564,616-693,715-764: pool, front, hints, stop and drain."
+    },
+    {
+      "path": "engine/engine.hip",
+      "what": "Lines 237-240,910-919,952,1515-1523,1614-1620,3159-3162,3864-3915,3959-3988,4937-4941,4962-4966: scheduling, stream 0, error checks and member order."
+    }
+  ],
+  "checks": [
+    {
+      "name": "fixed",
+      "why": "Keep PR #589 run_mu_ join-on-throw. Preserve sent across idle. Serialize pause and hint operations.",
+      "expect": "pass"
+    },
+    {
+      "name": "sync-ring",
+      "why": "Check the merged PR #599 UMA protocol, PR #589 GatherPool join-on-throw, and Start guard at sync.",
+      "replace": [
+        {
+          "from": "pure val AT_SYNC = false",
+          "to": "pure val AT_SYNC = true"
+        }
+      ],
+      "invariants": [
+        "noUmaSlotDataRace",
+        "noCorruptPleConsumed",
+        "noHostBufferUaf",
+        "singleFrontJob",
+        "wrapSafeSequence",
+        "casPreservesError"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "sync-pause",
+      "base": "sync-ring",
+      "why": "ple_host.h:548-558 permits a pause between the load and HintRow. Limit this check to the first batch.",
+      "replace": [
+        {
+          "from": "h.batch < BATCHES",
+          "to": "h.batch == 0"
+        }
+      ],
+      "expect": {
+        "violates": "inflightReadBound"
+      }
+    },
+    {
+      "name": "sync-clear",
+      "base": "sync-ring",
+      "why": "ple_host.h:668 forgets outstanding work. Isolate the prefix before the first gather.",
+      "replace": [
+        {
+          "from": "open, not(active), f.jobs < FORWARDS",
+          "to": "false, not(active), f.jobs < FORWARDS"
+        }
+      ],
+      "expect": {
+        "violates": "inflightReadBound"
+      }
+    },
+    {
+      "name": "mutant-skip-event",
+      "mirrors": "uma_ring.h:201-204 skips the pending event before reuse.",
+      "replace": [
+        {
+          "from": "g.old < SLOTS - f.jobs,",
+          "to": "true,"
+        }
+      ],
+      "expect": {
+        "violates": "noUmaSlotDataRace"
+      }
+    },
+    {
+      "name": "mutant-pre-599",
+      "mirrors": "uma_ring.h:65-70,135-138 reverts both error checks and returns on timeout.",
+      "replace": [
+        {
+          "from": "pure val oldWait = false",
+          "to": "pure val oldWait = true"
+        }
+      ],
+      "expect": {
+        "violates": "noCorruptPleConsumed"
+      }
+    },
+    {
+      "name": "mutant-pre-599-ready",
+      "mirrors": "uma_ring.h:65-66 ignores a producer error when the sequence is ready. Isolate the ready poll.",
+      "replace": [
+        {
+          "from": "pure val oldWait = false",
+          "to": "pure val oldWait = true"
+        },
+        {
+          "from": "g.pc == \"sampled\",",
+          "to": "g.pc == \"sampled\", g.sample == target,"
+        }
+      ],
+      "expect": {
+        "violates": "noCorruptPleConsumed"
+      }
+    },
+    {
+      "name": "mutant-overwrite-cas",
+      "mirrors": "uma_ring.h:70 replaces a competing error with a timeout.",
+      "replace": [
+        {
+          "from": "if (g.err == OK or oldWait) TIMEOUT else g.err",
+          "to": "TIMEOUT"
+        }
+      ],
+      "expect": {
+        "violates": "casPreservesError"
+      }
+    },
+    {
+      "name": "mutant-unguarded-rows",
+      "mirrors": "ple_host.h:751 skips Drain before engine.hip:4962 releases the row vector.",
+      "replace": [
+        {
+          "from": "f.closing == \"guard\", not(active),",
+          "to": "f.closing == \"guard\","
+        }
+      ],
+      "expect": {
+        "violates": "noHostBufferUaf"
+      }
+    },
+    {
+      "name": "mutant-no-join",
+      "mirrors": "ple_host.h:125-134 reverts PR #589 RunPart catch and done_.wait before rethrow.",
+      "replace": [
+        {
+          "from": "pure val joinOnThrow = true",
+          "to": "pure val joinOnThrow = false"
+        }
+      ],
+      "expect": {
+        "violates": "noHostBufferUaf"
+      }
+    },
+    {
+      "name": "mutant-double-start",
+      "mirrors": "ple_host.h:368 accepts another Start while front_job_ is set.",
+      "replace": [
+        {
+          "from": "val reject = active",
+          "to": "val reject = false"
+        }
+      ],
+      "expect": {
+        "violates": "singleFrontJob"
+      }
+    },
+    {
+      "name": "mutant-unsigned",
+      "mirrors": "uma_ring.h:54 compares unsigned values directly at rollover.",
+      "replace": [
+        {
+          "from": "if ((now < 0) != (goal < 0)) not(unsignedGE) else unsignedGE",
+          "to": "unsignedGE"
+        }
+      ],
+      "expect": {
+        "violates": "wrapSafeSequence"
+      }
+    },
+    {
+      "name": "mutant-unlock-before-issue",
+      "mirrors": "ple_host.h:548-558 releases the proposed pause lock after the load.",
+      "replace": [
+        {
+          "from": "pure val serializePause = not(AT_SYNC)",
+          "to": "pure val serializePause = false"
+        }
+      ],
+      "expect": {
+        "violates": "inflightReadBound"
+      }
+    },
+    {
+      "name": "mutant-forget-sent",
+      "mirrors": "ple_host.h:668 clears the proposed retained queue without waiting.",
+      "replace": [
+        {
+          "from": "pure val forgetSent = AT_SYNC",
+          "to": "pure val forgetSent = true"
+        }
+      ],
+      "expect": {
+        "violates": "inflightReadBound"
+      }
+    }
+  ],
+  "traces": {
+    "check": "sync-ring",
+    "out": "traces.itf.jsonl.gz",
+    "n": 160,
+    "steps": 52,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessBoth",
+      "witnessWorkerFirst",
+      "witnessCallerFirst",
+      "witnessDuplicate",
+      "witnessTimeout",
+      "witnessProducerReady",
+      "witnessCasRace",
+      "witnessCheckError",
+      "witnessEarlyGuard",
+      "witnessParked",
+      "witnessIssuedDuringPause",
+      "witnessForgotten",
+      "witnessRetired",
+      "witnessWaitingJoin",
+      "witnessWorkerReturned",
+      "witnessJoined"
+    ]
+  }
+}
