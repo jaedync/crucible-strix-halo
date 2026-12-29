@@ -1,0 +1,455 @@
+{
+  "spec": "slotCheckpoints.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
+  "invariants": [
+    "heldPrefix",
+    "noDuplicate",
+    "eviction",
+    "frontierOwnership",
+    "longestResume",
+    "cleanup",
+    "unpublished",
+    "preflight",
+    "sourceIntact",
+    "restored",
+    "sealOnce",
+    "safeCuts",
+    "completeCuts",
+    "forkPublished",
+    "restoreRollback",
+    "copyRollback",
+    "forkRollback",
+    "forkOomRollback"
+  ],
+  "covers": [
+    {
+      "path": "engine/runtime/slot_checkpoints.h",
+      "what": "Victim, FrontierVictim, KeptPoint, Store, Best, Keep, Confirm and PromptOutputs."
+    },
+    {
+      "path": "engine/runtime/slot_checkpoint_io.h",
+      "what": "Buffer, Save, CheckedSpans, Restore, ApplyRestoredSpans and CopyPointTo."
+    },
+    {
+      "path": "engine/runtime/prefill_checkpoints.h",
+      "what": "AlignSafeCheckpointPos and CollectPrefillCheckpoints."
+    },
+    {
+      "path": "engine/runtime/paged_slot_state.inc",
+      "what": "CopyPagedSlotState, PagedCutCopies and SavePagedCut."
+    },
+    {
+      "path": "engine/runtime/retained_prefix.h",
+      "what": "Committed window fields and Reset."
+    },
+    {
+      "path": "engine/runtime/sequence_state.h",
+      "what": "Fixed spans and Reset."
+    },
+    {
+      "path": "engine/model/flashnext/fixed_state.h",
+      "what": "Fixed slab ownership and span order."
+    },
+    {
+      "path": "engine/layers/cache_storage.h",
+      "what": "QsaSnapshotSpans, compact raw and FP32 pool geometry."
+    },
+    {
+      "path": "engine/serve/batch_session_slots.h",
+      "what": "Save before Store and frontier policy."
+    },
+    {
+      "path": "engine/serve/batch_session_open.h",
+      "what": "Confirm and Keep after restore."
+    },
+    {
+      "path": "engine/serve/batch_session_publish.h",
+      "what": "Close retains resident points."
+    },
+    {
+      "path": "engine/serve/batch_prefix_cache.h",
+      "what": "Three persistent buffers per slot."
+    },
+    {
+      "path": "engine/runtime/fatal.h",
+      "what": "Throw mode on HIP failure."
+    },
+    {
+      "path": "engine/ffi/crucible_c_api.cc",
+      "what": "Device failure ends use of the session."
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "Check the header contract at e4dc421. Test stronger rollback promises separately.",
+      "invariants": [
+        "heldPrefix",
+        "noDuplicate",
+        "eviction",
+        "frontierOwnership",
+        "longestResume",
+        "cleanup",
+        "unpublished",
+        "preflight",
+        "sourceIntact",
+        "restored",
+        "sealOnce",
+        "safeCuts",
+        "completeCuts",
+        "forkPublished"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "sync-restore",
+      "why": "Restore writes the fixed slab before a failed raw copy.",
+      "expect": {
+        "violates": "restoreRollback"
+      }
+    },
+    {
+      "name": "sync-copy",
+      "why": "CopyPointTo writes K before a failed V copy.",
+      "expect": {
+        "violates": "copyRollback"
+      }
+    },
+    {
+      "name": "sync-fork",
+      "why": "CopyPagedSlotState writes the slab before a failed ring copy.",
+      "expect": {
+        "violates": "forkRollback"
+      }
+    },
+    {
+      "name": "sync-fork-oom",
+      "why": "CopyPagedSlotState can allocate history after the device writes.",
+      "expect": {
+        "violates": "forkOomRollback"
+      }
+    },
+    {
+      "name": "fixed",
+      "why": "Assume private destination spans and host staging. Publish only on complete success.",
+      "replace": [
+        {
+          "from": "pure val AT_SYNC = true",
+          "to": "pure val AT_SYNC = false"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-drop-keep",
+      "mirrors": "slot_checkpoints.h:239 leaves points above the retained prefix.",
+      "replace": [
+        {
+          "from": "point(s, i).n > n) EMPTY",
+          "to": "false) EMPTY"
+        }
+      ],
+      "expect": {
+        "violates": "heldPrefix"
+      }
+    },
+    {
+      "name": "mutant-duplicate",
+      "mirrors": "slot_checkpoints.h:117-119 replaces a matching checkpoint.",
+      "replace": [
+        {
+          "from": "if (BANKS.exists(i => point(s, i).n == s.n)) -1",
+          "to": "if (false) -1"
+        }
+      ],
+      "expect": {
+        "violates": "noDuplicate"
+      }
+    },
+    {
+      "name": "mutant-lose-base",
+      "mirrors": "slot_checkpoints.h:122 ignores the stable boundary.",
+      "replace": [
+        {
+          "from": "if (boundary == 0) -1",
+          "to": "if (true) -1"
+        }
+      ],
+      "expect": {
+        "violates": "eviction"
+      }
+    },
+    {
+      "name": "mutant-longest-evicted",
+      "mirrors": "slot_checkpoints.h:129 evicts the longer point.",
+      "replace": [
+        {
+          "from": "else if (a.n < b.n) 0 else 1",
+          "to": "else if (a.n > b.n) 0 else 1"
+        }
+      ],
+      "expect": {
+        "violates": "eviction"
+      }
+    },
+    {
+      "name": "mutant-grid-reuse",
+      "mirrors": "slot_checkpoints.h:123-125 skips same-owner grid reuse.",
+      "replace": [
+        {
+          "from": "a.kind == kind and a.owner == owner",
+          "to": "false and a.owner == owner"
+        }
+      ],
+      "expect": {
+        "violates": "eviction"
+      }
+    },
+    {
+      "name": "mutant-frontier-steal",
+      "mirrors": "slot_checkpoints.h:177 ignores a current frontier.",
+      "replace": [
+        {
+          "from": "front.owner != owner",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "frontierOwnership"
+      }
+    },
+    {
+      "name": "mutant-no-confirm",
+      "mirrors": "slot_checkpoints.h:229 skips confirmation.",
+      "replace": [
+        {
+          "from": "{ ...p, speculative: false }",
+          "to": "p"
+        }
+      ],
+      "expect": {
+        "violates": "frontierOwnership"
+      }
+    },
+    {
+      "name": "mutant-tenant",
+      "mirrors": "slot_checkpoints.h:200 drops the tenant check.",
+      "replace": [
+        {
+          "from": "p.n > 0, arg != 3, arg != 4",
+          "to": "p.n > 0, true, arg != 4"
+        }
+      ],
+      "expect": {
+        "violates": "longestResume"
+      }
+    },
+    {
+      "name": "mutant-whole",
+      "mirrors": "slot_checkpoints.h:201 accepts a whole prompt without outputs.",
+      "replace": [
+        {
+          "from": "arg != 1 or p.n < s.n or p.kind == \"end\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "longestResume"
+      }
+    },
+    {
+      "name": "mutant-leak-memset",
+      "mirrors": "slot_checkpoint_io.h:76 omits cleanup after hipMemset.",
+      "replace": [
+        {
+          "from": "op == \"free\" or op == \"memset\"",
+          "to": "op == \"free\""
+        }
+      ],
+      "expect": {
+        "violates": "cleanup"
+      }
+    },
+    {
+      "name": "mutant-stale-image",
+      "mirrors": "slot_checkpoint_io.h:88 leaves the previous image valid.",
+      "replace": [
+        {
+          "from": "{ ...img, valid: false, f: s.f }",
+          "to": "{ ...img, f: s.f }"
+        }
+      ],
+      "expect": {
+        "violates": "unpublished"
+      }
+    },
+    {
+      "name": "mutant-short-span",
+      "mirrors": "slot_checkpoint_io.h:286-289 accepts an undersized image.",
+      "replace": [
+        {
+          "from": "nbytes < expected, nbytes > expected",
+          "to": "false, nbytes > expected"
+        }
+      ],
+      "expect": {
+        "violates": "preflight"
+      }
+    },
+    {
+      "name": "mutant-trailing",
+      "mirrors": "slot_checkpoint_io.h:289 ignores trailing bytes.",
+      "replace": [
+        {
+          "from": "nbytes < expected, nbytes > expected",
+          "to": "nbytes < expected, false"
+        }
+      ],
+      "expect": {
+        "violates": "preflight"
+      }
+    },
+    {
+      "name": "mutant-capacity",
+      "mirrors": "slot_checkpoint_io.h:227 skips the borrowed context bound.",
+      "replace": [
+        {
+          "from": "available < PAGE, fault",
+          "to": "false, fault"
+        }
+      ],
+      "expect": {
+        "violates": "preflight"
+      }
+    },
+    {
+      "name": "mutant-source-write",
+      "mirrors": "slot_checkpoint_io.h:248-255 reverses the K row copy.",
+      "replace": [
+        {
+          "from": "reply(withSlot(w, target, post), status, 0)",
+          "to": "val start = if (remote and count > 0) withSlot(w, c.id, { ...src, k: dst.k }) else w\n    reply(withSlot(start, target, post), status, 0)"
+        }
+      ],
+      "expect": {
+        "violates": "sourceIntact"
+      }
+    },
+    {
+      "name": "mutant-keep-live-ring",
+      "mirrors": "slot_checkpoint_io.h:265-267 skips the saved raw ring.",
+      "replace": [
+        {
+          "from": "if (applied >= 2) saved.r",
+          "to": "if (false) saved.r"
+        }
+      ],
+      "expect": {
+        "violates": "restored"
+      }
+    },
+    {
+      "name": "mutant-fork-ring",
+      "mirrors": "paged_slot_state.inc:22-23 skips the compact ring.",
+      "replace": [
+        {
+          "from": "r: ring }",
+          "to": "r: dst.r }"
+        }
+      ],
+      "expect": {
+        "violates": "forkPublished"
+      }
+    },
+    {
+      "name": "mutant-seal-reuse",
+      "mirrors": "paged_slot_state.inc:83 keeps a stale owner and position.",
+      "replace": [
+        {
+          "from": "...w, seal: -1, host:",
+          "to": "...w, seal: w.seal, host:"
+        }
+      ],
+      "expect": {
+        "violates": "sealOnce"
+      }
+    },
+    {
+      "name": "mutant-strict-tail",
+      "mirrors": "prefill_checkpoints.h:51,101 admits exactly eight final rows.",
+      "replace": [
+        {
+          "from": "if (p == 1) 191 else 199",
+          "to": "if (p == 1) 192 else 199"
+        }
+      ],
+      "expect": {
+        "violates": "safeCuts"
+      }
+    },
+    {
+      "name": "mutant-bypass",
+      "mirrors": "prefill_checkpoints.h:96 drops bypass.",
+      "replace": [
+        {
+          "from": "p != 3 and p != 4",
+          "to": "p != 3"
+        }
+      ],
+      "expect": {
+        "violates": "safeCuts"
+      }
+    },
+    {
+      "name": "mutant-periodic-image",
+      "mirrors": "prefill_checkpoints.h:139-148 stops before an overlapping image ends.",
+      "replace": [
+        {
+          "from": "if (p == 2) 145 else high",
+          "to": "high"
+        }
+      ],
+      "expect": {
+        "violates": "completeCuts"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 192,
+    "steps": 16,
+    "seed": "0x51a7",
+    "witnesses": [
+      "witnessDuplicate",
+      "witnessBoundary",
+      "witnessShortest",
+      "witnessGrid",
+      "witnessFrontiers",
+      "witnessFallback",
+      "witnessConfirm",
+      "witnessExact",
+      "witnessCloseReset",
+      "witnessMemset",
+      "witnessOverwrite",
+      "witnessRestore",
+      "witnessCopy",
+      "witnessRestoreOom",
+      "witnessCopyOom",
+      "witnessRestoreFailure",
+      "witnessCopyFailure",
+      "witnessForkFailure",
+      "witnessForkOom",
+      "witnessSeal",
+      "witnessStale",
+      "witnessFork",
+      "witnessShort",
+      "witnessLong",
+      "witnessHistory",
+      "witnessLayout",
+      "witnessCapacity",
+      "witnessImage"
+    ]
+  }
+}
