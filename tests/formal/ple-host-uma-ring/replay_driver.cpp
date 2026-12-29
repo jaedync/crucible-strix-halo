@@ -24,8 +24,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "engine/gfx1151/uma_ring.h"
-#include "engine/model/flashnext/ple_host.h"
+#include <engine/gfx1151/uma_ring.h>
+#include <engine/model/flashnext/ple_host.h>
 
 #define NOINST __attribute__((no_instrument_function))
 
